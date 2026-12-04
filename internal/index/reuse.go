@@ -42,23 +42,29 @@ func matchesBlob(content []byte, oid string) bool {
 	return hex.EncodeToString(h.Sum(nil)) == oid
 }
 
+func needsSymbolReuse(jobs []syncJob) bool {
+	for i := range jobs {
+		j := &jobs[i]
+		if j.blob != "" && (j.old == nil || j.old.blob != j.blob) {
+			return true
+		}
+	}
+	return false
+}
+
 func shareSymbols(jobs []syncJob, main *snapshot) {
 	if main == nil {
 		return
 	}
-	type key struct {
-		blob string
-		lang Lang
-	}
-	byBlob := make(map[key]*fileData, len(main.files))
-	for _, f := range main.files {
-		if f.blob != "" {
-			byBlob[key{f.blob, f.lang}] = f
-		}
+	byBlob := main.ensureBlobIndex()
+	if len(byBlob) == 0 {
+		return
 	}
 	for i := range jobs {
 		j := &jobs[i]
-		j.base = byBlob[key{j.blob, LangOf(j.path)}]
+		if j.blob != "" && (j.old == nil || j.old.blob != j.blob) {
+			j.base = byBlob[blobKey{blob: j.blob, lang: LangOf(j.path)}]
+		}
 	}
 }
 

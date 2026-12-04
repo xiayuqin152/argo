@@ -1466,3 +1466,88 @@ func TestIndexLiveSessionsRegistryAndAgentTrees(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexLiveSessionsReusesPersistentLiveAndTTLCache(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	ix.opts.Now = func() time.Time { return now }
+	claudeHome := filepath.Join(home, ".claude")
+
+	const (
+		sid1 = "55555555-1111-4000-8000-000000000001"
+		sid2 = "019a5f00-1111-7000-8000-000000000002"
+	)
+	register(t, claudeHome, 301, map[string]any{"sessionId": sid1, "procStart": "s301"})
+	table := fakeProcesses(t,
+		procid.Info{PID: 301, PPID: 1, PGID: 301, Name: "claude", Start: "s301"},
+		procid.Info{PID: 302, PPID: 1, PGID: 302, Name: "codex", Argv: []string{"codex"}, Start: "s302"},
+	)
+
+	var listCalls, readCalls, bindCalls int
+	baseList, baseRead := listPIDs, readProcess
+	listPIDs = func() (procid.Listing, bool) {
+		listCalls++
+		return baseList()
+	}
+	readProcess = func(pid int, wantArgv func(procid.Info) bool) (procid.Info, bool) {
+		readCalls++
+		return baseRead(pid, wantArgv)
+	}
+	rollout := filepath.Join(home, ".codex", "sessions", "2026", "12", "03", "rollout-"+sid2+".jsonl")
+	oldBind := bindSession
+	t.Cleanup(func() { bindSession = oldBind })
+	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
+		bindCalls++
+		if len(procs) == 1 && procs[0].PID == 302 {
+			return providers.ManualSession{Engine: "codex", ID: sid2, Transcript: rollout, Binding: "process-fd"}, true
+		}
+		return providers.ManualSession{}, false
+	}
+
+	got1 := ix.LiveSessions()
+	if len(got1) != 2 || listCalls != 1 || bindCalls != 1 {
+		t.Fatalf("first call: got=%+v listCalls=%d bindCalls=%d", got1, listCalls, bindCalls)
+	}
+	firstLive := ix.live
+	if firstLive == nil {
+		t.Fatal("expected persistent ix.live to be initialized")
+	}
+	// Mutating caller slice must not mutate cache.
+	got1[0].ID = "mutated"
+
+	// Within 1s TTL: returns cached clone with 0 /proc or bind calls.
+	now = now.Add(500 * time.Millisecond)
+	readBefore := readCalls
+	got2 := ix.LiveSessions()
+	if len(got2) != 2 || listCalls != 1 || readCalls != readBefore || bindCalls != 1 {
+		t.Fatalf("within TTL: got=%+v listCalls=%d readCalls=%d->%d bindCalls=%d", got2, listCalls, readBefore, readCalls, bindCalls)
+	}
+	if !slices.Contains(got2, LiveSession{Engine: "claude", ID: sid1, Home: claudeHome}) {
+		t.Fatalf("cached slice was mutated by caller: %+v", got2)
+	}
+
+	// After 1s TTL: reuses the SAME persistent ix.live, refreshes incrementally,
+	// and observes exited processes cleanly.
+	delete(table, 301)
+	now = now.Add(time.Second)
+	got3 := ix.LiveSessions()
+	if ix.live != firstLive {
+		t.Fatal("expected ix.LiveSessions to reuse persistent ix.live across TTL expiry")
+	}
+	if firstLive.round != 2 {
+		t.Fatalf("persistent live round = %d, want 2", firstLive.round)
+	}
+	if len(got3) != 1 || got3[0].ID != sid2 {
+		t.Fatalf("after PID 301 exited: got=%+v", got3)
+	}
+
+	// AddHome invalidates the 1s TTL cache immediately.
+	altClaude := filepath.Join(t.TempDir(), ".claude-alt")
+	ix.AddHome("claude", altClaude)
+	now = now.Add(100 * time.Millisecond)
+	listBefore := listCalls
+	_ = ix.LiveSessions()
+	if listCalls != listBefore+1 {
+		t.Fatalf("AddHome did not invalidate TTL cache: listCalls %d -> %d", listBefore, listCalls)
+	}
+}

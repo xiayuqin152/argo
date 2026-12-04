@@ -87,29 +87,108 @@ func (q *runQueue) pastedHead() *queueItem {
 	return nil
 }
 
+// resolveTranscriptCursor lazily resolves the run's current transcript path
+// when curPath is empty or switched (e.g., rollout bound later or /clear
+// created a new transcript). On file switch or truncation, offset resets to 0.
+func resolveTranscriptCursor(run, curPath string, curOffset int64, engine *string) (path string, offset int64) {
+	path, offset = curPath, curOffset
+	if manifest, err := store.Manifest(run); err == nil {
+		if engine != nil && *engine == "" {
+			*engine = manifest.Profile.Engine
+		}
+		if resolved := providers.RunTranscript(manifest); resolved != "" && resolved != path {
+			path = resolved
+			offset = 0
+		}
+	}
+	if path != "" && offset > 0 {
+		if st, err := os.Stat(path); err == nil && st.Size() < offset {
+			offset = 0
+		}
+	}
+	return path, offset
+}
+
 // pastedSent reports that the pasted head left the input box for the model:
 // the user pressed Enter in the terminal, and the transcript shows the text —
 // or, edited there first (BG200-02), any message the user typed after the
 // paste: whatever went out took the box's content with it. edited says it
-// was not the text as queued. The mark reads on from where it last looked;
-// q is locked.
-func (q *runQueue) pastedSent(run string) (sent, edited bool) {
+// was not the text as queued, and changed says Path or Offset advanced.
+// q.mu must be held on entry and is held on return; transcript I/O runs
+// outside q.mu so slow files never stall queue operations.
+func (q *runQueue) pastedSent(run string) (sent, edited, changed bool) {
 	it := q.pastedHead()
-	if it == nil || it.Pasted.Path == "" {
-		return false, false
+	if it == nil || it.DeliveryUnknown != "" || it.Native != nil {
+		return false, false, false
 	}
-	m := it.Pasted
-	seen, next, err := providers.SawPrompt(m.Engine, m.Path, m.Offset, it.Text)
-	if err == nil && !seen {
-		seen, _, err = providers.SawAnyPrompt(m.Engine, m.Path, m.Offset)
-		edited = seen
+	itemID := it.ID
+	itemText := it.Text
+	engine := it.Pasted.Engine
+	oldPath := it.Pasted.Path
+	oldOffset := it.Pasted.Offset
+
+	q.mu.Unlock()
+	path, offset := resolveTranscriptCursor(run, oldPath, oldOffset, &engine)
+	var seen, anyEdited bool
+	var next int64
+	var err error
+	if path != "" && engine != "" {
+		seen, anyEdited, next, err = providers.SawPromptOrAny(engine, path, offset, itemText)
 	}
+	q.mu.Lock()
+
 	if err != nil {
 		log.Printf("queue %s: pasted message transcript: %v", run, err)
-		return false, false
+		return false, false, false
 	}
-	m.Offset = next
-	return seen, edited
+	cur := q.pastedHead()
+	if cur == nil || cur.ID != itemID || cur.Pasted == nil || cur.DeliveryUnknown != "" || cur.Native != nil {
+		return false, false, false
+	}
+	if cur.Pasted.Path != oldPath || cur.Pasted.Offset != oldOffset {
+		if seen {
+			return true, anyEdited, false
+		}
+		return false, false, false
+	}
+	if path != "" && (cur.Pasted.Path != path || cur.Pasted.Offset != next) {
+		cur.Pasted.Path = path
+		cur.Pasted.Offset = next
+		if cur.Pasted.Engine == "" && engine != "" {
+			cur.Pasted.Engine = engine
+		}
+		changed = true
+	}
+	return seen, anyEdited, changed
+}
+
+// pastedSentLocked performs the same check without releasing q.mu (used only
+// while holding lockSubmit, to preserve q.mu -> lockSubmit lock ordering).
+func (q *runQueue) pastedSentLocked(run string) (sent, edited, changed bool) {
+	it := q.pastedHead()
+	if it == nil || it.DeliveryUnknown != "" || it.Native != nil {
+		return false, false, false
+	}
+	m := it.Pasted
+	engine := m.Engine
+	path, offset := resolveTranscriptCursor(run, m.Path, m.Offset, &engine)
+	if path == "" || engine == "" {
+		return false, false, false
+	}
+	seen, anyEdited, next, err := providers.SawPromptOrAny(engine, path, offset, it.Text)
+	if err != nil {
+		log.Printf("queue %s: pasted message transcript: %v", run, err)
+		return false, false, false
+	}
+	if m.Path != path || m.Offset != next {
+		m.Path = path
+		m.Offset = next
+		if m.Engine == "" {
+			m.Engine = engine
+		}
+		changed = true
+	}
+	return seen, anyEdited, changed
 }
 
 // pastedOut records that the pasted head went out from the terminal, for
@@ -597,6 +676,56 @@ func (h *queueHub) notePlaceholder(t target, it *queueItem) {
 // this message (never a second paste, never the user's own draft: BG200-01);
 // q is locked. sent says the user sent it in the terminal meanwhile.
 func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, err error) {
+	if it.Target != nil {
+		if err := h.checkIdentity(t, it); err != nil {
+			return false, markNotSent(err)
+		}
+	}
+	if why := h.debateHold(t, it); why != "" {
+		return false, markNotSent(errHeld{why})
+	}
+	// Scan the transcript outside q.mu before acquiring lockSubmit to avoid
+	// stalling queue operations and preserve q.mu -> lockSubmit lock ordering.
+	var out, edited bool
+	if p := q.pastedHead(); p != nil && p.ID == it.ID {
+		out, edited, _ = q.pastedSent(t.run)
+	}
+	if q.interrupting {
+		return false, markNotSent(errHeld{"「打断并发送」还在进行，稍后再试"})
+	}
+	if q.switchingModel {
+		return false, markNotSent(errHeld{modelSwitchHold})
+	}
+	if !q.doc.HeldAt.IsZero() {
+		return false, markNotSent(errHeld{heldAfterInterrupt})
+	}
+	if why := q.nativeUnknownHold(); why != "" {
+		return false, markNotSent(errHeld{why})
+	}
+	idx := indexOf(q.doc.Items, it.ID)
+	if idx < 0 {
+		if slices.Contains(q.doc.Sent, it.ID) {
+			return true, nil
+		}
+		return false, markNotSent(errHeld{"这条排队消息已变化或被撤回，没有按回车"})
+	}
+	cur := q.doc.Items[idx]
+	if cur.Native != nil {
+		return false, markNotSent(errHeld{nativeReadOnly})
+	}
+	if cur.DeliveryUnknown != "" {
+		return false, markNotSent(errHeld{unknownDeliveryHold(cur)})
+	}
+	if cur.Pasted == nil {
+		return false, markNotSent(errHeld{"这条排队消息已变化或被撤回，没有按回车"})
+	}
+	if p := q.pastedHead(); p != nil && p.ID != cur.ID {
+		return false, markNotSent(errHeld{pastedHold})
+	}
+	if out {
+		return true, q.pastedOut(t.run, cur, edited)
+	}
+	it = cur
 	if t.info.ID != "" {
 		defer h.s.lockSubmit(t.info.ID)()
 	}
@@ -608,8 +737,10 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	if why := h.debateHold(t, it); why != "" {
 		return false, markNotSent(errHeld{why})
 	}
-	if out, edited := q.pastedSent(t.run); out {
-		return true, q.pastedOut(t.run, it, edited)
+	if p := q.pastedHead(); p != nil && p.ID == it.ID {
+		if out, edited, _ := q.pastedSentLocked(t.run); out {
+			return true, q.pastedOut(t.run, it, edited)
+		}
 	}
 	if perm, dialog := h.screenDialogBlock(t, true); perm || dialog {
 		return false, markNotSent(errDialog)

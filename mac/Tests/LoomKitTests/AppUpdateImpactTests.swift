@@ -122,6 +122,8 @@ final class AppUpdateImpactTests: XCTestCase {
                       "the resident worker on a host that is not interrupted does not block")
         XCTAssertFalse(watch.isDue([host(cn, "CN", nil, nil)], now: now), "offline is unknown, not idle")
         XCTAssertEqual(watch.remaining([host(cn, "CN", nil, nil)], now: now), ["「CN」未连接"])
+        XCTAssertEqual(watch.remaining([], now: now), [], "a removed host absent from current must not deadlock the watch")
+        XCTAssertTrue(watch.isDue([], now: now), "removing the only watched host makes the idle watch due")
         XCTAssertTrue(watch.isDue([host(cn, "CN", [agent("lead")], .unchanged)], now: now),
                       "another Mac already replaced CN's argo: nothing left to interrupt")
     }
@@ -227,6 +229,25 @@ final class AppUpdateImpactWiringTests: XCTestCase {
         XCTAssertTrue(body.contains("session.isOnline, let hello = session.gatewayHello"), body)
         XCTAssertTrue(body.contains(".remote(hello: hello, next: next, autoInstall: host.autoInstall)"), body)
         XCTAssertTrue(body.contains("loomd = .local(current: current, next: next)"), body)
+    }
+
+    func testIdleWatchTracksOfferKeyTicksForStuckCutoffAndAnnouncesOnce() throws {
+        let source = try LoomSource.read("AppUpdateCenter.swift")
+        let tick = try LoomSource.slice(source, from: "private func tick()", to: "private func onlineSessions")
+        let tickAgents = try XCTUnwrap(tick.range(of: "agentsChanged()"))
+        let tickGuard = try XCTUnwrap(tick.range(of: "guard signingResolved"))
+        XCTAssertLessThan(tickAgents.lowerBound, tickGuard.lowerBound, "tick must re-evaluate idle watch for 10m stuck cutoff before check guards")
+
+        let runCheck = try LoomSource.slice(source, from: "switch decision {", to: "guard intent.manual else { return }")
+        XCTAssertTrue(runCheck.contains("if idleWatchOffer != IdleWatchOfferKey(best) { clearIdleWatch() }"), runCheck)
+        XCTAssertTrue(runCheck.contains("if idleWatch != nil { agentsChanged() }"), runCheck)
+        XCTAssertGreaterThanOrEqual(runCheck.components(separatedBy: "clearIdleWatch()").count - 1, 4,
+                                    "offer change, conflict, rejected, and up-to-date must all clear stale idle watch:\n\(runCheck)")
+
+        let announce = try LoomSource.slice(source, from: "private func announceIdle(_ offer: AppUpdateOffer)", to: "private func alert(_ message: String)")
+        XCTAssertFalse(announce.contains("for session in HostSessionCenter.shared.all"),
+                       "must not broadcast one toast per bound session:\n\(announce)")
+        XCTAssertTrue(announce.contains("LoomWindowController.current?.pushAppUpdateIdle(js)"), announce)
     }
 }
 

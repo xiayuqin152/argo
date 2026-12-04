@@ -727,6 +727,35 @@ func argoControl(method string, params, out any) error {
 	return control.Call(ctx, method, params, out)
 }
 
+func argoRequestTimeout(method, path string) time.Duration {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	switch {
+	case method == "POST" && path == "/api/repositories/clone",
+		method == "GET" && path == "/api/repositories/scan":
+		return 31 * time.Minute
+	case method == "POST" && (path == "/api/device-tools/update" || path == "/api/runtime/herdr-core/update"):
+		return 11 * time.Minute
+	case method == "POST" && (path == "/api/channels/open" || path == "/api/skills/preview" || path == "/api/skills/argo-cli/preview" || path == "/api/skills/install"):
+		return 3 * time.Minute
+	}
+	if method == "PUT" {
+		if name, ok := strings.CutPrefix(path, "/api/channels/"); ok && name != "" && !strings.Contains(name, "/") {
+			return 3 * time.Minute
+		}
+	}
+	if method == "POST" {
+		if rest, ok := strings.CutPrefix(path, "/api/workspaces/"); ok {
+			if wsID, tail, ok := strings.Cut(rest, "/"); ok && wsID != "" && (tail == "simulator/connect" || tail == "simulator/install") {
+				return 11 * time.Minute
+			}
+		}
+	}
+	return 60 * time.Second
+}
+
 func argoRequest(method, path string, body any) (json.RawMessage, error) {
 	return argoRequestIfMatch(method, path, body, "")
 }
@@ -742,16 +771,11 @@ func argoRequestIfMatch(method, path string, body any, ifMatch string) (json.Raw
 	}
 	var res argocli.Response
 	request := argocli.Request{Method: method, Path: path, Body: raw, IfMatch: ifMatch}
-	var callErr error
-	if path == "/api/repositories/clone" || strings.HasPrefix(path, "/api/repositories/scan?") {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		ctx, cancel := context.WithTimeout(ctx, 31*time.Minute)
-		defer cancel()
-		callErr = control.Call(ctx, "cli.request", request, &res)
-	} else {
-		callErr = argoControl("cli.request", request, &res)
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, argoRequestTimeout(method, path))
+	defer cancel()
+	callErr := control.Call(ctx, "cli.request", request, &res)
 	if callErr != nil {
 		return nil, callErr
 	}

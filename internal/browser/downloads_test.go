@@ -575,3 +575,78 @@ func TestHubMutexUnlockedDuringDownloadDiskIO(t *testing.T) {
 		t.Fatal("receiveDownload did not finish after dlSaveMu released")
 	}
 }
+
+// Closing the originating tab mid-download must still accept the completed
+// upload (preserving its run attribution) and settle terminal failed/canceled
+// events on the download's workspace instead of wedging "downloading" forever.
+func TestAgentDownloadSurvivesTabClose(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	c := e.window(t)
+	c.Subscribe("browser", "w1", nil)
+	c.NextData("browser", "tabs", 5*time.Second)
+
+	// Start two Agent downloads on the same tab before the tab closes.
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d10", "name": "after-close.csv", "state": "inProgress", "receivedBytes": 2, "totalBytes": 10})
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d11", "name": "cancel-after-close.bin", "state": "inProgress", "receivedBytes": 1, "totalBytes": 20})
+	waitFor(t, func() bool { return len(e.downloads(t, `{}`)["downloads"].([]any)) == 2 })
+
+	// Explicitly close the tab so Hub no longer finds it in h.state.Tabs.
+	f.send(map[string]any{"type": "closed", "tab": tab.ID, "reason": "user_close"})
+	ack := f.readType("closedAck")
+	if !ack.OK {
+		t.Fatalf("closedAck: %+v", ack)
+	}
+	e.h.mu.Lock()
+	gone := e.h.findLocked(tab.ID) == nil
+	e.h.mu.Unlock()
+	if !gone {
+		t.Fatalf("tab %s still present after user_close", tab.ID)
+	}
+
+	// 1) POST /api/browser/downloads completes d10 using existing.Run.
+	status, out := e.postDownload(t, f.epoch, tab.ID, "d10", "after-close.csv", "col1,col2\n", nil)
+	wantPath := filepath.Join(dir, tab.ID, "after-close.csv")
+	if status != http.StatusOK || out["path"] != wantPath {
+		t.Fatalf("upload after tab close: %d %+v", status, out)
+	}
+	if b, err := os.ReadFile(wantPath); err != nil || string(b) != "col1,col2\n" {
+		t.Fatalf("stored file: %q %v", b, err)
+	}
+	// Unknown tab / unrecorded download on a closed tab still returns 404.
+	if st, errOut := e.postDownload(t, f.epoch, "t999", "d99", "nope.txt", "x", nil); st != http.StatusNotFound || errOut["code"] != "tab_not_found" {
+		t.Fatalf("unknown tab: %d %+v", st, errOut)
+	}
+	if st, errOut := e.postDownload(t, f.epoch, tab.ID, "d99", "unstarted.txt", "x", nil); st != http.StatusNotFound || errOut["code"] != "tab_not_found" {
+		t.Fatalf("unrecorded download on closed tab: %d %+v", st, errOut)
+	}
+
+	// 2) Terminal failed/canceled event for closed tab settles d11 and publishes on d.ws.
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d11", "name": "cancel-after-close.bin", "state": "canceled", "error": "网络中断"})
+	waitFor(t, func() bool {
+		items := e.downloads(t, `{}`)["downloads"].([]any)
+		if len(items) != 2 {
+			return false
+		}
+		d10 := items[0].(map[string]any)
+		d11 := items[1].(map[string]any)
+		return d10["state"] == "completed" && d10["run"] == "r1" &&
+			d11["state"] == "failed" && d11["error"] == "网络中断"
+	})
+
+	// Confirm the canceled download event was published on workspace w1.
+	deadline := time.Now().Add(5 * time.Second)
+	foundPublished := false
+	for !foundPublished && time.Now().Before(deadline) {
+		frame := c.NextData("browser", "download", time.Until(deadline))
+		var ev map[string]any
+		if err := json.Unmarshal(frame.Data, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if frame.WS == "w1" && ev["id"] == "d11" && ev["state"] == "canceled" && ev["error"] == "网络中断" {
+			foundPublished = true
+		}
+	}
+	if !foundPublished {
+		t.Fatal("canceled download event for closed tab was not published on d.ws")
+	}
+}

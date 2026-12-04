@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -357,5 +358,118 @@ func TestSearchSkipsBinaryWithLateNUL(t *testing.T) {
 	}
 	if len(out.Items) != 1 || filepath.Base(out.Items[0].Path) != "plain.txt" {
 		t.Fatalf("expected only plain.txt (skipping late-nul.bin), got %+v", out.Items)
+	}
+}
+
+func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	ws, root := searchTestScope(t)
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root.Real
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, b)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	runGit("init", "-q")
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root.Real, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".gitignore", "target/\n.venv/\ncustom-ignored/\n")
+	write("README.md", "hello\n")
+	write("src/main.go", "package main\n")
+	write("skipped.go", "package skip\n")
+	write("notes.txt", "untracked regular\n")
+	for i := 0; i < 60; i++ {
+		write(fmt.Sprintf("target/obj-%03d.o", i), "bin")
+		write(fmt.Sprintf(".venv/lib/pkg-%03d.py", i), "py")
+		write(fmt.Sprintf("custom-ignored/f-%03d.txt", i), "ign")
+	}
+	if err := os.Symlink("README.md", filepath.Join(root.Real, "tracked_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("README.md", filepath.Join(root.Real, "untracked_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("src", filepath.Join(root.Real, "dir_link")); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore", "README.md", "src/main.go", "skipped.go", "tracked_link")
+	runGit("commit", "-qm", "init")
+	head := runGit("rev-parse", "HEAD")
+	// Add a gitlink (160000) and mark skipped.go as skip-worktree (S).
+	runGit("update-index", "--add", "--cacheinfo", "160000,"+head+",submod")
+	runGit("update-index", "--skip-worktree", "skipped.go")
+	if err := os.Remove(filepath.Join(root.Real, "skipped.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := searchWorkspaceFilesMode(context.Background(), ws, root, "", "quick")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Truncated {
+		t.Fatalf("unexpected truncation: %+v", out)
+	}
+	got := make([]string, len(out.Items))
+	for i, it := range out.Items {
+		rel, err := filepath.Rel(root.Path, it.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got[i] = filepath.ToSlash(rel)
+	}
+	want := []string{".gitignore", "README.md", "notes.txt", "src/main.go"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("git quick list: got %v, want %v", got, want)
+	}
+
+	capped, err := searchWorkspaceFilesCapped(context.Background(), ws, root, "", "quick", 2, quickMaxVisited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(capped.Items) != 2 || !capped.Truncated {
+		t.Fatalf("git quick cap: items=%d truncated=%v, want 2 and truncated", len(capped.Items), capped.Truncated)
+	}
+	if !sort.SliceIsSorted(capped.Items, func(i, j int) bool { return capped.Items[i].Path < capped.Items[j].Path }) {
+		t.Fatalf("git quick capped list not sorted: %+v", capped.Items)
+	}
+}
+
+func TestQuickFileListNonGitSkipsExpandedBuildDirs(t *testing.T) {
+	ws, root := searchTestScope(t)
+	write := func(rel string) {
+		t.Helper()
+		p := filepath.Join(root.Real, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("src/app.go")
+	for _, dir := range []string{"target", "dist", "build", "vendor", ".venv", "venv", "__pycache__"} {
+		write(dir + "/ignored.txt")
+	}
+	out, err := searchWorkspaceFilesMode(context.Background(), ws, root, "", "quick")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Items) != 1 || filepath.Base(out.Items[0].Path) != "app.go" {
+		t.Fatalf("non-git quick list should skip expanded build dirs, got %+v", out.Items)
 	}
 }

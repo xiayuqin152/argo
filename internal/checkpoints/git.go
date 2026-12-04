@@ -904,6 +904,7 @@ func seedIndex(gitDir, dest string) seedResult {
 	// renamed a new index in place; the copy is still one complete file,
 	// but only an unlocked index at the end proves nobody was mid-write.
 	if _, err := os.Lstat(filepath.Join(gitDir, "index.lock")); err == nil {
+		os.Remove(dest)
 		return seedSkipped
 	}
 	// git trusts an entry's stat data only when the entry is older than the

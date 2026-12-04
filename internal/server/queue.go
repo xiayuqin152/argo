@@ -777,19 +777,36 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 		if it.Pasted != nil {
 			// Its text waits in the input box: nothing goes in behind it
 			// until the transcript shows the user sent it.
-			sent, edited := q.pastedSent(run)
+			sent, edited, changed := q.pastedSent(run)
+			if q.interrupting || q.starting || q.switchingModel || !q.doc.HeldAt.IsZero() {
+				return n, nil
+			}
+			curIdx := indexOf(q.doc.Items, it.ID)
+			if curIdx < 0 {
+				continue
+			}
+			it = q.doc.Items[curIdx]
+			if it.Native != nil || it.DeliveryUnknown != "" {
+				return n, nil
+			}
+			if it.Pasted == nil || it.Parked || it.nativeAccepted() {
+				continue
+			}
 			if sent {
 				if err := q.pastedOut(run, it, edited); err != nil {
 					return n, err
 				}
 				n++
-			} else {
-				h.notePlaceholder(t, &q.doc.Items[i])
+				continue
 			}
-			if err := q.save(run); err != nil || !sent {
-				return n, err
+			beforePlaceholder := it.Pasted.Placeholder
+			h.notePlaceholder(t, &q.doc.Items[curIdx])
+			if changed || q.doc.Items[curIdx].Pasted.Placeholder != beforePlaceholder {
+				if err := q.save(run); err != nil {
+					return n, err
+				}
 			}
-			continue
+			return n, nil
 		}
 		// A failed native hand-off waits out its backoff; the messages behind
 		// it keep their order.
@@ -839,6 +856,10 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 				if saveErr := q.save(run); saveErr != nil {
 					return n, errors.Join(err, saveErr)
 				}
+			}
+			if errors.Is(err, errPasted) {
+				notify = true
+				return n, err
 			}
 			var notAt errNotAtPrompt
 			if errors.As(err, &notAt) {
@@ -1435,6 +1456,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		_, _ = h.deliverReady(run, terms)
 		q.mu.Lock()
 		if opt.attempt != nil {
+			prevNote := res.Note
 			row, found, lookupErr := q.lookupQueueAttempt(opt.attempt, opt.legacyAttemptID, time.Now())
 			if lookupErr != nil {
 				q.mu.Unlock()
@@ -1442,6 +1464,9 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			}
 			if found {
 				res = row.attemptResult(h.view(run, q, t), opt.attempt.normalizedText)
+				if !res.Delivered && res.Note == "" {
+					res.Note = prevNote
+				}
 			}
 		} else if res.Item != nil {
 			if i := indexOf(q.doc.Items, res.Item.ID); i >= 0 {

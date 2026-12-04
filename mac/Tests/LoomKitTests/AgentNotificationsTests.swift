@@ -1061,4 +1061,105 @@ final class AgentNotificationsTests: XCTestCase {
         XCTAssertEqual(posts(update(&perAgent, [agent("working", notify: "needs", budgetAt: "b1")])).count, 1,
                        "只在需要我时通知 keeps blocking notices")
     }
+
+    // MARK: Non-managed .done continuable & unmanaged visibleTerminals
+
+    func testContinuableRejectsNonManagedAndNonRunDoneNotices() {
+        func doneNotice(target: AttentionTarget?) -> AgentNotification {
+            AgentNotification(identifier: "id", kind: .done, title: "完成了", body: "工作区 · 任务",
+                              host: host, target: target, threadIdentifier: "t")
+        }
+        let managed = AttentionTarget(host: host, ws: "ws-1", run: "run-1", terminal: "term-1")
+        XCTAssertTrue(doneNotice(target: managed).continuable)
+        XCTAssertNotNil(AgentContinueNotice(doneNotice(target: managed)))
+
+        for nonManaged in ["unmanaged:term-1", "external:ext-1", "background:bg-1", "debate:d-1", ""] {
+            let t = AttentionTarget(host: host, ws: "ws-1", run: nonManaged, terminal: "term-1")
+            XCTAssertFalse(doneNotice(target: t).continuable, "non-managed run '\(nonManaged)' must not be continuable")
+            XCTAssertNil(AgentContinueNotice(doneNotice(target: t)))
+        }
+        let viewTarget = AttentionTarget(host: host, ws: "ws-1", run: "run-1", terminal: "term-1", view: AttentionTarget.sessionsView)
+        XCTAssertFalse(doneNotice(target: viewTarget).continuable, "view targets must not be continuable")
+        let raceTarget = AttentionTarget(host: host, ws: "ws-1", run: "run-1", terminal: "term-1", race: "race-1")
+        XCTAssertFalse(doneNotice(target: raceTarget).continuable, "race targets must not be continuable")
+        XCTAssertFalse(doneNotice(target: nil).continuable)
+
+        var notifier = AgentNotifier(host: host)
+        _ = notifier.updateRaces([AttentionRace(id: "r1", ws: "ws-1", workspace: "支付", settled: false)], settings: .init())
+        let settled = posts(notifier.updateRaces([AttentionRace(id: "r1", ws: "ws-1", workspace: "支付", settled: true)], settings: .init()))
+        XCTAssertEqual(settled.count, 1)
+        XCTAssertFalse(settled[0].continuable, "a settled race completion has no managed run queue")
+        XCTAssertNil(AgentContinueNotice(settled[0]))
+    }
+
+    func testUnmanagedDoneRespectsVisibleTerminalsInTickAndWithdrawal() {
+        var n = AgentNotifier(host: host)
+        let run = "unmanaged:term-1"
+
+        // Suppressed in tick() when user is viewing term-1 via visibleTerminals.
+        update(&n, [agent("working", run: run)], now: t0, visibleTerminals: ["term-1"])
+        update(&n, [agent("done", run: run)], now: t0.addingTimeInterval(1), visibleTerminals: ["term-1"])
+        XCTAssertEqual(posts(n.tick(now: t0.addingTimeInterval(3))), [],
+                       "tick() must suppress unmanaged done while its terminal is visible")
+
+        // Fires when not visible, then withdraws when terminal becomes visible.
+        update(&n, [agent("working", run: run)], now: t0.addingTimeInterval(4), visibleTerminals: [])
+        update(&n, [agent("done", run: run)], now: t0.addingTimeInterval(5), visibleTerminals: [])
+        let posted = posts(n.tick(now: t0.addingTimeInterval(7)))
+        XCTAssertEqual(posted.map(\.identifier), ["loom.done.\(host.uuidString).\(run)"])
+        XCTAssertFalse(posted[0].continuable)
+
+        let seen = update(&n, [agent("done", run: run)], now: t0.addingTimeInterval(8), visibleTerminals: ["term-1"])
+        XCTAssertEqual(withdrawn(seen), ["loom.done.\(host.uuidString).\(run)"],
+                       "viewing the unmanaged terminal withdraws its delivered done notice")
+    }
+
+    func testUnmanagedVisibleTerminalsWithdrawsNoticesLeavesErrorGroupAndSuppressesExternalAndSCM() {
+        var n = AgentNotifier(host: host)
+        let u1 = AttentionAgent(run: "unmanaged:term-a", terminal: "term-a", ws: "ws-1", workspace: "支付",
+                                title: "手动 A", state: "working")
+        let u2 = AttentionAgent(run: "unmanaged:term-b", terminal: "term-b", ws: "ws-1", workspace: "支付",
+                                title: "手动 B", state: "working")
+        let u3 = AttentionAgent(run: "unmanaged:term-c", terminal: "term-c", ws: "ws-1", workspace: "支付",
+                                title: "手动 C", state: "working")
+        update(&n, [u1, u2, u3], now: t0)
+
+        let e1 = AttentionAgent(run: "unmanaged:term-a", terminal: "term-a", ws: "ws-1", workspace: "支付",
+                                title: "手动 A", state: "error", errorAt: "e1", error: "upstream timeout")
+        let e2 = AttentionAgent(run: "unmanaged:term-b", terminal: "term-b", ws: "ws-1", workspace: "支付",
+                                title: "手动 B", state: "error", errorAt: "e2", error: "upstream timeout")
+        let e3 = AttentionAgent(run: "unmanaged:term-c", terminal: "term-c", ws: "ws-1", workspace: "支付",
+                                title: "手动 C", state: "error", errorAt: "e3", error: "upstream timeout")
+        let grouped = update(&n, [e1, e2, e3], now: t0.addingTimeInterval(1))
+        let groupID = try? XCTUnwrap(posts(grouped).last?.identifier)
+        XCTAssertNotNil(groupID)
+
+        // Viewing all three unmanaged terminals leaves the error group and withdraws the group notice.
+        let cleared = update(&n, [e1, e2, e3], now: t0.addingTimeInterval(2), visibleTerminals: ["term-a", "term-b", "term-c"])
+        XCTAssertTrue(withdrawn(cleared).contains(groupID ?? ""), "visibleTerminals removes unmanaged runs from error groups")
+
+        // While term-a is visible, externalNotice and scmBuild are suppressed for unmanaged:term-a.
+        XCTAssertEqual(n.externalNotice(.autoResumeStopped, agent: e1, identity: "ext-1", settings: .init()), [])
+        XCTAssertEqual(n.scmBuild(agent: e1, build: "b1", ok: false, title: "SCM 失败", body: "err", settings: .init()), [])
+
+        // Leaving term-a allows them through; viewing term-a withdraws them.
+        update(&n, [e1], now: t0.addingTimeInterval(3), visibleTerminals: [])
+        let extPosted = posts(n.externalNotice(.autoResumeStopped, agent: e1, identity: "ext-1", settings: .init()))
+        let scmPosted = posts(n.scmBuild(agent: e1, build: "b1", ok: false, title: "SCM 失败", body: "err", settings: .init()))
+        XCTAssertEqual(extPosted.count, 1)
+        XCTAssertEqual(scmPosted.count, 1)
+
+        let seenAgain = update(&n, [e1], now: t0.addingTimeInterval(4), visibleTerminals: ["term-a"])
+        XCTAssertTrue(withdrawn(seenAgain).contains(extPosted[0].identifier))
+        XCTAssertTrue(withdrawn(seenAgain).contains(scmPosted[0].identifier))
+
+        // Empty terminal must never match an empty string in visibleTerminals.
+        let emptyTerm = AttentionAgent(run: "unmanaged:", terminal: "", ws: "ws-1", workspace: "支付",
+                                       title: "空终端", state: "working")
+        update(&n, [emptyTerm], now: t0.addingTimeInterval(5), visibleTerminals: [""])
+        let emptyDone = AttentionAgent(run: "unmanaged:", terminal: "", ws: "ws-1", workspace: "支付",
+                                       title: "空终端", state: "done")
+        update(&n, [emptyDone], now: t0.addingTimeInterval(6), visibleTerminals: [""])
+        XCTAssertEqual(posts(n.tick(now: t0.addingTimeInterval(8))).count, 1)
+    }
 }

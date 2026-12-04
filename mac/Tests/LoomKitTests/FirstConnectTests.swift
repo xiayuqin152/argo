@@ -172,8 +172,9 @@ final class BackgroundUpgradeTests: XCTestCase {
         let window = try LoomSource.read("LoomWindow.swift")
         let callbacks = try LoomSource.slice(window, from: "private func installCallbacks(", to: "guard isPage else { return }")
         XCTAssertTrue(callbacks.contains("session.onBackgroundStatus = { [weak self] text in"))
-        XCTAssertTrue(callbacks.contains("!self.closed, self.pageLoaded, self.focusedHost == id"), "only the uploading host owns the visible strip")
-        XCTAssertTrue(callbacks.contains("if let text { self.showStatus(text, busy: true, retry: false) } else { self.clearPageStatus() }"))
+        XCTAssertTrue(callbacks.contains("guard let self, !self.closed, self.pageLoaded else { return }"), "status updates and nil clears are routed per hostID, never dropped on focus switch")
+        XCTAssertFalse(callbacks.contains("self.focusedHost == id"), "background upgrade status must not drop clears or updates when unfocused:\n\(callbacks)")
+        XCTAssertTrue(callbacks.contains("if let text { self.showStatus(text, busy: true, retry: false, hostID: id) } else { self.clearPageStatus(hostID: id) }"))
         let changed = try LoomSource.slice(window, from: "private func sessionChanged(_ id: UUID)", to: "private func setFocusedHost(")
         XCTAssertFalse(changed.contains("clearPageStatus()") || changed.contains("showStatus("), "unrelated session changes leave the upload strip intact")
         // The page follows new server code through the shared reload gate (N3).

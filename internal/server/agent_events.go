@@ -13,6 +13,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
 	"loom/internal/events"
 	"loom/internal/ptyd"
 )
@@ -389,7 +390,10 @@ type unmanagedFingerprint struct {
 	cwd                string
 	title              string
 	state              string
+	unread             bool
+	waitingIDs         string
 	hasAsk             bool
+	askQuestionID      string
 	backgroundCommands int
 	workflows          string
 	activeMembers      int
@@ -407,8 +411,13 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 		cwd:                u.CWD,
 		title:              u.Title,
 		state:              u.State,
+		unread:             u.Unread,
+		waitingIDs:         strings.Join(u.WaitingIDs, "\x00"),
 		hasAsk:             u.Ask != nil,
 		backgroundCommands: u.BackgroundCommands,
+	}
+	if u.Ask != nil {
+		fp.askQuestionID = u.Ask.QuestionID
 	}
 	if u.Session != nil {
 		fp.sessionID = u.Session.ID
@@ -489,14 +498,36 @@ func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.
 			info = matcher.resolve(info, "")
 		}
 		var u *terminalUnmanaged
+		var snap *model.Snapshot
 		if cached, ok := polled[info.ID]; ok {
 			u = cached
 		} else {
 			procs := h.s.terminalObservations.foreground(info, providers.ForegroundProcesses)
-			u = h.s.unmanagedPollRead(info, procs)
+			var proven *unmanagedNative
+			u, proven = h.s.unmanagedReadWith(info, procs, true)
+			if proven != nil {
+				snap = proven.Snap
+			}
 		}
 		if u == nil {
 			continue
+		}
+		if u.State == string(state.Waiting) && u.WaitingIDs == nil && u.waitingCurrent == nil && (u.Ask == nil || u.Ask.QuestionID == "") && h.s != nil {
+			if snap == nil && u.Session != nil && h.s.ctx != nil {
+				if o := h.s.terminalObservations.entry(info.ID); o != nil {
+					o.mu.Lock()
+					ms, msOK := o.session, o.sessionOK && o.sessionPID == info.PID
+					o.mu.Unlock()
+					if msOK {
+						if s0, ok := h.s.manualTails.SnapshotContext(h.s.ctx, ms); ok {
+							snap = &s0
+						}
+					}
+				}
+			}
+			u.waitingCurrent = h.s.manualWaitingIDs(info, u, signalOwner(u.ownerPID, u.ownerStart), snap)
+			u.WaitingIDs = h.s.terminalObservations.waiting(info.ID, u.waitingCurrent, nil)
+			u.Unread = len(u.WaitingIDs) > 0
 		}
 		seen[info.ID] = true
 		fp := fingerprintUnmanaged(info.WS, u)
@@ -600,6 +631,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 				if endedAgentOf(info) != nil {
 					if !shells[run] {
 						shells[run] = true
+						knownWS[run] = info.WS
 						h.ptyExited(run)
 						// A state revision alone does not make the page re-read
 						// terminals. This lifecycle event turns the existing pane

@@ -303,11 +303,12 @@ func browserCommand(args []string) error {
 	return firstErr
 }
 
-// browserCall follows macCall's transport budget pattern. Only an explicit
-// navigation timeout changes the control deadline; WithTimeout preserves a
+// browserCall follows macCall's transport budget pattern. Operations that can
+// outlive control.Call's default 10-minute deadline (ask-user, wait, explicit
+// navigation waits) extend the control deadline; WithTimeout preserves a
 // caller's earlier deadline and cancellation.
 func browserCall(ctx context.Context, p browser.Params) (json.RawMessage, error) {
-	timeout, err := browser.NavigationCallTimeout(p)
+	timeout, err := browser.CallTimeout(p)
 	if err != nil {
 		return nil, err
 	}

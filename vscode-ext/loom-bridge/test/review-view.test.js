@@ -1456,3 +1456,33 @@ test('WPBV-08: renderDocumentComments exits before docNotes() on non-repo docume
   handlers.accept();
   assert.equal(fires, 1, 'accept flushes pending filter rebuild once');
 });
+
+test('setViewed fires changed immediately on checkbox toggle, rolls back on error, and markViewedAndNext avoids duplicate fire', async () => {
+  const { vscode, rv } = navView();
+  let fires = 0;
+  rv.changed.fire = () => { fires++; };
+  const marks = [];
+  rv.client.setViewed = async (repo, head, p, on) => { marks.push([repo, p, on]); };
+
+  const el = { group: rv.groups[0], file: rv.groups[0].files[0] };
+  assert.equal(rv.groups[0].viewed.has(el.file.path), false);
+  await rv.setViewed(el, true);
+  assert.equal(rv.groups[0].viewed.has(el.file.path), true);
+  assert.equal(fires, 1, 'checkbox toggle fires changed once');
+  assert.deepEqual(marks, [['/w/a', 'src/a.go', true]]);
+
+  // Error rolls back viewed state and fires changed again so the UI reverts.
+  rv.client.setViewed = async () => { throw new Error('保存失败'); };
+  await rv.setViewed(el, false);
+  assert.equal(rv.groups[0].viewed.has(el.file.path), true, 'rolled back to viewed');
+  assert.equal(fires, 3, 'optimistic update + rollback fire');
+  assert.match(String(vscode.window.errors.at(-1)[0]), /标记已看/);
+
+  // markViewedAndNext delegates changed.fire() to setViewed without double-firing.
+  fires = 0;
+  rv.client.setViewed = async () => {};
+  rv.current = { repo: '/w/a', path: 'z.go' };
+  await rv.markViewedAndNext();
+  assert.equal(rv.groups[0].viewed.has('z.go'), true);
+  assert.equal(fires, 1, 'markViewedAndNext fires changed once');
+});

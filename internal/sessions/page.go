@@ -57,6 +57,8 @@ type Page struct {
 	// readable prompt before it is not proven to be the latest prompt.
 	SkippedEnd int64
 	chat       bool
+	nav        bool
+	navRole    string
 	scanLimit  int64
 }
 
@@ -92,8 +94,29 @@ func (p Page) Entries() (entries, steps []model.Entry) {
 }
 
 func (p *Page) dedupChatUserPrompts() {
+	p.dedupChatUserPromptsAt(-1)
+}
+
+func (p *Page) dedupChatUserPromptsAt(preserveOffset int64) {
 	if !p.chat || len(p.Records) < 2 {
 		return
+	}
+	var targetIDs map[string]bool
+	if preserveOffset >= 0 {
+		for _, rec := range p.Records {
+			if rec.Offset != preserveOffset {
+				continue
+			}
+			for _, it := range rec.Chat {
+				if base := chatUserPromptBaseID(it); base != "" {
+					if targetIDs == nil {
+						targetIDs = map[string]bool{}
+					}
+					targetIDs[base] = true
+				}
+			}
+			break
+		}
 	}
 	seen := map[string]bool{}
 	out := p.Records[:0]
@@ -102,7 +125,7 @@ func (p *Page) dedupChatUserPrompts() {
 		kept := rec.Chat[:0]
 		for _, it := range rec.Chat {
 			if base := chatUserPromptBaseID(it); base != "" {
-				if seen[base] {
+				if seen[base] || (rec.Offset != preserveOffset && targetIDs[base]) {
 					continue
 				}
 				recordIDs = append(recordIDs, base)
@@ -135,8 +158,10 @@ func ReadPage(ctx context.Context, engine, path string, before int64, messages i
 }
 
 // ReadChatPage reuses the complete-record pagination with rich native blocks.
+// It keeps the legacy pageSteps window size so existing unbounded chat clients
+// keep their page boundary contract while bounded/around paths pass narrower limits.
 func ReadChatPage(ctx context.Context, engine, path string, before int64) (Page, error) {
-	return readPage(ctx, engine, path, before, PageMessages, true)
+	return readPage(ctx, engine, path, before, pageSteps, true)
 }
 func readPage(ctx context.Context, engine, path string, before int64, messages int, chat bool) (Page, error) {
 	return readPageBudget(ctx, engine, path, before, messages, chat, pageScanBytes)
@@ -166,7 +191,7 @@ func ReadPageAfter(ctx context.Context, engine, path string, after int64, messag
 	return readPageAfter(ctx, engine, path, after, messages, false)
 }
 func ReadChatPageAfter(ctx context.Context, engine, path string, after int64) (Page, error) {
-	return readPageAfter(ctx, engine, path, after, PageMessages, true)
+	return readPageAfter(ctx, engine, path, after, pageSteps, true)
 }
 func readPageAfter(ctx context.Context, engine, path string, after int64, messages int, chat bool) (Page, error) {
 	return readPageAfterBudget(ctx, engine, path, after, messages, chat, pageScanBytes)
@@ -228,7 +253,7 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 	before.Size = after.Size
 	before.Skipped += after.Skipped
 	before.SkippedEnd = max(before.SkippedEnd, after.SkippedEnd)
-	before.dedupChatUserPrompts()
+	before.dedupChatUserPromptsAt(offset)
 	return before, nil
 }
 
@@ -295,14 +320,20 @@ func checkCursor(f *os.File, at, size int64) error {
 	return nil
 }
 
-func recordWanted(engine string, chat bool, head []byte) bool {
-	if chat {
+func recordWanted(engine string, p *Page, head []byte) bool {
+	if p.nav {
+		return navRecordWanted(engine, p.navRole, head)
+	}
+	if p.chat {
 		return providers.ChatRecordWanted(engine, head)
 	}
 	return providers.SessionRecordWanted(engine, head)
 }
 
 func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRecord, bool, error) {
+	if p.nav {
+		return decodeNavPageRecord(engine, p.navRole, start, line)
+	}
 	var o map[string]any
 	if json.Unmarshal(line, &o) != nil {
 		return PageRecord{}, false, nil
@@ -340,7 +371,7 @@ func pageRecordBytes(engine string, start int64, line []byte, p *Page) (PageReco
 		return PageRecord{}, false, io.ErrUnexpectedEOF
 	}
 	head := line[:min(len(line), pageHead)]
-	if !recordWanted(engine, p.chat, head) {
+	if !recordWanted(engine, p, head) {
 		return PageRecord{}, false, nil
 	}
 	if n > maxRecord {
@@ -369,7 +400,7 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 		if head[len(head)-1] != '\n' {
 			return PageRecord{}, false, io.ErrUnexpectedEOF
 		}
-		if !recordWanted(engine, p.chat, head) {
+		if !recordWanted(engine, p, head) {
 			return PageRecord{}, false, nil
 		}
 		if n > maxRecord {
@@ -381,7 +412,7 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 		copy(line, head)
 		return decodePageRecord(engine, start, line, p)
 	}
-	wanted := recordWanted(engine, p.chat, head)
+	wanted := recordWanted(engine, p, head)
 	if !wanted || n > maxRecord {
 		// Even an undecoded tool/oversized record must still end at a real LF.
 		var tail [1]byte
@@ -409,6 +440,16 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 	return decodePageRecord(engine, start, line, p)
 }
 
+func chatMessageCount(items []providers.ChatItem) int {
+	n := 0
+	for _, it := range items {
+		if it.Type == "message" {
+			n++
+		}
+	}
+	return n
+}
+
 func pageFull(found, steps, messages int, scanned, budget int64) bool {
 	return found >= messages || steps >= pageSteps || scanned >= budget
 }
@@ -417,6 +458,10 @@ func pageFull(found, steps, messages int, scanned, budget int64) bool {
 // budget counts bytes read, so one huge tool output ends a page early; a page
 // always moves past at least one record boundary, so paging makes progress.
 func readBackward(ctx context.Context, f *os.File, engine string, p *Page, messages int) error {
+	return readBackwardBuf(ctx, f, engine, p, messages, nil)
+}
+
+func readBackwardBuf(ctx context.Context, f *os.File, engine string, p *Page, messages int, buf []byte) error {
 	var rev []PageRecord
 	found, steps := 0, 0
 	end := p.Start // the record being looked for ends here
@@ -441,14 +486,23 @@ func readBackward(ctx context.Context, f *os.File, engine string, p *Page, messa
 		}
 		if ok {
 			rev = append(rev, r)
-			found += len(r.Entries)
-			steps += len(r.Chat)
-			steps += len(r.Steps)
+			if p.chat {
+				found += chatMessageCount(r.Chat)
+				steps += len(r.Chat)
+			} else {
+				found += len(r.Entries)
+				steps += len(r.Steps)
+			}
 		}
 		end = start
 		return nil
 	}
-	buf := make([]byte, min(pos, pageChunk))
+	wantBuf := min(pos, pageChunk)
+	if int64(len(buf)) < wantBuf {
+		buf = make([]byte, wantBuf)
+	} else {
+		buf = buf[:wantBuf]
+	}
 	for end > 0 && !full() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -513,14 +567,20 @@ func readRecordLength(r *bufio.Reader) (int64, error) {
 
 // readForward walks the records from p.End on.
 func readForward(ctx context.Context, f *os.File, engine string, p *Page, messages int) error {
+	return readForwardReader(ctx, f, engine, p, messages, nil)
+}
+
+func readForwardReader(ctx context.Context, f *os.File, engine string, p *Page, messages int, r *bufio.Reader) error {
 	found, steps := 0, 0
 	if p.End >= p.Size || pageFull(found, steps, messages, p.End-p.Start, p.scanLimit) {
 		return nil
 	}
-	if _, err := f.Seek(p.End, io.SeekStart); err != nil {
-		return err
+	if r == nil {
+		if _, err := f.Seek(p.End, io.SeekStart); err != nil {
+			return err
+		}
+		r = bufio.NewReaderSize(f, int(min(p.Size-p.End, pageChunk)))
 	}
-	r := bufio.NewReaderSize(f, int(min(p.Size-p.End, pageChunk)))
 	for p.End < p.Size && !pageFull(found, steps, messages, p.End-p.Start, p.scanLimit) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -565,9 +625,13 @@ func readForward(ctx context.Context, f *os.File, engine string, p *Page, messag
 		}
 		if ok {
 			p.Records = append(p.Records, rec)
-			found += len(rec.Entries)
-			steps += len(rec.Chat)
-			steps += len(rec.Steps)
+			if p.chat {
+				found += chatMessageCount(rec.Chat)
+				steps += len(rec.Chat)
+			} else {
+				found += len(rec.Entries)
+				steps += len(rec.Steps)
+			}
 		}
 		p.End += n
 	}

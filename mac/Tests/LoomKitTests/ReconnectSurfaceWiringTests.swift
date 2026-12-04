@@ -7,10 +7,16 @@ final class ReconnectSurfaceWiringTests: XCTestCase {
     private func window() throws -> String { try LoomSource.read("LoomWindow.swift") }
 
     func testStatusGoesToThePageStripWhenAPageIsLoaded() throws {
-        let show = try LoomSource.slice(try window(), from: "private func showStatus(", to: "private func clearPageStatus()")
+        let show = try LoomSource.slice(try window(), from: "private func showStatus(", to: "private func clearPageStatus(")
         XCTAssertTrue(show.contains("guard !pageLoaded else {"), show)
-        XCTAssertTrue(show.contains("NativeBridge.shellStatus(text, busy: busy, retry: retry)"), show)
+        XCTAssertTrue(show.contains("pageStatusHosts.insert(target)"), show)
+        XCTAssertTrue(show.contains("NativeBridge.shellStatus(text, busy: busy, retry: retry, hostID: target)"), show)
+        XCTAssertTrue(show.contains("guard target == self.hostID else { return }"), show)
         XCTAssertFalse(show.contains("overlay.isHidden = false"), "the overlay is only reached through showOverlay:\n\(show)")
+
+        let clear = try LoomSource.slice(try window(), from: "private func clearPageStatus(", to: "private func showOverlay(")
+        XCTAssertTrue(clear.contains("guard pageStatusHosts.remove(target) != nil else { return }"), clear)
+        XCTAssertTrue(clear.contains("NativeBridge.shellStatus(nil, hostID: target)"), clear)
     }
 
     func testAConnectPassDoesNotCoverOrSuspendALoadedPage() throws {
@@ -48,5 +54,22 @@ final class ReconnectSurfaceWiringTests: XCTestCase {
         XCTAssertTrue(load.contains("showOverlay(\"正在打开工作区…\""), "replacing the document is the one covered case:\n\(load)")
         XCTAssertTrue(load.contains("pageCredential = LocalRuntimePageCredential(port: session.localPort, token: token)"),
                       "remote pages record their credential too:\n\(load)")
+    }
+
+    func testPageWatchdogPausesDuringJSModalPanelsAndResetsOnLoad() throws {
+        let source = try window()
+        XCTAssertTrue(source.contains("private var jsModalPanelCount = 0"), "tracks active JS modal sheets")
+        let active = try LoomSource.slice(source, from: "private var watchdogActive: Bool", to: "private func watchdogTick()")
+        XCTAssertTrue(active.contains("pageLoaded") && active.contains("jsModalPanelCount == 0"), active)
+        let load = try LoomSource.slice(source, from: "private func load()", to: "webView.load(")
+        XCTAssertTrue(load.contains("handleWatchdog(watchdog.reset(now: Date()))"), load)
+        let jsPanels = try LoomSource.slice(source, from: "runJavaScriptAlertPanelWithMessage", to: "private func showAlert(_ alert: NSAlert")
+        XCTAssertTrue(jsPanels.contains("showJSModalAlert(alert)"), jsPanels)
+        XCTAssertEqual(jsPanels.components(separatedBy: "showJSModalAlert(alert)").count - 1, 3,
+                       "alert, confirm and prompt must all pause the watchdog:\n\(jsPanels)")
+        XCTAssertTrue(jsPanels.contains("jsModalPanelCount += 1"), jsPanels)
+        XCTAssertTrue(jsPanels.contains("if jsModalPanelCount == 1"), jsPanels)
+        XCTAssertTrue(jsPanels.contains("handleWatchdog(watchdog.tick(now: Date(), active: false))"), jsPanels)
+        XCTAssertTrue(jsPanels.contains("defer { jsModalPanelCount = max(0, jsModalPanelCount - 1) }"), jsPanels)
     }
 }

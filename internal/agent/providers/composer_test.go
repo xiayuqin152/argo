@@ -617,6 +617,13 @@ func TestComposerZeroAllocsOnLargeCJKScreen(t *testing.T) {
 	codexLines[138] = rule
 	codexLines[139] = "  ? for shortcuts"
 
+	borderlessCodexLines := append([]string(nil), lines...)
+	borderlessCodexLines[135] = ""
+	borderlessCodexLines[136] = "› 请检查这句提示："
+	borderlessCodexLines[137] = "  Do you want to proceed?"
+	borderlessCodexLines[138] = ""
+	borderlessCodexLines[139] = "  ? for shortcuts"
+
 	checks := []struct {
 		name string
 		fn   func()
@@ -679,6 +686,16 @@ func TestComposerZeroAllocsOnLargeCJKScreen(t *testing.T) {
 		{"DialogShown(claude)", func() {
 			if DialogShown("claude", lines) {
 				t.Fatal("expected no dialog")
+			}
+		}},
+		{"DialogShown(codex borderless draft)", func() {
+			if DialogShown("codex", borderlessCodexLines) {
+				t.Fatal("expected no dialog on borderless codex draft")
+			}
+		}},
+		{"CodexInputBoxOpen(borderless draft)", func() {
+			if !CodexInputBoxOpen(borderlessCodexLines) {
+				t.Fatal("expected open borderless codex input box")
 			}
 		}},
 		{"ComposerRunning(codex)", func() {
@@ -780,6 +797,35 @@ func TestComposerClaudeInputBoxOpenAndIndentedRows(t *testing.T) {
 	}
 	if DialogShown("codex", []string{rule, "› check this:", "  Do you want to proceed?", rule, "  ? for shortcuts"}) {
 		t.Fatal("DialogShown(codex) false-triggered on closed boxed draft quoting dialog text")
+	}
+	// Borderless Codex multi-line/wrapped drafts with positive footer closure
+	// must not false-trigger DialogShown, while unclosed/unindented/menu/status
+	// rows or dialogs below the footer still trigger DialogShown == true.
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"borderless draft quoting do you want to with shortcuts footer", []string{"› check this:", "  Do you want to proceed?", "", "  ? for shortcuts"}, false},
+		{"borderless wrapped draft quoting enter/esc with model footer", []string{"› review this message:", "  Press enter to confirm or esc to cancel", "  gpt-5.4 high · 95% left · ~/repo"}, false},
+		{"borderless draft without closing footer still triggers", []string{"› check this:", "  Do you want to proceed?"}, true},
+		{"borderless unindented text before footer still triggers", []string{"› run command", "Do you want to proceed?", "  ? for shortcuts"}, true},
+		{"borderless indented menu choice before footer still triggers", []string{"› run command", "  Do you want to proceed?", "  › 1. Yes, proceed (y)", "    2. No", "  ? for shortcuts"}, true},
+		{"borderless slash menu row before footer still triggers", []string{"› /model", "  /model  Choose model", "  Do you want to proceed?", "  ? for shortcuts"}, true},
+		{"borderless composer status row before footer still triggers", []string{"› run command", "  • Ran go test", "  Do you want to proceed?", "  ? for shortcuts"}, true},
+		{"borderless placeholder with dialog before footer still triggers", []string{"› Ask Codex to do anything", "  Do you want to proceed?", "  ? for shortcuts"}, true},
+		{"dialog below borderless footer still triggers", []string{"› draft", "  line 2", "  ? for shortcuts", "Do you want to proceed?"}, true},
+		{"dialog hint sharing footer row still triggers", []string{"› draft", "  line 2", "  Esc to cancel · ? for shortcuts"}, true},
+	} {
+		if got := DialogShown("codex", tc.lines); got != tc.want {
+			t.Errorf("DialogShown(codex, %s): got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if !CodexInputBoxOpen([]string{"› review:", "  Do you want to proceed?", "", "  ? for shortcuts"}) {
+		t.Fatal("CodexInputBoxOpen rejected borderless draft quoting dialog phrase")
+	}
+	if !ComposerInBox("codex", []string{"› review:", "  Do you want to proceed?", "", "  ? for shortcuts"}, 10, 1) {
+		t.Fatal("ComposerInBox(codex) rejected borderless draft quoting dialog phrase")
 	}
 
 	// CodexInputBoxOpen supports both boxed and borderless Codex composers while

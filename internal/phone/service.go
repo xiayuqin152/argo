@@ -40,7 +40,8 @@ type Service struct {
 	screenshots chan struct{}
 	shotOnce    sync.Once
 	// opening shares one channel open between concurrent callers.
-	opening socketFlight
+	opening    socketFlight
+	iosOpening socketFlight
 	// StateDir is loomd's state directory; the takeovers are kept under it
 	// (FT157-02). Empty keeps them in memory only.
 	StateDir string
@@ -577,21 +578,68 @@ func validate(p Request) error {
 	return usage("未知的手机操作 %q", p.Op)
 }
 
-func (s *Service) runIOS(ctx context.Context, p Request) (any, error) {
+func (s *Service) iosSocket(ctx context.Context) (string, error) {
 	if s.Channels == nil {
-		return nil, disconnected("iOS 通道")
+		return "", disconnected("iOS 通道")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	info, err := s.Channels.Open(ctx, channel.Spec{Name: channel.USBMux, Kind: channel.USBMux, Target: channel.USBMuxTarget})
+	if socket, ok := s.readyIOSSocket(); ok {
+		return socket, nil
+	}
+	start := time.Now()
+	socket, err := s.iosOpening.do(ctx, s.openIOSSocket)
+	if err != nil && err == ctx.Err() && errors.Is(err, context.DeadlineExceeded) {
+		return "", macConnectTimeoutError(time.Since(start))
+	}
+	return socket, err
+}
+
+func (s *Service) readyIOSSocket() (string, bool) {
+	info, ok := s.Channels.Get(channel.USBMux)
+	if ok && info.State == "ready" && info.Error == "" && info.Socket != "" {
+		return info.Socket, true
+	}
+	return "", false
+}
+
+func (s *Service) openIOSSocket(ctx context.Context) (string, error) {
+	if socket, ok := s.readyIOSSocket(); ok {
+		return socket, nil
+	}
+	spec := channel.Spec{Name: channel.USBMux, Kind: channel.USBMux, Target: channel.USBMuxTarget}
+	if info, ok := s.Channels.Get(channel.USBMux); ok {
+		// Reuse the existing usbmux spec so an existing TCP listener or label
+		// is preserved instead of failing with a conflicting-spec usage error.
+		spec = info.Spec
+	}
+	info, err := s.Channels.Open(ctx, spec)
+	if err != nil {
+		return "", explain(err)
+	}
+	if socket, ok := s.readyIOSSocket(); ok {
+		return socket, nil
+	}
+	if info.Socket != "" {
+		return info.Socket, nil
+	}
+	return "", disconnected("iOS 通道")
+}
+
+func (s *Service) runIOS(ctx context.Context, p Request) (any, error) {
+	socket, err := s.iosSocket(ctx)
 	if err != nil {
 		return nil, err
 	}
-	client := iosdevice.NewScreenshotClient(info.Socket)
+	timeout := 30 * time.Second
+	if p.Op == "screenshot" {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := iosdevice.NewScreenshotClient(socket)
 	if p.Op == "devices" {
 		devices, err := client.Devices(ctx)
 		if err != nil {
-			return nil, err
+			return nil, opError(err, timeout)
 		}
 		serials := make([]string, len(devices))
 		for i, d := range devices {
@@ -606,23 +654,23 @@ func (s *Service) runIOS(ctx context.Context, p Request) (any, error) {
 	}
 	release, err := s.screenshotSlot(ctx)
 	if err != nil {
-		return nil, err
+		return nil, opError(err, timeout)
 	}
 	defer release()
 	data, err := client.Capture(ctx, p.Serial)
 	if err != nil {
-		return nil, err
+		return nil, opError(err, timeout)
 	}
 	data, img, width, height, err := iosdevice.NormalizeScreenshot(data)
 	if err != nil {
-		return nil, err
+		return nil, opError(err, timeout)
 	}
 	if p.Original {
 		return map[string]any{"image": base64.StdEncoding.EncodeToString(data), "format": "png", "deviceWidth": width, "deviceHeight": height, "width": width, "height": height, "scale": 1, "platform": "ios"}, nil
 	}
 	fit, err := fitScreenshot(data, img)
 	if err != nil {
-		return nil, err
+		return nil, opError(err, timeout)
 	}
 	return map[string]any{"image": base64.StdEncoding.EncodeToString(fit.Data), "format": fit.Format, "deviceWidth": width, "deviceHeight": height, "width": fit.Width, "height": fit.Height, "scale": fit.Scale, "platform": "ios"}, nil
 }

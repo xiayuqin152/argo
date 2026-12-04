@@ -265,12 +265,23 @@ public enum AttentionQueue {
     }
 
     public static func order(_ hosts: [(host: UUID, asking: Bool, agents: [AttentionAgent])], now: Date) -> [AttentionTarget] {
+        order(hosts.map { ($0.host, $0.asking, $0.agents, [] as [AttentionQuestion]) }, now: now)
+    }
+
+    public static func order(_ hosts: [(host: UUID, asking: Bool, agents: [AttentionAgent], waiting: [AttentionQuestion])], now: Date) -> [AttentionTarget] {
         var rows: [(target: AttentionTarget, rank: Int, expiry: Date, at: Date, i: Int)] = []
-        for (host, asking, agents) in hosts {
+        for (host, asking, agents, waiting) in hosts {
+            var browserTabByRun: [String: String] = [:]
+            for q in waiting where q.isBrowser && q.needsReminder {
+                if let tab = q.tab, !tab.isEmpty, browserTabByRun[q.run] == nil {
+                    browserTabByRun[q.run] = tab
+                }
+            }
             for a in agents where !a.terminal.isEmpty {
                 let (r, startedAt) = rankAndStartedAt(a, asking: asking, now: now)
                 guard r > 0 else { continue }
-                rows.append((AttentionTarget(host: host, ws: a.ws, run: a.run, terminal: a.terminal), r,
+                let tab = a.state == "waiting" ? browserTabByRun[a.run] : nil
+                rows.append((AttentionTarget(host: host, ws: a.ws, run: a.run, terminal: a.terminal, tab: tab), r,
                              CacheSoon.date(a.cacheExpiresAt).flatMap { $0 > now ? $0 : nil } ?? .distantFuture,
                              startedAt ?? .distantFuture, rows.count))
             }

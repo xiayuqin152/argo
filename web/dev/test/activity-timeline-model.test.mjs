@@ -43,6 +43,17 @@ test('timeWindow 默认 2 小时、今天从本地零点开始', () => {
   const wc = timeWindow('custom', now, { from: at(0), to: at(9) });
   assert.equal(wc.from, at(0));
   assert.equal(wc.to, at(9));
+  // 带偏移量的 RFC3339 原样透传；datetime-local 转为 ISO RFC3339。
+  const wOffset = timeWindow('custom', now, { from: '2026-11-10T09:00:00+08:00', to: '2026-11-10T10:30:00+08:00' });
+  assert.equal(wOffset.from, '2026-11-10T09:00:00+08:00');
+  assert.equal(wOffset.to, '2026-11-10T10:30:00+08:00');
+  const wLocal = timeWindow('custom', now, { from: '2026-11-10T09:30', to: '2026-11-10T11:45' });
+  assert.equal(wLocal.from, new Date('2026-11-10T09:30').toISOString());
+  assert.equal(wLocal.to, new Date('2026-11-10T11:45').toISOString());
+  // 空或非法自定义时间安全回退。
+  const wInvalid = timeWindow('custom', now, { from: 'not-a-date', to: 'bad' });
+  assert.equal(wInvalid.from, '');
+  assert.equal(wInvalid.to, now.toISOString());
 });
 
 test('cmpEvents 按时间再按稳定 id 定序', () => {

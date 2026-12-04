@@ -105,8 +105,17 @@ final class NativeBridgeTests: XCTestCase {
         XCTAssertTrue(shown.contains(#""retry":true"#), shown)
         XCTAssertTrue(shown.contains(#""busy":false"#), shown)
         XCTAssertTrue(shown.contains("自动重连已停止") && shown.contains("。\\n原因"), shown)
+        XCTAssertFalse(shown.contains(#""hostID""#), "hostID is omitted when nil:\n\(shown)")
         let cleared = NativeBridge.shellStatus(nil)
         XCTAssertTrue(cleared.contains(#""text":null"#), cleared)
+        XCTAssertFalse(cleared.contains(#""hostID""#), cleared)
+
+        let remoteShown = NativeBridge.shellStatus("正在后台升级远程上的 Argo…", busy: true, retry: false, hostID: beta)
+        XCTAssertTrue(remoteShown.contains(#""hostID":"\#(beta.uuidString.lowercased())""#), remoteShown)
+        XCTAssertTrue(remoteShown.contains(#""busy":true"#), remoteShown)
+        let remoteCleared = NativeBridge.shellStatus(nil, hostID: beta)
+        XCTAssertTrue(remoteCleared.contains(#""text":null"#), remoteCleared)
+        XCTAssertTrue(remoteCleared.contains(#""hostID":"\#(beta.uuidString.lowercased())""#), remoteCleared)
     }
 
     private func node() throws -> String {

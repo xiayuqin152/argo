@@ -119,12 +119,45 @@
     return { kind: 'blocked', path, noScripts: sandbox !== null && !/\ballow-scripts\b/.test(sandbox) };
   }
 
+  // Every <iframe> / <frame> under root, descending through open shadow roots
+  // and assigned <slot> elements in the same tree order as Playwright's
+  // ariaSnapshot traversal.
+  function queryFramesDeep(root) {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      if (node.nodeType === 1) {
+        if (node.localName === 'iframe' || node.localName === 'frame') {
+          out.push(node);
+          return;
+        }
+        const assigned = node.localName === 'slot' && typeof node.assignedNodes === 'function' ? node.assignedNodes() : [];
+        if (assigned.length) {
+          for (const child of assigned) if (child.nodeType === 1) visit(child);
+          return;
+        }
+      }
+      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+        if (!child.assignedSlot) visit(child);
+      }
+      if (node.shadowRoot) {
+        for (let child = node.shadowRoot.firstElementChild; child; child = child.nextElementSibling) {
+          visit(child);
+        }
+      }
+    };
+    visit(root);
+    return out;
+  }
+
   // The <iframe> element of win[index] inside win's document (same origin).
   function iframeAt(win, index) {
     let child, doc;
     try { child = win[index]; doc = win.document; } catch { return null; }
     if (!child || !doc) return null;
-    for (const el of doc.querySelectorAll('iframe, frame')) {
+    for (const el of queryFramesDeep(doc)) {
       try { if (el.contentWindow === child) return el; } catch { /* detached */ }
     }
     return null;
@@ -925,16 +958,32 @@
     return { lines: out, added, removed };
   }
 
+  // True when el (or a descendant in its tree scope) holds focus in its own
+  // root and every enclosing shadow host up to el.ownerDocument is active.
+  function isElementFocusedDeep(el) {
+    if (!el || !el.isConnected) return false;
+    let cur = el;
+    let root = cur.getRootNode();
+    let active = root && root.activeElement;
+    if (!(active === cur || (active && cur.contains(active)))) return false;
+    while (root && root.host) {
+      cur = root.host;
+      root = cur.getRootNode();
+      active = root && root.activeElement;
+      if (active !== cur) return false;
+    }
+    return root === el.ownerDocument;
+  }
+
   // The element has keyboard focus within this instance's documents: its
   // document's focused element, and each local frame on the way is focused
   // in its parent. (Parents in other instances are checked by frameFocused.)
   function focusedIn(target) {
+    if (!isElementFocusedDeep(target)) return false;
     let doc = target.ownerDocument;
-    const active = target.getRootNode().activeElement; // the shadow root's when inside one
-    if (!(active === target || (active && target.contains(active)))) return false;
     while (doc !== document) {
       const frame = doc.defaultView.frameElement;
-      if (!frame || frame.ownerDocument.activeElement !== frame) return false;
+      if (!frame || !isElementFocusedDeep(frame)) return false;
       doc = frame.ownerDocument;
     }
     return true;
@@ -1245,7 +1294,7 @@
       const visit = (key) => {
         const win = localWindow(key);
         if (!win) return;
-        for (const el of win.document.querySelectorAll('iframe, frame')) {
+        for (const el of queryFramesDeep(win.document)) {
           const child = childOf(el, key, remote);
           if (child.kind === 'local') { out.push({ key: child.key, parent: key, url: child.url }); visit(child.key); }
         }
@@ -1623,7 +1672,7 @@
     // in a frame moves the page's focused frame; this checks it did).
     frameFocused(rel, slot) {
       const levels = frameAt(rel || [], slot);
-      return levels.every((el) => el.ownerDocument.activeElement === el);
+      return levels.every((el) => isElementFocusedDeep(el));
     },
 
     // Brings iframe `slot` below `rel` into view, then, if `point` (this

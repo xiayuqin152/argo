@@ -102,7 +102,7 @@ function applyShell(list) {
   rebuild();
   // The shell's list changed (a host connected, dropped, was added): the
   // router learns it a moment later.
-  scheduleRouterRead();
+  scheduleRouterRead({ reset: true });
 }
 
 // Re-reads which hosts the router can route to (also after a focus request, the
@@ -110,26 +110,91 @@ function applyShell(list) {
 // (status bar and the host menu) instead of passing the old directory off as a
 // successful read (L4); the old directory stays usable meanwhile.
 let routerIssue = '';
+const routerCycle = new ReconnectCycle();
+let routerTimer = 0;
+let routerInFlight = 0;
+let routerSeq = 0;
+let routerLastOk = true;
+let routerFollowUp = false;
+let routerPausedRetry = false;
+const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+function clearRouterTimer() {
+  if (routerTimer) { clearTimeout(routerTimer); routerTimer = 0; }
+}
+function hasUnroutedOnlineRemote() {
+  if (!shell) return false;
+  const pageHost = pageHostID();
+  const routed = new Map(router.map((entry) => [entry.id, entry]));
+  return shell.some((h) => h.id !== pageHost && h.state === 'online' && routed.get(h.id)?.state !== 'online');
+}
 export const routerProblem = () => routerIssue;
-export async function readRouter({ skipCatalog = null } = {}) {
+export async function readRouter({ skipCatalog = null, retry = false } = {}) {
+  if (!retry) {
+    routerCycle.reset();
+    routerPausedRetry = false;
+    clearRouterTimer();
+  }
+  if (retry && routerCycle.isExhausted) return false;
+  const my = ++routerSeq;
+  routerInFlight++;
   try {
     const list = await discoverHosts();
-    router = new HostDirectory(list).list();
-    if (routerIssue) { routerIssue = ''; bus.emit('hosts-catalog'); }
+    if (my === routerSeq) {
+      router = new HostDirectory(list).list();
+      routerLastOk = true;
+      if (routerIssue) { routerIssue = ''; bus.emit('hosts-catalog'); }
+    }
     return true;
   } catch (e) {
-    routerIssue = e?.message || '读取远程目录失败';
-    bus.emit('hosts-catalog');
+    if (my === routerSeq) {
+      routerLastOk = false;
+      routerIssue = e?.message || '读取远程目录失败';
+      bus.emit('hosts-catalog');
+    }
     return false;
   } finally {
+    routerInFlight--;
     rebuild(skipCatalog);
+    if (routerInFlight === 0 && routerOn) {
+      if (routerFollowUp) {
+        routerFollowUp = false;
+        routerCycle.reset();
+        if (isHidden()) routerPausedRetry = true;
+        else scheduleRouterRead({ delay: 120, retry: false });
+      } else if (!routerLastOk || hasUnroutedOnlineRemote()) {
+        const failure = routerCycle.recordFailure();
+        if (!failure.exhausted) {
+          if (isHidden()) routerPausedRetry = true;
+          else scheduleRouterRead({ delay: failure.delay, retry: true });
+        }
+      } else {
+        routerCycle.reset();
+        routerPausedRetry = false;
+      }
+    }
   }
 }
-let routerTimer = 0;
-function scheduleRouterRead() {
-  if (!routerOn || routerTimer) return;
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-  routerTimer = setTimeout(() => { routerTimer = 0; void readRouter(); }, 120);
+function scheduleRouterRead({ delay = 120, retry = false, reset = false } = {}) {
+  if (!routerOn) return;
+  if (reset) {
+    routerCycle.reset();
+    routerPausedRetry = false;
+  }
+  if (routerInFlight > 0) {
+    if (!retry) routerFollowUp = true;
+    if (isHidden()) routerPausedRetry = true;
+    return;
+  }
+  if (isHidden()) {
+    routerPausedRetry = true;
+    return;
+  }
+  if (routerTimer) {
+    if (retry) return;
+    clearRouterTimer();
+  }
+  routerPausedRetry = false;
+  routerTimer = setTimeout(() => { routerTimer = 0; void readRouter({ retry }); }, delay);
 }
 
 function rebuild(skipCatalog = null) {
@@ -258,10 +323,31 @@ export async function initHosts({ router: isRouter = false, skipCatalog = null }
   rebuild(skipCatalog);
   if (routerOn) await readRouter({ skipCatalog });
   setInterval(refreshAll, CATALOG_REFRESH_MS);
+  const onRouterReconnect = ({ manual = false } = {}) => {
+    if (!routerOn) return;
+    routerCycle.reset();
+    clearRouterTimer();
+    if (routerInFlight > 0) {
+      routerFollowUp = true;
+      if (!manual && isHidden()) routerPausedRetry = true;
+      return;
+    }
+    if (!manual && isHidden()) { routerPausedRetry = true; return; }
+    routerPausedRetry = false;
+    void readRouter();
+  };
+  bus.on('manual-reconnect', () => onRouterReconnect({ manual: true }));
+  bus.on('transport-reconnect', () => onRouterReconnect({ manual: false }));
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') return;
-      scheduleRouterRead();
+      if (document.visibilityState === 'hidden') {
+        if (routerTimer) { clearRouterTimer(); routerPausedRetry = true; }
+        return;
+      }
+      routerPausedRetry = false;
+      if (!routerCycle.isExhausted && routerInFlight === 0) {
+        scheduleRouterRead({ delay: 120, retry: routerCycle.failureCount > 0 });
+      }
       refreshAll();
     });
   }

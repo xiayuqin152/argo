@@ -9,6 +9,9 @@ import WebKit
 @MainActor
 final class BrowserAutomation {
     private static let loopbackProbeURL = URL(string: "http://127.0.0.1")!
+    private static let scriptlessHistoryOps: Set<String> = [
+        "open", "goto", "ask-user", "back", "forward", "reload", "eval", "dialog", "stop", "close",
+    ]
     private unowned let tabs: BrowserTabsController
     /// The host connection's loomd endpoint, for `upload` downloads.
     private let transfer: FileTransferEndpoint?
@@ -32,7 +35,7 @@ final class BrowserAutomation {
         defer { if controlsBrowser { KeepAwakeCenter.shared.control(.browser, active: false, owner: self) } }
         // historyStep also evaluates page JavaScript before execute(): cover the
         // whole command, not only the later action and its snapshot.
-        let renderView = controlsBrowser ? command.tab.flatMap({ tabs.webView(for: $0) }) : nil
+        let renderView = controlsBrowser ? command.tab.flatMap({ tabs.webView(for: $0, load: command.op != "close") }) : nil
         if let renderView { tabs.holdAgentRender(renderView) }
         defer { if let renderView { tabs.releaseAgentRender(renderView) } }
         let tracked = !command.caller.user && (BrowserRequest.mutating.contains(command.op) || ["ask-user", "open"].contains(command.op))
@@ -57,7 +60,7 @@ final class BrowserAutomation {
                                                  release: { self.tabs.releaseZoom($0) }) {
             do {
                 try gate.check()
-                if tracked {
+                if tracked, Self.scriptlessHistoryOps.contains(command.op) || tabs.pendingDialog(tab)?.blocksScript != true {
                     do { raw = try await historyStep(command) }
                     catch { raw = nil } // The action itself reports stale/blocked targets.
                 }
@@ -73,8 +76,10 @@ final class BrowserAutomation {
                 }
                 if let relocatedHistory { raw = relocatedHistory }
                 if command.op == "type" {
-                    do { raw = try await historyStep(command, finalValue: true) }
-                    catch { raw = nil }
+                    if tabs.pendingDialog(tab)?.blocksScript != true {
+                        do { raw = try await historyStep(command, finalValue: true) }
+                        catch { raw = nil }
+                    }
                 }
                 failure = nil
                 outcome = .success(value)
@@ -171,14 +176,18 @@ final class BrowserAutomation {
 
     private func historyStep(_ command: BrowserCommand, finalValue: Bool = false) async throws -> [String: Any] {
         if ["open", "goto"].contains(command.op) { return ["action": "navigate", "url": command.string("url") ?? "about:blank"] }
-        if ["ask-user", "back", "forward", "reload", "eval", "dialog", "stop"].contains(command.op) {
+        if ["ask-user", "back", "forward", "reload", "eval", "dialog", "stop", "close"].contains(command.op) {
             var args: [String: Any] = [:]
             if command.op == "ask-user" { args["message"] = command.string("message") ?? ""; args["timeout"] = command.args["timeout"] }
             if command.op == "eval" { args["script"] = "{{script}}" }
             if command.op == "dialog" { args["action"] = command.string("action"); if command.args["text"] != nil { args["text"] = "{{dialog_text}}" } }
             return ["action": "command", "op": command.op, "args": args]
         }
-        guard let tab = command.tab, let view = tabs.webView(for: tab) else { throw BrowserError("tab_not_found", "标签已关闭") }
+        guard let tab = command.tab else { throw BrowserError("tab_not_found", "标签已关闭") }
+        guard tabs.pendingDialog(tab)?.blocksScript != true else {
+            throw tabs.pendingDialog(tab)?.pendingError ?? BrowserError("dialog_pending", "页面有待处理的对话框")
+        }
+        guard let view = tabs.webView(for: tab) else { throw BrowserError("tab_not_found", "标签已关闭") }
         let f = frames(view)
         try await f.refresh()
         if command.string("ref") == nil, let x = command.number("x"), let y = command.number("y") {
@@ -1091,9 +1100,9 @@ final class BrowserAutomation {
 
     private func wait(_ r: BrowserRequest, _ view: LoomBrowserView) async throws -> Any {
         try check(view)
-        let timeout = min(120, max(0.1, (r.number("timeout") ?? 30_000) / 1000))
+        let timeout = min(600, max(0.1, (r.number("timeout") ?? 30_000) / 1000))
         if let ms = r.number("ms") {
-            guard ms.isFinite, ms >= 0, ms <= 120_000 else { throw BrowserError.badArgs("wait 的毫秒数要在 0 到 120000 之间") }
+            guard ms.isFinite, ms >= 0, ms <= 600_000 else { throw BrowserError.badArgs("wait 的毫秒数要在 0 到 600000 之间") }
             try await sleep(view, UInt64(ms * 1_000_000))
             return ["waited": ms]
         }

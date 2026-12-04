@@ -157,19 +157,23 @@ type runEnd struct {
 	memory *model.EndMemory
 }
 
-// readSessionRuns reads the run store and the newest runs' records, the
-// records side by side.
-func readSessionRuns() sessionRuns {
+// readSessionRuns reads the run store and, when includeEnd is true, the newest
+// runs' launch runtime and end-note records side by side.
+func readSessionRuns(includeEnd bool) sessionRuns {
 	newest, err := newestRunsBySession()
 	if err != nil {
 		return sessionRuns{err: err}
+	}
+	out := sessionRuns{newest: newest}
+	if !includeEnd {
+		return out
 	}
 	runs := make([]model.Manifest, 0, len(newest))
 	for _, m := range newest {
 		runs = append(runs, m)
 	}
 	records := store.ReadLaunchRuntimes(runs)
-	out := sessionRuns{newest: newest, ended: map[string]runEnd{}}
+	out.ended = map[string]runEnd{}
 	for i, rt := range records {
 		var note model.EndNote
 		if rt.EndTime().IsZero() && rt.LaunchID != "" {
@@ -408,13 +412,18 @@ func (s *Server) sessionViewsWith(ctx context.Context, ws workspace.Workspace, s
 }
 
 func (s *Server) sessionViewsWithAll(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, error) {
+	out, _, err := s.sessionViewsWithList(ctx, ws, scopes, allWorkspaces, q, includeEnd)
+	return out, err
+}
+
+func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, []sessions.Session, error) {
 	var vaultIdx *vaultIndex
 	var wsSharedRoots map[string]string
 	if allWorkspaces {
 		var err error
 		vaultIdx, err = s.vaultDecorator().index()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		// all=1 puts the current workspace ws ahead of Store.List order so a
 		// root shared with an earlier workspace attributes to ws. Only record
@@ -447,27 +456,48 @@ func (s *Server) sessionViewsWithAll(ctx context.Context, ws workspace.Workspace
 		return projects[w.ID]
 	}
 	s.addProfileHomes()
-	// The Loom runs (manual titles, how each session last ended) are read
-	// while the native index answers, so they add no time to the listing.
+	// The Loom runs (manual titles, and how each session last ended when
+	// includeEnd is set) are read while the native index answers, so they add
+	// no time to the listing.
 	runsDone := make(chan sessionRuns, 1)
-	go func() { runsDone <- readSessionRuns() }()
+	go func() { runsDone <- readSessionRuns(includeEnd) }()
 	workersDone := make(chan map[string]sessionWorker, 1)
 	go func() { workersDone <- sessionWorkers() }()
-	list, err := s.sessions.List(ctx, "")
+	var list []sessions.Session
+	var err error
+	if !includeEnd {
+		snap, status := s.sessions.Snapshot()
+		if status.Generation > 0 {
+			if s.ctx != nil {
+				s.sessions.Refresh(s.ctx, false)
+			}
+			list = make([]sessions.Session, 0, len(snap))
+			for _, sess := range snap {
+				if sess.Empty && sess.NativeTitle == "" {
+					continue
+				}
+				list = append(list, sess)
+			}
+		} else {
+			list, err = s.sessions.List(ctx, "")
+		}
+	} else {
+		list, err = s.sessions.List(ctx, "")
+	}
 	runs := <-runsDone
 	workers := <-workersDone
 	if err == nil {
 		err = runs.err
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	q = strings.ToLower(strings.TrimSpace(q))
 	out := []sessionView{}
 	newest := runs.newest
 	profiles, err := providers.Profiles()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var homes canonicalHomes
 	originMatcher := newOriginProfileMatcher(profiles, &homes)
@@ -530,7 +560,7 @@ func (s *Server) sessionViewsWithAll(ctx context.Context, ws workspace.Workspace
 		v.Profile, v.ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
 		out = append(out, v)
 	}
-	return out, nil
+	return out, list, nil
 }
 
 // sessionTitleNeedsWorker reports whether displaySessionTitle consults worker

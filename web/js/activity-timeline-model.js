@@ -26,8 +26,19 @@ export const PRESETS = Object.freeze([
   ['custom', '自定义'],
 ]);
 
-// timeWindow 返回本地时区下预设对应的 RFC3339 区间；custom 透传调用方给的
-// from/to。今天从本地 00:00 到现在。
+const ISO_RFC3339_RE = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+function normalizeCustomTime(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) return '';
+  if (ISO_RFC3339_RE.test(s)) return s;
+  return new Date(ms).toISOString();
+}
+
+// timeWindow 返回本地时区下预设对应的 RFC3339 区间；custom 保留有效 RFC3339
+// 并将 datetime-local 等可解析时间转为 ISO RFC3339。今天从本地 00:00 到现在。
 export function timeWindow(preset, now = new Date(), custom = {}) {
   const to = now.toISOString();
   if (preset === 'today') {
@@ -36,7 +47,7 @@ export function timeWindow(preset, now = new Date(), custom = {}) {
     return { from: start.toISOString(), to };
   }
   if (preset === 'custom') {
-    return { from: custom.from || '', to: custom.to || to };
+    return { from: normalizeCustomTime(custom.from), to: normalizeCustomTime(custom.to) || to };
   }
   return { from: new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(), to };
 }

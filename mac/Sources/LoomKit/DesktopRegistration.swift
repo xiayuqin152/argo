@@ -133,7 +133,8 @@ public final class DesktopRegistrationCoordinator {
             let changed = endpoint?.port != next?.port || endpoint?.token != next?.token
             endpoint = next
             let commands = registrar.apply(event)
-            if changed {
+            if changed || (!opened && (recovery.isExhausted || transport == nil)) {
+                recovery.manualRetry()
                 restartTransport()
             } else if opened {
                 send(commands)

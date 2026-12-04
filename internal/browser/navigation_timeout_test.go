@@ -240,3 +240,47 @@ func TestOpenNavigationOverallDeadlineRollsBack(t *testing.T) {
 		t.Fatalf("timed-out open was not rolled back: %+v", rollback)
 	}
 }
+
+func TestCallTimeoutAskUserWaitAndNavigation(t *testing.T) {
+	t.Parallel()
+	// ask-user: default 600s, max 3600s, plus GrantWait + 15s, honoring TimeoutMS up to 1h.
+	for _, tc := range []struct {
+		name string
+		p    Params
+		want time.Duration
+	}{
+		{"ask-user default", Params{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录"}`)}, 615 * time.Second},
+		{"ask-user default with grant", Params{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录"}`), GrantWaitMS: 60000}, 675 * time.Second},
+		{"ask-user 1h with max grant", Params{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录","timeout":3600}`), GrantWaitMS: 600000}, 4215 * time.Second},
+		{"ask-user TimeoutMS 30m override", Params{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录","timeout":3600}`), TimeoutMS: 1800000}, 1815 * time.Second},
+		{"ask-user TimeoutMS 1h override", Params{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录","timeout":60}`), TimeoutMS: 3600000}, 3615 * time.Second},
+		{"wait ms 600s", Params{Op: "wait", Args: json.RawMessage(`{"ms":600000}`)}, 615 * time.Second},
+		{"wait load timeout 600s with grant", Params{Op: "wait", Args: json.RawMessage(`{"load":true,"timeout":600000}`), GrantWaitMS: 60000}, 675 * time.Second},
+		{"wait text timeout 45s", Params{Op: "wait", Args: json.RawMessage(`{"text":"done","timeout":45000}`)}, 65 * time.Second},
+		{"wait load default with max grant", Params{Op: "wait", Args: json.RawMessage(`{"load":true}`), GrantWaitMS: 600000}, 645 * time.Second},
+		{"wait TimeoutMS override", Params{Op: "wait", Args: json.RawMessage(`{"load":true,"timeout":600000}`), TimeoutMS: 5000}, 20 * time.Second},
+		{"open explicit navigation delegates", Params{Op: "open", Args: json.RawMessage(`{"url":"https://a.test/","timeout":585000}`), GrantWaitMS: 60000}, 665 * time.Second},
+		{"open default keeps control default", Params{Op: "open", Args: json.RawMessage(`{"url":"https://a.test/"}`), GrantWaitMS: 60000}, 0},
+		{"click keeps control default", Params{Op: "click", Args: json.RawMessage(`{"ref":"e1","timeout":600000}`)}, 0},
+		{"batch keeps control default", Params{Op: "batch", Commands: []Params{{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录"}`)}}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CallTimeout(tc.p)
+			if err != nil || got != tc.want {
+				t.Fatalf("CallTimeout(%+v) = (%v, %v), want (%v, nil)", tc.p, got, err, tc.want)
+			}
+		})
+	}
+	for _, bad := range []Params{
+		{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录"}`), TimeoutMS: 3600001},
+		{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录"}`), GrantWaitMS: 600001},
+		{Op: "ask-user", Args: json.RawMessage(`{"message":"请登录","timeout":3601}`)},
+		{Op: "wait", Args: json.RawMessage(`{"load":true}`), TimeoutMS: 600001},
+		{Op: "wait", Args: json.RawMessage(`{"load":true}`), GrantWaitMS: 600001},
+		{Op: "wait", Args: json.RawMessage(`{"load":true,"timeout":600001}`)},
+	} {
+		if _, err := CallTimeout(bad); err == nil || exitCode(err) != 2 {
+			t.Errorf("CallTimeout(%+v) = %v, want usage error", bad, err)
+		}
+	}
+}

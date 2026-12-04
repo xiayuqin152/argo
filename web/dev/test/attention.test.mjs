@@ -160,6 +160,44 @@ test('a background job target attaches in its workspace and never reads an Argo 
   await assert.rejects(focusAttention(bg, late), /工作区已切换/);
 });
 
+test('a debate target switches workspace and focuses its terminal without querying io.agent', async () => {
+  const debate = { ws: 'other-ws', run: 'debate:d-42', terminal: 'term-author' };
+  const { io, calls } = fakeIO({ agent: async () => assert.fail('debate target must never query io.agent') });
+  assert.equal(await focusAttention(debate, io), true);
+  assert.deepEqual(calls, [['workspace', 'other-ws'], ['focus', 'term-author']]);
+
+  // Terminal omitted or empty: still switches workspace and succeeds without focusing a terminal.
+  for (const noTerm of [{ ws: 'other-ws', run: 'debate:d-42', terminal: '' }, { ws: 'other-ws', run: 'debate:d-42' }]) {
+    const { io: ioNoTerm, calls: cNoTerm } = fakeIO({
+      agent: async () => assert.fail('debate target must never query io.agent'),
+      focusTerminal: () => assert.fail('absent terminal must not call focusTerminal'),
+    });
+    assert.equal(await focusAttention(noTerm, ioNoTerm), true);
+    assert.deepEqual(cNoTerm, [['workspace', 'other-ws']]);
+  }
+
+  // Closed author terminal reports an explicit error.
+  const { io: closed } = fakeIO({
+    agent: async () => assert.fail('debate target must never query io.agent'),
+    focusTerminal: () => false,
+  });
+  await assert.rejects(focusAttention(debate, closed), /已关闭/);
+
+  // Navigation cancelled during workspace switch stops before focusing terminal.
+  const { io: moved } = fakeIO({
+    agent: async () => assert.fail('debate target must never query io.agent'),
+    stillFocused: () => false,
+    focusTerminal: () => assert.fail('cancelled debate must not focus terminal'),
+  });
+  assert.equal(await focusAttention(debate, moved), false);
+
+  // Malformed debate targets reject cleanly.
+  for (const bad of [{ ws: '', run: 'debate:d-42', terminal: 't1' }, { ws: 'other-ws', run: 'debate:', terminal: 't1' }]) {
+    const { io: badIO } = fakeIO({ agent: async () => assert.fail('malformed debate must not query io.agent') });
+    await assert.rejects(focusAttention(bad, badIO), /信息不完整/);
+  }
+});
+
 // D81: the page's queue for one host is the shell's cross-host queue (LoomKit
 // AttentionQueue) restricted to that host; both read the same fixture.
 const Q = JSON.parse(fs.readFileSync(new URL('../../../mac/Tests/LoomKitTests/Fixtures/attention-queue.json', import.meta.url), 'utf8'));

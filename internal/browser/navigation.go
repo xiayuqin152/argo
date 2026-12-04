@@ -8,6 +8,46 @@ import (
 	"time"
 )
 
+// CallTimeout budgets the local control transport for operations that can
+// exceed control.Call's default 10-minute deadline: ask-user (up to 1 hour
+// plus grant wait), wait (up to 10 minutes plus grant wait), and explicit
+// navigation waits. A zero duration keeps the existing control default.
+func CallTimeout(p Params) (time.Duration, error) {
+	switch p.Op {
+	case "ask-user":
+		a, err := checkArgs(p.Op, ops[p.Op], p.Args)
+		if err != nil {
+			return 0, err
+		}
+		if p.TimeoutMS < 0 || p.TimeoutMS > time.Hour.Milliseconds() {
+			return 0, usage("timeoutMs 必须在 0..%d", time.Hour.Milliseconds())
+		}
+		if p.GrantWaitMS < 0 || p.GrantWaitMS > MaxTimeout.Milliseconds() {
+			return 0, usage("grantWaitMs 必须在 0..600000")
+		}
+		askDuration := time.Duration(a["timeout"].(float64)) * time.Second
+		if p.TimeoutMS > 0 {
+			askDuration = time.Duration(p.TimeoutMS) * time.Millisecond
+		}
+		return time.Duration(p.GrantWaitMS)*time.Millisecond + askDuration + 15*time.Second, nil
+	case "wait":
+		a, err := checkArgs(p.Op, ops[p.Op], p.Args)
+		if err != nil {
+			return 0, err
+		}
+		if p.TimeoutMS < 0 || p.TimeoutMS > MaxTimeout.Milliseconds() {
+			return 0, usage("timeoutMs 必须在 0..%d", MaxTimeout.Milliseconds())
+		}
+		if p.GrantWaitMS < 0 || p.GrantWaitMS > MaxTimeout.Milliseconds() {
+			return 0, usage("grantWaitMs 必须在 0..600000")
+		}
+		waitDuration := commandTimeout(p, a)
+		return time.Duration(p.GrantWaitMS)*time.Millisecond + waitDuration + 15*time.Second, nil
+	default:
+		return NavigationCallTimeout(p)
+	}
+}
+
 // NavigationCallTimeout budgets a single explicit navigation wait for the local
 // control transport. Grant waiting precedes the host's command deadline, and a
 // final five seconds lets its reply cross the control socket. A zero duration

@@ -1460,7 +1460,7 @@ installKeys({
   whatsNew: (notes) => ready.then(() => newMarks.fromNotes(notes).length),
   // D81: the Mac shell's 「下一个等你处理的 Agent」 target (⌃⌘J, ⌃⌥Space, the
   // status menu), null when its cross-host queue is empty; after boot.
-  jump: (target) => ready.then(() => jumpTo(target)),
+  jump: (target, intent = beginNavigation()) => ready.then(() => jumpTo(target, { intent })),
   // FT62-04: the shell says a jumped-to question was answered; true when the
   // page told the user (it is still on that terminal).
   attentionHandled: (info) => attentionHandled(info),
@@ -1696,9 +1696,21 @@ bus.on('agents', () => {
   attentionHandled({ ...t, remaining: attentionQueue(app.agentsByWs, app.workspaces, Date.now(), sidebar.agentTerminals()).length });
 });
 async function jumpTo(target, { local = false, intent = beginNavigation() } = {}) {
+  if (!intent()) return false;
   if (!target) { toast(EMPTY_ATTENTION); return true; }
-  if (target.run === 'unmanaged:' + target.terminal || target.run.startsWith('external:')) {
+  if (target.hostID && target.hostID !== activeHostID()) {
+    const origin = focusRef();
+    await focusHost(target.hostID, { ws: target.ws, intent, valid: () => intent() && stillFocused(origin) });
+    if (target.ws && !stillFocused({ hostID: target.hostID, wsID: target.ws })) return false;
+  }
+  if (!intent() || (target.hostID && target.hostID !== activeHostID())) return false;
+  if (target.run === 'unmanaged:' + target.terminal
+      || target.run?.startsWith('external:')
+      || target.run?.startsWith('background:')
+      || target.run?.startsWith('debate:')
+      || target.tab !== undefined) {
     noteJump(target);
+    overview.closeOverview();
     return focusAttention(target, attentionIO, intent);
   }
   noteJump(target);
@@ -1706,7 +1718,7 @@ async function jumpTo(target, { local = false, intent = beginNavigation() } = {}
   overview.closeOverview();
   let card = cardOf(target);
   if (!card) { await agents.refreshWs(target.ws); card = cardOf(target); }
-  if (!intent()) return false;
+  if (!intent() || (target.hostID && target.hostID !== activeHostID())) return false;
   if (!card) { toast('这个 Agent 已经不在了', 'warn'); return false; }
   return openAgentCard(card, () => !intent(), intent);
 }
@@ -1715,7 +1727,6 @@ code.initCode(codeEl);
 files.initFileExplorer(filesPane);
 agentHistory.initAgentHistoryPanel(historyPane);
 initStatusbar(statusEl);
-initKeepAwake({ refreshWs: agents.refreshWs, queueAgentEvent: agents.queueAgentEvent, invalidateListing: agents.invalidateAgentListing });
 initLeave();
 initPorts();
 // The Mac shell answers with the apps installed on this Mac; the workspace and
@@ -1941,7 +1952,8 @@ async function openWorkspace(wsId, ctx = null, hostID = activeHostID(), opts = {
 // stay in its catalog and the sidebar keeps listing them. A host that is down
 // is still entered: its cached projects and layout show, its terminals say
 // their state is unknown, and nothing is sent to another host in its place.
-async function focusHost(hostID, { ws = null, ctx = null, focus = false, auto = false, valid = () => true, intent = auto ? navigationIntent() : beginNavigation() } = {}) {
+async function focusHost(hostID, { ws = null, ctx = null, focus = false, auto = false, valid = () => true, intent = null } = {}) {
+  if (!intent) intent = (auto || (hostID === activeHostID() && !ws)) ? navigationIntent() : beginNavigation();
   if (!intent() || !valid()) return false;
   if (!auto) userMoved = true;
   if (hostID === activeHostID()) {
@@ -2198,6 +2210,7 @@ const ready = (async () => {
   activeWasOnline = !!hostView(activeHostID())?.online;
   const bootHost = activeHostID();
   if (bootHost !== pageHostID()) setCaps(hostView(bootHost)?.capabilities || []);
+  initKeepAwake({ refreshWs: agents.refreshWs, queueAgentEvent: agents.queueAgentEvent, invalidateListing: agents.invalidateAgentListing });
   // A host that is down is waited for, not blocked on: the page is ready with
   // its cached projects and fills in when the host answers.
   const bootDown = !hostView(bootHost)?.online && hostView(bootHost)?.kind === 'remote';

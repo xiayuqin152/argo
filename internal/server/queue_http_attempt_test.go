@@ -684,3 +684,79 @@ func TestQueueHTTPAttemptLegacyFingerprintRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueHTTPAttemptPreservesNoteOnSteerPastedAndUnknown(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: 20 * time.Millisecond})
+	fakeAgent(t, e)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	run, launch, session, _ := queueAgent(t, e, ws, a)
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", launch)
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": session, "source": "startup"})
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": session})
+	sendHook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": session, "tool_name": "Bash", "tool_input": map[string]any{"command": "ls"}})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Waiting })
+
+	url := "/api/agents/" + run + "/queue"
+	// 1. Queued steer with X-Loom-Attempt must preserve its Note instead of wiping it.
+	steerAttempt := func(r *http.Request) { r.Header.Set(attemptHeader, "steer-note-preserved-attempt") }
+	w := e.do(http.MethodPost, url, map[string]any{"text": "steer while waiting", "submit": true, "when": "steer"}, bearer, steerAttempt)
+	var steerRes DeliverResult
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &steerRes) != nil {
+		t.Fatalf("steer with attempt: %d %s", w.Code, w.Body)
+	}
+	if steerRes.Delivered || steerRes.Steered || !strings.Contains(steerRes.Note, "没有插话") {
+		t.Fatalf("steer attempt wiped Note: %+v", steerRes)
+	}
+	// Withdraw so the queue is clear for the pasted check.
+	e.api(http.MethodDelete, url+"/"+steerRes.Item.ID, nil, nil)
+
+	// 2. errPasted with X-Loom-Attempt preserves errPasted.msg on both initial
+	// response and cache-cleared duplicate replay.
+	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": session})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
+	old := resumeScreen
+	t.Cleanup(func() { resumeScreen = old })
+	var dialogSince atomic.Pointer[time.Time]
+	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+		if since := dialogSince.Load(); since != nil {
+			if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(*since) {
+				return permissionScreen, nil
+			}
+		}
+		return promptScreen, nil
+	}
+	now := time.Now()
+	dialogSince.Store(&now)
+	pastedAttempt := func(r *http.Request) { r.Header.Set(attemptHeader, "pasted-note-preserved-attempt") }
+	pastedBody := map[string]any{"text": "pasted with attempt", "submit": true, "when": "auto"}
+	w = e.do(http.MethodPost, url, pastedBody, bearer, pastedAttempt)
+	var pastedRes DeliverResult
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &pastedRes) != nil {
+		t.Fatalf("pasted with attempt: %d %s", w.Code, w.Body)
+	}
+	if pastedRes.Delivered || !pastedRes.Pasted || pastedRes.Note != errPasted.msg {
+		t.Fatalf("initial pasted attempt lost Note: %+v", pastedRes)
+	}
+	e.s.attempts = newAttemptCache()
+	w = e.do(http.MethodPost, url, pastedBody, bearer, pastedAttempt)
+	var replayRes DeliverResult
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &replayRes) != nil {
+		t.Fatalf("pasted replay: %d %s", w.Code, w.Body)
+	}
+	if replayRes.Delivered || !replayRes.Pasted || replayRes.Note != errPasted.msg {
+		t.Fatalf("duplicate pasted attempt lost Note: %+v", replayRes)
+	}
+
+	// 3. attemptResult supplies unknownDeliveryHold default note for DeliveryUnknown items.
+	unknownItem := queueItem{ID: "unk-1", Text: "uncertain", DeliveryUnknown: "write timeout"}
+	row := queueSessionItem(unknownItem)
+	unkRes := row.attemptResult(queueView{}, "")
+	if unkRes.Note != unknownDeliveryHold(unknownItem) {
+		t.Fatalf("unknown attemptResult Note = %q, want %q", unkRes.Note, unknownDeliveryHold(unknownItem))
+	}
+}

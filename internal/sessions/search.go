@@ -50,7 +50,10 @@ var (
 type SearchOptions struct {
 	// Cached searches the published index without starting or waiting for a scan.
 	Cached bool
-	Offset int // skip this many matching sessions before returning the page
+	// Candidates, when non-nil, searches only these sessions directly without
+	// scanning or reading the full index (used by running=1 live search).
+	Candidates []Session
+	Offset     int // skip this many matching sessions before returning the page
 
 	Query         string
 	Limit         int    // sessions; 0 uses the default
@@ -227,9 +230,12 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 
 	var list []Session
 	var status ScanStatus
-	if opt.Cached {
+	switch {
+	case opt.Candidates != nil:
+		list = opt.Candidates
+	case opt.Cached:
 		list, status = ix.Snapshot()
-	} else {
+	default:
 		list, status, err = ix.ListWithStatus(ctx, "")
 	}
 	if err != nil {
@@ -262,8 +268,8 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if s.Transcript == "" || opt.Include != nil && !opt.Include(s) {
 			continue
 		}
-		if _, err := os.Stat(s.Transcript); err != nil {
-			continue // removed between the index scan and the search
+		if _, dup := targets[s.Transcript]; dup {
+			continue
 		}
 		targets[s.Transcript] = &searchTarget{session: s, seen: map[string]bool{}, found: make([]bool, len(q.terms)), identitiesOnly: opt.IdentitiesOnly}
 		paths = append(paths, s.Transcript)
@@ -372,8 +378,44 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		}
 		// A transcript can disappear between the index scan and this batch.
 		// rg then exits 2; it is harmless while some batch produced a match,
-		// exactly like the single-invocation behaviour before batching.
+		// and when a zero-match batch exits 2 we lazily stat only that batch
+		// to drop vanished files without paying upfront os.Stat on every search.
 		if rgFailed(waitErr, totalMatches) {
+			var exit *exec.ExitError
+			if errors.As(waitErr, &exit) && exit.ExitCode() == 2 {
+				existing := make([]string, 0, len(batch))
+				for _, p := range batch {
+					if _, statErr := os.Stat(p); statErr == nil {
+						existing = append(existing, p)
+					}
+				}
+				if len(existing) < len(batch) {
+					if len(existing) == 0 {
+						continue
+					}
+					result.Skipped -= tooLong
+					retryArgs := append(append([]string{}, base...), existing...)
+					retryTooLong, retryMatches, retryWaitErr, retryStderr, retryErr := runRGBatchBytes(ctx, opt.RG, retryArgs, func(path []byte) bool {
+						t := targets[string(path)]
+						return t != nil && !t.done()
+					}, handle)
+					result.Skipped += retryTooLong
+					if retryErr != nil {
+						if ctx.Err() != nil {
+							break
+						}
+						return result, retryErr
+					}
+					totalMatches += retryMatches
+					if ctx.Err() != nil {
+						break
+					}
+					if !rgFailed(retryWaitErr, totalMatches) {
+						continue
+					}
+					waitErr, stderr = retryWaitErr, retryStderr
+				}
+			}
 			return result, &rgError{err: waitErr, stderr: strings.TrimSpace(stderr)}
 		}
 	}

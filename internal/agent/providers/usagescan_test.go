@@ -2,7 +2,9 @@ package providers
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -218,5 +220,46 @@ func TestUsageScannerClaudeSplitMessageCountsEachMaximum(t *testing.T) {
 	got, err = next.Read()
 	if err != nil || len(got) != 1 || !got[0].Delta || got[0].Output != 150 || got[0].CacheRead != 0 {
 		t.Fatalf("resumed increase: %+v %v", got, err)
+	}
+}
+
+func TestUsageScannerClaudeOver256KiBAndLargeUserImages(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "large.jsonl")
+	bigText := strings.Repeat("a", 300<<10)
+	// Real Claude Code field order: "message" precedes top-level "type", and
+	// "usage" / "isApiErrorMessage" sit after >256 KiB of content.
+	longAssistant := `{"parentUuid":"p1","isSidechain":false,"message":{"model":"claude-sonnet-4-5-20250929","id":"msg-big","role":"assistant","content":[{"type":"text","text":"` + bigText + `"}],"usage":{"input_tokens":1200,"output_tokens":450,"cache_read_input_tokens":800,"cache_creation_input_tokens":100}},"type":"assistant","timestamp":"2026-11-02T10:00:00Z","cwd":"/work/a","uuid":"u-big"}` + "\n"
+	longAPIError := `{"parentUuid":"p2","isSidechain":false,"message":{"model":"claude-sonnet-4-5-20250929","id":"msg-err","role":"assistant","content":[{"type":"text","text":"` + bigText + ` rate_limit_error"}]},"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","timestamp":"2026-11-02T10:01:00Z","cwd":"/work/a","uuid":"u-err"}` + "\n"
+	// >8 MiB user image records (both leading "type":"user" and leading "message":{"role":"user",...})
+	// must be skipped before assembling long so f.oversized never triggers.
+	hugeImage := strings.Repeat("B", maxRecord+(256<<10))
+	hugeUserTypeFirst := `{"parentUuid":"p3","isSidechain":false,"type":"user","timestamp":"2026-11-02T10:02:00Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"` + hugeImage + `"}}]}}` + "\n"
+	hugeUserMessageFirst := `{"parentUuid":"p4","isSidechain":false,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"` + hugeImage + `"}}]},"type":"user","timestamp":"2026-11-02T10:03:00Z"}` + "\n"
+	// >256 KiB assistant record without usage or API error should be dropped on
+	// full-line re-check without decoding errors.
+	longIrrelevant := `{"parentUuid":"p5","message":{"role":"assistant","content":[{"type":"text","text":"` + bigText + `"}]},"type":"assistant","timestamp":"2026-11-02T10:04:00Z"}` + "\n"
+	tailAssistant := `{"parentUuid":"p6","message":{"model":"claude-sonnet-4-5-20250929","id":"msg-tail","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":5}},"type":"assistant","timestamp":"2026-11-02T10:05:00Z","cwd":"/work/a","uuid":"u-tail"}` + "\n"
+
+	if err := os.WriteFile(path, []byte(longAssistant+longAPIError+hugeUserTypeFirst+hugeUserMessageFirst+longIrrelevant+tailAssistant), 0600); err != nil {
+		t.Fatal(err)
+	}
+	scanner := NewUsageScanner("claude", path, 0, "", "")
+	got, err := scanner.Read()
+	if err != nil {
+		t.Fatalf("Read returned unexpected error (oversized or bad): %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("usage count = %d, want 2: %+v", len(got), got)
+	}
+	if got[0].Key != "msg-big" || got[0].Input != 1200 || got[0].Output != 450 || got[0].CacheRead != 800 || got[0].CacheWrite != 100 {
+		t.Fatalf("first (>256 KiB) usage = %+v", got[0])
+	}
+	if got[1].Key != "msg-tail" || got[1].Input != 10 || got[1].Output != 5 {
+		t.Fatalf("tail usage = %+v", got[1])
+	}
+	up := scanner.UpstreamErrors()
+	if len(up) != 1 || up[0].Kind == "" {
+		t.Fatalf("upstream errors from >256 KiB API error = %+v, want 1", up)
 	}
 }

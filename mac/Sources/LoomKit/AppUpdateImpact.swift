@@ -221,9 +221,11 @@ public struct AppUpdateIdleWatch: Equatable, Sendable {
     public func remaining(_ current: [AppUpdateAgentHost], now: Date = Date()) -> [String] {
         var out: [String] = []
         for id in hosts.sorted(by: { $0.uuidString < $1.uuidString }) {
-            guard let host = current.first(where: { $0.id == id }), host.loomd != nil, let agents = host.agents else {
-                let name = current.first(where: { $0.id == id })?.name ?? "远程"
-                out.append("「\(name)」未连接")
+            guard let host = current.first(where: { $0.id == id }) else {
+                continue
+            }
+            guard host.loomd != nil, let agents = host.agents else {
+                out.append("「\(host.name)」未连接")
                 continue
             }
             guard host.interrupts else { continue }

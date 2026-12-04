@@ -147,6 +147,8 @@ func (s *Service) RemovePath(repo, path string) (RemoveResult, error) {
 	if err != nil {
 		return RemoveResult{}, err
 	}
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
 	ctx := context.Background()
 	res := RemoveResult{Repo: top, Rel: rel}
 	blobs := map[string]bool{}
@@ -379,6 +381,8 @@ func (s *Service) GCPrune(repo string) error {
 			}
 		}
 	}
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
 	gc := &Service{gitTimeout: 10 * time.Minute}
 	_, err = gc.gitAt(ctx, common, nil, nil, "gc", "--prune=now", "--quiet")
 	return err

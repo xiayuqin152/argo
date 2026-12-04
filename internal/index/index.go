@@ -73,6 +73,11 @@ type nameRef struct {
 	symIdx  uint32
 }
 
+type blobKey struct {
+	blob string
+	lang Lang
+}
+
 type snapshot struct {
 	files    []*fileData // sorted by path
 	goMods   []*fileData // LangGoMod files, sorted by path
@@ -81,6 +86,24 @@ type snapshot struct {
 
 	nameOnce sync.Once
 	nameRefs []nameRef // lazily built on first Definition/Lookup, sorted by (hash, fileIdx, symIdx)
+
+	blobOnce sync.Once
+	byBlob   map[blobKey]*fileData // lazily built on first worktree symbol reuse
+}
+
+func (s *snapshot) ensureBlobIndex() map[blobKey]*fileData {
+	s.blobOnce.Do(func() {
+		m := make(map[blobKey]*fileData, len(s.files))
+		for _, f := range s.files {
+			if f.blob != "" {
+				m[blobKey{blob: f.blob, lang: f.lang}] = f
+			}
+		}
+		if len(m) > 0 {
+			s.byBlob = m
+		}
+	})
+	return s.byBlob
 }
 
 func hashSymbolName(s string) uint64 {
@@ -358,7 +381,7 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 		return err
 	}
 	x.total.Store(int64(len(jobs)))
-	if x.cfg.reuse != nil {
+	if x.cfg.reuse != nil && paths == nil && needsSymbolReuse(jobs) {
 		shareSymbols(jobs, x.cfg.reuse(x.root))
 	}
 	changed, err := x.run(ctx, jobs)

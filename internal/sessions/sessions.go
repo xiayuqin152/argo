@@ -140,6 +140,15 @@ type Index struct {
 	// 3 s full-text search budget) must be able to give up while it runs.
 	scanGateOnce sync.Once
 	scanGate     chan struct{}
+
+	// liveMu guards the persistent incremental Live process table and brief
+	// TTL snapshot cache backing Index.LiveSessions().
+	liveMu          sync.Mutex
+	live            *Live
+	liveCache       []LiveSession
+	liveCacheAt     time.Time
+	liveCacheClaude []string
+	liveCacheCodex  []string
 }
 
 // scanSlot lazily creates the one-token scan gate. New initializes it too;

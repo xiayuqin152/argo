@@ -3,6 +3,7 @@ package providers
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -105,5 +106,77 @@ func TestCodexSawPrompt(t *testing.T) {
 	}
 	if seen, _, _ := SawPrompt("claude", path, 0, "STEER-7f3a do not touch proto, only the handler"); !seen {
 		t.Fatal("SawPrompt does not dispatch to Claude")
+	}
+}
+
+func TestScanPromptBoundedMultiBlockAndSawPromptOrAny(t *testing.T) {
+	t.Parallel()
+	// Multi-block text content joins with "\n" rather than concatenating blocks.
+	multiBlocks := `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"line one"},{"type":"text","text":"line two"}]}}` + "\n"
+	path := filepath.Join(t.TempDir(), "multi.jsonl")
+	if err := os.WriteFile(path, []byte(multiBlocks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if seen, _, err := ClaudeSawPrompt(path, 0, "line one\nline two"); err != nil || !seen {
+		t.Fatalf("multi-block newline join missed: seen=%v err=%v", seen, err)
+	}
+	if seen, _, err := ClaudeSawPrompt(path, 0, "line oneline two"); err != nil || seen {
+		t.Fatalf("multi-block without newline unexpectedly matched: seen=%v err=%v", seen, err)
+	}
+
+	// >8 MiB lines (both irrelevant assistant and >8 MiB user image) are skipped
+	// cleanly without unbounded buffering, and a following prompt is still seen.
+	hugeAssistant := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"` + strings.Repeat("A", maxRecord+1024) + `"}]}}` + "\n"
+	hugeUser := `{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"` + strings.Repeat("B", maxRecord+1024) + `"}}]}}` + "\n"
+	tailExact := `{"type":"user","message":{"role":"user","content":"after huge lines"}}` + "\n"
+	bigPath := filepath.Join(t.TempDir(), "big.jsonl")
+	if err := os.WriteFile(bigPath, []byte(hugeAssistant+hugeUser+tailExact), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seen, edited, next, err := SawPromptOrAny("claude", bigPath, 0, "after huge lines")
+	if err != nil || !seen || edited || next != int64(len(hugeAssistant)+len(hugeUser)+len(tailExact)) {
+		t.Fatalf("SawPromptOrAny after >8 MiB lines: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+
+	// Truncation (offset past EOF) resets to 0 and sees the newly written prompt.
+	if err := os.WriteFile(bigPath, []byte(tailExact), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seen, edited, next, err = SawPromptOrAny("claude", bigPath, 1<<20, "after huge lines")
+	if err != nil || !seen || edited || next != int64(len(tailExact)) {
+		t.Fatalf("SawPromptOrAny after truncation: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+
+	// Single-pass SawPromptOrAny distinguishes edited user prompts from non-user envelopes.
+	editedPath := filepath.Join(t.TempDir(), "edited.jsonl")
+	taskNotif := `{"type":"user","message":{"role":"user","content":"<task-notification>done</task-notification>"},"origin":{"kind":"task-notification"}}` + "\n"
+	editedLine := `{"type":"user","message":{"role":"user","content":"edited version"}}` + "\n"
+	if err := os.WriteFile(editedPath, []byte(taskNotif), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seen, edited, next, err = SawPromptOrAny("claude", editedPath, 0, "original")
+	if err != nil || seen || edited || next != int64(len(taskNotif)) {
+		t.Fatalf("task-notification only: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+	f, err := os.OpenFile(editedPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(editedLine)
+	_ = f.Close()
+	seen, edited, next, err = SawPromptOrAny("claude", editedPath, next, "original")
+	if err != nil || !seen || !edited || next != int64(len(taskNotif)+len(editedLine)) {
+		t.Fatalf("edited prompt: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+
+	// Codex single-pass SawPromptOrAny: edited UserMessage event vs exact response_item.
+	codexPath := filepath.Join(t.TempDir(), "codex.jsonl")
+	codexEdited := `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"user changed it"}]}}}` + "\n"
+	if err := os.WriteFile(codexPath, []byte(codexEdited), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seen, edited, _, err = SawPromptOrAny("codex", codexPath, 0, "original codex")
+	if err != nil || !seen || !edited {
+		t.Fatalf("codex edited: seen=%v edited=%v err=%v", seen, edited, err)
 	}
 }

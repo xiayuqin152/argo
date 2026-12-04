@@ -173,6 +173,7 @@ type touchedRecord struct {
 type boundTree struct {
 	session providers.ManualSession
 	ok      bool
+	at      time.Time
 }
 
 type procTermEnv struct {
@@ -1438,9 +1439,18 @@ type LiveSession struct {
 	Home   string
 }
 
+const liveSessionsCacheTTL = time.Second
+
+func (ix *Index) liveNow() time.Time {
+	if ix.opts.Now != nil {
+		return ix.opts.Now()
+	}
+	return time.Now()
+}
+
 // LiveSessions returns all native Claude/Codex sessions backed by a live CLI
-// process right now, performing a single fresh process-table refresh without
-// holding ix.mu during /proc reads.
+// process right now, reusing a persistent incremental Live process table with a
+// brief TTL snapshot cache without holding ix.mu during /proc reads.
 func (ix *Index) LiveSessions() []LiveSession {
 	if ix == nil {
 		return nil
@@ -1449,10 +1459,58 @@ func (ix *Index) LiveSessions() []LiveSession {
 	claudeHomes, codexHomes := ix.homes()
 	ix.mu.Unlock()
 
+	now := ix.liveNow()
+	ix.liveMu.Lock()
+	defer ix.liveMu.Unlock()
+
+	if !ix.liveCacheAt.IsZero() && !now.Before(ix.liveCacheAt) && now.Sub(ix.liveCacheAt) < liveSessionsCacheTTL &&
+		slices.Equal(ix.liveCacheClaude, claudeHomes) && slices.Equal(ix.liveCacheCodex, codexHomes) {
+		return slices.Clone(ix.liveCache)
+	}
+
+	const (
+		liveSessionsIncrementalWindow = 30 * time.Second
+		liveSessionsBoundTTL          = 10 * time.Second
+	)
+	if ix.live == nil || ix.liveCacheAt.IsZero() || now.Before(ix.liveCacheAt) || now.Sub(ix.liveCacheAt) > liveSessionsIncrementalWindow {
+		if ix.live != nil {
+			ix.live.Close()
+		}
+		ix.live = NewLive(ix)
+		ix.liveCacheAt = time.Time{}
+	}
+	l := ix.live
+	l.round++
+
+	type registry struct {
+		home    string
+		entries []liveClaude
+	}
+	var registries []registry
+	hot := map[int]bool{}
+	registryNow := map[string]bool{}
+	boundNow := map[string]bool{}
+	for _, home := range claudeHomes {
+		entries, bad := readClaudeRegistry(home, l.registry, registryNow, l.turn)
+		registries = append(registries, registry{home: home, entries: entries})
+		for _, c := range entries {
+			hot[*c.reg.PID] = true
+		}
+		for _, pid := range bad {
+			hot[pid] = true
+		}
+	}
+	for pid := range l.agents {
+		hot[pid] = true
+	}
+
 	c := providers.NewProcessClassifier()
-	live := NewLive(ix)
-	defer live.Close()
-	table, ok := live.refresh(time.Now(), nil, c)
+	table, ok := l.refresh(now, hot, c)
+	for k := range l.registry {
+		if !registryNow[k] {
+			delete(l.registry, k)
+		}
+	}
 	if !ok {
 		return nil
 	}
@@ -1473,28 +1531,48 @@ func (ix *Index) LiveSessions() []LiveSession {
 
 	// Step A: Claude <home>/sessions/<pid>.json registries.
 	registered := map[int]bool{}
-	for _, home := range claudeHomes {
-		entries, _ := readClaudeRegistry(home, nil, nil, func(string) bool { return true })
-		for _, e := range entries {
+	for _, reg := range registries {
+		for _, e := range reg.entries {
 			r := e.reg
 			p, alive := table.byPID[*r.PID]
 			if !alive || p.Start != *r.ProcStart {
 				continue
 			}
 			registered[p.PID] = true
-			add("claude", *r.SessionID, home)
+			add("claude", *r.SessionID, reg.home)
 		}
 	}
 
-	// Step B: Every agent CLI process tree, bound via bindSession.
+	// Step B: Every agent CLI process tree, bound via bindSession with
+	// incremental per-process caching in l.bound.
 	spelled := map[string]string{}
-	for _, g := range table.agentTrees() {
+	trees := table.agentTrees()
+	l.agents = map[int]bool{}
+	for _, g := range trees {
+		for _, p := range g.members {
+			l.agents[p.PID] = true
+		}
+	}
+	for _, g := range trees {
 		for _, p := range g.members {
 			if registered[p.PID] {
 				continue
 			}
-			fg := []providers.ForegroundProcess{{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}}
-			if m, ok := bindSession(g.engine, fg); ok && safeID(m.ID) {
+			k := fmt.Sprintf("%s %d %s", g.engine, p.PID, p.Start)
+			boundNow[k] = true
+			b, cached := l.bound[k]
+			if !cached || !b.ok || l.turn(k) || b.at.IsZero() || now.Before(b.at) || now.Sub(b.at) >= liveSessionsBoundTTL {
+				fg := []providers.ForegroundProcess{{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}}
+				m, ok := bindSession(g.engine, fg)
+				b = boundTree{session: m, ok: ok, at: now}
+				if ok {
+					l.bound[k] = b
+				} else {
+					delete(l.bound, k)
+				}
+			}
+			if b.ok && safeID(b.session.ID) {
+				m := b.session
 				engine := m.Engine
 				if engine == "" {
 					engine = g.engine
@@ -1505,6 +1583,16 @@ func (ix *Index) LiveSessions() []LiveSession {
 			}
 		}
 	}
+	for k := range l.bound {
+		if !boundNow[k] {
+			delete(l.bound, k)
+		}
+	}
+
+	ix.liveCache = slices.Clone(out)
+	ix.liveCacheAt = now
+	ix.liveCacheClaude = slices.Clone(claudeHomes)
+	ix.liveCacheCodex = slices.Clone(codexHomes)
 	return out
 }
 

@@ -220,3 +220,93 @@ func TestReadPageKeepsMultiByteTextAcrossChunks(t *testing.T) {
 		t.Fatalf("messages: %d, first %q, last %q", len(got), got[0], got[len(got)-1])
 	}
 }
+
+func TestReadChatPageAroundRespectsMessageLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat-around-limit.jsonl")
+	answers := pageTranscript(t, path, 80, "")
+	p, err := ReadChatPageAround(context.Background(), "claude", path, answers[40])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Start == 0 || p.End >= p.Size {
+		t.Fatalf("ReadChatPageAround scanned entire transcript: start=%d end=%d size=%d", p.Start, p.End, p.Size)
+	}
+	beforeMsgs, afterMsgs := 0, 0
+	foundTarget := false
+	for _, rec := range p.Records {
+		if rec.Offset == answers[40] {
+			foundTarget = true
+		}
+		for _, it := range rec.Chat {
+			if it.Type != "message" {
+				continue
+			}
+			if rec.Offset < answers[40] {
+				beforeMsgs++
+			} else {
+				afterMsgs++
+			}
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("target record at offset %d missing from ReadChatPageAround", answers[40])
+	}
+	// readBackward asks for 6 messages; readForward asks for PageMessages (40).
+	if beforeMsgs != 6 {
+		t.Fatalf("messages before target = %d, want 6", beforeMsgs)
+	}
+	if afterMsgs != PageMessages {
+		t.Fatalf("messages at/after target = %d, want %d", afterMsgs, PageMessages)
+	}
+}
+
+func TestReadChatPageAroundPreservesTargetOverQueuedDuplicate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat-around-dedup.jsonl")
+	sid := "5f0c6a7e-0000-4000-8000-000000000c10"
+	lead := claudeJSONL(t, claudeRecord("user", "earlier question", "2026-11-29T12:59:00Z"))
+	q1 := `{"parentUuid":"p1","isSidechain":false,"attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"source_uuid":"shared-cmd-seek","delivery_id":"deliv-seek","prompt":"seek target prompt","timestamp":"2026-11-29T13:00:00Z"},"type":"attachment","uuid":"att-wrap-seek","timestamp":"2026-11-29T13:00:00Z","cwd":"/work/proj","sessionId":"` + sid + `"}` + "\n"
+	mid := claudeJSONL(t, claudeRecord("assistant", "in-flight reply", "2026-11-29T13:00:01Z"))
+	u1 := `{"type":"user","uuid":"shared-cmd-seek","sessionId":"` + sid + `","cwd":"/work/proj","timestamp":"2026-11-29T13:00:02Z","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"<system-reminder>injected</system-reminder>"},{"type":"text","text":"seek target prompt"}]}}` + "\n"
+	after := claudeJSONL(t, claudeRecord("assistant", "final reply", "2026-11-29T13:00:03Z"))
+
+	writeFile(t, path, lead+q1+mid+u1+after)
+	qOff := int64(len(lead))
+	uOff := int64(len(lead) + len(q1) + len(mid))
+
+	// Seeking to the later user turn record uOff must preserve uOff and drop the
+	// earlier queued_command duplicate qOff so seek never reports "原消息位置已变化".
+	pUser, err := ReadChatPageAround(context.Background(), "claude", path, uOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seenUser, seenQueued int
+	for _, rec := range pUser.Records {
+		if rec.Offset == uOff {
+			seenUser++
+		}
+		if rec.Offset == qOff {
+			seenQueued++
+		}
+	}
+	if seenUser != 1 || seenQueued != 0 {
+		t.Fatalf("seek to user record uOff=%d: seenUser=%d seenQueued=%d records=%+v", uOff, seenUser, seenQueued, pUser.Records)
+	}
+
+	// Seeking to the earlier queued_command record qOff preserves qOff and drops uOff.
+	pQueued, err := ReadChatPageAround(context.Background(), "claude", path, qOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenUser, seenQueued = 0, 0
+	for _, rec := range pQueued.Records {
+		if rec.Offset == uOff {
+			seenUser++
+		}
+		if rec.Offset == qOff {
+			seenQueued++
+		}
+	}
+	if seenQueued != 1 || seenUser != 0 {
+		t.Fatalf("seek to queued record qOff=%d: seenQueued=%d seenUser=%d records=%+v", qOff, seenQueued, seenUser, pQueued.Records)
+	}
+}

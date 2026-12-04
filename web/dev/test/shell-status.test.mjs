@@ -3,7 +3,14 @@
 // link is live. node --test web/dev/test/shell-status.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { shellStrip, INPUT_HINT } from '../../js/shell-status-model.js';
+import { createDOM } from './support/overlay-dom.mjs';
+
+const web = fileURLToPath(new URL('../../js/', import.meta.url));
 
 const listeners = [];
 globalThis.window = { addEventListener: (ev, fn) => { if (ev === 'loom:native') listeners.push(fn); }, loomNative: {} };
@@ -59,4 +66,121 @@ test('writes are refused at once while the native link is not live; reads still 
   fetches.length = 0;
   await api.terminalInput('t1', 'ls\r', true);
   assert.deepEqual(fetches.map((f) => f[0]), ['POST'], 'live link: writes go out again');
+});
+
+test('BUG-18: #link-strip responds to host switches and isolates LinkNoticeGate per host', async () => {
+  const dom = createDOM();
+  let now = 10_000;
+  let timerSeq = 0;
+  const timers = new Map();
+  let active = 'host-a';
+  const shells = new Map();
+  const unknowns = new Map();
+  const busHandlers = new Map();
+  const bus = {
+    on(ev, fn) {
+      const list = busHandlers.get(ev) || [];
+      list.push(fn);
+      busHandlers.set(ev, list);
+      return () => { busHandlers.set(ev, (busHandlers.get(ev) || []).filter((x) => x !== fn)); };
+    },
+    emit(ev, payload) { for (const fn of [...(busHandlers.get(ev) || [])]) fn(payload); },
+  };
+  const h = (selector, ...parts) => {
+    const props = parts[0] && typeof parts[0] === 'object' && !(parts[0] instanceof dom.Node) && !Array.isArray(parts[0]) ? parts.shift() : {};
+    const node = dom.document.createElement(selector.split(/[.#]/)[0] || 'div');
+    for (const m of selector.matchAll(/([.#])([\w-]+)/g)) {
+      if (m[1] === '#') node.id = m[2]; else node.classList.add(m[2]);
+    }
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (k === 'hidden') node.hidden = !!v;
+      else node.setAttribute(k, v === true ? '' : v);
+    }
+    for (const part of parts) if (part !== null && part !== undefined && part !== false) node.append(part);
+    return node;
+  };
+  const FakeDate = Object.assign(function (...args) { return new Date(...args); }, { now: () => now });
+  const context = vm.createContext({
+    document: dom.document,
+    Date: FakeDate,
+    setTimeout: (fn, ms) => { const id = ++timerSeq; timers.set(id, { at: now + (ms || 0), fn }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+  });
+  const stubs = {
+    './util.js': { bus, h },
+    './host-client.js': { activeHostID: () => active },
+    './link.js': {
+      linkShell: (id = active) => shells.get(id) || null,
+      linkUnknown: (id = active) => !!unknowns.get(id),
+    },
+    './reconnect.js': { manualReconnect: () => {} },
+  };
+  const modules = new Map();
+  function moduleFor(specifier, owner) {
+    if (Object.hasOwn(stubs, specifier)) {
+      if (!modules.has(specifier)) {
+        const vals = stubs[specifier];
+        modules.set(specifier, new vm.SyntheticModule(Object.keys(vals), function () {
+          for (const [k, v] of Object.entries(vals)) this.setExport(k, v);
+        }, { context, identifier: specifier }));
+      }
+      return modules.get(specifier);
+    }
+    const file = path.resolve(path.dirname(owner.identifier), specifier);
+    if (!modules.has(file)) {
+      modules.set(file, new vm.SourceTextModule(fs.readFileSync(file, 'utf8'), { context, identifier: file }));
+    }
+    return modules.get(file);
+  }
+  const entry = new vm.SourceTextModule(fs.readFileSync(path.join(web, 'shell-status.js'), 'utf8'), {
+    context, identifier: path.join(web, 'shell-status.js'),
+  });
+  await entry.link(moduleFor);
+  await entry.evaluate();
+
+  const stripEl = entry.namespace.initShellStatus(dom.document.body);
+  assert.equal(stripEl.hidden, true);
+
+  // Host A hits an immediate stopped reconnect notice -> strip becomes visible.
+  shells.set('host-a', { text: '自动重连已停止（3/3）', busy: false, retry: true });
+  unknowns.set('host-a', true);
+  bus.emit('link', { hostID: 'host-a' });
+  assert.equal(stripEl.hidden, false);
+  assert.equal(stripEl.dataset.kind, 'stopped');
+
+  // Switch to healthy Host B -> bus.on('host') immediately hides the stale strip.
+  active = 'host-b';
+  bus.emit('host', 'host-b');
+  assert.equal(stripEl.hidden, true);
+
+  // Host B enters a fresh transient reconnect -> MUST NOT inherit Host A's elapsed gate!
+  now += 5000;
+  shells.set('host-b', { text: '正在重连 B…', busy: true, retry: false });
+  unknowns.set('host-b', true);
+  bus.emit('link', { hostID: 'host-b' });
+  assert.equal(stripEl.hidden, true, 'host B gets its own LinkNoticeGate delay instead of flashing immediately');
+  assert.equal(timers.size, 1);
+
+  // After Host B's 2s gate elapses, Host B's strip appears.
+  now += 2000;
+  for (const [id, t] of [...timers]) { if (t.at <= now) { timers.delete(id); t.fn(); } }
+  assert.equal(stripEl.hidden, false);
+  assert.equal(stripEl.dataset.kind, 'busy');
+  assert.match(stripEl.textContent, /正在重连 B/);
+
+  // Switching back to Host A shows Host A's stopped strip immediately without resetting Host A's gate.
+  active = 'host-a';
+  bus.emit('host', 'host-a');
+  assert.equal(stripEl.hidden, false);
+  assert.equal(stripEl.dataset.kind, 'stopped');
+  assert.match(stripEl.textContent, /自动重连已停止/);
+
+  // Background Host B clearing its link updates Host B's gate without disturbing Host A's visible strip.
+  shells.delete('host-b');
+  unknowns.set('host-b', false);
+  bus.emit('link', { hostID: 'host-b' });
+  assert.equal(stripEl.hidden, false);
+  assert.equal(stripEl.dataset.kind, 'stopped');
 });

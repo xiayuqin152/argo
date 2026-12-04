@@ -342,8 +342,9 @@ type SendResult struct {
 }
 
 const (
-	sendConfirmTTL  = 10 * time.Minute
-	maxPendingSends = 100
+	sendConfirmTTL   = 10 * time.Minute
+	maxPendingSends  = 100
+	maxSendTextBytes = 512 << 10
 )
 
 type pendingSend struct {
@@ -394,6 +395,9 @@ func (s *Service) send(ctx context.Context, ws workspace.Workspace, req SendRequ
 		if n.Repo != repo {
 			return SendResult{}, invalid("一次发送的评论必须在同一个仓库，请按仓库分别发给各自的 Agent")
 		}
+	}
+	if len(text) > maxSendTextBytes {
+		return SendResult{}, invalid("一次发送的评论内容超过 512 KiB 上限，请减少评论条数或拆分后分批发送")
 	}
 	res := SendResult{Text: text, IDs: req.IDs}
 	terminal := req.Target == "" || req.Target == "terminal"

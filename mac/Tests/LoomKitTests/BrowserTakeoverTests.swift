@@ -192,4 +192,21 @@ final class BrowserTakeoverTests: XCTestCase {
         XCTAssertFalse(book.acknowledged(request: "u2", ok: true))
         XCTAssertFalse(book.input("t3"), "no release pending: ordinary input")
     }
+
+    /// An explicit askUser/交还 release sent while an earlier automatic release
+    /// is still pending keeps the tab pending until the explicit release acks,
+    /// and input during the explicit release never schedules a retake.
+    func testExplicitReleaseAfterAutomaticReleaseStaysPendingAndAbsorbsInput() {
+        var book = BrowserTakeoverReleases()
+        book.sent(request: "auto-1", tab: "t1", automatic: true)
+        XCTAssertTrue(book.input("t1"))
+        book.sent(request: "ask-2", tab: "t1", automatic: false)
+        // Earlier automatic release acks: retake is reported for auto-1, while ask-2 remains pending.
+        XCTAssertTrue(book.acknowledged(request: "auto-1", ok: true))
+        XCTAssertTrue(book.pending("t1"), "explicit ask-2 release is still pending")
+        // User click during ask-2 release ack is absorbed without scheduling a retake.
+        XCTAssertTrue(book.input("t1"))
+        XCTAssertFalse(book.acknowledged(request: "ask-2", ok: true))
+        XCTAssertFalse(book.pending("t1"))
+    }
 }
