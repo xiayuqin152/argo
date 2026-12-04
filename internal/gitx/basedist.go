@@ -2,7 +2,6 @@ package gitx
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,21 +58,27 @@ func BaseDistance(ctx context.Context, repo, base, branch string) (Distance, err
 			err = fmt.Errorf("git rev-list：无法解析 %q", out)
 		}
 	}
-	// A timed-out read is not an answer to keep.
-	if ctx.Err() == nil && stamp != "" && !errors.Is(err, context.DeadlineExceeded) {
+	// A timed-out or failed read is not a permanent answer to keep.
+	if err == nil && ctx.Err() == nil && stamp != "" {
 		distCache.Lock()
-		distCache.m[key] = distEntry{stamp: stamp, dist: d, err: err}
+		if len(distCache.m) >= 1024 {
+			clear(distCache.m)
+		}
+		distCache.m[key] = distEntry{stamp: stamp, dist: d}
 		distCache.Unlock()
 	}
 	return d, err
 }
 
 // refStamp is the inode, size and mtime of every file that can hold base or branch
-// in repo's common directory; "" when the directory cannot be found (never
+// in repo's common directory; "" when the directory cannot be found or uses reftable (never
 // cached).
 func refStamp(repo, base, branch string) string {
 	_, common, ok := Dirs(repo)
 	if !ok {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(common, "reftable")); err == nil {
 		return ""
 	}
 	files := []string{"packed-refs", "refs/heads/" + branch}

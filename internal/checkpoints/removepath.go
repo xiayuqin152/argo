@@ -147,6 +147,8 @@ func (s *Service) RemovePath(repo, path string) (RemoveResult, error) {
 	if err != nil {
 		return RemoveResult{}, err
 	}
+	globalGCMu.Lock()
+	defer globalGCMu.Unlock()
 	s.gcMu.Lock()
 	defer s.gcMu.Unlock()
 	ctx := context.Background()
@@ -334,9 +336,9 @@ func (s *Service) reachable(ctx context.Context, common string, blobs map[string
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() && len(found) < len(blobs) {
-		line := sc.Text()
-		if len(line) >= 40 && blobs[line[:40]] {
-			found[line[:40]] = true
+		oid, _, _ := strings.Cut(sc.Text(), " ")
+		if oid != "" && blobs[oid] {
+			found[oid] = true
 		}
 	}
 	complete := len(found) == len(blobs)
@@ -381,6 +383,8 @@ func (s *Service) GCPrune(repo string) error {
 			}
 		}
 	}
+	globalGCMu.Lock()
+	defer globalGCMu.Unlock()
 	s.gcMu.Lock()
 	defer s.gcMu.Unlock()
 	gc := &Service{gitTimeout: 10 * time.Minute}

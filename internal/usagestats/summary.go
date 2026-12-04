@@ -344,10 +344,14 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	sumOverflow := map[string]bool{}
 
 	paths := make([]string, 0, len(files))
-	for path := range files {
+	for path, st := range files {
+		if st == nil || len(st.Buckets) == 0 {
+			continue
+		}
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
+	cwdLabels := make(map[string]string, 64)
 	for _, path := range paths {
 		st := files[path]
 		if st == nil {
@@ -363,13 +367,17 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 			if model == "" {
 				model = "未知"
 			}
-			workspace := resolve.label(b.CWD)
-			// Adding the main repository as a Project also brings in its
-			// linked worktrees. An explicit cwd Project still wins.
-			if workspace == "其他" {
-				if info := repoOf(b.CWD); info.ok {
-					workspace = resolve.label(info.repo)
+			workspace, cachedWS := cwdLabels[b.CWD]
+			if !cachedWS {
+				workspace = resolve.label(b.CWD)
+				// Adding the main repository as a Project also brings in its
+				// linked worktrees. An explicit cwd Project still wins.
+				if workspace == "其他" {
+					if info := repoOf(b.CWD); info.ok {
+						workspace = resolve.label(info.repo)
+					}
 				}
+				cwdLabels[b.CWD] = workspace
 			}
 			cost, priced := 0.0, false
 			if c, ok := table.cost(Event{Model: b.Model, Input: b.Input, Output: b.Output, CacheRead: b.CacheRead, CacheWrite: b.CacheWrite}); ok {

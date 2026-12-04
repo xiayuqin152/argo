@@ -91,6 +91,73 @@ func (m *Manager) Lookup(ctx context.Context, name string, kinds []Kind, roots [
 	return matches, total, nil
 }
 
+// LookupBatch resolves exact symbol definitions for multiple bare symbol names
+// in a single snapshot pass using O(K log N) binary searches over nameRefs,
+// avoiding hundreds of full-index fuzzy scans when rendering Markdown previews.
+func (m *Manager) LookupBatch(ctx context.Context, names []string, roots []string, perNameLimit int) (map[string][]Match, error) {
+	out := make(map[string][]Match, len(names))
+	if len(names) == 0 || perNameLimit <= 0 {
+		return out, nil
+	}
+	snaps, err := m.snapshots(roots)
+	if err != nil {
+		return nil, err
+	}
+	type found struct {
+		root int
+		file *fileData
+		sym  *entry
+	}
+	seenNames := make(map[string]bool, len(names))
+	var all []found
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || len(name) > 256 || seenNames[name] {
+			continue
+		}
+		seenNames[name] = true
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		all = all[:0]
+		for ri, rs := range snaps {
+			rs.snap.forEachExactName(name, func(f *fileData, e *entry) bool {
+				if e.kind == KindHeading {
+					return true
+				}
+				all = append(all, found{ri, f, e})
+				return true
+			})
+		}
+		if len(all) == 0 {
+			out[name] = []Match{}
+			continue
+		}
+		sort.SliceStable(all, func(i, j int) bool {
+			a, b := all[i], all[j]
+			if a.root != b.root {
+				return a.root < b.root
+			}
+			if da, db := a.sym.kind == KindDeclaration, b.sym.kind == KindDeclaration; da != db {
+				return db
+			}
+			if a.file.path != b.file.path {
+				return a.file.path < b.file.path
+			}
+			return a.sym.line < b.sym.line
+		})
+		if len(all) > perNameLimit {
+			all = all[:perNameLimit]
+		}
+		matches := make([]Match, len(all))
+		for i, h := range all {
+			matches[i] = toMatch(snaps[h.root].root, h.file, h.sym)
+		}
+		out[name] = matches
+	}
+	return out, nil
+}
+
 // qualifies reports whether a symbol's container (or, for Go, its package
 // directory) matches the qualifier of "Q.name" / "Q::name".
 func qualifies(container, qual string, f *fileData) bool {

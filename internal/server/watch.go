@@ -57,10 +57,12 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 		return nil, events.Errorf(events.CodeUnavailable, "文件监听不可用")
 	}
 	var cold []string
+	coldSet := make(map[string]bool, len(roots))
 	for i, root := range roots {
 		st := s.watches.Status(filepath.Clean(root))
 		if !wasWatching[i] || !s.watches.Watching(root) || st.Truncated || st.Error != "" {
 			cold = append(cold, root)
+			coldSet[root] = true
 		}
 	}
 	// Edits made while no client watched a root, or under directories left
@@ -69,7 +71,11 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 	// fully watched repositories intact.
 	s.gitCache.invalidateRoots(cold)
 	for _, root := range roots {
-		s.index.Refresh(root)
+		if coldSet[root] {
+			s.index.Refresh(root)
+		} else {
+			s.index.Ensure(root)
+		}
 	}
 	// The subscription is now the one that decides what is watched; tell the
 	// page to read git status for these roots. It arrives after the cache was

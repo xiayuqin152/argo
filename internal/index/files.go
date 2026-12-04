@@ -69,7 +69,9 @@ func gitListFiles(ctx context.Context, root string, maxFiles int, pathspec []str
 			args = append(args, ":(literal)"+p)
 		}
 	}
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	defer cmdCancel()
+	cmd := exec.CommandContext(cmdCtx, "git", args...)
 	cmd.Dir = root
 	// GIT_OPTIONAL_LOCKS=0 keeps git from refreshing (and locking) the index
 	// of the user's checkout while they work in it.
@@ -105,6 +107,7 @@ func gitListFiles(ctx context.Context, root string, maxFiles int, pathspec []str
 			seen[p] = true // --cached lists unmerged files once per stage
 			if len(out.paths) >= maxFiles {
 				out.truncated = true
+				cmdCancel()
 				break
 			}
 			out.paths = append(out.paths, p)
@@ -117,13 +120,16 @@ func gitListFiles(ctx context.Context, root string, maxFiles int, pathspec []str
 		}
 	}
 	if out.truncated {
-		_, _ = io.Copy(io.Discard, r)
+		_ = stdout.Close()
 	}
-	if err := cmd.Wait(); err != nil {
+	if err := cmd.Wait(); err != nil && !out.truncated {
 		if ctx.Err() != nil {
 			return listing{}, ctx.Err()
 		}
 		return listing{}, fmt.Errorf("git ls-files in %s: %v: %s", root, err, strings.TrimSpace(stderr.String()))
+	}
+	if ctx.Err() != nil {
+		return listing{}, ctx.Err()
 	}
 	return out, nil
 }

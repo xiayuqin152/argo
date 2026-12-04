@@ -202,7 +202,11 @@ function connect() {
       bufferParts = [];
       log('disconnected');
     }
-    for (const [, p] of pending) p.resolve(undefined, 'Argo：与 Argo 的连接已断开');
+    for (const [, p] of pending) {
+      clearTimeout(p.timer);
+      p.cancelSub?.dispose?.();
+      p.resolve(undefined, 'Argo：与 Argo 的连接已断开');
+    }
     pending.clear();
     scheduleReconnect();
   });
@@ -235,6 +239,7 @@ function onLine(line) {
     if (p) {
       pending.delete(msg.id);
       clearTimeout(p.timer);
+      p.cancelSub?.dispose?.();
       if (msg.error) {
         log(`request failed: ${msg.error}`);
         p.resolve(undefined, msg.error);
@@ -277,22 +282,30 @@ function request(msg, token, strict = false) {
       return;
     }
     const id = nextId++;
+    let cancelSub = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (cancelSub) { cancelSub.dispose?.(); cancelSub = null; }
+    };
     const timer = setTimeout(() => {
       pending.delete(id);
+      cleanup();
       answer(undefined, 'Argo 没有回应或连接已断开');
     }, REQUEST_TIMEOUT);
-    pending.set(id, { resolve: answer, timer });
+    const entry = { resolve: answer, timer, cancelSub: null };
+    pending.set(id, entry);
     if (token) {
-      token.onCancellationRequested(() => {
+      cancelSub = token.onCancellationRequested(() => {
         if (pending.delete(id)) {
-          clearTimeout(timer);
+          cleanup();
           answer(undefined, 'Argo 没有回应或连接已断开');
         }
       });
+      entry.cancelSub = cancelSub;
     }
     if (!write(Object.assign({ id }, msg))) {
       pending.delete(id);
-      clearTimeout(timer);
+      cleanup();
       answer(undefined, 'Argo 没有回应或连接已断开');
     }
   });
@@ -380,6 +393,8 @@ function addWantRefresh(docPath) {
 
 function evictDocCaches(docPath) {
   if (!docPath) return;
+  const rt = symbolRetryTimers.get(docPath);
+  if (rt) { clearTimeout(rt); symbolRetryTimers.delete(docPath); }
   writers.delete(docPath);
   drifts.delete(docPath);
   symbolSets.delete(docPath);
@@ -465,12 +480,15 @@ function checkDrift(docPath, shared) {
 const symbolChecks = new Map();
 const symbolPending = new Set();
 const symbolSets = new Map(); // document path → {hits: Map(span → matches), at}
+const symbolRetryTimers = new Map();
 const SYMBOL_TTL = 60000;
 const MAX_DOC_SYMBOLS = 200; // distinct spans asked per document
 const SYMBOL_ASKS = 4; // concurrent index requests
 const SYMBOL_RETRY = 5000;
 function checkSymbols(docPath, retry = true, shared) {
   if (symbolChecks.has(docPath)) return symbolChecks.get(docPath);
+  const prevRetry = symbolRetryTimers.get(docPath);
+  if (prevRetry) { clearTimeout(prevRetry); symbolRetryTimers.delete(docPath); }
   const check = (async () => {
     if (!connected()) throw new Error('未连接到 Argo');
     const getText = shared && shared.getText ? shared.getText : () => documentText(docPath);
@@ -482,19 +500,43 @@ function checkSymbols(docPath, retry = true, shared) {
       if (sym && !spans.has(sym.key) && spans.size < MAX_DOC_SYMBOLS && !markdown.fileLink(sym.key, env, markdownLinks, linkCache)) spans.set(sym.key, sym);
     }
     const hits = new Map();
-    const queue = [...spans.values()];
+    const list = [...spans.values()];
+    if (!list.length) return { hits, at: Date.now() };
     let failed = 0, error = '';
-    await Promise.all(Array.from({ length: Math.min(SYMBOL_ASKS, queue.length) }, async () => {
-      for (let sym; (sym = queue.shift());) {
-        try {
-          const res = await request({ type: 'symbols', q: sym.name }, undefined, true);
+    const uniqueNames = [...new Set(list.map((s) => s.name))];
+    let usedBatch = false;
+    try {
+      const batch = await request({ type: 'symbolsBatch', names: uniqueNames }, undefined, true);
+      if (batch && typeof batch === 'object' && !Array.isArray(batch)) {
+        usedBatch = true;
+        for (const sym of list) {
+          const res = batch[sym.name];
           hits.set(sym.key, markdown.symbolMatches(sym, Array.isArray(res) ? res : []));
-        } catch (err) { failed++; error = err.message || String(err); }
+        }
       }
-    }));
+    } catch {
+      // Older loomd without symbolsBatch: fall back to per-symbol requests.
+    }
+    if (!usedBatch) {
+      const queue = [...list];
+      await Promise.all(Array.from({ length: Math.min(SYMBOL_ASKS, queue.length) }, async () => {
+        for (let sym; (sym = queue.shift());) {
+          try {
+            const res = await request({ type: 'symbols', q: sym.name }, undefined, true);
+            hits.set(sym.key, markdown.symbolMatches(sym, Array.isArray(res) ? res : []));
+          } catch (err) { failed++; error = err.message || String(err); }
+        }
+      }));
+    }
     if (failed) {
       log(`symbols ${docPath}: ${failed} of ${spans.size} lookups failed: ${error}`);
-      if (retry) setTimeout(() => { addWantRefresh(docPath); checkSymbols(docPath, false); }, SYMBOL_RETRY);
+      if (retry && !stopped) {
+        const t = setTimeout(() => {
+          symbolRetryTimers.delete(docPath);
+          if (!stopped) { addWantRefresh(docPath); checkSymbols(docPath, false); }
+        }, SYMBOL_RETRY);
+        symbolRetryTimers.set(docPath, t);
+      }
     }
     return { hits, at: Date.now() };
   })().then((d) => {
@@ -1313,6 +1355,8 @@ function deactivate() {
   clearTimeout(retryTimer);
   clearTimeout(selectionTimer);
   clearTimeout(contextTimer); contextTimer = null;
+  for (const t of symbolRetryTimers.values()) clearTimeout(t);
+  symbolRetryTimers.clear();
   if (socket) socket.destroy();
   socket = null;
   bufferParts = [];

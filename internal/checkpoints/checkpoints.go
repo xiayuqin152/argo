@@ -862,6 +862,10 @@ func (s *Service) CreateFor(wsID, trigger, note, restoreOf string, origin Origin
 		return CreateResult{}, err
 	}
 	afterCreateGet(wsID)
+	globalGCMu.RLock()
+	defer globalGCMu.RUnlock()
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
 	unlock := s.lock(wsID)
 	defer unlock()
 	// BackupData takes the same lock. Re-read after acquiring it so a

@@ -140,22 +140,27 @@ func MergeTreeCached(ctx context.Context, repo, a, b string) ([]string, error) {
 	if b < a {
 		a, b = b, a
 	}
-	key := repo + "\x00" + a + "\x00" + b
+	keyRepo := repo
+	if _, common, ok := Dirs(repo); ok && common != "" {
+		keyRepo = common
+	}
+	key := keyRepo + "\x00" + a + "\x00" + b
 	mergeTreeCache.Lock()
 	files, ok := mergeTreeCache.m[key]
 	mergeTreeCache.Unlock()
 	if ok {
-		return files, nil
+		return append([]string(nil), files...), nil
 	}
 	files, err := MergeTree(ctx, repo, a, b)
 	if err != nil {
 		return nil, err
 	}
+	stored := append([]string(nil), files...)
 	mergeTreeCache.Lock()
 	if len(mergeTreeCache.m) >= MergeTreeCacheMax {
 		mergeTreeCache.m = map[string][]string{}
 	}
-	mergeTreeCache.m[key] = files
+	mergeTreeCache.m[key] = stored
 	mergeTreeCache.Unlock()
 	return files, nil
 }

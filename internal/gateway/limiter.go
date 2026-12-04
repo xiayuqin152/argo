@@ -74,12 +74,38 @@ func (l *limiter) failTLS(ip string, now time.Time) bool {
 	return l.count(ip, now, func(s *ipState) *[]time.Time { return &s.tls }, TLSFailLimit)
 }
 
+const maxLimiterIPs = 4096
+
 func (l *limiter) count(ip string, now time.Time, list func(*ipState) *[]time.Time, limit int) bool {
 	ip = ipKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	s := l.ips[ip]
 	if s == nil {
+		if len(l.ips) >= maxLimiterIPs {
+			cut := now.Add(-FailWindow)
+			for k, st := range l.ips {
+				if !now.Before(st.banned) && len(st.fails) == 0 && len(st.tls) == 0 {
+					delete(l.ips, k)
+				} else if !now.Before(st.banned) && (len(st.fails) == 0 || !st.fails[len(st.fails)-1].After(cut)) && (len(st.tls) == 0 || !st.tls[len(st.tls)-1].After(cut)) {
+					delete(l.ips, k)
+				}
+			}
+			if len(l.ips) >= maxLimiterIPs {
+				for k, st := range l.ips {
+					if !now.Before(st.banned) {
+						delete(l.ips, k)
+						break
+					}
+				}
+			}
+			if len(l.ips) >= maxLimiterIPs {
+				for k := range l.ips {
+					delete(l.ips, k)
+					break
+				}
+			}
+		}
 		s = &ipState{}
 		l.ips[ip] = s
 	}

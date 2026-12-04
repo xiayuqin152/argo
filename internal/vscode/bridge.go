@@ -34,6 +34,10 @@ type Index interface {
 	Definition(ctx context.Context, path string, content []byte, line, column int, roots []string) ([]index.Match, error)
 }
 
+type batchIndex interface {
+	LookupBatch(ctx context.Context, names []string, roots []string, perNameLimit int) (map[string][]index.Match, error)
+}
+
 // Bridge limits.
 const (
 	maxExtLine       = 32 << 20 // one extension message (definition carries the file)
@@ -82,6 +86,7 @@ type extMsg struct {
 	Text          string          `json:"text,omitempty"`
 	Language      string          `json:"language,omitempty"`
 	Q             string          `json:"q,omitempty"`
+	Names         []string        `json:"names,omitempty"`
 	Content       string          `json:"content,omitempty"`
 	Title         string          `json:"title,omitempty"`
 	Line          int             `json:"line,omitempty"`
@@ -478,7 +483,7 @@ func (h *hub) serveExt(conn *net.UnixConn) {
 			if commandPattern.MatchString(msg.ID2()) {
 				h.toPagesOf(w, pageEvent{Type: "command", ID: msg.ID2()})
 			}
-		case "symbols", "definition", "outline":
+		case "symbols", "symbolsBatch", "definition", "outline":
 			if len(msg.ID) == 0 {
 				continue
 			}
@@ -996,6 +1001,33 @@ func (h *hub) indexRequest(w *extWindow, msg extMsg) (any, error) {
 	defer cancel()
 	var res []index.Match
 	switch msg.Type {
+	case "symbolsBatch":
+		names := msg.Names
+		if len(names) > 256 {
+			names = names[:256]
+		}
+		if bi, ok := h.m.opts.Index.(batchIndex); ok {
+			return bi.LookupBatch(ctx, names, roots, symbolLimit)
+		}
+		out := make(map[string][]index.Match, len(names))
+		for _, n := range names {
+			q := strings.TrimSpace(n)
+			if q == "" || len(q) > 256 {
+				continue
+			}
+			if _, seen := out[q]; seen {
+				continue
+			}
+			m, serr := h.m.opts.Index.Symbols(ctx, q, roots, symbolLimit)
+			if serr != nil {
+				return nil, serr
+			}
+			if m == nil {
+				m = []index.Match{}
+			}
+			out[q] = m
+		}
+		return out, nil
 	case "symbols":
 		q := strings.TrimSpace(msg.Q)
 		if q == "" || len(q) > 256 {

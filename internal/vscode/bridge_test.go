@@ -285,6 +285,12 @@ func TestBridgeIndexRequests(t *testing.T) {
 	if len(syms) != 1 || syms[0].(map[string]any)["name"] != "Outlined" {
 		t.Fatalf("outline reply %v", res)
 	}
+	ext.send(map[string]any{"id": 4, "type": "symbolsBatch", "names": []string{"Foo", "Foo"}})
+	res = ext.read()
+	batchMap, _ := res["result"].(map[string]any)
+	if res["error"] != nil || batchMap == nil || len(batchMap["Foo"].([]any)) != 1 {
+		t.Fatalf("symbolsBatch reply %v", res)
+	}
 	// A window Loom did not open gets no index.
 	stray := dialExt(t, f.l, "", f.other+"-not-bound")
 	stray.send(map[string]any{"id": 9, "type": "symbols", "q": "x"})

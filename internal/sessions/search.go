@@ -478,7 +478,12 @@ func runRGBatchBytes(ctx context.Context, rg string, args []string, want func([]
 	// transcript line can be arbitrarily large, and decoding the whole event
 	// before checking maxSearchLine would let a single record allocate its
 	// full size in loomd.
-	r := bufio.NewReaderSize(stdout, 256*1024)
+	r := consumeReaderPool.Get().(*bufio.Reader)
+	r.Reset(stdout)
+	defer func() {
+		r.Reset(nil)
+		consumeReaderPool.Put(r)
+	}()
 	var scratch []byte
 	for {
 		var raw []byte

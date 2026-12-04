@@ -194,8 +194,10 @@ class ReviewView {
           g.files = res.files || [];
           g.totals = res.totals;
           g.unchanged = res.unchanged || [];
-          const v = await this.client.viewed(g.repo, g.compare.head);
-          for (const p of (v && v.paths) || []) g.viewed.add(p);
+          if (!this.mr || this.mr.repo !== g.repo) {
+            const v = await this.client.viewed(g.repo, g.compare.head);
+            for (const p of (v && v.paths) || []) g.viewed.add(p);
+          }
         } catch (err) {
           g.error = errText(err);
         }
@@ -425,6 +427,7 @@ class ReviewView {
   onVisible() {
     const was = this.watchKey !== null;
     this.syncWatch();
+    this.scheduleMRPoll();
     if (!was && this.watchKey !== null) this.scheduleRefresh();
   }
 
@@ -449,6 +452,7 @@ class ReviewView {
     const mr = this.mr;
     const gen = this.mrSeq;
     if (!mr || !mr.head) return;
+    if (this.view && !this.view.visible) return;
     this.mrTimer = setInterval(() => this.pollMR(mr, gen), MR_POLL);
   }
 
@@ -503,7 +507,10 @@ class ReviewView {
     clearTimeout(this.filterTimer);
     if (this.watchKey !== null) this.deps.post({ type: 'reviewWatch', repos: [] });
     this.watchKey = null;
-    for (const p of this.picks.values()) clearTimeout(p.timer);
+    for (const p of this.picks.values()) {
+      clearTimeout(p.timer);
+      p.resolve?.(null);
+    }
     this.picks.clear();
     for (const p of this.deliveries.values()) {
       clearTimeout(p.timer);
@@ -512,6 +519,7 @@ class ReviewView {
     this.deliveries.clear();
     for (const t of this.ui.values()) t.dispose();
     this.ui.clear();
+    this.changed?.dispose?.();
   }
 
   // ---- URIs ----
@@ -2223,6 +2231,7 @@ function activate(context, deps) {
   };
   context.subscriptions.push({ dispose: () => clearTimeout(notesTimer) });
   rv.gitApi().then((git) => {
+    if (rv.disposed) return;
     context.subscriptions.push(git.onDidOpenRepository(loadNotesSoon));
     loadNotesSoon();
   }, (err) => deps.log(`git: ${errText(err)}`));

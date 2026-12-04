@@ -519,9 +519,25 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 			}
 		}
 	}
-	// New files the listing accepts (git ignore rules, skip rules).
+	// New files the listing accepts (git ignore rules, skip rules). When every
+	// updated path is already a known regular file in x.files (e.g. saving an
+	// open file in VS Code), skip spawning `git ls-files`.
+	needListing := len(prefixes) > 0
+	if !needListing {
+		for _, r := range rels {
+			base := filepath.Base(r)
+			if base == ".gitignore" || base == ".ignore" {
+				needListing = true
+				break
+			}
+			if info, statErr := os.Lstat(filepath.Join(x.root, filepath.FromSlash(r))); statErr == nil && info.IsDir() {
+				needListing = true
+				break
+			}
+		}
+	}
 	room := x.cfg.maxFiles - len(x.files)
-	if room > 0 {
+	if needListing && room > 0 {
 		l, err := listFiles(ctx, x.root, len(rels)+room, rels)
 		if err != nil {
 			return nil, nil, false, gen, err

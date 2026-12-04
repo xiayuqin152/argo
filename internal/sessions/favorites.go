@@ -26,11 +26,38 @@ type favoritesFile struct {
 	Sources map[string]bool `json:"sources"`
 }
 
+func isSimpleJSONASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
+}
+
 // SessionSource binds native identity to its canonical home and transcript.
 // Appended messages, renamed titles and workspace attribution do not change it.
 // Index homes are canonicalized by dedupe before records are indexed.
 func SessionSource(s Session) string {
-	b, _ := json.Marshal([4]string{s.Engine, s.ID, filepath.Clean(s.Home), filepath.Clean(s.Transcript)})
+	home := filepath.Clean(s.Home)
+	transcript := filepath.Clean(s.Transcript)
+	if isSimpleJSONASCII(s.Engine) && isSimpleJSONASCII(s.ID) && isSimpleJSONASCII(home) && isSimpleJSONASCII(transcript) {
+		var stack [1024]byte
+		buf := stack[:0]
+		buf = append(buf, `["`...)
+		buf = append(buf, s.Engine...)
+		buf = append(buf, `","`...)
+		buf = append(buf, s.ID...)
+		buf = append(buf, `","`...)
+		buf = append(buf, home...)
+		buf = append(buf, `","`...)
+		buf = append(buf, transcript...)
+		buf = append(buf, `"]`...)
+		sum := sha256.Sum256(buf)
+		return hex.EncodeToString(sum[:])
+	}
+	b, _ := json.Marshal([4]string{s.Engine, s.ID, home, transcript})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
