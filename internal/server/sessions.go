@@ -94,6 +94,10 @@ type sessionWorker struct{ name, worktree string }
 // damaged task record only loses its own label (lenient read).
 func sessionWorkers() map[string]sessionWorker {
 	tasks, _ := providers.ListTasksReadOnly()
+	return sessionWorkersFrom(tasks)
+}
+
+func sessionWorkersFrom(tasks []providers.TaskMeta) map[string]sessionWorker {
 	out := map[string]sessionWorker{}
 	defaultHomes := map[string]string{}
 	canon := map[string]string{}
@@ -305,6 +309,11 @@ func manualSessionHome(ms providers.ManualSession) string {
 // and cached unmanaged terminal observations). It never spawns ptyd or mutates
 // persisted state.
 func (s *Server) liveSessionSet() *liveSessionSet {
+	tasks, _ := providers.ListTasksReadOnly()
+	return s.liveSessionSetWithTasks(tasks)
+}
+
+func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta) *liveSessionSet {
 	set := &liveSessionSet{}
 
 	// 1. Live CLI processes (Claude registries + /proc agent trees).
@@ -315,7 +324,6 @@ func (s *Server) liveSessionSet() *liveSessionSet {
 	}
 
 	// 2. Active or queued Argo background tasks (read-only).
-	tasks, _ := providers.ListTasksReadOnly()
 	defaultHomes := map[string]string{}
 	defaultHome := func(engine string) string {
 		if h, ok := defaultHomes[engine]; ok {
@@ -459,10 +467,17 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 	// The Loom runs (manual titles, and how each session last ended when
 	// includeEnd is set) are read while the native index answers, so they add
 	// no time to the listing.
+	type workersResult struct {
+		workers map[string]sessionWorker
+		tasks   []providers.TaskMeta
+	}
 	runsDone := make(chan sessionRuns, 1)
 	go func() { runsDone <- readSessionRuns(includeEnd) }()
-	workersDone := make(chan map[string]sessionWorker, 1)
-	go func() { workersDone <- sessionWorkers() }()
+	workersDone := make(chan workersResult, 1)
+	go func() {
+		tasks, _ := providers.ListTasksReadOnly()
+		workersDone <- workersResult{workers: sessionWorkersFrom(tasks), tasks: tasks}
+	}()
 	var list []sessions.Session
 	var err error
 	if !includeEnd {
@@ -485,7 +500,8 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 		list, err = s.sessions.List(ctx, "")
 	}
 	runs := <-runsDone
-	workers := <-workersDone
+	wt := <-workersDone
+	workers := wt.workers
 	if err == nil {
 		err = runs.err
 	}
@@ -548,7 +564,7 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 				suppress := false
 				if end.reason != model.EndPTYDLost {
 					if live == nil {
-						live = s.liveSessionSet()
+						live = s.liveSessionSetWithTasks(wt.tasks)
 					}
 					suppress = live.has(sess)
 				}

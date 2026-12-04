@@ -104,6 +104,7 @@ final class HostSession {
     /// navigation waits for the next connect.
     var onTransportStopped: (() -> Void)?
     var onEvaluate: ((String) -> Void)?
+    var onRTT: ((Int) -> Void)?
     var onBanner: ((String?) -> Void)?
     var onBrowserFailure: (() -> Void)?
     var onNotes: (([String]) -> Void)?
@@ -286,6 +287,7 @@ final class HostSession {
         onTransportNotice = nil
         onTransportStopped = nil
         onEvaluate = nil
+        onRTT = nil
         onBanner = nil
         onBrowserFailure = nil
         onNotes = nil
@@ -963,7 +965,11 @@ final class HostSession {
             Task { @MainActor in
                 guard let self, let tunnel, tunnel === self.tunnel, !self.stopped else { return }
                 self.core.updateRTT(ms)
-                self.onEvaluate?(NativeBridge.rtt(ms, hostID: self.hostID))
+                if let onRTT = self.onRTT {
+                    onRTT(ms)
+                } else {
+                    self.onEvaluate?(NativeBridge.rtt(ms, hostID: self.hostID))
+                }
             }
         }
         tunnel.onHalt = { [weak self, weak tunnel] error in

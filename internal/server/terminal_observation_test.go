@@ -203,6 +203,53 @@ func TestManualScreen(t *testing.T) {
 			t.Fatalf("delivery reused display observation: err=%v calls=%d", err, calls)
 		}
 	})
+	t.Run("manualScreen releases o.mu across resumeScreen IPC and coalesces concurrent reads", func(t *testing.T) {
+		old := resumeScreen
+		defer func() { resumeScreen = old }()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		calls := 0
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			calls++
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			return ptyd.Screen{Lines: []string{"coalesced"}}, nil
+		}
+		s := new(Server)
+		done1 := make(chan ptyd.Screen, 1)
+		done2 := make(chan ptyd.Screen, 1)
+		go func() {
+			sc, _ := s.manualScreen(base)
+			done1 <- sc
+		}()
+		<-started
+		// Concurrent foreground() on the same terminal must NOT stall behind resumeScreen.
+		fgDone := make(chan struct{})
+		go func() {
+			_ = s.terminalObservations.foreground(base, func(int) []providers.ForegroundProcess { return nil })
+			close(fgDone)
+		}()
+		select {
+		case <-fgDone:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("o.mu was held across manualScreen resumeScreen IPC")
+		}
+		go func() {
+			sc, _ := s.manualScreen(base)
+			done2 <- sc
+		}()
+		time.Sleep(15 * time.Millisecond)
+		close(release)
+		sc1, sc2 := <-done1, <-done2
+		if calls != 1 || len(sc1.Lines) != 1 || sc1.Lines[0] != "coalesced" || len(sc2.Lines) != 1 || sc2.Lines[0] != "coalesced" {
+			t.Fatalf("expected 1 coalesced resumeScreen call, got calls=%d sc1=%+v sc2=%+v", calls, sc1, sc2)
+		}
+	})
 }
 
 func TestTerminalObservationsManualSession(t *testing.T) {

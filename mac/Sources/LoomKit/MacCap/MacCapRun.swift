@@ -3,6 +3,8 @@ import Foundation
 import Darwin
 #else
 import Glibc
+@_silgen_name("syscall")
+private func linuxPidfdOpen(_ number: Int, _ pid: Int32, _ flags: UInt32) -> Int
 #endif
 
 /// Optional restrictions edited on the Mac. In allowlist mode a name resolves
@@ -113,7 +115,16 @@ public final class MacCapProcess: @unchecked Sendable {
         guard path.hasPrefix("/"), timeout > 0, timeout <= 3600 else { throw MacCapError.usage("工具路径或超时无效（最多 1 小时）") }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await Task.detached { try self.execute(path: path, args: args, timeout: timeout, output: output) }.value
+            return try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let status = try self.execute(path: path, args: args, timeout: timeout, output: output)
+                        continuation.resume(returning: status)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
         } onCancel: { self.cancel() }
     }
 
@@ -205,14 +216,20 @@ public final class MacCapProcess: @unchecked Sendable {
             DispatchQueue.global().async {
                 defer { readers.leave() }
                 var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+                let wakeFD = drain.wakeReadFD
                 while !drain.expired {
-                    var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                    let ready = poll(&item, 1, 50)
+                    var items: [pollfd] = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+                    if wakeFD >= 0 { items.append(pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)) }
+                    let ready = items.withUnsafeMutableBufferPointer { buf in
+                        poll(buf.baseAddress, nfds_t(buf.count), wakeFD >= 0 ? -1 : 50)
+                    }
                     if ready == 0 { continue }
                     if ready < 0 {
                         if errno == EINTR { continue }
                         failure.set(MacCapError(.failed, "等待 Mac 工具输出失败")); self.cancel(); break
                     }
+                    if drain.expired { break }
+                    if (items[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) == 0 { continue }
                     let count = read(fd, &buffer, buffer.count)
                     if count == 0 { break }
                     if count < 0 { if errno == EINTR || errno == EAGAIN { continue }; failure.set(MacCapError(.failed, "读取 Mac 工具输出失败")); self.cancel(); break }
@@ -221,17 +238,10 @@ public final class MacCapProcess: @unchecked Sendable {
                 }
             }
         }
-        // Reap under the same lock used by stop(), and clear pid atomically:
-        // a timer/cancel must never signal a process group after PID reuse.
+        // Wait for child exit without 100 Hz polling, while still reaping under
+        // `lock` so stop() can never signal a reused PID.
         var status: Int32 = 0
-        while true {
-            lock.lock()
-            let waited = waitpid(child, &status, WNOHANG)
-            if waited == child { pid = 0; lock.unlock(); break }
-            if waited < 0 && errno != EINTR { pid = 0; lock.unlock(); failure.set(MacCapError(.failed, "等待 Mac 工具退出失败")); break }
-            lock.unlock()
-            Thread.sleep(forTimeInterval: 0.01)
-        }
+        self.waitForChildExit(child, status: &status, failure: failure)
         if readers.wait(timeout: .now() + 0.25) == .timedOut {
             lock.lock()
             warning = "有子进程仍持有输出或输出未排空，已关闭输出管道"
@@ -239,7 +249,9 @@ public final class MacCapProcess: @unchecked Sendable {
             drain.expire()
             onStop() // releases an output callback waiting for relay credit
         }
-        readers.wait() // readers poll every 50 ms; onStop releases credit waits
+        drain.expire()
+        readers.wait()
+        drain.closePipes()
         lock.lock()
         let aborted = stopped, expired = timedOut
         let suffix = warning.map { "；" + $0 } ?? ""
@@ -255,13 +267,89 @@ public final class MacCapProcess: @unchecked Sendable {
         if aborted { throw MacCapError(.aborted, "Mac 工具执行已取消，已结束进程组" + suffix) }
         return (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
     }
+
+    private func waitForChildExit(_ child: pid_t, status: inout Int32, failure: RunFailure) {
+        #if canImport(Darwin)
+        let exitSem = DispatchSemaphore(value: 0)
+        let procSource = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: DispatchQueue.global(qos: .userInitiated))
+        procSource.setEventHandler { exitSem.signal() }
+        procSource.resume()
+        defer {
+            procSource.setEventHandler {}
+            procSource.cancel()
+        }
+        while true {
+            lock.lock()
+            let waited = waitpid(child, &status, WNOHANG)
+            if waited == child { pid = 0; lock.unlock(); return }
+            if waited < 0 && errno != EINTR { pid = 0; lock.unlock(); failure.set(MacCapError(.failed, "等待 Mac 工具退出失败")); return }
+            lock.unlock()
+            _ = exitSem.wait(timeout: .now() + 1.0)
+        }
+        #else
+        // Linux 5.3+ pidfd_open (syscall 434 across all arches) notifies exit via
+        // poll() without reaping the child outside `lock`.
+        let pidfd = Int32(linuxPidfdOpen(434, child, 0))
+        defer { if pidfd >= 0 { _ = close(pidfd) } }
+        while true {
+            lock.lock()
+            let waited = waitpid(child, &status, WNOHANG)
+            if waited == child { pid = 0; lock.unlock(); return }
+            if waited < 0 && errno != EINTR { pid = 0; lock.unlock(); failure.set(MacCapError(.failed, "等待 Mac 工具退出失败")); return }
+            lock.unlock()
+            if pidfd >= 0 {
+                var pfd = pollfd(fd: pidfd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&pfd, 1, 1000)
+            } else {
+                var empty: pollfd? = nil
+                _ = withUnsafeMutablePointer(to: &empty) { _ in poll(nil, 0, 20) }
+            }
+        }
+        #endif
+    }
 }
 
 private final class RunOutputDrain: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
+    private var wakePipe: [Int32] = [-1, -1]
+
+    init() {
+        var fds: [Int32] = [-1, -1]
+        if pipe(&fds) == 0 {
+            for fd in fds {
+                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                let flags = fcntl(fd, F_GETFL)
+                if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+            }
+            wakePipe = fds
+        }
+    }
+
+    var wakeReadFD: Int32 { lock.lock(); defer { lock.unlock() }; return wakePipe[0] }
     var expired: Bool { lock.lock(); defer { lock.unlock() }; return value }
-    func expire() { lock.lock(); value = true; lock.unlock() }
+
+    func expire() {
+        lock.lock()
+        let first = !value
+        value = true
+        let wfd = wakePipe[1]
+        lock.unlock()
+        if first && wfd >= 0 {
+            var byte: UInt8 = 1
+            _ = withUnsafePointer(to: &byte) { write(wfd, $0, 1) }
+        }
+    }
+
+    func closePipes() {
+        lock.lock()
+        let fds = wakePipe
+        wakePipe = [-1, -1]
+        lock.unlock()
+        for fd in fds where fd >= 0 { _ = close(fd) }
+    }
+
+    deinit { closePipes() }
 }
 
 private final class RunFailure: @unchecked Sendable {

@@ -958,17 +958,67 @@ func codexSessionMetaFromObject(p object) codexSessionMetaWire {
 	return meta
 }
 
+type codexMetaCacheEntry struct {
+	size    int64
+	modNano int64
+	meta    codexSessionMetaWire
+}
+
+var (
+	codexMetaReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, 16*1024) },
+	}
+	codexMetaCache = struct {
+		mu      sync.Mutex
+		entries map[string]codexMetaCacheEntry
+	}{}
+)
+
 func readCodexMetaWire(path string) (codexSessionMetaWire, error) {
+	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
+		codexMetaCache.mu.Lock()
+		if codexMetaCache.entries != nil {
+			if ent, ok := codexMetaCache.entries[path]; ok && ent.size == st.Size() && ent.modNano == st.ModTime().UnixNano() {
+				codexMetaCache.mu.Unlock()
+				return ent.meta, nil
+			}
+		}
+		codexMetaCache.mu.Unlock()
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return codexSessionMetaWire{}, err
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(f, 64*1024)
+	finfo, statErr := f.Stat()
+	r := codexMetaReaderPool.Get().(*bufio.Reader)
+	r.Reset(f)
 	line, err := r.ReadBytes('\n')
+	r.Reset(nil)
+	codexMetaReaderPool.Put(r)
 	if err != nil && len(line) == 0 {
 		return codexSessionMetaWire{}, err
 	}
+	meta, parseErr := parseCodexMetaLine(line)
+	if parseErr == nil && statErr == nil && finfo.Size() > 0 {
+		codexMetaCache.mu.Lock()
+		if codexMetaCache.entries == nil {
+			codexMetaCache.entries = map[string]codexMetaCacheEntry{}
+		}
+		if len(codexMetaCache.entries) >= 4096 {
+			clear(codexMetaCache.entries)
+		}
+		codexMetaCache.entries[path] = codexMetaCacheEntry{
+			size:    finfo.Size(),
+			modNano: finfo.ModTime().UnixNano(),
+			meta:    meta,
+		}
+		codexMetaCache.mu.Unlock()
+	}
+	return meta, parseErr
+}
+
+func parseCodexMetaLine(line []byte) (codexSessionMetaWire, error) {
 	var env struct {
 		Type    string       `json:"type"`
 		Payload codexRawJSON `json:"payload"`

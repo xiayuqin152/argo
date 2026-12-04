@@ -265,17 +265,25 @@ final class StreamOpener: @unchecked Sendable {
 
     /// Opens a stream on `queue`; `completion` runs once on `callbackQueue ?? queue`.
     /// On failure the connection is cancelled; on success the caller owns it.
+    @discardableResult
     static func open(_ endpoint: GatewayEndpoint, header: GatewayHeader, queue: DispatchQueue,
                      callbackQueue: DispatchQueue? = nil, timeout: TimeInterval = 10,
-                     completion: @escaping (Result<OpenedStream, GatewayError>) -> Void) {
+                     completion: @escaping (Result<OpenedStream, GatewayError>) -> Void) -> StreamOpener? {
         let replyQueue = callbackQueue ?? queue
         let line: Data
         do { line = try header.line() } catch {
             replyQueue.async { completion(.failure(.protocolError("请求头无法编码"))) }
-            return
+            return nil
         }
         let opener = StreamOpener(endpoint, line, queue, replyQueue, completion)
         queue.async { opener.start(timeout: timeout) }
+        return opener
+    }
+
+    func cancel() {
+        queue.async { [self] in
+            finish(.failure(.network("连接已取消")))
+        }
     }
 
     private init(_ endpoint: GatewayEndpoint, _ headerLine: Data, _ queue: DispatchQueue,

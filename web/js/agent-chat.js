@@ -170,6 +170,14 @@ export class AgentChat {
     this.onVisibility = () => { if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.cancelRead(); this.navigation.pause(); } else { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } };
     document.addEventListener('visibilitychange', this.onVisibility);
     this.unsub = bus.on('agents', (d) => { if (d?.wsID && d.wsID !== this.p.ws) return; if (this.active) this.renderQuestion(); });
+    this.unsubAgentEvent = bus.on('agent-event', (m) => {
+      if (!this.canPoll() || !m) return;
+      if (m.ws && m.ws !== this.p.ws) return;
+      const run = this.p.agent?.run || '';
+      if ((run && m.run === run) || (m.terminal && m.terminal === this.p.id)) {
+        this.schedulePoll(150);
+      }
+    });
     this.unsubApproval = bus.on('agent-approval', ({ hostID, item, items, live = true, snapshot = 0 }) => {
       if (hostID !== this.p.hostID) return;
       if (items) {
@@ -209,6 +217,7 @@ export class AgentChat {
   }
   clearPreference() {
     this.preferred = false;
+    this.storedPref = null;
     if (!this.scope) return;
     try {
       if (typeof store?.removeItem === 'function') store.removeItem(this.scope);
@@ -506,6 +515,7 @@ export class AgentChat {
     if (user) {
       const token = this.preferenceToken();
       this.preferred = active && !!token;
+      this.storedPref = active && token ? token : null;
       try {
         if (active && token) store?.setItem?.(this.scope, token);
         else if (typeof store?.removeItem === 'function') store.removeItem(this.scope);
@@ -560,8 +570,16 @@ export class AgentChat {
   canRender() { return this.canPoll() && activeHostID() === this.p.hostID && visiblePane(this.p.key); }
   canPoll() { return !this.disposed && this.active && this.visible && !document.hidden; }
   schedulePoll() {
+    const overrideMs = arguments.length ? arguments[0] : null;
     clearTimeout(this.timer);
-    if (this.canPoll()) this.timer = setTimeout(() => this.poll(), 1200);
+    if (!this.canPoll()) return;
+    let ms = overrideMs;
+    if (ms === null) {
+      const card = this.p?.agent ? (typeof app !== 'undefined' ? app.agents?.bound?.(this.p.hostID)?.get?.(this.p.agent.run) : null) : this.p?.info?.unmanaged;
+      const busy = !this.identity || this.waiting || (this.sending?.size > 0) || card?.state === 'working';
+      ms = busy ? 1200 : 5000;
+    }
+    this.timer = setTimeout(() => this.poll(), ms);
   }
   async poll() {
     if (!this.canPoll()) return;
@@ -781,6 +799,30 @@ export class AgentChat {
     this.syncNodes(parent, rows, (it, previous) => it.kind === 'activity'
       ? h('details.chat-activity', h('summary', icon('chevron'), h('span.chat-activity-label'), h('span.chat-activity-failure')), h('div.chat-activity-body'))
       : this.itemNode(it, previous), (node, it) => {
+      if (it.type === 'message' && node?.dataset?.role === it.role) {
+        const body = node.querySelector('.sv-text');
+        if (!body) return false;
+        node._msgText = it.text;
+        const freshBlocks = renderMarkdown(it.text, {
+          source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: it.cwd || '' },
+          openFile: openLocalPath,
+        });
+        // Reuse unchanged leading block DOM nodes during streaming so text
+        // selection on completed paragraphs and <pre> scroll positions survive.
+        const curKids = body.childNodes;
+        if (curKids.length && typeof curKids[0]?.outerHTML === 'string') {
+          let prefix = 0;
+          const limit = Math.min(curKids.length, freshBlocks.length);
+          while (prefix < limit && curKids[prefix].tagName === freshBlocks[prefix].tagName && curKids[prefix].outerHTML === freshBlocks[prefix].outerHTML) {
+            prefix++;
+          }
+          while (body.childNodes.length > prefix) body.lastChild.remove();
+          for (let i = prefix; i < freshBlocks.length; i++) body.append(freshBlocks[i]);
+        } else {
+          body.replaceChildren(...freshBlocks);
+        }
+        return true;
+      }
       if (it.kind !== 'activity') return false;
       const items = it.children.flatMap((child) => child.kind === 'reads' ? child.children : [child]);
       const tools = items.filter((child) => child.type === 'tool'), thinking = items.filter((child) => child.type === 'thinking');
@@ -867,13 +909,15 @@ export class AgentChat {
         openFile: openLocalPath,
       }));
       const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
+      const article = h('article.sv-msg.chat-message', { dataset: { role: it.role }, 'aria-label': it.role === 'user' ? '你的消息' : `${speaker} 的消息` },
+        h('div.chat-message-content', body), h('div.chat-message-actions', quote,
+          h('button.icon-btn.chat-copy', { type: 'button', title: '复制消息', 'aria-label': '复制消息', onclick: () => copyText(article._msgText ?? it.text, '已复制消息') }, icon('copy'))));
+      article._msgText = it.text;
       bindMessageQuote(quote, body, (selected) => {
         if (this.disposed || this.identity !== identity || this.p.hostID !== hostID || this.p.ws !== ws || activeHostID() !== hostID || !body.isConnected || !this.list.contains(body)) return;
-        this.addMessageQuote(selected || it.text, { speaker, selected: !!selected });
+        this.addMessageQuote(selected || (article._msgText ?? it.text), { speaker, selected: !!selected });
       });
-      return h('article.sv-msg.chat-message', { dataset: { role: it.role }, 'aria-label': it.role === 'user' ? '你的消息' : `${speaker} 的消息` },
-        h('div.chat-message-content', body), h('div.chat-message-actions', quote,
-          h('button.icon-btn.chat-copy', { type: 'button', title: '复制消息', 'aria-label': '复制消息', onclick: () => copyText(it.text, '已复制消息') }, icon('copy'))));
+      return article;
     }
     return chatToolNode(it, this.p, previous);
   }
@@ -1368,7 +1412,7 @@ export class AgentChat {
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
     this.saveDraft(); this.disposed = true; this.cancelRead(); this.cancelUploads();
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
-    this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubApproval();
+    this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubApproval();
     this.navigation.dispose();
     if (this.resizeFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeFrame);
     this.resizeFrame = 0;

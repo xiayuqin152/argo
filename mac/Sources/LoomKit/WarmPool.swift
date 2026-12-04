@@ -43,6 +43,11 @@ public final class WarmPool<Stream> {
         public var maxFailures = 3
         /// Seconds between checks for idle streams that grew old or died.
         public var sweepEvery: TimeInterval = 5
+        /// Optional lower idle stream target after `idleAfter` seconds with no
+        /// claim activity, reducing idle TLS churn while keeping fast first-byte
+        /// latency. `nil` always maintains `target`.
+        public var idleTarget: Int? = nil
+        public var idleAfter: TimeInterval = 120
 
         public init() {}
     }
@@ -84,6 +89,8 @@ public final class WarmPool<Stream> {
     private var failures = 0
     private var running = false
     private var suspended = false
+    private var sweepArmed = false
+    private var lastClaimAt: Date?
     /// Bumped by every start and stop: completions and timers of an earlier
     /// run find a different number and do nothing.
     private var epoch = 0
@@ -119,10 +126,12 @@ public final class WarmPool<Stream> {
         guard !running else { return }
         running = true
         suspended = false
+        sweepArmed = false
         failures = 0
+        lastClaimAt = now()
         epoch += 1
-        scheduleSweep(epoch)
         refill()
+        armSweepIfNeeded()
     }
 
     /// The control stream is gone (or the tunnel stopped): close every idle
@@ -130,6 +139,7 @@ public final class WarmPool<Stream> {
     public func stop() {
         guard running else { return }
         running = false
+        sweepArmed = false
         epoch += 1
         opening = 0
         let flushed = idle
@@ -156,6 +166,7 @@ public final class WarmPool<Stream> {
     /// then opens its own.
     public func takeIdle() -> Stream? {
         guard running else { return nil }
+        lastClaimAt = now()
         let taken = popLiveIdle()
         if taken == nil { counters.misses += 1 } else { counters.hits += 1 }
         refill()
@@ -173,6 +184,7 @@ public final class WarmPool<Stream> {
             deliver(nil)
             return
         }
+        lastClaimAt = now()
         if let stream = popLiveIdle() {
             counters.hits += 1
             refill()
@@ -211,8 +223,18 @@ public final class WarmPool<Stream> {
 
     private func expired(_ born: Date) -> Bool { now().timeIntervalSince(born) > config.maxAge }
 
+    private var currentTarget: Int {
+        guard let idleTarget = config.idleTarget,
+              let lastClaimAt,
+              now().timeIntervalSince(lastClaimAt) >= config.idleAfter else {
+            return config.target
+        }
+        return max(0, min(config.target, idleTarget))
+    }
+
     private func refill() {
-        while running, !suspended, idle.count + opening < config.target, opening < config.parallel {
+        let want = currentTarget
+        while running, !suspended, idle.count + opening < want, opening < config.parallel {
             opening += 1
             let run = epoch
             open { [self] result in opened(result, run: run) }
@@ -279,11 +301,13 @@ public final class WarmPool<Stream> {
                     return
                 }
                 idle.append((stream, now()))
+                armSweepIfNeeded()
                 refill()
                 for waiter in skipped { waiter.deliver(nil) }
                 return
             }
             idle.append((stream, now()))
+            armSweepIfNeeded()
             refill()
         case .failure(let error):
             failures += 1
@@ -302,11 +326,15 @@ public final class WarmPool<Stream> {
         }
     }
 
-    private func scheduleSweep(_ run: Int) {
+    private func armSweepIfNeeded() {
+        guard running, !sweepArmed, !idle.isEmpty else { return }
+        sweepArmed = true
+        let run = epoch
         after(config.sweepEvery) { [self] in
             guard run == epoch, running else { return }
+            sweepArmed = false
             sweep()
-            scheduleSweep(run)
+            armSweepIfNeeded()
         }
     }
 

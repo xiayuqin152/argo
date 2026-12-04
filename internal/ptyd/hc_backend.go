@@ -118,6 +118,9 @@ type hcBackend struct {
 
 	syncMu           sync.Mutex
 	lastExternalSync time.Time
+	probeClient      *herdrcore.Client
+	probeSock        string
+	probeOwned       bool
 }
 
 func newHCBackend(instanceID string) *hcBackend {
@@ -1136,17 +1139,22 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 			b.lastExternalSync = time.Now()
 			return
 		}
-		ownedCopy := owned
-		probe, err := herdrcore.NewClient(herdrcore.ClientOptions{
-			Socket:       sock,
-			Owned:        &ownedCopy,
-			AutoStart:    false,
-			DialTimeout:  500 * time.Millisecond,
-			HelloTimeout: time.Second,
-		})
-		if err != nil {
-			b.lastExternalSync = time.Now()
-			return
+		probe := b.probeClient
+		if probe == nil || b.probeSock != sock || b.probeOwned != owned {
+			ownedCopy := owned
+			var err error
+			probe, err = herdrcore.NewClient(herdrcore.ClientOptions{
+				Socket:       sock,
+				Owned:        &ownedCopy,
+				AutoStart:    false,
+				DialTimeout:  500 * time.Millisecond,
+				HelloTimeout: time.Second,
+			})
+			if err != nil {
+				b.lastExternalSync = time.Now()
+				return
+			}
+			b.probeClient, b.probeSock, b.probeOwned = probe, sock, owned
 		}
 		res, err := probe.TerminalList(ctx, herdrcore.ListParams{All: false})
 		if err != nil || res == nil {

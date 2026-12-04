@@ -33,6 +33,10 @@ type terminalObservation struct {
 	session           providers.ManualSession
 	screenKey         terminalScreenKey
 	screen            *ptyd.Screen
+	screenWait        chan struct{}
+	screenWaitKey     terminalScreenKey
+	screenWaitRes     ptyd.Screen
+	screenWaitErr     error
 	waitingSeen       []string // current manual CLI questions acknowledged by the UI
 }
 
@@ -167,16 +171,43 @@ func (s *Server) peekManualScreen(info ptyd.Info) (ptyd.Screen, bool) {
 
 func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
 	o := s.terminalObservations.entry(info.ID)
-	o.mu.Lock()
-	defer o.mu.Unlock()
 	key := terminalScreenKey{PID: info.PID, Cols: info.Cols, Rows: info.Rows, Input: info.InputAt.UTC(), Output: info.OutputAt.UTC()}
+	o.mu.Lock()
 	if !info.OutputAt.IsZero() && o.screen != nil && o.screenKey == key {
-		return *o.screen, nil
+		sc := *o.screen
+		o.mu.Unlock()
+		return sc, nil
 	}
+	if o.screenWait != nil && o.screenWaitKey == key {
+		wait := o.screenWait
+		o.mu.Unlock()
+		<-wait
+		o.mu.Lock()
+		if !info.OutputAt.IsZero() && o.screen != nil && o.screenKey == key {
+			sc := *o.screen
+			o.mu.Unlock()
+			return sc, nil
+		}
+		sc, err := o.screenWaitRes, o.screenWaitErr
+		o.mu.Unlock()
+		return sc, err
+	}
+	wait := make(chan struct{})
+	o.screenWait, o.screenWaitKey = wait, key
+	o.mu.Unlock()
+
 	screen, err := resumeScreen(s, info.ID)
+
+	o.mu.Lock()
 	if err == nil {
 		o.screenKey, o.screen = key, &screen
 	}
+	if o.screenWait == wait {
+		o.screenWaitRes, o.screenWaitErr = screen, err
+		o.screenWait = nil
+	}
+	close(wait)
+	o.mu.Unlock()
 	return screen, err
 }
 

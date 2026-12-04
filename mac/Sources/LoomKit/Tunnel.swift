@@ -105,6 +105,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private lazy var warmPool: WarmPool<OpenedStream> = {
         var config = WarmPool<OpenedStream>.Config()
         config.target = Self.warmStreams
+        config.maxAge = 150
+        config.sweepEvery = 15
+        config.idleTarget = 2
+        config.idleAfter = 120
         return WarmPool<OpenedStream>(
             config: config,
             open: { [weak self] done in
@@ -118,6 +122,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             after: { [weak self] delay, run in self?.queue.asyncAfter(deadline: .now() + delay, execute: run) })
     }()
     private var control: NWConnection?
+    private var controlOpener: StreamOpener?
     private var connecting = false
     private var generation = 0
     private var controlBuffer = LineBuffer(max: 1 << 20)
@@ -476,12 +481,14 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }
 
     private func openControl(_ endpoint: GatewayEndpoint, _ g: Int) {
-        StreamOpener.open(endpoint, header: GatewayHeader(op: .control, credential: credential), queue: queue,
-                          timeout: controlAttempt.limit(10)) { [weak self] result in
+        controlOpener?.cancel()
+        controlOpener = StreamOpener.open(endpoint, header: GatewayHeader(op: .control, credential: credential), queue: queue,
+                                          timeout: controlAttempt.limit(10)) { [weak self] result in
             guard let self, g == self.generation, !self.stopped else {
                 if case .success(let opened) = result { opened.connection.cancel() }
                 return
             }
+            self.controlOpener = nil
             self.connecting = false
             switch result {
             case .success(let opened): self.controlUp(opened, g)
@@ -676,6 +683,8 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             splices.closeAll()
         }
         channelStreams.disconnect()
+        controlOpener?.cancel()
+        controlOpener = nil
         connecting = false
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
@@ -922,20 +931,46 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }
 
     private func open(_ header: GatewayHeader, timeout: TimeInterval = 10) async throws -> OpenedStream {
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<OpenedStream, Error>) in
-            queue.async {
-                if let e = self.haltError { c.resume(throwing: e); return }
-                guard !self.stopped, self.host.transport != .tailcat || self.control != nil, let endpoint = self.endpoint else { c.resume(throwing: CancellationError()); return }
-                let g = self.generation
-                StreamOpener.open(endpoint, header: header, queue: self.queue, timeout: timeout) { [weak self] result in
-                    guard let self, !self.stopped, g == self.generation else {
-                        if case .success(let opened) = result { opened.connection.cancel() }
-                        c.resume(throwing: CancellationError()); return
+        final class OpenerBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var opener: StreamOpener?
+            func set(_ o: StreamOpener?) {
+                lock.lock()
+                let cancelNow = cancelled
+                if !cancelNow { opener = o }
+                lock.unlock()
+                if cancelNow { o?.cancel() }
+            }
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let o = opener
+                opener = nil
+                lock.unlock()
+                o?.cancel()
+            }
+        }
+        let box = OpenerBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<OpenedStream, Error>) in
+                queue.async {
+                    if let e = self.haltError { c.resume(throwing: e); return }
+                    guard !self.stopped, self.host.transport != .tailcat || self.control != nil, let endpoint = self.endpoint else { c.resume(throwing: CancellationError()); return }
+                    let g = self.generation
+                    let opener = StreamOpener.open(endpoint, header: header, queue: self.queue, timeout: timeout) { [weak self] result in
+                        guard let self, !self.stopped, g == self.generation else {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: CancellationError()); return
+                        }
+                        if case .failure(let e) = result, e.isFatal { self.halt(e) }
+                        c.resume(with: result.mapError { $0 as Error })
                     }
-                    if case .failure(let e) = result, e.isFatal { self.halt(e) }
-                    c.resume(with: result.mapError { $0 as Error })
+                    box.set(opener)
                 }
             }
+        } onCancel: {
+            box.cancel()
         }
     }
 

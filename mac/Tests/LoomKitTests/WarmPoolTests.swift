@@ -383,4 +383,53 @@ final class WarmPoolTests: XCTestCase {
         XCTAssertNil(waiterStream)
         XCTAssertEqual(deadRig.pool.counters.misses, 1)
     }
+
+    func testIdleTargetScalesDownAfterInactivityAndRestoresOnClaim() {
+        var clock = Date(timeIntervalSince1970: 2_000_000)
+        var timers: [(at: Date, run: () -> Void)] = []
+        var pending: [WarmPool<Rig.Conn>.Completion] = []
+        var made = 0
+        var config = WarmPool<Rig.Conn>.Config()
+        config.target = 4
+        config.idleTarget = 1
+        config.idleAfter = 120
+        config.maxAge = 60
+        config.sweepEvery = 15
+        config.parallel = 4
+        let pool = WarmPool<Rig.Conn>(
+            config: config,
+            open: { pending.append($0) },
+            close: { $0.closed = true },
+            isAlive: { $0.alive },
+            now: { clock },
+            after: { delay, run in timers.append((clock.addingTimeInterval(delay), run)) }
+        )
+        func drainOpens() {
+            while !pending.isEmpty {
+                made += 1
+                pending.removeFirst()(.success(Rig.Conn(made)))
+            }
+        }
+        func advance(_ seconds: TimeInterval) {
+            clock = clock.addingTimeInterval(seconds)
+            while let i = timers.firstIndex(where: { $0.at <= clock }) {
+                let t = timers.remove(at: i)
+                t.run()
+            }
+        }
+
+        pool.start()
+        drainOpens()
+        XCTAssertEqual(pool.idleCount, 4, "starts at full active target")
+
+        // Past idleAfter + maxAge, sweep drops expired streams and only refills to idleTarget (1).
+        advance(190)
+        drainOpens()
+        XCTAssertEqual(pool.idleCount, 1, "idle pool scales down to idleTarget")
+
+        // A new claim immediately restores full target (4).
+        XCTAssertNotNil(pool.takeIdle())
+        drainOpens()
+        XCTAssertEqual(pool.idleCount, 4, "claim restores active target")
+    }
 }
