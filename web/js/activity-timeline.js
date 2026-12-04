@@ -19,7 +19,8 @@ import {
 
 const PAGE_SIZE = 200; // 一次渲染的最大行数，超出本地分页，避免长列表卡顿
 let overlay = null, headEl = null, listEl = null, moreLocalBtn = null, moreRemoteBtn = null, summaryEl = null;
-let wsSelEl = null, runSelEl = null;
+let wsSelEl = null, runSelEl = null, customEl = null, clearBtn = null;
+const chipEls = new Map();
 let open = false, loading = false, loadSeq = 0, abortCtl = null;
 let prevTarget = null;
 let items = []; // 已加载页合并去重后的升序事件
@@ -134,33 +135,50 @@ async function loadEarlier() {
   }
 }
 
+function syncTypeFilters() {
+  for (const [key, btn] of chipEls) {
+    btn.setAttribute('aria-pressed', state.types.has(key) ? 'true' : 'false');
+  }
+  if (clearBtn) clearBtn.hidden = state.types.size === 0;
+}
+
+function syncCustomInputs() {
+  if (customEl) customEl.hidden = state.preset !== 'custom';
+}
+
 function typeChip(key) {
-  const pressed = state.types.has(key);
-  return h('button.at-chip', {
-    type: 'button', 'aria-pressed': pressed ? 'true' : 'false',
+  const btn = h('button.at-chip', {
+    type: 'button', 'aria-pressed': state.types.has(key) ? 'true' : 'false',
     onclick: () => {
-      if (pressed) state.types.delete(key); else state.types.add(key);
+      if (state.types.has(key)) state.types.delete(key); else state.types.add(key);
+      syncTypeFilters();
       scheduleReload();
     },
   }, TYPE_LABEL.get(key));
+  chipEls.set(key, btn);
+  return btn;
 }
 
 function presetSelect() {
   return h('select.at-select', {
     'aria-label': '时间窗', value: state.preset,
-    onchange: (e) => { state.preset = e.target.value; scheduleReload(); },
+    onchange: (e) => {
+      state.preset = e.target.value;
+      syncCustomInputs();
+      scheduleReload();
+    },
   }, h('option', { value: '2h' }, '最近 2 小时'),
      h('option', { value: 'today' }, '今天'),
      h('option', { value: 'custom' }, '自定义…'));
 }
 
 function customInputs() {
-  if (state.preset !== 'custom') return null;
   const from = h('input.at-datetime', { type: 'datetime-local', 'aria-label': '起始时间', value: state.customFrom,
     onchange: (e) => { state.customFrom = e.target.value; scheduleReload(); } });
   const to = h('input.at-datetime', { type: 'datetime-local', 'aria-label': '结束时间', value: state.customTo,
     onchange: (e) => { state.customTo = e.target.value; scheduleReload(); } });
-  return h('span.at-custom', from, '至', to);
+  customEl = h('span.at-custom', { hidden: state.preset !== 'custom' }, from, '至', to);
+  return customEl;
 }
 
 function buildChrome() {
@@ -180,9 +198,17 @@ function buildChrome() {
     h('span.fill'),
     presetSelect(), customInputs(), wsSelEl, runSelEl,
     h('button.icon-btn', { type: 'button', title: '关闭 (Esc)', 'aria-label': '关闭活动时间线', onclick: () => closeTimeline() }, icon('x')));
+  clearBtn = h('button.at-clear', {
+    type: 'button', hidden: state.types.size === 0,
+    onclick: () => {
+      state.types.clear();
+      syncTypeFilters();
+      scheduleReload();
+    },
+  }, '清除类型');
   const filters = h('div.at-filters', { role: 'group', 'aria-label': '事件类型过滤' },
     ...EVENT_TYPES.map(([key]) => typeChip(key)),
-    h('button.at-clear', { type: 'button', hidden: state.types.size === 0, onclick: () => { state.types.clear(); scheduleReload(); } }, '清除类型'));
+    clearBtn);
   moreLocalBtn = h('button.btn.sm.at-more-local', { type: 'button', hidden: true, onclick: () => { shown += PAGE_SIZE; render(); } }, '显示更多');
   moreRemoteBtn = h('button.btn.sm.at-more-remote', { type: 'button', hidden: true, onclick: () => loadEarlier() }, '加载更早的活动');
   listEl = h('div.at-body', { tabindex: '0', 'aria-label': '活动事件列表', role: 'log' });

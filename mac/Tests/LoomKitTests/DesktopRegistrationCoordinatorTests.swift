@@ -234,4 +234,122 @@ final class DesktopRegistrationCoordinatorTests: XCTestCase {
         XCTAssertEqual(reply?.1, false)
         XCTAssertEqual(reply?.2, "失败")
     }
+
+    func testLocalOnlineRecoversExhaustedRegistrationWithSameEndpoint() async {
+        var made: [FakeRegistrationTransport] = []
+        var retries: [@MainActor () -> Void] = []
+        let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+            retries.append(action)
+        }) { _, _ in
+            let t = FakeRegistrationTransport(); made.append(t); return t
+        }
+        coordinator.handle(.online(local()))
+        made[0].open()
+        coordinator.handle(.online(remote()))
+
+        // Local argo serve restarts and registration exhausts 3/3 before probeLocal succeeds.
+        made[0].close("local restart 1")
+        retries[0]()
+        made[1].close("local restart 2")
+        retries[1]()
+        made[2].close("local restart 3")
+        XCTAssertTrue(coordinator.isExhausted)
+        XCTAssertEqual(made.count, 3)
+
+        // Local daemon comes back on the same port and token: .online(local) must reset and reconnect.
+        coordinator.handle(.online(local()))
+        XCTAssertFalse(coordinator.isExhausted)
+        XCTAssertEqual(made.count, 4)
+        made[3].open()
+        XCTAssertTrue(coordinator.isConnected)
+        XCTAssertEqual(ops(made, 3), ["register", "register"], "replays local and online remote after recovery")
+    }
+
+    func testLocalOnlineRecoversExhaustedRegistrationWithNewEndpoint() async {
+        var made: [(port: Int, token: String, transport: FakeRegistrationTransport)] = []
+        var retries: [@MainActor () -> Void] = []
+        let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+            retries.append(action)
+        }) { port, token in
+            let t = FakeRegistrationTransport()
+            made.append((port, token, t))
+            return t
+        }
+        coordinator.handle(.online(local()))
+        made[0].transport.close("first")
+        retries[0]()
+        made[1].transport.close("second")
+        retries[1]()
+        made[2].transport.close("third")
+        XCTAssertTrue(coordinator.isExhausted)
+
+        let restarted = DesktopHostRegistration(hostID: localID, kind: .local, name: "本地",
+                                                endpoint: "127.0.0.1:52001", bearer: tokenB,
+                                                capabilities: ["serve.local"])
+        coordinator.handle(.online(restarted))
+        XCTAssertFalse(coordinator.isExhausted)
+        XCTAssertEqual(made.count, 4)
+        XCTAssertEqual(made[3].port, 52001)
+        XCTAssertEqual(made[3].token, tokenB)
+        made[3].transport.open()
+        XCTAssertTrue(coordinator.isConnected)
+    }
+
+    func testLocalOnlineCancelsPendingBackoffAndConnectsImmediately() async {
+        var made: [FakeRegistrationTransport] = []
+        var retries: [@MainActor () -> Void] = []
+        let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+            retries.append(action)
+        }) { _, _ in
+            let t = FakeRegistrationTransport(); made.append(t); return t
+        }
+        coordinator.handle(.online(local()))
+        made[0].close("transient drop")
+        XCTAssertEqual(made.count, 1)
+        XCTAssertEqual(retries.count, 1)
+
+        // Verified local recovery arrives while waiting on backoff: connect at once and ignore stale timer.
+        coordinator.handle(.online(local()))
+        XCTAssertEqual(made.count, 2)
+        retries[0]()
+        XCTAssertEqual(made.count, 2, "stale scheduled retry must not create a duplicate transport")
+        made[1].open()
+        XCTAssertTrue(coordinator.isConnected)
+    }
+
+    func testLocalOnlineOnUnchangedEndpointKeepsHealthyOrConnectingTransport() async {
+        var made: [FakeRegistrationTransport] = []
+        let coordinator = DesktopRegistrationCoordinator { _, _ in
+            let t = FakeRegistrationTransport(); made.append(t); return t
+        }
+        coordinator.handle(.online(local()))
+        XCTAssertEqual(made.count, 1)
+
+        // Still connecting (in-flight handshake): unchanged .online(local) must not tear it down.
+        coordinator.handle(.online(local()))
+        XCTAssertEqual(made.count, 1)
+        XCTAssertFalse(made[0].stopped)
+
+        // Already open: unchanged .online(local) reuses the live connection and sends updates.
+        made[0].open()
+        XCTAssertEqual(ops(made, 0), ["register"])
+        let updated = DesktopHostRegistration(hostID: localID, kind: .local, name: "本地",
+                                              endpoint: "127.0.0.1:51001", bearer: tokenA,
+                                              capabilities: ["serve.local", "extra"])
+        coordinator.handle(.online(updated))
+        XCTAssertEqual(made.count, 1)
+        XCTAssertFalse(made[0].stopped)
+        XCTAssertEqual(ops(made, 0), ["register", "register"])
+    }
+
+    func testHostSessionLocalProbePulsesUnknownBeforeLiveOnRestartWithoutExtraPageReload() throws {
+        let session = try LoomSource.read("HostSession.swift")
+        let probe = try LoomSource.slice(session, from: "private func probeLocal(generation: Int)", to: "private func refreshBanner()")
+        XCTAssertTrue(probe.contains("if changed && wasLive {"), probe)
+        XCTAssertTrue(probe.contains("onEvaluate?(NativeBridge.connection(.unknown, hostID: hostID))"), probe)
+        let pulse = try XCTUnwrap(probe.range(of: "onEvaluate?(NativeBridge.connection(.unknown, hostID: hostID))"))
+        let push = try XCTUnwrap(probe.range(of: "pushConnection()", range: pulse.upperBound..<probe.endIndex))
+        XCTAssertLessThan(pulse.lowerBound, push.lowerBound)
+        XCTAssertEqual(session.components(separatedBy: "onLocalEndpoint?(endpoint)").count - 1, 2)
+    }
 }

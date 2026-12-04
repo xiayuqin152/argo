@@ -324,6 +324,12 @@ func (m *MCP) call(ctx context.Context, name string, args map[string]any) map[st
 			{"type": "text", "text": text},
 		}, "isError": false}
 	}
+	if out == nil {
+		out = map[string]any{}
+	}
+	if req.Platform != "" && out["platform"] == nil {
+		out["platform"] = req.Platform
+	}
 	return mcp.TextResult(formatResult(req.Op, out), false)
 }
 
@@ -332,6 +338,9 @@ func formatResult(op string, out map[string]any) string {
 	case "devices":
 		list, _ := out["devices"].([]any)
 		if len(list) == 0 {
+			if out["platform"] == "ios" {
+				return "没有发现 iOS 设备。"
+			}
 			return "没有发现 Android 手机。"
 		}
 		var b []byte

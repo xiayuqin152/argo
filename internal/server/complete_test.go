@@ -705,3 +705,56 @@ func TestRankCompletionsLargeHeapPruning(t *testing.T) {
 		}
 	}
 }
+
+func TestCompleteSessionsWarmSkipsRescanAndEndMetadata(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root := sessionRoot(t, e, "warm-complete")
+	ws := e.workspace(root)
+	sid := "5f0c6a7e-1771-4000-8000-000000000001"
+	writeClaudeSession(t, e.home, root, sid, "warm completion prompt", "warm title")
+	// Attach a run with corrupt end_note.json: if @ completion read end metadata
+	// (!includeEnd), readSessionRuns would fail with a CorruptError.
+	m := model.Manifest{
+		Version: 2, ID: "20261203-100000-aaaaaaaa", WorkspaceID: ws, CWD: root, LaunchID: "L1",
+		RootSessionID: sid, Created: time.Now().UTC(),
+		Profile: model.Profile{Name: "Claude Code", Engine: "claude"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteFile(m.ID, "end_note.json", []byte("{broken")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cold call to completeSessionRef performs at most ONE scanGated (never two).
+	var ref map[string]string
+	e.api(http.MethodGet, "/api/complete/session-ref?ws="+ws+"&engine=claude&id="+sid, nil, &ref)
+	if ref["title"] != "warm title" || !strings.Contains(ref["text"], "参考会话：warm title") {
+		t.Fatalf("cold session-ref: %+v", ref)
+	}
+	genAfterCold := e.s.sessions.SnapshotGeneration()
+	if genAfterCold == 0 {
+		t.Fatal("expected cold completeSessionRef to warm the index")
+	}
+
+	// Warm calls to completeSessionList and completeSessionRef must reuse the
+	// published snapshot without triggering another synchronous scanGated.
+	var list []sessionCompletion
+	e.api(http.MethodGet, "/api/complete/sessions?ws="+ws, nil, &list)
+	if len(list) != 1 || list[0].ID != sid {
+		t.Fatalf("warm complete/sessions: %+v", list)
+	}
+	e.api(http.MethodGet, "/api/complete/session-ref?ws="+ws+"&engine=claude&id="+sid, nil, &ref)
+	if ref["title"] != "warm title" {
+		t.Fatalf("warm session-ref: %+v", ref)
+	}
+	if got := e.s.sessions.SnapshotGeneration(); got != genAfterCold {
+		t.Fatalf("warm @ completion bumped snapshot generation from %d to %d", genAfterCold, got)
+	}
+}

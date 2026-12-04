@@ -2,8 +2,14 @@
 // node --test web/dev/test/keep-awake.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { keepAwakePageState, keepAwakeRequested, createKeepAwakePublisher, keepAwakeState, keepAwakeHint, keepAwakeStatusText } from '../../js/keep-awake-model.js';
 import { ControlActivity, BROWSER_CONTROL_LINGER_MS } from '../../js/control-activity-model.js';
+
+const web = fileURLToPath(new URL('../../js/', import.meta.url));
 
 const hosts = [
   { id: 'host-a', online: true },
@@ -141,4 +147,85 @@ test('native status is strict and the hint describes control, display and lid po
     'Agent 正在操控浏览器，已阻止睡眠（屏幕可熄灭）');
   assert.equal(keepAwakeStatusText({ reason: 'Agent 正在工作、Agent 正在操控手机' }),
     'Agent 正在工作、Agent 正在操控手机，已阻止睡眠（屏幕可熄灭）');
+});
+
+test('BUG-20: main.js initializes keep-awake after restoring activeHostID and subscribes immediately to pageHostID', async () => {
+  const mainSource = fs.readFileSync(path.join(web, 'main.js'), 'utf8');
+  const setRestoreIdx = mainSource.indexOf('setActiveHost(restore.hostID);');
+  const bootCapsIdx = mainSource.indexOf('if (bootHost !== pageHostID()) setCaps(hostView(bootHost)?.capabilities || []);');
+  const initIdx = mainSource.indexOf('initKeepAwake({');
+  assert.ok(setRestoreIdx > 0 && bootCapsIdx > setRestoreIdx, 'restore host boot sequence exists');
+  assert.ok(initIdx > bootCapsIdx, 'initKeepAwake runs after setActiveHost(restore.hostID) and setCaps');
+  assert.equal(mainSource.indexOf('initKeepAwake({', initIdx + 1), -1, 'initKeepAwake is called once');
+
+  // Exercise real keep-awake.js when booted directly into remembered remote host 'remote-1'.
+  const active = 'remote-1';
+  const feedsCreated = [];
+  const posts = [];
+  const busHandlers = new Map();
+  const bus = {
+    on(ev, fn) { (busHandlers.get(ev) || busHandlers.set(ev, []).get(ev)).push(fn); },
+    emit(ev, payload) { for (const fn of busHandlers.get(ev) || []) fn(payload); },
+  };
+  const context = vm.createContext({
+    window: {
+      loomNative: { keepAwake: { mode: 'auto', active: false } },
+      addEventListener() {},
+    },
+    document: { activeElement: null },
+    Map, Set, Date, Array, Object, setTimeout, clearTimeout,
+  });
+  const stubs = {
+    './util.js': { h: () => ({}), bus },
+    './bridge.js': { post: (m) => { posts.push(m); return true; }, inNativeShell: () => true, shellHas: () => true, SHELL_CAP: { keepAwake: 'agent.keepawake' } },
+    './state.js': { app: { agentsByWs: { bound: () => new Map() } } },
+    './hosts.js': {
+      hostViews: () => [
+        { id: 'self', kind: 'local', online: true },
+        { id: 'remote-1', kind: 'remote', online: true },
+      ],
+      catalogOf: (id) => ({ workspaces: [{ id: `ws-${id}` }] }),
+    },
+    './host-client.js': { activeHostID: () => active, clientFor: (id) => ({ hostID: id }) },
+    './agents-feed.js': {
+      agentEventsFeed: ({ client, workspaces }) => {
+        const feed = { hostID: client.hostID, syncs: 0, closed: false, sync() { this.syncs++; }, close() { this.closed = true; }, workspaces };
+        feedsCreated.push(feed);
+        return feed;
+      },
+    },
+    './control-activity.js': {
+      deviceControlState: () => ({ phone: false, browser: false }),
+      nextBrowserControlExpiry: () => 0,
+      expireBrowserControl: () => {},
+    },
+  };
+  const modules = new Map();
+  function moduleFor(specifier, owner) {
+    if (Object.hasOwn(stubs, specifier)) {
+      if (!modules.has(specifier)) {
+        const vals = stubs[specifier];
+        modules.set(specifier, new vm.SyntheticModule(Object.keys(vals), function () {
+          for (const [k, v] of Object.entries(vals)) this.setExport(k, v);
+        }, { context, identifier: specifier }));
+      }
+      return modules.get(specifier);
+    }
+    const file = path.resolve(path.dirname(owner.identifier), specifier);
+    if (!modules.has(file)) {
+      modules.set(file, new vm.SourceTextModule(fs.readFileSync(file, 'utf8'), { context, identifier: file }));
+    }
+    return modules.get(file);
+  }
+  const entry = new vm.SourceTextModule(fs.readFileSync(path.join(web, 'keep-awake.js'), 'utf8'), {
+    context, identifier: path.join(web, 'keep-awake.js'),
+  });
+  await entry.link(moduleFor);
+  await entry.evaluate();
+
+  entry.namespace.initKeepAwake({ refreshWs: async () => true, queueAgentEvent: () => {}, invalidateListing: () => {} });
+  assert.deepEqual(feedsCreated.map((f) => f.hostID), ['self'], 'subscribes immediately to pageHostID and creates zero wasted feed on restored remote host');
+  assert.equal(feedsCreated[0].syncs, 1);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].online, true);
 });

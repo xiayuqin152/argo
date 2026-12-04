@@ -249,6 +249,12 @@ func isClaudeTranscriptRow(line, trimmed string) bool {
 		strings.HasPrefix(trimmed, "⎿")
 }
 
+func isSelectionChoiceRow(line string) bool {
+	trimmed := strings.TrimLeft(line, " \t │┃")
+	r, size := utf8.DecodeRuneInString(trimmed)
+	return size > 0 && strings.ContainsRune(selectionMarks, r) && numberedChoice(trimmed[size:])
+}
+
 // boxedDraftEnd returns the row index of the closing box border for a closed
 // top-and-bottom Claude or Codex input frame around prompt, or -1 if the
 // prompt is not inside a proven closed box with only blank/indented rows.
@@ -264,6 +270,35 @@ func boxedDraftEnd(engine string, lines []string, prompt int) int {
 			return i
 		}
 		if strings.TrimSpace(lines[i]) != "" && !isIndentedBoxRow(lines[i]) {
+			return -1
+		}
+	}
+	return -1
+}
+
+// borderlessCodexDraftEnd returns the row index of Codex's closing footer row
+// for a borderless Codex composer starting at prompt, or -1 unless every
+// intervening row is blank or an indented continuation row (excluding menu
+// choices, borders, slash menus, composer status rows, and modal overlays)
+// bounded by isCodexFooterRow.
+func borderlessCodexDraftEnd(lines []string, prompt int) int {
+	if prompt < 0 || prompt >= len(lines) {
+		return -1
+	}
+	_, promptText, _ := strings.Cut(lines[prompt], "›")
+	placeholder := strings.TrimSpace(promptText) == "Ask Codex to do anything"
+	for i := prompt + 1; i < len(lines) && i-prompt <= 30; i++ {
+		line := lines[i]
+		row := strings.TrimSpace(line)
+		if row == "" {
+			continue
+		}
+		if isCodexFooterRow(row) {
+			return i
+		}
+		if placeholder || !isIndentedBoxRow(line) || isSelectionChoiceRow(line) ||
+			isBoxBorder(row) || isTopBoxBorder(row) || isDashedBorder(row) ||
+			isCodexSlashMenuRow(row) || isComposerStatusRow(row) || isModalOverlayHint(row) {
 			return -1
 		}
 	}
@@ -368,7 +403,7 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 		if row == "? for shortcuts" {
 			return text != ""
 		}
-		if hasBusyScreenText(row) || isComposerStatusRow(row) || isCodexSlashMenuRow(row) {
+		if isComposerStatusRow(row) || isCodexSlashMenuRow(row) {
 			return false
 		}
 		if isCodexFooterRow(row) {
@@ -452,24 +487,7 @@ func CodexInputBoxOpen(lines []string) bool {
 			return false
 		}
 	} else {
-		for i := prompt + 1; i < len(lines) && i-prompt <= 30; i++ {
-			line := lines[i]
-			row := strings.TrimSpace(line)
-			if row == "" {
-				continue
-			}
-			if isCodexFooterRow(row) {
-				end = i
-				break
-			}
-			if isBoxBorder(row) || isTopBoxBorder(row) || isDashedBorder(row) ||
-				isCodexSlashMenuRow(row) || isComposerStatusRow(row) || isModalOverlayHint(row) {
-				return false
-			}
-			if !isIndentedBoxRow(line) {
-				return false
-			}
-		}
+		end = borderlessCodexDraftEnd(lines, prompt)
 		if end < 0 {
 			return false
 		}
@@ -617,7 +635,7 @@ func isComposerStatusRow(row string) bool {
 	if row == "" {
 		return false
 	}
-	if hasBusyScreenText(row) {
+	if isInterruptBanner(row) {
 		return true
 	}
 	bulleted := strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ")
@@ -790,6 +808,10 @@ func DialogShown(engine string, lines []string) bool {
 	from := prompt + 1
 	if end := boxedDraftEnd(engine, lines, prompt); end >= 0 {
 		from = end + 1
+	} else if engine == "codex" {
+		if end := borderlessCodexDraftEnd(lines, prompt); end >= 0 {
+			from = end
+		}
 	}
 	for _, line := range lines[from:] {
 		for _, text := range dialogScreenText {
@@ -797,8 +819,7 @@ func DialogShown(engine string, lines []string) bool {
 				return true
 			}
 		}
-		trimmed := strings.TrimLeft(line, " │┃")
-		if r, size := utf8.DecodeRuneInString(trimmed); size > 0 && strings.ContainsRune(selectionMarks, r) && numberedChoice(trimmed[size:]) {
+		if isSelectionChoiceRow(line) {
 			return true
 		}
 	}

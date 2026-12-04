@@ -120,6 +120,7 @@ export function initKeepAwake({ refreshWs, queueAgentEvent, invalidateListing = 
     publish();
   });
   onKeepAwake(() => { bus.emit('keep-awake'); syncFeeds(); publish(); });
+  if (keepAwakeState()) bus.emit('keep-awake');
   syncFeeds();
   publishControl();
 }

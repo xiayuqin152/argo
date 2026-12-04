@@ -336,3 +336,57 @@ final class BrowserAdoptGroupWiringTests: XCTestCase {
                       "the group must reach the server's adopt frame")
     }
 }
+
+/// Regression wiring tests for dialog-blocked historyStep, close load avoidance,
+/// 600s wait ceiling, and askUser requestId-correlated takeover handback.
+final class BrowserDialogAndHandbackWiringTests: XCTestCase {
+    func testPendingDialogGuardsHistoryStepAndCloseAvoidsLoading() throws {
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let run = try LoomSource.slice(auto, from: "func run(_ command: BrowserCommand, gate: BrowserGate)", to: "private func focusedTarget(")
+        XCTAssertTrue(run.contains("tabs.webView(for: $0, load: command.op != \"close\")"), "close must not wake/load a sleeping tab")
+        XCTAssertTrue(run.contains("if tracked, Self.scriptlessHistoryOps.contains(command.op) || tabs.pendingDialog(tab)?.blocksScript != true"),
+                      "blocking JS dialog must skip script-evaluating pre-action historyStep")
+        let afterType = try LoomSource.slice(run, from: "if command.op == \"type\" {", to: "failure = nil")
+        XCTAssertTrue(afterType.contains("if tabs.pendingDialog(tab)?.blocksScript != true"),
+                      "post-type historyStep must not deadlock when typing opened a blocking JS dialog")
+
+        let step = try LoomSource.slice(auto, from: "private func historyStep(", to: "private func execute(")
+        XCTAssertTrue(step.contains("\"stop\", \"close\""), "close must early-return without evaluating page JS")
+        XCTAssertTrue(step.contains("guard tabs.pendingDialog(tab)?.blocksScript != true else"),
+                      "historyStep itself refuses to evaluate JS under a blocking dialog")
+    }
+
+    func testWaitLimitMatchesServerSixHundredSecondCeiling() throws {
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let wait = try LoomSource.slice(auto, from: "private func wait(_ r: BrowserRequest", to: "// MARK: Screenshot / PDF")
+        XCTAssertTrue(wait.contains("min(600, max(0.1,"))
+        XCTAssertTrue(wait.contains("ms <= 600_000"))
+        XCTAssertTrue(wait.contains("0 到 600000 之间"))
+        XCTAssertFalse(wait.contains("120_000"))
+    }
+
+    func testAskUserCorrelatesReleaseByRequestIDAndClearsAssistanceBeforeWaiting() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let ask = try LoomSource.slice(tabs, from: "func askUser(", to: "/// Reads the control's box every")
+        let answered = try LoomSource.slice(ask, from: "if let answer = assistance.request(tab), let completed = answer.completed {", to: "private func failPendingTrackedUI(")
+        let removeRange = try XCTUnwrap(answered.range(of: "assistance.remove(tab, id: request.id)"))
+        let releaseRange = try XCTUnwrap(answered.range(of: "try await releaseTakeoverAndWait(tab, gate: gate)"))
+        XCTAssertLessThan(removeRange.lowerBound, releaseRange.lowerBound,
+                          "assistance prompt is removed before waiting on release so manual 交还 is never locked out")
+        XCTAssertFalse(ask.contains("while catalog.tab(tab)?.takeover == true"),
+                       "askUser must correlate release by requestId instead of spinning on catalog takeover flag")
+
+        let release = try LoomSource.slice(tabs, from: "private func releaseTakeoverAndWait(", to: "/// Reads the control's box every")
+        XCTAssertTrue(release.contains("sendUI(action: \"takeover\", ws: current.ws, tab: tab, active: false,"))
+        XCTAssertTrue(release.contains("track: true"))
+        XCTAssertTrue(release.contains("if case .resolved(let ok, let error) = trackedUIOutcomes[requestId]"))
+        XCTAssertTrue(release.contains("guard !closed, catalog.tab(tab) != nil else"))
+
+        let uiResult = try LoomSource.slice(tabs, from: "func uiResult(requestId:", to: "// MARK: Provisional / adoption")
+        let resolvedRange = try XCTUnwrap(uiResult.range(of: "if tracked { trackedUIOutcomes[requestId] = .resolved(ok: true, error: nil) }"))
+        let retakeRange = try XCTUnwrap(uiResult.range(of: "if retakeAfter { setTakeover(tab, true, notify: true) }"))
+        XCTAssertLessThan(resolvedRange.lowerBound, retakeRange.lowerBound,
+                          "tracked askUser release resolves before any retake or subsequent user input is re-evaluated")
+        XCTAssertTrue(uiResult.contains("if !takeoverReleases.pending(tab)"))
+    }
+}

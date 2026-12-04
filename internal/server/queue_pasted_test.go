@@ -262,3 +262,120 @@ func TestPastedFoldedPasteNeedsItsNumber(t *testing.T) {
 	}
 	waitLog(t, log, "\r")
 }
+
+func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: 20 * time.Millisecond})
+	fakeAgent(t, e)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	run, launch, session, _ := queueAgent(t, e, ws, a)
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", launch)
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": session, "source": "startup"})
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": session})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working })
+
+	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "single line pasted", "submit": true, "when": "queue"}, nil)
+
+	old := resumeScreen
+	t.Cleanup(func() { resumeScreen = old })
+	var dialogSince atomic.Pointer[time.Time]
+	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+		if since := dialogSince.Load(); since != nil {
+			if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(*since) {
+				return permissionScreen, nil
+			}
+		}
+		return promptScreen, nil
+	}
+	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": session})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
+
+	// Subscribe to agent SSE events before triggering errPasted in deliverReady.
+	sub, unsub := e.s.agents.subscribe()
+	defer unsub()
+	now := time.Now()
+	dialogSince.Store(&now)
+	terms, err := e.s.agentTerminals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.s.queue.deliverReady(run, terms); n != 0 || err != errPasted {
+		t.Fatalf("deliverReady on dialog after paste: n=%d err=%v, want 0 errPasted", n, err)
+	}
+	// deliverReady must notify SSE subscribers when errPasted happens.
+	notified := false
+	deadline := time.After(time.Second)
+	for !notified {
+		select {
+		case ev := <-sub.C:
+			if ev.Run == run {
+				notified = true
+			}
+		case <-deadline:
+			t.Fatal("deliverReady did not notify SSE subscribers on errPasted")
+		}
+	}
+
+	// Steady polls while pasted head is unchanged must NOT rewrite queue.json.
+	dir, err := store.Dir(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qPath := filepath.Join(dir, queueFileName)
+	stBefore, err := os.Stat(qPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	for range 3 {
+		if n, err := e.s.queue.deliverReady(run, terms); n != 0 || err != nil {
+			t.Fatalf("steady deliverReady: n=%d err=%v", n, err)
+		}
+	}
+	stAfter, err := os.Stat(qPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(stBefore, stAfter) || !stBefore.ModTime().Equal(stAfter.ModTime()) {
+		t.Fatalf("steady deliverReady spuriously rewrote queue.json: before=%v after=%v", stBefore.ModTime(), stAfter.ModTime())
+	}
+
+	// Clearing Pasted.Path (simulating a pasted item before transcript binding)
+	// and switching to a new bound session transcript must lazily resolve Path
+	// and detect the sent prompt.
+	q, err := e.s.queue.get(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.s.queue.release(run, q)
+	q.mu.Lock()
+	q.doc.Items[0].Pasted.Path = ""
+	q.doc.Items[0].Pasted.Offset = 9999
+	q.mu.Unlock()
+
+	m, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSession := "switched-session-id"
+	newPath := providers.ClaudeTranscriptPath(providers.NativeHome(m), m.CWD, newSession)
+	if err := store.Write(run, "binding.json", providers.Binding{SessionID: newSession, Transcript: newPath}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(newPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newPath, []byte(`{"type":"user","message":{"role":"user","content":"single line pasted"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.s.queue.deliverReady(run, terms); n != 1 || err != nil {
+		t.Fatalf("deliverReady after lazy transcript resolution: n=%d err=%v", n, err)
+	}
+	if v := getQueue(t, e, run); len(v.Items) != 0 || v.PastedOut == nil || v.PastedOut.Edited {
+		t.Fatalf("expected verbatim pastedOut after lazy transcript resolve: %+v", v)
+	}
+}

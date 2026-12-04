@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -282,6 +284,14 @@ func searchWorkspaceFilesMode(ctx context.Context, ws workspace.Workspace, root 
 }
 
 func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, query, mode string, maxItems, maxVisited int) (explorerResult, error) {
+	if mode == "quick" {
+		if out, ok := quickGitFiles(ctx, root, maxItems); ok {
+			sort.Slice(out.Items, func(i, j int) bool {
+				return out.Items[i].Path < out.Items[j].Path
+			})
+			return out, nil
+		}
+	}
 	st := searchState{
 		ctx:        ctx,
 		ws:         ws,
@@ -307,6 +317,172 @@ func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, roo
 		return a.Line < b.Line
 	})
 	return st.out, nil
+}
+
+func cleanGitChildEnv() []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+3)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GIT_DIR=") ||
+			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
+			strings.HasPrefix(kv, "GIT_COMMON_DIR=") ||
+			strings.HasPrefix(kv, "GIT_INDEX_FILE=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+}
+
+// quickGitFiles enumerates non-ignored regular files in a git work tree via
+// `git ls-files -s -t -z --cached --others --exclude-standard` so Quick Open
+// never walks gitignored build/venv/target trees. Returns ok=false outside a
+// git work tree or if git fails, letting the caller fall back to walkDir.
+func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (explorerResult, bool) {
+	if !maybeInGitWorkTree(root.Real) {
+		return explorerResult{}, false
+	}
+	gitEnv := cleanGitChildEnv()
+	topCmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
+	topCmd.Dir = root.Real
+	topCmd.Env = gitEnv
+	topOut, err := topCmd.Output()
+	if err != nil {
+		return explorerResult{}, false
+	}
+	rawTop := strings.TrimSpace(string(topOut))
+	if rawTop == "" {
+		return explorerResult{}, false
+	}
+	realTop, err := filepath.EvalSymlinks(rawTop)
+	if err != nil {
+		realTop = filepath.Clean(rawTop)
+	}
+	realRoot, err := filepath.EvalSymlinks(root.Real)
+	if err != nil {
+		realRoot = filepath.Clean(root.Real)
+	}
+	relRoot, err := filepath.Rel(realTop, realRoot)
+	if err != nil || filepath.IsAbs(relRoot) || relRoot == ".." || strings.HasPrefix(relRoot, ".."+string(filepath.Separator)) {
+		return explorerResult{}, false
+	}
+	if relRoot != "." {
+		// If an enclosing repo (such as $HOME/.git) ignores this workspace root,
+		// git ls-files would succeed with 0 files; fall back to walkDir instead.
+		ignCmd := exec.CommandContext(ctx, "git", "check-ignore", "-q", ".")
+		ignCmd.Dir = root.Real
+		ignCmd.Env = gitEnv
+		if ignCmd.Run() == nil {
+			return explorerResult{}, false
+		}
+	}
+
+	checkedDirs := map[string]bool{".": true}
+	var validAncestorDir func(dir string) bool
+	validAncestorDir = func(dir string) bool {
+		if dir == "" || dir == "." {
+			return true
+		}
+		if ok, seen := checkedDirs[dir]; seen {
+			return ok
+		}
+		if !validAncestorDir(path.Dir(dir)) {
+			checkedDirs[dir] = false
+			return false
+		}
+		info, err := os.Lstat(filepath.Join(root.Real, filepath.FromSlash(dir)))
+		ok := err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
+		checkedDirs[dir] = ok
+		return ok
+	}
+
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "git", "-c", "core.quotepath=off", "ls-files", "-s", "-t", "-z", "--cached", "--others", "--exclude-standard")
+	cmd.Dir = root.Real
+	cmd.Env = gitEnv
+	cmd.WaitDelay = 500 * time.Millisecond
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return explorerResult{}, false
+	}
+	if err := cmd.Start(); err != nil {
+		return explorerResult{}, false
+	}
+	br := bufio.NewReaderSize(stdout, 32*1024)
+	out := explorerResult{Items: []explorerEntry{}}
+	seen := map[string]struct{}{}
+	var scratch []byte
+	var readErr error
+	for {
+		rec, rerr := readNulRecord(br, &scratch)
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
+			}
+			break
+		}
+		if len(rec) <= 2 || rec[1] != ' ' {
+			continue
+		}
+		tag := rec[0]
+		if tag == 'S' {
+			continue // skip-worktree: not on disk
+		}
+		var rel string
+		if tag == '?' {
+			rel = string(rec[2:])
+		} else {
+			header, p, ok := strings.Cut(string(rec[2:]), "\t")
+			if !ok || p == "" {
+				continue
+			}
+			mode, _, _ := strings.Cut(header, " ")
+			if mode == "120000" || mode == "160000" || (mode != "100644" && mode != "100755") {
+				continue
+			}
+			rel = p
+		}
+		if rel == "" || rel == "." || !fs.ValidPath(rel) || (os.PathSeparator != '/' && strings.ContainsRune(rel, os.PathSeparator)) {
+			continue
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		if !validAncestorDir(path.Dir(rel)) {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(root.Real, filepath.FromSlash(rel)))
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		fullPath := filepath.Join(root.Path, filepath.FromSlash(rel))
+		if !workspace.Within(fullPath, root.Path) || fullPath == filepath.Clean(root.Path) {
+			continue
+		}
+		seen[rel] = struct{}{}
+		if len(out.Items) >= maxItems {
+			out.Truncated = true
+			cancel()
+			break
+		}
+		out.Items = append(out.Items, explorerEntry{Name: filepath.Base(fullPath), Path: fullPath})
+	}
+	if out.Truncated {
+		_ = stdout.Close()
+	}
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		out.Truncated = true
+		return out, true
+	}
+	if out.Truncated {
+		return out, true
+	}
+	if readErr != nil || waitErr != nil {
+		return explorerResult{}, false
+	}
+	return out, true
 }
 
 // walk enumerates directories depth-first in bounded batches. filepath.WalkDir
@@ -359,7 +535,8 @@ func (st *searchState) walkDir(root, dir string, pending *[]string) error {
 			p := filepath.Join(dir, d.Name())
 			if d.IsDir() {
 				switch d.Name() {
-				case ".git", "node_modules", ".build", ".cache":
+				case ".git", "node_modules", ".build", ".cache",
+					"target", "dist", "build", "vendor", ".venv", "venv", "__pycache__":
 					continue
 				}
 				*pending = append(*pending, p)

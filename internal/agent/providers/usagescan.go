@@ -192,12 +192,25 @@ var (
 )
 
 // usageRelevant is the cheap prefilter: it avoids JSON-decoding the large
-// tool/attachment records that dominate a transcript. Claude's "type" field is
-// written after the message object, so the check looks at the whole line; the
-// Codex markers all appear near the start.
+// tool/attachment records that dominate a transcript. Claude's "type" and
+// "usage" fields often follow a >256 KiB message object, so a truncated prefix
+// (missing trailing '\n' on bufio.ErrBufferFull) rejects only records whose
+// leading metadata already rules out "assistant" (such as >8 MiB user image
+// lines), and jsonlFile.readRecords re-checks usageRelevant on the complete
+// assembled line before json.Unmarshal.
 func usageRelevant(engine string, line []byte) bool {
 	switch engine {
 	case "claude":
+		if len(line) == 0 || line[len(line)-1] != '\n' {
+			topType, _, msgRole := claudeLeadingMeta(line)
+			if len(topType) > 0 && string(topType) != "assistant" {
+				return false
+			}
+			if len(msgRole) > 0 && string(msgRole) != "assistant" {
+				return false
+			}
+			return true
+		}
 		return bytes.Contains(line, usageMarkerAPIError) ||
 			bytes.Contains(line, usageMarkerAssistant) && bytes.Contains(line, usageMarkerUsage)
 	case "codex":

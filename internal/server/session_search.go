@@ -22,6 +22,7 @@ import (
 	"loom/internal/apierr"
 	"loom/internal/paths"
 	"loom/internal/sessions"
+	"loom/internal/usagestats"
 )
 
 const (
@@ -112,16 +113,10 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 	owners := map[string]liveOwner{}
 	liveIdx := live.index()
 	include := func(sess sessions.Session) bool {
-		if !running && inScope != nil && !inScope(sess) {
+		if inScope != nil && !inScope(sess) {
 			return false
 		}
-		o, ok := liveIdx.owner(sess)
-		if running {
-			if !ok || wsID != "" && o.ws != wsID {
-				return false
-			}
-		}
-		if ok {
+		if o, ok := liveIdx.owner(sess); ok {
 			owners[sessions.SessionSource(sess)] = o
 		}
 		return true
@@ -130,10 +125,23 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 	s.addProfileHomes()
 	ctx, cancel := context.WithTimeout(r.Context(), sessionSearchTimeout)
 	defer cancel()
-	result, err := s.sessions.Search(ctx, sessions.SearchOptions{
+	snap, status := s.sessions.Snapshot()
+	opts := sessions.SearchOptions{
 		Query: query, Limit: limit, Engine: engine, Regex: r.URL.Query().Get("regex") == "1",
-		CaseSensitive: r.URL.Query().Get("case") == "1", RG: rg, Include: include,
-	})
+		CaseSensitive: r.URL.Query().Get("case") == "1", RG: rg,
+	}
+	if running {
+		opts.Candidates = s.liveSearchCandidates(live, liveIdx, wsID, engine, snap, owners)
+	} else {
+		opts.Include = include
+		if !status.Updated.IsZero() || len(snap) > 0 {
+			opts.Cached = true
+			if s.ctx != nil {
+				s.sessions.Refresh(s.ctx, false)
+			}
+		}
+	}
+	result, err := s.sessions.Search(ctx, opts)
 	if err != nil {
 		switch {
 		case errors.Is(err, sessions.ErrBadPattern):
@@ -164,8 +172,8 @@ type liveOwner struct {
 type liveRuns []liveRun
 
 type liveRun struct {
-	m                    model.Manifest
-	ws, terminal, source string
+	m                           model.Manifest
+	ws, terminal, source, title string
 }
 
 func (s *Server) liveSessions() (liveRuns, error) {
@@ -186,7 +194,7 @@ func (s *Server) liveSessions() (liveRuns, error) {
 			continue // a run without a readable manifest has no session to share
 		}
 		e.mu.Lock()
-		r := liveRun{m: e.manifest, ws: info.WS, terminal: info.ID}
+		r := liveRun{m: e.manifest, ws: info.WS, terminal: info.ID, title: e.snap.Title}
 		if len(e.snap.Agents) > 0 {
 			r.source = e.snap.Agents[0].Source
 		}
@@ -194,6 +202,138 @@ func (s *Server) liveSessions() (liveRuns, error) {
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// liveSearchCandidates builds the direct candidate list for running=1 without
+// scanning historical transcripts on disk. Already-indexed sessions reuse their
+// warm snapshot metadata; newly-resumed or cold live runs resolve their
+// transcript path directly via r.source, providers.RunTranscript and
+// usagestats.SessionTranscripts.
+func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID, engine string, snap []sessions.Session, owners map[string]liveOwner) []sessions.Session {
+	candidates := make([]sessions.Session, 0, len(live))
+	seenPaths := make(map[string]bool, len(live))
+
+	for _, sess := range snap {
+		if engine != "" && sess.Engine != engine {
+			continue
+		}
+		if sess.Transcript == "" {
+			continue
+		}
+		o, ok := liveIdx.owner(sess)
+		if !ok || (wsID != "" && o.ws != wsID) {
+			continue
+		}
+		key := paths.Canonical(sess.Transcript)
+		if seenPaths[key] {
+			continue
+		}
+		seenPaths[key] = true
+		owners[sessions.SessionSource(sess)] = o
+		candidates = append(candidates, sess)
+	}
+
+	addPath := func(r liveRun, p, sid, home string) bool {
+		if p == "" {
+			return false
+		}
+		cp := filepath.Clean(p)
+		key := paths.Canonical(cp)
+		if seenPaths[key] {
+			return true
+		}
+		fi, err := os.Stat(cp)
+		if err != nil || fi.IsDir() {
+			return false
+		}
+		eng := r.m.Profile.Engine
+		if sid == "" && eng == "claude" {
+			sid = strings.TrimSuffix(filepath.Base(cp), ".jsonl")
+		}
+		if home == "" {
+			home = manualSessionHome(providers.ManualSession{Engine: eng, Transcript: cp})
+		}
+		if home == "" {
+			home = providers.NativeHome(r.m)
+		}
+		title := r.m.Title
+		if title == "" {
+			title = r.title
+		}
+		sess := sessions.Session{
+			Engine:     eng,
+			ID:         sid,
+			Home:       home,
+			Transcript: cp,
+			Title:      title,
+			CWD:        r.m.CWD,
+			Updated:    fi.ModTime(),
+			Kind:       sessions.KindInteractive,
+		}
+		seenPaths[key] = true
+		owners[sessions.SessionSource(sess)] = liveOwner{
+			run:        r.m.ID,
+			ws:         r.ws,
+			terminal:   r.terminal,
+			transcript: cp,
+		}
+		candidates = append(candidates, sess)
+		return true
+	}
+
+	for _, r := range live {
+		if wsID != "" && r.ws != wsID {
+			continue
+		}
+		eng := r.m.Profile.Engine
+		if engine != "" && eng != engine {
+			continue
+		}
+		b := providers.BindExplicit(r.m)
+		curID := b.SessionID
+		if curID == "" {
+			curID = r.m.RootSessionID
+		}
+		curHome := providers.RunSessionHomeFor(r.m, b)
+		foundCur := false
+		if r.source != "" {
+			foundCur = addPath(r, r.source, curID, curHome)
+		}
+		if !foundCur {
+			if p := providers.RunTranscript(r.m); p != "" {
+				foundCur = addPath(r, p, curID, curHome)
+			}
+		}
+		if !foundCur && curID == r.m.RootSessionID && r.m.Transcript != "" {
+			foundCur = addPath(r, r.m.Transcript, curID, curHome)
+		}
+		if !foundCur && curID != "" && curHome != "" && (eng == "claude" || eng == "codex") {
+			for i, p := range usagestats.SessionTranscripts(eng, curHome, r.m.CWD, curID) {
+				if eng == "claude" && i > 0 {
+					break // index 0 is the main transcript; skip subagents
+				}
+				if addPath(r, p, curID, curHome) {
+					foundCur = true
+				}
+			}
+		}
+		if r.m.RootSessionID != "" && r.m.RootSessionID != curID {
+			rootHome := providers.NativeHome(r.m)
+			foundRoot := false
+			if r.m.Transcript != "" {
+				foundRoot = addPath(r, r.m.Transcript, r.m.RootSessionID, rootHome)
+			}
+			if !foundRoot && rootHome != "" && (eng == "claude" || eng == "codex") {
+				for i, p := range usagestats.SessionTranscripts(eng, rootHome, r.m.CWD, r.m.RootSessionID) {
+					if eng == "claude" && i > 0 {
+						break
+					}
+					addPath(r, p, r.m.RootSessionID, rootHome)
+				}
+			}
+		}
+	}
+	return candidates
 }
 
 // matches shares the exact transcript binding with the resume exclusion rule.
@@ -442,14 +582,24 @@ func markAutoMatches(result *sessions.SearchResult) {
 	if len(targets) == 0 {
 		return
 	}
-	runs, err := store.List()
+	runs, _, err := store.ListReadOnly()
 	if err != nil {
 		log.Printf("session search auto inputs: %v", err)
 		return
 	}
-	idsByHit := make([][]string, len(hits))
+	root, _ := store.Root()
+	type matchedRun struct {
+		id      string
+		stamp   autoInputStamp
+		stampOK bool
+	}
+	idsByHit := make([][]matchedRun, len(hits))
 	for _, m := range runs {
 		if _, ok := hitEngines[m.Profile.Engine]; !ok {
+			continue
+		}
+		st, stOK := autoInputStampAt(root, m.ID)
+		if stOK && st.size == -1 {
 			continue
 		}
 		b := providers.BindExplicit(m)
@@ -465,25 +615,38 @@ func markAutoMatches(result *sessions.SearchResult) {
 		if runHome == "" {
 			continue
 		}
+		mr := matchedRun{id: m.ID, stamp: st, stampOK: stOK}
 		for _, ht := range rootHits {
 			if ht.canonHome == runHome {
-				idsByHit[ht.pos] = append(idsByHit[ht.pos], m.ID)
+				idsByHit[ht.pos] = append(idsByHit[ht.pos], mr)
 			}
 		}
 		for _, ht := range curHits {
 			if ht.canonHome == runHome {
-				idsByHit[ht.pos] = append(idsByHit[ht.pos], m.ID)
+				idsByHit[ht.pos] = append(idsByHit[ht.pos], mr)
 			}
 		}
 	}
 	for pos, i := range hits {
-		ids := idsByHit[pos]
-		if len(ids) == 0 {
+		matched := idsByHit[pos]
+		if len(matched) == 0 {
 			continue
+		}
+		ids := make([]string, len(matched))
+		stamps := make([]autoInputStamp, 0, len(matched))
+		for k, mr := range matched {
+			ids[k] = mr.id
+			if stamps != nil {
+				if mr.stampOK {
+					stamps = append(stamps, mr.stamp)
+				} else {
+					stamps = nil
+				}
+			}
 		}
 		ss := &result.Sessions[i]
 		key := sessionTitleKey(ss.Engine, ss.ID) + "\x00" + hitHomes[pos]
-		inputs := sessionAutoInputs(key, ids)
+		inputs := sessionAutoInputsWithStamps(key, ids, stamps)
 		if len(inputs) == 0 {
 			continue
 		}
@@ -539,6 +702,13 @@ func sessionAutoInputs(key string, runs []string) []model.AutoInput {
 		}
 		stamps = append(stamps, st)
 	}
+	return sessionAutoInputsWithStamps(key, runs, stamps)
+}
+
+func sessionAutoInputsWithStamps(key string, runs []string, stamps []autoInputStamp) []model.AutoInput {
+	if len(runs) == 0 {
+		return nil
+	}
 	autoInputCache.Lock()
 	cached, hit := autoInputCache.m[key]
 	autoInputCache.Unlock()
@@ -567,6 +737,21 @@ func sessionAutoInputs(key string, runs []string) []model.AutoInput {
 	}
 	autoInputCache.Unlock()
 	return inputs
+}
+
+// autoInputStampAt stats run's record file under root; falls back to store.Dir.
+func autoInputStampAt(root, run string) (autoInputStamp, bool) {
+	if root == "" {
+		return autoInputStampOf(run)
+	}
+	fi, err := os.Stat(filepath.Join(root, run, store.AutoInputsFile))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return autoInputStamp{run: run, size: -1}, true
+	case err != nil:
+		return autoInputStamp{}, false
+	}
+	return autoInputStamp{run: run, size: fi.Size(), mod: fi.ModTime()}, true
 }
 
 // autoInputStampOf stats run's record file; false when it cannot tell.

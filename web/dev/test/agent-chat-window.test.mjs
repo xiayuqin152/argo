@@ -390,3 +390,57 @@ test('UX-07 (F-04): same-ID resume on cursored tail re-fetches {} without blanki
   assert.deepEqual({ ...c.calls.at(-1) }, {});
   assert.deepEqual(ids(c), ['Recovered0', 'Recovered1']);
 });
+
+test('BUG-10: ChatWindow deduplicates Claude queued_command + user prompts across tail polls and cleans up on eviction', () => {
+  const w = new ChatWindow();
+  const queued = { id: 'cmd-uuid-1', offset: 100, type: 'message', role: 'user', text: 'do the task' };
+  const reply1 = { id: 'asst-1', offset: 200, type: 'message', role: 'assistant', text: 'working' };
+  assert.equal(w.read({ items: [queued, reply1], start: 100, end: 300, newer: false }, 'latest'), true);
+
+  // Later tail poll delivers the user turn with a :0 block suffix at a higher offset: ignored.
+  const dupSuffix = { id: 'cmd-uuid-1:0', offset: 500, type: 'message', role: 'user', text: 'do the task' };
+  assert.equal(w.read({ items: [dupSuffix], start: 300, end: 600, newer: false }, 'tail'), false);
+  assert.deepEqual(w.items, [queued, reply1]);
+  assert.equal(w.items[0].offset, 100);
+  assert.equal(w.end, 600);
+
+  // Later tail poll delivers the exact same user ID at a higher offset: also ignored, preserving original offset.
+  const dupExact = { id: 'cmd-uuid-1', offset: 700, type: 'message', role: 'user', text: 'do the task' };
+  assert.equal(w.read({ items: [dupExact], start: 600, end: 800, newer: false }, 'tail'), false);
+  assert.equal(w.items.length, 2);
+  assert.equal(w.items[0], queued);
+  assert.equal(w.items[0].offset, 100);
+
+  // Multi-block single user record (same offset) keeps all blocks, and record:* IDs never collide.
+  const mb0 = { id: 'cmd-uuid-2:0', offset: 800, type: 'message', role: 'user', text: 'part A' };
+  const mb1 = { id: 'cmd-uuid-2:1', offset: 800, type: 'message', role: 'user', text: 'part B' };
+  const rec1 = { id: 'record:900:0', offset: 900, type: 'message', role: 'user', text: 'codex 1' };
+  const rec2 = { id: 'record:1000:0', offset: 1000, type: 'message', role: 'user', text: 'codex 2' };
+  assert.equal(w.read({ items: [mb0, mb1, rec1, rec2], start: 800, end: 1100, newer: false }, 'tail'), true);
+  assert.deepEqual(w.items.map(it => it.id), ['cmd-uuid-1', 'asst-1', 'cmd-uuid-2:0', 'cmd-uuid-2:1', 'record:900:0', 'record:1000:0']);
+
+  // Evicting records containing cmd-uuid-1 and cmd-uuid-2 cleans up tracked base IDs.
+  assert.equal(w.read(page(blocks(301, 2000, 'Fill'), 2000, 2100), 'tail'), true);
+  assert.equal(w.start, 2000);
+  assert.equal(w.userPromptBases.has('cmd-uuid-1'), false);
+  assert.equal(w.userPromptBases.has('cmd-uuid-2'), false);
+});
+
+test('BUG-10: non-user in-place update with higher offset preserves monotonic slot offset so w.start never jumps forward', () => {
+  const w = new ChatWindow();
+  // Record 0 (offset 0): 5 blocks; Record 1 (offset 100): 300 blocks (first is tool-0).
+  const rec0 = blocks(5, 0, 'Pre');
+  const rec1 = [
+    { id: 'tool-0', offset: 100, type: 'tool', text: 'v1' },
+    ...blocks(299, 100, 'Mid'),
+  ];
+  assert.equal(w.read({ items: [...rec0, ...rec1], start: 0, end: 200, newer: false }, 'latest'), true);
+  // Tail poll updates tool-0 in place with a much higher offset (900) and appends 2 blocks at offset 300.
+  const revisedTool = { id: 'tool-0', offset: 900, type: 'tool', text: 'v2' };
+  const tailNew = blocks(2, 300, 'After');
+  assert.equal(w.read({ items: [revisedTool, ...tailNew], start: 200, end: 1000, newer: false }, 'tail'), true);
+  // Pre0..Pre4 (offset 0) evicted; window boundary starts at record offset 100 (NOT 900!).
+  assert.equal(w.start, 100, 'backward pagination cursor must stay at 100 and never jump forward to 900');
+  assert.equal(w.items[0], revisedTool, 'in-place update still refreshes the item content');
+  assert.equal(w.slotOffsets[0], 100, 'slot offset stays monotonic at 100');
+});

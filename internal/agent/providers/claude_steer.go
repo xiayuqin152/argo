@@ -18,6 +18,7 @@ package providers
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -61,45 +62,100 @@ func SawPrompt(engine, path string, offset int64, text string) (bool, int64, err
 func SawAnyPrompt(engine, path string, offset int64) (bool, int64, error) {
 	switch engine {
 	case "claude":
-		return scanPrompt(path, offset, "", claudeTyped)
+		return scanPrompt(path, offset, "", claudePromptRelevant, claudeTyped)
 	case "codex":
-		return scanPrompt(path, offset, "", codexTyped)
+		return scanPrompt(path, offset, "", codexAnyPromptRelevant, codexTyped)
 	}
 	return false, offset, nil
 }
 
-func claudeTyped(line []byte, _ string) bool {
-	var o struct {
-		Type             string `json:"type"`
-		IsMeta           bool   `json:"isMeta"`
-		IsCompactSummary bool   `json:"isCompactSummary"`
-		Origin           struct {
+// SawPromptOrAny reads path from offset in a single pass and reports whether
+// text reached the model verbatim (seen=true, edited=false) or whether any
+// user-typed prompt reached the model (seen=true, edited=true).
+func SawPromptOrAny(engine, path string, offset int64, text string) (seen, edited bool, next int64, err error) {
+	want := strings.TrimSpace(text)
+	var sawAny bool
+	switch engine {
+	case "claude":
+		next, err = scanPromptLines(path, offset, claudePromptRelevant, func(line []byte) bool {
+			exact, anyUser := claudeMatchPrompt(line, want)
+			if exact {
+				seen = true
+				return true
+			}
+			if anyUser {
+				sawAny = true
+			}
+			return false
+		})
+	case "codex":
+		next, err = scanPromptLines(path, offset, codexPromptOrAnyRelevant, func(line []byte) bool {
+			if codexExactMarkers(line) && codexSawPrompt(line, want) {
+				seen = true
+				return true
+			}
+			if !sawAny && codexAnyMarkers(line) && codexTyped(line, "") {
+				sawAny = true
+			}
+			return false
+		})
+	default:
+		return false, false, offset, nil
+	}
+	if err != nil {
+		return false, false, next, err
+	}
+	if !seen && sawAny {
+		seen, edited = true, true
+	}
+	return seen, edited, next, nil
+}
+
+type claudePromptRecord struct {
+	Type             string `json:"type"`
+	IsMeta           bool   `json:"isMeta"`
+	IsCompactSummary bool   `json:"isCompactSummary"`
+	Origin           struct {
+		Kind string `json:"kind"`
+	} `json:"origin"`
+	Attachment struct {
+		Type        string `json:"type"`
+		Prompt      any    `json:"prompt"`
+		CommandMode string `json:"commandMode"`
+		Origin      struct {
 			Kind string `json:"kind"`
 		} `json:"origin"`
-		Attachment struct {
-			Type        string `json:"type"`
-			Prompt      any    `json:"prompt"`
-			CommandMode string `json:"commandMode"`
-			Origin      struct {
-				Kind string `json:"kind"`
-			} `json:"origin"`
-		} `json:"attachment"`
-		Message struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
-		} `json:"message"`
-	}
+	} `json:"attachment"`
+	Message struct {
+		Role    string `json:"role"`
+		Content any    `json:"content"`
+	} `json:"message"`
+}
+
+func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
+	var o claudePromptRecord
 	if json.Unmarshal(line, &o) != nil {
-		return false
+		return false, false
 	}
 	switch {
 	case o.Type == "attachment" && o.Attachment.Type == "queued_command":
 		a := o.Attachment
-		return a.CommandMode == "prompt" && a.Origin.Kind == "human" && typed(promptText(a.Prompt))
+		if a.CommandMode == "prompt" && a.Origin.Kind == "human" {
+			got := promptText(a.Prompt)
+			return got == want, typed(got)
+		}
 	case o.Type == "user" && o.Message.Role == "user":
-		return !o.IsMeta && !o.IsCompactSummary && (o.Origin.Kind == "" || o.Origin.Kind == "human") && typed(promptText(o.Message.Content))
+		got := promptText(o.Message.Content)
+		exact = got == want
+		anyUser = !o.IsMeta && !o.IsCompactSummary && (o.Origin.Kind == "" || o.Origin.Kind == "human") && typed(got)
+		return exact, anyUser
 	}
-	return false
+	return false, false
+}
+
+func claudeTyped(line []byte, _ string) bool {
+	_, anyUser := claudeMatchPrompt(line, "")
+	return anyUser
 }
 
 func typed(text string) bool {
@@ -136,13 +192,13 @@ func codexTyped(line []byte, _ string) bool {
 // next is the offset after the last whole line read, for the next look; a
 // missing transcript is not seen yet.
 func ClaudeSawPrompt(path string, offset int64, text string) (seen bool, next int64, err error) {
-	return scanPrompt(path, offset, text, sawPrompt)
+	return scanPrompt(path, offset, text, claudePromptRelevant, sawPrompt)
 }
 
 // CodexSawPrompt reports whether text reached the model of a Codex rollout:
 // a user message item with that text.
 func CodexSawPrompt(path string, offset int64, text string) (seen bool, next int64, err error) {
-	return scanPrompt(path, offset, text, codexSawPrompt)
+	return scanPrompt(path, offset, text, codexExactPromptRelevant, codexSawPrompt)
 }
 
 func codexSawPrompt(line []byte, want string) bool {
@@ -166,68 +222,171 @@ func codexSawPrompt(line []byte, want string) bool {
 			parts = append(parts, c.Text)
 		}
 	}
-	return strings.TrimSpace(strings.Join(parts, "")) == want
+	return strings.TrimSpace(strings.Join(parts, "\n")) == want
 }
+
+var (
+	steerMarkerUser          = []byte(`"user"`)
+	steerMarkerQueuedCommand = []byte(`"queued_command"`)
+	steerMarkerResponseItem  = []byte(`"response_item"`)
+	steerMarkerMessage       = []byte(`"message"`)
+	steerMarkerInputText     = []byte(`"input_text"`)
+	steerMarkerEventMsg      = []byte(`"event_msg"`)
+	steerMarkerItemCompleted = []byte(`"item_completed"`)
+	steerMarkerUserMessage   = []byte(`"UserMessage"`)
+)
+
+func claudePromptRelevant(line []byte) bool {
+	topType, _, msgRole := claudeLeadingMeta(line)
+	if len(topType) > 0 && string(topType) != "user" && string(topType) != "attachment" {
+		return false
+	}
+	if len(msgRole) > 0 && string(msgRole) != "user" {
+		return false
+	}
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		return true
+	}
+	return bytes.Contains(line, steerMarkerUser) || bytes.Contains(line, steerMarkerQueuedCommand)
+}
+
+func codexExactMarkers(line []byte) bool {
+	return bytes.Contains(line, steerMarkerResponseItem) &&
+		bytes.Contains(line, steerMarkerMessage) &&
+		bytes.Contains(line, steerMarkerUser) &&
+		bytes.Contains(line, steerMarkerInputText)
+}
+
+func codexAnyMarkers(line []byte) bool {
+	return bytes.Contains(line, steerMarkerEventMsg) &&
+		bytes.Contains(line, steerMarkerItemCompleted) &&
+		bytes.Contains(line, steerMarkerUserMessage)
+}
+
+func codexPromptRelevant(line []byte, exact, anyPrompt bool) bool {
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		head := line
+		if len(head) > 2048 {
+			head = head[:2048]
+		}
+		t := append(leadingTypes(head, codexDescend), "")
+		if t[0] == "" {
+			return true
+		}
+		if exact && t[0] == "response_item" && (t[1] == "" || t[1] == "message") {
+			return true
+		}
+		if anyPrompt && t[0] == "event_msg" && (t[1] == "" || t[1] == "item_completed") {
+			return true
+		}
+		return false
+	}
+	return (exact && codexExactMarkers(line)) || (anyPrompt && codexAnyMarkers(line))
+}
+
+func codexExactPromptRelevant(line []byte) bool { return codexPromptRelevant(line, true, false) }
+func codexAnyPromptRelevant(line []byte) bool   { return codexPromptRelevant(line, false, true) }
+func codexPromptOrAnyRelevant(line []byte) bool { return codexPromptRelevant(line, true, true) }
 
 // scanPrompt reads path from offset and reports a whole line match says
 // text reached the model; next is the offset after the last whole line.
-func scanPrompt(path string, offset int64, text string, match func([]byte, string) bool) (seen bool, next int64, err error) {
+func scanPrompt(path string, offset int64, text string, keep func([]byte) bool, match func([]byte, string) bool) (seen bool, next int64, err error) {
+	want := strings.TrimSpace(text)
+	next, err = scanPromptLines(path, offset, keep, func(line []byte) bool {
+		if match(line, want) {
+			seen = true
+			return true
+		}
+		return false
+	})
+	return seen, next, err
+}
+
+// scanPromptLines reads complete lines from path starting at offset (resetting
+// to 0 if the file shrank below offset), bounding each buffered line to
+// maxRecord (8 MiB) and prefiltering via keep before visit.
+func scanPromptLines(path string, offset int64, keep func([]byte) bool, visit func([]byte) bool) (next int64, err error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, offset, nil
+		return offset, nil
 	}
 	if err != nil {
-		return false, offset, err
+		return offset, err
 	}
 	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return false, offset, err
+	info, err := f.Stat()
+	if err != nil {
+		return offset, err
 	}
-	want := strings.TrimSpace(text)
-	r := bufio.NewReader(f)
+	if info.Size() < offset {
+		offset = 0
+	}
+	if info.Size() == offset {
+		return offset, nil
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return offset, err
+	}
+	r := bufio.NewReaderSize(f, int(min(max(info.Size()-offset, 4<<10), 256<<10)))
+	var long bytes.Buffer
 	next = offset
 	for {
-		line, err := r.ReadBytes('\n')
-		if err == io.EOF {
-			return false, next, nil // a partial last line is read again next time
+		line, readErr := r.ReadSlice('\n')
+		if readErr == io.EOF {
+			return next, nil // a partial last line is read again next time
 		}
-		if err != nil {
-			return false, next, err
+		if readErr != nil && readErr != bufio.ErrBufferFull {
+			return next, readErr
 		}
-		next += int64(len(line))
-		if match(line, want) {
-			return true, next, nil
+		size := int64(len(line))
+		skip := keep != nil && !keep(line)
+		oversized := false
+		if readErr == bufio.ErrBufferFull {
+			long.Reset()
+			if !skip {
+				if len(line) > maxRecord {
+					oversized = true
+				} else {
+					long.Write(line)
+				}
+			}
+			for readErr == bufio.ErrBufferFull {
+				line, readErr = r.ReadSlice('\n')
+				size += int64(len(line))
+				if skip || oversized {
+					continue
+				}
+				if long.Len()+len(line) > maxRecord {
+					oversized = true
+					long.Reset()
+					continue
+				}
+				long.Write(line)
+			}
+			if readErr == io.EOF {
+				return next, nil
+			}
+			if readErr != nil {
+				return next, readErr
+			}
+			line = long.Bytes()
+			if !skip && !oversized && keep != nil && !keep(line) {
+				skip = true
+			}
+		}
+		next += size
+		if skip || oversized {
+			continue
+		}
+		if visit(line) {
+			return next, nil
 		}
 	}
 }
 
 func sawPrompt(line []byte, want string) bool {
-	var o struct {
-		Type       string `json:"type"`
-		Attachment struct {
-			Type        string `json:"type"`
-			Prompt      any    `json:"prompt"`
-			CommandMode string `json:"commandMode"`
-			Origin      struct {
-				Kind string `json:"kind"`
-			} `json:"origin"`
-		} `json:"attachment"`
-		Message struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
-		} `json:"message"`
-	}
-	if json.Unmarshal(line, &o) != nil {
-		return false
-	}
-	switch {
-	case o.Type == "attachment" && o.Attachment.Type == "queued_command":
-		a := o.Attachment
-		return a.CommandMode == "prompt" && a.Origin.Kind == "human" && promptText(a.Prompt) == want
-	case o.Type == "user" && o.Message.Role == "user":
-		return promptText(o.Message.Content) == want
-	}
-	return false
+	exact, _ := claudeMatchPrompt(line, want)
+	return exact
 }
 
 // promptText is a message content (a string or text blocks) as one trimmed
@@ -245,7 +404,7 @@ func promptText(c any) string {
 				}
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, ""))
+		return strings.TrimSpace(strings.Join(parts, "\n"))
 	}
 	return ""
 }

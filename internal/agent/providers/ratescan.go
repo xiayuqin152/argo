@@ -100,12 +100,26 @@ func (s *RateScanner) Read() ([]RateEvent, error) {
 	return out, err
 }
 
-// rateRelevant is the cheap prefilter. Claude's top-level type of a user
-// record precedes its message, an assistant's follows it, so the whole line
-// is searched; the Codex markers sit near the start.
+// rateRelevant is the cheap prefilter. Claude's top-level type and usage of an
+// assistant record (and subtype of a large system record) can follow a >256 KiB
+// payload, so a truncated prefix (missing trailing '\n' on bufio.ErrBufferFull)
+// rejects only known-irrelevant leading types/subtypes, and
+// jsonlFile.readRecords re-checks rateRelevant on the complete assembled line
+// before json.Unmarshal.
 func rateRelevant(engine string, line []byte) bool {
 	switch engine {
 	case "claude":
+		if len(line) == 0 || line[len(line)-1] != '\n' {
+			topType, subtype, _ := claudeLeadingMeta(line)
+			switch string(topType) {
+			case "", "user", "assistant":
+				return true
+			case "system":
+				return len(subtype) == 0 || string(subtype) == "turn_duration" || string(subtype) == "stop_hook_summary"
+			default:
+				return false
+			}
+		}
 		return bytes.Contains(line, []byte(`"type":"user"`)) ||
 			bytes.Contains(line, []byte(`"usage"`)) && bytes.Contains(line, []byte(`"assistant"`)) ||
 			bytes.Contains(line, []byte(`"subtype":"turn_duration"`)) ||

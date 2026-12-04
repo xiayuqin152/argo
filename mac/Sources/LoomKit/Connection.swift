@@ -202,9 +202,10 @@ public enum NativeBridge {
     /// MAC-04: the status the shell used to put on its full-window overlay,
     /// for a page it keeps on screen during a reconnect. The page shows it in
     /// its title-bar strip with 「重新连接」 when `retry`; `nil` clears it.
-    public static func shellStatus(_ text: String?, busy: Bool = false, retry: Bool = false) -> String {
+    public static func shellStatus(_ text: String?, busy: Bool = false, retry: Bool = false, hostID: UUID? = nil) -> String {
         var fields: [String: Any] = ["type": "shellStatus", "busy": busy, "retry": retry]
         fields["text"] = text ?? NSNull()
+        if let hostID { fields["hostID"] = hostID.uuidString.lowercased() }
         guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else {
             return script(#"{"type":"shellStatus","text":null}"#)
         }

@@ -155,3 +155,55 @@ func TestSteerIsClaudeAndCodexOnly(t *testing.T) {
 		t.Fatalf("steer into Gemini: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestSteerLazyTranscriptResolutionAndSwitch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: 5 * time.Millisecond})
+	fakeAgent(t, e)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	run, launch, session, _ := queueAgent(t, e, ws, a)
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", launch)
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": session, "source": "startup"})
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": session})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working })
+
+	q, err := e.s.queue.get(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.s.queue.release(run, q)
+	q.mu.Lock()
+	q.doc.Steers = []steerMark{
+		{ID: "steer-empty-path", Text: "follow up steer", At: time.Now().UTC(), Engine: "claude", Path: "", Offset: 500},
+	}
+	if !q.steerPending(time.Now()) {
+		q.mu.Unlock()
+		t.Fatal("steerPending ignored mark with empty Path")
+	}
+	q.mu.Unlock()
+
+	m, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := providers.ClaudeRunTranscript(m)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"type":"user","message":{"role":"user","content":"follow up steer"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	terms, err := e.s.agentTerminals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.queue.seeSteers(run, terms)
+	v := getQueue(t, e, run)
+	if len(v.Steers) != 1 || !v.Steers[0].Seen {
+		t.Fatalf("seeSteers did not lazily resolve empty Path and mark seen: %+v", v.Steers)
+	}
+}

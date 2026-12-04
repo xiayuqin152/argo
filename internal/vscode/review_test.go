@@ -232,4 +232,22 @@ func TestBridgeReviewPageMessages(t *testing.T) {
 	if got := other.read(); got["type"] != "agentTextResult" || got["requestId"] != "r4" || got["ok"] != false || got["error"] == nil {
 		t.Fatalf("agentText without a page: %v", got)
 	}
+
+	// Invalid or oversized agentText with a valid requestId must always answer
+	// with agentTextResult {ok:false, error:...} instead of dropping silently.
+	for _, tc := range []struct {
+		name string
+		msg  map[string]any
+		want string
+	}{
+		{"empty text", map[string]any{"type": "agentText", "requestId": "bad-empty", "target": map[string]any{"terminal": "t7"}, "text": ""}, "不能为空"},
+		{"oversized text", map[string]any{"type": "agentText", "requestId": "bad-big", "target": map[string]any{"terminal": "t7"}, "text": strings.Repeat("a", maxAgentText+1)}, "512 KiB"},
+		{"missing target", map[string]any{"type": "agentText", "requestId": "bad-target", "text": "File: a.go"}, "目标不合法"},
+	} {
+		ext.send(tc.msg)
+		got := ext.read()
+		if got["type"] != "agentTextResult" || got["requestId"] != tc.msg["requestId"] || got["ok"] != false || !strings.Contains(got["error"].(string), tc.want) {
+			t.Fatalf("%s: got %v, want agentTextResult error containing %q", tc.name, got, tc.want)
+		}
+	}
 }

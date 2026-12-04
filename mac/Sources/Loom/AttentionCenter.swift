@@ -111,7 +111,7 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
 
     private func computeQueue(now: Date) -> [AttentionTarget] {
         AttentionQueue.order(orderedHosts.filter(\.online).map {
-            ($0.id, settingsStore.settings(for: $0.id).asking, $0.snapshot?.agents ?? [])
+            ($0.id, settingsStore.settings(for: $0.id).asking, $0.snapshot?.agents ?? [], $0.snapshot?.waiting ?? [])
         }, now: now)
     }
 
@@ -127,7 +127,7 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
         var allEntries: [AttentionEntry] = []
         var totalErrors = 0
         var upstreamHints: [AttentionUpstreamHint] = []
-        var queueInput: [(UUID, Bool, [AttentionAgent])] = []
+        var queueInput: [(UUID, Bool, [AttentionAgent], [AttentionQuestion])] = []
         agentsByHost.reserveCapacity(onlineHosts.count)
         nameTagsByHost.reserveCapacity(onlineHosts.count)
         queueInput.reserveCapacity(onlineHosts.count)
@@ -148,7 +148,7 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
             if let text = host.snapshot?.upstream?.text {
                 upstreamHints.append(AttentionUpstreamHint(hostID: host.id, hostName: host.name, text: text))
             }
-            queueInput.append((host.id, settingsStore.settings(for: host.id).asking, agents))
+            queueInput.append((host.id, settingsStore.settings(for: host.id).asking, agents, host.snapshot?.waiting ?? []))
         }
 
         cachedAgentsByHost = agentsByHost

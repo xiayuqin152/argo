@@ -108,3 +108,100 @@ func TestReadPageAroundZeroStartsAtFirstRecord(t *testing.T) {
 		t.Fatalf("ordinary continuation: %v %v", pageTexts(next), err)
 	}
 }
+
+func TestChatNavigationSkipsToolRecordsAndMatchesClaudeAndCodex(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Claude: large tool_use / thinking / tool_result records containing the
+	// query string must be skipped without false hits, while mixed-block text
+	// preserves exact block index IDs matching ReadChatPageAround.
+	claudePath := filepath.Join(t.TempDir(), "claude-nav.jsonl")
+	var cb strings.Builder
+	cb.WriteString(claudeJSONL(t, claudeRecord("user", "early-hit prompt", "2026-11-01T10:00:00Z")))
+	mixedOff := int64(cb.Len())
+	cb.WriteString(claudeJSONL(t, map[string]any{
+		"type":      "assistant",
+		"uuid":      "mix-1",
+		"timestamp": "2026-11-01T10:00:01Z",
+		"cwd":       "/work/proj",
+		"message": map[string]any{
+			"role": "assistant",
+			"content": []any{
+				map[string]any{"type": "thinking", "thinking": "early-hit in thinking " + strings.Repeat("t", 4096)},
+				map[string]any{"type": "tool_use", "id": "tu-1", "name": "Write", "input": map[string]any{"file_path": "/work/proj/a.go", "content": "early-hit in write " + strings.Repeat("w", 16384)}},
+				map[string]any{"type": "text", "text": "mixed-block-hit answer"},
+			},
+		},
+	}))
+	for i := range 60 {
+		cb.WriteString(claudeJSONL(t, claudeBlocks("assistant", "2026-11-01T10:01:00Z",
+			map[string]any{"type": "thinking", "thinking": "early-hit thinking " + strings.Repeat("x", 4096)},
+			map[string]any{"type": "tool_use", "id": fmt.Sprintf("t%d", i), "name": "Edit", "input": map[string]any{
+				"file_path": "/work/proj/file.go", "old_string": "early-hit " + strings.Repeat("o", 4096), "new_string": "early-hit " + strings.Repeat("n", 4096),
+			}},
+		)))
+		cb.WriteString(claudeJSONL(t, claudeBlocks("user", "2026-11-01T10:01:01Z",
+			map[string]any{"type": "tool_result", "tool_use_id": fmt.Sprintf("t%d", i), "content": "early-hit output " + strings.Repeat("r", 8192)},
+		)))
+	}
+	writeFile(t, claudePath, cb.String())
+
+	span, hits, err := ReadChatNavigation(ctx, "claude", claudePath, 0, false, "early-hit", "")
+	if err != nil || len(hits) != 1 || hits[0].Offset != 0 || hits[0].Text != "early-hit prompt" || span.Start != 0 {
+		t.Fatalf("claude nav early-hit: span=%+v hits=%+v err=%v", span, hits, err)
+	}
+	_, mixedHits, err := ReadChatNavigation(ctx, "claude", claudePath, 0, false, "mixed-block-hit", "assistant")
+	if err != nil || len(mixedHits) != 1 || mixedHits[0].Offset != mixedOff || mixedHits[0].ID != "mix-1:2" || mixedHits[0].Cwd != "/work/proj" {
+		t.Fatalf("claude nav mixed block: hits=%+v err=%v", mixedHits, err)
+	}
+	around, err := ReadChatPageAround(ctx, "claude", claudePath, mixedOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchedAroundID := false
+	for _, rec := range around.Records {
+		if rec.Offset != mixedOff {
+			continue
+		}
+		for _, it := range rec.Chat {
+			if it.ID == mixedHits[0].ID && it.Text == "mixed-block-hit answer" {
+				matchedAroundID = true
+			}
+		}
+	}
+	if !matchedAroundID {
+		t.Fatalf("nav mixed-block ID %q did not match ReadChatPageAround: %+v", mixedHits[0].ID, around.Records)
+	}
+
+	// 2. Codex: tool/reasoning/command records are skipped at head; messages match cleanly.
+	codexPath := filepath.Join(t.TempDir(), "codex-nav.jsonl")
+	var xb strings.Builder
+	xb.WriteString(claudeJSONL(t, map[string]any{"type": "session_meta", "timestamp": "2026-11-01T10:00:00Z", "payload": map[string]any{"id": "cx", "cwd": "/work/cx"}}))
+	userOff := int64(xb.Len())
+	xb.WriteString(claudeJSONL(t, map[string]any{"type": "response_item", "timestamp": "2026-11-01T10:00:01Z", "payload": map[string]any{"type": "message", "id": "cu1", "role": "user", "cwd": "/work/cx", "content": []any{map[string]any{"type": "input_text", "text": "codex-early-hit"}}}}))
+	for i := range 60 {
+		xb.WriteString(claudeJSONL(t, map[string]any{"type": "response_item", "timestamp": "2026-11-01T10:00:02Z", "payload": map[string]any{"type": "reasoning", "summary": []any{map[string]any{"text": "codex-early-hit reasoning " + strings.Repeat("z", 4096)}}}}))
+		xb.WriteString(claudeJSONL(t, map[string]any{"type": "response_item", "timestamp": "2026-11-01T10:00:03Z", "payload": map[string]any{"type": "function_call", "name": "exec_command", "call_id": fmt.Sprintf("c%d", i), "arguments": `{"cmd":"codex-early-hit"}`}}))
+		xb.WriteString(claudeJSONL(t, map[string]any{"type": "response_item", "timestamp": "2026-11-01T10:00:04Z", "payload": map[string]any{"type": "function_call_output", "call_id": fmt.Sprintf("c%d", i), "output": "codex-early-hit " + strings.Repeat("o", 8192)}}))
+	}
+	asstOff := int64(xb.Len())
+	xb.WriteString(claudeJSONL(t, map[string]any{"type": "response_item", "timestamp": "2026-11-01T10:01:00Z", "payload": map[string]any{"type": "message", "id": "ca1", "role": "assistant", "cwd": "/work/cx", "content": []any{map[string]any{"type": "output_text", "text": "codex-final-reply"}}}}))
+	writeFile(t, codexPath, xb.String())
+
+	_, cxHits, err := ReadChatNavigation(ctx, "codex", codexPath, 0, false, "codex-early-hit", "")
+	if err != nil || len(cxHits) != 1 || cxHits[0].Offset != userOff || cxHits[0].ID != "cu1" || cxHits[0].Role != "user" {
+		t.Fatalf("codex nav backward: hits=%+v err=%v", cxHits, err)
+	}
+	_, cxFwd, err := ReadChatNavigation(ctx, "codex", codexPath, 0, true, "codex-final-reply", "assistant")
+	if err != nil || len(cxFwd) != 1 || cxFwd[0].Offset != asstOff || cxFwd[0].ID != "ca1" {
+		t.Fatalf("codex nav forward: hits=%+v err=%v", cxFwd, err)
+	}
+
+	// 3. Unicode case-folding (Turkish dotted capital İ -> i + combining dot) must not panic.
+	unicodePath := filepath.Join(t.TempDir(), "unicode-nav.jsonl")
+	writeFile(t, unicodePath, claudeJSONL(t, claudeRecord("assistant", strings.Repeat("İ", 50)+"needle"+strings.Repeat("後", 180), "2026-11-01T10:00:00Z")))
+	_, uHits, err := ReadChatNavigation(ctx, "claude", unicodePath, 0, false, "needle", "")
+	if err != nil || len(uHits) != 1 || !strings.Contains(uHits[0].Text, "needle") {
+		t.Fatalf("unicode case-fold nav: hits=%+v err=%v", uHits, err)
+	}
+}

@@ -992,18 +992,31 @@ func (h *Hub) handleEvent(hs *host, m hostMessage) {
 		h.mu.Unlock()
 		return
 	}
+	var ws string
+	dlDirty := false
 	t := h.findLocked(id)
 	if t == nil || t.WS == "" {
-		h.mu.Unlock()
-		return
-	}
-	ws := t.WS
-	dlDirty := false
-	if m.Type == "download" {
-		h.auditDownloadLocked(hs, t, m)
-	}
-	if m.Type == "download" && m.Agent {
-		dlDirty = h.downloadEventLocked(hs, ws, id, t, m)
+		if m.Type == "download" && m.Agent && (m.State == "failed" || m.State == "canceled") {
+			if d := h.dl.byKey[hs.epoch+"/"+stringID(m.ID)]; d != nil && d.ws != "" && (id == "" || d.Tab == id) && d.State == "downloading" {
+				if id == "" {
+					id = d.Tab
+				}
+				ws = d.ws
+				dlDirty = h.downloadEventLocked(hs, ws, id, nil, m)
+			}
+		}
+		if ws == "" {
+			h.mu.Unlock()
+			return
+		}
+	} else {
+		ws = t.WS
+		if m.Type == "download" {
+			h.auditDownloadLocked(hs, t, m)
+		}
+		if m.Type == "download" && m.Agent {
+			dlDirty = h.downloadEventLocked(hs, ws, id, t, m)
+		}
 	}
 	h.mu.Unlock()
 	if dlDirty {

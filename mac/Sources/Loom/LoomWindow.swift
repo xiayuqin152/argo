@@ -15,6 +15,9 @@ import WebKit
 /// origin, which would split the saved layout.
 @MainActor
 final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
+    /// The single open Argo window, if any.
+    private(set) static weak var current: LoomWindowController?
+
     /// The host that serves the page: the local one.
     let hostID: UUID
     /// The page host's application-owned connection. The window shows its page
@@ -44,8 +47,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// remote tunnel). Native token rebinds do not refresh its HttpOnly auth
     /// cookie, so a reconnect with another port or token navigates once.
     private var pageCredential: LocalRuntimePageCredential?
-    /// MAC-04: the page is showing the shell's reconnect status in its strip.
-    private var pageStatusShown = false
+    /// MAC-04: the hosts whose shell reconnect/upgrade status the page is
+    /// showing in its strip, tracked per host so clears and switches never leak.
+    private var pageStatusHosts: Set<UUID> = []
     /// v1.26: the page asked for the host resource rows before this page
     /// finished loading; ask again once it has (the first push would be lost).
     private var wantsHostResources = false
@@ -98,6 +102,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     // is recorded at 3 s and gets the native 「页面无响应 · 重新载入」 prompt at 10 s.
     private var watchdog = PageWatchdog()
     private var watchdogTimer: Timer?
+    /// Active JS modal panels (`alert`/`confirm`/`prompt`) block WebContent's JS
+    /// main thread while open; pause the watchdog so reading a sheet never trips it.
+    private var jsModalPanelCount = 0
     /// N3: a reload for new server code waits for the prefetch and a pause in
     /// typing (the last key typed in this window, uptime seconds).
     private var reloadGate = ReloadGate()
@@ -225,6 +232,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         presentationObserver = NotificationCenter.default.addObserver(forName: .loomPresentationChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.evaluate(NativeBridge.presentation(on: PresentationMode.shared.on)) }
         }
+        Self.current = self
     }
 
     private func notePasteKey(_ event: NSEvent) {
@@ -449,19 +457,21 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// 「重新连接」 when `retry`) and the page refuses writes until the link is
     /// live. Only a window without a page, or a page being replaced, gets the
     /// full-window overlay.
-    private func showStatus(_ text: String, busy: Bool, retry: Bool) {
+    private func showStatus(_ text: String, busy: Bool, retry: Bool, hostID: UUID? = nil) {
+        let target = hostID ?? self.hostID
         guard !pageLoaded else {
-            pageStatusShown = true
-            evaluate(NativeBridge.shellStatus(text, busy: busy, retry: retry))
+            pageStatusHosts.insert(target)
+            evaluate(NativeBridge.shellStatus(text, busy: busy, retry: retry, hostID: target))
             return
         }
+        guard target == self.hostID else { return }
         showOverlay(text, busy: busy, retry: retry)
     }
 
-    private func clearPageStatus() {
-        guard pageStatusShown else { return }
-        pageStatusShown = false
-        evaluate(NativeBridge.shellStatus(nil))
+    private func clearPageStatus(hostID: UUID? = nil) {
+        let target = hostID ?? self.hostID
+        guard pageStatusHosts.remove(target) != nil else { return }
+        evaluate(NativeBridge.shellStatus(nil, hostID: target))
     }
 
     private func showOverlay(_ text: String, busy: Bool, retry: Bool) {
@@ -516,6 +526,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// next host list.
     func unbind(_ id: UUID) {
         guard id != hostID, let session = bound.removeValue(forKey: id) else { return }
+        clearPageStatus(hostID: id)
         sheetPrompts.abort(tag: id)
         retireApprovalClient(id)
         AttentionCenter.shared.clearVisible(host: id, window: ObjectIdentifier(self))
@@ -535,8 +546,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         session.confirmUpgrade = { [weak self] live in await self?.confirmPtydUpgrade(live, host: id) ?? false }
         session.confirmDowngrade = { [weak self] skew in await self?.confirmDowngrade(skew, host: id) ?? false }
         session.onBackgroundStatus = { [weak self] text in
-            guard let self, !self.closed, self.pageLoaded, self.focusedHost == id else { return }
-            if let text { self.showStatus(text, busy: true, retry: false) } else { self.clearPageStatus() }
+            guard let self, !self.closed, self.pageLoaded else { return }
+            if let text { self.showStatus(text, busy: true, retry: false, hostID: id) } else { self.clearPageStatus(hostID: id) }
         }
         guard isPage else { return }
         session.onStatus = { [weak self] text, busy, retry in
@@ -763,6 +774,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         showOverlay("正在打开工作区…", busy: true, retry: false)
         reloadGate.reset()
         reloadTimer?.invalidate(); reloadTimer = nil
+        handleWatchdog(watchdog.reset(now: Date()))
         // The protocol's own caching is right for every load: index.html is
         // no-cache and every other file sits at a content-hashed URL, so a
         // reload for new server code reads what N3 prefetched.
@@ -830,9 +842,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         watchdogTimer = nil
     }
 
-    /// Only a visible window with a page can be judged: a hidden one is throttled on purpose.
+    /// Only a visible window with a loaded page and no open JS modal panel can be
+    /// judged: a hidden window is throttled on purpose, and alert/confirm/prompt
+    /// sheets synchronously block WebContent's JS main thread until dismissed.
     private var watchdogActive: Bool {
-        guard !closed, let window, webView.url != nil else { return false }
+        guard !closed, pageLoaded, jsModalPanelCount == 0, let window, webView.url != nil else { return false }
         return window.occlusionState.contains(.visible) && !window.isMiniaturized && !NSApp.isHidden
     }
 
@@ -913,6 +927,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     /// FT23-01: another host's page left or came back.
     func pushAway(_ script: String) { evaluate(script) }
+
+    /// FT45-03: the idle-update reminder fired; deliver the toast once to this window.
+    func pushAppUpdateIdle(_ script: String) { evaluate(script) }
 
     /// A page command from outside the page (the menu bar's 「我先走了…」). A
     /// window that is still loading runs it once the page has finished.
@@ -1896,7 +1913,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !closed else { return }
         pageRecovery.didLoad()
-        pageStatusShown = false // a new document has no strip
+        pageStatusHosts.removeAll() // a new document has no strip
         if pageRecovery.reloadPending { load(); return }
         attention.ready(webView)
         for call in pageCalls.ready() { perform(call) }
@@ -2029,7 +2046,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         let alert = NSAlert()
         alert.messageText = EditorOrigins.panelMessage(message, editorHostName: HostSessionCenter.shared.editorHostName(for: frame.request.url))
         alert.addButton(withTitle: "好")
-        _ = await showAlert(alert)
+        _ = await showJSModalAlert(alert)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
@@ -2037,7 +2054,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         alert.messageText = EditorOrigins.panelMessage(message, editorHostName: HostSessionCenter.shared.editorHostName(for: frame.request.url))
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
-        return await showAlert(alert) == .alertFirstButtonReturn
+        return await showJSModalAlert(alert) == .alertFirstButtonReturn
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
@@ -2049,7 +2066,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
         alert.window.initialFirstResponder = field
-        return await showAlert(alert) == .alertFirstButtonReturn ? field.stringValue : nil
+        return await showJSModalAlert(alert) == .alertFirstButtonReturn ? field.stringValue : nil
+    }
+
+    private func showJSModalAlert(_ alert: NSAlert) async -> NSApplication.ModalResponse {
+        jsModalPanelCount += 1
+        if jsModalPanelCount == 1 {
+            handleWatchdog(watchdog.tick(now: Date(), active: false))
+        }
+        defer { jsModalPanelCount = max(0, jsModalPanelCount - 1) }
+        return await showAlert(alert)
     }
 
     private func showAlert(_ alert: NSAlert, host: UUID? = nil) async -> NSApplication.ModalResponse {
@@ -2197,6 +2223,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         bound.removeAll()
         HostSessionCenter.shared.onHostsChanged = nil
         webView.stopLoading()
+        if Self.current === self { Self.current = nil }
         onClose?(self)
     }
 }

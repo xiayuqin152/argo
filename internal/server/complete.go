@@ -1002,12 +1002,12 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("engine 只能是 claude 或 codex"))
 		return
 	}
-	views, err := s.sessionViews(r.Context(), ws, []workspace.Workspace{ws}, "")
+	views, all, err := s.sessionViewsWithList(r.Context(), ws, []workspace.Workspace{ws}, false, "", false)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	sess, ok, err := s.sessions.Lookup(r.Context(), engine, id, sessions.Selection{Source: q.Get("source")})
+	sess, ok, err := sessions.Select(all, engine, id, sessions.Selection{Source: q.Get("source")})
 	if err != nil {
 		fail(w, err)
 		return

@@ -219,8 +219,14 @@ public final class LocalResourceSampler {
 public enum DarwinLocalResourceReader {
     public static func read() -> LocalResourceReading? {
         #if canImport(Darwin)
-        let host = readHostCPU()
-        let memory = readMemory()
+        let hostPort = mach_host_self()
+        defer {
+            if hostPort != mach_port_t(MACH_PORT_NULL) {
+                _ = mach_port_deallocate(mach_task_self_, hostPort)
+            }
+        }
+        let host = hostPort != mach_port_t(MACH_PORT_NULL) ? readHostCPU(hostPort: hostPort) : nil
+        let memory = hostPort != mach_port_t(MACH_PORT_NULL) ? readMemory(hostPort: hostPort) : nil
         let process = readProcess()
         guard host != nil || memory != nil || process != nil else { return nil }
         return LocalResourceReading(hostCPU: host, memory: memory, process: process)
@@ -230,12 +236,12 @@ public enum DarwinLocalResourceReader {
     }
 
     #if canImport(Darwin)
-    private static func readHostCPU() -> LocalResourceReading.HostCPUTicks? {
+    private static func readHostCPU(hostPort: mach_port_t) -> LocalResourceReading.HostCPUTicks? {
         var info = host_cpu_load_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride)
         let result = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, rebound, &count)
+                host_statistics(hostPort, HOST_CPU_LOAD_INFO, rebound, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
@@ -250,17 +256,17 @@ public enum DarwinLocalResourceReader {
         return .init(busy: busy, total: total)
     }
 
-    private static func readMemory() -> LocalResourceReading.MemoryCounters? {
+    private static func readMemory(hostPort: mach_port_t) -> LocalResourceReading.MemoryCounters? {
         var stats = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
         let result = withUnsafeMutablePointer(to: &stats) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, rebound, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
         var pageSize: vm_size_t = 0
-        guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS, pageSize > 0 else { return nil }
+        guard host_page_size(hostPort, &pageSize) == KERN_SUCCESS, pageSize > 0 else { return nil }
         let total = ProcessInfo.processInfo.physicalMemory
         guard total > 0 else { return nil }
         let unit = UInt64(pageSize)

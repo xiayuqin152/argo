@@ -666,3 +666,116 @@ test('UX-35: cycleContext passes { focus: true } to switchContext and invokes fo
   assert.equal(cycleContext(1), false, '< 2 contexts returns false');
   assert.equal(focused, 3);
 });
+
+test('BUG-04/05/22: redundant same-host focusHost without ws preserves in-flight attention/jump navigation', async () => {
+  const started = deferred(), reading = deferred();
+  const p = page({ realNavigation: true });
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('?ws=')) { started.resolve(); await reading.promise; return json([card()]); }
+    return json(card());
+  };
+  const nav = p.attention(target);
+  await started.promise;
+  // Redundant focusHost on the already-active host with no ws (e.g. closed-window shell replay)
+  // must NOT bump navigationSeq and cancel the in-flight attention navigation.
+  assert.equal(await p.userFocusHost(A), true);
+  reading.resolve();
+  assert.equal(await nav, true);
+  assert.deepEqual(p.effects.filter((e) => e.kind === 'focus').map((e) => [e.hostID, e.ws, e.run]), [[A, target.ws, target.run]]);
+
+  // Explicit workspace switch on the same host STILL bumps navigationSeq and cancels an in-flight attention.
+  const started2 = deferred(), reading2 = deferred();
+  p.effects.length = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('?ws=')) { started2.resolve(); await reading2.promise; return json([card()]); }
+    return json(card());
+  };
+  const nav2 = p.attention(target);
+  await started2.promise;
+  assert.equal(await p.userFocusHost(A, { ws: 'other-ws' }), true);
+  reading2.resolve();
+  assert.equal(await nav2, false);
+  assert.equal(p.effects.some((e) => e.kind === 'focus'), false);
+});
+
+test('BUG-04/05/22: window.loom.jump switches host under one intent and routes background/debate/tab via focusAttention', async () => {
+  const main = source('main.js');
+  const shownTabs = [], attachedBg = [];
+  const p = page({
+    realNavigation: true,
+    showTab: async (tab, run, opts) => { shownTabs.push({ tab, run, hostID: opts.hostID, ws: opts.ws }); return true; },
+    attachBackground: async (body, opts) => { attachedBg.push({ ...body, hostID: opts.hostID }); return true; },
+  });
+  const jumpEntry = cut(main, '  jump: (target, intent = beginNavigation()) => ready.then(() => jumpTo(target, { intent })),', '\n  // FT62-04:');
+  const jumpCode = cut(main, 'async function jumpTo(', '\nbrowser.initBrowser();');
+  const openAgentCards = [];
+  const jumpSandbox = {
+    app, beginNavigation, navigationIntent, api, apiFor, activeHostID, focusRef, stillFocused,
+    focusAttention: vm.runInNewContext(cut(source('attention.js'), 'export async function focusAttention(', '// 「下一个等你处理的 Agent」') + '\nfocusAttention;'),
+    term: p.term,
+    agents: { refreshWs: p.refreshWs, setSwitchCli() {}, openDrawer: (run) => p.effects.push({ kind: 'drawer', hostID: activeHostID(), ws: app.wsId, run }) },
+    switchWorkspace: p.userSwitchWorkspace,
+    focusHost: p.userFocusHost,
+    cancelUncommittedMove() {},
+    ready: Promise.resolve(),
+    noteJump() {},
+    openRaceCompare() {},
+    attachBackgroundSession: async (body, opts) => { attachedBg.push({ ...body, hostID: opts.hostID }); return true; },
+    openSessionView() {},
+    overview: { openOverview() {}, closeOverview() {} },
+    openSessions() {},
+    browser: { showTab: async (tab, opts) => { shownTabs.push({ tab, run: opts.run, hostID: opts.hostID, ws: opts.ws }); return true; } },
+    openForkDialog() {},
+    toast: (...args) => p.warnings.push(args),
+    EMPTY_ATTENTION: '没有等你处理的 Agent',
+    cardOf: (t) => (app.agentsByWs.get(t.ws) || []).find((a) => a.run === t.run && a.terminal === t.terminal) || null,
+    openAgentCard: async (c, stale, intent) => {
+      if (stale() || !intent()) return false;
+      openAgentCards.push({ hostID: activeHostID(), ws: c.ws, run: c.run, terminal: c.terminal });
+      return true;
+    },
+  };
+  const jump = vm.runInNewContext('let userMoved = false, answerWatch = null;\n'
+    + cut(main, 'async function openWorkspace(', '\n// U133 P2:')
+    + '\n' + cut(main, 'const attentionIO = {', '\ninstallKeys({')
+    + '\n' + jumpCode
+    + '\n({' + jumpEntry + '\n}).jump;', jumpSandbox);
+
+  // 1. Cross-host normal jump from B to A under a single intent.
+  p.userMove(B, 'other-ws');
+  const remoteCard = card({ hostID: A, ws: target.ws, run: target.run, terminal: target.terminal });
+  globalThis.fetch = async (url) => json(String(url).includes('?ws=') ? [remoteCard] : remoteCard);
+  assert.equal(await jump({ hostID: A, ws: target.ws, run: target.run, terminal: target.terminal }), true);
+  assert.equal(activeHostID(), A);
+  assert.equal(app.wsId, target.ws);
+  assert.deepEqual(openAgentCards, [{ hostID: A, ws: target.ws, run: target.run, terminal: target.terminal }]);
+
+  // 2. Cross-host background: jump routes through focusAttention -> attachBackground.
+  p.userMove(B, 'other-ws');
+  assert.equal(await jump({ hostID: A, ws: target.ws, run: 'background:["Claude Code","bg-7"]', terminal: 'bg-t' }), true);
+  assert.equal(activeHostID(), A);
+  assert.deepEqual(attachedBg, [{ ws: target.ws, profile: 'Claude Code', id: 'bg-7', hostID: A }]);
+
+  // 3. Cross-host debate: jump routes through focusAttention without calling io.agent.
+  p.userMove(B, 'other-ws');
+  p.effects.length = 0;
+  globalThis.fetch = () => assert.fail('debate jump must not query /api/agents');
+  assert.equal(await jump({ hostID: A, ws: target.ws, run: 'debate:deb-9', terminal: target.terminal }), true);
+  assert.equal(activeHostID(), A);
+  assert.deepEqual(p.effects.filter((e) => e.kind === 'focus').map((e) => [e.hostID, e.ws, e.terminal]), [[A, target.ws, target.terminal]]);
+
+  // 4. Cross-host target.tab jump routes through focusAttention -> browser.showTab.
+  p.userMove(B, 'other-ws');
+  globalThis.fetch = async (url) => json(String(url).includes('?ws=') ? [remoteCard] : remoteCard);
+  assert.equal(await jump({ hostID: A, ws: target.ws, run: target.run, terminal: target.terminal, tab: 'tab-42' }), true);
+  assert.equal(activeHostID(), A);
+  assert.deepEqual(shownTabs, [{ tab: 'tab-42', run: target.run, hostID: A, ws: target.ws }]);
+
+  // 5. Pending jump before ready is cancelled if user navigates first.
+  const delayedReady = deferred();
+  jumpSandbox.ready = delayedReady.promise;
+  const pendingJump = jump({ hostID: B, ws: 'other-ws', run: 'debate:deb-10', terminal: 't-x' });
+  await p.userSwitchWorkspace('other-ws');
+  delayedReady.resolve();
+  assert.equal(await pendingJump, false);
+});

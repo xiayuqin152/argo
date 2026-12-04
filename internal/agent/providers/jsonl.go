@@ -169,13 +169,24 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 		if f.ctx != nil && f.ctx.Err() != nil {
 			return f.ctx.Err()
 		}
+		if readErr == io.EOF {
+			f.eof = true
+			return f.err()
+		}
+		if readErr != nil && readErr != bufio.ErrBufferFull {
+			return readErr
+		}
 		size := int64(len(line))
 		skip := keep != nil && !keep(line)
 		oversized := false
 		if readErr == bufio.ErrBufferFull {
 			long.Reset()
 			if !skip {
-				long.Write(line)
+				if len(line) > limit {
+					oversized = true
+				} else {
+					long.Write(line)
+				}
 			}
 			for readErr == bufio.ErrBufferFull {
 				if f.ctx != nil {
@@ -198,14 +209,19 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 				}
 				long.Write(line)
 			}
+			if readErr == io.EOF {
+				f.eof = true
+				return f.err()
+			}
+			if readErr != nil {
+				return readErr
+			}
 			line = long.Bytes()
-		}
-		if readErr == io.EOF {
-			f.eof = true
-			return f.err()
-		}
-		if readErr != nil {
-			return readErr
+			// Re-run keep on the complete assembled line so prefix-safe
+			// prefilters can drop long irrelevant records before visit/Unmarshal.
+			if !skip && !oversized && keep != nil && !keep(line) {
+				skip = true
+			}
 		}
 		f.offset += size
 		switch {
@@ -321,4 +337,133 @@ func skipSpace(b []byte, i int) int {
 		i++
 	}
 	return i
+}
+
+// claudeLeadingMeta extracts leading top-level "type", "subtype", and (when a
+// nested "message" object precedes "type") message's leading "role" from a
+// Claude JSONL prefix without allocating. Empty slices indicate a field was not
+// reached before a nested container, array, or prefix truncation.
+func claudeLeadingMeta(b []byte) (topType, subtype, msgRole []byte) {
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return nil, nil, nil
+	}
+	i++
+	for {
+		i = skipSpace(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipSpace(b, i+1)
+		}
+		if i < len(b) && b[i] == '}' {
+			return topType, subtype, msgRole
+		}
+		key, next, ok := plainString(b, i)
+		if !ok {
+			return topType, subtype, msgRole
+		}
+		i = skipSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return topType, subtype, msgRole
+		}
+		i = skipSpace(b, i+1)
+		if i >= len(b) {
+			return topType, subtype, msgRole
+		}
+		switch b[i] {
+		case '"':
+			switch string(key) {
+			case "type":
+				val, next, ok := plainString(b, i)
+				if !ok {
+					return topType, subtype, msgRole
+				}
+				topType = val
+				i = next
+			case "subtype":
+				val, next, ok := plainString(b, i)
+				if !ok {
+					return topType, subtype, msgRole
+				}
+				subtype = val
+				i = next
+			default:
+				next, ok := skipJSONString(b, i)
+				if !ok {
+					return topType, subtype, msgRole
+				}
+				i = next
+			}
+		case '{':
+			if string(key) == "message" && len(msgRole) == 0 {
+				msgRole = leadingStringField(b[i:], "role")
+			}
+			return topType, subtype, msgRole
+		case '[':
+			return topType, subtype, msgRole
+		default: // number, true, false or null
+			j := i
+			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
+				j++
+			}
+			if j == i || j >= len(b) {
+				return topType, subtype, msgRole
+			}
+			i = j
+		}
+	}
+}
+
+func leadingStringField(b []byte, want string) []byte {
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return nil
+	}
+	i++
+	for {
+		i = skipSpace(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipSpace(b, i+1)
+		}
+		if i < len(b) && b[i] == '}' {
+			return nil
+		}
+		key, next, ok := plainString(b, i)
+		if !ok {
+			return nil
+		}
+		i = skipSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return nil
+		}
+		i = skipSpace(b, i+1)
+		if i >= len(b) {
+			return nil
+		}
+		switch b[i] {
+		case '"':
+			if string(key) == want {
+				val, _, ok := plainString(b, i)
+				if !ok {
+					return nil
+				}
+				return val
+			}
+			next, ok := skipJSONString(b, i)
+			if !ok {
+				return nil
+			}
+			i = next
+		case '{', '[':
+			return nil
+		default:
+			j := i
+			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
+				j++
+			}
+			if j == i || j >= len(b) {
+				return nil
+			}
+			i = j
+		}
+	}
 }

@@ -188,7 +188,16 @@ func (row sessionQueueItem) attemptResult(v queueView, requestText string) Deliv
 	if it.Text == "" && requestText != "" {
 		it.Text = requestText
 	}
-	return DeliverResult{Item: &it, Delivered: row.Delivered, Steered: row.Steered, Pasted: it.Pasted != nil, Note: row.Note, Queue: v}
+	note := row.Note
+	if note == "" && !row.Delivered {
+		switch {
+		case it.Pasted != nil:
+			note = errPasted.msg
+		case it.DeliveryUnknown != "":
+			note = unknownDeliveryHold(it)
+		}
+	}
+	return DeliverResult{Item: &it, Delivered: row.Delivered, Steered: row.Steered, Pasted: it.Pasted != nil, Note: note, Queue: v}
 }
 
 func queueHiddenExpired(row sessionQueueItem, now time.Time) bool {

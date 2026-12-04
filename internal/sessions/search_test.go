@@ -725,3 +725,85 @@ func TestSearchSnippetParity(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchCandidatesSkipsIndexScan(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	id := "5f0c6a7e-7777-4000-8000-000000000001"
+	p := writeClaudeSession(t, home, id, claudeJSONL(t,
+		claudeRecord("user", "direct CANDIDATE_NEEDLE here", "2026-11-01T10:00:00Z"),
+	))
+	writeClaudeSession(t, home, "5f0c6a7e-7777-4000-8000-000000000002", claudeJSONL(t,
+		claudeRecord("user", "other CANDIDATE_NEEDLE on disk", "2026-11-01T10:00:01Z"),
+	))
+	res, err := ix.Search(context.Background(), SearchOptions{
+		Query: "CANDIDATE_NEEDLE",
+		RG:    searchRG(t),
+		Candidates: []Session{{
+			Engine:     "claude",
+			ID:         id,
+			Home:       filepath.Join(home, ".claude"),
+			Transcript: p,
+			CWD:        "/work/proj",
+			Updated:    time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC),
+			Kind:       KindInteractive,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("direct candidate search failed: %v", err)
+	}
+	if len(res.Sessions) != 1 || res.Sessions[0].ID != id {
+		t.Fatalf("candidates result = %+v", res.Sessions)
+	}
+	if gen := ix.SnapshotGeneration(); gen != 0 {
+		t.Fatalf("direct candidate search unexpectedly triggered index scan: generation=%d", gen)
+	}
+}
+
+func TestSearchCachedHandlesVanishedFilesOnZeroAndNonZeroMatches(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	keepID := "5f0c6a7e-7777-4000-8000-000000000011"
+	goneID := "5f0c6a7e-7777-4000-8000-000000000012"
+	writeClaudeSession(t, home, keepID, claudeJSONL(t,
+		claudeRecord("user", "kept STILL_HERE message", "2026-11-01T10:00:00Z"),
+	))
+	gonePath := writeClaudeSession(t, home, goneID, claudeJSONL(t,
+		claudeRecord("user", "vanished GONE_ONLY message", "2026-11-01T10:00:01Z"),
+	))
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Remove one transcript after the index was cached.
+	if err := os.Remove(gonePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-zero matches with a vanished file in the batch succeeds.
+	res, err := ix.Search(context.Background(), SearchOptions{Query: "STILL_HERE", Cached: true, RG: searchRG(t)})
+	if err != nil {
+		t.Fatalf("cached search with match + vanished file failed: %v", err)
+	}
+	if len(res.Sessions) != 1 || res.Sessions[0].ID != keepID {
+		t.Fatalf("unexpected match result: %+v", res.Sessions)
+	}
+
+	// Zero matches with a vanished file in the batch must ALSO succeed (no exit-2 error).
+	res, err = ix.Search(context.Background(), SearchOptions{Query: "NO_MATCH_ANYWHERE_XYZ", Cached: true, RG: searchRG(t)})
+	if err != nil {
+		t.Fatalf("cached zero-match search with vanished file failed: %v", err)
+	}
+	if len(res.Sessions) != 0 {
+		t.Fatalf("expected 0 sessions, got %+v", res.Sessions)
+	}
+
+	// All files vanished in the batch must also succeed cleanly.
+	if err := os.Remove(filepath.Join(home, ".claude", "projects", "-work-proj", keepID+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	res, err = ix.Search(context.Background(), SearchOptions{Query: "STILL_HERE", Cached: true, RG: searchRG(t)})
+	if err != nil {
+		t.Fatalf("cached search when all files vanished failed: %v", err)
+	}
+	if len(res.Sessions) != 0 {
+		t.Fatalf("expected 0 sessions when all files vanished, got %+v", res.Sessions)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -583,3 +584,103 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 	}
 }
 
+func TestTerminalChatCachesUnmanagedResolutionAndRefreshesOnFallback(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	sid := "82111111-2222-4333-8444-888888888888"
+	cli := filepath.Join(e.home, "bin", "claude")
+	writeExec(t, cli, "#!/bin/sh\nwhile :; do sleep 1; done\n")
+	transcriptPath := providers.ClaudeTranscriptPath(filepath.Join(e.home, ".claude"), root, sid)
+	write(t, transcriptPath, `{"type":"user","sessionId":"`+sid+`","cwd":"`+root+`","message":{"content":"hello cached"}}`+"\n")
+
+	var term terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root}, &term)
+	e.api(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{"data": cli + " --session-id " + sid + "\n"}, nil)
+	waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.Session != nil })
+
+	// Reset observations so we measure from a cold cache deterministically.
+	e.s.terminalObservations.remove(term.ID)
+
+	origFG, origBind, origLive := chatForegroundProcesses, chatBindManualSession, chatLiveUnmanagedIdentity
+	t.Cleanup(func() {
+		chatForegroundProcesses, chatBindManualSession, chatLiveUnmanagedIdentity = origFG, origBind, origLive
+	})
+	var fgCalls, bindCalls, liveCalls atomic.Int32
+	chatForegroundProcesses = func(pid int) []providers.ForegroundProcess {
+		fgCalls.Add(1)
+		return origFG(pid)
+	}
+	chatBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+		bindCalls.Add(1)
+		return origBind(engine, procs, managed...)
+	}
+	chatLiveUnmanagedIdentity = func(s *Server, info ptyd.Info) (string, string, string, terminalAgentIdentity, string) {
+		liveCalls.Add(1)
+		return origLive(s, info)
+	}
+
+	// 5 steady chat polls (ordinary + bounded) must resolve foreground & manual
+	// session once and reuse terminalObservations thereafter with 0 live fallbacks.
+	var page struct {
+		Identity terminalAgentIdentity
+		Items    []providers.ChatItem
+	}
+	for i := range 5 {
+		url := "/api/terminals/" + term.ID + "/chat?session=" + sid
+		if i%2 == 1 {
+			url += "&bounded=1"
+		}
+		page.Identity = terminalAgentIdentity{}
+		page.Items = nil
+		e.api(http.MethodGet, url, nil, &page)
+		if !page.Identity.Valid() || page.Identity.Session != sid || len(page.Items) == 0 {
+			t.Fatalf("poll %d: %+v", i, page)
+		}
+	}
+	if fgCalls.Load() != 1 || bindCalls.Load() != 1 || liveCalls.Load() != 0 {
+		t.Fatalf("steady polls did not reuse cache: fg=%d bind=%d live=%d, want 1/1/0", fgCalls.Load(), bindCalls.Load(), liveCalls.Load())
+	}
+
+	// Session mismatch triggers live refresh once via unmanagedIdentity and returns 409.
+	w := e.do(http.MethodGet, "/api/terminals/"+term.ID+"/chat?session=wrong-session", nil, bearer)
+	if w.Code != http.StatusConflict || liveCalls.Load() != 1 {
+		t.Fatalf("session mismatch: code=%d live=%d body=%s", w.Code, liveCalls.Load(), w.Body)
+	}
+
+	// chatOrigin (?identity=1) remains uncached and calls unmanagedIdentity directly.
+	var identResp struct {
+		Identity terminalAgentIdentity `json:"identity"`
+	}
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1&session="+sid, nil, &identResp)
+	if !identResp.Identity.Valid() || liveCalls.Load() != 2 {
+		t.Fatalf("chatOrigin was cached: resp=%+v live=%d", identResp, liveCalls.Load())
+	}
+
+	// verifyChatTarget remains uncached and calls unmanagedIdentity directly.
+	if err := e.s.verifyChatTarget(term.ID, identResp.Identity); err != nil || liveCalls.Load() != 3 {
+		t.Fatalf("verifyChatTarget was cached: err=%v live=%d", err, liveCalls.Load())
+	}
+
+	// Missing transcript on disk triggers live refresh once via unmanagedIdentity.
+	if err := os.Remove(transcriptPath); err != nil {
+		t.Fatal(err)
+	}
+	var waitingResp map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat", nil, &waitingResp)
+	if waitingResp["waiting"] == nil || liveCalls.Load() != 4 {
+		t.Fatalf("missing transcript did not refresh live: resp=%+v live=%d", waitingResp, liveCalls.Load())
+	}
+
+	// Unbound plain shell terminal refreshes live via unmanagedIdentity.
+	var shell terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root, "command": []string{"/bin/sh", "-c", "sleep 60"}}, &shell)
+	waitingResp = map[string]any{}
+	e.api(http.MethodGet, "/api/terminals/"+shell.ID+"/chat", nil, &waitingResp)
+	if waitingResp["waiting"] == nil || liveCalls.Load() != 5 {
+		t.Fatalf("unbound terminal did not refresh live: resp=%+v live=%d", waitingResp, liveCalls.Load())
+	}
+}

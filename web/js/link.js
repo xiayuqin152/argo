@@ -136,6 +136,7 @@ export function initLink() {
   if (!n || typeof n !== 'object') return;
   for (const [hostID, l] of Object.entries(n.links && typeof n.links === 'object' ? n.links : {})) {
     if (!l || typeof l !== 'object') continue;
+    if (l.shellStatus !== undefined) apply({ type: 'shellStatus', hostID, ...(l.shellStatus && typeof l.shellStatus === 'object' ? l.shellStatus : { text: l.shellStatus }) });
     if (l.connection) apply({ type: 'connection', hostID, state: l.connection, attempt: l.attempt, max: l.max, exhausted: l.exhausted, message: l.message });
     if (l.rtt !== undefined) apply({ type: 'rtt', hostID, ms: l.rtt });
     if (l.mismatch !== undefined) apply({ type: 'loomdMismatch', hostID, short: l.mismatch,

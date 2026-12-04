@@ -55,12 +55,13 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		s.readBoundedTerminalChat(w, r)
 		return
 	}
-	origin, path, err := s.chatSource(r.PathValue("id"))
+	expected := query.Get("session")
+	origin, path, err := s.chatSource(r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if expected := query.Get("session"); expected != "" && expected != origin.Session {
+	if expected != "" && expected != origin.Session {
 		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
@@ -160,12 +161,13 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		fail(w, invalid("before、after、around 只能用一个"))
 		return
 	}
-	origin, path, err := s.chatSource(r.PathValue("id"))
+	expected := query.Get("session")
+	origin, path, err := s.chatSource(r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if expected := query.Get("session"); expected != "" && expected != origin.Session {
+	if expected != "" && expected != origin.Session {
 		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
@@ -192,6 +194,12 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, page)
 }
 
+var (
+	chatForegroundProcesses   = providers.ForegroundProcesses
+	chatBindManualSession     = providers.BindManualSessionWithManaged
+	chatLiveUnmanagedIdentity = (*Server).unmanagedIdentity
+)
+
 func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
@@ -204,11 +212,11 @@ func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
 		}
 		return managedOrigin(m), nil
 	}
-	_, _, _, origin, _ := s.unmanagedIdentity(info)
+	_, _, _, origin, _ := chatLiveUnmanagedIdentity(s, info)
 	return origin, nil
 }
 
-func (s *Server) chatSource(id string) (terminalAgentIdentity, string, error) {
+func (s *Server) chatSource(id, expectedSession string) (terminalAgentIdentity, string, error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
 		return terminalAgentIdentity{}, "", err
@@ -236,9 +244,52 @@ func (s *Server) chatSource(id string) (terminalAgentIdentity, string, error) {
 			}
 		}
 	} else {
-		_, _, _, origin, path = s.unmanagedIdentity(info)
+		origin, path = s.unmanagedChatSource(info, expectedSession)
 	}
 	return origin, path, nil
+}
+
+func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (terminalAgentIdentity, string) {
+	if !info.Alive || info.PID <= 0 {
+		return terminalAgentIdentity{}, ""
+	}
+	procs := s.terminalObservations.foreground(info, chatForegroundProcesses)
+	engine, _ := providers.UnmanagedProcessEngine(procs)
+	var origin terminalAgentIdentity
+	var path string
+	if engine != "" {
+		ownerPID := 0
+		ownerStart := ""
+		for _, p := range procs {
+			if e, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); e == engine {
+				ownerPID, ownerStart = p.PID, p.Start
+				break
+			}
+		}
+		if ms, ok := s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool) {
+			return chatBindManualSession(engine, procs, s.managedNativeSessions(info.CwdNow)...)
+		}); ok {
+			path = ms.Transcript
+			if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
+				origin = ms.Identity()
+			}
+		}
+	}
+	needLive := !origin.Valid() || path == "" || (expectedSession != "" && expectedSession != origin.Session)
+	if !needLive {
+		if _, err := os.Stat(path); err != nil {
+			needLive = true
+		}
+	}
+	if needLive {
+		refreshStart := time.Now()
+		_, _, _, liveOrigin, livePath := chatLiveUnmanagedIdentity(s, info)
+		if liveOrigin != origin || livePath != path {
+			s.terminalObservations.clearManualSession(info.ID, refreshStart)
+		}
+		return liveOrigin, livePath
+	}
+	return origin, path
 }
 
 // verifyChatTarget runs under the existing submit lock before each PTY write.
@@ -258,7 +309,7 @@ func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) err
 		if expected.Matches(managedOrigin(m)) {
 			return nil
 		}
-	} else if _, _, _, origin, _ := s.unmanagedIdentity(info); origin.Valid() && expected.Matches(origin) {
+	} else if _, _, _, origin, _ := chatLiveUnmanagedIdentity(s, info); origin.Valid() && expected.Matches(origin) {
 		return nil
 	}
 	return errWakeOrigin

@@ -262,11 +262,22 @@ func (h *hub) fromWindowReview(w *extWindow, msg extMsg) {
 			w.send(map[string]any{"type": "pickedAgent", "requestId": msg.RequestID, "error": "Argo 页面未连接，无法选择 Agent"})
 		}
 	case "agentText":
-		if msg.Text == "" || len(msg.Text) > maxAgentText || len(msg.Target) == 0 || !json.Valid(msg.Target) {
+		sendErr := func(reason string) {
+			w.send(map[string]any{"type": "agentTextResult", "requestId": msg.RequestID, "ok": false, "error": reason})
+		}
+		switch {
+		case msg.Text == "":
+			sendErr("投递内容不能为空")
+			return
+		case len(msg.Text) > maxAgentText:
+			sendErr("投递内容超过 512 KiB 上限，请拆分后分批发送")
+			return
+		case len(msg.Target) == 0 || !json.Valid(msg.Target):
+			sendErr("投递目标不合法")
 			return
 		}
 		if h.toPagesOf(w, pageEvent{Type: "agentText", RequestID: msg.RequestID, Target: msg.Target, Text: msg.Text}) == 0 {
-			w.send(map[string]any{"type": "agentTextResult", "requestId": msg.RequestID, "ok": false, "error": "Argo 页面未连接，无法投递"})
+			sendErr("Argo 页面未连接，无法投递")
 		}
 	}
 }

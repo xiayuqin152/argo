@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -105,5 +106,31 @@ func TestRateScannerCodexTotalOnly(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRateScannerClaudeOver256KiBAndLargeIrrelevantLines(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "claude-rate-large.jsonl")
+	bigText := strings.Repeat("x", 300<<10)
+	longAssistant := `{"parentUuid":"p1","isSidechain":false,"message":{"model":"claude-sonnet-4-5-20250929","id":"msg-big","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"content":"` + bigText + `"}}],"usage":{"input_tokens":500,"output_tokens":320,"cache_read_input_tokens":100,"cache_creation_input_tokens":50}},"type":"assistant","timestamp":"2026-11-02T10:00:01Z","cwd":"/work/a","uuid":"u-big"}` + "\n"
+	longSystem := `{"parentUuid":"p2","type":"system","hookInfos":[{"output":"` + bigText + `"}],"subtype":"stop_hook_summary","timestamp":"2026-11-02T10:00:05Z","cwd":"/work/a"}` + "\n"
+	// >8 MiB irrelevant progress record must be rejected before assembling long.
+	hugeProgress := `{"type":"progress","data":"` + strings.Repeat("P", maxRecord+(256<<10)) + `","timestamp":"2026-11-02T10:00:06Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(longAssistant+longSystem+hugeProgress), 0600); err != nil {
+		t.Fatal(err)
+	}
+	events, err := NewRateScanner("claude", path, 0).Read()
+	if err != nil {
+		t.Fatalf("RateScanner.Read err = %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want 2 (usage + turn_end)", events)
+	}
+	if events[0].Kind != RateUsage || events[0].Key != "msg-big" || events[0].Output != 320 || events[0].Input != 500 {
+		t.Fatalf("events[0] = %+v", events[0])
+	}
+	if events[1].Kind != RateTurnEnd {
+		t.Fatalf("events[1] = %+v, want RateTurnEnd", events[1])
 	}
 }

@@ -276,6 +276,10 @@ type Service struct {
 	now         func() time.Time
 	onHealth    func()
 
+	// gcMu orders destructive git object deletion (RemovePath loose-object
+	// unlinks and GCPrune git gc --prune=now) against lock-free CompareSnapshots
+	// diffs. Lock order: gcMu -> opMu -> stateMu (with locksMu as a leaf).
+	gcMu     sync.RWMutex
 	mu       sync.Mutex
 	settings Settings
 	locksMu  sync.Mutex

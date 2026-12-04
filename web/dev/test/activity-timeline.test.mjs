@@ -259,3 +259,85 @@ test('PERF-04: showSources reuses host-scoped cached sources and invalidates on 
   await p2;
   assert.match(f.modals[2].body.textContent, /fresh sessions/);
 });
+
+test('BUG-21: filter chips toggle aria-pressed/selection dynamically, clear button resets all chips, and custom datetime-local inputs toggle and query RFC3339', async () => {
+  const f = createHarness();
+  f.api.openTimeline();
+  f.requests[0].resolve({ items: makeEvents(2), sources: {} });
+  await flush();
+
+  const overlay = f.document.querySelector('#activity-timeline');
+  const chips = overlay.querySelectorAll('.at-chip');
+  const clearBtn = overlay.querySelector('.at-clear');
+  const presetSel = overlay.querySelectorAll('select.at-select')[0];
+  const customWrap = overlay.querySelector('.at-custom');
+  const [fromInput, toInput] = overlay.querySelectorAll('input.at-datetime');
+
+  assert.ok(chips.length >= 2);
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(chips[0].getAttribute('aria-pressed'), 'false');
+  assert.ok(customWrap, 'custom datetime-local wrapper is persistently mounted');
+  assert.equal(customWrap.hidden, true, 'hidden while preset !== custom');
+  assert.ok(fromInput && toInput);
+
+  // Select chip 0 -> aria-pressed="true", clearBtn visible, reloads with type=message.
+  chips[0].click();
+  assert.equal(chips[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(clearBtn.hidden, false);
+  f.tick(120);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].query.type, 'message');
+  f.requests[1].resolve({ items: [], sources: {} });
+  await flush();
+
+  // Click chip 0 again -> deselects dynamically, aria-pressed="false", clearBtn hidden, query omits type.
+  chips[0].click();
+  assert.equal(chips[0].getAttribute('aria-pressed'), 'false');
+  assert.equal(clearBtn.hidden, true);
+  f.tick(120);
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests[2].query.type, undefined);
+  f.requests[2].resolve({ items: [], sources: {} });
+  await flush();
+
+  // Select two chips then click 清除类型 -> clears both chips and hides clearBtn.
+  chips[0].click();
+  chips[1].click();
+  assert.equal(chips[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(chips[1].getAttribute('aria-pressed'), 'true');
+  assert.equal(clearBtn.hidden, false);
+  clearBtn.click();
+  assert.equal(chips[0].getAttribute('aria-pressed'), 'false');
+  assert.equal(chips[1].getAttribute('aria-pressed'), 'false');
+  assert.equal(clearBtn.hidden, true);
+  f.tick(120);
+  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests[3].query.type, undefined);
+  f.requests[3].resolve({ items: [], sources: {} });
+  await flush();
+
+  // Switch preset to custom -> custom inputs become visible; empty customFrom skips API request.
+  presetSel.value = 'custom';
+  f.dispatch(presetSel, 'change');
+  assert.equal(customWrap.hidden, false);
+  f.tick(120);
+  assert.equal(f.requests.length, 4, 'empty customFrom does not issue an invalid query');
+
+  // Set datetime-local values -> reloads with RFC3339 ISO timestamps.
+  fromInput.value = '2026-11-10T09:30';
+  f.dispatch(fromInput, 'change');
+  toInput.value = '2026-11-10T11:45';
+  f.dispatch(toInput, 'change');
+  f.tick(120);
+  assert.equal(f.requests.length, 5);
+  assert.equal(f.requests[4].query.from, new Date('2026-11-10T09:30').toISOString());
+  assert.equal(f.requests[4].query.to, new Date('2026-11-10T11:45').toISOString());
+  f.requests[4].resolve({ items: [], sources: {} });
+  await flush();
+
+  // Switch back to 2h -> hides persistent custom wrapper without removing inputs.
+  presetSel.value = '2h';
+  f.dispatch(presetSel, 'change');
+  assert.equal(customWrap.hidden, true);
+  assert.equal(overlay.querySelectorAll('input.at-datetime').length, 2);
+});

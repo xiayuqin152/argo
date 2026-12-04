@@ -52,7 +52,11 @@ final class AttentionNavigation {
         guard let page else { return }
         page.window?.deminiaturize(nil)
         page.window?.makeKeyAndOrderFront(nil)
-        let value: Any = target.map { ["ws": $0.ws, "run": $0.run, "terminal": $0.terminal] } ?? NSNull()
+        let value: Any = target.map {
+            var fields: [String: Any] = ["hostID": $0.host.uuidString.lowercased(), "ws": $0.ws, "run": $0.run, "terminal": $0.terminal]
+            if let tab = $0.tab { fields["tab"] = tab }
+            return fields
+        } ?? NSNull()
         page.callAsyncJavaScript("if (!window.loom?.jump) throw new Error('页面未提供「下一个等你处理的 Agent」，请更新 Argo'); return await window.loom.jump(target);",
                                  arguments: ["target": value], in: nil, in: .page) { result in
             if case .failure(let error) = result {

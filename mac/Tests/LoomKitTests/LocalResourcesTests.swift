@@ -1,6 +1,9 @@
 import Dispatch
 import Foundation
 import XCTest
+#if canImport(Darwin)
+import Darwin
+#endif
 @testable import LoomKit
 
 final class LocalResourcesTests: XCTestCase {
@@ -320,4 +323,42 @@ final class LocalResourcesTests: XCTestCase {
                              "getrusage must count active threads; terminated-thread-only time would stay flat")
     }
     #endif
+
+    #if os(macOS)
+    func testDarwinReadDoesNotLeakHostPortSendRights() throws {
+        let probePort = mach_host_self()
+        XCTAssertNotEqual(probePort, mach_port_t(MACH_PORT_NULL))
+        defer { _ = mach_port_deallocate(mach_task_self_, probePort) }
+
+        var before: mach_port_urefs_t = 0
+        XCTAssertEqual(
+            mach_port_get_refs(mach_task_self_, probePort, mach_port_right_t(MACH_PORT_RIGHT_SEND), &before),
+            KERN_SUCCESS
+        )
+
+        for _ in 0..<25 {
+            XCTAssertNotNil(DarwinLocalResourceReader.read())
+        }
+
+        var after: mach_port_urefs_t = 0
+        XCTAssertEqual(
+            mach_port_get_refs(mach_task_self_, probePort, mach_port_right_t(MACH_PORT_RIGHT_SEND), &after),
+            KERN_SUCCESS
+        )
+        XCTAssertEqual(after, before, "repeated DarwinLocalResourceReader.read() calls must not leak mach_host_self() send rights")
+    }
+    #endif
+
+    func testDarwinReaderAcquiresAndDeallocatesSingleHostPortPerSample() throws {
+        let source = try LoomSource.read("LocalResources.swift", target: "LoomKit")
+        let reader = try LoomSource.slice(source, from: "public enum DarwinLocalResourceReader", to: "private static func readProcess()")
+        XCTAssertEqual(reader.components(separatedBy: "mach_host_self()").count - 1, 1,
+                       "acquire mach_host_self() once per sample:\n\(reader)")
+        XCTAssertTrue(reader.contains("mach_port_deallocate(mach_task_self_, hostPort)"), reader)
+        XCTAssertTrue(reader.contains("readHostCPU(hostPort: hostPort)"), reader)
+        XCTAssertTrue(reader.contains("readMemory(hostPort: hostPort)"), reader)
+        XCTAssertTrue(reader.contains("host_statistics(hostPort,"), reader)
+        XCTAssertTrue(reader.contains("host_statistics64(hostPort,"), reader)
+        XCTAssertTrue(reader.contains("host_page_size(hostPort,"), reader)
+    }
 }

@@ -311,8 +311,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             AttentionCenter.shared.focusFailed("这台远程已移除，请重新配对；回复已保留")
             return
         }
-        focusHost(target.host)
+        _ = openMain()
         main?.attention.focus(target)
+        NSApp.activate(ignoringOtherApps: true)
     }
     func leaveNow() { requestInFrontWindow(.command("leaveNow")) }
     func relayAway(_ script: String, from sender: LoomWindowController) {}
@@ -323,9 +324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 AttentionCenter.shared.focusFailed("这台远程已移除，请重新配对")
                 return
             }
-            // A page's next-attention request changes hosts without activating
-            // the app; the status menu and hotkey explicitly ask to activate.
-            window.focusHost(id)
+            // Only focus the requesting host when the queue is empty; when a
+            // target exists, window.loom.jump(target) carries hostID and
+            // switches hosts atomically under one navigation intent.
+            if target == nil { window.focusHost(id) }
         }
         window.attention.jump(target)
         if activate { NSApp.activate(ignoringOtherApps: true) }

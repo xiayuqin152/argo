@@ -159,6 +159,17 @@ func (s *Server) terminalSeen(w http.ResponseWriter, r *http.Request) {
 		if u.State == string(state.Waiting) {
 			u.Attention = state.Attention(state.Waiting, u.Unread, u.StateAt, time.Now())
 		}
+		if s.agents != nil {
+			ws := view.WS
+			if ws == "" {
+				ws = info.WS
+			}
+			if ws == "" {
+				s.agents.publish(agentEvent{External: true})
+			} else {
+				s.agents.publish(agentEvent{WS: ws, Terminal: info.ID, TerminalState: true})
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, view)
 }

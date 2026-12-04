@@ -541,3 +541,73 @@ func TestSessionSearchMarkAutoMatchesSymlinkBindingAndEmptyHome(t *testing.T) {
 		t.Fatalf("r-empty should not have been read: %d", readsByRun["r-empty"])
 	}
 }
+
+func TestSessionSearchRunningSkipsDiskScanAndResolvesEmptySource(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	rg := rgtest.Require(t)
+	e := newEnv(t)
+	fakeAgent(t, e)
+	e.s.RG = func() string { return rg }
+	root := sessionRoot(t, e, "direct-live")
+	ws := e.workspace(root)
+	liveID := "5f0c6a7e-9999-4000-8000-000000000001"
+	histID := "5f0c6a7e-9999-4000-8000-000000000002"
+	rec := func(typ, uuid, at, content string) string {
+		return `{"type":"` + typ + `","sessionId":"` + liveID + `","cwd":"` + root + `","timestamp":"2026-11-06T09:00:` + at + `Z","uuid":"` + uuid + `","message":{"role":"` + typ + `","content":` + content + `}}` + "\n"
+	}
+	write(t, filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), liveID+".jsonl"),
+		rec("user", "u1", "00.100", `"第一问"`)+
+			rec("assistant", "a1", "01.200", `[{"type":"text","text":"直接搜索 DIRECTNEEDLE 命中"}]`))
+	writeClaudeSession(t, e.home, root, histID, "历史 DIRECTNEEDLE 不应触发全盘扫描", "历史会话")
+	if w := e.do(http.MethodPost, "/api/sessions/"+liveID+"/resume", map[string]any{"ws": ws}, bearer); w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body)
+	}
+	// Reset to a completely cold sessions.Index and drop the cached agentRun
+	// entry so liveSessions sees r.source == "" and Snapshot() is empty.
+	e.s.sessions = sessions.New(sessions.Options{CacheDir: filepath.Join(t.TempDir(), "cache")})
+	e.s.agents.mu.Lock()
+	clear(e.s.agents.runs)
+	e.s.agents.mu.Unlock()
+
+	var res sessions.SearchResult
+	e.api(http.MethodGet, "/api/sessions/search?q=DIRECTNEEDLE&running=1&ws="+ws, nil, &res)
+	if len(res.Sessions) != 1 || res.Sessions[0].ID != liveID || res.Sessions[0].Run == "" || res.Sessions[0].Terminal == "" {
+		t.Fatalf("running=1 direct candidate search = %+v", res.Sessions)
+	}
+	if len(res.Sessions[0].Matches) != 1 || res.Sessions[0].Matches[0].Prompt != "u1" {
+		t.Fatalf("running=1 matches/prompts = %+v", res.Sessions[0].Matches)
+	}
+	if gen := e.s.sessions.SnapshotGeneration(); gen != 0 {
+		t.Fatalf("running=1 triggered full index scan: generation=%d", gen)
+	}
+}
+
+func TestSessionSearchWarmUsesCachedSnapshot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	rg := rgtest.Require(t)
+	e := newEnv(t)
+	e.s.RG = func() string { return rg }
+	root := sessionRoot(t, e, "warm-search")
+	ws := e.workspace(root)
+	id := "5f0c6a7e-9999-4000-8000-000000000003"
+	writeClaudeSession(t, e.home, root, id, "缓存索引 WARMNEEDLE 测试", "缓存搜索")
+	if err := e.s.sessions.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	gen := e.s.sessions.SnapshotGeneration()
+	if gen == 0 {
+		t.Fatal("expected warm index generation > 0")
+	}
+	var res sessions.SearchResult
+	e.api(http.MethodGet, "/api/sessions/search?q=WARMNEEDLE&ws="+ws, nil, &res)
+	if len(res.Sessions) != 1 || res.Sessions[0].ID != id {
+		t.Fatalf("warm search result = %+v", res.Sessions)
+	}
+	if after := e.s.sessions.SnapshotGeneration(); after != gen {
+		t.Fatalf("warm /api/sessions/search synchronously rescanned index: gen %d -> %d", gen, after)
+	}
+}

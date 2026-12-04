@@ -518,7 +518,7 @@ func (h *Hub) downloadEventLocked(hs *host, ws, tab string, t *Tab, m hostMessag
 	d := h.dl.byKey[key]
 	dirty := false
 	if d == nil {
-		if !hs.grant.covers(ws) || !h.now().Before(hs.grant.expiresAt) ||
+		if t == nil || !hs.grant.covers(ws) || !h.now().Before(hs.grant.expiresAt) ||
 			m.State != "inProgress" && m.State != "failed" && m.State != "canceled" {
 			return false
 		}
@@ -599,7 +599,17 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		t := h.findLocked(tab)
-		if t == nil || t.WS != ws {
+		var run string
+		if t != nil {
+			if t.WS != ws {
+				h.mu.Unlock()
+				writeFault(w, fault(404, "tab_not_found", "找不到本 workspace 的标签 "+tab))
+				return
+			}
+			run = h.tabRunLocked(t)
+		} else if existing := h.dl.byKey[epoch+"/"+id]; existing != nil && existing.ws == ws && existing.Tab == tab && existing.State == "downloading" {
+			run = existing.Run
+		} else {
 			h.mu.Unlock()
 			writeFault(w, fault(404, "tab_not_found", "找不到本 workspace 的标签 "+tab))
 			return
@@ -610,7 +620,7 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			used, sizeErr = treeSize(dir)
 			continue
 		}
-		d = h.noteDownloadLocked(ws, tab, epoch+"/"+id, h.tabRunLocked(t), name)
+		d = h.noteDownloadLocked(ws, tab, epoch+"/"+id, run, name)
 		if d.State != "downloading" {
 			h.mu.Unlock()
 			writeFault(w, fault(409, "cancelled", "这个下载已经结束："+d.Error))

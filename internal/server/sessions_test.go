@@ -1329,3 +1329,106 @@ func TestSessionReadOnlyCachesFreshnessIsolationAndRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestUnmanagedFingerprintTracksUnreadWaitingIDsAndAskQuestionID(t *testing.T) {
+	t.Parallel()
+	base := &terminalUnmanaged{
+		Engine:     "claude",
+		State:      "waiting",
+		Unread:     true,
+		WaitingIDs: []string{"q1"},
+		Ask:        &unmanagedAsk{QuestionID: "q1", Kind: "question", Text: "Continue?"},
+	}
+	fp0 := fingerprintUnmanaged("ws1", base)
+
+	t.Run("unread flip", func(t *testing.T) {
+		u := *base
+		u.Unread = false
+		if fingerprintUnmanaged("ws1", &u) == fp0 {
+			t.Fatal("fingerprintUnmanaged ignored Unread change")
+		}
+	})
+	t.Run("waitingIDs change", func(t *testing.T) {
+		u := *base
+		u.WaitingIDs = []string{"q1", "q2"}
+		if fingerprintUnmanaged("ws1", &u) == fp0 {
+			t.Fatal("fingerprintUnmanaged ignored WaitingIDs change")
+		}
+	})
+	t.Run("askQuestionID change", func(t *testing.T) {
+		u := *base
+		u.Ask = &unmanagedAsk{QuestionID: "q2", Kind: "question", Text: "Continue?"}
+		if fingerprintUnmanaged("ws1", &u) == fp0 {
+			t.Fatal("fingerprintUnmanaged ignored Ask.QuestionID change")
+		}
+	})
+}
+
+func TestTerminalSeenPublishesAgentEvents(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	repo, _ := e.repos()
+	ws := e.workspace(repo)
+	bin := filepath.Join(e.home, "bin", "claude")
+	writeExec(t, bin, fakeStatusCLI)
+
+	// 1. Workspace terminal: terminalSeen publishes {WS, Terminal, TerminalState: true}.
+	var term terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": repo}, &term)
+	e.api(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{"data": bin + " blocked\n"}, nil)
+	waitScreen(t, e, term.ID, "PSREADY")
+	u := waitUnmanaged(t, e, term.ID, stateIs("waiting", "等你回答"))
+
+	sub, cancel := e.s.agents.subscribe()
+	defer cancel()
+	drainEvents := func() {
+		for {
+			select {
+			case <-sub.C:
+			default:
+				return
+			}
+		}
+	}
+	drainEvents()
+
+	e.api(http.MethodPost, "/api/terminals/"+term.ID+"/seen", map[string]any{"waitingIDs": u.WaitingIDs}, &term)
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.WS == ws && ev.Terminal == term.ID && ev.TerminalState {
+				goto externalCase
+			}
+		case <-deadline:
+			t.Fatalf("workspace terminalSeen did not publish TerminalState event for ws=%s terminal=%s", ws, term.ID)
+		}
+	}
+
+externalCase:
+	// 2. Unscoped terminal (WS == ""): terminalSeen publishes {External: true}.
+	extDir := t.TempDir()
+	extInfo, err := e.s.PTY.Create(ptyd.CreateSpec{CWD: extDir, Command: []string{"/bin/sh", "-c", bin + " blocked"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScreen(t, e, extInfo.ID, "PSREADY")
+	extU := waitUnmanaged(t, e, extInfo.ID, stateIs("waiting", "等你回答"))
+	drainEvents()
+
+	var extView terminalView
+	e.api(http.MethodPost, "/api/terminals/"+extInfo.ID+"/seen", map[string]any{"waitingIDs": extU.WaitingIDs}, &extView)
+	deadline = time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.External {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("external terminalSeen (ws=%q) did not publish External event", extInfo.WS)
+		}
+	}
+}

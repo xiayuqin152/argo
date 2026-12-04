@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompareSnapshotsRefsAndStaging(t *testing.T) {
@@ -242,5 +244,123 @@ func TestCompareSnapshotsDistinctWorktreesAndUnknownIndex(t *testing.T) {
 	cmp, err = f.svc.CompareSnapshots(context.Background(), ws.ID, a.Checkpoint.ID, b.Checkpoint.ID)
 	if err != nil || cmp.Repos[0].Staged != nil || !strings.Contains(cmp.Repos[0].StagedReason, "没有记录暂存区") {
 		t.Fatalf("unknown index must be explicit: %+v %v", cmp, err)
+	}
+}
+
+func TestCompareSnapshotsReleasesOpMuAndAbortsGitOnBudgetCut(t *testing.T) {
+	f := newFixture(t, Options{})
+	a := f.create(TriggerManual)
+	writeFile(t, filepath.Join(f.repos[0], "a.txt"), "changed\n")
+	b := f.create(TriggerManual)
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	binDir := t.TempDir()
+	entered := filepath.Join(binDir, "entered")
+	release := filepath.Join(binDir, "release")
+	wrapper := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"diff\" ]; then\n" +
+		"    : > \"" + entered + "\"\n" +
+		"    while [ ! -f \"" + release + "\" ]; do sleep 0.01; done\n" +
+		"    break\n" +
+		"  fi\n" +
+		"done\n" +
+		"exec \"" + realGit + "\" \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.svc.CompareSnapshots(context.Background(), f.ws.ID, a.ID, b.ID)
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("git diff did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Acquire opMu while git diff is running: must succeed without blocking.
+	lockCh := make(chan struct{})
+	go func() {
+		unlock := f.svc.lock(f.ws.ID)
+		unlock()
+		close(lockCh)
+	}()
+	select {
+	case <-lockCh:
+	case <-time.After(2 * time.Second):
+		_ = os.WriteFile(release, []byte("go"), 0600)
+		t.Fatal("CompareSnapshots held opMu across git diff")
+	}
+	if err := os.WriteFile(release, []byte("go"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("CompareSnapshots after releasing diff: %v", err)
+	}
+
+	// compareWriter triggers onCut immediately on overflow, and snapshotDiff
+	// aborts a streaming git diff child instead of waiting for it to finish.
+	cutCalls := 0
+	bgt := compareBudget{lines: 2, bytes: 100}
+	cw := compareWriter{budget: &bgt, onCut: func() { cutCalls++ }}
+	_, _ = cw.Write([]byte("line1\nline2\nline3\n"))
+	if !cw.cut || cutCalls != 1 {
+		t.Fatalf("compareWriter onCut: cut=%v calls=%d, want true/1", cw.cut, cutCalls)
+	}
+
+	streamDir := t.TempDir()
+	quietLog := filepath.Join(streamDir, "quiet.log")
+	streamWrapper := filepath.Join(streamDir, "git")
+	streamScript := "#!/bin/sh\n" +
+		"is_diff=0\n" +
+		"is_quiet=0\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"diff\" ]; then is_diff=1; fi\n" +
+		"  if [ \"$arg\" = \"--quiet\" ]; then is_quiet=1; fi\n" +
+		"done\n" +
+		"if [ \"$is_diff\" = \"1\" ] && [ \"$is_quiet\" = \"1\" ]; then\n" +
+		"  echo quiet >> \"" + quietLog + "\"\n" +
+		"  exec \"" + realGit + "\" \"$@\"\n" +
+		"fi\n" +
+		"if [ \"$is_diff\" = \"1\" ]; then\n" +
+		"  i=0\n" +
+		"  while [ $i -lt 500 ]; do\n" +
+		"    printf '+overflow line %d\\n' \"$i\"\n" +
+		"    i=$((i+1))\n" +
+		"  done\n" +
+		"  exec sleep 30\n" +
+		"fi\n" +
+		"exec \"" + realGit + "\" \"$@\"\n"
+	if err := os.WriteFile(streamWrapper, []byte(streamScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", streamDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	start := time.Now()
+	cmp, err := f.svc.CompareSnapshots(context.Background(), f.ws.ID, a.ID, b.ID)
+	if err != nil {
+		t.Fatalf("CompareSnapshots with streaming overflow: %v", err)
+	}
+	if !cmp.Truncated || !cmp.Repos[0].Worktree.Truncated {
+		t.Fatalf("expected clean truncation on aborted child: %+v", cmp)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("CompareSnapshots waited %v instead of aborting git diff on cut", elapsed)
+	}
+	qlog, err := os.ReadFile(quietLog)
+	if err != nil || strings.Count(string(qlog), "quiet") < 3 {
+		t.Fatalf("expected exhausted budget diffs to use --quiet, log=%q err=%v", string(qlog), err)
 	}
 }

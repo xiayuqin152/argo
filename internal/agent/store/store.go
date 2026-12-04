@@ -324,11 +324,7 @@ func decodeManifest(id, dir string, doc statefile.Doc, err error, readOnly bool)
 // of launch. Liveness and session ownership must verify PID/ProcessStart and
 // Exited: a wrapper from any launch can still own the native session.
 func ReadWrapperProcess(run string) (model.Runtime, error) {
-	var rt model.Runtime
-	if err := Read(run, "runtime.json", &rt); err != nil {
-		return model.Runtime{}, err
-	}
-	return rt, nil
+	return readCachedFile(&runtimeCache, &runtimeReads, run, "runtime.json", copyRuntime)
 }
 
 // ReadLaunchRuntime reads only this launch's state/exit record. Restore changes
@@ -372,8 +368,7 @@ var endNoteMu sync.Mutex
 // ReadEndNote is serve's note on the run's current launch (the zero note when
 // it has none, or the note is about another launch).
 func ReadEndNote(m model.Manifest) (model.EndNote, error) {
-	var n model.EndNote
-	err := Read(m.ID, "end_note.json", &n)
+	n, err := readCachedFile(&endNoteCache, &endNoteReads, m.ID, "end_note.json", copyEndNote)
 	if errors.Is(err, os.ErrNotExist) || err == nil && n.LaunchID != m.LaunchID {
 		return model.EndNote{}, nil
 	}
@@ -441,6 +436,8 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 			readOnlyListed.forget(nil)
 		} else {
 			listed.forget(nil)
+			runtimeCache.clear()
+			endNoteCache.clear()
 			noteUnreadable(nil)
 		}
 		return nil, nil, nil
@@ -479,6 +476,13 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 		runs = append(runs, m)
 	}
 	cache.forget(seen)
+	if !readOnly {
+		keep := func(path string) bool {
+			return seen[filepath.Join(filepath.Dir(path), "manifest.json")]
+		}
+		runtimeCache.forget(keep)
+		endNoteCache.forget(keep)
+	}
 	sort.Slice(runs, func(i, j int) bool { return runs[i].Created.After(runs[j].Created) })
 	if !readOnly {
 		noteUnreadable(broken)
@@ -498,10 +502,129 @@ var listed = manifestCache{runs: map[string]listedRun{}}
 // listed, unreadable, and statefile.Warnings().
 var readOnlyListed = manifestCache{runs: map[string]listedRun{}}
 
+// runtimeCache and endNoteCache keep stat-validated runtime.json and
+// end_note.json records so history and vault listings do not re-open and
+// re-parse unchanged per-run files on every request.
+var (
+	runtimeCache = fileCache[model.Runtime]{entries: map[string]cachedFile[model.Runtime]{}}
+	endNoteCache = fileCache[model.EndNote]{entries: map[string]cachedFile[model.EndNote]{}}
+	runtimeReads atomic.Int64
+	endNoteReads atomic.Int64
+)
+
 var _ = statefile.OnTextRewritten(func() {
 	listed.clear()
 	readOnlyListed.clear()
+	runtimeCache.clear()
+	endNoteCache.clear()
 })
+
+type fileCache[T any] struct {
+	sync.RWMutex
+	entries map[string]cachedFile[T]
+}
+
+type cachedFile[T any] struct {
+	file os.FileInfo
+	val  T
+}
+
+func (c *fileCache[T]) clear() {
+	c.Lock()
+	defer c.Unlock()
+	clear(c.entries)
+}
+
+func (c *fileCache[T]) forget(keep func(path string) bool) {
+	c.Lock()
+	defer c.Unlock()
+	for path := range c.entries {
+		if !keep(path) {
+			delete(c.entries, path)
+		}
+	}
+}
+
+func readCachedFile[T any](cache *fileCache[T], reads *atomic.Int64, run, name string, clone func(T) T) (T, error) {
+	var zero T
+	dir, err := Dir(run)
+	if err != nil {
+		return zero, err
+	}
+	path := filepath.Join(dir, name)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		cache.Lock()
+		delete(cache.entries, path)
+		cache.Unlock()
+		if errors.Is(err, os.ErrNotExist) {
+			return zero, err
+		}
+		reads.Add(1)
+		var v T
+		if rerr := Read(run, name, &v); rerr != nil {
+			return zero, rerr
+		}
+		return v, nil
+	}
+	cache.RLock()
+	entry, ok := cache.entries[path]
+	cache.RUnlock()
+	if ok && sameManifestFile(entry.file, info) {
+		return clone(entry.val), nil
+	}
+	reads.Add(1)
+	var v T
+	err = Read(run, name, &v)
+	cache.Lock()
+	if err == nil {
+		// Stat came first: a file replaced since is read again next time.
+		cache.entries[path] = cachedFile[T]{file: info, val: clone(v)}
+	} else {
+		delete(cache.entries, path)
+	}
+	cache.Unlock()
+	if err != nil {
+		return zero, err
+	}
+	return v, nil
+}
+
+func copyRuntime(rt model.Runtime) model.Runtime {
+	if rt.Exited != nil {
+		t := *rt.Exited
+		rt.Exited = &t
+	}
+	if rt.ExitCode != nil {
+		c := *rt.ExitCode
+		rt.ExitCode = &c
+	}
+	if rt.EndMemory != nil {
+		em := *rt.EndMemory
+		if em.FullAvg60 != nil {
+			v := *em.FullAvg60
+			em.FullAvg60 = &v
+		}
+		if em.AvailablePercent != nil {
+			v := *em.AvailablePercent
+			em.AvailablePercent = &v
+		}
+		rt.EndMemory = &em
+	}
+	if rt.EndedAt != nil {
+		t := *rt.EndedAt
+		rt.EndedAt = &t
+	}
+	return rt
+}
+
+func copyEndNote(n model.EndNote) model.EndNote {
+	if n.LostAt != nil {
+		t := *n.LostAt
+		n.LostAt = &t
+	}
+	return n
+}
 
 type manifestCache struct {
 	sync.Mutex

@@ -89,7 +89,10 @@ export function openQuickOpen() {
   let entryCache = null;
   function entries() {
     if (entryCache) return entryCache;
-    const complete = roots.every((r) => cache.has(cacheKey(host, ws, r)));
+    const complete = roots.every((r) => {
+      const hit = cache.get(cacheKey(host, ws, r));
+      return !!hit && !hit.truncated;
+    });
     if (roots.length === 1 && complete) {
       const hit = cache.get(cacheKey(host, ws, roots[0]));
       entryCache = entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey);
@@ -101,8 +104,9 @@ export function openQuickOpen() {
       if (!hit) continue;
       for (const e of entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey)) map.set(e.path, e);
     }
-    // Recent files show before the first list arrives; once every root is
-    // listed, one that is gone (an Agent deleted it) is dropped.
+    // Recent files show before every root is completely listed (including when
+    // a root hit the file cap and was truncated); once every root is listed in
+    // full, one that is gone (an Agent deleted it) is dropped.
     if (!complete) {
       for (const path of recent) {
         if (map.has(path)) continue;

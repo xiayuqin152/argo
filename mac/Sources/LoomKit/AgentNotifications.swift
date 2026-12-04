@@ -247,9 +247,16 @@ public struct AgentNotification: Equatable, Sendable {
         self.silent = silent
     }
 
-    /// MAC-05: a managed run's completion takes a 「继续…」 reply. A plain
-    /// terminal signal has no run to queue the message for.
-    public var continuable: Bool { kind == .done && target != nil }
+    /// MAC-05: a managed run's completion takes a 「继续…」 reply. Plain
+    /// terminal signals, views, races, and unmanaged/external/background/debate
+    /// runs have no managed run queue to deliver to.
+    public var continuable: Bool {
+        guard kind == .done, let target, target.view == nil, target.race == nil, !target.run.isEmpty else { return false }
+        return !target.run.hasPrefix("unmanaged:")
+            && !target.run.hasPrefix("external:")
+            && !target.run.hasPrefix("background:")
+            && !target.run.hasPrefix("debate:")
+    }
 }
 
 public enum AgentNotificationEffect: Equatable, Sendable {
@@ -369,6 +376,11 @@ public struct AgentNotifier: Sendable {
     /// The next moment `tick` can produce a done notification; nil when none.
     public var nextDeadline: Date? { pendingDone.values.map(\.deadline).min() }
 
+    private static func isWatching(run: String, terminal: String,
+                                   visible: Set<String>, visibleTerminals: Set<String>) -> Bool {
+        visible.contains(run) || (run.hasPrefix("unmanaged:") && !terminal.isEmpty && visibleTerminals.contains(terminal))
+    }
+
     /// Apply one snapshot. `questions` is the snapshot's waiting list, used
     /// for reply actions; the agents themselves decide which states changed.
     /// `complete` is false while some run's first transcript read is still in
@@ -407,7 +419,7 @@ public struct AgentNotifier: Sendable {
             let settings = hostSettings.applying(agent.notify)
             let before = previousState[run]
             previousState[run] = agent.state
-            let watching = visible.contains(run) || (run.hasPrefix("unmanaged:") && visibleTerminals.contains(agent.terminal))
+            let watching = Self.isWatching(run: run, terminal: agent.terminal, visible: visible, visibleTerminals: visibleTerminals)
             // FT74-01/FT79-01 change on their own, also without a state change
             // (an idle CLI killed at its prompt stays done).
             let end = agent.unexpectedEnd ? (agent.endReason ?? "") : ""
@@ -522,9 +534,13 @@ public struct AgentNotifier: Sendable {
             effects += withdrawAll(run: run)
             effects += leaveErrorGroup(run)
         }
-        // The same for a plain terminal, which has no Agent run.
-        for terminal in visibleTerminals.sorted() {
+        // The same for a plain terminal, which has no managed Agent run
+        // (including hand-started CLIs tracked under "unmanaged:<terminal>").
+        for terminal in visibleTerminals.sorted() where !terminal.isEmpty {
             effects += withdrawTerminal(terminal)
+            let unmanagedRun = "unmanaged:" + terminal
+            effects += withdrawAll(run: unmanagedRun)
+            effects += leaveErrorGroup(unmanagedRun)
         }
         return effects
     }
@@ -566,7 +582,9 @@ public struct AgentNotifier: Sendable {
         var effects: [AgentNotificationEffect] = []
         for (run, pending) in pendingDone.sorted(by: { $0.value.deadline < $1.value.deadline }) where pending.deadline <= now {
             pendingDone.removeValue(forKey: run)
-            guard previousState[run] == "done", !visible.contains(run) else { continue }
+            guard previousState[run] == "done",
+                  !Self.isWatching(run: run, terminal: pending.agent.terminal,
+                                   visible: visible, visibleTerminals: visibleTerminals) else { continue }
             // FT99-02: it agreed to continue by itself (also when loomd's
             // wakeAt arrived after the Stop, inside the delay).
             guard (pending.agent.wakeAt ?? "").isEmpty else { heldForWakeup.insert(run); continue }
@@ -584,7 +602,9 @@ public struct AgentNotifier: Sendable {
     public mutating func externalNotice(_ kind: AgentExternalNoticeKind, agent: AttentionAgent,
                                         identity: String,
                                         settings: AgentNotificationSettings) -> [AgentNotificationEffect] {
-        guard kind == .autoResumeStopped, settings.applying(agent.notify).needsYou, !visible.contains(agent.run) else { return [] }
+        guard kind == .autoResumeStopped, settings.applying(agent.notify).needsYou,
+              !Self.isWatching(run: agent.run, terminal: agent.terminal,
+                               visible: visible, visibleTerminals: visibleTerminals) else { return [] }
         if !identity.isEmpty, externalIdentities[agent.run] == identity { return [] }
         if !identity.isEmpty { externalIdentities[agent.run] = identity }
         let notice: AgentNotification
@@ -613,7 +633,9 @@ public struct AgentNotifier: Sendable {
     public mutating func scmBuild(agent: AttentionAgent, build: String, ok: Bool, title: String, body: String,
                                   settings: AgentNotificationSettings) -> [AgentNotificationEffect] {
         let settings = settings.applying(agent.notify) // the Agent's own level (FT18-01)
-        guard !build.isEmpty, ok ? settings.done : settings.needsYou, !visible.contains(agent.run),
+        guard !build.isEmpty, ok ? settings.done : settings.needsYou,
+              !Self.isWatching(run: agent.run, terminal: agent.terminal,
+                               visible: visible, visibleTerminals: visibleTerminals),
               !(scmPosted[agent.run]?.contains(build) ?? false) else { return [] }
         scmPosted[agent.run, default: []].insert(build)
         let p = place(agent)

@@ -138,7 +138,7 @@ func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (Deliv
 // steerPending reports a mark still looked for; q is locked.
 func (q *runQueue) steerPending(now time.Time) bool {
 	for _, m := range q.doc.Steers {
-		if !m.Seen && m.Path != "" && now.Sub(m.At) < steerWatch {
+		if !m.Seen && now.Sub(m.At) < steerWatch {
 			return true
 		}
 	}
@@ -153,25 +153,90 @@ func (h *queueHub) seeSteers(run string, terms map[string]ptyd.Info) {
 		return
 	}
 	defer h.release(run, q)
+	type steerJob struct {
+		id, text, engine, path string
+		offset                 int64
+	}
+	now := time.Now()
 	q.mu.Lock()
-	now, changed, saw := time.Now(), false, false
-	for i := range q.doc.Steers {
-		m := &q.doc.Steers[i]
-		if m.Seen || m.Path == "" || now.Sub(m.At) >= steerWatch {
+	var jobs []steerJob
+	for _, m := range q.doc.Steers {
+		if m.Seen || now.Sub(m.At) >= steerWatch {
 			continue
 		}
-		engine := m.Engine
+		jobs = append(jobs, steerJob{id: m.ID, text: m.Text, engine: m.Engine, path: m.Path, offset: m.Offset})
+	}
+	q.mu.Unlock()
+	if len(jobs) == 0 {
+		return
+	}
+	var resolvedPath, resolvedEngine string
+	if manifest, err := store.Manifest(run); err == nil {
+		resolvedPath = providers.RunTranscript(manifest)
+		resolvedEngine = manifest.Profile.Engine
+	}
+	type steerOutcome struct {
+		id     string
+		oldP   string
+		oldOff int64
+		path   string
+		offset int64
+		seen   bool
+	}
+	outcomes := make([]steerOutcome, 0, len(jobs))
+	for _, job := range jobs {
+		engine := job.engine
+		if engine == "" {
+			engine = resolvedEngine
+		}
 		if engine == "" {
 			engine = "claude"
 		}
-		seen, next, err := providers.SawPrompt(engine, m.Path, m.Offset, m.Text)
+		path, offset := job.path, job.offset
+		if resolvedPath != "" && resolvedPath != path {
+			path = resolvedPath
+			offset = 0
+		}
+		if path == "" {
+			continue
+		}
+		if offset > 0 {
+			if st, err := os.Stat(path); err == nil && st.Size() < offset {
+				offset = 0
+			}
+		}
+		seen, next, err := providers.SawPrompt(engine, path, offset, job.text)
 		if err != nil {
 			log.Printf("queue %s: steer transcript: %v", run, err)
 			continue
 		}
-		if next != m.Offset || seen {
-			m.Offset, m.Seen, changed = next, seen, true
-			saw = saw || seen
+		outcomes = append(outcomes, steerOutcome{
+			id: job.id, oldP: job.path, oldOff: job.offset,
+			path: path, offset: next, seen: seen,
+		})
+	}
+	if len(outcomes) == 0 {
+		return
+	}
+	q.mu.Lock()
+	changed, saw := false, false
+	for _, out := range outcomes {
+		for i := range q.doc.Steers {
+			m := &q.doc.Steers[i]
+			if m.ID != out.id || m.Seen {
+				continue
+			}
+			if m.Path != out.oldP || m.Offset != out.oldOff {
+				if out.seen {
+					m.Seen, changed, saw = true, true, true
+				}
+				break
+			}
+			if m.Path != out.path || m.Offset != out.offset || out.seen {
+				m.Path, m.Offset, m.Seen, changed = out.path, out.offset, out.seen, true
+				saw = saw || out.seen
+			}
+			break
 		}
 	}
 	if changed {

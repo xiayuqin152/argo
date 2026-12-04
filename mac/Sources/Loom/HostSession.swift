@@ -1090,6 +1090,7 @@ final class HostSession {
                 recordAppliedEgress(0)
                 core.localOnline(port: endpoint.port, token: endpoint.token,
                                  capabilities: endpoint.health.capabilities ?? [])
+                core.restartStreamsAfterExternalEvent(linkRecovered: true)
                 bindLocalDependents(endpoint)
                 onLocalEndpoint?(endpoint)
             } else if core.registration == nil {
@@ -1104,6 +1105,13 @@ final class HostSession {
             localLifeNotice = nil
             if changed || reregistered || hadNotice || !wasOnline || !wasLive {
                 refreshBanner()
+                if changed && wasLive {
+                    // A local daemon restart between two 15 s probes keeps
+                    // core.link == .live throughout; pulse unknown -> live so
+                    // exhausted local LiveSockets on a kept page reconnect and
+                    // emit transport-reconnect without reloading the document.
+                    onEvaluate?(NativeBridge.connection(.unknown, hostID: hostID))
+                }
                 pushConnection()
             }
             if browserHost == nil { startBrowserHost() }

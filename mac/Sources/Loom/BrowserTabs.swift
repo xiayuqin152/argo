@@ -154,7 +154,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var pendingClose: Set<String> = []
     private var groupClosures = BrowserGroupClosures()
     private var groupCloseTimeouts: [String: Task<Void, Never>] = [:]
+    private enum TrackedUIOutcome {
+        case pending
+        case resolved(ok: Bool, error: String?)
+    }
     private var pendingUI: [String: BrowserUIRequest] = [:]
+    private var trackedUIOutcomes: [String: TrackedUIOutcome] = [:]
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var downloads: BrowserDownloads?
     private var inputMonitor: Any?
@@ -550,6 +555,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         cancelGroupCloses()
         stopDemo()
         closed = true
+        failPendingTrackedUI(error: "浏览器窗口已关闭")
         darkMode.shutdown()
         addressHistory.flushSync()
         KeepAwakeCenter.shared.control(.browser, active: false, owner: self)
@@ -840,6 +846,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         abandonUncommitted()
         pendingClose.removeAll()
         pendingUI.removeAll()
+        failPendingTrackedUI(error: BrowserError.hostNotReady.message)
         takeoverReleases.clear()
         lastSleepingPushed = nil
         lastHostPushed = nil
@@ -1148,7 +1155,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         Task { @MainActor [weak self] in
             guard let self else { return }
             var raw: [String: Any]?
-            if !ref.isEmpty, let view = self.views[tab] {
+            if !ref.isEmpty, let view = self.views[tab], self.pendingDialog(tab)?.blocksScript != true {
                 do {
                     let f = BrowserPageFrames(view: view)
                     try await f.refresh()
@@ -1213,20 +1220,65 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 assistance.answer(tab: tab, id: request.id, completed: true, reason: "")
             }
             if let answer = assistance.request(tab), let completed = answer.completed {
-                setTakeover(tab, false, notify: true)
-                // The server's release acknowledgement must arrive before a
-                // successful reply allows the next Agent command to run.
-                while catalog.tab(tab)?.takeover == true {
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                    try gate.check()
-                }
-                if !completed { throw BrowserError("failed", answer.reason.isEmpty ? "用户无法完成" : "用户无法完成：\(answer.reason)") }
+                let reason = answer.reason
+                // Clear the assistance prompt as soon as the user answers so
+                // manual 「交还」 is never locked out while release ack is in flight.
+                assistance.remove(tab, id: request.id)
+                pushAssistance(tab)
+                try await releaseTakeoverAndWait(tab, gate: gate)
+                if !completed { throw BrowserError("failed", reason.isEmpty ? "用户无法完成" : "用户无法完成：\(reason)") }
                 var done: [String: Any] = ["completed": true]
                 if let pointed = pointTracks[tab]?.reply { done.merge(pointed) { _, new in new } }
                 return done
             }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await gate.sleep(50_000_000)
         }
+    }
+
+    private func failPendingTrackedUI(error: String) {
+        for id in Array(trackedUIOutcomes.keys) {
+            if case .pending = trackedUIOutcomes[id] {
+                trackedUIOutcomes[id] = .resolved(ok: false, error: error)
+            }
+        }
+    }
+
+    /// Sends a takeover release for `askUser` and awaits that exact `requestId`'s
+    /// `uiResult` bounded by `gate.check()`, retrying once on transient `ok == false`
+    /// instead of spinning forever on `catalog.tab(tab)?.takeover == true`.
+    private func releaseTakeoverAndWait(_ tab: String, gate: BrowserGate) async throws {
+        let maxAttempts = 2
+        var lastError = "释放浏览器标签接管失败"
+        for attempt in 1...maxAttempts {
+            try gate.check()
+            guard !closed, let current = catalog.tab(tab) else {
+                throw BrowserError("client_unavailable", "浏览器当前不可用：标签已关闭")
+            }
+            guard current.takeover else { return }
+            let requestId = sendUI(action: "takeover", ws: current.ws, tab: tab, active: false,
+                                   previousTakeover: current.takeover, automatic: false, track: true)
+            defer { trackedUIOutcomes.removeValue(forKey: requestId) }
+            while true {
+                try gate.check()
+                if case .resolved(let ok, let error) = trackedUIOutcomes[requestId] {
+                    guard !closed, catalog.tab(tab) != nil else {
+                        throw BrowserError("client_unavailable", "浏览器当前不可用：标签已关闭")
+                    }
+                    if ok { return }
+                    lastError = error?.isEmpty == false ? error! : "释放浏览器标签接管失败"
+                    break
+                }
+                guard !closed, catalog.tab(tab) != nil else {
+                    throw BrowserError("client_unavailable", "浏览器当前不可用：标签已关闭")
+                }
+                try await gate.sleep(20_000_000)
+            }
+            if attempt < maxAttempts {
+                try await gate.sleep(100_000_000)
+            }
+        }
+        showNativeError(lastError)
+        throw BrowserError("failed", lastError)
     }
 
     /// Reads the control's box every `BrowserPointCue.interval` until cancelled
@@ -2337,19 +2389,25 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         titleThrottle.wrote(url: url, now: now)
     }
 
+    @discardableResult
     private func sendUI(action: String, ws: String, tab: String? = nil, tabs: [String]? = nil,
                         name: String? = nil, active: Bool? = nil, previousTakeover: Bool? = nil,
-                        automatic: Bool = false) {
+                        automatic: Bool = false, track: Bool = false) -> String {
         requestSeq += 1
         let request = BrowserUIRequest(requestId: "u\(requestSeq)", action: action, ws: ws,
                                        tab: tab, tabs: tabs, name: name, active: active,
                                        previousTakeover: previousTakeover)
         pendingUI[request.requestId] = request
+        if track { trackedUIOutcomes[request.requestId] = .pending }
         // Before onUI: a host that is not ready answers synchronously.
         if action == "takeover", active == false, let tab {
             takeoverReleases.sent(request: request.requestId, tab: tab, automatic: automatic)
         }
         onUI?(request)
+        if onUI == nil {
+            uiResult(requestId: request.requestId, ok: false, error: BrowserError.hostNotReady.message)
+        }
+        return request.requestId
     }
 
     /// Server metadata intent result. A failed release must not leave local
@@ -2357,6 +2415,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func uiResult(requestId: String, ok: Bool, error: String?) {
         guard let request = pendingUI.removeValue(forKey: requestId) else { return }
         let retakeAfter = takeoverReleases.acknowledged(request: requestId, ok: ok)
+        let tracked = trackedUIOutcomes[requestId] != nil
         if request.action == "takeover", let tab = request.tab, catalog.tab(tab) != nil {
             if ok {
                 if request.active == false {
@@ -2369,9 +2428,17 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                     if let state = lastState[tab] { onState?(tab, state) }
                     pushEvent(BrowserFrames.takeover(tab: tab, active: false, ws: request.ws))
                     pushTabs(); layout()
-                    if retakeAfter { setTakeover(tab, true, notify: true) }
-                } else if let state = lastState[tab] {
-                    onState?(tab, state)
+                    // Resolve the tracked askUser release before re-evaluating any
+                    // retake or subsequent user input.
+                    if tracked { trackedUIOutcomes[requestId] = .resolved(ok: true, error: nil) }
+                    if !takeoverReleases.pending(tab) {
+                        if retakeAfter { setTakeover(tab, true, notify: true) }
+                    }
+                } else {
+                    if let state = lastState[tab] {
+                        onState?(tab, state)
+                    }
+                    if tracked { trackedUIOutcomes[requestId] = .resolved(ok: true, error: nil) }
                 }
                 return
             }
@@ -2390,7 +2457,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 pushTabs(); layout()
             }
         }
-        if !ok {
+        if tracked { trackedUIOutcomes[requestId] = .resolved(ok: ok, error: error) }
+        if !ok, !tracked {
             showNativeError(error?.isEmpty == false ? error! : "浏览器标签状态更新失败，已保留原状态。")
         }
     }
@@ -2637,6 +2705,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let tab = catalog.tab(id) else { return }
         // Input while a release waits for its ack (the tab is still taken here).
         if on, tab.takeover, takeoverReleases.input(id) { return }
+        if on, takeoverReleases.input(id) { return }
         guard tab.takeover != on else { return }
         if on {
             releaseAgentDialogs { $0.tab == id }

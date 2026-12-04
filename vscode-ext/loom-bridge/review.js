@@ -1025,6 +1025,7 @@ class ReviewView {
     if (checked) g.viewed.add(f.path);
     else g.viewed.delete(f.path);
     this.groupsKeyCache = null;
+    this.changed.fire();
     try {
       await this.client.setViewed(g.repo, g.compare.head, f.path, checked);
       if (this.mr && this.mr.repo === g.repo) await this.client.mrSetFileReview(this.mr.url, [f.path], checked);
@@ -1088,7 +1089,6 @@ class ReviewView {
     const e = cur && nav.fileOrder(this.groups, { filter: this.filter, layout: this.layout, notes: this.notes }).find((x) => x.repo === cur.repo && x.path === cur.path);
     if (e && nav.needsLook(e)) {
       await this.setViewed({ group: e.group, file: e.file }, true);
-      this.changed.fire();
     }
     await this.nextFile(1, cur);
   }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sync/atomic"
 	"testing"
 )
 
@@ -130,5 +132,81 @@ func TestWorktreeDoesNotReuseAnotherRepositoryOrLanguage(t *testing.T) {
 	waitRoots(t, m, wt)
 	if has(names(m, wt), "Original") {
 		t.Fatal("symlink source indexed")
+	}
+}
+
+func TestWorktreeIncrementalSyncSkipsReuseAndCachesBlobMap(t *testing.T) {
+	main, wt := linkedCheckout(t)
+	m := newTestManager(t, "")
+	build(t, m, main)
+	mainRunner, err := m.runner(main, false)
+	if err != nil || mainRunner == nil {
+		t.Fatalf("main runner: %v", err)
+	}
+	mainSnap := mainRunner.idx.snap.Load()
+	if mainSnap == nil {
+		t.Fatal("missing main snapshot")
+	}
+
+	var reuseCalls atomic.Int32
+	origReuse := m.cfg.reuse
+	m.cfg.reuse = func(root string) *snapshot {
+		reuseCalls.Add(1)
+		return origReuse(root)
+	}
+
+	// Initial worktree build uses main snapshot and lazily builds byBlob once.
+	build(t, m, wt)
+	if reuseCalls.Load() != 1 {
+		t.Fatalf("initial worktree build reuse calls = %d, want 1", reuseCalls.Load())
+	}
+	if len(mainSnap.byBlob) == 0 {
+		t.Fatal("main snapshot did not populate lazy byBlob map")
+	}
+	firstMapPtr := reflect.ValueOf(mainSnap.byBlob).Pointer()
+
+	// Incremental file save (paths != nil) must skip reuse entirely.
+	writeFiles(t, wt, map[string]string{"dirty.go": "package p\nfunc SavedEdit() {}\n"})
+	if err := m.Update(wt, []string{filepath.Join(wt, "dirty.go")}); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, wt)
+	if reuseCalls.Load() != 1 {
+		t.Fatalf("incremental save triggered reuse: calls = %d, want 1", reuseCalls.Load())
+	}
+	if !has(names(m, wt), "SavedEdit") {
+		t.Fatalf("incremental save did not index SavedEdit: %v", names(m, wt))
+	}
+
+	// Full refresh with zero jobs needing symbol extraction for a staged blob
+	// (only dirty.go is unstaged, all clean files already match their blob) skips reuse.
+	writeFiles(t, wt, map[string]string{"dirty.go": "package p\nfunc SavedEdit2() {}\n"})
+	git(t, wt, "add", "dirty.go")
+	writeFiles(t, wt, map[string]string{"dirty.go": "package p\nfunc UnstagedAgain() {}\n"})
+	if err := m.Refresh(wt); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, wt)
+	// Restore dirty.go to staged so every file already has matching blob, then refresh again.
+	git(t, wt, "checkout", "--", "dirty.go")
+	if err := m.Refresh(wt); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, wt)
+	beforeNoop := reuseCalls.Load()
+	if err := m.Refresh(wt); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, wt)
+	if reuseCalls.Load() != beforeNoop {
+		t.Fatalf("no-op full refresh triggered reuse: before=%d after=%d", beforeNoop, reuseCalls.Load())
+	}
+
+	// A second linked worktree reuses the exact same cached byBlob map on mainSnap.
+	wt2 := filepath.Join(filepath.Dir(main), "wt2")
+	git(t, main, "worktree", "add", "-qb", "task2", wt2)
+	build(t, m, wt2)
+	if gotPtr := reflect.ValueOf(mainSnap.byBlob).Pointer(); gotPtr != firstMapPtr {
+		t.Fatalf("byBlob map was rebuilt instead of cached via sync.Once")
 	}
 }

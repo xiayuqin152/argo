@@ -74,6 +74,20 @@ func (h *debateHub) close() {
 // lock serialises everything that changes one debate: an engine step and a
 // user's action never interleave their reads and writes.
 func (h *debateHub) lock(id string) func() {
+	l := h.debateLock(id)
+	l.Lock()
+	return l.Unlock
+}
+
+func (h *debateHub) tryLock(id string) (func(), bool) {
+	l := h.debateLock(id)
+	if !l.TryLock() {
+		return nil, false
+	}
+	return l.Unlock, true
+}
+
+func (h *debateHub) debateLock(id string) *sync.Mutex {
 	h.mu.Lock()
 	l := h.locks[id]
 	if l == nil {
@@ -81,8 +95,7 @@ func (h *debateHub) lock(id string) func() {
 		h.locks[id] = l
 	}
 	h.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return l
 }
 
 func (h *debateHub) setHeld(id, why string) {
@@ -158,16 +171,30 @@ func (h *debateHub) tick() {
 		if h.ctx.Err() != nil {
 			return
 		}
-		h.step(id)
+		h.stepMode(id, true)
 	}
 }
 
 // step advances one debate by at most one action.
 func (h *debateHub) step(id string) {
+	h.stepMode(id, false)
+}
+
+func (h *debateHub) stepMode(id string, nonBlocking bool) {
 	if h.ctx.Err() != nil {
 		return
 	}
-	defer h.lock(id)()
+	var unlock func()
+	if nonBlocking {
+		var ok bool
+		unlock, ok = h.tryLock(id)
+		if !ok {
+			return
+		}
+	} else {
+		unlock = h.lock(id)
+	}
+	defer unlock()
 	if h.ctx.Err() != nil {
 		return
 	}

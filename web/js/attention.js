@@ -35,6 +35,20 @@ export async function focusAttention(target, io, intent = io.beginNavigation()) 
     await io.openRace(target.race);
     return true;
   }
+  // A stopped review debate with disputed items uses synthetic run "debate:<id>"
+  // rather than a managed Agent run; switch to its workspace and focus its
+  // terminal when present instead of querying /api/agents/debate:...
+  if (target && typeof target.run === 'string' && target.run.startsWith('debate:')) {
+    if (typeof target.ws !== 'string' || !target.ws || !target.run.slice('debate:'.length)) throw new Error('对抗审阅定位信息不完整');
+    await switchToTarget();
+    if (!current()) return false;
+    if (typeof target.terminal === 'string' && target.terminal) {
+      const opened = await io.focusTerminal(target.terminal, { hostID: focus.hostID, ws: target.ws, valid: current, intent });
+      if (!current()) return false;
+      if (!opened) throw new Error('这个 Agent 的终端已关闭');
+    }
+    return true;
+  }
   if (!target || !['ws', 'run', 'terminal'].every((k) => typeof target[k] === 'string' && target[k])) throw new Error('Agent 定位信息不完整');
   if (target.run.startsWith('external:')) {
     const identity = JSON.parse(target.run.slice('external:'.length));

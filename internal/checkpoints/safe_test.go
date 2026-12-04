@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -626,4 +627,42 @@ func pruneConfirmed(f *fixture, wsID string, keep int) ([]Checkpoint, error) {
 		ids = append(ids, it.ID)
 	}
 	return f.svc.Prune(wsID, keep, ids, keep == 0)
+}
+
+func TestSeedIndexRemovesTempDestOnLockRace(t *testing.T) {
+	gitDir := t.TempDir()
+	idxPath := filepath.Join(gitDir, "index")
+	if err := syscall.Mkfifo(idxPath, 0600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	dest := filepath.Join(t.TempDir(), "temp-index")
+	writerDone := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(idxPath, os.O_WRONLY, 0)
+		if err != nil {
+			writerDone <- err
+			return
+		}
+		_, werr := f.Write([]byte("DIRC-fake-index-bytes"))
+		// Create index.lock while seedIndex is reading the index, before EOF.
+		lerr := os.WriteFile(filepath.Join(gitDir, "index.lock"), []byte("lock"), 0600)
+		cerr := f.Close()
+		if werr != nil {
+			writerDone <- werr
+		} else if lerr != nil {
+			writerDone <- lerr
+		} else {
+			writerDone <- cerr
+		}
+	}()
+	res := seedIndex(gitDir, dest)
+	if err := <-writerDone; err != nil {
+		t.Fatal(err)
+	}
+	if res != seedSkipped {
+		t.Fatalf("seedIndex result = %v, want seedSkipped", res)
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("seedIndex left copied temp dest behind on index.lock race: %v", err)
+	}
 }

@@ -3,7 +3,9 @@ package checkpoints
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 
@@ -40,15 +42,15 @@ type SnapshotComparison struct {
 	Truncated bool                  `json:"truncated"`
 }
 
-// CompareSnapshots reads two existing checkpoints under the same lock as
-// pruning. It creates no object or ref and never reads the live working tree
-// or index. Distinct worktrees of the same repository remain distinct entries.
+// CompareSnapshots reads two existing checkpoints' metadata under the workspace
+// lock, then releases opMu before verifying refs and running read-only git diffs
+// against the immutable commit SHAs. It creates no object or ref and never reads
+// the live working tree or index. Distinct worktrees of the same repository
+// remain distinct entries.
 func (s *Service) CompareSnapshots(ctx context.Context, wsID, baseID, headID string) (SnapshotComparison, error) {
 	if _, err := s.ws.Get(wsID); err != nil {
 		return SnapshotComparison{}, err
 	}
-	unlock := s.lock(wsID)
-	defer unlock()
 	get := func(id string) (Checkpoint, error) {
 		cp, err := s.getLocked(wsID, id)
 		if err != nil {
@@ -56,14 +58,19 @@ func (s *Service) CompareSnapshots(ctx context.Context, wsID, baseID, headID str
 		}
 		return cp, nil
 	}
+	unlock := s.lock(wsID)
 	a, err := get(baseID)
 	if err != nil {
+		unlock()
 		return SnapshotComparison{}, err
 	}
 	b, err := get(headID)
+	unlock()
 	if err != nil {
 		return SnapshotComparison{}, err
 	}
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
 	out := SnapshotComparison{Base: a, Head: b, Repos: []SnapshotRepoCompare{}, MaxLines: MaxCompareLines, MaxBytes: MaxCompareBytes}
 	// Path is the canonical worktree identity; CommonDir would collapse two
 	// independent worktrees, and Root can change when a symlink is renamed.
@@ -140,12 +147,14 @@ func (s *Service) CompareSnapshots(ctx context.Context, wsID, baseID, headID str
 
 type compareBudget struct{ lines, bytes int }
 
-// Keep a prefix while draining stdout: no whole-patch allocation, even for a
-// single enormous line. Git failures still propagate after truncation.
+// Keep a prefix and notify onCut when output exceeds the remaining budget so
+// the child git diff process can be aborted immediately instead of draining
+// gigabytes of discarded patch text.
 type compareWriter struct {
 	budget *compareBudget
 	buf    bytes.Buffer
 	cut    bool
+	onCut  func()
 }
 
 func (w *compareWriter) Write(p []byte) (int, error) {
@@ -161,18 +170,40 @@ func (w *compareWriter) Write(p []byte) (int, error) {
 		w.budget.lines -= bytes.Count(part, []byte{'\n'})
 		p = p[end:]
 	}
-	w.cut = w.cut || len(p) > 0
+	if len(p) > 0 {
+		w.cut = true
+		if w.onCut != nil {
+			w.onCut()
+		}
+	}
 	return n, nil
 }
 
 func (s *Service) snapshotDiff(ctx context.Context, r Repo, base, head string, budget *compareBudget) (*SnapshotDiff, error) {
-	w := compareWriter{budget: budget}
 	dir := refDir(r)
+	if budget.lines <= 0 || budget.bytes <= 0 {
+		args := []string{"diff", "--no-ext-diff", "--no-textconv", "--quiet", base, head, "--"}
+		if isGitDir(dir) {
+			args = append([]string{"--git-dir=" + dir}, args...)
+		}
+		err := s.runGit(ctx, dir, nil, nil, io.Discard, args...)
+		if err != nil && gitExit(err) != 1 {
+			return nil, fmt.Errorf("读取检查点差异 %s 失败：%w", r.Name, err)
+		}
+		return &SnapshotDiff{
+			Spec:      CompareSpec{Kind: "refs", Base: base, Head: head, Mode: "direct"},
+			Truncated: err != nil,
+		}, nil
+	}
+	diffCtx, cancelDiff := context.WithCancel(ctx)
+	defer cancelDiff()
+	w := compareWriter{budget: budget, onCut: cancelDiff}
 	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", "-M", base, head, "--"}
 	if isGitDir(dir) {
 		args = append([]string{"--git-dir=" + dir}, args...)
 	}
-	if err := s.runGit(ctx, dir, nil, nil, &w, args...); err != nil {
+	err := s.runGit(diffCtx, dir, nil, nil, &w, args...)
+	if err != nil && !(w.cut && ctx.Err() == nil && errors.Is(err, context.Canceled)) {
 		return nil, fmt.Errorf("读取检查点差异 %s 失败：%w", r.Name, err)
 	}
 	return &SnapshotDiff{

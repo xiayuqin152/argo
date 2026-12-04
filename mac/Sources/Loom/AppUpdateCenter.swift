@@ -21,9 +21,24 @@ final class AppUpdateCenter {
     /// IN-04: this Mac uploading its own package to dev machines.
     private var publishTask: Task<Void, Never>?
     /// FT45-03: 「等 Agent 都空闲时提醒我」 is armed; `idleReady` once it fired.
-    /// Both belong to the offer on the menu and end when the user acts on it.
+    /// Both belong to the exact offer on the menu (`idleWatchOffer`) and end
+    /// when that offer changes, clears, or the user acts on it.
+    private struct IdleWatchOfferKey: Equatable {
+        let hostID: UUID
+        let build: String
+        let sha256: String
+        let remoteLoomd: LoomdVersion?
+
+        init(_ offer: AppUpdateOffer) {
+            self.hostID = offer.hostID
+            self.build = offer.manifest.build
+            self.sha256 = offer.manifest.sha256
+            self.remoteLoomd = offer.manifest.remoteLoomd
+        }
+    }
     private var idleWatch: AppUpdateIdleWatch?
     private var idleReady = false
+    private var idleWatchOffer: IdleWatchOfferKey?
     /// K-2: packages this process already proved cannot satisfy the running
     /// app's signature. A republish with new bytes has a different sha256 and
     /// is therefore a new candidate.
@@ -100,10 +115,12 @@ final class AppUpdateCenter {
         case .checking:
             return .checking
         case .available(let offer):
-            if idleReady { return .idleReady(build: offer.manifest.build, host: offer.hostName) }
-            if let idleWatch {
-                return .awaitingIdle(build: offer.manifest.build, host: offer.hostName,
-                                     remaining: idleWatch.remaining(agentHosts(next: offer.manifest.remoteLoomd)))
+            if idleWatchOffer == IdleWatchOfferKey(offer) {
+                if idleReady { return .idleReady(build: offer.manifest.build, host: offer.hostName) }
+                if let idleWatch {
+                    return .awaitingIdle(build: offer.manifest.build, host: offer.hostName,
+                                         remaining: idleWatch.remaining(agentHosts(next: offer.manifest.remoteLoomd)))
+                }
             }
             return .available(build: offer.manifest.build, host: offer.hostName)
         case .confirming(let offer), .confirmed(let offer):
@@ -187,6 +204,7 @@ final class AppUpdateCenter {
     /// Runs on launch and periodically even when 0 remote hosts are connected
     /// (GitHub Releases is always queried), and also whenever a new host comes online.
     private func tick() {
+        agentsChanged()
         guard signingResolved, unavailableReason == nil, checkTask == nil, installTask == nil, !flow.busy,
               retry.ready(at: Date()) else { return }
         let now = Date()
@@ -329,13 +347,16 @@ final class AppUpdateCenter {
         let opensSheet = AppUpdateConfirmationPolicy.opensSheet(for: intent, decision: decision)
         switch decision {
         case .offer(let best):
+            if idleWatchOffer != IdleWatchOfferKey(best) { clearIdleWatch() }
             flow.apply(.found(best))
             onChange?()
+            if idleWatch != nil { agentsChanged() }
             if opensSheet { confirmAndInstall() }
             return
         case .conflict(let offers):
             // D50 Q2: never pick one host's variant. The menu row opens the
             // explanation; a user-requested check shows it right away.
+            clearIdleWatch()
             flow.apply(.foundConflict(offers))
             onChange?()
             if opensSheet { showConflict(offers) }
@@ -344,6 +365,7 @@ final class AppUpdateCenter {
             // K-2: every source of this build failed the running app's
             // signature. The menu must stop offering it; say why and list the
             // hosts. The re-check after a rejection carries `reconfirm`.
+            clearIdleWatch()
             flow.apply(.foundRejected(offers))
             onChange?()
             if intent.manual || intent.reconfirm {
@@ -353,6 +375,7 @@ final class AppUpdateCenter {
         case .none:
             break
         }
+        clearIdleWatch()
         flow.apply(.checkedUpToDate(now))
         onChange?()
         guard intent.manual else { return }
@@ -470,11 +493,13 @@ final class AppUpdateCenter {
         }
         // FT146-02: while waiting, the row lists who is still waited for;
         // 「现在更新」 goes on to the confirmation, 「取消提醒」 ends the wait.
-        if let watch = idleWatch, let offer = flow.pendingOffer {
+        if let watch = idleWatch, let offer = flow.pendingOffer, idleWatchOffer == IdleWatchOfferKey(offer) {
             switch askWhileWaiting(watch.remaining(agentHosts(next: offer.manifest.remoteLoomd))) {
             case .now: break
             case .cancelReminder:
                 idleWatch = nil
+                idleReady = false
+                idleWatchOffer = nil
                 onChange?()
                 return
             case .keepWaiting:
@@ -485,6 +510,7 @@ final class AppUpdateCenter {
         // Acting on the offer ends a pending reminder; 「提醒我」 arms a new one.
         idleWatch = nil
         idleReady = false
+        idleWatchOffer = nil
         onChange?()
         let next = offer.manifest.remoteLoomd
         let hosts = agentHosts(next: next)
@@ -501,6 +527,7 @@ final class AppUpdateCenter {
             return
         case .remindWhenIdle:
             // Taken from the snapshot at click time: the Agents still working now.
+            idleWatchOffer = IdleWatchOfferKey(offer)
             idleWatch = AppUpdateIdleWatch(hosts: agentHosts(next: next))
             idleReady = idleWatch == nil
             flow.apply(.cancelled)
@@ -834,10 +861,21 @@ final class AppUpdateCenter {
         }
     }
 
+    private func clearIdleWatch() {
+        idleWatch = nil
+        idleReady = false
+        idleWatchOffer = nil
+    }
+
     /// The menu bar calls this on every Agent or connection change. The
     /// reminder fires once: menu row and one toast in the open pages.
     func agentsChanged() {
         guard let watch = idleWatch, case .available(let offer) = flow.phase else { return }
+        guard idleWatchOffer == IdleWatchOfferKey(offer) else {
+            clearIdleWatch()
+            onChange?()
+            return
+        }
         guard watch.isDue(agentHosts(next: offer.manifest.remoteLoomd)) else { return }
         idleWatch = nil
         idleReady = true
@@ -847,7 +885,7 @@ final class AppUpdateCenter {
 
     private func announceIdle(_ offer: AppUpdateOffer) {
         let js = NativeBridge.appUpdateIdle(AppUpdateIdleWatch.message(build: offer.manifest.build))
-        for session in HostSessionCenter.shared.all { session.onEvaluate?(js) }
+        LoomWindowController.current?.pushAppUpdateIdle(js)
     }
 
     private func alert(_ message: String) {
