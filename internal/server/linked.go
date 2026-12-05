@@ -866,15 +866,24 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 	out := make([]workspace.Root, 0, len(p.Roots))
 	have := make(map[string]bool, len(p.Roots)*2)
 	for _, r := range p.Roots {
+		canon := canonFor[r.Path]
 		have[r.Path] = true
-		have[canonFor[r.Path]] = true
+		if canon != "" {
+			have[canon] = true
+		}
+		key := r.Path
+		if canon != "" {
+			if _, ok := activity[canon]; ok {
+				key = canon
+			}
+		}
 		if r.Kind == discover.KindWorktree {
-			if v, ok := idle[r.Path]; ok {
+			if v, ok := idle[key]; ok {
 				r.Idle = v
 			}
-			r.Branch = branch[r.Path]
+			r.Branch = branch[key]
 		}
-		r.Activity = activity[r.Path]
+		r.Activity = activity[key]
 		out = append(out, r)
 	}
 	saved := l.saved[p.ID]

@@ -230,9 +230,14 @@ type Hub struct {
 	unhookGuides func()
 	// stopReap cancels the pending reapSessions timer (agent_tabs.go).
 	stopReap     func()
-	audit        []AuditEvent
-	auditErr     error
-	auditWarning *statefile.Warning
+	audit           []AuditEvent
+	auditErr        error
+	auditWarning    *statefile.Warning
+	auditDirtySeq   uint64
+	auditFlushedSeq uint64
+	// auditSaveMu serializes audit.json persistence outside mu.
+	// Lock order is strictly auditSaveMu -> mu.
+	auditSaveMu sync.Mutex
 }
 
 func New(opts Options) (*Hub, error) {
@@ -823,6 +828,7 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 		h.rollbackOpen(hs, commandID, id, "save_failed")
 		return nil, err
 	}
+	h.flushAudit()
 	h.activity(c, id, "open")
 	h.publishTabs(c.WS)
 	h.broadcastCatalog()
@@ -935,6 +941,7 @@ func (h *Hub) Close() {
 	h.subs = map[*subscription]struct{}{}
 	h.mu.Unlock()
 	h.flushDownloads()
+	h.flushAudit()
 	if dead != nil {
 		_ = dead.conn.Close(websocket.StatusGoingAway, "argo stopping")
 	}

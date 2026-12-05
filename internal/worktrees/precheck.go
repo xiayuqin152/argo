@@ -106,14 +106,18 @@ func (s *Service) Precheck(ctx context.Context, projectID, baseRef string) (Prec
 		out.Git = version
 	}
 
-	var jobs []precheckJob
-	for _, repo := range repos {
+	type repoPrecheck struct {
+		job     precheckJob
+		hasJob  bool
+		warning string
+	}
+	discoverRepo := func(repo repoRef) repoPrecheck {
 		raws, err := listRaw(ctx, repo.Path)
 		if err != nil {
-			out.Warnings = append(out.Warnings, "仓库 "+repo.Path+" 读取失败："+err.Error())
-			continue
+			return repoPrecheck{warning: "仓库 " + repo.Path + " 读取失败：" + err.Error()}
 		}
 		baseName, baseSha := "", ""
+		var warn string
 		if baseRef != "" {
 			baseName = baseRef
 			if sha, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", "--end-of-options", baseRef+"^{commit}"); err == nil && sha != "" {
@@ -122,7 +126,7 @@ func (s *Service) Precheck(ctx context.Context, projectID, baseRef string) (Prec
 		} else if name, sha, err := RepoBase(ctx, repo.Path); err == nil {
 			baseName, baseSha = name, sha
 		} else {
-			out.Warnings = append(out.Warnings, "仓库 "+repo.Path+"："+err.Error())
+			warn = "仓库 " + repo.Path + "：" + err.Error()
 		}
 		job := precheckJob{repo: repo, baseName: baseName, baseSha: baseSha, sameFiles: map[string][]string{}}
 		for _, raw := range raws {
@@ -135,7 +139,34 @@ func (s *Service) Precheck(ctx context.Context, projectID, baseRef string) (Prec
 				bare: raw.Bare, missing: missing, baseName: baseName, baseCommit: baseSha,
 			})
 		}
-		jobs = append(jobs, job)
+		return repoPrecheck{job: job, hasJob: true, warning: warn}
+	}
+	repoResults := make([]repoPrecheck, len(repos))
+	if len(repos) <= 1 {
+		for i, repo := range repos {
+			repoResults[i] = discoverRepo(repo)
+		}
+	} else {
+		rsem := make(chan struct{}, precheckWorkers)
+		var rwg sync.WaitGroup
+		for i, repo := range repos {
+			rwg.Add(1)
+			rsem <- struct{}{}
+			go func(idx int, rp repoRef) {
+				defer func() { <-rsem; rwg.Done() }()
+				repoResults[idx] = discoverRepo(rp)
+			}(i, repo)
+		}
+		rwg.Wait()
+	}
+	jobs := make([]precheckJob, 0, len(repos))
+	for _, rr := range repoResults {
+		if rr.warning != "" {
+			out.Warnings = append(out.Warnings, rr.warning)
+		}
+		if rr.hasJob {
+			jobs = append(jobs, rr.job)
+		}
 	}
 
 	sem := make(chan struct{}, precheckWorkers)
@@ -193,12 +224,16 @@ func (s *Service) precheckOne(ctx context.Context, job *precheckJob, w *precheck
 	case w.head == "":
 		check.Error = "工作树没有 HEAD"
 	case supported:
-		files, err := gitx.MergeTreeCached(ctx, w.repo.Path, w.baseCommit, w.head)
-		if err != nil {
-			check.Error = oneLine(err.Error())
+		if w.head == w.baseCommit {
+			check.Clean = true
 		} else {
-			check.Clean = len(files) == 0
-			check.Conflicts = files
+			files, err := gitx.MergeTreeCached(ctx, w.repo.Path, w.baseCommit, w.head)
+			if err != nil {
+				check.Error = oneLine(err.Error())
+			} else {
+				check.Clean = len(files) == 0
+				check.Conflicts = files
+			}
 		}
 	}
 
@@ -223,31 +258,24 @@ func (s *Service) precheckOne(ctx context.Context, job *precheckJob, w *precheck
 			out.Warnings = append(out.Warnings, "工作树 "+w.path+" 的未提交改动未计入同改预警，只剩分支改动（git status 失败）："+oneLine(err.Error()))
 			mu.Unlock()
 		}
-		if w.head != "" && w.baseCommit != "" {
+		if w.head != "" && w.baseCommit != "" && w.head != w.baseCommit {
 			// The branch side of the same-file set must fail loudly: a silent
 			// fallback to uncommitted-only changes would hide committed
 			// overlaps while the answer still looked complete.
-			mb, err := gitTrim(ctx, w.repo.Path, "merge-base", w.head, w.baseCommit)
-			switch {
-			case err != nil:
+			raw, err := gitx.Run(ctx, w.repo.Path, nil, "diff", "--name-only", "-z", "--no-renames", w.baseCommit+"..."+w.head, "--")
+			if err != nil {
+				msg := oneLine(err.Error())
 				mu.Lock()
-				out.Warnings = append(out.Warnings, "工作树 "+w.path+" 的分支改动未计入同改预警，只剩未提交改动（git merge-base 失败）："+oneLine(err.Error()))
-				mu.Unlock()
-			case mb == "":
-				mu.Lock()
-				out.Warnings = append(out.Warnings, "工作树 "+w.path+" 的分支改动未计入同改预警，只剩未提交改动：找不到与基准的 merge base")
-				mu.Unlock()
-			default:
-				raw, err := gitx.Run(ctx, w.repo.Path, nil, "diff", "--name-only", "-z", "--no-renames", mb, w.head)
-				if err != nil {
-					mu.Lock()
-					out.Warnings = append(out.Warnings, "工作树 "+w.path+" 的分支改动未计入同改预警，只剩未提交改动（git diff 失败）："+oneLine(err.Error()))
-					mu.Unlock()
+				if strings.Contains(strings.ToLower(msg), "no merge base") {
+					out.Warnings = append(out.Warnings, "工作树 "+w.path+" 的分支改动未计入同改预警，只剩未提交改动（git merge-base 失败）："+msg)
 				} else {
-					for _, f := range strings.Split(string(raw), "\x00") {
-						if f != "" {
-							changed[f] = true
-						}
+					out.Warnings = append(out.Warnings, "工作树 "+w.path+" 的分支改动未计入同改预警，只剩未提交改动（git diff 失败）："+msg)
+				}
+				mu.Unlock()
+			} else {
+				for _, f := range strings.Split(string(raw), "\x00") {
+					if f != "" {
+						changed[f] = true
 					}
 				}
 			}

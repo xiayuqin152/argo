@@ -12,10 +12,35 @@ export function tableView(t, cell) {
   const numeric = numericColumns(t);
   let col = -1, dir = 1, rows = t.rows;
   const tbody = h('tbody');
+  const rowTrs = new Map();
+  for (let rIdx = 0; rIdx < t.rows.length; rIdx++) {
+    const r = t.rows[rIdx];
+    const tr = h('tr', ...t.head.map((_, i) => h('td', { class: numeric[i] ? 'num' : undefined }, ...cell(r[i] || []))));
+    let list = rowTrs.get(r);
+    if (!list) { list = []; rowTrs.set(r, list); }
+    list.push(tr);
+  }
   const ths = t.head.map((c, i) => h('th', { scope: 'col', class: numeric[i] ? 'num' : undefined },
     h('button.md-sort', { type: 'button', title: '按这一列排序', onclick: () => { dir = col === i ? -dir : 1; col = i; rows = sortRows(t, i, dir); paint(); } }, ...cell(c))));
   function paint() {
-    tbody.replaceChildren(...rows.map((r) => h('tr', ...t.head.map((_, i) => h('td', { class: numeric[i] ? 'num' : undefined }, ...cell(r[i] || []))))));
+    const frag = document.createDocumentFragment();
+    const cursors = rowTrs.size < rows.length ? new Map() : null;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const list = rowTrs.get(r);
+      let tr;
+      if (list) {
+        if (list.length === 1) tr = list[0];
+        else {
+          const used = cursors?.get(r) || 0;
+          tr = list[used];
+          cursors?.set(r, used + 1);
+        }
+      }
+      if (!tr) tr = h('tr', ...t.head.map((_, j) => h('td', { class: numeric[j] ? 'num' : undefined }, ...cell(r[j] || []))));
+      frag.appendChild(tr);
+    }
+    tbody.replaceChildren(frag);
     ths.forEach((th, i) => th.setAttribute('aria-sort', i === col ? (dir > 0 ? 'ascending' : 'descending') : 'none'));
   }
   paint();

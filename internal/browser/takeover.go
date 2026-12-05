@@ -56,6 +56,7 @@ func (h *Hub) releaseIdleTakeover(ws, tab string) bool {
 	}
 	h.auditTakeoverLocked(hs, t, false)
 	h.mu.Unlock()
+	h.flushAudit()
 	h.publishEvent(ws, map[string]any{"type": "takeover", "tab": tab, "active": false})
 	h.publishTabs(ws)
 	h.broadcastCatalog()

@@ -84,7 +84,7 @@ func (s *Service) externalEntries(ctx context.Context, p workspace.Project, repo
 			warnings = append(warnings, fmt.Sprintf("扫描根 %s 无法读取：%v", root, err))
 			continue
 		}
-		warnings = append(warnings, scanExternalRoot(real, projectCommons, taskPaths, saved, state, found)...)
+		warnings = append(warnings, scanExternalRoot(ctx, real, projectCommons, taskPaths, saved, state, found)...)
 	}
 	// Saved records come first: even when their scan root was removed or the
 	// directory is gone they stay listed, so the user can release them.
@@ -94,8 +94,8 @@ func (s *Service) externalEntries(ctx context.Context, p workspace.Project, repo
 			continue
 		}
 		e := ExternalEntry{Path: ext.Path, State: externalState(ext)}
-		if c, err := discover.Inspect(ext.Path); err == nil && c.Linked {
-			fillExternal(&e, c, ext.Path, "")
+		if c, head, err := discover.InspectWithHead(ext.Path); err == nil && c.Linked {
+			fillExternalWithHead(&e, c, head, "")
 		} else {
 			e.Missing = true
 			e.Error = "目录不存在或不是 Git 工作树"
@@ -122,8 +122,8 @@ func externalState(ext workspace.ExternalWorktree) string {
 // is never descended into; a main checkout's own worktrees are read from its
 // registration files instead, which is what makes a repository itself a
 // useful scan root.
-func scanExternalRoot(root string, projectCommons, taskPaths, saved map[string]bool, state map[string]string, found map[string]ExternalEntry) []string {
-	add := func(path string) {
+func scanExternalRoot(ctx context.Context, root string, projectCommons, taskPaths, saved map[string]bool, state map[string]string, found map[string]ExternalEntry) []string {
+	addInspected := func(path string, inspected *discover.Checkout, head *discover.GitHead) {
 		key := paths.Canonical(path)
 		if _, ok := found[key]; ok {
 			return
@@ -131,20 +131,35 @@ func scanExternalRoot(root string, projectCommons, taskPaths, saved map[string]b
 		if saved[key] || taskPaths[key] {
 			return
 		}
-		c, err := discover.Inspect(key)
-		if err != nil || !c.Linked || projectCommons[c.Common] || !checkoutInScanRoot(root, c) {
+		var c discover.Checkout
+		var h discover.GitHead
+		if inspected != nil && head != nil {
+			c = *inspected
+			c.Path = key
+			h = *head
+		} else {
+			var err error
+			c, h, err = discover.InspectWithHead(key)
+			if err != nil {
+				return
+			}
+		}
+		if !c.Linked || projectCommons[c.Common] || !checkoutInScanRoot(root, c) {
 			return
 		}
 		e := ExternalEntry{Path: key, ScanRoot: root, State: state[key]}
 		if e.State == "" {
 			e.State = workspace.ExternalHidden
 		}
-		fillExternal(&e, c, key, root)
+		fillExternalWithHead(&e, c, h, root)
 		found[key] = e
 	}
 	dirs := 0
 	stopped := false
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return fs.SkipAll
+		}
 		if err != nil {
 			// An unreadable child is skipped; the root's own failure is the
 			// caller's error and is reported there.
@@ -158,36 +173,46 @@ func scanExternalRoot(root string, projectCommons, taskPaths, saved map[string]b
 			if relErr == nil && strings.Count(rel, string(filepath.Separator)) >= scanMaxDepth {
 				return fs.SkipDir
 			}
+			switch d.Name() {
+			case ".git", "node_modules", ".build", ".cache", "__pycache__", ".venv":
+				return fs.SkipDir
+			case "target", "dist", "build", "vendor", "venv":
+				if _, statErr := os.Lstat(filepath.Join(path, ".git")); statErr != nil {
+					return fs.SkipDir
+				}
+			}
 		}
 		dirs++
 		if dirs > scanMaxDirs {
 			stopped = true
 			return fs.SkipAll
 		}
-		switch d.Name() {
-		case ".git", "node_modules":
-			return fs.SkipDir
+		if path == root {
+			switch d.Name() {
+			case ".git", "node_modules":
+				return fs.SkipDir
+			}
 		}
 		if _, statErr := os.Lstat(filepath.Join(path, ".git")); statErr != nil {
 			return nil // an ordinary directory: keep looking below it
 		}
-		c, inspectErr := discover.Inspect(path)
+		c, head, inspectErr := discover.InspectWithHead(path)
 		if inspectErr != nil {
 			// Something named .git is here but it is not a usable checkout;
 			// never walk into it (a backup, an interrupted clone).
 			return fs.SkipDir
 		}
 		if c.Linked {
-			add(path)
+			addInspected(path, &c, &head)
 			return fs.SkipDir
 		}
 		for _, wt := range worktreesOf(c.Common) {
-			add(wt)
+			addInspected(wt, nil, nil)
 		}
 		return fs.SkipDir
 	})
 	var warnings []string
-	if err != nil && !errors.Is(err, fs.SkipAll) {
+	if err != nil && !errors.Is(err, fs.SkipAll) && (ctx == nil || ctx.Err() == nil) {
 		warnings = append(warnings, fmt.Sprintf("扫描根 %s 读取失败：%v", root, err))
 	}
 	if stopped {
@@ -234,11 +259,16 @@ func worktreesOf(common string) []string {
 
 // fillExternal reads the checkout's branch/HEAD without git.
 func fillExternal(e *ExternalEntry, c discover.Checkout, path, root string) {
+	head, _ := discover.ReadHead(path)
+	fillExternalWithHead(e, c, head, root)
+}
+
+func fillExternalWithHead(e *ExternalEntry, c discover.Checkout, head discover.GitHead, root string) {
 	e.Repo = c.Root().Repo
 	if e.Repo != "" {
 		e.RepoName = filepath.Base(e.Repo)
 	}
-	if head, err := discover.ReadHead(path); err == nil {
+	if head.Branch != "" || head.Detached {
 		e.Branch, e.Detached, e.Commit = head.Branch, head.Detached, head.Commit
 	}
 	if root != "" {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"sync"
 )
 
@@ -50,9 +51,14 @@ func OnTextRewritten(fn func()) func() {
 // TextRewritten tells every registered owner.
 func TextRewritten() {
 	rewritten.mu.Lock()
-	fns := make([]func(), 0, len(rewritten.fns))
-	for _, fn := range rewritten.fns {
-		fns = append(fns, fn)
+	ids := make([]int, 0, len(rewritten.fns))
+	for id := range rewritten.fns {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	fns := make([]func(), 0, len(ids))
+	for _, id := range ids {
+		fns = append(fns, rewritten.fns[id])
 	}
 	rewritten.mu.Unlock()
 	for _, fn := range fns {

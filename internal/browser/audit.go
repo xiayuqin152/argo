@@ -81,6 +81,11 @@ func (h *Hub) loadAudit() error {
 // previous connections. The caller never receives the Hub's mutable slice.
 func (h *Hub) AuditEvents(from, to time.Time) ([]AuditEvent, error) {
 	h.mu.Lock()
+	for h.auditDirtySeq > h.auditFlushedSeq {
+		h.mu.Unlock()
+		h.flushAudit()
+		h.mu.Lock()
+	}
 	defer h.mu.Unlock()
 	if h.auditErr != nil {
 		return nil, h.auditErr
@@ -107,9 +112,10 @@ func (h *Hub) newAuditLocked(hs *host, c Caller, tab, action, rawURL string) Aud
 
 // appendAuditLocked accepts only the live, ready native browser connection.
 // All event content is constructed from server-checked transitions, never from
-// an Agent-supplied JSON event. h.mu is held through the atomic state write.
+// an Agent-supplied JSON event. Disk persistence is coalesced outside h.mu via
+// flushAudit (serialized by auditSaveMu).
 func (h *Hub) appendAuditLocked(hs *host, events ...AuditEvent) {
-	if h.host != hs || !hs.ready || hs.hostID == "" || len(events) == 0 {
+	if hs == nil || h.host != hs || !hs.ready || hs.hostID == "" || len(events) == 0 {
 		return
 	}
 	ev := events
@@ -121,12 +127,43 @@ func (h *Hub) appendAuditLocked(hs *host, events ...AuditEvent) {
 	copy(items, h.audit[len(h.audit)-keep:])
 	copy(items[keep:], ev)
 	h.audit = items
-	if err := auditKind.Write(filepath.Join(h.layout.State, "audit.json"), auditFile{Version: 1, Items: items}); err != nil {
-		h.auditErr = fmt.Errorf("浏览器审计写入失败：%w", err)
-		log.Print(h.auditErr)
+	h.auditDirtySeq++
+}
+
+func (h *Hub) flushAudit() {
+	h.auditSaveMu.Lock()
+	defer h.auditSaveMu.Unlock()
+
+	h.mu.Lock()
+	seq := h.auditDirtySeq
+	if seq <= h.auditFlushedSeq {
+		h.mu.Unlock()
 		return
 	}
-	h.auditErr = nil
+	items := h.audit
+	stateDir := h.layout.State
+	h.mu.Unlock()
+
+	if stateDir == "" {
+		h.mu.Lock()
+		if seq > h.auditFlushedSeq {
+			h.auditFlushedSeq = seq
+		}
+		h.mu.Unlock()
+		return
+	}
+	err := auditKind.Write(filepath.Join(stateDir, "audit.json"), auditFile{Version: 1, Items: items})
+	h.mu.Lock()
+	if err != nil {
+		h.auditErr = fmt.Errorf("浏览器审计写入失败：%w", err)
+		log.Print(h.auditErr)
+	} else {
+		h.auditErr = nil
+	}
+	if seq > h.auditFlushedSeq {
+		h.auditFlushedSeq = seq
+	}
+	h.mu.Unlock()
 }
 
 func (h *Hub) auditLocked(hs *host, c Caller, tab, action, rawURL string) {
@@ -156,8 +193,8 @@ func (h *Hub) queueCatalogAuditLocked(c Caller, t *Tab, action string) {
 
 func (h *Hub) handleCatalogApplied(hs *host, m hostMessage) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.host != hs || !hs.ready || hs.hostID == "" || m.HostID != hs.hostID || m.Revision > h.state.Revision {
+		h.mu.Unlock()
 		return
 	}
 	var accepted []AuditEvent
@@ -171,6 +208,10 @@ func (h *Hub) handleCatalogApplied(hs *host, m hostMessage) {
 	}
 	h.appendAuditLocked(hs, accepted...)
 	hs.catalogAudit = kept
+	h.mu.Unlock()
+	if len(accepted) > 0 {
+		h.flushAudit()
+	}
 }
 
 func (h *Hub) tabAuditCallerLocked(t *Tab) Caller {
@@ -185,19 +226,24 @@ func (h *Hub) tabAuditCallerLocked(t *Tab) Caller {
 }
 
 func (h *Hub) auditTakeoverLocked(hs *host, t *Tab, active bool) {
+	if hs == nil || h.host != hs || !hs.ready || hs.hostID == "" {
+		return
+	}
 	action := "release"
 	if active {
 		action = "takeover"
 	}
 	owner := h.tabAuditCallerLocked(t)
+	var batch []AuditEvent
 	if owner.Run != "" || len(t.GrantedRuns) == 0 {
-		h.auditLocked(hs, owner, t.ID, action, t.URL)
+		batch = append(batch, h.newAuditLocked(hs, owner, t.ID, action, t.URL))
 	}
 	for _, run := range t.GrantedRuns {
 		if run != owner.Run {
-			h.auditLocked(hs, Caller{WS: t.WS, Run: run}, t.ID, action, t.URL)
+			batch = append(batch, h.newAuditLocked(hs, Caller{WS: t.WS, Run: run}, t.ID, action, t.URL))
 		}
 	}
+	h.appendAuditLocked(hs, batch...)
 }
 
 type auditDownload struct{ key, action string }

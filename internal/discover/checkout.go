@@ -23,21 +23,29 @@ type Checkout struct {
 // imply Git relationships. Reading metadata outside Path does not add roots
 // or grant access to those directories.
 func Inspect(path string) (Checkout, error) {
+	c, _, err := InspectWithHead(path)
+	return c, err
+}
+
+// InspectWithHead inspects path and returns both Checkout and its parsed HEAD
+// in a single pass without opening .git/gitdir twice.
+func InspectWithHead(path string) (Checkout, GitHead, error) {
 	c := Checkout{Path: path}
 	gd, err := gitDir(path)
 	if err != nil {
-		return c, err
+		return c, GitHead{}, err
 	}
-	if _, err = ReadHead(path); err != nil {
+	head, err := readHeadFromGitDir(gd, path)
+	if err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) && !errors.Is(err, os.ErrNotExist) {
-			return c, err
+			return c, GitHead{}, err
 		}
-		return c, ErrNotCheckout
+		return c, GitHead{}, ErrNotCheckout
 	}
 	gd, err = filepath.EvalSymlinks(gd)
 	if err != nil {
-		return c, err
+		return c, GitHead{}, err
 	}
 	c.Common = gd
 	c.Primary = path
@@ -45,20 +53,20 @@ func Inspect(path string) (Checkout, error) {
 	if err == nil {
 		common := strings.TrimSpace(string(b))
 		if common == "" {
-			return c, fmt.Errorf("空 commondir: %s", gd)
+			return c, GitHead{}, fmt.Errorf("空 commondir: %s", gd)
 		}
 		if !filepath.IsAbs(common) {
 			common = filepath.Join(gd, common)
 		}
 		common, err = filepath.EvalSymlinks(common)
 		if err != nil {
-			return c, err
+			return c, GitHead{}, err
 		}
 		// The backlink distinguishes a real linked worktree from an unrelated
 		// .git file (e.g. a submodule or --separate-git-dir checkout).
 		backlink, err := os.ReadFile(filepath.Join(gd, "gitdir"))
 		if err != nil {
-			return c, err
+			return c, GitHead{}, err
 		}
 		target := strings.TrimSpace(string(backlink))
 		if !filepath.IsAbs(target) {
@@ -66,14 +74,14 @@ func Inspect(path string) (Checkout, error) {
 		}
 		real, err := filepath.EvalSymlinks(target)
 		if err != nil {
-			return c, err
+			return c, GitHead{}, err
 		}
 		own, err := filepath.EvalSymlinks(filepath.Join(path, ".git"))
 		if err != nil {
-			return c, err
+			return c, GitHead{}, err
 		}
 		if real != own {
-			return c, fmt.Errorf("worktree gitdir 不匹配: %s", path)
+			return c, GitHead{}, fmt.Errorf("worktree gitdir 不匹配: %s", path)
 		}
 		c.Common, c.Linked = common, true
 		c.Primary = common
@@ -81,16 +89,16 @@ func Inspect(path string) (Checkout, error) {
 			c.Primary = filepath.Dir(common)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return c, err
+		return c, GitHead{}, err
 	}
 	if !c.Linked {
 		fi, err := os.Stat(filepath.Join(gd, "worktrees"))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return c, err
+			return c, GitHead{}, err
 		}
 		c.HasWorktrees = err == nil && fi.IsDir()
 	}
-	return c, nil
+	return c, head, nil
 }
 
 // Root describes only the selected checkout. Repository identity is an

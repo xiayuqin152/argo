@@ -11,6 +11,9 @@ import SwiftUI
 enum MacCapOnboarding {
     private static let doneKey = "loom.maccap.onboarded"
     private static var window: NSWindow?
+    private static var closeObserver: NSObjectProtocol?
+    private static var activeObserver: NSObjectProtocol?
+    private static var model: OnboardingModel?
 
     static var done: Bool { UserDefaults.standard.bool(forKey: doneKey) }
 
@@ -20,25 +23,95 @@ enum MacCapOnboarding {
 
     static func show() {
         if let window {
+            model?.refresh()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let view = OnboardingView { close() }
+        let state = OnboardingModel()
+        let view = OnboardingView(model: state) { close() }
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))
         window.title = "开启 Mac 能力需要的系统权限"
         window.styleMask = [.titled, .closable]
         window.isReleasedWhenClosed = false
         window.center()
         self.window = window
+        self.model = state
+        state.startPollingIfNeeded()
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak window] _ in
+            MainActor.assumeIsolated {
+                guard let window else { return }
+                teardown(closing: window)
+            }
+        }
+        activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                model?.refresh()
+            }
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private static func close() {
         UserDefaults.standard.set(true, forKey: doneKey)
-        window?.close()
+        if let current = window {
+            current.close()
+            teardown(closing: current)
+        }
+    }
+
+    private static func teardown(closing: NSWindow) {
+        guard closing === window else { return }
+        model?.stop()
+        model = nil
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        closeObserver = nil
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        activeObserver = nil
+        closing.contentViewController = nil
         window = nil
+    }
+}
+
+@MainActor
+private final class OnboardingModel: ObservableObject {
+    @Published var accessibility = MacCapPermissions.accessibility
+    @Published var screen = MacCapPermissions.screenRecording
+    private var timer: Timer?
+
+    func startPollingIfNeeded() {
+        guard !accessibility || !screen else {
+            stop()
+            return
+        }
+        guard timer == nil else { return }
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        t.tolerance = 0.25
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func refresh() {
+        let nextAX = MacCapPermissions.accessibility
+        let nextSR = MacCapPermissions.screenRecording
+        if nextAX != accessibility || nextSR != screen {
+            accessibility = nextAX
+            screen = nextSR
+            NotificationCenter.default.post(name: MacCapPermissions.didChangeNotification, object: nil)
+        }
+        if nextAX && nextSR {
+            stop()
+        } else if timer == nil {
+            startPollingIfNeeded()
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
     }
 }
 
@@ -66,12 +139,12 @@ enum MacCapPermissions {
 }
 
 private struct OnboardingView: View {
+    @ObservedObject var model: OnboardingModel
     let finish: () -> Void
-    @State private var accessibility = MacCapPermissions.accessibility
-    @State private var screen = MacCapPermissions.screenRecording
-    private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        let accessibility = model.accessibility
+        let screen = model.screen
         VStack(alignment: .leading, spacing: 16) {
             Text("远程上的 Agent 将可以操作这台 Mac").font(.title3.weight(.semibold))
             Text("文件、剪贴板、通知和打开网址不需要额外权限。读取窗口内容、点按按钮需要「辅助功能」；截取窗口画面需要「屏幕录制」。只能由你在系统设置里勾选 Argo，勾选后这里会自动变成已授予。")
@@ -93,15 +166,6 @@ private struct OnboardingView: View {
         }
         .padding(20)
         .frame(width: 520)
-        .onReceive(poll) { _ in
-            let nextAX = MacCapPermissions.accessibility
-            let nextSR = MacCapPermissions.screenRecording
-            if nextAX != accessibility || nextSR != screen {
-                accessibility = nextAX
-                screen = nextSR
-                NotificationCenter.default.post(name: MacCapPermissions.didChangeNotification, object: nil)
-            }
-        }
     }
 
     private func row(_ title: String, detail: String, granted: Bool, open: @escaping () -> Void) -> some View {

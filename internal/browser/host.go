@@ -239,6 +239,7 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		h.flushDownloads()
 	}
 	if old != nil {
+		h.flushAudit()
 		go func(prev *host) {
 			_ = prev.send(context.Background(), map[string]string{"type": "replaced", "reason": "replaced"})
 			prev.conn.Close(4000, "replaced")
@@ -252,7 +253,11 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	hs.outMu.Lock()
 	hs.sentRevision = hello["revision"].(uint64)
 	hs.outMu.Unlock()
-	hs.readyStop = h.after(10*time.Second, func() { h.readyTimeout(hs) })
+	h.mu.Lock()
+	if h.host == hs && !hs.ready {
+		hs.readyStop = h.after(10*time.Second, func() { h.readyTimeout(hs) })
+	}
+	h.mu.Unlock()
 	go h.pingHost(ctx, hs)
 	h.publishHost()
 
@@ -388,6 +393,7 @@ func (h *Hub) detachHost(hs *host, reason string) {
 		h.flushDownloads()
 	}
 	if current {
+		h.flushAudit()
 		h.publishHost()
 	}
 }
@@ -458,6 +464,7 @@ func (h *Hub) readyTimeout(hs *host) {
 	if dlDirty {
 		h.flushDownloads()
 	}
+	h.flushAudit()
 	h.publishHost()
 	_ = hs.conn.Close(websocket.StatusPolicyViolation, "ready timeout")
 }
@@ -559,6 +566,7 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 		if dlDirty {
 			h.flushDownloads()
 		}
+		h.flushAudit()
 		_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": true, "token": m.Token, "workspace": m.Workspace, "expiresAt": expires.UTC().Format(time.RFC3339Nano), "reason": ""})
 		for _, r := range allowed {
 			h.cancelGrantPrompt(r, "granted")
@@ -579,6 +587,7 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 			if dlDirty {
 				h.flushDownloads()
 			}
+			h.flushAudit()
 			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "expired"})
 			h.publishHost()
 			return
@@ -605,6 +614,7 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 		if dlDirty {
 			h.flushDownloads()
 		}
+		h.flushAudit()
 		_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": m.Reason})
 		h.publishHost()
 	case "state":
@@ -645,6 +655,7 @@ func (h *Hub) expireGrant(hs *host, token string) {
 	if dlDirty {
 		h.flushDownloads()
 	}
+	h.flushAudit()
 	_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "expired"})
 	h.publishHost()
 }
@@ -674,7 +685,13 @@ func (h *Hub) handleState(hs *host, m hostMessage) {
 		h.mu.Unlock()
 		return
 	}
+	oldURL := t.URL
+	oldTitle := t.Title
+	oldLoading := t.Loading
+	oldBack := t.CanGoBack
+	oldForward := t.CanGoForward
 	oldTakeover := t.Takeover
+	oldWaiting := t.AgentWaiting
 	if v, ok := m.Fields["url"].(string); ok && len(v) <= 8192 && (strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") || v == "about:blank") {
 		t.URL = v
 	}
@@ -695,12 +712,15 @@ func (h *Hub) handleState(hs *host, m hostMessage) {
 	}
 	ws := t.WS
 	takeover := t.Takeover
-	err := h.saveLocked()
-	if err != nil {
-		h.mu.Unlock()
-		h.publishEvent(ws, map[string]any{"type": "notice", "tab": id, "code": "persistence_failed", "message": err.Error()})
-		h.broadcastCatalog()
-		return
+	persistedChanged := t.URL != oldURL || t.Title != oldTitle || takeover != oldTakeover
+	anyChanged := persistedChanged || t.Loading != oldLoading || t.CanGoBack != oldBack || t.CanGoForward != oldForward || t.AgentWaiting != oldWaiting
+	if persistedChanged {
+		if err := h.saveLocked(); err != nil {
+			h.mu.Unlock()
+			h.publishEvent(ws, map[string]any{"type": "notice", "tab": id, "code": "persistence_failed", "message": err.Error()})
+			h.broadcastCatalog()
+			return
+		}
 	}
 	hs.seq[id] = m.Seq
 	changedTakeover := oldTakeover != takeover
@@ -710,9 +730,12 @@ func (h *Hub) handleState(hs *host, m hostMessage) {
 	}
 	h.mu.Unlock()
 	if changedTakeover {
+		h.flushAudit()
 		h.publishEvent(ws, map[string]any{"type": "takeover", "tab": id, "active": takeover})
 	}
-	h.publishTabs(ws)
+	if anyChanged {
+		h.publishTabs(ws)
+	}
 }
 
 func (h *Hub) handleClosed(hs *host, m hostMessage) {
@@ -866,6 +889,7 @@ func (h *Hub) handleAdopt(hs *host, m hostMessage) {
 		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "failed", "error": err.Error()})
 		return
 	}
+	h.flushAudit()
 	reply(map[string]any{"type": "adopted", "requestId": m.RequestID, "epoch": hs.epoch, "provisional": m.Provisional, "tab": tab})
 	h.publishTabs(ws)
 	h.broadcastCatalog()
@@ -972,7 +996,11 @@ func (h *Hub) handleUI(hs *host, m hostMessage) {
 		err = fault(400, "usage", "未知的 ui action")
 	}
 	rev := h.state.Revision
+	auditDirty := h.auditDirtySeq > h.auditFlushedSeq
 	h.mu.Unlock()
+	if auditDirty {
+		h.flushAudit()
+	}
 	if err != nil {
 		reply(false, rev, faultCode(err), err.Error())
 		h.publishTabs(ws)
@@ -1020,9 +1048,13 @@ func (h *Hub) handleEvent(hs *host, m hostMessage) {
 			dlDirty = h.downloadEventLocked(hs, ws, id, t, m)
 		}
 	}
+	auditDirty := h.auditDirtySeq > h.auditFlushedSeq
 	h.mu.Unlock()
 	if dlDirty {
 		h.flushDownloads()
+	}
+	if auditDirty {
+		h.flushAudit()
 	}
 	out := map[string]any{"type": m.Type, "tab": id}
 	switch m.Type {
@@ -1127,7 +1159,11 @@ func (h *Hub) handleReply(hs *host, m hostMessage) {
 			}
 		}
 	}
+	auditDirty := h.auditDirtySeq > h.auditFlushedSeq
 	h.mu.Unlock()
+	if auditDirty {
+		h.flushAudit()
+	}
 	rep := hostReply{ID: id, OK: m.OK, Result: m.Result, Error: m.Error, Code: m.Code}
 	if m.OK {
 		rep.parsed = obj

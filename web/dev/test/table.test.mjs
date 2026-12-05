@@ -52,3 +52,14 @@ test('TSV quotes cells that start a formula; plain signed numbers stay numbers',
   const t = { head: [cell('值')], rows: ['=HYPERLINK("http://x","点")', '@SUM(A1)', '+cmd|x', '-2+3+cmd|x', '-0.5', '+3.2%', '-1,200', '-', '普通'].map((v) => [cell(v)]) };
   assert.deepEqual(tableTSV(t).split('\n').slice(1), ["'=HYPERLINK(\"http://x\",\"点\")", "'@SUM(A1)", "'+cmd|x", "'-2+3+cmd|x", '-0.5', '+3.2%', '-1,200', '-', '普通'], 'a placeholder - is no formula');
 });
+
+test('parseCSV handles >100k rows without stack overflow and stops early at maxRows', () => {
+  const large = 'id,label\n' + Array.from({ length: 100000 }, (_, i) => `${i},"row_${i}"`).join('\n');
+  const parsed = parseCSV(large, { maxRows: 500 });
+  assert.equal(parsed.rows.length, 500);
+  assert.equal(parsed.more, true);
+  assert.deepEqual(parsed.rows[0].map(cellText), ['0', 'row_0']);
+  assert.deepEqual(parsed.rows[499].map(cellText), ['499', 'row_499']);
+  assert.deepEqual(plain(parseCSV('a\n1\n"', { maxRows: 1 })), { head: ['a'], rows: [['1']], more: false });
+  assert.deepEqual(plain(parseCSV('a\n1\n""', { maxRows: 1 })), { head: ['a'], rows: [['1']], more: false });
+});

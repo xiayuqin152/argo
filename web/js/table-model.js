@@ -45,26 +45,61 @@ function measure(v) {
 // layer right-aligns them and sorts them as numbers.
 export function numericColumns(t) {
   return t.head.map((_, i) => {
-    const filled = t.rows.map((r) => value(r[i])).filter((v) => !EMPTY.test(v));
-    return filled.length > 0 && filled.every((v) => NUMBER.test(v));
+    let hasFilled = false;
+    for (let r = 0; r < t.rows.length; r++) {
+      const v = value(t.rows[r][i]);
+      if (EMPTY.test(v)) continue;
+      if (!NUMBER.test(v)) return false;
+      hasFilled = true;
+    }
+    return hasFilled;
   });
 }
+
+const zhCollator = new Intl.Collator('zh');
 
 // sortRows orders the rows by column col (dir 1 or -1); empty cells go last
 // either way. The table itself is not changed.
 // A number column sorts by value once its units are converted (850 ms
 // before 1.2 s); when they are of different kinds it sorts as text.
 export function sortRows(t, col, dir) {
-  const filled = t.rows.map((r) => value(r[col])).filter((v) => !EMPTY.test(v));
-  const dims = new Set(filled.map((v) => measure(v).dim));
-  const byValue = numericColumns(t)[col] && dims.size === 1;
-  return t.rows.map((r, i) => ({ r, i })).sort((a, b) => {
-    const x = value(a.r[col]), y = value(b.r[col]);
-    const ex = EMPTY.test(x), ey = EMPTY.test(y);
-    if (ex || ey) return ex === ey ? a.i - b.i : ex ? 1 : -1;
-    const c = byValue ? measure(x).n - measure(y).n : x.localeCompare(y, 'zh');
+  const inBounds = col >= 0 && col < t.head.length;
+  const nRows = t.rows.length;
+  const entries = new Array(nRows);
+  let allNumeric = inBounds;
+  let hasFilled = false;
+  let singleDim = null;
+  for (let i = 0; i < nRows; i++) {
+    const r = t.rows[i];
+    const v = value(r[col]);
+    const empty = EMPTY.test(v);
+    let n = 0;
+    if (!empty) {
+      hasFilled = true;
+      if (allNumeric) {
+        const m = NUMBER.exec(v);
+        if (!m) {
+          allNumeric = false;
+        } else {
+          const unit = (m[1] || '').toLowerCase();
+          const [dim, factor] = UNITS[unit] || [unit, 1];
+          if (singleDim === null) singleDim = dim;
+          else if (singleDim !== dim) allNumeric = false;
+          if (allNumeric) n = toNumber(v) * factor;
+        }
+      }
+    }
+    entries[i] = { r, i, v, empty, n };
+  }
+  const byValue = hasFilled && allNumeric;
+  entries.sort((a, b) => {
+    if (a.empty || b.empty) return a.empty === b.empty ? a.i - b.i : a.empty ? 1 : -1;
+    const c = byValue ? a.n - b.n : zhCollator.compare(a.v, b.v);
     return c * dir || a.i - b.i;
-  }).map((x) => x.r);
+  });
+  const out = new Array(nRows);
+  for (let i = 0; i < nRows; i++) out[i] = entries[i].r;
+  return out;
 }
 
 // ---------- CSV / TSV (FT3-04) ----------
@@ -77,27 +112,48 @@ const textCell = (text) => [{ type: 'text', text }];
 // record is the header; at most maxRows rows follow, more says some did not.
 export function parseCSV(text, { sep = ',', complete = true, maxRows = 500 } = {}) {
   const records = [];
-  let rec = [], field = '', quoted = false, i = 0;
+  let rec = [], field = '', quoted = false, i = 0, moreFromLimit = false;
   const s = String(text || '');
+  const limit = Number.isFinite(maxRows) ? Math.max(0, maxRows) + 1 : Infinity;
   const endField = () => { rec.push(field); field = ''; };
   const endRecord = () => { endField(); records.push(rec); rec = []; };
   while (i < s.length) {
-    const c = s[i];
     if (quoted) {
-      if (c === '"' && s[i + 1] === '"') { field += '"'; i += 2; continue; }
-      if (c === '"') { quoted = false; i++; continue; }
-      field += c; i++; continue;
+      const q = s.indexOf('"', i);
+      if (q < 0) { field += s.slice(i); i = s.length; break; }
+      if (q > i) field += s.slice(i, q);
+      if (s[q + 1] === '"') { field += '"'; i = q + 2; continue; }
+      quoted = false; i = q + 1; continue;
     }
+    const c = s[i];
     if (c === '"' && field === '') { quoted = true; i++; continue; }
     if (c === sep) { endField(); i++; continue; }
-    if (c === '\n' || c === '\r') { endRecord(); i += c === '\r' && s[i + 1] === '\n' ? 2 : 1; continue; }
+    if (c === '\n' || c === '\r') {
+      endRecord();
+      i += c === '\r' && s[i + 1] === '\n' ? 2 : 1;
+      if (records.length >= limit) {
+        if (!complete) break;
+        if (i < s.length) {
+          moreFromLimit = !(s[i] === '"' && (i + 1 === s.length || (s[i + 1] === '"' && i + 2 === s.length)));
+        }
+        field = ''; rec = [];
+        break;
+      }
+      continue;
+    }
     field += c; i++;
   }
   // A record ends at a line break outside quotes, so every ended record is
   // whole; what follows the last one is a partial record in a cut head.
-  if (complete && (field !== '' || rec.length)) endRecord();
-  const width = Math.max(0, ...records.map((r) => r.length));
+  if (complete && records.length < limit && (field !== '' || rec.length)) endRecord();
+  let width = 0;
+  for (let k = 0; k < records.length; k++) {
+    if (records[k].length > width) width = records[k].length;
+  }
   const pad = (r) => Array.from({ length: width }, (_, j) => textCell(r[j] ?? ''));
-  const [head = [], ...body] = records;
-  return { head: pad(head), rows: body.slice(0, maxRows).map(pad), more: body.length > maxRows || !complete };
+  const head = records.length ? records[0] : [];
+  const bodyLen = Math.max(0, Math.min(records.length - 1, maxRows));
+  const outRows = new Array(bodyLen);
+  for (let k = 0; k < bodyLen; k++) outRows[k] = pad(records[k + 1]);
+  return { head: pad(head), rows: outRows, more: moreFromLimit || records.length - 1 > maxRows || !complete };
 }
