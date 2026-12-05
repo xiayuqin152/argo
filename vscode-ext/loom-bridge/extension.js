@@ -691,6 +691,7 @@ const hashOf = (bytes) => require('crypto').createHash('sha1').update(bytes).dig
 const bytesOf = async (doc, text = doc.getText()) => Buffer.from(await vscode.workspace.encode(text, { uri: doc.uri, encoding: doc.encoding }));
 function saveStarted(doc) {
   const key = doc.uri.toString();
+  saving.get(key)?.open();
   let release;
   const s = { gate: new Promise((r) => { release = r; }), texts: [doc.getText()] };
   s.open = () => { clearTimeout(timer); if (saving.get(key) === s) saving.delete(key); release(); };
@@ -702,7 +703,7 @@ async function saveDone(doc) {
   const key = doc.uri.toString();
   const s = saving.get(key) || saveStarted(doc);
   try {
-    const texts = doc.isDirty ? s.texts : [doc.getText()];
+    const texts = [...new Set(doc.isDirty ? s.texts : [doc.getText()])];
     const hashes = [...new Set(await Promise.all(texts.map(async (t) => hashOf(await bytesOf(doc, t)))))];
     ownWrites.set(key, [hashes, (ownWrites.get(key) || [])[0] || []]);
   } catch (e) { log(`saved bytes of ${doc.uri.fsPath}: ${e.message}`); }
@@ -1255,21 +1256,24 @@ async function activate(context) {
   if (vscode.workspace.createFileSystemWatcher) {
     const watcher = vscode.workspace.createFileSystemWatcher('**/*', false, false, false);
     context.subscriptions.push(watcher, watcher.onDidChange((uri) => { diskChanged(uri); }));
-    if (watcher.onDidCreate) context.subscriptions.push(watcher.onDidCreate((uri) => { if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath); }));
-    if (watcher.onDidDelete) context.subscriptions.push(watcher.onDidDelete((uri) => { if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath); }));
+    if (watcher.onDidCreate) context.subscriptions.push(watcher.onDidCreate((uri) => { if (markdown.hasCachedFileStat() && isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath); }));
+    if (watcher.onDidDelete) context.subscriptions.push(watcher.onDidDelete((uri) => { if (markdown.hasCachedFileStat() && isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath); }));
   }
   if (vscode.workspace.onDidCreateFiles) {
     context.subscriptions.push(vscode.workspace.onDidCreateFiles((e) => {
+      if (!markdown.hasCachedFileStat()) return;
       for (const uri of e.files || []) if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath);
     }));
   }
   if (vscode.workspace.onDidDeleteFiles) {
     context.subscriptions.push(vscode.workspace.onDidDeleteFiles((e) => {
+      if (!markdown.hasCachedFileStat()) return;
       for (const uri of e.files || []) if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath);
     }));
   }
   if (vscode.workspace.onDidRenameFiles) {
     context.subscriptions.push(vscode.workspace.onDidRenameFiles((e) => {
+      if (!markdown.hasCachedFileStat()) return;
       for (const f of e.files || []) {
         if (isFileLike(f.oldUri)) markdown.invalidateFileStatCache(f.oldUri.fsPath);
         if (isFileLike(f.newUri)) markdown.invalidateFileStatCache(f.newUri.fsPath);

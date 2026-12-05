@@ -88,8 +88,17 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
   bodyEl = h('div.ov-body');
   filtersEl = h('div.ov-filters', { role: 'group', 'aria-label': '过滤 Agent' });
   stopAllBtn = h('button.btn.sm', { type: 'button', hidden: true, title: '选择要打断的运行中 Agent（可多选）', onclick: () => openInterruptPicker() }, icon('stop'), '打断…');
+  const applyQueryDebounced = debounce(() => {
+    if (!open) return;
+    query = filterEl.value.trim();
+    render();
+  }, 60);
+  scheduledUpdates.push(applyQueryDebounced);
   filterEl = h('input.ov-filter', { type: 'search', placeholder: '筛选（直接打字）', 'aria-label': '筛选 Agent：标题、工作区、上下文或当前动作', spellcheck: 'false',
-    oninput: () => { query = filterEl.value.trim(); render(); } });
+    oninput: () => {
+      if (agents.length > 60) applyQueryDebounced();
+      else { applyQueryDebounced.cancel(); query = filterEl.value.trim(); render(); }
+    } });
   bindImeGuard(filterEl, ime);
   sortEl = h('select.ov-sort', { 'aria-label': '排序', title: '排序（只对这次打开有效）', onchange: () => { sortBy = sortEl.value; render(); } },
     ...SORTS.map((x) => h('option', { value: x.key }, x.label)));
@@ -151,7 +160,7 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
   observe(['hosts'], () => {
     refreshScopeOptions();
     render();
-    load();
+    load({ forceAll: false });
   }, 100);
   observe(['workspace', 'workspace-updated', 'workspace-lists'], render, 0);
   document.addEventListener('visibilitychange', () => {

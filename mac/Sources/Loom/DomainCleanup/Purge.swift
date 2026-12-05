@@ -51,18 +51,24 @@ enum DomainPurge {
             }
             await purge(WKWebsiteDataStore.default(), domains, into: &result)
         }
-        if scope.keychain { result.keychain = purgeKeychain(domains, errors: &result.errors) }
+        if scope.keychain {
+            let (removed, keychainErrors) = await Task.detached(priority: .userInitiated) {
+                purgeKeychainSync(domains)
+            }.value
+            result.keychain = removed
+            result.errors.append(contentsOf: keychainErrors)
+        }
         return result
     }
 
     // MARK: Matching
 
-    static func matches(_ host: String, _ domains: [String]) -> Bool {
+    nonisolated static func matches(_ host: String, _ domains: [String]) -> Bool {
         DomainCleanupRequest.matches(host, domains: domains)
     }
 
     /// 文本里是否出现某个内部域名（钥匙串条目的服务名、账号、标签常是 URL 或 "host:port"）。
-    static func mentions(_ text: String, _ domains: [String]) -> Bool {
+    nonisolated static func mentions(_ text: String, _ domains: [String]) -> Bool {
         if let host = URL(string: text)?.host, matches(host, domains) { return true }
         let tokens = text.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }
         return tokens.contains { matches(String($0), domains) }
@@ -91,8 +97,9 @@ enum DomainPurge {
     // MARK: Keychain
 
     /// 只删除 Loom 显式 internal service 命名空间中、带确认域名的条目。
-    private static func purgeKeychain(_ domains: [String], errors: inout [String]) -> Int {
+    nonisolated private static func purgeKeychainSync(_ domains: [String]) -> (Int, [String]) {
         var removed = 0
+        var errors: [String] = []
         for itemClass in [kSecClassGenericPassword, kSecClassInternetPassword] {
             let query: [String: Any] = [
                 kSecClass as String: itemClass,
@@ -118,6 +125,6 @@ enum DomainPurge {
                 else if del != errSecItemNotFound { errors.append("删除钥匙串条目失败（\(del)）") }
             }
         }
-        return removed
+        return (removed, errors)
     }
 }

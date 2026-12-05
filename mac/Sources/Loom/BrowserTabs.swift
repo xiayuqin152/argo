@@ -488,12 +488,22 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return event
         }
         installLifecycleObservers()
-        let timer = Timer(timeInterval: BrowserSleep.checkInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sleepCheck() }
+        syncSleepTimer()
+    }
+
+    private func syncSleepTimer() {
+        if !closed && container != nil && sleepBook.hasHidden {
+            guard sleepTimer == nil else { return }
+            let timer = Timer(timeInterval: BrowserSleep.checkInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sleepCheck() }
+            }
+            timer.tolerance = 10
+            RunLoop.main.add(timer, forMode: .common)
+            sleepTimer = timer
+        } else if sleepTimer != nil {
+            sleepTimer?.invalidate()
+            sleepTimer = nil
         }
-        timer.tolerance = 10
-        RunLoop.main.add(timer, forMode: .common)
-        sleepTimer = timer
     }
 
     /// `report: false` is for a host that has not connected yet: it has no
@@ -1076,6 +1086,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         crashNotes.forget(view.tabID)
         stateCoalescer.forget(tab: view.tabID)
         sleepBook.forget(view.tabID)
+        syncSleepTimer()
         release(view)
     }
 
@@ -1738,6 +1749,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 park(view)
             }
         }
+        syncSleepTimer()
     }
 
     /// Cut popup holes directly from the live view's layer. Keeping the view
@@ -1939,6 +1951,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                                          scrollX: scroll.x, scrollY: scroll.y, frame: frame)
         let hold = BrowserSleep.hold(sleepFacts(id, view: view, unsaved: unsaved))
         guard sleepBook.commit(ticket, hold: hold, record: record, now: Self.uptimeSeconds()) == .slept else { return }
+        syncSleepTimer()
         views[id] = nil
         release(view)
         pushSleeping(tab.ws)
@@ -2926,6 +2939,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func noticeUserInput(_ event: NSEvent) {
+        guard !views.isEmpty || takeoverTimer != nil else { return }
         guard let window = event.window, window === page.window else { return }
         noticeTakeoverUse(event, in: window)
         // Scrolling, pointing and pinching read the page; they never take it over.

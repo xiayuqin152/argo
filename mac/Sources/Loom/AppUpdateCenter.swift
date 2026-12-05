@@ -153,16 +153,22 @@ final class AppUpdateCenter {
         // SecCode verification can block launch. Run both off the main actor.
         let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
         let resolvedAlready = signingResolved
+        let signerAlready = signerResolved
         signingTask?.cancel()
         signingTask = Task { [weak self] in
-            let (leftovers, reason) = await Task.detached(priority: .utility) { () -> ([String], String?) in
+            let (leftovers, reason, signer) = await Task.detached(priority: .utility) { () -> ([String], String?, String?) in
                 let leftovers = AppUpdateInstaller.removeResidualStaging(in: appParent)
                 let reason = resolvedAlready ? nil : AppUpdateSigning.unavailableReason()
-                return (leftovers, reason)
+                let signer = signerAlready ? nil : AppUpdateSigning.currentSigner()
+                return (leftovers, reason, signer)
             }.value
             for path in leftovers { NSLog("Argo: 无法清理残留的更新目录 %@", path) }
             guard !Task.isCancelled, let self else { return }
             self.signingTask = nil
+            if !self.signerResolved {
+                self.signerDigest = signer
+                self.signerResolved = true
+            }
             if !self.signingResolved {
                 self.signingReason = reason
                 self.signingResolved = true
@@ -205,13 +211,16 @@ final class AppUpdateCenter {
     /// (GitHub Releases is always queried), and also whenever a new host comes online.
     private func tick() {
         agentsChanged()
-        guard signingResolved, unavailableReason == nil, checkTask == nil, installTask == nil, !flow.busy,
-              retry.ready(at: Date()) else { return }
+        guard signingResolved, unavailableReason == nil, checkTask == nil, installTask == nil, !flow.busy else { return }
         let now = Date()
-        let online = onlineSessions()
-        let unseen = online.contains { !checkedHosts.contains($0.host.hostID) }
+        guard retry.ready(at: now) else { return }
         let due = lastCheck.map { now.timeIntervalSince($0) >= checkInterval } ?? true
-        guard unseen || due else { return }
+        if !due {
+            let unseen = HostSessionCenter.shared.remoteSessions.contains {
+                $0.host.offersAppUpdates && $0.isOnline && $0.resourceRequest != nil && !checkedHosts.contains($0.hostID)
+            }
+            guard unseen else { return }
+        }
         check(manual: false)
     }
 
