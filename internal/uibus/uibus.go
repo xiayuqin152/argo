@@ -531,7 +531,7 @@ func (b *Bus) notify(ctx context.Context, req control.Request) (any, error) {
 	return res, err
 }
 
-// prune drops notifications and ids older than the window; b.mu is held.
+// prune drops notifications, ids and per-caller URL windows older than the window; b.mu is held.
 func (b *Bus) prune(now time.Time) {
 	cut := now.Add(-NotifyWindow)
 	i := 0
@@ -542,6 +542,17 @@ func (b *Bus) prune(now time.Time) {
 	for k, t := range b.keys {
 		if !t.After(cut) {
 			delete(b.keys, k)
+		}
+	}
+	for caller, list := range b.urls {
+		j := 0
+		for j < len(list) && !list[j].After(cut) {
+			j++
+		}
+		if j == len(list) {
+			delete(b.urls, caller)
+		} else if j > 0 {
+			b.urls[caller] = list[j:]
 		}
 	}
 }
@@ -666,10 +677,8 @@ func (b *Bus) url(ctx context.Context, req control.Request) (any, error) {
 	if b.urls == nil {
 		b.urls = map[string][]time.Time{}
 	}
+	b.prune(now)
 	sent := b.urls[caller]
-	for len(sent) > 0 && !sent[0].After(now.Add(-NotifyWindow)) {
-		sent = sent[1:]
-	}
 	if len(sent) >= URLLimit {
 		wait := sent[0].Add(NotifyWindow).Sub(now).Round(time.Second)
 		b.urls[caller] = sent
@@ -694,7 +703,12 @@ func (b *Bus) url(ctx context.Context, req control.Request) (any, error) {
 		cancel()
 		b.mu.Lock()
 		if s := b.urls[caller]; len(s) > 0 && s[len(s)-1].Equal(now) {
-			b.urls[caller] = s[:len(s)-1]
+			s = s[:len(s)-1]
+			if len(s) == 0 {
+				delete(b.urls, caller)
+			} else {
+				b.urls[caller] = s
+			}
 		}
 		b.mu.Unlock()
 		return res, err

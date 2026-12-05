@@ -28,7 +28,8 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := []agentCard{}
-	files := map[string][]fileView{} // workspace → its Agents' changed files
+	var changesByWS map[string][][]fileView // workspace → its Agents' changed file slices
+	hasAsk := false
 	var historyTeams *providers.ReadOnlyTeams
 	wait := time.Now().Add(firstLoadWait)
 	for run, info := range terms {
@@ -87,16 +88,26 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 				card.Scheduled.Conditions = c.Conditions
 			}
 		}
+		if card.Ask != nil {
+			hasAsk = true
+		}
+		if len(v.Changes) > 0 {
+			if changesByWS == nil {
+				changesByWS = map[string][][]fileView{}
+			}
+			changesByWS[card.WS] = append(changesByWS[card.WS], v.Changes)
+		}
 		out = append(out, card)
-		files[card.WS] = append(files[card.WS], v.Changes...)
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	var resolver symlinkResolver
-	for i := range out {
-		if ask := out[i].Ask; ask != nil {
-			ask.ChangedSince = changedSinceWith(ask.At, files[out[i].WS], &resolver)
+	if hasAsk {
+		var resolver symlinkResolver
+		for i := range out {
+			if ask := out[i].Ask; ask != nil {
+				ask.ChangedSince = changedSinceSlices(ask.At, changesByWS[out[i].WS], &resolver)
+			}
 		}
 	}
 	sortSummaries(out)

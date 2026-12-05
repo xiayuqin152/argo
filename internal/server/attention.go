@@ -433,17 +433,19 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 	if !hasLive {
 		return members
 	}
-	byID := make(map[string]model.Agent, len(snap.Agents))
-	for _, a := range snap.Agents {
-		byID[a.ID] = a
+	idxByID := make(map[string]int, len(snap.Agents))
+	for i := range snap.Agents {
+		idxByID[snap.Agents[i].ID] = i
 	}
 	activeWfs := activeWorkflowSet(snap, reset)
+	var assignIdx taskAssignIndex
+	assignIdxReady := false
 	var out []memberView
 	for i := range members {
 		if !members[i].Ask && members[i].Status != model.Active && members[i].Status != model.Waiting {
 			continue
 		}
-		a, ok := byID[members[i].ID]
+		idx, ok := idxByID[members[i].ID]
 		if !ok {
 			if !members[i].Ask {
 				continue
@@ -454,7 +456,7 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 			out[i].Ask = false
 			continue
 		}
-		reconciled, changed := reconcileMember(snap, a, activeWfs, reset, now)
+		reconciled, changed := reconcileMember(snap, snap.Agents[idx], activeWfs, reset, now)
 		wantAsk := reconciled.Ask != nil && !reconciled.Status.Ended()
 		if !changed && members[i].Ask == wantAsk && members[i].Status == reconciled.Status {
 			continue
@@ -462,11 +464,15 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 		if out == nil {
 			out = slices.Clone(members)
 		}
+		if !assignIdxReady {
+			assignIdx = newTaskAssignIndex(snap)
+			assignIdxReady = true
+		}
 		m := &out[i]
 		m.Ask = wantAsk
 		m.Status, m.Started, m.Ended = reconciled.Status, reconciled.Started, ended(reconciled)
 		m.Compacting = reconciled.Compacting
-		text, tone := memberNow(snap, reconciled, engine, now)
+		text, tone := memberNowWith(snap, reconciled, engine, now, &assignIdx)
 		if m.Task != nil && m.Task.Report != nil && m.Task.Report.Summary != "" && reconciled.Status.Ended() {
 			text = model.OneLine(m.Task.Report.Summary)
 		}
@@ -506,11 +512,13 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		upstream = s.UpstreamAttention()
 	}
 	var wsList []workspace.Workspace
+	var haveWSList bool
 	var wsMap map[string]workspace.Workspace
 	var matcher externalWorkspaceMatcher
 	if s.WS != nil {
 		if list, err := s.WS.List(); err == nil {
 			wsList = list
+			haveWSList = true
 			wsMap = make(map[string]workspace.Workspace, len(wsList))
 			for _, ws := range wsList {
 				wsMap[ws.ID] = ws
@@ -709,7 +717,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	}
 	// External questions use the unmanaged notification path. Observation
 	// belongs to page subscribers; reading attention does not scan /proc.
-	externalAgents, externalQuestions, err := s.externalAttention()
+	externalAgents, externalQuestions, err := s.externalAttentionWith(wsList, haveWSList)
 	if err != nil {
 		fail(w, err)
 		return
@@ -749,7 +757,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		}
 		return a.Run < b.Run
 	})
-	writeJSON(w, http.StatusOK, out)
+	writeConditionalJSON(w, r, out)
 }
 
 // lostAttention is a lost run's entry while it is still lost (its wrapper

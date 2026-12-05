@@ -37,7 +37,12 @@ const (
 	reconnectWindow     = 5 * time.Second
 )
 
-const maxRetainedReadBufCap = 64 << 10
+const (
+	maxRetainedReadBufCap = 64 << 10
+	maxStashedOpenBytes   = 16 << 20
+	maxReapPending        = 256
+	reapPendingTTL        = 2 * time.Minute
+)
 
 var (
 	frameDataPool1K  = sync.Pool{New: func() any { b := make([]byte, 1<<10); return &b }}
@@ -95,7 +100,9 @@ type channelSink interface {
 }
 
 type pendingRPC struct {
-	ch chan rpcEnvelope
+	ch          chan rpcEnvelope
+	reap        bool
+	abandonedAt time.Time
 }
 
 type framedConn struct {
@@ -116,6 +123,7 @@ type framedConn struct {
 
 	mu           sync.Mutex
 	pendingOpens int
+	stashedBytes int
 	stashed      map[uint32][]rawFrame
 	channels     map[uint32]channelSink
 	closeErr     error
@@ -239,12 +247,18 @@ func (fc *framedConn) dispatch(f rawFrame) {
 		rawID := string(bytes.TrimSpace(env.ID))
 		fc.pendingMu.Lock()
 		waiter := fc.pending[rawID]
+		reap := false
 		if waiter != nil {
+			reap = waiter.reap
 			delete(fc.pending, rawID)
 		}
 		fc.pendingMu.Unlock()
 		if waiter != nil {
-			waiter.ch <- env
+			if reap {
+				go fc.reapOpenedChannel(env)
+			} else {
+				waiter.ch <- env
+			}
 		}
 		return
 	}
@@ -255,9 +269,13 @@ func (fc *framedConn) dispatch(f rawFrame) {
 		// CRITICAL wire rule (b): during terminal.attach / events.subscribe,
 		// the server may emit RESIZE/DATA frames on the newly allocated channel
 		// BEFORE the channel-0 JSON-RPC reply arrives. Stash them in exact order!
-		fc.stashed[f.channel] = append(fc.stashed[f.channel], f)
-		fc.mu.Unlock()
-		return
+		need := len(f.payload) + 64
+		if fc.stashedBytes+need <= maxStashedOpenBytes {
+			fc.stashed[f.channel] = append(fc.stashed[f.channel], f)
+			fc.stashedBytes += need
+			fc.mu.Unlock()
+			return
+		}
 	}
 	if sink != nil && f.kind == FrameClose {
 		delete(fc.channels, f.channel)
@@ -278,6 +296,37 @@ func (fc *framedConn) clearStashedLocked() {
 		}
 	}
 	clear(fc.stashed)
+	fc.stashedBytes = 0
+}
+
+func (fc *framedConn) reapOpenedChannel(env rpcEnvelope) {
+	var chRes struct {
+		Channel *uint32 `json:"channel"`
+	}
+	if env.Error != nil || len(env.Result) == 0 || json.Unmarshal(env.Result, &chRes) != nil || chRes.Channel == nil || *chRes.Channel == 0 {
+		return
+	}
+	ch := *chRes.Channel
+	fc.mu.Lock()
+	early := fc.stashed[ch]
+	for _, ef := range early {
+		fc.stashedBytes -= len(ef.payload) + 64
+	}
+	delete(fc.stashed, ch)
+	if len(fc.stashed) == 0 {
+		fc.stashedBytes = 0
+	}
+	fc.mu.Unlock()
+	closedInEarly := false
+	for _, ef := range early {
+		putFrameDataBuf(ef.poolBuf)
+		if ef.kind == FrameClose {
+			closedInEarly = true
+		}
+	}
+	if !closedInEarly && !fc.closed.Load() {
+		_ = fc.writeFrame(ch, FrameClose, nil)
+	}
 }
 
 func (fc *framedConn) shutdown(err error) {
@@ -376,9 +425,24 @@ func (fc *framedConn) callOpeningChannel(
 	fc.pending[idStr] = waiter
 	fc.pendingMu.Unlock()
 
-	cleanupPending := func() {
+	cleanupPending := func(markReap bool) {
+		now := time.Now()
 		fc.pendingMu.Lock()
-		delete(fc.pending, idStr)
+		if markReap && install != nil && !fc.closed.Load() {
+			for k, p := range fc.pending {
+				if p.reap && now.Sub(p.abandonedAt) >= reapPendingTTL {
+					delete(fc.pending, k)
+				}
+			}
+			if cur := fc.pending[idStr]; cur == waiter && len(fc.pending) <= maxReapPending {
+				waiter.reap = true
+				waiter.abandonedAt = now
+			} else {
+				delete(fc.pending, idStr)
+			}
+		} else {
+			delete(fc.pending, idStr)
+		}
 		fc.pendingMu.Unlock()
 		if install != nil {
 			fc.mu.Lock()
@@ -393,7 +457,7 @@ func (fc *framedConn) callOpeningChannel(
 	err = fc.writeFrame(0, FrameData, req)
 	putReqEncoder(enc)
 	if err != nil {
-		cleanupPending()
+		cleanupPending(false)
 		return nil, err
 	}
 
@@ -416,10 +480,15 @@ func (fc *framedConn) callOpeningChannel(
 		chID, builder := install()
 		fc.mu.Lock()
 		early := fc.stashed[chID]
+		for _, ef := range early {
+			fc.stashedBytes -= len(ef.payload) + 64
+		}
 		delete(fc.stashed, chID)
 		fc.pendingOpens--
 		if fc.pendingOpens == 0 {
 			fc.clearStashedLocked()
+		} else if len(fc.stashed) == 0 {
+			fc.stashedBytes = 0
 		}
 		sink := builder(early)
 		// If early frames already ended with FrameClose, do not leave channel registered.
@@ -442,11 +511,18 @@ func (fc *framedConn) callOpeningChannel(
 		return sink, nil
 
 	case <-fc.done:
-		cleanupPending()
+		cleanupPending(false)
 		return nil, fc.errOrDisconnected()
 
 	case <-cctx.Done():
-		cleanupPending()
+		cleanupPending(true)
+		if install != nil {
+			select {
+			case env := <-waiter.ch:
+				go fc.reapOpenedChannel(env)
+			default:
+			}
+		}
 		return nil, fmt.Errorf("herdr-core %s: %w", method, cctx.Err())
 	}
 }
@@ -1421,6 +1497,9 @@ func (s *Subscription) deliver(f rawFrame) {
 				}
 			}
 			s.buf.Next(nl + 1)
+		}
+		if s.buf.Len() == 0 && s.buf.Cap() > maxRetainedReadBufCap {
+			s.buf = bytes.Buffer{}
 		}
 	case FrameClose:
 		s.serverDone = true

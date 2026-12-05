@@ -125,6 +125,13 @@ type snapshot struct {
 	Untracked []string
 }
 
+type snapshotOptions struct {
+	allowBusy        bool
+	copyIndex        bool
+	needIndexTree    bool
+	needChangedCount bool
+}
+
 // snapshot records the complete working tree in a private temporary index.
 // When allowBusy is false, an in-progress merge/rebase/cherry-pick or an
 // existing index.lock skips the repository with a *busyError instead of
@@ -137,6 +144,15 @@ func (s *Service) snapshot(ctx context.Context, repo string, allowBusy bool) (sn
 // byte copy of the user's real index (the normal, fast path: git only has to
 // hash files whose stat data changed) or empty (benchmark/comparison only).
 func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copyIndex bool) (snapshot, error) {
+	return s.snapshotOpts(ctx, repo, snapshotOptions{
+		allowBusy:        allowBusy,
+		copyIndex:        copyIndex,
+		needIndexTree:    copyIndex,
+		needChangedCount: true,
+	})
+}
+
+func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOptions) (snapshot, error) {
 	var snap snapshot
 	if err := ctx.Err(); err != nil {
 		return snap, err
@@ -182,7 +198,7 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 	}
 	snap.GitDir = gitDir
 	snap.CommonDir = commonDir
-	if !allowBusy {
+	if !opts.allowBusy {
 		if reason := gitx.BusyReason(gitDir); reason != "" {
 			return snap, &busyError{Reason: reason}
 		}
@@ -200,17 +216,19 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 	defer os.Remove(idx)
 	defer os.Remove(idx + ".lock")
 	env := []string{"GIT_INDEX_FILE=" + idx}
-	if copyIndex {
+	if opts.copyIndex {
 		// The seeded copy is the staged content: its tree is recorded before
 		// `git add -A` turns the copy into the working tree. Only an exact
 		// copy (or a repository without an index) counts; a torn or skipped
 		// copy leaves Index empty rather than recording a wrong staging area.
 		switch seedIndex(gitDir, idx) {
 		case seedCopied, seedMissing:
-			if tree, err := s.gitTextEnv(ctx, top, env, "write-tree"); err == nil {
-				snap.Index = tree
-			} else if ctx.Err() != nil {
-				return snap, ctx.Err()
+			if opts.needIndexTree {
+				if tree, err := s.gitTextEnv(ctx, top, env, "write-tree"); err == nil {
+					snap.Index = tree
+				} else if ctx.Err() != nil {
+					return snap, ctx.Err()
+				}
 			}
 		}
 	}
@@ -237,9 +255,11 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 		return snap, err
 	}
 	snap.Tree = tree
-	snap.Files, err = s.changedCount(ctx, top, env, snap.Head, tree)
-	if err != nil {
-		return snap, err
+	if opts.needChangedCount {
+		snap.Files, err = s.changedCount(ctx, top, env, snap.Head, tree)
+		if err != nil {
+			return snap, err
+		}
 	}
 	return snap, nil
 }

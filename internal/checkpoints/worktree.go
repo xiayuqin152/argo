@@ -37,6 +37,23 @@ import (
 // Lock order: globalGCMu -> Service.gcMu -> opMu -> stateMu.
 var globalGCMu sync.RWMutex
 
+var reviewCommitEnv = []string{
+	"GIT_AUTHOR_NAME=Argo Review", "GIT_AUTHOR_EMAIL=argo-review@localhost", "GIT_AUTHOR_DATE=1970-01-01T00:00:00Z",
+	"GIT_COMMITTER_NAME=Argo Review", "GIT_COMMITTER_EMAIL=argo-review@localhost", "GIT_COMMITTER_DATE=1970-01-01T00:00:00Z",
+}
+
+func (s *Service) commitReviewTree(ctx context.Context, repo, tree, head string) (string, error) {
+	args := []string{"commit-tree", tree}
+	if head != "" {
+		args = append(args, "-p", head)
+	}
+	out, err := s.git(ctx, repo, reviewCommitEnv, []byte("argo review snapshot\n"), args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 func WorktreeCommit(ctx context.Context, repo string, maxFileSize int64, override map[string]string) (commit string, oversize []string, err error) {
 	globalGCMu.RLock()
 	defer globalGCMu.RUnlock()
@@ -51,7 +68,7 @@ func WorktreeCommit(ctx context.Context, repo string, maxFileSize int64, overrid
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", nil, err
 	}
-	snap, err := s.snapshot(ctx, repo, true)
+	snap, err := s.snapshotOpts(ctx, repo, snapshotOptions{allowBusy: true, copyIndex: true})
 	if err != nil {
 		return "", nil, err
 	}
@@ -61,19 +78,52 @@ func WorktreeCommit(ctx context.Context, repo string, maxFileSize int64, overrid
 			return "", nil, err
 		}
 	}
-	args := []string{"commit-tree", tree}
-	if snap.Head != "" {
-		args = append(args, "-p", snap.Head)
-	}
-	env := []string{
-		"GIT_AUTHOR_NAME=Argo Review", "GIT_AUTHOR_EMAIL=argo-review@localhost", "GIT_AUTHOR_DATE=1970-01-01T00:00:00Z",
-		"GIT_COMMITTER_NAME=Argo Review", "GIT_COMMITTER_EMAIL=argo-review@localhost", "GIT_COMMITTER_DATE=1970-01-01T00:00:00Z",
-	}
-	out, err := s.git(ctx, repo, env, []byte("argo review snapshot\n"), args...)
+	c, err := s.commitReviewTree(ctx, repo, tree, snap.Head)
 	if err != nil {
 		return "", nil, err
 	}
-	return strings.TrimSpace(string(out)), snap.Oversize, nil
+	return c, snap.Oversize, nil
+}
+
+// WorktreeCommitPair snapshots repo's working tree once and commits both the
+// unmodified working tree (baseCommit) and the override-applied review-point
+// tree (overrideCommit). When override is empty, overrideCommit == baseCommit.
+// If overrideTree or its commit fails after baseCommit succeeded, baseCommit is
+// still returned alongside overrideErr.
+func WorktreeCommitPair(ctx context.Context, repo string, maxFileSize int64, override map[string]string) (baseCommit, overrideCommit string, oversize []string, baseErr, overrideErr error) {
+	globalGCMu.RLock()
+	defer globalGCMu.RUnlock()
+	if maxFileSize <= 0 {
+		maxFileSize = DefaultMaxFileSize
+	}
+	s := &Service{maxFileSize: maxFileSize, gitTimeout: time.Minute, now: time.Now}
+	dir, err := s.dir()
+	if err != nil {
+		return "", "", nil, err, nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", "", nil, err, nil
+	}
+	snap, err := s.snapshotOpts(ctx, repo, snapshotOptions{allowBusy: true, copyIndex: true})
+	if err != nil {
+		return "", "", nil, err, nil
+	}
+	baseCommit, err = s.commitReviewTree(ctx, repo, snap.Tree, snap.Head)
+	if err != nil {
+		return "", "", nil, err, nil
+	}
+	if len(override) == 0 {
+		return baseCommit, baseCommit, snap.Oversize, nil, nil
+	}
+	overTree, oerr := s.overrideTree(ctx, repo, snap.Tree, override)
+	if oerr != nil {
+		return baseCommit, "", snap.Oversize, nil, oerr
+	}
+	if overTree == snap.Tree {
+		return baseCommit, baseCommit, snap.Oversize, nil, nil
+	}
+	overrideCommit, oerr = s.commitReviewTree(ctx, repo, overTree, snap.Head)
+	return baseCommit, overrideCommit, snap.Oversize, nil, oerr
 }
 
 // overrideTree is tree with the paths of override set to their blobs, built

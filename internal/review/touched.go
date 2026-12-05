@@ -1,6 +1,7 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"log"
 	"net/http"
@@ -31,20 +32,25 @@ const (
 // does not stop the send; the threads then get no mark and the previous
 // review point stays. Nothing is recorded until delivery is confirmed.
 func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sentFix {
-	sent, err := snapshotCommit(ctx, repo, nil)
+	marks, marksErr := s.Notes.Viewed(repo)
+	var sent, point string
+	var err, overErr error
+	if marksErr != nil {
+		sent, err = snapshotCommit(ctx, repo, nil)
+		overErr = marksErr
+	} else if len(marks) > 0 {
+		sent, point, err, overErr = snapshotCommitPair(ctx, repo, marks)
+	} else {
+		sent, err = snapshotCommit(ctx, repo, nil)
+		point = sent
+	}
 	if err != nil {
 		log.Printf("review: send snapshot of %s: %v", repo, err)
 		return nil
 	}
-	point := sent
-	if marks, err := s.Notes.Viewed(repo); err != nil || len(marks) > 0 {
-		if err == nil {
-			point, err = snapshotCommit(ctx, repo, marks)
-		}
-		if err != nil {
-			log.Printf("review: review point of %s: %v", repo, err)
-			point = ""
-		}
+	if overErr != nil {
+		log.Printf("review: review point of %s: %v", repo, overErr)
+		point = ""
 	}
 	fix := &sentFix{base: sent, lines: map[string]*Lines{}}
 	if point != "" {
@@ -92,19 +98,23 @@ var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@`)
 
 // changedHunks are the hunks of path between commit and the working tree,
 // read through env's private index. A binary change is one hunk over the
-// whole file. (gitEnv already passes --literal-pathspecs globally.)
+// whole file. (streamGitEnv already passes --literal-pathspecs globally.)
 func changedHunks(ctx context.Context, repo string, env []string, commit, path string) ([]hunk, error) {
-	out, err := gitEnv(ctx, repo, env, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--", path)
+	var hs []hunk
+	sawOutput := false
+	err := streamGitEnv(ctx, repo, env, '\n', func(line []byte) bool {
+		sawOutput = true
+		if bytes.HasPrefix(line, []byte("@@ -")) {
+			if h, ok := parseHunkLine(string(line)); ok {
+				hs = append(hs, h)
+			}
+		}
+		return true
+	}, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--", path)
 	if err != nil {
 		return nil, err
 	}
-	var hs []hunk
-	for _, line := range strings.Split(string(out), "\n") {
-		if h, ok := parseHunkLine(line); ok {
-			hs = append(hs, h)
-		}
-	}
-	if len(hs) == 0 && len(out) > 0 {
+	if len(hs) == 0 && sawOutput {
 		hs = []hunk{{start: 1, count: int(^uint(0) >> 1)}}
 	}
 	return hs, nil
@@ -194,7 +204,31 @@ func changedHunksBatch(ctx context.Context, repo string, env []string, commit st
 			"--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--",
 		)
 		args = append(args, chunk...)
-		out, err := gitEnv(ctx, repo, env, args...)
+		chunkSet := make(map[string]bool, len(chunk))
+		for _, p := range chunk {
+			chunkSet[p] = true
+		}
+		chunkHunks := make(map[string][]hunk, len(chunk))
+		hadSection := make(map[string]bool, len(chunk))
+		var curPath string
+		err := streamGitEnv(ctx, repo, env, '\n', func(line []byte) bool {
+			if bytes.HasPrefix(line, []byte("diff --git ")) {
+				if p, ok := parseDiffHeaderPath(string(line)); ok && chunkSet[p] {
+					curPath = p
+					hadSection[p] = true
+				} else {
+					curPath = ""
+				}
+				return true
+			}
+			if curPath == "" || !bytes.HasPrefix(line, []byte("@@ -")) {
+				return true
+			}
+			if h, ok := parseHunkLine(string(line)); ok {
+				chunkHunks[curPath] = append(chunkHunks[curPath], h)
+			}
+			return true
+		}, args...)
 		if err != nil {
 			for _, p := range chunk {
 				if hs, perr := changedHunks(ctx, repo, env, commit, p); perr == nil {
@@ -203,29 +237,8 @@ func changedHunksBatch(ctx context.Context, repo string, env []string, commit st
 			}
 			continue
 		}
-		chunkSet := make(map[string]bool, len(chunk))
 		for _, p := range chunk {
-			chunkSet[p] = true
-			result[p] = nil
-		}
-		hadSection := make(map[string]bool, len(chunk))
-		var curPath string
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.HasPrefix(line, "diff --git ") {
-				if p, ok := parseDiffHeaderPath(line); ok && chunkSet[p] {
-					curPath = p
-					hadSection[p] = true
-				} else {
-					curPath = ""
-				}
-				continue
-			}
-			if curPath == "" {
-				continue
-			}
-			if h, ok := parseHunkLine(line); ok {
-				result[curPath] = append(result[curPath], h)
-			}
+			result[p] = chunkHunks[p]
 		}
 		for p := range hadSection {
 			if len(result[p]) == 0 {

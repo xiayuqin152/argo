@@ -32,6 +32,10 @@ func sendJSON(ctx context.Context, conn *websocket.Conn, v any) error {
 	if err != nil {
 		return err
 	}
+	return sendRawJSON(ctx, conn, b)
+}
+
+func sendRawJSON(ctx context.Context, conn *websocket.Conn, b []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	return conn.Write(ctx, websocket.MessageText, b)

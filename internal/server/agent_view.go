@@ -821,9 +821,9 @@ func unmanagedMembersAt(snap model.Snapshot, now time.Time) []memberSummary {
 		snap.Agents = agents
 	}
 	order, _ := memberOrder(snap)
-	byID := make(map[string]model.Agent, len(snap.Agents))
-	for _, a := range snap.Agents {
-		byID[a.ID] = a
+	idxByID := make(map[string]int, len(snap.Agents))
+	for i := range snap.Agents {
+		idxByID[snap.Agents[i].ID] = i
 	}
 	type completedCandidate struct {
 		idx int
@@ -865,7 +865,7 @@ func unmanagedMembersAt(snap model.Snapshot, now time.Time) []memberSummary {
 			continue
 		}
 		a := snap.Agents[idx]
-		parentID, depth := memberHierarchy(leadID, byID, a)
+		parentID, depth := memberHierarchyByIndex(leadID, snap.Agents, idxByID, a)
 		out = append(out, memberSummary{
 			ID:       a.ID,
 			Name:     memberName(a),
@@ -1138,10 +1138,11 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		v.Fork = &forkRef{Run: m.ForkRunID}
 	}
 	v.HandedTo = m.HandedTo
-	byID := make(map[string]model.Agent, len(snap.Agents))
-	for _, a := range snap.Agents {
-		byID[a.ID] = a
+	idxByID := make(map[string]int, len(snap.Agents))
+	for i := range snap.Agents {
+		idxByID[snap.Agents[i].ID] = i
 	}
+	assignIdx := newTaskAssignIndex(snap)
 	for _, t := range snap.Tasks {
 		if t.Status == model.Complete {
 			v.Done++
@@ -1155,8 +1156,8 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			id = t.ID
 		}
 		member := ""
-		if a, ok := byID[t.Owner]; ok && a.ParentID != "" {
-			member = a.ID
+		if idx, ok := idxByID[t.Owner]; ok && snap.Agents[idx].ParentID != "" {
+			member = snap.Agents[idx].ID
 		}
 		v.Tasks = append(v.Tasks, taskView{ID: id, Title: model.OneLine(t.Title), Owner: t.Owner, Status: t.Status, Description: model.Clean(t.Description), BlockedBy: blocked, Member: member})
 	}
@@ -1191,7 +1192,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		v.LastCheck = lastCheck(lead)
 		v.EphemeralEnvs = runEphemeralEnvs(snap.Agents)
 		v.Usage = usage(lead.Usage)
-		v.Now, v.Tone = memberNow(snap, lead, engine, now)
+		v.Now, v.Tone = memberNowWith(snap, lead, engine, now, &assignIdx)
 		if lead.Status == model.Done || lead.Status == model.Complete {
 			v.Reply = finishedReply(lead)
 		}
@@ -1220,13 +1221,13 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			continue
 		}
 		a := snap.Agents[index]
-		text, tone := memberNow(snap, a, engine, now)
+		text, tone := memberNowWith(snap, a, engine, now, &assignIdx)
 		card := taskCardOf(cards, a)
 		if card != nil && card.Report != nil && card.Report.Summary != "" && a.Status.Ended() {
 			text = model.OneLine(card.Report.Summary) // not the reply's trailing JSON block
 		}
 		busy, stuck := agentBusyStuck(a, now)
-		parentID, depth := memberHierarchy(snap.Agents[0].ID, byID, a)
+		parentID, depth := memberHierarchyByIndex(snap.Agents[0].ID, snap.Agents, idxByID, a)
 		v.Members = append(v.Members, memberView{
 			ID: a.ID, Name: memberName(a), ParentID: parentID, Depth: depth, Status: a.Status, CLI: externalCLI(a.Kind),
 			CWD: a.Cwd, Compacting: a.Compacting,
@@ -1262,6 +1263,36 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 	perm := providers.LaunchPermission(m)
 	v.Permission, v.PermissionArgs, v.PermissionFrom, v.PermissionAllowed = perm.Level, perm.Args, perm.From, perm.Allowed
 	return v
+}
+
+func memberHierarchyByIndex(lead string, agents []model.Agent, idxByID map[string]int, a model.Agent) (*string, *int) {
+	if a.ID == lead {
+		depth := 0
+		return nil, &depth
+	}
+	if _, exists := idxByID[a.ParentID]; a.ParentUnrecorded || !exists {
+		return nil, nil
+	}
+	parent := a.ParentID
+	seen := make(map[string]bool, 4)
+	depth := 0
+	cur := &a
+	for cur.ID != lead {
+		if seen[cur.ID] {
+			return nil, nil
+		}
+		seen[cur.ID] = true
+		if cur.ParentUnrecorded {
+			return &parent, nil
+		}
+		pidx, exists := idxByID[cur.ParentID]
+		if !exists {
+			return &parent, nil
+		}
+		cur = &agents[pidx]
+		depth++
+	}
+	return &parent, &depth
 }
 
 // memberHierarchy exposes only recorded links to members in this response.
@@ -1515,6 +1546,26 @@ func changedSinceWith(at time.Time, files []fileView, r *symlinkResolver) int {
 			continue
 		}
 		seen[r.resolve(f.Path)] = true
+	}
+	return len(seen)
+}
+
+func changedSinceSlices(at time.Time, groups [][]fileView, r *symlinkResolver) int {
+	if at.IsZero() || len(groups) == 0 {
+		return 0
+	}
+	if r == nil {
+		var local symlinkResolver
+		r = &local
+	}
+	seen := map[string]bool{}
+	for _, files := range groups {
+		for _, f := range files {
+			if !f.At.After(at) {
+				continue
+			}
+			seen[r.resolve(f.Path)] = true
+		}
 	}
 	return len(seen)
 }

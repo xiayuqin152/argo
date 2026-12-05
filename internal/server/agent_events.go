@@ -72,6 +72,8 @@ type agentEvent struct {
 	overlap string
 	// notices: the run's checkout notices changed (FT33-03/04).
 	notices string
+	// rawJSON caches pre-marshaled JSON when fanned out to multiple subscribers.
+	rawJSON string
 }
 
 // agentEventSent remembers the state events already written to one events
@@ -94,7 +96,15 @@ func (s agentEventSent) duplicate(ev agentEvent) bool {
 func (e agentEvent) sameAs(o agentEvent) bool {
 	e.at, o.at = time.Time{}, time.Time{}
 	e.stuckAt, o.stuckAt = time.Time{}, time.Time{}
+	e.rawJSON, o.rawJSON = "", ""
 	return e == o
+}
+
+func (e agentEvent) marshalBytes() ([]byte, error) {
+	if e.rawJSON != "" {
+		return []byte(e.rawJSON), nil
+	}
+	return json.Marshal(e)
 }
 
 func (s agentEventSent) record(ev agentEvent) {
@@ -188,6 +198,14 @@ func (h *agentHub) polling() bool {
 }
 
 func (h *agentHub) publish(ev agentEvent) {
+	h.subMu.Lock()
+	n := len(h.subs)
+	h.subMu.Unlock()
+	if n > 1 && !ev.External && ev.rawJSON == "" {
+		if b, err := json.Marshal(ev); err == nil {
+			ev.rawJSON = string(b)
+		}
+	}
 	h.subMu.Lock()
 	defer h.subMu.Unlock()
 	for sub := range h.subs {
@@ -771,7 +789,10 @@ func (s *Server) agentEvents(w http.ResponseWriter, r *http.Request) {
 	if ws == "" {
 		signal = func(name string) bool { return sendJSON(ctx, conn, map[string]bool{name: true}) == nil }
 	}
-	if s.streamAgentEvents(ctx, sub, ws, func(ev agentEvent) bool { return sendJSON(ctx, conn, ev) == nil }, signal) {
+	if s.streamAgentEvents(ctx, sub, ws, func(ev agentEvent) bool {
+		b, err := ev.marshalBytes()
+		return err == nil && sendRawJSON(ctx, conn, b) == nil
+	}, signal) {
 		conn.Close(websocket.StatusNormalClosure, "")
 	}
 }
@@ -886,7 +907,7 @@ func (f agentsFeed) Open(req events.Request, sink events.Sink) (events.Subscript
 	if !s.goBG(func() {
 		defer unsubscribe()
 		s.streamAgentEvents(ctx, sub, "", func(ev agentEvent) bool {
-			data, err := json.Marshal(ev)
+			data, err := ev.marshalBytes()
 			return err == nil && sink.Send(data)
 		}, nil)
 	}) {
