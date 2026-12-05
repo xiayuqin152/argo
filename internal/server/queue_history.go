@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -61,8 +62,8 @@ func (h *queueHub) invalidateTeamsCache() {
 func readRunTeamStamps(root, id string) runTeamFileStamps {
 	dir := filepath.Join(root, id)
 	return runTeamFileStamps{
-		manifest: statStamp(filepath.Join(dir, "manifest.json")),
-		binding:  statStamp(filepath.Join(dir, "binding.json")),
+		manifest: statAnyStamp(filepath.Join(dir, "manifest.json")),
+		binding:  statAnyStamp(filepath.Join(dir, "binding.json")),
 	}
 }
 
@@ -122,6 +123,27 @@ func (h *queueHub) loadOrGetReadOnlyTeams(ctx context.Context, ws, engine string
 			for id := range runs {
 				stamps[id] = readRunTeamStamps(root, id)
 			}
+			if m.TeamID != "" && m.TeamID != m.ID {
+				if _, already := stamps[m.TeamID]; !already {
+					stamps[m.TeamID] = readRunTeamStamps(root, m.TeamID)
+				}
+			}
+			if entries, derr := os.ReadDir(root); derr == nil {
+				for _, de := range entries {
+					if !de.IsDir() {
+						continue
+					}
+					id := de.Name()
+					if _, already := stamps[id]; already || len(stamps) >= 64 {
+						continue
+					}
+					if _, hasManifest := loaded.Manifest(id); !hasManifest {
+						if !statAnyStamp(filepath.Join(root, id, "manifest.json")).ok {
+							stamps[id] = readRunTeamStamps(root, id)
+						}
+					}
+				}
+			}
 			if ent != nil {
 				for id := range ent.memberStamps {
 					if _, already := stamps[id]; !already && len(stamps) < 64 {
@@ -165,7 +187,7 @@ func (h *queueHub) nativeHistorySources(ctx context.Context, run string) ([]nati
 	if !origin.Valid() || home == "" {
 		return nil, nil
 	}
-	teamsCache, err := loadReadOnlyTeamsFor(ctx, m.WorkspaceID, m.Profile.Engine)
+	teamsCache, err := h.loadOrGetReadOnlyTeams(ctx, m.WorkspaceID, m.Profile.Engine, m)
 	if cancel := ctx.Err(); cancel != nil {
 		return nil, cancel
 	}
@@ -252,24 +274,41 @@ func (h *queueHub) nativeHistorySourcesForManifest(ctx context.Context, m model.
 		h.mu.Lock()
 		_, loaded := h.runs[id]
 		h.mu.Unlock()
+		var items []queueItem
 		if !loaded {
 			if path, perr := sessionQueuePath(id); perr == nil {
 				if _, serr := os.Stat(path); errors.Is(serr, os.ErrNotExist) {
 					continue
 				}
 			}
-		}
-		q, err := h.getContext(ctx, id)
-		if err != nil {
-			if cancel := ctx.Err(); cancel != nil {
-				return nil, cancel
+			// Read closed predecessor session queue transiently without
+			// inserting into h.runs (which would wake deliverAll every 1s
+			// to evict it and force /api/agents to reload it again).
+			var tmp runQueue
+			if lerr := tmp.loadSession(id); lerr != nil {
+				if cancel := ctx.Err(); cancel != nil {
+					return nil, cancel
+				}
+				unreadable = true
+				continue
 			}
-			unreadable = true
-			continue
+			items = tmp.doc.Items
+		} else {
+			q, err := h.getContext(ctx, id)
+			if err != nil {
+				if cancel := ctx.Err(); cancel != nil {
+					return nil, cancel
+				}
+				unreadable = true
+				continue
+			}
+			q.mu.Lock()
+			items = slices.Clone(q.doc.Items)
+			q.mu.Unlock()
+			h.release(id, q)
 		}
-		q.mu.Lock()
 		byTarget := map[terminalAgentIdentity]int{}
-		for _, it := range q.doc.Items {
+		for _, it := range items {
 			if ctx.Err() != nil {
 				break
 			}
@@ -289,8 +328,6 @@ func (h *queueHub) nativeHistorySourcesForManifest(ctx context.Context, m model.
 				byTarget[*it.Target]++
 			}
 		}
-		q.mu.Unlock()
-		h.release(id, q)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

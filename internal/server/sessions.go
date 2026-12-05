@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -730,6 +731,49 @@ func sessionHomeKey(engine, sessionID, home string) string {
 // session last ended. No native transcript is written. A run whose record
 // cannot be read is left out (D68); observation does not migrate manifests or
 // publish health state. Only the store itself failing fails history and resume.
+var newestRunsCache = struct {
+	mu      sync.Mutex
+	root    string
+	modNano int64
+	at      time.Time
+	runs    map[string]model.Manifest
+}{}
+
+func invalidateNewestRunsCache() {
+	newestRunsCache.mu.Lock()
+	newestRunsCache.runs = nil
+	newestRunsCache.mu.Unlock()
+}
+
+func newestRunsBySessionCached() (map[string]model.Manifest, error) {
+	root, rerr := store.Root()
+	if rerr == nil {
+		if info, serr := os.Stat(root); serr == nil {
+			modNano := info.ModTime().UnixNano()
+			now := time.Now()
+			newestRunsCache.mu.Lock()
+			if newestRunsCache.runs != nil && newestRunsCache.root == root && newestRunsCache.modNano == modNano && now.Sub(newestRunsCache.at) < time.Second {
+				cached := newestRunsCache.runs
+				newestRunsCache.mu.Unlock()
+				return cached, nil
+			}
+			newestRunsCache.mu.Unlock()
+			built, err := newestRunsBySession()
+			if err != nil {
+				return nil, err
+			}
+			newestRunsCache.mu.Lock()
+			newestRunsCache.root = root
+			newestRunsCache.modNano = modNano
+			newestRunsCache.at = time.Now()
+			newestRunsCache.runs = built
+			newestRunsCache.mu.Unlock()
+			return built, nil
+		}
+	}
+	return newestRunsBySession()
+}
+
 func newestRunsBySession() (map[string]model.Manifest, error) {
 	runs, _, err := store.ListReadOnly()
 	if err != nil {

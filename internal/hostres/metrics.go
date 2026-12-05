@@ -125,7 +125,13 @@ func (r *ring) push(p Point) {
 
 // after copies the points newer than since, oldest first.
 func (r *ring) after(since time.Time) []Point {
-	out := make([]Point, 0, r.n)
+	count := 0
+	for i := 0; i < r.n; i++ {
+		if r.buf[(r.start+i)%len(r.buf)].At.After(since) {
+			count++
+		}
+	}
+	out := make([]Point, 0, count)
 	for i := 0; i < r.n; i++ {
 		p := r.buf[(r.start+i)%len(r.buf)]
 		if p.At.After(since) {

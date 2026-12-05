@@ -356,15 +356,46 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		}
 	}
 	totalMatches := 0
+	acceptHead := func(path, head []byte) bool {
+		target := targets[string(path)]
+		if target == nil || target.done() {
+			return false
+		}
+		role := providers.SearchRecordRole(target.session.Engine, head)
+		if role == "" {
+			if len(target.assistant)+len(target.user) >= maxSearchMatches {
+				target.lookahead++
+			}
+			return false
+		}
+		if role == "user" && len(target.user) >= maxSearchMatches && target.complete() {
+			if len(target.assistant)+len(target.user) >= maxSearchMatches {
+				target.lookahead++
+			}
+			return false
+		}
+		return true
+	}
 	for _, batch := range rgBatches(paths) {
 		if ctx.Err() != nil {
 			break
 		}
+		batchAllDone := func() bool {
+			for _, p := range batch {
+				if t := targets[p]; t != nil && !t.done() {
+					return false
+				}
+			}
+			return true
+		}
+		if batchAllDone() {
+			continue
+		}
 		args := append(append([]string{}, base...), batch...)
-		tooLong, matches, waitErr, stderr, err := runRGBatchBytes(ctx, opt.RG, args, func(path []byte) bool {
+		tooLong, matches, waitErr, stderr, err := runRGBatchBytesFiltered(ctx, opt.RG, args, func(path []byte) bool {
 			t := targets[string(path)]
 			return t != nil && !t.done()
-		}, handle)
+		}, acceptHead, batchAllDone, handle)
 		result.Skipped += tooLong
 		if err != nil {
 			if ctx.Err() != nil {
@@ -463,8 +494,78 @@ func runRGBatch(ctx context.Context, rg string, args []string, want func(string)
 	}, handle)
 }
 
+var rgLinesTextMarker = []byte(`"lines":{"text":"`)
+
+// extractRGLinesTextHead decodes up to len(dst) unescaped UTF-8 bytes of the
+// ripgrep event's `data.lines.text` JSON string without unmarshaling the full
+// event. Any `\u` escape or unexpected syntax returns ok=false so the caller
+// falls back to standard json.Unmarshal.
+func extractRGLinesTextHead(raw, dst []byte) (n int, ok bool) {
+	idx := bytes.Index(raw, rgLinesTextMarker)
+	if idx < 0 {
+		return 0, false
+	}
+	s := raw[idx+len(rgLinesTextMarker):]
+	out := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' {
+			return out, true
+		}
+		if c == '\\' {
+			i++
+			if i >= len(s) {
+				return 0, false
+			}
+			var dec byte
+			switch s[i] {
+			case '"', '\\', '/':
+				dec = s[i]
+			case 'b':
+				dec = '\b'
+			case 'f':
+				dec = '\f'
+			case 'n':
+				dec = '\n'
+			case 'r':
+				dec = '\r'
+			case 't':
+				dec = '\t'
+			default:
+				return 0, false // \uXXXX or unknown: fall back to json.Unmarshal
+			}
+			if out < len(dst) {
+				dst[out] = dec
+				out++
+			}
+			if out >= len(dst) {
+				return out, true
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, false
+		}
+		if out < len(dst) {
+			dst[out] = c
+			out++
+		}
+		if out >= len(dst) {
+			return out, true
+		}
+	}
+	return 0, false
+}
+
 func runRGBatchBytes(ctx context.Context, rg string, args []string, want func([]byte) bool, handle func(rgEvent)) (tooLongCount, matches int, waitErr error, stderrText string, err error) {
-	cmd := exec.CommandContext(ctx, rg, args...)
+	return runRGBatchBytesFiltered(ctx, rg, args, want, nil, nil, handle)
+}
+
+func runRGBatchBytesFiltered(ctx context.Context, rg string, args []string, want func([]byte) bool, acceptHead func(path, head []byte) bool, allDone func() bool, handle func(rgEvent)) (tooLongCount, matches int, waitErr error, stderrText string, err error) {
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer cancelBatch()
+	cmd := exec.CommandContext(batchCtx, rg, args...)
+	cmd.WaitDelay = time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, 0, nil, "", fmt.Errorf("%w：%v", ErrSearchUnavailable, err)
@@ -485,6 +586,8 @@ func runRGBatchBytes(ctx context.Context, rg string, args []string, want func([]
 		consumeReaderPool.Put(r)
 	}()
 	var scratch []byte
+	var headScratch [4096]byte
+	stoppedEarly := false
 	for {
 		var raw []byte
 		var tooLong bool
@@ -500,9 +603,23 @@ func runRGBatchBytes(ctx context.Context, rg string, args []string, want func([]
 			if path, ok := rgMatchPathBytes(raw); ok {
 				matches++
 				if want(path) {
-					var ev rgEvent
-					if json.Unmarshal(raw, &ev) == nil {
-						handle(ev)
+					skipUnmarshal := false
+					if acceptHead != nil && len(raw) <= maxSearchLine {
+						if hn, hok := extractRGLinesTextHead(raw, headScratch[:]); hok && !acceptHead(path, headScratch[:hn]) {
+							skipUnmarshal = true
+						}
+					}
+					if !skipUnmarshal {
+						var ev rgEvent
+						if json.Unmarshal(raw, &ev) == nil {
+							handle(ev)
+						}
+					}
+					if allDone != nil && allDone() {
+						stoppedEarly = true
+						_ = stdout.Close()
+						cancelBatch()
+						break
 					}
 				}
 			}
@@ -512,6 +629,9 @@ func runRGBatchBytes(ctx context.Context, rg string, args []string, want func([]
 		}
 	}
 	waitErr = cmd.Wait()
+	if stoppedEarly && ctx.Err() == nil {
+		waitErr = nil
+	}
 	return tooLongCount, matches, waitErr, stderr.String(), nil
 }
 

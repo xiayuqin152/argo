@@ -383,13 +383,18 @@ func digestLocal(agents []digest.Agent) []digest.LocalRepo {
 }
 
 // AgentTitle is a run's title as its card shows it; "" when the run cannot be
-// read. The usage statistics name their per-Agent rows with it.
+// read. The usage statistics name their per-Agent rows with it without
+// inserting closed historical runs into s.agents.runs.
 func (s *Server) AgentTitle(run string) string {
-	v, err := s.agents.team(run, "")
-	if err != nil {
+	if run == "" {
 		return ""
 	}
-	return v.Title
+	if _, err := store.Manifest(run); err != nil {
+		return ""
+	}
+	ref := forkRef{Run: run}
+	s.agents.forkTitleFor(&ref, "")
+	return ref.Title
 }
 
 // digestAgentState maps the live state. alive says the Agent's CLI still

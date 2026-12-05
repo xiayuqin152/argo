@@ -327,3 +327,66 @@ func TestLookupBatchResolvesExactDefinitionsWithoutHeadings(t *testing.T) {
 		t.Fatalf("unexpected batch result: %+v", batch)
 	}
 }
+
+func TestIncrementalDeltaOverlayPreservesExactLookupOrderWithoutRebuildingBase(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"a.go": "package p\nfunc Shared() {}\n",
+		"c.go": "package p\nfunc Shared() {}\nfunc OldOnly() {}\n",
+		"e.go": "package p\nfunc Shared() {}\n",
+	})
+	m, err := NewManager(Options{CacheDir: t.TempDir(), Workers: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.Ensure(root); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Wait(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger initial nameRefs build on base snapshot.
+	if hits, _, err := m.Lookup(ctx, "Shared", nil, []string{root}); err != nil || len(hits) != 3 {
+		t.Fatalf("initial Shared hits = %+v (%v)", hits, err)
+	}
+
+	// Incremental delta: insert b.go, modify c.go (drop OldOnly, move Shared to line 3), delete e.go.
+	if err := os.WriteFile(filepath.Join(root, "b.go"), []byte("package p\nfunc Shared() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "c.go"), []byte("package p\n\nfunc Shared() {}\nfunc NewInC() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "e.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Update(root, []string{filepath.Join(root, "b.go"), filepath.Join(root, "c.go"), filepath.Join(root, "e.go")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Wait(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, _, err := m.Lookup(ctx, "Shared", nil, []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, h := range hits {
+		rel, _ := filepath.Rel(root, h.Path)
+		got = append(got, fmt.Sprintf("%s:%d", filepath.ToSlash(rel), h.Line))
+	}
+	want := "a.go:2|b.go:2|c.go:3"
+	if strings.Join(got, "|") != want {
+		t.Fatalf("overlay Shared order = %v, want %s", got, want)
+	}
+	if oldHits, _, _ := m.Lookup(ctx, "OldOnly", nil, []string{root}); len(oldHits) != 0 {
+		t.Fatalf("OldOnly should be excluded by overlay, got %+v", oldHits)
+	}
+	if newHits, _, _ := m.Lookup(ctx, "NewInC", nil, []string{root}); len(newHits) != 1 {
+		t.Fatalf("NewInC should be found in overlay, got %+v", newHits)
+	}
+}

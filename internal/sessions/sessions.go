@@ -110,9 +110,10 @@ type Options struct {
 
 // Index is the incremental record index. It is safe for concurrent use.
 type Index struct {
-	vaultMu       sync.Mutex
-	vaultSnapshot []Session
-	vaultGen      uint64 // bumped on every published snapshot; a vault body-search cache key
+	vaultMu             sync.Mutex
+	vaultSnapshot       []Session
+	lastPublishedStates map[string]publishedStateStamp
+	vaultGen            uint64 // bumped on every published snapshot; a vault body-search cache key
 	vaultStatus   ScanStatus
 	vaultQueued   bool
 	vaultRescan   bool // forced invalidation arriving during a background scan
@@ -2403,10 +2404,6 @@ func saveCache(path string, states map[string]*fileState) error {
 	if err := paths.PrivateDir(dir); err != nil {
 		return err
 	}
-	b, err := json.Marshal(cacheFile{Version: cacheVersion, Files: states})
-	if err != nil {
-		return err
-	}
 	f, err := os.CreateTemp(dir, ".index-*")
 	if err != nil {
 		return err
@@ -2416,7 +2413,14 @@ func saveCache(path string, states map[string]*fileState) error {
 		f.Close()
 		return err
 	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	bw := bufio.NewWriterSize(f, 64<<10)
+	enc := json.NewEncoder(bw)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(cacheFile{Version: cacheVersion, Files: states}); err != nil {
+		f.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		f.Close()
 		return err
 	}

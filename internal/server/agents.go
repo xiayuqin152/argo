@@ -305,6 +305,7 @@ func (h *agentHub) withManifest(run string, fn func() error) error {
 	if h.s != nil && h.s.queue != nil {
 		h.s.queue.invalidateTeamsCache()
 	}
+	invalidateNewestRunsCache()
 	return nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"time"
@@ -362,7 +363,27 @@ func (m *Module) disks() ([]Disk, []string, error) {
 	if m.o.DiskUses != nil {
 		uses = m.o.DiskUses()
 	}
-	disks, problems := readDisks(uses, statFS)
+	byDev := make(map[uint64]fsStat, 4)
+	cachedStatFS := func(path string) (fsStat, error) {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fsStat{}, err
+		}
+		dev, err := devOf(real)
+		if err != nil {
+			return fsStat{}, err
+		}
+		if st, ok := byDev[dev]; ok {
+			return st, nil
+		}
+		st, err := statFS(real)
+		if err != nil {
+			return fsStat{}, err
+		}
+		byDev[dev] = st
+		return st, nil
+	}
+	disks, problems := readDisks(uses, cachedStatFS)
 	if len(disks) == 0 {
 		return nil, problems, fmt.Errorf("读取磁盘失败：%v", problems)
 	}

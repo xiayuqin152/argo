@@ -240,7 +240,7 @@ func (c *manualRunTitles) titleFor(ms providers.ManualSession) string {
 	}
 	if !c.loaded {
 		c.loaded = true
-		if runs, err := newestRunsBySession(); err == nil {
+		if runs, err := newestRunsBySessionCached(); err == nil {
 			c.byKey = runs
 		}
 	}

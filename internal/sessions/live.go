@@ -1471,6 +1471,7 @@ func (ix *Index) LiveSessions() []LiveSession {
 	const (
 		liveSessionsIncrementalWindow = 30 * time.Second
 		liveSessionsBoundTTL          = 10 * time.Second
+		liveSessionsNegativeBoundTTL  = 5 * time.Second
 	)
 	if ix.live == nil || ix.liveCacheAt.IsZero() || now.Before(ix.liveCacheAt) || now.Sub(ix.liveCacheAt) > liveSessionsIncrementalWindow {
 		if ix.live != nil {
@@ -1561,15 +1562,15 @@ func (ix *Index) LiveSessions() []LiveSession {
 			k := fmt.Sprintf("%s %d %s", g.engine, p.PID, p.Start)
 			boundNow[k] = true
 			b, cached := l.bound[k]
-			if !cached || !b.ok || l.turn(k) || b.at.IsZero() || now.Before(b.at) || now.Sub(b.at) >= liveSessionsBoundTTL {
+			ttl := liveSessionsBoundTTL
+			if cached && !b.ok {
+				ttl = liveSessionsNegativeBoundTTL
+			}
+			if !cached || l.turn(k) || b.at.IsZero() || now.Before(b.at) || now.Sub(b.at) >= ttl {
 				fg := []providers.ForegroundProcess{{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}}
 				m, ok := bindSession(g.engine, fg)
 				b = boundTree{session: m, ok: ok, at: now}
-				if ok {
-					l.bound[k] = b
-				} else {
-					delete(l.bound, k)
-				}
+				l.bound[k] = b
 			}
 			if b.ok && safeID(b.session.ID) {
 				m := b.session

@@ -128,7 +128,64 @@ func (ix *Index) vaultScannedFrom(prevStates, next map[string]*fileState) {
 		ix.publishVault(merged)
 	}
 }
+type publishedStateStamp struct {
+	ptr         *fileState
+	offset      int64
+	size        int64
+	modNano     int64
+	messages    int
+	root        bool
+	interactive bool
+	id          string
+	customTitle string
+	aiTitle     string
+	summary     string
+	firstPrompt string
+}
+
+func makePublishedStamp(st *fileState) publishedStateStamp {
+	if st == nil {
+		return publishedStateStamp{}
+	}
+	return publishedStateStamp{
+		ptr:         st,
+		offset:      st.Offset,
+		size:        st.Size,
+		modNano:     st.ModTime.UnixNano(),
+		messages:    st.Messages,
+		root:        st.Root,
+		interactive: st.Interactive,
+		id:          st.ID,
+		customTitle: st.CustomTitle,
+		aiTitle:     st.AITitle,
+		summary:     st.Summary,
+		firstPrompt: st.FirstPrompt,
+	}
+}
+
+func samePublishedStates(states map[string]*fileState, prev map[string]publishedStateStamp) bool {
+	if prev == nil || len(states) != len(prev) {
+		return false
+	}
+	for k, st := range states {
+		p, ok := prev[k]
+		if !ok || p != makePublishedStamp(st) {
+			return false
+		}
+	}
+	return true
+}
+
 func (ix *Index) publishVault(states map[string]*fileState) {
+	ix.vaultMu.Lock()
+	if ix.vaultSnapshot != nil && samePublishedStates(states, ix.lastPublishedStates) {
+		ix.vaultGen++
+		ix.vaultStatus.Generation = ix.vaultGen
+		ix.vaultMu.Unlock()
+		return
+	}
+	ix.vaultMu.Unlock()
+
 	list := make([]Session, 0, len(states))
 	seen := make(map[sourceKey]int, len(states))
 	for _, st := range states {
@@ -156,8 +213,13 @@ func (ix *Index) publishVault(states map[string]*fileState) {
 		}
 		return SessionSource(list[i]) < SessionSource(list[j])
 	})
+	publishedCopy := make(map[string]publishedStateStamp, len(states))
+	for k, st := range states {
+		publishedCopy[k] = makePublishedStamp(st)
+	}
 	ix.vaultMu.Lock()
 	ix.vaultSnapshot = list
+	ix.lastPublishedStates = publishedCopy
 	ix.vaultGen++
 	ix.vaultStatus.Generation = ix.vaultGen
 	ix.vaultMu.Unlock()
