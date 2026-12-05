@@ -698,6 +698,11 @@ function shell(o) {
 // Re-morphs every held parent whose hold has ended, with its last full order.
 function release() {
   for (const [parent, opts] of [...held]) {
+    if (parent.isConnected === false) {
+      held.delete(parent);
+      parent._morph = undefined;
+      continue;
+    }
     if (holdTarget(parent, opts.hold)) {
       if (opts.hold === 'hover' && hoverTarget) armHoverTimer();
       continue;
@@ -999,12 +1004,24 @@ function watchTimes() {
 export { fuzzy } from './fuzzy.js';
 export function highlight(text, pos, offset = 0) {
   const frag = document.createDocumentFragment();
-  const set = new Set(pos.map((p) => p - offset).filter((p) => p >= 0 && p < text.length));
-  let buf = '';
-  for (let i = 0; i < text.length; i++) {
-    if (set.has(i)) { if (buf) frag.append(buf); buf = ''; frag.append(h('b', text[i])); }
-    else buf += text[i];
+  if (!pos?.length || !text) { if (text) frag.append(text); return frag; }
+  const set = new Set();
+  for (let i = 0; i < pos.length; i++) {
+    const p = pos[i] - offset;
+    if (p >= 0 && p < text.length) set.add(p);
   }
+  if (!set.size) { frag.append(text); return frag; }
+  let buf = '', bold = '';
+  for (let i = 0; i < text.length; i++) {
+    if (set.has(i)) {
+      if (buf) { frag.append(buf); buf = ''; }
+      bold += text[i];
+    } else {
+      if (bold) { frag.append(h('b', bold)); bold = ''; }
+      buf += text[i];
+    }
+  }
+  if (bold) frag.append(h('b', bold));
   if (buf) frag.append(buf);
   return frag;
 }

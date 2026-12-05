@@ -29,7 +29,7 @@ class Diagnostics {
   constructor(vscode, { uriFor, log }, source) {
     this.vscode = vscode; this.uriFor = uriFor; this.log = log;
     this.collection = vscode.languages.createDiagnosticCollection('loom-commands');
-    this.results = new Map(); this.revisions = new Map(); this.disposed = false;
+    this.results = new Map(); this.revisions = new Map(); this.nextRev = 0; this.disposed = false;
     this.origins = new Map(); // terminal -> {seq, command} of the block its results came from (FT12-01)
     this.source = source;
     source?.start({ onOutput: (item) => this.accept(item).catch((e) => log(`命令诊断：${e.message}`)),
@@ -39,7 +39,7 @@ class Diagnostics {
     if (this.disposed || !path.isAbsolute(block.cwd || '')) return;
     const parsed = parseOutput(output, block.cwd, { exit: block.exit });
     if (!parsed.length && !checkCommand(block.command)) return;
-    const revision = (this.revisions.get(terminal) || 0) + 1;
+    const revision = ++this.nextRev;
     this.revisions.set(terminal, revision);
     const items = [];
     if (parsed.length > 0) {
@@ -69,7 +69,13 @@ class Diagnostics {
     this.results.set(terminal, items); this.origins.set(terminal, { seq: block.seq, command: block.command || '' });
     if (items.length > 0 || hadPrev) this.publish();
   }
-  remove(id) { this.revisions.set(id, (this.revisions.get(id) || 0) + 1); this.results.delete(id); this.origins.delete(id); this.publish(); }
+  remove(id) {
+    const had = (this.results.get(id)?.length || 0) > 0;
+    this.revisions.delete(id);
+    this.results.delete(id);
+    this.origins.delete(id);
+    if (had) this.publish();
+  }
   // FT12-01: the terminal and command block a published error came from.
   originOf(file, line, message) {
     for (const [terminal, items] of this.results) {
@@ -78,8 +84,13 @@ class Diagnostics {
     return null;
   }
   clear() {
-    for (const [id, revision] of this.revisions) this.revisions.set(id, revision + 1);
-    this.results.clear(); this.origins.clear(); this.publish();
+    let had = false;
+    for (const items of this.results.values()) { if (items.length > 0) { had = true; break; } }
+    this.revisions.clear();
+    this.results.clear();
+    this.origins.clear();
+    if (had) this.publish();
+    else this.collection.clear();
   }
   publish() {
     if (this.disposed) return;

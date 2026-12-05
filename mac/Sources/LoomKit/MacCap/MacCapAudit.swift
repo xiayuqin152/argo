@@ -120,17 +120,50 @@ public final class MacCapAuditLog: @unchecked Sendable {
 
     /// The newest `limit` entries of a host, newest first, across rotated files.
     public func recent(host: String, limit: Int = 500) -> [MacCapAuditEntry] {
+        guard limit > 0 else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         lock.lock()
         defer { lock.unlock() }
         var out: [MacCapAuditEntry] = []
+        out.reserveCapacity(min(limit, 64))
+        let chunkSize = 64 * 1024
         for gen in 0...keep {
-            guard out.count < limit, let data = try? Data(contentsOf: fileURL(host: host, generation: gen)) else { continue }
-            let lines = data.split(separator: 0x0A)
-            for line in lines.reversed() {
-                if let entry = try? decoder.decode(MacCapAuditEntry.self, from: Data(line)) { out.append(entry) }
-                if out.count >= limit { break }
+            guard out.count < limit else { break }
+            let url = fileURL(host: host, generation: gen)
+            guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+            defer { try? handle.close() }
+            guard let endOffset = try? handle.seekToEnd(), endOffset > 0 else { continue }
+            var pos = endOffset
+            var tail = Data()
+            while pos > 0 && out.count < limit {
+                let readLen = Int(min(UInt64(chunkSize), pos))
+                pos -= UInt64(readLen)
+                guard (try? handle.seek(toOffset: pos)) != nil,
+                      let chunk = try? handle.read(upToCount: readLen), !chunk.isEmpty else { break }
+                var combined = chunk
+                if !tail.isEmpty { combined.append(tail) }
+                let stopAt = pos == 0 ? combined.startIndex : ((combined.firstIndex(of: 0x0A).map { $0 + 1 }) ?? combined.endIndex)
+                if pos > 0 && stopAt == combined.endIndex {
+                    tail = combined
+                    continue
+                }
+                var scanEnd = combined.endIndex
+                while scanEnd > stopAt && out.count < limit {
+                    if combined[scanEnd - 1] == 0x0A {
+                        scanEnd -= 1
+                        continue
+                    }
+                    var lineStart = scanEnd - 1
+                    while lineStart > stopAt && combined[lineStart - 1] != 0x0A {
+                        lineStart -= 1
+                    }
+                    if let entry = try? decoder.decode(MacCapAuditEntry.self, from: Data(combined[lineStart..<scanEnd])) {
+                        out.append(entry)
+                    }
+                    scanEnd = lineStart
+                }
+                tail = pos > 0 && stopAt > combined.startIndex ? Data(combined[combined.startIndex..<stopAt]) : Data()
             }
         }
         return out

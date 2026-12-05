@@ -41,9 +41,14 @@ final class ShortcutOverrideStore {
             if value is NSNull { plist[id] = "" }
             else if let spec = value as? String, !spec.isEmpty { plist[id] = spec }
         }
-        UserDefaults.standard.set(plist, forKey: defaultsKey)
+        let saved = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]
+        if saved != plist {
+            UserDefaults.standard.set(plist, forKey: defaultsKey)
+        }
+        guard parsed != overrides else { return true }
         overrides = parsed
         NSApp.mainMenu = MainMenu.build(overrides: parsed)
+        MacCapCenter.shared.reinstallAppMenuItemIfStarted()
         return true
     }
 }

@@ -355,6 +355,15 @@ export class AgentRail {
   // Turn index -> its tick on the page, read from the rail itself: morph keeps
   // and reorders the nodes, and while a press holds the rail a dropped tick
   // stays as an inert shell (and a new one waits) until the release.
+  tickEl(index) {
+    if (index === null || index === undefined) return undefined;
+    const tag = String(index);
+    for (const el of this.el.children) {
+      if (el.dataset?.turn === tag && el.classList.contains('agent-rail-tick') && !el.hasAttribute('inert')) return el;
+    }
+    return undefined;
+  }
+
   get tickEls() {
     const out = new Map();
     for (const el of this.el.children) {
@@ -369,8 +378,7 @@ export class AgentRail {
     return found === false ? `${turnWhat(turn)}。${this.notFoundText()}${TICK_KEYS}` : `${turnWhat(turn)}。点击跳到终端里的这条消息${TICK_KEYS}`;
   }
 
-  setTickLocated(index, found) {
-    const btn = this.tickEls.get(index);
+  setTickLocated(index, found, btn = this.tickEl(index)) {
     const turn = this.turns[index];
     if (!btn || !turn) return;
     this.located.set(turn.nativeId, found);
@@ -380,7 +388,7 @@ export class AgentRail {
   }
 
   tickset(index, on) {
-    this.tickEls.get(index)?.classList.toggle('on', on);
+    this.tickEl(index)?.classList.toggle('on', on);
   }
 
   hover(index, viaFocus = false) {
@@ -395,7 +403,7 @@ export class AgentRail {
 
   renderPreview(index) {
     const turn = this.turns[index];
-    const btn = this.tickEls.get(index);
+    const btn = this.tickEl(index);
     if (!turn || !btn) { this.close(); return; }
     const row = this.locateOne(index);
     const found = row !== null;
@@ -415,11 +423,11 @@ export class AgentRail {
     ]);
     this.preview.classList.toggle('noloc', !found);
     this.preview.hidden = false;
-    this.setTickLocated(index, found);
+    this.setTickLocated(index, found, btn);
     this.positionPreview(btn);
   }
 
-  positionPreview(btn = this.tickEls.get(this.activeIndex)) {
+  positionPreview(btn = this.tickEl(this.activeIndex)) {
     if (!btn || this.preview.hidden) return;
     const railHeight = this.el.clientHeight || 0;
     const y = btn.offsetTop + btn.offsetHeight / 2;
@@ -752,7 +760,7 @@ export class AgentRail {
     if (next === 0) this.windowStart = 0;
     if (next === n - 1) this.windowStart = Math.max(0, n - this.cap);
     this.renderTicks();
-    this.tickEls.get(next)?.focus({ preventScroll: true });
+    this.tickEl(next)?.focus({ preventScroll: true });
     this.hover(next);
   }
 

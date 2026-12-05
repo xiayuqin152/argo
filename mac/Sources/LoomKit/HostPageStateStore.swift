@@ -75,8 +75,11 @@ public final class HostPageStateStore {
     private struct CachedDoc {
         let doc: [String: Any]
         let stat: RegularFileStat
+        let revision: UInt64
+        var bootstrap: String?
     }
     private var cache: [UUID: CachedDoc] = [:]
+    private var cacheRevision: UInt64 = 0
     private(set) var diskReads = 0
     private(set) var cacheHits = 0
     private(set) var compactions = 0
@@ -128,7 +131,8 @@ public final class HostPageStateStore {
         }
         doc["version"] = Self.version
         if let currentStat {
-            cache[hostID] = CachedDoc(doc: doc, stat: currentStat)
+            cacheRevision &+= 1
+            cache[hostID] = CachedDoc(doc: doc, stat: currentStat, revision: cacheRevision)
         }
         return (.current, doc)
     }
@@ -218,7 +222,8 @@ public final class HostPageStateStore {
             try data.write(to: url, options: [.atomic])
             try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             if let stat = RegularFileStat.read(path: url.path) {
-                cache[hostID] = CachedDoc(doc: doc, stat: stat)
+                cacheRevision &+= 1
+                cache[hostID] = CachedDoc(doc: doc, stat: stat, revision: cacheRevision)
             } else {
                 cache[hostID] = nil
             }
@@ -273,6 +278,19 @@ public final class HostPageStateStore {
     public func bootstrapJSON(hostID: UUID) -> String {
         lock.lock()
         let (state, doc) = load(hostID)
+        let loadedStat: RegularFileStat?
+        let loadedRevision: UInt64?
+        if state == .current, let entry = cache[hostID] {
+            if let cached = entry.bootstrap {
+                lock.unlock()
+                return cached
+            }
+            loadedStat = entry.stat
+            loadedRevision = entry.revision
+        } else {
+            loadedStat = nil
+            loadedRevision = nil
+        }
         lock.unlock()
         let object: [String: Any]
         switch state {
@@ -287,6 +305,15 @@ public final class HostPageStateStore {
             object = ["status": "ok", "keys": keys]
         }
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return "null" }
-        return HostLayoutSanitizer.javascriptJSON(String(decoding: data, as: UTF8.self))
+        let rendered = HostLayoutSanitizer.javascriptJSON(String(decoding: data, as: UTF8.self))
+        if let loadedStat, let loadedRevision {
+            lock.lock()
+            if var entry = cache[hostID], entry.stat == loadedStat, entry.revision == loadedRevision {
+                entry.bootstrap = rendered
+                cache[hostID] = entry
+            }
+            lock.unlock()
+        }
+        return rendered
     }
 }

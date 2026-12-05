@@ -90,24 +90,42 @@ public struct BrowserVisitPrefs: Equatable, Sendable, Codable {
         _ = recordSanitized(url: url, title: title, at: time)
     }
 
+    private static func evictsBefore(_ a: BrowserVisit, _ b: BrowserVisit) -> Bool {
+        if a.lastVisited != b.lastVisited { return a.lastVisited < b.lastVisited }
+        if a.visits != b.visits { return a.visits < b.visits }
+        return a.url < b.url
+    }
+
     @discardableResult
-    mutating func recordSanitized(url: String, title: String, at time: Double) -> (accepted: Bool, rebuilt: Bool, index: Int) {
-        guard url.count <= Self.maxURLLength else { return (false, false, -1) }
+    mutating func recordSanitized(url: String, title: String, at time: Double) -> (accepted: Bool, rebuilt: Bool, index: Int, evictedURL: String?) {
+        guard url.count <= Self.maxURLLength else { return (false, false, -1, nil) }
         let entry = BrowserVisit(url: url, title: String(title.prefix(Self.maxTitleLength)), visits: 1,
                                  lastVisited: time.isFinite && time >= 0 ? time : 0)
-        guard Self.valid(entry) else { return (false, false, -1) }
+        guard Self.valid(entry) else { return (false, false, -1, nil) }
         if let i = entries.firstIndex(where: { $0.url == entry.url }) {
             entries[i].visits = max(1, entries[i].visits + 1)
             entries[i].lastVisited = max(entries[i].lastVisited, entry.lastVisited)
             if !entry.title.isEmpty { entries[i].title = entry.title }
-            return (true, false, i)
+            return (true, false, i, nil)
+        }
+        if entries.count == Self.maxEntries, !entries.isEmpty {
+            var victim = 0
+            for i in 1..<entries.count where Self.evictsBefore(entries[i], entries[victim]) {
+                victim = i
+            }
+            if Self.evictsBefore(entry, entries[victim]) {
+                return (true, false, -1, nil)
+            }
+            let evicted = entries[victim].url
+            entries[victim] = entry
+            return (true, false, victim, evicted)
         }
         entries.append(entry)
         if entries.count > Self.maxEntries {
             Self.trim(&entries)
-            return (true, true, entries.firstIndex(where: { $0.url == entry.url }) ?? -1)
+            return (true, true, entries.firstIndex(where: { $0.url == entry.url }) ?? -1, nil)
         }
-        return (true, false, entries.count - 1)
+        return (true, false, entries.count - 1, nil)
     }
 
     mutating func bumpExisting(at index: Int, title: String, at time: Double) {
@@ -262,33 +280,61 @@ public enum BrowserAddressSuggest {
         return true
     }
 
+    private struct RankedCandidate {
+        let url: String
+        let title: String
+        let source: BrowserAddressCandidate.Source
+        let visits: Int
+        let lastVisited: Double
+        let group: Int
+        let order: Int
+    }
+
+    private static func ranksBefore(_ a: RankedCandidate, _ b: RankedCandidate) -> Bool {
+        if a.group != b.group { return a.group < b.group }
+        if a.source != b.source { return a.source == .tab }
+        if a.visits != b.visits { return a.visits > b.visits }
+        if a.lastVisited != b.lastVisited { return a.lastVisited > b.lastVisited }
+        return a.order < b.order
+    }
+
+    private static func insertTop(_ candidate: RankedCandidate, into top: inout [RankedCandidate]) {
+        if top.count == maxCandidates, !ranksBefore(candidate, top[maxCandidates - 1]) { return }
+        var pos = top.count
+        while pos > 0 && ranksBefore(candidate, top[pos - 1]) { pos -= 1 }
+        if top.count < maxCandidates {
+            top.insert(candidate, at: pos)
+        } else {
+            top.removeLast()
+            top.insert(candidate, at: pos)
+        }
+    }
+
     public static func candidates(query rawQuery: String, tabs: [Item], history: [Item]) -> [BrowserAddressCandidate] {
         let q = normalize(String(rawQuery.prefix(maxQueryLength)))
         guard !q.isEmpty else { return [] }
         var seen = Set<String>()
-        var pool: [(item: Item, group: Int, order: Int)] = []
+        var top: [RankedCandidate] = []
+        top.reserveCapacity(maxCandidates)
+        var order = 0
         for item in tabs + history where isWebURL(item.url) && seen.insert(item.url).inserted {
             let urlText = normalize(item.url)
             let titleText = item.title.lowercased()
             let prefix = urlText.hasPrefix(q) || titleText.hasPrefix(q)
-            let contains = urlText.contains(q) || titleText.contains(q)
-            guard prefix || contains else { continue }
-            pool.append((item, prefix ? 0 : 1, pool.count))
+            let contains = prefix || urlText.contains(q) || titleText.contains(q)
+            guard contains else { continue }
+            insertTop(RankedCandidate(url: item.url, title: item.title, source: item.source,
+                                      visits: item.visits, lastVisited: item.lastVisited,
+                                      group: prefix ? 0 : 1, order: order), into: &top)
+            order += 1
         }
-        pool.sort { a, b in
-            if a.group != b.group { return a.group < b.group }
-            if a.item.source != b.item.source { return a.item.source == .tab }
-            if a.item.visits != b.item.visits { return a.item.visits > b.item.visits }
-            if a.item.lastVisited != b.item.lastVisited { return a.item.lastVisited > b.item.lastVisited }
-            return a.order < b.order
-        }
-        return pool.prefix(maxCandidates).map {
+        return top.map {
             // A tab's URL must stay exact (selecting it navigates there); the
             // 1024-character bound is only for stored history, which is
             // already bounded by BrowserVisitPrefs.
-            BrowserAddressCandidate(url: $0.item.url,
-                                    title: String($0.item.title.prefix(BrowserVisitPrefs.maxTitleLength)),
-                                    source: $0.item.source)
+            BrowserAddressCandidate(url: $0.url,
+                                    title: String($0.title.prefix(BrowserVisitPrefs.maxTitleLength)),
+                                    source: $0.source)
         }
     }
     /// Pre-validated, pre-normalized history projection so address-bar keystrokes
@@ -316,29 +362,30 @@ public enum BrowserAddressSuggest {
         let q = normalize(String(rawQuery.prefix(maxQueryLength)))
         guard !q.isEmpty else { return [] }
         var seen = Set<String>()
-        var pool: [(url: String, title: String, source: BrowserAddressCandidate.Source, visits: Int, lastVisited: Double, group: Int, order: Int)] = []
+        var top: [RankedCandidate] = []
+        top.reserveCapacity(maxCandidates)
+        var order = 0
         for item in tabs where isWebURL(item.url) && seen.insert(item.url).inserted {
             let urlText = normalize(item.url)
             let titleText = item.title.lowercased()
             let prefix = urlText.hasPrefix(q) || titleText.hasPrefix(q)
             let contains = prefix || urlText.contains(q) || titleText.contains(q)
             guard contains else { continue }
-            pool.append((item.url, item.title, item.source, item.visits, item.lastVisited, prefix ? 0 : 1, pool.count))
+            insertTop(RankedCandidate(url: item.url, title: item.title, source: item.source,
+                                      visits: item.visits, lastVisited: item.lastVisited,
+                                      group: prefix ? 0 : 1, order: order), into: &top)
+            order += 1
         }
         for item in indexedHistory where seen.insert(item.url).inserted {
             let prefix = item.normalizedURL.hasPrefix(q) || item.lowerTitle.hasPrefix(q)
             let contains = prefix || item.normalizedURL.contains(q) || item.lowerTitle.contains(q)
             guard contains else { continue }
-            pool.append((item.url, item.title, .history, item.visits, item.lastVisited, prefix ? 0 : 1, pool.count))
+            insertTop(RankedCandidate(url: item.url, title: item.title, source: .history,
+                                      visits: item.visits, lastVisited: item.lastVisited,
+                                      group: prefix ? 0 : 1, order: order), into: &top)
+            order += 1
         }
-        pool.sort { a, b in
-            if a.group != b.group { return a.group < b.group }
-            if a.source != b.source { return a.source == .tab }
-            if a.visits != b.visits { return a.visits > b.visits }
-            if a.lastVisited != b.lastVisited { return a.lastVisited > b.lastVisited }
-            return a.order < b.order
-        }
-        return pool.prefix(maxCandidates).map {
+        return top.map {
             BrowserAddressCandidate(url: $0.url,
                                     title: String($0.title.prefix(BrowserVisitPrefs.maxTitleLength)),
                                     source: $0.source)
@@ -585,6 +632,9 @@ public final class BrowserHistoryCache: @unchecked Sendable {
         } else {
             let outcome = prefs.recordSanitized(url: url, title: title, at: time)
             if outcome.accepted {
+                if let evicted = outcome.evictedURL {
+                    indexByURL.removeValue(forKey: evicted)
+                }
                 if outcome.rebuilt {
                     rebuildIndexLocked()
                 } else if outcome.index >= 0 && outcome.index < prefs.entries.count {
@@ -597,7 +647,7 @@ public final class BrowserHistoryCache: @unchecked Sendable {
                     }
                     indexByURL[visit.url] = outcome.index
                 }
-                snapshot = prefs
+                snapshot = outcome.index >= 0 || outcome.rebuilt ? prefs : nil
             } else {
                 snapshot = nil
             }

@@ -142,6 +142,7 @@ test('cross-6: indexPoller and WsPrefetch isolate host routing and cancel synchr
     bootTerminals: { hostID: 'host-a', id: 'w-a' },
     bootProvisional: { hostID: 'host-a', wsId: 'w-a' },
     closeBootEarly() {},
+    abortActiveGitReads() {},
     setTimeout, clearTimeout,
   };
   const mod = vm.runInNewContext(`${prefetchSrc}\n${indexSrc}\n({ prefetch, indexPoller, refreshIndex, getIndexNext: () => indexNext, getPendingGitSize: () => pendingWatchGit.size })`, sandbox);

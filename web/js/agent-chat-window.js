@@ -10,7 +10,7 @@ function userPromptBaseId(it) {
 // Keep one bounded server page and page its blocks locally before crossing a
 // record boundary. Only visible blocks are projected into the DOM.
 export class ChatWindow {
-  constructor() { this.clear(); }
+  constructor() { this.rev = 0; this.clear(); }
   clear() {
     this.items = [];
     this.slotOffsets = [];
@@ -19,6 +19,7 @@ export class ChatWindow {
     this.base = 0;
     this.start = this.end = this.from = this.to = 0;
     this.newer = false;
+    this.rev = (this.rev || 0) + 1;
   }
   get visible() { return this.items.slice(this.from, this.to); }
   get older() { return this.from > 0 || this.start > 0; }
@@ -26,8 +27,9 @@ export class ChatWindow {
   seek(id, offset) {
     const at = this.items.findIndex(it => it.id === id && it.offset === offset);
     if (at < 0) return false;
-    this.from = Math.floor(at / CHAT_WINDOW) * CHAT_WINDOW;
-    this.to = Math.min(this.items.length, this.from + CHAT_WINDOW);
+    const from = Math.floor(at / CHAT_WINDOW) * CHAT_WINDOW;
+    const to = Math.min(this.items.length, from + CHAT_WINDOW);
+    if (from !== this.from || to !== this.to) { this.from = from; this.to = to; this.rev++; }
     return true;
   }
   move(dir) {
@@ -38,6 +40,7 @@ export class ChatWindow {
       this.from = this.to;
       this.to = Math.min(this.items.length, this.from + CHAT_WINDOW);
     } else return false;
+    this.rev++;
     return true;
   }
   read(page, dir) {
@@ -130,6 +133,7 @@ export class ChatWindow {
         this.to -= cut;
       }
     }
+    this.rev++;
     return true;
   }
 }

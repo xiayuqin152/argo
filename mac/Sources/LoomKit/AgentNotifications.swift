@@ -418,14 +418,16 @@ public struct AgentNotifier: Sendable {
             let runQuestions = questionsByRun[run] ?? []
             let settings = hostSettings.applying(agent.notify)
             let before = previousState[run]
-            previousState[run] = agent.state
+            if before != agent.state { previousState[run] = agent.state }
             let watching = Self.isWatching(run: run, terminal: agent.terminal, visible: visible, visibleTerminals: visibleTerminals)
             // FT74-01/FT79-01 change on their own, also without a state change
             // (an idle CLI killed at its prompt stays done).
             let end = agent.unexpectedEnd ? (agent.endReason ?? "") : ""
-            let endBefore = previousEnd.updateValue(end, forKey: run) ?? end
+            let endBefore = previousEnd[run] ?? end
+            if previousEnd[run] != end { previousEnd[run] = end }
             let ask = settings.asking ? (agent.asking ?? "") : ""
-            let askBefore = previousAsking.updateValue(ask, forKey: run) ?? ask
+            let askBefore = previousAsking[run] ?? ask
+            if previousAsking[run] != ask { previousAsking[run] = ask }
 
             // The first sight of a run says nothing: a reload, a restart and a
             // reconnect must not replay what already happened. Viewing a
@@ -530,17 +532,21 @@ public struct AgentNotifier: Sendable {
         }
 
         // A run that is visible right now is being read: withdraw its notices.
-        for run in visible.sorted() {
-            effects += withdrawAll(run: run)
-            effects += leaveErrorGroup(run)
+        if !visible.isEmpty, (!delivered.isEmpty || !errorGroups.isEmpty || !recentErrors.isEmpty) {
+            for run in visible.sorted() {
+                effects += withdrawAll(run: run)
+                effects += leaveErrorGroup(run)
+            }
         }
         // The same for a plain terminal, which has no managed Agent run
         // (including hand-started CLIs tracked under "unmanaged:<terminal>").
-        for terminal in visibleTerminals.sorted() where !terminal.isEmpty {
-            effects += withdrawTerminal(terminal)
-            let unmanagedRun = "unmanaged:" + terminal
-            effects += withdrawAll(run: unmanagedRun)
-            effects += leaveErrorGroup(unmanagedRun)
+        if !visibleTerminals.isEmpty, (!deliveredTerminals.isEmpty || !delivered.isEmpty || !errorGroups.isEmpty || !recentErrors.isEmpty) {
+            for terminal in visibleTerminals.sorted() where !terminal.isEmpty {
+                effects += withdrawTerminal(terminal)
+                let unmanagedRun = "unmanaged:" + terminal
+                effects += withdrawAll(run: unmanagedRun)
+                effects += leaveErrorGroup(unmanagedRun)
+            }
         }
         return effects
     }
@@ -1152,13 +1158,11 @@ public struct AgentNotificationCenter: Sendable {
                                 visible: Set<String>, settings: AgentNotificationSettings,
                                 now: Date, complete: Bool = true, unreadable: Set<String> = [],
                                 fresh: Bool = true, visibleTerminals: Set<String> = []) -> [AgentNotificationEffect] {
-        var notifier = notifiers[host] ?? AgentNotifier(host: host)
-        let effects = notifier.update(agents, questions: questions, visible: visible,
-                                      settings: settings, now: now, complete: complete,
-                                      unreadable: unreadable, fresh: fresh,
-                                      visibleTerminals: visibleTerminals)
-        notifiers[host] = notifier
-        return effects
+        notifiers[host, default: AgentNotifier(host: host)].update(
+            agents, questions: questions, visible: visible,
+            settings: settings, now: now, complete: complete,
+            unreadable: unreadable, fresh: fresh,
+            visibleTerminals: visibleTerminals)
     }
 
     /// One fresh `/api/attention` snapshot, as AttentionCenter receives it. A
@@ -1176,18 +1180,13 @@ public struct AgentNotificationCenter: Sendable {
                              unreadable: Set(snapshot.unreadable ?? []), fresh: fresh,
                              visibleTerminals: visibleTerminals)
         if let races = snapshot.races, fresh {
-            var notifier = notifiers[host] ?? AgentNotifier(host: host)
-            effects += notifier.updateRaces(races, settings: settings)
-            notifiers[host] = notifier
+            effects += notifiers[host, default: AgentNotifier(host: host)].updateRaces(races, settings: settings)
         }
         return effects
     }
 
     public mutating func tick(host: UUID, now: Date) -> [AgentNotificationEffect] {
-        guard var notifier = notifiers[host] else { return [] }
-        let effects = notifier.tick(now: now)
-        notifiers[host] = notifier
-        return effects
+        notifiers[host]?.tick(now: now) ?? []
     }
 
     public func nextDeadline(host: UUID) -> Date? { notifiers[host]?.nextDeadline }
@@ -1195,18 +1194,12 @@ public struct AgentNotificationCenter: Sendable {
     public mutating func externalNotice(host: UUID, kind: AgentExternalNoticeKind,
                                         agent: AttentionAgent, identity: String,
                                         settings: AgentNotificationSettings) -> [AgentNotificationEffect] {
-        guard var notifier = notifiers[host] else { return [] }
-        let effects = notifier.externalNotice(kind, agent: agent, identity: identity, settings: settings)
-        notifiers[host] = notifier
-        return effects
+        notifiers[host]?.externalNotice(kind, agent: agent, identity: identity, settings: settings) ?? []
     }
 
     public mutating func scmBuild(host: UUID, agent: AttentionAgent, build: String, ok: Bool, title: String,
                                   body: String, settings: AgentNotificationSettings) -> [AgentNotificationEffect] {
-        guard var notifier = notifiers[host] else { return [] }
-        let effects = notifier.scmBuild(agent: agent, build: build, ok: ok, title: title, body: body, settings: settings)
-        notifiers[host] = notifier
-        return effects
+        notifiers[host]?.scmBuild(agent: agent, build: build, ok: ok, title: title, body: body, settings: settings) ?? []
     }
 
     /// A plain terminal signal does not depend on any Agent snapshot: it is
@@ -1216,12 +1209,10 @@ public struct AgentNotificationCenter: Sendable {
                                         visibleTerminals: Set<String>,
                                         settings: AgentNotificationSettings) -> [AgentNotificationEffect] {
         guard !visibleTerminals.contains(message.terminal) else { return [] }
-        var notifier = notifiers[host] ?? AgentNotifier(host: host)
-        let effects = notifier.terminalSignal(message.kind, terminal: message.terminal,
-                                              title: message.title, body: message.body,
-                                              settings: settings.applying(message.notify))
-        notifiers[host] = notifier
-        return effects
+        return notifiers[host, default: AgentNotifier(host: host)].terminalSignal(
+            message.kind, terminal: message.terminal,
+            title: message.title, body: message.body,
+            settings: settings.applying(message.notify))
     }
 
     public mutating func remove(host: UUID) -> [AgentNotificationEffect] {

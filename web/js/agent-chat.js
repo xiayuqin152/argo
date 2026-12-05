@@ -799,10 +799,12 @@ export class AgentChat {
     this.syncNodes(parent, rows, (it, previous) => it.kind === 'activity'
       ? h('details.chat-activity', h('summary', icon('chevron'), h('span.chat-activity-label'), h('span.chat-activity-failure')), h('div.chat-activity-body'))
       : this.itemNode(it, previous), (node, it) => {
-      if (it.type === 'message' && node?.dataset?.role === it.role) {
+      if (it.type === 'message' && node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source) {
+        if (node._msgText === it.text && node._msgCwd === (it.cwd || '')) return true;
         const body = node.querySelector('.sv-text');
         if (!body) return false;
         node._msgText = it.text;
+        node._msgCwd = it.cwd || '';
         const freshBlocks = renderMarkdown(it.text, {
           source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: it.cwd || '' },
           openFile: openLocalPath,
@@ -913,6 +915,9 @@ export class AgentChat {
         h('div.chat-message-content', body), h('div.chat-message-actions', quote,
           h('button.icon-btn.chat-copy', { type: 'button', title: '复制消息', 'aria-label': '复制消息', onclick: () => copyText(article._msgText ?? it.text, '已复制消息') }, icon('copy'))));
       article._msgText = it.text;
+      article._msgCwd = it.cwd || '';
+      article._msgIdentity = identity;
+      article._msgSource = this.source;
       bindMessageQuote(quote, body, (selected) => {
         if (this.disposed || this.identity !== identity || this.p.hostID !== hostID || this.p.ws !== ws || activeHostID() !== hostID || !body.isConnected || !this.list.contains(body)) return;
         this.addMessageQuote(selected || (article._msgText ?? it.text), { speaker, selected: !!selected });

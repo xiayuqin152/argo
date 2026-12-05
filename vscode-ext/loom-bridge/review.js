@@ -89,6 +89,7 @@ class ReviewView {
     this.groupsKeyCache = null; // { ref, key }
     this.notesKeyCache = null; // { ref, key }
     this.docNotesCache = null; // { ref, list, byDoc }
+    this.mrInlineCache = null; // { ref, repo, byDoc }
     this.refreshing = false; // an automatic refresh is reading
     this.refreshAgain = false; // a change arrived while it read
     this.refreshAt = 0; // when the last automatic refresh started
@@ -519,6 +520,8 @@ class ReviewView {
     this.deliveries.clear();
     for (const t of this.ui.values()) t.dispose();
     this.ui.clear();
+    this.reviewTabs.clear();
+    this.reviewSnapshots.clear();
     this.changed?.dispose?.();
   }
 
@@ -887,6 +890,25 @@ class ReviewView {
   }
 
   tabKey(input) { return `${input?.original?.toString() || ''}|${input?.modified?.toString() || ''}`; }
+
+  pruneClosedTabs() {
+    if (!this.reviewTabs.size && !this.reviewSnapshots.size) return;
+    const groups = vscode.window.tabGroups?.all;
+    if (!Array.isArray(groups)) return;
+    const liveDiffs = new Set();
+    const liveSnaps = new Set();
+    const Diff = vscode.TabInputTextDiff;
+    const Text = vscode.TabInputText;
+    for (const group of groups) {
+      for (const tab of group?.tabs || []) {
+        const input = tab?.input;
+        if (Diff && input instanceof Diff) liveDiffs.add(this.tabKey(input));
+        else if (Text && input instanceof Text && input.uri?.scheme === 'git') liveSnaps.add(input.uri.toString());
+      }
+    }
+    for (const k of this.reviewTabs) if (!liveDiffs.has(k)) this.reviewTabs.delete(k);
+    for (const k of this.reviewSnapshots) if (!liveSnaps.has(k)) this.reviewSnapshots.delete(k);
+  }
   // Only a genuine native FileNotFound means a deleted counterpart. EACCES,
   // provider or IO errors must reach the caller and keep the page's review
   // state instead of being treated as "missing file".
@@ -947,10 +969,12 @@ class ReviewView {
     let closed = false;
     let kept = false;
     if (Diff && input instanceof Diff) {
-      if (this.reviewTabs.has(this.tabKey(input))) {
+      const key = this.tabKey(input);
+      if (this.reviewTabs.has(key)) {
         target = this.workingUri(input.modified) || this.workingUri(input.original);
         const didClose = await vscode.window.tabGroups.close(tab);
         if (!didClose) return { ok: false, error: '对比标签没有关闭（可能未保存），请处理后重试' };
+        this.reviewTabs.delete(key);
         this.pendingReturnUri = target;
         closed = true;
       } else {
@@ -959,12 +983,14 @@ class ReviewView {
     } else if (Text && input instanceof Text) {
       const uri = input.uri;
       if (uri.scheme === 'git') {
-        if (this.reviewSnapshots.has(uri.toString())) {
+        const snapKey = uri.toString();
+        if (this.reviewSnapshots.has(snapKey)) {
           // A historical snapshot of a deleted file must not resurrect its
           // git path. Keep the prior ordinary target exactly as normal D does.
           target = preferred || this.lastWorkingUri;
           const didClose = await vscode.window.tabGroups.close(tab);
           if (!didClose) return { ok: false, error: '历史对比标签没有关闭，请处理后重试' };
+          this.reviewSnapshots.delete(snapKey);
           // A retry after a native failure must return that same intended
           // file, not whichever ordinary editor the close revealed.
           if (target) this.pendingReturnUri = target;
@@ -1077,8 +1103,8 @@ class ReviewView {
 
   // nextFile opens the next (dir 1) or previous file still to look at, in
   // the view's order across repositories.
-  async nextFile(dir = 1, from = this.currentFile()) {
-    const order = nav.fileOrder(this.groups, { filter: this.filter, layout: this.layout, notes: this.notes });
+  async nextFile(dir = 1, from = this.currentFile(), precomputedOrder = null) {
+    const order = precomputedOrder || nav.fileOrder(this.groups, { filter: this.filter, layout: this.layout, notes: this.notes });
     if (!order.length) {
       vscode.window.showInformationMessage('Argo：审阅视图里没有改动的文件');
       return;
@@ -1094,11 +1120,18 @@ class ReviewView {
   // markViewedAndNext marks the current file 「已看」 and opens the next one.
   async markViewedAndNext() {
     const cur = this.currentFile();
-    const e = cur && nav.fileOrder(this.groups, { filter: this.filter, layout: this.layout, notes: this.notes }).find((x) => x.repo === cur.repo && x.path === cur.path);
+    const groups = this.groups;
+    const filter = this.filter;
+    const layout = this.layout;
+    const notes = this.notes;
+    const order = nav.fileOrder(groups, { filter, layout, notes });
+    const e = cur && order.find((x) => x.repo === cur.repo && x.path === cur.path);
     if (e && nav.needsLook(e)) {
       await this.setViewed({ group: e.group, file: e.file }, true);
     }
-    await this.nextFile(1, cur);
+    const viewFilter = this.filter && /\bis:(?:unviewed|viewed)\b/i.test(this.filter);
+    const sameInputs = this.groups === groups && this.filter === filter && this.layout === layout && this.notes === notes;
+    await this.nextFile(1, cur, sameInputs && !viewFilter ? order : null);
   }
 
   // nextComment goes to the next (dir 1) or previous open comment of the
@@ -1552,6 +1585,21 @@ class ReviewView {
     }
   }
 
+  mrInlineIndex(mr, mrInline) {
+    if (!mr || !mr.repo || !mrInline.length) return null;
+    const cache = this.mrInlineCache;
+    if (cache && cache.ref === mrInline && cache.repo === mr.repo && cache.len === mrInline.length) return cache.byDoc;
+    const byDoc = new Map();
+    for (const t of mrInline) {
+      const k = `${model.joinPath(mr.repo, t.path)}\0${t.side}`;
+      let list = byDoc.get(k);
+      if (!list) { list = []; byDoc.set(k, list); }
+      list.push(t);
+    }
+    this.mrInlineCache = { ref: mrInline, repo: mr.repo, len: mrInline.length, byDoc };
+    return byDoc;
+  }
+
   renderDocumentComments(doc) {
     if (!this.controller || !doc || !doc.uri) return;
     const mr = this.mr;
@@ -1579,10 +1627,9 @@ class ReviewView {
       const g = this.groups.find((x) => x.repo === mr.repo && x.compare);
       const onVersion = g && ((info.side === 'old' && info.ref === g.compare.base) || (info.side === 'new' && info.ref === g.compare.head));
       if (onVersion) {
-        for (const t of mrInline) {
-          if (model.mrThreadOnDocument(t, mr.repo, info.abs, info.side)) {
-            this.putMrThread(doc, docUri, t, seen);
-          }
+        const docMr = this.mrInlineIndex(mr, mrInline)?.get(`${info.abs}\0${info.side}`);
+        if (docMr) {
+          for (const t of docMr) this.putMrThread(doc, docUri, t, seen);
         }
       }
     }
@@ -1607,16 +1654,7 @@ class ReviewView {
     }
     const notesByDoc = this.notes.length ? this.docNotesIndex().byDoc : new Map();
     const mrGroup = mr && mrInline.length ? this.groups.find((x) => x.repo === mr.repo && x.compare) : null;
-    let mrByDoc = null;
-    if (mrGroup) {
-      mrByDoc = new Map();
-      for (const t of mrInline) {
-        const k = `${model.joinPath(mr.repo, t.path)}\0${t.side}`;
-        let list = mrByDoc.get(k);
-        if (!list) { list = []; mrByDoc.set(k, list); }
-        list.push(t);
-      }
-    }
+    const mrByDoc = mrGroup ? this.mrInlineIndex(mr, mrInline) : null;
     const repos = this.knownRepos();
     const compares = this.compares();
     const mrCompare = this.mrCompare();
@@ -2217,6 +2255,9 @@ function activate(context, deps) {
   }
   context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((doc) => rv.renderDocumentComments(doc)));
   context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((doc) => rv.disposeDocumentComments(doc)));
+  if (vscode.window.tabGroups?.onDidChangeTabs) {
+    context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => rv.pruneClosedTabs()));
+  }
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(() => rv.scheduleRefresh()));
   context.subscriptions.push(vscode.window.onDidChangeWindowState((s) => {
     if (s.focused) loadNotesSoon();

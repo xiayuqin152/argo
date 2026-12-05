@@ -189,13 +189,13 @@ for (const change of ['session', 'source']) test(`${change} replacement rebuilds
 test('view toggles and empty polls keep Markdown nodes, subscriptions and timers bounded; dispose removes global listeners', async t => {
   const f = fixture(t); f.setPage(rows(300)); await f.chat.load('latest');
   const before = f.messages(), subscriptions = () => [...f.bus.m.values()].reduce((n, set) => n + set.size, 0);
-  assert.equal(subscriptions(), 2);
+  assert.equal(subscriptions(), 3);
   f.resetCounts();
   for (let i = 0; i < 12; i++) {
     f.chat.setActive(false); assert.equal(f.timers.size, 0);
     f.chat.setActive(true); await f.chat.poll();
     for (let turn = 0; turn < 8; turn++) await Promise.resolve();
-    assert.equal(subscriptions(), 2); assert.ok(f.timers.size <= 1);
+    assert.equal(subscriptions(), 3); assert.ok(f.timers.size <= 1);
   }
   t.diagnostic(JSON.stringify({ viewToggles: 12, ...f.counts, subscriptions: subscriptions(), timers: f.timers.size }));
   assert.equal(f.counts.markdown, 0); assert.deepEqual(f.messages(), before);

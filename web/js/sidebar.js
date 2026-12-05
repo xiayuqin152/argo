@@ -190,8 +190,28 @@ const rows = () => $$('.t-row', treeEl);
 let hold = null;
 const HOLD_IDLE = 1500; // a resting pointer is not aiming any more
 let holdTimer = 0;
+let holdAt = 0;
+function bumpHold(create = true) {
+  if (!hold) {
+    if (!create) return;
+    hold = startHold();
+  }
+  holdAt = Date.now();
+  if (!holdTimer) holdTimer = setTimeout(onHoldTimer, HOLD_IDLE);
+}
+function onHoldTimer() {
+  holdTimer = 0;
+  if (!hold) return;
+  const elapsed = Date.now() - holdAt;
+  if (elapsed >= 0 && elapsed < HOLD_IDLE) {
+    holdTimer = setTimeout(onHoldTimer, HOLD_IDLE - elapsed);
+    return;
+  }
+  releaseHold();
+}
 function releaseHold() {
-  clearTimeout(holdTimer);
+  if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+  holdAt = 0;
   const moved = hold?.moved;
   hold = null;
   if (moved) renderSoon();
@@ -224,9 +244,7 @@ export function initSidebar(node, hk) {
   }, true);
   el.addEventListener('pointermove', (e) => {
     if (e.pointerType === 'touch') return;
-    hold ||= startHold();
-    clearTimeout(holdTimer);
-    holdTimer = setTimeout(releaseHold, HOLD_IDLE);
+    bumpHold(true);
   });
   el.addEventListener('pointerleave', releaseHold);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && wordTimer === 0) render(); });
@@ -257,14 +275,10 @@ export function initSidebar(node, hk) {
   treeEl = h('div.sb-tree', { role: 'tree', 'aria-label': '项目、工作区与 Agent' });
   treeEl.addEventListener('keydown', onTreeKey);
   treeEl.addEventListener('wheel', () => {
-    hold ||= startHold();
-    clearTimeout(holdTimer);
-    holdTimer = setTimeout(releaseHold, HOLD_IDLE);
+    bumpHold(true);
   }, { passive: true });
   treeEl.addEventListener('scroll', () => {
-    if (!hold) return;
-    clearTimeout(holdTimer);
-    holdTimer = setTimeout(releaseHold, HOLD_IDLE);
+    bumpHold(false);
   }, { passive: true });
   // FT31-03: an Agent row of this workspace and context drags its pane into
   // the layout; the click that follows the drag's release opens nothing.
@@ -296,7 +310,13 @@ export function initSidebar(node, hk) {
   });
   treeEl.addEventListener('focusin', (e) => {
     const r = e.target.closest('.t-row');
-    if (r) { focusKey = r.dataset.id; for (const x of rows()) x.tabIndex = x === r ? 0 : -1; }
+    if (r) {
+      focusKey = r.dataset.id;
+      for (const x of rows()) {
+        const want = x === r ? 0 : -1;
+        if (x.tabIndex !== want) x.tabIndex = want;
+      }
+    }
   });
   projectCountEl = h('span.count-pill', { 'aria-hidden': 'true' });
   el.append(
@@ -715,7 +735,10 @@ export function render() {
   const rs = out.flatMap((n) => n._sidebarChildren ? n._sidebarChildren.flatMap(rowsOf) : rowsOf(n));
   if (needle && !rs.length) out.push(h('div.sb-empty', '没有匹配的项目、工作区或 Agent'));
   const keep = rs.find((r) => r.dataset.id === focusKey) || rs.find((r) => r.getAttribute('aria-selected') === 'true') || rs[0];
-  for (const r of rs) r.tabIndex = r === keep ? 0 : -1;
+  for (const r of rs) {
+    const want = r === keep ? 0 : -1;
+    if (r.tabIndex !== want) r.tabIndex = want;
+  }
   // Skip captureTreeScroll / restoreTreeScroll layout reads when every top-level
   // node is already in place with no pending card/child updates (100% cache hit).
   const treeUnchanged = out.length === treeEl.childNodes.length && out.every((node, i) => {

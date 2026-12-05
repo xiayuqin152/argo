@@ -130,8 +130,13 @@ final class BrowserPickSession {
         config.afterScreenUpdates = true
         config.snapshotWidth = NSNumber(value: Double(rect.width))
         guard let image = try? await view.takeSnapshot(configuration: config),
-              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            selection.screenshotError = "元素截图失败"
+            return
+        }
+        guard let png = await Task.detached(priority: .userInitiated, operation: {
+            NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+        }).value else {
             selection.screenshotError = "元素截图失败"
             return
         }

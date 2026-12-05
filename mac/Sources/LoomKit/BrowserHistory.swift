@@ -14,8 +14,22 @@ public final class BrowserHistory {
         if let tab { entries[tab] = nil; tabGenerations[tab, default: 0] += 1 }
         else { generation += 1; entries.removeAll(); tabGenerations.removeAll() }
     }
+    public func hasEntries(_ tab: String) -> Bool {
+        !(entries[tab]?.isEmpty ?? true)
+    }
     public func list(_ tab: String, limit: Int = 200) -> [[String: Any]] {
         Array((entries[tab] ?? []).suffix(max(1, min(200, limit))).reversed())
+    }
+    /// Slim UI projection for the toolbar popover: omits the up-to-32 KiB `step`
+    /// replay blob that only native `demo(_:)` consumes.
+    public func uiList(_ tab: String, limit: Int = 200) -> [[String: Any]] {
+        guard let list = entries[tab], !list.isEmpty else { return [] }
+        return list.suffix(max(1, min(200, limit))).reversed().map { entry in
+            guard entry["step"] != nil else { return entry }
+            var slim = entry
+            slim.removeValue(forKey: "step")
+            return slim
+        }
     }
     public func append(tab: String, op: String, args: [String: Any], raw: [String: Any]?,
                        ok: Bool, error: String = "", url: String, startURL: String, ticket: String) {
