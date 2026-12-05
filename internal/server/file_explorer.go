@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"loom/internal/workspace"
@@ -85,9 +86,29 @@ func (s *Server) fileTree(w http.ResponseWriter, r *http.Request) {
 		if a.Dir != b.Dir {
 			return a.Dir
 		}
-		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+		return lessFoldStrings(a.Name, b.Name)
 	})
 	writeJSON(w, http.StatusOK, out)
+}
+
+func lessFoldStrings(a, b string) bool {
+	if isASCIIString(a) && isASCIIString(b) {
+		n := min(len(a), len(b))
+		for i := 0; i < n; i++ {
+			ca, cb := a[i], b[i]
+			if ca >= 'A' && ca <= 'Z' {
+				ca |= 0x20
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb |= 0x20
+			}
+			if ca != cb {
+				return ca < cb
+			}
+		}
+		return len(a) < len(b)
+	}
+	return strings.ToLower(a) < strings.ToLower(b)
 }
 
 // Bounded literal search works without a code index or VS Code. It never
@@ -201,7 +222,8 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if !refresh {
 		s.quickFiles.mu.Lock()
 		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < quickCacheTTL {
-			out := explorerResult{Items: append([]explorerEntry(nil), e.items...), Truncated: e.truncated}
+			// Cached items are immutable; callers only JSON-serialize them.
+			out := explorerResult{Items: e.items, Truncated: e.truncated}
 			s.quickFiles.mu.Unlock()
 			return out, nil
 		}
@@ -265,6 +287,43 @@ type searchState struct {
 	reader       *bufio.Reader
 	scanBuf      []byte
 	lowerScratch []byte
+	resolvedDirs map[string]string // dir under root.Real -> resolved real dir
+}
+
+func containsFoldASCIIString(haystack, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(haystack) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c |= 0x20
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			hc := haystack[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc |= 0x20
+			}
+			if hc != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func isASCIIString(s string) bool {
@@ -307,8 +366,16 @@ func extractSearchSnippet(text string, at int) string {
 		seen++
 		if r < 0x80 {
 			foldedOff++
-		} else {
+		} else if r == 'İ' {
+			// Latin capital I with dot above expands to two runes under strings.ToLower.
 			foldedOff += len(strings.ToLower(string(r)))
+		} else {
+			lr := unicode.ToLower(r)
+			if w := utf8.RuneLen(lr); w > 0 {
+				foldedOff += w
+			} else {
+				foldedOff += len(strings.ToLower(string(r)))
+			}
 		}
 	}
 	startByte := matchByte
@@ -638,10 +705,17 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(st.root.Path, rel)
 	if st.mode == "name" || st.mode == "quick" {
-		if st.mode == "quick" || strings.Contains(strings.ToLower(rel), st.needle) {
-			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path})
+		matched := st.mode == "quick"
+		if !matched {
+			if isASCIIString(rel) {
+				matched = st.asciiNeedle && containsFoldASCIIString(rel, st.needle)
+			} else {
+				matched = strings.Contains(strings.ToLower(rel), st.needle)
+			}
+		}
+		if matched {
+			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: filepath.Join(st.root.Path, rel)})
 		}
 		return nil
 	}
@@ -653,12 +727,29 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	if info.Size() > searchMaxFileSize {
 		return nil
 	}
-	resolved, err := st.ws.Resolve(path)
-	if err != nil {
+	dir := filepath.Dir(p)
+	if st.resolvedDirs == nil {
+		st.resolvedDirs = map[string]string{root: st.root.Real}
+	}
+	realDir, cachedDir := st.resolvedDirs[dir]
+	if !cachedDir {
+		relDir, rerr := filepath.Rel(root, dir)
+		if rerr != nil {
+			st.out.Truncated = true
+			return nil
+		}
+		resolvedDir, rerr := st.ws.Resolve(filepath.Join(st.root.Path, relDir))
+		if rerr == nil {
+			realDir = resolvedDir.Real
+		}
+		st.resolvedDirs[dir] = realDir
+	}
+	if realDir == "" {
 		st.out.Truncated = true
 		return nil
 	}
-	f, err := openDownload(resolved.Real, true)
+	path := filepath.Join(st.root.Path, rel)
+	f, err := openDownload(filepath.Join(realDir, d.Name()), true)
 	if err != nil {
 		st.out.Truncated = true
 		return nil
@@ -689,7 +780,7 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	// EOF for a final line that fills the file exactly; at 2 MiB it otherwise
 	// reports "token too long" and drops the match.
 	if st.scanBuf == nil {
-		st.scanBuf = make([]byte, 4096)
+		st.scanBuf = make([]byte, 64<<10)
 	}
 	scan.Buffer(st.scanBuf, searchMaxFileSize+1)
 	line := 0

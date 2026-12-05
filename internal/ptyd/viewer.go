@@ -1,13 +1,13 @@
 package ptyd
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"time"
 
 	"loom/internal/peercred"
@@ -37,10 +37,11 @@ type ViewerReady struct {
 
 type viewerLaunch struct {
 	run, launch, start string
+	boundaryBytes      []byte
 	released           bool
 	cancelled          bool
 	waiting            bool
-	boundaryTail       string
+	boundaryTail       []byte
 	nativeOffset       *int64
 }
 
@@ -48,17 +49,54 @@ type viewerLaunch struct {
 // reader may first attach after the original marker has left the ring.
 func (t *terminal) viewerOutputLocked(chunk []byte) {
 	v := t.viewer
-	if v == nil || !v.released || v.cancelled || v.nativeOffset != nil {
+	if v == nil || !v.released || v.cancelled || v.nativeOffset != nil || len(chunk) == 0 {
 		return
 	}
-	boundary := ViewerStartBoundary(v.launch)
-	v.boundaryTail += string(chunk)
-	if i := strings.Index(v.boundaryTail, boundary); i >= 0 {
-		off := t.replay.End() - int64(len(v.boundaryTail)-i-len(boundary))
-		v.nativeOffset, v.boundaryTail = &off, ""
-	} else if len(v.boundaryTail) >= len(boundary) {
-		v.boundaryTail = v.boundaryTail[len(v.boundaryTail)-len(boundary)+1:]
+	boundary := v.boundaryBytes
+	if len(boundary) == 0 {
+		boundary = []byte(ViewerStartBoundary(v.launch))
+		v.boundaryBytes = boundary
 	}
+	if len(v.boundaryTail) > 0 {
+		// Check only across the seam: up to len(boundary)-1 bytes from tail plus
+		// up to len(boundary)-1 bytes of chunk.
+		need := min(len(chunk), len(boundary)-1)
+		var seamBuf [256]byte
+		var seam []byte
+		if len(v.boundaryTail)+need <= len(seamBuf) {
+			seam = seamBuf[:0]
+		} else {
+			seam = make([]byte, 0, len(v.boundaryTail)+need)
+		}
+		seam = append(seam, v.boundaryTail...)
+		seam = append(seam, chunk[:need]...)
+		if i := bytes.Index(seam, boundary); i >= 0 {
+			endInChunk := i + len(boundary) - len(v.boundaryTail)
+			off := t.replay.End() - int64(len(chunk)-endInChunk)
+			v.nativeOffset, v.boundaryTail = &off, nil
+			return
+		}
+	}
+	if i := bytes.Index(chunk, boundary); i >= 0 {
+		off := t.replay.End() - int64(len(chunk)-i-len(boundary))
+		v.nativeOffset, v.boundaryTail = &off, nil
+		return
+	}
+	keep := len(boundary) - 1
+	if keep <= 0 {
+		return
+	}
+	if len(chunk) >= keep {
+		v.boundaryTail = append(v.boundaryTail[:0], chunk[len(chunk)-keep:]...)
+		return
+	}
+	total := len(v.boundaryTail) + len(chunk)
+	if total > keep {
+		drop := total - keep
+		copy(v.boundaryTail, v.boundaryTail[drop:])
+		v.boundaryTail = v.boundaryTail[:len(v.boundaryTail)-drop]
+	}
+	v.boundaryTail = append(v.boundaryTail, chunk...)
 }
 
 func (t *terminal) viewerReplayPrefixLocked(off int64, prefix []byte) []byte {
@@ -86,7 +124,7 @@ func viewerSpec(spec CreateSpec) (*viewerLaunch, error) {
 	if json.Unmarshal(spec.Agent, &a) != nil || a.Run == "" || a.Launch == "" || a.Engine != "codex" || len(spec.Command) < 6 || spec.Command[1] != "_agent" || spec.Command[2] != a.Run || spec.Command[3] != "--await-viewer" || spec.Command[4] != "--" {
 		return nil, errors.New("等待页面就绪仅适用于有完整身份的新 managed Codex 启动")
 	}
-	return &viewerLaunch{run: a.Run, launch: a.Launch}, nil
+	return &viewerLaunch{run: a.Run, launch: a.Launch, boundaryBytes: []byte(ViewerStartBoundary(a.Launch))}, nil
 }
 
 func (t *terminal) viewerSnapshotLocked(c *client, ev *Event) {

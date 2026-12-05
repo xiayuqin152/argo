@@ -88,31 +88,46 @@ func gitListFiles(ctx context.Context, root string, maxFiles int, pathspec []str
 	out := listing{blobs: map[string]string{}}
 	seen := map[string]bool{}
 	r := bufio.NewReaderSize(stdout, 1<<16)
+	var scratch []byte
 	for {
-		p, err := r.ReadString(0)
-		if len(p) > 0 && p[len(p)-1] == 0 {
-			p = p[:len(p)-1]
+		frag, err := r.ReadSlice(0)
+		var rec []byte
+		if err == bufio.ErrBufferFull {
+			scratch = append(scratch[:0], frag...)
+			for err == bufio.ErrBufferFull {
+				frag, err = r.ReadSlice(0)
+				scratch = append(scratch, frag...)
+			}
+			rec = scratch
+		} else {
+			rec = frag
 		}
-		if len(p) > 2 && p[1] == ' ' {
-			if p[0] == 'S' {
+		if len(rec) > 0 && rec[len(rec)-1] == 0 {
+			rec = rec[:len(rec)-1]
+		}
+		if len(rec) > 2 && rec[1] == ' ' {
+			if rec[0] == 'S' {
 				if err != nil {
 					break
 				}
 				continue // skip-worktree: the file is not on disk
 			}
-			p = p[2:]
+			rec = rec[2:]
 		}
-		p, blob := stagedPath(p)
-		if p != "" && !seen[p] && LangOf(p) != "" && !skipComponent(p) {
-			seen[p] = true // --cached lists unmerged files once per stage
-			if len(out.paths) >= maxFiles {
-				out.truncated = true
-				cmdCancel()
-				break
-			}
-			out.paths = append(out.paths, p)
-			if blob != "" {
-				out.blobs[p] = blob
+		pBytes, blobBytes := stagedPathBytes(rec)
+		if len(pBytes) > 0 && LangOf(string(pBytes)) != "" {
+			p := string(pBytes)
+			if !seen[p] && !skipComponent(p) {
+				seen[p] = true // --cached lists unmerged files once per stage
+				if len(out.paths) >= maxFiles {
+					out.truncated = true
+					cmdCancel()
+					break
+				}
+				out.paths = append(out.paths, p)
+				if len(blobBytes) > 0 {
+					out.blobs[p] = string(blobBytes)
+				}
 			}
 		}
 		if err != nil {
@@ -199,6 +214,10 @@ const binarySniff = 8 << 10
 // readSource reads a candidate file. ok is false for files that are not
 // regular, larger than maxSize, or binary (a NUL byte in the first 8 KiB).
 func readSource(path string, maxSize int64) (content []byte, info os.FileInfo, ok bool, err error) {
+	return readSourceInto(path, maxSize, nil)
+}
+
+func readSourceInto(path string, maxSize int64, buf *[]byte) (content []byte, info os.FileInfo, ok bool, err error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
@@ -212,24 +231,71 @@ func readSource(path string, maxSize int64) (content []byte, info os.FileInfo, o
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxSize {
+	size := info.Size()
+	if !info.Mode().IsRegular() || size > maxSize {
 		return nil, info, false, nil
 	}
-	content, err = io.ReadAll(io.LimitReader(f, maxSize+1))
-	if err != nil {
-		return nil, info, false, err
+	need := int(size) + 1
+	var dst []byte
+	if buf != nil && cap(*buf) >= need {
+		dst = (*buf)[:need]
+	} else {
+		dst = make([]byte, need)
+		if buf != nil && need <= int(maxSize)+1 {
+			*buf = dst
+		}
 	}
-	if int64(len(content)) > maxSize {
+	sniffCap := min(int(size), binarySniff)
+	readN := 0
+	for readN < sniffCap {
+		m, rerr := f.Read(dst[readN:sniffCap])
+		readN += m
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, info, false, rerr
+		}
+		if m == 0 {
+			break
+		}
+	}
+	if bytes.IndexByte(dst[:readN], 0) >= 0 {
 		return nil, info, false, nil
 	}
-	sniff := content
-	if len(sniff) > binarySniff {
-		sniff = sniff[:binarySniff]
+	for readN < len(dst) {
+		m, rerr := f.Read(dst[readN:])
+		readN += m
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, info, false, rerr
+		}
+		if m == 0 {
+			break
+		}
 	}
-	if bytes.IndexByte(sniff, 0) >= 0 {
+	if int64(readN) > maxSize {
 		return nil, info, false, nil
 	}
-	return content, info, true, nil
+	if readN == len(dst) {
+		// File grew concurrently past initial Stat size; read up to maxSize+1.
+		extra, rerr := io.ReadAll(io.LimitReader(f, maxSize+1-int64(readN)))
+		if rerr != nil {
+			return nil, info, false, rerr
+		}
+		dst = append(dst[:readN], extra...)
+		if int64(len(dst)) > maxSize {
+			return nil, info, false, nil
+		}
+		readN = len(dst)
+	}
+	sniffEnd := min(readN, binarySniff)
+	if sniffEnd > sniffCap && bytes.IndexByte(dst[sniffCap:sniffEnd], 0) >= 0 {
+		return nil, info, false, nil
+	}
+	return dst[:readN], info, true, nil
 }
 
 // gitHeadFingerprint identifies the checked-out commit of a git root

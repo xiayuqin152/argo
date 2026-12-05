@@ -222,13 +222,24 @@ func read(path string, scope Scope, imageOnly, reportOnly bool) (*File, error) {
 	if !ok || (stat.Nlink != 1 && !owned) {
 		return nil, bad(403, errHardlink)
 	}
-	if info.Size() > MaxBytes {
+	size := info.Size()
+	if size > MaxBytes {
 		return nil, bad(413, "文件超过 20 MiB")
 	}
-	head := make([]byte, min(info.Size(), 1<<20))
-	if _, err := io.ReadFull(f, head); err != nil {
-		return nil, err
+	data := make([]byte, size+1)
+	headLen := int(min(size, int64(1<<20)))
+	headN := 0
+	for headN < headLen {
+		m, rerr := f.Read(data[headN:headLen])
+		headN += m
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, rerr
+		}
 	}
+	head := data[:headN]
 	var kind string
 	if !reportOnly {
 		kind, err = imageinfo.Header(head)
@@ -239,15 +250,36 @@ func read(path string, scope Scope, imageOnly, reportOnly bool) (*File, error) {
 	if kind == "" && imageOnly {
 		return nil, bad(415, "不是支持的图片类型")
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	totalN := headN
+	for totalN < len(data) {
+		m, rerr := f.Read(data[totalN:])
+		totalN += m
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, rerr
+		}
+		if m == 0 {
+			break
+		}
 	}
-	data, err := io.ReadAll(io.LimitReader(f, MaxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > MaxBytes {
+	if totalN > MaxBytes {
+		// File grew past MaxBytes while being read.
 		return nil, bad(413, "文件超过 20 MiB")
+	}
+	if totalN == len(data) {
+		// File grew since Stat; read any remaining bytes up to MaxBytes+1.
+		extra, rerr := io.ReadAll(io.LimitReader(f, int64(MaxBytes+1-totalN)))
+		if rerr != nil {
+			return nil, rerr
+		}
+		data = append(data, extra...)
+		if len(data) > MaxBytes {
+			return nil, bad(413, "文件超过 20 MiB")
+		}
+	} else {
+		data = data[:totalN]
 	}
 	if reportOnly {
 		if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {

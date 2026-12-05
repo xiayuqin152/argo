@@ -21,18 +21,47 @@ type syntax struct {
 	rustRaw      bool     // r"..." r#"..."#
 	charLiteral  bool     // ' starts a literal only as 'x' or '\x' (Rust lifetimes, C++ digit separators)
 	hashWord     bool     // "#" starts a comment only at the start of a word (shell)
+	interest     [256]bool
+}
+
+func initSyntax(sy syntax) syntax {
+	for _, lc := range sy.lineComments {
+		if len(lc) > 0 {
+			sy.interest[lc[0]] = true
+		}
+	}
+	if len(sy.blockOpen) > 0 {
+		sy.interest[sy.blockOpen[0]] = true
+	}
+	for i := 0; i < len(sy.quotes); i++ {
+		sy.interest[sy.quotes[i]] = true
+	}
+	if sy.triple {
+		sy.interest['"'] = true
+		sy.interest['\''] = true
+	}
+	if sy.cppRaw {
+		sy.interest['"'] = true
+	}
+	if sy.rustRaw {
+		sy.interest['r'] = true
+	}
+	if sy.backtick {
+		sy.interest['`'] = true
+	}
+	return sy
 }
 
 var (
-	cSyntax      = syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, cppRaw: true, charLiteral: true}
-	jsSyntax     = syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, backtick: true}
-	javaSyntax   = syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, triple: true, charLiteral: true}
-	kotlinSyntax = syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", nestedBlock: true, quotes: `"'`, triple: true, charLiteral: true}
-	rustSyntax   = syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", nestedBlock: true, quotes: `"'`, rustRaw: true, charLiteral: true}
-	pySyntax     = syntax{lineComments: []string{"#"}, quotes: `"'`, triple: true}
-	thriftSyntax = syntax{lineComments: []string{"//", "#"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`}
-	protoSyntax  = syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`}
-	shSyntax     = syntax{lineComments: []string{"#"}, quotes: `"'`, multiline: true, hashWord: true}
+	cSyntax      = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, cppRaw: true, charLiteral: true})
+	jsSyntax     = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, backtick: true})
+	javaSyntax   = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, triple: true, charLiteral: true})
+	kotlinSyntax = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", nestedBlock: true, quotes: `"'`, triple: true, charLiteral: true})
+	rustSyntax   = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", nestedBlock: true, quotes: `"'`, rustRaw: true, charLiteral: true})
+	pySyntax     = initSyntax(syntax{lineComments: []string{"#"}, quotes: `"'`, triple: true})
+	thriftSyntax = initSyntax(syntax{lineComments: []string{"//", "#"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`})
+	protoSyntax  = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`})
+	shSyntax     = initSyntax(syntax{lineComments: []string{"#"}, quotes: `"'`, multiline: true, hashWord: true})
 )
 
 // blank returns a copy of src in which comment text and the contents of
@@ -54,6 +83,12 @@ func blank(src []byte, sy syntax) []byte {
 	}
 	i := 0
 	for i < n {
+		for i < n && !sy.interest[src[i]] {
+			i++
+		}
+		if i >= n {
+			break
+		}
 		c := src[i]
 		// Line comments.
 		matched := false

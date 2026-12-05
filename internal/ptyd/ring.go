@@ -11,28 +11,53 @@ import (
 // the oldest one still held. mu allows concurrent readers (writeClient,
 // screen, search) to copy from the ring without holding terminal.mu; lock
 // order is always terminal.mu -> ring.mu.
+const minRingAlloc = 4 << 10
+
 type ring struct {
 	mu       sync.RWMutex
 	buf      []byte
+	maxSize  int
 	next     int  // where the next byte goes
-	full     bool // buf has wrapped at least once
+	full     bool // buf has wrapped at maxSize at least once
 	end      int64
 	startVal atomic.Int64
 	endVal   atomic.Int64
 }
 
-func newRing(size int) *ring { return &ring{buf: make([]byte, size)} }
+func newRing(size int) *ring { return &ring{maxSize: size} }
 
 func (r *ring) RLock()   { r.mu.RLock() }
 func (r *ring) RUnlock() { r.mu.RUnlock() }
 
+func (r *ring) growLocked(need int) {
+	capTarget := max(minRingAlloc, len(r.buf)*2)
+	for capTarget < need {
+		capTarget *= 2
+	}
+	capTarget = min(capTarget, r.maxSize)
+	nextBuf := make([]byte, capTarget)
+	if r.next > 0 {
+		copy(nextBuf, r.buf[:r.next])
+	}
+	r.buf = nextBuf
+}
+
 func (r *ring) Write(p []byte) {
+	if len(p) == 0 || r.maxSize <= 0 {
+		return
+	}
 	r.mu.Lock()
 	r.end += int64(len(p))
-	if len(p) >= len(r.buf) {
-		copy(r.buf, p[len(p)-len(r.buf):])
+	if len(p) >= r.maxSize {
+		if len(r.buf) < r.maxSize {
+			r.buf = make([]byte, r.maxSize)
+		}
+		copy(r.buf, p[len(p)-r.maxSize:])
 		r.next, r.full = 0, true
 	} else {
+		if !r.full && r.next+len(p) > len(r.buf) && len(r.buf) < r.maxSize {
+			r.growLocked(r.next + len(p))
+		}
 		n := copy(r.buf[r.next:], p)
 		if n < len(p) {
 			copy(r.buf, p[n:])
@@ -41,7 +66,9 @@ func (r *ring) Write(p []byte) {
 		} else {
 			r.next += n
 			if r.next == len(r.buf) {
-				r.next, r.full = 0, true
+				if len(r.buf) == r.maxSize {
+					r.next, r.full = 0, true
+				}
 			}
 		}
 	}
@@ -63,7 +90,14 @@ func (r *ring) startLocked() int64 {
 // Start is the stream offset of the oldest byte held.
 func (r *ring) Start() int64 { return r.startVal.Load() }
 
-func (r *ring) bytesLocked() []byte { return r.readAtLocked(r.startLocked(), len(r.buf)) }
+func (r *ring) bufferedLenLocked() int {
+	if !r.full {
+		return r.next
+	}
+	return len(r.buf)
+}
+
+func (r *ring) bytesLocked() []byte { return r.readAtLocked(r.startLocked(), r.bufferedLenLocked()) }
 
 // Bytes returns a copy of the buffered output, oldest first.
 func (r *ring) Bytes() []byte {

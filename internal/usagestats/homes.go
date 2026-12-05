@@ -254,6 +254,24 @@ func IsTranscript(root, path string) bool {
 	return true
 }
 
+// TranscriptFile pairs a transcript path with any os.FileInfo already obtained
+// during directory enumeration (nil on symlinks, where callers os.Stat).
+type TranscriptFile struct {
+	Path string
+	Info os.FileInfo
+}
+
+// ListTranscriptFiles lists every native transcript below a home along with
+// any regular-file os.FileInfo already carried by os.DirEntry.
+func ListTranscriptFiles(engine, home string) []TranscriptFile {
+	entries, _ := listTranscriptEntries(nil, engine, home)
+	out := make([]TranscriptFile, len(entries))
+	for i, e := range entries {
+		out[i] = TranscriptFile{Path: e.path, Info: e.info}
+	}
+	return out
+}
+
 // ListTranscripts lists every native transcript below a home.
 func ListTranscripts(engine, home string) []string {
 	entries, _ := listTranscriptEntries(nil, engine, home)

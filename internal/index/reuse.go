@@ -14,32 +14,97 @@ import (
 // stagedPath accepts only the unambiguous stage-0 regular-file records.
 // Untracked names (including names containing tabs) are returned unchanged.
 func stagedPath(record string) (path, blob string) {
-	header, path, ok := strings.Cut(record, "\t")
-	fields := strings.Fields(header)
-	if !ok || len(fields) != 3 || len(fields[1]) != 40 && len(fields[1]) != 64 {
-		return record, ""
+	p, b := stagedPathBytes([]byte(record))
+	return string(p), string(b)
+}
+
+func stagedPathBytes(record []byte) (path, blob []byte) {
+	tab := -1
+	for i, c := range record {
+		if c == '\t' {
+			tab = i
+			break
+		}
 	}
-	if (fields[0] == "100644" || fields[0] == "100755") && fields[2] == "0" {
-		return path, fields[1]
+	if tab < 0 {
+		return record, nil
 	}
-	return path, ""
+	header, p := record[:tab], record[tab+1:]
+	// Parse exactly 3 whitespace-separated fields: <mode> <oid> <stage>
+	i := 0
+	for i < len(header) && (header[i] == ' ' || header[i] == '\t') {
+		i++
+	}
+	f0Start := i
+	for i < len(header) && header[i] != ' ' && header[i] != '\t' {
+		i++
+	}
+	f0 := header[f0Start:i]
+	for i < len(header) && (header[i] == ' ' || header[i] == '\t') {
+		i++
+	}
+	f1Start := i
+	for i < len(header) && header[i] != ' ' && header[i] != '\t' {
+		i++
+	}
+	f1 := header[f1Start:i]
+	for i < len(header) && (header[i] == ' ' || header[i] == '\t') {
+		i++
+	}
+	f2Start := i
+	for i < len(header) && header[i] != ' ' && header[i] != '\t' {
+		i++
+	}
+	f2 := header[f2Start:i]
+	for i < len(header) && (header[i] == ' ' || header[i] == '\t') {
+		i++
+	}
+	if i != len(header) || len(f0) == 0 || len(f2) == 0 || (len(f1) != 40 && len(f1) != 64) {
+		return record, nil
+	}
+	if (string(f0) == "100644" || string(f0) == "100755") && len(f2) == 1 && f2[0] == '0' {
+		return p, f1
+	}
+	return p, nil
 }
 
 // The index oid describes the staged file. Verify the actual bytes before
 // sharing symbols, so unstaged edits, filters and a dirty main stay correct.
 func matchesBlob(content []byte, oid string) bool {
+	return matchesBlobWith(content, oid, nil, nil)
+}
+
+func matchesBlobWith(content []byte, oid string, h1, h256 hash.Hash) bool {
 	var h hash.Hash
 	switch len(oid) {
 	case 40:
-		h = sha1.New()
+		if h1 != nil {
+			h1.Reset()
+			h = h1
+		} else {
+			h = sha1.New()
+		}
 	case 64:
-		h = sha256.New()
+		if h256 != nil {
+			h256.Reset()
+			h = h256
+		} else {
+			h = sha256.New()
+		}
 	default:
 		return false
 	}
-	h.Write([]byte("blob " + strconv.Itoa(len(content)) + "\x00"))
-	h.Write(content)
-	return hex.EncodeToString(h.Sum(nil)) == oid
+	var hdr [32]byte
+	n := copy(hdr[:], "blob ")
+	hdrSlice := strconv.AppendInt(hdr[:n], int64(len(content)), 10)
+	hdrSlice = append(hdrSlice, 0)
+	_, _ = h.Write(hdrSlice)
+	_, _ = h.Write(content)
+	var sumBuf [32]byte
+	sum := h.Sum(sumBuf[:0])
+	var hexBuf [64]byte
+	hex.Encode(hexBuf[:len(sum)*2], sum)
+	return string(hexBuf[:len(sum)*2]) == oid
 }
 
 func needsSymbolReuse(jobs []syncJob) bool {

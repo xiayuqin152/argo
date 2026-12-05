@@ -128,9 +128,12 @@ type activityFilter struct {
 // clipActivityText 把长文本压成一行摘要，避免一条事件撑爆页面。
 func clipActivityText(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len([]rune(s)) > activityClipText {
-		r := []rune(s)
-		return string(r[:activityClipText]) + "…"
+	runes := 0
+	for i := range s {
+		if runes == activityClipText {
+			return s[:i] + "…"
+		}
+		runes++
 	}
 	return s
 }
@@ -140,8 +143,21 @@ func clipActivityText(s string) string {
 // 追加都不会改变同一条记录的 key。同毫秒同内容的多条记录由调用方按
 // 指纹分组再加出现序号区分。
 func stableKey(parts ...string) string {
-	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
-	return hex.EncodeToString(h[:])[:16]
+	h := sha256.New()
+	var sep [1]byte
+	for i, part := range parts {
+		if i > 0 {
+			_, _ = h.Write(sep[:])
+		}
+		if len(part) > 0 {
+			_, _ = h.Write([]byte(part))
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var hexBuf [16]byte
+	hex.Encode(hexBuf[:], sum[:8])
+	return string(hexBuf[:])
 }
 
 // keySeq 给同一稳定指纹的第 n 次出现（n 从 0 开始）分配后缀。首次出现

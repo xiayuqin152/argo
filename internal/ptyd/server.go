@@ -1383,7 +1383,7 @@ func (t *terminal) readLoop() {
 			t.blocks.prune(start)
 			title, changed := t.vt.title, false
 			if t.vt.hasTitle && !t.pinned && title != "" {
-				if sig := titleSignature(title); sig != t.titleSig {
+				if sig, sigChanged := sameTitleSignature(title, t.titleSig); sigChanged {
 					t.titleSig, t.meta.Title, changed = sig, title, true
 					t.titleAt = now
 					t.queueAtLocked(t.vt.titleEnd, Event{Type: "title", Title: title})

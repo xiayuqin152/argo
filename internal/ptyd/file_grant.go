@@ -3,13 +3,17 @@ package ptyd
 import (
 	"bytes"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Output grants are checked in ptyd, where output is timestamped even when
 // no page is attached. Only offsets/times are kept; bytes use the replay ring.
 const fileGrantTTL = 10 * time.Minute
+
+var fileGrantBufPool = sync.Pool{}
 
 type outputStamp struct {
 	start int64
@@ -24,7 +28,9 @@ func (ts *outputTimes) record(start, end int64, now time.Time) {
 	for i < len(*ts) && ((*ts)[i].end <= end-ReplaySize || now.Sub((*ts)[i].at) >= fileGrantTTL) {
 		i++
 	}
-	*ts = append((*ts)[:0], (*ts)[i:]...)
+	if i > 0 {
+		*ts = append((*ts)[:0], (*ts)[i:]...)
+	}
 	// One stamp per second bounds metadata to 601 entries per terminal.
 	if n := len(*ts); n > 0 && (*ts)[n-1].at.Unix() == now.Unix() {
 		(*ts)[n-1].end = end
@@ -37,7 +43,35 @@ func (ts outputTimes) contains(r *ring, path string, now time.Time) bool {
 	if !filepath.IsAbs(path) || len(path) > 4096 || strings.ContainsAny(path, "\x00\r\n\x1b") {
 		return false
 	}
-	data, needle := r.Bytes(), []byte(path)
+	r.RLock()
+	start := r.startLocked()
+	bufLen := r.bufferedLenLocked()
+	if bufLen <= 0 {
+		r.RUnlock()
+		return false
+	}
+	var bp *[]byte
+	var data []byte
+	if pooled, ok := fileGrantBufPool.Get().(*[]byte); ok && cap(*pooled) >= bufLen {
+		bp = pooled
+		data = (*bp)[:bufLen]
+	} else {
+		b := make([]byte, bufLen)
+		bp = &b
+		data = b
+	}
+	n := r.readIntoLocked(data, start)
+	r.RUnlock()
+	defer func() {
+		if cap(*bp) <= ReplaySize {
+			fileGrantBufPool.Put(bp)
+		}
+	}()
+	return ts.containsData(data[:n], start, path, now)
+}
+
+func (ts outputTimes) containsData(data []byte, ringStart int64, path string, now time.Time) bool {
+	needle := []byte(path)
 	for from := 0; from < len(data); {
 		i := bytes.Index(data[from:], needle)
 		if i < 0 {
@@ -46,12 +80,12 @@ func (ts outputTimes) contains(r *ring, path string, now time.Time) bool {
 		i += from
 		end := i + len(needle)
 		left, right := withoutEdgeSGR(data, i, end)
-		before := left == 0 && r.Start() == 0 || left > 0 && strings.ContainsRune(" \t\r\n\"'`(<[=:>", rune(data[left-1]))
+		before := left == 0 && ringStart == 0 || left > 0 && strings.ContainsRune(" \t\r\n\"'`(<[=:>", rune(data[left-1]))
 		after := right == len(data) || strings.ContainsRune(" \t\r\n\"'`)>],:;", rune(data[right]))
 		if before && after {
 			// Use the time of the FIRST byte: a split path cannot renew an
 			// expired grant by printing its last bytes much later.
-			offset := r.Start() + int64(i)
+			offset := ringStart + int64(i)
 			for _, stamp := range ts {
 				if stamp.start <= offset && stamp.end > offset {
 					if now.Sub(stamp.at) < fileGrantTTL {
@@ -98,9 +132,37 @@ func (s *Server) fileGrant(req Request) Response {
 	if err != nil {
 		return errResponse(err)
 	}
+	if !filepath.IsAbs(req.Path) || len(req.Path) > 4096 || strings.ContainsAny(req.Path, "\x00\r\n\x1b") {
+		return Response{OK: true, Allowed: false}
+	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	return Response{OK: true, Allowed: t.outputTimes.contains(t.replay, req.Path, time.Now())}
+	stamps := slices.Clone(t.outputTimes)
+	t.replay.RLock()
+	t.mu.Unlock()
+
+	start := t.replay.startLocked()
+	bufLen := t.replay.bufferedLenLocked()
+	if bufLen <= 0 || len(stamps) == 0 {
+		t.replay.RUnlock()
+		return Response{OK: true, Allowed: false}
+	}
+	var bp *[]byte
+	var data []byte
+	if pooled, ok := fileGrantBufPool.Get().(*[]byte); ok && cap(*pooled) >= bufLen {
+		bp = pooled
+		data = (*bp)[:bufLen]
+	} else {
+		b := make([]byte, bufLen)
+		bp = &b
+		data = b
+	}
+	n := t.replay.readIntoLocked(data, start)
+	t.replay.RUnlock()
+	allowed := stamps.containsData(data[:n], start, req.Path, time.Now())
+	if cap(*bp) <= ReplaySize {
+		fileGrantBufPool.Put(bp)
+	}
+	return Response{OK: true, Allowed: allowed}
 }
 
 // FileInRecentOutput is read-only and never takes input from a page's claim

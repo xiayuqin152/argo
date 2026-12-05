@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"regexp/syntax"
 	"runtime"
 	"sort"
 	"sync"
@@ -210,8 +211,10 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 		per = opts.Limit
 	}
 	scanOne := func(info Info) (SearchTerminal, bool) {
-		raw, start, modes := byID[info.ID].searchSnapshot()
-		matches, total := searchReplayCompiled(raw, start, modes, matcher, per)
+		sc := getSearchScratch()
+		defer putSearchScratch(sc)
+		raw, start, modes := byID[info.ID].searchSnapshotInto(sc)
+		matches, total := searchReplayCompiledWithScratch(ctx, raw, start, modes, matcher, per, sc)
 		if total == 0 {
 			return SearchTerminal{}, false
 		}
@@ -360,21 +363,74 @@ func searchPattern(opts SearchOptions) (*regexp.Regexp, error) {
 	return re, nil
 }
 
-// searchSnapshot copies one terminal's replay and the mode history while
-// holding terminal.mu only for the metadata snapshot + ring RLock handoff.
-// Both the replay copy and UTF-8 boundary trimming happen outside terminal.mu.
-func (t *terminal) searchSnapshot() ([]byte, int64, []modePoint) {
+type searchScratch struct {
+	raw  []byte
+	text []byte
+	runs []offsetRun
+}
+
+var searchScratchPool = sync.Pool{
+	New: func() any { return &searchScratch{} },
+}
+
+func getSearchScratch() *searchScratch {
+	return searchScratchPool.Get().(*searchScratch)
+}
+
+func putSearchScratch(sc *searchScratch) {
+	if sc == nil {
+		return
+	}
+	if cap(sc.raw) > ReplaySize {
+		sc.raw = nil
+	} else {
+		sc.raw = sc.raw[:0]
+	}
+	if cap(sc.text) > ReplaySize {
+		sc.text = nil
+	} else {
+		sc.text = sc.text[:0]
+	}
+	if cap(sc.runs) > 128<<10 {
+		sc.runs = nil
+	} else {
+		sc.runs = sc.runs[:0]
+	}
+	searchScratchPool.Put(sc)
+}
+
+func (t *terminal) searchSnapshotInto(sc *searchScratch) ([]byte, int64, []modePoint) {
 	t.mu.Lock()
-	start := t.replay.Start()
 	modes := t.vt.modeSnapshot()
 	t.replay.RLock()
 	t.mu.Unlock()
-	raw := t.replay.bytesLocked()
+	start := t.replay.startLocked()
+	n := t.replay.bufferedLenLocked()
+	var raw []byte
+	if n > 0 {
+		if sc != nil && cap(sc.raw) >= n {
+			raw = sc.raw[:n]
+		} else {
+			raw = make([]byte, n)
+			if sc != nil {
+				sc.raw = raw
+			}
+		}
+		n = t.replay.readIntoLocked(raw, start)
+		raw = raw[:n]
+	}
 	t.replay.RUnlock()
 	skip := leadingUTF8Continuations(raw)
 	raw = raw[skip:]
 	raw = raw[:len(raw)-incompleteUTF8Suffix(raw)]
 	return raw, start + int64(skip), modes
+}
+
+// searchSnapshot copies one terminal's replay and the mode history while
+// holding terminal.mu only for the metadata snapshot + ring RLock handoff.
+// Both the replay copy and UTF-8 boundary trimming happen outside terminal.mu.
+func (t *terminal) searchSnapshot() ([]byte, int64, []modePoint) {
+	return t.searchSnapshotInto(nil)
 }
 
 var (
@@ -385,10 +441,76 @@ var (
 type searchMatcher struct {
 	opts             SearchOptions
 	re               *regexp.Regexp
+	streamRegex      bool
 	needle           []byte
 	lowerNeedle      []byte
 	asciiFoldQuery   bool // query is pure ASCII
 	hasUnicodeFolder bool // query contains k/K or s/S which RE2 (?i) folds to U+212A / U+017F
+}
+
+func astHasBackwardAnchor(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpBeginText, syntax.OpBeginLine, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return true
+	}
+	for _, sub := range re.Sub {
+		if astHasBackwardAnchor(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func astMinLenAtLeastOne(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		return len(re.Rune) > 0
+	case syntax.OpCharClass, syntax.OpAnyCharNotNL, syntax.OpAnyChar:
+		return true
+	case syntax.OpCapture:
+		return len(re.Sub) > 0 && astMinLenAtLeastOne(re.Sub[0])
+	case syntax.OpPlus:
+		return len(re.Sub) > 0 && astMinLenAtLeastOne(re.Sub[0])
+	case syntax.OpRepeat:
+		return re.Min >= 1 && len(re.Sub) > 0 && astMinLenAtLeastOne(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if astMinLenAtLeastOne(sub) {
+				return true
+			}
+		}
+		return false
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return false
+		}
+		for _, sub := range re.Sub {
+			if !astMinLenAtLeastOne(sub) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func canStreamRegexPattern(opts SearchOptions) bool {
+	pat := opts.Query
+	if !opts.CaseSensitive {
+		pat = "(?i)" + pat
+	}
+	ast, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	return !astHasBackwardAnchor(ast) && astMinLenAtLeastOne(ast)
 }
 
 func isASCIIString(s string) bool {
@@ -445,6 +567,9 @@ func newSearchMatcher(opts SearchOptions) (searchMatcher, error) {
 		return searchMatcher{}, err
 	}
 	m.re = re
+	if opts.Regex {
+		m.streamRegex = canStreamRegexPattern(opts)
+	}
 	return m, nil
 }
 
@@ -504,11 +629,23 @@ func searchReplay(raw []byte, start int64, modes []modePoint, opts SearchOptions
 }
 
 func searchReplayCompiled(raw []byte, start int64, modes []modePoint, m searchMatcher, want int) ([]SearchMatch, int) {
+	return searchReplayCompiledWithScratch(nil, raw, start, modes, m, want, nil)
+}
+
+func searchReplayCompiledWithScratch(ctx context.Context, raw []byte, start int64, modes []modePoint, m searchMatcher, want int, sc *searchScratch) ([]SearchMatch, int) {
 	if want <= 0 {
 		return nil, 0
 	}
 	var v visibleText
+	if sc != nil {
+		v.text = sc.text[:0]
+		v.runs = sc.runs[:0]
+	}
 	v.feed(raw, start)
+	if sc != nil {
+		sc.text = v.text
+		sc.runs = v.runs
+	}
 	text := v.text
 	var spans [][2]int
 	total := 0
@@ -525,9 +662,13 @@ func searchReplayCompiled(raw []byte, start int64, modes []modePoint, m searchMa
 		toLowerASCII(lower, text)
 		spans, total = matchBytesLiteral(lower, m.lowerNeedle, want)
 		putSearchLowerBuf(bp)
-	case !m.opts.Regex:
-		// Unicode case-insensitive literal fallback via RE2.
+	case !m.opts.Regex || m.streamRegex:
+		// Unicode case-insensitive literal fallback or unanchored min-length>=1
+		// regex: stream matches without allocating up to 1M []int slices.
 		for pos := 0; pos < len(text); {
+			if ctx != nil && total&1023 == 1023 && ctx.Err() != nil {
+				return nil, 0
+			}
 			loc := m.re.FindIndex(text[pos:])
 			if loc == nil {
 				break
@@ -544,8 +685,8 @@ func searchReplayCompiled(raw []byte, start int64, modes []modePoint, m searchMa
 			}
 		}
 	default:
-		// Full regex: keep FindAllIndex so ^, $, \A, \b, and zero-width matches
-		// keep exact whole-buffer anchor semantics.
+		// Anchored or zero-width-capable regex: keep FindAllIndex so ^, $, \A,
+		// \b, and empty matches keep exact whole-buffer anchor semantics.
 		locs := m.re.FindAllIndex(text, -1)
 		total = len(locs)
 		n := min(total, want)
