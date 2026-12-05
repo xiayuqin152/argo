@@ -1190,12 +1190,17 @@ class TerminalPane {
     cancelAnimationFrame(this.raf); this.raf = 0;
     if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer);
     this.hintTimer = 0;
+    if (this.resyncTimer && typeof clearTimeout === 'function') clearTimeout(this.resyncTimer);
+    this.resyncTimer = 0;
+    if (this.linkTimer && typeof clearTimeout === 'function') clearTimeout(this.linkTimer);
+    this.linkTimer = 0;
     if (typeof checkPanes !== 'undefined') checkPanes.delete(this);
     cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0;
     this.inputHold.drop();
     this.endPointerDrag();
     closeTerminalSearch(this);
     closeTermHints(this);
+    this.mask?.clear?.();
     this.flow?.closed();
     this.sock?.close(); this.sock = null;
     this.handoff?.close(); this.handoff = null;
@@ -2419,7 +2424,9 @@ class TerminalPane {
   attachWebgl() {
     if (!WebglAddon || this.gl || !this.opened || this.released) return;
     try {
-      const gl = new WebglAddon();
+      // Preserve drawing buffer in the Mac native shell so WKWebView snapshots
+      // and idle compositor readbacks never observe a cleared black WebGL canvas.
+      const gl = new WebglAddon(typeof inNativeShell === 'function' && inNativeShell());
       // The browser took the context: DOM renderer until the pane is shown again.
       gl.onContextLoss(() => { count('terminal.webglLost'); if (this.gl === gl) this.dropWebgl(); });
       this.term.loadAddon(gl);
@@ -7663,6 +7670,36 @@ window.addEventListener('loom:native', (e) => {
   nativeWindowKey = key;
   if (key) refitAll();
 });
+// Force WebContent + xterm WebGL/DOM renderers to commit a fresh RemoteLayerTree
+// frame when a long-occluded macOS WKWebView becomes visible again (including
+// Mission Control / Show Desktop while unfocused) before hiding the native cover.
+let repaintSentinel = null;
+let repaintFlip = false;
+if (typeof window !== 'undefined') {
+  window.__loomRepaintSurface = () => {
+    termBatch.flushAll();
+    const shown = typeof shownPanes === 'function' ? shownPanes() : viewPanes();
+    for (const p of shown) {
+      if (!p?.term || p.released) continue;
+      p.reattachWebgl?.();
+      try { p.term.refresh(0, Math.max(0, p.term.rows - 1)); } catch {}
+    }
+    if (typeof document !== 'undefined' && document.body) {
+      if (!repaintSentinel || !repaintSentinel.isConnected) {
+        repaintSentinel = document.createElement('div');
+        repaintSentinel.setAttribute('aria-hidden', 'true');
+        repaintSentinel.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;opacity:0.001;will-change:transform;z-index:-1';
+        document.body.appendChild(repaintSentinel);
+      }
+      repaintFlip = !repaintFlip;
+      repaintSentinel.style.transform = repaintFlip ? 'translate3d(0,0,0)' : 'translate3d(0,0,0.01px)';
+    }
+    if (typeof requestAnimationFrame !== 'function') return Promise.resolve();
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+  };
+}
 // The font size setting `px` plus this window's zoom (FT38-03).
 export function setFontSize(px = app.settings.termFont) {
   const size = clampFont(px + fontZoom);

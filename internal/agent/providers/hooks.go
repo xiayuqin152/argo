@@ -1311,7 +1311,9 @@ func (h *hookLog) dropEarlierActiveMarkers(key string, end int) int {
 		if ev.Event == hookActiveMarker {
 			h.agentFold(key).noteActive(ev.Received)
 			h.agentFold(key).noteHook(ev.Received)
+			oldLen := len(h.tail)
 			h.tail = append(h.tail[:i], h.tail[i+1:]...)
+			clear(h.tail[oldLen-1 : oldLen])
 			end--
 		}
 	}
@@ -1437,7 +1439,11 @@ func (h *hookLog) appendCompact(e HookEvent) {
 				}
 				h.foldOneEvent(f, ev)
 			}
+			oldLen := len(h.tail)
 			h.tail = append(out, e)
+			if len(h.tail) < oldLen {
+				clear(h.tail[len(h.tail):oldLen])
+			}
 			if len(f.closedCalls) > 4096 {
 				clear(f.closedCalls)
 			}
@@ -1492,19 +1498,38 @@ func (h *hookLog) appendCompact(e HookEvent) {
 					}
 				}
 			}
-			if preIdx >= 0 && openCount < 32 && !hasAsk && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" && (h.tail[preIdx].Tool != "ExitPlanMode" || !hasEarlierExitPlan) {
+			askBlocksPre := false
+			if hasAsk && preIdx >= 0 {
+				pre := h.tail[preIdx]
+				for i := 0; i < len(h.tail); i++ {
+					ev := h.tail[i]
+					if ev.AgentID != k || !isHookAskProducer(ev) {
+						continue
+					}
+					if ev.ToolUseID == e.ToolUseID || (ev.ToolUseID == "" && (ev.Tool == "" || ev.Tool == pre.Tool || pre.Tool == "ExitPlanMode")) {
+						askBlocksPre = true
+						break
+					}
+				}
+			}
+			if preIdx >= 0 && openCount < 32 && !askBlocksPre && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" && (h.tail[preIdx].Tool != "ExitPlanMode" || !hasEarlierExitPlan) {
 				pre := h.tail[preIdx]
 				f := h.agentFold(k)
 				f.noteActive(pre.Received)
 				f.noteHook(e.Received)
 				f.noteToolSeen(e.Received)
 				f.closeCall(e.ToolUseID, pre.Tool, e.Received)
+				if len(f.closedCalls) > 4096 {
+					clear(f.closedCalls)
+				}
 				if pre.Tool == "ExitPlanMode" {
 					f.latestPlanCallSet = true
 					f.latestPlanCall = pre.ToolUseID
 				}
 				if hasActiveAfter {
+					oldLen := len(h.tail)
 					h.tail = append(h.tail[:preIdx], h.tail[preIdx+1:]...)
+					clear(h.tail[oldLen-1 : oldLen])
 				} else {
 					h.tail[preIdx] = HookEvent{Event: hookActiveMarker, AgentID: k, Received: pre.Received}
 					h.dropEarlierActiveMarkers(k, preIdx)
@@ -1559,6 +1584,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 				}
 				if !unclosed && len(openPre) == 0 {
 					f := h.agentFold(k)
+					oldLen := len(h.tail)
 					out := h.tail[:0]
 					for i := 0; i < foldEnd; i++ {
 						ev := h.tail[i]
@@ -1570,6 +1596,12 @@ func (h *hookLog) appendCompact(e HookEvent) {
 					}
 					out = append(out, h.tail[foldEnd:]...)
 					h.tail = append(out, e)
+					if len(h.tail) < oldLen {
+						clear(h.tail[len(h.tail):oldLen])
+					}
+					if len(f.closedCalls) > 4096 {
+						clear(f.closedCalls)
+					}
 					return
 				}
 			}
@@ -1599,6 +1631,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 			}
 			if !unclosed && len(openPre) == 0 {
 				f := h.agentFold(k)
+				oldLen := len(h.tail)
 				out := h.tail[:0]
 				for i := 0; i < len(h.tail); i++ {
 					ev := h.tail[i]
@@ -1609,6 +1642,9 @@ func (h *hookLog) appendCompact(e HookEvent) {
 					h.foldOneEvent(f, ev)
 				}
 				h.tail = append(out, e)
+				if len(h.tail) < oldLen {
+					clear(h.tail[len(h.tail):oldLen])
+				}
 				return
 			}
 		}
@@ -1699,6 +1735,9 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 		h = hl
 	}
 	err = h.read(filepath.Join(dir, "events.jsonl"))
+	if err == nil && h.file.offset == 0 && len(h.sealed) == 0 && len(h.fold) == 0 && len(h.tail) == 0 && len(h.events) == 0 && !h.hasLeadStart && len(h.clearedAt) == 0 {
+		return
+	}
 	// The latest progress hook of each agent (maintained incrementally by hookLog):
 	// non-progress hooks do not advance latest and cannot cancel a pending wait.
 	latest := h.latestProgress

@@ -1358,10 +1358,28 @@ type Snapshot struct {
 	Workflows []Workflow `json:"-"`
 }
 
+func isCleanUTF8(s string) bool {
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b < 0x20 && b != '\n' && b != '\t' || b == 0x7f {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+		i += size
+	}
+	return true
+}
+
 // Clean removes terminal controls from native history before it reaches a TUI.
 // CLI terminal output itself is rendered by tmux and never passed through this.
 func Clean(s string) string {
-	if utf8.ValidString(s) && strings.IndexFunc(s, unclean) < 0 {
+	if isCleanUTF8(s) {
 		return s // most history is already clean, and rebuilding it is costly
 	}
 	return strip(s)
@@ -1375,7 +1393,7 @@ func CleanWithSpans(s string, spans [][2]int) (string, [][2]int) {
 		return Clean(s), spans
 	}
 	mapped := slices.Clone(spans)
-	if utf8.ValidString(s) && strings.IndexFunc(s, unclean) < 0 {
+	if isCleanUTF8(s) {
 		return s, mapped
 	}
 	index, removed := 0, 0
@@ -1637,59 +1655,111 @@ func OneLine(s string) string {
 	return b.String()
 }
 
-// OneLineBounded is OneLine(s) clipped to max runes, but it stops scanning the
-// cleaned text once the joined prefix reaches the clip budget. A native
-// transcript's user records can be tens of KiB of pasted context while the
-// index only keeps the first firstPromptLimit runes; the unbounded
-// OneLine+Clip pair otherwise allocates the whole field slice on every such
-// record (the cold history scan spent a third of its allocations there).
-// Fields are collapsed exactly like strings.Fields/Join. Once the prefix holds
-// max runes, Clip only ever keeps its first max-1 runes anyway, so the rest is
-// never scanned; the result is byte-identical to Clip(OneLine(s), max).
-// max < 1 returns "".
+// nextCleanRune advances *pos through s, skipping terminal escape sequences,
+// control characters (other than \n and \t), and Unicode Cf format characters
+// identically to strip(), and returns the next kept rune.
+func nextCleanRune(s string, pos *int) (rune, bool) {
+	i := *pos
+	for i < len(s) {
+		c, next := nextValidRune(s, i)
+		i = next
+		if c == 0x1b {
+			if i < len(s) {
+				c2, next2 := nextValidRune(s, i)
+				i = next2
+				if c2 == '[' {
+					for i < len(s) {
+						cr, nr := nextValidRune(s, i)
+						i = nr
+						if cr >= 0x40 && cr <= 0x7e {
+							break
+						}
+					}
+				} else if c2 == ']' || c2 == 'P' || c2 == '_' || c2 == '^' {
+					for i < len(s) {
+						cr, nr := nextValidRune(s, i)
+						i = nr
+						if cr == 7 {
+							break
+						}
+						if cr == 0x1b && i < len(s) && s[i] == '\\' {
+							i++
+							break
+						}
+					}
+				}
+			}
+			continue
+		}
+		if c == '\n' || c == '\t' {
+			*pos = i
+			return c, true
+		}
+		if c < utf8.RuneSelf {
+			if c < 0x20 || c == 0x7f {
+				continue
+			}
+			*pos = i
+			return c, true
+		}
+		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) {
+			continue
+		}
+		*pos = i
+		return c, true
+	}
+	*pos = i
+	return 0, false
+}
+
+// OneLineBounded is OneLine(s) clipped to max runes, stopping scanning the
+// input as soon as the cleaned, whitespace-collapsed prefix exceeds max runes.
+// The result is byte-identical to Clip(OneLine(s), max); max < 1 returns "".
 func OneLineBounded(s string, max int) string {
 	if max < 1 {
 		return ""
 	}
-	clean := Clean(s)
-	clipped := func(b strings.Builder) string {
-		return string([]rune(b.String())[:max-1]) + "…"
-	}
 	var b strings.Builder
+	b.Grow(min(len(s), max*2+4))
 	runes := 0
-	start := -1
-	flush := func(field string) {
-		if b.Len() > 0 {
+	cutBytes := 0
+	inField := false
+	pendSpace := false
+	i := 0
+	for {
+		r, ok := nextCleanRune(s, &i)
+		if !ok {
+			break
+		}
+		if unicode.IsSpace(r) {
+			if inField {
+				inField = false
+				pendSpace = true
+			}
+			continue
+		}
+		if pendSpace {
+			if runes+2 > max {
+				if runes == max-1 {
+					return b.String() + "…"
+				}
+				return b.String()[:cutBytes] + "…"
+			}
 			b.WriteByte(' ')
 			runes++
-		}
-		b.WriteString(field)
-		runes += utf8.RuneCountInString(field)
-	}
-	for i := 0; i < len(clean); {
-		r, size := utf8.DecodeRuneInString(clean[i:])
-		if unicode.IsSpace(r) {
-			if start >= 0 {
-				flush(clean[start:i])
-				start = -1
-				if runes >= max {
-					// The full OneLine exceeds max when a field pushed past it,
-					// or more non-space text follows an exactly-max prefix.
-					more := runes > max || strings.IndexFunc(clean[i:], func(c rune) bool { return !unicode.IsSpace(c) }) >= 0
-					if more {
-						return clipped(b)
-					}
-				}
+			if runes == max-1 {
+				cutBytes = b.Len()
 			}
-		} else if start < 0 {
-			start = i
+			pendSpace = false
 		}
-		i += size
-	}
-	if start >= 0 {
-		flush(clean[start:])
+		inField = true
+		runes++
 		if runes > max {
-			return clipped(b)
+			return b.String()[:cutBytes] + "…"
+		}
+		b.WriteRune(r)
+		if runes == max-1 {
+			cutBytes = b.Len()
 		}
 	}
 	return b.String()
@@ -1705,19 +1775,31 @@ func unclean(c rune) bool {
 }
 
 func Clip(s string, max int) string {
-	if utf8.RuneCountInString(s) <= max {
-		return s
-	}
 	if max < 1 {
+		if s == "" {
+			return ""
+		}
 		return ""
 	}
+	if len(s) <= max {
+		return s
+	}
 	end := 0
-	for range max - 1 {
+	cut := 0
+	runes := 0
+	for end < len(s) {
+		if runes == max-1 {
+			cut = end
+		}
+		if runes == max {
+			// At least max+1 runes exist in s.
+			return string([]rune(s[:cut])) + "…"
+		}
 		_, size := utf8.DecodeRuneInString(s[end:])
 		end += size
+		runes++
 	}
-	// Normalize invalid bytes like []rune, but only materialize the kept prefix.
-	return string([]rune(s[:end])) + "…"
+	return s
 }
 
 // ClipMasked is Clip for record text that leaves Argo later: a cut that has
@@ -1732,11 +1814,46 @@ func ClipMasked(s string, max int) string {
 // ClipMaskedWithSpans preserves only source spans untouched by masking.
 // The caller still confirms complete spans against the clipped output.
 func ClipMaskedWithSpans(s string, max int, spans [][2]int) (string, [][2]int) {
-	if utf8.RuneCountInString(s) <= max {
+	if max >= 0 && len(s) <= max {
 		return s, spans
+	}
+	if max >= 0 {
+		end, runes := 0, 0
+		fits := true
+		for end < len(s) {
+			if runes == max {
+				fits = false
+				break
+			}
+			_, size := utf8.DecodeRuneInString(s[end:])
+			end += size
+			runes++
+		}
+		if fits {
+			return s, spans
+		}
 	}
 	s, spans = redact.TextWithSpans(s, spans)
 	return Clip(s, max), spans
+}
+
+// LastTurnNote returns the latest non-blank assistant entry written since the
+// agent's latest real user prompt without allocating a TurnNotes slice.
+func LastTurnNote(a *Agent) (Entry, bool) {
+	if a == nil {
+		return Entry{}, false
+	}
+	var start time.Time
+	if n := len(a.UserTurns); n > 0 {
+		start = a.UserTurns[n-1].Time
+	}
+	for i := len(a.Entries) - 1; i >= 0; i-- {
+		e := &a.Entries[i]
+		if e.Role == "assistant" && !e.Time.Before(start) && strings.TrimSpace(e.Text) != "" {
+			return *e, true
+		}
+	}
+	return Entry{}, false
 }
 
 // TurnNotes are the assistant texts an agent wrote since its latest real
@@ -1749,9 +1866,10 @@ func TurnNotes(a Agent) []Entry {
 		start = a.UserTurns[n-1].Time
 	}
 	var out []Entry
-	for _, e := range a.Entries {
+	for i := range a.Entries {
+		e := &a.Entries[i]
 		if e.Role == "assistant" && !e.Time.Before(start) && strings.TrimSpace(e.Text) != "" {
-			out = append(out, e)
+			out = append(out, *e)
 		}
 	}
 	return out

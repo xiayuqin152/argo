@@ -39,6 +39,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var lastForegroundProbe = Date.distantPast
     /// One coalesced AppKit display request per reveal, cancelled on close.
     private var displayRecoveryTask: Task<Void, Never>?
+    /// Retains a local CGImage snapshot over `webView` ONLY while the window is
+    /// occluded (`!occlusionState.contains(.visible)`), preventing Mission Control /
+    /// Spaces / Show Desktop from rendering a black rectangle after WebKit purges
+    /// idle `RemoteLayerTree` IOSurface tiles.
+    private let occlusionCover = OcclusionSnapshotView()
+    private var occlusionSnapshotImage: CGImage?
+    private var occlusionSnapshotAt = Date.distantPast
+    private var occlusionSnapshotTask: Task<Void, Never>?
+    private var occlusionRevealTask: Task<Void, Never>?
+    private var resignActiveObserver: NSObjectProtocol?
     private var closed = false
     private var pageRecovery = WorkspacePageRecovery()
     private var pageLoaded: Bool { pageRecovery.loaded }
@@ -237,6 +247,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self?.evaluate(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked))
             }
         }
+        resignActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.captureOcclusionSnapshotIfVisible() }
+        }
         Self.current = self
     }
 
@@ -342,6 +355,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         guard let content = window?.contentView else { return }
         webView.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(webView)
+        occlusionCover.translatesAutoresizingMaskIntoConstraints = false
+        occlusionCover.isHidden = true
+        content.addSubview(occlusionCover)
 
         overlay.material = .underWindowBackground
         overlay.blendingMode = .behindWindow
@@ -423,6 +439,10 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             webView.topAnchor.constraint(equalTo: content.topAnchor),
             webView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            occlusionCover.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            occlusionCover.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            occlusionCover.topAnchor.constraint(equalTo: content.topAnchor),
+            occlusionCover.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             overlay.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             overlay.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             overlay.topAnchor.constraint(equalTo: content.topAnchor),
@@ -481,6 +501,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func showOverlay(_ text: String, busy: Bool, retry: Bool) {
+        clearOcclusionSnapshot()
         overlay.isHidden = false
         statusLabel.stringValue = text
         spinner.isHidden = !busy
@@ -1146,6 +1167,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         revealIfHidden()
         pushWindowKey(true)
         requestDisplayRecovery()
+        revealOcclusionSurface()
         guard pageLoaded, Date().timeIntervalSince(lastForegroundProbe) > 2 else { return }
         lastForegroundProbe = Date()
         for bound in bound.values { bound.probe() }
@@ -1153,6 +1175,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     func windowDidResignKey(_ notification: Notification) {
         pushWindowKey(false)
+        captureOcclusionSnapshotIfVisible()
     }
 
     /// Tell the page whether this window is key. The page uses it together
@@ -1194,6 +1217,116 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             window.contentView?.needsDisplay = true
             window.displayIfNeeded()
         }
+    }
+
+    private func captureOcclusionSnapshotIfVisible() {
+        guard !closed, pageLoaded, !retainedHidden, overlay.isHidden,
+              window?.occlusionState.contains(.visible) == true else { return }
+        captureOcclusionSnapshot(onlyWhenEmpty: false)
+    }
+
+    private func captureOcclusionSnapshot(onlyWhenEmpty: Bool) {
+        guard !closed, pageLoaded, !retainedHidden, overlay.isHidden else { return }
+        if onlyWhenEmpty && occlusionSnapshotImage != nil { return }
+        let bounds = webView.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        if Date().timeIntervalSince(occlusionSnapshotAt) < 1.0 && occlusionSnapshotImage != nil { return }
+        occlusionSnapshotTask?.cancel()
+        let width = max(1, Int(bounds.width))
+        occlusionSnapshotTask = Task { @MainActor [weak self] in
+            guard let self, !self.closed, self.pageLoaded, self.overlay.isHidden else { return }
+            let config = WKSnapshotConfiguration()
+            config.afterScreenUpdates = false
+            config.snapshotWidth = NSNumber(value: width)
+            guard let snap = try? await self.webView.takeSnapshot(configuration: config),
+                  !Task.isCancelled, !self.closed, self.pageLoaded, self.overlay.isHidden,
+                  let cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            let visibleNow = self.window?.occlusionState.contains(.visible) == true
+            if !visibleNow && self.occlusionSnapshotImage != nil && onlyWhenEmpty {
+                return
+            }
+            if Self.isUniformDarkFrame(cg) { return }
+            self.occlusionSnapshotImage = cg
+            self.occlusionSnapshotAt = Date()
+            if !visibleNow {
+                self.occlusionCover.show(cg)
+            }
+        }
+    }
+
+    private func enterOccludedState() {
+        occlusionRevealTask?.cancel()
+        occlusionRevealTask = nil
+        guard !closed, pageLoaded, !retainedHidden, overlay.isHidden else { return }
+        if let cg = occlusionSnapshotImage {
+            occlusionCover.show(cg)
+        } else {
+            captureOcclusionSnapshot(onlyWhenEmpty: true)
+        }
+    }
+
+    private func revealOcclusionSurface() {
+        guard !closed else { return }
+        if !pageLoaded || !overlay.isHidden {
+            clearOcclusionSnapshot()
+            return
+        }
+        guard occlusionRevealTask == nil else { return }
+        occlusionRevealTask = Task { @MainActor [weak self] in
+            defer { self?.occlusionRevealTask = nil }
+            guard let self, !self.closed else { return }
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { @MainActor [weak self] in
+                    guard let self, !self.closed else { return }
+                    _ = try? await self.webView.callAsyncJavaScript(
+                        "if (window.__loomRepaintSurface) await window.__loomRepaintSurface();",
+                        arguments: [:], in: nil, contentWorld: .page)
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+            guard !Task.isCancelled, !self.closed,
+                  self.window?.occlusionState.contains(.visible) == true else { return }
+            self.occlusionCover.hide()
+            if self.window?.isKeyWindow == true {
+                self.occlusionSnapshotImage = nil
+            }
+        }
+    }
+
+    private func clearOcclusionSnapshot() {
+        occlusionSnapshotTask?.cancel()
+        occlusionSnapshotTask = nil
+        occlusionRevealTask?.cancel()
+        occlusionRevealTask = nil
+        occlusionSnapshotImage = nil
+        occlusionCover.clear()
+    }
+
+    /// Rejects an already-purged all-black/transparent surface so a stale dark
+    /// capture can never overwrite a valid UI snapshot.
+    nonisolated private static func isUniformDarkFrame(_ cg: CGImage) -> Bool {
+        let w = 16, h = 16
+        guard cg.width > 0, cg.height > 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let ptr = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let r0 = ptr[0], g0 = ptr[1], b0 = ptr[2], a0 = ptr[3]
+        var allTransparent = true
+        var maxDiff = 0
+        for i in 0..<(w * h) {
+            let off = i * 4
+            let r = ptr[off], g = ptr[off + 1], b = ptr[off + 2], a = ptr[off + 3]
+            if a > 8 { allTransparent = false }
+            let d = max(abs(Int(r) - Int(r0)), max(abs(Int(g) - Int(g0)), max(abs(Int(b) - Int(b0)), abs(Int(a) - Int(a0)))))
+            if d > maxDiff { maxDiff = d }
+        }
+        return allTransparent || maxDiff <= 2
     }
 
     // MARK: Commands
@@ -2160,6 +2293,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         guard window?.occlusionState.contains(.visible) == true else {
             // Fully obscured: nothing is being read, so Agent notifications
             // are not suppressed by a stale visibility report.
+            enterOccludedState()
             clearVisibleAgents()
             stopWatchdog()
             return
@@ -2167,6 +2301,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         revealIfHidden()
         startWatchdog()
         requestDisplayRecovery()
+        revealOcclusionSurface()
         flushBoundRTTs()
         evaluate("window.__loomPublishVisible && window.__loomPublishVisible()")
     }
@@ -2174,6 +2309,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// Restored from the Dock.
     func windowDidDeminiaturize(_ notification: Notification) {
         requestDisplayRecovery()
+        revealOcclusionSurface()
         flushBoundRTTs()
         // The page may have stayed focusable while the window was minimized;
         // ask it to recompute and report which runs are on screen again.
@@ -2237,6 +2373,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         browserLockAccessObserver = nil
         if let appearanceObserver { NotificationCenter.default.removeObserver(appearanceObserver) }
         appearanceObserver = nil
+        if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+        resignActiveObserver = nil
+        clearOcclusionSnapshot()
         clearVisibleAgents()
         watchdogTimer?.invalidate()
         watchdogTimer = nil
@@ -2258,6 +2397,38 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         webView.stopLoading()
         if Self.current === self { Self.current = nil }
         onClose?(self)
+    }
+}
+
+/// Non-interactive local CALayer surface shown over `WKWebView` solely while
+/// the window is occluded, keeping Mission Control / Spaces / Show Desktop
+/// thumbnails populated even after WebKit purges idle remote IOSurface tiles.
+private final class OcclusionSnapshotView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.contentsGravity = .resize
+        setAccessibilityHidden(true)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override var acceptsFirstResponder: Bool { false }
+
+    func show(_ cg: CGImage) {
+        wantsLayer = true
+        layer?.contents = cg
+        isHidden = false
+    }
+
+    func hide() {
+        isHidden = true
+    }
+
+    func clear() {
+        isHidden = true
+        layer?.contents = nil
     }
 }
 

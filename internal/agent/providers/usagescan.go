@@ -235,9 +235,9 @@ type claudeUsageLine struct {
 	IsAPIErrorMessage bool   `json:"isApiErrorMessage"`
 	Error             string `json:"error"`
 	Message           *struct {
-		ID      string          `json:"id"`
-		Model   string          `json:"model"`
-		Content json.RawMessage `json:"content"`
+		ID      string        `json:"id"`
+		Model   string        `json:"model"`
+		Content claudeRawJSON `json:"content"`
 		Usage   *struct {
 			Input      json.Number `json:"input_tokens"`
 			Output     json.Number `json:"output_tokens"`
@@ -259,7 +259,7 @@ func (s *UsageScanner) claude(line []byte, out *[]NativeUsage) error {
 		s.cwd = r.CWD
 	}
 	var msgIDStr, model string
-	var contentRaw json.RawMessage
+	var contentRaw claudeRawJSON
 	if r.Message != nil {
 		msgIDStr = r.Message.ID
 		model = r.Message.Model
@@ -351,9 +351,9 @@ type codexUsageLine struct {
 		CWD       string          `json:"cwd"`
 		Model     string          `json:"model"`
 		ModelName string          `json:"model_name"`
-		TurnID    string          `json:"turn_id"`
-		ID        string          `json:"id"`
-		Error     json.RawMessage `json:"error"`
+		TurnID    string       `json:"turn_id"`
+		ID        string       `json:"id"`
+		Error     codexRawJSON `json:"error"`
 		Info      *struct {
 			Model           string             `json:"model"`
 			ModelName       string             `json:"model_name"`

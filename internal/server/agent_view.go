@@ -257,11 +257,10 @@ func saidLine(a model.Agent) *saidView {
 	if a.Status != model.Active {
 		return nil
 	}
-	notes := model.TurnNotes(a)
-	if len(notes) == 0 {
+	last, ok := model.LastTurnNote(&a)
+	if !ok {
 		return nil
 	}
-	last := notes[len(notes)-1]
 	text := gist(model.Clean(excerpt(last.Text)))
 	for _, line := range strings.Split(text, "\n") {
 		if line = prose(line); line != "" {

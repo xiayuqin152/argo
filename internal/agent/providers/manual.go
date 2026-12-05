@@ -1647,8 +1647,23 @@ func (r *manualTitleReader) read() (string, bool, CompactionCount, error) {
 	defer r.Unlock()
 	read := func() error {
 		return r.file.read(func(line []byte) bool {
-			return bytes.Contains(line, []byte(`"custom-title"`)) ||
-				bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`)) || compactionRelevant(line)
+			if bytes.Contains(line, []byte(`"custom-title"`)) ||
+				bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`)) || compactionRelevant(line) {
+				return true
+			}
+			if len(line) == 0 || line[len(line)-1] != '\n' {
+				t0, _, _ := codexLeadingTypes(line)
+				if len(t0) > 0 {
+					switch string(t0) {
+					case "custom-title", "ai-title", "summary":
+						return true
+					default:
+						return false
+					}
+				}
+				return true
+			}
+			return false
 		}, func(o object) {
 			r.titles.apply(o)
 			if str(o["type"]) == "system" && str(o["subtype"]) == "compact_boundary" {

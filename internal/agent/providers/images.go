@@ -4,10 +4,60 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 
 	"loom/internal/agent/model"
 	"loom/internal/imageinfo"
 )
+
+const maxRetainedImageBytes = 20 << 20
+
+// validateRasterBase64 validates base64 syntax, decoded size <= 20 MiB, and the
+// raster image header without allocating a full 20 MiB buffer for large images
+// (imageinfo.Header inspects at most the first 1 MiB).
+func validateRasterBase64(data string) (string, bool) {
+	const headerCap = 1 << 20
+	if len(data) == 0 || len(data) > base64.StdEncoding.EncodedLen(maxRetainedImageBytes) {
+		return "", false
+	}
+	clean := data
+	if strings.IndexAny(data, "\r\n") >= 0 {
+		clean = strings.NewReplacer("\r", "", "\n", "").Replace(data)
+	}
+	if len(clean)%4 != 0 {
+		return "", false
+	}
+	headEncLen := min(len(clean), base64.StdEncoding.EncodedLen(headerCap))
+	headBuf := make([]byte, base64.StdEncoding.DecodedLen(headEncLen))
+	nHead, err := base64.StdEncoding.Decode(headBuf, []byte(clean[:headEncLen]))
+	if err != nil {
+		return "", false
+	}
+	totalDecoded := nHead
+	if headEncLen < len(clean) {
+		const chunkEnc = 32 << 10 // multiple of 4
+		var scratch [24 << 10]byte
+		for pos := headEncLen; pos < len(clean); pos += chunkEnc {
+			end := min(pos+chunkEnc, len(clean))
+			n, err := base64.StdEncoding.Decode(scratch[:], []byte(clean[pos:end]))
+			if err != nil {
+				return "", false
+			}
+			totalDecoded += n
+			if totalDecoded > maxRetainedImageBytes {
+				return "", false
+			}
+		}
+	}
+	if totalDecoded > maxRetainedImageBytes {
+		return "", false
+	}
+	kind, err := imageinfo.Header(headBuf[:nHead])
+	if err != nil || kind == "" || kind == "image/svg+xml" {
+		return "", false
+	}
+	return kind, true
+}
 
 func claudeImageRecord(record object) bool {
 	return len(claudeImages(nested(record, "message", "content"))) > 0
@@ -17,7 +67,7 @@ func claudeImageRecord(record object) bool {
 // raster blocks only, including blocks nested in tool_result content.
 func claudeImages(content any) []model.Image {
 	var out []model.Image
-	budget := base64.StdEncoding.EncodedLen(20 << 20)
+	budget := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
 	var visit func(any)
 	visit = func(content any) {
 		for _, block := range arr(content) {
@@ -34,12 +84,8 @@ func claudeImages(content any) []model.Image {
 			if str(source["type"]) != "base64" || len(data) > budget {
 				continue
 			}
-			b, err := base64.StdEncoding.DecodeString(data)
-			if err != nil || len(b) > 20<<20 {
-				continue
-			}
-			kind, err := imageinfo.Header(b)
-			if err != nil || kind == "" || kind == "image/svg+xml" {
+			kind, ok := validateRasterBase64(data)
+			if !ok {
 				continue
 			}
 			out = append(out, model.Image{Type: kind, Data: data})
@@ -51,21 +97,25 @@ func claudeImages(content any) []model.Image {
 }
 
 func claudeImagesWire(blocks []claudeContentBlockWire, includeToolResult bool) []model.Image {
+	return claudeImagesWireMode(blocks, true, includeToolResult)
+}
+
+func claudeImagesWireMode(blocks []claudeContentBlockWire, includeDirect, includeToolResult bool) []model.Image {
 	var out []model.Image
-	budget := base64.StdEncoding.EncodedLen(20 << 20)
-	var visit func([]claudeContentBlockWire)
-	visit = func(list []claudeContentBlockWire) {
+	budget := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
+	var visit func([]claudeContentBlockWire, bool, bool)
+	visit = func(list []claudeContentBlockWire, directOK, toolOK bool) {
 		for i := range list {
 			blk := &list[i]
 			if blk.Type == "tool_result" {
-				if !includeToolResult || len(blk.Content) == 0 || !bytes.Contains(blk.Content, claudeImageNeedle) {
+				if !toolOK || len(blk.Content) == 0 || !bytes.Contains(blk.Content, claudeImageNeedle) {
 					continue
 				}
 				b := bytes.TrimSpace(blk.Content)
 				if len(b) > 0 && b[0] == '[' {
 					var nested []claudeContentBlockWire
 					if json.Unmarshal(b, &nested) == nil {
-						visit(nested)
+						visit(nested, true, true)
 					} else {
 						var raw any
 						if json.Unmarshal(b, &raw) == nil {
@@ -80,7 +130,7 @@ func claudeImagesWire(blocks []claudeContentBlockWire, includeToolResult bool) [
 				}
 				continue
 			}
-			if blk.Type != "image" || len(blk.Source) == 0 {
+			if !directOK || blk.Type != "image" || len(blk.Source) == 0 {
 				continue
 			}
 			var src struct {
@@ -93,19 +143,15 @@ func claudeImagesWire(blocks []claudeContentBlockWire, includeToolResult bool) [
 			if src.Type != "base64" || len(src.Data) > budget {
 				continue
 			}
-			b, err := base64.StdEncoding.DecodeString(src.Data)
-			if err != nil || len(b) > 20<<20 {
-				continue
-			}
-			kind, err := imageinfo.Header(b)
-			if err != nil || kind == "" || kind == "image/svg+xml" {
+			kind, ok := validateRasterBase64(src.Data)
+			if !ok {
 				continue
 			}
 			out = append(out, model.Image{Type: kind, Data: src.Data})
 			budget -= len(src.Data)
 		}
 	}
-	visit(blocks)
+	visit(blocks, includeDirect, includeToolResult)
 	return out
 }
 
@@ -114,6 +160,7 @@ func addClaudeImages(a *model.Agent, content any, e model.Entry) {
 }
 
 func addClaudeImagesList(a *model.Agent, imgs []model.Image, e model.Entry) {
+	maxEnc := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
 	for _, image := range imgs {
 		// Bound retained native image payload per member, including old turns.
 		size := len(image.Data)
@@ -122,9 +169,10 @@ func addClaudeImagesList(a *model.Agent, imgs []model.Image, e model.Entry) {
 				size += len(old.Data)
 			}
 		}
+		origLen := len(a.Entries)
 		kept := a.Entries[:0]
 		for _, old := range a.Entries {
-			if size > base64.StdEncoding.EncodedLen(20<<20) {
+			if size > maxEnc {
 				for _, image := range old.Images {
 					size -= len(image.Data)
 				}
@@ -134,8 +182,34 @@ func addClaudeImagesList(a *model.Agent, imgs []model.Image, e model.Entry) {
 				kept = append(kept, old)
 			}
 		}
+		clear(a.Entries[len(kept):origLen])
 		a.Entries = kept
 		e.Images = []model.Image{image}
 		a.Entries = model.AddEntry(a.Entries, e)
+	}
+}
+
+func trimUserTurnImages(a *model.Agent) {
+	maxEnc := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
+	size := 0
+	for i := range a.UserTurns {
+		for _, img := range a.UserTurns[i].Images {
+			size += len(img.Data)
+		}
+	}
+	if size <= maxEnc {
+		return
+	}
+	for i := range a.UserTurns {
+		if size <= maxEnc {
+			break
+		}
+		if len(a.UserTurns[i].Images) == 0 {
+			continue
+		}
+		for _, img := range a.UserTurns[i].Images {
+			size -= len(img.Data)
+		}
+		a.UserTurns[i].Images = nil
 	}
 }

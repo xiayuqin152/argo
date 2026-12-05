@@ -1728,6 +1728,9 @@ func newCodexFile(path, id string) (*codexFile, error) {
 // json.Unmarshal for a record runs before mutating non-idempotent state so a
 // *json.UnmarshalTypeError can fall back to c.apply cleanly.
 func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) error {
+	if isCommandRecord(line[:min(len(line), 256)]) {
+		line = dropCommandOutput(line)
+	}
 	var env codexWireRecord
 	if err := json.Unmarshal(line, &env); err != nil {
 		return err

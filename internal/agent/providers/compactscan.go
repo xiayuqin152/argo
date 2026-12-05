@@ -111,7 +111,10 @@ func (s *CompactionScanner) Read() (CompactionCount, error) {
 	default:
 		// nil or a skipped-bad-line warning: check the offset against EOF so a
 		// warning does not keep the budget active for the appended-only reads.
-		if info, statErr := os.Stat(s.file.path); statErr == nil && s.file.offset >= info.Size() {
+		if s.file.eof {
+			s.limited = false
+			s.reachedEOF = true
+		} else if info, statErr := os.Stat(s.file.path); statErr == nil && s.file.offset >= info.Size() {
 			s.limited = false
 			s.reachedEOF = true
 		}
@@ -120,10 +123,35 @@ func (s *CompactionScanner) Read() (CompactionCount, error) {
 }
 
 // compactionRelevant is the cheap prefilter: only the record families that
-// can mark a compaction are decoded.
+// can mark a compaction are decoded. When jsonlFile.readRecords passes an
+// incomplete leading chunk (no trailing '\n'), return true unless the leading
+// type provably cannot be a compaction record so full-line recheck runs.
 func compactionRelevant(line []byte) bool {
-	return bytes.Contains(line, []byte("ContextCompaction")) ||
-		bytes.Contains(line, []byte("compact_boundary"))
+	if bytes.Contains(line, []byte("ContextCompaction")) ||
+		bytes.Contains(line, []byte("compact_boundary")) {
+		return true
+	}
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		t0, t1, t2 := codexLeadingTypes(line)
+		if len(t0) > 0 {
+			switch string(t0) {
+			case "system":
+				return true
+			case "event_msg":
+				if len(t1) > 0 && string(t1) != "item_completed" {
+					return false
+				}
+				if len(t2) > 0 && string(t2) != "ContextCompaction" {
+					return false
+				}
+				return true
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // codexCompactionLine is the minimal shape of a Codex item_completed record:
