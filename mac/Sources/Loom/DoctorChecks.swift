@@ -11,10 +11,14 @@ final class DoctorModel: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var timestamp = ""
 
+    private static let isoFormatter = ISO8601DateFormatter()
+
     func run(host: LoomHost?) async {
         running = true
         remote = nil
-        timestamp = ISO8601DateFormatter().string(from: Date())
+        timestamp = Self.isoFormatter.string(from: Date())
+        let signing = await Task.detached(priority: .userInitiated) { Self.readSigningIdentity() }.value
+        guard !Task.isCancelled else { return }
         local = [
             DoctorCheck(id: "mac.accessibility", label: "辅助功能", status: MacCapPermissions.accessibility ? .ok : .warn,
                         detail: MacCapPermissions.accessibility ? "已授予" : "未授予；可在系统设置 → 隐私与安全性 → 辅助功能中开启"),
@@ -22,7 +26,7 @@ final class DoctorModel: ObservableObject {
                         detail: MacCapPermissions.screenRecording ? "已授予" : "未授予；可在系统设置 → 隐私与安全性 → 屏幕录制中开启"),
             DoctorCheck(id: "mac.folders", label: "文件夹访问", status: .unknown,
                         detail: "macOS 按目标文件夹授权；本次未访问受保护文件夹。可在系统设置 → 隐私与安全性 → 文件与文件夹中核对"),
-            signingIdentity(),
+            signing,
         ]
         let notification = await UNUserNotificationCenter.current().notificationSettings()
         guard !Task.isCancelled else { return }
@@ -34,7 +38,10 @@ final class DoctorModel: ObservableObject {
         local.append(PageErrorLog.doctorCheck(pageErrors, now: Date()))
         if let host, !Task.isCancelled {
             do {
-                guard let token = try DeviceTokenStore.read(host.id) else {
+                let hostID = host.id
+                let tokenResult = await Task.detached(priority: .userInitiated) { Result { try DeviceTokenStore.read(hostID) } }.value
+                guard !Task.isCancelled else { return }
+                guard let token = try tokenResult.get() else {
                     throw LoomError.message("钥匙串里没有这台远程的设备凭据，请重新配对")
                 }
                 var result = await DoctorGateway.inspect(host: host, token: token)
@@ -66,7 +73,7 @@ final class DoctorModel: ObservableObject {
     }
 
     /// Ask the keychain for identities without showing an unlock/auth dialog.
-    private func signingIdentity() -> DoctorCheck {
+    nonisolated private static func readSigningIdentity() -> DoctorCheck {
         var value: CFTypeRef?
         let authentication = LAContext()
         authentication.interactionNotAllowed = true

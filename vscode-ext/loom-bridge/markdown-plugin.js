@@ -26,7 +26,12 @@ function isFileCached(abs) {
   return ok;
 }
 
+function hasCachedFileStat() {
+  return fileStatCache.size > 0;
+}
+
 function invalidateFileStatCache(abs) {
+  if (!fileStatCache.size) return;
   if (!abs) { fileStatCache.clear(); return; }
   fileStatCache.delete(abs);
   const prefix = abs.endsWith(path.sep) ? abs : abs + path.sep;
@@ -219,4 +224,4 @@ function extendMarkdownIt(md, links) {
   return md;
 }
 
-module.exports = { extendMarkdownIt, isMermaid, fileLink, codeSymbol, symbolMatches, invalidateFileStatCache };
+module.exports = { extendMarkdownIt, isMermaid, fileLink, codeSymbol, symbolMatches, invalidateFileStatCache, hasCachedFileStat };

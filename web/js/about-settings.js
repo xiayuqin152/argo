@@ -1,6 +1,6 @@
 // 设置 › 关于 (UD-03): the build of every running loomd component, and
 // 「空闲时重启」 for the ones that can restart without loss.
-import { h } from './util.js';
+import { h, bus } from './util.js';
 import { api } from './api.js';
 import { aboutRows, aboutSummary } from './about-model.js';
 import { errorView } from './error-detail.js';
@@ -28,9 +28,33 @@ export function aboutSettings(box) {
   const body = h('div.about-body', { role: 'status', 'aria-live': 'polite' }, h('p.hint', '正在读取组件版本…'));
   box.append(body);
   let timer = 0;
+  let closed = false;
+  const offVisibility = bus.on('settings-visibility', (visible) => {
+    if (!visible) {
+      closed = true;
+      clearTimeout(timer);
+      timer = 0;
+      offVisibility();
+    }
+  });
+  const stillMounted = () => {
+    if (closed) return false;
+    // Real browser DOM sets isConnected=false once detached; lightweight test
+    // harnesses construct detached mock elements whose ownerDocument has no body.
+    if (box.isConnected === false && box.ownerDocument?.body) {
+      closed = true;
+      clearTimeout(timer);
+      timer = 0;
+      offVisibility();
+      return false;
+    }
+    return true;
+  };
   const load = () => {
     clearTimeout(timer);
-    api.components().then((v) => render(v?.components)).catch((e) => {
+    timer = 0;
+    api.components().then((v) => { if (stillMounted()) render(v?.components); }).catch((e) => {
+      if (!stillMounted()) return;
       body.replaceChildren(
         h('p.error-text', { role: 'alert' }, errorView(e, '读取组件版本失败：')),
         h('button.btn.sm.about-retry', { type: 'button', onclick: () => {
@@ -93,7 +117,7 @@ export function aboutSettings(box) {
           r.action === 'restart' ? '空闲时重启' : '取消') : null))),
     );
     // Follow a waiting restart while the page shows it.
-    if (rows.some((r) => r.action === 'cancel') && box.isConnected) timer = setTimeout(load, POLL_MS);
+    if (rows.some((r) => r.action === 'cancel') && stillMounted() && !globalThis.document?.hidden) timer = setTimeout(load, POLL_MS);
   };
   load();
 }

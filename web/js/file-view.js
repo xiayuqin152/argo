@@ -67,7 +67,9 @@ class FilePane {
     this.stamp = null; this.probing = false; this.note = parked?.saveNote || ''; this.noteTimer = 0;
     this.matchStatus = ''; this.plainView = null; this.markdownView = null; this.loadedLines = null;
     this.statusEl = h('span.file-status', { role: 'status' });
-    this.find = h('input.text.file-find', { type: 'search', placeholder: '在文件中查找…', 'aria-label': '在文件中查找', oninput: debounce(() => this.edit ? this.findInDraft() : this.render(), 120) });
+    const onFindInput = debounce(() => { if (!this.disposed) { this.edit ? this.findInDraft() : this.render(); } }, 120);
+    this.cancelFindInput = () => onFindInput.cancel();
+    this.find = h('input.text.file-find', { type: 'search', placeholder: '在文件中查找…', 'aria-label': '在文件中查找', oninput: onFindInput });
     this.replace = h('input.text.file-replace', { placeholder: '替换为…', 'aria-label': '替换为', hidden: true });
     this.replaceButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(false) }, '替换');
     this.replaceAllButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(true) }, '全部替换');
@@ -109,6 +111,7 @@ class FilePane {
   focus() { if (this.richEditor) this.richEditor.focus(); else (this.sourceInput || this.body).focus({ preventScroll: true }); notePaneFocus(this.key); this.checkChanged(); }
   dispose({ closed = false } = {}) {
     this.disposed = true; this.ctl?.abort();
+    this.cancelFindInput?.();
     this.clearHTMLPreview();
     this.plainView = null; this.markdownView = null; this.loadedLines = null;
     clearInterval(this.watchTimer); clearTimeout(this.noteTimer);
@@ -136,8 +139,14 @@ class FilePane {
     if (!this.targetLine || this.rich) return;
     if (!this.source) { this.source = true; this.render(); return; }
     if (this.edit && this.sourceInput) {
-      const input = this.sourceInput, start = input.value.split('\n').slice(0, this.targetLine - 1).reduce((n, line) => n + line.length + 1, 0);
-      input.setSelectionRange(start, Math.min(input.value.length, start));
+      const input = this.sourceInput, val = input.value, target = this.targetLine - 1;
+      let start = 0;
+      for (let lineIdx = 0; lineIdx < target; lineIdx++) {
+        const nl = val.indexOf('\n', start);
+        if (nl < 0) { start = val.length; break; }
+        start = nl + 1;
+      }
+      input.setSelectionRange(start, Math.min(val.length, start));
       input.scrollTop = Math.max(0, this.targetLine - 4) * parseFloat(getComputedStyle(input).lineHeight);
       return;
     }

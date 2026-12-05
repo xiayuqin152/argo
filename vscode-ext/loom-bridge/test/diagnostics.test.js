@@ -350,3 +350,76 @@ test('CommandOutput handles multi-block slicing, split UTF-8, >1024-chunk compac
   });
   assert.match(err.message, /无效的 ptyd 帧/);
 });
+
+test('CommandOutput slices partial prefix chunk and PtydCommandSource skips agent terminals until agent-released', async (t) => {
+  const completed = [];
+  const stream = new CommandOutput('term', (v) => completed.push(v));
+  const payload = Buffer.from('a.go:3:4: error: after-prefix\n');
+  stream.event({ type: 'snapshot', offset: 10, prefix: 5, blocks: [{ seq: 1, state: 'done', start: 10, end: 10 + payload.length, cwd: '/repo', command: 'go test' }] });
+  // Single chunk straddling the 5-byte prefix and the post-prefix payload:
+  stream.data(Buffer.concat([Buffer.from('12345'), payload]));
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0].output, payload.toString('utf8'));
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'loom-agent-skip-'));
+  const socketPath = path.join(dir, 'ptyd.sock');
+  const frame = (v) => { const b = Buffer.from(JSON.stringify(v)), h = Buffer.alloc(5); h[0] = 74; h.writeUInt32BE(b.length, 1); return Buffer.concat([h, b]); };
+  const data = (s) => { const b = Buffer.from(s), h = Buffer.alloc(5); h[0] = 68; h.writeUInt32BE(b.length, 1); return Buffer.concat([h, b]); };
+  const attached = [];
+  let subSocket = null;
+  let released = false;
+  const sockets = new Set();
+  const server = net.createServer((s) => {
+    sockets.add(s); s.on('close', () => sockets.delete(s));
+    let buf = Buffer.alloc(0);
+    s.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 5) {
+        const n = buf.readUInt32BE(1);
+        if (buf.length < n + 5) break;
+        const req = JSON.parse(buf.subarray(5, n + 5).toString('utf8'));
+        buf = buf.subarray(n + 5);
+        if (req.op === 'hello') s.write(frame({ ok: true }));
+        else if (req.op === 'subscribe') { subSocket = s; s.write(frame({ ok: true })); }
+        else if (req.op === 'list') {
+          s.write(frame({
+            ok: true,
+            terminals: [
+              { id: 't-agent', agent: released ? undefined : { run: 'r1' } },
+              { id: 't-shell' },
+            ],
+          }));
+        } else if (req.op === 'attach') {
+          attached.push(req.id);
+          s.write(frame({ ok: true }));
+          const out = `b.go:1:1: error: ${req.id}\n`;
+          s.write(frame({ type: 'snapshot', offset: 0, blocks: [{ seq: 1, state: 'done', start: 0, end: Buffer.byteLength(out), cwd: '/repo', command: 'go test' }] }));
+          s.write(data(out));
+        }
+      }
+    });
+  });
+  server.listen(socketPath); await once(server, 'listening');
+  const src = new PtydCommandSource(socketPath);
+  t.after(async () => { src.dispose(); for (const s of sockets) s.destroy(); await new Promise((r) => server.close(r)); await fs.rm(dir, { recursive: true, force: true }); });
+
+  const outputs = [];
+  let resolveTwo;
+  const gotTwo = new Promise((r) => { resolveTwo = r; });
+  src.start({
+    onOutput: (item) => {
+      outputs.push(item.terminal);
+      if (outputs.length === 1) {
+        assert.deepEqual(attached, ['t-shell'], 'managed agent terminal must not be attached while active');
+        released = true;
+        subSocket.write(frame({ type: 'agent-released', id: 't-agent' }));
+      } else if (outputs.length === 2) {
+        resolveTwo();
+      }
+    },
+    onRemove: () => {},
+    onError: (e) => assert.fail(e.message),
+  });
+  await gotTwo;
+  assert.deepEqual(outputs, ['t-shell', 't-agent']);
+});

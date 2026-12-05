@@ -111,6 +111,9 @@ public struct BrowserSleepBook {
 
     public init() {}
 
+    /// True while at least one awake tab is hidden and waiting for its idle limit.
+    public var hasHidden: Bool { !hiddenSince.isEmpty }
+
     /// The tab's view is on screen: its clock stops and a capture in flight is void.
     public mutating func shown(_ tab: String) {
         hiddenSince[tab] = nil

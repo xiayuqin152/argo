@@ -5,8 +5,16 @@ import { asset } from './util.js';
 import { SearchWorkerClient, SearchCancelled } from './termsrch-client.js';
 import { SearchBufferReader, sourceStamp, sameSource } from './termsrch-reader.js';
 
-const matchKey = (match, row = match.row) => JSON.stringify([row, match.col, match.size, match.term,
-  match.segments?.map(segment => [segment.row - match.row, segment.col, segment.size])]);
+const matchKey = (match, row = match.row) => {
+  let key = `${row}:${match.col}:${match.size}:`;
+  if (match.segments) {
+    for (let i = 0; i < match.segments.length; i++) {
+      const segment = match.segments[i];
+      key += `${segment.row - match.row},${segment.col},${segment.size};`;
+    }
+  }
+  return key + ':' + match.term;
+};
 
 export class SearchAddon extends XtermSearchAddon {
   constructor(options = {}) {

@@ -132,13 +132,23 @@ export class SearchBufferReader {
   }
 
   currentScreen() {
-    return new Set(Array.from({ length: this.term.rows }, (_, i) => this.base + this.term.buffer.active.baseY + i));
+    const screen = new Set();
+    const start = this.base + this.term.buffer.active.baseY;
+    for (let i = 0; i < this.term.rows; i++) screen.add(start + i);
+    return screen;
   }
 
   moveIndices(transform) {
-    const move = key => { const y = transform(key - this.base); return y < 0 ? -1 : this.base + y; };
-    this.screen = new Set([...this.screen].map(move).filter(key => key >= 0));
-    this.dirty = new Set([...this.dirty].map(move).filter(key => key >= 0));
+    const moveSet = (src) => {
+      const dst = new Set();
+      for (const key of src) {
+        const y = transform(key - this.base);
+        if (y >= 0) dst.add(this.base + y);
+      }
+      return dst;
+    };
+    this.screen = moveSet(this.screen);
+    this.dirty = moveSet(this.dirty);
   }
 
   extend(length) {

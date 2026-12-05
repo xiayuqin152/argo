@@ -44,7 +44,11 @@ class CommandOutput {
   }
   data(bytes) {
     if (!bytes.length) return;
-    if (this.prefix) { this.prefix -= bytes.length; return; }
+    if (this.prefix > 0) {
+      if (bytes.length <= this.prefix) { this.prefix -= bytes.length; return; }
+      bytes = bytes.subarray(this.prefix);
+      this.prefix = 0;
+    }
     if (this.offset === null) return;
     this.offset += bytes.length;
     // Other terminals may cd into this window's roots later. Observe their
@@ -231,6 +235,7 @@ class PtydCommandSource {
     this.socketPath = socketPath;
     this.sockets = new Set(); this.terminals = new Map(); this.timers = new Set();
     this.stopped = false; this.delay = 500;
+    this.listing = false; this.listPending = false;
   }
   start(handlers) { this.handlers = handlers; this.subscribe(); }
   later(fn, delay) {
@@ -248,7 +253,7 @@ class PtydCommandSource {
     let ready = false;
     this.open({ op: 'subscribe' }, (_, event) => {
       if (!ready) { ready = true; this.connected = true; this.delay = 500; this.list(); return; }
-      if (event.type === 'created') this.list();
+      if (event.type === 'created' || event.type === 'agent-released') this.list();
       if (event.type === 'removed') {
         const old = this.terminals.get(event.id);
         this.terminals.delete(event.id); old?.destroy();
@@ -256,6 +261,7 @@ class PtydCommandSource {
       }
     }, (error) => {
       this.connected = false;
+      this.listing = false; this.listPending = false;
       if (error) this.handlers.onError(error);
       for (const s of this.sockets) s.destroy();
       this.terminals.clear();
@@ -264,16 +270,30 @@ class PtydCommandSource {
     });
   }
   list() {
+    if (this.stopped) return;
+    if (this.listing) { this.listPending = true; return; }
+    this.listing = true;
+    const finishList = () => {
+      this.listing = false;
+      if (this.listPending && this.connected && !this.stopped) {
+        this.listPending = false;
+        this.list();
+      }
+    };
     const socket = this.open({ op: 'list' }, (_, event) => {
-      const ids = new Set((event.terminals || []).map((t) => t.id));
+      const eligible = (event.terminals || []).filter((t) => !t.agent);
+      const ids = new Set(eligible.map((t) => t.id));
       for (const [id, old] of this.terminals) if (!ids.has(id)) {
         this.terminals.delete(id); old.destroy(); this.handlers.onRemove(id);
       }
-      for (const info of event.terminals || []) {
+      for (const info of eligible) {
         if (!this.terminals.has(info.id)) this.attach(info);
       }
       socket.destroy();
-    }, (error) => { if (error) this.handlers.onError(error); });
+    }, (error) => {
+      finishList();
+      if (error) this.handlers.onError(error);
+    });
   }
   attach(info) {
     const output = new CommandOutput(info.id, this.handlers.onOutput);
