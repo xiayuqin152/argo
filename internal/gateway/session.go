@@ -167,7 +167,9 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 	if err := g.devices.Touch(dev.ID, remoteIP(s.Conn), g.o.Now()); err != nil {
 		g.o.Logf("gateway: recording last seen of %s: %v", dev.ID, err)
 	}
+	g.wg.Add(1)
 	go func() {
+		defer g.wg.Done()
 		t := time.NewTicker(g.o.Heartbeat)
 		defer t.Stop()
 		for {
@@ -287,6 +289,9 @@ func (p *pendingStream) deliver(s *stream) {
 // to the Mac's local target for that channel and back. With no Mac
 // connected it fails with control.Disconnected (CLI exit status 3).
 func (g *Gateway) OpenReverse(ctx context.Context, channel string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	g.mu.Lock()
 	if len(g.controls) == 0 {
 		g.mu.Unlock()

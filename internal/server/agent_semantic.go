@@ -109,6 +109,41 @@ func lastError(a model.Agent) string {
 	return ""
 }
 
+type taskAssignIndex struct {
+	byOwner    map[string]*model.Task
+	nameCounts map[string]int
+}
+
+func newTaskAssignIndex(s model.Snapshot) taskAssignIndex {
+	if len(s.Tasks) == 0 {
+		return taskAssignIndex{}
+	}
+	byOwner := make(map[string]*model.Task, len(s.Tasks))
+	for i := range s.Tasks {
+		byOwner[s.Tasks[i].Owner] = &s.Tasks[i]
+	}
+	nameCounts := make(map[string]int, len(s.Agents))
+	for i := range s.Agents {
+		if n := s.Agents[i].Name; n != "" {
+			nameCounts[n]++
+		}
+	}
+	return taskAssignIndex{byOwner: byOwner, nameCounts: nameCounts}
+}
+
+func (idx taskAssignIndex) lookup(a model.Agent) *model.Task {
+	if idx.byOwner == nil {
+		return nil
+	}
+	if t := idx.byOwner[a.ID]; t != nil {
+		return t
+	}
+	if a.Name != "" && idx.nameCounts[a.Name] == 1 {
+		return idx.byOwner[a.Name]
+	}
+	return nil
+}
+
 // assignedTask is the task an agent owns, by ID or by a name no other member
 // shares.
 func assignedTask(s model.Snapshot, a model.Agent) *model.Task {
@@ -139,7 +174,10 @@ func assignedTask(s model.Snapshot, a model.Agent) *model.Task {
 
 // agentSummary is an excerpt of the actual assignment.
 func agentSummary(s model.Snapshot, a model.Agent, engine string) string {
-	task := assignedTask(s, a)
+	return agentSummaryWithTask(assignedTask(s, a), a, engine)
+}
+
+func agentSummaryWithTask(task *model.Task, a model.Agent, engine string) string {
 	if task != nil && task.ContentNote != "" {
 		return model.OneLine(task.Title) + " · " + task.ContentNote
 	}
@@ -179,6 +217,10 @@ const (
 
 // memberNow is what an agent waits on, does now, or left behind.
 func memberNow(s model.Snapshot, a model.Agent, engine string, now time.Time) (string, string) {
+	return memberNowWith(s, a, engine, now, nil)
+}
+
+func memberNowWith(s model.Snapshot, a model.Agent, engine string, now time.Time, idx *taskAssignIndex) (string, string) {
 	switch {
 	case a.Ask != nil:
 		return brief(a.Ask.Text), toneAsk
@@ -200,6 +242,9 @@ func memberNow(s model.Snapshot, a model.Agent, engine string, now time.Time) (s
 		if len(a.Changes) > 0 {
 			return fmt.Sprintf("改了 %d 个文件 · %s", len(a.Changes), changeNames(a.Changes, 2)), toneQuiet
 		}
+	}
+	if idx != nil {
+		return agentSummaryWithTask(idx.lookup(a), a, engine), toneQuiet
 	}
 	return agentSummary(s, a, engine), toneQuiet
 }

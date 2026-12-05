@@ -1174,6 +1174,89 @@ func TestWriteFrameLargeZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestAbandonedChannelOpenReapsLateServerChannel(t *testing.T) {
+	closedCh := make(chan uint32, 1)
+	replyGate := make(chan struct{})
+
+	fc, err := NewFramedClient(ClientOptions{
+		Socket: "/tmp/unused-reap-test.sock",
+		DialFunc: func(_ context.Context, _ string) (net.Conn, error) {
+			c, s := net.Pipe()
+			go func() {
+				defer s.Close()
+				br := bufio.NewReader(s)
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				_, _ = s.Write([]byte(`{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(req.ID)) + `,"result":{"generation":1,"version":"0.1.22","core":{"id":"c1","name":"m"},"framed":true}}` + "\n"))
+				for {
+					ch, kind, payload, err := readTestFrame(br)
+					if err != nil {
+						return
+					}
+					if ch == 0 && kind == FrameData {
+						var rpc struct {
+							ID     json.RawMessage `json:"id"`
+							Method string          `json:"method"`
+						}
+						if json.Unmarshal(payload, &rpc) != nil {
+							return
+						}
+						if rpc.Method == "terminal.attach" {
+							go func(id string) {
+								<-replyGate
+								_, _ = s.Write(encodeTestFrame(42, FrameData, []byte("early")))
+								resp := `{"jsonrpc":"2.0","id":` + id + `,"result":{"channel":42,"terminal":"t1"}}`
+								_, _ = s.Write(encodeTestFrame(0, FrameData, []byte(resp)))
+							}(string(bytes.TrimSpace(rpc.ID)))
+						}
+					} else if kind == FrameClose {
+						select {
+						case closedCh <- ch:
+						default:
+						}
+					}
+				}
+			}()
+			return c, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+
+	initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer initCancel()
+	if _, err := fc.Connect(initCtx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	attCtx, attCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer attCancel()
+	if _, err := fc.Attach(attCtx, AttachParams{Terminal: "t1"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Attach err = %v, want DeadlineExceeded", err)
+	}
+	close(replyGate)
+
+	select {
+	case ch := <-closedCh:
+		if ch != 42 {
+			t.Fatalf("closed channel = %d, want 42", ch)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for late channel 42 FrameClose")
+	}
+}
+
+
 func BenchmarkWriteFrameLarge(b *testing.B) {
 	fc := &framedConn{
 		conn: discardConn{},

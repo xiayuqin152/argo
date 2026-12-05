@@ -47,6 +47,13 @@ var snapshotCommit = func(ctx context.Context, repo string, override map[string]
 	return c, err
 }
 
+// snapshotCommitPair takes both the unmodified send snapshot and the override
+// review-point snapshot from a single working-tree scan.
+var snapshotCommitPair = func(ctx context.Context, repo string, override map[string]string) (string, string, error, error) {
+	base, over, _, baseErr, overErr := checkpoints.WorktreeCommitPair(ctx, repo, 0, override)
+	return base, over, baseErr, overErr
+}
+
 // worktreeIndexFn is a hookable alias of checkpoints.WorktreeIndex for tests.
 var worktreeIndexFn = checkpoints.WorktreeIndex
 

@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -263,16 +263,36 @@ func (b *externalWatch) publishLocked(rep sessions.ExternalReport, message strin
 
 // Internal observation/metadata clocks must not create unchanged feed frames.
 func sameExternalReport(a, b sessions.ExternalReport) bool {
-	a.Observation, b.Observation = 0, 0
-	a.Sessions = append([]sessions.External(nil), a.Sessions...)
-	b.Sessions = append([]sessions.External(nil), b.Sessions...)
+	if a.Supported != b.Supported || a.Unrecognized != b.Unrecognized || !maps.Equal(a.Unbound, b.Unbound) || len(a.Sessions) != len(b.Sessions) {
+		return false
+	}
 	for i := range a.Sessions {
-		a.Sessions[i].MetadataVersion = 0
+		sa, sb := a.Sessions[i], b.Sessions[i]
+		sa.MetadataVersion, sb.MetadataVersion = 0, 0
+		if sa != sb {
+			return false
+		}
 	}
-	for i := range b.Sessions {
-		b.Sessions[i].MetadataVersion = 0
-	}
-	return reflect.DeepEqual(a, b)
+	return true
+}
+
+func sameExternalReportExact(a, b sessions.ExternalReport) bool {
+	return a.Observation == b.Observation &&
+		a.Supported == b.Supported &&
+		a.Unrecognized == b.Unrecognized &&
+		maps.Equal(a.Unbound, b.Unbound) &&
+		slices.Equal(a.Sessions, b.Sessions)
+}
+
+func sameAttentionWorkspace(a, b workspace.Workspace) bool {
+	return a.ID == b.ID &&
+		a.ProjectID == b.ProjectID &&
+		a.Name == b.Name &&
+		a.Updated.Equal(b.Updated) &&
+		a.Notify == b.Notify &&
+		a.Path == b.Path &&
+		slices.Equal(a.Focus, b.Focus) &&
+		slices.Equal(a.Roots, b.Roots)
 }
 
 func (b *externalWatch) loop(ctx context.Context) {
@@ -478,6 +498,10 @@ func externalRun(engine, id string) string {
 // notification-only projection: their actual status belongs to the external
 // feed, never /api/agents or any working/keep-awake count.
 func (s *Server) externalAttention() ([]attentionAgent, []attentionQuestion, error) {
+	return s.externalAttentionWith(nil, false)
+}
+
+func (s *Server) externalAttentionWith(workspaces []workspace.Workspace, haveWS bool) ([]attentionAgent, []attentionQuestion, error) {
 	b := s.external
 	b.mu.Lock()
 	rep, ready := b.report, b.ready
@@ -492,13 +516,19 @@ func (s *Server) externalAttention() ([]attentionAgent, []attentionQuestion, err
 	if !ready {
 		return nil, nil, nil
 	}
-	workspaces, err := s.WS.List()
-	if err != nil {
-		return nil, nil, err
+	if !haveWS {
+		var err error
+		workspaces, err = s.WS.List()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	b.attentionMu.Lock()
 	defer b.attentionMu.Unlock()
-	if b.attention.since.Equal(notifySince) && b.attention.viewerWS == viewerWS && reflect.DeepEqual(b.attention.report, rep) && reflect.DeepEqual(b.attention.workspaces, workspaces) {
+	if b.attention.since.Equal(notifySince) &&
+		b.attention.viewerWS == viewerWS &&
+		sameExternalReportExact(b.attention.report, rep) &&
+		slices.EqualFunc(b.attention.workspaces, workspaces, sameAttentionWorkspace) {
 		return b.attention.agents, b.attention.questions, nil
 	}
 	scopes := make([]sessionScope, len(workspaces))

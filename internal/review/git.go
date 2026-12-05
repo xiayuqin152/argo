@@ -256,11 +256,15 @@ func currentBranch(ctx context.Context, repo string) string {
 // newline-separated record to fn until fn returns false; the process is
 // killed once fn stops, so a huge output is never read in full.
 func streamGit(ctx context.Context, dir string, sep byte, fn func([]byte) bool, args ...string) error {
+	return streamGitEnv(ctx, dir, nil, sep, fn, args...)
+}
+
+func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn func([]byte) bool, args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", literalPaths}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
 	cmd.WaitDelay = time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

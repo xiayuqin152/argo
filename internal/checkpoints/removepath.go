@@ -2,6 +2,7 @@ package checkpoints
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -85,6 +86,49 @@ func (s *Service) hasPath(ctx context.Context, dir, tree, rel string) bool {
 	return err == nil
 }
 
+// batchTreePathOIDs resolves `<tree>:<rel>` for every unique non-empty tree in
+// one `git cat-file --batch-check=%(objectname)` subprocess, returning a map of
+// tree -> resolved object OID for trees that hold rel. Returns (_, false) when
+// rel contains a newline or batch-check fails so callers can fall back to hasPath.
+func (s *Service) batchTreePathOIDs(ctx context.Context, dir, rel string, trees []string) (map[string]string, bool) {
+	if strings.ContainsAny(rel, "\r\n") {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(trees))
+	unique := make([]string, 0, len(trees))
+	var in bytes.Buffer
+	for _, t := range trees {
+		if t == "" || seen[t] || strings.ContainsAny(t, " \t\r\n") {
+			continue
+		}
+		seen[t] = true
+		unique = append(unique, t)
+		in.WriteString(t)
+		in.WriteByte(':')
+		in.WriteString(rel)
+		in.WriteByte('\n')
+	}
+	if len(unique) == 0 {
+		return map[string]string{}, true
+	}
+	out, err := s.gitAt(ctx, dir, nil, in.Bytes(), "cat-file", "--batch-check=%(objectname)")
+	if err != nil {
+		return nil, false
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(lines) != len(unique) {
+		return nil, false
+	}
+	res := make(map[string]string, len(unique))
+	for i, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if len(line) >= 40 && strings.IndexByte(line, ' ') < 0 {
+			res[unique[i]] = line
+		}
+	}
+	return res, true
+}
+
 func (s *Service) workspaceIDs() []string {
 	d, err := s.dir()
 	if err != nil {
@@ -119,10 +163,32 @@ func (s *Service) PlanRemovePath(repo, path string) (RemovePreview, error) {
 		if err != nil {
 			continue
 		}
+		var trees []string
+		for _, cp := range st.Checkpoints {
+			for _, r := range cp.Repos {
+				if sameStore(r, top, common) {
+					trees = append(trees, r.Tree, r.Index)
+				}
+			}
+		}
+		if len(trees) == 0 {
+			continue
+		}
+		oids, batched := s.batchTreePathOIDs(ctx, common, rel, trees)
+		has := func(tree string) bool {
+			if tree == "" {
+				return false
+			}
+			if batched {
+				_, ok := oids[tree]
+				return ok
+			}
+			return s.hasPath(ctx, common, tree, rel)
+		}
 		n := 0
 		for _, cp := range st.Checkpoints {
 			for _, r := range cp.Repos {
-				if sameStore(r, top, common) && (s.hasPath(ctx, common, r.Tree, rel) || s.hasPath(ctx, common, r.Index, rel)) {
+				if sameStore(r, top, common) && (has(r.Tree) || has(r.Index)) {
 					n++
 				}
 			}
@@ -199,12 +265,32 @@ func (s *Service) removeFromWorkspace(ctx context.Context, ws, top, common, rel 
 	if err != nil {
 		return 0, err
 	}
+	var candidateTrees []string
+	for i := range st.Checkpoints {
+		for j := range st.Checkpoints[i].Repos {
+			r := &st.Checkpoints[i].Repos[j]
+			if sameStore(*r, top, common) {
+				candidateTrees = append(candidateTrees, r.Tree, r.Index, r.Head)
+			}
+		}
+	}
+	oids, batched := s.batchTreePathOIDs(ctx, common, rel, candidateTrees)
+	has := func(tree string) bool {
+		if tree == "" {
+			return false
+		}
+		if batched {
+			_, ok := oids[tree]
+			return ok
+		}
+		return s.hasPath(ctx, common, tree, rel)
+	}
 	if st.newer() {
 		// A newer loomd's records may hold what this one cannot rewrite
 		// (D68): leave them, and say so instead of reporting success.
 		for _, cp := range st.Checkpoints {
 			for _, r := range cp.Repos {
-				if sameStore(r, top, common) && (s.hasPath(ctx, common, r.Tree, rel) || s.hasPath(ctx, common, r.Index, rel)) {
+				if sameStore(r, top, common) && (has(r.Tree) || has(r.Index)) {
 					return 0, fmt.Errorf("%w：工作区 %s 的检查点记录来自更新版本的 Argo，没有改动它们", ErrBusy, ws)
 				}
 			}
@@ -224,7 +310,7 @@ outer:
 			if !sameStore(*r, top, common) {
 				continue
 			}
-			inTree, inIndex := s.hasPath(ctx, common, r.Tree, rel), s.hasPath(ctx, common, r.Index, rel)
+			inTree, inIndex := has(r.Tree), has(r.Index)
 			if !inTree && !inIndex {
 				continue
 			}
@@ -232,7 +318,11 @@ outer:
 				if t == "" {
 					continue
 				}
-				if b, err := s.gitAt(ctx, common, nil, nil, "rev-parse", t+":"+rel); err == nil {
+				if batched {
+					if oid := oids[t]; oid != "" {
+						blobs[oid] = true
+					}
+				} else if b, err := s.gitAt(ctx, common, nil, nil, "rev-parse", t+":"+rel); err == nil {
 					blobs[strings.TrimSpace(string(b))] = true
 				}
 			}
@@ -262,7 +352,7 @@ outer:
 			refs = append(refs, moved{ref, r.Commit, commit})
 			r.Tree, r.Index, r.Commit = tree, index, commit
 			r.Untracked = without(r.Untracked, rel)
-			if r.UntrackedCount > 0 && inTree && !s.hasPath(ctx, common, r.Head, rel) {
+			if r.UntrackedCount > 0 && inTree && !has(r.Head) {
 				r.UntrackedCount--
 			}
 			touched = true

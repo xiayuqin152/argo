@@ -269,10 +269,11 @@ type conn struct {
 	writeTimer *time.Timer   // owned exclusively by writeLoop
 	writeArmed *atomic.Bool  // paired 1:1 with writeTimer; owned by writeLoop
 
-	mu     sync.Mutex
-	closed bool
-	subs   map[string]*sub       // by feed name
-	list   atomic.Pointer[[]*sub] // copy-on-write snapshot of subs for lock-free writeLoop rounds
+	mu      sync.Mutex
+	closed  bool
+	subs    map[string]*sub       // by feed name
+	list    atomic.Pointer[[]*sub] // copy-on-write snapshot of subs for lock-free writeLoop rounds
+	closeWG sync.WaitGroup
 }
 
 // sub is one subscription and its Sink.
@@ -631,7 +632,11 @@ func (c *conn) finish(s *sub, r *endReason) {
 		Error string `json:"error"`
 	}{s.src, s.ws, s.id, "error", r.code, r.msg})
 	c.write(b)
-	s.inner.Close()
+	c.closeWG.Add(1)
+	go func() {
+		defer c.closeWG.Done()
+		s.inner.Close()
+	}()
 }
 
 // shutdown runs once the read loop has ended: stop the writer, close every
@@ -657,6 +662,7 @@ func (c *conn) shutdown() {
 			s.inner.Close()
 		}
 	}
+	c.closeWG.Wait()
 	c.m.mu.Lock()
 	delete(c.m.conns, c)
 	c.m.mu.Unlock()

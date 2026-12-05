@@ -504,6 +504,9 @@ func taskCardsWithMetadata(snap model.Snapshot, metadata map[string]providers.Ta
 			}
 		}
 	}
+	if len(cards) == 0 {
+		return cards
+	}
 	for id, c := range cards {
 		if p := cards[c.Prev]; p != nil {
 			p.Next = append(p.Next, id)
