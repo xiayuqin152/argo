@@ -33,8 +33,11 @@ const (
 // cheap (one directory per candidate process).
 func sockDiagListeners() (map[uint64]Listen, error) {
 	out := map[uint64]Listen{}
-	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		if err := sockDiagFamily(family, out); err != nil {
+	if err := sockDiagFamily(unix.AF_INET, out); err != nil {
+		return nil, err
+	}
+	if err := sockDiagFamily(unix.AF_INET6, out); err != nil {
+		if !errors.Is(err, unix.EAFNOSUPPORT) && !errors.Is(err, unix.EPROTONOSUPPORT) && !errors.Is(err, unix.ENOENT) {
 			return nil, err
 		}
 	}

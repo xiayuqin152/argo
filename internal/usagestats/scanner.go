@@ -96,6 +96,13 @@ type Service struct {
 	dirty         bool
 	lastCacheSave time.Time
 
+	// Persistent deduplication tables reused across consecutive warm scans when
+	// cutoffDay and tzGen match and no previously owned transcript was reset/deleted.
+	cachedOwners      map[uint64]string
+	cachedErrorOwners map[uint64]string
+	ownersCutoff      uint32
+	ownersTZGen       int
+
 	started    bool
 	closed     bool
 	baseCtx    context.Context
@@ -548,6 +555,7 @@ func (s *Service) SetLocation(name string, loc *time.Location) {
 	s.loc, s.tz = loc, name
 	s.tzGen++
 	s.files, s.loaded, s.scanning, s.dirty = map[string]*fileState{}, false, true, false
+	s.cachedOwners, s.cachedErrorOwners = nil, nil
 	s.mu.Unlock()
 	s.Refresh()
 }
@@ -681,6 +689,9 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 	s.scanning = true
 	prev, loaded := s.files, s.loaded
 	loc, tz, gen := s.loc, s.tz, s.tzGen
+	prevOwners, prevErrOwners := s.cachedOwners, s.cachedErrorOwners
+	prevCutoff, prevTZGen := s.ownersCutoff, s.ownersTZGen
+	s.cachedOwners, s.cachedErrorOwners = nil, nil
 	s.mu.Unlock()
 	fromCache := loaded
 	if !loaded {
@@ -703,16 +714,26 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 			scanErr = err
 			break
 		}
-		for _, path := range listTranscripts(home.Engine, home.Path) {
+		entries, werr := listTranscriptEntries(ctx, home.Engine, home.Path)
+		if werr != nil {
+			scanErr = werr
+			break
+		}
+		for _, ent := range entries {
 			if err := ctx.Err(); err != nil {
 				scanErr = err
 				break
 			}
+			path := ent.path
 			counts[homeKey(home)]++
-			info, err := os.Stat(path)
-			if err != nil {
-				warnings = append(warnings, filepath.Base(path)+"："+err.Error())
-				continue
+			info := ent.info
+			var err error
+			if info == nil {
+				info, err = os.Stat(path)
+				if err != nil {
+					warnings = append(warnings, filepath.Base(path)+"："+err.Error())
+					continue
+				}
 			}
 			if info.IsDir() {
 				continue
@@ -769,7 +790,52 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 
 	// Dedupe ownership maps are materialized lazily only when a read item
 	// actually processes keyed/delta records, keyed errors, or a mid-read reset.
+	// Reuse the previous scan's maps in O(1) when cutoffDay and tzGen match and
+	// every previously owned transcript survived as keep/append.
 	dedupe := scanDedupe{items: items, cutoffDay: cutoffDay, loc: loc}
+	if fromCache && prevCutoff == cutoffDay && prevTZGen == gen && (prevOwners != nil || prevErrOwners != nil) {
+		keptIDFiles, keptErrFiles := 0, 0
+		resetID, resetErr := false, false
+		for i := range items {
+			it := &items[i]
+			if it.prev == nil {
+				continue
+			}
+			kept := it.action == actionKeep || it.action == actionAppend
+			if len(it.prev.IDs) > 0 {
+				if kept {
+					keptIDFiles++
+				} else {
+					resetID = true
+				}
+			}
+			if len(it.prev.Errors) > 0 {
+				if kept {
+					keptErrFiles++
+				} else {
+					resetErr = true
+				}
+			}
+		}
+		prevIDFiles, prevErrFiles := 0, 0
+		for _, pst := range prev {
+			if pst == nil {
+				continue
+			}
+			if len(pst.IDs) > 0 {
+				prevIDFiles++
+			}
+			if len(pst.Errors) > 0 {
+				prevErrFiles++
+			}
+		}
+		if !resetID && keptIDFiles == prevIDFiles && prevOwners != nil {
+			dedupe.owners = prevOwners
+		}
+		if !resetErr && keptErrFiles == prevErrFiles && prevErrOwners != nil {
+			dedupe.errorOwners = prevErrOwners
+		}
+	}
 
 	var ioIndices []int
 	for i := range items {
@@ -909,6 +975,10 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 	s.lastScan = s.now()
 	s.lastDuration = time.Since(begin)
 	s.dirty = s.dirty || changedAny
+	s.cachedOwners = dedupe.owners
+	s.cachedErrorOwners = dedupe.errorOwners
+	s.ownersCutoff = cutoffDay
+	s.ownersTZGen = gen
 	s.mu.Unlock()
 
 	s.maybeSave()

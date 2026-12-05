@@ -1,7 +1,9 @@
 package usagestats
 
 import (
+	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -253,15 +255,30 @@ func IsTranscript(root, path string) bool {
 }
 
 // ListTranscripts lists every native transcript below a home.
-func ListTranscripts(engine, home string) []string { return listTranscripts(engine, home) }
+func ListTranscripts(engine, home string) []string {
+	entries, _ := listTranscriptEntries(nil, engine, home)
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.path
+	}
+	return paths
+}
 
-// listTranscripts lists every native transcript below a home. Claude's
-// subagent records live under a session's subagents/ directory and are part of
-// the same usage; Codex subagent rollouts live under sessions/ as well.
-func listTranscripts(engine, home string) []string {
+type transcriptEntry struct {
+	path string
+	info os.FileInfo // populated directly when DirEntry is a regular file
+}
+
+// listTranscriptEntries lists every native transcript below a home, honouring
+// ctx cancellation and reusing DirEntry.Info() on regular files so the caller
+// avoids a second os.Stat syscall per file when DirEntry already carries it.
+func listTranscriptEntries(ctx context.Context, engine, home string) ([]transcriptEntry, error) {
 	root := TranscriptRoot(engine, home)
-	var files []string
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	var files []transcriptEntry
+	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil // an unreadable directory is skipped, never fatal
 		}
@@ -272,12 +289,19 @@ func listTranscripts(engine, home string) []string {
 			return nil
 		}
 		if strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasPrefix(d.Name(), ".") {
-			files = append(files, path)
+			var info os.FileInfo
+			if d.Type()&fs.ModeSymlink == 0 {
+				info, _ = d.Info()
+			}
+			files = append(files, transcriptEntry{path: path, info: info})
 		}
 		return nil
 	})
-	sort.Strings(files)
-	return files
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	return files, nil
 }
 
 // SessionOf is the native session a transcript belongs to: a Claude

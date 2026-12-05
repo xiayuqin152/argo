@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -51,7 +53,7 @@ func (t *strTable) id(s string) uint64 {
 	return i
 }
 
-func encodeIndex(root string, files []*fileData) []byte {
+func encodeIndexParts(root string, files []*fileData) ([]string, []byte) {
 	t := strTable{idx: map[string]uint64{"": 0}, list: []string{""}}
 	var body []byte
 	body = binary.AppendUvarint(body, uint64(len(files)))
@@ -70,18 +72,65 @@ func encodeIndex(root string, files []*fileData) []byte {
 			body = binary.AppendUvarint(body, uint64(s.col))
 		}
 	}
-	out := make([]byte, 0, len(body)+len(t.list)*12+64)
+	return t.list, body
+}
+
+func encodeIndex(root string, files []*fileData) []byte {
+	list, body := encodeIndexParts(root, files)
+	out := make([]byte, 0, len(body)+len(list)*12+64)
 	out = append(out, storeMagic...)
 	out = binary.AppendUvarint(out, formatVersion)
 	out = binary.AppendUvarint(out, uint64(len(root)))
 	out = append(out, root...)
-	out = binary.AppendUvarint(out, uint64(len(t.list)))
-	for _, s := range t.list {
+	out = binary.AppendUvarint(out, uint64(len(list)))
+	for _, s := range list {
 		out = binary.AppendUvarint(out, uint64(len(s)))
 		out = append(out, s...)
 	}
 	out = append(out, body...)
 	return binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(out))
+}
+
+func writeIndexStream(w io.Writer, root string, files []*fileData) error {
+	list, body := encodeIndexParts(root, files)
+	crc := crc32.NewIEEE()
+	mw := io.MultiWriter(w, crc)
+	var scratch [binary.MaxVarintLen64]byte
+	writeUvarint := func(v uint64) error {
+		n := binary.PutUvarint(scratch[:], v)
+		_, err := mw.Write(scratch[:n])
+		return err
+	}
+	if _, err := mw.Write([]byte(storeMagic)); err != nil {
+		return err
+	}
+	if err := writeUvarint(formatVersion); err != nil {
+		return err
+	}
+	if err := writeUvarint(uint64(len(root))); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(mw, root); err != nil {
+		return err
+	}
+	if err := writeUvarint(uint64(len(list))); err != nil {
+		return err
+	}
+	for _, s := range list {
+		if err := writeUvarint(uint64(len(s))); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(mw, s); err != nil {
+			return err
+		}
+	}
+	if _, err := mw.Write(body); err != nil {
+		return err
+	}
+	var sumBuf [4]byte
+	binary.LittleEndian.PutUint32(sumBuf[:], crc.Sum32())
+	_, err := w.Write(sumBuf[:])
+	return err
 }
 
 var errIncompatible = errors.New("index cache is incompatible")
@@ -277,19 +326,75 @@ func (x *rootIndex) load() (bool, error) {
 }
 
 // save writes the index atomically (temp file, fsync, rename) when it has
-// unsaved changes. The cache directory is private to the user.
+// unsaved changes. Encoding and disk sync run outside opMu so incremental
+// file updates never stall behind index persistence.
 func (x *rootIndex) save() error {
+	x.saveMu.Lock()
+	defer x.saveMu.Unlock()
 	x.opMu.Lock()
-	defer x.opMu.Unlock()
 	if !x.dirty {
+		x.opMu.Unlock()
 		return nil
 	}
 	snap := x.snap.Load()
+	gen := x.dirtyGen
 	path := cachePath(x.cfg.cacheDir, x.root)
-	if err := writeAtomic(path, encodeIndex(x.root, snap.files)); err != nil {
-		return fmt.Errorf("save index of %s: %w", x.root, err)
+	root := x.root
+	x.opMu.Unlock()
+
+	if err := writeAtomicStream(path, func(w io.Writer) error {
+		return writeIndexStream(w, root, snap.files)
+	}); err != nil {
+		return fmt.Errorf("save index of %s: %w", root, err)
 	}
-	x.dirty = false
+	x.opMu.Lock()
+	if x.dirtyGen == gen {
+		x.dirty = false
+	}
+	x.opMu.Unlock()
+	return nil
+}
+
+func writeAtomicStream(path string, writeFn func(io.Writer) error) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".index-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmp)
+		}
+	}()
+	bw := bufio.NewWriterSize(f, 128<<10)
+	if err := writeFn(bw); err != nil {
+		f.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
 	return nil
 }
 

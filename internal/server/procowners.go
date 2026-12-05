@@ -51,17 +51,41 @@ func (s *Server) ProcOwners() (hostres.ProcOwners, error) {
 		}
 		o.Terminals = append(o.Terminals, ot)
 	}
-	tasks, err := providers.ListTasks()
+	tasks, _, err := s.tasks.list()
 	if err != nil {
 		return o, err
 	}
+	type wsRootForm struct {
+		wsID string
+		root string
+	}
+	var resolvedRoots []wsRootForm
 	for _, t := range tasks {
 		if t.Status != providers.TaskRunning {
 			continue
 		}
 		ws := runWS[t.Run]
-		if ws == "" {
-			ws = workspaceOfPath(o.Workspaces, t.Workdir)
+		if ws == "" && t.Workdir != "" {
+			if resolvedRoots == nil {
+				resolvedRoots = make([]wsRootForm, 0, len(o.Workspaces)*2)
+				for _, w := range o.Workspaces {
+					for _, root := range w.Roots {
+						for _, r := range pathForms(root) {
+							resolvedRoots = append(resolvedRoots, wsRootForm{wsID: w.ID, root: r})
+						}
+					}
+				}
+			}
+			dirs := pathForms(t.Workdir)
+			best, depth := "", -1
+			for _, rf := range resolvedRoots {
+				for _, d := range dirs {
+					if (d == rf.root || strings.HasPrefix(d, rf.root+string(filepath.Separator))) && len(rf.root) > depth {
+						best, depth = rf.wsID, len(rf.root)
+					}
+				}
+			}
+			ws = best
 		}
 		o.Tasks = append(o.Tasks, hostres.OwnerTask{ID: t.ID, Name: t.Name, WS: ws,
 			PID: t.PID, Start: t.ProcessStart, RunnerPID: t.RunnerPID, RunnerStart: t.RunnerStart})

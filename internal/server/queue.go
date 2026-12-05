@@ -419,6 +419,9 @@ func (h *queueHub) start() {
 				// A run just changed state (it finished a turn, a hook answered
 				// a question, the user reset it). Deliver its queue now instead
 				// of waiting for the next tick. deliverReady re-checks the state.
+				if !h.hasLiveOrDiskQueue(run) {
+					continue
+				}
 				terms, err := h.s.agentTerminals()
 				if err != nil {
 					continue
@@ -441,6 +444,28 @@ func (h *queueHub) close() {
 	default:
 		close(h.stop)
 	}
+}
+
+func (h *queueHub) hasLiveOrDiskQueue(run string) bool {
+	if run == "" {
+		return false
+	}
+	h.mu.Lock()
+	loaded := h.runs[run] != nil
+	h.mu.Unlock()
+	if loaded {
+		return true
+	}
+	dir, err := store.Dir(run)
+	if err != nil {
+		return false
+	}
+	for _, name := range []string{queueFileName, laterFileName, sessionQueueFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // recover loads every run that has a queue file, so a loomd restart keeps

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -84,8 +85,15 @@ type snapshot struct {
 	symbols  int
 	estBytes uint64
 
-	nameOnce sync.Once
-	nameRefs []nameRef // lazily built on first Definition/Lookup, sorted by (hash, fileIdx, symIdx)
+	nameOnce  sync.Once
+	nameBuilt atomic.Bool
+	nameRefs  []nameRef // lazily built on first Definition/Lookup, sorted by (hash, fileIdx, symIdx)
+
+	// Incremental delta overlay over an earlier snapshot's built nameRefs so
+	// single-file edits/saves do not discard and re-sort millions of symbols.
+	nameBase     *snapshot
+	nameExcluded map[*fileData]bool
+	nameAdded    []*fileData // sorted by path
 
 	blobOnce sync.Once
 	byBlob   map[blobKey]*fileData // lazily built on first worktree symbol reuse
@@ -162,6 +170,7 @@ func (s *snapshot) ensureNameIndex() []nameRef {
 			return 0
 		})
 		s.nameRefs = refs
+		s.nameBuilt.Store(true)
 	})
 	return s.nameRefs
 }
@@ -169,6 +178,10 @@ func (s *snapshot) ensureNameIndex() []nameRef {
 // forEachExactName visits every symbol in s whose exact name equals target,
 // in canonical (fileIdx, symIdx) order, stopping early if fn returns false.
 func (s *snapshot) forEachExactName(target string, fn func(f *fileData, e *entry) bool) {
+	if s.nameBase != nil && !s.nameBuilt.Load() {
+		s.forEachExactNameOverlay(target, fn)
+		return
+	}
 	refs := s.ensureNameIndex()
 	if len(refs) == 0 {
 		return
@@ -183,6 +196,51 @@ func (s *snapshot) forEachExactName(target string, fn func(f *fileData, e *entry
 				return
 			}
 		}
+	}
+}
+
+func (s *snapshot) forEachExactNameOverlay(target string, fn func(f *fileData, e *entry) bool) {
+	base := s.nameBase
+	refs := base.ensureNameIndex()
+	h := hashSymbolName(target)
+	baseIdx := 0
+	if len(refs) > 0 {
+		baseIdx = sort.Search(len(refs), func(i int) bool { return refs[i].hash >= h })
+	}
+	nextBase := func() (*fileData, *entry) {
+		for baseIdx < len(refs) && refs[baseIdx].hash == h {
+			ref := refs[baseIdx]
+			baseIdx++
+			f := base.files[ref.fileIdx]
+			if s.nameExcluded[f] {
+				continue
+			}
+			e := &f.syms[ref.symIdx]
+			if e.name == target {
+				return f, e
+			}
+		}
+		return nil, nil
+	}
+	bf, be := nextBase()
+	addIdx := 0
+	for bf != nil || addIdx < len(s.nameAdded) {
+		if addIdx < len(s.nameAdded) && (bf == nil || s.nameAdded[addIdx].path < bf.path) {
+			af := s.nameAdded[addIdx]
+			addIdx++
+			for si := range af.syms {
+				if af.syms[si].name == target {
+					if !fn(af, &af.syms[si]) {
+						return
+					}
+				}
+			}
+			continue
+		}
+		if !fn(bf, be) {
+			return
+		}
+		bf, be = nextBase()
 	}
 }
 
@@ -204,9 +262,11 @@ type rootIndex struct {
 	root string
 	cfg  *config
 
-	opMu  sync.Mutex
-	files map[string]*fileData // guarded by opMu
-	dirty bool                 // guarded by opMu: changes not yet saved
+	saveMu   sync.Mutex
+	opMu     sync.Mutex
+	files    map[string]*fileData // guarded by opMu
+	dirty    bool                 // guarded by opMu: changes not yet saved
+	dirtyGen uint64               // guarded by opMu: bumped on every dirty mutation
 
 	snap atomic.Pointer[snapshot]
 
@@ -305,6 +365,21 @@ func (x *rootIndex) publishDelta(changed []string) {
 	est := prev.estBytes
 	cmpPath := func(f *fileData, target string) int { return strings.Compare(f.path, target) }
 
+	var base *snapshot
+	var excluded map[*fileData]bool
+	var added []*fileData
+	if prev.nameBuilt.Load() {
+		base = prev
+		excluded = map[*fileData]bool{}
+	} else if prev.nameBase != nil && prev.nameBase.nameBuilt.Load() {
+		base = prev.nameBase
+		excluded = maps.Clone(prev.nameExcluded)
+		if excluded == nil {
+			excluded = map[*fileData]bool{}
+		}
+		added = slices.Clone(prev.nameAdded)
+	}
+
 	for _, p := range changed {
 		newFD := x.files[p]
 		idx, found := slices.BinarySearchFunc(files, p, cmpPath)
@@ -314,6 +389,19 @@ func (x *rootIndex) publishDelta(changed []string) {
 		}
 		if oldFD == newFD {
 			continue
+		}
+		if base != nil {
+			if oldFD != nil {
+				if ai, inAdded := slices.BinarySearchFunc(added, oldFD.path, cmpPath); inAdded && added[ai] == oldFD {
+					added = slices.Delete(added, ai, ai+1)
+				} else {
+					excluded[oldFD] = true
+				}
+			}
+			if newFD != nil {
+				ai, _ := slices.BinarySearchFunc(added, newFD.path, cmpPath)
+				added = slices.Insert(added, ai, newFD)
+			}
 		}
 		if oldFD != nil {
 			symbols -= len(oldFD.syms)
@@ -346,7 +434,13 @@ func (x *rootIndex) publishDelta(changed []string) {
 	if len(goMods) == 0 {
 		goMods = nil
 	}
-	x.snap.Store(&snapshot{files: files, goMods: goMods, symbols: symbols, estBytes: est})
+	nextSnap := &snapshot{files: files, goMods: goMods, symbols: symbols, estBytes: est}
+	if base != nil && len(excluded)+len(added) <= maxIncrementalDelta {
+		nextSnap.nameBase = base
+		nextSnap.nameExcluded = excluded
+		nextSnap.nameAdded = added
+	}
+	x.snap.Store(nextSnap)
 }
 
 type syncJob struct {
@@ -461,6 +555,7 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 			if !listed[p] {
 				delete(x.files, p)
 				x.dirty = true
+				x.dirtyGen++
 				removed = append(removed, p)
 			}
 		}
@@ -619,6 +714,7 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 			continue
 		}
 		x.dirty = true
+		x.dirtyGen++
 		changed = append(changed, r.path)
 		if r.fd == nil {
 			delete(x.files, r.path)

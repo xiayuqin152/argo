@@ -289,14 +289,35 @@ func NewScanner(ttl time.Duration) *Scanner {
 	return &Scanner{ttl: ttl}
 }
 
-// Scan is Scan with a short cache for the same request.
+// Scan is Scan with a short cache for the same terminal PID set. Dynamic
+// terminal titles are omitted from the cache key and refreshed onto cached Port
+// rows so CLI title updates never bust the 2 s /proc + sock_diag scan cache.
 func (s *Scanner) Scan(terminals []Terminal, withUnowned bool) (Result, error) {
-	key := fmt.Sprint(withUnowned, terminals)
+	var key string
+	var titles map[string]string
 	if s != nil && s.ttl > 0 {
+		titles = make(map[string]string, len(terminals))
+		pairs := make([]string, 0, len(terminals))
+		for _, t := range terminals {
+			titles[t.ID] = t.Title
+			pairs = append(pairs, fmt.Sprintf("%s:%d", t.ID, t.PID))
+		}
+		sort.Strings(pairs)
+		key = fmt.Sprint(withUnowned, pairs)
 		s.mu.Lock()
 		if s.key == key && time.Since(s.at) < s.ttl {
 			out := s.last
 			s.mu.Unlock()
+			if len(out.Ports) > 0 {
+				cloned := make([]Port, len(out.Ports))
+				copy(cloned, out.Ports)
+				for i := range cloned {
+					if title, ok := titles[cloned[i].Terminal]; ok {
+						cloned[i].Title = title
+					}
+				}
+				out.Ports = cloned
+			}
 			return out, nil
 		}
 		s.mu.Unlock()
