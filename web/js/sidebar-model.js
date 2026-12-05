@@ -15,7 +15,13 @@ import { shortAgo, subagentStableKey } from './sidebar-subagents-model.js';
 
 export { shortAgo };
 
-const ZERO = (t) => !t || Number.isNaN(Date.parse(t)) || Date.parse(t) < Date.UTC(2000, 0, 1);
+const EPOCH_2000 = Date.UTC(2000, 0, 1);
+const parseValidMs = (t) => {
+  if (!t) return 0;
+  const ms = Date.parse(t);
+  return ms >= EPOCH_2000 ? ms : 0;
+};
+const ZERO = (t) => parseValidMs(t) === 0;
 const TITLE_TYPES = new Set(['功能', '设计', '修复', '优化', '发布', '探索', '文档', '研究', '评审']);
 
 // Display parts for the documented automatic title form:
@@ -156,7 +162,10 @@ export function rowWord(row, now = Date.now()) {
 
 // The time column of a row: how long ago its state began (managed) or its
 // terminal last signalled (hand-started); '' when the row has no time.
-export const rowAge = (row, now = Date.now()) => (ZERO(row?.at) ? '' : shortAgo(now - Date.parse(row.at)));
+export const rowAge = (row, now = Date.now()) => {
+  const at = parseValidMs(row?.at);
+  return at === 0 ? '' : shortAgo(now - at);
+};
 // The model column: only a running row names the model its last call used.
 export const rowModel = (row) => (row?.status === 'working' ? row.model || '' : '');
 
@@ -177,8 +186,9 @@ export function nextRowTick(rows, now = Date.now()) {
   let next = null;
   const take = (t) => { if (t > now && (next === null || t < next)) next = t; };
   const takeAge = (iso) => {
-    if (ZERO(iso)) return;
-    const at = Date.parse(iso), age = Math.max(0, now - at);
+    const at = parseValidMs(iso);
+    if (at === 0) return;
+    const age = Math.max(0, now - at);
     const unit = age < HOUR ? MIN : age < DAY ? HOUR : DAY;
     take(at + unit * (Math.floor(age / unit) + 1));
   };

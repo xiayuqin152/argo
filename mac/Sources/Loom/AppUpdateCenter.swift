@@ -202,8 +202,7 @@ final class AppUpdateCenter {
     func connectionStateChanged() {
         guard signingResolved, unavailableReason == nil, timer != nil, checkTask == nil, installTask == nil,
               !flow.busy, retry.ready(at: Date()) else { return }
-        guard let online = onlineSessions().first,
-              !checkedHosts.contains(online.host.hostID) else { return }
+        guard onlineSessions().contains(where: { !checkedHosts.contains($0.host.hostID) }) else { return }
         check(manual: false)
     }
 

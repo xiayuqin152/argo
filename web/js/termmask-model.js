@@ -39,8 +39,10 @@ export function logicalLines(getRow, start, end, complete = true) {
     return out;
   }
   // A wrapped line that goes on past `end` is completed so its spans are whole.
-  for (let y = end; cur && getRow(y)?.wrapped; y++) {
-    getRow(y).cells.forEach((c, x) => {
+  for (let y = end; cur; y++) {
+    const r = getRow(y);
+    if (!r?.wrapped) break;
+    r.cells.forEach((c, x) => {
       if (!c.width) return;
       const s = c.chars || ' ';
       for (let i = 0; i < s.length; i++) cur.at.push({ y, x, w: c.width });

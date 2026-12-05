@@ -352,6 +352,11 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func reinstallAppMenuItemIfStarted() {
+        guard indicator != nil else { return }
+        installAppMenuItem()
+    }
+
     private func installAppMenuItem() {
         guard let appMenu = NSApp.mainMenu?.items.first?.submenu else { return }
         let item = NSMenuItem(title: "Mac 能力…", action: #selector(showSettings(_:)), keyEquivalent: "")

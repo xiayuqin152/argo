@@ -162,12 +162,21 @@ function symbolLink(html, hits, docPath, e) {
 }
 
 // insideLink: the span is already a link's label ([`a.go`](…)).
+const linkMaskCache = new WeakMap();
 function insideLink(tokens, index) {
-  for (let i = index - 1; i >= 0; i--) {
-    if (tokens[i].type === 'link_close') return false;
-    if (tokens[i].type === 'link_open') return true;
+  let mask = linkMaskCache.get(tokens);
+  if (!mask || mask.length !== tokens.length) {
+    mask = new Uint8Array(tokens.length);
+    let open = false;
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i]?.type;
+      if (t === 'link_open') open = true;
+      else if (t === 'link_close') open = false;
+      else if (open) mask[i] = 1;
+    }
+    linkMaskCache.set(tokens, mask);
   }
-  return false;
+  return mask[index] === 1;
 }
 
 // Use VS Code's own markdown-it instance, including its existing fence and
@@ -215,7 +224,8 @@ function extendMarkdownIt(md, links) {
     const prevCache = renderCache;
     renderCache = {};
     try {
-      const n = tokens.filter(isMermaid).length;
+      let n = 0;
+      for (let i = 0; i < tokens.length; i++) if (isMermaid(tokens[i])) n++;
       return `<aside class="loom-mermaid-count" role="status">${n} 个 mermaid 块，发布到飞书后应有 ${n} 个画板</aside>\n` + render.call(this, tokens, options, env);
     } finally {
       renderCache = prevCache;

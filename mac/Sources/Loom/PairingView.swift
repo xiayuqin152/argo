@@ -80,12 +80,12 @@ struct PairingSheet: View {
     }
 
     private var installCommand: String? {
-        guard let bundle = RemoteBundle(resources: Bundle.main.resourceURL) else { return nil }
+        guard let bundle = RemoteBundle.main else { return nil }
         return InstallCommand.make(remote: bundle.root, host: sshHost)
     }
 
     private var installCommandHelp: String {
-        if RemoteBundle(resources: Bundle.main.resourceURL) == nil { return "这个 Argo 安装包没有自带远程的 Argo" }
+        if RemoteBundle.main == nil { return "这个 Argo 安装包没有自带远程的 Argo" }
         if installCommand == nil { return "填写 SSH 地址，例如 me@devbox 或 ~/.ssh/config 里的别名" }
         return "命令不含任何密钥；配对码由远程上的 argo setup 打印"
     }

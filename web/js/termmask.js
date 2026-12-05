@@ -21,6 +21,7 @@ export class TermMask {
     this.decos = new Set(); // covers on screen; their markers follow the buffer
     this.rowDecos = new WeakMap(); // native BufferLine identity follows scroll/trim
     this.cleanLine = new WeakMap(); // native BufferLine identity -> last clean full text
+    this.dirtyLine = new WeakMap(); // native BufferLine identity -> last sensitive full text
     this.done = 0;          // rows below this were asked about (absolute buffer rows)
     this.epoch = 0;
     this.reflow = 0;
@@ -51,6 +52,7 @@ export class TermMask {
     this.decos.clear();
     this.rowDecos = new WeakMap();
     this.cleanLine = new WeakMap();
+    this.dirtyLine = new WeakMap();
     this.done = 0;
     this.again = false;
     this.fails = 0;
@@ -199,9 +201,12 @@ export class TermMask {
     for (const l of this.readLineTexts(t, start, end, false)) {
       if (!l.partial) {
         if (this.cleanLine.get(l.key) === l.text) continue;
-        if (redactText(l.text) === l.text) {
-          this.cleanLine.set(l.key, l.text);
-          continue;
+        if (this.dirtyLine.get(l.key) !== l.text) {
+          if (redactText(l.text) === l.text) {
+            this.cleanLine.set(l.key, l.text);
+            continue;
+          }
+          this.dirtyLine.set(l.key, l.text);
         }
         // Covered already for this very text (loomd's answer or an earlier pass).
         let covered = false;

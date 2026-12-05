@@ -38,6 +38,17 @@ const runeAt = (s, i) => String.fromCodePoint(s.codePointAt(i));
 const runeSize = (s, i) => (s.codePointAt(i) > 0xffff ? 2 : 1);
 const utf8Len = (v) => { let n = 0; for (const ch of v) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; } return n; };
 const indexAny = (s, chars) => { for (let i = 0; i < s.length; i++) if (chars.includes(s[i])) return i; return -1; };
+const lineEnd = (s, from) => {
+  for (let i = from; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 10 || c === 13) return i;
+  }
+  return s.length;
+};
+const indexOfBefore = (s, needle, from, end) => {
+  const i = s.indexOf(needle, from);
+  return i >= 0 && i + needle.length <= end ? i : -1;
+};
 
 function keywordWindow(s) {
   const spans = [];
@@ -158,22 +169,23 @@ function paren(s, pos) {
   const open = runeAt(s, pos);
   const closer = open === '（' ? '）' : ')';
   const from = pos + open.length;
-  let line = s.slice(from);
-  const nl = indexAny(line, '\r\n');
-  if (nl >= 0) line = line.slice(0, nl);
-  const e = line.indexOf(closer);
+  const end = lineEnd(s, from);
+  const e = indexOfBefore(s, closer, from, end);
   if (e < 0) return null;
-  const inner = { a: from, b: from + e };
-  return { inner, after: inner.b + closer.length };
+  const inner = { a: from, b: e };
+  return { inner, after: e + closer.length };
 }
 
 const isCount = (v) => v.includes(',') || v.length <= 3;
 
 function countContext(s, a) {
-  let line = s.slice(0, a);
-  const nl = Math.max(line.lastIndexOf('\r'), line.lastIndexOf('\n'));
-  if (nl >= 0) line = line.slice(nl + 1);
-  line = line.toLowerCase();
+  let start = a;
+  while (start > 0) {
+    const c = s.charCodeAt(start - 1);
+    if (c === 10 || c === 13) break;
+    start--;
+  }
+  const line = s.slice(start, a).toLowerCase();
   return COUNT_WORDS.some((w) => line.includes(w));
 }
 
@@ -211,41 +223,49 @@ const CLOSERS = { '`': '`', "'": "'", '"': '"', '「': '」', '『': '』', '“
 const AUTH_SCHEME = /^(?:bearer|basic|digest|negotiate|ntlm|token|apikey|aws4-hmac-sha256)[ \t]+/i;
 const TOKEN68 = /^[A-Za-z0-9._~+/-]+=*/;
 function headerValue(s, a, p) {
-  let end = s.length;
-  const nl = indexAny(s.slice(p), '\r\n');
-  if (nl >= 0) end = p + nl;
+  let end = lineEnd(s, p);
   let n = a;
   while (n > 0 && (isAlnum(code(s, n - 1)) || s[n - 1] === '-')) n--;
   let q = '';
   if (p < end && (s[p] === '"' || s[p] === "'")) q = s[p++];
   else if (n > 0 && (s[n - 1] === '"' || s[n - 1] === "'")) q = s[n - 1];
-  const i = q ? s.slice(p, end).indexOf(q) : -1;
-  if (i >= 0) end = p + i;
-  const m = AUTH_SCHEME.exec(s.slice(p, end));
+  const i = q ? indexOfBefore(s, q, p, end) : -1;
+  if (i >= 0) end = i;
+  const slice = s.slice(p, end);
+  const m = AUTH_SCHEME.exec(slice);
   if (m && m[0].length < end - p) {
     p += m[0].length;
-    const t = p + (TOKEN68.exec(s.slice(p, end))?.[0].length ?? 0);
+    const t = p + (TOKEN68.exec(slice.slice(m[0].length))?.[0].length ?? 0);
     if (t > p && (t === end || s[t] === ' ' || s[t] === '\t' || code(s, t) >= 0x80)) return [{ a: p, b: t }];
   }
   return p < end ? [{ a: p, b: end }] : [];
 }
 
+const VALUE_STOP_ASCII = new Uint8Array(128);
+for (const ch of ' \t"\'`<>)\n\r') VALUE_STOP_ASCII[ch.charCodeAt(0)] = 1;
+const VALUE_OPEN_NON_ASCII = '：＝（【「『“‘';
+
 function valueSpan(s, pos) {
+  if (pos >= s.length) return [pos, pos, pos];
   const r = runeAt(s, pos);
   const closer = CLOSERS[r];
   if (closer) {
     const inner = pos + r.length;
-    let line = s.slice(inner);
-    const nl = indexAny(line, '\r\n');
-    if (nl >= 0) line = line.slice(0, nl);
-    const e = line.indexOf(closer);
-    if (e >= 0) return [inner, inner + e, inner + e + closer.length];
+    const lineLimit = lineEnd(s, inner);
+    const e = indexOfBefore(s, closer, inner, lineLimit);
+    if (e >= 0) return [inner, e, e + closer.length];
     pos = inner;
   }
   let end = pos;
   while (end < s.length) {
+    const c = s.charCodeAt(end);
+    if (c < 0x80) {
+      if (VALUE_STOP_ASCII[c]) break;
+      end++;
+      continue;
+    }
     const ch = runeAt(s, end);
-    if (ch === ' ' || ch === '\t' || ch === '"' || ch === "'" || ch === '`' || ch === '<' || ch === '>' || ch === ')' || STOPS.includes(ch) || '：＝（【「『“‘'.includes(ch)) break;
+    if (STOPS.includes(ch) || VALUE_OPEN_NON_ASCII.includes(ch)) break;
     end += ch.length;
   }
   const next = end;
@@ -423,14 +443,13 @@ function maskUserPass(v) {
 }
 
 function maskURLPassword(whole, scheme, rest) {
-  let at = -1;
-  for (let i = rest.length - 1; i >= 0; i--) {
-    if (rest[i] !== '@') continue;
-    if (/[?#]/.test(rest.slice(0, i))) continue;
-    at = i;
-    break;
+  let limit = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest.charCodeAt(i);
+    if (c === 63 || c === 35) { limit = i; break; }
   }
-  if (at < 0) return whole;
+  const at = rest.lastIndexOf('@', limit - 1);
+  if (at < 0 || limit === 0) return whole;
   const userinfo = rest.slice(0, at);
   const c = userinfo.indexOf(':');
   if (c < 0) return whole;
@@ -511,29 +530,34 @@ function maskPEM(s) {
     const after = b.index + b[0].length;
     while (e < ends.length && ends[e].index < after) e++;
     out += s.slice(last, b.index) + PEM_MASK;
-    last = e < ends.length ? ends[e].index + ends[e][0].length : after + pemBody(s.slice(after));
+    last = e < ends.length ? ends[e].index + ends[e][0].length : after + pemBody(s, after);
     if (last === after && s.startsWith(' ' + MASK, last)) last += 1 + MASK.length;
   }
   return out + s.slice(last);
 }
 
 // pemBody in redact.go, without the open answer only the terminal reader needs.
-function pemBody(s) {
-  let n = 0, body = false, short = false;
-  for (let i = 0; ;) {
-    const br = ['\r\n', '\n', '\\r\\n', '\\n'].find(x => s.startsWith(x, i));
-    if (!br) return n;
+function pemBody(s, start = 0) {
+  let n = start, body = false, short = false;
+  for (let i = start; ;) {
+    const br = ['\r\n', '\n', '\\r\\n', '\\n'].find((x) => s.startsWith(x, i));
+    if (!br) return n - start;
     const j = i + br.length;
-    const x = s.slice(j).search(/[\r\n\\]/);
-    const end = x < 0 ? s.length : j + x;
-    const line = s.slice(j, end), rest = s.slice(end), final = rest === '' || rest === '\r';
+    let end = j;
+    while (end < s.length) {
+      const c = s.charCodeAt(end);
+      if (c === 13 || c === 10 || c === 92) break;
+      end++;
+    }
+    const line = s.slice(j, end);
+    const final = end === s.length || (end + 1 === s.length && s.charCodeAt(end) === 13);
     if (line === '') { /* blank */ }
-    else if (short) return n;
+    else if (short) return n - start;
     else if (line.startsWith('Proc-Type:') || line.startsWith('DEK-Info:')) n = end;
     else if (line.length >= PEM_LINE && BASE64.test(line)) { n = end; body = true; }
     else if (BASE64.test(line) && (final || body)) short = !final;
-    else return n;
-    if (final) return n;
+    else return n - start;
+    if (final) return n - start;
     i = end;
   }
 }

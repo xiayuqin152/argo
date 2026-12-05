@@ -152,11 +152,12 @@ export class ChatNavigation {
     this.older.textContent = questions ? '更早提问' : '继续向前查找'; this.newer.textContent = questions ? '更新提问' : '查看后面的匹配';
     this.older.hidden = !this.hasPage || !before; this.newer.hidden = !this.hasPage || !after;
     this.older.disabled = this.newer.disabled = this.loading;
-    const key = JSON.stringify([items, questions, this.mode === 'search' ? this.query.value.trim() : '']);
+    const qText = this.mode === 'search' ? this.query.value.trim() : '';
+    const key = `${this.window.rev}:${questions ? 1 : 0}:${this.chat.agentLabel || ''}:${qText}`;
     if (key !== this.rowsKey) {
       this.rowsKey = key;
       this.rows.replaceChildren(...[...items].reverse().map(it => h('button.chat-find-result', { type: 'button', dataset: { id: it.id, offset: String(it.offset) }, onclick: () => this.select(it) },
-        h('span.chat-find-role', it.role === 'user' ? '你' : this.chat.agentLabel), h('span', ...markedText(it.text, questions ? '' : this.query.value.trim())))));
+        h('span.chat-find-role', it.role === 'user' ? '你' : this.chat.agentLabel), h('span', ...markedText(it.text, questions ? '' : qText)))));
     }
     for (const row of this.rows.children) row.setAttribute('aria-current', String(sameItem({ id: row.dataset.id, offset: Number(row.dataset.offset) }, this.selected)));
   }

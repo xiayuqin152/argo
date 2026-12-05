@@ -120,7 +120,7 @@ for (const supported of [false, true]) test(`IME final combination capability=${
   assert.deepEqual(f.old.wire, [{ text: '你好', user: true }]);
   assert.deepEqual(f.target.wire, [{ text: '\r', user: true }, { text: '世界🙂', user: true }]);
   assert.equal(document.activeElement, owner); assert.equal(p.flow.screenEpoch, epoch);
-  assert.ok(l.view()._treeRoot === root); assert.deepEqual([opens, fences, fits, l.appends()], [2, 0, 0, 0]);
+  assert.ok(l.view()._treeRoot === root); assert.deepEqual([opens, fences, fits, l.appends()], [1, 0, 0, 0]);
   assert.equal(context.termBatch.pending, 0);
   const line = p.term.buffer.active.getLine(p.term.buffer.active.baseY + p.term.buffer.active.cursorY);
   assert.equal(line.translateToString(true), '界🙂'); assert.equal(line.getCell(0).getFgColor(), 202);
@@ -183,7 +183,7 @@ for (const supported of [false, true]) for (const mode of ['normal', 'alternate'
   const tail = bytes('202m界🙂\x1b[0m');
   p.write(tail.slice(0, 5)); p.write(tail.slice(5)); await f.target.flush();
   assert.equal(document.activeElement, owner);
-  assert.deepEqual([opens, refits, fences, fits], [2, 2, 0, 0]);
+  assert.deepEqual([opens, refits, fences, fits], [1, 1, 0, 0]);
   assert.equal(context.termBatch.pending, 0);
   assert.equal(p.term, term); assert.equal(p.sock, socket); assert.equal(p.flow.screenEpoch, epoch);
   assert.equal(term.buffer.active.type, mode);

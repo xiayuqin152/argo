@@ -54,16 +54,54 @@ export function matchText(text) {
     .replace(/\s+/gu, '');
 }
 
+function codePointCount(s, limit = Infinity) {
+  let n = 0;
+  for (let i = 0; i < s.length && n < limit; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const lo = s.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) i++;
+    }
+    n++;
+  }
+  return n;
+}
+
+function sliceCodePoints(s, max) {
+  if (max <= 0 || !s) return '';
+  if (s.length <= max) return s;
+  let n = 0, i = 0;
+  while (i < s.length && n < max) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const lo = s.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) i++;
+    }
+    i++;
+    n++;
+  }
+  return i >= s.length ? s : s.slice(0, i);
+}
+
 // The first `length` code points of the prompt's first non-empty line. A
 // multi-line prompt is echoed as a prompt line followed by separate logical
 // lines, so including the rest of the message in the key would make it
 // impossible to find at all. An empty prompt has no key: it cannot be located
 // honestly.
 export function matchKey(text, length = MATCH_PREFIX) {
-  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
-  for (const line of lines) {
-    const normalized = matchText(line);
-    if (normalized) return [...normalized].slice(0, Math.max(0, length)).join('');
+  const raw = String(text ?? '');
+  const maxLen = Math.max(0, length);
+  let pos = 0;
+  while (pos < raw.length) {
+    let end = pos;
+    while (end < raw.length) {
+      const c = raw.charCodeAt(end);
+      if (c === 10 || c === 13) break;
+      end++;
+    }
+    const normalized = matchText(raw.slice(pos, end));
+    if (normalized) return sliceCodePoints(normalized, maxLen);
+    pos = end + (raw.charCodeAt(end) === 13 && raw.charCodeAt(end + 1) === 10 ? 2 : 1);
   }
   return '';
 }
@@ -133,6 +171,7 @@ function inExclusion(line, exclusion) {
 // prefix of the key. This does not depend on which column the TUI wrapped at,
 // so right margins, odd widths and non-edge word wrapping all work.
 function candidateChains(lines, options = {}) {
+  const prefixLen = Number.isFinite(options.prefixLen) && options.prefixLen > 0 ? options.prefixLen : MATCH_PREFIX;
   const exclusion = cursorExclusion(lines, options);
   const out = [];
   for (let i = 0; i < lines.length; i++) {
@@ -143,7 +182,7 @@ function candidateChains(lines, options = {}) {
     let raw = rest;
     let text = matchText(raw);
     const texts = [text];
-    if ([...text].length < MATCH_PREFIX) {
+    if (codePointCount(text, prefixLen) < prefixLen) {
       for (let j = i + 1; j < lines.length; j++) {
         const next = lines[j];
         if (!next || !String(next.text ?? '').trim() || !isIndented(next)) break;
@@ -151,7 +190,7 @@ function candidateChains(lines, options = {}) {
         raw += next.text;
         text = matchText(raw);
         texts.push(text);
-        if ([...text].length >= MATCH_PREFIX) break;
+        if (codePointCount(text, prefixLen) >= prefixLen) break;
       }
     }
     out.push({ row: line.row, texts });
@@ -165,8 +204,7 @@ function candidateChains(lines, options = {}) {
 // boundary can match either. Returns the matched boundary index so a
 // self-contained first line (index 0) can outrank text assembled from another
 // message's wrap chain.
-function matchBoundary(texts, key, prefixLen) {
-  const keyLen = [...key].length;
+function matchBoundary(texts, key, prefixLen, keyLen = codePointCount(key, prefixLen + 1)) {
   for (let i = 0; i < texts.length; i++) {
     const text = texts[i];
     if (keyLen < prefixLen ? text === key : text.startsWith(key)) return i;
@@ -177,9 +215,10 @@ function matchBoundary(texts, key, prefixLen) {
 
 export function matchRows(lines, key, { prefixLen = MATCH_PREFIX, cursorRow = null } = {}) {
   if (!key) return [];
+  const keyLen = codePointCount(key, prefixLen + 1);
   const rows = [];
-  for (const candidate of candidateChains(Array.isArray(lines) ? lines : [], { cursorRow })) {
-    if (matchBoundary(candidate.texts, key, prefixLen) >= 0) rows.push(candidate.row);
+  for (const candidate of candidateChains(Array.isArray(lines) ? lines : [], { cursorRow, prefixLen })) {
+    if (matchBoundary(candidate.texts, key, prefixLen, keyLen) >= 0) rows.push(candidate.row);
   }
   return rows;
 }
@@ -199,25 +238,65 @@ export function locateTurns(turns, lines, { prefixLen = MATCH_PREFIX, cursorRow 
     groups.get(key).push({ turn, index });
   });
   if (!groups.size) return rows;
-  const candidates = candidateChains(Array.isArray(lines) ? lines : [], { cursorRow });
-  for (const [key, group] of groups) {
-    let found = [];
-    let hasOwnLine = false;
-    for (const candidate of candidates) {
-      const at = matchBoundary(candidate.texts, key, prefixLen);
-      if (at < 0) continue;
-      found.push(candidate.row);
-      if (at === 0) hasOwnLine = true;
-    }
-    // A wrap-chain collision can add a false candidate whose first line is a
-    // proper prefix of this key and whose continuation completes it. When
-    // there are more candidates than turns in this key group, prefer the
-    // candidates that matched their own first line (no continuation needed).
-    if (hasOwnLine && found.length > group.length) {
-      found = [];
-      for (const candidate of candidates) {
-        if (matchBoundary(candidate.texts, key, prefixLen) === 0) found.push(candidate.row);
+  const candidates = candidateChains(Array.isArray(lines) ? lines : [], { cursorRow, prefixLen });
+  if (!candidates.length) return rows;
+  // Single-line candidates (the overwhelming majority) can only ever match the
+  // group equal to their `prefixLen`-code-point prefix, turning O(G * C) into
+  // O(G + C). Multi-line continuation candidates stay in `complex` and merge in
+  // ascending row order when present.
+  const singleByKey = new Map();
+  const complex = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (c.texts.length === 1) {
+      const t0 = c.texts[0];
+      if (!t0) continue;
+      const p0 = sliceCodePoints(t0, prefixLen);
+      const last = p0.charCodeAt(p0.length - 1);
+      if (last < 0xd800 || last > 0xdbff) {
+        let bucket = singleByKey.get(p0);
+        if (!bucket) { bucket = []; singleByKey.set(p0, bucket); }
+        bucket.push(c.row);
+        continue;
       }
+    }
+    complex.push(c);
+  }
+  for (const [key, group] of groups) {
+    const singleRows = singleByKey.get(key);
+    let found;
+    if (!complex.length) {
+      found = singleRows;
+      if (!found || !found.length) continue;
+    } else {
+      const keyLen = codePointCount(key, prefixLen + 1);
+      found = [];
+      let ownRows = null;
+      let sIdx = 0;
+      const sLen = singleRows ? singleRows.length : 0;
+      for (let j = 0; j < complex.length; j++) {
+        const candidate = complex[j];
+        while (sIdx < sLen && singleRows[sIdx] < candidate.row) {
+          const r = singleRows[sIdx++];
+          found.push(r);
+          (ownRows ||= []).push(r);
+        }
+        const at = matchBoundary(candidate.texts, key, prefixLen, keyLen);
+        if (at < 0) continue;
+        found.push(candidate.row);
+        if (at === 0) (ownRows ||= []).push(candidate.row);
+      }
+      while (sIdx < sLen) {
+        const r = singleRows[sIdx++];
+        found.push(r);
+        (ownRows ||= []).push(r);
+      }
+      // A wrap-chain collision can add a false candidate whose first line is a
+      // proper prefix of this key and whose continuation completes it. When
+      // there are more candidates than turns in this key group, prefer the
+      // candidates that matched their own first line (no continuation needed).
+      if (ownRows && found.length > group.length) found = ownRows;
+      if (!found.length) continue;
     }
     const n = Math.min(found.length, group.length);
     for (let i = 0; i < n; i++) {
@@ -266,25 +345,80 @@ export function locateTurnRow(turns, lines, index, { prefixLen = MATCH_PREFIX, c
   const turn = list[index];
   const key = info.keys[index];
   if (!turn?.nativeId || !key) return null;
-  const candidates = candidateChains(Array.isArray(lines) ? lines : [], { cursorRow });
-  let found = [];
-  let hasOwnLine = false;
-  for (const candidate of candidates) {
-    const at = matchBoundary(candidate.texts, key, prefixLen);
-    if (at < 0) continue;
-    found.push(candidate.row);
-    if (at === 0) hasOwnLine = true;
-  }
+  const src = Array.isArray(lines) ? lines : [];
+  if (!src.length) return null;
+  const exclusion = cursorExclusion(src, { cursorRow });
+  const keyLen = codePointCount(key, prefixLen + 1);
   const groupSize = info.size[index];
-  if (hasOwnLine && found.length > groupSize) {
-    found = [];
-    for (const candidate of candidates) {
-      if (matchBoundary(candidate.texts, key, prefixLen) === 0) found.push(candidate.row);
+  const fromNewest = info.fromNewest[index];
+  if (fromNewest < 0) return null;
+  // Fast path for the newest turn of a key group: scan from the bottom. An
+  // own-first-line match (at === 0) before any wrapped match is unconditionally
+  // the bottom-most match under both the normal and wrap-collision rules.
+  if (fromNewest === 0) {
+    let fallbackWrapRow = null;
+    for (let i = src.length - 1; i >= 0; i--) {
+      const line = src[i];
+      if (!line || inExclusion(line, exclusion)) continue;
+      const rest = promptRest(line);
+      if (rest === null) continue;
+      let text = matchText(rest);
+      if (keyLen < prefixLen ? text === key : text.startsWith(key)) {
+        if (fallbackWrapRow === null || groupSize <= 1) return line.row;
+        // We saw a wrapped match below and now found an own-line match above:
+        // found.length >= 2, so if groupSize === 1 own-line wins; if groupSize >= 2
+        // keep checking only if total matches could exceed groupSize.
+        break;
+      }
+      if (!key.startsWith(text)) continue;
+      let raw = rest;
+      for (let j = i + 1; j < src.length; j++) {
+        const next = src[j];
+        if (!next || !String(next.text ?? '').trim() || !isIndented(next)) break;
+        if (inExclusion(next, exclusion)) break;
+        raw += next.text;
+        text = matchText(raw);
+        if (keyLen < prefixLen ? text === key : text.startsWith(key)) {
+          if (fallbackWrapRow === null) fallbackWrapRow = line.row;
+          break;
+        }
+        if (!key.startsWith(text)) break;
+      }
+    }
+    if (fallbackWrapRow === null) return null;
+    if (groupSize === 1) return fallbackWrapRow;
+  }
+  const found = [];
+  let ownRows = null;
+  for (let i = 0; i < src.length; i++) {
+    const line = src[i];
+    if (!line || inExclusion(line, exclusion)) continue;
+    const rest = promptRest(line);
+    if (rest === null) continue;
+    let text = matchText(rest);
+    if (keyLen < prefixLen ? text === key : text.startsWith(key)) {
+      found.push(line.row);
+      (ownRows ||= []).push(line.row);
+      continue;
+    }
+    if (!key.startsWith(text)) continue;
+    let raw = rest;
+    for (let j = i + 1; j < src.length; j++) {
+      const next = src[j];
+      if (!next || !String(next.text ?? '').trim() || !isIndented(next)) break;
+      if (inExclusion(next, exclusion)) break;
+      raw += next.text;
+      text = matchText(raw);
+      if (keyLen < prefixLen ? text === key : text.startsWith(key)) {
+        found.push(line.row);
+        break;
+      }
+      if (!key.startsWith(text)) break;
     }
   }
-  const fromNewest = info.fromNewest[index];
-  const n = Math.min(found.length, groupSize);
-  return fromNewest >= 0 && fromNewest < n ? found[found.length - 1 - fromNewest] : null;
+  const effective = ownRows && found.length > groupSize ? ownRows : found;
+  const n = Math.min(effective.length, groupSize);
+  return fromNewest < n ? effective[effective.length - 1 - fromNewest] : null;
 }
 
 export function previewText(text, max = PREVIEW_MAX) {

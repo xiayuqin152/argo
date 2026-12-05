@@ -178,8 +178,8 @@ final class AXRefStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var next = 1
+    private var oldest = 1
     private var entries: [Int: Entry] = [:]
-    private var order: [Int] = []
     static let capacity = 6000
 
     func add(_ element: AXUIElement, pid: pid_t, window: CGWindowID?) -> String {
@@ -188,11 +188,9 @@ final class AXRefStore: @unchecked Sendable {
         let n = next
         next += 1
         entries[n] = Entry(element: element, pid: pid, window: window)
-        order.append(n)
-        if order.count > Self.capacity {
-            let drop = order.count - Self.capacity
-            for old in order.prefix(drop) { entries[old] = nil }
-            order.removeFirst(drop)
+        while next - oldest > Self.capacity {
+            entries.removeValue(forKey: oldest)
+            oldest += 1
         }
         return "e\(n)"
     }
@@ -214,8 +212,8 @@ final class AXRefStore: @unchecked Sendable {
 
     func clear() {
         lock.lock()
-        entries = [:]
-        order = []
+        entries.removeAll()
+        oldest = next
         lock.unlock()
     }
 }
@@ -395,9 +393,12 @@ enum MacCapWindows {
 final class AXTreeRenderer {
     private(set) var lines: [String] = []
     private(set) var count = 0
+    private var visited = 0
     private(set) var truncated = false
     private let maxNodes: Int
     private let maxDepth: Int
+    private let maxVisited: Int
+    private let maxRawDepth: Int
     private let refs: AXRefStore
     private let pid: pid_t
     private let window: CGWindowID?
@@ -424,11 +425,24 @@ final class AXTreeRenderer {
         self.origin = origin
         self.maxNodes = maxNodes
         self.maxDepth = maxDepth
+        self.maxVisited = max(maxNodes * 8, 2000)
+        self.maxRawDepth = max(maxDepth * 4, 64)
     }
 
     func render(_ element: AXUIElement, depth: Int = 0, ancestors: [AXUIElement] = []) {
-        guard count < maxNodes, depth < maxDepth else { truncated = true; return }
+        var stack = ancestors
+        walk(element, depth: depth, rawDepth: stack.count, ancestors: &stack)
+    }
+
+    private func walk(_ element: AXUIElement, depth: Int, rawDepth: Int, ancestors: inout [AXUIElement]) {
+        guard count < maxNodes, depth < maxDepth, visited < maxVisited, rawDepth < maxRawDepth else {
+            truncated = true
+            return
+        }
         guard !ancestors.contains(where: { CFEqual($0, element) }) else { return }
+        visited += 1
+        ancestors.append(element)
+        defer { ancestors.removeLast() }
 
         let role: String
         let subrole: String?
@@ -469,7 +483,7 @@ final class AXTreeRenderer {
         let name = title ?? label
         // Unnamed wrappers add depth, not meaning.
         if (role == "AXGroup" || role == "AXUnknown"), name == nil, value == nil, actions.isEmpty, !settable {
-            for child in children { render(child, depth: depth, ancestors: ancestors + [element]) }
+            for child in children { walk(child, depth: depth, rawDepth: rawDepth + 1, ancestors: &ancestors) }
             return
         }
         count += 1
@@ -487,7 +501,7 @@ final class AXTreeRenderer {
         if focused == true { traits.append("focused") }
         if !traits.isEmpty { line += " (" + traits.joined(separator: ",") + ")" }
         lines.append(line)
-        for child in children { render(child, depth: depth + 1, ancestors: ancestors + [element]) }
+        for child in children { walk(child, depth: depth + 1, rawDepth: rawDepth + 1, ancestors: &ancestors) }
     }
 
     private func clip(_ text: String, _ limit: Int) -> String {

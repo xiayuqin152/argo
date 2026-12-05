@@ -238,6 +238,7 @@ export class CommandBlocks {
 
   upsert(b) {
     if (!b || !Number.isSafeInteger(b.seq)) return;
+    this.bindTheme();
     let r = this.recs.get(b.seq);
     if (!r) { r = { b, marks: {} }; this.recs.set(b.seq, r); }
     const prev = r.b;
@@ -344,14 +345,25 @@ export class CommandBlocks {
     const b = r.b;
     const failed = isFailed(b);
     const state = b.state === 'prompt' ? 'prompt' : b.state === 'running' ? 'running' : failed ? 'fail' : 'ok';
+    const selected = this.sel === b.seq;
+    const sig = `${state}\0${selected ? 1 : 0}\0${b.command || ''}\0${b.exit ?? ''}\0${b.durationMs ?? ''}\0${b.cwd || ''}`;
+    if (r._paintedEl === el && r._paintSig === sig) return;
+    r._paintedEl = el;
+    r._paintSig = sig;
     el.classList.add('xterm-decoration', 'cmd-mark');
     for (const c of ['prompt', 'running', 'ok', 'fail']) el.classList.toggle(c, c === state);
-    el.classList.toggle('sel', this.sel === b.seq);
+    el.classList.toggle('sel', selected);
     el.title = b.state === 'prompt' ? '' : [b.command, statusText(b), formatDuration(b.durationMs) && '用时 ' + formatDuration(b.durationMs), b.cwd].filter(Boolean).join(' · ') + '\n点击：复制输出 / 发给 Agent';
   }
 
   // ---------- navigation ----------
   lineOf(r) { const a = r.marks[anchorField(r)]; return a && !a.marker.isDisposed && a.marker.line >= 0 ? a.marker.line : -1; }
+  hasTarget({ failed = false } = {}) {
+    for (const r of this.recs.values()) {
+      if (r.b.state !== 'prompt' && (!failed || isFailed(r.b)) && this.lineOf(r) >= 0) return true;
+    }
+    return false;
+  }
   // The commands that can be jumped to (not the prompt waiting for input), top
   // to bottom; with `failed`, only the failed ones.
   targets({ failed = false } = {}) {
@@ -393,7 +405,10 @@ export class CommandBlocks {
   // marks scrolled out, or were forgotten.
   earlierGone(first) {
     if (this.pruned) return true;
-    return [...this.recs.values()].some((x) => x.b.state !== 'prompt' && x.b.seq < first.b.seq && this.lineOf(x) < 0);
+    for (const x of this.recs.values()) {
+      if (x.b.state !== 'prompt' && x.b.seq < first.b.seq && this.lineOf(x) < 0) return true;
+    }
+    return false;
   }
   // The end of the selected (else newest) command's output as the last row in
   // view; a running command ends at the cursor. Returns the sentence to show
@@ -419,7 +434,11 @@ export class CommandBlocks {
   current() {
     const r = this.sel !== null ? this.recs.get(this.sel) : null;
     if (r) return r;
-    return [...this.recs.values()].filter((x) => x.b.state !== 'prompt').sort((a, b) => b.b.seq - a.b.seq)[0] || null;
+    let best = null;
+    for (const x of this.recs.values()) {
+      if (x.b.state !== 'prompt' && (!best || x.b.seq > best.b.seq)) best = x;
+    }
+    return best;
   }
 
   // ---------- text ----------
@@ -488,7 +507,10 @@ function edgeText(dir, failed, earlierGone) {
 // copy(text)}.
 export function installCommandBlocks(env) {
   const withPane = (fn) => () => { const p = env.focused(); return p?.blocks ? fn(p) : false; };
-  const hasBlocks = () => !!env.focused()?.blocks?.targets().length;
+  const hasBlocks = () => {
+    const b = env.focused()?.blocks;
+    return typeof b?.hasTarget === 'function' ? b.hasTarget() : !!b?.targets().length;
+  };
   // FT60-01: copy / send / view act on current() even when its bar (and every
   // other block's) scrolled out with a long output: the palette is then the
   // only way to the command that just failed.

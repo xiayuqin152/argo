@@ -107,6 +107,38 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var zoomRepush = BrowserZoomRepushState()
     /// Native browser views the page currently places on screen (the page-hang record lists it).
     var visiblePaneCount: Int { panes.panes.count }
+
+    struct VisibleBrowserSurface {
+        let view: LoomBrowserView
+        let frameInContainer: NSRect
+        let overlayHolesInView: [CGRect]
+        let viewHeight: CGFloat
+        let viewFlipped: Bool
+        let sleepCoverImage: NSImage?
+    }
+
+    func visibleBrowserSurfaces() -> [VisibleBrowserSurface] {
+        guard !closed, let container else { return [] }
+        var out: [VisibleBrowserSurface] = []
+        for (id, view) in views where !view.parked && !view.isHidden && view.superview === container && view.frame.width > 1 && view.frame.height > 1 {
+            out.append(VisibleBrowserSurface(
+                view: view,
+                frameInContainer: view.frame,
+                overlayHolesInView: view.overlayHoles,
+                viewHeight: view.bounds.height,
+                viewFlipped: view.isFlipped,
+                sleepCoverImage: sleepCovers[id]?.image
+            ))
+        }
+        return out
+    }
+
+    func markVisibleViewsNeedsDisplay() {
+        guard !closed else { return }
+        for view in views.values where !view.parked && !view.isHidden {
+            view.needsDisplay = true
+        }
+    }
     private var stateSeq: [String: Int] = [:]
     private var lastState: [String: BrowserTabState] = [:]
     /// Which tab state has reached the server and the page: unchanged states are
@@ -572,6 +604,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         closed = true
         failPendingTrackedUI(error: "浏览器窗口已关闭")
         darkMode.shutdown()
+        for (url, title) in pendingTitles { _ = addressHistory.updateTitle(url: url, title: title) }
+        pendingTitles.removeAll()
+        for task in titleTasks.values { task.cancel() }
+        titleTasks.removeAll()
+        for task in stateTrailing.values { task.cancel() }
+        stateTrailing.removeAll()
         addressHistory.flushSync()
         KeepAwakeCenter.shared.control(.browser, active: false, owner: self)
         _ = grantPrompts.removeAll()
@@ -899,7 +937,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         page.evaluateJavaScript(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked), completionHandler: nil)
         pushTabs()
         pushHost(reason: "")
-        for tab in catalog.tabs { pushHistory(tab.id); pushAssistance(tab.id) }
+        for tab in catalog.tabs {
+            if history.hasEntries(tab.id) { pushHistory(tab.id) }
+            if assistance.request(tab.id) != nil { pushAssistance(tab.id) }
+        }
         for view in views.values { pushZoom(view) }
         // These zoom events arrive before the page knows its workspace and are dropped.
         // The first browserFrame after the load is the point where the page can take them.
@@ -1069,8 +1110,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func drop(_ view: LoomBrowserView) {
         yieldKeyboard(of: view, pageFocus: true)
+        let hadHistory = history.hasEntries(view.tabID)
         history.clear(view.tabID)
-        pushHistory(view.tabID)
+        if hadHistory { pushHistory(view.tabID) }
         if pick?.tab == view.tabID { stopPick() }
         if demo?.tab == view.tabID { stopDemo() }
         // FT119-01: the user's recording ends with the tab.
@@ -1195,7 +1237,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func pushHistory(_ tab: String) {
         guard let ws = catalog.tab(tab)?.ws else { return }
-        pushEvent(["type": "history", "ws": ws, "tab": tab, "entries": history.list(tab)])
+        pushEvent(["type": "history", "ws": ws, "tab": tab, "entries": history.uiList(tab)])
     }
 
     func recordHistory(_ command: BrowserCommand, raw: [String: Any]?, error: BrowserError?,
@@ -1547,8 +1589,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// a grant ending or moving stops recording and clears the buffers.
     private func observe(workspace: String) {
         guard workspace != observedWorkspace else { return }
+        let nonEmptyTabs = catalog.tabs.filter { history.hasEntries($0.id) }
         history.clear()
-        for tab in catalog.tabs { pushHistory(tab.id) }
+        for tab in nonEmptyTabs { pushHistory(tab.id) }
         observedWorkspace = workspace
         for view in views.values { syncObservation(view) }
     }

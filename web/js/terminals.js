@@ -1194,6 +1194,11 @@ class TerminalPane {
     this.resyncTimer = 0;
     if (this.linkTimer && typeof clearTimeout === 'function') clearTimeout(this.linkTimer);
     this.linkTimer = 0;
+    if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer);
+    this._webglRetryTimer = 0;
+    if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer);
+    this._webglStableTimer = 0;
+    this._webglRetries = 0;
     if (typeof checkPanes !== 'undefined') checkPanes.delete(this);
     cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0;
     this.inputHold.drop();
@@ -2421,25 +2426,78 @@ class TerminalPane {
       this.ro.observe(this.host);
     }
   }
+  scheduleWebglRetry() {
+    const retries = this._webglRetries || 0;
+    if (retries >= 2 || typeof setTimeout !== 'function') return;
+    if ((typeof document !== 'undefined' && document.hidden) || !(this.host?.offsetWidth > 0)) return;
+    if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer);
+    this._webglRetries = retries + 1;
+    const delay = retries === 0 ? 600 : 2000;
+    this._webglRetryTimer = setTimeout(() => {
+      this._webglRetryTimer = 0;
+      if (!this.opened || this.released || !this.term) return;
+      if ((typeof document === 'undefined' || !document.hidden) && this.host?.offsetWidth > 0) {
+        this.reattachWebgl({ resetRetries: false });
+      }
+    }, delay);
+  }
   attachWebgl() {
-    if (!WebglAddon || this.gl || !this.opened || this.released) return;
+    if (!WebglAddon || this.gl || !this.opened || this.released || !this.term) return;
+    if (this._webglRetryTimer && typeof clearTimeout === 'function') {
+      clearTimeout(this._webglRetryTimer);
+      this._webglRetryTimer = 0;
+    }
+    if (this._webglStableTimer && typeof clearTimeout === 'function') {
+      clearTimeout(this._webglStableTimer);
+      this._webglStableTimer = 0;
+    }
     try {
       // Preserve drawing buffer in the Mac native shell so WKWebView snapshots
       // and idle compositor readbacks never observe a cleared black WebGL canvas.
       const gl = new WebglAddon(typeof inNativeShell === 'function' && inNativeShell());
+      const handleLost = () => {
+        if (this.gl !== gl) return;
+        this._glLost = true;
+        count('terminal.webglLost');
+        this.dropWebgl();
+        const render = this.term?._core?._renderService;
+        if (this.term?.rows > 0 && typeof render?._renderRows === 'function') {
+          try { render._renderRows(0, this.term.rows - 1); } catch {}
+        }
+        this.scheduleWebglRetry();
+      };
       // The browser took the context: DOM renderer until the pane is shown again.
-      gl.onContextLoss(() => { count('terminal.webglLost'); if (this.gl === gl) this.dropWebgl(); });
+      gl.onContextLoss(handleLost);
       this.term.loadAddon(gl);
+      const canvas = gl._renderer?._canvas;
+      if (canvas && typeof canvas.addEventListener === 'function') {
+        const onCanvasLost = () => handleLost();
+        canvas.addEventListener('webglcontextlost', onCanvasLost);
+        this._webglCleanup = () => {
+          try { canvas.removeEventListener('webglcontextlost', onCanvasLost); } catch {}
+        };
+      }
       this.gl = gl;
+      this._glLost = false;
       this.webgl = true;
-      webglPool.add(poolKey(this.key, this.hostID), this);
+      if (typeof webglPool !== 'undefined') webglPool.add(poolKey(this.key, this.hostID), this);
     } catch { this.webgl = false; }
   }
   // Over the WebGL budget, or the context was lost: back to the DOM renderer.
   dropWebgl() {
     const gl = this.gl;
     this.gl = null; this.webgl = false;
-    webglPool.delete(poolKey(this.key, this.hostID));
+    if (this._webglStableTimer && typeof clearTimeout === 'function') {
+      clearTimeout(this._webglStableTimer);
+      this._webglStableTimer = 0;
+    }
+    this._webglCleanup?.();
+    this._webglCleanup = null;
+    if (typeof webglPool !== 'undefined') webglPool.delete(poolKey(this.key, this.hostID));
+    if (gl?._renderer?._contextRestorationTimeout && typeof clearTimeout === 'function') {
+      clearTimeout(gl._renderer._contextRestorationTimeout);
+      gl._renderer._contextRestorationTimeout = undefined;
+    }
     try { gl?.dispose(); } catch { /* the terminal is being disposed */ }
   }
   // Shown again without a context: WebGL is attached right here, in the
@@ -2450,13 +2508,44 @@ class TerminalPane {
   // frame; xterm's own first WebGL draw waits for its next render frame, so
   // the draw is forced (RenderService _renderRows; pinned xterm 6, skipped if
   // absent).
-  reattachWebgl() {
-    if (this.gl) { webglPool.touch(poolKey(this.key, this.hostID)); return; }
-    if (!WebglAddon || !this.host.offsetWidth) return;
+  reattachWebgl({ resetRetries = true } = {}) {
+    if (!this.opened || this.released || !this.term) return;
+    if (this.gl) {
+      const lost = this._glLost || Boolean(this.gl._renderer?._gl?.isContextLost?.());
+      if (!lost) {
+        if (typeof webglPool !== 'undefined') webglPool.touch(poolKey(this.key, this.hostID));
+        return;
+      }
+      this.dropWebgl();
+    }
+    if (!WebglAddon || !this.host?.offsetWidth) return;
     count('terminal.webglAttached');
     this.attachWebgl();
+    const attachedGl = this.gl;
+    if (attachedGl && !attachedGl._renderer?._gl?.isContextLost?.()) {
+      this._glLost = false;
+      if (this._webglStableTimer && typeof clearTimeout === 'function') {
+        clearTimeout(this._webglStableTimer);
+        this._webglStableTimer = 0;
+      }
+      if (resetRetries) {
+        this._webglRetries = 0;
+      } else if (this._webglRetries > 0 && typeof setTimeout === 'function') {
+        this._webglStableTimer = setTimeout(() => {
+          this._webglStableTimer = 0;
+          if (this.gl === attachedGl && !this._glLost && !attachedGl._renderer?._gl?.isContextLost?.()) {
+            this._webglRetries = 0;
+          }
+        }, 5000);
+      }
+    } else {
+      if (attachedGl) this.dropWebgl();
+      if (!resetRetries) this.scheduleWebglRetry();
+    }
     const render = this.term._core?._renderService;
-    if (this.gl && typeof render?._renderRows === 'function') render._renderRows(0, this.term.rows - 1);
+    if (this.term.rows > 0 && typeof render?._renderRows === 'function') {
+      try { render._renderRows(0, this.term.rows - 1); } catch {}
+    }
   }
   // One PTY has one size for every view of the terminal (another browser
   // window, the Mac shell, a restored page). Only the view the user is
@@ -3501,7 +3590,7 @@ class TerminalPane {
     }
     return out;
   }
-  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
+  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
   const info = app.terms.get(leaf.id);
@@ -5001,20 +5090,16 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   if (!el.hidden) {
     if (ctx === cur()) noteTabSwitch(tab, 'reveal');
     if (ctx === cur()) bgPump(); // connects what is shown now, not on the next frame
-    scheduleTabReveal(ctx, tab);
+    if (tab._revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tab._revealRaf);
+    tab._revealRaf = requestAnimationFrame(() => {
+      tab._revealRaf = 0;
+      if (ctx !== cur() || ctxUi(ctx)?.active !== tab.id) return;
+      if (space(ctx)?.tabEls.get(tab.id)?.hidden) return;
+      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
+      for (const p of ps) p.ensureOpen?.({ refit: false });
+      for (const p of ps) p.refit?.(true);
+    });
   }
-}
-function scheduleTabReveal(ctx, tab) {
-  if (!tab) return;
-  if (tab._revealRaf) cancelAnimationFrame(tab._revealRaf);
-  tab._revealRaf = requestAnimationFrame(() => {
-    tab._revealRaf = 0;
-    if (ctx !== cur() || ctxUi(ctx)?.active !== tab.id) return;
-    if (spaces.get(ctx)?.tabEls.get(tab.id)?.hidden) return;
-    const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
-    for (const p of ps) p.ensureOpen?.({ refit: false });
-    for (const p of ps) p.refit?.(true);
-  });
 }
 function mountedNode(tab, n, node) {
   if (!n || !node) return false;
@@ -5209,7 +5294,17 @@ function activate(tabId) {
   renderTabs();
   if (tab) {
     bgPump(); // a hidden tab the queue has not reached connects first
-    scheduleTabReveal(cur(), tab);
+    const c = cur();
+    if (tab._revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tab._revealRaf);
+    tab._revealRaf = requestAnimationFrame(() => {
+      tab._revealRaf = 0;
+      if (c !== cur() || T()?.active !== tab.id) return;
+      if (space(c)?.tabEls.get(tab.id)?.hidden) return;
+      if (typeof panes === 'undefined') return;
+      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
+      for (const p of ps) p.ensureOpen?.({ refit: false });
+      for (const p of ps) p.refit?.(true);
+    });
   }
 }
 // ---------- deferred focus ownership ----------
@@ -7656,8 +7751,10 @@ for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) document.
 // at the other view's grid until its layout happened to change.
 window.addEventListener('focus', () => refitAll());
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') refitAll();
-  else switchTimings.hidden();
+  if (document.visibilityState === 'visible') {
+    for (const p of shownPanes()) p.reattachWebgl?.();
+    refitAll();
+  } else switchTimings.hidden();
 });
 // The Mac shell reports whether its window is key (NativeBridge.windowFocus).
 // A window that is active but whose WKWebView lost the first responder to a
@@ -7674,29 +7771,76 @@ window.addEventListener('loom:native', (e) => {
 // frame when a long-occluded macOS WKWebView becomes visible again (including
 // Mission Control / Show Desktop while unfocused) before hiding the native cover.
 let repaintSentinel = null;
-let repaintFlip = false;
+let repaintPhase = false;
+let cancelActiveRepaint = null;
 if (typeof window !== 'undefined') {
-  window.__loomRepaintSurface = () => {
+  window.__loomRepaintSurface = (timeoutMs = 1500) => {
+    if (cancelActiveRepaint) {
+      const prevCancel = cancelActiveRepaint;
+      cancelActiveRepaint = null;
+      prevCancel();
+    }
     termBatch.flushAll();
     const shown = typeof shownPanes === 'function' ? shownPanes() : viewPanes();
     for (const p of shown) {
       if (!p?.term || p.released) continue;
       p.reattachWebgl?.();
+      const render = p.term._core?._renderService;
+      if (p.term.rows > 0 && typeof render?._renderRows === 'function') {
+        try { render._renderRows(0, p.term.rows - 1); } catch {}
+      }
       try { p.term.refresh(0, Math.max(0, p.term.rows - 1)); } catch {}
     }
     if (typeof document !== 'undefined' && document.body) {
       if (!repaintSentinel || !repaintSentinel.isConnected) {
         repaintSentinel = document.createElement('div');
         repaintSentinel.setAttribute('aria-hidden', 'true');
-        repaintSentinel.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;opacity:0.001;will-change:transform;z-index:-1';
+        repaintSentinel.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;background:transparent';
+        // native-overlay-exempt: transparent full-viewport paint-invalidation helper
         document.body.appendChild(repaintSentinel);
       }
-      repaintFlip = !repaintFlip;
-      repaintSentinel.style.transform = repaintFlip ? 'translate3d(0,0,0)' : 'translate3d(0,0,0.01px)';
+      // Alternate between two >=1/255 alpha values so 8-bit sRGB quantization
+      // preserves a non-transparent fill and back-to-back calls differ.
+      repaintPhase = !repaintPhase;
+      repaintSentinel.style.backgroundColor = repaintPhase ? 'rgba(0,0,0,0.004)' : 'rgba(0,0,0,0.008)';
     }
-    if (typeof requestAnimationFrame !== 'function') return Promise.resolve();
+    if (typeof requestAnimationFrame !== 'function') {
+      if (repaintSentinel) repaintSentinel.style.backgroundColor = 'transparent';
+      return Promise.resolve(true);
+    }
     return new Promise((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      let done = false;
+      let raf1 = 0, raf2 = 0, raf3 = 0, timer = 0;
+      const finish = (ok, resetSentinel = true) => {
+        if (done) return;
+        done = true;
+        if (timer && typeof clearTimeout === 'function') clearTimeout(timer);
+        if (raf1 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1);
+        if (raf2 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2);
+        if (raf3 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf3);
+        timer = 0; raf1 = 0; raf2 = 0; raf3 = 0;
+        if (cancelActiveRepaint === supersede) cancelActiveRepaint = null;
+        if (resetSentinel && repaintSentinel) repaintSentinel.style.backgroundColor = 'transparent';
+        resolve(ok);
+      };
+      const supersede = () => finish(false, false);
+      cancelActiveRepaint = supersede;
+      if (typeof setTimeout === 'function') {
+        timer = setTimeout(() => finish(false, true), Math.max(50, Number(timeoutMs) || 1500));
+      }
+      raf1 = requestAnimationFrame(() => {
+        raf1 = 0;
+        if (done) return;
+        raf2 = requestAnimationFrame(() => {
+          raf2 = 0;
+          if (done) return;
+          if (repaintSentinel) repaintSentinel.style.backgroundColor = 'transparent';
+          raf3 = requestAnimationFrame(() => {
+            raf3 = 0;
+            finish(true, true);
+          });
+        });
+      });
     });
   };
 }
