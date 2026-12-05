@@ -199,12 +199,28 @@ func (r rule) edits(s string) []edit {
 		}
 	}
 	var out []edit
+	var subScratch [8]string
 	for _, m := range r.re.FindAllStringSubmatchIndex(s, -1) {
 		var repl string
 		if r.fn == nil {
 			repl = string(r.re.ExpandString(nil, r.repl, s, m))
 		} else {
-			repl = r.fn(r.re.FindStringSubmatch(s[m[0]:m[1]]))
+			nSub := len(m) / 2
+			var sub []string
+			if nSub <= len(subScratch) {
+				sub = subScratch[:nSub]
+			} else {
+				sub = make([]string, nSub)
+			}
+			for k := 0; k < nSub; k++ {
+				lo, hi := m[2*k], m[2*k+1]
+				if lo >= 0 && hi >= lo {
+					sub[k] = s[lo:hi]
+				} else {
+					sub[k] = ""
+				}
+			}
+			repl = r.fn(sub)
 		}
 		if e, ok := replaced(s, m[0], m[1], repl); ok {
 			out = append(out, e)
@@ -1509,24 +1525,91 @@ func trimRun(s string, a, b int) (int, int) {
 	return a, b
 }
 
-// shortPrefix is a token's type prefix: t-, u-, sk-.
-var shortPrefix = regexp.MustCompile(`^[A-Za-z]{1,4}-`)
+func shortAlphaPrefixLen(c string) int {
+	limit := min(len(c), 5)
+	for i := 0; i < limit; i++ {
+		ch := c[i]
+		if ch == '-' {
+			if i >= 1 && i <= 4 {
+				return i + 1
+			}
+			return 0
+		}
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+			return 0
+		}
+	}
+	return 0
+}
 
-// paddedBase64 is base64 or base64url (- and _) with its = padding.
-var paddedBase64 = regexp.MustCompile(`^[A-Za-z0-9+/_-]+={1,2}$`)
+func isHexRun(s string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
 
-// envName before a single = is an assignment whose value is already masked
-// or empty (ANTHROPIC_AUTH_TOKEN=***, my_setting=), not padding: one case,
-// letters, digits and _ only (BG403-01).
-var envName = regexp.MustCompile(`^(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9_]*)=$`)
+func isPaddedBase64(s string) bool {
+	n := len(s)
+	if n < 2 || s[n-1] != '=' {
+		return false
+	}
+	pad := 1
+	if s[n-2] == '=' {
+		pad = 2
+	}
+	body := n - pad
+	if body <= 0 {
+		return false
+	}
+	for i := 0; i < body; i++ {
+		ch := s[i]
+		if !(isAlnum(ch) || ch == '+' || ch == '/' || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isEnvAssign(s string) bool {
+	n := len(s)
+	if n < 2 || s[n-1] != '=' {
+		return false
+	}
+	c0 := s[0]
+	if c0 >= 'A' && c0 <= 'Z' {
+		for i := 1; i < n-1; i++ {
+			ch := s[i]
+			if !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
+				return false
+			}
+		}
+		return true
+	}
+	if c0 >= 'a' && c0 <= 'z' {
+		for i := 1; i < n-1; i++ {
+			ch := s[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
 
 // random decides whether c is a key rather than a word, an id or a path.
 // UUIDs need no exception: written in one case with dashes, they never mix
 // upper and lower case and are not a dash-free base32 run.
 func random(c string) bool {
-	if p := shortPrefix.FindString(c[:min(len(c), 5)]); p != "" {
+	if pLen := shortAlphaPrefixLen(c); pLen > 0 {
 		// A prefixed hex token (e.g. t-<40 hex>): no commit hash has one.
-		if rest := c[len(p):]; len(rest) >= 32 && strings.Trim(rest, "0123456789abcdefABCDEF") == "" {
+		if rest := c[pLen:]; len(rest) >= 32 && isHexRun(rest) {
 			return true
 		}
 	}
@@ -1543,7 +1626,7 @@ func random(c string) bool {
 			other++
 		}
 	}
-	if strings.Trim(c, "0123456789abcdefABCDEF") == "" {
+	if isHexRun(c) {
 		return len(c) > 40 // a commit hash is at most 40 hex digits
 	}
 	switch {
@@ -1551,7 +1634,7 @@ func random(c string) bool {
 		return true
 	case lower == 0 && other == 0 && upper > 0 && digit > 0:
 		return true // base32 / AWS-style keys: AKIA…
-	case len(c) > 0 && c[len(c)-1] == '=' && upper+lower > 0 && paddedBase64.MatchString(c) && !envName.MatchString(c):
+	case len(c) > 0 && c[len(c)-1] == '=' && upper+lower > 0 && isPaddedBase64(c) && !isEnvAssign(c):
 		return true // padded base64
 	}
 	return false

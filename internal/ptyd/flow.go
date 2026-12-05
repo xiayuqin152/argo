@@ -567,20 +567,27 @@ func (t *terminal) writeClient(c *client) {
 			dataLen = t.replay.readIntoLocked(frameBuf[frameHeaderSize:frameHeaderSize+dataLen], readOff)
 			t.replay.RUnlock()
 		}
-		if needPauseSync {
-			t.syncOutputPaused()
+		syncPauseIfNeeded := func() {
+			if needPauseSync {
+				needPauseSync = false
+				t.syncOutputPaused()
+			}
 		}
 		for i := range events {
 			if WriteJSON(c.conn, &events[i]) != nil {
+				syncPauseIfNeeded()
 				return
 			}
 		}
 		if len(prefix) > 0 && WriteFrame(c.conn, FrameData, prefix) != nil {
+			syncPauseIfNeeded()
 			return
 		}
 		if dataLen > 0 && writePrependFrame(c.conn, FrameData, frameBuf, dataLen) != nil {
+			syncPauseIfNeeded()
 			return
 		}
+		syncPauseIfNeeded()
 	}
 }
 

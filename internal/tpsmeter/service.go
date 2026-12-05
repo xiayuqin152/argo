@@ -64,9 +64,10 @@ type Service struct {
 	tick time.Duration
 
 	// ioMu serializes transcript reads and guards the tail state.
-	ioMu   sync.Mutex
-	files  map[string]*tailFile
-	synced time.Time // when the files were last caught up
+	ioMu      sync.Mutex
+	files     map[string]*tailFile
+	synced    time.Time // when the files were last caught up
+	lastPrune time.Time
 
 	mu      sync.Mutex
 	meter   *Meter
@@ -299,9 +300,18 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 	var targets []*tailFile
 	if discover {
 		for _, h := range homes {
-			for _, path := range usagestats.ListTranscripts(h.Engine, h.Path) {
-				info, err := os.Stat(path)
-				if err != nil || info.ModTime().Before(cutoff) {
+			for _, tfEntry := range usagestats.ListTranscriptFiles(h.Engine, h.Path) {
+				path := tfEntry.Path
+				info := tfEntry.Info
+				if info == nil {
+					var err error
+					info, err = os.Stat(path)
+					if err != nil {
+						delete(s.files, path)
+						continue
+					}
+				}
+				if info.ModTime().Before(cutoff) {
 					delete(s.files, path)
 					continue
 				}
@@ -323,10 +333,13 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 		s.read(tf, now, cutoff)
 	}
 	s.synced = now
-	s.mu.Lock()
-	s.meter.Prune(now)
-	s.stats.Files = len(s.files)
-	s.mu.Unlock()
+	if discover || len(targets) > 0 || s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= 15*time.Second || now.Before(s.lastPrune) {
+		s.lastPrune = now
+		s.mu.Lock()
+		s.meter.Prune(now)
+		s.stats.Files = len(s.files)
+		s.mu.Unlock()
+	}
 }
 
 func homeOf(homes []usagestats.Home, path string) (usagestats.Home, bool) {

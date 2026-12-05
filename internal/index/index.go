@@ -2,7 +2,10 @@ package index
 
 import (
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
 	"errors"
+	"hash"
 	"io/fs"
 	"maps"
 	"os"
@@ -681,13 +684,14 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var sc indexWorkerScratch
 			for j := range jobCh {
 				select {
 				case x.cfg.tokens <- struct{}{}:
 				case <-ctx.Done():
 					continue
 				}
-				r := x.examine(j)
+				r := x.examineWithScratch(j, &sc)
 				<-x.cfg.tokens
 				resCh <- r
 			}
@@ -725,8 +729,18 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 	return changed, ctx.Err()
 }
 
+type indexWorkerScratch struct {
+	readBuf []byte
+	h1      hash.Hash
+	h256    hash.Hash
+}
+
 // examine stats one file and re-extracts it when mtime or size changed.
 func (x *rootIndex) examine(j syncJob) syncResult {
+	return x.examineWithScratch(j, nil)
+}
+
+func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncResult {
 	abs := filepath.Join(x.root, filepath.FromSlash(j.path))
 	lang := LangOf(j.path)
 	info, err := os.Lstat(abs)
@@ -741,7 +755,11 @@ func (x *rootIndex) examine(j syncJob) syncResult {
 	if size > x.cfg.maxFileSize {
 		return syncResult{path: j.path, fd: fd, changed: true}
 	}
-	content, info2, ok, err := readSource(abs, x.cfg.maxFileSize)
+	var bufPtr *[]byte
+	if sc != nil {
+		bufPtr = &sc.readBuf
+	}
+	content, info2, ok, err := readSourceInto(abs, x.cfg.maxFileSize, bufPtr)
 	if err != nil && errors.Is(err, fs.ErrNotExist) {
 		return syncResult{path: j.path, changed: j.old != nil}
 	}
@@ -749,7 +767,21 @@ func (x *rootIndex) examine(j syncJob) syncResult {
 		fd.mtime, fd.size = info2.ModTime().UnixNano(), info2.Size()
 	}
 	if ok {
-		if matchesBlob(content, j.blob) {
+		var h1, h256 hash.Hash
+		if sc != nil {
+			if len(j.blob) == 40 {
+				if sc.h1 == nil {
+					sc.h1 = sha1.New()
+				}
+				h1 = sc.h1
+			} else if len(j.blob) == 64 {
+				if sc.h256 == nil {
+					sc.h256 = sha256.New()
+				}
+				h256 = sc.h256
+			}
+		}
+		if matchesBlobWith(content, j.blob, h1, h256) {
 			fd.blob = j.blob
 		}
 		if fd.blob != "" && j.base != nil {

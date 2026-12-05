@@ -2,7 +2,6 @@ package index
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // On-disk format (all integers are varints):
@@ -54,8 +54,16 @@ func (t *strTable) id(s string) uint64 {
 }
 
 func encodeIndexParts(root string, files []*fileData) ([]string, []byte) {
-	t := strTable{idx: map[string]uint64{"": 0}, list: []string{""}}
-	var body []byte
+	totalSyms := 0
+	for _, f := range files {
+		totalSyms += len(f.syms)
+	}
+	estStrs := max(16, len(files)*2+totalSyms/2)
+	list := make([]string, 1, estStrs)
+	idx := make(map[string]uint64, estStrs)
+	idx[""] = 0
+	t := strTable{idx: idx, list: list}
+	body := make([]byte, 0, 16+len(files)*24+totalSyms*12)
 	body = binary.AppendUvarint(body, uint64(len(files)))
 	for _, f := range files {
 		body = binary.AppendUvarint(body, t.id(f.path))
@@ -213,7 +221,7 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 	// root's entire string table in memory.
 	const strSlabBytes = 256 << 10
 	strs := make([]string, nStr)
-	var slab bytes.Buffer
+	var slab strings.Builder
 	type pendingSpan struct {
 		idx int
 		off int
@@ -228,7 +236,7 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 		for _, sp := range slabSpans {
 			strs[sp.idx] = s[sp.off : sp.off+sp.len]
 		}
-		slab.Reset()
+		slab = strings.Builder{}
 		slabSpans = slabSpans[:0]
 	}
 	for i := uint64(0); i < nStr; i++ {
@@ -243,6 +251,9 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 		}
 		if slab.Len()+len(b) > strSlabBytes && slab.Len() > 0 {
 			flushSlab()
+		}
+		if slab.Cap() == 0 {
+			slab.Grow(strSlabBytes)
 		}
 		off := slab.Len()
 		slab.Write(b)

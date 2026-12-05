@@ -548,7 +548,13 @@ func isCheckout(dir string) bool {
 	return err == nil
 }
 
-func skipName(name string) bool { return name == ".git" || name == "node_modules" }
+func skipName(name string) bool {
+	switch name {
+	case ".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".next", ".nuxt", ".turbo":
+		return true
+	}
+	return false
+}
 
 // addTree watches dir and its subdirectories for r, skipping .git,
 // node_modules, ignored directories and nested git checkouts (roots of

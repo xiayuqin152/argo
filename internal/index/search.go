@@ -407,6 +407,8 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 	}
 	workers := min(runtime.GOMAXPROCS(0), 16, max(1, len(chunks)))
 	var next atomic.Int64
+	var globalMin atomic.Int64
+	globalMin.Store(math.MinInt)
 	results := make([]*topK, workers)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -427,6 +429,7 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 				}
 				c := chunks[ci]
 				for _, f := range snaps[c.snap].snap.files[c.from:c.to] {
+					floor := max(t.minScore(), int(globalMin.Load()))
 					for k := range f.syms {
 						e := &f.syms[k]
 						if e.mask&qmask != qmask || len(e.name) < len(ql) {
@@ -435,7 +438,7 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 						if qual != "" && e.container == "" {
 							continue
 						}
-						s, ok := fuzzyScoreMin(e.name, query, ql, t.minScore(), lastPos)
+						s, ok := fuzzyScoreMin(e.name, query, ql, floor, lastPos)
 						if !ok {
 							continue
 						}
@@ -450,6 +453,15 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 							}
 						}
 						t.offer(hit{score: s, snap: c.snap, file: f, sym: e})
+						if nextFloor := int64(t.minScore()); nextFloor > globalMin.Load() {
+							for {
+								cur := globalMin.Load()
+								if nextFloor <= cur || globalMin.CompareAndSwap(cur, nextFloor) {
+									break
+								}
+							}
+							floor = int(nextFloor)
+						}
 					}
 				}
 			}
