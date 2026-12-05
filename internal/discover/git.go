@@ -45,11 +45,15 @@ func GitInfo(paths []string) map[string]GitHead {
 
 // ReadHead reads HEAD of the checkout at dir.
 func ReadHead(dir string) (GitHead, error) {
-	gitDir, err := gitDir(dir)
+	gd, err := gitDir(dir)
 	if err != nil {
 		return GitHead{}, err
 	}
-	b, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	return readHeadFromGitDir(gd, dir)
+}
+
+func readHeadFromGitDir(gd, dir string) (GitHead, error) {
+	b, err := os.ReadFile(filepath.Join(gd, "HEAD"))
 	if err != nil {
 		return GitHead{}, err
 	}

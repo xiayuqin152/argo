@@ -10,6 +10,7 @@
   // destinations and quoted paths retain spaces.
   const TOKEN = /(?:~|\.{1,2})?\/?(?:[\p{L}\p{M}\p{N}_@+\-.]+\/)*[\p{L}\p{M}\p{N}_@+\-.]+(?::\d+(?::\d+)?)?/gu;
   const URI = /\b[a-z][\w+.-]*:(?!\d)[^\s"'`<>]+|\/\/[^\s"'`<>]+/gi;
+  const CONSTRUCT = /!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)|["'`]([^"'`\r\n]+)["'`]/g;
 
   // pathOf splits "path[:line[:col]]" and applies the file-like rules; null
   // when the value is a URI, a bare dot/tilde, or a word without an extension.
@@ -23,11 +24,21 @@
   }
 
   function findPathTokens(text) {
-    const blocked = [...text.matchAll(URI)].map((m) => [m.index, m.index + m[0].length]);
+    const uris = [];
+    for (const m of text.matchAll(URI)) uris.push(m.index, m.index + m[0].length);
+    const constructs = [];
     const out = [];
-    const overlaps = (start, end) => blocked.some(([a, b]) => start < b && end > a);
-    const add = (raw, start, end, markdown = false, rawEnd = end) => {
-      if (overlaps(start, end)) return;
+    let ui = 0, ci = 0;
+    const overlapsURI = (start, end) => {
+      while (ui < uris.length && uris[ui + 1] <= start) ui += 2;
+      return ui < uris.length && uris[ui] < end;
+    };
+    const overlapsConstruct = (start, end) => {
+      while (ci < constructs.length && constructs[ci + 1] <= start) ci += 2;
+      return ci < constructs.length && constructs[ci] < end;
+    };
+    const add = (raw, start, end, markdown = false, rawEnd = end, checkConstructs = false) => {
+      if (overlapsURI(start, end) || (checkConstructs && overlapsConstruct(start, end))) return;
       let value = raw;
       if (markdown) { try { value = decodeURIComponent(raw); } catch { return; } }
       const p = pathOf(value);
@@ -35,18 +46,20 @@
     };
     // Mask the whole construct after visiting its target. Labels and URL
     // fragments must never become additional file operations.
-    for (const m of text.matchAll(/!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)|["'`]([^"'`\r\n]+)["'`]/g)) {
+    for (const m of text.matchAll(CONSTRUCT)) {
       const raw = m[1] || m[2] || m[3];
       const start = m.index + m[0].indexOf(raw, m[3] ? 1 : m[0].indexOf('](') + 2);
-      add(raw, start, start + raw.length, !m[3]);
-      blocked.push([m.index, m.index + m[0].length]);
+      add(raw, start, start + raw.length, !m[3], start + raw.length, false);
+      constructs.push(m.index, m.index + m[0].length);
     }
+    ui = 0;
     for (const m of text.matchAll(TOKEN)) {
       if (m.index > 0 && /[\p{L}\p{N}_@~/%]/u.test(text[m.index - 1])) continue;
       const raw = m[0].replace(/[.,;:)]+$/, '');
+      if (!raw) continue;
       // Keep the match boundary for bounded collectors; display/path fields
       // still use the token after trailing punctuation has been trimmed.
-      add(raw, m.index, m.index + raw.length, false, m.index + m[0].length);
+      add(raw, m.index, m.index + raw.length, false, m.index + m[0].length, true);
     }
     return out.sort((a, b) => a.start - b.start);
   }

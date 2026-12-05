@@ -10,8 +10,11 @@ const TIME = /(?<![A-Za-z0-9-])(?:(\d{4})-)?(\d{2})-(\d{2})([T ])(\d{2}):(\d{2})
 // findZonedTimes returns [{text, start, end, ms, offset}] (offset in minutes
 // east of UTC) for every valid zoned time in text.
 export function findZonedTimes(text, now = Date.now()) {
+  const str = text ? String(text) : '';
+  if (str.length < 12 || !str.includes(':') || !str.includes('-')) return [];
   const out = [];
-  for (const m of String(text || '').matchAll(TIME)) {
+  let cachedThisYear = null;
+  for (const m of str.matchAll(TIME)) {
     const [, year, mo, d, sep, h, mi, sec, zone = 'Z'] = m, s = sec || '0';
     if (!year && sep !== 'T') continue;
     let offset = 0;
@@ -24,8 +27,14 @@ export function findZonedTimes(text, now = Date.now()) {
     }
     if (+mo < 1 || +mo > 12 || +h > 23 || +mi > 59 || +s > 60) continue;
     const at = (y) => Date.UTC(y, +mo - 1, +d, +h, +mi, Math.min(+s, 59));
-    const thisYear = new Date(now).getUTCFullYear();
-    const y = year ? +year : [thisYear - 1, thisYear, thisYear + 1].reduce((a, b) => (Math.abs(at(b) - now) < Math.abs(at(a) - now) ? b : a));
+    let y;
+    if (year) {
+      y = +year;
+    } else {
+      if (cachedThisYear === null) cachedThisYear = new Date(now).getUTCFullYear();
+      const thisYear = cachedThisYear;
+      y = [thisYear - 1, thisYear, thisYear + 1].reduce((a, b) => (Math.abs(at(b) - now) < Math.abs(at(a) - now) ? b : a));
+    }
     const wall = at(y);
     if (new Date(wall).getUTCDate() !== +d) continue; // 02-30 and the like
     out.push({ text: m[0], start: m.index, end: m.index + m[0].length, ms: wall - offset * 60000, offset });
@@ -34,18 +43,67 @@ export function findZonedTimes(text, now = Date.now()) {
 }
 
 const WEEK = '日一二三四五六';
+const FORMATTER_CACHE = new Map(); // zone -> Intl.DateTimeFormat | null
+const MINUTE_OFFSET_CACHE = new Map(); // zone -> Map(minuteBucket -> offsetMinutes)
+const POST_SUBMINUTE_ERA_MS = 7e10; // 1972-03-21T09:46:40Z: 0 sub-minute IANA transitions after this
+
+function formatterForZone(zone) {
+  if (!zone || typeof zone !== 'string') return null;
+  if (FORMATTER_CACHE.has(zone)) return FORMATTER_CACHE.get(zone);
+  let fmt = null;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    });
+  } catch { fmt = null; }
+  if (FORMATTER_CACHE.size >= 64) FORMATTER_CACHE.delete(FORMATTER_CACHE.keys().next().value);
+  FORMATTER_CACHE.set(zone, fmt);
+  return fmt;
+}
 
 // zoneOffset is zone's offset from UTC at ms, in minutes; null for a zone
 // the runtime does not know.
 export function zoneOffset(zone, ms) {
+  const t = Number(ms);
+  if (!Number.isFinite(t)) return null;
+  const fmt = formatterForZone(zone);
+  if (!fmt) return null;
+  const canBucket = t >= POST_SUBMINUTE_ERA_MS;
+  const bucket = canBucket ? Math.floor(t / 60000) : 0;
+  let zoneMap = null;
+  if (canBucket) {
+    zoneMap = MINUTE_OFFSET_CACHE.get(zone);
+    if (zoneMap) {
+      const hit = zoneMap.get(bucket);
+      if (hit !== undefined) return hit;
+    }
+  }
   let parts;
   try {
-    parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
-      timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
-    }).formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+    parts = fmt.formatToParts(t);
   } catch { return null; }
-  const wall = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute);
-  return Math.round((wall - Math.floor(ms / 60000) * 60000) / 60000);
+  let yr = 0, mo = 0, da = 0, hr = 0, mi = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.type === 'year') yr = +p.value;
+    else if (p.type === 'month') mo = +p.value;
+    else if (p.type === 'day') da = +p.value;
+    else if (p.type === 'hour') hr = +p.value;
+    else if (p.type === 'minute') mi = +p.value;
+  }
+  const wall = Date.UTC(yr, mo - 1, da, hr, mi);
+  const off = Math.round((wall - Math.floor(t / 60000) * 60000) / 60000);
+  if (canBucket) {
+    if (!zoneMap) {
+      if (MINUTE_OFFSET_CACHE.size >= 32) MINUTE_OFFSET_CACHE.delete(MINUTE_OFFSET_CACHE.keys().next().value);
+      zoneMap = new Map();
+      MINUTE_OFFSET_CACHE.set(zone, zoneMap);
+    } else if (zoneMap.size >= 512) {
+      zoneMap.delete(zoneMap.keys().next().value);
+    }
+    zoneMap.set(bucket, off);
+  }
+  return off;
 }
 
 function relative(ms, now) {

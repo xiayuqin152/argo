@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findZonedTimes, zonedHint } from '../../js/zoned-time.js';
+import { findZonedTimes, zoneOffset, zonedHint } from '../../js/zoned-time.js';
 
 const now = Date.parse('2026-11-03T14:45:00Z');
 const found = (text) => findZonedTimes(text, now).map((t) => [t.text, new Date(t.ms).toISOString(), t.offset]);
@@ -31,4 +31,10 @@ test('FT91-01 hint: user zone, weekday, relative time; nothing in the same offse
   for (const [text, zone] of [['2026-11-03T17:45:00+08:00', 'Asia/Shanghai'], ['2026-11-03T17:45:00+0800', 'Asia/Shanghai'], ['2026-11-03T17:45:00Z', 'UTC'],
     ['2026-01-03T17:45:00Z', 'Europe/London'], ['2026-11-03T17:45:00Z', 'No/Such_Zone'], ['2026-11-03T17:45:00Z', '']]) assert.equal(hint(text, zone), '', `${text} ${zone}`);
   assert.match(hint('2026-07-03T17:45:00Z', 'Europe/London'), /^= 07-03 18:45 /); // London summer is +01:00
+  assert.equal(zoneOffset('', now), null);
+  assert.equal(zoneOffset('No/Such_Zone', now), null);
+  assert.equal(zoneOffset('UTC', NaN), null);
+  assert.equal(zoneOffset('Antarctica/Casey', Date.parse('2022-10-01T16:00:00Z')), 480);
+  assert.equal(zoneOffset('Antarctica/Casey', Date.parse('2022-10-01T16:00:59Z')), 480);
+  assert.equal(zoneOffset('Antarctica/Casey', Date.parse('2022-10-01T16:01:00Z')), 660);
 });

@@ -272,7 +272,11 @@ func Read(id, name string, value any) error {
 var manifestReads atomic.Int64
 
 func Manifest(id string) (model.Manifest, error) {
-	return readManifest(id, false)
+	dir, err := Dir(id)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	return cachedManifestFrom(&listed, filepath.Join(dir, "manifest.json"), id, nil, false)
 }
 
 // ManifestReadOnly shares the identity decoder without migration, ordinary
@@ -394,11 +398,12 @@ func UpdateEndNote(run, launch string, fn func(*model.EndNote)) error {
 // CurrentSession is the native session a run is on now: the session of its
 // binding.json, which follows a Claude /clear or /resume and a Codex /new,
 // else the session the run was launched with.
+type bindingRecord struct {
+	SessionID string `json:"session_id"`
+}
+
 func CurrentSession(m model.Manifest) string {
-	var b struct {
-		SessionID string `json:"session_id"`
-	}
-	if Read(m.ID, "binding.json", &b) == nil && b.SessionID != "" {
+	if b, err := readCachedFile(&bindingCache, &bindingReads, m.ID, "binding.json", func(v bindingRecord) bindingRecord { return v }); err == nil && b.SessionID != "" {
 		return b.SessionID
 	}
 	return m.RootSessionID
@@ -438,6 +443,8 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 			listed.forget(nil)
 			runtimeCache.clear()
 			endNoteCache.clear()
+			kitCache.clear()
+			bindingCache.clear()
 			noteUnreadable(nil)
 		}
 		return nil, nil, nil
@@ -482,6 +489,8 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 		}
 		runtimeCache.forget(keep)
 		endNoteCache.forget(keep)
+		kitCache.forget(keep)
+		bindingCache.forget(keep)
 	}
 	sort.Slice(runs, func(i, j int) bool { return runs[i].Created.After(runs[j].Created) })
 	if !readOnly {
@@ -508,8 +517,12 @@ var readOnlyListed = manifestCache{runs: map[string]listedRun{}}
 var (
 	runtimeCache = fileCache[model.Runtime]{entries: map[string]cachedFile[model.Runtime]{}}
 	endNoteCache = fileCache[model.EndNote]{entries: map[string]cachedFile[model.EndNote]{}}
+	kitCache     = fileCache[model.Kit]{entries: map[string]cachedFile[model.Kit]{}}
+	bindingCache = fileCache[bindingRecord]{entries: map[string]cachedFile[bindingRecord]{}}
 	runtimeReads atomic.Int64
 	endNoteReads atomic.Int64
+	kitReads     atomic.Int64
+	bindingReads atomic.Int64
 )
 
 var _ = statefile.OnTextRewritten(func() {
@@ -517,6 +530,8 @@ var _ = statefile.OnTextRewritten(func() {
 	readOnlyListed.clear()
 	runtimeCache.clear()
 	endNoteCache.clear()
+	kitCache.clear()
+	bindingCache.clear()
 })
 
 type fileCache[T any] struct {
@@ -554,9 +569,14 @@ func readCachedFile[T any](cache *fileCache[T], reads *atomic.Int64, run, name s
 	path := filepath.Join(dir, name)
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		cache.Lock()
-		delete(cache.entries, path)
-		cache.Unlock()
+		cache.RLock()
+		_, had := cache.entries[path]
+		cache.RUnlock()
+		if had {
+			cache.Lock()
+			delete(cache.entries, path)
+			cache.Unlock()
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			return zero, err
 		}
@@ -627,7 +647,7 @@ func copyEndNote(n model.EndNote) model.EndNote {
 }
 
 type manifestCache struct {
-	sync.Mutex
+	sync.RWMutex
 	runs map[string]listedRun // by manifest path
 }
 
@@ -671,14 +691,19 @@ func cachedManifestFrom(cache *manifestCache, path, id string, seen map[string]b
 	}
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		cache.Lock()
-		delete(cache.runs, path)
-		cache.Unlock()
+		cache.RLock()
+		_, had := cache.runs[path]
+		cache.RUnlock()
+		if had {
+			cache.Lock()
+			delete(cache.runs, path)
+			cache.Unlock()
+		}
 		return readManifest(id, readOnly) // missing or not a file: readManifest says which
 	}
-	cache.Lock()
+	cache.RLock()
 	c, ok := cache.runs[path]
-	cache.Unlock()
+	cache.RUnlock()
 	if ok && sameManifestFile(c.file, info) {
 		return copyManifest(c.m), nil
 	}
@@ -789,10 +814,20 @@ func WriteKit(run string, k model.Kit) error {
 	return WithRunLock(run, func() error { return Write(run, "kit.json", k) })
 }
 
+func copyKit(k model.Kit) model.Kit {
+	k.Tools = slices.Clone(k.Tools)
+	k.Connected = maps.Clone(k.Connected)
+	if k.Lead != nil {
+		lead := *k.Lead
+		k.Lead = &lead
+	}
+	return k
+}
+
 // ReadKit is the current launch's kit record; ok is false when the launch
 // wrote none (a loomd before FT68-02 started it).
 func ReadKit(m model.Manifest) (k model.Kit, ok bool, err error) {
-	err = Read(m.ID, "kit.json", &k)
+	k, err = readCachedFile(&kitCache, &kitReads, m.ID, "kit.json", copyKit)
 	if errors.Is(err, os.ErrNotExist) || err == nil && k.LaunchID != m.LaunchID {
 		return model.Kit{}, false, nil
 	}

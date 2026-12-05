@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -159,8 +160,11 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 		return Snapshot{}, fmt.Errorf("statefile: invalid snapshot reason %q", reason)
 	}
 	now := time.Now().UTC()
-	snap := Snapshot{Version: 1, Created: now, Reason: reason, Build: build, Files: []SnapFile{}}
-	var data [][]byte
+	var entries []struct {
+		kind *Kind
+		path string
+		rel  string
+	}
 	for _, k := range Kinds() {
 		if k.Cache {
 			continue
@@ -169,23 +173,20 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 		if err != nil {
 			return Snapshot{}, err
 		}
+		rootDir := d.root(k.Root)
 		for _, p := range list {
-			b, err := os.ReadFile(p)
-			if errors.Is(err, os.ErrNotExist) {
-				continue // removed between the listing and the read
-			}
+			rel, err := filepath.Rel(rootDir, p)
 			if err != nil {
 				return Snapshot{}, err
 			}
-			rel, err := filepath.Rel(d.root(k.Root), p)
-			if err != nil {
-				return Snapshot{}, err
-			}
-			sum := sha256.Sum256(b)
-			snap.Files = append(snap.Files, SnapFile{Class: k.Class, Kind: k.Name, Root: k.Root, Rel: filepath.ToSlash(rel), Size: int64(len(b)), SHA256: hex.EncodeToString(sum[:])})
-			data = append(data, b)
+			entries = append(entries, struct {
+				kind *Kind
+				path string
+				rel  string
+			}{kind: k, path: p, rel: filepath.ToSlash(rel)})
 		}
 	}
+
 	if skipUnchanged {
 		preloadedFull := hasPreloaded
 		if !hasPreloaded {
@@ -195,6 +196,8 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 			}
 		}
 		if hasPreloaded {
+			var priorFull Snapshot
+			hasPrior := false
 			for _, s := range preloaded {
 				if s.Reason != reason {
 					continue
@@ -207,16 +210,47 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 						continue
 					}
 				}
-				if sameFiles(full.Files, snap.Files) {
-					return full, nil
-				}
+				priorFull = full
+				hasPrior = true
 				break
+			}
+			if hasPrior {
+				// Stream-hash with a single 32 KiB scratch buffer instead of holding
+				// every state file's full bytes in RAM on unchanged hourly ticks.
+				var buf [32 << 10]byte
+				hasher := sha256.New()
+				probed := make([]SnapFile, 0, len(entries))
+				for _, e := range entries {
+					f, err := os.Open(e.path)
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if err != nil {
+						return Snapshot{}, err
+					}
+					hasher.Reset()
+					n, copyErr := io.CopyBuffer(hasher, f, buf[:])
+					_ = f.Close()
+					if copyErr != nil {
+						return Snapshot{}, copyErr
+					}
+					var sum [sha256.Size]byte
+					probed = append(probed, SnapFile{
+						Class:  e.kind.Class,
+						Kind:   e.kind.Name,
+						Root:   e.kind.Root,
+						Rel:    e.rel,
+						Size:   n,
+						SHA256: hex.EncodeToString(hasher.Sum(sum[:0])),
+					})
+				}
+				if sameFiles(priorFull.Files, probed) {
+					return priorFull, nil
+				}
 			}
 		}
 	}
-	for i := range snap.Files {
-		snap.Files[i].Version, _ = versionOf(bytes.TrimSpace(data[i]))
-	}
+
 	root := d.BackupRoot()
 	if err := paths.PrivateDir(root); err != nil {
 		return Snapshot{}, err
@@ -226,9 +260,17 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 		return Snapshot{}, err
 	}
 	defer os.RemoveAll(tmp)
+	snap := Snapshot{Version: 1, Created: now, Reason: reason, Build: build, Files: make([]SnapFile, 0, len(entries))}
 	madeDirs := make(map[string]bool)
-	for i, f := range snap.Files {
-		dst := filepath.Join(tmp, string(f.Root), filepath.FromSlash(f.Rel))
+	for _, e := range entries {
+		b, err := os.ReadFile(e.path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // removed between the listing and the staging copy
+		}
+		if err != nil {
+			return Snapshot{}, err
+		}
+		dst := filepath.Join(tmp, string(e.kind.Root), filepath.FromSlash(e.rel))
 		dir := filepath.Dir(dst)
 		if !madeDirs[dir] {
 			if err := os.MkdirAll(dir, 0700); err != nil {
@@ -236,9 +278,20 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 			}
 			madeDirs[dir] = true
 		}
-		if err := os.WriteFile(dst, data[i], 0600); err != nil {
+		if err := os.WriteFile(dst, b, 0600); err != nil {
 			return Snapshot{}, err
 		}
+		sum := sha256.Sum256(b)
+		ver, _ := versionOf(bytes.TrimSpace(b))
+		snap.Files = append(snap.Files, SnapFile{
+			Class:   e.kind.Class,
+			Kind:    e.kind.Name,
+			Root:    e.kind.Root,
+			Rel:     e.rel,
+			Size:    int64(len(b)),
+			SHA256:  hex.EncodeToString(sum[:]),
+			Version: ver,
+		})
 	}
 	snap.ID = now.Format("20060102T150405.000000000Z") + "-" + reason
 	b, err := json.MarshalIndent(snap, "", "  ")

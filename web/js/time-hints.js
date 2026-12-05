@@ -4,7 +4,7 @@
 import { h } from './util.js';
 import { api } from './api.js';
 import { pageZone } from './tz.js';
-import { findZonedTimes, zonedHint } from './zoned-time.js';
+import { findZonedTimes, zoneOffset, zonedHint } from './zoned-time.js';
 
 const ZONE_TTL = 60000;
 let zone = pageZone(), zoneAt = 0, zoneAsk = null;
@@ -22,7 +22,11 @@ export function userZone() {
 // hintedTimes is findZonedTimes without the times already in the user's zone.
 export function hintedTimes(text) {
   const z = userZone();
-  return findZonedTimes(text).filter((t) => zonedHint(t, z));
+  if (!z) return [];
+  return findZonedTimes(text).filter((t) => {
+    const off = zoneOffset(z, t.ms);
+    return off !== null && off !== t.offset;
+  });
 }
 
 export const timeHint = (t) => zonedHint(t, userZone());

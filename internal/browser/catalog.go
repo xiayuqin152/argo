@@ -336,10 +336,13 @@ func (h *Hub) removeTabLocked(id string) bool {
 					pending.ch <- hostReply{ID: callID, Code: "client_unavailable", Error: "浏览器当前不可用：标签已关闭"}
 				}
 			}
+			delete(h.host.seq, id)
+			delete(h.host.idle, id)
 		}
 		ws := h.state.Tabs[i].WS
 		group := h.state.Tabs[i].Group
 		delete(h.pageSeen, id)
+		delete(h.used, id)
 		h.state.Tabs = append(h.state.Tabs[:i], h.state.Tabs[i+1:]...)
 		h.reindexLocked()
 		if h.state.Active[ws] == id {

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import Quartz
 import UniformTypeIdentifiers
 import WebKit
@@ -12,6 +13,7 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
     private weak var page: WKWebView?
     private var previewURL: URL?
     private var temporary: [URL] = []
+    private var quickLookGeneration: UInt64 = 0
     private var promises: [ArtifactPromise] = []
     private var mouseEvent: NSEvent?
     private var monitor: Any?
@@ -34,6 +36,13 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
         do {
             let source = try ArtifactSource(body: body, port: port, token: token)
             if op == "drag" { try drag(source); return }
+            let quickLookGen: UInt64
+            if op == "quickLook" {
+                quickLookGeneration &+= 1
+                quickLookGen = quickLookGeneration
+            } else {
+                quickLookGen = 0
+            }
             let key = UUID()
             tasks[key] = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -46,8 +55,13 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
                         let (data, kind) = try await source.content()
                         try Task.checkCancellation()
                         guard !self.closed else { return }
+                        let prepared = try await Task.detached(priority: .userInitiated) {
+                            try ArtifactPreviewWindow.prepare(data, kind: kind)
+                        }.value
+                        try Task.checkCancellation()
+                        guard !self.closed else { return }
                         let preview = ArtifactPreviewWindow(name: source.name)
-                        try preview.load(data, kind: kind)
+                        preview.apply(prepared)
                         let previewID = UUID()
                         preview.onClose = { [weak self] in self?.previews[previewID] = nil }
                         self.previews[previewID] = preview
@@ -58,25 +72,65 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
                         try Task.checkCancellation()
                         guard !self.closed else { return }
                         if op == "copy" {
-                            guard let image = NSImage(data: data) else { throw ArtifactError("无法复制这个图片") }
+                            let png = try await Task.detached(priority: .userInitiated) {
+                                try Self.encodeClipboardPNG(data)
+                            }.value
+                            try Task.checkCancellation()
+                            guard !self.closed else { return }
+                            let item = NSPasteboardItem()
+                            guard item.setData(png, forType: .png) else { throw ArtifactError("写入剪贴板失败") }
                             NSPasteboard.general.clearContents()
-                            guard NSPasteboard.general.writeObjects([image]) else { throw ArtifactError("写入剪贴板失败") }
+                            guard NSPasteboard.general.writeObjects([item]) else { throw ArtifactError("写入剪贴板失败") }
                         } else if op == "quickLook" {
-                            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("loom-artifact-" + UUID().uuidString, isDirectory: true)
-                            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                            self.temporary.append(directory)
-                            let file = directory.appendingPathComponent(source.name)
-                            try data.write(to: file, options: .atomic)
+                            if self.quickLookGeneration != quickLookGen {
+                                self.reply(id, error: nil)
+                                return
+                            }
+                            let name = source.name
+                            let (directory, file) = try await Task.detached(priority: .userInitiated) { () throws -> (URL, URL) in
+                                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-artifact-" + UUID().uuidString, isDirectory: true)
+                                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                                do {
+                                    let f = dir.appendingPathComponent(name)
+                                    try data.write(to: f, options: .atomic)
+                                    return (dir, f)
+                                } catch {
+                                    try? FileManager.default.removeItem(at: dir)
+                                    throw error
+                                }
+                            }.value
+                            if Task.isCancelled || self.closed || self.quickLookGeneration != quickLookGen {
+                                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: directory) }
+                                try Task.checkCancellation()
+                                if !self.closed { self.reply(id, error: nil) }
+                                return
+                            }
+                            guard let panel = QLPreviewPanel.shared() else {
+                                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: directory) }
+                                throw ArtifactError("Quick Look 不可用")
+                            }
+                            let superseded = self.temporary
+                            self.temporary = [directory]
                             self.previewURL = file
-                            guard let panel = QLPreviewPanel.shared() else { throw ArtifactError("Quick Look 不可用") }
                             panel.dataSource = self
                             panel.delegate = self
                             panel.reloadData()
                             panel.makeKeyAndOrderFront(nil)
+                            if !superseded.isEmpty {
+                                Task.detached(priority: .utility) {
+                                    for old in superseded { try? FileManager.default.removeItem(at: old) }
+                                }
+                            }
                         } else { throw ArtifactError("未知的产物操作") }
                     }
                     self.reply(id, error: nil)
-                } catch { self.reply(id, error: error.localizedDescription) }
+                } catch {
+                    if op == "quickLook", !Task.isCancelled, !self.closed, self.quickLookGeneration != quickLookGen {
+                        self.reply(id, error: nil)
+                    } else {
+                        self.reply(id, error: error.localizedDescription)
+                    }
+                }
             }
         } catch { reply(id, error: error.localizedDescription) }
     }
@@ -123,9 +177,50 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
         if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.dataSource === self {
             panel.orderOut(nil); panel.dataSource = nil; panel.delegate = nil
         }
-        for directory in temporary { try? FileManager.default.removeItem(at: directory) }
+        let dirs = temporary
         temporary.removeAll()
         previewURL = nil
+        if !dirs.isEmpty {
+            Task.detached(priority: .utility) {
+                for directory in dirs { try? FileManager.default.removeItem(at: directory) }
+            }
+        }
+    }
+
+    nonisolated private static func encodeClipboardPNG(_ data: Data) throws -> Data {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(src) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              w > 0, h > 0, Int64(w) * Int64(h) <= 40_000_000 else {
+            throw ArtifactError("无法复制这个图片")
+        }
+        if let uti = CGImageSourceGetType(src) as String?,
+           uti == UTType.png.identifier,
+           data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+           CGImageSourceCreateImageAtIndex(src, 0, nil) != nil {
+            return data
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(w, h),
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw ArtifactError("无法复制这个图片")
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+            throw ArtifactError("无法复制这个图片")
+        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw ArtifactError("无法复制这个图片")
+        }
+        return out as Data
     }
 }
 
@@ -136,9 +231,16 @@ private struct ArtifactError: LocalizedError {
 }
 
 struct ArtifactSource: @unchecked Sendable {
+    private static let inlinePrefixes: [(prefix: String, mime: String)] = [
+        ("data:image/png;base64,", "image/png"),
+        ("data:image/jpeg;base64,", "image/jpeg"),
+        ("data:image/gif;base64,", "image/gif"),
+        ("data:image/webp;base64,", "image/webp"),
+    ]
     let name: String
     let request: URLRequest?
-    let inline: Data?
+    let inlineURI: String?
+    let inlinePrefixLen: Int
     let inlineType: String?
 
     init(body: [String: Any], port: Int, token: String) throws {
@@ -147,11 +249,13 @@ struct ArtifactSource: @unchecked Sendable {
         let cleaned = String(String.UnicodeScalarView(safe)).prefix(180)
         name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "Argo-artifact" : String(cleaned)
         if let uri = body["image"] as? String {
-            guard uri.utf8.count <= 28 * 1024 * 1024, let comma = uri.firstIndex(of: ","),
-                  ["data:image/png;base64", "data:image/jpeg;base64", "data:image/gif;base64", "data:image/webp;base64"].contains(String(uri[..<comma])),
-                  let data = Data(base64Encoded: String(uri[uri.index(after: comma)...])), data.count <= 20 * 1024 * 1024 else { throw ArtifactError("无效的图片") }
-            inline = data; request = nil
-            inlineType = String(uri[..<comma]).replacingOccurrences(of: "data:", with: "").replacingOccurrences(of: ";base64", with: "")
+            guard uri.utf8.count <= 28 * 1024 * 1024,
+                  let matched = Self.inlinePrefixes.first(where: { uri.hasPrefix($0.prefix) }),
+                  uri.utf8.count > matched.prefix.utf8.count else { throw ArtifactError("无效的图片") }
+            request = nil
+            inlineURI = uri
+            inlinePrefixLen = matched.prefix.utf8.count
+            inlineType = matched.mime
         } else {
             guard let path = body["url"] as? String, let relative = URLComponents(string: path),
                   relative.scheme == nil, relative.host == nil, relative.fragment == nil,
@@ -160,7 +264,9 @@ struct ArtifactSource: @unchecked Sendable {
             var r = URLRequest(url: url)
             r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             r.timeoutInterval = 30
-            request = r; inline = nil
+            request = r
+            inlineURI = nil
+            inlinePrefixLen = 0
             inlineType = nil
         }
     }
@@ -171,7 +277,24 @@ struct ArtifactSource: @unchecked Sendable {
     }
 
     func content() async throws -> (Data, String) {
-        if let inline { return (inline, inlineType ?? "application/octet-stream") }
+        if let rawURI = inlineURI {
+            let prefixLen = inlinePrefixLen
+            let mime = inlineType ?? "application/octet-stream"
+            let decoded = try await Task.detached(priority: .userInitiated) { () throws -> Data in
+                var raw = rawURI
+                let data: Data? = raw.withUTF8 { buf in
+                    guard buf.count > prefixLen, let base = buf.baseAddress else { return nil }
+                    let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: prefixLen)),
+                                       count: buf.count - prefixLen, deallocator: .none)
+                    return Data(base64Encoded: payload)
+                }
+                guard let data, !data.isEmpty, data.count <= 20 * 1024 * 1024 else {
+                    throw ArtifactError("无效的图片")
+                }
+                return data
+            }.value
+            return (decoded, mime)
+        }
         guard let request else { throw ArtifactError("缺少产物") }
         let config = URLSessionConfiguration.ephemeral
         // Straight to the local port, never through a system proxy.
@@ -241,23 +364,50 @@ private final class ArtifactPreviewWindow: NSWindowController, NSWindowDelegate,
     }
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-    func load(_ data: Data, kind: String) throws {
+    enum PreparedPayload: Sendable {
+        case html(String)
+        case pdf(Data, String)
+    }
+
+    nonisolated static func prepare(_ data: Data, kind: String) throws -> PreparedPayload {
         let policy = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
         switch kind {
         case "image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml":
             // SVG is always image content, never a navigated SVG document.
-            view.loadHTMLString("<!doctype html>" + policy + "<title>Argo 图片</title><body style=\"margin:0;background:#18191c;display:grid;place-items:center;min-height:100vh\"><img alt=\"Argo 图片\" style=\"max-width:100%;max-height:100vh\" src=\"data:\(kind);base64,\(data.base64EncodedString())\">", baseURL: nil)
+            return .html("<!doctype html>" + policy + "<title>Argo 图片</title><body style=\"margin:0;background:#18191c;display:grid;place-items:center;min-height:100vh\"><img alt=\"Argo 图片\" style=\"max-width:100%;max-height:100vh\" src=\"data:\(kind);base64,\(data.base64EncodedString())\">")
         case "application/pdf":
-            guard data.starts(with: Array("%PDF-".utf8)) else { throw ArtifactError("产物不是有效的 PDF") }
-            view.load(data, mimeType: kind, characterEncodingName: "UTF-8", baseURL: URL(string: "about:blank")!)
+            guard data.starts(with: "%PDF-".utf8) else { throw ArtifactError("产物不是有效的 PDF") }
+            return .pdf(data, kind)
         case "text/html":
             guard let html = String(data: data, encoding: .utf8) else { throw ArtifactError("HTML 不是 UTF-8") }
-            view.loadHTMLString("<!doctype html>" + policy + html, baseURL: nil)
+            return .html("<!doctype html>" + policy + html)
         case "text/markdown", "text/plain":
-            guard let text = String(data: data, encoding: .utf8) else { throw ArtifactError("文本不是 UTF-8") }
-            let escaped = text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
-            view.loadHTMLString("<!doctype html>" + policy + "<pre style=\"white-space:pre-wrap\">" + escaped + "</pre>", baseURL: nil)
+            guard String(data: data, encoding: .utf8) != nil else { throw ArtifactError("文本不是 UTF-8") }
+            let prefix = Array(("<!doctype html>" + policy + "<pre style=\"white-space:pre-wrap\">").utf8)
+            let suffix = Array("</pre>".utf8)
+            var out: [UInt8] = []
+            out.reserveCapacity(prefix.count + data.count + data.count / 16 + suffix.count)
+            out.append(contentsOf: prefix)
+            for b in data {
+                switch b {
+                case 0x26: out.append(contentsOf: "&amp;".utf8)
+                case 0x3C: out.append(contentsOf: "&lt;".utf8)
+                case 0x3E: out.append(contentsOf: "&gt;".utf8)
+                default: out.append(b)
+                }
+            }
+            out.append(contentsOf: suffix)
+            return .html(String(decoding: out, as: UTF8.self))
         default: throw ArtifactError("不支持这个产物类型：\(kind)")
+        }
+    }
+
+    func apply(_ prepared: PreparedPayload) {
+        switch prepared {
+        case .html(let doc):
+            view.loadHTMLString(doc, baseURL: nil)
+        case .pdf(let data, let kind):
+            view.load(data, mimeType: kind, characterEncodingName: "UTF-8", baseURL: URL(string: "about:blank")!)
         }
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

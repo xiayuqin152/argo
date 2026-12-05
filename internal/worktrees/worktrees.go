@@ -482,15 +482,21 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 		commitTimes          map[string]time.Time
 		baseCommits          map[string]string
 	}
-	var jobs []job
-	for _, repo := range repos {
+	type repoDiscovery struct {
+		info     RepoInfo
+		rescued  []Rescued
+		jobs     []job
+		warnings []string
+	}
+	discoverOne := func(repo repoRef) repoDiscovery {
+		var out repoDiscovery
 		raws, err := listRaw(ctx, repo.Path)
 		info := RepoInfo{Path: repo.Path, Name: repo.Name}
 		if err != nil {
 			info.Error = err.Error()
-			res.Repos = append(res.Repos, info)
-			warnings = append(warnings, fmt.Sprintf("仓库 %s 读取失败：%v", repo.Path, err))
-			continue
+			out.info = info
+			out.warnings = append(out.warnings, fmt.Sprintf("仓库 %s 读取失败：%v", repo.Path, err))
+			return out
 		}
 		if opts.onlyPaths != nil {
 			filtered := raws[:0]
@@ -501,22 +507,23 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 			}
 			raws = filtered
 			if len(raws) == 0 {
-				res.Repos = append(res.Repos, info)
-				continue
+				out.info = info
+				return out
 			}
 		}
 		baseName, baseCommit, _ := s.repoBase(ctx, repo.Path)
 		info.Base = baseName
-		res.Repos = append(res.Repos, info)
+		out.info = info
 		if !opts.skipExtras {
 			if saved, err := rescued(ctx, repo, baseName, baseCommit); err != nil {
-				warnings = append(warnings, fmt.Sprintf("仓库 %s 的保存提交读取失败：%v", repo.Path, err))
+				out.warnings = append(out.warnings, fmt.Sprintf("仓库 %s 的保存提交读取失败：%v", repo.Path, err))
 			} else {
-				res.Rescued = append(res.Rescued, saved...)
+				out.rescued = saved
 			}
 		}
 		heads := make([]string, 0, len(raws))
-		baseCommits := map[string]string{}
+		var customBases []string
+		seenCustom := map[string]bool{}
 		for _, raw := range raws {
 			if raw.Head != "" {
 				heads = append(heads, raw.Head)
@@ -524,22 +531,19 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 			for _, t := range tasksByPath[paths.Canonical(raw.Path)] {
 				if t.Worktree != nil && t.Worktree.Base != "" {
 					b := t.Worktree.Base
-					if !(b == baseName && baseCommit != "") {
-						if _, ok := baseCommits[b]; !ok {
-							if commit, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", b+"^{commit}"); err == nil && commit != "" {
-								baseCommits[b] = commit
-							} else {
-								baseCommits[b] = ""
-							}
-						}
+					if !(b == baseName && baseCommit != "") && !seenCustom[b] {
+						seenCustom[b] = true
+						customBases = append(customBases, b)
 					}
 					break
 				}
 			}
 		}
+		baseCommits := batchResolveCommits(ctx, repo.Path, customBases)
 		commitTimes := batchCommitTimes(ctx, repo.Path, heads)
+		out.jobs = make([]job, 0, len(raws))
 		for _, raw := range raws {
-			jobs = append(jobs, job{
+			out.jobs = append(out.jobs, job{
 				repo:        repo,
 				raw:         raw,
 				baseName:    baseName,
@@ -548,6 +552,37 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 				baseCommits: baseCommits,
 			})
 		}
+		return out
+	}
+
+	discovered := make([]repoDiscovery, len(repos))
+	if len(repos) <= 1 {
+		for i, repo := range repos {
+			discovered[i] = discoverOne(repo)
+		}
+	} else {
+		rsem := make(chan struct{}, describeWorkers)
+		var rwg sync.WaitGroup
+		for i, repo := range repos {
+			rwg.Add(1)
+			rsem <- struct{}{}
+			go func(idx int, rp repoRef) {
+				defer func() { <-rsem; rwg.Done() }()
+				discovered[idx] = discoverOne(rp)
+			}(i, repo)
+		}
+		rwg.Wait()
+	}
+	var jobs []job
+	for _, d := range discovered {
+		res.Repos = append(res.Repos, d.info)
+		if len(d.rescued) > 0 {
+			res.Rescued = append(res.Rescued, d.rescued...)
+		}
+		if len(d.warnings) > 0 {
+			warnings = append(warnings, d.warnings...)
+		}
+		jobs = append(jobs, d.jobs...)
 	}
 
 	protections := map[string]Protection{}
@@ -810,6 +845,74 @@ func isZeroHash(s string) bool {
 		}
 	}
 	return true
+}
+
+func isHexHash(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func batchResolveCommits(ctx context.Context, repo string, bases []string) map[string]string {
+	out := make(map[string]string, len(bases))
+	if len(bases) == 0 {
+		return out
+	}
+	resolveSingle := func(b string) {
+		if commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", b+"^{commit}"); err == nil && commit != "" {
+			out[b] = commit
+		} else {
+			out[b] = ""
+		}
+	}
+	if len(bases) == 1 {
+		resolveSingle(bases[0])
+		return out
+	}
+	var batchable []string
+	var stdin strings.Builder
+	for _, b := range bases {
+		if strings.ContainsAny(b, " \t\r\n\x00") {
+			resolveSingle(b)
+			continue
+		}
+		batchable = append(batchable, b)
+		stdin.WriteString(b)
+		stdin.WriteString("^{commit}\n")
+	}
+	if len(batchable) == 0 {
+		return out
+	}
+	raw, err := gitx.Run(ctx, repo, []byte(stdin.String()), "cat-file", "--batch-check=%(objecttype) %(objectname)")
+	if err != nil {
+		for _, b := range batchable {
+			resolveSingle(b)
+		}
+		return out
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != len(batchable) {
+		for _, b := range batchable {
+			resolveSingle(b)
+		}
+		return out
+	}
+	for i, line := range lines {
+		b := batchable[i]
+		if oid, ok := strings.CutPrefix(strings.TrimSpace(line), "commit "); ok && isHexHash(oid) {
+			out[b] = oid
+		} else {
+			out[b] = ""
+		}
+	}
+	return out
 }
 
 // batchCommitTimes reads committer timestamps for all distinct valid heads in
