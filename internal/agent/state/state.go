@@ -51,7 +51,8 @@ func Of(s model.Snapshot, resetAt, now time.Time) Result {
 	}
 	after := func(t time.Time) bool { return t.After(resetAt) }
 	var ask time.Time
-	for _, a := range s.Agents {
+	for i := range s.Agents {
+		a := &s.Agents[i]
 		if !a.OwnsRunner() && a.Ask != nil && !a.Status.Ended() && after(a.Ask.At) && (ask.IsZero() || a.Ask.At.Before(ask)) {
 			ask = a.Ask.At
 		}
@@ -59,7 +60,7 @@ func Of(s model.Snapshot, resetAt, now time.Time) Result {
 	if !ask.IsZero() {
 		return Result{State: Waiting, At: ask}
 	}
-	lead := s.Agents[0]
+	lead := &s.Agents[0]
 	if lead.Status == model.Failed && after(lead.StatusAt) {
 		return Result{State: Error, Upstream: lead.Upstream, Quota: lead.Quota, ResetsAt: lead.QuotaResetsAt, FailKind: lead.FailKind, FailNote: lead.FailNote, At: lead.StatusAt}
 	}
@@ -70,7 +71,8 @@ func Of(s model.Snapshot, resetAt, now time.Time) Result {
 		// Native CLI members keep the lead working until ChildTTL. Detached
 		// task runners stay visible on the card but do not occupy its CLI.
 		var since time.Time
-		for _, a := range s.Agents[1:] {
+		for i := 1; i < len(s.Agents); i++ {
+			a := &s.Agents[i]
 			if a.Status != model.Active || a.OwnsRunner() {
 				continue
 			}
@@ -110,18 +112,34 @@ func Of(s model.Snapshot, resetAt, now time.Time) Result {
 			return Result{State: Working, At: latest(wfSince, resetAt)}
 		}
 	}
+	if lead.Status == model.Unknown || !after(lead.StatusAt) {
+		return Result{State: Done, At: resetAt}
+	}
 	r := Result{State: Done, Interrupted: lead.Interrupted || lead.Status == model.Stopped, At: lead.StatusAt}
-	background := map[string]bool{}
-	for _, a := range s.Agents {
-		for id, task := range a.Background {
-			if after(task.Started) {
-				background[id] = true
-			}
+	bgOwners := 0
+	singleIdx := -1
+	for i := range s.Agents {
+		if len(s.Agents[i].Background) > 0 {
+			bgOwners++
+			singleIdx = i
 		}
 	}
-	r.Background = len(background)
-	if lead.Status == model.Unknown || !after(lead.StatusAt) {
-		r = Result{State: Done, At: resetAt}
+	if bgOwners == 1 {
+		for _, task := range s.Agents[singleIdx].Background {
+			if after(task.Started) {
+				r.Background++
+			}
+		}
+	} else if bgOwners > 1 {
+		background := map[string]bool{}
+		for i := range s.Agents {
+			for id, task := range s.Agents[i].Background {
+				if after(task.Started) {
+					background[id] = true
+				}
+			}
+		}
+		r.Background = len(background)
 	}
 	return r
 }

@@ -163,35 +163,86 @@ var outputKey = []byte(`"aggregated_output":"`)
 
 // dropCommandOutput removes a command record's aggregated_output before it
 // is decoded: real rollouts hold hundreds of MB of it and none reaches the
-// snapshot. It scans the JSON string to its closing quote, honouring escapes.
+// snapshot. It scans JSON string tokens structurally so a command string
+// containing `"aggregated_output":"` as literal text never corrupts the record.
 // A blank output stays: it is short, and that nothing was said is what the
 // reader asks of it (commandSilent).
 func dropCommandOutput(line []byte) []byte {
-	i := bytes.Index(line, outputKey)
-	if i < 0 {
+	if !bytes.Contains(line, outputKey) {
 		return line
 	}
-	j := i + len(outputKey)
-	for j < len(line) && line[j] != '"' {
-		if line[j] == '\\' {
-			j++
+	n := len(line)
+	for pos := 0; pos < n; {
+		if line[pos] != '"' {
+			pos++
+			continue
 		}
-		j++
+		keyStart := pos
+		pos++
+		escapedKey := false
+		for pos < n && line[pos] != '"' {
+			if line[pos] == '\\' {
+				escapedKey = true
+				pos++
+			}
+			pos++
+		}
+		if pos >= n {
+			return line
+		}
+		keyBody := line[keyStart+1 : pos]
+		pos++ // past closing '"'
+		ws := pos
+		for ws < n && (line[ws] == ' ' || line[ws] == '\t' || line[ws] == '\r' || line[ws] == '\n') {
+			ws++
+		}
+		if ws >= n || line[ws] != ':' {
+			// A string value (e.g. "command":"..."), not an object member key.
+			pos = ws
+			continue
+		}
+		valPos := ws + 1
+		for valPos < n && (line[valPos] == ' ' || line[valPos] == '\t' || line[valPos] == '\r' || line[valPos] == '\n') {
+			valPos++
+		}
+		if valPos >= n {
+			return line
+		}
+		if !escapedKey && string(keyBody) == "aggregated_output" && line[valPos] == '"' {
+			j := valPos + 1
+			for j < n && line[j] != '"' {
+				if line[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j >= n {
+				return line // incomplete string: leave it to the decoder
+			}
+			if blankOutput(line[valPos+1 : j]) {
+				return line // the reader must know the command said nothing (commandSilent)
+			}
+			j++ // closing quote
+			i := keyStart
+			for i > 0 && (line[i-1] == ' ' || line[i-1] == '\t' || line[i-1] == '\r' || line[i-1] == '\n') {
+				i--
+			}
+			after := j
+			for after < n && (line[after] == ' ' || line[after] == '\t' || line[after] == '\r' || line[after] == '\n') {
+				after++
+			}
+			if after < n && line[after] == ',' {
+				j = after + 1
+				i = keyStart
+			} else if i > 0 && line[i-1] == ',' {
+				i--
+			}
+			out := make([]byte, 0, len(line)-(j-i))
+			return append(append(out, line[:i]...), line[j:]...)
+		}
+		pos = valPos
 	}
-	if j >= len(line) {
-		return line // not a complete string: leave it to the decoder
-	}
-	if blankOutput(line[i+len(outputKey) : j]) {
-		return line // the reader must know the command said nothing (commandSilent)
-	}
-	j++ // closing quote
-	if j < len(line) && line[j] == ',' {
-		j++
-	} else if i > 0 && line[i-1] == ',' {
-		i--
-	}
-	out := make([]byte, 0, len(line)-(j-i))
-	return append(append(out, line[:i]...), line[j:]...)
+	return line
 }
 
 // blankOutput reports the inside of a JSON string that is only white space

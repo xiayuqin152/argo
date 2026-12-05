@@ -127,7 +127,13 @@ func readBackLimit(ctx context.Context, path string, ids []string, match func(ob
 			data = append(data, carry[j]...)
 		}
 		lines := data[i+1:]
-		carry, carried = [][]byte{data[:i+1]}, i+1
+		prefix := data[:i+1]
+		if cap(data) > 64<<10 && cap(data) > 2*len(prefix) {
+			copied := make([]byte, len(prefix))
+			copy(copied, prefix)
+			prefix = copied
+		}
+		carry, carried = [][]byte{prefix}, i+1
 		if skipping {
 			// The bytes after the last newline start the oversized record.
 			skipping = false

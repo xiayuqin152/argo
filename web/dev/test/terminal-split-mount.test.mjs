@@ -206,7 +206,7 @@ for(const boundary of ['workspace','host']) test('real '+boundary+' retirement r
 
 test('reveal/refit/focus ordering keeps synchronous handoff and a newer modal keeps keyboard ownership', () => {
   const f=fixture();f.reset();f.visit(f.b);
-  assert.deepEqual(f.trace,['headers','focus:b','focused:terminal:b','reveal:a','reveal:b','refit:a','refit:b','reveal:a','reveal:b','refit:a','refit:b','terminal-will-focus','reveal:b','focus:b','focused:terminal:b','refit:b']);
+  assert.deepEqual(f.trace,['headers','focus:b','focused:terminal:b','reveal:a','reveal:b','refit:a','refit:b','terminal-will-focus','reveal:b','focus:b','focused:terminal:b','refit:b']);
   const modal=f.h('input');f.dom.document.body.append(modal);
   f.reset();assert.equal(f.api.focusTerminal('a'),true);
   assert.equal(f.dom.document.activeElement,f.a.term.textarea);

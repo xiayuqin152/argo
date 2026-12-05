@@ -125,9 +125,22 @@ func Stuckness(a model.Agent, now time.Time) Stuck {
 // failing the same way are six actions; a result without one is its Text.
 // Waits do not count. The longest run wins.
 func looping(a model.Agent, now time.Time) (Stuck, bool) {
+	if len(a.Results) < LoopFailures {
+		return Stuck{}, false
+	}
 	from := now.Add(-LoopWindow)
 	if n := len(a.UserTurns); n > 0 && a.UserTurns[n-1].Time.After(from) {
 		from = a.UserTurns[n-1].Time
+	}
+	failedInWindow := 0
+	for i := range a.Results {
+		r := &a.Results[i]
+		if !r.Wait && r.Failed && !r.At.Before(from) && !r.At.After(now) {
+			failedInWindow++
+		}
+	}
+	if failedInWindow < LoopFailures {
+		return Stuck{}, false
 	}
 	type run struct {
 		text        string // what the card says it is
@@ -193,7 +206,24 @@ type Patrol struct {
 // file edit (Changes) or dispatch, whichever is last; other calls between
 // the waits (a look at the task list) do not end it.
 func Patrolling(a model.Agent, now time.Time) (Patrol, bool) {
-	if a.Status != model.Active || a.Ask != nil {
+	if a.Status != model.Active || a.Ask != nil || len(a.Results) < PatrolWaits {
+		return Patrol{}, false
+	}
+	winStart := now.Add(-PatrolWindow)
+	candWaits := 0
+	for i := len(a.Results) - 1; i >= 0; i-- {
+		r := &a.Results[i]
+		if r.Dispatch {
+			break
+		}
+		if r.Wait && !r.At.After(now) && !r.At.Before(winStart) {
+			candWaits++
+			if candWaits >= PatrolWaits {
+				break
+			}
+		}
+	}
+	if candWaits < PatrolWaits {
 		return Patrol{}, false
 	}
 	var from time.Time

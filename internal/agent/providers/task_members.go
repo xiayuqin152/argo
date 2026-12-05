@@ -627,7 +627,11 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 			t.outputReadStamp = ""
 			events, _ := TaskFile(id, "events.jsonl")
 			t.events = &jsonlFile{path: events, maxSize: 32 << 20}
-			t.claude = newClaudeFile(events)
+			if t.meta.Engine == "claude" {
+				t.claude = newClaudeFile(events)
+			} else {
+				t.claude = nil
+			}
 			t.generation = t.meta.Attempts
 			a.Source = events
 		}

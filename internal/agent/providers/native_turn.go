@@ -223,8 +223,10 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		}
 		if s.Engine == "claude" {
 			if !claudeParseRecord(trimmed) {
-				if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
-					return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")
+				if trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+					if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
+						return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")
+					}
 				}
 				t.offset = start
 				continue
@@ -236,8 +238,10 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 			t0, t1, t2 := codexLeadingTypes(trimmed)
 			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.script.silent() || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
 			if !keep {
-				if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
-					return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")
+				if len(t0) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+					if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
+						return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")
+					}
 				}
 				t.offset = start
 				continue

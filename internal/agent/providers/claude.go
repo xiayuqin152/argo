@@ -502,8 +502,7 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		} else if !c.main.created.IsZero() {
 			s.Created = c.main.created
 		}
-		s.Agents = cloneAgents(c.base.Agents)
-		s.Agents[0] = c.root.Clone()
+		s.Agents = cloneAgentsWithRoot(c.root, c.base.Agents)
 		agentIdx := claudeBuildAgentIndex(s.Agents)
 		s.Rules = slices.Clone(c.main.rules)
 		s.Tasks = slices.Clone(c.base.Tasks)
@@ -619,8 +618,7 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	} else if !c.main.created.IsZero() {
 		s.Created = c.main.created
 	}
-	s.Agents = cloneAgents(c.base.Agents)
-	s.Agents[0] = c.root.Clone()
+	s.Agents = cloneAgentsWithRoot(c.root, c.base.Agents)
 	agentIdx := claudeBuildAgentIndex(s.Agents)
 	s.Rules = slices.Clone(c.main.rules)
 	s.Tasks = slices.Clone(c.base.Tasks)
@@ -873,6 +871,18 @@ func cloneAgents(agents []model.Agent) []model.Agent {
 		agents[i] = agents[i].Clone()
 	}
 	return agents
+}
+
+func cloneAgentsWithRoot(root model.Agent, base []model.Agent) []model.Agent {
+	if len(base) == 0 {
+		return []model.Agent{root.Clone()}
+	}
+	out := make([]model.Agent, len(base))
+	out[0] = root.Clone()
+	for i := 1; i < len(base); i++ {
+		out[i] = base[i].Clone()
+	}
+	return out
 }
 
 func parseClaude(path string, agent *model.Agent, s *model.Snapshot, links map[string]string) error {
@@ -1770,8 +1780,12 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		return
 	}
 	var prompted bool
+	var predecodedDirectImages []model.Image
+	hadDirectImageScan := false
 	if w.Type == "user" && !w.IsMeta && !w.IsCompactSummary {
 		uText, uImages := claudeUserPromptWire(contentStr, blocks)
+		predecodedDirectImages = uImages
+		hadDirectImageScan = true
 		if uText != "" || len(uImages) > 0 {
 			var originMsgID string
 			if hasOrigin {
@@ -1781,11 +1795,25 @@ func (f *claudeFile) applyUserOrAssistantWire(
 				return
 			}
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
+			trimUserTurnImages(agent)
 			prompted = true
 		}
 	}
 	if len(blocks) > 0 {
-		addClaudeImagesList(agent, claudeImagesWire(blocks, true), model.Entry{Time: stamp, Role: w.Type})
+		var entryImages []model.Image
+		if hadDirectImageScan {
+			toolImgs := claudeImagesWireMode(blocks, false, true)
+			if len(predecodedDirectImages) > 0 && len(toolImgs) > 0 {
+				entryImages = append(append([]model.Image(nil), predecodedDirectImages...), toolImgs...)
+			} else if len(predecodedDirectImages) > 0 {
+				entryImages = predecodedDirectImages
+			} else {
+				entryImages = toolImgs
+			}
+		} else {
+			entryImages = claudeImagesWire(blocks, true)
+		}
+		addClaudeImagesList(agent, entryImages, model.Entry{Time: stamp, Role: w.Type})
 	}
 	titled := w.Type == "user" && s != nil && agent.Task == "" && !w.IsMeta && !w.IsCompactSummary
 	started := prompted || (w.Type == "user" && claudeHarnessTurnWire(w, contentStr, blocks))
@@ -1985,16 +2013,18 @@ func (f *claudeFile) applyUserOrAssistantWire(
 			}
 			childStatus := claudeSubagentResultStatus(statusStr, failed)
 			if s != nil {
-				for i := range s.Tasks {
-					t := &s.Tasks[i]
-					if len(t.Entries) == 0 || t.Entries[0].Text != callID {
-						continue
-					}
-					if childID != "" {
-						t.Owner = childID
-					}
-					if childStatus.Ended() {
-						model.SetTaskStatus(t, childStatus, stamp)
+				if _, isDelegation := f.toolTitles[callID]; isDelegation {
+					for i := range s.Tasks {
+						t := &s.Tasks[i]
+						if len(t.Entries) == 0 || t.Entries[0].Text != callID {
+							continue
+						}
+						if childID != "" {
+							t.Owner = childID
+						}
+						if childStatus.Ended() {
+							model.SetTaskStatus(t, childStatus, stamp)
+						}
 					}
 				}
 			}
@@ -3168,16 +3198,24 @@ func (c *claudeSession) hookFailures(m model.Manifest, events []HookEvent) (*mod
 }
 
 func (c *claudeSession) hookFailuresAt(m model.Manifest, latestNonLoom time.Time) (*model.HookFailure, int) {
+	hasAny := len(c.main.hookFailures) > 0
+	if !hasAny {
+		for _, sub := range c.subs {
+			if len(sub.file.hookFailures) > 0 {
+				hasAny = true
+				break
+			}
+		}
+	}
+	if !hasAny {
+		return nil, 0
+	}
 	if c.argoHooks == nil {
 		c.argoHooks = registeredHooks(m)
 	}
 	var last *model.HookFailure
 	user := 0
-	files := []*claudeFile{c.main}
-	for _, sub := range c.subs {
-		files = append(files, sub.file)
-	}
-	for _, f := range files {
+	scanFile := func(f *claudeFile) {
 		for command, h := range f.hookFailures {
 			if !c.argoHooks[command] {
 				user += h.count
@@ -3188,6 +3226,10 @@ func (c *claudeSession) hookFailuresAt(m model.Manifest, latestNonLoom time.Time
 				last = &v
 			}
 		}
+	}
+	scanFile(c.main)
+	for _, sub := range c.subs {
+		scanFile(sub.file)
 	}
 	if last == nil {
 		return nil, user

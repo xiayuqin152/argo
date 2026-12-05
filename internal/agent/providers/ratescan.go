@@ -206,9 +206,9 @@ func (s *RateScanner) claude(line []byte, out *[]RateEvent) error {
 }
 
 type codexRateLine struct {
-	Timestamp string          `json:"timestamp"`
-	Type      string          `json:"type"`
-	Payload   json.RawMessage `json:"payload"`
+	Timestamp string       `json:"timestamp"`
+	Type      string       `json:"type"`
+	Payload   codexRawJSON `json:"payload"`
 }
 
 type codexRatePayload struct {
