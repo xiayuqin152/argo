@@ -521,9 +521,18 @@ export function installCommandBlocks(env) {
   // A press with nothing to do there says why instead of doing nothing.
   const say = (r) => { if (typeof r === 'string') { env.toast(r); return true; } return r; };
   // FT2-04: in an Agent pane whose rail is available the same keys step
-  // through the user's messages (agentrail.js); plain shells keep commands.
-  const turns = (p) => (p?.rail?.navigable() ? p.rail : null);
-  const step = (dir) => withPane((p) => say(turns(p) ? turns(p).step(dir) : p.blocks.jump(dir)));
+  // through the user's messages (agentrail.js or agent-chat-rail.js); plain
+  // shells keep commands.
+  const turns = (p) => {
+    if (p?.chat?.active) return p.chat.rail?.navigable?.() ? p.chat.rail : null;
+    return p?.rail?.navigable?.() ? p.rail : null;
+  };
+  const step = (dir) => () => {
+    const p = env.focused();
+    const rail = turns(p);
+    if (rail) return say(rail.step(dir));
+    return p?.blocks ? say(p.blocks.jump(dir)) : false;
+  };
   const canStep = () => !!turns(env.focused()) || hasBlocks();
   env.register('prevCommand', { title: '跳到上一条命令（Agent 里是上一条用户消息）', key: key('ArrowUp'), textKey: true, icon: 'chevron', category: '终端', keywords: '上一问 用户消息', enabled: canStep, run: step(-1) });
   env.register('nextCommand', { title: '跳到下一条命令（Agent 里是下一条用户消息）', key: key('ArrowDown'), textKey: true, icon: 'chevronDown', category: '终端', keywords: '下一问 用户消息', enabled: canStep, run: step(1) });

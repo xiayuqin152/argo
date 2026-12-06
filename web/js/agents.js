@@ -211,7 +211,7 @@ export function syncWorkspaces() {
       // hand-started CLI has no run and is applied to its tab/sidebar.
       onEvent: (m) => { if (generation !== feedGeneration || !hostFocused(hostID)) return; onEvent(m.ws, m); bus.emit('agent-event', m); },
       onRename: (m) => { if (generation === feedGeneration && hostFocused(hostID)) bus.emit('terminal-renamed', { ...m, hostID }); },
-      onTerminalState: () => { if (generation === feedGeneration && hostFocused(hostID)) bus.emit('terminals-changed'); },
+      onTerminalState: (m) => { if (generation === feedGeneration && hostFocused(hostID)) { bus.emit('terminal-state', { ...(m || {}), hostID }); bus.emit('terminals-changed'); } },
       onWakes: () => { if (generation === feedGeneration && hostFocused(hostID)) bus.emit('terminals-changed'); },
       onLaunch: (m) => { if (generation === feedGeneration && hostID === activeHostID()) bus.emit('launches-changed', { ws: m.ws }); }, // FT72-02 pending launches moved
     });
@@ -725,7 +725,7 @@ function ensureAgentSession(run, { focus = true, member, askQuery = '', intent =
   const card = app.agents.get(run);
   // A terminal can name the run before its first summary is ready. The
   // existing pane's detail read owns loading, errors and authoritative 404s.
-  if (card && isUnread(card)) {
+  if (card && (isUnread(card) || (card.unread === true && card.state !== 'working'))) {
     markAgentSeen(card, card.hostID || activeHostID());
   }
   const key = sessionKeyOf(run);

@@ -606,6 +606,12 @@ export function createApi(hostClient) {
   allTerminals: (opts) => waitingSeenRead(hostClient.hostID, async () => cloneEnvelope(await req('GET', '/api/terminals', undefined, opts)), conditionalSeenData),
   terminalChat: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat?${qs(q)}`, undefined, { quiet: true, signal }),
   terminalChatNavigation: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/navigation?${qs(q)}`, undefined, { quiet: true, signal }),
+  terminalUserTurns: async (id, q = {}, { signal = null, conditional = null } = {}) => {
+    const query = qs(q);
+    const reply = cloneEnvelope(await req('GET', `/api/terminals/${enc(id)}/user-turns${query ? '?' + query : ''}`, undefined, { quiet: true, signal, conditional }));
+    if (conditional && reply?.notModified && conditional.data !== undefined) reply.data = conditional.data;
+    return reply;
+  },
   agentApprovals: () => req('GET', '/api/agent-approvals', undefined, { quiet: true }),
   agentApproval: (id) => req('GET', `/api/agent-approvals/${enc(id)}`, undefined, { quiet: true }),
   terminal: (id, options = {}) => waitingSeenRead(hostClient.hostID, () => req('GET', `/api/terminals/${enc(id)}`, undefined, { quiet: true, ...options })),

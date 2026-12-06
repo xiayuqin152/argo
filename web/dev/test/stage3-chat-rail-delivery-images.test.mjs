@@ -1,0 +1,951 @@
+// Stage 3 unit & VM tests: ChatRail + cmdblocks delegation, Persona-style
+// Chat images (composer, user bubbles, assistant Markdown/trailing, tool &
+// turn strips), immediate send/steer + inline queue strip, and automatic
+// .chat-pending receipt reconciliation.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { File } from 'node:buffer';
+import { createDOM } from './support/overlay-dom.mjs';
+import * as delivery from '../../js/delivery-model.js';
+import * as receipts from '../../js/agent-chat-model.js';
+import * as ime from '../../js/ime.js';
+import * as tools from '../../js/agent-chat-tools-model.js';
+import * as quotes from '../../js/agent-chat-quote.js';
+import * as railModel from '../../js/agentrail-model.js';
+import { ChatWindow } from '../../js/agent-chat-window.js';
+import { parseMarkdown } from '../../js/markdown-model.js';
+import { chatSourceFile } from '../../js/chat-source-links-model.js';
+import { messageQuote } from '../../js/quote-model.js';
+import { MAX_CODE_CONTEXTS } from '../../js/code-context-model.js';
+import { checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths } from '../../js/drop-format.js';
+import { pastedImages, unsupportedImagesText } from '../../js/clip-model.js';
+import { isRemoteDrag, readRemoteDrag } from '../../js/xfer-format.js';
+import { isImage, fileURL, extractChatImagePaths, chatImageURL } from '../../js/images-model.js';
+import { setHostDirectory, setActiveHost, SELF_HOST } from '../../js/host-client.js';
+import { installCommandBlocks } from '../../js/cmdblocks.js';
+
+const read = (name) => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
+const unmodule = (text) => text.replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
+const section = (text, from, to) => {
+  const a = text.indexOf(from), b = text.indexOf(to, a);
+  assert.ok(a >= 0 && b > a, from);
+  return text.slice(a, b);
+};
+const util = read('util.js');
+const helpers = unmodule(section(util, 'export function h(', '// put(el,'))
+  + section(util, 'function listen(', '\nconst OPAQUE')
+  + unmodule(section(util, 'export class Emitter', '\nexport const bus'));
+const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate); };
+
+function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST, isMac = false } = {}) {
+  const dom = createDOM(), { document, window, Node } = dom;
+  Node.prototype.insertBefore = function (node, before) {
+    if (node === before) return node;
+    node.remove();
+    const at = before == null ? this.childNodes.length : this.childNodes.indexOf(before);
+    assert.ok(at >= 0);
+    this.childNodes.splice(at, 0, node); node.parentNode = this; return node;
+  };
+  Node.prototype.replaceWith = function (node) { this.parentNode.insertBefore(node, this); this.remove(); };
+  Node.prototype.after = function (node) { this.parentNode.insertBefore(node, this.parentNode.childNodes[this.parentNode.childNodes.indexOf(this) + 1] || null); };
+  Object.defineProperty(Node.prototype, 'ownerDocument', { get: () => document });
+  Object.defineProperty(Node.prototype, 'childElementCount', { get() { return this.children.length; } });
+  document.head = document.createElement('head'); document.prepend(document.head);
+  document.getSelection = () => null;
+  document.hasFocus = () => true;
+  window.localStorage = dom.storage;
+
+  const timers = new Map(), frames = new Map(), observers = new Set();
+  const copied = [], openedImages = [], delivered = [], openQueueCalls = [], setQueuedCalls = [];
+  const createdBlobs = [], revokedBlobs = [];
+  let clockID = 0, attemptSeq = 0, blobSeq = 0, seenCalls = 0, nowMs = 1_700_000_000_000;
+
+  class Observer {
+    constructor(fn) { this.fn = fn; observers.add(this); }
+    observe() {}
+    disconnect() { observers.delete(this); }
+  }
+  const run = managed ? 'run-1' : '';
+  const cards = new Map();
+  if (managed) cards.set(run, { run, engine, state: 'done', queued: 0 });
+
+  let userTurnsResponse = { notModified: false, etag: '"ut-1"', data: { userTurns: [] } };
+  let queueResponse = { run, state: 'done', items: [], later: [], sent: [], sentOffsets: {} };
+  let boundaryEnd = 0;
+  let chatPage = { identity: { ...(managed ? { run } : {}), engine, session: 'sess-1' }, source: 'src-1', items: [], start: 0, end: 0, newer: false };
+  const apiCalls = { userTurns: [], queue: [], sendQueued: [], flushQueue: [], withdrawQueued: [], chat: [] };
+
+  const api = {
+    async terminalChat(id, query = {}) {
+      apiCalls.chat.push({ id, query });
+      if (query.identity) return { identity: chatPage.identity, end: boundaryEnd };
+      if ('after' in query) return structuredClone({ ...chatPage, items: [], start: chatPage.end });
+      return structuredClone(chatPage);
+    },
+    async terminalUserTurns(id, query = {}, opts = {}) {
+      apiCalls.userTurns.push({ id, query, etag: opts?.conditional?.etag || '' });
+      if (typeof userTurnsResponse === 'function') return userTurnsResponse(id, query, opts);
+      return structuredClone(userTurnsResponse);
+    },
+    async agentApprovals() { return { items: [] }; },
+    async pasteImage(file) { return { path: `/state/uploads/2026-12-06/abc/${file.name || 'img.png'}` }; },
+    async upload(form) {
+      const f = form.get('file');
+      return [{ path: `/state/uploads/2026-12-06/abc/${f?.name || 'doc.txt'}` }];
+    },
+    async queue(r, opts = {}) {
+      apiCalls.queue.push({ run: r, signal: opts.signal });
+      return typeof queueResponse === 'function' ? queueResponse(r, opts) : structuredClone(queueResponse);
+    },
+    async sendQueued(r, id) {
+      apiCalls.sendQueued.push({ run: r, id });
+      queueResponse = {
+        ...queueResponse,
+        items: (queueResponse.items || []).filter((x) => x.id !== id),
+        sent: [...(queueResponse.sent || []), id],
+        sentOffsets: { ...(queueResponse.sentOffsets || {}), [id]: boundaryEnd },
+      };
+      return { delivered: true, queue: structuredClone(queueResponse) };
+    },
+    async flushQueue(r) {
+      apiCalls.flushQueue.push({ run: r });
+      const ids = (queueResponse.items || []).map((x) => x.id);
+      queueResponse = {
+        ...queueResponse,
+        items: [],
+        sent: [...(queueResponse.sent || []), ...ids],
+        sentOffsets: { ...(queueResponse.sentOffsets || {}), ...Object.fromEntries(ids.map((i) => [i, boundaryEnd])) },
+      };
+      return { delivered: true, queue: structuredClone(queueResponse) };
+    },
+    async withdrawQueued(r, id) {
+      apiCalls.withdrawQueued.push({ run: r, id });
+      queueResponse = {
+        ...queueResponse,
+        items: (queueResponse.items || []).filter((x) => x.id !== id),
+        later: (queueResponse.later || []).filter((x) => x.id !== id),
+      };
+      return { queue: structuredClone(queueResponse) };
+    },
+  };
+
+  class FakeURL extends URL {
+    static createObjectURL(file) {
+      const u = `blob:http://127.0.0.1/blob-${++blobSeq}`;
+      createdBlobs.push({ url: u, name: file?.name });
+      return u;
+    }
+    static revokeObjectURL(u) { revokedBlobs.push(u); }
+  }
+  const FakeDate = { now: () => nowMs };
+
+  let deliverResult = () => ({ ok: true, delivered: true });
+  const context = vm.createContext({
+    ...dom, ...delivery, ...receipts, ...ime, ...tools, ...quotes, ...railModel,
+    checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths,
+    pastedImages, unsupportedImagesText, isRemoteDrag, readRemoteDrag,
+    isImage, fileURL, extractChatImagePaths, chatImageURL,
+    ChatWindow, parseMarkdown, chatSourceFile, messageQuote, MAX_CODE_CONTEXTS,
+    console, AbortController, FormData, TextEncoder, Map, URL: FakeURL, Date: FakeDate,
+    IntersectionObserver: Observer, ResizeObserver: Observer,
+    activeHostID: () => hostID, visiblePane: () => true, apiFor: () => api,
+    approvalSnapshotVersion: () => 0,
+    app: { wsId: 'workspace', home: '/home/tester', agents: { bound: () => cards } },
+    isMac, asset: (v) => v,
+    newAttemptID: () => `att-${++attemptSeq}`, LINK_WAIT_MS: 0,
+    setTimeout: (fn) => { const id = ++clockID; timers.set(id, fn); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    requestAnimationFrame: (fn) => { const id = ++clockID; frames.set(id, fn); return id; },
+    cancelAnimationFrame: (id) => frames.delete(id),
+    openLocalPath() {}, openExternal() {},
+    copyText: (text, msg) => copied.push({ text, msg }),
+    toast() {},
+    viewImage: async (file) => { openedImages.push(file); },
+  });
+  vm.runInContext(`${helpers}\nglobalThis.bus = new Emitter();globalThis.icon = () => h('span');`, context);
+  vm.runInContext(unmodule(read('session-markdown.js')), context);
+  vm.runInContext(unmodule(read('agent-chat-tools.js')), context);
+  vm.runInContext(unmodule(read('agent-chat-navigation.js')), context);
+  vm.runInContext(unmodule(read('agent-chat-rail.js')), context);
+  vm.runInContext(`${unmodule(read('agent-chat.js'))}\nglobalThis.AgentChat = AgentChat;globalThis.setChatDelivery = setChatDelivery;`, context);
+  context.setChatDelivery(async (req) => {
+    delivered.push(req);
+    return typeof deliverResult === 'function' ? deliverResult(req) : deliverResult;
+  }, {
+    openQueue: (r, opts) => openQueueCalls.push(opts ? [r, opts] : r),
+    setQueued: (...args) => setQueuedCalls.push(args),
+  });
+
+  const pane = {
+    hostID, ws: 'workspace', id: 'term-1', key: 'terminal:term-1', ctx: 'root:/repo',
+    agent: managed ? { run, engine } : null,
+    info: managed ? {} : { unmanaged: { engine, state: 'done', session: { id: 'sess-1' } } },
+    el: context.h('section'), head: context.h('header', context.h('div.acts')), host: context.h('div'),
+    markSeen() { seenCalls++; }, flushOutbox() {}, refit() {}, focus() {},
+  };
+  pane.el.append(pane.head, pane.host);
+  document.body.append(pane.el);
+
+  const chat = new context.AgentChat(pane);
+  chat.visible = true;
+  chat.active = true;
+  chat.el.hidden = false;
+  chat.approvalsLoaded = true;
+  chat.resizeInput = () => {};
+  chat.schedulePoll = () => {};
+
+  t.after(() => {
+    if (!chat.disposed) chat.dispose();
+    assert.equal(timers.size, 0, 'all timers cleaned up on dispose');
+    assert.equal(frames.size, 0, 'all rAFs cleaned up on dispose');
+    assert.equal(observers.size, 0, 'all observers disconnected on dispose');
+    assert.equal([...document.listeners.values(), ...window.listeners.values()].flat().length, 0, 'all document/window listeners removed on dispose');
+  });
+
+  return {
+    ...dom, context, chat, pane, api, apiCalls, cards, timers, frames, copied, openedImages,
+    delivered, openQueueCalls, setQueuedCalls, createdBlobs, revokedBlobs,
+    seenCalls: () => seenCalls,
+    setNow: (ms) => { nowMs = ms; },
+    setBoundaryEnd: (n) => { boundaryEnd = n; },
+    setDeliverResult: (r) => { deliverResult = r; },
+    setUserTurns: (r) => { userTurnsResponse = r; },
+    setQueue: (q) => { queueResponse = q; },
+    setPage: (items, extra = {}) => {
+      chatPage = {
+        identity: { ...(managed ? { run } : {}), engine, session: 'sess-1' },
+        source: 'src-1',
+        items,
+        start: items[0]?.offset || 0,
+        end: (items.at(-1)?.offset || 0) + 100,
+        newer: false,
+        ...extra,
+      };
+      boundaryEnd = chatPage.end;
+    },
+    flushFrames: () => {
+      const fns = [...frames.values()];
+      frames.clear();
+      for (const fn of fns) fn();
+    },
+  };
+}
+
+test('ChatRail loads user turns with ETag, falls back cleanly, supports preview copy/insert, jump & cmdblocks step', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  const items = [
+    { id: 'u1:0', offset: 50, type: 'message', role: 'user', text: '', images: [{ index: 0, type: 'image/png', width: 64, height: 64 }] },
+    { id: 'u1:1', offset: 50, type: 'message', role: 'user', text: 'first prompt' },
+    { id: 'a1', offset: 100, type: 'message', role: 'assistant', text: 'answer one' },
+    { id: 'u2:0', offset: 200, type: 'message', role: 'user', text: 'second prompt' },
+    { id: 'a2', offset: 300, type: 'message', role: 'assistant', text: 'answer two' },
+  ];
+  f.setUserTurns((_id, _q, opts) => {
+    if (opts?.conditional?.etag === '"ut-1"') return { notModified: true, etag: '"ut-1"', data: opts.conditional.data };
+    return {
+      notModified: false,
+      etag: '"ut-1"',
+      data: {
+        userTurns: [
+          { id: 'u0:0', nativeId: 'u0', offset: 0, text: 'older off-page turn', by: 'argo', reason: 'error_resume', error: '503' },
+          { id: 'u1:1', nativeId: 'u1', offset: 50, text: 'first prompt' },
+          { id: 'u2:0', nativeId: 'u2', offset: 200, text: 'second prompt' },
+        ],
+      },
+    };
+  });
+  f.setPage(items);
+  await f.chat.load('latest');
+  await flush();
+
+  const rail = f.chat.rail;
+  assert.ok(rail, 'ChatRail is mounted on AgentChat');
+  assert.equal(rail.el.parentNode, f.chat.stage, 'ChatRail mounts inside .chat-stage');
+  assert.equal(rail.el.dataset.state, 'available');
+  assert.equal(rail.turns.length, 3);
+  assert.equal(rail.shown.length, 3);
+  assert.equal(f.apiCalls.userTurns.length, 1);
+  assert.equal(f.apiCalls.userTurns[0].query.session, 'sess-1');
+
+  // Argo auto-turn tick gets .argo class and .argo-tag preview.
+  const ticks = rail.el.querySelectorAll('.agent-rail-tick');
+  assert.equal(ticks[0].classList.contains('argo'), true);
+  rail.hover(0, false);
+  assert.match(rail.preview.textContent, /Argo 自动续跑.*503/);
+
+  // Preview Copy & Insert into chat input.
+  rail.hover(1, false);
+  const btns = rail.preview.querySelectorAll('button.agent-rail-act');
+  btns.find((b) => b.textContent === '复制全文').click();
+  assert.equal(f.copied.at(-1).text, 'first prompt');
+  btns.find((b) => b.textContent === '放进输入框').click();
+  assert.equal(f.chat.input.value, 'first prompt');
+  assert.equal(rail.preview.hidden, true);
+
+  // Clicking an in-DOM merged user bubble scrolls synchronously and highlights without network.
+  const beforeChatCalls = f.apiCalls.chat.length;
+  let highlighted = null;
+  f.chat.navigation.highlight = (node, q) => { highlighted = { id: node.dataset.id, q }; };
+  await rail.activate(1);
+  assert.equal(f.apiCalls.chat.length, beforeChatCalls, 'in-DOM jump avoids network');
+  assert.deepEqual(highlighted, { id: 'u1:1', q: '' });
+
+  // Clicking an off-page turn delegates to locateMessage.
+  const located = [];
+  f.chat.locateMessage = async (loc, q) => located.push({ loc, q });
+  await rail.activate(0);
+  assert.deepEqual(JSON.parse(JSON.stringify(located)), [{ loc: { id: 'u0:0', offset: 0 }, q: '' }]);
+
+  // cmdblocks.js delegates prevCommand/nextCommand to p.chat.rail when chat.active is true.
+  const cmds = new Map();
+  const paneMock = { chat: { active: true, rail }, rail: { navigable: () => true, step: () => 'term-rail' }, blocks: { jump: () => 'blocks', hasTarget: () => false, current: () => null } };
+  installCommandBlocks({
+    register: (id, def) => cmds.set(id, def),
+    focused: () => paneMock,
+    isMac: true,
+    toast: (msg) => msg,
+  });
+  assert.equal(cmds.get('prevCommand').enabled(), true);
+  assert.equal(cmds.get('prevCommand').run(), true, 'at index 0 or stepping uses ChatRail');
+  assert.equal(cmds.get('nextCommand').run(), true);
+  // When chat is inactive, delegates to terminal rail.
+  paneMock.chat.active = false;
+  assert.equal(cmds.get('prevCommand').run(), true);
+
+  // Passive scroll listener schedules rAF and marks seen on wheel/touchmove.
+  const beforeSeen = f.seenCalls();
+  f.dispatch(f.chat.scroller, 'wheel');
+  f.dispatch(f.chat.scroller, 'touchmove');
+  assert.equal(f.seenCalls(), beforeSeen + 2, 'wheel/touchmove on .chat-scroll marks pane seen');
+  f.dispatch(f.chat.scroller, 'scroll');
+  assert.equal(f.frames.size, 1, 'scroll coalesces via rAF');
+  f.flushFrames();
+  assert.equal(f.frames.size, 0);
+});
+
+test('Persona-style Chat images: composer blob previews, VS Code drop, user bubbles, assistant Markdown/trailing, tool & turn strips, offline fallback', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  f.setPage([]);
+  await f.chat.load('latest');
+
+  // 1. Composer addFiles creates blob preview, preserves exact persisted keys ['label', 'text', 'title'], and prunes on removal.
+  const pngFile = new File(['png fixture bytes'], 'shot.png', { type: 'image/png' });
+  await f.chat.addFiles([pngFile]);
+  assert.equal(f.chat.attachments.length, 1);
+  assert.deepEqual(Object.keys(f.chat.attachments[0]).sort(), ['label', 'text', 'title']);
+  assert.equal(f.createdBlobs.length, 1);
+  const thumb = f.chat.attachmentList.querySelector('.chat-attachment.chat-attachment-image');
+  assert.ok(thumb, 'image attachment renders square thumbnail tile');
+  assert.equal(thumb.querySelector('img').getAttribute('src'), f.createdBlobs[0].url);
+  // Clicking preview button opens viewImage.
+  thumb.querySelector('.chat-attachment-preview').click();
+  assert.equal(f.openedImages.at(-1).url, f.createdBlobs[0].url);
+  // Removing attachment revokes blob URL when not referenced by pending receipts.
+  thumb.querySelector('.chat-attachment-remove').click();
+  assert.equal(f.chat.attachments.length, 0);
+  assert.deepEqual(f.revokedBlobs, [f.createdBlobs[0].url]);
+
+  // 2. VS Code drop detects image path via isImage(path) and renders fileURL preview.
+  f.dispatch(f.chat.composer, 'drop', {
+    dataTransfer: {
+      types: ['application/vnd.code.uri-list'],
+      files: [],
+      getData: (k) => (k === 'application/vnd.code.uri-list' ? 'file:///repo/assets/diagram.png' : ''),
+    },
+  });
+  assert.equal(f.chat.attachments.length, 1);
+  assert.match(f.chat.attachments[0].text, /查看图片/);
+  const droppedImg = f.chat.attachmentList.querySelector('.chat-attachment.chat-attachment-image img');
+  assert.ok(droppedImg && droppedImg.getAttribute('src').includes('/api/image?'));
+  f.chat.attachments = [];
+  f.chat.renderAttachments();
+
+  // 3. User bubbles (native merged + extracted path), assistant inline Markdown + trailing image, tool_result images & Read imagePath turn strip.
+  const items = [
+    // Merged Claude user record: native image block (u1:0) + caption + boilerplate attachment line (u1:1)
+    { id: 'u1:0', offset: 100, type: 'message', role: 'user', cwd: '/repo', text: '', images: [{ index: 0, type: 'image/png', width: 200, height: 120 }] },
+    { id: 'u1:1', offset: 100, type: 'message', role: 'user', cwd: '/repo', text: '请用 Read查看图片：@/tmp/extra.png\n帮我看这两张图' },
+    // Tool 1: Read with native tool_result raster image
+    { id: 'c1', call: 'c1', offset: 200, type: 'tool', name: 'Read', cwd: '/repo', text: JSON.stringify({ file_path: '/repo/chart.png' }) },
+    { id: 'r1', call: 'c1', offset: 250, type: 'result', text: '', images: [{ index: 0, type: 'image/png', width: 320, height: 180 }] },
+    // Tool 2: Read image-only without native result images (falls back to imagePath)
+    { id: 'c2', call: 'c2', offset: 300, type: 'tool', name: 'Read', cwd: '/repo', text: JSON.stringify({ file_path: 'docs/arch.webp' }) },
+    { id: 'r2', call: 'c2', offset: 350, type: 'result', text: '' },
+    // Assistant message with inline Markdown image (local) + remote image (blocked) + trailing local image ref
+    { id: 'a1', offset: 400, type: 'message', role: 'assistant', cwd: '/repo', text: '内联图：![架构](docs/arch.webp)\n远端图：![remote](https://evil.example/a.png)\n另见 /tmp/trailing.jpg' },
+    // Image-only user bubble (hides empty .chat-message-content)
+    { id: 'u2:0', offset: 500, type: 'message', role: 'user', cwd: '/repo', text: '', images: [{ index: 0, type: 'image/jpeg', width: 100, height: 100 }] },
+  ];
+  f.setPage(items);
+  await f.chat.load('latest');
+
+  // Verify merged user bubble: 2 thumbnails (Mode A item=u1:0&index=0 + Mode B path=/tmp/extra.png), boilerplate line stripped, raw text preserved for copy!
+  const userNodes = f.chat.list.querySelectorAll('.chat-message[data-role="user"]');
+  assert.equal(userNodes.length, 2);
+  const u1Imgs = userNodes[0].querySelectorAll('.chat-message-images img');
+  assert.equal(u1Imgs.length, 2);
+  assert.match(u1Imgs[0].getAttribute('src'), /item=u1%3A0&index=0/);
+  assert.match(u1Imgs[1].getAttribute('src'), /path=%2Ftmp%2Fextra\.png/);
+  assert.doesNotMatch(userNodes[0].querySelector('.chat-message-content').textContent, /请用 Read查看图片/);
+  assert.match(userNodes[0].querySelector('.chat-message-content').textContent, /帮我看这两张图/);
+  assert.match(userNodes[0]._msgText, /请用 Read查看图片/, 'raw text kept for copy/quote');
+  assert.deepEqual(userNodes[0]._chatIds, ['u1:0', 'u1:1']);
+
+  // Verify image-only user bubble hides empty .chat-message-content.
+  assert.equal(userNodes[1].querySelector('.chat-message-content').hidden, true);
+  assert.equal(userNodes[1].querySelectorAll('.chat-message-images img').length, 1);
+
+  // Verify turn-level .chat-turn-images sits between .chat-activity and assistant message, deduplicated (2 unique tool images).
+  const turnBody = f.chat.list.querySelector('.chat-turn-body');
+  const stripIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-turn-images'));
+  const actIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-activity'));
+  const msgIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-message'));
+  assert.ok(actIdx >= 0 && stripIdx === actIdx + 1 && msgIdx === stripIdx + 1, 'turn images strip sits between activity and reply');
+  assert.equal(turnBody.children[stripIdx].querySelectorAll('img').length, 2);
+
+  // Verify Read tool bodies render images instead of "工具已返回，没有文本输出".
+  const readsDetails = turnBody.querySelector('.chat-tool');
+  readsDetails.open = true;
+  f.dispatch(readsDetails, 'toggle');
+  const readTools = [...readsDetails.querySelector('.chat-read-run').children];
+  assert.equal(readTools.length, 2);
+  for (const rt of readTools) {
+    rt.open = true;
+    f.dispatch(rt, 'toggle');
+    assert.equal(rt.querySelectorAll('.chat-tool-images img').length, 1);
+    assert.equal(rt.querySelector('.chat-tool-empty'), null, 'image Read result must not say 没有文本输出');
+  }
+
+  // Verify assistant message: inline Markdown image rendered (local only, remote blocked), trailing image rendered (deduped against inline).
+  const asst = f.chat.list.querySelector('.chat-message[data-role="assistant"]');
+  const mdImgs = asst.querySelectorAll('.chat-md-image img');
+  assert.equal(mdImgs.length, 1, 'only safe local Markdown image renders');
+  assert.match(mdImgs[0].getAttribute('src'), /path=%2Frepo%2Fdocs%2Farch\.webp/);
+  const trailingImgs = asst.querySelectorAll('.chat-message-images img');
+  assert.equal(trailingImgs.length, 1, 'trailing strip dedupes inline Markdown image');
+  assert.match(trailingImgs[0].getAttribute('src'), /path=%2Ftmp%2Ftrailing\.jpg/);
+
+  // Clicking inline image opens viewImage; img error turns tile into .chat-image-failed.
+  asst.querySelector('.chat-md-image').click();
+  assert.match(f.openedImages.at(-1).url, /arch\.webp/);
+  f.dispatch(mdImgs[0], 'error');
+  assert.equal(asst.querySelector('.chat-md-image').classList.contains('chat-image-failed'), true);
+
+  // Offline remote host degrades cleanly to .chat-image-failed without throwing.
+  const OFFLINE = '00000000-0000-4000-8000-0000000000ff';
+  setHostDirectory([{ id: OFFLINE, name: 'Offline', kind: 'remote', state: 'offline' }]);
+  try {
+    f.chat.p.hostID = OFFLINE;
+    const offlineEntry = f.chat.buildChatImageEntry({ offset: 100, item: 'u1:0', index: 0, name: 'off.png' });
+    assert.equal(offlineEntry.failed, true);
+    const failedTile = f.chat.makeImageTile(offlineEntry);
+    assert.equal(failedTile.classList.contains('chat-image-failed'), true);
+  } finally {
+    setHostDirectory([]);
+    setActiveHost(SELF_HOST);
+  }
+});
+
+test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch attempt IDs', async (t) => {
+  const f = chatFixture(t, { managed: true, engine: 'claude', isMac: true });
+  f.setPage([]);
+  await f.chat.load('latest');
+
+  // Idle + empty queue: both immediate-send buttons hidden.
+  f.chat.renderQuestion();
+  assert.equal(f.chat.interjectBtn.hidden, true);
+  assert.equal(f.chat.interruptSendBtn.hidden, true);
+
+  // Working (Claude): 插话 (steer) + 打断并发送 (interrupt) visible.
+  f.cards.get('run-1').state = 'working';
+  f.chat.input.value = 'steer this turn';
+  f.chat.updateComposer();
+  f.chat.renderQuestion();
+  assert.equal(f.chat.interjectBtn.hidden, false);
+  assert.equal(f.chat.interjectBtn.textContent, '插话');
+  assert.equal(f.chat.interjectBtn.disabled, false);
+  assert.equal(f.chat.interruptSendBtn.hidden, false);
+  assert.equal(f.chat.interruptSendBtn.disabled, false);
+  assert.match(f.chat.keyboardHint.textContent, /插话/);
+
+  // Mod+Shift+Enter while working sends when: 'steer'.
+  f.setDeliverResult({ ok: true, steered: true, delivered: true });
+  f.dispatch(f.chat.input, 'keydown', { key: 'Enter', metaKey: true, shiftKey: true });
+  await flush();
+  assert.equal(f.delivered.at(-1).when, 'steer');
+  assert.equal(f.chat.pending.at(-1).kind, 'steered');
+  assert.equal(f.chat.pending.at(-1).status, '已插话 · 等待 Agent 看到');
+
+  // Mod+Enter for managed run sends when: 'queue'.
+  f.chat.input.value = 'explicit queue';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, queued: true, item: { id: 'q-mod', text: 'explicit queue' } });
+  f.dispatch(f.chat.input, 'keydown', { key: 'Enter', metaKey: true });
+  await flush();
+  assert.equal(f.delivered.at(-1).when, 'queue');
+
+  // Waiting: 插话 disabled with WAITING_REFUSAL; Mod+Shift+Enter refuses with notice.
+  f.cards.get('run-1').state = 'waiting';
+  f.chat.input.value = 'blocked while waiting';
+  f.chat.updateComposer();
+  f.chat.renderQuestion();
+  assert.equal(f.chat.interjectBtn.disabled, true);
+  assert.equal(f.chat.interjectBtn.title, delivery.WAITING_REFUSAL);
+  const beforeDelivered = f.delivered.length;
+  f.dispatch(f.chat.input, 'keydown', { key: 'Enter', metaKey: true, shiftKey: true });
+  await flush();
+  assert.equal(f.delivered.length, beforeDelivered);
+  assert.equal(f.chat.notice.textContent, delivery.WAITING_REFUSAL);
+
+  // Error: 立即发送 (when: 'now') enabled.
+  f.cards.get('run-1').state = 'error';
+  f.chat.input.value = 'wake after error';
+  f.chat.updateComposer();
+  f.chat.renderQuestion();
+  assert.equal(f.chat.interjectBtn.hidden, false);
+  assert.equal(f.chat.interjectBtn.textContent, '立即发送');
+  assert.equal(f.chat.interjectBtn.disabled, false);
+  f.setDeliverResult({ ok: false, notSent: true, error: 'temporary refusal' });
+  await f.chat.send('auto');
+  assert.equal(f.chat.retryIntent?.id, f.delivered.at(-1).attempt);
+  const firstAttempt = f.delivered.at(-1).attempt;
+  // Switching from 'auto' to 'now' mints a fresh attempt ID!
+  f.setDeliverResult({ ok: true, delivered: true });
+  await f.chat.sendImmediate();
+  assert.equal(f.delivered.at(-1).when, 'now');
+  assert.notEqual(f.delivered.at(-1).attempt, firstAttempt, 'mode switch mints a new attempt ID');
+
+  // Unmanaged CLI hides immediate-send controls even while working.
+  const u = chatFixture(t, { managed: false, engine: 'claude' });
+  u.setPage([]);
+  await u.chat.load('latest');
+  u.pane.info.unmanaged.state = 'working';
+  u.chat.renderQuestion();
+  assert.equal(u.chat.interjectBtn.hidden, true);
+  assert.equal(u.chat.interruptSendBtn.hidden, true);
+});
+
+test('Inline queue strip renders pending/pasted/later/unknown, folds >4 rows, serializes actions, and skips hidden/empty fetches', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  f.setPage([]);
+  await f.chat.load('latest');
+
+  // Idle with queued=0 skips GET /queue.
+  await f.chat.syncQueue();
+  assert.equal(f.apiCalls.queue.length, 0);
+
+  // Sending a queued item applies res.queue immediately, shows .chat-queue, and deduplicates from .chat-pending.
+  const qView = {
+    run: 'run-1',
+    state: 'working',
+    hold: 'Agent 正在工作，完成后按顺序送达',
+    items: [
+      { id: 'q1', text: 'first queued item', source: 'chat' },
+      { id: 'q2', text: 'pasted item', source: 'chat', pasted: true },
+      { id: 'q3', text: 'parked item', source: 'composer', parked: true },
+      { id: 'q4', text: 'unknown item', deliveryUnknown: 'lost ack' },
+    ],
+    later: [{ id: 'l1', text: 'later item', not_before: '2026-12-06T23:59:00Z', source: 'chat' }],
+    sent: [],
+    sentOffsets: {},
+  };
+  f.setQueue(qView);
+  f.chat.input.value = 'first queued item';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, queued: true, item: { id: 'q1', text: 'first queued item' }, queue: qView });
+  await f.chat.send('auto');
+
+  assert.equal(f.chat.queuePanel.hidden, false);
+  assert.equal(f.setQueuedCalls.length, 1);
+  // Live queued item q1 is visually deduplicated out of .chat-pending while shown in .chat-queue.
+  assert.equal(f.chat.receipts.hidden, true);
+  assert.equal(f.chat.pending.some((p) => p.queueItemId === 'q1'), true, 'local receipt still tracked in memory');
+
+  // >4 rows fold to 3 + "还有 2 条" button; expanding reveals all 5.
+  assert.equal(f.chat.queuePanel.querySelectorAll('.chat-queue-row').length, 3);
+  const moreBtn = f.chat.queuePanel.querySelector('.chat-queue-more');
+  assert.match(moreBtn.textContent, /还有 2 条/);
+  moreBtn.click();
+  assert.equal(f.chat.queuePanel.querySelectorAll('.chat-queue-row').length, 5);
+
+  // Unknown item blocks 立即发送 and 全部立即发送 and exposes read-only 查看队列 only.
+  assert.equal(f.chat.queuePanel.querySelector('.chat-queue-flush').disabled, true);
+  assert.equal(f.chat.queuePanel.querySelector('.chat-queue-send-now').disabled, true);
+  const unknownRow = f.chat.queuePanel.querySelector('.chat-queue-row.is-unknown');
+  assert.equal(unknownRow.querySelector('.chat-queue-send-now'), null);
+  unknownRow.querySelector('.chat-queue-detail').click();
+  assert.equal(f.openQueueCalls.length, 1);
+  assert.equal(f.openQueueCalls[0][0], 'run-1');
+  assert.equal(f.openQueueCalls[0][1]?.hostID, SELF_HOST);
+
+  // Without unknown items and not waiting, 立即发送 and 撤回 work cleanly.
+  const cleanQueue = {
+    run: 'run-1',
+    state: 'working',
+    items: [
+      { id: 'q1', text: 'first queued item', source: 'chat' },
+      { id: 'q2', text: 'second queued item', source: 'chat' },
+    ],
+    later: [],
+    sent: [],
+    sentOffsets: {},
+  };
+  f.setQueue(cleanQueue);
+  f.chat.applyQueueView(cleanQueue);
+  const sendNowBtn = f.chat.queuePanel.querySelector('.chat-queue-row[data-id="q1"] .chat-queue-send-now');
+  assert.equal(sendNowBtn.disabled, false);
+  sendNowBtn.click();
+  await flush();
+  assert.deepEqual(f.apiCalls.sendQueued, [{ run: 'run-1', id: 'q1' }]);
+  // q1 transitioned from queued -> delivered via qv.sent!
+  assert.equal(f.chat.pending.find((p) => p.queueItemId === 'q1')?.kind, 'delivered');
+
+  // Withdrawing q2 via inline 撤回 button hides queuePanel once empty.
+  f.chat.queuePanel.querySelector('.chat-queue-row[data-id="q2"] .chat-queue-withdraw').click();
+  await flush();
+  assert.deepEqual(f.apiCalls.withdrawQueued, [{ run: 'run-1', id: 'q2' }]);
+  assert.equal(f.chat.queuePanel.hidden, true);
+});
+
+test('Automatic .chat-pending reconciliation enforces boundaryOffset, queue sentOffsets, detached tail, history mode, idle grace, and protects failed/unknown', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  // Initial transcript with an existing identical prompt at offset 0 (end = 100).
+  f.setPage([{ id: 'old-u', offset: 0, type: 'message', role: 'user', text: 'same prompt' }], { end: 100 });
+  await f.chat.load('latest');
+
+  // Send 'same prompt': boundaryOffset captured as 100 -> pre-existing offset 0 row MUST NOT clear it!
+  f.setBoundaryEnd(100);
+  f.chat.input.value = 'same prompt';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, delivered: true });
+  await f.chat.send();
+  await flush();
+  assert.equal(f.chat.pending.length, 1);
+  assert.equal(f.chat.pending[0].boundaryOffset, 100);
+  assert.equal(f.chat.receipts.hidden, false);
+
+  // Detached scrolled-up tail poll receives post-boundary echo at offset 120 -> clears even while detached!
+  f.chat.stuck = false;
+  f.api.terminalChat = async (_id, q = {}) => {
+    if (q.identity) return { identity: f.chat.identity, end: 200 };
+    if ('after' in q) {
+      return {
+        identity: f.chat.identity,
+        source: 'src-1',
+        items: [{ id: 'new-u', offset: 120, type: 'message', role: 'user', text: 'same prompt' }],
+        start: 100,
+        end: 200,
+        newer: false,
+      };
+    }
+    return { identity: f.chat.identity, source: 'src-1', items: [], start: 0, end: 200, newer: false };
+  };
+  await f.chat.load('tail');
+  assert.equal(f.chat.pending.length, 0, 'detached tail echo clears receipt');
+  assert.equal(f.chat.receipts.hidden, true);
+
+  // Native unknown & failed receipts NEVER auto-clear, even with matching post-boundary echo or past grace.
+  f.chat.stuck = true;
+  f.chat.input.value = 'never clear me';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, item: { id: 'nat-u', native: { state: 'unknown', note: 'uncertain' } } });
+  await f.chat.send();
+  await flush();
+  assert.equal(f.chat.pending[0].kind, 'unknown');
+  assert.equal(f.chat.pending[0].unknown, true);
+
+  f.chat.input.value = '/compact';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, delivered: true });
+  await f.chat.send();
+  await flush();
+  assert.equal(f.chat.pending.length, 2);
+
+  // Empty tail poll before 60s grace keeps /compact; after 60s while idle, /compact expires while unknown stays!
+  f.api.terminalChat = async (_id, q = {}) => (
+    'after' in q
+      ? { identity: f.chat.identity, source: 'src-1', items: [], start: 200, end: 200, newer: false }
+      : { identity: f.chat.identity, source: 'src-1', items: [], start: 0, end: 200, newer: false }
+  );
+  await f.chat.load('tail');
+  assert.equal(f.chat.pending.length, 2);
+
+  f.setNow(1_700_000_000_000 + receipts.CHAT_DELIVERED_GRACE_MS + 1000);
+  await f.chat.load('tail');
+  assert.equal(f.chat.pending.length, 1, 'idle grace expires non-echoing delivered command only');
+  assert.equal(f.chat.pending[0].kind, 'unknown', 'unknown receipt stays intact');
+
+  // Sending while in history mode switches mode back to 'latest'.
+  f.chat.mode = 'history';
+  f.chat.input.value = 'from history';
+  f.chat.updateComposer();
+  await f.chat.send();
+  await flush();
+  assert.equal(f.chat.mode, 'latest');
+});
+
+test('Edge cases: ChatRail fallback & step boundaries, Markdown unsafe imageURL rejection, pastedOut & sentOffsets reconciliation, and blob retention across failed retry', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  // 1. ChatRail gracefully falls back to chat.items when terminalUserTurns throws.
+  f.setUserTurns(async () => { throw new Error('404 not implemented'); });
+  f.setPage([
+    { id: 'u1:0', offset: 0, type: 'message', role: 'user', text: 'turn one' },
+    { id: 'a1', offset: 100, type: 'message', role: 'assistant', text: 'reply one' },
+  ]);
+  await f.chat.load('latest');
+  await flush();
+  assert.equal(f.chat.rail.turns.length, 1);
+  assert.equal(f.chat.rail.el.dataset.state, 'available');
+  f.chat.rail.navIndex = 0;
+  assert.equal(f.chat.rail.step(-1), '已经是第一条用户消息');
+  let bottomCalls = 0;
+  const origBottom = f.chat.bottom.bind(f.chat);
+  f.chat.bottom = () => { bottomCalls++; origBottom(); };
+  assert.equal(f.chat.rail.step(1), true);
+  assert.equal(bottomCalls, 1, 'step(+1) past last turn returns to bottom');
+
+  // 2. session-markdown rejects unsafe URLs returned by imageURL callback.
+  const unsafeBlocks = f.context.renderMarkdown('![bad](local.png)', {
+    source: { hostID: SELF_HOST, ws: 'workspace', terminal: 'term-1', cwd: '/repo' },
+    imageURL: () => 'https://evil.example/a.png',
+  });
+  assert.equal(unsafeBlocks[0].querySelector('img'), null);
+  assert.ok(unsafeBlocks[0].querySelector('.chat-md-image-fallback'));
+
+  // 3. Blob URL is retained while a failed receipt references the attachment, then revoked once dismissed.
+  const imgFile = new File(['bytes'], 'keep-for-retry.png', { type: 'image/png' });
+  await f.chat.addFiles([imgFile]);
+  const blobUrl = f.createdBlobs.at(-1).url;
+  f.chat.input.value = 'will fail';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: false, notSent: true, error: 'refused' });
+  await f.chat.send();
+  await flush();
+  assert.equal(f.revokedBlobs.includes(blobUrl), false, 'blob preview kept while failed receipt holds attachment');
+  f.chat.attachments = [];
+  f.chat.pending = [];
+  f.chat.renderPending();
+  assert.equal(f.revokedBlobs.includes(blobUrl), true, 'blob preview revoked once no attachment or receipt references it');
+
+  // 4. Pasted receipt clears via pastedOut.id, and queued -> sent uses server sentOffsets.
+  f.chat.input.value = 'pasted prompt';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, pasted: true, item: { id: 'p-1', text: 'pasted prompt' } });
+  await f.chat.send();
+  await flush();
+  assert.equal(f.chat.pending.at(-1).kind, 'pasted');
+  f.chat.applyQueueView({ run: 'run-1', state: 'done', items: [], later: [], sent: [], pastedOut: { id: 'p-1', text: 'pasted prompt', at: new Date().toISOString() } });
+  assert.equal(f.chat.pending.length, 0, 'pastedOut.id clears pasted receipt');
+
+  f.setBoundaryEnd(100);
+  f.chat.input.value = 'queued delayed prompt';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, queued: true, item: { id: 'q-delay', text: 'queued delayed prompt' } });
+  await f.chat.send();
+  await flush();
+  // Server later delivers q-delay at byte offset 500; an earlier echo at 250 must NOT clear it, while 500 does!
+  f.chat.applyQueueView({ run: 'run-1', state: 'done', items: [], later: [], sent: ['q-delay'], sentOffsets: { 'q-delay': 500 } });
+  assert.equal(f.chat.pending[0].kind, 'delivered');
+  assert.equal(f.chat.pending[0].boundaryOffset, 500);
+  assert.equal(f.chat.reconcilePending([{ id: 'other-u', offset: 250, type: 'message', role: 'user', text: 'queued delayed prompt' }]), false);
+  assert.equal(f.chat.reconcilePending([{ id: 'real-u', offset: 500, type: 'message', role: 'user', text: 'queued delayed prompt' }]), true);
+  assert.equal(f.chat.pending.length, 0);
+});
+
+test('Stage 5 regressions: send/syncQueue race, cross-host scoping, queueLoading unwedge, sending blob retention, ChatRail jumpLock & a11y, queue notices, ~/ paths, terminal-state wakeup', async (t) => {
+  // 1. Stale in-flight syncQueue() racing with send() MUST NOT overwrite newer result.queue or drop queued receipt.
+  const f = chatFixture(t, { managed: true, hostID: 'host-a' });
+  f.setPage([]);
+  await f.chat.load('latest');
+  f.cards.set('run-1', { run: 'run-1', state: 'working', queued: 1 });
+
+  let resolveStaleQueue;
+  f.api.queue = () => new Promise((resolve) => { resolveStaleQueue = resolve; });
+  const staleSync = f.chat.syncQueue({ force: true });
+  assert.equal(f.chat.queueLoading, true);
+
+  const postSendQueue = {
+    run: 'run-1',
+    state: 'working',
+    items: [{ id: 'q-new', text: 'freshly queued', source: 'chat' }],
+    later: [],
+    sent: [],
+    sentOffsets: {},
+  };
+  f.chat.input.value = 'freshly queued';
+  f.chat.updateComposer();
+  f.setDeliverResult({
+    ok: true,
+    queued: true,
+    note: '没有插话：终端里有权限框还没回答，已排队',
+    item: { id: 'q-new', text: 'freshly queued' },
+    queue: postSendQueue,
+  });
+  await f.chat.send('steer');
+  // Resolve the earlier pre-send GET /queue AFTER send() applied postSendQueue!
+  resolveStaleQueue({ run: 'run-1', state: 'working', items: [], later: [], sent: [], sentOffsets: {} });
+  await staleSync;
+  await flush();
+
+  assert.equal(f.chat.queueView.items.length, 1, 'stale syncQueue did not roll back queueView');
+  assert.equal(f.chat.queueView.items[0].id, 'q-new');
+  assert.equal(f.chat.pending.some((p) => p.queueItemId === 'q-new'), true, 'queued receipt survived stale syncQueue');
+  assert.equal(f.chat.notice.textContent, '没有插话：终端里有权限框还没回答，已排队', 'steer fallback note surfaced');
+  assert.equal(f.setQueuedCalls.at(-1)[4], 'host-a', 'setQueued scoped to pane hostID');
+
+  // 2. runQueueAction surfaces native/unknown outcome notices instead of blindly saying '已发送'.
+  f.api.sendQueued = async () => ({
+    delivered: false,
+    item: { id: 'q-new', text: 'freshly queued', native: { state: 'unknown', note: 'uncertain' } },
+    queue: { run: 'run-1', state: 'working', items: [{ id: 'q-new', text: 'freshly queued', native: { state: 'unknown' } }], later: [], sent: [] },
+  });
+  await f.chat.runQueueAction(() => f.api.sendQueued('run-1', 'q-new'), '已发送');
+  assert.equal(f.chat.notice.textContent, '接收结果未知', 'native unknown notice shown instead of 已发送');
+
+  f.api.sendQueued = async () => ({
+    delivered: false,
+    unknown: true,
+    queue: { run: 'run-1', state: 'working', items: [{ id: 'q-new', text: 'freshly queued', deliveryUnknown: 'lost' }], later: [], sent: [] },
+  });
+  await f.chat.runQueueAction(() => f.api.sendQueued('run-1', 'q-new'), '已发送');
+  assert.equal(f.chat.notice.textContent, delivery.UNKNOWN_DELIVERY_MESSAGE);
+
+  // 3. syncQueue() never wedges queueLoading=true when sameSession(context) becomes false while identity is null.
+  const f2 = chatFixture(t, { managed: true });
+  f2.cards.set('run-1', { run: 'run-1', state: 'working', queued: 1 });
+  let resolveRun1Queue;
+  f2.api.queue = () => new Promise((resolve) => { resolveRun1Queue = resolve; });
+  assert.equal(f2.chat.identity ?? null, null);
+  const pSync = f2.chat.syncQueue({ force: true });
+  assert.equal(f2.chat.queueLoading, true);
+  // Pane run changes before first load sets identity!
+  f2.pane.agent = { run: 'run-2', engine: 'claude' };
+  resolveRun1Queue({ run: 'run-1', state: 'working', items: [], later: [] });
+  await pSync;
+  assert.equal(f2.chat.queueLoading, false, 'queueLoading unwedged after sameSession mismatch with null identity');
+
+  // 4. Blob preview is retained while a send is in-flight in this.sending even if receipt is dismissed before failure restore.
+  const f3 = chatFixture(t, { managed: true });
+  f3.setPage([]);
+  await f3.chat.load('latest');
+  const imgFile = new File(['png'], 'inflight.png', { type: 'image/png' });
+  await f3.chat.addFiles([imgFile]);
+  const inflightBlob = f3.createdBlobs.at(-1).url;
+  let resolveDeliver;
+  f3.setDeliverResult(() => new Promise((resolve) => { resolveDeliver = resolve; }));
+  f3.chat.input.value = 'send with blob';
+  f3.chat.updateComposer();
+  const sendPromise = f3.chat.send();
+  await flush();
+  // Dismiss receipt while deliverMessage is still in-flight!
+  f3.chat.pending = [];
+  f3.chat.renderPending();
+  assert.equal(f3.revokedBlobs.includes(inflightBlob), false, 'blob stays alive while referenced by in-flight this.sending');
+  // Now fail delivery so attachments restore into composer.
+  resolveDeliver({ ok: false, notSent: true, error: 'offline' });
+  await sendPromise;
+  await flush();
+  assert.equal(f3.chat.attachments.length, 1, 'attachment restored into composer');
+  assert.equal(f3.revokedBlobs.includes(inflightBlob), false, 'blob still alive for restored composer thumbnail');
+
+  // 5. ChatRail preview has NO aria-hidden, cross-page activate preserves navIndex across locateMessage scrolls & rejects failed locate.
+  assert.equal(f3.chat.rail.preview.getAttribute('aria-hidden') ?? null, null, 'ChatRail preview must not have aria-hidden');
+  f3.chat.rail.visible = true;
+  f3.chat.rail.turns = [
+    { id: 'off-0', nativeId: 'off-0', offset: 0, text: 'off page 0' },
+    { id: 'off-1', nativeId: 'off-1', offset: 100, text: 'off page 1' },
+  ];
+  f3.chat.rail.el.dataset.state = 'available';
+  // Failed locateMessage (target node not rendered): returns false and does not announce success.
+  f3.chat.rail.status.textContent = '';
+  f3.chat.locateMessage = async () => {};
+  assert.equal(await f3.chat.rail.activate(0), false);
+  assert.equal(f3.chat.rail.status.textContent, '');
+  // Successful cross-page locateMessage firing intermediate scroll events preserves navIndex & does not eat next user scroll.
+  f3.chat.locateMessage = async (item) => {
+    f3.chat.scroller.scrollTop = 0;
+    f3.dispatch(f3.chat.scroller, 'scroll');
+    const node = f3.context.h('article.chat-message', { dataset: { id: item.id, role: 'user', offset: String(item.offset) } });
+    f3.chat.list.replaceChildren(node);
+    f3.chat.scroller.scrollTop = 240;
+    f3.dispatch(f3.chat.scroller, 'scroll');
+  };
+  assert.equal(await f3.chat.rail.activate(0), true);
+  assert.equal(f3.chat.rail.navIndex, 0, 'navIndex preserved across programmatic scrolls during locateMessage');
+  assert.equal(f3.chat.rail.status.textContent, '已跳到这条用户消息');
+  // Next genuine user scroll clears navIndex immediately (not eaten by stale jumpLock).
+  f3.chat.scroller.scrollTop = 300;
+  f3.dispatch(f3.chat.scroller, 'scroll');
+  assert.equal(f3.chat.rail.navIndex, null, 'genuine user scroll after jump clears navIndex');
+
+  // 6. ~/ image paths resolve against app.home in userBubbleMedia, assistantMarkdownOpts, and assistantExtraImages.
+  const f4 = chatFixture(t, { managed: true });
+  f4.setPage([
+    { id: 'u-tilde', offset: 10, type: 'message', role: 'user', cwd: '/repo', text: '请用 Read查看图片：~/pics/user.png' },
+    { id: 'a-tilde', offset: 20, type: 'message', role: 'assistant', cwd: '/repo', text: 'See ![inline](~/pics/md.png) and ~/pics/extra.png' },
+  ]);
+  await f4.chat.load('latest');
+  const uMedia = f4.chat.userBubbleMedia({ id: 'u-tilde', offset: 10, cwd: '/repo', text: '请用 Read查看图片：~/pics/user.png' });
+  assert.equal(uMedia.entries.length, 1);
+  assert.equal(uMedia.entries[0].path, '/home/tester/pics/user.png');
+  const inlinePaths = new Set();
+  const mdOpts = f4.chat.assistantMarkdownOpts({ id: 'a-tilde', offset: 20, cwd: '/repo' }, inlinePaths);
+  const mdResolved = mdOpts.imageURL('~/pics/md.png', 'inline');
+  assert.equal(mdResolved?.path, '/home/tester/pics/md.png');
+  const extraImgs = f4.chat.assistantExtraImages({ id: 'a-tilde', offset: 20, cwd: '/repo', text: 'See ![inline](~/pics/md.png) and ~/pics/extra.png' }, inlinePaths);
+  assert.deepEqual([...extraImgs.map((e) => e.path)], ['/home/tester/pics/extra.png']);
+  // When home is unavailable (e.g. non-active host), ~/ MUST return null instead of concatenating onto cwd!
+  f4.context.app.home = '';
+  const noHomeOpts = f4.chat.assistantMarkdownOpts({ id: 'a-tilde', offset: 20, cwd: '/repo' }, new Set());
+  assert.equal(noHomeOpts.imageURL('~/pics/md.png', 'inline'), null);
+
+  // 7. Unmanaged AgentChat subscribes to terminal-state and wakes immediately (and unsubscribes on dispose).
+  const f5 = chatFixture(t, { managed: false });
+  f5.setPage([]);
+  await f5.chat.load('latest');
+  let pollScheduled = 0;
+  let railActivity = 0;
+  f5.chat.schedulePoll = (ms) => { if (ms === 150) pollScheduled++; };
+  f5.chat.rail.onAgentActivity = () => { railActivity++; };
+  f5.context.bus.emit('terminal-state', { hostID: SELF_HOST, ws: 'workspace', terminal: 'term-1', terminalState: true });
+  assert.equal(pollScheduled, 1);
+  assert.equal(railActivity, 1);
+  f5.chat.dispose();
+  f5.context.bus.emit('terminal-state', { hostID: SELF_HOST, ws: 'workspace', terminal: 'term-1', terminalState: true });
+  assert.equal(pollScheduled, 1, 'terminal-state unsubscribed on dispose');
+
+  // 8. delivery.js setQueued updates only the target host's card and skips rendering/emitting when backgrounded.
+  const deliverySrc = read('delivery.js');
+  const setQueuedStart = deliverySrc.indexOf('function setQueued(');
+  const setQueuedEnd = deliverySrc.indexOf('\n// ---------- badges', setQueuedStart);
+  const hostAMap = new Map([['run-1', { run: 'run-1', queued: 0, nativeHistory: 0, nativeSourcesError: '' }]]);
+  const hostBMap = new Map([['run-1', { run: 'run-1', queued: 0, nativeHistory: 0, nativeSourcesError: '' }]]);
+  let activeHost = 'host-b';
+  let renderCalls = 0, sidebarCalls = 0;
+  const emitted = [];
+  const sqCtx = vm.createContext({
+    activeHostID: () => activeHost,
+    app: { agents: { bound: (h) => (h === 'host-a' ? hostAMap : hostBMap) } },
+    render: () => { renderCalls++; },
+    renderSidebar: () => { sidebarCalls++; },
+    bus: { emit: (...a) => emitted.push(a) },
+  });
+  vm.runInContext(`${deliverySrc.slice(setQueuedStart, setQueuedEnd)}\nglobalThis.setQueued = setQueued;`, sqCtx);
+  sqCtx.setQueued('run-1', 3, 1, '', 'host-a');
+  assert.equal(hostAMap.get('run-1').queued, 3, 'Host A card updated');
+  assert.equal(hostAMap.get('run-1').nativeHistory, 1);
+  assert.equal(hostBMap.get('run-1').queued, 0, 'Active Host B card untouched');
+  assert.equal(renderCalls, 0, 'background host update does not re-render active host');
+  assert.equal(sidebarCalls, 0);
+  assert.equal(emitted.length, 0);
+  activeHost = 'host-a';
+  sqCtx.setQueued('run-1', 4, 1, '', 'host-a');
+  assert.equal(hostAMap.get('run-1').queued, 4);
+  assert.equal(renderCalls, 1);
+  assert.equal(sidebarCalls, 1);
+  assert.equal(emitted.length, 1);
+});
+
+

@@ -381,11 +381,18 @@ export function initSidebar(node, hk) {
   });
   bus.on('terminal-seen', ({ hostID, id, waitingIDs }) => {
     const t = (agentTerminalCache.bound(hostID).get('all') || []).find((x) => x.id === id);
-    acknowledgeWaiting(t?.unmanaged, waitingIDs);
+    const u = t?.unmanaged;
+    if (u?.state === 'waiting') acknowledgeWaiting(u, waitingIDs);
+    else if (u && u.state !== 'working') u.unread = false;
     if (hostFocused(hostID)) renderSoon();
   });
-  bus.on('agent-seen', ({ hostID, run, waitingIDs }) => {
-    for (const t of agentTerminalCache.bound(hostID).get('all') || []) if (t.agent?.run === run) acknowledgeWaiting(t.agent, waitingIDs);
+  bus.on('agent-seen', ({ hostID, run, waitingIDs, state, stateStartedAt, errorAt }) => {
+    for (const t of agentTerminalCache.bound(hostID).get('all') || []) {
+      if (t.agent?.run !== run) continue;
+      if (t.agent.state === 'waiting') acknowledgeWaiting(t.agent, waitingIDs);
+      else if (t.agent.state === state && t.agent.stateStartedAt === stateStartedAt
+        && (t.agent.state !== 'error' || t.agent.errorAt === errorAt)) t.agent.unread = false;
+    }
     if (hostFocused(hostID)) renderSoon();
   });
   setInterval(() => { if (!document.hidden) refresh(); }, 20000);

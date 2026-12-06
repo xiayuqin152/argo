@@ -394,7 +394,10 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			// it pastes, as the hold says. A pasted message gets its Enter.
 			var handled, changed bool
 			var nativeErr error
+			var preOffset int64
+			var hasPreOffset bool
 			if it.Pasted != nil {
+				preOffset, hasPreOffset = it.Pasted.Offset, true
 				out, err := s.queue.enterPasted(q, t, it)
 				if err != nil {
 					if errors.Is(err, errAgentInputUnknown) {
@@ -438,33 +441,36 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			}
 			if handled {
 				q.submitted(t)
-			} else if err := s.queue.write(q, t, it); err != nil {
-				if errors.Is(err, errWakeOrigin) {
-					if serr := s.queue.discardSession(run, q, it, err); serr != nil {
-						return n, markMaybeSent(serr)
+			} else {
+				preOffset, hasPreOffset = transcriptEOF(t.transcriptPath)
+				if err := s.queue.write(q, t, it); err != nil {
+					if errors.Is(err, errWakeOrigin) {
+						if serr := s.queue.discardSession(run, q, it, err); serr != nil {
+							return n, markMaybeSent(serr)
+						}
+						return n, err
+					}
+					if errors.Is(err, errAgentInputUnknown) {
+						q.markUnknown(it, err)
+						return n, markMaybeSent(errors.Join(err, q.save(run)))
+					}
+					var noEnter errNoEnter
+					if errors.As(err, &noEnter) {
+						// Pasted without its Enter: used up, not sent again.
+						if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
+							return n + 1, markMaybeSent(err)
+						}
+						return n + 1, markMaybeSent(errHeld{noEnter.msg})
+					}
+					var notAt errNotAtPrompt
+					if errors.As(err, &notAt) {
+						return n, markNotSent(errHeld{notAt.msg + "，没有写入"})
 					}
 					return n, err
 				}
-				if errors.Is(err, errAgentInputUnknown) {
-					q.markUnknown(it, err)
-					return n, markMaybeSent(errors.Join(err, q.save(run)))
-				}
-				var noEnter errNoEnter
-				if errors.As(err, &noEnter) {
-					// Pasted without its Enter: used up, not sent again.
-					if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
-						return n + 1, markMaybeSent(err)
-					}
-					return n + 1, markMaybeSent(errHeld{noEnter.msg})
-				}
-				var notAt errNotAtPrompt
-				if errors.As(err, &notAt) {
-					return n, markNotSent(errHeld{notAt.msg + "，没有写入"})
-				}
-				return n, err
 			}
 			n++
-			if err := q.completePTY(run, it, true, ""); err != nil {
+			if err := q.completePTYWithOffset(run, it, true, "", preOffset, hasPreOffset); err != nil {
 				return n, err
 			}
 			if id != "" {

@@ -237,6 +237,9 @@ type target struct {
 	// all. Messages keep waiting; an explicit 「立即发送」 is refused by write,
 	// which looks again right before it types.
 	wait string
+	// transcriptPath is the run's resolved native transcript file path,
+	// captured outside q.mu so pre-write EOF sampling only does os.Stat.
+	transcriptPath string
 }
 
 // noHooks reports a CLI whose state comes from terminal signals only.
@@ -322,6 +325,8 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 	}
 	if rt.Exited != nil {
 		t.hold = "Agent 已退出"
+	} else {
+		t.transcriptPath = h.s.runTranscriptPath(run)
 	}
 	return t, nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -401,17 +402,25 @@ func TestQueueWaitsForTheUsersDraft(t *testing.T) {
 	t.Setenv("LOOM_LAUNCH_ID", launch)
 	hook := func(name string) { sendHook(t, map[string]any{"hook_event_name": name, "session_id": session}) }
 	draft := ptyd.Screen{Lines: []string{"", "❯ 我还没写完"}, CursorX: 10, CursorY: 1}
+	var screensMu sync.Mutex
 	var screens []ptyd.Screen // what the CLI shows at each look; the last one repeats
+	setScreens := func(next ...ptyd.Screen) {
+		screensMu.Lock()
+		screens = next
+		screensMu.Unlock()
+	}
 	old := resumeScreen
 	t.Cleanup(func() { resumeScreen = old })
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		screensMu.Lock()
 		s := screens[0]
 		if len(screens) > 1 {
 			screens = screens[1:]
 		}
+		screensMu.Unlock()
 		return s, nil
 	}
-	screens = []ptyd.Screen{draft}
+	setScreens(draft)
 
 	hook("UserPromptSubmit")
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working })
@@ -422,17 +431,17 @@ func TestQueueWaitsForTheUsersDraft(t *testing.T) {
 	if v := getQueue(t, e, run); len(v.Items) != 1 || !strings.Contains(v.Hold, "还没发出") {
 		t.Fatalf("hold with a draft: %+v", v)
 	}
-	screens = []ptyd.Screen{idleScreen}
+	setScreens(idleScreen)
 	waitLog(t, log, ps+"排队的消息"+pe+"\r")
 
 	// Two paste-only messages: the user starts typing after the first one.
 	hook("UserPromptSubmit")
 	hook("Stop")
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
-	screens = []ptyd.Screen{draft}
+	setScreens(draft)
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "A", "when": "queue"}, nil)
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "B", "when": "queue"}, nil)
-	screens = []ptyd.Screen{idleScreen, draft}
+	setScreens(idleScreen, draft)
 	want := ps + "排队的消息" + pe + "\r" + ps + "A" + pe
 	waitLog(t, log, want)
 	stayLog(t, log, want, 300*time.Millisecond)

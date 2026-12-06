@@ -417,6 +417,8 @@ type unmanagedFingerprint struct {
 	waitingMembers     int
 	endedMembers       int
 	memberSummary      string
+	userTurns          int
+	lastUserTurnID     string
 }
 
 func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint {
@@ -432,6 +434,8 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 		waitingIDs:         strings.Join(u.WaitingIDs, "\x00"),
 		hasAsk:             u.Ask != nil,
 		backgroundCommands: u.BackgroundCommands,
+		userTurns:          u.userTurns,
+		lastUserTurnID:     u.lastUserTurnID,
 	}
 	if u.Ask != nil {
 		fp.askQuestionID = u.Ask.QuestionID
@@ -552,6 +556,13 @@ func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.
 		}
 		seen[info.ID] = true
 		fp := fingerprintUnmanaged(info.WS, u)
+		if snap != nil && len(snap.Agents) > 0 {
+			turns := snap.Agents[0].UserTurns
+			fp.userTurns = len(turns)
+			if n := len(turns); n > 0 {
+				fp.lastUserTurnID = turns[n-1].NativeID
+			}
+		}
 		if fp.cwd == "" {
 			fp.cwd = info.CwdNow
 		}

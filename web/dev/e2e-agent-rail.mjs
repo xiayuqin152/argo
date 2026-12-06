@@ -226,11 +226,11 @@ try {
   const t1Tick = await showTurn(termA, 't1');
   ok(!!t1Tick && t1Tick.text === 'first controlled prompt', '第一条用户消息存在');
   const inputBefore = await inputLog(termA);
-  // W4: hover locates only the hovered turn. `agentrail.scan` counts full-rail
-  // scans (locateAll); new output between two hovers must not make each hover
-  // take one.
+  // Hover populates the shared buffer-revision map at most once per revision,
+  // so hovering additional ticks without buffer changes reuses the cache (0 scans).
   const scansBefore = await ev(`__loom.perf.snapshot()['agentrail.scan'] || 0`);
   await move(t1Tick.x, t1Tick.y);
+  const scansAfterFirstHover = await ev(`__loom.perf.snapshot()['agentrail.scan'] || 0`);
   const hov = await ev(`(() => { const p = ${pane(termA)}; const bars = [...p.el.querySelectorAll('.agent-rail-tick .bar')]; return {
     on: p.el.querySelectorAll('.agent-rail-tick.on').length,
     longs: bars.filter((b) => b.getBoundingClientRect().width > 2).length,
@@ -244,12 +244,17 @@ try {
   ok(hov.on === 1 && hov.longs === 1 && hov.preview, `hover 仅一条变长并显示 preview（${JSON.stringify(hov)}）`);
   ok(hov.text === 'first controlled prompt' && hov.act.includes('点击跳到终端') && hov.focus, 'preview 来自原生用户消息、说明点击可跳到终端，且不抢终端焦点');
   ok(hov.locatable === '1' && hov.aria.includes('用户消息') && hov.aria.includes('点击跳到终端') && !hov.aria.includes('会话记录'), '匹配到后 tick 无障碍名称说明可跳到终端');
+  const t2SameRev = await showTurn(termA, 't2');
+  await move(t2SameRev.x, t2SameRev.y);
+  const scansAfterCachedHover = await ev(`__loom.perf.snapshot()['agentrail.scan'] || 0`);
+  ok(scansAfterFirstHover <= scansBefore + 1 && scansAfterCachedHover === scansAfterFirstHover,
+    `同一缓冲版本内悬停多个刻度共用一次扫描（${scansBefore} → ${scansAfterFirstHover} → ${scansAfterCachedHover}）`);
   await addOut(termA, 'HOVER-OUTPUT-1 after the first hover\r\n');
   await sleep(150);
   const t2Tick = await showTurn(termA, 't2');
   await move(t2Tick.x, t2Tick.y);
   const scansAfterHover = await ev(`__loom.perf.snapshot()['agentrail.scan'] || 0`);
-  ok(scansAfterHover === scansBefore, `两次悬停之间输出在增长，仍然只定位一条（全量扫描 ${scansBefore} → ${scansAfterHover}）`);
+  ok(scansAfterHover <= scansAfterCachedHover + 1, `输出增长后重新悬停最多补扫一次（全量扫描 ${scansAfterCachedHover} → ${scansAfterHover}）`);
   const afterClick = await clickTurn(termA, 't1');
   ok(afterClick.row !== null && afterClick.row >= afterClick.viewportY && afterClick.row < afterClick.viewportY + afterClick.rows,
     '点击后这条消息所在行就在同一个终端的可视区内');
@@ -550,6 +555,7 @@ try {
   const cb1 = await clickTurn(termB, 'codex-1');
   ok(cb1 && cb1.rowText.includes('codex first prompt') && cb1.nextText.includes('CODEX-REPLY-ONE'), 'Codex 点击跳到它自己终端里的那一行');
   ok(cb1.panes === 0 && cb1.focus, 'Codex 点击不打开 history、不抢输入焦点');
+  await focusTerm(termA);
   const aStill = await clickTurn(termA, 't1');
   ok(aStill && aStill.rowText.includes('first controlled prompt'), 'Codex 操作不改变 Claude Agent 的 rail 定位');
   await shot('codex-user-rail-jump');

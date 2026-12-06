@@ -30,10 +30,72 @@ const (
 	pageChunk = 256 << 10
 	// pageHead is enough of a record to classify it without decoding.
 	pageHead = 4096
+	// maxChatImageRecord bounds a single chat record carrying embedded raster
+	// base64 image blocks (up to 20 MiB raw ≈ 26.7 MiB base64 + JSON envelope).
+	// Plain-text records keep the stricter maxRecord (8 MiB) ceiling.
+	maxChatImageRecord = 28 << 20
 )
 
 // ErrBadCursor reports a page cursor that is not a record boundary.
 var ErrBadCursor = errors.New("会话位置无效")
+
+// ErrRecordTooLarge reports a single record exceeding the bounded read ceiling.
+var ErrRecordTooLarge = errors.New("单条会话记录超过大小上限")
+
+var (
+	chatImageMarker      = []byte(`"image"`)
+	chatInputImageMarker = []byte(`"input_image"`)
+	chatDataImageMarker  = []byte(`data:image/`)
+)
+
+func hasEmbeddedImageMarker(b []byte) bool {
+	return bytes.Contains(b, chatImageMarker) || bytes.Contains(b, chatInputImageMarker) || bytes.Contains(b, chatDataImageMarker)
+}
+
+func chatRecordHasImage(items []providers.ChatItem) bool {
+	for _, it := range items {
+		if len(it.Images) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// fileHasEmbeddedImageMarker scans [start, end) in bounded 64 KiB chunks for
+// embedded image markers so oversized plain-text records are skipped without
+// allocating a multi-megabyte buffer.
+func fileHasEmbeddedImageMarker(f *os.File, start, end int64, head []byte) (bool, error) {
+	if hasEmbeddedImageMarker(head) {
+		return true, nil
+	}
+	const (
+		scanChunk = 64 << 10
+		overlap   = 16
+	)
+	var buf [scanChunk + overlap]byte
+	pos := start + int64(len(head))
+	prev := min(len(head), overlap)
+	copy(buf[:prev], head[len(head)-prev:])
+	for pos < end {
+		want := min(int64(scanChunk), end-pos)
+		n, err := f.ReadAt(buf[prev:prev+int(want)], pos)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		if n == 0 {
+			break
+		}
+		window := buf[:prev+n]
+		if hasEmbeddedImageMarker(window) {
+			return true, nil
+		}
+		keep := min(len(window), overlap)
+		copy(buf[:keep], window[len(window)-keep:])
+		prev = keep
+		pos += int64(n)
+	}
+	return false, nil
+}
 
 // PageRecord is what one native record adds to the page.
 type PageRecord struct {
@@ -304,6 +366,71 @@ func openTranscript(path string) (*os.File, int64, error) {
 	return f, 0, nil
 }
 
+// CheckCursor verifies that offset is a valid record boundary (or EOF) of path.
+func CheckCursor(path string, offset int64) error {
+	f, size, err := openTranscript(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return checkCursor(f, offset, size)
+}
+
+// ReadRecordAt verifies that offset is a valid record start boundary in path
+// and reads only that single JSONL line, bounded to maxBytes.
+func ReadRecordAt(ctx context.Context, path string, offset int64, maxBytes int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, size, err := openTranscript(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if err := checkCursor(f, offset, size); err != nil {
+		return nil, err
+	}
+	if offset >= size {
+		return nil, ErrBadCursor
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxChatImageRecord
+	}
+	rem := size - offset
+	limit := min(rem, maxBytes+1)
+	const chunkSize = 64 << 10
+	buf := make([]byte, min(limit, chunkSize))
+	var out []byte
+	pos := offset
+	for int64(len(out)) < limit {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		want := min(int64(len(buf)), limit-int64(len(out)))
+		n, err := f.ReadAt(buf[:want], pos)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, ErrBadCursor
+		}
+		chunk := buf[:n]
+		if i := bytes.IndexByte(chunk, '\n'); i >= 0 {
+			out = append(out, chunk[:i+1]...)
+			if int64(len(out)) > maxBytes {
+				return nil, ErrRecordTooLarge
+			}
+			return out, nil
+		}
+		out = append(out, chunk...)
+		pos += int64(n)
+		if int64(len(out)) > maxBytes {
+			return nil, ErrRecordTooLarge
+		}
+	}
+	return nil, ErrBadCursor
+}
+
 // checkCursor accepts 0, the end, or an offset right after a newline: a
 // client cursor must never make the page decode half a record.
 func checkCursor(f *os.File, at, size int64) error {
@@ -375,9 +502,21 @@ func pageRecordBytes(engine string, start int64, line []byte, p *Page) (PageReco
 		return PageRecord{}, false, nil
 	}
 	if n > maxRecord {
-		p.Skipped++
-		p.SkippedEnd = max(p.SkippedEnd, start+n)
-		return PageRecord{}, false, nil
+		if !p.chat || p.nav || n > maxChatImageRecord || !hasEmbeddedImageMarker(line) {
+			p.Skipped++
+			p.SkippedEnd = max(p.SkippedEnd, start+n)
+			return PageRecord{}, false, nil
+		}
+		rec, ok, err := decodePageRecord(engine, start, line, p)
+		if err != nil {
+			return PageRecord{}, false, err
+		}
+		if !ok || !chatRecordHasImage(rec.Chat) {
+			p.Skipped++
+			p.SkippedEnd = max(p.SkippedEnd, start+n)
+			return PageRecord{}, false, nil
+		}
+		return rec, true, nil
 	}
 	return decodePageRecord(engine, start, line, p)
 }
@@ -413,7 +552,17 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 		return decodePageRecord(engine, start, line, p)
 	}
 	wanted := recordWanted(engine, p, head)
-	if !wanted || n > maxRecord {
+	oversized := n > maxRecord
+	if wanted && oversized && p.chat && !p.nav && n <= maxChatImageRecord {
+		hasImg, err := fileHasEmbeddedImageMarker(f, start, end, head)
+		if err != nil {
+			return PageRecord{}, false, err
+		}
+		if hasImg {
+			oversized = false
+		}
+	}
+	if !wanted || oversized {
 		// Even an undecoded tool/oversized record must still end at a real LF.
 		var tail [1]byte
 		if _, err := f.ReadAt(tail[:], end-1); err != nil {
@@ -437,7 +586,16 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 	if line[len(line)-1] != '\n' {
 		return PageRecord{}, false, io.ErrUnexpectedEOF
 	}
-	return decodePageRecord(engine, start, line, p)
+	rec, ok, err := decodePageRecord(engine, start, line, p)
+	if err != nil {
+		return PageRecord{}, false, err
+	}
+	if n > maxRecord && (!ok || !chatRecordHasImage(rec.Chat)) {
+		p.Skipped++
+		p.SkippedEnd = max(p.SkippedEnd, end)
+		return PageRecord{}, false, nil
+	}
+	return rec, ok, nil
 }
 
 func chatMessageCount(items []providers.ChatItem) int {

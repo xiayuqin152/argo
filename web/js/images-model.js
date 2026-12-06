@@ -12,7 +12,11 @@ export function imagePathTokens(text) {
     if (isImage(m[1])) out.push({ text: raw, path: m[1], start, end, line: +(m[2] || 0), col: +(m[3] || 0) });
   };
   for (const m of text.matchAll(/["'`]([^"'`\r\n]+\.(?:png|jpe?g|gif|webp|svg))["'`]/gi)) add(m[1], m.index + 1, m.index + 1 + m[1].length);
-  for (const m of text.matchAll(/[~\/.@\p{L}\p{N}_+-]+\.(?:png|jpe?g|gif|webp|svg)(?::\d+(?::\d+)?)?(?![\p{L}\p{N}_.])/giu)) add(m[0], m.index, m.index + m[0].length);
+  for (const m of text.matchAll(/[~\/.@\p{L}\p{N}_+-]+\.(?:png|jpe?g|gif|webp|svg)(?::\d+(?::\d+)?)?(?![\p{L}\p{N}_.])/giu)) {
+    const raw = m[0];
+    if (raw.startsWith('@') && raw.length > 1) add(raw.slice(1), m.index + 1, m.index + raw.length);
+    else add(raw, m.index, m.index + raw.length);
+  }
   return out.sort((a, b) => a.start - b.start);
 }
 export function previewKind(path) {
@@ -66,3 +70,136 @@ export function inlineURL(image) {
   return `data:${image.type};base64,${image.data}`;
 }
 export const zoomTo = (zoom) => Math.max(0.1, Math.min(8, zoom));
+
+const CHAT_IMAGE_PREFIXES = ['请用 Read查看图片：', '请用图片查看工具查看图片：'];
+const ATTACHED_IMAGES_RE = /<attached_images>([\s\S]*?)<\/attached_images>/gi;
+const MARKDOWN_DEST_RE = /!?\[(?:\\.|[^\]\\])*\]\(\s*(?:<([^>\r\n]+)>|((?:[^\s()\r\n]|\([^\s()\r\n]*\))+))(?:\s+"[^"\r\n]*")?\s*\)/g;
+const URI_SCHEME_RE = /^[a-z][\w+.-]*:/i;
+
+function resolveChatImagePath(raw, cwd = '', home = '', { decodeURI = false } = {}) {
+  if (typeof raw !== 'string') return null;
+  let p = raw.trim();
+  if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�]/.test(p)) return null;
+  if (URI_SCHEME_RE.test(p)) {
+    if (!/^file:/i.test(p)) return null;
+    let u;
+    try { u = new URL(p); } catch { return null; }
+    if (u.protocol !== 'file:' || u.username || u.password || u.search || u.hash) return null;
+    if (u.hostname && u.hostname.toLowerCase() !== 'localhost') return null;
+    if (!u.pathname.startsWith('/') || u.pathname.startsWith('//')) return null;
+    try { p = decodeURIComponent(u.pathname); } catch { return null; }
+    if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�]/.test(p) || URI_SCHEME_RE.test(p)) return null;
+  } else if (decodeURI) {
+    if (/[?#]/.test(p)) return null;
+    try { p = decodeURIComponent(p); } catch { return null; }
+    if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�]/.test(p) || URI_SCHEME_RE.test(p)) return null;
+  }
+  if (!isImage(p)) return null;
+  if (!p.startsWith('/') && !p.startsWith('~/') && (!cwd || !cwd.startsWith('/'))) return null;
+  return resolveTermPath(p, cwd || '', home || '');
+}
+
+function parseExplicitAttachmentPath(rest) {
+  let v = rest.trim();
+  if (!v) return null;
+  if (v.startsWith('@')) v = v.slice(1);
+  if (!v) return null;
+  if (v.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(v);
+      return typeof parsed === 'string' ? parsed : null;
+    } catch { return null; }
+  }
+  if (v.startsWith("'") && v.endsWith("'") && v.length > 2) return v.slice(1, -1);
+  if (/\s|"/.test(v)) return null;
+  return v;
+}
+
+export function extractChatImagePaths(text, cwd = '', home = '') {
+  const rawText = String(text || '');
+  const paths = [];
+  const seen = new Set();
+  const addPath = (abs) => {
+    if (abs && !seen.has(abs)) { seen.add(abs); paths.push(abs); }
+  };
+  let strippedAny = false;
+  const afterBlocks = rawText.replace(ATTACHED_IMAGES_RE, (full, inner) => {
+    const lines = String(inner || '').split(/\r?\n/);
+    const kept = [];
+    let blockExtracted = 0;
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t) continue;
+      let cand = t.replace(/^path:\s*/i, '').trim();
+      if (cand.startsWith('@')) cand = cand.slice(1);
+      if (cand.startsWith('"') && cand.endsWith('"') && cand.length >= 2) {
+        try { const parsed = JSON.parse(cand); if (typeof parsed === 'string') cand = parsed; } catch { /* keep raw */ }
+      } else if (cand.startsWith("'") && cand.endsWith("'") && cand.length >= 2) {
+        cand = cand.slice(1, -1);
+      }
+      const abs = resolveChatImagePath(cand, cwd, home);
+      if (abs) { addPath(abs); blockExtracted++; }
+      else kept.push(line);
+    }
+    if (!blockExtracted) return full;
+    strippedAny = true;
+    if (!kept.length) return '';
+    return `<attached_images>\n${kept.join('\n')}\n</attached_images>`;
+  });
+  const keptLines = [];
+  for (const line of afterBlocks.split('\n')) {
+    const trimmed = line.replace(/\r$/, '').trim();
+    const prefix = CHAT_IMAGE_PREFIXES.find((p) => trimmed.startsWith(p));
+    if (prefix) {
+      const cand = parseExplicitAttachmentPath(trimmed.slice(prefix.length));
+      const abs = cand ? resolveChatImagePath(cand, cwd, home) : null;
+      if (abs) {
+        addPath(abs);
+        strippedAny = true;
+        continue;
+      }
+    }
+    keptLines.push(line);
+  }
+  const remainingText = keptLines.join('\n');
+  const masked = remainingText.replace(MARKDOWN_DEST_RE, (all, angle, dest) => {
+    const abs = resolveChatImagePath(angle || dest || '', cwd, home, { decodeURI: true });
+    if (abs) addPath(abs);
+    return ' '.repeat(all.length);
+  });
+  for (const tok of imagePathTokens(masked)) {
+    const abs = resolveChatImagePath(tok.path, cwd, home);
+    if (abs) addPath(abs);
+  }
+  let displayText = remainingText;
+  if (strippedAny) {
+    displayText = displayText
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/^\s*\n+|\n+\s*$/g, '');
+    if (!displayText.trim()) displayText = '';
+  }
+  return { paths, displayText };
+}
+
+export function chatImageURL({ hostID, terminal, session, offset, item, index, path } = {}, { leaf = false } = {}) {
+  const client = clientFor(hostID);
+  if (typeof terminal !== 'string' || !terminal) throw new Error('缺少终端标识');
+  if (!Number.isInteger(offset) || offset < 0) throw new Error('无效的记录偏移量');
+  const q = new URLSearchParams();
+  if (typeof session === 'string' && session) q.set('session', session);
+  q.set('offset', String(offset));
+  const hasItem = typeof item === 'string' && item !== '';
+  const hasIndex = Number.isInteger(index) && index >= 0;
+  const hasPath = typeof path === 'string' && path !== '';
+  if (hasPath && !hasItem && !hasIndex) {
+    q.set('path', path);
+  } else if (hasItem && hasIndex && !hasPath) {
+    q.set('item', item);
+    q.set('index', String(index));
+  } else {
+    throw new Error('必须提供 item+index 或 path 参数');
+  }
+  const pathURL = `/api/terminals/${encodeURIComponent(terminal)}/chat/image?${q}`;
+  return leaf ? client.leafPath(pathURL) : client.path(pathURL);
+}

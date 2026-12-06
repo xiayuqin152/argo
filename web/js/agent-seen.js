@@ -33,7 +33,7 @@ export function markAgentSeen(card, hostID = activeHostID()) {
     else if (a.state === card.state && a.stateStartedAt === card.stateStartedAt
         && (a.state !== 'error' || a.errorAt === card.errorAt)) a.unread = false;
   }
-  bus.emit('agent-seen', { run: card.run, hostID, waitingIDs: ids });
+  bus.emit('agent-seen', { run: card.run, hostID, waitingIDs: ids, state: card.state, stateStartedAt: card.stateStartedAt, errorAt: card.errorAt });
   bus.emit('agents');
   return apiFor(hostID).agentSeen(card.run, ids).then((value) => { settled(true); return value; }, () => { settled(false); bus.emit('agents-changed'); });
 }
@@ -41,7 +41,12 @@ export function markAgentSeen(card, hostID = activeHostID()) {
 export function markTerminalSeen(info, hostID) {
   const ids = [...(info.unmanaged?.waitingIDs || [])];
   const settled = waitingSeenReceipt(hostID, ids);
-  for (const t of new Set([info, hostID === activeHostID() ? app.terms.get(info.id) : null])) acknowledgeWaiting(t?.unmanaged, ids);
+  for (const t of new Set([info, hostID === activeHostID() ? app.terms.get(info.id) : null])) {
+    const u = t?.unmanaged;
+    if (!u) continue;
+    if (u.state === 'waiting') acknowledgeWaiting(u, ids);
+    else if (u.state !== 'working') u.unread = false;
+  }
   bus.emit('terminal-seen', { hostID, id: info.id, waitingIDs: ids });
   bus.emit('agents');
   return apiFor(hostID).terminalSeen(info.id, ids).then((value) => { settled(true); return value; }, () => { settled(false); bus.emit('agents-changed'); });

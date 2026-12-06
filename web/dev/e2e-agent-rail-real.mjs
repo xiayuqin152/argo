@@ -528,7 +528,7 @@ async function runEngine(pw, engine) {
     await sleep(80);
     await shot('reflow-jump');
 
-    console.log('5b. 悬停 12 个刻度不做全量扫描；点击才做一次');
+    console.log('5b. 悬停 12 个刻度共用一次缓冲扫描；点击直接复用缓存');
     const scan = await ev(`(async () => {
       const m = await import('/js/perf.js');
       const r = __loom.term.paneOf(${JSON.stringify(claude.id)}).rail;
@@ -536,12 +536,13 @@ async function runEngine(pw, engine) {
       r.locateKey = '';
       for (const i of r.shown) r.hover(i);
       const hover = m.snapshot()['agentrail.scan'] || 0;
-      r.locate(r.shown[0]); // the click path: every turn bound in one scan
+      r.close();
+      r.locate(r.shown[0]); // the click path: reuses the cached map populated on hover
       const click = m.snapshot()['agentrail.scan'] || 0;
       return { shown: r.shown.length, hover, click };
     })()`);
-    ok(scan.shown === 12 && scan.hover === 0, `悬停 ${scan.shown} 个刻度不触发全量扫描（${scan.hover} 次）`);
-    ok(scan.click === 1, `点击才做一次全量定位（${scan.click} 次）`);
+    ok(scan.shown === 12 && scan.hover === 1, `悬停 ${scan.shown} 个刻度只触发 1 次共享缓冲扫描（${scan.hover} 次）`);
+    ok(scan.click === 1, `紧接着点击直接复用缓存不再重扫（累计 ${scan.click} 次）`);
 
     console.log('6. Codex 风格 `› prompt` 同样能跳，两个 Agent 互不串台');
     await ev(`__loom.term.focusTerminal(${JSON.stringify(codex.id)})`);

@@ -16,22 +16,30 @@ const maxRetainedImageBytes = 20 << 20
 // raster image header without allocating a full 20 MiB buffer for large images
 // (imageinfo.Header inspects at most the first 1 MiB).
 func validateRasterBase64(data string) (string, bool) {
+	kind, _, _, _, ok := inspectRasterBase64(data)
+	return kind, ok
+}
+
+// inspectRasterBase64 validates base64 syntax, decoded size <= 20 MiB, and
+// raster image header/dimensions (PNG, JPEG, GIF, WebP; rejecting SVG/invalid/
+// corrupt/>32M pixels) without allocating a full 20 MiB buffer.
+func inspectRasterBase64(data string) (kind string, width, height, decodedBytes int, ok bool) {
 	const headerCap = 1 << 20
 	if len(data) == 0 || len(data) > base64.StdEncoding.EncodedLen(maxRetainedImageBytes) {
-		return "", false
+		return "", 0, 0, 0, false
 	}
 	clean := data
 	if strings.IndexAny(data, "\r\n") >= 0 {
 		clean = strings.NewReplacer("\r", "", "\n", "").Replace(data)
 	}
-	if len(clean)%4 != 0 {
-		return "", false
+	if len(clean) == 0 || len(clean)%4 != 0 {
+		return "", 0, 0, 0, false
 	}
 	headEncLen := min(len(clean), base64.StdEncoding.EncodedLen(headerCap))
 	headBuf := make([]byte, base64.StdEncoding.DecodedLen(headEncLen))
 	nHead, err := base64.StdEncoding.Decode(headBuf, []byte(clean[:headEncLen]))
 	if err != nil {
-		return "", false
+		return "", 0, 0, 0, false
 	}
 	totalDecoded := nHead
 	if headEncLen < len(clean) {
@@ -41,22 +49,69 @@ func validateRasterBase64(data string) (string, bool) {
 			end := min(pos+chunkEnc, len(clean))
 			n, err := base64.StdEncoding.Decode(scratch[:], []byte(clean[pos:end]))
 			if err != nil {
-				return "", false
+				return "", 0, 0, 0, false
 			}
 			totalDecoded += n
 			if totalDecoded > maxRetainedImageBytes {
-				return "", false
+				return "", 0, 0, 0, false
 			}
 		}
 	}
 	if totalDecoded > maxRetainedImageBytes {
-		return "", false
+		return "", 0, 0, 0, false
 	}
-	kind, err := imageinfo.Header(headBuf[:nHead])
+	kind, w, h, err := imageinfo.HeaderConfig(headBuf[:nHead])
 	if err != nil || kind == "" || kind == "image/svg+xml" {
+		return "", 0, 0, 0, false
+	}
+	return kind, w, h, totalDecoded, true
+}
+
+// decodeRasterBase64 decodes and re-validates a raster base64 payload (up to
+// 20 MiB) for on-demand serving.
+func decodeRasterBase64(data string) (string, []byte, bool) {
+	if len(data) == 0 || len(data) > base64.StdEncoding.EncodedLen(maxRetainedImageBytes) {
+		return "", nil, false
+	}
+	clean := data
+	if strings.IndexAny(data, "\r\n") >= 0 {
+		clean = strings.NewReplacer("\r", "", "\n", "").Replace(data)
+	}
+	if len(clean) == 0 || len(clean)%4 != 0 {
+		return "", nil, false
+	}
+	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(clean)))
+	n, err := base64.StdEncoding.Decode(decoded, []byte(clean))
+	if err != nil || n == 0 || n > maxRetainedImageBytes {
+		return "", nil, false
+	}
+	decoded = decoded[:n]
+	head := decoded[:min(len(decoded), 1<<20)]
+	kind, err := imageinfo.Header(head)
+	if err != nil || kind == "" || kind == "image/svg+xml" {
+		return "", nil, false
+	}
+	return kind, decoded, true
+}
+
+// parseDataImageURI extracts the base64 payload from a data:image/...;base64,... URI.
+func parseDataImageURI(raw string) (string, bool) {
+	if len(raw) < len("data:image/;base64,") || !strings.EqualFold(raw[:5], "data:") {
 		return "", false
 	}
-	return kind, true
+	comma := strings.IndexByte(raw, ',')
+	if comma < 0 {
+		return "", false
+	}
+	meta := strings.ToLower(strings.TrimSpace(raw[5:comma]))
+	if !strings.HasPrefix(meta, "image/") || !strings.HasSuffix(meta, ";base64") {
+		return "", false
+	}
+	payload := strings.TrimSpace(raw[comma+1:])
+	if payload == "" {
+		return "", false
+	}
+	return payload, true
 }
 
 func claudeImageRecord(record object) bool {

@@ -504,7 +504,8 @@ func TestClaudeMidTurnHumanQueuedCommandAndDedup(t *testing.T) {
 		t.Fatal("claudeLargeRecord rejected image queued_command")
 	}
 	chatImg := ChatRecord("claude", imgQueued)
-	if len(chatImg) != 1 || chatImg[0].ID != "src-img:2" || chatImg[0].Text != "screenshot caption" || chatImg[0].Cwd != "/work/img" {
+	if len(chatImg) != 2 || chatImg[0].ID != "src-img:0" || chatImg[0].Text != "" || len(chatImg[0].Images) != 1 || chatImg[0].Images[0].Type != "image/png" || chatImg[0].Images[0].Width != 1 || chatImg[0].Images[0].Height != 1 || chatImg[0].Cwd != "/work/img" ||
+		chatImg[1].ID != "src-img:2" || chatImg[1].Text != "screenshot caption" || chatImg[1].Cwd != "/work/img" {
 		t.Fatalf("ChatRecord image queued_command = %+v", chatImg)
 	}
 	mImg := newRun(t, "run-img-queued", imgQueued)

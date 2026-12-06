@@ -932,7 +932,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   .pane-link-state { max-width: 92px; padding: 0 4px; }
   .pane-head .pane-unsaved { max-width: 120px; padding: 0 3px; font-size: var(--fs-xs); }
   .pane-ppe { max-width: 96px; padding: 0 3px; }
-  .pane-head .pane-members { display: none; }
+  .pane-head .pane-members, .pane-head .pane-ck-hint { display: none; }
   .pane-head .acts > .icon-btn:not([aria-label="关闭终端"]) { display: none; }
 }
 @container pane (max-width: 280px) {

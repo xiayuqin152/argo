@@ -64,7 +64,7 @@ setAgentPaste(async (terminal, text, selection) => {
 setCodeContextComposer(id => toggleComposer(id, true, { focus: false, compact: true }));
 // A pasted or phone-frame image path (terminals.js pasteImage).
 setAgentDeliver(deliver);
-setChatDelivery(deliver);
+setChatDelivery(deliver, { openQueue, setQueued });
 
 const agentName = displayName;
 const queuedOf = (run) => app.agents.get(run)?.queued || 0;
@@ -137,7 +137,7 @@ export async function deliver({ terminal, run, ctx, text, submit = false, source
     if (res.delivered) { if (focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal); }
     else if (res.pasted) toast(res.note, 'warn'); // BG103-04: in the CLI's input box, no Enter
     else if (notify) toast(M.queuedMessage(res, name));
-    if (res.queue && valid() && activeHostID() === hostID) setQueued(t.run, M.queueCounts(res.queue).pending, M.queueCounts(res.queue).history, res.queue?.nativeSourcesError || '');
+    if (res.queue && valid()) setQueued(t.run, M.queueCounts(res.queue).pending, M.queueCounts(res.queue).history, res.queue?.nativeSourcesError || '', hostID);
     const unknown = M.isDeliveryUnknown(res);
     return { ok: true, delivered: !!res.delivered, queued: !res.delivered && !res.pasted && !res.item?.native && !unknown, unknown, native: res.item?.native || null, pasted: !!res.pasted, steered: !!res.steered, attempt, hostID, target, status: res.status, code: res.code, note: res.note || '', terminal: t.terminal, run: t.run, name, item: res.item, queue: res.queue, position: M.queuedPosition(res) };
   } catch (e) {
@@ -163,9 +163,15 @@ export function targetCwd(key) {
 const targetEngine = (key) => app.agents.get(key)?.engine || app.terms.get(keyTerminal(key))?.unmanaged?.engine || '';
 
 // The card count changes on the server; show the new one before the refetch.
-function setQueued(run, n, history = historyOf(run), error = historyErrorOf(run)) {
-  const a = app.agents.get(run);
-  if (a && (a.queued !== n || (a.nativeHistory || 0) !== history || (a.nativeSourcesError || '') !== error)) { a.queued = n; a.nativeHistory = history; a.nativeSourcesError = error; render(); renderSidebar(); bus.emit('delivery-queue', run); }
+function setQueued(run, n, history, error, hostID = activeHostID()) {
+  const a = (typeof app.agents?.bound === 'function' ? app.agents.bound(hostID) : hostID === activeHostID() ? app.agents : null)?.get(run);
+  if (!a) return;
+  const nextHistory = history ?? (a.nativeHistory || 0);
+  const nextError = error ?? (a.nativeSourcesError || '');
+  if (a.queued !== n || (a.nativeHistory || 0) !== nextHistory || (a.nativeSourcesError || '') !== nextError) {
+    a.queued = n; a.nativeHistory = nextHistory; a.nativeSourcesError = nextError;
+    if (hostID === activeHostID()) { render(); renderSidebar(); bus.emit('delivery-queue', run); }
+  }
 }
 
 // ---------- badges ----------
@@ -254,8 +260,8 @@ async function stopAuto(patch, name) {
   } catch (e) { toastError('没有关掉：', e); }
 }
 let dialog = null; // {run, list, refresh}
-export async function openQueue(run, { source = null } = {}) {
-  const hostID = activeHostID(), ws = app.wsId;
+export async function openQueue(run, { source = null, hostID = activeHostID() } = {}) {
+  const ws = app.wsId;
   const hostApi = apiFor(hostID);
   if (dialog) { dialog.close?.(); }
   const list = h('ol.dq-list', { 'aria-label': '排队消息和原生交接记录' });
@@ -395,7 +401,7 @@ export async function openQueue(run, { source = null } = {}) {
     const earlier = (v.nativeSources || []).map(ref => h('li.dq-item.dq-native-source',
       h('div.dq-meta', `续接前交接 ${ref.nativeHistory} 条 · ${ref.sourceRun}`),
       h('button.btn.sm', { type: 'button', title: '只读查看原运行的正文与接收状态，不能再次发送',
-        onclick: () => openQueue(ref.sourceRun, { source: ref }) }, '查看原交接记录')));
+        onclick: () => openQueue(ref.sourceRun, { source: ref, hostID }) }, '查看原交接记录')));
     if (v.nativeSourcesError) earlier.unshift(h('li.dq-empty', { role: 'alert' }, v.nativeSourcesError));
     if (v.laterError) later.unshift(h('li.dq-empty', { role: 'alert' }, v.laterError));
     if (!v.items.length && !later.length && !earlier.length) { list.replaceChildren(h('li.dq-empty', source ? '原交接记录已移除' : v.moved?.count ? `${v.moved.count} 条已移到续接后的 Agent` : '没有排队的消息')); return; }
@@ -936,7 +942,7 @@ export const composerAddons = [];
 // stages a reference; it never sends by itself.
 // The keyboard is in an Agent composer: its keys (⌘⇧↩ 插话, ⌘↩ 排队, ...) are
 // the composer's, so a global shortcut on the same keys stands aside.
-export const composerHasFocus = () => document.activeElement?.matches?.('textarea.dq-input') === true;
+export const composerHasFocus = () => document.activeElement?.matches?.('textarea.dq-input, textarea.chat-input') === true;
 export function toggleComposer(termId, open, { focus = true, compact = true } = {}) {
   const p = paneOf(termId);
   if (!p?.agent) { toast('消息输入框只用于 Agent 终端', 'warn'); return false; }
