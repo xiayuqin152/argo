@@ -90,7 +90,7 @@
 .ck-untracked .ck-files { margin-top: 4px; }
 .ck-untracked .ck-file { justify-content: space-between; }
 /* D73: the one-time prompt in an Agent pane head; the text gives way first. */
-.pane-ck-hint { display: inline-flex; align-items: center; gap: 4px; min-width: 0; flex: 0 1 auto; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.pane-ck-hint { display: inline-flex; align-items: center; gap: 4px; min-width: 0; flex: 0 1 auto; overflow: hidden; white-space: nowrap; font-size: var(--fs-sm); color: var(--muted-foreground); }
 .pane-ck-hint-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 /* Time travel uses an ordinary tab. The existing list only picks the pair. */

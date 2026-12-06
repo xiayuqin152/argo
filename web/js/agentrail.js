@@ -23,9 +23,10 @@
 // never scrolls by itself and goes away on scrolling or input.
 import { h, bus, morph } from './util.js';
 import { app } from './state.js';
-import { apiFor, api } from './api.js';
+import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { copyText } from './clipboard.js';
+import { directPayload } from './delivery-model.js';
 import {
   MAX_TICKS, MATCH_MAX_LINES, normalizeUserTurns, compactWindow, previewText, logicalLines, locateTurns,
   makeTurnIndex, locateTurnRow, autoLabel, stepTurn, readHintRow,
@@ -67,6 +68,9 @@ export class AgentRail {
     this.pane = pane;
     this.ws = pane.ws || app.wsId;
     this.run = pane.agent?.run || '';
+    this.unmanagedEngine = this.run ? '' : (pane.info?.unmanaged?.engine || '');
+    this.unmanagedSession = this.run ? '' : (pane.info?.unmanaged?.session?.id || '');
+    this.unmanagedState = this.run ? '' : (pane.info?.unmanaged?.state || '');
     this.turns = [];
     this.turnsLoaded = false;
     this.turnsStale = true;
@@ -106,7 +110,7 @@ export class AgentRail {
     this.hintCheck = 0;
 
     this.status = h('div.sr-only', { role: 'status', 'aria-live': 'polite' });
-    this.preview = h('div.agent-rail-preview', { hidden: true, 'aria-hidden': 'true' });
+    this.preview = h('div.agent-rail-preview', { hidden: true });
     this.el = h('div.agent-rail', {
       role: 'group', tabindex: '0', 'aria-label': '用户消息', 'aria-orientation': 'vertical',
     }, this.preview, this.status);
@@ -141,6 +145,7 @@ export class AgentRail {
     this.unsubs.push(
       bus.on('workspace', () => this.applyVisible()),
       bus.on('agent-event', (m) => this.onAgentEvent(m)),
+      bus.on('terminal-state', (m) => this.onTerminalState(m)),
     );
     if (typeof ResizeObserver === 'function') {
       this.ro = new ResizeObserver(() => this.resizeCap());
@@ -171,7 +176,7 @@ export class AgentRail {
 
   applyVisible() {
     if (this.disposed) return;
-    const v = !!this.intersecting && !document.hidden && this.ws === app.wsId && !this.pane.chat?.active;
+    const v = !!this.intersecting && !document.hidden && (this.ws === app.wsId || !!this.pane.floating) && !this.pane.chat?.active;
     if (v === this.visible) return;
     this.visible = v;
     if (v) {
@@ -197,11 +202,72 @@ export class AgentRail {
 
   // ---- native user turns -------------------------------------------------
 
+  clearTurns() {
+    this.turns = [];
+    this.turnsLoaded = false;
+    this.focusIndex = null;
+    this.activeIndex = null;
+    this.windowStart = null;
+    this.located.clear();
+    this.turnIndex = makeTurnIndex([]);
+    this.turnsEpoch++;
+    this.nav = null;
+  }
+
+  syncSource() {
+    if (this.disposed) return;
+    const nextRun = this.pane.agent?.run || '';
+    const nextEngine = nextRun ? '' : (this.pane.info?.unmanaged?.engine || '');
+    const nextSession = nextRun ? '' : (this.pane.info?.unmanaged?.session?.id || '');
+    const nextState = nextRun ? '' : (this.pane.info?.unmanaged?.state || '');
+    if (nextRun !== this.run || nextEngine !== this.unmanagedEngine || nextSession !== this.unmanagedSession) {
+      this.run = nextRun;
+      this.unmanagedEngine = nextEngine;
+      this.unmanagedSession = nextSession;
+      this.unmanagedState = nextState;
+      clearTimeout(this.loadTimer);
+      this.loadTimer = null;
+      if (this.loadCtl) {
+        this.loadCtl.abort();
+        this.loadCtl = null;
+      }
+      this.loading = false;
+      this.reloadAfterLoad = false;
+      this.loadSeq++;
+      this.agentEtag = '';
+      this.agentCached = null;
+      this.turnsRev = '';
+      this.turnsStale = true;
+      if (this.turns.length || this.turnsLoaded) {
+        this.clearTurns();
+        if (this.visible) this.renderTicks();
+      }
+      if (this.visible && (this.run || this.unmanagedEngine)) this.scheduleLoad(0, true);
+      return;
+    }
+    if (!this.run && nextState !== this.unmanagedState) {
+      this.unmanagedState = nextState;
+      this.turnsStale = true;
+      if (this.loading) { this.reloadAfterLoad = true; return; }
+      this.scheduleLoad(FETCH_MS, true);
+    }
+  }
+
   onAgentEvent(m) {
-    if (this.disposed || !m) return;
+    if (this.disposed || !m || !this.run) return;
     if (m.ws && m.ws !== this.ws) return;
     if (m.run !== this.run) return;
     if (this.turnsLoaded && m.revision && m.revision === this.turnsRev) return;
+    this.turnsStale = true;
+    if (this.loading) { this.reloadAfterLoad = true; return; }
+    this.scheduleLoad(FETCH_MS, true);
+  }
+
+  onTerminalState(m) {
+    if (this.disposed || this.run || !m) return;
+    if (m.hostID && this.pane.hostID && m.hostID !== this.pane.hostID) return;
+    if (m.ws && m.ws !== this.ws) return;
+    if (m.terminal !== this.pane.id) return;
     this.turnsStale = true;
     if (this.loading) { this.reloadAfterLoad = true; return; }
     this.scheduleLoad(FETCH_MS, true);
@@ -225,7 +291,9 @@ export class AgentRail {
   }
 
   async loadTurns() {
-    if (this.disposed || !this.run) return;
+    const run = this.run;
+    const unmanaged = !run && !!this.unmanagedEngine;
+    if (this.disposed || (!run && !unmanaged)) return;
     if (this.loading) { this.turnsStale = true; this.reloadAfterLoad = true; return; }
     this.loading = true;
     this.turnsStale = false;
@@ -234,10 +302,19 @@ export class AgentRail {
     const ctl = new AbortController();
     this.loadCtl = ctl;
     let d = null;
-    // The run lives on the host of the terminal this rail belongs to (S9).
+    // The run/terminal lives on the host of the terminal this rail belongs to (S9).
     try {
       const conditional = this.agentEtag && this.agentCached ? { etag: this.agentEtag, data: this.agentCached } : null;
-      const reply = await apiFor(this.pane.hostID || activeHostID()).agent(this.run, { signal: ctl.signal, conditional });
+      const hostApi = apiFor(this.pane.hostID || activeHostID());
+      const reply = run
+        ? await hostApi.agent(run, { signal: ctl.signal, conditional })
+        : await hostApi.terminalUserTurns(
+          this.pane.id,
+          (this.unmanagedSession || this.pane.info?.unmanaged?.session?.id)
+            ? { session: this.unmanagedSession || this.pane.info?.unmanaged?.session?.id }
+            : {},
+          { signal: ctl.signal, conditional },
+        );
       if (reply && typeof reply === 'object' && 'notModified' in reply) {
         if (reply.etag) this.agentEtag = reply.etag;
         if (!reply.notModified && reply.data) this.agentCached = reply.data;
@@ -245,13 +322,23 @@ export class AgentRail {
       } else {
         d = reply;
       }
-    } catch { /* keep the last honest list; no synthetic entries */ }
+    } catch (e) {
+      if (e?.status === 409 || e?.code === 'session_changed') {
+        this.agentEtag = '';
+        this.agentCached = null;
+      }
+      /* keep the last honest list; no synthetic entries */
+    }
     if (this.loadCtl === ctl) this.loadCtl = null;
     if (this.disposed || ctl.signal.aborted || seq !== this.loadSeq) return;
     this.loading = false;
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
-    if (d && Array.isArray(d.userTurns)) {
+    if (unmanaged && d?.waiting) {
+      if (this.turns.length || this.turnsLoaded) this.clearTurns();
+      this.turnsStale = true;
+      this.renderTicks();
+    } else if (d && Array.isArray(d.userTurns)) {
       const next = normalizeUserTurns(d.userTurns);
       if (!sameTurns(this.turns, next)) {
         // The focused and the previewed tick follow their message, not its index.
@@ -412,14 +499,21 @@ export class AgentRail {
     // (or was never found there): copy it, or put it in the composer to edit
     // and send again. Keys on a focused tick: C and I.
     const full = turn.text || '';
-    const act = (label, run) => h('button.agent-rail-act', { type: 'button', tabIndex: -1, disabled: !full,
-      onpointerdown: (e) => e.preventDefault(), onclick: (e) => { e.stopPropagation(); run(full); } }, label);
+    const canDraft = !!this.pane.agent || !!this.unmanagedTarget();
+    const draftTitle = !this.pane.agent && !canDraft ? '当前未托管会话尚未确认身份，无法放入输入框' : '';
+    const act = (label, run, { disabled = false, title = '' } = {}) => h('button.agent-rail-act', {
+      type: 'button', tabIndex: -1, disabled: !full || disabled, title: title || undefined,
+      onpointerdown: (e) => e.preventDefault(), onclick: (e) => { e.stopPropagation(); run(full); },
+    }, label);
     morph(this.preview, [
       turn.by === 'argo'
         ? h('div.txt', h('span.argo-tag', { title: turn.error || '' }, autoLabel(turn)))
         : h('div.txt', text),
       h('div.act', found ? '点击跳到终端里的这条消息' : this.notFoundText()),
-      h('div.btns', act('复制全文', (t) => this.copyTurn(t)), act('放进输入框', (t) => this.draftTurn(t))),
+      h('div.btns',
+        act('复制全文', (t) => this.copyTurn(t)),
+        act('放进输入框', (t) => this.draftTurn(t), { disabled: !canDraft, title: draftTitle }),
+      ),
     ]);
     this.preview.classList.toggle('noloc', !found);
     this.preview.hidden = false;
@@ -768,12 +862,44 @@ export class AgentRail {
     if (text) copyText(text, '已复制这条消息的全文');
   }
 
+  unmanagedTarget() {
+    const u = this.pane.info?.unmanaged;
+    const s = u?.session;
+    const id = s?.identity;
+    const engine = u?.engine || '';
+    const session = s?.id || '';
+    if (id && !id.run && engine && session && id.engine === engine && id.session === session
+        && Number.isInteger(id.pid) && id.pid > 0
+        && typeof id.start === 'string' && id.start !== ''
+        && typeof id.started === 'string' && id.started !== ''
+        && !id.started.startsWith('0001-01-01')) {
+      return { ...id };
+    }
+    return null;
+  }
+
   // Into this Agent's composer, not sent: the user edits it, or sends it to
-  // other Agents with multi-send.
-  draftTurn(text) {
+  // other Agents with multi-send. For unmanaged CLIs with a verified session
+  // identity, paste without submitting via guarded terminalQuick.
+  async draftTurn(text) {
     if (!text) return;
+    if (this.pane.agent) {
+      this.close();
+      import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text));
+      return;
+    }
+    const target = this.unmanagedTarget();
+    if (!target) return;
+    const payload = directPayload(text, { agent: true, submit: false });
+    if (!payload) return;
     this.close();
-    import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text));
+    try {
+      await apiFor(this.pane.hostID || activeHostID()).terminalQuick(this.pane.id, payload, false, { target });
+      this.pane.focus?.();
+    } catch (e) {
+      const { toastError } = await import('./ui.js');
+      toastError('放进输入框失败：', e);
+    }
   }
 
   close() {

@@ -180,10 +180,13 @@ async function setActivity(pane, open) {
  }
 }
 async function followLatest(pane) {
- await pane.evaluate((el) => __loom.term.paneOf(el.dataset.term).chat.bottom());
  await until(() => pane.evaluate((el) => {
   const chat = __loom.term.paneOf(el.dataset.term).chat;
-  return chat.stuck && chat.scroller.scrollHeight - chat.scroller.clientHeight - chat.scroller.scrollTop < 2;
+  if (!chat.stuck || chat.scroller.scrollHeight - chat.scroller.clientHeight - chat.scroller.scrollTop >= 2) {
+   chat.bottom();
+   return false;
+  }
+  return true;
  }), 'tool result test follows the latest page');
 }
 async function pasteImage(pane) {
@@ -509,12 +512,28 @@ try {
   await pane.locator('.chat-input').fill(`hello ${t.label}`);
   await pane.locator('.chat-send').click({ timeout: 15000 });
   await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes(`Received: hello ${t.label}`)), `${t.label} guarded send`);
-  ok(await pane.locator('.chat-pending').evaluate((el) => !el.open && el.clientHeight < 48), `${t.label}: delivery receipt stays in one compact row`);
-  await settleReceipts(pane);
-  ok(true, `${t.label}: composer -> protected delivery -> native echo`);
+  await until(() => pane.locator('.chat-pending').isHidden(), `${t.label}: echoed direct send auto-clears delivery receipt`);
+  ok(true, `${t.label}: composer -> protected delivery -> native echo auto-clears receipt`);
+  // ChatRail is mounted inside .chat-stage for both managed and unmanaged Chat panes.
+  await until(() => pane.locator('.chat-stage > .agent-rail.chat-rail[data-state="available"] .agent-rail-tick').count().then((n) => n > 0), `${t.label} ChatRail available`);
+  await pane.locator('.chat-stage > .agent-rail.chat-rail .agent-rail-tick').first().hover();
+  await until(() => pane.locator('.chat-stage > .agent-rail.chat-rail .agent-rail-preview').isVisible(), `${t.label} ChatRail preview`);
+  await pane.locator('.chat-stage > .agent-rail.chat-rail .agent-rail-preview').getByRole('button', { name: '放进输入框', exact: true }).click();
+  ok((await pane.locator('.chat-input').inputValue()).trim().length > 0, `${t.label}: ChatRail 放进输入框 inserts full prompt into chat input`);
+  await pane.locator('.chat-input').fill('');
+  await pane.locator('.chat-stage > .agent-rail.chat-rail .agent-rail-tick').first().click();
+  await until(() => pane.locator('.chat-location').count().then((n) => n > 0), `${t.label} ChatRail click jumps and highlights user turn`);
+  await followLatest(pane);
   command(t.label, [{ type: 'busy' }]);
   await until(() => pane.locator('.chat-run').isVisible(), `${t.label} live run footer`);
   await until(() => pane.locator('.chat-run').innerText().then((s) => s.includes('go test ./busy') && s.includes('已用时')), `${t.label} active tool and elapsed time`);
+  if (t.label.endsWith('-managed')) {
+   await pane.locator('.chat-input').fill('working steer check');
+   ok(await pane.locator('.chat-interject').isVisible() && await pane.locator('.chat-interject').isEnabled(), `${t.label}: managed working Chat exposes enabled 插话 button`);
+   await pane.locator('.chat-input').fill('');
+  } else {
+   ok(await pane.locator('.chat-interject').isHidden(), `${t.label}: unmanaged working Chat keeps 插话 hidden`);
+  }
   await pane.locator('.chat-activity').last().locator(':scope > summary').click();
   await pane.locator('.chat-activity').last().locator('.chat-tool > summary').click();
   await pane.locator('.chat-activity').last().evaluate((el) => { window.__runningActivity = el; });
@@ -534,6 +553,7 @@ try {
   ok(fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8') === beforeAttach, `${t.label}: file picker adds an attachment without sending`);
   await pane.getByRole('button', { name: '移除附件 picked-notes.txt', exact: true }).click();
   await pasteImage(pane);
+  await until(() => pane.locator('.chat-attachment.chat-attachment-image img').count().then((n) => n === 1), `${t.label} pasted image renders square preview thumbnail`);
   await dropFile(pane);
   await until(() => pane.locator('.chat-attachment').count().then((n) => n === 2), `${t.label} attachments uploaded`);
   ok(await page.evaluate(async (id) => (await import('/js/delivery.js')).composerDraftTerminals().includes(id), t.id), `${t.label}: attachment-only drafts protect automatic delivery`);
@@ -568,7 +588,8 @@ try {
   await pane.locator('.chat-input').fill('查看附件');
   await pane.locator('.chat-send').click();
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('查看附件'), `${t.label} attachment input`);
-  await settleReceipts(pane);
+  await until(() => pane.locator('.chat-pending').isHidden(), `${t.label}: echoed attachment send auto-clears delivery receipt`);
+  await until(() => pane.locator('.chat-message[data-role="user"] .chat-message-images img').last().evaluate((img) => img.complete && img.naturalWidth > 0 && img.src.includes('/chat/image')), `${t.label}: echoed image attachment renders loaded thumbnail via /chat/image`);
   ok(fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes(t.label.startsWith('claude') ? ' Read' : '图片查看工具'), `${t.label}: CLI receives explicit image path reference`);
   ok(await pane.locator('.chat-attachment').count() === 0, `${t.label}: successful delivery clears attachment draft`);
   await pane.locator('.chat-input').fill('保留的草稿');
@@ -593,25 +614,21 @@ try {
  await until(() => fs.readFileSync(`${env.HOME}/${label}-input`, 'utf8').includes('rapid two'), 'rapid sends reached CLI');
  await until(() => pane.locator('.chat-pending-item').count().then((n) => n === 2), 'two local delivery receipts');
  command(label, [{ type: 'flush' }]);
- await settleReceipts(pane);
- ok(true, 'rapid sends retain two local delivery receipts until dismissed');
+ await until(() => pane.locator('.chat-pending').isHidden(), 'merged rapid sends auto-clear both delivery receipts after flush');
+ ok(true, 'rapid sends stay visible before flush and auto-clear after merged echo');
  for (let n = 0; n < 2; n++) {
   await pane.locator('.chat-input').fill('repeat'); await pane.locator('.chat-input').press('Enter');
   await until(() => pane.locator('.chat-pending-item').count().then((n) => n === 1), 'repeated bubble');
   await sleep(1600);
-  ok(await pane.locator('.chat-pending-item').count() === 1, `repeated prompt ${n + 1} keeps its local receipt until dismissed`);
+  ok(await pane.locator('.chat-pending-item').count() === 1, `repeated prompt ${n + 1} keeps its local receipt before flush despite earlier identical turns`);
   command(label, [{ type: 'flush' }, { type: 'assistant', text: `repeat completion ${n}` }]);
-  await settleReceipts(pane);
+  await until(() => pane.locator('.chat-pending').isHidden(), `repeated prompt ${n + 1} auto-clears after post-boundary echo`);
  }
- // Another client can write the same text after this send's EOF. Their row is
- // transcript evidence, never proof that this client's local receipt was accepted.
+ // Direct echoed send auto-clears cleanly on its own post-boundary native row.
  await pane.locator('.chat-input').fill('other-direct');
  await pane.locator('.chat-send').click();
- await until(() => pane.locator('.chat-pending-item small').allTextContents().then((xs) => xs.some((x) => x.includes('已投递 · 等待原生确认'))), 'direct receipt pending before other writer');
- await api('POST', `/api/terminals/${target.id}/input`, { data: 'other-direct\n' });
- await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('other-direct')), 'other direct writer native row');
- ok(await pane.locator('.chat-pending-item').count() === 1, 'another client same text does not acknowledge direct send');
- await settleReceipts(pane);
+ await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('Received: other-direct')), 'direct send echoed');
+ await until(() => pane.locator('.chat-pending').isHidden(), 'direct send receipt auto-clears after echo');
  const queuedTarget = terms[0];
  command(queuedTarget.label, [{ type: 'busy' }]);
  await page.evaluate((id) => __loom.term.focusTerminal(id), queuedTarget.id);
@@ -619,13 +636,14 @@ try {
  await until(() => queuedPane.locator('.chat-run').isVisible(), 'queued target working before send');
  await queuedPane.locator('.chat-input').fill('other-queued');
  await queuedPane.locator('.chat-send').click();
- await until(() => queuedPane.locator('.chat-pending-item small').allTextContents().then((xs) => xs.some((x) => x.includes('已排队'))), 'queued receipt before other writer');
+ await until(() => queuedPane.locator('.chat-queue').isVisible() && queuedPane.locator('.chat-queue-row').innerText().then((s) => s.includes('other-queued')), 'queued send appears in inline .chat-queue strip');
  await queuedPane.locator('.agent-chat-toggle button').nth(1).evaluate((el) => el.click());
  await api('POST', `/api/terminals/${queuedTarget.id}/input`, { data: 'other-queued\n' });
  if (await queuedPane.locator('.chat-jump').isVisible()) await queuedPane.locator('.chat-jump').click();
  await until(() => queuedPane.locator('.chat-list').innerText().then((s) => s.includes('other-queued')), 'other queued writer native row');
- ok(await queuedPane.locator('.chat-pending-item').count() === 1, 'another client same text does not acknowledge queued send');
- await settleReceipts(queuedPane, '已排队');
+ ok(await queuedPane.locator('.chat-queue').isVisible() && await queuedPane.locator('.chat-queue-row').count() === 1, 'another client same text does not acknowledge queued send in .chat-queue');
+ await queuedPane.locator('.chat-queue-row .chat-queue-withdraw').click();
+ await until(() => queuedPane.locator('.chat-queue').isHidden() && queuedPane.locator('.chat-pending').isHidden(), 'inline queue strip 撤回 withdraws queued item and clears local receipt');
  command(queuedTarget.label, [{ type: 'done' }]);
  await page.evaluate((id) => __loom.term.focusTerminal(id), target.id);
  command(label, [{ type: 'draft', text: 'terminal-unsent-draft' }]);
@@ -760,7 +778,7 @@ try {
  ok(true, 'chat approval card reuses the existing decision API and audit');
  ok(approvalWrites.length === 1 && approvalWrites[0].endsWith('/reject'), 'only the explicit approval-card click sends a decision');
  page.off('request', onApprovalWrite);
- await settleReceipts(pane, /已投递|已排队/);
+ await until(() => pane.locator('.chat-pending').isHidden(), 'echoed message during approval auto-clears receipt');
  for (const theme of ['light', 'dark']) {
   await page.emulateMedia({ colorScheme: theme });
   await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
@@ -802,7 +820,7 @@ try {
  await until(() => remotePane.locator('.chat-message').count().then((n) => n > 0), 'remote transcript');
  await remotePane.locator('.chat-input').fill('remote-only chat message'); await remotePane.locator('.chat-input').press('Enter');
  await until(() => fs.existsSync(`${remoteEnv.HOME}/claude-manual-input`) && fs.readFileSync(`${remoteEnv.HOME}/claude-manual-input`, 'utf8').includes('remote-only chat message'), 'remote protected delivery');
- await settleReceipts(remotePane);
+ await until(() => remotePane.locator('.chat-pending').isHidden(), 'remote echoed send auto-clears receipt');
  await remotePane.getByRole('button', { name: '查找', exact: true }).click();
  await remotePane.locator('.chat-find-query').fill('remote-only chat message');
  await until(() => remotePane.locator('.chat-find-result').count().then(n => n > 0), 'remote conversation search');
@@ -818,7 +836,8 @@ try {
  ok(remotePaths.every((p) => p.startsWith(remoteBase + '/') && fs.existsSync(p)), 'uploads are stored on the owning remote daemon');
  ok(fs.readFileSync(remotePaths[1], 'utf8') === 'file attachment body', 'remote upload retains file bytes');
  await remotePane.locator('.chat-input').fill('查看远程附件'); await remotePane.locator('.chat-send').click();
- await settleReceipts(remotePane);
+ await until(() => remotePane.locator('.chat-pending').isHidden(), 'remote echoed attachment send auto-clears receipt');
+ await until(() => remotePane.locator('.chat-message[data-role="user"] .chat-message-images img').last().evaluate((img, hostId) => img.complete && img.naturalWidth > 0 && img.src.includes(`/api/hosts/${hostId}/terminals/`), remoteID), 'remote echoed image attachment loads through owning host /chat/image');
  ok(requests.some((r) => r.method === 'POST' && r.path === `/api/hosts/${remoteID}/paste-image`) && requests.some((r) => r.method === 'POST' && r.path === `/api/hosts/${remoteID}/upload`), 'image and file uploads carry the owning host prefix');
  ok(fs.readFileSync(`${env.HOME}/claude-manual-input`, 'utf8') === localBefore, 'remote send reaches the remote CLI and leaves the local terminal unchanged');
  // A deferred native EOF read must not become permission to write after its

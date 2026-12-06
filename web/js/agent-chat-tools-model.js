@@ -2,6 +2,11 @@
 import { chatDiffCounts } from './agent-chat-model.js';
 const compact = (v, n = 100) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+function tagItemImages(images, itemId, offset) {
+  if (!Array.isArray(images) || !images.length) return null;
+  return images.map((img) => ({ ...img, itemId, offset }));
+}
 export function toolArgs(text) {
   try { return object(JSON.parse(text)); } catch { return {}; }
 }
@@ -82,8 +87,10 @@ function searchCount(info, args) {
 export function toolPresentation(it, result) {
   const a = toolArgs(it.text), name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
   const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.output !== undefined || it.exit !== undefined };
+  const resultImages = tagItemImages(result?.images, result?.id, result?.offset);
+  if (resultImages) info.images = resultImages;
   const invalid = () => ({ ...info, kind: 'other', label: `${name} · 参数格式无法识别`, readonly: false });
-  const path = a.file_path || a.path || a.file || '';
+  const path = a.file_path || a.path || a.image_path || a.file || '';
   if (typeof path !== 'string') return invalid();
   let patch = a.patch || a.input || it.diff || '';
   if (typeof patch !== 'string') return invalid();
@@ -110,10 +117,14 @@ export function toolPresentation(it, result) {
     if (read) { Object.assign(info, read); searchCount(info, a); }
   } else if (key === 'exec') {
     info.kind = 'command'; info.label = '执行 JavaScript'; info.detail = it.text;
-  } else if (['read', 'read_file', 'readfile', 'view_image', 'list_dir', 'ls', 'glob', 'grep', 'search'].includes(key)) {
+  } else if (['read', 'read_file', 'readfile', 'view_image', 'imageview', 'list_dir', 'ls', 'glob', 'grep', 'search'].includes(key) || key.endsWith('__view_image')) {
     info.kind = ['grep', 'search'].includes(key) ? 'search' : ['glob', 'ls', 'list_dir'].includes(key) ? 'list' : 'read';
     info.readonly = true;
     info.paths = path ? [path] : [];
+    if (info.kind === 'read' && path && IMAGE_EXT_RE.test(path)) {
+      info.imagePath = path;
+      info.imageOffset = it.offset;
+    }
     const pattern = a.pattern || a.query || a.search_term || '';
     info.label = info.kind === 'read' ? `读取 ${path || '文件'}` : info.kind === 'list' ? `列出 ${path || pattern || '目录'}` : `搜索 “${compact(pattern)}”`;
     searchCount(info, a);
@@ -156,16 +167,73 @@ export function projectChat(rows, previous) {
   }
   // Keep only this window's native identities. A replacement with the same
   // ID still needs a fresh view, including when only its result changed.
-  const tools = new Map(), reads = new Map(), users = new Map();
+  const tools = new Map(), reads = new Map(), users = new Map(), userBlocks = new Map();
   for (const group of previous?.groups || []) for (const child of group.children || []) {
     if (child.kind === 'reads') reads.set(child.children[0], child);
   }
   const groups = []; let group;
-  for (const it of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const it = rows[i];
     if (it.type === 'result') continue;
     if (it.type === 'message' && it.role === 'user') {
-      const user = previous?.users?.get(it) || { ...it, kind: 'user' };
-      users.set(it, user);
+      const run = [it];
+      const numericOffset = typeof it.offset === 'number' && Number.isFinite(it.offset);
+      if (numericOffset) {
+        let j = i + 1;
+        while (j < rows.length) {
+          if (rows[j].type === 'result') { j++; continue; }
+          if (rows[j].type === 'message' && rows[j].role === 'user' && rows[j].offset === it.offset) {
+            run.push(rows[j]);
+            i = j;
+            j++;
+          } else break;
+        }
+      }
+      const cached = previous?.users?.get(run[0]);
+      const prevRun = cached ? previous?.userBlocks?.get(cached) : null;
+      let user;
+      if (cached && prevRun && prevRun.length === run.length && run.every((b, idx) => b === prevRun[idx])) {
+        user = cached;
+      } else if (run.length === 1) {
+        const imgs = tagItemImages(it.images, it.id, it.offset);
+        user = { ...it, kind: 'user', ...(imgs ? { images: imgs } : {}), mergedIds: [it.id] };
+      } else {
+        const primary = run.find((b) => typeof b.text === 'string' && b.text !== '') || run[0];
+        const texts = [];
+        const imgs = [];
+        const files = [];
+        const seenFiles = new Set();
+        const mergedIds = [];
+        let at = primary.at || '';
+        let cwd = primary.cwd || '';
+        for (const b of run) {
+          mergedIds.push(b.id);
+          if (!at && b.at) at = b.at;
+          if (!cwd && b.cwd) cwd = b.cwd;
+          if (typeof b.text === 'string' && b.text !== '') texts.push(b.text);
+          const tagged = tagItemImages(b.images, b.id, b.offset);
+          if (tagged) imgs.push(...tagged);
+          if (Array.isArray(b.files)) {
+            for (const f of b.files) {
+              const fk = f?.path || '';
+              if (fk && !seenFiles.has(fk)) { seenFiles.add(fk); files.push(f); }
+            }
+          }
+        }
+        user = {
+          ...primary,
+          kind: 'user',
+          id: primary.id,
+          text: texts.join('\n'),
+          ...(at ? { at } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(imgs.length ? { images: imgs } : {}),
+          ...(files.length ? { files } : {}),
+          mergedIds,
+        };
+      }
+      for (const b of run) users.set(b, user);
+      userBlocks.set(user, run);
       groups.push(user);
       group = null;
       continue;
@@ -188,7 +256,7 @@ export function projectChat(rows, previous) {
     const before = reads.get(child.children[0]);
     if (before?.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) group.children[index] = before;
   }
-  return { groups, tools, users, orphans: [...results.keys()].filter((id) => !calls.has(id)).length };
+  return { groups, tools, users, userBlocks, orphans: [...results.keys()].filter((id) => !calls.has(id)).length };
 }
 
 export function readRunLabel(items) {

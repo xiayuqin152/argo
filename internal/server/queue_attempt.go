@@ -295,12 +295,16 @@ func (q *runQueue) retainQueueAttempt(it queueItem, delivered bool, note string)
 // successful receipt fails. Neither memory nor a reload may promote a 500
 // into a second sendable item.
 func (q *runQueue) completePTY(run string, it queueItem, delivered bool, note string) error {
+	return q.completePTYWithOffset(run, it, delivered, note, 0, false)
+}
+
+func (q *runQueue) completePTYWithOffset(run string, it queueItem, delivered bool, note string, preOffset int64, hasOffset bool) error {
 	before, hidden := q.doc, q.hidden
 	it.DeliveryUnknown = ""
 	it.Pasted = nil
 	q.retainQueueAttempt(it, delivered, note)
 	q.doc.Items = slices.DeleteFunc(slices.Clone(q.doc.Items), func(x queueItem) bool { return x.ID == it.ID })
-	q.markSent(it.ID)
+	q.markSentWithOffset(it.ID, preOffset, delivered && hasOffset)
 	q.doc.Notice = note
 	if err := q.save(run); err != nil {
 		q.doc, q.hidden = before, hidden

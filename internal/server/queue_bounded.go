@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -65,6 +66,8 @@ func cloneQueueView(v queueView) queueView {
 	}
 	v.Steers = slices.Clone(v.Steers)
 	v.NativeSources = slices.Clone(v.NativeSources)
+	v.Sent = slices.Clone(v.Sent)
+	v.SentOffsets = maps.Clone(v.SentOffsets)
 	if v.PastedOut != nil {
 		x := *v.PastedOut
 		v.PastedOut = &x
@@ -258,6 +261,8 @@ func previewQueueItem(it queueItem, preview *queuePreviewStrings) queuePreviewIt
 func previewQueueView(v queueView, binding queueReadBinding, preview *queuePreviewStrings) queuePreviewView {
 	base := v
 	base.Items, base.Later = nil, nil
+	base.Sent = slices.Clone(v.Sent)
+	base.SentOffsets = maps.Clone(v.SentOffsets)
 	if base.PastedOut != nil {
 		x := *base.PastedOut
 		base.PastedOut = &x

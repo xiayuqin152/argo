@@ -163,7 +163,7 @@ export function queuedMessage(res, name = 'Agent') {
 // Where a queued message came from, in the user's words (AG-13); an unknown
 // source keeps its own label.
 // Optional adapters add their own labels at load.
-export const SOURCE_LABELS = { composer: '输入框', reference: '引用', note: '审阅评论', drop: '拖入', paste: '粘贴', fork: '分叉', automation: '自动化', consult: '只读会诊' };
+export const SOURCE_LABELS = { composer: '输入框', chat: '聊天', reference: '引用', note: '审阅评论', drop: '拖入', paste: '粘贴', fork: '分叉', automation: '自动化', consult: '只读会诊' };
 export const sourceLabel = (source) => SOURCE_LABELS[source] || source || '';
 
 // FT126-04: what an automation message says about itself: the switch and

@@ -329,6 +329,7 @@ func boundedChatItem(raw BoundedChatItem, at chatCursor, cap int) BoundedChatIte
 	item := raw
 	item.Cursor = at.String()
 	item.TruncatedFields = slices.Clone(raw.TruncatedFields)
+	item.Images = slices.Clone(raw.Images)
 	item.FileRefs = nil
 	if item.Type == "message" && raw.referenceSources != nil && len(raw.referenceSources.spans) > 0 {
 		source := *raw.referenceSources
@@ -590,9 +591,14 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 				return nil, err
 			}
 			block, _ := raw.(map[string]any)
-			if str(block["type"]) == "text" {
+			switch str(block["type"]) {
+			case "text":
 				text := str(block["text"])
 				if text != "" && providers.ChatUserTextWanted(text) {
+					r.indices = append(r.indices, i)
+				}
+			case "image":
+				if providers.ChatClaudeImageWanted(block) {
 					r.indices = append(r.indices, i)
 				}
 			}
@@ -630,6 +636,10 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 				continue
 			}
 			if str(object["type"]) == "user" && !providers.ChatUserTextWanted(text) {
+				continue
+			}
+		case "image":
+			if str(object["type"]) != "user" || !providers.ChatClaudeImageWanted(block) {
 				continue
 			}
 		case "thinking":

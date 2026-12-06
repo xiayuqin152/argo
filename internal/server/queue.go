@@ -39,6 +39,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,6 +51,7 @@ import (
 	"unicode/utf8"
 
 	"loom/internal/agent/handoff"
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
@@ -154,6 +156,10 @@ type queueDoc struct {
 	// Sent are the ids of the latest queued messages that went out, so a
 	// withdraw that comes too late can say so (BG76-01).
 	Sent []string `json:"sent,omitempty"`
+	// SentOffsets records the pre-write transcript byte EOF for recently sent
+	// items (bounded to the same sentKeep window as Sent), letting Chat UI
+	// reconcile echoed messages against the exact delivery-time boundary.
+	SentOffsets map[string]int64 `json:"sent_offsets,omitempty"`
 	// PastedOut: a pasted message the user sent from the terminal (BG200-02).
 	PastedOut *pastedOut `json:"pasted_out,omitempty"`
 	// Notice is an actionable delivery refusal or a paste Loom did not submit
@@ -174,10 +180,80 @@ type pastedOut struct {
 
 // markSent records that the queued message id went out; q is locked.
 func (q *runQueue) markSent(id string) {
-	q.doc.Sent = append(q.doc.Sent, id)
-	if n := len(q.doc.Sent); n > sentKeep {
-		q.doc.Sent = q.doc.Sent[n-sentKeep:]
+	q.markSentWithOffset(id, 0, false)
+}
+
+func (q *runQueue) markSentWithOffset(id string, offset int64, hasOffset bool) {
+	sent := append(slices.Clone(q.doc.Sent), id)
+	var offsets map[string]int64
+	if len(q.doc.SentOffsets) > 0 || (hasOffset && offset >= 0) {
+		offsets = maps.Clone(q.doc.SentOffsets)
+		if offsets == nil {
+			offsets = map[string]int64{}
+		}
+		if hasOffset && offset >= 0 {
+			offsets[id] = offset
+		}
 	}
+	if n := len(sent); n > sentKeep {
+		sent = sent[n-sentKeep:]
+	}
+	if len(offsets) > 0 {
+		keep := make(map[string]bool, len(sent))
+		for _, sid := range sent {
+			keep[sid] = true
+		}
+		for k := range offsets {
+			if !keep[k] {
+				delete(offsets, k)
+			}
+		}
+		if len(offsets) == 0 {
+			offsets = nil
+		}
+	}
+	q.doc.Sent = sent
+	q.doc.SentOffsets = offsets
+}
+
+func (s *Server) runTranscriptPath(run string) string {
+	if s == nil || run == "" {
+		return ""
+	}
+	var (
+		m   model.Manifest
+		err error
+	)
+	if s.agents != nil {
+		m, err = s.agents.manifest(run)
+	} else {
+		err = errNoAgent
+	}
+	if err != nil {
+		m, err = store.ManifestReadOnly(run)
+		if err != nil {
+			return ""
+		}
+	}
+	path := managedChatTranscriptPath(m, managedOrigin(m))
+	if path == "" {
+		path = providers.RunTranscript(m)
+	}
+	return path
+}
+
+func transcriptEOF(path string) (int64, bool) {
+	if path == "" {
+		return 0, false
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, true
+		}
+		return 0, false
+	}
+	return st.Size(), true
 }
 
 type queueMove struct {
@@ -272,6 +348,10 @@ type queueView struct {
 	PastedOut *pastedOut `json:"pastedOut,omitempty"`
 	// Notice is queueDoc.Notice.
 	Notice string `json:"notice,omitempty"`
+	// Sent and SentOffsets expose the bounded recent delivery IDs and their
+	// pre-write transcript EOF offsets for Chat receipt reconciliation.
+	Sent        []string         `json:"sent,omitempty"`
+	SentOffsets map[string]int64 `json:"sentOffsets,omitempty"`
 }
 
 type runQueue struct {
@@ -868,6 +948,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 			return n, nil
 		}
 		notice := q.doc.Notice
+		preOffset, hasPreOffset := transcriptEOF(t.transcriptPath)
 		if err := h.write(q, t, it); err != nil {
 			if errors.Is(err, errWakeOrigin) {
 				return n, h.discardSession(run, q, it, err)
@@ -899,7 +980,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 			return n + 1, q.completePTY(run, it, false, noEnter.msg)
 		}
 		n++
-		if err := q.completePTY(run, it, true, ""); err != nil {
+		if err := q.completePTYWithOffset(run, it, true, "", preOffset, hasPreOffset); err != nil {
 			return n, err
 		}
 		if it.Submit {
@@ -967,7 +1048,7 @@ func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 	items := append([]queueItem{}, q.doc.Items...)
 	later := append([]queueItem{}, q.later...)
 	slices.SortStableFunc(later, func(a, b queueItem) int { return a.NotBefore.Compare(b.NotBefore) })
-	v := queueView{Run: run, State: t.view.State, Items: items, Pending: pendingCount(items) + len(later), NativeHistory: nativeCount(items), Moved: q.doc.Moved, Later: later, LaterError: q.laterErr, Steers: steerViews(q.doc.Steers), PastedOut: q.doc.PastedOut, Notice: q.doc.Notice}
+	v := queueView{Run: run, State: t.view.State, Items: items, Pending: pendingCount(items) + len(later), NativeHistory: nativeCount(items), Moved: q.doc.Moved, Later: later, LaterError: q.laterErr, Steers: steerViews(q.doc.Steers), PastedOut: q.doc.PastedOut, Notice: q.doc.Notice, Sent: slices.Clone(q.doc.Sent), SentOffsets: maps.Clone(q.doc.SentOffsets)}
 	v.Ended = t.info.ID == "" || !t.info.Alive
 	switch {
 	case len(items) == 0 || pendingCount(items) == 0 && nextLive(items) < 0:
@@ -1390,6 +1471,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return DeliverResult{Item: &item, Queue: h.view(run, q, t)}, nil
 			}
 			persistPTY := opt.When != "now" || opt.User
+			preOffset, hasPreOffset := transcriptEOF(t.transcriptPath)
 			if err := h.writePTY(q, t, it, persistPTY, opt.When != "now" && opt.Submit); err != nil {
 				if err == errPasted {
 					p := cloneQueueItem(*q.pastedHead())
@@ -1442,7 +1524,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return DeliverResult{}, err
 			}
 			if persistPTY {
-				if err := q.completePTY(run, it, true, ""); err != nil {
+				if err := q.completePTYWithOffset(run, it, true, "", preOffset, hasPreOffset); err != nil {
 					return DeliverResult{}, markMaybeSent(err)
 				}
 			} else if it.Submit {

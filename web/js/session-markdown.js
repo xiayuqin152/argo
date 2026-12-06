@@ -4,6 +4,39 @@ import { openExternal } from './bridge.js';
 import { toast } from './ui.js';
 import { parseMarkdown } from './markdown-model.js';
 import { chatSourceFile } from './chat-source-links-model.js';
+import { viewImage } from './images.js';
+
+const safeImgURL = (url) => typeof url === 'string' && (url.startsWith('/api/') || url.startsWith('blob:'));
+
+function markdownImageNode(n, options) {
+  const resolved = typeof options?.imageURL === 'function' ? options.imageURL(n.src, n.alt) : null;
+  const url = typeof resolved === 'string' ? resolved : (resolved?.url || '');
+  if (!safeImgURL(url)) return h('span.chat-md-image-fallback', `[图片：${n.alt || n.src}]`);
+  const alt = n.alt || '';
+  const name = (typeof resolved === 'object' && resolved?.name) || alt || n.src || '图片';
+  const open = typeof options?.openImage === 'function' ? options.openImage
+    : (typeof viewImage === 'function' ? (file) => viewImage(file).catch?.(() => {}) : null);
+  const img = h('img', { src: url, alt, loading: 'lazy', decoding: 'async' });
+  const btn = h('button.chat-md-image', {
+    type: 'button',
+    title: name,
+    'aria-label': `查看图片 ${name}`.trim(),
+    onclick: (e) => {
+      e.preventDefault();
+      if (!open) return;
+      const info = typeof resolved === 'object' && resolved
+        ? { ...resolved, url, name }
+        : { hostID: options?.source?.hostID, url, name, ctx: options?.source?.ctx, terminal: options?.source?.terminal };
+      open(info);
+    },
+  }, img);
+  img.addEventListener('error', () => {
+    btn.classList.add('chat-image-failed');
+    btn.title = '图片无法读取或已过期';
+    btn.replaceChildren(h('span.chat-image-failed-label', '图片无法读取或已过期'));
+  }, { once: true });
+  return btn;
+}
 
 function inlineNodes(nodes, options) {
   const local = (text, children, markdown = false) => {
@@ -15,6 +48,7 @@ function inlineNodes(nodes, options) {
       case 'code': return h('code', local(n.text, [n.text]) || n.text);
       case 'strong': return h('strong', ...inlineNodes(n.children, options));
       case 'em': return h('em', ...inlineNodes(n.children, options));
+      case 'image': return markdownImageNode(n, options);
       case 'link': {
         const children = inlineNodes(n.children);
         if (n.relative) return local(n.href, children, true) || h('span', { title: n.href }, ...children);
@@ -40,7 +74,7 @@ function codeBlock(b) {
 
 export function renderMarkdown(text, options) {
   const inline = (nodes) => inlineNodes(nodes, options);
-  return parseMarkdown(text, { relativeLinks: !!options?.source }).map(function block(b) {
+  return parseMarkdown(text, { relativeLinks: !!options?.source, images: typeof options?.imageURL === 'function' }).map(function block(b) {
     switch (b.type) {
       case 'code': return codeBlock(b);
       case 'heading': return h(`div.sv-h.sv-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(b.level + 2) }, ...inline(b.inline));

@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { capChatReceipts, chatReceiptStatus, chatDiffLines, chatScope } from '../../js/agent-chat-model.js';
+import {
+  capChatReceipts, chatReceiptStatus, chatDiffLines, chatScope,
+  CHAT_DELIVERED_GRACE_MS, normalizeEchoText, chatEchoMatchSpan, reconcileChatReceipts,
+} from '../../js/agent-chat-model.js';
 const row = (text, offset = 100, id = 'u1') => ({ text, offset, id, role: 'user', type: 'message' });
 const p = (text) => ({ text });
 
@@ -111,4 +114,167 @@ test('malformed native tool parameters remain inspectable as unknown tools', () 
 test('Codex web.run preserves native search and open semantics', () => {
  assert.equal(toolPresentation(call('w', 'web.run', { search_query: [{ search: 'documentation' }] })).label, '搜索网页 documentation');
  assert.equal(toolPresentation(call('o', 'web.run', { open: [{ ref_id: 'https://example.test/docs' }] })).label, '浏览 https://example.test/docs');
+});
+
+test('chatReceiptStatus reports steer outcomes and queued fallback notes without breaking existing statuses', () => {
+ assert.equal(chatReceiptStatus({ ok: true, steered: true }), '已插话 · 等待 Agent 看到');
+ assert.equal(chatReceiptStatus({ ok: true, queued: true, note: '等待审批确认，已改为排队' }), '等待审批确认，已改为排队');
+ assert.equal(chatReceiptStatus({ ok: true, queued: true, note: '' }), '已排队 · 等待 Agent 接收');
+});
+
+test('normalizeEchoText and chatEchoMatchSpan handle exact, merged rapid sends, duplicate isolation, and ClipMasked prefix', () => {
+ assert.equal(normalizeEchoText('<attached_images>\n/tmp/a.png\n</attached_images>\n<pasted_content>hello</pasted_content> [Image #1]  world'), 'helloworld');
+
+ // Exact short match works, but short text never matches a longer residual.
+ assert.equal(chatEchoMatchSpan('ok', 'ok')?.residual, '');
+ assert.equal(chatEchoMatchSpan('ok', 'okay then'), null);
+
+ // Merged rapid sends consume only their slice; duplicate identical send cannot reuse consumed text.
+ const m1 = chatEchoMatchSpan('rapid one', 'rapid one\nrapid two');
+ assert.equal(m1?.kind, 'substring');
+ assert.equal(m1?.residual, 'rapidtwo');
+ assert.equal(chatEchoMatchSpan('rapid one', m1.residual), null);
+ const m2 = chatEchoMatchSpan('rapid two', m1.residual);
+ assert.equal(m2?.kind, 'exact');
+ assert.equal(m2?.residual, '');
+
+ // Removing a middle slice keeps a NUL boundary so unrelated halves never stitch into a false match.
+ const mid = chatEchoMatchSpan('middle123', 'aaaa middle123 bbbb');
+ assert.equal(mid?.kind, 'substring');
+ assert.equal(chatEchoMatchSpan('aaaabbbb', mid.residual), null);
+ assert.equal(chatEchoMatchSpan('aaaa', mid.residual)?.residual, 'bbbb');
+
+ // ClipMasked prefix match requires trailing '…' OR allowPrefix=true, and >=8 codepoints.
+ const longSent = 'abcdefghij'.repeat(20);
+ assert.equal(chatEchoMatchSpan(longSent, 'abcdefghij'.repeat(5) + '…')?.kind, 'prefix');
+ assert.equal(chatEchoMatchSpan(longSent, 'abcdefghij'.repeat(5)), null);
+ assert.equal(chatEchoMatchSpan(longSent, 'abcdefghij'.repeat(5), { allowPrefix: true })?.kind, 'prefix');
+ assert.equal(chatEchoMatchSpan(longSent, 'abcdefg…'), null);
+ assert.equal(chatEchoMatchSpan('please run tests and fix failures', 'please run tests'), null);
+});
+
+test('reconcileChatReceipts enforces boundaryOffset, 1-to-1 claiming, state guards, and idle grace', () => {
+ const id = { run: 'r1', engine: 'claude', session: 's1' };
+ const mk = (extra) => ({ id: 'a1', text: 'hello world', kind: 'delivered', status: '已投递 · 等待原生确认', boundaryOffset: 200, deliveredAt: 1000, context: { identity: id, source: 'src1' }, ...extra });
+ const claimed = new Map();
+
+ // Pre-send record (offset < boundaryOffset) must NOT clear receipt.
+ const pre = reconcileChatReceipts([mk()], [row('hello world', 100, 'u0')], { identity: id, source: 'src1', claimed, now: 2000 });
+ assert.equal(pre.changed, false);
+ assert.equal(pre.remaining.length, 1);
+
+ // Two identical sends with only one post-boundary record: only first clears.
+ const dup1 = mk({ id: 'a1' }), dup2 = mk({ id: 'a2' });
+ const oneEcho = reconcileChatReceipts([dup1, dup2], [row('hello world', 200, 'u1')], { identity: id, source: 'src1', claimed, now: 2000 });
+ assert.equal(oneEcho.changed, true);
+ assert.deepEqual(oneEcho.remaining.map((r) => r.id), ['a2']);
+
+ // Multi-block user record at same offset is joined before matching.
+ const multi = mk({ id: 'm1', text: 'line one\nline two', boundaryOffset: 300 });
+ const multiRes = reconcileChatReceipts([multi], [row('line one', 300, 'u2:0'), row('line two', 300, 'u2:1')], { identity: id, source: 'src1', claimed, now: 2000 });
+ assert.equal(multiRes.changed, true);
+ assert.equal(multiRes.remaining.length, 0);
+
+ // Protected receipt kinds and cross-session/source receipts never auto-clear, even with matching echo or past grace.
+ const protectedList = [
+  mk({ id: 'sending', kind: 'sending', status: undefined }),
+  mk({ id: 'failed', kind: 'failed', failed: 'refused', notSent: true }),
+  mk({ id: 'unknown', kind: 'unknown', unknown: true }),
+  mk({ id: 'pasted', kind: 'pasted' }),
+  mk({ id: 'queued', kind: 'queued', queueDelivered: false }),
+  mk({ id: 'other-sess', context: { identity: { ...id, session: 's2' }, source: 'src1' } }),
+  mk({ id: 'other-src', context: { identity: id, source: 'src2' } }),
+ ];
+ const kept = reconcileChatReceipts(protectedList, [row('hello world', 400, 'u3')], { identity: id, source: 'src1', claimed: new Map(), now: 1000 + CHAT_DELIVERED_GRACE_MS + 5000, working: false });
+ assert.equal(kept.changed, false);
+ assert.equal(kept.remaining.length, protectedList.length);
+
+ // Idle grace expires delivered & steered only when !working, never native-accepted.
+ const graceList = [
+  mk({ id: 'deliv', kind: 'delivered', text: '/compact', deliveredAt: 1000 }),
+  mk({ id: 'steer', kind: 'steered', text: '/status', deliveredAt: 1000 }),
+  mk({ id: 'native', kind: 'native-accepted', text: 'codex queued', deliveredAt: 1000 }),
+ ];
+ const whileWorking = reconcileChatReceipts(graceList, [], { identity: id, source: 'src1', now: 1000 + CHAT_DELIVERED_GRACE_MS, working: true });
+ assert.equal(whileWorking.changed, false);
+ assert.equal(whileWorking.remaining.length, 3);
+ const whenIdle = reconcileChatReceipts(graceList, [], { identity: id, source: 'src1', now: 1000 + CHAT_DELIVERED_GRACE_MS, working: false });
+ assert.equal(whenIdle.changed, true);
+ assert.deepEqual(whenIdle.remaining.map((r) => r.id), ['native']);
+
+ // Unclipped shorter message never steals or clears a longer pending send; exact runs before prefix.
+ const longer = mk({ id: 'long', text: 'please run tests and fix failures', boundaryOffset: 500 });
+ const shorter = mk({ id: 'short', text: 'please run tests', boundaryOffset: 500 });
+ const exactOnly = reconcileChatReceipts([longer, shorter], [row('please run tests', 500, 'u4')], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+ assert.equal(exactOnly.changed, true);
+ assert.deepEqual(exactOnly.remaining.map((r) => r.id), ['long']);
+
+ // Truncated record (row.truncated === true without trailing ellipsis) reconciles via prefix fallback.
+ const truncEcho = reconcileChatReceipts([longer], [{ ...row('please run tests', 520, 'u5'), truncated: true }], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+ assert.equal(truncEcho.changed, true);
+ assert.equal(truncEcho.remaining.length, 0);
+
+ // Image-only receipt reconciles 1-to-1 against post-boundary image-block-only user record.
+ const img1 = mk({ id: 'img1', text: '请用 Read查看图片：@/tmp/a.png', draft: '', attachments: [{ label: 'a.png', title: '/tmp/a.png' }], boundaryOffset: 600 });
+ const img2 = mk({ id: 'img2', text: '请用 Read查看图片：@/tmp/b.png', draft: '', attachments: [{ label: 'b.png', title: '/tmp/b.png' }], boundaryOffset: 600 });
+ const imgRec = reconcileChatReceipts([img1, img2], [{ ...row('', 600, 'u6:0'), images: [{ index: 0, type: 'image/png' }] }], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+ assert.equal(imgRec.changed, true);
+ assert.deepEqual(imgRec.remaining.map((r) => r.id), ['img2']);
+});
+
+test('toolPresentation carries result images and Read/view_image image paths', () => {
+ const toolCall = { ...call('img1', 'Read', { file_path: '/tmp/shot.png' }), offset: 512 };
+ const toolRes = { ...result('img1', ''), offset: 600, images: [{ index: 0, type: 'image/png', width: 100, height: 80, size: 1234 }] };
+ const pres = toolPresentation(toolCall, toolRes);
+ assert.equal(pres.imagePath, '/tmp/shot.png');
+ assert.equal(pres.imageOffset, 512);
+ assert.deepEqual(pres.images, [{ index: 0, type: 'image/png', width: 100, height: 80, size: 1234, itemId: 'result:img1', offset: 600 }]);
+
+ const viewed = toolPresentation({ ...call('img2', 'functions.view_image', { image_path: 'charts/out.webp' }), offset: 700 });
+ assert.equal(viewed.kind, 'read');
+ assert.equal(viewed.imagePath, 'charts/out.webp');
+ assert.equal(viewed.imageOffset, 700);
+
+ const codeRead = toolPresentation({ ...call('code1', 'Read', { file_path: 'main.go' }), offset: 800 });
+ assert.equal(codeRead.imagePath, undefined);
+});
+
+test('projectChat merges consecutive user items sharing numeric offset while preserving original image itemId and cache reuse', () => {
+ const imgBlock = { id: 'u1:0', offset: 1024, type: 'message', role: 'user', text: '', images: [{ index: 0, type: 'image/png', width: 64, height: 64 }] };
+ const txtBlock = { id: 'u1:1', offset: 1024, type: 'message', role: 'user', text: '看看这张图', at: '2026-12-06T00:00:00Z' };
+ const imgOnly0 = { id: 'u2:0', offset: 2048, type: 'message', role: 'user', text: '', images: [{ index: 0, type: 'image/jpeg' }] };
+ const imgOnly1 = { id: 'u2:1', offset: 2048, type: 'message', role: 'user', text: '', images: [{ index: 0, type: 'image/webp' }] };
+ const rows = [imgBlock, txtBlock, { id: 'a1', type: 'message', role: 'assistant', text: '好的' }, imgOnly0, imgOnly1];
+
+ const p1 = projectChat(rows);
+ assert.equal(p1.groups.length, 3);
+ assert.equal(p1.groups[0].kind, 'user');
+ assert.equal(p1.groups[0].id, 'u1:1');
+ assert.equal(p1.groups[0].text, '看看这张图');
+ assert.deepEqual(p1.groups[0].mergedIds, ['u1:0', 'u1:1']);
+ assert.deepEqual(p1.groups[0].images, [{ index: 0, type: 'image/png', width: 64, height: 64, itemId: 'u1:0', offset: 1024 }]);
+
+ // Image-only multi-block user record falls back to block 0's id.
+ assert.equal(p1.groups[2].id, 'u2:0');
+ assert.equal(p1.groups[2].text, '');
+ assert.deepEqual(p1.groups[2].mergedIds, ['u2:0', 'u2:1']);
+ assert.deepEqual(p1.groups[2].images.map((im) => [im.itemId, im.index]), [['u2:0', 0], ['u2:1', 0]]);
+
+ // Cache reuse on unchanged poll.
+ const p2 = projectChat([...rows, { id: 'a2', type: 'message', role: 'assistant', text: '更多' }], p1);
+ assert.equal(p2.groups[0], p1.groups[0]);
+ assert.equal(p2.groups[2], p1.groups[2]);
+
+ // Replacing one block in a merged user group invalidates that group.
+ const p3 = projectChat([imgBlock, { ...txtBlock, text: '改了' }, rows[2], imgOnly0, imgOnly1], p2);
+ assert.notEqual(p3.groups[0], p2.groups[0]);
+ assert.equal(p3.groups[0].text, '改了');
+ assert.equal(p3.groups[2], p2.groups[2]);
+
+ // Consecutive user items without numeric offsets are NOT merged.
+ const noOff = projectChat([
+  { id: 'x1', type: 'message', role: 'user', text: 'one' },
+  { id: 'x2', type: 'message', role: 'user', text: 'two' },
+ ]);
+ assert.equal(noOff.groups.length, 2);
 });

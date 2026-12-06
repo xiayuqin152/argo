@@ -125,6 +125,17 @@ func TestBoundedAndLegacyChatMatchForPersonaAndQueuedCommands(t *testing.T) {
 	for _, r := range legacy.Records {
 		want = append(want, r.Chat...)
 	}
+	wantChatTexts := []string{
+		"手机发起首轮\n文件引用：@/work/a.go",
+		"array envelope [doc](/work/doc.md) and </cross-session-message>",
+		"收到手机消息",
+		"中途手机补充 [plan](/work/plan.md)",
+		"mid-turn steer [spec](/work/spec.md)",
+		"",
+		"first queued block [one](/work/one.go)",
+		"second queued block",
+		"在手机上点了停止",
+	}
 	wantTexts := []string{
 		"手机发起首轮\n文件引用：@/work/a.go",
 		"array envelope [doc](/work/doc.md) and </cross-session-message>",
@@ -139,11 +150,11 @@ func TestBoundedAndLegacyChatMatchForPersonaAndQueuedCommands(t *testing.T) {
 	for i, it := range want {
 		gotTexts[i] = it.Text
 	}
-	if !slices.Equal(gotTexts, wantTexts) {
-		t.Fatalf("legacy chat texts = %q, want %q", gotTexts, wantTexts)
+	if !slices.Equal(gotTexts, wantChatTexts) {
+		t.Fatalf("legacy chat texts = %q, want %q", gotTexts, wantChatTexts)
 	}
-	if want[5].ID != "src-h-mid-arr:2" || want[6].ID != "src-h-mid-arr:3" {
-		t.Fatalf("array queued_command block IDs = %q, %q", want[5].ID, want[6].ID)
+	if want[5].ID != "src-h-mid-arr:0" || len(want[5].Images) != 1 || want[5].Images[0].Type != "image/png" || want[6].ID != "src-h-mid-arr:2" || want[7].ID != "src-h-mid-arr:3" {
+		t.Fatalf("array queued_command block IDs = %+v, %q, %q", want[5], want[6].ID, want[7].ID)
 	}
 
 	for _, forward := range []bool{true, false} {
@@ -164,7 +175,7 @@ func TestBoundedAndLegacyChatMatchForPersonaAndQueuedCommands(t *testing.T) {
 			!slices.Equal(referencePaths(bounded[1].FileRefs), []string{"/work/doc.md"}) ||
 			!slices.Equal(referencePaths(bounded[3].FileRefs), []string{"/work/plan.md"}) ||
 			!slices.Equal(referencePaths(bounded[4].FileRefs), []string{"/work/spec.md"}) ||
-			!slices.Equal(referencePaths(bounded[5].FileRefs), []string{"/work/one.go"}) {
+			!slices.Equal(referencePaths(bounded[6].FileRefs), []string{"/work/one.go"}) {
 			t.Fatalf("file references lost on Persona/queued items: %+v", bounded)
 		}
 	}

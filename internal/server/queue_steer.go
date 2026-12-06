@@ -129,7 +129,7 @@ func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (Deliv
 	if n := len(q.doc.Steers); n > steerKeep {
 		q.doc.Steers = q.doc.Steers[n-steerKeep:]
 	}
-	if err := q.completePTY(run, it, true, ""); err != nil {
+	if err := q.completePTYWithOffset(run, it, true, "", offset, path != ""); err != nil {
 		return DeliverResult{}, err
 	}
 	return DeliverResult{Delivered: true, Steered: true, Item: &it, Queue: h.view(run, q, t)}, nil

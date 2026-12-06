@@ -4,7 +4,7 @@ import { app } from './state.js';
 import { modal, toastError } from './ui.js';
 import { post, inNativeShell } from './bridge.js';
 import { isImage, previewKind, fileURL, inlineURL, referencedFiles, zoomTo } from './images-model.js';
-import { activeHostID, absoluteURL } from './host-client.js';
+import { activeHostID, absoluteURL, clientFor } from './host-client.js';
 import { navigationIntent } from './navigation.js';
 import { agentContext } from './contexts.js';
 
@@ -35,24 +35,66 @@ export function hoverImage(ev, file) {
   }, 400);
 }
 
+const isSafeImageURL = (u) => typeof u === 'string' && (u.startsWith('/api/') || u.startsWith('blob:'));
+const isSafeLeafURL = (u) => typeof u === 'string' && u.startsWith('/api/');
+
+function imageSrc(file) {
+  if (typeof file?.url === 'string' && file.url) return isSafeImageURL(file.url) ? file.url : null;
+  return file?.path ? fileURL(file) : inlineURL(file?.image);
+}
+
+function imageLeafURL(file) {
+  if (typeof file?.leafUrl === 'string' && isSafeLeafURL(file.leafUrl)) {
+    try { return clientFor(file.hostID).leafPath(file.leafUrl); } catch { return undefined; }
+  }
+  if (typeof file?.url === 'string' && file.url) {
+    if (!isSafeLeafURL(file.url)) return undefined;
+    try { return clientFor(file.hostID).leafPath(file.url); } catch { return undefined; }
+  }
+  return file?.path ? fileURL(file, isImage(file.path), { leaf: true }) : undefined;
+}
+
+function imageName(file) {
+  if (typeof file?.name === 'string' && file.name) return file.name;
+  if (file?.path) return basename(file.path);
+  return 'Argo-image.' + (file?.image?.type?.split?.('/')[1] || 'png');
+}
+
+function imgDataURL(img) {
+  if (!img?.naturalWidth || !img?.naturalHeight) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+  try { canvas.getContext('2d').drawImage(img, 0, 0); return canvas.toDataURL('image/png'); }
+  catch { return null; }
+}
+
 function dragOut(el, file, src) {
   el.draggable = true;
   el.addEventListener('dragstart', (e) => {
+    const leaf = imageLeafURL(file);
+    const name = imageName(file);
     if (inNativeShell()) {
       e.preventDefault();
-      post({ type: 'artifact', op: 'drag', hostID: file.hostID, url: file.path ? fileURL(file, isImage(file.path), { leaf: true }) : undefined,
-        image: file.path ? undefined : src, name: file.path ? basename(file.path) : 'Argo-image.' + (file.image?.type.split('/')[1] || 'png') });
-    } else if (file.path) {
-      const url = absoluteURL(fileURL(file, isImage(file.path)));
-      e.dataTransfer.setData('text/uri-list', url);
-      e.dataTransfer.setData('DownloadURL', `application/octet-stream:${basename(file.path)}:${url}`);
+      post({ type: 'artifact', op: 'drag', hostID: file.hostID, url: leaf,
+        image: leaf ? undefined : (src.startsWith('data:') ? src : imgDataURL(el) || undefined), name });
+    } else {
+      const direct = typeof file.url === 'string' && file.url.startsWith('/api/') ? file.url
+        : file.path ? fileURL(file, isImage(file.path)) : '';
+      if (direct) {
+        const url = absoluteURL(direct);
+        e.dataTransfer.setData('text/uri-list', url);
+        e.dataTransfer.setData('DownloadURL', `application/octet-stream:${name}:${url}`);
+      }
     }
   });
 }
 
 async function copyImage(file, src, img) {
   if (inNativeShell()) {
-    await nativeArtifact('copy', { hostID: file.hostID, url: file.path ? fileURL(file, true, { leaf: true }) : undefined, image: file.path ? undefined : src });
+    const leaf = imageLeafURL(file);
+    const image = leaf ? undefined : (src.startsWith('data:') ? src : imgDataURL(img));
+    if (!leaf && !image) throw new Error('图片还未加载');
+    await nativeArtifact('copy', { hostID: file.hostID, url: leaf, image });
     return;
   }
   if (!navigator.clipboard?.write || !window.ClipboardItem) throw new Error('当前浏览器不支持复制图片，请下载后复制');
@@ -70,9 +112,10 @@ export async function viewImage(file) {
   ensureStylesheet('images', asset('/css/images.css'));
   file = onHost(file);
   leaveImage();
-  const src = file.path ? fileURL(file) : inlineURL(file.image);
+  const src = imageSrc(file);
   if (!src) throw new Error('无效的图片');
-  const img = h('img.image-full', { src, alt: file.path ? basename(file.path) : 'Agent 截图' });
+  const title = file.name || (file.path ? basename(file.path) : 'Agent 截图');
+  const img = h('img.image-full', { src, alt: title });
   dragOut(img, file, src);
   let zoom = 1;
   const label = h('output', '100%');
@@ -84,11 +127,14 @@ export async function viewImage(file) {
     act('复制图片', async () => { try { await copyImage(file, src, img); } catch (e) { toastError('', e); } }),
     act('在 VS Code 打开', () => {
       if (file.path) bus.emit('open-path', { ctx: file.ctx, path: file.path, terminal: file.terminal });
-      else bus.emit('code-image', { ctx: file.ctx, image: src });
+      else {
+        const image = src.startsWith('data:') ? src : imgDataURL(img);
+        if (image) bus.emit('code-image', { ctx: file.ctx, image });
+      }
     }), h('span.sub', inNativeShell() ? '拖动图片可导出到 Finder / 飞书' : '可拖动或下载图片'));
   const viewport = h('div.image-viewport', { onwheel: (e) => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)); } } }, img);
   bus.emit('overlay', true);
-  try { await modal({ title: file.path ? basename(file.path) : 'Agent 截图', body: h('div.image-viewer', tools, error, viewport), init: ({ box }) => box.classList.add('image-dialog') }); }
+  try { await modal({ title, body: h('div.image-viewer', tools, error, viewport), init: ({ box }) => box.classList.add('image-dialog') }); }
   finally { bus.emit('overlay', false); }
 }
 

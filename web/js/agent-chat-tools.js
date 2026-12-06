@@ -2,8 +2,9 @@ import { h } from './util.js';
 import { openLocalPath } from './file-links.js';
 import { copyText } from './clipboard.js';
 import { chatDiffLines } from './agent-chat-model.js';
-import { resolveToolFile } from './agent-chat-tools-model.js';
-import { readRunLabel } from './agent-chat-tools-model.js';
+import { resolveToolFile, readRunLabel } from './agent-chat-tools-model.js';
+import { chatImageURL } from './images-model.js';
+import { viewImage } from './images.js';
 
 const DIFF_LINE_LIMIT = 200;
 function diffView(diff, saved) {
@@ -70,9 +71,133 @@ function rememberView(node) {
   const active = document.activeElement;
   return { views, focus: node.contains(active) && active.dataset.chatFocus ? { tool: active.closest('.chat-tool').dataset.id, key: active.dataset.chatFocus } : null };
 }
-export function chatToolNode(it, pane, previous) {
+function defaultToolImageEntry(pane, session, spec) {
+  if (typeof chatImageURL !== 'function' || !pane?.id) return null;
+  const params = {
+    hostID: pane.hostID,
+    terminal: pane.id,
+    session: session || '',
+    offset: spec.offset,
+    ...(spec.path ? { path: spec.path } : { item: spec.item, index: spec.index }),
+  };
+  try {
+    const url = chatImageURL(params, { leaf: false });
+    let leafUrl;
+    try { leafUrl = chatImageURL(params, { leaf: true }); } catch { leafUrl = undefined; }
+    return { ...spec, url, leafUrl, failed: false };
+  } catch {
+    return { ...spec, url: '', leafUrl: undefined, failed: true };
+  }
+}
+
+function buildToolImages(it, pane, opts) {
+  const hasNative = Array.isArray(it.images) && it.images.length > 0;
+  const hasFallback = !hasNative && !!it.imagePath && !!it.done && !it.failed;
+  if (!hasNative && !hasFallback) return null;
+  const resolveEntry = typeof opts?.imageURL === 'function'
+    ? (spec) => opts.imageURL(spec)
+    : (spec) => defaultToolImageEntry(pane, opts?.session || '', spec);
+  const openImage = typeof opts?.openImage === 'function'
+    ? opts.openImage
+    : (typeof viewImage === 'function' ? (file) => viewImage(file).catch?.(() => {}) : null);
+  const entries = [];
+  const seen = new Set();
+  const push = (spec) => {
+    if (!spec || seen.has(spec.key)) return;
+    const entry = resolveEntry(spec);
+    if (!entry) return;
+    seen.add(spec.key);
+    entries.push(entry);
+  };
+  if (hasNative) {
+    for (const img of it.images) {
+      const offset = Number.isInteger(img.offset) ? img.offset : it.offset;
+      if (!Number.isInteger(offset) || offset < 0) continue;
+      if (img.path) {
+        const target = resolveToolFile(it, img.path);
+        if (!target.open) continue;
+        push({
+          key: `path:${target.path}`,
+          offset,
+          path: target.path,
+          width: img.width,
+          height: img.height,
+          type: img.type,
+          name: target.path.split('/').pop(),
+        });
+      } else {
+        const item = img.itemId || it.id;
+        const index = Number.isInteger(img.index) ? img.index : 0;
+        if (!item) continue;
+        push({
+          key: `item:${item}:${index}`,
+          offset,
+          item,
+          index,
+          width: img.width,
+          height: img.height,
+          type: img.type,
+          name: `图片 #${index + 1}`,
+        });
+      }
+    }
+  } else if (hasFallback) {
+    const offset = Number.isInteger(it.imageOffset) ? it.imageOffset : it.offset;
+    const target = resolveToolFile(it, it.imagePath);
+    if (target.open && Number.isInteger(offset) && offset >= 0) {
+      push({
+        key: `path:${target.path}`,
+        offset,
+        path: target.path,
+        name: target.path.split('/').pop(),
+      });
+    }
+  }
+  if (!entries.length) return null;
+  const tiles = entries.map((entry) => {
+    if (entry.failed || !entry.url) {
+      return h('div.chat-image-thumb.chat-tool-image.chat-image-failed', {
+        role: 'img',
+        'aria-label': '图片无法读取或已过期',
+        title: entry.name || entry.path || '图片无法读取或已过期',
+      }, h('span.chat-image-failed-label', '图片无法读取或已过期'));
+    }
+    const img = h('img', {
+      src: entry.url,
+      alt: entry.name || '图片',
+      loading: 'lazy',
+      decoding: 'async',
+      ...(entry.width > 0 && entry.height > 0 ? { width: String(entry.width), height: String(entry.height) } : {}),
+    });
+    const btn = h('button.chat-image-thumb.chat-tool-image', {
+      type: 'button',
+      title: entry.name || entry.path || '查看图片',
+      'aria-label': `查看图片 ${entry.name || ''}`.trim(),
+      onclick: () => {
+        openImage?.({
+          hostID: pane?.hostID,
+          url: entry.url,
+          leafUrl: entry.leafUrl,
+          name: entry.name,
+          path: entry.path || undefined,
+          ctx: pane?.ctx,
+          terminal: pane?.id,
+        });
+      },
+    }, img);
+    img.addEventListener('error', () => {
+      btn.classList.add('chat-image-failed');
+      btn.title = '图片无法读取或已过期';
+      btn.replaceChildren(h('span.chat-image-failed-label', '图片无法读取或已过期'));
+    }, { once: true });
+    return btn;
+  });
+  return h('div.chat-tool-images', { role: 'group', 'aria-label': '工具图片' }, ...tiles);
+}
+
+export function chatToolNode(it, pane, previous, opts = null) {
   const saved = previous ? rememberView(previous) : null;
-  const node = toolNode(it, pane, saved?.views);
+  const node = toolNode(it, pane, saved?.views, opts);
   node.chatRestoreFocus = () => {
     if (!saved) return;
     for (const box of node.querySelectorAll('.chat-output')) {
@@ -87,7 +212,7 @@ export function chatToolNode(it, pane, previous) {
   };
   return node;
 }
-function toolNode(it, pane, views) {
+function toolNode(it, pane, views, opts = null) {
   const saved = views?.get(it.id), output = (text, label, key = 'output') => outputView(text, label, key, saved?.outputs.get(key));
   const summary = h('summary', { dataset: { chatFocus: 'summary' } });
   const details = h('details.chat-tool', { dataset: { type: it.type || it.kind, tool: it.kind, id: it.id } }, summary);
@@ -113,7 +238,7 @@ function toolNode(it, pane, views) {
         failure = null;
       }
     };
-    return lazy(details, () => details.append(h('div.chat-read-run', ...details.chatItem.children.map((c) => toolNode(c, pane, views)))), saved);
+    return lazy(details, () => details.append(h('div.chat-read-run', ...details.chatItem.children.map((c) => toolNode(c, pane, views, opts)))), saved);
   }
   if (it.type === 'thinking') {
     summary.append('思考');
@@ -153,6 +278,8 @@ function toolNode(it, pane, views) {
     if (it.kind === 'plan') body.append(h('ul.chat-plan', ...it.steps.map((s) => h('li', { dataset: { status: s.status } },
       h('span', { 'aria-label': s.status === 'completed' ? '已完成' : s.status === 'in_progress' ? '进行中' : '未开始' }, s.status === 'completed' ? '✓' : s.status === 'in_progress' ? '◉' : '○'), ' ', s.step || s.content))));
     if (it.detail) body.append(output(it.detail, '调用详情', 'detail'));
+    const imagesNode = buildToolImages(it, pane, opts);
+    if (imagesNode) body.append(imagesNode);
     if (it.output) body.append(output(it.output));
     if (it.kind === 'other') body.append(h('details.chat-raw', { open: saved?.raw }, h('summary', { dataset: { chatFocus: 'raw' } }, '原始参数'), output(it.text, '原始参数', 'raw')));
     if (!body.childElementCount) body.append(h('p.chat-tool-empty', it.done ? '工具已返回，没有文本输出' : '等待原生工具结果…'));

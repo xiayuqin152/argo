@@ -22,6 +22,13 @@ func Pixels(w, h int) error {
 }
 
 func Header(b []byte) (string, error) {
+	kind, _, _, err := HeaderConfig(b)
+	return kind, err
+}
+
+// HeaderConfig validates the image header and returns its MIME type plus
+// pixel dimensions for supported raster formats (PNG, JPEG, GIF, WebP).
+func HeaderConfig(b []byte) (string, int, int, error) {
 	kind := ""
 	switch {
 	case bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")):
@@ -33,30 +40,30 @@ func Header(b []byte) (string, error) {
 	case len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP":
 		w, h, err := webpSize(b)
 		if err != nil {
-			return "", err
+			return "", 0, 0, err
 		}
-		return "image/webp", Pixels(w, h)
+		return "image/webp", w, h, Pixels(w, h)
 	}
 	if kind != "" {
 		c, _, err := image.DecodeConfig(bytes.NewReader(b))
 		if err != nil {
-			return "", bad(415, "图片头损坏或超过 1 MiB")
+			return "", 0, 0, bad(415, "图片头损坏或超过 1 MiB")
 		}
-		return kind, Pixels(c.Width, c.Height)
+		return kind, c.Width, c.Height, Pixels(c.Width, c.Height)
 	}
 	// XML is detected from its actual root, never the file extension.
 	d := xml.NewDecoder(bytes.NewReader(b))
 	for {
 		t, err := d.Token()
 		if err != nil {
-			return "", nil
+			return "", 0, 0, nil
 		}
 		// Directives are rejected by ValidateSVG after we know this is SVG.
 		if s, ok := t.(xml.StartElement); ok {
 			if s.Name.Local == "svg" && (s.Name.Space == "" || s.Name.Space == "http://www.w3.org/2000/svg") {
-				return "image/svg+xml", svgDimensions(s.Attr)
+				return "image/svg+xml", 0, 0, svgDimensions(s.Attr)
 			}
-			return "", nil
+			return "", 0, 0, nil
 		}
 	}
 }

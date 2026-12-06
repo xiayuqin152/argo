@@ -22,6 +22,27 @@ type ChatFileReference struct {
 
 var chatMarkdownLink = regexp.MustCompile(`\[(?:\\.|[^\]\\])*\]\([ \t]*`)
 
+// ChatFileReferences returns explicit local file references found in text
+// using the same parser as bounded chat pages.
+func ChatFileReferences(text string) []ChatFileReference {
+	return chatFileReferences(text, false)
+}
+
+// AllChatFileReferencePaths returns every unique explicit local file reference
+// path in text without the bounded display cap, for single-record verification.
+func AllChatFileReferencePaths(text string) []string {
+	var paths []string
+	seen := map[string]bool{}
+	walkChatFileReferences(text, false, func(value string, _ [2]int) bool {
+		if !seen[value] {
+			seen[value] = true
+			paths = append(paths, value)
+		}
+		return true
+	})
+	return paths
+}
+
 func chatFileReferences(text string, cut bool) []ChatFileReference {
 	return chatFileReferencesChecked(text, cut, nil)
 }

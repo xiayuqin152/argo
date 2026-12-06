@@ -107,6 +107,12 @@ func NewScope(w workspace.Workspace, t *ptyd.Info, recent func(path string) (boo
 	return scope, nil
 }
 
+// RespondError writes an artifact error with its HTTP status code
+// (400, 403, 404, 413, 415, or 500) and X-Content-Type-Options: nosniff.
+func RespondError(w http.ResponseWriter, err error) {
+	respondError(w, err)
+}
+
 func respondError(w http.ResponseWriter, err error) {
 	status := 500
 	var fe *fileError

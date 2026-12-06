@@ -11,6 +11,7 @@ import * as receipts from '../../js/agent-chat-model.js';
 import * as ime from '../../js/ime.js';
 import * as tools from '../../js/agent-chat-tools-model.js';
 import * as quotes from '../../js/agent-chat-quote.js';
+import * as railModel from '../../js/agentrail-model.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
 import { parseMarkdown } from '../../js/markdown-model.js';
 import { chatSourceFile } from '../../js/chat-source-links-model.js';
@@ -72,7 +73,7 @@ function fixture(t) {
     },
     async agentApprovals() { return { items: [] }; },
   };
-  const context = vm.createContext({ ...dom, ...delivery, ...receipts, ...ime, ...tools, ...quotes, ChatWindow, parseMarkdown, chatSourceFile, messageQuote, MAX_CODE_CONTEXTS,
+  const context = vm.createContext({ ...dom, ...delivery, ...receipts, ...ime, ...tools, ...quotes, ...railModel, ChatWindow, parseMarkdown, chatSourceFile, messageQuote, MAX_CODE_CONTEXTS,
     console, AbortController, TextEncoder, URL, IntersectionObserver: Observer, ResizeObserver: Observer,
     activeHostID: () => 'host', visiblePane: () => true, apiFor: () => api, approvalSnapshotVersion: () => 0,
     app: { wsId: 'workspace', agents: { bound: () => new Map() } }, isMac: false, asset: value => value,
@@ -85,6 +86,7 @@ function fixture(t) {
   context.renderMarkdown = (...args) => { counts.markdown++; return markdown(...args); };
   vm.runInContext(unmodule(read('agent-chat-tools.js')), context);
   vm.runInContext(unmodule(read('agent-chat-navigation.js')), context);
+  vm.runInContext(unmodule(read('agent-chat-rail.js')), context);
   vm.runInContext(`${unmodule(chatSource)}\nglobalThis.Chat = AgentChat;`, context);
   const pane = { hostID: 'host', ws: 'workspace', id: 'pane', key: 'terminal:pane', ctx: 'root:/fixture', info: { unmanaged: { engine: 'claude' } },
     el: context.h('section'), head: context.h('header', context.h('div.acts')), host: context.h('div'), markSeen() {}, flushOutbox() {}, refit() {}, focus() {} };
@@ -189,13 +191,13 @@ for (const change of ['session', 'source']) test(`${change} replacement rebuilds
 test('view toggles and empty polls keep Markdown nodes, subscriptions and timers bounded; dispose removes global listeners', async t => {
   const f = fixture(t); f.setPage(rows(300)); await f.chat.load('latest');
   const before = f.messages(), subscriptions = () => [...f.bus.m.values()].reduce((n, set) => n + set.size, 0);
-  assert.equal(subscriptions(), 3);
+  assert.equal(subscriptions(), 4);
   f.resetCounts();
   for (let i = 0; i < 12; i++) {
     f.chat.setActive(false); assert.equal(f.timers.size, 0);
     f.chat.setActive(true); await f.chat.poll();
     for (let turn = 0; turn < 8; turn++) await Promise.resolve();
-    assert.equal(subscriptions(), 3); assert.ok(f.timers.size <= 1);
+    assert.equal(subscriptions(), 4); assert.ok(f.timers.size <= 1);
   }
   t.diagnostic(JSON.stringify({ viewToggles: 12, ...f.counts, subscriptions: subscriptions(), timers: f.timers.size }));
   assert.equal(f.counts.markdown, 0); assert.deepEqual(f.messages(), before);

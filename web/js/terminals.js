@@ -927,10 +927,11 @@ class TerminalPane {
     this.fontMeasurementPending = false;
     this.geometry = null;
     if (!lazy) this.makeTerm();
-    // Managed Agent panes get the conversation rail; plain shells never do.
-    // The rail owns its own listeners and unsubscribes when the pane is not
-    // on screen (IntersectionObserver + visibilitychange).
-    this.rail = this.agent ? new AgentRail(this) : null;
+    // Managed and recognised unmanaged Agent panes get the conversation rail;
+    // plain shells never do. The rail owns its own listeners and unsubscribes
+    // when the pane is not on screen (IntersectionObserver + visibilitychange).
+    this.rail = null;
+    this.syncRail();
     // v1.43: a pane in an Argo worktree shows its initialisation state in the
     // existing banner. Polling stops when the pane is gone or setup ends.
     this.setupText = '';
@@ -1632,6 +1633,7 @@ class TerminalPane {
           this.info.alive = false;
           this.info.unmanagedExited = this.info.unmanaged || this.info.unmanagedExited;
           this.info.unmanaged = undefined;
+          this.syncRail?.();
           this.linkInfo = {};
           this.refreshLinkNotice();
           this.showBanner('终端已不存在', true);
@@ -1821,8 +1823,30 @@ class TerminalPane {
   attention() { return this.agent && this.info.alive ? attention(this.card()) : -1; }
   // FT66-01: what this pane's keyboard reaches when it is another machine.
   remote() { return !this.agent && this.info.alive ? remoteMark(this.info.remote) : null; }
-  unread() { return this.agent ? isUnread(this.card()) : !!this.cmdNews || this.info.unmanaged?.unread === true; }
+  unread() {
+    if (this.agent) {
+      const c = this.card();
+      return isUnread(c) || (!!c && c.unread === true && c.state !== 'working');
+    }
+    return !!this.cmdNews || this.info.unmanaged?.unread === true;
+  }
   markSeen() { if (this.unread()) markSeen(this); }
+  syncRail() {
+    const engine = this.info.unmanaged?.engine;
+    const eligible = !this.released && (!!this.agent || (!this.exited && this.info.alive !== false && (engine === 'claude' || engine === 'codex')));
+    if (!eligible) {
+      if (this.rail) {
+        this.rail.dispose();
+        this.rail = null;
+      }
+      return;
+    }
+    if (!this.rail) {
+      if (typeof AgentRail === 'function') this.rail = new AgentRail(this);
+    } else {
+      this.rail.syncSource?.();
+    }
+  }
   label() {
     const a = this.agent && this.card();
     // A managed Agent is named by the Agent (rename goes to /api/agents), so
@@ -1838,6 +1862,7 @@ class TerminalPane {
   }
   update() {
     const dedupe = arguments[0]?.dedupe !== false;
+    this.syncRail?.();
     const chatEngine = this.agent?.engine || this.info?.unmanaged?.engine;
     if (!this.chat && typeof AgentChat === 'function' && (chatEngine === 'claude' || chatEngine === 'codex')) {
       this.chat = new AgentChat(this);
@@ -1984,8 +2009,7 @@ class TerminalPane {
     if (typeof m?.title === 'string') this.info.title = m.title;
     if (Array.isArray(m?.command) && m.command.length) this.info.command = m.command;
     this.inputHold.drop();
-    this.rail?.dispose();
-    this.rail = null;
+    this.syncRail?.();
     const current = hostFocused(this.hostID) && app.wsId === this.info.ws && panes.get(this.key) === this;
     if (current) app.terms.set(this.id, this.info);
     if (this.info.alive !== false && typeof AgentChat === 'function') AgentChat.clearStoredPreference?.(this);
@@ -2202,9 +2226,8 @@ class TerminalPane {
     const observed = () => {
       if (wasAgent && !this.info.agent) {
         this.inputHold.drop();
-        this.rail?.dispose();
-        this.rail = null;
       }
+      this.syncRail?.();
       this.applySetupSummary({ update: false });
       const isVisible = typeof visiblePane !== 'function'
         || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key))
@@ -3632,7 +3655,10 @@ export function shortPath(p) {
 function markSeen(p) {
   if (!p.agent) {
     p.cmdNews = null;
-    if (p.info.unmanaged?.unread) markTerminalSeen(p.info, p.hostID);
+    if (p.info.unmanaged?.unread) {
+      if (p.info.unmanaged.state === 'done') p.rail?.armHint();
+      markTerminalSeen(p.info, p.hostID);
+    }
     renderTabs(); return;
   }
   const c = p.card();
@@ -4416,12 +4442,14 @@ export function initTerminals(area) {
   register('focusAgentRail', {
     title: '聚焦 Agent 终端滚动定位', icon: 'agents', category: 'Agent',
     enabled: () => {
-      const rail = focusedPane()?.rail;
-      return !!rail && rail.el.dataset.state === 'available' && rail.shown.length > 0;
+      const p = focusedPane();
+      const rail = p?.chat?.active ? p.chat.rail : p?.rail;
+      return !!rail && rail.el?.dataset?.state === 'available' && (rail.shown?.length || 0) > 0;
     },
     run: () => {
-      const rail = focusedPane()?.rail;
-      if (!rail || rail.el.dataset.state !== 'available' || !rail.shown.length) return false;
+      const p = focusedPane();
+      const rail = p?.chat?.active ? p.chat.rail : p?.rail;
+      if (!rail || rail.el?.dataset?.state !== 'available' || !(rail.shown?.length > 0)) return false;
       rail.el.focus();
       return true;
     },
@@ -5293,6 +5321,10 @@ function activate(tabId) {
   (typeof saveUi === 'function' ? saveUi : saveUiNow)();
   renderTabs();
   if (tab) {
+    if (!document.hidden && document.hasFocus?.() && typeof panes !== 'undefined') {
+      const fp = panes.get(tab.focus || leafKeys(tab.tree)[0]);
+      if (fp?.unread?.()) markSeen(fp);
+    }
     bgPump(); // a hidden tab the queue has not reached connects first
     const c = cur();
     if (tab._revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tab._revealRaf);
@@ -6192,7 +6224,12 @@ export function refreshAgentState() {
   // the focused agent terminal is being looked at: its new output is seen
   const a = document.activeElement?.closest?.('.pane')?.dataset.pane;
   const fp = a && panes.get(a);
-  if (fp?.unread?.() && document.hasFocus()) markSeen(fp);
+  if (fp?.unread?.() && document.hasFocus?.()) markSeen(fp);
+  if (document.hasFocus?.() && !document.hidden) {
+    const tab = typeof activeTab === 'function' ? activeTab() : null;
+    const ap = tab && panes.get(tab.focus || leafKeys(tab.tree)[0]);
+    if (ap && ap !== fp && ap.chat?.active && (!hasVis || visiblePane(ap.key)) && ap.unread?.()) markSeen(ap);
+  }
 }
 export function visiblePane(key) {
   if (document.hidden) return false;

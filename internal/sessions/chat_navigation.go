@@ -3,17 +3,418 @@ package sessions
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 )
+
+const (
+	maxChatUserTurns     = 200
+	maxChatUserTurnRunes = 12000 // matches model.maxEntryText
+	userTurnsScanBudget  = 256 << 20
+)
+
+// ChatUserTurn is one deduplicated real user prompt from a native transcript,
+// in chronological (oldest-first) order, merging multi-block user records into
+// a single turn entry whose ID matches ChatWindow/projectChat.
+type ChatUserTurn struct {
+	ID       string `json:"id"`
+	NativeID string `json:"nativeId"`
+	Offset   int64  `json:"offset"`
+	Text     string `json:"text"`
+	At       string `json:"at,omitempty"`
+	By       string `json:"by,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// ReadChatUserTurns returns up to the latest 200 deduplicated real user turns
+// from path (oldest first), along with the complete-record transcript size.
+// Multi-block user records at the same offset are merged into one turn entry,
+// text is clipped at 12000 runes (never 160-rune navigation truncation), and
+// image-only user records are retained with a placeholder label.
+func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	f, size, err := openTranscript(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	if size == 0 {
+		return []ChatUserTurn{}, 0, nil
+	}
+
+	var rev []ChatUserTurn
+	seenIdx := map[string]int{}
+	end := size
+	pos := size
+	stopped := false
+
+	buf := make([]byte, min(pos, pageChunk))
+	var chunkLo int64
+	var fullChunk []byte
+
+	processRecord := func(start int64) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := end - start
+		if n <= 0 {
+			end = start
+			return nil
+		}
+		var line []byte
+		if start >= chunkLo && end <= chunkLo+int64(len(fullChunk)) {
+			slice := fullChunk[start-chunkLo : end-chunkLo]
+			if slice[len(slice)-1] != '\n' {
+				return io.ErrUnexpectedEOF
+			}
+			head := slice[:min(len(slice), pageHead)]
+			if !navRecordWanted(engine, "user", head) {
+				end = start
+				return nil
+			}
+			if n > maxRecord {
+				if n > maxChatImageRecord || !hasEmbeddedImageMarker(slice) {
+					end = start
+					return nil
+				}
+			}
+			line = slice
+		} else {
+			var headBuf [pageHead]byte
+			head := headBuf[:min(n, pageHead)]
+			read, err := f.ReadAt(head, start)
+			if err != nil {
+				return err
+			}
+			head = head[:read]
+			if !navRecordWanted(engine, "user", head) {
+				end = start
+				return nil
+			}
+			if n > maxRecord {
+				if n > maxChatImageRecord {
+					end = start
+					return nil
+				}
+				hasImg, err := fileHasEmbeddedImageMarker(f, start, end, head)
+				if err != nil {
+					return err
+				}
+				if !hasImg {
+					end = start
+					return nil
+				}
+			}
+			line = make([]byte, n)
+			copy(line, head)
+			if int64(len(head)) < n {
+				if _, err := f.ReadAt(line[len(head):], start+int64(len(head))); err != nil {
+					return err
+				}
+			}
+			if line[len(line)-1] != '\n' {
+				return io.ErrUnexpectedEOF
+			}
+		}
+
+		turn, ok := decodeUserTurnRecord(engine, start, line)
+		end = start
+		if !ok {
+			return nil
+		}
+		base := ""
+		if !strings.HasPrefix(turn.ID, "record:") {
+			base = turn.NativeID
+		}
+		if base != "" {
+			if idx, dup := seenIdx[base]; dup {
+				// Earlier record wins on duplicate native ID (matches Page.dedupChatUserPrompts).
+				rev[idx] = turn
+				return nil
+			}
+		}
+		if len(rev) >= maxChatUserTurns {
+			stopped = true
+			return nil
+		}
+		if base != "" {
+			seenIdx[base] = len(rev)
+		}
+		rev = append(rev, turn)
+		return nil
+	}
+
+	for end > 0 && !stopped && size-end < userTurnsScanBudget {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		n := int64(len(buf))
+		if remaining := userTurnsScanBudget - (size - pos) + 1; remaining > 0 {
+			if pos == size {
+				remaining++
+			}
+			n = min(n, remaining)
+		}
+		lo := max(pos-n, 0)
+		fullChunk = buf[:pos-lo]
+		read, err := f.ReadAt(fullChunk, lo)
+		if err != nil {
+			return nil, 0, err
+		}
+		fullChunk = fullChunk[:read]
+		chunkLo = lo
+		search := fullChunk
+		if pos == size && len(search) > 0 {
+			search = search[:len(search)-1]
+		}
+		pos = lo
+		for !stopped && size-end < userTurnsScanBudget {
+			i := bytes.LastIndexByte(search, '\n')
+			if i < 0 {
+				break
+			}
+			if err := processRecord(lo + int64(i) + 1); err != nil {
+				return nil, 0, err
+			}
+			search = search[:i]
+		}
+		if lo == 0 && !stopped && size-end < userTurnsScanBudget {
+			if err := processRecord(0); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+
+	if len(rev) == 0 {
+		return []ChatUserTurn{}, size, nil
+	}
+	slices.SortFunc(rev, func(a, b ChatUserTurn) int {
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+	return rev, size, nil
+}
+
+type navClaudeUserBlock struct {
+	Type   string          `json:"type"`
+	Text   string          `json:"text"`
+	Source json.RawMessage `json:"source"`
+}
+
+type navCodexUserLine struct {
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	Payload   struct {
+		Type    string            `json:"type"`
+		ID      string            `json:"id"`
+		Role    string            `json:"role"`
+		CWD     string            `json:"cwd"`
+		Content []json.RawMessage `json:"content"`
+	} `json:"payload"`
+}
+
+func decodeUserTurnRecord(engine string, start int64, line []byte) (ChatUserTurn, bool) {
+	var rawItems []providers.ChatItem
+	switch engine {
+	case "claude":
+		rawItems = decodeUserTurnClaude(line)
+	case "codex":
+		rawItems = decodeUserTurnCodex(line)
+	default:
+		return ChatUserTurn{}, false
+	}
+	if len(rawItems) == 0 {
+		return ChatUserTurn{}, false
+	}
+	var items []providers.ChatItem
+	for _, it := range rawItems {
+		if it.Type != "message" || it.Role != "user" {
+			continue
+		}
+		if it.ID == "" || strings.HasPrefix(it.ID, ":") {
+			it.ID = fmt.Sprintf("record:%d:%s", start, it.ID)
+		}
+		it.Offset = start
+		items = append(items, it)
+	}
+	if len(items) == 0 {
+		return ChatUserTurn{}, false
+	}
+	if int64(len(line)) > maxRecord && !chatRecordHasImage(items) {
+		return ChatUserTurn{}, false
+	}
+
+	var (
+		primary     providers.ChatItem
+		hasTextID   bool
+		hasImageID  bool
+		texts       []string
+		imageCount  int
+		at          string
+	)
+	for _, it := range items {
+		if at == "" && it.At != "" {
+			at = it.At
+		}
+		if it.Text != "" {
+			texts = append(texts, it.Text)
+			if !hasTextID {
+				primary = it
+				hasTextID = true
+			}
+		}
+		if len(it.Images) > 0 {
+			imageCount += len(it.Images)
+			if !hasTextID && !hasImageID {
+				primary = it
+				hasImageID = true
+			}
+		}
+	}
+	var text string
+	switch {
+	case len(texts) > 0:
+		text = model.ClipMasked(strings.Join(texts, "\n"), maxChatUserTurnRunes)
+	case imageCount == 1:
+		text = "[图片]"
+	case imageCount > 1:
+		text = fmt.Sprintf("[%d 张图片]", imageCount)
+	default:
+		return ChatUserTurn{}, false
+	}
+	nativeID := chatUserPromptBaseID(primary)
+	if nativeID == "" {
+		nativeID = primary.ID
+	}
+	return ChatUserTurn{
+		ID:       primary.ID,
+		NativeID: nativeID,
+		Offset:   start,
+		Text:     text,
+		At:       at,
+	}, true
+}
+
+func decodeUserTurnClaude(line []byte) []providers.ChatItem {
+	var r navClaudeLine
+	if json.Unmarshal(line, &r) != nil {
+		return nil
+	}
+	if r.IsSidechain || r.IsCompactSummary {
+		return nil
+	}
+	if r.Type == "attachment" {
+		return navMessageItems("claude", line)
+	}
+	if r.Type != "user" {
+		return nil
+	}
+	if r.Origin.Kind == "task-notification" && r.PromptSource == "system" && r.TurnOrigin == "task_notification" {
+		return nil
+	}
+	if r.Origin.Kind == "peer" {
+		return navMessageItems("claude", line)
+	}
+	if r.IsMeta {
+		return nil
+	}
+	raw := bytes.TrimSpace(r.Message.Content)
+	if len(raw) == 0 {
+		return nil
+	}
+	switch raw[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) != nil || s == "" {
+			return nil
+		}
+		return navClaudeUserItems(&r, s)
+	case '[':
+		if !bytes.Contains(raw, navTextNeedle) && !bytes.Contains(raw, navUnicodeTextNeedle) &&
+			!bytes.Contains(raw, navImageNeedle) && !bytes.Contains(raw, navUnicodeImageNeedle) {
+			return nil
+		}
+		var blocks []navClaudeUserBlock
+		if json.Unmarshal(raw, &blocks) != nil || len(blocks) == 0 {
+			return nil
+		}
+		hasCandidate := false
+		contentSlice := make([]any, len(blocks))
+		for i, b := range blocks {
+			switch b.Type {
+			case "text":
+				if b.Text != "" {
+					contentSlice[i] = map[string]any{"type": "text", "text": b.Text}
+					hasCandidate = true
+				}
+			case "image":
+				if len(b.Source) > 0 {
+					var src map[string]any
+					if json.Unmarshal(b.Source, &src) == nil {
+						contentSlice[i] = map[string]any{"type": "image", "source": src}
+						hasCandidate = true
+					}
+				}
+			}
+		}
+		if !hasCandidate {
+			return nil
+		}
+		return navClaudeUserItems(&r, contentSlice)
+	}
+	return nil
+}
+
+func decodeUserTurnCodex(line []byte) []providers.ChatItem {
+	var r navCodexUserLine
+	if json.Unmarshal(line, &r) != nil {
+		return nil
+	}
+	if r.Type != "response_item" || r.Payload.Type != "message" || r.Payload.Role != "user" {
+		return nil
+	}
+	if len(r.Payload.Content) == 0 {
+		return nil
+	}
+	content := make([]any, 0, len(r.Payload.Content))
+	for _, raw := range r.Payload.Content {
+		var blk map[string]any
+		if json.Unmarshal(raw, &blk) != nil {
+			continue
+		}
+		switch t, _ := blk["type"].(string); t {
+		case "input_text", "output_text", "input_image", "local_image":
+			content = append(content, blk)
+		}
+	}
+	if len(content) == 0 {
+		return nil
+	}
+	tiny := map[string]any{
+		"type":      "response_item",
+		"timestamp": r.Timestamp,
+		"payload": map[string]any{
+			"type":    "message",
+			"id":      r.Payload.ID,
+			"role":    "user",
+			"cwd":     r.Payload.CWD,
+			"content": content,
+		},
+	}
+	return filterNavMessages(providers.ChatRecord("codex", tiny))
+}
 
 // ReadChatNavigation scans through ordinary chat pages until it finds messages
 // or exhausts the same byte budget. It retains only the matching page's items.
@@ -138,8 +539,10 @@ func (p Page) chatNavigationLower(query, role string) []providers.ChatItem {
 }
 
 var (
-	navTextNeedle        = []byte(`"text"`)
-	navUnicodeTextNeedle = []byte("\\u0074")
+	navTextNeedle         = []byte(`"text"`)
+	navUnicodeTextNeedle  = []byte("\\u0074")
+	navImageNeedle        = []byte(`"image"`)
+	navUnicodeImageNeedle = []byte("\\u0069")
 )
 
 func navRecordWanted(engine, role string, head []byte) bool {

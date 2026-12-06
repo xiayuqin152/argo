@@ -1356,7 +1356,8 @@ async function api(req, res, url) {
   if (await misc.api(req, res, url)) return;
   const q = (k) => url.searchParams.get(k);
   let mm;
-  if (p === '/api/health' && m === 'GET') return sendJSON(res, 200, { version: 'mock-1.5', uptime: Math.round((Date.now() - STARTED) / 1000), rg: true, user: os.userInfo().username, host: 'mock-devbox', home: HOME, vscode: !NO_EDITOR, capabilities: [...(NO_EDITOR ? [] : ['editor']), ...ext.capabilities()] });
+  if (p === '/api/health' && m === 'GET') return sendJSON(res, 200, { version: 'mock-1.5', uptime: Math.round((Date.now() - STARTED) / 1000), rg: true, user: os.userInfo().username, host: 'mock-devbox', home: HOME, vscode: !NO_EDITOR, capabilities: [...(NO_EDITOR ? [] : ['editor']), 'agents.await-viewer', ...ext.capabilities()] });
+  if (p === '/api/agent-approvals' && m === 'GET') return sendJSON(res, 200, { items: [] });
   // 设置 › Agent 的 CLI 环境变量体检（cmd/loomd/doctor_cli_env.go）：mock 主机的设置文件没有问题。
   if (p === '/api/doctor/cli-env' && m === 'GET') return sendJSON(res, 200, { files: [], checked: 0 });
   if (p === '/api/project-layout' && m === 'GET') return sendJSON(res, 200, currentProjectLayout());
@@ -2158,7 +2159,7 @@ const eventFeeds = {
   ui: (conn, params) => misc.uiFeed(conn, params),
 };
 
-const misc = installMisc({ extraCapabilities: () => [...(NO_EDITOR ? [] : ['editor']), ...ext.capabilities()], terminals, agents, getWs, fail, sendJSON, readBody, viewTerminal, agentSummary, agentView, viewWorkspace, workspaces: () => workspaces, saveWorkspaces, projectOf, storedRoot, projects: () => projects,
+const misc = installMisc({ extraCapabilities: () => [...(NO_EDITOR ? [] : ['editor']), 'agents.await-viewer', ...ext.capabilities()], terminals, agents, getWs, fail, sendJSON, readBody, viewTerminal, agentSummary, agentView, viewWorkspace, workspaces: () => workspaces, saveWorkspaces, projectOf, storedRoot, projects: () => projects,
   createWorktrees, git, gitStatus, termInput, termOut, bumpAgent, pumpQueue, harnessInjected, HOME, CONFIG, PROFILES });
 // v1.22 「续跑」 (internal/server/agent_resume.go claimResume): one write per
 // error identity, the card's resume sentence through the paste path.

@@ -133,6 +133,8 @@ type terminalUnmanaged struct {
 	ownerStart     string
 	waitingCurrent []string
 	waitingAsks    []askView
+	userTurns      int
+	lastUserTurnID string
 	Engine         string `json:"engine"`
 	// Name is the public display name of the recognised CLI (OpenCode,
 	// Gemini CLI, …); empty for a custom wrapper.
@@ -403,6 +405,13 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 			settled := s.settleManualWorkflows(snap, ms, info, seen, now)
 			native = &settled
 			proven.Snap = native
+			if len(native.Agents) > 0 {
+				turns := native.Agents[0].UserTurns
+				u.userTurns = len(turns)
+				if n := len(turns); n > 0 {
+					u.lastUserTurnID = turns[n-1].NativeID
+				}
+			}
 		}
 		if pollOnly {
 			// pollOnly must never read ms.Title (which alternates between

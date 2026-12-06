@@ -332,6 +332,7 @@ async function maybeAutoHint() {
   const a = run && agents.find((x) => x.run === run);
   const pane = a && paneOf(a.terminal);
   if (!pane?.head || hostID !== activeHostID() || host.readVersion !== version || ws !== app.wsId || document.querySelector('.pane-ck-hint')) return;
+  ensureStylesheet('checkpoints', asset('/css/checkpoints.css'));
   const yes = h('button.pane-link', { type: 'button', onclick: async () => {
     yes.disabled = true;
     try { await enableAutoCheckpoints(hostID); toast('已开启自动检查点（对所有工作区生效）'); }

@@ -1,14 +1,30 @@
 package server
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/apierr"
+	"loom/internal/artifact"
+	"loom/internal/imageinfo"
+	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/sessions"
 	"loom/internal/usagestats"
@@ -31,7 +47,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			fail(w, invalid("仅聊天接口支持 identity=1"))
 			return
 		}
-		origin, err := s.chatOrigin(r.PathValue("id"))
+		origin, path, err := s.chatOriginWithPath(r.PathValue("id"))
 		if err != nil {
 			fail(w, err)
 			return
@@ -44,7 +60,13 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			writeJSON(w, http.StatusOK, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"identity": origin})
+		resp := map[string]any{"identity": origin}
+		if path != "" {
+			if st, err := os.Stat(path); err == nil {
+				resp["end"] = st.Size()
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	if values, present := query["bounded"]; present {
@@ -201,19 +223,44 @@ var (
 )
 
 func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
+	origin, _, err := s.chatOriginWithPath(id)
+	return origin, err
+}
+
+func (s *Server) chatOriginWithPath(id string) (terminalAgentIdentity, string, error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
-		return terminalAgentIdentity{}, err
+		return terminalAgentIdentity{}, "", err
 	}
 	if a := agentOf(info); a != nil {
 		m, err := s.agents.manifest(a.Run)
 		if err != nil {
-			return terminalAgentIdentity{}, err
+			return terminalAgentIdentity{}, "", err
 		}
-		return managedOrigin(m), nil
+		origin := managedOrigin(m)
+		return origin, managedChatTranscriptPath(m, origin), nil
 	}
-	_, _, _, origin, _ := chatLiveUnmanagedIdentity(s, info)
-	return origin, nil
+	_, _, _, origin, path := chatLiveUnmanagedIdentity(s, info)
+	return origin, path, nil
+}
+
+func managedChatTranscriptPath(m model.Manifest, origin terminalAgentIdentity) string {
+	path := ""
+	b := providers.BindExplicit(m)
+	if b.SessionID == origin.Session {
+		if origin.Engine == "claude" {
+			path = providers.ClaudeRunTranscript(m)
+		} else {
+			path = b.Transcript
+		}
+	}
+	if path == "" {
+		files := usagestats.SessionTranscripts(origin.Engine, providers.NativeHome(m), m.CWD, origin.Session)
+		if len(files) > 0 {
+			path = files[0]
+		}
+	}
+	return path
 }
 
 func (s *Server) chatSource(id, expectedSession string) (terminalAgentIdentity, string, error) {
@@ -229,20 +276,7 @@ func (s *Server) chatSource(id, expectedSession string) (terminalAgentIdentity, 
 			return origin, "", err
 		}
 		origin = managedOrigin(m)
-		b := providers.BindExplicit(m)
-		if b.SessionID == origin.Session {
-			if origin.Engine == "claude" {
-				path = providers.ClaudeRunTranscript(m)
-			} else {
-				path = b.Transcript
-			}
-		}
-		if path == "" {
-			files := usagestats.SessionTranscripts(origin.Engine, providers.NativeHome(m), m.CWD, origin.Session)
-			if len(files) > 0 {
-				path = files[0]
-			}
-		}
+		path = managedChatTranscriptPath(m, origin)
 	} else {
 		origin, path = s.unmanagedChatSource(info, expectedSession)
 	}
@@ -402,4 +436,496 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "stopped": stopped})
+}
+
+const maxChatImageRecordBytes = 28 << 20
+
+// terminalUserTurns exposes up to the latest 200 deduplicated real user turns
+// for both managed and unmanaged Claude/Codex terminals, with strong ETag / 304
+// conditional caching and without leaking raw transcript paths.
+func (s *Server) terminalUserTurns(w http.ResponseWriter, r *http.Request) {
+	expected := r.URL.Query().Get("session")
+	id := r.PathValue("id")
+	origin, path, err := s.chatSource(id, expected)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if expected != "" && expected != origin.Session {
+		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
+		return
+	}
+	if !origin.Valid() || path == "" {
+		writeConditionalJSON(w, r, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录", "userTurns": []sessions.ChatUserTurn{}})
+		return
+	}
+	turns, size, err := sessions.ReadChatUserTurns(r.Context(), origin.Engine, path)
+	if errors.Is(err, os.ErrNotExist) {
+		writeConditionalJSON(w, r, map[string]any{"waiting": "正在等待 CLI 写入原生记录", "userTurns": []sessions.ChatUserTurn{}})
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if turns == nil {
+		turns = []sessions.ChatUserTurn{}
+	}
+	if origin.Run != "" && len(turns) > 0 {
+		if inputs, err := store.ReadAutoInputs(origin.Run); err == nil && len(inputs) > 0 {
+			entries := make([]model.Entry, len(turns))
+			for i, t := range turns {
+				entries[i] = model.Entry{NativeID: t.NativeID, Text: t.Text}
+				if t.At != "" {
+					if parsed, perr := time.Parse(time.RFC3339Nano, t.At); perr == nil {
+						entries[i].Time = parsed
+					}
+				}
+			}
+			marked := model.MarkAutoTurns(entries, inputs)
+			for i, e := range marked {
+				if e.Auto != nil {
+					turns[i].By = "argo"
+					turns[i].Reason = e.Auto.Reason
+					turns[i].Error = e.Auto.Error
+				}
+			}
+		}
+	}
+	source := sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: path})
+	writeConditionalJSON(w, r, map[string]any{
+		"identity":  origin,
+		"source":    source,
+		"size":      size,
+		"userTurns": turns,
+	})
+}
+
+// terminalChatImage serves either an embedded native base64 image block (Mode A:
+// offset + item + index) or a local image file genuinely referenced by that
+// exact transcript record (Mode B: offset + path).
+func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	expected := query.Get("session")
+	id := r.PathValue("id")
+	origin, transcriptPath, err := s.chatSource(id, expected)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if expected != "" && expected != origin.Session {
+		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
+		return
+	}
+	if !origin.Valid() || transcriptPath == "" {
+		writeError(w, http.StatusNotFound, errors.New("当前终端没有已绑定的原生会话记录"))
+		return
+	}
+	offsetStr := query.Get("offset")
+	if offsetStr == "" {
+		fail(w, invalid("缺少 offset 参数"))
+		return
+	}
+	offset, err := strconv.ParseInt(offsetStr, 10, 64)
+	if err != nil || offset < 0 {
+		fail(w, invalid("offset 必须是非负整数"))
+		return
+	}
+
+	pathParam := query.Get("path")
+	itemParam := query.Get("item")
+	indexParam := query.Get("index")
+	modeA := itemParam != "" || indexParam != ""
+	modeB := pathParam != ""
+	if modeA == modeB {
+		fail(w, invalid("必须提供 item+index 或 path 中的一种参数"))
+		return
+	}
+	var imgIndex int
+	if modeA {
+		if itemParam == "" || indexParam == "" {
+			fail(w, invalid("item 和 index 参数必须同时提供"))
+			return
+		}
+		imgIndex, err = strconv.Atoi(indexParam)
+		if err != nil || imgIndex < 0 {
+			fail(w, invalid("index 必须是非负整数"))
+			return
+		}
+	} else {
+		if !filepath.IsAbs(pathParam) || strings.ContainsRune(pathParam, 0) || !utf8.ValidString(pathParam) {
+			fail(w, invalid("path 必须是有效的绝对路径"))
+			return
+		}
+	}
+
+	if err := sessions.CheckCursor(transcriptPath, offset); err != nil {
+		if errors.Is(err, sessions.ErrBadCursor) {
+			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: err.Error(), Code: "bad_cursor"})
+			return
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		fail(w, err)
+		return
+	}
+	line, err := sessions.ReadRecordAt(r.Context(), transcriptPath, offset, maxChatImageRecordBytes)
+	if err != nil {
+		switch {
+		case errors.Is(err, sessions.ErrBadCursor):
+			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: err.Error(), Code: "bad_cursor"})
+		case errors.Is(err, sessions.ErrRecordTooLarge):
+			writeError(w, http.StatusRequestEntityTooLarge, err)
+		case errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, err)
+		default:
+			fail(w, err)
+		}
+		return
+	}
+	var record map[string]any
+	if json.Unmarshal(line, &record) != nil {
+		writeError(w, http.StatusNotFound, errors.New("会话记录不包含有效图片"))
+		return
+	}
+
+	if modeA {
+		mimeType, data, ok := providers.ExtractChatImage(origin.Engine, record, offset, itemParam, imgIndex)
+		if !ok || len(data) == 0 {
+			writeError(w, http.StatusNotFound, errors.New("未找到对应图片"))
+			return
+		}
+		head := data[:min(len(data), 1<<20)]
+		kind, herr := imageinfo.Header(head)
+		if herr != nil || kind == "" || kind == "image/svg+xml" || kind != mimeType {
+			writeError(w, http.StatusUnsupportedMediaType, errors.New("不是支持的栅格图片类型"))
+			return
+		}
+		w.Header().Set("Content-Type", kind)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Disposition", "inline")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		w.Header().Set("ETag", formatStrongETag(sha256.Sum256(data)))
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+		return
+	}
+
+	info, err := s.PTY.Get(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	var verifiedCand string
+	var aliasRoots []string
+	scope, err := s.artifactScope(info, func(real string) (bool, error) {
+		return sameNoSymlinkPath(verifiedCand, real, aliasRoots), nil
+	})
+	if err != nil {
+		artifact.RespondError(w, err)
+		return
+	}
+	aliasRoots = trustedAliasRoots(scope)
+	recordCwd := providers.ChatRecordCWD(origin.Engine, record)
+	var ok bool
+	verifiedCand, ok = verifyChatRecordImagePath(origin.Engine, record, recordCwd, pathParam, aliasRoots)
+	if !ok {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		apierr.Write(w, http.StatusForbidden, artifact.ErrForbidden)
+		return
+	}
+	f, err := artifact.Read(verifiedCand, scope, true)
+	if err != nil {
+		if !errors.Is(err, artifact.ErrForbidden) {
+			if real, rerr := filepath.EvalSymlinks(verifiedCand); rerr == nil && !sameNoSymlinkPath(verifiedCand, real, aliasRoots) {
+				artifact.RespondError(w, artifact.ErrForbidden)
+				return
+			}
+		}
+		artifact.RespondError(w, err)
+		return
+	}
+	if !sameNoSymlinkPath(verifiedCand, f.Path, aliasRoots) {
+		artifact.RespondError(w, artifact.ErrForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", f.Type)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": f.Name}))
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("ETag", f.ETag)
+	if f.Type == "image/svg+xml" || f.Type == "text/html; charset=utf-8" {
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	}
+	http.ServeContent(w, r, f.Name, time.Time{}, bytes.NewReader(f.Data))
+}
+
+func (s *Server) artifactScope(info ptyd.Info, recent func(string) (bool, error)) (artifact.Scope, error) {
+	if info.WS != "" && s.WS != nil {
+		ws, err := s.WS.Get(info.WS)
+		if err != nil {
+			return artifact.Scope{}, err
+		}
+		return artifact.NewScope(ws, &info, recent)
+	}
+	scope := artifact.Scope{Recent: recent}
+	if len(info.Agent) > 0 {
+		scope.CWD = info.CWD
+	}
+	return scope, nil
+}
+
+// trustedAliasRoots collects trusted root directories whose OS-level symlink
+// prefix (such as macOS /tmp -> /private/tmp or symlinked XDG_STATE_HOME/$HOME)
+// may alias a path without permitting any symlink component below the root.
+func trustedAliasRoots(scope artifact.Scope) []string {
+	var roots []string
+	seen := map[string]bool{}
+	add := func(r string) {
+		if r == "" || !filepath.IsAbs(r) {
+			return
+		}
+		clean := filepath.Clean(r)
+		if !seen[clean] {
+			seen[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	for _, r := range scope.Roots {
+		add(r)
+	}
+	add(scope.CWD)
+	add("/tmp")
+	add(os.Getenv("XDG_RUNTIME_DIR"))
+	if uploads, err := paths.UploadsDir(); err == nil {
+		add(uploads)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		add(home)
+	}
+	return roots
+}
+
+// rootCanonicalForms maps p under each trusted root to filepath.Join(EvalSymlinks(root), rel)
+// without resolving any symlink components below the root.
+func rootCanonicalForms(p string, trustedRoots []string) []string {
+	clean := filepath.Clean(p)
+	forms := []string{clean}
+	seen := map[string]bool{clean: true}
+	for _, rawRoot := range trustedRoots {
+		if rawRoot == "" || !filepath.IsAbs(rawRoot) {
+			continue
+		}
+		rel, err := filepath.Rel(rawRoot, clean)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		canonRoot, err := filepath.EvalSymlinks(rawRoot)
+		if err != nil {
+			continue
+		}
+		mapped := filepath.Join(canonRoot, rel)
+		if !seen[mapped] {
+			seen[mapped] = true
+			forms = append(forms, mapped)
+		}
+	}
+	return forms
+}
+
+// sameNoSymlinkPath reports whether rawPath resolves to canonical real with
+// zero symlink components below any trusted root (neither intermediate
+// directory symlinks nor leaf symlinks).
+func sameNoSymlinkPath(rawPath, real string, trustedRoots []string) bool {
+	if rawPath == "" || real == "" {
+		return false
+	}
+	return slices.Contains(rootCanonicalForms(rawPath, trustedRoots), filepath.Clean(real))
+}
+
+var (
+	chatAttachedImagesRe = regexp.MustCompile(`(?s)<attached_images>(.*?)</attached_images>`)
+	chatBlockedSchemeRe  = regexp.MustCompile(`(?i)\b[a-z][\w+.-]*://[^\s"'` + "`" + `]+|\b(?:data|javascript):[^\s"'` + "`" + `]+|//[^\s"'` + "`" + `]+`)
+	chatQuotedImageRe    = regexp.MustCompile(`(?i)["'` + "`" + `]([^"'` + "`" + `\r\n]+\.(?:png|jpe?g|gif|webp|svg))["'` + "`" + `]`)
+	chatPlainImageRe     = regexp.MustCompile(`(?i)([~/.\p{L}\p{N}_+@-]+\.(?:png|jpe?g|gif|webp|svg))(?::\d+(?::\d+)?)?`)
+	chatMarkdownDestRe   = regexp.MustCompile(`!?\[(?:\\.|[^\]\\])*\]\([ \t]*(?:<([^>\r\n]+)>|((?:[^\s()\r\n]|\([^\s()\r\n]*\))+))(?:[ \t]+"[^"\r\n]*")?[ \t]*\)`)
+	chatRemoteSchemeRe   = regexp.MustCompile(`(?i)^[a-z][\w+.-]*:`)
+)
+
+func isImagePathTool(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if i := strings.LastIndex(lower, "."); i >= 0 {
+		lower = lower[i+1:]
+	}
+	return lower == "read" || lower == "read_file" || lower == "readfile" ||
+		lower == "view_image" || lower == "imageview" ||
+		strings.HasSuffix(lower, "__view_image")
+}
+
+// verifyChatRecordImagePath reports whether requestedPath is genuinely
+// referenced by this exact transcript record (and returns the matched clean
+// candidate path from the record).
+func verifyChatRecordImagePath(engine string, record map[string]any, recordCwd, requestedPath string, trustedRoots []string) (string, bool) {
+	items := providers.ChatRecord(engine, record)
+	if len(items) == 0 {
+		return "", false
+	}
+	home, _ := os.UserHomeDir()
+	candidates := map[string]bool{}
+	var order []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.ContainsRune(raw, 0) || !utf8.ValidString(raw) {
+			return
+		}
+		raw = strings.TrimPrefix(raw, "@")
+		if strings.HasPrefix(raw, "//") {
+			return
+		}
+		if chatRemoteSchemeRe.MatchString(raw) {
+			u, err := url.Parse(raw)
+			if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Opaque != "" || u.User != nil ||
+				(u.Host != "" && !strings.EqualFold(u.Host, "localhost")) || strings.HasPrefix(u.Path, "//") ||
+				u.RawQuery != "" || u.Fragment != "" {
+				return
+			}
+			raw = u.Path
+		}
+		if strings.HasPrefix(raw, "~/") {
+			if home == "" {
+				return
+			}
+			raw = filepath.Join(home, raw[2:])
+		}
+		if !filepath.IsAbs(raw) {
+			if recordCwd == "" || !filepath.IsAbs(recordCwd) {
+				return
+			}
+			raw = filepath.Join(recordCwd, raw)
+		}
+		clean := filepath.Clean(raw)
+		if !filepath.IsAbs(clean) || len(clean) > 4096 || strings.ContainsRune(clean, utf8.RuneError) || strings.IndexFunc(clean, unicode.IsControl) >= 0 {
+			return
+		}
+		if !candidates[clean] {
+			candidates[clean] = true
+			order = append(order, clean)
+		}
+	}
+
+	scanText := func(text string) {
+		if text == "" {
+			return
+		}
+		for _, p := range sessions.AllChatFileReferencePaths(text) {
+			add(p)
+		}
+		for _, m := range chatAttachedImagesRe.FindAllStringSubmatch(text, -1) {
+			for line := range strings.Lines(m[1]) {
+				v := strings.TrimSpace(line)
+				if len(v) >= 5 && strings.EqualFold(v[:5], "path:") {
+					v = strings.TrimSpace(v[5:])
+				}
+				v = strings.TrimPrefix(v, "@")
+				if strings.HasPrefix(v, `"`) && strings.HasSuffix(v, `"`) && len(v) >= 2 {
+					var decoded string
+					if json.Unmarshal([]byte(v), &decoded) == nil {
+						v = decoded
+					}
+				} else if strings.HasPrefix(v, `'`) && strings.HasSuffix(v, `'`) && len(v) >= 2 {
+					v = v[1 : len(v)-1]
+				}
+				add(v)
+			}
+		}
+		for _, m := range chatMarkdownDestRe.FindAllStringSubmatch(text, -1) {
+			dest := m[1]
+			if dest == "" {
+				dest = m[2]
+			}
+			if dest == "" || strings.ContainsAny(dest, "?#") || strings.HasPrefix(dest, "//") {
+				continue
+			}
+			if !chatRemoteSchemeRe.MatchString(dest) {
+				if unescaped, err := url.PathUnescape(dest); err == nil {
+					dest = unescaped
+				}
+			}
+			add(dest)
+		}
+		blocked := chatBlockedSchemeRe.FindAllStringIndex(text, -1)
+		overlaps := func(start, end int) bool {
+			for _, b := range blocked {
+				if start < b[1] && end > b[0] {
+					return true
+				}
+			}
+			return false
+		}
+		for _, loc := range chatQuotedImageRe.FindAllStringSubmatchIndex(text, -1) {
+			if !overlaps(loc[2], loc[3]) {
+				add(text[loc[2]:loc[3]])
+			}
+		}
+		for _, loc := range chatPlainImageRe.FindAllStringSubmatchIndex(text, -1) {
+			if overlaps(loc[0], loc[1]) {
+				continue
+			}
+			if loc[1] < len(text) {
+				r, _ := utf8.DecodeRuneInString(text[loc[1]:])
+				if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '.' {
+					continue
+				}
+			}
+			add(text[loc[2]:loc[3]])
+		}
+	}
+
+	for _, it := range items {
+		for _, img := range it.Images {
+			if img.Path != "" {
+				add(img.Path)
+			}
+		}
+		if it.Type == "tool" && isImagePathTool(it.Name) {
+			var input map[string]any
+			if json.Unmarshal([]byte(it.Text), &input) == nil {
+				for _, key := range []string{"file_path", "path", "image_path", "file"} {
+					if v, ok := input[key].(string); ok {
+						add(v)
+					}
+				}
+				if list, ok := input["paths"].([]any); ok {
+					for _, elem := range list {
+						if v, ok := elem.(string); ok {
+							add(v)
+						}
+					}
+				}
+			}
+		}
+		scanText(it.Text)
+		if it.Output != "" {
+			scanText(it.Output)
+		}
+	}
+
+	reqClean := filepath.Clean(requestedPath)
+	if candidates[reqClean] {
+		return reqClean, true
+	}
+	// Handle OS-level trusted root symlinks (e.g. macOS /tmp -> /private/tmp,
+	// symlinked XDG_STATE_HOME, or symlinked $HOME) without resolving any
+	// symlink components below those trusted roots.
+	reqForms := rootCanonicalForms(reqClean, trustedRoots)
+	for _, cand := range order {
+		for _, cf := range rootCanonicalForms(cand, trustedRoots) {
+			if slices.Contains(reqForms, cf) {
+				return cand, true
+			}
+		}
+	}
+	return "", false
 }

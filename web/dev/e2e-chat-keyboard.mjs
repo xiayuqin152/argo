@@ -49,7 +49,7 @@ function setupFixture(AgentChat, app, loadDrafts, setDraft) {
     replyAgent: (id, body) => { calls.push(body); return new Promise((resolve, reject) => { pendingReply = { resolve: () => resolve({ status: 'sent', id: body.questionID }), reject: () => reject(Error('private fixture write failed')) }; }); },
     interruptAgent: () => new Promise((resolve, reject) => { pendingStop = { resolve: () => resolve({ sent: true, stopped: true }), reject: () => reject(Error('private fixture interrupt failed')) }; }),
   };
-  chat.approvalItems = new Map(); chat.schedulePoll = () => {};
+  chat.approvalItems = new Map(); chat.schedulePoll = () => {}; chat.canRender = () => chat.canPoll();
   window.fixture = {
     chat, calls, seen: () => seen,
     ask(id) { card = { run, state: 'waiting', unread: true, waitingIDs: [id], ask: { questionID: id, kind: 'question', text: 'Private free answer?', options: ['Continue', 'Pause'] } }; app.agents.set(run, card); chat.answeredQuestion = null; chat.renderQuestion(); },
@@ -80,7 +80,7 @@ const server = http.createServer((req, res) => {
   if (pathname.startsWith('/api/')) { res.writeHead(501, { 'Content-Type': 'application/json' }); res.end('{"error":"fixture API not configured"}'); return; }
   const file = path.resolve(web, '.' + pathname);
   if (!file.startsWith(web + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); res.end(); return; }
-  const type = { '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' }[path.extname(file)] || 'application/octet-stream';
+  const type = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' }[path.extname(file)] || 'application/octet-stream';
   res.writeHead(200, { 'Content-Type': type }); res.end(overrides.get(pathname) || fs.readFileSync(file));
 });
 server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
@@ -219,7 +219,7 @@ try {
     assert.equal(await otherText.inputValue(), 'editing while latest is pending continued');
     assert.equal(await input.inputValue(), 'new native draft');
     await other.focus();
-    for (let i = 0; i < 3; i++) await page.keyboard.press('Shift+Tab');
+    for (let i = 0; i < 4; i++) await page.keyboard.press('Shift+Tab');
     assert.equal(await input.evaluate(el => document.activeElement === el), true);
     await page.waitForFunction(() => fixture.chat.draftCaret === null);
     assert.deepEqual(await input.evaluate(el => [el.selectionStart, el.selectionEnd, fixture.chat.draftCaret]), [2, 2, null]);
