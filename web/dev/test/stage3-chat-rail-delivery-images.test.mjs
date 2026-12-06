@@ -249,9 +249,9 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
       etag: '"ut-1"',
       data: {
         userTurns: [
-          { id: 'u0:0', nativeId: 'u0', offset: 0, text: 'older off-page turn', by: 'argo', reason: 'error_resume', error: '503' },
-          { id: 'u1:1', nativeId: 'u1', offset: 50, text: 'first prompt' },
-          { id: 'u2:0', nativeId: 'u2', offset: 200, text: 'second prompt' },
+          { id: 'u0:0', nativeId: 'u0', offset: 0, text: 'older off-page turn', answer: 'Off-page **assistant** reply excerpt.', by: 'argo', reason: 'error_resume', error: '503' },
+          { id: 'u1:1', nativeId: 'u1', offset: 50, text: 'first prompt', answer: 'server answer one' },
+          { id: 'u2:0', nativeId: 'u2', offset: 200, text: 'second prompt', answer: 'server answer two' },
         ],
       },
     };
@@ -269,18 +269,21 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   assert.equal(f.apiCalls.userTurns.length, 1);
   assert.equal(f.apiCalls.userTurns[0].query.session, 'sess-1');
 
-  // Argo auto-turn tick gets .argo class and .argo-tag preview.
+  // Argo auto-turn tick gets .argo class, .argo-tag preview, and off-page turn.answer excerpt.
   const ticks = rail.el.querySelectorAll('.agent-rail-tick');
   assert.equal(ticks[0].classList.contains('argo'), true);
   rail.hover(0, false);
   assert.match(rail.preview.textContent, /Argo 自动续跑.*503/);
+  assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'Off-page assistant reply excerpt.');
 
-  // Preview Copy & Insert into chat input.
+  // Preview Copy & Insert icon buttons (exact aria-labels) + live assistant answer excerpt.
   rail.hover(1, false);
+  assert.equal(rail.preview.querySelector('.chat-rail-card-title')?.textContent, 'first prompt');
+  assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'answer one');
   const btns = rail.preview.querySelectorAll('button.agent-rail-act');
-  btns.find((b) => b.textContent === '复制全文').click();
+  btns.find((b) => b.getAttribute('aria-label') === '复制全文').click();
   assert.equal(f.copied.at(-1).text, 'first prompt');
-  btns.find((b) => b.textContent === '放进输入框').click();
+  btns.find((b) => b.getAttribute('aria-label') === '放进输入框').click();
   assert.equal(f.chat.input.value, 'first prompt');
   assert.equal(rail.preview.hidden, true);
 
@@ -339,11 +342,18 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
   const thumb = f.chat.attachmentList.querySelector('.chat-attachment.chat-attachment-image');
   assert.ok(thumb, 'image attachment renders square thumbnail tile');
   assert.equal(thumb.querySelector('img').getAttribute('src'), f.createdBlobs[0].url);
+  // Both preview and remove buttons preventDefault on mousedown so composer stays focused, and remove renders icon rather than raw '×'.
+  const previewBtn = thumb.querySelector('.chat-attachment-preview');
+  const removeBtn = thumb.querySelector('.chat-attachment-remove');
+  assert.equal(removeBtn.textContent, '', 'remove button renders icon glyph instead of raw text ×');
+  assert.equal(removeBtn.children.length, 1);
+  assert.equal(f.dispatch(previewBtn, 'mousedown').defaultPrevented, true);
+  assert.equal(f.dispatch(removeBtn, 'mousedown').defaultPrevented, true);
   // Clicking preview button opens viewImage.
-  thumb.querySelector('.chat-attachment-preview').click();
+  previewBtn.click();
   assert.equal(f.openedImages.at(-1).url, f.createdBlobs[0].url);
   // Removing attachment revokes blob URL when not referenced by pending receipts.
-  thumb.querySelector('.chat-attachment-remove').click();
+  removeBtn.click();
   assert.equal(f.chat.attachments.length, 0);
   assert.deepEqual(f.revokedBlobs, [f.createdBlobs[0].url]);
 
@@ -373,8 +383,8 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
     // Tool 2: Read image-only without native result images (falls back to imagePath)
     { id: 'c2', call: 'c2', offset: 300, type: 'tool', name: 'Read', cwd: '/repo', text: JSON.stringify({ file_path: 'docs/arch.webp' }) },
     { id: 'r2', call: 'c2', offset: 350, type: 'result', text: '' },
-    // Assistant message with inline Markdown image (local) + remote image (blocked) + trailing local image ref
-    { id: 'a1', offset: 400, type: 'message', role: 'assistant', cwd: '/repo', text: '内联图：![架构](docs/arch.webp)\n远端图：![remote](https://evil.example/a.png)\n另见 /tmp/trailing.jpg' },
+    // Assistant message with inline Markdown image (local) + remote image (blocked) + prose/code path mentions (must NOT be scraped!) + native image
+    { id: 'a1', offset: 400, type: 'message', role: 'assistant', cwd: '/repo', text: '内联图：![架构](docs/arch.webp)\n远端图：![remote](https://evil.example/a.png)\n示例 `@/path/paste-*.png` 另见 /tmp/prose-only.jpg', images: [{ path: '/tmp/native-extra.jpg' }, { path: '/repo/docs/arch.webp' }] },
     // Image-only user bubble (hides empty .chat-message-content)
     { id: 'u2:0', offset: 500, type: 'message', role: 'user', cwd: '/repo', text: '', images: [{ index: 0, type: 'image/jpeg', width: 100, height: 100 }] },
   ];
@@ -418,22 +428,26 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
     assert.equal(rt.querySelector('.chat-tool-empty'), null, 'image Read result must not say 没有文本输出');
   }
 
-  // Verify assistant message: inline Markdown image rendered (local only, remote blocked), trailing image rendered (deduped against inline).
+  // Verify assistant message: inline Markdown image rendered (local only, remote blocked), trailing strip ONLY projects native it.images (deduped against inline, never scraping prose/code paths!).
   const asst = f.chat.list.querySelector('.chat-message[data-role="assistant"]');
   const mdImgs = asst.querySelectorAll('.chat-md-image img');
   assert.equal(mdImgs.length, 1, 'only safe local Markdown image renders');
   assert.match(mdImgs[0].getAttribute('src'), /path=%2Frepo%2Fdocs%2Farch\.webp/);
   const trailingImgs = asst.querySelectorAll('.chat-message-images img');
-  assert.equal(trailingImgs.length, 1, 'trailing strip dedupes inline Markdown image');
-  assert.match(trailingImgs[0].getAttribute('src'), /path=%2Ftmp%2Ftrailing\.jpg/);
+  assert.equal(trailingImgs.length, 1, 'trailing strip projects only native it.images deduped against inline Markdown');
+  assert.match(trailingImgs[0].getAttribute('src'), /path=%2Ftmp%2Fnative-extra\.jpg/);
 
-  // Clicking inline image opens viewImage; img error turns tile into .chat-image-failed.
+  // Clicking inline image opens viewImage; img error turns tile into quiet .chat-image-failed icon glyph.
   asst.querySelector('.chat-md-image').click();
   assert.match(f.openedImages.at(-1).url, /arch\.webp/);
   f.dispatch(mdImgs[0], 'error');
-  assert.equal(asst.querySelector('.chat-md-image').classList.contains('chat-image-failed'), true);
+  const failedMd = asst.querySelector('.chat-md-image');
+  assert.equal(failedMd.classList.contains('chat-image-failed'), true);
+  assert.ok(failedMd.querySelector('.chat-image-failed-icon'), 'failed image shows quiet icon glyph');
+  assert.equal(failedMd.textContent, '', 'failed image does not render noisy text paragraph');
+  assert.equal(failedMd.getAttribute('aria-label'), '图片无法读取或已过期');
 
-  // Offline remote host degrades cleanly to .chat-image-failed without throwing.
+  // Offline remote host degrades cleanly to quiet .chat-image-failed without throwing.
   const OFFLINE = '00000000-0000-4000-8000-0000000000ff';
   setHostDirectory([{ id: OFFLINE, name: 'Offline', kind: 'remote', state: 'offline' }]);
   try {
@@ -442,6 +456,9 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
     assert.equal(offlineEntry.failed, true);
     const failedTile = f.chat.makeImageTile(offlineEntry);
     assert.equal(failedTile.classList.contains('chat-image-failed'), true);
+    assert.ok(failedTile.querySelector('.chat-image-failed-icon'));
+    assert.equal(failedTile.textContent, '');
+    assert.equal(failedTile.getAttribute('aria-label'), '图片无法读取或已过期');
   } finally {
     setHostDirectory([]);
     setActiveHost(SELF_HOST);
@@ -880,11 +897,11 @@ test('Stage 5 regressions: send/syncQueue race, cross-host scoping, queueLoading
   f3.dispatch(f3.chat.scroller, 'scroll');
   assert.equal(f3.chat.rail.navIndex, null, 'genuine user scroll after jump clears navIndex');
 
-  // 6. ~/ image paths resolve against app.home in userBubbleMedia, assistantMarkdownOpts, and assistantExtraImages.
+  // 6. ~/ image paths resolve against app.home in userBubbleMedia, assistantMarkdownOpts, and native it.images (never scraping assistant prose!).
   const f4 = chatFixture(t, { managed: true });
   f4.setPage([
     { id: 'u-tilde', offset: 10, type: 'message', role: 'user', cwd: '/repo', text: '请用 Read查看图片：~/pics/user.png' },
-    { id: 'a-tilde', offset: 20, type: 'message', role: 'assistant', cwd: '/repo', text: 'See ![inline](~/pics/md.png) and ~/pics/extra.png' },
+    { id: 'a-tilde', offset: 20, type: 'message', role: 'assistant', cwd: '/repo', text: 'See ![inline](~/pics/md.png) and `@/path/paste-*.png` and ~/pics/prose.png' },
   ]);
   await f4.chat.load('latest');
   const uMedia = f4.chat.userBubbleMedia({ id: 'u-tilde', offset: 10, cwd: '/repo', text: '请用 Read查看图片：~/pics/user.png' });
@@ -894,12 +911,18 @@ test('Stage 5 regressions: send/syncQueue race, cross-host scoping, queueLoading
   const mdOpts = f4.chat.assistantMarkdownOpts({ id: 'a-tilde', offset: 20, cwd: '/repo' }, inlinePaths);
   const mdResolved = mdOpts.imageURL('~/pics/md.png', 'inline');
   assert.equal(mdResolved?.path, '/home/tester/pics/md.png');
-  const extraImgs = f4.chat.assistantExtraImages({ id: 'a-tilde', offset: 20, cwd: '/repo', text: 'See ![inline](~/pics/md.png) and ~/pics/extra.png' }, inlinePaths);
-  assert.deepEqual([...extraImgs.map((e) => e.path)], ['/home/tester/pics/extra.png']);
+  assert.equal(mdOpts.imageURL('/tmp/paste-*.png', 'wildcard'), null, 'wildcard Markdown image path rejected');
+  // assistantExtraImages MUST NOT scrape prose/code paths!
+  const proseOnlyImgs = f4.chat.assistantExtraImages({ id: 'a-tilde', offset: 20, cwd: '/repo', text: 'See ![inline](~/pics/md.png) and `@/path/paste-*.png` and ~/pics/prose.png' }, inlinePaths);
+  assert.deepEqual([...proseOnlyImgs], [], 'assistantExtraImages ignores raw prose & code paths');
+  // assistantExtraImages DOES project native it.images (including ~/ resolved against app.home).
+  const nativeImgs = f4.chat.assistantExtraImages({ id: 'a-tilde', offset: 20, cwd: '/repo', text: 'reply', images: [{ path: '~/pics/native.png' }, { path: '~/pics/md.png' }] }, inlinePaths);
+  assert.deepEqual([...nativeImgs.map((e) => e.path)], ['/home/tester/pics/native.png']);
   // When home is unavailable (e.g. non-active host), ~/ MUST return null instead of concatenating onto cwd!
   f4.context.app.home = '';
   const noHomeOpts = f4.chat.assistantMarkdownOpts({ id: 'a-tilde', offset: 20, cwd: '/repo' }, new Set());
   assert.equal(noHomeOpts.imageURL('~/pics/md.png', 'inline'), null);
+  assert.deepEqual([...f4.chat.assistantExtraImages({ id: 'a-tilde', offset: 20, cwd: '/repo', text: 'reply', images: [{ path: '~/pics/native.png' }] }, new Set())], []);
 
   // 7. Unmanaged AgentChat subscribes to terminal-state and wakes immediately (and unsubscribes on dispose).
   const f5 = chatFixture(t, { managed: false });
@@ -948,4 +971,150 @@ test('Stage 5 regressions: send/syncQueue race, cross-host scoping, queueLoading
   assert.equal(emitted.length, 1);
 });
 
+test('Persona NavRail upgrade: navRailMark Gaussian wave, clean titles, 3-tier answer excerpts, card click jump & pointer drag-scrub', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  const { navRailMark, cleanTurnText, plainMarkdownExcerpt } = f.context;
 
+  // 1. navRailMark idle vs Gaussian hover bell-curve math.
+  assert.deepEqual({ ...navRailMark(0, 7, 2, null) }, { width: 7, height: 1.5, opacity: 0.45, isCurrent: false, isPreview: false, state: 'idle' });
+  assert.deepEqual({ ...navRailMark(2, 7, 2, null) }, { width: 16, height: 2, opacity: 1, isCurrent: true, isPreview: false, state: 'current' });
+  assert.equal(navRailMark(2, 7, 2, null, { isArgo: true }).width, 10.4, 'argo tick scales by 0.65');
+
+  // Hovering a non-current tick peaks at 22px, decays symmetrically, and yields focal highlight from the non-hovered current tick.
+  const waveNonCurrent = Array.from({ length: 7 }, (_, i) => navRailMark(i, 7, 1, 3));
+  assert.equal(waveNonCurrent[3].width, 22);
+  assert.equal(waveNonCurrent[3].height, 2);
+  assert.equal(waveNonCurrent[3].opacity, 1);
+  assert.equal(waveNonCurrent[3].state, 'preview');
+  assert.equal(waveNonCurrent[1].height, 1.5, 'non-hovered current tick yields 2px height to hovered peak');
+  assert.equal(waveNonCurrent[1].state, 'wave', 'non-hovered current tick shares wave tone instead of stark foreground');
+  assert.equal(waveNonCurrent[1].opacity, 0.68, 'non-hovered current tick softens opacity to 0.68');
+  assert.equal(waveNonCurrent[2].width, waveNonCurrent[4].width, 'symmetric Gaussian bell at d=1');
+  assert.equal(waveNonCurrent[1].width, waveNonCurrent[5].width, 'symmetric Gaussian bell at d=2');
+  assert.ok(waveNonCurrent[3].width > waveNonCurrent[2].width && waveNonCurrent[2].width > waveNonCurrent[1].width && waveNonCurrent[1].width > waveNonCurrent[0].width && waveNonCurrent[0].width > 7);
+
+  // Hovering the current tick peaks at 28px with 2.5px height.
+  const waveCurrent = navRailMark(2, 7, 2, 2);
+  assert.equal(waveCurrent.width, 28);
+  assert.equal(waveCurrent.height, 2.5);
+  assert.equal(waveCurrent.opacity, 1);
+
+  // 2. Clean title strips attachment boilerplate and leading quotes, and plainMarkdownExcerpt strips Markdown.
+  assert.deepEqual({ ...cleanTurnText('> quoted line\nActual question here\n请用 Read查看图片：@/tmp/a.png\nSecond line of prompt') }, {
+    title: 'Actual question here',
+    rest: 'Second line of prompt',
+  });
+  assert.deepEqual({ ...cleanTurnText('<attached_images>\n/tmp/a.png\n</attached_images>\n请用图片查看工具查看图片：@"/tmp/b.jpg"') }, {
+    title: '[图片]',
+    rest: '',
+  });
+  assert.equal(plainMarkdownExcerpt('## Summary\n- Fixed **bug** in `agent-chat.js` with [link](https://example.com)\n```js\nconst x = 1;\n```'), 'Summary Fixed bug in agent-chat.js with link const x = 1;');
+
+  // 3. ChatRail preview renders clean title, 3-tier answer excerpt (live > server turn.answer > prompt rest, plus working indicator), Gaussian bar styles, card click jump & drag-scrub.
+  const items = [
+    { id: 'u2:0', offset: 200, type: 'message', role: 'user', text: '> prev quote\n修复图片缩略图\n请用 Read查看图片：@/tmp/shot.png' },
+    { id: 'a2', offset: 250, type: 'message', role: 'assistant', text: '### 已修复\n更新了 `agent-chat.css` 里的 **specificity** 规则。' },
+    { id: 'u3:0', offset: 300, type: 'message', role: 'user', text: '多行问题第一行\n多行问题第二行说明' },
+    { id: 'u4:0', offset: 400, type: 'message', role: 'user', text: '正在执行中的最后一条' },
+  ];
+  f.setUserTurns({
+    notModified: false,
+    etag: '"ut-wave"',
+    data: {
+      userTurns: [
+        { id: 'u0:0', nativeId: 'u0', offset: 0, text: '远端历史问题', answer: '这是服务端 /user-turns 返回的 **回答摘要**。' },
+        { id: 'u1:0', nativeId: 'u1', offset: 100, text: '仅图片\n请用 Read查看图片：@/tmp/x.png', answer: '' },
+        { id: 'u2:0', nativeId: 'u2', offset: 200, text: '> prev quote\n修复图片缩略图\n请用 Read查看图片：@/tmp/shot.png', answer: 'stale server answer' },
+        { id: 'u3:0', nativeId: 'u3', offset: 300, text: '多行问题第一行\n多行问题第二行说明' },
+        { id: 'u4:0', nativeId: 'u4', offset: 400, text: '正在执行中的最后一条' },
+      ],
+    },
+  });
+  f.setPage(items);
+  await f.chat.load('latest');
+  await flush();
+
+  const rail = f.chat.rail;
+  assert.equal(rail.turns.length, 5);
+  assert.equal(rail.track.parentNode, rail.el, 'ticks mount inside .chat-rail-track');
+  assert.equal(rail.track.querySelectorAll('.agent-rail-tick').length, 5);
+
+  // Tier 1: live assistant turn beats stale server turn.answer and strips Markdown.
+  rail.setCurrentIndex(2);
+  rail.hover(2, false);
+  assert.equal(rail.preview.querySelector('.chat-rail-card-title').textContent, '修复图片缩略图');
+  assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt').textContent, '已修复 更新了 agent-chat.css 里的 specificity 规则。');
+
+  // Gaussian bell-curve inline styles applied to .bar elements (current+hovered = 28px).
+  const bars = [...rail.track.querySelectorAll('.agent-rail-tick .bar')];
+  assert.equal(bars[2].style.width, '28px');
+  assert.equal(bars[2].style.height, '2.5px');
+  assert.equal(bars[2].dataset.navMark, 'preview');
+  assert.equal(bars[1].style.width, bars[3].style.width);
+  assert.ok(parseFloat(bars[1].style.width) > parseFloat(bars[0].style.width));
+
+  // Tier 2: off-page turn falls back to server turn.answer.
+  rail.hover(0, false);
+  assert.equal(rail.preview.querySelector('.chat-rail-card-title').textContent, '远端历史问题');
+  assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt').textContent, '这是服务端 /user-turns 返回的 回答摘要。');
+
+  // Tier 3: multi-line user prompt with no assistant reply falls back to remaining prompt lines.
+  rail.hover(3, false);
+  assert.equal(rail.preview.querySelector('.chat-rail-card-title').textContent, '多行问题第一行');
+  assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt').textContent, '多行问题第二行说明');
+
+  // Active last turn while working shows '正在回复…'.
+  f.cards.get('run-1').state = 'working';
+  rail.hover(4, false);
+  assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt').textContent, '正在回复…');
+
+  // Clicking the preview card surface jumps to that turn; clicking action button does NOT jump.
+  const jumped = [];
+  const origActivate = rail.activate.bind(rail);
+  rail.activate = async (idx) => { jumped.push(idx); return origActivate(idx); };
+  rail.hover(2, false);
+  rail.preview.querySelector('button[aria-label="复制全文"]').click();
+  assert.deepEqual(jumped, [], 'clicking Copy button stops propagation and does not jump');
+  rail.preview.querySelector('.chat-rail-card').click();
+  assert.deepEqual(jumped, [2], 'clicking card surface jumps to that turn');
+
+  // Closing preview resets bars back to idle (7px) and current (16px).
+  rail.close();
+  assert.equal(bars[2].style.width, '16px');
+  assert.equal(bars[2].dataset.navMark, 'current');
+  assert.equal(bars[0].style.width, '7px');
+  assert.equal(bars[0].dataset.navMark, 'idle');
+
+  // Pointer drag-scrubbing scrubs across ticks on pointermove and activates once on pointerup.
+  rail.track.getBoundingClientRect = () => ({ top: 100, bottom: 145, left: 10, right: 46, width: 36, height: 45 });
+  const tickEls = [...rail.track.querySelectorAll('.agent-rail-tick')];
+  for (const el of tickEls) Object.defineProperty(el, 'offsetHeight', { value: 9, configurable: true });
+  jumped.length = 0;
+  f.dispatch(tickEls[0], 'pointerdown', { button: 0, pointerId: 1, clientY: 104 });
+  assert.equal(rail.activeIndex, 0);
+  f.dispatch(rail.track, 'pointermove', { pointerId: 1, clientY: 130 });
+  assert.equal(rail.activeIndex, 3, 'pointermove scrubs to tick 3');
+  f.dispatch(rail.track, 'pointerup', { pointerId: 1, clientY: 130 });
+  assert.deepEqual(jumped, [3], 'pointerup jumps to scrubbed tick 3');
+  // Trailing mouse click event (detail: 1) after pointerup is suppressed (no double-jump).
+  f.dispatch(tickEls[3], 'click', { detail: 1 });
+  assert.deepEqual(jumped, [3], 'trailing click after pointerup does not double-activate');
+
+  // AgentChat.bottom() only hides .chat-jump in mode === 'latest' (never oscillates in history mode).
+  f.chat.mode = 'history';
+  f.chat.jump.hidden = false;
+  f.chat.bottom();
+  assert.equal(f.chat.jump.hidden, false, 'bottom() keeps jump button visible in history mode');
+  f.chat.mode = 'latest';
+  f.chat.bottom();
+  assert.equal(f.chat.jump.hidden, true, 'bottom() hides jump button in latest mode');
+
+  // Input select clears pending draftCaret only when focused (protects active selection from queued rAF while keeping background select intact).
+  f.chat.draftCaret = 2;
+  f.document.activeElement = f.document.body;
+  f.dispatch(f.chat.input, 'select');
+  assert.equal(f.chat.draftCaret, 2, 'background select preserves pending draftCaret');
+  f.document.activeElement = f.chat.input;
+  f.dispatch(f.chat.input, 'select');
+  assert.equal(f.chat.draftCaret, null, 'active select clears pending draftCaret');
+});

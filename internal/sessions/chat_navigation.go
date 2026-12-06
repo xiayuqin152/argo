@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -20,6 +21,7 @@ import (
 const (
 	maxChatUserTurns     = 200
 	maxChatUserTurnRunes = 12000 // matches model.maxEntryText
+	maxChatAnswerRunes   = 220
 	userTurnsScanBudget  = 256 << 20
 )
 
@@ -31,6 +33,7 @@ type ChatUserTurn struct {
 	NativeID string `json:"nativeId"`
 	Offset   int64  `json:"offset"`
 	Text     string `json:"text"`
+	Answer   string `json:"answer,omitempty"`
 	At       string `json:"at,omitempty"`
 	By       string `json:"by,omitempty"`
 	Reason   string `json:"reason,omitempty"`
@@ -40,8 +43,10 @@ type ChatUserTurn struct {
 // ReadChatUserTurns returns up to the latest 200 deduplicated real user turns
 // from path (oldest first), along with the complete-record transcript size.
 // Multi-block user records at the same offset are merged into one turn entry,
-// text is clipped at 12000 runes (never 160-rune navigation truncation), and
-// image-only user records are retained with a placeholder label.
+// text is clipped at 12000 runes (never 160-rune navigation truncation),
+// image-only user records are retained with a placeholder label, and each turn
+// carries a plain-text excerpt of the turn's final assistant text reply when
+// present.
 func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
@@ -57,6 +62,7 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 
 	var rev []ChatUserTurn
 	seenIdx := map[string]int{}
+	pendingAnswer := ""
 	end := size
 	pos := size
 	stopped := false
@@ -75,21 +81,25 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 			return nil
 		}
 		var line []byte
+		var wantUser, wantAssistant bool
 		if start >= chunkLo && end <= chunkLo+int64(len(fullChunk)) {
 			slice := fullChunk[start-chunkLo : end-chunkLo]
 			if slice[len(slice)-1] != '\n' {
 				return io.ErrUnexpectedEOF
 			}
 			head := slice[:min(len(slice), pageHead)]
-			if !navRecordWanted(engine, "user", head) {
+			wantUser = navRecordWanted(engine, "user", head)
+			wantAssistant = pendingAnswer == "" && navRecordWanted(engine, "assistant", head)
+			if !wantUser && !wantAssistant {
 				end = start
 				return nil
 			}
 			if n > maxRecord {
-				if n > maxChatImageRecord || !hasEmbeddedImageMarker(slice) {
+				if !wantUser || n > maxChatImageRecord || !hasEmbeddedImageMarker(slice) {
 					end = start
 					return nil
 				}
+				wantAssistant = false
 			}
 			line = slice
 		} else {
@@ -100,12 +110,14 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 				return err
 			}
 			head = head[:read]
-			if !navRecordWanted(engine, "user", head) {
+			wantUser = navRecordWanted(engine, "user", head)
+			wantAssistant = pendingAnswer == "" && navRecordWanted(engine, "assistant", head)
+			if !wantUser && !wantAssistant {
 				end = start
 				return nil
 			}
 			if n > maxRecord {
-				if n > maxChatImageRecord {
+				if !wantUser || n > maxChatImageRecord {
 					end = start
 					return nil
 				}
@@ -117,6 +129,7 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 					end = start
 					return nil
 				}
+				wantAssistant = false
 			}
 			line = make([]byte, n)
 			copy(line, head)
@@ -130,30 +143,46 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 			}
 		}
 
-		turn, ok := decodeUserTurnRecord(engine, start, line)
 		end = start
-		if !ok {
-			return nil
-		}
-		base := ""
-		if !strings.HasPrefix(turn.ID, "record:") {
-			base = turn.NativeID
-		}
-		if base != "" {
-			if idx, dup := seenIdx[base]; dup {
-				// Earlier record wins on duplicate native ID (matches Page.dedupChatUserPrompts).
-				rev[idx] = turn
+		if wantUser {
+			if turn, ok := decodeUserTurnRecord(engine, start, line); ok {
+				base := ""
+				if !strings.HasPrefix(turn.ID, "record:") {
+					base = turn.NativeID
+				}
+				if base != "" {
+					if idx, dup := seenIdx[base]; dup {
+						// Earlier record wins on duplicate native ID (matches Page.dedupChatUserPrompts).
+						// Preserve the later duplicate's captured final answer; only consume
+						// pendingAnswer when the later duplicate had no reply after it.
+						if rev[idx].Answer != "" {
+							turn.Answer = rev[idx].Answer
+						} else if pendingAnswer != "" {
+							turn.Answer = pendingAnswer
+							pendingAnswer = ""
+						}
+						rev[idx] = turn
+						return nil
+					}
+				}
+				if len(rev) >= maxChatUserTurns {
+					stopped = true
+					return nil
+				}
+				turn.Answer = pendingAnswer
+				pendingAnswer = ""
+				if base != "" {
+					seenIdx[base] = len(rev)
+				}
+				rev = append(rev, turn)
 				return nil
 			}
 		}
-		if len(rev) >= maxChatUserTurns {
-			stopped = true
-			return nil
+		if wantAssistant {
+			if ans, ok := decodeAssistantAnswerRecord(engine, line); ok {
+				pendingAnswer = ans
+			}
 		}
-		if base != "" {
-			seenIdx[base] = len(rev)
-		}
-		rev = append(rev, turn)
 		return nil
 	}
 
@@ -414,6 +443,269 @@ func decodeUserTurnCodex(line []byte) []providers.ChatItem {
 		},
 	}
 	return filterNavMessages(providers.ChatRecord("codex", tiny))
+}
+
+func decodeAssistantAnswerRecord(engine string, line []byte) (string, bool) {
+	var raw string
+	switch engine {
+	case "claude":
+		raw = decodeAssistantAnswerClaude(line)
+	case "codex":
+		raw = decodeAssistantAnswerCodex(line)
+	default:
+		return "", false
+	}
+	if raw == "" {
+		return "", false
+	}
+	excerpt := chatAnswerExcerpt(raw, maxChatAnswerRunes)
+	if excerpt == "" {
+		return "", false
+	}
+	return excerpt, true
+}
+
+func decodeAssistantAnswerClaude(line []byte) string {
+	var r navClaudeLine
+	if json.Unmarshal(line, &r) != nil {
+		return ""
+	}
+	if r.IsSidechain || r.IsCompactSummary || r.IsMeta || r.Type != "assistant" {
+		return ""
+	}
+	raw := bytes.TrimSpace(r.Message.Content)
+	if len(raw) == 0 {
+		return ""
+	}
+	switch raw[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return ""
+		}
+		return s
+	case '[':
+		if !bytes.Contains(raw, navTextNeedle) && !bytes.Contains(raw, navUnicodeTextNeedle) {
+			return ""
+		}
+		var blocks []navClaudeBlock
+		if json.Unmarshal(raw, &blocks) != nil || len(blocks) == 0 {
+			return ""
+		}
+		var parts []string
+		for _, b := range blocks {
+			if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+				parts = append(parts, b.Text)
+			}
+		}
+		switch len(parts) {
+		case 0:
+			return ""
+		case 1:
+			return parts[0]
+		default:
+			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
+}
+
+func decodeAssistantAnswerCodex(line []byte) string {
+	var r navCodexLine
+	if json.Unmarshal(line, &r) != nil {
+		return ""
+	}
+	if r.Type != "response_item" || r.Payload.Type != "message" || r.Payload.Role != "assistant" {
+		return ""
+	}
+	var texts []string
+	for _, c := range r.Payload.Content {
+		if (c.Type == "input_text" || c.Type == "output_text") && strings.TrimSpace(c.Text) != "" {
+			texts = append(texts, c.Text)
+		}
+	}
+	switch len(texts) {
+	case 0:
+		return ""
+	case 1:
+		return texts[0]
+	default:
+		return strings.Join(texts, "\n")
+	}
+}
+
+var (
+	mdHTMLCommentRe      = regexp.MustCompile(`(?s)<!--.*?-->`)
+	mdImageLinkRe        = regexp.MustCompile(`!\[((?:\\.|[^\[\]\\\r\n])*)\]\([ \t]*(?:<[^>\r\n]*>|(?:[^\s()\r\n]|\([^\s()\r\n]*\))*)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)`)
+	mdInlineLinkRe       = regexp.MustCompile(`\[((?:\\.|[^\[\]\\\r\n])*)\]\([ \t]*(?:<[^>\r\n]*>|(?:[^\s()\r\n]|\([^\s()\r\n]*\))*)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)`)
+	mdInlineMarkReplacer = strings.NewReplacer("*", "", "`", "")
+)
+
+// chatAnswerExcerpt produces a bounded, single-spaced plain-text excerpt of an
+// assistant reply with common Markdown syntax stripped.
+func chatAnswerExcerpt(raw string, maxRunes int) string {
+	if maxRunes <= 0 || raw == "" {
+		return ""
+	}
+	s := model.Clean(raw)
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	if strings.Contains(s, "<!--") {
+		s = mdHTMLCommentRe.ReplaceAllString(s, " ")
+	}
+	if strings.ContainsRune(s, '\r') {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+		s = strings.ReplaceAll(s, "\r", "\n")
+	}
+	if strings.ContainsRune(s, '[') {
+		if strings.Contains(s, "![") {
+			s = mdImageLinkRe.ReplaceAllString(s, "$1")
+		}
+		s = mdInlineLinkRe.ReplaceAllString(s, "$1")
+	}
+
+	lineBudget := max(maxRunes*32, 16384)
+	var b strings.Builder
+	rest := s
+	for len(rest) > 0 {
+		var line string
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			line = rest
+			rest = ""
+		}
+		line = strings.TrimSpace(line)
+		for line != "" {
+			prev := line
+			for strings.HasPrefix(line, ">") {
+				line = strings.TrimLeft(line[1:], " \t")
+			}
+			if line == "" || isMarkdownFenceLine(line) || isMarkdownHorizRule(line) || isMarkdownTableSep(line) {
+				line = ""
+				break
+			}
+			line = stripMarkdownBullet(line)
+			line = stripMarkdownHeading(line)
+			line = strings.TrimSpace(line)
+			if line == prev {
+				break
+			}
+		}
+		if line == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		if len(line) > lineBudget*4 {
+			cut := lineBudget * 4
+			for cut > 0 && !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			line = line[:cut]
+		}
+		b.WriteString(line)
+		if b.Len() >= lineBudget {
+			break
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return ""
+	}
+	if strings.ContainsAny(out, "*`") {
+		out = mdInlineMarkReplacer.Replace(out)
+	}
+	out = strings.Join(strings.Fields(out), " ")
+	if out == "" {
+		return ""
+	}
+	clipped := model.ClipMasked(out, maxRunes)
+	if strings.HasSuffix(clipped, " …") {
+		clipped = strings.TrimRight(strings.TrimSuffix(clipped, "…"), " ") + "…"
+	}
+	return clipped
+}
+
+func isMarkdownFenceLine(line string) bool {
+	if strings.HasPrefix(line, "```") {
+		rest := strings.TrimLeft(line, "`")
+		return !strings.ContainsRune(rest, '`')
+	}
+	if strings.HasPrefix(line, "~~~") {
+		rest := strings.TrimLeft(line, "~")
+		return !strings.ContainsRune(rest, '~')
+	}
+	return false
+}
+
+func isMarkdownHorizRule(line string) bool {
+	var ch byte
+	count := 0
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if c != '-' && c != '*' && c != '_' {
+			return false
+		}
+		if ch == 0 {
+			ch = c
+		} else if ch != c {
+			return false
+		}
+		count++
+	}
+	return count >= 3
+}
+
+func isMarkdownTableSep(line string) bool {
+	if !strings.ContainsRune(line, '|') || !strings.ContainsRune(line, '-') {
+		return false
+	}
+	dashes := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '|', ':', ' ', '\t':
+		case '-':
+			dashes++
+		default:
+			return false
+		}
+	}
+	return dashes >= 3
+}
+
+func stripMarkdownHeading(line string) string {
+	n := 0
+	for n < len(line) && n < 6 && line[n] == '#' {
+		n++
+	}
+	if n == 0 {
+		return line
+	}
+	if n == len(line) {
+		return ""
+	}
+	if line[n] == ' ' || line[n] == '\t' {
+		return strings.TrimLeft(line[n+1:], " \t")
+	}
+	return line
+}
+
+func stripMarkdownBullet(line string) string {
+	if len(line) >= 2 && (line[0] == '-' || line[0] == '*' || line[0] == '+') && (line[1] == ' ' || line[1] == '\t') {
+		rest := strings.TrimLeft(line[2:], " \t")
+		if len(rest) >= 4 && rest[0] == '[' && (rest[1] == ' ' || rest[1] == 'x' || rest[1] == 'X') && rest[2] == ']' && (rest[3] == ' ' || rest[3] == '\t') {
+			return strings.TrimLeft(rest[4:], " \t")
+		}
+		return rest
+	}
+	return line
 }
 
 // ReadChatNavigation scans through ordinary chat pages until it finds messages

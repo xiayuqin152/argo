@@ -115,6 +115,37 @@ test('extractChatImagePaths rejects unsafe URI schemes, remote file:// hosts, an
   assert.deepEqual(withCwd, { paths: ['/repo/rel/local.png'], displayText: '说明文字' });
 });
 
+test('extractChatImagePaths ignores inline code spans, fenced code blocks, and wildcard globs', () => {
+  const proseWithCode = [
+    '说明里提到 `@/path/paste-*.png` 和 `/tmp/in-backticks.png` 还有 `` `/tmp/double-backtick.jpg` ``',
+    '```markdown',
+    '请用 Read查看图片：@/tmp/inside-fence-explicit.png',
+    '![fenced](/tmp/inside-fence.png)',
+    '/tmp/plain-in-fence.webp',
+    '```',
+    '~~~',
+    '/tmp/tilde-fence.png',
+    '~~~',
+    '通配符 /tmp/paste-*.png 和 /tmp/shot-?.png 以及 ![glob](/tmp/foo-*.jpg) 和 file:///tmp/bar%2A.png 都不应提取',
+    '请用 Read查看图片：@/tmp/paste-*.png',
+    '<attached_images>',
+    '/tmp/bad-*.png',
+    '</attached_images>',
+  ].join('\n');
+  const res = extractChatImagePaths(proseWithCode, '/repo');
+  assert.deepEqual(res.paths, []);
+  assert.equal(res.displayText, proseWithCode, 'code spans, fenced blocks and rejected wildcard lines remain untouched');
+
+  const mixedValid = [
+    '看看 `@/path/paste-*.png` 这个示例，真实截图如下：',
+    '请用 Read查看图片：@/tmp/uploads/real-shot.png',
+  ].join('\n');
+  assert.deepEqual(extractChatImagePaths(mixedValid, '/repo'), {
+    paths: ['/tmp/uploads/real-shot.png'],
+    displayText: '看看 `@/path/paste-*.png` 这个示例，真实截图如下：',
+  });
+});
+
 test('chatImageURL builds Mode A and Mode B URLs for local and remote hosts with leaf support', async () => {
   const { setHostDirectory, setActiveHost, SELF_HOST } = await import('../../js/host-client.js');
   const A = '00000000-0000-0000-0000-00000000000a';

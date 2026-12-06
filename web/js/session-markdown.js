@@ -33,7 +33,8 @@ function markdownImageNode(n, options) {
   img.addEventListener('error', () => {
     btn.classList.add('chat-image-failed');
     btn.title = '图片无法读取或已过期';
-    btn.replaceChildren(h('span.chat-image-failed-label', '图片无法读取或已过期'));
+    btn.setAttribute('aria-label', '图片无法读取或已过期');
+    btn.replaceChildren(h('span.chat-image-failed-icon', icon('image')));
   }, { once: true });
   return btn;
 }

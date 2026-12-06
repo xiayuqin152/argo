@@ -310,20 +310,20 @@ func TestReadChatUserTurnsMergeDedupImageOnlyAndCap(t *testing.T) {
 		if len(turns) != 5 {
 			t.Fatalf("turns len = %d, want 5: %+v", len(turns), turns)
 		}
-		if turns[0].ID != "dup-1" || turns[0].NativeID != "dup-1" || turns[0].Offset != off0 || turns[0].Text != "early queued prompt" {
-			t.Fatalf("turn 0 = %+v, want offset %d", turns[0], off0)
+		if turns[0].ID != "dup-1" || turns[0].NativeID != "dup-1" || turns[0].Offset != off0 || turns[0].Text != "early queued prompt" || turns[0].Answer != "assistant reply" {
+			t.Fatalf("turn 0 = %+v, want offset %d answer=%q", turns[0], off0, "assistant reply")
 		}
-		if turns[1].ID != "u-multi:1" || turns[1].NativeID != "u-multi" || turns[1].Offset != offMulti || turns[1].Text != longPrompt+"\nsecond block" {
+		if turns[1].ID != "u-multi:1" || turns[1].NativeID != "u-multi" || turns[1].Offset != offMulti || turns[1].Text != longPrompt+"\nsecond block" || turns[1].Answer != "" {
 			t.Fatalf("turn 1 = %+v", turns[1])
 		}
-		if turns[2].ID != "u-img1:0" || turns[2].NativeID != "u-img1" || turns[2].Offset != offImg1 || turns[2].Text != "[图片]" {
+		if turns[2].ID != "u-img1:0" || turns[2].NativeID != "u-img1" || turns[2].Offset != offImg1 || turns[2].Text != "[图片]" || turns[2].Answer != "" {
 			t.Fatalf("turn 2 = %+v", turns[2])
 		}
-		if turns[3].ID != "u-img2:0" || turns[3].NativeID != "u-img2" || turns[3].Offset != offImg2 || turns[3].Text != "[2 张图片]" {
+		if turns[3].ID != "u-img2:0" || turns[3].NativeID != "u-img2" || turns[3].Offset != offImg2 || turns[3].Text != "[2 张图片]" || turns[3].Answer != "" {
 			t.Fatalf("turn 3 = %+v", turns[3])
 		}
-		if turns[4].ID != "u-long" || turns[4].Offset != offVeryLong || len([]rune(turns[4].Text)) != maxChatUserTurnRunes {
-			t.Fatalf("turn 4 rune len = %d, id=%q", len([]rune(turns[4].Text)), turns[4].ID)
+		if turns[4].ID != "u-long" || turns[4].Offset != offVeryLong || len([]rune(turns[4].Text)) != maxChatUserTurnRunes || turns[4].Answer != "" {
+			t.Fatalf("turn 4 rune len = %d, id=%q answer=%q", len([]rune(turns[4].Text)), turns[4].ID, turns[4].Answer)
 		}
 	})
 
@@ -371,6 +371,359 @@ func TestReadChatUserTurnsMergeDedupImageOnlyAndCap(t *testing.T) {
 		wantID := fmt.Sprintf("record:%d:", imgOff)
 		if last.ID != wantID || last.NativeID != wantID || last.Offset != imgOff || last.Text != "[图片]" {
 			t.Fatalf("last codex image-only turn = %+v, want id=%q", last, wantID)
+		}
+	})
+}
+
+func TestReadChatUserTurnsAnswerExcerpt(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("chatAnswerExcerpt markdown stripping and rune limit", func(t *testing.T) {
+		md := strings.Join([]string{
+			"<!-- hidden",
+			"multiline comment -->",
+			"## Summary of Changes",
+			"",
+			"> Fixed the **nav rail** in [`chat_navigation.go`](internal/sessions/chat_navigation.go) for issue #42.",
+			"> > Nested quote with [Go docs](https://en.wikipedia.org/wiki/Go_(programming_language)).",
+			"",
+			"- Added `Answer` field and --verbose flag",
+			"* Stripped *Markdown* and [![badge](badge.svg)](https://example.com) cleanly",
+			"- [x] Verified with `go test`",
+			"---",
+			"| File | Status |",
+			"| --- | --- |",
+			"| a.go | OK |",
+			"```go",
+			"fmt.Println(\"ok\")",
+			"```",
+			"~~~sh",
+			"echo done",
+			"~~~",
+		}, "\n")
+		want := `Summary of Changes Fixed the nav rail in chat_navigation.go for issue #42. Nested quote with Go docs. Added Answer field and --verbose flag Stripped Markdown and badge cleanly Verified with go test | File | Status | | a.go | OK | fmt.Println("ok") echo done`
+		if gotFull := chatAnswerExcerpt(md, 400); gotFull != want {
+			t.Fatalf("chatAnswerExcerpt(400) =\n%q\nwant:\n%q", gotFull, want)
+		}
+		got220 := chatAnswerExcerpt(md, maxChatAnswerRunes)
+		if len([]rune(got220)) > maxChatAnswerRunes || !strings.HasSuffix(got220, "…") {
+			t.Fatalf("chatAnswerExcerpt(220) = %q (runes=%d), want <= %d runes ending in …", got220, len([]rune(got220)), maxChatAnswerRunes)
+		}
+		if !strings.HasPrefix(want, strings.TrimSuffix(got220, "…")) {
+			t.Fatalf("chatAnswerExcerpt(220) prefix mismatch:\ngot  %q\nwant %q", got220, want)
+		}
+
+		// Empty, comment-only, or fence-only inputs collapse to empty string.
+		for _, empty := range []string{"", "   \n\t ", "<!-- only comment -->", "```go\n```", "###   \n---"} {
+			if out := chatAnswerExcerpt(empty, maxChatAnswerRunes); out != "" {
+				t.Fatalf("chatAnswerExcerpt(%q) = %q, want empty", empty, out)
+			}
+		}
+
+		// Exact 220-rune CJK string stays intact; 250-rune string is clipped to 220 runes with ellipsis.
+		exact := strings.Repeat("答", maxChatAnswerRunes)
+		if out := chatAnswerExcerpt(exact, maxChatAnswerRunes); out != exact {
+			t.Fatalf("exact 220 runes modified: len=%d", len([]rune(out)))
+		}
+		longCJK := strings.Repeat("答", maxChatAnswerRunes+30)
+		clipped := chatAnswerExcerpt(longCJK, maxChatAnswerRunes)
+		if len([]rune(clipped)) != maxChatAnswerRunes || !strings.HasSuffix(clipped, "…") {
+			t.Fatalf("clipped CJK = %q (runes=%d), want %d runes ending in …", clipped, len([]rune(clipped)), maxChatAnswerRunes)
+		}
+
+		// Trailing space right before ellipsis is trimmed cleanly.
+		if out := chatAnswerExcerpt("hello world extra text", 13); out != "hello world…" {
+			t.Fatalf("space-before-ellipsis = %q, want %q", out, "hello world…")
+		}
+
+		// Secret crossing clip boundary is redacted to *** and NOT stripped by '*' removal.
+		secretReply := "**Configured** token: `sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789` " + strings.Repeat("详情说明", 60)
+		redacted := chatAnswerExcerpt(secretReply, maxChatAnswerRunes)
+		if strings.Contains(redacted, "AbCdEfGhIjKl") {
+			t.Fatalf("secret leaked in clipped excerpt: %q", redacted)
+		}
+		if !strings.Contains(redacted, "***") {
+			t.Fatalf("expected redaction mask *** preserved in excerpt: %q", redacted)
+		}
+		if len([]rune(redacted)) > maxChatAnswerRunes {
+			t.Fatalf("redacted excerpt exceeded %d runes: %d", maxChatAnswerRunes, len([]rune(redacted)))
+		}
+	})
+
+	t.Run("claude final answer preferred over intermediate chatter and ignores thinking/tools/sidechain", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "claude-answers.jsonl")
+		var sb strings.Builder
+		writeRec := func(v any) {
+			sb.WriteString(claudeJSONL(t, v))
+		}
+		// Assistant text before first user turn must not panic or attach.
+		writeRec(claudeRecord("assistant", "orphan preamble", "2026-12-06T10:00:00Z"))
+
+		// Turn 1: intermediate commentary -> tool_use -> tool_result -> sidechain/compact/meta noise -> final Markdown answer.
+		writeRec(map[string]any{
+			"type": "user", "uuid": "u1", "timestamp": "2026-12-06T10:01:00Z",
+			"message": map[string]any{"role": "user", "content": "Fix the SSH config"},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a1-early", "timestamp": "2026-12-06T10:01:01Z",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "thinking", "thinking": "SECRET_THINKING_STEP_1"},
+					map[string]any{"type": "text", "text": "Let me inspect your SSH config first."},
+					map[string]any{"type": "tool_use", "id": "tu-1", "name": "Read", "input": map[string]any{"file_path": "/etc/ssh/config"}},
+				},
+			},
+		})
+		writeRec(map[string]any{
+			"type": "user", "uuid": "tr-1", "timestamp": "2026-12-06T10:01:02Z",
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{map[string]any{"type": "tool_result", "tool_use_id": "tu-1", "content": "TOOL_OUTPUT_PAYLOAD"}},
+			},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a1-final", "timestamp": "2026-12-06T10:01:05Z",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "thinking", "thinking": "SECRET_THINKING_FINAL"},
+					map[string]any{"type": "text", "text": "### Done\n- Updated **SSH** via [`spc server open`](https://example.com) and returned `ok`."},
+				},
+			},
+		})
+		// Noise after final answer that must be ignored: sidechain, compact summary, isMeta, tool-only assistant, whitespace-only text.
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a1-side", "isSidechain": true, "timestamp": "2026-12-06T10:01:06Z",
+			"message": map[string]any{"role": "assistant", "content": "SIDECHAIN_NOISE"},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a1-compact", "isCompactSummary": true, "timestamp": "2026-12-06T10:01:07Z",
+			"message": map[string]any{"role": "assistant", "content": "COMPACT_NOISE"},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a1-meta", "isMeta": true, "timestamp": "2026-12-06T10:01:08Z",
+			"message": map[string]any{"role": "assistant", "content": "META_NOISE"},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a1-blank", "timestamp": "2026-12-06T10:01:09Z",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "text", "text": "  \n<!-- comment only -->\n "},
+					map[string]any{"type": "tool_use", "id": "tu-2", "name": "Bash", "input": map[string]any{"command": "echo hi"}},
+				},
+			},
+		})
+
+		// Turn 2: earlier assistant text step followed only by tool_use/thinking (falls back to earlier text).
+		writeRec(map[string]any{
+			"type": "user", "uuid": "u2", "timestamp": "2026-12-06T10:02:00Z",
+			"message": map[string]any{"role": "user", "content": "Investigate logs"},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a2-step1", "timestamp": "2026-12-06T10:02:01Z",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "text", "text": "Checking the **error logs** now."},
+					map[string]any{"type": "tool_use", "id": "tu-3", "name": "Bash", "input": map[string]any{"command": "tail -n 20 app.log"}},
+				},
+			},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a2-tools-only", "timestamp": "2026-12-06T10:02:02Z",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "thinking", "thinking": "MORE_THINKING"},
+					map[string]any{"type": "tool_use", "id": "tu-4", "name": "Read", "input": map[string]any{"file_path": "app.log"}},
+				},
+			},
+		})
+
+		// Turn 3 queued while Turn 2 is finishing: Turn 2's final answer lands after queued_command but before dequeued user u3.
+		writeRec(map[string]any{
+			"type": "user", "uuid": "u3-prev", "timestamp": "2026-12-06T10:03:00Z",
+			"message": map[string]any{"role": "user", "content": "Implement feature A"},
+		})
+		writeRec(map[string]any{
+			"type": "attachment", "uuid": "att-u4", "timestamp": "2026-12-06T10:03:01Z",
+			"attachment": map[string]any{
+				"type": "queued_command", "commandMode": "prompt",
+				"origin": map[string]any{"kind": "human"}, "source_uuid": "u4", "prompt": "Also add tests",
+			},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a3-final", "timestamp": "2026-12-06T10:03:02Z",
+			"message": map[string]any{"role": "assistant", "content": "Feature A is implemented."},
+		})
+		writeRec(map[string]any{
+			"type": "user", "uuid": "u4", "timestamp": "2026-12-06T10:03:03Z",
+			"message": map[string]any{"role": "user", "content": "Also add tests"},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a4-final", "timestamp": "2026-12-06T10:03:04Z",
+			"message": map[string]any{"role": "assistant", "content": "Tests added and passing."},
+		})
+
+		// Turn 5: user turn with ONLY thinking/tool calls (no assistant text) -> Answer omitted.
+		writeRec(map[string]any{
+			"type": "user", "uuid": "u5", "timestamp": "2026-12-06T10:04:00Z",
+			"message": map[string]any{"role": "user", "content": "Run linter"},
+		})
+		writeRec(map[string]any{
+			"type": "assistant", "uuid": "a5-tool", "timestamp": "2026-12-06T10:04:01Z",
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "thinking", "thinking": "SHOULD_NOT_APPEAR"},
+					map[string]any{"type": "tool_use", "id": "tu-5", "name": "Bash", "input": map[string]any{"command": "golangci-lint run"}},
+				},
+			},
+		})
+
+		// Turn 6: brand-new user turn with no assistant reply yet -> Answer omitted.
+		writeRec(map[string]any{
+			"type": "user", "uuid": "u6", "timestamp": "2026-12-06T10:05:00Z",
+			"message": map[string]any{"role": "user", "content": "Still waiting"},
+		})
+
+		writeFile(t, file, sb.String())
+		turns, _, err := ReadChatUserTurns(ctx, "claude", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 6 {
+			t.Fatalf("turns len = %d, want 6: %+v", len(turns), turns)
+		}
+		wantAnswers := []string{
+			"Done Updated SSH via spc server open and returned ok.",
+			"Checking the error logs now.",
+			"Feature A is implemented.",
+			"Tests added and passing.",
+			"",
+			"",
+		}
+		for i, want := range wantAnswers {
+			if turns[i].Answer != want {
+				t.Fatalf("turn %d (%s) answer = %q, want %q", i, turns[i].NativeID, turns[i].Answer, want)
+			}
+		}
+		// Verify JSON omits "answer" when empty.
+		rawJSON, err := json.Marshal(turns[5])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawJSON), `"answer"`) {
+			t.Fatalf("empty answer not omitted in JSON: %s", rawJSON)
+		}
+	})
+
+	t.Run("codex final answer preferred and ignores reasoning/tools/developer", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "codex-answers.jsonl")
+		var sb strings.Builder
+		add := func(rec map[string]any) {
+			b, _ := json.Marshal(rec)
+			sb.Write(b)
+			sb.WriteByte('\n')
+		}
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:00:00Z",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-u1", "role": "user",
+				"content": []any{map[string]any{"type": "input_text", "text": "Build release"}},
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:00:01Z",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-a1-mid", "role": "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": "Running build first..."}},
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:00:02Z",
+			"payload": map[string]any{
+				"type": "reasoning", "id": "cx-r1",
+				"summary": []any{map[string]any{"type": "summary_text", "text": "REASONING_SECRET"}},
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:00:03Z",
+			"payload": map[string]any{
+				"type": "function_call", "id": "cx-fc1", "call_id": "call-1", "name": "exec_command", "arguments": `{"cmd":"make build"}`,
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:00:04Z",
+			"payload": map[string]any{
+				"type": "function_call_output", "id": "cx-fo1", "call_id": "call-1", "output": "TOOL_OUTPUT_SECRET",
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:00:05Z",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-a1-final", "role": "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": "## Release Ready\n> Built [binary](dist/argo) with `make build`."}},
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:00:06Z",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-dev", "role": "developer",
+				"content": []any{map[string]any{"type": "output_text", "text": "DEVELOPER_SYSTEM_NOISE"}},
+			},
+		})
+
+		// Turn 2: early assistant text followed by reasoning/tool calls only.
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:01:00Z",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-u2", "role": "user",
+				"content": []any{map[string]any{"type": "input_text", "text": "Check status"}},
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:01:01Z",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-a2-mid", "role": "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": "Inspecting **git status** now."}},
+			},
+		})
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:01:02Z",
+			"payload": map[string]any{
+				"type": "reasoning", "id": "cx-r2",
+				"summary": []any{map[string]any{"type": "summary_text", "text": "SHOULD_NOT_OVERRIDE"}},
+			},
+		})
+
+		// Turn 3: unanswered turn.
+		add(map[string]any{
+			"type": "response_item", "timestamp": "2026-12-06T11:02:00Z",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-u3", "role": "user",
+				"content": []any{map[string]any{"type": "input_text", "text": "Pending prompt"}},
+			},
+		})
+
+		writeFile(t, file, sb.String())
+		turns, _, err := ReadChatUserTurns(ctx, "codex", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 3 {
+			t.Fatalf("codex turns len = %d, want 3: %+v", len(turns), turns)
+		}
+		if turns[0].Answer != "Release Ready Built binary with make build." {
+			t.Fatalf("codex turn 0 answer = %q", turns[0].Answer)
+		}
+		if turns[1].Answer != "Inspecting git status now." {
+			t.Fatalf("codex turn 1 answer = %q", turns[1].Answer)
+		}
+		if turns[2].Answer != "" {
+			t.Fatalf("codex turn 2 answer = %q, want empty", turns[2].Answer)
 		}
 	})
 }
