@@ -77,6 +77,29 @@ function queueItemActions(it) {
 function isQueueItemUnknown(it) {
   return !!(it?.deliveryUnknown || (it?.native && it.native.state !== 'accepted'));
 }
+const CHAT_IMAGE_STRIP_SEL = 'button.chat-attachment-preview, button.chat-image-thumb, button.image-thumb';
+function handleChatImageStripKey(container, e) {
+  if (!container || !e || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const current = e.target?.closest?.(CHAT_IMAGE_STRIP_SEL);
+  if (!current || !container.contains?.(current)) return;
+  if (typeof container.querySelectorAll !== 'function') return;
+  const items = [...container.querySelectorAll(CHAT_IMAGE_STRIP_SEL)].filter((el) => !el.disabled && !el.hidden);
+  const i = items.indexOf(current);
+  if (i < 0 || items.length < 2) return;
+  const nextIndex = Math.max(0, Math.min(items.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1)));
+  e.preventDefault();
+  e.stopPropagation();
+  if (nextIndex === i) return;
+  const target = items[nextIndex];
+  target.focus();
+  target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+}
+function bindChatImageStrip(el) {
+  el?.addEventListener?.('keydown', (e) => handleChatImageStripKey(el, e));
+  return el;
+}
 const store = (() => { try { return window.localStorage; } catch { return null; } })();
 if (!document.querySelector('link[data-loom="agent-chat"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/agent-chat.css'), dataset: { loom: 'agent-chat' } }));
 
@@ -131,7 +154,7 @@ export class AgentChat {
       this.stopFocus?.(); this.stopFocus = this.holdControlFocus(this.stopBtn); this.interrupt();
     } }, icon('stop'), '打断');
     this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), this.runText, this.stopBtn);
-    this.attachmentList = h('div.chat-attachments', { 'aria-label': '待发附件' });
+    this.attachmentList = bindChatImageStrip(h('div.chat-attachments', { 'aria-label': '待发附件' }));
     this.draftWarning = h('div.chat-draft-warning', { role: 'status', hidden: true });
     this.input = h('textarea.text.chat-input', { rows: '2', 'aria-label': '聊天消息', disabled: true, placeholder: '描述目标，或添加文件…' });
     this.fileInput = h('input.chat-file-input', { type: 'file', multiple: true, hidden: true, tabindex: '-1', 'aria-label': '选择附件', onchange: () => {
@@ -157,6 +180,7 @@ export class AgentChat {
     this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage, this.jump,
       this.attention, this.dock);
+    if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
     pane.host.after(this.el);
     this.ime = createImeGuard();
     this.unbindIme = bindImeGuard(this.input, this.ime);
@@ -530,11 +554,14 @@ export class AgentChat {
     const prevLines = this.lastInputLines || 0;
     const mayShrink = !!this.inputMayShrink;
     const pureGrow = !!this.inputPureGrow;
-    const widthChanged = this.lastInputWidth !== width;
+    const wide = !!this.el.classList?.contains?.('chat-wide');
+    const wideChanged = this.lastWide !== undefined && this.lastWide !== wide;
+    const widthChanged = this.lastInputWidth !== width || wideChanged;
     this.lastInputValue = val;
     this.lastInputLen = val.length;
     this.lastInputLines = newlines;
     this.lastInputWidth = width;
+    this.lastWide = wide;
     this.lastElHeight = height;
     this.inputMayShrink = false;
     this.inputPureGrow = false;
@@ -576,7 +603,7 @@ export class AgentChat {
     if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
     const scrollerChanged = this.lastScrollerHeight !== scrollerHeight;
     this.lastScrollerHeight = scrollerHeight;
-    if (scrollerChanged && this.stuck && this.mode === 'latest') this.bottom();
+    if ((scrollerChanged || wideChanged) && this.stuck && this.mode === 'latest') this.bottom();
     this.rail?.onResize?.();
   }
   scheduleSaveDraft() {
@@ -1015,8 +1042,9 @@ export class AgentChat {
         return h('details.chat-activity', h('summary', icon('chevron'), h('span.chat-activity-label'), h('span.chat-activity-failure')), h('div.chat-activity-body'));
       }
       if (it.kind === 'turn-images') {
-        const strip = h('div.chat-turn-images', { role: 'group', 'aria-label': '本轮查看的图片' },
-          ...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true })));
+        const { gallery, indexOf } = this.buildImageGallery(it.images);
+        const strip = bindChatImageStrip(h('div.chat-turn-images', { role: 'group', 'aria-label': '本轮查看的图片' },
+          ...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true, gallery, index: indexOf.get(e) ?? 0 }))));
         strip._turnImagesKey = it.key;
         return strip;
       }
@@ -1025,7 +1053,8 @@ export class AgentChat {
       if (it.kind === 'turn-images') {
         if (node._turnImagesKey === it.key) return true;
         node._turnImagesKey = it.key;
-        node.replaceChildren(...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true })));
+        const { gallery, indexOf } = this.buildImageGallery(it.images);
+        node.replaceChildren(...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true, gallery, index: indexOf.get(e) ?? 0 })));
         return true;
       }
       if (it.type === 'message' && node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source) {
@@ -1036,7 +1065,9 @@ export class AgentChat {
         node._msgCwd = it.cwd || '';
         node._msgRawImages = it.images;
         const inlinePaths = new Set();
-        const freshBlocks = renderMarkdown(it.text, this.assistantMarkdownOpts(it, inlinePaths));
+        const gallery = node._msgGallery ||= [];
+        gallery.length = 0;
+        const freshBlocks = renderMarkdown(it.text, this.assistantMarkdownOpts(it, inlinePaths, gallery));
         // Reuse unchanged leading block DOM nodes during streaming so text
         // selection on completed paragraphs and <pre> scroll positions survive.
         const curKids = body.childNodes;
@@ -1051,16 +1082,18 @@ export class AgentChat {
         } else {
           body.replaceChildren(...freshBlocks);
         }
+        const inlineCount = gallery.length;
         const extra = this.assistantExtraImages(it, inlinePaths);
-        const imagesKey = extra.map((e) => e.key).join('\0');
+        const { indexOf } = this.buildImageGallery(extra, gallery);
+        const imagesKey = extra.length ? `${inlineCount}\0${extra.map((e) => e.key).join('\0')}` : '';
         if (imagesKey !== (node._msgImagesKey || '')) {
           node._msgImagesKey = imagesKey;
           const prevBar = node.querySelector('.chat-message-images');
           if (extra.length) {
-            const tiles = extra.map((e) => this.makeImageTile(e));
+            const tiles = extra.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }));
             if (prevBar) prevBar.replaceChildren(...tiles);
             else {
-              const bar = h('div.chat-message-images', { role: 'group', 'aria-label': '消息中的图片' }, ...tiles);
+              const bar = bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': '消息中的图片' }, ...tiles));
               const acts = node.querySelector('.chat-message-actions');
               if (acts && typeof node.insertBefore === 'function') node.insertBefore(bar, acts);
               else node.append(bar);
@@ -1160,20 +1193,23 @@ export class AgentChat {
         openFile: openLocalPath,
       };
       const inlinePaths = new Set();
+      const msgGallery = [];
       if (isUser) {
         const media = this.userBubbleMedia(it);
         imageEntries = media.entries;
         displayText = media.displayText;
       } else {
-        mdOpts = this.assistantMarkdownOpts(it, inlinePaths);
+        mdOpts = this.assistantMarkdownOpts(it, inlinePaths, msgGallery);
       }
       const body = h('div.sv-text', ...renderMarkdown(displayText, mdOpts));
+      const inlineCount = msgGallery.length;
       if (!isUser) imageEntries = this.assistantExtraImages(it, inlinePaths);
+      const { gallery, indexOf } = this.buildImageGallery(imageEntries, msgGallery);
       const content = h('div.chat-message-content', body);
       if (isUser && imageEntries.length > 0 && !displayText.trim()) content.hidden = true;
       const imagesBar = imageEntries.length
-        ? h('div.chat-message-images', { role: 'group', 'aria-label': isUser ? '发送的图片' : '消息中的图片' },
-          ...imageEntries.map((e) => this.makeImageTile(e)))
+        ? bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': isUser ? '发送的图片' : '消息中的图片' },
+          ...imageEntries.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }))))
         : null;
       const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
       const actions = h('div.chat-message-actions', quote,
@@ -1190,7 +1226,8 @@ export class AgentChat {
       article._msgRawImages = it.images;
       article._msgIdentity = identity;
       article._msgSource = this.source;
-      article._msgImagesKey = imageEntries.map((e) => e.key).join('\0');
+      article._msgGallery = gallery;
+      article._msgImagesKey = imageEntries.length ? `${inlineCount}\0${imageEntries.map((e) => e.key).join('\0')}` : '';
       article._chatIds = Array.isArray(it.mergedIds) && it.mergedIds.length ? it.mergedIds : [it.id];
       bindMessageQuote(quote, body, (selected) => {
         if (this.disposed || this.identity !== identity || this.p.hostID !== hostID || this.p.ws !== ws || activeHostID() !== hostID || !body.isConnected || !this.list.contains(body)) return;
@@ -1200,8 +1237,28 @@ export class AgentChat {
     }
     return chatToolNode(it, this.p, previous, this.toolImageOpts());
   }
-  openChatImage(file) {
-    if (typeof viewImage === 'function') viewImage(file).catch?.(() => {});
+  openChatImage(file, opts) {
+    if (typeof viewImage === 'function') viewImage(file, opts).catch?.(() => {});
+  }
+  chatImageFile(entry) {
+    return {
+      hostID: this.p.hostID,
+      url: entry.url,
+      leafUrl: entry.leafUrl,
+      name: entry.name,
+      path: entry.path || undefined,
+      ctx: this.p.ctx,
+      terminal: this.p.id,
+    };
+  }
+  buildImageGallery(entries, gallery = []) {
+    const indexOf = new Map();
+    for (const entry of entries || []) {
+      if (!entry || entry.failed || !entry.url) continue;
+      indexOf.set(entry, gallery.length);
+      gallery.push(this.chatImageFile(entry));
+    }
+    return { gallery, indexOf };
   }
   buildChatImageEntry(spec) {
     if (typeof chatImageURL !== 'function' || !this.p?.id || !spec) return null;
@@ -1221,7 +1278,7 @@ export class AgentChat {
       return { ...spec, url: '', leafUrl: undefined, failed: true };
     }
   }
-  makeImageTile(entry, { className = 'chat-image-thumb', compact = false } = {}) {
+  makeImageTile(entry, { className = 'chat-image-thumb', compact = false, gallery = null, index = 0 } = {}) {
     if (!entry || entry.failed || !entry.url) {
       return h(`div.${className.replace(/\s+/g, '.')}.chat-image-failed`, {
         role: 'img',
@@ -1236,19 +1293,15 @@ export class AgentChat {
       decoding: 'async',
       ...(!compact && entry.width > 0 && entry.height > 0 ? { width: String(entry.width), height: String(entry.height) } : {}),
     });
+    const file = this.chatImageFile(entry);
     const btn = h(`button.${className.replace(/\s+/g, '.')}`, {
       type: 'button',
       title: entry.name || entry.path || '查看图片',
       'aria-label': `查看图片 ${entry.name || ''}`.trim(),
-      onclick: () => this.openChatImage({
-        hostID: this.p.hostID,
-        url: entry.url,
-        leafUrl: entry.leafUrl,
-        name: entry.name,
-        path: entry.path || undefined,
-        ctx: this.p.ctx,
-        terminal: this.p.id,
-      }),
+      onclick: () => {
+        if (Array.isArray(gallery) && gallery.length > 0) this.openChatImage(file, { images: gallery, index });
+        else this.openChatImage(file);
+      },
     }, img);
     img.addEventListener('error', () => {
       btn.classList.add('chat-image-failed');
@@ -1300,11 +1353,12 @@ export class AgentChat {
     }
     return { entries, displayText: entries.length ? extracted.displayText : raw };
   }
-  assistantMarkdownOpts(it, inlinePaths) {
+  assistantMarkdownOpts(it, inlinePaths, gallery = null) {
     const source = { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: it.cwd || '' };
     const opts = { source, openFile: openLocalPath };
     if (Number.isInteger(it.offset) && it.offset >= 0 && typeof chatImageURL === 'function') {
       const home = this.hostHome();
+      if (Array.isArray(gallery)) opts.gallery = gallery;
       opts.imageURL = (src, alt) => {
         const abs = resolveLocalImagePath(src, it.cwd || '', home);
         if (!abs) return null;
@@ -1313,7 +1367,7 @@ export class AgentChat {
         if (!entry?.url) return null;
         return { url: entry.url, leafUrl: entry.leafUrl, name: entry.name, path: entry.path, hostID: this.p.hostID, ctx: this.p.ctx, terminal: this.p.id };
       };
-      opts.openImage = (file) => this.openChatImage(file);
+      opts.openImage = (file, viewOpts) => this.openChatImage(file, viewOpts);
     }
     return opts;
   }
@@ -1359,7 +1413,7 @@ export class AgentChat {
     return {
       session: this.identity?.session || '',
       imageURL: (spec) => this.buildChatImageEntry(spec),
-      openImage: (file) => this.openChatImage(file),
+      openImage: (file, viewOpts) => this.openChatImage(file, viewOpts),
     };
   }
   collectTurnImages(children) {
@@ -2140,9 +2194,28 @@ export class AgentChat {
     }
   }
   renderAttachments() {
-    this.attachmentList.replaceChildren(...this.attachments.map((a) => {
+    const gallery = [];
+    const previewByAttachment = new Map();
+    for (const a of this.attachments) {
       const preview = a.kind !== 'message' && a.title ? this.attachmentPreviews?.get(a.title) : null;
       if (preview?.url) {
+        const file = {
+          hostID: this.p.hostID,
+          url: preview.url,
+          leafUrl: preview.blob ? undefined : preview.leafUrl,
+          name: a.label || preview.name,
+          path: preview.blob ? undefined : a.title,
+          ctx: this.p.ctx,
+          terminal: this.p.id,
+        };
+        previewByAttachment.set(a, { preview, file, index: gallery.length });
+        gallery.push(file);
+      }
+    }
+    this.attachmentList.replaceChildren(...this.attachments.map((a) => {
+      const item = previewByAttachment.get(a);
+      if (item) {
+        const { preview, file, index } = item;
         const img = h('img', { src: preview.url, alt: a.label || '图片', loading: 'lazy', decoding: 'async' });
         const previewBtn = h('button.chat-attachment-preview', {
           type: 'button',
@@ -2151,15 +2224,7 @@ export class AgentChat {
           onmousedown: (e) => e.preventDefault(),
         }, img);
         previewBtn.addEventListener?.('click', () => {
-          this.openChatImage({
-            hostID: this.p.hostID,
-            url: preview.url,
-            leafUrl: preview.blob ? undefined : preview.leafUrl,
-            name: a.label || preview.name,
-            path: preview.blob ? undefined : a.title,
-            ctx: this.p.ctx,
-            terminal: this.p.id,
-          });
+          this.openChatImage(file, { images: gallery, index });
         });
         img.addEventListener?.('error', () => {
           previewBtn.replaceChildren(h('span.chat-attachment-fallback', a.label || '图片'));

@@ -2,6 +2,28 @@ import { h, icon } from './util.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { ChatWindow } from './agent-chat-window.js';
 
+const WIDE_STORAGE_KEY = 'argo.chat.wide';
+const liveNavs = new Set();
+function wideStorage() {
+  try {
+    if (typeof window !== 'undefined' && typeof window?.localStorage?.getItem === 'function') return window.localStorage;
+    if (typeof localStorage !== 'undefined' && typeof localStorage?.getItem === 'function') return localStorage;
+  } catch { /* storage blocked */ }
+  return null;
+}
+function readWide() {
+  try { return wideStorage()?.getItem(WIDE_STORAGE_KEY) === '1'; } catch { return false; }
+}
+function writeWide(wide) {
+  try {
+    const s = wideStorage();
+    if (!s) return;
+    if (wide) s.setItem?.(WIDE_STORAGE_KEY, '1');
+    else if (typeof s.removeItem === 'function') s.removeItem(WIDE_STORAGE_KEY);
+    else s.setItem?.(WIDE_STORAGE_KEY, '');
+  } catch { /* storage blocked */ }
+}
+
 const sameItem = (a, b) => a?.id === b?.id && a?.offset === b?.offset;
 function markedText(text, query) {
   if (!query) return [text];
@@ -18,6 +40,12 @@ export class ChatNavigation {
     this.chat = chat; this.window = new ChatWindow(); this.seq = 0;
     this.searchBtn = h('button.btn.sm', { type: 'button', disabled: true, 'aria-pressed': 'false', onclick: () => this.open('search') }, icon('search'), '查找');
     this.outlineBtn = h('button.btn.sm', { type: 'button', disabled: true, 'aria-pressed': 'false', onclick: () => this.open('questions') }, icon('recents'), '提问目录');
+    const wide = readWide();
+    this.wide = wide;
+    this.wideIcon = icon(wide ? 'restore' : 'maximize');
+    const wideTitle = wide ? '恢复自适应适中页宽' : '铺满当前窗格宽度';
+    this.wideBtn = h('button.btn.sm.chat-wide-toggle', { type: 'button', 'aria-pressed': String(wide), title: wideTitle, onclick: () => this.toggleWide() }, this.wideIcon, '铺满');
+    this.wideBtn.title = wideTitle;
     this.query = h('input.text.chat-find-query', { type: 'search', 'aria-label': '查找本会话消息', placeholder: '查找本会话消息…', autocomplete: 'off' });
     this.prev = h('button.btn.sm', { type: 'button', onclick: () => this.step(-1) }, '上一条');
     this.next = h('button.btn.sm', { type: 'button', onclick: () => this.step(1) }, '下一条');
@@ -30,7 +58,9 @@ export class ChatNavigation {
       h('div.chat-find-controls', this.query, this.prev, this.next,
         h('button.icon-btn', { type: 'button', title: '关闭会话导航 · Esc', 'aria-label': '关闭会话导航', onclick: () => this.close(true) }, icon('x'))),
       this.status, this.retry, this.rows, h('div.chat-find-pages', this.older, this.newer));
-    this.el = h('div.chat-navigation', h('div.chat-navigation-actions', { role: 'group', 'aria-label': '会话导航' }, this.searchBtn, this.outlineBtn), this.panel);
+    this.el = h('div.chat-navigation', h('div.chat-navigation-actions', { role: 'group', 'aria-label': '会话导航' }, this.searchBtn, this.outlineBtn, this.wideBtn), this.panel);
+    liveNavs.add(this);
+    this.chat?.el?.classList?.toggle?.('chat-wide', wide);
     for (const button of [this.searchBtn, this.outlineBtn]) button.addEventListener('pointerdown', () => { if (this.panel.hidden) this.rememberFocus(); });
     this.ime = createImeGuard(); this.unbindIme = bindImeGuard(this.query, this.ime);
     this.query.addEventListener('input', () => {
@@ -48,6 +78,31 @@ export class ChatNavigation {
     });
   }
   updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
+  toggleWide() {
+    const next = !this.wide;
+    writeWide(next);
+    for (const nav of liveNavs) nav.applyWide(next);
+  }
+  applyWide(wide) {
+    const next = !!wide;
+    this.wide = next;
+    this.chat?.el?.classList?.toggle?.('chat-wide', next);
+    if (this.wideBtn) {
+      const title = next ? '恢复自适应适中页宽' : '铺满当前窗格宽度';
+      this.wideBtn.setAttribute?.('aria-pressed', String(next));
+      this.wideBtn.title = title;
+      this.wideBtn.setAttribute?.('title', title);
+      const nextIcon = icon(next ? 'restore' : 'maximize');
+      if (this.wideIcon && typeof this.wideIcon.replaceWith === 'function') {
+        this.wideIcon.replaceWith(nextIcon);
+        this.wideIcon = nextIcon;
+      } else if (typeof this.wideBtn.replaceChildren === 'function') {
+        this.wideIcon = nextIcon;
+        this.wideBtn.replaceChildren(nextIcon, '铺满');
+      }
+    }
+    this.chat?.scheduleResizeInput?.();
+  }
   rememberFocus() {
     const el = document.activeElement;
     this.returnFocus = { el, start: el.selectionStart, end: el.selectionEnd };
@@ -187,5 +242,5 @@ export class ChatNavigation {
       text.replaceWith(...nodes);
     }
   }
-  dispose() { this.cancel(); this.unbindIme(); }
+  dispose() { liveNavs.delete(this); this.cancel(); this.unbindIme(); }
 }

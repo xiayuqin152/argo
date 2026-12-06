@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { createDOM } from './support/overlay-dom.mjs';
 import { isImage, imagePathTokens, previewKind, previewsPath, fileURL, referencedFiles, inlineURL, zoomTo, extractChatImagePaths, chatImageURL } from '../../js/images-model.js';
 
 test('terminal image tokens preserve quoted spaces, Unicode, locations and cell offsets', () => {
@@ -172,4 +175,324 @@ test('chatImageURL builds Mode A and Mode B URLs for local and remote hosts with
     assert.throws(() => chatImageURL({ hostID: 'self', terminal: 't1', offset: 0, item: 'u1:0', index: 0, path: '/tmp/a.png' }));
     assert.throws(() => chatImageURL({ hostID: undefined, terminal: 't1', offset: 0, path: '/tmp/a.png' }), { code: 'host_missing' });
   } finally { setActiveHost(SELF_HOST); }
+});
+
+async function loadImagesHarness({ nativeShell = true } = {}) {
+  const dom = createDOM();
+  dom.document.head = dom.document.createElement('head');
+  dom.document.prepend(dom.document.head);
+  const readJs = (name) => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
+  const imagesSrc = readJs('images.js');
+  const utilSrc = readJs('util.js');
+  let nowMs = 1_700_000_000_000;
+  class FakeDate extends Date {
+    static now() { return nowMs; }
+  }
+  const posts = [];
+  const copied = [];
+  const busEvents = [];
+  const scrollCalls = [];
+  const origScrollIntoView = dom.Node.prototype.scrollIntoView;
+  dom.Node.prototype.scrollIntoView = function (arg) {
+    scrollCalls.push({ node: this, arg });
+    return origScrollIntoView.call(this, arg);
+  };
+  let activeModal = null;
+  const openModals = [];
+  const context = vm.createContext({
+    console,
+    Date: FakeDate,
+    document: dom.document,
+    Node: dom.Node,
+    window: Object.assign(dom.window, { innerWidth: 1200, innerHeight: 900 }),
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+  });
+  const modules = new Map();
+  async function load(specifier) {
+    if (modules.has(specifier)) return modules.get(specifier);
+    let mod;
+    if (specifier === './images.js') mod = new vm.SourceTextModule(imagesSrc, { context, identifier: new URL('../../js/images.js', import.meta.url).pathname });
+    else if (specifier === './util.js') mod = new vm.SourceTextModule(utilSrc, { context, identifier: new URL('../../js/util.js', import.meta.url).pathname });
+    else if (specifier === './artifact-native.js') mod = new vm.SyntheticModule(['nativeArtifact'], function () {
+      this.setExport('nativeArtifact', async (op, payload) => { copied.push({ op, payload }); });
+    }, { context });
+    else if (specifier === './state.js') mod = new vm.SyntheticModule(['app'], function () {
+      this.setExport('app', { wsId: 'w1', ui: { ctx: 'c1' }, home: '/home/u', ws: null });
+    }, { context });
+    else if (specifier === './ui.js') mod = new vm.SyntheticModule(['modal', 'toastError'], function () {
+      this.setExport('modal', (opts) => new Promise((resolve) => {
+        const heading = dom.document.createElement('h2');
+        heading.textContent = opts.title;
+        const header = dom.document.createElement('header');
+        header.append(heading);
+        const bodyWrap = dom.document.createElement('div');
+        bodyWrap.className = 'body';
+        bodyWrap.append(opts.body);
+        const box = dom.document.createElement('div');
+        box.className = 'dialog';
+        box.append(header, bodyWrap);
+        dom.document.getElementById('overlays').append(box);
+        const close = (v = null) => {
+          box.remove();
+          opts.onDispose?.(v);
+          activeModal = null;
+          resolve(v);
+        };
+        const ctl = { box, close };
+        opts.init?.(ctl);
+        activeModal = { opts, box, heading, close };
+        openModals.push(activeModal);
+      }));
+      this.setExport('toastError', () => {});
+    }, { context });
+    else if (specifier === './bridge.js') mod = new vm.SyntheticModule(['post', 'inNativeShell'], function () {
+      this.setExport('post', (msg) => posts.push(msg));
+      this.setExport('inNativeShell', () => nativeShell);
+    }, { context });
+    else if (specifier === './images-model.js') mod = new vm.SyntheticModule(['isImage', 'previewKind', 'fileURL', 'inlineURL', 'referencedFiles', 'zoomTo'], function () {
+      this.setExport('isImage', isImage);
+      this.setExport('previewKind', previewKind);
+      this.setExport('fileURL', (f, img = true, opts = {}) => {
+        const q = `?ws=${encodeURIComponent(f.ws || '')}&path=${encodeURIComponent(f.path || '')}`;
+        return (opts.leaf ? '/api/' : '/api/') + (img ? 'image' : 'artifact') + q;
+      });
+      this.setExport('inlineURL', inlineURL);
+      this.setExport('referencedFiles', referencedFiles);
+      this.setExport('zoomTo', zoomTo);
+    }, { context });
+    else if (specifier === './host-client.js') mod = new vm.SyntheticModule(['activeHostID', 'absoluteURL', 'clientFor'], function () {
+      this.setExport('activeHostID', () => 'self');
+      this.setExport('absoluteURL', (p) => 'http://127.0.0.1' + p);
+      this.setExport('clientFor', () => ({ leafPath: (p) => p }));
+    }, { context });
+    else if (specifier === './navigation.js') mod = new vm.SyntheticModule(['navigationIntent'], function () {
+      this.setExport('navigationIntent', () => () => true);
+    }, { context });
+    else if (specifier === './contexts.js') mod = new vm.SyntheticModule(['agentContext'], function () {
+      this.setExport('agentContext', () => 'c1');
+    }, { context });
+    else if (specifier === './data-preview.js') mod = new vm.SyntheticModule(['openDataPreview'], function () {
+      this.setExport('openDataPreview', async () => {});
+    }, { context });
+    else {
+      const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const all = [imagesSrc, utilSrc].join('\n');
+      const names = [...new Set([...all.matchAll(new RegExp(`(?:import|export)\\s+\\{([^}]+)\\}\\s+from\\s+'${escaped}'`, 'g'))]
+        .flatMap((m) => m[1].split(',').map((n) => n.trim().split(/\s+as\s+/)[0]).filter(Boolean)))];
+      mod = new vm.SyntheticModule(names, function () { for (const n of names) this.setExport(n, () => ''); }, { context });
+    }
+    modules.set(specifier, mod);
+    if (mod instanceof vm.SourceTextModule) await mod.link(load);
+    return mod;
+  }
+  const mod = await load('./images.js');
+  await mod.evaluate();
+  const utilMod = modules.get('./util.js');
+  utilMod.namespace.bus.on('open-path', (p) => busEvents.push({ type: 'open-path', payload: p }));
+  utilMod.namespace.bus.on('code-image', (p) => busEvents.push({ type: 'code-image', payload: p }));
+  return {
+    dom,
+    images: mod.namespace,
+    posts,
+    copied,
+    busEvents,
+    scrollCalls,
+    get activeModal() { return activeModal; },
+    openModals,
+    advanceNow: (ms) => { nowMs += ms; },
+  };
+}
+
+test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zoom reset, active copy/open/drag, filmstrip, wheel/swipe, and cleanup', async () => {
+  const h = await loadImagesHarness({ nativeShell: true });
+  const { document, dispatch } = h.dom;
+  const keydownCount = () => (document.listeners.get('keydown') || []).length;
+  const baseKeydowns = keydownCount();
+
+  // 1. Single-image backwards compatibility omits counter, nav buttons, and filmstrip.
+  const singleDone = h.images.viewImage({ url: '/api/image?path=%2Ftmp%2Fsolo.png', path: '/tmp/solo.png', name: 'solo.png', ctx: 'c1', terminal: 't1' });
+  assert.ok(h.activeModal);
+  assert.equal(h.activeModal.opts.center, true);
+  assert.equal(h.activeModal.heading.textContent, 'solo.png');
+  assert.equal(h.activeModal.box.querySelector('.image-counter'), null);
+  assert.equal(h.activeModal.box.querySelector('.image-nav'), null);
+  assert.equal(h.activeModal.box.querySelector('.image-filmstrip'), null);
+  // Arrow keys do not preventDefault on single image; zoom keys still work.
+  assert.equal(dispatch(document.body, 'keydown', { key: 'ArrowRight' }).defaultPrevented, false);
+  const plusEv = dispatch(document.body, 'keydown', { key: '+' });
+  assert.equal(plusEv.defaultPrevented, true);
+  assert.equal(h.activeModal.box.querySelector('.image-tools output').textContent, '125%');
+  dispatch(document.body, 'keydown', { key: '0' });
+  assert.equal(h.activeModal.box.querySelector('.image-tools output').textContent, '100%');
+  h.activeModal.close();
+  await singleDone;
+  assert.equal(keydownCount(), baseKeydowns, 'single-image close removes keydown listener');
+
+  // 2. Multi-image gallery filters invalid items, maps index accurately, and supports full navigation.
+  const gallery = [
+    { url: 'https://evil.example/blocked.png', name: 'blocked.png' },
+    { url: '/api/terminals/t1/chat/image?offset=10&path=%2Ftmp%2Ffirst.png', leafUrl: '/api/terminals/t1/chat/image?offset=10&path=%2Ftmp%2Ffirst.png', path: '/tmp/first.png', name: 'first.png', ctx: 'c1', terminal: 't1' },
+    { url: '/api/terminals/t1/chat/image?offset=20&item=u1:0&index=0', leafUrl: '/api/terminals/t1/chat/image?offset=20&item=u1:0&index=0', name: 'inline-shot.png', ctx: 'c1', terminal: 't1' },
+    { url: '/api/terminals/t1/chat/image?offset=30&path=%2Ftmp%2Flast.webp', leafUrl: '/api/terminals/t1/chat/image?offset=30&path=%2Ftmp%2Flast.webp', path: '/tmp/last.webp', name: 'last.webp', ctx: 'c1', terminal: 't1' },
+  ];
+  // Pass raw index 2 -> after skipping invalid item 0, maps to valid index 1 ('inline-shot.png').
+  const multiDone = h.images.viewImage(gallery[2], { images: gallery, index: 2 });
+  const m = h.activeModal;
+  assert.ok(m);
+  assert.equal(m.opts.center, true);
+  const img = m.box.querySelector('.image-full');
+  const viewport = m.box.querySelector('.image-viewport');
+  const counter = m.box.querySelector('.image-counter');
+  const zoomOut = m.box.querySelector('.image-tools output');
+  const prevBtn = m.box.querySelector('.image-nav-prev');
+  const nextBtn = m.box.querySelector('.image-nav-next');
+  const filmButtons = m.box.querySelectorAll('.image-filmstrip-item');
+  const openCodeBtn = [...m.box.querySelectorAll('.image-tools button')].find((b) => b.textContent === '在 VS Code 打开');
+  const copyBtn = [...m.box.querySelectorAll('.image-tools button')].find((b) => b.textContent === '复制图片');
+
+  assert.equal(m.heading.textContent, 'inline-shot.png');
+  assert.equal(counter.textContent, '2 / 3');
+  assert.equal(img.getAttribute('src'), gallery[2].url);
+  assert.equal(prevBtn.disabled, false);
+  assert.equal(nextBtn.disabled, false);
+  assert.equal(filmButtons.length, 3);
+  assert.equal(filmButtons[1].getAttribute('aria-current'), 'true');
+  // Active item 1 has no path and no loaded canvas yet -> 在 VS Code 打开 disabled until load (and re-disabled on error).
+  assert.equal(openCodeBtn.disabled, true);
+  dispatch(img, 'error');
+  assert.equal(openCodeBtn.disabled, true);
+  assert.match(m.box.querySelector('.error-text').textContent, /无法读取/);
+
+  // Zoom in before sliding, then ArrowRight -> steps to index 2, resets zoom & error, updates title/counter/openCode.
+  dispatch(document.body, 'keydown', { key: '=' });
+  assert.equal(zoomOut.textContent, '125%');
+  h.scrollCalls.length = 0;
+  const rightEv = dispatch(document.body, 'keydown', { key: 'ArrowRight' });
+  assert.equal(rightEv.defaultPrevented, true);
+  assert.equal(m.heading.textContent, 'last.webp');
+  assert.equal(counter.textContent, '3 / 3');
+  assert.equal(img.getAttribute('src'), gallery[3].url);
+  assert.equal(zoomOut.textContent, '100%', 'slide resets zoom to 100%');
+  assert.equal(img.style.width, '');
+  assert.equal(img.style.maxWidth, '100%');
+  assert.equal(m.box.querySelector('.error-text').textContent, '', 'slide clears previous error text');
+  assert.equal(nextBtn.disabled, true, 'next button disabled at last item');
+  assert.equal(prevBtn.disabled, false);
+  assert.equal(filmButtons[2].getAttribute('aria-current'), 'true');
+  assert.equal(filmButtons[1].getAttribute('aria-current'), null);
+  assert.equal(h.scrollCalls.at(-1)?.node, filmButtons[2], 'goTo scrolls active filmstrip thumb into view');
+  assert.equal(openCodeBtn.disabled, false, 'path-backed active item enables VS Code open');
+
+  // Clamping past end stays at 3 / 3.
+  dispatch(document.body, 'keydown', { key: 'ArrowRight' });
+  assert.equal(counter.textContent, '3 / 3');
+
+  // Active copy, open-path, and dragstart reflect CURRENT item (index 2: last.webp), not initial slide!
+  copyBtn.click();
+  await Promise.resolve();
+  assert.equal(h.copied.at(-1).op, 'copy');
+  assert.equal(h.copied.at(-1).payload.url, gallery[3].leafUrl);
+  openCodeBtn.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.busEvents.at(-1))), { type: 'open-path', payload: { ctx: 'c1', path: '/tmp/last.webp', terminal: 't1' } });
+  dispatch(img, 'dragstart');
+  assert.equal(h.posts.at(-1).op, 'drag');
+  assert.equal(h.posts.at(-1).url, gallery[3].leafUrl);
+  assert.equal(h.posts.at(-1).name, 'last.webp');
+
+  // Modifier keys on ArrowLeft do NOT slide.
+  const metaLeft = dispatch(document.body, 'keydown', { key: 'ArrowLeft', metaKey: true });
+  assert.equal(metaLeft.defaultPrevented, false);
+  assert.equal(counter.textContent, '3 / 3');
+
+  // Home jumps to index 0 (first.png), End jumps to index 2 (last.webp), filmstrip click jumps to index 1.
+  dispatch(document.body, 'keydown', { key: 'Home' });
+  assert.equal(counter.textContent, '1 / 3');
+  assert.equal(m.heading.textContent, 'first.png');
+  assert.equal(prevBtn.disabled, true);
+  dispatch(document.body, 'keydown', { key: 'ArrowLeft' });
+  assert.equal(counter.textContent, '1 / 3', 'clamped at start');
+  openCodeBtn.click();
+  assert.equal(h.busEvents.at(-1).payload.path, '/tmp/first.png');
+
+  dispatch(document.body, 'keydown', { key: 'End' });
+  assert.equal(counter.textContent, '3 / 3');
+  filmButtons[1].click();
+  assert.equal(counter.textContent, '2 / 3');
+  assert.equal(m.heading.textContent, 'inline-shot.png');
+  // Once raster image loads on a path-less item, 在 VS Code 打开 enables.
+  assert.equal(openCodeBtn.disabled, true);
+  img.naturalWidth = 100;
+  img.naturalHeight = 80;
+  dispatch(img, 'load');
+  assert.equal(openCodeBtn.disabled, false, 'loaded raster canvas enables VS Code open');
+
+  // Trackpad horizontal wheel steps once and enforces 280ms cooldown.
+  const w1 = dispatch(viewport, 'wheel', { deltaX: 40, deltaY: 2 });
+  assert.equal(w1.defaultPrevented, true);
+  assert.equal(counter.textContent, '3 / 3');
+  // Immediate second flick within 280ms is suppressed (prevented, no step).
+  const w2 = dispatch(viewport, 'wheel', { deltaX: -40, deltaY: 2 });
+  assert.equal(w2.defaultPrevented, true);
+  assert.equal(counter.textContent, '3 / 3', 'cooldown suppresses rapid second wheel step');
+  h.advanceNow(300);
+  dispatch(viewport, 'wheel', { deltaX: -40, deltaY: 2 });
+  assert.equal(counter.textContent, '2 / 3', 'wheel steps again after 280ms cooldown');
+  // Wheel swipe does NOT step while zoomed in (zoom !== 1).
+  dispatch(document.body, 'keydown', { key: '+' });
+  h.advanceNow(300);
+  dispatch(viewport, 'wheel', { deltaX: -40, deltaY: 2 });
+  assert.equal(counter.textContent, '2 / 3', 'zoomed viewport does not hijack horizontal pan');
+  dispatch(document.body, 'keydown', { key: '0' });
+
+  // Touch swipe steps; mouse drag does not trigger touch swipe.
+  dispatch(viewport, 'pointerdown', { pointerType: 'mouse', pointerId: 1, clientX: 200, clientY: 100 });
+  dispatch(viewport, 'pointerup', { pointerType: 'mouse', pointerId: 1, clientX: 100, clientY: 100 });
+  assert.equal(counter.textContent, '2 / 3', 'mouse drag ignored by swipe handler');
+  dispatch(viewport, 'pointerdown', { pointerType: 'touch', pointerId: 2, clientX: 200, clientY: 100 });
+  dispatch(viewport, 'pointerup', { pointerType: 'touch', pointerId: 2, clientX: 280, clientY: 110 });
+  assert.equal(counter.textContent, '1 / 3', 'touch swipe right goes to previous image');
+
+  // Closing modal removes keydown listener completely.
+  m.close();
+  await multiDone;
+  assert.equal(keydownCount(), baseKeydowns, 'all keydown listeners cleaned up on modal close');
+  assert.equal(dispatch(document.body, 'keydown', { key: 'ArrowRight' }).defaultPrevented, false);
+
+  // 2b. Shorthand file.images + file.index works and clamps out-of-range index.
+  const shorthandDone = h.images.viewImage({
+    images: [
+      { url: '/api/image?path=%2Ftmp%2Fx.png', path: '/tmp/x.png', name: 'x.png' },
+      { url: '/api/image?path=%2Ftmp%2Fy.png', path: '/tmp/y.png', name: 'y.png' },
+    ],
+    index: 99,
+  });
+  assert.equal(h.activeModal.heading.textContent, 'y.png');
+  assert.equal(h.activeModal.box.querySelector('.image-counter').textContent, '2 / 2');
+  h.activeModal.close();
+  await shorthandDone;
+  assert.equal(keydownCount(), baseKeydowns);
+
+  // 3. messageImages wires gallery { images, index } and strip arrow-key focus navigation.
+  const strip = h.images.messageImages('/repo/a.png /repo/b.png', [{ type: 'image/png', data: 'YWJj' }], { ws: 'w1', cwd: '/repo', ctx: 'c1', terminal: 't1' });
+  document.body.append(strip);
+  const thumbs = strip.querySelectorAll('button.image-thumb');
+  assert.equal(thumbs.length, 3);
+  thumbs[0].focus();
+  assert.equal(document.activeElement, thumbs[0]);
+  const stripRight = dispatch(thumbs[0], 'keydown', { key: 'ArrowRight' });
+  assert.equal(stripRight.defaultPrevented, true);
+  assert.equal(document.activeElement, thumbs[1], 'ArrowRight moves focus to next message-images thumb');
+  dispatch(thumbs[1], 'keydown', { key: 'ArrowLeft' });
+  assert.equal(document.activeElement, thumbs[0], 'ArrowLeft moves focus back to previous message-images thumb');
+
+  thumbs[1].click();
+  assert.ok(h.activeModal);
+  assert.equal(h.activeModal.box.querySelector('.image-counter').textContent, '2 / 3');
+  assert.equal(h.activeModal.heading.textContent, 'b.png');
+  dispatch(document.body, 'keydown', { key: 'ArrowRight' });
+  assert.equal(h.activeModal.box.querySelector('.image-counter').textContent, '3 / 3');
+  h.activeModal.close();
+  strip.remove();
 });

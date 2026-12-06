@@ -1,5 +1,5 @@
 import { nativeArtifact } from './artifact-native.js';
-import { h, bus, basename, asset, ensureStylesheet } from './util.js';
+import { h, icon, bus, basename, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { modal, toastError } from './ui.js';
 import { post, inNativeShell } from './bridge.js';
@@ -68,9 +68,36 @@ function imgDataURL(img) {
   catch { return null; }
 }
 
-function dragOut(el, file, src) {
+function imageTitle(file) {
+  return file?.name || (file?.path ? basename(file.path) : 'Agent 截图');
+}
+
+const STRIP_IMAGE_SEL = 'button.chat-attachment-preview, button.chat-image-thumb, button.image-thumb';
+function handleStripArrowNav(container, e) {
+  if (!container || !e || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const current = e.target?.closest?.(STRIP_IMAGE_SEL);
+  if (!current || !container.contains?.(current)) return;
+  if (typeof container.querySelectorAll !== 'function') return;
+  const items = [...container.querySelectorAll(STRIP_IMAGE_SEL)].filter((el) => !el.disabled && !el.hidden);
+  const i = items.indexOf(current);
+  if (i < 0 || items.length < 2) return;
+  const nextIndex = Math.max(0, Math.min(items.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1)));
+  e.preventDefault();
+  e.stopPropagation();
+  if (nextIndex === i) return;
+  const target = items[nextIndex];
+  target.focus();
+  target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+}
+
+function dragOut(el, fileOrFn, srcOrFn) {
   el.draggable = true;
   el.addEventListener('dragstart', (e) => {
+    const file = typeof fileOrFn === 'function' ? fileOrFn() : fileOrFn;
+    const src = typeof srcOrFn === 'function' ? srcOrFn() : srcOrFn;
+    if (!file || !src) return;
     const leaf = imageLeafURL(file);
     const name = imageName(file);
     if (inNativeShell()) {
@@ -108,43 +135,294 @@ async function copyImage(file, src, img) {
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
 }
 
-export async function viewImage(file) {
+const WHEEL_STEP_COOLDOWN_MS = 280;
+
+export async function viewImage(file, opts = {}) {
   ensureStylesheet('images', asset('/css/images.css'));
-  file = onHost(file);
   leaveImage();
-  const src = imageSrc(file);
-  if (!src) throw new Error('无效的图片');
-  const title = file.name || (file.path ? basename(file.path) : 'Agent 截图');
-  const img = h('img.image-full', { src, alt: title });
-  dragOut(img, file, src);
+  const rawList = Array.isArray(opts?.images) ? opts.images
+    : Array.isArray(file?.images) ? file.images
+      : null;
+  const hasExplicitIndex = Number.isInteger(opts?.index) || Number.isInteger(file?.index);
+  const rawIndex = Number.isInteger(opts?.index) ? opts.index
+    : Number.isInteger(file?.index) ? file.index
+      : 0;
+  const hostFallback = file?.hostID || activeHostID();
+  const items = [];
+  let mappedIndex = -1;
+  if (rawList && rawList.length) {
+    for (let i = 0; i < rawList.length; i++) {
+      const raw = rawList[i];
+      if (!raw || typeof raw !== 'object') continue;
+      const normalized = onHost({ ...raw, hostID: raw.hostID || hostFallback });
+      const src = imageSrc(normalized);
+      if (!src) continue;
+      if (i === rawIndex) mappedIndex = items.length;
+      items.push({ file: normalized, src, title: imageTitle(normalized) });
+    }
+  }
+  if (!items.length && file && typeof file === 'object') {
+    const normalized = onHost(file);
+    const src = imageSrc(normalized);
+    if (src) items.push({ file: normalized, src, title: imageTitle(normalized) });
+  }
+  if (!items.length) throw new Error('无效的图片');
+
+  let index;
+  if (mappedIndex >= 0) {
+    index = mappedIndex;
+  } else if (rawList && rawList.length) {
+    if (!hasExplicitIndex && file && typeof file === 'object') {
+      const fSrc = imageSrc(onHost(file));
+      const found = fSrc ? items.findIndex((it) => it.src === fSrc) : -1;
+      index = found >= 0 ? found : 0;
+    } else {
+      index = Math.max(0, Math.min(items.length - 1, rawIndex));
+    }
+  } else {
+    index = 0;
+  }
+
+  const multi = items.length > 1;
+  const current = () => items[index];
+  const currentFile = () => current().file;
+  const currentSrc = () => current().src;
+
   let zoom = 1;
+  let imgFailed = false;
+  let heading = null;
+  let dialogBox = null;
+  let lastWheelStepAt = 0;
+  let swipe = null;
+
+  const img = h('img.image-full', { src: currentSrc(), alt: current().title });
+  dragOut(img, currentFile, currentSrc);
+
   const label = h('output', '100%');
-  const setZoom = (v) => { zoom = zoomTo(v); img.style.width = (Math.min(img.naturalWidth || 1, viewport.clientWidth || img.naturalWidth || 1) * zoom) + 'px'; img.style.maxWidth = 'none'; label.textContent = Math.round(zoom * 100) + '%'; };
-  const act = (text, fn) => h('button.btn.sm', { type: 'button', onclick: fn }, text);
+  const counter = multi ? h('span.image-counter', { 'aria-live': 'polite' }, `${index + 1} / ${items.length}`) : null;
   const error = h('p.error-text', { role: 'status' });
-  img.addEventListener('error', () => { error.textContent = '图片无法读取，临时路径可能已过期或文件已移走。'; });
-  const tools = h('div.image-tools', act('−', () => setZoom(zoom / 1.25)), label, act('+', () => setZoom(zoom * 1.25)), act('适合窗口', () => { img.style.width = ''; img.style.maxWidth = '100%'; zoom = 1; label.textContent = '100%'; }),
-    act('复制图片', async () => { try { await copyImage(file, src, img); } catch (e) { toastError('', e); } }),
-    act('在 VS Code 打开', () => {
-      if (file.path) bus.emit('open-path', { ctx: file.ctx, path: file.path, terminal: file.terminal });
-      else {
-        const image = src.startsWith('data:') ? src : imgDataURL(img);
-        if (image) bus.emit('code-image', { ctx: file.ctx, image });
+
+  const resetZoom = () => {
+    zoom = 1;
+    img.style.width = '';
+    img.style.maxWidth = '100%';
+    label.textContent = '100%';
+  };
+  const setZoom = (v) => {
+    zoom = zoomTo(v);
+    img.style.width = (Math.min(img.naturalWidth || 1, viewport.clientWidth || img.naturalWidth || 1) * zoom) + 'px';
+    img.style.maxWidth = 'none';
+    label.textContent = Math.round(zoom * 100) + '%';
+  };
+  const act = (text, fn) => h('button.btn.sm', { type: 'button', onclick: fn }, text);
+  const openCodeBtn = act('在 VS Code 打开', () => {
+    const f = currentFile();
+    const s = currentSrc();
+    if (f.path) bus.emit('open-path', { ctx: f.ctx, path: f.path, terminal: f.terminal });
+    else {
+      const image = s.startsWith('data:') ? s : imgDataURL(img);
+      if (image) bus.emit('code-image', { ctx: f.ctx, image });
+    }
+  });
+  const syncOpenCode = () => {
+    const f = currentFile();
+    const s = currentSrc();
+    const canOpen = !!(f.path || s.startsWith('data:') || (!imgFailed && img.naturalWidth > 0 && img.naturalHeight > 0));
+    openCodeBtn.disabled = !canOpen;
+  };
+  img.addEventListener('load', () => {
+    if (img.getAttribute('src') !== currentSrc()) return;
+    imgFailed = false;
+    error.textContent = '';
+    syncOpenCode();
+  });
+  img.addEventListener('error', () => {
+    if (img.getAttribute('src') !== currentSrc()) return;
+    imgFailed = true;
+    error.textContent = '图片无法读取，临时路径可能已过期或文件已移走。';
+    syncOpenCode();
+  });
+
+  const prevBtn = multi ? h('button.image-nav.image-nav-prev', {
+    type: 'button',
+    'aria-label': '上一张图片',
+    title: '上一张 (←)',
+    onclick: () => step(-1),
+  }, icon('back')) : null;
+  const nextBtn = multi ? h('button.image-nav.image-nav-next', {
+    type: 'button',
+    'aria-label': '下一张图片',
+    title: '下一张 (→)',
+    onclick: () => step(1),
+  }, icon('chevron')) : null;
+
+  let filmButtons = [];
+  let filmstrip = null;
+  if (multi) {
+    filmButtons = items.map((it, i) => {
+      const thumbImg = h('img', { src: it.src, alt: it.title, loading: 'lazy', decoding: 'async' });
+      const btn = h('button.image-filmstrip-item', {
+        type: 'button',
+        title: it.title,
+        'aria-label': `第 ${i + 1} 张：${it.title}`,
+        onclick: () => goTo(i),
+      }, thumbImg);
+      thumbImg.addEventListener('error', () => btn.classList.add('image-filmstrip-failed'), { once: true });
+      return btn;
+    });
+    filmstrip = h('div.image-filmstrip', { role: 'group', 'aria-label': '图片缩略图列表' }, ...filmButtons);
+  }
+
+  const syncNav = (scrollThumb = true) => {
+    if (!multi) return;
+    prevBtn.disabled = index <= 0;
+    nextBtn.disabled = index >= items.length - 1;
+    filmButtons.forEach((btn, i) => {
+      if (i === index) btn.setAttribute('aria-current', 'true');
+      else btn.removeAttribute('aria-current');
+    });
+    if (scrollThumb) filmButtons[index]?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  };
+
+  const goTo = (nextIndex) => {
+    const clamped = Math.max(0, Math.min(items.length - 1, nextIndex));
+    if (clamped === index) return false;
+    index = clamped;
+    const item = current();
+    imgFailed = false;
+    resetZoom();
+    viewport.scrollLeft = 0;
+    viewport.scrollTop = 0;
+    error.textContent = '';
+    img.setAttribute('src', item.src);
+    img.setAttribute('alt', item.title);
+    if (heading) heading.textContent = item.title;
+    if (counter) counter.textContent = `${index + 1} / ${items.length}`;
+    syncNav(true);
+    syncOpenCode();
+    return true;
+  };
+  const step = (delta) => goTo(index + delta);
+
+  const tools = h('div.image-tools',
+    act('−', () => setZoom(zoom / 1.25)),
+    label,
+    act('+', () => setZoom(zoom * 1.25)),
+    act('适合窗口', resetZoom),
+    counter,
+    act('复制图片', async () => { try { await copyImage(currentFile(), currentSrc(), img); } catch (e) { toastError('', e); } }),
+    openCodeBtn,
+    h('span.sub', inNativeShell() ? '拖动图片可导出到 Finder / 飞书' : '可拖动或下载图片'));
+
+  const viewport = h('div.image-viewport', {
+    onwheel: (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
+        return;
       }
-    }), h('span.sub', inNativeShell() ? '拖动图片可导出到 Finder / 飞书' : '可拖动或下载图片'));
-  const viewport = h('div.image-viewport', { onwheel: (e) => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)); } } }, img);
+      if (!multi || zoom !== 1) return;
+      const ax = Math.abs(e.deltaX || 0);
+      const ay = Math.abs(e.deltaY || 0);
+      if (ax > ay * 1.2 && ax > 25) {
+        e.preventDefault();
+        const now = Date.now();
+        if (now - lastWheelStepAt < WHEEL_STEP_COOLDOWN_MS) return;
+        if (step(e.deltaX > 0 ? 1 : -1)) lastWheelStepAt = now;
+      }
+    },
+    onpointerdown: (e) => {
+      if (!multi || zoom !== 1) return;
+      if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
+      swipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    },
+    onpointerup: (e) => {
+      if (!swipe || e.pointerId !== swipe.id) return;
+      const dx = e.clientX - swipe.x;
+      const dy = e.clientY - swipe.y;
+      swipe = null;
+      if (!multi || zoom !== 1) return;
+      if (Math.abs(dx) > 50 && Math.abs(dy) < 80) step(dx < 0 ? 1 : -1);
+    },
+    onpointercancel: (e) => {
+      if (swipe && e.pointerId === swipe.id) swipe = null;
+    },
+  }, img);
+
+  const viewportWrap = h('div.image-viewport-wrap', viewport, prevBtn, nextBtn);
+  const viewer = h('div.image-viewer', tools, error, viewportWrap, filmstrip);
+
+  syncNav(false);
+  syncOpenCode();
+
+  const onKeyDown = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (dialogBox) {
+      const overlays = typeof document !== 'undefined' ? document.getElementById?.('overlays') : null;
+      if (overlays?.querySelector?.('.menu')) return;
+      const dialogs = overlays?.querySelectorAll?.('.dialog');
+      if (dialogs?.length && dialogs[dialogs.length - 1] !== dialogBox) return;
+    }
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    if (e.key === 'ArrowLeft') {
+      if (multi) { e.preventDefault(); e.stopPropagation(); step(-1); }
+    } else if (e.key === 'ArrowRight') {
+      if (multi) { e.preventDefault(); e.stopPropagation(); step(1); }
+    } else if (e.key === 'Home') {
+      if (multi) { e.preventDefault(); e.stopPropagation(); goTo(0); }
+    } else if (e.key === 'End') {
+      if (multi) { e.preventDefault(); e.stopPropagation(); goTo(items.length - 1); }
+    } else if (e.key === '+' || e.key === '=') {
+      e.preventDefault(); e.stopPropagation(); setZoom(zoom * 1.25);
+    } else if (e.key === '-') {
+      e.preventDefault(); e.stopPropagation(); setZoom(zoom / 1.25);
+    } else if (e.key === '0') {
+      e.preventDefault(); e.stopPropagation(); resetZoom();
+    }
+  };
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    document.removeEventListener?.('keydown', onKeyDown, true);
+  };
+
+  document.addEventListener?.('keydown', onKeyDown, true);
   bus.emit('overlay', true);
-  try { await modal({ title, body: h('div.image-viewer', tools, error, viewport), init: ({ box }) => box.classList.add('image-dialog') }); }
-  finally { bus.emit('overlay', false); }
+  try {
+    await modal({
+      title: current().title,
+      body: viewer,
+      center: true,
+      init: ({ box }) => {
+        dialogBox = box;
+        box.classList.add('image-dialog');
+        heading = box.querySelector('header h2');
+        syncNav(true);
+        syncOpenCode();
+      },
+      onDispose: cleanup,
+    });
+  } finally {
+    cleanup();
+    bus.emit('overlay', false);
+  }
 }
 
 export function messageImages(text, images, file) {
   ensureStylesheet('images', asset('/css/images.css'));
   file = onHost(file);
   const box = h('div.message-images');
+  box.addEventListener('keydown', (e) => handleStripArrowNav(box, e));
+  const gallery = [];
   const add = (f, src, alt) => {
+    const idx = gallery.length;
+    gallery.push(f);
     const img = h('img', { src, alt, loading: 'lazy' });
-    const button = h('button.image-thumb', { type: 'button', title: '点击放大；拖动导出', onclick: () => viewImage(f) }, img);
+    const button = h('button.image-thumb', { type: 'button', title: '点击放大；拖动导出', onclick: () => viewImage(f, { images: gallery, index: idx }) }, img);
     img.addEventListener('error', () => { button.classList.add('image-unavailable'); button.title = '图片无法读取或授权已过期'; });
     dragOut(img, f, src); box.append(button);
   };
