@@ -73,6 +73,7 @@
   --scrim: #00000052;
   --wash: rgba(0, 0, 0, .05);
   --shadow-floating: 0 10px 24px #00000024;
+  --shadow-rail-card: 0 1px 3px rgba(0, 0, 0, .05), 0 10px 28px rgba(0, 0, 0, .12);
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, .14);
   --shadow-note: 0 2px 8px rgba(0, 0, 0, .12);
   --shadow-pop: 0 8px 24px #00000026;

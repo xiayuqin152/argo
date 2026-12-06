@@ -1,18 +1,24 @@
-// Compact user-message side rail for Chat UI (agent-chat.js).
+// Persona-style left-gutter user-message navigator for Chat UI (agent-chat.js).
 //
-// Reuses agentrail-model.js windowing, preview and auto-turn helpers and the
-// .agent-rail* chrome. Zero bus subscriptions, zero ResizeObserver, zero
-// polling timers: lifecycle, visibility, resize and item updates are driven
-// directly by AgentChat hooks.
-import { h } from './util.js';
+// Zero bus subscriptions, zero ResizeObserver, zero polling timers: lifecycle,
+// visibility, resize and item updates are driven directly by AgentChat hooks.
+import { h, icon } from './util.js';
 import { copyText } from './clipboard.js';
-import { MAX_TICKS, compactWindow, previewText, autoLabel, normalizeUserTurns } from './agentrail-model.js';
+import { previewText, autoLabel, normalizeUserTurns } from './agentrail-model.js';
 
-const SLOT_PX = 12;
-const RAIL_PAD = 8;
-const PREVIEW_LEAVE_MS = 300;
+const TICK_PITCH = 9;
+const MAX_CHAT_TICKS = 200;
+const PAGE_STEP = 12;
+const PREVIEW_LEAVE_MS = 180;
+const WHEEL_HOLD_MS = 1200;
 const FIRST_TURN = '已经是第一条用户消息';
 const TICK_KEYS = '；按 C 复制全文，I 放进输入框';
+
+const ATTACHED_BLOCK_RE = /<attached_images>[\s\S]*?<\/attached_images>/gi;
+const ATTACHMENT_LINE_PREFIXES = ['请用 Read查看图片：', '请用图片查看工具查看图片：'];
+const MD_HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const MD_IMAGE_RE = /!\[((?:\\.|[^\]\\\r\n])*)\]\([ \t]*(?:<[^>\r\n]*>|(?:[^\s()\r\n]|\([^\s()\r\n]*\))*)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
+const MD_LINK_RE = /\[((?:\\.|[^\]\\\r\n])*)\]\([ \t]*(?:<[^>\r\n]*>|(?:[^\s()\r\n]|\([^\s()\r\n]*\))*)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
 
 function setAttr(el, name, value) {
   if (el.getAttribute(name) !== value) el.setAttribute(name, value);
@@ -32,9 +38,138 @@ function sameChatTurns(a, b) {
       || a[i].id !== b[i].id
       || a[i].offset !== b[i].offset
       || a[i].text !== b[i].text
+      || a[i].answer !== b[i].answer
       || a[i].by !== b[i].by) return false;
   }
   return true;
+}
+
+// Persona's Gaussian bell-curve mark geometry for left-gutter pill ticks.
+export function navRailMark(posInShown, shownCount, currentPos, previewPos, { isArgo = false, maxPeak = null } = {}) {
+  const isCurrent = currentPos !== null && currentPos !== undefined && posInShown === currentPos;
+  const isPreview = previewPos !== null && previewPos !== undefined && posInShown === previewPos;
+  let width;
+  let height;
+  let opacity;
+  let state;
+  if (previewPos === null || previewPos === undefined) {
+    if (isCurrent) {
+      width = 16;
+      height = 2;
+      opacity = 1;
+      state = 'current';
+    } else {
+      width = 7;
+      height = 1.5;
+      opacity = 0.45;
+      state = 'idle';
+    }
+  } else {
+    const sigma = Math.min(1.5, Math.max(0.5, (Math.max(1, shownCount) - 1) / 2));
+    const bell = Math.exp(-((posInShown - previewPos) ** 2) / (2 * sigma * sigma));
+    const basePeak = previewPos === currentPos ? 28 : 22;
+    const peak = Number.isFinite(maxPeak) ? Math.min(basePeak, maxPeak) : basePeak;
+    width = 7 + (peak - 7) * bell;
+    height = isPreview ? (isCurrent ? 2.5 : 2) : 1.5;
+    opacity = isPreview ? 1 : (isCurrent ? Math.max(0.68, 0.45 + 0.22 * bell) : (0.45 + 0.22 * bell));
+    state = isPreview ? 'preview' : 'wave';
+  }
+  if (isArgo) width *= 0.65;
+  return {
+    width: Number(width.toFixed(1)),
+    height,
+    opacity: Number(opacity.toFixed(2)),
+    isCurrent,
+    isPreview,
+    state,
+  };
+}
+
+function isMarkdownFenceLine(line) {
+  if (line.startsWith('```')) return !line.replace(/^`+/, '').includes('`');
+  if (line.startsWith('~~~')) return !line.replace(/^~+/, '').includes('~');
+  return false;
+}
+
+function isMarkdownHorizRule(line) {
+  const compact = line.replace(/[ \t]+/g, '');
+  return compact.length >= 3 && (/^-+$/.test(compact) || /^\*+$/.test(compact) || /^_+$/.test(compact));
+}
+
+function isMarkdownTableSep(line) {
+  if (!line.includes('|') || !line.includes('-')) return false;
+  let dashes = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '-') dashes++;
+    else if (c !== '|' && c !== ':' && c !== ' ' && c !== '\t') return false;
+  }
+  return dashes >= 3;
+}
+
+export function plainMarkdownExcerpt(raw, max = 220) {
+  let s = String(raw || '');
+  if (!s.trim()) return '';
+  if (s.includes('<!--')) s = s.replace(MD_HTML_COMMENT_RE, ' ');
+  s = s.replace(/\r\n?/g, '\n');
+  if (s.includes('[')) {
+    if (s.includes('![')) s = s.replace(MD_IMAGE_RE, '$1');
+    s = s.replace(MD_LINK_RE, '$1');
+  }
+  const kept = [];
+  for (const rawLine of s.split('\n')) {
+    let line = rawLine.trim();
+    while (line) {
+      const prev = line;
+      while (line.startsWith('>')) line = line.slice(1).replace(/^[ \t]+/, '');
+      if (!line || isMarkdownFenceLine(line) || isMarkdownHorizRule(line) || isMarkdownTableSep(line)) {
+        line = '';
+        break;
+      }
+      line = line.replace(/^[-*+][ \t]+(?:\[[ xX]\][ \t]+)?/, '');
+      line = line.replace(/^#{1,6}(?:[ \t]+|$)/, '');
+      line = line.trim();
+      if (line === prev) break;
+    }
+    if (line) kept.push(line);
+  }
+  if (!kept.length) return '';
+  const joined = kept.join(' ').replace(/[*`]/g, '').replace(/\s+/g, ' ').trim();
+  return joined ? previewText(joined, max) : '';
+}
+
+export function cleanTurnText(raw) {
+  const src = String(raw || '').replace(/\r\n?/g, '\n');
+  let hadImageBoilerplate = false;
+  const noAttached = src.replace(ATTACHED_BLOCK_RE, () => {
+    hadImageBoilerplate = true;
+    return '';
+  });
+  const questionLines = [];
+  const quoteLines = [];
+  for (const rawLine of noAttached.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (ATTACHMENT_LINE_PREFIXES.some((p) => trimmed.startsWith(p))) {
+      hadImageBoilerplate = true;
+      continue;
+    }
+    if (trimmed.startsWith('>')) {
+      const q = trimmed.replace(/^>+\s*/, '').trim();
+      if (q) quoteLines.push(q);
+      continue;
+    }
+    questionLines.push(trimmed);
+  }
+  const lines = questionLines.length ? questionLines : quoteLines;
+  if (!lines.length) {
+    if (hadImageBoilerplate) return { title: '[图片]', rest: '' };
+    return { title: '', rest: '' };
+  }
+  return {
+    title: previewText(lines[0], 140),
+    rest: lines.length > 1 ? previewText(lines.slice(1).join(' '), 220) : '',
+  };
 }
 
 export function normalizeChatTurns(list) {
@@ -47,6 +182,7 @@ export function normalizeChatTurns(list) {
     meta.set(nativeId, {
       id: id || nativeId,
       offset: Number.isFinite(t?.offset) ? t.offset : null,
+      answer: typeof t?.answer === 'string' ? t.answer : '',
       mergedIds: Array.isArray(t?.mergedIds) ? t.mergedIds : null,
     });
     raw.push({ ...t, nativeId });
@@ -57,6 +193,7 @@ export function normalizeChatTurns(list) {
       ...turn,
       id: m?.id || turn.nativeId,
       offset: m?.offset ?? null,
+      answer: m?.answer || '',
       ...(m?.mergedIds ? { mergedIds: m.mergedIds } : {}),
     };
   });
@@ -64,7 +201,8 @@ export function normalizeChatTurns(list) {
 
 function turnWhat(turn) {
   if (turn.by === 'argo') return `${autoLabel(turn)}（不是你发的）`;
-  return `用户消息：${previewText(turn.text, 60) || '（无文字内容）'}`;
+  const cleaned = cleanTurnText(turn.text).title;
+  return `用户消息：${previewText(cleaned || turn.text, 60) || '（无文字内容）'}`;
 }
 
 export class ChatRail {
@@ -72,8 +210,7 @@ export class ChatRail {
     this.chat = chat;
     this.turns = [];
     this.shown = [];
-    this.cap = MAX_TICKS;
-    this.windowStart = null;
+    this.cap = MAX_CHAT_TICKS;
     this.focusIndex = null;
     this.activeIndex = null;
     this.currentIndex = null;
@@ -92,44 +229,64 @@ export class ChatRail {
     this.lastEventRev = '';
     this.leaveTimer = 0;
     this.scrollFrame = 0;
+    this.dragFrame = 0;
+    this.hovered = false;
+    this.wheelUntil = 0;
+    this.drag = null;
+    this.suppressClick = false;
     this.jumpLock = false;
     this.jumping = 0;
     this.jumpSeq = 0;
     this.jumpUnlockFrame = 0;
     this.lastJumpScrollTop = undefined;
 
+    this.track = h('div.chat-rail-track');
     this.status = h('div.sr-only', { role: 'status', 'aria-live': 'polite' });
-    this.preview = h('div.agent-rail-preview', { hidden: true });
+    this.preview = h('div.agent-rail-preview.chat-rail-preview', { hidden: true });
     this.el = h('div.agent-rail.chat-rail', {
       role: 'group', tabindex: '0', 'aria-label': '用户消息', 'aria-orientation': 'vertical',
-    }, this.preview, this.status);
+    }, this.track, this.preview, this.status);
     this.el.hidden = true;
     this.el.dataset.state = 'hidden';
 
     this.el.addEventListener('pointerleave', () => {
+      this.hovered = false;
       clearTimeout(this.leaveTimer);
       this.leaveTimer = setTimeout(() => {
         this.leaveTimer = 0;
-        if (!this.disposed && !this.el.contains(document.activeElement)) this.close();
+        if (!this.disposed && !this.drag && !this.el.contains(document.activeElement)) this.close();
       }, PREVIEW_LEAVE_MS);
     });
     this.el.addEventListener('pointerenter', () => {
+      this.hovered = true;
       clearTimeout(this.leaveTimer);
       this.leaveTimer = 0;
     });
     this.el.addEventListener('focusout', (e) => {
-      if (!this.el.contains(e.relatedTarget)) this.close();
+      if (!this.drag && !this.el.contains(e.relatedTarget) && !this.hovered) this.close();
     });
     this.el.addEventListener('keydown', (e) => this.onKeyDown(e));
-    this.el.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
+
+    this.track.addEventListener('scroll', () => {
+      if (!this.disposed && !this.preview.hidden) this.positionPreview();
+    }, { passive: true });
+    this.track.addEventListener('wheel', (e) => this.onTrackWheel(e), { passive: false });
+    this.track.addEventListener('pointerdown', (e) => this.onTrackPointerDown(e));
+    this.track.addEventListener('pointermove', (e) => this.onTrackPointerMove(e));
+    this.track.addEventListener('pointerup', (e) => this.onTrackPointerUp(e));
+    this.track.addEventListener('pointercancel', () => this.onTrackPointerCancel());
+    this.track.addEventListener('lostpointercapture', () => {
+      if (this.drag) this.onTrackPointerCancel();
+    });
 
     this.onDocPointerDown = (e) => {
-      if (!this.el.contains(e.target)) this.close();
+      if (!this.drag && !this.el.contains(e.target)) this.close();
     };
     this.onDocKeyDown = (e) => {
       if (e.key === 'Escape' && this.el.contains(document.activeElement) && !this.preview.hidden) {
         e.preventDefault();
         e.stopPropagation();
+        this.stopDrag();
         this.close();
         this.el.focus();
       }
@@ -183,7 +340,6 @@ export class ChatRail {
     }
     this.visible = next;
     if (next) {
-      this.cap = this.computeCap();
       if (!this.remoteLoaded) this.applyTurns(this.turnsFromChat(), false);
       this.renderTicks();
       this.updateCurrentFromScroll();
@@ -193,6 +349,8 @@ export class ChatRail {
     } else {
       clearTimeout(this.leaveTimer);
       this.leaveTimer = 0;
+      this.hovered = false;
+      this.stopDrag();
       if (this.scrollFrame && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(this.scrollFrame);
         this.scrollFrame = 0;
@@ -211,18 +369,17 @@ export class ChatRail {
 
   onResize() {
     if (this.disposed || !this.visible) return;
-    const nextCap = this.computeCap();
-    if (nextCap === this.cap) return;
-    this.cap = nextCap;
-    if (this.windowStart !== null) {
-      this.windowStart = Math.min(this.windowStart, Math.max(0, this.turns.length - nextCap));
-    }
-    this.renderTicks();
+    this.updateMarkStyles();
+    if (!this.preview.hidden) this.positionPreview();
   }
 
   onSessionReset() {
     clearTimeout(this.leaveTimer);
     this.leaveTimer = 0;
+    this.hovered = false;
+    this.wheelUntil = 0;
+    this.stopDrag();
+    this.suppressClick = false;
     if (this.scrollFrame && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.scrollFrame);
       this.scrollFrame = 0;
@@ -245,11 +402,11 @@ export class ChatRail {
     this.lastEventRev = '';
     this.turns = [];
     this.shown = [];
-    this.windowStart = null;
     this.focusIndex = null;
     this.activeIndex = null;
     this.currentIndex = null;
     this.navIndex = null;
+    if (this.track) this.track.scrollTop = 0;
     this.close();
     this.visible = this.shouldBeVisible();
     this.renderTicks();
@@ -272,6 +429,7 @@ export class ChatRail {
         void this.loadTurns();
       } else {
         this.updateCurrentFromScroll();
+        if (this.activeIndex !== null && !this.preview.hidden) this.renderPreview(this.activeIndex);
       }
     }
   }
@@ -307,15 +465,28 @@ export class ChatRail {
     const groups = typeof this.chat.projection === 'function' ? this.chat.projection()?.groups : null;
     if (Array.isArray(groups)) {
       const users = [];
-      for (const g of groups) {
+      for (let i = 0; i < groups.length; i++) {
+        const g = groups[i];
         if (g?.kind !== 'user') continue;
         const imgCount = Array.isArray(g.images) ? g.images.length : 0;
         const text = g.text || (imgCount > 1 ? `[${imgCount} 张图片]` : imgCount === 1 ? '[图片]' : '');
+        let answer = '';
+        const next = groups[i + 1];
+        if (next?.kind === 'assistant' && Array.isArray(next.children)) {
+          for (let j = next.children.length - 1; j >= 0; j--) {
+            const child = next.children[j];
+            if (child?.type === 'message' && child.role === 'assistant' && typeof child.text === 'string' && child.text.trim()) {
+              answer = plainMarkdownExcerpt(child.text, 220);
+              if (answer) break;
+            }
+          }
+        }
         users.push({
           id: g.id,
           nativeId: baseNativeId(g.id),
           offset: Number.isFinite(g.offset) ? g.offset : null,
           text,
+          answer,
           at: g.at || '',
           mergedIds: g.mergedIds || [g.id],
         });
@@ -331,6 +502,7 @@ export class ChatRail {
         nativeId: baseNativeId(it.id),
         offset: Number.isFinite(it.offset) ? it.offset : null,
         text: it.text || '',
+        answer: '',
         at: it.at || '',
       }));
     return normalizeChatTurns(users);
@@ -338,7 +510,8 @@ export class ChatRail {
 
   applyTurns(next, remote) {
     if (remote) this.remoteLoaded = true;
-    if (sameChatTurns(this.turns, next)) {
+    const bounded = next.length > MAX_CHAT_TICKS ? next.slice(-MAX_CHAT_TICKS) : next;
+    if (sameChatTurns(this.turns, bounded)) {
       if (this.visible) this.renderTicks();
       return;
     }
@@ -346,17 +519,14 @@ export class ChatRail {
       if (i === null || i === undefined) return null;
       const nid = this.turns[i]?.nativeId;
       if (!nid) return null;
-      const idx = next.findIndex((t) => t.nativeId === nid);
+      const idx = bounded.findIndex((t) => t.nativeId === nid);
       return idx < 0 ? null : idx;
     };
     this.focusIndex = remap(this.focusIndex);
     this.activeIndex = remap(this.activeIndex);
     this.currentIndex = remap(this.currentIndex);
     this.navIndex = remap(this.navIndex);
-    this.turns = next;
-    if (this.windowStart !== null) {
-      this.windowStart = Math.min(this.windowStart, Math.max(0, next.length - this.cap));
-    }
+    this.turns = bounded;
     if (this.visible) {
       this.renderTicks();
       this.updateCurrentFromScroll();
@@ -424,19 +594,12 @@ export class ChatRail {
     }
   }
 
-  // ---- Compact ticks & rendering ------------------------------------------
-
-  computeCap() {
-    const height = this.chat.scroller?.clientHeight || this.chat.el?.clientHeight || 0;
-    if (!height) return MAX_TICKS;
-    const room = Math.max(SLOT_PX, Math.floor(height / 2) - 2 * RAIL_PAD);
-    return Math.max(1, Math.min(MAX_TICKS, Math.floor(room / SLOT_PX)));
-  }
+  // ---- Ticks & Gaussian wave rendering ------------------------------------
 
   tickEl(index) {
     if (index === null || index === undefined) return undefined;
     const tag = String(index);
-    for (const el of this.el.children) {
+    for (const el of this.track.children) {
       if (el.dataset?.turn === tag && el.classList?.contains?.('agent-rail-tick')) return el;
     }
     return undefined;
@@ -444,6 +607,47 @@ export class ChatRail {
 
   tickLabel(turn) {
     return `${turnWhat(turn)}。点击跳到这条消息${TICK_KEYS}`;
+  }
+
+  updateMarkStyles() {
+    const n = this.shown.length;
+    if (!n) return;
+    const currentPos = this.currentIndex !== null ? this.shown.indexOf(this.currentIndex) : -1;
+    const previewPos = this.activeIndex !== null ? this.shown.indexOf(this.activeIndex) : -1;
+    const cur = currentPos >= 0 ? currentPos : null;
+    const prev = previewPos >= 0 ? previewPos : null;
+    const railW = this.el.clientWidth || 0;
+    const maxPeak = railW > 0 && railW < 30 ? Math.max(12, railW - 4) : null;
+    const children = this.track.children;
+    for (let pos = 0; pos < children.length; pos++) {
+      const btn = children[pos];
+      const turn = this.turns[this.shown[pos]];
+      const bar = btn.children?.[0];
+      if (!bar) continue;
+      const mark = navRailMark(pos, n, cur, prev, { isArgo: turn?.by === 'argo', maxPeak });
+      const w = `${mark.width}px`;
+      const ht = `${mark.height}px`;
+      const op = String(mark.opacity);
+      if (bar.style.width !== w) bar.style.width = w;
+      if (bar.style.height !== ht) bar.style.height = ht;
+      if (bar.style.opacity !== op) bar.style.opacity = op;
+      if (bar.dataset.navMark !== mark.state) bar.dataset.navMark = mark.state;
+    }
+  }
+
+  revealTick(index) {
+    if (index === null || index === undefined || index < 0) return;
+    const track = this.track;
+    if (!track) return;
+    const viewH = track.clientHeight || 0;
+    const scrollH = track.scrollHeight || 0;
+    if (!viewH || scrollH <= viewH + 1) return;
+    const btn = this.tickEl(index);
+    const top = btn ? (btn.offsetTop || index * TICK_PITCH) : index * TICK_PITCH;
+    const hPx = btn?.offsetHeight || TICK_PITCH;
+    const bottom = top + hPx;
+    if (top < track.scrollTop) track.scrollTop = top;
+    else if (bottom > track.scrollTop + viewH) track.scrollTop = bottom - viewH;
   }
 
   renderTicks() {
@@ -454,12 +658,9 @@ export class ChatRail {
       this.shown = [];
       return;
     }
-    this.cap = this.computeCap();
     this.shown = [];
     if (!this.turns.length) {
-      for (const el of [...this.el.children]) {
-        if (el !== this.preview && el !== this.status) el.remove();
-      }
+      this.track.replaceChildren();
       this.close();
       this.el.hidden = true;
       this.el.dataset.state = 'empty';
@@ -467,10 +668,8 @@ export class ChatRail {
       this.status.textContent = '没有用户消息';
       return;
     }
-    const win = compactWindow(this.turns.length, this.cap, { start: this.windowStart, focus: this.focusIndex });
     const existing = new Map();
-    for (const el of [...this.el.children]) {
-      if (el === this.preview || el === this.status) continue;
+    for (const el of [...this.track.children]) {
       if (el.classList?.contains?.('agent-rail-tick') && el.dataset?.nativeId) {
         existing.set(el.dataset.nativeId, el);
       } else {
@@ -478,23 +677,27 @@ export class ChatRail {
       }
     }
     const ordered = [];
-    for (let i = win.start; i < win.end; i++) {
+    for (let i = 0; i < this.turns.length; i++) {
       const turn = this.turns[i];
       let btn = existing.get(turn.nativeId);
       const isArgo = turn.by === 'argo';
       const isOn = i === this.activeIndex;
       const isCurrent = i === this.currentIndex;
       const label = this.tickLabel(turn);
-      const title = isArgo ? autoLabel(turn) : (previewText(turn.text, 60) || '（无文字内容）');
       if (!btn) {
         btn = h('button.agent-rail-tick', {
           type: 'button',
           tabindex: '-1',
           dataset: { turn: String(i), nativeId: turn.nativeId },
           onmousedown: (e) => e.preventDefault(),
-          onpointerenter: () => this.hover(Number(btn.dataset.turn), false),
+          onpointerenter: () => { if (!this.drag) this.hover(Number(btn.dataset.turn), false); },
           onfocus: () => this.hover(Number(btn.dataset.turn), true),
-          onclick: (e) => { e.preventDefault(); void this.activate(Number(btn.dataset.turn)); },
+          onclick: (e) => {
+            e.preventDefault();
+            if (this.suppressClick && e.detail > 0) { this.suppressClick = false; return; }
+            this.suppressClick = false;
+            void this.activate(Number(btn.dataset.turn));
+          },
         }, h('span.bar'));
       } else {
         existing.delete(turn.nativeId);
@@ -504,28 +707,24 @@ export class ChatRail {
       btn.classList.toggle('on', isOn);
       btn.classList.toggle('current', isCurrent);
       setAttr(btn, 'aria-label', label);
-      setAttr(btn, 'title', title);
+      if (isCurrent) setAttr(btn, 'aria-current', 'true');
+      else btn.removeAttribute?.('aria-current');
       ordered.push(btn);
       this.shown.push(i);
     }
     for (const stale of existing.values()) stale.remove();
-    const desired = [this.preview, this.status, ...ordered];
-    for (let i = 0; i < desired.length; i++) {
-      const node = desired[i];
-      if (this.el.children[i] !== node) {
-        if (typeof this.el.insertBefore === 'function') this.el.insertBefore(node, this.el.children[i] || null);
-        else this.el.append(node);
+    for (let i = 0; i < ordered.length; i++) {
+      const node = ordered[i];
+      if (this.track.children[i] !== node) {
+        if (typeof this.track.insertBefore === 'function') this.track.insertBefore(node, this.track.children[i] || null);
+        else this.track.append(node);
       }
     }
     this.el.hidden = false;
     setAttr(this.el, 'data-state', 'available');
     setAttr(this.el, 'tabindex', '0');
-    const from = win.start + 1;
-    const to = win.end;
-    const n = this.turns.length;
-    setAttr(this.el, 'aria-label', n > this.shown.length
-      ? `用户消息 ${n} 条，当前显示第 ${from} 至 ${to} 条`
-      : `用户消息 ${n} 条`);
+    setAttr(this.el, 'aria-label', `用户消息 ${this.turns.length} 条`);
+    this.updateMarkStyles();
     if (this.activeIndex !== null) this.renderPreview(this.activeIndex);
   }
 
@@ -535,8 +734,20 @@ export class ChatRail {
     if (next === this.currentIndex) return;
     const prev = this.currentIndex;
     this.currentIndex = next;
-    if (prev !== null) this.tickEl(prev)?.classList?.toggle?.('current', false);
-    if (next !== null) this.tickEl(next)?.classList?.toggle?.('current', true);
+    if (prev !== null) {
+      const prevEl = this.tickEl(prev);
+      prevEl?.classList?.toggle?.('current', false);
+      prevEl?.removeAttribute?.('aria-current');
+    }
+    if (next !== null) {
+      const nextEl = this.tickEl(next);
+      nextEl?.classList?.toggle?.('current', true);
+      if (nextEl) setAttr(nextEl, 'aria-current', 'true');
+    }
+    this.updateMarkStyles();
+    if (next !== null && !this.hovered && !this.drag && this.focusIndex === null && Date.now() >= this.wheelUntil) {
+      this.revealTick(next);
+    }
   }
 
   findTurnIndexForNode(node) {
@@ -583,7 +794,45 @@ export class ChatRail {
     this.setCurrentIndex(idx >= 0 ? idx : null);
   }
 
-  // ---- Hover preview & actions --------------------------------------------
+  // ---- Hover preview, answer excerpt & actions ----------------------------
+
+  liveAnswerForTurn(turn, index) {
+    const groups = typeof this.chat.projection === 'function' ? this.chat.projection()?.groups : null;
+    if (Array.isArray(groups) && groups.length) {
+      const uIdx = groups.findIndex((g) => {
+        if (g?.kind !== 'user') return false;
+        if (g.id === turn.id) return true;
+        if (Array.isArray(g.mergedIds) && g.mergedIds.includes(turn.id)) return true;
+        if (baseNativeId(g.id) === turn.nativeId) return true;
+        return turn.offset !== null && Number.isFinite(g.offset) && g.offset === turn.offset;
+      });
+      if (uIdx >= 0) {
+        const next = groups[uIdx + 1];
+        if (next?.kind === 'assistant' && Array.isArray(next.children)) {
+          for (let i = next.children.length - 1; i >= 0; i--) {
+            const child = next.children[i];
+            if (child?.type === 'message' && child.role === 'assistant' && typeof child.text === 'string' && child.text.trim()) {
+              const ex = plainMarkdownExcerpt(child.text, 220);
+              if (ex) return ex;
+            }
+          }
+        }
+      }
+    }
+    if (index === this.turns.length - 1 && this.chat.currentCard?.()?.state === 'working') {
+      return '正在回复…';
+    }
+    return '';
+  }
+
+  resolveTurnExcerpt(turn, index, cleaned) {
+    const live = this.liveAnswerForTurn(turn, index);
+    if (live) return live;
+    if (typeof turn.answer === 'string' && turn.answer.trim()) {
+      return plainMarkdownExcerpt(turn.answer, 220);
+    }
+    return cleaned.rest || '';
+  }
 
   hover(index, viaFocus = false) {
     const turn = this.turns[index];
@@ -594,6 +843,7 @@ export class ChatRail {
     this.activeIndex = index;
     if (viaFocus) this.focusIndex = index;
     this.tickEl(index)?.classList?.toggle?.('on', true);
+    this.updateMarkStyles();
     this.renderPreview(index);
   }
 
@@ -601,26 +851,40 @@ export class ChatRail {
     const turn = this.turns[index];
     const btn = this.tickEl(index);
     if (!turn || !btn) { this.close(); return; }
-    const text = previewText(turn.text, 220) || '（这条用户消息没有文字）';
     const full = turn.text || '';
+    const cleaned = cleanTurnText(full);
+    const titleText = cleaned.title || previewText(full, 140) || '（这条用户消息没有文字）';
+    const excerpt = this.resolveTurnExcerpt(turn, index, cleaned);
     const canDraft = !!full && !!this.chat.identity && !this.chat.waiting && !this.chat.input?.disabled && !this.chat.modelSwitching;
-    const act = (label, run, { disabled = false } = {}) => h('button.agent-rail-act', {
+    const act = (ico, label, title, run, { disabled = false } = {}) => h('button.icon-btn.agent-rail-act', {
       type: 'button',
       tabindex: '-1',
+      'aria-label': label,
+      title,
       disabled: !full || disabled,
       onpointerdown: (e) => e.preventDefault(),
+      onmousedown: (e) => e.preventDefault(),
       onclick: (e) => { e.stopPropagation(); run(full); },
-    }, label);
-    this.preview.replaceChildren(
-      turn.by === 'argo'
-        ? h('div.txt', h('span.argo-tag', { title: turn.error || '' }, autoLabel(turn)))
-        : h('div.txt', text),
-      h('div.act', '点击跳到这条消息'),
-      h('div.btns',
-        act('复制全文', (t) => this.copyTurn(t)),
-        act('放进输入框', (t) => this.draftTurn(t), { disabled: !canDraft }),
+    }, icon(ico));
+    const titleEl = turn.by === 'argo'
+      ? h('div.txt.chat-rail-card-title', h('span.argo-tag', { title: turn.error || '' }, autoLabel(turn)))
+      : h('div.txt.chat-rail-card-title', titleText);
+    const card = h('div.chat-rail-card', {
+      onmousedown: (e) => e.preventDefault(),
+      onclick: (e) => {
+        e.preventDefault();
+        void this.activate(index);
+      },
+    },
+    h('div.chat-rail-card-head',
+      titleEl,
+      h('div.btns.chat-rail-card-acts',
+        act('copy', '复制全文', '复制全文 (C)', (t) => this.copyTurn(t)),
+        act('paste', '放进输入框', '放进输入框 (I)', (t) => this.draftTurn(t), { disabled: !canDraft }),
       ),
-    );
+    ),
+    excerpt ? h('p.chat-rail-card-excerpt', excerpt) : null);
+    this.preview.replaceChildren(card);
     this.preview.hidden = false;
     this.positionPreview(btn);
   }
@@ -628,11 +892,28 @@ export class ChatRail {
   positionPreview(btn = this.tickEl(this.activeIndex)) {
     if (!btn || this.preview.hidden) return;
     const railHeight = this.el.clientHeight || 0;
-    const y = (btn.offsetTop || 0) + (btn.offsetHeight || SLOT_PX) / 2;
-    const pw = Math.max(100, Math.min(280, (this.chat.el?.clientWidth || 300) - 42));
+    const elLeft = this.el.offsetLeft || 10;
+    const elWidth = this.el.clientWidth || 36;
+    const chatWidth = this.chat.el?.clientWidth || 360;
+    const maxW = Math.max(120, chatWidth - elLeft - elWidth - 14);
+    const pw = Math.min(316, maxW);
     if (this.preview.style.width !== pw + 'px') this.preview.style.width = pw + 'px';
-    const ph = this.preview.offsetHeight || 90;
-    const top = Math.max(0, Math.min(Math.max(0, railHeight - ph), y - ph / 2)) + 'px';
+
+    let y;
+    if (typeof btn.getBoundingClientRect === 'function' && typeof this.el.getBoundingClientRect === 'function') {
+      const elRect = this.el.getBoundingClientRect();
+      const btnRect = btn.getBoundingClientRect();
+      if (elRect.height > 0 && btnRect.height > 0 && btnRect.height < elRect.height) {
+        y = (btnRect.top - elRect.top) + btnRect.height / 2;
+      }
+    }
+    if (!Number.isFinite(y)) {
+      y = (this.track.offsetTop || 0) + (btn.offsetTop || 0) - (this.track.scrollTop || 0) + (btn.offsetHeight || TICK_PITCH) / 2;
+    }
+    const ph = this.preview.offsetHeight || 84;
+    const minTop = railHeight > ph + 16 ? 8 : 0;
+    const maxTop = Math.max(minTop, railHeight - ph - minTop);
+    const top = Math.max(minTop, Math.min(maxTop, y - ph / 2)) + 'px';
     if (this.preview.style.top !== top) this.preview.style.top = top;
   }
 
@@ -648,15 +929,122 @@ export class ChatRail {
   }
 
   close() {
-    if (this.activeIndex !== null) {
+    const hadActive = this.activeIndex !== null;
+    if (hadActive) {
       this.tickEl(this.activeIndex)?.classList?.toggle?.('on', false);
     }
     this.activeIndex = null;
+    this.focusIndex = null;
     this.preview.hidden = true;
     this.preview.textContent = '';
+    if (hadActive) this.updateMarkStyles();
   }
 
   announce(text) { this.status.textContent = text; }
+
+  // ---- Pointer drag-scrubbing & track wheel -------------------------------
+
+  scrubAt(clientY, requireGeometry = false) {
+    if (!this.shown.length || !this.track || typeof this.track.getBoundingClientRect !== 'function') return;
+    const rect = this.track.getBoundingClientRect();
+    if (!rect || rect.height <= 0) return;
+    if (requireGeometry && (!Number.isFinite(clientY) || rect.height === 400 && rect.top === 0 && clientY === 0)) return;
+    const localY = Math.max(0, Math.min(rect.height - 1, clientY - rect.top));
+    const scrollTop = this.track.scrollTop || 0;
+    const pitch = this.track.children[0]?.offsetHeight || TICK_PITCH;
+    const pos = Math.max(0, Math.min(this.shown.length - 1, Math.floor((localY + scrollTop) / pitch)));
+    const turnIdx = this.shown[pos];
+    if (turnIdx !== undefined) this.hover(turnIdx, false);
+  }
+
+  glideDrag() {
+    this.dragFrame = 0;
+    if (!this.drag || this.disposed || !this.track) return;
+    const rect = typeof this.track.getBoundingClientRect === 'function' ? this.track.getBoundingClientRect() : null;
+    if (!rect || rect.height <= 0) return;
+    const dir = this.drag.y < rect.top ? -1 : (this.drag.y >= rect.bottom ? 1 : 0);
+    if (!dir) return;
+    const before = this.track.scrollTop || 0;
+    const maxScroll = Math.max(0, (this.track.scrollHeight || 0) - (this.track.clientHeight || 0));
+    const next = Math.max(0, Math.min(maxScroll, before + dir * TICK_PITCH));
+    if (next === before) return;
+    this.track.scrollTop = next;
+    this.scrubAt(this.drag.y);
+    if (typeof requestAnimationFrame === 'function') {
+      this.dragFrame = requestAnimationFrame(() => this.glideDrag());
+    }
+  }
+
+  stopDrag() {
+    const scrub = this.drag;
+    this.drag = null;
+    if (this.dragFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.dragFrame);
+      this.dragFrame = 0;
+    }
+    if (scrub && this.track?.hasPointerCapture?.(scrub.pointerId)) {
+      this.track.releasePointerCapture(scrub.pointerId);
+    }
+  }
+
+  onTrackPointerDown(e) {
+    if (e.button !== 0 || this.drag || !this.shown.length) return;
+    e.preventDefault();
+    this.drag = { pointerId: e.pointerId, startY: e.clientY, y: e.clientY, moved: false };
+    this.suppressClick = true;
+    this.track.setPointerCapture?.(e.pointerId);
+    const hit = e.target?.closest?.('.agent-rail-tick');
+    if (hit && hit.dataset?.turn !== undefined) this.hover(Number(hit.dataset.turn), false);
+    else this.scrubAt(e.clientY);
+  }
+
+  onTrackPointerMove(e) {
+    if (!this.drag || this.drag.pointerId !== e.pointerId) return;
+    if (!this.drag.moved && Math.abs(e.clientY - this.drag.startY) >= 2) this.drag.moved = true;
+    this.drag.y = e.clientY;
+    if (this.drag.moved) this.scrubAt(e.clientY);
+    if (!this.dragFrame && (this.track.scrollHeight || 0) > (this.track.clientHeight || 0) + 1 && typeof requestAnimationFrame === 'function') {
+      const rect = typeof this.track.getBoundingClientRect === 'function' ? this.track.getBoundingClientRect() : null;
+      if (rect && (e.clientY < rect.top || e.clientY >= rect.bottom)) {
+        this.dragFrame = requestAnimationFrame(() => this.glideDrag());
+      }
+    }
+  }
+
+  onTrackPointerUp(e) {
+    if (!this.drag || this.drag.pointerId !== e.pointerId) return;
+    this.drag.y = e.clientY;
+    if (this.drag.moved) this.scrubAt(e.clientY, true);
+    const target = this.activeIndex;
+    this.stopDrag();
+    if (target !== null) void this.activate(target);
+    if (!this.hovered) this.close();
+  }
+
+  onTrackPointerCancel() {
+    this.stopDrag();
+    this.suppressClick = false;
+    if (!this.hovered) this.close();
+  }
+
+  onTrackWheel(e) {
+    if (!e.deltaY && !e.deltaX) return;
+    const overflow = (this.track.scrollHeight || 0) > (this.track.clientHeight || 0) + 1;
+    if (overflow) {
+      this.wheelUntil = Date.now() + WHEEL_HOLD_MS;
+      e.stopPropagation();
+      return;
+    }
+    const scroller = this.chat.scroller;
+    if (!scroller) return;
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 24 : (e.deltaMode === 2 ? (scroller.clientHeight || 300) : 1);
+    if (typeof scroller.scrollBy === 'function') {
+      scroller.scrollBy({ top: e.deltaY * unit, left: e.deltaX * unit });
+    } else {
+      scroller.scrollTop = (scroller.scrollTop || 0) + e.deltaY * unit;
+    }
+  }
 
   // ---- Jumping & ⌘↑ / ⌘↓ navigation --------------------------------------
 
@@ -796,44 +1184,33 @@ export class ChatRail {
     return true;
   }
 
-  // ---- Wheel & keyboard interaction ---------------------------------------
-
-  onWheel(e) {
-    if (!this.shown.length || this.turns.length <= this.cap) return;
-    e.preventDefault();
-    const win = compactWindow(this.turns.length, this.cap, { start: this.windowStart, focus: this.focusIndex });
-    const dir = e.deltaY > 0 ? 1 : -1;
-    const next = Math.max(0, Math.min(Math.max(0, this.turns.length - this.cap), win.start + dir * this.cap));
-    this.windowStart = next;
-    this.close();
-    this.renderTicks();
-    this.status.textContent = `显示第 ${next + 1} 至 ${Math.min(this.turns.length, next + this.cap)} 条用户消息`;
-  }
+  // ---- Keyboard interaction -----------------------------------------------
 
   onKeyDown(e) {
     const n = this.turns.length;
     if (!n) return;
-    const win = compactWindow(n, this.cap, { start: this.windowStart, focus: this.focusIndex });
+    const ref = this.focusIndex ?? this.activeIndex ?? this.currentIndex;
     let next = null;
-    if (e.key === 'ArrowDown') next = this.focusIndex === null ? win.start : Math.min(n - 1, this.focusIndex + 1);
-    else if (e.key === 'ArrowUp') next = this.focusIndex === null ? win.end - 1 : Math.max(0, this.focusIndex - 1);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') next = ref === null ? 0 : Math.min(n - 1, ref + 1);
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') next = ref === null ? n - 1 : Math.max(0, ref - 1);
     else if (e.key === 'Home') next = 0;
     else if (e.key === 'End') next = n - 1;
-    else if (e.key === 'PageDown') next = Math.min(n - 1, (this.focusIndex ?? win.start) + this.cap);
-    else if (e.key === 'PageUp') next = Math.max(0, (this.focusIndex ?? win.end - 1) - this.cap);
-    else if (e.key === 'Enter' && this.focusIndex !== null && this.turns[this.focusIndex]) {
+    else if (e.key === 'PageDown') next = Math.min(n - 1, (ref ?? 0) + PAGE_STEP);
+    else if (e.key === 'PageUp') next = Math.max(0, (ref ?? n - 1) - PAGE_STEP);
+    else if ((e.key === 'Enter' || e.key === ' ') && ref !== null && this.turns[ref]) {
       e.preventDefault();
-      void this.activate(this.focusIndex);
+      void this.activate(ref);
       return;
-    } else if ((e.key === 'c' || e.key === 'i') && !e.metaKey && !e.ctrlKey && !e.altKey && this.focusIndex !== null && this.turns[this.focusIndex]) {
+    } else if ((e.key === 'c' || e.key === 'i') && !e.metaKey && !e.ctrlKey && !e.altKey && ref !== null && this.turns[ref]) {
       e.preventDefault();
-      const full = this.turns[this.focusIndex].text || '';
+      const full = this.turns[ref].text || '';
       if (e.key === 'c') this.copyTurn(full); else this.draftTurn(full);
       return;
     } else if (e.key === 'Escape') {
       if (!this.preview.hidden) {
         e.preventDefault();
         e.stopPropagation();
+        this.stopDrag();
         this.close();
         this.el.focus();
       }
@@ -841,11 +1218,9 @@ export class ChatRail {
     }
     if (next === null) return;
     e.preventDefault();
+    this.stopDrag();
     this.focusIndex = next;
-    this.windowStart = Math.max(0, Math.min(Math.max(0, n - this.cap), next - Math.floor(this.cap / 2)));
-    if (next === 0) this.windowStart = 0;
-    if (next === n - 1) this.windowStart = Math.max(0, n - this.cap);
-    this.renderTicks();
+    this.revealTick(next);
     this.tickEl(next)?.focus?.({ preventScroll: true });
     this.hover(next, true);
   }
@@ -855,6 +1230,8 @@ export class ChatRail {
     this.disposed = true;
     clearTimeout(this.leaveTimer);
     this.leaveTimer = 0;
+    this.hovered = false;
+    this.stopDrag();
     if (this.scrollFrame && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.scrollFrame);
       this.scrollFrame = 0;

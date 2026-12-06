@@ -44,9 +44,9 @@ function countNewlines(s) {
 function resolveLocalImagePath(src, cwd = '', home = '') {
   if (typeof src !== 'string') return null;
   let p = src.trim();
-  if (!p || p.startsWith('//') || /^[a-z][\w+.-]*:/i.test(p) || /[\x00-\x1f\x7f?#]/.test(p)) return null;
+  if (!p || p.startsWith('//') || /^[a-z][\w+.-]*:/i.test(p) || /[\x00-\x1f\x7f?#*]/.test(p)) return null;
   try { p = decodeURIComponent(p); } catch { return null; }
-  if (!p || p.startsWith('//') || /^[a-z][\w+.-]*:/i.test(p) || /[\x00-\x1f\x7f]/.test(p)) return null;
+  if (!p || p.startsWith('//') || /^[a-z][\w+.-]*:/i.test(p) || /[\x00-\x1f\x7f?*]/.test(p)) return null;
   if (typeof isImage === 'function' && !isImage(p)) return null;
   if (typeof resolveTermPath === 'function') return resolveTermPath(p, cwd || '', home || '');
   let abs;
@@ -190,7 +190,7 @@ export class AgentChat {
     this.ignoreNextDockResize = false;
     this.minInputHeight = 0;
     this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.syncDraftPresence(); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); });
-    this.input.addEventListener('select', () => { this.draftCaretDirty = true; });
+    this.input.addEventListener('select', () => { this.draftCaretDirty = true; if (document.activeElement === this.input) this.draftCaret = null; });
     this.input.addEventListener('blur', () => { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); });
     this.el.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
@@ -1029,11 +1029,12 @@ export class AgentChat {
         return true;
       }
       if (it.type === 'message' && node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source) {
-        if (node._msgText === it.text && node._msgCwd === (it.cwd || '')) return true;
+        if (node._msgText === it.text && node._msgCwd === (it.cwd || '') && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
         const body = node.querySelector('.sv-text');
         if (!body) return false;
         node._msgText = it.text;
         node._msgCwd = it.cwd || '';
+        node._msgRawImages = it.images;
         const inlinePaths = new Set();
         const freshBlocks = renderMarkdown(it.text, this.assistantMarkdownOpts(it, inlinePaths));
         // Reuse unchanged leading block DOM nodes during streaming so text
@@ -1186,6 +1187,7 @@ export class AgentChat {
       }, ...parts);
       article._msgText = it.text;
       article._msgCwd = it.cwd || '';
+      article._msgRawImages = it.images;
       article._msgIdentity = identity;
       article._msgSource = this.source;
       article._msgImagesKey = imageEntries.map((e) => e.key).join('\0');
@@ -1224,8 +1226,8 @@ export class AgentChat {
       return h(`div.${className.replace(/\s+/g, '.')}.chat-image-failed`, {
         role: 'img',
         'aria-label': '图片无法读取或已过期',
-        title: entry?.name || entry?.path || '图片无法读取或已过期',
-      }, h('span.chat-image-failed-label', '图片无法读取或已过期'));
+        title: '图片无法读取或已过期',
+      }, h('span.chat-image-failed-icon', icon('image')));
     }
     const img = h('img', {
       src: entry.url,
@@ -1251,7 +1253,8 @@ export class AgentChat {
     img.addEventListener('error', () => {
       btn.classList.add('chat-image-failed');
       btn.title = '图片无法读取或已过期';
-      btn.replaceChildren(h('span.chat-image-failed-label', '图片无法读取或已过期'));
+      btn.setAttribute('aria-label', '图片无法读取或已过期');
+      btn.replaceChildren(h('span.chat-image-failed-icon', icon('image')));
     }, { once: true });
     return btn;
   }
@@ -1315,6 +1318,7 @@ export class AgentChat {
     return opts;
   }
   assistantExtraImages(it, inlinePaths = null) {
+    if (!Array.isArray(it?.images) || !it.images.length) return [];
     const entries = [];
     const seen = new Set();
     const push = (spec) => {
@@ -1325,27 +1329,28 @@ export class AgentChat {
       entries.push(entry);
     };
     const cwd = it.cwd || '';
-    if (Array.isArray(it.images)) {
-      for (const img of it.images) {
-        const offset = Number.isInteger(img.offset) ? img.offset : it.offset;
-        if (!Number.isInteger(offset) || offset < 0) continue;
-        if (img.path) {
-          const target = typeof resolveToolFile === 'function' ? resolveToolFile({ cwd }, img.path) : { path: img.path, open: img.path.startsWith('/') };
-          if (!target.open || inlinePaths?.has(target.path)) continue;
-          push({ key: `path:${target.path}`, offset, path: target.path, width: img.width, height: img.height, type: img.type, name: target.path.split('/').pop() });
+    const home = this.hostHome();
+    for (const img of it.images) {
+      const offset = Number.isInteger(img.offset) ? img.offset : it.offset;
+      if (!Number.isInteger(offset) || offset < 0) continue;
+      if (img.path) {
+        let resolvedPath = null;
+        if (img.path.startsWith('~/')) {
+          if (home && home.startsWith('/')) {
+            const joined = `${home.replace(/\/+$/, '')}${img.path.slice(1)}`;
+            resolvedPath = typeof resolveTermPath === 'function' ? resolveTermPath(joined, cwd, home) : joined;
+          }
         } else {
-          const item = img.itemId || it.id;
-          const index = Number.isInteger(img.index) ? img.index : 0;
-          if (!item) continue;
-          push({ key: `item:${item}:${index}`, offset, item, index, width: img.width, height: img.height, type: img.type, name: `图片 #${index + 1}` });
+          const target = typeof resolveToolFile === 'function' ? resolveToolFile({ cwd }, img.path) : { path: img.path, open: img.path.startsWith('/') };
+          if (target.open) resolvedPath = target.path;
         }
-      }
-    }
-    if (Number.isInteger(it.offset) && it.offset >= 0 && typeof extractChatImagePaths === 'function') {
-      const { paths } = extractChatImagePaths(it.text || '', cwd, this.hostHome());
-      for (const p of paths) {
-        if (inlinePaths?.has(p)) continue;
-        push({ key: `path:${p}`, offset: it.offset, path: p, name: p.split('/').pop() });
+        if (!resolvedPath || inlinePaths?.has(resolvedPath)) continue;
+        push({ key: `path:${resolvedPath}`, offset, path: resolvedPath, width: img.width, height: img.height, type: img.type, name: resolvedPath.split('/').pop() });
+      } else {
+        const item = img.itemId || it.id;
+        const index = Number.isInteger(img.index) ? img.index : 0;
+        if (!item) continue;
+        push({ key: `item:${item}:${index}`, offset, item, index, width: img.width, height: img.height, type: img.type, name: `图片 #${index + 1}` });
       }
     }
     return entries;
@@ -2139,7 +2144,12 @@ export class AgentChat {
       const preview = a.kind !== 'message' && a.title ? this.attachmentPreviews?.get(a.title) : null;
       if (preview?.url) {
         const img = h('img', { src: preview.url, alt: a.label || '图片', loading: 'lazy', decoding: 'async' });
-        const previewBtn = h('button.chat-attachment-preview', { type: 'button', title: a.label || a.title || '预览图片', 'aria-label': `预览图片 ${a.label || ''}`.trim() }, img);
+        const previewBtn = h('button.chat-attachment-preview', {
+          type: 'button',
+          title: a.label || a.title || '预览图片',
+          'aria-label': `预览图片 ${a.label || ''}`.trim(),
+          onmousedown: (e) => e.preventDefault(),
+        }, img);
         previewBtn.addEventListener?.('click', () => {
           this.openChatImage({
             hostID: this.p.hostID,
@@ -2156,9 +2166,14 @@ export class AgentChat {
         }, { once: true });
         return h('span.chat-attachment.chat-attachment-image', { title: a.title || a.text },
           previewBtn,
-          h('button.chat-attachment-remove', { type: 'button', 'aria-label': `移除附件 ${a.label}`, onclick: () => {
-            this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
-          } }, '×'));
+          h('button.chat-attachment-remove', {
+            type: 'button',
+            'aria-label': `移除附件 ${a.label}`,
+            onmousedown: (e) => e.preventDefault(),
+            onclick: () => {
+              this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
+            },
+          }, icon('x')));
       }
       return h('span.chat-attachment', { title: a.title || a.text },
         icon('file'), h('span', a.label), h('button', { type: 'button', 'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`, onclick: () => {
@@ -2345,7 +2360,7 @@ export class AgentChat {
     const key = JSON.stringify([...ids]);
     if (key !== this.approvalKey) { this.approvalKey = key; this.approvals.replaceChildren(...nodes); }
   }
-  bottom() { this.scroller.scrollTop = this.scroller.scrollHeight; this.stuck = true; if (!this.jump.hidden) this.jump.hidden = true; }
+  bottom() { this.scroller.scrollTop = this.scroller.scrollHeight; this.stuck = true; if (this.mode === 'latest' && !this.jump.hidden) this.jump.hidden = true; }
   async latest() {
     this.jumpFocus?.();
     const restore = this.jumpFocus = this.holdControlFocus(this.jump);

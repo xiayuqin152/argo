@@ -9,9 +9,13 @@ export function imagePathTokens(text) {
   const add = (raw, start, end) => {
     if (blocked.some(([a, b]) => start < b && end > a) || out.some((t) => start < t.end && end > t.start)) return;
     const m = /^(.*?)(?::(\d+))?(?::(\d+))?$/.exec(raw);
-    if (isImage(m[1])) out.push({ text: raw, path: m[1], start, end, line: +(m[2] || 0), col: +(m[3] || 0) });
+    if (!/[*?]/.test(m[1]) && isImage(m[1])) out.push({ text: raw, path: m[1], start, end, line: +(m[2] || 0), col: +(m[3] || 0) });
   };
-  for (const m of text.matchAll(/["'`]([^"'`\r\n]+\.(?:png|jpe?g|gif|webp|svg))["'`]/gi)) add(m[1], m.index + 1, m.index + 1 + m[1].length);
+  for (const m of text.matchAll(/["'`]([^"'`\r\n]+\.(?:png|jpe?g|gif|webp|svg))["'`]/gi)) {
+    const raw = m[1];
+    if (raw.startsWith('@') && raw.length > 1) add(raw.slice(1), m.index + 2, m.index + 1 + raw.length);
+    else add(raw, m.index + 1, m.index + 1 + raw.length);
+  }
   for (const m of text.matchAll(/[~\/.@\p{L}\p{N}_+-]+\.(?:png|jpe?g|gif|webp|svg)(?::\d+(?::\d+)?)?(?![\p{L}\p{N}_.])/giu)) {
     const raw = m[0];
     if (raw.startsWith('@') && raw.length > 1) add(raw.slice(1), m.index + 1, m.index + raw.length);
@@ -79,7 +83,7 @@ const URI_SCHEME_RE = /^[a-z][\w+.-]*:/i;
 function resolveChatImagePath(raw, cwd = '', home = '', { decodeURI = false } = {}) {
   if (typeof raw !== 'string') return null;
   let p = raw.trim();
-  if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�]/.test(p)) return null;
+  if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�*?]/.test(p)) return null;
   if (URI_SCHEME_RE.test(p)) {
     if (!/^file:/i.test(p)) return null;
     let u;
@@ -88,15 +92,75 @@ function resolveChatImagePath(raw, cwd = '', home = '', { decodeURI = false } = 
     if (u.hostname && u.hostname.toLowerCase() !== 'localhost') return null;
     if (!u.pathname.startsWith('/') || u.pathname.startsWith('//')) return null;
     try { p = decodeURIComponent(u.pathname); } catch { return null; }
-    if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�]/.test(p) || URI_SCHEME_RE.test(p)) return null;
+    if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�*?]/.test(p) || URI_SCHEME_RE.test(p)) return null;
   } else if (decodeURI) {
     if (/[?#]/.test(p)) return null;
     try { p = decodeURIComponent(p); } catch { return null; }
-    if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�]/.test(p) || URI_SCHEME_RE.test(p)) return null;
+    if (!p || p.startsWith('//') || /[\x00-\x1f\x7f�*?]/.test(p) || URI_SCHEME_RE.test(p)) return null;
   }
   if (!isImage(p)) return null;
   if (!p.startsWith('/') && !p.startsWith('~/') && (!cwd || !cwd.startsWith('/'))) return null;
   return resolveTermPath(p, cwd || '', home || '');
+}
+
+function maskMarkdownCode(text) {
+  const lines = text.split('\n');
+  let fenceChar = '';
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const stripped = raw.replace(/\r$/, '');
+    if (fenceChar) {
+      const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(stripped);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      lines[i] = ' '.repeat(raw.length);
+      continue;
+    }
+    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(stripped);
+    if (openMatch) {
+      const ch = openMatch[1][0];
+      const rest = openMatch[2];
+      if (ch === '~' || !rest.includes('`')) {
+        fenceChar = ch;
+        fenceLen = openMatch[1].length;
+        lines[i] = ' '.repeat(raw.length);
+        continue;
+      }
+    }
+    if (raw.includes('`')) {
+      let out = '';
+      let pos = 0;
+      while (pos < raw.length) {
+        const start = raw.indexOf('`', pos);
+        if (start < 0) { out += raw.slice(pos); break; }
+        let tickEnd = start;
+        while (tickEnd < raw.length && raw[tickEnd] === '`') tickEnd++;
+        const ticks = tickEnd - start;
+        let search = tickEnd;
+        let closeEnd = -1;
+        while (search < raw.length) {
+          const next = raw.indexOf('`', search);
+          if (next < 0) break;
+          let runEnd = next;
+          while (runEnd < raw.length && raw[runEnd] === '`') runEnd++;
+          if (runEnd - next === ticks) { closeEnd = runEnd; break; }
+          search = runEnd;
+        }
+        if (closeEnd > 0) {
+          out += raw.slice(pos, start) + ' '.repeat(closeEnd - start);
+          pos = closeEnd;
+        } else {
+          out += raw.slice(pos, tickEnd);
+          pos = tickEnd;
+        }
+      }
+      lines[i] = out;
+    }
+  }
+  return lines.join('\n');
 }
 
 function parseExplicitAttachmentPath(rest) {
@@ -147,8 +211,27 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
     return `<attached_images>\n${kept.join('\n')}\n</attached_images>`;
   });
   const keptLines = [];
+  let fenceChar = '';
+  let fenceLen = 0;
   for (const line of afterBlocks.split('\n')) {
-    const trimmed = line.replace(/\r$/, '').trim();
+    const stripped = line.replace(/\r$/, '');
+    if (fenceChar) {
+      const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(stripped);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      keptLines.push(line);
+      continue;
+    }
+    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(stripped);
+    if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      keptLines.push(line);
+      continue;
+    }
+    const trimmed = stripped.trim();
     const prefix = CHAT_IMAGE_PREFIXES.find((p) => trimmed.startsWith(p));
     if (prefix) {
       const cand = parseExplicitAttachmentPath(trimmed.slice(prefix.length));
@@ -162,7 +245,8 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
     keptLines.push(line);
   }
   const remainingText = keptLines.join('\n');
-  const masked = remainingText.replace(MARKDOWN_DEST_RE, (all, angle, dest) => {
+  const scanText = maskMarkdownCode(remainingText);
+  const masked = scanText.replace(MARKDOWN_DEST_RE, (all, angle, dest) => {
     const abs = resolveChatImagePath(angle || dest || '', cwd, home, { decodeURI: true });
     if (abs) addPath(abs);
     return ' '.repeat(all.length);

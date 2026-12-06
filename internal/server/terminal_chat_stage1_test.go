@@ -417,15 +417,42 @@ func TestTerminalUserTurnsEndpointAndAutoMarkAndETag(t *testing.T) {
 			map[string]any{"type": "text", "text": longText},
 		}},
 	})
+	// Intermediate assistant chatter + tool_use followed by final Markdown answer for u1.
+	addLine(map[string]any{
+		"type": "assistant", "uuid": "a1-mid", "timestamp": "2026-11-30T12:00:01Z",
+		"message": map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "thinking", "thinking": "INTERNAL_THOUGHT_DO_NOT_LEAK"},
+			map[string]any{"type": "text", "text": "Let me inspect the repo first."},
+			map[string]any{"type": "tool_use", "id": "tu-1", "name": "Read", "input": map[string]any{"file_path": "main.go"}},
+		}},
+	})
+	addLine(map[string]any{
+		"type": "user", "uuid": "tr-1", "timestamp": "2026-11-30T12:00:02Z",
+		"message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "tu-1", "content": "TOOL_RESULT_DO_NOT_LEAK"},
+		}},
+	})
+	addLine(map[string]any{
+		"type": "assistant", "uuid": "a1-final", "timestamp": "2026-11-30T12:00:03Z",
+		"message": map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "thinking", "thinking": "FINAL_THOUGHT_DO_NOT_LEAK"},
+			map[string]any{"type": "text", "text": "<!-- note -->\n## 修复完成\n> 已更新 [`chat_navigation.go`](internal/sessions/chat_navigation.go) 中的 **NavRail** 摘要。\n- 跳过 `thinking` 与工具输出\n```go\nok := true\n```"},
+		}},
+	})
 	off1 := addLine(map[string]any{
 		"type": "user", "uuid": "u2", "timestamp": "2026-11-30T12:00:05Z",
 		"message": map[string]any{"role": "user", "content": []any{
 			map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": pngB64}},
 		}},
 	})
+	// u2 has NO assistant reply yet -> "answer" must be omitted in JSON.
 	off2 := addLine(map[string]any{
 		"type": "user", "uuid": "u3", "timestamp": "2026-11-30T12:00:11Z",
 		"message": map[string]any{"role": "user", "content": "继续"},
+	})
+	addLine(map[string]any{
+		"type": "assistant", "uuid": "a3-final", "timestamp": "2026-11-30T12:00:12Z",
+		"message": map[string]any{"role": "assistant", "content": "已自动恢复并完成 *全部* 测试。"},
 	})
 	write(t, transcript, sb.String())
 
@@ -450,14 +477,25 @@ func TestTerminalUserTurnsEndpointAndAutoMarkAndETag(t *testing.T) {
 	if resp.Identity.Session != m.RootSessionID || resp.Source == "" || resp.Size != int64(sb.Len()) || len(resp.UserTurns) != 3 {
 		t.Fatalf("unexpected user-turns response: %+v", resp)
 	}
-	if resp.UserTurns[0].ID != "u1:1" || resp.UserTurns[0].NativeID != "u1" || resp.UserTurns[0].Offset != off0 || resp.UserTurns[0].Text != longText {
-		t.Fatalf("turn 0 = %+v", resp.UserTurns[0])
+	wantAns0 := "修复完成 已更新 chat_navigation.go 中的 NavRail 摘要。 跳过 thinking 与工具输出 ok := true"
+	if resp.UserTurns[0].ID != "u1:1" || resp.UserTurns[0].NativeID != "u1" || resp.UserTurns[0].Offset != off0 || resp.UserTurns[0].Text != longText || resp.UserTurns[0].Answer != wantAns0 {
+		t.Fatalf("turn 0 = %+v, want answer %q", resp.UserTurns[0], wantAns0)
 	}
-	if resp.UserTurns[1].ID != "u2:0" || resp.UserTurns[1].NativeID != "u2" || resp.UserTurns[1].Offset != off1 || resp.UserTurns[1].Text != "[图片]" {
+	if resp.UserTurns[1].ID != "u2:0" || resp.UserTurns[1].NativeID != "u2" || resp.UserTurns[1].Offset != off1 || resp.UserTurns[1].Text != "[图片]" || resp.UserTurns[1].Answer != "" {
 		t.Fatalf("turn 1 = %+v", resp.UserTurns[1])
 	}
-	if resp.UserTurns[2].ID != "u3" || resp.UserTurns[2].Offset != off2 || resp.UserTurns[2].By != "argo" || resp.UserTurns[2].Reason != model.AutoErrorResume || resp.UserTurns[2].Error != "upstream 503" {
+	if resp.UserTurns[2].ID != "u3" || resp.UserTurns[2].Offset != off2 || resp.UserTurns[2].By != "argo" || resp.UserTurns[2].Reason != model.AutoErrorResume || resp.UserTurns[2].Error != "upstream 503" || resp.UserTurns[2].Answer != "已自动恢复并完成 全部 测试。" {
 		t.Fatalf("turn 2 auto-mark = %+v", resp.UserTurns[2])
+	}
+	// Verify raw JSON omits "answer" on unanswered turn 1 (omitempty).
+	var rawResp struct {
+		UserTurns []map[string]any `json:"userTurns"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := rawResp.UserTurns[1]["answer"]; present {
+		t.Fatalf("unanswered turn 1 unexpectedly serialized answer key: %+v", rawResp.UserTurns[1])
 	}
 
 	// ETag / If-None-Match -> 304 Not Modified.
@@ -749,6 +787,13 @@ func TestTerminalChatImageCodexAndUnmanagedUserTurns(t *testing.T) {
 			},
 		},
 	})
+	addLine(map[string]any{
+		"type": "response_item", "timestamp": "2026-11-30T10:00:00Z",
+		"payload": map[string]any{
+			"type": "message", "id": "cx-a-mid", "role": "assistant", "cwd": root,
+			"content": []any{map[string]any{"type": "output_text", "text": "Checking images first..."}},
+		},
+	})
 	offTool := addLine(map[string]any{
 		"type": "response_item", "timestamp": "2026-11-30T10:00:01Z",
 		"payload": map[string]any{
@@ -761,6 +806,20 @@ func TestTerminalChatImageCodexAndUnmanagedUserTurns(t *testing.T) {
 		"payload": map[string]any{
 			"type": "function_call", "id": "cx-fc2", "call_id": "call-rf1", "name": "functions.read_file", "cwd": root,
 			"arguments": `{"path":"` + "\\u" + `622a` + "\\u" + `56fe.png"}`,
+		},
+	})
+	addLine(map[string]any{
+		"type": "response_item", "timestamp": "2026-11-30T10:00:03Z",
+		"payload": map[string]any{
+			"type": "reasoning", "id": "cx-reason",
+			"summary": []any{map[string]any{"type": "summary_text", "text": "CODEX_REASONING_HIDDEN"}},
+		},
+	})
+	addLine(map[string]any{
+		"type": "response_item", "timestamp": "2026-11-30T10:00:04Z",
+		"payload": map[string]any{
+			"type": "message", "id": "cx-a-final", "role": "assistant", "cwd": root,
+			"content": []any{map[string]any{"type": "output_text", "text": "### Result\n- Inspected **all** [screenshots](viewed-shot.png) cleanly."}},
 		},
 	})
 	write(t, codexTranscript, sb.String())
@@ -793,7 +852,7 @@ func TestTerminalChatImageCodexAndUnmanagedUserTurns(t *testing.T) {
 	if err := json.Unmarshal(wTurns.Body.Bytes(), &ut); err != nil {
 		t.Fatal(err)
 	}
-	if ut.Identity.Engine != "codex" || ut.Identity.Session != sid || len(ut.UserTurns) != 1 || ut.UserTurns[0].ID != "cx-u1" || ut.UserTurns[0].Text != "inspect codex images" {
+	if ut.Identity.Engine != "codex" || ut.Identity.Session != sid || len(ut.UserTurns) != 1 || ut.UserTurns[0].ID != "cx-u1" || ut.UserTurns[0].Text != "inspect codex images" || ut.UserTurns[0].Answer != "Result Inspected all screenshots cleanly." {
 		t.Fatalf("unmanaged user-turns = %+v", ut)
 	}
 

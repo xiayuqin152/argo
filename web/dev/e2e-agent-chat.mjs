@@ -182,6 +182,11 @@ async function setActivity(pane, open) {
 async function followLatest(pane) {
  await until(() => pane.evaluate((el) => {
   const chat = __loom.term.paneOf(el.dataset.term).chat;
+  if (chat.mode !== 'latest') {
+   if (!chat.loading) void chat.latest();
+   return false;
+  }
+  if (chat.loading) return false;
   if (!chat.stuck || chat.scroller.scrollHeight - chat.scroller.clientHeight - chat.scroller.scrollTop >= 2) {
    chat.bottom();
    return false;
