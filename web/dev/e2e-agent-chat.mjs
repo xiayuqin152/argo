@@ -711,7 +711,7 @@ try {
    const scroll = el.querySelector('.chat-scroll'), dock = el.querySelector('.chat-composer'), text = el.querySelector('.chat-input');
    return { width: el.clientWidth, scrollWidth: scroll.scrollWidth, viewport: scroll.clientWidth, dockWidth: dock.getBoundingClientRect().width, height: text.clientHeight, outer: el.getBoundingClientRect(), composer: dock.getBoundingClientRect() };
   });
-  ok(layout.scrollWidth <= layout.viewport + 1 && layout.dockWidth <= 802 && layout.composer.left >= layout.outer.left && layout.composer.right <= layout.outer.right + 1, `responsive ${width}px: transcript and composer fit the pane`);
+  ok(layout.scrollWidth <= layout.viewport + 1 && layout.dockWidth <= Math.min(layout.width, 1362) && layout.composer.left >= layout.outer.left && layout.composer.right <= layout.outer.right + 1, `responsive ${width}px: transcript and composer fit the pane`);
   await pane.locator('.chat-input').fill('重载后恢复的草稿');
   await pane.locator('.chat-jump').isVisible().then(async (visible) => { if (visible) await pane.locator('.chat-jump').click(); });
   await page.screenshot({ path: path.join(shots, `${engine}-responsive-${width}.png`) });

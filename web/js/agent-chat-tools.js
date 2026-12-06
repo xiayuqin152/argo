@@ -90,6 +90,26 @@ function defaultToolImageEntry(pane, session, spec) {
   }
 }
 
+const TOOL_IMAGE_STRIP_SEL = 'button.chat-image-thumb';
+function handleToolImageStripKey(container, e) {
+  if (!container || !e || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const current = e.target?.closest?.(TOOL_IMAGE_STRIP_SEL);
+  if (!current || !container.contains?.(current)) return;
+  if (typeof container.querySelectorAll !== 'function') return;
+  const items = [...container.querySelectorAll(TOOL_IMAGE_STRIP_SEL)].filter((el) => !el.disabled && !el.hidden);
+  const i = items.indexOf(current);
+  if (i < 0 || items.length < 2) return;
+  const nextIndex = Math.max(0, Math.min(items.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1)));
+  e.preventDefault();
+  e.stopPropagation();
+  if (nextIndex === i) return;
+  const target = items[nextIndex];
+  target.focus();
+  target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+}
+
 function buildToolImages(it, pane, opts) {
   const hasNative = Array.isArray(it.images) && it.images.length > 0;
   const hasFallback = !hasNative && !!it.imagePath && !!it.done && !it.failed;
@@ -99,7 +119,7 @@ function buildToolImages(it, pane, opts) {
     : (spec) => defaultToolImageEntry(pane, opts?.session || '', spec);
   const openImage = typeof opts?.openImage === 'function'
     ? opts.openImage
-    : (typeof viewImage === 'function' ? (file) => viewImage(file).catch?.(() => {}) : null);
+    : (typeof viewImage === 'function' ? (file, viewOpts) => viewImage(file, viewOpts).catch?.(() => {}) : null);
   const entries = [];
   const seen = new Set();
   const push = (spec) => {
@@ -154,8 +174,25 @@ function buildToolImages(it, pane, opts) {
     }
   }
   if (!entries.length) return null;
+  const toolGallery = [];
+  const galleryByEntry = new Map();
+  for (const entry of entries) {
+    if (entry.failed || !entry.url) continue;
+    const file = {
+      hostID: pane?.hostID,
+      url: entry.url,
+      leafUrl: entry.leafUrl,
+      name: entry.name,
+      path: entry.path || undefined,
+      ctx: pane?.ctx,
+      terminal: pane?.id,
+    };
+    galleryByEntry.set(entry, { file, index: toolGallery.length });
+    toolGallery.push(file);
+  }
   const tiles = entries.map((entry) => {
-    if (entry.failed || !entry.url) {
+    const item = galleryByEntry.get(entry);
+    if (!item) {
       return h('div.chat-image-thumb.chat-tool-image.chat-image-failed', {
         role: 'img',
         'aria-label': '图片无法读取或已过期',
@@ -174,15 +211,7 @@ function buildToolImages(it, pane, opts) {
       title: entry.name || entry.path || '查看图片',
       'aria-label': `查看图片 ${entry.name || ''}`.trim(),
       onclick: () => {
-        openImage?.({
-          hostID: pane?.hostID,
-          url: entry.url,
-          leafUrl: entry.leafUrl,
-          name: entry.name,
-          path: entry.path || undefined,
-          ctx: pane?.ctx,
-          terminal: pane?.id,
-        });
+        openImage?.(item.file, { images: toolGallery, index: item.index });
       },
     }, img);
     img.addEventListener('error', () => {
@@ -192,7 +221,9 @@ function buildToolImages(it, pane, opts) {
     }, { once: true });
     return btn;
   });
-  return h('div.chat-tool-images', { role: 'group', 'aria-label': '工具图片' }, ...tiles);
+  const strip = h('div.chat-tool-images', { role: 'group', 'aria-label': '工具图片' }, ...tiles);
+  strip.addEventListener?.('keydown', (e) => handleToolImageStripKey(strip, e));
+  return strip;
 }
 
 export function chatToolNode(it, pane, previous, opts = null) {

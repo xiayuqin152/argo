@@ -15,7 +15,13 @@ function markdownImageNode(n, options) {
   const alt = n.alt || '';
   const name = (typeof resolved === 'object' && resolved?.name) || alt || n.src || '图片';
   const open = typeof options?.openImage === 'function' ? options.openImage
-    : (typeof viewImage === 'function' ? (file) => viewImage(file).catch?.(() => {}) : null);
+    : (typeof viewImage === 'function' ? (file, opts) => viewImage(file, opts).catch?.(() => {}) : null);
+  const info = typeof resolved === 'object' && resolved
+    ? { ...resolved, url, name }
+    : { hostID: options?.source?.hostID, url, name, ctx: options?.source?.ctx, terminal: options?.source?.terminal };
+  const gallery = options?._gallery;
+  const idx = Array.isArray(gallery) ? gallery.length : -1;
+  if (Array.isArray(gallery)) gallery.push(info);
   const img = h('img', { src: url, alt, loading: 'lazy', decoding: 'async' });
   const btn = h('button.chat-md-image', {
     type: 'button',
@@ -24,10 +30,8 @@ function markdownImageNode(n, options) {
     onclick: (e) => {
       e.preventDefault();
       if (!open) return;
-      const info = typeof resolved === 'object' && resolved
-        ? { ...resolved, url, name }
-        : { hostID: options?.source?.hostID, url, name, ctx: options?.source?.ctx, terminal: options?.source?.terminal };
-      open(info);
+      if (Array.isArray(gallery) && gallery.length > 0) open(info, { images: gallery, index: idx });
+      else open(info);
     },
   }, img);
   img.addEventListener('error', () => {
@@ -74,8 +78,11 @@ function codeBlock(b) {
 }
 
 export function renderMarkdown(text, options) {
-  const inline = (nodes) => inlineNodes(nodes, options);
-  return parseMarkdown(text, { relativeLinks: !!options?.source, images: typeof options?.imageURL === 'function' }).map(function block(b) {
+  const renderOpts = typeof options?.imageURL === 'function'
+    ? { ...options, _gallery: Array.isArray(options.gallery) ? options.gallery : [] }
+    : options;
+  const inline = (nodes) => inlineNodes(nodes, renderOpts);
+  return parseMarkdown(text, { relativeLinks: !!renderOpts?.source, images: typeof renderOpts?.imageURL === 'function' }).map(function block(b) {
     switch (b.type) {
       case 'code': return codeBlock(b);
       case 'heading': return h(`div.sv-h.sv-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(b.level + 2) }, ...inline(b.inline));

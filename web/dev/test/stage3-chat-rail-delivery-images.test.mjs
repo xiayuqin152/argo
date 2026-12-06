@@ -58,7 +58,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
   window.localStorage = dom.storage;
 
   const timers = new Map(), frames = new Map(), observers = new Set();
-  const copied = [], openedImages = [], delivered = [], openQueueCalls = [], setQueuedCalls = [];
+  const copied = [], openedImages = [], openedImageCalls = [], delivered = [], openQueueCalls = [], setQueuedCalls = [];
   const createdBlobs = [], revokedBlobs = [];
   let clockID = 0, attemptSeq = 0, blobSeq = 0, seenCalls = 0, nowMs = 1_700_000_000_000;
 
@@ -162,7 +162,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
     openLocalPath() {}, openExternal() {},
     copyText: (text, msg) => copied.push({ text, msg }),
     toast() {},
-    viewImage: async (file) => { openedImages.push(file); },
+    viewImage: async (file, opts) => { openedImages.push(file); openedImageCalls.push({ file, opts }); },
   });
   vm.runInContext(`${helpers}\nglobalThis.bus = new Emitter();globalThis.icon = () => h('span');`, context);
   vm.runInContext(unmodule(read('session-markdown.js')), context);
@@ -205,7 +205,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
   });
 
   return {
-    ...dom, context, chat, pane, api, apiCalls, cards, timers, frames, copied, openedImages,
+    ...dom, context, chat, pane, api, apiCalls, cards, timers, frames, copied, openedImages, openedImageCalls,
     delivered, openQueueCalls, setQueuedCalls, createdBlobs, revokedBlobs,
     seenCalls: () => seenCalls,
     setNow: (ms) => { nowMs = ms; },
@@ -1117,4 +1117,255 @@ test('Persona NavRail upgrade: navRailMark Gaussian wave, clean titles, 3-tier a
   f.document.activeElement = f.chat.input;
   f.dispatch(f.chat.input, 'select');
   assert.equal(f.chat.draftCaret, null, 'active select clears pending draftCaret');
+});
+
+test('Multi-image gallery wiring across composer, user bubbles, assistant Markdown/extra (incl. streaming reuse), turn & tool strips + inline strip arrow-key nav', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  const scrolled = [];
+  const origScroll = f.Node.prototype.scrollIntoView;
+  f.Node.prototype.scrollIntoView = function (arg) {
+    scrolled.push({ node: this, arg });
+    return origScroll.call(this, arg);
+  };
+  f.setPage([]);
+  await f.chat.load('latest');
+
+  // 1. Composer attachments: 2 images + 1 non-image file -> gallery has only the 2 images; ArrowLeft/ArrowRight moves focus between previews.
+  const imgA = new File(['a'], 'a.png', { type: 'image/png' });
+  const txtDoc = new File(['doc'], 'notes.txt', { type: 'text/plain' });
+  const imgB = new File(['b'], 'b.png', { type: 'image/png' });
+  await f.chat.addFiles([imgA, txtDoc, imgB]);
+  const composerPreviews = f.chat.attachmentList.querySelectorAll('button.chat-attachment-preview');
+  assert.equal(composerPreviews.length, 2);
+  composerPreviews[1].click();
+  const compCall = f.openedImageCalls.at(-1);
+  assert.equal(compCall.opts.index, 1);
+  assert.equal(compCall.opts.images.length, 2);
+  assert.equal(compCall.opts.images[0].name, 'a.png');
+  assert.equal(compCall.opts.images[1].name, 'b.png');
+  composerPreviews[0].focus();
+  assert.equal(f.document.activeElement, composerPreviews[0]);
+  const compRight = f.dispatch(composerPreviews[0], 'keydown', { key: 'ArrowRight' });
+  assert.equal(compRight.defaultPrevented, true);
+  assert.equal(f.document.activeElement, composerPreviews[1]);
+  assert.equal(scrolled.at(-1).node, composerPreviews[1]);
+  // Modifier key does not move focus.
+  const compMod = f.dispatch(composerPreviews[1], 'keydown', { key: 'ArrowLeft', metaKey: true });
+  assert.equal(compMod.defaultPrevented, false);
+  assert.equal(f.document.activeElement, composerPreviews[1]);
+  f.dispatch(composerPreviews[1], 'keydown', { key: 'ArrowLeft' });
+  assert.equal(f.document.activeElement, composerPreviews[0]);
+  f.chat.attachments = [];
+  f.chat.renderAttachments();
+
+  // 2. Transcript surfaces: user bubble, turn strip, tool body multi-image strip, and assistant inline + extra shared gallery.
+  const items = [
+    { id: 'u1:0', offset: 100, type: 'message', role: 'user', cwd: '/repo', text: '', images: [{ index: 0, type: 'image/png' }] },
+    { id: 'u1:1', offset: 100, type: 'message', role: 'user', cwd: '/repo', text: '请用 Read查看图片：@/tmp/u-two.png\n请用 Read查看图片：@/tmp/u-three.png\n看这三张' },
+    { id: 'c1', call: 'c1', offset: 200, type: 'tool', name: 'Read', cwd: '/repo', text: JSON.stringify({ file_path: '/repo/t1.png' }) },
+    { id: 'r1', call: 'c1', offset: 250, type: 'result', text: '', images: [{ index: 0, type: 'image/png' }, { index: 1, type: 'image/png' }] },
+    { id: 'c2', call: 'c2', offset: 300, type: 'tool', name: 'Read', cwd: '/repo', text: JSON.stringify({ file_path: 'docs/t2.webp' }) },
+    { id: 'r2', call: 'c2', offset: 350, type: 'result', text: '' },
+    {
+      id: 'a1',
+      offset: 400,
+      type: 'message',
+      role: 'assistant',
+      cwd: '/repo',
+      text: '第一张 ![图一](docs/one.png)\n\n第二张 ![图二](docs/two.png)',
+      images: [{ path: '/tmp/extra-three.jpg' }, { path: '/tmp/extra-four.jpg' }],
+    },
+  ];
+  f.setPage(items);
+  await f.chat.load('latest');
+
+  // 2a. User message bubble passes 3-image gallery & supports inline strip arrow navigation.
+  const userThumbs = f.chat.list.querySelector('.chat-message[data-role="user"] .chat-message-images').querySelectorAll('button.chat-image-thumb');
+  assert.equal(userThumbs.length, 3);
+  userThumbs[2].click();
+  assert.equal(f.openedImageCalls.at(-1).opts.index, 2);
+  assert.equal(f.openedImageCalls.at(-1).opts.images.length, 3);
+  assert.match(f.openedImageCalls.at(-1).opts.images[2].url, /u-three\.png/);
+  userThumbs[0].focus();
+  f.dispatch(userThumbs[0], 'keydown', { key: 'ArrowRight' });
+  assert.equal(f.document.activeElement, userThumbs[1]);
+  f.dispatch(userThumbs[1], 'keydown', { key: 'ArrowRight' });
+  assert.equal(f.document.activeElement, userThumbs[2]);
+  f.dispatch(userThumbs[2], 'keydown', { key: 'ArrowLeft' });
+  assert.equal(f.document.activeElement, userThumbs[1]);
+
+  // 2b. Turn viewed-image strip passes 3-image gallery & supports arrow navigation.
+  const turnThumbs = f.chat.list.querySelector('.chat-turn-images').querySelectorAll('button.chat-image-thumb');
+  assert.equal(turnThumbs.length, 3);
+  turnThumbs[1].click();
+  assert.equal(f.openedImageCalls.at(-1).opts.index, 1);
+  assert.equal(f.openedImageCalls.at(-1).opts.images.length, 3);
+  turnThumbs[0].focus();
+  f.dispatch(turnThumbs[0], 'keydown', { key: 'ArrowRight' });
+  assert.equal(f.document.activeElement, turnThumbs[1]);
+
+  // 2c. Tool body multi-image strip passes tool gallery & supports arrow navigation.
+  const readsDetails = f.chat.list.querySelector('.chat-tool');
+  readsDetails.open = true;
+  f.dispatch(readsDetails, 'toggle');
+  const firstRead = readsDetails.querySelector('.chat-read-run').children[0];
+  firstRead.open = true;
+  f.dispatch(firstRead, 'toggle');
+  const toolThumbs = firstRead.querySelector('.chat-tool-images').querySelectorAll('button.chat-image-thumb');
+  assert.equal(toolThumbs.length, 2);
+  toolThumbs[1].click();
+  assert.equal(f.openedImageCalls.at(-1).opts.index, 1);
+  assert.equal(f.openedImageCalls.at(-1).opts.images.length, 2);
+  toolThumbs[0].focus();
+  f.dispatch(toolThumbs[0], 'keydown', { key: 'ArrowRight' });
+  assert.equal(f.document.activeElement, toolThumbs[1]);
+  f.dispatch(toolThumbs[1], 'keydown', { key: 'ArrowLeft' });
+  assert.equal(f.document.activeElement, toolThumbs[0]);
+
+  // 2d. Assistant message combines inline Markdown images + trailing native extra images in one shared gallery.
+  const asst = f.chat.list.querySelector('.chat-message[data-role="assistant"]');
+  const mdBtns = asst.querySelectorAll('button.chat-md-image');
+  const extraBtns = asst.querySelector('.chat-message-images').querySelectorAll('button.chat-image-thumb');
+  assert.equal(mdBtns.length, 2);
+  assert.equal(extraBtns.length, 2);
+  mdBtns[1].click();
+  assert.equal(f.openedImageCalls.at(-1).opts.index, 1);
+  assert.equal(f.openedImageCalls.at(-1).opts.images.length, 4);
+  assert.deepEqual(
+    [...f.openedImageCalls.at(-1).opts.images.map((x) => x.name)],
+    ['图一', '图二', 'extra-three.jpg', 'extra-four.jpg'],
+  );
+  extraBtns[1].click();
+  assert.equal(f.openedImageCalls.at(-1).opts.index, 3);
+  assert.equal(f.openedImageCalls.at(-1).opts.images.length, 4);
+  extraBtns[0].focus();
+  f.dispatch(extraBtns[0], 'keydown', { key: 'ArrowRight' });
+  assert.equal(f.document.activeElement, extraBtns[1]);
+
+  // 2e. Streaming update reusing leading block DOM keeps shared gallery synchronized!
+  const firstBlockBefore = asst.querySelector('.sv-text').childNodes[0];
+  Object.defineProperty(firstBlockBefore, 'outerHTML', { value: '<p>same-prefix</p>', configurable: true });
+  const origRenderMarkdown = f.context.renderMarkdown;
+  f.context.renderMarkdown = (...args) => {
+    const blocks = origRenderMarkdown(...args);
+    if (blocks[0]) Object.defineProperty(blocks[0], 'outerHTML', { value: '<p>same-prefix</p>', configurable: true });
+    return blocks;
+  };
+  const streamedItems = items.map((it) => (it.id === 'a1'
+    ? { ...it, text: `${it.text}\n\n第三张 ![图三](docs/three.png)` }
+    : it));
+  f.setPage(streamedItems);
+  await f.chat.load('latest');
+  assert.equal(asst.querySelector('.sv-text').childNodes[0], firstBlockBefore, 'leading block reused during streaming');
+  // Clicking reused inline image #0 sees all 5 images!
+  firstBlockBefore.querySelector('button.chat-md-image').click();
+  assert.equal(f.openedImageCalls.at(-1).opts.index, 0);
+  assert.equal(f.openedImageCalls.at(-1).opts.images.length, 5);
+  assert.deepEqual(
+    [...f.openedImageCalls.at(-1).opts.images.map((x) => x.name)],
+    ['图一', '图二', '图三', 'extra-three.jpg', 'extra-four.jpg'],
+  );
+  // Clicking trailing extra image #1 sees shifted index 4 in the same 5-image gallery!
+  const updatedExtraBtns = asst.querySelector('.chat-message-images').querySelectorAll('button.chat-image-thumb');
+  updatedExtraBtns[1].click();
+  assert.equal(f.openedImageCalls.at(-1).opts.index, 4);
+  assert.equal(f.openedImageCalls.at(-1).opts.images.length, 5);
+});
+
+test('Adaptive fluid Chat width CSS + persisted ChatNavigation wideBtn toggle, multi-pane sync, and dispose cleanup', (t) => {
+  // 1. Verify CSS rules for fluid default width, .chat-wide override, alignment, and narrow-pane hiding.
+  const css = fs.readFileSync(new URL('../../css/agent-chat.css', import.meta.url), 'utf8');
+  assert.match(css, /\.agent-chat\s*\{[^}]*--chat-width:\s*clamp\(920px,\s*86cqw,\s*1360px\);/);
+  assert.match(css, /\.agent-chat\.chat-wide\s*\{[^}]*--chat-width:\s*100%;/);
+  assert.match(css, /\.chat-navigation-actions\s+\.chat-wide-toggle\s*\{[^}]*margin-left:\s*auto;/);
+  assert.match(css, /@container\s*\(max-width:\s*640px\)\s*\{[^}]*\.chat-wide-toggle\s*\{[^}]*display:\s*none;/);
+
+  // 2. Verify ChatNavigation wideBtn state, persistence, multi-instance sync, and liveNavs cleanup.
+  const f = chatFixture(t, { managed: true });
+  f.context.icon = (name) => f.context.h('span.i', { dataset: { icon: name } });
+
+  const makePane = (id) => {
+    const p = {
+      hostID: SELF_HOST, ws: 'workspace', id, key: `terminal:${id}`, ctx: 'root:/repo',
+      agent: { run: 'run-1', engine: 'claude' }, info: {},
+      el: f.context.h('section'), head: f.context.h('header', f.context.h('div.acts')), host: f.context.h('div'),
+      markSeen() {}, flushOutbox() {}, refit() {}, focus() {},
+    };
+    p.el.append(p.head, p.host);
+    f.document.body.append(p.el);
+    return p;
+  };
+
+  const nav1 = f.chat.navigation;
+  const actions = nav1.el.querySelector('.chat-navigation-actions');
+  assert.deepEqual([...actions.children], [nav1.searchBtn, nav1.outlineBtn, nav1.wideBtn], 'wideBtn placed after outlineBtn inside .chat-navigation-actions');
+  assert.equal(nav1.wideBtn.disabled, false);
+  nav1.updateReady(false);
+  assert.equal(nav1.searchBtn.disabled, true);
+  assert.equal(nav1.outlineBtn.disabled, true);
+  assert.equal(nav1.wideBtn.disabled, false, 'wideBtn stays enabled when updateReady(false)');
+  assert.equal(nav1.wideBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(nav1.wideBtn.title, '铺满当前窗格宽度');
+  assert.equal(f.chat.el.classList.contains('chat-wide'), false);
+  assert.equal(f.storage.getItem('argo.chat.wide'), null);
+
+  let resize1 = 0, resize2 = 0;
+  f.chat.scheduleResizeInput = () => { resize1++; };
+  const chat2 = new f.context.AgentChat(makePane('term-2'));
+  chat2.resizeInput = () => {};
+  chat2.schedulePoll = () => {};
+  chat2.scheduleResizeInput = () => { resize2++; };
+  const nav2 = chat2.navigation;
+  assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
+  assert.equal(nav2.wideBtn.querySelector('.i').dataset.icon, 'maximize');
+
+  // Toggle ON via pane 1 -> persists '1' and syncs both panes immediately.
+  nav1.wideBtn.click();
+  assert.equal(f.storage.getItem('argo.chat.wide'), '1');
+  for (const [chat, nav] of [[f.chat, nav1], [chat2, nav2]]) {
+    assert.equal(chat.el.classList.contains('chat-wide'), true);
+    assert.equal(nav.wideBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(nav.wideBtn.title, '恢复自适应适中页宽');
+    assert.equal(nav.wideBtn.querySelector('.i').dataset.icon, 'restore');
+  }
+  assert.equal(resize1, 1);
+  assert.equal(resize2, 1);
+
+  // A third AgentChat created while persisted 'argo.chat.wide' === '1' starts wide immediately.
+  const chat3 = new f.context.AgentChat(makePane('term-3'));
+  chat3.resizeInput = () => {};
+  chat3.schedulePoll = () => {};
+  let resize3 = 0;
+  chat3.scheduleResizeInput = () => { resize3++; };
+  assert.equal(vm.runInContext('liveNavs.size', f.context), 3);
+  assert.equal(chat3.el.classList.contains('chat-wide'), true);
+  assert.equal(chat3.navigation.wideBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(chat3.navigation.wideBtn.title, '恢复自适应适中页宽');
+  assert.equal(chat3.navigation.wideBtn.querySelector('.i').dataset.icon, 'restore');
+
+  // Dispose pane 2 -> removed from liveNavs; subsequent toggle only updates live panes 1 & 3.
+  let nav2ApplyCalls = 0;
+  const origNav2Apply = nav2.applyWide.bind(nav2);
+  nav2.applyWide = (...args) => { nav2ApplyCalls++; return origNav2Apply(...args); };
+  chat2.dispose();
+  assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
+
+  chat3.navigation.wideBtn.click();
+  assert.equal(f.storage.getItem('argo.chat.wide'), null, 'toggling off removes argo.chat.wide key');
+  assert.equal(nav2ApplyCalls, 0, 'disposed ChatNavigation is removed from liveNavs and never called again');
+  assert.equal(chat2.el.classList.contains('chat-wide'), true, 'disposed pane DOM untouched');
+  for (const [chat, nav] of [[f.chat, nav1], [chat3, chat3.navigation]]) {
+    assert.equal(chat.el.classList.contains('chat-wide'), false);
+    assert.equal(nav.wideBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(nav.wideBtn.title, '铺满当前窗格宽度');
+    assert.equal(nav.wideBtn.querySelector('.i').dataset.icon, 'maximize');
+  }
+  assert.equal(resize1, 2);
+  assert.equal(resize2, 1);
+  assert.equal(resize3, 1);
+
+  chat3.dispose();
+  assert.equal(vm.runInContext('liveNavs.size', f.context), 1);
+  f.chat.dispose();
+  assert.equal(vm.runInContext('liveNavs.size', f.context), 0);
 });
