@@ -8,7 +8,7 @@ import { liveZoom } from '../../js/pane-zoom-model.js';
 import { TerminalSwitchTimings } from '../../js/terminal-switch-timing.js';
 import { createResizeGate } from '../../js/ptyresize.js';
 import { trackPointer } from '../../js/pointer-drag.js';
-import { splitEven } from '../../js/split-model.js';
+import { splitEven, equalizeAll } from '../../js/split-model.js';
 
 const leaves = n => !n ? [] : n.k ? [n] : [...leaves(n.a),...leaves(n.b)];
 const leafKeys = node => leaves(node).map(n => n.k + ':' + n.id);
@@ -67,7 +67,7 @@ function fixture() {
     pendingSplits: new Map(), pendingNewTabs: new Map(), pendingNewTab: null,
     floating: null, isFloating: p => !!p && env.floating?.pane === p,
     zoomed: new Map(), liveZoom,
-    renderTabHeaders() { bump('headers'); trace.push('headers'); }, dedupeHeads: noop,
+    renderTabHeaders() { bump('headers'); trace.push('headers'); }, dedupeHeads: noop, zoomFromHead: noop,
     applyBroadcast: noop, syncPaneCloseButtons: noop, renderTabs: noop, bgPump: noop, saveUiNow: noop,
     splitDivider: () => h('div.pane-divider'), bindSplitDivider: noop,
     requestAnimationFrame(fn) { frames.set(++frame,fn); return frame; }, cancelAnimationFrame: id => frames.delete(id),
@@ -146,11 +146,9 @@ test('real focusTerminal retains the mounted split and updates only focus/header
   console.log('SPLIT_DOM_COUNTERS '+JSON.stringify({focusAppends:appends,xtermCreates:f.counts.xtermCreate||0,socketCreates:f.counts.socketCreate||0}));
 });
 
-for (const change of ['direction','ratio','nested','tree-instance','replacement','replacement-same-element','new-generation','container','child-container']) test('real render remounts necessary split change: '+change, () => {
+for (const change of ['direction','nested','replacement','replacement-same-element','new-generation','container','child-container']) test('real render remounts necessary split change: '+change, () => {
   const f=fixture();let expected=2;
   if(change==='direction')f.tab.tree.d='v';
-  if(change==='ratio')f.tab.tree.r=.7;
-  if(change==='tree-instance')f.tab.tree=structuredClone(f.tab.tree);
   if(change==='nested'){ const c=f.make('c');f.tab.tree.b={d:'v',r:.5,a:f.tab.tree.b,b:{k:'terminal',id:c.id}};expected=3; }
   if(change==='replacement'){ const old=f.a;const fresh=f.make('a');assert.notEqual(fresh,old); }
   if(change==='replacement-same-element'){const fresh=f.make('a');fresh.el=f.a.el;fresh.host=f.a.host;}
@@ -171,6 +169,20 @@ for (const change of ['direction','ratio','nested','tree-instance','replacement'
   f.reset();f.render();assert.equal(f.counts.paneAppends,expected);
   assert.equal(f.view().querySelectorAll('.pane').length,expected);
   f.reset();f.render();assert.equal(f.counts.paneAppends||0,0,'newly settled structure is retained');
+});
+
+for (const change of ['ratio','tree-instance']) test('real render syncs split ratios and node references in place without detaching panes: '+change, () => {
+  const f=fixture(), root=f.view().children[0], [childA,sash,childB]=root.children;
+  if(change==='ratio')f.tab.tree.r=.7;
+  if(change==='tree-instance')f.tab.tree={...structuredClone(f.tab.tree),r:.35};
+  f.reset();f.render();
+  assert.equal(f.counts.paneAppends||0,0,'ratio/instance sync must not detach or re-append live panes');
+  assert.equal(f.view().children[0],root);
+  assert.equal(root._splitMount.node,f.tab.tree);
+  assert.equal(root._splitMount.r,f.tab.tree.r);
+  assert.equal(childA.style.flex,`${f.tab.tree.r} 1 0`);
+  assert.equal(childB.style.flex,`${1-f.tab.tree.r} 1 0`);
+  assert.equal(sash.getAttribute('aria-valuenow'),String(Math.round(f.tab.tree.r*100)));
 });
 
 test('pending split insertion and removal still rebuild the actual placeholder tree', () => {
@@ -260,14 +272,17 @@ test('UX-26: divider drag and Arrow resize update _splitMount.r without remounti
   assert.equal(f.counts.paneAppends || 0, 0, 'Arrow resize must not tear down split on next render');
   assert.equal(f.view().children[0], box);
 
-  // 2. Pointer drag + pointercancel / lostpointercapture / blur each clear body.dragging and flush resizeGate.
+  // 2. Pointer drag enters dragging only past 2px threshold, and pointercancel / lostpointercapture / blur each clear body.dragging and flush resizeGate.
   for (const ending of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
     let flushed = 0;
     const heldPane = { refit() { flushed++; } };
     f.dom.dispatch(sash, 'pointerdown', { pointerId: 1, clientX: 500, clientY: 100 });
+    assert.equal(f.dom.document.body.classList.contains('dragging'), false, 'pointerdown alone must not enter dragging');
+    f.dom.dispatch(sash, 'pointermove', { pointerId: 1, clientX: 501, clientY: 101 });
+    assert.equal(f.dom.document.body.classList.contains('dragging'), false, 'sub-2px jitter must not enter dragging');
+    f.dom.dispatch(sash, 'pointermove', { pointerId: 1, clientX: 650, clientY: 100 });
     assert.equal(f.dom.document.body.classList.contains('dragging'), true);
     assert.equal(resizeGate.allow(heldPane), false, 'resize held while dragging');
-    f.dom.dispatch(sash, 'pointermove', { pointerId: 1, clientX: 650, clientY: 100 });
     assert.equal(f.tab.tree.r, 0.65);
     assert.equal(box._splitMount.r, 0.65);
     const beforeEnds = dragEnds;
@@ -351,4 +366,157 @@ test('UX-26: nested in-place split keeps ancestor _splitMount and outer divider 
   f.reset();
   f.render();
   assert.equal(f.counts.paneAppends || 0, 0);
+});
+
+test('equalizeTab updates nested split ratios in place without detaching panes and keeps dividers bound to live tree nodes', (t) => {
+  const f = fixture();
+  const c = f.make('c');
+  f.tab.tree = {
+    d: 'h', r: 0.2,
+    a: { k: 'terminal', id: 'a' },
+    b: { d: 'v', r: 0.8, a: { k: 'terminal', id: 'b' }, b: { k: 'terminal', id: 'c' } },
+  };
+  const win = { addEventListener: noop, removeEventListener: noop };
+  const prevWin = globalThis.window;
+  globalThis.window = win;
+  t.after(() => { if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin; });
+
+  let dragEnds = 0, saves = 0;
+  const dividerCode = section('function splitDivider(', 'function renderEmpty(');
+  const eqCode = section('function equalizeTab(tab)', 'export function equalizeFocused()');
+  let equalizeTabFn = null;
+  const divEnv = {
+    h: f.h, document: f.dom.document, window: win, trackPointer,
+    resizeGate: { dragEnded: () => { dragEnds++; } },
+    saveUi: () => { saves++; }, saveUiNow: () => { saves++; },
+    equalizeTab: (tab) => equalizeTabFn(tab),
+  };
+  const { splitDivider, bindSplitDivider } = vm.runInNewContext(`${dividerCode}\n({ splitDivider, bindSplitDivider })`, divEnv);
+  f.env.splitDivider = splitDivider;
+  f.env.bindSplitDivider = bindSplitDivider;
+
+  const eqEnv = {
+    panes: f.panes, leafKeys, equalizeAll,
+    saveUiNow: () => { saves++; },
+    renderTab: (ctx, tab) => { f.api.renderTab(ctx, tab); f.flush(); },
+    toast: noop,
+  };
+  equalizeTabFn = vm.runInNewContext(`${eqCode}\nequalizeTab`, eqEnv);
+
+  f.view().textContent = '';
+  f.reset();
+  f.render();
+  assert.equal(f.counts.paneAppends, 3);
+  const outerBox = f.view().children[0];
+  const outerSash = outerBox.children[1];
+  const innerBox = outerBox.children[2].children[0];
+  const innerSash = innerBox.children[1];
+  outerSash.setPointerCapture = innerSash.setPointerCapture = noop;
+  outerBox.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 600 });
+  innerBox.getBoundingClientRect = () => ({ left: 500, top: 0, width: 500, height: 600 });
+
+  // Double-clicking with sub-2px pointer jitter before dblclick must NOT enter dragging or touch resizeGate.
+  f.reset();
+  const savesBeforeClick = saves;
+  f.dom.dispatch(outerSash, 'pointerdown', { pointerId: 2, clientX: 200, clientY: 150 });
+  f.dom.dispatch(outerSash, 'pointermove', { pointerId: 2, clientX: 201, clientY: 151 });
+  f.dom.dispatch(outerSash, 'pointerup', { pointerId: 2, clientX: 201, clientY: 151 });
+  assert.equal(f.dom.document.body.classList.contains('dragging'), false);
+  assert.equal(outerSash.classList.contains('drag'), false);
+  assert.equal(dragEnds, 0, 'sub-2px click/dblclick jitter must not trigger resizeGate.dragEnded');
+  assert.equal(saves, savesBeforeClick, 'sub-2px click/dblclick jitter must not trigger saveUi/saveUiNow');
+  assert.equal(f.tab.tree.r, 0.2, 'sub-2px click jitter leaves split ratio untouched');
+
+  // Double-click invokes equalizeTab: flex updates in place for BOTH outer and inner splits with ZERO DOM detachment.
+  const oldTree = f.tab.tree;
+  f.dom.dispatch(outerSash, 'dblclick');
+  assert.notEqual(f.tab.tree, oldTree, 'equalizeAll returns new tree nodes');
+  assert.equal(f.counts.paneAppends || 0, 0, 'equalizeTab must not detach or re-append any pane');
+  assert.equal(f.view().children[0], outerBox, 'outer split container stays mounted');
+  assert.equal(outerBox.children[2].children[0], innerBox, 'inner split container stays mounted');
+  assert.equal(f.a.el.parentNode, outerBox.children[0]);
+  assert.equal(f.b.el.parentNode, innerBox.children[0]);
+  assert.equal(c.el.parentNode, innerBox.children[2]);
+  assert.equal(outerBox._splitMount.node, f.tab.tree);
+  assert.equal(outerBox._splitMount.r, 0.5);
+  assert.equal(outerBox.children[0].style.flex, '0.5 1 0');
+  assert.equal(outerBox.children[2].style.flex, '0.5 1 0');
+  assert.equal(outerSash.getAttribute('aria-valuenow'), '50');
+  assert.equal(innerBox._splitMount.node, f.tab.tree.b);
+  assert.equal(innerBox._splitMount.r, 0.5);
+  assert.equal(innerBox.children[0].style.flex, '0.5 1 0');
+  assert.equal(innerBox.children[2].style.flex, '0.5 1 0');
+  assert.equal(innerSash.getAttribute('aria-valuenow'), '50');
+
+  // Subsequent drag and keyboard resize mutate the NEW live tab.tree node (not the stale pre-equalize node).
+  f.dom.dispatch(outerSash, 'keydown', { key: 'ArrowRight' });
+  assert.equal(f.tab.tree.r, 0.53);
+  assert.equal(oldTree.r, 0.2, 'stale pre-equalize node is never mutated');
+  assert.equal(outerBox._splitMount.r, 0.53);
+
+  f.dom.dispatch(innerSash, 'pointerdown', { pointerId: 3, clientX: 600, clientY: 300 });
+  f.dom.dispatch(innerSash, 'pointermove', { pointerId: 3, clientX: 600, clientY: 420 });
+  f.dom.dispatch(innerSash, 'pointerup', { pointerId: 3, clientX: 600, clientY: 420 });
+  assert.equal(f.tab.tree.b.r, 0.7);
+  assert.equal(innerBox._splitMount.r, 0.7);
+  assert.equal(dragEnds, 1);
+  f.reset();
+  f.render();
+  assert.equal(f.counts.paneAppends || 0, 0);
+});
+
+test('renderTab preserves terminal scroll position across structural rebuilds', () => {
+  const f = fixture();
+  const scrollCalls = { a: [], b: [] };
+  const vpA = { _latestYDisp: 500, queueSync() { scrollCalls.a.push('queueSync'); } };
+  const vpB = { _latestYDisp: 120, queueSync() { scrollCalls.b.push('queueSync'); } };
+  f.a.term.buffer = { active: { type: 'normal', baseY: 500, viewportY: 500 } };
+  f.a.term._core = { _viewport: vpA };
+  f.a.term.scrollToBottom = () => scrollCalls.a.push('bottom');
+  f.a.term.scrollToLine = (y) => scrollCalls.a.push(`line:${y}`);
+  f.b.term.buffer = { active: { type: 'normal', baseY: 500, viewportY: 120 } };
+  f.b.term._core = { _viewport: vpB };
+  f.b.term.scrollToBottom = () => scrollCalls.b.push('bottom');
+  f.b.term.scrollToLine = (y) => scrollCalls.b.push(`line:${y}`);
+
+  // Structural direction change forces a DOM rebuild (detach + re-append).
+  f.tab.tree.d = 'v';
+  f.reset();
+  f.api.renderTab('ctx', f.tab);
+  assert.equal(f.counts.paneAppends, 2);
+  assert.equal(vpA._latestYDisp, undefined, 'viewport cache cleared so xterm resyncs DOM scrollTop');
+  assert.equal(vpB._latestYDisp, undefined);
+  assert.deepEqual(scrollCalls.a, ['queueSync', 'bottom'], 'pane at bottom stays pinned to bottom after rebuild');
+  assert.deepEqual(scrollCalls.b, ['queueSync', 'line:120'], 'scrolled-up pane restores exact viewportY after rebuild');
+  f.flush();
+});
+
+test('refit(true) invalidates _gridCache and measured rect caches and passes now=true to applyMeasuredGrid', () => {
+  const refitSrc = section('  refit(immediate = false) {', '  focusInput()');
+  const calls = [];
+  const { refit } = vm.runInNewContext(`({ ${refitSrc} })`, {
+    count: noop,
+    isFloating: () => false,
+    floating: null,
+    document: { body: { classList: { contains: () => false } } },
+    resizeGate: { allow: () => true },
+    cancelAnimationFrame: noop,
+    requestAnimationFrame: (fn) => { calls.push('raf'); fn(); return 1; },
+  });
+  let rectCleared = 0;
+  const pane = {
+    opened: true,
+    term: {},
+    host: { offsetWidth: 800, offsetHeight: 400 },
+    _gridCache: { cols: 10, rows: 24 },
+    _hostRect: { width: 100, height: 400 },
+    fit: { setMeasuredRect(v) { if (v === null) rectCleared++; } },
+    canClaimGeometry: () => true,
+    applyMeasuredGrid(now) { calls.push({ now, cache: this._gridCache, rect: this._hostRect }); },
+  };
+  refit.call(pane, true);
+  assert.equal(pane._gridCache, null, 'immediate refit clears stale _gridCache');
+  assert.equal(pane._hostRect, null, 'immediate refit clears stale _hostRect');
+  assert.equal(rectCleared, 1, 'immediate refit clears FitAddon cached rect before measurement');
+  assert.deepEqual(calls, [{ now: true, cache: null, rect: null }], 'immediate refit calls applyMeasuredGrid(true) synchronously');
 });

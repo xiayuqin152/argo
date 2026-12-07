@@ -66,6 +66,23 @@ export function ownerRun(owner) {
   return typeof owner === 'string' && owner.startsWith('agent:') && owner.length > 6 ? owner.slice(6) : null;
 }
 
+// "terminal:<id>" → terminal id; anything else → null
+export function ownerTerminal(owner) {
+  return typeof owner === 'string' && owner.startsWith('terminal:') && owner.length > 9 ? owner.slice(9) : null;
+}
+
+// "session:<key>" → external session key; anything else → null
+export function ownerSession(owner) {
+  return typeof owner === 'string' && owner.startsWith('session:') && owner.length > 8 ? owner.slice(8) : null;
+}
+
+// "<ws>/run/<id>" | "<ws>/terminal/<id>" | "<ws>/session/<key>" → { kind, id } | null
+export function sessionOwner(session) {
+  if (typeof session !== 'string' || !session) return null;
+  const match = session.match(/\/(run|terminal|session)\/([^/]+)$/);
+  return match ? { kind: match[1], id: match[2] } : null;
+}
+
 // Keep only well-formed tabs from the scoped server directory (ids must be unique strings).
 export function sanitizeTabs(list, ws) {
   if (!Array.isArray(list)) return [];
@@ -214,7 +231,7 @@ export function shouldFollowActivity({
   if (!targetTab || targetTab === currentTab?.id) return false;
   if (userLocked || interactive) return false;
   if (currentTab?.takeover) return false;
-  if (currentTab && !ownerRun(currentTab.owner)) return false;
+  if (currentTab && !ownerRun(currentTab.owner) && !ownerTerminal(currentTab.owner) && !ownerSession(currentTab.owner)) return false;
   if (currentTab && lastSwitchAt > 0 && now - lastSwitchAt < cooldown) return false;
   return true;
 }
@@ -223,6 +240,22 @@ export function agentTabCount(tabs, run) {
   if (!run || !Array.isArray(tabs)) return 0;
   let count = 0;
   for (const t of tabs) if (ownerRun(t?.owner) === run) count++;
+  return count;
+}
+
+export function terminalTabCount(tabs, terminal, groups = []) {
+  if (!terminal || !Array.isArray(tabs)) return 0;
+  const termGroups = new Set();
+  for (const g of Array.isArray(groups) ? groups : []) {
+    if (!g || typeof g.id !== 'string' || !g.id) continue;
+    const so = sessionOwner(g.session);
+    if (g.terminal === terminal || (so?.kind === 'terminal' && so.id === terminal)) termGroups.add(g.id);
+  }
+  let count = 0;
+  for (const t of tabs) {
+    if (!t) continue;
+    if (ownerTerminal(t.owner) === terminal || (t.group && termGroups.has(t.group))) count++;
+  }
   return count;
 }
 
@@ -381,21 +414,24 @@ const POINT_TEXT = {
 export const assistPointText = (point) => (Object.hasOwn(POINT_TEXT, point) ? POINT_TEXT[point] : '');
 
 // ---- toolbar at a pane's width (UN-L:browser_agent) ----
-// What the address row shows at `width` px. Below 460 px the grant button uses
+// What the address row shows at `width` px. Below 460 px (raised when single-tab
+// compact actions or the Agent history pill occupy the row) the grant button uses
 // its short label in every pane (its title keeps the full wording) and never
-// shrinks below that text; lower-priority buttons go first so it and a usable
-// address field always fit.
+// shrinks below that text; lower-priority buttons go first so it, the collapse
+// and close buttons, and a usable address field always fit.
 export const NARROW_BAR = 460;
 // `problems` is the FT119-01 item's mode: a count stays at every width, the
 // 「记录报错」 offer goes in a narrow pane.
 export function toolbarPlan({ width, single = false, native = true, recording = false, history = false, grant = 'none', problems = null }) {
-  const narrow = width < NARROW_BAR;
+  const narrowAt = NARROW_BAR + (single ? 64 : 0) + (history ? 88 : 0);
+  const narrow = width < narrowAt;
   const crowded = narrow && (history || single);
   const control = grant === 'mine' ? (narrow ? '停止' : '停止 Agent')
     : grant === 'other' ? (narrow ? '已授权' : '已授权其他工作区')
       : (narrow ? '允许' : '允许 Agent');
-  const navGone = (history && width < 340) || width < 300;
+  const navGone = width < (history ? 340 : 300) + (single ? 64 : 0);
   return {
+    narrow,
     control,
     hidden: {
       inspectBtn: !native || recording || narrow,

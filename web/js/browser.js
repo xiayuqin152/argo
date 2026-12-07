@@ -27,7 +27,7 @@ import { webQuote } from './quote-model.js';
 import { grantPageTo } from './browser-page-grant.js';
 import {
   registerPaneType, addPane, revealPane, closePane, notePaneFocus, refreshTabs, allPanes, paneOf, visiblePane, focusedPane, focusCurrent,
-  zoomTerminals, keyboardInTerminal, addClosedSection, addReopenHandler, restoreBorrowedBrowser,
+  zoomTerminals, keyboardInTerminal, addClosedSection, addReopenHandler, restoreBorrowedBrowser, tabOfPane, leafKeysOf, refreshPaneHead,
 } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
 import { addAgentRowExtra, refreshAgentExtras, render as renderSidebar } from './sidebar.js';
@@ -142,7 +142,7 @@ let expiryTimer = 0;
 const inShell = () => inNativeShell();
 const tabById = (id) => tabs.find((t) => t.id === id) || null;
 const takenOver = (t) => !!t?.takeover;
-const syncTakeoverControl = () => setBrowserTakeoverControl(tabs.some((t) => t.takeover && M.ownerRun(t.owner)));
+const syncTakeoverControl = () => setBrowserTakeoverControl(tabs.some((t) => t.takeover && (M.ownerRun(t.owner) || M.ownerTerminal(t.owner) || M.ownerSession(t.owner))));
 // A takeover event changes only takeover; a hand-back also ends the Agent's wait.
 function applyTakeover(m) {
   const t = tabById(m.tab);
@@ -741,17 +741,80 @@ class BrowserPane {
     if (this.disposed) return false;
     if (!(await this.leaveRecording('收起浏览器'))) return false;
     const run = this.agentRun();
-    dismiss({ ...this.st, run: run || this.st.run || '' });
+    const terminal = this.agentTerminal();
+    const sess = this.group()?.session || this.st.session || '';
+    dismiss({
+      ...this.st,
+      run: run || this.st.run || '',
+      terminal: terminal || this.st.terminal || this.group()?.terminal || '',
+      session: sess,
+    });
     await closePane(this.key, { ask: false, keepBrowser: true });
     if (typeof badges === 'function') badges();
     return true;
+  }
+  agentTerminal() {
+    if (this.agentRun()) return '';
+    if (this.st.terminal) return this.st.terminal;
+    const g = this.group();
+    if (g?.terminal) return g.terminal;
+    const so = M.sessionOwner(g?.session || this.st.session || '');
+    if (so?.kind === 'terminal') return so.id;
+    if (!this.st.group) {
+      const cur = this.cur();
+      return cur ? (M.ownerTerminal(cur.owner) || '') : '';
+    }
+    for (const t of this.pageTabs()) {
+      const term = M.ownerTerminal(t.owner);
+      if (term) return term;
+    }
+    return '';
+  }
+  externalSession() {
+    if (this.agentRun() || this.agentTerminal()) return '';
+    const so = M.sessionOwner(this.group()?.session || this.st.session || '');
+    if (so?.kind === 'session') return so.id;
+    if (!this.st.group) {
+      const cur = this.cur();
+      return cur ? (M.ownerSession(cur.owner) || '') : '';
+    }
+    for (const t of this.pageTabs()) {
+      const s = M.ownerSession(t.owner);
+      if (s) return s;
+    }
+    return '';
+  }
+  isSoloPane() {
+    if (typeof tabOfPane === 'function' && typeof leafKeysOf === 'function') {
+      const tab = tabOfPane(this.key);
+      if (tab) return leafKeysOf(tab).length <= 1;
+    }
+    const view = this.el?.closest?.('.term-tabview');
+    if (view) return view.classList.contains('single');
+    return true;
+  }
+  canCollapse() {
+    if (this.agentRun() || this.agentTerminal() || this.externalSession()) return true;
+    return !!(this.cur() && this.pageTabs().length > 0 && !this.isSoloPane());
+  }
+  syncHideBtn() {
+    if (!this.hideBtn) return;
+    const show = this.canCollapse();
+    if (this.hideBtn.hidden !== !show) this.hideBtn.hidden = !show;
+    if (show) {
+      const bound = !!(this.agentRun() || this.agentTerminal());
+      const title = bound
+        ? '收起浏览器（网页留在后台供 Agent 使用，点终端顶栏「展开浏览器」可再打开）'
+        : '收起浏览器（仅关闭窗格，网页留在后台不销毁）';
+      if (this.hideBtn.title !== title) this.hideBtn.title = title;
+    }
   }
   update() { this.render(); }
   ensureOpen() {
     if (this._updateDirty) { this._updateDirty = false; this.render(); }
     scheduleFrames();
   }
-  refit() { scheduleFrames(); }
+  refit() { this.syncHideBtn(); scheduleFrames(); }
   focus() {
     if (this._updateDirty) { this._updateDirty = false; this.render(); }
     if (this.st.autoBrowser) this.retain();
@@ -947,7 +1010,7 @@ class BrowserPane {
     // Page actions remain available in the page menu. In a narrow pane their
     // extra toolbar buttons must give the address and grant controls room.
     for (const { action, el } of this.pageActions) {
-      const hidden = barWidth < M.NARROW_BAR || !action.visible(this, cur);
+      const hidden = plan.narrow || !action.visible(this, cur);
       if (el.hidden !== hidden) el.hidden = hidden;
     }
   }
@@ -1337,7 +1400,7 @@ class BrowserPane {
   pageMenu() {
     const t = this.cur();
     const items = [];
-    if (this.agentRun()) {
+    if (this.canCollapse()) {
       items.push({ label: '收起浏览器', sub: '保留后台网页，随时可再展开', icon: 'panelRightClose', onClick: () => void this.hidePane() });
     }
     for (const { action } of this.pageActions) items.push(...(action.menu?.(this, t) || []));
@@ -1518,9 +1581,14 @@ class BrowserPane {
       }
       this.bar.classList.toggle('bw-single', single);
     }
+    this.syncHideBtn();
     const paneRun = this.agentRun();
-    if (this.hideBtn && this.hideBtn.hidden !== !paneRun) this.hideBtn.hidden = !paneRun;
-    const liveActivity = paneRun ? activity.get(paneRun) : null;
+    const paneTerm = !paneRun ? this.agentTerminal() : '';
+    const paneSess = this.group()?.session || this.st.session || '';
+    const liveActivity = paneRun
+      ? activity.get(paneRun)
+      : (paneTerm ? (activity.get(paneTerm) || activity.get(`${workspace}/terminal/${paneTerm}`)) : null)
+        || (paneSess ? activity.get(paneSess) : null);
     const liveAgentTab = liveActivity && M.isActive(liveActivity) ? liveActivity.tab : null;
     // Built aside, then patched in: a tab that looks the same keeps its element.
     const nextTabs = [];
@@ -1819,7 +1887,10 @@ function onTabs(ev) {
   for (const p of bpanes.values()) {
     if (p.ws !== workspace) continue;
     if (!p.st.group) {
-      p.st.group = tabById(p.st.tab)?.group || (p.st.run && groups.find((g) => g.session === `${workspace}/run/${p.st.run}`)?.id) || null;
+      p.st.group = tabById(p.st.tab)?.group
+        || (p.st.run && groups.find((g) => g.session === `${workspace}/run/${p.st.run}`)?.id)
+        || (p.st.terminal && groups.find((g) => g.terminal === p.st.terminal || g.session === `${workspace}/terminal/${p.st.terminal}`)?.id)
+        || null;
       if (p.st.group) {
         moved = true;
         const bound = p.group();
@@ -1844,13 +1915,14 @@ function onTabs(ev) {
     p.st.tab = M.nextTabFor(p.st.tab, prev, own);
     if (group && (!p.st.tab || !p.started)) p.st.tab = own.find((t) => t.id === group.current)?.id || own[0]?.id || null;
     if (!p.st.group && !p.st.tab && p.st.run) p.st.tab = latestTabOf(p.st.run);
+    if (!p.st.group && !p.st.tab && p.st.terminal && typeof latestTabOfTerminal === 'function') p.st.tab = latestTabOfTerminal(p.st.terminal);
     // An unbound pane is an explicit start page. The workspace's active tab
     // cannot identify its selection; restore only this pane's saved tab/group/run.
     p.started = true;
     if (p.userLockedTab === '') {
       if (p.st.tab !== null) {
         const curTab = tabById(p.st.tab);
-        p.userLockedTab = curTab && !M.ownerRun(curTab.owner) ? p.st.tab : null;
+        p.userLockedTab = curTab && !M.ownerRun(curTab.owner) && !M.ownerTerminal(curTab.owner) && !M.ownerSession(curTab.owner) ? p.st.tab : null;
       }
     } else if (p.userLockedTab && p.st.tab !== p.userLockedTab && !nextIds.has(p.userLockedTab)) {
       p.userLockedTab = null;
@@ -2292,6 +2364,30 @@ function latestTabOf(run) {
   const list = agentTabs(run);
   return list.length ? list[list.length - 1].id : null;
 }
+function terminalLabel(terminal) {
+  const tp = typeof paneOf === 'function' ? paneOf(terminal) : null;
+  return tp?.label?.() || `终端 ${terminal}`;
+}
+function terminalTabs(terminal) {
+  if (!terminal) return [];
+  const termGroups = new Set();
+  for (const g of groups) {
+    const so = M.sessionOwner(g.session);
+    if (g.terminal === terminal || (so?.kind === 'terminal' && so.id === terminal)) termGroups.add(g.id);
+  }
+  return tabs.filter((t) => M.ownerTerminal(t.owner) === terminal || (t.group && termGroups.has(t.group)));
+}
+function latestTabOfTerminal(terminal) {
+  if (!terminal) return null;
+  const acts = [activity.get(terminal), activity.get(`${workspace}/terminal/${terminal}`)]
+    .filter((a) => a?.tab && tabById(a.tab))
+    .sort((x, y) => (y.seen || 0) - (x.seen || 0));
+  if (acts.length) return acts[0].tab;
+  const group = groups.find((g) => g.terminal === terminal || g.session === `${workspace}/terminal/${terminal}`);
+  if (group?.current && tabById(group.current)) return group.current;
+  const list = terminalTabs(terminal);
+  return list.length ? list[list.length - 1].id : null;
+}
 function flashAgents() {
   for (const p of bpanes.values()) {
     p.agentBtn.classList.remove('flash');
@@ -2313,7 +2409,12 @@ function onActivity(m) {
   armExpiry();
   const now = Date.now();
   for (const p of bpanes.values()) {
-    if (!((a.group ? p.st.group === a.group : a.run && p.st.run === a.run) && a.tab && tabById(a.tab))) continue;
+    const match = a.group
+      ? p.st.group === a.group
+      : (a.run && p.st.run === a.run)
+        || (a.terminal && (p.agentTerminal?.() || p.st.terminal) === a.terminal)
+        || (a.session && (p.group?.()?.session || p.st.session) === a.session);
+    if (!(match && a.tab && tabById(a.tab))) continue;
     const cur = p.cur?.() || null;
     const interactive = !!p.findUI?.state?.open
       || (typeof document !== 'undefined' && document.activeElement === p.addr)
@@ -2381,16 +2482,16 @@ function addSessionBrowser(leaf, tp) {
     : { ctx: app.ui.ctx, focus: false });
 }
 function autoOpen(a) {
-  if (findPane((p) => a.group ? p.st.group === a.group : a.run && p.st.run === a.run)) return;
+  if (findPane((p) => a.group ? p.st.group === a.group : a.run ? p.st.run === a.run : a.terminal ? (p.agentTerminal?.() || p.st.terminal) === a.terminal : false)) return;
   if (a.op === 'close') return;
-  const tab = tabById(a.tab || latestTabOf(a.run));
+  const tab = tabById(a.tab || (a.run ? latestTabOf(a.run) : a.terminal && typeof latestTabOfTerminal === 'function' ? latestTabOfTerminal(a.terminal) : null));
   if (!tab || (a.group && tab.group !== a.group)) return;
   const group = groups.find((g) => g.id === tab.group);
   const ag = app.agents.get(a.run);
   const tp = paneOf(a.terminal || ag?.terminal);
   if (!tp?.ctx && !a.group) return;
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab: tab.id, run: a.run || null, terminal: tp?.id || null, session: a.session, group: a.group || null,
+  Object.assign(paneState(leaf.id), { tab: tab.id, run: a.run || null, terminal: tp?.id || a.terminal || null, session: a.session, group: a.group || null,
     autoBrowser: group?.session ? { hostID: workspaceHost, ws: workspace, group: group.id, session: group.session } : null });
   if (state.state === 'open' && paneState(leaf.id).autoBrowser) observedAutoBrowsers.add(paneState(leaf.id).autoBrowser);
   addSessionBrowser(leaf, tp);
@@ -2411,76 +2512,136 @@ export function openAgentTab(run, { focus = true } = {}) {
   if (typeof badges === 'function') badges();
   return !!np;
 }
+export function openTerminalTab(terminal, { focus = true } = {}) {
+  if (!terminal) return false;
+  const tab = latestTabOfTerminal(terminal);
+  const group = tabById(tab)?.group || groups.find((g) => g.terminal === terminal || g.session === `${workspace}/terminal/${terminal}`)?.id;
+  const tp = paneOf(terminal);
+  const session = groups.find((g) => g.id === group)?.session || `${workspace}/terminal/${terminal}`;
+  undismiss({ group: group || '', session, terminal });
+  const p = findPane((x) => !x.disposed && (!x.ws || x.ws === workspace) && (group ? x.st.group === group : (x.agentTerminal?.() || x.st.terminal) === terminal));
+  if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
+  const leaf = { k: 'browser', id: newId() };
+  Object.assign(paneState(leaf.id), { tab, run: null, group: group || null, terminal, session });
+  const np = addSessionBrowser(leaf, tp);
+  if (np) revealPane(np.key, { focus });
+  if (typeof badges === 'function') badges();
+  return !!np;
+}
 function badges(sidebar = true) {
   const openRuns = new Set();
+  const openTerminals = new Set();
   for (const bp of bpanes.values()) {
     if (bp.disposed || bp.ws !== workspace) continue;
+    bp.syncHideBtn?.();
     const r = bp.agentRun?.() || bp.st?.run || '';
     if (r) openRuns.add(r);
+    const term = bp.agentTerminal?.() || (!r && bp.st?.terminal) || '';
+    if (term) openTerminals.add(term);
   }
   const want = new Map();
+  const groupList = typeof groups !== 'undefined' ? groups : [];
   for (const p of allPanes()) {
     if (p.kind !== 'terminal') continue;
     const run = p.agent?.run;
-    if (!run) continue;
-    const ag = app.agents.get(run) || p.agent;
-    const model = M.agentBadgeModel({
-      ask: M.browserAsk(ag),
-      busy: M.busyActivity(activity.get(run)),
-      tabCount: M.agentTabCount(tabs, run),
-      paneOpen: openRuns.has(run),
-    });
-    if (model) want.set(p.key, { tp: p, run, model });
+    if (run) {
+      const ag = app.agents.get(run) || p.agent;
+      const model = M.agentBadgeModel({
+        ask: M.browserAsk(ag),
+        busy: M.busyActivity(activity.get(run)),
+        tabCount: M.agentTabCount(tabs, run),
+        paneOpen: openRuns.has(run),
+      });
+      if (model) want.set(p.key, { tp: p, run, terminal: '', model });
+    } else if (p.id) {
+      const busy = M.busyActivity(activity.get(p.id)) || M.busyActivity(activity.get(`${workspace}/terminal/${p.id}`));
+      const tabCount = typeof M.terminalTabCount === 'function' ? M.terminalTabCount(tabs, p.id, groupList) : 0;
+      const ask = M.browserAsk(p.info?.unmanaged);
+      const model = M.agentBadgeModel({
+        ask,
+        busy,
+        tabCount,
+        paneOpen: openTerminals.has(p.id),
+      });
+      if (model) want.set(p.key, { tp: p, run: '', terminal: p.id, model });
+    }
   }
   for (const p of allPanes()) {
     if (p.kind !== 'terminal') continue;
     const head = p.el.querySelector('.pane-head');
     const have = head?.querySelector('.bw-busy');
     const w = want.get(p.key);
-    if (!w) { have?.remove(); continue; }
-    const sig = `${w.run}|${w.model.kind}|${w.model.terminalLabel}|${w.model.tab || ''}`;
+    if (!w) {
+      if (have) {
+        have.remove();
+        if (typeof refreshPaneHead === 'function') refreshPaneHead(p.key);
+      }
+      continue;
+    }
+    const sig = `${w.run ? 'r:' + w.run : 't:' + w.terminal}|${w.model.kind}|${w.model.terminalLabel}|${w.model.tab || ''}`;
     if (have?.dataset.sig === sig) continue;
     have?.remove();
     const node = w.model.kind === 'ask'
-      ? askBadge(w.run, w.model.tab, w.model.terminalLabel)
-      : busyBadge(w.run, w.model.terminalLabel, { kind: w.model.kind, title: w.model.title });
+      ? askBadge(w.run, w.model.tab, w.model.terminalLabel, w.terminal ? { terminal: w.terminal } : undefined)
+      : busyBadge(w.run, w.model.terminalLabel, { kind: w.model.kind, title: w.model.title, ...(w.terminal ? { terminal: w.terminal } : {}) });
     node.dataset.sig = sig;
-    head?.insertBefore(node, head.querySelector('.acts'));
+    if (head) {
+      head.insertBefore(node, head.querySelector('.acts'));
+      if (typeof refreshPaneHead === 'function') refreshPaneHead(p.key);
+    }
   }
   if (sidebar) {
     renderSidebar();
     if (typeof refreshAgentExtras === 'function') refreshAgentExtras();
   }
 }
-function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用的标签' } = {}) {
+function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用的标签', terminal = '' } = {}) {
   const cls = kind === 'hidden' ? 'button.bw-busy.idle' : 'button.bw-busy';
-  return h(cls, { type: 'button', dataset: { run }, title, 'aria-label': `${agentName(run)} ${text}`,
-    onclick: (e) => { e.stopPropagation(); openAgentTab(run); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
+  const who = run ? agentName(run) : terminalLabel(terminal);
+  return h(cls, { type: 'button', dataset: run ? { run } : { terminal }, title, 'aria-label': `${who} ${text}`,
+    onclick: (e) => { e.stopPropagation(); if (run) openAgentTab(run); else openTerminalTab(terminal); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
 }
 addAgentRowExtra((a) => {
-  if (a.ws && a.ws !== workspace) return null;
-  // B-01: waiting in ask-user is the Agent waiting for you, not using the browser.
-  const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentRun?.() || bp.st?.run) === a.run);
-  const model = M.agentBadgeModel({
-    ask: M.browserAsk(a),
-    busy: M.busyActivity(activity.get(a.run)),
-    tabCount: M.agentTabCount(tabs, a.run),
-    paneOpen: open,
-  });
-  if (!model) return null;
-  if (model.kind === 'ask') return { node: Object.assign(askBadge(a.run, model.tab), { tabIndex: -1 }), label: '等你在浏览器里操作' };
-  return { node: Object.assign(busyBadge(a.run, model.label, { kind: model.kind, title: model.title }), { tabIndex: -1 }), label: model.terminalLabel };
+  if (!a || (a.ws && a.ws !== workspace)) return null;
+  if (a.run) {
+    // B-01: waiting in ask-user is the Agent waiting for you, not using the browser.
+    const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentRun?.() || bp.st?.run) === a.run);
+    const model = M.agentBadgeModel({
+      ask: M.browserAsk(a),
+      busy: M.busyActivity(activity.get(a.run)),
+      tabCount: M.agentTabCount(tabs, a.run),
+      paneOpen: open,
+    });
+    if (!model) return null;
+    if (model.kind === 'ask') return { node: Object.assign(askBadge(a.run, model.tab), { tabIndex: -1 }), label: '等你在浏览器里操作' };
+    return { node: Object.assign(busyBadge(a.run, model.label, { kind: model.kind, title: model.title }), { tabIndex: -1 }), label: model.terminalLabel };
+  }
+  if (a.terminal) {
+    const groupList = typeof groups !== 'undefined' ? groups : [];
+    const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentTerminal?.() || (!bp.agentRun?.() && !bp.st?.run && bp.st?.terminal)) === a.terminal);
+    const model = M.agentBadgeModel({
+      ask: M.browserAsk(a),
+      busy: M.busyActivity(activity.get(a.terminal)) || M.busyActivity(activity.get(`${workspace}/terminal/${a.terminal}`)),
+      tabCount: typeof M.terminalTabCount === 'function' ? M.terminalTabCount(tabs, a.terminal, groupList) : 0,
+      paneOpen: open,
+    });
+    if (!model) return null;
+    if (model.kind === 'ask') return { node: Object.assign(askBadge('', model.tab, undefined, { terminal: a.terminal }), { tabIndex: -1 }), label: '等你在浏览器里操作' };
+    return { node: Object.assign(busyBadge('', model.label, { kind: model.kind, title: model.title, terminal: a.terminal }), { tabIndex: -1 }), label: model.terminalLabel };
+  }
+  return null;
 }, { nav: true });
-function askBadge(run, tab, text = '等你') {
-  return h('button.bw-busy.ask', { type: 'button', dataset: { run }, title: '打开它在等你操作的标签', 'aria-label': `${agentName(run)} 在等你在浏览器里操作，打开那个标签`,
-    onclick: (e) => { e.stopPropagation(); showTab(tab, { run }); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
+function askBadge(run, tab, text = '等你', { terminal = '' } = {}) {
+  const who = run ? agentName(run) : terminalLabel(terminal);
+  return h('button.bw-busy.ask', { type: 'button', dataset: run ? { run } : { terminal }, title: '打开它在等你操作的标签', 'aria-label': `${who} 在等你在浏览器里操作，打开那个标签`,
+    onclick: (e) => { e.stopPropagation(); showTab(tab, run ? { run } : { terminal }); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
 }
 // B-01: whether this window shows `tab` on screen (the shell's notification rules).
 export const tabShown = (tab) => !!findPane((p) => p.cur()?.id === tab && p.frame().visible);
 // B-01: open the tab a browser ask-user waits in, beside its Agent's terminal,
 // and put the focus there. The tab list of a workspace just switched to may
 // still be on its way: wait for it a little.
-export async function showTab(tab, { run = null, focus = true, wait = 3000, hostID = activeHostID(), ws = app.wsId, valid = () => true, intent = beginNavigation() } = {}) {
+export async function showTab(tab, { run = null, terminal = null, focus = true, wait = 3000, hostID = activeHostID(), ws = app.wsId, valid = () => true, intent = beginNavigation() } = {}) {
   const current = () => intent() && stillFocused({ hostID, wsID: ws }) && valid();
   if (!current()) return false;
   const until = Date.now() + wait;
@@ -2491,13 +2652,17 @@ export async function showTab(tab, { run = null, focus = true, wait = 3000, host
   if (!current() || !tabById(tab)) return false;
   const group = tabById(tab)?.group || null;
   const ag = run && app.agents.get(run);
-  const tp = ag && paneOf(ag.terminal);
-  const session = groups.find((g) => g.id === group)?.session || (run ? `${workspace}/run/${run}` : '');
-  undismiss({ run: run || '', group: group || '', session, terminal: tp?.id || ag?.terminal || '' });
-  const p = findPane((x) => x.cur()?.id === tab && x.frame().visible) || (run && findPane((x) => x.st.run === run)) || findPane((x) => x.cur()?.id === tab);
+  const termId = terminal || ag?.terminal || groups.find((g) => g.id === group)?.terminal || '';
+  const tp = termId ? paneOf(termId) : null;
+  const session = groups.find((g) => g.id === group)?.session || (run ? `${workspace}/run/${run}` : termId ? `${workspace}/terminal/${termId}` : '');
+  undismiss({ run: run || '', group: group || '', session, terminal: tp?.id || termId || '' });
+  const p = findPane((x) => x.cur()?.id === tab && x.frame().visible)
+    || (run && findPane((x) => x.st.run === run))
+    || (termId && findPane((x) => (group ? x.st.group === group : (x.agentTerminal?.() || x.st.terminal) === termId)))
+    || findPane((x) => x.cur()?.id === tab);
   if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; p.show(tab); revealPane(p.key, { focus, intent, valid: current }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab, run: run || null, group, terminal: tp?.id || null });
+  Object.assign(paneState(leaf.id), { tab, run: run || null, group, terminal: tp?.id || termId || null, ...(session ? { session } : {}) });
   const np = addSessionBrowser(leaf, tp);
   if (np) revealPane(np.key, { focus, intent, valid: current });
   if (typeof badges === 'function') badges();
@@ -2682,8 +2847,29 @@ register('browserShowAgent', { title: '打开 Agent 正在用的浏览器标签'
   let best = null;
   for (const a of activity.values()) if (M.isActive(a) && (!best || a.seen > best.seen)) best = a;
   if (!best) { toast('现在没有 Agent 在用浏览器'); return true; }
-  return openAgentTab(best.run);
+  if (best.run) return openAgentTab(best.run);
+  if (best.terminal) return openTerminalTab(best.terminal);
+  if (best.tab) return showTab(best.tab);
+  return false;
 } });
+const collapsibleBrowser = () => {
+  const f = focusedPane();
+  if (f?.kind === 'browser' && f.ws === app.wsId && f.canCollapse()) return f;
+  return findPane((p) => !p.disposed && p.ws === app.wsId && visiblePane(p.key) && p.canCollapse())
+    || findPane((p) => !p.disposed && p.ws === app.wsId && p.canCollapse());
+};
+register('collapseBrowser', {
+  title: '收起浏览器', icon: 'panelRightClose', category: '浏览器',
+  keywords: '折叠 隐藏 收起 浏览器 collapse hide browser',
+  why: '当前没有可收起的浏览器窗格',
+  enabled: () => !!collapsibleBrowser(),
+  run: () => {
+    const p = collapsibleBrowser();
+    if (!p) return false;
+    void p.hidePane();
+    return true;
+  },
+});
 
 const scheduleBadges = soon(() => badges(false));
 let sock = null;

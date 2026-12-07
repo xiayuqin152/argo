@@ -8,7 +8,7 @@ import { app } from './state.js';
 import { LiveSocket } from './api.js';
 import { onCapsReady } from './caps.js';
 import { addAgentRowExtra, refreshAgentExtras, renderSoon as renderSidebar } from './sidebar.js';
-import { allPanes, paneOf } from './terminals.js';
+import { allPanes, paneOf, refreshPaneHead } from './terminals.js';
 import { MacActivity, badgeText } from './macactivity-model.js';
 import { noteMacControl, resetPhoneControl } from './control-activity.js';
 
@@ -22,6 +22,7 @@ function badge(run, b) {
 }
 
 addAgentRowExtra((a) => {
+  if (!a?.run) return null;
   const b = state.busy(a.run);
   if (!b) return null;
   return { node: Object.assign(badge(a.run, b), { tabIndex: -1 }), label: badgeText(b).label };
@@ -40,13 +41,22 @@ function heads() {
     const head = p.el.querySelector('.pane-head');
     const have = head?.querySelector('.mc-busy');
     const w = want.get(p.key);
-    if (!w) { have?.remove(); continue; }
+    if (!w) {
+      if (have) {
+        have.remove();
+        if (typeof refreshPaneHead === 'function') refreshPaneHead(p.key);
+      }
+      continue;
+    }
     const sig = `${w.run}:${w.b.mac}:${w.b.phone}`;
     if (have?.dataset.sig === sig) continue;
     have?.remove();
     const node = badge(w.run, w.b);
     node.dataset.sig = sig;
-    head?.insertBefore(node, head.querySelector('.acts'));
+    if (head) {
+      head.insertBefore(node, head.querySelector('.acts'));
+      if (typeof refreshPaneHead === 'function') refreshPaneHead(p.key);
+    }
   }
 }
 

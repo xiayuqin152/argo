@@ -182,7 +182,7 @@ function badge(run, { tabbable = true } = {}) {
     'aria-label': `${agentName(run)}：${M.queueLabel(n, history, error)}，打开消息状态`,
     onclick: (e) => { e.stopPropagation(); openQueue(run); }, onmousedown: (e) => e.stopPropagation() }, icon('send'), M.queueLabel(n, history, error));
 }
-addAgentRowExtra((a) => (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError ? { node: badge(a.run, { tabbable: false }), label: M.queueLabel(a.queued, a.nativeHistory, a.nativeSourcesError) } : null));
+addAgentRowExtra((a) => (a?.run && (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError) ? { node: badge(a.run, { tabbable: false }), label: M.queueLabel(a.queued, a.nativeHistory, a.nativeSourcesError) } : null));
 drawerExtras.push((a) => (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError ? badge(a.run) : null));
 
 // Pane headers: the badge, and the composer toggle on Agent panes.

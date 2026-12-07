@@ -127,6 +127,32 @@ test('toolbar plan: short grant label in every narrow pane, nav buttons go befor
   for (const [width, problems, hidden] of [[600, 'record', false], [400, 'record', true], [300, 'list', false], [600, null, true]]) {
     assert.equal(toolbarPlan({ width, problems }).hidden.problemsBtn, hidden, `FT119-01 ${width} ${problems}`);
   }
+  // Single-tab compact actions and the Agent history pill occupy extra width in
+  // .bw-bar, so the narrow threshold scales up to keep collapse/close unclipped.
+  assert.equal(toolbarPlan({ width: 460 }).narrow, false);
+  assert.equal(toolbarPlan({ width: 459 }).narrow, true);
+  const compact470 = toolbarPlan({ width: 470, single: true, grant: 'mine' });
+  assert.equal(compact470.narrow, true);
+  assert.equal(compact470.control, '停止');
+  assert.equal(compact470.hidden.inspectBtn, true);
+  assert.equal(compact470.hidden.extBtn, true);
+  assert.equal(compact470.hidden.pickBtn, true);
+  assert.equal(compact470.hidden.pickMenuBtn, true);
+  assert.equal(compact470.hidden.recordBtn, true);
+  assert.equal(compact470.hidden.demoLibBtn, true);
+  assert.equal(compact470.hidden.backBtn, false);
+  assert.equal(toolbarPlan({ width: 524, single: true, grant: 'mine' }).narrow, false);
+  const compactHistory520 = toolbarPlan({ width: 520, single: true, history: true, grant: 'mine' });
+  assert.equal(compactHistory520.narrow, true);
+  assert.equal(compactHistory520.control, '停止');
+  assert.equal(compactHistory520.hidden.inspectBtn, true);
+  assert.equal(compactHistory520.hidden.pickBtn, true);
+  assert.equal(compactHistory520.hidden.recordBtn, true);
+  assert.equal(compactHistory520.hidden.backBtn, false);
+  assert.equal(toolbarPlan({ width: 612, single: true, history: true }).narrow, false);
+  assert.equal(toolbarPlan({ width: 390, single: true, history: true }).hidden.backBtn, true);
+  assert.equal(toolbarPlan({ width: 540, single: false, history: true }).narrow, true);
+  assert.equal(toolbarPlan({ width: 548, single: false, history: true }).narrow, false);
 });
 
 test('B-11: a crashed and reloaded page is named in the toast', async () => {

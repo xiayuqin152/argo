@@ -23,7 +23,7 @@ test('a split tab never goes headless; a lone pane still can', () => {
 });
 
 test('any remaining information keeps the header', () => {
-  for (const extra of [{ dir: '~/svc-web' }, { status: true }, { tag: true }, { remote: true }, { usage: true }, { check: true }, { change: true }, { members: true }, { gitOp: true }]) {
+  for (const extra of [{ dir: '~/svc-web' }, { status: true }, { tag: true }, { remote: true }, { usage: true }, { check: true }, { change: true }, { members: true }, { gitOp: true }, { badge: true }]) {
     const state = paneHeadState({ ...base, prevDir: '~/svc-api', ...extra });
     assert.equal(state.headless, false, JSON.stringify(extra));
   }
@@ -40,6 +40,9 @@ test('a lone rich pane keeps its header; a lone plain shell hides it', () => {
   assert.equal(paneHeadState({ ...base, paneCount: 1, rich: true, status: false }).hideName, false);
   // FT30-01: a lone shell whose repository is mid-rebase shows its badge.
   assert.equal(paneHeadState({ ...base, paneCount: 1, gitOp: true }).headless, false);
+  // A lone plain shell with an active or collapsed browser/Mac badge keeps its header visible.
+  assert.equal(paneHeadState({ ...base, paneCount: 1, badge: true }).headless, false);
+  assert.equal(paneHeadState({ paneCount: 1, badge: true }).headless, false);
 });
 
 // FT160-01: during a broadcast a split plain shell keeps its header for the 参与/排除 switch.

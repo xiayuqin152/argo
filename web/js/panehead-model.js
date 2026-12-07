@@ -16,17 +16,18 @@ import { endReason, unexpectedEnd } from './end-reason-model.js';
 
 export function paneHeadState({
   paneCount = 1, rich = false, name = '', label = '', dir = '', prevDir = null,
-  status = false, tag = false, remote = false, usage = false, check = false, bcast = false, change = false, members = false, gitOp = false,
+  status = false, tag = false, remote = false, usage = false, check = false, bcast = false, change = false, members = false, gitOp = false, badge = false,
 } = {}) {
   const split = paneCount > 1;
   let hideName = split && !!name && name === label;
   const hideDir = split && !!dir && dir === prevDir;
   const info = (!hideName && !!name) || (!hideDir && !!dir)
-    || status || tag || remote || usage || check || bcast || change || members || gitOp;
+    || status || tag || remote || usage || check || bcast || change || members || gitOp || badge;
   // A plain shell alone in its tab has no header even though its own name is
   // "information"; the tab strip already shows it. A rebase/merge stopped half
-  // way in its repository (gitOp, FT30-01) is shown there all the same.
-  let headless = (paneCount === 1 && !rich && !gitOp) || !info;
+  // way in its repository (gitOp, FT30-01) or an active/collapsed tool badge
+  // (browser/Mac/phone) is shown there all the same.
+  let headless = (paneCount === 1 && !rich && !gitOp && !badge) || !info;
   // A split tab always keeps a real, full-height header (the close ✕ lives in
   // it, never as an overlay over the terminal). When de-duplication removed
   // every piece of information, bring the pane name back so the compact header

@@ -482,3 +482,40 @@ test('navExtras passes workspace id into callbacks, appends badge nodes to sideb
   p.refreshAgentExtras();
   assert.equal(extraEvents, 1);
 });
+
+test('navExtras runs on unmanaged terminal rows, renders badges, and invalidates row cache on changes', () => {
+  const p = page({ workspaces: 1, sessions: 1 });
+  p.terminals([
+    {
+      id: 'term-u1', ws: 'w0', alive: true, title: 'manual session', created: '2026-11-02T00:00:00Z',
+      unmanaged: { engine: 'claude', name: 'Claude Code', state: 'working', stateText: '未托管 · 运行中', title: 'manual session' },
+    },
+  ]);
+  const seen = [];
+  let badgeText = '浏览器 · 2';
+  let badgeLabel = '展开浏览器 (2)';
+  p.addAgentRowExtra((a) => {
+    seen.push({ run: a.run, terminal: a.terminal, unmanaged: a.unmanaged, ws: a.ws });
+    if (a.run || a.terminal !== 'term-u1' || !badgeText) return null;
+    const btn = p.document.createElement('button');
+    btn.classList.add('bw-busy');
+    btn.textContent = badgeText;
+    return { node: btn, label: badgeLabel };
+  }, { nav: true });
+
+  p.render();
+  assert.ok(seen.some((s) => s.run === '' && s.terminal === 'term-u1' && s.unmanaged === true && s.ws === 'w0'), 'navExtras receives unmanaged terminal descriptor');
+  const row = p.row('term-u1');
+  assert.ok(row, 'unmanaged row is rendered');
+  assert.equal(row.querySelector('.bw-busy')?.textContent, '浏览器 · 2');
+
+  badgeText = '浏览器';
+  badgeLabel = '正在用浏览器';
+  p.render();
+  assert.equal(p.row('term-u1').querySelector('.bw-busy')?.textContent, '浏览器');
+
+  badgeText = '';
+  badgeLabel = '';
+  p.render();
+  assert.equal(p.row('term-u1').querySelector('.bw-busy'), null);
+});

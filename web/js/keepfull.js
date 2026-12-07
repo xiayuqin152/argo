@@ -206,6 +206,7 @@ teamHeaderExtras.push((p) => {
 });
 
 addAgentRowExtra((a) => {
+  if (!a?.run) return null;
   const [r] = remindersFor(a);
   if (!r) return null;
   const node = h('button.kf-chip', { type: 'button', tabIndex: -1, title: `${r.text}\n点击提醒 LD 补满：${r.message}`,

@@ -439,3 +439,41 @@ test('r10-web-dlv-04: AgentChat gates composer-draft on presence transitions and
   f.dispatch(f.chat.input, 'input', { inputType: 'deleteContentBackward' });
   assert.equal(draftEvents, 2, 'non-empty -> empty emits composer-draft once');
 });
+
+test('Markdown tables render tiered data-fit/data-chip and TSV copy button with zero leaked timers', async t => {
+  const f = fixture(t);
+  const md = [
+    '| 负责人 | 未命中行 (占比) | 状态 | 这是一个非常非常长的表头描述字段说明 |',
+    '| --- | --- | --- | --- |',
+    '| alex.chen.1027 (陈明) | 2,599 行 (43.4%) | `1.0.248` | 在 `codex/example-audience-tag-raw` 中统计 |',
+  ].join('\n');
+  f.setPage([{ id: 'row:table', offset: 100, type: 'message', role: 'assistant', cwd: '/fixture', text: md }]);
+  await f.chat.load('latest');
+  const wrap = f.chat.list.querySelector('.sv-table-wrap');
+  const scroll = wrap?.querySelector('.sv-table-scroll');
+  const table = scroll?.querySelector('table.sv-table');
+  const copyBtn = wrap?.querySelector('.sv-table-copy');
+  assert.ok(wrap && scroll && table && copyBtn, 'table card wraps scroll container and sibling copy button');
+  assert.equal(table.contains(copyBtn), false, 'copy button sits outside <table> so cell selection excludes it');
+
+  const ths = table.querySelectorAll('th');
+  assert.equal(ths[0].matches('[data-fit]'), true);
+  assert.equal(ths[1].matches('[data-fit]'), true);
+  assert.equal(ths[2].matches('[data-fit]'), true);
+  assert.equal(ths[3].matches('[data-fit]'), false, 'long header must not get data-fit');
+
+  const tds = table.querySelectorAll('td');
+  assert.equal(tds[0].matches('[data-fit]'), false);
+  assert.equal(tds[1].matches('[data-fit]'), false);
+  assert.equal(tds[2].matches('[data-fit]'), true);
+  assert.equal(tds[2].querySelector('code').matches('[data-chip]'), true);
+  assert.equal(tds[3].querySelector('code').matches('[data-chip]'), false);
+
+  const timersBefore = f.timers.size;
+  copyBtn.click();
+  assert.equal(f.timers.size, timersBefore, 'table TSV copy leaves zero timers');
+  assert.equal(f.copied.at(-1), [
+    '负责人\t未命中行 (占比)\t状态\t这是一个非常非常长的表头描述字段说明',
+    'alex.chen.1027 (陈明)\t2,599 行 (43.4%)\t1.0.248\t在 codex/example-audience-tag-raw 中统计',
+  ].join('\n'));
+});

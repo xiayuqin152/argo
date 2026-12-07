@@ -27,6 +27,7 @@ async function edit(title, current, write) {
 const mark = (text, name) => h('span.self-note', { title: text, 'aria-label': `${name}：给自己的留言：${text}` }, icon('edit'));
 
 addAgentRowExtra((a) => {
+  if (!a?.run) return null;
   const n = agentNote(readNotes(), a.run);
   return n ? { node: mark(n.text, a.title || 'Agent'), label: '留言：' + n.text } : null;
 }, { nav: true });
