@@ -10,7 +10,7 @@
   // destinations and quoted paths retain spaces.
   const TOKEN = /(?:~|\.{1,2})?\/?(?:[\p{L}\p{M}\p{N}_@+\-.]+\/)*[\p{L}\p{M}\p{N}_@+\-.]+(?::\d+(?::\d+)?)?/gu;
   const URI = /\b[a-z][\w+.-]*:(?!\d)[^\s"'`<>]+|\/\/[^\s"'`<>]+/gi;
-  const CONSTRUCT = /!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)|["'`]([^"'`\r\n]+)["'`]/g;
+  const CONSTRUCT = /!?\[[^\[\]\r\n]*\]\([ \t]*(?:<([^><\r\n]+)>|([^\s()<>\r\n]+))(?:[ \t]+"[^"\r\n]*")?[ \t]*\)|"([^"\r\n]+)"|`([^`\r\n]+)`|(?<![\p{sc=Latin}\p{N}])'([^'\r\n]+)'(?![\p{sc=Latin}\p{N}])/gu;
 
   // pathOf splits "path[:line[:col]]" and applies the file-like rules; null
   // when the value is a URI, a bare dot/tilde, or a word without an extension.
@@ -47,9 +47,10 @@
     // Mask the whole construct after visiting its target. Labels and URL
     // fragments must never become additional file operations.
     for (const m of text.matchAll(CONSTRUCT)) {
-      const raw = m[1] || m[2] || m[3];
-      const start = m.index + m[0].indexOf(raw, m[3] ? 1 : m[0].indexOf('](') + 2);
-      add(raw, start, start + raw.length, !m[3], start + raw.length, false);
+      const quoted = m[3] || m[4] || m[5];
+      const raw = m[1] || m[2] || quoted;
+      const start = m.index + (quoted ? 1 : m[0].indexOf(raw, m[0].indexOf('](') + 2));
+      add(raw, start, start + raw.length, !quoted, start + raw.length, false);
       constructs.push(m.index, m.index + m[0].length);
     }
     ui = 0;

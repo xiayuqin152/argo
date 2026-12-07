@@ -363,3 +363,210 @@ test('FS watcher short-circuits clean/unopened URIs, deduplicates in-flight burs
   resolveToast?.();
   x.close();
 });
+
+function fakeCancelToken() {
+  let cancelled = false;
+  const listeners = new Set();
+  return {
+    token: {
+      get isCancellationRequested() { return cancelled; },
+      onCancellationRequested(fn) {
+        listeners.add(fn);
+        return { dispose: () => { listeners.delete(fn); } };
+      },
+    },
+    get listenerCount() { return listeners.size; },
+    cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      for (const fn of [...listeners]) fn();
+    },
+  };
+}
+
+test('VSC-05: provideDocumentSymbols avoids version-stamp cache poisoning, coalesces concurrent RPCs, handles partial/full cancel and close mid-flight', async () => {
+  const x = await loadBridge();
+
+  // 1) Mid-flight doc.version bump must NOT poison the cache for the newer version.
+  const doc = textDoc('/repo/race.go', 'package race\nfunc A() {}\n', { version: 1 });
+  const pV1 = x.providers.symbols.provideDocumentSymbols(doc, null);
+  doc.version = 2; // edit arrives while v1 RPC is in flight
+  await answered(x, 'outline', () => ({ result: [{ name: 'StaleV1', kind: 'function', line: 2, column: 6 }] }));
+  await pV1;
+  // Next call at v2 MUST issue a fresh outline RPC rather than returning StaleV1 from cache.
+  const pV2 = x.providers.symbols.provideDocumentSymbols(doc, null);
+  await answered(x, 'outline', () => ({ result: [{ name: 'FreshV2', kind: 'function', line: 2, column: 6 }] }));
+  const v2Res = await pV2;
+  assert.deepEqual(Array.from(v2Res, (s) => s.name), ['FreshV2']);
+  assert.equal(x.sent.filter((m) => m.type === 'outline').length, 2);
+
+  // 2) Concurrent same-version requests coalesce into a single RPC and share the result.
+  const docC = textDoc('/repo/coalesce.go', 'package c\nfunc B() {}\n', { version: 1 });
+  const t1 = fakeCancelToken(), t2 = fakeCancelToken(), t3 = fakeCancelToken();
+  const baseOutlines = x.sent.filter((m) => m.type === 'outline').length;
+  const c1 = x.providers.symbols.provideDocumentSymbols(docC, t1.token);
+  const c2 = x.providers.symbols.provideDocumentSymbols(docC, t2.token);
+  const c3 = x.providers.symbols.provideDocumentSymbols(docC, t3.token);
+  assert.equal(x.sent.filter((m) => m.type === 'outline').length, baseOutlines + 1, '3 concurrent callers share 1 outline RPC');
+
+  // Partial cancellation: cancelling 1 of 3 waiters resolves it undefined, disposes its listener,
+  // and keeps the shared RPC alive for the remaining 2 waiters.
+  t1.cancel();
+  assert.equal(await c1, undefined);
+  assert.equal(t1.listenerCount, 0, 'cancelled waiter disposes its cancellation listener');
+  await answered(x, 'outline', () => ({ result: [{ name: 'B', kind: 'function', line: 2, column: 6 }] }));
+  assert.deepEqual(Array.from(await c2, (s) => s.name), ['B']);
+  assert.deepEqual(Array.from(await c3, (s) => s.name), ['B']);
+  assert.equal(t2.listenerCount, 0, 'settled waiter disposes its cancellation listener');
+  assert.equal(t3.listenerCount, 0, 'settled waiter disposes its cancellation listener');
+
+  // Cached hit after coalesced resolve sends 0 additional RPCs.
+  const afterCoalesce = x.sent.filter((m) => m.type === 'outline').length;
+  assert.deepEqual(Array.from(await x.providers.symbols.provideDocumentSymbols(docC, null), (s) => s.name), ['B']);
+  assert.equal(x.sent.filter((m) => m.type === 'outline').length, afterCoalesce);
+
+  // 3) Full cancellation: cancelling all waiters cancels the shared RPC and clears outlineRequests
+  // so a subsequent same-version call starts a fresh RPC instead of attaching to the cancelled flight.
+  const docCancel = textDoc('/repo/cancel.go', 'package x\n', { version: 1 });
+  const f1 = fakeCancelToken(), f2 = fakeCancelToken();
+  const fc1 = x.providers.symbols.provideDocumentSymbols(docCancel, f1.token);
+  const fc2 = x.providers.symbols.provideDocumentSymbols(docCancel, f2.token);
+  const sentBeforeFullCancel = x.sent.filter((m) => m.type === 'outline').length;
+  f1.cancel();
+  f2.cancel();
+  assert.equal(await fc1, undefined);
+  assert.equal(await fc2, undefined);
+  // Late reply for the cancelled RPC must not populate the cache.
+  const cancelledReq = x.sent.filter((m) => m.type === 'outline').at(-1);
+  cancelledReq.__answered = true;
+  x.receive({ id: cancelledReq.id, result: [{ name: 'Ghost', kind: 'function', line: 1, column: 1 }] });
+  await sleep(5);
+  // Subsequent request for the same version sends a fresh RPC.
+  const fc3 = x.providers.symbols.provideDocumentSymbols(docCancel, null);
+  assert.equal(x.sent.filter((m) => m.type === 'outline').length, sentBeforeFullCancel + 1, 'fresh RPC after full cancel');
+  await answered(x, 'outline', () => ({ result: [{ name: 'Real', kind: 'function', line: 1, column: 1 }] }));
+  assert.deepEqual(Array.from(await fc3, (s) => s.name), ['Real']);
+
+  // 4) Document close mid-flight cancels the flight and never resurrects a closed document in cache.
+  const docClose = textDoc('/repo/close.go', 'package z\n', { version: 1 });
+  const pc = x.providers.symbols.provideDocumentSymbols(docClose, null);
+  const closeReq = x.sent.filter((m) => m.type === 'outline').at(-1);
+  docClose.isClosed = true;
+  x.on.close(docClose);
+  assert.equal(await pc, undefined, 'close mid-flight cancels pending outline');
+  closeReq.__answered = true;
+  x.receive({ id: closeReq.id, result: [{ name: 'Zombie', kind: 'function', line: 1, column: 1 }] });
+  await sleep(5);
+  // Reopening at the same URI & version must issue a fresh RPC, not read Zombie.
+  const reopened = textDoc('/repo/close.go', 'package z\n', { version: 1 });
+  const pr = x.providers.symbols.provideDocumentSymbols(reopened, null);
+  await answered(x, 'outline', () => ({ result: [{ name: 'Reopened', kind: 'function', line: 1, column: 1 }] }));
+  assert.deepEqual(Array.from(await pr, (s) => s.name), ['Reopened']);
+
+  // Already-cancelled token returns immediately without sending an RPC.
+  const preCancel = fakeCancelToken();
+  preCancel.cancel();
+  const countBeforePre = x.sent.filter((m) => m.type === 'outline').length;
+  assert.equal(await x.providers.symbols.provideDocumentSymbols(textDoc('/repo/pre.go', 'package p\n'), preCancel.token), undefined);
+  assert.equal(x.sent.filter((m) => m.type === 'outline').length, countBeforePre);
+
+  // Synchronous cancellation inside onCancellationRequested still disposes its subscription.
+  let syncDisposed = false;
+  const syncCancelToken = {
+    isCancellationRequested: false,
+    onCancellationRequested(fn) {
+      this.isCancellationRequested = true;
+      fn();
+      return { dispose() { syncDisposed = true; } };
+    },
+  };
+  assert.equal(await x.providers.symbols.provideDocumentSymbols(textDoc('/repo/sync-cancel.go', 'package s\n'), syncCancelToken), undefined);
+  assert.equal(syncDisposed, true, 'synchronous cancellation disposes cancelSub');
+
+  x.close();
+});
+
+test('VSC-07: reportSelection and sendToAgent dedup and O(1) size-guard before doc.getText and clear over 64 KiB', async () => {
+  const x = await loadBridge();
+  const MAX = 64 * 1024;
+  const makeRangeDoc = (p, text, version = 1) => {
+    const doc = textDoc(p, text, { version });
+    doc.getText = (range) => {
+      doc.getTexts++;
+      if (!range) return text;
+      return text.slice(doc.offsetAt(range.start), doc.offsetAt(range.end));
+    };
+    return doc;
+  };
+  const sel = (sLine, sChar, eLine, eChar, active = { line: eLine, character: eChar }) => ({
+    isEmpty: sLine === eLine && sChar === eChar,
+    start: { line: sLine, character: sChar },
+    end: { line: eLine, character: eChar },
+    active,
+  });
+
+  // 1) Normal selection followed by identical unchanged selection skips doc.getText.
+  const docA = makeRangeDoc('/repo/a.go', 'x'.repeat(MAX + 100));
+  const smallSel = sel(0, 0, 0, 10);
+  x.on.activeEditor(editorOf(docA, smallSel));
+  assert.equal(docA.getTexts, 1);
+  assert.equal(x.sent.filter((m) => m.type === 'selection').length, 1);
+
+  x.on.activeEditor(editorOf(docA, smallSel));
+  assert.equal(docA.getTexts, 1, 'unchanged selection returns before doc.getText');
+  assert.equal(x.sent.filter((m) => m.type === 'selection').length, 1);
+
+  // 2) Oversized ASCII selection (> 64 KiB) skips doc.getText, emits selection_clear for prior file,
+  // and dedups repeated identical oversized selections.
+  const bigSel = sel(0, 0, 0, MAX + 10, { line: 0, character: 42 });
+  x.on.activeEditor(editorOf(docA, bigSel));
+  assert.equal(docA.getTexts, 1, 'O(1) offsetAt pre-check skips doc.getText for oversized ASCII');
+  const clears1 = x.sent.filter((m) => m.type === 'selection_clear');
+  assert.deepEqual(clears1, [{ type: 'selection_clear', path: '/repo/a.go', line: 1, column: 42 }]);
+
+  // Repeat same oversized selection: deduped, no second clear, no getText.
+  x.on.activeEditor(editorOf(docA, bigSel));
+  assert.equal(docA.getTexts, 1);
+  assert.equal(x.sent.filter((m) => m.type === 'selection_clear').length, 1);
+
+  // 3) Oversized -> empty selection resets lastSelection (without spurious clear since lastSelectionPath is empty).
+  x.on.activeEditor(editorOf(docA, sel(0, 5, 0, 5)));
+  assert.equal(x.sent.filter((m) => m.type === 'selection_clear').length, 1, 'no redundant selection_clear after already cleared');
+
+  // Re-establish valid selection on docA, then switch to docB with oversized selection:
+  // selection_clear must carry docA's path and NOT docB's cursor coordinates.
+  x.on.activeEditor(editorOf(docA, sel(0, 0, 0, 5)));
+  assert.equal(x.sent.filter((m) => m.type === 'selection').length, 2);
+  const docB = makeRangeDoc('/repo/b.go', 'y'.repeat(MAX + 20));
+  x.on.activeEditor(editorOf(docB, sel(0, 0, 0, MAX + 5, { line: 0, character: 99 })));
+  assert.equal(docB.getTexts, 0, 'oversized selection on docB skips doc.getText');
+  assert.deepEqual(x.sent.filter((m) => m.type === 'selection_clear').at(-1), { type: 'selection_clear', path: '/repo/a.go', line: 1, column: 0 });
+
+  // 4) Exact 64 KiB ASCII selection is accepted.
+  const exactDoc = makeRangeDoc('/repo/exact.go', 'a'.repeat(MAX));
+  x.on.activeEditor(editorOf(exactDoc, sel(0, 0, 0, MAX)));
+  assert.equal(exactDoc.getTexts, 1);
+  assert.equal(x.sent.filter((m) => m.type === 'selection').at(-1).path, '/repo/exact.go');
+  assert.equal(x.sent.filter((m) => m.type === 'selection').at(-1).text.length, MAX);
+
+  // 5) Multi-byte UTF-8 selection <= 64K UTF-16 units but > 64 KiB UTF-8 is rejected and emits selection_clear.
+  const cjkCount = Math.floor(MAX / 3) + 10; // ~21855 UTF-16 chars, ~65565 UTF-8 bytes > 65536
+  const cjkDoc = makeRangeDoc('/repo/cjk.go', '中'.repeat(cjkCount));
+  const sendsBeforeCjk = x.sent.filter((m) => m.type === 'selection').length;
+  x.on.activeEditor(editorOf(cjkDoc, sel(0, 0, 0, cjkCount)));
+  assert.equal(cjkDoc.getTexts, 1, 'UTF-16 <= 64K falls through to exact UTF-8 byte check');
+  assert.equal(x.sent.filter((m) => m.type === 'selection').length, sendsBeforeCjk, 'multi-byte > 64 KiB not sent');
+  assert.deepEqual(x.sent.filter((m) => m.type === 'selection_clear').at(-1), { type: 'selection_clear', path: '/repo/exact.go', line: 1, column: 0 });
+
+  // 6) sendToAgent pre-checks selectionTooLarge before calling doc.getText.
+  const bigSendDoc = makeRangeDoc('/repo/send.go', 'z'.repeat(MAX + 50));
+  x.vscode.window.activeTextEditor = editorOf(bigSendDoc, sel(0, 0, 0, MAX + 50));
+  const warnsBefore = x.warnings.length;
+  await x.commands['loom.sendToAgent']();
+  assert.equal(bigSendDoc.getTexts, 0, 'sendToAgent skips doc.getText on oversized ASCII selection');
+  assert.equal(x.warnings.length, warnsBefore + 1);
+  assert.match(x.warnings.at(-1).text, /64 KiB/);
+  assert.equal(x.sent.filter((m) => m.type === 'send').length, 0);
+
+  x.close();
+});

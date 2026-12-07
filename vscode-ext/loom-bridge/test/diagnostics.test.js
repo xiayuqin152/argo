@@ -9,7 +9,7 @@ const net = require('node:net');
 const { once } = require('node:events');
 const { parseOutput, plainOutput, checkCommand } = require('../diagnostic-parser');
 const { CommandOutput, PtydCommandSource } = require('../command-source');
-const { Diagnostics } = require('../diagnostics');
+const { Diagnostics, resolveRoots } = require('../diagnostics');
 
 test('compiler, Go, golangci, pytest and both ESLint severities', () => {
   const output = '\x1b[31msrc/app.cc:12:4: error: missing ;\x1b[0m\r\n' +
@@ -422,4 +422,95 @@ test('CommandOutput slices partial prefix chunk and PtydCommandSource skips agen
   });
   await gotTwo;
   assert.deepEqual(outputs, ['t-shell', 't-agent']);
+});
+
+test('VSC-04: resolveRoots skips deleted/virtual folders, Diagnostics remaps symlinked/nested roots, preserves internal symlinks, and rejects escapes', async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'loom-diag-vsc04-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const realOuter = path.join(dir, 'real', 'outer');
+  const realInner = path.join(realOuter, 'sub', 'inner');
+  const realTarget = path.join(realOuter, 'real_pkg');
+  const outsideDir = path.join(dir, 'outside');
+  await fs.mkdir(realInner, { recursive: true });
+  await fs.mkdir(realTarget, { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.writeFile(path.join(realOuter, 'top.go'), 'package outer\n');
+  await fs.writeFile(path.join(realInner, 'deep.go'), 'package inner\n');
+  await fs.writeFile(path.join(realTarget, 'in.go'), 'package pkg\n');
+  await fs.writeFile(path.join(outsideDir, 'secret.go'), 'package secret\n');
+
+  const linkOuter = path.join(dir, 'ws-outer');
+  const linkOuterAlt = path.join(dir, 'ws-outer-alt');
+  const linkInner = path.join(dir, 'ws-inner');
+  await fs.symlink(realOuter, linkOuter);
+  await fs.symlink(realOuter, linkOuterAlt);
+  await fs.symlink(realInner, linkInner);
+  await fs.symlink(realTarget, path.join(realOuter, 'internal-link'));
+  await fs.symlink(outsideDir, path.join(realOuter, 'escape-link'));
+
+  const missingDir = path.join(dir, 'does-not-exist');
+  const logs = [];
+  const folders = [
+    { uri: { scheme: 'vscode-vfs', fsPath: '/vfs/ignored' } },
+    { uri: { scheme: 'untitled', fsPath: '/untitled/ignored' } },
+    { uri: { scheme: 'file', fsPath: missingDir } },
+    { uri: { scheme: 'file', fsPath: linkOuter } },
+    { uri: { scheme: 'vscode-remote', fsPath: linkOuterAlt } },
+    { uri: { fsPath: linkInner } }, // omitted scheme allowed for test stubs
+  ];
+
+  // 1) resolveRoots filters virtual schemes, logs/skips missing roots, resolves valid ones.
+  const resolved = await resolveRoots(folders, (m) => logs.push(m));
+  assert.deepEqual(resolved, [
+    { folderPath: linkOuter, realRoot: realOuter },
+    { folderPath: linkOuterAlt, realRoot: realOuter },
+    { folderPath: linkInner, realRoot: realInner },
+  ]);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /does-not-exist/);
+
+  // Fail-closed when all folders are missing or virtual.
+  assert.deepEqual(await resolveRoots([
+    { uri: { scheme: 'vscode-vfs', fsPath: '/vfs/x' } },
+    { uri: { scheme: 'file', fsPath: missingDir } },
+  ]), []);
+
+  // 2) Diagnostics.accept with mixed deleted/virtual/symlinked/nested folders.
+  const vscode = fakeVSCode(linkOuter);
+  vscode.workspace.workspaceFolders = folders;
+  const diag = new Diagnostics(vscode, { uriFor: (p) => p, log: (m) => logs.push(m) });
+  t.after(() => diag.dispose());
+
+  const output = [
+    // Canonical realpath under outer -> remapped to first matching symlink folder (linkOuter).
+    `${path.join(realOuter, 'top.go')}:4:2: error: canonical top`,
+    // Canonical realpath under nested inner -> deepest match wins (linkInner, not linkOuter).
+    `${path.join(realInner, 'deep.go')}:8:1: error: nested deep`,
+    // Raw path already under second symlink alias (linkOuterAlt) -> tie-breaker keeps linkOuterAlt.
+    `${path.join(linkOuterAlt, 'top.go')}:9:3: warning: alt alias`,
+    // Internal symlink within linkOuter -> preserved, not rewritten to real_pkg.
+    `${path.join(linkOuter, 'internal-link', 'in.go')}:2:1: error: internal link`,
+    // Symlink escape pointing outside all roots -> rejected.
+    `${path.join(linkOuter, 'escape-link', 'secret.go')}:1:1: error: escape`,
+  ].join('\n');
+
+  await diag.accept({ terminal: 't1', block: { cwd: realOuter, command: 'go test ./...', seq: 7 }, output });
+
+  assert.equal(vscode.entries.has(path.join(linkOuter, 'top.go')), true, 'canonical realpath remapped to linkOuter');
+  assert.equal(vscode.entries.has(path.join(realOuter, 'top.go')), false, 'raw realpath not published');
+  assert.equal(vscode.entries.has(path.join(linkInner, 'deep.go')), true, 'nested root deepest match remapped to linkInner');
+  assert.equal(vscode.entries.has(path.join(linkOuter, 'sub', 'inner', 'deep.go')), false, 'outer root does not shadow nested inner root');
+  assert.equal(vscode.entries.has(path.join(linkOuterAlt, 'top.go')), true, 'tie-breaker keeps matching folderPath linkOuterAlt');
+  assert.equal(vscode.entries.has(path.join(linkOuter, 'internal-link', 'in.go')), true, 'internal symlink preserved');
+  assert.equal(vscode.entries.has(path.join(linkOuter, 'real_pkg', 'in.go')), false, 'internal symlink not collapsed');
+  assert.equal(vscode.entries.has(path.join(linkOuter, 'escape-link', 'secret.go')), false, 'symlink escape rejected');
+  assert.equal(vscode.entries.has(path.join(outsideDir, 'secret.go')), false, 'escape target rejected');
+  assert.equal(vscode.entries.size, 4);
+
+  // originOf aligns with the remapped workspace URIs.
+  assert.deepEqual(diag.originOf(path.join(linkOuter, 'top.go'), 4, 'canonical top'), { terminal: 't1', seq: 7, command: 'go test ./...' });
+  assert.deepEqual(diag.originOf(path.join(linkInner, 'deep.go'), 8, 'nested deep'), { terminal: 't1', seq: 7, command: 'go test ./...' });
+  assert.deepEqual(diag.originOf(path.join(linkOuter, 'internal-link', 'in.go'), 2, 'internal link'), { terminal: 't1', seq: 7, command: 'go test ./...' });
+  assert.equal(diag.originOf(path.join(realOuter, 'top.go'), 4, 'canonical top'), null);
 });

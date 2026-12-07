@@ -25,6 +25,34 @@ async function realPath(file) {
   }
 }
 
+// Resolve each file-like workspace folder independently so one deleted or
+// virtual folder does not break diagnostics or PDF export for valid roots.
+// Accepts VS Code WorkspaceFolder objects (allowing omitted uri.scheme for
+// test stubs) or raw filesystem path strings. Never caches across calls.
+async function resolveRoots(folders, log) {
+  const list = Array.isArray(folders) ? folders : [];
+  const candidates = [];
+  for (const f of list) {
+    if (typeof f === 'string') {
+      if (f) candidates.push(f);
+      continue;
+    }
+    const uri = f && f.uri;
+    if (!uri || typeof uri.fsPath !== 'string' || !uri.fsPath) continue;
+    if (uri.scheme && uri.scheme !== 'file' && uri.scheme !== 'vscode-remote') continue;
+    candidates.push(uri.fsPath);
+  }
+  const resolved = await Promise.all(candidates.map(async (folderPath) => {
+    try {
+      return { folderPath, realRoot: await fs.realpath(folderPath) };
+    } catch (e) {
+      if (typeof log === 'function') log(`工作区根目录 ${folderPath}：${e.message}`);
+      return null;
+    }
+  }));
+  return resolved.filter(Boolean);
+}
+
 class Diagnostics {
   constructor(vscode, { uriFor, log }, source) {
     this.vscode = vscode; this.uriFor = uriFor; this.log = log;
@@ -43,25 +71,40 @@ class Diagnostics {
     this.revisions.set(terminal, revision);
     const items = [];
     if (parsed.length > 0) {
-      const folders = this.vscode.workspace.workspaceFolders || [];
-      const uniquePaths = [...new Set(parsed.map((item) => item.path))];
-      const roots = await Promise.all(folders.map((f) => fs.realpath(f.uri.fsPath)));
+      const roots = await resolveRoots(this.vscode.workspace.workspaceFolders, this.log);
       if (this.disposed || this.revisions.get(terminal) !== revision) return;
-      const allowed = new Map();
-      let idx = 0;
-      const workers = Array.from({ length: Math.min(REALPATH_CONCURRENCY, uniquePaths.length) }, async () => {
-        while (idx < uniquePaths.length) {
-          if (this.disposed || this.revisions.get(terminal) !== revision) return;
-          const p = uniquePaths[idx++];
-          try { allowed.set(p, await realPath(p)); }
-          catch (e) { this.log(`诊断路径 ${p}：${e.message}`); allowed.set(p, null); }
+      if (roots.length > 0) {
+        const uniquePaths = [...new Set(parsed.map((item) => item.path))];
+        const allowed = new Map();
+        let idx = 0;
+        const workers = Array.from({ length: Math.min(REALPATH_CONCURRENCY, uniquePaths.length) }, async () => {
+          while (idx < uniquePaths.length) {
+            if (this.disposed || this.revisions.get(terminal) !== revision) return;
+            const p = uniquePaths[idx++];
+            try { allowed.set(p, await realPath(p)); }
+            catch (e) { this.log(`诊断路径 ${p}：${e.message}`); allowed.set(p, null); }
+          }
+        });
+        await Promise.all(workers);
+        if (this.disposed || this.revisions.get(terminal) !== revision) return;
+        for (const item of parsed) {
+          const real = allowed.get(item.path);
+          if (!real) continue;
+          let best = null;
+          let bestMatchesRaw = false;
+          for (const entry of roots) {
+            if (!within(real, entry.realRoot)) continue;
+            const matchesRaw = within(item.path, entry.folderPath);
+            if (!best || entry.realRoot.length > best.realRoot.length
+              || (entry.realRoot.length === best.realRoot.length && matchesRaw && !bestMatchesRaw)) {
+              best = entry;
+              bestMatchesRaw = matchesRaw;
+            }
+          }
+          if (!best) continue;
+          const mappedPath = bestMatchesRaw ? item.path : path.join(best.folderPath, path.relative(best.realRoot, real));
+          items.push(mappedPath === item.path ? item : { ...item, path: mappedPath });
         }
-      });
-      await Promise.all(workers);
-      if (this.disposed || this.revisions.get(terminal) !== revision) return;
-      for (const item of parsed) {
-        const real = allowed.get(item.path);
-        if (real && roots.some((r) => within(real, r))) items.push(item);
       }
     }
     const hadPrev = (this.results.get(terminal)?.length || 0) > 0;
@@ -122,4 +165,4 @@ function activate(context, vscode, deps) {
   return diagnostics;
 }
 
-module.exports = { Diagnostics, activate, within, realPath };
+module.exports = { Diagnostics, activate, within, realPath, resolveRoots };

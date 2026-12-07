@@ -5,12 +5,67 @@
 'use strict';
 
 const vscode = require('vscode');
+const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const model = require('./review-model');
 const nav = require('./review-nav');
 const imageDiff = require('./image-diff');
 const { createClient } = require('./review-client');
+
+const CANON_CACHE_MAX = 512;
+
+function cacheSet(cache, key, val) {
+  if (!cache) return;
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, val);
+  while (cache.size > CANON_CACHE_MAX) cache.delete(cache.keys().next().value);
+}
+
+// resolveCanonicalDir resolves an absolute directory path via fs.realpathSync
+// with a bounded LRU cache. On ENOENT/ENOTDIR (e.g. deleted git: paths) it
+// walks up path.dirname without negative-caching missing segments so the
+// symlinked workspace root is still canonicalized. Synthetic or non-absolute
+// paths fall back cleanly.
+function resolveCanonicalDir(p, cache) {
+  if (typeof p !== 'string' || !p || !path.isAbsolute(p)) return p;
+  const norm = p.replace(/\/+$/, '') || '/';
+  let cur = norm;
+  const tail = [];
+  while (true) {
+    if (cache && cache.has(cur)) {
+      const hit = cache.get(cur);
+      cache.delete(cur);
+      cache.set(cur, hit);
+      return tail.length ? path.join(hit, ...tail.reverse()) : hit;
+    }
+    try {
+      const real = fs.realpathSync(cur);
+      cacheSet(cache, cur, real);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        const parent = path.dirname(cur);
+        if (parent === cur) return norm;
+        tail.push(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      return norm;
+    }
+  }
+}
+
+// canonicalFile resolves only path.dirname(p) so tracked intra-repo file
+// symlinks keep their repository-relative path while symlinked workspace roots
+// canonicalize to match loomd's realpaths.
+function canonicalFile(p, cache) {
+  if (typeof p !== 'string' || !p || !path.isAbsolute(p)) return p;
+  const norm = p.replace(/\/+$/, '') || '/';
+  const dir = path.dirname(norm);
+  if (dir === norm) return norm;
+  return path.join(resolveCanonicalDir(dir, cache), path.basename(norm));
+}
 
 const VIEW_ID = 'loom.review';
 const MR_POLL = 60 * 1000;
@@ -96,6 +151,10 @@ class ReviewView {
     this.watchKey = null; // repos last sent in reviewWatch (JSON), null = none
     this.watched = [];
     this.seq = 0;
+    this.started = false;
+    this.mrOpening = 0;
+    this.pendingNote = null; // { id, entry } waiting for openFromPage to finish loading
+    this.canonCache = new Map();
     this.lastWorkingUri = null; // last ordinary working-tree file opened by review
     this.pendingReturnUri = null; // intended return target retained across a native failure
     this.reviewTabs = new Set(); // diff tab signatures opened by review
@@ -106,6 +165,37 @@ class ReviewView {
   }
 
   // ---- data ----
+
+  canonicalDir(p) {
+    return resolveCanonicalDir(p, this.canonCache);
+  }
+
+  canonicalFile(p) {
+    return canonicalFile(p, this.canonCache);
+  }
+
+  clearCanonCache() {
+    this.canonCache.clear();
+    this.docNotesCache = null;
+    this.mrInlineCache = null;
+  }
+
+  cancelPendingRefresh() {
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+    this.refreshAgain = false;
+  }
+
+  gitRepoFor(git, repo) {
+    if (!git || !repo) return null;
+    const list = git.repositories || [];
+    const exact = list.find((r) => r && r.rootUri && r.rootUri.fsPath === repo);
+    if (exact) return exact;
+    const want = this.canonicalDir(repo);
+    return list.find((r) => r && r.rootUri && r.rootUri.fsPath && this.canonicalDir(r.rootUri.fsPath) === want) || null;
+  }
 
   folders() {
     return (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
@@ -121,7 +211,10 @@ class ReviewView {
 
   // mrCompare is the opened MR's comparison in the view, null until loaded.
   mrCompare() {
-    const g = this.mr && this.groups.find((x) => x.repo === this.mr.repo && x.compare && x.compare.kind === 'mr');
+    if (!this.mr) return null;
+    const mrCanon = this.mr.repo ? this.canonicalDir(this.mr.repo) : '';
+    const g = this.groups.find((x) => x.compare && x.compare.kind === 'mr'
+      && (x.repo === this.mr.repo || (mrCanon && this.canonicalDir(x.repo) === mrCanon)));
     return g ? g.compare : null;
   }
 
@@ -141,6 +234,9 @@ class ReviewView {
   }
 
   async setTarget(target, repos) {
+    this.started = true;
+    this.pendingNote = null;
+    this.cancelPendingRefresh();
     this.openSeq++;
     this.editorSeq++;
     this.mrSeq++; this.mrReq++; this.pollSeq++;
@@ -174,6 +270,8 @@ class ReviewView {
   // the short TTL cache. quiet keeps the current list on screen while it
   // reads and repaints only when something changed.
   async refresh(force = false, quiet = false) {
+    this.started = true;
+    if (force) this.clearCanonCache();
     const seq = ++this.seq;
     if (!quiet) {
       this.loading = true;
@@ -231,6 +329,11 @@ class ReviewView {
       this.renderComments();
     } else if (!quiet || !still) {
       this.changed.fire();
+    }
+    if (this.pendingNote && this.pendingNote.entry === this.openSeq) {
+      const pendingId = this.pendingNote.id;
+      this.pendingNote = null;
+      this.revealNote(pendingId);
     }
   }
 
@@ -342,7 +445,17 @@ class ReviewView {
       }
     }));
     if (this.disposed || seq !== this.notesSeq) return false;
-    const all = perRepo.flat();
+    const seenIds = new Set();
+    const all = [];
+    for (const list of perRepo) {
+      for (const n of list) {
+        if (n && n.id !== undefined) {
+          if (seenIds.has(n.id)) continue;
+          seenIds.add(n.id);
+        }
+        all.push(n);
+      }
+    }
     const force = this.notesForceRender;
     this.notesForceRender = false;
     const nextKey = JSON.stringify(all);
@@ -368,6 +481,8 @@ class ReviewView {
   // change (a save, a reviewChanged push); later changes join it. While an
   // Agent keeps writing, refreshes start at most every REFRESH_GAP.
   scheduleRefresh() {
+    if (this.disposed) return;
+    if (this.view && !this.view.visible) return;
     if (!this.compares().some((c) => model.liveCompare(c))) return;
     if (this.refreshTimer) return;
     const wait = Math.max(REFRESH_DEBOUNCE, this.refreshAt + REFRESH_GAP - Date.now());
@@ -379,6 +494,10 @@ class ReviewView {
 
   async autoRefresh() {
     if (this.disposed) return;
+    if (this.view && !this.view.visible) {
+      this.refreshAgain = false;
+      return;
+    }
     if (this.refreshing) {
       this.refreshAgain = true;
       return;
@@ -392,7 +511,7 @@ class ReviewView {
     }
     if (this.refreshAgain) {
       this.refreshAgain = false;
-      this.scheduleRefresh();
+      if (!this.disposed && !(this.view && !this.view.visible)) this.scheduleRefresh();
     }
   }
 
@@ -420,7 +539,10 @@ class ReviewView {
 
   // onRepoChanged handles loomd's {type:"reviewChanged", repo}.
   onRepoChanged(repo) {
-    if (this.watched.includes(repo)) this.scheduleRefresh();
+    const canon = typeof repo === 'string' && repo ? this.canonicalDir(repo) : '';
+    if (this.watched.some((w) => w === repo || (canon && this.canonicalDir(w) === canon))) {
+      this.scheduleRefresh();
+    }
   }
 
   // onVisible: the view was shown or hidden. Shown again, a change made
@@ -429,14 +551,53 @@ class ReviewView {
     const was = this.watchKey !== null;
     this.syncWatch();
     this.scheduleMRPoll();
-    if (!was && this.watchKey !== null) this.scheduleRefresh();
+    if (this.view && !this.view.visible) {
+      this.cancelPendingRefresh();
+      return;
+    }
+    if (!was && this.watchKey !== null && !this.loading && !this.mrOpening) this.scheduleRefresh();
+  }
+
+  // onDidSaveDocument scopes save-triggered work: when visible, only refresh
+  // if the saved file lives inside a live-compared repository; otherwise only
+  // reload notes when the saved document actually carries a note.
+  onDidSaveDocument(doc) {
+    if (this.disposed || !doc || !doc.uri) return;
+    const scheme = doc.uri.scheme;
+    if (scheme !== 'file' && scheme !== 'vscode-remote') return;
+    const raw = doc.uri.fsPath;
+    if (!raw) return;
+    let canon = null;
+    const getCanon = () => (canon === null ? (canon = this.canonicalFile(raw)) : canon);
+    const visible = !this.view || !!this.view.visible;
+    if (visible) {
+      const liveRepos = model.watchRepos(this.groups);
+      if (liveRepos.some((r) => model.relPath(r, raw) !== null || model.relPath(this.canonicalDir(r), getCanon()) !== null)) {
+        this.scheduleRefresh();
+        return;
+      }
+    }
+    if (this.notes.length) {
+      const c = getCanon();
+      const hasNote = this.notes.some((n) => {
+        const abs = model.joinPath(n.repo, n.path);
+        return abs === raw || abs === c || this.canonicalFile(abs) === c;
+      });
+      if (hasNote) this.reloadNotesSoon();
+    }
   }
 
   // onNotesChanged handles loomd's {type:"reviewNotes", repo, change} (RV-05).
   // A resync has no repository: events were lost, so every thread is re-read.
   // Otherwise one burst in a known repository is one quiet re-read.
   onNotesChanged(repo, change) {
-    if (change === 'resync' || this.knownRepos().some((r) => r === repo || String(repo).startsWith(r + path.sep))) this.reloadNotesSoon();
+    if (change === 'resync') {
+      this.reloadNotesSoon();
+      return;
+    }
+    if (typeof repo !== 'string' || !repo) return;
+    const canon = this.canonicalDir(repo);
+    if (this.knownRepos().some((r) => r === canon || canon.startsWith(r + path.sep))) this.reloadNotesSoon();
   }
 
   reloadNotesSoon() {
@@ -502,6 +663,8 @@ class ReviewView {
     this.editorSeq++;
     this.notesSeq++;
     this.openSeq++; this.mrSeq++; this.mrReq++; this.pollSeq++;
+    this.pendingNote = null;
+    this.clearCanonCache();
     clearInterval(this.mrTimer);
     clearTimeout(this.notesTimer);
     clearTimeout(this.refreshTimer);
@@ -536,10 +699,12 @@ class ReviewView {
     // FT174-01: a repository the Agent reached from a workspace root may lie
     // below the folders' scan depth; git: URIs need it opened in VS Code's
     // git (as openChanges does).
-    if (git.openRepository && !(git.repositories || []).some((r) => r.rootUri && r.rootUri.fsPath === group.repo)) {
-      await git.openRepository(this.deps.uriFor(group.repo));
+    let r = this.gitRepoFor(git, group.repo);
+    if (!r && git.openRepository) {
+      r = (await git.openRepository(this.deps.uriFor(group.repo))) || this.gitRepoFor(git, group.repo);
     }
-    return model.diffResources(group.compare, file, (rel) => this.fileUri(group.repo, rel), (u, ref) => git.toGitUri(u, ref));
+    const gitRoot = (r && r.rootUri && r.rootUri.fsPath) || group.repo;
+    return model.diffResources(group.compare, file, (rel) => this.fileUri(gitRoot, rel), (u, ref) => git.toGitUri(u, ref));
   }
 
   // ---- tree ----
@@ -768,7 +933,8 @@ class ReviewView {
   // ontoOf is the compared head commit of repo (RV-09: comments written on
   // an older commit are shown on it), undefined for the working tree.
   ontoOf(repo) {
-    const g = this.groups.find((x) => x.repo === repo && x.compare);
+    const want = this.canonicalDir(repo);
+    const g = this.groups.find((x) => x.compare && (x.repo === repo || x.repo === want || this.canonicalDir(x.repo) === want));
     return g && /^[0-9a-f]{40}$/.test(g.compare.head || '') ? g.compare.head : undefined;
   }
 
@@ -792,7 +958,7 @@ class ReviewView {
     const byDoc = new Map();
     for (let i = 0; i < list.length; i++) {
       const n = list[i];
-      const k = `${model.joinPath(n.repo, n.path)}\0${n.ref || ''}`;
+      const k = `${model.joinPath(this.canonicalDir(n.repo), n.path)}\0${n.ref || ''}`;
       let bucket = byDoc.get(k);
       if (!bucket) { bucket = []; byDoc.set(k, bucket); }
       bucket.push(n);
@@ -1092,9 +1258,11 @@ class ReviewView {
     let uri = null;
     if (vscode.TabInputTextDiff && input instanceof vscode.TabInputTextDiff) uri = this.workingUri(input.modified) || this.workingUri(input.original);
     else if (vscode.TabInputText && input instanceof vscode.TabInputText) uri = this.workingUri(input.uri);
-    if (uri) {
+    if (uri && uri.fsPath) {
+      const abs = this.canonicalFile(uri.fsPath);
       for (const g of this.groups) {
-        const rel = g.compare ? model.relPath(g.repo, uri.fsPath) : null;
+        if (!g.compare) continue;
+        const rel = model.relPath(g.repo, uri.fsPath) || model.relPath(this.canonicalDir(g.repo), abs);
         if (rel && (g.files || []).some((f) => f.path === rel)) return { repo: g.repo, path: rel };
       }
     }
@@ -1197,7 +1365,12 @@ class ReviewView {
     const pick = await vscode.window.showQuickPick(picks, { placeHolder: `${picks.length} 条结果${truncated ? '（已截断）' : ''}`, matchOnDescription: true });
     if (!pick) return;
     const git = await this.gitApi();
-    const uri = git.toGitUri(this.fileUri(pick.group.repo, pick.match.path), pick.group.compare.head);
+    let r = this.gitRepoFor(git, pick.group.repo);
+    if (!r && git.openRepository) {
+      r = (await git.openRepository(this.deps.uriFor(pick.group.repo))) || this.gitRepoFor(git, pick.group.repo);
+    }
+    const gitRoot = (r && r.rootUri && r.rootUri.fsPath) || pick.group.repo;
+    const uri = git.toGitUri(this.fileUri(gitRoot, pick.match.path), pick.group.compare.head);
     const pos = new vscode.Position(Math.max(0, pick.match.line - 1), 0);
     await vscode.window.showTextDocument(uri, { selection: new vscode.Range(pos, pos), preview: true });
   }
@@ -1205,7 +1378,8 @@ class ReviewView {
   async refNames(repo) {
     try {
       const git = await this.gitApi();
-      const r = git.getRepository(vscode.Uri.file(repo)) || git.getRepository(this.deps.uriFor(repo));
+      const r = this.gitRepoFor(git, repo)
+        || (typeof git.getRepository === 'function' && (git.getRepository(vscode.Uri.file(repo)) || git.getRepository(this.deps.uriFor(repo))));
       if (!r) return [];
       const refs = typeof r.getRefs === 'function' ? await r.getRefs({}) : r.state.refs;
       const kinds = ['分支', '远程分支', '标签'];
@@ -1282,6 +1456,7 @@ class ReviewView {
 
   async openMR(input, repoHint, fetch) {
     const entry = ++this.openSeq;
+    this.pendingNote = null;
     let mr = input;
     if (!mr) {
       mr = await vscode.window.showInputBox({
@@ -1292,12 +1467,17 @@ class ReviewView {
       if (!mr) return;
       if (entry !== this.openSeq) return;
     }
+    this.started = true;
+    this.cancelPendingRefresh();
+    this.mrOpening++;
     let opened;
     try {
       opened = await this.client.openMR(mr.trim(), repoHint, fetch);
     } catch (err) {
       if (entry === this.openSeq) showError(fetch ? '拉取并打开 MR' : '打开 MR', err);
       return;
+    } finally {
+      this.mrOpening--;
     }
     if (entry !== this.openSeq || this.disposed) return;
     this.editorSeq++;
@@ -1391,13 +1571,19 @@ class ReviewView {
   // ---- comments ----
 
   knownRepos() {
-    const out = new Set(this.groups.filter((g) => g.compare).map((g) => g.repo));
-    if (this.git) for (const r of this.git.repositories || []) out.add(r.rootUri.fsPath);
+    const out = new Set(this.groups.filter((g) => g.compare).map((g) => this.canonicalDir(g.repo)));
+    if (this.git) {
+      for (const r of this.git.repositories || []) {
+        if (r && r.rootUri && r.rootUri.fsPath) out.add(this.canonicalDir(r.rootUri.fsPath));
+      }
+    }
     return [...out];
   }
 
   // docInfo maps a document to {abs, repo, rel, ref, side}: git: documents
-  // are a commit's version, file documents the working tree.
+  // are a commit's version, file documents the working tree. Paths are
+  // canonicalized against symlinked workspace roots while CommentThreads stay
+  // anchored to the original doc.uri.
   docInfo(doc, repos, compares) {
     const uri = doc.uri;
     let abs;
@@ -1416,9 +1602,12 @@ class ReviewView {
     } else {
       return null;
     }
-    const repo = model.repoOf(repos || this.knownRepos(), abs);
+    if (typeof abs !== 'string' || !abs) return null;
+    const canonAbs = this.canonicalFile(abs);
+    const list = repos ? repos.map((r) => this.canonicalDir(r)) : this.knownRepos();
+    const repo = model.repoOf(list, canonAbs);
     if (!repo) return null;
-    return { abs, repo, rel: model.relPath(repo, abs), ref, side: model.docSide(ref, compares || this.compares()) };
+    return { abs: canonAbs, repo, rel: model.relPath(repo, canonAbs), ref, side: model.docSide(ref, compares || this.compares()) };
   }
 
   provideCommentingRanges(doc) {
@@ -1458,7 +1647,7 @@ class ReviewView {
     const info = this.docInfo(doc);
     if (!info) throw new Error('这个文件不在 Argo 工作区的仓库里');
     const lines = model.selectionLines(ui.range || new vscode.Range(0, 0, 0, 0));
-    const mr = this.mr && this.mr.repo === info.repo ? this.mr : null;
+    const mr = this.mr && this.canonicalDir(this.mr.repo) === info.repo ? this.mr : null;
     const note = await this.client.createNote(model.newNoteBody(info, lines, text, mr));
     ui.dispose();
     return note;
@@ -1486,11 +1675,15 @@ class ReviewView {
     return new vscode.Range(s, 0, e, doc.lineCount ? doc.lineAt(e).text.length : 0);
   }
 
+  noteRange(doc, n) {
+    return n.outdated ? this.docRange(doc, 1, 1) : this.docRange(doc, n.startLine, n.endLine);
+  }
+
   putNoteThread(doc, docUri, n, mr, mrCompare, seen) {
     // RV-08: an outdated thread no longer sits on lines that now hold
     // other code: it moves to the top of the file and shows the code it
     // was written on.
-    const range = n.outdated ? this.docRange(doc, 1, 1) : this.docRange(doc, n.startLine, n.endLine);
+    const range = this.noteRange(doc, n);
     const key = `${docUri}#note:${n.id}`;
     if (seen) seen.add(key);
     const label = model.noteLabel(n);
@@ -1587,16 +1780,17 @@ class ReviewView {
 
   mrInlineIndex(mr, mrInline) {
     if (!mr || !mr.repo || !mrInline.length) return null;
+    const mrCanon = this.canonicalDir(mr.repo);
     const cache = this.mrInlineCache;
-    if (cache && cache.ref === mrInline && cache.repo === mr.repo && cache.len === mrInline.length) return cache.byDoc;
+    if (cache && cache.ref === mrInline && cache.repo === mrCanon && cache.len === mrInline.length) return cache.byDoc;
     const byDoc = new Map();
     for (const t of mrInline) {
-      const k = `${model.joinPath(mr.repo, t.path)}\0${t.side}`;
+      const k = `${model.joinPath(mrCanon, t.path)}\0${t.side}`;
       let list = byDoc.get(k);
       if (!list) { list = []; byDoc.set(k, list); }
       list.push(t);
     }
-    this.mrInlineCache = { ref: mrInline, repo: mr.repo, len: mrInline.length, byDoc };
+    this.mrInlineCache = { ref: mrInline, repo: mrCanon, len: mrInline.length, byDoc };
     return byDoc;
   }
 
@@ -1623,8 +1817,8 @@ class ReviewView {
         this.putNoteThread(doc, docUri, n, mr, mrCompare, seen);
       }
     }
-    if (mr && mr.repo === info.repo && mrInline.length) {
-      const g = this.groups.find((x) => x.repo === mr.repo && x.compare);
+    if (mr && mr.repo && this.canonicalDir(mr.repo) === info.repo && mrInline.length) {
+      const g = this.groups.find((x) => x.compare && (x.repo === mr.repo || this.canonicalDir(x.repo) === info.repo));
       const onVersion = g && ((info.side === 'old' && info.ref === g.compare.base) || (info.side === 'new' && info.ref === g.compare.head));
       if (onVersion) {
         const docMr = this.mrInlineIndex(mr, mrInline)?.get(`${info.abs}\0${info.side}`);
@@ -1653,7 +1847,8 @@ class ReviewView {
       return;
     }
     const notesByDoc = this.notes.length ? this.docNotesIndex().byDoc : new Map();
-    const mrGroup = mr && mrInline.length ? this.groups.find((x) => x.repo === mr.repo && x.compare) : null;
+    const mrCanonRepo = mr && mr.repo ? this.canonicalDir(mr.repo) : '';
+    const mrGroup = mr && mrInline.length ? this.groups.find((x) => x.compare && (x.repo === mr.repo || (mrCanonRepo && this.canonicalDir(x.repo) === mrCanonRepo))) : null;
     const mrByDoc = mrGroup ? this.mrInlineIndex(mr, mrInline) : null;
     const repos = this.knownRepos();
     const compares = this.compares();
@@ -1667,7 +1862,7 @@ class ReviewView {
       if (docNotes) {
         for (const n of docNotes) this.putNoteThread(doc, docUri, n, mr, mrCompare, seen);
       }
-      if (mrByDoc && mr.repo === info.repo) {
+      if (mrByDoc && mrCanonRepo === info.repo) {
         const onVersion = (info.side === 'old' && info.ref === mrGroup.compare.base) || (info.side === 'new' && info.ref === mrGroup.compare.head);
         if (onVersion) {
           const docMr = mrByDoc.get(`${info.abs}\0${info.side}`);
@@ -1857,7 +2052,7 @@ class ReviewView {
     if (!n) return;
     const ed = vscode.window.activeTextEditor;
     const info = ed && this.docInfo(ed.document);
-    if (!ed || !info || info.abs !== model.joinPath(n.repo, n.path) || (info.ref || '') !== (n.ref || '')) {
+    if (!ed || !info || info.abs !== this.canonicalFile(model.joinPath(n.repo, n.path)) || (info.ref || '') !== (n.ref || '')) {
       vscode.window.showWarningMessage(`Argo：先在 ${n.path} 里选中这条评论现在对应的代码，再点「挂到选中的代码」`);
       return;
     }
@@ -2148,11 +2343,20 @@ class ReviewView {
       if (n.ref) {
         const git = await this.gitApi();
         if (!current()) return;
-        uri = git.toGitUri(uri, n.ref);
+        let r = this.gitRepoFor(git, n.repo);
+        if (!r && git.openRepository) {
+          r = (await git.openRepository(this.deps.uriFor(n.repo))) || this.gitRepoFor(git, n.repo);
+          if (!current()) return;
+        }
+        const gitRoot = (r && r.rootUri && r.rootUri.fsPath) || n.repo;
+        uri = git.toGitUri(this.fileUri(gitRoot, n.path), n.ref);
+      } else {
+        const r = this.git ? this.gitRepoFor(this.git, n.repo) : null;
+        if (r && r.rootUri && r.rootUri.fsPath) uri = this.fileUri(r.rootUri.fsPath, n.path);
       }
       const doc = await vscode.workspace.openTextDocument(uri);
       if (!current()) return;
-      const range = this.docRange(doc, n.startLine, n.endLine);
+      const range = this.noteRange(doc, n);
       await vscode.window.showTextDocument(doc, { selection: new vscode.Range(range.start, range.start), preview: true });
       if (!current()) return;
     } catch (err) {
@@ -2168,17 +2372,30 @@ class ReviewView {
   // openFromPage handles the page's {type:"review", …} (relayed by loomd).
   async openFromPage(msg) {
     const target = model.normalizeTarget(msg);
-    vscode.commands.executeCommand(`${VIEW_ID}.focus`);
     if (target.kind === 'mr') {
       if (!target.mr) throw new Error('缺少 mr');
       this.openMR(target.mr, msg.repo);
+      vscode.commands.executeCommand(`${VIEW_ID}.focus`);
       return { ok: true };
     }
     // FT71-03: the session pane's 「未改」 opens the review filtered to the
     // comments the Agent left alone; FT126-03 and FT71-03 reveal one note.
     if (typeof msg.filter === 'string') this.setFilterText(msg.filter.slice(0, 200));
+    const noteId = typeof msg.note === 'string' && msg.note ? msg.note : '';
     const opened = this.setTarget(target, msg.repo ? [msg.repo] : null);
-    if (typeof msg.note === 'string' && msg.note) opened.then(() => this.revealNote(msg.note));
+    const entry = this.openSeq;
+    const seq = this.seq;
+    if (noteId) {
+      this.pendingNote = { id: noteId, entry };
+      opened.then(() => {
+        if (this.disposed) return;
+        if (this.openSeq !== entry || this.seq !== seq) return;
+        if (!this.pendingNote || this.pendingNote.entry !== entry || this.pendingNote.id !== noteId) return;
+        this.pendingNote = null;
+        this.revealNote(noteId);
+      }, () => {});
+    }
+    vscode.commands.executeCommand(`${VIEW_ID}.focus`);
     return { ok: true };
   }
 }
@@ -2258,7 +2475,10 @@ function activate(context, deps) {
   if (vscode.window.tabGroups?.onDidChangeTabs) {
     context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => rv.pruneClosedTabs()));
   }
-  context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(() => rv.scheduleRefresh()));
+  if (vscode.workspace.onDidChangeWorkspaceFolders) {
+    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => rv.clearCanonCache()));
+  }
+  context.subscriptions.push(vscode.workspace.onDidSaveTextDocument((doc) => rv.onDidSaveDocument(doc)));
   context.subscriptions.push(vscode.window.onDidChangeWindowState((s) => {
     if (s.focused) loadNotesSoon();
   }));
@@ -2276,14 +2496,13 @@ function activate(context, deps) {
     context.subscriptions.push(git.onDidOpenRepository(loadNotesSoon));
     loadNotesSoon();
   }, (err) => deps.log(`git: ${errText(err)}`));
-  let started = false;
   const start = () => {
-    if (started || !view.visible) return;
-    started = true;
+    if (rv.started || !view.visible) return;
+    rv.started = true;
     rv.refresh();
   };
   context.subscriptions.push(view.onDidChangeVisibility(() => {
-    const first = !started;
+    const first = !rv.started;
     start();
     if (!first) rv.onVisible();
   }));
@@ -2291,4 +2510,4 @@ function activate(context, deps) {
   return rv;
 }
 
-module.exports = { activate, ReviewView, mrFixText };
+module.exports = { activate, ReviewView, mrFixText, resolveCanonicalDir, canonicalFile };

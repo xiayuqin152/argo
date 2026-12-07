@@ -63,7 +63,7 @@ function nextNote(list, cur, dir = 1) {
   if (!n) return null;
   const c = cur || {};
   let at = c.id ? list.findIndex((e) => e.note.id === c.id) : -1;
-  if (at >= 0 && c.abs && (list[at].abs !== c.abs || list[at].note.startLine !== c.line)) at = -1;
+  if (at >= 0 && c.abs && (list[at].abs !== c.abs || (list[at].note.outdated ? 1 : list[at].note.startLine) !== c.line)) at = -1;
   if (at >= 0) return list[(((at + dir) % n) + n) % n].note;
   if (!c.abs) return (dir > 0 ? list[0] : list[n - 1]).note;
   const cmp = (e) => (e.abs !== c.abs ? (e.abs < c.abs ? -1 : 1) : e.note.startLine - c.line);
