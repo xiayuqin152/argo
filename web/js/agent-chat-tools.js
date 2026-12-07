@@ -1,4 +1,4 @@
-import { h } from './util.js';
+import { h, icon } from './util.js';
 import { openLocalPath } from './file-links.js';
 import { copyText } from './clipboard.js';
 import { chatDiffLines } from './agent-chat-model.js';
@@ -10,8 +10,18 @@ const DIFF_LINE_LIMIT = 200;
 function diffView(diff, saved) {
   const lines = chatDiffLines(diff);
   const all = saved?.diffAll || false;
-  const makeNodes = (full) => (full ? lines : lines.slice(0, DIFF_LINE_LIMIT)).map((l) => h('div', { dataset: { kind: l.kind } }, l.text || ' '));
-  const pre = h('pre.chat-diff', { tabindex: '0', 'aria-label': '文件改动 diff', dataset: { chatFocus: 'diff' } }, ...makeNodes(all));
+  const makeFrag = (slice) => {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < slice.length; i++) {
+      const l = slice[i];
+      const div = document.createElement('div');
+      div.dataset.kind = l.kind;
+      div.textContent = l.text || ' ';
+      frag.append(div);
+    }
+    return frag;
+  };
+  const pre = h('pre.chat-diff', { tabindex: '0', 'aria-label': '文件改动 diff', dataset: { chatFocus: 'diff' } }, makeFrag(all ? lines : lines.slice(0, DIFF_LINE_LIMIT)));
   if (lines.length <= DIFF_LINE_LIMIT) return pre;
   const btn = h('button.btn.sm.chat-diff-all', {
     type: 'button',
@@ -19,7 +29,11 @@ function diffView(diff, saved) {
     dataset: { chatFocus: 'all:diff' },
     onclick: (e) => {
       const next = e.currentTarget.getAttribute('aria-expanded') !== 'true';
-      pre.replaceChildren(...makeNodes(next));
+      if (next) {
+        if (pre.childNodes.length <= DIFF_LINE_LIMIT) pre.append(makeFrag(lines.slice(pre.childNodes.length)));
+      } else {
+        while (pre.childNodes.length > DIFF_LINE_LIMIT) pre.childNodes[pre.childNodes.length - 1].remove();
+      }
       e.currentTarget.setAttribute('aria-expanded', String(next));
       e.currentTarget.textContent = next ? '收起改动' : `查看全部（${lines.length.toLocaleString()} 行）`;
     },
@@ -134,7 +148,7 @@ function buildToolImages(it, pane, opts) {
       const offset = Number.isInteger(img.offset) ? img.offset : it.offset;
       if (!Number.isInteger(offset) || offset < 0) continue;
       if (img.path) {
-        const target = resolveToolFile(it, img.path);
+        const target = resolveToolFile(it, img.path, opts?.home);
         if (!target.open) continue;
         push({
           key: `path:${target.path}`,
@@ -163,7 +177,7 @@ function buildToolImages(it, pane, opts) {
     }
   } else if (hasFallback) {
     const offset = Number.isInteger(it.imageOffset) ? it.imageOffset : it.offset;
-    const target = resolveToolFile(it, it.imagePath);
+    const target = resolveToolFile(it, it.imagePath, opts?.home);
     if (target.open && Number.isInteger(offset) && offset >= 0) {
       push({
         key: `path:${target.path}`,
@@ -245,7 +259,7 @@ export function chatToolNode(it, pane, previous, opts = null) {
 }
 function toolNode(it, pane, views, opts = null) {
   const saved = views?.get(it.id), output = (text, label, key = 'output') => outputView(text, label, key, saved?.outputs.get(key));
-  const summary = h('summary', { dataset: { chatFocus: 'summary' } });
+  const summary = h('summary', { tabindex: '0', dataset: { chatFocus: 'summary' } }, icon('chevron', 'chat-tool-chevron'));
   const details = h('details.chat-tool', { dataset: { type: it.type || it.kind, tool: it.kind, id: it.id } }, summary);
   details.chatItem = it;
   if (it.kind === 'reads') {
@@ -278,7 +292,7 @@ function toolNode(it, pane, views, opts = null) {
   if (it.kind === 'edit' && it.paths.length) {
     summary.append(h('span', it.verb + ' '));
     for (const [i, path] of it.paths.entries()) {
-      const target = resolveToolFile(it, path);
+      const target = resolveToolFile(it, path, opts?.home);
       if (i) summary.append('、');
       if (target.open) {
         summary.append(h('button.chat-file', { type: 'button', title: `在 Argo 打开 ${path}`, dataset: { chatFocus: `file:${path}` }, onclick: (e) => {
@@ -300,20 +314,26 @@ function toolNode(it, pane, views, opts = null) {
   }
   if (it.exit !== null && it.exit !== undefined) summary.append(h('span.chat-exit', `退出 ${it.exit}`));
   if (it.failed) summary.append(h('span.chat-tool-failure', '失败'));
-  else if (it.done) summary.append(h('span.chat-tool-done', '已返回'));
+  else if (it.done) summary.append(h('span.chat-tool-done', icon('check', 'chat-tool-done-ico'), '已返回'));
+  else if (it.type === 'tool') summary.append(h('span.chat-tool-running', h('span.chat-tool-running-dot', { 'aria-hidden': 'true' }), '运行中'));
   return lazy(details, () => {
     const body = h('div.chat-tool-body');
     if (it.diff) body.append(diffView(it.diff, saved));
     if (it.kind === 'question') for (const q of it.questions) body.append(h('div.chat-question-detail', h('p', q.question || q.title),
       h('ul', ...(q.options || []).map((o) => h('li', typeof o === 'string' ? o : `${o.label}${o.description ? ' · ' + o.description : ''}`)))));
-    if (it.kind === 'plan') body.append(h('ul.chat-plan', ...it.steps.map((s) => h('li', { dataset: { status: s.status } },
-      h('span', { 'aria-label': s.status === 'completed' ? '已完成' : s.status === 'in_progress' ? '进行中' : '未开始' }, s.status === 'completed' ? '✓' : s.status === 'in_progress' ? '◉' : '○'), ' ', s.step || s.content))));
+    if (it.kind === 'plan') body.append(h('ul.chat-plan', ...it.steps.map((s) => {
+      const status = s.status || 'pending';
+      const label = status === 'completed' ? '已完成' : status === 'in_progress' ? '进行中' : '未开始';
+      return h('li', { dataset: { status } },
+        h('span.chat-plan-mark', { role: 'img', 'aria-label': label }, status === 'completed' ? icon('circleCheckSoft') : h('span.chat-plan-dot', { 'aria-hidden': 'true' })),
+        h('span.chat-plan-text', s.step || s.content));
+    })));
     if (it.detail) body.append(output(it.detail, '调用详情', 'detail'));
     const imagesNode = buildToolImages(it, pane, opts);
     if (imagesNode) body.append(imagesNode);
     if (it.output) body.append(output(it.output));
-    if (it.kind === 'other') body.append(h('details.chat-raw', { open: saved?.raw }, h('summary', { dataset: { chatFocus: 'raw' } }, '原始参数'), output(it.text, '原始参数', 'raw')));
-    if (!body.childElementCount) body.append(h('p.chat-tool-empty', it.done ? '工具已返回，没有文本输出' : '等待原生工具结果…'));
+    if (it.kind === 'other') body.append(h('details.chat-raw', { open: saved?.raw }, h('summary', { tabindex: '0', dataset: { chatFocus: 'raw' } }, '原始参数'), output(it.text, '原始参数', 'raw')));
+    if (!body.childElementCount) body.append(h('p.chat-tool-empty', { dataset: { pending: String(!it.done) } }, it.done ? '工具已返回，没有文本输出' : '等待原生工具结果…'));
     details.append(body);
   }, saved);
 }

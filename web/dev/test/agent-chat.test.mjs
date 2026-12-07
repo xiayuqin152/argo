@@ -52,6 +52,19 @@ test('historical relative files use recorded cwd or stay unresolved', () => {
  assert.deepEqual(resolveToolFile({ cwd: 'relative' }, 'x.go'), { path: 'x.go', open: false });
 });
 
+test('r29-6: resolveToolFile expands ~/ against valid home, normalizes POSIX paths, and never concatenates ~/ onto cwd', () => {
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '~/shots/bug.png', '/home/tester'), { path: '/home/tester/shots/bug.png', open: true });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '~/shots/bug.png', '/home/tester/'), { path: '/home/tester/shots/bug.png', open: true });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '~/shots/bug.png', '/'), { path: '/shots/bug.png', open: true });
+ assert.deepEqual(resolveToolFile({}, '~/shots/bug.png', '/home/tester'), { path: '/home/tester/shots/bug.png', open: true });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '~/shots/../clean/./bug.png', '/home/tester'), { path: '/home/tester/clean/bug.png', open: true });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '~/shots/bug.png', 'C:\\Users\\dev'), { path: 'C:\\Users\\dev/shots/bug.png', open: true });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '~/shots/bug.png', ''), { path: '~/shots/bug.png', open: false });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '~/shots/bug.png', 'relative/home'), { path: '~/shots/bug.png', open: false });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '../b/./x.go'), { path: '/repo/b/x.go', open: true });
+ assert.deepEqual(resolveToolFile({ cwd: '/repo/a' }, '/abs/../clean/x.go'), { path: '/clean/x.go', open: true });
+});
+
 test('native results pair by call id across out-of-order batches and never become separate rows', () => {
  const a = call('a', 'Bash', { command: 'go test ./x' }), b = call('b', 'exec_command', { cmd: 'pwd' });
  const before = projectChat([a, b]);
@@ -220,6 +233,74 @@ test('reconcileChatReceipts enforces boundaryOffset, 1-to-1 claiming, state guar
  const imgRec = reconcileChatReceipts([img1, img2], [{ ...row('', 600, 'u6:0'), images: [{ index: 0, type: 'image/png' }] }], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
  assert.equal(imgRec.changed, true);
  assert.deepEqual(imgRec.remaining.map((r) => r.id), ['img2']);
+});
+
+test('r29-5 + hot-scan: Pass 1a exact beats Pass 1b substring, merged <8 cp rapid sends reconcile, Pass 3 rejects non-image attachments, and hot path skips ineligible/pre-boundary scans', () => {
+ const id = { run: 'r1', engine: 'claude', session: 's1' };
+ const mk = (extra) => ({ id: 'a1', text: 'hello world', kind: 'delivered', status: '已投递 · 等待原生确认', boundaryOffset: 200, deliveredAt: 1000, context: { identity: id, source: 'src1' }, ...extra });
+
+ // 1. chatEchoMatchSpan exactOnly mode rejects substring and prefix matches.
+ assert.equal(chatEchoMatchSpan('rapid one', 'rapid one extra', { exactOnly: true }), null);
+ assert.equal(chatEchoMatchSpan('abcdefghij'.repeat(5), 'abcdefghij'.repeat(2) + '…', { exactOnly: true }), null);
+ assert.equal(chatEchoMatchSpan('rapid one', 'rapid one', { exactOnly: true })?.kind, 'exact');
+
+ // 2. Pass 1a exact runs across ALL eligible receipts before Pass 1b substring:
+ // shorter receipt listed first must NOT steal longer receipt's exact echo.
+ const shorter = mk({ id: 'short', text: 'please run tests', boundaryOffset: 200 });
+ const longer = mk({ id: 'long', text: 'please run tests and fix failures', boundaryOffset: 200 });
+ const exactWins = reconcileChatReceipts([shorter, longer], [row('please run tests and fix failures', 200, 'u-long')], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+ assert.equal(exactWins.changed, true);
+ assert.deepEqual(exactWins.remaining.map((r) => r.id), ['short']);
+
+ // 3. Merged rapid sends where the second receipt is <8 codepoints reconcile via Pass 1b substring + exact-on-residual.
+ const r1 = mk({ id: 'rapid1', text: 'please run tests', boundaryOffset: 300 });
+ const r2 = mk({ id: 'rapid2', text: 'ok', boundaryOffset: 300 });
+ const merged = reconcileChatReceipts([r1, r2], [row('please run tests\nok', 300, 'u-merged')], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+ assert.equal(merged.changed, true);
+ assert.equal(merged.remaining.length, 0);
+
+ // 4. Pass 3 tight image-only classification rejects file refs, quotes, non-image kinds, and mixed attachments, while accepting image prompt prefixes.
+ const imgOnlyRow = [{ ...row('', 400, 'u-img:0'), images: [{ index: 0, type: 'image/png' }] }];
+ const nonImageReceipts = [
+  mk({ id: 'file-ref', text: '文件引用：@/tmp/notes.txt', draft: '', attachments: [{ label: 'notes.txt', title: '/tmp/notes.txt', text: '文件引用：@/tmp/notes.txt' }], boundaryOffset: 400 }),
+  mk({ id: 'file-ref-png', text: '文件引用：@/tmp/shot.png', draft: '', attachments: [{ label: 'shot.png', title: '/tmp/shot.png', text: '文件引用：@/tmp/shot.png' }], boundaryOffset: 400 }),
+  mk({ id: 'msg-quote', text: '以下引用自 你：\n> hello', draft: '', attachments: [{ kind: 'message', label: '引用', title: 'shot.png', text: '以下引用自 你：\n> hello' }], boundaryOffset: 400 }),
+  mk({ id: 'code-ctx', text: 'code snippet', draft: '', attachments: [{ kind: 'code', label: 'a.png', title: '/repo/a.png', text: 'code snippet' }], boundaryOffset: 400 }),
+  mk({ id: 'restored-ref', text: 'restored', draft: '', attachments: [{ kind: 'restored', label: 'a.png', title: '/repo/a.png', text: 'restored' }], boundaryOffset: 400 }),
+  mk({ id: 'mixed-att', text: '请用 Read查看图片：@/tmp/a.png\n文件引用：@/tmp/b.txt', draft: '', attachments: [{ label: 'a.png', title: '/tmp/a.png', text: '请用 Read查看图片：@/tmp/a.png' }, { label: 'b.txt', title: '/tmp/b.txt', text: '文件引用：@/tmp/b.txt' }], boundaryOffset: 400 }),
+ ];
+ const keptNonImg = reconcileChatReceipts(nonImageReceipts, imgOnlyRow, { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+ assert.equal(keptNonImg.changed, false);
+ assert.equal(keptNonImg.remaining.length, nonImageReceipts.length);
+
+ const promptPrefixImg = mk({ id: 'img-prefix', text: '请用图片查看工具查看图片："/tmp/blob-no-ext"', draft: '', attachments: [{ label: 'blob', title: '/tmp/blob-no-ext', text: '请用图片查看工具查看图片："/tmp/blob-no-ext"' }], boundaryOffset: 400 });
+ const clearedPrefixImg = reconcileChatReceipts([promptPrefixImg], imgOnlyRow, { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+ assert.equal(clearedPrefixImg.changed, true);
+ assert.equal(clearedPrefixImg.remaining.length, 0);
+
+ // 5. Early return when no receipts are eligible never iterates rows.
+ let iterated = 0;
+ const trackedRows = {
+  [Symbol.iterator]() {
+   iterated++;
+   return [][Symbol.iterator]();
+  },
+ };
+ const ineligible = [mk({ id: 'u', kind: 'unknown', unknown: true }), mk({ id: 'f', kind: 'failed', failed: 'err' })];
+ const early = reconcileChatReceipts(ineligible, trackedRows, { identity: id, source: 'src1', now: 2000 });
+ assert.equal(early.changed, false);
+ assert.equal(early.remaining.length, 2);
+ assert.equal(iterated, 0, 'rows must not be iterated when no receipts are eligible');
+
+ // 6. minBoundary filtering skips pre-boundary rows and still executes idle grace expiry when byOffset.size === 0.
+ const expired = mk({ id: 'exp', text: '/compact', boundaryOffset: 500, deliveredAt: 1000 });
+ const preRows = [row('/compact', 100, 'u-old-1'), row('/compact', 499, 'u-old-2')];
+ const beforeGrace = reconcileChatReceipts([expired], preRows, { identity: id, source: 'src1', now: 2000, working: false });
+ assert.equal(beforeGrace.changed, false);
+ assert.equal(beforeGrace.remaining.length, 1);
+ const afterGrace = reconcileChatReceipts([expired], preRows, { identity: id, source: 'src1', now: 1000 + CHAT_DELIVERED_GRACE_MS, working: false });
+ assert.equal(afterGrace.changed, true);
+ assert.equal(afterGrace.remaining.length, 0, 'idle grace still expires when all rows precede minBoundary');
 });
 
 test('toolPresentation carries result images and Read/view_image image paths', () => {

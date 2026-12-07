@@ -444,3 +444,118 @@ test('BUG-10: non-user in-place update with higher offset preserves monotonic sl
   assert.equal(w.items[0], revisedTool, 'in-place update still refreshes the item content');
   assert.equal(w.slotOffsets[0], 100, 'slot offset stays monotonic at 100');
 });
+
+test('chat-history-send-race-and-pagination-drop: send() and latest() keep history mode until settled without tail cursor corruption', async () => {
+  Object.assign(context, { activeHostID: () => 'fixture-host', cleanText: value => value, newAttemptID: () => 'att-h', LINK_WAIT_MS: 0, chatReceiptStatus: () => 'sent' });
+  let resolveDeliver, deliverResult = null;
+  context.setChatDelivery(() => new Promise(resolve => { resolveDeliver = resolve; }));
+
+  let latestErr = false;
+  const c = chat(q => {
+    if (q.identity) return { identity, end: 200 };
+    if ('before' in q) return page(blocks(3, 0, 'Hist'), 0, 50, true);
+    if ('after' in q) return page(blocks(2, 100, 'Tail'), 100, 200, false);
+    if (latestErr) throw Error('latest failed');
+    return page(blocks(601, 50, 'Lat'), 50, 200, false);
+  });
+  c.active = c.visible = true; c.p.hostID = 'fixture-host'; c.p.ws = 'ws';
+  c.attachments = []; c.focus = c.resizeInput = c.renderAttachments = () => {};
+
+  // Enter history mode (windowPage.later === true).
+  await c.load('latest');
+  await c.load('before');
+  assert.equal(c.mode, 'history');
+  assert.equal(c.windowPage.later, true);
+  assert.equal(c.stuck, false);
+
+  // 1. Failing latest() must NOT flip mode to 'latest' (preventing poll from tailing history cursor).
+  latestErr = true;
+  await c.latest();
+  assert.equal(c.mode, 'history', 'failed latest() keeps mode=history');
+  const callsBeforePoll = c.calls.length;
+  await c.poll();
+  assert.equal(c.calls.length, callsBeforePoll, 'poll() does not tail while still in history mode');
+  latestErr = false;
+
+  // 2. Sending from history keeps mode=history and stuck=false while awaiting delivery; failure stays in history.
+  c.stuck = false;
+  c.input.value = 'fail from history'; c.sendBtn.disabled = false;
+  const failedSend = c.send();
+  await new Promise(setImmediate);
+  assert.equal(c.mode, 'history', 'mode stays history during send awaits');
+  assert.equal(c.stuck, false, 'stuck stays false during history send awaits');
+  const callsMidSend = c.calls.length;
+  await c.poll();
+  assert.equal(c.calls.length, callsMidSend, 'background poll during history send does not issue tail read');
+  resolveDeliver({ ok: false, notSent: true, error: 'refused' });
+  await failedSend;
+  assert.equal(c.mode, 'history', 'failed history send does not jump to latest');
+  assert.equal(c.stuck, false);
+
+  // 3. Successful send from history loads latest and transitions to latest mode.
+  c.input.value = 'ok from history'; c.sendBtn.disabled = false;
+  const okSend = c.send();
+  await new Promise(setImmediate);
+  assert.equal(c.mode, 'history');
+  resolveDeliver({ ok: true, delivered: true });
+  await okSend;
+  await new Promise(setImmediate);
+  assert.equal(c.mode, 'latest', 'successful history send returns to latest');
+  assert.equal(c.windowPage.later, false);
+  assert.equal(c.stuck, true);
+});
+
+test('chat-history-send-race-and-pagination-drop: before/after pagination preempts in-flight tail and keeps polling armed; scanned-cursor catch-up uses 0ms without error spin', async () => {
+  let releaseTail, tailSignal = null;
+  let tailError = false;
+  const c = chat(q => {
+    if ('after' in q) {
+      if (tailError) throw Error('tail read failed');
+      if (q.after === 200) return new Promise(resolve => { releaseTail = resolve; });
+      if (q.after === 100) return page(blocks(2, 100, 'Detached'), 100, 200, true);
+    }
+    return page(blocks(601, 0, 'Block'), 0, 100, false);
+  });
+  c.active = c.visible = true;
+  const scheduled = [];
+  const origSchedule = c.schedulePoll.bind(c);
+  c.schedulePoll = (...args) => { scheduled.push(args.length ? args[0] : null); return origSchedule(...args); };
+
+  // 1. In-flight tail is preempted by local 'before' pagination click and re-arms polling.
+  await c.load('latest');
+  c.stuck = false;
+  await c.poll(); // scans after:100 -> tailEnd = 200
+  scheduled.length = 0;
+  const inflightTail = c.poll(); // starts after:200 (held)
+  assert.equal(c.loading, true);
+  assert.equal(c.loadingDir, 'tail');
+  tailSignal = c.controller.signal;
+
+  await c.load('before'); // local windowPage.move('before')
+  assert.equal(tailSignal.aborted, true, 'before pagination preempts in-flight tail');
+  assert.equal(c.mode, 'history');
+  assert.equal(ids(c)[0], 'Block1');
+  assert.equal(scheduled.length, 1, 'local windowPage.move re-arms polling');
+  assert.equal(scheduled[0], null);
+  releaseTail(page(blocks(1, 200, 'Stale'), 200, 300));
+  await inflightTail;
+  assert.equal(ids(c)[0], 'Block1', 'aborted tail reply cannot overwrite history page');
+
+  // Return locally via 'after' and verify discarded scanned-cursor reply schedules 0ms (not overwritten by poll()).
+  await c.load('after');
+  assert.equal(c.mode, 'latest');
+  c.stuck = false;
+  await c.poll(); // after:100 -> tailEnd = 200
+  scheduled.length = 0;
+  const scannedPoll = c.poll(); // starts after:200 (held)
+  c.stuck = true; // user scrolls back to bottom while scanned tail is in flight
+  releaseTail(page(blocks(2, 200, 'Second'), 200, 300));
+  await scannedPoll;
+  assert.deepEqual(scheduled, [0], 'discarded scanned-cursor reply schedules single immediate 0ms catch-up poll');
+
+  // Error on tail schedules normal poll cadence (null), never 0ms spin loop.
+  scheduled.length = 0;
+  tailError = true;
+  await c.poll();
+  assert.deepEqual(scheduled, [null], 'tail error keeps normal poll interval without 0ms spin');
+});

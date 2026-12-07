@@ -477,3 +477,388 @@ test('Markdown tables render tiered data-fit/data-chip and TSV copy button with 
     'alex.chen.1027 (陈明)\t2,599 行 (43.4%)\t1.0.248\t在 codex/example-audience-tag-raw 中统计',
   ].join('\n'));
 });
+
+test('chat-sticky-bottom-resize-images: clientWidth-only resize pins bottom, capturing load/error coalesces microtask after target mutations, and no-op height swaps do not arm ignoreNextDockResize', async t => {
+  const f = fixture(t);
+  f.setPage(rows(3));
+  await f.chat.load('latest');
+  f.chat.active = true;
+  f.chat.stuck = true;
+  f.chat.mode = 'latest';
+  f.context.getComputedStyle = () => ({ paddingBottom: '0px' });
+
+  let elWidth = 900, elHeight = 700, scrollerHeight = 500, inputClient = 52, inputScroll = 52;
+  Object.defineProperty(f.chat.el, 'clientWidth', { get: () => elWidth, configurable: true });
+  Object.defineProperty(f.chat.el, 'clientHeight', { get: () => elHeight, configurable: true });
+  Object.defineProperty(f.chat.scroller, 'clientHeight', { get: () => scrollerHeight, configurable: true });
+  Object.defineProperty(f.chat.input, 'offsetHeight', { get: () => inputClient, configurable: true });
+  Object.defineProperty(f.chat.input, 'clientHeight', { get: () => inputClient, configurable: true });
+  Object.defineProperty(f.chat.input, 'scrollHeight', { get: () => inputScroll, configurable: true });
+  Object.defineProperty(f.chat.composer, 'scrollHeight', { get: () => 96, configurable: true });
+  Object.defineProperty(f.chat.attention, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.navigation.el, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.dockStatus, 'scrollHeight', { get: () => 0, configurable: true });
+
+  let bottoms = 0;
+  const order = [];
+  const origBottom = f.chat.bottom.bind(f.chat);
+  f.chat.bottom = () => { bottoms++; order.push('bottom'); origBottom(); };
+
+  // 1. No-op empty height swap ('' -> 'auto' with nextInputHeight === prevInputClient === 52) MUST NOT arm ignoreNextDockResize!
+  f.chat.input.value = '';
+  f.chat.input.style.height = '';
+  f.chat.resizeInput();
+  assert.equal(f.chat.input.style.height, 'auto');
+  assert.equal(f.chat.ignoreNextDockResize, false, "no-op '' -> 'auto' does not arm ignoreNextDockResize");
+
+  // No-op '52px' -> 'auto' when height is already 52 also MUST NOT arm ignoreNextDockResize!
+  f.chat.input.style.height = '52px';
+  f.chat.resizeInput();
+  assert.equal(f.chat.input.style.height, 'auto');
+  assert.equal(f.chat.ignoreNextDockResize, false, "no-op '52px' -> 'auto' does not arm ignoreNextDockResize");
+
+  // Consequently, a real subsequent dock resize is NOT swallowed.
+  let scheduled = 0;
+  const origSchedule = f.chat.scheduleResizeInput.bind(f.chat);
+  f.chat.scheduleResizeInput = (...args) => { scheduled++; return origSchedule(...args); };
+  f.chat.resizeObserver.fn([{ target: f.chat.dock }]);
+  assert.equal(scheduled, 1, 'real dock resize after no-op height swap is not swallowed');
+
+  // 2. clientWidth-only resize (scrollerHeight unchanged) re-pins sticky-bottom.
+  bottoms = 0;
+  elWidth = 620;
+  f.chat.resizeInput();
+  assert.equal(bottoms, 1, 'width-only resize restores sticky-bottom');
+
+  // 3. Capturing load & error listeners on this.list coalesce into 1 microtask AFTER target-phase mutations, with 0 timers/rAFs.
+  bottoms = 0;
+  order.length = 0;
+  const img1 = f.context.h('img', { src: '/a.png' });
+  const img2 = f.context.h('img', { src: '/b.png' });
+  const btn = f.context.h('button.chat-image-thumb', img1, img2);
+  f.chat.list.append(btn);
+  img2.addEventListener('error', () => {
+    btn.classList.add('chat-image-failed');
+    order.push('failed-mutation');
+  });
+  const timersBefore = f.timers.size;
+  f.dispatch(img1, 'load');
+  f.dispatch(img2, 'error');
+  assert.equal(bottoms, 0, 'image settle defers bottom() to microtask');
+  assert.equal(f.timers.size, timersBefore, 'zero timers created by image settle');
+  await Promise.resolve();
+  assert.equal(bottoms, 1, 'multiple load/error events coalesce into a single bottom() call');
+  assert.deepEqual(order, ['failed-mutation', 'bottom'], 'bottom() runs after target-phase .chat-image-failed mutation');
+
+  // Detached (stuck=false) and history mode do not snap to bottom on image load.
+  bottoms = 0;
+  f.chat.stuck = false;
+  f.dispatch(img1, 'load');
+  await Promise.resolve();
+  assert.equal(bottoms, 0);
+  f.chat.stuck = true;
+  f.chat.mode = 'history';
+  f.dispatch(img1, 'load');
+  await Promise.resolve();
+  assert.equal(bottoms, 0);
+});
+
+test('composer-min-height-poisoning: AgentChat measures minInputHeight only when empty (clamped by clientHeight) so wrapped single-line drafts shrink on backspace', async t => {
+  const f = fixture(t);
+  f.setPage(rows(2));
+  await f.chat.load('latest');
+  f.chat.active = true;
+  f.context.getComputedStyle = () => ({ paddingBottom: '0px' });
+
+  let inputClient = 52, inputScroll = 140;
+  const heightWrites = [];
+  let heightVal = '';
+  Object.defineProperty(f.chat.input.style, 'height', {
+    get: () => heightVal,
+    set: (v) => { heightVal = v; heightWrites.push(v); if (v === 'auto') inputClient = Math.min(inputScroll, 52); else if (v.endsWith('px')) inputClient = parseFloat(v); },
+    configurable: true,
+  });
+  Object.defineProperty(f.chat.el, 'clientWidth', { get: () => 500, configurable: true });
+  Object.defineProperty(f.chat.el, 'clientHeight', { get: () => 700, configurable: true });
+  Object.defineProperty(f.chat.scroller, 'clientHeight', { get: () => 500, configurable: true });
+  Object.defineProperty(f.chat.input, 'offsetHeight', { get: () => inputClient, configurable: true });
+  Object.defineProperty(f.chat.input, 'clientHeight', { get: () => inputClient, configurable: true });
+  Object.defineProperty(f.chat.input, 'scrollHeight', { get: () => inputScroll, configurable: true });
+  Object.defineProperty(f.chat.composer, 'scrollHeight', { get: () => 96, configurable: true });
+  Object.defineProperty(f.chat.attention, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.navigation.el, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.dockStatus, 'scrollHeight', { get: () => 0, configurable: true });
+
+  // 1. Restored wrapped single-line draft (no newlines, scrollHeight=140) must NOT poison minInputHeight.
+  f.chat.minInputHeight = 0;
+  f.chat.input.value = 'a'.repeat(180);
+  f.chat.resizeInput();
+  assert.equal(f.chat.input.style.height, '140px');
+  assert.equal(f.chat.minInputHeight, 0, 'non-empty wrapped single-line text never sets minInputHeight');
+
+  // Deleting text shrinks back to 1-line 52px (not stuck at 140px).
+  f.chat.input.value = 'short';
+  inputScroll = 52;
+  f.chat.inputMayShrink = true;
+  f.chat.resizeInput();
+  assert.equal(f.chat.input.style.height, '52px', 'wrapped single-line draft shrinks cleanly on backspace');
+  assert.equal(f.chat.minInputHeight, 0);
+
+  // 2. Empty input with wrapped placeholder (clientHeight=52, scrollHeight=84) clamps minInputHeight to 52.
+  f.chat.input.value = '';
+  inputScroll = 84;
+  f.chat.resizeInput();
+  assert.equal(f.chat.minInputHeight, 52, 'empty measurement clamps scrollHeight with clientHeight');
+
+  // 3. Subsequent short single-line backspace uses fast path without height='auto' reflow.
+  f.chat.input.value = 'line1\nline2';
+  inputScroll = 84;
+  f.chat.resizeInput();
+  assert.equal(f.chat.input.style.height, '84px');
+  f.chat.input.value = 'hello';
+  inputScroll = 52;
+  f.chat.inputMayShrink = true;
+  f.chat.resizeInput();
+  assert.equal(f.chat.input.style.height, '52px');
+  heightWrites.length = 0;
+  f.chat.input.value = 'hell';
+  f.chat.inputMayShrink = true;
+  f.chat.resizeInput();
+  assert.equal(heightWrites.includes('auto'), false, '1-line fast path avoids height=auto reflow after valid empty measurement');
+});
+
+test('s5 polish (Items 2, 4, 5, 6): plan marks, zero-timer copy feedback, SVG chevrons, delegated disclosure keyboard nav, and floating jump', async t => {
+  const f = fixture(t);
+  f.context.icon = (name, cls = '') => f.context.h('span', { class: cls ? `i ${cls}` : 'i', dataset: { icon: name } });
+  const planTool = {
+    id: 'plan-1', call: 'plan-1', offset: 10, type: 'tool', name: 'update_plan',
+    text: JSON.stringify({
+      plan: [
+        { step: 'Design spec', status: 'completed' },
+        { step: 'Implement changes', status: 'in_progress' },
+        { step: 'Verify tests', status: 'pending' },
+      ],
+    }),
+  };
+  const runningTool = { id: 'web-1', call: 'web-1', offset: 20, type: 'tool', name: 'web_search', text: JSON.stringify({ query: 'argo' }) };
+  const doneTool = { id: 'web-2', call: 'web-2', offset: 30, type: 'tool', name: 'web_search', text: JSON.stringify({ query: 'done' }) };
+  const doneRes = { id: 'res-2', call: 'web-2', offset: 35, type: 'result', text: '' };
+  const msg = { id: 'm-copy', offset: 40, type: 'message', role: 'assistant', cwd: '/fixture', text: 'Answer\n\n```js\nconst a = 1;\n```\n\n| K | V |\n| --- | --- |\n| x | 1 |' };
+  f.setPage([rows(1)[0], runningTool, doneTool, doneRes, planTool, msg]);
+  await f.chat.load('latest');
+  f.chat.setActive(true);
+  await f.chat.poll();
+  for (let turn = 0; turn < 4; turn++) await Promise.resolve();
+
+  // Item 6: floating .chat-jump is mounted inside this.stage (not direct child of this.el) and contains chevronDown.
+  assert.equal(f.chat.jump.parentNode, f.chat.stage, 'floating .chat-jump mounts inside .chat-stage');
+  assert.equal(f.chat.jump.querySelector('[data-icon="chevronDown"]') !== null || f.chat.jump.children.length >= 1, true);
+
+  // Item 2: plan renders SVG circleCheckSoft + .chat-plan-dot (zero raw Unicode checkmarks).
+  const planDetails = [...f.chat.list.querySelectorAll('.chat-tool')].find((d) => d.dataset.tool === 'plan');
+  assert.ok(planDetails);
+  planDetails.open = true;
+  f.dispatch(planDetails, 'toggle');
+  const planLis = planDetails.querySelectorAll('.chat-plan li');
+  assert.equal(planLis.length, 3);
+  assert.equal(planLis[0].querySelector('.chat-plan-mark').getAttribute('aria-label'), '已完成');
+  assert.equal(planLis[0].querySelector('[data-icon="circleCheckSoft"]') !== null, true);
+  assert.equal(planLis[1].querySelector('.chat-plan-mark').getAttribute('aria-label'), '进行中');
+  assert.ok(planLis[1].querySelector('.chat-plan-dot'));
+  assert.equal(planLis[2].querySelector('.chat-plan-mark').getAttribute('aria-label'), '未开始');
+  assert.ok(planLis[2].querySelector('.chat-plan-dot'));
+  assert.doesNotMatch(planDetails.textContent, /[✓◉○]/);
+
+  // Item 5: activity running indicator, tool chevrons, status pills, empty pending dataset, and delegated keyboard nav.
+  const act = f.chat.list.querySelector('.chat-activity');
+  assert.equal(act.dataset.running, 'true');
+  assert.ok(act.querySelector('.chat-activity-dot'));
+  const actSummary = act.children[0];
+  actSummary.focus();
+  // ArrowRight expands collapsed activity and triggers toggle.
+  assert.equal(act.open, undefined);
+  f.dispatch(actSummary, 'keydown', { key: 'ArrowRight' });
+  assert.equal(act.open, true);
+  // Second ArrowRight moves focus into first visible child tool summary.
+  f.dispatch(actSummary, 'keydown', { key: 'ArrowRight' });
+  const toolDetails = [...act.querySelectorAll('.chat-tool')];
+  assert.equal(toolDetails.length, 2);
+  const s0 = toolDetails[0].children[0];
+  const s1 = toolDetails[1].children[0];
+  assert.equal(f.document.activeElement, s0);
+  assert.ok(s0.querySelector('.chat-tool-chevron'), 'tool summary starts with SVG chevron');
+  assert.ok(s0.querySelector('.chat-tool-running'), 'in-flight tool renders running pill');
+  assert.equal(s1.querySelector('.chat-tool-done').textContent, '已返回');
+  // ArrowRight on collapsed running tool expands it and mounts .chat-tool-empty[data-pending="true"].
+  f.dispatch(s0, 'keydown', { key: 'ArrowRight' });
+  assert.equal(toolDetails[0].open, true);
+  assert.equal(toolDetails[0].querySelector('.chat-tool-empty').dataset.pending, 'true');
+  // Escape inside open tool collapses it and restores focus to its summary.
+  const emptyP = toolDetails[0].querySelector('.chat-tool-empty');
+  f.dispatch(emptyP, 'keydown', { key: 'Escape' });
+  assert.equal(toolDetails[0].open, false);
+  assert.equal(f.document.activeElement, s0);
+  // ArrowDown / ArrowUp / Home / End traverse visible summaries in turn body.
+  f.dispatch(s0, 'keydown', { key: 'ArrowDown' });
+  assert.equal(f.document.activeElement, s1);
+  f.dispatch(s1, 'keydown', { key: 'ArrowRight' });
+  assert.equal(toolDetails[1].open, true);
+  assert.equal(toolDetails[1].querySelector('.chat-tool-empty').dataset.pending, 'false');
+  f.dispatch(s1, 'keydown', { key: 'Home' });
+  assert.equal(f.document.activeElement, actSummary);
+  f.dispatch(actSummary, 'keydown', { key: 'End' });
+  assert.equal(f.document.activeElement, planDetails.children[0]);
+  // ArrowLeft on collapsed child summary jumps focus to parent disclosure summary.
+  s0.focus();
+  f.dispatch(s0, 'keydown', { key: 'ArrowLeft' });
+  assert.equal(f.document.activeElement, actSummary);
+  // ArrowLeft on open activity collapses it.
+  f.dispatch(actSummary, 'keydown', { key: 'ArrowLeft' });
+  assert.equal(act.open, false);
+
+  // Item 4: zero-timer copy feedback on .chat-copy, .sv-copy, .sv-table-copy.
+  const asst = f.chat.list.querySelector('.chat-message[data-role="assistant"]');
+  const copyButtons = [
+    asst.querySelector('.chat-copy'),
+    asst.querySelector('.sv-copy'),
+    asst.querySelector('.sv-table-copy'),
+  ];
+  const timersBefore = f.timers.size;
+  for (const btn of copyButtons) {
+    assert.ok(btn);
+    btn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(f.timers.size, timersBefore, 'copy feedback adds zero timers');
+    assert.equal(btn.dataset.copied, 'true');
+    f.dispatch(btn, 'animationend', { animationName: 'chat-copy-hold' });
+    assert.equal(btn.dataset.copied, undefined);
+  }
+});
+
+test('item-8: sealed-prefix Markdown memoization (tables, quotes, inline images, cwd change, find marks) and diffView expand/collapse node preservation', async t => {
+  const f = fixture(t);
+  f.context.chatImageURL = ({ path }) => `/api/chat-img?path=${encodeURIComponent(path)}`;
+  f.context.isImage = (p) => /\.(png|jpe?g|webp|gif)$/i.test(p);
+
+  // 1. Streaming multi-block message: sealed prefix nodes keep exact DOM identity; table extends without blank line then seals after blank line; quotes stay isolated; inline images replay gallery & inlinePaths.
+  const baseMsg = {
+    id: 'a-stream', offset: 100, type: 'message', role: 'assistant', cwd: '/fixture',
+    text: '# Intro\n\n> quoted **line**\n\nSee ![one](docs/one.png)\n\n| K | V |\n| --- | --- |\n| a | 1 |',
+    images: [{ path: 'docs/one.png' }, { path: 'docs/extra.png' }],
+  };
+  f.setPage([baseMsg]);
+  await f.chat.load('latest');
+  const article = f.chat.list.querySelector('.chat-message[data-role="assistant"]');
+  const body = article.querySelector('.sv-text');
+  assert.equal(body.childNodes.length, 4, 'heading, quote, image para, table');
+  const [h0, q0, p0, tbl0] = [...body.childNodes];
+  // docs/one.png is inlined so only docs/extra.png appears in trailing bar.
+  assert.equal(article.querySelectorAll('.chat-message-images button.chat-image-thumb').length, 1);
+
+  // Chunk 2: append another row to table WITHOUT a blank line -> heading/quote/image para reused by identity, table re-parsed with 2 rows!
+  const chunk2 = { ...baseMsg, text: `${baseMsg.text}\n| b | 2 |` };
+  f.setPage([chunk2]);
+  await f.chat.load('latest');
+  assert.equal(body.childNodes[0], h0, 'sealed heading DOM node reused by identity');
+  assert.equal(body.childNodes[1], q0, 'sealed quote DOM node reused by identity');
+  assert.equal(body.childNodes[2], p0, 'sealed inline-image paragraph DOM node reused by identity');
+  assert.notEqual(body.childNodes[3], tbl0, 'unsealed table re-parsed when row added without blank line');
+  assert.equal(body.childNodes[3].querySelectorAll('tbody tr').length, 2);
+  // Replayed inlinePaths still deduplicates docs/one.png from trailing extra bar!
+  assert.equal(article.querySelectorAll('.chat-message-images button.chat-image-thumb').length, 1);
+  // Shared gallery still contains both inline image + extra image!
+  assert.equal(article._msgGallery.length, 2);
+
+  // Chunk 3: blank line + trailing paragraph seals the 2-row table!
+  const tbl2 = body.childNodes[3];
+  const chunk3 = { ...baseMsg, text: `${chunk2.text}\n\nTail paragraph` };
+  f.setPage([chunk3]);
+  await f.chat.load('latest');
+  assert.equal(body.childNodes[3], tbl2, 'table reused on suffix match and now sealed by blank line');
+  assert.ok(article._mdCache[3].sealedEnd > 0, 'table cache entry upgraded to fast-sealed');
+
+  // Chunk 4: extending trailing paragraph reuses all 4 preceding blocks including sealed table.
+  const chunk4 = { ...baseMsg, text: `${chunk3.text} more words` };
+  f.setPage([chunk4]);
+  await f.chat.load('latest');
+  assert.equal(body.childNodes[0], h0);
+  assert.equal(body.childNodes[1], q0);
+  assert.equal(body.childNodes[2], p0);
+  assert.equal(body.childNodes[3], tbl2);
+  assert.equal(body.childNodes[4].textContent, 'Tail paragraph more words');
+
+  // Chunk 5: cwd change invalidates _mdCacheKey so relative links/images rebuild cleanly.
+  const chunk5 = { ...chunk4, cwd: '/other-repo', text: `${chunk4.text}!` };
+  f.setPage([chunk5]);
+  await f.chat.load('latest');
+  assert.notEqual(body.childNodes[0], h0, 'cwd change invalidates memoized prefix cache');
+
+  // 2. diffView expand/collapse preserves first 200 DOM line nodes without replacing them.
+  const bigDiff = ['@@ -1,1 +1,250 @@', ...Array.from({ length: 250 }, (_, i) => `+line ${i}`)].join('\n');
+  const editItem = tools.toolPresentation({ id: 'diff-1', type: 'tool', name: 'Edit', text: JSON.stringify({ file_path: '/fixture/a.js', patch: bigDiff }) }, { output: 'ok' });
+  const editNode = f.context.chatToolNode(editItem, f.chat.p);
+  editNode.open = true;
+  f.dispatch(editNode, 'toggle');
+  const pre = editNode.querySelector('.chat-diff');
+  const btn = editNode.querySelector('.chat-diff-all');
+  assert.equal(pre.childNodes.length, 200);
+  const first200 = [...pre.childNodes];
+  btn.click();
+  assert.equal(pre.childNodes.length, 251);
+  for (let i = 0; i < 200; i++) assert.equal(pre.childNodes[i], first200[i], `line ${i} node identity preserved on expand`);
+  btn.click();
+  assert.equal(pre.childNodes.length, 200);
+  for (let i = 0; i < 200; i++) assert.equal(pre.childNodes[i], first200[i], `line ${i} node identity preserved on collapse`);
+});
+
+test('item-9: keystroke resizeInput skips rail.onResize() when container geometry is unchanged and inactive ResizeObserver returns early', async t => {
+  const f = fixture(t);
+  f.setPage(rows(3));
+  await f.chat.load('latest');
+  f.chat.active = true;
+  f.context.getComputedStyle = () => ({ paddingBottom: '0px' });
+
+  let elWidth = 800, elHeight = 700, scrollerHeight = 500, inputHeight = 52;
+  let jumpReads = 0;
+  Object.defineProperty(f.chat.jump, 'offsetHeight', { get: () => { jumpReads++; return 30; }, configurable: true });
+  Object.defineProperty(f.chat.el, 'clientWidth', { get: () => elWidth, configurable: true });
+  Object.defineProperty(f.chat.el, 'clientHeight', { get: () => elHeight, configurable: true });
+  Object.defineProperty(f.chat.scroller, 'clientHeight', { get: () => scrollerHeight, configurable: true });
+  Object.defineProperty(f.chat.input, 'offsetHeight', { get: () => inputHeight, configurable: true });
+  Object.defineProperty(f.chat.input, 'clientHeight', { get: () => inputHeight, configurable: true });
+  Object.defineProperty(f.chat.input, 'scrollHeight', { get: () => inputHeight, configurable: true });
+  Object.defineProperty(f.chat.composer, 'scrollHeight', { get: () => 96, configurable: true });
+  Object.defineProperty(f.chat.attention, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.navigation.el, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.dockStatus, 'scrollHeight', { get: () => 0, configurable: true });
+
+  let railResizes = 0;
+  f.chat.rail.onResize = () => { railResizes++; };
+  f.chat.rail.preview.hidden = true;
+
+  // Initial layout triggers rail.onResize() once; never reads jump.offsetHeight.
+  f.chat.resizeInput();
+  assert.equal(railResizes, 1);
+  assert.equal(jumpReads, 0, 'floating jump pill offsetHeight is never read in resizeInput');
+
+  // Typing keystrokes with unchanged container/scroller geometry calls rail.onResize() 0 times.
+  railResizes = 0;
+  for (const text of ['h', 'he', 'hel', 'hell', 'hello']) {
+    f.chat.input.value = text;
+    f.chat.resizeInput();
+  }
+  assert.equal(railResizes, 0, 'keystrokes with stable geometry trigger 0 rail.onResize() calls');
+
+  // Resizing container height or width calls rail.onResize() once.
+  elHeight = 620;
+  f.chat.resizeInput();
+  assert.equal(railResizes, 1);
+
+  // Inactive ResizeObserver callback does not schedule resizeInput.
+  let scheduled = 0;
+  f.chat.scheduleResizeInput = () => { scheduled++; };
+  f.chat.active = false;
+  f.chat.resizeObserver.fn([{ target: f.chat.el }]);
+  assert.equal(scheduled, 0, 'inactive ResizeObserver does not schedule resizeInput');
+});

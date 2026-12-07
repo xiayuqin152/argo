@@ -38,8 +38,17 @@ function markedText(text, query) {
 export class ChatNavigation {
   constructor(chat) {
     this.chat = chat; this.window = new ChatWindow(); this.seq = 0;
-    this.searchBtn = h('button.btn.sm', { type: 'button', disabled: true, 'aria-pressed': 'false', onclick: () => this.open('search') }, icon('search'), '查找');
-    this.outlineBtn = h('button.btn.sm', { type: 'button', disabled: true, 'aria-pressed': 'false', onclick: () => this.open('questions') }, icon('recents'), '提问目录');
+    const mac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
+    this.searchBtn = h('button.btn.sm', {
+      type: 'button', disabled: true, 'aria-pressed': 'false',
+      title: `查找本会话消息 · ${mac ? '⌘F' : 'Ctrl+F'}`,
+      onclick: () => (!this.panel.hidden && this.mode === 'search' ? this.close(true) : this.open('search')),
+    }, icon('search'), '查找');
+    this.outlineBtn = h('button.btn.sm', {
+      type: 'button', disabled: true, 'aria-pressed': 'false',
+      title: '浏览本会话提问目录',
+      onclick: () => (!this.panel.hidden && this.mode === 'questions' ? this.close(true) : this.open('questions')),
+    }, icon('recents'), '提问目录');
     const wide = readWide();
     this.wide = wide;
     this.wideIcon = icon(wide ? 'restore' : 'maximize');
@@ -72,6 +81,37 @@ export class ChatNavigation {
       if (this.ime.ownsKeyDown(e)) return;
       if (e.key === 'Enter') { e.preventDefault(); this.step(e.shiftKey ? -1 : 1); }
       if (e.key === 'Escape') { e.preventDefault(); this.close(true); }
+      if (e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && this.rows.children.length > 0) {
+        e.preventDefault();
+        const target = [...this.rows.children].find((r) => r.getAttribute('aria-current') === 'true') || this.rows.children[0];
+        target?.focus?.({ preventScroll: true });
+        target?.scrollIntoView?.({ block: 'nearest' });
+      }
+    });
+    this.rows.addEventListener('keydown', (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || this.ime.composing) return;
+      const items = [...this.rows.children];
+      if (!items.length) return;
+      const current = e.target?.closest?.('.chat-find-result');
+      const idx = items.indexOf(current);
+      if (idx < 0) return;
+      let nextIdx = -1;
+      if (e.key === 'ArrowDown') nextIdx = Math.min(items.length - 1, idx + 1);
+      else if (e.key === 'ArrowUp') {
+        if (idx === 0 && this.mode === 'search' && !this.query.hidden) {
+          e.preventDefault();
+          this.query.focus({ preventScroll: true });
+          return;
+        }
+        nextIdx = Math.max(0, idx - 1);
+      } else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = items.length - 1;
+      else return;
+      e.preventDefault();
+      if (nextIdx !== idx) {
+        items[nextIdx].focus({ preventScroll: true });
+        items[nextIdx].scrollIntoView?.({ block: 'nearest' });
+      }
     });
     this.el.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !e.isComposing && !this.ime.composing) { e.preventDefault(); e.stopPropagation(); this.close(true); }
@@ -132,7 +172,7 @@ export class ChatNavigation {
   }
   reset() {
     this.close(); this.window.clear(); this.query.value = ''; this.mode = null; this.selected = null; this.hasPage = false; this.error = '';
-    this.rows.replaceChildren(); this.rowsKey = ''; this.status.textContent = '';
+    this.rows.replaceChildren(); this.rowsKey = ''; this.status.textContent = ''; this.status.dataset.error = 'false';
     this.chat.list?.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
   }
   cancel() { clearTimeout(this.timer); this.timer = null; this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; this.reading = this.paused = this.failedRead = null; this.error = ''; this.retryFocus?.(); this.retryFocus = null; }
@@ -197,6 +237,7 @@ export class ChatNavigation {
     this.status.textContent = this.error || (idle ? '输入文字查找本会话的用户与助手消息' : this.paused ? '读取已暂停，返回后继续' : this.loading ? '正在读取本会话…' : !this.hasPage ? '' :
       [`本段 ${items.length} 条${questions ? '提问' : '匹配消息'}`, before ? '更早还有结果或未读取内容' : '已到会话开头', after ? '后面还有内容' : '已到当前末尾', this.skipped ? `略过 ${this.skipped} 条超大记录` : ''].filter(Boolean).join(' · '));
     this.status.title = this.status.textContent;
+    this.status.dataset.error = String(!!this.error);
     const failed = this.failedRead;
     this.retry.hidden = !failed;
     if (failed) failed.button ||= h('button.btn.sm', { type: 'button', 'aria-label': '重试读取会话导航', onclick: () => this.retryRead(failed) }, '重试');

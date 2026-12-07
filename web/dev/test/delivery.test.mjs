@@ -456,3 +456,255 @@ test('BUG-5: non-image composer drop and screenshotToAgent survive concurrent se
   assert.equal(uploadedShots.length, 1, 'screenshot uploads cleanly');
   assert.equal(uploadedShots[0].gen, 4, 'captures latest generation right before uploadImages');
 });
+
+test('delivery-background-send-zombie-refs: background send strips consumed pins once (retry-idempotent) and background stageDropText leaves active draftBox intact', async () => {
+  const deliverySrc = fs.readFileSync(new URL('../../js/delivery.js', import.meta.url), 'utf8');
+  const draftSlice = deliverySrc.slice(
+    deliverySrc.indexOf('let draftBox ='),
+    deliverySrc.indexOf("window.addEventListener('pagehide'"),
+  ).replace(/^export /gm, '');
+  const performStart = deliverySrc.indexOf('  async function perform(a) {');
+  const performSlice = deliverySrc.slice(
+    performStart,
+    deliverySrc.indexOf('\n  // FT59-02:', performStart),
+  );
+  assert.ok(draftSlice.length > 0 && performSlice.length > 0);
+
+  const backing = new Map();
+  const localStore = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+  };
+  let activeHost = 'host-a';
+  const app = { wsId: 'ws-a', terms: new Map() };
+  const hostPanes = new Map([
+    ['host-a:t1', { id: 't1', hostID: 'host-a', ws: 'ws-a', agent: { run: 'run-1' }, info: { cwd: '/repo-a' } }],
+    ['host-b:t1', { id: 't1', hostID: 'host-b', ws: 'ws-b', agent: { run: 'run-1' }, info: { cwd: '/repo-b' } }],
+  ]);
+  const composerMaps = new Map([['host-a', new Map()], ['host-b', new Map()]]);
+  const composers = {
+    get: (id) => composerMaps.get(activeHost)?.get(id),
+    bound: (h) => composerMaps.get(h),
+  };
+  const cutRefCalls = [];
+  let hostARefs = [];
+  let hostBRefs = [{ label: 'B.js', title: '', text: 'host-b secret ref' }];
+  const pinnedCodeContexts = (id) => (activeHost === 'host-a' ? hostARefs : hostBRefs);
+  const markCalls = [];
+  const ctx = vm.createContext({
+    window: { addEventListener() {} },
+    localStore,
+    M: { draftKey, loadDrafts, setDraft, isDeliveryUnknown: () => false, UNKNOWN_DELIVERY_MESSAGE: '未知', nativeLabel: () => '', laterText: () => '' },
+    app,
+    composers,
+    activeHostID: () => activeHost,
+    hostIdentity: () => activeHost,
+    paneOf: (id, h = activeHost) => hostPanes.get(`${h}:${id}`) || null,
+    pinnedCodeContexts: (id) => { cutRefCalls.push({ host: activeHost, id }); return pinnedCodeContexts(id); },
+    codeContextLabel: (pin) => pin.label || 'ref',
+    markDraft: (id) => markCalls.push({ host: activeHost, id }),
+    bus: { emit() {} },
+    JSON, Map, Array, Math, String, Number, Set, Error,
+  });
+  vm.runInContext(
+    draftSlice + '\nglobalThis.api = { draftsNow, saveDraft, settleOwnedDraft, stageDropText, dropConsumedRefs, getDraftBox: () => draftBox };',
+    ctx,
+  );
+
+  const keyA = draftKey('host-a');
+  const keyB = draftKey('host-b');
+  const ownerA = { terminal: 't1', hostID: 'host-a', run: 'run-1', ws: 'ws-a', key: keyA };
+
+  // Seed active host-b draftBox so we can prove host-a background operations never clobber it.
+  activeHost = 'host-b';
+  app.wsId = 'ws-b';
+  const boxB = ctx.api.draftsNow(keyB);
+  setDraft(boxB.map, localStore, keyB, 'run-1', { text: 'host-b live draft', caret: 5, refs: hostBRefs, ws: 'ws-b' });
+
+  // 1. Background workspace/host send strips consumed pin and deletes empty draft (zero zombie refs).
+  setDraft(loadDrafts(localStore, keyA), localStore, keyA, 'run-1', {
+    text: 'sent text',
+    caret: 9,
+    refs: [{ label: 'a.js', title: '', text: 'code A' }],
+    ws: 'ws-a',
+  });
+  ctx.api.settleOwnedDraft(ownerA, 'sent text', false, [{ text: 'code A' }]);
+  assert.equal(loadDrafts(localStore, keyA).get('run-1'), undefined, 'empty draft deleted after stripping consumed ref');
+
+  // 2. Background send when user typed new text keeps new text WITHOUT zombie ref.
+  setDraft(loadDrafts(localStore, keyA), localStore, keyA, 'run-1', {
+    text: 'new follow-up text',
+    caret: 18,
+    refs: [{ label: 'a.js', title: '', text: 'code A' }],
+    ws: 'ws-a',
+  });
+  ctx.api.settleOwnedDraft(ownerA, 'sent text', false, [{ text: 'code A' }]);
+  const keptText = loadDrafts(localStore, keyA).get('run-1');
+  assert.equal(keptText?.text, 'new follow-up text');
+  assert.deepEqual([...(keptText?.refs || [])], [], 'consumed ref stripped while keeping newer text');
+
+  // 3. Background send preserves newly added pins (including duplicate-text multiset subtraction).
+  setDraft(loadDrafts(localStore, keyA), localStore, keyA, 'run-1', {
+    text: 'draft with pins',
+    caret: 15,
+    refs: [
+      { label: 'a1.js', title: '', text: 'code A' },
+      { label: 'a2.js', title: '', text: 'code A' },
+      { label: 'b.js', title: '', text: 'code B' },
+    ],
+    ws: 'ws-a',
+  });
+  ctx.api.settleOwnedDraft(ownerA, 'sent text', false, [{ text: 'code A' }]);
+  const keptPins = loadDrafts(localStore, keyA).get('run-1');
+  assert.deepEqual(Array.from(keptPins?.refs || [], (r) => r.label), ['a2.js', 'b.js'], 'removes exactly one matching saved ref per consumed pin');
+
+  // 4. Retry idempotence in perform(a): a.pinsSettled ensures retrying partial multi-send never strips a newly added identical pin.
+  let deliverMode = 'partial';
+  const ta = { value: '', selectionStart: 0, selectionEnd: 0, setSelectionRange() {} };
+  const perfCtx = vm.createContext({
+    showLast() {},
+    writesPaused: () => false,
+    currentSendOwner: () => true,
+    app,
+    id: 't1', hostID: 'host-a', run: 'run-1', ws: 'ws-a',
+    paneOf: (id, h = activeHost) => hostPanes.get(`${h}:${id}`) || null,
+    deliverEach: async (done, targets, fn) => {
+      const res = [];
+      for (const t of targets) {
+        if (done.has(t.key)) { res.push({ ...t, r: done.get(t.key) }); continue; }
+        const r = await fn(t);
+        if (r.ok) done.set(t.key, r);
+        res.push({ ...t, r });
+      }
+      return res;
+    },
+    deliver: async (req) => {
+      if (req.run === 'run-1') return { ok: true, delivered: true, run: 'run-1' };
+      return deliverMode === 'partial' ? { ok: false, notSent: true, error: 'busy' } : { ok: true, delivered: true, run: 'run-2' };
+    },
+    LINK_WAIT_MS: 0,
+    finishCodeContext() {},
+    finishPins() {},
+    addons: [],
+    settleOwnedDraft: ctx.api.settleOwnedDraft,
+    draftOwner: ownerA,
+    ta, drops: [], hideList() {}, hideRich() {},
+    saveImages() {}, imagesOf: () => [],
+    sendSummary: () => ({ kind: 'delivered', state: 'ok' }),
+    agentName: (x) => x,
+    M: { isDeliveryUnknown: () => false, UNKNOWN_DELIVERY_MESSAGE: '未知', nativeLabel: () => '', laterText: () => '' },
+    errorLine: (e) => e.message,
+  });
+  const perform = vm.runInContext(performSlice + '\nperform;', perfCtx);
+  setDraft(loadDrafts(localStore, keyA), localStore, keyA, 'run-1', {
+    text: 'multi msg', caret: 9, refs: [{ label: 'a.js', title: '', text: 'dup pin' }], ws: 'ws-a',
+  });
+  const attempt = {
+    id: 'att-retry', at: 1, draft: 'multi msg', textFor: () => 'multi msg', submit: true, when: 'auto',
+    notBefore: null, readonly: false, prepared: null, pins: [{ text: 'dup pin' }], images: [],
+    targets: [{ key: 'run-1', terminal: 't1', run: 'run-1' }, { key: 'run-2', run: 'run-2' }],
+    done: new Map(),
+  };
+  await perform(attempt);
+  assert.equal(attempt.pinsSettled, true);
+  assert.equal(loadDrafts(localStore, keyA).get('run-1'), undefined);
+  // User adds a NEW pin with identical text before retrying target 2 while still on host-b!
+  setDraft(loadDrafts(localStore, keyA), localStore, keyA, 'run-1', {
+    text: 'later draft', caret: 11, refs: [{ label: 'new.js', title: '', text: 'dup pin' }], ws: 'ws-a',
+  });
+  deliverMode = 'all';
+  await perform(attempt);
+  assert.deepEqual(Array.from(loadDrafts(localStore, keyA).get('run-1')?.refs || [], (r) => r.label), ['new.js'], 'retry does not strip newly added pin');
+
+  // 5. Background-host stageDropText does NOT clobber active host-b draftBox and does NOT read host-b cutReferences.
+  const hostACompTa = { value: 'hello', selectionStart: 5, selectionEnd: 5, setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; } };
+  let cancelCalls = 0;
+  composerMaps.get('host-a').set('t1', {
+    run: 'run-1', ws: 'ws-a', draftOwner: ownerA, ta: hostACompTa,
+    insertText(ins) { hostACompTa.value += ' ' + ins; hostACompTa.selectionStart = hostACompTa.selectionEnd = hostACompTa.value.length; },
+    keepDraft: { cancel() { cancelCalls++; } },
+  });
+  setDraft(loadDrafts(localStore, keyA), localStore, keyA, 'run-1', {
+    text: 'hello', caret: 5, refs: [{ label: 'kept-a.js', title: '', text: 'host-a ref' }], ws: 'ws-a',
+  });
+  cutRefCalls.length = 0;
+  markCalls.length = 0;
+  ctx.api.stageDropText(ownerA, '@/tmp/file.txt');
+  assert.equal(ctx.api.getDraftBox(), boxB, 'background stageDropText never replaces focused host draftBox');
+  assert.equal(boxB.map.get('run-1')?.text, 'host-b live draft');
+  assert.equal(cutRefCalls.length, 0, 'background stageDropText never reads focused host cutReferences');
+  assert.equal(markCalls.length, 0);
+  assert.equal(cancelCalls, 1, 'stageDropText cancels debounced keepDraft after insertText');
+  const savedA = loadDrafts(localStore, keyA).get('run-1');
+  assert.equal(savedA?.text, 'hello @/tmp/file.txt');
+  assert.deepEqual(JSON.parse(JSON.stringify(savedA?.refs || [])), [{ label: 'kept-a.js', title: '', text: 'host-a ref' }]);
+});
+
+test('composer-min-height-poisoning: delivery composer measures minHeight from empty clientHeight so wrapped single-line drafts shrink on backspace', () => {
+  const deliverySrc = fs.readFileSync(new URL('../../js/delivery.js', import.meta.url), 'utf8');
+  const growSlice = deliverySrc.slice(
+    deliverySrc.indexOf('  let lastHeight = 0, minHeight = 0'),
+    deliverySrc.indexOf('  function showSize('),
+  );
+  assert.ok(growSlice.length > 0);
+
+  let heightVal = '';
+  let clientH = 32;
+  let scrollH = 140;
+  const heightWrites = [];
+  const ta = {
+    value: '',
+    isConnected: true,
+    get clientHeight() { return clientH; },
+    get scrollHeight() { return scrollH; },
+    style: {
+      get height() { return heightVal; },
+      set height(v) {
+        heightVal = v;
+        heightWrites.push(v);
+        if (v === '' || v === 'auto') clientH = 32;
+        else if (v.endsWith('px')) clientH = parseFloat(v);
+      },
+    },
+  };
+  const ctx = vm.createContext({
+    ta,
+    bus: { emit() {} },
+    debounce: (fn) => { const d = (...a) => fn(...a); d.cancel = () => {}; return d; },
+    showSize() {},
+    Number, Math, Set,
+  });
+  const { grow } = vm.runInContext(growSlice + '\n({ grow });', ctx);
+
+  // 1. Restored wrapped single-line draft (scrollHeight=140, newlines=0) must NOT poison minHeight.
+  ta.value = 'w'.repeat(160);
+  grow();
+  assert.equal(ta.style.height, '140px');
+  // Deleting text down to a single line shrinks back to 32px!
+  ta.value = 'short';
+  scrollH = 32;
+  grow({ inputType: 'deleteContentBackward' });
+  assert.equal(ta.style.height, '32px', 'wrapped single-line draft shrinks back to 1-line height');
+
+  // 2. Empty textarea with wrapped placeholder (scrollHeight=84, clientHeight=32) records minHeight=32 (NOT 84).
+  ta.value = '';
+  scrollH = 84;
+  grow();
+  assert.equal(ta.style.height, '');
+
+  // 3. Wrapped single-line text still shrinks after empty measurement, while 1-line text uses fast path.
+  ta.value = 'w'.repeat(160);
+  scrollH = 140;
+  grow();
+  assert.equal(ta.style.height, '140px');
+  ta.value = 'ok';
+  scrollH = 32;
+  grow({ inputType: 'deleteContentBackward' });
+  assert.equal(ta.style.height, '32px', 'wrapped placeholder did not poison minHeight');
+
+  heightWrites.length = 0;
+  ta.value = 'o';
+  scrollH = 32;
+  grow({ inputType: 'deleteContentBackward' });
+  assert.equal(heightWrites.includes('auto'), false, '1-line fast path skips height=auto reflow once minHeight is measured');
+});
