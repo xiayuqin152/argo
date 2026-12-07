@@ -42,6 +42,37 @@ public enum BrowserDialogAnswer: Equatable, Sendable {
     case dismiss
 }
 
+/// Formats the security-origin title shown on native JS alert/confirm/prompt sheets.
+/// Uses the initiating frame's security origin (never Argo's shell WebView URL),
+/// appending non-default ports and falling back to `pageURL` only for the main frame.
+public enum BrowserDialogOrigin {
+    public static let fallbackTitle = "网页"
+
+    public static func title(host: String, port: Int, scheme: String,
+                             isMainFrame: Bool, pageURL: URL?) -> String {
+        if let formatted = format(host: host, port: port, scheme: scheme) {
+            return formatted
+        }
+        if isMainFrame, let pageHost = pageURL?.host,
+           let formatted = format(host: pageHost, port: pageURL?.port ?? 0, scheme: pageURL?.scheme ?? "") {
+            return formatted
+        }
+        return fallbackTitle
+    }
+
+    private static func format(host: String, port: Int, scheme: String) -> String? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let proto = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isDefaultPort = port <= 0 || (proto == "http" && port == 80) || (proto == "https" && port == 443)
+        if isDefaultPort { return trimmed }
+        if trimmed.contains(":"), !(trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
+            return "[\(trimmed)]:\(port)"
+        }
+        return "\(trimmed):\(port)"
+    }
+}
+
 /// Who started a tab's dialog, file chooser or download (BG5-01). The Agent
 /// gets one only when it caused it: an Agent command is running on the tab
 /// or ended a moment ago, and the user has not used the tab since that

@@ -153,4 +153,34 @@ final class ArgoLocalPortsTests: XCTestCase {
         let close = try LoomSource.slice(channels, from: "func close(_ name: String)", to: "func closeAll()")
         XCTAssertTrue(close.contains("entry.claimed"), "only a port this entry claimed is released")
     }
+
+    func testReservedPortsAndTunnelForwardClaimRollbackWiring() throws {
+        let ports = ArgoLocalPorts()
+        let a = UUID(), b = UUID()
+        XCTAssertEqual(ports.reservedPorts(), [])
+        XCTAssertTrue(ports.claim(34350, .init(host: a, hostName: "host-a", service: "端口转发")))
+        var offline = LoomHost(name: "host-b", address: "192.0.2.9", gatewayPort: 6779, fingerprint: "", deviceID: "")
+        offline.id = b
+        offline.localPort = 34351
+        offline.socksPort = 34352
+        ports.setSavedHosts([offline])
+        XCTAssertEqual(ports.reservedPorts(), [34350, 34351, 34352])
+        ports.release(34350, host: a)
+        XCTAssertEqual(ports.reservedPorts(), [34351, 34352])
+        ports.setSavedHosts([])
+        XCTAssertEqual(ports.reservedPorts(), [])
+
+        let tunnel = try LoomSource.read("../LoomKit/Tunnel.swift")
+        let table = try LoomSource.slice(tunnel, from: "private lazy var forwardTable =", to: "private let splices =")
+        XCTAssertTrue(table.contains("ArgoLocalPorts.shared.reservedPorts()"),
+                      "forwardTable must exclude all saved and claimed ArgoLocalPorts")
+
+        let forward = try LoomSource.slice(tunnel, from: "private func forwardLocked(", to: "private func listenForward(")
+        let claimIdx = try XCTUnwrap(forward.range(of: "guard ArgoLocalPorts.shared.claim(local")).lowerBound
+        let listenIdx = try XCTUnwrap(forward.range(of: "try listenForward(local")).lowerBound
+        XCTAssertLessThan(claimIdx, listenIdx, "forwardLocked must check claim(local) before binding listenForward")
+        let catchSlice = try LoomSource.slice(forward, from: "} catch {", to: "return nil")
+        XCTAssertTrue(catchSlice.contains("ArgoLocalPorts.shared.release(local, host: host.id)"))
+        XCTAssertTrue(catchSlice.contains("forwardTable.remove(remotePort)"))
+    }
 }

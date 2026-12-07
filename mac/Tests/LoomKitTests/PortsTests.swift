@@ -38,6 +38,17 @@ final class PortsTests: XCTestCase {
         XCTAssertNotEqual(Ports.pick(excluding: [first]), first)
     }
 
+    func testPickFallbackSkipsExcludedPortsOutsideRange() {
+        let allRange = Array(Ports.range)
+        let ephemeral = Ports.pick(excluding: allRange)
+        XCTAssertGreaterThan(ephemeral, 0)
+        XCTAssertFalse(Ports.range.contains(ephemeral))
+        let second = Ports.pick(excluding: allRange + [ephemeral])
+        XCTAssertGreaterThan(second, 0)
+        XCTAssertFalse(Ports.range.contains(second))
+        XCTAssertNotEqual(second, ephemeral)
+    }
+
     private func listen() throws -> (Int32, Int) {
         #if canImport(Darwin)
         let fd = socket(AF_INET, SOCK_STREAM, 0)

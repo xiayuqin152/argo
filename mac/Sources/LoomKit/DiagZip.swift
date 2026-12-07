@@ -6,9 +6,14 @@ import Foundation
 /// extracted to disk and no process is started (the shell's process allowlist
 /// stays as it is). ZIP64 is refused: loomd's parts are far below 4 GiB.
 public struct DiagZip {
+    public static let regularFileExternal: UInt32 = 0o100600 << 16
+    public static let maxMergedUncompressedBytes: Int64 = 256 << 20
+    public static let maxMergedEntries = 10_000
+
     public private(set) var data = Data()
     private var central = Data()
     private var count = 0
+    private var mergedUncompressedBytes: Int64 = 0
     private let time: UInt16
     private let date: UInt16
 
@@ -23,7 +28,7 @@ public struct DiagZip {
     /// Adds one stored entry.
     public mutating func add(_ name: String, _ body: Data) {
         entry(name: name, flags: 0x0800, method: 0, time: time, date: date, crc: Self.crc32(body),
-              compressed: body, size: UInt32(body.count), external: 0o100600 << 16)
+              compressed: body, size: UInt32(body.count), external: Self.regularFileExternal)
     }
 
     /// Copies every entry of `zip` under `prefix` (which ends in "/"). An
@@ -45,8 +50,13 @@ public struct DiagZip {
         let total = try u16(eocd + 10)
         var at = try u32(eocd + 16)
         guard total != 0xffff, at != 0xffff_ffff else { throw LoomError.message("诊断包用了不支持的 ZIP64") }
-        var pending: [(name: String, flags: Int, method: Int, time: Int, date: Int, crc: Int, body: Data, size: Int, external: Int)] = []
+        guard total <= Self.maxMergedEntries, count + total <= 0xfffe else {
+            throw LoomError.message("诊断包条目数过多")
+        }
+        var pending: [(name: String, flags: Int, method: Int, time: Int, date: Int, crc: Int, body: Data, size: Int)] = []
         var names = Set<String>()
+        var totalUncompressed = mergedUncompressedBytes
+        var totalCompressed: Int64 = 0
         for _ in 0..<total {
             guard try u32(at) == 0x0201_4b50 else { throw LoomError.message("诊断包目录损坏") }
             let flags = try u16(at + 8), method = try u16(at + 10), time = try u16(at + 12), date = try u16(at + 14)
@@ -56,22 +66,39 @@ public struct DiagZip {
             guard at + 46 + nameLength <= bytes.count, let name = String(bytes: bytes[(at + 46)..<(at + 46 + nameLength)], encoding: .utf8) else {
                 throw LoomError.message("诊断包目录损坏")
             }
-            guard !AppUpdateZipInspector.isUnsafeName(name), !name.hasSuffix("/"), names.insert(name).inserted,
-                  method == 0 || method == 8, flags & 0x1 == 0, compressedSize != 0xffff_ffff, size != 0xffff_ffff else {
+            let fileType = (external >> 16) & 0xF000
+            guard !name.isEmpty,
+                  prefix.utf8.count + name.utf8.count <= Int(UInt16.max),
+                  !AppUpdateZipInspector.isUnsafeName(name), !name.hasSuffix("/"), names.insert(name).inserted,
+                  method == 0 || method == 8, flags & 0x1 == 0,
+                  compressedSize != 0xffff_ffff, size != 0xffff_ffff,
+                  method != 0 || size == compressedSize,
+                  fileType == 0 || fileType == 0x8000 else {
                 throw LoomError.message("诊断包里有不安全或不支持的条目：\(name)")
             }
+            let (nextUncompressed, uOverflow) = totalUncompressed.addingReportingOverflow(Int64(size))
+            guard !uOverflow, nextUncompressed <= Self.maxMergedUncompressedBytes else {
+                throw LoomError.message("诊断包解压体积超过限制")
+            }
+            totalUncompressed = nextUncompressed
+            let (nextCompressed, cOverflow) = totalCompressed.addingReportingOverflow(Int64(compressedSize))
+            guard !cOverflow, nextCompressed <= Int64(bytes.count) else {
+                throw LoomError.message("诊断包压缩数据异常")
+            }
+            totalCompressed = nextCompressed
             guard try u32(local) == 0x0403_4b50 else { throw LoomError.message("诊断包条目损坏：\(name)") }
             let start = local + 30 + (try u16(local + 26)) + (try u16(local + 28))
-            guard start + compressedSize <= eocd else { throw LoomError.message("诊断包条目被截断：\(name)") }
+            guard start >= 0, start + compressedSize <= eocd else { throw LoomError.message("诊断包条目被截断：\(name)") }
             let body = Data(bytes[start..<(start + compressedSize)])
-            pending.append((prefix + name, flags, method, time, date, crc, body, size, external))
+            pending.append((prefix + name, flags, method, time, date, crc, body, size))
             at += 46 + nameLength + extraLength + commentLength
         }
         // The sizes and CRC come from the directory, so a data descriptor
         // (flag bit 3, Go's archive/zip) is not carried over.
+        mergedUncompressedBytes = totalUncompressed
         for e in pending {
             entry(name: e.name, flags: UInt16(e.flags & ~0x8 | 0x0800), method: UInt16(e.method), time: UInt16(e.time),
-                  date: UInt16(e.date), crc: UInt32(e.crc), compressed: e.body, size: UInt32(e.size), external: UInt32(e.external))
+                  date: UInt16(e.date), crc: UInt32(e.crc), compressed: e.body, size: UInt32(e.size), external: Self.regularFileExternal)
         }
     }
 

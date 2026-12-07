@@ -1093,6 +1093,210 @@ final class LocalRuntimeStarterTests: XCTestCase {
         XCTAssertEqual(runner.snapshot.count, 4, "health failure must fall back to full status verification")
     }
 
+    func testInstallLinkRetriesPtydMismatchConfirmAndThrowsWhenExhausted() async throws {
+        func mismatchJSON(confirm: String, error: String? = "terminals running") -> String {
+            if let error {
+                return #"{"code":"ptyd_mismatch","confirm":"\#(confirm)","error":"\#(error)","terminals":[{"id":"t1","title":"term-1"}]}"#
+            }
+            return #"{"code":"ptyd_mismatch","confirm":"\#(confirm)","terminals":[{"id":"t1","title":"term-1"}]}"#
+        }
+
+        // Helper to drive `installLink` via `starter.start(...)` with missing link.
+        func runScenario(
+            installResponses: [LocalRuntimeCommandResult],
+            createLinkOnAttempt: Int? = nil,
+            confirmUpgrade: (@Sendable (String) async -> Bool)?
+        ) async throws -> (calls: [[String]], result: Result<LocalRuntimeEndpoint, Error>) {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            let bundle = try await fixture.bundle()
+            let installCalls = IntCounter()
+            let started = RuntimeTransition()
+            let runner = RecordingRunner { call in
+                if call.arguments.starts(with: ["install", "--link"]) {
+                    let idx = await installCalls.count
+                    await installCalls.increment()
+                    if createLinkOnAttempt == idx {
+                        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                                withIntermediateDirectories: true)
+                        try Data().write(to: paths.link)
+                    }
+                    return installResponses[min(idx, installResponses.count - 1)]
+                }
+                if call.arguments == ["status", "--json"] {
+                    let st = await started.snapshot
+                    return LocalRuntimeCommandResult(
+                        exitCode: 0,
+                        stdout: statusJSON(running: st.started, verified: st.started, port: st.started ? 34567 : nil,
+                                           reason: st.started ? nil : "process_gone"),
+                        stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon"]) {
+                    await started.didStart()
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+            }
+            let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                              healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                              portChooser: { _ in 34567 })
+            let outcome: Result<LocalRuntimeEndpoint, Error>
+            do {
+                let ep = try await starter.start(preferredPort: 34567, baseEnvironment: [:],
+                                                 confirmUpgrade: confirmUpgrade)
+                outcome = .success(ep)
+            } catch {
+                outcome = .failure(error)
+            }
+            let installs = runner.snapshot.filter { $0.arguments.starts(with: ["install", "--link"]) }.map(\.arguments)
+            return (installs, outcome)
+        }
+
+        // 1) 1-step confirm retry succeeds on attempt 1; attempt 0 omits --confirm-terminals.
+        do {
+            let prompts = IntCounter()
+            let (calls, outcome) = try await runScenario(
+                installResponses: [
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C1"), stderr: ""),
+                    LocalRuntimeCommandResult(exitCode: 0, stdout: "ok", stderr: ""),
+                ],
+                createLinkOnAttempt: 1,
+                confirmUpgrade: { _ in await prompts.increment(); return true }
+            )
+            _ = try outcome.get()
+            let promptCount = await prompts.count
+            XCTAssertEqual(promptCount, 1)
+            XCTAssertEqual(calls.count, 2)
+            XCTAssertFalse(calls[0].contains("--confirm-terminals"))
+            XCTAssertEqual(Array(calls[1].suffix(2)), ["--confirm-terminals", "C1"])
+        }
+
+        // 2) 2-step changing confirm code (C1 -> C2) retries twice and succeeds on attempt 2.
+        do {
+            let prompts = IntCounter()
+            let (calls, outcome) = try await runScenario(
+                installResponses: [
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C1"), stderr: ""),
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C2"), stderr: ""),
+                    LocalRuntimeCommandResult(exitCode: 0, stdout: "ok", stderr: ""),
+                ],
+                createLinkOnAttempt: 2,
+                confirmUpgrade: { _ in await prompts.increment(); return true }
+            )
+            _ = try outcome.get()
+            let promptCount = await prompts.count
+            XCTAssertEqual(promptCount, 2)
+            XCTAssertEqual(calls.count, 3)
+            XCTAssertEqual(Array(calls[1].suffix(2)), ["--confirm-terminals", "C1"])
+            XCTAssertEqual(Array(calls[2].suffix(2)), ["--confirm-terminals", "C2"])
+        }
+
+        // 3) Exhausted 3 attempts throws commandFailed (preferring reply.error) WITHOUT a dead 3rd prompt.
+        do {
+            let prompts = IntCounter()
+            let (calls, outcome) = try await runScenario(
+                installResponses: [
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C1", error: "err1"), stderr: "raw1"),
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C2", error: "err2"), stderr: "raw2"),
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C3", error: "final mismatch"), stderr: "raw3"),
+                ],
+                createLinkOnAttempt: nil,
+                confirmUpgrade: { _ in await prompts.increment(); return true }
+            )
+            let promptCount = await prompts.count
+            XCTAssertEqual(promptCount, 2, "must not prompt on final attempt when no retry will run")
+            XCTAssertEqual(calls.count, 3)
+            switch outcome {
+            case .success:
+                XCTFail("exhausted installLink retries must throw instead of silently succeeding")
+            case .failure(let error):
+                guard case LocalRuntimeError.commandFailed(_, _, let detail) = error else {
+                    return XCTFail("expected commandFailed, got \(error)")
+                }
+                XCTAssertEqual(detail, "final mismatch")
+            }
+        }
+
+        // 4) Repeated identical confirm code does not re-prompt and throws commandFailed.
+        do {
+            let prompts = IntCounter()
+            let (calls, outcome) = try await runScenario(
+                installResponses: [
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C1", error: "first"), stderr: ""),
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C1", error: "still C1"), stderr: "fallback"),
+                ],
+                createLinkOnAttempt: nil,
+                confirmUpgrade: { _ in await prompts.increment(); return true }
+            )
+            let promptCount = await prompts.count
+            XCTAssertEqual(promptCount, 1)
+            XCTAssertEqual(calls.count, 2)
+            switch outcome {
+            case .success:
+                XCTFail("repeated identical confirm code must fail")
+            case .failure(let error):
+                guard case LocalRuntimeError.commandFailed(_, _, let detail) = error else {
+                    return XCTFail("expected commandFailed, got \(error)")
+                }
+                XCTAssertEqual(detail, "still C1")
+            }
+        }
+
+        // 5) User cancels confirmUpgrade -> throws LocalRuntimeError.cancelled.
+        do {
+            let (calls, outcome) = try await runScenario(
+                installResponses: [
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C1"), stderr: ""),
+                ],
+                createLinkOnAttempt: nil,
+                confirmUpgrade: { _ in false }
+            )
+            XCTAssertEqual(calls.count, 1)
+            switch outcome {
+            case .success:
+                XCTFail("cancelled upgrade must throw")
+            case .failure(let error):
+                if case LocalRuntimeError.cancelled = error {} else { XCTFail("expected cancelled, got \(error)") }
+            }
+        }
+
+        // 6) nil confirmUpgrade throws commandFailed preferring reply.error over stderr.
+        do {
+            let (calls, outcome) = try await runScenario(
+                installResponses: [
+                    LocalRuntimeCommandResult(exitCode: 1, stdout: mismatchJSON(confirm: "C1", error: "needs confirmation"), stderr: "raw stderr"),
+                ],
+                createLinkOnAttempt: nil,
+                confirmUpgrade: nil
+            )
+            XCTAssertEqual(calls.count, 1)
+            switch outcome {
+            case .success:
+                XCTFail("nil confirmUpgrade must throw")
+            case .failure(let error):
+                guard case LocalRuntimeError.commandFailed(_, _, let detail) = error else {
+                    return XCTFail("expected commandFailed, got \(error)")
+                }
+                XCTAssertEqual(detail, "needs confirmation")
+            }
+        }
+    }
+
+    func testCommandRunStateClosesHandlesOnlyInCancelHandlerWiring() throws {
+        let src = try LoomSource.read("LocalRuntime.swift", target: "LoomKit")
+        let state = try LoomSource.slice(src, from: "private final class CommandRunState:", to: "public struct DarwinLocalFileHasher:")
+        XCTAssertTrue(state.contains("outSource.setCancelHandler { try? outHandle.close() }"))
+        XCTAssertTrue(state.contains("errSource.setCancelHandler { try? errHandle.close() }"))
+        let finish = try LoomSource.slice(state, from: "func finish(", to: "private func resume(")
+        XCTAssertFalse(finish.contains(".close()"), "finish() must not close FileHandles directly outside setCancelHandler")
+        XCTAssertTrue(finish.contains("cancelAllStreams()"))
+        let exited = try LoomSource.slice(state, from: "private func processExited(", to: "private func appendOut(")
+        let drainIdx = try XCTUnwrap(exited.range(of: "readAvailable(isOut: true)")).lowerBound
+        let cancelIdx = try XCTUnwrap(exited.range(of: "cancelAllStreams()")).lowerBound
+        XCTAssertLessThan(drainIdx, cancelIdx, "processExited must drain active streams before cancelling sources")
+    }
+
 }
 
 final class LocalShellPathHydratorTests: XCTestCase {

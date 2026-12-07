@@ -452,10 +452,14 @@ public struct AgentNotifier: Sendable {
             // stable across reloads and reconnects. A visible run shows the
             // pane chip instead; leaving while it still works delivers the
             // notice then (like an error seen while watching).
-            if let at = agent.budgetAt, !at.isEmpty, budgetPosted[run] != at,
+            let budgetAt = agent.state == "working" ? (agent.budgetAt ?? "") : ""
+            if budgetAt.isEmpty || budgetPosted[run] != budgetAt {
+                effects += withdraw(kind: .budget, run: run)
+            }
+            if !budgetAt.isEmpty, budgetPosted[run] != budgetAt,
                settings.needsYou, !watching, fresh {
-                budgetPosted[run] = at
-                effects.append(.post(budgetNotice(agent, identity: at)))
+                budgetPosted[run] = budgetAt
+                effects.append(post(budgetNotice(agent, identity: budgetAt), run: run))
             }
             if end != endBefore {
                 effects += withdrawExit(run)
@@ -982,7 +986,7 @@ public struct AgentNotifier: Sendable {
         }
         let noticePrefix = "loom.notice.\(host.uuidString).\(run)."
         let gone = ids.filter {
-            if kind == .waiting { return $0.hasPrefix(prefix) }
+            if kind == .waiting || kind == .budget { return $0.hasPrefix(prefix) }
             if kind == .error { return $0 == prefix || $0.hasPrefix(noticePrefix) }
             return $0 == prefix
         }

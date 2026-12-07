@@ -12,6 +12,11 @@ final class HostActions {
     static let shared = HostActions()
 
     private var sheet: NSWindow?
+    private weak var sheetParent: NSWindow?
+    private var sheetID: UInt64 = 0
+    private var sheetClosing = false
+    private var sheetCloseObserver: NSObjectProtocol?
+    private var afterDismiss: (() -> Void)?
 
     private init() {}
 
@@ -79,8 +84,11 @@ final class HostActions {
             HostEditor(host: host) { _ in
                 close()
             } repair: { [weak self, weak window] in
-                close()
-                self?.pair(existing: host, window: window)
+                self?.dismissSheet { [weak self, weak window] in
+                    guard let self, let window else { return }
+                    let current = HostStore.shared.host(host.id) ?? host
+                    self.pair(existing: current, window: window)
+                }
             } cancel: {
                 close()
             }
@@ -130,21 +138,74 @@ final class HostActions {
 
     /// One sheet at a time; `close` ends it. `close` reads the sheet from here
     /// instead of capturing the window: capturing it would make a cycle through
-    /// the hosting view. It also clears the slot when the window is already
-    /// gone, so a later sheet is not refused forever.
+    /// the hosting view. Closing the parent window or finishing `beginSheet`
+    /// always clears the slot so a later sheet is never locked out.
     private func present<Content: View>(on window: NSWindow?, _ content: (@escaping () -> Void) -> Content) {
         guard let window, sheet == nil else { return }
-        let close: () -> Void = { [weak self, weak window] in
-            guard let self else { return }
-            let panel = self.sheet
-            self.sheet = nil
-            if let panel, let window { window.endSheet(panel) }
+        sheetID &+= 1
+        let id = sheetID
+        sheetClosing = false
+        afterDismiss = nil
+        let close: () -> Void = { [weak self] in
+            self?.dismissSheet(id: id)
         }
         let hosting = NSHostingController(rootView: content(close))
         let created = NSWindow(contentViewController: hosting)
         created.styleMask = [.titled]
+        created.isReleasedWhenClosed = false
         sheet = created
-        window.beginSheet(created)
+        sheetParent = window
+        sheetCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleParentWindowClose(id: id)
+            }
+        }
+        window.beginSheet(created) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.finishSheet(id: id, runAfterDismiss: true)
+            }
+        }
+    }
+
+    private func dismissSheet(id: UInt64? = nil, then: (() -> Void)? = nil) {
+        if let id, id != sheetID { return }
+        guard let panel = sheet, !sheetClosing else { return }
+        sheetClosing = true
+        if let then { afterDismiss = then }
+        if let parent = panel.sheetParent ?? sheetParent {
+            parent.endSheet(panel)
+        } else {
+            finishSheet(id: sheetID, runAfterDismiss: true)
+        }
+    }
+
+    private func handleParentWindowClose(id: UInt64) {
+        guard sheetID == id, let panel = sheet else { return }
+        let parent = panel.sheetParent ?? sheetParent
+        finishSheet(id: id, runAfterDismiss: false)
+        if let parent {
+            parent.endSheet(panel, returnCode: .abort)
+        } else {
+            panel.orderOut(nil)
+        }
+    }
+
+    private func finishSheet(id: UInt64, runAfterDismiss: Bool) {
+        guard sheetID == id, sheet != nil else { return }
+        if let observer = sheetCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            sheetCloseObserver = nil
+        }
+        let next = runAfterDismiss ? afterDismiss : nil
+        afterDismiss = nil
+        sheet = nil
+        sheetParent = nil
+        sheetClosing = false
+        next?()
     }
 }
 

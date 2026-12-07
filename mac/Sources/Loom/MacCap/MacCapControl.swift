@@ -25,15 +25,19 @@ struct MacCapControl {
                 do { pids = [try MacCapWindows.resolveApp(query).processIdentifier] }
                 catch let error as MacCapError where error.code == .notFound { pids = [] }
             }
-            let list = MacCapWindows.list(all: r.bool("all"), pids: pids).map(\.json)
-            var result: [String: Any] = ["windows": list]
+            let all = r.bool("all")
+            let capturedPids = pids
+            let windows = await Task.detached(priority: .userInitiated) {
+                MacCapWindows.list(all: all, pids: capturedPids)
+            }.value
+            var result: [String: Any] = ["windows": windows.map(\.json)]
             if !MacCapPermissions.screenRecording { result["note"] = "没有「屏幕录制」权限时窗口标题为空" }
             return Outcome(result: result, effect: MacCapEffect(.l0, "window_list"))
         case "tree": return try await tree(r)
         case "screenshot": return try await screenshot(r)
         case "click": return try await click(r)
-        case "press": return try press(r)
-        case "setvalue": return try setValue(r)
+        case "press": return try await press(r)
+        case "setvalue": return try await setValue(r)
         case "type": return try await type(r)
         case "key": return try await key(r)
         default: throw MacCapError.usage("不支持的命令：\(r.op.name)")
@@ -92,11 +96,13 @@ struct MacCapControl {
     }
 
     nonisolated private static func windowOf(_ element: AXUIElement) -> AXUIElement? { AX.element(element, kAXWindowAttribute) }
-    private func windowOf(_ element: AXUIElement) -> AXUIElement? { Self.windowOf(element) }
 
-    private func show(_ element: AXUIElement, point: CGPoint? = nil) {
+    private func show(_ element: AXUIElement, point: CGPoint? = nil) async {
         guard let indicator else { return }
-        let frame = windowOf(element).flatMap(AX.frame) ?? AX.frame(element)
+        let ref = AXRef(element: element)
+        let frame = await Task.detached(priority: .userInitiated) {
+            Self.windowOf(ref.element).flatMap(AX.frame) ?? AX.frame(ref.element)
+        }.value
         if let frame { indicator.highlight(frame: frame, point: point) }
     }
 
@@ -148,7 +154,7 @@ struct MacCapControl {
 
     // MARK: Act
 
-    private static let pressActions = ["AXPress", "AXConfirm", "AXPick"]
+    nonisolated private static let pressActions = ["AXPress", "AXConfirm", "AXPick"]
 
     private func action(_ result: [String: Any], level: MacCapLevel, via: String,
                         verified: Bool = false, note: String = "已投递，App 的实际效果请按需用 tree 或单窗口截图确认；不要自动重试") -> Outcome {
@@ -166,24 +172,40 @@ struct MacCapControl {
         let win = try MacCapWire.win(r)
         if let ref = r.string("ref") {
             let entry = try refs.lookup(ref)
-            _ = try refWindow(entry, win: win)
+            enum RefClickTarget: Sendable {
+                case axAction(String)
+                case windowPoint(MacCapWindows.Info, CGPoint)
+            }
+            let target: RefClickTarget = try await Task.detached(priority: .userInitiated) {
+                _ = try Self.refWindow(entry, win: win)
+                if button == .left, count == 1,
+                   let name = Self.pressActions.first(where: AX.actions(entry.element).contains) {
+                    return .axAction(name)
+                }
+                guard let id = entry.window, let info = MacCapWindows.window(id), info.pid == entry.pid,
+                      let frame = AX.frame(entry.element) else {
+                    throw MacCapError(.unavailable, "这个元素没有可用的后台动作或准确窗口，请你在 Mac 上点击")
+                }
+                let point = CGPoint(x: frame.midX - info.bounds.minX, y: frame.midY - info.bounds.minY)
+                return .windowPoint(info, point)
+            }.value
             try MacCapBackgroundInput.authorize(entry.pid)
-            if button == .left, count == 1,
-               let name = Self.pressActions.first(where: AX.actions(entry.element).contains) {
-                try perform(entry.element, name)
-                show(entry.element)
+            switch target {
+            case .axAction(let name):
+                try await perform(entry.element, name)
+                await show(entry.element)
                 return action(["ref": ref, "action": name], level: .l1, via: "ax_action")
+            case .windowPoint(let info, let point):
+                try await MacCapBackgroundInput.click(info: info, point: point, button: button, count: count)
+                return action(["ref": ref, "window": Int(info.id)], level: .l2, via: "skylight_pid_window")
             }
-            guard let id = entry.window, let info = MacCapWindows.window(id), info.pid == entry.pid,
-                  let frame = AX.frame(entry.element) else {
-                throw MacCapError(.unavailable, "这个元素没有可用的后台动作或准确窗口，请你在 Mac 上点击")
-            }
-            let point = CGPoint(x: frame.midX - info.bounds.minX, y: frame.midY - info.bounds.minY)
-            try await MacCapBackgroundInput.click(info: info, point: point, button: button, count: count)
-            return action(["ref": ref, "window": Int(info.id)], level: .l2, via: "skylight_pid_window")
         }
-        guard let (x, y) = try MacCapWire.coordinate(r), let win,
-              let info = MacCapWindows.window(CGWindowID(win)) else {
+        guard let (x, y) = try MacCapWire.coordinate(r), let win else {
+            throw MacCapError.usage("后台坐标点击需要 x、y 和 --win 窗口 id（可用 windows 查看）")
+        }
+        guard let info = await Task.detached(priority: .userInitiated, operation: {
+            MacCapWindows.window(CGWindowID(win))
+        }).value else {
             throw MacCapError.usage("后台坐标点击需要 x、y 和 --win 窗口 id（可用 windows 查看）")
         }
         guard x >= 0, y >= 0, x < info.bounds.width, y < info.bounds.height else {
@@ -192,14 +214,19 @@ struct MacCapControl {
         try MacCapBackgroundInput.authorize(info.pid)
         let point = CGPoint(x: info.bounds.minX + x, y: info.bounds.minY + y)
         // 只有最上层命中的准确窗口才可用 AXPress；被遮挡时直接用按窗口投递。
-        if button == .left, count == 1, let target = MacCapWindows.axWindow(for: info) {
-            var hit: AXUIElement?
-            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit)
-            if status == .success, let hit, AX.pid(hit) == info.pid,
-               windowOf(hit).map({ CFEqual($0, target) }) == true,
-               let name = Self.pressActions.first(where: AX.actions(hit).contains) {
-                try perform(hit, name)
-                show(hit, point: point)
+        if button == .left, count == 1 {
+            let hitAction: (AXRef, String)? = await Task.detached(priority: .userInitiated) {
+                guard let target = MacCapWindows.axWindow(for: info) else { return nil }
+                var hit: AXUIElement?
+                let status = AXUIElementCopyElementAtPosition(AX.systemWide(), Float(point.x), Float(point.y), &hit)
+                guard status == .success, let hit, AX.pid(hit) == info.pid,
+                      Self.windowOf(hit).map({ CFEqual($0, target) }) == true,
+                      let name = Self.pressActions.first(where: AX.actions(hit).contains) else { return nil }
+                return (AXRef(element: hit), name)
+            }.value
+            if let (hit, name) = hitAction {
+                try await perform(hit.element, name)
+                await show(hit.element, point: point)
                 return action(["x": x, "y": y, "window": win, "action": name], level: .l1, via: "ax_hit_action")
             }
         }
@@ -207,36 +234,46 @@ struct MacCapControl {
         return action(["x": x, "y": y, "window": win, "button": button.rawValue, "count": count], level: .l2, via: "skylight_pid_window")
     }
 
-    private func press(_ r: MacCapRequest) throws -> Outcome {
+    private func press(_ r: MacCapRequest) async throws -> Outcome {
         try requireAX()
         let ref = try r.requiredString("ref")
         let entry = try refs.lookup(ref)
-        _ = try refWindow(entry, win: MacCapWire.win(r))
+        let win = try MacCapWire.win(r)
         let name = r.string("action") ?? "AXPress"
-        try MacCapBackgroundPolicy.authorizeAction(name)
-        guard AX.actions(entry.element).contains(name) else {
-            throw MacCapError.usage("这个元素不支持 \(name)")
-        }
-        try perform(entry.element, name)
-        show(entry.element)
+        try await Task.detached(priority: .userInitiated) {
+            _ = try Self.refWindow(entry, win: win)
+            try MacCapBackgroundPolicy.authorizeAction(name)
+            guard AX.actions(entry.element).contains(name) else {
+                throw MacCapError.usage("这个元素不支持 \(name)")
+            }
+        }.value
+        try await perform(entry.element, name)
+        await show(entry.element)
         return action(["ref": ref, "action": name], level: .l1, via: "ax_action")
     }
 
-    private func setValue(_ r: MacCapRequest) throws -> Outcome {
+    private func setValue(_ r: MacCapRequest) async throws -> Outcome {
         try requireAX()
         let ref = try r.requiredString("ref")
         guard let value = r.string("value") else { throw MacCapError.usage("缺少参数 value") }
         guard value.count <= MacCapLimits.maxText else { throw MacCapError(.tooLarge, "value 超过 \(MacCapLimits.maxText) 字符") }
         let entry = try refs.lookup(ref)
-        _ = try refWindow(entry, win: MacCapWire.win(r))
-        try MacCapInput.checkNotSecure(element: entry.element, pid: entry.pid)
-        guard AX.settable(entry.element, kAXValueAttribute) else { throw MacCapError.usage("这个元素的值不能直接设置（试试 type）") }
+        let win = try MacCapWire.win(r)
+        try await Task.detached(priority: .userInitiated) {
+            _ = try Self.refWindow(entry, win: win)
+            try MacCapInput.checkNotSecure(element: entry.element, pid: entry.pid)
+            guard AX.settable(entry.element, kAXValueAttribute) else {
+                throw MacCapError.usage("这个元素的值不能直接设置（试试 type）")
+            }
+        }.value
         try MacCapBackgroundInput.authorize(entry.pid)
-        let status = AXUIElementSetAttributeValue(entry.element, kAXValueAttribute as CFString, value as CFString)
-        guard status == .success else { throw MacCapError(.failed, "设置失败（AXError \(status.rawValue)）") }
-        // 保留空格和空串，不能用会trim的AX.string核验文本写入。
-        let readback = AX.raw(entry.element, kAXValueAttribute) as? String
-        show(entry.element)
+        let readback: String? = try await Task.detached(priority: .userInitiated) {
+            let status = AXUIElementSetAttributeValue(entry.element, kAXValueAttribute as CFString, value as CFString)
+            guard status == .success else { throw MacCapError(.failed, "设置失败（AXError \(status.rawValue)）") }
+            // 保留空格和空串，不能用会trim的AX.string核验文本写入。
+            return AX.raw(entry.element, kAXValueAttribute) as? String
+        }.value
+        await show(entry.element)
         return action(["ref": ref, "value": readback ?? NSNull()], level: .l1, via: "ax_set_value", verified: readback == value,
                       note: readback == value ? "已读回目标值" : "读回值与写入不同，请观察窗口，不要自动重试")
     }
@@ -244,59 +281,67 @@ struct MacCapControl {
     /// Resolve an explicit type/key target: ref, coordinates, or a window.
     /// Never default to the user's frontmost app. A nil element means the
     /// target is the specified window's existing focus.
-    private func inputTarget(_ r: MacCapRequest) throws -> (pid_t, AXUIElement?, AXUIElement?, CGWindowID?) {
+    private func inputTarget(_ r: MacCapRequest) async throws -> (pid_t, AXUIElement?, AXUIElement?, CGWindowID?) {
         let win = try MacCapWire.win(r)
         if let ref = r.string("ref") {
             let entry = try refs.lookup(ref)
-            let window = try refWindow(entry, win: win)
-            return (entry.pid, entry.element, window, win.map(CGWindowID.init) ?? entry.window)
+            let window = try await Task.detached(priority: .userInitiated) {
+                try Self.refWindow(entry, win: win).map(AXRef.init(element:))
+            }.value
+            return (entry.pid, entry.element, window?.element, win.map(CGWindowID.init) ?? entry.window)
         }
         if let (x, y) = try MacCapWire.coordinate(r) {
-            var point = CGPoint(x: x, y: y)
-            var expected: pid_t?
-            var targetWindow: AXUIElement?
-            if let win {
+            let resolved: (pid_t, AXRef, AXRef?, CGWindowID?) = try await Task.detached(priority: .userInitiated) {
+                var point = CGPoint(x: x, y: y)
+                var expected: pid_t?
+                var targetWindow: AXUIElement?
+                if let win {
+                    guard let info = MacCapWindows.window(CGWindowID(win)) else {
+                        throw MacCapError(.notFound, "没有这个窗口：\(win)")
+                    }
+                    guard x >= 0, y >= 0, x <= info.bounds.width, y <= info.bounds.height else {
+                        throw MacCapError.usage("坐标超出窗口范围")
+                    }
+                    point = CGPoint(x: info.bounds.minX + x, y: info.bounds.minY + y)
+                    expected = info.pid
+                    guard let exactWindow = MacCapWindows.axWindow(for: info) else {
+                        throw MacCapError(.notFound, "窗口 \(win) 读不到准确的辅助功能窗口")
+                    }
+                    targetWindow = exactWindow
+                }
+                var hit: AXUIElement?
+                let status = AXUIElementCopyElementAtPosition(AX.systemWide(), Float(point.x), Float(point.y), &hit)
+                guard status == .success, let hit, let pid = AX.pid(hit) else {
+                    throw MacCapError(.notFound, "坐标没有可输入的界面元素（可改用 ref）")
+                }
+                if let expected, pid != expected {
+                    throw MacCapError(.notFound, "坐标命中的不是目标窗口")
+                }
+                if let targetWindow {
+                    guard let hitWindow = Self.windowOf(hit), CFEqual(hitWindow, targetWindow) else {
+                        throw MacCapError(.notFound, "坐标命中的是同一 App 的另一个窗口")
+                    }
+                }
+                return (pid, AXRef(element: hit), (targetWindow ?? Self.windowOf(hit)).map(AXRef.init(element:)), win.map(CGWindowID.init))
+            }.value
+            return (resolved.0, resolved.1.element, resolved.2?.element, resolved.3)
+        }
+        if let win {
+            let resolved: (pid_t, AXRef, CGWindowID) = try await Task.detached(priority: .userInitiated) {
                 guard let info = MacCapWindows.window(CGWindowID(win)) else {
                     throw MacCapError(.notFound, "没有这个窗口：\(win)")
                 }
-                guard x >= 0, y >= 0, x <= info.bounds.width, y <= info.bounds.height else {
-                    throw MacCapError.usage("坐标超出窗口范围")
-                }
-                point = CGPoint(x: info.bounds.minX + x, y: info.bounds.minY + y)
-                expected = info.pid
-                guard let exactWindow = MacCapWindows.axWindow(for: info) else {
+                guard let window = MacCapWindows.axWindow(for: info) else {
                     throw MacCapError(.notFound, "窗口 \(win) 读不到准确的辅助功能窗口")
                 }
-                targetWindow = exactWindow
-            }
-            var hit: AXUIElement?
-            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit)
-            guard status == .success, let hit, let pid = AX.pid(hit) else {
-                throw MacCapError(.notFound, "坐标没有可输入的界面元素（可改用 ref）")
-            }
-            if let expected, pid != expected {
-                throw MacCapError(.notFound, "坐标命中的不是目标窗口")
-            }
-            if let targetWindow {
-                guard let hitWindow = windowOf(hit), CFEqual(hitWindow, targetWindow) else {
-                    throw MacCapError(.notFound, "坐标命中的是同一 App 的另一个窗口")
-                }
-            }
-            return (pid, hit, targetWindow ?? windowOf(hit), win.map(CGWindowID.init))
-        }
-        if let win {
-            guard let info = MacCapWindows.window(CGWindowID(win)) else {
-                throw MacCapError(.notFound, "没有这个窗口：\(win)")
-            }
-            guard let window = MacCapWindows.axWindow(for: info) else {
-                throw MacCapError(.notFound, "窗口 \(win) 读不到准确的辅助功能窗口")
-            }
-            return (info.pid, nil, window, info.id)
+                return (info.pid, AXRef(element: window), info.id)
+            }.value
+            return (resolved.0, nil, resolved.1.element, resolved.2)
         }
         throw MacCapError.usage("后台输入需要 ref 或 --win 窗口 id，不会使用你的当前前台焦点")
     }
 
-    private func refWindow(_ entry: AXRefStore.Entry, win: Int?) throws -> AXUIElement? {
+    nonisolated private static func refWindow(_ entry: AXRefStore.Entry, win: Int?) throws -> AXUIElement? {
         let refWindow = windowOf(entry.element)
         guard let win else { return refWindow }
         guard let info = MacCapWindows.window(CGWindowID(win)),
@@ -311,7 +356,7 @@ struct MacCapControl {
         return refWindow
     }
 
-    private func windowMatches(_ element: AXUIElement, _ window: AXUIElement?) -> Bool {
+    nonisolated private static func windowMatches(_ element: AXUIElement, _ window: AXUIElement?) -> Bool {
         guard let window else { return true }
         guard let actual = windowOf(element) else { return false }
         return CFEqual(actual, window)
@@ -377,17 +422,28 @@ struct MacCapControl {
         try requireAX()
         guard let text = r.string("text"), !text.isEmpty else { throw MacCapError.usage("缺少参数 text") }
         guard text.count <= MacCapLimits.maxText else { throw MacCapError(.tooLarge, "text 超过 \(MacCapLimits.maxText) 字符") }
-        let (pid, element, targetWindow, targetWindowID) = try inputTarget(r)
+        let (pid, element, targetWindow, targetWindowID) = try await inputTarget(r)
         try MacCapBackgroundInput.authorize(pid)
-        try MacCapInput.checkNotSecure(element: element, pid: pid)
+        let elemRef = element.map(AXRef.init(element:))
+        let winRef = targetWindow.map(AXRef.init(element:))
+        try await Task.detached(priority: .userInitiated) {
+            try MacCapInput.checkNotSecure(element: elemRef?.element, pid: pid)
+        }.value
         // SelectedText只写已有光标位置，不能为这次请求改变App的输入焦点。
         try await verifyFocus(pid: pid, element: element, window: targetWindow, windowID: targetWindowID)
-        if let element, windowMatches(element, targetWindow), AX.settable(element, kAXSelectedTextAttribute) {
-            try MacCapBackgroundInput.authorize(pid)
-            let status = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString)
-            guard status == .success else { throw MacCapError(.failed, "后台文本插入未确认（AXError \(status.rawValue)），请先观察，不要自动重试") }
-            show(element)
-            return action(["characters": text.count], level: .l1, via: "ax_insert_text")
+        if let elemRef {
+            let canInsertText = await Task.detached(priority: .userInitiated) {
+                Self.windowMatches(elemRef.element, winRef?.element) && AX.settable(elemRef.element, kAXSelectedTextAttribute)
+            }.value
+            if canInsertText {
+                try MacCapBackgroundInput.authorize(pid)
+                try await Task.detached(priority: .userInitiated) {
+                    let status = AXUIElementSetAttributeValue(elemRef.element, kAXSelectedTextAttribute as CFString, text as CFString)
+                    guard status == .success else { throw MacCapError(.failed, "后台文本插入未确认（AXError \(status.rawValue)），请先观察，不要自动重试") }
+                }.value
+                await show(elemRef.element)
+                return action(["characters": text.count], level: .l1, via: "ax_insert_text")
+            }
         }
         let events = try MacCapInput.textEvents(text)
         guard !events.isEmpty, events.count % 2 == 0 else { throw MacCapError(.failed, "输入事件没有成对生成") }
@@ -410,7 +466,7 @@ struct MacCapControl {
         try requireAX()
         let keys = try MacCapWire.keys(r)
         let combo = try MacCapKeyCombo.parse(keys)
-        let (pid, element, targetWindow, targetWindowID) = try inputTarget(r)
+        let (pid, element, targetWindow, targetWindowID) = try await inputTarget(r)
         let events = MacCapInput.keyEvents(combo)
         guard events.count == 2 else { throw MacCapError(.failed, "按键事件没有成对生成") }
         let elemRef = element.map(AXRef.init(element:))
@@ -422,11 +478,18 @@ struct MacCapControl {
         return action(["keys": keys], level: .l2, via: "pid_events")
     }
 
-    private func perform(_ element: AXUIElement, _ action: String) throws {
+    private func perform(_ element: AXUIElement, _ action: String) async throws {
         try MacCapBackgroundPolicy.authorizeAction(action)
-        guard let pid = AX.pid(element) else { throw MacCapError(.notFound, "目标元素所属 App 已退出") }
+        let ref = AXRef(element: element)
+        guard let pid = await Task.detached(priority: .userInitiated, operation: {
+            AX.pid(ref.element)
+        }).value else {
+            throw MacCapError(.notFound, "目标元素所属 App 已退出")
+        }
         try MacCapBackgroundInput.authorize(pid)
-        let status = AXUIElementPerformAction(element, action as CFString)
+        let status = await Task.detached(priority: .userInitiated) {
+            AXUIElementPerformAction(ref.element, action as CFString)
+        }.value
         guard status == .success else { throw MacCapError(.failed, "\(action) 未确认（AXError \(status.rawValue)），请先观察，不要自动重试") }
     }
 }

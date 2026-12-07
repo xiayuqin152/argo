@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 import XCTest
 @testable import LoomKit
 
@@ -730,5 +735,258 @@ final class AppUpdateTests: XCTestCase {
         // A check cannot move this back to an offer while the old process runs.
         XCTAssertFalse(flow.apply(.checkStarted))
         XCTAssertFalse(flow.apply(.found(offer("1300"))))
+    }
+
+    // MARK: Loopback HTTP Download Enforcement (LK-08)
+
+    func testDownloadEnforcesExactSizeStreamingCapStatusPrecedenceRedirectsAndCancel() async throws {
+        enum Mode {
+            case reply(status: Int, headers: [(String, String)], body: Data, declareLength: Int?)
+            case streamSlow(chunk: Data, totalDeclared: Int, holdSeconds: Double)
+        }
+
+        final class LoopbackServer: @unchecked Sendable {
+            let port: Int
+            private let listenFD: Int32
+            private let lock = NSLock()
+            private var stopped = false
+            private var handler: (String) -> Mode
+
+            init(handler: @escaping (String) -> Mode) throws {
+                self.handler = handler
+                #if canImport(Darwin)
+                let fd = socket(AF_INET, SOCK_STREAM, 0)
+                #else
+                let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+                #endif
+                guard fd >= 0 else { throw LoomError.message("socket failed") }
+                var one: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in()
+                #if canImport(Darwin)
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                #endif
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = 0
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let size = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let bound = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sysBind(fd, $0, size) }
+                }
+                guard bound == 0 else { close(fd); throw LoomError.message("bind failed") }
+                #if canImport(Darwin)
+                guard Darwin.listen(fd, 16) == 0 else { close(fd); throw LoomError.message("listen failed") }
+                #else
+                guard Glibc.listen(fd, 16) == 0 else { close(fd); throw LoomError.message("listen failed") }
+                #endif
+                var out = sockaddr_in()
+                var outSize = size
+                _ = withUnsafeMutablePointer(to: &out) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &outSize) }
+                }
+                self.listenFD = fd
+                self.port = Int(UInt16(bigEndian: out.sin_port))
+                Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+            }
+
+            func setHandler(_ next: @escaping (String) -> Mode) {
+                lock.lock(); handler = next; lock.unlock()
+            }
+
+            func stop() {
+                lock.lock()
+                if stopped { lock.unlock(); return }
+                stopped = true
+                lock.unlock()
+                shutdown(listenFD, Int32(SHUT_RDWR))
+                close(listenFD)
+            }
+
+            private func isStopped() -> Bool {
+                lock.lock(); defer { lock.unlock() }; return stopped
+            }
+
+            private func acceptLoop() {
+                while !isStopped() {
+                    let client = accept(listenFD, nil, nil)
+                    if client < 0 { continue }
+                    Thread.detachNewThread { [weak self] in self?.serve(client) }
+                }
+            }
+
+            private func serve(_ client: Int32) {
+                defer { close(client) }
+                var reqBuf = Data()
+                var tmp = [UInt8](repeating: 0, count: 4096)
+                while reqBuf.count < 16384 {
+                    let n = read(client, &tmp, tmp.count)
+                    if n <= 0 { break }
+                    reqBuf.append(contentsOf: tmp[0..<n])
+                    if reqBuf.range(of: Data("\r\n\r\n".utf8)) != nil { break }
+                }
+                let firstLine = String(decoding: reqBuf, as: UTF8.self).split(separator: "\r\n").first ?? ""
+                let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                lock.lock(); let h = handler; lock.unlock()
+                switch h(path) {
+                case .reply(let status, let extraHeaders, let body, let declareLength):
+                    var head = "HTTP/1.1 \(status) Status\r\n"
+                    if let len = declareLength {
+                        head += "Content-Length: \(len)\r\n"
+                    }
+                    head += "Connection: close\r\n"
+                    for (k, v) in extraHeaders { head += "\(k): \(v)\r\n" }
+                    head += "\r\n"
+                    _ = sendAll(client, Data(head.utf8))
+                    if !body.isEmpty { _ = sendAll(client, body) }
+                case .streamSlow(let chunk, let totalDeclared, let holdSeconds):
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: \(totalDeclared)\r\nConnection: close\r\n\r\n"
+                    guard sendAll(client, Data(head.utf8)) else { return }
+                    _ = sendAll(client, chunk)
+                    let deadline = Date().addingTimeInterval(holdSeconds)
+                    while Date() < deadline && !isStopped() {
+                        Thread.sleep(forTimeInterval: 0.02)
+                    }
+                }
+            }
+
+            private func sendAll(_ client: Int32, _ data: Data) -> Bool {
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return true }
+                    var sent = 0
+                    while sent < data.count {
+                        #if canImport(Darwin)
+                        let n = Darwin.send(client, base.advanced(by: sent), data.count - sent, 0)
+                        #else
+                        let n = Glibc.send(client, base.advanced(by: sent), data.count - sent, Int32(MSG_NOSIGNAL))
+                        #endif
+                        if n <= 0 { return false }
+                        sent += n
+                    }
+                    return true
+                }
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-appupdate-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let server = try LoopbackServer { _ in .reply(status: 200, headers: [], body: Data(), declareLength: 0) }
+        defer { server.stop() }
+        let endpoint = try AppUpdateEndpoint(port: server.port, token: "tok-test")
+
+        // 0) Invalid manifest.size (0 or > maxBytes) rejected before HTTP.
+        for badSize: Int64 in [0, -1, AppUpdateManifest.maxBytes + 1] {
+            let dest = tmpDir.appendingPathComponent("badsize-\(badSize).zip")
+            do {
+                try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: badSize), to: dest)
+                XCTFail("size \(badSize) must throw")
+            } catch {
+                XCTAssertFalse(error is CancellationError)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+            }
+        }
+
+        // 1) Exact HTTP 200 matching manifest.size succeeds and writes exact bytes.
+        do {
+            let payload = Data(repeating: 0x5A, count: 4096)
+            server.setHandler { _ in .reply(status: 200, headers: [], body: payload, declareLength: payload.count) }
+            let dest = tmpDir.appendingPathComponent("exact.zip")
+            try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: Int64(payload.count)), to: dest)
+            XCTAssertEqual(try Data(contentsOf: dest), payload)
+        }
+
+        // 2) Streaming oversize HTTP 200 aborts with non-CancellationError and leaves no destination file.
+        do {
+            let oversized = Data(repeating: 0x41, count: 128 * 1024)
+            server.setHandler { _ in .reply(status: 200, headers: [], body: oversized, declareLength: nil) }
+            let dest = tmpDir.appendingPathComponent("oversize.zip")
+            do {
+                try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: 1024), to: dest)
+                XCTFail("oversize 200 must throw")
+            } catch {
+                XCTAssertFalse(error is CancellationError, "internal oversize abort must NOT be misclassified as CancellationError")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path), "oversize abort must leave no destination file")
+            }
+        }
+
+        // 3) Undersize HTTP 200 mismatch fails and cleans up destination file.
+        do {
+            let shortBody = Data(repeating: 0x42, count: 512)
+            server.setHandler { _ in .reply(status: 200, headers: [], body: shortBody, declareLength: shortBody.count) }
+            let dest = tmpDir.appendingPathComponent("undersize.zip")
+            do {
+                try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: 1024), to: dest)
+                XCTFail("undersize 200 must throw")
+            } catch {
+                XCTAssertFalse(error is CancellationError)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path), "undersize mismatch must remove destination")
+            }
+        }
+
+        // 4) HTTP 412 with body larger than manifest.size yields AppUpdateStalePackage (not oversize or cancel).
+        do {
+            let big412 = Data(repeating: 0x34, count: 8192)
+            server.setHandler { _ in .reply(status: 412, headers: [], body: big412, declareLength: big412.count) }
+            let dest = tmpDir.appendingPathComponent("stale412.zip")
+            do {
+                try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: 64), to: dest)
+                XCTFail("HTTP 412 must throw")
+            } catch {
+                XCTAssertTrue(error is AppUpdateStalePackage, "expected AppUpdateStalePackage, got \(error)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+            }
+        }
+
+        // 5) HTTP 500 JSON error surfaces server message (bounded read).
+        do {
+            let jsonErr = Data(#"{"error":"release storage offline"}"#.utf8)
+            server.setHandler { _ in .reply(status: 500, headers: [("Content-Type", "application/json")], body: jsonErr, declareLength: jsonErr.count) }
+            let dest = tmpDir.appendingPathComponent("err500.zip")
+            do {
+                try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: 1024), to: dest)
+                XCTFail("HTTP 500 must throw")
+            } catch {
+                XCTAssertFalse(error is CancellationError)
+                XCTAssertTrue(error.localizedDescription.contains("release storage offline"), error.localizedDescription)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+            }
+        }
+
+        // 6) HTTP 302 redirect is rejected with non-CancellationError.
+        do {
+            server.setHandler { _ in
+                .reply(status: 302, headers: [("Location", "http://127.0.0.1:\(server.port)/other")], body: Data(), declareLength: 0)
+            }
+            let dest = tmpDir.appendingPathComponent("redirect.zip")
+            do {
+                try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: 1024), to: dest)
+                XCTFail("HTTP 302 redirect must throw")
+            } catch {
+                XCTAssertFalse(error is CancellationError, "redirect rejection must not be misclassified as CancellationError")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+            }
+        }
+
+        // 7) Task.cancel() cancels the download and throws CancellationError with no residual file.
+        do {
+            server.setHandler { _ in
+                .streamSlow(chunk: Data(repeating: 0x33, count: 256), totalDeclared: 4096, holdSeconds: 5)
+            }
+            let dest = tmpDir.appendingPathComponent("cancelled.zip")
+            let task = Task {
+                try await AppUpdateClient.download(from: endpoint, manifest: manifest(size: 4096), to: dest)
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+            task.cancel()
+            do {
+                try await task.value
+                XCTFail("cancelled download must throw")
+            } catch {
+                XCTAssertTrue(error is CancellationError, "user Task.cancel() must throw CancellationError, got \(error)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+            }
+        }
     }
 }

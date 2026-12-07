@@ -28,7 +28,13 @@ enum MacCapCapture {
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
         let frame = window.frame
-        let scale = NSScreen.screens.first(where: { $0.frame.intersects(frame) })?.backingScaleFactor ?? 2
+        let scale: Double = {
+            guard let index = MacCapScreenshotSize.bestDisplayIndex(for: frame, displays: content.displays.map(\.frame)),
+                  let mode = CGDisplayCopyDisplayMode(content.displays[index].displayID) else {
+                return 2
+            }
+            return MacCapScreenshotSize.backingScale(pixelWidth: mode.pixelWidth, width: mode.width)
+        }()
         let size = try MacCapScreenshotSize.fit(width: frame.width * scale, height: frame.height * scale, maxSize: maxSize)
         config.width = size.width
         config.height = size.height

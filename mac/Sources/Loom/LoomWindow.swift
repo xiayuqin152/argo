@@ -1319,7 +1319,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         occlusionSnapshotSeq &+= 1
         let seq = occlusionSnapshotSeq
         occlusionSnapshotInFlightVisible = visibleAtStart
-        let bounds = webView.bounds
+        let bounds = CGRect(origin: webView.bounds.origin, size: webView.bounds.size)
         let width = max(1, Int(bounds.width))
         let browserSurfaces = browsers.values.flatMap { $0.visibleBrowserSurfaces() }
         let containerFlipped = window?.contentView?.isFlipped ?? false
@@ -1330,52 +1330,95 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                     self.occlusionSnapshotInFlightVisible = false
                 }
             }
-            guard let self, !self.closed, self.pageLoaded, self.overlay.isHidden,
-                  self.occlusionSnapshotSeq == seq else { return }
+            @MainActor func isStillValid(_ controller: LoomWindowController) -> Bool {
+                !Task.isCancelled
+                    && !controller.closed
+                    && controller.pageLoaded
+                    && !controller.retainedHidden
+                    && controller.overlay.isHidden
+                    && controller.occlusionSnapshotSeq == seq
+                    && controller.currentOcclusionMeta() == startMeta
+            }
+            guard let self, isStillValid(self) else { return }
             let config = WKSnapshotConfiguration()
             config.afterScreenUpdates = false
             config.snapshotWidth = NSNumber(value: width)
             guard let snap = try? await self.webView.takeSnapshot(configuration: config),
-                  !Task.isCancelled, !self.closed, self.pageLoaded, self.overlay.isHidden,
-                  self.occlusionSnapshotSeq == seq,
-                  self.currentOcclusionMeta() == startMeta,
-                  var cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-            if Self.isUniformDarkFrame(cg) { return }
+                  isStillValid(self),
+                  let baseCG = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            let baseDark = await Self.runDetachedCancellable {
+                guard !Task.isCancelled else { return true }
+                return Self.isUniformDarkFrame(baseCG)
+            }
+            guard isStillValid(self), !baseDark else { return }
+            var cg = baseCG
             var incompleteBrowserOverlays = false
             if !browserSurfaces.isEmpty {
-                var overlays: [(cg: CGImage, frame: NSRect, holes: [CGRect], viewHeight: CGFloat, viewFlipped: Bool)] = []
+                var overlays: [OcclusionBrowserOverlay] = []
                 for surface in browserSurfaces {
-                    guard !Task.isCancelled, !self.closed, self.pageLoaded, self.overlay.isHidden,
-                          self.occlusionSnapshotSeq == seq, self.currentOcclusionMeta() == startMeta else { return }
+                    guard isStillValid(self) else { return }
                     guard !surface.view.isHidden, !surface.view.parked, surface.view.superview != nil else { continue }
-                    var subCG: CGImage?
                     if let sleepImg = surface.sleepCoverImage,
                        let scg = sleepImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                        subCG = scg
+                        overlays.append(OcclusionBrowserOverlay(
+                            cg: scg,
+                            frame: surface.frameInContainer,
+                            holes: surface.overlayHolesInView,
+                            viewHeight: surface.viewHeight,
+                            viewFlipped: surface.viewFlipped,
+                            checkUniformDark: false
+                        ))
                     } else {
                         let subCfg = WKSnapshotConfiguration()
                         subCfg.afterScreenUpdates = false
                         subCfg.snapshotWidth = NSNumber(value: max(1, Int(surface.frameInContainer.width)))
-                        if let subSnap = try? await surface.view.takeSnapshot(configuration: subCfg),
-                           let scg = subSnap.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                           !Self.isUniformDarkFrame(scg) {
-                            subCG = scg
+                        let subSnap = try? await surface.view.takeSnapshot(configuration: subCfg)
+                        guard isStillValid(self) else { return }
+                        if let subSnap,
+                           let scg = subSnap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                            overlays.append(OcclusionBrowserOverlay(
+                                cg: scg,
+                                frame: surface.frameInContainer,
+                                holes: surface.overlayHolesInView,
+                                viewHeight: surface.viewHeight,
+                                viewFlipped: surface.viewFlipped,
+                                checkUniformDark: true
+                            ))
                         }
                     }
-                    if let subCG {
-                        overlays.append((subCG, surface.frameInContainer, surface.overlayHolesInView, surface.viewHeight, surface.viewFlipped))
-                    }
                 }
-                guard !Task.isCancelled, !self.closed, self.pageLoaded, self.overlay.isHidden,
-                      self.occlusionSnapshotSeq == seq, self.currentOcclusionMeta() == startMeta else { return }
-                incompleteBrowserOverlays = overlays.count < browserSurfaces.count
-                if !overlays.isEmpty {
-                    if let merged = Self.compositeBrowserSnapshots(base: cg, baseBounds: bounds, containerFlipped: containerFlipped, overlays: overlays) {
-                        cg = merged
-                    } else {
-                        incompleteBrowserOverlays = true
+                guard isStillValid(self) else { return }
+                let expectedCount = browserSurfaces.count
+                let capturedOverlays = overlays
+                let composited: (image: CGImage?, incomplete: Bool) = await Self.runDetachedCancellable {
+                    var valid: [OcclusionBrowserOverlay] = []
+                    valid.reserveCapacity(capturedOverlays.count)
+                    for overlay in capturedOverlays {
+                        if Task.isCancelled { return (nil, true) }
+                        if overlay.checkUniformDark && Self.isUniformDarkFrame(overlay.cg) {
+                            continue
+                        }
+                        valid.append(overlay)
                     }
+                    if Task.isCancelled { return (nil, true) }
+                    var incomplete = valid.count < expectedCount
+                    guard !valid.isEmpty else {
+                        return (baseCG, incomplete)
+                    }
+                    if let merged = Self.compositeBrowserSnapshots(
+                        base: baseCG,
+                        baseBounds: bounds,
+                        containerFlipped: containerFlipped,
+                        overlays: valid
+                    ) {
+                        return (merged, incomplete)
+                    }
+                    incomplete = true
+                    return (baseCG, incomplete)
                 }
+                guard isStillValid(self), let resultCG = composited.image else { return }
+                cg = resultCG
+                incompleteBrowserOverlays = composited.incomplete
             }
             let visibleNow = self.window?.occlusionState.contains(.visible) == true
             if !visibleNow && self.occlusionSnapshotImage != nil && (onlyWhenEmpty || (incompleteBrowserOverlays && self.occlusionSnapshotMeta == startMeta)) {
@@ -1509,13 +1552,34 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         occlusionCover.clear()
     }
 
-    private static func compositeBrowserSnapshots(
+    private struct OcclusionBrowserOverlay: Sendable {
+        let cg: CGImage
+        let frame: CGRect
+        let holes: [CGRect]
+        let viewHeight: CGFloat
+        let viewFlipped: Bool
+        let checkUniformDark: Bool
+    }
+
+    private static func runDetachedCancellable<T: Sendable>(
+        _ operation: @escaping @Sendable () -> T
+    ) async -> T {
+        let work = Task.detached(priority: .userInitiated, operation: operation)
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    nonisolated private static func compositeBrowserSnapshots(
         base: CGImage,
-        baseBounds: NSRect,
+        baseBounds: CGRect,
         containerFlipped: Bool,
-        overlays: [(cg: CGImage, frame: NSRect, holes: [CGRect], viewHeight: CGFloat, viewFlipped: Bool)]
+        overlays: [OcclusionBrowserOverlay]
     ) -> CGImage? {
-        guard baseBounds.width > 1, baseBounds.height > 1,
+        guard !Task.isCancelled,
+              baseBounds.width > 1, baseBounds.height > 1,
               let space = base.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(data: nil, width: base.width, height: base.height,
                                   bitsPerComponent: 8, bytesPerRow: base.width * 4,
@@ -1525,6 +1589,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         let sx = CGFloat(base.width) / baseBounds.width
         let sy = CGFloat(base.height) / baseBounds.height
         for item in overlays {
+            if Task.isCancelled { return nil }
             let f = item.frame
             let cgY = containerFlipped ? (baseBounds.height - f.maxY) : f.minY
             let dest = CGRect(x: f.minX * sx, y: cgY * sy, width: f.width * sx, height: f.height * sy)
@@ -1548,6 +1613,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             ctx.draw(item.cg, in: dest)
             ctx.restoreGState()
         }
+        guard !Task.isCancelled else { return nil }
         return ctx.makeImage()
     }
 

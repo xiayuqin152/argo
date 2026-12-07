@@ -47,19 +47,30 @@ actor MacSimulatorInput: SimulatorInputDriver {
             throw MacCapError(.unavailable, "当前输入后端尚未支持此折叠模拟器，请选择普通 iPhone 或 iPad。")
         }
         let symbols = UnsafeMutableRawPointer(bitPattern: -2)
+        let allocSelector = NSSelectorFromString("alloc")
+        let initSelector = NSSelectorFromString("initWithDevice:error:")
         guard let m = dlsym(symbols, "IndigoHIDMessageForMouseNSEvent"),
               let b = dlsym(symbols, "IndigoHIDMessageForButton"),
               let k = dlsym(symbols, "IndigoHIDMessageForKeyboardArbitrary"),
               let hidClass = NSClassFromString("_TtC12SimulatorKit24SimDeviceLegacyHIDClient"),
-              let initializer = class_getInstanceMethod(hidClass, NSSelectorFromString("initWithDevice:error:")),
+              let allocMethod = class_getClassMethod(hidClass, allocSelector),
+              let initializer = class_getInstanceMethod(hidClass, initSelector),
               class_getInstanceMethod(hidClass, sendSelector) != nil else {
             throw MacCapError(.unavailable, "此 Xcode 缺少 Simulator 设备 HID 接口，无法安全连接输入。请使用受支持的 Xcode iPhone/iPad runtime。")
         }
         mouse = unsafeBitCast(m, to: Mouse.self); button = unsafeBitCast(b, to: Button.self); keyboard = unsafeBitCast(k, to: Keyboard.self)
-        typealias Initialize = @convention(c) (AnyObject, Selector, AnyObject, AutoreleasingUnsafeMutablePointer<NSError?>) -> AnyObject?
+        typealias Alloc = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
+        typealias Initialize = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject, AutoreleasingUnsafeMutablePointer<NSError?>) -> UnsafeMutableRawPointer?
+        let alloc = unsafeBitCast(method_getImplementation(allocMethod), to: Alloc.self)
         let initialize = unsafeBitCast(method_getImplementation(initializer), to: Initialize.self)
+        guard let allocated = alloc(hidClass, allocSelector) else {
+            throw MacCapError(.failed, "分配设备 HID 客户端失败：\(udid)")
+        }
         var error: NSError?
-        guard let hid = initialize(hidClass.alloc(), NSSelectorFromString("initWithDevice:error:"), device, &error) as? NSObject else {
+        guard let raw = initialize(allocated, initSelector, device, &error) else {
+            throw MacCapError(.failed, "创建设备 HID 连接失败：\(error?.localizedDescription ?? udid)")
+        }
+        guard let hid = Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? NSObject else {
             throw MacCapError(.failed, "创建设备 HID 连接失败：\(error?.localizedDescription ?? udid)")
         }
         if let error { throw error }

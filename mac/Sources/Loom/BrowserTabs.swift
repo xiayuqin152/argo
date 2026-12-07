@@ -303,7 +303,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// B-12: the host's managed transfer endpoint, for 「从远程选择…」.
     var onTransferEndpoint: (() -> FileTransferEndpoint?)?
     /// B-12: file choosers waiting for the page's dev-machine pick.
-    private var remoteChoosers: [String: (tab: String, ws: String, done: CheckedContinuation<[URL]?, Never>)] = [:]
+    private var remoteChoosers: [String: (tab: String, ws: String, done: CheckedContinuation<[URL]?, Never>, staging: Bool)] = [:]
     private var remoteChooserSeq = 0
     /// The user allowed a workspace from an Agent's authorization request.
     var onGrantAllow: ((String) -> Void)?
@@ -1120,6 +1120,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         shownProblems[view.tabID] = nil
         // The page is going away: its waiting dialog or chooser is dismissed.
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
+        for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
         if let armed = armedUploads.removeValue(forKey: view.tabID), armed.outcome == nil {
             armed.outcome = "标签已关闭"
         }
@@ -1585,6 +1586,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     // MARK: Console / network records (api.md 2026-11-02)
 
+    private static let observeScriptMarker = "// loom-observe-active\n"
+
     /// Records console and fetch/XHR only for the granted workspace's tabs;
     /// a grant ending or moving stops recording and clears the buffers.
     private func observe(workspace: String) {
@@ -1619,7 +1622,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             if !shared {
                 content.removeScriptMessageHandler(forName: BrowserObserveRelay.name, contentWorld: .page)
                 content.add(BrowserObserveRelay(tabs: self), contentWorld: .page, name: BrowserObserveRelay.name)
-                content.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+                if !content.userScripts.contains(where: { $0.source.hasPrefix(Self.observeScriptMarker) }) {
+                    content.addUserScript(WKUserScript(source: Self.observeScriptMarker + source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+                }
             }
             // The current documents start recording now.
             let evalSource = BrowserResources.observeEval ?? (source + "\n;0")
@@ -1632,9 +1637,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             pushProblems(view.tabID)
             if !shared {
                 content.removeScriptMessageHandler(forName: BrowserObserveRelay.name, contentWorld: .page)
-                content.removeAllUserScripts()
-                Self.installBaseScripts(content)
-                darkMode.reinstallAfterBaseReset(in: content)
+                let keep = content.userScripts.filter { !$0.source.hasPrefix(Self.observeScriptMarker) }
+                if keep.count != content.userScripts.count {
+                    content.removeAllUserScripts()
+                    for script in keep { content.addUserScript(script) }
+                }
             }
             for frame in [nil] + subframes(view) {
                 view.evaluateJavaScript("globalThis[Symbol.for('loom.observe')]?.stop(); 0", in: frame, in: .page, completionHandler: nil)
@@ -2596,11 +2603,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         view.tabID = tab.id
         views[tab.id] = view
         panes.rekey(tab: pid, to: tab.id, ws: tab.ws)
-        syncObservation(view)
         if catalog.tab(tab.id) == nil {
             catalog.tabs.append(tab)
             catalog.tabs.sort { $0.order < $1.order }
         }
+        syncObservation(view)
         loadInitial(view, tab: tab)
         pushTabs()
         layout()
@@ -3149,6 +3156,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         // BG51-01: a new document (the Agent's own goto/reload after a crash)
         // replaces the crashed one; showing the tab must not reload it again.
         view.crashPending = false
+        // Dismiss any Agent dialog left over from the replaced document.
+        if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         // BG62-01: the document that opened a 「从远程选择…」 is gone.
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
         view.commits += 1
@@ -3482,6 +3491,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard let view = webView as? LoomBrowserView else { return }
+        if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
+        for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
         let agentUsing = catalog.tab(view.tabID).map { $0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds) } ?? false
         switch BrowserCrashAction.after(crash: view.crashes.shouldReload(), visible: !view.parked && view.window != nil, agentUsing: agentUsing) {
         case .reloadNow:
@@ -3537,7 +3548,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             finishDialog(notice, webView: webView, accepted: true)
             return
         }
-        _ = await nativeDialog(webView, message: message, kind: .alert, notice: notice)
+        _ = await nativeDialog(webView, message: message, kind: .alert, frame: frame, notice: notice)
     }
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async -> Bool {
@@ -3550,7 +3561,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             finishDialog(notice, webView: webView, accepted: answer != .dismiss)
             return answer != .dismiss
         }
-        return await nativeDialog(webView, message: message, kind: .confirm, notice: notice) == .alertFirstButtonReturn
+        return await nativeDialog(webView, message: message, kind: .confirm, frame: frame, notice: notice) == .alertFirstButtonReturn
     }
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
                  defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
@@ -3564,9 +3575,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             if case .accept(let text) = answer { return text ?? "" }
             return nil
         }
-        guard let window = page.window, !closed else { return nil }
+        guard let window = page.window, !closed else {
+            finishDialog(id, webView: webView, accepted: false)
+            return nil
+        }
         let alert = NSAlert()
-        alert.messageText = frame.securityOrigin.host
+        alert.messageText = dialogOriginTitle(frame: frame, webView: webView)
         alert.informativeText = prompt
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         field.stringValue = defaultText ?? ""
@@ -3579,12 +3593,25 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         return accepted ? field.stringValue : nil
     }
 
+    private func dialogOriginTitle(frame: WKFrameInfo, webView: WKWebView) -> String {
+        BrowserDialogOrigin.title(
+            host: frame.securityOrigin.host,
+            port: frame.securityOrigin.port,
+            scheme: frame.securityOrigin.protocol,
+            isMainFrame: frame.isMainFrame,
+            pageURL: webView.url
+        )
+    }
+
     private enum DialogKind { case alert, confirm }
     private func nativeDialog(_ webView: WKWebView, message: String, kind: DialogKind,
-                              notice: String?) async -> NSApplication.ModalResponse {
-        guard let window = page.window, !closed else { return .cancel }
+                              frame: WKFrameInfo, notice: String?) async -> NSApplication.ModalResponse {
+        guard let window = page.window, !closed else {
+            finishDialog(notice, webView: webView, accepted: false)
+            return .cancel
+        }
         let alert = NSAlert()
-        alert.messageText = page.url?.host ?? "网页"
+        alert.messageText = dialogOriginTitle(frame: frame, webView: webView)
         alert.informativeText = message
         alert.addButton(withTitle: kind == .alert ? "好" : "确定")
         if kind == .confirm { alert.addButton(withTitle: "取消") }
@@ -3768,6 +3795,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// (the page reads the files when it submits).
     func stageUpload(tab: String, files: [BrowserUploadFile], ws: String,
                      endpoint: FileTransferEndpoint) async throws -> [URL] {
+        guard !closed, views[tab] != nil else {
+            throw BrowserError("tab_not_found", "标签 \(tab) 已关闭")
+        }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("argo-upload-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         uploadDirs[tab, default: []].append(dir)
@@ -3786,11 +3816,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
         } catch {
             uploadDirs[tab]?.removeAll { $0 == dir }
+            if uploadDirs[tab]?.isEmpty == true { uploadDirs[tab] = nil }
             removeStaging(dir)
             if let e = error as? BrowserError { throw e }
             throw BrowserError("failed", "从远程取文件失败：\(error.localizedDescription)")
         }
-        guard views[tab] != nil, uploadDirs[tab]?.contains(dir) == true else {
+        guard !closed, views[tab] != nil, uploadDirs[tab]?.contains(dir) == true else {
+            uploadDirs[tab]?.removeAll { $0 == dir }
+            if uploadDirs[tab]?.isEmpty == true { uploadDirs[tab] = nil }
+            removeStaging(dir)
             throw BrowserError("tab_not_found", "标签 \(tab) 已关闭")
         }
         return urls
@@ -3807,6 +3841,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func removeStaging(_ dir: URL) {
+        guard FileManager.default.fileExists(atPath: dir.path) else { return }
         do { try FileManager.default.removeItem(at: dir) } catch {
             NSLog("Argo: 浏览器上传临时目录清理失败 %@: %@", dir.path, error.localizedDescription)
         }
@@ -3870,7 +3905,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         defer { timeout.cancel() }
         return await withCheckedContinuation { done in
-            remoteChoosers[id] = (tab, ws, done)
+            remoteChoosers[id] = (tab, ws, done, false)
             pushEvent(["type": "remoteChooser", "ws": ws, "tab": tab, "id": id, "multiple": multiple])
         }
     }
@@ -3878,26 +3913,38 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// How long 「从远程选择…」 waits for the page's answer (BG62-01).
     static let remoteChooserTimeout: TimeInterval = 10 * 60
 
-    private func finishRemoteChooser(_ id: String, _ urls: [URL]?) {
-        remoteChoosers.removeValue(forKey: id)?.done.resume(returning: urls)
+    @discardableResult
+    private func finishRemoteChooser(_ id: String, _ urls: [URL]?) -> Bool {
+        guard let waiting = remoteChoosers.removeValue(forKey: id) else { return false }
+        waiting.done.resume(returning: urls)
+        return true
     }
 
     /// The page's answer: files to stage through the managed download path
     /// (the server's scope check decides what may be read), or a cancel.
     private func remoteChooserAnswer(_ body: [String: Any]) {
-        guard let id = body["id"] as? String, let waiting = remoteChoosers[id] else { return }
+        guard let id = body["id"] as? String, let waiting = remoteChoosers[id], !waiting.staging else { return }
         guard let files = BrowserRemotePick.files(body["files"]), let endpoint = onTransferEndpoint?() else {
             finishRemoteChooser(id, nil)
             return
         }
+        remoteChoosers[id]?.staging = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let urls = try await self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)
-                self.finishRemoteChooser(id, urls)
+                if !self.finishRemoteChooser(id, urls) {
+                    if let dir = urls.first?.deletingLastPathComponent().deletingLastPathComponent(),
+                       dir.lastPathComponent.hasPrefix("argo-upload-") {
+                        self.uploadDirs[waiting.tab]?.removeAll { $0 == dir }
+                        if self.uploadDirs[waiting.tab]?.isEmpty == true { self.uploadDirs[waiting.tab] = nil }
+                        self.removeStaging(dir)
+                    }
+                }
             } catch {
-                self.finishRemoteChooser(id, nil)
-                self.showNativeError("没能从远程取到文件：\((error as? BrowserError)?.message ?? error.localizedDescription)")
+                if self.finishRemoteChooser(id, nil) {
+                    self.showNativeError("没能从远程取到文件：\((error as? BrowserError)?.message ?? error.localizedDescription)")
+                }
             }
         }
     }

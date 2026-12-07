@@ -190,7 +190,10 @@ final class BrowserDarkModeWiringTests: XCTestCase {
         let tabs = try LoomSource.read("BrowserTabs.swift")
         XCTAssertTrue(tabs.contains("darkMode.install(into: config)"))
         XCTAssertTrue(tabs.contains("darkMode.update(configuration, views: Array(views.values) + Array(provisional.values), persist: (body[\"persist\"] as? Bool) ?? true)"))
-        XCTAssertTrue(tabs.contains("darkMode.reinstallAfterBaseReset(in: content)"))
+        XCTAssertFalse(dark.contains("reinstallAfterBaseReset("), "selective observe script removal preserves dark-mode scripts without a base reset")
+        XCTAssertFalse(tabs.contains("reinstallAfterBaseReset("))
+        let setObserving = try LoomSource.slice(tabs, from: "private func setObserving(", to: "/// Live subframe documents")
+        XCTAssertTrue(setObserving.contains("content.userScripts.filter { !$0.source.hasPrefix(Self.observeScriptMarker) }"))
         XCTAssertTrue(tabs.contains("static let darkReader: String? = read(\"darkreader\")"))
 
         let window = try LoomSource.read("LoomWindow.swift")

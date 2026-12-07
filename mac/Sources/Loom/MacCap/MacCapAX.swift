@@ -19,9 +19,22 @@ struct AXRef: @unchecked Sendable {
 }
 
 enum AX {
+    private static let systemWideElement: AXUIElement = {
+        let element = AXUIElementCreateSystemWide()
+        // Global timeout covers system-wide calls and child AXUIElements returned by
+        // app/window queries, which do not inherit the per-app timeout alone.
+        AXUIElementSetMessagingTimeout(element, 1.5)
+        return element
+    }()
+
+    static func systemWide() -> AXUIElement {
+        systemWideElement
+    }
+
     static func trusted() -> Bool { AXIsProcessTrusted() }
 
     static func app(_ pid: pid_t) -> AXUIElement {
+        _ = systemWideElement
         let element = AXUIElementCreateApplication(pid)
         // A hung app must not hold the bridge for the default 6 s per call.
         AXUIElementSetMessagingTimeout(element, 1.5)
@@ -170,7 +183,7 @@ enum AX {
 /// Refs handed out by `tree`: `e<N>`, unique for the life of the shell, so a
 /// tree of another window never makes an older ref point somewhere else.
 final class AXRefStore: @unchecked Sendable {
-    struct Entry {
+    struct Entry: @unchecked Sendable {
         let element: AXUIElement
         let pid: pid_t
         let window: CGWindowID?

@@ -15,12 +15,17 @@ public enum Ports {
     /// port (and its page origin).
     public static func isFree(_ port: Int) -> Bool { bind(port) != nil }
 
-    /// The first free port in `range` not in `taken`, else any free port.
+    /// The first free port in `range` not in `taken`, else any free ephemeral port not in `taken`.
     public static func pick(excluding taken: [Int]) -> Int {
-        for port in range where !taken.contains(port) && isFree(port) {
+        let excluded = Set(taken)
+        for port in range where !excluded.contains(port) && isFree(port) {
             return port
         }
-        return bind(0) ?? 0
+        for _ in 0..<64 {
+            guard let port = bind(0), port > 0 else { return 0 }
+            if !excluded.contains(port) { return port }
+        }
+        return 0
     }
 
     /// Binds a TCP socket on 127.0.0.1 and returns the bound port, nil on failure.

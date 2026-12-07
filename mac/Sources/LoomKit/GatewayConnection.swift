@@ -532,9 +532,12 @@ final class Splice: @unchecked Sendable {
     }
 
     private func finishDirection(_ to: NWConnection) {
-        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
-        open -= 1
-        if open == 0 { closeOnQueue() }
+        guard !closed else { return }
+        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [self] _ in
+            guard !closed else { return }
+            open -= 1
+            if open == 0 { closeOnQueue() }
+        })
     }
 
     func close() {

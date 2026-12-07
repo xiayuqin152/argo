@@ -244,6 +244,25 @@ final class HostArchiveTests: XCTestCase {
         XCTAssertTrue(view.contains("Button(\"备份并重置远程列表\", role: .destructive, action: store.backupAndReset)"))
     }
 
+    func testHostActionsSheetCompletionWindowCloseAndDeferredRepairWiring() throws {
+        let actions = try LoomSource.read("HostActions.swift")
+        let sheets = try LoomSource.slice(actions, from: "// MARK: Sheets", to: "private struct HostArchiveRecoveryView:")
+        XCTAssertTrue(sheets.contains("created.isReleasedWhenClosed = false"))
+        XCTAssertTrue(sheets.contains("NSWindow.willCloseNotification"))
+        XCTAssertTrue(sheets.contains("handleParentWindowClose(id: id)"))
+        XCTAssertTrue(sheets.contains("window.beginSheet(created) {"))
+        XCTAssertTrue(sheets.contains("finishSheet(id: id, runAfterDismiss: true)"))
+        XCTAssertTrue(sheets.contains("finishSheet(id: id, runAfterDismiss: false)"))
+        XCTAssertTrue(sheets.contains("parent.endSheet(panel, returnCode: .abort)"))
+        XCTAssertTrue(sheets.contains("guard let panel = sheet, !sheetClosing else { return }"))
+        XCTAssertFalse(sheets.contains("window.isVisible"), "do not gate present(on:) on window.isVisible")
+
+        let edit = try LoomSource.slice(actions, from: "private func edit(", to: "private func writable(")
+        XCTAssertTrue(edit.contains("self?.dismissSheet {"))
+        XCTAssertTrue(edit.contains("self.pair(existing: current, window: window)"))
+        XCTAssertFalse(edit.contains("close()\n                self?.pair("), "edit->repair must defer pair until sheet dismissal completes")
+    }
+
     private func assertPrivateBackup(_ backup: URL) throws {
         let attributes = try FileManager.default.attributesOfItem(atPath: backup.path)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)

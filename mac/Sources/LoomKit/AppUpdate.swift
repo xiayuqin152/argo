@@ -1028,8 +1028,11 @@ public enum AppUpdateClient {
     /// expected total. The caller verifies sha256 before using the file.
     public static func download(from endpoint: AppUpdateEndpoint, manifest: AppUpdateManifest, to destination: URL,
                                 progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }) async throws {
+        guard manifest.size > 0, manifest.size <= AppUpdateManifest.maxBytes else {
+            throw LoomError.message("更新包大小无效：\(manifest.size) 字节")
+        }
         let request = endpoint.downloadRequest(manifest)
-        let download = AppUpdateHTTPDownload(destination: destination, progress: progress)
+        let download = AppUpdateHTTPDownload(destination: destination, expectedSize: manifest.size, progress: progress)
         try await download.run(request)
     }
 
@@ -1066,7 +1069,10 @@ private final class AppUpdateRedirectGuard: NSObject, URLSessionTaskDelegate {
 /// Download delegate with a checked continuation. Writes happen on the
 /// session's serial delegate queue; the app reads progress on the main actor.
 private final class AppUpdateHTTPDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private static let maxErrorBodyBytes: Int64 = 64 * 1024
+
     private let destination: URL
+    private let expectedSize: Int64
     private let progress: @Sendable (Int64, Int64) -> Void
     private var session: URLSession?
     private var continuation: CheckedContinuation<Void, Error>?
@@ -1078,22 +1084,15 @@ private final class AppUpdateHTTPDownload: NSObject, URLSessionDownloadDelegate,
     private var downloadTask: URLSessionDownloadTask?
     private var cancelled = false
 
-    init(destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) {
+    init(destination: URL, expectedSize: Int64, progress: @escaping @Sendable (Int64, Int64) -> Void) {
         self.destination = destination
+        self.expectedSize = expectedSize
         self.progress = progress
     }
 
     func run(_ request: URLRequest) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                cancelLock.lock()
-                let alreadyCancelled = cancelled
-                cancelLock.unlock()
-                if alreadyCancelled {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                self.continuation = continuation
                 let config = URLSessionConfiguration.ephemeral
                 config.connectionProxyDictionary = [:]
                 config.httpCookieStorage = nil
@@ -1102,13 +1101,19 @@ private final class AppUpdateHTTPDownload: NSObject, URLSessionDownloadDelegate,
                 let queue = OperationQueue()
                 queue.maxConcurrentOperationCount = 1
                 let session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
-                self.session = session
                 let task = session.downloadTask(with: request)
                 cancelLock.lock()
+                if cancelled {
+                    cancelLock.unlock()
+                    session.invalidateAndCancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.session = session
+                self.continuation = continuation
                 self.downloadTask = task
-                let cancelledNow = cancelled
                 cancelLock.unlock()
-                if cancelledNow { task.cancel() } else { task.resume() }
+                task.resume()
             }
         } onCancel: {
             cancelLock.lock()
@@ -1122,7 +1127,40 @@ private final class AppUpdateHTTPDownload: NSObject, URLSessionDownloadDelegate,
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        progress(totalBytesWritten, totalBytesExpectedToWrite)
+        guard failure == nil else {
+            downloadTask.cancel()
+            return
+        }
+        if let response = downloadTask.response {
+            guard let http = response as? HTTPURLResponse else {
+                failure = LoomError.message("远程返回了无效的更新响应")
+                downloadTask.cancel()
+                return
+            }
+            if http.statusCode == 412 {
+                failure = AppUpdateStalePackage()
+                downloadTask.cancel()
+                return
+            }
+            if http.statusCode != 200 {
+                if totalBytesWritten > Self.maxErrorBodyBytes {
+                    failure = LoomError.message("下载更新包失败（HTTP \(http.statusCode)）")
+                    downloadTask.cancel()
+                }
+                return
+            }
+            if totalBytesWritten > expectedSize || totalBytesExpectedToWrite > expectedSize {
+                failure = LoomError.message("下载的更新包大小超过清单声明（预期 \(expectedSize) 字节）")
+                downloadTask.cancel()
+                return
+            }
+        } else if totalBytesWritten > max(expectedSize, Self.maxErrorBodyBytes) {
+            failure = LoomError.message("下载的更新包大小超过清单声明（预期 \(expectedSize) 字节）")
+            downloadTask.cancel()
+            return
+        }
+        let reportedExpected = totalBytesExpectedToWrite > 0 ? min(totalBytesExpectedToWrite, expectedSize) : expectedSize
+        progress(totalBytesWritten, reportedExpected)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -1132,18 +1170,32 @@ private final class AppUpdateHTTPDownload: NSObject, URLSessionDownloadDelegate,
         // The zip must come from the paired host's own tunnel listener; a
         // redirect would move the download to an address the user did not
         // confirm (the manifest sha256 would still gate the contents).
+        if failure == nil {
+            failure = LoomError.message("下载更新包被重定向（HTTP \(response.statusCode)），已拒绝")
+        }
         completionHandler(nil)
+        task.cancel()
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+        guard failure == nil else { return }
+        guard let http = downloadTask.response as? HTTPURLResponse else {
+            failure = LoomError.message("远程返回了无效的更新响应")
+            return
+        }
+        if http.statusCode != 200 {
             if http.statusCode == 412 {
                 failure = AppUpdateStalePackage()
                 return
             }
-            let data = (try? Data(contentsOf: location)) ?? Data()
+            let data = Self.readPrefix(from: location, maxBytes: Int(Self.maxErrorBodyBytes))
             failure = LoomError.message(AppUpdateClient.errorMessage(data, fallback: "下载更新包失败（HTTP \(http.statusCode)）"))
+            return
+        }
+        if let size = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? NSNumber)?.int64Value,
+           size > expectedSize {
+            failure = LoomError.message("下载的更新包大小超过清单声明（预期 \(expectedSize) 字节）")
             return
         }
         do {
@@ -1159,23 +1211,53 @@ private final class AppUpdateHTTPDownload: NSObject, URLSessionDownloadDelegate,
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         session.finishTasksAndInvalidate()
+        cancelLock.lock()
+        let userCancelled = cancelled
+        let continuation = self.continuation
+        self.continuation = nil
+        self.downloadTask = nil
         self.session = nil
-        // `Task.cancel()` cancels this URLSession task; that is the user's
-        // cancel, not a failed download.
-        if let error, (error as? URLError)?.code == .cancelled {
-            continuation?.resume(throwing: CancellationError())
-            continuation = nil
+        cancelLock.unlock()
+
+        func fail(_ err: Error) {
+            if moved {
+                try? FileManager.default.removeItem(at: destination)
+                moved = false
+            }
+            continuation?.resume(throwing: err)
+        }
+
+        if userCancelled {
+            fail(CancellationError())
             return
         }
-        let result = failure ?? error.map { LoomError.message("下载更新包失败：\($0.localizedDescription)") }
-        if moved, result == nil, let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
-           (attributes[.size] as? NSNumber)?.int64Value == 0 {
-            continuation?.resume(throwing: LoomError.message("下载的更新包为空"))
-        } else if let result {
-            continuation?.resume(throwing: result)
-        } else {
-            continuation?.resume()
+        if let failure {
+            fail(failure)
+            return
         }
-        continuation = nil
+        if let error {
+            fail(LoomError.message("下载更新包失败：\(error.localizedDescription)"))
+            return
+        }
+        guard moved else {
+            fail(LoomError.message("下载更新包未完成"))
+            return
+        }
+        let actualSize = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? -1
+        guard actualSize > 0, actualSize == expectedSize else {
+            if actualSize == 0 {
+                fail(LoomError.message("下载的更新包为空"))
+            } else {
+                fail(LoomError.message("下载的更新包大小与清单不一致（实际 \(actualSize) 字节，预期 \(expectedSize) 字节）"))
+            }
+            return
+        }
+        continuation?.resume()
+    }
+
+    private static func readPrefix(from url: URL, maxBytes: Int) -> Data {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: maxBytes)) ?? Data()
     }
 }
