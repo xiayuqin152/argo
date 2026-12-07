@@ -475,8 +475,9 @@ func (s *Service) RestoreTarget(id string) (TargetsView, error) {
 	if webhooks >= MaxTargets {
 		return TargetsView{}, badRequest{fmt.Errorf("最多 %d 个通知目标，先删掉一个再撤销", MaxTargets)}
 	}
-	next := config{Version: configVersion, PublicURL: s.cfg.PublicURL,
-		Targets: slices.Insert(slices.Clone(s.cfg.Targets), min(d.index, len(s.cfg.Targets)), d.t)}
+	next := s.cfg
+	next.Version = configVersion
+	next.Targets = slices.Insert(slices.Clone(s.cfg.Targets), min(d.index, len(s.cfg.Targets)), d.t)
 	if err := s.flushOutbox(); err != nil {
 		return TargetsView{}, err
 	}

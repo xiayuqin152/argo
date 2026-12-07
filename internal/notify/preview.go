@@ -51,8 +51,29 @@ func (s *Service) sampleMessage(event string) (Message, error) {
 		return taskMessage(event, sampleAgent.Title, "完成了", "单测已通过，提交了 2 个改动", sampleAgent, "task-example", at), nil
 	case EventTaskFailed:
 		return taskMessage(event, sampleAgent.Title, "失败", "编译失败：undefined: loginToken", sampleAgent, "task-example", at), nil
+	case EventTaskQuestion:
+		return taskMessage(event, sampleAgent.Title, "在等你回答", "要用 https://sso.example.com/login?token=abc123 重新登录吗？（argo task answer task-example）", AgentInfo{}, "task-example", at), nil
 	case EventScheduleResult:
 		return Message{Event: event, Title: "定时任务「每日巡检」完成", Short: "Argo · 定时任务结果", Body: summary("巡检完成，没有异常"), At: at}, nil
+	case EventSCMResult:
+		return scmMessage(event, BuildRecord{
+			ID:      "scm-example",
+			WS:      sampleAgent.WS,
+			Repo:    "example/app",
+			Branch:  "fix-login",
+			Version: "1.0.0.1",
+			State:   "failed",
+			Error:   "拉取 https://scm.example.com?token=abc123 失败",
+		}, "编译失败", at), nil
+	case EventSCMPassed:
+		return scmMessage(event, BuildRecord{
+			ID:      "scm-example",
+			WS:      sampleAgent.WS,
+			Repo:    "example/app",
+			Branch:  "fix-login",
+			Version: "1.0.0.1",
+			State:   "ok",
+		}, "编译通过", at), nil
 	case EventDigest:
 		day := at.Add(-24 * time.Hour)
 		return digestMessage(DigestMessage{

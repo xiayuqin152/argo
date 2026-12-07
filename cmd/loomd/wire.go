@@ -721,6 +721,7 @@ func (f *features) start(s *server.Server) error {
 	s.BrowserAsks = f.browser.AgentAsks
 	s.BrowserAudit = f.browser.AuditEvents
 	f.browser.OnAsk(s.WakeAgents)
+	f.phone.LoadTakeovers()
 	s.PhoneWaits = f.phone.AgentWaits
 	// v1.45: forward automatic-continuation stops/failures to the existing
 	// notification service, then start the plan-continuation engine itself.

@@ -17,14 +17,16 @@ type AgentLabel struct {
 // grants that workspace (allowed), denies it, or the host goes away. The
 // server never grants anything itself.
 type grantRequest struct {
-	id      string
-	ws      string
-	host    *host
-	agents  []AgentLabel
-	keys    map[string]bool
-	waiters int
-	done    chan struct{}
-	err     error // nil: the workspace was granted
+	id         string
+	ws         string
+	wsName     string
+	host       *host
+	agents     []AgentLabel
+	keys       map[string]bool
+	waiters    int
+	sentAgents int
+	done       chan struct{}
+	err        error // nil: the workspace was granted
 }
 
 func (h *Hub) describe(c Caller) AgentLabel {
@@ -72,29 +74,32 @@ func (h *Hub) awaitGrant(ctx context.Context, c Caller, wait time.Duration) erro
 		h.mu.Unlock()
 		return err
 	}
+	if ctx.Err() != nil {
+		h.mu.Unlock()
+		return fault(409, "cancelled", "等待浏览器授权时调用方已取消")
+	}
 	hs := h.host
 	req := h.grantReqs[c.WS]
 	if req == nil {
 		h.reqSeq++
-		req = &grantRequest{id: fmt.Sprintf("q%d", h.reqSeq), ws: c.WS, host: hs, keys: map[string]bool{}, done: make(chan struct{})}
+		req = &grantRequest{id: fmt.Sprintf("q%d", h.reqSeq), ws: c.WS, wsName: name, host: hs, keys: map[string]bool{}, done: make(chan struct{})}
 		h.grantReqs[c.WS] = req
 	}
 	req.waiters++
-	changed := !req.keys[c.key()]
-	if changed {
+	if !req.keys[c.key()] {
 		req.keys[c.key()] = true
 		req.agents = append(req.agents, label)
 	}
-	current := ""
-	if hs.grant != nil {
-		current = hs.grant.workspace
-	}
-	msg := map[string]any{"type": "grantRequest", "epoch": hs.epoch, "id": req.id, "workspace": c.WS,
-		"workspaceName": name, "agents": append([]AgentLabel(nil), req.agents...), "current": current}
+	needSend := req.sentAgents < len(req.agents)
 	h.mu.Unlock()
-	if changed {
-		// The same id again updates the open prompt with the merged callers.
-		_ = hs.send(ctx, msg)
+	if needSend {
+		if err := h.sendGrantPrompt(ctx, hs, req); err != nil {
+			h.leaveGrantRequest(req, "cancelled")
+			if ctx.Err() != nil {
+				return fault(409, "cancelled", "等待浏览器授权时调用方已取消")
+			}
+			return fault(503, "client_unavailable", "发送浏览器授权请求失败："+err.Error())
+		}
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -117,6 +122,48 @@ func (h *Hub) awaitGrant(ctx context.Context, c Caller, wait time.Duration) erro
 	}
 }
 
+// sendGrantPrompt serializes grantRequest frames on hs.outMu so prompts are
+// sent with the live merged agents list and never reopen an already-ended one.
+// Lock order: hs.outMu -> h.mu.
+func (h *Hub) sendGrantPrompt(ctx context.Context, hs *host, req *grantRequest) error {
+	if err := hs.outMu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer hs.outMu.Unlock()
+
+	h.mu.Lock()
+	if h.host != hs || h.grantReqs[req.ws] != req || req.sentAgents >= len(req.agents) {
+		h.mu.Unlock()
+		return nil
+	}
+	agents := append([]AgentLabel(nil), req.agents...)
+	current := ""
+	if hs.grant != nil {
+		current = hs.grant.workspace
+	}
+	msg := map[string]any{
+		"type":          "grantRequest",
+		"epoch":         hs.epoch,
+		"id":            req.id,
+		"workspace":     req.ws,
+		"workspaceName": req.wsName,
+		"agents":        agents,
+		"current":       current,
+	}
+	h.mu.Unlock()
+
+	if err := hs.send(ctx, msg); err != nil {
+		return err
+	}
+
+	h.mu.Lock()
+	if len(agents) > req.sentAgents {
+		req.sentAgents = len(agents)
+	}
+	h.mu.Unlock()
+	return nil
+}
+
 // leaveGrantRequest: the last waiter gone closes the prompt on the Mac.
 func (h *Hub) leaveGrantRequest(req *grantRequest, reason string) {
 	h.mu.Lock()
@@ -134,6 +181,14 @@ func (h *Hub) leaveGrantRequest(req *grantRequest, reason string) {
 func (h *Hub) cancelGrantPrompt(req *grantRequest, reason string) {
 	hs := req.host
 	if hs == nil {
+		return
+	}
+	hs.outMu.Lock()
+	defer hs.outMu.Unlock()
+	h.mu.Lock()
+	shouldSend := h.host == hs && req.sentAgents > 0
+	h.mu.Unlock()
+	if !shouldSend {
 		return
 	}
 	_ = hs.send(context.Background(), map[string]any{"type": "grantRequestCancel", "epoch": hs.epoch, "id": req.id, "reason": reason})

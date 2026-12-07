@@ -137,57 +137,96 @@ func (s *Service) takeoversFile() string {
 	return filepath.Join(s.StateDir, "phone", "takeovers.json")
 }
 
-// loadTakesLocked reads the saved takeovers once. A restored one counts as
-// left (no pane has the focus yet): it goes back 5 minutes later unless the
-// user comes back to it.
-func (s *Service) loadTakesLocked() {
-	if s.takesReady {
+// LoadTakeovers eagerly reads persisted takeovers from StateDir and reconciles
+// Mac control state. Safe to call multiple times or concurrently.
+func (s *Service) LoadTakeovers() {
+	s.ensureTakesLoaded()
+}
+
+// ensureTakesLoaded loads persisted takeovers once outside takeMu so disk I/O
+// and Mac control reconciliation never block pure in-memory readers.
+func (s *Service) ensureTakesLoaded() {
+	if s.takesLoaded.Load() {
 		return
 	}
-	s.takesReady = true
-	if s.takes == nil {
-		s.takes = map[string]*takeover{}
+	var restored bool
+	s.saveMu.Lock()
+	if !s.takesLoaded.Load() {
+		restored = s.loadTakesUnderSaveMu()
+		s.takesLoaded.Store(true)
 	}
+	s.saveMu.Unlock()
+	if restored {
+		s.syncControl()
+	}
+}
+
+// loadTakesUnderSaveMu reads the saved takeovers file outside takeMu, then
+// populates in-memory state under takeMu. A restored takeover counts as left
+// (no pane has the focus yet): it goes back 5 minutes later unless the user
+// comes back to it. Caller holds saveMu.
+func (s *Service) loadTakesUnderSaveMu() bool {
 	path := s.takeoversFile()
 	if path == "" {
-		return
+		return false
 	}
 	doc, err := takeoversKind.Load(path)
 	if err != nil || doc.Data == nil {
 		if err != nil {
 			log.Printf("phone: 读取接管记录：%v", err)
 		}
-		return
+		return false
 	}
 	var saved savedTakeovers
 	if err := json.Unmarshal(doc.Data, &saved); err != nil {
 		log.Printf("phone: 接管记录无法解析：%v", err)
-		return
+		return false
+	}
+	s.takeMu.Lock()
+	defer s.takeMu.Unlock()
+	if s.takes == nil {
+		s.takes = map[string]*takeover{}
 	}
 	now := s.clock()
+	restored := false
 	for _, e := range saved.Takeovers {
 		if e.Serial != "" && !channel.ValidSerial(e.Serial) {
+			continue
+		}
+		if _, exists := s.takes[e.Serial]; exists {
 			continue
 		}
 		t := &takeover{lastInput: now, awayAt: now, source: takeoverSourceRestored, owners: map[string]bool{"": true}}
 		s.takes[e.Serial] = t
 		s.armLocked(e.Serial, t)
 		s.armHardLocked(e.Serial, t)
+		restored = true
 	}
-	s.syncControlLocked()
+	return restored
 }
 
-// saveTakesLocked writes the current takeovers. A failed write is logged and
-// changes nothing in this serve: the takeover holds, the next write repairs
-// the file.
-func (s *Service) saveTakesLocked() {
+// saveTakes writes the current takeovers under saveMu while snapshotting
+// serials under takeMu. A failed write is logged and changes nothing in this
+// serve: the takeover holds, the next write repairs the file.
+func (s *Service) saveTakes() {
 	path := s.takeoversFile()
 	if path == "" {
 		return
 	}
-	out := savedTakeovers{Version: takeoversKind.Current, Takeovers: make([]savedTakeover, 0, len(s.takes))}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	s.takeMu.Lock()
+	serials := make([]string, 0, len(s.takes))
 	for serial := range s.takes {
-		out.Takeovers = append(out.Takeovers, savedTakeover{serial})
+		serials = append(serials, serial)
+	}
+	s.takeMu.Unlock()
+
+	sort.Strings(serials)
+	out := savedTakeovers{Version: takeoversKind.Current, Takeovers: make([]savedTakeover, len(serials))}
+	for i, serial := range serials {
+		out.Takeovers[i] = savedTakeover{Serial: serial}
 	}
 	if err := takeoversKind.Write(path, out); err != nil {
 		log.Printf("phone: 保存接管记录：%v", err)
@@ -207,37 +246,50 @@ type takeover struct {
 	owners     map[string]bool
 }
 
-// syncControlLocked publishes only per-owner transitions. Releasing one phone
-// or one page cannot drop another owner or another device's hold.
-func (s *Service) syncControlLocked() {
-	if s.controlOn == nil {
-		s.controlOn = map[string]bool{}
-	}
-	next := map[string]bool{}
+// syncControl publishes per-owner transitions under controlMu while
+// snapshotting live owners under takeMu. Releasing one phone or one page
+// cannot drop another owner or another device's hold, and s.Control runs
+// outside takeMu so a slow Mac WebSocket never stalls in-memory readers.
+func (s *Service) syncControl() {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+
+	s.takeMu.Lock()
+	next := make(map[string]bool)
 	for _, t := range s.takes {
 		for owner := range t.owners {
 			next[owner] = true
 		}
 	}
+	s.takeMu.Unlock()
+
+	if s.controlOn == nil {
+		s.controlOn = map[string]bool{}
+	}
+	var off []string
 	for owner := range s.controlOn {
 		if !next[owner] {
-			delete(s.controlOn, owner)
-			if s.Control != nil {
-				s.Control(owner, false)
-			}
+			off = append(off, owner)
 		}
 	}
-	owners := make([]string, 0, len(next))
-	for owner := range next {
-		owners = append(owners, owner)
+	sort.Strings(off)
+	for _, owner := range off {
+		delete(s.controlOn, owner)
+		if s.Control != nil {
+			s.Control(owner, false)
+		}
 	}
-	sort.Strings(owners)
-	for _, owner := range owners {
+	var on []string
+	for owner := range next {
 		if !s.controlOn[owner] {
-			s.controlOn[owner] = true
-			if s.Control != nil {
-				s.Control(owner, true)
-			}
+			on = append(on, owner)
+		}
+	}
+	sort.Strings(on)
+	for _, owner := range on {
+		s.controlOn[owner] = true
+		if s.Control != nil {
+			s.Control(owner, true)
 		}
 	}
 }
@@ -310,17 +362,22 @@ func (s *Service) agentDo(ctx context.Context, p Request) (any, error) {
 // serial: an idle takeover goes back to the Agent, a busy one refuses it and
 // tells the pane and the existing attention view that the Agent is waiting.
 func (s *Service) agentMayUse(serial string, caller control.Caller) error {
+	s.ensureTakesLoaded()
 	s.takeMu.Lock()
-	s.loadTakesLocked()
 	now := s.clock()
 	var busy []string
+	anyReleased := false
 	attentionChanged := false
 	for key, t := range s.takes {
 		if !sameDevice(key, serial) {
 			continue
 		}
 		if takeoverDue(t, now, true) {
-			if s.releaseLocked(key) {
+			hadWait, released := s.releaseLocked(key)
+			if released {
+				anyReleased = true
+			}
+			if hadWait {
 				attentionChanged = true
 			}
 			continue
@@ -343,6 +400,10 @@ func (s *Service) agentMayUse(serial string, caller control.Caller) error {
 		refusal = currentTakeover(s.takes[busy[0]], now)
 	}
 	s.takeMu.Unlock()
+	if anyReleased {
+		s.saveTakes()
+		s.syncControl()
+	}
 	if attentionChanged {
 		s.waitingChanged()
 	}
@@ -366,13 +427,13 @@ func (s *Service) waitingChanged() {
 
 // AgentWaits lists the managed run's current phone hand-back waits. The text
 // follows the same clock as refusals; IDs stay stable until hand-back.
+// Pure in-memory read so polling under server run locks never stalls on I/O.
 func (s *Service) AgentWaits(run string) []AgentWait {
 	if run == "" {
 		return nil
 	}
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
-	s.loadTakesLocked()
 	now := s.clock()
 	keys := make([]string, 0, len(s.takes))
 	for key := range s.takes {
@@ -393,9 +454,9 @@ func (s *Service) AgentWaits(run string) []AgentWait {
 // deviceTakeovers takes one read-only snapshot for a device list. If both a
 // default and an explicit hold match, the later hand-back is the useful one.
 func (s *Service) deviceTakeovers(serials []string) map[string]TakeoverStatus {
+	s.ensureTakesLoaded()
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
-	s.loadTakesLocked()
 	now := s.clock()
 	out := make(map[string]TakeoverStatus, len(serials))
 	for _, serial := range serials {
@@ -419,15 +480,24 @@ func (s *Service) deviceTakeovers(serials []string) map[string]TakeoverStatus {
 func (s *Service) userInput(serial string) { s.userInputOwner(serial, "") }
 
 func (s *Service) userInputOwner(serial, owner string) {
+	s.ensureTakesLoaded()
 	s.takeMu.Lock()
-	defer s.takeMu.Unlock()
-	s.loadTakesLocked()
-	s.takeLocked(serial, owner, takeoverSourceInput)
+	fresh, ownerAdded := s.takeLocked(serial, owner, takeoverSourceInput)
+	s.takeMu.Unlock()
+	if fresh {
+		s.saveTakes()
+	}
+	if ownerAdded {
+		s.syncControl()
+	}
 }
 
-func (s *Service) takeLocked(serial, owner, source string) {
+func (s *Service) takeLocked(serial, owner, source string) (fresh, ownerAdded bool) {
+	if s.takes == nil {
+		s.takes = map[string]*takeover{}
+	}
 	t := s.takes[serial]
-	fresh := t == nil
+	fresh = t == nil
 	if fresh {
 		t = &takeover{owners: map[string]bool{}}
 		s.takes[serial] = t
@@ -435,7 +505,10 @@ func (s *Service) takeLocked(serial, owner, source string) {
 	if t.owners == nil {
 		t.owners = map[string]bool{}
 	}
-	t.owners[owner] = true
+	if !t.owners[owner] {
+		t.owners[owner] = true
+		ownerAdded = true
+	}
 	t.lastInput = s.clock()
 	t.source = source
 	t.awayAt = time.Time{}
@@ -447,17 +520,14 @@ func (s *Service) takeLocked(serial, owner, source string) {
 		t.hardTimer.Stop()
 		t.hardTimer = nil
 	}
-	if fresh {
-		s.saveTakesLocked()
-	}
-	s.syncControlLocked()
 	s.armHardLocked(serial, t)
+	return fresh, ownerAdded
 }
 
-func (s *Service) releaseLocked(serial string) bool {
+func (s *Service) releaseLocked(serial string) (hadWait, released bool) {
 	t := s.takes[serial]
 	if t == nil {
-		return false
+		return false, false
 	}
 	if t.timer != nil {
 		t.timer.Stop()
@@ -466,21 +536,42 @@ func (s *Service) releaseLocked(serial string) bool {
 		t.hardTimer.Stop()
 	}
 	delete(s.takes, serial)
-	s.saveTakesLocked()
-	s.syncControlLocked()
-	return t.waitingRun != ""
+	return t.waitingRun != "", true
+}
+
+func (s *Service) release(serial string) {
+	s.ensureTakesLoaded()
+	s.takeMu.Lock()
+	hadWait, released := s.releaseLocked(serial)
+	s.takeMu.Unlock()
+	if released {
+		s.saveTakes()
+		s.syncControl()
+	}
+	if hadWait {
+		s.waitingChanged()
+	}
 }
 
 func (s *Service) releaseAllTakeovers() {
+	s.ensureTakesLoaded()
 	s.takeMu.Lock()
-	s.loadTakesLocked()
+	anyReleased := false
 	attentionChanged := false
 	for serial := range s.takes {
-		if s.releaseLocked(serial) {
+		hadWait, released := s.releaseLocked(serial)
+		if released {
+			anyReleased = true
+		}
+		if hadWait {
 			attentionChanged = true
 		}
 	}
 	s.takeMu.Unlock()
+	if anyReleased {
+		s.saveTakes()
+		s.syncControl()
+	}
 	if attentionChanged {
 		s.waitingChanged()
 	}
@@ -490,9 +581,9 @@ func (s *Service) releaseAllTakeovers() {
 // has it again), and arms the hand-back for 5 minutes after the later of the
 // last input and leaving.
 func (s *Service) away(serial string, away bool) {
+	s.ensureTakesLoaded()
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
-	s.loadTakesLocked()
 	t := s.takes[serial]
 	if t == nil {
 		return
@@ -544,28 +635,36 @@ func (s *Service) armHardLocked(serial string, t *takeover) {
 }
 
 func (s *Service) expireTakeoverHard(serial string) {
+	s.ensureTakesLoaded()
 	s.takeMu.Lock()
-	s.loadTakesLocked()
-	attentionChanged := false
+	var hadWait, released bool
 	if t := s.takes[serial]; t != nil && s.clock().Sub(t.lastInput) >= takeoverHardIdle {
-		attentionChanged = s.releaseLocked(serial)
+		hadWait, released = s.releaseLocked(serial)
 	}
 	s.takeMu.Unlock()
-	if attentionChanged {
+	if released {
+		s.saveTakes()
+		s.syncControl()
+	}
+	if hadWait {
 		s.waitingChanged()
 	}
 }
 
 // expireTakeover is the away timer: hand back if the rule still says so.
 func (s *Service) expireTakeover(serial string) {
+	s.ensureTakesLoaded()
 	s.takeMu.Lock()
-	s.loadTakesLocked()
-	attentionChanged := false
+	var hadWait, released bool
 	if t := s.takes[serial]; t != nil && takeoverDue(t, s.clock(), false) {
-		attentionChanged = s.releaseLocked(serial)
+		hadWait, released = s.releaseLocked(serial)
 	}
 	s.takeMu.Unlock()
-	if attentionChanged {
+	if released {
+		s.saveTakes()
+		s.syncControl()
+	}
+	if hadWait {
 		s.waitingChanged()
 	}
 }
@@ -595,19 +694,19 @@ func (s *Service) handleTakeover(w http.ResponseWriter, r *http.Request) {
 	}
 	switch body.Action {
 	case "take":
+		s.ensureTakesLoaded()
 		owner := pageControlOwner(r)
 		s.takeMu.Lock()
-		s.loadTakesLocked()
-		s.takeLocked(body.Serial, owner, takeoverSourceButton)
+		fresh, ownerAdded := s.takeLocked(body.Serial, owner, takeoverSourceButton)
 		s.takeMu.Unlock()
-	case "release":
-		s.takeMu.Lock()
-		s.loadTakesLocked()
-		attentionChanged := s.releaseLocked(body.Serial)
-		s.takeMu.Unlock()
-		if attentionChanged {
-			s.waitingChanged()
+		if fresh {
+			s.saveTakes()
 		}
+		if ownerAdded {
+			s.syncControl()
+		}
+	case "release":
+		s.release(body.Serial)
 	case "away", "back":
 		s.away(body.Serial, body.Action == "away")
 	default:
@@ -615,7 +714,6 @@ func (s *Service) handleTakeover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.takeMu.Lock()
-	s.loadTakesLocked()
 	t := s.takes[body.Serial]
 	out := map[string]any{"serial": body.Serial, "active": t != nil, "agentWaiting": t != nil && t.waiting}
 	s.takeMu.Unlock()

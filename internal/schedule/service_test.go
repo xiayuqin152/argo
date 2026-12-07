@@ -777,3 +777,77 @@ func TestStartAndRunNowRaceWithClose(t *testing.T) {
 		svc.Close()
 	}
 }
+
+func TestSnapshotReusesNextSlotCacheWithoutMutating(t *testing.T) {
+	f := newFixture(t)
+	it := agentItem("缓存复用")
+	it.Cron = "0 9 * * *"
+	created := f.create(it)
+	f.enable(created.ID)
+
+	// Warm s.nexts via Tick at 10:30 UTC (next slot is tomorrow 09:00 UTC).
+	cursor := f.clk.Now()
+	f.svc.Tick(cursor)
+	scansBefore := f.scans()
+	if scansBefore == 0 {
+		t.Fatal("expected Tick to warm s.nexts")
+	}
+
+	// Replace cached.at with a sentinel inside (cursor, tomorrow 09:00) so we can
+	// prove Snapshot reuses s.nexts when expr, cursor, and Location match.
+	sentinel := cursor.Add(2 * time.Hour)
+	f.svc.mu.Lock()
+	f.svc.nexts[created.ID] = nextSlot{expr: it.Cron, cursor: cursor, at: sentinel, ok: true}
+	f.svc.mu.Unlock()
+
+	// Case 1: now == cursor (!base.After(cursor)) -> returns copy of cached.at.
+	snap1 := f.svc.Snapshot()
+	if len(snap1.Items) != 1 || snap1.Items[0].NextRun == nil || !snap1.Items[0].NextRun.Equal(sentinel) {
+		t.Fatalf("now==cursor NextRun = %v, want sentinel %v", snap1.Items[0].NextRun, sentinel)
+	}
+	// Mutating the returned pointer must not mutate the cache.
+	*snap1.Items[0].NextRun = sentinel.Add(time.Hour)
+
+	// Case 2: cursor < now < cached.at (base.After(cursor) && cached.at.After(base)) -> reuses cache.
+	f.clk.Set(cursor.Add(time.Hour))
+	snap2 := f.svc.Snapshot()
+	if snap2.Items[0].NextRun == nil || !snap2.Items[0].NextRun.Equal(sentinel) {
+		t.Fatalf("cursor<now<cached.at NextRun = %v, want sentinel %v", snap2.Items[0].NextRun, sentinel)
+	}
+
+	// Case 3: base >= cached.at -> falls back to Cron.Next without mutating s.nexts or s.nextScans.
+	f.clk.Set(sentinel)
+	snap3 := f.svc.Snapshot()
+	wantReal := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	if snap3.Items[0].NextRun == nil || !snap3.Items[0].NextRun.Equal(wantReal) {
+		t.Fatalf("now>=cached.at NextRun = %v, want %v", snap3.Items[0].NextRun, wantReal)
+	}
+
+	// Case 4: mismatched Location -> falls back without reusing UTC cache.
+	locPlus8 := time.FixedZone("UTC+8", 8*3600)
+	f.clk.Set(cursor.In(locPlus8))
+	snap4 := f.svc.Snapshot()
+	if snap4.Items[0].NextRun == nil || snap4.Items[0].NextRun.Location() != locPlus8 {
+		t.Fatalf("mismatched location NextRun = %v, want location %v", snap4.Items[0].NextRun, locPlus8)
+	}
+
+	// Case 5: !cached.ok with !base.After(cursor) -> returns nil without mutating cache.
+	f.clk.Set(cursor)
+	f.svc.mu.Lock()
+	f.svc.nexts[created.ID] = nextSlot{expr: it.Cron, cursor: cursor, ok: false}
+	f.svc.mu.Unlock()
+	if got := f.svc.Snapshot().Items[0].NextRun; got != nil {
+		t.Fatalf("!cached.ok NextRun = %v, want nil", got)
+	}
+
+	// Verify Snapshot never mutated s.nextScans or overwrote s.nexts.
+	if f.scans() != scansBefore {
+		t.Fatalf("Snapshot mutated nextScans: %d -> %d", scansBefore, f.scans())
+	}
+	f.svc.mu.Lock()
+	cached := f.svc.nexts[created.ID]
+	f.svc.mu.Unlock()
+	if cached.ok || !cached.cursor.Equal(cursor) {
+		t.Fatalf("Snapshot mutated s.nexts: %+v", cached)
+	}
+}
