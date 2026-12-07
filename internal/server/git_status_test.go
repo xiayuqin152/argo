@@ -1224,3 +1224,107 @@ func TestGitStatusStampInvalidateBoundsAndConcurrency(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestGitStatusFlightStartStampPreventsStaleWaiter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("waiter joining after ref-only stamp change recomputes instead of returning pre-push status", func(t *testing.T) {
+		c := newGitStatusCache()
+		root := fakeWorkTree(t)
+		branchRef := filepath.Join(root, ".git", "refs", "heads", "main")
+		if err := os.WriteFile(branchRef, []byte("1111111111111111111111111111111111111111\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		leaderStarted := make(chan struct{})
+		leaderRelease := make(chan struct{})
+		var calls atomic.Int32
+		compute := func(context.Context) gitStatusResult {
+			n := calls.Add(1)
+			if n == 1 {
+				close(leaderStarted)
+				<-leaderRelease
+				return gitStatusResult{found: true, status: &repoStatus{Root: root, Branch: "pre-push"}}
+			}
+			return gitStatusResult{found: true, status: &repoStatus{Root: root, Branch: "post-push"}}
+		}
+
+		leaderCh := make(chan gitStatusResult, 1)
+		go func() {
+			leaderCh <- c.get(context.Background(), root, true, compute)
+		}()
+		<-leaderStarted
+
+		// Ref-only change lands BEFORE waiter arrives (no watch invalidation).
+		if err := os.WriteFile(branchRef, []byte("2222222222222222222222222222222222222222\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(branchRef, later, later); err != nil {
+			t.Fatal(err)
+		}
+
+		waiterCh := make(chan gitStatusResult, 1)
+		go func() {
+			waiterCh <- c.get(context.Background(), root, true, compute)
+		}()
+		// Give waiter time to observe the in-flight leader and block on <-f.done.
+		time.Sleep(25 * time.Millisecond)
+
+		close(leaderRelease)
+		leaderRes := <-leaderCh
+		waiterRes := <-waiterCh
+		if leaderRes.err != nil || leaderRes.status == nil || leaderRes.status.Branch != "pre-push" {
+			t.Fatalf("leader result = %+v", leaderRes)
+		}
+		if waiterRes.err != nil || waiterRes.status == nil || waiterRes.status.Branch != "post-push" {
+			t.Fatalf("waiter received stale pre-push status: %+v", waiterRes)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("compute calls = %d, want 2", calls.Load())
+		}
+	})
+
+	t.Run("cacheable waiter encountering in-flight uncacheable flight retries", func(t *testing.T) {
+		c := newGitStatusCache()
+		root := fakeWorkTree(t)
+
+		leaderStarted := make(chan struct{})
+		leaderRelease := make(chan struct{})
+		var calls atomic.Int32
+		compute := func(context.Context) gitStatusResult {
+			n := calls.Add(1)
+			if n == 1 {
+				close(leaderStarted)
+				<-leaderRelease
+				return gitStatusResult{found: true, status: &repoStatus{Root: root, Branch: "unstamped"}}
+			}
+			return gitStatusResult{found: true, status: &repoStatus{Root: root, Branch: "stamped"}}
+		}
+
+		leaderCh := make(chan gitStatusResult, 1)
+		go func() {
+			leaderCh <- c.get(context.Background(), root, false, compute)
+		}()
+		<-leaderStarted
+
+		waiterCh := make(chan gitStatusResult, 1)
+		go func() {
+			waiterCh <- c.get(context.Background(), root, true, compute)
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		close(leaderRelease)
+		leaderRes := <-leaderCh
+		waiterRes := <-waiterCh
+		if leaderRes.err != nil || leaderRes.status == nil || leaderRes.status.Branch != "unstamped" {
+			t.Fatalf("leader result = %+v", leaderRes)
+		}
+		if waiterRes.err != nil || waiterRes.status == nil || waiterRes.status.Branch != "stamped" {
+			t.Fatalf("cacheable waiter accepted unstamped output: %+v", waiterRes)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("compute calls = %d, want 2", calls.Load())
+		}
+	})
+}

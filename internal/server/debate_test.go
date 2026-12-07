@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/debate"
+	"loom/internal/events"
 	"loom/internal/usagestats"
 )
 
@@ -542,4 +545,172 @@ func TestDebateUserStopsAndSummarises(t *testing.T) {
 	}
 	r.af.turn(r.af.received()[0], "[F1][接受] 已改：加锁") // the author answers after the stop
 	r.settled(1, 1)                                 // and nothing is relayed
+}
+
+type recordDebateSink struct {
+	mu     sync.Mutex
+	frames []debateView
+}
+
+func (s *recordDebateSink) Send(data []byte) bool {
+	var v debateView
+	if json.Unmarshal(data, &v) != nil {
+		return true
+	}
+	s.mu.Lock()
+	s.frames = append(s.frames, v)
+	s.mu.Unlock()
+	return true
+}
+
+func (s *recordDebateSink) End(string, string) {}
+
+func TestDebateFeedOpenPublishOrderingAndResourceCleanup(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &Server{ctx: ctx, cancel: cancel}
+	hub, err := newDebateHub(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.close()
+
+	// Create one running debate.
+	created, err := hub.store.Create(debate.Debate{
+		WS:     "ws-1",
+		Status: debate.StatusRunning,
+		Round:  1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Record token measurement and missing-side grace timestamp.
+	hub.mu.Lock()
+	hub.tokens[created.ID] = time.Now()
+	hub.gone[created.ID+"/author"] = time.Now()
+	hub.mu.Unlock()
+
+	// Concurrently open subscribers while advancing monotonic round numbers and finally stopping.
+	const totalRounds = 40
+	var sinks []*recordDebateSink
+	var subs []events.Subscription
+	var subMu sync.Mutex
+	var openWG sync.WaitGroup
+
+	for range 12 {
+		openWG.Add(1)
+		go func() {
+			defer openWG.Done()
+			for range 5 {
+				sink := &recordDebateSink{}
+				sub, oerr := (debateFeed{hub: hub}).Open(events.Request{}, sink)
+				if oerr != nil {
+					t.Errorf("debateFeed.Open: %v", oerr)
+					return
+				}
+				subMu.Lock()
+				sinks = append(sinks, sink)
+				subs = append(subs, sub)
+				subMu.Unlock()
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+
+	for round := 2; round <= totalRounds; round++ {
+		unlock := hub.lock(created.ID)
+		_, uerr := hub.store.Update(created.ID, func(d *debate.Debate) error {
+			d.Round = round
+			return nil
+		})
+		unlock()
+		if uerr != nil {
+			t.Fatal(uerr)
+		}
+	}
+	openWG.Wait()
+
+	// Final terminal transition via finish().
+	unlock := hub.lock(created.ID)
+	cur, ok := hub.store.Get(created.ID)
+	if !ok {
+		unlock()
+		t.Fatal("debate missing")
+	}
+	if err := hub.finish(cur, debate.StopUser, "", time.Now()); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	// Verify every subscriber observed strictly non-decreasing rounds and received the final stopped state.
+	for idx, sink := range sinks {
+		sink.mu.Lock()
+		frames := append([]debateView(nil), sink.frames...)
+		sink.mu.Unlock()
+		if len(frames) == 0 {
+			t.Fatalf("subscriber %d received 0 frames", idx)
+		}
+		maxRound := 0
+		sawStopped := false
+		for _, f := range frames {
+			if f.ID != created.ID {
+				continue
+			}
+			if sawStopped && f.Status != debate.StatusStopped {
+				t.Fatalf("subscriber %d got stale non-stopped frame %+v after stopped", idx, f)
+			}
+			if f.Round < maxRound {
+				t.Fatalf("subscriber %d got stale round %d after round %d", idx, f.Round, maxRound)
+			}
+			maxRound = f.Round
+			if f.Status == debate.StatusStopped {
+				sawStopped = true
+			}
+		}
+		if !sawStopped || maxRound != totalRounds {
+			t.Fatalf("subscriber %d missed terminal update: sawStopped=%v maxRound=%d", idx, sawStopped, maxRound)
+		}
+	}
+	for _, sub := range subs {
+		sub.Close()
+	}
+
+	// Verify h.tokens, h.gone, and h.locks are all cleaned up after terminal transition.
+	hub.mu.Lock()
+	_, hasToken := hub.tokens[created.ID]
+	_, hasGoneAuthor := hub.gone[created.ID+"/author"]
+	hub.mu.Unlock()
+	if hasToken {
+		t.Fatal("h.tokens still held entry for terminal debate")
+	}
+	if hasGoneAuthor {
+		t.Fatal("h.gone still held entry after finish()")
+	}
+	if hub.locks.has(created.ID) {
+		t.Fatal("h.locks leaked entry after unlock")
+	}
+
+	// Verify publish does NOT delete h.gone (post-stop OutVerdict grace needs it).
+	hub.mu.Lock()
+	hub.gone[created.ID+"/reviewer"] = time.Now()
+	hub.mu.Unlock()
+	hub.publish(debate.Debate{ID: created.ID, Status: debate.StatusStopped})
+	hub.mu.Lock()
+	_, keptGone := hub.gone[created.ID+"/reviewer"]
+	hub.mu.Unlock()
+	if !keptGone {
+		t.Fatal("publish unexpectedly deleted h.gone needed for post-stop OutVerdict grace")
+	}
+
+	// Verify Open on a closed hub returns unavailable error instead of registering sub.
+	hub.close()
+	if _, err := (debateFeed{hub: hub}).Open(events.Request{}, &recordDebateSink{}); err == nil {
+		t.Fatal("Open on closed debateHub succeeded, want error")
+	}
 }

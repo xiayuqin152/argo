@@ -1,14 +1,20 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 )
 
@@ -412,6 +418,276 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		})
 		if !reloaded {
 			t.Fatal("fresh clearManualSession did not invalidate cached session")
+		}
+	})
+
+	t.Run("claude cache hit refreshes process status and invalidates on sessionId switch", func(t *testing.T) {
+		configDir := t.TempDir()
+		cwd := t.TempDir()
+		cmd := exec.Command("sleep", "60")
+		cmd.Dir = cwd
+		cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+configDir)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				cmd.Process.Kill()
+				cmd.Wait()
+			}
+		})
+		pid := cmd.Process.Pid
+		start := providers.ProcessStart(pid)
+		if start == "" {
+			t.Fatal("could not read process start")
+		}
+		procStart := start
+		if runtime.GOOS == "darwin" {
+			st, ok := procid.Started(start)
+			if !ok {
+				t.Fatal("could not decode process start time")
+			}
+			procStart = st.UTC().Format(time.ANSIC)
+		}
+		sidA := "11111111-2222-4333-8444-aaaaaaaaaaaa"
+		sidB := "11111111-2222-4333-8444-bbbbbbbbbbbb"
+		sessFile := filepath.Join(configDir, "sessions", fmt.Sprint(pid)+".json")
+		writeSess := func(sid, status string, at time.Time) {
+			t.Helper()
+			if err := os.MkdirAll(filepath.Dir(sessFile), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			b, err := json.Marshal(map[string]any{
+				"pid":             pid,
+				"procStart":       procStart,
+				"sessionId":       sid,
+				"cwd":             cwd,
+				"status":          status,
+				"statusUpdatedAt": at.UnixMilli(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sessFile, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		t2 := t1.Add(5 * time.Second)
+		writeSess(sidA, "busy", t1)
+		procs := []providers.ForegroundProcess{{PID: pid, Start: start, Name: "claude", Argv: []string{"claude"}, CWD: cwd}}
+
+		var c terminalObservations
+		loads := 0
+		load := func() (providers.ManualSession, bool) {
+			loads++
+			return providers.BindManualSessionWithManaged("claude", procs)
+		}
+		got, ok := c.manualSession(base, "claude", pid, start, load)
+		if !ok || got.ID != sidA || got.ProcessStatus != "busy" || !got.ProcessStatusAt.Equal(t1) || loads != 1 {
+			t.Fatalf("initial bind = %+v ok=%v loads=%d", got, ok, loads)
+		}
+		// Flip busy -> idle in sessions/<pid>.json; cache hit must reflect immediately with 0 loads.
+		writeSess(sidA, "idle", t2)
+		got, ok = c.manualSession(base, "claude", pid, start, load)
+		if !ok || got.ID != sidA || got.ProcessStatus != "idle" || !got.ProcessStatusAt.Equal(t2) || loads != 1 {
+			t.Fatalf("busy->idle refresh = %+v ok=%v loads=%d, want idle with loads=1", got, ok, loads)
+		}
+		// Switch sessionId A -> B; cache must invalidate immediately and trigger load.
+		writeSess(sidB, "busy", t2.Add(time.Second))
+		got, ok = c.manualSession(base, "claude", pid, start, load)
+		if !ok || got.ID != sidB || got.ProcessStatus != "busy" || loads != 2 {
+			t.Fatalf("sessionId switch = %+v ok=%v loads=%d, want sidB with loads=2", got, ok, loads)
+		}
+	})
+}
+
+func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	base := ptyd.Info{ID: "t-iso", PID: 1, Cols: 80, Rows: 24, InputAt: now, OutputAt: now}
+
+	for _, wantErr := range []bool{false, true} {
+		name := "overlapping K1+K1+K2 success"
+		if wantErr {
+			name = "overlapping K1+K1+K2 error"
+		}
+		t.Run(name, func(t *testing.T) {
+			old := resumeScreen
+			defer func() { resumeScreen = old }()
+
+			k1 := base
+			k2 := base
+			k2.OutputAt = now.Add(time.Second)
+
+			k1Started := make(chan struct{})
+			k1Release := make(chan struct{})
+			k2Started := make(chan struct{})
+			k2Release := make(chan struct{})
+			var call atomic.Int32
+			errK1 := errors.New("k1 failed")
+
+			resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+				n := call.Add(1)
+				if n == 1 {
+					close(k1Started)
+					<-k1Release
+					if wantErr {
+						return ptyd.Screen{}, errK1
+					}
+					return ptyd.Screen{Lines: []string{"screen-k1"}}, nil
+				}
+				close(k2Started)
+				<-k2Release
+				return ptyd.Screen{Lines: []string{"screen-k2"}}, nil
+			}
+
+			s := new(Server)
+			type res struct {
+				sc  ptyd.Screen
+				err error
+			}
+			ch1a := make(chan res, 1)
+			ch1b := make(chan res, 1)
+			ch2 := make(chan res, 1)
+
+			go func() { sc, err := s.manualScreen(k1); ch1a <- res{sc, err} }()
+			<-k1Started
+			// Second caller joins K1 flight.
+			go func() { sc, err := s.manualScreen(k1); ch1b <- res{sc, err} }()
+			time.Sleep(15 * time.Millisecond)
+			// Newer key K2 starts and replaces o.screenFlight.
+			go func() { sc, err := s.manualScreen(k2); ch2 <- res{sc, err} }()
+			<-k2Started
+
+			// Finish K2 FIRST, then finish slower K1 AFTER K2.
+			close(k2Release)
+			r2 := <-ch2
+			if r2.err != nil || len(r2.sc.Lines) != 1 || r2.sc.Lines[0] != "screen-k2" {
+				t.Fatalf("K2 result = %+v", r2)
+			}
+			close(k1Release)
+			r1a, r1b := <-ch1a, <-ch1b
+			if wantErr {
+				if !errors.Is(r1a.err, errK1) || !errors.Is(r1b.err, errK1) {
+					t.Fatalf("K1 callers lost error: r1a=%+v r1b=%+v", r1a, r1b)
+				}
+			} else {
+				if r1a.err != nil || len(r1a.sc.Lines) != 1 || r1a.sc.Lines[0] != "screen-k1" {
+					t.Fatalf("K1 leader = %+v", r1a)
+				}
+				if r1b.err != nil || len(r1b.sc.Lines) != 1 || r1b.sc.Lines[0] != "screen-k1" {
+					t.Fatalf("K1 waiter got clobbered result: %+v", r1b)
+				}
+			}
+			// Cache must still hold K2 (slower K1 must not overwrite K2).
+			if cached, ok := s.peekManualScreen(k2); !ok || len(cached.Lines) != 1 || cached.Lines[0] != "screen-k2" {
+				t.Fatalf("K2 cache overwritten after slower K1 finished: ok=%v cached=%+v", ok, cached)
+			}
+		})
+	}
+
+	t.Run("slower older InputAt flight finishing after newer InputAt does not overwrite cache", func(t *testing.T) {
+		old := resumeScreen
+		defer func() { resumeScreen = old }()
+		older := base
+		newer := base
+		newer.InputAt = now.Add(time.Second)
+
+		olderStarted := make(chan struct{})
+		olderRelease := make(chan struct{})
+		var n atomic.Int32
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			if n.Add(1) == 1 {
+				close(olderStarted)
+				<-olderRelease
+				return ptyd.Screen{Lines: []string{"older-input"}}, nil
+			}
+			return ptyd.Screen{Lines: []string{"newer-input"}}, nil
+		}
+		s := new(Server)
+		olderDone := make(chan struct{})
+		go func() {
+			defer close(olderDone)
+			_, _ = s.manualScreen(older)
+		}()
+		<-olderStarted
+		sc, err := s.manualScreen(newer)
+		if err != nil || len(sc.Lines) != 1 || sc.Lines[0] != "newer-input" {
+			t.Fatalf("newer = %+v %v", sc, err)
+		}
+		close(olderRelease)
+		<-olderDone
+		if cached, ok := s.peekManualScreen(newer); !ok || len(cached.Lines) != 1 || cached.Lines[0] != "newer-input" {
+			t.Fatalf("newer InputAt cache overwritten: ok=%v cached=%+v", ok, cached)
+		}
+	})
+
+	t.Run("same-timestamp Cols/Rows/PID updates cache and noteLiveScreen repopulates", func(t *testing.T) {
+		old := resumeScreen
+		defer func() { resumeScreen = old }()
+		label := "v1"
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			return ptyd.Screen{Lines: []string{label}}, nil
+		}
+		s := new(Server)
+		if _, err := s.manualScreen(base); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			mut  func(ptyd.Info) ptyd.Info
+		}{
+			{"cols", func(i ptyd.Info) ptyd.Info { i.Cols = 120; return i }},
+			{"rows", func(i ptyd.Info) ptyd.Info { i.Rows = 40; return i }},
+			{"pid", func(i ptyd.Info) ptyd.Info { i.PID = 99; return i }},
+		} {
+			label = "updated-" + tc.name
+			info := tc.mut(base)
+			if _, err := s.manualScreen(info); err != nil {
+				t.Fatal(err)
+			}
+			if cached, ok := s.peekManualScreen(info); !ok || len(cached.Lines) != 1 || cached.Lines[0] != label {
+				t.Fatalf("same-timestamp %s did not update cache: ok=%v cached=%+v", tc.name, ok, cached)
+			}
+			// noteLiveScreen invalidates when screen differs, allowing repopulation.
+			s.terminalObservations.noteLiveScreen(info.ID, ptyd.Screen{Lines: []string{"live-diff"}})
+			if _, ok := s.peekManualScreen(info); ok {
+				t.Fatalf("noteLiveScreen did not clear cache for %s", tc.name)
+			}
+			label = "repop-" + tc.name
+			if _, err := s.manualScreen(info); err != nil {
+				t.Fatal(err)
+			}
+			if cached, ok := s.peekManualScreen(info); !ok || len(cached.Lines) != 1 || cached.Lines[0] != label {
+				t.Fatalf("cache did not repopulate after noteLiveScreen for %s: ok=%v cached=%+v", tc.name, ok, cached)
+			}
+		}
+	})
+
+	t.Run("zero OutputAt does not evict or overwrite cached non-zero OutputAt screen", func(t *testing.T) {
+		old := resumeScreen
+		defer func() { resumeScreen = old }()
+		var n atomic.Int32
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			if n.Add(1) == 1 {
+				return ptyd.Screen{Lines: []string{"cached-valid"}}, nil
+			}
+			return ptyd.Screen{Lines: []string{"zero-output"}}, nil
+		}
+		s := new(Server)
+		if _, err := s.manualScreen(base); err != nil {
+			t.Fatal(err)
+		}
+		zero := base
+		zero.OutputAt = time.Time{}
+		if sc, err := s.manualScreen(zero); err != nil || len(sc.Lines) != 1 || sc.Lines[0] != "zero-output" {
+			t.Fatalf("zero OutputAt call = %+v %v", sc, err)
+		}
+		if cached, ok := s.peekManualScreen(base); !ok || len(cached.Lines) != 1 || cached.Lines[0] != "cached-valid" {
+			t.Fatalf("zero OutputAt evicted valid cache: ok=%v cached=%+v", ok, cached)
 		}
 	})
 }

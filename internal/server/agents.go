@@ -515,6 +515,69 @@ func (h *agentHub) team(run, terminal string) (teamView, error) {
 	return v, err
 }
 
+// teamForDigest projects a run's teamView for digestAgents without inserting
+// non-resident historical runs into h.runs or mutating e.files/h.filesGen/
+// h.wake/h.searches.
+func (h *agentHub) teamForDigest(m model.Manifest, now time.Time) (teamView, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	projectView := func(manifest model.Manifest, snap model.Snapshot, metadata map[string]providers.TaskMeta, track state.Tracker) teamView {
+		project := ""
+		if h.s != nil {
+			project = h.s.projectName(manifest.WorkspaceID)
+		}
+		v := buildTeamView(manifest, "", snap, now, project, metadata, false)
+		v.Revision = shortRevision(snap.Revision)
+		raw := state.Of(snap, track.ResetAt, now)
+		v.View, v.evidenceAt = track.Update(raw, now), raw.At
+		v.View = handedView(v.View, v.HandedTo)
+		v.observed = raw
+		v.processExited = snap.ProcessExited
+		applyWakeup(&v, now)
+		return v
+	}
+
+	h.mu.Lock()
+	e := h.runs[m.ID]
+	h.mu.Unlock()
+
+	var v teamView
+	if e != nil {
+		if !e.loaded() {
+			h.readAll(e)
+			<-e.ready
+		}
+		e.mu.Lock()
+		if h.s != nil && time.Since(e.loadedAt) >= time.Duration(h.s.loadEvery.Load()) {
+			h.refresh(e)
+		}
+		v = projectView(e.manifest, e.snap, e.metadata, e.track)
+		e.mu.Unlock()
+	} else {
+		if _, err := store.Dir(m.ID); err != nil {
+			return teamView{}, errNoAgent
+		}
+		l := h.teams.Loader()
+		snap := (*wholeLoad.Load())(l, m)
+		var track state.Tracker
+		var marks agentMarks
+		if err := store.Read(m.ID, marksFile, &marks); err == nil {
+			track.SeenAt, track.ResetAt = marks.SeenAt, marks.ResetAt
+		}
+		v = projectView(m, snap, l.TaskMetadata(), track)
+	}
+	if h.s != nil {
+		if h.s.PhoneWaits != nil {
+			v = withPhoneWaits(v, m.ID, h.s.PhoneWaits(m.ID))
+		}
+		if h.s.BrowserAsks != nil {
+			v = withBrowserAsks(v, m.ID, h.s.BrowserAsks(m.ID))
+		}
+	}
+	return v, nil
+}
+
 // teamWithProcess is the run's team view with lead Process populated, without
 // detail-only disk reads.
 func (h *agentHub) teamWithProcess(run, terminal string) (teamView, error) {
@@ -1598,6 +1661,24 @@ func (h *agentHub) launchOf(run string) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.manifest.LaunchID
+}
+
+// residentWorkspace returns the workspace id of a run already resident in the
+// hub without inserting non-resident runs or waiting on transcript loads.
+func (h *agentHub) residentWorkspace(run string) (string, bool) {
+	if h == nil || run == "" {
+		return "", false
+	}
+	h.mu.Lock()
+	e := h.runs[run]
+	h.mu.Unlock()
+	if e == nil {
+		return "", false
+	}
+	e.mu.Lock()
+	ws := e.manifest.WorkspaceID
+	e.mu.Unlock()
+	return ws, true
 }
 
 // observedAtPTY includes a CLI the API saw working between two poll ticks.

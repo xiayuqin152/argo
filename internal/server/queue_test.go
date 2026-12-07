@@ -969,3 +969,128 @@ func TestRenameReachesTheCLI(t *testing.T) {
 }
 
 func asString(v any) string { s, _ := v.(string); return s }
+
+func TestQueueLazyTranscriptPathResolution(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	_, m := notificationAgent(t, e, ws, root)
+	transcript := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
+
+	line1 := `{"type":"user","uuid":"u1","message":{"content":"first"}}` + "\n"
+	write(t, transcript, line1)
+	eof1 := int64(len(line1))
+
+	// 1. targetOf must NOT resolve transcriptPath eagerly.
+	terms, err := e.s.agentTerminals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt, err := e.s.queue.targetOf(m.ID, terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tgt.transcriptResolved || tgt.transcriptPath != "" {
+		t.Fatalf("targetOf eagerly resolved transcript: resolved=%v path=%q", tgt.transcriptResolved, tgt.transcriptPath)
+	}
+	if tgt.manifest.ID != m.ID {
+		t.Fatalf("targetOf did not store manifest: got %q, want %q", tgt.manifest.ID, m.ID)
+	}
+
+	// Verify preWriteTranscriptEOF resolves lazily once and re-stats EOF on every call,
+	// including when t.manifest.ID is empty (ManifestReadOnly fallback).
+	tgtFallback := target{run: m.ID}
+	if off, ok := tgtFallback.preWriteTranscriptEOF(); !ok || off != eof1 || !tgtFallback.transcriptResolved {
+		t.Fatalf("fallback preWriteTranscriptEOF = (%d, %v) resolved=%v, want (%d, true)", off, ok, tgtFallback.transcriptResolved, eof1)
+	}
+	line2 := `{"type":"assistant","uuid":"a1","message":{"content":"reply"}}` + "\n"
+	write(t, transcript, line1+line2)
+	eof2 := int64(len(line1) + len(line2))
+	if off, ok := tgtFallback.preWriteTranscriptEOF(); !ok || off != eof2 {
+		t.Fatalf("second preWriteTranscriptEOF did not re-stat EOF: (%d, %v), want (%d, true)", off, ok, eof2)
+	}
+
+	// 2. GET /queue and working deliverReady leave targetOf unresolved and deliver 0.
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Working })
+	var qv queueView
+	e.api(http.MethodGet, "/api/agents/"+m.ID+"/queue", nil, &qv)
+	var enq1 DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{"text": "queued-1", "submit": true, "when": "queue"}, &enq1)
+	if enq1.Item == nil {
+		t.Fatalf("expected queued item 1: %+v", enq1)
+	}
+	if n, err := e.s.queue.deliverReady(m.ID, terms); err != nil || n != 0 {
+		t.Fatalf("working deliverReady = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// 3. sendQueueItem captures accurate pre-write EOF (eof2).
+	var sendRes DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue/"+enq1.Item.ID+"/send", nil, &sendRes)
+	if !sendRes.Delivered || sendRes.Queue.SentOffsets[enq1.Item.ID] != eof2 {
+		t.Fatalf("sendQueueItem sentOffset = %d (delivered=%v), want %d", sendRes.Queue.SentOffsets[enq1.Item.ID], sendRes.Delivered, eof2)
+	}
+
+	// 4. flushQueue captures updated pre-write EOF (eof3).
+	line3 := `{"type":"user","uuid":"u2","message":{"content":"second"}}` + "\n"
+	write(t, transcript, line1+line2+line3)
+	eof3 := int64(len(line1) + len(line2) + len(line3))
+	var enq2 DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{"text": "queued-2", "submit": true, "when": "queue"}, &enq2)
+	var flushRes DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue/flush", nil, &flushRes)
+	if !flushRes.Delivered || flushRes.Queue.SentOffsets[enq2.Item.ID] != eof3 {
+		t.Fatalf("flushQueue sentOffset = %d (delivered=%v), want %d", flushRes.Queue.SentOffsets[enq2.Item.ID], flushRes.Delivered, eof3)
+	}
+
+	// 5. Idle deliverReady captures updated pre-write EOF (eof4).
+	line4 := `{"type":"assistant","uuid":"a2","message":{"content":"done"}}` + "\n"
+	write(t, transcript, line1+line2+line3+line4)
+	eof4 := int64(len(line1) + len(line2) + len(line3) + len(line4))
+	var enq3 DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{"text": "queued-3", "submit": true, "when": "queue"}, &enq3)
+	notificationHook(t, m, "Stop", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Done })
+	q, err := e.s.queue.get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.SubmittedAt = time.Time{}
+	q.mu.Unlock()
+	e.s.queue.release(m.ID, q)
+	if n, err := e.s.queue.deliverReady(m.ID, terms); err != nil || n != 1 {
+		t.Fatalf("idle deliverReady = (%d, %v), want (1, nil)", n, err)
+	}
+	qv = getQueue(t, e, m.ID)
+	if qv.SentOffsets[enq3.Item.ID] != eof4 {
+		t.Fatalf("idle deliverReady sentOffset = %d, want %d", qv.SentOffsets[enq3.Item.ID], eof4)
+	}
+
+	// 6. Direct Deliver (idle, auto + User: true -> persistPTY=true) captures updated pre-write EOF (eof5).
+	line5 := `{"type":"user","uuid":"u3","message":{"content":"third"}}` + "\n"
+	write(t, transcript, line1+line2+line3+line4+line5)
+	eof5 := int64(len(line1) + len(line2) + len(line3) + len(line4) + len(line5))
+	q, err = e.s.queue.get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.SubmittedAt = time.Time{}
+	q.mu.Unlock()
+	e.s.queue.release(m.ID, q)
+	directRes, err := e.s.Deliver(m.ID, "direct-now", DeliverOptions{When: "auto", Submit: true, User: true})
+	if err != nil || !directRes.Delivered {
+		t.Fatalf("direct Deliver = %+v %v", directRes, err)
+	}
+	if len(directRes.Queue.Sent) == 0 {
+		t.Fatalf("direct Deliver missing Sent id: %+v", directRes.Queue)
+	}
+	lastID := directRes.Queue.Sent[len(directRes.Queue.Sent)-1]
+	if off, ok := directRes.Queue.SentOffsets[lastID]; !ok || off != eof5 {
+		t.Fatalf("direct Deliver sentOffsets[%s] = (%d, %v), want (%d, true)", lastID, off, ok, eof5)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 	"loom/internal/workspace"
 )
@@ -224,10 +225,10 @@ func (s *Server) StartRaceWatch() {
 // an empty list would tell the shell every race is gone (BG137-01), while a
 // missing one leaves its race state alone.
 func (s *Server) attentionRaces(now time.Time) *[]attentionRace {
-	return s.attentionRacesWith(now, nil, 0, nil, nil)
+	return s.attentionRacesWith(now, nil, nil, nil)
 }
 
-func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, pid int, wsList []workspace.Workspace, wsMap map[string]workspace.Workspace) *[]attentionRace {
+func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, wsList []workspace.Workspace, wsMap map[string]workspace.Workspace) *[]attentionRace {
 	s.races.mu.Lock()
 	scanned := s.races.scanned
 	watching := s.races.watching
@@ -242,6 +243,7 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, p
 	if !scanned {
 		return nil
 	}
+	termsFetched := terms != nil
 	out := []attentionRace{}
 	for _, r := range tallies {
 		if r.Settled {
@@ -261,12 +263,16 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, p
 			}
 		}
 		if r.Run != "" {
-			if terms != nil || wsMap != nil {
-				if wsID, wsName, ok := s.raceRunWorkspace(r.Run, terms, pid, wsMap); ok {
-					v.WS, v.Workspace = wsID, wsName
+			if !termsFetched {
+				termsFetched = true
+				if s.PTY != nil {
+					if list, err := s.PTY.List(); err == nil {
+						terms = latestAgentTerminals(list)
+					}
 				}
-			} else if a, ok := s.AgentNotice(r.Run); ok {
-				v.WS, v.Workspace = a.WS, a.WSName
+			}
+			if wsID, wsName, ok := s.raceRunWorkspace(r.Run, terms, wsMap); ok {
+				v.WS, v.Workspace = wsID, wsName
 			}
 		}
 		if v.WS == "" && r.Repo != "" {
@@ -286,39 +292,31 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, p
 	return &out
 }
 
-func (s *Server) raceRunWorkspace(run string, terms map[string]ptyd.Info, pid int, wsMap map[string]workspace.Workspace) (wsID, wsName string, ok bool) {
-	var info ptyd.Info
-	var infoPtr *ptyd.Info
-	if terms != nil {
-		if found, has := terms[run]; has {
-			info = found
-			infoPtr = &info
-		}
-	} else {
-		fetched, fetchedPID, _ := s.agentCardTerminalsWithPID()
-		if found, has := fetched[run]; has {
-			info = found
-			infoPtr = &info
-			pid = fetchedPID
+func (s *Server) raceRunWorkspace(run string, terms map[string]ptyd.Info, wsMap map[string]workspace.Workspace) (wsID, wsName string, ok bool) {
+	if info, has := terms[run]; has && info.WS != "" {
+		wsID = info.WS
+	}
+	if wsID == "" {
+		if s.agents != nil {
+			if id, found := s.agents.residentWorkspace(run); found {
+				wsID = id
+			} else if m, err := store.ManifestReadOnly(run); err == nil {
+				wsID = m.WorkspaceID
+			}
+		} else if m, err := store.ManifestReadOnly(run); err == nil {
+			wsID = m.WorkspaceID
 		}
 	}
-	v, _, err := s.agents.teamWithInfo(run, info.ID, infoPtr, pid, false)
-	if err != nil {
+	if wsID == "" {
 		return "", "", false
 	}
-	wsID = info.WS
-	if wsID == "" {
-		wsID = v.WS
-	}
-	if wsID != "" {
-		if wsMap != nil {
-			if ws, exists := wsMap[wsID]; exists {
-				wsName = ws.Name
-			}
-		} else if s.WS != nil {
-			if ws, err := s.WS.Get(wsID); err == nil {
-				wsName = ws.Name
-			}
+	if wsMap != nil {
+		if ws, exists := wsMap[wsID]; exists {
+			wsName = ws.Name
+		}
+	} else if s.WS != nil {
+		if ws, err := s.WS.Get(wsID); err == nil {
+			wsName = ws.Name
 		}
 	}
 	return wsID, wsName, true

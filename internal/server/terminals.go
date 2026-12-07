@@ -270,6 +270,11 @@ func unmanagedFallbackTitle(native *model.Snapshot) string {
 	return title
 }
 
+var (
+	unmanagedBindManualSession   = providers.BindManualSessionWithManaged
+	unmanagedEnrichManualSession = providers.EnrichManualSession
+)
+
 // unmanagedIdentity resolves only the foreground CLI engine, display name,
 // proven native session identity, and transcript path without parsing the
 // transcript, settling workflows, or replaying the VT screen.
@@ -283,7 +288,11 @@ func (s *Server) unmanagedIdentity(info ptyd.Info) (engine, process, name string
 		return "", "", "", terminalAgentIdentity{}, ""
 	}
 	name = unmanagedDisplayName(process)
-	ms, ok := providers.BindManualSessionWithManaged(engine, procs, s.managedNativeSessions(info.CwdNow)...)
+	var managed []string
+	if engine == "claude" {
+		managed = s.managedNativeSessions(info.CwdNow)
+	}
+	ms, ok := unmanagedBindManualSession(engine, procs, managed...)
 	if ok {
 		transcript = ms.Transcript
 		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
@@ -301,26 +310,32 @@ type unmanagedNative struct {
 	Snap    *model.Snapshot
 }
 
+type unmanagedReadOpts struct {
+	pollOnly        bool
+	useBindingCache bool
+	wantUsage       bool
+}
+
 // unmanagedRead is unmanagedFrom that also returns the native evidence, for
 // callers that read the conversation itself (the adversarial review). The
 // second result is nil without a proven session.
 func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProcess) (*terminalUnmanaged, *unmanagedNative) {
-	return s.unmanagedReadWithCache(info, procs, false, nil)
+	return s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{wantUsage: true}, nil)
 }
 
 // unmanagedPollRead is the read-only observation used by agentHub.poll(): it
 // reuses terminalObservations' cached manual session binding and never blocks
 // on initial OSC replay or triggers side effects such as compact observation.
 func (s *Server) unmanagedPollRead(info ptyd.Info, procs []providers.ForegroundProcess) *terminalUnmanaged {
-	u, _ := s.unmanagedReadWithCache(info, procs, true, nil)
+	u, _ := s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true, useBindingCache: true}, nil)
 	return u
 }
 
 func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundProcess, pollOnly bool) (*terminalUnmanaged, *unmanagedNative) {
-	return s.unmanagedReadWithCache(info, procs, pollOnly, nil)
+	return s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: pollOnly, useBindingCache: pollOnly, wantUsage: !pollOnly}, nil)
 }
 
-func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.ForegroundProcess, pollOnly bool, runTitles *manualRunTitles) (*terminalUnmanaged, *unmanagedNative) {
+func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.ForegroundProcess, opts unmanagedReadOpts, runTitles *manualRunTitles) (*terminalUnmanaged, *unmanagedNative) {
 	engine, process := providers.UnmanagedProcessEngine(procs)
 	if engine == "" {
 		return nil, nil
@@ -331,16 +346,17 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	}
 	// Learn the command the user typed from the shell's own OSC 133;E line.
 	// ptyd records nothing when the shell did not report it; this never guesses.
-	if !pollOnly {
+	if !opts.pollOnly {
 		if err := providers.LearnStartupCommand(engine, info.LastCommand); err != nil {
 			log.Printf("agent CLI usage: %v", err)
 		}
 	}
 	// A Darwin foreground process has no cwd until it is a confirmed
-	// candidate; read it lazily for that process only, never for the shell.
+	// candidate; read it lazily after binding only if binding did not supply it.
 	owner := ""
 	ownerPID := 0
 	ownerStart := ""
+	ownerAlive := false
 	for _, p := range procs {
 		if e, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); e == engine {
 			owner = signalOwner(p.PID, p.Start)
@@ -348,11 +364,9 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 			if p.Start != "" && providers.ProcessStart(p.PID) != p.Start {
 				break
 			}
+			ownerAlive = true
 			if u.CWD == "" {
 				u.CWD = p.CWD
-			}
-			if u.CWD == "" && !pollOnly {
-				u.CWD = providers.ProcessCWDForStart(p.PID, p.Start)
 			}
 			break
 		}
@@ -362,30 +376,36 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	var proven *unmanagedNative
 	var session providers.ManualSession
 	now := time.Now()
-	seen := s.terminalSignals(info.ID, owner, !pollOnly)
+	seen := s.terminalSignals(info.ID, owner, !opts.pollOnly)
 	var ms providers.ManualSession
 	var ok bool
-	if pollOnly {
-		ms, ok = s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool) {
-			return providers.BindManualSessionWithManaged(engine, procs, s.managedNativeSessions(info.CwdNow)...)
-		})
+	bind := func() (providers.ManualSession, bool) {
+		var managed []string
+		if engine == "claude" {
+			managed = s.managedNativeSessions(info.CwdNow)
+		}
+		return unmanagedBindManualSession(engine, procs, managed...)
+	}
+	if opts.useBindingCache {
+		ms, ok = s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, bind)
 	} else {
 		detectStart := time.Now()
-		ms, ok = providers.DetectManualSession(engine, procs, s.managedNativeSessions(info.CwdNow)...)
+		ms, ok = bind()
 		if ok {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
 		} else {
 			s.terminalObservations.clearManualSession(info.ID, detectStart)
 		}
 	}
+	if ok && ms.CWD != "" {
+		u.CWD = ms.CWD
+	}
+	if u.CWD == "" && !opts.pollOnly && ownerAlive && ownerPID > 0 {
+		u.CWD = providers.ProcessCWDForStart(ownerPID, ownerStart)
+	}
 	if ok {
-		session = ms
-		proven = &unmanagedNative{Session: ms}
 		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
 			u.identity = ms.Identity()
-		}
-		if ms.CWD != "" {
-			u.CWD = ms.CWD
 		}
 		u.Session = &unmanagedSession{Engine: ms.Engine, ID: ms.ID, Binding: ms.Binding, Source: sessionSourceOf(ms.Engine, providers.Binding{SessionID: ms.ID, Transcript: ms.Transcript})}
 		// Expose the same proven process that supplied this observation. A
@@ -393,18 +413,11 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		if u.identity.Valid() {
 			u.Session.Identity = &u.identity
 		}
-		// Model metadata does not depend on token accounting. Without either,
-		// usage stays nil; zero token and window fields continue to mean unknown.
-		if !pollOnly && (ms.HasUsage || ms.Usage.Model != "") {
-			v := usage(ms.Usage)
-			u.Usage = &v
-		}
 		// The bound transcript is read by the managed parsers; until its first
 		// read finished the terminal signals stand alone.
-		if snap, ok := s.manualTails.SnapshotContext(s.ctx, ms); ok {
+		if snap, snapOK := s.manualTails.SnapshotContext(s.ctx, ms); snapOK {
 			settled := s.settleManualWorkflows(snap, ms, info, seen, now)
 			native = &settled
-			proven.Snap = native
 			if len(native.Agents) > 0 {
 				turns := native.Agents[0].UserTurns
 				u.userTurns = len(turns)
@@ -413,10 +426,20 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 				}
 			}
 		}
-		if pollOnly {
+		if !opts.pollOnly {
+			ms = unmanagedEnrichManualSession(ms, opts.wantUsage)
+		}
+		session = ms
+		proven = &unmanagedNative{Session: ms, Snap: native}
+		// Model metadata does not depend on token accounting. Without either,
+		// usage stays nil; zero token and window fields continue to mean unknown.
+		if !opts.pollOnly && opts.wantUsage && (ms.HasUsage || ms.Usage.Model != "") {
+			v := usage(ms.Usage)
+			u.Usage = &v
+		}
+		if opts.pollOnly {
 			// pollOnly must never read ms.Title (which alternates between
-			// DetectManualSession enrich=true and BindManualSessionWithManaged
-			// enrich=false on quietProcessCheck expiry). Resolve solely from
+			// enriched and binding-only sessions). Resolve solely from
 			// native.Title and first-prompt fallback so cache hit == cache miss.
 			if native != nil {
 				if native.Title != "" {
@@ -434,11 +457,13 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 				var localTitles manualRunTitles
 				runTitles = &localTitles
 			}
-			// Precedence: (1) live /rename (ms.TitleManual), (2) prior Argo
-			// manifest.Title via newestRunsBySession, (3) automatic native title,
-			// (4) first-prompt fallback.
+			// Precedence: (1) live /rename (ms.TitleManual or native.TitleManual),
+			// (2) prior Argo manifest.Title via newestRunsBySession, (3) automatic
+			// native title, (4) first-prompt fallback.
 			if ms.TitleManual && ms.Title != "" {
 				u.Title = ms.Title
+			} else if native != nil && native.TitleManual && native.Title != "" {
+				u.Title = native.Title
 			} else if title := runTitles.titleFor(ms); title != "" {
 				u.Title = title
 			} else if ms.Title != "" {
@@ -463,7 +488,7 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	}
 	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
 	gs, u.Ask = s.manualInputState(engine, info, gs, u.Ask, recorded)
-	if pollOnly {
+	if opts.pollOnly {
 		u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
 		return u, proven
 	}
@@ -757,11 +782,13 @@ func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setup
 		// One process-table read serves both: a recognised CLI owns the
 		// keyboard locally, so only a terminal without one can be remote.
 		var runTitles *manualRunTitles
+		opts := unmanagedReadOpts{wantUsage: true}
 		if cache != nil {
 			runTitles = &cache.runTitles
+			opts.useBindingCache = true
 		}
 		procs := s.terminalObservations.foreground(info, runTitles.foregroundReader())
-		if u, _ := s.unmanagedReadWithCache(info, procs, false, runTitles); u != nil {
+		if u, _ := s.unmanagedReadWithCache(info, procs, opts, runTitles); u != nil {
 			v.Unmanaged = u
 		} else {
 			r, proc := remoteOf(procs)

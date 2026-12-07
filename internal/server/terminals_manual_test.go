@@ -1,14 +1,21 @@
 package server
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/procid"
 )
 
 // writeExec writes an executable fixture script.
@@ -524,3 +531,268 @@ func TestTerminalsManualDisplayNameAndFingerprintInvalidation(t *testing.T) {
 	}
 }
 
+func TestTerminalUnmanagedSteadyPollCachingAndRefresh(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	bin := filepath.Join(e.home, "bin")
+
+	// --- Part 1: Codex steady polls reuse cached binding, reflect appended usage/title,
+	// skip wantUsage on /api/attention, and keep getTerminal / unmanagedOf live. ---
+	codexSID := "01a191b3-fd10-7ea1-8ee9-e6ed61769901"
+	rollout := filepath.Join(e.home, ".codex", "sessions", "2026", "12", "01", "rollout-"+codexSID+".jsonl")
+	write(t, rollout, strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"` + codexSID + `","cwd":"` + a + `"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-01T00:00:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":40200},"model_context_window":200000}}}`,
+	}, "\n")+"\n")
+	codexIdx := filepath.Join(e.home, ".codex", "session_index.jsonl")
+	write(t, codexIdx, `{"id":"`+codexSID+`","thread_name":"标题一"}`+"\n")
+	writeExec(t, filepath.Join(bin, "codex"), "#!/bin/sh\nexec 3>>\"$HOME/.codex/sessions/2026/12/01/rollout-$1.jsonl\"\nwhile :; do sleep 1; done\n")
+
+	var codexTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": a}, &codexTerm)
+	e.api(http.MethodPost, "/api/terminals/"+codexTerm.ID+"/input", map[string]any{
+		"data": filepath.Join(bin, "codex") + " " + codexSID + "\n",
+	}, nil)
+	waitUnmanaged(t, e, codexTerm.ID, func(u *terminalUnmanaged) bool {
+		return u.Engine == "codex" && u.Session != nil && u.Usage != nil && u.Title == "标题一"
+	})
+
+	origBind, origEnrich := unmanagedBindManualSession, unmanagedEnrichManualSession
+	t.Cleanup(func() {
+		unmanagedBindManualSession, unmanagedEnrichManualSession = origBind, origEnrich
+	})
+	var bindCalls, enrichUsageTrue, enrichUsageFalse atomic.Int32
+	unmanagedBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+		bindCalls.Add(1)
+		return origBind(engine, procs, managed...)
+	}
+	unmanagedEnrichManualSession = func(s providers.ManualSession, wantUsage bool) providers.ManualSession {
+		if wantUsage {
+			enrichUsageTrue.Add(1)
+		} else {
+			enrichUsageFalse.Add(1)
+		}
+		return origEnrich(s, wantUsage)
+	}
+
+	// Steady GET /api/terminals and GET /api/attention must reuse cached binding (0 bindCalls).
+	var list []terminalView
+	e.api(http.MethodGet, "/api/terminals?ws="+ws, nil, &list)
+	var att struct {
+		Agents []attentionAgent `json:"agents"`
+	}
+	e.api(http.MethodGet, "/api/attention", nil, &att)
+	if bindCalls.Load() != 0 {
+		t.Fatalf("steady list/attention rebound %d times, want 0", bindCalls.Load())
+	}
+	if enrichUsageTrue.Load() != 1 || enrichUsageFalse.Load() != 1 {
+		t.Fatalf("enrich calls usageTrue=%d usageFalse=%d, want 1/1", enrichUsageTrue.Load(), enrichUsageFalse.Load())
+	}
+
+	// Append new usage & title; steady polls must see updates immediately with 0 rebinds.
+	f, err := os.OpenFile(rollout, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"type":"event_msg","timestamp":"2026-12-01T00:00:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":80000},"model_context_window":200000}}}` + "\n")
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, codexIdx, `{"id":"`+codexSID+`","thread_name":"标题二"}`+"\n")
+
+	list = nil
+	e.api(http.MethodGet, "/api/terminals?ws="+ws, nil, &list)
+	var codexView *terminalView
+	for i := range list {
+		if list[i].ID == codexTerm.ID {
+			codexView = &list[i]
+		}
+	}
+	if codexView == nil || codexView.Unmanaged == nil || codexView.Unmanaged.Title != "标题二" || codexView.Unmanaged.Usage == nil || codexView.Unmanaged.Usage.Context != 80000 {
+		t.Fatalf("cached list did not reflect appended usage/title: %+v", codexView)
+	}
+	att.Agents = nil
+	e.api(http.MethodGet, "/api/attention", nil, &att)
+	if len(att.Agents) != 1 || att.Agents[0].Title != "标题二" {
+		t.Fatalf("cached attention did not reflect updated Codex title: %+v", att.Agents)
+	}
+	if bindCalls.Load() != 0 {
+		t.Fatalf("appended usage/title poll triggered %d rebinds, want 0", bindCalls.Load())
+	}
+
+	// getTerminal and unmanagedOf stay live (bypass binding cache).
+	var single terminalView
+	e.api(http.MethodGet, "/api/terminals/"+codexTerm.ID, nil, &single)
+	if bindCalls.Load() != 1 {
+		t.Fatalf("getTerminal bindCalls = %d, want 1", bindCalls.Load())
+	}
+	info, err := e.s.PTY.Get(codexTerm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := e.s.unmanagedOf(info); u == nil || u.Session == nil || u.Session.ID != codexSID {
+		t.Fatalf("unmanagedOf = %+v", u)
+	}
+	if bindCalls.Load() != 2 {
+		t.Fatalf("unmanagedOf bindCalls = %d, want 2", bindCalls.Load())
+	}
+
+	// Stop Codex terminal so Part 2 is isolated.
+	e.api(http.MethodPost, "/api/terminals/"+codexTerm.ID+"/input", map[string]any{"data": "\x03"}, nil)
+	waitNotUnmanaged(t, e, codexTerm.ID)
+
+	// --- Part 2: Claude sessions/<pid>.json busy->idle, sessionId switch, and live /rename precedence ---
+	sidA := "22222222-3333-4444-8555-666666666661"
+	sidB := "22222222-3333-4444-8555-666666666662"
+	pathA := filepath.Join(e.home, ".claude", "projects", providersProjectPath(a), sidA+".jsonl")
+	pathB := filepath.Join(e.home, ".claude", "projects", providersProjectPath(a), sidB+".jsonl")
+	t0 := time.Now().UTC().Add(-2 * time.Minute)
+	write(t, pathA, strings.Join([]string{
+		`{"type":"user","sessionId":"` + sidA + `","cwd":"` + a + `","timestamp":"` + t0.Format(time.RFC3339Nano) + `","message":{"role":"user","content":"first prompt"}}`,
+		`{"type":"assistant","sessionId":"` + sidA + `","cwd":"` + a + `","timestamp":"` + t0.Add(time.Second).Format(time.RFC3339Nano) + `","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+		`{"type":"ai-title","sessionId":"` + sidA + `","aiTitle":"自动标题"}`,
+	}, "\n")+"\n")
+	write(t, pathB, strings.Join([]string{
+		`{"type":"user","sessionId":"` + sidB + `","cwd":"` + a + `","timestamp":"` + t0.Format(time.RFC3339Nano) + `","message":{"role":"user","content":"second session"}}`,
+		`{"type":"assistant","sessionId":"` + sidB + `","cwd":"` + a + `","timestamp":"` + t0.Add(time.Second).Format(time.RFC3339Nano) + `","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}`,
+	}, "\n")+"\n")
+	// Prior Argo manifest title for sidA: should win over ai-title, but LOSE to live /rename (custom-title).
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: "prior-argo-run", Created: t0, CWD: a, WorkspaceID: ws,
+		Title: "旧 Argo 标题", RootSessionID: sidA,
+		Profile: model.Profile{Name: "claude", Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	invalidateNewestRunsCache()
+
+	pidFile := filepath.Join(e.home, "claude.pid")
+	writeExec(t, filepath.Join(bin, "claude"), "#!/bin/sh\necho $$ > \""+pidFile+"\"\nwhile :; do sleep 1; done\n")
+	var claudeTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": a}, &claudeTerm)
+	e.api(http.MethodPost, "/api/terminals/"+claudeTerm.ID+"/input", map[string]any{
+		"data": filepath.Join(bin, "claude") + "\n",
+	}, nil)
+
+	var claudePID int
+	eventually(t, "claude pid file", func() bool {
+		b, err := os.ReadFile(pidFile)
+		if err != nil {
+			return false
+		}
+		_, err = fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &claudePID)
+		return err == nil && claudePID > 0
+	})
+	start := providers.ProcessStart(claudePID)
+	procStart := start
+	if runtime.GOOS == "darwin" {
+		st, ok := procid.Started(start)
+		if !ok {
+			t.Fatal("could not decode process start")
+		}
+		procStart = st.UTC().Format(time.ANSIC)
+	}
+	sessFile := filepath.Join(e.home, ".claude", "sessions", fmt.Sprint(claudePID)+".json")
+	writeClaudeProc := func(sid, status string, at time.Time) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{
+			"pid":             claudePID,
+			"procStart":       procStart,
+			"sessionId":       sid,
+			"cwd":             a,
+			"status":          status,
+			"statusUpdatedAt": at.UnixMilli(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, sessFile, string(b))
+	}
+	busyAt := time.Now().UTC()
+	writeClaudeProc(sidA, "busy", busyAt)
+
+	waitUnmanaged(t, e, claudeTerm.ID, func(u *terminalUnmanaged) bool {
+		return u.Engine == "claude" && u.Session != nil && u.Session.ID == sidA && u.State == "working" && u.Title == "旧 Argo 标题"
+	})
+	bindCalls.Store(0)
+	enrichUsageTrue.Store(0)
+	enrichUsageFalse.Store(0)
+
+	// Flip busy -> idle in sessions/<pid>.json; cached list + attention must see idle immediately without rebinding.
+	writeClaudeProc(sidA, "idle", time.Now().UTC().Add(time.Second))
+	list = nil
+	e.api(http.MethodGet, "/api/terminals?ws="+ws, nil, &list)
+	var cv *terminalView
+	for i := range list {
+		if list[i].ID == claudeTerm.ID {
+			cv = &list[i]
+		}
+	}
+	if cv == nil || cv.Unmanaged == nil || cv.Unmanaged.State != "done" {
+		t.Fatalf("claude busy->idle not reflected on cached list: %+v", cv)
+	}
+	att.Agents = nil
+	e.api(http.MethodGet, "/api/attention", nil, &att)
+	if len(att.Agents) != 1 || att.Agents[0].State != "done" {
+		t.Fatalf("claude busy->idle not reflected on cached attention: %+v", att.Agents)
+	}
+	if bindCalls.Load() != 0 {
+		t.Fatalf("claude busy->idle triggered %d rebinds, want 0", bindCalls.Load())
+	}
+	if enrichUsageTrue.Load() != 1 || enrichUsageFalse.Load() != 1 {
+		t.Fatalf("claude enrich calls usageTrue=%d usageFalse=%d, want 1/1", enrichUsageTrue.Load(), enrichUsageFalse.Load())
+	}
+
+	// Append live /rename (custom-title); BOTH list (wantUsage=true) and attention (wantUsage=false)
+	// must prefer custom-title over the prior Argo manifest title without rebinding.
+	cf, err := os.OpenFile(pathA, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cf.WriteString(`{"type":"custom-title","sessionId":"` + sidA + `","customTitle":"实时改名"}` + "\n")
+	cf.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	list = nil
+	e.api(http.MethodGet, "/api/terminals?ws="+ws, nil, &list)
+	cv = nil
+	for i := range list {
+		if list[i].ID == claudeTerm.ID {
+			cv = &list[i]
+		}
+	}
+	if cv == nil || cv.Unmanaged == nil || cv.Unmanaged.Title != "实时改名" {
+		t.Fatalf("list did not preserve live /rename precedence: %+v", cv)
+	}
+	att.Agents = nil
+	e.api(http.MethodGet, "/api/attention", nil, &att)
+	if len(att.Agents) != 1 || att.Agents[0].Title != "实时改名" {
+		t.Fatalf("attention (wantUsage=false) did not preserve live /rename precedence: %+v", att.Agents)
+	}
+	if bindCalls.Load() != 0 {
+		t.Fatalf("live /rename triggered %d rebinds, want 0", bindCalls.Load())
+	}
+
+	// Switch sessionId sidA -> sidB in sessions/<pid>.json; cached list must immediately invalidate and rebind.
+	writeClaudeProc(sidB, "busy", time.Now().UTC().Add(2*time.Second))
+	list = nil
+	e.api(http.MethodGet, "/api/terminals?ws="+ws, nil, &list)
+	cv = nil
+	for i := range list {
+		if list[i].ID == claudeTerm.ID {
+			cv = &list[i]
+		}
+	}
+	if cv == nil || cv.Unmanaged == nil || cv.Unmanaged.Session == nil || cv.Unmanaged.Session.ID != sidB || cv.Unmanaged.State != "working" {
+		t.Fatalf("sessionId switch not reflected immediately: %+v", cv)
+	}
+	if bindCalls.Load() != 1 {
+		t.Fatalf("sessionId switch bindCalls = %d, want 1", bindCalls.Load())
+	}
+}

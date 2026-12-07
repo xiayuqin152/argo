@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1068,4 +1070,183 @@ func TestTerminalChatImageModeBHardeningAndFrontendPathParity(t *testing.T) {
 	}
 }
 
+func TestTerminalChatUserTurnsResponseCacheAndInvalidation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	term, m := notificationAgent(t, e, ws, root)
+	transcript := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
 
+	origRead := chatReadUserTurns
+	t.Cleanup(func() { chatReadUserTurns = origRead })
+	var scans atomic.Int32
+	chatReadUserTurns = func(ctx context.Context, engine, path string) ([]sessions.ChatUserTurn, int64, error) {
+		scans.Add(1)
+		return origRead(ctx, engine, path)
+	}
+
+	reqURL := "/api/terminals/" + term.ID + "/user-turns?session=" + url.QueryEscape(m.RootSessionID)
+
+	// Missing transcript returns waiting response and is never cached.
+	wMissing := e.do(http.MethodGet, reqURL, nil, bearer)
+	if wMissing.Code != http.StatusOK || !strings.Contains(wMissing.Body.String(), `"waiting"`) {
+		t.Fatalf("missing transcript response = %d %s", wMissing.Code, wMissing.Body)
+	}
+	if scans.Load() != 1 {
+		t.Fatalf("missing transcript scans = %d, want 1", scans.Load())
+	}
+
+	line1 := `{"type":"user","uuid":"u1","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"继续"}}` + "\n"
+	write(t, transcript, line1)
+
+	// First read scans disk once and populates cache.
+	w1 := e.do(http.MethodGet, reqURL, nil, bearer)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first read = %d %s", w1.Code, w1.Body)
+	}
+	if scans.Load() != 2 {
+		t.Fatalf("first present read scans = %d, want 2", scans.Load())
+	}
+	if strings.Contains(w1.Body.String(), e.home) || strings.Contains(w1.Body.String(), `"revision"`) {
+		t.Fatalf("unexpected path or revision field in body: %s", w1.Body)
+	}
+	etag1 := w1.Header().Get("ETag")
+	if etag1 == "" {
+		t.Fatal("missing ETag")
+	}
+
+	// Repeated unchanged 304 and 200 polls serve from cache with ZERO disk rescans.
+	for i := range 3 {
+		w304 := e.do(http.MethodGet, reqURL, nil, bearer, func(r *http.Request) {
+			r.Header.Set("If-None-Match", etag1)
+		})
+		if w304.Code != http.StatusNotModified {
+			t.Fatalf("cached 304 poll %d = %d", i, w304.Code)
+		}
+		w200 := e.do(http.MethodGet, reqURL, nil, bearer)
+		if w200.Code != http.StatusOK || w200.Header().Get("ETag") != etag1 || w200.Body.String() != w1.Body.String() {
+			t.Fatalf("cached 200 poll %d mismatch: code=%d etag=%q", i, w200.Code, w200.Header().Get("ETag"))
+		}
+	}
+	if scans.Load() != 2 {
+		t.Fatalf("repeated unchanged polls rescanned disk: scans=%d, want 2", scans.Load())
+	}
+
+	// Transcript append invalidates cache immediately.
+	line2 := `{"type":"user","uuid":"u2","timestamp":"2026-12-01T10:01:00Z","message":{"role":"user","content":"second"}}` + "\n"
+	f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(line2)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wAppend := e.do(http.MethodGet, reqURL, nil, bearer, func(r *http.Request) {
+		r.Header.Set("If-None-Match", etag1)
+	})
+	if wAppend.Code != http.StatusOK || wAppend.Header().Get("ETag") == etag1 || scans.Load() != 3 {
+		t.Fatalf("append did not invalidate cache: code=%d scans=%d", wAppend.Code, scans.Load())
+	}
+	etag2 := wAppend.Header().Get("ETag")
+
+	// Atomic replace (new inode, same size) invalidates cache immediately.
+	line2Alt := `{"type":"user","uuid":"u2","timestamp":"2026-12-01T10:01:00Z","message":{"role":"user","content":"SECOND"}}` + "\n"
+	tmp := transcript + ".tmp"
+	write(t, tmp, line1+line2Alt)
+	if err := os.Rename(tmp, transcript); err != nil {
+		t.Fatal(err)
+	}
+	wReplace := e.do(http.MethodGet, reqURL, nil, bearer, func(r *http.Request) {
+		r.Header.Set("If-None-Match", etag2)
+	})
+	if wReplace.Code != http.StatusOK || !strings.Contains(wReplace.Body.String(), "SECOND") || scans.Load() != 4 {
+		t.Fatalf("replace did not invalidate cache: code=%d scans=%d body=%s", wReplace.Code, scans.Load(), wReplace.Body)
+	}
+	etag3 := wReplace.Header().Get("ETag")
+
+	// auto_inputs.jsonl mutation invalidates cache immediately and attaches auto mark.
+	if err := store.AppendAutoInput(m.ID, model.AutoInput{
+		At:     time.Date(2026, 12, 1, 9, 59, 59, 0, time.UTC),
+		Text:   "继续",
+		Reason: model.AutoErrorResume,
+		Error:  "503",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wAuto := e.do(http.MethodGet, reqURL, nil, bearer, func(r *http.Request) {
+		r.Header.Set("If-None-Match", etag3)
+	})
+	if wAuto.Code != http.StatusOK || !strings.Contains(wAuto.Body.String(), `"by":"argo"`) || scans.Load() != 5 {
+		t.Fatalf("auto_inputs mutation did not invalidate cache: code=%d scans=%d body=%s", wAuto.Code, scans.Load(), wAuto.Body)
+	}
+}
+
+func TestTerminalChatUserTurnsCacheBounds(t *testing.T) {
+	t.Parallel()
+	var cache userTurnsCache
+	st := fileStamp{ok: true, size: 100, mod: 1}
+	auto := fileStamp{}
+
+	// Respects 64-entry LRU cap and promotes MRU hits.
+	oFirst := terminalAgentIdentity{Engine: "claude", Session: "s-0", Run: "r-0"}
+	oSecond := terminalAgentIdentity{Engine: "claude", Session: "s-1", Run: "r-1"}
+	for i := range userTurnsCacheMaxEntries + 1 {
+		origin := terminalAgentIdentity{Engine: "claude", Session: fmt.Sprintf("s-%d", i), Run: fmt.Sprintf("r-%d", i)}
+		cache.put(origin, fmt.Sprintf("/p/%d", i), st, auto, []byte(`{"ok":true}`), fmt.Sprintf(`"e-%d"`, i))
+		if i == userTurnsCacheMaxEntries-1 {
+			// Touch entry 0 right before eviction starts so entry 1 gets evicted first.
+			if _, _, ok := cache.get(oFirst, "/p/0", st, auto); !ok {
+				t.Fatal("expected hit for entry 0")
+			}
+		}
+	}
+	if len(cache.items) != userTurnsCacheMaxEntries {
+		t.Fatalf("cache len = %d, want %d", len(cache.items), userTurnsCacheMaxEntries)
+	}
+	if _, _, ok := cache.get(oFirst, "/p/0", st, auto); !ok {
+		t.Fatal("MRU-promoted entry 0 was unexpectedly evicted")
+	}
+	if _, _, ok := cache.get(oSecond, "/p/1", st, auto); ok {
+		t.Fatal("LRU entry 1 should have been evicted")
+	}
+
+	// Normalizes monotonic clock readings on origin.Started so wall-equivalent keys hit.
+	nowWithMono := time.Now()
+	nowWallOnly := nowWithMono.UTC().Round(0)
+	oMono := terminalAgentIdentity{Engine: "claude", PID: 42, Start: "tok", Started: nowWithMono, Session: "s-mono"}
+	oWall := terminalAgentIdentity{Engine: "claude", PID: 42, Start: "tok", Started: nowWallOnly, Session: "s-mono"}
+	cache.put(oMono, "/p/mono", st, auto, []byte(`{"mono":true}`), `"mono"`)
+	if body, etag, ok := cache.get(oWall, "/p/mono", st, auto); !ok || string(body) != `{"mono":true}` || etag != `"mono"` {
+		t.Fatalf("wall-only lookup missed monotonic-clock entry: ok=%v body=%q etag=%q", ok, body, etag)
+	}
+
+	// Respects 4 MiB per-entry cap and drops stale entry on oversize update.
+	var byteCache userTurnsCache
+	o0 := terminalAgentIdentity{Engine: "claude", Session: "s-big", Run: "r-big"}
+	byteCache.put(o0, "/p/big", st, auto, bytes.Repeat([]byte("a"), 1024), `"small"`)
+	if _, _, ok := byteCache.get(o0, "/p/big", st, auto); !ok {
+		t.Fatal("expected small entry cached")
+	}
+	byteCache.put(o0, "/p/big", st, auto, make([]byte, userTurnsCacheMaxEntry+1), `"oversize"`)
+	if _, _, ok := byteCache.get(o0, "/p/big", st, auto); ok || byteCache.total != 0 {
+		t.Fatalf("oversize entry should not be cached and should evict prior entry: total=%d", byteCache.total)
+	}
+
+	// Respects 16 MiB total byte cap via LRU eviction.
+	chunk := make([]byte, 3<<20) // 3 MiB each: max 5 fit in 16 MiB (15 MiB)
+	for i := range 8 {
+		origin := terminalAgentIdentity{Engine: "claude", Session: fmt.Sprintf("big-%d", i), Run: fmt.Sprintf("rb-%d", i)}
+		byteCache.put(origin, fmt.Sprintf("/big/%d", i), st, auto, chunk, fmt.Sprintf(`"b-%d"`, i))
+	}
+	if byteCache.total > userTurnsCacheMaxTotal {
+		t.Fatalf("total bytes %d exceeded cap %d", byteCache.total, userTurnsCacheMaxTotal)
+	}
+	if len(byteCache.items) != 5 {
+		t.Fatalf("expected 5 entries of 3 MiB in 16 MiB cap, got %d", len(byteCache.items))
+	}
+}

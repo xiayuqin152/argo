@@ -406,38 +406,7 @@ type submitLock struct {
 	compact *compactPending
 }
 
-// lockSubmit serialises Loom's submits into terminal id, from the paste to
-// its Enter: the queue and a page submit that both find the empty box must
-// not paste into each other's draft (BG57-02), nor a submit into a takeover's
-// /exit (BG138-01). Taken with no run lock held: queued writes take q.mu
-// before this lock, and managed desktop submits take e.mu under it to
-// recheck native waiting state. Never wait for q.mu or submit under e.mu.
-func (s *Server) lockSubmit(id string) func() {
-	// Serialize the existence check with PTY.Kill's OnRemoved callback. Without
-	// this ordering a close between Get and the map insert would recreate a lock
-	// for a terminal that can never be closed again. Other Get errors retain the
-	// old locking behaviour; only a definitive not-found answer gets no entry.
-	s.submitLifeMu.Lock()
-	if s.PTY == nil {
-		s.submitLifeMu.Unlock()
-		return func() {}
-	}
-	if _, err := s.PTY.Get(id); ptyd.NotFound(err) {
-		s.submitLifeMu.Unlock()
-		return func() {}
-	}
-	s.submitMu.Lock()
-	if s.submitLocks == nil {
-		s.submitLocks = map[string]*submitLock{}
-	}
-	l := s.submitLocks[id]
-	if l == nil {
-		l = &submitLock{}
-		s.submitLocks[id] = l
-	}
-	l.waiters++
-	s.submitMu.Unlock()
-	s.submitLifeMu.Unlock()
+func (s *Server) acquireSubmitLock(id string, l *submitLock) func() {
 	l.mu.Lock()
 	return func() {
 		l.mu.Unlock()
@@ -450,15 +419,70 @@ func (s *Server) lockSubmit(id string) func() {
 	}
 }
 
+// lockSubmit serialises Loom's submits into terminal id, from the paste to
+// its Enter: the queue and a page submit that both find the empty box must
+// not paste into each other's draft (BG57-02), nor a submit into a takeover's
+// /exit (BG138-01). Taken with no run lock held: queued writes take q.mu
+// before this lock, and managed desktop submits take e.mu under it to
+// recheck native waiting state. Never wait for q.mu or submit under e.mu.
+func (s *Server) lockSubmit(id string) func() {
+	for {
+		s.submitMu.Lock()
+		if l := s.submitLocks[id]; l != nil {
+			if l.closed {
+				s.submitMu.Unlock()
+				return func() {}
+			}
+			l.waiters++
+			s.submitMu.Unlock()
+			return s.acquireSubmitLock(id, l)
+		}
+		pty := s.PTY
+		if pty == nil {
+			s.submitMu.Unlock()
+			return func() {}
+		}
+		gen := s.submitDropGen
+		s.submitMu.Unlock()
+
+		// Other Get errors retain the old locking behaviour; only a definitive
+		// not-found answer gets no entry.
+		if _, err := pty.Get(id); ptyd.NotFound(err) {
+			return func() {}
+		}
+
+		s.submitMu.Lock()
+		if l := s.submitLocks[id]; l != nil {
+			if l.closed {
+				s.submitMu.Unlock()
+				return func() {}
+			}
+			l.waiters++
+			s.submitMu.Unlock()
+			return s.acquireSubmitLock(id, l)
+		}
+		if s.submitDropGen != gen {
+			s.submitMu.Unlock()
+			continue
+		}
+		if s.submitLocks == nil {
+			s.submitLocks = map[string]*submitLock{}
+		}
+		l := &submitLock{waiters: 1}
+		s.submitLocks[id] = l
+		s.submitMu.Unlock()
+		return s.acquireSubmitLock(id, l)
+	}
+}
+
 // dropSubmitLock marks terminal id's lock as belonging to a closed terminal
 // and removes it when no submit holds or waits for it. With a submit in
 // flight the entry stays (its id is never reused, so it is not recreated);
 // the last release then removes it.
 func (s *Server) dropSubmitLock(id string) {
-	s.submitLifeMu.Lock()
-	defer s.submitLifeMu.Unlock()
 	s.submitMu.Lock()
 	defer s.submitMu.Unlock()
+	s.submitDropGen++
 	l := s.submitLocks[id]
 	if l == nil {
 		return
