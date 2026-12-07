@@ -750,9 +750,12 @@ final class AppUpdateTests: XCTestCase {
             private let listenFD: Int32
             private let lock = NSLock()
             private var stopped = false
+            private var clients: Set<Int32> = []
+            private let group = DispatchGroup()
             private var handler: (String) -> Mode
 
             init(handler: @escaping (String) -> Mode) throws {
+                signal(SIGPIPE, SIG_IGN)
                 self.handler = handler
                 #if canImport(Darwin)
                 let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -786,7 +789,11 @@ final class AppUpdateTests: XCTestCase {
                 }
                 self.listenFD = fd
                 self.port = Int(UInt16(bigEndian: out.sin_port))
-                Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+                group.enter()
+                Thread.detachNewThread { [self] in
+                    defer { self.group.leave() }
+                    self.acceptLoop()
+                }
             }
 
             func setHandler(_ next: @escaping (String) -> Mode) {
@@ -797,33 +804,86 @@ final class AppUpdateTests: XCTestCase {
                 lock.lock()
                 if stopped { lock.unlock(); return }
                 stopped = true
+                for client in clients {
+                    _ = shutdown(client, Int32(SHUT_RDWR))
+                }
                 lock.unlock()
-                shutdown(listenFD, Int32(SHUT_RDWR))
-                close(listenFD)
+                wakeAccept()
+                group.wait()
             }
 
             private func isStopped() -> Bool {
                 lock.lock(); defer { lock.unlock() }; return stopped
             }
 
+            private func wakeAccept() {
+                #if canImport(Darwin)
+                let s = socket(AF_INET, SOCK_STREAM, 0)
+                #else
+                let s = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+                #endif
+                guard s >= 0 else { return }
+                defer { close(s) }
+                var addr = sockaddr_in()
+                #if canImport(Darwin)
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                #endif
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                addr.sin_port = UInt16(port).bigEndian
+                _ = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+
             private func acceptLoop() {
-                while !isStopped() {
+                defer { close(listenFD) }
+                while true {
                     let client = accept(listenFD, nil, nil)
-                    if client < 0 { continue }
-                    Thread.detachNewThread { [weak self] in self?.serve(client) }
+                    if client < 0 {
+                        if !isStopped() && (errno == EINTR || errno == ECONNABORTED) { continue }
+                        break
+                    }
+                    #if canImport(Darwin)
+                    var noSigPipe: Int32 = 1
+                    setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    #endif
+                    lock.lock()
+                    if stopped {
+                        lock.unlock()
+                        close(client)
+                        break
+                    }
+                    clients.insert(client)
+                    lock.unlock()
+                    group.enter()
+                    Thread.detachNewThread { [self] in
+                        defer {
+                            self.lock.lock()
+                            self.clients.remove(client)
+                            self.lock.unlock()
+                            close(client)
+                            self.group.leave()
+                        }
+                        self.serve(client)
+                    }
                 }
             }
 
             private func serve(_ client: Int32) {
-                defer { close(client) }
                 var reqBuf = Data()
+                let sep = Data("\r\n\r\n".utf8)
                 var tmp = [UInt8](repeating: 0, count: 4096)
                 while reqBuf.count < 16384 {
-                    let n = read(client, &tmp, tmp.count)
+                    let n = recv(client, &tmp, tmp.count, 0)
+                    if n < 0 && errno == EINTR { continue }
                     if n <= 0 { break }
                     reqBuf.append(contentsOf: tmp[0..<n])
-                    if reqBuf.range(of: Data("\r\n\r\n".utf8)) != nil { break }
+                    if reqBuf.range(of: sep) != nil { break }
                 }
+                guard reqBuf.range(of: sep) != nil else { return }
                 let firstLine = String(decoding: reqBuf, as: UTF8.self).split(separator: "\r\n").first ?? ""
                 let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
                 lock.lock(); let h = handler; lock.unlock()
@@ -859,6 +919,7 @@ final class AppUpdateTests: XCTestCase {
                         #else
                         let n = Glibc.send(client, base.advanced(by: sent), data.count - sent, Int32(MSG_NOSIGNAL))
                         #endif
+                        if n < 0 && errno == EINTR { continue }
                         if n <= 0 { return false }
                         sent += n
                     }

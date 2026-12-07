@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -292,6 +293,60 @@ func testJPEGWithLargeEXIF(t *testing.T, w, h, exifBodyLen int) []byte {
 	return out.Bytes()
 }
 
+func testPNGChunk(chunkType string, payload []byte) []byte {
+	var buf bytes.Buffer
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	buf.Write(hdr[:])
+	buf.WriteString(chunkType)
+	buf.Write(payload)
+	crc := crc32.NewIEEE()
+	_, _ = crc.Write([]byte(chunkType))
+	_, _ = crc.Write(payload)
+	binary.BigEndian.PutUint32(hdr[:], crc.Sum32())
+	buf.Write(hdr[:])
+	return buf.Bytes()
+}
+
+// testPalettedPNGWithLargeAncillary builds a valid colorType=3 paletted PNG
+// with a >4 KiB tEXt chunk inserted before PLTE or between PLTE and IDAT so
+// image/png.DecodeConfig must read past the 4 KiB fast-path stack prefix.
+func testPalettedPNGWithLargeAncillary(t *testing.T, w, h, textLen int, afterPLTE bool) []byte {
+	t.Helper()
+	var base bytes.Buffer
+	img := image.NewPaletted(image.Rect(0, 0, w, h), color.Palette{color.Black, color.White})
+	if err := png.Encode(&base, img); err != nil {
+		t.Fatal(err)
+	}
+	raw := base.Bytes()
+	insertAt := 33 // 8-byte PNG signature + 25-byte IHDR chunk
+	if afterPLTE {
+		off := 8
+		found := false
+		for off+12 <= len(raw) {
+			clen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+			ctype := string(raw[off+4 : off+8])
+			next := off + 12 + clen
+			if ctype == "PLTE" {
+				insertAt = next
+				found = true
+				break
+			}
+			off = next
+		}
+		if !found {
+			t.Fatal("paletted PNG fixture missing PLTE chunk")
+		}
+	}
+	payload := append([]byte("Comment\x00"), bytes.Repeat([]byte("P"), textLen)...)
+	chunk := testPNGChunk("tEXt", payload)
+	var out bytes.Buffer
+	out.Write(raw[:insertAt])
+	out.Write(chunk)
+	out.Write(raw[insertAt:])
+	return out.Bytes()
+}
+
 func TestBase64ScanPrefixChunkPaddingEXIFAndCRLF(t *testing.T) {
 	pngRaw := testPNGBytes(t, 6, 4)
 	pngB64 := base64.StdEncoding.EncodeToString(pngRaw)
@@ -365,6 +420,66 @@ func TestBase64ScanPrefixChunkPaddingEXIFAndCRLF(t *testing.T) {
 		dk, dec, dok := decodeRasterBase64(b64)
 		if !dok || dk != "image/jpeg" || !bytes.Equal(dec, exifJPG) {
 			t.Fatalf("decodeRasterBase64(EXIF JPEG) = (%q, %d bytes, %v)", dk, len(dec), dok)
+		}
+	})
+
+	t.Run("paletted PNG with >4 KiB pre-PLTE and pre-IDAT ancillary chunks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			afterPLTE bool
+		}{
+			{"pre-PLTE", false},
+			{"post-PLTE-pre-IDAT", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := testPalettedPNGWithLargeAncillary(t, 11, 19, 6<<10, tc.afterPLTE)
+				b64 := base64.StdEncoding.EncodeToString(raw)
+				kind, w, h, size, ok := inspectRasterBase64(b64)
+				if !ok || kind != "image/png" || w != 11 || h != 19 || size != len(raw) {
+					t.Fatalf("inspectRasterBase64(%s) = (%q, %dx%d, %d, %v), want (image/png, 11x19, %d, true)",
+						tc.name, kind, w, h, size, ok, len(raw))
+				}
+				dk, dec, dok := decodeRasterBase64(b64)
+				if !dok || dk != "image/png" || !bytes.Equal(dec, raw) {
+					t.Fatalf("decodeRasterBase64(%s) = (%q, %d bytes, %v)", tc.name, dk, len(dec), dok)
+				}
+				// Verify ChatRecord + ExtractChatImage round-trip end-to-end.
+				rec := map[string]any{
+					"type": "user", "uuid": "u-pal-" + tc.name, "timestamp": "2026-12-08T00:00:00Z",
+					"message": map[string]any{
+						"role": "user",
+						"content": []any{
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": b64}},
+						},
+					},
+				}
+				items := ChatRecord("claude", rec)
+				if len(items) != 1 || len(items[0].Images) != 1 || items[0].Images[0].Type != "image/png" ||
+					items[0].Images[0].Width != 11 || items[0].Images[0].Height != 19 || items[0].Images[0].Size != len(raw) {
+					t.Fatalf("ChatRecord(%s) = %+v", tc.name, items)
+				}
+				em, eb, eok := ExtractChatImage("claude", rec, 0, "u-pal-"+tc.name+":0", 0)
+				if !eok || em != "image/png" || !bytes.Equal(eb, raw) {
+					t.Fatalf("ExtractChatImage(%s) = (%q, %d bytes, %v)", tc.name, em, len(eb), eok)
+				}
+			})
+		}
+
+		// Large (>4 KiB) PNG whose IHDR already violates the 32M pixel limit
+		// must still be rejected immediately without retrying.
+		bomb := testPNGBytes(t, 4, 3)
+		binary.BigEndian.PutUint32(bomb[16:20], 8000)
+		binary.BigEndian.PutUint32(bomb[20:24], 5000)
+		// Recompute IHDR CRC so image/png parses dimensions cleanly and hits HTTP 413.
+		ihdrCRC := crc32.ChecksumIEEE(bomb[12:29])
+		binary.BigEndian.PutUint32(bomb[29:33], ihdrCRC)
+		bomb = append(bomb, bytes.Repeat([]byte{0}, 6<<10)...)
+		bombB64 := base64.StdEncoding.EncodeToString(bomb)
+		if kind, _, _, _, ok := inspectRasterBase64(bombB64); ok {
+			t.Fatalf("inspectRasterBase64 accepted >4 KiB pixel-bomb PNG as %q", kind)
+		}
+		if kind, _, ok := decodeRasterBase64(bombB64); ok {
+			t.Fatalf("decodeRasterBase64 accepted >4 KiB pixel-bomb PNG as %q", kind)
 		}
 	})
 

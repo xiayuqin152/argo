@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"loom/internal/agent/model"
@@ -142,6 +143,24 @@ func validateRasterBase64(data string) (string, bool) {
 	return kind, ok
 }
 
+// mayNeedExtendedHeader reports whether a 4 KiB header decode failure can be
+// resolved by retrying with up to 1 MiB of decoded prefix. JPEG (large
+// EXIF/ICC/XMP APP segments before SOF) and paletted PNG (large pre-PLTE or
+// pre-IDAT ancillary chunks such as iCCP/eXIf/tEXt before image/png finishes
+// DecodeConfig) can validly push config metadata past 4 KiB. Dimension limit
+// errors (HTTP 413) already decoded the header and must not retry.
+func mayNeedExtendedHeader(prefix []byte, decodedBytes, prefixCap int, err error) bool {
+	if err == nil || decodedBytes <= prefixCap {
+		return false
+	}
+	var imgErr *imageinfo.Error
+	if errors.As(err, &imgErr) && imgErr.Status == 413 {
+		return false
+	}
+	return bytes.HasPrefix(prefix, []byte("\xff\xd8\xff")) ||
+		bytes.HasPrefix(prefix, []byte("\x89PNG\r\n\x1a\n"))
+}
+
 // inspectRasterBase64 validates base64 syntax, decoded size <= 20 MiB, and
 // raster image header/dimensions (PNG, JPEG, GIF, WebP; rejecting SVG/invalid/
 // corrupt/>32M pixels) without allocating a full 20 MiB buffer.
@@ -156,7 +175,7 @@ func inspectRasterBase64(data string) (kind string, width, height, decodedBytes 
 		return "", 0, 0, 0, false
 	}
 	kind, w, h, err := imageinfo.HeaderConfig(prefix[:nHead])
-	if err != nil && decodedBytes > len(prefix) && bytes.HasPrefix(prefix[:nHead], []byte("\xff\xd8\xff")) {
+	if mayNeedExtendedHeader(prefix[:nHead], decodedBytes, len(prefix), err) {
 		headBuf := make([]byte, min(decodedBytes, 1<<20))
 		nFull, ok := decodeBase64Prefix(headBuf, data)
 		if !ok || nFull == 0 {
@@ -185,7 +204,7 @@ func decodeRasterBase64(data string) (string, []byte, bool) {
 	kind, _, _, err := imageinfo.HeaderConfig(prefix[:nHead])
 	needFullHeader := false
 	if err != nil {
-		if decodedBytes > len(prefix) && bytes.HasPrefix(prefix[:nHead], []byte("\xff\xd8\xff")) {
+		if mayNeedExtendedHeader(prefix[:nHead], decodedBytes, len(prefix), err) {
 			needFullHeader = true
 		} else {
 			return "", nil, false

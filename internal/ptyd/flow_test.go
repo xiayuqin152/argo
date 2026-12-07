@@ -260,8 +260,10 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	n := tp.total
 	tp.mu.Unlock()
 	s.Ack(int(n))
-	tp.ack = false
-	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") == 1 })
+	// Under heavy CPU load, the PTY reader may still be draining the final bytes
+	// of the 4 MB flood after the marker file appears, emitting a second gap
+	// before the next 10 ms poll; requiring >= 1 gap matches TestFloodSlowClients.
+	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") >= 1 })
 }
 
 // Output written in many small pieces arrives merged.
