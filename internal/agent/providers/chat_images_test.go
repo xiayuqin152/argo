@@ -274,3 +274,261 @@ func TestChatRecordAndExtractImagesClaudeAndCodex(t *testing.T) {
 		}
 	})
 }
+
+// testJPEGWithLargeEXIF inserts an APP1 EXIF segment >4 KiB immediately after
+// JPEG SOI (\xff\xd8) so SOF0 sits past the 4 KiB fast-path stack prefix.
+func testJPEGWithLargeEXIF(t *testing.T, w, h, exifBodyLen int) []byte {
+	t.Helper()
+	base := testJPEGBytes(t, w, h)
+	if len(base) < 4 || base[0] != 0xff || base[1] != 0xd8 {
+		t.Fatalf("unexpected JPEG header: %x", base[:min(4, len(base))])
+	}
+	segLen := exifBodyLen + 2 // length field includes its own 2 bytes
+	var out bytes.Buffer
+	out.Write(base[:2]) // SOI
+	out.Write([]byte{0xff, 0xe1, byte(segLen >> 8), byte(segLen)})
+	out.Write(bytes.Repeat([]byte("E"), exifBodyLen))
+	out.Write(base[2:])
+	return out.Bytes()
+}
+
+func TestBase64ScanPrefixChunkPaddingEXIFAndCRLF(t *testing.T) {
+	pngRaw := testPNGBytes(t, 6, 4)
+	pngB64 := base64.StdEncoding.EncodeToString(pngRaw)
+
+	t.Run("chunk boundary padding rejected identically by inspect and decode", func(t *testing.T) {
+		// Construct a payload >1 MiB + 32 KiB where an '=' padding quantum sits
+		// right at a 32 KiB chunk boundary followed by another valid quantum.
+		// Previously inspectRasterBase64 decoded chunks independently and accepted
+		// this while decodeRasterBase64 rejected it.
+		bigRaw := append([]byte(nil), pngRaw...)
+		// Pad raw bytes to (1<<20) + (24<<10) (mod 3 == 1 -> encoded length is
+		// EncodedLen(1<<20) + 32<<10, ending with "==" right on the 32 KiB chunk boundary).
+		targetRaw := (1 << 20) + (24 << 10)
+		if len(bigRaw) < targetRaw {
+			bigRaw = append(bigRaw, bytes.Repeat([]byte{0}, targetRaw-len(bigRaw))...)
+		}
+		chunkedBad := base64.StdEncoding.EncodeToString(bigRaw) + "AAAA"
+		if !strings.HasSuffix(chunkedBad[:len(chunkedBad)-4], "==") {
+			t.Fatal("fixture did not place == padding before trailing chunk")
+		}
+		if kind, _, _, _, ok := inspectRasterBase64(chunkedBad); ok {
+			t.Fatalf("inspectRasterBase64 accepted mid-stream chunk-boundary '=' as %q", kind)
+		}
+		if kind, _, ok := decodeRasterBase64(chunkedBad); ok {
+			t.Fatalf("decodeRasterBase64 accepted mid-stream chunk-boundary '=' as %q", kind)
+		}
+
+		// Also reject mid-stream '=' inside small payloads and invalid padding counts.
+		for name, bad := range map[string]string{
+			"mid-stream-eq": pngB64[:8] + "AA==" + pngB64[12:],
+			"three-eq":      pngB64[:len(pngB64)-4] + "A===",
+			"four-eq":       pngB64[:len(pngB64)-4] + "====",
+			"eq-then-char":  pngB64[:len(pngB64)-4] + "AA=A",
+			"space-char":    pngB64[:4] + " " + pngB64[4:],
+			"tab-char":      pngB64[:4] + "\t" + pngB64[4:],
+		} {
+			if _, _, _, _, ok := inspectRasterBase64(bad); ok {
+				t.Fatalf("inspectRasterBase64(%s) unexpectedly accepted", name)
+			}
+			if _, _, ok := decodeRasterBase64(bad); ok {
+				t.Fatalf("decodeRasterBase64(%s) unexpectedly accepted", name)
+			}
+		}
+	})
+
+	t.Run("exact 20 MiB boundary rejects 20 MiB + 1 with same EncodedLen", func(t *testing.T) {
+		// 20 MiB = 20,971,520 = 6,990,506*3 + 2 -> EncodedLen is 27,962,028 with 1 '='.
+		// Same length 27,962,028 with 0 '=' decodes to 20,971,521 (> maxRetainedImageBytes).
+		overByOne := strings.Repeat("A", maxImageBase64Len)
+		if _, ok := scanStdBase64(overByOne); ok {
+			t.Fatal("scanStdBase64 accepted 20 MiB + 1 decoded bytes")
+		}
+		exact := strings.Repeat("A", maxImageBase64Len-1) + "="
+		if n, ok := scanStdBase64(exact); !ok || n != maxRetainedImageBytes {
+			t.Fatalf("scanStdBase64(exact 20 MiB) = (%d, %v), want (%d, true)", n, ok, maxRetainedImageBytes)
+		}
+		if allocs := testing.AllocsPerRun(50, func() {
+			_, _ = scanStdBase64(pngB64)
+		}); allocs != 0 {
+			t.Fatalf("scanStdBase64 allocated %.1f times, want 0", allocs)
+		}
+	})
+
+	t.Run("JPEG with >4 KiB EXIF header", func(t *testing.T) {
+		exifJPG := testJPEGWithLargeEXIF(t, 13, 17, 6<<10)
+		b64 := base64.StdEncoding.EncodeToString(exifJPG)
+		kind, w, h, size, ok := inspectRasterBase64(b64)
+		if !ok || kind != "image/jpeg" || w != 13 || h != 17 || size != len(exifJPG) {
+			t.Fatalf("inspectRasterBase64(EXIF JPEG) = (%q, %dx%d, %d, %v), want (image/jpeg, 13x17, %d, true)", kind, w, h, size, ok, len(exifJPG))
+		}
+		dk, dec, dok := decodeRasterBase64(b64)
+		if !dok || dk != "image/jpeg" || !bytes.Equal(dec, exifJPG) {
+			t.Fatalf("decodeRasterBase64(EXIF JPEG) = (%q, %d bytes, %v)", dk, len(dec), dok)
+		}
+	})
+
+	t.Run("mid-quantum CR/LF including chunk boundary and padding", func(t *testing.T) {
+		// Force a payload >32 KiB encoded AND ending with "==" padding so CR/LF
+		// hits mid-quantum, across the 32 KiB decode chunk boundary, AND inside "==".
+		raw := append([]byte(nil), pngRaw...)
+		for len(raw) < (25<<10) || len(raw)%3 != 1 {
+			raw = append(raw, 0)
+		}
+		plain := base64.StdEncoding.EncodeToString(raw)
+		if !strings.HasSuffix(plain, "==") {
+			t.Fatalf("expected == padding, got tail %q", plain[len(plain)-4:])
+		}
+		// Inject CR/LF mid-first-quantum (offsets 1,2,3), right at byte 32767
+		// straddling the 32 KiB chunk boundary, and between the two '=' padding bytes.
+		var sb strings.Builder
+		sb.WriteString(plain[:1])
+		sb.WriteString("\r")
+		sb.WriteString(plain[1:2])
+		sb.WriteString("\n")
+		sb.WriteString(plain[2:3])
+		sb.WriteString("\r\n")
+		sb.WriteString(plain[3:32767])
+		sb.WriteString("\r\n")
+		sb.WriteString(plain[32767 : len(plain)-1])
+		sb.WriteString("\r\n=\r\n")
+		wrapped := sb.String()
+
+		kind, w, h, size, ok := inspectRasterBase64(wrapped)
+		if !ok || kind != "image/png" || w != 6 || h != 4 || size != len(raw) {
+			t.Fatalf("inspectRasterBase64(mid-quantum CRLF) = (%q, %dx%d, %d, %v)", kind, w, h, size, ok)
+		}
+		dk, dec, dok := decodeRasterBase64(wrapped)
+		if !dok || dk != "image/png" || !bytes.Equal(dec, raw) {
+			t.Fatalf("decodeRasterBase64(mid-quantum CRLF) = (%q, %d bytes, %v), want %d exact bytes", dk, len(dec), dok, len(raw))
+		}
+	})
+}
+
+func TestExtractChatImageMixedIndicesAndCodexHarnessFilter(t *testing.T) {
+	pngRaw := testPNGBytes(t, 3, 2)
+	jpgRaw := testJPEGBytes(t, 4, 5)
+	gifRaw := testGIFBytes(t, 2, 3)
+	pngB64 := base64.StdEncoding.EncodeToString(pngRaw)
+	jpgB64 := base64.StdEncoding.EncodeToString(jpgRaw)
+	gifB64 := base64.StdEncoding.EncodeToString(gifRaw)
+	svgB64 := base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>`))
+	badB64 := "not-valid-base64!!!"
+
+	t.Run("claude tool_result mixed invalid and valid images", func(t *testing.T) {
+		rec := map[string]any{
+			"type": "user", "uuid": "u-mix", "timestamp": "2026-12-01T00:00:00Z",
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": pngB64}},
+					map[string]any{
+						"type": "tool_result", "tool_use_id": "call-1",
+						"content": []any{
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": badB64}},
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": pngB64}},
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": svgB64}},
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": jpgB64}},
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": gifB64}},
+						},
+					},
+				},
+			},
+		}
+		// Match item u-mix:1 (tool_result) skipping u-mix:0; indices 0=png, 1=jpg, 2=gif.
+		for idx, want := range []struct {
+			mime string
+			raw  []byte
+		}{
+			{"image/png", pngRaw},
+			{"image/jpeg", jpgRaw},
+			{"image/gif", gifRaw},
+		} {
+			m, d, ok := ExtractChatImage("claude", rec, 100, "u-mix:1", idx)
+			if !ok || m != want.mime || !bytes.Equal(d, want.raw) {
+				t.Fatalf("tool_result idx %d = (%q, %d bytes, %v), want %q", idx, m, len(d), ok, want.mime)
+			}
+		}
+		if _, _, ok := ExtractChatImage("claude", rec, 100, "u-mix:1", 3); ok {
+			t.Fatal("out-of-range tool_result idx 3 succeeded")
+		}
+	})
+
+	t.Run("claude queued_command attachment image extraction", func(t *testing.T) {
+		rec := map[string]any{
+			"type": "attachment", "uuid": "att-1",
+			"attachment": map[string]any{
+				"type": "queued_command", "commandMode": "prompt",
+				"origin": map[string]any{"kind": "human"}, "source_uuid": "src-1",
+				"prompt": []any{
+					map[string]any{"type": "text", "text": "hello"},
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": jpgB64}},
+				},
+			},
+		}
+		m, d, ok := ExtractChatImage("claude", rec, 0, "src-1:1", 0)
+		if !ok || m != "image/jpeg" || !bytes.Equal(d, jpgRaw) {
+			t.Fatalf("queued_command image = (%q, %d bytes, %v)", m, len(d), ok)
+		}
+		if _, _, ok := ExtractChatImage("claude", rec, 0, "src-1:1", 1); ok {
+			t.Fatal("queued_command index 1 succeeded")
+		}
+	})
+
+	t.Run("codex mixed invalid, local_image, valid indexing", func(t *testing.T) {
+		rec := map[string]any{
+			"type": "response_item",
+			"payload": map[string]any{
+				"type": "message", "id": "cx-mix", "role": "user",
+				"content": []any{
+					map[string]any{"type": "local_image", "path": "bad\x00path"}, // invalid -> skipped
+					map[string]any{"type": "local_image", "path": "/repo/a.png"}, // idx 0
+					map[string]any{"type": "input_image", "image_url": "data:image/svg+xml;base64," + svgB64}, // invalid -> skipped
+					map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + pngB64},    // idx 1
+					map[string]any{"type": "local_image", "path": "/repo/b.png"},                              // idx 2
+					map[string]any{"type": "input_image", "image_url": "data:image/jpeg;base64," + jpgB64},   // idx 3
+				},
+			},
+		}
+		items := ChatRecord("codex", rec)
+		if len(items) != 1 || len(items[0].Images) != 4 {
+			t.Fatalf("codex mixed ChatRecord = %+v", items)
+		}
+		if _, _, ok := ExtractChatImage("codex", rec, 0, "cx-mix", 0); ok {
+			t.Fatal("local_image idx 0 decoded as embedded image")
+		}
+		if m, d, ok := ExtractChatImage("codex", rec, 0, "cx-mix", 1); !ok || m != "image/png" || !bytes.Equal(d, pngRaw) {
+			t.Fatalf("codex idx 1 = (%q, %d bytes, %v)", m, len(d), ok)
+		}
+		if _, _, ok := ExtractChatImage("codex", rec, 0, "cx-mix", 2); ok {
+			t.Fatal("local_image idx 2 decoded as embedded image")
+		}
+		if m, d, ok := ExtractChatImage("codex", rec, 0, "cx-mix", 3); !ok || m != "image/jpeg" || !bytes.Equal(d, jpgRaw) {
+			t.Fatalf("codex idx 3 = (%q, %d bytes, %v)", m, len(d), ok)
+		}
+	})
+
+	t.Run("codex harness-filtered user message blocks ExtractChatImage", func(t *testing.T) {
+		for name, text := range map[string]string{
+			"system-reminder": "<system-reminder>injected context</system-reminder>",
+			"agents-md":       "# AGENTS.md instructions for /repo",
+		} {
+			rec := map[string]any{
+				"type": "response_item",
+				"payload": map[string]any{
+					"type": "message", "id": "cx-harness", "role": "user",
+					"content": []any{
+						map[string]any{"type": "input_text", "text": text},
+						map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + pngB64},
+					},
+				},
+			}
+			if items := ChatRecord("codex", rec); len(items) != 0 {
+				t.Fatalf("%s: ChatRecord unexpectedly emitted %+v", name, items)
+			}
+			if _, _, ok := ExtractChatImage("codex", rec, 0, "cx-harness", 0); ok {
+				t.Fatalf("%s: ExtractChatImage unexpectedly decoded harness-filtered message image", name)
+			}
+		}
+	})
+}

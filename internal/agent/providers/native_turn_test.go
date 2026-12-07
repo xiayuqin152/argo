@@ -282,3 +282,249 @@ func TestNativeTurnsCached(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeTurnsOversizedTailRecords(t *testing.T) {
+	now := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	appendRaw := func(t *testing.T, path string, data []byte) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(data); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeDoneRecord := func(engine, sessionID, id string, at time.Time) []byte {
+		var rec map[string]any
+		if engine == "claude" {
+			rec = map[string]any{
+				"type": "assistant", "uuid": id, "sessionId": sessionID,
+				"timestamp": at.Format(time.RFC3339Nano),
+				"message":   map[string]any{"role": "assistant", "content": "done " + id, "stop_reason": "end_turn"},
+			}
+		} else {
+			rec = map[string]any{
+				"type": "event_msg", "timestamp": at.Format(time.RFC3339Nano),
+				"payload": map[string]any{"type": "task_complete"},
+			}
+		}
+		b, _ := json.Marshal(rec)
+		return append(b, '\n')
+	}
+	makeActiveRecord := func(engine, sessionID, id string, at time.Time) []byte {
+		var rec map[string]any
+		if engine == "claude" {
+			rec = map[string]any{
+				"type": "user", "uuid": id, "sessionId": sessionID,
+				"timestamp": at.Format(time.RFC3339Nano),
+				"message":   map[string]any{"role": "user", "content": "prompt " + id},
+			}
+		} else {
+			rec = map[string]any{
+				"type": "event_msg", "timestamp": at.Format(time.RFC3339Nano),
+				"payload": map[string]any{"type": "task_started", "turn_id": id},
+			}
+		}
+		b, _ := json.Marshal(rec)
+		return append(b, '\n')
+	}
+
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine+"/multiChunkInProgressAndCompletion", func(t *testing.T) {
+			s, _ := nativeTurnFixture(t, engine)
+			key := s.Engine + "\x00" + s.ID + "\x00" + s.Transcript
+			var tails NativeTurns
+
+			// Chunk 1: >2 MiB without a trailing newline (giant record still streaming).
+			chunk1 := `{"type":"progress","payload":"` + strings.Repeat("a", NativeTurnBytes+64<<10)
+			appendRaw(t, s.Transcript, []byte(chunk1))
+			if _, err := tails.Snapshot(context.Background(), s); err != nil {
+				t.Fatalf("chunk 1 snapshot failed: %v", err)
+			}
+			if !tails.tails[key].skipLine {
+				t.Fatal("expected skipLine=true after >2 MiB partial line without newline")
+			}
+			bytesAfter1 := tails.tails[key].bytesRead
+
+			// Chunk 2: another 32 KiB fragment still without newline (must not decode fragment!).
+			appendRaw(t, s.Transcript, []byte(strings.Repeat("b", 32<<10)))
+			if _, err := tails.Snapshot(context.Background(), s); err != nil {
+				t.Fatalf("chunk 2 snapshot failed: %v", err)
+			}
+			if !tails.tails[key].skipLine {
+				t.Fatal("expected skipLine=true after second partial chunk")
+			}
+			if delta := tails.tails[key].bytesRead - bytesAfter1; delta != 32<<10 {
+				t.Fatalf("chunk 2 bytesRead delta = %d, want %d", delta, 32<<10)
+			}
+
+			// Chunk 3: closes the giant JSON line with `"}` + `\n` and appends a valid completion record.
+			tailClose := append([]byte(`"}`+"\n"), makeDoneRecord(engine, s.ID, "a1", now)...)
+			appendRaw(t, s.Transcript, tailClose)
+			lead, err := tails.Snapshot(context.Background(), s)
+			if err != nil {
+				t.Fatalf("chunk 3 completion snapshot failed: %v", err)
+			}
+			if tails.tails[key].skipLine {
+				t.Fatal("expected skipLine=false after terminating newline")
+			}
+			if lead.Status != model.Done {
+				t.Fatalf("status after completion = %s, want Done", lead.Status)
+			}
+		})
+
+		t.Run(engine+"/completeGiantAtEOFQuietNoRereadAndSmallAppend", func(t *testing.T) {
+			s, _ := nativeTurnFixture(t, engine)
+			key := s.Engine + "\x00" + s.ID + "\x00" + s.Transcript
+			var tails NativeTurns
+
+			// Complete >2 MiB record whose only '\n' is at EOF.
+			giant := `{"type":"progress","payload":"` + strings.Repeat("z", NativeTurnBytes+64<<10) + "\"}\n"
+			appendRaw(t, s.Transcript, []byte(giant))
+			if _, err := tails.Snapshot(context.Background(), s); err != nil {
+				t.Fatalf("initial snapshot failed: %v", err)
+			}
+			st := tails.tails[key]
+			info, err := os.Stat(s.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.offset != info.Size() || st.skipLine {
+				t.Fatalf("after giant EOF record: offset=%d size=%d skipLine=%v", st.offset, info.Size(), st.skipLine)
+			}
+			bytesRead1 := st.bytesRead
+
+			// Repeated quiet polls must do ZERO disk reads (no reset/2 MiB reread).
+			for i := 0; i < 3; i++ {
+				if _, err := tails.Snapshot(context.Background(), s); err != nil {
+					t.Fatalf("quiet poll %d failed: %v", i, err)
+				}
+			}
+			if st.bytesRead != bytesRead1 {
+				t.Fatalf("quiet polls reread disk: bytesRead %d -> %d", bytesRead1, st.bytesRead)
+			}
+
+			// Small incremental append must read only the small record, not 2 MiB.
+			small := makeActiveRecord(engine, s.ID, "u-small", now)
+			appendRaw(t, s.Transcript, small)
+			lead, err := tails.Snapshot(context.Background(), s)
+			if err != nil {
+				t.Fatalf("small append snapshot failed: %v", err)
+			}
+			if lead.Status != model.Active {
+				t.Fatalf("status = %s, want Active", lead.Status)
+			}
+			if delta := st.bytesRead - bytesRead1; delta != int64(len(small)) {
+				t.Fatalf("small append bytesRead delta = %d, want %d", delta, len(small))
+			}
+		})
+
+		t.Run(engine+"/giantPlusPartialTrailingLine", func(t *testing.T) {
+			s, _ := nativeTurnFixture(t, engine)
+			key := s.Engine + "\x00" + s.ID + "\x00" + s.Transcript
+			var tails NativeTurns
+
+			giant := `{"type":"progress","payload":"` + strings.Repeat("x", NativeTurnBytes+32<<10) + "\"}\n"
+			fullRec := makeDoneRecord(engine, s.ID, "a-trail", now)
+			splitAt := len(fullRec) / 2
+			appendRaw(t, s.Transcript, append([]byte(giant), fullRec[:splitAt]...))
+
+			lead, err := tails.Snapshot(context.Background(), s)
+			if err != nil {
+				t.Fatalf("snapshot with partial trailing line failed: %v", err)
+			}
+			if lead.Status == model.Done {
+				t.Fatal("partial trailing line prematurely completed turn")
+			}
+			st := tails.tails[key]
+			if st.skipLine {
+				t.Fatal("skipLine should be false once giant record's newline was passed")
+			}
+			bytesBefore := st.bytesRead
+
+			// Complete the trailing line: reads only the trailing record from its line boundary.
+			appendRaw(t, s.Transcript, fullRec[splitAt:])
+			lead, err = tails.Snapshot(context.Background(), s)
+			if err != nil {
+				t.Fatalf("completing trailing line failed: %v", err)
+			}
+			if lead.Status != model.Done {
+				t.Fatalf("status after trailing line completion = %s, want Done", lead.Status)
+			}
+			if delta := st.bytesRead - bytesBefore; delta != int64(len(fullRec)) {
+				t.Fatalf("trailing completion reread %d bytes, want %d", delta, len(fullRec))
+			}
+		})
+
+		t.Run(engine+"/replacementAndTruncationWhileSkipping", func(t *testing.T) {
+			// Subcase 1: file replacement while skipLine == true.
+			s, _ := nativeTurnFixture(t, engine)
+			key := s.Engine + "\x00" + s.ID + "\x00" + s.Transcript
+			var tails NativeTurns
+
+			appendRaw(t, s.Transcript, []byte(`{"type":"progress","payload":"`+strings.Repeat("r", NativeTurnBytes+32<<10)))
+			if _, err := tails.Snapshot(context.Background(), s); err != nil {
+				t.Fatal(err)
+			}
+			if !tails.tails[key].skipLine {
+				t.Fatal("expected skipLine=true before replacement")
+			}
+			repl := s.Transcript + ".new"
+			var replContent []byte
+			if engine == "codex" {
+				b, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": s.ID}})
+				replContent = append(b, '\n')
+			}
+			replContent = append(replContent, makeActiveRecord(engine, s.ID, "u-repl", now)...)
+			if err := os.WriteFile(repl, replContent, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(repl, s.Transcript); err != nil {
+				t.Fatal(err)
+			}
+			lead, err := tails.Snapshot(context.Background(), s)
+			if err != nil {
+				t.Fatalf("snapshot after replacement while skipLine=true failed: %v", err)
+			}
+			if tails.tails[key].skipLine {
+				t.Fatal("skipLine was not cleared on file replacement")
+			}
+			if lead.Status != model.Active {
+				t.Fatalf("status after replacement = %s, want Active", lead.Status)
+			}
+
+			// Subcase 2: in-place truncation while skipLine == true.
+			appendRaw(t, s.Transcript, []byte(`{"type":"progress","payload":"`+strings.Repeat("t", NativeTurnBytes+32<<10)))
+			if _, err := tails.Snapshot(context.Background(), s); err != nil {
+				t.Fatal(err)
+			}
+			if !tails.tails[key].skipLine {
+				t.Fatal("expected skipLine=true before truncation")
+			}
+			var truncContent []byte
+			if engine == "codex" {
+				b, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": s.ID}})
+				truncContent = append(b, '\n')
+			}
+			truncContent = append(truncContent, makeDoneRecord(engine, s.ID, "a-trunc", now.Add(time.Second))...)
+			if err := os.WriteFile(s.Transcript, truncContent, 0600); err != nil {
+				t.Fatal(err)
+			}
+			lead, err = tails.Snapshot(context.Background(), s)
+			if err != nil {
+				t.Fatalf("snapshot after truncation while skipLine=true failed: %v", err)
+			}
+			if tails.tails[key].skipLine {
+				t.Fatal("skipLine was not cleared on truncation")
+			}
+			if lead.Status != model.Done {
+				t.Fatalf("status after truncation = %s, want Done", lead.Status)
+			}
+		})
+	}
+}

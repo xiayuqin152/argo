@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,43 +33,81 @@ func ReadAll(ctx context.Context, engine, path string) (records []ExportRecord, 
 		return nil, 0, err
 	}
 	defer f.Close()
+	if size == 0 {
+		return nil, 0, nil
+	}
+	return readAllFrom(ctx, engine, io.LimitReader(f, size), size)
+}
+
+func readAllFrom(ctx context.Context, engine string, src io.Reader, size int64) (records []ExportRecord, skipped int, err error) {
 	reader := providers.NewSessionReader(engine)
-	r := bufio.NewReaderSize(f, pageChunk)
+	r := consumeReaderPool.Get().(*bufio.Reader)
+	r.Reset(src)
+	defer func() {
+		r.Reset(nil)
+		consumeReaderPool.Put(r)
+	}()
+	var long bytes.Buffer
 	var at int64
 	for at < size {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		n := int64(0)
-		for {
-			chunk, err := r.ReadSlice('\n')
-			n += int64(len(chunk))
-			if errors.Is(err, bufio.ErrBufferFull) {
+		chunk, err := r.ReadSlice('\n')
+		start := at
+		var line []byte
+		switch {
+		case err == nil:
+			n := int64(len(chunk))
+			at += n
+			if n <= 1 || !providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)]) {
 				continue
 			}
-			if err != nil && !errors.Is(err, io.EOF) {
+			line = chunk
+		case errors.Is(err, bufio.ErrBufferFull):
+			n := int64(len(chunk))
+			wanted := providers.SessionRecordWanted(engine, chunk[:min(len(chunk), pageHead)])
+			oversized := false
+			long.Reset()
+			if wanted {
+				long.Write(chunk)
+			}
+			for errors.Is(err, bufio.ErrBufferFull) {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+				chunk, err = r.ReadSlice('\n')
+				n += int64(len(chunk))
+				if wanted && !oversized {
+					if n > maxRecord {
+						oversized = true
+						long.Reset()
+					} else {
+						long.Write(chunk)
+					}
+				}
+			}
+			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			break
-		}
-		if n == 0 || at+n > size {
-			break
-		}
-		start := at
-		at += n
-		head := make([]byte, min(n, pageHead))
-		if _, err := f.ReadAt(head, start); err != nil && !errors.Is(err, io.EOF) {
-			return nil, 0, err
-		}
-		if n <= 1 || !providers.SessionRecordWanted(engine, head) {
-			continue
-		}
-		if n > maxRecord {
-			skipped++
-			continue
-		}
-		line := make([]byte, n)
-		if _, err := f.ReadAt(line, start); err != nil && !errors.Is(err, io.EOF) {
+			if errors.Is(err, io.EOF) {
+				return records, skipped, nil
+			}
+			if err != nil {
+				return nil, 0, err
+			}
+			at += n
+			if !wanted {
+				continue
+			}
+			if oversized {
+				skipped++
+				continue
+			}
+			line = long.Bytes()
+		case errors.Is(err, io.EOF):
+			return records, skipped, nil
+		default:
 			return nil, 0, err
 		}
 		var o map[string]any

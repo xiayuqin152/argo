@@ -281,3 +281,207 @@ func TestTaskMembersThinkingTelemetryZeroAlloc(t *testing.T) {
 		t.Fatal("hasEntry missed matching role")
 	}
 }
+
+func TestTaskMemberRetryGenerationRolloverResetsPerAttemptStateAndLoopAlerts(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			dir := taskTestEnvironment(t)
+			now := time.Now().UTC().Truncate(time.Second)
+			taskID := "rollover-" + engine
+			meta := TaskMeta{
+				ID:          taskID,
+				Name:        "worker",
+				CLI:         engine,
+				Engine:      engine,
+				Autonomy:    AutonomyFull,
+				Workdir:     dir,
+				Status:      TaskRunning,
+				Attempts:    0,
+				Created:     now.Add(-time.Minute),
+				Started:     &now,
+				RunnerPID:   os.Getpid(),
+				RunnerStart: ProcessStart(os.Getpid()),
+			}
+			taskDir := writeTaskFixture(t, meta, "fix build")
+			eventsPath := filepath.Join(taskDir, "events.jsonl")
+
+			writeAttemptEvents := func(count int, startSec int) {
+				t.Helper()
+				var lines []string
+				for i := 0; i < count; i++ {
+					at := now.Add(time.Duration(startSec+i) * time.Second).Format(time.RFC3339Nano)
+					id := fmt.Sprintf("call_%d_%d", startSec, i)
+					if engine == "claude" {
+						lines = append(lines,
+							fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-opus-4","usage":{"input_tokens":500,"output_tokens":100},"content":[{"type":"tool_use","id":%q,"name":"Bash","input":{"command":"go test ./x"}}]}}`, at, id),
+							fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":%q,"is_error":true,"content":"Exit code 1\nFAIL\tx"}]}}`, at, id),
+						)
+					} else {
+						lines = append(lines,
+							fmt.Sprintf(`{"type":"item.started","item":{"id":%q,"type":"command_execution","command":"/bin/bash -lc 'go test ./x'","aggregated_output":"","exit_code":null,"status":"in_progress"}}`, id),
+							fmt.Sprintf(`{"type":"item.completed","item":{"id":%q,"type":"command_execution","command":"/bin/bash -lc 'go test ./x'","aggregated_output":"FAIL","exit_code":1,"status":"failed"}}`, id),
+						)
+					}
+				}
+				if err := os.WriteFile(eventsPath, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Attempt 0: 5 failing commands (one short of the 6-failure loop threshold)
+			// plus extra per-attempt fields that previously leaked across retries.
+			writeAttemptEvents(5, 0)
+
+			var agents TaskAgents
+			if st, err := agents.Stuck(taskID); err != nil || st != nil {
+				t.Fatalf("attempt 0 with 5 failures: stuck=%+v err=%v, want nil", st, err)
+			}
+
+			// Seed remaining per-attempt fields on the cached member to verify full wipe.
+			agents.mu.Lock()
+			member := agents.known[taskID]
+			member.agent.Usage.Context = 42000
+			member.agent.Usage.Compactions = 4
+			member.agent.WebSearch = model.SearchStats{Known: 3, Empty: 1}
+			member.agent.EphemeralEnvs = []model.EphemeralEnv{{ID: "99001", Deployed: true}}
+			member.agent.EphemeralDeployed = true
+			member.agent.Upstream = true
+			member.agent.Quota = true
+			member.agent.QuotaResetsAt = now.Add(time.Hour)
+			member.agent.FailKind = "invalid"
+			member.agent.FailNote = "400 invalid"
+			member.agent.Plan = &model.Plan{Total: 2, Done: 1}
+			member.agent.Reply = "stale reply"
+			member.agent.ReplyAt = now
+			member.agent.ActivityAt = now
+			member.agent.Seen = now
+			agents.mu.Unlock()
+
+			// Roll over attempt 0 -> 1 with a fresh events.jsonl containing 1 failure.
+			// If attempt 0's 5 failures leaked, 5+1=6 would trigger a false Stuck loop alert!
+			meta.Attempts = 1
+			meta.Status = TaskRunning
+			raw, err := json.Marshal(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp := filepath.Join(taskDir, "meta.json.tmp")
+			if err := os.WriteFile(tmp, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, filepath.Join(taskDir, "meta.json")); err != nil {
+				t.Fatal(err)
+			}
+			writeAttemptEvents(1, 30)
+
+			if st, err := agents.Stuck(taskID); err != nil || st != nil {
+				t.Fatalf("attempt 1 triggered false stuck loop from prior attempt: stuck=%+v err=%v", st, err)
+			}
+
+			agents.mu.Lock()
+			got := agents.known[taskID].agent.Clone()
+			agents.mu.Unlock()
+			if len(got.Results) != 1 {
+				t.Fatalf("attempt 1 Results len = %d, want 1 (prior attempt leaked)", len(got.Results))
+			}
+			wantContext := 0
+			if engine == "claude" {
+				wantContext = 500
+			}
+			if got.Usage.Context != wantContext || got.Usage.Compactions != 0 || got.WebSearch.Known != 0 || got.WebSearch.Empty != 0 || len(got.EphemeralEnvs) != 0 || got.EphemeralDeployed {
+				t.Fatalf("per-attempt usage/websearch/ephemeral leaked: %+v", got)
+			}
+			if got.Upstream || got.Quota || !got.QuotaResetsAt.IsZero() || got.FailKind != "" || got.FailNote != "" || got.Plan != nil || got.Reply != "" || !got.ReplyAt.IsZero() {
+				t.Fatalf("per-attempt failure/plan/reply leaked: upstream=%v quota=%v fail=%q plan=%+v reply=%q", got.Upstream, got.Quota, got.FailKind, got.Plan, got.Reply)
+			}
+			if got.Task != "fix build" || got.ID != TaskMemberID(taskID) {
+				t.Fatalf("task-level identity fields lost on rollover: ID=%q Task=%q", got.ID, got.Task)
+			}
+
+			// Verify !detail poll on rollover 1 -> 2 resets cached per-attempt state immediately
+			// without advancing generation so a later detail=true poll parses attempt 2 from byte 0.
+			meta.Attempts = 2
+			raw2, _ := json.Marshal(meta)
+			tmp2 := filepath.Join(taskDir, "meta.json.tmp2")
+			if err := os.WriteFile(tmp2, raw2, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp2, filepath.Join(taskDir, "meta.json")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(eventsPath); err != nil {
+				t.Fatal(err)
+			}
+
+			agents.mu.Lock()
+			m2 := agents.known[taskID]
+			agents.mu.Unlock()
+			if err := m2.refreshContents(context.Background(), taskID, "lead", false); err != nil {
+				t.Fatalf("!detail rollover refresh failed: %v", err)
+			}
+			if len(m2.agent.Results) != 0 || m2.agent.LastCheck != nil || len(m2.agent.Commands) != 0 {
+				t.Fatalf("!detail rollover leaked prior-attempt fields: results=%+v lastCheck=%+v cmds=%+v", m2.agent.Results, m2.agent.LastCheck, m2.agent.Commands)
+			}
+			if m2.events != nil || m2.claude != nil || m2.generation != 1 {
+				t.Fatalf("!detail rollover state unexpected: events=%v claude=%v generation=%d (want nil, nil, 1)", m2.events, m2.claude, m2.generation)
+			}
+			writeAttemptEvents(1, 60)
+			if err := m2.refreshContents(context.Background(), taskID, "lead", true); err != nil {
+				t.Fatalf("detail=true after !detail rollover failed: %v", err)
+			}
+			if m2.generation != 2 || len(m2.agent.Results) != 1 {
+				t.Fatalf("after detail=true on attempt 2: generation=%d results=%d", m2.generation, len(m2.agent.Results))
+			}
+
+			// Verify !detail-only member (events == nil) whose prior attempt recorded a
+			// meta.Error entry clears that stale error entry when Attempts rolls over.
+			errTaskID := "rollover-nodetail-" + engine
+			finished := now.Add(time.Second)
+			errMeta := TaskMeta{
+				ID:          errTaskID,
+				Name:        "worker-nd",
+				CLI:         engine,
+				Engine:      engine,
+				Autonomy:    AutonomyFull,
+				Workdir:     dir,
+				Status:      TaskFailed,
+				Error:       "attempt 0 exploded",
+				Attempts:    0,
+				Created:     now.Add(-time.Minute),
+				Started:     &now,
+				Finished:    &finished,
+				RunnerPID:   os.Getpid(),
+				RunnerStart: ProcessStart(os.Getpid()),
+			}
+			errTaskDir := writeTaskFixture(t, errMeta, "fix nodetail")
+			nd := &taskMember{}
+			if err := nd.refreshContents(context.Background(), errTaskID, "lead", false); err != nil {
+				t.Fatalf("!detail initial failed refresh: %v", err)
+			}
+			if nd.events != nil || !hasEntry(nd.agent, "error", "attempt 0 exploded") {
+				t.Fatalf("expected events==nil and recorded error entry, got events=%v entries=%+v", nd.events, nd.agent.Entries)
+			}
+			errMeta.Attempts = 1
+			errMeta.Status = TaskRunning
+			errMeta.Error = ""
+			errMeta.Finished = nil
+			rawND, _ := json.Marshal(errMeta)
+			tmpND := filepath.Join(errTaskDir, "meta.json.tmp")
+			if err := os.WriteFile(tmpND, rawND, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmpND, filepath.Join(errTaskDir, "meta.json")); err != nil {
+				t.Fatal(err)
+			}
+			if err := nd.refreshContents(context.Background(), errTaskID, "lead", false); err != nil {
+				t.Fatalf("!detail retry refresh: %v", err)
+			}
+			if len(nd.agent.Entries) != 0 || nd.agent.Status != model.Active {
+				t.Fatalf("!detail rollover with events==nil leaked prior error entry: status=%v entries=%+v", nd.agent.Status, nd.agent.Entries)
+			}
+		})
+	}
+}

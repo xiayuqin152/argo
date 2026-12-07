@@ -157,6 +157,9 @@ func (b *Budget) Edit(next Budget, now time.Time) {
 		if !same {
 			return
 		}
+		if old, ok := prev.Notified[kind]; !ok || old != limit {
+			return
+		}
 		if next.Notified == nil {
 			next.Notified = map[string]float64{}
 		}

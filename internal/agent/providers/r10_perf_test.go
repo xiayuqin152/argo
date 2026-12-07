@@ -851,6 +851,10 @@ func assertHookCompactMatchesFull(t *testing.T, m model.Manifest, eventsPath str
 	sCompact := makeSnap()
 	readHooksWith(m, &sCompact, &live, openCalls)
 
+	liveCompactOnly := hookLog{compactOnly: true}
+	sCompactOnly := makeSnap()
+	readHooksWith(m, &sCompactOnly, &liveCompactOnly, openCalls)
+
 	full := hookLog{
 		file:            live.file,
 		events:          live.events,
@@ -865,6 +869,11 @@ func assertHookCompactMatchesFull(t *testing.T, m model.Manifest, eventsPath str
 		b1, _ := json.MarshalIndent(sCompact, "", "  ")
 		b2, _ := json.MarshalIndent(sFull, "", "  ")
 		t.Fatalf("compacted hook replay diverged from full replay:\ncompact=%s\nfull=%s", b1, b2)
+	}
+	if !reflect.DeepEqual(sCompactOnly, sFull) {
+		b1, _ := json.MarshalIndent(sCompactOnly, "", "  ")
+		b2, _ := json.MarshalIndent(sFull, "", "  ")
+		t.Fatalf("compactOnly hook replay diverged from full replay:\ncompactOnly=%s\nfull=%s", b1, b2)
 	}
 	return sCompact
 }
@@ -1010,6 +1019,131 @@ func TestHookLogCompactionPreservesSettleToolsAndOutOfOrderExitPlanMode(t *testi
 		got := assertHookCompactMatchesFull(t, m, eventsPath, events, makeSnap, nil)
 		if got.Agents[0].Ask == nil || got.Agents[0].Ask.Plan != "plan-2" {
 			t.Fatalf("out-of-order ExitPlanMode ask = %+v, want plan-2", got.Agents[0].Ask)
+		}
+	})
+}
+
+func TestHookLogCompactionPreservesAskClearingAndNotificationContext(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "hook-ask-clear-parity")
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	base := time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+
+	t.Run("crossToolPermissionRequestClearedBySubsequentCompletedTool", func(t *testing.T) {
+		// Native Seen is <= ask.At (base), so only PreToolUse clearing removes the
+		// earlier cross-tool PermissionRequest. Folding Read PreToolUse+PostToolUse
+		// into hookActiveMarker would skip clearHookAsksForPreToolUse and leave a
+		// phantom Waiting permission dialog.
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{
+				ID:       "root",
+				Kind:     "claude",
+				Status:   model.Active,
+				StatusAt: base,
+				Seen:     base,
+			}}}
+		}
+		events := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+			{Received: at(3), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", ToolUseID: "b1", Message: "要执行：git push"},
+			{Received: at(4), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+			{Received: at(5), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+		}
+		got := assertHookCompactMatchesFull(t, m, eventsPath, events, makeSnap, nil)
+		if got.Agents[0].Ask != nil {
+			t.Fatalf("phantom permission Ask survived cross-tool PreToolUse+PostToolUse: %+v", got.Agents[0].Ask)
+		}
+		if got.Agents[0].Status != model.Active {
+			t.Fatalf("status = %v, want Active", got.Agents[0].Status)
+		}
+	})
+
+	t.Run("crossToolAskUserQuestionClearedBySubsequentCompletedTool", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{
+				ID:       "root",
+				Kind:     "claude",
+				Status:   model.Active,
+				StatusAt: base,
+				Seen:     base,
+			}}}
+		}
+		events := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "AskUserQuestion", ToolUseID: "q1", Message: "Continue?"},
+			{Received: at(3), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+			{Received: at(4), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+		}
+		got := assertHookCompactMatchesFull(t, m, eventsPath, events, makeSnap, nil)
+		if got.Agents[0].Ask != nil {
+			t.Fatalf("phantom AskUserQuestion survived cross-tool PreToolUse+PostToolUse: %+v", got.Agents[0].Ask)
+		}
+		if got.Agents[0].Status != model.Active {
+			t.Fatalf("status = %v, want Active", got.Agents[0].Status)
+		}
+	})
+
+	t.Run("liveParallelOpenCallsPreservedAcrossSiblingCompletion", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{
+				ID:       "root",
+				Kind:     "claude",
+				Status:   model.Active,
+				StatusAt: base,
+				Seen:     base,
+			}}}
+		}
+		events := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+			{Received: at(3), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", ToolUseID: "b1", Message: "要执行：git push"},
+			{Received: at(4), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+			{Received: at(5), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+		}
+		openCalls := map[string]map[string]bool{"": {"b1": true}}
+		got := assertHookCompactMatchesFull(t, m, eventsPath, events, makeSnap, openCalls)
+		if got.Agents[0].Ask == nil || got.Agents[0].Ask.Text != "要执行：git push" {
+			t.Fatalf("live parallel openCalls permission ask lost: %+v", got.Agents[0].Ask)
+		}
+		if len(got.Agents[0].Open) != 1 || got.Agents[0].Open[0].ID != "b1" {
+			t.Fatalf("open tools = %+v, want [b1]", got.Agents[0].Open)
+		}
+	})
+
+	t.Run("preToolUseBeforeNotificationPreservesOpenToolContext", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{
+				ID:       "root",
+				Kind:     "claude",
+				Status:   model.Active,
+				StatusAt: base,
+				Seen:     base,
+			}}}
+		}
+		// Notification arrives while b1 is open (matching open tool b1), then b1 finishes
+		// with PostToolUse which closes b1 and clears its matched Notification ask.
+		// Folding b1's PreToolUse+PostToolUse would strip b1 from target.Open when
+		// Notification runs, leaving an orphaned unmatched permission ask.
+		events := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1", Activity: "跑 deploy"},
+			{Received: at(3), Event: "Notification", SessionID: "root", NotificationType: "permission_prompt", Message: "Needs permission"},
+			{Received: at(4), Event: "PostToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+		}
+		got := assertHookCompactMatchesFull(t, m, eventsPath, events, makeSnap, nil)
+		if got.Agents[0].Ask != nil {
+			t.Fatalf("notification matched to completed tool leaked as phantom ask: %+v", got.Agents[0].Ask)
+		}
+		if got.Agents[0].Status != model.Active {
+			t.Fatalf("status = %v, want Active", got.Agents[0].Status)
 		}
 	})
 }

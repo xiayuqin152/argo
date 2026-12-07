@@ -1,10 +1,12 @@
 package providers
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -491,5 +493,90 @@ func TestCodexCodeModeRuleCommandReaderPopulatesSCMResultAfterCommandExecution(t
 	}
 	if a.SCMBuilds[1].Result != model.SCMRejected || a.SCMBuilds[1].Version != "" {
 		t.Fatalf("build[1] = %+v, want rejected with empty version", a.SCMBuilds[1])
+	}
+}
+
+func TestCodexCodeModeEphemeralEnvAndLongEnvelopeTrimming(t *testing.T) {
+	ClearCLIRules()
+	t.Cleanup(ClearCLIRules)
+	RegisterCLIRules(CLIRuleSet{
+		EphemeralEnvs: []EphemeralEnvRule{{
+			Binary:      "acme-env",
+			Groups:      []string{"env"},
+			IDFlags:     []string{"--env-id"},
+			IDRegex:     `^[0-9]{3,12}$`,
+			DeploySubs:  []string{"deploy"},
+			ReleaseSubs: []string{"release"},
+		}},
+	})
+
+	path := filepath.Join(t.TempDir(), "codemode-ephemeral.jsonl")
+	longPad := strings.Repeat("p", 320)
+	// Raw >256-byte leading-envelope CommandExecution record (non-ephemeral) whose
+	// aggregated_output is huge and non-empty with exit_code=1 so trimming removes
+	// the payload while preserving silent=false (Result.Failed stays true).
+	longEnvelopeCmd := fmt.Sprintf(
+		`{"extra_envelope_metadata":%q,"type":"event_msg","timestamp":"2026-10-14T06:00:05Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"ce_big","command":["/bin/bash","-lc","grep foo bar"],"status":"failed","exit_code":1,"aggregated_output":%q}}}`,
+		longPad, strings.Repeat("output-line\n", 128),
+	)
+	if trimmed := trimCodexCommand([]byte(longEnvelopeCmd)); len(trimmed) >= len(longEnvelopeCmd) {
+		t.Fatalf("trimCodexCommand did not trim >256-byte leading-envelope command: len %d -> %d", len(longEnvelopeCmd), len(trimmed))
+	}
+
+	writeLines(t, path,
+		codexMeta("root", "", ""),
+		// 1) Deploy command: output names the newly created env_id 51001 and expiration_time.
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "CommandExecution", "id": "ce_deploy",
+			"command":           []any{"/bin/bash", "-lc", "acme-env env deploy"},
+			"status":            "completed",
+			"exit_code":         0,
+			"aggregated_output": "{\"status\":\"success\",\"data\":{\"env_id\":\"51001\",\"expiration_time\":\"2026-10-14 12:00:00\",\"now\":\"2026-10-14 06:00:00\"}}\n",
+		}}, 1),
+		// 2) Query command: updates expiry for env_id 51001 from output.
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "CommandExecution", "id": "ce_query",
+			"command":           []any{"/bin/bash", "-lc", "acme-env env query --env-id 51001"},
+			"status":            "completed",
+			"exit_code":         0,
+			"aggregated_output": "{\"status\":\"success\",\"data\":{\"env_id\":\"51001\",\"expiration_time\":\"2026-10-14 14:00:00\",\"now\":\"2026-10-14 06:05:00\"}}\n",
+		}}, 2),
+		// 3) Release command returning exit_code=0 but JSON status=error in output:
+		//    preserving output ensures ephemeralOutputFailed detects the error and does NOT mark Released.
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "CommandExecution", "id": "ce_release_err",
+			"command":           []any{"/bin/bash", "-lc", "acme-env env release --env-id 51001"},
+			"status":            "completed",
+			"exit_code":         0,
+			"aggregated_output": "{\"status\":\"error\",\"error\":{\"code\":\"BUSY\",\"message\":\"still in use\"}}\n",
+		}}, 3),
+		// 4) Non-ephemeral command with >256-byte leading envelope.
+		json.RawMessage(longEnvelopeCmd),
+	)
+
+	cWire := newCodexCollector(model.Agent{ID: "root"})
+	if err := cWire.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	cRef := newCodexCollector(model.Agent{ID: "root"})
+	if err := codexParseReference(cRef, path, "root"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := cWire.agents["root"]
+	want := cRef.agents["root"]
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("codexCollector.parse diverged from codexParseReference:\ngot=%+v\nwant=%+v", got, want)
+	}
+	if !got.EphemeralDeployed || len(got.EphemeralEnvs) != 1 {
+		t.Fatalf("EphemeralEnvs = %+v, deployed=%v, want 1 deployed env", got.EphemeralEnvs, got.EphemeralDeployed)
+	}
+	env := got.EphemeralEnvs[0]
+	wantExpires := time.Date(2026, 10, 14, 14, 0, 0, 0, time.UTC)
+	if env.ID != "51001" || !env.Deployed || env.Released || !env.ExpiresAt.Equal(wantExpires) {
+		t.Fatalf("env = %+v, want ID=51001 Deployed=true Released=false ExpiresAt=%v", env, wantExpires)
+	}
+	if len(got.Results) != 4 || !got.Results[3].Failed {
+		t.Fatalf("results = %+v, want 4 results with 4th non-silent exit-1 Failed=true", got.Results)
 	}
 }

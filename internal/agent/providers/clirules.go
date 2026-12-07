@@ -140,6 +140,7 @@ type compiledCLI struct {
 
 type compiledEphemeral struct {
 	rule       EphemeralEnvRule
+	binary     []byte
 	valueFlags map[string]bool
 	idRE       *regexp.Regexp
 	urlIDRE    *regexp.Regexp
@@ -211,7 +212,7 @@ func RegisterCLIRules(set CLIRuleSet) {
 		if e.Binary == "" {
 			continue
 		}
-		ce := compiledEphemeral{rule: e, valueFlags: toFlagSet(e.ValueFlags)}
+		ce := compiledEphemeral{rule: e, binary: []byte(e.Binary), valueFlags: toFlagSet(e.ValueFlags)}
 		if e.IDRegex != "" {
 			ce.idRE, _ = regexp.Compile(e.IDRegex)
 		}
@@ -550,7 +551,7 @@ func ephemeralOutputCandidate(prefix []byte) bool {
 	rules := cliRulesState.ephemeral
 	cliRulesMu.RUnlock()
 	for _, r := range rules {
-		if bytes.Contains(prefix, []byte(r.rule.Binary)) {
+		if bytes.Contains(prefix, r.binary) {
 			return true
 		}
 	}

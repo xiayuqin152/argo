@@ -258,6 +258,9 @@ func (d *Deliverer) run(ctx context.Context, timeout time.Duration, dir string, 
 	}
 	cmd.WaitDelay = time.Second
 	err = cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	return buf.Bytes(), cmd.Process != nil, err
 }
 

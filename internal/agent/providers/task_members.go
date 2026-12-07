@@ -532,6 +532,29 @@ func (t *taskMember) readMeta(id, path string) error {
 	return nil
 }
 
+func (t *taskMember) resetAgent(id, parent string) {
+	parentID, unrecorded := parent, t.meta.ParentTaskID == nil
+	if t.meta.ParentTaskID != nil && *t.meta.ParentTaskID != "" {
+		parentID = TaskMemberID(*t.meta.ParentTaskID)
+	}
+	name := t.meta.Name + " · " + t.meta.CLI
+	if t.meta.Role != "" {
+		name = t.meta.Name + " · " + t.meta.Role + " · " + t.meta.CLI
+	}
+	t.agent = model.Agent{
+		ID:               TaskMemberID(id),
+		ParentID:         parentID,
+		ParentUnrecorded: unrecorded,
+		Name:             name,
+		Kind:             "task:" + t.meta.CLI,
+		Profile:          t.meta.Profile,
+		Status:           model.Active,
+		Started:          t.meta.Created,
+		StatusAt:         t.meta.Created,
+		Task:             t.prompt,
+	}
+}
+
 func (t *taskMember) refreshContents(ctx context.Context, id, parent string, detail bool) error {
 	taskCtx := ctx
 	if taskCtx == nil {
@@ -597,33 +620,32 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 		}
 		t.metaRead = true
 		if a.ID == "" {
-			*a = model.Agent{ID: TaskMemberID(id), ParentID: parent, Kind: "task:" + t.meta.CLI, Status: model.Active, Started: t.meta.Created, StatusAt: t.meta.Created}
-		}
-		a.ParentID, a.ParentUnrecorded = parent, t.meta.ParentTaskID == nil
-		if t.meta.ParentTaskID != nil && *t.meta.ParentTaskID != "" {
-			a.ParentID = TaskMemberID(*t.meta.ParentTaskID)
-		}
-		a.Name = t.meta.Name + " · " + t.meta.CLI
-		a.Profile = t.meta.Profile
-		if t.meta.Role != "" {
-			a.Name = t.meta.Name + " · " + t.meta.Role + " · " + t.meta.CLI
+			t.resetAgent(id, parent)
+		} else {
+			a.ParentID, a.ParentUnrecorded = parent, t.meta.ParentTaskID == nil
+			if t.meta.ParentTaskID != nil && *t.meta.ParentTaskID != "" {
+				a.ParentID = TaskMemberID(*t.meta.ParentTaskID)
+			}
+			a.Name = t.meta.Name + " · " + t.meta.CLI
+			a.Profile = t.meta.Profile
+			if t.meta.Role != "" {
+				a.Name = t.meta.Name + " · " + t.meta.Role + " · " + t.meta.CLI
+			}
 		}
 		// The runner record determines known task lifecycles, including the
 		// ended-member retention order. Unknown legacy states still need their
 		// native records; never guess a state to avoid reading them.
 		if !detail && taskStatus(t.meta.Status) != model.Unknown {
+			if t.generation != t.meta.Attempts {
+				t.resetAgent(id, parent)
+				t.events = nil
+				t.claude = nil
+				t.outputReadStamp = ""
+			}
 			return nil
 		}
 		if t.events == nil || t.generation != t.meta.Attempts {
-			if t.events != nil {
-				a.Entries = nil
-				a.Steps = nil
-				a.Effects = nil
-				a.Changes = nil
-				a.Activity = ""
-				a.Open = nil
-				a.Ask = nil
-			}
+			t.resetAgent(id, parent)
 			t.outputReadStamp = ""
 			events, _ := TaskFile(id, "events.jsonl")
 			t.events = &jsonlFile{path: events, maxSize: 32 << 20}

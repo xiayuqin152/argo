@@ -249,8 +249,69 @@ exec sleep 5
 	if handled || !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("Deliver: handled=%v err=%v", handled, err)
 	}
+	if !strings.Contains(err.Error(), "codex queue 超时") {
+		t.Fatalf("Deliver timeout error = %v, want substring %q", err, "codex queue 超时")
+	}
 	if time.Since(start) > 3*time.Second {
 		t.Fatalf("Deliver took %v", time.Since(start))
+	}
+}
+
+func TestProbeTimeoutIsNotCached(t *testing.T) {
+	probeOut := filepath.Join(t.TempDir(), "probe")
+	argsOut := filepath.Join(t.TempDir(), "args")
+	// First probe sleeps past ProbeTimeout; second probe succeeds immediately.
+	timeoutThenOK := `#!/bin/sh
+if [ "$1" = queue ] && [ "$2" = --help ]; then
+  echo x >> "$PROBE_OUT"
+  if [ "$(wc -l < "$PROBE_OUT")" -eq 1 ]; then
+    exec sleep 5
+  fi
+  echo "--thread <THREAD>"
+  echo "--message <TEXT>"
+  exit 0
+fi
+if [ "$1" = queue ]; then
+  echo ok > "$ARGS_OUT"
+  exit 0
+fi
+exit 2
+`
+	script := writeScript(t, timeoutThenOK)
+	d := NewWith(Options{
+		LookPath:     func(string) (string, error) { return script, nil },
+		Env:          append(os.Environ(), "PROBE_OUT="+probeOut, "ARGS_OUT="+argsOut),
+		ProbeTimeout: 100 * time.Millisecond,
+		ProbeTTL:     5 * time.Minute,
+	})
+	// First call: probe times out -> fall back to PTY without caching.
+	if handled, err := d.Deliver(context.Background(), Message{Thread: "t", Text: "hello"}); err != nil || handled {
+		t.Fatalf("first Deliver: handled=%v err=%v, want false, nil", handled, err)
+	}
+	// Second call immediately after: must re-probe and succeed.
+	if handled, err := d.Deliver(context.Background(), Message{Thread: "t", Text: "hello"}); err != nil || !handled {
+		t.Fatalf("second Deliver after probe timeout: handled=%v err=%v, want true, nil", handled, err)
+	}
+	if got := probeCount(t, probeOut); got != 2 {
+		t.Fatalf("probe ran %d times, want 2 (timeout not cached)", got)
+	}
+
+	// Definitive non-timeout exit-2 must remain cached across calls.
+	exit2ProbeOut := filepath.Join(t.TempDir(), "exit2_probe")
+	exit2Script := writeScript(t, "#!/bin/sh\necho x >> \"$PROBE_OUT\"\necho \"error: unrecognized subcommand 'queue'\" >&2\nexit 2\n")
+	d2 := NewWith(Options{
+		LookPath:     func(string) (string, error) { return exit2Script, nil },
+		Env:          append(os.Environ(), "PROBE_OUT="+exit2ProbeOut),
+		ProbeTimeout: time.Second,
+		ProbeTTL:     5 * time.Minute,
+	})
+	for i := 0; i < 3; i++ {
+		if handled, err := d2.Deliver(context.Background(), Message{Thread: "t", Text: "hello"}); err != nil || handled {
+			t.Fatalf("exit2 Deliver #%d: handled=%v err=%v, want false, nil", i, handled, err)
+		}
+	}
+	if got := probeCount(t, exit2ProbeOut); got != 1 {
+		t.Fatalf("definitive exit-2 probe ran %d times, want 1 (cached)", got)
 	}
 }
 

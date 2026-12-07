@@ -41,6 +41,7 @@ type nativeTurn struct {
 	info      os.FileInfo
 	ready     bool // the last read completed successfully for info
 	offset    int64
+	skipLine  bool // currently discarding the rest of an oversized line (>NativeTurnBytes)
 	used      time.Time
 	lead      model.Agent
 	claude    *claudeFile
@@ -59,6 +60,7 @@ func (t *nativeTurn) reset(s ManualSession) {
 	t.info = nil
 	t.ready = false
 	t.offset = 0
+	t.skipLine = false
 	t.bytesRead = 0
 	t.lead = model.Agent{ID: s.ID, Kind: s.Engine, Source: s.Transcript}
 	if s.Engine == "claude" {
@@ -193,14 +195,21 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		return model.Agent{}, fmt.Errorf("原生记录长度已改变，请重试")
 	}
 	t.bytesRead += int64(read)
-	if start > t.offset {
-		// A bounded bootstrap may start inside a giant record. Drop that
-		// fragment, never decode it or infer a turn's end from silence.
+	if err := ctx.Err(); err != nil {
+		return model.Agent{}, err
+	}
+	if start > t.offset || t.skipLine {
+		// A bounded bootstrap (or continuation of an oversized record) may sit
+		// inside a giant record. Drop through its terminating newline, never
+		// decode tail fragments or infer a turn's end from silence.
 		if i := bytes.IndexByte(data, '\n'); i >= 0 {
 			start += int64(i + 1)
 			data = data[i+1:]
+			t.offset = start
+			t.skipLine = false
 		} else {
 			t.offset = info.Size()
+			t.skipLine = true
 			t.info, t.ready = info, true
 			return t.agent(), nil
 		}

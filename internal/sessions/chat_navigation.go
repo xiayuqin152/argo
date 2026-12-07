@@ -379,29 +379,78 @@ func decodeUserTurnClaude(line []byte) []providers.ChatItem {
 		if json.Unmarshal(raw, &blocks) != nil || len(blocks) == 0 {
 			return nil
 		}
-		hasCandidate := false
-		contentSlice := make([]any, len(blocks))
+		// Pass 1: evaluate text blocks at their original block indices i so
+		// normal <=maxRecord turns with surviving user text skip image decoding.
+		hasText := false
+		hasImage := false
+		textSlice := make([]any, len(blocks))
 		for i, b := range blocks {
 			switch b.Type {
 			case "text":
 				if b.Text != "" {
-					contentSlice[i] = map[string]any{"type": "text", "text": b.Text}
-					hasCandidate = true
+					textSlice[i] = map[string]any{"type": "text", "text": b.Text}
+					hasText = true
 				}
 			case "image":
 				if len(b.Source) > 0 {
-					var src map[string]any
-					if json.Unmarshal(b.Source, &src) == nil {
-						contentSlice[i] = map[string]any{"type": "image", "source": src}
-						hasCandidate = true
-					}
+					hasImage = true
 				}
 			}
 		}
-		if !hasCandidate {
+		if !hasText && !hasImage {
 			return nil
 		}
-		return navClaudeUserItems(&r, contentSlice)
+		var textItems []providers.ChatItem
+		hasSurvivingText := false
+		if hasText {
+			textItems = navClaudeUserItems(&r, textSlice)
+			for _, it := range textItems {
+				if it.Type == "message" && it.Role == "user" && it.Text != "" {
+					hasSurvivingText = true
+					break
+				}
+			}
+		}
+		if hasSurvivingText {
+			if int64(len(line)) <= maxRecord {
+				return textItems
+			}
+			// Records > maxRecord are only admitted when they contain at least one
+			// valid raster image; inspect images lazily until the first valid one.
+			if !hasImage {
+				return nil
+			}
+			for i, b := range blocks {
+				if b.Type != "image" || len(b.Source) == 0 {
+					continue
+				}
+				var src map[string]any
+				if json.Unmarshal(b.Source, &src) != nil {
+					continue
+				}
+				imgSlice := make([]any, len(blocks))
+				imgSlice[i] = map[string]any{"type": "image", "source": src}
+				if imgItems := navClaudeUserItems(&r, imgSlice); chatRecordHasImage(imgItems) {
+					return append(textItems, imgItems...)
+				}
+			}
+			return nil
+		}
+		if !hasImage {
+			return nil
+		}
+		// Pass 2: no surviving text; inspect all image blocks at original indices
+		// so image-only turns compute exact image counts and primary block IDs.
+		imgSlice := make([]any, len(blocks))
+		for i, b := range blocks {
+			if b.Type == "image" && len(b.Source) > 0 {
+				var src map[string]any
+				if json.Unmarshal(b.Source, &src) == nil {
+					imgSlice[i] = map[string]any{"type": "image", "source": src}
+				}
+			}
+		}
+		return navClaudeUserItems(&r, imgSlice)
 	}
 	return nil
 }

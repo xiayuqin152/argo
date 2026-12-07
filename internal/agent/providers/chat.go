@@ -78,14 +78,14 @@ func ChatRecordWanted(engine string, prefix []byte) bool {
 // ChatRecord keeps the full Markdown up to the explicit display limit. It
 // shares native envelope filtering and text cleaning with the live collector.
 func ChatRecord(engine string, record map[string]any) []ChatItem {
-	return chatRecord(engine, record, nil, nil)
+	return chatRecord(engine, record, nil)
 }
 
 // ChatRecordWithSource admits source spans before message cleaning/clipping.
 // The index addresses the returned item. Returned spans are updated in place
 // to output coordinates; a changed span becomes {-1, -1}.
 func ChatRecordWithSource(engine string, record map[string]any, source func(index int, text string) [][2]int) []ChatItem {
-	return chatRecord(engine, record, source, nil)
+	return chatRecord(engine, record, source)
 }
 
 // ChatRecordCWD returns the record's recorded absolute working directory (or
@@ -100,69 +100,176 @@ func ChatRecordCWD(engine string, record map[string]any) string {
 	return chatCWD(o)
 }
 
+func chatItemFullID(id string, offset int64) string {
+	if id == "" || strings.HasPrefix(id, ":") {
+		return fmt.Sprintf("record:%d:%s", offset, id)
+	}
+	return id
+}
+
+func isFilteredChatUserText(text string) bool {
+	return isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
+}
+
 // ExtractChatImage locates and decodes the exact index-th validated embedded
-// raster image for itemID within one native record at byte offset.
+// raster image for itemID within one native record at byte offset, skipping
+// non-matching items and avoiding decoding unrelated images.
 func ExtractChatImage(engine string, record map[string]any, offset int64, itemID string, index int) (mime string, data []byte, ok bool) {
 	if itemID == "" || index < 0 {
 		return "", nil, false
 	}
-	var payloadsByItem map[int][]chatImagePayload
-	items := chatRecord(engine, record, nil, func(itemIdx int, payloads []chatImagePayload) {
-		if payloadsByItem == nil {
-			payloadsByItem = map[int][]chatImagePayload{}
+	o := obj(record)
+	switch engine {
+	case "claude":
+		if o["isSidechain"] == true || o["isCompactSummary"] == true {
+			return "", nil, false
 		}
-		payloadsByItem[itemIdx] = payloads
-	})
-	for i, it := range items {
-		id := it.ID
-		if id == "" || strings.HasPrefix(id, ":") {
-			id = fmt.Sprintf("record:%d:%s", offset, id)
-		}
-		if id != itemID {
-			continue
-		}
-		for _, p := range payloadsByItem[i] {
-			if p.meta.Index == index && p.b64 != "" {
-				return decodeRasterBase64(p.b64)
+		role := str(o["type"])
+		if role == "attachment" {
+			if _, _, ok := claudePersonaQueued(o); ok || !claudeHumanQueued(o) {
+				return "", nil, false
 			}
+			if index != 0 {
+				return "", nil, false
+			}
+			id := claudePromptID(o)
+			for i, raw := range arr(nested(o, "attachment", "prompt")) {
+				if chatItemFullID(fmt.Sprintf("%s:%d", id, i), offset) != itemID {
+					continue
+				}
+				if b64, ok := claudeBlockBase64(obj(raw)); ok {
+					return decodeRasterBase64(b64)
+				}
+				return "", nil, false
+			}
+			return "", nil, false
+		}
+		if role != "user" && role != "assistant" {
+			return "", nil, false
+		}
+		if role == "user" && (claudeTaskNotification(o) || str(nested(o["origin"], "kind")) == "peer") {
+			return "", nil, false
+		}
+		if o["isMeta"] == true {
+			return "", nil, false
+		}
+		m := obj(o["message"])
+		id := firstNonEmpty(str(o["uuid"]), str(m["id"]))
+		for i, raw := range arr(m["content"]) {
+			if chatItemFullID(fmt.Sprintf("%s:%d", id, i), offset) != itemID {
+				continue
+			}
+			b := obj(raw)
+			switch str(b["type"]) {
+			case "image":
+				if role != "user" || index != 0 {
+					return "", nil, false
+				}
+				if b64, ok := claudeBlockBase64(b); ok {
+					return decodeRasterBase64(b64)
+				}
+				return "", nil, false
+			case "tool_result":
+				return extractClaudeToolResultImage(b["content"], index)
+			}
+			return "", nil, false
 		}
 		return "", nil, false
+
+	case "codex":
+		if str(o["type"]) != "response_item" {
+			return "", nil, false
+		}
+		p := obj(o["payload"])
+		if chatItemFullID(str(p["id"]), offset) != itemID {
+			return "", nil, false
+		}
+		switch str(p["type"]) {
+		case "message":
+			role := str(p["role"])
+			if role != "user" && role != "assistant" {
+				return "", nil, false
+			}
+			content := arr(p["content"])
+			if role == "user" {
+				var texts []string
+				for _, c := range content {
+					b := obj(c)
+					switch str(b["type"]) {
+					case "input_text", "output_text":
+						texts = append(texts, str(b["text"]))
+					}
+				}
+				if isFilteredChatUserText(strings.Join(texts, "\n")) {
+					return "", nil, false
+				}
+			}
+			return extractCodexChatImage(content, index, false)
+		case "function_call_output", "custom_tool_call_output":
+			var blocks []any
+			if out := obj(p["output"]); out != nil {
+				blocks, _ = out["content"].([]any)
+			} else if list, ok := p["output"].([]any); ok {
+				blocks = list
+			}
+			return extractCodexChatImage(blocks, index, true)
+		}
 	}
 	return "", nil, false
 }
 
-type chatImagePayload struct {
-	meta ChatImage
-	b64  string
-}
-
-func claudeBase64ChatImage(b object, idx int) (chatImagePayload, bool) {
+func claudeBlockBase64(b object) (string, bool) {
 	if str(b["type"]) != "image" {
-		return chatImagePayload{}, false
+		return "", false
 	}
 	source := obj(b["source"])
 	if str(source["type"]) != "base64" {
-		return chatImagePayload{}, false
+		return "", false
 	}
 	data := str(source["data"])
-	kind, w, h, size, ok := inspectRasterBase64(data)
-	if !ok {
-		return chatImagePayload{}, false
-	}
-	return chatImagePayload{
-		meta: ChatImage{Index: idx, Type: kind, Width: w, Height: h, Size: size},
-		b64:  data,
-	}, true
+	return data, data != ""
 }
 
-func claudeToolResultChatImages(content any) []chatImagePayload {
-	var out []chatImagePayload
+func claudeBase64ChatImage(b object, idx int) (ChatImage, bool) {
+	data, ok := claudeBlockBase64(b)
+	if !ok {
+		return ChatImage{}, false
+	}
+	kind, w, h, size, ok := inspectRasterBase64(data)
+	if !ok {
+		return ChatImage{}, false
+	}
+	return ChatImage{Index: idx, Type: kind, Width: w, Height: h, Size: size}, true
+}
+
+func claudeToolResultChatImages(content any) []ChatImage {
+	var out []ChatImage
 	for _, raw := range arr(content) {
-		if p, ok := claudeBase64ChatImage(obj(raw), len(out)); ok {
-			out = append(out, p)
+		if img, ok := claudeBase64ChatImage(obj(raw), len(out)); ok {
+			out = append(out, img)
 		}
 	}
 	return out
+}
+
+func extractClaudeToolResultImage(content any, index int) (string, []byte, bool) {
+	validIdx := 0
+	for _, raw := range arr(content) {
+		b64, ok := claudeBlockBase64(obj(raw))
+		if !ok {
+			continue
+		}
+		if validIdx == index {
+			if mime, data, ok := decodeRasterBase64(b64); ok {
+				return mime, data, true
+			}
+			continue
+		}
+		if _, _, _, _, ok := inspectRasterBase64(b64); ok {
+			validIdx++
+		}
+	}
+	return "", nil, false
 }
 
 func codexImageURLString(v any) string {
@@ -183,66 +290,91 @@ func codexLocalImagePath(v any) string {
 	return p
 }
 
-func codexBlockChatImage(b object, idx int, allowGenericImage bool) (chatImagePayload, bool) {
+func codexBlockBase64(b object, allowGenericImage bool) (string, bool) {
 	switch str(b["type"]) {
 	case "input_image":
-		data, ok := parseDataImageURI(codexImageURLString(b["image_url"]))
-		if !ok {
-			return chatImagePayload{}, false
-		}
-		kind, w, h, size, ok := inspectRasterBase64(data)
-		if !ok {
-			return chatImagePayload{}, false
-		}
-		return chatImagePayload{
-			meta: ChatImage{Index: idx, Type: kind, Width: w, Height: h, Size: size},
-			b64:  data,
-		}, true
-	case "local_image":
-		if p := codexLocalImagePath(b["path"]); p != "" {
-			return chatImagePayload{meta: ChatImage{Index: idx, Path: p}}, true
-		}
+		return parseDataImageURI(codexImageURLString(b["image_url"]))
 	case "image":
 		if !allowGenericImage {
-			return chatImagePayload{}, false
+			return "", false
 		}
-		var data string
 		if src := obj(b["source"]); str(src["type"]) == "base64" {
-			data = str(src["data"])
-		} else if d := str(b["data"]); d != "" {
-			data = d
-		} else if parsed, ok := parseDataImageURI(codexImageURLString(b["image_url"])); ok {
-			data = parsed
+			data := str(src["data"])
+			return data, data != ""
 		}
-		kind, w, h, size, ok := inspectRasterBase64(data)
-		if !ok {
-			return chatImagePayload{}, false
+		if d := str(b["data"]); d != "" {
+			return d, true
 		}
-		return chatImagePayload{
-			meta: ChatImage{Index: idx, Type: kind, Width: w, Height: h, Size: size},
-			b64:  data,
-		}, true
+		return parseDataImageURI(codexImageURLString(b["image_url"]))
 	}
-	return chatImagePayload{}, false
+	return "", false
 }
 
-func codexOutputChatImages(blocks []any) []chatImagePayload {
-	var out []chatImagePayload
+func codexBlockChatImage(b object, idx int, allowGenericImage bool) (ChatImage, bool) {
+	if str(b["type"]) == "local_image" {
+		if p := codexLocalImagePath(b["path"]); p != "" {
+			return ChatImage{Index: idx, Path: p}, true
+		}
+		return ChatImage{}, false
+	}
+	data, ok := codexBlockBase64(b, allowGenericImage)
+	if !ok {
+		return ChatImage{}, false
+	}
+	kind, w, h, size, ok := inspectRasterBase64(data)
+	if !ok {
+		return ChatImage{}, false
+	}
+	return ChatImage{Index: idx, Type: kind, Width: w, Height: h, Size: size}, true
+}
+
+func codexOutputChatImages(blocks []any) []ChatImage {
+	var out []ChatImage
 	for _, raw := range blocks {
-		if p, ok := codexBlockChatImage(obj(raw), len(out), true); ok {
-			out = append(out, p)
+		if img, ok := codexBlockChatImage(obj(raw), len(out), true); ok {
+			out = append(out, img)
 		}
 	}
 	return out
 }
 
-func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int, onImages func(int, []chatImagePayload)) []ChatItem {
+func extractCodexChatImage(blocks []any, index int, allowGenericImage bool) (string, []byte, bool) {
+	validIdx := 0
+	for _, raw := range blocks {
+		b := obj(raw)
+		if str(b["type"]) == "local_image" {
+			if codexLocalImagePath(b["path"]) != "" {
+				if validIdx == index {
+					return "", nil, false
+				}
+				validIdx++
+			}
+			continue
+		}
+		b64, ok := codexBlockBase64(b, allowGenericImage)
+		if !ok {
+			continue
+		}
+		if validIdx == index {
+			if mime, data, ok := decodeRasterBase64(b64); ok {
+				return mime, data, true
+			}
+			continue
+		}
+		if _, _, _, _, ok := inspectRasterBase64(b64); ok {
+			validIdx++
+		}
+	}
+	return "", nil, false
+}
+
+func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int) []ChatItem {
 	o := obj(record)
 	recordCwd := chatCWD(o)
 	recordAt := firstNonEmpty(str(o["timestamp"]), str(nested(o, "attachment", "timestamp")))
 	var items []ChatItem
-	add := func(id, kind, role, text, name, call, diff string, payloads []chatImagePayload) {
-		if text == "" && diff == "" && len(payloads) == 0 && kind != "result" {
+	add := func(id, kind, role, text, name, call, diff string, imgs []ChatImage) {
+		if text == "" && diff == "" && len(imgs) == 0 && kind != "result" {
 			return
 		}
 		limit := 65536
@@ -256,25 +388,15 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		text, mapped := model.CleanWithSpans(text, spans)
 		text, mapped = model.ClipMaskedWithSpans(text, limit, mapped)
 		copy(spans, mapped)
-		var imgs []ChatImage
-		if len(payloads) > 0 {
-			imgs = make([]ChatImage, len(payloads))
-			for i, p := range payloads {
-				imgs[i] = p.meta
-			}
-		}
 		item := ChatItem{ID: id, Type: kind, Role: role, Text: text, Name: name, Call: call, Diff: model.ClipMasked(model.Clean(diff), 65536), At: recordAt, Images: imgs}
 		if kind == "tool" || kind == "message" {
 			item.Cwd = recordCwd
 		}
-		if onImages != nil && len(payloads) > 0 {
-			onImages(len(items), payloads)
-		}
 		items = append(items, item)
 	}
-	user := func(id, text string, payloads []chatImagePayload) {
-		if !isHarnessInjectedUserText(text) && !strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md") {
-			add(id, "message", "user", text, "", "", "", payloads)
+	user := func(id, text string, imgs []ChatImage) {
+		if !isFilteredChatUserText(text) {
+			add(id, "message", "user", text, "", "", "", imgs)
 		}
 	}
 	switch engine {
@@ -303,8 +425,8 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				case "text":
 					user(bid, str(b["text"]), nil)
 				case "image":
-					if p, ok := claudeBase64ChatImage(b, 0); ok {
-						add(bid, "message", "user", "", "", "", "", []chatImagePayload{p})
+					if img, ok := claudeBase64ChatImage(b, 0); ok {
+						add(bid, "message", "user", "", "", "", "", []ChatImage{img})
 					}
 				}
 			}
@@ -347,8 +469,8 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				}
 			case "image":
 				if role == "user" {
-					if p, ok := claudeBase64ChatImage(b, 0); ok {
-						add(bid, "message", "user", "", "", "", "", []chatImagePayload{p})
+					if img, ok := claudeBase64ChatImage(b, 0); ok {
+						add(bid, "message", "user", "", "", "", "", []ChatImage{img})
 					}
 				}
 			case "thinking":
@@ -375,7 +497,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					return nil
 				}
 				var texts []string
-				var imgs []chatImagePayload
+				var imgs []ChatImage
 				for _, c := range arr(p["content"]) {
 					b := obj(c)
 					switch str(b["type"]) {
@@ -414,7 +536,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				var output string
 				var failed bool
 				var exit *int
-				var imgs []chatImagePayload
+				var imgs []ChatImage
 				out := obj(p["output"])
 				if out != nil {
 					var known bool
