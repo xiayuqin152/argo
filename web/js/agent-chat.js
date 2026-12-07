@@ -100,6 +100,32 @@ function bindChatImageStrip(el) {
   el?.addEventListener?.('keydown', (e) => handleChatImageStripKey(el, e));
   return el;
 }
+function onCopyAnimEnd(e) {
+  const btn = e.currentTarget || e.target;
+  if (e.target === btn && (!e.animationName || e.animationName === 'chat-copy-hold')) {
+    delete btn.dataset.copied;
+    btn.removeEventListener?.('animationend', onCopyAnimEnd);
+  }
+}
+function flashCopyButton(btn) {
+  if (!btn?.dataset) return;
+  if (btn.dataset.copied === 'true') {
+    delete btn.dataset.copied;
+    void btn.offsetWidth;
+  }
+  btn.dataset.copied = 'true';
+  btn.addEventListener?.('animationend', onCopyAnimEnd);
+}
+function dispatchDisclosureToggle(det) {
+  if (typeof det.dispatchEvent === 'function' && typeof Event === 'function') {
+    det.dispatchEvent(new Event('toggle'));
+  } else if (typeof det.event === 'function') {
+    det.event('toggle');
+  } else if (typeof det.listeners?.get === 'function') {
+    const ev = { type: 'toggle', target: det, currentTarget: det };
+    for (const l of [...(det.listeners.get('toggle') || [])]) (typeof l === 'function' ? l : l.fn)(ev);
+  }
+}
 const store = (() => { try { return window.localStorage; } catch { return null; } })();
 if (!document.querySelector('link[data-loom="agent-chat"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/agent-chat.css'), dataset: { loom: 'agent-chat' } }));
 
@@ -133,6 +159,88 @@ export class AgentChat {
     else (acts || pane.head)?.prepend?.(this.toggle);
     this.earlier = h('button.btn.sm.chat-earlier', { type: 'button', hidden: true, onclick: () => this.load('before') }, '加载更早的一页');
     this.list = h('div.chat-list', { role: 'log', 'aria-label': '消息', 'aria-live': 'off' });
+    this.list.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+      const parentEl = (el) => el?.parentElement || el?.parentNode || null;
+      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-activity') || el.classList?.contains?.('chat-raw'));
+      const directSummary = (det) => {
+        for (const c of det?.children || []) if (c.tagName === 'SUMMARY') return c;
+        return null;
+      };
+      if (e.key === 'Escape') {
+        for (let cur = e.target; cur && cur !== this.list; cur = parentEl(cur)) {
+          if (isDisclosure(cur) && cur.open) {
+            e.preventDefault();
+            e.stopPropagation();
+            cur.open = false;
+            dispatchDisclosureToggle(cur);
+            directSummary(cur)?.focus?.({ preventScroll: true });
+            return;
+          }
+        }
+        return;
+      }
+      if (e.target?.tagName !== 'SUMMARY') return;
+      const det = parentEl(e.target);
+      if (!isDisclosure(det)) return;
+      const isVisibleSummary = (s) => {
+        if (s?.tagName !== 'SUMMARY') return false;
+        const owner = parentEl(s);
+        if (!isDisclosure(owner) || owner.hidden || s.hidden) return false;
+        for (let p = parentEl(owner); p && p !== this.list; p = parentEl(p)) {
+          if (p.hidden) return false;
+          if (p.tagName === 'DETAILS' && !p.open) return false;
+        }
+        return true;
+      };
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (!det.open) {
+          det.open = true;
+          dispatchDisclosureToggle(det);
+          return;
+        }
+        for (const s of det.querySelectorAll?.('summary') || []) {
+          if (s !== e.target && isVisibleSummary(s)) {
+            s.focus?.({ preventScroll: true });
+            s.scrollIntoView?.({ block: 'nearest' });
+            return;
+          }
+        }
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (det.open) {
+          det.open = false;
+          dispatchDisclosureToggle(det);
+          return;
+        }
+        for (let p = parentEl(det); p && p !== this.list; p = parentEl(p)) {
+          if (isDisclosure(p)) {
+            const ps = directSummary(p);
+            if (ps) { ps.focus?.({ preventScroll: true }); ps.scrollIntoView?.({ block: 'nearest' }); }
+            return;
+          }
+        }
+        return;
+      }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
+      const scope = det.closest?.('.chat-turn-body') || det.closest?.('.chat-activity') || this.list;
+      const summaries = [...(scope.querySelectorAll?.('summary') || [])].filter(isVisibleSummary);
+      const idx = summaries.indexOf(e.target);
+      if (idx < 0 || !summaries.length) return;
+      let nextIdx = idx;
+      if (e.key === 'ArrowDown') nextIdx = Math.min(summaries.length - 1, idx + 1);
+      else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = summaries.length - 1;
+      e.preventDefault();
+      if (nextIdx !== idx) {
+        summaries[nextIdx].focus?.({ preventScroll: true });
+        summaries[nextIdx].scrollIntoView?.({ block: 'nearest' });
+      }
+    });
     this.emptyTitle = h('h3', '正在读取会话');
     this.emptyText = h('p', '连接后即可发送消息。');
     this.empty = h('div.chat-empty', icon('agents'), this.emptyTitle, this.emptyText);
@@ -145,7 +253,7 @@ export class AgentChat {
     this.receipts = h('details.chat-pending', { 'aria-label': '发送记录', hidden: true },
       h('summary.chat-pending-summary', icon('send'), this.receiptStatus, this.receiptCount, icon('chevronDown')),
       this.receiptList);
-    this.jump = h('button.btn.sm.chat-jump', { type: 'button', hidden: true, onclick: () => this.latest() }, '新消息 · 回到底部');
+    this.jump = h('button.btn.sm.chat-jump', { type: 'button', hidden: true, onclick: () => this.latest() }, icon('chevronDown'), '新消息 · 回到底部');
     this.notice = h('div.chat-notice', { role: 'status' });
     this.cards = h('div.chat-cards', { role: 'region', 'aria-label': 'Agent 提问', 'aria-live': 'polite' });
     this.approvals = h('div.chat-approvals', { role: 'region', 'aria-label': '审批请求', 'aria-live': 'polite' });
@@ -177,8 +285,8 @@ export class AgentChat {
       h('small.chat-attachment-hint', '支持粘贴图片、拖入文件 · 附件作为文件引用发送'));
     this.navigation = new ChatNavigation(this);
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []));
-    this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage, this.jump,
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump);
+    this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
     pane.host.after(this.el);
@@ -225,10 +333,26 @@ export class AgentChat {
     });
     this.bindAttachments();
     this.scroller.addEventListener('scroll', () => {
+      const wasStuck = this.stuck;
       this.stuck = nearChatBottom(this.scroller);
       const jumpHidden = this.stuck && this.mode === 'latest';
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+      if (!wasStuck && this.stuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
+        this.schedulePoll(0);
+      }
     }, { passive: true });
+    this.imageBottomPending = false;
+    const onImageSettle = (e) => {
+      if (e?.target?.tagName !== 'IMG' || this.imageBottomPending) return;
+      if (this.disposed || !this.active || !this.stuck || this.mode !== 'latest') return;
+      this.imageBottomPending = true;
+      Promise.resolve().then(() => {
+        this.imageBottomPending = false;
+        if (!this.disposed && this.active && this.stuck && this.mode === 'latest') this.bottom();
+      });
+    };
+    this.list.addEventListener('load', onImageSettle, true);
+    this.list.addEventListener('error', onImageSettle, true);
     const onScrollInteract = () => {
       if (this.active && !this.disposed && !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
         this.p.markSeen?.();
@@ -244,6 +368,7 @@ export class AgentChat {
     });
     this.observer.observe(pane.el);
     this.resizeObserver = new ResizeObserver((entries) => {
+      if (this.disposed || !this.active) return;
       if (this.ignoreNextDockResize && Array.isArray(entries) && entries.length === 1 && entries[0]?.target === this.dock) {
         this.ignoreNextDockResize = false;
         if (this.el.clientWidth === this.lastInputWidth && this.el.clientHeight === this.lastElHeight) {
@@ -353,7 +478,7 @@ export class AgentChat {
     this.stopFocus?.(); this.jumpFocus?.();
     this.stopFocus = this.jumpFocus = null;
     if (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn) document.activeElement.blur();
-    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; this.answeredQuestion = this.askKey = null;
+    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
     this.queueView = null; this.queueExpanded = false; this.queueRenderKey = '';
     if (this.queuePanel) { this.queuePanel.hidden = true; this.queuePanel.replaceChildren(); }
     this.approvalCards = null; this.approvalKey = null;
@@ -512,7 +637,6 @@ export class AgentChat {
     const composerScrollHeight = this.composer.scrollHeight;
     const attentionOffset = this.attention.offsetHeight;
     const navOffset = this.navigation.el.offsetHeight;
-    const jumpOffset = this.jump.hidden ? 0 : this.jump.offsetHeight;
     const dockStatusScroll = this.dockStatus.scrollHeight;
     const scrollerHeight = this.scroller.clientHeight;
     const layoutKey = `${height}:${compact ? 1 : 0}:${navigating ? 1 : 0}`;
@@ -543,7 +667,7 @@ export class AgentChat {
       }
     }
     const inputBoxDelta = Math.max(0, prevInputOffset - prevInputClient);
-    const fixed = composerScrollHeight - prevInputOffset + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding + jumpOffset;
+    const fixed = composerScrollHeight - prevInputOffset + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding;
     const status = Math.min(dockStatusScroll, compact ? 32 : 100);
     const max = Math.max(52, Math.min(216, Math.floor(height * .32), height - fixed - status));
     const maxStr = `${max}px`;
@@ -557,6 +681,7 @@ export class AgentChat {
     const wide = !!this.el.classList?.contains?.('chat-wide');
     const wideChanged = this.lastWide !== undefined && this.lastWide !== wide;
     const widthChanged = this.lastInputWidth !== width || wideChanged;
+    const heightChanged = this.lastElHeight !== undefined && this.lastElHeight !== height;
     this.lastInputValue = val;
     this.lastInputLen = val.length;
     this.lastInputLines = newlines;
@@ -567,6 +692,7 @@ export class AgentChat {
     this.inputPureGrow = false;
     let nextInputHeight;
     const currentHeight = this.input.style.height;
+    const currentMaxHeight = this.input.style.maxHeight;
     if (!val) {
       if (currentHeight !== 'auto') {
         this.input.style.height = 'auto';
@@ -576,7 +702,9 @@ export class AgentChat {
         nextInputHeight = Math.min(inputScrollHeight, max);
         if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
       }
-      if (nextInputHeight > 0 && (!this.minInputHeight || nextInputHeight < this.minInputHeight)) this.minInputHeight = nextInputHeight;
+      const clientH = this.input.clientHeight;
+      const emptyMin = Number.isFinite(clientH) && clientH > 0 ? Math.min(nextInputHeight, clientH) : nextInputHeight;
+      if (Number.isFinite(emptyMin) && emptyMin > 0 && (!this.minInputHeight || emptyMin < this.minInputHeight)) this.minInputHeight = emptyMin;
     } else if (currentHeight === 'auto' || inputScrollHeight > prevInputClient) {
       nextInputHeight = Math.min(inputScrollHeight, max);
       if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
@@ -595,16 +723,18 @@ export class AgentChat {
       this.input.style.height = 'auto';
       if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
       nextInputHeight = Math.min(this.input.scrollHeight, max);
-      if (newlines === 0 && nextInputHeight > 0 && (!this.minInputHeight || nextInputHeight < this.minInputHeight)) this.minInputHeight = nextInputHeight;
       this.input.style.height = `${nextInputHeight}px`;
     }
-    if (this.input.style.height !== currentHeight) this.ignoreNextDockResize = true;
+    if ((this.input.style.height !== currentHeight || this.input.style.maxHeight !== currentMaxHeight)
+      && Number.isFinite(nextInputHeight) && nextInputHeight !== prevInputClient) {
+      this.ignoreNextDockResize = true;
+    }
     const statusMax = `${Math.max(0, height - fixed - (nextInputHeight + inputBoxDelta))}px`;
     if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
     const scrollerChanged = this.lastScrollerHeight !== scrollerHeight;
     this.lastScrollerHeight = scrollerHeight;
-    if ((scrollerChanged || wideChanged) && this.stuck && this.mode === 'latest') this.bottom();
-    this.rail?.onResize?.();
+    if ((scrollerChanged || widthChanged) && this.stuck && this.mode === 'latest') this.bottom();
+    if (widthChanged || heightChanged || scrollerChanged || (this.rail?.preview && !this.rail.preview.hidden)) this.rail?.onResize?.();
   }
   scheduleSaveDraft() {
     if (!this.identity) return;
@@ -778,7 +908,7 @@ export class AgentChat {
     restoreFocus.ownsFocus = () => owned;
     return restoreFocus;
   }
-  cancelRead() { clearTimeout(this.timer); this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; }
+  cancelRead() { clearTimeout(this.timer); this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; this.loadingDir = null; }
   canRender() { return this.canPoll() && activeHostID() === this.p.hostID && visiblePane(this.p.key); }
   canPoll() { return !this.disposed && this.active && this.visible && !document.hidden; }
   schedulePoll() {
@@ -797,14 +927,16 @@ export class AgentChat {
     if (!this.canPoll()) return;
     clearTimeout(this.timer);
     if (!this.loading && this.mode === 'latest') await this.load(this.identity ? 'tail' : 'latest');
-    this.schedulePoll();
+    else this.schedulePoll();
   }
   async load(dir, location = null) {
-    if (dir === 'around' || dir === 'latest') this.cancelRead();
+    if (dir === 'around' || dir === 'latest' || ((dir === 'before' || dir === 'after') && this.loading && this.loadingDir === 'tail')) this.cancelRead();
     if (this.loading || this.disposed) return;
-    if (this.windowPage.move(dir)) { this.showWindow(dir, true); return; }
+    if (this.windowPage.move(dir)) { this.showWindow(dir, true); this.schedulePoll(); return; }
     const seq = ++this.seq;
     this.loading = true;
+    this.loadingDir = dir;
+    let nextPollMs = null;
     const ctl = new AbortController(); this.controller = ctl;
     const after = dir === 'tail' && !this.stuck ? this.tailEnd ?? this.end : this.end;
     let q = dir === 'around' ? { around: location.offset } : dir === 'before' ? { before: this.start } : dir === 'after' || dir === 'tail' ? { after } : {};
@@ -875,7 +1007,7 @@ export class AgentChat {
       if (dir === 'tail' && q.after !== this.end) {
         // The user reached the bottom while a scanned-cursor request was in
         // flight. Read from the displayed cursor on the next poll to fill gaps.
-        this.tailEnd = page.end; return;
+        this.tailEnd = page.end; nextPollMs = 0; return;
       }
       const replace = dir !== 'tail';
       let changed = true;
@@ -901,7 +1033,14 @@ export class AgentChat {
       }
       this.notice.textContent = e.status === 409 ? '会话或记录已变化，正在重新读取…' : `读取失败：${e.message}`;
       this.readNote = this.notice.textContent;
-    } finally { if (seq === this.seq) { this.loading = false; this.schedulePoll(); } }
+    } finally {
+      if (seq === this.seq) {
+        this.loading = false;
+        this.loadingDir = null;
+        if (nextPollMs === null) this.schedulePoll();
+        else this.schedulePoll(nextPollMs);
+      }
+    }
   }
   resetWindow() {
     this.navigation?.reset();
@@ -959,7 +1098,10 @@ export class AgentChat {
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
       return;
     }
-    this.items = new Map(this.windowPage.visible.map(it => [it.id, it]));
+    const nextItems = new Map();
+    const visible = this.windowPage.visible;
+    for (let i = 0; i < visible.length; i++) nextItems.set(visible[i].id, visible[i]);
+    this.items = nextItems;
     this.start = this.windowPage.start; this.end = this.windowPage.end;
     this.earlier.hidden = !this.windowPage.older;
     this.next.hidden = !this.windowPage.later;
@@ -972,7 +1114,7 @@ export class AgentChat {
     if ((dir === 'latest' || dir === 'tail') && this.stuck) this.bottom();
     else if (replace && dir !== 'latest') { this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; }
     else if (!this.stuck) this.jump.hidden = false;
-    this.rail?.onItemsChanged?.();
+    this.rail?.onItemsChanged?.(dir);
   }
   renderItems(replace) {
     // Page reads can overlap the displayed window. Only a session/source
@@ -982,16 +1124,23 @@ export class AgentChat {
     if (this.renderedProjection === projection) return;
     this.renderedProjection = projection;
     const { groups, orphans } = projection;
-    this.empty.hidden = groups.length > 0;
-    this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
-    this.emptyText.textContent = '描述目标，或添加文件开始对话。';
-    this.earlier.textContent = orphans ? `加载更早的一页（${orphans} 项工具结果的调用在前页）` : '加载更早的一页';
+    const emptyHidden = groups.length > 0;
+    if (this.empty.hidden !== emptyHidden) this.empty.hidden = emptyHidden;
+    const emptyTitle = `与 ${this.agentLabel} 开始对话`;
+    if (this.emptyTitle.textContent !== emptyTitle) this.emptyTitle.textContent = emptyTitle;
+    const emptyText = '描述目标，或添加文件开始对话。';
+    if (this.emptyText.textContent !== emptyText) this.emptyText.textContent = emptyText;
+    const earlierText = orphans ? `加载更早的一页（${orphans} 项工具结果的调用在前页）` : '加载更早的一页';
+    if (this.earlier.textContent !== earlierText) this.earlier.textContent = earlierText;
     this.syncNodes(this.list, groups, (it) => {
       if (it.kind === 'user') return this.itemNode(it);
-      return h('section.chat-turn', h('div.chat-turn-head', icon('agents'), this.agentLabel), h('div.chat-turn-body'));
+      const turnBody = h('div.chat-turn-body');
+      const turn = h('section.chat-turn', h('div.chat-turn-head', icon('agents'), this.agentLabel), turnBody);
+      turn._turnBody = turnBody;
+      return turn;
     }, (node, it) => {
       if (it.kind !== 'assistant') return false;
-      this.renderTurn(node.querySelector('.chat-turn-body'), it.children);
+      this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children);
     }, true);
   }
   projection() {
@@ -1020,13 +1169,39 @@ export class AgentChat {
   }
   renderTurn(parent, children) {
     const rows = [];
-    for (const child of children) {
+    const nonMsg = [];
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child.type !== 'message') nonMsg.push(child);
       const activity = child.type === 'thinking' || child.kind === 'reads' || child.type === 'tool' && !['plan', 'question'].includes(child.kind);
       const last = rows.at(-1);
       if (activity && last?.kind === 'activity') last.children.push(child);
       else rows.push(activity ? { id: `activity:${child.id}`, kind: 'activity', children: [child] } : child);
     }
-    const turnImages = this.collectTurnImages(children);
+    let turnImages = [];
+    if (typeof chatImageURL === 'function' && nonMsg.length) {
+      const imgCtxKey = `${this.identity?.session || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.id}`;
+      const prevDeps = parent._turnImgDeps;
+      let cached = null;
+      if (prevDeps && parent._turnImgCtx === imgCtxKey && prevDeps.length === nonMsg.length) {
+        let sameDeps = true;
+        for (let i = 0; i < nonMsg.length; i++) {
+          if (prevDeps[i] !== nonMsg[i]) { sameDeps = false; break; }
+        }
+        if (sameDeps) cached = parent._turnImgResult;
+      }
+      if (cached) {
+        turnImages = cached;
+      } else {
+        turnImages = this.collectTurnImages(nonMsg);
+        parent._turnImgDeps = nonMsg;
+        parent._turnImgCtx = imgCtxKey;
+        parent._turnImgResult = turnImages;
+      }
+    } else if (parent._turnImgDeps) {
+      parent._turnImgDeps = null;
+      parent._turnImgResult = null;
+    }
     if (turnImages.length) {
       let at = rows.findIndex((r) => r.type === 'message');
       if (at < 0) at = rows.length;
@@ -1039,7 +1214,16 @@ export class AgentChat {
     }
     this.syncNodes(parent, rows, (it, previous) => {
       if (it.kind === 'activity') {
-        return h('details.chat-activity', h('summary', icon('chevron'), h('span.chat-activity-label'), h('span.chat-activity-failure')), h('div.chat-activity-body'));
+        const label = h('span.chat-activity-label');
+        const failure = h('span.chat-activity-failure');
+        const actBody = h('div.chat-activity-body');
+        const act = h('details.chat-activity',
+          h('summary', { tabindex: '0' }, icon('chevron'), h('span.chat-activity-dot', { 'aria-hidden': 'true' }), label, failure),
+          actBody);
+        act._actLabel = label;
+        act._actFailure = failure;
+        act._actBody = actBody;
+        return act;
       }
       if (it.kind === 'turn-images') {
         const { gallery, indexOf } = this.buildImageGallery(it.images);
@@ -1059,7 +1243,7 @@ export class AgentChat {
       }
       if (it.type === 'message' && node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source) {
         if (node._msgText === it.text && node._msgCwd === (it.cwd || '') && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
-        const body = node.querySelector('.sv-text');
+        const body = node._msgBody || node.querySelector('.sv-text');
         if (!body) return false;
         node._msgText = it.text;
         node._msgCwd = it.cwd || '';
@@ -1067,17 +1251,47 @@ export class AgentChat {
         const inlinePaths = new Set();
         const gallery = node._msgGallery ||= [];
         gallery.length = 0;
-        const freshBlocks = renderMarkdown(it.text, this.assistantMarkdownOpts(it, inlinePaths, gallery));
+        const cacheKey = `${it.cwd || ''}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
+        const prevCache = node._mdCache;
+        const curKids = body.childNodes;
+        let canReuse = Array.isArray(prevCache) && prevCache.length > 0
+          && node._mdCacheKey === cacheKey
+          && prevCache.length === curKids.length
+          && !body.querySelector?.('mark[data-chat-find]');
+        if (canReuse) {
+          for (let i = 0; i < prevCache.length; i++) {
+            if (prevCache[i]?.node !== curKids[i]) { canReuse = false; break; }
+          }
+        }
+        const nextCache = [];
+        const rawText = it.text || '';
+        const normText = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
+        const freshBlocks = renderMarkdown(normText, this.assistantMarkdownOpts(it, inlinePaths, gallery, {
+          reuse: canReuse ? prevCache : null,
+          prevText: canReuse ? (node._mdPrevText || '') : '',
+          cacheOut: nextCache,
+        }));
+        node._mdCache = nextCache;
+        node._mdCacheKey = cacheKey;
+        node._mdPrevText = normText;
         // Reuse unchanged leading block DOM nodes during streaming so text
         // selection on completed paragraphs and <pre> scroll positions survive.
-        const curKids = body.childNodes;
-        if (curKids.length && typeof curKids[0]?.outerHTML === 'string') {
-          let prefix = 0;
-          const limit = Math.min(curKids.length, freshBlocks.length);
-          while (prefix < limit && curKids[prefix].tagName === freshBlocks[prefix].tagName && curKids[prefix].outerHTML === freshBlocks[prefix].outerHTML) {
-            prefix++;
+        let prefix = 0;
+        const limit = Math.min(curKids.length, freshBlocks.length);
+        while (prefix < limit && curKids[prefix] === freshBlocks[prefix]) prefix++;
+        if (prefix < limit && typeof curKids[prefix]?.outerHTML === 'string') {
+          while (prefix < limit) {
+            const cur = curKids[prefix], fresh = freshBlocks[prefix];
+            if (cur === fresh) { prefix++; continue; }
+            if (cur.tagName !== fresh.tagName) break;
+            if (cur.outerHTML === fresh.outerHTML || (cur.outerHTML.includes(' data-copied="true"') && cur.outerHTML.replace(/ data-copied="true"/g, '') === fresh.outerHTML)) {
+              if (nextCache[prefix]) nextCache[prefix].node = cur;
+              prefix++;
+            } else break;
           }
-          while (body.childNodes.length > prefix) body.lastChild.remove();
+        }
+        if (prefix > 0) {
+          while (body.childNodes.length > prefix) body.childNodes[body.childNodes.length - 1].remove();
           for (let i = prefix; i < freshBlocks.length; i++) body.append(freshBlocks[i]);
         } else {
           body.replaceChildren(...freshBlocks);
@@ -1088,33 +1302,63 @@ export class AgentChat {
         const imagesKey = extra.length ? `${inlineCount}\0${extra.map((e) => e.key).join('\0')}` : '';
         if (imagesKey !== (node._msgImagesKey || '')) {
           node._msgImagesKey = imagesKey;
-          const prevBar = node.querySelector('.chat-message-images');
+          const prevBar = node._msgImagesBar ?? node.querySelector('.chat-message-images');
           if (extra.length) {
             const tiles = extra.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }));
             if (prevBar) prevBar.replaceChildren(...tiles);
             else {
               const bar = bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': '消息中的图片' }, ...tiles));
-              const acts = node.querySelector('.chat-message-actions');
+              node._msgImagesBar = bar;
+              const acts = node._msgActions || node.querySelector('.chat-message-actions');
               if (acts && typeof node.insertBefore === 'function') node.insertBefore(bar, acts);
               else node.append(bar);
             }
           } else if (prevBar) {
             prevBar.remove();
+            node._msgImagesBar = null;
           }
         }
         return true;
       }
       if (it.kind !== 'activity') return false;
-      const items = it.children.flatMap((child) => child.kind === 'reads' ? child.children : [child]);
-      const tools = items.filter((child) => child.type === 'tool'), thinking = items.filter((child) => child.type === 'thinking');
-      const failed = tools.filter((child) => child.failed).length, running = tools.some((child) => !child.done);
-      const label = node.querySelector('.chat-activity-label'), text = [tools.length ? `${tools.length} 项工具活动` : '', thinking.length ? `${thinking.length} 次思考` : '', running ? '等待结果' : ''].filter(Boolean).join(' · ');
-      const failure = node.querySelector('.chat-activity-failure'), failureText = failed ? `${failed} 项失败` : '';
+      let toolCount = 0, thinkingCount = 0, failedCount = 0, running = false;
+      for (let i = 0; i < it.children.length; i++) {
+        const child = it.children[i];
+        if (child.kind === 'reads') {
+          const sub = child.children;
+          for (let j = 0; j < sub.length; j++) {
+            const c = sub[j];
+            if (c.type === 'tool') {
+              toolCount++;
+              if (c.failed) failedCount++;
+              if (!c.done) running = true;
+            } else if (c.type === 'thinking') {
+              thinkingCount++;
+            }
+          }
+        } else if (child.type === 'tool') {
+          toolCount++;
+          if (child.failed) failedCount++;
+          if (!child.done) running = true;
+        } else if (child.type === 'thinking') {
+          thinkingCount++;
+        }
+      }
+      let text = '';
+      if (toolCount) text = `${toolCount} 项工具活动`;
+      if (thinkingCount) text = text ? `${text} · ${thinkingCount} 次思考` : `${thinkingCount} 次思考`;
+      if (running) text = text ? `${text} · 等待结果` : '等待结果';
+      const failureText = failedCount ? `${failedCount} 项失败` : '';
+      const label = node._actLabel || node.querySelector('.chat-activity-label');
+      const failure = node._actFailure || node.querySelector('.chat-activity-failure');
+      const actBody = node._actBody || node.querySelector('.chat-activity-body');
       if (label.textContent !== text) label.textContent = text;
       if (failure.textContent !== failureText) failure.textContent = failureText;
-      const failedStr = String(!!failed);
+      const failedStr = String(!!failedCount);
       if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
-      this.syncNodes(node.querySelector('.chat-activity-body'), it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
+      const runningStr = String(running);
+      if (node.dataset.running !== runningStr) node.dataset.running = runningStr;
+      this.syncNodes(actBody, it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
         if (child.kind !== 'reads' || typeof childNode.chatUpdateSummary !== 'function') return false;
         childNode.chatUpdateSummary(child);
         if (childNode.chatFilled) {
@@ -1125,22 +1369,37 @@ export class AgentChat {
     }, true);
   }
   syncNodes(parent, items, make, update, transcript = false, keyOf = null) {
-    const existing = new Map([...parent.children].map((el) => [el.dataset.id, el]));
+    const existing = new Map();
+    const curChildren = parent.children;
+    for (let i = 0; i < curChildren.length; i++) existing.set(curChildren[i].dataset.id, curChildren[i]);
     const ordered = [];
-    for (const it of items) {
+    let sameOrder = curChildren.length === items.length;
+    for (let idx = 0; idx < items.length; idx++) {
+      const it = items[idx];
       let node = existing.get(it.id);
       const container = transcript && !!update && Array.isArray(it.children);
       // Native rows are replaced, never mutated. Receipts remain mutable and
       // continue using the content comparison below.
-      if (transcript && (node?.chatItem === it || container && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i]))) { ordered.push(node); existing.delete(it.id); continue; }
+      if (transcript && (node?.chatItem === it || container && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i]))) {
+        ordered.push(node);
+        if (sameOrder && curChildren[idx] !== node) sameOrder = false;
+        existing.delete(it.id);
+        continue;
+      }
       const content = transcript ? undefined : JSON.stringify(keyOf ? keyOf(it) : it);
       if (transcript ? (!container && node && this.sameTranscriptValue(node.chatItem, it)) : (node?.chatContent === content)) {
         if (transcript) node.chatItem = it;
-        ordered.push(node); existing.delete(it.id); continue;
+        ordered.push(node);
+        if (sameOrder && curChildren[idx] !== node) sameOrder = false;
+        existing.delete(it.id);
+        continue;
       }
       if (node && update && update(node, it) !== false) {
         if (transcript) node.chatItem = it; else node.chatContent = content;
-        ordered.push(node); existing.delete(it.id); continue;
+        ordered.push(node);
+        if (sameOrder && curChildren[idx] !== node) sameOrder = false;
+        existing.delete(it.id);
+        continue;
       }
       const fresh = make(it, node);
       fresh.dataset.id = it.id;
@@ -1154,11 +1413,20 @@ export class AgentChat {
         node.replaceWith(fresh);
         fresh.chatRestoreFocus?.();
       } else parent.append(fresh);
+      sameOrder = false;
       ordered.push(fresh);
       existing.delete(it.id);
     }
-    for (const el of existing.values()) el.remove();
-    for (const [i, node] of ordered.entries()) if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+    if (existing.size) {
+      sameOrder = false;
+      for (const el of existing.values()) el.remove();
+    }
+    if (!sameOrder) {
+      for (let i = 0; i < ordered.length; i++) {
+        const node = ordered[i];
+        if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+      }
+    }
   }
   sameTranscriptValue(a, b) {
     if (a === b) return true;
@@ -1194,14 +1462,18 @@ export class AgentChat {
       };
       const inlinePaths = new Set();
       const msgGallery = [];
+      let mdCache = null;
+      let mdPrevText = '';
       if (isUser) {
         const media = this.userBubbleMedia(it);
         imageEntries = media.entries;
         displayText = media.displayText;
       } else {
-        mdOpts = this.assistantMarkdownOpts(it, inlinePaths, msgGallery);
+        mdCache = [];
+        mdPrevText = displayText.includes('\r') ? displayText.replace(/\r\n?/g, '\n') : displayText;
+        mdOpts = this.assistantMarkdownOpts(it, inlinePaths, msgGallery, { cacheOut: mdCache });
       }
-      const body = h('div.sv-text', ...renderMarkdown(displayText, mdOpts));
+      const body = h('div.sv-text', ...renderMarkdown(isUser ? displayText : mdPrevText, mdOpts));
       const inlineCount = msgGallery.length;
       if (!isUser) imageEntries = this.assistantExtraImages(it, inlinePaths);
       const { gallery, indexOf } = this.buildImageGallery(imageEntries, msgGallery);
@@ -1212,8 +1484,11 @@ export class AgentChat {
           ...imageEntries.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }))))
         : null;
       const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
-      const actions = h('div.chat-message-actions', quote,
-        h('button.icon-btn.chat-copy', { type: 'button', title: '复制消息', 'aria-label': '复制消息', onclick: () => copyText(article._msgText ?? it.text, '已复制消息') }, icon('copy')));
+      const copyBtn = h('button.icon-btn.chat-copy', {
+        type: 'button', title: '复制消息', 'aria-label': '复制消息',
+        onclick: () => Promise.resolve(copyText(article._msgText ?? it.text, '已复制消息')).then((ok) => { if (ok !== false) flashCopyButton(copyBtn); }),
+      }, icon('copy', 'copy-glyph'), icon('check', 'copied-glyph'));
+      const actions = h('div.chat-message-actions', quote, copyBtn);
       const parts = isUser
         ? [...(imagesBar ? [imagesBar] : []), content, actions]
         : [content, ...(imagesBar ? [imagesBar] : []), actions];
@@ -1227,6 +1502,14 @@ export class AgentChat {
       article._msgIdentity = identity;
       article._msgSource = this.source;
       article._msgGallery = gallery;
+      article._msgBody = body;
+      article._msgActions = actions;
+      article._msgImagesBar = imagesBar;
+      if (!isUser) {
+        article._mdCache = mdCache;
+        article._mdCacheKey = `${it.cwd || ''}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
+        article._mdPrevText = mdPrevText;
+      }
       article._msgImagesKey = imageEntries.length ? `${inlineCount}\0${imageEntries.map((e) => e.key).join('\0')}` : '';
       article._chatIds = Array.isArray(it.mergedIds) && it.mergedIds.length ? it.mergedIds : [it.id];
       bindMessageQuote(quote, body, (selected) => {
@@ -1312,7 +1595,21 @@ export class AgentChat {
     return btn;
   }
   hostHome() {
-    return this.p.hostID === activeHostID() && typeof app !== 'undefined' ? (app.home || '') : '';
+    return typeof activeHostID === 'function' && this.p.hostID === activeHostID() && typeof app !== 'undefined' ? (app.home || '') : '';
+  }
+  resolveChatFilePath(it, path) {
+    const home = this.hostHome();
+    if (typeof resolveToolFile === 'function') return resolveToolFile(it, path, home);
+    if (typeof path !== 'string' || !path) return { path: String(path ?? ''), open: false };
+    if (path.startsWith('~/')) {
+      if (home && home.startsWith('/')) {
+        const joined = `${home.replace(/\/+$/, '')}${path.slice(1)}`;
+        const resolved = typeof resolveTermPath === 'function' ? resolveTermPath(joined, it?.cwd || '', home) : joined;
+        return resolved ? { path: resolved, open: true } : { path, open: false };
+      }
+      return { path, open: false };
+    }
+    return { path, open: path.startsWith('/') };
   }
   userBubbleMedia(it) {
     const raw = it.text || '';
@@ -1335,7 +1632,7 @@ export class AgentChat {
         const offset = Number.isInteger(img.offset) ? img.offset : it.offset;
         if (!Number.isInteger(offset) || offset < 0) continue;
         if (img.path) {
-          const target = typeof resolveToolFile === 'function' ? resolveToolFile({ cwd }, img.path) : { path: img.path, open: img.path.startsWith('/') };
+          const target = this.resolveChatFilePath({ cwd }, img.path);
           if (!target.open) continue;
           push({ key: `path:${target.path}`, offset, path: target.path, width: img.width, height: img.height, type: img.type, name: target.path.split('/').pop() });
         } else {
@@ -1353,9 +1650,21 @@ export class AgentChat {
     }
     return { entries, displayText: entries.length ? extracted.displayText : raw };
   }
-  assistantMarkdownOpts(it, inlinePaths, gallery = null) {
+  assistantMarkdownOpts(it, inlinePaths, gallery = null, memo = null) {
     const source = { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: it.cwd || '' };
     const opts = { source, openFile: openLocalPath };
+    let activeBlockPaths = null;
+    if (memo) {
+      if (memo.reuse) {
+        opts.reuse = memo.reuse;
+        if (typeof memo.prevText === 'string') opts.prevText = memo.prevText;
+      }
+      if (memo.cacheOut) opts.cacheOut = memo.cacheOut;
+      if (inlinePaths) {
+        opts.onReplayPaths = (paths) => { for (const p of paths) inlinePaths.add(p); };
+        opts._setBlockPaths = (arr) => { activeBlockPaths = arr; };
+      }
+    }
     if (Number.isInteger(it.offset) && it.offset >= 0 && typeof chatImageURL === 'function') {
       const home = this.hostHome();
       if (Array.isArray(gallery)) opts.gallery = gallery;
@@ -1363,6 +1672,7 @@ export class AgentChat {
         const abs = resolveLocalImagePath(src, it.cwd || '', home);
         if (!abs) return null;
         inlinePaths?.add(abs);
+        if (activeBlockPaths) activeBlockPaths.push(abs);
         const entry = this.buildChatImageEntry({ offset: it.offset, path: abs, name: alt || abs.split('/').pop() });
         if (!entry?.url) return null;
         return { url: entry.url, leafUrl: entry.leafUrl, name: entry.name, path: entry.path, hostID: this.p.hostID, ctx: this.p.ctx, terminal: this.p.id };
@@ -1383,23 +1693,13 @@ export class AgentChat {
       entries.push(entry);
     };
     const cwd = it.cwd || '';
-    const home = this.hostHome();
     for (const img of it.images) {
       const offset = Number.isInteger(img.offset) ? img.offset : it.offset;
       if (!Number.isInteger(offset) || offset < 0) continue;
       if (img.path) {
-        let resolvedPath = null;
-        if (img.path.startsWith('~/')) {
-          if (home && home.startsWith('/')) {
-            const joined = `${home.replace(/\/+$/, '')}${img.path.slice(1)}`;
-            resolvedPath = typeof resolveTermPath === 'function' ? resolveTermPath(joined, cwd, home) : joined;
-          }
-        } else {
-          const target = typeof resolveToolFile === 'function' ? resolveToolFile({ cwd }, img.path) : { path: img.path, open: img.path.startsWith('/') };
-          if (target.open) resolvedPath = target.path;
-        }
-        if (!resolvedPath || inlinePaths?.has(resolvedPath)) continue;
-        push({ key: `path:${resolvedPath}`, offset, path: resolvedPath, width: img.width, height: img.height, type: img.type, name: resolvedPath.split('/').pop() });
+        const target = this.resolveChatFilePath({ cwd }, img.path);
+        if (!target.open || inlinePaths?.has(target.path)) continue;
+        push({ key: `path:${target.path}`, offset, path: target.path, width: img.width, height: img.height, type: img.type, name: target.path.split('/').pop() });
       } else {
         const item = img.itemId || it.id;
         const index = Number.isInteger(img.index) ? img.index : 0;
@@ -1412,6 +1712,7 @@ export class AgentChat {
   toolImageOpts() {
     return {
       session: this.identity?.session || '',
+      home: this.hostHome(),
       imageURL: (spec) => this.buildChatImageEntry(spec),
       openImage: (file, viewOpts) => this.openChatImage(file, viewOpts),
     };
@@ -1438,7 +1739,7 @@ export class AgentChat {
           const offset = Number.isInteger(img.offset) ? img.offset : t.offset;
           if (!Number.isInteger(offset) || offset < 0) continue;
           if (img.path) {
-            const target = typeof resolveToolFile === 'function' ? resolveToolFile(t, img.path) : { path: img.path, open: img.path.startsWith('/') };
+            const target = this.resolveChatFilePath(t, img.path);
             if (!target.open) continue;
             push({ key: `path:${target.path}`, offset, path: target.path, width: img.width, height: img.height, type: img.type, name: target.path.split('/').pop() });
           } else {
@@ -1450,7 +1751,7 @@ export class AgentChat {
         }
       } else if (t.imagePath && t.done && !t.failed) {
         const offset = Number.isInteger(t.imageOffset) ? t.imageOffset : t.offset;
-        const target = typeof resolveToolFile === 'function' ? resolveToolFile(t, t.imagePath) : { path: t.imagePath, open: t.imagePath.startsWith('/') };
+        const target = this.resolveChatFilePath(t, t.imagePath);
         if (target.open && Number.isInteger(offset) && offset >= 0) {
           push({ key: `path:${target.path}`, offset, path: target.path, name: target.path.split('/').pop() });
         }
@@ -1512,8 +1813,24 @@ export class AgentChat {
     return true;
   }
   renderPending() {
+    if (!this.pending?.length) {
+      if (this.attachmentPreviews?.size) this.pruneAttachmentPreviews();
+      if (this.pendingKey === '[]') return;
+      this.pendingKey = '[]';
+      if (!this.receipts.hidden) this.receipts.hidden = true;
+      if (this.receipts.open) this.receipts.open = false;
+      if (this.receipts.dataset && this.receipts.dataset.failed !== 'false') this.receipts.dataset.failed = 'false';
+      this.receiptStatus.textContent = '正在发送…';
+      this.receiptCount.textContent = '0 条发送记录';
+      this.failedReceipts = new Set();
+      if (this.receiptList.children?.length) {
+        if (typeof this.receiptList.replaceChildren === 'function') this.receiptList.replaceChildren();
+        else this.receiptList.children = [];
+      }
+      return;
+    }
     this.pending = capChatReceipts(this.pending);
-    this.pruneAttachmentPreviews();
+    if (this.attachmentPreviews?.size) this.pruneAttachmentPreviews();
     const queueShown = !!(this.queuePanel && !this.queuePanel.hidden && this.queueView);
     const liveQueueIds = queueShown
       ? new Set([...(this.queueView.items || []), ...(this.queueView.later || [])]
@@ -1584,35 +1901,75 @@ export class AgentChat {
     this.updateDeliveryControls(card);
     const waiting = card?.state === 'waiting' ? card.ask : null;
     const ask = waiting;
+    if (!ask) {
+      if (this.askKey === 'empty') return;
+      this.askKey = 'empty';
+      this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
+      if (this.cards.children?.length) this.cards.replaceChildren();
+      return;
+    }
     const answered = ask?.questionID && ask.questionID === this.answeredQuestion;
-    const key = JSON.stringify([this.identityKey, this.p.agent?.run, ask, answered]);
+    const unknown = ask?.questionID && ask.questionID === this.unknownQuestion;
+    const key = JSON.stringify([this.identityKey, this.p.agent?.run, ask, answered, unknown]);
     if (key === this.askKey) return;
     this.askKey = key;
     this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
     this.cards.replaceChildren();
-    if (!ask) return;
+    const unknownMsg = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
     const labels = askLabels(ask), choices = askChoices(ask);
     const block = h('div.chat-question', h('b', labels.title), h('p', ask.text || '问题内容见终端'));
     const run = this.p.agent?.run;
     if (answered) block.append(h('p', '已回答 · 等待 Agent 更新'));
-    if (run && ask.questionID && !choices.note && !answered) {
+    else if (unknown) block.append(h('p', unknownMsg));
+    if (run && ask.questionID && !choices.note && !answered && !unknown) {
       const context = this.sessionContext();
       const current = () => this.sameSession(context) && this.askKey === key && this.p.agent?.run === run;
-      const answer = async (text, btn) => {
-        if (!current()) return;
-        btn.disabled = true;
+      const buttons = [];
+      let answering = false;
+      const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…' });
+      const setBusy = (busy) => {
+        answering = busy;
+        for (const b of buttons) b.disabled = busy;
+        free.readOnly = busy;
+      };
+      const answer = async (text) => {
+        if (answering || !current()) return;
+        setBusy(true);
+        let dispatched = false;
         try {
-          const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text }, { attempt: newAttemptID(), waitLink: LINK_WAIT_MS });
+          const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text }, {
+            attempt: newAttemptID(),
+            waitLink: LINK_WAIT_MS,
+            onDispatch: () => {
+              if (!current() || activeHostID() !== context.hostID) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
+              dispatched = true;
+            },
+          });
+          dispatched = true;
           if (!current()) return;
-          if (receipt.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
+          if (receipt?.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
           this.answeredQuestion = ask.questionID;
           questionAnswered(run, ask.questionID, context.hostID);
           this.askKey = null; this.renderQuestion();
-        } catch (e) { if (current()) { this.notice.textContent = `回答未发送：${e.message}`; btn.disabled = false; } }
+        } catch (e) {
+          if (!current()) return;
+          if (e?.notSent || (!dispatched && !e?.mayHaveBeenDelivered)) {
+            this.notice.textContent = `回答未发送：${e.message}`;
+            setBusy(false);
+          } else {
+            this.unknownQuestion = ask.questionID;
+            this.notice.textContent = unknownMsg;
+            this.askKey = null; this.renderQuestion();
+          }
+        }
       };
-      for (const o of choices.options) block.append(h('button.btn.sm', { type: 'button', title: o.note || '', onclick: (e) => answer(o.label, e.currentTarget) }, o.label));
-      const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…' });
-      const reply = h('button.btn.sm', { type: 'button', onclick: (e) => { if (free.value.trim()) answer(free.value, e.currentTarget); } }, '回复');
+      for (const o of choices.options) {
+        const optBtn = h('button.btn.sm', { type: 'button', title: o.note || '', onclick: () => answer(o.label) }, o.label);
+        buttons.push(optBtn);
+        block.append(optBtn);
+      }
+      const reply = h('button.btn.sm', { type: 'button', onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
+      buttons.push(reply);
       const ime = createImeGuard(); this.unbindQuestionIme = bindImeGuard(free, ime);
       free.addEventListener('keydown', (e) => {
         if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
@@ -1751,8 +2108,9 @@ export class AgentChat {
     if (!this.pending.includes(pending)) this.pending.push(pending);
     this.renderPending();
     const wasHistory = this.mode === 'history';
-    if (wasHistory) this.mode = 'latest';
-    this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.stuck = true; this.bottom(); this.focus();
+    this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.saveDraft();
+    if (!wasHistory) { this.stuck = true; this.bottom(); }
+    this.focus();
     // Input remains editable during delivery. A failing older request restores
     // its text only if no newer draft/send has taken its place.
     let result, dispatched = false;
@@ -1825,8 +2183,20 @@ export class AgentChat {
     }
     this.reconcilePending(this.windowPage?.items);
     this.renderPending();
-    if (wasHistory && this.windowPage?.later) void this.load('latest');
-    else this.poll();
+    if (wasHistory) {
+      if (result.ok && this.canRetry(pending)) {
+        if (this.windowPage?.later) {
+          this.stuck = true;
+          void this.load('latest');
+        } else {
+          this.mode = 'latest';
+          this.bottom();
+          this.poll();
+        }
+      }
+    } else {
+      this.poll();
+    }
   }
   renderRun(card) {
     const working = card?.state === 'working';
@@ -2118,6 +2488,7 @@ export class AgentChat {
     const footer = rowModels.length > 4
       ? h('button.btn.sm.chat-queue-more', {
         type: 'button',
+        'aria-expanded': String(!folded),
         onclick: () => { this.queueExpanded = !this.queueExpanded; this.renderQueue(); },
       }, folded ? `还有 ${rowModels.length - 3} 条` : '收起')
       : null;
@@ -2402,6 +2773,13 @@ export class AgentChat {
   }
   renderApprovals() {
     if (!this.canRender()) return;
+    if (!this.approvalItems?.size) {
+      if (this.approvalKey === '[]') return;
+      this.approvalKey = '[]';
+      this.approvalCards = null;
+      if (this.approvals.children?.length) this.approvals.replaceChildren();
+      return;
+    }
     const context = this.sessionContext(), previous = this.approvalContext;
     if (!previous || previous.identity !== context.identity || previous.hostID !== context.hostID || previous.ws !== context.ws || previous.run !== context.run) {
       this.approvalCards = null; this.approvalKey = null;
@@ -2425,11 +2803,19 @@ export class AgentChat {
     const key = JSON.stringify([...ids]);
     if (key !== this.approvalKey) { this.approvalKey = key; this.approvals.replaceChildren(...nodes); }
   }
-  bottom() { this.scroller.scrollTop = this.scroller.scrollHeight; this.stuck = true; if (this.mode === 'latest' && !this.jump.hidden) this.jump.hidden = true; }
+  bottom() {
+    const wasStuck = this.stuck;
+    this.scroller.scrollTop = this.scroller.scrollHeight;
+    this.stuck = true;
+    if (this.mode === 'latest' && !this.jump.hidden) this.jump.hidden = true;
+    if (!wasStuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
+      this.schedulePoll(0);
+    }
+  }
   async latest() {
     this.jumpFocus?.();
     const restore = this.jumpFocus = this.holdControlFocus(this.jump);
-    this.mode = 'latest'; this.stuck = true;
+    this.stuck = true;
     try { await this.load('latest'); }
     finally {
       if (this.jumpFocus === restore) { this.jumpFocus = null; restore(this.jump.hidden ? this.scroller : null); }

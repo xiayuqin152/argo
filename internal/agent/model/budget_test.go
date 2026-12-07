@@ -93,6 +93,92 @@ func TestBudgetEditKeepsSinceAndUnchangedAnnouncements(t *testing.T) {
 	}
 }
 
+func TestBudgetEditDoesNotFabricateUnnotifiedEntries(t *testing.T) {
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+
+	// 1) Initial save with nil Notified, then editing one threshold or
+	// re-saving unchanged thresholds must leave Notified nil so future
+	// crossings are still returned by Unannounced.
+	b := &Budget{}
+	b.Edit(Budget{Minutes: 30, Tokens: 1000, Cost: 2.5}, now)
+	if b.Notified != nil {
+		t.Fatalf("initial edit fabricated Notified = %+v", b.Notified)
+	}
+
+	// Edit only Tokens; Minutes and Cost were never notified.
+	b.Edit(Budget{Minutes: 30, Tokens: 2000, Cost: 2.5}, now.Add(time.Minute))
+	if b.Notified != nil {
+		t.Fatalf("partial edit fabricated Notified = %+v", b.Notified)
+	}
+
+	// Re-save identical thresholds before any crossing.
+	b.Edit(Budget{Minutes: 30, Tokens: 2000, Cost: 2.5}, now.Add(2*time.Minute))
+	if b.Notified != nil {
+		t.Fatalf("unchanged re-save fabricated Notified = %+v", b.Notified)
+	}
+
+	// Crossing all three thresholds must report all three as Unannounced.
+	measure := BudgetMeasurement{
+		ElapsedSeconds: 31 * 60,
+		Tokens:         2500,
+		TokensKnown:    true,
+		Cost:           3.0,
+		CostKnown:      true,
+	}
+	got := b.Unannounced(b.Crossed(measure))
+	if len(got) != 3 {
+		t.Fatalf("unannounced after edits = %+v, want 3", got)
+	}
+
+	// 2) Partial Notified: announce only Minutes, then edit Cost. Minutes
+	// survives while unchanged Tokens (never notified) must NOT be fabricated.
+	b.Announce(got[:1], now.Add(3*time.Minute), "")
+	b.Edit(Budget{Minutes: 30, Tokens: 2000, Cost: 5.0}, now.Add(4*time.Minute))
+	if len(b.Notified) != 1 || b.Notified[BudgetMinutes] != 30*60 {
+		t.Fatalf("partial notified after edit = %+v, want only minutes", b.Notified)
+	}
+	if _, ok := b.Notified[BudgetTokens]; ok {
+		t.Fatalf("unnotified tokens fabricated: %+v", b.Notified)
+	}
+	unann := b.Unannounced(b.Crossed(BudgetMeasurement{
+		ElapsedSeconds: 31 * 60,
+		Tokens:         2500,
+		TokensKnown:    true,
+		Cost:           6.0,
+		CostKnown:      true,
+	}))
+	if len(unann) != 2 || unann[0].Kind != BudgetTokens || unann[1].Kind != BudgetCost {
+		t.Fatalf("unannounced = %+v, want tokens and cost", unann)
+	}
+
+	// 3) Mismatched prev.Notified values must be dropped rather than kept or overwritten.
+	stale := &Budget{
+		Minutes: 30,
+		Tokens:  2000,
+		Cost:    5.0,
+		Since:   now,
+		Notified: map[string]float64{
+			BudgetMinutes: 15 * 60, // does not match 30*60
+			BudgetTokens:  2000,    // matches
+			BudgetCost:    1.0,     // does not match 5.0
+		},
+	}
+	stale.Edit(Budget{Minutes: 30, Tokens: 2000, Cost: 5.0}, now.Add(5*time.Minute))
+	if len(stale.Notified) != 1 || stale.Notified[BudgetTokens] != 2000 {
+		t.Fatalf("mismatched prev.Notified = %+v, want only matching tokens", stale.Notified)
+	}
+	// If all entries mismatch, Notified becomes nil.
+	allMismatch := &Budget{
+		Minutes:  30,
+		Since:    now,
+		Notified: map[string]float64{BudgetMinutes: 10 * 60},
+	}
+	allMismatch.Edit(Budget{Minutes: 30}, now.Add(6*time.Minute))
+	if allMismatch.Notified != nil {
+		t.Fatalf("all-mismatched Notified = %+v, want nil", allMismatch.Notified)
+	}
+}
+
 func TestBudgetTextAndValidation(t *testing.T) {
 	if err := ValidBudget(Budget{Minutes: -1}); err == nil {
 		t.Fatal("negative minutes accepted")

@@ -442,7 +442,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			if handled {
 				q.submitted(t)
 			} else {
-				preOffset, hasPreOffset = transcriptEOF(t.transcriptPath)
+				preOffset, hasPreOffset = t.preWriteTranscriptEOF()
 				if err := s.queue.write(q, t, it); err != nil {
 					if errors.Is(err, errWakeOrigin) {
 						if serr := s.queue.discardSession(run, q, it, err); serr != nil {

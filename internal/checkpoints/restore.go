@@ -142,6 +142,8 @@ func (s *Service) PlanRestoreContext(ctx context.Context, wsID, cpID, repo strin
 	if err != nil {
 		return Plan{}, err
 	}
+	unlockGC := s.rlockGC()
+	defer unlockGC()
 	unlock := s.lock(wsID)
 	defer unlock()
 	if err := ctx.Err(); err != nil {
@@ -804,6 +806,8 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	unlockGC := s.rlockGC()
+	defer unlockGC()
 	unlock := s.lock(wsID)
 	defer unlock()
 	plan, err := s.planLocked(context.Background(), w, cpID, repo, paths, false)
@@ -1302,6 +1306,8 @@ func (s *Service) CompareCheckpoint(wsID, cpID, repo string) (Compare, error) {
 	if _, err := s.ws.Get(wsID); err != nil {
 		return Compare{}, err
 	}
+	unlockGC := s.rlockGC()
+	defer unlockGC()
 	unlock := s.lock(wsID)
 	defer unlock()
 	cp, err := s.getLocked(wsID, cpID)
@@ -1474,6 +1480,10 @@ func (s *Service) ImageFileBytesContext(ctx context.Context, wsID, cpID, repo, p
 	if _, err := s.ws.Get(wsID); err != nil {
 		return nil, err
 	}
+	if side == "before" {
+		unlockGC := s.rlockGC()
+		defer unlockGC()
+	}
 	unlock := s.lock(wsID)
 	cp, err := s.getLocked(wsID, cpID)
 	unlock()
@@ -1566,6 +1576,8 @@ func (s *Service) DiffFileContext(ctx context.Context, wsID, cpID, repo, path st
 	if _, err := s.ws.Get(wsID); err != nil {
 		return FileDiff{}, err
 	}
+	unlockGC := s.rlockGC()
+	defer unlockGC()
 	unlock := s.lock(wsID)
 	cp, err := s.getLocked(wsID, cpID)
 	unlock()

@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { extendMarkdownIt, fileLink, codeSymbol, symbolMatches, invalidateFileStatCache } = require('../markdown-plugin');
-const { serveDocument, renderPDF, _resetMermaidCache } = require('../markdown-pdf');
+const { serveDocument, renderPDF, activate: activatePDF, _resetMermaidCache } = require('../markdown-pdf');
 
 test('markdown-it plugin counts actual fences, escapes source and preserves other renderers', () => {
   const md = { utils: { escapeHtml: (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }, renderer: {
@@ -502,4 +502,77 @@ test('WPBV-04: markdown-preview.js loads mermaid lazily, caches SVGs per theme/s
   assert.equal(r2.status, 200);
   await r2.text();
   assert.equal(mermaidReads, 1, 'subsequent mermaid.min.js requests reuse module cache');
+});
+
+test('VSC-04: markdown-pdf tolerates deleted/virtual workspace folders while staying fail-closed on escapes and empty roots', async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'loom-pdf-vsc04-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const realRoot = path.join(dir, 'real-repo');
+  const linkRoot = path.join(dir, 'link-repo');
+  const missingRoot = path.join(dir, 'deleted-repo');
+  await fs.mkdir(realRoot);
+  await fs.symlink(realRoot, linkRoot);
+  await fs.writeFile(path.join(realRoot, 'ok.png'), Buffer.from('valid-png'));
+  await fs.writeFile(path.join(dir, 'secret.png'), Buffer.from('secret-png'));
+  await fs.symlink(path.join(dir, 'secret.png'), path.join(realRoot, 'escape.png'));
+
+  const docPath = path.join(linkRoot, 'doc.md');
+  await fs.writeFile(docPath, '# hello\n');
+
+  // 1) 3-arg serveDocument tolerates a missing root alongside a valid symlinked root.
+  const page = await serveDocument('<img src="ok.png">', docPath, [missingRoot, linkRoot]);
+  t.after(() => page.close());
+  assert.equal(await (await fetch(new URL('ok.png', page.url))).text(), 'valid-png');
+  assert.equal((await fetch(new URL('escape.png', page.url))).status, 403, 'symlink escape still rejected');
+  assert.equal((await fetch(new URL('../secret.png', page.url))).status, 403, 'outside file still rejected');
+
+  // 2) WorkspaceFolder objects with virtual + deleted folders resolve valid root; all-invalid fails closed.
+  const logs = [];
+  const pageWithFolders = await serveDocument('<img src="ok.png">', docPath, [
+    { uri: { scheme: 'vscode-vfs', fsPath: '/vfs/x' } },
+    { uri: { scheme: 'file', fsPath: missingRoot } },
+    { uri: { scheme: 'file', fsPath: linkRoot } },
+  ], (m) => logs.push(m));
+  t.after(() => pageWithFolders.close());
+  assert.equal(await (await fetch(new URL('ok.png', pageWithFolders.url))).text(), 'valid-png');
+  assert.equal(logs.length, 1);
+
+  const emptyPage = await serveDocument('<img src="ok.png">', docPath, [
+    { uri: { scheme: 'vscode-vfs', fsPath: '/vfs/x' } },
+    { uri: { scheme: 'file', fsPath: missingRoot } },
+  ]);
+  t.after(() => emptyPage.close());
+  assert.equal((await fetch(new URL('ok.png', emptyPage.url))).status, 403, 'fail-closed when no valid root remains');
+
+  // 3) activate() exportPDF command succeeds past deleted/virtual folders up to save-dialog cancel, and fails closed when all roots gone.
+  const commands = {};
+  const errors = [];
+  let saveDialogs = 0;
+  const fakeVscode = {
+    ProgressLocation: { Notification: 15 },
+    commands: { registerCommand: (id, fn) => { commands[id] = fn; return { dispose() {} }; } },
+    workspace: {
+      workspaceFolders: [
+        { uri: { scheme: 'vscode-vfs', fsPath: '/vfs/x' } },
+        { uri: { scheme: 'file', fsPath: missingRoot } },
+        { uri: { scheme: 'file', fsPath: linkRoot } },
+      ],
+      openTextDocument: async () => ({ getText: () => '# hello' }),
+    },
+    window: {
+      showSaveDialog: async () => { saveDialogs++; return undefined; },
+      showErrorMessage: (m) => errors.push(m),
+      showInformationMessage: () => {},
+    },
+  };
+  activatePDF({ subscriptions: [] }, fakeVscode, { log: () => {} });
+  const sourceUri = { scheme: 'file', path: docPath, fsPath: docPath, with: (o) => ({ ...sourceUri, ...o }) };
+  await commands['loom.markdown.exportPDF'](sourceUri);
+  assert.equal(saveDialogs, 1, 'valid symlinked root passed workspace check despite deleted/virtual siblings');
+  assert.equal(errors.length, 0);
+
+  fakeVscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: missingRoot } }];
+  await commands['loom.markdown.exportPDF'](sourceUri);
+  assert.equal(saveDialogs, 1, 'fail-closed when no valid root exists');
+  assert.match(errors[0], /不在当前工作区内/);
 });

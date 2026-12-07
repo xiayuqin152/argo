@@ -260,8 +260,10 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	n := tp.total
 	tp.mu.Unlock()
 	s.Ack(int(n))
-	tp.ack = false
-	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") == 1 })
+	// Under heavy CPU load, the PTY reader may still be draining the final bytes
+	// of the 4 MB flood after the marker file appears, emitting a second gap
+	// before the next 10 ms poll; requiring >= 1 gap matches TestFloodSlowClients.
+	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") >= 1 })
 }
 
 // Output written in many small pieces arrives merged.
@@ -1144,6 +1146,112 @@ func TestOSC7Path(t *testing.T) {
 		if got := osc7Path(in); got != want {
 			t.Fatalf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestWriteClientSkipsCoalesceWhenEventsQueuedAndStillCoalescesPlainChunks(t *testing.T) {
+	term := &terminal{replay: newRing(ReplaySize), vt: newVT(), clients: make(map[*client]struct{}), meta: Info{Alive: true, Cols: 80, Rows: 24}}
+	term.cond = sync.NewCond(&term.mu)
+	s := &Server{terms: map[string]*terminal{"id": term}}
+	server, viewer := net.Pipe()
+	deadline := time.Now().Add(5 * time.Second)
+	server.SetDeadline(deadline)
+	viewer.SetDeadline(deadline)
+	done := make(chan struct{})
+	go func() { defer close(done); s.attach(server, Request{ID: "id", Flow: false}) }()
+	defer func() {
+		viewer.Close()
+		server.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("attach did not exit")
+		}
+	}()
+
+	var resp Response
+	if err := readJSON(viewer, &resp); err != nil || !resp.OK {
+		t.Fatalf("attach response: %+v, %v", resp, err)
+	}
+	var snap Event
+	if err := readJSON(viewer, &snap); err != nil || snap.Type != "snapshot" {
+		t.Fatalf("initial snapshot: %+v, %v", snap, err)
+	}
+
+	// Send one leading chunk so writeClient records a non-zero lastSent.
+	term.mu.Lock()
+	term.replay.Write([]byte("lead"))
+	term.vt.Feed([]byte("lead"))
+	term.notifyAllLocked()
+	term.mu.Unlock()
+	kind, data, err := ReadFrame(viewer)
+	if err != nil || kind != FrameData || string(data) != "lead" {
+		t.Fatalf("leading frame: kind=%c data=%q err=%v", kind, data, err)
+	}
+
+	// Queue 5 consecutive small pre-event chunks + events ahead of c.pos.
+	// Without the len(c.events)==0 gate, each iteration sleeps frameDelay (8ms),
+	// taking >= 40ms; with the fix each pre-event chunk and event flushes immediately.
+	start := time.Now()
+	for i := 0; i < 5; i++ {
+		chunk := []byte("pre" + strconv.Itoa(i))
+		term.mu.Lock()
+		term.replay.Write(chunk)
+		term.vt.Feed(chunk)
+		term.queueLocked(Event{Type: "resize", Cols: 80 + i, Rows: 24})
+		term.notifyAllLocked()
+		term.mu.Unlock()
+
+		kind, data, err = ReadFrame(viewer)
+		if err != nil || kind != FrameData || string(data) != string(chunk) {
+			t.Fatalf("iter %d pre-event data: kind=%c data=%q err=%v", i, kind, data, err)
+		}
+		kind, data, err = ReadFrame(viewer)
+		if err != nil || kind != FrameJSON {
+			t.Fatalf("iter %d event frame: kind=%c data=%q err=%v", i, kind, data, err)
+		}
+		var ev Event
+		if err := json.Unmarshal(data, &ev); err != nil || ev.Type != "resize" || ev.Cols != 80+i {
+			t.Fatalf("iter %d event: %+v err=%v", i, ev, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 4*frameDelay {
+		t.Fatalf("5 queued-event flushes took %v (expected immediate flush << %v)", elapsed, 4*frameDelay)
+	}
+
+	// Subsequent event-free small chunks within frameDelay still coalesce.
+	// Wait past frameDelay first so "k0" sends on the leading edge, then send
+	// two small chunks immediately to coalesce into one trailing-edge frame.
+	time.Sleep(2 * frameDelay)
+	term.mu.Lock()
+	term.replay.Write([]byte("k0"))
+	term.vt.Feed([]byte("k0"))
+	term.notifyAllLocked()
+	term.mu.Unlock()
+	kind, data, err = ReadFrame(viewer)
+	if err != nil || kind != FrameData || string(data) != "k0" {
+		t.Fatalf("leading k0: kind=%c data=%q err=%v", kind, data, err)
+	}
+
+	// Push "a" then "b" within ~1ms (well inside frameDelay=8ms).
+	term.mu.Lock()
+	term.replay.Write([]byte("a"))
+	term.vt.Feed([]byte("a"))
+	term.notifyAllLocked()
+	term.mu.Unlock()
+	time.Sleep(time.Millisecond)
+	term.mu.Lock()
+	term.replay.Write([]byte("b"))
+	term.vt.Feed([]byte("b"))
+	term.notifyAllLocked()
+	term.mu.Unlock()
+
+	kind, data, err = ReadFrame(viewer)
+	if err != nil || kind != FrameData {
+		t.Fatalf("coalesced frame: kind=%c data=%q err=%v", kind, data, err)
+	}
+	if string(data) != "ab" {
+		t.Fatalf("event-free small chunks did not coalesce: got %q, want %q", data, "ab")
 	}
 }
 

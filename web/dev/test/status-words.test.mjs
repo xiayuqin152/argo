@@ -64,7 +64,7 @@ test('each status class has its own shape; interrupted is not a check', () => {
   assert.deepEqual(shapes, {
     complete: 'circleCheck',
     unreadDone: 'circleCheckFilled',
-    seen: 'check',
+    seen: 'circleCheckSoft',
     interrupted: 'pause',
     waiting: 'messageQuestion',
     error: 'warn',

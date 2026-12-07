@@ -33,16 +33,27 @@ type terminalObservation struct {
 	session           providers.ManualSession
 	screenKey         terminalScreenKey
 	screen            *ptyd.Screen
-	screenWait        chan struct{}
-	screenWaitKey     terminalScreenKey
-	screenWaitRes     ptyd.Screen
-	screenWaitErr     error
+	screenFlight      *screenFlight
 	waitingSeen       []string // current manual CLI questions acknowledged by the UI
+}
+
+type screenFlight struct {
+	done chan struct{}
+	key  terminalScreenKey
+	res  ptyd.Screen
+	err  error
 }
 
 type terminalScreenKey struct {
 	PID, Cols, Rows int
 	Input, Output   time.Time
+}
+
+func compareScreenKey(a, b terminalScreenKey) int {
+	if c := a.Output.Compare(b.Output); c != 0 {
+		return c
+	}
+	return a.Input.Compare(b.Input)
 }
 
 // A silent job can change without terminal I/O. Recheck its tree periodically;
@@ -140,7 +151,13 @@ func (c *terminalObservations) manualSession(info ptyd.Info, engine string, owne
 		now.Sub(o.sessionChecked) < quietProcessCheck
 	o.mu.Unlock()
 	if same && (cached.ProcessStart == "" || providers.ProcessStart(cached.PID) == cached.ProcessStart) {
-		return cached, true
+		if engine == "claude" {
+			if refreshed, ok := providers.RefreshManualSessionProcess(cached); ok {
+				return refreshed, true
+			}
+		} else {
+			return cached, true
+		}
 	}
 	ms, ok := load()
 	o.mu.Lock()
@@ -178,36 +195,32 @@ func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
 		o.mu.Unlock()
 		return sc, nil
 	}
-	if o.screenWait != nil && o.screenWaitKey == key {
-		wait := o.screenWait
+	if o.screenFlight != nil && o.screenFlight.key == key {
+		flight := o.screenFlight
 		o.mu.Unlock()
-		<-wait
-		o.mu.Lock()
-		if !info.OutputAt.IsZero() && o.screen != nil && o.screenKey == key {
-			sc := *o.screen
-			o.mu.Unlock()
-			return sc, nil
-		}
-		sc, err := o.screenWaitRes, o.screenWaitErr
-		o.mu.Unlock()
-		return sc, err
+		<-flight.done
+		return flight.res, flight.err
 	}
-	wait := make(chan struct{})
-	o.screenWait, o.screenWaitKey = wait, key
+	flight := &screenFlight{done: make(chan struct{}), key: key}
+	if o.screenFlight == nil || compareScreenKey(key, o.screenFlight.key) >= 0 {
+		o.screenFlight = flight
+	}
 	o.mu.Unlock()
 
 	screen, err := resumeScreen(s, info.ID)
+	flight.res, flight.err = screen, err
 
 	o.mu.Lock()
-	if err == nil {
-		o.screenKey, o.screen = key, &screen
+	if err == nil && !key.Output.IsZero() &&
+		(o.screen == nil || compareScreenKey(key, o.screenKey) > 0 || (compareScreenKey(key, o.screenKey) == 0 && o.screenFlight == flight)) {
+		sc := screen
+		o.screenKey, o.screen = key, &sc
 	}
-	if o.screenWait == wait {
-		o.screenWaitRes, o.screenWaitErr = screen, err
-		o.screenWait = nil
+	if o.screenFlight == flight {
+		o.screenFlight = nil
 	}
-	close(wait)
 	o.mu.Unlock()
+	close(flight.done)
 	return screen, err
 }
 

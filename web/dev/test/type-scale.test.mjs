@@ -23,9 +23,9 @@ test('the tokens are 10/11/12/13 px plus the 14 px title tier', () => {
 
 // 14 px for page, dialog and project titles; the page body stays at 13 px.
 const TITLES = ['.dialog header h2', '.settings-h', '.asp-title', '.ctx-empty h3', '.no-project h3', '.ov-empty h3', '.bw-start h3', '.consult-form h2, .consult-record h2', '.t-row.project-row', '.team-detail-heading h2'];
-// Chat transcript reading and its disclosure cue use the same 14 px tier.
+// Chat transcript reading uses the same 14 px tier.
 // Page/dialog body copy below retains the independent 13 px requirement.
-const CHAT_READING = ['.agent-chat', '.chat-empty h3', '.chat-tool > summary::before'];
+const CHAT_READING = ['.agent-chat', '.chat-empty h3'];
 test('--fs-xl is used by page/project titles and chat reading', () => {
   const users = [];
   for (const f of files) {

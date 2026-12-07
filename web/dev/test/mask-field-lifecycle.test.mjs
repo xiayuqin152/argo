@@ -315,7 +315,7 @@ async function permanentCloseHarness() {
   }
   const clonePane = (id = p.id, host = hostID, run = p.agent.run) => ({ ...p, id, hostID: host, key: 'terminal:' + id, agent: { ...p.agent, run }, el: h('div.pane') });
   return { d, p, open, clonePane, dropClosed, tick, snapshot, mask, model, storage, references, errors, calls, handlers,
-    document, dispatch, paneIndex, app, registerMultisend, setHost: host => { hostID = host; } };
+    document, window, dispatch, paneIndex, app, registerMultisend, setHost: host => { hostID = host; } };
 }
 
 test('real permanent close saves the newest text/caret before releasing composer, masks and add-on roots', async () => {
@@ -440,5 +440,77 @@ test('storage refusal and the existing size bound report errors while retaining 
   assert.equal(f.errors.length, 2); assert.match(f.errors[1].error.message, /20 KiB/);
   assert.equal(f.d.__reviewComposers.get(largePane.id), large);
   assert.equal(large.ta.value.length, 21 << 10, 'the existing bound is not bypassed or silently truncated');
+});
+
+test('parked composer retains maskField registration across presentation OFF->ON and masks on remount and edits', async () => {
+  const f = await permanentCloseHarness();
+  f.window.loomNative.presentation = false;
+  const c = f.open(f.p, 'secret parked draft', 6);
+  await f.tick(10);
+  assert.equal(f.snapshot().fields, 2);
+  assert.equal(f.snapshot().connectedObservers, 0);
+  assert.equal(c.ta.classList.contains('mask-secret'), false);
+
+  // Park the pane (detach DOM while keeping composer alive, as on workspace/host switch).
+  f.p.el.remove();
+  assert.equal(c.ta.isConnected, false);
+
+  // Toggle Presentation Mode OFF -> ON while parked.
+  f.window.loomNative.presentation = true;
+  f.dispatch(f.window, 'loom:native', { detail: { type: 'presentation' } });
+  await f.tick(10);
+  assert.equal(f.snapshot().fields, 2, 'detached parked fields stay registered');
+  assert.equal(f.snapshot().connectedObservers, 2, 'observers attach while parked on OFF->ON');
+  assert.equal(c.ta.classList.contains('mask-secret'), true, 'parked secret is already masked before remount');
+
+  // Remount and edit: subsequent edits keep being checked and masked.
+  f.document.body.append(f.p.el);
+  assert.equal(c.ta.isConnected, true);
+  c.ta.value = 'clean text';
+  f.dispatch(c.ta, 'input');
+  await f.tick(260);
+  assert.equal(c.ta.classList.contains('mask-secret'), false);
+  c.ta.value = 'another secret after remount';
+  f.dispatch(c.ta, 'input');
+  await f.tick(260);
+  assert.equal(c.ta.classList.contains('mask-secret'), true, 'subsequent edits remain masked after remount');
+
+  // Explicit close still unregisters cleanly.
+  f.dropClosed(f.p, f.p.key);
+  assert.equal(f.snapshot().fields, 0);
+  assert.equal(f.snapshot().connectedObservers, 0);
+});
+
+test('parked composer retains maskField registration across presentation ON->OFF, removes .mask-secret, and disconnects observers', async () => {
+  const f = await permanentCloseHarness();
+  f.window.loomNative.presentation = true;
+  const c = f.open(f.p, 'secret while presenting', 6);
+  await f.tick(260);
+  assert.equal(f.snapshot().fields, 2);
+  assert.equal(f.snapshot().connectedObservers, 2);
+  assert.equal(c.ta.classList.contains('mask-secret'), true);
+
+  // Park the pane while presentation mode is ON.
+  f.p.el.remove();
+  assert.equal(c.ta.isConnected, false);
+
+  // Toggle Presentation Mode ON -> OFF while parked.
+  f.window.loomNative.presentation = false;
+  f.dispatch(f.window, 'loom:native', { detail: { type: 'presentation' } });
+  await f.tick(10);
+  assert.equal(f.snapshot().fields, 2, 'detached parked fields remain registered for future toggles');
+  assert.equal(f.snapshot().connectedObservers, 0, 'observers disconnect when presentation turns OFF while parked');
+  assert.equal(c.ta.classList.contains('mask-secret'), false, '.mask-secret is removed even while parked');
+
+  // Toggling back ON later still masks the parked composer.
+  f.window.loomNative.presentation = true;
+  f.dispatch(f.window, 'loom:native', { detail: { type: 'presentation' } });
+  await f.tick(10);
+  assert.equal(f.snapshot().connectedObservers, 2);
+  assert.equal(c.ta.classList.contains('mask-secret'), true);
+
+  f.dropClosed(f.p, f.p.key);
+  assert.equal(f.snapshot().fields, 0);
+  assert.equal(f.snapshot().connectedObservers, 0);
 });
 }

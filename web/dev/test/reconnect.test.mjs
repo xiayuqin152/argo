@@ -500,6 +500,66 @@ test('LiveSocket: another host recovering does not give this host\'s exhausted s
   assert.equal(FakeSocket.all.length, stoppedAt + 1, 'its own host\'s recovery starts a fresh round');
 });
 
+test('LiveSocket: retry() detaches a lingering CLOSING socket, dials a fresh one, ignores late onclose, and fires onReconnect', async () => {
+  const api = await apiModule();
+  let reconnects = 0;
+  const s = new api.LiveSocket('/api/closing', {
+    client: hostClient('self'),
+    core: true,
+    onReconnect: () => { reconnects += 1; },
+  });
+  const ws1 = FakeSocket.all[0];
+  ws1.open();
+  assert.equal(reconnects, 0);
+
+  // Socket transitions to CLOSING (readyState = 2) before onclose arrives.
+  let closedCalls = 0;
+  const origClose = ws1.close.bind(ws1);
+  ws1.close = () => { closedCalls += 1; origClose(); };
+  ws1.readyState = 2; // WebSocket.CLOSING
+  assert.equal(s.open, false);
+  assert.equal(s.connecting, false);
+
+  assert.equal(s.retry(), true, 'retry accepts a CLOSING socket');
+  assert.equal(closedCalls, 1, 'best-effort close called on detached socket');
+  assert.equal(FakeSocket.all.length, 2, 'retry dials a fresh WebSocket instead of stalling');
+  const ws2 = FakeSocket.all[1];
+  assert.equal(s.ws, ws2);
+  assert.equal(s.recovering, true);
+
+  // Late onclose from the detached ws1 must be ignored (must not disturb ws2).
+  ws1.onclose?.({ code: 1006 });
+  assert.equal(s.ws, ws2);
+  assert.equal(s.state, 'connecting');
+
+  // Opening ws2 completes recovery and fires onReconnect once.
+  ws2.open();
+  assert.equal(s.state, 'open');
+  assert.equal(reconnects, 1, 'reconnecting from a CLOSING socket fires onReconnect');
+});
+
+test('LiveSocket: send() and sendInput() return false when ws.send throws and preserve Uint8Array pass-through', async () => {
+  const api = await apiModule();
+  const s = new api.LiveSocket('/api/send', { client: hostClient('self') });
+  const ws = FakeSocket.all[0];
+  ws.open();
+
+  const sent = [];
+  ws.send = (payload) => sent.push(payload);
+  const bytes = new Uint8Array([1, 2, 3]);
+  assert.equal(s.send(bytes), true);
+  assert.equal(sent[0], bytes, 'Uint8Array passed through without JSON stringification');
+  assert.equal(s.send({ a: 1 }), true);
+  assert.equal(sent[1], '{"a":1}');
+
+  // Simulate synchronous DOMException thrown by ws.send on a dropping socket.
+  ws.send = () => { throw new Error('InvalidStateError'); };
+  assert.equal(s.send('hello'), false);
+  assert.equal(s.send({ a: 1 }), false);
+  assert.equal(s.sendInput(bytes), false);
+  assert.equal(s.sendInput(bytes, false), false);
+});
+
 test.after(() => {
   globalThis.window = original.window;
   globalThis.document = original.document;

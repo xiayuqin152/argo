@@ -499,6 +499,7 @@ func (s *Service) markMissed(now time.Time) {
 	changed := false
 	var starts []pendingStart
 	var lines []string
+	var added []string
 	for _, item := range next.Items {
 		if !item.Enabled {
 			continue
@@ -528,6 +529,16 @@ func (s *Service) markMissed(now time.Time) {
 		if !ok {
 			continue
 		}
+		next.Cursors[item.ID] = last
+		_, _ = s.nextSlotLocked(c, item, last)
+		changed = true
+		schedKey := planKey(Run{ItemID: item.ID, Plan: last, Trigger: TriggerSchedule})
+		catchKey := planKey(Run{ItemID: item.ID, Plan: last, Trigger: TriggerCatchUp})
+		if s.seen[schedKey] || s.seen[catchKey] {
+			// Already recorded or caught up at this plan time (a cursor reset
+			// after a clock rollback can bring the slot back).
+			continue
+		}
 		count := missed + 1
 		run := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerSchedule, Status: RunMissed,
 			Summary: fmt.Sprintf("错过 %d 轮（最近计划 %s）", count, last.In(now.Location()).Format("01-02 15:04")),
@@ -537,32 +548,26 @@ func (s *Service) markMissed(now time.Time) {
 		outcome := "未补跑"
 		var catchUp *Run
 		if item.CatchUp {
-			outcome = "已补跑"
 			r := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerCatchUp, Status: RunRunning, Started: now}
-			switch {
-			case s.seen[planKey(r)]:
-				// Already caught up at this plan time (a cursor reset after a
-				// clock rollback can bring the slot back).
-			case s.inflight[item.ID] != "":
+			if s.inflight[item.ID] != "" {
 				// A round that survived the restart still owns the item.
 				r.Status, r.Summary, r.Finished = RunSkipped, "上一轮仍在运行，未补跑", &finished
 				outcome, catchUp = r.Summary, &r
-			default:
-				catchUp = &r
+			} else {
+				outcome, catchUp = "已补跑", &r
 				starts = append(starts, pendingStart{item: item, runID: r.ID})
 			}
 			run.Summary += "，" + outcome
 		}
 		next.Runs = append(next.Runs, run)
+		added = append(added, schedKey)
 		if catchUp != nil {
 			next.Runs = append(next.Runs, *catchUp)
+			added = append(added, catchKey)
 		}
 		if item.Notify != NotifyOff {
 			lines = append(lines, fmt.Sprintf("%s（%s）错过 %d 轮，%s", item.Name, shortWhen(last, now), count, outcome))
 		}
-		next.Cursors[item.ID] = last
-		_, _ = s.nextSlotLocked(c, item, last)
-		changed = true
 	}
 	if !changed {
 		s.mu.Unlock()
@@ -577,6 +582,9 @@ func (s *Service) markMissed(now time.Time) {
 		s.mu.Unlock()
 		log.Printf("schedule: 保存错过轮次失败，不补跑: %v", err)
 		return
+	}
+	for _, k := range added {
+		s.seen[k] = true
 	}
 	for _, p := range starts {
 		s.inflight[p.item.ID] = p.runID
@@ -1311,13 +1319,28 @@ func (s *Service) nextRunLocked(item Item, cursor, now time.Time) *time.Time {
 	if !item.Enabled || s.invalid[item.ID] != "" || s.readOnly != "" {
 		return nil // a read-only scheduler runs nothing until restart
 	}
-	c, err := ParseCron(item.Cron)
-	if err != nil {
-		return nil
-	}
 	base := now
 	if cursor.After(base) {
 		base = cursor
+	}
+	if !cursor.IsZero() {
+		if cached, ok := s.nexts[item.ID]; ok && cached.expr == item.Cron && cached.cursor.Equal(cursor) && cached.cursor.Location() == base.Location() {
+			if !base.After(cursor) {
+				if !cached.ok {
+					return nil
+				}
+				t := cached.at
+				return &t
+			}
+			if cached.ok && cached.at.After(base) {
+				t := cached.at
+				return &t
+			}
+		}
+	}
+	c, err := ParseCron(item.Cron)
+	if err != nil {
+		return nil
 	}
 	if t, ok := c.Next(base); ok {
 		return &t

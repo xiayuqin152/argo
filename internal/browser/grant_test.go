@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -343,4 +344,528 @@ func TestWorkspaceGrantStaysScoped(t *testing.T) {
 	if own != nil || faultCode(other) != "control_required" {
 		t.Fatalf("w1=%v w2=%v", own, other)
 	}
+}
+
+func waitCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func (f *fakeHost) drainUntilType(stopType string) []map[string]any {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var frames []map[string]any
+	for {
+		var m map[string]any
+		if err := wsjson.Read(ctx, f.conn, &m); err != nil {
+			f.t.Fatal(err)
+		}
+		if m["type"] == stopType {
+			return frames
+		}
+		frames = append(frames, m)
+	}
+}
+
+func TestExpireGrantStalledBehindFlushDoesNotEmitStaleInactiveAfterNewGrant(t *testing.T) {
+	t.Parallel()
+	var clkMu sync.Mutex
+	now := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
+	var timerMu sync.Mutex
+	var expireFn func()
+	e := newBrokerEnvWith(t, func(o *Options) {
+		o.Now = func() time.Time {
+			clkMu.Lock()
+			defer clkMu.Unlock()
+			return now
+		}
+		o.AfterFunc = func(d time.Duration, fn func()) func() {
+			timerMu.Lock()
+			expireFn = fn
+			timerMu.Unlock()
+			return func() {}
+		}
+	})
+	f := e.dial(t)
+	t.Cleanup(func() { f.conn.CloseNow() })
+	e.waitReady(t, f)
+
+	// Grant T1 and seed an in-progress download so expireGrant must flushDownloads.
+	f.send(map[string]any{"type": "grant", "token": "g_T1", "workspace": "w1"})
+	st := f.readGrantState(true)
+	if st["token"] != "g_T1" {
+		t.Fatalf("T1 grantState = %+v", st)
+	}
+	e.h.mu.Lock()
+	e.h.dl.list["w1"] = append(e.h.dl.list["w1"], &Download{Seq: 1, Tab: "t1", Name: "f.bin", State: "downloading", ws: "w1"})
+	e.h.mu.Unlock()
+
+	timerMu.Lock()
+	fireT1 := expireFn
+	timerMu.Unlock()
+	if fireT1 == nil {
+		t.Fatal("expiry callback was not registered for T1")
+	}
+
+	// Stall expireGrant(T1) on dlSaveMu after it clears T1 under h.mu.
+	e.h.dlSaveMu.Lock()
+	clkMu.Lock()
+	now = now.Add(grantTTL + time.Second)
+	clkMu.Unlock()
+	expireDone := make(chan struct{})
+	go func() {
+		fireT1()
+		close(expireDone)
+	}()
+	waitCond(t, "expireGrant(T1) clears hs.grant", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		return e.h.host != nil && e.h.host.grant == nil
+	})
+
+	// Commit T2 while expireGrant(T1) is stalled in flushDownloads.
+	f.send(map[string]any{"type": "grant", "token": "g_T2", "workspace": "w1"})
+	st2 := f.readGrantState(true)
+	if st2["token"] != "g_T2" || st2["workspace"] != "w1" {
+		e.h.dlSaveMu.Unlock()
+		t.Fatalf("T2 grantState = %+v", st2)
+	}
+
+	// Release dlSaveMu so expireGrant(T1) finishes; its stale inactive frame must be dropped.
+	e.h.dlSaveMu.Unlock()
+	select {
+	case <-expireDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expireGrant(T1) did not finish")
+	}
+
+	// Flush socket with resync and verify no inactive grantState arrived after T2.
+	f.send(map[string]any{"type": "resync", "revision": f.rev})
+	for _, m := range f.drainUntilType("catalog") {
+		if m["type"] == "grantState" {
+			t.Fatalf("unexpected stale grantState after T2: %+v", m)
+		}
+	}
+}
+
+func TestGrantThenImmediateExpireNeverReordersActiveTrueAfterFalse(t *testing.T) {
+	t.Parallel()
+	var clkMu sync.Mutex
+	now := time.Date(2026, 11, 8, 11, 0, 0, 0, time.UTC)
+	var timerMu sync.Mutex
+	var expireFn func()
+	e := newBrokerEnvWith(t, func(o *Options) {
+		o.Now = func() time.Time {
+			clkMu.Lock()
+			defer clkMu.Unlock()
+			return now
+		}
+		o.AfterFunc = func(d time.Duration, fn func()) func() {
+			timerMu.Lock()
+			expireFn = fn
+			timerMu.Unlock()
+			return func() {}
+		}
+	})
+	f := e.dial(t)
+	t.Cleanup(func() { f.conn.CloseNow() })
+	e.waitReady(t, f)
+
+	// Hold auditSaveMu so grant(T1) commits under h.mu and stalls before sendGrantState.
+	e.h.auditSaveMu.Lock()
+	f.send(map[string]any{"type": "grant", "token": "g_T1", "workspace": "w1"})
+	waitCond(t, "grant(T1) commits under h.mu", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		return e.h.host != nil && e.h.host.grant != nil && e.h.host.grant.token == "g_T1"
+	})
+
+	timerMu.Lock()
+	fireT1 := expireFn
+	timerMu.Unlock()
+
+	// Expire T1 while grant(T1) is still stalled before sendGrantState.
+	clkMu.Lock()
+	now = now.Add(grantTTL + time.Second)
+	clkMu.Unlock()
+	expireDone := make(chan struct{})
+	go func() {
+		fireT1()
+		close(expireDone)
+	}()
+	waitCond(t, "expireGrant(T1) supersedes grant(T1)", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		return e.h.host != nil && e.h.host.grant == nil
+	})
+
+	e.h.auditSaveMu.Unlock()
+	select {
+	case <-expireDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expireGrant(T1) did not complete")
+	}
+
+	// Send resync as a barrier; the superseded active:true frame must never arrive after active:false.
+	f.send(map[string]any{"type": "resync", "revision": f.rev})
+	var states []map[string]any
+	for _, m := range f.drainUntilType("catalog") {
+		if m["type"] == "grantState" {
+			states = append(states, m)
+		}
+	}
+	if len(states) != 1 {
+		t.Fatalf("expected exactly one inactive grantState (stale active:true dropped), got %+v", states)
+	}
+	if active, _ := states[0]["active"].(bool); active || states[0]["token"] != "g_T1" || states[0]["reason"] != "expired" {
+		t.Fatalf("unexpected final grantState: %+v", states[0])
+	}
+}
+
+func TestInactiveGrantStateCarriesTokenAndMalformedHeartbeatNoWildcard(t *testing.T) {
+	t.Parallel()
+	var clkMu sync.Mutex
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	var timerMu sync.Mutex
+	var expireFn func()
+	e := newBrokerEnvWith(t, func(o *Options) {
+		o.Now = func() time.Time {
+			clkMu.Lock()
+			defer clkMu.Unlock()
+			return now
+		}
+		o.AfterFunc = func(d time.Duration, fn func()) func() {
+			timerMu.Lock()
+			expireFn = fn
+			timerMu.Unlock()
+			return func() {}
+		}
+	})
+	f := e.dial(t)
+	t.Cleanup(func() { f.conn.CloseNow() })
+	e.waitReady(t, f)
+
+	// 1. Expire carries ended token.
+	f.send(map[string]any{"type": "grant", "token": "g_exp", "workspace": "w1"})
+	f.readGrantState(true)
+	timerMu.Lock()
+	fireExp := expireFn
+	timerMu.Unlock()
+	clkMu.Lock()
+	now = now.Add(grantTTL + time.Second)
+	clkMu.Unlock()
+	fireExp()
+	st := f.readGrantState(false)
+	if st["token"] != "g_exp" || st["reason"] != "expired" {
+		t.Fatalf("expire grantState = %+v", st)
+	}
+
+	// 2. Revoke carries ended token.
+	f.send(map[string]any{"type": "grant", "token": "g_rev", "workspace": "w1"})
+	f.readGrantState(true)
+	f.send(map[string]any{"type": "revoke", "token": "g_rev", "reason": "user"})
+	st = f.readGrantState(false)
+	if st["token"] != "g_rev" || st["reason"] != "user" {
+		t.Fatalf("revoke grantState = %+v", st)
+	}
+
+	// 3. Heartbeat hitting expiry carries ended token.
+	f.send(map[string]any{"type": "grant", "token": "g_hb_exp", "workspace": "w1"})
+	f.readGrantState(true)
+	clkMu.Lock()
+	now = now.Add(grantTTL + time.Second)
+	clkMu.Unlock()
+	f.send(map[string]any{"type": "heartbeat", "token": "g_hb_exp", "workspace": "w1"})
+	st = f.readGrantState(false)
+	if st["token"] != "g_hb_exp" || st["reason"] != "expired" {
+		t.Fatalf("expired heartbeat grantState = %+v", st)
+	}
+
+	// 4. Stale heartbeat with another valid token carries that token; malformed heartbeat
+	// with empty token emits NO wildcard grantState while a grant is active.
+	f.send(map[string]any{"type": "grant", "token": "g_live", "workspace": "w1"})
+	f.readGrantState(true)
+	f.send(map[string]any{"type": "heartbeat", "token": "g_stale", "workspace": "w1"})
+	st = f.readGrantState(false)
+	if st["token"] != "g_stale" || st["reason"] != "expired" {
+		t.Fatalf("stale heartbeat grantState = %+v", st)
+	}
+	f.send(map[string]any{"type": "heartbeat", "token": "", "workspace": "w1"})
+	f.send(map[string]any{"type": "resync", "revision": f.rev})
+	for _, m := range f.drainUntilType("catalog") {
+		if m["type"] == "grantState" {
+			t.Fatalf("malformed heartbeat emitted grantState while grant active: %+v", m)
+		}
+	}
+
+	// 5. Rejected grant with unknown workspace echoes the rejected token.
+	f.send(map[string]any{"type": "grant", "token": "g_badws", "workspace": "no-such-ws"})
+	st = f.readGrantState(false)
+	if st["token"] != "g_badws" || st["reason"] != "workspace_not_found" {
+		t.Fatalf("rejected grant grantState = %+v", st)
+	}
+}
+
+func TestGrantRequestCanceledFirstCallerHandsOffSendToSameKeyWaiter(t *testing.T) {
+	t.Parallel()
+	e, f := grantEnv(t)
+
+	// Pre-canceled caller must not register a prompt or send grantRequest.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if _, err := e.h.Do(preCtx, mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000}); faultCode(err) != "cancelled" {
+		t.Fatalf("pre-canceled caller = %v", err)
+	}
+	e.h.mu.Lock()
+	if len(e.h.grantReqs) != 0 {
+		e.h.mu.Unlock()
+		t.Fatal("pre-canceled caller mutated h.grantReqs")
+	}
+	hs := e.h.host
+	e.h.mu.Unlock()
+
+	// Gate outbound sends on hs.outMu so Caller A blocks before writing grantRequest.
+	hs.outMu.Lock()
+	ctxA, cancelA := context.WithCancel(context.Background())
+	resA := make(chan doResult, 1)
+	go func() {
+		v, err := e.h.Do(ctxA, mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+		resA <- doResult{v, err}
+	}()
+	waitCond(t, "Caller A registers grantRequest", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		req := e.h.grantReqs["w1"]
+		return req != nil && req.waiters == 1 && req.sentAgents == 0
+	})
+
+	// Same-key Caller B joins before A has written; B must also needSend.
+	resB := e.doAsync(mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+	waitCond(t, "Caller B joins same grantRequest", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		req := e.h.grantReqs["w1"]
+		return req != nil && req.waiters == 2 && req.sentAgents == 0
+	})
+
+	// Cancel A before releasing hs.outMu.
+	cancelA()
+	select {
+	case r := <-resA:
+		if faultCode(r.err) != "cancelled" {
+			hs.outMu.Unlock()
+			t.Fatalf("Caller A err = %v, want cancelled", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		hs.outMu.Unlock()
+		t.Fatal("Caller A did not return on cancel")
+	}
+
+	// Release hs.outMu: Caller B must send the prompt so it does not hang.
+	hs.outMu.Unlock()
+	reqMsg := f.readMap("grantRequest")
+	if !reflect.DeepEqual(agents(reqMsg), []string{"Claude · 修复登录 r1"}) {
+		t.Fatalf("handed-off grantRequest = %+v", reqMsg)
+	}
+	f.send(map[string]any{"type": "grant", "token": "g_handoff", "workspace": "w1"})
+	select {
+	case r := <-resB:
+		if faultCode(r.err) != "tab_not_found" {
+			t.Fatalf("Caller B after grant = %v, want tab_not_found", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Caller B hung after grant")
+	}
+
+	// Also verify hand-off when Caller A already holds hs.outMu and cancels while
+	// blocked on hs.wmu inside hs.send (never advancing sentAgents).
+	f.send(map[string]any{"type": "revoke", "token": "g_handoff", "reason": "user"})
+	f.readGrantState(false)
+
+	hs.wmu.Lock()
+	ctxA2, cancelA2 := context.WithCancel(context.Background())
+	resA2 := make(chan doResult, 1)
+	go func() {
+		v, err := e.h.Do(ctxA2, mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+		resA2 <- doResult{v, err}
+	}()
+	waitCond(t, "Caller A2 registers and enters hs.send", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		req := e.h.grantReqs["w1"]
+		return req != nil && req.waiters == 1 && req.sentAgents == 0
+	})
+	resB2 := e.doAsync(mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+	waitCond(t, "Caller B2 joins same grantRequest", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		req := e.h.grantReqs["w1"]
+		return req != nil && req.waiters == 2 && req.sentAgents == 0
+	})
+	cancelA2()
+	select {
+	case r := <-resA2:
+		if faultCode(r.err) != "cancelled" {
+			hs.wmu.Unlock()
+			t.Fatalf("Caller A2 err = %v, want cancelled", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		hs.wmu.Unlock()
+		t.Fatal("Caller A2 did not return on wmu cancel")
+	}
+	hs.wmu.Unlock()
+	reqMsg2 := f.readMap("grantRequest")
+	if !reflect.DeepEqual(agents(reqMsg2), []string{"Claude · 修复登录 r1"}) {
+		t.Fatalf("wmu handed-off grantRequest = %+v", reqMsg2)
+	}
+	f.send(map[string]any{"type": "grant", "token": "g_handoff2", "workspace": "w1"})
+	select {
+	case r := <-resB2:
+		if faultCode(r.err) != "tab_not_found" {
+			t.Fatalf("Caller B2 after grant = %v, want tab_not_found", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Caller B2 hung after grant")
+	}
+}
+
+func TestGrantRequestPreemptedCallerDoesNotEmitGhostPromptAfterEnd(t *testing.T) {
+	t.Parallel()
+	t.Run("after_grant", func(t *testing.T) {
+		t.Parallel()
+		e, f := grantEnv(t)
+		e.h.mu.Lock()
+		hs := e.h.host
+		e.h.mu.Unlock()
+
+		hs.outMu.Lock()
+		res := e.doAsync(mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+		waitCond(t, "Caller 1 queued on outMu", func() bool {
+			e.h.mu.Lock()
+			defer e.h.mu.Unlock()
+			req := e.h.grantReqs["w1"]
+			return req != nil && req.waiters == 1 && req.sentAgents == 0
+		})
+		f.send(map[string]any{"type": "grant", "token": "g_preempt", "workspace": "w1"})
+		waitCond(t, "grant clears grantReqs", func() bool {
+			e.h.mu.Lock()
+			defer e.h.mu.Unlock()
+			return e.h.grantReqs["w1"] == nil
+		})
+		hs.outMu.Unlock()
+
+		if r := <-res; faultCode(r.err) != "tab_not_found" {
+			t.Fatalf("Caller 1 after grant = %v", r.err)
+		}
+		f.send(map[string]any{"type": "resync", "revision": f.rev})
+		for _, m := range f.drainUntilType("catalog") {
+			if m["type"] == "grantRequest" || m["type"] == "grantRequestCancel" {
+				t.Fatalf("ghost prompt frame after grant: %+v", m)
+			}
+		}
+	})
+
+	t.Run("after_deny", func(t *testing.T) {
+		t.Parallel()
+		e, f := grantEnv(t)
+		c1 := e.doAsync(mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+		first := f.readMap("grantRequest")
+
+		e.h.mu.Lock()
+		hs := e.h.host
+		e.h.mu.Unlock()
+		hs.outMu.Lock()
+		c2 := e.doAsync(mustCaller("w1", "r2"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+		waitCond(t, "Caller 2 queued on outMu", func() bool {
+			e.h.mu.Lock()
+			defer e.h.mu.Unlock()
+			req := e.h.grantReqs["w1"]
+			return req != nil && req.waiters == 2 && len(req.agents) == 2
+		})
+		f.send(map[string]any{"type": "grantRequestResult", "id": first["id"], "allowed": false, "reason": "denied"})
+		waitCond(t, "deny clears grantReqs", func() bool {
+			e.h.mu.Lock()
+			defer e.h.mu.Unlock()
+			return e.h.grantReqs["w1"] == nil
+		})
+		hs.outMu.Unlock()
+
+		for _, ch := range []chan doResult{c1, c2} {
+			if r := <-ch; faultCode(r.err) != "control_required" {
+				t.Fatalf("after deny = %v", r.err)
+			}
+		}
+		f.send(map[string]any{"type": "resync", "revision": f.rev})
+		for _, m := range f.drainUntilType("catalog") {
+			if m["type"] == "grantRequest" {
+				t.Fatalf("ghost grantRequest after deny: %+v", m)
+			}
+		}
+	})
+}
+
+func TestGrantRequestConcurrentDistinctKeysNeverShrinkAgentsList(t *testing.T) {
+	t.Parallel()
+	e, f := grantEnv(t)
+	e.h.mu.Lock()
+	hs := e.h.host
+	e.h.mu.Unlock()
+
+	hs.outMu.Lock()
+	c1 := e.doAsync(mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+	waitCond(t, "Caller 1 queued", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		req := e.h.grantReqs["w1"]
+		return req != nil && len(req.agents) == 1
+	})
+	c2 := e.doAsync(mustCaller("w1", "r2"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
+	waitCond(t, "Caller 2 merged before outMu unlock", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		req := e.h.grantReqs["w1"]
+		return req != nil && len(req.agents) == 2
+	})
+	hs.outMu.Unlock()
+
+	waitCond(t, "sentAgents reaches 2", func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		req := e.h.grantReqs["w1"]
+		return req != nil && req.sentAgents == 2
+	})
+	f.send(map[string]any{"type": "resync", "revision": f.rev})
+	var prompts []map[string]any
+	for _, m := range f.drainUntilType("catalog") {
+		if m["type"] == "grantRequest" {
+			prompts = append(prompts, m)
+		}
+	}
+	if len(prompts) == 0 {
+		t.Fatal("expected at least one grantRequest frame")
+	}
+	prev := 0
+	for i, p := range prompts {
+		list := agents(p)
+		if len(list) < prev {
+			t.Fatalf("prompt %d shrank agents list from %d to %d: %+v", i, prev, len(list), prompts)
+		}
+		prev = len(list)
+	}
+	lastAgents := agents(prompts[len(prompts)-1])
+	if !reflect.DeepEqual(lastAgents, []string{"Claude · 修复登录 r1", "Claude · 修复登录 r2"}) {
+		t.Fatalf("final agents = %v", lastAgents)
+	}
+
+	f.send(map[string]any{"type": "grantRequestResult", "id": prompts[0]["id"], "allowed": false, "reason": "denied"})
+	<-c1
+	<-c2
 }

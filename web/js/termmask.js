@@ -251,8 +251,10 @@ export class TermMask {
     let part = this.readLineTexts(t, start, end, true, MASK_BATCH);
     if (!part.length) { this.done = end; return; }
     // Rows move up when a full scrollback drops its oldest lines while loomd
-    // answers; a marker on the first row says by how much.
-    const anchorStart = part[0].y;
+    // answers; anchor at the bottom-most scrollback row strictly above the
+    // active viewport so viewport CSI splices cannot disturb it and it survives
+    // up to scrollback trims.
+    const anchorStart = b.baseY > 0 ? b.baseY - 1 : part[0].y;
     const anchor = t.registerMarker(anchorStart - (b.baseY + b.cursorY));
     const epoch = this.epoch;
     this.busy = epoch;
@@ -263,7 +265,21 @@ export class TermMask {
         try { res = await api.redactSpans(part.map((l) => l.text)); } catch { failed = true; }
         if (epoch !== this.epoch || this.term !== t || !presenting()) return;
         if (this.refreshReflow()) return;
-        if (!anchor || anchor.isDisposed) { this.soon(true); return; } // its rows are gone: start over
+        if (!anchor || anchor.isDisposed) {
+          this.done = 0;
+          if (failed) {
+            // BG238-01: unknown means covered: cover every current line fail-closed
+            // and fall through to RETRY_MS backoff.
+            const current = this.readLines(t, 0, b.length);
+            for (const l of current) this.cover(t, l, [[0, l.text.trimEnd().length]], 0, true);
+            break;
+          }
+          clearTimeout(this.retry); this.retry = 0;
+          this.fails = 0;
+          this.again = false;
+          this.soon(false);
+          return;
+        }
         shift = anchor.line - anchorStart;
         const delta = shift - batchShift;
         const last = part[part.length - 1];
@@ -277,12 +293,16 @@ export class TermMask {
           this.done = Math.max(0, Math.min(this.done, curStart));
           break;
         }
-        const current = curStart < 0 ? [] : this.readLineTexts(t, curStart, last.lastY + delta + 1, true);
+        let startIdx = 0;
+        while (startIdx < part.length && part[startIdx].lastY + delta < 0) startIdx++;
+        const current = startIdx < part.length
+          ? this.readLineTexts(t, Math.max(0, part[startIdx].y + delta), last.lastY + delta + 1, true)
+          : [];
         const byY = new Map(current.map((cur) => [cur.y, cur]));
         // CR/erase can replace text without a resize or marker movement. An
         // answer only owns matching logical lines before the first mutation.
         let firstChanged = -1;
-        for (let k = 0; k < part.length; k++) {
+        for (let k = startIdx; k < part.length; k++) {
           const l = part[k], expY = l.y + delta, cur = byY.get(expY);
           if (!cur || cur.y !== expY || cur.lastY !== l.lastY + delta || cur.text !== l.text) {
             firstChanged = k;
@@ -290,7 +310,7 @@ export class TermMask {
           }
         }
         const applyCount = firstChanged < 0 ? part.length : firstChanged;
-        for (let k = 0; k < applyCount; k++) {
+        for (let k = startIdx; k < applyCount; k++) {
           const spans = res?.spans?.[k] || [];
           const l = byY.get(part[k].y + delta);
           if (!spans.length) {
@@ -432,6 +452,6 @@ export function maskField(el, read = () => el.value ?? el.textContent) {
 if (typeof window !== 'undefined') {
   window.addEventListener('loom:native', (e) => {
     if (e.detail?.type !== 'presentation') return;
-    for (const f of fields) { if (!f.el.isConnected) fields.delete(f); else f.check(); }
+    for (const f of fields) f.check();
   });
 }

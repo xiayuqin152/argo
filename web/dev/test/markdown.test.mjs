@@ -114,3 +114,37 @@ test('inline edge cases: unclosed destination, mixed image/link nesting, ****a**
   assert.deepEqual(starRes, [{ type: 'text', text: stars }]);
   assert.deepEqual(tickRes, [{ type: 'text', text: ticks }]);
 });
+
+test('parseMarkdown opt-in sealed-prefix reuse skips sealed blocks, isolates quotes, and keeps default shape clean', () => {
+  // Default mode omits raw/sealedEnd properties.
+  const plain = parseMarkdown('# H\n\nBody');
+  assert.equal('raw' in plain[0], false);
+  assert.equal('sealedEnd' in plain[0], false);
+
+  // includeRaw seals closed code/heading/rule and blank-line-separated blocks, never unsealed trailing/adjacent tables.
+  const t1 = '# Title\n```js\nconst a = 1;\n```\n> quote line\n\n| A | B |\n| --- | --- |\n| 1 | 2 |';
+  const b1 = parseMarkdown(t1, { includeRaw: true });
+  assert.deepEqual(b1.map((x) => x.type), ['heading', 'code', 'quote', 'table']);
+  assert.ok(b1[0].sealedEnd > 0, 'heading followed by next block is sealed');
+  assert.ok(b1[1].sealedEnd > b1[0].sealedEnd, 'closed fence followed by next block is sealed');
+  assert.ok(b1[2].sealedEnd > b1[1].sealedEnd, 'quote followed by blank line + next block is sealed');
+  assert.equal(b1[3].sealedEnd, 0, 'last block is never sealed');
+  assert.equal('raw' in b1[2].blocks[0], false, 'quote recursion strips includeRaw/reuse');
+
+  // Extending the table without a blank line reuses blocks 0..2 and reparses block 3 cleanly.
+  const t2 = `${t1}\n| 3 | 4 |`;
+  const b2 = parseMarkdown(t2, { reuse: b1, prevText: t1, includeRaw: true });
+  assert.equal(b2[0].type, 'reused');
+  assert.equal(b2[1].type, 'reused');
+  assert.equal(b2[2].type, 'reused');
+  assert.equal(b2[3].type, 'table');
+  assert.equal(b2[3].rows.length, 2);
+
+  // Adding blank line + paragraph reuses the 2-row table via suffix match and seals it.
+  const reuse2 = [b1[0], b1[1], b1[2], b2[3]];
+  const t3 = `${t2}\n\nDone`;
+  const b3 = parseMarkdown(t3, { reuse: reuse2, prevText: t2, includeRaw: true });
+  assert.deepEqual(b3.slice(0, 4).map((x) => x.type), ['reused', 'reused', 'reused', 'reused']);
+  assert.ok(b3[3].sealedEnd > 0, 'table sealed once separated by blank line');
+  assert.equal(b3[4].type, 'para');
+});

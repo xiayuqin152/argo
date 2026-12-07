@@ -251,4 +251,88 @@ final class MacCapBackgroundTests: XCTestCase {
         let onboarding = try LoomSource.read("MacCap/MacCapOnboarding.swift")
         XCTAssertTrue(onboarding.contains("Notification.Name(\"Argo.MacCapPermissions.didChange\")"))
     }
+
+    func testGlobalAXTimeoutAndOffMainActorControlWiring() throws {
+        let ax = try LoomSource.read("MacCap/MacCapAX.swift")
+        let sysWide = try LoomSource.slice(ax, from: "private static let systemWideElement", to: "static func trusted()")
+        XCTAssertTrue(sysWide.contains("AXUIElementCreateSystemWide()"))
+        XCTAssertTrue(sysWide.contains("AXUIElementSetMessagingTimeout(element, 1.5)"))
+        XCTAssertTrue(sysWide.contains("static func systemWide() -> AXUIElement"))
+        let axApp = try LoomSource.slice(ax, from: "static func app(_ pid: pid_t)", to: "static func raw(")
+        XCTAssertTrue(axApp.contains("_ = systemWideElement"))
+        XCTAssertTrue(ax.contains("struct Entry: @unchecked Sendable"))
+
+        let control = try LoomSource.read("MacCap/MacCapControl.swift")
+        XCTAssertFalse(control.contains("AXUIElementCreateSystemWide()"), "use AX.systemWide() so global 1.5s timeout applies")
+        XCTAssertTrue(control.contains("AX.systemWide()"))
+
+        let windowsCase = try LoomSource.slice(control, from: "case \"windows\":", to: "case \"tree\":")
+        XCTAssertTrue(windowsCase.contains("Task.detached(priority: .userInitiated)"))
+        XCTAssertTrue(windowsCase.contains("MacCapWindows.list("))
+
+        let showFn = try LoomSource.slice(control, from: "private func show(", to: "// MARK: Read")
+        XCTAssertTrue(showFn.contains("async"))
+        XCTAssertTrue(showFn.contains("Task.detached(priority: .userInitiated)"))
+
+        let setVal = try LoomSource.slice(control, from: "private func setValue(", to: "private func inputTarget(")
+        XCTAssertTrue(setVal.contains("async throws -> Outcome"))
+        let authIdx = try XCTUnwrap(setVal.range(of: "try MacCapBackgroundInput.authorize(entry.pid)")).lowerBound
+        let setAttrIdx = try XCTUnwrap(setVal.range(of: "AXUIElementSetAttributeValue(")).lowerBound
+        XCTAssertLessThan(authIdx, setAttrIdx, "authorize(pid) must run on @MainActor immediately before AXUIElementSetAttributeValue")
+
+        let performStart = try XCTUnwrap(control.range(of: "private func perform("))
+        let performFn = String(control[performStart.lowerBound...])
+        XCTAssertTrue(performFn.contains("async throws"))
+        let perfAuth = try XCTUnwrap(performFn.range(of: "try MacCapBackgroundInput.authorize(pid)")).lowerBound
+        let perfAct = try XCTUnwrap(performFn.range(of: "AXUIElementPerformAction(")).lowerBound
+        XCTAssertLessThan(perfAuth, perfAct, "authorize(pid) must run on @MainActor immediately before AXUIElementPerformAction")
+    }
+
+    func testDisplayScaleSelectionUsesQuartzCoordinatesWithoutNSScreen() throws {
+        // Quartz coordinates: primary display at (0, 0), upper display has negative Y, lower display positive Y.
+        let primary = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let upper = CGRect(x: -204, y: -1080, width: 1920, height: 1080)
+        let lower = CGRect(x: 0, y: 982, width: 1920, height: 1080)
+        let displays = [primary, upper, lower]
+
+        // Window entirely on upper (negative Y) display.
+        XCTAssertEqual(
+            MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: 100, y: -900, width: 800, height: 600), displays: displays),
+            1
+        )
+        // Window entirely on lower display.
+        XCTAssertEqual(
+            MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: 50, y: 1100, width: 600, height: 400), displays: displays),
+            2
+        )
+        // Straddling primary and upper: larger overlap on upper (height 400 vs 200).
+        XCTAssertEqual(
+            MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: 100, y: -400, width: 500, height: 600), displays: displays),
+            1
+        )
+        // Straddling primary and upper: larger overlap on primary (height 450 vs 150).
+        XCTAssertEqual(
+            MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: 100, y: -150, width: 500, height: 600), displays: displays),
+            0
+        )
+        // Offscreen, zero-size, or non-finite frames return nil.
+        XCTAssertNil(MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: 5000, y: 5000, width: 300, height: 200), displays: displays))
+        XCTAssertNil(MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: 0, y: 0, width: 0, height: 200), displays: displays))
+        XCTAssertNil(MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: CGFloat.nan, y: 0, width: 300, height: 200), displays: displays))
+        XCTAssertNil(MacCapScreenshotSize.bestDisplayIndex(for: CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 200), displays: displays))
+        XCTAssertNil(MacCapScreenshotSize.bestDisplayIndex(for: primary, displays: []))
+
+        // Backing scale calculation from CGDisplayMode pixelWidth/width.
+        XCTAssertEqual(MacCapScreenshotSize.backingScale(pixelWidth: 3024, width: 1512), 2.0)
+        XCTAssertEqual(MacCapScreenshotSize.backingScale(pixelWidth: 1920, width: 1920), 1.0)
+        XCTAssertEqual(MacCapScreenshotSize.backingScale(pixelWidth: 0, width: 1920), 2.0)
+        XCTAssertEqual(MacCapScreenshotSize.backingScale(pixelWidth: 1920, width: 0, fallback: 1.5), 1.5)
+        XCTAssertEqual(MacCapScreenshotSize.backingScale(pixelWidth: -100, width: 100), 2.0)
+
+        let capture = try LoomSource.read("MacCap/MacCapCapture.swift")
+        XCTAssertFalse(capture.contains("NSScreen"), "MacCapCapture must not read NSScreen off MainActor or mix AppKit/Quartz coordinates")
+        XCTAssertTrue(capture.contains("MacCapScreenshotSize.bestDisplayIndex("))
+        XCTAssertTrue(capture.contains("CGDisplayCopyDisplayMode("))
+        XCTAssertTrue(capture.contains("MacCapScreenshotSize.backingScale("))
+    }
 }

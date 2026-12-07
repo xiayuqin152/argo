@@ -696,8 +696,11 @@ public actor LocalRuntimeStarter {
             hashVerified = true
         }
         progress?("正在安装本地 Argo…")
+        let maxAttempts = 3
         var confirmTerminals: String?
-        for _ in 0..<2 {
+        var lastResult = LocalRuntimeCommandResult(exitCode: -1, stdout: "", stderr: "安装本地 Argo 未完成")
+        var lastErrorText: String?
+        for attempt in 0..<maxAttempts {
             var args = ["install", "--link", paths.link.path, "--json"]
             if let code = confirmTerminals {
                 args += ["--confirm-terminals", code]
@@ -706,19 +709,28 @@ public actor LocalRuntimeStarter {
             if result.exitCode == 0, FileManager.default.fileExists(atPath: paths.link.path) {
                 return
             }
-            if let data = result.stdout.data(using: .utf8),
-               let reply = try? JSONDecoder().decode(InstallPreflightReply.self, from: data),
+            lastResult = result
+            let reply = result.stdout.data(using: .utf8).flatMap {
+                try? JSONDecoder().decode(InstallPreflightReply.self, from: $0)
+            }
+            let replyError = reply?.error.flatMap {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+            }
+            let errorDetail = replyError ?? result.stderr
+            lastErrorText = errorDetail
+            if attempt + 1 < maxAttempts,
+               let reply,
                reply.code == "ptyd_mismatch",
                let code = reply.confirm, !code.isEmpty, code != confirmTerminals {
                 guard let confirmUpgrade else {
                     throw LocalRuntimeError.commandFailed(
                         command: "argo install --link",
                         status: result.exitCode,
-                        stderr: reply.error ?? result.stderr)
+                        stderr: errorDetail)
                 }
                 let labels = (reply.terminals ?? []).map(\.label)
                 let body = labels.isEmpty
-                    ? (reply.error ?? "升级本地 Argo 会切换终端守护进程协议，当前运行中的本地终端将无法接回。")
+                    ? (replyError ?? "升级本地 Argo 会切换终端守护进程协议，当前运行中的本地终端将无法接回。")
                     : PtydUpgradeNotice.informativeText(stranded: labels, isLocal: true)
                 guard await confirmUpgrade(body) else {
                     throw LocalRuntimeError.cancelled("已取消本地 Argo 升级，现有本地终端保持不变。")
@@ -727,8 +739,12 @@ public actor LocalRuntimeStarter {
                 continue
             }
             throw LocalRuntimeError.commandFailed(command: "argo install --link",
-                                                  status: result.exitCode, stderr: result.stderr)
+                                                  status: result.exitCode,
+                                                  stderr: errorDetail)
         }
+        throw LocalRuntimeError.commandFailed(command: "argo install --link",
+                                              status: lastResult.exitCode,
+                                              stderr: lastErrorText ?? lastResult.stderr)
     }
 
     private func linkVersion(environment: [String: String]) async throws -> LoomdVersion {
@@ -1023,6 +1039,11 @@ public final class DarwinLocalCommandRunner: LocalRuntimeCommandRunning, @unchec
 /// completion share the state lock. No readability callback can race the final
 /// drain and no wait depends on EOF from a descendant-held FD.
 private final class CommandRunState: @unchecked Sendable {
+    private struct Stream {
+        let source: DispatchSourceRead
+        let handle: FileHandle
+    }
+
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "argo.local-command.io")
     private var continuation: CheckedContinuation<LocalRuntimeCommandResult, Error>?
@@ -1033,8 +1054,8 @@ private final class CommandRunState: @unchecked Sendable {
     private var out = Data(), err = Data()
     private let outPipe: Pipe
     private let errPipe: Pipe
-    private var sources: [DispatchSourceRead] = []
-    private var handles: [FileHandle] = []
+    private var outStream: Stream?
+    private var errStream: Stream?
 
     init(outPipe: Pipe, errPipe: Pipe) {
         self.outPipe = outPipe
@@ -1061,8 +1082,9 @@ private final class CommandRunState: @unchecked Sendable {
         self.process = process
         let outHandle = outPipe.fileHandleForReading
         let errHandle = errPipe.fileHandleForReading
-        handles = [outHandle, errHandle]
         guard setNonBlocking(outHandle), setNonBlocking(errHandle) else {
+            try? outHandle.close()
+            try? errHandle.close()
             lock.unlock()
             finish(.failure(LocalRuntimeError.commandFailed(
                 command: command, status: -1, stderr: "无法设置本地命令非阻塞管道")))
@@ -1072,9 +1094,14 @@ private final class CommandRunState: @unchecked Sendable {
                                                       queue: ioQueue)
         let errSource = DispatchSource.makeReadSource(fileDescriptor: errHandle.fileDescriptor,
                                                       queue: ioQueue)
-        sources = [outSource, errSource]
-        outSource.setEventHandler { [self] in self.readAvailable(outHandle, source: outSource, isOut: true) }
-        errSource.setEventHandler { [self] in self.readAvailable(errHandle, source: errSource, isOut: false) }
+        // Close FileHandles exclusively inside libdispatch's cancel handler so the
+        // FD is never closed/reused while kqueue still monitors it.
+        outSource.setCancelHandler { try? outHandle.close() }
+        errSource.setCancelHandler { try? errHandle.close() }
+        outSource.setEventHandler { [self] in self.readAvailable(isOut: true) }
+        errSource.setEventHandler { [self] in self.readAvailable(isOut: false) }
+        outStream = Stream(source: outSource, handle: outHandle)
+        errStream = Stream(source: errSource, handle: errHandle)
         outSource.resume(); errSource.resume()
         process.terminationHandler = { [self] exited in
             ioQueue.async { self.processExited(status: exited.terminationStatus) }
@@ -1105,11 +1132,34 @@ private final class CommandRunState: @unchecked Sendable {
         return finished
     }
 
+    /// Runs only on ioQueue. Cancels one stream and lets its cancel handler close
+    /// the FileHandle after libdispatch finishes kevent teardown.
+    private func cancelStream(isOut: Bool) {
+        let stream: Stream?
+        if isOut {
+            stream = outStream
+            outStream = nil
+        } else {
+            stream = errStream
+            errStream = nil
+        }
+        guard let stream else { return }
+        stream.source.setEventHandler {}
+        stream.source.cancel()
+    }
+
+    private func cancelAllStreams() {
+        cancelStream(isOut: true)
+        cancelStream(isOut: false)
+    }
+
     /// Runs only on ioQueue. Reads only currently available bytes (never waits
     /// for EOF), checks the terminal transition after every chunk, and caps one
     /// dispatch to the existing 1 MiB diagnostic budget. A descendant
     /// continuously writing an inherited FD cannot monopolize the serial queue.
-    private func readAvailable(_ handle: FileHandle, source: DispatchSourceRead? = nil, isOut: Bool) {
+    private func readAvailable(isOut: Bool) {
+        guard let stream = isOut ? outStream : errStream else { return }
+        let handle = stream.handle
         let limit = 1 << 20
         var total = 0
         var buffer = [UInt8](repeating: 0, count: 1 << 16)
@@ -1117,15 +1167,13 @@ private final class CommandRunState: @unchecked Sendable {
             if isFinished { return }
             let count = read(handle.fileDescriptor, &buffer, buffer.count)
             if count == 0 {
-                source?.setEventHandler {}
-                source?.cancel()
+                cancelStream(isOut: isOut)
                 break
             }
             if count < 0 {
                 if errno == EINTR { continue }
                 if errno != EAGAIN && errno != EWOULDBLOCK {
-                    source?.setEventHandler {}
-                    source?.cancel()
+                    cancelStream(isOut: isOut)
                 }
                 break
             }
@@ -1136,19 +1184,10 @@ private final class CommandRunState: @unchecked Sendable {
     }
 
     private func processExited(status: Int32) {
-        lock.lock()
-        let done = finished
-        lock.unlock()
-        guard !done else { return }
-        for source in sources {
-            source.setEventHandler {}
-            source.cancel()
-        }
-        sources.removeAll()
-        if handles.count >= 2 {
-            readAvailable(handles[0], isOut: true)
-            readAvailable(handles[1], isOut: false)
-        }
+        guard !isFinished else { return }
+        if outStream != nil { readAvailable(isOut: true) }
+        if errStream != nil { readAvailable(isOut: false) }
+        cancelAllStreams()
         finish(.success(LocalRuntimeCommandResult(
             exitCode: status, stdout: outString, stderr: errString)))
     }
@@ -1200,13 +1239,7 @@ private final class CommandRunState: @unchecked Sendable {
             }
         }
         ioQueue.async { [self] in
-            for source in sources {
-                source.setEventHandler {}
-                source.cancel()
-            }
-            sources.removeAll()
-            for handle in handles { try? handle.close() }
-            handles.removeAll()
+            cancelAllStreams()
             if let continuation { resume(continuation, result) }
         }
     }

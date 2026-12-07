@@ -39,46 +39,66 @@ function cpLength(s) {
   return n;
 }
 
-export function chatEchoMatchSpan(sentText, residualText, { allowPrefix = false, prefixOnly = false } = {}) {
-  const a = normalizeEchoText(sentText);
-  if (!a || typeof residualText !== 'string' || !residualText) return null;
-  const segs = residualText.split('\u0000').map(normalizeEchoText).filter(Boolean);
-  if (!segs.length) return null;
+const NON_IMAGE_ATTACHMENT_KINDS = new Set(['message', 'terminal', 'web', 'code', 'restored']);
+const RECEIPT_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|heif|avif)$/i;
+
+function isImageAttachment(a) {
+  if (!a || typeof a !== 'object') return false;
+  if (typeof a.kind === 'string' && NON_IMAGE_ATTACHMENT_KINDS.has(a.kind)) return false;
+  const text = typeof a.text === 'string' ? a.text.trim() : '';
+  if (text.startsWith('文件引用：') || text.startsWith('以下引用自')) return false;
+  if (text.startsWith('请用 Read查看图片：') || text.startsWith('请用图片查看工具查看图片：')) return true;
+  const path = typeof a.title === 'string' && a.title ? a.title : (typeof a.label === 'string' ? a.label : '');
+  return !!path && RECEIPT_IMAGE_EXT_RE.test(path.trim());
+}
+
+function matchNormalizedEchoSegments(a, aLen, segs, { allowPrefix = false, prefixOnly = false, exactOnly = false, allowPrefixMatch = !exactOnly } = {}) {
+  if (!a || !segs.length) return null;
   if (!prefixOnly) {
     for (let i = 0; i < segs.length; i++) {
       if (segs[i] === a) {
         const next = [...segs.slice(0, i), ...segs.slice(i + 1)];
-        return { kind: 'exact', start: 0, end: segs[i].length, residual: next.join('\u0000') };
+        return { kind: 'exact', start: 0, end: segs[i].length, segs: next };
       }
     }
+    if (exactOnly) return null;
   }
-  const aLen = cpLength(a);
   if (aLen < 8) return null;
   if (!prefixOnly) {
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
-      const bLen = cpLength(seg);
-      if (bLen < 8) continue;
+      if (cpLength(seg) < 8) continue;
       const idx = seg.indexOf(a);
       if (idx >= 0) {
         const pieces = [];
         if (idx > 0) pieces.push(seg.slice(0, idx));
         if (idx + a.length < seg.length) pieces.push(seg.slice(idx + a.length));
         const next = [...segs.slice(0, i), ...pieces, ...segs.slice(i + 1)];
-        return { kind: 'substring', start: idx, end: idx + a.length, residual: next.join('\u0000') };
+        return { kind: 'substring', start: idx, end: idx + a.length, segs: next };
       }
     }
   }
-  for (let i = 0; i < segs.length; i++) {
-    const seg = segs[i];
-    if (!(allowPrefix || seg.endsWith('…'))) continue;
-    const clipped = seg.endsWith('…') ? seg.slice(0, -1) : seg;
-    if (cpLength(clipped) >= 8 && a.startsWith(clipped)) {
-      const next = [...segs.slice(0, i), ...segs.slice(i + 1)];
-      return { kind: 'prefix', start: 0, end: seg.length, residual: next.join('\u0000') };
+  if (allowPrefixMatch || prefixOnly) {
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (!(allowPrefix || seg.endsWith('…'))) continue;
+      const clipped = seg.endsWith('…') ? seg.slice(0, -1) : seg;
+      if (cpLength(clipped) >= 8 && a.startsWith(clipped)) {
+        const next = [...segs.slice(0, i), ...segs.slice(i + 1)];
+        return { kind: 'prefix', start: 0, end: seg.length, segs: next };
+      }
     }
   }
   return null;
+}
+
+export function chatEchoMatchSpan(sentText, residualText, { allowPrefix = false, prefixOnly = false, exactOnly = false } = {}) {
+  const a = normalizeEchoText(sentText);
+  if (!a || typeof residualText !== 'string' || !residualText) return null;
+  const segs = residualText.split('\u0000').map(normalizeEchoText).filter(Boolean);
+  if (!segs.length) return null;
+  const hit = matchNormalizedEchoSegments(a, cpLength(a), segs, { allowPrefix, prefixOnly, exactOnly, allowPrefixMatch: !exactOnly });
+  return hit ? { kind: hit.kind, start: hit.start, end: hit.end, residual: hit.segs.join('\u0000') } : null;
 }
 
 function sameReceiptIdentity(a, b) {
@@ -110,11 +130,28 @@ function receiptEligible(it, identity, source) {
 export function reconcileChatReceipts(pending, rows, { identity, source = '', claimed, now = Date.now(), working = false } = {}) {
   const list = Array.isArray(pending) ? pending : [];
   if (!list.length || !identity) return { remaining: [...list], changed: false };
+
+  const eligible = new Array(list.length);
+  const boundaries = new Array(list.length);
+  let hasEligible = false;
+  let minBoundary = Infinity;
+  for (let idx = 0; idx < list.length; idx++) {
+    const ok = receiptEligible(list[idx], identity, source);
+    eligible[idx] = ok;
+    if (ok) {
+      hasEligible = true;
+      const b = Number.isFinite(list[idx].boundaryOffset) ? list[idx].boundaryOffset : 0;
+      boundaries[idx] = b;
+      if (b < minBoundary) minBoundary = b;
+    }
+  }
+  if (!hasEligible) return { remaining: [...list], changed: false };
+
   const map = claimed instanceof Map ? claimed : new Map();
   const byOffset = new Map();
   if (rows && typeof rows[Symbol.iterator] === 'function') {
     for (const row of rows) {
-      if (!row || row.type !== 'message' || row.role !== 'user' || !Number.isFinite(row.offset)) continue;
+      if (!row || row.type !== 'message' || row.role !== 'user' || !Number.isFinite(row.offset) || row.offset < minBoundary) continue;
       let rec = byOffset.get(row.offset);
       if (!rec) {
         rec = { offset: row.offset, firstId: String(row.id ?? ''), texts: [], truncated: false, imageCount: 0 };
@@ -125,80 +162,128 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
       if (Array.isArray(row.images) && row.images.length) rec.imageCount += row.images.length;
     }
   }
-  const records = [...byOffset.values()]
-    .sort((a, b) => a.offset - b.offset)
-    .map((rec) => {
-      const normalized = normalizeEchoText(rec.texts.join('\n'));
-      return {
-        offset: rec.offset,
-        key: `${rec.offset}:${rec.firstId}`,
-        normalized,
-        truncated: rec.truncated,
-        imageCount: rec.imageCount,
-        imageOnly: !normalized && rec.imageCount > 0,
-      };
-    });
 
-  const isImageOnlyReceipt = (it) => !normalizeEchoText(it.text)
-    || (!String(it.draft ?? '').trim() && Array.isArray(it.attachments) && it.attachments.length > 0);
-  const eligible = list.map((it) => receiptEligible(it, identity, source));
   const matched = new Array(list.length).fill(false);
   let changed = false;
 
-  // Pass 1: exact and substring matches across all eligible receipts before any
-  // prefix fallback, so a shorter complete message never steals a longer send.
-  for (let idx = 0; idx < list.length; idx++) {
-    if (!eligible[idx]) continue;
-    const it = list[idx];
-    const boundary = Number.isFinite(it.boundaryOffset) ? it.boundaryOffset : 0;
-    for (const rec of records) {
-      if (rec.offset < boundary) continue;
-      const residual = map.has(rec.key) ? map.get(rec.key) : rec.normalized;
-      if (!residual) continue;
-      const hit = chatEchoMatchSpan(it.text, residual, { allowPrefix: false });
-      if (hit && hit.kind !== 'prefix') {
-        map.set(rec.key, hit.residual);
-        matched[idx] = true;
-        changed = true;
-        break;
+  if (byOffset.size > 0) {
+    const records = [];
+    for (const rec of [...byOffset.values()].sort((a, b) => a.offset - b.offset)) {
+      const key = `${rec.offset}:${rec.firstId}`;
+      let segs;
+      let imageOnly = false;
+      if (map.has(key)) {
+        const claimedVal = map.get(key);
+        if (!claimedVal && rec.imageCount === 0) continue;
+        segs = claimedVal ? claimedVal.split('\u0000').map(normalizeEchoText).filter(Boolean) : [];
+        imageOnly = !claimedVal && rec.imageCount > 0 && !normalizeEchoText(rec.texts.join('\n'));
+      } else {
+        const normalized = normalizeEchoText(rec.texts.join('\n'));
+        segs = normalized ? [normalized] : [];
+        imageOnly = !normalized && rec.imageCount > 0;
       }
+      if (!segs.length && !imageOnly) continue;
+      records.push({
+        offset: rec.offset,
+        key,
+        segs,
+        truncated: rec.truncated,
+        imageCount: rec.imageCount,
+        imageOnly,
+      });
     }
-  }
 
-  // Pass 2: prefix fallback only for truncated records (row.truncated or trailing '…').
-  for (let idx = 0; idx < list.length; idx++) {
-    if (!eligible[idx] || matched[idx]) continue;
-    const it = list[idx];
-    const boundary = Number.isFinite(it.boundaryOffset) ? it.boundaryOffset : 0;
-    for (const rec of records) {
-      if (rec.offset < boundary) continue;
-      const residual = map.has(rec.key) ? map.get(rec.key) : rec.normalized;
-      if (!residual) continue;
-      const hit = chatEchoMatchSpan(it.text, residual, { allowPrefix: rec.truncated, prefixOnly: true });
-      if (hit) {
-        map.set(rec.key, hit.residual);
-        matched[idx] = true;
-        changed = true;
-        break;
+    if (records.length > 0) {
+      const normTexts = new Array(list.length);
+      const normLens = new Array(list.length);
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx]) continue;
+        const norm = normalizeEchoText(list[idx].text);
+        normTexts[idx] = norm;
+        normLens[idx] = cpLength(norm);
       }
-    }
-  }
 
-  // Pass 3: image-only user records (where CLI stripped/converted text to image blocks only).
-  for (let idx = 0; idx < list.length; idx++) {
-    if (!eligible[idx] || matched[idx]) continue;
-    const it = list[idx];
-    if (!isImageOnlyReceipt(it)) continue;
-    const boundary = Number.isFinite(it.boundaryOffset) ? it.boundaryOffset : 0;
-    for (const rec of records) {
-      if (rec.offset < boundary || !rec.imageOnly) continue;
-      const imgKey = `${rec.key}#img`;
-      const avail = map.has(imgKey) ? map.get(imgKey) : 1;
-      if (avail <= 0) continue;
-      map.set(imgKey, avail - 1);
-      matched[idx] = true;
-      changed = true;
-      break;
+      const isImageOnlyReceipt = (it, idx) => !normTexts[idx]
+        || (!String(it.draft ?? '').trim()
+          && Array.isArray(it.attachments) && it.attachments.length > 0
+          && it.attachments.every(isImageAttachment));
+
+      // Pass 1a: exact matches across all eligible receipts first, so a shorter
+      // receipt never steals a longer exact echo via substring match.
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || !normTexts[idx]) continue;
+        const boundary = boundaries[idx];
+        const a = normTexts[idx];
+        const aLen = normLens[idx];
+        for (const rec of records) {
+          if (rec.offset < boundary || !rec.segs.length) continue;
+          const hit = matchNormalizedEchoSegments(a, aLen, rec.segs, { exactOnly: true });
+          if (hit) {
+            rec.segs = hit.segs;
+            map.set(rec.key, hit.segs.join('\u0000'));
+            matched[idx] = true;
+            changed = true;
+            break;
+          }
+        }
+      }
+
+      // Pass 1b: substring and residual exact matches across unmatched receipts
+      // (keeping exact enabled so a <8 cp second receipt in a merged rapid send matches).
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || matched[idx] || !normTexts[idx]) continue;
+        const boundary = boundaries[idx];
+        const a = normTexts[idx];
+        const aLen = normLens[idx];
+        for (const rec of records) {
+          if (rec.offset < boundary || !rec.segs.length) continue;
+          const hit = matchNormalizedEchoSegments(a, aLen, rec.segs, { allowPrefix: false, allowPrefixMatch: false });
+          if (hit) {
+            rec.segs = hit.segs;
+            map.set(rec.key, hit.segs.join('\u0000'));
+            matched[idx] = true;
+            changed = true;
+            break;
+          }
+        }
+      }
+
+      // Pass 2: prefix fallback only for truncated records (row.truncated or trailing '…').
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || matched[idx] || normLens[idx] < 8) continue;
+        const boundary = boundaries[idx];
+        const a = normTexts[idx];
+        const aLen = normLens[idx];
+        for (const rec of records) {
+          if (rec.offset < boundary || !rec.segs.length) continue;
+          const hit = matchNormalizedEchoSegments(a, aLen, rec.segs, { allowPrefix: rec.truncated, prefixOnly: true, allowPrefixMatch: true });
+          if (hit) {
+            rec.segs = hit.segs;
+            map.set(rec.key, hit.segs.join('\u0000'));
+            matched[idx] = true;
+            changed = true;
+            break;
+          }
+        }
+      }
+
+      // Pass 3: image-only user records (where CLI stripped/converted text to image blocks only).
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || matched[idx]) continue;
+        const it = list[idx];
+        if (!isImageOnlyReceipt(it, idx)) continue;
+        const boundary = boundaries[idx];
+        for (const rec of records) {
+          if (rec.offset < boundary || !rec.imageOnly) continue;
+          const imgKey = `${rec.key}#img`;
+          const avail = map.has(imgKey) ? map.get(imgKey) : 1;
+          if (avail <= 0) continue;
+          map.set(imgKey, avail - 1);
+          matched[idx] = true;
+          changed = true;
+          break;
+        }
+      }
     }
   }
 

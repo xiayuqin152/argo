@@ -161,8 +161,12 @@ and one active grant for this connection. Server ack:
 
 ```json
 {"type":"revoke","epoch":"e_...","token":"g_9a1b...","reason":"user|lock|sleep|quit|disconnect|replaced"}
-{"type":"grantState","epoch":"e_...","active":false,"token":null,"workspace":"","expiresAt":null,"reason":"user"}
+{"type":"grantState","epoch":"e_...","active":false,"token":"g_9a1b...","workspace":"","expiresAt":null,"reason":"user"}
 ```
+
+- Inactive `grantState` frames carry the ended or rejected valid `token` (and
+  are serialized per host connection with stale frames dropped), rather than
+  emitting a wildcard `token: null` that could clear a newer active grant.
 
 - Native on ack timeout/expiry must clear local permission, cancel local tasks,
   and send `revoke` best-effort. No new delayed commands after revoke. Requests

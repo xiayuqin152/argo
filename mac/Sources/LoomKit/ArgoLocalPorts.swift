@@ -82,6 +82,12 @@ public final class ArgoLocalPorts: @unchecked Sendable {
         return saved[port] ?? owners[port]
     }
 
+    /// All ports currently claimed or saved by any host.
+    public func reservedPorts() -> Set<Int> {
+        lock.lock(); defer { lock.unlock() }
+        return Set(owners.keys).union(saved.keys)
+    }
+
     /// Only live listeners, excluding merely reserved/saved ports.
     public func listening(host: UUID) -> [(port: Int, owner: Owner)] {
         lock.lock(); defer { lock.unlock() }

@@ -591,6 +591,9 @@ func TestSubscriptionDeliverReleasesPooledFrames(t *testing.T) {
 }
 
 func TestFrameDataPoolAllocs(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("sync.Pool intentionally discards items under -race")
+	}
 	// Warm pool.
 	b, bp := getFrameDataBuf(4096)
 	ev := AttachEvent{Kind: FrameData, Data: b, poolBuf: bp}
@@ -917,6 +920,9 @@ func TestPlainClientSubscribeDeadlineThrottleAndPoolRelease(t *testing.T) {
 }
 
 func TestPlainPoolsSteadyStateAllocs(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("sync.Pool intentionally discards items under -race")
+	}
 	// Warm pools.
 	br := getPlainReader(nil)
 	putPlainReader(br)

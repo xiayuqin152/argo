@@ -9,10 +9,13 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/paths"
 )
 
@@ -293,5 +296,182 @@ func TestARaceMemberThatTurnsUnreadableKeepsItsLastState(t *testing.T) {
 	e.s.scanRaces()
 	if got := ids(); len(got) != 0 {
 		t.Fatalf("after the member records were removed races = %v; want none", got)
+	}
+}
+
+func TestRaceWorkspaceResolutionDoesNotStallOrThrashHub(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	repo, _ := e.repos()
+	ws := e.workspace(repo)
+	wsObj, err := e.s.WS.Get(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+
+	writeRace := func(raceID, runID, repoPath string, settled bool) {
+		t.Helper()
+		for _, name := range []string{"alpha", "beta"} {
+			meta := providers.TaskMeta{
+				ID: raceID + "-" + name, Name: raceID + "/" + name, CLI: "claude", Engine: "claude",
+				Autonomy: providers.AutonomyFull, Status: providers.TaskStarting, Created: now,
+				Workdir: repoPath, Run: runID, ProtocolVersion: providers.TaskProtocolVersion,
+				Race: &providers.TaskRace{ID: raceID, Member: name, Members: []string{"alpha", "beta"}},
+			}
+			if repoPath != "" {
+				meta.Worktree = &providers.TaskWorktree{Repo: repoPath, Branch: "race/" + raceID + "/" + name, Path: filepath.Join(e.home, "wt", raceID, name)}
+			}
+			if settled {
+				meta.Status = providers.TaskDone
+				meta.Finished = &now
+				meta.Outcome = providers.OutcomeReportedDone
+				meta.Coordination = &providers.TaskCoordination{NativeComplete: true}
+				meta.Report = &providers.TaskReport{Status: "done", Summary: "ok"}
+			}
+			b, err := json.Marshal(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(dir, meta.ID, "meta.json"), string(b))
+		}
+	}
+
+	// (1) Live race leader with blocked wholeLoad does not stall GET /api/attention
+	// past listLoadWait while resolving ws/workspace.
+	liveManifest, liveTerm, _ := codexAgentTerminal(t, e, ws, repo, "sess-race-live", codexStarted)
+	started, release := holdWholeLoad(t, liveManifest.ID, 0)
+	writeRace("race-live", liveManifest.ID, "", false)
+
+	var snap struct {
+		Races   []attentionRace `json:"races"`
+		Loading int             `json:"loading"`
+	}
+	elapsed := timed(t, "GET /api/attention with blocked race leader", 500*time.Millisecond, func() {
+		e.api(http.MethodGet, "/api/attention", nil, &snap)
+	})
+	// Ensure wholeLoad was actually triggered by the agent loop (not stalled in raceRunWorkspace).
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocked wholeLoad for live leader")
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("GET /api/attention took %v, stalled on blocked race leader", elapsed)
+	}
+	if snap.Loading < 1 {
+		t.Fatalf("expected loading >= 1 for blocked leader, got %d", snap.Loading)
+	}
+	var foundLive *attentionRace
+	for i := range snap.Races {
+		if snap.Races[i].ID == "race-live" {
+			foundLive = &snap.Races[i]
+		}
+	}
+	if foundLive == nil || foundLive.WS != ws || foundLive.Workspace != wsObj.Name {
+		t.Fatalf("live race resolution = %+v, want ws=%q workspace=%q", foundLive, ws, wsObj.Name)
+	}
+	release()
+	// Let liveManifest finish loading and remove its terminal so step (2) isolates closed-leader behavior.
+	if _, err := e.s.agents.team(liveManifest.ID, liveTerm.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.s.PTY.Kill(liveTerm.ID)
+	// Remove live race so next checks isolate settled closed-leader behavior.
+	for _, name := range []string{"alpha", "beta"} {
+		_ = os.RemoveAll(filepath.Join(dir, "race-live-"+name))
+	}
+
+	// (2) Settled race with closed leader terminal resolves ws/workspace without
+	// inserting into s.agents.runs, invoking wholeLoad, or bumping filesGen.
+	closedID := store.NewID()
+	if err := store.Create(model.Manifest{
+		ID: closedID, WorkspaceID: ws, CWD: repo, Created: now.Add(-time.Hour),
+		Profile: model.Profile{Name: "Claude", Engine: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeRace("race-closed", closedID, "", true)
+
+	var closedLoads atomic.Int32
+	oldWhole := wholeLoad.Load()
+	spy := func(l *providers.Loader, m model.Manifest) model.Snapshot {
+		if m.ID == closedID {
+			closedLoads.Add(1)
+		}
+		return defaultWholeLoad(l, m)
+	}
+	wholeLoad.Store(&spy)
+	t.Cleanup(func() { wholeLoad.Store(oldWhole) })
+
+	e.s.agents.mu.Lock()
+	_, residentBefore := e.s.agents.runs[closedID]
+	e.s.agents.mu.Unlock()
+	if residentBefore {
+		t.Fatal("closed leader should not be resident before attention poll")
+	}
+	genBefore := e.s.agents.filesGen.Load()
+
+	var snap2 struct {
+		Races []attentionRace `json:"races"`
+	}
+	e.api(http.MethodGet, "/api/attention", nil, &snap2)
+	// Also test direct attentionRaces (terms==nil path).
+	direct := e.s.attentionRaces(time.Now())
+	if direct == nil {
+		t.Fatal("direct attentionRaces returned nil")
+	}
+
+	var foundClosed *attentionRace
+	for i := range snap2.Races {
+		if snap2.Races[i].ID == "race-closed" {
+			foundClosed = &snap2.Races[i]
+		}
+	}
+	if foundClosed == nil || foundClosed.WS != ws || foundClosed.Workspace != wsObj.Name {
+		t.Fatalf("closed race resolution = %+v, want ws=%q workspace=%q", foundClosed, ws, wsObj.Name)
+	}
+	if closedLoads.Load() != 0 {
+		t.Fatalf("wholeLoad called %d times for closed race leader, want 0", closedLoads.Load())
+	}
+	e.s.agents.mu.Lock()
+	_, residentAfter := e.s.agents.runs[closedID]
+	e.s.agents.mu.Unlock()
+	if residentAfter {
+		t.Fatal("closed race leader was inserted into s.agents.runs")
+	}
+	if genAfter := e.s.agents.filesGen.Load(); genAfter != genBefore {
+		t.Fatalf("filesGen bumped from %d to %d", genBefore, genAfter)
+	}
+
+	// (3) Missing or corrupt manifest falls back to r.Repo.
+	corruptID := store.NewID()
+	corruptDir, err := store.Dir(corruptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(corruptDir, "manifest.json"), "{not-json")
+	writeRace("race-corrupt", corruptID, repo, true)
+	writeRace("race-missing", "nonexistent-run-id", repo, true)
+
+	var snap3 struct {
+		Races []attentionRace `json:"races"`
+	}
+	e.api(http.MethodGet, "/api/attention", nil, &snap3)
+	byID := map[string]attentionRace{}
+	for _, r := range snap3.Races {
+		byID[r.ID] = r
+	}
+	for _, id := range []string{"race-corrupt", "race-missing"} {
+		got, ok := byID[id]
+		if !ok || got.WS != ws || got.Workspace != wsObj.Name {
+			t.Fatalf("%s fallback = %+v (found=%v), want ws=%q workspace=%q", id, got, ok, ws, wsObj.Name)
+		}
 	}
 }

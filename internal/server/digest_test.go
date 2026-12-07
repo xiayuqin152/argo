@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -572,5 +573,166 @@ func TestDigestAgentsMarkAUserClosedRun(t *testing.T) {
 	}
 	if len(agents) != 2 || !closed["run-"+model.EndUserClose] || closed["run-"+model.EndExit] {
 		t.Fatalf("closed marks: %v (%d rows)", closed, len(agents))
+	}
+}
+
+func TestDigestAgentsTransientHistoricalAndResidentParity(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root := sessionRoot(t, e, "digest-iso")
+	ws := e.workspace(root)
+	now := time.Now()
+	sharedFile := filepath.Join(root, "shared.go")
+
+	// Live resident run editing shared.go.
+	liveSID := "5f0c6a7e-4444-4000-8000-000000000001"
+	liveStamp := now.Add(-2 * time.Minute).UTC().Format(time.RFC3339Nano)
+	write(t, filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), liveSID+".jsonl"),
+		`{"type":"user","sessionId":"`+liveSID+`","cwd":"`+root+`","timestamp":"`+liveStamp+`","message":{"role":"user","content":"edit live"}}`+"\n"+
+			`{"type":"assistant","sessionId":"`+liveSID+`","cwd":"`+root+`","timestamp":"`+liveStamp+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"e-live","name":"Edit","input":{"file_path":"`+sharedFile+`","old_string":"a","new_string":"b"}}]}}`+"\n"+
+			`{"type":"user","sessionId":"`+liveSID+`","cwd":"`+root+`","timestamp":"`+liveStamp+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"e-live","is_error":false,"content":"ok"}]}}`+"\n")
+	liveID := "live-run"
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: liveID, Created: now.Add(-10 * time.Minute), CWD: root, WorkspaceID: ws,
+		RootSessionID: liveSID, Profile: model.Profile{Name: "cc", Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Load live run into the hub so it is resident.
+	liveViewBefore, err := e.s.agents.team(liveID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveViewBefore.Changes) != 1 || len(liveViewBefore.Overlaps) != 0 {
+		t.Fatalf("expected 1 change and 0 overlaps before digest, got changes=%d overlaps=%+v", len(liveViewBefore.Changes), liveViewBefore.Overlaps)
+	}
+
+	// Closed historical run editing the SAME shared.go, with Plan, Effects, HandedTo, Closed, and attention.json.
+	closedSID := "5f0c6a7e-4444-4000-8000-000000000002"
+	closedStamp := now.Add(-5 * time.Minute).UTC().Format(time.RFC3339Nano)
+	write(t, filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), closedSID+".jsonl"),
+		`{"type":"user","sessionId":"`+closedSID+`","cwd":"`+root+`","timestamp":"`+closedStamp+`","message":{"role":"user","content":"historical work"}}`+"\n"+
+			`{"type":"assistant","sessionId":"`+closedSID+`","cwd":"`+root+`","timestamp":"`+closedStamp+`","message":{"role":"assistant","content":[`+
+			`{"type":"tool_use","id":"e-hist","name":"Edit","input":{"file_path":"`+sharedFile+`","old_string":"a","new_string":"c"}},`+
+			`{"type":"tool_use","id":"t-hist","name":"TodoWrite","input":{"todos":[{"id":"1","content":"done step","status":"completed"},{"id":"2","content":"next step","status":"pending"}]}},`+
+			`{"type":"tool_use","id":"b-hist","name":"Bash","input":{"command":"git push origin main"}}`+
+			`]}}`+"\n"+
+			`{"type":"user","sessionId":"`+closedSID+`","cwd":"`+root+`","timestamp":"`+closedStamp+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"e-hist","is_error":false,"content":"ok"}]}}`+"\n")
+	closedID := "hist-closed-run"
+	ended := now.Add(-3 * time.Minute)
+	code := 0
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: closedID, Created: now.Add(-30 * time.Minute), CWD: root, WorkspaceID: ws,
+		RootSessionID: closedSID, HandedTo: &model.HandOff{Run: "fork-target", At: ended},
+		Profile: model.Profile{Name: "cc", Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(closedID, "runtime.json", model.Runtime{
+		PID: 999999, Started: now.Add(-30 * time.Minute), Exited: &ended, ExitCode: &code, EndReason: model.EndUserClose,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(closedID, marksFile, agentMarks{SeenAt: ended}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Historical run with unread vs seen attention.json check (using ResetAt to turn failed/active into done).
+	resetSID := "5f0c6a7e-4444-4000-8000-000000000003"
+	resetStamp := now.Add(-6 * time.Minute).UTC().Format(time.RFC3339Nano)
+	write(t, filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), resetSID+".jsonl"),
+		`{"type":"user","sessionId":"`+resetSID+`","cwd":"`+root+`","timestamp":"`+resetStamp+`","message":{"role":"user","content":"active then reset"}}`+"\n")
+	resetID := "hist-reset-run"
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: resetID, Created: now.Add(-20 * time.Minute), CWD: root, WorkspaceID: ws,
+		RootSessionID: resetSID, Profile: model.Profile{Name: "cc", Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(resetID, marksFile, agentMarks{ResetAt: now.Add(-time.Minute), SeenAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.s.agents.mu.Lock()
+	runsBefore := len(e.s.agents.runs)
+	e.s.agents.mu.Unlock()
+	genBefore := e.s.agents.filesGen.Load()
+
+	var liveWholeLoads atomic.Int32
+	oldWhole := wholeLoad.Load()
+	spy := func(l *providers.Loader, m model.Manifest) model.Snapshot {
+		if m.ID == liveID {
+			liveWholeLoads.Add(1)
+		}
+		return defaultWholeLoad(l, m)
+	}
+	wholeLoad.Store(&spy)
+	t.Cleanup(func() { wholeLoad.Store(oldWhole) })
+
+	agents, _ := e.s.digestAgents(digest.Window{From: now.Add(-time.Hour), To: now.Add(time.Minute)}, now)
+
+	if liveWholeLoads.Load() != 0 {
+		t.Fatalf("resident live run triggered %d extra wholeLoads during digestAgents", liveWholeLoads.Load())
+	}
+	e.s.agents.mu.Lock()
+	runsAfter := len(e.s.agents.runs)
+	_, histInHub := e.s.agents.runs[closedID]
+	_, resetInHub := e.s.agents.runs[resetID]
+	e.s.agents.mu.Unlock()
+	if runsAfter != runsBefore || histInHub || resetInHub {
+		t.Fatalf("digestAgents mutated hub runs: before=%d after=%d hist=%v reset=%v", runsBefore, runsAfter, histInHub, resetInHub)
+	}
+	if genAfter := e.s.agents.filesGen.Load(); genAfter != genBefore {
+		t.Fatalf("digestAgents bumped filesGen from %d to %d", genBefore, genAfter)
+	}
+
+	// Verify live run receives zero phantom overlaps from closed historical run.
+	liveViewAfter, err := e.s.agents.team(liveID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveViewAfter.Overlaps) != 0 {
+		t.Fatalf("phantom overlaps injected into live run: %+v", liveViewAfter.Overlaps)
+	}
+
+	// Verify parity of fields on the closed historical run and attention.json on reset run.
+	byID := map[string]digest.Agent{}
+	for _, a := range agents {
+		byID[a.ID] = a
+	}
+	hist, ok := byID[closedID]
+	if !ok {
+		t.Fatalf("missing %s in digest agents: %+v", closedID, agents)
+	}
+	if !hist.Closed {
+		t.Fatalf("hist.Closed = false, want true")
+	}
+	if !hist.HasPlan || hist.PlanDone != 1 || hist.PlanTotal != 2 {
+		t.Fatalf("hist plan = (%v, %d/%d), want (true, 1/2)", hist.HasPlan, hist.PlanDone, hist.PlanTotal)
+	}
+	if hist.Files == nil || *hist.Files != 1 {
+		t.Fatalf("hist.Files = %v, want 1", hist.Files)
+	}
+	if len(hist.Effects) != 1 || hist.Effects[0].What != "推送到远端" {
+		t.Fatalf("hist.Effects = %+v, want git push effect", hist.Effects)
+	}
+	// Verify HandedTo clears Unread when teamForDigest is called directly.
+	histManifest, err := store.Manifest(closedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vHist, err := e.s.agents.teamForDigest(histManifest, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vHist.Unread {
+		t.Fatalf("handed-off run should have Unread=false")
+	}
+	// Verify attention.json ResetAt turned the active historical run to Done.
+	resetRow, ok := byID[resetID]
+	if !ok || resetRow.State != digest.StateDone {
+		t.Fatalf("reset run digest row = %+v (found=%v), want state=%s", resetRow, ok, digest.StateDone)
 	}
 }

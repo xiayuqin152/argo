@@ -213,6 +213,13 @@ func TestStatMetaStartedAtTokenAndTreeSnapshot(t *testing.T) {
 	if tree := snap.Tree(pid); !containsInt(tree, pid) {
 		t.Fatalf("TakeTreeSnapshot().Tree(self) = %v, missing %d", tree, pid)
 	}
+	if pids, ok := snap.PIDs(); !ok || !containsInt(pids, pid) {
+		t.Fatalf("TakeTreeSnapshot().PIDs() = (%d pids, %v), missing self %d", len(pids), ok, pid)
+	}
+	var zero TreeSnapshot
+	if pids, ok := zero.PIDs(); ok || pids != nil {
+		t.Fatalf("zero TreeSnapshot.PIDs() = (%v, %v), want (nil, false)", pids, ok)
+	}
 	if got := snap.Tree(0); got != nil {
 		t.Fatalf("TakeTreeSnapshot().Tree(0) = %v, want nil", got)
 	}

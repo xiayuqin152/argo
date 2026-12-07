@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
 import { askChoices, askLabels } from '../../js/ask-model.js';
-import { cleanText, draftKey, isImageType, loadDrafts, setDraft } from '../../js/delivery-model.js';
+import { cleanText, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE } from '../../js/delivery-model.js';
 import { checkFiles, mention, safeForTerminal } from '../../js/drop-format.js';
 import { quoteDraftFits } from '../../js/agent-chat-quote.js';
 import { projectChat } from '../../js/agent-chat-tools-model.js';
@@ -30,7 +30,7 @@ function fixture() {
   const values = new Map(), cards = new Map(), answered = [], events = [];
   const storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value) };
   const context = { window: { localStorage: storage, removeEventListener() {} }, document: { querySelector: () => true, removeEventListener() {} }, ChatWindow, AbortController, clearTimeout, setTimeout, projectChat,
-    FormData, createImeGuard, bindImeGuard, askChoices, askLabels, cleanText, draftKey, isImageType, loadDrafts, setDraft, quoteDraftFits, checkFiles, mention, safeForTerminal,
+    FormData, createImeGuard, bindImeGuard, askChoices, askLabels, cleanText, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE, quoteDraftFits, checkFiles, mention, safeForTerminal,
     activeHostID: () => 'host', visiblePane: () => true, app: { wsId: 'workspace', agents: { bound: () => cards } }, bus: { emit: (...args) => events.push(args) },
     h: element, icon: () => element(), chatElapsed: () => '1 秒', newAttemptID: () => 'attempt', LINK_WAIT_MS: 1, chatReceiptStatus: () => 'sent',
     questionAnswered: (...args) => answered.push(args) };
@@ -998,4 +998,101 @@ test('UX-07: ChatNavigation passes session vs cursor reason to invalidateSession
   c.api.terminalChatNavigation = async () => { throw Object.assign(new Error('bad cursor'), { status: 409, code: 'bad_cursor' }); };
   await n.load('latest');
   assert.deepEqual(reasons, ['session', 'session', 'cursor']);
+});
+
+test('chat-question-double-reply-and-unknown: sibling lock, onDispatch freshness, post-dispatch unknown/null receipt, and notSent retryability', async () => {
+  const { c, context, cards, answered, bindRun } = fixture();
+  bindRun('run');
+  const ask = { questionID: 'q-race', text: 'Proceed?', options: ['Yes', 'No'] };
+  cards.set('run', { state: 'waiting', ask });
+
+  // 1. Clicking one option disables ALL option buttons + reply button, sets free.readOnly (NOT disabled), and blocks sibling clicks.
+  let pending = deferred();
+  const calls = [];
+  c.api.replyAgent = (run, body, opts) => { calls.push({ run, body, opts }); return pending.promise; };
+  c.renderQuestion();
+  const cardEl = () => c.cards.children[0];
+  const optBtns = () => cardEl().children.filter(n => n?.selector === 'button.btn.sm' && (n.children.includes('Yes') || n.children.includes('No')));
+  const replyBtn = () => cardEl().children.find(n => n?.selector === 'button.btn.sm' && n.children.includes('回复'));
+  const freeInput = () => cardEl().children.find(n => n?.selector === 'input.text');
+
+  const [yesBtn, noBtn] = optBtns();
+  const rBtn = replyBtn();
+  const free = freeInput();
+  const firstReply = yesBtn.attrs.onclick();
+  assert.equal(yesBtn.disabled, true);
+  assert.equal(noBtn.disabled, true, 'sibling option button locked while in flight');
+  assert.equal(rBtn.disabled, true, 'reply button locked while in flight');
+  assert.equal(free.readOnly, true, 'free input uses readOnly instead of disabled');
+  assert.equal(free.disabled, false, 'free input stays enabled to avoid focus blur');
+
+  // Sibling click while pending does NOT send a second replyAgent request.
+  await noBtn.attrs.onclick();
+  assert.equal(calls.length, 1);
+
+  // Definite notSent refusal after onDispatch unlocks all controls for retry.
+  calls[0].opts.onDispatch();
+  pending.reject(Object.assign(new Error('question expired'), { notSent: true }));
+  await firstReply;
+  assert.equal(c.notice.textContent, '回答未发送：question expired');
+  assert.equal(c.unknownQuestion, undefined);
+  assert.equal(yesBtn.disabled, false);
+  assert.equal(noBtn.disabled, false);
+  assert.equal(rBtn.disabled, false);
+  assert.equal(free.readOnly, false);
+
+  // 2. onDispatch rejects with notSent:true when activeHostID switches before dispatch (during waitLink).
+  let currentHost = 'host';
+  context.activeHostID = () => currentHost;
+  pending = deferred();
+  c.api.replyAgent = async (run, body, opts) => {
+    calls.push({ run, body, opts });
+    await pending.promise;
+    opts.onDispatch();
+    return { status: 'sent', id: 'q-race' };
+  };
+  const switchedReply = yesBtn.attrs.onclick();
+  currentHost = 'other-host';
+  pending.resolve();
+  await switchedReply;
+  assert.match(c.notice.textContent, /回答未发送：/);
+  assert.equal(answered.length, 0);
+  assert.equal(yesBtn.disabled, false);
+  currentHost = 'host';
+
+  // 3. Post-dispatch unknown error (or null receipt) sets unknownQuestion, shows UNKNOWN_DELIVERY_MESSAGE, hides reply controls across re-renders, and never calls questionAnswered().
+  c.api.replyAgent = async (run, body, opts) => {
+    opts.onDispatch();
+    return null;
+  };
+  await noBtn.attrs.onclick();
+  assert.equal(c.unknownQuestion, 'q-race');
+  assert.equal(c.notice.textContent, UNKNOWN_DELIVERY_MESSAGE);
+  assert.equal(answered.length, 0, 'unknown delivery must not mark questionAnswered');
+  assert.equal(optBtns().length, 0, 'reply options hidden once unknown');
+  assert.equal(replyBtn(), undefined, 'reply button hidden once unknown');
+  assert.ok(cardEl().children.some(n => n?.selector === 'p' && n.children.includes(UNKNOWN_DELIVERY_MESSAGE)));
+
+  // Re-rendering the same waiting question preserves the unknown delivery state.
+  c.askKey = null;
+  c.renderQuestion();
+  assert.equal(optBtns().length, 0);
+  assert.ok(cardEl().children.some(n => n?.selector === 'p' && n.children.includes(UNKNOWN_DELIVERY_MESSAGE)));
+
+  // resetSessionActions clears unknownQuestion so a fresh session is answerable.
+  c.resetSessionActions();
+  assert.equal(c.unknownQuestion, null);
+  c.renderQuestion();
+  assert.equal(optBtns().length, 2);
+
+  // Post-dispatch transport error without notSent (or mayHaveBeenDelivered) also enters unknown state.
+  c.api.replyAgent = async (_run, _body, opts) => {
+    opts.onDispatch();
+    throw new Error('connection dropped');
+  };
+  await optBtns()[0].attrs.onclick();
+  assert.equal(c.unknownQuestion, 'q-race');
+  assert.equal(c.notice.textContent, UNKNOWN_DELIVERY_MESSAGE);
+  assert.equal(answered.length, 0);
+  assert.equal(optBtns().length, 0);
 });

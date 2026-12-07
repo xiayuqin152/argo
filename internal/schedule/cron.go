@@ -3,6 +3,7 @@ package schedule
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 	"time"
@@ -123,10 +124,15 @@ func parseField(field string, min, max int, label string) (uint64, error) {
 	return bits, nil
 }
 
-func (c Cron) match(min, hour, dom, month, dow int) bool {
-	if c.minute&(1<<uint(min)) == 0 || c.hour&(1<<uint(hour)) == 0 || c.month&(1<<uint(month)) == 0 {
-		return false
-	}
+const (
+	validMinuteMask = uint64(1<<60) - 1        // bits 0..59
+	validHourMask   = uint64(1<<24) - 1        // bits 0..23
+	validDOMMask    = (uint64(1<<32) - 1) &^ 1 // bits 1..31
+	validMonthMask  = (uint64(1<<13) - 1) &^ 1 // bits 1..12
+	validDOWMask    = uint64(1<<7) - 1         // bits 0..6
+)
+
+func (c Cron) matchDay(dom, dow int) bool {
 	dayOK := c.dom&(1<<uint(dom)) != 0
 	weekOK := c.dow&(1<<uint(dow)) != 0
 	switch {
@@ -141,18 +147,121 @@ func (c Cron) match(min, hour, dom, month, dow int) bool {
 	}
 }
 
+func (c Cron) hasAnyDay() bool {
+	switch {
+	case c.domStar && c.dowStar:
+		return true
+	case c.domStar:
+		return c.dow&validDOWMask != 0
+	case c.dowStar:
+		return c.dom&validDOMMask != 0
+	default:
+		return c.dom&validDOMMask != 0 || c.dow&validDOWMask != 0
+	}
+}
+
+func (c Cron) match(min, hour, dom, month, dow int) bool {
+	if c.minute&(1<<uint(min)) == 0 || c.hour&(1<<uint(hour)) == 0 || c.month&(1<<uint(month)) == 0 {
+		return false
+	}
+	return c.matchDay(dom, dow)
+}
+
+// nextBit returns the smallest bit index >= from set in mask.
+func nextBit(mask uint64, from int) (int, bool) {
+	if from < 0 {
+		from = 0
+	}
+	if from >= 64 {
+		return 0, false
+	}
+	shifted := mask >> uint(from)
+	if shifted == 0 {
+		return 0, false
+	}
+	return from + bits.TrailingZeros64(shifted), true
+}
+
+// advanceGrid moves cur forward along the start + k*time.Minute grid toward
+// targetWall (expressed in UTC wall-clock coordinates), clamping to the next
+// zone offset transition from cur.ZoneBounds() so DST spring-forward, fall-back
+// repeated hours, midnight DST, and fractional-hour offsets stay exact.
+func advanceGrid(cur, targetWall time.Time) time.Time {
+	curWall := time.Date(cur.Year(), cur.Month(), cur.Day(), cur.Hour(), cur.Minute(), cur.Second(), cur.Nanosecond(), time.UTC)
+	delta := targetWall.Sub(curWall)
+	if _, zEnd := cur.ZoneBounds(); !zEnd.IsZero() {
+		if toBound := zEnd.Sub(cur); toBound < delta {
+			delta = toBound
+		}
+	}
+	if delta <= time.Minute {
+		return cur.Add(time.Minute)
+	}
+	steps := (delta + time.Minute - 1) / time.Minute
+	return cur.Add(steps * time.Minute)
+}
+
+func (c Cron) nextBefore(t, limit time.Time) (time.Time, bool) {
+	minuteMask := c.minute & validMinuteMask
+	hourMask := c.hour & validHourMask
+	monthMask := c.month & validMonthMask
+	if minuteMask == 0 || hourMask == 0 || monthMask == 0 || !c.hasAnyDay() {
+		return time.Time{}, false
+	}
+	start := t.Truncate(time.Minute).Add(time.Minute)
+	horizon := start.AddDate(cronHorizon, 0, 0)
+	if limit.Before(horizon) {
+		horizon = limit
+	}
+	if start.After(horizon) {
+		return time.Time{}, false
+	}
+	for cur := start; !cur.After(horizon); {
+		year, month, day := cur.Date()
+		m := int(month)
+		if monthMask&(1<<uint(m)) == 0 {
+			if nextM, ok := nextBit(monthMask, m+1); ok {
+				cur = advanceGrid(cur, time.Date(year, time.Month(nextM), 1, 0, 0, 0, 0, time.UTC))
+			} else if firstM, ok := nextBit(monthMask, 1); ok {
+				cur = advanceGrid(cur, time.Date(year+1, time.Month(firstM), 1, 0, 0, 0, 0, time.UTC))
+			} else {
+				return time.Time{}, false
+			}
+			continue
+		}
+		if !c.matchDay(day, int(cur.Weekday())) {
+			cur = advanceGrid(cur, time.Date(year, month, day+1, 0, 0, 0, 0, time.UTC))
+			continue
+		}
+		hour := cur.Hour()
+		if hourMask&(1<<uint(hour)) == 0 {
+			if nextH, ok := nextBit(hourMask, hour+1); ok {
+				cur = advanceGrid(cur, time.Date(year, month, day, nextH, 0, 0, 0, time.UTC))
+			} else {
+				cur = advanceGrid(cur, time.Date(year, month, day+1, 0, 0, 0, 0, time.UTC))
+			}
+			continue
+		}
+		min := cur.Minute()
+		if minuteMask&(1<<uint(min)) == 0 {
+			if nextMin, ok := nextBit(minuteMask, min+1); ok {
+				cur = advanceGrid(cur, time.Date(year, month, day, hour, nextMin, 0, 0, time.UTC))
+			} else {
+				cur = advanceGrid(cur, time.Date(year, month, day, hour+1, 0, 0, 0, time.UTC))
+			}
+			continue
+		}
+		return cur, true
+	}
+	return time.Time{}, false
+}
+
 // Next returns the first scheduled minute strictly after t. It uses t's own
 // location, so a local-time caller gets local wall-clock schedules. ok is
 // false when no match exists within the five-year search window.
 func (c Cron) Next(t time.Time) (time.Time, bool) {
 	start := t.Truncate(time.Minute).Add(time.Minute)
-	limit := start.AddDate(cronHorizon, 0, 0)
-	for cur := start; !cur.After(limit); cur = cur.Add(time.Minute) {
-		if c.match(cur.Minute(), cur.Hour(), cur.Day(), int(cur.Month()), int(cur.Weekday())) {
-			return cur, true
-		}
-	}
-	return time.Time{}, false
+	return c.nextBefore(t, start.AddDate(cronHorizon, 0, 0))
 }
 
 // Latest returns the newest scheduled minute not after now, the minute just
@@ -163,14 +272,14 @@ func (c Cron) Latest(cursor, now time.Time) (last, prior time.Time, missed int, 
 	if cursor.IsZero() {
 		return time.Time{}, time.Time{}, 0, false
 	}
-	slot, found := c.Next(cursor)
+	slot, found := c.nextBefore(cursor, now)
 	for found && !slot.After(now) {
 		if ok {
 			prior = last
 			missed++
 		}
 		last, ok = slot, true
-		slot, found = c.Next(slot)
+		slot, found = c.nextBefore(slot, now)
 	}
 	return last, prior, missed, ok
 }

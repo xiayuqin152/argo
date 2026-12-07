@@ -272,3 +272,132 @@ test('WPBV-05: overlayRect skips getComputedStyle on hidden overlays and flushFr
   assert.match(renderSrc, /scheduleFrames\(\);\s*\}$/);
   assert.doesNotMatch(renderSrc, /this\.sendFrame\(/);
 });
+
+test('start-page grant/resize updates toolbar without commitFrame, skips unchanged/width-0 ticks, preserves Phase 1/2/3 order, and hides native controls on plain Web', () => {
+  let hostState = { available: false, connected: true, ready: true, leaseActive: false, leaseWorkspace: '' };
+  let rafCb = null;
+  const ctx = vm.createContext({
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    document: { querySelectorAll: () => [], activeElement: null, hidden: false },
+    requestAnimationFrame: (cb) => { rafCb = cb; return 1; },
+    bpanes: new Map(),
+    app: { wsId: 'w1' },
+    workspaceHost: 'h1',
+    activeHostID: () => 'h1',
+    M,
+    findPane: () => null,
+    nativeAction: () => true,
+    count() {},
+    bus: { emit() {} },
+    loadErrors: new Set(),
+    recording: null,
+    histories: new Map(),
+    get host() { return hostState; },
+    raf: 0,
+  });
+  vm.runInContext(section('const overlayRect =', '\n// per-pane state lives').replaceAll('export ', ''), ctx);
+  vm.runInContext(section('function scheduleFrames()', '\nfunction onTabs('), ctx);
+  const applySrc = section('  applyToolbarForWidth(barWidth) {', '\n  commitFrame(');
+  const needsSrc = section('  needsFrameSync() {', '\n  syncVisibility(');
+  const proto = vm.runInContext(`(class {${applySrc}\n${needsSrc}}).prototype`, ctx);
+
+  const mkBtn = () => ({ hidden: false, textContent: '' });
+  const order = [];
+  const makeStartPane = (id, { native = true, width = 620 } = {}) => {
+    const pageActionEl = mkBtn();
+    let barWidth = width;
+    const p = Object.assign(Object.create(proto), {
+      id, key: 'browser:' + id, hostID: 'h1', ws: 'w1', native, disposed: false,
+      singleMode: true, emptyFrameSent: false, toolbarDirty: true, lastBarWidth: null,
+      commitCalls: 0, applyCalls: 0,
+      cur: () => null,
+      renderProblems: () => null,
+      controlBtn: mkBtn(), inspectBtn: mkBtn(), pickBtn: mkBtn(), pickMenuBtn: mkBtn(),
+      recordBtn: mkBtn(), backBtn: mkBtn(), fwdBtn: mkBtn(), extBtn: mkBtn(),
+      problemsBtn: mkBtn(), demoLibBtn: mkBtn(),
+      pageActions: [{ action: { visible: () => true }, el: pageActionEl }],
+      bar: { get clientWidth() { order.push(`read-bar:${id}`); return barWidth; } },
+      setWidth(w) { barWidth = w; },
+      commitFrame() {
+        this.commitCalls++;
+        order.push(`read-view:${id}`);
+        return { tab: null, visible: false, rect: { x: 0, y: 0, width: 0, height: 0 } };
+      },
+    });
+    const origApply = proto.applyToolbarForWidth;
+    p.applyToolbarForWidth = function (w) {
+      this.applyCalls++;
+      order.push(`write-bar:${id}:${w}`);
+      return origApply.call(this, w);
+    };
+    return { p, pageActionEl };
+  };
+
+  // 1. Native start page: initial tick sends 1 empty frame + toolbar, then subsequent grant/resize ticks update toolbar WITHOUT commitFrame().
+  const { p: sp } = makeStartPane('start', { native: true, width: 620 });
+  ctx.bpanes.set('start', sp);
+  ctx.flushFrames();
+  assert.equal(sp.commitCalls, 1, 'initial empty frame sent once');
+  assert.equal(sp.applyCalls, 1);
+  assert.equal(sp.controlBtn.textContent, '允许 Agent');
+  assert.equal(sp.toolbarDirty, false);
+  assert.equal(sp.lastBarWidth, 620);
+
+  // Unchanged tick -> 0 applyToolbarForWidth writes and 0 commitFrame calls.
+  ctx.flushFrames();
+  assert.equal(sp.commitCalls, 1);
+  assert.equal(sp.applyCalls, 1, 'unchanged start-page tick performs zero toolbar writes');
+
+  // Hidden width-0 tick -> 0 writes (lastBarWidth remains 620).
+  sp.setWidth(0);
+  ctx.flushFrames();
+  assert.equal(sp.applyCalls, 1, 'hidden width-0 pane skips toolbar writes when clean');
+  assert.equal(sp.lastBarWidth, 620);
+
+  // Grant state changes (render() marks toolbarDirty = true) while still on start page -> updates label without commitFrame!
+  sp.setWidth(620);
+  hostState = { available: true, connected: true, ready: true, leaseActive: true, leaseWorkspace: 'w1' };
+  sp.toolbarDirty = true;
+  ctx.flushFrames();
+  assert.equal(sp.commitCalls, 1, 'start-page grant update does not call commitFrame');
+  assert.equal(sp.applyCalls, 2);
+  assert.equal(sp.controlBtn.textContent, '停止 Agent');
+
+  // Resize on start page to narrow 400px -> updates toolbar label to compact '停止' without commitFrame!
+  sp.setWidth(400);
+  ctx.flushFrames();
+  assert.equal(sp.commitCalls, 1, 'start-page resize does not call commitFrame');
+  assert.equal(sp.applyCalls, 3);
+  assert.equal(sp.controlBtn.textContent, '停止');
+  assert.equal(sp.lastBarWidth, 400);
+
+  // 2. Plain Web pane (!native): scheduleFrames runs (via hasLivePane), hides pickMenuBtn/demoLibBtn/pageActions, never calls commitFrame.
+  ctx.bpanes.clear();
+  const { p: wp, pageActionEl: webActionEl } = makeStartPane('web', { native: false, width: 620 });
+  ctx.bpanes.set('web', wp);
+  rafCb = null;
+  ctx.scheduleFrames();
+  assert.equal(typeof rafCb, 'function', 'scheduleFrames arms rAF for plain-Web live pane');
+  rafCb();
+  assert.equal(wp.commitCalls, 0, 'plain-Web pane never calls commitFrame');
+  assert.equal(wp.applyCalls, 1);
+  assert.equal(wp.pickMenuBtn.hidden, true, 'plain-Web hides pickMenuBtn');
+  assert.equal(wp.demoLibBtn.hidden, true, 'plain-Web hides demoLibBtn');
+  assert.equal(webActionEl.hidden, true, 'plain-Web hides pageActions');
+
+  // 3. Mixed native active pane + start-page pane: strict Phase 1 (reads) -> Phase 2 (writes) -> Phase 3 (commitFrame).
+  ctx.bpanes.clear();
+  order.length = 0;
+  const { p: active } = makeStartPane('active', { native: true, width: 620 });
+  active.cur = () => ({ id: 't-1' });
+  const { p: start2 } = makeStartPane('start2', { native: true, width: 620 });
+  start2.emptyFrameSent = true; // already sent empty frame, only toolbarDirty
+  ctx.bpanes.set('active', active);
+  ctx.bpanes.set('start2', start2);
+  ctx.flushFrames();
+  assert.deepEqual(order, [
+    'read-bar:active', 'read-bar:start2',
+    'write-bar:active:620', 'write-bar:start2:620',
+    'read-view:active',
+  ], 'Phase 1 reads, Phase 2 writes, Phase 3 commitFrame only for frame-syncing panes');
+});

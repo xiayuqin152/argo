@@ -155,7 +155,7 @@ func (s *Server) digestAgents(w digest.Window, now time.Time) ([]digest.Agent, [
 		if !started.IsZero() && !started.Before(w.To) && ended.IsZero() {
 			continue
 		}
-		v, err := s.agents.team(m.ID, "")
+		v, err := s.agents.teamForDigest(m, now)
 		if err != nil {
 			continue
 		}

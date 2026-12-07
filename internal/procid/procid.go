@@ -52,7 +52,17 @@ type Snapshot struct {
 // process-table pass.
 type TreeSnapshot struct {
 	ok       bool
+	pids     []int
 	children map[int][]int
+}
+
+// PIDs returns every process id observed in the snapshot. ok is false when
+// the snapshot could not be taken.
+func (s TreeSnapshot) PIDs() ([]int, bool) {
+	if !s.ok {
+		return nil, false
+	}
+	return s.pids, true
 }
 
 // Tree returns pid and every descendant present in the snapshot.

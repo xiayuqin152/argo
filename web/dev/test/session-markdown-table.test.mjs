@@ -148,3 +148,76 @@ test('agent-chat.css defines Persona-grade prose wrapping and tiered table sizin
   assert.match(css, /\.chat-message \.sv-table th:last-child \{[^}]*padding-right:\s*34px;/);
   assert.match(css, /@media \(hover: none\) \{[^}]*\.chat-message \.sv-table-copy/);
 });
+
+test('GFM task lists render ul.sv-task-list > li.sv-task[data-checked] without changing parseMarkdown AST', () => {
+  const { renderMarkdown } = makeSandbox();
+  const md = '- [x] done\n- [ ] todo\n- [X] **bold** task';
+  const ast = parseMarkdown(md);
+  assert.equal(ast.length, 1);
+  assert.equal(ast[0].type, 'list');
+  assert.equal(ast[0].ordered, false);
+
+  const [ul] = renderMarkdown(md);
+  assert.equal(ul.tagName, 'UL');
+  assert.equal(ul.classList.contains('sv-task-list'), true);
+  const items = ul.querySelectorAll('li.sv-task');
+  assert.equal(items.length, 3);
+  assert.equal(items[0].dataset.checked, 'true');
+  assert.equal(items[1].dataset.checked, 'false');
+  assert.equal(items[2].dataset.checked, 'true');
+  const box0 = items[0].querySelector('.sv-task-box');
+  const box1 = items[1].querySelector('.sv-task-box');
+  assert.equal(box0.getAttribute('role'), 'img');
+  assert.equal(box0.getAttribute('aria-label'), '已完成');
+  assert.equal(box0.children.length, 1);
+  assert.equal(box0.children[0].dataset.icon, 'check');
+  assert.equal(box1.getAttribute('aria-label'), '未完成');
+  assert.equal(box1.children.length, 0);
+  assert.equal(items[0].querySelector('.sv-task-body').textContent, 'done');
+  assert.equal(items[1].querySelector('.sv-task-body').textContent, 'todo');
+  assert.equal(items[2].querySelector('.sv-task-body strong').textContent, 'bold');
+
+  // Regular unordered and ordered lists stay plain ul/ol.
+  const [plainUl, plainOl] = renderMarkdown('- normal\n\n1. [x] ordered');
+  assert.equal(plainUl.classList.contains('sv-task-list'), false);
+  assert.equal(plainOl.tagName, 'OL');
+  assert.equal(plainOl.classList.contains('sv-task-list'), false);
+});
+
+test('zero-timer copy feedback sets data-copied on .sv-table-copy and .sv-copy and cleans up on animationend without leaking listeners', async () => {
+  const s = makeSandbox({ withCopyText: true });
+  const [tableWrap, codeWrap] = s.renderMarkdown('| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```js\nconst x = 1;\n```');
+  const tableCopy = tableWrap.querySelector('.sv-table-copy');
+  const codeCopy = codeWrap.querySelector('.sv-copy');
+  assert.equal(tableCopy.children.length, 2, 'table copy has copy + check glyphs');
+  assert.equal(codeCopy.children.length, 2, 'code copy has copy + check glyphs');
+
+  for (const btn of [tableCopy, codeCopy]) {
+    btn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(btn.dataset.copied, 'true');
+    assert.equal((btn.listeners.get('animationend') || []).length, 1);
+    // Repeated click deduplicates listener (no leak in overlay-dom).
+    btn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(btn.dataset.copied, 'true');
+    assert.equal((btn.listeners.get('animationend') || []).length, 1);
+    // Unrelated animationName does not clear copied state.
+    s.dispatch(btn, 'animationend', { animationName: 'other-anim' });
+    assert.equal(btn.dataset.copied, 'true');
+    // Matching chat-copy-hold clears data-copied and removes listener.
+    s.dispatch(btn, 'animationend', { animationName: 'chat-copy-hold' });
+    assert.equal(btn.dataset.copied, undefined);
+    assert.equal((btn.listeners.get('animationend') || []).length, 0);
+  }
+});
+
+test('inlineEmWidth supports limit early-exit and surrogate pairs consistently', () => {
+  const { inlineEmWidth } = makeSandbox();
+  assert.equal(inlineEmWidth([{ type: 'text', text: '🚀🎉' }]), 2);
+  assert.ok(inlineEmWidth([{ type: 'text', text: 'a'.repeat(100) }], 6) > 6);
+  assert.ok(inlineEmWidth([{ type: 'text', text: 'abcdef' }], 3.3) <= 3.3);
+  assert.ok(inlineEmWidth([{ type: 'text', text: 'abcde' }, { type: 'strong', children: [{ type: 'text', text: 'fg' }] }], 3.3) > 3.3);
+});

@@ -760,9 +760,7 @@ func (c *claudeSession) readSubIndexed(s *model.Snapshot, agentIdx map[string]in
 			sub.file.hookSince = c.since
 		}
 		sub.file.before = c.before
-		if c.readSource != nil {
-			sub.file.jsonl.reader = c.readSource
-		}
+		sub.file.jsonl.reader = c.readSource
 		err = sub.file.parseContext(c.readContext, &sub.agent, nil, c.links, time.Time{})
 		if !errors.Is(err, errTruncated) {
 			break

@@ -384,3 +384,42 @@ test('UX-21: renderRun shows distinct unmanaged busy tooltip and notSent restore
   assert.match(f.chat.sendBtn.title, /不支持排队/);
   assert.match(f.chat.sendBtn.title, /空输入框/);
 });
+
+test('chat-question-double-reply-and-unknown: free-answer Enter locks sibling buttons with free.readOnly (preserving focus) and enters unknown state after post-dispatch error', async () => {
+  const f = fixture(), write = deferred();
+  const answered = [];
+  f.context.questionAnswered = (...args) => answered.push(args);
+  let onDispatchFn = null;
+  f.chat.api.replyAgent = (...args) => {
+    f.sent.push(args);
+    onDispatchFn = args[2]?.onDispatch;
+    return write.promise;
+  };
+  const free = f.free();
+  const yesBtn = f.chat.cards.children[0].children.find(c => c?.children?.includes('Yes'));
+  const replyBtn = f.reply();
+  free.focus();
+  assert.equal(f.document.activeElement, free);
+  free.value = 'keyboard reply';
+  free.event('keydown', { key: 'Enter' });
+
+  // While pending: all buttons disabled, free is readOnly (NOT disabled so focus stays on free!).
+  assert.equal(f.sent.length, 1);
+  assert.equal(yesBtn.disabled, true);
+  assert.equal(replyBtn.disabled, true);
+  assert.equal(free.readOnly, true);
+  assert.equal(free.disabled, false);
+  assert.equal(f.document.activeElement, free, 'free input keeps focus while reply is in flight');
+  yesBtn.click();
+  assert.equal(f.sent.length, 1, 'sibling option button blocked while free reply is pending');
+
+  // Post-dispatch failure transitions to unknown state and hides controls without calling questionAnswered.
+  onDispatchFn();
+  write.reject(new Error('network lost after send'));
+  await tick();
+  assert.equal(f.chat.unknownQuestion, 'q1');
+  assert.equal(f.chat.notice.textContent, '接收结果未知 · 请查看原会话');
+  assert.equal(answered.length, 0);
+  assert.equal(f.free(), null, 'free input removed after unknown delivery');
+  assert.equal(f.reply(), undefined, 'reply button removed after unknown delivery');
+});

@@ -9,9 +9,29 @@ import { app } from './state.js';
 import { addAgentRowExtra, extendSidebar, renderSoon } from './sidebar.js';
 import { NOTES_KEY, NOTE_MAX, readNotes as readStored, agentNote, taskNote, setAgentNote, setTaskNote, pruneAgents, pruneTasks } from './self-notes-model.js';
 
-const readNotes = () => readStored(store);
+let cachedRaw = undefined;
+let cachedNotes = null;
+const invalidateNotes = () => { cachedRaw = undefined; cachedNotes = null; };
+const readNotes = () => {
+  if (typeof localStorage !== 'undefined') {
+    let raw;
+    try { raw = localStorage.getItem(NOTES_KEY); } catch { return readStored(store); }
+    if (raw === cachedRaw && cachedNotes) return cachedNotes;
+    const notes = readStored(store);
+    cachedRaw = raw;
+    cachedNotes = notes;
+    return notes;
+  }
+  return readStored(store);
+};
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    if (!e || e.key === null || e.key === NOTES_KEY) invalidateNotes();
+  });
+}
 function save(next, done) {
   if (!store.set(NOTES_KEY, next)) { toast('备注没有保存：页面存储不可写', 'err'); return false; }
+  invalidateNotes();
   if (done) toast(done);
   bus.emit('self-notes');
   renderSoon();

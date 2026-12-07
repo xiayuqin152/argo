@@ -65,7 +65,15 @@ func (s *Service) removeTarget(repo, path string) (top, common, rel string, err 
 	if rel == "" {
 		return "", "", "", fmt.Errorf("%w：请指定一个文件", ErrInvalid)
 	}
+	if strings.HasSuffix(filepath.ToSlash(path), "/") {
+		return "", "", "", fmt.Errorf("%w：请指定具体文件，不能是目录", ErrInvalid)
+	}
 	return filepath.Clean(top), filepath.Clean(common), rel, nil
+}
+
+func isDirPath(top, rel string) bool {
+	info, err := os.Lstat(filepath.Join(top, filepath.FromSlash(rel)))
+	return err == nil && info.IsDir()
 }
 
 // sameStore reports whether record r lives in the shared git directory.
@@ -76,23 +84,27 @@ func sameStore(r Repo, top, common string) bool {
 	return filepath.Clean(r.Path) == top
 }
 
-// hasPath reports whether tree (or commit-ish) holds rel. `<tree>:<path>`
-// names the path literally; no pathspec magic applies.
-func (s *Service) hasPath(ctx context.Context, dir, tree, rel string) bool {
+// pathType returns the Git object type ("blob", "tree", etc.) at <tree>:<rel>,
+// or "" when absent. `<tree>:<path>` names the path literally; no pathspec magic applies.
+func (s *Service) pathType(ctx context.Context, dir, tree, rel string) string {
 	if tree == "" {
-		return false
+		return ""
 	}
-	_, err := s.gitAt(ctx, dir, nil, nil, "cat-file", "-e", tree+":"+rel)
-	return err == nil
+	out, err := s.gitAt(ctx, dir, nil, nil, "cat-file", "-t", tree+":"+rel)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // batchTreePathOIDs resolves `<tree>:<rel>` for every unique non-empty tree in
-// one `git cat-file --batch-check=%(objectname)` subprocess, returning a map of
-// tree -> resolved object OID for trees that hold rel. Returns (_, false) when
-// rel contains a newline or batch-check fails so callers can fall back to hasPath.
-func (s *Service) batchTreePathOIDs(ctx context.Context, dir, rel string, trees []string) (map[string]string, bool) {
+// one `git cat-file --batch-check=%(objecttype) %(objectname)` subprocess,
+// returning blobs (tree -> resolved blob OID for kind == "blob") and dirs
+// (tree -> true for kind == "tree"). Returns (_, _, false) when rel contains a
+// newline or batch-check fails so callers can fall back to pathType.
+func (s *Service) batchTreePathOIDs(ctx context.Context, dir, rel string, trees []string) (map[string]string, map[string]bool, bool) {
 	if strings.ContainsAny(rel, "\r\n") {
-		return nil, false
+		return nil, nil, false
 	}
 	seen := make(map[string]bool, len(trees))
 	unique := make([]string, 0, len(trees))
@@ -109,24 +121,32 @@ func (s *Service) batchTreePathOIDs(ctx context.Context, dir, rel string, trees 
 		in.WriteByte('\n')
 	}
 	if len(unique) == 0 {
-		return map[string]string{}, true
+		return map[string]string{}, map[string]bool{}, true
 	}
-	out, err := s.gitAt(ctx, dir, nil, in.Bytes(), "cat-file", "--batch-check=%(objectname)")
+	out, err := s.gitAt(ctx, dir, nil, in.Bytes(), "cat-file", "--batch-check=%(objecttype) %(objectname)")
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	if len(lines) != len(unique) {
-		return nil, false
+		return nil, nil, false
 	}
-	res := make(map[string]string, len(unique))
+	blobs := make(map[string]string, len(unique))
+	dirs := make(map[string]bool)
 	for i, line := range lines {
 		line = strings.TrimSuffix(line, "\r")
-		if len(line) >= 40 && strings.IndexByte(line, ' ') < 0 {
-			res[unique[i]] = line
+		kind, oid, ok := strings.Cut(line, " ")
+		if !ok || len(oid) < 40 || strings.IndexByte(oid, ' ') >= 0 {
+			continue
+		}
+		switch kind {
+		case "blob":
+			blobs[unique[i]] = oid
+		case "tree":
+			dirs[unique[i]] = true
 		}
 	}
-	return res, true
+	return blobs, dirs, true
 }
 
 func (s *Service) workspaceIDs() []string {
@@ -156,6 +176,7 @@ func (s *Service) PlanRemovePath(repo, path string) (RemovePreview, error) {
 	}
 	p := RemovePreview{Repo: top, Rel: rel}
 	ctx := context.Background()
+	sawDir := false
 	for _, ws := range s.workspaceIDs() {
 		unlock := s.lock(ws)
 		st, err := s.readState(ws)
@@ -174,21 +195,36 @@ func (s *Service) PlanRemovePath(repo, path string) (RemovePreview, error) {
 		if len(trees) == 0 {
 			continue
 		}
-		oids, batched := s.batchTreePathOIDs(ctx, common, rel, trees)
-		has := func(tree string) bool {
+		blobOIDs, dirTrees, batched := s.batchTreePathOIDs(ctx, common, rel, trees)
+		hasBlob := func(tree string) bool {
 			if tree == "" {
 				return false
 			}
 			if batched {
-				_, ok := oids[tree]
+				_, ok := blobOIDs[tree]
 				return ok
 			}
-			return s.hasPath(ctx, common, tree, rel)
+			return s.pathType(ctx, common, tree, rel) == "blob"
+		}
+		hasDir := func(tree string) bool {
+			if tree == "" {
+				return false
+			}
+			if batched {
+				return dirTrees[tree]
+			}
+			return s.pathType(ctx, common, tree, rel) == "tree"
 		}
 		n := 0
 		for _, cp := range st.Checkpoints {
 			for _, r := range cp.Repos {
-				if sameStore(r, top, common) && (has(r.Tree) || has(r.Index)) {
+				if !sameStore(r, top, common) {
+					continue
+				}
+				if hasDir(r.Tree) || hasDir(r.Index) {
+					sawDir = true
+				}
+				if hasBlob(r.Tree) || hasBlob(r.Index) {
 					n++
 				}
 			}
@@ -197,6 +233,9 @@ func (s *Service) PlanRemovePath(repo, path string) (RemovePreview, error) {
 			p.Checkpoints += n
 			p.Workspaces++
 		}
+	}
+	if p.Checkpoints == 0 && (sawDir || isDirPath(top, rel)) {
+		return RemovePreview{}, fmt.Errorf("%w：请指定具体文件，不能是目录", ErrInvalid)
 	}
 	return p, nil
 }
@@ -220,12 +259,17 @@ func (s *Service) RemovePath(repo, path string) (RemoveResult, error) {
 	ctx := context.Background()
 	res := RemoveResult{Repo: top, Rel: rel}
 	blobs := map[string]bool{}
+	sawDir := false
 	for _, ws := range s.workspaceIDs() {
-		n, err := s.removeFromWorkspace(ctx, ws, top, common, rel, blobs)
+		n, dirFound, err := s.removeFromWorkspace(ctx, ws, top, common, rel, blobs)
 		res.Checkpoints += n
+		sawDir = sawDir || dirFound
 		if err != nil {
 			return res, err
 		}
+	}
+	if res.Checkpoints == 0 && (sawDir || isDirPath(top, rel)) {
+		return RemoveResult{}, fmt.Errorf("%w：请指定具体文件，不能是目录", ErrInvalid)
 	}
 	if len(blobs) == 0 {
 		return res, nil
@@ -258,12 +302,12 @@ func (s *Service) RemovePath(repo, path string) (RemoveResult, error) {
 }
 
 // removeFromWorkspace rewrites one workspace's records under its lock.
-func (s *Service) removeFromWorkspace(ctx context.Context, ws, top, common, rel string, blobs map[string]bool) (int, error) {
+func (s *Service) removeFromWorkspace(ctx context.Context, ws, top, common, rel string, blobs map[string]bool) (int, bool, error) {
 	unlock := s.lock(ws)
 	defer unlock()
 	st, err := s.readState(ws)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	var candidateTrees []string
 	for i := range st.Checkpoints {
@@ -274,28 +318,44 @@ func (s *Service) removeFromWorkspace(ctx context.Context, ws, top, common, rel 
 			}
 		}
 	}
-	oids, batched := s.batchTreePathOIDs(ctx, common, rel, candidateTrees)
-	has := func(tree string) bool {
+	blobOIDs, dirTrees, batched := s.batchTreePathOIDs(ctx, common, rel, candidateTrees)
+	hasBlob := func(tree string) bool {
 		if tree == "" {
 			return false
 		}
 		if batched {
-			_, ok := oids[tree]
+			_, ok := blobOIDs[tree]
 			return ok
 		}
-		return s.hasPath(ctx, common, tree, rel)
+		return s.pathType(ctx, common, tree, rel) == "blob"
 	}
+	hasDir := func(tree string) bool {
+		if tree == "" {
+			return false
+		}
+		if batched {
+			return dirTrees[tree]
+		}
+		return s.pathType(ctx, common, tree, rel) == "tree"
+	}
+	sawDir := false
 	if st.newer() {
 		// A newer loomd's records may hold what this one cannot rewrite
 		// (D68): leave them, and say so instead of reporting success.
 		for _, cp := range st.Checkpoints {
 			for _, r := range cp.Repos {
-				if sameStore(r, top, common) && (has(r.Tree) || has(r.Index)) {
-					return 0, fmt.Errorf("%w：工作区 %s 的检查点记录来自更新版本的 Argo，没有改动它们", ErrBusy, ws)
+				if !sameStore(r, top, common) {
+					continue
+				}
+				if hasDir(r.Tree) || hasDir(r.Index) {
+					sawDir = true
+				}
+				if hasBlob(r.Tree) || hasBlob(r.Index) {
+					return 0, sawDir, fmt.Errorf("%w：工作区 %s 的检查点记录来自更新版本的 Argo，没有改动它们", ErrBusy, ws)
 				}
 			}
 		}
-		return 0, nil
+		return 0, sawDir, nil
 	}
 	done := 0
 	type moved struct{ ref, from, to string }
@@ -310,19 +370,25 @@ outer:
 			if !sameStore(*r, top, common) {
 				continue
 			}
-			inTree, inIndex := has(r.Tree), has(r.Index)
+			if hasDir(r.Tree) || hasDir(r.Index) {
+				sawDir = true
+			}
+			inTree, inIndex := hasBlob(r.Tree), hasBlob(r.Index)
 			if !inTree && !inIndex {
 				continue
 			}
-			for _, t := range []string{r.Tree, r.Index} {
-				if t == "" {
+			for _, entry := range []struct {
+				tree string
+				has  bool
+			}{{r.Tree, inTree}, {r.Index, inIndex}} {
+				if !entry.has {
 					continue
 				}
 				if batched {
-					if oid := oids[t]; oid != "" {
+					if oid := blobOIDs[entry.tree]; oid != "" {
 						blobs[oid] = true
 					}
-				} else if b, err := s.gitAt(ctx, common, nil, nil, "rev-parse", t+":"+rel); err == nil {
+				} else if b, err := s.gitAt(ctx, common, nil, nil, "rev-parse", entry.tree+":"+rel); err == nil {
 					blobs[strings.TrimSpace(string(b))] = true
 				}
 			}
@@ -352,7 +418,7 @@ outer:
 			refs = append(refs, moved{ref, r.Commit, commit})
 			r.Tree, r.Index, r.Commit = tree, index, commit
 			r.Untracked = without(r.Untracked, rel)
-			if r.UntrackedCount > 0 && inTree && !has(r.Head) {
+			if r.UntrackedCount > 0 && inTree && !hasBlob(r.Head) {
 				r.UntrackedCount--
 			}
 			touched = true
@@ -360,18 +426,18 @@ outer:
 		}
 	}
 	if !touched {
-		return 0, stop
+		return 0, sawDir, stop
 	}
 	if err := s.writeState(ws, st); err != nil {
 		// Put the refs back so they keep matching the old records.
 		for _, m := range refs {
 			_, _ = s.gitAt(ctx, common, nil, nil, "update-ref", m.ref, m.from, m.to)
 		}
-		return 0, err
+		return 0, sawDir, err
 	}
 	// The compare ref holds a full snapshot; the next comparison recreates it.
 	_ = s.deleteRef(ctx, common, refPrefix(ws)+compareRef)
-	return done, stop
+	return done, sawDir, stop
 }
 
 func without(list []string, v string) []string {
@@ -404,7 +470,11 @@ func (s *Service) treeWithout(ctx context.Context, dir, tree, rel string) (strin
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	next := strings.TrimSpace(string(out))
+	if next == tree {
+		return "", fmt.Errorf("%w：路径 %s 不是可移除的文件条目", ErrInvalid, rel)
+	}
+	return next, nil
 }
 
 // reachable streams `git rev-list --objects --all --reflog --indexed-objects`

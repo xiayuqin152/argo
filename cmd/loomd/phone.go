@@ -16,6 +16,7 @@ import (
 	"loom/internal/adbtools"
 	"loom/internal/channel"
 	"loom/internal/control"
+	"loom/internal/devicetools"
 	"loom/internal/fetch"
 	"loom/internal/install"
 	"loom/internal/mcpconfig"
@@ -314,6 +315,8 @@ const phoneMCPConfig = `# Argo 启动的 Claude Code / Codex 已按会话自动�
 mcp_servers.%s=%s
 `
 
+var adbCurrentPlatform = devicetools.CurrentPlatform
+
 // AdbMain runs `loomd adb install [--zip FILE]`.
 func AdbMain(args []string) error {
 	if len(args) == 0 {
@@ -325,7 +328,7 @@ func AdbMain(args []string) error {
 		return macUsageErr("用法：argo adb install [--zip FILE]")
 	}
 	f := flag.NewFlagSet("argo adb install", flag.ContinueOnError)
-	zip := f.String("zip", "", "platform-tools_r"+adbtools.Version+"-linux.zip (offline install)")
+	zip := f.String("zip", "", "platform-tools_r"+adbtools.Version+" archive (offline install)")
 	if err := parseCommand(f, args[1:]); err != nil {
 		return err
 	}
@@ -334,6 +337,10 @@ func AdbMain(args []string) error {
 	}
 	archive := *zip
 	if archive == "" {
+		art, err := adbtools.Spec().ArtifactFor(adbCurrentPlatform())
+		if err != nil {
+			return err
+		}
 		dir, err := adbtools.DataDir()
 		if err != nil {
 			return err
@@ -341,10 +348,10 @@ func AdbMain(args []string) error {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
-		fmt.Fprintln(os.Stderr, "下载", adbtools.URL)
+		fmt.Fprintln(os.Stderr, "下载", art.URL)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		path, err := fetch.Download(ctx, fetch.File{URL: adbtools.URL, SHA256: adbtools.SHA256, Max: adbtools.Size}, dir, nil)
+		path, err := fetch.Download(ctx, fetch.File{URL: art.URL, SHA256: art.SHA256, Max: art.Size}, dir, nil)
 		if err != nil {
 			return err
 		}

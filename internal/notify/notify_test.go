@@ -1512,6 +1512,12 @@ func TestPreview(t *testing.T) {
 		{"stuck bare", PreviewRequest{Kind: KindLark, Event: EventAgentStuck}, []string{"Argo · Agent 疑似卡住"}, []string{"示例工作区", "go test"}},
 		{"done body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventAgentDone}, []string{"示例工作区 · 修复登录页报错 做完了", "token=***"}, []string{"abc123"}},
 		{"task bare", PreviewRequest{Kind: KindJSON, Event: EventTaskDone}, []string{`"title": "Argo · 后台任务 完成了"`, `"body": ""`}, []string{"修复登录页报错"}},
+		{"task question bare", PreviewRequest{Kind: KindLark, Event: EventTaskQuestion}, []string{"Argo · 后台任务 在等你回答"}, []string{"修复登录页报错", "token", "abc123"}},
+		{"task question body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventTaskQuestion}, []string{`"event": "task.question"`, "Argo · 修复登录页报错 在等你回答", "token=***", "argo task answer task-example"}, []string{"示例工作区", "abc123"}},
+		{"scm result bare", PreviewRequest{Kind: KindLark, Event: EventSCMResult}, []string{"Argo · SCM example/app · fix-login 编译失败"}, []string{"1.0.0.1", "token", "abc123"}},
+		{"scm result body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventSCMResult}, []string{`"event": "scm.result"`, "Argo · SCM example/app · fix-login 编译失败", "1.0.0.1：拉取 https://scm.example.com?token=*** 失败"}, []string{"abc123"}},
+		{"scm passed bare", PreviewRequest{Kind: KindLark, Event: EventSCMPassed}, []string{"Argo · SCM example/app · fix-login 编译通过"}, []string{"1.0.0.1", "："}},
+		{"scm passed body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventSCMPassed}, []string{`"event": "scm.passed"`, "Argo · SCM example/app · fix-login 编译通过", `"body": "1.0.0.1"`}, []string{"1.0.0.1："}},
 		{"digest bare", PreviewRequest{Kind: KindLark, Event: EventDigest}, []string{"Argo 每日回顾 · ", "\n完成 1"}, []string{"修复登录页报错"}},
 		{"digest card", PreviewRequest{Kind: KindLark, IncludeBody: true, Event: EventDigest}, []string{"**修复登录页报错**"}, nil},
 	} {
@@ -1527,6 +1533,22 @@ func TestPreview(t *testing.T) {
 		for _, n := range c.not {
 			if strings.Contains(v.Text, n) {
 				t.Errorf("%s: text has %q:\n%s", c.name, n, v.Text)
+			}
+		}
+	}
+	// Exhaustive check: every selectable event in AllEvents + EventDigest must
+	// render cleanly across both KindLark/KindJSON and IncludeBody false/true.
+	allPreviewEvents := append(append([]string(nil), AllEvents...), EventDigest)
+	for _, ev := range allPreviewEvents {
+		for _, kind := range []string{KindLark, KindJSON} {
+			for _, inc := range []bool{false, true} {
+				v, err := h.s.Preview(PreviewRequest{Kind: kind, IncludeBody: inc, Event: ev})
+				if err != nil {
+					t.Fatalf("Preview(%s, %s, includeBody=%v): %v", ev, kind, inc, err)
+				}
+				if v.Event != ev || strings.TrimSpace(v.Text) == "" || v.Payload == nil {
+					t.Fatalf("Preview(%s, %s, includeBody=%v) empty result: %+v", ev, kind, inc, v)
+				}
 			}
 		}
 	}

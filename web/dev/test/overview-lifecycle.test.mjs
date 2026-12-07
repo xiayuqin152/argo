@@ -98,10 +98,11 @@ async function fixture(t, { hosts = 1, all = false } = {}) {
     }, { context, identifier: file }) : new vm.SourceTextModule(fs.readFileSync(file, 'utf8'), { context, identifier: file });
     modules.set(file, mod); return mod;
   }
-  const entry = new vm.SourceTextModule("import * as overview from './overview.js'; import { bus } from './util.js'; export { overview, bus };",
+  const entry = new vm.SourceTextModule("import * as overview from './overview.js'; import * as util from './util.js'; export { overview, util };",
     { context, identifier: path.join(JS, '__overview_lifecycle__.js') });
   await entry.link((s, owner) => moduleFor(path.resolve(path.dirname(owner.identifier), s))); await entry.evaluate();
-  const { overview, bus } = entry.namespace;
+  const { overview, util } = entry.namespace;
+  const { bus } = util;
   overview.initOverview({ host: dom.document.body });
   // util owns an unrelated window-wide minute timer; count only view resources.
   const windowTimers = new Set(clock.timers.keys());
@@ -113,7 +114,7 @@ async function fixture(t, { hosts = 1, all = false } = {}) {
     assert.equal(viewTimers(), 0, 'view resources reaped');
     assert.deepEqual(errors, [], 'no swallowed event-handler errors');
   });
-  return { ...dom, overview, bus, app, entries, state, calls, clock, hide, snapshot, viewTimers, card };
+  return { ...dom, overview, util, bus, app, entries, state, calls, clock, hide, snapshot, viewTimers, card };
 }
 
 test('a hidden overview coalesces updates until one fresh visible snapshot', async t => {
@@ -396,4 +397,96 @@ test('aborts in-flight hung fetches immediately on host switch, scope switch, an
   await flush();
   assert.deepEqual(aborted, ['host-0'], 'setHostScope aborts hung loadOneHost immediately');
   assert.match(f.document.querySelector('.ov-card').textContent, /back-host-1/, 'switching back loads immediately without waiting for 10s host timeout');
+});
+
+test('morph() preserves _childrenSignature and skips held registration on no-op hovers while deferring genuine structural changes', async t => {
+  const f = await fixture(t);
+  const { h, morph, memoChildren } = f.util;
+
+  // 1. Hovered overview card keeps _childrenSignature across clock/text ticks and registers zero ancestors in held.
+  let stateStartedAt = new Date(Date.now() - 15_000).toISOString();
+  f.state.read = (hostID) => [{ ...f.card(hostID), run: 'hover-1', state: 'working', stateStartedAt }];
+  f.overview.openOverview(); await flush();
+  const cardEl = f.document.querySelector('.ov-card[data-run="hover-1"]');
+  const bodyEl = f.document.querySelector('.ov-body');
+  assert.ok(cardEl && bodyEl);
+  const initialSig = cardEl._childrenSignature;
+  assert.ok(initialSig !== undefined, 'card has memoChildren signature');
+
+  // Hover the card, then trigger an agent refresh (clock/text tick only, zero structural change).
+  f.dispatch(cardEl, 'pointermove');
+  stateStartedAt = new Date(Date.now() - 25_000).toISOString();
+  f.bus.emit('agents');
+  await f.clock.advance(200);
+  assert.equal(cardEl._childrenSignature, initialSig, 'hovered card retains _childrenSignature when no structural change was deferred');
+  assert.equal(cardEl._morph, undefined, 'unchanged hovered card is not registered in held');
+  assert.equal(bodyEl._morph, undefined, 'unchanged ancestor container is not registered in held');
+  // Subsequent pointermove events must trigger zero re-morphs/node creations.
+  const beforeMove = f.snapshot();
+  for (let i = 0; i < 10; i++) f.dispatch(cardEl, 'pointermove');
+  assert.equal(f.snapshot().nodes, beforeMove.nodes, 'pointermove triggers zero re-morphs when nothing was deferred');
+
+  // 2. Genuine above-pin insertion under hold:'hover' still defers and replays on release.
+  const list = h('div.test-list');
+  f.document.body.append(list);
+  let rowBuilds = 0;
+  const row = (id, label, prev = null) => memoChildren(h('div.row', { key: id }), prev, `sig:${id}:${label}`, () => { rowBuilds++; return [h('span', label)]; });
+  morph(list, [row('r1', 'one'), row('r2', 'two')], { hold: 'hover' });
+  const r2 = list.children[1];
+  f.dispatch(r2, 'pointermove');
+  // No-op re-morph under hover: r2 retains _childrenSignature, build skips, and list is NOT held.
+  const buildsBefore = rowBuilds;
+  morph(list, [row('r1', 'one', list.children[0]), row('r2', 'two', r2)], { hold: 'hover' });
+  assert.equal(rowBuilds, buildsBefore, 'memoChildren build callback skipped on no-op hover');
+  assert.equal(list._morph, undefined, 'no-op morph under hover does not hold list');
+  assert.equal(r2._childrenSignature, 'sig:r2:two', 'memoChildren signature preserved under no-op hover');
+
+  // Insert r0 above hovered r2: MUST hold list and keep [r1, r2] until release!
+  morph(list, [row('r0', 'zero'), row('r1', 'one', list.children[0]), row('r2', 'two', r2)], { hold: 'hover' });
+  assert.deepEqual(list.children.map((c) => c._key), ['r1', 'r2'], 'above-pin insertion is deferred while hovering r2');
+  assert.ok(Array.isArray(list._morph), 'list registered in held for genuine deferral');
+
+  // Pointer leaves page -> release replays deferred insertion.
+  f.dispatch(f.document, 'pointerout', { relatedTarget: null });
+  assert.deepEqual(list.children.map((c) => c._key), ['r0', 'r1', 'r2'], 'release applies deferred insertion');
+  assert.equal(list._morph, undefined, 'list removed from held after release');
+
+  // 3. Nested freeze:'all' deferral (including olds.length === 0 && frozen) holds only on real structural diff.
+  const host = h('div.freeze-host');
+  f.document.body.append(host);
+  const box = (text, extraKids = [], prev = null) => memoChildren(
+    h('div.box', { key: 'b1' }),
+    prev,
+    `box:${text}:${extraKids.length}`,
+    () => [
+      h('span.txt', { key: 't' }, text),
+      h('div.slot', { key: 's' }, ...extraKids),
+    ],
+  );
+  morph(host, [box('v1')], { hold: 'hover', freeze: 'all' });
+  const b1 = host.children[0];
+  const slot = b1.children[1];
+  assert.equal(slot.children.length, 0);
+
+  f.dispatch(b1, 'pointermove');
+  // Text-only update under freeze:'all' -> patched in place, ZERO structural deferral, host not held, signature kept!
+  morph(host, [box('v2', [], b1)], { hold: 'hover', freeze: 'all' });
+  assert.equal(b1.children[0].textContent, 'v2', 'matched text still patches in place under freeze:all');
+  assert.equal(host._morph, undefined, 'text-only update under freeze:all does not register in held');
+  assert.equal(b1._childrenSignature, 'box:v2:0', 'no-op freeze:all preserves _childrenSignature');
+
+  // Structural addition inside empty nested slot under freeze:'all' -> olds.length === 0 && frozen returns true!
+  morph(host, [box('v2', [h('em', { key: 'e1' }, 'new')], b1)], { hold: 'hover', freeze: 'all' });
+  assert.equal(slot.children.length, 0, 'nested addition inside empty slot is frozen while hovered');
+  assert.ok(Array.isArray(host._morph), 'nested freeze:all deferral registers top host in held');
+  assert.equal(b1._childrenSignature, undefined, 'deferred subtree clears _childrenSignature');
+
+  // Release replays and mounts the deferred nested child.
+  f.dispatch(f.document, 'pointerout', { relatedTarget: null });
+  assert.equal(slot.children.length, 1, 'release mounts deferred nested freeze:all child');
+  assert.equal(slot.children[0].textContent, 'new');
+  assert.equal(host._morph, undefined);
+
+  list.remove();
+  host.remove();
 });

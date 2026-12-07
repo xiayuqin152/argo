@@ -62,15 +62,13 @@ func scanPlatform(candidates []int) (map[int][]Listen, error) {
 
 // scanAll lists every TCP listener of this user (lsof -u), for the
 // 「不属于任何终端」 line: macOS has no systemd scopes.
-func scanAll([]int) (map[int][]Listen, error) {
+func scanAll(procid.TreeSnapshot) (map[int][]Listen, error) {
 	lsof := lsofPath()
 	if lsof == "" {
 		return nil, fmt.Errorf("端口扫描失败：找不到 lsof")
 	}
 	out := map[int][]Listen{}
-	// lsof exits 1 with no output when the user has no listener at all.
-	var exit *exec.ExitError
-	if err := readLsof(lsof, []string{"-u", strconv.Itoa(os.Getuid())}, out); err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) {
+	if err := readLsof(lsof, []string{"-u", strconv.Itoa(os.Getuid())}, out); err != nil {
 		return nil, fmt.Errorf("端口扫描失败：%w", err)
 	}
 	return out, nil
@@ -143,8 +141,13 @@ func readLsof(lsof string, selector []string, out map[int][]Listen) error {
 		}
 	}
 	if parsed == 0 && waitErr != nil {
-		// lsof exits non-zero when every pid disappeared between the tree
-		// walk and the call; rows it did print above are still used.
+		// lsof exits 1 with empty stdout when no selected process has a TCP
+		// LISTEN socket (or every pid disappeared between the tree walk and the
+		// call). Preserve timeouts, non-empty unparseable output, and non-1 errors.
+		var exit *exec.ExitError
+		if ctx.Err() == nil && len(b) == 0 && errors.As(waitErr, &exit) && exit.ExitCode() == 1 {
+			return nil
+		}
 		return waitErr
 	}
 	return nil

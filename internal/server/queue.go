@@ -216,30 +216,28 @@ func (q *runQueue) markSentWithOffset(id string, offset int64, hasOffset bool) {
 	q.doc.SentOffsets = offsets
 }
 
-func (s *Server) runTranscriptPath(run string) string {
-	if s == nil || run == "" {
-		return ""
-	}
-	var (
-		m   model.Manifest
-		err error
-	)
-	if s.agents != nil {
-		m, err = s.agents.manifest(run)
-	} else {
-		err = errNoAgent
-	}
-	if err != nil {
-		m, err = store.ManifestReadOnly(run)
-		if err != nil {
-			return ""
-		}
-	}
+func manifestTranscriptPath(m model.Manifest) string {
 	path := managedChatTranscriptPath(m, managedOrigin(m))
 	if path == "" {
 		path = providers.RunTranscript(m)
 	}
 	return path
+}
+
+func (t *target) preWriteTranscriptEOF() (int64, bool) {
+	if !t.transcriptResolved {
+		t.transcriptResolved = true
+		m := t.manifest
+		if m.ID == "" && t.run != "" {
+			if loaded, err := store.ManifestReadOnly(t.run); err == nil {
+				m = loaded
+			}
+		}
+		if m.ID != "" {
+			t.transcriptPath = manifestTranscriptPath(m)
+		}
+	}
+	return transcriptEOF(t.transcriptPath)
 }
 
 func transcriptEOF(path string) (int64, bool) {
@@ -948,7 +946,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 			return n, nil
 		}
 		notice := q.doc.Notice
-		preOffset, hasPreOffset := transcriptEOF(t.transcriptPath)
+		preOffset, hasPreOffset := t.preWriteTranscriptEOF()
 		if err := h.write(q, t, it); err != nil {
 			if errors.Is(err, errWakeOrigin) {
 				return n, h.discardSession(run, q, it, err)
@@ -1471,7 +1469,11 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return DeliverResult{Item: &item, Queue: h.view(run, q, t)}, nil
 			}
 			persistPTY := opt.When != "now" || opt.User
-			preOffset, hasPreOffset := transcriptEOF(t.transcriptPath)
+			var preOffset int64
+			var hasPreOffset bool
+			if persistPTY {
+				preOffset, hasPreOffset = t.preWriteTranscriptEOF()
+			}
 			if err := h.writePTY(q, t, it, persistPTY, opt.When != "now" && opt.Submit); err != nil {
 				if err == errPasted {
 					p := cloneQueueItem(*q.pastedHead())

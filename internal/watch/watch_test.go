@@ -603,6 +603,142 @@ func TestReleaseLockedScalesWithReleasedRoot(t *testing.T) {
 	}
 }
 
+func TestWorktreeGitEventIsolationAndRefTargets(t *testing.T) {
+	h, rec := setup(t)
+	base := t.TempDir()
+	remote := filepath.Join(base, "origin.git")
+	if err := os.MkdirAll(remote, 0755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, remote, "init", "--bare", "-q")
+
+	mainRepo := filepath.Join(base, "main")
+	write(t, filepath.Join(mainRepo, "a.txt"), "base\n")
+	git(t, mainRepo, "init", "-q")
+	git(t, mainRepo, "add", ".")
+	git(t, mainRepo, "commit", "-qm", "init")
+	git(t, mainRepo, "remote", "add", "origin", remote)
+	git(t, mainRepo, "push", "-qu", "origin", "master")
+
+	wt1 := filepath.Join(base, "wt1")
+	wt2 := filepath.Join(base, "wt2")
+	wtSlash := filepath.Join(base, "wt-slash")
+	wtTracked := filepath.Join(base, "wt-tracked")
+	git(t, mainRepo, "worktree", "add", "-q", "-b", "feat1", wt1)
+	git(t, mainRepo, "worktree", "add", "-q", "-b", "feat2", wt2)
+	git(t, mainRepo, "worktree", "add", "-q", "-b", "feat/a/b", wtSlash)
+	git(t, mainRepo, "worktree", "add", "-q", "-b", "custom-track", wtTracked)
+	// Custom tracked upstream: custom-track -> origin/master.
+	git(t, wtTracked, "branch", "--set-upstream-to=origin/master", "custom-track")
+	// Push feat1 and feat2 so refs/remotes/origin/ exists and has sibling loose refs.
+	git(t, wt1, "push", "-qu", "origin", "feat1")
+	git(t, wt2, "push", "-qu", "origin", "feat2")
+
+	sub, err := h.Subscribe([]string{mainRepo, wt1, wt2, wtSlash, wtTracked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	gitCount := func(root string) int {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.git[root]
+	}
+	resetCounts := func() {
+		time.Sleep(100 * time.Millisecond)
+		rec.mu.Lock()
+		clear(rec.git)
+		rec.mu.Unlock()
+	}
+
+	// 1. Main-repo git add/commit + MERGE_HEAD/FETCH_HEAD must notify mainRepo
+	//    only, NOT linked worktrees.
+	resetCounts()
+	write(t, filepath.Join(mainRepo, "a.txt"), "main-edit\n")
+	git(t, mainRepo, "add", "a.txt")
+	git(t, mainRepo, "commit", "-qm", "main commit")
+	write(t, filepath.Join(mainRepo, ".git", "MERGE_HEAD"), "0123456789abcdef0123456789abcdef01234567\n")
+	write(t, filepath.Join(mainRepo, ".git", "FETCH_HEAD"), "0123456789abcdef0123456789abcdef01234567\n")
+	_ = os.Remove(filepath.Join(mainRepo, ".git", "MERGE_HEAD"))
+	_ = os.Remove(filepath.Join(mainRepo, ".git", "FETCH_HEAD"))
+	eventually(t, "mainRepo git event", func() bool { return gitCount(mainRepo) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, wt := range []string{wt1, wt2, wtSlash, wtTracked} {
+		if n := gitCount(wt); n != 0 {
+			t.Errorf("main-repo activity cross-fired on %s (%d events)", filepath.Base(wt), n)
+		}
+	}
+
+	// 2. Sibling worktrees must not cross-fire on commits or pushes.
+	resetCounts()
+	write(t, filepath.Join(wt1, "f1.txt"), "one\n")
+	git(t, wt1, "add", "f1.txt")
+	git(t, wt1, "commit", "-qm", "wt1 commit")
+	git(t, wt1, "push", "-q", "origin", "feat1")
+	eventually(t, "wt1 git event", func() bool { return gitCount(wt1) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{mainRepo, wt2, wtSlash, wtTracked} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("wt1 commit+push cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+
+	// 3. Slashed branch (feat/a/b) fires on first push (creating nested remote
+	//    ref directories under existing refs/remotes/origin/) and subsequent push,
+	//    without cross-firing on mainRepo/wt1/wt2/wtTracked.
+	resetCounts()
+	write(t, filepath.Join(wtSlash, "s.txt"), "slash1\n")
+	git(t, wtSlash, "add", "s.txt")
+	git(t, wtSlash, "commit", "-qm", "slash commit 1")
+	eventually(t, "wtSlash commit event", func() bool { return gitCount(wtSlash) > 0 })
+	resetCounts()
+	git(t, wtSlash, "push", "-q", "origin", "feat/a/b")
+	eventually(t, "wtSlash first push event", func() bool { return gitCount(wtSlash) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{mainRepo, wt1, wt2, wtTracked} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("wtSlash first push cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+	// Second push updates refs/remotes/origin/feat/a/b directly (after refreshGitWatches).
+	resetCounts()
+	git(t, wtSlash, "commit", "-q", "--allow-empty", "-m", "slash commit 2")
+	eventually(t, "wtSlash commit 2", func() bool { return gitCount(wtSlash) > 0 })
+	resetCounts()
+	git(t, wtSlash, "push", "-q", "origin", "feat/a/b")
+	eventually(t, "wtSlash second push event", func() bool { return gitCount(wtSlash) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{mainRepo, wt1, wt2, wtTracked} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("wtSlash second push cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+
+	// 4. Custom tracked upstream (custom-track -> origin/master) fires when
+	//    origin/master updates (e.g. mainRepo pushes master), without firing wt1/wt2/wtSlash.
+	resetCounts()
+	git(t, mainRepo, "commit", "-q", "--allow-empty", "-m", "advance master")
+	git(t, mainRepo, "push", "-q", "origin", "master")
+	eventually(t, "wtTracked notified on origin/master update", func() bool { return gitCount(wtTracked) > 0 })
+	time.Sleep(150 * time.Millisecond)
+	for _, other := range []string{wt1, wt2, wtSlash} {
+		if n := gitCount(other); n != 0 {
+			t.Errorf("origin/master push cross-fired on %s (%d events)", filepath.Base(other), n)
+		}
+	}
+
+	// 5. packed-refs still notifies linked worktrees.
+	resetCounts()
+	git(t, mainRepo, "pack-refs", "--all")
+	for _, root := range []string{mainRepo, wt1, wt2, wtSlash, wtTracked} {
+		eventually(t, "packed-refs event for "+filepath.Base(root), func() bool { return gitCount(root) > 0 })
+	}
+}
+
 func BenchmarkReleaseSmallRootAmong50kDirs(b *testing.B) {
 	h := NewHub()
 	defer h.Close()

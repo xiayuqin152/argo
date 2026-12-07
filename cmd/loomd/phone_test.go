@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"loom/internal/adbtools"
+	"loom/internal/devicetools"
 	"loom/internal/fetch"
 )
 
@@ -78,6 +80,16 @@ func proxyFor(t *testing.T, chooser func(*http.Request) (*url.URL, error), rawUR
 // TestAdbInstallUsesFetchProxy pins that `loomd adb install` picks its proxy
 // with the same fetch/network selection as every other pinned download.
 func TestAdbInstallUsesFetchProxy(t *testing.T) {
+	art, err := adbtools.Spec().ArtifactFor(adbCurrentPlatform())
+	if err != nil {
+		origPlatform := adbCurrentPlatform
+		adbCurrentPlatform = func() devicetools.Platform { return devicetools.Platform{GOOS: "linux", GOARCH: "amd64"} }
+		defer func() { adbCurrentPlatform = origPlatform }()
+		art, err = adbtools.Spec().ArtifactFor(adbCurrentPlatform())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	cases := []struct {
 		name   string
 		config string
@@ -106,7 +118,7 @@ func TestAdbInstallUsesFetchProxy(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), errNoNetwork.Error()) {
 				t.Fatalf("download did not reach the client: %v", err)
 			}
-			if got := proxyFor(t, chooser, adbtools.URL); got != tc.want {
+			if got := proxyFor(t, chooser, art.URL); got != tc.want {
 				t.Fatalf("adb install proxy = %q, want %q", got, tc.want)
 			}
 			// The same target through fetch's own selection: the two must agree.
@@ -114,7 +126,7 @@ func TestAdbInstallUsesFetchProxy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, want := proxyFor(t, chooser, adbtools.URL), proxyFor(t, wantFn, adbtools.URL); got != want {
+			if got, want := proxyFor(t, chooser, art.URL), proxyFor(t, wantFn, art.URL); got != want {
 				t.Fatalf("adb install proxy %q differs from fetch proxy %q", got, want)
 			}
 		})
@@ -125,6 +137,11 @@ func TestAdbInstallUsesFetchProxy(t *testing.T) {
 // swallowed: the old configProxy ignored json.Unmarshal errors and fell back
 // to a direct download.
 func TestAdbInstallReportsBrokenNetworkConfig(t *testing.T) {
+	if _, err := adbtools.Spec().ArtifactFor(adbCurrentPlatform()); err != nil {
+		origPlatform := adbCurrentPlatform
+		adbCurrentPlatform = func() devicetools.Platform { return devicetools.Platform{GOOS: "linux", GOARCH: "amd64"} }
+		defer func() { adbCurrentPlatform = origPlatform }()
+	}
 	chooser, err := adbInstallProxy(t, `{"network":`, nil)
 	if err == nil {
 		t.Fatal("a corrupt config was accepted")
@@ -134,5 +151,112 @@ func TestAdbInstallReportsBrokenNetworkConfig(t *testing.T) {
 	}
 	if chooser != nil {
 		t.Fatal("the download ran despite the broken config")
+	}
+}
+
+func TestAdbInstallSelectsPlatformArtifact(t *testing.T) {
+	cases := []struct {
+		name     string
+		platform devicetools.Platform
+		wantURL  string
+		wantHash string
+	}{
+		{
+			name:     "darwin/arm64",
+			platform: devicetools.Platform{GOOS: "darwin", GOARCH: "arm64"},
+			wantURL:  adbtools.DarwinURL,
+			wantHash: adbtools.DarwinSHA256,
+		},
+		{
+			name:     "darwin/amd64",
+			platform: devicetools.Platform{GOOS: "darwin", GOARCH: "amd64"},
+			wantURL:  adbtools.DarwinURL,
+			wantHash: adbtools.DarwinSHA256,
+		},
+		{
+			name:     "linux/amd64",
+			platform: devicetools.Platform{GOOS: "linux", GOARCH: "amd64"},
+			wantURL:  adbtools.URL,
+			wantHash: adbtools.SHA256,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			t.Setenv("HOME", base)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
+			t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+			for _, k := range []string{"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+				t.Setenv(k, "")
+			}
+
+			origPlatform := adbCurrentPlatform
+			adbCurrentPlatform = func() devicetools.Platform { return tc.platform }
+			defer func() { adbCurrentPlatform = origPlatform }()
+
+			origClient := fetch.Client
+			defer func() { fetch.Client = origClient }()
+
+			var gotURL string
+			fetch.Client = func(func(*http.Request) (*url.URL, error)) *http.Client {
+				return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					gotURL = r.URL.String()
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Body:          io.NopCloser(strings.NewReader("not-a-zip")),
+						ContentLength: int64(len("not-a-zip")),
+						Header:        http.Header{},
+						Request:       r,
+					}, nil
+				})}
+			}
+
+			err := AdbMain([]string{"install"})
+			if err == nil || !errors.Is(err, fetch.ErrChecksum) {
+				t.Fatalf("expected checksum mismatch error, got: %v", err)
+			}
+			if gotURL != tc.wantURL {
+				t.Fatalf("downloaded URL = %q, want %q", gotURL, tc.wantURL)
+			}
+			if !strings.Contains(err.Error(), tc.wantHash) {
+				t.Fatalf("checksum error %q does not reference platform SHA256 %q", err.Error(), tc.wantHash)
+			}
+		})
+	}
+}
+
+func TestAdbInstallFailsFastOnUnsupportedPlatform(t *testing.T) {
+	base := t.TempDir()
+	dataHome := filepath.Join(base, "data")
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+
+	origPlatform := adbCurrentPlatform
+	adbCurrentPlatform = func() devicetools.Platform { return devicetools.Platform{GOOS: "linux", GOARCH: "arm64"} }
+	defer func() { adbCurrentPlatform = origPlatform }()
+
+	origClient := fetch.Client
+	defer func() { fetch.Client = origClient }()
+
+	clientCalled := false
+	fetch.Client = func(func(*http.Request) (*url.URL, error)) *http.Client {
+		clientCalled = true
+		return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errNoNetwork
+		})}
+	}
+
+	err := AdbMain([]string{"install"})
+	if err == nil || !strings.Contains(err.Error(), "linux-arm64") {
+		t.Fatalf("expected unsupported platform error for linux-arm64, got: %v", err)
+	}
+	if clientCalled {
+		t.Fatal("fetch.Client was invoked on an unsupported platform")
+	}
+	if _, statErr := os.Stat(filepath.Join(dataHome, "loom")); !os.IsNotExist(statErr) {
+		t.Fatalf("data directory was created on an unsupported platform: %v", statErr)
 	}
 }

@@ -163,6 +163,44 @@ func TestNewerBuildValuesAreKept(t *testing.T) {
 	if b := statefiletest.Read(t, path); !bytes.Contains(b, []byte("agent.future")) || !bytes.Contains(b, []byte("agent.error")) || !bytes.Contains(b, []byte("teams1")) {
 		t.Fatalf("known-only edit: %s", b)
 	}
+
+	// Delete the known target and undo it via RestoreTarget: foreign targets,
+	// top-level extra fields, and per-target extra fields must all survive on
+	// disk and in memory.
+	if _, err := s.SetTargets(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RestoreTarget("lark1"); err != nil {
+		t.Fatalf("RestoreTarget: %v", err)
+	}
+	var restoredDisk struct {
+		Later   json.RawMessage `json:"later"`
+		Targets []map[string]json.RawMessage
+	}
+	rawAfter := statefiletest.Read(t, path)
+	if err := json.Unmarshal(rawAfter, &restoredDisk); err != nil || len(restoredDisk.Targets) != 2 || compact(restoredDisk.Later) != `{"a":1}` {
+		t.Fatalf("after RestoreTarget disk = %s (err=%v)", rawAfter, err)
+	}
+	restoredByID := map[string]map[string]json.RawMessage{}
+	for _, m := range restoredDisk.Targets {
+		var id string
+		_ = json.Unmarshal(m["id"], &id)
+		restoredByID[id] = m
+	}
+	if l := restoredByID["lark1"]; l == nil || compact(l["filters"]) != `{"ws":["w1"]}` || !strings.Contains(string(l["events"]), "agent.future") {
+		t.Fatalf("restored target lost per-target extra/unknown fields: %v", l)
+	}
+	if tm := restoredByID["teams1"]; tm == nil || string(tm["kind"]) != `"teams"` || string(tm["secret"]) != `"s3"` {
+		t.Fatalf("RestoreTarget dropped foreign target on disk: %v", tm)
+	}
+	s.mu.RLock()
+	hasForeign := len(s.cfg.foreign) == 1 && bytes.Contains(s.cfg.foreign[0], []byte(`"teams1"`))
+	hasTopExtra := compact(s.cfg.extra["later"]) == `{"a":1}`
+	hasTargetExtra := len(s.cfg.Targets) == 1 && compact(s.cfg.Targets[0].extra["filters"]) == `{"ws":["w1"]}`
+	s.mu.RUnlock()
+	if !hasForeign || !hasTopExtra || !hasTargetExtra {
+		t.Fatalf("RestoreTarget lost in-memory state: foreign=%v topExtra=%v targetExtra=%v", hasForeign, hasTopExtra, hasTargetExtra)
+	}
 }
 
 func compact(b []byte) string {

@@ -4,92 +4,239 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"loom/internal/agent/model"
 	"loom/internal/imageinfo"
 )
 
-const maxRetainedImageBytes = 20 << 20
+const (
+	maxRetainedImageBytes = 20 << 20
+	maxImageBase64Len     = ((maxRetainedImageBytes + 2) / 3) * 4
+)
+
+var stdBase64Alpha [256]bool
+
+func init() {
+	for c := byte('A'); c <= 'Z'; c++ {
+		stdBase64Alpha[c] = true
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		stdBase64Alpha[c] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		stdBase64Alpha[c] = true
+	}
+	stdBase64Alpha['+'] = true
+	stdBase64Alpha['/'] = true
+}
+
+// scanStdBase64 validates standard base64 syntax (alphabet, optional CR/LF,
+// '=' padding only in the final 2 non-CR/LF bytes, non-empty multiple of 4)
+// and exact decoded byte length <= maxRetainedImageBytes with zero allocations.
+func scanStdBase64(data string) (decodedBytes int, ok bool) {
+	if len(data) == 0 {
+		return 0, false
+	}
+	nonWS := 0
+	pad := 0
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		if c == '=' {
+			pad++
+			nonWS++
+			if pad > 2 || nonWS > maxImageBase64Len {
+				return 0, false
+			}
+			continue
+		}
+		if pad > 0 || !stdBase64Alpha[c] {
+			return 0, false
+		}
+		nonWS++
+		if nonWS > maxImageBase64Len {
+			return 0, false
+		}
+	}
+	if nonWS == 0 || nonWS%4 != 0 {
+		return 0, false
+	}
+	decoded := (nonWS/4)*3 - pad
+	if decoded <= 0 || decoded > maxRetainedImageBytes {
+		return 0, false
+	}
+	return decoded, true
+}
+
+// copyBase64Chunk copies up to maxEnc (a multiple of 4) non-CR/LF bytes from
+// data starting at *pos into dst without allocating.
+func copyBase64Chunk(dst []byte, data string, pos *int, maxEnc int) int {
+	i := *pos
+	rem := len(data) - i
+	if rem <= 0 {
+		return 0
+	}
+	take := min(maxEnc, rem)
+	chunk := data[i : i+take]
+	if strings.IndexAny(chunk, "\r\n") < 0 {
+		copy(dst[:take], chunk)
+		*pos = i + take
+		return take
+	}
+	n := 0
+	for i < len(data) && n < maxEnc {
+		c := data[i]
+		i++
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		dst[n] = c
+		n++
+	}
+	*pos = i
+	return n
+}
+
+// decodeBase64Prefix decodes up to len(dst) bytes from a scanStdBase64-validated
+// base64 string into dst using a small stack copy buffer (zero heap allocations).
+func decodeBase64Prefix(dst []byte, data string) (int, bool) {
+	var encBuf [4096]byte
+	pos, written := 0, 0
+	for written < len(dst) && pos < len(data) {
+		rem := len(dst) - written
+		if rem >= 3 {
+			wantEnc := min(rem/3, len(encBuf)/4) * 4
+			encLen := copyBase64Chunk(encBuf[:], data, &pos, wantEnc)
+			if encLen == 0 {
+				break
+			}
+			n, err := base64.StdEncoding.Decode(dst[written:], encBuf[:encLen])
+			if err != nil {
+				return 0, false
+			}
+			written += n
+			continue
+		}
+		encLen := copyBase64Chunk(encBuf[:], data, &pos, 4)
+		if encLen == 0 {
+			break
+		}
+		var tail [3]byte
+		n, err := base64.StdEncoding.Decode(tail[:], encBuf[:encLen])
+		if err != nil {
+			return 0, false
+		}
+		written += copy(dst[written:], tail[:min(n, rem)])
+		break
+	}
+	return written, true
+}
 
 // validateRasterBase64 validates base64 syntax, decoded size <= 20 MiB, and the
-// raster image header without allocating a full 20 MiB buffer for large images
-// (imageinfo.Header inspects at most the first 1 MiB).
+// raster image header without allocating a full 20 MiB buffer for large images.
 func validateRasterBase64(data string) (string, bool) {
 	kind, _, _, _, ok := inspectRasterBase64(data)
 	return kind, ok
+}
+
+// mayNeedExtendedHeader reports whether a 4 KiB header decode failure can be
+// resolved by retrying with up to 1 MiB of decoded prefix. JPEG (large
+// EXIF/ICC/XMP APP segments before SOF) and paletted PNG (large pre-PLTE or
+// pre-IDAT ancillary chunks such as iCCP/eXIf/tEXt before image/png finishes
+// DecodeConfig) can validly push config metadata past 4 KiB. Dimension limit
+// errors (HTTP 413) already decoded the header and must not retry.
+func mayNeedExtendedHeader(prefix []byte, decodedBytes, prefixCap int, err error) bool {
+	if err == nil || decodedBytes <= prefixCap {
+		return false
+	}
+	var imgErr *imageinfo.Error
+	if errors.As(err, &imgErr) && imgErr.Status == 413 {
+		return false
+	}
+	return bytes.HasPrefix(prefix, []byte("\xff\xd8\xff")) ||
+		bytes.HasPrefix(prefix, []byte("\x89PNG\r\n\x1a\n"))
 }
 
 // inspectRasterBase64 validates base64 syntax, decoded size <= 20 MiB, and
 // raster image header/dimensions (PNG, JPEG, GIF, WebP; rejecting SVG/invalid/
 // corrupt/>32M pixels) without allocating a full 20 MiB buffer.
 func inspectRasterBase64(data string) (kind string, width, height, decodedBytes int, ok bool) {
-	const headerCap = 1 << 20
-	if len(data) == 0 || len(data) > base64.StdEncoding.EncodedLen(maxRetainedImageBytes) {
+	decodedBytes, ok = scanStdBase64(data)
+	if !ok {
 		return "", 0, 0, 0, false
 	}
-	clean := data
-	if strings.IndexAny(data, "\r\n") >= 0 {
-		clean = strings.NewReplacer("\r", "", "\n", "").Replace(data)
-	}
-	if len(clean) == 0 || len(clean)%4 != 0 {
+	var prefix [4 << 10]byte
+	nHead, ok := decodeBase64Prefix(prefix[:], data)
+	if !ok || nHead == 0 {
 		return "", 0, 0, 0, false
 	}
-	headEncLen := min(len(clean), base64.StdEncoding.EncodedLen(headerCap))
-	headBuf := make([]byte, base64.StdEncoding.DecodedLen(headEncLen))
-	nHead, err := base64.StdEncoding.Decode(headBuf, []byte(clean[:headEncLen]))
-	if err != nil {
-		return "", 0, 0, 0, false
-	}
-	totalDecoded := nHead
-	if headEncLen < len(clean) {
-		const chunkEnc = 32 << 10 // multiple of 4
-		var scratch [24 << 10]byte
-		for pos := headEncLen; pos < len(clean); pos += chunkEnc {
-			end := min(pos+chunkEnc, len(clean))
-			n, err := base64.StdEncoding.Decode(scratch[:], []byte(clean[pos:end]))
-			if err != nil {
-				return "", 0, 0, 0, false
-			}
-			totalDecoded += n
-			if totalDecoded > maxRetainedImageBytes {
-				return "", 0, 0, 0, false
-			}
+	kind, w, h, err := imageinfo.HeaderConfig(prefix[:nHead])
+	if mayNeedExtendedHeader(prefix[:nHead], decodedBytes, len(prefix), err) {
+		headBuf := make([]byte, min(decodedBytes, 1<<20))
+		nFull, ok := decodeBase64Prefix(headBuf, data)
+		if !ok || nFull == 0 {
+			return "", 0, 0, 0, false
 		}
+		kind, w, h, err = imageinfo.HeaderConfig(headBuf[:nFull])
 	}
-	if totalDecoded > maxRetainedImageBytes {
-		return "", 0, 0, 0, false
-	}
-	kind, w, h, err := imageinfo.HeaderConfig(headBuf[:nHead])
 	if err != nil || kind == "" || kind == "image/svg+xml" {
 		return "", 0, 0, 0, false
 	}
-	return kind, w, h, totalDecoded, true
+	return kind, w, h, decodedBytes, true
 }
 
 // decodeRasterBase64 decodes and re-validates a raster base64 payload (up to
 // 20 MiB) for on-demand serving.
 func decodeRasterBase64(data string) (string, []byte, bool) {
-	if len(data) == 0 || len(data) > base64.StdEncoding.EncodedLen(maxRetainedImageBytes) {
+	decodedBytes, ok := scanStdBase64(data)
+	if !ok {
 		return "", nil, false
 	}
-	clean := data
-	if strings.IndexAny(data, "\r\n") >= 0 {
-		clean = strings.NewReplacer("\r", "", "\n", "").Replace(data)
-	}
-	if len(clean) == 0 || len(clean)%4 != 0 {
+	var prefix [4 << 10]byte
+	nHead, ok := decodeBase64Prefix(prefix[:], data)
+	if !ok || nHead == 0 {
 		return "", nil, false
 	}
-	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(clean)))
-	n, err := base64.StdEncoding.Decode(decoded, []byte(clean))
-	if err != nil || n == 0 || n > maxRetainedImageBytes {
+	kind, _, _, err := imageinfo.HeaderConfig(prefix[:nHead])
+	needFullHeader := false
+	if err != nil {
+		if mayNeedExtendedHeader(prefix[:nHead], decodedBytes, len(prefix), err) {
+			needFullHeader = true
+		} else {
+			return "", nil, false
+		}
+	} else if kind == "" || kind == "image/svg+xml" {
 		return "", nil, false
 	}
-	decoded = decoded[:n]
-	head := decoded[:min(len(decoded), 1<<20)]
-	kind, err := imageinfo.Header(head)
-	if err != nil || kind == "" || kind == "image/svg+xml" {
+
+	decoded := make([]byte, decodedBytes)
+	const chunkEnc = 32 << 10 // multiple of 4
+	var encBuf [chunkEnc]byte
+	pos, written := 0, 0
+	for pos < len(data) {
+		encLen := copyBase64Chunk(encBuf[:], data, &pos, chunkEnc)
+		if encLen == 0 {
+			break
+		}
+		n, decErr := base64.StdEncoding.Decode(decoded[written:], encBuf[:encLen])
+		if decErr != nil {
+			return "", nil, false
+		}
+		written += n
+	}
+	if written != decodedBytes {
 		return "", nil, false
+	}
+	if needFullHeader {
+		head := decoded[:min(len(decoded), 1<<20)]
+		kind, err = imageinfo.Header(head)
+		if err != nil || kind == "" || kind == "image/svg+xml" {
+			return "", nil, false
+		}
 	}
 	return kind, decoded, true
 }

@@ -568,3 +568,81 @@ func TestTaskLocksConcurrencyAndIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskKeyedLocksTryLockRefCountCleanup(t *testing.T) {
+	t.Parallel()
+	var kl keyedLocks
+
+	// Empty key succeeds without polluting the map.
+	uEmpty, ok := kl.tryLock("")
+	if !ok {
+		t.Fatal("tryLock(\"\") = false")
+	}
+	uEmpty()
+	if kl.has("") {
+		t.Fatal("empty key inserted into keyedLocks")
+	}
+
+	// Uncontended tryLock acquires, blocks contending lock/tryLock, and cleans up on unlock (idempotent via sync.Once).
+	unlock1, ok := kl.tryLock("k1")
+	if !ok || !kl.has("k1") {
+		t.Fatalf("initial tryLock = %v, has=%v", ok, kl.has("k1"))
+	}
+	if _, ok2 := kl.tryLock("k1"); ok2 {
+		t.Fatal("second tryLock succeeded while held")
+	}
+	// Failed tryLock must not leak refs.
+	kl.mu.Lock()
+	refs := kl.locks["k1"].refs
+	kl.mu.Unlock()
+	if refs != 1 {
+		t.Fatalf("failed tryLock bumped refs to %d, want 1", refs)
+	}
+	// Contending blocking lock waits until unlock1 releases.
+	locked2 := make(chan func(), 1)
+	go func() {
+		locked2 <- kl.lock("k1")
+	}()
+	select {
+	case <-locked2:
+		t.Fatal("blocking lock acquired while tryLock held")
+	case <-time.After(25 * time.Millisecond):
+	}
+	unlock1()
+	unlock1() // double unlock must be a no-op
+	unlock2 := <-locked2
+	if _, ok3 := kl.tryLock("k1"); ok3 {
+		t.Fatal("tryLock succeeded while blocking lock held")
+	}
+	unlock2()
+	if kl.has("k1") {
+		t.Fatal("k1 leaked after all holders released")
+	}
+
+	// Concurrent stress test mixing lock and tryLock under -race.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 100 {
+				key := fmt.Sprintf("stress-%d", i%3)
+				if (id+i)%2 == 0 {
+					if u, acquired := kl.tryLock(key); acquired {
+						u()
+					}
+				} else {
+					u := kl.lock(key)
+					u()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	for i := range 3 {
+		key := fmt.Sprintf("stress-%d", i)
+		if kl.has(key) {
+			t.Fatalf("%s leaked after concurrent lock/tryLock stress", key)
+		}
+	}
+}

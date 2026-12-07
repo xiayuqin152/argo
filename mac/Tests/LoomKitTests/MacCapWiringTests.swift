@@ -126,4 +126,15 @@ final class MacCapWiringTests: XCTestCase {
         XCTAssertTrue(execute.contains("Self.iso8601.string(from: Date())"))
         XCTAssertFalse(execute.contains("ISO8601DateFormatter()"), "reuse shared @MainActor formatter")
     }
+
+    func testSimulatorHIDInitUsesRawPointersAndTakeRetainedValue() throws {
+        let sim = try LoomSource.read("MacCap/MacSimulatorInput.swift")
+        let prepare = try LoomSource.slice(sim, from: "func prepare(", to: "func release(")
+        XCTAssertTrue(prepare.contains("typealias Alloc = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?"))
+        XCTAssertTrue(prepare.contains("typealias Initialize = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject, AutoreleasingUnsafeMutablePointer<NSError?>) -> UnsafeMutableRawPointer?"))
+        XCTAssertFalse(prepare.contains("hidClass.alloc()"), "must not bridge alloc() into ARC before raw-pointer initWithDevice:error:")
+        let adopted = try XCTUnwrap(prepare.range(of: "Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? NSObject"))
+        let errCheck = try XCTUnwrap(prepare.range(of: "if let error { throw error }"))
+        XCTAssertLessThan(adopted.lowerBound, errCheck.lowerBound, "must adopt +1 raw pointer via takeRetainedValue() before throwing error")
+    }
 }

@@ -82,6 +82,8 @@ let listsRead = false;
 bus.on('workspace-lists', () => { listsRead = true; });
 let q = '';
 let focusKey = null;
+let tabStopRow = null;
+let tabStopFocusKey = null;
 let renaming = null;
 let renameRenderPending = false;
 let groups = new Map(); // project id -> {key, nodes}: last render's rows of that project (W8)
@@ -312,6 +314,8 @@ export function initSidebar(node, hk) {
     const r = e.target.closest('.t-row');
     if (r) {
       focusKey = r.dataset.id;
+      tabStopRow = r;
+      tabStopFocusKey = focusKey;
       for (const x of rows()) {
         const want = x === r ? 0 : -1;
         if (x.tabIndex !== want) x.tabIndex = want;
@@ -509,6 +513,11 @@ const navExtraArg = (it, wsId) => ({
 // What the nav extras show on these rows: an input of the W8 group key, so a
 // badge that comes or goes rebuilds its project's rows.
 const navExtraSig = (items, wsId = '') => navExtras.length ? items.map((it) => (it.run || it.terminalId) ? navExtras.map((fn) => fn(navExtraArg(it, wsId))?.label ?? null) : null) : null;
+const navExtraItemSig = (it, wsId = '') => {
+  if (!navExtras.length || !(it.run || it.terminalId)) return null;
+  const arg = navExtraArg(it, wsId);
+  return navExtras.map((fn) => fn(arg)?.label ?? null);
+};
 // A badge source changed without an Agent event (a Mac/phone operation began
 // or ended): an open activity list repaints its rows.
 export const refreshAgentExtras = () => bus.emit('agent-extras');
@@ -746,47 +755,80 @@ export function render() {
   }
   lineageCache = nextLineage;
   if (!lists.some((l) => l.projects.length) && !loadError && !hostRows) out.push(h('div.sb-empty', '新建的项目会列在这里；在主区新建即可。'));
-  const rowsOf = (n) => n.classList.contains('t-row') ? [n] : [...n.querySelectorAll('.t-row')];
-  const rs = out.flatMap((n) => n._sidebarChildren ? n._sidebarChildren.flatMap(rowsOf) : rowsOf(n));
-  if (needle && !rs.length) out.push(h('div.sb-empty', '没有匹配的项目、工作区或 Agent'));
-  const keep = rs.find((r) => r.dataset.id === focusKey) || rs.find((r) => r.getAttribute('aria-selected') === 'true') || rs[0];
-  for (const r of rs) {
-    const want = r === keep ? 0 : -1;
-    if (r.tabIndex !== want) r.tabIndex = want;
+  let hasRow = false;
+  for (let i = 0; i < out.length; i++) {
+    const n = out[i];
+    if (n.classList?.contains('t-row') || n.dataset?.wsCard) { hasRow = true; break; }
   }
-  // Skip captureTreeScroll / restoreTreeScroll layout reads when every top-level
-  // node is already in place with no pending card/child updates (100% cache hit).
+  if (needle && !hasRow) out.push(h('div.sb-empty', '没有匹配的项目、工作区或 Agent'));
+  // Skip captureTreeScroll / restoreTreeScroll layout reads and roving-tabIndex
+  // scans when every top-level node is already in place with no pending updates.
   const treeUnchanged = out.length === treeEl.childNodes.length && out.every((node, i) => {
     if (node._sidebarChildren) return false;
     const card = node.dataset?.wsCard && cards.get(`${node.dataset.wsCardHost}|${node.dataset.wsCard}`);
     if (card && card !== node) return false;
     return (card || node) === treeEl.childNodes[i];
   });
-  const savedScroll = treeUnchanged ? null : captureTreeScroll(treeEl);
-  // Cache the nodes that are in the tree now: a row equal to the one shown
-  // keeps the shown element, not the one just built.
-  const stable = out.map((node) => {
-    const children = node._sidebarChildren;
-    delete node._sidebarChildren;
-    const card = node.dataset.wsCard && cards.get(`${node.dataset.wsCardHost}|${node.dataset.wsCard}`);
-    if (!card || card === node) {
-      if (children) patchChildren(node, children);
-      return node;
+  let keep = null;
+  if (treeUnchanged && tabStopFocusKey === focusKey && tabStopRow?.isConnected && treeEl.contains(tabStopRow) && tabStopRow.tabIndex === 0) {
+    keep = tabStopRow;
+  } else {
+    const rs = [];
+    for (let i = 0; i < out.length; i++) {
+      const n = out[i];
+      if (n.classList?.contains('t-row')) { rs.push(n); continue; }
+      const kids = n._sidebarChildren || (n.dataset?.wsCard ? n.children : null);
+      if (!kids) continue;
+      for (let j = 0; j < kids.length; j++) {
+        const c = kids[j];
+        if (c.classList?.contains('t-row')) rs.push(c);
+      }
     }
-    // The kept card takes the fresh card's own attributes (active, lineage
-    // depth and parent, its indent style), writing only those that changed.
-    for (const { name, value } of node.attributes) if (card.getAttribute(name) !== value) card.setAttribute(name, value);
-    for (const { name } of [...card.attributes]) if (!node.hasAttribute(name)) card.removeAttribute(name);
-    card._sig = node._sig;
-    card._sidebarKey = node._sidebarKey;
-    // Assign the roving tab stop above before comparing fresh/current rows.
-    // Changing a summary must not discard unchanged Agent descendants.
-    const next = children || [...node.childNodes];
-    const placed = patchChildren(card, next);
-    for (let i = 0; i < placed.length; i++) placed[i]._sidebarKey = next[i]._sidebarKey;
-    return card;
-  });
-  groups = keptGroups(nextGroups, patchChildren(treeEl, stable));
+    keep = rs.find((r) => r.dataset.id === focusKey) || rs.find((r) => r.getAttribute('aria-selected') === 'true') || rs[0] || null;
+    for (const r of rs) {
+      const want = r === keep ? 0 : -1;
+      if (r.tabIndex !== want) r.tabIndex = want;
+    }
+    tabStopRow = keep;
+    tabStopFocusKey = focusKey;
+  }
+  const savedScroll = treeUnchanged ? null : captureTreeScroll(treeEl);
+  if (treeUnchanged) {
+    groups = keptGroups(nextGroups, out);
+  } else {
+    // Cache the nodes that are in the tree now: a row equal to the one shown
+    // keeps the shown element, not the one just built.
+    const stable = out.map((node) => {
+      const children = node._sidebarChildren;
+      delete node._sidebarChildren;
+      const card = node.dataset.wsCard && cards.get(`${node.dataset.wsCardHost}|${node.dataset.wsCard}`);
+      if (!card || card === node) {
+        if (children) {
+          const placed = patchChildren(node, children);
+          for (let i = 0; i < placed.length; i++) if (children[i] === keep) keep = tabStopRow = placed[i];
+        }
+        return node;
+      }
+      // The kept card takes the fresh card's own attributes (active, lineage
+      // depth and parent, its indent style), writing only those that changed.
+      for (const { name, value } of node.attributes) if (card.getAttribute(name) !== value) card.setAttribute(name, value);
+      for (const { name } of [...card.attributes]) if (!node.hasAttribute(name)) card.removeAttribute(name);
+      card._sig = node._sig;
+      card._sidebarKey = node._sidebarKey;
+      // Assign the roving tab stop above before comparing fresh/current rows.
+      // Changing a summary must not discard unchanged Agent descendants.
+      const next = children || [...node.childNodes];
+      const placed = patchChildren(card, next);
+      for (let i = 0; i < placed.length; i++) {
+        placed[i]._sidebarKey = next[i]._sidebarKey;
+        if (next[i] === keep) keep = tabStopRow = placed[i];
+      }
+      return card;
+    });
+    const placedTop = patchChildren(treeEl, stable);
+    for (let i = 0; i < placedTop.length; i++) if (stable[i] === keep) keep = tabStopRow = placedTop[i];
+    groups = keptGroups(nextGroups, placedTop);
+  }
   scheduleWordTick(drawnItems);
   if (renameFocus) {
     const input = treeEl.querySelector(`.ws-rename[data-rename-ws="${CSS.escape(renameFocus.id)}"]`);
@@ -860,7 +902,7 @@ function renderPinned({ view, focused, projects, workspaces }, { multi, needle, 
       title: `${ws.name}\n已固定到顶部${project ? `\n${project.name}` : ''}`,
       kids: [statusEl(status || 'idle'), icon('pin', 'ic'), h('div.ws-identity', workspaceName(ws, view.id)), workspaceStatusMark(ws), project ? h('span.br', project.name) : null],
       onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, view.id, { focus: !!e?.detail }); },
-      onToggle: entry.hasChildren ? () => toggleWorkspace(ws.id) : null,
+      onToggle: entry.hasChildren ? () => toggleWorkspace(ws.id, view.id) : null,
       menu: (x, y) => wsMenu(x, y, liveWs(ws)),
     });
     pinnedRow.dataset.lineageDepth = String(entry.depth);
@@ -989,23 +1031,45 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       continue;
     }
     const projectHit = !!needle && project.name.toLocaleLowerCase().includes(needle);
-    const decorated = members.map((entry) => {
+    const collapsed = collapsedWorkspaces(hostID);
+    const decorate = (entry) => {
       const ws = entry.ws;
       const items = focused ? holdRows(ws.id, agentItems(ws, terminalsByWs.get(ws.id) || [])) : [];
       const wsHit = !needle || ws.name.toLocaleLowerCase().includes(needle);
       const hits = needle && !projectHit && !wsHit ? items.filter((it) => matchesAgent(it, needle)) : items;
       return { entry, ws, items, wsHit, hits, rowMeta: null };
-    });
-    const matched = needle && !projectHit ? decorated.filter((d) => d.wsHit || d.hits.length) : decorated;
-    // Finish automatic expansion before deriving visibility or cache keys:
-    // both the project and its cards must describe the state actually drawn.
-    const current = focused && open && matched.find((d) => d.ws.id === app.wsId);
-    if (current && collapsedWorkspaces(hostID).has(current.ws.id) && visibleLineage([current.entry], collapsedWorkspaces(hostID), !!needle).length && justStarted(seenRows.get(current.ws.id), current.items)) {
-      collapsedWorkspaces(hostID).delete(current.ws.id); saveCollapsedWorkspaces();
+    };
+    let shown;
+    if (!needle) {
+      let visibleEntries = visibleLineage(members, collapsed, false);
+      const preDecorated = new Map();
+      // Finish automatic expansion before deriving visibility or cache keys:
+      // both the project and its cards must describe the state actually drawn.
+      if (focused && open) {
+        const curEntry = visibleEntries.find((e) => e.ws.id === app.wsId);
+        if (curEntry && collapsed.has(curEntry.ws.id)) {
+          const curDec = decorate(curEntry);
+          preDecorated.set(curEntry.ws.id, curDec);
+          if (justStarted(seenRows.get(curEntry.ws.id), curDec.items)) {
+            collapsed.delete(curEntry.ws.id); saveCollapsedWorkspaces(hostID);
+            visibleEntries = visibleLineage(members, collapsed, false);
+          }
+        }
+      }
+      shown = visibleEntries.map((entry) => preDecorated.get(entry.ws.id) || decorate(entry));
+    } else {
+      const decorated = members.map(decorate);
+      const matched = !projectHit ? decorated.filter((d) => d.wsHit || d.hits.length) : decorated;
+      // Finish automatic expansion before deriving visibility or cache keys:
+      // both the project and its cards must describe the state actually drawn.
+      const current = focused && open && matched.find((d) => d.ws.id === app.wsId);
+      if (current && collapsed.has(current.ws.id) && visibleLineage([current.entry], collapsed, true).length && justStarted(seenRows.get(current.ws.id), current.items)) {
+        collapsed.delete(current.ws.id); saveCollapsedWorkspaces(hostID);
+      }
+      const visibleIDs = new Set(visibleLineage(matched.map((d) => d.entry), collapsed, true).map((entry) => entry.id));
+      shown = matched.filter((d) => visibleIDs.has(d.ws.id));
+      if (!projectHit && !shown.length) continue;
     }
-    const visibleIDs = new Set(visibleLineage(matched.map((d) => d.entry), collapsedWorkspaces(hostID), !!needle).map((entry) => entry.id));
-    const shown = matched.filter((d) => visibleIDs.has(d.ws.id));
-    if (needle && !projectHit && !shown.length) continue;
     const containsActive = focused && members.some((entry) => entry.ws.id === app.wsId);
     const containsPicked = focused && members.some((entry) => entry.ws.id === pickedAgent?.ws);
     // Navigation selection is an input only where its Workspace is drawn. The
@@ -1019,49 +1083,56 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     // always rebuilds (its input holds state).
     // FT106-02: the repository hint arrives asynchronously; it is part of the group.
     const hintSig = [repoHints.get(project.id)?.sig ?? null, repoHints.get(project.id)?.repos.length ?? 0, hintsOff.has(project.id)];
+    const summary = { waiting: 0, active: 0, errors: 0, queued: 0 };
+    for (const entry of members) {
+      const a = activityOf(entry.ws);
+      summary.waiting += a.waiting; summary.active += a.active; summary.errors += a.errors; summary.queued += a.queued;
+    }
     // FT129-03: the cache hint changes with time alone, so its text is an input.
     // Member snapshots have a stable identity; do not serialize all historical
     // executions just to discover that this group is unchanged. Other card
     // fields stay live (seen receipts can change them in place). Activity counts
     // managed Agents without a terminal, which have no item of their own.
-    for (const d of decorated) {
+    for (const d of shown) {
       const { entry, ws, items, wsHit, hits } = d;
       if (focused && renaming?.id === ws.id) { d.key = null; continue; }
+      const workspaceOpen = !collapsed.has(ws.id) || !!needle;
+      const agentOpen = items.length > 0 && workspaceOpen;
       const rowMeta = new Map();
       const groupItems = new Array(items.length);
       const cacheTexts = new Array(items.length);
       const itemWords = new Array(items.length);
-      const navSigs = navExtras.length ? new Array(items.length) : null;
+      const navSigs = navExtras.length && agentOpen ? new Array(items.length) : null;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         const gi = sidebarGroupItem(it);
         const ct = rowCacheText(it);
         const wd = rowWord(it);
         const ag = rowAge(it);
-        const nx = navExtraSig([it], ws.id);
+        const nx = navSigs ? navExtraItemSig(it, ws.id) : null;
         rowMeta.set(it, { gi, ct, wd, ag, nx });
-        if (navSigs) navSigs[i] = nx[0];
+        if (navSigs) navSigs[i] = nx;
         groupItems[i] = gi;
         cacheTexts[i] = ct;
         itemWords[i] = [wd?.text || '', ag, rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
       }
       d.rowMeta = rowMeta;
       d.key = groupSig([focused, needle, projectHit, navigationSig, hostSig,
-        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activityOf(ws),
+        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, wsHit, hits.length, collapsed.has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !needle ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
         focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : null, restoreWaiting(ws)]);
     }
-    const headKey = decorated.some((d) => d.key === null)
+    const headKey = shown.some((d) => d.key === null)
       ? null
-      : groupSig([focused, projectSigOf(project), open, needle, projectHit, navigationSig, hostSig, hintSig]);
-    const groupKey = headKey === null ? null : headKey + '\0' + decorated.map((d) => d.key).join('\0');
+      : groupSig([focused, projectSigOf(project), ownMembers.length, open, needle, projectHit, navigationSig, hostSig, hintSig, summary]);
+    const groupKey = headKey === null ? null : headKey + '\0' + shown.map((d) => d.key).join('\0');
     const cached = groupKey !== null && groups.get(`${hostID}|${project.id}`);
     if (cached && cached.key === groupKey) {
       if (open) {
         for (const { ws, items, wsHit, hits } of shown) {
-          if (items.length > 0 && (!collapsedWorkspaces(hostID).has(ws.id) || !!needle)) {
+          if (items.length > 0 && (!collapsed.has(ws.id) || !!needle)) {
             drawnItems.push(...(needle && !projectHit && !wsHit ? hits : items));
           }
         }
@@ -1071,7 +1142,6 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       continue;
     }
     const groupStart = out.length;
-    const summary = members.map((entry) => activityOf(entry.ws)).reduce((a, b) => ({ waiting: a.waiting + b.waiting, active: a.active + b.active, errors: a.errors + b.errors, queued: a.queued + b.queued }), { waiting: 0, active: 0, errors: 0, queued: 0 });
     out.push(renderProjectRow(containsActive, summary));
     if (!open) { if (groupKey !== null) nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, start: groupStart, end: out.length }); continue; }
     const hint = focused ? repoHintRow(project) : null;
@@ -1125,7 +1195,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         // terminal); Enter while browsing the tree (a click with detail 0)
         // keeps the keyboard in the sidebar.
         onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, hostID, { focus: !!e?.detail }); },
-        onToggle: (items.length || entry.hasChildren) ? () => toggleWorkspace(ws.id) : null,
+        onToggle: (items.length || entry.hasChildren) ? () => toggleWorkspace(ws.id, hostID) : null,
         menu: focused ? (x, y) => wsMenu(x, y, liveWs(ws)) : null,
         actions: focused ? h('div.row-actions',
           h('button.icon-btn.ws-focus', { type: 'button', tabindex: '-1', title: `${unfocused ? '添加仓库' : '管理关注仓库'}（工作区菜单 ${MENU_KEY}）`, 'aria-label': `${ws.name}：${unfocused ? '添加仓库' : '管理关注仓库'}`, onclick: (e) => { e.stopPropagation(); openFocusPicker(liveWs(ws)); } }, icon(unfocused ? 'folderPlus' : 'folderOpen')),
@@ -1136,7 +1206,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       if (items.length) cardRows.push(stamp(h('button.ws-agents-toggle', {
         type: 'button', 'aria-label': `${agentOpen ? '收起' : '展开'} ${items.length} 个 Agent`, 'aria-expanded': String(agentOpen),
         dataset: { key: `agents:${rid('ws', ws.id)}` },
-        onclick: () => toggleWorkspace(ws.id),
+        onclick: () => toggleWorkspace(ws.id, hostID),
       }, h('span', `${items.length} agents`), icon('chevron')), items.length, agentOpen));
       if (focused && ws.id === app.wsId && !needle) cardRows.push(...sshDropRows(ws));
       const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
@@ -1260,7 +1330,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const cache = pre ? pre.ct : rowCacheText(item);
   const word = pre ? pre.wd : rowWord(item);
   const age = pre ? pre.ag : rowAge(item);
-  const nx = pre ? pre.nx : navExtraSig([item], ws.id);
+  const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
   const key = groupSig([ws.id, ws.hostID || '', gi, lvl, selected, cache, word?.text || '', age, nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
@@ -1502,10 +1572,11 @@ function prefetchTarget(r) {
   if (id.startsWith('ws:')) return { key: id, ws };
   return null;
 }
-function toggleWorkspace(id) {
+function toggleWorkspace(id, hostID = activeHostID()) {
   if (renaming?.composing || renaming?.cancelOnBlur) renaming = null;
-  if (collapsedWorkspaces().has(id)) collapsedWorkspaces().delete(id); else collapsedWorkspaces().add(id);
-  saveCollapsedWorkspaces(); render();
+  const set = collapsedWorkspaces(hostID);
+  if (set.has(id)) set.delete(id); else set.add(id);
+  saveCollapsedWorkspaces(hostID); render();
 }
 
 // `sig` is what the row's handlers captured that the DOM does not show (patchChildren keeps the row only if it matches).

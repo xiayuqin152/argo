@@ -108,6 +108,8 @@ export class AgentRail {
     this.nav = null;             // {index, top}: the turn the last jump landed on, the viewport it left
     this.hintUntil = 0;          // read hint armed until (ms), 0 = not armed
     this.hintCheck = 0;
+    this.revealRaf = 0;
+    this.revealSeq = 0;
 
     this.status = h('div.sr-only', { role: 'status', 'aria-live': 'polite' });
     this.preview = h('div.agent-rail-preview', { hidden: true });
@@ -566,6 +568,7 @@ export class AgentRail {
   // LRU release disposes the pane's xterm; drop every reference so the rail
   // cannot keep up to 5,000 rows of scrollback alive until the next revive.
   releaseTerm() {
+    this.cancelReveal();
     for (const off of this.termHooks) off.dispose();
     this.termHooks = [];
     this.termRef = null;
@@ -647,6 +650,14 @@ export class AgentRail {
     this.highlight = null;
   }
 
+  cancelReveal() {
+    this.revealSeq++;
+    if (this.revealRaf) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.revealRaf);
+      this.revealRaf = 0;
+    }
+  }
+
   // Scroll the pane's own xterm so `row` is on screen, then mark that row for
   // a moment. The marker follows the row if the buffer shifts or reflows.
   jumpTo(row) {
@@ -654,21 +665,24 @@ export class AgentRail {
     if (!term || !Number.isInteger(row) || row < 0) return false;
     const buf = term.buffer.active;
     if (!buf || buf.type !== 'normal' || row >= buf.length) return false;
+    this.cancelReveal();
+    const seq = this.revealSeq;
     term.scrollToLine(row);
     // A reflow can leave xterm's scrollable maximum stale for a frame, so a
     // single scrollToLine may land halfway. Re-issue the same target (never a
     // different row) for a few frames until the row is actually visible.
     const reveal = (tries) => {
-      if (this.pane.term !== term) return;
+      this.revealRaf = 0;
+      if (this.disposed || seq !== this.revealSeq || this.pane.term !== term) return;
       const b = term.buffer.active;
       if (!b || b.type !== 'normal') return;
       const top = b.viewportY;
       if (row >= top && row < Math.min(b.length, top + term.rows)) return;
       if (tries <= 0) return;
       term.scrollToLine(row);
-      requestAnimationFrame(() => reveal(tries - 1));
+      this.revealRaf = requestAnimationFrame(() => reveal(tries - 1));
     };
-    requestAnimationFrame(() => reveal(3));
+    this.revealRaf = requestAnimationFrame(() => reveal(3));
     this.clearHighlight();
     const marker = term.registerMarker(row - (buf.baseY + buf.cursorY));
     if (!marker) return true; // the scroll happened; only the flash is missing
@@ -736,6 +750,7 @@ export class AgentRail {
     const ref = nav ?? (buf.viewportY === buf.baseY ? buf.baseY + buf.cursorY : buf.viewportY);
     const r = stepTurn(rows, ref, dir);
     if (r.bottom) {
+      this.cancelReveal();
       this.nav = null;
       term.scrollToBottom();
       this.announce('已回到底部');
@@ -764,7 +779,9 @@ export class AgentRail {
   }
 
   scheduleHintCheck() {
-    if (this.hintCheck || this.pane.syncing) return;
+    if (!this.hintUntil || this.disposed || !this.visible || this.pane.syncing) return;
+    this.syncTermHooks();
+    if (this.hintCheck) return;
     this.hintCheck = setTimeout(() => { this.hintCheck = 0; this.checkHint(); }, 250);
   }
 
@@ -807,6 +824,7 @@ export class AgentRail {
 
   hideHint() {
     this.hintUntil = 0;
+    if (this.hintCheck) { clearTimeout(this.hintCheck); this.hintCheck = 0; }
     if (this.hintEl && !this.hintEl.hidden) this.hintEl.hidden = true;
   }
 
@@ -915,6 +933,7 @@ export class AgentRail {
     clearTimeout(this.leaveTimer);
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelReveal();
     clearTimeout(this.loadTimer);
     this.loadCtl?.abort();
     this.loadCtl = null;

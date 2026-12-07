@@ -4,8 +4,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
 const Module = require('node:module');
 const path = require('node:path');
+const { EventEmitter: NodeEventEmitter } = require('node:events');
 const model = require('../review-model');
 
 function fakeVscode() {
@@ -54,7 +58,7 @@ function fakeVscode() {
       async showInformationMessage(...a) { this.infos.push(a); },
       async showErrorMessage(...a) { this.errors.push(a); },
       async showInputBox() { return this.inputResult; },
-      createTreeView: () => ({ dispose() {}, onDidChangeVisibility: () => ({ dispose() {} }) }),
+      createTreeView: () => ({ dispose() {}, onDidChangeVisibility: () => ({ dispose() {} }), onDidChangeCheckboxState: () => ({ dispose() {} }) }),
       onDidChangeWindowState: () => ({ dispose() {} }),
     },
   };
@@ -1485,4 +1489,505 @@ test('setViewed fires changed immediately on checkbox toggle, rolls back on erro
   await rv.markViewedAndNext();
   assert.equal(rv.groups[0].viewed.has('z.go'), true);
   assert.equal(fires, 1, 'markViewedAndNext fires changed once');
+});
+
+test('VSC-01: canonicalizes symlinked workspaces across ReviewView, deleted git: URIs, file symlinks, gitRepoFor, and openChanges/diffFile', async (t) => {
+  const dir = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), 'loom-vsc01-')));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+
+  const realRepo = path.join(dir, 'real', 'repo');
+  const linkRepo = path.join(dir, 'link', 'repo');
+  await fsp.mkdir(path.join(realRepo, 'src'), { recursive: true });
+  await fsp.mkdir(path.dirname(linkRepo), { recursive: true });
+  await fsp.symlink(realRepo, linkRepo);
+  await fsp.writeFile(path.join(realRepo, 'src', 'a.go'), 'package src\nfunc A() {}\n');
+  await fsp.writeFile(path.join(realRepo, 'src', 'target.go'), 'package src\n');
+  // Tracked intra-repo file symlink: must keep its repo-relative path 'src/alias.go'.
+  await fsp.symlink('target.go', path.join(realRepo, 'src', 'alias.go'));
+
+  const vscode = fakeVscode();
+  let wsFoldersChanged;
+  vscode.workspace.onDidChangeWorkspaceFolders = (fn) => { wsFoldersChanged = fn; return { dispose() {} }; };
+  vscode.TabInputText = class { constructor(uri) { this.uri = uri; } };
+  vscode.TabInputTextDiff = class { constructor(original, modified) { this.original = original; this.modified = modified; } };
+  const reviewMod = loadReview(vscode);
+  const { resolveCanonicalDir, canonicalFile } = reviewMod;
+
+  // 1) resolveCanonicalDir bounded cache (512 cap), ENOENT/ENOTDIR walk-up without negative-caching, synthetic fallback.
+  const cache = new Map();
+  assert.equal(resolveCanonicalDir(linkRepo, cache), realRepo);
+  assert.equal(resolveCanonicalDir(path.join(linkRepo, 'deleted', 'nested'), cache), path.join(realRepo, 'deleted', 'nested'));
+  assert.equal(cache.has(path.join(linkRepo, 'deleted')), false, 'missing ENOENT segments are never negative-cached');
+  // ENOTDIR: path through an existing regular file walks up cleanly.
+  assert.equal(resolveCanonicalDir(path.join(linkRepo, 'src', 'a.go', 'child'), cache), path.join(realRepo, 'src', 'a.go', 'child'));
+  assert.equal(resolveCanonicalDir('relative/path', cache), 'relative/path');
+  assert.equal(resolveCanonicalDir('/synthetic/does/not/exist', cache), '/synthetic/does/not/exist');
+  assert.equal(resolveCanonicalDir('///', cache), '/', 'multi-slash root normalizes to / instead of cwd');
+  assert.equal(canonicalFile('///', cache), '/', 'canonicalFile multi-slash root normalizes to /');
+  // Cap at 512 entries.
+  const bigCache = new Map();
+  for (let i = 0; i < 600; i++) bigCache.set(`/k/${i}`, `/v/${i}`);
+  resolveCanonicalDir(linkRepo, bigCache);
+  assert.equal(bigCache.size, 512, 'canon cache is capped at 512 entries');
+
+  // 2) knownRepos collapsing + loadNotes single fetch + dedup by n.id.
+  const d = deps();
+  const openedRepos = [];
+  const toGitCalls = [];
+  const gitMock = {
+    repositories: [{
+      rootUri: { fsPath: linkRepo },
+      getRefs: async () => [{ name: 'main', type: 0 }],
+    }],
+    openRepository: async (u) => { openedRepos.push(u.fsPath); return null; },
+    toGitUri: (u, ref) => {
+      toGitCalls.push({ fsPath: u.fsPath, ref });
+      return { scheme: 'git', fsPath: u.fsPath, query: JSON.stringify({ path: u.fsPath, ref }), toString: () => `git:${u.fsPath}?${ref}` };
+    },
+    onDidOpenRepository: () => ({ dispose() {} }),
+  };
+  d.gitAPI = async () => gitMock;
+  const rvSubs = [];
+  const rv = reviewMod.activate({ subscriptions: rvSubs }, d);
+  t.after(() => { for (const s of rvSubs) s?.dispose?.(); rv.dispose(); });
+  rv.git = gitMock;
+  const BASE = 'b'.repeat(40), HEAD = 'h'.repeat(40);
+  rv.groups = [{
+    repo: realRepo,
+    name: 'repo',
+    compare: { kind: 'branch', repo: realRepo, base: BASE, head: HEAD },
+    files: [{ path: 'src/a.go', status: 'M' }, { path: 'src/alias.go', status: 'M' }, { path: 'deleted/old.go', status: 'D' }],
+    unchanged: [],
+    viewed: new Set(),
+  }];
+  assert.deepEqual(rv.knownRepos(), [realRepo], 'symlinked git repo and canonical group repo collapse into one');
+
+  const noteCalls = [];
+  const n1 = { id: 'n1', repo: realRepo, path: 'src/a.go', ref: '', side: 'new', startLine: 2, endLine: 2, status: 'pending', messages: [{ author: 'user', body: 'hi' }] };
+  const nAlias = { id: 'n-alias', repo: realRepo, path: 'src/alias.go', ref: '', side: 'new', startLine: 1, endLine: 1, status: 'pending', messages: [{ author: 'user', body: 'symlink file' }] };
+  const nDel = { id: 'n-del', repo: realRepo, path: 'deleted/old.go', ref: BASE, side: 'old', startLine: 1, endLine: 1, status: 'pending', messages: [{ author: 'user', body: 'deleted' }] };
+  rv.client.notes = async (repo) => {
+    noteCalls.push(repo);
+    // Intentionally return a duplicate id to verify dedup.
+    return [n1, { ...n1 }, nAlias, nDel];
+  };
+  await rv.loadNotes();
+  assert.deepEqual(noteCalls, [realRepo], 'loadNotes fetches once for collapsed repo');
+  assert.deepEqual(rv.notes.map((n) => n.id), ['n1', 'n-alias', 'n-del'], 'loadNotes deduplicates by n.id');
+
+  // 3) docInfo, provideCommentingRanges, renderComments (anchored to original doc.uri), createFrom (MR draft!), reanchor, currentFile, onNotesChanged.
+  const linkDoc = { uri: { scheme: 'file', fsPath: path.join(linkRepo, 'src', 'a.go'), toString: () => 'file://' + path.join(linkRepo, 'src', 'a.go') }, lineCount: 10, lineAt: () => ({ text: 'line' }) };
+  const aliasDoc = { uri: { scheme: 'file', fsPath: path.join(linkRepo, 'src', 'alias.go'), toString: () => 'file://' + path.join(linkRepo, 'src', 'alias.go') }, lineCount: 10, lineAt: () => ({ text: 'line' }) };
+  const deletedGitDoc = {
+    uri: {
+      scheme: 'git',
+      fsPath: path.join(linkRepo, 'deleted', 'old.go'),
+      query: JSON.stringify({ path: path.join(linkRepo, 'deleted', 'old.go'), ref: BASE }),
+      toString: () => `git:${path.join(linkRepo, 'deleted', 'old.go')}?${BASE}`,
+    },
+    lineCount: 10,
+    lineAt: () => ({ text: 'line' }),
+  };
+
+  assert.deepEqual(rv.docInfo(linkDoc), { abs: path.join(realRepo, 'src', 'a.go'), repo: realRepo, rel: 'src/a.go', ref: '', side: 'new' });
+  assert.deepEqual(rv.docInfo(aliasDoc), { abs: path.join(realRepo, 'src', 'alias.go'), repo: realRepo, rel: 'src/alias.go', ref: '', side: 'new' }, 'intra-repo tracked file symlink preserved');
+  assert.deepEqual(rv.docInfo(deletedGitDoc), { abs: path.join(realRepo, 'deleted', 'old.go'), repo: realRepo, rel: 'deleted/old.go', ref: BASE, side: 'old' }, 'deleted git: path resolves symlinked workspace root');
+  assert.equal(rv.provideCommentingRanges(linkDoc).length, 1);
+  assert.equal(rv.provideCommentingRanges(deletedGitDoc).length, 1);
+
+  const createdThreads = [];
+  rv.controller = { createCommentThread: (uri, range, comments) => { const th = { uri, range, comments, dispose() {} }; createdThreads.push(th); return th; } };
+  vscode.workspace.textDocuments = [linkDoc, aliasDoc, deletedGitDoc];
+  rv.renderComments();
+  assert.equal(createdThreads.length, 3);
+  assert.equal(createdThreads[0].uri, linkDoc.uri, 'CommentThread stays anchored to original symlinked doc.uri');
+  assert.equal(createdThreads[1].uri, aliasDoc.uri, 'file symlink CommentThread anchored to original doc.uri');
+  assert.equal(createdThreads[2].uri, deletedGitDoc.uri, 'deleted git: CommentThread anchored to original doc.uri');
+
+  // createFrom on symlinked doc matches canonical MR repo.
+  rv.mr = { url: 'https://code.example.com/g/r/merge_requests/9', repo: realRepo, head: HEAD };
+  let createdBody = null;
+  rv.client.createNote = async (body) => { createdBody = body; return { id: 'created-1' }; };
+  await rv.createFrom({ uri: linkDoc.uri, range: new vscode.Range(1, 0, 1, 0), dispose() {} }, 'draft');
+  assert.equal(createdBody.repo, realRepo);
+  assert.equal(createdBody.path, 'src/a.go');
+  assert.equal(createdBody.mr, rv.mr.url, 'MR draft recognized across symlinked workspace');
+
+  // reanchor works when active editor is opened through symlinked workspace.
+  vscode.window.activeTextEditor = { document: linkDoc, selection: new vscode.Range(4, 0, 5, 3) };
+  let reanchored = null;
+  rv.client.updateNote = async (id, patch) => { reanchored = { id, patch }; };
+  await rv.reanchor('n1');
+  assert.deepEqual(reanchored, { id: 'n1', patch: { reanchor: { startLine: 5, endLine: 6 } } });
+
+  // currentFile matches symlinked active tab back to canonical group.
+  vscode.window.tabGroups = { activeTabGroup: { activeTab: { input: new vscode.TabInputText(linkDoc.uri) } } };
+  assert.deepEqual(rv.currentFile(), { repo: realRepo, path: 'src/a.go' });
+
+  // onNotesChanged matches symlinked repo push against canonical knownRepos.
+  let reloadCalls = 0;
+  rv.reloadNotesSoon = () => { reloadCalls++; };
+  rv.onNotesChanged(linkRepo, 'updated');
+  assert.equal(reloadCalls, 1);
+
+  // refNames matches symlinked git repo when given canonical repo path.
+  assert.deepEqual(await rv.refNames(realRepo), [{ label: 'main', description: '分支' }]);
+
+  // 4) resources() / revealNote() / search() match symlinked git.repositories without re-calling openRepository
+  // and root git.toGitUri under matched r.rootUri.fsPath.
+  const [, left, right] = await rv.resources(rv.groups[0], { path: 'src/a.go', status: 'M' });
+  assert.equal(openedRepos.length, 0, 'resources() must not re-call openRepository for symlink-matched repo');
+  assert.equal(left.fsPath, path.join(linkRepo, 'src', 'a.go'), 'left git: URI rooted under matched symlink r.rootUri.fsPath');
+  assert.equal(right.fsPath, path.join(linkRepo, 'src', 'a.go'), 'right git: URI rooted under matched symlink r.rootUri.fsPath');
+
+  let openedNoteUri = null;
+  vscode.workspace.openTextDocument = async (u) => { openedNoteUri = u; return { uri: u, lineCount: 10, lineAt: () => ({ text: 'x' }) }; };
+  let shownSearchUri = null;
+  vscode.window.showTextDocument = async (u) => { shownSearchUri = u; };
+  await rv.revealNote('n-del');
+  assert.equal(openedRepos.length, 0, 'revealNote() must not re-call openRepository');
+  assert.equal(openedNoteUri.fsPath, path.join(linkRepo, 'deleted', 'old.go'), 'revealNote() roots git: URI under matched symlink root');
+
+  // search() matches symlinked git.repositories without re-calling openRepository and roots git: URI under linkRepo.
+  vscode.window.inputResult = 'func A';
+  rv.client.grep = async () => ({ matches: [{ path: 'src/a.go', line: 2, text: 'func A() {}' }] });
+  vscode.window.showQuickPick = async (items) => items[0];
+  await rv.search();
+  assert.equal(openedRepos.length, 0, 'search() must not re-call openRepository');
+  assert.equal(shownSearchUri.fsPath, path.join(linkRepo, 'src', 'a.go'), 'search() roots git: URI under matched symlink root');
+
+  // Cache clears on onDidChangeWorkspaceFolders and refresh(true).
+  assert.ok(rv.canonCache.size > 0);
+  wsFoldersChanged();
+  assert.equal(rv.canonCache.size, 0, 'onDidChangeWorkspaceFolders clears canonCache');
+  rv.canonicalDir(linkRepo);
+  assert.ok(rv.canonCache.size > 0);
+  rv.client.files = async () => ({ compare: rv.groups[0].compare, files: [], totals: { files: 0, added: 0, removed: 0, prod: {}, test: {} } });
+  rv.client.viewed = async () => ({ paths: [] });
+  await rv.refresh(true);
+  // refresh(true) cleared cache before running (may repopulate during loadNotes); explicitly check cache clear on dispose.
+  rv.dispose();
+  assert.equal(rv.canonCache.size, 0, 'dispose() clears canonCache');
+
+  // 5) extension.js openChanges & diffFile with symlinked git.repositories + canonical loomd paths.
+  const extVscode = fakeVscode();
+  const extExecuted = [];
+  const extOpenedRepos = [];
+  const extGitUris = [];
+  const changeUri = { scheme: 'file', fsPath: path.join(linkRepo, 'src', 'a.go'), toString: () => 'file://' + path.join(linkRepo, 'src', 'a.go') };
+  const extGit = {
+    repositories: [{
+      rootUri: { fsPath: linkRepo },
+      state: { indexChanges: [], workingTreeChanges: [{ uri: changeUri, status: 5 }], untrackedChanges: [] },
+    }],
+    openRepository: async (u) => { extOpenedRepos.push(u.fsPath); return null; },
+    toGitUri: (u, ref) => { extGitUris.push({ fsPath: u.fsPath, ref }); return { scheme: 'git', fsPath: u.fsPath, toString: () => `git:${u.fsPath}?${ref}` }; },
+    onDidOpenRepository: () => ({ dispose() {} }),
+  };
+  extVscode.extensions = { getExtension: () => ({ isActive: true, exports: { enabled: true, getAPI: () => extGit } }) };
+  extVscode.commands.executeCommand = async (...args) => { extExecuted.push(args); };
+  extVscode.window.createOutputChannel = () => ({ appendLine() {}, dispose() {} });
+  extVscode.window.onDidChangeTextEditorSelection = () => ({ dispose() {} });
+  extVscode.window.onDidChangeActiveTextEditor = () => ({ dispose() {} });
+  extVscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: linkRepo } }];
+  extVscode.workspace.onDidChangeWorkspaceFolders = () => ({ dispose() {} });
+  extVscode.workspace.registerTextDocumentContentProvider = () => ({ dispose() {} });
+  extVscode.workspace.registerFileSystemProvider = () => ({ dispose() {} });
+  extVscode.TextEditorSelectionChangeKind = { Keyboard: 1, Mouse: 2 };
+  extVscode.CodeActionKind = { QuickFix: 'quickfix' };
+  extVscode.languages = {
+    registerWorkspaceSymbolProvider: () => ({ dispose() {} }),
+    registerDefinitionProvider: () => ({ dispose() {} }),
+    registerDocumentSymbolProvider: () => ({ dispose() {} }),
+    registerCodeActionsProvider: () => ({ dispose() {} }),
+    createDiagnosticCollection: () => ({ clear() {}, set() {}, dispose() {} }),
+  };
+  extVscode.Uri = class Uri { static file(p) { return Object.assign(new Uri(), { scheme: 'file', fsPath: p, toString: () => 'file://' + p }); } };
+
+  const sock = new NodeEventEmitter();
+  sock.setEncoding = () => {};
+  const extSent = [];
+  sock.write = (line) => extSent.push(JSON.parse(line));
+  sock.destroy = () => {};
+  const origLoad = Module._load;
+  const origSocketEnv = process.env.LOOM_BRIDGE_SOCKET;
+  process.env.LOOM_BRIDGE_SOCKET = '/fake-vsc01.sock';
+  Module._load = function (req, parent, isMain) {
+    if (req === 'vscode') return extVscode;
+    if (req === 'net') return { createConnection: () => sock };
+    return origLoad.call(this, req, parent, isMain);
+  };
+  let extMod;
+  const extSubs = [];
+  try {
+    for (const k of Object.keys(require.cache)) {
+      if (k.includes(`${path.sep}loom-bridge${path.sep}`)) delete require.cache[k];
+    }
+    extMod = require('../extension');
+    await extMod.activate({ subscriptions: extSubs, extensionUri: {} });
+  } finally {
+    Module._load = origLoad;
+    if (origSocketEnv === undefined) delete process.env.LOOM_BRIDGE_SOCKET;
+    else process.env.LOOM_BRIDGE_SOCKET = origSocketEnv;
+  }
+  t.after(() => { for (const s of extSubs) s?.dispose?.(); extMod.deactivate(); });
+  sock.emit('connect');
+  sock.emit('data', JSON.stringify({ id: 1, type: 'changed', path: realRepo }) + '\n');
+  sock.emit('data', JSON.stringify({ id: 2, type: 'diff', path: path.join(realRepo, 'src', 'a.go') }) + '\n');
+  await sleep(20);
+  assert.equal(extOpenedRepos.length, 0, 'openChanges matches symlinked git repo without openRepository');
+  assert.equal(extExecuted.some((c) => c[0] === 'vscode.changes'), true, 'openChanges opened vscode.changes');
+  const diffCall = extExecuted.find((c) => c[0] === 'vscode.diff');
+  assert.ok(diffCall, 'diffFile executed vscode.diff');
+  assert.equal(diffCall[1].fsPath, path.join(linkRepo, 'src', 'a.go'), 'diffFile rebased git.toGitUri onto matched symlink root');
+  assert.equal(extGitUris.at(-1).fsPath, path.join(linkRepo, 'src', 'a.go'));
+});
+
+test('VSC-06: onDidSaveDocument scopes refreshes to visible live-compared repos and note-bearing files, and hiding cancels pending refresh', async (t) => {
+  const dir = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), 'loom-vsc06-')));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const realRepo = path.join(dir, 'real', 'repo');
+  const linkRepo = path.join(dir, 'link', 'repo');
+  const siblingRepo = path.join(dir, 'real', 'repo-other');
+  await fsp.mkdir(path.join(realRepo, 'src'), { recursive: true });
+  await fsp.mkdir(path.dirname(linkRepo), { recursive: true });
+  await fsp.mkdir(siblingRepo, { recursive: true });
+  await fsp.symlink(realRepo, linkRepo);
+
+  const { rv } = view();
+  t.after(() => rv.dispose());
+  rv.view = { visible: false };
+  rv.groups = [{
+    repo: realRepo,
+    name: 'repo',
+    compare: { kind: 'worktree', repo: realRepo, base: 'b'.repeat(40), head: '' },
+    files: [{ path: 'src/a.go', status: 'M' }],
+    unchanged: [],
+    viewed: new Set(),
+  }];
+  rv.notes = [{ id: 'n1', repo: realRepo, path: 'src/noted.go', startLine: 1, endLine: 1, status: 'pending', messages: [] }];
+
+  let scheduled = 0, noteReloads = 0;
+  rv.scheduleRefresh = () => { scheduled++; };
+  rv.reloadNotesSoon = () => { noteReloads++; };
+
+  const doc = (fsPath, scheme = 'file') => ({ uri: { scheme, fsPath } });
+
+  // 1) Hidden view: save inside live repo without notes -> 0 refresh, 0 note reloads.
+  rv.onDidSaveDocument(doc(path.join(realRepo, 'src', 'a.go')));
+  assert.deepEqual([scheduled, noteReloads], [0, 0]);
+
+  // Hidden view: save on a file carrying a note (via canonical OR symlinked path) -> reloadNotesSoon only.
+  rv.onDidSaveDocument(doc(path.join(linkRepo, 'src', 'noted.go')));
+  assert.deepEqual([scheduled, noteReloads], [0, 1]);
+
+  // 2) Visible view: non-file URIs are ignored completely.
+  rv.view.visible = true;
+  rv.onDidSaveDocument(doc(path.join(realRepo, 'src', 'a.go'), 'untitled'));
+  rv.onDidSaveDocument(doc(path.join(realRepo, 'src', 'a.go'), 'git'));
+  assert.deepEqual([scheduled, noteReloads], [0, 1]);
+
+  // Visible view: save inside live-compared repo (canonical AND symlinked) triggers scheduleRefresh.
+  rv.onDidSaveDocument(doc(path.join(realRepo, 'src', 'a.go')));
+  assert.deepEqual([scheduled, noteReloads], [1, 1]);
+  rv.onDidSaveDocument(doc(path.join(linkRepo, 'src', 'a.go'), 'vscode-remote'));
+  assert.deepEqual([scheduled, noteReloads], [2, 1]);
+
+  // Visible view: sibling prefix (/real/repo-other/x.go) does NOT match /real/repo!
+  rv.onDidSaveDocument(doc(path.join(siblingRepo, 'x.go')));
+  assert.deepEqual([scheduled, noteReloads], [2, 1], 'sibling prefix must not match live repo');
+
+  // Visible view with fixed (non-live) comparison: no scheduleRefresh, only reloadNotesSoon for note-bearing file.
+  rv.groups[0].compare = { kind: 'refs', repo: realRepo, base: 'a'.repeat(40), head: 'c'.repeat(40), headRef: 'feat' };
+  rv.onDidSaveDocument(doc(path.join(realRepo, 'src', 'a.go')));
+  assert.deepEqual([scheduled, noteReloads], [2, 1]);
+  rv.onDidSaveDocument(doc(path.join(linkRepo, 'src', 'noted.go')));
+  assert.deepEqual([scheduled, noteReloads], [2, 2]);
+
+  // 3) Real scheduleRefresh + hiding cancels pending refreshTimer and clears refreshAgain.
+  const { rv: rv2 } = view();
+  t.after(() => rv2.dispose());
+  rv2.view = { visible: true };
+  rv2.groups = [{
+    repo: realRepo,
+    name: 'repo',
+    compare: { kind: 'worktree', repo: realRepo, base: 'b'.repeat(40), head: '' },
+    files: [],
+    unchanged: [],
+    viewed: new Set(),
+  }];
+  let autoCalls = 0;
+  rv2.autoRefresh = () => { autoCalls++; };
+  rv2.scheduleRefresh();
+  assert.ok(rv2.refreshTimer, 'visible view schedules refreshTimer');
+  rv2.refreshAgain = true;
+  rv2.view.visible = false;
+  rv2.onVisible();
+  assert.equal(rv2.refreshTimer, null, 'hiding cancels pending refreshTimer');
+  assert.equal(rv2.refreshAgain, false, 'hiding clears refreshAgain');
+  // Hidden view refuses to schedule new refreshes.
+  rv2.scheduleRefresh();
+  assert.equal(rv2.refreshTimer, null);
+  assert.equal(autoCalls, 0);
+});
+
+test('VSC-08: activate() + openFromPage avoids visibility refresh race, reveals pendingNote across preemption, and reveals outdated notes at line 1', async (t) => {
+  // 1) openFromPage(agent + note) when sidebar starts hidden: focus triggers onDidChangeVisibility,
+  // but must NOT launch a competing refresh() or drop revealNote().
+  const vscode = fakeVscode();
+  let visListener;
+  const fakeView = {
+    visible: false,
+    dispose() {},
+    onDidChangeVisibility: (fn) => { visListener = fn; return { dispose() {} }; },
+    onDidChangeCheckboxState: () => ({ dispose() {} }),
+  };
+  vscode.window.createTreeView = () => fakeView;
+  vscode.commands.executeCommand = async (cmd) => {
+    if (cmd === 'loom.review.focus') {
+      fakeView.visible = true;
+      visListener?.({ visible: true });
+    }
+  };
+  const reviewMod = loadReview(vscode);
+  const d = deps();
+  d.gitAPI = async () => ({ repositories: [], onDidOpenRepository: () => ({ dispose() {} }), toGitUri: (u, r) => ({ ...u, ref: r }) });
+  const rvSubs = [];
+  const rv = reviewMod.activate({ subscriptions: rvSubs }, d);
+  t.after(() => { for (const s of rvSubs) s?.dispose?.(); rv.dispose(); });
+
+  let fileCalls = 0;
+  let releaseFiles;
+  rv.client.files = async (repo, spec) => {
+    fileCalls++;
+    assert.equal(spec.kind, 'agent', 'no competing worktree diff launched by visibility');
+    await new Promise((r) => { releaseFiles = r; });
+    return { compare: { kind: 'agent', repo, base: 'b'.repeat(40), head: '' }, files: [{ path: 'a.go', status: 'M' }], totals: { files: 1, added: 1, removed: 0, prod: {}, test: {} } };
+  };
+  rv.client.viewed = async () => ({ paths: [] });
+  rv.client.notes = async () => [{ id: 'target-note', repo: '/w/r', path: 'a.go', ref: '', startLine: 20, endLine: 20, outdated: true, status: 'pending', messages: [{ body: 'old' }] }];
+
+  const revealed = [];
+  const shownSelections = [];
+  vscode.workspace.openTextDocument = async (uri) => ({ uri, lineCount: 40, lineAt: (i) => ({ text: `line ${i}` }) });
+  vscode.window.showTextDocument = async (doc, opts) => { shownSelections.push({ path: doc.uri.fsPath, line: opts.selection.start.line + 1 }); };
+  const origReveal = rv.revealNote.bind(rv);
+  rv.revealNote = async (id) => { revealed.push(id); return origReveal(id); };
+
+  await rv.openFromPage({ type: 'review', mode: 'agent', run: 'r1', repo: '/w/r', note: 'target-note' });
+  assert.equal(fileCalls, 1, 'visibility change did not trigger a competing refresh');
+  releaseFiles();
+  await sleep(20);
+  assert.deepEqual(revealed, ['target-note'], 'pending note revealed once');
+  assert.deepEqual(shownSelections, [{ path: '/w/r/a.go', line: 1 }], 'outdated note reveals at line 1 instead of stale startLine 20');
+
+  // 2) openFromPage(mr) when sidebar starts hidden: launches ZERO worktree diffs during openMR.
+  const vscode2 = fakeVscode();
+  let visListener2;
+  const fakeView2 = { visible: false, dispose() {}, onDidChangeVisibility: (fn) => { visListener2 = fn; return { dispose() {} }; }, onDidChangeCheckboxState: () => ({ dispose() {} }) };
+  vscode2.window.createTreeView = () => fakeView2;
+  vscode2.commands.executeCommand = async (cmd) => {
+    if (cmd === 'loom.review.focus') { fakeView2.visible = true; visListener2?.({ visible: true }); }
+  };
+  const reviewMod2 = loadReview(vscode2);
+  const rv2Subs = [];
+  const rv2 = reviewMod2.activate({ subscriptions: rv2Subs }, {
+    ...deps(),
+    gitAPI: async () => ({ repositories: [], onDidOpenRepository: () => ({ dispose() {} }), toGitUri: (u) => u }),
+  });
+  t.after(() => { for (const s of rv2Subs) s?.dispose?.(); rv2.dispose(); });
+
+  const diffKinds = [];
+  let releaseOpenMR;
+  rv2.client.openMR = () => new Promise((r) => { releaseOpenMR = r; });
+  rv2.client.files = async (repo, spec) => {
+    diffKinds.push(spec.kind);
+    return { compare: { kind: spec.kind, repo, base: 'b'.repeat(40), head: 'h'.repeat(40) }, files: [], totals: { files: 0, added: 0, removed: 0, prod: {}, test: {} } };
+  };
+  rv2.client.mrComments = async () => ({ identity: 'u', data: { threads: [], review_notes: [] } });
+  rv2.client.mrFileReview = async () => ({ identity: 'u', files: [] });
+  rv2.client.notes = async () => [];
+
+  await rv2.openFromPage({ type: 'review', kind: 'mr', mr: 'https://code.example.com/a/b/merge_requests/7' });
+  assert.deepEqual(diffKinds, [], 'openMR + focus launches zero wasted worktree diffs while MR metadata loads');
+  releaseOpenMR({
+    ref: { url: 'https://code.example.com/a/b/merge_requests/7' },
+    info: { title: 'T', headCommit: 'h'.repeat(40), sourceBranch: 's', targetBranch: 't' },
+    raw: {}, repo: '/w/r', spec: { kind: 'mr', base: 'b'.repeat(40), head: 'h'.repeat(40) }, identity: 'u',
+  });
+  await sleep(20);
+  assert.deepEqual(diffKinds, ['mr'], 'only the MR comparison ran');
+
+  // 3) Preempting same-openSeq refresh() still reveals pendingNote at the end of the winning refresh.
+  const { rv: rv3 } = view();
+  t.after(() => rv3.dispose());
+  let round = 0;
+  let releaseFirst, releaseSecond;
+  rv3.client.files = (repo) => new Promise((r) => {
+    const res = { compare: { kind: 'agent', repo, base: 'b'.repeat(40), head: '' }, files: [], totals: { files: 0, added: 0, removed: 0, prod: {}, test: {} } };
+    if (++round === 1) releaseFirst = () => r(res);
+    else releaseSecond = () => r(res);
+  });
+  rv3.client.viewed = async () => ({ paths: [] });
+  rv3.client.notes = async () => [{ id: 'p-note', repo: '/w/r', path: 'a.go', startLine: 3, endLine: 3, status: 'pending', messages: [] }];
+  const revealed3 = [];
+  rv3.revealNote = async (id) => { revealed3.push(id); };
+
+  await rv3.openFromPage({ type: 'review', mode: 'agent', run: 'r2', repo: '/w/r', note: 'p-note' });
+  const preempting = rv3.refresh(); // same openSeq, increments seq
+  releaseFirst();
+  await sleep(10);
+  assert.deepEqual(revealed3, [], 'preempted refresh does not reveal before winning refresh finishes');
+  releaseSecond();
+  await preempting;
+  await sleep(10);
+  assert.deepEqual(revealed3, ['p-note'], 'preempting same-openSeq refresh reveals pendingNote once');
+
+  // 4) Cancelled openMR input box does not prematurely set started = true.
+  const { vscode: v4, rv: rv4 } = view();
+  t.after(() => rv4.dispose());
+  v4.window.inputResult = undefined;
+  await rv4.openMR();
+  assert.equal(rv4.started, false, 'empty/cancelled openMR leaves started false');
+
+  // 5) openFromPage(mr) when sidebar was previously hidden with an existing live worktree comparison
+  // must NOT schedule a wasted worktree refresh on visibility change while client.openMR is in flight.
+  const vscode5 = fakeVscode();
+  let visListener5;
+  const fakeView5 = { visible: false, dispose() {}, onDidChangeVisibility: (fn) => { visListener5 = fn; return { dispose() {} }; }, onDidChangeCheckboxState: () => ({ dispose() {} }) };
+  vscode5.window.createTreeView = () => fakeView5;
+  vscode5.commands.executeCommand = async (cmd) => {
+    if (cmd === 'loom.review.focus') { fakeView5.visible = true; visListener5?.({ visible: true }); }
+  };
+  const reviewMod5 = loadReview(vscode5);
+  const rv5Subs = [];
+  const rv5 = reviewMod5.activate({ subscriptions: rv5Subs }, {
+    ...deps(),
+    gitAPI: async () => ({ repositories: [], onDidOpenRepository: () => ({ dispose() {} }), toGitUri: (u) => u }),
+  });
+  t.after(() => { for (const s of rv5Subs) s?.dispose?.(); rv5.dispose(); });
+  rv5.started = true;
+  rv5.groups = [{
+    repo: '/w/r',
+    name: 'r',
+    compare: { kind: 'worktree', repo: '/w/r', base: 'b'.repeat(40), head: '' },
+    files: [],
+    unchanged: [],
+    viewed: new Set(),
+  }];
+  let releaseOpenMR5;
+  rv5.client.openMR = () => new Promise((r) => { releaseOpenMR5 = r; });
+  rv5.client.files = async (repo, spec) => ({ compare: { kind: spec.kind, repo, base: 'b'.repeat(40), head: 'h'.repeat(40) }, files: [], totals: { files: 0, added: 0, removed: 0, prod: {}, test: {} } });
+  rv5.client.mrComments = async () => ({ identity: 'u', data: { threads: [], review_notes: [] } });
+  rv5.client.mrFileReview = async () => ({ identity: 'u', files: [] });
+  rv5.client.notes = async () => [];
+  await rv5.openFromPage({ type: 'review', kind: 'mr', mr: 'https://code.example.com/a/b/merge_requests/8' });
+  assert.equal(rv5.refreshTimer, null, 'onVisible does not schedule stale worktree refresh while openMR is in flight');
+  releaseOpenMR5({
+    ref: { url: 'https://code.example.com/a/b/merge_requests/8' },
+    info: { title: 'T2', headCommit: 'h'.repeat(40), sourceBranch: 's', targetBranch: 't' },
+    raw: {}, repo: '/w/r', spec: { kind: 'mr', base: 'b'.repeat(40), head: 'h'.repeat(40) }, identity: 'u',
+  });
+  await sleep(20);
+  assert.equal(rv5.mrOpening, 0);
 });

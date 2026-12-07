@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"loom/internal/channel"
@@ -46,12 +47,16 @@ type Service struct {
 	// (FT157-02). Empty keeps them in memory only.
 	StateDir string
 	// takes are the user's takeovers by device serial (takeover.go), loaded
-	// from StateDir on first use.
-	takeMu     sync.Mutex
-	takes      map[string]*takeover
-	takesReady bool
-	controlOn  map[string]bool
-	waitSeq    uint64
+	// from StateDir on startup (LoadTakeovers) or first use.
+	// Lock order: controlMu -> takeMu, saveMu -> takeMu (never nested with each
+	// other); takeMu guards pure in-memory state only.
+	controlMu   sync.Mutex
+	controlOn   map[string]bool
+	saveMu      sync.Mutex
+	takesLoaded atomic.Bool
+	takeMu      sync.Mutex
+	takes       map[string]*takeover
+	waitSeq     uint64
 	// now and after are the takeover clock and timer; nil is the real one.
 	now       func() time.Time
 	after     func(time.Duration, func()) *time.Timer

@@ -116,6 +116,46 @@ final class BrowserDialogTests: XCTestCase {
         XCTAssertEqual(BrowserUploadFile.cleanName("../x/y:\u{7}z"), "..xyz")
         XCTAssertEqual(BrowserUploadFile.cleanName(".."), "file")
     }
+
+    func testDialogOriginTitleAndNativeDialogWiring() throws {
+        // Standard hosts and default ports omit the port.
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 0, scheme: "https", isMainFrame: true, pageURL: nil), "example.com")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 443, scheme: "https", isMainFrame: true, pageURL: nil), "example.com")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 80, scheme: "http", isMainFrame: true, pageURL: nil), "example.com")
+
+        // Non-default ports are appended, including cross-scheme 80/443.
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 8443, scheme: "https", isMainFrame: true, pageURL: nil), "example.com:8443")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 8080, scheme: "http", isMainFrame: true, pageURL: nil), "example.com:8080")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 80, scheme: "https", isMainFrame: true, pageURL: nil), "example.com:80")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 443, scheme: "http", isMainFrame: true, pageURL: nil), "example.com:443")
+
+        // IPv6 literals are bracketed when appending non-default ports.
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "::1", port: 8080, scheme: "http", isMainFrame: true, pageURL: nil), "[::1]:8080")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "[::1]", port: 8080, scheme: "http", isMainFrame: true, pageURL: nil), "[::1]:8080")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "::1", port: 80, scheme: "http", isMainFrame: true, pageURL: nil), "::1")
+
+        // Cross-origin subframe displays its own origin, never the parent page host.
+        let parent = URL(string: "https://bank.example/dashboard")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "widget.other", port: 0, scheme: "https", isMainFrame: false, pageURL: parent), "widget.other")
+        // Opaque / sandboxed subframe never falls back to parent pageURL.
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "", port: 0, scheme: "", isMainFrame: false, pageURL: parent), "网页")
+        // Main frame may fall back to pageURL host when securityOrigin host is empty.
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "", port: 0, scheme: "", isMainFrame: true, pageURL: parent), "bank.example")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "", port: 0, scheme: "", isMainFrame: true, pageURL: URL(string: "https://bank.example:8443/x")), "bank.example:8443")
+        XCTAssertEqual(BrowserDialogOrigin.title(host: "", port: 0, scheme: "", isMainFrame: true, pageURL: URL(string: "file:///tmp/index.html")), "网页")
+
+        // Wiring check in BrowserTabs.swift.
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let uiDelegate = try LoomSource.slice(tabs, from: "// MARK: WKUIDelegate", to: "private func presentNativeAlert(")
+        XCTAssertFalse(uiDelegate.contains("page.url?.host"), "nativeDialog must never spoof Argo's shell WebView host")
+        XCTAssertTrue(uiDelegate.contains("BrowserDialogOrigin.title("))
+        let promptFn = try LoomSource.slice(uiDelegate, from: "runJavaScriptTextInputPanelWithPrompt", to: "private func dialogOriginTitle(")
+        XCTAssertTrue(promptFn.contains("alert.messageText = dialogOriginTitle(frame: frame, webView: webView)"))
+        XCTAssertTrue(promptFn.contains("guard let window = page.window, !closed else {\n            finishDialog(id, webView: webView, accepted: false)"))
+        let nativeFn = try LoomSource.slice(uiDelegate, from: "private func nativeDialog(", to: "return response")
+        XCTAssertTrue(nativeFn.contains("alert.messageText = dialogOriginTitle(frame: frame, webView: webView)"))
+        XCTAssertTrue(nativeFn.contains("guard let window = page.window, !closed else {\n            finishDialog(notice, webView: webView, accepted: false)"))
+    }
 }
 
 final class BrowserGrantPromptTests: XCTestCase {

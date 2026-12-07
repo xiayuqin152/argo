@@ -37,11 +37,103 @@ const tableCells = (line, options) => {
 //   safeURL:       an optional filter for remote image/link destinations.
 export function parseMarkdown(text, options = {}) {
   const raw = String(text || '');
-  const lines = (raw.includes('\r') ? raw.replace(/\r\n?/g, '\n') : raw).split('\n');
+  const norm = raw.includes('\r') ? raw.replace(/\r\n?/g, '\n') : raw;
+  const reuse = Array.isArray(options?.reuse) && options.reuse.length ? options.reuse : null;
+  const includeRaw = !!(options?.includeRaw || reuse);
+  const innerOptions = includeRaw || options?.prevText !== undefined
+    ? { relativeLinks: !!options.relativeLinks, images: !!options.images, ...(options.safeURL ? { safeURL: options.safeURL } : {}) }
+    : options;
   const blocks = [];
+  let startOffset = 0;
+  let reuseIdx = 0;
+  if (reuse && typeof options?.prevText === 'string' && options.prevText) {
+    const prevNorm = options.prevText.includes('\r') ? options.prevText.replace(/\r\n?/g, '\n') : options.prevText;
+    let k = 0;
+    let maxSealed = 0;
+    while (k < reuse.length) {
+      const se = reuse[k]?.sealedEnd;
+      if (!Number.isInteger(se) || se <= maxSealed || se > norm.length || se > prevNorm.length) break;
+      maxSealed = se;
+      k++;
+    }
+    if (k > 0) {
+      if (norm.slice(0, maxSealed) !== prevNorm.slice(0, maxSealed)) {
+        let lo = 0, hi = k;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          const se = reuse[mid - 1].sealedEnd;
+          if (norm.slice(0, se) === prevNorm.slice(0, se)) lo = mid;
+          else hi = mid - 1;
+        }
+        k = lo;
+        maxSealed = k > 0 ? reuse[k - 1].sealedEnd : 0;
+      }
+      for (let j = 0; j < k; j++) {
+        const entry = reuse[j];
+        blocks.push({
+          type: 'reused',
+          index: j,
+          raw: entry.raw,
+          blockType: entry.type,
+          sealedEnd: entry.sealedEnd,
+        });
+      }
+      startOffset = maxSealed;
+      reuseIdx = k;
+    }
+  }
+  const suffix = startOffset ? norm.slice(startOffset) : norm;
+  const lines = suffix.split('\n');
+  let lineStarts = null;
+  let lineEnds = null;
+  if (includeRaw) {
+    lineStarts = new Array(lines.length);
+    lineEnds = new Array(lines.length);
+    let pos = startOffset;
+    for (let li = 0; li < lines.length; li++) {
+      lineStarts[li] = pos;
+      pos += lines[li].length;
+      lineEnds[li] = pos;
+      pos += 1;
+    }
+  }
+  let canReuseSuffix = !!reuse;
+  const attachMeta = (block, startLine, endLine, sealable) => {
+    block.raw = norm.slice(lineStarts[startLine], lineEnds[endLine]);
+    block._startOff = lineStarts[startLine];
+    block._endOff = lineEnds[endLine];
+    block._sealable = sealable;
+  };
+  const tryReuse = (blockType, startLine, endLine, sealable) => {
+    if (!canReuseSuffix) return false;
+    const rawBlock = norm.slice(lineStarts[startLine], lineEnds[endLine]);
+    const prev = reuse[reuseIdx];
+    if (prev && prev.type === blockType && prev.raw === rawBlock) {
+      blocks.push({
+        type: 'reused',
+        index: reuseIdx++,
+        raw: rawBlock,
+        blockType,
+        _startOff: lineStarts[startLine],
+        _endOff: lineEnds[endLine],
+        _sealable: sealable,
+      });
+      return true;
+    }
+    canReuseSuffix = false;
+    return false;
+  };
   let para = [];
+  let paraStart = 0;
+  let paraEnd = 0;
   const flush = () => {
-    if (para.length) blocks.push({ type: 'para', inline: parseInline(para.join('\n'), options) });
+    if (para.length) {
+      if (!(includeRaw && tryReuse('para', paraStart, paraEnd, false))) {
+        const block = { type: 'para', inline: parseInline(para.join('\n'), innerOptions) };
+        if (includeRaw) attachMeta(block, paraStart, paraEnd, false);
+        blocks.push(block);
+      }
+    }
     para = [];
   };
   for (let i = 0; i < lines.length; i++) {
@@ -49,41 +141,71 @@ export function parseMarkdown(text, options = {}) {
     const fence = FENCE.exec(line);
     if (fence) {
       flush();
+      const startLine = i;
       const mark = fence[1];
       const body = [];
       i++;
       while (i < lines.length && !lines[i].trimStart().startsWith(mark)) body.push(lines[i++]);
-      blocks.push({ type: 'code', lang: fence[2] || '', text: body.join('\n') });
+      const closed = i < lines.length;
+      const endLine = closed ? i : lines.length - 1;
+      if (includeRaw && tryReuse('code', startLine, endLine, closed)) continue;
+      const block = { type: 'code', lang: fence[2] || '', text: body.join('\n') };
+      if (includeRaw) attachMeta(block, startLine, endLine, closed);
+      blocks.push(block);
       continue;
     }
     if (!line.trim()) { flush(); continue; }
     const heading = HEADING.exec(line);
-    if (heading) { flush(); blocks.push({ type: 'heading', level: heading[1].length, inline: parseInline(heading[2], options) }); continue; }
-    if (RULE.test(line)) { flush(); blocks.push({ type: 'rule' }); continue; }
+    if (heading) {
+      flush();
+      if (includeRaw && tryReuse('heading', i, i, true)) continue;
+      const block = { type: 'heading', level: heading[1].length, inline: parseInline(heading[2], innerOptions) };
+      if (includeRaw) attachMeta(block, i, i, true);
+      blocks.push(block);
+      continue;
+    }
+    if (RULE.test(line)) {
+      flush();
+      if (includeRaw && tryReuse('rule', i, i, true)) continue;
+      const block = { type: 'rule' };
+      if (includeRaw) attachMeta(block, i, i, true);
+      blocks.push(block);
+      continue;
+    }
     let quote = QUOTE.exec(line);
     if (quote) {
       flush();
+      const startLine = i;
       const body = [quote[1]];
       i++;
       while (i < lines.length && (quote = QUOTE.exec(lines[i]))) { body.push(quote[1]); i++; }
       i--;
-      blocks.push({ type: 'quote', blocks: parseMarkdown(body.join('\n'), options) });
+      if (includeRaw && tryReuse('quote', startLine, i, false)) continue;
+      const block = { type: 'quote', blocks: parseMarkdown(body.join('\n'), innerOptions) };
+      if (includeRaw) attachMeta(block, startLine, i, false);
+      blocks.push(block);
       continue;
     }
     if (line.includes('|') && i + 1 < lines.length && TABLE_RULE.test(lines[i + 1]) && lines[i + 1].includes('-')) {
       flush();
       const start = i;
-      const head = tableCells(line, options);
-      const rows = [];
       i += 2;
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) rows.push(tableCells(lines[i++], options));
-      i--;
-      blocks.push({ type: 'table', head, rows, source: lines.slice(start, i + 1).join('\n') });
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) i++;
+      const endLine = i - 1;
+      i = endLine;
+      if (includeRaw && tryReuse('table', start, endLine, false)) continue;
+      const head = tableCells(lines[start], innerOptions);
+      const rows = [];
+      for (let r = start + 2; r <= endLine; r++) rows.push(tableCells(lines[r], innerOptions));
+      const block = { type: 'table', head, rows, source: lines.slice(start, endLine + 1).join('\n') };
+      if (includeRaw) attachMeta(block, start, endLine, false);
+      blocks.push(block);
       continue;
     }
     const item = ITEM.exec(line);
     if (item && !(para.length && /^\d/.test(item[2]))) {
       flush();
+      const startLine = i;
       const ordered = /^\d/.test(item[2]);
       const items = [];
       let cur = [item[3]];
@@ -100,12 +222,33 @@ export function parseMarkdown(text, options = {}) {
       }
       i--;
       items.push(cur);
-      blocks.push({ type: 'list', ordered, start: ordered ? parseInt(item[2], 10) : 1, items: items.map((p) => parseInline(p.join('\n'), options)) });
+      if (includeRaw && tryReuse('list', startLine, i, false)) continue;
+      const block = { type: 'list', ordered, start: ordered ? parseInt(item[2], 10) : 1, items: items.map((p) => parseInline(p.join('\n'), innerOptions)) };
+      if (includeRaw) attachMeta(block, startLine, i, false);
+      blocks.push(block);
       continue;
     }
+    if (!para.length) paraStart = i;
+    paraEnd = i;
     para.push(line);
   }
   flush();
+  if (includeRaw) {
+    for (let j = 0; j < blocks.length; j++) {
+      const b = blocks[j];
+      if (b._startOff === undefined) continue;
+      if (j + 1 < blocks.length) {
+        const nextStart = blocks[j + 1]._startOff;
+        const hasBlankLine = nextStart > b._endOff + 1;
+        b.sealedEnd = (b._sealable || hasBlankLine) ? nextStart : 0;
+      } else {
+        b.sealedEnd = 0;
+      }
+      delete b._startOff;
+      delete b._endOff;
+      delete b._sealable;
+    }
+  }
   return blocks;
 }
 

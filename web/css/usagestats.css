@@ -91,6 +91,7 @@
 .us-scan { color: var(--status-warn); font-size: var(--fs-sm); }
 .us-toggle { display: inline-flex; align-items: center; gap: 4px; color: var(--muted-foreground); font-size: var(--fs-sm); cursor: pointer; user-select: none; }
 .us-toggle input { margin: 0; accent-color: var(--data-series); }
+.us-toggle input[type="checkbox"]:checked { background: var(--data-series); border-color: var(--data-series); }
 
 .us-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; align-items: end; }
 .us-days:has(> :nth-child(8)) { gap: 2px; }

@@ -23,7 +23,6 @@ import (
 	"loom/internal/agent/store"
 	"loom/internal/apierr"
 	"loom/internal/artifact"
-	"loom/internal/imageinfo"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/sessions"
@@ -220,6 +219,7 @@ var (
 	chatForegroundProcesses   = providers.ForegroundProcesses
 	chatBindManualSession     = providers.BindManualSessionWithManaged
 	chatLiveUnmanagedIdentity = (*Server).unmanagedIdentity
+	chatReadUserTurns         = sessions.ReadChatUserTurns
 )
 
 func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
@@ -301,7 +301,11 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 			}
 		}
 		if ms, ok := s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool) {
-			return chatBindManualSession(engine, procs, s.managedNativeSessions(info.CwdNow)...)
+			var managed []string
+			if engine == "claude" {
+				managed = s.managedNativeSessions(info.CwdNow)
+			}
+			return chatBindManualSession(engine, procs, managed...)
 		}); ok {
 			path = ms.Transcript
 			if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
@@ -459,7 +463,20 @@ func (s *Server) terminalUserTurns(w http.ResponseWriter, r *http.Request) {
 		writeConditionalJSON(w, r, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录", "userTurns": []sessions.ChatUserTurn{}})
 		return
 	}
-	turns, size, err := sessions.ReadChatUserTurns(r.Context(), origin.Engine, path)
+	transcriptBefore := statStamp(path)
+	autoPath := ""
+	var autoBefore fileStamp
+	if origin.Run != "" {
+		if dir, derr := store.Dir(origin.Run); derr == nil {
+			autoPath = filepath.Join(dir, store.AutoInputsFile)
+			autoBefore = statStamp(autoPath)
+		}
+	}
+	if body, etag, ok := s.userTurns.get(origin, path, transcriptBefore, autoBefore); ok {
+		writeConditionalJSONBytes(w, r, body, etag)
+		return
+	}
+	turns, size, err := chatReadUserTurns(r.Context(), origin.Engine, path)
 	if errors.Is(err, os.ErrNotExist) {
 		writeConditionalJSON(w, r, map[string]any{"waiting": "正在等待 CLI 写入原生记录", "userTurns": []sessions.ChatUserTurn{}})
 		return
@@ -471,8 +488,11 @@ func (s *Server) terminalUserTurns(w http.ResponseWriter, r *http.Request) {
 	if turns == nil {
 		turns = []sessions.ChatUserTurn{}
 	}
+	var autoErr error
 	if origin.Run != "" && len(turns) > 0 {
-		if inputs, err := store.ReadAutoInputs(origin.Run); err == nil && len(inputs) > 0 {
+		var inputs []model.AutoInput
+		inputs, autoErr = store.ReadAutoInputs(origin.Run)
+		if autoErr == nil && len(inputs) > 0 {
 			entries := make([]model.Entry, len(turns))
 			for i, t := range turns {
 				entries[i] = model.Entry{NativeID: t.NativeID, Text: t.Text}
@@ -493,12 +513,29 @@ func (s *Server) terminalUserTurns(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	source := sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: path})
-	writeConditionalJSON(w, r, map[string]any{
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(map[string]any{
 		"identity":  origin,
 		"source":    source,
 		"size":      size,
 		"userTurns": turns,
-	})
+	}); err != nil {
+		fail(w, err)
+		return
+	}
+	b := buf.Bytes()
+	etag := formatStrongETag(sha256.Sum256(b))
+	if r.Context().Err() == nil && autoErr == nil && transcriptBefore.ok && (origin.Run == "" || autoPath != "") {
+		transcriptAfter := statStamp(path)
+		var autoAfter fileStamp
+		if autoPath != "" {
+			autoAfter = statStamp(autoPath)
+		}
+		if transcriptAfter == transcriptBefore && autoAfter == autoBefore {
+			s.userTurns.put(origin, path, transcriptBefore, autoBefore, b, etag)
+		}
+	}
+	writeConditionalJSONBytes(w, r, b, etag)
 }
 
 // terminalChatImage serves either an embedded native base64 image block (Mode A:
@@ -559,18 +596,6 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := sessions.CheckCursor(transcriptPath, offset); err != nil {
-		if errors.Is(err, sessions.ErrBadCursor) {
-			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: err.Error(), Code: "bad_cursor"})
-			return
-		}
-		if errors.Is(err, os.ErrNotExist) {
-			writeError(w, http.StatusNotFound, err)
-			return
-		}
-		fail(w, err)
-		return
-	}
 	line, err := sessions.ReadRecordAt(r.Context(), transcriptPath, offset, maxChatImageRecordBytes)
 	if err != nil {
 		switch {
@@ -597,13 +622,11 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, errors.New("未找到对应图片"))
 			return
 		}
-		head := data[:min(len(data), 1<<20)]
-		kind, herr := imageinfo.Header(head)
-		if herr != nil || kind == "" || kind == "image/svg+xml" || kind != mimeType {
+		if mimeType == "" || mimeType == "image/svg+xml" {
 			writeError(w, http.StatusUnsupportedMediaType, errors.New("不是支持的栅格图片类型"))
 			return
 		}
-		w.Header().Set("Content-Type", kind)
+		w.Header().Set("Content-Type", mimeType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Disposition", "inline")
 		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")

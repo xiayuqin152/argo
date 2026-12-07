@@ -73,13 +73,19 @@ func TestRestartCatchesUpLatestMissedRoundOnce(t *testing.T) {
 		t.Fatalf("restart repeated the catch-up: starts %d notices %+v", agent2.count(), svc2.Notices())
 	}
 	// A clock rollback plus an edit can reset the cursor before the slot;
-	// the plan key still refuses a second catch-up of 10:35.
+	// the plan key still refuses a second catch-up, duplicate RunMissed, or notice.
 	svc2.mu.Lock()
 	svc2.doc.Cursors[ci.ID] = down.Add(-5 * time.Minute)
 	svc2.mu.Unlock()
 	svc2.markMissed(down.Add(30 * time.Second))
 	if agent2.count() != 0 {
 		t.Fatalf("cursor reset repeated the catch-up: %d", agent2.count())
+	}
+	if runs, _ := svc2.Runs(ci.ID, 10); len(runs) != 2 {
+		t.Fatalf("cursor reset appended duplicate missed run: %+v", runs)
+	}
+	if got := svc2.Notices(); len(got) != 1 {
+		t.Fatalf("cursor reset appended false missed notice: %+v", got)
 	}
 }
 
@@ -215,5 +221,103 @@ func TestNotifyAndCatchUpFields(t *testing.T) {
 		if _, err := f.svc.Update(item.ID, Patch{Notify: &bad}); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("level %q err = %v", bad, err)
 		}
+	}
+}
+
+func TestMarkMissedSameDaemonRollbackNoDuplicateDispatchOrNotice(t *testing.T) {
+	f := newFixture(t)
+	ci := f.createWith("同进程补跑", func(it *Item) { it.CatchUp = true })
+	plain := f.createWith("同进程普通", func(*Item) {})
+	down := f.clk.Now().Add(5 * time.Minute)
+	f.svc.markMissed(down)
+
+	if f.agent.count() != 1 || len(f.svc.Notices()) != 1 {
+		t.Fatalf("initial markMissed: starts=%d notices=%+v", f.agent.count(), f.svc.Notices())
+	}
+	// Finish the catch-up round so inflight is empty, then roll both cursors back
+	// in the SAME daemon process without restarting.
+	f.svc.mu.Lock()
+	delete(f.svc.inflight, ci.ID)
+	f.svc.doc.Cursors[ci.ID] = down.Add(-5 * time.Minute)
+	f.svc.doc.Cursors[plain.ID] = down.Add(-5 * time.Minute)
+	f.svc.mu.Unlock()
+
+	f.svc.markMissed(down.Add(30 * time.Second))
+	if f.agent.count() != 1 {
+		t.Fatalf("same-daemon markMissed re-dispatched catch-up: starts=%d", f.agent.count())
+	}
+	if runs, _ := f.svc.Runs(ci.ID, 10); len(runs) != 2 {
+		t.Fatalf("same-daemon markMissed duplicated ci runs: %+v", runs)
+	}
+	if runs, _ := f.svc.Runs(plain.ID, 10); len(runs) != 1 {
+		t.Fatalf("same-daemon markMissed duplicated plain runs: %+v", runs)
+	}
+	if len(f.svc.Notices()) != 1 {
+		t.Fatalf("same-daemon markMissed duplicated notice: %+v", f.svc.Notices())
+	}
+
+	// Rolling back again and running Tick must also refuse the already-seen slot.
+	f.svc.mu.Lock()
+	f.svc.doc.Cursors[ci.ID] = down.Add(-5 * time.Minute)
+	f.svc.doc.Cursors[plain.ID] = down.Add(-5 * time.Minute)
+	f.svc.mu.Unlock()
+	f.svc.Tick(down.Add(30 * time.Second))
+	if f.agent.count() != 1 {
+		t.Fatalf("Tick after markMissed rollback re-dispatched: starts=%d", f.agent.count())
+	}
+}
+
+func TestMarkMissedAfterTickRollbackSkipsAlreadySeenSlot(t *testing.T) {
+	f := newFixture(t)
+	ci := f.createWith("已跑过槽位", func(it *Item) { it.CatchUp = true })
+	plan := f.clk.Now().Add(time.Minute)
+	f.clk.Set(plan)
+	f.svc.Tick(plan)
+	if f.agent.count() != 1 {
+		t.Fatalf("Tick did not dispatch: %d", f.agent.count())
+	}
+	f.svc.mu.Lock()
+	delete(f.svc.inflight, ci.ID)
+	f.svc.doc.Cursors[ci.ID] = plan.Add(-time.Minute)
+	f.svc.mu.Unlock()
+
+	f.svc.markMissed(plan.Add(30 * time.Second))
+	if f.agent.count() != 1 {
+		t.Fatalf("markMissed caught up an already-ticked slot: starts=%d", f.agent.count())
+	}
+	if runs, _ := f.svc.Runs(ci.ID, 10); len(runs) != 1 {
+		t.Fatalf("markMissed recorded RunMissed for an already-ticked slot: %+v", runs)
+	}
+	if len(f.svc.Notices()) != 0 {
+		t.Fatalf("markMissed emitted notice for an already-ticked slot: %+v", f.svc.Notices())
+	}
+	f.svc.mu.Lock()
+	cur := f.svc.doc.Cursors[ci.ID]
+	f.svc.mu.Unlock()
+	if !cur.Equal(plan) {
+		t.Fatalf("cursor not advanced past already-seen slot: got %v, want %v", cur, plan)
+	}
+}
+
+func TestMarkMissedWriteFailureDoesNotPolluteSeenOnSameService(t *testing.T) {
+	f := newFixture(t)
+	ci := f.createWith("写失败重试", func(it *Item) { it.CatchUp = true })
+	repair := f.breakSave()
+	down := f.clk.Now().Add(5 * time.Minute)
+
+	f.svc.markMissed(down)
+	if f.agent.count() != 0 || len(f.svc.Notices()) != 0 {
+		t.Fatalf("failed write acted: starts=%d notices=%+v", f.agent.count(), f.svc.Notices())
+	}
+
+	// Repair and retry on the SAME Service instance: s.seen must not have been
+	// polluted by the failed write.
+	repair()
+	f.svc.markMissed(down)
+	if f.agent.count() != 1 || len(f.svc.Notices()) != 1 {
+		t.Fatalf("same-service retry after write failure failed: starts=%d notices=%+v", f.agent.count(), f.svc.Notices())
+	}
+	if runs, _ := f.svc.Runs(ci.ID, 10); len(runs) != 2 {
+		t.Fatalf("retry runs = %+v", runs)
 	}
 }

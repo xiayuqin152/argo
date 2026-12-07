@@ -395,10 +395,14 @@ export class CommandBlocks {
   }
   // FT12-01: scroll to block seq and select it (false when it is gone).
   reveal(seq) {
+    const term = this.term;
+    if (!term || term.buffer?.active?.type !== 'normal') return false;
     const r = this.recs.get(seq);
     if (!r || r.b.state === 'prompt') return false;
+    const line = this.lineOf(r);
+    if (line < 0) return false;
     this.select(seq);
-    this.term.scrollToLine(Math.max(0, this.lineOf(r) - 1));
+    term.scrollToLine(Math.max(0, line - 1));
     return true;
   }
   // Commands older than `first` (the topmost one still in the buffer) whose

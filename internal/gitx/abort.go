@@ -35,9 +35,9 @@ type AbortPlan struct {
 // PlanAbort reads what aborting op in the work tree at top would discard.
 func PlanAbort(ctx context.Context, top, gitDir string, op Operation) (AbortPlan, error) {
 	plan := AbortPlan{Backup: []string{}, Unstaged: op.Kind == "rebase"}
-	discard := []string{"diff", "--cached", "--name-only", "-z", "HEAD"}
+	discard := []string{"diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD"}
 	if plan.Unstaged {
-		discard = []string{"diff", "--name-only", "-z", "HEAD"}
+		discard = []string{"diff", "--no-renames", "--name-only", "-z", "HEAD"}
 	}
 	lost, err := names(ctx, top, discard...)
 	if err != nil {
@@ -61,7 +61,7 @@ func PlanAbort(ctx context.Context, top, gitDir string, op Operation) (AbortPlan
 func operationPaths(ctx context.Context, top, gitDir string, op Operation) ([]string, error) {
 	switch op.Kind {
 	case "merge":
-		return names(ctx, top, "diff", "--name-only", "-z", "HEAD...MERGE_HEAD")
+		return names(ctx, top, "diff", "--no-renames", "--name-only", "-z", "HEAD...MERGE_HEAD")
 	case "cherry-pick":
 		return commitPaths(ctx, top, "CHERRY_PICK_HEAD")
 	case "revert":
@@ -94,7 +94,7 @@ func operationPaths(ctx context.Context, top, gitDir string, op Operation) ([]st
 // commitPaths are the paths a commit changes against its first parent.
 func commitPaths(ctx context.Context, top, rev string) ([]string, error) {
 	if _, err := Run(ctx, top, nil, "rev-parse", "--verify", "--quiet", rev+"^1"); err == nil {
-		return names(ctx, top, "diff", "--name-only", "-z", rev+"^1", rev)
+		return names(ctx, top, "diff", "--no-renames", "--name-only", "-z", rev+"^1", rev)
 	}
 	return names(ctx, top, "diff-tree", "-r", "-z", "--name-only", "--no-commit-id", "--root", rev)
 }

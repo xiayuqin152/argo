@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 #if canImport(CryptoKit)
 import CryptoKit
@@ -23,6 +24,8 @@ public final class TailcatForward: @unchecked Sendable {
     private var process: Process?
     private var input: Pipe?
     private var output: Pipe?
+    private var outputHandle: FileHandle?
+    private var outputSource: DispatchSourceRead?
     private var buffer = Data()
     private var ready = false
     private var completion: ((Result<Ready, LoomError>) -> Void)?
@@ -58,21 +61,21 @@ public final class TailcatForward: @unchecked Sendable {
         p.executableURL = executable
         p.arguments = []
         let stdin = Pipe(), stdout = Pipe()
+        let outHandle = stdout.fileHandleForReading
         p.standardInput = stdin; p.standardOutput = stdout; p.standardError = FileHandle.nullDevice
         // Do not inherit gateway/Agent credentials or process-specific startup
         // knobs. Tailcat needs normal user networking and CA paths only.
         p.environment = ProcessInfo.processInfo.environment.filter {
             !$0.key.hasPrefix("LOOM_") && $0.key != "CLAUDE_CONFIG_DIR" && $0.key != "CODEX_HOME"
         }
-        self.process = p; input = stdin; output = stdout
+        self.process = p; input = stdin; output = stdout; outputHandle = outHandle
         self.completion = completion; self.exited = exited; ready = false; buffer = Data()
+        guard Self.setNonBlocking(outHandle) else {
+            fail("Tailcat helper 无法启动，请重新安装完整的 Argo")
+            return
+        }
         p.terminationHandler = { [weak self] child in
             self?.queue.async { [weak self] in self?.terminated(child) }
-        }
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            self?.queue.async { [weak self] in self?.receive(data, child: p) }
         }
         do {
             try p.run()
@@ -83,9 +86,73 @@ public final class TailcatForward: @unchecked Sendable {
             if !p.isRunning { terminated(p) }
             return
         }
+        let source = DispatchSource.makeReadSource(fileDescriptor: outHandle.fileDescriptor, queue: queue)
+        source.setEventHandler { [weak self] in
+            self?.drainStdout(child: p)
+        }
+        // Close outHandle exclusively inside libdispatch's cancel handler so the FD
+        // is never closed/reused while kqueue/epoll still monitors it.
+        source.setCancelHandler {
+            try? outHandle.close()
+        }
+        outputSource = source
+        source.resume()
         let work = DispatchWorkItem { [weak self] in self?.fail("Tailcat 连接超时，请检查网络后重试") }
         timeout = work
         queue.asyncAfter(deadline: .now() + 40, execute: work)
+    }
+
+    private static func setNonBlocking(_ handle: FileHandle) -> Bool {
+        let fd = handle.fileDescriptor
+        guard fd >= 0 else { return false }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return false }
+        return true
+    }
+
+    private func cancelOutputSource() {
+        guard let source = outputSource else { return }
+        outputSource = nil
+        outputHandle = nil
+        source.setEventHandler {}
+        source.cancel()
+    }
+
+    private func drainStdout(child: Process) {
+        guard process === child, let handle = outputHandle else { return }
+        let fd = handle.fileDescriptor
+        guard fd >= 0 else {
+            cancelOutputSource()
+            return
+        }
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var discarded = 0
+        let maxDiscardPerCallback = 65536
+        while process === child, outputHandle === handle {
+            let n = read(fd, &chunk, chunk.count)
+            if n > 0 {
+                if !ready {
+                    receive(Data(chunk[0..<n]), child: child)
+                } else {
+                    discarded += n
+                    if discarded >= maxDiscardPerCallback { break }
+                }
+            } else if n == 0 {
+                cancelOutputSource()
+                if process === child, !ready {
+                    receive(Data(), child: child)
+                }
+                break
+            } else {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                cancelOutputSource()
+                if process === child, !ready {
+                    receive(Data(), child: child)
+                }
+                break
+            }
+        }
     }
 
     private func receive(_ data: Data, child: Process) {
@@ -102,7 +169,6 @@ public final class TailcatForward: @unchecked Sendable {
             }
             let r = Ready(port: port, path: event.path)
             ready = true; buffer = Data(); timeout?.cancel(); timeout = nil
-            output?.fileHandleForReading.readabilityHandler = nil
             let callback = completion; completion = nil
             callback?(.success(r))
         } else if data.isEmpty { fail("Tailcat helper 在就绪前退出，请重试") }
@@ -116,6 +182,8 @@ public final class TailcatForward: @unchecked Sendable {
     }
 
     private func terminated(_ child: Process) {
+        guard process === child else { return }
+        drainStdout(child: child)
         guard process === child else { return }
         let callback = completion, onExit = ready ? exited : nil
         releasePipes(); process = nil; completion = nil; exited = nil; ready = false
@@ -140,9 +208,16 @@ public final class TailcatForward: @unchecked Sendable {
 
     private func releasePipes() {
         timeout?.cancel(); timeout = nil
-        output?.fileHandleForReading.readabilityHandler = nil
+        if let source = outputSource {
+            outputSource = nil
+            outputHandle = nil
+            source.setEventHandler {}
+            source.cancel()
+        } else if let handle = outputHandle {
+            outputHandle = nil
+            try? handle.close()
+        }
         try? input?.fileHandleForWriting.close()
-        try? output?.fileHandleForReading.close()
         input = nil; output = nil; buffer = Data()
     }
 

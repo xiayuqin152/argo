@@ -230,6 +230,102 @@ final class DarwinLocalCommandRunnerTests: XCTestCase {
         }
         XCTFail("owned probe process \(pid) survived timeout")
     }
+
+    func testMissingExecutableSpawnFailureCleansUpSourcesCleanly() async throws {
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-nonexistent-\(UUID().uuidString)")
+        for _ in 0..<25 {
+            do {
+                _ = try await DarwinLocalCommandRunner().run(
+                    executable: missing,
+                    arguments: [],
+                    environment: ProcessInfo.processInfo.environment,
+                    timeout: 5)
+                XCTFail("missing executable must throw")
+            } catch let error as LocalRuntimeError {
+                guard case .commandFailed(_, let status, _) = error else {
+                    return XCTFail("expected commandFailed, got \(error)")
+                }
+                XCTAssertEqual(status, -1)
+            }
+        }
+    }
+
+    func testRapidConcurrentExitsCancellationsAndTimeoutsDoNotCorruptReusedFDs() async throws {
+        let sentinel = Data("fd-integrity-check-payload\n".utf8)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-runner-fdstress-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let probeFile = tmpDir.appendingPathComponent("probe.txt")
+        try sentinel.write(to: probeFile)
+
+        await withTaskGroup(of: Void.self) { group in
+            // Interleave rapid pipe/file open-read-close activity to aggressively reuse FDs.
+            for _ in 0..<4 {
+                group.addTask {
+                    for _ in 0..<80 {
+                        let p = Pipe()
+                        try? p.fileHandleForWriting.write(contentsOf: sentinel)
+                        try? p.fileHandleForWriting.close()
+                        let readBack = try? p.fileHandleForReading.readToEnd()
+                        try? p.fileHandleForReading.close()
+                        XCTAssertEqual(readBack, sentinel)
+                        if let fh = try? FileHandle(forReadingFrom: probeFile) {
+                            let fileBytes = try? fh.readToEnd()
+                            try? fh.close()
+                            XCTAssertEqual(fileBytes, sentinel)
+                        }
+                    }
+                }
+            }
+            // Rapid normal exits (stdout + stderr bursts).
+            for i in 0..<20 {
+                group.addTask {
+                    let res = try? await DarwinLocalCommandRunner().run(
+                        executable: URL(fileURLWithPath: "/bin/sh"),
+                        arguments: ["-c", "printf 'OUT-\(i)'; printf 'ERR-\(i)' >&2"],
+                        environment: ProcessInfo.processInfo.environment,
+                        timeout: 5)
+                    XCTAssertEqual(res?.exitCode, 0)
+                    XCTAssertEqual(res?.stdout, "OUT-\(i)")
+                    XCTAssertEqual(res?.stderr, "ERR-\(i)")
+                }
+            }
+            // Rapid mid-flight cancellations.
+            for _ in 0..<10 {
+                group.addTask {
+                    let t = Task {
+                        try await DarwinLocalCommandRunner().run(
+                            executable: URL(fileURLWithPath: "/bin/sh"),
+                            arguments: ["-c", "exec sleep 10"],
+                            environment: ProcessInfo.processInfo.environment,
+                            timeout: 10)
+                    }
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                    t.cancel()
+                    _ = try? await t.value
+                }
+            }
+            // Rapid timeouts.
+            for _ in 0..<6 {
+                group.addTask {
+                    do {
+                        _ = try await DarwinLocalCommandRunner().run(
+                            executable: URL(fileURLWithPath: "/bin/sh"),
+                            arguments: ["-c", "exec sleep 10"],
+                            environment: ProcessInfo.processInfo.environment,
+                            timeout: 0.15)
+                        XCTFail("expected timeout")
+                    } catch let error as LocalRuntimeError {
+                        if case .timedOut = error {} else { XCTFail("expected timedOut, got \(error)") }
+                    } catch {
+                        XCTFail("unexpected error \(error)")
+                    }
+                }
+            }
+        }
+    }
 }
 
 final class LocalRuntimeDarwinIntegrationTests: XCTestCase {

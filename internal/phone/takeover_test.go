@@ -441,12 +441,6 @@ func TestTakeoverSurvivesARestart(t *testing.T) {
 		s.after = func(d time.Duration, f func()) *time.Timer { waits = append(waits, d); return time.NewTimer(time.Hour) }
 		return s
 	}
-	release := func(s *Service, serial string) {
-		s.takeMu.Lock()
-		s.loadTakesLocked()
-		s.releaseLocked(serial)
-		s.takeMu.Unlock()
-	}
 	serve().userInput("R1")
 	b := serve()
 	if err := b.agentMayUse("R1", control.Caller{}); err == nil || !strings.Contains(err.Error(), "用户正在手动操作这台手机") {
@@ -458,7 +452,7 @@ func TestTakeoverSurvivesARestart(t *testing.T) {
 	if len(waits) != 1 || waits[0] != takeoverIdle {
 		t.Fatalf("a restored takeover is not armed to go back: %v", waits)
 	}
-	release(b, "R1")
+	b.release("R1")
 	if err := serve().agentMayUse("R1", control.Caller{}); err != nil {
 		t.Fatalf("released before the restart: %v", err)
 	}
@@ -476,7 +470,7 @@ func TestTakeoverSurvivesARestart(t *testing.T) {
 		t.Fatal("a failed write dropped the takeover")
 	}
 	os.Remove(path)
-	release(d, "R2")
+	d.release("R2")
 	if b, err := os.ReadFile(path); err != nil || strings.Contains(string(b), "R2") {
 		t.Fatalf("after the retry: %s %v", b, err)
 	}
@@ -489,8 +483,8 @@ func TestTakeoverSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := serve()
+	f.LoadTakeovers()
 	f.takeMu.Lock()
-	f.loadTakesLocked()
 	n := len(f.takes)
 	f.takeMu.Unlock()
 	if n != 1 || f.agentMayUse("R9", control.Caller{}) == nil {
@@ -556,4 +550,191 @@ func TestTakeoverRecheckedAfterChannelWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTakeoverBlockedControlDoesNotStallInMemoryOperations(t *testing.T) {
+	s, _, _, _ := takeoverService(t)
+	s.LoadTakeovers()
+
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var events []struct {
+		owner  string
+		active bool
+	}
+	s.Control = func(owner string, active bool) {
+		mu.Lock()
+		events = append(events, struct {
+			owner  string
+			active bool
+		}{owner, active})
+		mu.Unlock()
+		once.Do(func() {
+			close(entered)
+			<-unblock
+		})
+	}
+
+	takeDone := make(chan struct{})
+	go func() {
+		s.userInputOwner("R58M123", "page-a")
+		close(takeDone)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("s.Control was not invoked")
+	}
+
+	// While s.Control is blocked on a stalled Mac WebSocket, pure in-memory
+	// operations must complete without waiting on controlMu or takeMu.
+	opsDone := make(chan error, 1)
+	go func() {
+		if err := s.agentMayUse("R58M123", control.Caller{Run: "run-1"}); err == nil {
+			opsDone <- errors.New("busy device accepted agentMayUse")
+			return
+		}
+		if waits := s.AgentWaits("run-1"); len(waits) != 1 || waits[0].Run != "run-1" {
+			opsDone <- errors.New("AgentWaits did not return the busy wait")
+			return
+		}
+		if got := s.deviceTakeovers([]string{"R58M123", "OTHER1"}); !got["R58M123"].Active || got["OTHER1"].Active {
+			opsDone <- errors.New("deviceTakeovers returned wrong statuses")
+			return
+		}
+		s.away("R58M123", true)
+		s.away("R58M123", false)
+		if err := s.agentMayUse("OTHER1", control.Caller{Run: "run-2"}); err != nil {
+			opsDone <- err
+			return
+		}
+		opsDone <- nil
+	}()
+
+	select {
+	case err := <-opsDone:
+		if err != nil {
+			close(unblock)
+			<-takeDone
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		close(unblock)
+		<-takeDone
+		t.Fatal("in-memory takeover operations stalled behind blocked s.Control")
+	}
+
+	close(unblock)
+	select {
+	case <-takeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("userInputOwner did not finish after unblocking s.Control")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 || events[0].owner != "page-a" || !events[0].active {
+		t.Fatalf("unexpected control events: %+v", events)
+	}
+}
+
+func TestTakeoverConcurrentTakeReleaseConvergesControlAndDisk(t *testing.T) {
+	dir := t.TempDir()
+	clock := &fakeClock{t: time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)}
+	s := &Service{StateDir: dir, now: clock.now}
+	s.after = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+	s.afterHard = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+
+	var ctrlMu sync.Mutex
+	ctrlState := map[string]bool{}
+	s.Control = func(owner string, active bool) {
+		ctrlMu.Lock()
+		ctrlState[owner] = active
+		ctrlMu.Unlock()
+	}
+	s.LoadTakeovers()
+
+	serials := []string{"R1", "R2", "R3"}
+	owners := []string{"page-a", "page-b"}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				ser := serials[(id+i)%len(serials)]
+				own := owners[(id+i)%len(owners)]
+				switch (id + i) % 5 {
+				case 0, 1:
+					s.userInputOwner(ser, own)
+				case 2:
+					s.release(ser)
+				case 3:
+					s.away(ser, i%2 == 0)
+					_ = s.deviceTakeovers(serials)
+				case 4:
+					_ = s.agentMayUse(ser, control.Caller{Run: "run-1"})
+					_ = s.AgentWaits("run-1")
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Verify control state matches live in-memory owners.
+	s.takeMu.Lock()
+	wantOwners := map[string]bool{}
+	wantSerials := map[string]bool{}
+	for ser, tk := range s.takes {
+		wantSerials[ser] = true
+		for own := range tk.owners {
+			wantOwners[own] = true
+		}
+	}
+	s.takeMu.Unlock()
+
+	ctrlMu.Lock()
+	for _, own := range owners {
+		if ctrlState[own] != wantOwners[own] {
+			ctrlMu.Unlock()
+			t.Fatalf("owner %q control=%v, want %v", own, ctrlState[own], wantOwners[own])
+		}
+	}
+	ctrlMu.Unlock()
+
+	// Verify takeovers.json on disk matches live in-memory serials without inversion.
+	raw, err := os.ReadFile(filepath.Join(dir, "phone", "takeovers.json"))
+	if err != nil {
+		t.Fatalf("read takeovers.json: %v", err)
+	}
+	var saved savedTakeovers
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("unmarshal takeovers.json: %v", err)
+	}
+	gotSerials := map[string]bool{}
+	for _, entry := range saved.Takeovers {
+		gotSerials[entry.Serial] = true
+	}
+	if len(gotSerials) != len(wantSerials) {
+		t.Fatalf("disk serials %v != memory serials %v", gotSerials, wantSerials)
+	}
+	for ser := range wantSerials {
+		if !gotSerials[ser] {
+			t.Fatalf("disk missing serial %q (disk=%v, mem=%v)", ser, gotSerials, wantSerials)
+		}
+	}
+
+	// Releasing all takeovers must clear both control and disk cleanly.
+	s.releaseAllTakeovers()
+	ctrlMu.Lock()
+	for _, own := range owners {
+		if ctrlState[own] {
+			ctrlMu.Unlock()
+			t.Fatalf("owner %q still active after releaseAllTakeovers", own)
+		}
+	}
+	ctrlMu.Unlock()
 }

@@ -237,9 +237,12 @@ type target struct {
 	// all. Messages keep waiting; an explicit 「立即发送」 is refused by write,
 	// which looks again right before it types.
 	wait string
-	// transcriptPath is the run's resolved native transcript file path,
-	// captured outside q.mu so pre-write EOF sampling only does os.Stat.
-	transcriptPath string
+	// manifest is the run's manifest captured by targetOf so pre-write
+	// transcript resolution avoids locking s.agents under q.mu.
+	manifest model.Manifest
+	// transcriptPath is lazily resolved on the first actual PTY write.
+	transcriptPath     string
+	transcriptResolved bool
 }
 
 // noHooks reports a CLI whose state comes from terminal signals only.
@@ -293,22 +296,17 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 		t.hold = "终端页面或 CLI 启动尚未确认，消息保留"
 		return t, nil
 	}
-	v, err := h.s.agents.team(run, info.ID)
+	v, m, err := h.s.agents.teamWithManifest(run, info.ID, false)
 	if err != nil {
 		return t, err
 	}
+	t.manifest = m
 	t.view, t.rev, t.engine, t.session = v.View, v.Revision, v.Engine, v.Session
 	if n := len(v.UserTurns); n > 0 {
 		t.userAt = v.UserTurns[n-1].At
 	}
 	if noHooks(t.engine) {
-		e, err := h.s.agents.entry(run)
-		if err != nil {
-			return t, err
-		}
-		e.mu.Lock()
-		p := e.manifest.Profile
-		e.mu.Unlock()
+		p := m.Profile
 		t.prompt, t.name = providers.ComposerKind(p), p.Name
 		if t.name == "" {
 			t.name = p.Command
@@ -325,8 +323,6 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 	}
 	if rt.Exited != nil {
 		t.hold = "Agent 已退出"
-	} else {
-		t.transcriptPath = h.s.runTranscriptPath(run)
 	}
 	return t, nil
 }

@@ -332,4 +332,20 @@ extension TunnelWiringTests {
         let failFn = try LoomSource.slice(socks, from: "private func fail(_ answer: Data)", to: "\n}")
         XCTAssertTrue(failFn.contains("cancelTimeout()"))
     }
+
+    func testSpliceFinishDirectionWaitsForFinalMessageContentProcessed() throws {
+        let conn = read("GatewayConnection.swift")
+        let finish = try LoomSource.slice(conn, from: "private func finishDirection(", to: "func close()")
+        let entryGuard = try XCTUnwrap(finish.range(of: "guard !closed else { return }")).lowerBound
+        let sendCall = try XCTUnwrap(finish.range(of: "to.send(content: nil, contentContext: .finalMessage")).lowerBound
+        let contentProcessed = try XCTUnwrap(finish.range(of: "completion: .contentProcessed { [self] _ in")).lowerBound
+        let decrement = try XCTUnwrap(finish.range(of: "open -= 1")).lowerBound
+        let closeCall = try XCTUnwrap(finish.range(of: "if open == 0 { closeOnQueue() }")).lowerBound
+        XCTAssertLessThan(entryGuard, sendCall)
+        XCTAssertLessThan(sendCall, contentProcessed)
+        XCTAssertLessThan(contentProcessed, decrement, "open decrement must wait for .finalMessage .contentProcessed")
+        XCTAssertLessThan(decrement, closeCall)
+        let callbackBody = String(finish[contentProcessed...])
+        XCTAssertTrue(callbackBody.contains("guard !closed else { return }"))
+    }
 }

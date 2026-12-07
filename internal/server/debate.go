@@ -30,10 +30,10 @@ type debateHub struct {
 	store *debate.Store
 
 	mu      sync.Mutex
-	locks   map[string]*sync.Mutex // one step or user action per debate at a time
-	held    map[string]string      // debate → why the relay waits now (memory only)
-	gone    map[string]time.Time   // debate+role → first time the side was missing
-	tokens  map[string]time.Time   // debate → last measurement
+	locks   keyedLocks           // one step or user action per debate at a time
+	held    map[string]string    // debate → why the relay waits now (memory only)
+	gone    map[string]time.Time // debate+role → first time the side was missing
+	tokens  map[string]time.Time // debate → last measurement
 	subs    map[*debateSub]bool
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -46,7 +46,7 @@ type debateHub struct {
 func newDebateHub(s *Server) (*debateHub, error) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	h := &debateHub{
-		s: s, locks: map[string]*sync.Mutex{}, held: map[string]string{},
+		s: s, held: map[string]string{},
 		gone: map[string]time.Time{}, tokens: map[string]time.Time{},
 		subs: map[*debateSub]bool{}, ctx: ctx, cancel: cancel, stop: make(chan struct{}),
 	}
@@ -74,28 +74,11 @@ func (h *debateHub) close() {
 // lock serialises everything that changes one debate: an engine step and a
 // user's action never interleave their reads and writes.
 func (h *debateHub) lock(id string) func() {
-	l := h.debateLock(id)
-	l.Lock()
-	return l.Unlock
+	return h.locks.lock(id)
 }
 
 func (h *debateHub) tryLock(id string) (func(), bool) {
-	l := h.debateLock(id)
-	if !l.TryLock() {
-		return nil, false
-	}
-	return l.Unlock, true
-}
-
-func (h *debateHub) debateLock(id string) *sync.Mutex {
-	h.mu.Lock()
-	l := h.locks[id]
-	if l == nil {
-		l = &sync.Mutex{}
-		h.locks[id] = l
-	}
-	h.mu.Unlock()
-	return l
+	return h.locks.tryLock(id)
 }
 
 func (h *debateHub) setHeld(id, why string) {
@@ -416,6 +399,7 @@ func (h *debateHub) finish(d debate.Debate, reason, detail string, now time.Time
 		return nil
 	})
 	if err == nil {
+		h.clearGone(d.ID)
 		h.setHeld(d.ID, "")
 	}
 	return err
@@ -470,32 +454,34 @@ type debateFeed struct{ hub *debateHub }
 func (f debateFeed) Open(req events.Request, sink events.Sink) (events.Subscription, error) {
 	sub := &debateSub{hub: f.hub, sink: sink}
 	f.hub.mu.Lock()
-	f.hub.subs[sub] = true
-	f.hub.mu.Unlock()
+	defer f.hub.mu.Unlock()
+	if f.hub.closed {
+		return nil, events.Errorf(events.CodeUnavailable, "Argo 正在停止")
+	}
 	for _, d := range f.hub.store.List("") {
-		b, _ := json.Marshal(f.hub.view(d))
+		b, _ := json.Marshal(f.hub.viewLocked(d))
 		sink.Send(b)
 	}
+	f.hub.subs[sub] = true
 	return sub, nil
 }
 
 // publish tells every window about a changed debate.
 func (h *debateHub) publish(d debate.Debate) {
-	if d.Status == debate.StatusStopped {
+	if d.Status == debate.StatusStopped && h.s != nil && h.s.agents != nil {
 		// The Mac's attention snapshot lists rulings still owed.
 		h.s.agents.publish(agentEvent{External: true})
 	}
 	h.mu.Lock()
-	subs := make([]*debateSub, 0, len(h.subs))
-	for s := range h.subs {
-		subs = append(subs, s)
+	defer h.mu.Unlock()
+	if !d.Active() {
+		delete(h.tokens, d.ID)
 	}
-	h.mu.Unlock()
-	if len(subs) == 0 {
+	if len(h.subs) == 0 {
 		return
 	}
-	b, _ := json.Marshal(h.view(d))
-	for _, s := range subs {
+	b, _ := json.Marshal(h.viewLocked(d))
+	for s := range h.subs {
 		s.sink.Send(b)
 	}
 }
@@ -517,7 +503,15 @@ type debateView struct {
 }
 
 func (h *debateHub) view(d debate.Debate) debateView {
-	v := debateView{Debate: d, Summary: d.Summarize(), Held: h.heldOf(d.ID), TokensTotal: d.Tokens()}
+	return viewWithHeld(d, h.heldOf(d.ID))
+}
+
+func (h *debateHub) viewLocked(d debate.Debate) debateView {
+	return viewWithHeld(d, h.held[d.ID])
+}
+
+func viewWithHeld(d debate.Debate, held string) debateView {
+	v := debateView{Debate: d, Summary: d.Summarize(), Held: held, TokensTotal: d.Tokens()}
 	outs := make([]debate.Out, len(d.Outs))
 	copy(outs, d.Outs)
 	for i := range outs {

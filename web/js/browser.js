@@ -253,6 +253,10 @@ const hasNativePane = () => {
   for (const pane of bpanes.values()) if (pane.native && !pane.disposed) return true;
   return false;
 };
+const hasLivePane = () => {
+  for (const pane of bpanes.values()) if (!pane.disposed) return true;
+  return false;
+};
 const NO_OVERLAY = JSON.stringify([[], false, null]);
 let overlaySent = NO_OVERLAY;
 // Only a popup that lands on a pane can cover the native view. Collect active
@@ -465,6 +469,8 @@ class BrowserPane {
     this.ws = app.wsId;
     this.disposed = false;
     this.native = inShell();
+    this.toolbarDirty = true;
+    this.lastBarWidth = null;
     this.tabsEl = h('div.bw-tabs', { role: 'tablist', 'aria-label': '我的标签' });
     this.tabsEl.addEventListener('keydown', (e) => this.onTabKey(e));
     this.agentBtn = h('button.bw-agents', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => this.agentMenu() });
@@ -479,8 +485,8 @@ class BrowserPane {
     // (the start page) and one user tab look the same, so opening a pane and
     // then receiving its first tab changes no geometry. Only a second tab
     // brings the strip back, as Safari hides a one-tab tab bar.
-    const known = M.groupTabs(tabs);
-    this.singleMode = known.mine.length <= 1 && known.agents.every((g) => g.tabs.length === 0);
+    const { mine, agents } = this.st.group ? { mine: this.pageTabs(), agents: [] } : M.groupTabs(tabs);
+    this.singleMode = mine.length <= 1 && agents.every((g) => g.tabs.length === 0);
     // The first render trusts this decision (the catalog we have may be the
     // one the pane was opened from); later renders follow the catalog.
     this.layoutSeeded = false;
@@ -988,6 +994,8 @@ class BrowserPane {
     return { tab: t ? t.id : null, rect: { x: b.left, y: b.top, width: b.width, height: b.height }, visible };
   }
   applyToolbarForWidth(barWidth) {
+    this.lastBarWidth = barWidth;
+    this.toolbarDirty = false;
     const cur = this.cur();
     const rec = recording?.tab === cur?.id && recording?.ws === this.ws;
     const plan = M.toolbarPlan({
@@ -1010,7 +1018,7 @@ class BrowserPane {
     // Page actions remain available in the page menu. In a narrow pane their
     // extra toolbar buttons must give the address and grant controls room.
     for (const { action, el } of this.pageActions) {
-      const hidden = plan.narrow || !action.visible(this, cur);
+      const hidden = !this.native || plan.narrow || !action.visible(this, cur);
       if (el.hidden !== hidden) el.hidden = hidden;
     }
   }
@@ -1648,7 +1656,12 @@ class BrowserPane {
     setHidden(this.demoStepsBtn, !rec);
     if (rec) setText(this.demoStepsBtn, `录制中 ${recording.count} 步`);
     if (rec) this.demoStepsBtn.setAttribute('aria-label', `查看已录的 ${recording.count} 步`);
-    if (!this.native) setHidden(this.pickBtn, true);
+    if (!this.native) {
+      setHidden(this.pickBtn, true);
+      setHidden(this.pickMenuBtn, true);
+      if (this.demoLibBtn) setHidden(this.demoLibBtn, true);
+      for (const { el } of this.pageActions || []) setHidden(el, true);
+    }
     this.pickBtn.disabled = !this.native || !M.isWebUrl(t?.url);
     this.pickBtn.setAttribute('aria-pressed', String(!!t && picking === t.id));
     this.pickMenuBtn.disabled = this.pickBtn.disabled;
@@ -1721,6 +1734,7 @@ class BrowserPane {
       }
     }
     this.el.setAttribute('aria-label', `浏览器：${this.label()}`);
+    this.toolbarDirty = true;
     scheduleFrames();
   }
   // The Mac owns the page and its native error banner. A long spinner is the
@@ -1823,22 +1837,27 @@ function watchMain() {
   else { mainMo.disconnect(); scheduleFrames(); } // the last pane is gone: withdraw its frame/overlay once
 }
 function scheduleFrames() {
-  if (!hasNativePane() && overlaySent === NO_OVERLAY) return;
+  if (!hasLivePane() && overlaySent === NO_OVERLAY) return;
   if (document.hidden) { flushFrames(); return; }
   if (!raf) raf = requestAnimationFrame(() => { raf = 0; flushFrames(); });
 }
 function flushFrames() {
   count('browser.flushFrames');
-  const syncing = [];
+  const items = [];
   // Phase 1 (READ): measure all toolbar widths before any DOM writes.
   for (const p of bpanes.values()) {
-    if (p.needsFrameSync()) syncing.push({ pane: p, barWidth: p.bar.clientWidth });
+    if (p.disposed) continue;
+    const frame = p.needsFrameSync();
+    const barWidth = p.bar.clientWidth;
+    const toolbar = frame || !!p.toolbarDirty || (barWidth > 0 && barWidth !== p.lastBarWidth);
+    if (frame || toolbar) items.push({ pane: p, frame, toolbar, barWidth });
   }
   // Phase 2 (WRITE): apply toolbar visibility/labels across all panes.
-  for (const item of syncing) item.pane.applyToolbarForWidth(item.barWidth);
+  for (const item of items) if (item.toolbar) item.pane.applyToolbarForWidth(item.barWidth);
   // Phase 3 (READ + POST): measure each pane view once and pass active rects directly to publishOverlay.
   const paneRects = [];
-  for (const item of syncing) {
+  for (const item of items) {
+    if (!item.frame) continue;
     const p = item.pane;
     const f = p.commitFrame();
     if (f && !p.disposed && p.native && p.ws === app.wsId && p.cur() && f.rect.width > 0 && f.rect.height > 0) {

@@ -1104,13 +1104,6 @@ export class LiveSocket {
     this._connect(adopt);
   }
   _path() { return typeof this.path === 'function' ? this.path() : this.path; } // a function: computed per (re)connect
-  // send is only used by channels whose protocol accepts client messages
-  // (the window socket's subscribe/unsubscribe frames, v1.39 presence on its ui feed). A closed socket is a no-op.
-  send(msg) {
-    const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-    try { ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg)); return true; } catch { return false; }
-  }
   _hostPaused() { const id = this.client.hostID; return linkState(id) !== null && linkUnknown(id); }
   _notify(state, extra = {}) {
     this.state = state;
@@ -1275,6 +1268,14 @@ export class LiveSocket {
   retry() {
     if (this.closed || this.connecting || this.open) return false;
     this._clearTimers();
+    const ws = this.ws;
+    if (ws) {
+      this.generation += 1;
+      this.ws = null;
+      if (this.everOpened) this.lostAfterOpen = true;
+      this.recovering = true;
+      try { ws.close(); } catch { /* already gone */ }
+    }
     this.cycle.reset();
     this._notify('connecting', { message: '手动重连中…' });
     this._connect();
@@ -1283,16 +1284,20 @@ export class LiveSocket {
   get open() { return this.ws?.readyState === WebSocket.OPEN; }
   send(data) {
     if (!this.open) return false;
-    this.ws.send(typeof data === 'string' || data instanceof Uint8Array ? data : JSON.stringify(data));
-    return true;
+    try {
+      this.ws.send(typeof data === 'string' || data instanceof Uint8Array ? data : JSON.stringify(data));
+      return true;
+    } catch { return false; }
   }
   sendInput(data, user = true) {
     if (!this.open) return false;
     // Only terminal-generated replies need an explicit marker; ordinary
     // user/model bytes default to user=true in the daemon.
-    if (!user) this.ws.send(JSON.stringify({ type: 'input-origin', user: false }));
-    this.ws.send(data);
-    return true;
+    try {
+      if (!user) this.ws.send(JSON.stringify({ type: 'input-origin', user: false }));
+      this.ws.send(data);
+      return true;
+    } catch { return false; }
   }
   sendJSON(o) { return this.send(JSON.stringify(o)); }
   close() {

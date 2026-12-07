@@ -727,3 +727,107 @@ func TestReadChatUserTurnsAnswerExcerpt(t *testing.T) {
 		}
 	})
 }
+
+func TestDecodeUserTurnClaudeTwoPassTextAndImageGate(t *testing.T) {
+	t.Parallel()
+	pngRaw := makeSessionsTestPNG(t, 2, 2, false)
+	pngB64 := base64.StdEncoding.EncodeToString(pngRaw)
+	svgB64 := base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>`))
+	ctx := context.Background()
+
+	t.Run("image plus harness text falls back to image-only turn", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "img-harness.jsonl")
+		line := claudeJSONL(t, map[string]any{
+			"type": "user", "uuid": "u-ih", "timestamp": "2026-12-01T10:00:00Z",
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": pngB64}},
+					map[string]any{"type": "text", "text": "<system-reminder>harness only</system-reminder>"},
+				},
+			},
+		})
+		writeFile(t, file, line)
+		turns, _, err := ReadChatUserTurns(ctx, "claude", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 1 || turns[0].ID != "u-ih:0" || turns[0].NativeID != "u-ih" || turns[0].Text != "[图片]" {
+			t.Fatalf("turns = %+v, want [图片] with ID u-ih:0", turns)
+		}
+	})
+
+	t.Run("le maxRecord image plus valid text preserves text block index and skips image inspection", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "img-text-small.jsonl")
+		// Even with an invalid/non-base64 image source at index 0, a <=maxRecord
+		// turn with valid text at index 1 must return immediately on pass 1 without
+		// touching image blocks and keep primary ID u-it:1.
+		line := claudeJSONL(t, map[string]any{
+			"type": "user", "uuid": "u-it", "timestamp": "2026-12-01T10:01:00Z",
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": "not-base64"}},
+					map[string]any{"type": "text", "text": "describe screenshot"},
+				},
+			},
+		})
+		if int64(len(line)) > maxRecord {
+			t.Fatalf("expected line <= maxRecord, got %d", len(line))
+		}
+		writeFile(t, file, line)
+		turns, _, err := ReadChatUserTurns(ctx, "claude", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 1 || turns[0].ID != "u-it:1" || turns[0].NativeID != "u-it" || turns[0].Text != "describe screenshot" {
+			t.Fatalf("turns = %+v, want describe screenshot with ID u-it:1", turns)
+		}
+	})
+
+	t.Run("gt maxRecord invalid image plus valid text is rejected, valid image plus valid text is admitted", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "img-text-large.jsonl")
+		// Record 1: > maxRecord with ONLY an invalid (SVG) image + huge text -> MUST be rejected.
+		badLarge := claudeJSONL(t, map[string]any{
+			"type": "user", "uuid": "u-bad-big", "timestamp": "2026-12-01T10:02:00Z",
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": svgB64}},
+					map[string]any{"type": "text", "text": "oversized text " + strings.Repeat("pad ", (maxRecord/4)+512)},
+				},
+			},
+		})
+		if int64(len(badLarge)) <= maxRecord {
+			t.Fatalf("badLarge len %d <= maxRecord %d", len(badLarge), maxRecord)
+		}
+
+		// Record 2: > maxRecord with invalid image + valid PNG + huge text -> MUST be admitted
+		// with text block ID u-ok-big:2.
+		bigPNG := makeSessionsTestPNG(t, 1600, 1100, true)
+		bigB64 := base64.StdEncoding.EncodeToString(bigPNG)
+		if int64(len(bigB64)) <= maxRecord {
+			t.Fatalf("bigB64 len %d <= maxRecord %d", len(bigB64), maxRecord)
+		}
+		goodLarge := claudeJSONL(t, map[string]any{
+			"type": "user", "uuid": "u-ok-big", "timestamp": "2026-12-01T10:03:00Z",
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": svgB64}},
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": bigB64}},
+					map[string]any{"type": "text", "text": "caption for large image"},
+				},
+			},
+		})
+
+		writeFile(t, file, badLarge+goodLarge)
+		turns, _, err := ReadChatUserTurns(ctx, "claude", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 1 || turns[0].ID != "u-ok-big:2" || turns[0].NativeID != "u-ok-big" || turns[0].Text != "caption for large image" || turns[0].Offset != int64(len(badLarge)) {
+			t.Fatalf("turns = %+v, want only u-ok-big:2 at offset %d", turns, len(badLarge))
+		}
+	})
+}

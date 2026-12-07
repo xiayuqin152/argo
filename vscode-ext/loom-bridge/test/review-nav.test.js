@@ -149,3 +149,23 @@ test('generated files are counted apart, need no look and come last (FT71-02)', 
   const sum = m.sumTotals([{ totals: { files: 4, added: 4, removed: 0, prod: { files: 1, added: 1, removed: 0 }, test: { files: 1, added: 1, removed: 0 }, generated: { files: 2, added: 2, removed: 0 } } }]);
   assert.deepEqual(sum.generated, { files: 2, added: 2, removed: 0 });
 });
+
+test('VSC-08: nextNote advances cleanly past outdated comments anchored at line 1 without looping', () => {
+  const n = (id, path, line, extra) => ({ id, repo: '/w/a', path, startLine: line, endLine: line, status: 'pending', ...extra });
+  const list = nav.noteOrder([
+    n('old1', 'a.go', 20, { outdated: true }),
+    n('n2', 'a.go', 25),
+    n('old2', 'b.go', 40, { outdated: true }),
+  ]);
+  assert.deepEqual(list.map((e) => e.note.id), ['old1', 'n2', 'old2']);
+
+  // Sitting on outdated old1 at line 1 must advance forward to n2 (not loop back to old1).
+  assert.equal(nav.nextNote(list, { id: 'old1', abs: '/w/a/a.go', line: 1 }, 1).id, 'n2');
+  // Stepping backward from outdated old1 at line 1 wraps to old2.
+  assert.equal(nav.nextNote(list, { id: 'old1', abs: '/w/a/a.go', line: 1 }, -1).id, 'old2');
+  // Sitting on outdated old2 at line 1 wraps forward to old1 and backward to n2.
+  assert.equal(nav.nextNote(list, { id: 'old2', abs: '/w/a/b.go', line: 1 }, 1).id, 'old1');
+  assert.equal(nav.nextNote(list, { id: 'old2', abs: '/w/a/b.go', line: 1 }, -1).id, 'n2');
+  // If cursor moved away from line 1 (e.g. to line 22), cursor position still wins.
+  assert.equal(nav.nextNote(list, { id: 'old1', abs: '/w/a/a.go', line: 22 }, 1).id, 'n2');
+});

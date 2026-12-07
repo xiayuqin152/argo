@@ -1498,21 +1498,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 					}
 				}
 			}
-			askBlocksPre := false
-			if hasAsk && preIdx >= 0 {
-				pre := h.tail[preIdx]
-				for i := 0; i < len(h.tail); i++ {
-					ev := h.tail[i]
-					if ev.AgentID != k || !isHookAskProducer(ev) {
-						continue
-					}
-					if ev.ToolUseID == e.ToolUseID || (ev.ToolUseID == "" && (ev.Tool == "" || ev.Tool == pre.Tool || pre.Tool == "ExitPlanMode")) {
-						askBlocksPre = true
-						break
-					}
-				}
-			}
-			if preIdx >= 0 && openCount < 32 && !askBlocksPre && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" && (h.tail[preIdx].Tool != "ExitPlanMode" || !hasEarlierExitPlan) {
+			if preIdx >= 0 && openCount < 32 && !hasAsk && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" && (h.tail[preIdx].Tool != "ExitPlanMode" || !hasEarlierExitPlan) {
 				pre := h.tail[preIdx]
 				f := h.agentFold(k)
 				f.noteActive(pre.Received)

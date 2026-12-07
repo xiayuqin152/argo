@@ -174,7 +174,7 @@ func (s *Server) manualAttentionWith(info ptyd.Info, wsMap map[string]workspace.
 }
 
 func (s *Server) manualAttentionWithTitles(info ptyd.Info, wsMap map[string]workspace.Workspace, runTitles *manualRunTitles) (attentionAgent, []attentionQuestion, bool) {
-	u, native := s.unmanagedReadWithCache(info, s.terminalObservations.foreground(info, runTitles.foregroundReader()), false, runTitles)
+	u, native := s.unmanagedReadWithCache(info, s.terminalObservations.foreground(info, runTitles.foregroundReader()), unmanagedReadOpts{useBindingCache: true}, runTitles)
 	if u == nil {
 		return attentionAgent{}, nil, false
 	}
@@ -557,7 +557,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		// Plain live terminals can enter or leave a CLI without an Argo run
 		// event. The shell observes those transitions on its existing heartbeat.
 		ObservingTerminals bool `json:"observingTerminals,omitempty"`
-	}{Waiting: []attentionQuestion{}, Agents: []attentionAgent{}, Unreadable: []string{}, Races: s.attentionRacesWith(time.Now(), allTerms, pid, wsList, wsMap), Upstream: upstream}
+	}{Waiting: []attentionQuestion{}, Agents: []attentionAgent{}, Unreadable: []string{}, Races: s.attentionRacesWith(time.Now(), allTerms, wsList, wsMap), Upstream: upstream}
 	unmanagedTerms := map[string]bool{}
 	var runTitles manualRunTitles
 	for _, info := range list {

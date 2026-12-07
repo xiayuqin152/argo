@@ -626,7 +626,7 @@ function cutReferences(id) {
   const cwd = p?.info.cwdNow || p?.info.cwd || '';
   return pinnedCodeContexts(id).filter((pin) => pin.text).map((pin) => ({ label: pin.quote?.label || codeContextLabel(pin, cwd), title: pin.quote?.title || '', text: pin.text }));
 }
-function saveDraft(id, text, caret = text.length, owner = null) {
+function saveDraft(id, text, caret = text.length, owner = null, consumedPins = null) {
   const hostID = owner?.hostID ?? activeHostID(), p = paneOf(id, hostID);
   const run = owner?.run ?? p?.agent?.run;
   if (run) {
@@ -635,7 +635,7 @@ function saveDraft(id, text, caret = text.length, owner = null) {
     const map = draftBox.key === key ? draftBox.map : M.loadDrafts(localStore, key);
     const was = map.get(run);
     const focused = activeHostID() === hostID && app.wsId === ws && p?.agent?.run === run && p.ws === ws;
-    const refs = focused ? cutReferences(id) : was?.refs || [];
+    const refs = focused ? cutReferences(id) : dropConsumedRefs(was?.refs, consumedPins);
     if ((was?.text || '') !== text || (was?.caret ?? 0) !== caret || JSON.stringify(was?.refs || []) !== JSON.stringify(refs)) {
       M.setDraft(map, localStore, key, run, { text, caret, refs, ws });
       if (focused) markDraft(id);
@@ -645,9 +645,28 @@ function saveDraft(id, text, caret = text.length, owner = null) {
   // persistence ran, or a hand-started CLI has no managed run draft store.
   bus.emit('composer-draft');
 }
+function dropConsumedRefs(saved, pins) {
+  const list = Array.isArray(saved) ? saved : [];
+  if (!list.length || !Array.isArray(pins) || !pins.length) return list;
+  const counts = new Map();
+  for (const pin of pins) {
+    if (typeof pin?.text === 'string' && pin.text) counts.set(pin.text, (counts.get(pin.text) || 0) + 1);
+  }
+  if (!counts.size) return list;
+  const kept = [];
+  for (const ref of list) {
+    const n = typeof ref?.text === 'string' ? (counts.get(ref.text) || 0) : 0;
+    if (n > 0) {
+      counts.set(ref.text, n - 1);
+      continue;
+    }
+    kept.push(ref);
+  }
+  return kept;
+}
 // Receipts can outlive a field, pane or focused host. Settle the latest field
 // of the original owner, or its stored draft after close; never the old textarea.
-function settleOwnedDraft(owner, sent, restore = false) {
+function settleOwnedDraft(owner, sent, restore = false, consumedPins = null) {
   const { terminal, hostID, run, ws, key } = owner;
   const have = composers.bound(hostID).get(terminal);
   const c = have?.run === run && have.ws === ws && have.draftOwner.key === key ? have : null;
@@ -659,7 +678,7 @@ function settleOwnedDraft(owner, sent, restore = false) {
     c.keepDraft.cancel();
     if (next !== value) { c.ta.value = next; c.ta.setSelectionRange(caret, caret); c.grow(); }
   }
-  saveDraft(terminal, next, caret, owner);
+  saveDraft(terminal, next, caret, owner, consumedPins);
   return c;
 }
 // An upload belongs to a run's draft, even after its composer closes. Read
@@ -670,21 +689,23 @@ function stageDropText(owner, text) {
   const p = paneOf(terminal, hostID);
   const have = composers.bound(hostID).get(terminal);
   const c = p?.agent?.run === run && p.ws === ws && have?.run === run && have.ws === ws ? have : null;
-  const { map } = draftsNow(key);
+  const map = key && draftBox.key === key ? draftBox.map : M.loadDrafts(localStore, key);
   const was = map.get(run);
+  const focused = activeHostID() === hostID && app.wsId === ws;
   let draft;
   if (c) {
     // A later selection belongs to the user's newer edit, not to this upload.
     c.ta.setSelectionRange(c.ta.selectionStart, c.ta.selectionStart);
     c.insertText(text);
-    draft = { text: c.ta.value, caret: c.ta.selectionStart, refs: activeHostID() === hostID ? cutReferences(terminal) : was?.refs || [], ws };
+    c.keepDraft.cancel();
+    draft = { text: c.ta.value, caret: c.ta.selectionStart, refs: focused ? cutReferences(terminal) : was?.refs || [], ws };
   } else {
     const value = was?.text || '', at = Math.min(was?.caret ?? value.length, value.length);
     const pre = at > 0 && !/\s$/.test(value.slice(0, at)) ? ' ' : '';
     draft = { text: value.slice(0, at) + pre + text + value.slice(at), caret: at + pre.length + text.length, refs: was?.refs || [], ws };
   }
   M.setDraft(map, localStore, key, run, draft);
-  if (activeHostID() === hostID && p?.agent?.run === run) markDraft(terminal);
+  if (focused && p?.agent?.run === run) markDraft(terminal);
   bus.emit('composer-draft');
   return c;
 }
@@ -1152,6 +1173,7 @@ function composer(p, compact) {
     lastLines = newlines;
     if (!val) {
       if (lastHeight !== 0 || ta.style.height !== '') { ta.style.height = ''; lastHeight = 0; }
+      if (!minHeight) { const h = ta.clientHeight; if (Number.isFinite(h) && h > 0) minHeight = h; }
       return;
     }
     const pureGrow = !!e && PURE_GROW.has(e.inputType) && val.length > prevLen && newlines >= prevLines && lastHeight > 0;
@@ -1170,7 +1192,6 @@ function composer(p, compact) {
     ta.style.height = 'auto';
     const next = Math.min(ta.scrollHeight, 200);
     if (Number.isFinite(next) && next > 0) {
-      if (newlines === 0 && (!minHeight || next < minHeight)) minHeight = next;
       ta.style.height = next + 'px';
       lastHeight = next;
     } else {
@@ -1433,7 +1454,9 @@ function composer(p, compact) {
       for (const x of addons) x.sent?.(a, all);
       // Clear only what was sent: the user may have typed on meanwhile.
       if (ok) {
-        const current = settleOwnedDraft(draftOwner, a.draft);
+        const consumedPins = a.pinsSettled ? null : a.pins;
+        a.pinsSettled = true;
+        const current = settleOwnedDraft(draftOwner, a.draft, false, consumedPins);
         if (current?.ta === ta && !ta.value) { drops.length = 0; hideList(); hideRich(); }
         if (a.images.length) saveImages(id, imagesOf(id, hostID).filter((i) => !a.images.includes(i.id)), hostID);
       }
@@ -1564,7 +1587,7 @@ function composer(p, compact) {
     ta.value = ta.value.slice(0, s) + pre + ins + ta.value.slice(end);
     const caret = s + pre.length + ins.length;
     ta.setSelectionRange(caret, caret);
-    grow();
+    afterEdit();
   }
   // Files dropped on the composer become @path references in the draft. They
   // are never sent here: the user still writes the question and presses send.
@@ -1684,7 +1707,7 @@ function composer(p, compact) {
     ta.setSelectionRange(r.caret, r.caret);
     hideList();
     if (c.dir) lookup();
-    noteSlash();
+    afterEdit();
   }
   let fileItems = [];
   function setItems(files) { fileItems = files; items = [...files, ...M.sessionItems(sessionList, workersOpen)]; }
@@ -1692,15 +1715,23 @@ function composer(p, compact) {
   // chip, the @word leaves the draft.
   async function pickSession(sess) {
     const word = at;
+    const alive = () => activeHostID() === hostID && app.wsId === ws && agentActive() && el.isConnected && composers.bound(hostID).get(id)?.el === el;
     hideList();
     try {
-      const ref = await hostApi.sessionRef(app.wsId, sess.engine, sess.id, sess.source);
+      const ref = await hostApi.sessionRef(ws, sess.engine, sess.id, sess.source);
+      if (!alive()) return;
       if (!addQuote(id, M.sessionQuote(ref))) return;
       if (ta.value.slice(word.start, word.start + 1 + word.q.length) === '@' + word.q) {
         const r = M.dropAtWord(ta.value, word.start, word.start + 1 + word.q.length);
-        ta.value = r.value; ta.setSelectionRange(r.caret, r.caret); grow();
+        ta.value = r.value; ta.setSelectionRange(r.caret, r.caret);
+        afterEdit();
+      } else {
+        keepDraft();
       }
-    } catch (e) { notice.textContent = '会话引用失败：' + e.message; notice.dataset.kind = 'err'; }
+    } catch (e) {
+      if (!alive()) return;
+      notice.textContent = '会话引用失败：' + e.message; notice.dataset.kind = 'err';
+    }
   }
   const lookup = debounce(async () => {
     if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
@@ -1772,6 +1803,7 @@ function composer(p, compact) {
     if (notice.textContent === slashNote) { notice.textContent = text; notice.dataset.kind = ''; }
     slashNote = text;
   }
+  function afterEdit() { grow(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); }
   ta.addEventListener('input', (e) => { grow(e); if (notice.textContent) notice.textContent = ''; if (notice.dataset.kind) notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); });
   ta.addEventListener('focus', () => { if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } });
   ta.addEventListener('blur', () => { if (blurTimer) clearTimeout(blurTimer); blurTimer = setTimeout(() => { blurTimer = 0; hideList(); }, 100); });
@@ -1811,7 +1843,7 @@ function composer(p, compact) {
     const text = e.clipboardData?.getData('text/plain');
     if (text) {
       ta.setRangeText(M.cleanText(text), ta.selectionStart, ta.selectionEnd, 'end');
-      grow();
+      afterEdit();
       resumeTyped();
     }
     addImages(pick.images, unsupportedImagesText(pick.unsupported));
@@ -1834,7 +1866,7 @@ function composer(p, compact) {
     richAt = { start, text, plain: M.cleanText(e.clipboardData.getData('text/plain')) };
     richText.textContent = richSummary(r.counts) + ' · ';
     rich.hidden = false;
-    grow();
+    afterEdit();
     return true;
   }
   // FT59-05: a textarea turns every lone \r into a line of its own as the
@@ -1848,7 +1880,7 @@ function composer(p, compact) {
     ta.setRangeText(M.cleanText(raw), start, ta.selectionEnd, 'end');
     notice.textContent = '已去掉终端控制码，进度条只留最后状态';
     notice.dataset.kind = '';
-    grow();
+    afterEdit();
   }
   // The undo applies only while the converted text is still where it went.
   const richStill = () => !!richAt && ta.value.slice(richAt.start, richAt.start + richAt.text.length) === richAt.text;
@@ -1857,7 +1889,7 @@ function composer(p, compact) {
     if (!richStill()) { hideRich(); notice.textContent = '粘贴的内容已改动，没有改为纯文本'; notice.dataset.kind = 'warn'; return; }
     ta.setRangeText(richAt.plain, richAt.start, richAt.start + richAt.text.length, 'end');
     hideRich();
-    grow();
+    afterEdit();
     ta.focus();
   }
   // Optional actions go before the send-time warning so additional add-ons

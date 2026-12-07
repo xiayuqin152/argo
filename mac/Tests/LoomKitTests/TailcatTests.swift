@@ -170,4 +170,62 @@ final class TailcatTests: XCTestCase {
         q.sync { f.stop() }
     }
 
+    func testErrorJSONBeforeImmediateExitIsReliablyParsed() throws {
+        let (dir, executable) = try script("read config\nprintf '%s\\n' '{\"error\":\"relay\"}'\nexit 1\n")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let q = DispatchQueue(label: "test.tailcat.error-json")
+        for i in 0..<25 {
+            let done = expectation(description: "error parsed \(i)")
+            let f = TailcatForward(queue: q, executable: executable)
+            q.async {
+                f.start(address: self.address, port: 12345, completion: { r in
+                    switch r {
+                    case .success:
+                        XCTFail("expected failure")
+                    case .failure(let error):
+                        XCTAssertTrue(error.localizedDescription.contains("中继"),
+                                      "must parse structured relay error JSON before exit, got: \(error.localizedDescription)")
+                    }
+                    done.fulfill()
+                }, exited: { XCTFail("never ready") })
+            }
+            wait(for: [done], timeout: 3)
+        }
+    }
+
+    func testConcurrentStdoutBurstStopAndRestartNeverCrash() throws {
+        let (dir, executable) = try script("""
+        read config
+        printf '%s\\n' '{"port":12345,"path":"relay"}'
+        i=0
+        while [ "$i" -lt 400 ]; do
+            printf 'log-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' "$i"
+            i=$((i + 1))
+        done
+        sleep 5
+        """)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let q = DispatchQueue(label: "test.tailcat.stress")
+        let f = TailcatForward(queue: q, executable: executable)
+        for i in 0..<15 {
+            let ready = expectation(description: "ready \(i)")
+            q.async {
+                f.start(address: self.address, port: 12345, completion: { r in
+                    if case .failure(let e) = r { XCTFail("run \(i) failed: \(e.localizedDescription)") }
+                    ready.fulfill()
+                }, exited: {})
+            }
+            wait(for: [ready], timeout: 5)
+            // Let post-ready stdout burst run briefly while racing stop() and immediate restart.
+            usleep(10_000)
+            q.sync { f.stop() }
+        }
+
+        let src = try LoomSource.read("TailcatForward.swift", target: "LoomKit")
+        XCTAssertFalse(src.contains("readabilityHandler"), "TailcatForward must use DispatchSourceRead instead of readabilityHandler")
+        XCTAssertTrue(src.contains("DispatchSource.makeReadSource("))
+        XCTAssertTrue(src.contains("source.setCancelHandler"))
+        XCTAssertTrue(src.contains("try? outHandle.close()"))
+    }
+
 }

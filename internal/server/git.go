@@ -355,6 +355,7 @@ type gitStatusEntry struct {
 // result (success or failure) instead of starting another git process.
 type gitFlight struct {
 	gen     uint64
+	stamp   gitStamp // leader's start stamp (stamp.known indicates leader was cacheable)
 	done    chan struct{}
 	value   gitStatusResult
 	ctx     context.Context
@@ -726,25 +727,27 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 		if err := ctx.Err(); err != nil {
 			return gitStatusResult{err: err}
 		}
+		canCache := cacheable
 		var stamp gitStamp
-		if cacheable {
+		if canCache {
 			stamp = c.stampOf(root)
 			// A root that is not itself a work tree root has no stamp; never
 			// cache an answer we cannot prove current.
-			cacheable = stamp.known
+			canCache = stamp.known
 		}
 		c.mu.Lock()
 		e := c.entry(root)
-		if cacheable && e.cached != nil && e.cached.gen == e.gen && e.cached.stamp == stamp {
+		if canCache && e.cached != nil && e.cached.gen == e.gen && e.cached.stamp == stamp {
 			value := e.cached.value
 			c.mu.Unlock()
 			return value
 		}
 		if e.flight != nil {
 			f := e.flight
-			if f.callers == 0 {
-				// The cancelled read is still shutting down. Wait for it without
-				// joining it, then retry with a fresh read of this root.
+			if f.callers == 0 || f.gen != e.gen || (canCache && (!f.stamp.known || f.stamp != stamp)) {
+				// The in-flight read is orphaned, superseded, unstamped, or
+				// predates a ref-only stamp change. Wait for it to finish
+				// without joining it, then retry with a fresh read.
 				c.mu.Unlock()
 				select {
 				case <-f.done:
@@ -754,7 +757,6 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 				}
 			}
 			f.callers++
-			joined := stamp
 			c.mu.Unlock()
 			select {
 			case <-f.done:
@@ -766,9 +768,10 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 			// An invalidation during the compute makes this answer older than
 			// the event; the caller retries under the new generation. A ref-only
 			// change has no event (it is caught by the stamp), so a cacheable
-			// waiter must also re-check the stamp: otherwise a push landing
-			// while the flight ran would hand it the pre-push ahead/behind.
-			if cacheable && c.stampOf(root) != joined {
+			// waiter must also re-check the current stamp against the leader's
+			// start stamp: otherwise a push landing before or during the flight
+			// would hand it the pre-push ahead/behind.
+			if canCache && (!f.stamp.known || c.stampOf(root) != f.stamp) {
 				continue
 			}
 			c.mu.Lock()
@@ -782,7 +785,7 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 		}
 		gen := e.gen
 		flightCtx, cancel := context.WithCancel(context.Background())
-		f := &gitFlight{gen: gen, done: make(chan struct{}), ctx: flightCtx, cancel: cancel, callers: 1}
+		f := &gitFlight{gen: gen, stamp: stamp, done: make(chan struct{}), ctx: flightCtx, cancel: cancel, callers: 1}
 		e.flight = f
 		c.mu.Unlock()
 		go func() {
@@ -792,7 +795,7 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 			}
 			c.leave(f)
 		}()
-		c.compute(root, cacheable, stamp, gen, f, compute)
+		c.compute(root, canCache, stamp, gen, f, compute)
 		return f.value
 	}
 }

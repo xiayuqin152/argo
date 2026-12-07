@@ -1139,6 +1139,7 @@ class TerminalPane {
         this.resync = null;
         this.readBack = false;
         if (readBack) term.scrollToTop();
+        this.rail?.scheduleHintCheck?.();
         if (r) this.showResync(r.dropped);
       },
     });
@@ -2474,10 +2475,11 @@ class TerminalPane {
       clearTimeout(this._webglStableTimer);
       this._webglStableTimer = 0;
     }
+    let gl = null;
     try {
       // Preserve drawing buffer in the Mac native shell so WKWebView snapshots
       // and idle compositor readbacks never observe a cleared black WebGL canvas.
-      const gl = new WebglAddon(typeof inNativeShell === 'function' && inNativeShell());
+      gl = new WebglAddon(typeof inNativeShell === 'function' && inNativeShell());
       const handleLost = () => {
         if (this.gl !== gl) return;
         this._glLost = true;
@@ -2491,6 +2493,7 @@ class TerminalPane {
       };
       // The browser took the context: DOM renderer until the pane is shown again.
       gl.onContextLoss(handleLost);
+      if (typeof webglPool !== 'undefined') webglPool.reserve?.(poolKey(this.key, this.hostID));
       this.term.loadAddon(gl);
       const canvas = gl._renderer?._canvas;
       if (canvas && typeof canvas.addEventListener === 'function') {
@@ -2504,7 +2507,13 @@ class TerminalPane {
       this._glLost = false;
       this.webgl = true;
       if (typeof webglPool !== 'undefined') webglPool.add(poolKey(this.key, this.hostID), this);
-    } catch { this.webgl = false; }
+    } catch {
+      this._webglCleanup?.();
+      this._webglCleanup = null;
+      this.gl = null;
+      this.webgl = false;
+      try { gl?.dispose?.(); } catch {}
+    }
   }
   // Over the WebGL budget, or the context was lost: back to the DOM renderer.
   dropWebgl() {
@@ -4263,8 +4272,19 @@ export function initTerminals(area) {
   floating = new FloatingTerminal({
     save: (state) => { app.ui.floatingTerminal = sanitizeFloatingTerminal(state); saveUiNow(); },
     pin: (p, on) => on ? pool.pin(poolKey(p.id, p.hostID)) : pool.unpin(poolKey(p.id, p.hostID)),
-    // 窗格被搬进浮层后原 tabview 里只剩占位，小 × 的显隐要立刻重算。
-    layoutChanged: () => syncPaneCloseButtons(),
+    // 窗格被搬进浮层后原 tabview 里只剩占位：若它正是当前放大窗格则先退出放大，再重算小 × 显隐。
+    layoutChanged: () => {
+      const p = floating?.pane;
+      if (p && p.hostID === activeHostID() && p.ws === app.wsId) {
+        const ctx = p.ctx || termCtx.get(p.id);
+        const tab = ctx && tabOf(ctx, p.key);
+        const el = tab && spaces.get(ctx)?.tabEls.get(tab.id);
+        if (tab && (zoomed.get(tab.id)?.key === p.key || el?.dataset.zoom === p.key)) {
+          setZoom(ctx, tab, null);
+        }
+      }
+      syncPaneCloseButtons();
+    },
     search: (p) => p && openTerminalSearch(p),
     focus: () => { if (!focusActive()) addBtn?.focus(); },
     dragEnded: () => resizeGate.dragEnded(),
@@ -4984,7 +5004,7 @@ export const zoomedPane = (tab = activeTab()) => (tab && cur() ? zoomKey(tab) : 
 function setZoom(ctx, tab, next, handoffKey = null) {
   const el = space(ctx).tabEls.get(tab.id);
   if (!el) return false;
-  const before = zoomKey(tab);
+  const before = zoomKey(tab) || el.dataset.zoom || null;
   if (next) zoomed.set(tab.id, next); else zoomed.delete(tab.id);
   applyZoom(ctx, tab, el);
   renderTabHeaders(el, tab, ctx);
@@ -4995,17 +5015,17 @@ function setZoom(ctx, tab, next, handoffKey = null) {
   // Only xterm's own focus: PaneTerminal.focus() also refits, and the
   // ResizeObserver already does that once; a second refit in the next frame
   // would send the same resize twice.
-  if (p && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
+  if (p && !isFloating(p) && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
   if (!next && before && ctx === cur() && !el.hidden) {
     bgPump();
     requestAnimationFrame(() => {
       if (el.hidden || zoomKey(tab)) return;
-      const ps = leafKeys(tab.tree).filter((k) => k !== before).map((k) => panes.get(k)).filter(Boolean);
+      const ps = leafKeys(tab.tree).filter((k) => k !== before).map((k) => panes.get(k)).filter((s) => s && !isFloating(s));
       for (const s of ps) s.ensureOpen?.({ refit: false });
       for (const s of ps) s.refit?.(true);
     });
   }
-  bus.emit('pane-zoom', { tab: tab.id, key: next?.key || null });
+  bus.emit('pane-zoom', { tab: tab.id, key: zoomKey(tab) });
   return true;
 }
 export function togglePaneZoom(key) {
@@ -5020,7 +5040,8 @@ export function togglePaneZoom(key) {
 }
 export function exitPaneZoom(tab = activeTab(), handoffKey = null) {
   const ctx = cur();
-  if (!tab || !ctx || !zoomKey(tab)) return false;
+  const el = tab && ctx && spaces.get(ctx)?.tabEls.get(tab.id);
+  if (!tab || !ctx || (!zoomKey(tab) && !el?.classList.contains('zoomed'))) return false;
   return setZoom(ctx, tab, null, handoffKey);
 }
 export const canZoomPane = () => { const tab = activeTab(); return !!tab && !!cur() && (leafKeys(tab?.tree).length > 1 || !!zoomKey(tab)); };
@@ -5211,14 +5232,15 @@ function tickCheckChips() {
 // information at all is hidden (panehead-model.js); only the pane's 1px focus
 // line remains, and the terminal search bar moves to the pane's top edge.
 function dedupeHeads(tab) {
-  const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter((x) => x?.kind === 'terminal' && x.nameEl);
+  const keys = leafKeys(tab.tree);
+  const ps = keys.map((k) => panes.get(k)).filter((x) => x?.kind === 'terminal' && x.nameEl);
   if (!ps.length) return;
   const label = (panes.get(tab.focus) || ps[0]).label();
   let prevDir = null;
   let relink = false;
   for (const x of ps) {
     const state = paneHeadState({
-      paneCount: ps.length,
+      paneCount: keys.length,
       rich: x.el.classList.contains('pane-rich'),
       name: x.nameEl.textContent,
       label,
@@ -6694,6 +6716,7 @@ async function split(key, dir, { connect = '' } = {}) {
     return n;
   };
   tab.tree = canInPlace ? replaceLeafInPlace(tab.tree, key, splitTree) : (inPlace ? plain : even);
+  if (canInPlace && typeof visibleCache !== 'undefined') visibleCache.tabRef = null;
   tab.focus = np.key;
   saveUiNow();
   if (canInPlace) {

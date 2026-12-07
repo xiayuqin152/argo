@@ -22,7 +22,7 @@
 .plan-pop .pp-item { display: flex; gap: 6px; align-items: baseline; padding: 3px 8px; border-radius: var(--radius-xs); line-height: 1.4; }
 .plan-pop .pp-mark { flex: none; width: 12px; text-align: center; color: var(--muted-foreground); }
 .plan-pop .pp-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.plan-pop .pp-item.done { opacity: .55; }
+.plan-pop .pp-item.done .pp-text { color: var(--muted-foreground); }
 .plan-pop .pp-item.done .pp-mark { color: var(--agent-done); }
 .plan-pop .pp-item.in-progress { background: var(--accent-half); font-weight: 600; }
 .plan-pop .pp-item.in-progress .pp-mark { color: var(--agent-working); }

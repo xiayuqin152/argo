@@ -157,6 +157,110 @@ final class DiagBundleTests: XCTestCase {
         }
     }
 
+    func testMergeRejectsNonRegularModesOversizeAndNormalizesExternalAttributes() throws {
+        struct RawEntry {
+            let name: String
+            let method: UInt16
+            let compressed: Data
+            let uncompressedSize: UInt32
+            let external: UInt32
+        }
+
+        func buildZip(_ entries: [RawEntry]) -> Data {
+            var local = Data()
+            var central = Data()
+            func le16(_ d: inout Data, _ v: UInt16) { d.append(contentsOf: [UInt8(v & 0xff), UInt8(v >> 8)]) }
+            func le32(_ d: inout Data, _ v: UInt32) { le16(&d, UInt16(v & 0xffff)); le16(&d, UInt16(v >> 16)) }
+            for e in entries {
+                let nameBytes = Data(e.name.utf8)
+                let offset = UInt32(local.count)
+                let crc = DiagZip.crc32(e.compressed)
+                le32(&local, 0x0403_4b50)
+                le16(&local, 20); le16(&local, 0x0800); le16(&local, e.method); le16(&local, 0); le16(&local, 0)
+                le32(&local, crc); le32(&local, UInt32(e.compressed.count)); le32(&local, e.uncompressedSize)
+                le16(&local, UInt16(nameBytes.count)); le16(&local, 0)
+                local.append(nameBytes)
+                local.append(e.compressed)
+
+                le32(&central, 0x0201_4b50)
+                le16(&central, 0x0314); le16(&central, 20); le16(&central, 0x0800); le16(&central, e.method); le16(&central, 0); le16(&central, 0)
+                le32(&central, crc); le32(&central, UInt32(e.compressed.count)); le32(&central, e.uncompressedSize)
+                le16(&central, UInt16(nameBytes.count)); le16(&central, 0); le16(&central, 0); le16(&central, 0); le16(&central, 0)
+                le32(&central, e.external); le32(&central, offset)
+                central.append(nameBytes)
+            }
+            var end = Data()
+            le32(&end, 0x0605_4b50)
+            le16(&end, 0); le16(&end, 0)
+            le16(&end, UInt16(entries.count)); le16(&end, UInt16(entries.count))
+            le32(&end, UInt32(central.count)); le32(&end, UInt32(local.count))
+            le16(&end, 0)
+            return local + central + end
+        }
+
+        func readCentralExternals(_ zip: Data) throws -> [String: UInt32] {
+            let b = [UInt8](zip)
+            func u16(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+            func u32(_ i: Int) -> UInt32 { UInt32(u16(i)) | (UInt32(u16(i + 2)) << 16) }
+            let eocd = b.count - 22
+            XCTAssertEqual(u32(eocd), 0x0605_4b50)
+            let total = u16(eocd + 10)
+            var at = Int(u32(eocd + 16))
+            var out: [String: UInt32] = [:]
+            for _ in 0..<total {
+                XCTAssertEqual(u32(at), 0x0201_4b50)
+                let nameLen = u16(at + 28), extraLen = u16(at + 30), commentLen = u16(at + 32)
+                let ext = u32(at + 38)
+                let name = String(decoding: b[(at + 46)..<(at + 46 + nameLen)], as: UTF8.self)
+                out[name] = ext
+                at += 46 + nameLen + extraLen + commentLen
+            }
+            return out
+        }
+
+        let okPayload = Data("hello".utf8)
+        let validEntry = RawEntry(name: "ok.txt", method: 0, compressed: okPayload, uncompressedSize: UInt32(okPayload.count), external: 0o100644 << 16)
+
+        // Atomic rejection cases (each preceded by a valid entry to prove zero partial writes).
+        let badCases: [(String, [RawEntry])] = [
+            ("symlink", [validEntry, RawEntry(name: "link", method: 0, compressed: Data("/etc/passwd".utf8), uncompressedSize: 11, external: 0o120777 << 16)]),
+            ("fifo", [validEntry, RawEntry(name: "pipe", method: 0, compressed: Data(), uncompressedSize: 0, external: 0o010600 << 16)]),
+            ("char device", [validEntry, RawEntry(name: "cdev", method: 0, compressed: Data(), uncompressedSize: 0, external: 0o020600 << 16)]),
+            ("block device", [validEntry, RawEntry(name: "bdev", method: 0, compressed: Data(), uncompressedSize: 0, external: 0o060600 << 16)]),
+            ("dir mode", [validEntry, RawEntry(name: "dir", method: 0, compressed: Data(), uncompressedSize: 0, external: 0o040755 << 16)]),
+            ("empty name", [validEntry, RawEntry(name: "", method: 0, compressed: Data(), uncompressedSize: 0, external: 0o100644 << 16)]),
+            ("prefixed name > UInt16.max", [validEntry, RawEntry(name: String(repeating: "a", count: Int(UInt16.max) - 4), method: 0, compressed: okPayload, uncompressedSize: UInt32(okPayload.count), external: 0o100644 << 16)]),
+            ("stored size mismatch", [validEntry, RawEntry(name: "bad.bin", method: 0, compressed: okPayload, uncompressedSize: 99, external: 0o100644 << 16)]),
+            ("single entry > maxMergedUncompressedBytes", [validEntry, RawEntry(name: "bomb.log", method: 8, compressed: Data([0x03, 0x00]), uncompressedSize: UInt32(DiagZip.maxMergedUncompressedBytes) + 1, external: 0o100644 << 16)]),
+            ("cumulative > maxMergedUncompressedBytes", [
+                RawEntry(name: "half1.log", method: 8, compressed: Data([0x03, 0x00]), uncompressedSize: UInt32(DiagZip.maxMergedUncompressedBytes / 2 + 10), external: 0o100644 << 16),
+                RawEntry(name: "half2.log", method: 8, compressed: Data([0x03, 0x00]), uncompressedSize: UInt32(DiagZip.maxMergedUncompressedBytes / 2 + 10), external: 0o100644 << 16),
+            ]),
+        ]
+
+        for (label, entries) in badCases {
+            var target = DiagZip(now: Date())
+            target.add("README.txt", Data("base".utf8))
+            let beforeSize = target.finish().count
+            XCTAssertThrowsError(try target.merge(buildZip(entries), prefix: "hosts/bad/"), label)
+            XCTAssertEqual(target.finish().count, beforeSize, "\(label): rejection must be atomic")
+        }
+
+        // Valid regular executable, setuid regular, and mode-0 entries are accepted and normalized to 0o100600 << 16.
+        let goodRaw = buildZip([
+            RawEntry(name: "exec.sh", method: 0, compressed: okPayload, uncompressedSize: UInt32(okPayload.count), external: 0o100755 << 16),
+            RawEntry(name: "suid.bin", method: 0, compressed: okPayload, uncompressedSize: UInt32(okPayload.count), external: 0o104755 << 16),
+            RawEntry(name: "dos.txt", method: 0, compressed: okPayload, uncompressedSize: UInt32(okPayload.count), external: 0),
+        ])
+        var merged = DiagZip(now: Date())
+        try merged.merge(goodRaw, prefix: "hosts/good/")
+        let externals = try readCentralExternals(merged.finish())
+        XCTAssertEqual(externals.count, 3)
+        for (name, ext) in externals {
+            XCTAssertEqual(ext, DiagZip.regularFileExternal, "\(name) must be normalized to 0o100600 << 16")
+        }
+    }
+
     /// One failing host does not lose the others; a write that fails half-way
     /// leaves nothing in 「下载」; the retry saves the bundle.
     func testSaveFailsCleanlyAndRetries() throws {

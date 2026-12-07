@@ -1,10 +1,17 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"loom/internal/ptyd"
 )
 
 func submitLockCount(s *Server) int {
@@ -182,4 +189,222 @@ func TestSubmitLockRemovedByPTYKill(t *testing.T) {
 	if n := submitLockCount(e.s); n != 0 {
 		t.Fatalf("PTY.Kill left %d submit locks", n)
 	}
+}
+
+func fakePTYForSubmitTest(t *testing.T, handle func(req ptyd.Request) ptyd.Response) *ptyd.Client {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "submit.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		ln.Close()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, _, err := ptyd.ReadFrame(c); err != nil {
+					return
+				}
+				_ = ptyd.WriteJSON(c, ptyd.Response{OK: true, Version: ptyd.Version})
+				_, data, err := ptyd.ReadFrame(c)
+				if err != nil {
+					return
+				}
+				var req ptyd.Request
+				if json.Unmarshal(data, &req) != nil {
+					return
+				}
+				_ = ptyd.WriteJSON(c, handle(req))
+			}(conn)
+		}
+	}()
+	return &ptyd.Client{Socket: sock}
+}
+
+func TestSubmitLockWarmFastPathAndDropGenConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("warm lockSubmit issues 0 PTY.Get and does not block behind slow cold PTY.Get or dropSubmitLock", func(t *testing.T) {
+		var mu sync.Mutex
+		exists := map[string]bool{"warm": true, "cold": true}
+		var warmGets, coldGets atomic.Int32
+		coldEntered := make(chan struct{})
+		coldRelease := make(chan struct{})
+
+		client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if req.Op != "get" {
+				return ptyd.Response{OK: true}
+			}
+			switch req.ID {
+			case "warm":
+				warmGets.Add(1)
+			case "cold":
+				if coldGets.Add(1) == 1 {
+					close(coldEntered)
+					<-coldRelease
+				}
+			}
+			mu.Lock()
+			ok := exists[req.ID]
+			mu.Unlock()
+			if !ok {
+				return ptyd.Response{Error: "terminal not found"}
+			}
+			return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}}
+		})
+		s := &Server{PTY: client}
+
+		// Cold prime for "warm": exactly 1 PTY.Get.
+		u := s.lockSubmit("warm")
+		u()
+		if warmGets.Load() != 1 {
+			t.Fatalf("cold warmGets = %d, want 1", warmGets.Load())
+		}
+
+		// Start a slow cold lockSubmit on "cold" that stalls inside PTY.Get.
+		coldDone := make(chan struct{})
+		go func() {
+			defer close(coldDone)
+			release := s.lockSubmit("cold")
+			release()
+		}()
+		<-coldEntered
+
+		// Warm lockSubmit on "warm" MUST proceed immediately with 0 additional PTY.Get calls.
+		warmDone := make(chan struct{})
+		go func() {
+			defer close(warmDone)
+			for range 5 {
+				rel := s.lockSubmit("warm")
+				rel()
+			}
+		}()
+		select {
+		case <-warmDone:
+		case <-time.After(time.Second):
+			close(coldRelease)
+			t.Fatal("warm lockSubmit blocked behind slow cold PTY.Get on another terminal")
+		}
+		if warmGets.Load() != 1 {
+			close(coldRelease)
+			t.Fatalf("warm lockSubmit issued extra PTY.Get calls: %d, want 1", warmGets.Load())
+		}
+
+		// dropSubmitLock on an unrelated terminal MUST NOT block on in-flight PTY.Get.
+		dropDone := make(chan struct{})
+		go func() {
+			defer close(dropDone)
+			s.dropSubmitLock("warm")
+		}()
+		select {
+		case <-dropDone:
+		case <-time.After(time.Second):
+			close(coldRelease)
+			t.Fatal("dropSubmitLock blocked on in-flight PTY.Get")
+		}
+
+		close(coldRelease)
+		<-coldDone
+		s.dropSubmitLock("cold")
+		if n := submitLockCount(s); n != 0 {
+			t.Fatalf("leftover submit locks = %d, want 0", n)
+		}
+	})
+
+	t.Run("cold-miss racing dropSubmitLock leaves 0 leaked entries", func(t *testing.T) {
+		var mu sync.Mutex
+		alive := true
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var gets atomic.Int32
+
+		client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			n := gets.Add(1)
+			mu.Lock()
+			ok := alive
+			mu.Unlock()
+			if n == 1 {
+				close(entered)
+				<-release
+				// Simulate Get succeeding just before terminal removal completed.
+				return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}}
+			}
+			if !ok {
+				return ptyd.Response{Error: "terminal not found"}
+			}
+			return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}}
+		})
+		s := &Server{PTY: client}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			rel := s.lockSubmit("raced")
+			rel()
+		}()
+		<-entered
+
+		// Terminal is removed while cold-miss PTY.Get is in flight.
+		mu.Lock()
+		alive = false
+		mu.Unlock()
+		s.dropSubmitLock("raced")
+		close(release)
+		<-done
+
+		if gets.Load() < 2 {
+			t.Fatalf("expected retry after submitDropGen bump, got %d PTY.Get calls", gets.Load())
+		}
+		if n := submitLockCount(s); n != 0 {
+			t.Fatalf("cold-miss racing dropSubmitLock leaked %d lock(s)", n)
+		}
+	})
+
+	t.Run("closed draining lock is never overwritten", func(t *testing.T) {
+		client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}}
+		})
+		s := &Server{PTY: client}
+
+		held := s.lockSubmit("drain")
+		s.submitMu.Lock()
+		orig := s.submitLocks["drain"]
+		s.submitMu.Unlock()
+
+		// Close while held: lock stays in map with closed=true, waiters=1.
+		s.dropSubmitLock("drain")
+
+		// Another lockSubmit must return no-op and never overwrite orig or bump waiters.
+		noop := s.lockSubmit("drain")
+		noop()
+		s.submitMu.Lock()
+		cur := s.submitLocks["drain"]
+		waiters := 0
+		if cur != nil {
+			waiters = cur.waiters
+		}
+		s.submitMu.Unlock()
+		if cur != orig || waiters != 1 {
+			t.Fatalf("draining lock mutated: same=%v waiters=%d, want true/1", cur == orig, waiters)
+		}
+
+		held()
+		if n := submitLockCount(s); n != 0 {
+			t.Fatalf("after draining lock released: %d entries, want 0", n)
+		}
+	})
 }

@@ -250,7 +250,7 @@ test('buffer switches and resize fence late normal/alternate replies', async t =
   assert.equal(f.pane.resizeCalls, 0);
 });
 
-test('N trim invalidates a scan anchor without a resize; DPR only updates pixels', async t => {
+test('N trim preserves scrollback-bottom anchor to narrow surviving rows; DPR only updates pixels', async t => {
   const f = await fixture(t);
   await f.write('ok\r\n'.repeat(10) + secret + '\r\nsafe');
   await f.answer(f.scan());
@@ -262,8 +262,9 @@ test('N trim invalidates a scan anchor without a resize; DPR only updates pixels
   assert.equal(f.mask.epoch, epoch); assert.ok(coarse[0].marker.line < before);
   f.assertCovered();
   await f.answer(pending);
-  assert.deepEqual([...f.mask.decos], coarse, 'a trimmed anchor cannot apply an old reply');
-  await f.answer(f.scan()); f.assertCovered();
+  assert.ok([...f.mask.decos].every(d => !d.rough), 'surviving rows narrow directly from the shifted reply');
+  assert.deepEqual(ranges(f.mask), [[6, 6, 8]]);
+  f.assertCovered();
   const precise = [...f.mask.decos], asks = f.requests.length;
   f.render.renderService.dimensions.css.cell = { width: 12, height: 20 };
   f.render.renderService.onDimensionsChange.fire();
@@ -322,8 +323,30 @@ test('N trim replaces a top history window at the same viewportY while a resize 
   assert.equal(f.term.buffer.active.viewportY, 0, 'trim clamps the replacement window to the same Y');
   assert.equal(f.mask.epoch, epoch); assert.equal(f.pane.resizeCalls, 1);
   f.assertCovered({ visible: true });
-  const coarse = [...f.mask.decos];
   await f.answer(pending);
-  assert.deepEqual([...f.mask.decos], coarse, 'the removed old anchor cannot clear replacement covers');
-  await f.answer(f.scan()); f.assertCovered();
+  assert.ok([...f.mask.decos].every(d => !d.rough), 'surviving replacement rows narrow directly from the shifted reply');
+  assert.deepEqual(ranges(f.mask), [[1, 6, 8]]);
+  f.assertCovered({ visible: true });
+});
+
+test('full scrollback trim (scrollback = 0) disposes scrollback-bottom anchor, preserves replacement covers, and rescans after SCAN_DELAY', async t => {
+  const f = await fixture(t, { scrollback: 100 });
+  await f.write(' '.repeat(30) + secret + '\r\n' + 'safe\r\n'.repeat(30) + secret + '\r\n' + 'safe');
+  await f.answer(f.scan());
+  f.term.scrollToTop(); f.refresh();
+  f.term.resize(80, 4); const pending = f.scan();
+  const epoch = f.mask.epoch;
+  f.term.options.scrollback = 0;
+  assert.equal(f.mask.epoch, epoch);
+  f.assertCovered({ visible: true });
+  const coarse = [...f.mask.decos];
+  const asksBefore = f.requests.length;
+  await f.answer(pending);
+  assert.deepEqual([...f.mask.decos], coarse, 'a disposed anchor cannot apply an old reply');
+  assert.equal(f.mask.done, 0);
+  t.mock.timers.tick(10);
+  assert.equal(f.requests.length, asksBefore, 'disposed anchor backs off to SCAN_DELAY instead of 0ms livelock');
+  await f.answer(f.scan());
+  assert.ok([...f.mask.decos].every(d => !d.rough));
+  f.assertCovered({ visible: true });
 });

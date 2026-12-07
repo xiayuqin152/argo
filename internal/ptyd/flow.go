@@ -478,7 +478,7 @@ func (t *terminal) writeClient(c *client) {
 				// Leading-edge immediate send for snappy interactive echo (0ms delay
 				// when idle >= frameDelay); trailing-edge coalesce only when small
 				// chunks follow within frameDelay of the previous send.
-				if avail < frameMax && !lastSent.IsZero() {
+				if avail < frameMax && len(c.events) == 0 && !t.closedClients && !t.outputDone && !lastSent.IsZero() {
 					if wait := frameDelay - now.Sub(lastSent); wait > 0 {
 						select {
 						case <-notify:

@@ -79,6 +79,20 @@ func lowerByte(c byte) byte {
 	return c
 }
 
+func lowerASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := make([]byte, len(s))
+			copy(b, s[:i])
+			for j := i; j < len(s); j++ {
+				b[j] = lowerByte(s[j])
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
 // The fold helpers compare a name with an already lower-cased query,
 // folding ASCII letters only.
 
@@ -270,7 +284,7 @@ func subsequenceScore(name, q, ql string, short int, lastPos []int) (int, bool) 
 		} else if prev >= 0 {
 			s -= min(j-prev-1, 15)
 		}
-		if name[j] == q[k] {
+		if len(q) == m && name[j] == q[k] {
 			s += 2
 		}
 		prev, pos = j, j+1
@@ -381,7 +395,7 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 	} else if i := strings.LastIndexByte(query, '.'); i > 0 && i+1 < len(query) {
 		qual, query = query[:i], query[i+1:]
 	}
-	ql := strings.ToLower(query)
+	ql := lowerASCII(query)
 	qualLower := strings.ToLower(qual)
 	qmask := charMask(ql)
 

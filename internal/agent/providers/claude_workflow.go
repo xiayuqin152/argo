@@ -620,6 +620,9 @@ func (c *claudeSession) readWorkflowsIndexed(s *model.Snapshot, agentIdx map[str
 		c.runs = map[string]*claudeWorkflowRun{}
 	}
 	for _, id := range ids {
+		if c.readContext != nil && c.readContext.Err() != nil {
+			return
+		}
 		dir := filepath.Join(root, id)
 		dirInfo, dirErr := os.Stat(dir)
 		hasDir := dirErr == nil && dirInfo.IsDir()
@@ -667,6 +670,7 @@ func (c *claudeSession) readWorkflowsIndexed(s *model.Snapshot, agentIdx map[str
 			}
 			continue
 		}
+		r.settled = false
 		if hasDir {
 			r.noteMod(dirInfo.ModTime())
 			if err := r.readJournal(); err != nil {
@@ -698,6 +702,9 @@ func (c *claudeSession) readWorkflowsIndexed(s *model.Snapshot, agentIdx map[str
 					return
 				}
 				c.readSubIndexed(s, agentIdx, agent, filepath.Join(dir, "agent-"+agent+".jsonl"), r.dirMod)
+				if c.readContext != nil && c.readContext.Err() != nil {
+					return
+				}
 				if sub := c.subs[agent]; sub != nil {
 					if sub.file.jsonl.identity != nil {
 						r.noteMod(sub.file.jsonl.identity.ModTime())

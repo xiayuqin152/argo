@@ -117,7 +117,7 @@ func Scan(terminals []Terminal, withUnowned bool) (Result, error) {
 	var err error
 	switch {
 	case listLoose:
-		byPID, err = scanAll(candidatePIDs(candidates))
+		byPID, err = scanAll(tree)
 	case len(candidates) > 0:
 		byPID, err = scanPlatform(candidatePIDs(candidates))
 	}

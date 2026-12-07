@@ -7,7 +7,7 @@
 // menu, and popup dialogs. There is no permanent panel or sidebar.
 import { h, icon, asset, ensureStylesheet, bus } from './util.js';
 import { apiFor, api } from './api.js';
-import { activeHostID, clientFor } from './host-client.js';
+import { activeHostID, clientFor, HostScopedMap } from './host-client.js';
 import { fileURL } from './images-model.js';
 import { isImagePath } from './image-diff-core.js';
 import { createImageDiff } from './image-diff-view.js';
@@ -62,13 +62,15 @@ export const lastComparison = () => lastCompare;
 
 export async function createCheckpoint(ws = app.ws, { silent = false, note = '' } = {}) {
   if (!ws) { toast('先选择一个工作区', 'warn'); return null; }
+  const hostID = ws.hostID || activeHostID();
+  const counts = checkpointCounts.bound(hostID);
   try {
-    const res = await wsApi(ws).createCheckpoint(ws.id, note ? { note } : {});
+    const res = await apiFor(hostID).createCheckpoint(ws.id, note ? { note } : {});
     const cp = res?.checkpoint;
     if (res?.unchanged) {
       if (!silent) toast('内容没有变化，未新建检查点');
     } else if (cp) {
-      if (checkpointCounts.has(ws.id)) checkpointCounts.set(ws.id, (checkpointCounts.get(ws.id) || 0) + 1);
+      if (counts.has(ws.id)) counts.set(ws.id, (counts.get(ws.id) || 0) + 1);
       const skipped = (cp.skipped || []).length;
       const extra = skipped ? `，${skipped} 个仓库被跳过` : '';
       if (!silent) toast(`已创建检查点：${cp.repos.length} 个仓库，${cp.files} 个文件${extra}`);
@@ -226,7 +228,7 @@ export async function openCheckpoints(ws = app.ws) {
         skippedFiles.length ? h('div.ck-skipped', `跳过大文件：${skippedFiles.slice(0, 3).join('、')}${skippedFiles.length > 3 ? ` 等 ${skippedFiles.length} 个` : ''}`) : null,
         dirs ? h('div.ck-skipped', dirs) : null,
         secrets.length ? h('div.ck-skipped.ck-secrets', `未收录：疑似密钥文件 ${secrets.slice(0, 3).join('、')}${secrets.length > 3 ? ` 等 ${secrets.length} 个` : ''}（未跟踪的这类文件检查点不记录）`) : null,
-        untracked.length ? untrackedEl(ws, untracked, paint) : null),
+        untracked.length ? untrackedEl(hostApi, untracked, paint) : null),
       h('div.ck-actions',
         h('button.btn.sm', { type: 'button', dataset: { pin: cp.pinned ? '1' : '0' }, title: cp.pinned ? '取消固定后按保留数量参与清理' : '固定后不会被自动清理或「清理旧检查点」删除', onclick: async () => {
           try { await hostApi.pinCheckpoint(ws.id, cp.id, !cp.pinned); await paint(); }
@@ -261,7 +263,7 @@ export async function openCheckpoints(ws = app.ws) {
 
 // FT14-03 ②③: the untracked files a checkpoint recorded, each removable
 // from every checkpoint (a secret that should never have been saved).
-function untrackedEl(ws, repos, repaint) {
+function untrackedEl(hostApi, repos, repaint) {
   const box = h('div.ck-untracked', { hidden: true });
   const toggle = h('button.ck-untracked-toggle', { type: 'button', 'aria-expanded': 'false', onclick: () => {
     box.hidden = !box.hidden;
@@ -270,15 +272,14 @@ function untrackedEl(ws, repos, repaint) {
       box.append(...repos.map((r) => h('div.ck-files',
         r.untracked?.map((rel) => h('div.ck-file', { dataset: { untracked: rel } },
           h('span.ck-file-path', repos.length > 1 ? `${r.name}/${rel}` : rel),
-          h('button.btn.sm', { type: 'button', title: '从这台主机上全部检查点中移除这个文件', onclick: () => removeFromAll(r.path, rel).then((done) => done && repaint()) }, '移除…'))) || [],
+          h('button.btn.sm', { type: 'button', title: '从这台主机上全部检查点中移除这个文件', onclick: () => removeFromAll(hostApi, r.path, rel).then((done) => done && repaint()) }, '移除…'))) || [],
         r.untrackedCount > (r.untracked?.length || 0) ? h('div.hint', `…另有 ${r.untrackedCount - (r.untracked?.length || 0)} 个未列出`) : null)));
     }
   } }, repos.map(untrackedText).join('；'));
   return h('div.ck-note', toggle, box);
 }
 
-async function removeFromAll(repo, rel) {
-  const hostApi = apiFor(activeHostID());
+async function removeFromAll(hostApi, repo, rel) {
   let preview;
   try { preview = await hostApi.removeCheckpointPath({ repo, path: rel, preview: true }); }
   catch (e) { toastError('读取失败：', e); return false; }
@@ -317,18 +318,20 @@ async function removeFromAll(repo, rel) {
 // D73/FT16-04: one prompt in the pane head of the first Agent that changed a
 // file while the automatic switch is off and the workspace has no
 // checkpoint. Either answer (or turning auto on anywhere) ends it for good.
-const checkpointCounts = new Map(); // ws -> count, read once per session
+const checkpointCounts = new HostScopedMap(); // host -> (ws -> count), read once per session
 async function maybeAutoHint() {
   const hostID = activeHostID(), hostApi = apiFor(hostID), host = hostState(hostID), version = host.readVersion;
   const ws = app.wsId;
   if (!ws || !app.checkpointSynced || app.checkpointHintAnswered || app.settings.checkpointAuto || document.querySelector('.pane-ck-hint')) return;
   const agents = app.agentsByWs.get(ws) || [];
   if (!agents.some((a) => a.edited)) return;
-  if (!checkpointCounts.has(ws)) {
-    checkpointCounts.set(ws, null);
-    try { checkpointCounts.set(ws, (await hostApi.checkpoints(ws)).length); } catch { checkpointCounts.delete(ws); return; }
+  const counts = checkpointCounts.bound(hostID);
+  if (!counts.has(ws)) {
+    counts.set(ws, null);
+    try { counts.set(ws, (await hostApi.checkpoints(ws)).length); } catch { counts.delete(ws); return; }
   }
-  const run = autoHintRun({ synced: !!app.checkpointSynced, auto: app.settings.checkpointAuto, answered: !!app.checkpointHintAnswered, checkpoints: checkpointCounts.get(ws), agents });
+  if (hostID !== activeHostID() || host.readVersion !== version || ws !== app.wsId) return;
+  const run = autoHintRun({ synced: !!app.checkpointSynced, auto: app.settings.checkpointAuto, answered: !!app.checkpointHintAnswered, checkpoints: counts.get(ws), agents });
   const a = run && agents.find((x) => x.run === run);
   const pane = a && paneOf(a.terminal);
   if (!pane?.head || hostID !== activeHostID() || host.readVersion !== version || ws !== app.wsId || document.querySelector('.pane-ck-hint')) return;
@@ -409,7 +412,7 @@ function driftEl(plan) {
 // right below it (checkpoint version → current file).
 const DIFF_LINES = 400;
 
-function imageDiffEl(d, { ws, cpId, repo, path, views }) {
+function imageDiffEl(d, { ws, cpId, repo, path, imgScope }) {
   ensureStylesheet('image-diff', asset('/css/image-diff.css'));
   const hostID = ws.hostID || activeHostID();
   const client = clientFor(hostID);
@@ -434,7 +437,7 @@ function imageDiffEl(d, { ws, cpId, repo, path, views }) {
   });
   const el = h('div.ck-diff.ck-imgdiff', view.el);
   el._imgdiff = view;
-  views.push(view);
+  imgScope.views.add(view);
   return el;
 }
 
@@ -450,7 +453,7 @@ function diffEl(d, ctx) {
     lines.length > DIFF_LINES ? h('div.hint', `只显示前 ${DIFF_LINES} 行，共 ${lines.length} 行。`) : null);
 }
 
-function fileRows(ws, cp, repo, items, kind, sel, views) {
+function fileRows(ws, cp, repo, items, kind, sel, imgScope) {
   const hostApi = apiFor(ws.hostID || activeHostID());
   const row = (f, label) => {
     const box = h('input', { type: 'checkbox', checked: 'checked', 'aria-label': `恢复 ${f.rel}`, dataset: { path: f.path } });
@@ -460,15 +463,36 @@ function fileRows(ws, cp, repo, items, kind, sel, views) {
     const name = h('button.ck-file-name', { type: 'button', title: '查看这个文件相对检查点的差异', 'aria-expanded': 'false' }, h('span.ck-file-path', label));
     const wrap = h('div.ck-file-wrap');
     name.onclick = async () => {
-      if (open) { open._imgdiff?.destroy(); open.remove(); open = null; name.setAttribute('aria-expanded', 'false'); return; }
+      if (open) {
+        if (open._imgdiff) {
+          open._imgdiff.destroy();
+          imgScope.views.delete(open._imgdiff);
+        }
+        open.remove();
+        open = null;
+        name.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      if (imgScope.closed) return;
       open = h('div.ck-diff.hint', '正在读取差异…');
       wrap.append(open);
       name.setAttribute('aria-expanded', 'true');
       const slot = open;
+      let diff;
+      try { diff = await hostApi.checkpointDiff(ws.id, cp.id, { repo, path: f.path }); }
+      catch (e) {
+        if (open !== slot || imgScope.closed) return;
+        const el = h('div.ck-diff.error-text', '读取差异失败：' + e.message);
+        slot.replaceWith(el);
+        open = el;
+        return;
+      }
+      if (open !== slot || imgScope.closed) return;
       let el;
-      try { el = diffEl(await hostApi.checkpointDiff(ws.id, cp.id, { repo, path: f.path }), { ws, cpId: cp.id, repo, path: f.path, views }); }
+      try { el = diffEl(diff, { ws, cpId: cp.id, repo, path: f.path, imgScope }); }
       catch (e) { el = h('div.ck-diff.error-text', '读取差异失败：' + e.message); }
-      if (open === slot) { slot.replaceWith(el); open = el; }
+      slot.replaceWith(el);
+      open = el;
     };
     wrap.prepend(h('div.ck-file', { dataset: { kind, rel: f.rel } }, box, name));
     return wrap;
@@ -507,7 +531,13 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
   const staged = plan.staged || 0;
   const resetBox = staged ? h('input', { type: 'checkbox', checked: resetIndex ? 'checked' : undefined, dataset: { resetIndex: '1' } }) : null;
   const listed = plan.repos.flatMap((r) => [...r.rewrite, ...r.delete]);
-  const imgViews = []; // inline image comparisons live as long as this dialog
+  const imgScope = { views: new Set(), closed: false }; // inline image comparisons live as long as this dialog
+  const disposeImgScope = () => {
+    if (imgScope.closed) return;
+    imgScope.closed = true;
+    for (const v of imgScope.views) v.destroy();
+    imgScope.views.clear();
+  };
   // Selection state shared by the file, directory and repository boxes.
   const summaryText = h('span');
   const scopeEl = h('strong');
@@ -550,8 +580,8 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
       }
       const section = h('section.ck-repo', { dataset: { repo: r.root } },
         h('label.ck-repo-head', repoBox, h('strong', r.name), files.length ? null : h('span.hint', r.skipped?.length ? '无法恢复' : '无变化')));
-      if (r.rewrite.length) section.append(h('div.ck-group-label', `将改写（${r.rewrite.length}）`), fileRows(ws, cp, r.root, r.rewrite, 'rewrite', sel, imgViews));
-      if (r.delete.length) section.append(h('div.ck-group-label', `将删除（${r.delete.length}）`), fileRows(ws, cp, r.root, r.delete, 'delete', sel, imgViews));
+      if (r.rewrite.length) section.append(h('div.ck-group-label', `将改写（${r.rewrite.length}）`), fileRows(ws, cp, r.root, r.rewrite, 'rewrite', sel, imgScope));
+      if (r.delete.length) section.append(h('div.ck-group-label', `将删除（${r.delete.length}）`), fileRows(ws, cp, r.root, r.delete, 'delete', sel, imgScope));
       if (r.skipped?.length) section.append(h('div.ck-group-label', `跳过（${r.skipped.length}）`), skippedList(r.skipped));
       return section;
     }),
@@ -591,8 +621,9 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
         ]
       : [{ label: '关闭', value: null, primary: true }],
     init: (c) => { c.box.classList.add('ck-wide'); },
+    onDispose: disposeImgScope,
   });
-  for (const v of imgViews) v.destroy();
+  disposeImgScope();
   return true;
 }
 

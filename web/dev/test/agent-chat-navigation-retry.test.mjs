@@ -168,3 +168,64 @@ test('a cancelled retry cannot restore an error or replace a newer query result'
   assert.equal(f.n.rows.children[0].dataset.id, 'current result'); assert.equal(f.n.loading, false);
   assert.equal(f.pollCalls(), 0); assert.equal(f.document.activeElement, f.n.query);
 });
+
+test('search and outline buttons toggle close when active, arrow keys traverse results, and status.dataset.error tracks failure state', async t => {
+  const f = fixture(t), { n, chat } = f;
+  // 1. Clicking active searchBtn closes panel; switching to outlineBtn stays open; clicking active outlineBtn closes panel.
+  n.searchBtn.click();
+  assert.equal(n.panel.hidden, false);
+  assert.equal(n.mode, 'search');
+  assert.equal(n.searchBtn.getAttribute('aria-pressed'), 'true');
+  n.searchBtn.click();
+  assert.equal(n.panel.hidden, true);
+  assert.equal(n.searchBtn.getAttribute('aria-pressed'), 'false');
+
+  n.outlineBtn.click();
+  await f.succeed(0, page(chat.identity, [message('q1', 10), message('q2', 20), message('q3', 30)]));
+  assert.equal(n.panel.hidden, false);
+  assert.equal(n.mode, 'questions');
+  assert.equal(n.outlineBtn.getAttribute('aria-pressed'), 'true');
+  // Switching from questions to search keeps panel open.
+  n.searchBtn.click();
+  assert.equal(n.panel.hidden, false);
+  assert.equal(n.mode, 'search');
+  // Re-opening questions and clicking outlineBtn again closes panel.
+  n.outlineBtn.click();
+  await f.succeed(1, page(chat.identity, [message('q1', 10), message('q2', 20), message('q3', 30)]));
+  n.outlineBtn.click();
+  assert.equal(n.panel.hidden, true);
+
+  // 2. ArrowDown from query focuses first (or aria-current) result; ArrowDown/ArrowUp/Home/End traverse rows; ArrowUp at 0 returns to query.
+  n.query.value = 'match';
+  n.open('search');
+  await f.succeed(2, page(chat.identity, [message('m1', 10), message('m2', 20), message('m3', 30)]));
+  const rows = [...n.rows.children];
+  assert.equal(rows.length, 3);
+  n.query.focus();
+  f.dispatch(n.query, 'keydown', { key: 'ArrowDown' });
+  assert.equal(f.document.activeElement, rows[0]);
+  f.dispatch(rows[0], 'keydown', { key: 'ArrowDown' });
+  assert.equal(f.document.activeElement, rows[1]);
+  f.dispatch(rows[1], 'keydown', { key: 'End' });
+  assert.equal(f.document.activeElement, rows[2]);
+  f.dispatch(rows[2], 'keydown', { key: 'Home' });
+  assert.equal(f.document.activeElement, rows[0]);
+  f.dispatch(rows[0], 'keydown', { key: 'ArrowUp' });
+  assert.equal(f.document.activeElement, n.query, 'ArrowUp from row 0 returns focus to query in search mode');
+
+  // Selecting middle row sets aria-current="true" so ArrowDown from query jumps straight to it.
+  rows[1].click();
+  await flush();
+  n.query.focus();
+  f.dispatch(n.query, 'keydown', { key: 'ArrowDown' });
+  assert.equal(f.document.activeElement, rows[1], 'ArrowDown from query targets aria-current row when present');
+
+  // 3. status.dataset.error reflects error vs recovered state.
+  assert.equal(n.status.dataset.error, 'false');
+  n.open('questions');
+  await f.fail(3, Error('boom'));
+  assert.equal(n.status.dataset.error, 'true');
+  f.retry().click();
+  await f.succeed(4, page(chat.identity, [message('q1', 10)]));
+  assert.equal(n.status.dataset.error, 'false');
+});

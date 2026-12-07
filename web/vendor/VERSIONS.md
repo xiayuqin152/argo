@@ -59,6 +59,13 @@ existing full-refresh-on-reveal path. These cases and the same-cell-count grid
 resize are covered by `web/dev/test/xterm-atlas-texture.test.mjs` without a
 browser or GPU.
 
+`WebglRenderer`'s constructor also registers `_renderLayers`/`_canvas`/atlas
+disposal before appending `_canvas` and wraps `_initializeWebGLState()` in
+`try { ... } catch (h) { this.dispose(); throw h; }`, so a failed WebGL
+initialization (for example, shader compilation or context loss during startup)
+never leaks orphan canvases, the 600 ms cursor blink timer, the ResizeObserver,
+or event listeners. Covered by `web/dev/test/xterm-atlas-texture.test.mjs`.
+
 `xterm/xterm.mjs` has a local patch to xterm 6.0.0's
 `RenderService.handleSelectionChanged`: scroll events with no previous or new
 selection skip selection redraws; changes while paused use the existing pending

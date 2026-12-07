@@ -4,8 +4,6 @@ import (
 	"context"
 	"strings"
 	"time"
-
-	"loom/internal/redact"
 )
 
 // BuildRecord is one tracked remote build; extensions stream these through
@@ -59,11 +57,29 @@ func (s *Service) HandleBuilds(list []BuildRecord) {
 		default:
 			continue
 		}
-		where := b.Repo + " · " + b.Branch
-		first, _, _ := strings.Cut(strings.TrimSpace(b.Error), "\n")
-		body := strings.TrimSpace(strings.Join([]string{b.Version, first}, "："))
-		// Mask before cutting: a token cut in half slips past the rules.
-		s.dispatch(Message{ID: eventIdentity(event, b.ID, b.State), Event: event, Title: composeTitle("", "SCM "+where, suffix), Body: summary(redact.Text(body)), WS: b.WS, At: s.now().UTC()})
+		s.dispatch(scmMessage(event, b, suffix, s.now().UTC()))
+	}
+}
+
+func scmMessage(event string, b BuildRecord, suffix string, at time.Time) Message {
+	where := b.Repo + " · " + b.Branch
+	version := strings.TrimSpace(b.Version)
+	first, _, _ := strings.Cut(strings.TrimSpace(b.Error), "\n")
+	first = strings.TrimSpace(first)
+	body := version
+	if version != "" && first != "" {
+		body = version + "：" + first
+	} else if first != "" {
+		body = first
+	}
+	// summary masks before cutting: a token cut in half slips past the rules.
+	return Message{
+		ID:    eventIdentity(event, b.ID, b.State),
+		Event: event,
+		Title: composeTitle("", "SCM "+where, suffix),
+		Body:  summary(body),
+		WS:    b.WS,
+		At:    at,
 	}
 }
 

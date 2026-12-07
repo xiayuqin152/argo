@@ -404,4 +404,53 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
                           "tracked askUser release resolves before any retake or subsequent user input is re-evaluated")
         XCTAssertTrue(uiResult.contains("if !takeoverReleases.pending(tab)"))
     }
+
+    func testDialogAndRemoteChooserCleanupAndDuplicateStagingGuard() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+
+        let commit = try LoomSource.slice(tabs, from: "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {", to: "view.commits += 1")
+        XCTAssertTrue(commit.contains("if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }"))
+        XCTAssertTrue(commit.contains("for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }"))
+
+        let crash = try LoomSource.slice(tabs, from: "func webViewWebContentProcessDidTerminate(", to: "// MARK: WKUIDelegate")
+        XCTAssertTrue(crash.contains("if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }"))
+        XCTAssertTrue(crash.contains("for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }"))
+
+        let drop = try LoomSource.slice(tabs, from: "private func drop(_ view: LoomBrowserView) {", to: "private func release(")
+        XCTAssertTrue(drop.contains("if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }"))
+        XCTAssertTrue(drop.contains("for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }"))
+
+        let stage = try LoomSource.slice(tabs, from: "func stageUpload(", to: "func armUpload(")
+        let preGuard = try XCTUnwrap(stage.range(of: "guard !closed, views[tab] != nil else"))
+        let mkDir = try XCTUnwrap(stage.range(of: "FileManager.default.createDirectory(at: dir"))
+        XCTAssertLessThan(preGuard.lowerBound, mkDir.lowerBound, "stageUpload must check tab existence before creating staging dir")
+        let postGuard = try XCTUnwrap(stage.range(of: "guard !closed, views[tab] != nil, uploadDirs[tab]?.contains(dir) == true else"))
+        let postSlice = String(stage[postGuard.lowerBound...])
+        XCTAssertTrue(postSlice.contains("removeStaging(dir)"), "stageUpload must clean up dir if tab closed during download")
+
+        let answer = try LoomSource.slice(tabs, from: "private func remoteChooserAnswer(", to: "final class LoomBrowserView")
+        let stagingGuard = try XCTUnwrap(answer.range(of: "let waiting = remoteChoosers[id], !waiting.staging"))
+        let stagingFlag = try XCTUnwrap(answer.range(of: "remoteChoosers[id]?.staging = true"))
+        let taskStart = try XCTUnwrap(answer.range(of: "Task { @MainActor"))
+        XCTAssertLessThan(stagingGuard.lowerBound, stagingFlag.lowerBound)
+        XCTAssertLessThan(stagingFlag.lowerBound, taskStart.lowerBound, "staging flag must be set synchronously before launching Task")
+        XCTAssertTrue(answer.contains("if !self.finishRemoteChooser(id, urls)"))
+        XCTAssertTrue(answer.contains("if self.finishRemoteChooser(id, nil)"))
+    }
+
+    func testAdoptInsertsCatalogBeforeSyncObservationAndSetObservingRemovesSelectively() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let adopt = try LoomSource.slice(tabs, from: "func adopt(provisional pid: String", to: "func rejectProvisional(")
+        let appendIdx = try XCTUnwrap(adopt.range(of: "catalog.tabs.append(tab)")).lowerBound
+        let syncIdx = try XCTUnwrap(adopt.range(of: "syncObservation(view)")).lowerBound
+        let loadIdx = try XCTUnwrap(adopt.range(of: "loadInitial(view, tab: tab)")).lowerBound
+        XCTAssertLessThan(appendIdx, syncIdx, "adopt must insert tab into catalog before syncObservation reads its workspace")
+        XCTAssertLessThan(syncIdx, loadIdx)
+
+        XCTAssertTrue(tabs.contains("private static let observeScriptMarker = \"// loom-observe-active\\n\""))
+        let setObs = try LoomSource.slice(tabs, from: "private func setObserving(", to: "/// Live subframe documents")
+        XCTAssertTrue(setObs.contains("Self.observeScriptMarker + source"))
+        XCTAssertTrue(setObs.contains("content.userScripts.filter { !$0.source.hasPrefix(Self.observeScriptMarker) }"))
+        XCTAssertFalse(setObs.contains("Self.installBaseScripts(content)"), "must not wipe all user scripts and clobber demo/dark-mode scripts")
+    }
 }

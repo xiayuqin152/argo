@@ -48,7 +48,7 @@ function composer() {
     imagesOf: (terminal, host) => { assert.equal(terminal, id); assert.equal(host, hostID); return chips; },
     saveImages: (terminal, next, host) => { assert.equal(terminal, id); assert.equal(host, hostID); chips.splice(0, chips.length, ...next); },
     imageChip: async (file, path) => ({ name: file.name, path }),
-    toast: message => warnings.push(message), grow() {}, resumeTyped() {},
+    toast: message => warnings.push(message), grow() {}, afterEdit() {}, resumeTyped() {},
     richPaste: () => false, cleanPaste() {},
   };
   vm.runInNewContext(h + '\n' + listenSource + '\n' + errorViews + '\n' + owners + '\n' + uploadImages

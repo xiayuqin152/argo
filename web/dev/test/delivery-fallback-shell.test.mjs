@@ -30,6 +30,12 @@ function makeFixture() {
   Node.prototype.prepend = function(...nodes) {
     for (let i = nodes.length - 1; i >= 0; i--) this.insertBefore(nodes[i], this.childNodes[0] || null);
   };
+  Node.prototype.setRangeText = function(text, start = this.selectionStart ?? this.value.length, end = this.selectionEnd ?? start, mode = 'end') {
+    const val = this.value || '';
+    this.value = val.slice(0, start) + text + val.slice(end);
+    const caret = mode === 'start' ? start : start + text.length;
+    this.selectionStart = this.selectionEnd = caret;
+  };
   function h(selector, ...parts) {
     const props = parts[0] && typeof parts[0] === 'object' && !(parts[0] instanceof Node) ? parts.shift() : {};
     const node = document.createElement(selector.split(/[.#]/)[0] || 'div');
@@ -49,6 +55,9 @@ function makeFixture() {
   }
 
   let host = 'host-a';
+  class ScopedHostMap extends HostScopedMap {
+    constructor(hostFn = () => host, ...rest) { super(hostFn, ...rest); }
+  }
   const panes = new Map(), floatingPanes = new Map();
   const focusCalls = [], writes = [], menuCalls = [], chipFactories = [], storageListeners = [];
   const storeData = new Map();
@@ -95,12 +104,17 @@ function makeFixture() {
     upload: async (...args) => { writes.push(['upload', ...args]); return [{ path: '/tmp/a.txt' }]; },
     complete: async () => [],
     completeSessions: async () => [],
+    sessionRef: async () => ({ title: 'ref', text: 'ref-text' }),
+    pasteImage: async (f) => ({ path: `/tmp/${f.name || 'img.png'}` }),
     queue: async () => ({ items: [] }),
   };
+  let addQuoteImpl = () => true;
+  let htmlToMarkdownImpl = () => ({ text: '' });
+  let pastedImagesImpl = () => ({ images: [], dropped: 0, unsupported: [] });
 
   const sandbox = {
     ...dom, document, window: win, localStore, sessionStore: win.sessionStorage,
-    M, app, bus, h, HostScopedMap, resourceKey: (h, k, id) => `${h}:${k}:${id}`,
+    M, app, bus, h, HostScopedMap: ScopedHostMap, resourceKey: (h, k, id) => `${h}:${k}:${id}`,
     activeHostID: () => host, hostIdentity: () => host,
     apiFor: () => hostApi,
     allPanes: () => [...panes.values()],
@@ -121,7 +135,7 @@ function makeFixture() {
     soon: fn => fn,
     codeContextFor: () => null, pinnedCodeContexts: () => [], prepareCodeContext: async () => null,
     preparePins: async () => [], finishCodeContext() {}, finishPins() {}, renderCodeContexts() {},
-    addQuote() {}, foreignReference: () => null, codeContextLabel: () => '',
+    addQuote: (...args) => addQuoteImpl(...args), foreignReference: () => null, codeContextLabel: () => '',
     withCodeContext: t => t, joinCodeContexts: () => '', needsCodeText: () => false,
     deliverEach: async (_d, ts, fn) => Promise.all(ts.map(async t => ({ ...t, r: await fn(t) }))),
     sendSummary: () => ({ kind: 'delivered', state: 'ok' }),
@@ -132,12 +146,15 @@ function makeFixture() {
     resumePasteBar: () => ({ el: h('div'), typed() {}, gate: async () => true }),
     hasFiles: () => false, isVscodeDrag: () => false, vscodePaths: () => [], safeForTerminal: () => true,
     dropText: () => '', checkFiles: () => '',
-    pastedImages: () => ({ images: [], dropped: 0, unsupported: [] }),
+    pastedImages: (...args) => pastedImagesImpl(...args),
     tooManyImagesText: () => '', clipboardImageFile: () => null, unsupportedImagesText: () => '',
-    htmlToMarkdown: () => ({ text: '' }), richSummary: () => '', RICH_MAX: 65536,
+    DOMParser: class { parseFromString(html) { return { body: html }; } },
+    htmlToMarkdown: (...args) => htmlToMarkdownImpl(...args), richSummary: () => '已转为 Markdown', RICH_MAX: 65536,
     newAttemptID: () => 'att-1', LINK_WAIT_MS: 20000, writesPaused: () => false,
     questionAnswered() {},
     viewImage: async () => {}, inlineURL: () => '', ensureStylesheet() {}, asset: x => x, modal: async () => null,
+    URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+    Image: class { decode() { return Promise.reject(new Error('headless')); } },
     setTimeout, clearTimeout, Date, FormData, File: class { constructor(parts, name, opts) { this.parts = parts; this.name = name; this.type = opts?.type || ''; } },
     Object, Set, Map, WeakMap, Array, Promise, Error, JSON, Math, String, Number,
   };
@@ -152,7 +169,14 @@ function makeFixture() {
   ].join('\n');
   const ctx = vm.createContext(sandbox);
   vm.runInContext(code, ctx, { filename: 'delivery-fallback-shell.js' });
-  return { ...ctx.exports, makePane, app, focusCalls, writes, menuCalls, chipFactories, storageListeners, storeData };
+  return {
+    ...ctx.exports, makePane, app, hostApi, focusCalls, writes, menuCalls, chipFactories, storageListeners, storeData,
+    dispatch: dom.dispatch,
+    setHost: (hId) => { host = hId; },
+    setAddQuote: (fn) => { addQuoteImpl = fn; },
+    setHtmlToMarkdown: (fn) => { htmlToMarkdownImpl = fn; },
+    setPastedImages: (fn) => { pastedImagesImpl = fn; },
+  };
 }
 
 test('UX-14: render() closes open composer without refocusing and hides 讨论中 when Agent exits to fallback shell (including floating panes)', () => {
@@ -240,4 +264,199 @@ test('UX-14: render() closes stale composer when pane rebinds to a different man
   f.render();
   assert.equal(f.composers.has('t3'), false, 'stale run-old composer closed on rebind');
   assert.deepEqual(f.focusCalls, [], 'rebind close uses refocus: false');
+});
+
+test('delivery-picksession-race-and-paste-drafts: pickSession captures ws and guards host/workspace/close/replace races on resolve & reject', async t => {
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate); };
+  for (const race of ['host', 'workspace', 'close', 'replace', 'exit']) {
+    for (const fail of [false, true]) {
+      await t.test(`${race}/${fail ? 'reject' : 'resolve'}`, async () => {
+        const f = makeFixture();
+        const pane = f.makePane('t-sess', 'run-sess');
+        const quotes = [];
+        f.setAddQuote((...args) => { quotes.push(args); return true; });
+        const refCalls = [];
+        let settleRef;
+        f.hostApi.completeSessions = async () => [{ id: 's1', engine: 'claude', cli: 'Claude', title: 'Old Chat', updated: '2026-12-01T00:00:00Z', source: 'src' }];
+        f.hostApi.sessionRef = (...args) => {
+          refCalls.push(args);
+          return new Promise((resolve, reject) => { settleRef = { resolve, reject }; });
+        };
+
+        assert.equal(f.toggleComposer('t-sess', true, { focus: false }), true);
+        const comp = f.composers.get('t-sess');
+        comp.ta.value = 'see @Old';
+        comp.ta.setSelectionRange(8, 8);
+        f.dispatch(comp.ta, 'input');
+        await flush();
+
+        // Trigger pickSession via Tab on the completion listbox.
+        f.dispatch(comp.ta, 'keydown', { key: 'Tab' });
+        assert.equal(refCalls.length, 1);
+        assert.equal(refCalls[0][0], 'ws-a', 'sessionRef receives captured ws');
+
+        if (race === 'host') f.setHost('host-b');
+        if (race === 'workspace') f.app.wsId = 'ws-b';
+        if (race === 'close') f.closeComposer('t-sess', { refocus: false });
+        if (race === 'replace') {
+          f.closeComposer('t-sess', { refocus: false });
+          f.toggleComposer('t-sess', true, { focus: false });
+        }
+        if (race === 'exit') pane.agent = null;
+
+        if (fail) settleRef.reject(new Error('network boom'));
+        else settleRef.resolve({ title: 'Old Chat', text: 'reference block' });
+        await flush();
+
+        assert.equal(quotes.length, 0, 'stale pickSession never calls addQuote');
+        assert.equal(comp.notice.textContent, '', 'stale pickSession never writes error notice');
+        assert.equal(comp.ta.value, 'see @Old', 'stale pickSession leaves textarea untouched');
+      });
+    }
+  }
+
+  // Live pickSession strips @word + runs afterEdit(); when @word was edited away it still calls keepDraft().
+  for (const editedAway of [false, true]) {
+    await t.test(`live/${editedAway ? 'edited-away' : 'drops-at-word'}`, async () => {
+      const f = makeFixture();
+      f.makePane('t-live', 'run-live');
+      const quotes = [];
+      f.setAddQuote((...args) => { quotes.push(args); return true; });
+      let resolveRef;
+      f.hostApi.completeSessions = async () => [{ id: 's1', engine: 'claude', cli: 'Claude', title: 'Alpha', updated: '2026-12-01T00:00:00Z', source: 'src' }];
+      f.hostApi.sessionRef = () => new Promise(resolve => { resolveRef = resolve; });
+
+      f.toggleComposer('t-live', true, { focus: false });
+      const comp = f.composers.get('t-live');
+      Object.defineProperty(comp.ta, 'scrollHeight', { get: () => 64, configurable: true });
+      comp.ta.value = '/compact @Alp';
+      comp.ta.setSelectionRange(13, 13);
+      f.dispatch(comp.ta, 'input');
+      await flush();
+
+      f.dispatch(comp.ta, 'keydown', { key: 'Tab' });
+      if (editedAway) {
+        comp.ta.value = 'completely different draft';
+        comp.ta.setSelectionRange(26, 26);
+      }
+      f.storeData.clear();
+      resolveRef({ title: 'Alpha', text: 'session ref body' });
+      await flush();
+
+      assert.equal(quotes.length, 1);
+      const saved = JSON.parse(f.storeData.get(M.draftKey('host-a')) || '{}')['run-live'];
+      if (editedAway) {
+        assert.equal(saved?.text, 'completely different draft', 'keepDraft persists draft even when @word was edited away');
+      } else {
+        assert.equal(comp.ta.value, '/compact ');
+        assert.equal(saved?.text, '/compact ', 'afterEdit persists updated draft');
+        assert.match(comp.notice.textContent, /作为命令发给/, 'afterEdit runs noteSlash');
+      }
+    });
+  }
+});
+
+test('delivery-picksession-race-and-paste-drafts: pick, insertText, richPaste, undoRich, cleanPaste, and text+image paste all run unified afterEdit()', async () => {
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate); };
+  const f = makeFixture();
+  f.makePane('t-edit', 'run-edit');
+  f.toggleComposer('t-edit', true, { focus: false });
+  const comp = f.composers.get('t-edit');
+  const richBar = comp.el.querySelector('.dq-rich');
+  const richUndoBtn = richBar.querySelector('button');
+  let mockScrollH = 56;
+  Object.defineProperty(comp.ta, 'scrollHeight', { get: () => mockScrollH, configurable: true });
+  const savedDraft = () => JSON.parse(f.storeData.get(M.draftKey('host-a')) || '{}')['run-edit'];
+
+  // 1. richPaste sets richAt, keeps rich bar visible, grows, persists draft, and runs noteSlash.
+  comp.ta.setSelectionRange(0, 0);
+  f.setHtmlToMarkdown(() => ({ text: '**bold** text', counts: { links: 1 } }));
+  f.storeData.clear();
+  mockScrollH = 72;
+  f.dispatch(comp.ta, 'paste', {
+    clipboardData: {
+      files: [],
+      getData: (type) => (type === 'text/html' ? '<b>bold</b> text' : 'bold text'),
+    },
+  });
+  await flush();
+  assert.equal(comp.ta.value, '**bold** text');
+  assert.equal(comp.ta.style.height, '72px', 'richPaste runs grow()');
+  assert.equal(richBar.hidden, false, 'richPaste keeps rich undo bar visible');
+  assert.equal(savedDraft()?.text, '**bold** text', 'richPaste persists draft via keepDraft()');
+
+  // 2. undoRich restores plain text, hides rich bar, grows, persists draft, and runs noteSlash.
+  f.storeData.clear();
+  mockScrollH = 44;
+  richUndoBtn.onclick();
+  await flush();
+  assert.equal(comp.ta.value, 'bold text');
+  assert.equal(richBar.hidden, true);
+  assert.equal(comp.ta.style.height, '44px', 'undoRich runs grow()');
+  assert.equal(savedDraft()?.text, 'bold text', 'undoRich persists draft via keepDraft()');
+
+  // 3. insertText runs grow, keepDraft, noteSlash, and hides invalidated rich bar.
+  comp.ta.value = '';
+  comp.ta.setSelectionRange(0, 0);
+  f.dispatch(comp.ta, 'paste', {
+    clipboardData: { files: [], getData: (type) => (type === 'text/html' ? '<b>bold</b>' : 'bold') },
+  });
+  assert.equal(richBar.hidden, false);
+  // Overwrite selection covering richAt span via insertText with a slash command!
+  comp.ta.setSelectionRange(0, comp.ta.value.length);
+  f.storeData.clear();
+  mockScrollH = 48;
+  comp.insertText('/compact');
+  await flush();
+  assert.equal(comp.ta.value, '/compact');
+  assert.equal(comp.ta.style.height, '48px', 'insertText runs grow()');
+  assert.equal(richBar.hidden, true, 'insertText hides invalidated rich bar');
+  assert.equal(savedDraft()?.text, '/compact', 'insertText persists draft via keepDraft()');
+  assert.match(comp.notice.textContent, /作为命令发给/, 'insertText runs noteSlash()');
+
+  // 4. pick() (slash completion) runs grow, keepDraft, noteSlash, and hides invalidated rich bar.
+  comp.ta.value = '/co';
+  comp.ta.setSelectionRange(3, 3);
+  f.dispatch(comp.ta, 'input');
+  await flush();
+  f.storeData.clear();
+  mockScrollH = 52;
+  f.dispatch(comp.ta, 'keydown', { key: 'Tab' });
+  await flush();
+  assert.equal(comp.ta.value, '/compact ');
+  assert.equal(comp.ta.style.height, '52px', 'pick() runs grow()');
+  assert.equal(savedDraft()?.text, '/compact ', 'pick() persists draft via keepDraft()');
+  assert.match(comp.notice.textContent, /作为命令发给/, 'pick() runs noteSlash()');
+
+  // 5. cleanPaste sets notice BEFORE afterEdit() so noteSlash() preserves cleanPaste's notice while still growing & saving draft.
+  comp.ta.value = '';
+  comp.ta.setSelectionRange(0, 0);
+  f.storeData.clear();
+  mockScrollH = 60;
+  f.dispatch(comp.ta, 'paste', {
+    clipboardData: { files: [], getData: (type) => (type === 'text/plain' ? '\x1b[31m/compact\x1b[0m' : '') },
+  });
+  await flush();
+  assert.equal(comp.ta.value, '/compact');
+  assert.equal(comp.ta.style.height, '60px', 'cleanPaste runs grow()');
+  assert.equal(comp.notice.textContent, '已去掉终端控制码，进度条只留最后状态', 'cleanPaste notice preserved across afterEdit/noteSlash');
+  assert.equal(savedDraft()?.text, '/compact', 'cleanPaste persists draft via keepDraft()');
+
+  // 6. text + image paste calls afterEdit() (grow, keepDraft, noteSlash, hideRich).
+  comp.ta.value = '';
+  comp.ta.setSelectionRange(0, 0);
+  comp.notice.textContent = '';
+  f.setPastedImages(() => ({ images: [{ name: 'p.png', type: 'image/png' }], dropped: 0, unsupported: [] }));
+  f.storeData.clear();
+  mockScrollH = 68;
+  f.dispatch(comp.ta, 'paste', {
+    clipboardData: {
+      files: [{ name: 'p.png', type: 'image/png' }],
+      getData: (type) => (type === 'text/plain' ? '/compact with-img' : ''),
+    },
+  });
+  await flush();
+  assert.equal(comp.ta.value, '/compact with-img');
+  assert.equal(comp.ta.style.height, '68px', 'text+image paste runs grow()');
+  assert.equal(savedDraft()?.text, '/compact with-img', 'text+image paste persists draft via keepDraft()');
 });

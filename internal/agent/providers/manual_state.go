@@ -35,16 +35,16 @@ type ManualTails struct {
 }
 
 type manualTail struct {
-	engine, id     string
-	claude         *claudeSession
-	claudeSnap     model.Snapshot
-	subDirMod      time.Time
-	subFiles       []string
-	codex          *codexCollector
-	lastSnap       model.Snapshot // immutable deep clone of last committed raw snapshot, guarded by ManualTails.mu
-	ready, loading bool
-	used           time.Time
-	cancel         context.CancelFunc
+	engine, id            string
+	claude                *claudeSession
+	claudeSnap            model.Snapshot
+	subDirMod             time.Time
+	subFiles              []string
+	codex                 *codexCollector
+	lastSnap              model.Snapshot // immutable deep clone of last committed raw snapshot, guarded by ManualTails.mu
+	ready, loading, dirty bool
+	used                  time.Time
+	cancel                context.CancelFunc
 }
 
 const (
@@ -129,6 +129,8 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 	tail.used, tail.loading = now, true
 	cold := !tail.ready
 	prevSnap := tail.lastSnap
+	forceSnap := cold || tail.dirty || len(prevSnap.Agents) == 0
+	reader := t.reader
 	var readCtx context.Context
 	var cancel context.CancelFunc
 	var stop func() bool
@@ -157,16 +159,20 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 		defer func() {
 			if !committed {
 				t.mu.Lock()
+				if tail.ready {
+					tail.dirty = true
+				}
+				tail.claudeSnap = model.Snapshot{}
 				tail.loading = false
 				tail.cancel = nil
 				t.mu.Unlock()
 			}
 		}()
-		changed, err := tail.read(readCtx, s.Transcript, t.reader, cold || len(prevSnap.Agents) == 0, len(prevSnap.Tasks))
+		changed, reset, err := tail.read(readCtx, s.Transcript, reader, forceSnap, len(prevSnap.Tasks))
 		canceled := readCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 		var raw model.Snapshot
 		if !canceled {
-			if cold || changed || len(prevSnap.Agents) == 0 {
+			if forceSnap || changed {
 				raw = tail.snapshot()
 			} else {
 				raw = prevSnap
@@ -174,13 +180,19 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 		}
 		t.mu.Lock()
 		if canceled || readCtx.Err() != nil {
-			tail.ready = false
-			tail.lastSnap = model.Snapshot{}
-			tail.claude = nil
-			tail.claudeSnap = model.Snapshot{}
-			tail.subDirMod = time.Time{}
-			tail.subFiles = nil
-			tail.codex = nil
+			if cold || reset || t.closed || t.ctx.Err() != nil || ctx.Err() == nil {
+				tail.ready = false
+				tail.dirty = false
+				tail.lastSnap = model.Snapshot{}
+				tail.claude = nil
+				tail.claudeSnap = model.Snapshot{}
+				tail.subDirMod = time.Time{}
+				tail.subFiles = nil
+				tail.codex = nil
+			} else {
+				tail.dirty = true
+				tail.claudeSnap = model.Snapshot{}
+			}
 			tail.loading = false
 			tail.cancel = nil
 			committed = true
@@ -188,7 +200,8 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 			return model.Snapshot{}, false
 		}
 		tail.ready = true
-		if cold || changed || len(prevSnap.Agents) == 0 {
+		tail.dirty = false
+		if forceSnap || changed {
 			tail.lastSnap = raw
 		}
 		tail.loading = false
@@ -210,15 +223,16 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 
 // read keeps the managed parser's incremental offsets and truncated-file
 // retry. Context checks are cooperative; an OS read itself is not interrupted.
-func (t *manualTail) read(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader, forceSnap bool, prevTasks int) (bool, error) {
+func (t *manualTail) read(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader, forceSnap bool, prevTasks int) (changed, reset bool, err error) {
 	root := model.Agent{ID: t.id, Name: "Lead", Kind: t.engine, Status: model.Unknown, Source: path}
 	switch t.engine {
 	case "claude":
-		changed := forceSnap
+		changed = forceSnap
 		if t.claude == nil {
 			t.claude = newClaudeSession(path, root, time.Time{})
 			t.subDirMod, t.subFiles = time.Time{}, nil
 			changed = true
+			reset = true
 		}
 		t.claude.readContext, t.claude.readSource = ctx, reader
 		defer func() {
@@ -228,19 +242,20 @@ func (t *manualTail) read(ctx context.Context, path string, reader func(context.
 		}()
 		beforeOffset := t.claude.main.jsonl.offset
 		t.claude.main.jsonl.ctx, t.claude.main.jsonl.reader = ctx, reader
-		err := t.claude.main.parse(&t.claude.root, &t.claude.base, t.claude.links, time.Time{})
+		err = t.claude.main.parse(&t.claude.root, &t.claude.base, t.claude.links, time.Time{})
 		if errors.Is(err, errTruncated) {
 			t.claude = newClaudeSession(path, root, time.Time{})
 			t.subDirMod, t.subFiles = time.Time{}, nil
 			t.claude.readContext, t.claude.readSource = ctx, reader
 			t.claude.main.jsonl.ctx, t.claude.main.jsonl.reader = ctx, reader
+			reset = true
 			err = t.claude.main.parse(&t.claude.root, &t.claude.base, t.claude.links, time.Time{})
 			changed = true
 		} else if t.claude.main.jsonl.offset != beforeOffset {
 			changed = true
 		}
 		if ctx != nil && ctx.Err() != nil {
-			return false, ctx.Err()
+			return false, reset, ctx.Err()
 		}
 		if len(t.claude.base.Tasks) != prevTasks || len(t.claude.runs) > 0 || len(t.claude.main.workflowRuns) > 0 || len(t.subFiles) > 0 {
 			changed = true
@@ -256,13 +271,13 @@ func (t *manualTail) read(ctx context.Context, path string, reader func(context.
 			t.claudeSnap = t.buildClaudeSnapshot(path)
 		}
 		if ctx != nil && ctx.Err() != nil {
-			return false, ctx.Err()
+			return false, reset, ctx.Err()
 		}
-		return changed, err
+		return changed, reset, err
 	case "codex":
 		return t.readCodex(ctx, path, reader, root, forceSnap)
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func (t *manualTail) buildClaudeSnapshot(path string) model.Snapshot {
@@ -308,6 +323,9 @@ func (t *manualTail) buildClaudeSnapshot(path string) model.Snapshot {
 				id := strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")
 				c.readSubIndexed(&snap, agentIdx, id, filepath.Join(subDir, name), t.subDirMod)
 			}
+			if c.readContext != nil && c.readContext.Err() != nil {
+				return model.Snapshot{}
+			}
 		}
 	} else {
 		t.subDirMod, t.subFiles = time.Time{}, nil
@@ -325,14 +343,15 @@ func (t *manualTail) buildClaudeSnapshot(path string) model.Snapshot {
 	return snap
 }
 
-func (t *manualTail) readCodex(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader, root model.Agent, forceSnap bool) (bool, error) {
-	changed := forceSnap
+func (t *manualTail) readCodex(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader, root model.Agent, forceSnap bool) (changed, reset bool, err error) {
+	changed = forceSnap
 	rootDir := filepath.Dir(path)
 	home := manualCodexHome(path)
 	for attempt := 0; attempt < 2; attempt++ {
 		if t.codex == nil {
 			t.codex = newCodexCollector(root)
 			changed = true
+			reset = true
 		}
 		c := t.codex
 		c.readContext, c.readSource = ctx, reader
@@ -348,7 +367,7 @@ func (t *manualTail) readCodex(ctx context.Context, path string, reader func(con
 		for i := 0; i < len(c.order); i++ {
 			if ctx != nil && ctx.Err() != nil {
 				c.readContext, c.readSource = nil, nil
-				return false, ctx.Err()
+				return false, reset, ctx.Err()
 			}
 			id := c.order[i]
 			a := c.agents[id]
@@ -397,7 +416,7 @@ func (t *manualTail) readCodex(ctx context.Context, path string, reader func(con
 			parseErr := c.parse(a.Source, id)
 			if ctx != nil && ctx.Err() != nil {
 				c.readContext, c.readSource = nil, nil
-				return false, ctx.Err()
+				return false, reset, ctx.Err()
 			}
 			if errors.Is(parseErr, errTruncated) {
 				truncated = true
@@ -415,12 +434,13 @@ func (t *manualTail) readCodex(ctx context.Context, path string, reader func(con
 		}
 		c.readContext, c.readSource = nil, nil
 		if !truncated {
-			return changed, firstErr
+			return changed, reset, firstErr
 		}
 		t.codex = nil
 		changed = true
+		reset = true
 	}
-	return true, errTruncated
+	return true, reset, errTruncated
 }
 
 // manualCodexHome derives codexHome from a root rollout path

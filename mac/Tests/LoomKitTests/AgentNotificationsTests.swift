@@ -1062,6 +1062,75 @@ final class AgentNotificationsTests: XCTestCase {
                        "只在需要我时通知 keeps blocking notices")
     }
 
+    func testBudgetNoticeWithdrawsOnViewAdvanceClearExitDeleteHostRemovalWithoutTouchingSCMBuild() {
+        let id1 = "loom.budget.\(host.uuidString).run-1.b1"
+        let id2 = "loom.budget.\(host.uuidString).run-1.b2"
+
+        // 1) Viewing the run withdraws the delivered budget notice.
+        do {
+            var n = AgentNotifier(host: host)
+            update(&n, [agent("working")])
+            XCTAssertEqual(posts(update(&n, [agent("working", budgetAt: "b1")])).map(\.identifier), [id1])
+            let seen = update(&n, [agent("working", budgetAt: "b1")], visible: ["run-1"])
+            XCTAssertEqual(withdrawn(seen), [id1], "viewing the run must withdraw its budget notice")
+        }
+
+        // 2) Advancing budgetAt withdraws old crossing and posts new crossing, leaving co-existing scmBuild untouched.
+        do {
+            var center = AgentNotificationCenter()
+            _ = center.update(host: host, agents: [agent("working")], questions: [], visible: [], settings: .init(), now: t0)
+            let scm = posts(center.scmBuild(host: host, agent: agent("working"), build: "scm-1", ok: false,
+                                            title: "SCM 编译失败", body: "failed", settings: .init()))
+            XCTAssertEqual(scm.map(\.identifier), ["loom.scm.\(host.uuidString).run-1.scm-1"])
+
+            let e1 = center.update(host: host, agents: [agent("working", budgetAt: "b1")],
+                                   questions: [], visible: [], settings: .init(), now: t0.addingTimeInterval(1))
+            XCTAssertEqual(posts(e1).map(\.identifier), [id1])
+
+            let e2 = center.update(host: host, agents: [agent("working", budgetAt: "b2")],
+                                   questions: [], visible: [], settings: .init(), now: t0.addingTimeInterval(2))
+            XCTAssertEqual(withdrawn(e2), [id1], "advancing budgetAt withdraws prior crossing only")
+            XCTAssertEqual(posts(e2).map(\.identifier), [id2])
+
+            // 3) Clearing budgetAt withdraws budget notice without touching scmBuild.
+            let cleared = center.update(host: host, agents: [agent("working", budgetAt: nil)],
+                                        questions: [], visible: [], settings: .init(), now: t0.addingTimeInterval(3))
+            XCTAssertEqual(withdrawn(cleared), [id2], "clearing budgetAt withdraws only the budget notice")
+            XCTAssertFalse(withdrawn(cleared).contains(scm[0].identifier), "budget withdrawal must not touch co-existing scmBuild notice")
+        }
+
+        // 4) Leaving working withdraws budget notice; re-entering working with same crossing does not re-post.
+        do {
+            var n = AgentNotifier(host: host)
+            update(&n, [agent("working")])
+            XCTAssertEqual(posts(update(&n, [agent("working", budgetAt: "b1")])).map(\.identifier), [id1])
+            let leftWorking = update(&n, [agent("done", budgetAt: "b1")])
+            XCTAssertEqual(withdrawn(leftWorking), [id1], "leaving working withdraws budget notice even if snapshot still carries budgetAt")
+            let reentered = update(&n, [agent("working", budgetAt: "b1")])
+            XCTAssertEqual(posts(reentered), [], "re-entering working with the same budget crossing must not re-post")
+        }
+
+        // 5) Run deletion withdraws delivered budget notice.
+        do {
+            var n = AgentNotifier(host: host)
+            update(&n, [agent("working")])
+            XCTAssertEqual(posts(update(&n, [agent("working", budgetAt: "b1")])).map(\.identifier), [id1])
+            let deleted = update(&n, [])
+            XCTAssertEqual(withdrawn(deleted), [id1], "deleting the run withdraws its budget notice")
+        }
+
+        // 6) Host removal withdraws delivered budget notice.
+        do {
+            var center = AgentNotificationCenter()
+            _ = center.update(host: host, agents: [agent("working")], questions: [], visible: [], settings: .init(), now: t0)
+            let posted = center.update(host: host, agents: [agent("working", budgetAt: "b1")],
+                                       questions: [], visible: [], settings: .init(), now: t0.addingTimeInterval(1))
+            XCTAssertEqual(posts(posted).map(\.identifier), [id1])
+            let removed = center.remove(host: host)
+            XCTAssertEqual(withdrawn(removed), [id1], "removing the host withdraws its budget notice")
+        }
+    }
+
     // MARK: Non-managed .done continuable & unmanaged visibleTerminals
 
     func testContinuableRejectsNonManagedAndNonRunDoneNotices() {

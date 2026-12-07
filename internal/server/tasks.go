@@ -93,6 +93,43 @@ func (k *keyedLocks) lock(keys ...string) func() {
 	}
 }
 
+func (k *keyedLocks) tryLock(key string) (func(), bool) {
+	if key == "" {
+		return func() {}, true
+	}
+	k.mu.Lock()
+	e := k.locks[key]
+	if e != nil {
+		if !e.mu.TryLock() {
+			k.mu.Unlock()
+			return nil, false
+		}
+		e.refs++
+		k.mu.Unlock()
+	} else {
+		if k.locks == nil {
+			k.locks = make(map[string]*keyedLockEntry)
+		}
+		e = &keyedLockEntry{refs: 1}
+		e.mu.Lock()
+		k.locks[key] = e
+		k.mu.Unlock()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Unlock()
+			k.mu.Lock()
+			e.refs--
+			if e.refs == 0 && k.locks[key] == e {
+				delete(k.locks, key)
+			}
+			k.mu.Unlock()
+		})
+	}, true
+}
+
 func (k *keyedLocks) has(key string) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()

@@ -89,10 +89,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private var forwardSweep: DispatchWorkItem?
     private lazy var forwardTable = PortForwardTable { [weak self] taken in
         guard let self else { return nil }
-        var avoid = Array(taken)
-        avoid.append(self.localPort)
-        if self.socksPort > 0 { avoid.append(self.socksPort) }
-        let port = Ports.pick(excluding: avoid)
+        var avoid = taken.union(ArgoLocalPorts.shared.reservedPorts())
+        avoid.insert(self.localPort)
+        if self.socksPort > 0 { avoid.insert(self.socksPort) }
+        let port = Ports.pick(excluding: Array(avoid))
         return port > 0 ? port : nil
     }
     private let splices = SpliceRegistry()
@@ -843,12 +843,16 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         guard !stopped, haltError == nil, endpoint != nil else { return nil }
         if let existing = forwardTable.localPort(for: remotePort) { return existing }
         guard let local = forwardTable.reserve(remotePort) else { return nil }
+        guard ArgoLocalPorts.shared.claim(local, .init(host: host.id, hostName: host.name, service: "端口转发（远程 :\(remotePort)）", remotePort: remotePort)) else {
+            forwardTable.remove(remotePort)
+            return nil
+        }
         do {
             forwardListeners[remotePort] = try listenForward(local, remotePort: remotePort)
-            ArgoLocalPorts.shared.claim(local, .init(host: host.id, hostName: host.name, service: "端口转发（远程 :\(remotePort)）", remotePort: remotePort))
             scheduleForwardSweep()
             return local
         } catch {
+            ArgoLocalPorts.shared.release(local, host: host.id)
             forwardTable.remove(remotePort)
             return nil
         }

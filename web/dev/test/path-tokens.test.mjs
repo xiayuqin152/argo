@@ -46,3 +46,75 @@ test('codePath: a whole code span with an optional line range', () => {
     assert.deepEqual(p && [p.path, p.line, p.endLine], want, text);
   }
 });
+
+test('VSC-03: CONSTRUCT matches paired delimiters, preserves apostrophes/CJK quotes/bracketed routes, and runs in O(N)', () => {
+  // Contractions and possessives must not swallow paths or Markdown links between them.
+  const prose = "It's in src/app.go:12 and doesn't break [guide](docs/readme.md:3) or user's config.json";
+  assert.deepEqual(
+    findPathTokens(prose).map((t) => [t.path, t.line, prose.slice(t.start, t.end)]),
+    [
+      ['src/app.go', 12, 'src/app.go:12'],
+      ['docs/readme.md', 3, 'docs/readme.md:3'],
+      ['config.json', 0, 'config.json'],
+    ],
+  );
+  // Plural possessive followed by another apostrophe must not pair either.
+  const plural = "users' src/u.go and admin's web/a.js";
+  assert.deepEqual(findPathTokens(plural).map((t) => t.path), ['src/u.go', 'web/a.js']);
+
+  // Matched per-delimiter quotes: inner mismatched quotes stay literal, unmatched delimiter does not swallow.
+  const mixed = `see "src/don't fail.go:4", \`pkg/a"b.go:7\`, 'dir/x\`y.go:2' and "unclosed src/ok.go`;
+  assert.deepEqual(
+    findPathTokens(mixed).map((t) => [t.path, t.line, mixed.slice(t.start, t.end)]),
+    [
+      ['src/don\'t fail.go', 4, 'src/don\'t fail.go:4'],
+      ['pkg/a"b.go', 7, 'pkg/a"b.go:7'],
+      ['dir/x`y.go', 2, 'dir/x`y.go:2'],
+      ['src/ok.go', 0, 'src/ok.go'],
+    ],
+  );
+
+  // CJK-adjacent single-quoted paths still match.
+  const cjk = "看'src/中文 路径.go:9'和'README.md'吧";
+  assert.deepEqual(
+    findPathTokens(cjk).map((t) => [t.path, t.line, cjk.slice(t.start, t.end)]),
+    [
+      ['src/中文 路径.go', 9, 'src/中文 路径.go:9'],
+      ['README.md', 0, 'README.md'],
+    ],
+  );
+
+  // Bracketed route paths (e.g. Next.js dynamic routes) work in quotes and Markdown links.
+  const routes = 'edit `app/[id]/page.tsx:15`, "app/[slug]/route.ts", and [page](app/[id]/layout.tsx:8)';
+  assert.deepEqual(
+    findPathTokens(routes).map((t) => [t.path, t.line, routes.slice(t.start, t.end)]),
+    [
+      ['app/[id]/page.tsx', 15, 'app/[id]/page.tsx:15'],
+      ['app/[slug]/route.ts', 0, 'app/[slug]/route.ts'],
+      ['app/[id]/layout.tsx', 8, 'app/[id]/layout.tsx:8'],
+    ],
+  );
+
+  // Markdown link with optional title and angle-bracket destination keeps accurate offsets.
+  const md = '[doc](<docs/a b.md:4> "title") and ![img](assets/pic.png "pic")';
+  assert.deepEqual(
+    findPathTokens(md).map((t) => [t.path, t.line, md.slice(t.start, t.end)]),
+    [
+      ['docs/a b.md', 4, 'docs/a b.md:4'],
+      ['assets/pic.png', 0, 'assets/pic.png'],
+    ],
+  );
+
+  // Strictly linear-time on pathological 50 KB inputs (no O(N^2) backtracking).
+  for (const [label, input] of [
+    ['50KB open brackets', '['.repeat(50_000)],
+    ['50KB unclosed markdown link', '[a]('.repeat(12_500)],
+    ['50KB unclosed angle dest', '[a](<'.repeat(10_000)],
+  ]) {
+    const t0 = performance.now();
+    const res = findPathTokens(input);
+    const ms = performance.now() - t0;
+    assert.deepEqual(res, [], label);
+    assert.ok(ms < 500, `${label} took ${ms.toFixed(1)}ms (expected linear time < 500ms)`);
+  }
+});

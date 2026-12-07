@@ -1,6 +1,8 @@
 package checkpoints
 
 import (
+	"context"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -268,4 +270,204 @@ func findInPath(bin, pathEnv string) (string, error) {
 		}
 	}
 	return "", os.ErrNotExist
+}
+
+func TestGCLockOrderingAcrossRestorePlanCompareAndDiffReads(t *testing.T) {
+	origPath := os.Getenv("PATH")
+	gitBin, err := findInPath("git", origPath)
+	if err != nil {
+		t.Skip("git binary not found in PATH")
+	}
+
+	// Minimal valid 1x1 PNG so ImageFileBytesContext("before") passes imageMime.
+	pngBytes, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFixture(t, Options{})
+	repo := realPath(t, f.repos[0])
+	writeFile(t, filepath.Join(repo, "file.txt"), "v1\n")
+	if err := os.WriteFile(filepath.Join(repo, "pic.png"), pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cp1 := f.create(TriggerManual)
+	writeFile(t, filepath.Join(repo, "file.txt"), "v2\n")
+	cp2 := f.create(TriggerManual)
+	writeFile(t, filepath.Join(repo, "file.txt"), "v3\n")
+
+	// Pre-compute a confirmed restore plan for cp1 before installing the pause shim.
+	restorePlan, err := f.svc.PlanRestore(f.ws.ID, cp1.ID, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gateDir := t.TempDir()
+	shimDir := t.TempDir()
+	// Pause ONLY the first git invocation after gateDir/arm is created.
+	shim := "#!/bin/sh\n" +
+		"if [ -f " + gateDir + "/arm ] && mkdir " + gateDir + "/hit 2>/dev/null; then\n" +
+		"  : > " + gateDir + "/entered\n" +
+		"  while [ ! -f " + gateDir + "/release ]; do sleep 0.01; done\n" +
+		"fi\n" +
+		"exec " + gitBin + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+origPath)
+
+	armGate := func() {
+		_ = os.RemoveAll(filepath.Join(gateDir, "hit"))
+		_ = os.Remove(filepath.Join(gateDir, "entered"))
+		_ = os.Remove(filepath.Join(gateDir, "release"))
+		writeFile(t, filepath.Join(gateDir, "arm"), "1")
+	}
+	waitEntered := func(t *testing.T) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(filepath.Join(gateDir, "entered")); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for operation to enter git I/O")
+	}
+	releaseGate := func() {
+		_ = os.Remove(filepath.Join(gateDir, "arm"))
+		writeFile(t, filepath.Join(gateDir, "release"), "1")
+	}
+
+	cases := []struct {
+		name           string
+		opMuMustBeFree bool
+		gcOp           string // "gc" or "remove"
+		run            func() error
+	}{
+		{
+			name: "PlanRestoreContext_blocks_GCPrune",
+			gcOp: "gc",
+			run: func() error {
+				_, err := f.svc.PlanRestoreContext(context.Background(), f.ws.ID, cp1.ID, "", nil)
+				return err
+			},
+		},
+		{
+			name: "Restore_blocks_RemovePath",
+			gcOp: "remove",
+			run: func() error {
+				_, err := f.svc.Restore(f.ws.ID, cp1.ID, "", nil, confirmAllFiles(restorePlan))
+				return err
+			},
+		},
+		{
+			name: "CompareCheckpoint_blocks_GCPrune",
+			gcOp: "gc",
+			run: func() error {
+				_, err := f.svc.CompareCheckpoint(f.ws.ID, cp1.ID, repo)
+				return err
+			},
+		},
+		{
+			name:           "DiffFileContext_blocks_RemovePath_and_releases_opMu",
+			opMuMustBeFree: true,
+			gcOp:           "remove",
+			run: func() error {
+				_, err := f.svc.DiffFileContext(context.Background(), f.ws.ID, cp1.ID, repo, "file.txt")
+				return err
+			},
+		},
+		{
+			name:           "ImageFileBytesContext_before_blocks_GCPrune_and_releases_opMu",
+			opMuMustBeFree: true,
+			gcOp:           "gc",
+			run: func() error {
+				_, err := f.svc.ImageFileBytesContext(context.Background(), f.ws.ID, cp1.ID, repo, "pic.png", "before")
+				return err
+			},
+		},
+		{
+			name:           "CompareSnapshots_blocks_RemovePath_and_releases_opMu",
+			opMuMustBeFree: true,
+			gcOp:           "remove",
+			run: func() error {
+				_, err := f.svc.CompareSnapshots(context.Background(), f.ws.ID, cp1.ID, cp2.ID)
+				return err
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			armGate()
+			opDone := make(chan error, 1)
+			go func() { opDone <- tc.run() }()
+			waitEntered(t)
+
+			// While the operation is paused in git I/O, both globalGCMu and s.gcMu
+			// must be read-locked so neither can be write-locked.
+			if globalGCMu.TryLock() {
+				globalGCMu.Unlock()
+				releaseGate()
+				t.Fatal("globalGCMu was NOT read-locked during git I/O")
+			}
+			if f.svc.gcMu.TryLock() {
+				f.svc.gcMu.Unlock()
+				releaseGate()
+				t.Fatal("Service.gcMu was NOT read-locked during git I/O")
+			}
+
+			// Verify opMu is released before git I/O for lock-free read paths.
+			if tc.opMuMustBeFree {
+				lockDone := make(chan struct{})
+				go func() {
+					unlock := f.svc.lock(f.ws.ID)
+					unlock()
+					close(lockDone)
+				}()
+				select {
+				case <-lockDone:
+				case <-time.After(2 * time.Second):
+					releaseGate()
+					t.Fatal("opMu remained held during git I/O")
+				}
+			}
+
+			// Launch concurrent GCPrune or RemovePath and confirm it blocks behind
+			// the in-flight operation rather than racing git objects.
+			gcDone := make(chan error, 1)
+			go func() {
+				if tc.gcOp == "gc" {
+					gcDone <- f.svc.GCPrune(repo)
+				} else {
+					_, err := f.svc.RemovePath(repo, "nonexistent-sentinel.txt")
+					gcDone <- err
+				}
+			}()
+			select {
+			case err := <-gcDone:
+				releaseGate()
+				t.Fatalf("concurrent %s completed while operation held GC read lock (err=%v)", tc.gcOp, err)
+			case <-time.After(80 * time.Millisecond):
+			}
+
+			releaseGate()
+			select {
+			case err := <-opDone:
+				if err != nil {
+					t.Fatalf("operation error: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("operation deadlocked")
+			}
+			select {
+			case err := <-gcDone:
+				if err != nil {
+					t.Fatalf("concurrent %s error: %v", tc.gcOp, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("concurrent %s deadlocked", tc.gcOp)
+			}
+		})
+	}
 }

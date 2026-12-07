@@ -57,7 +57,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
   document.hasFocus = () => true;
   window.localStorage = dom.storage;
 
-  const timers = new Map(), frames = new Map(), observers = new Set();
+  const timers = new Map(), timerDelays = new Map(), frames = new Map(), observers = new Set();
   const copied = [], openedImages = [], openedImageCalls = [], delivered = [], openQueueCalls = [], setQueuedCalls = [];
   const createdBlobs = [], revokedBlobs = [];
   let clockID = 0, attemptSeq = 0, blobSeq = 0, seenCalls = 0, nowMs = 1_700_000_000_000;
@@ -155,8 +155,8 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
     app: { wsId: 'workspace', home: '/home/tester', agents: { bound: () => cards } },
     isMac, asset: (v) => v,
     newAttemptID: () => `att-${++attemptSeq}`, LINK_WAIT_MS: 0,
-    setTimeout: (fn) => { const id = ++clockID; timers.set(id, fn); return id; },
-    clearTimeout: (id) => timers.delete(id),
+    setTimeout: (fn, ms = 0) => { const id = ++clockID; timers.set(id, fn); timerDelays.set(id, ms); return id; },
+    clearTimeout: (id) => { timers.delete(id); timerDelays.delete(id); },
     requestAnimationFrame: (fn) => { const id = ++clockID; frames.set(id, fn); return id; },
     cancelAnimationFrame: (id) => frames.delete(id),
     openLocalPath() {}, openExternal() {},
@@ -205,7 +205,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
   });
 
   return {
-    ...dom, context, chat, pane, api, apiCalls, cards, timers, frames, copied, openedImages, openedImageCalls,
+    ...dom, context, chat, pane, api, apiCalls, cards, timers, timerDelays, frames, copied, openedImages, openedImageCalls,
     delivered, openQueueCalls, setQueuedCalls, createdBlobs, revokedBlobs,
     seenCalls: () => seenCalls,
     setNow: (ms) => { nowMs = ms; },
@@ -224,6 +224,12 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
         ...extra,
       };
       boundaryEnd = chatPage.end;
+    },
+    flushTimers: () => {
+      const fns = [...timers.values()];
+      timers.clear();
+      timerDelays.clear();
+      for (const fn of fns) fn();
     },
     flushFrames: () => {
       const fns = [...frames.values()];
@@ -316,12 +322,14 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   // When chat is inactive, delegates to terminal rail.
   paneMock.chat.active = false;
   assert.equal(cmds.get('prevCommand').run(), true);
+  await flush();
 
   // Passive scroll listener schedules rAF and marks seen on wheel/touchmove.
   const beforeSeen = f.seenCalls();
   f.dispatch(f.chat.scroller, 'wheel');
   f.dispatch(f.chat.scroller, 'touchmove');
   assert.equal(f.seenCalls(), beforeSeen + 2, 'wheel/touchmove on .chat-scroll marks pane seen');
+  assert.equal(f.frames.size, 0);
   f.dispatch(f.chat.scroller, 'scroll');
   assert.equal(f.frames.size, 1, 'scroll coalesces via rAF');
   f.flushFrames();
@@ -1368,4 +1376,414 @@ test('Adaptive fluid Chat width CSS + persisted ChatNavigation wideBtn toggle, m
   assert.equal(vm.runInContext('liveNavs.size', f.context), 1);
   f.chat.dispose();
   assert.equal(vm.runInContext('liveNavs.size', f.context), 0);
+});
+
+test('r29-1-client: ChatRail debounces activity bursts, deduplicates revisions (incl. mid-flight), and skips history/trim refetches', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  let turnsData = [
+    { id: 'u1:0', nativeId: 'u1', offset: 100, text: 'turn 1' },
+    { id: 'u2:0', nativeId: 'u2', offset: 200, text: 'turn 2' },
+  ];
+  let pendingResolve = null;
+  let holdNext = false;
+  f.setUserTurns(() => {
+    if (holdNext) {
+      holdNext = false;
+      return new Promise((resolve) => { pendingResolve = resolve; });
+    }
+    return { notModified: false, etag: '"ut-r29"', data: { userTurns: turnsData } };
+  });
+  const latestItems = [
+    { id: 'u1:0', offset: 100, type: 'message', role: 'user', text: 'turn 1' },
+    { id: 'u2:0', offset: 200, type: 'message', role: 'user', text: 'turn 2' },
+    { id: 'a2', offset: 250, type: 'message', role: 'assistant', text: 'reply 2' },
+  ];
+  f.setPage(latestItems, { start: 100, end: 300 });
+
+  // 1. Initial load (!remoteLoaded) fetches immediately without 400ms delay.
+  await f.chat.load('latest');
+  await flush();
+  assert.equal(f.apiCalls.userTurns.length, 1);
+  assert.equal(f.chat.rail.remoteLoaded, true);
+  assert.equal(f.timers.size, 0);
+
+  // 2. Burst of activity events coalesces into a single 400ms debounced fetch and commits rev-3.
+  f.chat.rail.onAgentActivity({ revision: 'rev-1' });
+  f.chat.rail.onAgentActivity({ revision: 'rev-2' });
+  f.chat.rail.onAgentActivity({ revision: 'rev-3' });
+  assert.equal(f.apiCalls.userTurns.length, 1, 'activity burst does not fire synchronously');
+  assert.equal(f.timers.size, 1);
+  assert.equal([...f.timerDelays.values()][0], 400);
+  f.flushTimers();
+  await flush();
+  assert.equal(f.apiCalls.userTurns.length, 2);
+  assert.equal(f.chat.rail.lastEventRev, 'rev-3', 'commits pendingEventRev even when /user-turns omits revision');
+
+  // 3. Repeating the committed revision is deduplicated with zero fetches and zero timers.
+  f.chat.rail.onAgentActivity({ revision: 'rev-3' });
+  assert.equal(f.apiCalls.userTurns.length, 2);
+  assert.equal(f.timers.size, 0);
+
+  // 4. Mid-flight newer revision schedules one 400ms follow-up (not 0ms recursion) and commits newer rev.
+  holdNext = true;
+  f.chat.rail.onAgentActivity({ revision: 'rev-4' });
+  f.flushTimers();
+  await flush();
+  assert.equal(f.apiCalls.userTurns.length, 3);
+  assert.equal(f.chat.rail.loading, true);
+  f.chat.rail.onAgentActivity({ revision: 'rev-5' });
+  pendingResolve({ notModified: false, etag: '"ut-r29-4"', data: { userTurns: turnsData } });
+  await flush();
+  assert.equal(f.chat.rail.lastEventRev, 'rev-4');
+  assert.equal(f.chat.rail.pendingEventRev, 'rev-5', 'newer mid-flight revision preserved');
+  assert.equal(f.apiCalls.userTurns.length, 3, 'follow-up waits for 400ms debounce instead of 0ms recursion');
+  assert.equal(f.timers.size, 1);
+  assert.equal([...f.timerDelays.values()][0], 400);
+  f.flushTimers();
+  await flush();
+  assert.equal(f.apiCalls.userTurns.length, 4);
+  assert.equal(f.chat.rail.lastEventRev, 'rev-5');
+  assert.equal(f.chat.rail.pendingEventRev, '');
+
+  // 5. History jumps (before / after / around) and 300-block trim of older user turns trigger ZERO refetches.
+  const callsBeforeHistory = f.apiCalls.userTurns.length;
+  f.api.terminalChat = async (_id, q = {}) => {
+    if ('before' in q) {
+      return {
+        identity: f.chat.identity, source: 'src-1', start: 0, end: 100, newer: true,
+        items: [{ id: 'u0:0', offset: 0, type: 'message', role: 'user', text: 'older turn 0' }],
+      };
+    }
+    if ('around' in q) {
+      return {
+        identity: f.chat.identity, source: 'src-1', start: 0, end: 100, newer: true,
+        items: [{ id: 'u0:0', offset: 0, type: 'message', role: 'user', text: 'older turn 0' }],
+      };
+    }
+    if ('after' in q) {
+      return {
+        identity: f.chat.identity, source: 'src-1', start: 100, end: 300, newer: false,
+        items: latestItems,
+      };
+    }
+    return {
+      identity: f.chat.identity, source: 'src-1', start: 100, end: 300, newer: false,
+      items: latestItems,
+    };
+  };
+  await f.chat.load('before');
+  assert.equal(f.apiCalls.userTurns.length, callsBeforeHistory);
+  assert.equal(f.timers.size, 0);
+  await f.chat.locateMessage({ id: 'u0:0', offset: 0 });
+  assert.equal(f.apiCalls.userTurns.length, callsBeforeHistory);
+  assert.equal(f.timers.size, 0);
+  await f.chat.load('after');
+  assert.equal(f.apiCalls.userTurns.length, callsBeforeHistory);
+  assert.equal(f.timers.size, 0);
+  // Returning to latest with unchanged newest user turn also triggers 0 refetches.
+  await f.chat.latest();
+  assert.equal(f.apiCalls.userTurns.length, callsBeforeHistory);
+  assert.equal(f.timers.size, 0);
+
+  // 300-block window trim removing older u1:0 while newest u2:0 stays unchanged triggers 0 refetches.
+  const trimmedItems = [
+    { id: 'u2:0', offset: 200, type: 'message', role: 'user', text: 'turn 2' },
+    { id: 'a2', offset: 250, type: 'message', role: 'assistant', text: 'reply 2' },
+    { id: 'a3', offset: 310, type: 'message', role: 'assistant', text: 'more output' },
+  ];
+  f.api.terminalChat = async () => ({
+    identity: f.chat.identity, source: 'src-1', start: 200, end: 350, newer: false,
+    items: trimmedItems,
+  });
+  await f.chat.latest();
+  assert.equal(f.apiCalls.userTurns.length, callsBeforeHistory, 'trimming older user messages must not refetch');
+  assert.equal(f.timers.size, 0);
+
+  // 6. Returning to latest with a brand-new user turn schedules a coalesced fetch and updates turns.
+  turnsData = [...turnsData, { id: 'u3:0', nativeId: 'u3', offset: 400, text: 'turn 3' }];
+  f.api.terminalChat = async () => ({
+    identity: f.chat.identity, source: 'src-1', start: 200, end: 450, newer: false,
+    items: [...trimmedItems, { id: 'u3:0', offset: 400, type: 'message', role: 'user', text: 'turn 3' }],
+  });
+  await f.chat.latest();
+  assert.equal(f.timers.size, 1);
+  assert.equal([...f.timerDelays.values()][0], 400);
+  f.flushTimers();
+  await flush();
+  assert.equal(f.apiCalls.userTurns.length, callsBeforeHistory + 1);
+  assert.equal(f.chat.rail.turns.length, 3);
+});
+
+test('r29-4: ChatRail.onScroll preserves .current/navIndex on clamped near-bottom activate(), cancels stale scrollFrame, and clears navIndex on user scroll', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  const items = [
+    { id: 'u0:0', offset: 0, type: 'message', role: 'user', text: 'first turn' },
+    { id: 'a0', offset: 50, type: 'message', role: 'assistant', text: 'reply 0' },
+    { id: 'u1:0', offset: 100, type: 'message', role: 'user', text: 'second turn' },
+    { id: 'a1', offset: 150, type: 'message', role: 'assistant', text: 'reply 1' },
+    { id: 'u2:0', offset: 200, type: 'message', role: 'user', text: 'last near-bottom turn' },
+  ];
+  f.setUserTurns({
+    notModified: false,
+    etag: '"ut-jump"',
+    data: {
+      userTurns: [
+        { id: 'u0:0', nativeId: 'u0', offset: 0, text: 'first turn' },
+        { id: 'u1:0', nativeId: 'u1', offset: 100, text: 'second turn' },
+        { id: 'u2:0', nativeId: 'u2', offset: 200, text: 'last near-bottom turn' },
+      ],
+    },
+  });
+  f.setPage(items);
+  await f.chat.load('latest');
+  await flush();
+
+  const rail = f.chat.rail;
+  const userNodes = f.chat.list.querySelectorAll('.chat-message[data-role="user"]');
+  assert.equal(userNodes.length, 3);
+
+  // Model clamped scroller (maxScroll = 300): jumping to last turn (y=500) clamps scrollTop to 300,
+  // leaving u1 above threshold (top=20) and u2 below threshold (top=200).
+  let scrollTopVal = 0;
+  Object.defineProperty(f.chat.scroller, 'scrollTop', {
+    get: () => scrollTopVal,
+    set: (v) => { scrollTopVal = Math.max(0, Math.min(300, Number(v) || 0)); },
+    configurable: true,
+  });
+  f.chat.scroller.getBoundingClientRect = () => ({ top: 0, bottom: 400, left: 0, right: 600, width: 600, height: 400 });
+  const nodeOffsets = [0, 320, 500];
+  userNodes.forEach((node, i) => {
+    node.getBoundingClientRect = () => ({ top: nodeOffsets[i] - scrollTopVal, bottom: nodeOffsets[i] - scrollTopVal + 40, left: 0, right: 600, width: 600, height: 40 });
+  });
+
+  // Queue a stale pre-jump scrollFrame before activating!
+  f.dispatch(f.chat.scroller, 'scroll');
+  assert.equal(rail.scrollFrame > 0, true, 'pre-jump scroll queued a rAF');
+
+  // Activate last turn (index 2): scrollTop clamps to 300, pre-jump scrollFrame is cancelled, jumpLock arms with jumpScrollTop=300.
+  assert.equal(await rail.activate(2), true);
+  assert.equal(scrollTopVal, 300);
+  assert.equal(rail.scrollFrame, 0, 'pre-jump scrollFrame cancelled by armPostJumpLock');
+  assert.equal(rail.jumpLock, true);
+  assert.equal(rail.jumpScrollTop, 300);
+  assert.equal(rail.currentIndex, 2);
+  assert.equal(rail.navIndex, 2);
+
+  // Async programmatic scroll event arrives at clamped scrollTop=300, then frames flush:
+  // .current / aria-current / currentIndex / navIndex MUST stay on last turn (index 2), NOT snap back to index 1!
+  f.dispatch(f.chat.scroller, 'scroll');
+  f.flushFrames();
+  assert.equal(rail.currentIndex, 2, 'clamped near-bottom jump keeps currentIndex on last turn');
+  assert.equal(rail.navIndex, 2, 'clamped near-bottom jump keeps navIndex on last turn');
+  const ticks = rail.track.querySelectorAll('.agent-rail-tick');
+  assert.equal(ticks[2].classList.contains('current'), true);
+  assert.equal(ticks[2].getAttribute('aria-current'), 'true');
+  assert.equal(ticks[1].classList.contains('current'), false);
+
+  // Subsequent genuine user scroll clears navIndex and updates currentIndex from scroll position.
+  scrollTopVal = 290;
+  f.dispatch(f.chat.scroller, 'scroll');
+  f.flushFrames();
+  assert.equal(rail.navIndex, null, 'user scroll clears navIndex');
+  assert.equal(rail.currentIndex, 1, 'user scroll updates currentIndex from viewport');
+
+  // Same-frame user scroll (>1px away from jumpScrollTop while jumpLock is still armed) clears navIndex and updates current.
+  scrollTopVal = 0;
+  assert.equal(await rail.activate(2), true);
+  assert.equal(rail.jumpLock, true);
+  scrollTopVal = 10; // user scrolled far away on same frame before jump scroll settled
+  f.dispatch(f.chat.scroller, 'scroll');
+  f.flushFrames();
+  assert.equal(rail.navIndex, null, 'same-frame user scroll >1px away clears navIndex');
+  assert.equal(rail.currentIndex, 0);
+});
+
+test('r29-6: userBubbleMedia, collectTurnImages, buildToolImages, and toolNode edit links expand ~/ via hostHome()', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  const opened = [];
+  f.context.openLocalPath = (arg) => opened.push(arg);
+  const items = [
+    { id: 'u1:0', offset: 100, type: 'message', role: 'user', cwd: '/repo', text: 'check screenshot', images: [{ path: '~/shots/user-bug.png' }] },
+    { id: 'c1', call: 'c1', offset: 200, type: 'tool', name: 'Read', cwd: '/repo', text: JSON.stringify({ file_path: '~/shots/tool-fallback.png' }) },
+    { id: 'r1', call: 'c1', offset: 250, type: 'result', text: '' },
+    { id: 'c2', call: 'c2', offset: 300, type: 'tool', name: 'Read', cwd: '/repo', text: JSON.stringify({ file_path: '/repo/other.png' }) },
+    { id: 'r2', call: 'c2', offset: 350, type: 'result', text: '', images: [{ path: '~/shots/tool-native.webp' }] },
+    { id: 'e1', call: 'e1', offset: 400, type: 'tool', name: 'Edit', cwd: '/repo', text: JSON.stringify({ file_path: '~/notes/todo.md', patch: '-a\n+b\n' }) },
+    { id: 'er1', call: 'e1', offset: 450, type: 'result', text: 'ok' },
+  ];
+  f.setPage(items);
+  await f.chat.load('latest');
+
+  // 1. userBubbleMedia resolves native it.images ~/ path against app.home (NOT /repo/~/...).
+  const userImg = f.chat.list.querySelector('.chat-message[data-role="user"] .chat-message-images img');
+  assert.ok(userImg);
+  assert.match(userImg.getAttribute('src'), /path=%2Fhome%2Ftester%2Fshots%2Fuser-bug\.png/);
+
+  // 2. collectTurnImages resolves both fallback imagePath and native tool result images with ~/.
+  const turnImgs = [...f.chat.list.querySelectorAll('.chat-turn-images img')].map((el) => el.getAttribute('src'));
+  assert.equal(turnImgs.length, 2);
+  assert.match(turnImgs[0], /path=%2Fhome%2Ftester%2Fshots%2Ftool-fallback\.png/);
+  assert.match(turnImgs[1], /path=%2Fhome%2Ftester%2Fshots%2Ftool-native\.webp/);
+
+  // 3. Expanded buildToolImages resolves ~/ with opts.home, and toolNode edit button opens expanded path.
+  const readsDetails = f.chat.list.querySelector('.chat-tool[data-tool="reads"]');
+  readsDetails.open = true;
+  f.dispatch(readsDetails, 'toggle');
+  const readTools = [...readsDetails.querySelector('.chat-read-run').children];
+  for (const rt of readTools) { rt.open = true; f.dispatch(rt, 'toggle'); }
+  assert.match(readTools[0].querySelector('.chat-tool-images img').getAttribute('src'), /path=%2Fhome%2Ftester%2Fshots%2Ftool-fallback\.png/);
+  assert.match(readTools[1].querySelector('.chat-tool-images img').getAttribute('src'), /path=%2Fhome%2Ftester%2Fshots%2Ftool-native\.webp/);
+
+  const editBtn = f.chat.list.querySelector('.chat-tool[data-tool="edit"] button.chat-file');
+  assert.ok(editBtn, '~/ edit file link is openable when hostHome() is set');
+  editBtn.click();
+  assert.equal(opened.at(-1).path, '/home/tester/notes/todo.md');
+
+  // 4. When app.home is empty, ~/ stays unopenable and never concatenates onto cwd.
+  f.context.app.home = '';
+  const noHomeMedia = f.chat.userBubbleMedia({ id: 'u1:0', offset: 100, cwd: '/repo', text: '', images: [{ path: '~/shots/user-bug.png' }] });
+  assert.equal(noHomeMedia.entries.length, 0);
+  const noHomeTurn = f.chat.collectTurnImages([
+    { type: 'tool', id: 'c1', offset: 200, cwd: '/repo', imagePath: '~/shots/tool-fallback.png', done: true, failed: false },
+    { type: 'tool', id: 'c2', offset: 300, cwd: '/repo', images: [{ path: '~/shots/tool-native.webp', offset: 350 }] },
+  ]);
+  assert.equal(noHomeTurn.length, 0);
+  const noHomeEditNode = f.context.chatToolNode(
+    tools.toolPresentation({ id: 'e2', call: 'e2', offset: 400, type: 'tool', name: 'Edit', cwd: '/repo', text: JSON.stringify({ file_path: '~/notes/todo.md', patch: '-a\n+b\n' }) }, { text: 'ok' }),
+    f.chat.p,
+    null,
+    f.chat.toolImageOpts(),
+  );
+  assert.equal(noHomeEditNode.querySelector('button.chat-file'), null, '~/ edit link stays unresolved without home');
+  assert.ok(noHomeEditNode.querySelector('.chat-file-unresolved'));
+});
+
+test('chat-history-send-race-and-pagination-drop: scrolling back to bottom while detached triggers immediate 0ms catch-up poll', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  f.setPage([{ id: 'u1', offset: 0, type: 'message', role: 'user', text: 'hello' }], { start: 0, end: 100 });
+  await f.chat.load('latest');
+  await flush();
+
+  const pollDelays = [];
+  f.chat.schedulePoll = (...args) => pollDelays.push(args.length ? args[0] : null);
+  f.chat.stuck = false;
+  f.chat.tailEnd = 250;
+  f.chat.loading = false;
+  f.chat.mode = 'latest';
+
+  // Mock scroller near bottom (scrollHeight - clientHeight - scrollTop <= 48).
+  Object.defineProperty(f.chat.scroller, 'scrollHeight', { value: 1000, configurable: true });
+  Object.defineProperty(f.chat.scroller, 'clientHeight', { value: 400, configurable: true });
+  f.chat.scroller.scrollTop = 580;
+
+  // Scroll event transitions stuck false -> true with pending tailEnd -> immediate schedulePoll(0).
+  f.dispatch(f.chat.scroller, 'scroll');
+  assert.equal(f.chat.stuck, true);
+  assert.equal(f.chat.jump.hidden, true);
+  assert.deepEqual(pollDelays, [0]);
+
+  // Further scroll events while already stuck do NOT re-trigger schedulePoll(0).
+  f.dispatch(f.chat.scroller, 'scroll');
+  assert.deepEqual(pollDelays, [0]);
+
+  // Calling bottom() when detached with tailEnd also triggers schedulePoll(0).
+  f.chat.stuck = false;
+  f.chat.bottom();
+  assert.deepEqual(pollDelays, [0, 0]);
+
+  // No immediate catch-up when loading is in flight or in history mode or tailEnd is undefined.
+  f.chat.stuck = false; f.chat.loading = true; f.chat.bottom();
+  f.chat.stuck = false; f.chat.loading = false; f.chat.mode = 'history'; f.chat.bottom();
+  f.chat.stuck = false; f.chat.mode = 'latest'; f.chat.tailEnd = undefined; f.chat.bottom();
+  assert.deepEqual(pollDelays, [0, 0]);
+});
+
+test('item-9 & item-6: ChatRail skips turnsFromChat when remoteLoaded, bounds scroll rect reads to O(1)/O(log U), skips redundant hover preview rebuilds, and queue fold button sets aria-expanded', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  const total = 100;
+  const turns = Array.from({ length: total }, (_, i) => ({
+    id: `u${i}:0`, nativeId: `u${i}`, offset: i * 100, text: `Question ${i}`, answer: `Answer ${i}`,
+  }));
+  f.setUserTurns({ notModified: false, etag: '"ut-perf"', data: { userTurns: turns } });
+  const pageItems = turns.map((u) => ({ id: u.id, offset: u.offset, type: 'message', role: 'user', text: u.text }));
+  f.setPage(pageItems);
+  await f.chat.load('latest');
+  await flush();
+
+  const rail = f.chat.rail;
+  assert.equal(rail.remoteLoaded, true);
+  assert.equal(rail.turns.length, total);
+
+  // 1. onItemsChanged() skips turnsFromChat() when remoteLoaded === true.
+  let fromChatCalls = 0;
+  const origFromChat = rail.turnsFromChat.bind(rail);
+  rail.turnsFromChat = () => { fromChatCalls++; return origFromChat(); };
+  rail.onItemsChanged('tail');
+  assert.equal(fromChatCalls, 0, 'onItemsChanged skips turnsFromChat when remoteLoaded is true');
+
+  // 2. updateCurrentFromScroll() bounds getBoundingClientRect() calls to O(1) at tail and O(log U) mid-list.
+  const userEls = [...f.chat.list.children].filter((el) => el.dataset?.role === 'user');
+  assert.equal(userEls.length, total);
+  let rectReads = 0;
+  let scrollOffset = 0;
+  f.chat.scroller.getBoundingClientRect = () => ({ top: 0, bottom: 400, height: 400 });
+  userEls.forEach((el, idx) => {
+    el.getBoundingClientRect = () => { rectReads++; return { top: idx * 100 - scrollOffset, height: 80 }; };
+  });
+
+  // Tail-first fast path: scrolled to bottom -> all tops <= 48 -> only 1 getBoundingClientRect call!
+  scrollOffset = (total - 1) * 100;
+  rectReads = 0;
+  rail.updateCurrentFromScroll();
+  assert.equal(rail.currentIndex, total - 1);
+  assert.equal(rectReads, 1, 'tail-first fast path reads only 1 node rect at bottom');
+
+  // Mid-list binary search: scrolled to turn 42 -> O(log2(100)) <= 10 rect reads (instead of 44 linear reads).
+  scrollOffset = 42 * 100;
+  rectReads = 0;
+  rail.updateCurrentFromScroll();
+  assert.equal(rail.currentIndex, 42);
+  assert.ok(rectReads <= 10, `binary search read ${rectReads} rects (expected <= 10 for 100 turns)`);
+
+  // Scrolled above first turn: 2 rect reads (last + first) -> selects turn 0.
+  scrollOffset = -200;
+  rectReads = 0;
+  rail.updateCurrentFromScroll();
+  assert.equal(rail.currentIndex, 0);
+  assert.equal(rectReads, 2, 'above-top fast path reads only last and first node rects');
+
+  // 3. Repeated same-tick pointermove/hover skips preview DOM rebuilds.
+  let previewRebuilds = 0;
+  const origReplace = rail.preview.replaceChildren.bind(rail.preview);
+  rail.preview.replaceChildren = (...args) => { previewRebuilds++; return origReplace(...args); };
+  rail.track.getBoundingClientRect = () => ({ top: 0, bottom: 900, left: 10, right: 46, width: 36, height: 900 });
+  const tickEls = [...rail.track.children];
+  for (const el of tickEls) Object.defineProperty(el, 'offsetHeight', { value: 9, configurable: true });
+  f.dispatch(tickEls[10], 'pointerdown', { button: 0, pointerId: 7, clientY: 92 });
+  assert.equal(rail.activeIndex, 10);
+  assert.equal(previewRebuilds, 1);
+  // Moving within the same 9px tick (clientY 93, 95, 97) does NOT rebuild preview DOM!
+  f.dispatch(rail.track, 'pointermove', { pointerId: 7, clientY: 93 });
+  f.dispatch(rail.track, 'pointermove', { pointerId: 7, clientY: 95 });
+  f.dispatch(rail.track, 'pointermove', { pointerId: 7, clientY: 97 });
+  assert.equal(previewRebuilds, 1, 'same-tick pointermove skips preview DOM rebuilds');
+  // Moving onto tick 11 rebuilds preview once.
+  f.dispatch(rail.track, 'pointermove', { pointerId: 7, clientY: 103 });
+  assert.equal(rail.activeIndex, 11);
+  assert.equal(previewRebuilds, 2);
+  f.dispatch(rail.track, 'pointercancel', { pointerId: 7 });
+
+  // 4. Queue fold button exposes aria-expanded matching fold state (Item 6).
+  f.chat.applyQueueView({
+    run: 'run-1',
+    state: 'working',
+    items: Array.from({ length: 5 }, (_, i) => ({ id: `q-${i}`, text: `queued ${i}`, source: 'chat' })),
+    later: [],
+    sent: [],
+  });
+  const moreBtn = f.chat.queuePanel.querySelector('.chat-queue-more');
+  assert.ok(moreBtn);
+  assert.equal(moreBtn.getAttribute('aria-expanded'), 'false');
+  moreBtn.click();
+  assert.equal(f.chat.queuePanel.querySelector('.chat-queue-more').getAttribute('aria-expanded'), 'true');
 });

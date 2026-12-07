@@ -4,7 +4,7 @@ const http = require('http');
 const fs = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
-const { within, realPath } = require('./diagnostics');
+const { within, realPath, resolveRoots } = require('./diagnostics');
 const { browserCall } = require('./loom-control');
 
 const MAX_PDF = 8 * 1024 * 1024; // v1.24's PDF transport limit
@@ -27,10 +27,10 @@ function readMermaidBundle() {
 // written, no directory listing or general file server is exposed.
 // The page lives at <prefix>doc<document directory>/, so relative images
 // resolve like in VS Code's preview, including ../ into parent directories.
-async function serveDocument(html, documentPath, roots) {
+async function serveDocument(html, documentPath, roots, log) {
   const token = crypto.randomBytes(24).toString('hex');
   const prefix = `/${token}/`, nonce = crypto.randomBytes(18).toString('base64');
-  const realRoots = await Promise.all(roots.map((r) => fs.realpath(r)));
+  const realRoots = (await resolveRoots(roots, log)).map((r) => r.realRoot);
   const assets = new Map([
     ['markdown-preview.js', ['text/javascript', await fs.readFile(path.join(MEDIA, 'markdown-preview.js'))]],
   ]);
@@ -67,7 +67,7 @@ async function serveDocument(html, documentPath, roots) {
 }
 
 async function renderPDF({ html, documentPath, roots, call, ws, paper = 'A4', landscape = false, log = () => {} }) {
-  const page = await serveDocument(html, documentPath, roots);
+  const page = await serveDocument(html, documentPath, roots, log);
   // The extension host has no run/terminal identity; loomd fills the window's
   // workspace file setting `loom.workspaceId` and the control call must carry
   // it explicitly (an unbound caller cannot be scoped from UI state).
@@ -109,10 +109,10 @@ function activate(context, vscode, { log }) {
       const source = uri || vscode.window.activeTextEditor?.document.uri;
       if (!source || !/\.(?:md|markdown)$/i.test(source.path)) throw new Error('请先打开 Markdown 文件');
       const document = await vscode.workspace.openTextDocument(source);
-      const roots = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+      const folders = vscode.workspace.workspaceFolders || [];
+      const resolvedRoots = await resolveRoots(folders, log);
       const real = await fs.realpath(source.fsPath);
-      const realRoots = await Promise.all(roots.map((r) => fs.realpath(r)));
-      if (!realRoots.some((r) => within(real, r))) throw new Error('Markdown 文件不在当前工作区内');
+      if (!resolvedRoots.some((r) => within(real, r.realRoot))) throw new Error('Markdown 文件不在当前工作区内');
       const destination = await vscode.window.showSaveDialog({
         defaultUri: source.with({ path: source.path.replace(/\.(md|markdown)$/i, '.pdf') }), filters: { PDF: ['pdf'] }, title: '导出 Markdown 为 PDF',
       });
@@ -120,7 +120,7 @@ function activate(context, vscode, { log }) {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '正在通过 Argo Mac 客户端导出 PDF…' }, async () => {
         const html = await vscode.commands.executeCommand('markdown.api.render', document.getText());
         if (typeof html !== 'string') throw new Error('VS Code Markdown 渲染器不可用');
-        const pdf = await renderPDF({ html, documentPath: source.fsPath, roots, log,
+        const pdf = await renderPDF({ html, documentPath: source.fsPath, roots: folders, log,
           ws: vscode.workspace.getConfiguration('loom').get('workspaceId'),
           call: (params) => browserCall(process.env.LOOM_CONTROL_SOCKET, params) });
         await vscode.workspace.fs.writeFile(destination, pdf);

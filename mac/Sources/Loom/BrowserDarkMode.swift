@@ -59,12 +59,6 @@ final class BrowserDarkModeController {
         replaceScript(in: configuration.userContentController)
     }
 
-    /// Observation recording rebuilds its controller's scripts when it stops;
-    /// put the current dark-mode script back with the other base scripts.
-    func reinstallAfterBaseReset(in content: WKUserContentController) {
-        replaceScript(in: content)
-    }
-
     func configureNetwork(socksPort: Int?, remote: Bool, viaDevMachine: Bool) {
         let wasShutdown = isShutdown
         isShutdown = false

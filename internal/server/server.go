@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -317,17 +318,21 @@ type Server struct {
 	// deleted terminal: the entry is dropped on close when idle, otherwise by
 	// the last release, so closed terminals leave no mutex behind (a terminal
 	// id is never reused).
-	// submitLifeMu orders terminal-existence checks in lockSubmit against the
-	// common PTY removal callback, so a close cannot slip between check and add.
-	submitLifeMu sync.Mutex
-	submitMu     sync.Mutex
-	submitLocks  map[string]*submitLock
-	adopting     map[string]bool
+	// submitDropGen is incremented under submitMu on every dropSubmitLock call
+	// so cold-miss lockSubmit calls detect terminal removals that raced an
+	// unlocked PTY.Get without holding a global mutex across IPC.
+	submitMu      sync.Mutex
+	submitDropGen uint64
+	submitLocks   map[string]*submitLock
+	adopting      map[string]bool
 	// manualTails reads the bound transcripts of hand-started CLIs
 	// (cli_more 缺口 3, generic_state.go manualTerminalState).
 	manualTails providers.ManualTails
 	// terminalObservations reuses unchanged display evidence, not write guards.
 	terminalObservations terminalObservations
+	// userTurns caches encoded /api/terminals/{id}/user-turns responses by
+	// transcript and auto_inputs.jsonl stat stamps for O(1) 304/200 polls.
+	userTurns userTurnsCache
 
 	// Native is the pluggable native delivery path of the Agent message
 	// queue (v1.26 #11); nil always pastes into the terminal.
@@ -644,8 +649,13 @@ func (s *Server) Close() error {
 	s.continues.Close()
 	s.agents.close()
 	s.queue.close()
+	var watchErr error
+	if s.watches != nil {
+		watchErr = s.watches.Close()
+	}
+	s.linked.close()
 	s.bg.Wait()
-	return errors.Join(s.watches.Close(), s.index.Close())
+	return errors.Join(watchErr, s.index.Close())
 }
 
 // StartAutoContinue starts the v1.45 automatic continuation engine. It is
@@ -746,6 +756,20 @@ func formatStrongETag(sum [sha256.Size]byte) string {
 	return string(buf[:])
 }
 
+// writeConditionalJSONBytes serves pre-encoded JSON bytes with private cache
+// headers, a strong ETag, and conditional request handling (If-None-Match -> 304).
+func writeConditionalJSONBytes(w http.ResponseWriter, r *http.Request, b []byte, etag string) {
+	if err := r.Context().Err(); err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Add("Vary", "Authorization, Cookie")
+	w.Header().Set("ETag", etag)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
+}
+
 // writeConditionalJSON encodes v as JSON, computes its strong ETag over the
 // complete encoded body, sets private cache headers, and serves it with
 // conditional request handling (If-None-Match -> 304).
@@ -766,16 +790,97 @@ func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
 		fail(w, err)
 		return
 	}
-	if err := r.Context().Err(); err != nil {
-		fail(w, err)
+	b := body.Bytes()
+	writeConditionalJSONBytes(w, r, b, formatStrongETag(sha256.Sum256(b)))
+}
+
+const (
+	userTurnsCacheMaxEntries = 64
+	userTurnsCacheMaxEntry   = 4 << 20  // 4 MiB
+	userTurnsCacheMaxTotal   = 16 << 20 // 16 MiB
+)
+
+type userTurnsCacheKey struct {
+	origin terminalAgentIdentity
+	path   string
+}
+
+type userTurnsCacheEntry struct {
+	key        userTurnsCacheKey
+	transcript fileStamp
+	auto       fileStamp
+	body       []byte
+	etag       string
+	elem       *list.Element
+}
+
+// userTurnsCache is a zero-value-safe bounded LRU cache of immutable JSON
+// response bodies and strong ETags for /api/terminals/{id}/user-turns.
+type userTurnsCache struct {
+	mu    sync.Mutex
+	items map[userTurnsCacheKey]*userTurnsCacheEntry
+	order list.List
+	total int
+}
+
+func (c *userTurnsCache) get(origin terminalAgentIdentity, path string, transcript, auto fileStamp) ([]byte, string, bool) {
+	if !transcript.ok {
+		return nil, "", false
+	}
+	origin.Started = origin.Started.UTC().Round(0)
+	key := userTurnsCacheKey{origin: origin, path: path}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.items[key]
+	if !ok || ent.transcript != transcript || ent.auto != auto {
+		return nil, "", false
+	}
+	c.order.MoveToFront(ent.elem)
+	return ent.body, ent.etag, true
+}
+
+func (c *userTurnsCache) put(origin terminalAgentIdentity, path string, transcript, auto fileStamp, body []byte, etag string) {
+	if !transcript.ok {
 		return
 	}
-	b := body.Bytes()
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "private, no-cache")
-	w.Header().Add("Vary", "Authorization, Cookie")
-	w.Header().Set("ETag", formatStrongETag(sha256.Sum256(b)))
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
+	origin.Started = origin.Started.UTC().Round(0)
+	key := userTurnsCacheKey{origin: origin, path: path}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.items[key]; ok {
+		c.total -= len(existing.body)
+		c.order.Remove(existing.elem)
+		delete(c.items, key)
+	}
+	if len(body) > userTurnsCacheMaxEntry {
+		return
+	}
+	if c.items == nil {
+		c.items = map[userTurnsCacheKey]*userTurnsCacheEntry{}
+	}
+	for len(c.items) >= userTurnsCacheMaxEntries || c.total+len(body) > userTurnsCacheMaxTotal {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		ev := back.Value.(*userTurnsCacheEntry)
+		c.total -= len(ev.body)
+		c.order.Remove(back)
+		delete(c.items, ev.key)
+	}
+	if len(c.items) >= userTurnsCacheMaxEntries || c.total+len(body) > userTurnsCacheMaxTotal {
+		return
+	}
+	ent := &userTurnsCacheEntry{
+		key:        key,
+		transcript: transcript,
+		auto:       auto,
+		body:       body,
+		etag:       etag,
+	}
+	ent.elem = c.order.PushFront(ent)
+	c.items[key] = ent
+	c.total += len(body)
 }
 
 // errNotSent and errMaybeSent classify whether an error happened strictly

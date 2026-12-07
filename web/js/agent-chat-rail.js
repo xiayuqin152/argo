@@ -9,6 +9,7 @@ import { previewText, autoLabel, normalizeUserTurns } from './agentrail-model.js
 const TICK_PITCH = 9;
 const MAX_CHAT_TICKS = 200;
 const PAGE_STEP = 12;
+const FETCH_MS = 400;
 const PREVIEW_LEAVE_MS = 180;
 const WHEEL_HOLD_MS = 1200;
 const FIRST_TURN = '已经是第一条用户消息';
@@ -223,10 +224,14 @@ export class ChatRail {
     this.reloadAfterLoad = false;
     this.loadSeq = 0;
     this.loadCtl = null;
+    this.loadTimer = 0;
     this.etag = '';
     this.cachedData = null;
     this.lastUserRev = '';
     this.lastEventRev = '';
+    this.pendingEventRev = '';
+    this.maxTailEnd = 0;
+    this.maxUserOffset = -1;
     this.leaveTimer = 0;
     this.scrollFrame = 0;
     this.dragFrame = 0;
@@ -238,7 +243,19 @@ export class ChatRail {
     this.jumping = 0;
     this.jumpSeq = 0;
     this.jumpUnlockFrame = 0;
+    this.jumpScrollTop = undefined;
     this.lastJumpScrollTop = undefined;
+    this._ticksRev = 0;
+    this._markSig = '';
+    this._markTurnsRef = null;
+    this._markTurnsLen = -1;
+    this._turnIndexSource = null;
+    this._turnIndexLen = -1;
+    this._turnById = null;
+    this._turnByOffset = null;
+    this._previewSig = '';
+    this._previewFull = '';
+    this._excerptCache = new Map();
 
     this.track = h('div.chat-rail-track');
     this.status = h('div.sr-only', { role: 'status', 'aria-live': 'polite' });
@@ -306,6 +323,10 @@ export class ChatRail {
           cancelAnimationFrame(this.jumpUnlockFrame);
           this.jumpUnlockFrame = 0;
         }
+        const jumpTop = this.jumpScrollTop;
+        this.jumpScrollTop = undefined;
+        if (jumpTop === undefined || Math.abs(this.chat.scroller?.scrollTop - jumpTop) <= 1) return;
+        this.navIndex = null;
       } else {
         this.navIndex = null;
       }
@@ -329,12 +350,44 @@ export class ChatRail {
       && !document.hidden && !!this.chat.identity && !this.chat.waiting;
   }
 
+  clearLoadTimer() {
+    if (this.loadTimer) {
+      clearTimeout(this.loadTimer);
+      this.loadTimer = 0;
+    }
+  }
+
+  scheduleLoad(ms = FETCH_MS, reset = false) {
+    if (this.disposed || !this.visible) return;
+    if (typeof this.chat.api?.terminalUserTurns !== 'function') return;
+    if (this.loading) {
+      this.reloadAfterLoad = true;
+      return;
+    }
+    if (!this.remoteLoaded || ms <= 0 || typeof setTimeout !== 'function') {
+      this.clearLoadTimer();
+      void this.loadTurns();
+      return;
+    }
+    if (this.loadTimer) {
+      if (!reset) return;
+      clearTimeout(this.loadTimer);
+      this.loadTimer = 0;
+    }
+    this.loadTimer = setTimeout(() => {
+      this.loadTimer = 0;
+      if (!this.disposed && this.visible && (this.turnsStale || !this.remoteLoaded)) {
+        void this.loadTurns();
+      }
+    }, ms);
+  }
+
   syncVisibility() {
     if (this.disposed) return;
     const next = this.shouldBeVisible();
     if (next === this.visible) {
       if (next && (!this.remoteLoaded || this.turnsStale) && !this.loading) {
-        if (typeof this.chat.api?.terminalUserTurns === 'function') void this.loadTurns();
+        this.scheduleLoad(this.remoteLoaded ? FETCH_MS : 0, false);
       }
       return;
     }
@@ -344,11 +397,13 @@ export class ChatRail {
       this.renderTicks();
       this.updateCurrentFromScroll();
       if ((!this.remoteLoaded || this.turnsStale) && typeof this.chat.api?.terminalUserTurns === 'function') {
+        this.clearLoadTimer();
         void this.loadTurns();
       }
     } else {
       clearTimeout(this.leaveTimer);
       this.leaveTimer = 0;
+      this.clearLoadTimer();
       this.hovered = false;
       this.stopDrag();
       if (this.scrollFrame && typeof cancelAnimationFrame === 'function') {
@@ -376,6 +431,7 @@ export class ChatRail {
   onSessionReset() {
     clearTimeout(this.leaveTimer);
     this.leaveTimer = 0;
+    this.clearLoadTimer();
     this.hovered = false;
     this.wheelUntil = 0;
     this.stopDrag();
@@ -389,6 +445,8 @@ export class ChatRail {
       this.jumpUnlockFrame = 0;
     }
     this.jumpLock = false;
+    this.jumpScrollTop = undefined;
+    this.lastJumpScrollTop = undefined;
     this.loadCtl?.abort();
     this.loadCtl = null;
     this.loading = false;
@@ -400,65 +458,96 @@ export class ChatRail {
     this.turnsStale = true;
     this.lastUserRev = '';
     this.lastEventRev = '';
+    this.pendingEventRev = '';
+    this.maxTailEnd = 0;
+    this.maxUserOffset = -1;
     this.turns = [];
     this.shown = [];
     this.focusIndex = null;
     this.activeIndex = null;
     this.currentIndex = null;
     this.navIndex = null;
+    this._markSig = '';
+    this._markTurnsRef = null;
+    this._markTurnsLen = -1;
+    this._turnIndexSource = null;
+    this._turnIndexLen = -1;
+    this._turnById = null;
+    this._turnByOffset = null;
+    this._previewSig = '';
+    this._previewFull = '';
+    this._excerptCache?.clear?.();
     if (this.track) this.track.scrollTop = 0;
     this.close();
     this.visible = this.shouldBeVisible();
     this.renderTicks();
   }
 
-  onItemsChanged() {
+  onItemsChanged(dir = '') {
     if (this.disposed) return;
-    const rev = this.userItemsRevision();
-    const fallback = this.turnsFromChat();
+    const isHistory = dir === 'before' || dir === 'after' || dir === 'around'
+      || this.chat.mode === 'history' || !!this.chat.windowPage?.later;
     if (!this.remoteLoaded) {
-      this.applyTurns(fallback, false);
-    }
-    if (rev !== this.lastUserRev) {
-      this.lastUserRev = rev;
+      this.applyTurns(this.turnsFromChat(), false);
+      if (!isHistory) {
+        const last = this.latestUserItem();
+        this.lastUserRev = this.userItemsRevision(last);
+        if (Number.isFinite(last?.offset) && last.offset > this.maxUserOffset) this.maxUserOffset = last.offset;
+        const tailEnd = Number.isFinite(this.chat.windowPage?.end) ? this.chat.windowPage.end : this.chat.end;
+        if (Number.isFinite(tailEnd) && tailEnd > this.maxTailEnd) this.maxTailEnd = tailEnd;
+      }
       this.turnsStale = true;
+    } else if (!isHistory) {
+      const last = this.latestUserItem();
+      const rev = this.userItemsRevision(last);
+      const tailEnd = Number.isFinite(this.chat.windowPage?.end) ? this.chat.windowPage.end : this.chat.end;
+      const offset = Number.isFinite(last?.offset) ? last.offset : -1;
+      if (rev !== this.lastUserRev) {
+        const tailAdvanced = (last && offset >= this.maxUserOffset)
+          || (Number.isFinite(tailEnd) && tailEnd > this.maxTailEnd);
+        if (tailAdvanced) {
+          this.lastUserRev = rev;
+          this.turnsStale = true;
+        }
+      }
+      if (offset > this.maxUserOffset) this.maxUserOffset = offset;
+      if (Number.isFinite(tailEnd) && tailEnd > this.maxTailEnd) this.maxTailEnd = tailEnd;
     }
     this.syncVisibility();
     if (this.visible) {
       if (this.turnsStale && typeof this.chat.api?.terminalUserTurns === 'function') {
-        void this.loadTurns();
-      } else {
-        this.updateCurrentFromScroll();
-        if (this.activeIndex !== null && !this.preview.hidden) this.renderPreview(this.activeIndex);
+        this.scheduleLoad(FETCH_MS, false);
       }
+      this.updateCurrentFromScroll();
+      if (this.activeIndex !== null && !this.preview.hidden) this.renderPreview(this.activeIndex);
     }
   }
 
   onAgentActivity(m = null) {
     if (this.disposed) return;
     if (m?.revision && this.remoteLoaded && m.revision === this.lastEventRev) return;
+    if (typeof m?.revision === 'string' && m.revision) this.pendingEventRev = m.revision;
     this.turnsStale = true;
     if (!this.visible) return;
     if (typeof this.chat.api?.terminalUserTurns !== 'function') return;
-    if (this.loading) { this.reloadAfterLoad = true; return; }
-    void this.loadTurns();
+    this.scheduleLoad(FETCH_MS, true);
   }
 
   // ---- Turn data loading & fallback ---------------------------------------
 
-  userItemsRevision() {
+  latestUserItem() {
     const visible = this.chat.windowPage?.visible;
     const source = Array.isArray(visible) ? visible : [...(this.chat.items?.values?.() || [])];
-    let count = 0;
-    let last = null;
-    for (const it of source) {
-      if (it?.type === 'message' && it.role === 'user') {
-        count++;
-        last = it;
-      }
+    for (let i = source.length - 1; i >= 0; i--) {
+      const it = source[i];
+      if (it?.type === 'message' && it.role === 'user') return it;
     }
+    return null;
+  }
+
+  userItemsRevision(last = this.latestUserItem()) {
     if (!last) return '0';
-    return `${count}:${last.id}:${last.offset ?? ''}:${(last.text || '').length}:${last.images?.length || 0}`;
+    return `${last.id}:${last.offset ?? ''}:${(last.text || '').length}:${last.images?.length || 0}`;
   }
 
   turnsFromChat() {
@@ -545,11 +634,13 @@ export class ChatRail {
       this.reloadAfterLoad = true;
       return;
     }
+    this.clearLoadTimer();
     this.loading = true;
     this.turnsStale = false;
     this.reloadAfterLoad = false;
     const seq = ++this.loadSeq;
     const identity = this.chat.identity;
+    const eventRev = this.pendingEventRev;
     const ctl = new AbortController();
     this.loadCtl = ctl;
     let d = null;
@@ -582,7 +673,10 @@ export class ChatRail {
       this.applyTurns([], false);
     } else if (!failed && d && Array.isArray(d.userTurns)) {
       const next = normalizeChatTurns(d.userTurns);
-      if (typeof d.revision === 'string') this.lastEventRev = d.revision;
+      this.lastEventRev = (typeof d.revision === 'string' && d.revision) ? d.revision : (eventRev || this.lastEventRev);
+      if (this.pendingEventRev === eventRev || (typeof d.revision === 'string' && d.revision && this.pendingEventRev === d.revision)) {
+        this.pendingEventRev = '';
+      }
       this.applyTurns(next, true);
     } else {
       this.turnsStale = true;
@@ -590,7 +684,7 @@ export class ChatRail {
     }
     if (dirty && this.visible && !this.disposed) {
       this.turnsStale = true;
-      void this.loadTurns();
+      this.scheduleLoad(FETCH_MS, false);
     }
   }
 
@@ -599,6 +693,8 @@ export class ChatRail {
   tickEl(index) {
     if (index === null || index === undefined) return undefined;
     const tag = String(index);
+    const direct = this.track.children[index];
+    if (direct && direct.dataset?.turn === tag && direct.classList?.contains?.('agent-rail-tick')) return direct;
     for (const el of this.track.children) {
       if (el.dataset?.turn === tag && el.classList?.contains?.('agent-rail-tick')) return el;
     }
@@ -609,7 +705,7 @@ export class ChatRail {
     return `${turnWhat(turn)}。点击跳到这条消息${TICK_KEYS}`;
   }
 
-  updateMarkStyles() {
+  updateMarkStyles(force = false) {
     const n = this.shown.length;
     if (!n) return;
     const currentPos = this.currentIndex !== null ? this.shown.indexOf(this.currentIndex) : -1;
@@ -618,6 +714,11 @@ export class ChatRail {
     const prev = previewPos >= 0 ? previewPos : null;
     const railW = this.el.clientWidth || 0;
     const maxPeak = railW > 0 && railW < 30 ? Math.max(12, railW - 4) : null;
+    const sig = `${this._ticksRev}:${n}:${cur ?? ''}:${prev ?? ''}:${maxPeak ?? ''}`;
+    if (!force && this._markSig === sig && this._markTurnsRef === this.turns && this._markTurnsLen === this.turns.length) return;
+    this._markSig = sig;
+    this._markTurnsRef = this.turns;
+    this._markTurnsLen = this.turns.length;
     const children = this.track.children;
     for (let pos = 0; pos < children.length; pos++) {
       const btn = children[pos];
@@ -724,6 +825,7 @@ export class ChatRail {
     setAttr(this.el, 'data-state', 'available');
     setAttr(this.el, 'tabindex', '0');
     setAttr(this.el, 'aria-label', `用户消息 ${this.turns.length} 条`);
+    this._ticksRev++;
     this.updateMarkStyles();
     if (this.activeIndex !== null) this.renderPreview(this.activeIndex);
   }
@@ -750,17 +852,45 @@ export class ChatRail {
     }
   }
 
-  findTurnIndexForNode(node) {
-    if (!node || !this.turns.length) return -1;
-    const id = node.dataset?.id || '';
-    const ids = Array.isArray(node._chatIds) ? node._chatIds : null;
-    const hasOff = node.dataset?.offset !== undefined && node.dataset?.offset !== '';
-    const off = hasOff ? Number(node.dataset.offset) : NaN;
+  _ensureTurnIndexes() {
+    if (this._turnIndexSource === this.turns && this._turnIndexLen === this.turns.length) return;
+    const byId = new Map();
+    const byOffset = new Map();
     for (let i = 0; i < this.turns.length; i++) {
       const t = this.turns[i];
-      if (id && t.id === id) return i;
-      if (ids && ids.includes(t.id)) return i;
-      if (Number.isFinite(off) && t.offset !== null && t.offset === off) return i;
+      if (t?.id && !byId.has(t.id)) byId.set(t.id, i);
+      if (t?.offset !== null && t?.offset !== undefined && Number.isFinite(t.offset) && !byOffset.has(t.offset)) byOffset.set(t.offset, i);
+    }
+    this._turnById = byId;
+    this._turnByOffset = byOffset;
+    this._turnIndexSource = this.turns;
+    this._turnIndexLen = this.turns.length;
+  }
+
+  findTurnIndexForNode(node) {
+    if (!node || !this.turns.length) return -1;
+    this._ensureTurnIndexes();
+    const id = node.dataset?.id || '';
+    if (id) {
+      const idx = this._turnById.get(id);
+      if (idx !== undefined) return idx;
+    }
+    const ids = Array.isArray(node._chatIds) ? node._chatIds : null;
+    if (ids) {
+      let best = -1;
+      for (let i = 0; i < ids.length; i++) {
+        const idx = this._turnById.get(ids[i]);
+        if (idx !== undefined && (best < 0 || idx < best)) best = idx;
+      }
+      if (best >= 0) return best;
+    }
+    const hasOff = node.dataset?.offset !== undefined && node.dataset?.offset !== '';
+    if (hasOff) {
+      const off = Number(node.dataset.offset);
+      if (Number.isFinite(off)) {
+        const idx = this._turnByOffset.get(off);
+        if (idx !== undefined) return idx;
+      }
     }
     return -1;
   }
@@ -773,28 +903,48 @@ export class ChatRail {
     const list = this.chat.list;
     const scroller = this.chat.scroller;
     if (!list || !scroller || typeof scroller.getBoundingClientRect !== 'function') return;
-    const userNodes = [...list.querySelectorAll('.chat-message')].filter((el) => el.dataset?.role === 'user');
+    const kids = list.children;
+    const userNodes = [];
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      if (el.dataset?.role === 'user' && el.classList?.contains?.('chat-message') && typeof el.getBoundingClientRect === 'function') {
+        userNodes.push(el);
+      }
+    }
     if (!userNodes.length) {
       this.setCurrentIndex(null);
       return;
     }
-    const sRect = scroller.getBoundingClientRect();
-    const threshold = sRect.top + 48;
-    let best = null;
-    for (const node of userNodes) {
-      if (typeof node.getBoundingClientRect !== 'function') continue;
-      const top = node.getBoundingClientRect().top;
-      if (top <= threshold) best = node;
-      else {
-        if (!best) best = node;
-        break;
+    const threshold = scroller.getBoundingClientRect().top + 48;
+    const lastIdx = userNodes.length - 1;
+    let best;
+    if (userNodes[lastIdx].getBoundingClientRect().top <= threshold) {
+      best = userNodes[lastIdx];
+    } else if (lastIdx === 0 || userNodes[0].getBoundingClientRect().top > threshold) {
+      best = userNodes[0];
+    } else {
+      let lo = 0, hi = lastIdx - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (userNodes[mid].getBoundingClientRect().top <= threshold) lo = mid;
+        else hi = mid - 1;
       }
+      best = userNodes[lo];
     }
     const idx = this.findTurnIndexForNode(best);
     this.setCurrentIndex(idx >= 0 ? idx : null);
   }
 
   // ---- Hover preview, answer excerpt & actions ----------------------------
+
+  cachedMarkdownExcerpt(text) {
+    const cache = this._excerptCache ||= new Map();
+    if (cache.has(text)) return cache.get(text);
+    const ex = plainMarkdownExcerpt(text, 220);
+    if (cache.size >= 256) cache.clear();
+    cache.set(text, ex);
+    return ex;
+  }
 
   liveAnswerForTurn(turn, index) {
     const groups = typeof this.chat.projection === 'function' ? this.chat.projection()?.groups : null;
@@ -812,7 +962,7 @@ export class ChatRail {
           for (let i = next.children.length - 1; i >= 0; i--) {
             const child = next.children[i];
             if (child?.type === 'message' && child.role === 'assistant' && typeof child.text === 'string' && child.text.trim()) {
-              const ex = plainMarkdownExcerpt(child.text, 220);
+              const ex = this.cachedMarkdownExcerpt(child.text);
               if (ex) return ex;
             }
           }
@@ -829,7 +979,7 @@ export class ChatRail {
     const live = this.liveAnswerForTurn(turn, index);
     if (live) return live;
     if (typeof turn.answer === 'string' && turn.answer.trim()) {
-      return plainMarkdownExcerpt(turn.answer, 220);
+      return this.cachedMarkdownExcerpt(turn.answer);
     }
     return cleaned.rest || '';
   }
@@ -837,6 +987,7 @@ export class ChatRail {
   hover(index, viaFocus = false) {
     const turn = this.turns[index];
     if (!turn) return;
+    if (this.activeIndex === index && !this.preview.hidden && (!viaFocus || this.focusIndex === index)) return;
     if (this.activeIndex !== null && this.activeIndex !== index) {
       this.tickEl(this.activeIndex)?.classList?.toggle?.('on', false);
     }
@@ -856,6 +1007,13 @@ export class ChatRail {
     const titleText = cleaned.title || previewText(full, 140) || '（这条用户消息没有文字）';
     const excerpt = this.resolveTurnExcerpt(turn, index, cleaned);
     const canDraft = !!full && !!this.chat.identity && !this.chat.waiting && !this.chat.input?.disabled && !this.chat.modelSwitching;
+    const sig = `${index}\0${turn.nativeId || ''}\0${turn.by || ''}\0${turn.reason || ''}\0${turn.error || ''}\0${titleText}\0${excerpt}\0${canDraft ? 1 : 0}`;
+    if (!this.preview.hidden && this._previewSig === sig && this._previewFull === full) {
+      this.positionPreview(btn);
+      return;
+    }
+    this._previewSig = sig;
+    this._previewFull = full;
     const act = (ico, label, title, run, { disabled = false } = {}) => h('button.icon-btn.agent-rail-act', {
       type: 'button',
       tabindex: '-1',
@@ -895,10 +1053,6 @@ export class ChatRail {
     const elLeft = this.el.offsetLeft || 10;
     const elWidth = this.el.clientWidth || 36;
     const chatWidth = this.chat.el?.clientWidth || 360;
-    const maxW = Math.max(120, chatWidth - elLeft - elWidth - 14);
-    const pw = Math.min(316, maxW);
-    if (this.preview.style.width !== pw + 'px') this.preview.style.width = pw + 'px';
-
     let y;
     if (typeof btn.getBoundingClientRect === 'function' && typeof this.el.getBoundingClientRect === 'function') {
       const elRect = this.el.getBoundingClientRect();
@@ -910,6 +1064,9 @@ export class ChatRail {
     if (!Number.isFinite(y)) {
       y = (this.track.offsetTop || 0) + (btn.offsetTop || 0) - (this.track.scrollTop || 0) + (btn.offsetHeight || TICK_PITCH) / 2;
     }
+    const maxW = Math.max(120, chatWidth - elLeft - elWidth - 14);
+    const pw = Math.min(316, maxW);
+    if (this.preview.style.width !== pw + 'px') this.preview.style.width = pw + 'px';
     const ph = this.preview.offsetHeight || 84;
     const minTop = railHeight > ph + 16 ? 8 : 0;
     const maxTop = Math.max(minTop, railHeight - ph - minTop);
@@ -935,6 +1092,8 @@ export class ChatRail {
     }
     this.activeIndex = null;
     this.focusIndex = null;
+    this._previewSig = '';
+    this._previewFull = '';
     this.preview.hidden = true;
     this.preview.textContent = '';
     if (hadActive) this.updateMarkStyles();
@@ -1050,23 +1209,32 @@ export class ChatRail {
 
   findMessageNode(turn) {
     if (!turn || !this.chat.list) return null;
-    const nodes = [...this.chat.list.querySelectorAll('.chat-message')].filter((el) => el.dataset?.role === 'user');
-    const byId = nodes.find((el) => el.dataset?.id === turn.id || el._chatIds?.includes?.(turn.id));
-    if (byId) return byId;
-    if (turn.offset === null) return null;
-    const targetBase = baseNativeId(turn.id || turn.nativeId);
-    return nodes.find((el) => {
-      if (el.dataset?.offset === undefined || el.dataset?.offset === '' || Number(el.dataset.offset) !== turn.offset) return false;
-      const elBase = baseNativeId(el.dataset?.id || '');
-      return !targetBase || !elBase || elBase === targetBase;
-    }) || null;
+    const kids = this.chat.list.children;
+    let byOffset = null;
+    const hasOffset = turn.offset !== null;
+    const targetBase = hasOffset ? baseNativeId(turn.id || turn.nativeId) : '';
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      if (el.dataset?.role !== 'user' || !el.classList?.contains?.('chat-message')) continue;
+      if (el.dataset?.id === turn.id || el._chatIds?.includes?.(turn.id)) return el;
+      if (!byOffset && hasOffset && el.dataset?.offset !== undefined && el.dataset?.offset !== '' && Number(el.dataset.offset) === turn.offset) {
+        const elBase = baseNativeId(el.dataset?.id || '');
+        if (!targetBase || !elBase || elBase === targetBase) byOffset = el;
+      }
+    }
+    return byOffset;
   }
 
   armPostJumpLock(scrollBefore) {
+    if (this.scrollFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scrollFrame);
+      this.scrollFrame = 0;
+    }
     const scroller = this.chat.scroller;
     const scrollAfter = scroller?.scrollTop;
     const pendingAsyncScroll = typeof requestAnimationFrame === 'function'
       && scroller
+      && Number.isFinite(scrollAfter)
       && scrollAfter !== scrollBefore
       && scrollAfter !== this.lastJumpScrollTop;
     if (this.jumpUnlockFrame && typeof cancelAnimationFrame === 'function') {
@@ -1074,10 +1242,12 @@ export class ChatRail {
       this.jumpUnlockFrame = 0;
     }
     this.jumpLock = pendingAsyncScroll;
+    this.jumpScrollTop = pendingAsyncScroll ? scrollAfter : undefined;
     if (pendingAsyncScroll) {
       this.jumpUnlockFrame = requestAnimationFrame(() => {
         this.jumpUnlockFrame = 0;
         this.jumpLock = false;
+        this.jumpScrollTop = undefined;
       });
     }
   }
@@ -1230,6 +1400,7 @@ export class ChatRail {
     this.disposed = true;
     clearTimeout(this.leaveTimer);
     this.leaveTimer = 0;
+    this.clearLoadTimer();
     this.hovered = false;
     this.stopDrag();
     if (this.scrollFrame && typeof cancelAnimationFrame === 'function') {
@@ -1241,6 +1412,8 @@ export class ChatRail {
       this.jumpUnlockFrame = 0;
     }
     this.jumpLock = false;
+    this.jumpScrollTop = undefined;
+    this.lastJumpScrollTop = undefined;
     this.loadCtl?.abort();
     this.loadCtl = null;
     this.chat.scroller?.removeEventListener?.('scroll', this.onScroll);

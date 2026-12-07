@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 	termvt "github.com/charmbracelet/x/vt"
@@ -16,13 +17,84 @@ import (
 // maxAltScreenIncrementalBytes caps how many bytes an alt-screen emulator
 // processes incrementally before rebuilding from the 1 MiB replay buffer, since
 // SetScrollbackSize only bounds the main screen's scrollback.
-const maxAltScreenIncrementalBytes = 16 << 20
+const maxAltScreenIncrementalBytes = 4 << 20
 
 // maxCachedScreenEmulators bounds how many live terminals simultaneously pin a
-// 1-line-scrollback (~150 KiB) VT emulator in memory. Raising this to 16
-// avoids round-robin eviction/replay thrashing across multi-terminal workspaces
-// while keeping total pinned emulator memory under ~2.5 MiB.
-var maxCachedScreenEmulators = 16
+// VT emulator (~4.5 MiB each due to the 4 MiB ANSI parser data buffer) in memory,
+// keeping total pinned emulator memory under ~18 MiB.
+var maxCachedScreenEmulators = 4
+
+// maxPooledScreenCells caps the high-water cell count of emulators retained in
+// screenEmuPool so unusually large panes are discarded after use.
+const maxPooledScreenCells = 65536
+
+// screenPoolResetSeq flushes up to 3 trailing bytes of any interrupted 4-byte
+// UTF-8 sequence, cancels any open ESC/CSI/OSC/DCS state via CAN (0x18), runs
+// RIS (\x1bc) for a full terminal reset, and clears scrollback via ED 3.
+const screenPoolResetSeq = "\x18\x18\x18\x18\x1bc\x1b[3J"
+
+type screenEmuSlot struct {
+	emu      *termvt.Emulator
+	altUsed  bool
+	maxCells int
+}
+
+func (s *screenEmuSlot) recordSize(cols, rows int) {
+	w, h := max(cols, 1), max(rows, 1)
+	if w > maxPooledScreenCells/h {
+		s.maxCells = maxPooledScreenCells + 1
+		return
+	}
+	if cells := w * h; cells > s.maxCells {
+		s.maxCells = cells
+	}
+}
+
+func (s *screenEmuSlot) resize(cols, rows int) {
+	cols, rows = max(cols, 1), max(rows, 1)
+	s.emu.Resize(cols, rows)
+	s.recordSize(cols, rows)
+}
+
+var screenEmuPool sync.Pool
+
+func newScreenEmulatorSlot(cols, rows int) *screenEmuSlot {
+	cols, rows = max(cols, 1), max(rows, 1)
+	emu := newScreenEmulator(cols, rows)
+	slot := &screenEmuSlot{emu: emu}
+	slot.recordSize(cols, rows)
+	emu.SetCallbacks(termvt.Callbacks{
+		AltScreen: func(on bool) {
+			if on {
+				slot.altUsed = true
+			}
+		},
+	})
+	return slot
+}
+
+func acquireScreenEmulator(cols, rows int) *screenEmuSlot {
+	cols, rows = max(cols, 1), max(rows, 1)
+	if v := screenEmuPool.Get(); v != nil {
+		slot := v.(*screenEmuSlot)
+		slot.resize(cols, rows)
+		return slot
+	}
+	return newScreenEmulatorSlot(cols, rows)
+}
+
+func releaseScreenEmulatorSlot(slot *screenEmuSlot) {
+	if slot == nil || slot.emu == nil || slot.altUsed || slot.emu.IsAltScreen() || slot.maxCells > maxPooledScreenCells {
+		return
+	}
+	if err := safeEmulatorWrite(slot.emu, []byte(screenPoolResetSeq)); err != nil {
+		return
+	}
+	if slot.altUsed || slot.emu.IsAltScreen() {
+		return
+	}
+	screenEmuPool.Put(slot)
+}
 
 var screenEmuCache struct {
 	mu    sync.Mutex
@@ -89,11 +161,15 @@ func screenCacheContains(st *terminalScreen) bool {
 func evictScreenEmulators(victims []*terminalScreen) {
 	for _, v := range victims {
 		v.mu.Lock()
+		var slot *screenEmuSlot
 		if !screenCacheContains(v) {
+			slot = v.emuSlot
+			v.emuSlot = nil
 			v.emu = nil
 			v.fedBytes = 0
 		}
 		v.mu.Unlock()
+		releaseScreenEmulatorSlot(slot)
 	}
 }
 
@@ -117,12 +193,27 @@ type Screen struct {
 type terminalScreen struct {
 	mu       sync.Mutex
 	emu      *termvt.Emulator
+	emuSlot  *screenEmuSlot
 	valid    bool
 	end      int64
 	cols     int
 	rows     int
 	fedBytes int64
 	screen   Screen
+}
+
+func (st *terminalScreen) detachEmuLocked() *screenEmuSlot {
+	slot := st.emuSlot
+	st.emuSlot = nil
+	st.emu = nil
+	st.fedBytes = 0
+	return slot
+}
+
+func (st *terminalScreen) discardEmuLocked() {
+	st.emuSlot = nil
+	st.emu = nil
+	st.fedBytes = 0
 }
 
 func newScreenEmulator(cols, rows int) *termvt.Emulator {
@@ -171,6 +262,41 @@ func newScreenEmulator(cols, rows int) *termvt.Emulator {
 				right = w
 			}
 			params[1] = ansi.Param(ansi.Parameter(right, params[1].HasMore()))
+		}
+		return false
+	})
+	// Clamp O(n) CSI repeat/erase/tab loops in charmbracelet/x/vt@v0.1.0 before
+	// built-in handlers execute (LIFO order) so 2.15B parameters cannot CPU-DoS
+	// screen() or trustObserver. Only rewrite params[0] when n > limit so 0,
+	// missing params, and HasMore() semantics stay exact.
+	clampFirstParam := func(cmd int, limitFn func() int) {
+		emu.RegisterCsiHandler(cmd, func(params ansi.Params) bool {
+			if len(params) > 0 {
+				limit := limitFn()
+				if n := params[0].Param(0); n > limit {
+					params[0] = ansi.Param(ansi.Parameter(limit, params[0].HasMore()))
+				}
+			}
+			return false
+		})
+	}
+	clampFirstParam('b', func() int {
+		w := int64(max(emu.Width(), 1))
+		h := int64(max(emu.Height(), 1))
+		if w > 65535/h {
+			return 65535
+		}
+		return int(max(w*h, 1))
+	})
+	clampWidth := func() int { return max(emu.Width(), 1) }
+	clampFirstParam('X', clampWidth)
+	clampFirstParam('I', clampWidth)
+	clampFirstParam('Z', clampWidth)
+	// Rewrite ED 2 (\x1b[2J) to ED 3 (\x1b[3J) so screen clears do not clone
+	// every non-empty row into scrs[0]/scrs[1] scrollback.
+	emu.RegisterCsiHandler('J', func(params ansi.Params) bool {
+		if len(params) > 0 && params[0].Param(0) == 2 {
+			params[0] = ansi.Param(ansi.Parameter(3, params[0].HasMore()))
 		}
 		return false
 	})
@@ -227,41 +353,354 @@ func cloneScreen(sc Screen) Screen {
 	return sc
 }
 
+// fastForwardScrollingTail performs a strict-allowlist single-pass scan over
+// data to find a byte offset >= minCut where a fresh emulator produces the
+// exact same visible screen, cursor position, and cursor visibility as
+// replaying from offset 0.
+//
+// It returns (cut, resetModes):
+//   - cut == 0: no safe skip found; caller must replay from offset 0.
+//   - cut > 0: caller may replay data[cut:] directly; if resetModes is true,
+//     a clean RIS (\x1bc) occurred at or before cut so initModes must NOT be
+//     re-applied before data[cut:].
+func fastForwardScrollingTail(data []byte, initModes modeSet, rows, minCut int) (cut int, resetModes bool) {
+	n := len(data)
+	if n == 0 {
+		return 0, false
+	}
+	if rows < 1 {
+		rows = 1
+	}
+	if minCut < 0 {
+		minCut = 0
+	}
+	if minCut >= n {
+		return 0, false
+	}
+
+	dirty := initModes&altModes != 0 || initModes&modeBit(7) == 0
+	// After any resize (minCut > 0) or vertical/erase/scroll op, the cursor may
+	// sit above pre-existing non-blank rows (or be clamped onto an occupied row),
+	// so rows \r\n boundaries only guarantee 1 scroll; 2*rows-1 consecutive
+	// clean \r\n boundaries are required to scroll all pre-existing rows off.
+	needScrollClear := minCut > 0
+	sawRIS := false
+	lastRIS := -1
+
+	var ringBuf [128]int
+	var ring []int
+	if rows <= len(ringBuf) {
+		ring = ringBuf[:rows]
+	} else {
+		ring = make([]int, rows)
+	}
+	ringCount := 0
+
+	finish := func() (int, bool) {
+		need := rows
+		if needScrollClear {
+			need = 2*rows - 1
+		}
+		if !dirty && ringCount >= need {
+			rnCut := ring[ringCount%rows]
+			if rnCut > minCut && rnCut > lastRIS && rnCut > 0 {
+				return rnCut, sawRIS
+			}
+		}
+		if lastRIS >= minCut && lastRIS > 0 {
+			return lastRIS, true
+		}
+		return 0, false
+	}
+	bail := func() (int, bool) {
+		// On invalid UTF-8 / raw C1 / malformed embedded controls we cannot
+		// safely track parser resynchronization past this point; still honor
+		// any clean RIS verified strictly before the anomaly.
+		if lastRIS >= minCut && lastRIS > 0 {
+			return lastRIS, true
+		}
+		return 0, false
+	}
+
+	for i := 0; i < n; {
+		b := data[i]
+		// Printable ASCII fast path.
+		if b >= 0x20 && b <= 0x7e {
+			i++
+			continue
+		}
+		if b == '\r' {
+			if i+1 < n && data[i+1] == '\n' {
+				i += 2
+				if !dirty && i > minCut {
+					ring[ringCount%rows] = i
+					ringCount++
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		if b == '\n' {
+			// Bare LF moves down one line without resetting X; never moves up.
+			i++
+			continue
+		}
+		if b == '\t' || b == '\b' || b == 0x07 || b == 0x00 || b == 0x7f {
+			i++
+			continue
+		}
+		if b == 0x0b || b == 0x0c {
+			// VT/FF act as vertical movement.
+			ringCount = 0
+			needScrollClear = true
+			i++
+			continue
+		}
+		if b >= 0x80 {
+			r, sz := utf8.DecodeRune(data[i:])
+			if (r == utf8.RuneError && sz == 1) || r <= 0x9f {
+				return bail()
+			}
+			i += sz
+			continue
+		}
+		if b != 0x1b {
+			// Any other C0 control (e.g. SO 0x0e, SI 0x0f, CAN, SUB).
+			dirty = true
+			ringCount = 0
+			i++
+			continue
+		}
+
+		// ESC sequence.
+		if i+1 >= n {
+			dirty = true
+			ringCount = 0
+			break
+		}
+		next := data[i+1]
+		switch next {
+		case 'c':
+			// RIS: full terminal reset clears all persistent state and scrollback.
+			i += 2
+			dirty = false
+			sawRIS = true
+			lastRIS = i
+			ringCount = 0
+			if i >= minCut {
+				needScrollClear = false
+			}
+		case '[':
+			// CSI sequence.
+			j := i + 2
+			var priv byte
+			if j < n && data[j] >= '<' && data[j] <= '?' {
+				priv = data[j]
+				j++
+			}
+			malformed := false
+			for j < n && data[j] >= 0x30 && data[j] <= 0x3f {
+				if data[j] >= '<' {
+					malformed = true
+				}
+				j++
+			}
+			hasInter := false
+			for j < n && data[j] >= 0x20 && data[j] <= 0x2f {
+				hasInter = true
+				j++
+			}
+			if j >= n {
+				dirty = true
+				ringCount = 0
+				i = n
+				continue
+			}
+			final := data[j]
+			if final < 0x40 || final > 0x7e {
+				if final == 0x1b {
+					dirty = true
+					ringCount = 0
+					i = j
+					continue
+				}
+				return bail()
+			}
+			i = j + 1
+			if malformed {
+				dirty = true
+				ringCount = 0
+				continue
+			}
+			if priv == 0 && !hasInter {
+				switch final {
+				case 'm', 'C', 'D', 'G', '`', 'a', 'K', 'X', '@', 'P', 'I', 'Z', 'c', 'n':
+					// Visual/horizontal/query-only: no persistent state, no vertical move.
+				case 'A', 'B', 'E', 'F', 'H', 'f', 'd', 'e', 'J', 'L', 'M', 'S', 'T':
+					// Vertical / erase / scroll op: no persistent state, resets \r\n ring.
+					ringCount = 0
+					needScrollClear = true
+				default:
+					// DECSTBM ('r'), DECSLRM/SCOSC ('s'), SCORC ('u'), ANSI SM/RM
+					// ('h'/'l', incl. LNM), TBC ('g'), REP ('b'), or unknown.
+					dirty = true
+					ringCount = 0
+				}
+			} else if !hasInter && ((priv == '>' && final == 'c') || (priv == '?' && final == 'n')) {
+				// DA2 / DECXCPR query-only.
+			} else {
+				// All DEC private modes (?h/?l: ?25l, ?1049h, ?6h, ?7l, ?69h, ?1048h,
+				// etc.), tabstop resets (?5W), DECSCUSR, DECRQM, etc.
+				dirty = true
+				ringCount = 0
+			}
+		case ']':
+			// OSC sequence terminated by BEL (0x07) or ST (\x1b\\).
+			j := i + 2
+			closed := false
+			for j < n {
+				c := data[j]
+				if c == 0x07 {
+					i = j + 1
+					closed = true
+					break
+				}
+				if c == 0x1b {
+					if j+1 < n && data[j+1] == '\\' {
+						i = j + 2
+						closed = true
+						break
+					}
+					dirty = true
+					ringCount = 0
+					i = j
+					closed = true
+					break
+				}
+				if c == 0x18 || c == 0x1a {
+					dirty = true
+					ringCount = 0
+					i = j + 1
+					closed = true
+					break
+				}
+				if c >= 0x80 {
+					r, sz := utf8.DecodeRune(data[j:])
+					if (r == utf8.RuneError && sz == 1) || r <= 0x9f {
+						return bail()
+					}
+					j += sz
+					continue
+				}
+				j++
+			}
+			if !closed {
+				dirty = true
+				ringCount = 0
+				i = n
+			}
+		case 'D', 'M', 'E':
+			// IND / RI / NEL: vertical movement without persistent state.
+			ringCount = 0
+			needScrollClear = true
+			i += 2
+		case 'P', 'X', '^', '_':
+			// DCS / SOS / PM / APC string: mark dirty and advance to ST (\x1b\\).
+			dirty = true
+			ringCount = 0
+			j := i + 2
+			closed := false
+			for j < n {
+				c := data[j]
+				if c == 0x1b {
+					if j+1 < n && data[j+1] == '\\' {
+						i = j + 2
+						closed = true
+						break
+					}
+					i = j
+					closed = true
+					break
+				}
+				if c == 0x18 || c == 0x1a {
+					i = j + 1
+					closed = true
+					break
+				}
+				if c >= 0x80 {
+					r, sz := utf8.DecodeRune(data[j:])
+					if (r == utf8.RuneError && sz == 1) || r <= 0x9f {
+						return bail()
+					}
+					j += sz
+					continue
+				}
+				j++
+			}
+			if !closed {
+				i = n
+			}
+		default:
+			// Charsets (\x1b(0, \x1b)0, \x1bn, \x1bo, ...), HTS (\x1bH),
+			// DECSC/DECRC (\x1b7/\x1b8), keypad modes, or unknown ESC.
+			dirty = true
+			ringCount = 0
+			j := i + 1
+			for j < n && data[j] >= 0x20 && data[j] <= 0x2f {
+				j++
+			}
+			if j < n && data[j] >= 0x30 && data[j] <= 0x7e {
+				i = j + 1
+			} else if j < n && data[j] == 0x1b {
+				i = j
+			} else {
+				return bail()
+			}
+		}
+	}
+
+	return finish()
+}
+
 // releaseScreenEmulator drops the live VT emulator (e.g. after readLoop exits)
 // while keeping the last rendered snapshot for exact cache hits.
 func (t *terminal) releaseScreenEmulator() {
 	st := &t.screenState
 	st.mu.Lock()
-	st.emu = nil
-	st.fedBytes = 0
+	slot := st.detachEmuLocked()
 	screenCacheRemove(st)
 	st.mu.Unlock()
+	releaseScreenEmulatorSlot(slot)
 }
 
 // resetScreen drops both the VT emulator and cached snapshot when closing.
 func (t *terminal) resetScreen() {
 	st := &t.screenState
 	st.mu.Lock()
-	st.emu = nil
+	slot := st.detachEmuLocked()
 	st.valid = false
 	st.end = 0
 	st.cols = 0
 	st.rows = 0
-	st.fedBytes = 0
 	st.screen = Screen{}
 	screenCacheRemove(st)
 	st.mu.Unlock()
+	releaseScreenEmulatorSlot(slot)
 }
 
 func (t *terminal) screen() Screen {
 	st := &t.screenState
 	var victims []*terminalScreen
+	var releaseSlot *screenEmuSlot
 	st.mu.Lock()
 	stLocked := true
 	defer func() {
 		if stLocked {
 			st.mu.Unlock()
 		}
+		releaseScreenEmulatorSlot(releaseSlot)
+		evictScreenEmulators(victims)
 	}()
 
 	t.mu.Lock()
@@ -273,8 +712,7 @@ func (t *terminal) screen() Screen {
 	if st.valid && st.end == end && st.cols == cols && st.rows == rows {
 		t.mu.Unlock()
 		if done {
-			st.emu = nil
-			st.fedBytes = 0
+			releaseSlot = st.detachEmuLocked()
 			screenCacheRemove(st)
 		} else if st.emu != nil {
 			victims = screenCacheTouch(st)
@@ -282,7 +720,6 @@ func (t *terminal) screen() Screen {
 		out := cloneScreen(st.screen)
 		st.mu.Unlock()
 		stLocked = false
-		evictScreenEmulators(victims)
 		return out
 	}
 
@@ -294,8 +731,7 @@ func (t *terminal) screen() Screen {
 		delta := t.replay.readAtLocked(readStart, readLen)
 		t.replay.RUnlock()
 		if err := safeEmulatorWrite(st.emu, delta); err != nil {
-			st.emu = nil
-			st.fedBytes = 0
+			st.discardEmuLocked()
 			screenCacheRemove(st)
 			if st.valid && st.cols == cols && st.rows == rows {
 				return cloneScreen(st.screen)
@@ -319,8 +755,33 @@ func (t *terminal) screen() Screen {
 		if initCols <= 0 || initRows <= 0 {
 			initCols, initRows = cols, rows
 		}
+		finalCols, finalRows := max(initCols, 1), max(initRows, 1)
+		minCut := 0
+		for _, sz := range sizes {
+			if sz.Offset > cp.off {
+				off := int(min(sz.Offset-cp.off, int64(len(data))))
+				if off > minCut {
+					minCut = off
+				}
+			}
+			if sz.Cols > 0 && sz.Rows > 0 {
+				finalCols, finalRows = max(sz.Cols, 1), max(sz.Rows, 1)
+			}
+		}
+		ffRows := max(finalRows, max(rows, 1))
+		if cut, resetModes := fastForwardScrollingTail(data, cp.modes, ffRows, minCut); cut > 0 {
+			data = data[cut:]
+			sizes = nil
+			initCols, initRows = finalCols, finalRows
+			if resetModes {
+				prefix = nil
+			}
+		}
+
 		curCols, curRows := max(initCols, 1), max(initRows, 1)
-		emu := newScreenEmulator(curCols, curRows)
+		// Acquire replacement before releasing old st.emuSlot so st.emu != oldEmu.
+		slot := acquireScreenEmulator(curCols, curRows)
+		emu := slot.emu
 		var writeErr error
 		if len(prefix) > 0 {
 			writeErr = safeEmulatorWrite(emu, prefix)
@@ -339,7 +800,7 @@ func (t *terminal) screen() Screen {
 			if writeErr == nil && sz.Cols > 0 && sz.Rows > 0 {
 				nc, nr := max(sz.Cols, 1), max(sz.Rows, 1)
 				if nc != curCols || nr != curRows {
-					emu.Resize(nc, nr)
+					slot.resize(nc, nr)
 					curCols, curRows = nc, nr
 				}
 			}
@@ -350,18 +811,19 @@ func (t *terminal) screen() Screen {
 		if writeErr == nil {
 			targetCols, targetRows := max(cols, 1), max(rows, 1)
 			if curCols != targetCols || curRows != targetRows {
-				emu.Resize(targetCols, targetRows)
+				slot.resize(targetCols, targetRows)
 			}
 		}
 		if writeErr != nil {
-			st.emu = nil
-			st.fedBytes = 0
+			releaseSlot = st.detachEmuLocked()
 			screenCacheRemove(st)
 			if st.valid && st.cols == cols && st.rows == rows {
 				return cloneScreen(st.screen)
 			}
 			return fallbackScreen(cols, rows)
 		}
+		releaseSlot = st.emuSlot
+		st.emuSlot = slot
 		st.emu = emu
 		st.fedBytes = int64(len(prefix) + len(data))
 	} else {
@@ -370,17 +832,22 @@ func (t *terminal) screen() Screen {
 		full := t.replay.bytesLocked()
 		t.replay.RUnlock()
 		full = full[leadingUTF8Continuations(full):]
-		emu := newScreenEmulator(cols, rows)
-		if err := safeEmulatorWrite(emu, full); err != nil {
-			st.emu = nil
-			st.fedBytes = 0
+		if cut, _ := fastForwardScrollingTail(full, defaultModes, max(rows, 1), 0); cut > 0 {
+			full = full[cut:]
+		}
+		// Acquire replacement before releasing old st.emuSlot so st.emu != oldEmu.
+		slot := acquireScreenEmulator(cols, rows)
+		if err := safeEmulatorWrite(slot.emu, full); err != nil {
+			releaseSlot = st.detachEmuLocked()
 			screenCacheRemove(st)
 			if st.valid && st.cols == cols && st.rows == rows {
 				return cloneScreen(st.screen)
 			}
 			return fallbackScreen(cols, rows)
 		}
-		st.emu = emu
+		releaseSlot = st.emuSlot
+		st.emuSlot = slot
+		st.emu = slot.emu
 		st.fedBytes = int64(len(full))
 	}
 
@@ -391,25 +858,32 @@ func (t *terminal) screen() Screen {
 	st.rows = rows
 	st.screen = sc
 	if done {
-		st.emu = nil
-		st.fedBytes = 0
+		doneSlot := st.detachEmuLocked()
 		screenCacheRemove(st)
-	} else {
-		victims = screenCacheTouch(st)
+		out := cloneScreen(sc)
+		st.mu.Unlock()
+		stLocked = false
+		releaseScreenEmulatorSlot(doneSlot)
+		return out
 	}
+	victims = screenCacheTouch(st)
 	out := cloneScreen(sc)
 	st.mu.Unlock()
 	stLocked = false
-	evictScreenEmulators(victims)
 	return out
 }
 
 // RenderScreen replays terminal output into a cols×rows emulator and returns
 // what it shows at the end.
 func RenderScreen(out []byte, cols, rows int) Screen {
-	emu := newScreenEmulator(cols, rows)
-	if err := safeEmulatorWrite(emu, out); err != nil {
+	if cut, _ := fastForwardScrollingTail(out, defaultModes, max(rows, 1), 0); cut > 0 {
+		out = out[cut:]
+	}
+	slot := acquireScreenEmulator(cols, rows)
+	if err := safeEmulatorWrite(slot.emu, out); err != nil {
 		return fallbackScreen(cols, rows)
 	}
-	return snapshotEmulator(emu, cols, rows)
+	sc := snapshotEmulator(slot.emu, cols, rows)
+	releaseScreenEmulatorSlot(slot)
+	return sc
 }

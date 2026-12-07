@@ -148,13 +148,35 @@ export function toolPresentation(it, result) {
   return info;
 }
 
-// Resolve only a reliable native absolute cwd. A relative path without one
-// stays unopenable instead of being guessed from the terminal's current cwd.
-export function resolveToolFile(it, path) {
- if (/^(?:\/|[A-Za-z]:[\\/])/.test(path)) return { path, open: true };
- const cwd = typeof it.cwd === 'string' ? it.cwd : '';
- if (/^(?:\/|[A-Za-z]:[\\/])/.test(cwd)) return { path: `${cwd.replace(/[\\/]+$/, '')}/${path}`, open: true };
- return { path, open: false };
+function cleanPosixPath(abs) {
+  const out = [];
+  for (const seg of abs.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') out.pop();
+    else out.push(seg);
+  }
+  return '/' + out.join('/');
+}
+
+// Resolve only a reliable native absolute cwd (or explicit home for ~/ paths).
+// A relative path without one stays unopenable instead of being guessed from the terminal's current cwd.
+export function resolveToolFile(it, path, home = '') {
+  if (typeof path !== 'string' || !path) return { path: String(path ?? ''), open: false };
+  if (path.startsWith('~/')) {
+    const h = typeof home === 'string' ? home : '';
+    if (h.startsWith('/')) {
+      const base = h.replace(/\/+$/, '');
+      return { path: cleanPosixPath(`${base}${path.slice(1)}`), open: true };
+    }
+    if (/^[A-Za-z]:[\\/]/.test(h)) return { path: `${h.replace(/[\\/]+$/, '')}/${path.slice(2)}`, open: true };
+    return { path, open: false };
+  }
+  if (path.startsWith('/')) return { path: cleanPosixPath(path), open: true };
+  if (/^[A-Za-z]:[\\/]/.test(path)) return { path, open: true };
+  const cwd = typeof it?.cwd === 'string' ? it.cwd : '';
+  if (cwd.startsWith('/')) return { path: cleanPosixPath(`${cwd.replace(/\/+$/, '')}/${path}`), open: true };
+  if (/^[A-Za-z]:[\\/]/.test(cwd)) return { path: `${cwd.replace(/[\\/]+$/, '')}/${path}`, open: true };
+  return { path, open: false };
 }
 
 // Pair before grouping: a native result may arrive in a later poll, or after
@@ -256,7 +278,9 @@ export function projectChat(rows, previous) {
     const before = reads.get(child.children[0]);
     if (before?.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) group.children[index] = before;
   }
-  return { groups, tools, users, userBlocks, orphans: [...results.keys()].filter((id) => !calls.has(id)).length };
+  let orphans = 0;
+  for (const id of results.keys()) if (!calls.has(id)) orphans++;
+  return { groups, tools, users, userBlocks, orphans };
 }
 
 export function readRunLabel(items) {

@@ -354,14 +354,19 @@ func TakeTreeSnapshot() TreeSnapshot {
 	if err != nil || len(all) == 0 {
 		return TreeSnapshot{}
 	}
+	pids := make([]int, 0, len(all))
 	children := make(map[int][]int, len(all))
 	for i := range all {
+		pid := int(all[i].Proc.P_pid)
+		if pid > 0 {
+			pids = append(pids, pid)
+		}
 		ppid := int(all[i].Eproc.Ppid)
 		if ppid > 0 {
-			children[ppid] = append(children[ppid], int(all[i].Proc.P_pid))
+			children[ppid] = append(children[ppid], pid)
 		}
 	}
-	return TreeSnapshot{ok: true, children: children}
+	return TreeSnapshot{ok: true, pids: pids, children: children}
 }
 
 // Tree returns pid and every descendant, using one KERN_PROC_ALL snapshot.

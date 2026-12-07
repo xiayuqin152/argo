@@ -167,6 +167,7 @@ function connect() {
     // files are still in conflict.
     for (const fsPath of conflicts.values()) write({ type: 'conflict', path: fsPath, on: true });
     lastSelection = '';
+    lastSelectionPath = '';
     sendContext(vscode.window.activeTextEditor, true);
     reportSelection(vscode.window.activeTextEditor);
     if (reviewView) reviewView.onConnected();
@@ -371,10 +372,10 @@ const PREVIEW_WAIT = 300; // ms an opening preview waits for the answers
 const WRITER_TTL = { found: 5 * 60000, none: 30000 };
 const DRIFT_TTL = 30000;
 
-function lruSet(map, key, value) {
+function lruSet(map, key, value, max = MAX_DOC_CACHE) {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
-  while (map.size > MAX_DOC_CACHE) map.delete(map.keys().next().value);
+  while (map.size > max) map.delete(map.keys().next().value);
 }
 
 function lruTouch(map, key) {
@@ -788,6 +789,13 @@ function unsavedFiles() {
   return (vscode.workspace.textDocuments || []).filter((d) => d.isDirty && isFileLike(d.uri)).length;
 }
 
+// O(1) UTF-16 lower bound: every UTF-16 code unit encodes to at least 1 byte
+// in UTF-8, so a span above MAX_SELECTION code units always exceeds MAX_SELECTION
+// bytes without allocating doc.getText(sel).
+function selectionTooLarge(doc, sel) {
+  return typeof doc.offsetAt === 'function' && doc.offsetAt(sel.end) - doc.offsetAt(sel.start) > MAX_SELECTION;
+}
+
 // reference describes a selection: 1-based lines; a selection that ends at
 // column 0 of a later line does not include that line.
 function reference(editor, sel) {
@@ -832,6 +840,10 @@ async function sendToAgent(uri, uris) {
     write({ type: 'send', ...codeContext.describe(editor) });
     return;
   }
+  if (selectionTooLarge(doc, editor.selection)) {
+    vscode.window.showWarningMessage('Argo：选区超过 64 KiB，未发送');
+    return;
+  }
   const ref = reference(editor, editor.selection);
   if (Buffer.byteLength(ref.text, 'utf8') > MAX_SELECTION) {
     vscode.window.showWarningMessage('Argo：选区超过 64 KiB，未发送');
@@ -847,20 +859,42 @@ function reportSelection(editor) {
     lastSelection = ''; lastSelectionPath = '';
     return;
   }
+  const doc = editor.document;
   const sel = editor.selection;
   if (sel.isEmpty) {
     // Claude Code keeps the last selection until it hears otherwise (v1.22).
+    lastSelection = '';
     if (!lastSelectionPath) return;
-    lastSelection = ''; lastSelectionPath = '';
-    write({ type: 'selection_clear', path: editor.document.uri.fsPath, line: sel.active.line + 1, column: sel.active.character });
+    lastSelectionPath = '';
+    const line = sel.active ? sel.active.line + 1 : 1;
+    const column = sel.active ? sel.active.character : 0;
+    write({ type: 'selection_clear', path: doc.uri.fsPath, line, column });
+    return;
+  }
+  const docPath = doc.uri.fsPath;
+  const key = `${docPath}:${doc.version}:${sel.start.line}:${sel.start.character}:${sel.end.line}:${sel.end.character}`;
+  if (key === lastSelection) return;
+  const clearOversized = () => {
+    if (lastSelectionPath) {
+      const sameFile = lastSelectionPath === docPath;
+      const line = sameFile && sel.active ? sel.active.line + 1 : 1;
+      const column = sameFile && sel.active ? sel.active.character : 0;
+      write({ type: 'selection_clear', path: lastSelectionPath, line, column });
+    }
+    lastSelectionPath = '';
+    lastSelection = key;
+  };
+  if (selectionTooLarge(doc, sel)) {
+    clearOversized();
     return;
   }
   const ref = reference(editor, sel);
-  if (!ref.text || Buffer.byteLength(ref.text, 'utf8') > MAX_SELECTION) return;
-  const key = `${ref.path}:${ref.version}:${sel.start.line}:${sel.start.character}:${sel.end.line}:${sel.end.character}`;
-  if (key === lastSelection) return;
+  if (!ref.text || Buffer.byteLength(ref.text, 'utf8') > MAX_SELECTION) {
+    clearOversized();
+    return;
+  }
   lastSelection = key;
-  lastSelectionPath = ref.path;
+  lastSelectionPath = docPath;
   flushContext();
   write(Object.assign({ type: 'selection' }, ref));
 }
@@ -1017,10 +1051,38 @@ async function openReview(msg) {
   }
 }
 
+function canonicalDir(p) {
+  return typeof review.resolveCanonicalDir === 'function' ? review.resolveCanonicalDir(p) : p;
+}
+
+function relUnder(root, file) {
+  const rel = path.relative(root, file);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
+  return rel;
+}
+
 async function diffFile(msg) {
   const uri = uriFor(msg.path);
   const git = await gitAPI();
-  const head = git.toGitUri(uri, 'HEAD');
+  // GitFileSystemProvider matches git: URIs via string prefix against
+  // r.rootUri.fsPath. When loomd sends a canonical realpath for a repo VS Code
+  // opened through a symlink, rebase the git: URI target onto r.rootUri.fsPath.
+  const canonFile = typeof review.canonicalFile === 'function' ? review.canonicalFile(msg.path) : msg.path;
+  let matched = null;
+  for (const r of git.repositories || []) {
+    const root = r && r.rootUri && r.rootUri.fsPath;
+    if (!root) continue;
+    const canonRoot = canonicalDir(root);
+    const rel = relUnder(canonRoot, canonFile);
+    if (rel === null) continue;
+    const direct = relUnder(root, msg.path) !== null;
+    if (!matched || canonRoot.length > matched.canonRoot.length
+      || (canonRoot.length === matched.canonRoot.length && direct && !matched.direct)) {
+      matched = { root, canonRoot, rel, direct };
+    }
+  }
+  const gitTarget = matched && !matched.direct ? uriFor(path.join(matched.root, matched.rel)) : uri;
+  const head = git.toGitUri(gitTarget, 'HEAD');
   const title = `${path.basename(msg.path)} (HEAD ↔ 工作区)`;
   // An image has no text to compare: the three-mode image tab replaces the
   // native binary diff. Other binaries keep the ordinary diff.
@@ -1039,7 +1101,11 @@ const GIT_ADDED = new Set([1, 7, 9]); // INDEX_ADDED, UNTRACKED, INTENT_TO_ADD
 const GIT_DELETED = new Set([2, 6]); // INDEX_DELETED, DELETED
 async function openChanges(msg) {
   const git = await gitAPI();
-  const repo = git.repositories.find((r) => r.rootUri.fsPath === msg.path) || (await git.openRepository?.(uriFor(msg.path)));
+  const list = git.repositories || [];
+  const want = canonicalDir(msg.path);
+  const repo = list.find((r) => r && r.rootUri && r.rootUri.fsPath === msg.path)
+    || list.find((r) => r && r.rootUri && r.rootUri.fsPath && canonicalDir(r.rootUri.fsPath) === want)
+    || (await git.openRepository?.(uriFor(msg.path)));
   if (!repo) throw new Error(`不是 git 仓库：${msg.path}`);
   const seen = new Set();
   const items = [];
@@ -1164,11 +1230,11 @@ function docLength(doc) {
 // and answers {stale:true} when its copy differs); only an edited buffer,
 // or a stale answer, sends the text. Same 5 M character cap as before.
 async function documentRequest(doc, msg, token) {
-  if (docLength(doc) > MAX_DOCUMENT) return undefined;
+  if (token?.isCancellationRequested || docLength(doc) > MAX_DOCUMENT) return undefined;
   if (!doc.isDirty) {
     const res = await request({ ...msg, path: doc.uri.fsPath, disk: true, length: docLength(doc) }, token);
     if (!(res && res.stale === true)) return res;
-    if (token?.isCancellationRequested) return undefined;
+    if (token?.isCancellationRequested || doc.isClosed) return undefined;
   }
   return request({ ...msg, path: doc.uri.fsPath, content: doc.getText() }, token);
 }
@@ -1183,24 +1249,102 @@ const definitions = {
 };
 
 // E-05: breadcrumbs, the outline and sticky scroll ask again and again for
-// the same version; answer those from the last result.
+// the same version; answer those from the last result and coalesce concurrent
+// same-version requests into one RPC.
 const outlines = new Map(); // uri -> {version, symbols}
+const outlineRequests = new Map(); // uri -> {version, waiters, cancel, promise}
 const MAX_OUTLINES = 64;
+
+function makeCancelToken() {
+  let cancelled = false;
+  const listeners = new Set();
+  const token = {
+    get isCancellationRequested() { return cancelled; },
+    onCancellationRequested(fn) {
+      if (cancelled) { fn(); return { dispose() {} }; }
+      listeners.add(fn);
+      return { dispose() { listeners.delete(fn); } };
+    },
+  };
+  const cancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    const fns = [...listeners];
+    listeners.clear();
+    for (const fn of fns) fn();
+  };
+  return { token, cancel };
+}
+
+function mapOutline(doc, res) {
+  return res.map((s) => new vscode.SymbolInformation(
+    s.name, symbolKind(s.kind), s.container || '',
+    new vscode.Location(doc.uri, position(s.line, s.column))));
+}
+
 const documentSymbols = {
   async provideDocumentSymbols(doc, token) {
-    if (!isFileLike(doc.uri)) return undefined;
-    const key = doc.uri.toString(), hit = outlines.get(key);
-    let res = hit && hit.version === doc.version ? hit.symbols : null;
-    if (!res) {
-      res = await documentRequest(doc, { type: 'outline' }, token);
-      if (!Array.isArray(res)) return undefined;
-      outlines.delete(key);
-      outlines.set(key, { version: doc.version, symbols: res });
-      if (outlines.size > MAX_OUTLINES) outlines.delete(outlines.keys().next().value);
+    if (!isFileLike(doc.uri) || token?.isCancellationRequested) return undefined;
+    const key = doc.uri.toString(), version = doc.version;
+    const hit = outlines.get(key);
+    if (hit && hit.version === version) {
+      lruTouch(outlines, key);
+      return mapOutline(doc, hit.symbols);
     }
-    return res.map((s) => new vscode.SymbolInformation(
-      s.name, symbolKind(s.kind), s.container || '',
-      new vscode.Location(doc.uri, position(s.line, s.column))));
+    let flight = outlineRequests.get(key);
+    if (!flight || flight.version !== version) {
+      const src = makeCancelToken();
+      const created = { version, waiters: 0, cancel: src.cancel, promise: null };
+      created.promise = (async () => {
+        try {
+          const res = await documentRequest(doc, { type: 'outline' }, src.token);
+          if (Array.isArray(res) && !src.token.isCancellationRequested && doc.version === version && !doc.isClosed) {
+            lruSet(outlines, key, { version, symbols: res }, MAX_OUTLINES);
+          }
+          return res;
+        } finally {
+          if (outlineRequests.get(key) === created) outlineRequests.delete(key);
+        }
+      })();
+      created.promise.catch(() => {});
+      outlineRequests.set(key, created);
+      flight = created;
+    }
+    flight.waiters++;
+    const res = await new Promise((resolve, reject) => {
+      let done = false;
+      let cancelSub = null;
+      const finish = (fn, val) => {
+        if (done) return;
+        done = true;
+        if (cancelSub) { cancelSub.dispose?.(); cancelSub = null; }
+        fn(val);
+      };
+      if (token && typeof token.onCancellationRequested === 'function') {
+        cancelSub = token.onCancellationRequested(() => {
+          if (done) return;
+          flight.waiters--;
+          if (flight.waiters <= 0) {
+            if (outlineRequests.get(key) === flight) outlineRequests.delete(key);
+            flight.cancel();
+          }
+          finish(resolve, undefined);
+        });
+        if (done && cancelSub) { cancelSub.dispose?.(); cancelSub = null; }
+      }
+      flight.promise.then(
+        (val) => {
+          if (!done) flight.waiters--;
+          finish(resolve, token?.isCancellationRequested ? undefined : val);
+        },
+        (err) => {
+          if (!done) flight.waiters--;
+          finish(reject, err);
+        },
+      );
+    });
+    if (!Array.isArray(res) || token?.isCancellationRequested) return undefined;
+    return mapOutline(doc, res);
   },
 };
 
@@ -1330,6 +1474,10 @@ async function activate(context) {
     let key = null;
     const getKey = () => (key === null ? (key = doc.uri.toString()) : key);
     if (outlines.size) outlines.delete(getKey());
+    if (outlineRequests.size) {
+      const flight = outlineRequests.get(getKey());
+      if (flight) { outlineRequests.delete(getKey()); flight.cancel(); }
+    }
     if (ownWrites.size) ownWrites.delete(getKey());
     if (saving.size) saving.get(getKey())?.open();
     if (diskChecking.size && diskChecking.has(getKey())) diskChecking.set(getKey(), false);
@@ -1361,6 +1509,8 @@ function deactivate() {
   clearTimeout(contextTimer); contextTimer = null;
   for (const t of symbolRetryTimers.values()) clearTimeout(t);
   symbolRetryTimers.clear();
+  for (const flight of outlineRequests.values()) flight.cancel();
+  outlineRequests.clear();
   if (socket) socket.destroy();
   socket = null;
   bufferParts = [];

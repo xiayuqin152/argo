@@ -69,8 +69,8 @@ func (s *Service) CompareSnapshots(ctx context.Context, wsID, baseID, headID str
 	if err != nil {
 		return SnapshotComparison{}, err
 	}
-	s.gcMu.RLock()
-	defer s.gcMu.RUnlock()
+	unlockGC := s.rlockGC()
+	defer unlockGC()
 	out := SnapshotComparison{Base: a, Head: b, Repos: []SnapshotRepoCompare{}, MaxLines: MaxCompareLines, MaxBytes: MaxCompareBytes}
 	// Path is the canonical worktree identity; CommonDir would collapse two
 	// independent worktrees, and Root can change when a symlink is renamed.

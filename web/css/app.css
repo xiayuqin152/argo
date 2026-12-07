@@ -500,7 +500,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .focus-list { margin-top: 8px; }
 .focus-row { padding: 2px 4px; cursor: pointer; border: 1px solid transparent; }
 .focus-row:hover { border-color: var(--seam); }
-.focus-row input[type="checkbox"] { flex: none; accent-color: var(--primary); margin: 0 4px 0 6px; }
+.focus-row input[type="checkbox"] { flex: none; margin: 0 4px 0 6px; }
 .focus-row .kind { flex: none; color: var(--muted-foreground); font-size: var(--fs-sm); padding: 0 6px; }
 .focus-actions { display: flex; align-items: center; gap: var(--space-2); margin-top: 10px; }
 .directory-entry { display: flex; align-items: center; gap: 4px; border-radius: var(--radius-sm); }
@@ -576,12 +576,12 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .st.waiting { color: var(--agent-question); }
 .st.complete { color: var(--agent-done); }
 .st.complete.unread-done { filter: drop-shadow(0 0 3px color-mix(in srgb, var(--agent-done) 45%, transparent)); }
-.st.seen { color: color-mix(in srgb, var(--muted-foreground) 65%, transparent); }
+.st.seen { color: color-mix(in srgb, var(--agent-done) 68%, var(--muted-foreground)); }
+.t-row:hover > .st.seen, .t-row[aria-selected="true"] > .st.seen { color: color-mix(in srgb, var(--agent-done) 84%, var(--muted-foreground)); }
 .st.error { color: var(--agent-error); }
 .t-row > .st.waiting { filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--agent-question) 40%, transparent)); }
 .t-row > .st.error { filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--agent-error) 35%, transparent)); }
 .st.waiting svg, .st.complete svg, .st.seen svg, .st.error svg { width: 100%; height: 100%; stroke-width: 2; }
-.st.seen svg { stroke-width: 2.2; }
 .st.error svg { stroke-width: 2.6; }
 /* R-04: an error is a triangle, not a red twin of the idle dot, so it does not depend on telling red from grey. */
 .st.sm.idle::before { width: 6px; height: 6px; }
@@ -1436,6 +1436,26 @@ button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transp
 .text.code { font-family: var(--font-mono); font-size: var(--fs-md); }
 .text:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
 .text:disabled { opacity: .5; }
+input[type="checkbox"]:not(.sr-only):not([role="switch"]) { -webkit-appearance: none; appearance: none; width: 15px; height: 15px; padding: 0; flex: none; }
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"])) {
+  position: relative; display: inline-block; vertical-align: middle; margin: 0;
+  border: 1.5px solid color-mix(in srgb, var(--muted-foreground) 68%, transparent); border-radius: var(--radius-xs); background: var(--secondary); cursor: pointer;
+  transition: background-color .12s var(--ease), border-color .12s var(--ease);
+}
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"]))::after { content: ""; position: absolute; left: 50%; top: 50%; opacity: 0; pointer-events: none; }
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"]):hover:not(:disabled):not(:checked):not(:indeterminate)) { border-color: var(--muted-foreground); }
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"])):checked,
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"])):indeterminate { background: var(--primary); border-color: var(--primary); }
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"])):checked::after {
+  width: 4.5px; height: 8px; border: solid var(--primary-foreground); border-width: 0 1.8px 1.8px 0;
+  transform: translate(-50%, -59%) rotate(45deg); opacity: 1;
+}
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"])):indeterminate::after {
+  width: 7px; height: 2px; border-radius: 1px; background: var(--primary-foreground);
+  transform: translate(-50%, -50%); opacity: 1;
+}
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"])):disabled { opacity: .45; cursor: default; }
+:where(input[type="checkbox"]:not(.sr-only):not([role="switch"])):focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; }
 .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: var(--fs-md); color: var(--muted-foreground); user-select: none; }
 .switch .knob { width: 28px; height: 16px; border-radius: 9999px; background: var(--accent); position: relative; transition: background .15s var(--ease); flex: none; }
 .switch .knob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--foreground); transition: transform .15s var(--ease); }
@@ -1469,7 +1489,7 @@ button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transp
 /* FT21-01: a CLI whose Agents keep failing upstream. */
 .menu .sub.warn { color: var(--status-warn); }
 .menu .danger { color: var(--destructive); }
-.menu .check { width: 14px; height: 14px; flex: none; }
+.menu .check { width: 14px; height: 14px; flex: none; color: var(--foreground); stroke-width: 2.1; }
 /* Searchable 「更多标签」 list: a compact palette anchored at the strip. */
 .tbs { position: fixed; z-index: 1000; width: min(380px, calc(100vw - 12px)); max-height: 70vh; display: flex; flex-direction: column;
   background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-floating); overflow: hidden; }
@@ -1835,6 +1855,8 @@ input.num { width: 64px; height: 28px; border-radius: var(--radius-md); border: 
   /* Orca motion-reduce:border-t-yellow-500: without the spin the ring is whole. */
   .st.active::before { border-top-color: var(--agent-working); }
   .subagent-summary > .subagent-chev { transition: none; }
+  /* Keep the non-moving opacity hold so animationend resets data-copied without JS timers. */
+  .chat-copy[data-copied="true"], .sv-copy[data-copied="true"], .sv-table-copy[data-copied="true"] { animation: chat-copy-hold 1.5s linear 1 !important; }
 }
 
 /* ---------- v1.10 (web misc): agent states, unread, link state, tasks ---------- */
@@ -1954,6 +1976,14 @@ input.num { width: 64px; height: 28px; border-radius: var(--radius-md); border: 
 .sv-text p { margin: 4px 0; white-space: pre-wrap; }
 .sv-text ul, .sv-text ol { margin: 4px 0; padding-left: 20px; }
 .sv-text li { white-space: pre-wrap; }
+.sv-text ul.sv-task-list { list-style: none; padding-left: 2px; }
+.sv-text li.sv-task { display: flex; align-items: flex-start; gap: 7px; white-space: normal; }
+.sv-text li.sv-task + li.sv-task { margin-top: 3px; }
+.sv-task-box { flex: none; width: 15px; height: 15px; margin-top: .22em; display: inline-grid; place-items: center; border-radius: var(--radius-xs); border: 1.5px solid color-mix(in srgb, var(--muted-foreground) 68%, transparent); background: var(--secondary); color: transparent; }
+.sv-task-box svg { width: 11px; height: 11px; stroke-width: 2.6; }
+.sv-task[data-checked="true"] > .sv-task-box { background: color-mix(in srgb, var(--status-ok) 14%, var(--card)); border-color: color-mix(in srgb, var(--status-ok) 55%, var(--border)); color: var(--status-ok); }
+.sv-task[data-checked="true"] > .sv-task-body { color: var(--muted-foreground); }
+.sv-task-body { flex: 1; min-width: 0; white-space: pre-wrap; }
 .sv-text blockquote { margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--border); color: var(--muted-foreground); }
 .sv-text hr { border: 0; border-top: 1px solid var(--border); margin: 8px 0; }
 .sv-text code { font: var(--fs-md) var(--font-mono); background: var(--secondary); border-radius: var(--radius-xs); padding: 0 3px; }
@@ -1974,6 +2004,12 @@ input.num { width: 64px; height: 28px; border-radius: var(--radius-md); border: 
 .sv-table-copy { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; border-radius: var(--radius-xs); background: color-mix(in srgb, var(--card) 88%, transparent); color: var(--muted-foreground); opacity: 0; transition: opacity .14s; }
 .sv-table-copy svg { width: 12px; height: 12px; }
 .sv-table-wrap:hover .sv-table-copy, .sv-table-wrap:focus-within .sv-table-copy { opacity: 1; }
+@keyframes chat-copy-hold { from, to { opacity: 1; } }
+.sv-copy > svg.i, .sv-table-copy > svg.i { grid-area: 1 / 1; transition: opacity .16s var(--ease), transform .16s var(--ease); }
+.sv-copy > .copied-glyph, .sv-table-copy > .copied-glyph { opacity: 0; transform: scale(.72); }
+.sv-copy[data-copied="true"] > .copy-glyph, .sv-table-copy[data-copied="true"] > .copy-glyph { opacity: 0; transform: scale(.72); }
+.sv-copy[data-copied="true"] > .copied-glyph, .sv-table-copy[data-copied="true"] > .copied-glyph { opacity: 1; transform: scale(1); stroke-width: 2.3; }
+.sv-copy[data-copied="true"], .sv-table-copy[data-copied="true"] { color: var(--status-ok); background: color-mix(in srgb, var(--status-ok) 12%, var(--card)); opacity: 1; animation: chat-copy-hold 1.5s linear 1; }
 .sv-msg.folded .sv-text { max-height: 40em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 85%, transparent); mask-image: linear-gradient(#000 85%, transparent); }
 .sv-unfold { margin-top: 4px; }
 .sv-steps { font-size: var(--fs-sm); color: var(--muted-foreground); padding: 0 10px; }

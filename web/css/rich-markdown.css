@@ -14,7 +14,8 @@
 .rmd-document a { color: var(--primary); text-decoration: underline; cursor: pointer; }
 .rmd-document ul, .rmd-document ol { padding-left: 28px; }
 .rmd-document .rmd-task { list-style: none; position: relative; }
-.rmd-task > input { position: absolute; top: .6em; left: -22px; accent-color: var(--primary); }
+.rmd-task > input { position: absolute; top: .45em; left: -22px; }
+.rmd-task > input:checked { background: var(--status-ok); border-color: var(--status-ok); }
 .rmd-list-content > p { margin: .2em 0; }
 .rmd-code-block { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; margin: 12px 0; }
 .rmd-block-label { font: var(--fs-sm)/1.5 var(--app-font-family); padding: 4px 10px; color: var(--muted-foreground); background: var(--secondary); user-select: none; }
