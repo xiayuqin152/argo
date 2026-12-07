@@ -8,6 +8,7 @@ import { overlapChip } from './overlap.js';
 import { overlapSummary } from './overlap-model.js';
 
 addAgentRowExtra((a) => {
+  if (!a?.run) return null;
   const s = overlapSummary(a);
   return s ? { node: overlapChip(a), label: s.label } : null;
 }, { nav: true });

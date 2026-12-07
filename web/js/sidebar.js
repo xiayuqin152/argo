@@ -498,9 +498,17 @@ const agentExtras = [];
 // 「正在用 Mac/手机」 badge (PM-03), which must be visible without opening a list.
 const navExtras = [];
 export const addAgentRowExtra = (fn, { nav = false } = {}) => { agentExtras.push(fn); if (nav) navExtras.push(fn); };
+const navExtraArg = (it, wsId) => ({
+  ...(it.agent || {}),
+  run: it.run || '',
+  terminal: it.terminalId || it.agent?.terminal || '',
+  unmanaged: !it.managed,
+  ws: it.agent?.ws || wsId,
+  ...(!it.managed ? { state: it.status, ask: it.ask || null, title: it.titleSource || '' } : {}),
+});
 // What the nav extras show on these rows: an input of the W8 group key, so a
 // badge that comes or goes rebuilds its project's rows.
-const navExtraSig = (items, wsId = '') => navExtras.length ? items.map((it) => it.run ? navExtras.map((fn) => fn({ ...it.agent, run: it.run, ws: it.agent?.ws || wsId })?.label ?? null) : null) : null;
+const navExtraSig = (items, wsId = '') => navExtras.length ? items.map((it) => (it.run || it.terminalId) ? navExtras.map((fn) => fn(navExtraArg(it, wsId))?.label ?? null) : null) : null;
 // A badge source changed without an Agent event (a Mac/phone operation began
 // or ended): an open activity list repaints its rows.
 export const refreshAgentExtras = () => bus.emit('agent-extras');
@@ -1265,7 +1273,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   // retry with the same context.
   const early = managed ? earlyEnd(item.agent) : null;
   const end = early || (managed ? endReason(item.agent) : null);
-  const extra = item.run ? navExtras.map((fn) => fn({ ...item.agent, run: item.run, ws: item.agent?.ws || ws.id })).filter(Boolean) : [];
+  const extra = (item.run || item.terminalId) ? navExtras.map((fn) => fn(navExtraArg(item, ws.id))).filter(Boolean) : [];
   // FT68-01: the run's own status hook fails, so the state shown may be stale.
   const hook = managed ? item.agent?.hookFailure : null;
   // FT97-01: what it said last this turn, in the tooltip only.

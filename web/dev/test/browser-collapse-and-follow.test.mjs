@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { createDOM } from './support/overlay-dom.mjs';
 import * as M from '../../js/browser-model.js';
 
 const read = (rel) => fs.readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8');
@@ -394,4 +395,490 @@ test('onTabs resolves userLockedTab="" cleanly and agentMenu + start-page recent
 
   // 6. Start-page recent-tab click routes through this.userShow(x.id).
   assert.match(startRecentSlice, /onclick:\s*\(\)\s*=>\s*void this\.userShow\(x\.id\)/);
+});
+
+test('browser-model parses terminal/session owners, counts terminal tabs, and follows unmanaged/session activity', () => {
+  assert.equal(M.ownerTerminal('terminal:t-manual'), 't-manual');
+  assert.equal(M.ownerTerminal('terminal:'), null);
+  assert.equal(M.ownerTerminal('agent:run-1'), null);
+  assert.equal(M.ownerTerminal('user'), null);
+
+  assert.equal(M.ownerSession('session:ext-1'), 'ext-1');
+  assert.equal(M.ownerSession('session:42:start'), '42:start');
+  assert.equal(M.ownerSession('session:'), null);
+  assert.equal(M.ownerSession('terminal:t1'), null);
+
+  assert.deepEqual(M.sessionOwner('w1/run/r1'), { kind: 'run', id: 'r1' });
+  assert.deepEqual(M.sessionOwner('w1/terminal/t-manual'), { kind: 'terminal', id: 't-manual' });
+  assert.deepEqual(M.sessionOwner('w1/session/ext-1'), { kind: 'session', id: 'ext-1' });
+  assert.equal(M.sessionOwner('w1/user'), null);
+  assert.equal(M.sessionOwner(''), null);
+
+  const groups = [
+    { id: 'g-manual', ws: 'w1', session: 'w1/terminal/t-manual', terminal: 't-manual' },
+    { id: 'g-sess-only', ws: 'w1', session: 'w1/terminal/t-cli', terminal: '' },
+    { id: 'g-user', ws: 'w1', session: '', terminal: '' },
+  ];
+  const tabs = [
+    { id: 't147', group: 'g-manual', owner: 'terminal:t-manual' },
+    { id: 't148', group: 'g-manual', owner: 'terminal:t-manual' },
+    { id: 't149', group: 'g-manual', owner: 'user' }, // user tab inside terminal's group still belongs to that group
+    { id: 't150', group: 'g-sess-only', owner: 'user' },
+    { id: 't151', group: 'g-user', owner: 'user' },
+    { id: 't152', group: '', owner: 'terminal:t-solo' },
+  ];
+  assert.equal(M.terminalTabCount(tabs, 't-manual', groups), 3);
+  assert.equal(M.terminalTabCount(tabs, 't-cli', groups), 1);
+  assert.equal(M.terminalTabCount(tabs, 't-solo', groups), 1);
+  assert.equal(M.terminalTabCount(tabs, 't-none', groups), 0);
+
+  // shouldFollowActivity allows unmanaged terminal and external session tabs, never user tabs.
+  const now = 20_000;
+  assert.equal(M.shouldFollowActivity({ currentTab: { id: 't147', owner: 'terminal:t-manual', takeover: false }, targetTab: 't148', lastSwitchAt: now - M.ACTIVITY_FOLLOW_COOLDOWN_MS, now }), true);
+  assert.equal(M.shouldFollowActivity({ currentTab: { id: 't147', owner: 'terminal:t-manual', takeover: true }, targetTab: 't148', now }), false);
+  assert.equal(M.shouldFollowActivity({ currentTab: { id: 't1', owner: 'session:ext-1', takeover: false }, targetTab: 't2', now }), true);
+  assert.equal(M.shouldFollowActivity({ currentTab: { id: 'u1', owner: 'user', takeover: false }, targetTab: 't148', now }), false);
+});
+
+test('unmanaged terminal browser shows collapse button, collapses cleanly, renders badges, and reopens beside terminal', async () => {
+  const browser = read('js/browser.js');
+  const dismissSrc = section(browser, 'function dismissKeys(', '\nconst shownWarnings =');
+  const paneMethodsSrc = section(browser, '  agentRun() {', '\n  update() {');
+  const pageMenuSrc = section(browser, '  pageMenu() {', '\n  // The pill\'s menu');
+  const helpersSrc = section(browser, 'function latestTabOf(run)', '\nfunction flashAgents(');
+  const openTermSrc = section(browser, 'export function openTerminalTab(', '\nfunction badges(sidebar = true)').replace(/^export /, '');
+  const badgesSrc = section(browser, 'function badges(sidebar = true)', '\nfunction busyBadge(');
+  const extraSrc = section(browser, 'addAgentRowExtra((a) => {', '\nfunction askBadge(');
+
+  const tabs = [
+    { id: 't147', ws: 'w1', group: 'g-manual', owner: 'terminal:t-manual', url: 'https://example.test/a', title: 'Page A' },
+    { id: 't148', ws: 'w1', group: 'g-manual', owner: 'terminal:t-manual', url: 'https://example.test/b', title: 'Page B' },
+    { id: 'u1', ws: 'w1', group: 'g-user', owner: 'user', url: 'https://example.org', title: 'User Page' },
+    { id: 's1', ws: 'w1', group: 'g-ext', owner: 'session:ext-1', url: 'https://example.net', title: 'Ext Page' },
+  ];
+  const groups = [
+    { id: 'g-manual', ws: 'w1', session: 'w1/terminal/t-manual', terminal: 't-manual', current: 't148' },
+    { id: 'g-user', ws: 'w1', session: '', terminal: '', current: 'u1' },
+    { id: 'g-ext', ws: 'w1', session: 'w1/session/ext-1', terminal: '', current: 's1' },
+  ];
+
+  const makeNode = (tag) => ({
+    tag, dataset: {}, children: [],
+    querySelector(sel) {
+      if (sel === '.bw-busy') return this.children.find((c) => c._cls === 'bw-busy') || null;
+      if (sel === '.acts') return this.acts || null;
+      return null;
+    },
+    insertBefore(el) { this.children.push(el); el._parent = this; },
+    remove() { if (this._parent) this._parent.children = this._parent.children.filter((x) => x !== this); },
+  });
+
+  const head = makeNode('div');
+  const unmanagedTerm = {
+    kind: 'terminal', id: 't-manual', key: 'terminal:t-manual', ctx: 'ctx-1',
+    agent: null,
+    info: { unmanaged: { engine: 'claude', state: 'working', title: 'Resume this session' } },
+    label: () => 'Resume this session',
+    el: { querySelector: (s) => (s === '.pane-head' ? head : null) },
+  };
+  const bpanes = new Map();
+  const dismissed = new Set();
+  const closeCalls = [];
+  const addedPanes = [];
+  const revealed = [];
+  const paneStates = {};
+  let nextPaneSeq = 0;
+  let beforeCloseCalls = 0;
+  let sidebarRenders = 0, extraRefreshes = 0;
+  let registeredExtra = null;
+  let lastPageMenuItems = null;
+  const tabMembership = new Map(); // paneKey -> leafKeys[]
+
+  const env = vm.createContext({
+    M, tabs, groups, bpanes, dismissed, workspace: 'w1',
+    activity: new Map(),
+    app: { wsId: 'w1', ui: { ctx: 'ctx-1', browser: paneStates }, agents: new Map(), settings: {} },
+    allPanes: () => [unmanagedTerm],
+    paneOf: (id) => (id === 't-manual' ? unmanagedTerm : null),
+    findPane: (pred) => [...bpanes.values()].find(pred) || null,
+    tabById: (id) => tabs.find((t) => t.id === id) || null,
+    tabOfPane: (key) => (tabMembership.has(key) ? { tree: tabMembership.get(key) } : null),
+    leafKeysOf: (tab) => (Array.isArray(tab?.tree) ? tab.tree : []),
+    paneState: (id) => (paneStates[id] ||= { tab: null, run: null }),
+    newId: () => `b-${++nextPaneSeq}`,
+    addSessionBrowser: (leaf, tp) => {
+      const st = paneStates[leaf.id];
+      const np = makeBrowserPane(leaf.id, st);
+      bpanes.set(leaf.id, np);
+      addedPanes.push({ leaf, tp, st: { ...st } });
+      return np;
+    },
+    revealPane: (key, opts) => revealed.push({ key, opts }),
+    closePane: async (key, opts) => {
+      closeCalls.push({ key, opts });
+      const p = [...bpanes.values()].find((x) => x.key === key);
+      if (!opts?.keepBrowser) await p?.beforeClose?.();
+      if (p) { p.disposed = true; bpanes.delete(p.id); }
+    },
+    renderSidebar: () => { sidebarRenders++; },
+    refreshAgentExtras: () => { extraRefreshes++; },
+    askBadge: (run, tab, label, opts) => ({
+      _cls: 'bw-busy', kind: 'ask', run, tab, label, terminal: opts?.terminal || '', dataset: {},
+      remove() { if (this._parent) this._parent.children = this._parent.children.filter((x) => x !== this); },
+    }),
+    busyBadge: (run, label, opts) => ({
+      _cls: 'bw-busy', kind: opts?.kind, run, label, terminal: opts?.terminal || '', dataset: {},
+      remove() { if (this._parent) this._parent.children = this._parent.children.filter((x) => x !== this); },
+      click() { if (opts?.terminal) env.openTerminalTab(opts.terminal); },
+    }),
+    addAgentRowExtra: (fn) => { registeredExtra = fn; },
+    shellHas: () => false, SHELL_CAP: {},
+    browserDarkExceptionItem: () => ({}),
+    contextMenu: (_x, _y, items) => { lastPageMenuItems = items; },
+    toast: () => {}, shellUpgradeToast: () => '',
+  });
+  vm.runInContext(dismissSrc + '\n' + helpersSrc + '\n' + openTermSrc + '\n' + badgesSrc + '\n' + extraSrc, env);
+  const proto = vm.runInContext(`(class {${paneMethodsSrc}\n${pageMenuSrc}}).prototype`, env);
+
+  const makeBrowserPane = (id, st) => Object.assign(Object.create(proto), {
+    id, key: `browser:${id}`, ws: 'w1', disposed: false, st,
+    hideBtn: { hidden: true, title: '' },
+    pageMenuBtn: { getBoundingClientRect: () => ({ left: 0, bottom: 0 }) },
+    pageActions: [],
+    leaveRecording: async () => true,
+    beforeClose: async () => { beforeCloseCalls++; return true; },
+    group() { return groups.find((g) => g.id === this.st.group) || null; },
+    cur() { return tabs.find((t) => t.id === this.st.tab) || null; },
+    pageTabs() { return M.paneTabs(tabs, this.st.group); },
+    show(tabId) { this.st.tab = tabId; },
+  });
+
+  // 1. Unmanaged terminal browser pane (solo or split) has hideBtn visible and 收起浏览器 in pageMenu.
+  const manualPane = makeBrowserPane('b-manual', { group: 'g-manual', tab: 't148', run: null });
+  tabMembership.set(manualPane.key, [manualPane.key]); // even when solo!
+  assert.equal(manualPane.agentRun(), '');
+  assert.equal(manualPane.agentTerminal(), 't-manual');
+  assert.equal(manualPane.canCollapse(), true);
+  manualPane.syncHideBtn();
+  assert.equal(manualPane.hideBtn.hidden, false, 'unmanaged terminal browser must show collapse button');
+
+  manualPane.pageMenu();
+  assert.ok(lastPageMenuItems.some((it) => it.label === '收起浏览器'), 'pageMenu offers 收起浏览器 for unmanaged terminal');
+
+  // While open and idle, no hidden badge on terminal header or sidebar.
+  bpanes.set(manualPane.id, manualPane);
+  env.badges(true);
+  assert.equal(head.querySelector('.bw-busy'), null);
+  assert.equal(registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w1' }), null);
+
+  // 2. hidePane() collapses without beforeClose and dismisses group/session/terminal.
+  assert.equal(await manualPane.hidePane(), true);
+  assert.equal(beforeCloseCalls, 0, 'hidePane must not call beforeClose / destroy server tabs');
+  assert.deepEqual(JSON.parse(JSON.stringify(closeCalls)), [{ key: 'browser:b-manual', opts: { ask: false, keepBrowser: true } }]);
+  assert.equal(dismissed.has('group:g-manual'), true);
+  assert.equal(dismissed.has('session:w1/terminal/t-manual'), true);
+  assert.equal(dismissed.has('terminal:t-manual'), true);
+  assert.equal(env.activityDismissed({ group: 'g-manual', session: 'w1/terminal/t-manual', terminal: 't-manual' }), true);
+
+  // 3. Collapsed unmanaged terminal gets 展开浏览器 (2) in .pane-head and 浏览器 · 2 in sidebar row.
+  const termBadge = head.querySelector('.bw-busy');
+  assert.ok(termBadge, 'collapsed unmanaged terminal shows expand badge in .pane-head');
+  assert.equal(termBadge.label, '展开浏览器 (2)');
+  assert.equal(termBadge.terminal, 't-manual');
+
+  const rowBadge = registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w1' });
+  assert.ok(rowBadge, 'collapsed unmanaged terminal shows badge on sidebar row');
+  assert.equal(rowBadge.node.label, '浏览器 · 2');
+  assert.equal(rowBadge.label, '展开浏览器 (2)');
+  assert.equal(registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w2' }), null, 'other workspace must not borrow badge');
+
+  // An unbound personal start-page pane must not hide the unmanaged terminal's collapsed badge.
+  const personalStart = makeBrowserPane('b-start', { group: null, tab: null, run: null });
+  tabMembership.set(personalStart.key, [personalStart.key, unmanagedTerm.key]);
+  assert.equal(personalStart.agentTerminal(), '');
+  assert.equal(personalStart.canCollapse(), false, 'empty start-page pane is not collapsible');
+  personalStart.syncHideBtn();
+  assert.equal(personalStart.hideBtn.hidden, true);
+  bpanes.set(personalStart.id, personalStart);
+  env.badges(true);
+  assert.equal(head.querySelector('.bw-busy')?.label, '展开浏览器 (2)');
+  bpanes.delete(personalStart.id);
+
+  // 4. Live activity for unmanaged terminal switches badge to 正在用浏览器.
+  env.activity.set('w1/terminal/t-manual', M.activityFrom({ type: 'browserActivity', terminal: 't-manual', session: 'w1/terminal/t-manual', group: 'g-manual', tab: 't147', op: 'eval' }));
+  env.badges(true);
+  assert.equal(head.querySelector('.bw-busy')?.label, '正在用浏览器');
+  assert.equal(registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w1' })?.node.label, '浏览器');
+  env.activity.clear();
+  env.badges(true);
+  assert.equal(head.querySelector('.bw-busy')?.label, '展开浏览器 (2)');
+
+  // 5. Clicking the expand badge calls openTerminalTab('t-manual'), undismissing and reopening beside t-manual.
+  head.querySelector('.bw-busy').click();
+  assert.equal(dismissed.has('group:g-manual'), false, 'openTerminalTab undismisses group');
+  assert.equal(dismissed.has('terminal:t-manual'), false, 'openTerminalTab undismisses terminal');
+  assert.equal(addedPanes.length, 1);
+  assert.equal(addedPanes[0].tp, unmanagedTerm, 'reopens right beside the unmanaged terminal');
+  assert.equal(addedPanes[0].st.group, 'g-manual');
+  assert.equal(addedPanes[0].st.terminal, 't-manual');
+  assert.equal(addedPanes[0].st.tab, 't148');
+  assert.equal(revealed.length, 1);
+  assert.equal(head.querySelector('.bw-busy'), null, 'reopened pane clears 展开浏览器 badge');
+
+  // 6. Split personal browser with open user tab is collapsible; solo personal browser is not.
+  const personalTab = makeBrowserPane('b-user', { group: 'g-user', tab: 'u1', run: null });
+  tabMembership.set(personalTab.key, [unmanagedTerm.key, personalTab.key]); // split ×2
+  assert.equal(personalTab.isSoloPane(), false);
+  assert.equal(personalTab.canCollapse(), true, 'split personal browser with open tab can collapse');
+  personalTab.syncHideBtn();
+  assert.equal(personalTab.hideBtn.hidden, false);
+
+  tabMembership.set(personalTab.key, [personalTab.key]); // solo tab
+  assert.equal(personalTab.isSoloPane(), true);
+  assert.equal(personalTab.canCollapse(), false, 'solo personal browser does not show redundant collapse button');
+  personalTab.syncHideBtn();
+  assert.equal(personalTab.hideBtn.hidden, true);
+
+  // 7. External session browser (w1/session/ext-1) can always collapse even when solo.
+  const extPane = makeBrowserPane('b-ext', { group: 'g-ext', tab: 's1', run: null });
+  tabMembership.set(extPane.key, [extPane.key]);
+  assert.equal(extPane.agentRun(), '');
+  assert.equal(extPane.agentTerminal(), '');
+  assert.equal(extPane.externalSession(), 'ext-1');
+  assert.equal(extPane.canCollapse(), true);
+  extPane.syncHideBtn();
+  assert.equal(extPane.hideBtn.hidden, false);
+
+  assert.ok(sidebarRenders > 0 && extraRefreshes > 0);
+});
+
+test('BrowserPane.render keeps hideBtn visible in both single-tab compact bar and multi-tab head and lights unmanaged activity dot', () => {
+  const dom = createDOM();
+  const util = read('js/util.js');
+  const browser = read('js/browser.js');
+  const hSrc = section(util, 'export function h(', '// put(').replace(/^export /gm, '');
+  const listenSrc = section(util, 'function listen(', '\nconst OPAQUE');
+  const renderSrc = section(browser, '  render() {', '\n  // The Mac owns the page');
+  const paneMethodsSrc = section(browser, '  agentRun() {', '\n  update() {');
+
+  const tabs = [
+    { id: 't147', ws: 'w1', group: 'g-manual', owner: 'terminal:t-manual', url: 'https://example.test/a', title: 'Page A', loading: false, canGoBack: false, canGoForward: false },
+  ];
+  const groups = [
+    { id: 'g-manual', ws: 'w1', session: 'w1/terminal/t-manual', terminal: 't-manual', current: 't147' },
+  ];
+
+  // Minimal DOM helpers needed by render() + patchChildren
+  Object.defineProperty(dom.Node.prototype, 'parentElement', { get() { return this.parentNode || null; } });
+  dom.Node.prototype.insertBefore = function(node, cursor) {
+    if (node === cursor) return node;
+    node.remove();
+    const at = cursor ? this.childNodes.indexOf(cursor) : this.childNodes.length;
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, node);
+    node.parentNode = this;
+    return node;
+  };
+  dom.document.createElementNS = (_ns, tag) => dom.document.createElement(tag);
+  dom.document.activeElement = null;
+
+  const activity = new Map();
+  const env = vm.createContext({
+    ...dom, M, tabs, groups, activity, workspace: 'w1',
+    app: { wsId: 'w1', settings: {} },
+    sleeping: new Set(), histories: new Map(), zooms: new Map(), loadErrors: new Map(),
+    pendingDemos: new Map(), recording: null, picking: null, host: null, pushed: true, isMac: true,
+    deferRender: () => false, count: () => {}, scheduleFrames: () => {},
+    stamp: (el) => el, patchChildren: (parent, nodes) => parent.replaceChildren(...nodes),
+    inert: (nodes) => nodes, sameViewState: () => true,
+    icon: (name) => dom.document.createElement('span'),
+    globe: () => dom.document.createElement('span'),
+    favicon: () => dom.document.createElement('span'),
+    tabOfPane: () => ({ tree: ['terminal:t-manual', 'browser:b-manual'] }),
+    leafKeysOf: (tab) => tab.tree,
+  });
+  vm.runInContext(hSrc + '\n' + listenSrc, env);
+  const proto = vm.runInContext(`(class {${paneMethodsSrc}\n${renderSrc}}).prototype`, env);
+
+  const mkBtn = (tag = 'button') => dom.document.createElement(tag);
+  const pane = Object.assign(Object.create(proto), {
+    id: 'b-manual', key: 'browser:b-manual', ws: 'w1', disposed: false, native: true,
+    st: { group: 'g-manual', tab: 't147', run: null },
+    singleMode: false, layoutSeeded: true, lastUrl: null, viewState: { kind: 'native' },
+    tabsEl: dom.document.createElement('div'),
+    newBtn: mkBtn(), headFill: dom.document.createElement('span'),
+    agentBtn: mkBtn(), hideBtn: mkBtn(), closeBtn: mkBtn(),
+    singleActs: dom.document.createElement('div'),
+    head: dom.document.createElement('div'),
+    bar: dom.document.createElement('div'),
+    backBtn: mkBtn(), fwdBtn: mkBtn(), reloadBtn: mkBtn(),
+    addr: dom.document.createElement('input'), extBtn: mkBtn(), inspectBtn: mkBtn(),
+    recordBtn: mkBtn(), demoStepsBtn: mkBtn(), pickBtn: mkBtn(), pickMenuBtn: mkBtn(),
+    zoomBtn: mkBtn(), pageMenuBtn: mkBtn(), controlBtn: mkBtn(), historyBtn: mkBtn(),
+    view: dom.document.createElement('div'),
+    el: dom.document.createElement('div'),
+    findUI: { resetResult() {} },
+    applyCloseFocus() {}, renderAssistance() {}, renderAgentBar() {},
+    renderConnection() {}, renderDownloads() {}, renderProblems() {}, renderNetHint() {},
+    label: () => 'Page A',
+    group() { return groups.find((g) => g.id === this.st.group) || null; },
+    cur() { return tabs.find((t) => t.id === this.st.tab) || null; },
+    pageTabs() { return M.paneTabs(tabs, this.st.group); },
+  });
+  pane.head.append(pane.tabsEl, pane.newBtn, pane.headFill, pane.agentBtn, pane.hideBtn, pane.closeBtn);
+
+  // 1. Single-tab unmanaged browser: compact bar holds hideBtn and it is visible.
+  pane.render();
+  assert.equal(pane.singleMode, true);
+  assert.equal(pane.head.hidden, true);
+  assert.equal(pane.hideBtn.parentElement, pane.singleActs, 'single-tab mode places hideBtn in compact bar');
+  assert.equal(pane.hideBtn.hidden, false, 'hideBtn is visible in single-tab compact bar for unmanaged terminal');
+
+  // 2. Second tab added: switches to multi-tab .bw-head, hideBtn moves to .bw-head and stays visible,
+  // and background unmanaged activity lights up .bw-act dot on the other tab.
+  tabs.push({ id: 't148', ws: 'w1', group: 'g-manual', owner: 'terminal:t-manual', url: 'https://example.test/b', title: 'Page B', loading: false, canGoBack: false, canGoForward: false });
+  activity.set('w1/terminal/t-manual', M.activityFrom({ type: 'browserActivity', terminal: 't-manual', session: 'w1/terminal/t-manual', group: 'g-manual', tab: 't148', op: 'eval' }));
+  pane.render();
+  assert.equal(pane.singleMode, false);
+  assert.equal(pane.head.hidden, false);
+  assert.equal(pane.hideBtn.parentElement, pane.head, 'multi-tab mode places hideBtn in .bw-head');
+  assert.equal(pane.hideBtn.hidden, false, 'hideBtn is visible in multi-tab .bw-head for unmanaged terminal');
+  const tab148El = [...pane.tabsEl.children].find((el) => el.dataset.tab === 't148');
+  assert.ok(tab148El?.querySelector('.bw-act'), 'unmanaged terminal activity lights up .bw-act dot on background tab');
+});
+
+test('applyToolbarForWidth hides optional pageActions using scaled plan.narrow for compact single-tab bars', () => {
+  const browser = read('js/browser.js');
+  const applySrc = section(browser, '  applyToolbarForWidth(barWidth) {', '\n  commitFrame(');
+  const histories = new Map([['t1', [{ seq: 1, op: 'click', ok: true }]]]);
+  const env = vm.createContext({
+    M, histories, recording: null, host: { available: true },
+  });
+  const proto = vm.runInContext(`({${applySrc}})`, env);
+  const mkBtn = () => ({ hidden: false, textContent: '' });
+  const pageActionEl = mkBtn();
+  const pane = Object.assign(Object.create(proto), {
+    ws: 'w1', native: true, singleMode: true,
+    cur: () => ({ id: 't1' }),
+    renderProblems: () => null,
+    controlBtn: mkBtn(), inspectBtn: mkBtn(), pickBtn: mkBtn(), pickMenuBtn: mkBtn(),
+    recordBtn: mkBtn(), backBtn: mkBtn(), fwdBtn: mkBtn(), extBtn: mkBtn(),
+    problemsBtn: mkBtn(), demoLibBtn: mkBtn(),
+    pageActions: [{ action: { visible: () => true }, el: pageActionEl }],
+  });
+
+  // At 520px with singleMode + history, barWidth >= M.NARROW_BAR (460) yet plan.narrow is true.
+  pane.applyToolbarForWidth(520);
+  assert.equal(pane.controlBtn.textContent, '停止');
+  assert.equal(pageActionEl.hidden, true, 'pageAction hides under scaled plan.narrow');
+  assert.equal(pane.inspectBtn.hidden, true);
+  assert.equal(pane.pickBtn.hidden, true);
+
+  // At 620px, wide toolbar restores pageAction and full control label.
+  pane.applyToolbarForWidth(620);
+  assert.equal(pane.controlBtn.textContent, '停止 Agent');
+  assert.equal(pageActionEl.hidden, false);
+  assert.equal(pane.inspectBtn.hidden, false);
+  assert.equal(pane.pickBtn.hidden, false);
+});
+
+test('plain solo terminal toggles headless off when collapsed browser badge appears and restores headless on reopen', async () => {
+  const { paneHeadState } = await import('../../js/panehead-model.js');
+  const terminals = read('js/terminals.js');
+  const browser = read('js/browser.js');
+  const dedupeSrc = section(terminals, 'function dedupeHeads(tab)', '\n// 小 ×');
+  const badgesSrc = section(browser, 'function badges(sidebar = true)', '\nfunction busyBadge(');
+
+  const dom = createDOM();
+  dom.Node.prototype.insertBefore = function(node, cursor) {
+    if (node === cursor) return node;
+    node.remove();
+    const at = cursor ? this.childNodes.indexOf(cursor) : this.childNodes.length;
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, node);
+    node.parentNode = this;
+    return node;
+  };
+  const head = dom.document.createElement('div');
+  head.classList.add('pane-head');
+  const acts = dom.document.createElement('div');
+  acts.classList.add('acts');
+  head.append(acts);
+  const el = dom.document.createElement('div');
+  el.classList.add('pane', 'pane-term', 'headless');
+  el.append(head);
+
+  const mkHidden = (hidden = true, text = '') => {
+    const n = dom.document.createElement('span');
+    n.hidden = hidden;
+    n.textContent = text;
+    return n;
+  };
+  const plainTerm = {
+    kind: 'terminal', id: 't-bash', key: 'terminal:t-bash',
+    agent: null, info: {},
+    el, head,
+    nameEl: mkHidden(false, 'bash'),
+    dirEl: mkHidden(false, '~/svc-api'),
+    st: mkHidden(true), tagEl: mkHidden(true), permEl: mkHidden(true),
+    remoteEl: mkHidden(true), usageEl: mkHidden(true), checkEl: mkHidden(true),
+    changeBtn: mkHidden(true), membersBtn: mkHidden(true), bcastBtn: mkHidden(true),
+    gitOpEl: mkHidden(true),
+    label: () => 'bash',
+  };
+  const tab = { tree: { k: 'terminal', id: 't-bash' }, focus: plainTerm.key };
+  const panes = new Map([[plainTerm.key, plainTerm]]);
+  const bpanes = new Map();
+  let headRefreshes = 0;
+
+  const termEnv = vm.createContext({
+    paneHeadState, panes,
+    leafKeys: () => [plainTerm.key],
+    renderTabs: () => {},
+  });
+  vm.runInContext(dedupeSrc, termEnv);
+
+  const tabs = [
+    { id: 't1', ws: 'w1', group: 'g1', owner: 'terminal:t-bash' },
+    { id: 't2', ws: 'w1', group: 'g1', owner: 'terminal:t-bash' },
+  ];
+  const groups = [{ id: 'g1', ws: 'w1', session: 'w1/terminal/t-bash', terminal: 't-bash', current: 't2' }];
+
+  const browserEnv = vm.createContext({
+    M, tabs, groups, bpanes, workspace: 'w1',
+    activity: new Map(),
+    app: { agents: new Map() },
+    allPanes: () => [plainTerm],
+    renderSidebar: () => {},
+    refreshAgentExtras: () => {},
+    refreshPaneHead: (key) => {
+      if (key === plainTerm.key) { headRefreshes++; termEnv.dedupeHeads(tab); }
+    },
+    askBadge: () => { const b = dom.document.createElement('button'); b.classList.add('bw-busy', 'ask'); return b; },
+    busyBadge: (_run, label) => {
+      const b = dom.document.createElement('button');
+      b.classList.add('bw-busy', 'idle');
+      b.textContent = label;
+      return b;
+    },
+  });
+  vm.runInContext(badgesSrc, browserEnv);
+
+  // Initially collapsed: badge inserted, refreshPaneHead invoked, headless removed.
+  browserEnv.badges(false);
+  assert.equal(headRefreshes, 1);
+  assert.equal(head.querySelector('.bw-busy')?.textContent, '展开浏览器 (2)');
+  assert.equal(el.classList.contains('headless'), false, 'solo plain terminal drops headless while expand badge is shown');
+
+  // Repeated unchanged badges() call is a no-op.
+  browserEnv.badges(false);
+  assert.equal(headRefreshes, 1, 'unchanged badge must not churn refreshPaneHead');
+
+  // Browser pane reopens beside t-bash: badge removed, refreshPaneHead restores headless.
+  bpanes.set('b1', {
+    ws: 'w1', disposed: false, st: { group: 'g1', terminal: 't-bash' },
+    agentRun: () => '', agentTerminal: () => 't-bash',
+  });
+  browserEnv.badges(false);
+  assert.equal(headRefreshes, 2);
+  assert.equal(head.querySelector('.bw-busy'), null);
+  assert.equal(el.classList.contains('headless'), true, 'solo plain terminal returns to headless once browser reopens');
 });

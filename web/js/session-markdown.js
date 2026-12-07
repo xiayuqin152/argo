@@ -2,6 +2,7 @@
 import { h, icon } from './util.js';
 import { openExternal } from './bridge.js';
 import { toast } from './ui.js';
+import { copyText } from './clipboard.js';
 import { parseMarkdown } from './markdown-model.js';
 import { chatSourceFile } from './chat-source-links-model.js';
 import { viewImage } from './images.js';
@@ -43,6 +44,45 @@ function markdownImageNode(n, options) {
   return btn;
 }
 
+export function inlineEmWidth(nodes) {
+  let w = 0;
+  for (const n of nodes || []) {
+    if (!n) continue;
+    if (n.type === 'br' || n.type === 'image') return Infinity;
+    if (n.type === 'strong' || n.type === 'em' || n.type === 'link') {
+      w += inlineEmWidth(n.children);
+      if (!Number.isFinite(w)) return Infinity;
+      continue;
+    }
+    const text = n.text || '';
+    for (const ch of text) {
+      if (ch === '\n') return Infinity;
+      w += ch.codePointAt(0) >= 0x2e80 ? 1 : 0.55;
+    }
+  }
+  return w;
+}
+
+function tableToTSV(table) {
+  const rows = table.rows ? [...table.rows] : table.querySelectorAll('tr');
+  return rows.map((tr) => {
+    const cells = tr.cells ? [...tr.cells] : tr.querySelectorAll('th, td');
+    return cells.map((cell) => (cell.textContent || '').replace(/[\t\r\n]+/g, ' ').trim()).join('\t');
+  }).join('\n');
+}
+
+async function copyValue(text, done) {
+  if (typeof copyText === 'function') return copyText(text, done);
+  try {
+    await navigator.clipboard.writeText(text);
+    if (typeof toast === 'function') toast(done);
+    return true;
+  } catch (e) {
+    if (typeof toast === 'function') toast('复制失败：' + (e?.message || e), 'err');
+    return false;
+  }
+}
+
 function inlineNodes(nodes, options) {
   const local = (text, children, markdown = false) => {
     const file = options?.openFile && chatSourceFile(text, options.source, markdown);
@@ -50,7 +90,10 @@ function inlineNodes(nodes, options) {
   };
   return nodes.map((n) => {
     switch (n.type) {
-      case 'code': return h('code', local(n.text, [n.text]) || n.text);
+      case 'code': {
+        const chip = n.text.length > 0 && n.text.length <= 24 && !/\s/.test(n.text);
+        return h('code', chip ? { dataset: { chip: '' } } : null, local(n.text, [n.text]) || n.text);
+      }
       case 'strong': return h('strong', ...inlineNodes(n.children, options));
       case 'em': return h('em', ...inlineNodes(n.children, options));
       case 'image': return markdownImageNode(n, options);
@@ -62,6 +105,20 @@ function inlineNodes(nodes, options) {
       default: return document.createTextNode(n.text);
     }
   });
+}
+
+function tableBlock(b, inline) {
+  const cell = (tag, nodes, maxEm) => h(tag, inlineEmWidth(nodes) <= maxEm ? { dataset: { fit: '' } } : null, ...inline(nodes));
+  const table = h('table.sv-table',
+    h('thead', h('tr', ...b.head.map((c) => cell('th', c, 9)))),
+    h('tbody', ...b.rows.map((r) => h('tr', ...r.map((c) => cell('td', c, 6))))));
+  const copy = h('button.icon-btn.sv-table-copy', {
+    type: 'button',
+    title: '复制表格 (TSV)',
+    'aria-label': '复制表格',
+    onclick: () => copyValue(tableToTSV(table), '已复制表格'),
+  }, icon('copy'));
+  return h('div.sv-table-wrap', h('div.sv-table-scroll', table), copy);
 }
 
 function codeBlock(b) {
@@ -88,9 +145,7 @@ export function renderMarkdown(text, options) {
       case 'heading': return h(`div.sv-h.sv-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(b.level + 2) }, ...inline(b.inline));
       case 'list': return h(b.ordered ? 'ol' : 'ul', b.ordered && b.start !== 1 ? { start: String(b.start) } : {}, ...b.items.map((it) => h('li', ...inline(it))));
       case 'quote': return h('blockquote', ...b.blocks.map(block));
-      case 'table': return h('div.sv-table-wrap', h('table.sv-table',
-        h('thead', h('tr', ...b.head.map((c) => h('th', ...inline(c))))),
-        h('tbody', ...b.rows.map((r) => h('tr', ...r.map((c) => h('td', ...inline(c))))))));
+      case 'table': return tableBlock(b, inline);
       case 'rule': return h('hr');
       default: return h('p', ...inline(b.inline));
     }

@@ -2798,7 +2798,12 @@ class TerminalPane {
     cancelAnimationFrame(this.raf);
     this.raf = 0;
     if (immediate) {
-      if (this.term) this.applyMeasuredGrid();
+      if (this.term) {
+        this._gridCache = null;
+        this._hostRect = null;
+        this.fit?.setMeasuredRect?.(null);
+        this.applyMeasuredGrid(true);
+      }
       return;
     }
     // Layout churn is coalesced into one frame; input requests its parser
@@ -5098,13 +5103,30 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   }
   // Keep an unchanged tree mounted, including its split containers. Check
   // live pane instances and release generations, not just their saved IDs.
+  // Ratio-only updates (e.g. equalizeTab) sync flex styles in place without
+  // detaching live TerminalPane / BrowserPane DOM trees.
   const mounted = el.parentNode === s.el && el._treeRoot?.parentNode === el
-    && mountedNode(tab, tab.tree, el._treeRoot);
+    && (mountedNode(tab, tab.tree, el._treeRoot) || syncMountedSplit(tab, tab.tree, el._treeRoot));
   if (mounted) for (const key of leafKeys(tab.tree)) panes.get(key).el.classList.toggle('focused', tab.focus === key);
   else {
+    const scrollState = [];
+    for (const key of tab.tree ? leafKeys(tab.tree) : []) {
+      const p = panes.get(key);
+      if (p?.term && !p.released) {
+        const buf = p.term.buffer?.active;
+        scrollState.push([p, { atBottom: !buf || buf.viewportY >= buf.baseY, viewportY: buf?.viewportY ?? 0 }]);
+      }
+    }
     el.textContent = '';
     el._treeRoot = tab.tree ? buildNode(tab, tab.tree) : null;
     if (el._treeRoot) el.append(el._treeRoot);
+    for (const [p, saved] of scrollState) {
+      if (p.released || !p.term) continue;
+      const vp = p.term._core?._viewport;
+      if (vp) { vp._latestYDisp = undefined; vp.queueSync?.(); }
+      if (saved.atBottom) p.term.scrollToBottom?.();
+      else p.term.scrollToLine?.(saved.viewportY);
+    }
   }
   el.classList.toggle('single', !!tab.tree?.k);
   el._tab = tab;
@@ -5142,6 +5164,33 @@ function mountedNode(tab, n, node) {
     && children[0] === mount.a && children[1] === mount.sash && children[2] === mount.b
     && children[0].children.length === 1 && children[2].children.length === 1
     && mountedNode(tab, n.a, children[0].children[0]) && mountedNode(tab, n.b, children[2].children[0]);
+}
+function syncMountedSplit(tab, n, node) {
+  const sameShape = (cur, el) => {
+    if (!cur || !el) return false;
+    if (cur.k) return mountedNode(tab, cur, el);
+    const mount = el._splitMount, children = el.children;
+    return !!(mount && mount.d === cur.d && children.length === 3
+      && children[0] === mount.a && children[1] === mount.sash && children[2] === mount.b
+      && children[0].children.length === 1 && children[2].children.length === 1
+      && sameShape(cur.a, children[0].children[0]) && sameShape(cur.b, children[2].children[0]));
+  };
+  if (!sameShape(n, node)) return false;
+  const apply = (cur, el) => {
+    if (!cur || cur.k || !el) return;
+    const mount = el._splitMount;
+    mount.node = cur;
+    if (mount.r !== cur.r) {
+      mount.r = cur.r;
+      mount.a.style.flex = `${cur.r} 1 0`;
+      mount.b.style.flex = `${1 - cur.r} 1 0`;
+      mount.sash.setAttribute?.('aria-valuenow', Math.round(cur.r * 100));
+    }
+    apply(cur.a, mount.a.children[0]);
+    apply(cur.b, mount.b.children[0]);
+  };
+  apply(n, node);
+  return true;
 }
 // 「3 分钟前」 on the check chips ages once a minute while any is shown; the
 // timer stops when none is.
@@ -5184,6 +5233,7 @@ function dedupeHeads(tab) {
       members: !x.membersBtn.hidden,
       bcast: !x.bcastBtn.hidden,
       gitOp: !x.gitOpEl.hidden,
+      badge: !!x.head?.querySelector('.bw-busy, .mc-busy'),
     });
     x.nameEl.hidden = state.hideName;
     x.dirEl.hidden = state.hideDir;
@@ -5236,21 +5286,45 @@ function splitDivider(n, tab) {
   return h('div.pane-divider', { role: 'separator', tabindex: '0', title: '拖动调整大小，双击均分窗格', 'aria-orientation': n.d === 'h' ? 'vertical' : 'horizontal', 'aria-label': '调整终端拆分', 'aria-valuenow': Math.round(n.r * 100), 'aria-valuemin': 10, 'aria-valuemax': 90, ondblclick: () => equalizeTab(tab) });
 }
 function bindSplitDivider(sash, n, a, b, box) {
-  dragSash(sash, n.d === 'h', (ratio) => { n.r = ratio; if (box._splitMount) box._splitMount.r = ratio; a.style.flex = `${ratio} 1 0`; b.style.flex = `${1 - ratio} 1 0`; sash.setAttribute('aria-valuenow', Math.round(ratio * 100)); saveUi(); }, () => box.getBoundingClientRect(), () => saveUiNow(), () => n.r);
+  const curNode = () => box._splitMount?.node || n;
+  dragSash(sash, n.d === 'h', (ratio) => {
+    const node = curNode();
+    node.r = ratio;
+    if (box._splitMount) box._splitMount.r = ratio;
+    a.style.flex = `${ratio} 1 0`;
+    b.style.flex = `${1 - ratio} 1 0`;
+    sash.setAttribute('aria-valuenow', Math.round(ratio * 100));
+    saveUi();
+  }, () => box.getBoundingClientRect(), () => saveUiNow(), () => curNode().r);
 }
 // generic draggable sash; horizontal = splits along x
 export function dragSash(sash, horizontal, apply, rect, done, current) {
   sash.addEventListener('pointerdown', (e) => {
     e.preventDefault();
-    sash.classList.add('drag');
-    document.body.classList.add('dragging');
-    const r = rect();
+    const startX = e.clientX || 0, startY = e.clientY || 0;
+    let moved = false, r = null;
     trackPointer(sash, e, {
       move: (ev) => {
+        if (!moved) {
+          const dx = Math.abs((ev.clientX ?? startX) - startX);
+          const dy = Math.abs((ev.clientY ?? startY) - startY);
+          if (dx < 2 && dy < 2) return;
+          moved = true;
+          sash.classList.add('drag');
+          document.body.classList.add('dragging');
+          r = rect();
+        }
+        if (horizontal ? !r.width : !r.height) return;
         const ratio = horizontal ? (ev.clientX - r.left) / r.width : (ev.clientY - r.top) / r.height;
         apply(Math.min(0.9, Math.max(0.1, ratio)));
       },
-      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); resizeGate.dragEnded(); done?.(); },
+      end: () => {
+        if (!moved) return;
+        sash.classList.remove('drag');
+        document.body.classList.remove('dragging');
+        resizeGate.dragEnded();
+        done?.();
+      },
     });
   });
   sash.addEventListener('keydown', (e) => {
@@ -7774,6 +7848,10 @@ export function revealPane(key, { focus = false, intent, valid = () => true } = 
   return true;
 }
 export const tabOfPane = (key) => { const p = panes.get(key); return p ? tabOf(p.ctx, key) || null : null; };
+export function refreshPaneHead(key) {
+  const tab = tabOfPane(key);
+  if (tab) dedupeHeads(tab);
+}
 export const leafKeysOf = (tab) => leafKeys(tab?.tree);
 export { split as splitPane, closePane, onFocus as notePaneFocus, renderTabs as refreshTabs };
 export function refitAll() { for (const p of visiblePanes()) p.refit?.(); }
