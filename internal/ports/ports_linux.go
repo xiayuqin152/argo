@@ -4,12 +4,18 @@ package ports
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 
 	"loom/internal/procid"
 )
@@ -27,40 +33,166 @@ func scanPlatform(candidates []int) (map[int][]Listen, error) {
 	if len(listeners) == 0 {
 		return out, nil
 	}
+	dirBuf := make([]byte, 16<<10)
+	var seen map[uint64]bool
 	for _, pid := range candidates {
-		entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-		if err != nil {
-			continue // exited between the tree walk and this read
+		if pid <= 0 {
+			continue
 		}
-		seen := map[uint64]bool{}
-		for _, entry := range entries {
-			target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, entry.Name()))
-			if err != nil || !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
+		seen = scanPIDFDs(pid, listeners, dirBuf, seen, out)
+	}
+	return out, nil
+}
+
+// scanPIDFDs walks /proc/<pid>/fd using raw getdents64 + readlinkat syscalls
+// with zero per-FD heap allocations and lazily reuses seen only when a
+// listener inode actually matches.
+func scanPIDFDs(pid int, listeners map[uint64]Listen, dirBuf []byte, seen map[uint64]bool, out map[int][]Listen) map[uint64]bool {
+	var pathBuf [32]byte
+	p := append(pathBuf[:0], "/proc/"...)
+	p = strconv.AppendInt(p, int64(pid), 10)
+	p = append(p, "/fd"...)
+	dirfd, err := openDirNoIntr(string(p))
+	if err != nil {
+		return seen // exited between the tree walk and this read, or another user's process
+	}
+	defer unix.Close(dirfd)
+	if len(seen) > 0 {
+		clear(seen)
+	}
+	var linkBuf [64]byte
+	for {
+		n, err := getdentsNoIntr(dirfd, dirBuf)
+		if err != nil || n <= 0 {
+			break
+		}
+		// struct linux_dirent64: ino u64, off s64, reclen u16, type u8, name.
+		for b := dirBuf[:n]; len(b) >= 19; {
+			reclen := int(binary.NativeEndian.Uint16(b[16:18]))
+			if reclen < 19 || reclen > len(b) {
+				return seen
+			}
+			name := b[19:reclen]
+			b = b[reclen:]
+			if !isDigitDirentName(name) {
 				continue
 			}
-			inode, err := strconv.ParseUint(target[len("socket:["):len(target)-1], 10, 64)
-			if err != nil || seen[inode] {
+			ln, rerr := readlinkatRaw(dirfd, name, linkBuf[:])
+			if rerr != nil || ln <= 0 || ln >= len(linkBuf) {
+				continue
+			}
+			inode, ok := parseSocketInode(linkBuf[:ln])
+			if !ok {
 				continue
 			}
 			l, ok := listeners[inode]
 			if !ok {
 				continue
 			}
+			if seen == nil {
+				seen = make(map[uint64]bool)
+			}
+			if seen[inode] {
+				continue
+			}
 			seen[inode] = true
 			out[pid] = append(out[pid], l)
 		}
 	}
-	return out, nil
+	return seen
 }
 
-// scanAll is scanPlatform over every process in /proc; another user's fd
-// directory is unreadable and skipped like an exited process.
-func scanAll([]int) (map[int][]Listen, error) {
-	all, ok := procid.PIDs()
+func openDirNoIntr(path string) (int, error) {
+	for {
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+func getdentsNoIntr(dirfd int, buf []byte) (int, error) {
+	for {
+		n, err := unix.Getdents(dirfd, buf)
+		if err != unix.EINTR {
+			return n, err
+		}
+	}
+}
+
+func isDigitDirentName(raw []byte) bool {
+	if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
+		return false
+	}
+	for _, c := range raw {
+		if c == 0 {
+			return true
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return false
+}
+
+func readlinkatRaw(dirfd int, name, buf []byte) (int, error) {
+	for {
+		n, _, errno := syscall.Syscall6(
+			unix.SYS_READLINKAT,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(&name[0])),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0, 0,
+		)
+		runtime.KeepAlive(name)
+		runtime.KeepAlive(buf)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return 0, errno
+		}
+		return int(n), nil
+	}
+}
+
+// parseSocketInode parses a Linux /proc/<pid>/fd symlink target of the form
+// "socket:[<uint64>]" without allocating.
+func parseSocketInode(b []byte) (uint64, bool) {
+	const prefix = "socket:["
+	if len(b) < len(prefix)+2 || b[len(b)-1] != ']' {
+		return 0, false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if b[i] != prefix[i] {
+			return 0, false
+		}
+	}
+	digits := b[len(prefix) : len(b)-1]
+	const maxUint64 = ^uint64(0)
+	var n uint64
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if n > (maxUint64-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, true
+}
+
+// scanAll is scanPlatform over every process from tree's /proc snapshot;
+// another user's fd directory is unreadable and skipped like an exited process.
+func scanAll(tree procid.TreeSnapshot) (map[int][]Listen, error) {
+	pids, ok := tree.PIDs()
 	if !ok {
 		return nil, fmt.Errorf("端口扫描失败：读不到 /proc 进程列表")
 	}
-	return scanPlatform(all.PIDs)
+	return scanPlatform(pids)
 }
 
 // readProcNetFn is the procfs fallback. Tests replace it to count fallback

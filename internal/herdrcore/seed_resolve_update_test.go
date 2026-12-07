@@ -294,3 +294,209 @@ func TestUpdateManifestChecksumGenerationAndReadOnlyHomeFallback(t *testing.T) {
 		t.Fatalf("UpdateResult fallback = %+v, want %s", resFallback, wantFallback)
 	}
 }
+
+type tarEntrySpec struct {
+	name     string
+	typeflag byte
+	body     string
+	linkname string
+	mode     int64
+}
+
+func buildCustomTarGz(t *testing.T, entries []tarEntrySpec) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		mode := e.mode
+		if mode == 0 {
+			if e.typeflag == tar.TypeDir {
+				mode = 0755
+			} else {
+				mode = 0644
+			}
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: e.typeflag,
+			Mode:     mode,
+			Linkname: e.linkname,
+			Size:     int64(len(e.body)),
+		}
+		if e.typeflag != tar.TypeReg && e.typeflag != tar.TypeRegA {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if len(e.body) > 0 && (e.typeflag == tar.TypeReg || e.typeflag == tar.TypeRegA) {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestExtractTarGzHardenedAgainstChainedSymlinkTarSlip(t *testing.T) {
+	t.Run("chained_parent_symlink_escape", func(t *testing.T) {
+		outer := t.TempDir()
+		dst := filepath.Join(outer, "dst")
+		if err := os.MkdirAll(dst, 0755); err != nil {
+			t.Fatal(err)
+		}
+		archive := buildCustomTarGz(t, []tarEntrySpec{
+			{name: "a", typeflag: tar.TypeDir},
+			{name: "a/b", typeflag: tar.TypeSymlink, linkname: ".."},
+			{name: "a/b/escape", typeflag: tar.TypeSymlink, linkname: ".."},
+			{name: "escape/pwn", typeflag: tar.TypeReg, body: "pwned"},
+		})
+		if err := extractTarGzToDir(bytes.NewReader(archive), dst); err == nil {
+			t.Fatal("expected chained parent symlink escape to fail")
+		}
+		if _, err := os.Stat(filepath.Join(outer, "pwn")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("escape wrote outside dst: stat err=%v", err)
+		}
+	})
+
+	t.Run("target_dotdot_chain_both_orders", func(t *testing.T) {
+		orders := [][]tarEntrySpec{
+			{
+				{name: "s", typeflag: tar.TypeSymlink, linkname: "."},
+				{name: "t", typeflag: tar.TypeSymlink, linkname: "s/.."},
+			},
+			{
+				{name: "t", typeflag: tar.TypeSymlink, linkname: "s/.."},
+				{name: "s", typeflag: tar.TypeSymlink, linkname: "."},
+			},
+		}
+		for i, entries := range orders {
+			dst := t.TempDir()
+			archive := buildCustomTarGz(t, entries)
+			if err := extractTarGzToDir(bytes.NewReader(archive), dst); err == nil {
+				t.Fatalf("order %d: expected s->. + t->s/.. escape to fail", i)
+			}
+		}
+	})
+
+	t.Run("symlink_overwrite_blocked_by_O_EXCL", func(t *testing.T) {
+		outer := t.TempDir()
+		dst := filepath.Join(outer, "dst")
+		if err := os.MkdirAll(dst, 0755); err != nil {
+			t.Fatal(err)
+		}
+		archive := buildCustomTarGz(t, []tarEntrySpec{
+			{name: "real.txt", typeflag: tar.TypeReg, body: "orig"},
+			{name: "link", typeflag: tar.TypeSymlink, linkname: "real.txt"},
+			{name: "link", typeflag: tar.TypeReg, body: "overwrite"},
+		})
+		if err := extractTarGzToDir(bytes.NewReader(archive), dst); err == nil {
+			t.Fatal("expected overwriting symlink with regular file to fail")
+		}
+		got, err := os.ReadFile(filepath.Join(dst, "real.txt"))
+		if err != nil || string(got) != "orig" {
+			t.Fatalf("real.txt modified through symlink: %q, err=%v", got, err)
+		}
+	})
+
+	t.Run("basename_bounce_rejected", func(t *testing.T) {
+		outer := t.TempDir()
+		dst := filepath.Join(outer, "destBase")
+		if err := os.MkdirAll(dst, 0755); err != nil {
+			t.Fatal(err)
+		}
+		cases := [][]tarEntrySpec{
+			{
+				{name: "target", typeflag: tar.TypeReg, body: "ok"},
+				{name: "bounce", typeflag: tar.TypeSymlink, linkname: "../destBase/target"},
+			},
+			{
+				{name: "a", typeflag: tar.TypeDir},
+				{name: "target", typeflag: tar.TypeReg, body: "ok"},
+				{name: "a/bounce", typeflag: tar.TypeSymlink, linkname: "../../destBase/target"},
+			},
+		}
+		for i, entries := range cases {
+			d := filepath.Join(outer, fmt.Sprintf("destBase_%d", i))
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+			// Match the actual dir basename in the symlink target.
+			entries[len(entries)-1].linkname = strings.ReplaceAll(entries[len(entries)-1].linkname, "destBase", filepath.Base(d))
+			archive := buildCustomTarGz(t, entries)
+			if err := extractTarGzToDir(bytes.NewReader(archive), d); err == nil {
+				t.Fatalf("case %d: expected basename bounce symlink to fail", i)
+			}
+		}
+	})
+
+	t.Run("raw_dotdot_member_names_rejected", func(t *testing.T) {
+		for _, badName := range []string{"a/../b", "./a/../b", "a/b/..", "../escape"} {
+			dst := t.TempDir()
+			archive := buildCustomTarGz(t, []tarEntrySpec{
+				{name: badName, typeflag: tar.TypeReg, body: "x"},
+			})
+			if err := extractTarGzToDir(bytes.NewReader(archive), dst); err == nil {
+				t.Fatalf("raw member name %q was not rejected", badName)
+			}
+		}
+	})
+
+	t.Run("dangling_and_loop_symlinks_rejected", func(t *testing.T) {
+		dst1 := t.TempDir()
+		dangling := buildCustomTarGz(t, []tarEntrySpec{
+			{name: "dangling", typeflag: tar.TypeSymlink, linkname: "missing.txt"},
+		})
+		if err := extractTarGzToDir(bytes.NewReader(dangling), dst1); err == nil {
+			t.Fatal("expected dangling symlink to fail")
+		}
+		dst2 := t.TempDir()
+		loop := buildCustomTarGz(t, []tarEntrySpec{
+			{name: "l1", typeflag: tar.TypeSymlink, linkname: "l2"},
+			{name: "l2", typeflag: tar.TypeSymlink, linkname: "l1"},
+		})
+		if err := extractTarGzToDir(bytes.NewReader(loop), dst2); err == nil {
+			t.Fatal("expected symlink loop to fail")
+		}
+	})
+
+	t.Run("valid_internal_and_forward_symlinks_under_symlinked_parent", func(t *testing.T) {
+		outer := t.TempDir()
+		realParent := filepath.Join(outer, "private", "var")
+		if err := os.MkdirAll(realParent, 0755); err != nil {
+			t.Fatal(err)
+		}
+		varLink := filepath.Join(outer, "var")
+		if err := os.Symlink(realParent, varLink); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(varLink, "extract")
+		if err := os.MkdirAll(dst, 0755); err != nil {
+			t.Fatal(err)
+		}
+		archive := buildCustomTarGz(t, []tarEntrySpec{
+			{name: "./", typeflag: tar.TypeDir},
+			{name: "bin/current", typeflag: tar.TypeSymlink, linkname: "../versions/v1/herdr-core"},
+			{name: "./versions/v1/herdr-core", typeflag: tar.TypeReg, body: "#!/bin/sh\necho ok\n", mode: 0755},
+			{name: "versions/latest", typeflag: tar.TypeSymlink, linkname: "v1"},
+		})
+		if err := extractTarGzToDir(bytes.NewReader(archive), dst); err != nil {
+			t.Fatalf("valid extraction failed: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dst, "bin", "current"))
+		if err != nil || string(got) != "#!/bin/sh\necho ok\n" {
+			t.Fatalf("forward symlink read = (%q, %v)", got, err)
+		}
+		info, err := os.Stat(filepath.Join(dst, "versions", "v1", "herdr-core"))
+		if err != nil || info.Mode().Perm() != 0755 {
+			t.Fatalf("herdr-core mode = %v, err=%v", info.Mode().Perm(), err)
+		}
+	})
+}

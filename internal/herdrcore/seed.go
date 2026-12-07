@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -138,13 +139,20 @@ func extractTarGzToDir(r io.Reader, dstDir string) error {
 		return fmt.Errorf("open herdr-core gzip archive: %w", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
 	cleanDst := filepath.Clean(dstDir)
+	root, err := os.OpenRoot(cleanDst)
+	if err != nil {
+		return fmt.Errorf("open herdr-core extraction root: %w", err)
+	}
+	defer root.Close()
+
+	tr := tar.NewReader(gz)
 	var totalBytes int64
+	var symlinks []string
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			break
 		}
 		if err != nil {
 			return fmt.Errorf("read herdr-core tar archive: %w", err)
@@ -156,13 +164,10 @@ func extractTarGzToDir(r io.Reader, dstDir string) error {
 		if rel == "." {
 			continue
 		}
-		target := filepath.Join(cleanDst, rel)
-		if !pathInside(cleanDst, target) {
-			return fmt.Errorf("herdr-core archive entry escapes destination: %q", hdr.Name)
-		}
+		parent := filepath.Dir(rel)
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0755); err != nil {
+			if err := ensureRootDir(root, rel); err != nil {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
@@ -173,21 +178,25 @@ func extractTarGzToDir(r io.Reader, dstDir string) error {
 			if totalBytes > maxArchiveBytes {
 				return fmt.Errorf("herdr-core archive exceeds %d bytes", maxArchiveBytes)
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			if err := ensureRootDir(root, parent); err != nil {
 				return err
 			}
 			mode := os.FileMode(hdr.Mode)&0777 | 0600
-			if hdr.Mode&0111 != 0 || filepath.Base(target) == "herdr-core" {
+			if hdr.Mode&0111 != 0 || filepath.Base(rel) == "herdr-core" {
 				mode = 0755
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			out, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 			if err != nil {
 				return err
 			}
 			n, copyErr := io.Copy(out, io.LimitReader(tr, maxArchiveFileBytes+1))
+			chmodErr := out.Chmod(mode)
 			closeErr := out.Close()
 			if copyErr != nil {
 				return copyErr
+			}
+			if chmodErr != nil {
+				return chmodErr
 			}
 			if closeErr != nil {
 				return closeErr
@@ -195,47 +204,90 @@ func extractTarGzToDir(r io.Reader, dstDir string) error {
 			if n > maxArchiveFileBytes {
 				return fmt.Errorf("herdr-core archive entry %q exceeded limit", hdr.Name)
 			}
-			if err := os.Chmod(target, mode); err != nil {
-				return err
-			}
 		case tar.TypeSymlink:
-			linkDest := filepath.Join(filepath.Dir(target), hdr.Linkname)
-			if filepath.IsAbs(hdr.Linkname) || !pathInside(cleanDst, filepath.Clean(linkDest)) {
-				return fmt.Errorf("herdr-core archive symlink %q -> %q escapes destination", hdr.Name, hdr.Linkname)
+			linkname := hdr.Linkname
+			if linkname == "" || strings.ContainsRune(linkname, 0) || filepath.IsAbs(linkname) || strings.HasPrefix(filepath.ToSlash(linkname), "/") {
+				return fmt.Errorf("herdr-core archive symlink %q -> %q escapes destination", hdr.Name, linkname)
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			joined := path.Join(path.Dir(filepath.ToSlash(rel)), filepath.ToSlash(linkname))
+			if joined == ".." || strings.HasPrefix(joined, "../") || strings.HasPrefix(joined, "/") {
+				return fmt.Errorf("herdr-core archive symlink %q -> %q escapes destination", hdr.Name, linkname)
+			}
+			if err := ensureRootDir(root, parent); err != nil {
 				return err
 			}
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			if err := os.Symlink(linkname, filepath.Join(cleanDst, rel)); err != nil {
 				return err
 			}
+			symlinks = append(symlinks, rel)
 		default:
 			return fmt.Errorf("unsupported tar entry type %d for %q", hdr.Typeflag, hdr.Name)
 		}
 	}
+	for _, linkRel := range symlinks {
+		if _, err := root.Stat(linkRel); err != nil {
+			return fmt.Errorf("herdr-core archive symlink %q invalid or escapes destination: %w", linkRel, err)
+		}
+	}
+	return nil
+}
+
+func ensureRootDir(root *os.Root, relDir string) error {
+	if relDir == "" || relDir == "." {
+		return nil
+	}
+	var cur string
+	for _, part := range strings.Split(filepath.ToSlash(relDir), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		info, err := root.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("herdr-core archive parent %q is not a directory", cur)
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := root.Mkdir(cur, 0755); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func safeTarRelPath(name string) (string, error) {
-	slash := strings.TrimPrefix(filepath.ToSlash(name), "./")
-	if slash == "" {
-		return ".", nil
-	}
-	if strings.HasPrefix(slash, "/") || strings.ContainsRune(slash, 0) {
+	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("unsafe archive path %q", name)
 	}
+	slash := filepath.ToSlash(name)
+	if strings.HasPrefix(slash, "/") {
+		return "", fmt.Errorf("unsafe archive path %q", name)
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("unsafe archive path %q", name)
+		}
+	}
+	slash = strings.TrimPrefix(slash, "./")
+	if slash == "" || slash == "." {
+		return ".", nil
+	}
 	clean := filepath.Clean(filepath.FromSlash(slash))
+	if clean == "." {
+		return ".", nil
+	}
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
 		return "", fmt.Errorf("unsafe archive path %q", name)
 	}
 	return clean, nil
-}
-
-func pathInside(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // findExtractedBinary returns the executable inside dir (preferring the macOS

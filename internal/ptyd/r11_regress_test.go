@@ -181,12 +181,12 @@ func TestServerServeRecoversConnectionPanic(t *testing.T) {
 	// Seed one terminal and install a panicking searchGate so a single search
 	// connection panics inside Server.handle.
 	term := &terminal{
-		server:  srv,
-		meta:    Info{ID: "t-panic-test", WS: "ws1", Cols: 80, Rows: 24, Alive: true},
-		replay:  newRing(1024),
-		vt:      newVT(),
-		clients: map[*client]struct{}{},
-		exited:  make(chan struct{}),
+		server:   srv,
+		meta:     Info{ID: "t-panic-test", WS: "ws1", Cols: 80, Rows: 24, Alive: true},
+		replay:   newRing(1024),
+		vt:       newVT(),
+		clients:  map[*client]struct{}{},
+		exited:   make(chan struct{}),
 		killDone: make(chan struct{}),
 		readDone: make(chan struct{}),
 	}
@@ -516,8 +516,8 @@ func (m *mockCreateSession) ReleaseStartGate() {
 		m.onGate()
 	}
 }
-func (m *mockCreateSession) HCAddr() string    { return "mock-addr" }
-func (m *mockCreateSession) SetWSName(string)  {}
+func (m *mockCreateSession) HCAddr() string   { return "mock-addr" }
+func (m *mockCreateSession) SetWSName(string) {}
 func (m *mockCreateSession) Read([]byte) (int, error) {
 	m.readOnce.Do(func() { close(m.readStarted) })
 	<-m.closed
@@ -529,12 +529,12 @@ func (m *mockCreateSession) WriteInput(*terminal, []byte, bool, uint64, func() e
 func (m *mockCreateSession) WriteStartup(*terminal, int, []byte, string, string, int64, int, int) error {
 	return nil
 }
-func (m *mockCreateSession) Resize(int, int) error  { return nil }
-func (m *mockCreateSession) PID() int               { return m.pid }
-func (m *mockCreateSession) ForegroundPGRP() int    { return 0 }
-func (m *mockCreateSession) FlushInput() error      { return nil }
-func (m *mockCreateSession) SetOutputPaused(bool)   {}
-func (m *mockCreateSession) Wait() int              { <-m.closed; return 0 }
+func (m *mockCreateSession) Resize(int, int) error { return nil }
+func (m *mockCreateSession) PID() int              { return m.pid }
+func (m *mockCreateSession) ForegroundPGRP() int   { return 0 }
+func (m *mockCreateSession) FlushInput() error     { return nil }
+func (m *mockCreateSession) SetOutputPaused(bool)  {}
+func (m *mockCreateSession) Wait() int             { <-m.closed; return 0 }
 func (m *mockCreateSession) Hangup(int, <-chan struct{}, <-chan struct{}) <-chan struct{} {
 	ch := make(chan struct{})
 	close(ch)
@@ -899,4 +899,136 @@ func TestHCBackendHoldStartGateHoldsAndReleases(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("child did not execute after ReleaseStartGate()")
+}
+
+// PTYD-01: Huge CSI parameters (2147483646) on REP ('b'), ECH ('X'), CHT ('I'),
+// and CBT ('Z') must be clamped dynamically in RenderScreen, terminal.screen(),
+// and trustObserver.observe() (including after Resize), while preserving
+// in-bounds, 0, and missing-parameter semantics.
+func TestScreenClampsCSIDoSRepeatEraseAndTabParams(t *testing.T) {
+	t.Parallel()
+
+	dosPayloads := []struct {
+		name string
+		seq  string
+	}{
+		{"REP_b", "A\x1b[2147483646b\r\nOK"},
+		{"ECH_X", "hello\x1b[1G\x1b[2147483646X\r\nOK"},
+		{"CHT_I", "a\x1b[2147483646I\r\nOK"},
+		{"CBT_Z", "hello world\x1b[2147483646Z\r\nOK"},
+		{"subparam_HasMore", "A\x1b[2147483646:1b\r\nOK"},
+	}
+
+	for _, tc := range dosPayloads {
+		t.Run("RenderScreen_"+tc.name, func(t *testing.T) {
+			start := time.Now()
+			sc := RenderScreen([]byte(tc.seq), 80, 24)
+			if d := time.Since(start); d > 500*time.Millisecond {
+				t.Fatalf("RenderScreen(%s) took %v (unclamped O(n) loop)", tc.name, d)
+			}
+			if !strings.Contains(strings.Join(sc.Lines, "\n"), "OK") {
+				t.Fatalf("RenderScreen(%s) lost trailing text: %+v", tc.name, sc.Lines)
+			}
+		})
+
+		t.Run("terminal_screen_"+tc.name, func(t *testing.T) {
+			term := &terminal{
+				meta:   Info{Cols: 60, Rows: 12, Alive: true},
+				replay: newRing(ReplaySize),
+				vt:     newVT(),
+			}
+			term.vt.Resize(60, 12)
+			t.Cleanup(term.resetScreen)
+
+			term.replay.Write([]byte(tc.seq))
+			term.vt.Feed([]byte(tc.seq))
+			start := time.Now()
+			sc := term.screen()
+			if d := time.Since(start); d > 500*time.Millisecond {
+				t.Fatalf("terminal.screen(%s) took %v", tc.name, d)
+			}
+			if !strings.Contains(strings.Join(sc.Lines, "\n"), "OK") {
+				t.Fatalf("terminal.screen(%s) lost trailing text: %+v", tc.name, sc.Lines)
+			}
+
+			// Verify dynamic clamping holds after shrinking via Resize.
+			term.mu.Lock()
+			term.meta.Cols, term.meta.Rows = 20, 6
+			term.vt.Resize(20, 6)
+			term.replay.Write([]byte("\r\n" + tc.seq))
+			term.vt.Feed([]byte("\r\n" + tc.seq))
+			term.mu.Unlock()
+			start = time.Now()
+			sc2 := term.screen()
+			if d := time.Since(start); d > 500*time.Millisecond {
+				t.Fatalf("post-resize terminal.screen(%s) took %v", tc.name, d)
+			}
+			if sc2.Cols != 20 || sc2.Rows != 6 {
+				t.Fatalf("post-resize dims: %dx%d", sc2.Cols, sc2.Rows)
+			}
+		})
+
+		t.Run("trustObserver_"+tc.name, func(t *testing.T) {
+			emu := newScreenEmulator(80, 24)
+			emu.Resize(30, 8)
+			tr := &trustObserver{
+				emu:     emu,
+				path:    "/tmp/example-work",
+				run:     "run-dos",
+				cols:    30,
+				rows:    8,
+				phase:   trustWaitScreen,
+				feedEnd: -1,
+			}
+			start := time.Now()
+			tr.observe(nil, []byte(tc.seq), int64(len(tc.seq)))
+			if d := time.Since(start); d > 500*time.Millisecond {
+				t.Fatalf("trustObserver.observe(%s) took %v", tc.name, d)
+			}
+		})
+	}
+
+	// Verify in-bounds, 0, and missing-parameter semantics remain exact.
+	t.Run("exact_in_bounds_and_zero_missing_semantics", func(t *testing.T) {
+		// REP: 'A' + CSI 4 b -> "AAAAA"; 'B' + CSI b (missing -> default 1) -> "BB";
+		// 'C' + CSI 0 b (explicit 0 -> 0 repeats in vt@v0.1.0) -> "C".
+		scRep := RenderScreen([]byte("A\x1b[4b|B\x1b[b|C\x1b[0b"), 40, 4)
+		if got := strings.TrimRight(scRep.Lines[0], " "); got != "AAAAA|BB|C" {
+			t.Fatalf("REP semantics = %q, want %q", got, "AAAAA|BB|C")
+		}
+
+		// ECH: "abcdef" -> col 2 -> CSI 3 X erases 'b','c','d' leaving "a   ef";
+		// CSI X (missing) and CSI 0 X both erase 1 char in vt@v0.1.0 (eraseCharacter clamps n<=0 to 1).
+		scEch := RenderScreen([]byte("abcdef\x1b[2G\x1b[3X"), 40, 4)
+		if got := strings.TrimRight(scEch.Lines[0], " "); got != "a   ef" {
+			t.Fatalf("ECH in-bounds = %q, want %q", got, "a   ef")
+		}
+		scEchDef := RenderScreen([]byte("abc\x1b[2G\x1b[X"), 40, 4)
+		if got := strings.TrimRight(scEchDef.Lines[0], " "); got != "a c" {
+			t.Fatalf("ECH missing param = %q, want %q", got, "a c")
+		}
+		scEch0 := RenderScreen([]byte("abc\x1b[2G\x1b[0X"), 40, 4)
+		if got := strings.TrimRight(scEch0.Lines[0], " "); got != "a c" {
+			t.Fatalf("ECH 0 param = %q, want %q", got, "a c")
+		}
+
+		// CHT / CBT: default tabstops every 8 columns (0, 8, 16, 24...).
+		scTab := RenderScreen([]byte("\x1b[2IX"), 40, 4)
+		if scTab.CursorX != 17 || !strings.HasPrefix(scTab.Lines[0], strings.Repeat(" ", 16)+"X") {
+			t.Fatalf("CHT 2 = line=%q curX=%d", scTab.Lines[0], scTab.CursorX)
+		}
+		scBack := RenderScreen([]byte("\x1b[2I\x1b[1ZY"), 40, 4)
+		if scBack.CursorX != 9 || !strings.HasPrefix(scBack.Lines[0], strings.Repeat(" ", 8)+"Y") {
+			t.Fatalf("CBT 1 = line=%q curX=%d", scBack.Lines[0], scBack.CursorX)
+		}
+		// Missing param defaults to 1 tab stop (col 8), explicit 0 moves 0 stops (col 0).
+		scTabDef := RenderScreen([]byte("\x1b[IX"), 40, 4)
+		if scTabDef.CursorX != 9 {
+			t.Fatalf("CHT missing param curX=%d, want 9", scTabDef.CursorX)
+		}
+		scTab0 := RenderScreen([]byte("\x1b[0IX"), 40, 4)
+		if scTab0.CursorX != 1 {
+			t.Fatalf("CHT 0 curX=%d, want 1", scTab0.CursorX)
+		}
+	})
 }

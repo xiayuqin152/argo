@@ -84,16 +84,18 @@ type dirCreateJob struct {
 }
 
 type root struct {
-	path      string // as subscribed
-	real      string // symlinks resolved
-	refs      int
-	gitDir    string
-	truncated bool
-	watchErr  string
-	ignored   map[string]bool     // resolved ignored directories (immutable after activate)
-	dirs      map[string]struct{} // directories owned by this root in h.dirs
-	gitDirs   map[string]struct{} // directories owned by this root in h.gitDirs
-	ready     chan struct{}       // closed once the initial watches are in place
+	path          string // as subscribed
+	real          string // symlinks resolved
+	refs          int
+	gitDir        string
+	commonDir     string
+	gitRefTargets map[string]map[string]bool
+	truncated     bool
+	watchErr      string
+	ignored       map[string]bool     // resolved ignored directories (immutable after activate)
+	dirs          map[string]struct{} // directories owned by this root in h.dirs
+	gitDirs       map[string]struct{} // directories owned by this root in h.gitDirs
+	ready         chan struct{}       // closed once the initial watches are in place
 
 	files     map[string]struct{} // pending changed paths (resolved)
 	fileSubs  int                 // live file subscriptions naming this root
@@ -335,6 +337,8 @@ func (h *Hub) releaseLocked(r *root, toRemove *[]string) {
 	}
 	clear(r.dirs)
 	clear(r.gitDirs)
+	r.commonDir = ""
+	r.gitRefTargets = nil
 }
 
 func (h *Hub) trackDirChildLocked(dir string) {
@@ -811,9 +815,7 @@ func (h *Hub) handle(ev fsnotify.Event) {
 	reattachWT := h.handleWorktreesLocked(ev, dir, base)
 	if owners := h.gitDirs[dir]; owners != nil {
 		for r := range owners {
-			// An operation's MERGE_HEAD or rebase-merge appearing or going
-			// (merge --quit, rebase --quit) changes the status' operation.
-			if base == "HEAD" || base == "index" || base == "packed-refs" || slices.Contains(gitx.OperationFiles, base) || dir != r.gitDir && !strings.HasSuffix(base, ".lock") {
+			if r.matchesGitEventLocked(dir, base) {
 				h.gitChangedLocked(r)
 			}
 		}
@@ -929,4 +931,24 @@ func (h *Hub) gitChangedLocked(r *root) {
 		h.mu.Unlock()
 		h.refreshGitWatches(r)
 	})
+}
+
+// matchesGitEventLocked reports whether a change to dir/base affects r.
+// dir == r.gitDir matches HEAD, index, packed-refs, in-progress operation markers,
+// and any ref target rooted there; dir == r.commonDir matches only packed-refs and
+// targets; loose-ref directories match only r.gitRefTargets[dir][base].
+func (r *root) matchesGitEventLocked(dir, base string) bool {
+	if dir == r.gitDir {
+		if base == "HEAD" || base == "index" || base == "packed-refs" || slices.Contains(gitx.OperationFiles, base) {
+			return true
+		}
+		return r.gitRefTargets[dir][base]
+	}
+	if dir == r.commonDir {
+		if base == "packed-refs" {
+			return true
+		}
+		return r.gitRefTargets[dir][base]
+	}
+	return r.gitRefTargets[dir][base]
 }

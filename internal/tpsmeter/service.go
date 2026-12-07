@@ -448,14 +448,16 @@ func (s *Service) History(ctx context.Context, q HistoryQuery) History {
 		s.catchUp(s.opts.Homes(), true, nil)
 	}
 	agents, agentsErr := s.agentLookup(q.Dim)
-	s.mu.Lock()
-	now := s.now()
-	from := now.Add(-q.Range)
-	if q.Since.After(from) {
-		from = q.Since
-	}
-	h := s.meter.history(from, now, q.Step, q.Dim, agents, q.Models)
-	s.mu.Unlock()
+	h := func() History {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		now := s.now()
+		from := now.Add(-q.Range)
+		if q.Since.After(from) {
+			from = q.Since
+		}
+		return s.meter.history(from, now, q.Step, q.Dim, agents, q.Models)
+	}()
 	if agentsErr != nil {
 		h.AgentsError = "读取 Agent 记录失败，按目录分线：" + agentsErr.Error()
 	}

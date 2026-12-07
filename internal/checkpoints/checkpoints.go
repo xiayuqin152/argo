@@ -277,8 +277,9 @@ type Service struct {
 	onHealth    func()
 
 	// gcMu orders destructive git object deletion (RemovePath loose-object
-	// unlinks and GCPrune git gc --prune=now) against lock-free CompareSnapshots
-	// diffs. Lock order: gcMu -> opMu -> stateMu (with locksMu as a leaf).
+	// unlinks and GCPrune git gc --prune=now) against checkpoint creation,
+	// restore/plan/compare/diff reads. Lock order:
+	// globalGCMu -> Service.gcMu -> opMu -> stateMu (with locksMu as a leaf).
 	gcMu     sync.RWMutex
 	mu       sync.Mutex
 	settings Settings
@@ -848,6 +849,18 @@ func (s *Service) Create(wsID, trigger, note, restoreOf string) (CreateResult, e
 	return s.CreateFor(wsID, trigger, note, restoreOf, Origin{})
 }
 
+// rlockGC acquires read locks on globalGCMu then s.gcMu in the documented lock
+// order (globalGCMu -> Service.gcMu -> opMu -> stateMu) so concurrent GCPrune
+// or RemovePath cannot delete unreferenced in-flight trees, commits, or blobs.
+func (s *Service) rlockGC() func() {
+	globalGCMu.RLock()
+	s.gcMu.RLock()
+	return func() {
+		s.gcMu.RUnlock()
+		globalGCMu.RUnlock()
+	}
+}
+
 // CreateFor is Create with the Agent that triggered an automatic checkpoint.
 func (s *Service) CreateFor(wsID, trigger, note, restoreOf string, origin Origin) (CreateResult, error) {
 	if err := validateNote(note); err != nil {
@@ -862,10 +875,8 @@ func (s *Service) CreateFor(wsID, trigger, note, restoreOf string, origin Origin
 		return CreateResult{}, err
 	}
 	afterCreateGet(wsID)
-	globalGCMu.RLock()
-	defer globalGCMu.RUnlock()
-	s.gcMu.RLock()
-	defer s.gcMu.RUnlock()
+	unlockGC := s.rlockGC()
+	defer unlockGC()
 	unlock := s.lock(wsID)
 	defer unlock()
 	// BackupData takes the same lock. Re-read after acquiring it so a

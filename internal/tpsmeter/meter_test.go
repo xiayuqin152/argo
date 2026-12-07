@@ -667,3 +667,49 @@ func TestHistoryShortRangeMatchesRateAndNonNilEmptySlices(t *testing.T) {
 		t.Fatalf("h.ByModel = %#v, want non-nil pointer to non-nil empty slice", h.ByModel)
 	}
 }
+
+func TestHistoryFutureSinceAndNonPositiveStep(t *testing.T) {
+	m := NewMeter()
+	feed(t, m, "claude", transcript(t, "a.jsonl",
+		user(50), assistant(59, "c1", "claude-opus-5-5", 900, 0)), at(59))
+
+	now := at(59)
+	cases := []struct {
+		name string
+		from time.Time
+		step time.Duration
+	}{
+		{"future_2s_across_60s_boundary_step1s", now.Add(2 * time.Second), time.Second},
+		{"future_2s_across_60s_boundary_step10s", now.Add(2 * time.Second), 10 * time.Second},
+		{"future_2s_across_60s_boundary_step60s", now.Add(2 * time.Second), time.Minute},
+		{"future_1h_step1s", now.Add(time.Hour), time.Second},
+		{"future_1h_step10s", now.Add(time.Hour), 10 * time.Second},
+		{"future_1h_step60s", now.Add(time.Hour), time.Minute},
+		{"non_positive_step", now.Add(5 * time.Second), 0},
+		{"negative_step", now.Add(-5 * time.Second), -time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := m.history(tc.from, now, tc.step, DimModel, nil, true)
+			wantStep := tc.step
+			if wantStep <= 0 {
+				wantStep = time.Second
+			}
+			wantStart := now.Truncate(wantStep)
+			if tc.from.Before(now) {
+				wantStart = tc.from.Truncate(wantStep)
+			}
+			if !h.Start.Equal(wantStart) {
+				t.Fatalf("Start = %v, want %v", h.Start, wantStart)
+			}
+			if tc.from.After(now) {
+				if len(h.Total) != 1 || h.Usage == nil || len(h.Usage.Output) != 1 {
+					t.Fatalf("future from produced %d buckets, want 1", len(h.Total))
+				}
+			}
+			if h.ByModel == nil {
+				t.Fatal("expected non-nil ByModel")
+			}
+		})
+	}
+}

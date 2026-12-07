@@ -169,3 +169,122 @@ func TestRestoreBackupRefusesChangedFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestAbortPlanAndRestoreWithRenames(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Unrelated staged `git mv old.txt new.txt` during conflicted merge & rebase:
+	// PlanAbort must include both old.txt and new.txt so Backup -> abort -> RestoreBackup
+	// removes old.txt and restores new.txt without leaving duplicates.
+	for _, kind := range []string{"merge", "rebase"} {
+		t.Run("unrelated_mv_"+kind, func(t *testing.T) {
+			dir := t.TempDir()
+			put(t, filepath.Join(dir, "c.txt"), "base\n")
+			put(t, filepath.Join(dir, "old.txt"), "unique content for rename detection\nline2\nline3\n")
+			gitT(t, dir, "init", "-q")
+			gitT(t, dir, "config", "diff.renames", "copies")
+			gitT(t, dir, "add", ".")
+			gitT(t, dir, "commit", "-qm", "base")
+
+			gitT(t, dir, "checkout", "-qb", "other")
+			put(t, filepath.Join(dir, "c.txt"), "other\n")
+			gitT(t, dir, "commit", "-qam", "other")
+
+			gitT(t, dir, "checkout", "-q", "main")
+			put(t, filepath.Join(dir, "c.txt"), "main\n")
+			gitT(t, dir, "commit", "-qam", "main")
+
+			if kind == "merge" {
+				stopT(t, dir, "merge", "other")
+			} else {
+				gitT(t, dir, "checkout", "-q", "other")
+				stopT(t, dir, "rebase", "main")
+			}
+
+			gitT(t, dir, "mv", "old.txt", "new.txt")
+			gitDir := filepath.Join(dir, ".git")
+			op := ReadOperation(gitDir)
+			if op == nil || op.Kind != kind {
+				t.Fatalf("op = %+v", op)
+			}
+			plan, err := PlanAbort(ctx, dir, gitDir, *op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(plan.Backup)
+			want := []string{"new.txt", "old.txt"}
+			if !slices.Equal(plan.Backup, want) {
+				t.Fatalf("plan.Backup = %q, want %q", plan.Backup, want)
+			}
+			ref, err := Backup(ctx, dir, plan.Backup, "backup rename")
+			if err != nil {
+				t.Fatal(err)
+			}
+			gitT(t, dir, kind, "--abort")
+			if read(t, filepath.Join(dir, "old.txt")) == "<missing>" || read(t, filepath.Join(dir, "new.txt")) != "<missing>" {
+				t.Fatalf("after abort expected old.txt restored and new.txt gone")
+			}
+			restored, err := RestoreBackup(ctx, dir, ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(restored)
+			if !slices.Equal(restored, want) {
+				t.Fatalf("restored = %q, want %q", restored, want)
+			}
+			if read(t, filepath.Join(dir, "old.txt")) != "<missing>" {
+				t.Fatalf("old.txt still exists after RestoreBackup: %q", read(t, filepath.Join(dir, "old.txt")))
+			}
+			if got := read(t, filepath.Join(dir, "new.txt")); got != "unique content for rename detection\nline2\nline3\n" {
+				t.Fatalf("new.txt = %q", got)
+			}
+		})
+	}
+
+	// 2) Operation-owned renames in merge and revert (even with diff.renames=copies)
+	// must be recognized as operation-owned, yielding empty plan.Backup.
+	for _, kind := range []string{"merge", "revert"} {
+		t.Run("operation_owned_rename_"+kind, func(t *testing.T) {
+			dir := t.TempDir()
+			put(t, filepath.Join(dir, "c.txt"), "base\n")
+			put(t, filepath.Join(dir, "src.txt"), "renamed file payload with plenty of lines\n2\n3\n4\n")
+			gitT(t, dir, "init", "-q")
+			gitT(t, dir, "config", "diff.renames", "copies")
+			gitT(t, dir, "add", ".")
+			gitT(t, dir, "commit", "-qm", "base")
+
+			if kind == "merge" {
+				gitT(t, dir, "checkout", "-qb", "other")
+				put(t, filepath.Join(dir, "c.txt"), "other\n")
+				gitT(t, dir, "mv", "src.txt", "dst.txt")
+				gitT(t, dir, "commit", "-qam", "other rename")
+
+				gitT(t, dir, "checkout", "-q", "main")
+				put(t, filepath.Join(dir, "c.txt"), "main\n")
+				gitT(t, dir, "commit", "-qam", "main")
+				stopT(t, dir, "merge", "other")
+			} else {
+				put(t, filepath.Join(dir, "c.txt"), "v2\n")
+				gitT(t, dir, "mv", "src.txt", "dst.txt")
+				gitT(t, dir, "commit", "-qam", "rename and edit")
+
+				put(t, filepath.Join(dir, "c.txt"), "v3\n")
+				gitT(t, dir, "commit", "-qam", "edit c again")
+				stopT(t, dir, "revert", "--no-edit", "HEAD~1")
+			}
+
+			gitDir := filepath.Join(dir, ".git")
+			op := ReadOperation(gitDir)
+			if op == nil || op.Kind != kind {
+				t.Fatalf("op = %+v", op)
+			}
+			plan, err := PlanAbort(ctx, dir, gitDir, *op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(plan.Backup) != 0 {
+				t.Fatalf("%s operation-owned rename misclassified into Backup: %q", kind, plan.Backup)
+			}
+		})
+	}
+}

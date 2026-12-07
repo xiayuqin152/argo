@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 func TestScreenCacheReuseAndInvalidation(t *testing.T) {
@@ -71,8 +73,8 @@ func TestScreenIncrementalParitySplitUTF8CSIAndQueries(t *testing.T) {
 		utf8Word[:2], // split 3-byte UTF-8 rune
 		utf8Word[2:5],
 		utf8Word[5:],
-		[]byte("\x1b["),      // split CSI
-		[]byte("31mRED\x1b"), // split SGR reset
+		[]byte("\x1b["),                          // split CSI
+		[]byte("31mRED\x1b"),                     // split SGR reset
 		[]byte("[0m \x1b[c\x1b[6n\x1b]10;?\x07"), // DA1 + DSR + OSC query
 		[]byte("\r\n\x1b[2;5HCURSOR"),
 	}
@@ -302,4 +304,338 @@ func BenchmarkScreen1MiBScrolling(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = RenderScreen(payload, 100, 30)
 	}
+}
+
+// renderFullReference replays out from byte 0 into a brand-new unpooled
+// emulator without fast-forwarding, serving as the ground-truth oracle for
+// fastForwardScrollingTail and pool reuse parity tests.
+func renderFullReference(out []byte, cols, rows int) Screen {
+	emu := newScreenEmulator(cols, rows)
+	if err := safeEmulatorWrite(emu, out); err != nil {
+		return fallbackScreen(cols, rows)
+	}
+	return snapshotEmulator(emu, cols, rows)
+}
+
+func assertScreenEqual(t *testing.T, what string, got, want Screen) {
+	t.Helper()
+	if got.Cols != want.Cols || got.Rows != want.Rows ||
+		got.CursorX != want.CursorX || got.CursorY != want.CursorY ||
+		got.CursorHidden != want.CursorHidden || !slices.Equal(got.Lines, want.Lines) {
+		t.Fatalf("%s diverged:\ngot:  %+v\nwant: %+v", what, got, want)
+	}
+}
+
+func TestScreenFastForwardParityAndEdgeCases(t *testing.T) {
+	makeLines := func(n int, prefix string) string {
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "\x1b[32m%s-%03d\x1b[0m payload\r\n", prefix, i)
+		}
+		return sb.String()
+	}
+
+	cases := []struct {
+		name        string
+		cols, rows  int
+		payload     string
+		wantSkipped bool
+	}{
+		{
+			name:        "plain_scrolling_sgr",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(100, "line") + "prompt> ",
+			wantSkipped: true,
+		},
+		{
+			name:        "wrapped_utf8_and_osc_titles",
+			cols:        24,
+			rows:        6,
+			payload:     strings.Repeat("\x1b]0;构建 ✓\x07你好世界-long-wrapped-line-0123456789\r\n", 40) + "\x1b]7;file:///work\x1b\\TAIL-你好",
+			wantSkipped: true,
+		},
+		{
+			name:        "decstbm_pinned_header_not_skipped",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[1;1HHEADER\x1b[2;6r\x1b[2;1H" + makeLines(40, "body"),
+			wantSkipped: false,
+		},
+		{
+			name:        "charset_dec_special_graphics_not_skipped",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b(0" + strings.Repeat("qqqq\r\n", 40) + "qqq",
+			wantSkipped: false,
+		},
+		{
+			name:        "bare_lf_only_not_skipped",
+			cols:        40,
+			rows:        6,
+			payload:     strings.Repeat("abc\n", 30) + "end",
+			wantSkipped: false,
+		},
+		{
+			name:        "bare_lf_mixed_with_crlf",
+			cols:        40,
+			rows:        6,
+			payload:     "head\nmid\r\n" + makeLines(30, "row") + "x\ny",
+			wantSkipped: true,
+		},
+		{
+			name:        "hidden_cursor_mode_25l_not_skipped",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[?25l" + makeLines(40, "hid") + "tail",
+			wantSkipped: false,
+		},
+		{
+			name:        "ris_clears_decstbm_and_allows_skip",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[2;6r\x1b(0\x1b[?25l" + makeLines(20, "before") + "\x1bc" + makeLines(40, "after") + "done",
+			wantSkipped: true,
+		},
+		{
+			name:        "ris_followed_by_dirty_jumps_to_ris",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(50, "old") + "\x1bc\x1b[?25lFRESH",
+			wantSkipped: true,
+		},
+		{
+			name:        "csi_2J_resets_ring_and_skips_after_enough_lines",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(20, "pre") + "\x1b[2J\x1b[H" + makeLines(20, "post") + "last",
+			wantSkipped: true,
+		},
+		{
+			name:        "csi_2J_near_end_does_not_skip_over_clear",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(20, "pre") + "\x1b[2J\x1b[HONLY",
+			wantSkipped: false,
+		},
+		{
+			name:        "cup_near_end_resets_ring",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(4, "top") + "\x1b[1;1HOVERWRITE\r\nNEXT\r\n",
+			wantSkipped: false,
+		},
+		{
+			name:        "cup_followed_by_rows_short_overwrites_preserves_suffix",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(20, "pre") + "\x1b[1;1H" + strings.Repeat("x\r\n", 6),
+			wantSkipped: false,
+		},
+		{
+			name:        "cuu_followed_by_rows_short_overwrites_preserves_suffix",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(20, "pre") + "\x1b[5A" + strings.Repeat("x\r\n", 6),
+			wantSkipped: false,
+		},
+		{
+			name:        "cup_followed_by_2rows_minus_1_overwrites_skips_safely",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(20, "pre") + "\x1b[1;1H" + strings.Repeat("x\r\n", 11) + "tail",
+			wantSkipped: true,
+		},
+		{
+			name:        "invalid_utf8_before_ris_does_not_false_trigger_ris",
+			cols:        40,
+			rows:        6,
+			payload:     "keep\r\n" + string([]byte{0xe4, 0x1b, 'c'}) + "after",
+			wantSkipped: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.payload)
+			cut, _ := fastForwardScrollingTail(data, defaultModes, tc.rows, 0)
+			if tc.wantSkipped && cut == 0 {
+				t.Fatalf("expected fastForwardScrollingTail to skip, got cut=0")
+			}
+			if !tc.wantSkipped && cut != 0 {
+				t.Fatalf("expected fastForwardScrollingTail NOT to skip, got cut=%d", cut)
+			}
+			want := renderFullReference(data, tc.cols, tc.rows)
+			got := RenderScreen(data, tc.cols, tc.rows)
+			assertScreenEqual(t, "RenderScreen/"+tc.name, got, want)
+
+			// Verify parity on terminal.screen() with vt state enabled too.
+			term := &terminal{
+				meta:   Info{Cols: tc.cols, Rows: tc.rows, Alive: true},
+				replay: newRing(ReplaySize),
+				vt:     newVT(),
+			}
+			term.vt.Resize(tc.cols, tc.rows)
+			t.Cleanup(term.resetScreen)
+			term.replay.Write(data)
+			term.vt.Feed(data)
+			gotTerm := term.screen()
+			assertScreenEqual(t, "terminal.screen/"+tc.name, gotTerm, want)
+		})
+	}
+
+	// Verify RIS after initModes(?25l) resets cursor visibility to visible even when
+	// fast-forwarding to a \r\n boundary well past the RIS.
+	t.Run("ris_overrides_wrapped_initModes_25l", func(t *testing.T) {
+		term := &terminal{
+			meta:   Info{Cols: 40, Rows: 6, Alive: true},
+			replay: newRing(40 << 10),
+			vt:     newVT(),
+		}
+		term.vt.Resize(40, 6)
+		t.Cleanup(term.resetScreen)
+		feed := func(p []byte) {
+			term.replay.Write(p)
+			term.vt.Feed(p)
+			term.vt.Prune(term.replay.Start())
+		}
+		feed([]byte("\x1b[?25l"))
+		pad := []byte(makeLines(20, "wrap"))
+		for term.replay.End() < 60<<10 {
+			feed(pad)
+		}
+		feed([]byte("\x1bc" + makeLines(40, "visible") + "END"))
+		sc := term.screen()
+		if sc.CursorHidden {
+			t.Fatal("RIS after wrapped ?25l failed to restore visible cursor")
+		}
+		if !strings.Contains(strings.Join(sc.Lines, "\n"), "END") {
+			t.Fatalf("missing END: %+v", sc.Lines)
+		}
+	})
+
+	// Verify shrinking via Resize onto an occupied row does not fast-forward
+	// across the resize boundary and drop pre-resize row suffixes.
+	t.Run("resize_shrink_onto_occupied_row_preserves_suffix", func(t *testing.T) {
+		pre := []byte("OLD0\r\nOLD1\r\nOLD2_LONG\r\nOLD3\r\n")
+		post := []byte("a\r\nb\r\n")
+
+		// Ground-truth full replay without fast-forward.
+		ref := newScreenEmulator(40, 10)
+		if err := safeEmulatorWrite(ref, pre); err != nil {
+			t.Fatal(err)
+		}
+		ref.Resize(40, 3)
+		if err := safeEmulatorWrite(ref, post); err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotEmulator(ref, 40, 3)
+
+		term := &terminal{
+			meta:   Info{Cols: 40, Rows: 10, Alive: true},
+			replay: newRing(ReplaySize),
+			vt:     newVT(),
+		}
+		term.vt.Resize(40, 10)
+		t.Cleanup(term.resetScreen)
+		term.replay.Write(pre)
+		term.vt.Feed(pre)
+		term.meta.Cols, term.meta.Rows = 40, 3
+		term.vt.Resize(40, 3)
+		term.replay.Write(post)
+		term.vt.Feed(post)
+
+		got := term.screen()
+		assertScreenEqual(t, "resize_shrink_onto_occupied_row", got, want)
+	})
+}
+
+func TestScreenPoolResetMidUTF8MidOSCAndDiscardAltOrPanickedOrOversized(t *testing.T) {
+	// 1. Mid-UTF8 and mid-OSC dirty states are cleanly scrubbed by screenPoolResetSeq.
+	for _, dirtyTail := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"mid_3byte_utf8", []byte("stale\r\n" + string([]byte{0xe4, 0xb8}))},
+		{"mid_4byte_utf8", []byte("stale\r\n" + string([]byte{0xf0, 0x9f}))},
+		{"mid_osc", []byte("stale\r\n\x1b]0;unterminated title")},
+		{"mid_csi", []byte("stale\r\n\x1b[31;1")},
+		{"decstbm_and_25l", []byte("\x1b[2;5r\x1b[?25l\x1b(0qqq")},
+	} {
+		t.Run("reset_"+dirtyTail.name, func(t *testing.T) {
+			slot := newScreenEmulatorSlot(40, 6)
+			if err := safeEmulatorWrite(slot.emu, dirtyTail.raw); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate pool release + re-acquire reset sequence directly on slot.
+			if err := safeEmulatorWrite(slot.emu, []byte(screenPoolResetSeq)); err != nil {
+				t.Fatal(err)
+			}
+			slot.resize(40, 6)
+			if err := safeEmulatorWrite(slot.emu, []byte("CLEAN-LINE")); err != nil {
+				t.Fatal(err)
+			}
+			sc := snapshotEmulator(slot.emu, 40, 6)
+			want := renderFullReference([]byte("CLEAN-LINE"), 40, 6)
+			assertScreenEqual(t, dirtyTail.name, sc, want)
+		})
+	}
+
+	// 2. Alt-screen-touched slot is marked altUsed and NEVER pooled.
+	t.Run("alt_screen_slot_never_pooled", func(t *testing.T) {
+		slot := newScreenEmulatorSlot(40, 6)
+		// Enter and leave alt screen: even though IsAltScreen() is now false,
+		// altUsed must stay true so scrs[1] is discarded.
+		if err := safeEmulatorWrite(slot.emu, []byte("\x1b[?1049hALT\x1b[?1049lMAIN")); err != nil {
+			t.Fatal(err)
+		}
+		if slot.emu.IsAltScreen() {
+			t.Fatal("expected back on main screen")
+		}
+		if !slot.altUsed {
+			t.Fatal("AltScreen callback did not mark slot.altUsed")
+		}
+		// Drain pool, release alt slot, confirm pool does not hand it back.
+		for screenEmuPool.Get() != nil {
+		}
+		releaseScreenEmulatorSlot(slot)
+		if got := screenEmuPool.Get(); got != nil {
+			t.Fatalf("alt-screen-touched slot was pooled: %p", got)
+		}
+	})
+
+	// 3. Oversized slot (> maxPooledScreenCells) is never pooled.
+	t.Run("oversized_slot_never_pooled", func(t *testing.T) {
+		slot := newScreenEmulatorSlot(300, 300) // 90,000 > 65,536
+		for screenEmuPool.Get() != nil {
+		}
+		releaseScreenEmulatorSlot(slot)
+		if got := screenEmuPool.Get(); got != nil {
+			t.Fatalf("oversized slot was pooled: %p", got)
+		}
+	})
+
+	// 4. Panicked slot is discarded (not pooled).
+	t.Run("panicked_slot_never_pooled", func(t *testing.T) {
+		slot := newScreenEmulatorSlot(40, 6)
+		slot.emu.RegisterCsiHandler('z', func(ansi.Params) bool {
+			panic("injected panic")
+		})
+		term := &terminal{
+			meta:   Info{Cols: 40, Rows: 6, Alive: true},
+			replay: newRing(ReplaySize),
+		}
+		term.screenState.emuSlot = slot
+		term.screenState.emu = slot.emu
+		term.screenState.cols = 40
+		term.screenState.rows = 6
+		term.screenState.end = 0
+		term.replay.Write([]byte("\x1b[z"))
+		for screenEmuPool.Get() != nil {
+		}
+		_ = term.screen()
+		if got := screenEmuPool.Get(); got != nil {
+			t.Fatalf("panicked slot was pooled: %p", got)
+		}
+	})
 }

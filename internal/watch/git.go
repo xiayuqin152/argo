@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"loom/internal/gitx"
 )
 
 // Watch the current branch's ref as well as HEAD and index. A commit can
@@ -18,34 +20,75 @@ func (h *Hub) refreshGitWatches(r *root) {
 	want := map[string]bool{dir: true}
 	common := dir
 	if b, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
-		common = strings.TrimSpace(string(b))
-		if !filepath.IsAbs(common) {
-			common = filepath.Join(dir, common)
+		if c := strings.TrimSpace(string(b)); c != "" {
+			if !filepath.IsAbs(c) {
+				c = filepath.Join(dir, c)
+			}
+			common = filepath.Clean(c)
+			want[common] = true // packed-refs
 		}
-		common = filepath.Clean(common)
-		want[common] = true // packed-refs
+	}
+	var refTargets map[string]map[string]bool
+	addTarget := func(parent, child string) {
+		if refTargets == nil {
+			refTargets = map[string]map[string]bool{}
+		}
+		m := refTargets[parent]
+		if m == nil {
+			m = map[string]bool{}
+			refTargets[parent] = m
+		}
+		m[child] = true
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "HEAD")); err == nil {
 		if ref, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "ref: "); ok {
+			ref = strings.TrimSpace(ref)
 			refs := []string{ref}
 			// WF-18: a push of this branch to origin moves (or creates) its
 			// remote-tracking ref; the unpushed count follows it.
-			if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+			if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok && branch != "" {
 				refs = append(refs, "refs/remotes/origin/"+branch)
 			}
+			if up := gitx.UpstreamRefPath(common, ref); up != "" {
+				refs = append(refs, up)
+			}
 			for _, ref := range refs {
-				refDir := filepath.Dir(filepath.Join(common, ref))
-				// The loose ref directory may not exist for a packed branch.
-				for refDir != common {
-					if info, err := os.Stat(refDir); err == nil && info.IsDir() {
-						want[refDir] = true
+				refPath := filepath.Clean(filepath.Join(common, filepath.FromSlash(ref)))
+				rel, err := filepath.Rel(common, refPath)
+				if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					continue
+				}
+				// The loose ref directory may not exist for a packed or unpushed branch.
+				// Walk upward to the nearest existing directory and record the exact
+				// child entry name so sibling refs never cross-fire.
+				cur := refPath
+				for cur != common {
+					parent := filepath.Dir(cur)
+					if parent == cur {
 						break
 					}
-					refDir = filepath.Dir(refDir)
+					child := filepath.Base(cur)
+					if info, err := os.Stat(parent); err == nil && info.IsDir() {
+						want[parent] = true
+						addTarget(parent, child)
+						break
+					}
+					cur = parent
 				}
 			}
 		}
 	}
+	// Publish directory roles and ref targets before owning watches so any
+	// immediately delivered fsnotify events filter against the new map.
+	h.mu.Lock()
+	if !h.activeLocked(r) {
+		h.mu.Unlock()
+		return
+	}
+	r.commonDir = common
+	r.gitRefTargets = refTargets
+	h.mu.Unlock()
+
 	h.own(true, dir, r) // HEAD/index take priority over optional loose refs
 	for path := range want {
 		if path != dir {

@@ -1,6 +1,7 @@
 package checkpoints
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -296,4 +297,123 @@ func TestGCPruneRefusesUnknownOrBusyWriters(t *testing.T) {
 	if _, err := gitTry(t, api, "cat-file", "-e", dangling); err == nil {
 		t.Fatal("gc --prune=now kept an unreachable object")
 	}
+}
+
+func TestRemovePathRejectsDirectoriesAndAllowsSymlinksAndMixedHistory(t *testing.T) {
+	t.Run("directory_paths_return_ErrInvalid_without_mutating_refs_or_counts", func(t *testing.T) {
+		f := newFixture(t, Options{})
+		api := realPath(t, f.repos[0])
+		writeFile(t, filepath.Join(api, "secrets", "a.txt"), "top-secret\n")
+		writeFile(t, filepath.Join(api, "secrets", "b.txt"), "also-secret\n")
+		cp := f.create(TriggerManual)
+		beforeRepo := repoOf(t, cp, api)
+		beforeRef := gitRun(t, api, "rev-parse", repoRef(f.ws.ID, cp.ID, beforeRepo))
+
+		// Also create an empty directory on disk not present in any checkpoint tree.
+		if err := os.MkdirAll(filepath.Join(api, "empty_dir"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, dirArg := range []string{"secrets", "secrets/", "empty_dir", "empty_dir/"} {
+			if _, err := f.svc.PlanRemovePath(api, dirArg); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("PlanRemovePath(%q) = %v, want ErrInvalid", dirArg, err)
+			}
+			if _, err := f.svc.RemovePath(api, dirArg); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("RemovePath(%q) = %v, want ErrInvalid", dirArg, err)
+			}
+		}
+
+		afterCP, err := f.svc.Get(f.ws.ID, cp.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterRepo := repoOf(t, afterCP, api)
+		afterRef := gitRun(t, api, "rev-parse", repoRef(f.ws.ID, cp.ID, afterRepo))
+		if afterRef != beforeRef || afterRepo.Commit != beforeRepo.Commit || afterRepo.Tree != beforeRepo.Tree || afterRepo.UntrackedCount != beforeRepo.UntrackedCount {
+			t.Fatalf("directory rejection mutated checkpoint: before=%+v ref=%s, after=%+v ref=%s", beforeRepo, beforeRef, afterRepo, afterRef)
+		}
+
+		// treeWithout itself must reject unchanged trees (directory or missing path).
+		common := filepath.Join(api, ".git")
+		if _, err := f.svc.treeWithout(context.Background(), common, beforeRepo.Tree, "secrets"); err == nil {
+			t.Fatal("treeWithout on directory path returned nil error")
+		}
+		if _, err := f.svc.treeWithout(context.Background(), common, beforeRepo.Tree, "missing.txt"); err == nil {
+			t.Fatal("treeWithout on missing path returned nil error")
+		}
+	})
+
+	t.Run("symlink_to_directory_blob_succeeds", func(t *testing.T) {
+		f := newFixture(t, Options{})
+		api := realPath(t, f.repos[0])
+		writeFile(t, filepath.Join(api, "targetdir", "k.txt"), "val\n")
+		if err := os.Symlink("targetdir", filepath.Join(api, "dirlink")); err != nil {
+			t.Fatal(err)
+		}
+		cp := f.create(TriggerManual)
+		blob := gitRun(t, api, "rev-parse", repoOf(t, cp, api).Tree+":dirlink")
+		if err := os.Remove(filepath.Join(api, "dirlink")); err != nil {
+			t.Fatal(err)
+		}
+
+		prev, err := f.svc.PlanRemovePath(api, "dirlink")
+		if err != nil || prev.Checkpoints != 1 {
+			t.Fatalf("PlanRemovePath(dirlink) = (%+v, %v), want 1 checkpoint", prev, err)
+		}
+		res, err := f.svc.RemovePath(api, "dirlink")
+		if err != nil || res.Checkpoints != 1 || !res.ObjectDeleted {
+			t.Fatalf("RemovePath(dirlink) = (%+v, %v), want Checkpoints=1 ObjectDeleted=true", res, err)
+		}
+		if _, err := gitTry(t, api, "cat-file", "-e", blob); err == nil {
+			t.Fatal("symlink blob was not deleted")
+		}
+	})
+
+	t.Run("mixed_file_then_dir_history_rewrites_only_blob_checkpoint", func(t *testing.T) {
+		f := newFixture(t, Options{})
+		api := realPath(t, f.repos[0])
+		writeFile(t, filepath.Join(api, "entry"), "secret-blob-content\n")
+		cpBlob := f.create(TriggerManual)
+		blobOID := gitRun(t, api, "rev-parse", repoOf(t, cpBlob, api).Tree+":entry")
+
+		if err := os.Remove(filepath.Join(api, "entry")); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(api, "entry", "nested.txt"), "keep-me\n")
+		cpDir := f.create(TriggerManual)
+		dirRepoBefore := repoOf(t, cpDir, api)
+		dirRefBefore := gitRun(t, api, "rev-parse", repoRef(f.ws.ID, cpDir.ID, dirRepoBefore))
+
+		prev, err := f.svc.PlanRemovePath(api, "entry")
+		if err != nil || prev.Checkpoints != 1 {
+			t.Fatalf("PlanRemovePath(mixed) = (%+v, %v), want 1 checkpoint", prev, err)
+		}
+		res, err := f.svc.RemovePath(api, "entry")
+		if err != nil || res.Checkpoints != 1 || !res.ObjectDeleted {
+			t.Fatalf("RemovePath(mixed) = (%+v, %v), want Checkpoints=1 ObjectDeleted=true", res, err)
+		}
+
+		// Blob checkpoint had `entry` removed and its blob deleted.
+		gotBlobCP, err := f.svc.Get(f.ws.ID, cpBlob.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := gitRun(t, api, "ls-tree", "-r", "--name-only", repoOf(t, gotBlobCP, api).Tree); strings.Contains(out, "entry") {
+			t.Fatalf("blob checkpoint still contains entry: %s", out)
+		}
+		if _, err := gitTry(t, api, "cat-file", "-e", blobOID); err == nil {
+			t.Fatal("removed blob OID still exists")
+		}
+
+		// Dir checkpoint was completely untouched.
+		gotDirCP, err := f.svc.Get(f.ws.ID, cpDir.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirRepoAfter := repoOf(t, gotDirCP, api)
+		dirRefAfter := gitRun(t, api, "rev-parse", repoRef(f.ws.ID, cpDir.ID, dirRepoAfter))
+		if dirRefAfter != dirRefBefore || dirRepoAfter.Commit != dirRepoBefore.Commit || dirRepoAfter.Tree != dirRepoBefore.Tree || dirRepoAfter.UntrackedCount != dirRepoBefore.UntrackedCount {
+			t.Fatalf("dir checkpoint unexpectedly mutated: before=%+v ref=%s after=%+v ref=%s", dirRepoBefore, dirRefBefore, dirRepoAfter, dirRefAfter)
+		}
+	})
 }

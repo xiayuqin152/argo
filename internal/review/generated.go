@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"loom/internal/gitx"
+	"loom/internal/paths"
 )
 
 // Generated files (FT71-02): lock files, vendored and generated code are
@@ -121,16 +122,17 @@ func headerMarks(ctx context.Context, c Compare, files []File, idx []int) map[in
 		return out
 	}
 	if c.Head == "" {
+		var headBuf [generatedHead]byte
 		for _, i := range idx {
-			f, err := os.Open(filepath.Join(c.Repo, files[i].Path))
+			f, err := paths.OpenRegular(filepath.Join(c.Repo, files[i].Path), os.O_RDONLY, 0)
 			if err != nil {
 				continue
 			}
-			if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
-				b, _ := io.ReadAll(io.LimitReader(f, generatedHead))
-				out[i] = generatedMark.Match(b)
+			n, rerr := io.ReadFull(f, headBuf[:])
+			_ = f.Close()
+			if rerr == nil || rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+				out[i] = generatedMark.Match(headBuf[:n])
 			}
-			f.Close()
 		}
 		return out
 	}

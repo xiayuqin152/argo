@@ -615,7 +615,7 @@ func TakeTreeSnapshot() TreeSnapshot {
 		}
 		children[ppid] = append(children[ppid], pid)
 	}
-	return TreeSnapshot{ok: true, children: children}
+	return TreeSnapshot{ok: true, pids: listing.PIDs, children: children}
 }
 
 // Tree returns pid and every descendant from a fresh /proc snapshot.

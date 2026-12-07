@@ -736,8 +736,14 @@ func (m *Meter) History(from, now time.Time, step time.Duration, dim Dimension, 
 }
 
 func (m *Meter) history(from, now time.Time, step time.Duration, dim Dimension, agents AgentLookup, includeModels bool) History {
+	if step <= 0 {
+		step = time.Second
+	}
+	if from.After(now) {
+		from = now
+	}
 	start := from.Truncate(step)
-	n := int(now.Sub(start)/step) + 1
+	n := max(1, int(now.Sub(start)/step)+1)
 	end := start.Add(time.Duration(n) * step)
 	total := make([]float64, n)
 	var lines map[lineID][]float64
@@ -749,7 +755,7 @@ func (m *Meter) history(from, now time.Time, step time.Duration, dim Dimension, 
 	if includeModels {
 		byModel = map[string]*TokenUsage{}
 	}
-	secN := int(now.Sub(start)/time.Second) + 1
+	secN := max(1, int(now.Sub(start)/time.Second)+1)
 	secBuckets := make([]float64, secN)
 	busy := make([]bool, secN)
 	var st Stats

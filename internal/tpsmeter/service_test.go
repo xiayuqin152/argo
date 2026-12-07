@@ -668,3 +668,82 @@ func TestHistoryNamesAgentsBySession(t *testing.T) {
 		})
 	}
 }
+
+func TestHistoryFutureSinceHTTPAndNoDeadlock(t *testing.T) {
+	r := newRig(t, time.Second)
+	write(t, r.path("s.jsonl"), user(50), assistant(59, "m1", "claude-opus-5-5", 900, 0))
+	now := at(59)
+	r.clock.set(now)
+
+	mux := http.NewServeMux()
+	r.svc.Register(mux)
+
+	for _, tc := range []struct {
+		name  string
+		since time.Time
+		step  string
+	}{
+		{"plus2s_across_minute_1s", now.Add(2 * time.Second), "1s"},
+		{"plus2s_across_minute_10s", now.Add(2 * time.Second), "10s"},
+		{"plus2s_across_minute_60s", now.Add(2 * time.Second), "60s"},
+		{"plus1h_1s", now.Add(time.Hour), "1s"},
+		{"plus1h_10s", now.Add(time.Hour), "10s"},
+		{"plus1h_60s", now.Add(time.Hour), "60s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			url := "/api/tps/history?range=1h&step=" + tc.step + "&models=1&since=" + tc.since.Format(time.RFC3339Nano)
+			mux.ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+			}
+			var h History
+			if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
+				t.Fatal(err)
+			}
+			if len(h.Total) != 1 || h.Usage == nil || len(h.Usage.Output) != 1 {
+				t.Fatalf("len(total)=%d usage=%+v, want 1 bucket", len(h.Total), h.Usage)
+			}
+			if h.ByModel == nil {
+				t.Fatal("expected non-nil ByModel")
+			}
+		})
+	}
+
+	// Verify Service.mu is unlocked on panic inside the critical section (no deadlock).
+	var boom atomic.Bool
+	boom.Store(true)
+	origNow := r.svc.now
+	r.svc.now = func() time.Time {
+		if r.svc.mu.TryLock() {
+			r.svc.mu.Unlock()
+		} else if boom.Swap(false) {
+			panic("injected clock panic while mu held")
+		}
+		return origNow()
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected injected panic")
+			}
+		}()
+		r.svc.History(t.Context(), HistoryQuery{Range: time.Hour, Step: time.Second})
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h := r.svc.History(t.Context(), HistoryQuery{Range: time.Hour, Step: time.Second, Models: true})
+		if len(h.Total) == 0 {
+			t.Errorf("empty history after panic recovery")
+		}
+		_ = r.svc.Sources(time.Hour)
+		r.svc.Close()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Service.mu deadlocked after History panic")
+	}
+}

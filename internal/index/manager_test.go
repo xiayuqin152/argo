@@ -839,6 +839,72 @@ func TestSearchSymbolsTieBreakingAndUnicodeContainer(t *testing.T) {
 	}
 }
 
+func TestSearchSymbolsUnicodeQueriesAndSubsequenceBounds(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"notes.md": "# Ⱥ Heading\n# Ⱦ Heading\n# İ Heading\n# K Heading\n# Über Alles\n# CAFÉ Menu\n# prefix_ⱥ_subseq\n# prefix_ⱦ_subseq\n",
+		"u.go":     "package p\nfunc ȺFunc() {}\nfunc ȾFunc() {}\nfunc İFunc() {}\nfunc ÜberFunc() {}\nfunc CAFÉFunc() {}\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"Ⱥ", []string{"ȺFunc", "Ⱥ Heading"}},
+		{"Ⱦ", []string{"ȾFunc", "Ⱦ Heading"}},
+		{"İ", []string{"İFunc", "İ Heading"}},
+		{"K", []string{"K Heading"}},
+		{"Über", []string{"ÜberFunc", "Über Alles"}},
+		{"über", nil}, // ASCII folding only: does not panic
+		{"CAFÉ", []string{"CAFÉFunc", "CAFÉ Menu"}},
+		{"cafÉ", []string{"CAFÉFunc", "CAFÉ Menu"}},
+	} {
+		res, err := m.Symbols(ctx, tc.query, []string{root}, 10)
+		if err != nil {
+			t.Fatalf("Symbols(%q): %v", tc.query, err)
+		}
+		got := make([]string, len(res))
+		for i, r := range res {
+			got[i] = r.Name
+		}
+		for _, w := range tc.want {
+			if !has(got, w) {
+				t.Errorf("Symbols(%q) = %v, missing %q", tc.query, got, w)
+			}
+		}
+	}
+
+	// Direct fuzzyScore / fuzzyScoreMin with mismatched len(q) != len(ql)
+	// (e.g., byte-expanding Unicode ToLower passed directly to subsequenceScore).
+	for _, tc := range []struct {
+		name, q, ql string
+	}{
+		{"x_ⱥ_y", "Ⱥ", strings.ToLower("Ⱥ")},
+		{"x_ⱦ_y", "Ⱦ", strings.ToLower("Ⱦ")},
+		{"x_i̇_y", "İ", strings.ToLower("İ")},
+		{"x_k_y", "K", strings.ToLower("K")},
+	} {
+		s1, ok1 := fuzzyScore(tc.name, tc.q, tc.ql)
+		s2, ok2 := fuzzyScoreMin(tc.name, tc.q, tc.ql, math.MinInt, make([]int, len(tc.ql)))
+		if !ok1 || !ok2 || s1 != s2 {
+			t.Errorf("mismatched q/ql (%q, %q, %q): fuzzyScore=(%d,%v), fuzzyScoreMin=(%d,%v)",
+				tc.name, tc.q, tc.ql, s1, ok1, s2, ok2)
+		}
+	}
+
+	// Verify lowerASCII zero-alloc fast path on already-lowercase strings.
+	if allocs := testing.AllocsPerRun(50, func() {
+		if lowerASCII("hello_café_Ⱥ") != "hello_café_Ⱥ" {
+			t.Fatal("lowerASCII modified lowercase string")
+		}
+	}); allocs != 0 {
+		t.Fatalf("lowerASCII fast path allocs = %v, want 0", allocs)
+	}
+}
+
 func TestDefinitionOrdering(t *testing.T) {
 	own, other := t.TempDir(), t.TempDir()
 	writeFiles(t, own, map[string]string{

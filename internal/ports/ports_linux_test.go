@@ -407,3 +407,110 @@ func TestUnownedRowsDedupeSortAndCap(t *testing.T) {
 		t.Fatalf("total %d rows %d: %+v", total, len(rows), rows[:3])
 	}
 }
+
+func TestParseSocketInodeEdgeCases(t *testing.T) {
+	cases := []struct {
+		in   string
+		want uint64
+		ok   bool
+	}{
+		{"socket:[0]", 0, true},
+		{"socket:[123456]", 123456, true},
+		{"socket:[18446744073709551615]", ^uint64(0), true}, // max uint64
+		{"socket:[18446744073709551616]", 0, false},         // overflow by 1
+		{"socket:[18446744073709551620]", 0, false},         // overflow on *10
+		{"socket:[999999999999999999999]", 0, false},        // huge overflow
+		{"socket:[]", 0, false},                             // empty digits
+		{"socket:[123", 0, false},                           // truncated
+		{"socket:[123]extra", 0, false},                     // trailing bytes
+		{"socket:[12a4]", 0, false},                         // non-digit
+		{"pipe:[12345]", 0, false},                          // wrong prefix
+		{"/dev/null", 0, false},                             // regular path
+		{"", 0, false},                                      // empty
+	}
+	for _, tc := range cases {
+		got, ok := parseSocketInode([]byte(tc.in))
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("parseSocketInode(%q) = (%d, %v), want (%d, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+	sample := []byte("socket:[987654321]")
+	if allocs := testing.AllocsPerRun(100, func() {
+		if v, ok := parseSocketInode(sample); !ok || v != 987654321 {
+			t.Fatalf("got %d %v", v, ok)
+		}
+	}); allocs != 0 {
+		t.Fatalf("parseSocketInode allocs = %v, want 0", allocs)
+	}
+}
+
+func TestScanPlatformDupSocketAndManyNonSocketFDs(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("procfs is unavailable")
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	wantPort := portOf(t, ln)
+
+	// Dup the listening socket FD so the same socket inode appears on two FDs.
+	tcpLn := ln.(*net.TCPListener)
+	rawConn, err := tcpLn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dupFD int = -1
+	var dupErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		dupFD, dupErr = syscall.Dup(int(fd))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if dupErr != nil {
+		t.Fatal(dupErr)
+	}
+	defer syscall.Close(dupFD)
+
+	// Open many non-socket FDs (regular files and pipes) to exercise multi-dirent walking
+	// and ensure non-socket FDs do not break attribution or cause false matches.
+	tmp := t.TempDir()
+	var opened []*os.File
+	defer func() {
+		for _, f := range opened {
+			_ = f.Close()
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		f, err := os.Create(filepath.Join(tmp, fmt.Sprintf("f-%02d.txt", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened = append(opened, f)
+	}
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened = append(opened, rPipe, wPipe)
+
+	got, err := scanPlatform([]int{os.Getpid()})
+	if err != nil {
+		t.Fatalf("scanPlatform(self): %v", err)
+	}
+	matches := 0
+	for _, l := range got[os.Getpid()] {
+		if l.Port == wantPort {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("dup'd listening socket on port %d reported %d times, want 1 (rows=%+v)", wantPort, matches, got[os.Getpid()])
+	}
+
+	// scanAll with an invalid TreeSnapshot must preserve the explicit error.
+	if _, err := scanAll(procid.TreeSnapshot{}); err == nil {
+		t.Fatal("scanAll with invalid TreeSnapshot succeeded, want error")
+	}
+}
