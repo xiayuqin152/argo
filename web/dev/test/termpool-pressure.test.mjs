@@ -21,3 +21,33 @@ test('内存压力：降预算时只释放最久没用的，恢复后不再释�
   pool.add('t30', {});
   assert.equal(released.length, 20);
 });
+
+test('TermPool.reserve(id) pre-evicts to max-1 only for a new entry at capacity, respecting pins', () => {
+  const released = [];
+  const pool = new TermPool({ max: 2, release: (_p, id) => released.push(id) });
+
+  // Below capacity: reserve evicts nothing.
+  pool.add('a', {});
+  pool.reserve('b');
+  assert.deepEqual(released, []);
+  pool.add('b', {});
+  assert.deepEqual(pool.live(), ['b', 'a']);
+
+  // Existing id at capacity: reserve uses max, evicts nothing.
+  pool.reserve('a');
+  assert.deepEqual(released, []);
+  assert.deepEqual(pool.live(), ['b', 'a']);
+
+  // New id at capacity: reserve evicts the oldest unpinned entry ('a') BEFORE add.
+  pool.reserve('c');
+  assert.deepEqual(released, ['a']);
+  assert.deepEqual(pool.live(), ['b']);
+  pool.add('c', {});
+  assert.deepEqual(pool.live(), ['c', 'b']);
+
+  // Pinned oldest entry is skipped in favor of next oldest unpinned entry.
+  pool.pin('b');
+  pool.reserve('d');
+  assert.deepEqual(released, ['a', 'c']);
+  assert.deepEqual(pool.live(), ['b']);
+});

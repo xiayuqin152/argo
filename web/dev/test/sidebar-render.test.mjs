@@ -519,3 +519,184 @@ test('navExtras runs on unmanaged terminal rows, renders badges, and invalidates
   p.render();
   assert.equal(p.row('term-u1').querySelector('.bw-busy'), null);
 });
+
+test('100% cache-hit render skips querySelectorAll(.t-row) and hidden collapsed descendants while preserving mutations, navExtras, justStarted, and word ticks', () => {
+  // Set up parent w0 with collapsed child w1 (which has 3 sessions) and sibling w2.
+  const p = page({ workspaces: 3, sessions: 3 });
+  p.app.workspaces[1].parentId = 'w0';
+  p.app.workspaces[2].parentId = '';
+  p.render();
+
+  // Spy on querySelectorAll('.t-row') across all nodes in tree.
+  let tRowScans = 0;
+  const origQSA = p.Node.prototype.querySelectorAll;
+  p.Node.prototype.querySelectorAll = function (sel) {
+    if (sel === '.t-row') tRowScans++;
+    return origQSA.call(this, sel);
+  };
+  const extraSeenWs = [];
+  p.addAgentRowExtra((a) => { extraSeenWs.push([a.ws, a.run]); return null; }, { nav: true });
+
+  try {
+    // 1. 100% cache-hit render skips querySelectorAll('.t-row') and preserves roving tabIndex.
+    const row0 = p.row('term-0-0');
+    row0.focus();
+    p.render(); // warm tabStopRow after adding navExtra
+    tRowScans = 0;
+    p.reset();
+    p.render();
+    assert.equal(p.created, 0);
+    assert.equal(tRowScans, 0, '100% cache-hit render skips querySelectorAll(.t-row)');
+    assert.equal(row0.tabIndex, 0, 'roving tab stop stays on focused row');
+
+    // 2. Collapsing parent w0 skips navExtras on w0 (collapsed) and skips hidden descendant w1 completely!
+    p.collapse('w0');
+    assert.equal(p.card('w1'), null, 'child w1 is hidden under collapsed parent w0');
+    extraSeenWs.length = 0;
+    tRowScans = 0;
+    p.reset();
+    p.render();
+    assert.equal(tRowScans, 0, 'unchanged render with collapsed parent skips querySelectorAll(.t-row)');
+    assert.equal(extraSeenWs.some(([ws]) => ws === 'w0'), false, 'collapsed workspace skips navExtras when !agentOpen');
+    assert.equal(extraSeenWs.some(([ws]) => ws === 'w1'), false, 'hidden collapsed-parent descendant skips agentItems/navExtras');
+    assert.equal(extraSeenWs.some(([ws]) => ws === 'w2'), true, 'visible expanded workspace still runs navExtras');
+
+    // 3. Hidden descendant w1 transitioning to waiting STILL updates project summary badge (all-member summary in headKey).
+    p.app.agentsByWs.get('w1')[0].state = 'waiting';
+    p.render();
+    assert.match(p.getTree().querySelector('.project-row').getAttribute('aria-label'), /1 等你回答/, 'hidden descendant activity updates project summary');
+
+    // 4. justStarted on collapsed current workspace w0 auto-expands w0 AND reveals its child w1!
+    p.app.agentsByWs.get('w0').push({
+      ...p.app.agentsByWs.get('w0')[0],
+      run: 'run-0-fresh', terminal: 'term-0-fresh', created: new Date().toISOString(),
+    });
+    p.render();
+    assert.ok(p.row('term-0-fresh'), 'justStarted auto-expands collapsed current workspace');
+    assert.ok(p.card('w1'), 'auto-expanding parent w0 also re-computes visibleLineage to reveal child w1');
+
+    // 5. In-place card mutation still invalidates and scheduleWordTick still arms exact timer on cache hit.
+    p.timers.clear();
+    const a2 = p.app.agentsByWs.get('w2')[0];
+    a2.stateStartedAt = new Date(Date.now() - 2 * 60e3).toISOString();
+    a2.busy = { tool: 'Bash', since: new Date(Date.now() - (9 * 60e3 + 50e3)).toISOString() };
+    p.render();
+    p.reset();
+    p.timers.clear();
+    p.render();
+    assert.equal(p.created, 0);
+    const delays = [...p.timers.values()].map((t) => t.ms);
+    assert.ok(delays.some((ms) => ms > 0 && ms <= 15000), `word tick remains armed on 100% cache hit, got ${JSON.stringify(delays)}`);
+  } finally {
+    p.Node.prototype.querySelectorAll = origQSA;
+  }
+});
+
+test('multi-host toggleWorkspace collapses remote parent workspace independently without affecting focused host colliding ID', () => {
+  const catalogs = new Map([
+    ['remote-b', {
+      projects: [{ id: 'p', name: 'Remote Project', path: '/remote' }],
+      workspaces: [
+        { id: 'w0', projectId: 'p', parentId: '', name: 'Remote Parent', path: '/remote/w0', roots: [] },
+        { id: 'w1', projectId: 'p', parentId: 'w0', name: 'Remote Child', path: '/remote/w1', roots: [] },
+      ],
+    }],
+  ]);
+  const multi = page({
+    workspaces: 2, sessions: 1,
+    hosts: [
+      { id: 'host', name: 'Local Host', kind: 'local', online: true },
+      { id: 'remote-b', name: 'Remote Host', kind: 'remote', online: true },
+    ],
+    catalogs,
+  });
+  multi.app.workspaces[1].parentId = 'w0';
+  multi.render();
+
+  const localChild = () => multi.getTree().querySelector('[data-ws-card-host="host"][data-ws-card="w1"]');
+  const remoteChild = () => multi.getTree().querySelector('[data-ws-card-host="remote-b"][data-ws-card="w1"]');
+  const remoteParentRow = () => multi.getTree().querySelector('[data-ws-card-host="remote-b"][data-ws-card="w0"] .ws-row');
+  const localParentRow = () => multi.getTree().querySelector('[data-ws-card-host="host"][data-ws-card="w0"] .ws-row');
+
+  assert.ok(localChild() && remoteChild(), 'both local and remote child workspaces initially visible');
+  assert.equal(remoteParentRow().getAttribute('aria-expanded'), 'true');
+  assert.equal(localParentRow().getAttribute('aria-expanded'), 'true');
+
+  // Toggle remote host's parent workspace w0 via its wired row._toggle(): ONLY remote-b collapses!
+  remoteParentRow()._toggle();
+  assert.equal(remoteChild(), null, 'remote child hidden after toggling remote parent w0');
+  assert.ok(localChild(), 'local child with colliding parent ID w0 stays expanded');
+  assert.equal(remoteParentRow().getAttribute('aria-expanded'), 'false');
+  assert.equal(localParentRow().getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(JSON.parse(multi.storage.getItem('loom.sidebar.workspaces.collapsed:remote-b')), ['w0']);
+  assert.equal(multi.storage.getItem('loom.sidebar.workspaces.collapsed:host'), null, 'focused host collapsed storage untouched');
+
+  // Expanding remote parent w0 restores remote child.
+  remoteParentRow()._toggle();
+  assert.ok(remoteChild(), 'remote child restored after second toggle');
+  assert.deepEqual(JSON.parse(multi.storage.getItem('loom.sidebar.workspaces.collapsed:remote-b')), []);
+});
+
+test('self-notes.js caches parsed notes by raw localStorage string and invalidates on save and storage events', () => {
+  const selfNotesSrc = read('self-notes.js');
+  const modelSrc = read('self-notes-model.js');
+  let raw = JSON.stringify({ v: 1, agents: { 'r1': { text: 'remember me', at: 1 } }, tasks: {} });
+  let parseCount = 0;
+  let storageHandler = null;
+  const navFns = [];
+  const localStorage = {
+    getItem: (k) => (k === 'loom.selfNotes' ? raw : null),
+    setItem: (k, v) => { if (k === 'loom.selfNotes') raw = v; },
+  };
+  const store = {
+    get: (k, def) => {
+      const s = localStorage.getItem(k);
+      if (s == null) return def;
+      parseCount++;
+      return JSON.parse(s);
+    },
+    set: (k, v) => { localStorage.setItem(k, JSON.stringify(v)); return true; },
+    reject() {},
+  };
+  const ctx = vm.createContext({
+    localStorage,
+    store,
+    window: { addEventListener: (ev, fn) => { if (ev === 'storage') storageHandler = fn; } },
+    h: (_sel, attrs) => ({ attrs }),
+    icon: () => null,
+    bus: { on() {}, emit() {} },
+    toast() {},
+    promptDialog: async () => null,
+    app: { workspaces: [] },
+    addAgentRowExtra: (fn) => navFns.push(fn),
+    extendSidebar() {},
+    renderSoon() {},
+  });
+  vm.runInContext(
+    script(modelSrc).replace('function readNotes(', 'function readStored(') + '\n'
+    + script(selfNotesSrc)
+    + '\nthis.__save = save; this.__readNotes = readNotes;',
+    ctx,
+  );
+  assert.equal(navFns.length, 1);
+  // 100 repeated navExtra reads with unchanged localStorage raw string perform only 1 JSON.parse.
+  for (let i = 0; i < 100; i++) {
+    const res = navFns[0]({ run: 'r1', title: 'Agent' });
+    assert.equal(res?.label, '留言：remember me');
+  }
+  assert.equal(parseCount, 1, '100 reads against unchanged raw localStorage string parse only once');
+
+  // save() invalidates cache so next read sees the new note immediately.
+  ctx.__save({ v: 1, agents: { r1: { text: 'updated note', at: 2 } }, tasks: {} });
+  assert.equal(navFns[0]({ run: 'r1', title: 'Agent' })?.label, '留言：updated note');
+  assert.equal(parseCount, 2);
+  // Subsequent reads hit cache again.
+  for (let i = 0; i < 20; i++) assert.equal(navFns[0]({ run: 'r1', title: 'Agent' })?.label, '留言：updated note');
+  assert.equal(parseCount, 2);
+
+  // External tab change + storage event invalidates cache and picks up the new note.
+  raw = JSON.stringify({ v: 1, agents: { r1: { text: 'from other tab', at: 3 } }, tasks: {} });
+  storageHandler({ key: 'loom.selfNotes' });
+  assert.equal(navFns[0]({ run: 'r1', title: 'Agent' })?.label, '留言：from other tab');
+  assert.equal(parseCount, 3);
+});

@@ -579,3 +579,213 @@ test('images.js viewImage supports /api/ and blob: file.url with leafUrl and rej
   await assert.rejects(viewImage({ url: 'javascript:alert(1)' }), /无效的图片/);
   await assert.rejects(viewImage({ url: 'https://evil.example/a.png' }), /无效的图片/);
 });
+
+test('AgentRail armHint during syncing/null term shows hint on TermFlow.ready(), and reveal rAF cancels on jumpTo/step-bottom/dispose', async () => {
+  const [railSrc, modelSrc, utilSrc, deliveryModelSrc, termSrc] = await Promise.all([
+    readJs('agentrail.js'), readJs('agentrail-model.js'), readJs('util.js'), readJs('delivery-model.js'), readJs('terminals.js'),
+  ]);
+  const dom = createDOM();
+  Object.defineProperties(dom.Node.prototype, {
+    firstChild: { get() { return this.childNodes[0] || null; } },
+    lastChild: { get() { return this.childNodes[this.childNodes.length - 1] || null; } },
+    nextSibling: { get() { const p = this.parentNode; if (!p) return null; const i = p.childNodes.indexOf(this); return i >= 0 ? (p.childNodes[i + 1] || null) : null; } },
+    nodeValue: { get() { return this._text; }, set(v) { this._text = String(v); } },
+    attributes: { get() { return [...this.attrs.entries()].map(([name, value]) => ({ name, localName: name, namespaceURI: null, value })); } },
+  });
+  dom.Node.prototype.getAttributeNS = function (_ns, name) { return this.getAttribute(name); };
+  dom.Node.prototype.setAttributeNS = function (_ns, name, value) { this.setAttribute(name, value); };
+  dom.Node.prototype.removeAttributeNS = function (_ns, name) { this.removeAttribute(name); };
+  dom.Node.prototype.hasAttributeNS = function (_ns, name) { return this.attrs.has(name); };
+  dom.Node.prototype.insertBefore = function (node, ref) {
+    if (node.parentNode) node.remove();
+    node.parentNode = this;
+    const idx = ref ? this.childNodes.indexOf(ref) : -1;
+    if (idx < 0) this.childNodes.push(node);
+    else this.childNodes.splice(idx, 0, node);
+    return node;
+  };
+  dom.Node.prototype.removeChild = function (node) {
+    const idx = this.childNodes.indexOf(node);
+    if (idx >= 0) { this.childNodes.splice(idx, 1); node.parentNode = null; }
+    return node;
+  };
+  dom.Node.prototype.hasAttribute = function (name) { return this.attrs.has(name); };
+
+  const timers = new Map();
+  let timerSeq = 0;
+  const rafs = new Map();
+  let rafSeq = 0;
+  const cancelledRafs = [];
+  const context = vm.createContext({
+    console,
+    document: dom.document,
+    Node: dom.Node,
+    Element: dom.Element,
+    window: { addEventListener() {} },
+    navigator: { platform: 'Linux', userAgent: 'Node' },
+    setTimeout: (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+    AbortController,
+    requestAnimationFrame: (cb) => { const id = ++rafSeq; rafs.set(id, cb); return id; },
+    cancelAnimationFrame: (id) => { cancelledRafs.push(id); rafs.delete(id); },
+  });
+  const fakeApi = {
+    agent: async () => ({
+      notModified: false, etag: '"e1"',
+      data: { userTurns: [
+        { id: 'u1:1', nativeId: 'u1', offset: 0, text: 'first prompt' },
+        { id: 'u2:1', nativeId: 'u2', offset: 120, text: 'second prompt' },
+      ] },
+    }),
+  };
+  const modules = new Map();
+  async function load(specifier) {
+    if (modules.has(specifier)) return modules.get(specifier);
+    let mod;
+    if (specifier === './agentrail.js') mod = new vm.SourceTextModule(railSrc, { context, identifier: jsPath('agentrail.js') });
+    else if (specifier === './agentrail-model.js') mod = new vm.SourceTextModule(modelSrc, { context, identifier: jsPath('agentrail-model.js') });
+    else if (specifier === './util.js') mod = new vm.SourceTextModule(utilSrc, { context, identifier: jsPath('util.js') });
+    else if (specifier === './delivery-model.js') mod = new vm.SourceTextModule(deliveryModelSrc, { context, identifier: jsPath('delivery-model.js') });
+    else if (specifier === './state.js') mod = new vm.SyntheticModule(['app'], function () { this.setExport('app', { wsId: 'ws-1' }); }, { context });
+    else if (specifier === './api.js') mod = new vm.SyntheticModule(['apiFor'], function () { this.setExport('apiFor', () => fakeApi); }, { context });
+    else if (specifier === './host-client.js') mod = new vm.SyntheticModule(['activeHostID'], function () { this.setExport('activeHostID', () => 'host-1'); }, { context });
+    else if (specifier === './clipboard.js') mod = new vm.SyntheticModule(['copyText'], function () { this.setExport('copyText', () => {}); }, { context });
+    else if (specifier === './commands.js') mod = new vm.SyntheticModule(['shortcutOf'], function () { this.setExport('shortcutOf', () => '⌘↑'); }, { context });
+    else if (specifier === './perf.js') mod = new vm.SyntheticModule(['count'], function () { this.setExport('count', () => {}); }, { context });
+    else if (specifier === './linkage.js') mod = new vm.SyntheticModule(['bracketed'], function () { this.setExport('bracketed', (s) => s); }, { context });
+    else if (specifier === './drop-format.js') mod = new vm.SyntheticModule(['fmtBytes', 'mention'], function () { this.setExport('fmtBytes', () => ''); this.setExport('mention', (p) => p); }, { context });
+    else if (specifier === './usage.js') mod = new vm.SyntheticModule(['dayClock'], function () { this.setExport('dayClock', () => ''); }, { context });
+    else if (specifier === './clip-model.js') mod = new vm.SyntheticModule(['PASTE_IMAGE_TYPES'], function () { this.setExport('PASTE_IMAGE_TYPES', []); }, { context });
+    else {
+      const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const all = [railSrc, modelSrc, utilSrc, deliveryModelSrc].join('\n');
+      const names = [...new Set([...all.matchAll(new RegExp(`(?:import|export)\\s+\\{([^}]+)\\}\\s+from\\s+'${escaped}'`, 'g'))]
+        .flatMap((m) => m[1].split(',').map((n) => n.trim().split(/\s+as\s+/)[0]).filter(Boolean)))];
+      mod = new vm.SyntheticModule(names, function () { for (const n of names) this.setExport(n, () => ''); }, { context });
+    }
+    modules.set(specifier, mod);
+    if (mod instanceof vm.SourceTextModule) await mod.link(load);
+    return mod;
+  }
+  const railMod = await load('./agentrail.js');
+  await railMod.evaluate();
+  const { AgentRail } = railMod.namespace;
+
+  const paneEl = dom.document.createElement('div');
+  const hostEl = dom.document.createElement('div');
+  hostEl.clientHeight = 400;
+  paneEl.clientWidth = 500;
+  paneEl.append(hostEl);
+  dom.document.body.append(paneEl);
+
+  const pane = {
+    id: 'term-a1', ws: 'ws-1', hostID: 'host-1', agent: { run: 'run-1' },
+    floating: false, syncing: true, term: null, released: false,
+    el: paneEl, host: hostEl, chat: null, info: {},
+    sock: { open: true },
+    inputGeometry: () => ({}),
+    refit() {}, sendViewerReady() {}, showResync() {}, focus() {},
+  };
+  const rail = new AgentRail(pane);
+  pane.rail = rail;
+  await flush();
+  assert.equal(rail.turns.length, 2);
+
+  // 1. armHint while syncing=true and term=null must not attach hooks or arm timer yet.
+  rail.armHint();
+  assert.ok(rail.hintUntil > 0);
+  assert.equal(rail.termHooks.length, 0);
+  assert.equal(rail.hintCheck, 0);
+
+  // Create live term with two user prompts above viewport (rows 5 & 15; viewport at baseY=30..39).
+  const scrollLog = [];
+  const dataListeners = [];
+  const lines = Array.from({ length: 40 }, (_, i) =>
+    i === 5 ? '❯ first prompt' : i === 15 ? '❯ second prompt' : `output line ${i}`);
+  let stickViewport = false;
+  const buf = {
+    type: 'normal', length: lines.length, baseY: 30, viewportY: 30, cursorY: 9,
+    getLine: (i) => ({ isWrapped: false, translateToString: () => lines[i] }),
+  };
+  const term = {
+    cols: 80, rows: 10,
+    buffer: { active: buf, onBufferChange: () => ({ dispose() {} }) },
+    onWriteParsed: () => ({ dispose() {} }),
+    onScroll: () => ({ dispose() {} }),
+    onData: (fn) => { dataListeners.push(fn); return { dispose() {} }; },
+    onResize: () => ({ dispose() {} }),
+    scrollToLine(y) { scrollLog.push(['line', y]); if (!stickViewport) buf.viewportY = y; },
+    scrollToBottom() { scrollLog.push(['bottom']); buf.viewportY = buf.baseY; },
+    scrollToTop() { scrollLog.push(['top']); buf.viewportY = 0; },
+    registerMarker: () => ({ dispose() {} }),
+    registerDecoration: () => ({ onRender() {}, dispose() {} }),
+  };
+  pane.term = term;
+
+  // Replay DA/DSR onData before ready() cannot cancel the armed hint because hooks are not attached while syncing.
+  for (const fn of dataListeners) fn('\x1b[?1;2c');
+  assert.ok(rail.hintUntil > 0);
+
+  // Execute the production TermFlow.ready() callback from terminals.js.
+  const readyStart = termSrc.indexOf('      ready: () => {');
+  const readyEnd = termSrc.indexOf('    });\n    this.parsedVersion =', readyStart);
+  assert.ok(readyStart > 0 && readyEnd > readyStart, 'TermFlow.ready section found');
+  const readyFn = vm.runInNewContext(`(function () { return ({ ${termSrc.slice(readyStart, readyEnd)} }).ready; })`, { bgPump() {}, term }).call(pane);
+  readyFn();
+
+  assert.equal(pane.syncing, false);
+  assert.equal(rail.termRef, term, 'ready() attaches term hooks via scheduleHintCheck()');
+  assert.ok(rail.hintCheck !== 0, 'ready() schedules hintCheck timer');
+
+  // Fire the 250ms hintCheck timer -> hint button appears!
+  const hintTimer = timers.get(rail.hintCheck);
+  timers.delete(rail.hintCheck);
+  hintTimer.fn();
+  assert.ok(rail.hintEl && rail.hintEl.hidden === false, 'read-from-start hint shown after replay ready()');
+
+  // hideHint cancels any pending hintCheck timer cleanly.
+  rail.armHint();
+  assert.ok(rail.hintCheck !== 0);
+  const armedId = rail.hintCheck;
+  rail.hideHint();
+  assert.equal(rail.hintCheck, 0);
+  assert.equal(timers.has(armedId), false, 'hideHint clears pending hintCheck timer');
+
+  // 2. Rapid jumpTo -> jumpTo cancels stale reveal rAF so old target cannot fight new target.
+  stickViewport = true;
+  buf.viewportY = 30;
+  scrollLog.length = 0;
+  cancelledRafs.length = 0;
+  rail.jumpTo(5);
+  const firstRaf = rail.revealRaf;
+  assert.ok(firstRaf > 0);
+  rail.jumpTo(15);
+  assert.ok(cancelledRafs.includes(firstRaf), 'second jumpTo cancels first reveal rAF');
+  assert.equal(rafs.size, 1);
+  // Drain current reveal rAF once: only row 15 is retried, never row 5.
+  const [, cb15] = [...rafs][0];
+  rafs.clear();
+  cb15();
+  assert.deepEqual(scrollLog, [['line', 5], ['line', 15], ['line', 15]]);
+
+  // 3. step(+1) hitting bottom cancels pending reveal rAF so viewport is not pulled back up.
+  stickViewport = false;
+  buf.viewportY = 15;
+  scrollLog.length = 0;
+  assert.equal(rail.step(1), true);
+  assert.equal(rail.revealRaf, 0, 'step(+1) to bottom cancels reveal rAF');
+  assert.equal(rafs.size, 0);
+  assert.equal(buf.viewportY, 30);
+
+  // 4. dispose() cancels pending reveal rAF and ignores any already-captured callback.
+  stickViewport = true;
+  rail.jumpTo(5);
+  const capturedCb = [...rafs.values()][0];
+  const dispRaf = rail.revealRaf;
+  scrollLog.length = 0;
+  rail.dispose();
+  assert.ok(cancelledRafs.includes(dispRaf), 'dispose cancels reveal rAF');
+  assert.equal(rail.revealRaf, 0);
+  capturedCb();
+  assert.deepEqual(scrollLog, [], 'stale reveal callback is a no-op after dispose');
+});

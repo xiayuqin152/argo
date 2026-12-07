@@ -390,17 +390,22 @@ export function morph(parent, next, opts = {}) {
   const frozen = opts.freeze === 'all' && !!target;
   const rawActive = document.activeElement;
   const active = rawActive && parent.contains(rawActive) ? rawActive : null;
-  // Frozen, nothing leaves `fresh`, so the release can morph from it again.
-  const plan = frozen
-    ? (reconcile(parent, fresh, hold, active, true, null), fresh)
-    : reconcile(parent, fresh, hold, active, false, target);
-  if (plan) {
-    parent._morph = plan;
-    held.set(parent, { ...opts, hold });
-    if (hold === 'hover' && hoverTarget) armHoverTimer();
-  } else if (held.delete(parent)) {
-    parent._morph = undefined;
-    if (!held.size) clearHoverTimer();
+  if (frozen) {
+    // Frozen, nothing leaves `fresh`, so the release can morph from it again.
+    if (reconcile(parent, fresh, hold, active, true, null)) {
+      parent._morph = fresh;
+      held.set(parent, { ...opts, hold });
+      if (hold === 'hover' && hoverTarget) armHoverTimer();
+    } else if (held.delete(parent)) {
+      parent._morph = undefined;
+      if (!held.size) clearHoverTimer();
+    }
+  } else {
+    reconcile(parent, fresh, hold, active, false, target);
+    if (held.has(parent)) {
+      held.set(parent, { ...opts, hold });
+      if (hold === 'hover' && hoverTarget) armHoverTimer();
+    }
   }
   return Array.from(parent.childNodes);
 }
@@ -438,9 +443,9 @@ const kind = (n) => (n.nodeType === 1 ? n.tagName : n.nodeName);
 
 // Morphs the children of `parent` into `fresh`. Each container level receives
 // the active pointer target only if it contains it, so the order is held at
-// every level the pointer is in; the return value is the full order to apply
-// when the hold ends (null when nothing was held). `frozen` only patches
-// matched pairs, all the way down, and shells the rest.
+// every level the pointer is in; returns true when any structural mutation at
+// this level or a descendant was deferred until hold release. `frozen` only
+// patches matched pairs, all the way down, and shells the rest.
 function reconcile(parent, fresh, hold, active, frozen, target) {
   const olds = Array.from(parent.childNodes);
   const current = new Set(olds);
@@ -459,19 +464,18 @@ function reconcile(parent, fresh, hold, active, frozen, target) {
     keys[i] = k;
   }
   if (olds.length === 0) {
-    if (!frozen) {
-      for (let i = 0; i < fresh.length; i++) {
-        const n = fresh[i];
-        buildSubtree(n);
-        count(n.parentNode === parent ? 'morph.moved' : 'morph.created');
-        parent.insertBefore(n, null);
-      }
-      if (held.delete(parent)) {
-        parent._morph = undefined;
-        if (!held.size) clearHoverTimer();
-      }
+    if (frozen) return fresh.length > 0;
+    for (let i = 0; i < fresh.length; i++) {
+      const n = fresh[i];
+      buildSubtree(n);
+      count(n.parentNode === parent ? 'morph.moved' : 'morph.created');
+      parent.insertBefore(n, null);
     }
-    return null;
+    if (held.delete(parent)) {
+      parent._morph = undefined;
+      if (!held.size) clearHoverTimer();
+    }
+    return false;
   }
   const targetChild = !frozen && target ? childContaining(parent, target) : null;
   const activeChild = active ? childContaining(parent, active) : null;
@@ -490,6 +494,7 @@ function reconcile(parent, fresh, hold, active, frozen, target) {
       if (q) q.list.push(o); else loose.set(k, { list: [o], head: 0 });
     }
   }
+  let childDeferred = false;
   for (let i = 0; i < fresh.length; i++) {
     if (match[i]) continue;
     const n = fresh[i];
@@ -505,17 +510,24 @@ function reconcile(parent, fresh, hold, active, frozen, target) {
     }
     if (!o) continue;
     match[i] = o; taken.add(o);
-    patch(o, n, o === activeChild ? active : null, hold, frozen, o === targetChild ? target : null);
+    if (patch(o, n, o === activeChild ? active : null, hold, frozen, o === targetChild ? target : null)) childDeferred = true;
   }
   if (frozen) {
     for (let i = 0; i < olds.length; i++) if (!taken.has(olds[i])) shell(olds[i]);
-    return null;
+    let localDeferred = olds.length !== fresh.length;
+    if (!localDeferred) {
+      for (let i = 0; i < fresh.length; i++) {
+        if (match[i] !== olds[i]) { localDeferred = true; break; }
+      }
+    }
+    return localDeferred || childDeferred;
   }
 
   const plan = new Array(fresh.length);
   for (let i = 0; i < fresh.length; i++) plan[i] = match[i] || fresh[i];
   let want = plan;
   const pin = targetChild ? olds.indexOf(targetChild) : -1;
+  let localDeferred = false;
   if (pin >= 0) {
     // Held: the head keeps its order, dropped nodes in it turn into shells, and
     // new nodes the data puts above the last head node wait for the release.
@@ -525,6 +537,7 @@ function reconcile(parent, fresh, hold, active, frozen, target) {
     for (let i = 0; i < plan.length; i++) { if (inHead.has(plan[i])) cut = i; }
     for (let i = 0; i < head.length; i++) if (!taken.has(head[i])) shell(head[i]);
     want = head.concat(plan.filter((n, i) => !inHead.has(n) && (match[i] || i > cut)));
+    localDeferred = want.length !== plan.length || want.some((n, i) => n !== plan[i]);
   }
 
   let sameAll = want.length === olds.length;
@@ -569,10 +582,11 @@ function reconcile(parent, fresh, hold, active, frozen, target) {
       ref = n;
     }
   }
-  // Each pinned level registers itself: a release replay of the top morph
-  // matches the kept child containers as current nodes without patching them,
-  // so every level needs its own entry to replay its own last order.
-  if (pin >= 0) {
+  // Each pinned level registers itself only when it actually deferred a
+  // structural change: a release replay of the top morph matches kept child
+  // containers as current nodes without patching them, so every level that
+  // deferred changes needs its own entry to replay its last order.
+  if (localDeferred) {
     parent._morph = plan;
     held.set(parent, { hold });
     if (hold === 'hover' && hoverTarget) armHoverTimer();
@@ -580,7 +594,7 @@ function reconcile(parent, fresh, hold, active, frozen, target) {
     parent._morph = undefined;
     if (!held.size) clearHoverTimer();
   }
-  return pin >= 0 ? plan : null;
+  return localDeferred || childDeferred;
 }
 
 // The current children of `want` that keep their place: the longest run that is
@@ -626,7 +640,7 @@ function inOrder(want, olds, forced) {
 function patch(o, n, active, hold, frozen, target) {
   if (o.nodeType !== 1) {
     if (o.nodeValue !== n.nodeValue) { o.nodeValue = n.nodeValue; count('morph.patched'); }
-    return;
+    return false;
   }
   if (o._key !== undefined || n._key !== undefined) o._key = n._key;
   if (o._x !== undefined || n._x !== undefined) o._x = n._x;
@@ -649,7 +663,7 @@ function patch(o, n, active, hold, frozen, target) {
   }
   if (FIELD_TAGS.has(o.tagName)) return;
   const sameChildren = n._childrenSignature !== undefined && o._childrenSignature === n._childrenSignature;
-  if (sameChildren) return;
+  if (sameChildren) return false;
   o._childrenSignature = undefined;
   buildChildren(n);
   const oKids = o.childNodes;
@@ -659,21 +673,22 @@ function patch(o, n, active, hold, frozen, target) {
       o._morph = undefined;
       if (!held.size) clearHoverTimer();
     }
-    o._childrenSignature = frozen ? undefined : n._childrenSignature;
-    return;
+    o._childrenSignature = n._childrenSignature;
+    return false;
   }
   if (!held.has(o) && !target && oKids.length === 1 && nKids.length === 1) {
     const o0 = oKids[0], n0 = nKids[0];
     if (o0.nodeType === 3 && n0.nodeType === 3 && o0._key === undefined && n0._key === undefined) {
       if (o0 !== n0) patch(o0, n0, null, hold, frozen, null);
-      o._childrenSignature = frozen ? undefined : n._childrenSignature;
-      return;
+      o._childrenSignature = n._childrenSignature;
+      return false;
     }
   }
   // Frozen overrides per-level pinning; otherwise each level pins around the
   // pointer target it contains itself (the wall's group/grid nesting).
-  const plan = reconcile(o, Array.from(nKids), hold, active, frozen, target);
-  o._childrenSignature = frozen || plan ? undefined : n._childrenSignature;
+  const deferred = reconcile(o, Array.from(nKids), hold, active, frozen, target);
+  o._childrenSignature = deferred ? undefined : n._childrenSignature;
+  return deferred;
 }
 
 function handlers(o, n) {
@@ -789,6 +804,7 @@ const P = {
   check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
   circleCheck: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
   circleCheckFilled: '<circle cx="12" cy="12" r="9.5" fill="currentColor" stroke="none"/><path d="m8.2 12.2 2.4 2.4 5.2-5.2" stroke="var(--sidebar-row-surface, var(--card))" stroke-width="2.4"/>',
+  circleCheckSoft: '<circle cx="12" cy="12" r="9.25" fill="currentColor" fill-opacity="0.12" stroke-opacity="0.62" stroke-width="1.9"/><path d="m8.3 12.2 2.4 2.4 5-5.1" stroke-width="2.2"/>',
   pause: '<path d="M8.5 6v12M15.5 6v12"/>',
   warn: '<path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4.2M12 17.2v.1"/>',
   more: '<circle cx="5.5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18.5" cy="12" r="1"/>',

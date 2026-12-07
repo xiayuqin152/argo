@@ -342,3 +342,70 @@ test('host buses keep subscriptions and retirements on their own transport', () 
   assert.equal(sa.sent.at(-1).type, 'unsubscribe');
   assert.equal(p.feedIsOpen('watch'), true, 'leaving A keeps B subscribed');
 });
+
+test('transport disconnect clears feed stableTimer and retryTimer', () => {
+  const p = page();
+  p.subscribeFeed('background', 'w1', {}, p.handlers('background'));
+  p.subscribeFeed('browser', 'w1', {}, p.handlers('browser'));
+  p.sock().up();
+
+  // background fails once (1/3) and resubscribes after 1s -> stableTimer is now armed for 5s.
+  p.fail('background', 'w1', 'overflow');
+  p.advance(1000);
+  assert.equal(p.eventsInfo().feeds.find((f) => f.src === 'background').failures, 1);
+
+  // browser fails once -> retryTimer is armed for 1s.
+  p.fail('browser', 'w1', 'overflow');
+  assert.equal(p.eventsInfo().feeds.find((f) => f.src === 'browser').retrying, true);
+
+  // Transport disconnects while background's stableTimer and browser's retryTimer are armed.
+  p.sock().down('retry', '已断开');
+  assert.equal(p.eventsInfo().feeds.find((f) => f.src === 'browser').retrying, false, 'disconnect clears feed retryTimer');
+
+  // Advancing past STABLE_CONNECTION_MS while disconnected must NOT reset background's failure budget.
+  p.advance(10_000);
+  assert.equal(p.eventsInfo().feeds.find((f) => f.src === 'background').failures, 1, 'disconnect cleared feed stableTimer so disconnected time cannot reset cycle');
+});
+
+test('reentrant onOpen subscribe/unsubscribe neither subscribes removed feeds nor double-subscribes new feeds', () => {
+  const p = page();
+  const cStates = [];
+  const bStates = [];
+  p.subscribeFeed('a', 'w1', {}, {
+    onState: (state) => {
+      if (state === 'open') {
+        p.unsubscribeFeed('b');
+        p.subscribeFeed('c', 'w1', {}, { onState: (s) => cStates.push(s) });
+      }
+    },
+  });
+  p.subscribeFeed('b', 'w1', {}, { onState: (s) => bStates.push(s) });
+  p.sock().sent.length = 0;
+
+  p.sock().up();
+  const subs = p.subscribes().map((m) => m.src);
+  assert.deepEqual(subs, ['a', 'c'], 'removed feed b is skipped and newly added feed c is subscribed exactly once');
+  assert.equal(bStates.includes('open'), false, 'unsubscribed feed b never receives open');
+  assert.deepEqual(cStates, ['open'], 'newly subscribed feed c receives open once');
+});
+
+test('sendSubscribe checks sock.send return value before arming stableTimer or notifying open', () => {
+  const p = page();
+  p.subscribeFeed('background', 'w1', {}, p.handlers('background'));
+  p.sock().up();
+  // Spend 1 failure so we can detect whether stableTimer incorrectly resets cycle.
+  p.fail('background', 'w1', 'overflow');
+  p.advance(1000);
+  assert.equal(p.eventsInfo().feeds.find((f) => f.src === 'background').failures, 1);
+  p.sock().down('retry');
+
+  // Next open has sock.send returning false (dropping socket): must not notify open or arm stableTimer.
+  const origSend = p.sock().send.bind(p.sock());
+  p.sock().send = () => false;
+  const statesBefore = p.log.background.states.length;
+  p.sock().up();
+  assert.equal(p.log.background.states.length, statesBefore, 'failed sock.send does not notify open');
+  p.advance(10_000);
+  assert.equal(p.eventsInfo().feeds.find((f) => f.src === 'background').failures, 1, 'failed sock.send does not arm stableTimer');
+  p.sock().send = origSend;
+});

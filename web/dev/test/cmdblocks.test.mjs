@@ -762,3 +762,51 @@ test('handoff click: a command that ended while the menu was open is handled by 
   assert.deepEqual(await click(), ['这条命令失败时会交给负责这个分支的 Agent', '']);
   assert.deepEqual(sets, [[4, true], [4, true], [4, true], [4, true], [4, true]]);
 });
+
+test('reveal(seq): validates term, normal buffer, block state, and live anchor line before scrolling or selecting', () => {
+  const p = fakePane();
+  const b = blocksWith(p);
+  const mk = (line, isDisposed = false) => ({ marker: { line, isDisposed }, x: 0 });
+  b.recs.set(1, { b: { seq: 1, state: 'done', exit: 0 }, marks: { prompt: mk(12) } });
+  b.recs.set(2, { b: { seq: 2, state: 'done', exit: 0 }, marks: { prompt: mk(0) } });
+  b.recs.set(3, { b: { seq: 3, state: 'done', exit: 1 }, marks: { prompt: mk(-1, true), start: mk(7) } });
+  b.recs.set(4, { b: { seq: 4, state: 'done', exit: 1 }, marks: { prompt: mk(-1, true), start: mk(-1, true) } });
+  b.recs.set(5, { b: { seq: 5, state: 'done', exit: 0 }, marks: {} });
+  b.recs.set(6, { b: { seq: 6, state: 'prompt' }, marks: { prompt: mk(15) } });
+
+  // Valid anchored block with line > 0.
+  assert.equal(b.reveal(1), true);
+  assert.equal(b.sel, 1);
+  assert.equal(p.term.scrolled, 11);
+
+  // Valid anchored block at line === 0 clamps scrollToLine to 0.
+  assert.equal(b.reveal(2), true);
+  assert.equal(b.sel, 2);
+  assert.equal(p.term.scrolled, 0);
+
+  // Prompt disposed -> falls back to live start anchor.
+  assert.equal(b.reveal(3), true);
+  assert.equal(b.sel, 3);
+  assert.equal(p.term.scrolled, 6);
+
+  // Evicted / disposed / missing / unknown / prompt blocks return false without scrolling or changing sel.
+  p.term.scrolled = null;
+  assert.equal(b.reveal(4), false, 'disposed markers');
+  assert.equal(b.reveal(5), false, 'unplaced pre-replay markers');
+  assert.equal(b.reveal(999), false, 'unknown seq');
+  assert.equal(b.reveal(6), false, 'prompt block');
+  assert.equal(b.sel, 3, 'failed reveals preserve prior selection');
+  assert.equal(p.term.scrolled, null, 'failed reveals never scroll to top');
+
+  // Alternate screen TUI returns false without scrolling or changing sel.
+  p.term.buffer.active.type = 'alternate';
+  assert.equal(b.reveal(1), false, 'alternate screen');
+  assert.equal(b.sel, 3);
+  assert.equal(p.term.scrolled, null);
+  p.term.buffer.active.type = 'normal';
+
+  // Null term (released LRU pane) returns false without throwing.
+  p.term = null;
+  assert.equal(b.reveal(1), false, 'null term');
+  assert.equal(b.sel, 3);
+});

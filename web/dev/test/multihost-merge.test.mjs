@@ -94,7 +94,7 @@ test('mutating requests after a wait are pinned to their host', () => {
     'network-settings.js': ['networkProxy', 'testNetworkProxy', 'setNetworkProxy', 'gatewayRefusals', 'unbanGateway'],
     'digest.js': ['digest', 'digestSettings', 'notifyTargets', 'updateDigestSettings'],
     // L1 (review_bmerge): dialogs and sections send to the host they were opened for.
-    'checkpoints.js': ['createCheckpoint', 'checkpoints', 'updateCheckpointNote', 'compareCheckpoint', 'checkpointPlan', 'restoreCheckpoint'],
+    'checkpoints.js': ['createCheckpoint', 'checkpoints', 'updateCheckpointNote', 'compareCheckpoint', 'checkpointPlan', 'restoreCheckpoint', 'removeCheckpointPath', 'gcRepo'],
     'quickcommands.js': ['reorderQuickCommands', 'deleteQuickCommand', 'updateQuickCommand', 'createQuickCommand'],
     'scheduled.js': ['updateScheduledTask', 'runScheduledTask', 'deleteScheduledTask', 'createScheduledTask', 'scheduledTasks'],
     'team.js': ['saveRoles', 'resetRoles', 'setLedgerItem', 'ledger', 'taskTranscript', 'editProfile'],
@@ -151,5 +151,18 @@ test('background terminal connects stay on the host on screen', () => {
 // The ext-api host bridge passes an explicit host client rather than raw fetch.
 test('ext-api requests always bind through host clients', () => {
   assert.doesNotMatch(read('ext-api.js'), /(?<![.\w])request\('(GET|POST|PUT|DELETE)'/, 'ext-api.js');
+});
+
+test('checkpoints removeFromAll uses dialog-bound hostApi and checkpointCounts is host-scoped', () => {
+  const src = read('checkpoints.js');
+  const rmStart = src.indexOf('async function removeFromAll(');
+  const rmEnd = src.indexOf('\n// D73/FT16-04:', rmStart);
+  assert.ok(rmStart > 0 && rmEnd > rmStart);
+  const rmBody = src.slice(rmStart, rmEnd);
+  assert.match(rmBody, /^async function removeFromAll\(hostApi, repo, rel\)/);
+  assert.doesNotMatch(rmBody, /activeHostID\(\)/, 'removeFromAll must never re-read activeHostID()');
+  assert.match(rmBody, /hostApi\.removeCheckpointPath\(/);
+  assert.match(rmBody, /hostApi\.gcRepo\(/);
+  assert.match(src, /const checkpointCounts = new HostScopedMap\(\);/);
 });
 

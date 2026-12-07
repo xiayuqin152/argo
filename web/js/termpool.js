@@ -36,9 +36,14 @@ export class TermPool {
   delete(id) { this.pinned.delete(id); this.panes.delete(id); this.lru.delete(id); }
   // live xterm instances, most recent first
   live() { return this.lru.keys(); }
-  trim() {
+  // Pre-evict down to max - 1 before allocating a new pooled resource (e.g. a
+  // WebGL context) so active resources never transiently exceed `max`.
+  reserve(id) {
+    this.trim(this.lru.has(id) ? this.max : Math.max(0, this.max - 1));
+  }
+  trim(limit = this.max) {
     const ids = [];
-    while (this.lru.order.length > this.max) {
+    while (this.lru.order.length > limit) {
       const at = this.lru.order.findLastIndex(id => !this.pinned.has(id));
       if (at < 0) break;
       ids.unshift(...this.lru.order.splice(at, 1));

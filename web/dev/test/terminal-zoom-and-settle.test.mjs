@@ -256,3 +256,169 @@ test('settleWorkspace instantiates missing non-terminal leaves and removes orpha
   assert.equal(spaces.get('root:/repo').tabEls.has('tab-orphan'), false, 'orphan tab ID deleted from s.tabEls');
   assert.deepEqual(rendered, [{ ctx: 'root:/repo', id: 'tab-live', keys: ['terminal:t1', 'agent-session:sess-1', 'transcript:tr-1'] }]);
 });
+
+test('floating the zoomed pane exits zoom cleanly, skips focusing floating pane, refits siblings, and exitPaneZoom recovers stale .zoomed DOM', () => {
+  const zoomCode = section('const zoomed = new Map();', 'export const canZoomPane =');
+  const layoutStart = source.indexOf('    layoutChanged: () => {');
+  const layoutEnd = source.indexOf('\n    search:', layoutStart);
+  assert.ok(layoutStart > 0 && layoutEnd > layoutStart, 'layoutChanged callback found');
+  const layoutExpr = `({ ${source.slice(layoutStart, layoutEnd)} }).layoutChanged`;
+
+  const makeEl = () => {
+    const el = {
+      hidden: false,
+      dataset: {},
+      classes: new Set(),
+      parentElement: null,
+      _children: [],
+      classList: {
+        add(c) { el.classes.add(c); },
+        remove(c) { el.classes.delete(c); },
+        contains(c) { return el.classes.has(c); },
+      },
+      contains(target) {
+        if (target === el) return true;
+        return el._children.some((c) => c === target || c.contains?.(target));
+      },
+      querySelectorAll(sel) {
+        if (sel !== '.zoom-on') return [];
+        return el._children.filter((c) => c.classes.has('zoom-on'));
+      },
+    };
+    return el;
+  };
+
+  const tabEl = makeEl();
+  const makePane = (id) => {
+    const key = `terminal:${id}`;
+    const childWrap = makeEl();
+    childWrap.classList.add('split-child');
+    childWrap.parentElement = tabEl;
+    const el = makeEl();
+    el.parentElement = childWrap;
+    childWrap._children = [el];
+    const calls = [];
+    return {
+      id,
+      key,
+      hostID: 'host-a',
+      ws: 'ws-1',
+      ctx: 'root:/repo',
+      el,
+      childWrap,
+      calls,
+      term: { focus() { calls.push('term.focus'); } },
+      ensureOpen(opts) { calls.push(['ensureOpen', opts]); },
+      refit(force) { calls.push(['refit', force]); },
+    };
+  };
+
+  const paneA = makePane('a');
+  const paneB = makePane('b');
+  const paneC = makePane('c');
+  tabEl._children = [paneA.childWrap, paneB.childWrap, paneC.childWrap];
+
+  const tab = {
+    id: 'tab-1',
+    focus: paneA.key,
+    tree: { d: 'h', a: { k: 'terminal', id: 'a' }, b: { d: 'v', a: { k: 'terminal', id: 'b' }, b: { k: 'terminal', id: 'c' } } },
+  };
+  const panes = new Map([[paneA.key, paneA], [paneB.key, paneB], [paneC.key, paneC]]);
+  const spaces = new Map([['root:/repo', { tabEls: new Map([[tab.id, tabEl]]) }]]);
+  const frames = [];
+  const events = [];
+  const order = [];
+  let pumps = 0;
+  let floating = { pane: null };
+
+  const sandbox = vm.createContext({
+    liveZoom,
+    toggledZoom: () => null,
+    ZOOM_NOT_SPLIT: '',
+    toast() {},
+    focusedPane: () => paneA,
+    panes,
+    spaces,
+    termCtx: new Map(),
+    app: { wsId: 'ws-1' },
+    activeHostID: () => 'host-a',
+    tabOf: (_ctx, key) => (['terminal:a', 'terminal:b', 'terminal:c'].includes(key) ? tab : null),
+    floating,
+    isFloating: (p) => !!p && floating.pane === p,
+    leafKeys: () => [paneA.key, paneB.key, paneC.key],
+    space: (ctx) => spaces.get(ctx),
+    renderTabHeaders() { order.push('renderTabHeaders'); },
+    syncPaneCloseButtons() { order.push('syncPaneCloseButtons'); },
+    cur: () => 'root:/repo',
+    activeTab: () => tab,
+    saveUiNow() {},
+    onFocus(k) { order.push(`onFocus:${k}`); },
+    bgPump() { pumps++; },
+    requestAnimationFrame(fn) { frames.push(fn); return frames.length; },
+    document: { activeElement: null },
+    bus: { emit(name, payload) { events.push({ name, payload }); order.push(`emit:${name}:${payload?.key}`); } },
+  });
+  vm.runInContext(`${zoomCode}\nthis.zoomedPane = zoomedPane; this.layoutChanged = ${layoutExpr};`, sandbox);
+
+  // 1. Zoom paneA, then float paneA (simulating FloatingTerminal moving paneA.el out of tabEl).
+  assert.equal(sandbox.setZoom('root:/repo', tab, { key: paneA.key, leaves: [paneA.key, paneB.key, paneC.key] }), true);
+  assert.equal(tabEl.classList.contains('zoomed'), true);
+  assert.equal(tabEl.dataset.zoom, paneA.key);
+  assert.equal(paneA.childWrap.classList.contains('zoom-on'), true);
+  paneA.calls.length = 0;
+  order.length = 0;
+  events.length = 0;
+
+  // FloatingTerminal attaches paneA to floating and detaches paneA.el from tabEl before layoutChanged().
+  floating.pane = paneA;
+  paneA.childWrap._children = [];
+  sandbox.layoutChanged();
+
+  assert.equal(tabEl.classList.contains('zoomed'), false, 'floating zoomed pane clears .zoomed');
+  assert.equal(tabEl.dataset.zoom, undefined, 'floating zoomed pane clears dataset.zoom');
+  assert.equal(paneA.childWrap.classList.contains('zoom-on'), false, '.zoom-on cleared');
+  assert.equal(paneA.calls.includes('term.focus'), false, 'setZoom must not focus floating pane');
+  assert.equal(pumps, 1, 'unzoom triggers bgPump');
+  assert.deepEqual(JSON.parse(JSON.stringify(events.at(-1))), { name: 'pane-zoom', payload: { tab: 'tab-1', key: null } });
+  assert.ok(order.indexOf('emit:pane-zoom:null') < order.indexOf('syncPaneCloseButtons'), 'zoom exits before syncPaneCloseButtons');
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+
+  // 2. Return paneA, zoom paneA again, then float NON-zoomed sibling paneB: zoom stays active!
+  floating.pane = null;
+  paneA.childWrap._children = [paneA.el];
+  paneA.calls.length = 0; paneB.calls.length = 0; paneC.calls.length = 0;
+  assert.equal(sandbox.setZoom('root:/repo', tab, { key: paneA.key, leaves: [paneA.key, paneB.key, paneC.key] }), true);
+  floating.pane = paneB;
+  paneB.childWrap._children = [];
+  sandbox.layoutChanged();
+  assert.equal(tabEl.classList.contains('zoomed'), true, 'floating a non-zoomed sibling keeps zoom active');
+  assert.equal(sandbox.zoomedPane(tab), paneA.key);
+
+  // When unzooming paneA while paneB is still floating, sibling restore rAF skips floating paneB and restores paneC.
+  assert.equal(sandbox.exitPaneZoom(tab), true);
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.deepEqual(paneB.calls, [], 'floating sibling is skipped by unzoom sibling restore');
+  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+
+  // 3. Stale .zoomed DOM recovery: if zoomed map entry was dropped while .zoomed stayed on DOM, exitPaneZoom recovers.
+  floating.pane = null;
+  paneB.childWrap._children = [paneB.el];
+  paneB.calls.length = 0; paneC.calls.length = 0;
+  assert.equal(sandbox.setZoom('root:/repo', tab, { key: paneA.key, leaves: [paneA.key, paneB.key, paneC.key] }), true);
+  // Simulate zoomKey deleting map entry while DOM stayed stuck in .zoomed.
+  floating.pane = paneA;
+  assert.equal(sandbox.zoomedPane(tab), null);
+  assert.equal(tabEl.classList.contains('zoomed'), true);
+  events.length = 0;
+  assert.equal(sandbox.exitPaneZoom(tab), true, 'exitPaneZoom recovers stale .zoomed DOM even when zoomKey is null');
+  assert.equal(tabEl.classList.contains('zoomed'), false);
+  assert.equal(tabEl.dataset.zoom, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(events.at(-1))), { name: 'pane-zoom', payload: { tab: 'tab-1', key: null } });
+  frames.shift()();
+  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+});

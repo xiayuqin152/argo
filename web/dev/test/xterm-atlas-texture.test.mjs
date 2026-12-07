@@ -267,3 +267,190 @@ test('parked scrollback update preserves an unchanged atlas through the next dra
     parserWrites: 0, parserBytes: 0, bufferResize: 1, fullReflows: 0, terminalDispose: 0 });
   f.render(); assert.equal(work.uploads, 0);
 });
+
+test('attachWebgl disposes failed addons without leaking _addons and pre-evicts webglPool before loadAddon', async (t) => {
+  const panesSrc = await fs.readFile(new URL('../../js/terminals.js', import.meta.url), 'utf8');
+  const start = panesSrc.indexOf('  attachWebgl() {');
+  const end = panesSrc.indexOf('\n  // Shown again without a context:', start);
+  assert.ok(start > 0 && end > start, 'attachWebgl/dropWebgl section found');
+
+  const events = [];
+  let activeContexts = 0;
+  let maxConcurrentContexts = 0;
+  let failActivate = false;
+
+  class FakeWebglAddon {
+    constructor() { this._disposed = false; }
+    onContextLoss(fn) { this._onLost = fn; return { dispose() {} }; }
+    activate(term) {
+      events.push(`activate:${term._id}`);
+      if (failActivate) throw new Error('WebGL2 init failed');
+      activeContexts++;
+      maxConcurrentContexts = Math.max(maxConcurrentContexts, activeContexts);
+      this._active = true;
+    }
+    dispose() {
+      if (this._disposed) return;
+      this._disposed = true;
+      if (this._active) { this._active = false; activeContexts--; }
+      events.push(`dispose:${this._label || 'addon'}`);
+    }
+  }
+
+  const webglPool = new TermPool({ max: 2, release: (p) => { events.push(`evict:${p.key}`); p.dropWebgl(); } });
+  const env = vm.createContext({
+    WebglAddon: FakeWebglAddon,
+    webglPool,
+    poolKey: (key, hostID) => `${hostID}:${key}`,
+    inNativeShell: () => false,
+    count() {},
+    clearTimeout,
+  });
+  const proto = vm.runInContext(`class P {\n${panesSrc.slice(start, end)}\n}; P.prototype`, env);
+
+  const makePane = (id) => {
+    const term = new Terminal({ allowProposedApi: true, cols: 40, rows: 10 });
+    term._id = id;
+    t.after(() => term.dispose());
+    return Object.assign(Object.create(proto), {
+      key: `terminal:${id}`,
+      hostID: 'host-a',
+      opened: true,
+      released: false,
+      term,
+      gl: null,
+      webgl: false,
+      _webglCleanup: null,
+      scheduleWebglRetry() {},
+    });
+  };
+
+  // 1. Repeated failing attachWebgl must not leak entries into term._addonManager._addons.
+  const failing = makePane('fail');
+  failActivate = true;
+  const beforeAddons = failing.term._addonManager._addons.length;
+  for (let i = 0; i < 5; i++) failing.attachWebgl();
+  assert.equal(failing.term._addonManager._addons.length, beforeAddons, 'failed WebglAddon is disposed and removed from _addons');
+  assert.equal(failing.gl, null);
+  assert.equal(failing.webgl, false);
+  assert.equal(webglPool.live().length, 0);
+
+  // 2. At webglPool.max = 2, attaching a 3rd pane evicts the LRU pane BEFORE loadAddon/activate runs.
+  failActivate = false;
+  const p1 = makePane('p1'), p2 = makePane('p2'), p3 = makePane('p3');
+  events.length = 0;
+  p1.attachWebgl();
+  p2.attachWebgl();
+  assert.equal(activeContexts, 2);
+  events.length = 0;
+  p3.attachWebgl();
+  assert.equal(p1.gl, null, 'oldest pane p1 evicted');
+  assert.equal(p3.webgl, true);
+  assert.equal(maxConcurrentContexts, 2, 'concurrent WebGL contexts never exceed webglPool.max');
+  assert.ok(events.indexOf('evict:terminal:p1') >= 0 && events.indexOf('evict:terminal:p1') < events.indexOf('activate:p3'),
+    `expected pre-eviction before activate:p3, got ${JSON.stringify(events)}`);
+});
+
+test('WebglRenderer constructor cleans up canvases, blink interval, ResizeObserver, and listeners if _initializeWebGLState throws', () => {
+  const children = [];
+  let peakChildren = 0;
+  const screenElement = {
+    isConnected: true,
+    style: {},
+    appendChild(node) { node.parentElement = this; children.push(node); peakChildren = Math.max(peakChildren, children.length); return node; },
+    removeChild(node) { const i = children.indexOf(node); if (i >= 0) children.splice(i, 1); node.parentElement = null; return node; },
+  };
+  let liveCanvasListeners = 0;
+  let liveServiceListeners = 0;
+  const makeEvent = () => (fn) => {
+    liveServiceListeners++;
+    let disposed = false;
+    return { dispose() { if (!disposed) { disposed = true; liveServiceListeners--; } } };
+  };
+  const makeCanvas = () => {
+    const c = {
+      width: 0, height: 0, style: {}, parentElement: null,
+      classList: { add() {} },
+      remove() { this.parentElement?.removeChild(this); },
+      addEventListener() { liveCanvasListeners++; },
+      removeEventListener() { liveCanvasListeners--; },
+      getContext(kind) {
+        if (kind === '2d') return { clearRect() {}, fillRect() {} };
+        if (kind === 'webgl2') {
+          return {
+            MAX_TEXTURE_SIZE: 0x0d33,
+            VERTEX_SHADER: 0x8b31,
+            FRAGMENT_SHADER: 0x8b30,
+            getParameter: () => 4096,
+            createProgram: () => ({}),
+            createShader: () => { throw new Error('shader-compile-boom'); },
+            getShaderInfoLog: () => '',
+          };
+        }
+        return null;
+      },
+    };
+    return c;
+  };
+  let liveTimers = 0, peakTimers = 0;
+  let roObserved = 0, roDisconnected = 0;
+  class FakeResizeObserver {
+    observe() { roObserved++; }
+    disconnect() { roDisconnected++; }
+  }
+  const fakeWindow = {
+    ResizeObserver: FakeResizeObserver,
+    setInterval() { liveTimers++; peakTimers = Math.max(peakTimers, liveTimers); return liveTimers; },
+    clearInterval() { liveTimers--; },
+    setTimeout() { liveTimers++; peakTimers = Math.max(peakTimers, liveTimers); return liveTimers; },
+    clearTimeout() { liveTimers--; },
+  };
+  const colors = {
+    foreground: { rgba: 0xffffffff, css: '#fff' },
+    background: { rgba: 0x000000ff, css: '#000' },
+    cursor: { rgba: 0xffffffff, css: '#fff' },
+    ansi: Array.from({ length: 256 }, () => ({ rgba: 0xffffffff, css: '#fff' })),
+  };
+  const terminal = {
+    cols: 80, rows: 24,
+    buffer: { active: { cursorY: 0 } },
+    options: { fontWeight: 'normal', fontWeightBold: 'bold', fontSize: 14, fontFamily: 'monospace', cursorBlink: true },
+    _core: {
+      screenElement,
+      linkifier: { onShowLinkUnderline: makeEvent(), onHideLinkUnderline: makeEvent() },
+    },
+  };
+  const charSizeService = { width: 8, height: 16 };
+  const coreBrowserService = {
+    mainDocument: { createElement: () => makeCanvas() },
+    dpr: 1,
+    window: fakeWindow,
+    isFocused: true,
+    onWindowChange: makeEvent(),
+  };
+  const optionsService = {
+    rawOptions: { cursorBlink: true, letterSpacing: 0, lineHeight: 1 },
+    onOptionChange: makeEvent(),
+  };
+  const themeService = { colors, onChangeColors: makeEvent() };
+
+  assert.throws(() => new WebglRenderer(
+    terminal,
+    { getJoinedCharacters: () => [] },
+    charSizeService,
+    coreBrowserService,
+    { isCursorHidden: false, decPrivateModes: { cursorBlink: true } },
+    { onDecorationRegistered: makeEvent(), onDecorationRemoved: makeEvent(), decorations: [] },
+    optionsService,
+    themeService,
+    false,
+  ), /shader-compile-boom/);
+  assert.equal(peakChildren, 2, 'both link-layer and webgl canvases were mounted before failure');
+  assert.equal(children.length, 0, 'both link-layer canvas and webgl canvas are removed from screenElement');
+  assert.equal(peakTimers, 1, 'cursor blink timer was started before failure');
+  assert.equal(liveTimers, 0, 'cursor blink timer is cleared');
+  assert.equal(roObserved, 1);
+  assert.equal(roDisconnected, 1, 'ResizeObserver is disconnected');
+  assert.equal(liveCanvasListeners, 0, 'webglcontextlost/restored canvas listeners are removed');
+  assert.equal(liveServiceListeners, 0, 'service listeners are disposed');
+});

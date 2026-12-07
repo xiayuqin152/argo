@@ -882,3 +882,164 @@ test('plain solo terminal toggles headless off when collapsed browser badge appe
   assert.equal(head.querySelector('.bw-busy'), null);
   assert.equal(el.classList.contains('headless'), true, 'solo plain terminal returns to headless once browser reopens');
 });
+
+test('dedupeHeads counts all tab leaves so plain terminal split beside browser/file pane keeps its header', async () => {
+  const { paneHeadState } = await import('../../js/panehead-model.js');
+  const terminals = read('js/terminals.js');
+  const dedupeSrc = section(terminals, 'function dedupeHeads(tab)', '\n// 小 ×');
+  const dom = createDOM();
+  const mkHidden = (hidden = true, text = '') => {
+    const n = dom.document.createElement('span');
+    n.hidden = hidden;
+    n.textContent = text;
+    return n;
+  };
+  const head = dom.document.createElement('div');
+  head.classList.add('pane-head');
+  const el = dom.document.createElement('div');
+  el.classList.add('pane', 'pane-term');
+  el.append(head);
+  const plainTerm = {
+    kind: 'terminal', id: 't-bash', key: 'terminal:t-bash',
+    el, head,
+    nameEl: mkHidden(false, 'bash'),
+    dirEl: mkHidden(false, '~/repo'),
+    st: mkHidden(true), tagEl: mkHidden(true), permEl: mkHidden(true),
+    remoteEl: mkHidden(true), usageEl: mkHidden(true), checkEl: mkHidden(true),
+    changeBtn: mkHidden(true), membersBtn: mkHidden(true), bcastBtn: mkHidden(true),
+    gitOpEl: mkHidden(true),
+    label: () => 'bash',
+  };
+  const browserPane = { kind: 'browser', key: 'browser:b1', label: () => 'Browser' };
+  const panes = new Map([[plainTerm.key, plainTerm], [browserPane.key, browserPane]]);
+  let leaves = ['terminal:t-bash', 'browser:b1'];
+  const termEnv = vm.createContext({
+    paneHeadState, panes,
+    leafKeys: () => leaves,
+    renderTabs: () => {},
+  });
+  vm.runInContext(dedupeSrc, termEnv);
+
+  // Mixed-kind split: 1 terminal + 1 browser -> paneCount = 2 -> header stays visible (headless = false).
+  termEnv.dedupeHeads({ tree: {}, focus: plainTerm.key });
+  assert.equal(el.classList.contains('headless'), false, 'mixed split must keep terminal header visible');
+
+  // Solo terminal tab: paneCount = 1 -> plain shell collapses redundant header (headless = true).
+  leaves = ['terminal:t-bash'];
+  termEnv.dedupeHeads({ tree: {}, focus: plainTerm.key });
+  assert.equal(el.classList.contains('headless'), true, 'solo plain terminal stays headless');
+});
+
+test('r29-8: BrowserPane constructor scopes initial singleMode by st.group to match initial render()', () => {
+  const dom = createDOM();
+  const util = read('js/util.js');
+  const browser = read('js/browser.js');
+  const hSrc = section(util, 'export function h(', '// put(').replace(/^export /gm, '');
+  const listenSrc = section(util, 'function listen(', '\nconst OPAQUE');
+  const ctorSrc = section(browser, 'class BrowserPane {', '\n  retain() {');
+  const paneMethodsSrc = section(browser, '  agentRun() {', '\n  update() {');
+  const renderSrc = section(browser, '  render() {', '\n  // The Mac owns the page');
+
+  Object.defineProperty(dom.Node.prototype, 'parentElement', { get() { return this.parentNode || null; } });
+  dom.Node.prototype.insertBefore = function(node, cursor) {
+    if (node === cursor) return node;
+    node.remove();
+    const at = cursor ? this.childNodes.indexOf(cursor) : this.childNodes.length;
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, node);
+    node.parentNode = this;
+    return node;
+  };
+  dom.document.createElementNS = (_ns, tag) => dom.document.createElement(tag);
+  dom.document.activeElement = null;
+
+  const mkPane = ({ st, tabs, groups }) => {
+    const bpanes = new Map();
+    const env = vm.createContext({
+      ...dom, M, tabs, groups, bpanes, workspace: 'w1',
+      app: { wsId: 'w1', settings: {}, ui: { browser: { p1: st } } },
+      activeHostID: () => 'host-a',
+      inShell: () => true,
+      paneState: () => st,
+      tabById: (id) => tabs.find((t) => t.id === id) || null,
+      icon: () => dom.document.createElement('span'),
+      globe: () => dom.document.createElement('span'),
+      favicon: () => dom.document.createElement('span'),
+      createPaneCloseButton: () => dom.document.createElement('button'),
+      closePane: () => {},
+      pageActions: [],
+      isMac: true,
+      createImeGuard: () => ({ composing: false }),
+      bindImeGuard: () => {},
+      ensureKeyboardTabWatch: () => {},
+      keyboardTabFocus: false,
+      keyboardTabFocusTimer: 0,
+      clearTimeout, setTimeout,
+      BrowserFindBar: class { constructor() { this.state = { open: false }; } resetResult() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      notePaneFocus: () => {},
+      watchMain: () => {},
+      showCatalogWarning: () => {},
+      openSettings: () => {},
+      activity: new Map(),
+      sleeping: new Set(), histories: new Map(), zooms: new Map(), loadErrors: new Map(),
+      pendingDemos: new Map(), recording: null, picking: null, host: null, pushed: true,
+      deferRender: () => false, count: () => {}, scheduleFrames: () => {},
+      stamp: (el) => el, patchChildren: (parent, nodes) => parent.replaceChildren(...nodes),
+      inert: (nodes) => nodes, sameViewState: () => true,
+      tabOfPane: () => null, leafKeysOf: () => [],
+    });
+    vm.runInContext(hSrc + '\n' + listenSrc, env);
+    const Klass = vm.runInContext(`(${ctorSrc}\n${paneMethodsSrc}\n  applyCloseFocus() {}\n  renderAssistance() {}\n  renderAgentBar() {}\n  renderConnection() {}\n  renderDownloads() {}\n  renderProblems() {}\n  renderNetHint() {}\n  label() { return 'Browser'; }\n${renderSrc}\n})`, env);
+    return new Klass({ id: 'p1' }, 'ctx-1');
+  };
+
+  // 1. Reopened 1-tab agent group: must start in singleMode (head hidden, bw-single) even though owner is agent!
+  const agentTabs = [
+    { id: 't-ag', ws: 'w1', group: 'g-agent', owner: 'agent:r1', url: 'https://example.test/ag', title: 'Ag' },
+    { id: 't-other1', ws: 'w1', group: 'g-other', owner: 'user', url: 'https://example.test/o1', title: 'O1' },
+    { id: 't-other2', ws: 'w1', group: 'g-other', owner: 'user', url: 'https://example.test/o2', title: 'O2' },
+  ];
+  const agentGroups = [
+    { id: 'g-agent', ws: 'w1', session: 'w1/run/r1', current: 't-ag' },
+    { id: 'g-other', ws: 'w1', current: 't-other1' },
+  ];
+  const pAgent = mkPane({ st: { group: 'g-agent', tab: 't-ag', run: 'r1' }, tabs: agentTabs, groups: agentGroups });
+  assert.equal(pAgent.singleMode, true, '1-tab agent group starts in singleMode');
+  assert.equal(pAgent.head.hidden, true);
+  assert.equal(pAgent.bar.classList.contains('bw-single'), true);
+  assert.equal(pAgent.layoutSeeded, true);
+
+  // 2. 1-tab terminal group alongside other tabs in catalog -> singleMode true.
+  const termTabs = [
+    { id: 't-tm', ws: 'w1', group: 'g-term', owner: 'terminal:tm1', url: 'https://example.test/tm', title: 'Tm' },
+    { id: 't-ag', ws: 'w1', group: 'g-agent', owner: 'agent:r1', url: 'https://example.test/ag', title: 'Ag' },
+    { id: 't-u', ws: 'w1', group: 'g-user', owner: 'user', url: 'https://example.test/u', title: 'U' },
+  ];
+  const pTerm = mkPane({ st: { group: 'g-term', tab: 't-tm' }, tabs: termTabs, groups: [{ id: 'g-term', ws: 'w1', terminal: 'tm1', current: 't-tm' }] });
+  assert.equal(pTerm.singleMode, true, '1-tab terminal group ignores tabs in other groups');
+  assert.equal(pTerm.head.hidden, true);
+  assert.equal(pTerm.bar.classList.contains('bw-single'), true);
+
+  // 3. 2-tab group -> multi-tab layout (singleMode false).
+  const twoTabs = [
+    { id: 't1', ws: 'w1', group: 'g-two', owner: 'agent:r1', url: 'https://example.test/1', title: '1' },
+    { id: 't2', ws: 'w1', group: 'g-two', owner: 'agent:r1', url: 'https://example.test/2', title: '2' },
+  ];
+  const pTwo = mkPane({ st: { group: 'g-two', tab: 't1' }, tabs: twoTabs, groups: [{ id: 'g-two', ws: 'w1', current: 't1' }] });
+  assert.equal(pTwo.singleMode, false, '2-tab group starts in multi-tab layout');
+  assert.equal(pTwo.head.hidden, false);
+  assert.equal(pTwo.bar.classList.contains('bw-single'), false);
+
+  // 4. Unbound null-group start page: empty catalog -> singleMode true; catalog with agent tab -> singleMode false.
+  const pEmpty = mkPane({ st: { group: null, tab: null }, tabs: [], groups: [] });
+  assert.equal(pEmpty.singleMode, true, 'unbound null-group empty start page starts in singleMode');
+  assert.equal(pEmpty.head.hidden, true);
+
+  const pUnboundWithAgent = mkPane({
+    st: { group: null, tab: null },
+    tabs: [{ id: 't-ag', ws: 'w1', group: 'g-agent', owner: 'agent:r1', url: 'https://example.test/ag', title: 'Ag' }],
+    groups: [{ id: 'g-agent', ws: 'w1', current: 't-ag' }],
+  });
+  assert.equal(pUnboundWithAgent.singleMode, false, 'unbound null-group with agent tabs uses multi-tab head');
+  assert.equal(pUnboundWithAgent.head.hidden, false);
+});

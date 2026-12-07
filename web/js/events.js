@@ -57,7 +57,11 @@ function socket() {
   if (sock && !sock.closed) return sock;
   sock = new LiveSocket('/api/events', {
     core: true, client: hostClient,
-    onOpen: () => { for (const feed of feeds.values()) sendSubscribe(feed); },
+    onOpen: () => {
+      for (const feed of [...feeds.values()]) {
+        if (feeds.get(feed.src) === feed) sendSubscribe(feed);
+      }
+    },
     onText: route,
     onState: transport,
     // The page-level event streams were down: main re-reads its lists once.
@@ -72,6 +76,9 @@ function transport(state, info) {
   if (state === 'open') return;
   sent.clear(); // ids belong to the socket that went away
   for (const feed of [...feeds.values()]) {
+    clearTimeout(feed.retryTimer); feed.retryTimer = null;
+    clearTimeout(feed.stableTimer); feed.stableTimer = null;
+    if (feeds.get(feed.src) !== feed) continue;
     if (feed.state !== 'gone' && feed.state !== 'unavailable') tell(feed, state, info);
   }
 }
@@ -87,10 +94,11 @@ function tell(feed, state, info = {}) {
 function sendSubscribe(feed) {
   if (!sock?.open) return false;
   clearTimeout(feed.retryTimer); feed.retryTimer = null;
-  clearTimeout(feed.stableTimer);
+  clearTimeout(feed.stableTimer); feed.stableTimer = null;
+  const sub = ++subSeq;
+  if (!sock.send({ type: 'subscribe', src: feed.src, ws: feed.ws, ...feed.params, sub })) return false;
+  feed.sub = sub;
   feed.stableTimer = setTimeout(() => { feed.stableTimer = null; feed.cycle.reset(); }, STABLE_CONNECTION_MS);
-  feed.sub = ++subSeq;
-  sock.send({ type: 'subscribe', src: feed.src, ws: feed.ws, ...feed.params, sub: feed.sub });
   // A refused feed keeps showing why until loomd accepts it again (its first message).
   if (feed.state !== 'gone' && feed.state !== 'unavailable') tell(feed, 'open');
   return true;
@@ -221,7 +229,8 @@ if (typeof window !== 'undefined') {
   // cycle rather than feed.state; final refusals stay refused and cancelled
   // feeds are absent from this map.
   const offManual = bus.on('manual-reconnect', () => {
-    for (const feed of feeds.values()) {
+    for (const feed of [...feeds.values()]) {
+      if (feeds.get(feed.src) !== feed) continue;
       if (feed.cycle.exhausted && feed.state !== 'gone' && feed.state !== 'unavailable') resubscribeFeed(feed.src);
     }
   });

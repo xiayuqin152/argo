@@ -332,7 +332,7 @@ test('UX-26: nested in-place split keeps ancestor _splitMount and outer divider 
   const replaceLeaf = (n, key, repl) => (n.k ? (f.env.paneKey(n) === key ? repl : n) : { ...n, a: replaceLeaf(n.a, key, repl), b: replaceLeaf(n.b, key, repl) });
   const splitEnv = {
     ...f.env,
-    leaves, splitEven, replaceLeaf,
+    leaves, splitEven, replaceLeaf, zoomKey: () => null,
     app: { ...f.env.app, terms: new Map([['a', f.a.info], ['b', f.b.info]]), ui: { ctx: 'ctx', contexts: { ctx: f.layout } } },
     focusRef: () => ({ hostID: 'host-a', wsID: 'workspace' }),
     stillFocused: () => true,
@@ -344,12 +344,26 @@ test('UX-26: nested in-place split keeps ancestor _splitMount and outer divider 
     syncPaneCloseButtons: (views) => closeSynced.push([...views]),
     toastError: (_m, e) => { throw e; },
   };
-  const splitFn = vm.runInNewContext(section('async function split(key,', '// FT110-01 均分窗格') + '\nsplit', splitEnv);
+  const visibleCode = section('function addTreeKeys(', 'function replaceLeaf(')
+    + section('const visibleCache = {', 'export function refreshAgentState()')
+    + section('export function visiblePane(key)', 'export const contextsWithTerminals');
+  const { split: splitFn, visiblePane } = vm.runInNewContext(
+    `${visibleCode}\n${section('async function split(key,', '// FT110-01 均分窗格')}\n({ split, visiblePane })`,
+    splitEnv,
+  );
+  // Warm visibleCache BEFORE the in-place split so treeRef points at origRootNode.
+  assert.equal(visiblePane(f.a.key), true);
+  assert.equal(visiblePane(f.b.key), true);
+  assert.equal(visiblePane(c.key), false);
+
   const ok = await splitFn(f.b.key, 'v');
   assert.equal(ok, true);
   const rootAfterSplit = f.view().children[0];
   const outerSashAfterSplit = rootAfterSplit.children[1];
   assert.equal(f.tab.tree, origRootNode, 'replaceLeafInPlace keeps ancestor tree node identity');
+  assert.equal(visiblePane(c.key), true, 'visibleCache invalidates after in-place split so new pane is visible immediately');
+  assert.equal(visiblePane(f.a.key), true);
+  assert.equal(visiblePane(f.b.key), true);
   assert.equal(rootAfterSplit._splitMount.node, f.tab.tree, 'outer _splitMount.node stays bound to live root');
   assert.equal(closeSynced.length, 1, 'in-place split syncs close buttons on the view');
   assert.equal(c.el._paneMount.pane, c);

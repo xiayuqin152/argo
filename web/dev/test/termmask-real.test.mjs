@@ -377,3 +377,158 @@ test('partial batch mismatch across scrollback trim shifts done by delta and app
   assert.deepEqual(shown(mask), [[645, 6, 8]]);
   assert.equal(mask.done, 754);
 });
+
+test('full-scrollback restart() completes multi-batch scan under continuous 1-line trims without 0ms livelock', async t => {
+  const { term, mask, write } = fixture(t, { cols: 40, rows: 10, scrollback: 750 });
+  const totalCap = 760;
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => {
+    requests.push(() => resolve({
+      spans: lines.map(line => {
+        const at = line.indexOf('TOKEN=');
+        return at < 0 ? [] : [[at + 6, at + 14]];
+      }),
+    }));
+  }));
+  const initialLines = Array.from({ length: totalCap }, (_, i) =>
+    i === 100 ? 'TOKEN=aaaa1111' : i === 755 ? 'TOKEN=bbbb2222' : `row-${i}`);
+  globalThis.window.loomNative.presentation = false;
+  await write(initialLines.join('\r\n'));
+  assert.equal(term.buffer.active.length, totalCap);
+  globalThis.window.loomNative.presentation = true;
+
+  // restart() starts a full scan from row 0 across 2 batches (500 + 260).
+  mask.restart();
+  t.mock.timers.tick(1);
+  assert.equal(requests.length, 1, 'batch 1 starts from row 0');
+
+  // 1-line trim during batch 1 drops row 0, which previously disposed the row-0 anchor and livelocked.
+  await write('\r\ntrim-1');
+  requests.shift()();
+  await flush();
+  assert.equal(requests.length, 1, 'batch 2 starts immediately without resetting to row 0');
+
+  // Another 1-line trim during batch 2.
+  await write('\r\ntrim-2');
+  requests.shift()();
+  await flush();
+
+  // Both secrets (100 -> 98, 755 -> 753) received authoritative precise covers!
+  assert.deepEqual(shown(mask), [[98, 6, 8], [753, 6, 8]]);
+  assert.ok([...mask.decos].every(d => !d.rough));
+  assert.equal(mask.done, totalCap - 2);
+});
+
+test('CSI L and DECSTBM viewport splices do not disturb scrollback-bottom anchor', async t => {
+  const { term, mask, write } = fixture(t, { cols: 40, rows: 6, scrollback: 20 });
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => {
+    requests.push(() => resolve({
+      spans: lines.map(line => {
+        const at = line.indexOf('TOKEN=');
+        return at < 0 ? [] : [[at + 6, at + 14]];
+      }),
+    }));
+  }));
+  globalThis.window.loomNative.presentation = false;
+  await write(Array.from({ length: 16 }, (_, i) => i === 5 ? 'TOKEN=aaaa1111' : `line-${i}`).join('\r\n'));
+  globalThis.window.loomNative.presentation = true;
+  const register = t.mock.method(term, 'registerMarker');
+  mask.done = 0;
+  const scanning = mask.scan();
+  const anchor = register.mock.calls[0].result;
+  const beforeLine = anchor.line;
+  assert.equal(beforeLine, term.buffer.active.baseY - 1, 'anchor sits strictly above the active viewport');
+
+  // Set scrolling region (DECSTBM rows 2..5) and insert a line (CSI L) inside the viewport.
+  await write('\x1b[2;5r\x1b[2;1H\x1b[Lviewport-splice');
+  assert.equal(anchor.isDisposed, false);
+  assert.equal(anchor.line, beforeLine, 'viewport CSI L/DECSTBM leaves scrollback anchor intact');
+
+  requests.shift()();
+  await scanning;
+  // Scrollback row 5 matched and received precise cover even though viewport changed.
+  assert.deepEqual(shown(mask), [[5, 6, 8]]);
+  assert.ok(mask.done >= term.buffer.active.baseY, 'scrollback prefix committed cleanly');
+});
+
+test('partially trimmed wrapped row-0 line triggers clean done=0 rescan without offset skew', async t => {
+  const { term, mask, write } = fixture(t, { cols: 10, rows: 4, scrollback: 8 });
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => {
+    requests.push(() => resolve({
+      spans: lines.map(line => {
+        const at = line.indexOf('TOKEN=');
+        return at < 0 ? [] : [[at + 6, at + 14]];
+      }),
+    }));
+  }));
+  globalThis.window.loomNative.presentation = false;
+  // Row 0..1: 2-row wrapped line containing secret; rows 2..11 fill buffer to cap (12).
+  await write('xxTOKEN=aaaa1111\r\n' + Array.from({ length: 10 }, (_, i) => `r${i}`).join('\r\n'));
+  assert.equal(term.buffer.active.length, 12);
+  assert.equal(term.buffer.active.getLine(1).isWrapped, true);
+  globalThis.window.loomNative.presentation = true;
+
+  mask.done = 0;
+  const scanning = mask.scan();
+  assert.equal(requests.length, 1);
+
+  // Trim exactly 1 row off top so row 0 is now the orphaned wrapped tail of the old row 0..1 logical line.
+  await write('\r\ntail');
+  assert.equal(term.buffer.active.getLine(0).isWrapped, true);
+
+  requests.shift()();
+  await scanning;
+  // Partially trimmed row-0 failed byY.get(-1) -> no skewed spans applied, done reset to 0, rescheduled with SCAN_DELAY.
+  assert.equal(mask.done, 0);
+  assert.equal(mask.decos.size, 0);
+  t.mock.timers.tick(10);
+  assert.equal(requests.length, 0, 'rescan uses SCAN_DELAY');
+  t.mock.timers.tick(120);
+  assert.equal(requests.length, 1, 'clean rescan starts after SCAN_DELAY');
+  requests.shift()();
+  await flush();
+  assert.equal(mask.done, term.buffer.active.length);
+});
+
+test('burst exceeding scrollback disposes anchor, resets done=0 with SCAN_DELAY, and preserves fail-closed RETRY_MS on error', async t => {
+  const { term, mask, write } = fixture(t, { cols: 40, rows: 4, scrollback: 6 });
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise((resolve, reject) => {
+    requests.push({
+      answer: () => resolve({
+        spans: lines.map(line => {
+          const at = line.indexOf('TOKEN=');
+          return at < 0 ? [] : [[at + 6, at + 14]];
+        }),
+      }),
+      fail: () => reject(new Error('loomd down')),
+    });
+  }));
+  globalThis.window.loomNative.presentation = false;
+  await write(Array.from({ length: 10 }, (_, i) => `init-${i}`).join('\r\n'));
+  globalThis.window.loomNative.presentation = true;
+
+  mask.done = 4;
+  const scan1 = mask.scan();
+  assert.equal(requests.length, 1);
+  // Burst 10 new lines (> scrollback 6), disposing the scrollback-bottom anchor.
+  await write('\r\n' + Array.from({ length: 10 }, (_, i) => i === 8 ? 'TOKEN=dddd4444' : `burst-${i}`).join('\r\n'));
+  const pending1 = requests.shift();
+  pending1.answer();
+  await scan1;
+  assert.equal(mask.done, 0, 'disposed anchor resets done to 0');
+  t.mock.timers.tick(10);
+  assert.equal(requests.length, 0, 'disposed anchor uses SCAN_DELAY rather than 0ms');
+  t.mock.timers.tick(120);
+  assert.equal(requests.length, 1, 'rescan fires after SCAN_DELAY');
+
+  // Now fail while another >scrollback burst disposes the anchor: fail-closed whole-line cover + RETRY_MS.
+  await write('\r\n' + Array.from({ length: 10 }, (_, i) => `fail-${i}`).join('\r\n'));
+  requests.shift().fail();
+  await flush();
+  assert.equal(mask.done, 0);
+  assert.ok(mask.retry !== 0, 'BG238-01 RETRY_MS backoff is armed when anchor disposed on failure');
+  assert.ok(mask.decos.size >= term.buffer.active.length, 'fail-closed whole-line covers applied to all current lines');
+});
