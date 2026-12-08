@@ -59,7 +59,7 @@ test('delivery-model SOURCE_LABELS and delivery.js composerHasFocus / setChatDel
   assert.equal(sourceLabel('chat'), '聊天');
 
   const deliverySrc = await readJs('delivery.js');
-  assert.match(deliverySrc, /setChatDelivery\(deliver,\s*\{\s*openQueue,\s*setQueued\s*\}\)/);
+  assert.match(deliverySrc, /setChatDelivery\(deliver,\s*\{\s*openQueue,\s*setQueued,\s*resumeRun\s*\}\)/);
   const focusMatch = deliverySrc.match(/export const composerHasFocus = ([^;]+);/);
   assert.ok(focusMatch, 'composerHasFocus must be exported');
   const mkFocus = (selectorMatched) => vm.runInNewContext(`(${focusMatch[1]})()`, {

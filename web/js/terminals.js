@@ -842,8 +842,11 @@ class TerminalPane {
     this.el.addEventListener('mousedown', (e) => {
       const target = e.target?.closest ? e.target : e.target?.parentElement;
       if (!target) return;
-      if (target.closest('.agent-chat')) this.markSeen();
-      else if (!target.closest(TerminalPane.FOCUS_EXEMPT)) focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
+      if (target.closest('.agent-chat')) {
+        if (typeof pool !== 'undefined' && typeof poolKey === 'function') pool.touch(poolKey(this.id, this.hostID));
+        if (this.released && this.el?.isConnected) this.revive?.();
+        this.markSeen();
+      } else if (!target.closest(TerminalPane.FOCUS_EXEMPT)) focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
     });
     // The capture route is the single action route for terminal HTTP links.
     // xterm's own linkifier remains responsible for hover/underline but its
@@ -1220,7 +1223,7 @@ class TerminalPane {
     this.unbindTermTheme?.(); this.unbindTermTheme = null;
     this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null;
     this.opened = false; this.released = true; this._gridCache = null; this._linkBlockCache = null;
-    this.chat?.cancelRead();
+    if (!(this.chat?.active && this.chat?.visible)) this.chat?.cancelRead();
     this.unwatchSetup?.();
     this.unwatchSetup = null;
     this.host.textContent = '';
@@ -1582,7 +1585,7 @@ class TerminalPane {
           if (this.el?.offsetParent) editorBootGate.open(); // a visible terminal has its first screen
         }
         else if (m.type === 'viewer-request') { this.viewerLaunch = { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false }; this.sendViewerReady(); }
-        else if (m.type === 'viewer-started') { this.viewerLaunch = null; this.info.awaitingViewer = false; this.showBanner(null); }
+        else if (m.type === 'viewer-started') { this.viewerLaunch = null; this.info.awaitingViewer = false; this.showBanner(null); if (this.chat?.active) this.chat.onLifecycleChange?.(); }
         else if (m.type === 'resize') this.resizeScreen(m.cols, m.rows);
         else if (m.type === 'output-end') {
           if (this.flow?.outputEndSupported) this.flow.end(m.end);
@@ -1600,7 +1603,7 @@ class TerminalPane {
           this.exited = true;
           this.refreshing?.abort();
           this.refreshing = null;
-          this.info.alive = false; this.info.exitCode = m.code;
+          this.info.alive = false; this.info.awaitingViewer = false; this.info.exitCode = m.code;
           // Preserve this.syncing while snapshot replay bytes are still queued in xterm;
           // TermFlow's parser-ordered ready() clears it once replay finishes. Clear
           // immediately only on an exit-only stream with no snapshot in flight.
@@ -1611,6 +1614,7 @@ class TerminalPane {
           this.info.unmanagedExited = this.info.unmanaged || this.info.unmanagedExited;
           this.info.unmanaged = undefined;
           this.update(); renderTabs();
+          if (this.chat?.active) this.chat.onLifecycleChange?.();
           reconcileBroadcast(tabOf(this.ctx, this.key));
           if (typeof syncRemotePoller === 'function') syncRemotePoller();
           // A manual CLI's terminal has no server-side agent event; the count
@@ -1633,12 +1637,14 @@ class TerminalPane {
           this.refreshing?.abort();
           this.refreshing = null;
           this.info.alive = false;
+          this.info.awaitingViewer = false;
           this.info.unmanagedExited = this.info.unmanaged || this.info.unmanagedExited;
           this.info.unmanaged = undefined;
           this.syncRail?.();
           this.linkInfo = {};
           this.refreshLinkNotice();
           this.showBanner('终端已不存在', true);
+          if (this.chat?.active) this.chat.onLifecycleChange?.();
           if (typeof syncRemotePoller === 'function') syncRemotePoller();
           bus.emit('terminal-ended');
           return;
@@ -1865,7 +1871,7 @@ class TerminalPane {
   update() {
     const dedupe = arguments[0]?.dedupe !== false;
     this.syncRail?.();
-    const chatEngine = this.agent?.engine || this.info?.unmanaged?.engine;
+    const chatEngine = this.agent?.engine || this.info?.unmanaged?.engine || (this.info?.alive === false ? this.info?.unmanagedExited?.engine : '');
     if (!this.chat && typeof AgentChat === 'function' && (chatEngine === 'claude' || chatEngine === 'codex')) {
       this.chat = new AgentChat(this);
     }
@@ -2007,6 +2013,7 @@ class TerminalPane {
     this.refreshing?.abort();
     this.refreshing = null;
     this.info.agent = undefined;
+    this.info.awaitingViewer = false;
     this.info.pinned = m?.pinned === true;
     if (typeof m?.title === 'string') this.info.title = m.title;
     if (Array.isArray(m?.command) && m.command.length) this.info.command = m.command;
@@ -2181,6 +2188,7 @@ class TerminalPane {
     const before = unmanagedSignature(this.info.unmanaged);
     const beforeState = this.info.unmanaged?.state || '';
     const wasAlive = this.info.alive;
+    const wasAwaitingViewer = !!this.info.awaitingViewer;
     const wasAgent = !!this.info.agent;
     const wasPinned = this.info.pinned === true;
     const keptExitCode = this.info.exitCode;
@@ -2195,6 +2203,7 @@ class TerminalPane {
     // name. Replace that fact together with the current CLI observation.
     if (!t.agent) this.info.pinned = t.pinned === true;
     this.info.agent = t.agent;
+    this.info.awaitingViewer = this.info.alive === false ? false : !!t.awaitingViewer;
     this.info.unmanaged = t.unmanaged;
     this.info.remote = t.remote;
     this.info.remoteEnded = t.remoteEnded;
@@ -2205,6 +2214,7 @@ class TerminalPane {
     // flip alive back to true, clear exitCode, or resurrect a dead unmanaged CLI.
     if (this.exited) {
       this.info.alive = false;
+      this.info.awaitingViewer = false;
       if ((this.info.exitCode === undefined || this.info.exitCode === null) && keptExitCode !== undefined && keptExitCode !== null) {
         this.info.exitCode = keptExitCode;
       }
@@ -2244,6 +2254,9 @@ class TerminalPane {
       } else {
         this._updateDirty = true;
         this.updateSshDrop?.();
+      }
+      if (this.chat?.active && (wasAlive !== this.info.alive || wasAwaitingViewer !== !!this.info.awaitingViewer || (keptExitCode ?? null) !== (this.info.exitCode ?? null) || (wasAgent && !this.info.agent))) {
+        this.chat.onLifecycleChange?.();
       }
       if (typeof syncRemotePoller === 'function') syncRemotePoller();
       if (isFloating(this)) floating.paint();
@@ -2352,6 +2365,17 @@ class TerminalPane {
   }
   // called whenever the pane is shown: it becomes the most recently used xterm
   ensureOpen({ refit = true } = {}) {
+    if (this.chat?.active) {
+      if (!this.el?.isConnected || !this.el.offsetWidth) return;
+      if (this.released) this.revive();
+      else if (!this.term) this.makeTerm();
+      const timing = switchTimings.pending(this);
+      switchTimings.stop(timing, 'non-xterm-surface');
+      if (!this.sock) this.connect();
+      pool.touch(poolKey(this.id, this.hostID));
+      if (this._updateDirty) { this._updateDirty = false; this.update(); }
+      return;
+    }
     if (!this.host.isConnected || !this.host.offsetWidth) return;
     if (this.released) this.revive();
     else if (!this.term) this.makeTerm();
@@ -3961,9 +3985,22 @@ async function reopenClosed(rec) {
 
 // FT16-02: 「续接并送达」 in the queue dialog of an Agent whose terminal was
 // closed or exited: resume its session; the new run takes the queue over.
-export function resumeRun(run) {
+export function resumeRun(run, fallback = null) {
   const open = [...panes].find(([, p]) => p.kind === 'terminal' && p.info?.agent?.run === run);
-  const rec = readClosed().find((r) => r.run === run) || (open && closeRecordOf(open[1], open[0]));
+  const paneMatch = !open && fallback?.pane ? panes.get(termKey(fallback.pane)) : null;
+  const base = readClosed().find((r) => r.run === run) || (open && closeRecordOf(open[1], open[0])) || null;
+  const rec = base?.session ? base
+    : fallback?.session ? {
+      ...(base || {}),
+      kind: 'agent',
+      run: fallback.run || run || '',
+      session: fallback.session,
+      engine: fallback.engine || base?.engine || '',
+      ...(fallback.source || base?.source ? { source: fallback.source || base.source } : {}),
+      cwd: fallback.cwd || base?.cwd || paneMatch?.info?.cwdNow || paneMatch?.info?.cwd || '',
+      context: fallback.context || base?.context || paneMatch?.ctx || '',
+      pane: base?.pane || (fallback.pane ? termKey(fallback.pane) : ''),
+    } : base;
   if (!rec?.session) { toast('找不到这个 Agent 的原生会话，请从会话历史里续接', 'warn'); return Promise.resolve(false); }
   return reopenClosed(rec);
 }
@@ -4350,9 +4387,15 @@ export function initTerminals(area) {
     const batch = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: undefined, dirtyDedupeTabs: null, changed: false };
     for (const t of list) {
       const p = floating?.pane?.hostID === hostID && floating.pane.id === t.id ? floating.pane : t.ws === app.wsId ? panes.get(termKey(t.id)) : null;
-      // Managed panes normally use run events. A released Agent is the one
-      // exception: this read carries its transition to an ordinary shell.
-      if (p?.kind === 'terminal' && (!p.agent || !t.agent)) p.observeTerminal(t, batch);
+      // Managed panes normally use run events. A released Agent or managed
+      // lifecycle transition (alive / awaitingViewer / exitCode) must still
+      // update the pane even when its IO socket was evicted.
+      const managedLifecycleChanged = !!(p?.agent && t.agent && (
+        t.alive !== p.info.alive ||
+        !!t.awaitingViewer !== !!p.info.awaitingViewer ||
+        (t.exitCode ?? null) !== (p.info.exitCode ?? null)
+      ));
+      if (p?.kind === 'terminal' && (!p.agent || !t.agent || managedLifecycleChanged)) p.observeTerminal(t, batch);
     }
     for (const run of batch.runs) run();
     if (batch.dirtyDedupeTabs) for (const tab of batch.dirtyDedupeTabs) dedupeHeads(tab);
