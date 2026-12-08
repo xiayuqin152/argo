@@ -48,8 +48,8 @@ type manualTail struct {
 }
 
 const (
-	maxManualTails = 32
-	manualTailIdle = 10 * time.Minute
+	maxManualTails = 256
+	manualTailIdle = 24 * time.Hour
 )
 
 // Close stops admission before cancelling and joining every admitted read.

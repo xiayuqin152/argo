@@ -3,6 +3,7 @@ package providers
 import (
 	"bytes"
 	"cmp"
+	"container/list"
 	"encoding/json"
 	"errors"
 	"io"
@@ -269,9 +270,13 @@ func ClearCLIRules() {
 	cliRulesMu.Unlock()
 
 	clirulesInstanceCmdCache.mu.Lock()
+	for _, e := range clirulesInstanceCmdCache.byPath {
+		e.elem = nil
+		e.accountedBytes = 0
+	}
 	clear(clirulesInstanceCmdCache.byPath)
+	clirulesInstanceCmdCache.order.Init()
 	clirulesInstanceCmdCache.totalBytes = 0
-	clirulesInstanceCmdCache.epoch++
 	clirulesInstanceCmdCache.mu.Unlock()
 }
 
@@ -832,7 +837,9 @@ type clirulesPendingInstanceCmd struct {
 
 type clirulesInstanceCmdCacheEntry struct {
 	mu              sync.Mutex
-	epoch           uint64
+	path            string        // immutable key in byPath
+	elem            *list.Element // guarded by clirulesInstanceCmdCache.mu; nil once evicted/cleared
+	accountedBytes  int64         // bytes counted in totalBytes, guarded by clirulesInstanceCmdCache.mu
 	rulesGen        uint64
 	file            jsonlFile
 	pending         map[string]clirulesPendingInstanceCmd
@@ -842,17 +849,48 @@ type clirulesInstanceCmdCacheEntry struct {
 	cachedBytes     int64
 }
 
-const (
-	clirulesMaxInstanceCmdCacheEntries = 128
-	clirulesMaxInstanceCmdCacheBytes   = 64 << 20
+var (
+	clirulesMaxInstanceCmdCacheEntries = 1024
+	clirulesMaxInstanceCmdCacheBytes   = int64(256 << 20)
 )
 
 var clirulesInstanceCmdCache = struct {
 	mu         sync.Mutex
 	byPath     map[string]*clirulesInstanceCmdCacheEntry
+	order      list.List // MRU at Front, LRU at Back
 	totalBytes int64
-	epoch      uint64
 }{byPath: map[string]*clirulesInstanceCmdCacheEntry{}}
+
+func clirulesEvictInstanceCmdCacheLocked(keep *clirulesInstanceCmdCacheEntry) {
+	maxEntries := clirulesMaxInstanceCmdCacheEntries
+	if maxEntries < 1 {
+		maxEntries = 1
+	}
+	maxBytes := clirulesMaxInstanceCmdCacheBytes
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	for len(clirulesInstanceCmdCache.byPath) > maxEntries || clirulesInstanceCmdCache.totalBytes > maxBytes {
+		victim := clirulesInstanceCmdCache.order.Back()
+		if victim == nil {
+			break
+		}
+		ev := victim.Value.(*clirulesInstanceCmdCacheEntry)
+		if ev == keep {
+			prev := victim.Prev()
+			if prev == nil {
+				break
+			}
+			victim = prev
+			ev = victim.Value.(*clirulesInstanceCmdCacheEntry)
+		}
+		clirulesInstanceCmdCache.order.Remove(victim)
+		ev.elem = nil
+		delete(clirulesInstanceCmdCache.byPath, ev.path)
+		clirulesInstanceCmdCache.totalBytes -= ev.accountedBytes
+		ev.accountedBytes = 0
+	}
+}
 
 func (e *clirulesInstanceCmdCacheEntry) reset(path string, gen uint64) {
 	e.file = jsonlFile{path: path, maxSize: 32 << 20}
@@ -865,14 +903,34 @@ func (e *clirulesInstanceCmdCacheEntry) reset(path string, gen uint64) {
 }
 
 func (e *clirulesInstanceCmdCacheEntry) syncCachedBytes(next int64) {
-	if delta := next - e.cachedBytes; delta != 0 {
-		e.cachedBytes = next
-		clirulesInstanceCmdCache.mu.Lock()
-		if clirulesInstanceCmdCache.epoch == e.epoch {
-			clirulesInstanceCmdCache.totalBytes += delta
-		}
-		clirulesInstanceCmdCache.mu.Unlock()
+	if next == e.cachedBytes {
+		return
 	}
+	e.cachedBytes = next
+	clirulesInstanceCmdCache.mu.Lock()
+	if e.elem != nil {
+		maxBytes := clirulesMaxInstanceCmdCacheBytes
+		if maxBytes < 0 {
+			maxBytes = 0
+		}
+		if next > maxBytes {
+			// A single entry exceeding the whole byte budget is removed rather
+			// than flushing every other cached entry and still exceeding the cap.
+			clirulesInstanceCmdCache.order.Remove(e.elem)
+			e.elem = nil
+			delete(clirulesInstanceCmdCache.byPath, e.path)
+			clirulesInstanceCmdCache.totalBytes -= e.accountedBytes
+			e.accountedBytes = 0
+		} else {
+			clirulesInstanceCmdCache.totalBytes += next - e.accountedBytes
+			e.accountedBytes = next
+			clirulesInstanceCmdCache.order.MoveToFront(e.elem)
+			if clirulesInstanceCmdCache.totalBytes > maxBytes {
+				clirulesEvictInstanceCmdCacheLocked(e)
+			}
+		}
+	}
+	clirulesInstanceCmdCache.mu.Unlock()
 }
 
 func clirulesInstanceCmdBytes(c InstanceCommand) int64 {
@@ -1205,14 +1263,15 @@ func ClaudeInstanceCommands(path string) (cmds []InstanceCommand, warning string
 
 	clirulesInstanceCmdCache.mu.Lock()
 	entry := clirulesInstanceCmdCache.byPath[path]
-	if entry == nil {
-		if len(clirulesInstanceCmdCache.byPath) >= clirulesMaxInstanceCmdCacheEntries || clirulesInstanceCmdCache.totalBytes >= clirulesMaxInstanceCmdCacheBytes {
-			clear(clirulesInstanceCmdCache.byPath)
-			clirulesInstanceCmdCache.totalBytes = 0
-			clirulesInstanceCmdCache.epoch++
+	if entry != nil {
+		if entry.elem != nil {
+			clirulesInstanceCmdCache.order.MoveToFront(entry.elem)
 		}
-		entry = &clirulesInstanceCmdCacheEntry{epoch: clirulesInstanceCmdCache.epoch}
+	} else {
+		entry = &clirulesInstanceCmdCacheEntry{path: path}
+		entry.elem = clirulesInstanceCmdCache.order.PushFront(entry)
 		clirulesInstanceCmdCache.byPath[path] = entry
+		clirulesEvictInstanceCmdCacheLocked(entry)
 	}
 	clirulesInstanceCmdCache.mu.Unlock()
 

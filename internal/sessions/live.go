@@ -1469,7 +1469,7 @@ func (ix *Index) LiveSessions() []LiveSession {
 	}
 
 	const (
-		liveSessionsIncrementalWindow = 30 * time.Second
+		liveSessionsIncrementalWindow = 30 * time.Minute
 		liveSessionsBoundTTL          = 10 * time.Second
 		liveSessionsNegativeBoundTTL  = 5 * time.Second
 	)

@@ -199,8 +199,8 @@ const (
 	quickMaxVisited = 100000
 	// A listed root is reused for this long: repeated ⌘P and every keystroke
 	// cost no walk. refresh=1 bypasses it.
-	quickCacheTTL   = 30 * time.Second
-	quickCacheRoots = 8
+	quickCacheTTL   = 5 * time.Minute
+	quickCacheRoots = 64
 )
 
 // quickListCache keeps the last bounded file list per workspace root. A miss
@@ -233,7 +233,7 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if err != nil {
 		return explorerResult{Items: []explorerEntry{}}, err
 	}
-	// A walk cut by its own deadline is not a list to reuse for 30 s: the next
+	// A walk cut by its own deadline is not a list to reuse for quickCacheTTL: the next
 	// open tries again.
 	if ctx.Err() != nil {
 		return out, nil
@@ -242,7 +242,7 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if s.quickFiles.entries == nil {
 		s.quickFiles.entries = map[string]quickListEntry{}
 	}
-	if len(s.quickFiles.entries) >= quickCacheRoots {
+	if _, exists := s.quickFiles.entries[key]; !exists && len(s.quickFiles.entries) >= quickCacheRoots {
 		var oldestKey string
 		var oldest time.Time
 		for k, e := range s.quickFiles.entries {

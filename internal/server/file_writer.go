@@ -44,7 +44,9 @@ func (h *agentHub) writer(path string) (writerView, bool) {
 	h.mu.Lock()
 	runs := make([]*agentRun, 0, len(h.runs))
 	for _, e := range h.runs {
-		runs = append(runs, e)
+		if !e.closed.Load() {
+			runs = append(runs, e)
+		}
 	}
 	h.mu.Unlock()
 	type hit struct {

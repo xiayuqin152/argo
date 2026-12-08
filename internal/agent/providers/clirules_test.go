@@ -580,3 +580,126 @@ func TestCodexCodeModeEphemeralEnvAndLongEnvelopeTrimming(t *testing.T) {
 		t.Fatalf("results = %+v, want 4 results with 4th non-silent exit-1 Failed=true", got.Results)
 	}
 }
+
+func TestClaudeInstanceCommandsCacheLRUEviction(t *testing.T) {
+	ClearCLIRules()
+	t.Cleanup(ClearCLIRules)
+	prevEntries := clirulesMaxInstanceCmdCacheEntries
+	prevBytes := clirulesMaxInstanceCmdCacheBytes
+	t.Cleanup(func() {
+		clirulesMaxInstanceCmdCacheEntries = prevEntries
+		clirulesMaxInstanceCmdCacheBytes = prevBytes
+	})
+	RegisterCLIRules(CLIRuleSet{
+		InstanceCommands: []InstanceCmdRule{{
+			QuickTokens: []string{"acme-exec", "tool_use"},
+			MatchRegex:  `acme-exec\s+run\b`,
+		}},
+	})
+
+	dir := t.TempDir()
+	makeFile := func(name string, payloadLen int) string {
+		p := filepath.Join(dir, name+".jsonl")
+		out := strings.Repeat("x", payloadLen)
+		data := fmt.Sprintf(`{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u-%s","name":"Bash","input":{"command":"acme-exec run --job-id j-%s --command 'ok'"}}]}}`+"\n"+
+			`{"type":"user","timestamp":"2026-10-14T06:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"u-%s","content":"{\"status\":\"success\",\"data\":{\"output\":\"%s\"}}"}]}}`+"\n", name, name, name, out)
+		if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Entry-count LRU: evicts only the oldest entry instead of clearing all.
+	clirulesMaxInstanceCmdCacheEntries = 3
+	clirulesMaxInstanceCmdCacheBytes = 256 << 20
+	p0, p1, p2, p3 := makeFile("t0", 16), makeFile("t1", 16), makeFile("t2", 16), makeFile("t3", 16)
+	for _, p := range []string{p0, p1, p2} {
+		if cmds, _, err := ClaudeInstanceCommands(p); err != nil || len(cmds) != 1 {
+			t.Fatalf("read %s: %+v %v", p, cmds, err)
+		}
+	}
+	// Promote p0 to MRU so p1 is LRU.
+	if cmds, _, err := ClaudeInstanceCommands(p0); err != nil || len(cmds) != 1 {
+		t.Fatalf("hit %s: %+v %v", p0, cmds, err)
+	}
+	// Adding p3 must evict ONLY p1 while keeping hot p0, p2, p3 cached.
+	if cmds, _, err := ClaudeInstanceCommands(p3); err != nil || len(cmds) != 1 {
+		t.Fatalf("read %s: %+v %v", p3, cmds, err)
+	}
+	clirulesInstanceCmdCache.mu.Lock()
+	_, has0 := clirulesInstanceCmdCache.byPath[p0]
+	_, has1 := clirulesInstanceCmdCache.byPath[p1]
+	_, has2 := clirulesInstanceCmdCache.byPath[p2]
+	_, has3 := clirulesInstanceCmdCache.byPath[p3]
+	gotLen := len(clirulesInstanceCmdCache.byPath)
+	gotOrderLen := clirulesInstanceCmdCache.order.Len()
+	gotTotal := clirulesInstanceCmdCache.totalBytes
+	var sumBytes int64
+	for _, e := range clirulesInstanceCmdCache.byPath {
+		sumBytes += e.accountedBytes
+	}
+	clirulesInstanceCmdCache.mu.Unlock()
+	if !has0 || has1 || !has2 || !has3 || gotLen != 3 || gotOrderLen != 3 || gotTotal != sumBytes {
+		t.Fatalf("entry LRU mismatch: p0=%v p1=%v p2=%v p3=%v len=%d order=%d total=%d sum=%d", has0, has1, has2, has3, gotLen, gotOrderLen, gotTotal, sumBytes)
+	}
+
+	// 2. Byte-budget LRU: evicts oldest entries until totalBytes <= budget.
+	ClearCLIRules()
+	RegisterCLIRules(CLIRuleSet{
+		InstanceCommands: []InstanceCmdRule{{
+			QuickTokens: []string{"acme-exec", "tool_use"},
+			MatchRegex:  `acme-exec\s+run\b`,
+		}},
+	})
+	clirulesMaxInstanceCmdCacheEntries = 1024
+	b0, b1, b2 := makeFile("b0", 1024), makeFile("b1", 1024), makeFile("b2", 1024)
+	if _, _, err := ClaudeInstanceCommands(b0); err != nil {
+		t.Fatal(err)
+	}
+	clirulesInstanceCmdCache.mu.Lock()
+	oneEntryBytes := clirulesInstanceCmdCache.totalBytes
+	clirulesInstanceCmdCache.mu.Unlock()
+	// Allow 2 entries by byte budget, not 3.
+	clirulesMaxInstanceCmdCacheBytes = oneEntryBytes*2 + oneEntryBytes/2
+	if _, _, err := ClaudeInstanceCommands(b1); err != nil {
+		t.Fatal(err)
+	}
+	// Promote b0 so b1 is LRU.
+	if _, _, err := ClaudeInstanceCommands(b0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ClaudeInstanceCommands(b2); err != nil {
+		t.Fatal(err)
+	}
+	clirulesInstanceCmdCache.mu.Lock()
+	_, hb0 := clirulesInstanceCmdCache.byPath[b0]
+	_, hb1 := clirulesInstanceCmdCache.byPath[b1]
+	_, hb2 := clirulesInstanceCmdCache.byPath[b2]
+	totalAfter := clirulesInstanceCmdCache.totalBytes
+	clirulesInstanceCmdCache.mu.Unlock()
+	if !hb0 || hb1 || !hb2 || totalAfter > clirulesMaxInstanceCmdCacheBytes {
+		t.Fatalf("byte LRU mismatch: b0=%v b1=%v b2=%v total=%d cap=%d", hb0, hb1, hb2, totalAfter, clirulesMaxInstanceCmdCacheBytes)
+	}
+
+	// 3. Single oversize entry (> budget) must not flush existing cached entries
+	// or leave totalBytes above clirulesMaxInstanceCmdCacheBytes.
+	huge := makeFile("huge", int(clirulesMaxInstanceCmdCacheBytes)+1024)
+	if cmds, _, err := ClaudeInstanceCommands(huge); err != nil || len(cmds) != 1 {
+		t.Fatalf("read huge: %+v %v", cmds, err)
+	}
+	clirulesInstanceCmdCache.mu.Lock()
+	_, hb0 = clirulesInstanceCmdCache.byPath[b0]
+	_, hb2 = clirulesInstanceCmdCache.byPath[b2]
+	_, hasHuge := clirulesInstanceCmdCache.byPath[huge]
+	totalHuge := clirulesInstanceCmdCache.totalBytes
+	lenHuge := len(clirulesInstanceCmdCache.byPath)
+	orderHuge := clirulesInstanceCmdCache.order.Len()
+	var sumHuge int64
+	for _, e := range clirulesInstanceCmdCache.byPath {
+		sumHuge += e.accountedBytes
+	}
+	clirulesInstanceCmdCache.mu.Unlock()
+	if !hb0 || !hb2 || hasHuge || totalHuge > clirulesMaxInstanceCmdCacheBytes || totalHuge != sumHuge || lenHuge != orderHuge {
+		t.Fatalf("oversize entry polluted cache: b0=%v b2=%v huge=%v total=%d sum=%d cap=%d len=%d order=%d", hb0, hb2, hasHuge, totalHuge, sumHuge, clirulesMaxInstanceCmdCacheBytes, lenHuge, orderHuge)
+	}
+}

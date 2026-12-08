@@ -16,14 +16,14 @@ import (
 )
 
 // maxAltScreenIncrementalBytes caps how many bytes an alt-screen emulator
-// processes incrementally before rebuilding from the 1 MiB replay buffer, since
+// processes incrementally before rebuilding from the 4 MiB replay buffer, since
 // SetScrollbackSize only bounds the main screen's scrollback.
-const maxAltScreenIncrementalBytes = 4 << 20
+const maxAltScreenIncrementalBytes = 64 << 20
 
 // maxCachedScreenEmulators bounds how many live terminals simultaneously pin a
 // VT emulator (~4.5 MiB each due to the 4 MiB ANSI parser data buffer) in memory,
-// keeping total pinned emulator memory under ~18 MiB.
-var maxCachedScreenEmulators = 4
+// keeping active terminals incremental without LRU thrashing (capped at ~288 MiB).
+var maxCachedScreenEmulators = 64
 
 // maxPooledScreenCells caps the high-water cell count of emulators retained in
 // screenEmuPool so unusually large panes are discarded after use.

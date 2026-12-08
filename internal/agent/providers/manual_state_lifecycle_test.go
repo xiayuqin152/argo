@@ -35,7 +35,7 @@ func (r *manualBarrierReader) Read(p []byte) (int, error) {
 func TestManualTailsBoundInFlight(t *testing.T) {
 	dir := t.TempDir()
 	release := make(chan struct{})
-	started := make(chan string, 256)
+	started := make(chan string, maxManualTails+16)
 	var tails ManualTails
 	tails.reader = func(ctx context.Context, f *os.File) io.Reader {
 		return &manualBarrierReader{ctx: ctx, file: f, release: release, started: started}
@@ -707,5 +707,43 @@ func TestManualTailsWarmCancelOnCloseAndIdentityStillWipes(t *testing.T) {
 				t.Fatalf("%s did not wipe warm tail: ready=%v dirty=%v codex=%v", mode, tail.ready, tail.dirty, tail.codex != nil)
 			}
 		})
+	}
+}
+
+func TestManualTailsIdleRetention24h(t *testing.T) {
+	dir := t.TempDir()
+	pKeep := filepath.Join(dir, "keep.jsonl")
+	pOld := filepath.Join(dir, "old.jsonl")
+	pTrigger := filepath.Join(dir, "trigger.jsonl")
+	writeLines(t, pKeep, codexMeta("keep", "", ""))
+	writeLines(t, pOld, codexMeta("old", "", ""))
+	writeLines(t, pTrigger, codexMeta("trigger", "", ""))
+
+	var tails ManualTails
+	defer tails.Close()
+	sKeep := ManualSession{Engine: "codex", ID: "keep", Transcript: pKeep}
+	sOld := ManualSession{Engine: "codex", ID: "old", Transcript: pOld}
+	sTrigger := ManualSession{Engine: "codex", ID: "trigger", Transcript: pTrigger}
+	waitManual(t, &tails, sKeep)
+	waitManual(t, &tails, sOld)
+
+	kKeep := sKeep.Engine + "\x00" + sKeep.Transcript
+	kOld := sOld.Engine + "\x00" + sOld.Transcript
+	tails.mu.Lock()
+	tails.tails[kKeep].used = time.Now().Add(-30 * time.Minute)
+	tails.tails[kOld].used = time.Now().Add(-manualTailIdle - time.Minute)
+	tails.mu.Unlock()
+
+	waitManual(t, &tails, sTrigger)
+
+	tails.mu.Lock()
+	_, keepExists := tails.tails[kKeep]
+	_, oldExists := tails.tails[kOld]
+	tails.mu.Unlock()
+	if !keepExists {
+		t.Fatal("manual tail idle for 30m was evicted early under 24h manualTailIdle")
+	}
+	if oldExists {
+		t.Fatal("manual tail idle past 24h was not evicted")
 	}
 }

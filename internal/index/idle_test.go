@@ -15,6 +15,13 @@ func TestIdleReleaseIgnoresStatusAndBackgroundInvalidation(t *testing.T) {
 	m.mu.Lock()
 	m.roots[cold].lastUsed = time.Now().Add(-31 * time.Minute)
 	m.mu.Unlock()
+	m.releaseIdle(time.Now())
+	if st := m.Status([]string{cold})[0]; st.State != StateReady {
+		t.Fatalf("root idle for 31m was released early under 24h default: %+v", st)
+	}
+	m.mu.Lock()
+	m.roots[cold].lastUsed = time.Now().Add(-m.idleAfter - time.Minute)
+	m.mu.Unlock()
 	_ = m.Status([]string{cold})
 	_ = m.Invalidate(cold)
 	waitRoots(t, m, cold)

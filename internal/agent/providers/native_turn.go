@@ -19,7 +19,10 @@ import (
 	"loom/internal/agent/model"
 )
 
-const NativeTurnBytes = 2 << 20
+const (
+	NativeTurnBytes    = 2 << 20
+	nativeTurnStaleAge = 12 * time.Hour
+)
 
 var (
 	ephemeral1hNeedle = []byte("ephemeral_1h_")
@@ -119,7 +122,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 				continue
 			}
 			if old.mu.TryLock() {
-				stale := time.Since(old.used) > 30*time.Minute
+				stale := time.Since(old.used) > nativeTurnStaleAge
 				old.mu.Unlock()
 				if stale {
 					delete(n.tails, k)

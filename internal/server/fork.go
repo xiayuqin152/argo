@@ -477,7 +477,8 @@ func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
 	}
 	if f.Run != selfRun {
 		h.mu.Lock()
-		live := h.runs[f.Run] != nil
+		e := h.runs[f.Run]
+		live := e != nil && !e.closed.Load()
 		h.mu.Unlock()
 		if live {
 			if e, lerr := h.load(f.Run); lerr == nil {

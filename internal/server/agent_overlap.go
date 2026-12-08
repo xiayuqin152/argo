@@ -161,7 +161,7 @@ func (h *agentHub) otherFiles(run string) []*runFiles {
 	h.mu.Lock()
 	entries := make([]*agentRun, 0, len(h.runs))
 	for id, e := range h.runs {
-		if id != run {
+		if id != run && !e.closed.Load() {
 			entries = append(entries, e)
 		}
 	}

@@ -805,9 +805,9 @@ func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
 }
 
 const (
-	userTurnsCacheMaxEntries = 64
-	userTurnsCacheMaxEntry   = 4 << 20  // 4 MiB
-	userTurnsCacheMaxTotal   = 16 << 20 // 16 MiB
+	userTurnsCacheMaxEntries = 256
+	userTurnsCacheMaxEntry   = 16 << 20  // 16 MiB
+	userTurnsCacheMaxTotal   = 128 << 20 // 128 MiB
 )
 
 type userTurnsCacheKey struct {

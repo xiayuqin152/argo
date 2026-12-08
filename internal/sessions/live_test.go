@@ -1550,4 +1550,18 @@ func TestIndexLiveSessionsReusesPersistentLiveAndTTLCache(t *testing.T) {
 	if listCalls != listBefore+1 {
 		t.Fatalf("AddHome did not invalidate TTL cache: listCalls %d -> %d", listBefore, listCalls)
 	}
+
+	// Across a 5-minute idle gap (well past the old 30s cutoff), ix.live stays resident.
+	now = now.Add(5 * time.Minute)
+	_ = ix.LiveSessions()
+	if ix.live != firstLive {
+		t.Fatal("expected ix.LiveSessions to keep persistent ix.live across a 5-minute gap")
+	}
+
+	// Past the 30-minute incremental window, ix.live resets cleanly.
+	now = now.Add(31 * time.Minute)
+	_ = ix.LiveSessions()
+	if ix.live == firstLive {
+		t.Fatal("expected ix.LiveSessions to reset ix.live after >30m idle window")
+	}
 }

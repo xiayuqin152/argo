@@ -33,7 +33,7 @@ import (
 )
 
 // ReplaySize is how much recent output each terminal keeps for reattach.
-const ReplaySize = 1 << 20
+const ReplaySize = 4 << 20
 
 // killGrace is how long a hung-up process group gets before SIGKILL.
 var killGrace = 3 * time.Second

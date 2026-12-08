@@ -41,8 +41,8 @@ var completeMaxFiles = 50000 // a var for tests
 
 const (
 	completeListTimeout  = 3 * time.Second
-	completeCacheTTL     = 2 * time.Second
-	completeCacheEntries = 8
+	completeCacheTTL     = 30 * time.Second
+	completeCacheEntries = 64
 	completeRepoWorkers  = 4
 )
 

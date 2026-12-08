@@ -1192,7 +1192,7 @@ func TestTerminalChatUserTurnsCacheBounds(t *testing.T) {
 	st := fileStamp{ok: true, size: 100, mod: 1}
 	auto := fileStamp{}
 
-	// Respects 64-entry LRU cap and promotes MRU hits.
+	// Respects 256-entry LRU cap and promotes MRU hits.
 	oFirst := terminalAgentIdentity{Engine: "claude", Session: "s-0", Run: "r-0"}
 	oSecond := terminalAgentIdentity{Engine: "claude", Session: "s-1", Run: "r-1"}
 	for i := range userTurnsCacheMaxEntries + 1 {
@@ -1225,7 +1225,7 @@ func TestTerminalChatUserTurnsCacheBounds(t *testing.T) {
 		t.Fatalf("wall-only lookup missed monotonic-clock entry: ok=%v body=%q etag=%q", ok, body, etag)
 	}
 
-	// Respects 4 MiB per-entry cap and drops stale entry on oversize update.
+	// Respects 16 MiB per-entry cap and drops stale entry on oversize update.
 	var byteCache userTurnsCache
 	o0 := terminalAgentIdentity{Engine: "claude", Session: "s-big", Run: "r-big"}
 	byteCache.put(o0, "/p/big", st, auto, bytes.Repeat([]byte("a"), 1024), `"small"`)
@@ -1237,16 +1237,16 @@ func TestTerminalChatUserTurnsCacheBounds(t *testing.T) {
 		t.Fatalf("oversize entry should not be cached and should evict prior entry: total=%d", byteCache.total)
 	}
 
-	// Respects 16 MiB total byte cap via LRU eviction.
-	chunk := make([]byte, 3<<20) // 3 MiB each: max 5 fit in 16 MiB (15 MiB)
-	for i := range 8 {
+	// Respects 128 MiB total byte cap via LRU eviction.
+	chunk := make([]byte, 15<<20) // 15 MiB each: max 8 fit in 128 MiB (120 MiB)
+	for i := range 10 {
 		origin := terminalAgentIdentity{Engine: "claude", Session: fmt.Sprintf("big-%d", i), Run: fmt.Sprintf("rb-%d", i)}
 		byteCache.put(origin, fmt.Sprintf("/big/%d", i), st, auto, chunk, fmt.Sprintf(`"b-%d"`, i))
 	}
 	if byteCache.total > userTurnsCacheMaxTotal {
 		t.Fatalf("total bytes %d exceeded cap %d", byteCache.total, userTurnsCacheMaxTotal)
 	}
-	if len(byteCache.items) != 5 {
-		t.Fatalf("expected 5 entries of 3 MiB in 16 MiB cap, got %d", len(byteCache.items))
+	if len(byteCache.items) != 8 {
+		t.Fatalf("expected 8 entries of 15 MiB in 128 MiB cap, got %d", len(byteCache.items))
 	}
 }
