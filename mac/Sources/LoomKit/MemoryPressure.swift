@@ -92,6 +92,7 @@ public struct MemoryPressureGate: Equatable, Sendable {
         case armCriticalTimer(delay: TimeInterval, token: UInt64)
         case cancelCriticalTimer
         case emit(MemoryPressureLevel)
+        case emitAndArmCriticalTimer(MemoryPressureLevel, delay: TimeInterval, token: UInt64)
     }
 
     public private(set) var mode: PerformanceMode
@@ -122,9 +123,15 @@ public struct MemoryPressureGate: Equatable, Sendable {
         }
         // Switching to .high: lift any .warning relief back to .normal; if
         // currently .critical and already active, keep it; if .critical was not
-        // yet active, arm the sustain timer.
+        // yet active (including lifting from .warning while liveLevel is
+        // .critical), arm the sustain timer.
         if effectiveLevel == .warning {
             effectiveLevel = .normal
+            if currentRaw == .critical {
+                nextToken &+= 1
+                pendingCriticalToken = nextToken
+                return .emitAndArmCriticalTimer(.normal, delay: Self.criticalSustainDelay, token: nextToken)
+            }
             return .emit(.normal)
         }
         if effectiveLevel == .critical && currentRaw != .critical {

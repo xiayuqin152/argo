@@ -314,6 +314,8 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     try {
       settings.openSettings('appearance');
       await settle();
+      assert.match(host.textContent, /与侧栏「项目」栏切换按钮实时同步/);
+      assert.doesNotMatch(host.textContent, /侧栏底部切换按钮/);
       assert.equal(control(host, 'sidebarStyle:persona').getAttribute('aria-pressed'), 'true');
       control(host, 'sidebarStyle:classic').click();
       assert.equal(localStorage.getItem(SIDEBAR_STYLE_KEY), 'classic');

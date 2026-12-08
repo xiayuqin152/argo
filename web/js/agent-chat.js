@@ -1449,11 +1449,13 @@ export class AgentChat {
   resetWindow() {
     this.navigation?.reset();
     this.rail?.onSessionReset?.();
+    const wasEditingComment = !!this.editingComment;
     this.editingComment = null;
     this.flushCommentEdit = null;
     this.unbindCommentEditIme?.();
     this.unbindCommentEditIme = null;
     this.selectionBar?.onSessionReset?.();
+    if (wasEditingComment) this.renderAttachments?.();
     this.claimedEchoRows?.clear?.();
     this.windowPage.clear(); this.items.clear();
     this.tailEnd = undefined;
@@ -2769,7 +2771,7 @@ export class AgentChat {
     if ((!this.identity && !this.unboundWritable) || !deliverMessage || this.sendBtn.disabled || this.isDead()) return;
     if (activeHostID() !== this.p.hostID) { this.notice.textContent = '请切到消息所属主机再发送'; return; }
     if (this.uploading) { this.notice.textContent = '附件正在上传，请稍候再发送'; return; }
-    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
     const card = this.currentCard();
     const draft = cleanText(this.input.value).trim(), attachments = this.attachments;
     const isSlash = fallbackIsSlashText(draft);
@@ -3486,6 +3488,8 @@ export class AgentChat {
             settled = true;
             this.editingComment = null;
             this.flushCommentEdit = null;
+            this.unbindCommentEditIme?.();
+            this.unbindCommentEditIme = null;
             if (render) this.renderAttachments();
             if (restoreFocus && !this.disposed) this.focus();
           };
@@ -3513,6 +3517,8 @@ export class AgentChat {
             this.selectionBar?.remapCommentAnchor?.(a, quote);
             this.editingComment = null;
             this.flushCommentEdit = null;
+            this.unbindCommentEditIme?.();
+            this.unbindCommentEditIme = null;
             this.editDraft();
             this.attachments = refs;
             this.saveDraft();

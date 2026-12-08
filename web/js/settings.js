@@ -306,7 +306,7 @@ function buildPage({ quiet = false } = {}) {
       h('div.set-group', h('h3', '界面'),
         h('div.set-row', h('div.lbl', '界面外观', h('small', '暗色、亮色，或跟随系统：macOS 的外观改变时 Argo 立刻跟着变。Mac 版 Argo 会同步窗口外观（标题栏、菜单和系统控件）')),
           seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s)),
-        h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona（默认）：四态状态图标、快速筛选与一键全部已读；经典：传统紧凑列表。与侧栏底部切换按钮实时同步')),
+        h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona（默认）：四态状态图标、快速筛选与一键全部已读；经典：传统紧凑列表。与侧栏「项目」栏切换按钮实时同步')),
           sidebarStyleSeg())),
       h('div.set-group', h('h3', '终端配色'),
         h('p.settings-desc', '暗色和亮色外观各用一套终端配色。悬停或按 ↑↓ 先在旁边预览，点选或按回车才保存并应用到所有已打开的终端，Esc 取消。配色悬停可看来源和许可。'),

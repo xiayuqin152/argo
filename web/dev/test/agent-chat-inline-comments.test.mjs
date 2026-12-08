@@ -1109,9 +1109,27 @@ test('regression: inline edit switching/removal/send flush, near-bottom locate g
   assert.equal(f.chat.attachments.length, 1);
   assert.equal(f.chat.attachments[0].comment, 'two-updated', 'removing another chip preserves active edit');
 
-  // Invoking send() directly while editing flushes the active edit before serializing payload!
+  // Early return in send() while editing a comment chip (e.g. slash command + attachments)
+  // flushes the edit, unbinds IME, and re-renders the chip out of .is-editing so it stays interactive!
   f.chat.attachmentList.querySelector('.chat-attachment-comment-body').click();
   editInput = f.chat.attachmentList.querySelector('.chat-comment-edit');
+  assert.ok(editInput);
+  editInput.value = 'flushed-before-early-return';
+  f.chat.input.value = '/help';
+  await f.chat.send();
+  assert.equal(f.delivered.length, 0, 'slash + attachment refuses send');
+  assert.match(f.chat.notice.textContent, /斜杠命令不能携带附件或引用/);
+  assert.equal(f.chat.attachments[0].comment, 'flushed-before-early-return', 'edit committed before early return');
+  assert.equal(f.chat.attachmentList.querySelector('.is-editing'), null, 'chip exited .is-editing DOM state');
+  assert.equal(f.chat.unbindCommentEditIme, null, 'IME guard unbound on early return');
+  // Chip remains clickable to re-enter edit mode cleanly!
+  f.chat.attachmentList.querySelector('.chat-attachment-comment-body').click();
+  editInput = f.chat.attachmentList.querySelector('.chat-comment-edit');
+  assert.ok(editInput, 'chip can re-enter edit mode after send early return');
+  assert.equal(editInput.value, 'flushed-before-early-return');
+  f.chat.input.value = '';
+
+  // Invoking send() directly while editing flushes the active edit before serializing payload!
   editInput.value = 'flushed-on-send';
   await f.chat.send();
   assert.equal(f.delivered.length, 1);
@@ -1133,5 +1151,14 @@ test('regression: inline edit switching/removal/send flush, near-bottom locate g
   streamingLeaf.remove();
   f.chat.selectionBar.onItemsChanged();
   assert.equal(f.hl.map.has('chat-comment-anchor'), false, 'detached Range dropped from CSS.highlights on DOM update');
+
+  // resetWindow() while editing a comment chip clears .is-editing DOM cleanly so the chip stays clickable.
+  f.chat.attachmentList.querySelector('.chat-attachment-comment-body').click();
+  assert.ok(f.chat.attachmentList.querySelector('.chat-attachment-comment.is-editing'));
+  f.chat.resetWindow();
+  assert.equal(f.chat.attachmentList.querySelector('.is-editing'), null, 'resetWindow exits .is-editing DOM state');
+  assert.equal(f.chat.unbindCommentEditIme, null);
+  f.chat.attachmentList.querySelector('.chat-attachment-comment-body').click();
+  assert.ok(f.chat.attachmentList.querySelector('.chat-attachment-comment.is-editing'), 'chip remains interactive after resetWindow');
 });
 

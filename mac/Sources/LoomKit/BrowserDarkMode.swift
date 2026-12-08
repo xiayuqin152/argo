@@ -192,12 +192,14 @@ public struct BrowserDarkFetchCache<Value> {
         let value: Value
         let byteCount: Int
         var expiresAt: UInt64
+        let order: UInt64
     }
 
     public private(set) var ttl: UInt64
     public private(set) var maxEntries: Int
     public private(set) var maxBytes: Int
     private var entries: [String: Entry] = [:]
+    private var nextOrder: UInt64 = 0
     public private(set) var totalBytes: Int = 0
 
     public init(ttl: UInt64 = BrowserDarkFetchCache.defaultTTL,
@@ -215,13 +217,19 @@ public struct BrowserDarkFetchCache<Value> {
     }
 
     /// Reconfigures cache limits at runtime (e.g. switching PerformanceMode),
-    /// clamping existing deadlines to the new TTL and immediately evicting
-    /// oldest entries beyond the new entry or byte cap.
+    /// evicting oldest entries beyond the new entry or byte cap before clamping
+    /// surviving deadlines to the new TTL.
     public mutating func apply(mode: PerformanceMode, now: UInt64) {
         ttl = mode.browserDarkCacheTTL
         maxEntries = max(1, mode.browserDarkCacheMaxEntries)
         maxBytes = max(1, mode.browserDarkCacheMaxBytes)
         pruneExpired(now: now)
+        while entries.count > maxEntries || totalBytes > maxBytes {
+            guard let oldest = oldestKey(), let removed = entries.removeValue(forKey: oldest) else {
+                break
+            }
+            totalBytes -= removed.byteCount
+        }
         let (maxDeadline, overflow) = now.addingReportingOverflow(ttl)
         let capDeadline = overflow ? UInt64.max : maxDeadline
         for key in Array(entries.keys) {
@@ -229,15 +237,6 @@ public struct BrowserDarkFetchCache<Value> {
                 entry.expiresAt = capDeadline
                 entries[key] = entry
             }
-        }
-        while entries.count > maxEntries || totalBytes > maxBytes {
-            guard let oldest = entries.min(by: {
-                if $0.value.expiresAt != $1.value.expiresAt { return $0.value.expiresAt < $1.value.expiresAt }
-                return $0.key < $1.key
-            })?.key, let removed = entries.removeValue(forKey: oldest) else {
-                break
-            }
-            totalBytes -= removed.byteCount
         }
     }
 
@@ -261,22 +260,28 @@ public struct BrowserDarkFetchCache<Value> {
         pruneExpired(now: now)
         guard size <= maxBytes else { return }
         while entries.count >= maxEntries || totalBytes + size > maxBytes {
-            guard let oldest = entries.min(by: {
-                if $0.value.expiresAt != $1.value.expiresAt { return $0.value.expiresAt < $1.value.expiresAt }
-                return $0.key < $1.key
-            })?.key, let removed = entries.removeValue(forKey: oldest) else {
+            guard let oldest = oldestKey(), let removed = entries.removeValue(forKey: oldest) else {
                 break
             }
             totalBytes -= removed.byteCount
         }
         let (expiresAt, overflow) = now.addingReportingOverflow(ttl)
-        entries[key] = Entry(value: value, byteCount: size, expiresAt: overflow ? .max : expiresAt)
+        nextOrder &+= 1
+        entries[key] = Entry(value: value, byteCount: size, expiresAt: overflow ? .max : expiresAt, order: nextOrder)
         totalBytes += size
     }
 
     public mutating func removeAll() {
         entries.removeAll()
         totalBytes = 0
+    }
+
+    private func oldestKey() -> String? {
+        entries.min(by: {
+            if $0.value.expiresAt != $1.value.expiresAt { return $0.value.expiresAt < $1.value.expiresAt }
+            if $0.value.order != $1.value.order { return $0.value.order < $1.value.order }
+            return $0.key < $1.key
+        })?.key
     }
 
     private mutating func pruneExpired(now: UInt64) {

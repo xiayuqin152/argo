@@ -344,6 +344,7 @@ final class MacMoreTests: XCTestCase {
         XCTAssertTrue(center.contains("kern.memorystatus_vm_pressure_level"))
         XCTAssertTrue(center.contains("gate.confirmCritical(token: token, liveLevel: Self.currentSystemLevel)"))
         XCTAssertTrue(center.contains("gate.setMode(mode, liveLevel: Self.currentSystemLevel)"))
+        XCTAssertTrue(center.contains("case .emitAndArmCriticalTimer(let effective, let delay, let token):"))
         XCTAssertTrue(center.contains("RunLoop.main.add(timer, forMode: .common)"))
         XCTAssertTrue(center.contains("timer.tolerance = 1"))
         XCTAssertTrue(center.contains("ShellDiagnostics.shared.note(text)"), "every relief shows up in 性能诊断")

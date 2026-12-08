@@ -105,27 +105,71 @@ final class PerformanceModeTests: XCTestCase {
         XCTAssertEqual(gate.setMode(.eco), .emit(.critical))
         XCTAssertEqual(gate.effectiveLevel, .critical)
         XCTAssertEqual(gate.confirmCritical(token: token), .none, "stale timer token ignored in eco")
+
+        // Regression: switching eco (.warning) -> high while liveLevel() is .critical
+        // must BOTH lift effectiveLevel to .normal AND arm the 20s critical sustain timer
+        // so sustained critical pressure is never dropped.
+        XCTAssertEqual(gate.receive(.warning), .emit(.warning))
+        XCTAssertEqual(gate.effectiveLevel, .warning)
+        guard case .emitAndArmCriticalTimer(let lifted, let sustainDelay, let critToken) =
+            gate.setMode(.high, liveLevel: { .critical }) else {
+            return XCTFail("switching eco(.warning) -> high while live critical must emit .normal and arm sustain timer")
+        }
+        XCTAssertEqual(lifted, .normal)
+        XCTAssertEqual(sustainDelay, MemoryPressureGate.criticalSustainDelay)
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+        XCTAssertEqual(gate.rawLevel, .critical)
+        XCTAssertEqual(gate.receive(.critical), .none, "pending DispatchSource .critical is deduplicated without dropping timer")
+        XCTAssertEqual(gate.confirmCritical(token: critToken, liveLevel: { .critical }), .emit(.critical))
+        XCTAssertEqual(gate.effectiveLevel, .critical)
+
+        // Same transition when pressure eases before the 20s sustain timer fires cancels cleanly.
+        XCTAssertEqual(gate.setMode(.eco, liveLevel: { .warning }), .emit(.warning))
+        guard case .emitAndArmCriticalTimer(.normal, _, let abortToken) =
+            gate.setMode(.high, liveLevel: { .critical }) else {
+            return XCTFail("expected emitAndArmCriticalTimer")
+        }
+        XCTAssertEqual(gate.receive(.warning), .cancelCriticalTimer)
+        XCTAssertEqual(gate.confirmCritical(token: abortToken, liveLevel: { .critical }), .none)
+        XCTAssertEqual(gate.effectiveLevel, .normal)
     }
 
     func testBrowserDarkFetchCacheShrinksAndClampsTTLWhenSwitchingToEco() {
         var cache = BrowserDarkFetchCache<String>(mode: .high)
         let t0: UInt64 = 1_000_000_000_000
-        for i in 0..<80 {
-            cache.store("k\(i)", value: "v\(i)", byteCount: 1024, now: t0 + UInt64(i))
+        // Oldest 16 entries use lexicographically largest keys ("z-old-*");
+        // newest entry uses the lexicographically smallest key ("a-newest")
+        // so any bug that clamps before evicting would evict "a-newest" instead of "z-old-*".
+        for i in 0..<16 {
+            cache.store(String(format: "z-old-%02d", i), value: "old-\(i)", byteCount: 1024, now: t0 + UInt64(i))
         }
+        for i in 16..<79 {
+            cache.store(String(format: "m-mid-%02d", i), value: "mid-\(i)", byteCount: 1024, now: t0 + UInt64(i))
+        }
+        cache.store("a-newest", value: "newest", byteCount: 1024, now: t0 + 79)
         XCTAssertEqual(cache.count, 80)
         XCTAssertEqual(cache.maxEntries, 512)
 
-        // Switching to eco trims down to 64 entries and clamps remaining deadlines to 60s.
+        // Switching to eco evicts the 16 oldest entries ("z-old-00".."z-old-15")
+        // BEFORE clamping surviving deadlines to 60s.
         let switchAt = t0 + 10_000_000_000 // +10s
         cache.apply(mode: .eco, now: switchAt)
         XCTAssertEqual(cache.maxEntries, 64)
         XCTAssertEqual(cache.maxBytes, 32 * 1024 * 1024)
         XCTAssertEqual(cache.ttl, 60_000_000_000)
         XCTAssertEqual(cache.count, 64)
-        // Entry k79 is still valid at +59s after switch, expired at +60s after switch.
-        XCTAssertEqual(cache.get("k79", now: switchAt + 59_000_000_000), "v79")
-        XCTAssertNil(cache.get("k79", now: switchAt + 60_000_000_000))
+        for i in 0..<16 {
+            XCTAssertNil(cache.get(String(format: "z-old-%02d", i), now: switchAt), "oldest entry z-old-\(i) must be evicted")
+        }
+        XCTAssertEqual(cache.get("m-mid-16", now: switchAt), "mid-16", "oldest surviving entry retained")
+        XCTAssertEqual(cache.get("a-newest", now: switchAt), "newest", "newest entry retained even when alphabetically first")
+
+        // Storing another entry while all 64 clamped entries share the exact same
+        // deadline must still evict the oldest surviving entry ("m-mid-16"), not "a-newest".
+        cache.store("b-extra", value: "extra", byteCount: 1024, now: switchAt + 1_000_000_000)
+        XCTAssertNil(cache.get("m-mid-16", now: switchAt + 1_000_000_000), "oldest clamped entry evicted first")
+        XCTAssertEqual(cache.get("a-newest", now: switchAt + 59_000_000_000), "newest")
+        XCTAssertNil(cache.get("a-newest", now: switchAt + 60_000_000_000), "clamped deadline expires at +60s")
     }
 
     func testPortForwardTableHonorsRuntimeIdleTimeoutSwitch() throws {

@@ -65,24 +65,31 @@ final class MemoryPressureCenter {
         return MemoryPressureDecoding.fromSysctl(raw)
     }
 
+    private func scheduleCriticalTimer(delay: TimeInterval, token: UInt64) {
+        criticalTimer?.invalidate()
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] fired in
+            MainActor.assumeIsolated { self?.criticalTimerFired(fired, token: token) }
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        criticalTimer = timer
+    }
+
     private func apply(_ action: MemoryPressureGate.Action) {
         switch action {
         case .none:
             break
         case .armCriticalTimer(let delay, let token):
-            criticalTimer?.invalidate()
-            let timer = Timer(timeInterval: delay, repeats: false) { [weak self] fired in
-                MainActor.assumeIsolated { self?.criticalTimerFired(fired, token: token) }
-            }
-            timer.tolerance = 1
-            RunLoop.main.add(timer, forMode: .common)
-            criticalTimer = timer
+            scheduleCriticalTimer(delay: delay, token: token)
         case .cancelCriticalTimer:
             criticalTimer?.invalidate()
             criticalTimer = nil
         case .emit(let effective):
             criticalTimer?.invalidate()
             criticalTimer = nil
+            onPressure?(effective)
+        case .emitAndArmCriticalTimer(let effective, let delay, let token):
+            scheduleCriticalTimer(delay: delay, token: token)
             onPressure?(effective)
         }
     }
