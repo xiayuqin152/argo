@@ -1158,8 +1158,23 @@ export class AgentChat {
     if (this.isDead()) {
       this.unboundWritable = null;
       if (this.identity) {
-        this.lastIdentity = this.identity;
-        this.invalidateSession('session');
+        const prevIdentity = this.identity;
+        this.lastIdentity = prevIdentity;
+        this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
+        this.clearDeliveredSlashReceipts?.(prevIdentity);
+        for (const it of this.pending) {
+          if (it.context?.identity !== prevIdentity) continue;
+          if (this.sending?.has(it) && !it.failed && !it.status) {
+            it.failed = '会话已结束，请检查终端中的送达情况';
+          }
+        }
+        this.claimedEchoRows?.clear?.();
+        this.pruneAttachmentPreviews(true);
+        this.identityKey = null; this.identity = null; this.source = '';
+        this.earlier.hidden = this.next.hidden = true;
+        this.renderPending();
+        this.renderModel();
+        this.resetSessionActions(); this.clearUploadState();
       } else { this.source = ''; this.renderModel(); }
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       this.notice.textContent = this.readNote = '';
@@ -1203,14 +1218,17 @@ export class AgentChat {
     if (this.receipts && this.pending?.length) this.renderPending();
     this.rail?.syncVisibility?.();
   }
-  clearDeliveredSlashReceipts(prevIdentity) {
+  clearDeliveredSlashReceipts(prevIdentity, { cleared = false } = {}) {
     if (!prevIdentity || !Array.isArray(this.pending) || !this.pending.length) return;
     const before = this.pending.length;
     this.pending = this.pending.filter((it) => {
       if (it.context?.identity !== prevIdentity) return true;
       if (it.failed || it.unknown || it.notSent) return true;
+      const word = fallbackIsSlashText(it.text) ? String(it.text || '').trim().split(/\s+/)[0].toLowerCase() : '';
+      if (!word) return true;
+      if (cleared && it.kind === 'queued' && (word === '/new' || word === '/clear')) return false;
       if (it.kind !== 'delivered' && it.kind !== 'steered' && it.kind !== 'native-accepted' && !(it.kind === 'queued' && it.queueDelivered === true)) return true;
-      return !fallbackIsSlashText(it.text);
+      return false;
     });
     if (this.pending.length !== before) this.renderPending();
   }
@@ -1263,6 +1281,22 @@ export class AgentChat {
         if (prevIdentity) {
           this.clearDeliveredSlashReceipts(prevIdentity);
           for (const it of this.pending) {
+            const fromCleared = !!it.clearedFromSession
+              && it.clearedFromSession === prevIdentity.session
+              && it.context?.identity === prevIdentity
+              && it.context.hostID === this.p.hostID
+              && it.context.ws === this.p.ws
+              && it.context.terminal === this.p.id
+              && (it.context.run || '') === (page.identity?.run || '')
+              && !it.failed && !it.unknown && !it.notSent;
+            if (fromCleared && (!this.sending?.has(it) || it.dispatched)) {
+              it.context.identity = page.identity;
+              it.context.source = source;
+              it.boundaryOffset = 0;
+              it.reboundFromCleared = true;
+              delete it.clearedFromSession;
+              continue;
+            }
             if (this.sending?.has(it) && !it.failed && !it.status && it.context?.identity === prevIdentity) {
               it.failed = '会话已切换，请检查原终端中的送达情况';
             }
@@ -1295,10 +1329,11 @@ export class AgentChat {
         location = null;
       }
       if (page.cleared) {
-        this.clearDeliveredSlashReceipts(this.identity);
+        this.clearDeliveredSlashReceipts(this.identity, { cleared: true });
         this.clearedBanner = '已开启新对话，发送下一条消息后自动绑定新会话记录';
         this.clearedSession = page.identity?.session || null;
-        if (this.items.size) { this.resetWindow(); this.renderItems(true); }
+        this.clearedBoundary = 0;
+        if (this.items.size || this.end > 0 || (this.tailEnd ?? 0) > 0) { this.resetWindow(); this.renderItems(true); }
         if (this.clearedBar) { this.clearedBar.textContent = this.clearedBanner; this.clearedBar.hidden = false; }
       } else if (this.clearedSession && page.identity?.session === this.clearedSession) {
         const freshItems = (page.items || []).filter((it) => !Number.isFinite(it.offset) || it.offset >= (this.clearedBoundary || 0));
@@ -1338,7 +1373,7 @@ export class AgentChat {
         if (page.items.length && this.reconcilePending(page.items)) this.renderPending();
         return;
       }
-      if (dir === 'tail' && q.after !== this.end) {
+      if (dir === 'tail' && !page.cleared && q.after !== this.end) {
         // The user reached the bottom while a scanned-cursor request was in
         // flight. Read from the displayed cursor on the next poll to fill gaps.
         this.tailEnd = page.end; nextPollMs = 0; return;
@@ -2707,6 +2742,9 @@ export class AgentChat {
     sending.add(pending);
     try {
       const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
+      const sendEngine = identity?.engine || unbound?.engine || this.currentEngine();
+      const sendCmdWord = isSlash ? draft.split(/\s+/)[0].toLowerCase() : '';
+      const isCodexClear = sendEngine === 'codex' && (sendCmdWord === '/new' || sendCmdWord === '/clear');
       if (identity) {
         // Read the native EOF at the send boundary. A last painted page may lag
         // behind a same-text user record already written by the CLI.
@@ -2726,7 +2764,13 @@ export class AgentChat {
           boundarySessionChanged = true;
           throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, sessionChanged: true });
         }
-        pending.boundaryOffset = Number.isFinite(boundary?.end) ? boundary.end : Math.max(this.tailEnd ?? 0, this.end || 0);
+        const fromCleared = boundary?.cleared === true || (!!this.clearedSession && identity.session === this.clearedSession);
+        if (fromCleared && !isCodexClear) {
+          pending.clearedFromSession = identity.session;
+          pending.boundaryOffset = 0;
+        } else {
+          pending.boundaryOffset = Number.isFinite(boundary?.end) ? boundary.end : Math.max(this.tailEnd ?? 0, this.end || 0);
+        }
       } else {
         pending.boundaryOffset = 0;
       }
@@ -2744,13 +2788,13 @@ export class AgentChat {
         attempt: pending.id,
         waitLink: LINK_WAIT_MS,
         valid: () => this.canRetry(pending),
-        onDispatch: () => { dispatched = true; if (runForSend) this.cancelQueueRead(); },
+        onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
       });
     } catch (e) {
       result = dispatched && !e.notSent
         ? { ok: true, unknown: true }
         : { ok: false, notSent: true, error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.sessionChanged ? { sessionChanged: true } : {}) };
-    } finally { sending.delete(pending); }
+    } finally { sending.delete(pending); delete pending.dispatched; }
     if (!result.ok && !result.notSent) result = { ...result, ok: true, unknown: true };
     const nativeUnknown = !!(result.item?.native && result.item.native.state !== 'accepted');
     pending.notSent = !!result.notSent; pending.unknown = !!(result.unknown || nativeUnknown);
@@ -3027,7 +3071,7 @@ export class AgentChat {
             p.queueDelivered = true;
             p.deliveredAt = Date.now();
             p.status = chatReceiptStatus({ ok: true, delivered: true });
-            if (sentOffsets && Number.isFinite(sentOffsets[qid])) p.boundaryOffset = sentOffsets[qid];
+            if (sentOffsets && Number.isFinite(sentOffsets[qid]) && !p.clearedFromSession && !p.reboundFromCleared) p.boundaryOffset = sentOffsets[qid];
             pendingChanged = true;
             nextPending.push(p);
           } else {
@@ -3047,7 +3091,7 @@ export class AgentChat {
             p.queueDelivered = true;
             p.deliveredAt = Date.now();
             p.status = chatReceiptStatus({ ok: true, delivered: true });
-            if (sentOffsets && Number.isFinite(sentOffsets[qid])) p.boundaryOffset = sentOffsets[qid];
+            if (sentOffsets && Number.isFinite(sentOffsets[qid]) && !p.clearedFromSession && !p.reboundFromCleared) p.boundaryOffset = sentOffsets[qid];
             pendingChanged = true;
             nextPending.push(p);
           } else {

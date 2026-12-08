@@ -81,7 +81,7 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if target != nil && (target.Run != run || !target.Matches(managedOrigin(m))) {
-		writeError(w, http.StatusConflict, errWakeOrigin)
+		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeOrigin), "session_changed"))
 		return
 	}
 	since := time.Now().Add(-time.Millisecond) // the transcript stamps milliseconds
@@ -185,8 +185,12 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uEngine, _, _, liveOrigin, transcriptPath := chatLiveUnmanagedIdentity(s, info)
-	if !info.Alive || uEngine != "claude" || !liveOrigin.Valid() || !body.Target.Matches(liveOrigin) {
-		writeError(w, http.StatusConflict, errWakeOrigin)
+	if !info.Alive {
+		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeClosed), "terminal_exited"))
+		return
+	}
+	if uEngine != "claude" || !liveOrigin.Valid() || !body.Target.Matches(liveOrigin) {
+		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeOrigin), "session_changed"))
 		return
 	}
 	since := time.Now().Add(-time.Millisecond)
@@ -229,13 +233,17 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 func writeTerminalModelInputErr(w http.ResponseWriter, err error) {
 	var refused refusal
 	if errors.As(err, &refused) {
-		resp := map[string]any{"error": refused.Error(), "code": "guard"}
+		code := "guard"
+		if refused.code != "" {
+			code = refused.code
+		}
 		if refused.dialog {
-			resp["code"] = "dialog"
+			code = "dialog"
 			if refused.stage == errAgentWaitingEnter {
-				resp["code"] = "dialog_enter"
+				code = "dialog_enter"
 			}
 		}
+		resp := map[string]any{"error": refused.Error(), "code": code}
 		if refused.stage == errAgentWaiting {
 			resp["notSent"] = true
 		}
@@ -253,11 +261,16 @@ func writeTerminalModelInputErr(w http.ResponseWriter, err error) {
 		return
 	}
 	if errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) {
+		code := "session_changed"
+		if errors.Is(err, errWakeClosed) {
+			code = "terminal_exited"
+		}
+		coded := withCode(err, code)
 		if errors.As(err, &postPaste) {
-			writeError(w, http.StatusConflict, err)
+			writeError(w, http.StatusConflict, coded)
 			return
 		}
-		apierr.WriteBody(w, http.StatusConflict, apierr.BodyOf(err), map[string]any{"notSent": true})
+		apierr.WriteBody(w, http.StatusConflict, apierr.BodyOf(coded), map[string]any{"notSent": true})
 		return
 	}
 	var remote *ptyd.RemoteError

@@ -1402,6 +1402,11 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		return res, nil
 	}
 	if err != nil {
+		if errors.Is(err, errNoAgent) {
+			if _, merr := s.agents.manifest(run); merr == nil {
+				return DeliverResult{}, markNotSent(withCode(err, "terminal_exited"))
+			}
+		}
 		return DeliverResult{}, markNotSent(err)
 	}
 	interrupted := false
@@ -1478,8 +1483,8 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			}
 		}
 		if opt.When == "now" {
-			if hold := nowHold(t); hold != "" {
-				return DeliverResult{}, preWrite(errHeld{hold})
+			if err := nowHoldErr(t); err != nil {
+				return DeliverResult{}, preWrite(err)
 			}
 			if q.pastedHead() != nil {
 				return DeliverResult{}, preWrite(errHeld{pastedHold})
@@ -1493,7 +1498,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		note := ""
 		if opt.When == "steer" {
 			if t.hold != "" {
-				return DeliverResult{}, preWrite(errHeld{t.hold + "，没有写入"})
+				return DeliverResult{}, preWrite(holdErr(t, t.hold+"，没有写入"))
 			}
 			hold := steerHold(run, q, t, time.Now())
 			if hold == "" {
@@ -1549,7 +1554,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		}
 		if direct {
 			if t.hold != "" {
-				return DeliverResult{}, preWrite(errHeld{t.hold + "，没有写入"})
+				return DeliverResult{}, preWrite(holdErr(t, t.hold+"，没有写入"))
 			}
 			handled, changed, nativeErr := h.nativeDeliver(run, q, t, it)
 			if changed {
@@ -1598,9 +1603,17 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 					}
 					q.doc.Items = beforeItems
 					q.hidden = beforeHidden
-					return DeliverResult{}, preWrite(errHeld{notAt.msg + "，没有写入"})
+					heldErr := error(errHeld{notAt.msg + "，没有写入"})
+					if notAt.dialog {
+						heldErr = withCode(heldErr, "dialog")
+					}
+					return DeliverResult{}, preWrite(heldErr)
 				case errors.As(err, &notAt):
-					return DeliverResult{}, preWrite(errHeld{notAt.msg + "，没有写入"})
+					heldErr := error(errHeld{notAt.msg + "，没有写入"})
+					if notAt.dialog {
+						heldErr = withCode(heldErr, "dialog")
+					}
+					return DeliverResult{}, preWrite(heldErr)
 				case errors.As(err, &noEnter):
 					q.doc.Notice = noEnter.msg
 					var saveErr error
@@ -1612,7 +1625,11 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 					if err := saveErr; err != nil {
 						return DeliverResult{}, markMaybeSent(err)
 					}
-					return DeliverResult{}, markMaybeSent(errHeld{noEnter.msg})
+					heldErr := error(errHeld{noEnter.msg})
+					if noEnter.dialog {
+						heldErr = withCode(heldErr, "dialog_enter")
+					}
+					return DeliverResult{}, markMaybeSent(heldErr)
 				case errors.Is(err, errDialog) && opt.When != "now":
 					// An automatic delivery waits behind the dialog instead.
 					return h.enqueue(run, q, t, it, "终端里有权限框，没有写入，已排队")
@@ -1750,9 +1767,9 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 		q.mu.Unlock()
 		return t, false, markNotSent(errHeld{modelSwitchHold})
 	}
-	if hold := nowHold(t); hold != "" {
+	if err := nowHoldErr(t); err != nil {
 		q.mu.Unlock()
-		return t, false, markNotSent(errHeld{hold})
+		return t, false, markNotSent(err)
 	}
 	if q.interrupting {
 		q.mu.Unlock()
@@ -1794,8 +1811,8 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 	if err != nil {
 		return fail(err)
 	}
-	if hold := nowHold(fresh); hold != "" {
-		return fail(errHeld{hold})
+	if err := nowHoldErr(fresh); err != nil {
+		return fail(err)
 	}
 	return fresh, true, nil
 }

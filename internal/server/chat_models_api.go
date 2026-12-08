@@ -79,7 +79,9 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		observed         string
 		selection        string
 		effort           string
+		canSwitchInPlace bool
 		canRestartFresh  bool
+		isResumable      bool
 		managedManifest  model.Manifest
 		hasManagedTarget bool
 	)
@@ -120,12 +122,14 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		resumable := restore.Resumable
+		if s.AgentResumable != nil {
+			resumable = s.AgentResumable
+		}
+		isResumable = resumable(m)
+		canSwitchInPlace = engine == "claude" && info.Alive
 		if engine == "codex" {
-			resumable := restore.Resumable
-			if s.AgentResumable != nil {
-				resumable = s.AgentResumable
-			}
-			canRestartFresh = !resumable(m) && providers.BindExplicit(m).SessionID == "" && providers.LiveCodexThread(m) == ""
+			canRestartFresh = !isResumable && providers.BindExplicit(m).SessionID == "" && providers.LiveCodexThread(m) == ""
 		}
 	} else {
 		if !info.Alive || info.PID <= 0 {
@@ -161,6 +165,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		if proven != nil {
 			b = providers.Binding{SessionID: proven.Session.ID, Transcript: proven.Session.Transcript}
 		}
+		canSwitchInPlace = engine == "claude" && proven != nil && u.identity.Valid()
 		nativeHome = providers.RunSessionHomeFor(model.Manifest{Profile: model.Profile{Engine: engine}}, b)
 		if u.Process != "" {
 			if resolved, rerr := providers.Executable(model.Profile{Engine: engine, Command: u.Process}); rerr == nil {
@@ -265,7 +270,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	profilesOut := []chatModelProfile{}
-	if hasManagedTarget && catErr == nil {
+	if hasManagedTarget && isResumable && catErr == nil {
 		for _, p := range catalog {
 			if p.Hidden || !p.Available || p.Engine != engine {
 				continue
@@ -303,7 +308,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 			Selection: selClean,
 			Effort:    effort,
 		},
-		CanSwitchInPlace: engine == "claude",
+		CanSwitchInPlace: canSwitchInPlace,
 		CanRestartFresh:  canRestartFresh,
 		Candidates:       candidates,
 		Profiles:         profilesOut,

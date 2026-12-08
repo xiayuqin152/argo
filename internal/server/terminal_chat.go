@@ -46,12 +46,12 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			fail(w, invalid("仅聊天接口支持 identity=1"))
 			return
 		}
-		origin, path, lc, err := s.chatOriginWithLifecycle(r.PathValue("id"))
+		origin, path, lc, cleared, err := s.chatOriginWithLifecycle(r.PathValue("id"))
 		if err != nil {
 			fail(w, err)
 			return
 		}
-		if expected := query.Get("session"); expected != "" && expected != origin.Session {
+		if expected := query.Get("session"); expected != "" && expected != origin.Session && (lc.Alive || origin.Valid()) {
 			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 			return
 		}
@@ -62,7 +62,10 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			return
 		}
 		resp := map[string]any{"identity": origin}
-		if path != "" {
+		if lc.Alive && cleared {
+			resp["cleared"] = true
+			resp["end"] = int64(0)
+		} else if path != "" {
 			if st, err := os.Stat(path); err == nil {
 				resp["end"] = st.Size()
 			}
@@ -85,7 +88,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		fail(w, err)
 		return
 	}
-	if expected != "" && expected != origin.Session {
+	if expected != "" && expected != origin.Session && (lc.Alive || origin.Valid()) {
 		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
@@ -157,8 +160,12 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		}
 	}
 	writeFreshEmpty := func(isCleared bool) {
-		if at > 0 {
-			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: sessions.ErrBadCursor.Error(), Code: "bad_cursor"})
+		if at > 0 && !(isCleared && after != "") {
+			code := "bad_cursor"
+			if isCleared {
+				code = "session_changed"
+			}
+			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: sessions.ErrBadCursor.Error(), Code: code})
 			return
 		}
 		source := sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: path})
@@ -256,7 +263,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		fail(w, err)
 		return
 	}
-	if expected != "" && expected != origin.Session {
+	if expected != "" && expected != origin.Session && (lc.Alive || origin.Valid()) {
 		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
@@ -287,8 +294,12 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeFreshEmpty := func(isCleared bool) {
-		if raw != "" && raw != "0:0" {
-			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: sessions.ErrBadCursor.Error(), Code: "bad_cursor"})
+		if raw != "" && raw != "0:0" && !(isCleared && direction == "after") {
+			code := "bad_cursor"
+			if isCleared {
+				code = "session_changed"
+			}
+			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: sessions.ErrBadCursor.Error(), Code: code})
 			return
 		}
 		slc := lc.toSessions()
@@ -474,30 +485,47 @@ func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycl
 }
 
 func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
-	origin, _, _, err := s.chatOriginWithLifecycle(id)
+	origin, _, _, _, err := s.chatOriginWithLifecycle(id)
 	return origin, err
 }
 
 func (s *Server) chatOriginWithPath(id string) (terminalAgentIdentity, string, error) {
-	origin, path, _, err := s.chatOriginWithLifecycle(id)
+	origin, path, _, _, err := s.chatOriginWithLifecycle(id)
 	return origin, path, err
 }
 
-func (s *Server) chatOriginWithLifecycle(id string) (terminalAgentIdentity, string, chatLifecycle, error) {
+func (s *Server) chatOriginWithLifecycle(id string) (terminalAgentIdentity, string, chatLifecycle, bool, error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
-		return terminalAgentIdentity{}, "", chatLifecycle{}, err
+		return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
 	}
 	if a := agentOf(info); a != nil {
 		m, err := s.agents.manifest(a.Run)
 		if err != nil {
-			return terminalAgentIdentity{}, "", chatLifecycle{}, err
+			return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
 		}
 		origin := managedOrigin(m)
-		return origin, managedChatTranscriptPath(m, origin), s.chatLifecycleOf(info, m.Profile.Engine), nil
+		cleared := false
+		if origin.Engine == "codex" && origin.Session != "" {
+			cleared = s.codexSessionCleared(a.Run, origin.Session, m.LaunchID)
+		}
+		return origin, managedChatTranscriptPath(m, origin), s.chatLifecycleOf(info, m.Profile.Engine), cleared, nil
 	}
 	liveEngine, _, _, origin, path := chatLiveUnmanagedIdentity(s, info)
-	return origin, path, s.chatLifecycleOf(info, liveEngine), nil
+	if liveEngine == "" {
+		if ea := endedAgentOf(info); ea != nil {
+			if m, merr := s.agents.manifest(ea.Run); merr == nil {
+				origin = managedOrigin(m)
+				path = managedChatTranscriptPath(m, origin)
+			}
+		} else if !info.Alive {
+			if ms, ok := s.terminalObservations.lastManualSession(info.ID); ok {
+				origin = ms.Identity()
+				path = ms.Transcript
+			}
+		}
+	}
+	return origin, path, s.chatLifecycleOf(info, liveEngine), false, nil
 }
 
 func managedChatTranscriptPath(m model.Manifest, origin terminalAgentIdentity) string {
@@ -544,7 +572,21 @@ func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgen
 		return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, cleared, nil
 	}
 	origin, path, liveEngine = s.unmanagedChatSource(info, expectedSession)
-	return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, "", false, nil
+	if liveEngine == "" {
+		if ea := endedAgentOf(info); ea != nil {
+			runID = ea.Run
+			if m, merr := s.agents.manifest(ea.Run); merr == nil {
+				origin = managedOrigin(m)
+				path = managedChatTranscriptPath(m, origin)
+			}
+		} else if !info.Alive {
+			if ms, ok := s.terminalObservations.lastManualSession(info.ID); ok {
+				origin = ms.Identity()
+				path = ms.Transcript
+			}
+		}
+	}
+	return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, false, nil
 }
 
 func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (terminalAgentIdentity, string, string) {
@@ -603,7 +645,7 @@ func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) err
 		return err
 	}
 	if !info.Alive {
-		return errWakeOrigin
+		return errWakeClosed
 	}
 	if a := agentOf(info); a != nil {
 		m, err := s.agents.manifest(a.Run)
@@ -617,6 +659,16 @@ func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) err
 		return nil
 	}
 	return errWakeOrigin
+}
+
+func chatTargetRefusal(stage error, err error) refusal {
+	if errors.Is(err, errWakeClosed) {
+		return codedRefusal(stage, "terminal_exited", "当前终端已退出")
+	}
+	if errors.Is(err, errWakeOrigin) {
+		return codedRefusal(stage, "session_changed", err.Error())
+	}
+	return guardRefusal(stage, err.Error())
 }
 
 // waitChatDraft waits for the CLI to consume an earlier Enter and repaint its
@@ -637,7 +689,7 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 	}
 	for {
 		if err := s.verifyChatTarget(id, expected); err != nil {
-			return guardRefusal(errAgentWaiting, err.Error())
+			return chatTargetRefusal(errAgentWaiting, err)
 		}
 		screen, err := resumeScreen(s, id)
 		if err != nil {
@@ -682,8 +734,19 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	defer s.lockSubmit(id)()
-	if err := s.verifyChatTarget(id, body.Target); err != nil {
+	writeTargetConflict := func(err error) {
+		if errors.Is(err, errWakeClosed) {
+			writeError(w, http.StatusConflict, withCode(markNotSent(err), "terminal_exited"))
+			return
+		}
+		if errors.Is(err, errWakeOrigin) {
+			writeError(w, http.StatusConflict, withCode(markNotSent(err), "session_changed"))
+			return
+		}
 		writeError(w, http.StatusConflict, err)
+	}
+	if err := s.verifyChatTarget(id, body.Target); err != nil {
+		writeTargetConflict(err)
 		return
 	}
 	screen, err := resumeScreen(s, id)
@@ -697,7 +760,7 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	// Reading a screen can race a process exit or /resume too.
 	if err := s.verifyChatTarget(id, body.Target); err != nil {
-		writeError(w, http.StatusConflict, err)
+		writeTargetConflict(err)
 		return
 	}
 	if err := interruptInput(s, ptyd.Info{ID: id}, []byte(interruptKey(body.Target.Engine))); err != nil {

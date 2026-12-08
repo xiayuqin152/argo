@@ -1042,4 +1042,36 @@ test('RC-2 & RC-3: TerminalPane.onAgentReleased clears stale awaitingViewer flag
   assert.equal(p.info.awaitingViewer, false, 'released shell must not retain stale awaitingViewer');
 });
 
+test('RC-3: dead applyWaitingPage preserves already-rendered history items while clearing identity and locking composer', async (t) => {
+  const f = createChatFixture(t, { managed: false, engine: 'claude' });
+  await flush();
+
+  f.setPage({
+    identity: f.chat.identity,
+    source: 'src-live',
+    items: [{ id: 'm-keep', offset: 0, type: 'message', role: 'assistant', text: 'must stay visible after exit' }],
+    start: 0,
+    end: 40,
+    alive: true,
+  });
+  await f.chat.load('latest');
+  assert.match(textOf(f.chat.list), /must stay visible after exit/);
+
+  // Simulate dead waiting page (e.g. server restarted after unmanaged PTY exited).
+  f.setPage({
+    waiting: '当前终端或 CLI 已退出',
+    items: [],
+    alive: false,
+    exited: true,
+    exitCode: 0,
+  });
+  await f.chat.load('tail');
+  assert.equal(f.chat.isDead(), true);
+  assert.equal(f.chat.identity, null);
+  assert.equal(f.chat.lastIdentity?.session, 's-1');
+  assert.equal(f.chat.input.disabled, true);
+  assert.match(textOf(f.chat.list), /must stay visible after exit/, 'dead waiting fallback must not wipe already-rendered history');
+  assert.match(textOf(f.chat.lifecycleBar), /CLI 已退出（退出码 0）；历史记录仍可查看/);
+});
+
 

@@ -768,6 +768,35 @@ test('chat-model.js: local candidate source badges, compatible profile switch, 0
   };
   await scopeA.switchChatModel(chatD, { hostID: 'h1', ws: 'w1', run: 'r1', identity: chatD.identity });
   assert.equal(profileBtnDisabled, true, 'profile switch buttons disabled while working');
+
+  // Case E: Unbound unmanaged Claude (canSwitchInPlace: false / identity: null) opens read-only picker and never POSTs /model.
+  let unboundLabels = [];
+  let unboundBodyText = '';
+  let termModelPosts = 0;
+  const chatE = {
+    ...chatC,
+    identity: null,
+    p: { hostID: 'h1', ws: 'w1', id: 't1', agent: null, info: { unmanaged: { engine: 'claude', state: 'done' } } },
+    api: {
+      terminalChatModels: async () => ({
+        engine: 'claude', managed: false, profile: 'Claude Code',
+        current: { observed: '', selection: '', effort: '' },
+        canSwitchInPlace: false, canRestartFresh: false,
+        candidates: [{ id: 'claude-sonnet-5-5', sources: ['settings'] }],
+        profiles: [],
+      }),
+      terminalModel: async () => { termModelPosts++; return { switched: true }; },
+    },
+  };
+  scopeA.modal = async (options) => {
+    unboundLabels = Array.from(options.buttons, (b) => b.label);
+    unboundBodyText = JSON.stringify(options.body);
+    return null;
+  };
+  await scopeA.switchChatModel(chatE, { hostID: 'h1', ws: 'w1', run: '', identity: null });
+  assert.deepEqual(unboundLabels, ['取消', '在终端打开 /model']);
+  assert.match(unboundBodyText, /手动启动 Claude/);
+  assert.equal(termModelPosts, 0);
 });
 
 test('r30 review regressions: unbound draft handoff/carry, queued Codex /new guard, non-slash draft preservation, unknownQuestion guard, mixed-case slash receipt', async (t) => {
@@ -834,4 +863,47 @@ test('r30 review regressions: unbound draft handoff/carry, queued Codex /new gua
   );
   assert.equal(mixed.changed, true);
   assert.equal(mixed.remaining.length, 0);
+
+  // 6. Codex /new -> first follow-up message rebinds from cleared S1 to new rollout S2 at offset 0 and reconciles cleanly (never stuck!).
+  const cx2 = createChatFixture(t, { managed: true, engine: 'codex' });
+  const idS1 = { run: 'run-1', engine: 'codex', session: 'S1' };
+  const idS2 = { run: 'run-1', engine: 'codex', session: 'S2' };
+  cx2.setPage({ identity: idS1, source: 'cx-s1', items: [{ id: 'old-1', offset: 0, type: 'message', role: 'assistant', text: 'old turn' }], start: 0, end: 500, newer: false });
+  await cx2.chat.load('latest');
+  // Queued /new on working Codex -> server tail poll returns cleared:true, end:0 (even before applyQueueView sets queueDelivered!).
+  cx2.cards.get('run-1').state = 'working';
+  cx2.setDeliverResult({ ok: true, delivered: false, queued: true, item: { id: 'q-new-2' } });
+  cx2.chat.input.value = '/new';
+  cx2.chat.updateComposer();
+  await cx2.chat.send();
+  await flush();
+  assert.equal(cx2.chat.pending.length, 1);
+  cx2.setPage({ identity: idS1, source: 'cx-s1', fresh: true, cleared: true, items: [], start: 0, end: 0, newer: false });
+  await cx2.chat.load('tail');
+  assert.equal(cx2.chat.pending.length, 0, 'queued /new receipt clears on cleared tail page even before queue poll');
+  assert.equal(cx2.chat.clearedSession, 'S1');
+  assert.equal(cx2.chat.end, 0);
+  // User sends first follow-up message while S1 is cleared; ?identity=1 returns cleared:true, end:0.
+  cx2.cards.get('run-1').state = 'done';
+  cx2.setPage({ identity: idS1, source: 'cx-s1', fresh: true, cleared: true, items: [], start: 0, end: 0, newer: false, alive: true });
+  cx2.setDeliverResult({ ok: true, delivered: true, queued: false });
+  cx2.chat.input.value = 'first message in new thread';
+  cx2.chat.updateComposer();
+  await cx2.chat.send();
+  await flush();
+  assert.equal(cx2.chat.pending.length, 1);
+  assert.equal(cx2.chat.pending[0].clearedFromSession, 'S1');
+  assert.equal(cx2.chat.pending[0].boundaryOffset, 0);
+  // Codex creates new rollout S2 at offset 0 echoing the message -> identity rotates S1->S2, receipt rebinds and clears!
+  cx2.setPage({
+    identity: idS2,
+    source: 'cx-s2',
+    items: [{ id: 'u-s2', offset: 0, type: 'message', role: 'user', text: 'first message in new thread' }],
+    start: 0,
+    end: 80,
+    newer: false,
+  });
+  await cx2.chat.load('tail');
+  assert.equal(cx2.chat.identity.session, 'S2');
+  assert.equal(cx2.chat.pending.length, 0, 'post-clear follow-up receipt rebinds to S2 and reconciles instead of sticking forever');
 });

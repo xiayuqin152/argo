@@ -482,7 +482,7 @@ func TestTerminalChatUnmanagedClaudePasteOnlyAndNotSent(t *testing.T) {
 		t.Fatalf("pre-write draft refusal = %d %s, want 409 with notSent:true", w.Code, w.Body)
 	}
 
-	// Pre-write stale target refusal includes notSent: true.
+	// Pre-write stale target refusal returns structured session_changed with notSent: true.
 	stale := target
 	stale.Session = "stale-session"
 	w = e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
@@ -490,8 +490,8 @@ func TestTerminalChatUnmanagedClaudePasteOnlyAndNotSent(t *testing.T) {
 	}, bearer)
 	resp = map[string]any{}
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
-	if w.Code != http.StatusConflict || resp["code"] != "guard" || resp["notSent"] != true {
-		t.Fatalf("stale target refusal = %d %s, want 409 code=guard notSent:true", w.Code, w.Body)
+	if w.Code != http.StatusConflict || resp["code"] != "session_changed" || resp["notSent"] != true {
+		t.Fatalf("stale target refusal = %d %s, want 409 code=session_changed notSent:true", w.Code, w.Body)
 	}
 
 	// Pre-write permission dialog refuses even paste-only with code="dialog" and notSent: true.

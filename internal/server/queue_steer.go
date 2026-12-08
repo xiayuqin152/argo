@@ -159,7 +159,11 @@ func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (Deliv
 			if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
 				return DeliverResult{}, markMaybeSent(err)
 			}
-			return DeliverResult{}, markMaybeSent(errHeld{noEnter.msg})
+			heldErr := error(errHeld{noEnter.msg})
+			if noEnter.dialog {
+				heldErr = withCode(heldErr, "dialog_enter")
+			}
+			return DeliverResult{}, markMaybeSent(heldErr)
 		}
 		return DeliverResult{}, err
 	}

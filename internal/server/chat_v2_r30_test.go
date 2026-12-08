@@ -187,13 +187,27 @@ func TestFreshEmptyChatAndCodexCleared(t *testing.T) {
 	if items, ok := clearedPage["items"].([]any); !ok || len(items) != 0 {
 		t.Fatalf("post-/new codex /chat items = %#v, want []", clearedPage["items"])
 	}
-	if w := e.do(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?after=10", nil, bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"bad_cursor"`) {
-		t.Fatalf("post-/new codex after=10 = %d %s, want 409 bad_cursor", w.Code, w.Body)
+	// Tail polls from the pre-clear cursor (?after=<oldEnd>&session=<oldThread>)
+	// return 200 cleared empty pages instead of 409 bad_cursor so queued /new
+	// deliveries never falsely fail receipts; history pagination (?before=10)
+	// returns 409 session_changed; ?identity=1 reports cleared:true, end:0.
+	var clearedTail map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?after=10&session="+oldThread, nil, &clearedTail)
+	if clearedTail["fresh"] != true || clearedTail["cleared"] != true || clearedTail["end"] != float64(0) {
+		t.Fatalf("post-/new codex tail after=10 = %+v, want 200 fresh+cleared end=0", clearedTail)
+	}
+	if w := e.do(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?before=10", nil, bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"session_changed"`) {
+		t.Fatalf("post-/new codex before=10 = %d %s, want 409 session_changed", w.Code, w.Body)
+	}
+	var clearedIdent map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?identity=1&session="+oldThread, nil, &clearedIdent)
+	if clearedIdent["cleared"] != true || clearedIdent["end"] != float64(0) {
+		t.Fatalf("post-/new codex identity=1 = %+v, want cleared=true end=0", clearedIdent)
 	}
 	var clearedBounded sessions.BoundedChatPage
-	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1", nil, &clearedBounded)
-	if !clearedBounded.Fresh || !clearedBounded.Cleared || clearedBounded.Start != "0:0" || len(clearedBounded.Items) != 0 {
-		t.Fatalf("post-/new codex bounded = %+v", clearedBounded)
+	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1&after=10:0&session="+oldThread, nil, &clearedBounded)
+	if !clearedBounded.Fresh || !clearedBounded.Cleared || clearedBounded.Start != "0:0" || clearedBounded.End != "0:0" || len(clearedBounded.Items) != 0 {
+		t.Fatalf("post-/new codex bounded after=10:0 = %+v", clearedBounded)
 	}
 	// Follow-up message immediately after /new bypasses native queue (goes to PTY, NOT blocked 60s by justSubmitted!).
 	var followRes DeliverResult
@@ -817,3 +831,264 @@ func TestWaitSteerDraftClearsTransientAndBlocksPermission(t *testing.T) {
 		t.Fatalf("dialog on screen must queue steer: %+v", res)
 	}
 }
+
+func TestCrossStackSeamContracts(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	origWait := modelSwitchWait
+	modelSwitchWait = 200 * time.Millisecond
+	t.Cleanup(func() { modelSwitchWait = origWait })
+
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond, KnownEnterDelay: time.Millisecond})
+	fakeAgent(t, e)
+	root, _ := e.repos()
+	ws := e.workspace(root)
+
+	// --- Defect A & E: Managed Claude dialog, session_changed, and terminal_exited codes ---
+	run, launch, session, _ := queueAgent(t, e, ws, root)
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", launch)
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": session, "source": "startup"})
+	var termID string
+	for _, info := range mustListPTY(t, e) {
+		if a := agentOf(info); a != nil && a.Run == run {
+			termID = info.ID
+			break
+		}
+	}
+	if termID == "" {
+		t.Fatal("managed terminal not found")
+	}
+
+	// Permission dialog on screen -> POST /api/agents/{run}/model, managed /api/terminals/{id}/model,
+	// and POST /api/agents/{run}/queue (when:"now") all emit HTTP 409 code="dialog" with notSent:true.
+	permScreen := ptyd.Screen{Lines: []string{"Bash command", "Do you want to proceed?", "❯ 1. Yes", "  2. No"}, CursorX: 0, CursorY: 2}
+	stubScreen(t, permScreen, nil)
+	for _, tc := range []struct {
+		name string
+		path string
+		body map[string]any
+	}{
+		{"agent model perm dialog", "/api/agents/" + run + "/model", map[string]any{"model": "claude-sonnet-5-5", "resume": false}},
+		{"managed terminal model perm dialog", "/api/terminals/" + termID + "/model", map[string]any{"model": "claude-sonnet-5-5"}},
+		{"managed queue now perm dialog", "/api/agents/" + run + "/queue", map[string]any{"text": "hi", "submit": true, "when": "now"}},
+	} {
+		w := e.do(http.MethodPost, tc.path, tc.body, bearer)
+		var resp map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusConflict || resp["code"] != "dialog" || resp["notSent"] != true {
+			t.Fatalf("%s = %d %s, want 409 code=dialog notSent:true", tc.name, w.Code, w.Body)
+		}
+	}
+
+	// Generic TUI dialog (non-permission) on screen -> also emits code="dialog" with notSent:true.
+	tuiDialog := ptyd.Screen{Lines: []string{"Select model", "❯ 1. Sonnet", "  2. Opus", "Enter to confirm · Esc to cancel"}, CursorX: 0, CursorY: 1}
+	stubScreen(t, tuiDialog, nil)
+	{
+		w := e.do(http.MethodPost, "/api/agents/"+run+"/model", map[string]any{"model": "claude-sonnet-5-5", "resume": false}, bearer)
+		var resp map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusConflict || resp["code"] != "dialog" || resp["notSent"] != true {
+			t.Fatalf("managed TUI dialog model switch = %d %s, want 409 code=dialog notSent:true", w.Code, w.Body)
+		}
+	}
+
+	// Stale target on managed queue and model switch -> 409 code="session_changed" with notSent:true.
+	stubScreen(t, idleScreen, nil)
+	staleTarget := terminalAgentIdentity{Run: run, Engine: "claude", Session: "wrong-session"}
+	for _, tc := range []struct {
+		name string
+		path string
+		body map[string]any
+	}{
+		{"managed queue stale target", "/api/agents/" + run + "/queue", map[string]any{"text": "hi", "submit": true, "when": "auto", "target": staleTarget}},
+		{"managed model stale target", "/api/agents/" + run + "/model", map[string]any{"model": "claude-sonnet-5-5", "resume": false, "target": staleTarget}},
+	} {
+		w := e.do(http.MethodPost, tc.path, tc.body, bearer)
+		var resp map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusConflict || resp["code"] != "session_changed" || resp["notSent"] != true {
+			t.Fatalf("%s = %d %s, want 409 code=session_changed notSent:true", tc.name, w.Code, w.Body)
+		}
+	}
+
+	// Exited managed run -> POST /api/agents/{run}/queue returns 409 code="terminal_exited" with notSent:true.
+	exitedAt := time.Now().UTC()
+	code0 := 0
+	if err := store.Write(run, "runtime.json", model.Runtime{LaunchID: launch, Exited: &exitedAt, ExitCode: &code0}); err != nil {
+		t.Fatal(err)
+	}
+	{
+		w := e.do(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "after exit", "submit": true, "when": "auto", "source": "chat"}, bearer)
+		var resp map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusConflict || resp["code"] != "terminal_exited" || resp["notSent"] != true {
+			t.Fatalf("exited managed queue = %d %s, want 409 code=terminal_exited notSent:true", w.Code, w.Body)
+		}
+	}
+
+	// --- Defect B: 0-turn non-resumable managed run omits profiles; unbound unmanaged Claude sets canSwitchInPlace=false ---
+	claudeHome := filepath.Join(e.home, ".claude")
+	wrap1 := filepath.Join(e.home, "bin", "claude-z1")
+	wrap2 := filepath.Join(e.home, "bin", "claude-z2")
+	writeExec(t, wrap1, "#!/bin/sh\nsleep 60\n")
+	writeExec(t, wrap2, "#!/bin/sh\nsleep 60\n")
+	cfgDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom")
+	write(t, filepath.Join(cfgDir, "config.json"), fmt.Sprintf(`{"profiles":[
+		{"name":"Zero CC 1","engine":"claude","command":%q,"native_home":%q},
+		{"name":"Zero CC 2","engine":"claude","command":%q,"native_home":%q}
+	]}`, wrap1, claudeHome, wrap2, claudeHome))
+	var zeroTerm terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": root, "profile": "Zero CC 1"}, &zeroTerm)
+	var zeroModels chatModelsResponse
+	e.api(http.MethodGet, "/api/terminals/"+zeroTerm.ID+"/chat/models", nil, &zeroModels)
+	if len(zeroModels.Profiles) != 0 {
+		t.Fatalf("0-turn non-resumable managed Claude must omit profiles, got %+v", zeroModels.Profiles)
+	}
+	// Once transcript exists on disk (resumable), compatible profiles appear.
+	zm, _ := store.Manifest(zeroTerm.Agent.Run)
+	write(t, providers.ClaudeTranscriptPath(claudeHome, root, zm.RootSessionID), `{"type":"user","uuid":"u1","message":{"content":"first turn"}}`+"\n")
+	e.api(http.MethodGet, "/api/terminals/"+zeroTerm.ID+"/chat/models", nil, &zeroModels)
+	if len(zeroModels.Profiles) < 2 {
+		t.Fatalf("resumable managed Claude should expose compatible profiles, got %+v", zeroModels.Profiles)
+	}
+
+	// Unmanaged Claude WITHOUT proven session identity -> canSwitchInPlace=false.
+	uNoSessBin := filepath.Join(e.home, "bin", "claude")
+	writeExec(t, uNoSessBin, "#!/bin/sh\nwhile :; do sleep 1; done\n")
+	var uNoSessTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root}, &uNoSessTerm)
+	e.api(http.MethodPost, "/api/terminals/"+uNoSessTerm.ID+"/input", map[string]any{"data": uNoSessBin + "\n"}, nil)
+	var uNoSessPID int
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if info, err := e.s.PTY.Get(uNoSessTerm.ID); err == nil && info.Alive {
+			for _, p := range providers.ForegroundProcesses(info.PID) {
+				if eng, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); eng == "claude" {
+					uNoSessPID = p.PID
+					break
+				}
+			}
+		}
+		if uNoSessPID > 0 {
+			break
+		}
+	}
+	if uNoSessPID == 0 {
+		t.Fatal("unbound unmanaged claude did not start")
+	}
+	var uNoSessModels chatModelsResponse
+	e.api(http.MethodGet, "/api/terminals/"+uNoSessTerm.ID+"/chat/models", nil, &uNoSessModels)
+	if uNoSessModels.Engine != "claude" || uNoSessModels.CanSwitchInPlace {
+		t.Fatalf("unbound unmanaged Claude /chat/models = %+v, want canSwitchInPlace=false", uNoSessModels)
+	}
+
+	// --- Defect C & E: Dead unmanaged CLI preserves readable transcript across exit + list pruning; bound input returns terminal_exited ---
+	deadSID := "72222222-3333-4444-8555-666666666667"
+	deadTranscript := providers.ClaudeTranscriptPath(claudeHome, root, deadSID)
+	write(t, deadTranscript, `{"type":"user","uuid":"du1","sessionId":"`+deadSID+`","cwd":"`+root+`","message":{"content":"keep me visible"}}`+"\n"+
+		`{"type":"assistant","uuid":"da1","sessionId":"`+deadSID+`","cwd":"`+root+`","message":{"content":[{"type":"text","text":"history survives exit"}]}}`+"\n")
+	deadScript := filepath.Join(e.home, "bin", "claude-exitable")
+	deadFlag := filepath.Join(e.home, "exit-now")
+	writeExec(t, deadScript, "#!/bin/sh\nwhile [ ! -f \""+deadFlag+"\" ]; do sleep 0.05; done\nexit 7\n")
+	// Symlink named "claude" in a private bin dir so process name matches claude engine.
+	deadBinDir := filepath.Join(e.home, "deadbin")
+	if err := os.MkdirAll(deadBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deadClaude := filepath.Join(deadBinDir, "claude")
+	if err := os.Symlink(deadScript, deadClaude); err != nil {
+		t.Fatal(err)
+	}
+	var uDeadTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root, "command": []string{deadClaude, "--session-id", deadSID}}, &uDeadTerm)
+	waitUnmanaged(t, e, uDeadTerm.ID, func(u *terminalUnmanaged) bool { return u.Session != nil && u.Session.ID == deadSID })
+	var livePage struct {
+		Identity terminalAgentIdentity `json:"identity"`
+		End      int64                 `json:"end"`
+		Items    []any                 `json:"items"`
+	}
+	e.api(http.MethodGet, "/api/terminals/"+uDeadTerm.ID+"/chat", nil, &livePage)
+	if !livePage.Identity.Valid() || len(livePage.Items) != 2 {
+		t.Fatalf("live unmanaged /chat before exit = %+v", livePage)
+	}
+	// Trigger PTY exit with exit code 7 and wait for !Alive.
+	write(t, deadFlag, "bye\n")
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if info, err := e.s.PTY.Get(uDeadTerm.ID); err == nil && !info.Alive {
+			break
+		}
+	}
+	// Run GET /api/terminals (triggers terminalObservations.keep(alive)) to prove exitedSessions survives list pruning!
+	var terms []terminalView
+	e.api(http.MethodGet, "/api/terminals?ws="+ws, nil, &terms)
+	// Tail poll with ?after=<end>&session=<deadSID> MUST return 200 (NOT 409 session_changed!) with alive:false, exited:true, exitCode:7.
+	var deadTail map[string]any
+	e.api(http.MethodGet, fmt.Sprintf("/api/terminals/%s/chat?after=%d&session=%s", uDeadTerm.ID, livePage.End, deadSID), nil, &deadTail)
+	if deadTail["alive"] != false || deadTail["exited"] != true || deadTail["exitCode"] != float64(7) {
+		t.Fatalf("dead unmanaged tail /chat = %+v, want alive=false exited=true exitCode=7", deadTail)
+	}
+	// Latest read and bounded read still serve full history!
+	var deadLatest map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+uDeadTerm.ID+"/chat", nil, &deadLatest)
+	if items, ok := deadLatest["items"].([]any); !ok || len(items) != 2 || deadLatest["alive"] != false || deadLatest["exited"] != true {
+		t.Fatalf("dead unmanaged latest /chat = %+v, want 2 readable history items", deadLatest)
+	}
+	// Bound POST /api/terminals/{id}/input with target on dead PTY -> HTTP 409 code="terminal_exited" with notSent:true!
+	{
+		w := e.do(http.MethodPost, "/api/terminals/"+uDeadTerm.ID+"/input", map[string]any{
+			"data": ps + "raced with exit" + pe, "submit": true, "guard": true, "target": livePage.Identity,
+		}, bearer)
+		var resp map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusConflict || resp["code"] != "terminal_exited" || resp["notSent"] != true {
+			t.Fatalf("bound input on dead PTY = %d %s, want 409 code=terminal_exited notSent:true", w.Code, w.Body)
+		}
+	}
+	// Even without cached exitedSessions (simulated server restart), tail poll on dead PTY returns 200 waiting (NOT 409 session_changed).
+	e.s.terminalObservations.remove(uDeadTerm.ID)
+	var deadUncached map[string]any
+	e.api(http.MethodGet, fmt.Sprintf("/api/terminals/%s/chat?after=%d&session=%s", uDeadTerm.ID, livePage.End, deadSID), nil, &deadUncached)
+	if deadUncached["waiting"] == nil || deadUncached["alive"] != false || deadUncached["exited"] != true {
+		t.Fatalf("dead uncached tail /chat = %+v, want 200 dead waiting page without 409", deadUncached)
+	}
+
+	// --- Defect C & E: Released managed Agent (EndedAgent) serves readable transcript and queue rejects with terminal_exited ---
+	relMeta, err := json.Marshal(agentMeta{Run: zeroTerm.Agent.Run, Engine: "claude", Profile: "Zero CC 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relInfo, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws, CWD: root, Command: []string{"/bin/sh", "-c", "sleep 60"}, EndedAgent: relMeta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(relInfo.ID) })
+	var relTail map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+relInfo.ID+"/chat?after=0&session="+zm.RootSessionID, nil, &relTail)
+	if relTail["alive"] != false || relTail["exited"] != true || relTail["released"] != true {
+		t.Fatalf("released managed /chat lifecycle = %+v, want alive=false exited=true released=true", relTail)
+	}
+	if items, ok := relTail["items"].([]any); !ok || len(items) == 0 {
+		t.Fatalf("released managed /chat dropped readable history: %+v", relTail)
+	}
+	// Close the live managed terminal of zeroTerm so zeroTerm.Agent.Run has manifest but no live agent terminal -> 404 code="terminal_exited" notSent:true!
+	_ = e.s.PTY.Kill(zeroTerm.ID)
+	{
+		w := e.do(http.MethodPost, "/api/agents/"+zeroTerm.Agent.Run+"/queue", map[string]any{"text": "after close", "submit": true, "when": "auto"}, bearer)
+		var resp map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusNotFound || resp["code"] != "terminal_exited" || resp["notSent"] != true {
+			t.Fatalf("closed managed queue = %d %s, want 404 code=terminal_exited notSent:true", w.Code, w.Body)
+		}
+	}
+}
+
+func mustListPTY(t *testing.T, e *env) []ptyd.Info {
+	t.Helper()
+	list, err := e.s.PTY.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+

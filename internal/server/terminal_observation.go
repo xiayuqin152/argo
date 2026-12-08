@@ -13,8 +13,9 @@ import (
 // unchanged screens on every display poll. Native transcripts are still read
 // each time. Writers use unmanagedOf and the live screen guards directly.
 type terminalObservations struct {
-	mu    sync.Mutex
-	terms map[string]*terminalObservation
+	mu             sync.Mutex
+	terms          map[string]*terminalObservation
+	exitedSessions map[string]providers.ManualSession
 }
 
 type terminalObservation struct {
@@ -115,14 +116,43 @@ func (c *terminalObservations) noteManualSession(info ptyd.Info, engine string, 
 func (c *terminalObservations) noteManualSessionAt(info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession, at time.Time) {
 	o := c.entry(info.ID)
 	o.mu.Lock()
+	noted := false
 	if !o.sessionChecked.After(at) {
 		o.sessionPID, o.sessionEngine = info.PID, engine
 		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
 		o.sessionInput = info.InputAt
 		o.sessionChecked = time.Now()
 		o.session, o.sessionOK = ms, true
+		noted = true
 	}
 	o.mu.Unlock()
+	if noted {
+		c.noteExitedSession(info.ID, ms)
+	}
+}
+
+func (c *terminalObservations) noteExitedSession(id string, ms providers.ManualSession) {
+	if id == "" || ms.ProcessStart == "" || !ms.Identity().Valid() {
+		return
+	}
+	c.mu.Lock()
+	if c.exitedSessions == nil {
+		c.exitedSessions = map[string]providers.ManualSession{}
+	}
+	c.exitedSessions[id] = ms
+	c.mu.Unlock()
+}
+
+// lastManualSession returns the last proven manual session bound to terminal id,
+// preserved across PTY exit until the terminal itself is removed from ptyd.
+func (c *terminalObservations) lastManualSession(id string) (providers.ManualSession, bool) {
+	if id == "" {
+		return providers.ManualSession{}, false
+	}
+	c.mu.Lock()
+	ms, ok := c.exitedSessions[id]
+	c.mu.Unlock()
+	return ms, ok
 }
 
 // clearManualSession drops a cached manual session when a fresh foreground
@@ -211,14 +241,19 @@ func (c *terminalObservations) manualSessionProbe(info ptyd.Info, engine string,
 		}
 	}
 	o.mu.Lock()
+	noted := false
 	if !o.sessionChecked.After(now) {
 		o.sessionPID, o.sessionEngine = info.PID, engine
 		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
 		o.sessionInput = info.InputAt
 		o.sessionChecked = time.Now()
 		o.session, o.sessionOK = ms, ok
+		noted = ok
 	}
 	o.mu.Unlock()
+	if noted {
+		c.noteExitedSession(info.ID, ms)
+	}
 	return ms, ok
 }
 
@@ -352,10 +387,16 @@ func (c *terminalObservations) keep(alive map[string]bool) {
 			delete(c.terms, id)
 		}
 	}
+	for id := range c.exitedSessions {
+		if _, exists := alive[id]; !exists {
+			delete(c.exitedSessions, id)
+		}
+	}
 }
 
 func (c *terminalObservations) remove(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.terms, id)
+	delete(c.exitedSessions, id)
 }

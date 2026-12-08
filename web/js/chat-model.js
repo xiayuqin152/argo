@@ -128,7 +128,8 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
   const selected = launchProven ? (agent?.modelSelection || catalog?.current?.selection || '') : '';
   const effort = (launchProven || !managed) ? (agent?.effort || catalog?.current?.effort || cardNow?.effort || '') : '';
   const state = (managed ? (launchProven ? agent?.state : cardNow?.state) : cardNow?.state) || '';
-  const canSwitchInPlace = catalog?.canSwitchInPlace !== undefined ? !!catalog.canSwitchInPlace : engine === 'claude';
+  const canSwitchInPlace = (catalog?.canSwitchInPlace !== undefined ? !!catalog.canSwitchInPlace : engine === 'claude')
+    && (managed || !!context.identity);
   const canRestartFresh = catalog?.canRestartFresh !== undefined ? !!catalog.canRestartFresh : (managed && engine === 'codex' && !context.identity);
   const allowCatalog = !managed || launchProven;
   const candidates = mergeCandidatesFallback(catalog, table?.tiers, launchProven ? agent : null, allowCatalog);
@@ -145,7 +146,7 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
 
   const isClaude = engine === 'claude';
   const isCodex = engine === 'codex';
-  const readOnlyPicker = (isCodex && !managed) || (isCodex && managed && state === 'waiting') || (isClaude && !managed && state === 'waiting');
+  const readOnlyPicker = (isCodex && !managed) || (isCodex && managed && state === 'waiting') || (isClaude && !managed && (!canSwitchInPlace || state === 'waiting'));
 
   const input = h('input.text', {
     type: 'text', spellcheck: 'false', value: initial, 'aria-label': '后续请求的模型', placeholder: '输入完整模型 ID',
@@ -238,7 +239,9 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
     }
   } else {
     defaultAction = 'open-terminal-model';
-    descText = '手动启动的 Codex 需在终端内执行 /model 切换；下方列出本地检测到的候选模型供参考。';
+    descText = isClaude
+      ? '尚未绑定此手动启动 Claude 会话的原生身份，暂无法从 Chat 原地切换；可在终端内执行 /model 切换，下方列出本地检测到的候选模型供参考。'
+      : '手动启动的 Codex 需在终端内执行 /model 切换；下方列出本地检测到的候选模型供参考。';
     buttons = [
       { label: '取消', value: null },
       { label: '在终端打开 /model', primary: true, onClick: () => ({ action: 'open-terminal-model' }) },

@@ -254,14 +254,20 @@ func noHooks(engine string) bool { return engine != "claude" && engine != "codex
 // errNotAtPrompt is a write refused right before the paste: a CLI without
 // hooks left its input box, or Claude Code / Codex shows a dialog. Nothing
 // was written.
-type errNotAtPrompt struct{ msg string }
+type errNotAtPrompt struct {
+	msg    string
+	dialog bool
+}
 
 func (e errNotAtPrompt) Error() string { return e.msg }
 
 // errNoEnter is a paste whose Enter was not sent: the draft of a CLI without
 // hooks was no longer in its input box, or a dialog took the screen of
 // Claude Code / Codex.
-type errNoEnter struct{ msg string }
+type errNoEnter struct {
+	msg    string
+	dialog bool
+}
 
 func (e errNoEnter) Error() string { return e.msg }
 
@@ -618,12 +624,12 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		// Paste-only items (submit=false, such as paste-image or dropped file
 		// paths) are meant to append into the user's active input box.
 		if hold := h.draftHold(t); hold != "" {
-			return markNotSent(errNotAtPrompt{hold})
+			return markNotSent(errNotAtPrompt{msg: hold})
 		}
 	}
 	if noHooks(t.engine) {
 		if wait := h.promptWaitFor(t, true, !it.Submit); wait != "" {
-			return markNotSent(errNotAtPrompt{wait})
+			return markNotSent(errNotAtPrompt{msg: wait})
 		}
 	}
 	hooked := !noHooks(t.engine)
@@ -634,7 +640,7 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 	if perm, dialog := h.screenDialogBlock(t, hooked, true); perm {
 		return markNotSent(errDialog)
 	} else if dialog {
-		return markNotSent(errNotAtPrompt{dialogWait})
+		return markNotSent(errNotAtPrompt{msg: dialogWait, dialog: true})
 	}
 	var mark *pastedMark
 	if it.Submit {
@@ -690,7 +696,7 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		time.Sleep(h.s.timing.enterDelay(t.engine))
 		if noHooks(t.engine) {
 			if wait := h.s.noHookEnterWait(t.prompt, t.name, termID, it.Text); wait != "" {
-				return markMaybeSent(errNoEnter{wait + "；在终端里处理后自己按回车"})
+				return markMaybeSent(errNoEnter{msg: wait + "；在终端里处理后自己按回车"})
 			}
 		}
 		if perm, dialog := h.screenDialogBlock(t, hooked, false); perm {
@@ -699,7 +705,7 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 			}
 			return errPasted
 		} else if dialog {
-			return markMaybeSent(errNoEnter{dialogNoEnter})
+			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
 		}
 		if it.Target != nil {
 			if err := h.checkIdentity(t, it); err != nil {
@@ -926,6 +932,20 @@ func (e errHeld) Error() string { return e.msg }
 // waits on a question or permission prompt (AG-03).
 const waitingRefusal = "Agent 正在等你回答，请先回答或改为排队"
 
+// exited reports whether t's hold comes from an exited/dead CLI or terminal
+// rather than a live awaitingViewer startup hold.
+func (t target) exited() bool {
+	return t.hold != "" && !(t.awaitingViewer && t.info.Alive)
+}
+
+func holdErr(t target, msg string) error {
+	err := error(errHeld{msg})
+	if t.exited() {
+		return withCode(err, "terminal_exited")
+	}
+	return err
+}
+
 // nowHold is why an explicit immediate write is refused ("" to write): the
 // terminal no longer runs the Agent, or the Agent waits on the user.
 func nowHold(t target) string {
@@ -936,6 +956,16 @@ func nowHold(t target) string {
 		return waitingRefusal
 	}
 	return ""
+}
+
+func nowHoldErr(t target) error {
+	if t.hold != "" {
+		return holdErr(t, t.hold+"，没有写入")
+	}
+	if t.view.State == state.Waiting {
+		return errHeld{waitingRefusal}
+	}
+	return nil
 }
 
 // heldNow reports the interrupt hold; q is locked. Deliver reads it for

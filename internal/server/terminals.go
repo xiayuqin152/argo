@@ -1506,13 +1506,17 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 	// the page shows error as it is either way.
 	var refused refusal
 	if errors.As(err, &refused) {
-		resp := map[string]any{"error": refused.Error(), "code": "guard"}
+		code := "guard"
+		if refused.code != "" {
+			code = refused.code
+		}
 		if refused.dialog {
-			resp["code"] = "dialog"
+			code = "dialog"
 			if refused.stage == errAgentWaitingEnter {
-				resp["code"] = "dialog_enter"
+				code = "dialog_enter"
 			}
 		}
+		resp := map[string]any{"error": refused.Error(), "code": code}
 		if refused.stage == errAgentWaiting {
 			resp["notSent"] = true
 		}
@@ -1830,14 +1834,16 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		write = func(data []byte, stage error) error {
 			var err error
 			if stage == errAgentWaiting && resolvedTarget != nil {
-				if !resolvedAlive || !body.Target.Matches(*resolvedTarget) {
+				if !resolvedAlive {
+					err = errWakeClosed
+				} else if !body.Target.Matches(*resolvedTarget) {
 					err = errWakeOrigin
 				}
 			} else {
 				err = s.verifyChatTarget(id, *body.Target)
 			}
 			if err != nil {
-				return guardRefusal(stage, err.Error())
+				return chatTargetRefusal(stage, err)
 			}
 			if stage == errAgentWaiting && body.Submit {
 				if err := s.waitChatDraft(id, *body.Target); err != nil {
