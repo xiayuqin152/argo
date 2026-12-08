@@ -273,7 +273,7 @@ function cpLength(s) {
   return n;
 }
 
-const NON_IMAGE_ATTACHMENT_KINDS = new Set(['message', 'terminal', 'web', 'code', 'restored']);
+const NON_IMAGE_ATTACHMENT_KINDS = new Set(['message', 'comment', 'terminal', 'web', 'code', 'restored']);
 const RECEIPT_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|heif|avif)$/i;
 
 function isImageAttachment(a) {

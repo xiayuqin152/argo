@@ -30,9 +30,10 @@ import { copyText } from './clipboard.js';
 import { openLocalPath } from './file-links.js';
 import { questionAnswered } from './agent-seen.js';
 import { toast } from './ui.js';
-import { messageQuote } from './quote-model.js';
+import { messageQuote, messageComment, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
+import { ChatSelectionBar } from './agent-chat-selection.js';
 
 let deliverMessage;
 let chatQueueActions = null;
@@ -119,6 +120,22 @@ function flashCopyButton(btn) {
   btn.dataset.copied = 'true';
   btn.addEventListener?.('animationend', onCopyAnimEnd);
 }
+function onCommentFlashEnd(e) {
+  const node = e.currentTarget || e.target;
+  if (!e.animationName || e.animationName === 'chat-comment-flash') {
+    if (node?.dataset) delete node.dataset.commentFlash;
+    node?.removeEventListener?.('animationend', onCommentFlashEnd);
+  }
+}
+function flashCommentSource(node) {
+  if (!node?.dataset) return;
+  if (node.dataset.commentFlash === 'true') {
+    delete node.dataset.commentFlash;
+    void node.offsetWidth;
+  }
+  node.dataset.commentFlash = 'true';
+  node.addEventListener?.('animationend', onCommentFlashEnd);
+}
 function dispatchDisclosureToggle(det) {
   if (typeof det.dispatchEvent === 'function' && typeof Event === 'function') {
     det.dispatchEvent(new Event('toggle'));
@@ -159,6 +176,9 @@ export class AgentChat {
     this.claimedEchoRows = new Map();
     this.attachments = [];
     this.attachmentPreviews = new Map();
+    this.editingComment = null;
+    this.flushCommentEdit = null;
+    this.unbindCommentEditIme = null;
     this.queueView = null;
     this.queueController = null;
     this.queueActing = false;
@@ -335,7 +355,8 @@ export class AgentChat {
       h('small.chat-attachment-hint', '支持粘贴图片、拖入文件 · 附件作为文件引用发送'));
     this.navigation = new ChatNavigation(this);
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump);
+    this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
@@ -422,8 +443,8 @@ export class AgentChat {
     this.observer = new IntersectionObserver((entries) => {
       this.visible = entries.at(-1).isIntersecting;
       this.lastScrollerHeight = undefined;
-      if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); }
-      else { this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); }
+      if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      else { this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
     });
     this.observer.observe(pane.el);
     this.resizeObserver = new ResizeObserver((entries) => {
@@ -447,8 +468,8 @@ export class AgentChat {
     this.resizeObserver.observe(this.attention);
     this.resizeObserver.observe(this.navigation.el);
     this.onVisibility = () => {
-      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); }
-      else { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); }
+      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      else { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
     this.unsub = bus.on('agents', (d) => { if (d?.wsID && d.wsID !== this.p.ws) return; if (this.active) { this.renderQuestion(); this.syncQueue(); } });
@@ -543,6 +564,11 @@ export class AgentChat {
     this.closeSlashMenu?.();
     this.closeEffortPopover?.(false);
     this.dismissInlineCard?.();
+    this.editingComment = null;
+    this.flushCommentEdit = null;
+    this.unbindCommentEditIme?.();
+    this.unbindCommentEditIme = null;
+    this.selectionBar?.close?.();
     if (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn) document.activeElement.blur();
     this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
     this.composerReplying = false;
@@ -697,6 +723,7 @@ export class AgentChat {
     }
     this.updateDeliveryControls(this.currentCard());
     this.navigation?.updateReady(!!this.identity && !this.waiting && (this.isDead() || !this.input.disabled) && !this.modelSwitching);
+    this.selectionBar?.syncBadgeNumber?.();
   }
   currentCard() {
     if (this.p?.agent) {
@@ -941,6 +968,7 @@ export class AgentChat {
     this.lastScrollerHeight = scrollerHeight;
     if ((scrollerChanged || widthChanged) && this.stuck && this.mode === 'latest') this.bottom();
     if (widthChanged || heightChanged || scrollerChanged || (this.rail?.preview && !this.rail.preview.hidden)) this.rail?.onResize?.();
+    if (widthChanged || heightChanged || scrollerChanged || this.selectionBar?.open) this.selectionBar?.onResize?.();
   }
   scheduleSaveDraft() {
     if (!this.identity && !this.unboundWritable) return;
@@ -1094,10 +1122,17 @@ export class AgentChat {
       this.applyLifecycle(null);
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       if (user) this.p.markSeen?.();
-      this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); if (user) this.focus();
+      this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); if (user) this.focus();
     } else {
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
-      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.();
+      if (this.editingComment) {
+        this.editingComment = null;
+        this.flushCommentEdit = null;
+        this.unbindCommentEditIme?.();
+        this.unbindCommentEditIme = null;
+        this.renderAttachments();
+      }
+      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
     }
   }
@@ -1414,6 +1449,11 @@ export class AgentChat {
   resetWindow() {
     this.navigation?.reset();
     this.rail?.onSessionReset?.();
+    this.editingComment = null;
+    this.flushCommentEdit = null;
+    this.unbindCommentEditIme?.();
+    this.unbindCommentEditIme = null;
+    this.selectionBar?.onSessionReset?.();
     this.claimedEchoRows?.clear?.();
     this.windowPage.clear(); this.items.clear();
     this.tailEnd = undefined;
@@ -1485,6 +1525,7 @@ export class AgentChat {
     else if (replace && dir !== 'latest') { this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; }
     else if (!this.stuck) this.jump.hidden = false;
     this.rail?.onItemsChanged?.(dir);
+    this.selectionBar?.onItemsChanged?.();
   }
   renderItems(replace) {
     // Page reads can overlap the displayed window. Only a session/source
@@ -2178,6 +2219,72 @@ export class AgentChat {
     this.editDraft(); this.attachments = refs; this.saveDraft(); this.renderAttachments(); this.resizeInput(); this.focus();
     this.notice.textContent = '引用已加入草稿，点击发送才投递';
   }
+  addMessageComment(raw, opts = {}, range = null) {
+    if (this.disposed || (!this.identity && !this.unboundWritable) || this.waiting || this.isDead?.() || this.input?.disabled || this.modelSwitching) {
+      this.notice.textContent = '正在等待会话身份，请稍后添加评论';
+      return false;
+    }
+    const maxComments = typeof MAX_INLINE_COMMENTS === 'number' ? MAX_INLINE_COMMENTS : 10;
+    if (this.attachments.filter((a) => a.kind === 'comment').length >= maxComments) {
+      this.notice.textContent = `一条消息最多添加 ${maxComments} 条划词评论`;
+      return false;
+    }
+    if (this.attachments.length >= 20) {
+      this.notice.textContent = '一条消息最多添加 20 个附件';
+      return false;
+    }
+    if (typeof messageComment !== 'function') return false;
+    const { quote, error } = messageComment(raw, opts);
+    if (error) {
+      this.notice.textContent = error;
+      return false;
+    }
+    const refs = [...this.attachments, quote];
+    if (typeof quoteDraftFits === 'function' && !quoteDraftFits({ text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs, ws: this.p.ws })) {
+      this.notice.textContent = '加入评论后草稿超过 20 KiB，请缩短正文或选中较短片段';
+      return false;
+    }
+    this.editDraft();
+    this.attachments = refs;
+    if (range) this.selectionBar?.registerCommentAnchor?.(quote, range);
+    this.saveDraft();
+    this.renderAttachments();
+    this.resizeInput();
+    this.notice.textContent = '评论已加入草稿，可继续划词添加或点击发送';
+    return true;
+  }
+  locateCommentSource(comment) {
+    if (this.disposed || !comment || !this.list?.querySelectorAll) return null;
+    const messages = [...this.list.querySelectorAll('.chat-message')];
+    let node = null;
+    if (typeof comment.messageId === 'string' && comment.messageId) {
+      node = messages.find((el) => el.dataset?.id === comment.messageId || el._chatIds?.includes?.(comment.messageId)) || null;
+    }
+    if (!node && Number.isInteger(comment.offset)) {
+      node = messages.find((el) => el.dataset?.offset !== undefined && el.dataset?.offset !== '' && Number(el.dataset.offset) === comment.offset) || null;
+    }
+    if (!node) return null;
+    if (this.scroller && typeof node.getBoundingClientRect === 'function' && typeof this.scroller.getBoundingClientRect === 'function') {
+      const delta = node.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top - 24;
+      const curTop = Number.isFinite(this.scroller.scrollTop) ? this.scroller.scrollTop : 0;
+      const targetTop = Math.max(0, curTop + delta);
+      const maxScroll = Number.isFinite(this.scroller.scrollHeight) && Number.isFinite(this.scroller.clientHeight)
+        ? Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight)
+        : null;
+      const clampedTop = maxScroll !== null ? Math.min(maxScroll, targetTop) : targetTop;
+      if (typeof this.scroller.scrollTo === 'function') {
+        this.scroller.scrollTo({ top: clampedTop, behavior: 'smooth' });
+      } else {
+        this.scroller.scrollTop = clampedTop;
+      }
+      const nearBottom = maxScroll !== null ? (maxScroll - clampedTop) <= 48 : false;
+      this.stuck = nearBottom && this.mode === 'latest';
+      if (this.jump) this.jump.hidden = this.stuck && this.mode === 'latest';
+    }
+    this.navigation?.highlight?.(node, '');
+    flashCommentSource(node);
+    return node;
+  }
   addQuoteChip(quote) {
     if (this.disposed || (!this.identity && !this.unboundWritable) || this.waiting || this.input?.disabled) {
       this.notice.textContent = '正在等待会话身份，请稍后引用';
@@ -2662,6 +2769,7 @@ export class AgentChat {
     if ((!this.identity && !this.unboundWritable) || !deliverMessage || this.sendBtn.disabled || this.isDead()) return;
     if (activeHostID() !== this.p.hostID) { this.notice.textContent = '请切到消息所属主机再发送'; return; }
     if (this.uploading) { this.notice.textContent = '附件正在上传，请稍候再发送'; return; }
+    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     const card = this.currentCard();
     const draft = cleanText(this.input.value).trim(), attachments = this.attachments;
     const isSlash = fallbackIsSlashText(draft);
@@ -2693,10 +2801,13 @@ export class AgentChat {
       this.notice.textContent = '消息所属主机或会话已切换；请检查原终端中的送达情况'; return;
     }
     const ownedFailures = [...(this.uploadFailures || [])], ownedReadyVersion = this.uploadReadyVersion || 0;
-    const text = [draft, ...attachments.map((a) => a.text)].filter(Boolean).join('\n');
+    const text = typeof formatChatPayload === 'function'
+      ? formatChatPayload(draft, attachments)
+      : [draft, ...attachments.map((a) => a.text)].filter(Boolean).join('\n');
     if (!text) return;
     this.closeSlashMenu?.();
     this.closeEffortPopover?.(false);
+    this.selectionBar?.close?.();
     const identity = this.identity, unbound = !identity && this.unboundWritable ? this.unboundWritable : null;
     const draftID = this.draftID, hostID = this.p.hostID, ws = this.p.ws;
     const draftStoreKey = this.draftStoreKey;
@@ -3301,10 +3412,16 @@ export class AgentChat {
     }
   }
   renderAttachments() {
+    this.unbindCommentEditIme?.();
+    this.unbindCommentEditIme = null;
+    this.flushCommentEdit = null;
+    if (this.editingComment && !this.attachments.includes(this.editingComment)) {
+      this.editingComment = null;
+    }
     const gallery = [];
     const previewByAttachment = new Map();
     for (const a of this.attachments) {
-      const preview = a.kind !== 'message' && a.title ? this.attachmentPreviews?.get(a.title) : null;
+      const preview = a.kind !== 'message' && a.kind !== 'comment' && a.title ? this.attachmentPreviews?.get(a.title) : null;
       if (preview?.url) {
         const file = {
           hostID: this.p.hostID,
@@ -3319,6 +3436,8 @@ export class AgentChat {
         gallery.push(file);
       }
     }
+    let commentNumber = 0;
+    let focusEditInput = null;
     this.attachmentList.replaceChildren(...this.attachments.map((a) => {
       const item = previewByAttachment.get(a);
       if (item) {
@@ -3343,16 +3462,179 @@ export class AgentChat {
             'aria-label': `移除附件 ${a.label}`,
             onmousedown: (e) => e.preventDefault(),
             onclick: () => {
+              this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
               this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
             },
           }, icon('x')));
       }
+      if (a.kind === 'comment') {
+        const num = ++commentNumber;
+        if (a === this.editingComment) {
+          const editInput = h('input.chat-comment-edit', {
+            type: 'text',
+            value: a.comment || '',
+            placeholder: '添加可选评论…',
+            'aria-label': `编辑评论 ${num} 内容`,
+            autocomplete: 'off',
+          });
+          editInput.value = a.comment || '';
+          const editIme = createImeGuard();
+          this.unbindCommentEditIme = bindImeGuard(editInput, editIme);
+          let settled = false;
+          const cancelEdit = (restoreFocus = true, { render = true } = {}) => {
+            if (settled) return;
+            settled = true;
+            this.editingComment = null;
+            this.flushCommentEdit = null;
+            if (render) this.renderAttachments();
+            if (restoreFocus && !this.disposed) this.focus();
+          };
+          const commitEdit = (nextRaw, { restoreFocus = true, silentInvalid = false, render = true } = {}) => {
+            if (settled) return false;
+            if (typeof messageComment !== 'function') { cancelEdit(restoreFocus, { render }); return false; }
+            const { quote, error } = messageComment(a.excerpt || '', {
+              speaker: a.speaker || 'Agent',
+              comment: nextRaw,
+              messageId: a.messageId || '',
+              offset: Number.isInteger(a.offset) ? a.offset : null,
+            });
+            if (error) {
+              if (silentInvalid) { cancelEdit(false, { render }); return false; }
+              this.notice.textContent = error;
+              return false;
+            }
+            const refs = this.attachments.map((it) => (it === a ? quote : it));
+            if (typeof quoteDraftFits === 'function' && !quoteDraftFits({ text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs, ws: this.p.ws })) {
+              if (silentInvalid) { cancelEdit(false, { render }); return false; }
+              this.notice.textContent = '修改评论后草稿超过 20 KiB，请缩短评论内容';
+              return false;
+            }
+            settled = true;
+            this.selectionBar?.remapCommentAnchor?.(a, quote);
+            this.editingComment = null;
+            this.flushCommentEdit = null;
+            this.editDraft();
+            this.attachments = refs;
+            this.saveDraft();
+            if (render) {
+              this.renderAttachments();
+              this.resizeInput();
+            }
+            if (restoreFocus && !this.disposed) this.focus();
+            return true;
+          };
+          this.flushCommentEdit = ({ restoreFocus = false, silentInvalid = true, render = true } = {}) => {
+            if (settled || this.editingComment !== a) return false;
+            const nextVal = editInput.value;
+            if (nextVal !== (a.comment || '')) {
+              return commitEdit(nextVal, { restoreFocus, silentInvalid, render });
+            }
+            cancelEdit(restoreFocus, { render });
+            return true;
+          };
+          editInput.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (editIme.ownsKeyDown(e)) return;
+            if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+              e.preventDefault();
+              commitEdit(editInput.value, { restoreFocus: true });
+              return;
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              cancelEdit(true);
+            }
+          });
+          const saveBtn = h('button.icon-btn.chat-comment-edit-save', {
+            type: 'button',
+            title: '保存 · Enter',
+            'aria-label': '保存评论',
+            onmousedown: (e) => e.preventDefault(),
+            onclick: () => commitEdit(editInput.value, { restoreFocus: true }),
+          }, icon('check'));
+          const cancelBtn = h('button.icon-btn.chat-comment-edit-cancel', {
+            type: 'button',
+            title: '取消 · Esc',
+            'aria-label': '取消编辑',
+            onmousedown: (e) => e.preventDefault(),
+            onclick: () => cancelEdit(true),
+          }, icon('x'));
+          const chipEl = h('span.chat-attachment.chat-attachment-comment.is-editing', {
+            dataset: { commentIndex: String(num) },
+            onmousedown: (e) => { if (e.target !== editInput) e.preventDefault(); },
+          },
+          h('span.chat-comment-badge', { 'aria-hidden': 'true' }, String(num)),
+          editInput,
+          saveBtn,
+          cancelBtn);
+          chipEl.addEventListener('focusout', (e) => {
+            if (settled || this.editingComment !== a) return;
+            if (e.relatedTarget && chipEl.contains(e.relatedTarget)) return;
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
+          });
+          focusEditInput = editInput;
+          return chipEl;
+        }
+        const excerptOneLine = String(a.excerpt || '').replace(/\s+/g, ' ').trim();
+        const excerptSnippet = excerptOneLine.length > 80 ? excerptOneLine.slice(0, 79) + '…' : excerptOneLine;
+        const noteOneLine = String(a.comment || '').replace(/\s+/g, ' ').trim();
+        const noteSnippet = noteOneLine.length > 60 ? noteOneLine.slice(0, 59) + '…' : noteOneLine;
+        const summary = noteSnippet || excerptSnippet || a.label || '';
+        const copyKids = noteSnippet
+          ? [h('span.chat-comment-note', noteSnippet), ...(excerptSnippet ? [h('span.chat-comment-excerpt', `「${excerptSnippet}」`)] : [])]
+          : [h('span.chat-comment-excerpt-only', `「${excerptSnippet || a.label || ''}」`)];
+        return h('span.chat-attachment.chat-attachment-comment', {
+          dataset: { commentIndex: String(num) },
+          title: a.title || a.text,
+        },
+        h('button.chat-attachment-comment-body', {
+          type: 'button',
+          'aria-label': `评论 ${num}：${summary}；点击定位原文并编辑`,
+          onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },
+          onclick: () => {
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+            this.locateCommentSource(a);
+            this.editingComment = a;
+            this.renderAttachments();
+          },
+        },
+        h('span.chat-comment-badge', { 'aria-hidden': 'true' }, String(num)),
+        h('span.chat-comment-copy', ...copyKids)),
+        h('button.chat-attachment-comment-remove', {
+          type: 'button',
+          'aria-label': `移除评论 ${num}`,
+          title: '移除评论',
+          onmousedown: (e) => e.preventDefault(),
+          onclick: () => {
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+            this.editDraft();
+            this.attachments = this.attachments.filter((it) => it !== a);
+            this.pruneAttachmentPreviews();
+            this.saveDraft();
+            this.renderAttachments();
+            this.resizeInput();
+            this.focus();
+          },
+        }, icon('x')));
+      }
       return h('span.chat-attachment', { title: a.title || a.text },
-        icon('file'), h('span', a.label), h('button', { type: 'button', 'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`, onclick: () => {
-          this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
-        } }, '×'));
+        icon('file'), h('span', a.label), h('button', {
+          type: 'button',
+          'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`,
+          onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },
+          onclick: () => {
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+            this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
+          },
+        }, '×'));
     }));
+    if (focusEditInput) {
+      focusEditInput.focus?.({ preventScroll: true });
+      focusEditInput.select?.();
+    }
     this.updateComposer();
+    this.selectionBar?.syncCommentAnchors?.(this.attachments);
+    this.selectionBar?.syncBadgeNumber?.();
   }
   bindAttachments() {
     this.input.addEventListener('paste', (e) => {
@@ -4042,6 +4324,7 @@ export class AgentChat {
   }
   dispose() {
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
+    this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
     this.saveDraft(); this.disposed = true; this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
     this.pruneAttachmentPreviews(true);
@@ -4049,6 +4332,7 @@ export class AgentChat {
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();
     this.navigation.dispose();
     this.rail?.dispose?.();
+    this.selectionBar?.dispose?.();
     if (this.resizeFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeFrame);
     this.resizeFrame = 0;
     document.removeEventListener('visibilitychange', this.onVisibility);
