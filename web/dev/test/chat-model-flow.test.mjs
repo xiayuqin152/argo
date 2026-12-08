@@ -51,7 +51,7 @@ function element(selector = '', attrs, ...children) {
 }
 const walk = node => node && typeof node === 'object' ? [node, ...(node.children || []).flatMap(walk)] : [];
 
-function fixture(engine = 'claude') {
+function fixture(engine = 'codex') {
   const requests = [], swaps = [], events = [], disposals = [], creations = [], toasts = [], values = new Map();
   const panes = new Map(), termCtx = new Map(), paneTypes = new Map();
   const restartEntered = deferred(), response = deferred(), catalog = deferred(), dialog = deferred();
@@ -77,7 +77,15 @@ function fixture(engine = 'claude') {
       requests.push({ host: client.hostID, method, url, body });
       if (url === '/api/health') return { capabilities: ['agents.await-viewer'] };
       if (url === '/api/agents/run-A' && method === 'GET') return agent;
+      if (url.endsWith('/chat/models') && method === 'GET') {
+        return phase === 'catalog' ? catalog.promise : {
+          engine, managed: true, profile: agent.profile,
+          current: { observed: agent.usage?.model || '', selection: agent.modelSelection || '' },
+          canSwitchInPlace: engine === 'claude', canRestartFresh: false, candidates: [], profiles: [],
+        };
+      }
       if (url === '/api/model-tiers' && method === 'GET') return phase === 'catalog' ? catalog.promise : { tiers: [] };
+      if (url === '/api/agents/run-A/model' && method === 'POST') { restartEntered.resolve(); return response.promise; }
       if (url === '/api/agents/run-A/restart' && method === 'POST') { restartEntered.resolve(); return response.promise; }
       throw Error('unexpected fixture request: ' + method + ' ' + url);
     },
@@ -85,8 +93,9 @@ function fixture(engine = 'claude') {
       if (phase === 'dialog') return dialog.promise;
       if (picked === null) return null;
       const input = walk(options.body).find(node => node.selector === 'input.text');
-      input.value = picked;
-      return options.buttons[1].onClick();
+      if (input) input.value = picked;
+      const primary = options.buttons.find(b => b.primary) || options.buttons[1];
+      return primary.onClick();
     },
     allPanes: terminals.allPanes,
     adoptTerminal: () => { throw Error('a visible old pane must keep the swap guard'); },
@@ -352,8 +361,25 @@ for (const boundary of ['no-prior-attempt','different-session','detail-error']) 
 });
 
 {
-  for (const engine of ['claude', 'codex']) test(`real ${engine} Chat action uses real pageLaunch contract and latest stored draft`, async () => {
-    const f = fixture(engine), switching = f.run();
+  test('real claude Chat action uses in-place switchModel contract with resume:false and preserves pane and draft', async () => {
+    const f = fixture('claude'), switching = f.run();
+    await f.restartEntered.promise;
+    const post = f.requests.find(x => x.method === 'POST');
+    assert.equal(post.url, '/api/agents/run-A/model');
+    assert.equal(post.body.model, 'explicit-model');
+    assert.equal(post.body.resume, false);
+    assert.equal(post.body.target, f.chat.identity);
+    f.chat.poll = () => {};
+    f.response.resolve({ switched: true, model: 'explicit-model', message: 'Set model to explicit-model' }); await switching;
+    assert.equal(f.swaps.length, 0, 'Claude in-place switch never swaps or disposes the pane');
+    assert.equal(f.chat.disposed, undefined);
+    assert.equal(f.chat.input.value, 'initial draft');
+    assert.match(f.chat.notice.textContent, /已将模型切换为 explicit-model/);
+    assert.equal(f.requests.filter(x => x.method === 'POST').length, 1);
+  });
+
+  test('real codex Chat action uses real pageLaunch contract and latest stored draft', async () => {
+    const f = fixture('codex'), switching = f.run();
     await f.restartEntered.promise;
     const post = f.requests.find(x => x.method === 'POST');
     assert.equal(post.body.model, 'explicit-model');
@@ -370,10 +396,17 @@ for (const boundary of ['no-prior-attempt','different-session','detail-error']) 
     assert.equal(f.requests.filter(x => x.method === 'POST').length, 1, 'no hidden continue/send');
   });
 
-  for (const status of ['working', 'waiting']) test(`${status} never opens a model action`, async () => {
-    const f = fixture(); f.agent.state = status; await f.run();
-    assert.equal(f.requests.length, 0); assert.equal(f.swaps.length, 0);
-    assert.match(f.chat.notice.textContent, /等/);
+  for (const status of ['working', 'waiting']) test(`${status} opens state-aware model dialog without auto-restarting`, async () => {
+    const f = fixture('claude'); f.agent.state = status;
+    Object.assign(f.agent, { terminal: 'old-terminal', id: 'native-A' });
+    const seenButtons = [];
+    f.scope.modal = async options => { seenButtons.push(Array.from(options.buttons, b => b.label)); return null; };
+    await f.run();
+    assert.equal(seenButtons.length, 1, `${status} opens the model dialog instead of silently refusing`);
+    if (status === 'working') assert.deepEqual(seenButtons[0], ['取消', '打断并切换', '本轮结束后切换']);
+    else assert.deepEqual(seenButtons[0], ['取消', '回答后切换']);
+    assert.equal(f.requests.filter(x => x.method === 'POST').length, 0);
+    assert.equal(f.swaps.length, 0);
   });
   test('cancel and invalid model retain draft without any POST', async () => {
     for (const picked of [null, '-bad-model', 'has whitespace']) {
@@ -472,10 +505,17 @@ async function retryScenario(engine, missingDetail) {
       // The 404 control instead models a relaunch failure after the old CLI ends.
       if (!missingDetail) f.agent.state = 'working';
     }
-    return options.buttons[1].onClick(); // retry confirms its actual default
+    return (options.buttons.find(b => b.primary) || options.buttons[1]).onClick(); // retry confirms its actual default
   };
   f.scope.request = async (client, method, url, body) => {
     if (method !== 'POST') return request(client, method, url, body);
+    if (engine === 'claude') {
+      assert.equal(url, '/api/agents/run-A/model');
+      assert.equal(body.resume, false);
+      posts.push({ model: body.model, target: body.target, resume: body.resume });
+      if (posts.length === 1) throw Object.assign(Error('Agent 正在运行这一轮，请等结束后切换模型'), { status: 409 });
+      return { switched: true, model: body.model, message: `Set model to ${body.model}` };
+    }
     assert.equal(url, '/api/agents/run-A/restart');
     assert.equal(body.awaitViewer, true, 'retry still uses the real page launch API');
     posts.push({ model: body.model, target: body.target, force: body.force });
@@ -484,11 +524,12 @@ async function retryScenario(engine, missingDetail) {
       : Object.assign(Error('Agent 正在运行这一轮，请等结束后切换模型'), { status: 409 });
     return { terminal: { id: 'new-terminal' }, resumed: true };
   };
+  f.chat.poll = () => {};
   await f.run();
   assert.equal(f.chat.failedModelSwitch.model, wanted);
   assert.equal(posts.length, 1);
   assert.equal(posts[0].model, wanted);
-  assert.equal(posts[0].force, false);
+  if (engine === 'codex') assert.equal(posts[0].force, false);
   assert.equal(f.swaps.length, 0);
   assert.equal(f.chat.input.value, 'initial draft');
   assert.equal(f.chat.modelSwitching, null);
@@ -500,12 +541,12 @@ async function retryScenario(engine, missingDetail) {
   await action.run(); // actual toast retry -> changeModel -> picker -> validation
   assert.equal(posts.length, 2);
   assert.equal(posts[1].target, posts[0].target);
-  assert.equal(posts[1].force, false);
+  if (engine === 'codex') assert.equal(posts[1].force, false);
   assert.equal(posts[1].target.session, 'native-A');
   assert.equal(notes[1].includes('原 CLI 已结束'), missingDetail, 'only the 404 fallback describes an ended CLI');
   assert.equal(dialogs[1], wanted, 'retry dialog keeps the explicit failed choice');
-  assert.equal(f.swaps.length, 1);
-  assert.equal(f.replacement.input.value, 'initial draft');
+  assert.equal(f.swaps.length, engine === 'codex' ? 1 : 0);
+  assert.equal(engine === 'codex' ? f.replacement.input.value : f.chat.input.value, 'initial draft');
   return { dialogs, models: posts.map(p => p.model), engine, detail: missingDetail ? 404 : 200 };
 }
 
@@ -516,35 +557,36 @@ for (const engine of ['claude', 'codex']) test(`model retry: ${engine} explicit 
 });
 
 test('model retry: 404 retry confirms the retained attempted model without retyping', { timeout: 5000 }, async t => {
-  const result = await retryScenario('claude', true);
+  const result = await retryScenario('codex', true);
   t.diagnostic(JSON.stringify(result));
   assert.equal(result.dialogs[1], wanted);
   assert.equal(result.models[1], wanted);
 });
 
-test('model retry: streaming or waiting reached during catalog await blocks the model action', { timeout: 5000 }, async t => {
+test('model retry: streaming or waiting reached during catalog await opens state-aware controls without restarting', { timeout: 5000 }, async t => {
   for (const state of ['working', 'waiting']) {
     const f = owned('codex');
     f.phase('catalog');
     const detail = deferred();
     f.chat.api.agent = () => detail.promise;
-    let dialogs = 0;
-    f.scope.modal = async () => { dialogs++; return wanted; };
+    const seenButtons = [];
+    f.scope.modal = async options => { seenButtons.push(Array.from(options.buttons, b => b.label)); return null; };
     const choosing = f.run();
     await tick();
     f.agent.state = state;
     // A real HTTP response is a fresh value; do not mutate an already returned
     // object as a substitute for receiving the newer streaming state.
     detail.resolve({ ...f.agent });
-    f.catalog.resolve({ tiers: [] });
+    f.catalog.resolve({ engine: 'codex', managed: true, profile: f.agent.profile, current: {}, canSwitchInPlace: false, canRestartFresh: false, candidates: [], profiles: [] });
     await choosing;
-    assert.equal(dialogs, 0);
+    assert.equal(seenButtons.length, 1);
+    if (state === 'working') assert.deepEqual(seenButtons[0], ['取消', '在终端打开 /model', '打断并重启切换']);
+    else assert.deepEqual(seenButtons[0], ['取消', '切到终端操作']);
     assert.equal(f.requests.filter(r => r.method === 'POST').length, 0);
     assert.equal(f.chat.modelSwitching, null);
     assert.equal(f.chat.modelBtn.disabled, false);
     assert.equal(f.chat.input.value, 'initial draft');
-    assert.match(f.chat.notice.textContent, /等当前任务结束或回答完问题/);
-    t.diagnostic(JSON.stringify({ state, dialogs, restarts: 0 }));
+    t.diagnostic(JSON.stringify({ state, seenButtons, restarts: 0 }));
   }
 });
 
@@ -597,7 +639,7 @@ test('model retry: a fresh choice supersedes the failure and retires its old Toa
     const input = field(options);
     defaults.push(input.value);
     if (defaults.length === 1) input.value = fresh; // new model-button action
-    return options.buttons[1].onClick(); // subsequent retry confirms unchanged
+    return (options.buttons.find(b => b.primary) || options.buttons[1]).onClick(); // subsequent retry confirms unchanged
   };
   await f.run();
   assert.equal(defaults[0], 'old-selection', 'a fresh action uses the current launch, not the prior failure');
@@ -614,8 +656,8 @@ test('model retry: a fresh choice supersedes the failure and retires its old Toa
 });
 
 test('model retry: detail from another launch never prefills the old failure', { timeout: 5000 }, async () => {
-  for (const changed of [{ run: 'other-run' }, { engine: 'codex' }, { terminal: 'other-terminal' }]) {
-    const f = owned('claude'), action = await failedChoice(f);
+  for (const changed of [{ run: 'other-run' }, { engine: 'claude' }, { terminal: 'other-terminal' }]) {
+    const f = owned('codex'), action = await failedChoice(f);
     f.chat.api.agent = async () => ({ ...f.agent, ...changed });
     const defaults = [];
     f.scope.modal = async options => { defaults.push(field(options).value); return null; };
@@ -629,7 +671,7 @@ test('model retry: detail from another launch never prefills the old failure', {
 
 test('model retry: session or same-ID source rebind retires an in-flight retry', { timeout: 5000 }, async () => {
   for (const rebind of ['session', 'source']) {
-    const f = owned('claude'), action = await failedChoice(f);
+    const f = owned('codex'), action = await failedChoice(f);
     f.chat.source = 'source-A';
     f.phase('catalog');
     let dialogs = 0;
@@ -642,7 +684,7 @@ test('model retry: session or same-ID source rebind retires an in-flight retry',
     f.chat.source = 'source-B';
     Object.assign(f.chat, { stopBtn: element(), jump: element(), approvals: element() });
     f.chat.resetSessionActions();
-    f.catalog.resolve({ tiers: [] });
+    f.catalog.resolve({ engine: 'codex', managed: true, profile: f.agent.profile, current: {}, canSwitchInPlace: false, canRestartFresh: false, candidates: [], profiles: [] });
     await retrying;
     assert.equal(dialogs, 0);
     assert.equal(f.chat.failedModelSwitch, null);
@@ -653,7 +695,7 @@ test('model retry: session or same-ID source rebind retires an in-flight retry',
     f.agent.modelSelection = 'current-owner-model';
     f.scope.modal = async options => {
       assert.equal(field(options).value, 'current-owner-model');
-      return options.buttons[1].onClick();
+      return (options.buttons.find(b => b.primary) || options.buttons[1]).onClick();
     };
     await f.run();
     const posts = f.requests.filter(r => r.method === 'POST');

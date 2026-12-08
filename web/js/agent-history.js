@@ -694,6 +694,9 @@ function show(options) {
   const opts = pendingOpen || {};
   pendingOpen = null;
   if (opts.query !== undefined) { searchEl.value = opts.query; filters.q = opts.query; }
+  if (opts.engine !== undefined) {
+    filters.engine = (opts.engine === 'claude' || opts.engine === 'codex') ? opts.engine : '';
+  }
   if (opts.body !== undefined) { filters.body = !!opts.body; bodyBtn.setAttribute('aria-pressed', String(filters.body)); }
   else if (opts.focus) { filters.body = true; bodyBtn.setAttribute('aria-pressed', 'true'); }
   if (opts.focus) searchEl.focus({ preventScroll: true });

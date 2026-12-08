@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { chatModelOptions, chatModelBlock, chatModelNameOK } from '../../js/chat-model-model.js';
+import { chatModelOptions, chatModelBlock, chatModelNameOK, mergeChatModelCandidates, modelSourceLabel } from '../../js/chat-model-model.js';
 
 test('choices use only this profile and engine, without attribution patterns or missing profiles', () => {
   const row = (cli, engine, model, rest = {}) => ({ cli, profile: cli, engine, model, available: true, ...rest });
@@ -17,22 +17,25 @@ test('choices use only this profile and engine, without attribution patterns or 
 
 const source = fs.readFileSync(new URL('../../js/chat-model.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace('export async function', 'async function');
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
-function fixture(engine = 'claude') {
+function fixture(engine = 'codex') {
   const writes = [], swaps = [], dialogs = [], events = [], save = [];
   let host = 'host', session = 'native', dialogResult = 'explicit-model';
-  const p = { hostID: host, ws: 'workspace', id: 'old-terminal', agent: { run: 'run' } };
+  const p = { hostID: host, ws: 'workspace', id: 'old-terminal', agent: { run: 'run', engine }, info: {} };
   const context = { hostID: host, ws: p.ws, run: 'run', identity: { run: 'run', engine, session } };
   const agent = { run: 'run', terminal: 'old-terminal', id: 'native', profile: 'Fixture', engine, state: 'done', usage: { model: 'observed-model' } };
   const replacement = { notice: {}, setActive(value, user) { this.active = value; this.user = user; } };
   const result = { resumed: true, terminal: { id: 'new-terminal', agent: { run: 'run' } }, old: p.id };
   const chat = { p, identity: context.identity, pending: [], attachments: [{ kind: 'file', text: '/private/file' }],
     input: { value: 'unsent draft', selectionStart: 3 }, notice: {}, modelBtn: { disabled: false, focus() {}, blur() {} },
-    holdControlFocus: () => () => {},
-    sameSession: () => !chat.disposed && chat.identity.session === session && chat.p.hostID === context.hostID && chat.p.ws === context.ws && (chat.p.agent?.run || '') === context.run,
+    holdControlFocus: () => () => {}, poll() {},
+    sameSession: () => !chat.disposed && (chat.identity?.session || '') === session && chat.p.hostID === context.hostID && chat.p.ws === context.ws && (chat.p.agent?.run || '') === context.run,
     saveDraft: () => save.push(chat.input.value),
     modelDraftOwner: owner => owner,
-    handoffModelDraft: owner => ({ session: owner.identity.session, text: chat.input.value, refs: [...chat.attachments], caret: chat.input.selectionStart }),
+    handoffModelDraft: owner => ({ session: owner.identity?.session || 'unbound', text: chat.input.value, refs: [...chat.attachments], caret: chat.input.selectionStart }),
     api: { agent: async () => agent, modelTiers: async () => ({ tiers: [{ cli: 'Fixture', profile: 'Fixture', engine, model: 'configured', available: true }] }),
+      switchModel: async (...args) => { writes.push({ kind: 'switchModel', args }); return { switched: true, model: args[1], message: `Set model to ${args[1]}` }; },
+      terminalModel: async (...args) => { writes.push({ kind: 'terminalModel', args }); return { switched: true, model: args[1].model, message: `Set model to ${args[1].model}` }; },
+      enqueue: async (...args) => { writes.push({ kind: 'enqueue', args }); return { ok: true, queued: true }; },
       restartAgent: async (...args) => { writes.push(args); return result; } },
   };
   const h = (selector, attrs, ...children) => {
@@ -40,7 +43,7 @@ function fixture(engine = 'claude') {
     return { selector, value: attrs.value || '', attrs, children, focus() {} };
   };
   const app = { wsId: p.ws, agents: { bound: () => new Map([['run', agent]]) } };
-  const scope = { h, app, chatModelOptions, chatModelBlock, chatModelNameOK, activeHostID: () => host,
+  const scope = { h, app, chatModelOptions, chatModelBlock, chatModelNameOK, mergeChatModelCandidates, modelSourceLabel, activeHostID: () => host,
     modal: async options => { dialogs.push(options); return typeof dialogResult === 'function' ? dialogResult(options) : dialogResult; },
     allPanes: () => [{ hostID: 'host', id: p.id }, { hostID: 'host', id: result.terminal.id, chat: replacement }],
     adoptTerminal: () => { throw Error('a visible old pane must keep the swap guard'); },
@@ -50,8 +53,22 @@ function fixture(engine = 'claude') {
     run: () => scope.switchModel(chat, context), host: value => { host = value; }, session: value => { session = value; }, dialog: value => { dialogResult = value; } };
 }
 
-for (const engine of ['claude', 'codex']) test(`${engine} selection uses a pinned-host restart and transfers the latest draft and attachments`, async () => {
-  const f = fixture(engine), response = deferred();
+test('claude selection switches in-place via switchModel with resume:false and keeps pane & draft intact', async () => {
+  const f = fixture('claude');
+  await f.run();
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].kind, 'switchModel');
+  const [run, model, opts] = f.writes[0].args;
+  assert.equal(run, 'run'); assert.equal(model, 'explicit-model');
+  assert.equal(opts.resume, false); assert.equal(opts.target, f.context.identity);
+  assert.equal(f.swaps.length, 0, 'Claude in-place switch never kills or swaps the PTY');
+  assert.equal(f.chat.input.value, 'unsent draft');
+  assert.match(f.chat.notice.textContent, /已将模型切换为 explicit-model/);
+  assert.deepEqual(f.events, ['agents-changed']);
+});
+
+test('codex selection uses a pinned-host restart and transfers the latest draft and attachments', async () => {
+  const f = fixture('codex'), response = deferred();
   f.chat.api.restartAgent = (...args) => { f.writes.push(args); return response.promise; };
   const switching = f.run();
   await new Promise(resolve => setImmediate(resolve));
@@ -69,18 +86,39 @@ for (const engine of ['claude', 'codex']) test(`${engine} selection uses a pinne
   assert.match(f.replacement.notice.textContent, /等待 CLI 报告/); assert.deepEqual(f.events, ['agents-changed']);
 });
 
-test('unsupported sessions, active work, waiting questions and in-flight delivery never restart', async () => {
-  for (const setup of [f => { f.chat.p.agent = null; f.context.run = ''; }, f => { f.chat.identity.engine = 'other'; }, f => { f.agent.state = 'working'; },
-    f => { f.agent.state = 'waiting'; }, f => { f.chat.uploading = true; }, f => { f.chat.pending = [{ text: 'in flight' }]; }]) {
-    const f = fixture(); setup(f); await f.run();
-    assert.equal(f.writes.length, 0); assert.equal(f.swaps.length, 0); assert.ok(f.chat.notice.textContent);
+test('unsupported engines and in-flight delivery block switching; working/waiting/unmanaged Claude open popover cleanly without restarting', async () => {
+  for (const setup of [f => { f.chat.identity.engine = 'other'; f.chat.p.agent.engine = 'other'; }, f => { f.chat.uploading = true; }, f => { f.chat.pending = [{ text: 'in flight' }]; }]) {
+    const f = fixture('codex'); setup(f); await f.run();
+    assert.equal(f.dialogs.length, 0); assert.equal(f.writes.length, 0); assert.equal(f.swaps.length, 0); assert.ok(f.chat.notice.textContent);
   }
+  // Claude working opens dialog offering 本轮结束后切换 + 打断并切换 (queues /model on primary).
+  const w = fixture('claude'); w.agent.state = 'working';
+  w.dialog(options => {
+    const labels = Array.from(options.buttons, b => b.label);
+    assert.deepEqual(labels, ['取消', '打断并切换', '本轮结束后切换']);
+    const input = dialogField(options, 'input.text'); input.value = 'claude-opus-5-5';
+    return options.buttons.find(b => b.primary).onClick();
+  });
+  await w.run();
+  assert.equal(w.swaps.length, 0);
+  assert.equal(w.writes[0].kind, 'enqueue');
+  assert.equal(w.writes[0].args[1].text, '/model claude-opus-5-5');
+  assert.equal(w.writes[0].args[1].when, 'auto');
+
+  // Unmanaged Claude opens dialog and switches in-place via terminalModel.
+  const u = fixture('claude');
+  u.chat.p.agent = null; u.context.run = ''; u.chat.identity = { engine: 'claude', session: 'native' };
+  u.context.identity = u.chat.identity; u.chat.p.info = { unmanaged: { engine: 'claude', state: 'done' } };
+  await u.run();
+  assert.equal(u.dialogs.length, 1);
+  assert.equal(u.writes[0].kind, 'terminalModel');
+  assert.equal(u.writes[0].args[1].model, 'explicit-model');
 });
 
 test('cancel and invalid input leave the session and draft intact', async () => {
-  const f = fixture(); f.dialog(null); await f.run();
+  const f = fixture('codex'); f.dialog(null); await f.run();
   assert.equal(f.writes.length, 0); assert.equal(f.chat.input.value, 'unsent draft');
-  f.dialog(options => { const confirm = options.buttons[1]; assert.equal(confirm.onClick(), false); return null; });
+  f.dialog(options => { const confirm = options.buttons.find(b => b.primary); assert.equal(confirm.onClick(), false); return null; });
   await f.run(); assert.equal(f.writes.length, 0);
 });
 
@@ -123,7 +161,7 @@ test('manual edit resets the preset so selecting the same configured model appli
     assert.equal(select.value, '', 'manual input returns the preset to its placeholder');
     choose('configured');
     assert.equal(input.value, 'configured');
-    return options.buttons[1].onClick();
+    return options.buttons.find(b => b.primary).onClick();
   });
   await f.run();
   assert.equal(f.writes[0][1].model, 'configured');
@@ -137,7 +175,7 @@ test('a complete custom model is not overwritten by preset synchronization', asy
     input.value = 'provider/custom-model'; input.attrs.oninput();
     assert.equal(select.value, '');
     assert.equal(input.value, 'provider/custom-model');
-    return options.buttons[1].onClick();
+    return options.buttons.find(b => b.primary).onClick();
   });
   await f.run();
   assert.equal(f.writes[0][1].model, 'provider/custom-model');

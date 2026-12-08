@@ -190,6 +190,7 @@ export function projectChat(rows, previous) {
   // Keep only this window's native identities. A replacement with the same
   // ID still needs a fresh view, including when only its result changed.
   const tools = new Map(), reads = new Map(), users = new Map(), userBlocks = new Map();
+  const events = new Map(), eventBlocks = new Map();
   for (const group of previous?.groups || []) for (const child of group.children || []) {
     if (child.kind === 'reads') reads.set(child.children[0], child);
   }
@@ -197,6 +198,54 @@ export function projectChat(rows, previous) {
   for (let i = 0; i < rows.length; i++) {
     const it = rows[i];
     if (it.type === 'result') continue;
+    if (it.type === 'event') {
+      const run = [it];
+      if (it.name === 'command') {
+        let j = i + 1;
+        while (j < rows.length && rows[j].type === 'result') j++;
+        if (j < rows.length && rows[j].type === 'event' && rows[j].name === 'command_output') {
+          run.push(rows[j]);
+          i = j;
+        }
+      }
+      const cached = previous?.events?.get(run[0]);
+      const prevRun = cached ? previous?.eventBlocks?.get(cached) : null;
+      let ev;
+      if (cached && prevRun && prevRun.length === run.length && run.every((b, idx) => b === prevRun[idx])) {
+        ev = cached;
+      } else if (run.length === 2) {
+        const [cmd, out] = run;
+        ev = {
+          kind: 'event',
+          type: 'event',
+          id: cmd.id,
+          name: 'command',
+          command: cmd.text || '',
+          text: out.text || '',
+          failed: !!out.failed,
+          offset: cmd.offset,
+          at: out.at || cmd.at || '',
+          mergedIds: [cmd.id, out.id],
+        };
+      } else {
+        ev = {
+          kind: 'event',
+          type: 'event',
+          id: it.id,
+          name: it.name || 'event',
+          ...(it.name === 'command' ? { command: it.text || '', text: '' } : { text: it.text || '' }),
+          failed: !!it.failed,
+          offset: it.offset,
+          at: it.at || '',
+          mergedIds: [it.id],
+        };
+      }
+      for (const b of run) events.set(b, ev);
+      eventBlocks.set(ev, run);
+      groups.push(ev);
+      group = null;
+      continue;
+    }
     if (it.type === 'message' && it.role === 'user') {
       const run = [it];
       const numericOffset = typeof it.offset === 'number' && Number.isFinite(it.offset);
@@ -280,7 +329,7 @@ export function projectChat(rows, previous) {
   }
   let orphans = 0;
   for (const id of results.keys()) if (!calls.has(id)) orphans++;
-  return { groups, tools, users, userBlocks, orphans };
+  return { groups, tools, users, userBlocks, events, eventBlocks, orphans };
 }
 
 export function readRunLabel(items) {

@@ -440,9 +440,10 @@ export { broadcasting, broadcastCount, broadcastSummary, setBroadcastMember, sta
 // like pasteForTarget sends it.
 const pasteModes = (p) => ({ pane: p, bracketedMode: p.bracketedMode, alternate: p.term?.buffer.active.type === 'alternate' });
 
-// Identity of the unmanaged observation. Usage and cwd may change without
-// changing any Agent count, so they are deliberately absent.
-const unmanagedSignature = (u) => (u?.engine ? [u.engine, u.name || '', u.process || '', u.session?.id || '', u.title || '', u.state || '', u.stateText || '', u.unread, ...(u.waitingIDs || []), u.ask?.text || '', (u.ask?.options || []).join('\u0000')].join('|') : '');
+// Identity of the unmanaged observation. Observed model, compacting, and
+// effort changes propagate so Chat UI refreshes immediately on /model, /effort,
+// and compaction without waiting for unrelated state transitions.
+const unmanagedSignature = (u) => (u?.engine ? [u.engine, u.name || '', u.process || '', u.session?.id || '', u.title || '', u.state || '', u.stateText || '', u.unread, ...(u.waitingIDs || []), u.ask?.text || '', (u.ask?.options || []).join('\u0000'), u.usage?.model || '', u.compacting ? '1' : '', u.effort || ''].join('|') : '');
 
 // ---------- split tree ----------
 const leaves = (n) => (!n ? [] : n.k ? [n] : [...leaves(n.a), ...leaves(n.b)]);

@@ -89,19 +89,19 @@ test('model footer reuses the established long-label wrapping contract', () => {
   assert.ok(cancelWidth + confirmWidth + 8 > footerWidth, 'fixture exercises wrapping');
 });
 
-function modelFixture(p) {
-  const agent = { run: 'run', terminal: 'terminal', id: 'native', profile: 'Fixture', engine: 'claude', state: 'done', modelSelection: 'gpt-6-astra', usage: { model: 'gpt-6-astra' } };
+function modelFixture(p, engine = 'codex') {
+  const agent = { run: 'run', terminal: 'terminal', id: 'native', profile: 'Fixture', engine, state: 'done', modelSelection: 'gpt-6-astra', usage: { model: 'gpt-6-astra' } };
   p.app.agents = { bound: () => new Map([['run', agent]]) };
-  const chat = { active: true, identity: { engine: 'claude', run: 'run', session: 'native' }, p: { id: 'terminal', agent: { run: 'run' } }, pending: [],
+  const chat = { active: true, identity: { engine, run: 'run', session: 'native' }, p: { id: 'terminal', agent: { run: 'run', engine } }, pending: [],
     failedModelSwitch: null, notice: p.util.h('div'), modelBtn: p.util.h('button.btn.sm.chat-model'), sameSession: owner => chat.identity === owner.identity,
-    api: { agent: async () => agent, modelTiers: async () => ({ tiers: [{ profile: 'Fixture', engine: 'claude', model: 'gpt-6-astra', available: true }] }) } };
+    api: { agent: async () => agent, modelTiers: async () => ({ tiers: [{ profile: 'Fixture', engine, model: 'gpt-6-astra', available: true }] }) } };
   const context = { hostID: 'self', ws: 'w1', run: 'run', identity: chat.identity, focusDialogs: new Set(), restoreFocus: { ownsFocus: () => true } };
   return { agent, chat, context };
 }
 
-test('real model dialog keeps Chinese actions and keyboard focus reachable', async () => {
+for (const [engine, expectedPrimary] of [['codex', '按所选模型重启并恢复'], ['claude', '切换模型']]) test(`real model dialog (${engine}) keeps Chinese actions and keyboard focus reachable`, async () => {
   const p = await overlayPage({ controlAlignment: true });
-  const { chat, context } = modelFixture(p);
+  const { chat, context } = modelFixture(p, engine);
   const pending = p.chatModel.switchChatModel(chat, context);
   await new Promise(setImmediate);
   const dialog = p.document.querySelector('.dialog');
@@ -111,7 +111,7 @@ test('real model dialog keeps Chinese actions and keyboard focus reachable', asy
   assert.equal(context.focusDialogs.has(dialog), true);
   const primary = p.document.querySelector('.dialog footer .btn.primary');
   const close = p.document.querySelector('.dialog .dlg-close');
-  assert.equal(primary.textContent, '按所选模型重启并恢复');
+  assert.equal(primary.textContent, expectedPrimary);
   assert.equal(p.document.activeElement.getAttribute('aria-label'), '已配置的模型');
   primary.focus();
   const tab = p.dispatch(primary, 'keydown', { key: 'Tab', code: 'Tab' });

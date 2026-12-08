@@ -28,7 +28,9 @@ const nameOf = (p) => {
 // terminal branch, no Enter). → true when added.
 export async function placeQuote(id, quote) {
   const p = paneOf(id);
-  if (p && !p.agent && p.isAgentPane) {
+  if (p?.chat?.active && typeof p.chat.addQuoteChip === 'function') {
+    if (!p.chat.addQuoteChip(quote)) return false;
+  } else if (p && !p.agent && p.isAgentPane) {
     // Imported here: terminals.js reaches this module, delivery.js reaches terminals.js.
     const { deliver } = await import('./delivery.js');
     if (!(await deliver({ terminal: id, text: quote.text, submit: false, source: 'quote' })).ok) return false;

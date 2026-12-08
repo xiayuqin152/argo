@@ -93,13 +93,13 @@ export async function openRecall(pane) {
   });
   const source = card?.leader && ledger ? '需求台账里还没做完的' : '你说过的话';
   const body = h('div.recall', h('p.hint', `勾选要重新发给它的几条（${source}，最新在上）；钉住的以后每次压缩后默认勾上。`), h('ol.recall-list', ...rows));
-  await modal({ title: '回顾我的要求', body, init: (c) => c.box.classList.add('recall-dialog'), buttons: [
+  const confirmed = await modal({ title: '回顾我的要求', body, init: (c) => c.box.classList.add('recall-dialog'), buttons: [
     { label: '取消', value: null },
     { label: '重新发给它', primary: true, onClick: () => {
       const q = requirementsQuote(chosenTexts(items, checked));
       if (q.error) { toast(q.error, 'warn'); return false; }
-      placeQuote(pane.id, q.quote);
-      return true;
+      return q.quote;
     } },
   ] });
+  if (confirmed) await placeQuote(pane.id, confirmed);
 }
