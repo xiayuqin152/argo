@@ -273,14 +273,18 @@ function cpLength(s) {
   return n;
 }
 
-const NON_IMAGE_ATTACHMENT_KINDS = new Set(['message', 'terminal', 'web', 'code', 'restored']);
+const NON_IMAGE_ATTACHMENT_KINDS = new Set(['message', 'comment', 'terminal', 'web', 'page', 'answer', 'path', 'requirements', 'code', 'restored']);
 const RECEIPT_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|heif|avif)$/i;
+const ATTACHED_IMAGES_BLOCK_RE = /<attached_images>[\s\S]*?<\/attached_images>/i;
+const ATTACHED_IMAGES_EXACT_RE = /^<attached_images>(?:(?!<\/attached_images>)[\s\S])*<\/attached_images>$/i;
 
-function isImageAttachment(a) {
+export function isImageAttachment(a) {
   if (!a || typeof a !== 'object') return false;
   if (typeof a.kind === 'string' && NON_IMAGE_ATTACHMENT_KINDS.has(a.kind)) return false;
+  if (a.image === true) return true;
   const text = typeof a.text === 'string' ? a.text.trim() : '';
   if (text.startsWith('文件引用：') || text.startsWith('以下引用自')) return false;
+  if (ATTACHED_IMAGES_EXACT_RE.test(text)) return true;
   if (text.startsWith('请用 Read查看图片：') || text.startsWith('请用图片查看工具查看图片：')) return true;
   const path = typeof a.title === 'string' && a.title ? a.title : (typeof a.label === 'string' ? a.label : '');
   return !!path && RECEIPT_IMAGE_EXT_RE.test(path.trim());
@@ -394,10 +398,13 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
       if (row.type !== 'message' || row.role !== 'user') continue;
       let rec = byOffset.get(row.offset);
       if (!rec) {
-        rec = { offset: row.offset, firstId: String(row.id ?? ''), texts: [], truncated: false, imageCount: 0 };
+        rec = { offset: row.offset, firstId: String(row.id ?? ''), texts: [], truncated: false, imageCount: 0, hasAttachedImages: false };
         byOffset.set(row.offset, rec);
       }
-      if (typeof row.text === 'string' && row.text) rec.texts.push(row.text);
+      if (typeof row.text === 'string' && row.text) {
+        rec.texts.push(row.text);
+        if (ATTACHED_IMAGES_BLOCK_RE.test(row.text)) rec.hasAttachedImages = true;
+      }
       if (row.truncated === true) rec.truncated = true;
       if (Array.isArray(row.images) && row.images.length) rec.imageCount += row.images.length;
     }
@@ -433,17 +440,18 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
     const records = [];
     for (const rec of [...byOffset.values()].sort((a, b) => a.offset - b.offset)) {
       const key = `${rec.offset}:${rec.firstId}`;
+      const hasImages = rec.imageCount > 0 || !!rec.hasAttachedImages;
       let segs;
       let imageOnly = false;
       if (map.has(key)) {
         const claimedVal = map.get(key);
-        if (!claimedVal && rec.imageCount === 0) continue;
+        if (!claimedVal && !hasImages) continue;
         segs = claimedVal ? claimedVal.split('\u0000').map(normalizeEchoText).filter(Boolean) : [];
-        imageOnly = !claimedVal && rec.imageCount > 0 && !normalizeEchoText(rec.texts.join('\n'));
+        imageOnly = !claimedVal && hasImages && !normalizeEchoText(rec.texts.join('\n'));
       } else {
         const normalized = normalizeEchoText(rec.texts.join('\n'));
         segs = normalized ? [normalized] : [];
-        imageOnly = !normalized && rec.imageCount > 0;
+        imageOnly = !normalized && hasImages;
       }
       if (!segs.length && !imageOnly) continue;
       records.push({

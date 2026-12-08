@@ -577,7 +577,9 @@ func (s *Server) managedNativeSessions(cwd string) []string {
 	s.agents.mu.Lock()
 	entries := make([]*agentRun, 0, len(s.agents.runs))
 	for _, entry := range s.agents.runs {
-		entries = append(entries, entry)
+		if !entry.closed.Load() {
+			entries = append(entries, entry)
+		}
 	}
 	s.agents.mu.Unlock()
 	var ids []string

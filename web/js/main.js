@@ -128,6 +128,7 @@ import { installRegionKeys, nextRegion, regionOf } from './regions.js';
 import { isImeOwned } from './ime.js';
 import { initPorts } from './ports.js';
 import { initAppearance } from './appearance.js';
+import { initPerformanceMode } from './performance-mode.js';
 import { initTermScheme } from './term-scheme.js';
 import { applyGitStatus, gitErrorText } from './git-status.js';
 import { errorLine } from './error-model.js';
@@ -145,6 +146,7 @@ recordPageMain(import.meta.url);
 if (inNativeShell() && isMac) document.documentElement.classList.add('loom-mac');
 // 界面外观 (data-theme) before any pane builds, so terminals start on the right scheme.
 initAppearance();
+initPerformanceMode();
 initTermScheme();
 const titlebar = h('div#titlebar', { 'aria-hidden': 'true' });
 setToastWhere(() => (app.ws ? titlebar.textContent : ''));
@@ -1363,6 +1365,11 @@ for (const [id, title, key] of [['gitPanel', '源代码管理', 'Mod+Shift+G'],
   } });
 }
 C('toggleSidebar', '显示/隐藏侧栏', () => { if (app.ui.codeFocused) setCodeFocus(false); app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
+C('toggleSidebarStyle', '切换侧边栏风格（Persona / 经典）', () => {
+  const next = sidebar.toggleSidebarStyle();
+  toast(`侧边栏已切换为「${next === 'persona' ? 'Persona' : '经典'}」风格`);
+  return true;
+}, undefined, { icon: 'layoutLeft', category: '视图', keywords: '侧边栏 风格 样式 切换 persona classic 经典 sidebar style' });
 C('focusTerminal', '聚焦终端', () => { if (!term.focusCurrent()) term.newTerminal(); return true; }, 'Mod+Ctrl+`', { icon: 'terminal', category: '终端', enabled: needCtx });
 C('focusLastTerminal', '回到上一个终端', () => focusLastTerminal(), 'Mod+Ctrl+\\', { icon: 'back', category: '终端', enabled: needWs });
 // A-01: keyboard regions (regions.js). The sidebar command also shows a

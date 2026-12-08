@@ -35,6 +35,8 @@ export function mergeChatModelCandidates({ catalog = null, tiers = null, agent =
       if (typeof s === 'string' && s && !cur.sources.includes(s)) cur.sources.push(s);
     }
     if (meta && typeof meta === 'object') {
+      const label = typeof meta.label === 'string' ? meta.label.trim() : '';
+      if (label && label !== id && !cur.label) cur.label = label;
       if (meta.rank !== undefined && cur.rank === undefined) cur.rank = meta.rank;
       if (meta.speed && !cur.speed) cur.speed = meta.speed;
       if (meta.quota && !cur.quota) cur.quota = meta.quota;

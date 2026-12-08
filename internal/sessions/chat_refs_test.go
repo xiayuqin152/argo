@@ -56,6 +56,21 @@ func TestChatFileReferencesExplicitSyntax(t *testing.T) {
 		{"bad UTF8", "文件引用：@/work/bad\xff.txt\n文件引用：\"/work/bad\xff.txt\"\n[x](/work/%FF.txt)\n文件引用：\"/work/\\ud800.txt\"\n文件引用：@/work/�.txt", false, nil},
 		{"remote URLs", `[a](file://remote/work/a) [b](file://user@localhost/work/a) [c](file://localhost:80/work/a) [d](//remote/work/a) [e](file:work/a) [f](file:////remote/a) [g](/%2Fremote/a)`, false, nil},
 		{"URL extras", `[a](file:///work/a?token=x) [b](file:///work/a#fragment) [c](/work/a?) [d](/work/a#) [e](file:///work/%zz)`, false, nil},
+		{"attached images block", "<attached_images>\npath:/work/one.png\npath:@/work/two.png\npath: /work/spaced name.png\npath:\"/work/quoted \\\"q\\\".png\"\npath:@\"/work/\\u4e2d\\u6587.png\"\n/work/bare.webp\n@/work/at.jpg\n'/work/single.png'\n</attached_images>", false, []string{"/work/one.png", "/work/two.png", "/work/spaced name.png", `/work/quoted "q".png`, "/work/中文.png", "/work/bare.webp", "/work/at.jpg", "/work/single.png"}},
+		{"attached images inline and mixed", "请用 Read查看图片：@/work/first.png\n<ATTACHED_IMAGES>PATH:/work/inline.png</ATTACHED_IMAGES> [doc](/work/doc.md)\n<attached_images>\npath:/work/first.png\npath:@/work/last.png\n</attached_images>", false, []string{"/work/first.png", "/work/inline.png", "/work/doc.md", "/work/last.png"}},
+		{"attached images unclosed rejected", "<attached_images>\npath:/work/unclosed.png", false, nil},
+		{"attached images prose before closed block", "mention <attached_images>\n[doc](/work/doc.md)\n<attached_images>\npath:/work/real.png\n</attached_images>", false, []string{"/work/doc.md", "/work/real.png"}},
+		{"attached images cut mid-line", "<attached_images>\npath:/work/part…", true, nil},
+		{"attached images cut quoted", "<attached_images>\npath:\"/work/part…", true, nil},
+		{"attached images complete before cut", "<attached_images>\npath:/work/whole.png\npath:/work/part…", true, []string{"/work/whole.png"}},
+		{"attached images complete quoted before cut", "<attached_images>\npath:\"/work/whole.png\"…", true, []string{"/work/whole.png"}},
+		{"attached images invalid paths rejected", "<attached_images>\npath:relative.png\npath:~/tilde.png\npath:https://example.com/a.png\npath://remote/a.png\npath:/work/a\x00b.png\npath:\"/work/a\\nb.png\"\npath:\"/work/\\ud800.png\"\npath:/work/bad\xff.png\npath:\"/work/a.png\" trailing\npath:\npath:@\n</attached_images>", false, nil},
+		{"explicit prefix containing attached tag", "文件引用：@\"/work/<attached_images>/a.png\"", false, []string{"/work/<attached_images>/a.png"}},
+		{"attached images prose mention before inline block on same line", "mention <attached_images> then <attached_images>path:/work/inline.png</attached_images>", false, []string{"/work/inline.png"}},
+		{"attached images prose mention before multiline block on same line", "Note about <attached_images> tag: <attached_images>\npath:/work/real.png\n</attached_images>", false, []string{"/work/real.png"}},
+		{"attached images inside markdown label alone and before inline block", "[<attached_images>](/work/doc.md) <attached_images>path:/work/img.png</attached_images>", false, []string{"/work/doc.md", "/work/img.png"}},
+		{"attached images multiple inline blocks interleaved with links", "[a](/work/a.md) <attached_images>path:/work/1.png</attached_images> [b](/work/b.md) <attached_images>path:/work/2.png</attached_images> [c](/work/c.md)", false, []string{"/work/a.md", "/work/1.png", "/work/b.md", "/work/2.png", "/work/c.md"}},
+		{"attached images spaces crlf and blank lines", "  <attached_images>  \r\n\r\n  path:  /work/my folder/shot 1.png  \r\n  /work/bare space.png  \r\n  </attached_images>  ", false, []string{"/work/my folder/shot 1.png", "/work/bare space.png"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refs := chatFileReferences(tc.text, tc.cut)
@@ -224,5 +239,61 @@ func TestBoundedChatFileReferenceInvalidNativeUTF8(t *testing.T) {
 	p := boundedPage(t, "claude", transcript, "0:0", "after")
 	if len(p.Items) != 1 || !utf8.ValidString(p.Items[0].Text) || !slices.Equal(referencePaths(p.Items[0].FileRefs), []string{"/work/good.txt"}) {
 		t.Fatalf("native bad UTF-8 reference: %+v", p.Items)
+	}
+}
+
+func TestBoundedChatFileReferencesAttachedImages(t *testing.T) {
+	// 1. Source identity: NUL-repaired tags or paths are rejected while valid siblings survive.
+	cases := []struct {
+		name, text string
+		want       []string
+	}{
+		{"valid block", "<attached_images>\npath:/work/a.png\npath:@/work/b.png\npath:\"/work/has space.png\"\n</attached_images>\n看图", []string{"/work/a.png", "/work/b.png", "/work/has space.png"}},
+		{"crlf spaces and blank lines", "  <attached_images>  \r\n\r\n  path:  /work/my folder/shot 1.png  \r\n  /work/bare space.png  \r\n  </attached_images>  ", []string{"/work/my folder/shot 1.png", "/work/bare space.png"}},
+		{"same-line prose mention and link", "[<attached_images>](/work/doc.md) <attached_images>path:/work/inline space.png</attached_images>", []string{"/work/doc.md", "/work/inline space.png"}},
+		{"repaired open tag", "<att\x00ached_images>\npath:/work/bad.png\n</attached_images>", nil},
+		{"repaired close tag", "<attached_images>\npath:/work/bad.png\n</att\x00ached_images>", nil},
+		{"nul in sibling", "<attached_images>\npath:/work/a\x00b.png\npath:/work/good.png\n</attached_images>", []string{"/work/good.png"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transcript := filepath.Join(t.TempDir(), "attached.jsonl")
+			writeFile(t, transcript, claudeJSONL(t, claudeRecord("user", tc.text, tc.name)))
+			p := boundedPage(t, "claude", transcript, "0:0", "after")
+			if len(p.Items) != 1 || !slices.Equal(referencePaths(p.Items[0].FileRefs), tc.want) {
+				t.Fatalf("%s: got %q want %q (item=%+v)", tc.name, referencePaths(p.Items[0].FileRefs), tc.want, p.Items)
+			}
+			for _, ref := range p.Items[0].FileRefs {
+				if ref.Origin != "text-reference" || ref.Name == "" {
+					t.Fatalf("invalid ref metadata: %+v", ref)
+				}
+			}
+		})
+	}
+
+	// 2. Clipping drops partial/hidden <attached_images> paths while keeping visible complete lines.
+	clipped := "<attached_images>\npath:/work/whole.png\npath:/work/" + strings.Repeat("x", 1000) + ".png\n</attached_images>"
+	item := boundedChatItem(BoundedChatItem{ChatItem: providers.ChatItem{Type: "message", Text: clipped}, referenceSources: chatFileReferenceSources(clipped)}, chatCursor{}, 256)
+	if !item.Truncated || !slices.Equal(referencePaths(item.FileRefs), []string{"/work/whole.png"}) {
+		t.Fatalf("clipped attached_images: %+v", item)
+	}
+	unclosed := "<attached_images>\npath:/work/fake.png\n" + strings.Repeat("x", 1000)
+	unclosedItem := boundedChatItem(BoundedChatItem{ChatItem: providers.ChatItem{Type: "message", Text: unclosed}, referenceSources: chatFileReferenceSources(unclosed)}, chatCursor{}, 256)
+	if len(unclosedItem.FileRefs) != 0 {
+		t.Fatalf("unclosed clipped attached_images must not project refs: %+v", unclosedItem)
+	}
+
+	// 3. AllChatFileReferencePaths returns all unique <attached_images> paths without the 20-item display cap.
+	var many strings.Builder
+	many.WriteString("<attached_images>\n")
+	for i := range 25 {
+		fmt.Fprintf(&many, "path:/work/img-%02d.png\n", i)
+	}
+	many.WriteString("</attached_images>")
+	if all := AllChatFileReferencePaths(many.String()); len(all) != 25 {
+		t.Fatalf("AllChatFileReferencePaths count = %d, want 25", len(all))
+	}
+	if capped := ChatFileReferences(many.String()); len(capped) != 20 {
+		t.Fatalf("ChatFileReferences bounded count = %d, want 20", len(capped))
 	}
 }

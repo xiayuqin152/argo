@@ -1,19 +1,40 @@
 // xterm instance budget across workspaces (docs/api.md v1.10 「终端」): hidden
 // terminals keep their xterm and socket and go on receiving output; only the
-// least recently used beyond `max` (default 40) are released. Released panes
+// least recently used beyond `max` (default 128) are released. Released panes
 // of the current workspace come back on demand (one replay write); released
 // panes of other workspaces are dropped. Pure bookkeeping over LRU.
 import { LRU } from './lru.js';
+import { DEFAULT_PERFORMANCE_MODE, performanceProfile } from './performance-model.js';
 
-export const DEFAULT_MAX = 40;
+export const DEFAULT_MAX = performanceProfile(DEFAULT_PERFORMANCE_MODE).termPool.max;
 
-// MAC-11: under the Mac's memory pressure the budget drops a step (warning:
-// half, critical: a quarter) and comes back when the system says normal. It
-// never goes below what is on screen plus a little headroom, so the visible
-// tab is never the one released.
-export function pressureBudget(level, { base = DEFAULT_MAX, shown = 0 } = {}) {
-  const step = level === 'critical' ? Math.ceil(base / 4) : level === 'warning' ? Math.ceil(base / 2) : base;
+export function termPoolMax(mode = DEFAULT_PERFORMANCE_MODE) {
+  return performanceProfile(mode).termPool.max;
+}
+
+// MAC-11 / WEB-02: high performance keeps 128 on normal/.warning and trims to
+// 40 on sustained .critical; eco trims to 40 normal, 20 .warning, 10 .critical.
+// Never goes below what is on screen plus headroom, so the visible tab is never
+// the one released.
+export function pressureBudget(level, { mode = DEFAULT_PERFORMANCE_MODE, base, shown = 0 } = {}) {
+  const profile = performanceProfile(mode).termPool;
+  let step;
+  if (typeof base === 'number') {
+    step = base;
+    if (level === 'warning') step = mode === 'eco' ? Math.ceil(base / 2) : base;
+    else if (level === 'critical') step = mode === 'eco' ? Math.ceil(base / 4) : Math.ceil(base * 5 / 16);
+  } else {
+    step = level === 'warning' ? profile.warning : level === 'critical' ? profile.critical : profile.max;
+  }
   return Math.max(step, shown + 2);
+}
+
+// WebGL context budget under memory pressure: high keeps 12 on normal/.warning
+// and trims to 6 on .critical; eco trims to 12 normal, 6 .warning, 3 .critical.
+export function webglPressureBudget(level, { mode = DEFAULT_PERFORMANCE_MODE, shown = 0 } = {}) {
+  const profile = performanceProfile(mode).termPool;
+  const step = level === 'warning' ? profile.webglWarning : level === 'critical' ? profile.webglCritical : profile.webglMax;
+  return Math.min(profile.webglMax, Math.max(shown, step));
 }
 
 export class TermPool {

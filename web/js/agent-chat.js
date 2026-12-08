@@ -30,9 +30,10 @@ import { copyText } from './clipboard.js';
 import { openLocalPath } from './file-links.js';
 import { questionAnswered } from './agent-seen.js';
 import { toast } from './ui.js';
-import { messageQuote } from './quote-model.js';
+import { messageQuote, messageComment, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
+import { ChatSelectionBar } from './agent-chat-selection.js';
 
 let deliverMessage;
 let chatQueueActions = null;
@@ -119,6 +120,22 @@ function flashCopyButton(btn) {
   btn.dataset.copied = 'true';
   btn.addEventListener?.('animationend', onCopyAnimEnd);
 }
+function onCommentFlashEnd(e) {
+  const node = e.currentTarget || e.target;
+  if (!e.animationName || e.animationName === 'chat-comment-flash') {
+    if (node?.dataset) delete node.dataset.commentFlash;
+    node?.removeEventListener?.('animationend', onCommentFlashEnd);
+  }
+}
+function flashCommentSource(node) {
+  if (!node?.dataset) return;
+  if (node.dataset.commentFlash === 'true') {
+    delete node.dataset.commentFlash;
+    void node.offsetWidth;
+  }
+  node.dataset.commentFlash = 'true';
+  node.addEventListener?.('animationend', onCommentFlashEnd);
+}
 function dispatchDisclosureToggle(det) {
   if (typeof det.dispatchEvent === 'function' && typeof Event === 'function') {
     det.dispatchEvent(new Event('toggle'));
@@ -144,6 +161,57 @@ function fallbackIsSlashText(text) {
   const trimmed = text.trim();
   return !!trimmed && !/[\r\n]/.test(trimmed) && SLASH_CMD_FALLBACK_RE.test(trimmed);
 }
+function shortDirLabel(cwd) {
+  const raw = String(cwd || '').trim();
+  if (!raw) return '';
+  const clean = raw.replace(/\/+$/, '');
+  if (!clean) return '/';
+  return clean.split('/').filter(Boolean).pop() || '/';
+}
+const NON_IMAGE_KINDS = new Set(['message', 'comment', 'terminal', 'web', 'page', 'answer', 'path', 'requirements', 'code', 'restored']);
+const ATTACHED_IMAGE_BLOCK_EXACT_RE = /^<attached_images>\r?\n((?:(?!<\/attached_images>)[\s\S])*?)\r?\n<\/attached_images>$/i;
+function attachedImageLinesOf(a) {
+  if (!a || typeof a !== 'object') return null;
+  if (typeof a.kind === 'string' && NON_IMAGE_KINDS.has(a.kind)) return null;
+  const text = typeof a.text === 'string' ? a.text.trim() : '';
+  const m = ATTACHED_IMAGE_BLOCK_EXACT_RE.exec(text);
+  if (m) {
+    const lines = m[1].split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length) return lines;
+  }
+  if (a.image === true && typeof a.title === 'string' && a.title) return [`path:${a.title}`];
+  return null;
+}
+function coalesceImageAttachments(attachments) {
+  const list = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+  const coalesceRuns = (items) => {
+    const out = [];
+    let imgLines = null;
+    const flush = () => {
+      if (!imgLines) return;
+      out.push({ image: true, text: `<attached_images>\n${imgLines.join('\n')}\n</attached_images>` });
+      imgLines = null;
+    };
+    for (const a of items) {
+      const lines = attachedImageLinesOf(a);
+      if (lines) {
+        if (!imgLines) imgLines = [];
+        imgLines.push(...lines);
+      } else {
+        flush();
+        out.push(a);
+      }
+    }
+    flush();
+    return out;
+  };
+  const comments = list.filter((a) => a?.kind === 'comment');
+  if (comments.length > 1) {
+    const others = list.filter((a) => a?.kind !== 'comment');
+    return [...coalesceRuns(others), ...comments];
+  }
+  return coalesceRuns(list);
+}
 const store = (() => { try { return window.localStorage; } catch { return null; } })();
 if (!document.querySelector('link[data-loom="agent-chat"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/agent-chat.css'), dataset: { loom: 'agent-chat' } }));
 
@@ -159,6 +227,9 @@ export class AgentChat {
     this.claimedEchoRows = new Map();
     this.attachments = [];
     this.attachmentPreviews = new Map();
+    this.editingComment = null;
+    this.flushCommentEdit = null;
+    this.unbindCommentEditIme = null;
     this.queueView = null;
     this.queueController = null;
     this.queueActing = false;
@@ -331,11 +402,29 @@ export class AgentChat {
       h('div.chat-compose-actions', this.attachBtn, this.slashBtn, this.modelBtn, this.enterModeBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
     this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
-    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer,
-      h('small.chat-attachment-hint', '支持粘贴图片、拖入文件 · 附件作为文件引用发送'));
+    this.footerCwd = h('span.chat-footer-cwd', '支持粘贴图片或拖入文件');
+    this.contextBarFill = h('span.chat-context-bar-fill');
+    this.contextBar = h('span.chat-context-bar', { 'aria-hidden': 'true' }, this.contextBarFill);
+    this.contextText = h('span.chat-context-text');
+    this.contextBtn = h('button.chat-footer-context', {
+      type: 'button',
+      hidden: true,
+      title: '查看本会话上下文与用量详情',
+      onclick: () => this.showUsageCard(this.currentCard()),
+    }, this.contextText, this.contextBar);
+    this.compactBtn = h('button.btn.sm.chat-footer-compact', {
+      type: 'button',
+      hidden: true,
+      title: '发送 /compact 压缩上下文',
+      onclick: () => { void this.triggerCompact(); },
+    }, '压缩');
+    this.footerUsage = h('div.chat-footer-usage', { hidden: true }, this.contextBtn, this.compactBtn);
+    this.footerRail = h('div.chat-footer-rail', this.footerCwd, this.footerUsage);
+    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer, this.footerRail);
     this.navigation = new ChatNavigation(this);
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump);
+    this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
@@ -422,8 +511,8 @@ export class AgentChat {
     this.observer = new IntersectionObserver((entries) => {
       this.visible = entries.at(-1).isIntersecting;
       this.lastScrollerHeight = undefined;
-      if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); }
-      else { this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); }
+      if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      else { this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
     });
     this.observer.observe(pane.el);
     this.resizeObserver = new ResizeObserver((entries) => {
@@ -447,8 +536,8 @@ export class AgentChat {
     this.resizeObserver.observe(this.attention);
     this.resizeObserver.observe(this.navigation.el);
     this.onVisibility = () => {
-      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); }
-      else { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); }
+      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      else { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
     this.unsub = bus.on('agents', (d) => { if (d?.wsID && d.wsID !== this.p.ws) return; if (this.active) { this.renderQuestion(); this.syncQueue(); } });
@@ -492,6 +581,7 @@ export class AgentChat {
     window.addEventListener('pagehide', this.onPageHide);
     const token = this.preferenceToken();
     try { this.preferred = !!token && store?.getItem?.(this.scope) === token; } catch { this.preferred = false; }
+    this.renderFooter(this.currentCard());
   }
   static clearStoredPreference(pane) {
     if (!pane) return;
@@ -543,6 +633,11 @@ export class AgentChat {
     this.closeSlashMenu?.();
     this.closeEffortPopover?.(false);
     this.dismissInlineCard?.();
+    this.editingComment = null;
+    this.flushCommentEdit = null;
+    this.unbindCommentEditIme?.();
+    this.unbindCommentEditIme = null;
+    this.selectionBar?.close?.();
     if (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn) document.activeElement.blur();
     this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
     this.composerReplying = false;
@@ -696,7 +791,165 @@ export class AgentChat {
       this.attachBtn.setAttribute('aria-busy', attachBusy);
     }
     this.updateDeliveryControls(this.currentCard());
+    this.renderFooter?.(this.currentCard());
     this.navigation?.updateReady(!!this.identity && !this.waiting && (this.isDead() || !this.input.disabled) && !this.modelSwitching);
+    this.selectionBar?.syncBadgeNumber?.();
+  }
+  renderFooter(card = this.currentCard()) {
+    if (!this.footerRail) return;
+    const rawCwd = String(card?.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '').trim();
+    const shortDir = shortDirLabel(rawCwd);
+    const leftText = shortDir || '支持粘贴图片或拖入文件';
+    const leftTitle = rawCwd || '支持粘贴图片或拖入文件';
+    const u = card?.usage || null;
+    const m = u && typeof usageMetrics === 'function' ? usageMetrics(u) : null;
+    const hasUsage = !!m && ((m.percent !== null && m.percent > 0) || !!m.context);
+    let ctxText = '';
+    let barPct = null;
+    let level = '';
+    if (hasUsage) {
+      if (m.percent !== null) {
+        const detail = m.context && m.window ? `${m.context} / ${m.window}` : (m.context || '');
+        ctxText = detail ? `上下文 ${m.percent}% · ${detail}` : `上下文 ${m.percent}%`;
+        barPct = Math.max(0, Math.min(100, m.percent));
+      } else {
+        ctxText = `上下文 ${m.context}`;
+      }
+      level = m.contextLevel || '';
+    }
+    const ctxTitle = hasUsage
+      ? (m.contextNote ? `${ctxText} · ${m.contextNote}（点击查看用量详情）` : `${ctxText}（点击查看用量详情）`)
+      : '查看本会话上下文与用量详情';
+    const showCompact = hasUsage && !!m.contextWarn && !this.isDead();
+    const compactDisabled = !showCompact || !this.isComposerReady() || !!card?.compacting || !!this.compactingTrigger;
+    const compactTitle = (card?.compacting || this.compactingTrigger) ? '正在压缩上下文…' : '发送 /compact 压缩上下文';
+    const key = `${leftText}\0${leftTitle}\0${hasUsage ? 1 : 0}\0${ctxText}\0${ctxTitle}\0${barPct ?? ''}\0${level}\0${showCompact ? 1 : 0}\0${compactDisabled ? 1 : 0}\0${compactTitle}`;
+    if (this.lastFooterKey === key) return;
+    this.lastFooterKey = key;
+    if (this.footerCwd) {
+      if (this.footerCwd.textContent !== leftText) this.footerCwd.textContent = leftText;
+      if (this.footerCwd.title !== leftTitle) this.footerCwd.title = leftTitle;
+    }
+    if (this.footerUsage) {
+      if (this.footerUsage.hidden !== !hasUsage) this.footerUsage.hidden = !hasUsage;
+      if (this.footerUsage.dataset) {
+        if (level) this.footerUsage.dataset.level = level;
+        else delete this.footerUsage.dataset.level;
+      }
+    }
+    if (this.contextBtn) {
+      if (this.contextBtn.hidden !== !hasUsage) this.contextBtn.hidden = !hasUsage;
+      if (this.contextBtn.title !== ctxTitle) this.contextBtn.title = ctxTitle;
+      this.contextBtn.setAttribute?.('aria-label', ctxTitle);
+    }
+    if (this.contextText && this.contextText.textContent !== ctxText) this.contextText.textContent = ctxText;
+    if (this.contextBar) {
+      const barHidden = barPct === null;
+      if (this.contextBar.hidden !== barHidden) this.contextBar.hidden = barHidden;
+      if (!barHidden && this.contextBarFill?.style) this.contextBarFill.style.width = `${barPct}%`;
+    }
+    if (this.compactBtn) {
+      if (this.compactBtn.hidden !== !showCompact) this.compactBtn.hidden = !showCompact;
+      if (this.compactBtn.disabled !== compactDisabled) this.compactBtn.disabled = compactDisabled;
+      if (this.compactBtn.title !== compactTitle) this.compactBtn.title = compactTitle;
+    }
+  }
+  async triggerCompact() {
+    if (this.compactingTrigger || this.disposed || !this.isComposerReady() || this.currentCard()?.compacting || !deliverMessage) return;
+    if (activeHostID() !== this.p.hostID) { this.notice.textContent = '请切到消息所属主机再发送'; return; }
+    this.compactingTrigger = true;
+    this.renderFooter?.(this.currentCard());
+    try {
+      if (!this.input?.value?.trim() && !(this.attachments?.length) && !this.uploading && !this.composerReplying) {
+        this.input.value = '/compact';
+        this.updateComposer();
+        await this.send('auto');
+        return;
+      }
+      const identity = this.identity;
+      const unbound = !identity && this.unboundWritable ? this.unboundWritable : null;
+      const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
+      const hostID = this.p.hostID;
+      const pending = {
+        id: newAttemptID(),
+        text: '/compact',
+        draft: '/compact',
+        when: 'auto',
+        attachments: [],
+        kind: 'sending',
+        context: { identity, source: this.source || '', hostID, ws: this.p.ws, terminal: this.p.id, run: this.p.agent?.run || '' },
+      };
+      this.pending.push(pending);
+      this.renderPending();
+      const sending = this.sending ||= new Set();
+      sending.add(pending);
+      let result, dispatched = false;
+      try {
+        if (identity) {
+          const boundary = await this.api.terminalChat(this.p.id, { identity: 1 });
+          if (!this.canRetry(pending)) throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true });
+          this.applyLifecycle(boundary);
+          if (this.isDead()) throw Object.assign(new Error('当前 CLI 已退出，消息未发送'), { notSent: true });
+          if (!boundary?.identity || boundary.waiting || JSON.stringify(boundary.identity) !== JSON.stringify(identity)) {
+            throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, sessionChanged: true });
+          }
+          pending.boundaryOffset = Number.isFinite(boundary?.end) ? boundary.end : Math.max(this.tailEnd ?? 0, this.end || 0);
+        } else {
+          pending.boundaryOffset = 0;
+        }
+        result = await deliverMessage({
+          terminal: this.p.id,
+          run: runForSend || undefined,
+          hostID,
+          ...(identity ? { target: identity } : {}),
+          text: '/compact',
+          submit: true,
+          source: 'chat',
+          when: 'auto',
+          focus: false,
+          notify: false,
+          attempt: pending.id,
+          waitLink: LINK_WAIT_MS,
+          valid: () => this.canRetry(pending),
+          onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
+        });
+      } catch (e) {
+        result = dispatched && !e.notSent
+          ? { ok: true, unknown: true }
+          : { ok: false, notSent: true, error: e.message, ...(e.code ? { code: e.code } : {}) };
+      } finally { sending.delete(pending); delete pending.dispatched; }
+      if (!result.ok && !result.notSent) result = { ...result, ok: true, unknown: true };
+      pending.notSent = !!result.notSent;
+      pending.unknown = !!(result.unknown || (result.item?.native && result.item.native.state !== 'accepted'));
+      if (result.ok) {
+        delete pending.failed;
+        pending.confirmed = result.item?.native?.state === 'accepted';
+        pending.kind = pending.unknown ? 'unknown' : pending.confirmed ? 'native-accepted' : result.pasted ? 'pasted' : result.queued ? 'queued' : 'delivered';
+        if (pending.kind === 'queued' || pending.kind === 'pasted') pending.queueItemId = result.item?.id || '';
+        if (pending.kind === 'queued') pending.queueDelivered = false;
+        if (pending.kind === 'delivered') pending.deliveredAt = Date.now();
+        pending.status = chatReceiptStatus(result);
+        if (this.canRetry(pending) && result.queue) {
+          this.cancelQueueRead();
+          this.applyQueueView(result.queue, { syncBadge: true });
+        }
+      } else {
+        pending.kind = 'failed';
+        pending.failed = result.error || '压缩命令发送失败';
+        if (this.canRetry(pending)) {
+          if (result.code === 'dialog' || result.code === 'dialog_enter') {
+            this.showTerminalDialogCard?.({ message: result.error || '终端当前存在待确认的对话框，本次消息未发送。' });
+          }
+          this.notice.textContent = pending.failed;
+        }
+      }
+      this.reconcilePending(this.windowPage?.items);
+      this.renderPending();
+      this.poll();
+    } finally {
+      this.compactingTrigger = false;
+      if (!this.disposed) this.renderFooter?.(this.currentCard());
+    }
   }
   currentCard() {
     if (this.p?.agent) {
@@ -941,6 +1194,7 @@ export class AgentChat {
     this.lastScrollerHeight = scrollerHeight;
     if ((scrollerChanged || widthChanged) && this.stuck && this.mode === 'latest') this.bottom();
     if (widthChanged || heightChanged || scrollerChanged || (this.rail?.preview && !this.rail.preview.hidden)) this.rail?.onResize?.();
+    if (widthChanged || heightChanged || scrollerChanged || this.selectionBar?.open) this.selectionBar?.onResize?.();
   }
   scheduleSaveDraft() {
     if (!this.identity && !this.unboundWritable) return;
@@ -1061,7 +1315,7 @@ export class AgentChat {
     if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
     if (this.preferred && !this.active) this.setActive(true);
     if (this.active) {
-      this.renderQuestion(); this.renderApprovals();
+      this.renderQuestion(); this.renderApprovals(); this.renderFooter?.(this.currentCard());
       if (!this.p.agent && this.p.info?.unmanaged) {
         const umSig = `${this.p.info.unmanaged.state || ''}:${this.p.info.unmanaged.session?.id || ''}`;
         if (umSig !== this.lastUnmanagedSig) {
@@ -1094,10 +1348,17 @@ export class AgentChat {
       this.applyLifecycle(null);
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       if (user) this.p.markSeen?.();
-      this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); if (user) this.focus();
+      this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); if (user) this.focus();
     } else {
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
-      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.();
+      if (this.editingComment) {
+        this.editingComment = null;
+        this.flushCommentEdit = null;
+        this.unbindCommentEditIme?.();
+        this.unbindCommentEditIme = null;
+        this.renderAttachments();
+      }
+      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
     }
   }
@@ -1150,6 +1411,7 @@ export class AgentChat {
   async poll() {
     if (!this.canPoll()) return;
     clearTimeout(this.timer);
+    this.renderFooter?.(this.currentCard());
     if (!this.loading && this.mode === 'latest') await this.load(this.identity ? 'tail' : 'latest');
     else this.schedulePoll();
   }
@@ -1414,6 +1676,13 @@ export class AgentChat {
   resetWindow() {
     this.navigation?.reset();
     this.rail?.onSessionReset?.();
+    const wasEditingComment = !!this.editingComment;
+    this.editingComment = null;
+    this.flushCommentEdit = null;
+    this.unbindCommentEditIme?.();
+    this.unbindCommentEditIme = null;
+    this.selectionBar?.onSessionReset?.();
+    if (wasEditingComment) this.renderAttachments?.();
     this.claimedEchoRows?.clear?.();
     this.windowPage.clear(); this.items.clear();
     this.tailEnd = undefined;
@@ -1461,6 +1730,7 @@ export class AgentChat {
       }
       if (this.canRender()) {
         const card = this.currentCard();
+        this.renderFooter?.(card);
         if (card?.state === 'working' || card?.compacting) this.renderRun(card);
       }
       if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
@@ -1485,6 +1755,7 @@ export class AgentChat {
     else if (replace && dir !== 'latest') { this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; }
     else if (!this.stuck) this.jump.hidden = false;
     this.rail?.onItemsChanged?.(dir);
+    this.selectionBar?.onItemsChanged?.();
   }
   renderItems(replace) {
     // Page reads can overlap the displayed window. Only a session/source
@@ -1613,16 +1884,17 @@ export class AgentChat {
         return true;
       }
       if (it.type === 'message' && node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source) {
-        if (node._msgText === it.text && node._msgCwd === (it.cwd || '') && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
+        const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
+        if (node._msgText === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
         const body = node._msgBody || node.querySelector('.sv-text');
         if (!body) return false;
         node._msgText = it.text;
-        node._msgCwd = it.cwd || '';
+        node._msgCwd = effectiveCwd;
         node._msgRawImages = it.images;
         const inlinePaths = new Set();
         const gallery = node._msgGallery ||= [];
         gallery.length = 0;
-        const cacheKey = `${it.cwd || ''}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
+        const cacheKey = `${effectiveCwd}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
         const prevCache = node._mdCache;
         const curKids = body.childNodes;
         let canReuse = Array.isArray(prevCache) && prevCache.length > 0
@@ -1825,10 +2097,11 @@ export class AgentChat {
       const identity = this.identity, hostID = this.p.hostID, ws = this.p.ws;
       const speaker = it.role === 'user' ? '你' : this.agentLabel;
       const isUser = it.role === 'user';
+      const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
       let displayText = it.text || '';
       let imageEntries = [];
       let mdOpts = {
-        source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: it.cwd || '' },
+        source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: effectiveCwd, home: this.hostHome() },
         openFile: openLocalPath,
       };
       const inlinePaths = new Set();
@@ -1868,7 +2141,7 @@ export class AgentChat {
         'aria-label': isUser ? '你的消息' : `${speaker} 的消息`,
       }, ...parts);
       article._msgText = it.text;
-      article._msgCwd = it.cwd || '';
+      article._msgCwd = effectiveCwd;
       article._msgRawImages = it.images;
       article._msgIdentity = identity;
       article._msgSource = this.source;
@@ -1878,7 +2151,7 @@ export class AgentChat {
       article._msgImagesBar = imagesBar;
       if (!isUser) {
         article._mdCache = mdCache;
-        article._mdCacheKey = `${it.cwd || ''}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
+        article._mdCacheKey = `${effectiveCwd}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
         article._mdPrevText = mdPrevText;
       }
       article._msgImagesKey = imageEntries.length ? `${inlineCount}\0${imageEntries.map((e) => e.key).join('\0')}` : '';
@@ -2057,7 +2330,9 @@ export class AgentChat {
     return { entries, displayText: entries.length ? extracted.displayText : raw };
   }
   assistantMarkdownOpts(it, inlinePaths, gallery = null, memo = null) {
-    const source = { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: it.cwd || '' };
+    const cwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
+    const home = this.hostHome();
+    const source = { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd, home };
     const opts = { source, openFile: openLocalPath };
     let activeBlockPaths = null;
     if (memo) {
@@ -2072,7 +2347,6 @@ export class AgentChat {
       }
     }
     if (Number.isInteger(it.offset) && it.offset >= 0 && typeof chatImageURL === 'function') {
-      const home = this.hostHome();
       if (Array.isArray(gallery)) opts.gallery = gallery;
       opts.imageURL = (src, alt) => {
         const abs = resolveLocalImagePath(src, it.cwd || '', home);
@@ -2177,6 +2451,72 @@ export class AgentChat {
     }
     this.editDraft(); this.attachments = refs; this.saveDraft(); this.renderAttachments(); this.resizeInput(); this.focus();
     this.notice.textContent = '引用已加入草稿，点击发送才投递';
+  }
+  addMessageComment(raw, opts = {}, range = null) {
+    if (this.disposed || (!this.identity && !this.unboundWritable) || this.waiting || this.isDead?.() || this.input?.disabled || this.modelSwitching) {
+      this.notice.textContent = '正在等待会话身份，请稍后添加评论';
+      return false;
+    }
+    const maxComments = typeof MAX_INLINE_COMMENTS === 'number' ? MAX_INLINE_COMMENTS : 10;
+    if (this.attachments.filter((a) => a.kind === 'comment').length >= maxComments) {
+      this.notice.textContent = `一条消息最多添加 ${maxComments} 条划词评论`;
+      return false;
+    }
+    if (this.attachments.length >= 20) {
+      this.notice.textContent = '一条消息最多添加 20 个附件';
+      return false;
+    }
+    if (typeof messageComment !== 'function') return false;
+    const { quote, error } = messageComment(raw, opts);
+    if (error) {
+      this.notice.textContent = error;
+      return false;
+    }
+    const refs = [...this.attachments, quote];
+    if (typeof quoteDraftFits === 'function' && !quoteDraftFits({ text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs, ws: this.p.ws })) {
+      this.notice.textContent = '加入评论后草稿超过 20 KiB，请缩短正文或选中较短片段';
+      return false;
+    }
+    this.editDraft();
+    this.attachments = refs;
+    if (range) this.selectionBar?.registerCommentAnchor?.(quote, range);
+    this.saveDraft();
+    this.renderAttachments();
+    this.resizeInput();
+    this.notice.textContent = '评论已加入草稿，可继续划词添加或点击发送';
+    return true;
+  }
+  locateCommentSource(comment) {
+    if (this.disposed || !comment || !this.list?.querySelectorAll) return null;
+    const messages = [...this.list.querySelectorAll('.chat-message')];
+    let node = null;
+    if (typeof comment.messageId === 'string' && comment.messageId) {
+      node = messages.find((el) => el.dataset?.id === comment.messageId || el._chatIds?.includes?.(comment.messageId)) || null;
+    }
+    if (!node && Number.isInteger(comment.offset)) {
+      node = messages.find((el) => el.dataset?.offset !== undefined && el.dataset?.offset !== '' && Number(el.dataset.offset) === comment.offset) || null;
+    }
+    if (!node) return null;
+    if (this.scroller && typeof node.getBoundingClientRect === 'function' && typeof this.scroller.getBoundingClientRect === 'function') {
+      const delta = node.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top - 24;
+      const curTop = Number.isFinite(this.scroller.scrollTop) ? this.scroller.scrollTop : 0;
+      const targetTop = Math.max(0, curTop + delta);
+      const maxScroll = Number.isFinite(this.scroller.scrollHeight) && Number.isFinite(this.scroller.clientHeight)
+        ? Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight)
+        : null;
+      const clampedTop = maxScroll !== null ? Math.min(maxScroll, targetTop) : targetTop;
+      if (typeof this.scroller.scrollTo === 'function') {
+        this.scroller.scrollTo({ top: clampedTop, behavior: 'smooth' });
+      } else {
+        this.scroller.scrollTop = clampedTop;
+      }
+      const nearBottom = maxScroll !== null ? (maxScroll - clampedTop) <= 48 : false;
+      this.stuck = nearBottom && this.mode === 'latest';
+      if (this.jump) this.jump.hidden = this.stuck && this.mode === 'latest';
+    }
+    this.navigation?.highlight?.(node, '');
+    flashCommentSource(node);
+    return node;
   }
   addQuoteChip(quote) {
     if (this.disposed || (!this.identity && !this.unboundWritable) || this.waiting || this.input?.disabled) {
@@ -2511,6 +2851,7 @@ export class AgentChat {
     }
   }
   renderModel(card) {
+    this.renderFooter?.(card);
     // Agent/terminal cards arrive independently of the native transcript.
     // A launch choice belongs to the terminal; an observation also needs the
     // snapshot's session, not the run's possibly newer current binding.
@@ -2662,6 +3003,7 @@ export class AgentChat {
     if ((!this.identity && !this.unboundWritable) || !deliverMessage || this.sendBtn.disabled || this.isDead()) return;
     if (activeHostID() !== this.p.hostID) { this.notice.textContent = '请切到消息所属主机再发送'; return; }
     if (this.uploading) { this.notice.textContent = '附件正在上传，请稍候再发送'; return; }
+    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
     const card = this.currentCard();
     const draft = cleanText(this.input.value).trim(), attachments = this.attachments;
     const isSlash = fallbackIsSlashText(draft);
@@ -2693,10 +3035,14 @@ export class AgentChat {
       this.notice.textContent = '消息所属主机或会话已切换；请检查原终端中的送达情况'; return;
     }
     const ownedFailures = [...(this.uploadFailures || [])], ownedReadyVersion = this.uploadReadyVersion || 0;
-    const text = [draft, ...attachments.map((a) => a.text)].filter(Boolean).join('\n');
+    const payloadAttachments = coalesceImageAttachments(attachments);
+    const text = typeof formatChatPayload === 'function'
+      ? formatChatPayload(draft, payloadAttachments)
+      : [draft, ...payloadAttachments.map((a) => a.text)].filter(Boolean).join('\n');
     if (!text) return;
     this.closeSlashMenu?.();
     this.closeEffortPopover?.(false);
+    this.selectionBar?.close?.();
     const identity = this.identity, unbound = !identity && this.unboundWritable ? this.unboundWritable : null;
     const draftID = this.draftID, hostID = this.p.hostID, ws = this.p.ws;
     const draftStoreKey = this.draftStoreKey;
@@ -2915,6 +3261,7 @@ export class AgentChat {
     }
   }
   renderRun(card) {
+    this.renderFooter?.(card);
     const working = card?.state === 'working';
     const compacting = !!card?.compacting;
     const busy = working || compacting;
@@ -3301,10 +3648,16 @@ export class AgentChat {
     }
   }
   renderAttachments() {
+    this.unbindCommentEditIme?.();
+    this.unbindCommentEditIme = null;
+    this.flushCommentEdit = null;
+    if (this.editingComment && !this.attachments.includes(this.editingComment)) {
+      this.editingComment = null;
+    }
     const gallery = [];
     const previewByAttachment = new Map();
     for (const a of this.attachments) {
-      const preview = a.kind !== 'message' && a.title ? this.attachmentPreviews?.get(a.title) : null;
+      const preview = a.kind !== 'message' && a.kind !== 'comment' && a.title ? this.attachmentPreviews?.get(a.title) : null;
       if (preview?.url) {
         const file = {
           hostID: this.p.hostID,
@@ -3319,6 +3672,8 @@ export class AgentChat {
         gallery.push(file);
       }
     }
+    let commentNumber = 0;
+    let focusEditInput = null;
     this.attachmentList.replaceChildren(...this.attachments.map((a) => {
       const item = previewByAttachment.get(a);
       if (item) {
@@ -3343,16 +3698,183 @@ export class AgentChat {
             'aria-label': `移除附件 ${a.label}`,
             onmousedown: (e) => e.preventDefault(),
             onclick: () => {
+              this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
               this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
             },
           }, icon('x')));
       }
+      if (a.kind === 'comment') {
+        const num = ++commentNumber;
+        if (a === this.editingComment) {
+          const editInput = h('input.chat-comment-edit', {
+            type: 'text',
+            value: a.comment || '',
+            placeholder: '添加可选评论…',
+            'aria-label': `编辑评论 ${num} 内容`,
+            autocomplete: 'off',
+          });
+          editInput.value = a.comment || '';
+          const editIme = createImeGuard();
+          this.unbindCommentEditIme = bindImeGuard(editInput, editIme);
+          let settled = false;
+          const cancelEdit = (restoreFocus = true, { render = true } = {}) => {
+            if (settled) return;
+            settled = true;
+            this.editingComment = null;
+            this.flushCommentEdit = null;
+            this.unbindCommentEditIme?.();
+            this.unbindCommentEditIme = null;
+            if (render) this.renderAttachments();
+            if (restoreFocus && !this.disposed) this.focus();
+          };
+          const commitEdit = (nextRaw, { restoreFocus = true, silentInvalid = false, render = true } = {}) => {
+            if (settled) return false;
+            if (typeof messageComment !== 'function') { cancelEdit(restoreFocus, { render }); return false; }
+            const { quote, error } = messageComment(a.excerpt || '', {
+              speaker: a.speaker || 'Agent',
+              comment: nextRaw,
+              messageId: a.messageId || '',
+              offset: Number.isInteger(a.offset) ? a.offset : null,
+            });
+            if (error) {
+              if (silentInvalid) { cancelEdit(false, { render }); return false; }
+              this.notice.textContent = error;
+              return false;
+            }
+            const refs = this.attachments.map((it) => (it === a ? quote : it));
+            if (typeof quoteDraftFits === 'function' && !quoteDraftFits({ text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs, ws: this.p.ws })) {
+              if (silentInvalid) { cancelEdit(false, { render }); return false; }
+              this.notice.textContent = '修改评论后草稿超过 20 KiB，请缩短评论内容';
+              return false;
+            }
+            settled = true;
+            this.selectionBar?.remapCommentAnchor?.(a, quote);
+            this.editingComment = null;
+            this.flushCommentEdit = null;
+            this.unbindCommentEditIme?.();
+            this.unbindCommentEditIme = null;
+            this.editDraft();
+            this.attachments = refs;
+            this.saveDraft();
+            if (render) {
+              this.renderAttachments();
+              this.resizeInput();
+            }
+            if (restoreFocus && !this.disposed) this.focus();
+            return true;
+          };
+          this.flushCommentEdit = ({ restoreFocus = false, silentInvalid = true, render = true } = {}) => {
+            if (settled || this.editingComment !== a) return false;
+            const nextVal = editInput.value;
+            if (nextVal !== (a.comment || '')) {
+              return commitEdit(nextVal, { restoreFocus, silentInvalid, render });
+            }
+            cancelEdit(restoreFocus, { render });
+            return true;
+          };
+          editInput.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (editIme.ownsKeyDown(e)) return;
+            if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+              e.preventDefault();
+              commitEdit(editInput.value, { restoreFocus: true });
+              return;
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              cancelEdit(true);
+            }
+          });
+          const saveBtn = h('button.icon-btn.chat-comment-edit-save', {
+            type: 'button',
+            title: '保存 · Enter',
+            'aria-label': '保存评论',
+            onmousedown: (e) => e.preventDefault(),
+            onclick: () => commitEdit(editInput.value, { restoreFocus: true }),
+          }, icon('check'));
+          const cancelBtn = h('button.icon-btn.chat-comment-edit-cancel', {
+            type: 'button',
+            title: '取消 · Esc',
+            'aria-label': '取消编辑',
+            onmousedown: (e) => e.preventDefault(),
+            onclick: () => cancelEdit(true),
+          }, icon('x'));
+          const chipEl = h('span.chat-attachment.chat-attachment-comment.is-editing', {
+            dataset: { commentIndex: String(num) },
+            onmousedown: (e) => { if (e.target !== editInput) e.preventDefault(); },
+          },
+          h('span.chat-comment-badge', { 'aria-hidden': 'true' }, String(num)),
+          editInput,
+          saveBtn,
+          cancelBtn);
+          chipEl.addEventListener('focusout', (e) => {
+            if (settled || this.editingComment !== a) return;
+            if (e.relatedTarget && chipEl.contains(e.relatedTarget)) return;
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
+          });
+          focusEditInput = editInput;
+          return chipEl;
+        }
+        const excerptOneLine = String(a.excerpt || '').replace(/\s+/g, ' ').trim();
+        const excerptSnippet = excerptOneLine.length > 80 ? excerptOneLine.slice(0, 79) + '…' : excerptOneLine;
+        const noteOneLine = String(a.comment || '').replace(/\s+/g, ' ').trim();
+        const noteSnippet = noteOneLine.length > 60 ? noteOneLine.slice(0, 59) + '…' : noteOneLine;
+        const summary = noteSnippet || excerptSnippet || a.label || '';
+        const copyKids = noteSnippet
+          ? [h('span.chat-comment-note', noteSnippet), ...(excerptSnippet ? [h('span.chat-comment-excerpt', `「${excerptSnippet}」`)] : [])]
+          : [h('span.chat-comment-excerpt-only', `「${excerptSnippet || a.label || ''}」`)];
+        return h('span.chat-attachment.chat-attachment-comment', {
+          dataset: { commentIndex: String(num) },
+          title: a.title || a.text,
+        },
+        h('button.chat-attachment-comment-body', {
+          type: 'button',
+          'aria-label': `评论 ${num}：${summary}；点击定位原文并编辑`,
+          onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },
+          onclick: () => {
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+            this.locateCommentSource(a);
+            this.editingComment = a;
+            this.renderAttachments();
+          },
+        },
+        h('span.chat-comment-badge', { 'aria-hidden': 'true' }, String(num)),
+        h('span.chat-comment-copy', ...copyKids)),
+        h('button.chat-attachment-comment-remove', {
+          type: 'button',
+          'aria-label': `移除评论 ${num}`,
+          title: '移除评论',
+          onmousedown: (e) => e.preventDefault(),
+          onclick: () => {
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+            this.editDraft();
+            this.attachments = this.attachments.filter((it) => it !== a);
+            this.pruneAttachmentPreviews();
+            this.saveDraft();
+            this.renderAttachments();
+            this.resizeInput();
+            this.focus();
+          },
+        }, icon('x')));
+      }
       return h('span.chat-attachment', { title: a.title || a.text },
-        icon('file'), h('span', a.label), h('button', { type: 'button', 'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`, onclick: () => {
-          this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
-        } }, '×'));
+        icon('file'), h('span', a.label), h('button', {
+          type: 'button',
+          'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`,
+          onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },
+          onclick: () => {
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+            this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
+          },
+        }, '×'));
     }));
+    if (focusEditInput) {
+      focusEditInput.focus?.({ preventScroll: true });
+      focusEditInput.select?.();
+    }
     this.updateComposer();
+    this.selectionBar?.syncCommentAnchors?.(this.attachments);
+    this.selectionBar?.syncBadgeNumber?.();
   }
   bindAttachments() {
     this.input.addEventListener('paste', (e) => {
@@ -3408,11 +3930,14 @@ export class AgentChat {
   attachPath(path, label, image, target = this.attachments) {
     if (!safeForTerminal(path)) throw Error('附件路径包含不可投递的控制字符');
     if (target.length >= 20) throw Error('一条消息最多添加 20 个附件');
+    if (target === this.attachments) this.editDraft();
+    if (image) {
+      target.push({ label, title: path, image: true, text: `<attached_images>\npath:${path}\n</attached_images>` });
+      return;
+    }
     const engine = this.identity?.engine || this.unboundWritable?.engine || this.currentEngine();
     const ref = engine === 'claude' ? mention(path) : JSON.stringify(path);
-    const text = image ? `请用${engine === 'claude' ? ' Read' : '图片查看工具'}查看图片：${ref}` : `文件引用：${ref}`;
-    if (target === this.attachments) this.editDraft();
-    target.push({ label, title: path, text });
+    target.push({ label, title: path, text: `文件引用：${ref}` });
   }
   async addFiles(files, pasteWarning = '') {
     if (this.disposed) return;
@@ -4042,6 +4567,7 @@ export class AgentChat {
   }
   dispose() {
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
+    this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
     this.saveDraft(); this.disposed = true; this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
     this.pruneAttachmentPreviews(true);
@@ -4049,6 +4575,7 @@ export class AgentChat {
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();
     this.navigation.dispose();
     this.rail?.dispose?.();
+    this.selectionBar?.dispose?.();
     if (this.resizeFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeFrame);
     this.resizeFrame = 0;
     document.removeEventListener('visibilitychange', this.onVisibility);

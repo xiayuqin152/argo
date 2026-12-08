@@ -28,12 +28,14 @@ import (
 	"loom/internal/hostenv"
 	"loom/internal/paths"
 	"loom/internal/peercred"
+	"loom/internal/perfmode"
 	"loom/internal/procid"
 	"loom/internal/userscope"
 )
 
-// ReplaySize is how much recent output each terminal keeps for reattach.
-const ReplaySize = 1 << 20
+// ReplaySize is how much recent output each terminal keeps for reattach
+// (4 MiB default in high mode; 1 MiB when ARGO_PERFORMANCE_MODE=eco).
+var ReplaySize = perfmode.Pick(4<<20, 1<<20)
 
 // killGrace is how long a hung-up process group gets before SIGKILL.
 var killGrace = 3 * time.Second
@@ -1423,7 +1425,7 @@ func (t *terminal) readLoop() {
 						continue
 					}
 					if c.flow && !c.stalled {
-						if !c.blocked && end-c.pos < ReplaySize/2 {
+						if !c.blocked && end-c.pos < int64(ReplaySize/2) {
 							hasActiveFlow = true
 						} else {
 							hasStoppedFlow = true

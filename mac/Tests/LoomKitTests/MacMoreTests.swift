@@ -177,12 +177,14 @@ final class MacMoreTests: XCTestCase {
     // MARK: MAC-10 hide instead of close
 
     func testCloseHidesALoadedWindowUnlessSomethingSaysOtherwise() {
-        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: false, pageLoaded: true, memoryPressure: false), .hide)
-        XCTAssertEqual(WindowRetention.onClose(forced: true, fullScreen: false, pageLoaded: true, memoryPressure: false), .close)
-        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: true, pageLoaded: true, memoryPressure: false), .close)
-        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: false, pageLoaded: false, memoryPressure: false), .close)
-        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: false, pageLoaded: true, memoryPressure: true), .close)
-        XCTAssertEqual(WindowRetention.keep, 600)
+        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: false, pageLoaded: true, memoryPressure: .normal), .hide)
+        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: false, pageLoaded: true, memoryPressure: .warning), .hide,
+                       "transient warning pressure must not destroy the hidden main window")
+        XCTAssertEqual(WindowRetention.onClose(forced: true, fullScreen: false, pageLoaded: true, memoryPressure: .normal), .close)
+        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: true, pageLoaded: true, memoryPressure: .normal), .close)
+        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: false, pageLoaded: false, memoryPressure: .normal), .close)
+        XCTAssertEqual(WindowRetention.onClose(forced: false, fullScreen: false, pageLoaded: true, memoryPressure: .critical), .close)
+        XCTAssertEqual(WindowRetention.keep, 24 * 60 * 60)
     }
 
     func testHiddenWindowsAreWired() throws {
@@ -190,9 +192,11 @@ final class MacMoreTests: XCTestCase {
         let shouldClose = try LoomSource.slice(window, from: "func windowShouldClose(_ sender: NSWindow) -> Bool {", to: "func windowWillClose(")
         XCTAssertTrue(shouldClose.contains("if allowClose || closed { return true }"), "Quit, removal and 重新载入 still close")
         XCTAssertTrue(shouldClose.contains("WindowRetention.onClose("))
+        XCTAssertTrue(shouldClose.contains("memoryPressure: MemoryPressureCenter.shared.level"))
+        XCTAssertFalse(shouldClose.contains("MemoryPressureCenter.shared.level != .normal"), "warning pressure must not force-close")
         XCTAssertTrue(shouldClose.contains("if action == .hide { self.hideForReuse(); return }"))
         let hide = try LoomSource.slice(window, from: "private func hideForReuse() {", to: "/// Opened again")
-        for part in ["window.orderOut(nil)", "clearVisibleAgents()", "Timer(timeInterval: WindowRetention.keep", "isExcludedFromWindowsMenu = true", "stopWatchdog()"] {
+        for part in ["window.orderOut(nil)", "clearVisibleAgents()", "WindowRetention.keep(for: PerformanceModeCenter.shared.mode)", "Timer(timeInterval: keep", "isExcludedFromWindowsMenu = true", "stopWatchdog()"] {
             XCTAssertTrue(hide.contains(part), part)
         }
         let clear = try LoomSource.slice(window, from: "private func clearVisibleAgents()", to: "func unbind(")
@@ -210,45 +214,156 @@ final class MacMoreTests: XCTestCase {
 
     // MARK: MAC-11 memory pressure
 
-    func testPressureReliefsGrowWithTheLevel() {
+    func testPressureReliefsAreReservedForCritical() {
         XCTAssertEqual(MemoryPressurePlan.reliefs(.normal), [.notifyPage], "normal only restores the page budget")
-        XCTAssertEqual(MemoryPressurePlan.reliefs(.warning), [.sleepIdleBrowserTabs(idle: 600), .notifyPage])
-        XCTAssertEqual(MemoryPressurePlan.reliefs(.critical), [.sleepIdleBrowserTabs(idle: 600), .notifyPage, .releaseHiddenWindows])
-        XCTAssertEqual(MemoryPressurePlan.pageMessage(.warning), ["type": "memoryPressure", "level": "warning"])
+        XCTAssertEqual(MemoryPressurePlan.reliefs(.warning), [], "transient warning must not trigger destructive evictions")
+        XCTAssertEqual(MemoryPressurePlan.reliefs(.critical),
+                       [.sleepIdleBrowserTabs(idle: BrowserSleep.idleLimit), .notifyPage, .releaseHiddenWindows])
+        XCTAssertFalse(MemoryPressurePlan.clearsOcclusionSnapshot(.normal))
+        XCTAssertFalse(MemoryPressurePlan.clearsOcclusionSnapshot(.warning))
+        XCTAssertTrue(MemoryPressurePlan.clearsOcclusionSnapshot(.critical))
+        XCTAssertEqual(MemoryPressurePlan.pageMessage(.critical), ["type": "memoryPressure", "level": "critical"])
     }
 
-    /// Pressure puts tabs to sleep through FT65-02's book with a 10-minute
-    /// limit: the same clock, capture ticket and holds, only sooner.
-    func testPressureSleepsTabsHiddenTenMinutes() throws {
+    func testMemoryPressureGateRequiresSustainedCritical() {
+        var gate = MemoryPressureGate()
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+
+        // Transient warning spikes never emit or alter effective level.
+        XCTAssertEqual(gate.receive(.warning), .none)
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+        XCTAssertEqual(gate.receive(.normal), .none)
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+
+        // Brief critical spikes arm the sustain timer, then cancel if pressure drops before delay.
+        guard case .armCriticalTimer(let delay, let firstToken) = gate.receive(.critical) else {
+            return XCTFail("entering critical should arm the sustain timer")
+        }
+        XCTAssertEqual(delay, MemoryPressureGate.criticalSustainDelay)
+        XCTAssertEqual(gate.effectiveLevel, .normal, "not effective until sustained")
+        XCTAssertEqual(gate.receive(.critical), .none, "duplicate critical event must not restart timer")
+        XCTAssertEqual(gate.receive(.warning), .cancelCriticalTimer)
+        XCTAssertEqual(gate.confirmCritical(token: firstToken), .none, "stale timer token must be ignored")
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+
+        // Sustained critical emits once after the sustain timer fires, then recovers to normal on drop.
+        guard case .armCriticalTimer(_, let secondToken) = gate.receive(.critical) else {
+            return XCTFail("re-entering critical should arm a new timer")
+        }
+        XCTAssertEqual(gate.confirmCritical(token: secondToken), .emit(.critical))
+        XCTAssertEqual(gate.effectiveLevel, .critical)
+        XCTAssertEqual(gate.confirmCritical(token: secondToken), .none, "already critical")
+        XCTAssertEqual(gate.receive(.warning), .emit(.normal), "leaving critical restores normal budget")
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+        XCTAssertEqual(gate.receive(.normal), .none, "already restored to normal")
+
+        // Reset clears pending timer and restores normal.
+        guard case .armCriticalTimer(_, let resetToken) = gate.receive(.critical) else {
+            return XCTFail("expected armCriticalTimer")
+        }
+        gate.reset()
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+        XCTAssertEqual(gate.confirmCritical(token: resetToken), .none)
+    }
+
+    func testMemoryPressureCoalescedEventsAndLiveRecheckPreventStickyCritical() {
+        // Sysctl decoding covers XNU values 1/2/4 and ignores unknown values.
+        XCTAssertEqual(MemoryPressureDecoding.fromSysctl(1), .normal)
+        XCTAssertEqual(MemoryPressureDecoding.fromSysctl(2), .warning)
+        XCTAssertEqual(MemoryPressureDecoding.fromSysctl(4), .critical)
+        XCTAssertNil(MemoryPressureDecoding.fromSysctl(0))
+        XCTAssertNil(MemoryPressureDecoding.fromSysctl(99))
+
+        // Single-bit events do not even need to consult liveLevel.
+        var queried = false
+        XCTAssertEqual(
+            MemoryPressureDecoding.resolve(hasNormal: false, hasWarning: false, hasCritical: true) {
+                queried = true
+                return .normal
+            },
+            .critical
+        )
+        XCTAssertFalse(queried)
+
+        // Coalesced [.critical, .normal] consults liveLevel so a brief spike that already
+        // recovered resolves to .normal instead of arming a sticky .critical timer.
+        XCTAssertEqual(
+            MemoryPressureDecoding.resolve(hasNormal: true, hasWarning: false, hasCritical: true) { .normal },
+            .normal
+        )
+        XCTAssertEqual(
+            MemoryPressureDecoding.resolve(hasNormal: false, hasWarning: true, hasCritical: true) { .warning },
+            .warning
+        )
+        XCTAssertEqual(
+            MemoryPressureDecoding.resolve(hasNormal: true, hasWarning: false, hasCritical: true) { nil },
+            .critical,
+            "falls back to highest bit when sysctl is unavailable"
+        )
+
+        // If the system already recovered before the 20 s timer fires (e.g. missed/coalesced
+        // recovery event), confirmCritical must not emit .critical and must reset rawLevel
+        // so a future real .critical transition still arms a new timer.
+        var gate = MemoryPressureGate()
+        guard case .armCriticalTimer(_, let token) = gate.receive(.critical) else {
+            return XCTFail("expected armCriticalTimer")
+        }
+        XCTAssertEqual(gate.confirmCritical(token: token, liveLevel: { .normal }), .none)
+        XCTAssertEqual(gate.effectiveLevel, .normal)
+        XCTAssertEqual(gate.rawLevel, .normal)
+
+        guard case .armCriticalTimer(_, let nextToken) = gate.receive(.critical) else {
+            return XCTFail("subsequent critical must arm cleanly after live recheck aborted")
+        }
+        XCTAssertEqual(gate.confirmCritical(token: nextToken, liveLevel: { .critical }), .emit(.critical))
+        XCTAssertEqual(gate.effectiveLevel, .critical)
+    }
+
+    /// Critical memory pressure never shortens browser sleep to a 10-minute
+    /// override; it uses BrowserSleep.idleLimit (3 hours) through the same holds.
+    func testPressureUsesDefaultBrowserSleepLimitWithoutTenMinuteOverride() throws {
         var book = BrowserSleepBook()
         book.hidden("old", now: 0)
-        book.hidden("recent", now: 500)
+        book.hidden("recent", now: BrowserSleep.idleLimit - 100)
         book.hidden("shown", now: 0)
         book.shown("shown")
-        XCTAssertEqual(book.due(now: 600, limit: MemoryPressurePlan.idleTab), ["old"])
-        XCTAssertEqual(book.due(now: 600), [], "without pressure the 30-minute limit holds")
-        let ticket = try XCTUnwrap(book.begin("old", now: 600, limit: MemoryPressurePlan.idleTab))
-        XCTAssertNil(book.begin("recent", now: 600, limit: MemoryPressurePlan.idleTab))
-        XCTAssertEqual(book.commit(ticket, hold: .unsaved, record: .init(url: "u", title: "t"), now: 600), .held(.unsaved),
+        XCTAssertEqual(book.due(now: 10 * 60), [], "10 minutes hidden is not slept under pressure")
+        XCTAssertEqual(book.due(now: 30 * 60), [], "30 minutes hidden is not slept under pressure")
+        XCTAssertEqual(book.due(now: BrowserSleep.idleLimit), ["old"])
+        let ticket = try XCTUnwrap(book.begin("old", now: BrowserSleep.idleLimit))
+        XCTAssertNil(book.begin("recent", now: BrowserSleep.idleLimit))
+        XCTAssertEqual(book.commit(ticket, hold: .unsaved, record: .init(url: "u", title: "t"), now: BrowserSleep.idleLimit), .held(.unsaved),
                        "an edited page is kept under pressure too")
     }
 
     func testPressureIsWired() throws {
         let center = try LoomSource.read("MemoryPressureCenter.swift")
         XCTAssertTrue(center.contains("DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical]"))
+        XCTAssertTrue(center.contains("MemoryPressureGate(mode: PerformanceModeCenter.shared.mode)"))
+        XCTAssertTrue(center.contains("MemoryPressureDecoding.resolve("))
+        XCTAssertTrue(center.contains("kern.memorystatus_vm_pressure_level"))
+        XCTAssertTrue(center.contains("gate.confirmCritical(token: token, liveLevel: Self.currentSystemLevel)"))
+        XCTAssertTrue(center.contains("gate.setMode(mode, liveLevel: Self.currentSystemLevel)"))
+        XCTAssertTrue(center.contains("case .emitAndArmCriticalTimer(let effective, let delay, let token):"))
+        XCTAssertTrue(center.contains("RunLoop.main.add(timer, forMode: .common)"))
+        XCTAssertTrue(center.contains("timer.tolerance = 1"))
         XCTAssertTrue(center.contains("ShellDiagnostics.shared.note(text)"), "every relief shows up in 性能诊断")
         let app = try LoomSource.read("AppDelegate.swift")
         let relieve = try LoomSource.slice(app, from: "private func relieveMemory(", to: "func openMain()")
-        XCTAssertTrue(relieve.contains("main?.relieveMemory(level)"))
-        XCTAssertTrue(relieve.contains("MemoryPressurePlan.reliefs(level).contains(.releaseHiddenWindows)"))
+        XCTAssertTrue(relieve.contains("let reliefs = MemoryPressurePlan.reliefs(level, mode: mode)"))
+        XCTAssertTrue(relieve.contains("guard !reliefs.isEmpty else { return }"))
+        XCTAssertTrue(relieve.contains("main?.relieveMemory(level, mode: mode)"))
+        XCTAssertTrue(relieve.contains("reliefs.contains(.releaseHiddenWindows)"))
         XCTAssertTrue(relieve.contains("filter(\\.retainedHidden)"))
         XCTAssertTrue(relieve.contains("hidden.forEach { $0.endRetention() }"))
+        XCTAssertTrue(relieve.contains("if level != .normal { MemoryPressureCenter.record("))
         let window = try LoomSource.read("LoomWindow.swift")
-        let w = try LoomSource.slice(window, from: "func relieveMemory(_ level: MemoryPressureLevel) -> String {", to: "func windowDidBecomeKey(")
+        let w = try LoomSource.slice(window, from: "func relieveMemory(_ level: MemoryPressureLevel,", to: "func windowDidBecomeKey(")
+        XCTAssertTrue(w.contains("MemoryPressurePlan.clearsOcclusionSnapshot(level, mode: mode)"))
         XCTAssertTrue(w.contains("MemoryPressurePlan.pageMessage(level)"))
         XCTAssertTrue(w.contains("browsers.values.reduce(0) { $0 + $1.sleepTabs(hiddenFor: idle) }"), "all hosts use the same sleep path")
         let tabs = try LoomSource.read("BrowserTabs.swift")
-        XCTAssertTrue(tabs.contains("private func sleepCheck() { sleepTabs(hiddenFor: BrowserSleep.idleLimit) }"))
+        XCTAssertTrue(tabs.contains("sleepTabs(hiddenFor: BrowserSleep.idleLimit(for: PerformanceModeCenter.shared.mode))"))
         let check = try LoomSource.slice(tabs, from: "func sleepTabs(hiddenFor limit: Double) -> Int {", to: "private func putToSleep(")
         XCTAssertTrue(check.contains("BrowserSleep.hold(sleepFacts(id, view: view)) == nil"))
         XCTAssertTrue(check.contains("sleepBook.begin(id, now: now, limit: limit)"))

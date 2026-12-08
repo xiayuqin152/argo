@@ -8,7 +8,7 @@
   const ownScript = document.currentScript;
   const mermaidUrl = ownScript ? new URL('mermaid.min.js', ownScript.src).href : 'mermaid.min.js';
   const scriptNonce = ownScript ? ownScript.nonce : '';
-  const MAX_CACHE = 64;
+  const MAX_CACHE = 256;
   const svgCache = new Map();
   let mermaidPromise = null;
   let initializedTheme = null;

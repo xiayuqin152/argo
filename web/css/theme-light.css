@@ -25,6 +25,7 @@
   --worktree-sidebar-ring: #8b8b93;
   --editor-surface: #ffffff;
   --pane: #ffffff;
+  --chat-surface: var(--pane);
   --secondary: #efeff2;
   --message-user-bg: #d4d4d8;
   --accent: #e4e4e8;
@@ -86,6 +87,12 @@
   --hl-com: #6e7781;
   --hl-tag: #116329;
   --hl-attr: #0550ae;
+  /* chat markdown emphasis (darkened to clear WCAG AA >= 4.5:1 on both --chat-surface and --message-user-bg) */
+  --chat-strong: #075985;
+  --chat-code-fg: #155e75;
+  --chat-quote-border: #15803d;
+  --chat-quote-fg: #166534;
+  --chat-link: #1d4ed8;
 }
 /* FT38-01 for the light set: 「增加对比度」 darkens the ring, idle dot,
    separators and secondary text (same targets as app.css's dark block). */

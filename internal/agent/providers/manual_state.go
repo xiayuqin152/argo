@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/perfmode"
 )
 
 // ManualTails keeps one incremental parser per bound transcript. The zero
@@ -48,9 +49,19 @@ type manualTail struct {
 }
 
 const (
-	maxManualTails = 32
-	manualTailIdle = 10 * time.Minute
+	maxManualTails    = 256
+	ecoMaxManualTails = 32
+	manualTailIdle    = 24 * time.Hour
+	ecoManualTailIdle = 10 * time.Minute
 )
+
+func effectiveMaxManualTails() int {
+	return perfmode.Pick(maxManualTails, ecoMaxManualTails)
+}
+
+func effectiveManualTailIdle() time.Duration {
+	return perfmode.Pick(manualTailIdle, ecoManualTailIdle)
+}
 
 // Close stops admission before cancelling and joining every admitted read.
 // The zero value is usable, but its owner must Close it. Concurrent Close is safe.
@@ -105,12 +116,14 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 	}
 	if tail == nil || tail.id != s.ID {
 		delete(t.tails, key)
+		tailIdle := effectiveManualTailIdle()
+		tailCap := effectiveMaxManualTails()
 		for k, old := range t.tails {
-			if !old.loading && now.Sub(old.used) >= manualTailIdle {
+			if !old.loading && now.Sub(old.used) >= tailIdle {
 				delete(t.tails, k)
 			}
 		}
-		if len(t.tails) >= maxManualTails {
+		if len(t.tails) >= tailCap {
 			oldest := ""
 			for k, old := range t.tails {
 				if !old.loading && (oldest == "" || old.used.Before(t.tails[oldest].used)) {

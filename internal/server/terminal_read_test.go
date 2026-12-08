@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -175,10 +176,10 @@ func TestTerminalReadSinceMark(t *testing.T) {
 		t.Fatalf("since read: %q mark %v (first %v)", next.Text, *next.Mark, *first.Mark)
 	}
 
-	big := readTerm(t, e, ws, `head -c 1300000 /dev/zero | tr '\0' a; echo; echo big-end; exec sleep 60`)
+	big := readTerm(t, e, ws, fmt.Sprintf(`head -c %d /dev/zero | tr '\0' a; echo; echo big-end; exec sleep 60`, ptyd.ReplaySize+256<<10))
 	zero := int64(0)
 	if res := readUntil(t, e, caller, TerminalReadParams{ID: big, Since: &zero}, "big-end"); !res.Gap {
-		t.Errorf("mark 0 after 1.3 MB: no gap: %+v", res.Gap)
+		t.Errorf("mark 0 after >ReplaySize: no gap: %+v", res.Gap)
 	}
 }
 

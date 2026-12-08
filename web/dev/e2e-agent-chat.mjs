@@ -413,7 +413,7 @@ try {
     const contrast = await pane.locator('.agent-chat').evaluate((root) => {
      const rgb = (s) => s.match(/[\d.]+/g)?.map(Number);
      const lum = (v) => v.slice(0, 3).map((x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((s, x, i) => s + x * [.2126, .7152, .0722][i], 0);
-     return ['.chat-turn-head', '.chat-activity > summary', '.chat-activity-failure', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-attachment-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
+     return ['.chat-turn-head', '.chat-activity > summary', '.chat-activity-failure', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-footer-cwd', '.chat-added', '.chat-removed'].flatMap((selector) => {
       const el = root.querySelector(selector); if (!el || !el.getClientRects().length || !el.textContent) return [];
       let bg = el, color;
       while (bg) { color = rgb(getComputedStyle(bg).backgroundColor); if (color?.length === 3 || color?.[3] === 1) break; bg = bg.parentElement; }

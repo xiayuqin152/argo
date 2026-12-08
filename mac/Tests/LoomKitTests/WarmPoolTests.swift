@@ -432,4 +432,13 @@ final class WarmPoolTests: XCTestCase {
         drainOpens()
         XCTAssertEqual(pool.idleCount, 4, "claim restores active target")
     }
+
+    func testDefaultConfigUsesHighSpecMaxAgeAndIdleAfter() {
+        let config = WarmPool<Rig.Conn>.Config()
+        XCTAssertEqual(config.target, 8)
+        XCTAssertEqual(config.maxAge, 150)
+        XCTAssertLessThan(config.maxAge, 180, "must stay safely below gateway DefaultWarmIdle (180 s)")
+        XCTAssertEqual(config.idleAfter, 1800)
+        XCTAssertNil(config.idleTarget)
+    }
 }

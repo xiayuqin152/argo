@@ -7,6 +7,7 @@ import { redactText } from './redact.js';
 
 export const QUOTE_MAX = 64 << 10; // one quote; a message carries up to 5 references
 export const QUOTE_FOLD = 12;      // lines the chip's preview shows before folding
+export const MAX_INLINE_COMMENTS = 10; // Persona-style inline selection comments per message
 
 // tidyQuote makes the text safe and plain: ANSI sequences and other control
 // characters go (a TUI never leaves them in the buffer, a web selection
@@ -103,6 +104,76 @@ export function messageQuote(raw, { speaker = 'Agent', selected = false } = {}) 
     title: `${source}（${part}）\n\n${preview.length > 1000 ? preview.slice(0, 1000) + '\n…（预览截短，发送全文）' : preview}`,
     text: quoteBlock(`以下引用自${source}（${part}）：`, text),
   } };
+}
+
+// Persona-style inline selection comment attached to a Chat composer draft.
+// `comment` is optional: an empty note produces an excerpt-only comment.
+export function messageComment(raw, { speaker = 'Agent', comment = '', messageId = '', offset = null } = {}) {
+  let excerpt = tidyQuote(raw);
+  if (!excerpt.trim()) return { error: '没有选中可评论的正文' };
+  let note = tidyQuote(comment);
+  const enc = new TextEncoder();
+  const excerptBytes = enc.encode(excerpt).length;
+  const noteBytes = note ? enc.encode(note).length : 0;
+  if (excerptBytes > QUOTE_MAX || excerptBytes + (note ? noteBytes + 1 : 0) > QUOTE_MAX) {
+    return { error: '评论或选中内容超过 64 KiB，请缩小选区' };
+  }
+  excerpt = redactText(excerpt);
+  note = note ? redactText(note) : '';
+  speaker = redactText(speaker || 'Agent');
+  const source = speaker === '你' ? '你的聊天消息' : `${speaker} 的聊天消息`;
+  const excerptOneLine = excerpt.replace(/\s+/g, ' ').trim();
+  const excerptSnippet = excerptOneLine.length > 80 ? excerptOneLine.slice(0, 79) + '…' : excerptOneLine;
+  const noteOneLine = note.replace(/\s+/g, ' ').trim();
+  const noteSnippet = noteOneLine.length > 60 ? noteOneLine.slice(0, 59) + '…' : noteOneLine;
+  const label = noteSnippet || excerptSnippet;
+  const preview = quotePreview(excerpt);
+  const boundedPreview = preview.length > 1000 ? preview.slice(0, 1000) + '\n…（预览截短，发送全文）' : preview;
+  const boundedNote = note.length > 400 ? note.slice(0, 400) + '…' : note;
+  const title = note
+    ? `${source}（划词评论）\n评论：${boundedNote}\n\n${boundedPreview}`
+    : `${source}（划词引用）\n\n${boundedPreview}`;
+  const block = quoteBlock(`以下引用自${source}（选中片段）：`, excerpt);
+  const text = note ? `${block}\n评论：${note}` : block;
+  return {
+    quote: {
+      kind: 'comment',
+      speaker,
+      excerpt,
+      comment: note,
+      ...(typeof messageId === 'string' && messageId ? { messageId } : {}),
+      ...(Number.isInteger(offset) && offset >= 0 ? { offset } : {}),
+      label,
+      title,
+      text,
+    },
+  };
+}
+
+// Serializes composer draft text + attachments for AgentChat.send().
+// With 0 or 1 inline comments, keeps the exact `[draft, ...attachments].join('\n')`
+// wire format. With 2+ inline comments, emits a clean 1..N numbered section.
+export function formatChatPayload(draft, attachments = []) {
+  const draftText = String(draft ?? '').trim();
+  const list = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+  const comments = list.filter((a) => a?.kind === 'comment');
+  if (comments.length <= 1) {
+    return [draftText, ...list.map((a) => a.text)].filter(Boolean).join('\n');
+  }
+  const others = list.filter((a) => a?.kind !== 'comment');
+  const numbered = comments.map((c, i) => {
+    const idx = i + 1;
+    if (typeof c.excerpt === 'string' && c.excerpt) {
+      const sp = c.speaker || 'Agent';
+      const src = sp === '你' ? '你的聊天消息' : `${sp} 的聊天消息`;
+      const fenced = quoteBlock(`${idx}. 以下引用自${src}（选中片段）：`, c.excerpt);
+      return c.comment ? `${fenced}\n评论：${c.comment}` : fenced;
+    }
+    return `${idx}. ${c.text || ''}`;
+  });
+  const commentSection = `以下是我对前面消息的 ${comments.length} 条划词评论：\n\n${numbered.join('\n\n')}`;
+  const othersSection = others.map((a) => a.text).filter(Boolean).join('\n');
+  return [draftText, othersSection, commentSection].filter(Boolean).join('\n\n');
 }
 
 // webQuote builds the quote of a web page selection (kind 'selection') or of

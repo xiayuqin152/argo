@@ -51,6 +51,10 @@ import { NOTIFY_SOUND_OPTIONS, normalizeNotifySound, normalizeNotifyVolume } fro
 import { openInAppSettings } from './open-in-app.js';
 import { APPEARANCE_LABELS } from './appearance-model.js';
 import { effectiveAppearance } from './appearance.js';
+import { PERFORMANCE_MODE_LABELS } from './performance-model.js';
+import { termPoolMax } from './termpool.js';
+import { editorLimits } from './layout-model.js';
+import { SIDEBAR_STYLE_KEY, DEFAULT_SIDEBAR_STYLE, normalizeSidebarStyle } from './sidebar-model.js';
 import { BROWSER_DARK_LABELS } from './browser-dark-model.js';
 import { themeById } from './terminal-themes.js';
 import { termThemeRow } from './term-theme-settings.js';
@@ -102,11 +106,13 @@ bus.on('appearance', (mode) => {
   shownMode = mode;
   page.render();
 });
-// External choices such as scrollback or an appearance with unchanged colors
+// External choices such as scrollback, performanceMode or an appearance with unchanged colors
 // need a settings paint even when no appearance event fires.
 bus.on('settings-external', ({ keys }) => {
-  if (open && keys.some((key) => ['uiAppearance', 'termThemeDark', 'termThemeLight', 'termScrollback'].includes(key))) page?.render();
+  if (open && keys.some((key) => ['uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'termScrollback'].includes(key))) page?.render();
 });
+bus.on('performance-mode', () => { if (open) page?.render(); });
+bus.on('sidebar-style', () => { if (open) page?.render(); });
 
 let cookieListener = false;
 export function initSettings(host) {
@@ -192,8 +198,10 @@ const agentNotifyWhy = () => (!inNativeShell() ? 'Agent 通知由 Mac 版 Argo �
 const agentNotifySoundWhy = () => agentNotifyWhy() || (!shellHas(SHELL_CAP.agentNotifySound) ? '把这台 Mac 上的 Argo 升级到新版本才能设置通知声音和发送测试通知' : '');
 export const SETTINGS_INDEX = [
   { cat: 'appearance', sel: '[data-key="uiAppearance"]', label: '界面外观', k: '暗色 亮色 浅色 深色 跟随系统 主题 外观 appearance theme dark light system' },
+  { cat: 'appearance', sel: '[data-key="sidebarStyle"]', label: '侧栏风格', k: '侧栏 侧边栏 sidebar persona 经典 风格 样式' },
   { cat: 'appearance', sel: '[data-key="termThemeDark"]', label: '暗色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme dracula nord solarized gruvbox tokyo catppuccin' },
   { cat: 'appearance', sel: '[data-key="termThemeLight"]', label: '亮色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme solarized github one light' },
+  { cat: 'terminal', sel: '[data-key="performanceMode"]', label: '性能模式', k: '性能 高性能 省内存 内存 回收 卸载 缓存 performance eco memory' },
   { cat: 'terminal', sel: '[data-key="termFont"]', label: '终端字号', k: '字体 字号 文字大小 font size' },
   { cat: 'terminal', sel: '[data-key="termLineHeight"]', label: '终端行距', k: '行高 line height' },
   { cat: 'terminal', sel: '[data-key="usageIndicator"]', label: '状态栏显示今日 Token', k: 'token 用量 额度 费用 成本 状态栏' },
@@ -297,7 +305,9 @@ function buildPage({ quiet = false } = {}) {
       h('p.settings-desc', '只影响这台电脑上 Argo 的显示，保存在本地，切换后立即生效，不用刷新页面。'),
       h('div.set-group', h('h3', '界面'),
         h('div.set-row', h('div.lbl', '界面外观', h('small', '暗色、亮色，或跟随系统：macOS 的外观改变时 Argo 立刻跟着变。Mac 版 Argo 会同步窗口外观（标题栏、菜单和系统控件）')),
-          seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s))),
+          seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s)),
+        h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona（默认）：四态状态图标、快速筛选与一键全部已读；经典：传统紧凑列表。与侧栏「项目」栏切换按钮实时同步')),
+          sidebarStyleSeg())),
       h('div.set-group', h('h3', '终端配色'),
         h('p.settings-desc', '暗色和亮色外观各用一套终端配色。悬停或按 ↑↓ 先在旁边预览，点选或按回车才保存并应用到所有已打开的终端，Esc 取消。配色悬停可看来源和许可。'),
         termThemeRow('dark', '暗色外观时用', '默认「Argo 默认」与以往的终端配色完全一致', s, choose, { inUse: mode === 'dark', ui: schemeUi.dark }),
@@ -307,35 +317,42 @@ function buildPage({ quiet = false } = {}) {
   // This form owns its draft, save promise and error until the page is reopened.
   // Unrelated host-setting paints must not replace it with a fresh read.
   const gatewayRow = tpsGatewayRow();
-  add('terminal', '终端与显示', 'terminal', { render: (box) => box.append(
-    h('h2.settings-h', '终端与显示'),
-    h('p.settings-desc', '只影响这台电脑上 Argo 的显示，保存在本地，不改 CLI 或远程上的配置。'),
-    h('div.set-group', h('h3', '终端'),
-      h('div.set-row', h('div.lbl', '字号', h('small', '终端文字大小，默认 14')),
-        num('termFont', 10, 24, '终端字号', s)),
-      h('div.set-row', h('div.lbl', '字体', h('small', 'CSS 字体名，多个用逗号分隔，留空用默认；改后已打开的终端立即生效。powerlevel10k、starship 的提示符图标要装 Nerd Font（如 MesloLGS NF）；默认列表末尾已带 Symbols Nerd Font Mono，装了它不用改这里')),
-        fontFamilyInput(s)),
-      h('div.set-row', h('div.lbl', '终端行距', h('small', '行高倍数，默认 1，可调 0.8–3（macOS SF Mono 行高偏松，调到 0.85–0.95 更接近 Orca/Ghostty 紧凑观感）；CLI 自己输出的空行由原程序决定。')),
-        num('termLineHeight', 0.8, 3, '终端行距（行高倍数）', s, 0.05)),
-      h('div.set-row', h('div.lbl', '回看行数', h('small', '普通终端和任务过程窗格的历史按屏幕行计算（不含当前视口），软换行每一行也计入，默认 5000。改后所有存活实例立即生效，包括其他工作区和主机保留的普通终端。每个实例约占 列数×（历史行数＋视口行数）×12 字节：120 列时 5000 行约 7 MB、1 万行约 14 MB、2 万行约 29 MB；普通终端缓存最多 40 个（2 万行时约 1.1 GB），任务过程窗格离开工作区后释放，不计入这 40 个。页面刷新后，普通终端仅回放最近 1 MiB 输出；更早内容可在「在全部终端中搜索」里查找，任务过程窗格另按任务记录读取。')),
-        seg('termScrollback', [[5000, '5000'], [10000, '1 万'], [20000, '2 万']], '回看行数', s)),
-      isMac ? h('div.set-row', h('div.lbl', 'Option 作为 Meta 键', h('small', '开启后 ⌥B、⌥F、⌥D 等发送 Meta 键（shell 里按词移动、删除）；选「左 Option」时右 Option 仍输入 ™、£ 等特殊字符')),
-        seg('termOptionMeta', [['off', '关'], ['left', '左 Option'], ['both', '两侧']], 'Option 作为 Meta 键', s)) : null,
-      h('div.set-row', h('div.lbl', '自动提亮看不清的文字', h('small', '文字和底色对比低于 4.5:1 时提亮文字（例如黑色字在深色底上）；关闭后完全按程序给的颜色显示')),
-        sw('termMinContrast', '自动提亮看不清的文字', s)),
-      h('div.set-row', h('div.lbl', '选中后自动复制', h('small', '在终端里用鼠标选中文字、松开时自动复制到剪贴板，不用再按 ⌘C；Agent 终端多行选区和 ⌘C 一样去掉 TUI 的缩进和标记')),
-        sw('termCopyOnSelect', '选中后自动复制', s)),
-      h('div.set-row', h('div.lbl', '读屏模式', h('small', '给读屏（VoiceOver 等）一份可以逐行朗读的终端文字；默认关，因为 Agent 界面转圈、刷新时读屏会一直念')),
-        sw('termScreenReader', '读屏模式', s)),
-      h('div.set-row', h('div.lbl', '多行粘贴前确认', h('small', '程序没开启括号粘贴时多行文本会逐行执行，粘贴前先确认；只有末尾一个换行时去掉它。Agent 终端不受影响。超过 1 MiB 的粘贴总是先确认')),
-        sw('pasteGuard', '多行粘贴前确认', s)),
-      h('p.settings-desc', columnSelectNote(isMac))),
-    h('div.set-group', h('h3', '状态栏'),
-      h('div.set-row', h('div.lbl', '状态栏显示今日 Token', h('small', '读取本地 Claude/Codex 原生 transcript；关闭后仍可从「用量统计…」打开')),
-        sw('usageIndicator', '状态栏显示今日 Token', s)),
-      gatewayRow),
-    h('div.set-group', h('h3', 'VS Code'),
-      h('p.settings-desc', 'Argo 右侧的内嵌编辑器，编辑器、快捷键、主题和插件都在它自己的设置里。编辑器标签独立于左侧终端：切换标签或工作区会保留未保存内容，关闭标签时由 VS Code 确认保存，最多保留 12 个编辑器窗口。'))) });
+  add('terminal', '终端与显示', 'terminal', { render: (box) => {
+    const poolCap = termPoolMax(s.performanceMode);
+    const edLimits = editorLimits(s.performanceMode);
+    box.append(
+      h('h2.settings-h', '终端与显示'),
+      h('p.settings-desc', '只影响这台电脑上 Argo 的显示与资源策略，保存在本地，不改 CLI 或远程上的配置。'),
+      h('div.set-group', h('h3', '性能'),
+        h('div.set-row', h('div.lbl', '性能模式', h('small', '高性能（默认）：优先驻留终端、编辑器、主窗与缓存，减少冷重载；省内存：启用 10 分钟空闲卸载编辑器/主窗、收紧终端池并在内存偏紧时主动回收。切换后立即生效，Mac 版 Argo 同步更新原生回收策略')),
+          seg('performanceMode', [['high', PERFORMANCE_MODE_LABELS.high], ['eco', PERFORMANCE_MODE_LABELS.eco]], '性能模式', s))),
+      h('div.set-group', h('h3', '终端'),
+        h('div.set-row', h('div.lbl', '字号', h('small', '终端文字大小，默认 14')),
+          num('termFont', 10, 24, '终端字号', s)),
+        h('div.set-row', h('div.lbl', '字体', h('small', 'CSS 字体名，多个用逗号分隔，留空用默认；改后已打开的终端立即生效。powerlevel10k、starship 的提示符图标要装 Nerd Font（如 MesloLGS NF）；默认列表末尾已带 Symbols Nerd Font Mono，装了它不用改这里')),
+          fontFamilyInput(s)),
+        h('div.set-row', h('div.lbl', '终端行距', h('small', '行高倍数，默认 1，可调 0.8–3（macOS SF Mono 行高偏松，调到 0.85–0.95 更接近 Orca/Ghostty 紧凑观感）；CLI 自己输出的空行由原程序决定。')),
+          num('termLineHeight', 0.8, 3, '终端行距（行高倍数）', s, 0.05)),
+        h('div.set-row', h('div.lbl', '回看行数', h('small', `普通终端和任务过程窗格的历史按屏幕行计算（不含当前视口），软换行每一行也计入，默认 5000。改后所有存活实例立即生效，包括其他工作区和主机保留的普通终端。每个实例约占 列数×（历史行数＋视口行数）×12 字节：120 列时 5000 行约 7 MB、1 万行约 14 MB、2 万行约 29 MB；当前模式下普通终端缓存最多 ${poolCap} 个，任务过程窗格离开工作区后释放，不计入此上限。页面刷新后，普通终端仅回放最近输出；更早内容可在「在全部终端中搜索」里查找，任务过程窗格另按任务记录读取。`)),
+          seg('termScrollback', [[5000, '5000'], [10000, '1 万'], [20000, '2 万']], '回看行数', s)),
+        isMac ? h('div.set-row', h('div.lbl', 'Option 作为 Meta 键', h('small', '开启后 ⌥B、⌥F、⌥D 等发送 Meta 键（shell 里按词移动、删除）；选「左 Option」时右 Option 仍输入 ™、£ 等特殊字符')),
+          seg('termOptionMeta', [['off', '关'], ['left', '左 Option'], ['both', '两侧']], 'Option 作为 Meta 键', s)) : null,
+        h('div.set-row', h('div.lbl', '自动提亮看不清的文字', h('small', '文字和底色对比低于 4.5:1 时提亮文字（例如黑色字在深色底上）；关闭后完全按程序给的颜色显示')),
+          sw('termMinContrast', '自动提亮看不清的文字', s)),
+        h('div.set-row', h('div.lbl', '选中后自动复制', h('small', '在终端里用鼠标选中文字、松开时自动复制到剪贴板，不用再按 ⌘C；Agent 终端多行选区和 ⌘C 一样去掉 TUI 的缩进和标记')),
+          sw('termCopyOnSelect', '选中后自动复制', s)),
+        h('div.set-row', h('div.lbl', '读屏模式', h('small', '给读屏（VoiceOver 等）一份可以逐行朗读的终端文字；默认关，因为 Agent 界面转圈、刷新时读屏会一直念')),
+          sw('termScreenReader', '读屏模式', s)),
+        h('div.set-row', h('div.lbl', '多行粘贴前确认', h('small', '程序没开启括号粘贴时多行文本会逐行执行，粘贴前先确认；只有末尾一个换行时去掉它。Agent 终端不受影响。超过 1 MiB 的粘贴总是先确认')),
+          sw('pasteGuard', '多行粘贴前确认', s)),
+        h('p.settings-desc', columnSelectNote(isMac))),
+      h('div.set-group', h('h3', '状态栏'),
+        h('div.set-row', h('div.lbl', '状态栏显示今日 Token', h('small', '读取本地 Claude/Codex 原生 transcript；关闭后仍可从「用量统计…」打开')),
+          sw('usageIndicator', '状态栏显示今日 Token', s)),
+        gatewayRow),
+      h('div.set-group', h('h3', 'VS Code'),
+        h('p.settings-desc', `Argo 右侧的内嵌编辑器，编辑器、快捷键、主题和插件都在它自己的设置里。编辑器标签独立于左侧终端：切换标签或工作区会保留未保存内容，关闭标签时由 VS Code 确认保存，当前模式下最多保留 ${edLimits.tabs} 个编辑器标签（同时运行最多 ${edLimits.frames} 个窗口）。`)));
+  } });
 
   // v1.30: shell lines and Agent launch presets, global or per Project.
   add('quick', '常用命令', 'terminal', { keep: true, render: (box) => quickCommandSettings(box) });
@@ -466,7 +483,7 @@ function buildPage({ quiet = false } = {}) {
       // The address bar's completion source. It lives only in this Mac's
       // preferences (BrowserHistorySettings), never on the dev machine.
       ...(inNativeShell() ? historySettingsRows(hostViews()) : []),
-      ...cookieSettingsRows(hostViews()), downloadSettingsRow(), sleepSettingsRow(), lockAccessSettingsRow()),
+      ...cookieSettingsRows(hostViews()), downloadSettingsRow(), sleepSettingsRow(s.performanceMode), lockAccessSettingsRow()),
     h('div.set-group', h('h3', '手机'),
       h('p.settings-desc', 'Android 支持 Agent 截图、点按和输入；iOS 支持设备发现和按需截图。手机插在 Mac 上，ADB 随 App 内置；首次使用请在 Mac 能力中允许手机，iPhone 需解锁并信任 Mac。'),
       h('div.set-row', h('div.lbl', '为 Agent 自动注册手机工具', h('small', hostScopeNote() + 'Argo 启动的 Claude/Codex 可直接调用 phone_screenshot、phone_ui_tree、phone_tap 等工具；只对该会话生效，不改你的 Claude/Codex 配置；新启动的 Agent 生效，已在运行的列在下方，可重启并接原会话')),
@@ -829,7 +846,7 @@ bus.on('host', () => {
 const labels = {}; // key -> the label of its control
 const onOff = (v) => (v ? '开' : '关');
 // How a default reads in the 「已改」 mark: a switch as 开/关, a choice by its label.
-const CHOICE_TEXT = { uiAppearance: (v) => APPEARANCE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name };
+const CHOICE_TEXT = { uiAppearance: (v) => APPEARANCE_LABELS[v], performanceMode: (v) => PERFORMANCE_MODE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name };
 const valueText = (v, key) => (typeof v === 'boolean' ? onOff(v) : CHOICE_TEXT[key]?.(v) ?? String(v));
 const defaultOf = (key) => (sourceOf(key) ? hostState().defaults[key] : DEFAULT_SETTINGS[key]);
 
@@ -1004,6 +1021,24 @@ function fontFamilyInput(s) {
       decorateRow(e.target);
     } });
   return h('span.set-font', input, list);
+}
+function readSidebarStyleSetting() {
+  try {
+    return normalizeSidebarStyle(typeof localStorage !== 'undefined' ? localStorage.getItem(SIDEBAR_STYLE_KEY) : null);
+  } catch { return DEFAULT_SIDEBAR_STYLE; }
+}
+function writeSidebarStyleSetting(next) {
+  const value = normalizeSidebarStyle(next);
+  try { if (typeof localStorage !== 'undefined') localStorage.setItem(SIDEBAR_STYLE_KEY, value); } catch {}
+  bus.emit('sidebar-style-request', value);
+  page?.render();
+}
+function sidebarStyleSeg() {
+  const cur = readSidebarStyleSetting();
+  return h('div.seg', { role: 'group', 'aria-label': '侧栏风格', dataset: { key: 'sidebarStyle' } },
+    [['persona', 'Persona（默认）'], ['classic', '经典']].map(([v, text]) =>
+      h('button', { type: 'button', 'aria-pressed': cur === v ? 'true' : 'false', dataset: { key: 'sidebarStyle:' + v },
+        onclick: () => writeSidebarStyleSetting(v) }, text)));
 }
 function seg(key, opts, label, s) {
   labels[key] = label;

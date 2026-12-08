@@ -34,20 +34,18 @@ final class BrowserDarkModeController {
     private var viaDevMachine = false
     private var socksPort: Int? = 0
     private var fetchSession: URLSession?
-    private var fetchCache = BrowserDarkFetchCache<[String: Any]>(
-        ttl: BrowserDarkModeController.cacheTTL,
-        maxEntries: BrowserDarkModeController.maxCacheEntries,
-        maxBytes: BrowserDarkModeController.maxCacheBytes
-    )
+    private var fetchCache: BrowserDarkFetchCache<[String: Any]>
     private var networkGeneration: UInt64 = 0
     private var isShutdown = false
-    private static let cacheTTL: UInt64 = 60_000_000_000
-    private static let maxCacheEntries = 64
-    private static let maxCacheBytes = 32 * 1024 * 1024
 
     init(settings: BrowserDarkModeSettings = BrowserDarkModeSettings()) {
         self.settings = settings
         configuration = settings.configuration
+        fetchCache = BrowserDarkFetchCache<[String: Any]>(mode: PerformanceModeCenter.shared.mode)
+    }
+
+    func applyPerformanceMode(_ mode: PerformanceMode) {
+        fetchCache.apply(mode: mode, now: DispatchTime.now().uptimeNanoseconds)
     }
 
     func install(into configuration: WKWebViewConfiguration) {

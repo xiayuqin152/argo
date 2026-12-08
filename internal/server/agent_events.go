@@ -703,7 +703,11 @@ func (h *agentHub) poll(stop chan struct{}) {
 				}
 				terms[run] = info
 			}
-			keep := map[string]bool{}
+			keep := make(map[string]bool, len(terms))
+			for run := range terms {
+				keep[run] = true
+			}
+			h.markActive(keep)
 			alive := map[string]string{} // run → launch alive in this ptyd (UD-02)
 			stale := false               // the listing's ptyd is gone already
 			wait := time.Now().Add(firstLoadWait)
@@ -783,7 +787,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 					h.publish(agentEvent{Run: run, WS: ws, Removed: true})
 				}
 			}
-			h.forget(keep)
+			h.prune(keep)
 			h.watchCheckouts(keep)
 			if !stale {
 				// A stale pass would forget the Agents the gone ptyd ended.

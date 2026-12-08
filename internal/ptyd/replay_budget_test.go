@@ -19,7 +19,7 @@ func TestReplayBudgetAndResume(t *testing.T) {
 		n    int
 	}{
 		{"short-lines", []byte("y\r\n"), 10000},
-		{"large-output", append(bytes.Repeat([]byte("x"), 78), '\r', '\n'), 40000},
+		{"large-output", append(bytes.Repeat([]byte("x"), 78), '\r', '\n'), 60000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			output := bytes.Repeat(tc.line, tc.n)

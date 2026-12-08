@@ -15,10 +15,11 @@ import { normalizeFontFamily } from './termfont.js';
 import { applyExternalSettings, changedFields, mergeSettings } from './settings-sync.js';
 import { DEFAULT_BROWSER_DARK_MODE, browserDarkMode, validBrowserDarkExceptions } from './browser-dark-model.js';
 import { DEFAULT_APPEARANCE, validAppearance } from './appearance-model.js';
+import { DEFAULT_PERFORMANCE_MODE, validPerformanceMode } from './performance-model.js';
 import { TERM_THEME_DEFAULTS, validTermTheme } from './terminal-themes.js';
 import { boot } from './caps.js';
 
-export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, uiAppearance: DEFAULT_APPEARANCE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, takeoverHint: true, webSearchHint: true, customShortcuts: {} }; // Orca: terminal 14px
+export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, uiAppearance: DEFAULT_APPEARANCE, performanceMode: DEFAULT_PERFORMANCE_MODE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, takeoverHint: true, webSearchHint: true, customShortcuts: {} }; // Orca: terminal 14px
 
 // U082: the old single `notify` switch was both halves' initial value. The
 // value migrates once; there is no remaining `notify` branch.
@@ -190,8 +191,10 @@ if (!SCROLLBACK_CHOICES.includes(app.settings.termScrollback)) app.settings.term
 if (!OPTION_META_CHOICES.includes(app.settings.termOptionMeta)) app.settings.termOptionMeta = DEFAULT_SETTINGS.termOptionMeta;
 // 网页暗色: the old `force` is read as `app` (browser-dark-model.js); an unknown mode falls back to the default.
 app.settings.browserDarkMode = browserDarkMode(app.settings.browserDarkMode);
-// 界面外观 and 终端配色: only the offered values survive a hand-edited store.
+// 界面外观、性能模式 and 终端配色: only the offered values survive a hand-edited store.
 if (!validAppearance(app.settings.uiAppearance)) app.settings.uiAppearance = DEFAULT_SETTINGS.uiAppearance;
+if (!validPerformanceMode(app.settings.performanceMode)) app.settings.performanceMode = DEFAULT_SETTINGS.performanceMode;
+export const performanceModeStoredAtBoot = () => validPerformanceMode(storedSnapshot.performanceMode);
 for (const mode of ['dark', 'light']) {
   const key = mode === 'dark' ? 'termThemeDark' : 'termThemeLight';
   if (!validTermTheme(app.settings[key], mode)) app.settings[key] = DEFAULT_SETTINGS[key];

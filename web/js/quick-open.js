@@ -13,9 +13,11 @@ import { modal, toast } from './ui.js';
 import { fuzzy } from './fuzzy.js';
 import { rankFiles, readRecent, normalizeRoots, entryOfSorted, parseQuery, QUICK_LIMIT } from './quick-open-model.js';
 import { fileApiErrorMessage } from './file-api-error.js';
+import { DEFAULT_PERFORMANCE_MODE, performanceProfile } from './performance-model.js';
 
-const LIST_TTL = 30000;
-const CACHE_MAX = 32;
+export const LIST_TTL = performanceProfile(DEFAULT_PERFORMANCE_MODE).quickOpen.listTtlMs;
+export const CACHE_MAX = performanceProfile(DEFAULT_PERFORMANCE_MODE).quickOpen.cacheMax;
+export const quickOpenLimits = (mode = app.settings?.performanceMode) => performanceProfile(mode).quickOpen;
 const cache = new Map(); // `${host}|${ws}|${root}` → {at, items, truncated}
 const inflight = new Map(); // key → {promise, signal}; an aborted walk is never reused
 let current = null;
@@ -24,11 +26,29 @@ export const quickOpenAvailable = () => !!app.ws && !!app.ui.ctx && (contextRoot
 
 const cacheKey = (host, ws, root) => `${host}|${ws}|${root}`;
 
-function remember(key, entry) {
-  if (cache.size >= CACHE_MAX && !cache.has(key)) {
+function evictOldest(limit) {
+  while (cache.size > limit) {
     let oldestKey = '', oldest = Infinity;
     for (const [k, v] of cache) if (v.at < oldest) { oldest = v.at; oldestKey = k; }
-    if (oldestKey) cache.delete(oldestKey);
+    if (!oldestKey) break;
+    cache.delete(oldestKey);
+  }
+}
+
+export function pruneQuickOpenCache(now = Date.now()) {
+  const { listTtlMs, cacheMax } = quickOpenLimits();
+  for (const [k, v] of cache) {
+    if (now - v.at >= listTtlMs) cache.delete(k);
+  }
+  evictOldest(cacheMax);
+}
+bus.on('performance-mode', () => pruneQuickOpenCache());
+bus.on('settings', () => pruneQuickOpenCache());
+
+function remember(key, entry) {
+  const { cacheMax } = quickOpenLimits();
+  if (!cache.has(key) && cache.size >= cacheMax) {
+    evictOldest(Math.max(0, cacheMax - 1));
   }
   cache.set(key, entry);
 }
@@ -36,7 +56,8 @@ function remember(key, entry) {
 function fetchRoot(host, ws, root, { refresh = false, signal } = {}) {
   const key = cacheKey(host, ws, root);
   const hit = cache.get(key);
-  if (!refresh && hit && Date.now() - hit.at < LIST_TTL) return Promise.resolve(hit);
+  const { listTtlMs } = quickOpenLimits();
+  if (!refresh && hit && Date.now() - hit.at < listTtlMs) return Promise.resolve(hit);
   const pending = inflight.get(key);
   if (pending && !pending.signal?.aborted) return pending.promise;
   const read = { signal, promise: null };
@@ -202,9 +223,10 @@ export function openQuickOpen() {
 
   function ensure({ refresh = false } = {}) {
     const now = Date.now();
+    const { listTtlMs } = quickOpenLimits();
     for (const root of roots) {
       const hit = cache.get(cacheKey(host, ws, root));
-      if (!refresh && hit && now - hit.at < LIST_TTL) continue;
+      if (!refresh && hit && now - hit.at < listTtlMs) continue;
       loading++;
       fetchRoot(host, ws, root, { refresh, signal: abort.signal })
         .catch((e) => { if (e?.name !== 'AbortError') errors.push(`部分文件夹读取失败：${fileApiErrorMessage(e, host)}`); })

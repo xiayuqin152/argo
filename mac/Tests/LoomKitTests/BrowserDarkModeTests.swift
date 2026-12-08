@@ -169,6 +169,10 @@ final class BrowserDarkModeTests: XCTestCase {
         cache.removeAll()
         XCTAssertEqual(cache.count, 0)
         XCTAssertEqual(cache.totalBytes, 0)
+
+        XCTAssertEqual(BrowserDarkFetchCache<String>.defaultTTL, 1_800_000_000_000)
+        XCTAssertEqual(BrowserDarkFetchCache<String>.defaultMaxEntries, 512)
+        XCTAssertEqual(BrowserDarkFetchCache<String>.defaultMaxBytes, 128 * 1024 * 1024)
     }
 }
 
@@ -230,7 +234,8 @@ final class BrowserDarkModeWiringTests: XCTestCase {
 
         let complete = try LoomSource.slice(dark, from: "didCompleteWithError error: Error?", to: "\n}\n")
         XCTAssertTrue(complete.contains("bytes.base64EncodedString()"), "encoding runs inside DarkFetchTask off @MainActor")
-        XCTAssertTrue(dark.contains("private static let maxCacheBytes = 32 * 1024 * 1024"))
+        XCTAssertTrue(dark.contains("BrowserDarkFetchCache<[String: Any]>(mode: PerformanceModeCenter.shared.mode)"))
+        XCTAssertTrue(dark.contains("fetchCache.apply(mode: mode, now: DispatchTime.now().uptimeNanoseconds)"))
     }
 
     func testOfficialDetectorAndDynamicSwitchStayInTheInjectedGlue() throws {

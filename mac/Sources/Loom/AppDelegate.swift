@@ -173,11 +173,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         QuitPrompt.toggleAsking(.standard)
     }
 
-    /// MAC-11: every window gives back what the plan lists for the level;
-    /// critical also ends the windows MAC-10 keeps hidden.
+    /// MAC-11: every window gives back what the plan lists for the active
+    /// performance mode and pressure level; critical also ends retained hidden windows.
     private func relieveMemory(_ level: MemoryPressureLevel) {
-        var released = [main?.relieveMemory(level) ?? ""].filter { !$0.isEmpty }
-        if MemoryPressurePlan.reliefs(level).contains(.releaseHiddenWindows) {
+        let mode = PerformanceModeCenter.shared.mode
+        let reliefs = MemoryPressurePlan.reliefs(level, mode: mode)
+        guard !reliefs.isEmpty else { return }
+        var released = [main?.relieveMemory(level, mode: mode) ?? ""].filter { !$0.isEmpty }
+        if reliefs.contains(.releaseHiddenWindows) {
             let hidden = [main].compactMap { $0 }.filter(\.retainedHidden)
             hidden.forEach { $0.endRetention() }
             if !hidden.isEmpty { released.append("\(hidden.count) 个已关闭但暂留的窗口") }

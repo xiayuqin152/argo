@@ -331,9 +331,44 @@ func TestQuickFileListCacheAndRefresh(t *testing.T) {
 	if err != nil || len(out.Items) != 1 {
 		t.Fatalf("cached list: %+v %v, want the cached single file", out, err)
 	}
+	// Still cached after 1m under 5m quickCacheTTL; explicit refresh=true bypasses it.
+	s.quickFiles.mu.Lock()
+	for k, ent := range s.quickFiles.entries {
+		ent.at = time.Now().Add(-time.Minute)
+		s.quickFiles.entries[k] = ent
+	}
+	s.quickFiles.mu.Unlock()
+	out, err = s.quickFileList(context.Background(), ws, root, false)
+	if err != nil || len(out.Items) != 1 {
+		t.Fatalf("cached list at 1m: %+v %v, want the cached single file under 5m TTL", out, err)
+	}
 	out, err = s.quickFileList(context.Background(), ws, root, true)
 	if err != nil || len(out.Items) != 2 {
 		t.Fatalf("refreshed list: %+v %v, want both files", out, err)
+	}
+	// Past 5m quickCacheTTL, non-refresh call reloads without evicting unrelated entries at capacity.
+	third := filepath.Join(root.Path, "c.txt")
+	if err := os.WriteFile(third, []byte("c"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.quickFiles.mu.Lock()
+	for k, ent := range s.quickFiles.entries {
+		ent.at = time.Now().Add(-quickCacheTTL - time.Second)
+		s.quickFiles.entries[k] = ent
+	}
+	for i := len(s.quickFiles.entries); i < quickCacheRoots; i++ {
+		s.quickFiles.entries[fmt.Sprintf("other-%d", i)] = quickListEntry{at: time.Now().Add(-time.Hour)}
+	}
+	s.quickFiles.mu.Unlock()
+	out, err = s.quickFileList(context.Background(), ws, root, false)
+	if err != nil || len(out.Items) != 3 {
+		t.Fatalf("expired list: %+v %v, want all 3 files", out, err)
+	}
+	s.quickFiles.mu.Lock()
+	gotEntries := len(s.quickFiles.entries)
+	s.quickFiles.mu.Unlock()
+	if gotEntries != quickCacheRoots {
+		t.Fatalf("refreshing existing root at cap evicted unrelated entry: len=%d want %d", gotEntries, quickCacheRoots)
 	}
 }
 

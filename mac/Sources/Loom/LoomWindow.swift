@@ -33,6 +33,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// Closed by the user less than `WindowRetention.keep` ago: ordered out,
     /// page and native tabs alive, back at once when opened again.
     private(set) var retainedHidden = false
+    private var hiddenSince: Date?
     private var retentionTimer: Timer?
     private var screenObserver: NSObjectProtocol?
 
@@ -263,6 +264,15 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self?.evaluate(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked))
             }
         }
+        performanceModeObserver = NotificationCenter.default.addObserver(forName: .loomPerformanceModeChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.closed else { return }
+                let mode = PerformanceModeCenter.shared.mode
+                if self.pageLoaded { self.evaluate(NativeBridge.performanceMode(mode)) }
+                for tabs in self.browsers.values { tabs.applyPerformanceMode(mode) }
+                self.updateRetentionTimer(for: mode)
+            }
+        }
         resignActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.captureOcclusionSnapshotIfVisible() }
         }
@@ -352,6 +362,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var presentationObserver: NSObjectProtocol?
     private var browserLockAccessObserver: NSObjectProtocol?
     private var appearanceObserver: NSObjectProtocol?
+    private var performanceModeObserver: NSObjectProtocol?
     /// Starts the page host's session if it is not already connected. Reopening
     /// the window for a live session only attaches the page. Other hosts are not
     /// started here: each one connects on its own (launch, or its action).
@@ -1115,6 +1126,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private func hideForReuse() {
         guard let window, !closed else { return }
         retainedHidden = true
+        hiddenSince = Date()
         window.isExcludedFromWindowsMenu = true
         window.orderOut(nil)
         clearOcclusionSnapshot()
@@ -1122,7 +1134,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         clearVisibleAgents()
         stopWatchdog()
         retentionTimer?.invalidate()
-        let timer = Timer(timeInterval: WindowRetention.keep, repeats: false) { [weak self] _ in
+        let keep = WindowRetention.keep(for: PerformanceModeCenter.shared.mode)
+        let timer = Timer(timeInterval: keep, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.endRetention() }
         }
         timer.tolerance = 30
@@ -1131,10 +1144,29 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         onHiddenChange?(self)
     }
 
+    private func updateRetentionTimer(for mode: PerformanceMode) {
+        guard retainedHidden, !closed else { return }
+        retentionTimer?.invalidate()
+        retentionTimer = nil
+        let elapsed = Date().timeIntervalSince(hiddenSince ?? Date())
+        let remaining = WindowRetention.keep(for: mode) - elapsed
+        if remaining <= 0 {
+            endRetention()
+            return
+        }
+        let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.endRetention() }
+        }
+        timer.tolerance = min(30, remaining * 0.1)
+        RunLoop.main.add(timer, forMode: .common)
+        retentionTimer = timer
+    }
+
     /// Opened again: an ordinary window from here on.
     func revealIfHidden() {
         guard retainedHidden else { return }
         retainedHidden = false
+        hiddenSince = nil
         retentionTimer?.invalidate(); retentionTimer = nil
         window?.isExcludedFromWindowsMenu = false
         startWatchdog()
@@ -1171,12 +1203,13 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     // MARK: Memory pressure (MAC-11)
 
     /// Returns what was released, for the log line.
-    func relieveMemory(_ level: MemoryPressureLevel) -> String {
-        if level != .normal && (retainedHidden || occlusionCover.isHidden) {
+    func relieveMemory(_ level: MemoryPressureLevel, mode: PerformanceMode? = nil) -> String {
+        let mode = mode ?? PerformanceModeCenter.shared.mode
+        if MemoryPressurePlan.clearsOcclusionSnapshot(level, mode: mode) && (retainedHidden || occlusionCover.isHidden) {
             clearOcclusionSnapshot()
         }
         var done: [String] = []
-        for relief in MemoryPressurePlan.reliefs(level) {
+        for relief in MemoryPressurePlan.reliefs(level, mode: mode) {
             switch relief {
             case .sleepIdleBrowserTabs(let idle):
                 let n = browsers.values.reduce(0) { $0 + $1.sleepTabs(hiddenFor: idle) }
@@ -2189,6 +2222,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case "appearance":
             // 界面外观 (设置 › 外观): the whole app's NSAppearance follows the page's setting.
             if let request = AppearanceRequest(body: body) { AppearanceCenter.shared.apply(request) }
+        case "performanceMode":
+            // 性能模式 (设置 › 终端与显示): high (default) or eco.
+            if let request = PerformanceModeRequest(body: body) { PerformanceModeCenter.shared.apply(request) }
         case "presentation":
             // FT124-02: the page's palette command; the state comes back to every window.
             if let on = body["on"] as? Bool { PresentationMode.shared.set(on) }
@@ -2403,6 +2439,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         evaluate(NativeBridge.presentation(on: PresentationMode.shared.on))
         evaluate(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked))
+        evaluate(NativeBridge.performanceMode(PerformanceModeCenter.shared.mode))
         if let id = pendingPageCommand { pendingPageCommand = nil; runPageCommand(id) }
         pushWindowKey(window?.isKeyWindow == true)
         if let permission = Notifier.permission { pushNotifyAuth(permission) }
@@ -2667,7 +2704,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self.closeFlushPending = false
                 let action = WindowRetention.onClose(
                     forced: false, fullScreen: self.window?.styleMask.contains(.fullScreen) == true,
-                    pageLoaded: self.pageLoaded, memoryPressure: MemoryPressureCenter.shared.level != .normal)
+                    pageLoaded: self.pageLoaded, memoryPressure: MemoryPressureCenter.shared.level,
+                    mode: PerformanceModeCenter.shared.mode)
                 if action == .hide { self.hideForReuse(); return }
                 self.allowClose = true
                 self.window?.close()
@@ -2710,6 +2748,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         browserLockAccessObserver = nil
         if let appearanceObserver { NotificationCenter.default.removeObserver(appearanceObserver) }
         appearanceObserver = nil
+        if let performanceModeObserver { NotificationCenter.default.removeObserver(performanceModeObserver) }
+        performanceModeObserver = nil
         if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
         resignActiveObserver = nil
         for obs in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }

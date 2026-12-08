@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"loom/internal/perfmode"
 )
 
 // Options configures a Manager. Zero values select the defaults.
@@ -30,7 +32,7 @@ type Options struct {
 	// Default: 2s.
 	HeadCheckInterval time.Duration
 	// IdleTimeout releases unused roots while keeping their disk caches.
-	// Default: 30 minutes. Status and background git events do not extend it.
+	// Default: 24 hours. Status and background git events do not extend it.
 	IdleTimeout time.Duration
 	// Include names git-ignored directories whose files are indexed anyway
 	// (WF-12, generated code such as kitex_gen): see LoadInclude. Default
@@ -127,7 +129,7 @@ func NewManager(opts Options) (*Manager, error) {
 		opts.HeadCheckInterval = 2 * time.Second
 	}
 	if opts.IdleTimeout <= 0 {
-		opts.IdleTimeout = 30 * time.Minute
+		opts.IdleTimeout = perfmode.Pick(24*time.Hour, 30*time.Minute)
 	}
 	if opts.MaxGenerated <= 0 {
 		opts.MaxGenerated = 20000

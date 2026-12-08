@@ -27,6 +27,7 @@ import (
 	"loom/internal/agent/state"
 	"loom/internal/binname"
 	"loom/internal/paths"
+	"loom/internal/perfmode"
 	"loom/internal/procid"
 )
 
@@ -1469,10 +1470,10 @@ func (ix *Index) LiveSessions() []LiveSession {
 	}
 
 	const (
-		liveSessionsIncrementalWindow = 30 * time.Second
-		liveSessionsBoundTTL          = 10 * time.Second
-		liveSessionsNegativeBoundTTL  = 5 * time.Second
+		liveSessionsBoundTTL         = 10 * time.Second
+		liveSessionsNegativeBoundTTL = 5 * time.Second
 	)
+	liveSessionsIncrementalWindow := perfmode.Pick(30*time.Minute, 30*time.Second)
 	if ix.live == nil || ix.liveCacheAt.IsZero() || now.Before(ix.liveCacheAt) || now.Sub(ix.liveCacheAt) > liveSessionsIncrementalWindow {
 		if ix.live != nil {
 			ix.live.Close()

@@ -205,7 +205,7 @@ func TestFloodSlowClientsStayFastClientUnaffected(t *testing.T) {
 	again.mu.Lock()
 	defer again.mu.Unlock()
 	snap := again.snapshot()
-	if snap.Resume || snap.Offset <= size-ReplaySize || again.sinceSnap > ReplaySize {
+	if snap.Resume || snap.Offset <= size-int64(ReplaySize) || again.sinceSnap > int64(ReplaySize) {
 		t.Fatalf("reattach snapshot %+v, %d bytes", snap, again.sinceSnap)
 	}
 	if !bytes.HasPrefix(again.tail, []byte("xxxx")) || !bytes.HasSuffix(bytes.TrimRight(again.tail, "\r\n"), []byte("FLOOD-DONE")) {
@@ -220,7 +220,7 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	c, _ := startDaemon(t)
 	cwd := shortTemp(t)
 	marker := filepath.Join(cwd, "done")
-	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", "stty -echo; read go; head -c 4000000 /dev/zero | tr '\\0' y; touch done; sleep 60"}})
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", "stty -echo; read go; head -c " + strconv.Itoa(ReplaySize*2) + " /dev/zero | tr '\\0' y; touch done; sleep 60"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,13 +255,44 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	if d := time.Since(start); d < flowStall-time.Second {
 		t.Fatalf("resumed after %v", d)
 	}
-	// Acknowledging again: a gap and the tail, on the same connection.
+	// Wait until ptyd's replay window has actually advanced past the client's
+	// cursor (the shell can finish writing to herdr-core and touch done while
+	// ptyd is still draining the flood under -race). Acknowledging before the
+	// ring wraps past n would resume normal flow without a gap and re-block on
+	// the next flowHigh bytes because tp does not auto-ack.
 	tp.mu.Lock()
 	n := tp.total
 	tp.mu.Unlock()
-	s.Ack(int(n))
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		obs, _, err := c.Attach(info.ID)
+		if err != nil {
+			t.Fatalf("observer attach: %v", err)
+		}
+		var off int64
+		for {
+			_, ev, rerr := obs.Next()
+			if rerr != nil {
+				break
+			}
+			if ev != nil && ev.Type == "snapshot" {
+				off = ev.Offset
+				break
+			}
+		}
+		obs.Close()
+		if off > n {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ptyd replay never wrapped past client cursor %d (offset=%d)", n, off)
+		}
+	}
+	// Acknowledging again: a gap and the tail, on the same connection.
+	if err := s.Ack(int(n)); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
 	// Under heavy CPU load, the PTY reader may still be draining the final bytes
-	// of the 4 MB flood after the marker file appears, emitting a second gap
+	// of the flood after the marker file appears, emitting a second gap
 	// before the next 10 ms poll; requiring >= 1 gap matches TestFloodSlowClients.
 	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") >= 1 })
 }
@@ -310,7 +341,7 @@ printf 'main-screen-line\n'
 read a
 printf '\033[?1049h\033[?2004h\033[?1h\033[?1000h\033[?1006h\033[?25l'
 L=$(printf '中文\033[31mred\033[0m😀 %0500d' 0)
-yes "$L" | head -n 3000
+yes "$L" | head -n ` + strconv.Itoa(ReplaySize/400+1000) + `
 printf 'VIM-SCREEN-READY\n'
 read b
 printf '\033[?1049l\033[?2004l\033[?1l\033[?1000l\033[?1006l\033[?25h'
@@ -722,7 +753,7 @@ func TestRealPTYExitWithoutSafeCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for read := int64(0); read < ReplaySize; {
+	for read := int64(0); read < int64(ReplaySize); {
 		data, ev, err := warm.Next()
 		if err != nil {
 			t.Fatal(err)

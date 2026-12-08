@@ -142,7 +142,7 @@ test('real focusTerminal retains the mounted split and updates only focus/header
     appends.push(f.counts.paneAppends||0);
   }
   assert.equal(f.a.term,term);assert.equal(f.a.sock,socket);
-  assert.equal(f.env.pool.max,40);assert.equal(f.env.webglPool.max,12);
+  assert.equal(f.env.pool.max,128);assert.equal(f.env.webglPool.max,12);
   console.log('SPLIT_DOM_COUNTERS '+JSON.stringify({focusAppends:appends,xtermCreates:f.counts.xtermCreate||0,socketCreates:f.counts.socketCreate||0}));
 });
 

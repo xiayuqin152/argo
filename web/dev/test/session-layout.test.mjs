@@ -50,8 +50,8 @@ test('editor tab layout preserves order and names across origins without iframe 
     assert.deepEqual(got, { tabs: [{ id: 'tab-a', title: '源代码', context: 'root:/a', roots: ['/a'] }], active: 'tab-a', manual: true }, JSON.stringify(bad));
     assert.deepEqual(sanitizeUi({ ctx: 'root:/a', editorTabs: { tabs: [bad, good], active: 'tab-a' } }).editorTabs.tabs.map((t) => t.id), ['tab-a']);
   }
-  const many = Array.from({ length: 14 }, (_, i) => ({ ...good, id: 't' + i }));
-  assert.deepEqual(sanitizeEditorTabs({ tabs: many }).tabs.map((t) => t.id), many.slice(0, 12).map((t) => t.id), 'past the limit only the extra tabs go');
+  const many = Array.from({ length: 36 }, (_, i) => ({ ...good, id: 't' + i }));
+  assert.deepEqual(sanitizeEditorTabs({ tabs: many }).tabs.map((t) => t.id), many.slice(0, 32).map((t) => t.id), 'past the limit only the extra tabs go');
   // A container that is not a tab list leaves editorTabs out; the record stays.
   for (const container of [{ tabs: 'x' }, 'x', 5]) {
     assert.equal(sanitizeEditorTabs(container), null);

@@ -859,7 +859,8 @@ final class HostSession {
                             socksPort: BrowserEgress.socksPort(for: host, reserved: activeSocksPort) ?? 0,
                             token: deviceToken, tailcatAddress: tailcatAddress,
                             queue: core.transportQueue, recovery: core.transportBudget,
-                            disconnects: core.transportDrops)
+                            disconnects: core.transportDrops,
+                            performanceMode: PerformanceModeCenter.shared.mode)
         tunnel.onState = { [weak self, weak tunnel] state in
             Task { @MainActor in
                 // Ignore a tunnel that was replaced or stopped meanwhile.
@@ -1342,6 +1343,10 @@ final class HostSession {
     var tunnelOpenReport: (summary: String?, failed: Int)? { tunnel?.openReport() }
 
     func closeForwardedPort(_ port: Int) { tunnel?.closeForwardedPort(port) }
+
+    func applyPerformanceMode(_ mode: PerformanceMode) {
+        tunnel?.setPerformanceMode(mode)
+    }
 
     func stopTunnel() {
         tunnelEventSeq += 1

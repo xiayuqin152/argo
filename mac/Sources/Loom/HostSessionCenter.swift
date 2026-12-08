@@ -127,6 +127,10 @@ final class HostSessionCenter {
         for host in HostStore.shared.hosts { sessions[host.id]?.launchInBackground() }
     }
 
+    func applyPerformanceMode(_ mode: PerformanceMode) {
+        for session in sessions.values { session.applyPerformanceMode(mode) }
+    }
+
     /// Wake or the network came back: every stream and the transport get a new
     /// round (each under its own 30 s gate).
     private func externalRecoveryEvent() {

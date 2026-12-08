@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"loom/internal/perfmode"
 	"loom/internal/workspace"
 )
 
@@ -199,9 +200,19 @@ const (
 	quickMaxVisited = 100000
 	// A listed root is reused for this long: repeated ⌘P and every keystroke
 	// cost no walk. refresh=1 bypasses it.
-	quickCacheTTL   = 30 * time.Second
-	quickCacheRoots = 8
+	quickCacheTTL      = 5 * time.Minute
+	ecoQuickCacheTTL   = 30 * time.Second
+	quickCacheRoots    = 64
+	ecoQuickCacheRoots = 8
 )
+
+func effectiveQuickCacheTTL() time.Duration {
+	return perfmode.Pick(quickCacheTTL, ecoQuickCacheTTL)
+}
+
+func effectiveQuickCacheRoots() int {
+	return perfmode.Pick(quickCacheRoots, ecoQuickCacheRoots)
+}
 
 // quickListCache keeps the last bounded file list per workspace root. A miss
 // walks the tree; a hit is served as-is, so a file created by an Agent shows
@@ -221,7 +232,7 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	key := ws.ID + "\x00" + root.Path + "\x00" + root.Real
 	if !refresh {
 		s.quickFiles.mu.Lock()
-		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < quickCacheTTL {
+		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < effectiveQuickCacheTTL() {
 			// Cached items are immutable; callers only JSON-serialize them.
 			out := explorerResult{Items: e.items, Truncated: e.truncated}
 			s.quickFiles.mu.Unlock()
@@ -233,7 +244,7 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if err != nil {
 		return explorerResult{Items: []explorerEntry{}}, err
 	}
-	// A walk cut by its own deadline is not a list to reuse for 30 s: the next
+	// A walk cut by its own deadline is not a list to reuse for quickCacheTTL: the next
 	// open tries again.
 	if ctx.Err() != nil {
 		return out, nil
@@ -242,7 +253,7 @@ func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root
 	if s.quickFiles.entries == nil {
 		s.quickFiles.entries = map[string]quickListEntry{}
 	}
-	if len(s.quickFiles.entries) >= quickCacheRoots {
+	if _, exists := s.quickFiles.entries[key]; !exists && len(s.quickFiles.entries) >= effectiveQuickCacheRoots() {
 		var oldestKey string
 		var oldest time.Time
 		for k, e := range s.quickFiles.entries {

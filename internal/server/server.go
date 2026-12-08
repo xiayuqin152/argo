@@ -39,6 +39,7 @@ import (
 	"loom/internal/index"
 	"loom/internal/loginenv"
 	"loom/internal/notify"
+	"loom/internal/perfmode"
 	"loom/internal/phone"
 	"loom/internal/ports"
 	"loom/internal/ptyd"
@@ -805,10 +806,19 @@ func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
 }
 
 const (
-	userTurnsCacheMaxEntries = 64
-	userTurnsCacheMaxEntry   = 4 << 20  // 4 MiB
-	userTurnsCacheMaxTotal   = 16 << 20 // 16 MiB
+	userTurnsCacheMaxEntries    = 256
+	ecoUserTurnsCacheMaxEntries = 64
+	userTurnsCacheMaxEntry      = 16 << 20  // 16 MiB
+	ecoUserTurnsCacheMaxEntry   = 4 << 20   // 4 MiB
+	userTurnsCacheMaxTotal      = 128 << 20 // 128 MiB
+	ecoUserTurnsCacheMaxTotal   = 16 << 20  // 16 MiB
 )
+
+func effectiveUserTurnsCacheLimits() (maxEntries, maxEntry, maxTotal int) {
+	return perfmode.Pick(userTurnsCacheMaxEntries, ecoUserTurnsCacheMaxEntries),
+		perfmode.Pick(userTurnsCacheMaxEntry, ecoUserTurnsCacheMaxEntry),
+		perfmode.Pick(userTurnsCacheMaxTotal, ecoUserTurnsCacheMaxTotal)
+}
 
 type userTurnsCacheKey struct {
 	origin terminalAgentIdentity
@@ -862,13 +872,14 @@ func (c *userTurnsCache) put(origin terminalAgentIdentity, path string, transcri
 		c.order.Remove(existing.elem)
 		delete(c.items, key)
 	}
-	if len(body) > userTurnsCacheMaxEntry {
+	maxEntries, maxEntry, maxTotal := effectiveUserTurnsCacheLimits()
+	if len(body) > maxEntry {
 		return
 	}
 	if c.items == nil {
 		c.items = map[userTurnsCacheKey]*userTurnsCacheEntry{}
 	}
-	for len(c.items) >= userTurnsCacheMaxEntries || c.total+len(body) > userTurnsCacheMaxTotal {
+	for len(c.items) >= maxEntries || c.total+len(body) > maxTotal {
 		back := c.order.Back()
 		if back == nil {
 			break
@@ -878,7 +889,7 @@ func (c *userTurnsCache) put(origin terminalAgentIdentity, path string, transcri
 		c.order.Remove(back)
 		delete(c.items, ev.key)
 	}
-	if len(c.items) >= userTurnsCacheMaxEntries || c.total+len(body) > userTurnsCacheMaxTotal {
+	if len(c.items) >= maxEntries || c.total+len(body) > maxTotal {
 		return
 	}
 	ent := &userTurnsCacheEntry{

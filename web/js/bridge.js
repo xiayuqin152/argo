@@ -58,6 +58,7 @@ export const SHELL_CAP = Object.freeze({
   browserDarkAppearance: 'browser.dark.appearance', // Dark Reader in an isolated world + per-site exceptions; browserDark carries Argo's appearance and the modes app/dark/site
   appearance: 'appearance',          // post {type:'appearance', mode}: the window's NSAppearance follows 界面外观
   keepAwake: 'agent.keepawake',      // 防止 Mac 休眠：壳保存 auto/on/off，页面上报 online/working/phone/browser
+  performanceMode: 'performance.mode', // 性能模式：壳保存 high/eco，页面同步与启动回填
 });
 
 export function shellInfo() {
@@ -211,3 +212,10 @@ export const canOpenInApp = () => inNativeShell() && shellHas(SHELL_CAP.openInAp
 export const queryOpenInApps = (id) => post({ type: 'openInAppsQuery', id });
 export const saveOpenInApps = (id, apps) => post({ type: 'openInAppsSave', id, apps });
 export const openInApp = (msg) => post(msg);
+
+// 「性能模式」 (high | eco): notify the Mac shell so native eviction/cache
+// policies switch live and persist in UserDefaults.
+export function publishPerformanceMode(mode, persist = true) {
+  if (!inNativeShell() || !shellHas(SHELL_CAP.performanceMode)) return false;
+  return post({ type: 'performanceMode', mode, persist: !!persist });
+}

@@ -86,8 +86,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private var listeners: [NWListener] = []
     /// On-demand loopback forwards, keyed by the dev machine's port.
     private var forwardListeners: [Int: NWListener] = [:]
+    private var performanceMode: PerformanceMode
     private var forwardSweep: DispatchWorkItem?
-    private lazy var forwardTable = PortForwardTable { [weak self] taken in
+    private lazy var forwardTable = PortForwardTable(idleTimeout: performanceMode.portForwardIdleTimeout) { [weak self] taken in
         guard let self else { return nil }
         var avoid = taken.union(ArgoLocalPorts.shared.reservedPorts())
         avoid.insert(self.localPort)
@@ -100,15 +101,19 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private let openGate = OpenGate(limit: Tunnel.maxDirectOpens,
                                     auxiliaryLimit: LocalStreamLimits.auxiliaryRunning)
     private var openLog = StreamOpenLog()
+    private func warmPoolConfig(for mode: PerformanceMode) -> WarmPool<OpenedStream>.Config {
+        var config = WarmPool<OpenedStream>.Config()
+        config.target = Self.warmStreams
+        config.maxAge = mode.warmPoolMaxAge
+        config.sweepEvery = 15
+        config.idleTarget = mode.warmPoolIdleTarget
+        config.idleAfter = mode.warmPoolIdleAfter
+        return config
+    }
     /// Idle `http` streams, ready before a local connection asks for one.
     /// Runs only while the control stream is up and the gateway announced `http-warm`.
     private lazy var warmPool: WarmPool<OpenedStream> = {
-        var config = WarmPool<OpenedStream>.Config()
-        config.target = Self.warmStreams
-        config.maxAge = 150
-        config.sweepEvery = 15
-        config.idleTarget = 2
-        config.idleAfter = 120
+        let config = warmPoolConfig(for: performanceMode)
         return WarmPool<OpenedStream>(
             config: config,
             open: { [weak self] done in
@@ -169,7 +174,8 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     /// private cycle as before (and `queue` may be supplied to match it).
     public init(host: LoomHost, localPort: Int, socksPort: Int = 0, token: String,
                 tailcatAddress: String? = nil, queue: DispatchQueue? = nil,
-                recovery: ReconnectCycle? = nil, disconnects: DisconnectTracker? = nil) {
+                recovery: ReconnectCycle? = nil, disconnects: DisconnectTracker? = nil,
+                performanceMode: PerformanceMode = .default) {
         let controlQueue = queue ?? DispatchQueue(label: "loom.tunnel", qos: .userInitiated)
         self.queue = controlQueue
         self.reconnectCycle = recovery ?? ReconnectCycle(maxFailures: Tunnel.maxConnectFailures, queue: controlQueue)
@@ -180,6 +186,17 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         self.localPort = localPort
         self.socksPort = socksPort
         self.credential = GatewayCredential(device: host.deviceID, token: token)
+        self.performanceMode = performanceMode
+    }
+
+    public func setPerformanceMode(_ mode: PerformanceMode) {
+        queue.async { [weak self] in
+            guard let self, self.performanceMode != mode else { return }
+            self.performanceMode = mode
+            self.forwardTable.idleTimeout = mode.portForwardIdleTimeout
+            self.warmPool.updateConfig(self.warmPoolConfig(for: mode))
+            if !self.stopped { self.reapIdleForwards() }
+        }
     }
 
     deinit {
@@ -917,6 +934,17 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         forwardTable.removeAll()
     }
 
+    private func reapIdleForwards() {
+        for forward in forwardTable.reap() {
+            forwardListeners.removeValue(forKey: forward.remotePort)?.cancel()
+            ArgoLocalPorts.shared.release(forward.localPort, host: host.id)
+        }
+        if forwardTable.isEmpty {
+            forwardSweep?.cancel()
+            forwardSweep = nil
+        }
+    }
+
     /// Reclaims forwards that have had no connection for the idle timeout.
     /// The sweep exists only while at least one forward is open.
     private func scheduleForwardSweep() {
@@ -924,10 +952,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.forwardSweep = nil
-            for forward in self.forwardTable.reap() {
-                self.forwardListeners.removeValue(forKey: forward.remotePort)?.cancel()
-                ArgoLocalPorts.shared.release(forward.localPort, host: self.host.id)
-            }
+            self.reapIdleForwards()
             self.scheduleForwardSweep()
         }
         forwardSweep = work

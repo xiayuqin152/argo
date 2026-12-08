@@ -34,8 +34,9 @@ public final class WarmPool<Stream> {
         /// `LocalStreamLimits.directOpens` this stays within the gateway's
         /// per-address limit for unauthenticated connections.
         public var parallel = LocalStreamLimits.warmOpens
-        /// Seconds an idle stream may wait before it is replaced.
-        public var maxAge: TimeInterval = 60
+        /// Seconds an idle stream may wait before it is replaced (safely under
+        /// the gateway's 180 s DefaultWarmIdle).
+        public var maxAge: TimeInterval = PerformanceMode.default.warmPoolMaxAge
         /// Seconds before the first retry of a failed open; doubled per
         /// consecutive failure, up to eight times.
         public var retryDelay: TimeInterval = 1
@@ -47,7 +48,7 @@ public final class WarmPool<Stream> {
         /// claim activity, reducing idle TLS churn while keeping fast first-byte
         /// latency. `nil` always maintains `target`.
         public var idleTarget: Int? = nil
-        public var idleAfter: TimeInterval = 120
+        public var idleAfter: TimeInterval = PerformanceMode.default.warmPoolIdleAfter
 
         public init() {}
     }
@@ -76,7 +77,7 @@ public final class WarmPool<Stream> {
         }
     }
 
-    private let config: Config
+    private var config: Config
     private let open: (@escaping Completion) -> Void
     private let close: (Stream) -> Void
     private let isAlive: (Stream) -> Bool
@@ -120,6 +121,22 @@ public final class WarmPool<Stream> {
     public var idleCount: Int { idle.count }
     public var isRunning: Bool { running }
     public var isSuspended: Bool { suspended }
+
+    /// Updates runtime pool tuning (e.g. switching PerformanceMode) without
+    /// discarding healthy in-flight streams that still fit the new budget.
+    public func updateConfig(_ next: Config) {
+        config = next
+        guard running else { return }
+        sweep()
+        let want = currentTarget
+        while idle.count > want {
+            let entry = idle.removeFirst()
+            counters.discarded += 1
+            close(entry.stream)
+        }
+        refill()
+        armSweepIfNeeded()
+    }
 
     /// The control stream said hello and the gateway announced `http-warm`.
     public func start() {

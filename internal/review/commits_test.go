@@ -218,3 +218,55 @@ func TestRunCommitsSaysWhenEarlierEntriesWereNotRead(t *testing.T) {
 		}
 	}
 }
+
+func TestReflogCacheLRUEviction(t *testing.T) {
+	prevCap := maxReflogCache
+	maxReflogCache = 3
+	resetCache := func() {
+		reflogs.Lock()
+		clear(reflogs.by)
+		reflogs.order.Init()
+		reflogs.Unlock()
+	}
+	resetCache()
+	t.Cleanup(func() {
+		maxReflogCache = prevCap
+		resetCache()
+	})
+
+	base := isolate(t)
+	repos := make([]string, 4)
+	logFiles := make([]string, 4)
+	for i := range repos {
+		r := newRepo(t, filepath.Join(base, "r"+strconv.Itoa(i)))
+		repos[i] = r
+		logFiles[i] = filepath.Join(r, ".git", "logs", "HEAD")
+	}
+
+	// Populate 3 repos (fills cap=3).
+	for i := 0; i < 3; i++ {
+		if _, err := readReflog(context.Background(), repos[i], filepath.Join(repos[i], ".git")); err != nil {
+			t.Fatalf("readReflog r%d: %v", i, err)
+		}
+	}
+	// Re-read r0 (cache hit promotes r0 to MRU, leaving r1 as LRU).
+	if _, err := readReflog(context.Background(), repos[0], filepath.Join(repos[0], ".git")); err != nil {
+		t.Fatalf("hit r0: %v", err)
+	}
+	// Reading r3 must evict ONLY r1, keeping hot r0, r2, r3 cached (no wholesale clear).
+	if _, err := readReflog(context.Background(), repos[3], filepath.Join(repos[3], ".git")); err != nil {
+		t.Fatalf("readReflog r3: %v", err)
+	}
+
+	reflogs.Lock()
+	_, has0 := reflogs.by[logFiles[0]]
+	_, has1 := reflogs.by[logFiles[1]]
+	_, has2 := reflogs.by[logFiles[2]]
+	_, has3 := reflogs.by[logFiles[3]]
+	gotLen := len(reflogs.by)
+	gotOrder := reflogs.order.Len()
+	reflogs.Unlock()
+	if !has0 || has1 || !has2 || !has3 || gotLen != 3 || gotOrder != 3 {
+		t.Fatalf("reflog LRU mismatch: r0=%v r1=%v r2=%v r3=%v len=%d order=%d", has0, has1, has2, has3, gotLen, gotOrder)
+	}
+}

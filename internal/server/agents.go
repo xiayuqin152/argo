@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
+	"loom/internal/perfmode"
 	"loom/internal/ptyd"
 )
 
@@ -90,6 +92,13 @@ type agentRun struct {
 	staleWorkflow staleWorkflowCheck
 	// idlePrompt caches screen corroboration for Notification(idle_prompt) clearing stale asks, under mu.
 	idlePrompt idlePromptCheck
+	// closed marks a historical run retained in agentHub.runs after its
+	// terminal left keep. Live-only state (follow, continues, active overlap
+	// files, PTY observations, active writers) ignores closed runs.
+	closed atomic.Bool
+	// lastAccess is a monotonic access sequence under agentHub.mu for LRU
+	// eviction of closed runs.
+	lastAccess uint64
 }
 
 type staleWorkflowCheck struct {
@@ -146,9 +155,10 @@ type ptyRunObservation struct {
 }
 
 type agentHub struct {
-	s    *Server
-	mu   sync.Mutex
-	runs map[string]*agentRun
+	s         *Server
+	mu        sync.Mutex
+	runs      map[string]*agentRun
+	accessSeq uint64 // monotonic counter under mu for closed-run LRU eviction
 	// searches are the WebSearch outcomes per profile (FT101-01, websearch.go).
 	searches *searchLedger
 	// checkout follows the reflogs of the live Agents' checkouts (FT33-03/04).
@@ -215,6 +225,8 @@ var errNoAgent = errors.New("没有这个 Agent")
 func (h *agentHub) entry(run string) (*agentRun, error) {
 	h.mu.Lock()
 	if e := h.runs[run]; e != nil {
+		h.accessSeq++
+		e.lastAccess = h.accessSeq
 		h.mu.Unlock()
 		return e, nil
 	}
@@ -226,6 +238,8 @@ func (h *agentHub) entry(run string) (*agentRun, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e := h.runs[run]; e != nil {
+		h.accessSeq++
+		e.lastAccess = h.accessSeq
 		return e, nil
 	}
 	if _, err := store.Dir(run); err != nil {
@@ -242,6 +256,8 @@ func (h *agentHub) entry(run string) (*agentRun, error) {
 	}
 	e := &agentRun{manifest: m, loader: h.teams.Loader(), ready: make(chan struct{})}
 	_ = e.loadMarks() // logged and kept on the run for automatic continuation
+	h.accessSeq++
+	e.lastAccess = h.accessSeq
 	h.runs[run] = e
 	return e, nil
 }
@@ -302,6 +318,16 @@ type runLock struct {
 	users int // holders and waiters; the lock is dropped at 0
 }
 
+func (e *agentRun) clearLivePTYStateLocked() {
+	e.observations = nil
+	e.workingAt = nil
+	e.dialog = dialogCheck{}
+	e.position = dialogCache{}
+	e.workingChild = workingChildCheck{}
+	e.staleWorkflow = staleWorkflowCheck{}
+	e.idlePrompt = idlePromptCheck{}
+}
+
 // withManifest runs fn, which rewrites the run's manifest on disk, inside the
 // run's manifest lock and, when the hub has the run, its entry lock; the
 // entry takes the new manifest before either is released.
@@ -320,7 +346,14 @@ func (h *agentHub) withManifest(run string, fn func() error) error {
 		return err
 	}
 	if m, err := store.Manifest(run); err == nil {
+		launchChanged := m.LaunchID != e.manifest.LaunchID || m.Profile.Engine != e.manifest.Profile.Engine
 		e.manifest, e.viewRev, e.viewAt = m, "", time.Time{}
+		if launchChanged {
+			// A restored/relaunched cached run must not serve the previous
+			// launch's ProcessExited snapshot or PTY observations.
+			e.loadedAt = time.Time{}
+			e.clearLivePTYStateLocked()
+		}
 	}
 	if h.s != nil && h.s.queue != nil {
 		h.s.queue.invalidateTeamsCache()
@@ -335,13 +368,30 @@ func (h *agentHub) lockManifest(path string, fn func() error) error {
 	return h.withManifest(filepath.Base(filepath.Dir(path)), fn)
 }
 
+const (
+	defaultClosedCachedRuns = 64
+	ecoClosedCachedRuns     = 0
+)
+
+// maxClosedCachedRuns bounds how many recently accessed closed/historical runs
+// stay cached in agentHub.runs after their terminal leaves keep.
+var maxClosedCachedRuns = defaultClosedCachedRuns
+
+func effectiveClosedCachedRuns() int {
+	if maxClosedCachedRuns == defaultClosedCachedRuns {
+		return perfmode.Pick(defaultClosedCachedRuns, ecoClosedCachedRuns)
+	}
+	return maxClosedCachedRuns
+}
+
 func (h *agentHub) forget(keep map[string]bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	droppedFiles := false
 	for run, e := range h.runs {
 		if !keep[run] {
-			if f := e.files.Load(); f != nil && len(f.at) > 0 {
+			e.closed.Store(true)
+			if f := e.files.Swap(nil); f != nil && len(f.at) > 0 {
 				droppedFiles = true
 			}
 			delete(h.runs, run)
@@ -353,8 +403,99 @@ func (h *agentHub) forget(keep map[string]bool) {
 			}
 		}
 	}
+	for run := range h.follow {
+		if !keep[run] {
+			delete(h.follow, run)
+		}
+	}
 	if droppedFiles {
 		h.filesGen.Add(1)
+	}
+}
+
+// markActive clears the closed flag on runs currently present in keep so
+// resumed runs immediately restore their active overlap change sets before
+// the poll loop builds their views.
+func (h *agentHub) markActive(keep map[string]bool) {
+	h.mu.Lock()
+	for run := range keep {
+		if e := h.runs[run]; e != nil {
+			e.closed.Store(false)
+		}
+	}
+	h.mu.Unlock()
+}
+
+// prune keeps live-only state (follow, continues, active overlap files, PTY
+// observations) scoped strictly to active terminal runs in keep, while
+// retaining recently accessed closed/historical runs in a bounded LRU inside
+// h.runs so browsing ended runs does not cold-reparse transcripts on every
+// poll tick.
+func (h *agentHub) prune(keep map[string]bool) {
+	h.mu.Lock()
+	droppedFiles := false
+	closedCount := 0
+	var newlyClosed []*agentRun
+	for run, e := range h.runs {
+		if keep[run] {
+			e.closed.Store(false)
+			continue
+		}
+		delete(h.follow, run)
+		if h.s != nil && h.s.continues != nil {
+			h.s.continues.drop(run)
+		}
+		if !e.closed.Swap(true) {
+			newlyClosed = append(newlyClosed, e)
+		}
+		if prev := e.files.Swap(nil); prev != nil && len(prev.at) > 0 {
+			droppedFiles = true
+		}
+		closedCount++
+	}
+	for run := range h.follow {
+		if !keep[run] {
+			delete(h.follow, run)
+		}
+	}
+	limit := effectiveClosedCachedRuns()
+	if limit < 0 {
+		limit = 0
+	}
+	if closedCount > limit {
+		type closedEntry struct {
+			run        string
+			lastAccess uint64
+		}
+		closed := make([]closedEntry, 0, closedCount)
+		for run, e := range h.runs {
+			if !keep[run] {
+				closed = append(closed, closedEntry{run: run, lastAccess: e.lastAccess})
+			}
+		}
+		slices.SortFunc(closed, func(a, b closedEntry) int {
+			if c := cmp.Compare(a.lastAccess, b.lastAccess); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.run, b.run)
+		})
+		for _, c := range closed[:closedCount-limit] {
+			delete(h.runs, c.run)
+		}
+	}
+	if droppedFiles {
+		h.filesGen.Add(1)
+	}
+	h.mu.Unlock()
+
+	// Drop live PTY observation caches outside h.mu to preserve e.mu -> h.mu
+	// lock order; recheck closed under e.mu in case markActive resumed the run.
+	for _, e := range newlyClosed {
+		e.mu.Lock()
+		if e.closed.Load() {
+			e.clearLivePTYStateLocked()
+		}
+		e.mu.Unlock()
 	}
 }
 
@@ -676,24 +817,49 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 			}
 			e.viewRev, e.viewAt = e.snap.Revision, time.Now()
 			e.viewProcessDeferred = !includeProcess
-			prevFiles := e.files.Load()
-			if revChanged || prevFiles == nil {
+			if !e.closed.Load() {
+				prevFiles := e.files.Load()
+				if revChanged || prevFiles == nil {
+					next := newRunFiles(e.manifest, e.view.Title, e.snap, h.s.runStart(e.manifest))
+					prev := e.files.Swap(next)
+					if e.closed.Load() {
+						if dropped := e.files.Swap(nil); dropped != nil && len(dropped.at) > 0 {
+							h.filesGen.Add(1)
+						}
+					} else if !sameRunFiles(prev, next) {
+						h.filesGen.Add(1)
+					}
+				} else if prevFiles.agent.Title != e.view.Title {
+					updated := *prevFiles
+					updated.agent.Title = e.view.Title
+					e.files.Store(&updated)
+					if e.closed.Load() {
+						if dropped := e.files.Swap(nil); dropped != nil && len(dropped.at) > 0 {
+							h.filesGen.Add(1)
+						}
+					} else {
+						h.filesGen.Add(1)
+					}
+				}
+			}
+		} else {
+			if includeProcess && e.viewProcessDeferred {
+				if len(e.snap.Agents) > 0 {
+					e.view.Process = process(e.snap.Agents[0], "")
+				}
+				e.viewProcessDeferred = false
+			}
+			if !e.closed.Load() && e.files.Load() == nil {
 				next := newRunFiles(e.manifest, e.view.Title, e.snap, h.s.runStart(e.manifest))
 				e.files.Store(next)
-				if !sameRunFiles(prevFiles, next) {
+				if e.closed.Load() {
+					if dropped := e.files.Swap(nil); dropped != nil && len(dropped.at) > 0 {
+						h.filesGen.Add(1)
+					}
+				} else if len(next.at) > 0 {
 					h.filesGen.Add(1)
 				}
-			} else if prevFiles.agent.Title != e.view.Title {
-				updated := *prevFiles
-				updated.agent.Title = e.view.Title
-				e.files.Store(&updated)
-				h.filesGen.Add(1)
 			}
-		} else if includeProcess && e.viewProcessDeferred {
-			if len(e.snap.Agents) > 0 {
-				e.view.Process = process(e.snap.Agents[0], "")
-			}
-			e.viewProcessDeferred = false
 		}
 	}
 
@@ -990,7 +1156,11 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 	gen := h.filesGen.Load()
 	if e.overlapsGen != gen || e.overlaps == nil {
 		h.overlapComputes.Add(1)
-		e.overlaps = fileOverlaps(e.files.Load(), h.otherFiles(run))
+		if me := e.files.Load(); me == nil || len(me.at) == 0 {
+			e.overlaps = []overlapView{}
+		} else {
+			e.overlaps = fileOverlaps(me, h.otherFiles(run))
+		}
 		e.overlapsGen = gen
 	}
 	v.Overlaps = e.overlaps
@@ -1187,14 +1357,16 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 		if gotInfo, gotPID, gerr := h.s.PTY.GetWithPID(terminal); gerr == nil {
 			working := gotInfo.Alive && wantWorking
 			e.mu.Lock()
-			if e.observations == nil {
-				e.observations = map[string]ptyObservation{}
+			if !e.closed.Load() {
+				if e.observations == nil {
+					e.observations = map[string]ptyObservation{}
+				}
+				if e.workingAt == nil {
+					e.workingAt = map[int]bool{}
+				}
+				e.observations[terminal] = ptyObservation{pid: gotPID, working: working}
+				e.workingAt[gotPID] = working
 			}
-			if e.workingAt == nil {
-				e.workingAt = map[int]bool{}
-			}
-			e.observations[terminal] = ptyObservation{pid: gotPID, working: working}
-			e.workingAt[gotPID] = working
 			e.mu.Unlock()
 		}
 	}
@@ -1481,7 +1653,9 @@ func (h *agentHub) renamedSource(run string) {
 				cp.Title = ""
 				e.view.Fork = &cp
 			}
-			events = append(events, agentEvent{Run: e.manifest.ID, WS: e.manifest.WorkspaceID}) // a bare signal: read the card again
+			if !e.closed.Load() {
+				events = append(events, agentEvent{Run: e.manifest.ID, WS: e.manifest.WorkspaceID}) // a bare signal: read the card again
+			}
 		}
 		e.mu.Unlock()
 	}
@@ -1904,7 +2078,9 @@ func (h *agentHub) observedAtPTY(pid int) map[string]ptyRunObservation {
 	h.mu.Lock()
 	entries := make([]*agentRun, 0, len(h.runs))
 	for _, e := range h.runs {
-		entries = append(entries, e)
+		if !e.closed.Load() {
+			entries = append(entries, e)
+		}
 	}
 	h.mu.Unlock()
 	out := map[string]ptyRunObservation{}

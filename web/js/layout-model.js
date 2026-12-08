@@ -5,6 +5,8 @@
 //   * a failed read is not an empty list;
 //   * only layout-shaped UI data leaves the page, never terminal output,
 //     transcripts or credentials.
+import { DEFAULT_PERFORMANCE_MODE, performanceProfile } from './performance-model.js';
+
 export const LAYOUT_VERSION = 1;
 // Versioned shapes are upgraded by numbered one-shot steps (D68): step N turns
 // a version-N value into version N+1, pure, tested with an old sample. Runtime
@@ -99,7 +101,12 @@ const SENSITIVE = new Set([
   'refresh_token', 'id_token', 'sessiontoken', 'session_token',
 ]);
 
-export const MAX_EDITOR_TABS = 12;
+export const MAX_EDITOR_TABS = performanceProfile(DEFAULT_PERFORMANCE_MODE).editorTabs;
+export const MAX_EDITOR_FRAMES = performanceProfile(DEFAULT_PERFORMANCE_MODE).editorFrames;
+export function editorLimits(mode = DEFAULT_PERFORMANCE_MODE) {
+  const profile = performanceProfile(mode);
+  return { tabs: profile.editorTabs, frames: profile.editorFrames };
+}
 
 // One borrowed pane, with its original placement left in contexts[]. No PTY
 // contents or runtime identities belong in the layout (including native saves).

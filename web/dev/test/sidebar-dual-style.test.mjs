@@ -1,0 +1,637 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import * as model from '../../js/sidebar-model.js';
+import * as subagents from '../../js/sidebar-subagents-model.js';
+import * as states from '../../js/agentstate.js';
+import * as times from '../../js/time-text.js';
+import * as insight from '../../js/agent-insight-model.js';
+import { HostScopedMap } from '../../js/host-client.js';
+import { workspaceLineage, visibleLineage } from '../../js/workspace-lineage-model.js';
+import { orderedProjects, pinnedItems } from '../../js/project-layout-model.js';
+import { leadBadge, workerCounts } from '../../js/lead-badge-model.js';
+import { cliIcon } from '../../js/clis.js';
+import { CLI_BRAND_PATHS } from '../../js/cli-brand-icons.js';
+import { statusShape } from '../../js/status-words.js';
+import { startClock } from '../../js/name-tags.js';
+import { cacheSoonText } from '../../js/usage.js';
+import { riskyTip } from '../../js/effects-model.js';
+import { terminalContinueText } from '../../js/terminal-continue-model.js';
+import { earlyEnd, endReason } from '../../js/end-reason-model.js';
+import { askText, unmanagedAgents } from '../../js/manual-agents.js';
+import { captureFocusTarget, findFocusTarget } from '../../js/focus.js';
+import { sparseRoots, sparseLabel, sparseTitle } from '../../js/sparse-model.js';
+import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
+import { createImeGuard, bindImeGuard } from '../../js/ime.js';
+import { unseenOf } from '../../js/seen-all-model.js';
+import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES } from '../../js/layout-model.js';
+import { darkRoot, lightRoot, reader as tokenReader, mix as colorMix, ratio as contrastRatio } from './contrast-helpers.mjs';
+import { createDOM } from './support/overlay-dom.mjs';
+
+const read = (rel) => fs.readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8');
+const script = (source) => source.replace(/^import [^;]*;\n/gm, '').replace(/^export \{[^\n]*\n/gm, '').replace(/^export /gm, '');
+const terminalSource = read('js/terminals.js');
+const statusSource = terminalSource.slice(terminalSource.indexOf('const STATUS_CLASS = {'), terminalSource.indexOf('export { statusText }'));
+const noop = () => null;
+
+function createSidebarPage({ initialStyle = null, agentsByWs = null, pinnedWorkspaces = [], pinnedProjects = [], hosts = null, projects = null, workspaces = null, markSeenImpl = null } = {}) {
+  const dom = createDOM();
+  if (initialStyle !== null) dom.storage.setItem(model.SIDEBAR_STYLE_KEY, initialStyle);
+  const counts = {}, calls = [], markSeenCalls = [], styleEvents = [];
+  let created = 0;
+
+  Object.defineProperty(dom.Node.prototype, 'attributes', { get() {
+    const attrs = new Map(this.attrs);
+    for (const [key, value] of Object.entries(this.dataset)) attrs.set('data-' + key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()), value);
+    return [...attrs].map(([name, value]) => ({ name, value }));
+  } });
+  dom.Node.prototype.hasAttribute = function (name) { return this.getAttribute(name) !== null; };
+  dom.Node.prototype.isEqualNode = function (other) {
+    return this.nodeType === other.nodeType && this.tagName === other.tagName && this._text === other._text
+      && this.innerHTML === other.innerHTML && this.attributes.length === other.attributes.length
+      && this.attributes.every(({ name, value }) => other.getAttribute(name) === value)
+      && this.childNodes.length === other.childNodes.length && this.childNodes.every((n, i) => n.isEqualNode(other.childNodes[i]));
+  };
+  dom.Node.prototype.insertBefore = function (node, cursor) {
+    if (node === cursor) return node;
+    node.remove();
+    const at = cursor ? this.childNodes.indexOf(cursor) : this.childNodes.length;
+    assert.ok(at >= 0);
+    this.childNodes.splice(at, 0, node); node.parentNode = this;
+    return node;
+  };
+  const createElement = dom.document.createElement;
+  dom.document.createElement = (tag) => { created++; return createElement(tag); };
+  dom.document.createElementNS = (_ns, tag) => dom.document.createElement(tag);
+  dom.document.hidden = false;
+
+  const now = Date.now();
+  const iso = (deltaMs) => new Date(now - deltaMs).toISOString();
+  const defaultAgents = new Map([
+    ['w0', [
+      { run: 'r-work', terminal: 't-work', ws: 'w0', title: '运行中任务', profile: 'claude', engine: 'claude', state: 'working', stateStartedAt: iso(5 * 60e3), created: iso(10 * 60e3), usage: { model: 'claude-sonnet-4-6' } },
+      { run: 'r-wait', terminal: 't-wait', ws: 'w0', title: '等你回答任务', profile: 'codex', engine: 'codex', state: 'waiting', stateText: '等你回答', unread: true, stateStartedAt: iso(2 * 60e3), created: iso(9 * 60e3), usage: {} },
+    ]],
+    ['w1', [
+      { run: 'r-unseen', terminal: 't-unseen', ws: 'w1', title: '完成未看任务', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: iso(4 * 60e3), created: iso(8 * 60e3), usage: {} },
+      { run: 'r-seen', terminal: 't-seen', ws: 'w1', title: '已看完成任务', profile: 'claude', engine: 'claude', state: 'done', unread: false, stateStartedAt: iso(3 * 3600e3), created: iso(4 * 3600e3), usage: { model: 'claude-opus-4-6' } },
+      { run: 'r-err', terminal: 't-err', ws: 'w1', title: '出错任务', profile: 'codex', engine: 'codex', state: 'error', stateText: '上游出错', unread: true, stateStartedAt: iso(1 * 60e3), created: iso(7 * 60e3), usage: {} },
+    ]],
+  ]);
+  const ws0 = { id: 'w0', projectId: 'p0', name: 'Workspace Alpha', path: '/repo/alpha', roots: [] };
+  const ws1 = { id: 'w1', projectId: 'p1', name: 'Workspace Beta', path: '/repo/beta', roots: [] };
+  const app = {
+    wsId: (workspaces || [ws0, ws1])[0]?.id || 'w0',
+    ws: (workspaces || [ws0, ws1])[0] || ws0,
+    settings: { sidebarFollowOnPress: true },
+    projectLayout: { groups: [], pinnedWorkspaces: [...pinnedWorkspaces], pinnedProjects: [...pinnedProjects] },
+    projects: projects || [
+      { id: 'p0', name: 'Project Alpha', path: '/repo/alpha' },
+      { id: 'p1', name: 'Project Beta', path: '/repo/beta' },
+    ],
+    workspaces: workspaces || [ws0, ws1],
+    agentsByWs: agentsByWs || defaultAgents,
+    git: new Map(), restorePending: new Map(), ui: { ctx: 'root:/repo/alpha', selected: [] },
+  };
+  const liveLookup = (run) => {
+    for (const list of app.agentsByWs.values()) {
+      const found = list.find((x) => x.run === run);
+      if (found) return found;
+    }
+    return null;
+  };
+  const sandbox = {
+    ...dom, ...model, ...subagents, ...states, ...times, ...insight, app, console,
+    navigator: { platform: 'Linux' }, localStorage: dom.storage,
+    HostScopedMap: class extends HostScopedMap { constructor() { super(() => 'host'); } },
+    activeHostID: () => 'host', hostFocused: () => true, stampHost: (rows) => rows,
+    hostViews: () => hosts || [{ id: 'host', name: 'Local', kind: 'local', online: true }],
+    catalogOf: () => null, catalogIssue: () => null, authFailed: () => false, stateText: () => '', ageText: () => '',
+    ambiguousProjectNames: () => new Set(),
+    workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
+    cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
+    askText, unmanagedAgents, captureFocusTarget, findFocusTarget, createImeGuard, bindImeGuard,
+    unseenIn: (list) => unseenOf(list, liveLookup),
+    markSeen: async (list) => {
+      markSeenCalls.push(Array.from(list, (c) => c.run));
+      if (markSeenImpl) return markSeenImpl(list);
+      for (const c of list) c.unread = false;
+      return list.length;
+    },
+    toggleProjectPin: noop, projectPinItems: () => [],
+    count: (key) => { counts[key] = (counts[key] || 0) + 1; },
+    hydratePageState: noop, mirrorWrite: noop, deferRender: () => false,
+    setTimeout: () => 1, clearTimeout: noop, setInterval: () => 1, clearInterval: noop,
+    storageSlot: (base, host) => `${base}:${host}`, setRunTags: noop,
+    currentTerminalId: () => 't-work', terminalFocusPending: () => false, sshDrops: () => [],
+    rowDragEnded: () => false, startRowDrag: noop, showOnPress: noop,
+    sameHostID: (a, b) => a === b, isFocusedWs: (w) => w.id === app.wsId, workspaceSettling: () => false,
+    openTerminal: async (id, options) => { calls.push(['open', id, options.ws]); return true; },
+    focusPaths: (w) => w.roots.map((r) => r.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
+    hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (st) => st,
+    planOf: noop, continueChip: noop, scheduledText: noop,
+    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    externalSessionsGroup: () => dom.document.createElement('details'),
+    apiFor: () => ({ allTerminals: async () => [] }),
+    openFocusPicker: noop,
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(script(read('js/util.js')) + '\n' + script(statusSource) + '\n' + script(read('js/sidebar.js')) + `
+    let sideNode = null;
+    this.fixture = {
+      init: () => {
+        sideNode = h('aside#sidebar');
+        document.body.append(sideNode);
+        initSidebar(sideNode, { pick: (...args) => calls.push(args) });
+      },
+      render, bus,
+      getRoot: () => sideNode,
+      getTree: () => treeEl,
+      getSearch: () => searchEl,
+      getSidebarStyle, setSidebarStyle, toggleSidebarStyle,
+      getStatusFilter, setStatusFilter,
+      collapse: (id) => toggleWorkspace(id),
+      toggleProj: (id) => toggleProject(id),
+      setQuery: (value) => { q = value; searchEl.value = value; render(); },
+    };
+  `, Object.assign(context, { calls }), { filename: 'sidebar-dual-style.fixture.js' });
+  const fixture = sandbox.fixture;
+  fixture.bus.on('sidebar-style', (style) => styleEvents.push(style));
+  fixture.init();
+  fixture.render();
+  const reset = () => { created = 0; for (const k of Object.keys(counts)) delete counts[k]; };
+  return {
+    ...dom, ...fixture, app, counts, calls, markSeenCalls, styleEvents, reset,
+    get created() { return created; },
+    row: (id) => fixture.getTree().querySelector(`[data-id="agent:${id}"]`),
+    card: (ws) => fixture.getTree().querySelector(`[data-ws-card="${ws}"]`),
+  };
+}
+
+// ---------- 1. Pure model helpers ----------
+
+test('normalizeSidebarStyle defaults to persona and accepts classic / JSON-quoted values', () => {
+  assert.equal(model.SIDEBAR_STYLE_KEY, 'argo.sidebar.style');
+  assert.equal(model.normalizeSidebarStyle(null), 'persona');
+  assert.equal(model.normalizeSidebarStyle(undefined), 'persona');
+  assert.equal(model.normalizeSidebarStyle(''), 'persona');
+  assert.equal(model.normalizeSidebarStyle('persona'), 'persona');
+  assert.equal(model.normalizeSidebarStyle('classic'), 'classic');
+  assert.equal(model.normalizeSidebarStyle('"classic"'), 'classic');
+  assert.equal(model.normalizeSidebarStyle('unknown-theme'), 'persona');
+});
+
+test('matchesStatusFilter and summarizeSidebarCounts stay mutually consistent across all states', () => {
+  const now = Date.parse('2026-12-08T12:00:00Z');
+  const at = '2026-12-08T11:55:00Z';
+  const agentsByWs = new Map([
+    ['w0', [
+      { run: 'r1', terminal: 't1', ws: 'w0', state: 'working', stateStartedAt: at },
+      { run: 'r2', terminal: 't2', ws: 'w0', state: 'done', unread: true, stateStartedAt: at },
+      { run: 'r3', terminal: 't3', ws: 'w0', state: 'done', unread: false, stateStartedAt: at },
+      { run: 'r4', terminal: 't4', ws: 'w0', state: 'waiting', unread: true, stateStartedAt: at },
+      { run: 'r5', terminal: 't5', ws: 'w0', state: 'error', unread: true, stateStartedAt: at },
+      { run: 'r6', terminal: 't6', ws: 'w0', state: 'done', unread: true, endsAsking: '需要继续吗？', stateStartedAt: at },
+      { run: 'r7', terminal: 't7', ws: 'w0', state: 'done', unread: false, backgroundCommands: 2, stateStartedAt: at },
+    ]],
+  ]);
+  const counts = model.summarizeSidebarCounts([{ id: 'w0' }], agentsByWs, [], now);
+  assert.deepEqual(counts, { unseen: 1, working: 2, attention: 3 });
+
+  const rows = model.agentRows('w0', agentsByWs.get('w0'), [], now);
+  assert.deepEqual(rows.filter((r) => model.matchesStatusFilter(r, 'unseen')).map((r) => r.run), ['r2']);
+  assert.deepEqual(rows.filter((r) => model.matchesStatusFilter(r, 'working')).map((r) => r.run), ['r1', 'r7']);
+  assert.deepEqual(rows.filter((r) => model.matchesStatusFilter(r, 'attention')).map((r) => r.run), ['r4', 'r5', 'r6']);
+  assert.equal(rows.filter((r) => model.matchesStatusFilter(r, 'all')).length, 7);
+});
+
+test('rowTrailingSignal prioritizes urgent word > expiring cache > quiet recency age', () => {
+  assert.deepEqual(
+    model.rowTrailingSignal({ word: { text: '等你回答', tone: 'waiting' }, cache: '缓存 2 分', age: '5m' }),
+    { text: '等你回答', tone: 'waiting' },
+  );
+  assert.deepEqual(
+    model.rowTrailingSignal({ word: { text: '上游出错', tone: 'error' }, cache: '缓存 2 分', age: '1m' }),
+    { text: '上游出错', tone: 'error' },
+  );
+  assert.deepEqual(
+    model.rowTrailingSignal({ word: null, cache: '缓存 3 分', age: '5m' }),
+    { text: '缓存 3 分', tone: 'cache' },
+  );
+  assert.deepEqual(
+    model.rowTrailingSignal({ word: null, cache: '', age: '2h' }),
+    { text: '2h', tone: 'age' },
+  );
+  assert.equal(model.rowTrailingSignal({ word: null, cache: '', age: '' }), null);
+});
+
+// ---------- 2. Dual-style toggling, persistence, and DOM parity ----------
+
+test('dual-style sidebar defaults to persona, toggles cleanly to classic, persists to localStorage, and preserves DOM contracts', () => {
+  const p = createSidebarPage();
+  const root = p.getRoot();
+  const toggleBtn = root.querySelector('.sb-style-toggle');
+  assert.ok(toggleBtn, 'header contains style toggle button');
+  assert.equal(p.getSidebarStyle(), 'persona');
+  assert.equal(root.dataset.sidebarStyle, 'persona');
+  assert.equal(root.dataset.multiHost, 'false');
+  assert.equal(toggleBtn.querySelector('.sb-style-label').textContent, 'Persona');
+  assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2 个 Agent');
+
+  // Snapshot underlying treeitem DOM contracts in Persona mode.
+  const treeContract = () => p.getTree().querySelectorAll('[role="treeitem"]').map((n) => ({
+    id: n.dataset.id,
+    ws: n.dataset.ws || '',
+    kind: n.dataset.kind || '',
+    lvl: n.getAttribute('aria-level'),
+    selected: n.getAttribute('aria-selected'),
+    label: n.getAttribute('aria-label'),
+  }));
+  const personaContract = treeContract();
+
+  // Click toggle -> Classic mode.
+  toggleBtn.click();
+  assert.equal(p.getSidebarStyle(), 'classic');
+  assert.equal(root.dataset.sidebarStyle, 'classic');
+  assert.equal(p.storage.getItem(model.SIDEBAR_STYLE_KEY), 'classic');
+  assert.equal(toggleBtn.querySelector('.sb-style-label').textContent, '经典');
+  assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2 agents');
+  assert.deepEqual(p.styleEvents, ['classic']);
+
+  // Underlying treeitem DOM contracts are 100% identical in Classic and Persona!
+  const classicContract = treeContract();
+  assert.deepEqual(classicContract, personaContract, 'Persona and Classic expose identical treeitem DOM contracts');
+
+  // Re-opening a fresh sidebar restores persisted 'classic' from localStorage.
+  const reloaded = createSidebarPage({ initialStyle: p.storage.getItem(model.SIDEBAR_STYLE_KEY) });
+  assert.equal(reloaded.getSidebarStyle(), 'classic');
+  assert.equal(reloaded.getRoot().dataset.sidebarStyle, 'classic');
+
+  // Toggle back to Persona via API.
+  assert.equal(reloaded.toggleSidebarStyle(), 'persona');
+  assert.equal(reloaded.storage.getItem(model.SIDEBAR_STYLE_KEY), 'persona');
+  assert.equal(reloaded.getRoot().dataset.sidebarStyle, 'persona');
+
+  // W8 cache stays hot in both modes (0 element allocations on identical re-render).
+  for (const mode of ['persona', 'classic']) {
+    p.setSidebarStyle(mode);
+    p.reset();
+    p.render();
+    assert.equal(p.created, 0, `${mode}: identical re-render creates 0 DOM nodes`);
+    assert.ok((p.counts['patch.sidebarGroupKept'] || 0) >= 2, `${mode}: W8 group cache hits`);
+  }
+});
+
+// ---------- 3. Zero literal 'unknown' & signal-first trailing slot ----------
+
+test('empty model renders zero literal "unknown" in both Persona and Classic, while trailing slot surfaces urgent word or recency age', () => {
+  const p = createSidebarPage();
+  for (const mode of ['persona', 'classic']) {
+    p.setSidebarStyle(mode);
+    const waitRow = p.row('t-wait');
+    const unseenRow = p.row('t-unseen');
+    const workRow = p.row('t-work');
+    const errRow = p.row('t-err');
+    const seenRow = p.row('t-seen');
+
+    // Rows without a reported model have NO .agent-model and NO literal 'unknown'.
+    assert.equal(waitRow.querySelector('.agent-model'), null, `${mode}: empty model omits .agent-model`);
+    assert.equal(unseenRow.querySelector('.agent-model'), null);
+    assert.equal(waitRow.textContent.includes('unknown'), false, `${mode}: no literal "unknown"`);
+    assert.equal(unseenRow.textContent.includes('unknown'), false);
+
+    // Rows with a reported model still show shortened alias with exact title.
+    assert.equal(workRow.querySelector('.agent-model').textContent, 'sonnet 4.6');
+    assert.equal(workRow.querySelector('.agent-model').getAttribute('title'), 'claude-sonnet-4-6');
+    assert.equal(workRow.classList.contains('is-working'), true);
+
+    // Trailing signal slot carries urgent word > age.
+    assert.equal(waitRow.querySelector('.agent-trailing').dataset.tone, 'waiting');
+    assert.equal(waitRow.querySelector('.agent-trailing').textContent, '等你回答');
+    assert.equal(errRow.querySelector('.agent-trailing').dataset.tone, 'error');
+    assert.equal(errRow.querySelector('.agent-trailing').textContent, '上游出错');
+    assert.equal(seenRow.querySelector('.agent-trailing').dataset.tone, 'age');
+    assert.equal(seenRow.querySelector('.agent-trailing').textContent, '3h');
+  }
+});
+
+// ---------- 4. Quick status filters & transient expansion ----------
+
+test('quick status filters narrow tree with live counts, transiently expand collapsed workspaces, and reset on re-click / Esc / classic switch', () => {
+  const p = createSidebarPage({ pinnedWorkspaces: ['w1'] });
+  const root = p.getRoot();
+  const filterBar = root.querySelector('.sb-agent-filters');
+  assert.equal(filterBar.hidden, false);
+
+  // Collapse w1 before filtering to verify transient expansion leaves persisted collapse untouched.
+  p.collapse('w1');
+  assert.equal(p.row('t-unseen'), null);
+  assert.deepEqual(JSON.parse(p.storage.getItem('loom.sidebar.workspaces.collapsed:host')), ['w1']);
+
+  const pill = (id) => filterBar.querySelector(`[data-filter="${id}"]`);
+  assert.equal(pill('unseen').querySelector('.sb-agent-filter-count').textContent, '1');
+  assert.equal(pill('working').querySelector('.sb-agent-filter-count').textContent, '1');
+  assert.equal(pill('attention').querySelector('.sb-agent-filter-count').textContent, '2');
+  assert.equal(pill('pinned').querySelector('.sb-agent-filter-count').textContent, '1');
+
+  // Click 'unseen': transiently expands collapsed w1 and shows only t-unseen.
+  pill('unseen').click();
+  assert.equal(p.getStatusFilter(), 'unseen');
+  assert.equal(pill('unseen').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(p.getTree().querySelectorAll('.agent-row').map((r) => r.dataset.id), ['agent:t-unseen']);
+  assert.deepEqual(JSON.parse(p.storage.getItem('loom.sidebar.workspaces.collapsed:host')), ['w1'], 'persisted collapse state unchanged');
+
+  // W8 cache still hits under active status filter.
+  p.reset();
+  p.render();
+  assert.equal(p.created, 0, 'identical filtered render allocates 0 nodes');
+  assert.ok((p.counts['patch.sidebarGroupKept'] || 0) >= 1);
+
+  // Click 'attention': shows waiting (w0) and error (w1) across both workspaces.
+  pill('attention').click();
+  assert.deepEqual(p.getTree().querySelectorAll('.agent-row').map((r) => r.dataset.id), ['agent:t-wait', 'agent:t-err']);
+
+  // Click 'pinned': shows only pinned workspace w1 (and no duplicate pinned jump header).
+  pill('pinned').click();
+  assert.equal(p.getTree().querySelector('.pinned-head'), null);
+  assert.deepEqual(p.getTree().querySelectorAll('.ws-card').map((c) => c.dataset.wsCard), ['w1']);
+
+  // Re-clicking active pill resets to 'all' and restores w1's persisted collapse.
+  pill('pinned').click();
+  assert.equal(p.getStatusFilter(), 'all');
+  assert.equal(p.row('t-unseen'), null, 'saved collapse restored when filter resets');
+
+  // Esc in search resets active status filter.
+  pill('working').click();
+  assert.equal(p.getStatusFilter(), 'working');
+  p.dispatch(p.getSearch(), 'keydown', { key: 'Escape' });
+  assert.equal(p.getStatusFilter(), 'all');
+
+  // Switching to Classic resets active filter so Classic never hides rows behind hidden pills.
+  pill('working').click();
+  assert.equal(p.getStatusFilter(), 'working');
+  p.setSidebarStyle('classic');
+  assert.equal(p.getStatusFilter(), 'all');
+  assert.equal(filterBar.hidden, true);
+});
+
+// ---------- 5. One-click 「全部标为已看」 ----------
+
+test('Persona mark-all-seen bar calls markSeen on unseen-done cards only and hides once cleared', async () => {
+  const p = createSidebarPage();
+  const root = p.getRoot();
+  const seenBar = root.querySelector('.sb-agent-seen-bar');
+  const seenBtn = root.querySelector('.sb-agent-seen-btn');
+  const seenCount = root.querySelector('.sb-agent-seen-count');
+
+  assert.equal(seenBar.hidden, false);
+  assert.equal(seenCount.textContent, '1 个完成未看');
+
+  // Classic hides the bar.
+  p.setSidebarStyle('classic');
+  assert.equal(seenBar.hidden, true);
+  p.setSidebarStyle('persona');
+  assert.equal(seenBar.hidden, false);
+
+  // Clicking 「全部标为已看」 marks ONLY r-unseen (never r-wait, r-err, or r-work).
+  seenBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(p.markSeenCalls, [['r-unseen']]);
+  p.render();
+  assert.equal(seenBar.hidden, true, 'bar hides once all unseen-done cards are cleared');
+});
+
+// ---------- 6. Command palette, Part A relaxations & Part C chrome/tokens ----------
+
+test('command palette registers toggleSidebarStyle and Part A/C caps & tokens match spec', () => {
+  const mainSrc = read('js/main.js');
+  assert.match(mainSrc, /C\('toggleSidebarStyle',\s*'切换侧边栏风格（Persona \/ 经典）'/);
+
+  // Part A caps (backed by performance-model.js default high profile)
+  assert.equal(MAX_EDITOR_TABS, 32);
+  assert.equal(MAX_EDITOR_FRAMES, 24);
+  const quickOpenSrc = read('js/quick-open.js');
+  assert.match(quickOpenSrc, /export const LIST_TTL = performanceProfile\(DEFAULT_PERFORMANCE_MODE\)\.quickOpen\.listTtlMs;/);
+  assert.match(quickOpenSrc, /export const CACHE_MAX = performanceProfile\(DEFAULT_PERFORMANCE_MODE\)\.quickOpen\.cacheMax;/);
+
+  // Part A WebGL pressure handler: profile-driven via webglPressureBudget
+  assert.match(terminalSource, /webglPool\.setMax\(webglPressureBudget\(level,\s*\{\s*mode,\s*shown\s*\}\)\);/);
+  const chatCss = read('css/agent-chat.css');
+  assert.match(chatCss, /\.agent-chat\s*\{[^}]*background:\s*var\(--chat-surface\);/);
+  assert.match(chatCss, /\.chat-dock\s*\{[^}]*background:\s*var\(--chat-surface\);/);
+
+  // Part C: redundant trailing .bell removed from Agent tabs carrying .st, kept only for plain-shell EX1-06 tabs (!st)
+  assert.doesNotMatch(terminalSource, /isUnread \? icon\('bell', 'bell'\)/);
+  assert.match(terminalSource, /isUnread && !st \? icon\('bell', 'bell'\) : null/);
+  const appCss = read('css/app.css');
+  const lightCss = read('css/theme-light.css');
+  assert.match(appCss, /--chat-surface:\s*var\(--background\);/);
+  assert.match(lightCss, /--chat-surface:\s*var\(--pane\);/);
+  assert.match(appCss, /--pane-head-h:\s*32px;/);
+  assert.match(appCss, /\.tab \+ \.tab:not\(\[aria-selected="true"\]\):not\(:hover\)::after/);
+  // OR-008 color roles: stuck trailing badge uses --agent-working, cache uses --status-warn
+  assert.match(appCss, /\.agent-trailing\[data-tone="stuck"\]\s*\{\s*color:\s*var\(--agent-working\)/);
+  assert.match(appCss, /\.agent-trailing\[data-tone="cache"\]\s*\{\s*color:\s*var\(--status-warn\)/);
+});
+
+// ---------- 7. Adversarial regression tests (review audit) ----------
+
+test('Persona pinned filter ignores stale layout IDs and preserves pinned projects with 0 workspaces', () => {
+  const p = createSidebarPage({
+    projects: [
+      { id: 'p-empty', name: 'Empty Pinned Project', path: '/repo/empty' },
+      { id: 'p-other', name: 'Unpinned Project', path: '/repo/other' },
+    ],
+    workspaces: [
+      { id: 'w-other', projectId: 'p-other', name: 'Workspace Other', path: '/repo/other/w', roots: [] },
+    ],
+    agentsByWs: new Map(),
+    pinnedProjects: ['p-empty', 'p-deleted-stale', 'p-empty'],
+    pinnedWorkspaces: ['w-deleted-stale'],
+  });
+  const filterBar = p.getRoot().querySelector('.sb-agent-filters');
+  const pinnedPill = filterBar.querySelector('[data-filter="pinned"]');
+  assert.equal(filterBar.hidden, false);
+  assert.equal(pinnedPill.querySelector('.sb-agent-filter-count').textContent, '1', 'stale and duplicate pinned IDs do not inflate count');
+
+  pinnedPill.click();
+  assert.equal(p.getStatusFilter(), 'pinned');
+  const projectRows = p.getTree().querySelectorAll('.project-row').map((r) => r.dataset.id);
+  assert.deepEqual(projectRows, ['project:p-empty'], 'pinned empty project stays visible under 已固定 filter');
+});
+
+test('filter bar Esc key, Classic setStatusFilter guard, and cross-tab storage sync work consistently', () => {
+  const p = createSidebarPage();
+  const root = p.getRoot();
+  const filterBar = root.querySelector('.sb-agent-filters');
+  const workingBtn = filterBar.querySelector('[data-filter="working"]');
+
+  // Pressing Esc right after clicking a filter pill resets to all (matching button tooltip).
+  workingBtn.click();
+  assert.equal(p.getStatusFilter(), 'working');
+  p.dispatch(workingBtn, 'keydown', { key: 'Escape' });
+  assert.equal(p.getStatusFilter(), 'all');
+
+  // setStatusFilter in Classic refuses to arm a hidden filter.
+  p.setSidebarStyle('classic');
+  assert.equal(p.setStatusFilter('unseen'), 'all');
+  assert.equal(p.getStatusFilter(), 'all');
+
+  // Cross-tab storage event (including localStorage.clear() key === null) syncs style & emits bus event.
+  p.styleEvents.length = 0;
+  p.storage.removeItem(model.SIDEBAR_STYLE_KEY); // cleared -> defaults to persona
+  p.dispatch(p.window, 'storage', { key: null });
+  assert.equal(p.getSidebarStyle(), 'persona');
+  assert.deepEqual(p.styleEvents, ['persona']);
+
+  p.setStatusFilter('working');
+  p.storage.setItem(model.SIDEBAR_STYLE_KEY, 'classic');
+  p.dispatch(p.window, 'storage', { key: model.SIDEBAR_STYLE_KEY });
+  assert.equal(p.getSidebarStyle(), 'classic');
+  assert.equal(p.getStatusFilter(), 'all', 'cross-tab switch to Classic clears status filter');
+  assert.deepEqual(p.styleEvents, ['persona', 'classic']);
+});
+
+test('Persona mark-all-seen excludes non-sidebar/background cards and guards against rapid double-click', async () => {
+  const now = Date.now();
+  const iso = (d) => new Date(now - d).toISOString();
+  let releaseMark;
+  const markPromise = new Promise((resolve) => { releaseMark = resolve; });
+  const agents = new Map([
+    ['w0', [
+      { run: 'r-real', terminal: 't-real', ws: 'w0', title: '可见完成未看', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: iso(2 * 60e3), created: iso(5 * 60e3) },
+      { run: 'r-bg', terminal: 't-bg', ws: 'w0', title: '有后台命令', profile: 'claude', engine: 'claude', state: 'done', unread: true, backgroundCommands: 2, stateStartedAt: iso(2 * 60e3), created: iso(5 * 60e3) },
+      { run: 'r-noterm', terminal: '', ws: 'w0', title: '无终端历史卡片', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: iso(2 * 60e3), created: iso(5 * 60e3) },
+    ]],
+    ['w-deleted', [
+      { run: 'r-orphan', terminal: 't-orphan', ws: 'w-deleted', title: '已删工作区卡片', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: iso(2 * 60e3), created: iso(5 * 60e3) },
+    ]],
+  ]);
+  const p = createSidebarPage({
+    agentsByWs: agents,
+    markSeenImpl: async (list) => {
+      await markPromise;
+      for (const c of list) c.unread = false;
+      return list.length;
+    },
+  });
+  const root = p.getRoot();
+  const seenBtn = root.querySelector('.sb-agent-seen-btn');
+  const seenCount = root.querySelector('.sb-agent-seen-count');
+  assert.equal(seenCount.textContent, '1 个完成未看', 'only sidebar unread-done card is counted');
+
+  // Double-click while markSeen is in flight invokes markSeen once and disables button.
+  seenBtn.click();
+  assert.equal(seenBtn.disabled, true);
+  seenBtn.click();
+  assert.deepEqual(p.markSeenCalls, [['r-real']], 're-entrant second click ignored');
+  releaseMark();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(seenBtn.disabled, false);
+});
+
+test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ring) in both dark and light themes', () => {
+  const dark = tokenReader(darkRoot);
+  const light = tokenReader(lightRoot, dark);
+  for (const [mode, tok] of [['dark', dark], ['light', light]]) {
+    const sb = tok('worktree-sidebar');
+    const fg = tok('foreground');
+    const mf = tok('muted-foreground');
+    const scm = tok('sidebar-current-muted');
+    const ring = tok('ring');
+    const cardAct = colorMix(fg, 0.05, sb);
+    const rowHov = colorMix(fg, 0.06, cardAct);
+    const rowSel = colorMix(fg, 0.10, cardAct);
+    const pillPress = colorMix(fg, 0.08, sb);
+    const seenBg = colorMix(tok('agent-done'), 0.10, sb);
+
+    const textPairs = [
+      ['title-tail on sb', mf, sb],
+      ['title-tail on active card', mf, cardAct],
+      ['trailing age on sb', mf, sb],
+      ['trailing age on active card', mf, cardAct],
+      ['trailing age on hover row', scm, rowHov],
+      ['trailing age on selected row', scm, rowSel],
+      ['trailing stuck (agent-working) on selected row', tok('agent-working'), rowSel],
+      ['trailing cache (status-warn) on selected row', tok('status-warn'), rowSel],
+      ['trailing waiting badge on selected row', tok('agent-question-text'), colorMix(tok('agent-question'), 0.14, rowSel)],
+      ['trailing error badge on selected row', tok('agent-error-text'), colorMix(tok('agent-error'), 0.14, rowSel)],
+      ['filter unseen count on sb', tok('agent-done'), sb],
+      ['filter pressed count (inherited fg)', fg, pillPress],
+      ['seen-all button on seen bar', tok('agent-done'), seenBg],
+      ['seen-all count on seen bar', mf, seenBg],
+    ];
+    for (const [label, a, b] of textPairs) {
+      const r = contrastRatio(a, b);
+      assert.ok(r >= 4.5, `${mode} ${label}: ${r.toFixed(2)} < 4.5`);
+    }
+    for (const [label, bg] of [['active card', cardAct], ['selected row', rowSel], ['pressed pill', pillPress]]) {
+      const r = contrastRatio(ring, bg);
+      assert.ok(r >= 3.0, `${mode} focus ring on ${label}: ${r.toFixed(2)} < 3.0`);
+    }
+  }
+});
+
+test('vscode unloadIdle backs off on un-evictable dirty overflow instead of spinning at 0ms', async () => {
+  const vscodeSrc = read('js/vscode.js');
+  const start = vscodeSrc.indexOf('async function unloadIdle()');
+  const end = vscodeSrc.indexOf('function markHidden(f)');
+  assert.ok(start > 0 && end > start);
+  const timers = [];
+  const frames = new Map();
+  for (let i = 0; i < 18; i++) {
+    frames.set(`h|w|t${i}`, { url: `http://x/${i}`, iframe: { src: `http://x/${i}` }, wrap: { hidden: i !== 0 }, hiddenAt: i === 0 ? null : 1000 + i });
+  }
+  let dirtyCalls = 0;
+  const ctx = vm.createContext({
+    frames, shown: 'h|w|t0', closing: new Set(), reviews: new Set(), cleanUnloaded: new Set(),
+    shownAt: new Map(), unloadPolicy: { idleMs: Infinity, maxHidden: 16 }, unloadTimer: 0, unloading: false,
+    isLive: (f) => !!f.url && f.iframe.src !== 'about:blank',
+    unloadView: () => [...frames].map(([key, f]) => ({ key, live: true, shown: key === 'h|w|t0', review: false, hiddenAt: f.hiddenAt ?? Infinity, lastShown: 0 })),
+    frameDirty: async () => { dirtyCalls++; return true; }, // all dirty -> 0 evictable
+    planUnload: async () => [],
+    nextUnloadAt: () => Infinity,
+    evict: () => { throw new Error('must not evict dirty frame'); },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: () => {},
+  });
+  vm.runInContext(vscodeSrc.slice(start, end) + '\nthis.run = { unloadIdle, scheduleUnload };', ctx);
+  ctx.run.scheduleUnload();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 0, 'initial overflow check schedules immediately');
+  await ctx.run.unloadIdle();
+  assert.equal(timers.length, 2);
+  assert.ok(timers[1].ms >= 59000, `dirty overflow must back off instead of 0ms spin (got ${timers[1].ms}ms)`);
+});
+
+test('vscode ensureFrame exits silently without toast or orphan iframe if workspace switches during makeRoom(false)', async () => {
+  const vscodeSrc = read('js/vscode.js');
+  const start = vscodeSrc.indexOf('async function ensureFrame(');
+  const end = vscodeSrc.indexOf('function frameOpenError(');
+  assert.ok(start > 0 && end > start);
+  const frames = new Map([['h|w0|existing', { url: 'http://x/0' }]]);
+  const toasts = [];
+  let appended = 0;
+  const tab = { id: 't-new', title: 'New', context: 'root:/a', roots: ['/a'] };
+  const app = { wsId: 'w0', workspaces: [{ id: 'w0', roots: [{ path: '/a' }] }], ui: { codeHidden: false } };
+  const ctx = vm.createContext({
+    MAX_EDITOR_TABS: 32, MAX_EDITOR_FRAMES: 1,
+    frames, shown: null, app,
+    hasEditor: () => true, activeHostID: () => 'h', apiFor: () => ({}), clientFor: () => ({ leaf: true }),
+    allowed: () => true, frameKey: (h, w, t) => `${h}|${w}|${t.id}`,
+    state: () => ({ tabs: [tab] }),
+    makeRoom: async () => { app.wsId = 'w1'; return false; }, // workspace switched while awaiting room
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+    bodyEl: { append: () => { appended++; } },
+    h: () => ({ style: {} }),
+  });
+  vm.runInContext(vscodeSrc.slice(start, end) + '\nthis.ensureFrame = ensureFrame;', ctx);
+  const res = await ctx.ensureFrame(tab, 'w0');
+  assert.equal(res, null);
+  assert.deepEqual(toasts, [], 'no false frame-cap toast after workspace switch');
+  assert.equal(appended, 0, 'no orphan iframe mounted after workspace switch');
+  assert.equal(frames.size, 1);
+});

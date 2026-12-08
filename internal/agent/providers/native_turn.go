@@ -17,9 +17,18 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/perfmode"
 )
 
-const NativeTurnBytes = 2 << 20
+const (
+	NativeTurnBytes       = 2 << 20
+	nativeTurnStaleAge    = 12 * time.Hour
+	ecoNativeTurnStaleAge = 30 * time.Minute
+)
+
+func effectiveNativeTurnStaleAge() time.Duration {
+	return perfmode.Pick(nativeTurnStaleAge, ecoNativeTurnStaleAge)
+}
 
 var (
 	ephemeral1hNeedle = []byte("ephemeral_1h_")
@@ -119,7 +128,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 				continue
 			}
 			if old.mu.TryLock() {
-				stale := time.Since(old.used) > 30*time.Minute
+				stale := time.Since(old.used) > effectiveNativeTurnStaleAge()
 				old.mu.Unlock()
 				if stale {
 					delete(n.tails, k)

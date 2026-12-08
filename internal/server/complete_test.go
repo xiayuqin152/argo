@@ -386,16 +386,36 @@ func TestCompleteCacheHitAndInvalidation(t *testing.T) {
 		t.Fatalf("expected cache hit: calls=%d err=%v", calls.Load(), err)
 	}
 
+	// Still hits after 5s (well past the old 2s TTL) while stamps match, then misses past 30s TTL.
+	cache.mu.Lock()
+	for k, ent := range cache.entries {
+		ent.at = time.Now().Add(-5 * time.Second)
+		cache.entries[k] = ent
+	}
+	cache.mu.Unlock()
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 1 {
+		t.Fatalf("expected cache hit at 5s under 30s TTL: calls=%d err=%v", calls.Load(), err)
+	}
+	cache.mu.Lock()
+	for k, ent := range cache.entries {
+		ent.at = time.Now().Add(-completeCacheTTL - time.Second)
+		cache.entries[k] = ent
+	}
+	cache.mu.Unlock()
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 2 {
+		t.Fatalf("expected cache miss past 30s TTL: calls=%d err=%v", calls.Load(), err)
+	}
+
 	// Creating a new file in cwd invalidates via cwd directory stamp.
 	write(t, filepath.Join(repo, "b.go"), "x")
 	f3, _, err := cache.listWith(context.Background(), repo, false, listFn)
-	if err != nil || calls.Load() != 2 || !slices.Contains(f3, "b.go") {
+	if err != nil || calls.Load() != 3 || !slices.Contains(f3, "b.go") {
 		t.Fatalf("cwd mutation should invalidate: calls=%d files=%q err=%v", calls.Load(), f3, err)
 	}
 
 	// Staging updates .git/index and invalidates.
 	git(t, repo, "add", "b.go")
-	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 3 {
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 4 {
 		t.Fatalf(".git/index mutation should invalidate: calls=%d err=%v", calls.Load(), err)
 	}
 
@@ -404,7 +424,7 @@ func TestCompleteCacheHitAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(repo, 0700) })
-	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 4 {
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 5 {
 		t.Fatalf("chmod should invalidate: calls=%d err=%v", calls.Load(), err)
 	}
 
@@ -413,7 +433,7 @@ func TestCompleteCacheHitAndInvalidation(t *testing.T) {
 	t.Cleanup(func() { completeMaxFiles = oldMax })
 	completeMaxFiles = 1
 	_, partial, err := cache.listWith(context.Background(), repo, false, listFn)
-	if err != nil || !partial || calls.Load() != 5 {
+	if err != nil || !partial || calls.Load() != 6 {
 		t.Fatalf("completeMaxFiles change should miss cache: calls=%d partial=%v err=%v", calls.Load(), partial, err)
 	}
 	completeMaxFiles = oldMax

@@ -76,4 +76,21 @@ final class PortForwardingTests: XCTestCase {
         table.removeAll()
         XCTAssertTrue(table.isEmpty)
     }
+
+    func testDefaultIdleTimeoutKeepsIdleForwardsAliveForTwelveHours() throws {
+        XCTAssertEqual(PortForwardTable.idleTimeout, 12 * 60 * 60)
+        let clock = Clock()
+        let table = PortForwardTable(now: { clock.now }, allocate: { taken in
+            for port in 40_000...65_535 where !taken.contains(port) { return port }
+            return nil
+        })
+        let local = try XCTUnwrap(table.reserve(3000))
+        clock.now.addTimeInterval(12 * 60 * 60 - 60)
+        XCTAssertTrue(table.reap().isEmpty, "forwarded preview must stay alive well past 5 minutes")
+        XCTAssertEqual(table.localPort(for: 3000), local)
+        clock.now.addTimeInterval(60)
+        let reaped = table.reap()
+        XCTAssertEqual(reaped.map(\.remotePort), [3000])
+        XCTAssertTrue(table.isEmpty)
+    }
 }

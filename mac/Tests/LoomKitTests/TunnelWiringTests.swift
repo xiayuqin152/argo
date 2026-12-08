@@ -348,4 +348,16 @@ extension TunnelWiringTests {
         let callbackBody = String(finish[contentProcessed...])
         XCTAssertTrue(callbackBody.contains("guard !closed else { return }"))
     }
+
+    func testWarmPoolFollowsPerformanceModeAndSupportsLiveUpdate() throws {
+        let warmCfg = try LoomSource.slice(source, from: "private func warmPoolConfig(for mode: PerformanceMode)", to: "private var control:")
+        XCTAssertTrue(source.contains("public static let warmStreams = 8"))
+        XCTAssertTrue(warmCfg.contains("config.target = Self.warmStreams"))
+        XCTAssertTrue(warmCfg.contains("config.maxAge = mode.warmPoolMaxAge"))
+        XCTAssertTrue(warmCfg.contains("config.idleTarget = mode.warmPoolIdleTarget"))
+        XCTAssertTrue(warmCfg.contains("config.idleAfter = mode.warmPoolIdleAfter"))
+        XCTAssertTrue(source.contains("public func setPerformanceMode(_ mode: PerformanceMode)"))
+        XCTAssertTrue(source.contains("self.forwardTable.idleTimeout = mode.portForwardIdleTimeout"))
+        XCTAssertTrue(source.contains("self.warmPool.updateConfig(self.warmPoolConfig(for: mode))"))
+    }
 }

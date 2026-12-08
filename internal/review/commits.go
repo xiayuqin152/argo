@@ -2,6 +2,7 @@ package review
 
 import (
 	"bufio"
+	"container/list"
 	"context"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/gitx"
+	"loom/internal/perfmode"
 )
 
 // The commits a run made (FT87-01, docs/api.md「本趟提交」).
@@ -65,13 +67,18 @@ type reflogEntry struct {
 	old                  string // HEAD before this entry ("" for the oldest read)
 }
 
-// reflogs caches each git directory's parsed reflog by its file's stamp.
+// reflogs caches each git directory's parsed reflog by its file's stamp in a
+// bounded LRU so hitting the cap evicts only the oldest entries instead of
+// flushing hot repositories simultaneously.
 var reflogs = struct {
 	sync.Mutex
-	by map[string]reflogCached
-}{by: map[string]reflogCached{}}
+	by    map[string]*reflogCached
+	order list.List // MRU at Front, LRU at Back
+}{by: map[string]*reflogCached{}}
 
 type reflogCached struct {
+	key       string
+	elem      *list.Element
 	mod, size int64
 	log       reflogRead
 }
@@ -84,7 +91,19 @@ type reflogRead struct {
 	next    time.Time
 }
 
-const maxReflogCache = 128
+const (
+	defaultReflogCache = 1024
+	ecoReflogCache     = 128
+)
+
+var maxReflogCache = defaultReflogCache
+
+func effectiveReflogCache() int {
+	if maxReflogCache == defaultReflogCache {
+		return perfmode.Pick(defaultReflogCache, ecoReflogCache)
+	}
+	return maxReflogCache
+}
 
 // reflogAction maps a reflog subject ("commit (amend): msg") to the kinds a
 // run's commits are; ok false for checkouts, resets, rebases, fast-forwards…
@@ -161,10 +180,13 @@ func readReflog(ctx context.Context, repo, gitDir string) (reflogRead, error) {
 	if statErr == nil {
 		reflogs.Lock()
 		c, ok := reflogs.by[logFile]
-		reflogs.Unlock()
 		if ok && c.mod == info.ModTime().UnixNano() && c.size == info.Size() {
-			return c.log, nil
+			reflogs.order.MoveToFront(c.elem)
+			log := c.log
+			reflogs.Unlock()
+			return log, nil
 		}
+		reflogs.Unlock()
 	} else if os.IsNotExist(statErr) {
 		return reflogRead{}, nil // no reflog (core.logAllRefUpdates off, or no commit yet)
 	}
@@ -206,10 +228,34 @@ func readReflog(ctx context.Context, repo, gitDir string) (reflogRead, error) {
 	}
 	if statErr == nil {
 		reflogs.Lock()
-		if len(reflogs.by) >= maxReflogCache {
-			clear(reflogs.by)
+		if existing, ok := reflogs.by[logFile]; ok {
+			existing.mod = info.ModTime().UnixNano()
+			existing.size = info.Size()
+			existing.log = read
+			reflogs.order.MoveToFront(existing.elem)
+		} else {
+			limit := effectiveReflogCache()
+			if limit < 1 {
+				limit = 1
+			}
+			for len(reflogs.by) >= limit {
+				back := reflogs.order.Back()
+				if back == nil {
+					break
+				}
+				ev := back.Value.(*reflogCached)
+				reflogs.order.Remove(back)
+				delete(reflogs.by, ev.key)
+			}
+			ent := &reflogCached{
+				key:  logFile,
+				mod:  info.ModTime().UnixNano(),
+				size: info.Size(),
+				log:  read,
+			}
+			ent.elem = reflogs.order.PushFront(ent)
+			reflogs.by[logFile] = ent
 		}
-		reflogs.by[logFile] = reflogCached{info.ModTime().UnixNano(), info.Size(), read}
 		reflogs.Unlock()
 	}
 	return read, nil

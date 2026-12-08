@@ -27,8 +27,9 @@ public struct ForwardedPort: Equatable, Sendable {
 }
 
 public final class PortForwardTable: @unchecked Sendable {
-    /// How long an unused forward stays open. The Tunnel sweeps periodically.
-    public static let idleTimeout: TimeInterval = 300
+    /// How long an unused forward stays open (`.high`: 12 hours; `.eco`: 5 minutes).
+    public static let idleTimeout: TimeInterval = PerformanceMode.default.portForwardIdleTimeout
+    public static func idleTimeout(for mode: PerformanceMode) -> TimeInterval { mode.portForwardIdleTimeout }
 
     private struct Entry {
         let localPort: Int
@@ -39,7 +40,7 @@ public final class PortForwardTable: @unchecked Sendable {
     private var byRemote: [Int: Entry] = [:]
     private let allocate: (Set<Int>) -> Int?
     private let now: () -> Date
-    public let idleTimeout: TimeInterval
+    public var idleTimeout: TimeInterval
 
     /// `allocate` receives every local port already in use by this table and
     /// must return a free loopback port, or nil when none can be bound.

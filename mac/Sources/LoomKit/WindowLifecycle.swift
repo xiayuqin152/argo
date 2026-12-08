@@ -32,19 +32,30 @@ public enum WindowPlacement {
 
 /// MAC-10: a closed host window is put away instead of torn down for a
 /// while, so opening it again shows the same page at once (no reload, no
-/// terminal reconnects). The window still ends after `keep`, on memory
-/// pressure, on Quit and on 「重新载入」.
+/// terminal reconnects). The window still ends after `keep`, on sustained
+/// critical memory pressure, on Quit and on 「重新载入」.
 public enum WindowRetention {
-    /// Ten minutes: long enough for "close it, come back after a coffee".
-    public static let keep: TimeInterval = 10 * 60
+    /// Default retention duration (`.high`: 24 hours; `.eco`: 10 minutes).
+    public static let keep: TimeInterval = PerformanceMode.default.windowRetentionKeep
+
+    public static func keep(for mode: PerformanceMode) -> TimeInterval {
+        mode.windowRetentionKeep
+    }
 
     public enum CloseAction: Equatable { case hide, close }
 
     /// `forced`: the shell itself closes it (Quit, host removed, rebuild,
     /// retention ended). A full-screen window owns its own Space; hiding it
     /// would leave an empty Space behind, so it closes as before. A page that
-    /// never loaded has nothing worth keeping.
-    public static func onClose(forced: Bool, fullScreen: Bool, pageLoaded: Bool, memoryPressure: Bool) -> CloseAction {
-        forced || fullScreen || !pageLoaded || memoryPressure ? .close : .hide
+    /// never loaded has nothing worth keeping. In `.high` mode transient
+    /// `.warning` pressure hides normally (only `.critical` closes); in `.eco`
+    /// mode any non-normal pressure closes immediately.
+    public static func onClose(forced: Bool, fullScreen: Bool, pageLoaded: Bool,
+                               memoryPressure: MemoryPressureLevel,
+                               mode: PerformanceMode = .default) -> CloseAction {
+        let pressureClose = mode.closeHiddenWindowOnWarning
+            ? memoryPressure != .normal
+            : memoryPressure == .critical
+        return forced || fullScreen || !pageLoaded || pressureClose ? .close : .hide
     }
 }

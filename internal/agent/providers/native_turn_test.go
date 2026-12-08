@@ -528,3 +528,43 @@ func TestNativeTurnsOversizedTailRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeTurnsStaleRetention12h(t *testing.T) {
+	sKeep, addKeep := nativeTurnFixture(t, "claude")
+	sOld, addOld := nativeTurnFixture(t, "claude")
+	sNew, addNew := nativeTurnFixture(t, "claude")
+	rec := func(id string) map[string]any {
+		return map[string]any{"type": "assistant", "uuid": "a-" + id, "sessionId": id, "timestamp": "2026-11-12T00:00:00Z", "message": map[string]any{"role": "assistant", "content": "ok", "stop_reason": "end_turn"}}
+	}
+	addKeep(rec(sKeep.ID))
+	addOld(rec(sOld.ID))
+	addNew(rec(sNew.ID))
+
+	var tails NativeTurns
+	if _, err := tails.Snapshot(context.Background(), sKeep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tails.Snapshot(context.Background(), sOld); err != nil {
+		t.Fatal(err)
+	}
+	kKeep := sKeep.Engine + "\x00" + sKeep.ID + "\x00" + sKeep.Transcript
+	kOld := sOld.Engine + "\x00" + sOld.ID + "\x00" + sOld.Transcript
+	tails.mu.Lock()
+	tails.tails[kKeep].used = time.Now().Add(-time.Hour)
+	tails.tails[kOld].used = time.Now().Add(-nativeTurnStaleAge - time.Minute)
+	tails.mu.Unlock()
+
+	if _, err := tails.Snapshot(context.Background(), sNew); err != nil {
+		t.Fatal(err)
+	}
+	tails.mu.Lock()
+	_, keepExists := tails.tails[kKeep]
+	_, oldExists := tails.tails[kOld]
+	tails.mu.Unlock()
+	if !keepExists {
+		t.Fatal("external native turn idle for 1h was evicted early under 12h threshold")
+	}
+	if oldExists {
+		t.Fatal("external native turn idle past 12h was not evicted")
+	}
+}

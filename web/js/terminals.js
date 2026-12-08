@@ -73,7 +73,7 @@ import { contextOf, contextRoots, contextExists, contextLabel, focusPaths } from
 import { hasCap, CAP } from './caps.js';
 import { TermFlow } from './termflow.js';
 import { TermBatch } from './termbatch.js';
-import { TermPool, pressureBudget } from './termpool.js';
+import { TermPool, termPoolMax, pressureBudget, webglPressureBudget } from './termpool.js';
 import { nextBackground } from './termconnect-model.js';
 import { uiStatus, attention, isUnread, stateLabel } from './agentstate.js';
 import { markAgentSeen, markTerminalSeen } from './agent-seen.js';
@@ -366,7 +366,7 @@ export function watchSetup(worktree, onChange) {
 // The pool outlives workspace switches (parked panes keep their sockets), so its
 // keys name the host too.
 const poolKey = (id, hostID = activeHostID()) => resourceKey(hostID, 'terminal', id);
-const pool = new TermPool({ release: (p) => { if (panes.bound(p.hostID).get(p.key) === p) p.release(); else p.dispose(); } });
+const pool = new TermPool({ max: termPoolMax(app.settings.performanceMode), release: (p) => { if (panes.bound(p.hostID).get(p.key) === p) p.release(); else p.dispose(); } });
 let floating = null, floatingLoaded = false;
 const isFloating = (p) => floating?.owns(p) || false;
 const viewPanes = () => [...new Set([...panes.values(), ...(floating?.pane ? [floating.pane] : [])])];
@@ -4838,7 +4838,7 @@ function renderTabs() {
       rm && !ren ? h('span.tab-remote', { title: rm.title, 'aria-hidden': 'true' }, rm.short) : null,
       link ? tabLinkState(link) : null,
       keys.length > 1 ? h('span.n', { 'aria-hidden': 'true' }, `×${keys.length}`) : null,
-      isUnread ? icon('bell', 'bell') : null,
+      isUnread && !st ? icon('bell', 'bell') : null,
       h('button.close', { type: 'button', tabindex: '-1', 'aria-label': '关闭标签', title: '关闭标签', onclick: (e) => { e.stopPropagation(); holdTabWidth(); closeTab(tab.id); } }, icon('x')));
     if (ren) ren.focusPending = false;
     // Everything that can move a tab in the strip. Only a change here needs
@@ -8086,18 +8086,28 @@ bus.on('settings', (s) => {
   for (const btn of document.querySelectorAll(PANE_CLOSE_SEL)) btn.title = title;
 });
 export const termPool = pool; // e2e and settings: budget, live instances
+export const termWebglPool = webglPool;
 // MAC-11: the Mac shell forwards macOS memory pressure. Hidden terminals
 // beyond the lowered budget give back their xterm (their output stays in
-// ptyd and replays when shown); the budget returns at "normal".
+// ptyd and replays when shown); the budget returns at "normal", and switching
+// performanceMode immediately re-applies live TermPool & WebGL budgets.
+let lastPressureLevel = 'normal';
+function applyPoolBudgets(level = lastPressureLevel, { log = false } = {}) {
+  const mode = app.settings.performanceMode;
+  const before = pool.live().length;
+  const shown = shownPanes().length;
+  pool.setMax(pressureBudget(level, { mode, shown }));
+  webglPool.setMax(webglPressureBudget(level, { mode, shown }));
+  if (log && level !== 'normal') console.info(`memory pressure ${level} (${mode}): xterm budget ${pool.max}, webgl budget ${webglPool.max}, released ${Math.max(0, before - pool.live().length)}`);
+}
+bus.on('performance-mode', () => applyPoolBudgets());
+bus.on('settings', () => applyPoolBudgets());
 window.addEventListener('loom:native', (e) => {
   if (e.detail?.type !== 'memoryPressure') return;
   const level = e.detail.level;
   if (!['normal', 'warning', 'critical'].includes(level)) return;
-  const before = pool.live().length;
-  const shown = shownPanes().length;
-  pool.setMax(pressureBudget(level, { shown }));
-  webglPool.setMax(level === 'normal' ? WEBGL_MAX : Math.max(shown, level === 'critical' ? Math.ceil(WEBGL_MAX / 4) : Math.ceil(WEBGL_MAX / 2)));
-  if (level !== 'normal') console.info(`memory pressure ${level}: xterm budget ${pool.max}, webgl budget ${webglPool.max}, released ${Math.max(0, before - pool.live().length)}`);
+  lastPressureLevel = level;
+  applyPoolBudgets(level, { log: true });
 });
 // A rename of a hand-started CLI made in another window. It arrives on the
 // existing Agent event push, so this window's tab and sidebar apply the same
