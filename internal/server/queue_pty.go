@@ -221,6 +221,9 @@ type target struct {
 	engine string
 	// hold is why nothing may be written at all ("" when writing is safe).
 	hold string
+	// awaitingViewer distinguishes a live protected launch waiting for viewer
+	// confirmation from a dead/exited terminal hold so when:"auto" can queue.
+	awaitingViewer bool
 	// session is the run's current native conversation and userAt its
 	// latest genuine user prompt (native user turns, harness envelopes
 	// such as slash commands excluded).
@@ -251,14 +254,20 @@ func noHooks(engine string) bool { return engine != "claude" && engine != "codex
 // errNotAtPrompt is a write refused right before the paste: a CLI without
 // hooks left its input box, or Claude Code / Codex shows a dialog. Nothing
 // was written.
-type errNotAtPrompt struct{ msg string }
+type errNotAtPrompt struct {
+	msg    string
+	dialog bool
+}
 
 func (e errNotAtPrompt) Error() string { return e.msg }
 
 // errNoEnter is a paste whose Enter was not sent: the draft of a CLI without
 // hooks was no longer in its input box, or a dialog took the screen of
 // Claude Code / Codex.
-type errNoEnter struct{ msg string }
+type errNoEnter struct {
+	msg    string
+	dialog bool
+}
 
 func (e errNoEnter) Error() string { return e.msg }
 
@@ -293,6 +302,7 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 		return t, nil
 	}
 	if info.AwaitingViewer {
+		t.awaitingViewer = true
 		t.hold = "终端页面或 CLI 启动尚未确认，消息保留"
 		return t, nil
 	}
@@ -321,7 +331,7 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 	if err := store.Read(run, "runtime.json", &rt); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return t, err
 	}
-	if rt.Exited != nil {
+	if rt.Exited != nil && (rt.LaunchID == "" || m.LaunchID == "" || rt.LaunchID == m.LaunchID) {
 		t.hold = "Agent 已退出"
 	}
 	return t, nil
@@ -437,14 +447,63 @@ func (h *queueHub) codexInputBoxOpen(t target) bool {
 // than holding the queue forever. The loop looks again every QueueEvery, so
 // the message goes out once the draft is sent or cleared.
 func (h *queueHub) draftHold(t target) string {
+	return h.draftHoldWithRepaint(t, true)
+}
+
+func (h *queueHub) draftHoldView(t target) string {
+	return h.draftHoldWithRepaint(t, false)
+}
+
+func (h *queueHub) draftHoldWithRepaint(t target, allowRepaint bool) string {
 	if t.engine != "claude" && t.engine != "codex" {
 		return ""
 	}
 	screen, err := resumeScreen(h.s, t.info.ID)
-	if err != nil || !providers.ComposerDraft(t.engine, screen.Lines, screen.CursorX, screen.CursorY) {
+	if err != nil {
 		return ""
 	}
+	hasDraft := providers.ComposerDraftFull(t.engine, screen.Lines, screen.CursorX, screen.CursorY, screen.CursorHidden, screen.DimRows)
+	if !hasDraft {
+		return ""
+	}
+	if allowRepaint {
+		if fresh, ok := h.s.repaintAndRescreen(t.info.ID, screen); ok {
+			if !providers.ComposerDraftFull(t.engine, fresh.Lines, fresh.CursorX, fresh.CursorY, fresh.CursorHidden, fresh.DimRows) {
+				return ""
+			}
+		}
+	}
 	return "终端输入框里有你还没发出的内容；发出或清空后再自动送达"
+}
+
+// errorChatPromptIdle confirms that a live managed Claude/Codex terminal in
+// state.Error is currently sitting cleanly at an idle, dialog-free prompt so
+// an interactive Chat UI send can resume the conversation directly.
+func (h *queueHub) errorChatPromptIdle(t target) bool {
+	if t.hold != "" || !t.info.Alive || t.info.AwaitingViewer || t.info.ID == "" {
+		return false
+	}
+	if t.engine != "claude" && t.engine != "codex" {
+		return false
+	}
+	screen, err := resumeScreen(h.s, t.info.ID)
+	if err != nil {
+		return false
+	}
+	if screenNeedsRepaint(t.engine, screen) {
+		if fresh, ok := h.s.repaintAndRescreen(t.info.ID, screen); ok {
+			screen = fresh
+		}
+	}
+	if providers.DialogShown(t.engine, screen.Lines) || (t.engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
+		return false
+	}
+	if providers.ComposerRunning(t.engine, screen.Lines, screen.CursorY) {
+		return false
+	}
+	return providers.ComposerAtPrompt(t.engine, screen.Lines, screen.CursorY) ||
+		(t.engine == "claude" && providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows)) ||
+		(t.engine == "codex" && providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows))
 }
 
 // nativeHold is why a submitted message may not be handed to the Agent's own
@@ -494,7 +553,7 @@ func (h *queueHub) permissionShown(t target) bool {
 	return err == nil && providers.ClaudePermissionShown(screen.Lines)
 }
 
-func (h *queueHub) screenDialogBlock(t target, hooked bool) (perm, dialog bool) {
+func (h *queueHub) screenDialogBlock(t target, hooked, allowRepaint bool) (perm, dialog bool) {
 	if t.engine != "claude" && !hooked {
 		return false, false
 	}
@@ -504,6 +563,12 @@ func (h *queueHub) screenDialogBlock(t target, hooked bool) (perm, dialog bool) 
 	}
 	perm = t.engine == "claude" && providers.ClaudePermissionShown(screen.Lines)
 	dialog = hooked && providers.DialogShown(t.engine, screen.Lines)
+	if allowRepaint && (perm || dialog) && screenNeedsRepaint(t.engine, screen) {
+		if fresh, ok := h.s.repaintAndRescreen(t.info.ID, screen); ok {
+			perm = t.engine == "claude" && providers.ClaudePermissionShown(fresh.Lines)
+			dialog = hooked && providers.DialogShown(t.engine, fresh.Lines)
+		}
+	}
 	return perm, dialog
 }
 
@@ -559,12 +624,12 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		// Paste-only items (submit=false, such as paste-image or dropped file
 		// paths) are meant to append into the user's active input box.
 		if hold := h.draftHold(t); hold != "" {
-			return markNotSent(errNotAtPrompt{hold})
+			return markNotSent(errNotAtPrompt{msg: hold})
 		}
 	}
 	if noHooks(t.engine) {
 		if wait := h.promptWaitFor(t, true, !it.Submit); wait != "" {
-			return markNotSent(errNotAtPrompt{wait})
+			return markNotSent(errNotAtPrompt{msg: wait})
 		}
 	}
 	hooked := !noHooks(t.engine)
@@ -572,10 +637,10 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 	// Code / Codex the state rules miss the ones without a native record
 	// (Codex approvals). A CLI without hooks is only typed into at its
 	// recognised empty box, checked above and before the Enter.
-	if perm, dialog := h.screenDialogBlock(t, hooked); perm {
+	if perm, dialog := h.screenDialogBlock(t, hooked, true); perm {
 		return markNotSent(errDialog)
 	} else if dialog {
-		return markNotSent(errNotAtPrompt{dialogWait})
+		return markNotSent(errNotAtPrompt{msg: dialogWait, dialog: true})
 	}
 	var mark *pastedMark
 	if it.Submit {
@@ -631,16 +696,16 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		time.Sleep(h.s.timing.enterDelay(t.engine))
 		if noHooks(t.engine) {
 			if wait := h.s.noHookEnterWait(t.prompt, t.name, termID, it.Text); wait != "" {
-				return markMaybeSent(errNoEnter{wait + "；在终端里处理后自己按回车"})
+				return markMaybeSent(errNoEnter{msg: wait + "；在终端里处理后自己按回车"})
 			}
 		}
-		if perm, dialog := h.screenDialogBlock(t, hooked); perm {
+		if perm, dialog := h.screenDialogBlock(t, hooked, false); perm {
 			if err := q.keepPasted(t.run, it, mark); err != nil {
 				return markMaybeSent(err)
 			}
 			return errPasted
 		} else if dialog {
-			return markMaybeSent(errNoEnter{dialogNoEnter})
+			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
 		}
 		if it.Target != nil {
 			if err := h.checkIdentity(t, it); err != nil {
@@ -650,7 +715,19 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
 			return markMaybeSent(err)
 		}
-		q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+		if t.engine == "codex" && isCodexClearCommand(it.Text) {
+			session := t.session
+			if session == "" && t.manifest.ID != "" {
+				session = providers.LiveCodexThread(t.manifest)
+			}
+			if session != "" {
+				q.codexClearedSession = session
+				q.codexClearedLaunch = t.manifest.LaunchID
+			}
+			q.doc.SubmittedAt, q.doc.SubmittedRev = time.Time{}, ""
+		} else {
+			q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+		}
 	}
 	q.doc.Notice = ""
 	return nil
@@ -743,7 +820,7 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 			return true, q.pastedOut(t.run, it, edited)
 		}
 	}
-	if perm, dialog := h.screenDialogBlock(t, true); perm || dialog {
+	if perm, dialog := h.screenDialogBlock(t, true, true); perm || dialog {
 		return false, markNotSent(errDialog)
 	}
 	screen, err := resumeScreen(h.s, t.info.ID)
@@ -855,6 +932,20 @@ func (e errHeld) Error() string { return e.msg }
 // waits on a question or permission prompt (AG-03).
 const waitingRefusal = "Agent 正在等你回答，请先回答或改为排队"
 
+// exited reports whether t's hold comes from an exited/dead CLI or terminal
+// rather than a live awaitingViewer startup hold.
+func (t target) exited() bool {
+	return t.hold != "" && !(t.awaitingViewer && t.info.Alive)
+}
+
+func holdErr(t target, msg string) error {
+	err := error(errHeld{msg})
+	if t.exited() {
+		return withCode(err, "terminal_exited")
+	}
+	return err
+}
+
 // nowHold is why an explicit immediate write is refused ("" to write): the
 // terminal no longer runs the Agent, or the Agent waits on the user.
 func nowHold(t target) string {
@@ -865,6 +956,16 @@ func nowHold(t target) string {
 		return waitingRefusal
 	}
 	return ""
+}
+
+func nowHoldErr(t target) error {
+	if t.hold != "" {
+		return holdErr(t, t.hold+"，没有写入")
+	}
+	if t.view.State == state.Waiting {
+		return errHeld{waitingRefusal}
+	}
+	return nil
 }
 
 // heldNow reports the interrupt hold; q is locked. Deliver reads it for

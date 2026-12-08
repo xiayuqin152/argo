@@ -483,16 +483,38 @@ test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch at
   assert.equal(f.chat.interjectBtn.hidden, true);
   assert.equal(f.chat.interruptSendBtn.hidden, true);
 
-  // Working (Claude): 插话 (steer) + 打断并发送 (interrupt) visible.
+  // Working (Claude, default 'cli' mode + empty queue): Enter steers by default,
+  // secondary button offers 排队 (queue), plus 打断并发送 (interrupt) and enterModeBtn toggle.
   f.cards.get('run-1').state = 'working';
   f.chat.input.value = 'steer this turn';
   f.chat.updateComposer();
   f.chat.renderQuestion();
+  assert.equal(f.chat.enterModeBtn.hidden, false);
+  assert.equal(f.chat.enterModeBtn.textContent, 'Enter：发给 CLI');
   assert.equal(f.chat.interjectBtn.hidden, false);
-  assert.equal(f.chat.interjectBtn.textContent, '插话');
+  assert.equal(f.chat.interjectBtn.textContent, '排队');
+  assert.equal(f.chat.interjectBtn.dataset.when, 'queue');
   assert.equal(f.chat.interjectBtn.disabled, false);
   assert.equal(f.chat.interruptSendBtn.hidden, false);
   assert.equal(f.chat.interruptSendBtn.disabled, false);
+  assert.match(f.chat.keyboardHint.textContent, /Enter 发给 CLI.*排队/);
+
+  // Bare Enter while working (default 'cli' mode + empty queue) sends when: 'steer'.
+  f.setDeliverResult({ ok: true, steered: true, delivered: true });
+  f.dispatch(f.chat.input, 'keydown', { key: 'Enter' });
+  await flush();
+  assert.equal(f.delivered.at(-1).when, 'steer');
+  assert.equal(f.chat.pending.at(-1).kind, 'steered');
+  assert.equal(f.chat.pending.at(-1).status, '已插话 · 等待 Agent 看到');
+
+  // Toggling workingEnterMode to 'queue' restores Enter -> auto/queue and secondary button -> 插话 (steer).
+  f.chat.toggleWorkingEnterMode();
+  assert.equal(f.chat.enterModeBtn.textContent, 'Enter：排队');
+  f.chat.input.value = 'steer via shortcut';
+  f.chat.updateComposer();
+  f.chat.renderQuestion();
+  assert.equal(f.chat.interjectBtn.textContent, '插话');
+  assert.equal(f.chat.interjectBtn.dataset.when, 'steer');
   assert.match(f.chat.keyboardHint.textContent, /插话/);
 
   // Mod+Shift+Enter while working sends when: 'steer'.
@@ -502,6 +524,7 @@ test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch at
   assert.equal(f.delivered.at(-1).when, 'steer');
   assert.equal(f.chat.pending.at(-1).kind, 'steered');
   assert.equal(f.chat.pending.at(-1).status, '已插话 · 等待 Agent 看到');
+  f.chat.toggleWorkingEnterMode(); // restore default 'cli' mode
 
   // Mod+Enter for managed run sends when: 'queue'.
   f.chat.input.value = 'explicit queue';

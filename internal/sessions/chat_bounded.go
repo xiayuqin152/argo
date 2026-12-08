@@ -59,18 +59,35 @@ type BoundedChatItem struct {
 	referenceSources *chatReferenceSources
 }
 
+// ChatLifecycle carries optional terminal/CLI lifecycle metadata serialized at
+// the top level of BoundedChatPage before computing its 1 MiB JSON byte budget.
+type ChatLifecycle struct {
+	Alive          *bool
+	Exited         bool
+	Released       bool
+	AwaitingViewer bool
+	ExitCode       *int
+}
+
 // BoundedChatPage uses block boundaries, unlike the legacy complete-record Page.
 type BoundedChatPage struct {
-	Bounded   bool                        `json:"bounded"`
-	ByteLimit int                         `json:"byteLimit"`
-	Identity  model.TerminalAgentIdentity `json:"identity"`
-	Items     []BoundedChatItem           `json:"items"`
-	Start     string                      `json:"start"`
-	End       string                      `json:"end"`
-	Size      int64                       `json:"size"`
-	Older     bool                        `json:"older"`
-	Newer     bool                        `json:"newer"`
-	Skipped   int                         `json:"skipped"`
+	Bounded        bool                        `json:"bounded"`
+	ByteLimit      int                         `json:"byteLimit"`
+	Identity       model.TerminalAgentIdentity `json:"identity"`
+	Fresh          bool                        `json:"fresh,omitempty"`
+	Cleared        bool                        `json:"cleared,omitempty"`
+	Alive          *bool                       `json:"alive,omitempty"`
+	Exited         bool                        `json:"exited,omitempty"`
+	Released       bool                        `json:"released,omitempty"`
+	AwaitingViewer bool                        `json:"awaitingViewer,omitempty"`
+	ExitCode       *int                        `json:"exitCode,omitempty"`
+	Items          []BoundedChatItem           `json:"items"`
+	Start          string                      `json:"start"`
+	End            string                      `json:"end"`
+	Size           int64                       `json:"size"`
+	Older          bool                        `json:"older"`
+	Newer          bool                        `json:"newer"`
+	Skipped        int                         `json:"skipped"`
 }
 
 type chatCursor struct {
@@ -147,6 +164,13 @@ func openBoundedTranscript(ctx context.Context, path string) (*os.File, int64, e
 // an absent cursor opens the tail. around starts at the named block (EOF opens
 // the tail). The legacy readers and their size/whole-record contracts are intact.
 func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction string, identity model.TerminalAgentIdentity) (BoundedChatPage, error) {
+	return ReadBoundedChatPageWithLifecycle(ctx, engine, path, raw, direction, identity, ChatLifecycle{})
+}
+
+// ReadBoundedChatPageWithLifecycle is ReadBoundedChatPage with lifecycle fields
+// populated before baseWire JSON sizing so the serialized response strictly
+// stays within BoundedChatBytes.
+func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, direction string, identity model.TerminalAgentIdentity, lc ChatLifecycle) (BoundedChatPage, error) {
 	if err := ctx.Err(); err != nil {
 		return BoundedChatPage{}, err
 	}
@@ -187,7 +211,24 @@ func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction strin
 		}
 	}
 	forward := direction == "after" || direction == "around" && cursor.offset < size
-	p := BoundedChatPage{Bounded: true, ByteLimit: BoundedChatBytes, Identity: identity, Items: []BoundedChatItem{}, Size: size}
+	p := BoundedChatPage{
+		Bounded:        true,
+		ByteLimit:      BoundedChatBytes,
+		Identity:       identity,
+		Exited:         lc.Exited,
+		Released:       lc.Released,
+		AwaitingViewer: lc.AwaitingViewer,
+		Items:          []BoundedChatItem{},
+		Size:           size,
+	}
+	if lc.Alive != nil {
+		v := *lc.Alive
+		p.Alive = &v
+	}
+	if lc.Exited && lc.ExitCode != nil {
+		v := *lc.ExitCode
+		p.ExitCode = &v
+	}
 	p.move(cursor, true)
 	p.move(cursor, false)
 	baseWire, err := json.Marshal(p)
@@ -635,7 +676,7 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 			if text == "" {
 				continue
 			}
-			if str(object["type"]) == "user" && !providers.ChatUserTextWanted(text) {
+			if str(object["type"]) == "user" && !providers.ChatUserTextWanted(text) && !providers.ChatClaudeLocalCommandWanted(text) {
 				continue
 			}
 		case "image":

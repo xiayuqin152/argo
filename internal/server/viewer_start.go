@@ -42,6 +42,7 @@ func (s *Server) holdViewerStart(term string, m model.Manifest, prompt string) e
 	}
 	q.mu.Lock()
 	q.starting = true
+	q.startWaitDone = false
 	q.mu.Unlock()
 	s.queue.release(m.ID, q)
 	if prompt != "" {
@@ -52,11 +53,20 @@ func (s *Server) holdViewerStart(term string, m model.Manifest, prompt string) e
 	s.goBG(func() {
 		if err := s.waitReady(s.ctx, term, m); err != nil {
 			log.Printf("viewer launch %s: %v; queued messages retained", m.ID, err)
+			if q, qerr := s.queue.get(m.ID); qerr == nil {
+				q.mu.Lock()
+				if q.starting {
+					q.startWaitDone = true
+				}
+				q.mu.Unlock()
+				s.queue.release(m.ID, q)
+			}
 			return
 		}
 		if q, err := s.queue.get(m.ID); err == nil {
 			q.mu.Lock()
 			q.starting = false
+			q.startWaitDone = false
 			q.mu.Unlock()
 			s.queue.release(m.ID, q)
 		}

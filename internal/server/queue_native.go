@@ -166,6 +166,15 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 		return false, false, markNotSent(errWakeOrigin)
 	}
 	origin := managedOrigin(m)
+	if q.codexClearedSession != "" {
+		relaunch := q.codexClearedLaunch != "" && m.LaunchID != "" && q.codexClearedLaunch != m.LaunchID
+		if relaunch || (origin.Session != "" && origin.Session != q.codexClearedSession) {
+			q.codexClearedSession = ""
+			q.codexClearedLaunch = ""
+		} else {
+			return false, false, nil
+		}
+	}
 	if !origin.Valid() {
 		return false, false, nil
 	}

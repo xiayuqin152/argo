@@ -6,6 +6,7 @@ import (
 	"loom/internal/agent/model"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -49,11 +50,11 @@ func ChatRecordWanted(engine string, prefix []byte) bool {
 	// results, but retains its size and scan budgets before JSON decoding.
 	switch engine {
 	case "claude":
-		return claudeRecordPrefix(prefix, false)
+		return claudeChatRecordPrefix(prefix)
 	case "codex":
 		t := append(leadingTypes(prefix, codexDescend), "", "")
 		switch t[0] {
-		case "":
+		case "", "compacted":
 			return true
 		case "response_item":
 			switch t[1] {
@@ -62,11 +63,11 @@ func ChatRecordWanted(engine string, prefix []byte) bool {
 			}
 		case "event_msg":
 			switch t[1] {
-			case "":
+			case "", "context_compacted":
 				return true
 			case "item_completed":
 				switch t[2] {
-				case "", "CommandExecution", "FileChange":
+				case "", "CommandExecution", "FileChange", "ContextCompaction":
 					return true
 				}
 			}
@@ -109,6 +110,65 @@ func chatItemFullID(id string, offset int64) string {
 
 func isFilteredChatUserText(text string) bool {
 	return isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
+}
+
+// claudeLocalCommandOutputEvent extracts a cleaned non-empty stdout or stderr
+// body from a Claude <local-command-stdout> / <local-command-stderr> wrapper.
+// Any trailing tags outside the closing tag are excluded (matching localcommand.go).
+func claudeLocalCommandOutputEvent(text string) (name, body string, failed, ok bool) {
+	trimmed := strings.TrimSpace(text)
+	if rest, has := strings.CutPrefix(trimmed, "<local-command-stdout>"); has {
+		if inner, _, closed := strings.Cut(rest, "</local-command-stdout>"); closed {
+			if clean := strings.TrimSpace(model.Clean(inner)); clean != "" {
+				return "command_output", clean, false, true
+			}
+		}
+		return "", "", false, false
+	}
+	if rest, has := strings.CutPrefix(trimmed, "<local-command-stderr>"); has {
+		if inner, _, closed := strings.Cut(rest, "</local-command-stderr>"); closed {
+			if clean := strings.TrimSpace(model.Clean(inner)); clean != "" {
+				return "command_output", clean, true, true
+			}
+		}
+		return "", "", false, false
+	}
+	return "", "", false, false
+}
+
+// claudeLocalCommandEvent selectively projects Claude local slash-command
+// invocations (<command-name> + optional <command-args>) and their stdout/stderr
+// wrappers as system event payloads while keeping all other harness wrappers
+// dropped.
+func claudeLocalCommandEvent(text string) (name, body string, failed, ok bool) {
+	if name, body, failed, ok = claudeLocalCommandOutputEvent(text); ok {
+		return name, body, failed, true
+	}
+	tag := leadingTagName(harnessTextHead(text))
+	if tag != "command-name" && tag != "command-message" {
+		return "", "", false, false
+	}
+	trimmed := strings.TrimSpace(text)
+	_, afterName, has := strings.Cut(trimmed, "<command-name>")
+	if !has {
+		return "", "", false, false
+	}
+	rawCmd, _, closed := strings.Cut(afterName, "</command-name>")
+	if !closed {
+		return "", "", false, false
+	}
+	cmd := strings.TrimSpace(model.Clean(rawCmd))
+	if cmd == "" {
+		return "", "", false, false
+	}
+	if _, afterArgs, hasArgs := strings.Cut(trimmed, "<command-args>"); hasArgs {
+		if rawArgs, _, closedArgs := strings.Cut(afterArgs, "</command-args>"); closedArgs {
+			if args := strings.TrimSpace(model.Clean(rawArgs)); args != "" {
+				cmd += " " + args
+			}
+		}
+	}
+	return "command", cmd, false, true
 }
 
 // ExtractChatImage locates and decodes the exact index-th validated embedded
@@ -399,6 +459,19 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			add(id, "message", "user", text, "", "", "", imgs)
 		}
 	}
+	claudeUser := func(id, text string, imgs []ChatImage) {
+		if !isFilteredChatUserText(text) {
+			add(id, "message", "user", text, "", "", "", imgs)
+			return
+		}
+		if name, body, failed, ok := claudeLocalCommandEvent(text); ok {
+			before := len(items)
+			add(id, "event", "system", body, name, "", "", nil)
+			if failed && len(items) > before {
+				items[len(items)-1].Failed = true
+			}
+		}
+	}
 	switch engine {
 	case "claude":
 		if o["isSidechain"] == true || o["isCompactSummary"] == true {
@@ -432,6 +505,36 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			}
 			return items
 		}
+		if role == "system" {
+			if o["isMeta"] == true {
+				return nil
+			}
+			id := str(o["uuid"])
+			switch str(o["subtype"]) {
+			case "compact_boundary":
+				cm := obj(o["compactMetadata"])
+				label := "已压缩上下文"
+				switch str(cm["trigger"]) {
+				case "manual":
+					label = "已手动压缩上下文"
+				case "auto":
+					label = "已自动压缩上下文"
+				}
+				if pre, ok := cm["preTokens"].(float64); ok && int(pre) > 0 {
+					label += " · 压缩前 " + strconv.Itoa(int(pre)) + " tokens"
+				}
+				add(id, "event", "system", label, "compact", "", "", nil)
+			case "local_command":
+				if name, body, failed, ok := claudeLocalCommandOutputEvent(str(o["content"])); ok {
+					before := len(items)
+					add(id, "event", "system", body, name, "", "", nil)
+					if failed && len(items) > before {
+						items[len(items)-1].Failed = true
+					}
+				}
+			}
+			return items
+		}
 		if role != "user" && role != "assistant" {
 			return nil
 		}
@@ -452,7 +555,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		id := firstNonEmpty(str(o["uuid"]), str(m["id"]))
 		if s, ok := m["content"].(string); ok {
 			if role == "user" {
-				user(id, s, nil)
+				claudeUser(id, s, nil)
 			} else {
 				add(id, "message", role, s, "", "", "", nil)
 			}
@@ -463,7 +566,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			switch str(b["type"]) {
 			case "text":
 				if role == "user" {
-					user(bid, str(b["text"]), nil)
+					claudeUser(bid, str(b["text"]), nil)
 				} else {
 					add(bid, "message", role, str(b["text"]), "", "", "", nil)
 				}
@@ -556,24 +659,33 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				last.Output = model.ClipMasked(model.Clean(output), 65536)
 				last.Failed, last.Exit = failed, exit
 			}
-		} else if str(o["type"]) == "event_msg" && str(p["type"]) == "item_completed" {
-			it := obj(p["item"])
-			switch str(it["type"]) {
-			case "CommandExecution":
-				raw, _ := json.Marshal(map[string]any{"cmd": commandText(it["command"])})
-				add(str(it["id"]), "tool", "assistant", string(raw), "exec_command", str(it["id"]), "", nil)
-				last := &items[len(items)-1]
-				last.Output = model.ClipMasked(model.Clean(str(it["aggregated_output"])), 65536)
-				last.Failed = str(it["status"]) == "failed"
-				if code, ok := it["exit_code"].(float64); ok {
-					n := int(code)
-					last.Exit, last.Failed = &n, last.Failed || n != 0
+		} else if str(o["type"]) == "event_msg" {
+			switch str(p["type"]) {
+			case "item_completed":
+				it := obj(p["item"])
+				switch str(it["type"]) {
+				case "CommandExecution":
+					raw, _ := json.Marshal(map[string]any{"cmd": commandText(it["command"])})
+					add(str(it["id"]), "tool", "assistant", string(raw), "exec_command", str(it["id"]), "", nil)
+					last := &items[len(items)-1]
+					last.Output = model.ClipMasked(model.Clean(str(it["aggregated_output"])), 65536)
+					last.Failed = str(it["status"]) == "failed"
+					if code, ok := it["exit_code"].(float64); ok {
+						n := int(code)
+						last.Exit, last.Failed = &n, last.Failed || n != 0
+					}
+				case "FileChange":
+					// json.Marshal keeps changes deterministic across repeated page reads.
+					raw, _ := json.Marshal(it["changes"])
+					add(str(it["id"]), "tool", "assistant", string(raw), "文件改动", str(it["id"]), codexChatDiff(obj(it["changes"])), nil)
+				case "ContextCompaction":
+					add(str(it["id"]), "event", "system", "已压缩上下文", "compact", "", "", nil)
 				}
-			case "FileChange":
-				// json.Marshal keeps changes deterministic across repeated page reads.
-				raw, _ := json.Marshal(it["changes"])
-				add(str(it["id"]), "tool", "assistant", string(raw), "文件改动", str(it["id"]), codexChatDiff(obj(it["changes"])), nil)
+			case "context_compacted":
+				add(str(p["id"]), "event", "system", "已压缩上下文", "compact", "", "", nil)
 			}
+		} else if str(o["type"]) == "compacted" {
+			add(str(p["id"]), "event", "system", "已压缩上下文", "compact", "", "", nil)
 		}
 	}
 	return items

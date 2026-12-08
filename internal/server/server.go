@@ -43,6 +43,7 @@ import (
 	"loom/internal/ports"
 	"loom/internal/ptyd"
 	"loom/internal/quickcommands"
+	"loom/internal/restore"
 	"loom/internal/rgdist"
 	"loom/internal/schedule"
 	"loom/internal/sessions"
@@ -219,7 +220,10 @@ type Server struct {
 	// ReopenAgentModel also pins the native session confirmed by Chat through
 	// the old process exit and the restore transaction's manifest commit.
 	ReopenAgentModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error)
-	AgentResumable   func(model.Manifest) bool
+	// ReopenAgentFreshModel restarts a verified 0-turn fresh run (Codex before
+	// its first message) with a new launch model/profile.
+	ReopenAgentFreshModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error)
+	AgentResumable        func(model.Manifest) bool
 	// BrowserAsks lists a run's pending browser ask-user requests (B-01).
 	// While one is pending the run is shown as waiting with that question.
 	// nil: no browser hub.
@@ -531,6 +535,12 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	timing = timing.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{timing: timing, ctx: ctx, cancel: cancel, Token: token, BrowserSessions: auth.MemorySessions(token), WS: ws, PTY: pty, Web: web, Exe: exe, Started: time.Now(), RG: FindRG, index: idx, static: static, extras: extras, Native: NewCodexDeliverer(), quick: quick}
+	for _, ex := range extras {
+		if rs, ok := ex.(*restore.Service); ok {
+			s.ReopenAgentFreshModel = rs.ReopenFreshModel
+			break
+		}
+	}
 	if pty != nil {
 		pty.OnRemoved = s.dropSubmitLock
 	}

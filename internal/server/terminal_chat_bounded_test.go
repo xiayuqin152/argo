@@ -26,14 +26,18 @@ func TestTerminalChatBoundedRouteAndLegacy(t *testing.T) {
 	path := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
 	base := "/api/terminals/" + term.ID + "/chat"
 	w := e.do("GET", base+"?bounded=1", nil, bearer)
-	var waiting struct {
+	var fresh struct {
 		Bounded   bool
 		ByteLimit int
+		Fresh     bool
 		Waiting   string
+		Identity  terminalAgentIdentity
+		Start     string
+		End       string
 		Items     []sessions.BoundedChatItem
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &waiting); err != nil || w.Code != http.StatusOK || !waiting.Bounded || waiting.ByteLimit != 1<<20 || waiting.Waiting == "" || len(waiting.Items) != 0 {
-		t.Fatalf("waiting mode marker missing: %d %s", w.Code, w.Body)
+	if err := json.Unmarshal(w.Body.Bytes(), &fresh); err != nil || w.Code != http.StatusOK || !fresh.Bounded || fresh.ByteLimit != 1<<20 || !fresh.Fresh || fresh.Waiting != "" || !fresh.Identity.Valid() || fresh.Identity.Session != m.RootSessionID || fresh.Start != "0:0" || fresh.End != "0:0" || len(fresh.Items) != 0 {
+		t.Fatalf("fresh bounded empty page mismatch: %d %s", w.Code, w.Body)
 	}
 	write(t, path, "")
 	f, err := os.OpenFile(path, os.O_WRONLY, 0600)

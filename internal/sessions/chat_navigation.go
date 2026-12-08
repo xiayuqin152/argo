@@ -893,7 +893,7 @@ func navRecordWanted(engine, role string, head []byte) bool {
 			return false
 		}
 		topType, msgRole, sidechain, compactSummary := navClaudeLeading(head)
-		if sidechain || compactSummary {
+		if sidechain || compactSummary || string(topType) == "system" {
 			return false
 		}
 		switch role {

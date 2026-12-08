@@ -162,3 +162,32 @@ func TestAllCwdsDeduplicatesValidCwdAndHonorsCancel(t *testing.T) {
 		t.Fatalf("partial = %v (seen=%d), want 2 entries before cancellation", partial, seen)
 	}
 }
+
+func TestObserveFDsKeepsVnodeCwdWhenLsofFails(t *testing.T) {
+	realProcInfo := procInfo
+	realReadLsof := readLsofFn
+	t.Cleanup(func() {
+		procInfo = realProcInfo
+		readLsofFn = realReadLsof
+	})
+
+	dir := t.TempDir()
+	procInfo = func(call, pid, flavor int, buf []byte) (uintptr, syscall.Errno) {
+		if call != procInfoCallPIDInfo || flavor != procPIDVnodePathInfo || len(buf) != procPIDVnodePathInfoSize {
+			t.Fatalf("unexpected proc_info(%d, %d, %d, %d)", call, pid, flavor, len(buf))
+		}
+		copy(buf[vnodePathOffset:vnodePathOffset+vnodePathMaxLen], dir+"\x00")
+		return procPIDVnodePathInfoSize, 0
+	}
+	readLsofFn = func(int) ([]string, string, error) {
+		return nil, "", errors.New("lsof output too large")
+	}
+
+	start, cwd, fds, fdsOK, ok := ObserveFDs(os.Getpid())
+	if !ok || start == "" || cwd != dir || fdsOK || fds != nil {
+		t.Fatalf("ObserveFDs degraded = (%q, %q, %v, fdsOK=%v, ok=%v), want cwd=%q fdsOK=false ok=true", start, cwd, fds, fdsOK, ok, dir)
+	}
+	if got := FDs(os.Getpid()); got != nil {
+		t.Fatalf("FDs on lsof failure = %v, want nil", got)
+	}
+}

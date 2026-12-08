@@ -77,9 +77,37 @@ func SlashCommandOf(engine, text string) *SlashCommand {
 	return nil
 }
 
-// CodexSlashCommand reports a message that is one of Codex's built-in
-// commands ("/compact", "/model gpt-5.1"): it must go to the TUI, not to
-// `codex queue` (FT118-02).
+// IsSlashCommandText reports whether trimmed text is a single-line slash
+// command invocation ("/" followed by [A-Za-z][A-Za-z0-9_:-]* and either
+// end-of-string or horizontal whitespace plus single-line args). Filesystem
+// paths such as "/tmp/foo", "/Users/a/b", "/./x", "/../x" and multi-line inputs
+// return false.
+func IsSlashCommandText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || trimmed[0] != '/' {
+		return false
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	rest := trimmed[1:]
+	c0 := rest[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+		return false
+	}
+	for i := 1; i < len(rest); i++ {
+		c := rest[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-' {
+			continue
+		}
+		return c == ' ' || c == '\t'
+	}
+	return true
+}
+
+// CodexSlashCommand reports a message that is one of Codex's built-in commands
+// or a single-line slash command ("/compact", "/model gpt-5.1", "/my-skill"):
+// it must go to the TUI, not to `codex queue` (FT118-02).
 func CodexSlashCommand(text string) bool {
-	return SlashCommandOf("codex", text) != nil
+	return SlashCommandOf("codex", text) != nil || IsSlashCommandText(text)
 }

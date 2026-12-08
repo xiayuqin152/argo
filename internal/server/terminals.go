@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,8 +79,9 @@ type terminalView struct {
 	Command  []string `json:"command"`
 	Cols      int              `json:"cols"`
 	Rows      int              `json:"rows"`
-	Alive     bool             `json:"alive"`
-	ExitCode  *int             `json:"exitCode"`
+	Alive          bool             `json:"alive"`
+	AwaitingViewer bool             `json:"awaitingViewer,omitempty"`
+	ExitCode       *int             `json:"exitCode"`
 	Created   time.Time        `json:"created"`
 	Creator   *terminalCreator `json:"creator,omitempty"`
 	Agent     *terminalAgent   `json:"agent,omitempty"`
@@ -135,6 +137,7 @@ type terminalUnmanaged struct {
 	waitingAsks    []askView
 	userTurns      int
 	lastUserTurnID string
+	hasNative      bool
 	Engine         string `json:"engine"`
 	// Name is the public display name of the recognised CLI (OpenCode,
 	// Gemini CLI, …); empty for a custom wrapper.
@@ -170,6 +173,8 @@ type terminalUnmanaged struct {
 	BackgroundCommands int                   `json:"backgroundCommands,omitempty"`
 	Workflows          []workflowView        `json:"workflows,omitempty"`
 	Members            []memberSummary       `json:"members,omitempty"`
+	Compacting         bool                  `json:"compacting,omitempty"`
+	Effort             string                `json:"effort,omitempty"`
 }
 
 // unmanagedAsk is a hand-started CLI's open question, read-only: Loom does not
@@ -271,9 +276,24 @@ func unmanagedFallbackTitle(native *model.Snapshot) string {
 }
 
 var (
-	unmanagedBindManualSession   = providers.BindManualSessionWithManaged
-	unmanagedEnrichManualSession = providers.EnrichManualSession
+	unmanagedBindManualSession      = providers.BindManualSessionWithManaged
+	unmanagedBindManualSessionProbe = providers.BindManualSessionProbe
+	unmanagedEnrichManualSession    = providers.EnrichManualSession
 )
+
+func bindManualSessionFor(
+	custom func(string, []providers.ForegroundProcess, ...string) (providers.ManualSession, bool),
+	probe func(string, []providers.ForegroundProcess, ...string) (providers.ManualSession, bool, bool),
+	engine string,
+	procs []providers.ForegroundProcess,
+	managed ...string,
+) (providers.ManualSession, bool, bool) {
+	if reflect.ValueOf(custom).Pointer() != reflect.ValueOf(providers.BindManualSessionWithManaged).Pointer() {
+		ms, ok := custom(engine, procs, managed...)
+		return ms, ok, false
+	}
+	return probe(engine, procs, managed...)
+}
 
 // unmanagedIdentity resolves only the foreground CLI engine, display name,
 // proven native session identity, and transcript path without parsing the
@@ -288,11 +308,26 @@ func (s *Server) unmanagedIdentity(info ptyd.Info) (engine, process, name string
 		return "", "", "", terminalAgentIdentity{}, ""
 	}
 	name = unmanagedDisplayName(process)
+	ownerPID, ownerStart := 0, ""
+	for _, p := range procs {
+		if e, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); e == engine {
+			ownerPID, ownerStart = p.PID, p.Start
+			break
+		}
+	}
 	var managed []string
 	if engine == "claude" {
 		managed = s.managedNativeSessions(info.CwdNow)
 	}
-	ms, ok := unmanagedBindManualSession(engine, procs, managed...)
+	detectStart := time.Now()
+	ms, ok, degraded := bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
+	if ok {
+		if info.ID != "" {
+			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
+		}
+	} else if degraded {
+		ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+	}
 	if ok {
 		transcript = ms.Transcript
 		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
@@ -379,20 +414,25 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	seen := s.terminalSignals(info.ID, owner, !opts.pollOnly)
 	var ms providers.ManualSession
 	var ok bool
-	bind := func() (providers.ManualSession, bool) {
+	bind := func() (providers.ManualSession, bool, bool) {
 		var managed []string
 		if engine == "claude" {
 			managed = s.managedNativeSessions(info.CwdNow)
 		}
-		return unmanagedBindManualSession(engine, procs, managed...)
+		return bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
 	}
 	if opts.useBindingCache {
-		ms, ok = s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, bind)
+		ms, ok = s.terminalObservations.manualSessionProbe(info, engine, ownerPID, ownerStart, bind)
 	} else {
 		detectStart := time.Now()
-		ms, ok = bind()
+		var degraded bool
+		ms, ok, degraded = bind()
 		if ok {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
+		} else if degraded {
+			if preserved, pok := s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
+				ms, ok = preserved, true
+			}
 		} else {
 			s.terminalObservations.clearManualSession(info.ID, detectStart)
 		}
@@ -419,10 +459,15 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 			settled := s.settleManualWorkflows(snap, ms, info, seen, now)
 			native = &settled
 			if len(native.Agents) > 0 {
-				turns := native.Agents[0].UserTurns
+				lead := native.Agents[0]
+				turns := lead.UserTurns
 				u.userTurns = len(turns)
 				if n := len(turns); n > 0 {
 					u.lastUserTurnID = turns[n-1].NativeID
+				}
+				u.Compacting = lead.Compacting
+				if lead.Effort != "" {
+					u.Effort = lead.Effort
 				}
 			}
 		}
@@ -431,10 +476,22 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		}
 		session = ms
 		proven = &unmanagedNative{Session: ms, Snap: native}
+		if u.Effort == "" && ms.Effort != "" {
+			u.Effort = ms.Effort
+		}
 		// Model metadata does not depend on token accounting. Without either,
 		// usage stays nil; zero token and window fields continue to mean unknown.
-		if !opts.pollOnly && opts.wantUsage && (ms.HasUsage || ms.Usage.Model != "") {
-			v := usage(ms.Usage)
+		if !opts.pollOnly && opts.wantUsage {
+			usageData := ms.Usage
+			if usageData.Model == "" && native != nil && len(native.Agents) > 0 && native.Agents[0].Usage.Model != "" {
+				usageData.Model = native.Agents[0].Usage.Model
+			}
+			if ms.HasUsage || usageData.Model != "" {
+				v := usage(usageData)
+				u.Usage = &v
+			}
+		} else if opts.pollOnly && native != nil && len(native.Agents) > 0 && native.Agents[0].Usage.Model != "" {
+			v := usageView{Percent: -1, Model: native.Agents[0].Usage.Model}
 			u.Usage = &v
 		}
 		if opts.pollOnly {
@@ -487,6 +544,7 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		u.Members = unmanagedMembersAt(*native, now)
 	}
 	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
+	u.hasNative = recorded
 	gs, u.Ask = s.manualInputState(engine, info, gs, u.Ask, recorded)
 	if opts.pollOnly {
 		u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
@@ -733,7 +791,7 @@ func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setup
 	if info.External && info.WS == "" {
 		info = s.resolveExternalTerminal(info, "")
 	}
-	v := terminalView{Scheduled: s.wakes.summary(info.ID), ID: info.ID, WS: info.WS, Title: info.Title, Pinned: info.Pinned, CWD: info.CWD, CwdNow: info.CwdNow, Context: info.Context, External: info.External, Command: info.Command, Cols: info.Cols, Rows: info.Rows, Alive: info.Alive, ExitCode: info.ExitCode, Created: info.Created, Creator: terminalCreatorView(info.Creator, cache)}
+	v := terminalView{Scheduled: s.wakes.summary(info.ID), ID: info.ID, WS: info.WS, Title: info.Title, Pinned: info.Pinned, CWD: info.CWD, CwdNow: info.CwdNow, Context: info.Context, External: info.External, Command: info.Command, Cols: info.Cols, Rows: info.Rows, Alive: info.Alive, AwaitingViewer: info.AwaitingViewer, ExitCode: info.ExitCode, Created: info.Created, Creator: terminalCreatorView(info.Creator, cache)}
 	if v.Command == nil {
 		v.Command = []string{}
 	}
@@ -1426,8 +1484,9 @@ type terminalInput struct {
 	automatic bool
 	origin    terminalAgentIdentity
 	waitAfter time.Time
-	errorAt   time.Time // automatic upstream retry; zero for ordinary wakes
-	compact   bool      // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
+	errorAt     time.Time // automatic upstream retry; zero for ordinary wakes
+	compact     bool      // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
+	modelSwitch bool      // in-place /model switch of a hand-started Claude (agent_model.go)
 }
 
 func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
@@ -1447,13 +1506,17 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 	// the page shows error as it is either way.
 	var refused refusal
 	if errors.As(err, &refused) {
-		resp := map[string]any{"error": refused.Error(), "code": "guard"}
+		code := "guard"
+		if refused.code != "" {
+			code = refused.code
+		}
 		if refused.dialog {
-			resp["code"] = "dialog"
+			code = "dialog"
 			if refused.stage == errAgentWaitingEnter {
-				resp["code"] = "dialog_enter"
+				code = "dialog_enter"
 			}
 		}
+		resp := map[string]any{"error": refused.Error(), "code": code}
 		if refused.stage == errAgentWaiting {
 			resp["notSent"] = true
 		}
@@ -1481,7 +1544,11 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		var remote *ptyd.RemoteError
 		if errors.As(err, &remote) && remote.Code() == "terminal_exited" {
-			writeError(w, http.StatusConflict, err)
+			if errors.As(err, &postPaste) {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			writeError(w, http.StatusConflict, markNotSent(err))
 			return
 		}
 		fail(w, err)
@@ -1577,10 +1644,24 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errHeld{why}
 				}
 			}
+			if body.modelSwitch {
+				if u.Engine != "claude" {
+					return invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选")
+				}
+				if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
+					return dialogRefusal(errAgentWaiting)
+				}
+				if u.State == string(state.Waiting) || u.Ask != nil {
+					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
+				}
+				if u.State == string(state.Working) && (u.hasNative || !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process})) {
+					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
+				}
+			}
 			if body.automatic && !body.waitAfter.IsZero() && !u.StateAt.After(body.waitAfter) {
 				return errHeld{"上一条消息还在等待 Agent 接收，下一轮结束后送达"}
 			}
-			if body.automatic && body.errorAt.IsZero() && (u.State != string(state.Done) || u.Ask != nil) {
+			if body.automatic && !body.modelSwitch && body.errorAt.IsZero() && (u.State != string(state.Done) || u.Ask != nil) {
 				return errHeld{"Agent 正忙或在等你回答，定时消息继续等待"}
 			}
 			if body.automatic && !body.errorAt.IsZero() {
@@ -1589,7 +1670,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errHeld{"Agent 已继续或在等你，已停止自动续跑"}
 				}
 			}
-			if body.automatic {
+			if body.automatic && !body.modelSwitch {
 				if why := s.pageDraftHold(id); why != "" {
 					if !body.errorAt.IsZero() {
 						why = automaticInputUnavailable
@@ -1600,6 +1681,12 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 			if body.automatic && !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
 				if body.compact {
 					return errHeld{compactDraftHeld}
+				}
+				if body.modelSwitch {
+					if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || (u.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
+						return dialogRefusal(errAgentWaiting)
+					}
+					return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
 				}
 				return errHeld{automaticInputUnavailable}
 			}
@@ -1668,6 +1755,9 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				if body.compact {
 					return guardRefusal(stage, compactMovedWhy)
 				}
+				if body.modelSwitch {
+					return errWakeOrigin
+				}
 				man, err := s.agents.manifest(m.Run)
 				if err != nil {
 					return err
@@ -1684,11 +1774,28 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errWakeOrigin
 				}
 			}
-			if why := s.pageDraftHold(id); why != "" {
-				if !body.errorAt.IsZero() {
-					why = automaticInputUnavailable
+			if !body.modelSwitch {
+				if why := s.pageDraftHold(id); why != "" {
+					if !body.errorAt.IsZero() {
+						why = automaticInputUnavailable
+					}
+					return guardRefusal(stage, why)
 				}
-				return guardRefusal(stage, why)
+			}
+			if body.modelSwitch && stage == errAgentWaiting {
+				if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
+					return dialogRefusal(stage)
+				}
+				if u.State == string(state.Waiting) || u.Ask != nil {
+					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
+				}
+				idle := s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process})
+				if u.State == string(state.Working) && (u.hasNative || !idle) {
+					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
+				}
+				if !idle {
+					return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
+				}
 			}
 			if body.compact && stage == errAgentWaiting {
 				// The first lock-time checks may have gone stale while the user
@@ -1727,14 +1834,16 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		write = func(data []byte, stage error) error {
 			var err error
 			if stage == errAgentWaiting && resolvedTarget != nil {
-				if !resolvedAlive || !body.Target.Matches(*resolvedTarget) {
+				if !resolvedAlive {
+					err = errWakeClosed
+				} else if !body.Target.Matches(*resolvedTarget) {
 					err = errWakeOrigin
 				}
 			} else {
 				err = s.verifyChatTarget(id, *body.Target)
 			}
 			if err != nil {
-				return guardRefusal(stage, err.Error())
+				return chatTargetRefusal(stage, err)
 			}
 			if stage == errAgentWaiting && body.Submit {
 				if err := s.waitChatDraft(id, *body.Target); err != nil {
@@ -1805,27 +1914,44 @@ func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiL
 	if err != nil {
 		return guardRefusal(stage, "读不到终端画面（"+err.Error()+"）")
 	}
-	if providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
-		return dialogRefusal(stage)
-	}
-	if engine == "claude" || engine == "codex" {
-		atInput := providers.ComposerAtPrompt(engine, screen.Lines, screen.CursorY)
+	eval := func(sc ptyd.Screen) (dialog, atInput bool) {
+		if providers.DialogShown(engine, sc.Lines) || (engine == "claude" && providers.ClaudePermissionShown(sc.Lines)) {
+			return true, false
+		}
+		if engine != "claude" && engine != "codex" {
+			return false, true
+		}
+		atInput = providers.ComposerAtPrompt(engine, sc.Lines, sc.CursorY)
 		if !atInput {
 			switch {
 			case stage == errAgentWaitingEnter:
-				atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY) ||
-					(engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines))
+				atInput = providers.ComposerInBox(engine, sc.Lines, sc.CursorX, sc.CursorY) ||
+					(engine == "claude" && providers.ClaudeInputBoxOpen(sc.Lines)) ||
+					(engine == "codex" && providers.CodexInputBoxOpen(sc.Lines))
 			case stage == errAgentWaiting && allowMultiLineDraft:
-				atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY) ||
-					(engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines)) ||
-					(engine == "codex" && providers.CodexInputBoxOpen(screen.Lines))
+				atInput = providers.ComposerInBox(engine, sc.Lines, sc.CursorX, sc.CursorY) ||
+					(engine == "claude" && providers.ClaudeInputBoxOpen(sc.Lines)) ||
+					(engine == "codex" && providers.CodexInputBoxOpen(sc.Lines))
 			case stage == errAgentWaiting && allowParkedEmptyBox:
-				atInput = engine == "claude" && providers.ClaudeInputBoxEmpty(screen.Lines)
+				atInput = (engine == "claude" && providers.ClaudeInputBoxEmptyWithDim(sc.Lines, sc.DimRows)) ||
+					(engine == "codex" && providers.CodexInputBoxEmptyWithDim(sc.Lines, sc.DimRows))
 			}
 		}
-		if !atInput {
-			return guardRefusal(stage, "Agent 没有停在输入框上")
+		return false, atInput
+	}
+	dialog, atInput := eval(screen)
+	if stage == errAgentWaiting && (engine == "claude" || engine == "codex") {
+		if (dialog && screenNeedsRepaint(engine, screen)) || (!dialog && !atInput) {
+			if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+				dialog, atInput = eval(fresh)
+			}
 		}
+	}
+	if dialog {
+		return dialogRefusal(stage)
+	}
+	if !atInput {
+		return guardRefusal(stage, "Agent 没有停在输入框上")
 	}
 	return nil
 }

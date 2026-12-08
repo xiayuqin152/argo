@@ -603,6 +603,13 @@ func (s *Server) request(req Request) Response {
 			return errResponse(err)
 		}
 		return Response{OK: true}
+	case "repaint":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		t.repaint()
+		return Response{OK: true}
 	case "rename":
 		t, err := s.lookup(req.ID)
 		if err != nil {
@@ -1309,6 +1316,23 @@ func (t *terminal) foregroundGroup() int {
 		return 0
 	}
 	return sess.ForegroundPGRP()
+}
+
+// repaint sends a non-destructive same-size SIGWINCH to the foreground process
+// group so full-screen TUIs redraw without altering Cols/Rows, vt.sizes, or
+// emitting client resize events.
+func (t *terminal) repaint() {
+	t.mu.Lock()
+	alive := t.meta.Alive
+	awaiting := t.meta.AwaitingViewer
+	trust := t.trust
+	t.mu.Unlock()
+	if !alive || awaiting || trust.active() {
+		return
+	}
+	if pgrp := t.foregroundGroup(); pgrp > 0 {
+		_ = syscall.Kill(-pgrp, syscall.SIGWINCH)
+	}
 }
 
 // procCwd reads the foreground group leader's working directory. Linux uses

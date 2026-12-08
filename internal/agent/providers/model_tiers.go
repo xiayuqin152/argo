@@ -158,6 +158,13 @@ func ValidateModelTiers(tiers []ModelTier) error {
 	return nil
 }
 
+// ValidTaskModel validates an optional explicit model name: empty means the
+// CLI default; non-empty must be <= 200 bytes, not start with '-', and contain
+// no whitespace, control characters, or glob wildcards.
+func ValidTaskModel(name string) error {
+	return validTaskModel(name)
+}
+
 func validTaskModel(name string) error {
 	if name != "" && (len(name) > 200 || strings.HasPrefix(name, "-") || strings.IndexFunc(name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 || strings.ContainsAny(name, "*?[]")) {
 		return errors.New("模型名需为完整名称，不含空白、控制字符或通配符，不以 - 开头")

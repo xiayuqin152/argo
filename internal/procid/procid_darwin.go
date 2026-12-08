@@ -377,6 +377,16 @@ func Tree(pid int) []int {
 	return TakeTreeSnapshot().Tree(pid)
 }
 
+func procVnodeCwd(pid int) string {
+	var buf [procPIDVnodePathInfoSize]byte
+	ret, errno := procInfo(procInfoCallPIDInfo, pid, procPIDVnodePathInfo, buf[:])
+	cwd := vnodeCwd(ret, errno, buf[:])
+	if cwd == "" {
+		return ""
+	}
+	return validCwd(cwd)
+}
+
 // Cwd returns the process's current working directory via
 // proc_info(PROC_PIDVNODEPATHINFO), fenced before and after by Start(pid) so
 // other users' processes are refused and a reused pid cannot inherit an older
@@ -386,13 +396,7 @@ func Cwd(pid int) string {
 	if start == "" {
 		return ""
 	}
-	var buf [procPIDVnodePathInfoSize]byte
-	ret, errno := procInfo(procInfoCallPIDInfo, pid, procPIDVnodePathInfo, buf[:])
-	cwd := vnodeCwd(ret, errno, buf[:])
-	if cwd == "" {
-		return ""
-	}
-	cwd = validCwd(cwd)
+	cwd := procVnodeCwd(pid)
 	if cwd == "" {
 		return ""
 	}
@@ -405,8 +409,8 @@ func Cwd(pid int) string {
 // FDs returns the paths of a process's open files. As with Cwd, this is
 // scoped to confirmed same-user candidates and bounded.
 func FDs(pid int) []string {
-	_, fds, _, ok := observe(pid)
-	if !ok {
+	_, _, fds, fdsOK, ok := ObserveFDs(pid)
+	if !ok || !fdsOK {
 		return nil
 	}
 	out := make([]string, len(fds))
@@ -422,32 +426,41 @@ func Zombie(pid int) bool {
 
 const (
 	lsofTimeout  = 2 * time.Second
-	maxLsofBytes = 256 << 10
+	maxLsofBytes = 512 << 10
 )
 
-// observe runs one lsof and returns cwd and all open paths together, then
-// rechecks the start identity so a recycled pid cannot be associated with
-// another process's files. Manual-session detection calls Observe once per
-// candidate, so cwd and fds share one process-table read.
-func observe(pid int) (start string, fds []string, cwd string, ok bool) {
+var readLsofFn = readLsof
+
+// ObserveFDs returns the start identity, cwd and open files from one same-user
+// observation. Process cwd is resolved independently via PROC_PIDVNODEPATHINFO
+// so a transient lsof truncation or timeout still yields a valid cwd with
+// fdsOK=false instead of dropping the whole observation.
+func ObserveFDs(pid int) (start, cwd string, fds []string, fdsOK, ok bool) {
 	start = Start(pid)
 	if start == "" {
-		return "", nil, "", false
+		return "", "", nil, false, false
 	}
-	fds, cwd, err := readLsof(pid)
-	if err != nil {
-		return "", nil, "", false
+	cwd = procVnodeCwd(pid)
+	lsofFDs, lsofCwd, err := readLsofFn(pid)
+	if err == nil && cwd == "" {
+		cwd = lsofCwd
 	}
 	if Start(pid) != start {
-		return "", nil, "", false
+		return "", "", nil, false, false
 	}
-	return start, fds, cwd, true
+	if err != nil {
+		if cwd != "" {
+			return start, cwd, nil, false, true
+		}
+		return "", "", nil, false, false
+	}
+	return start, cwd, lsofFDs, true, true
 }
 
 // Observe returns the start identity, cwd and open files from one same-user
 // observation.
 func Observe(pid int) (start, cwd string, fds []string, ok bool) {
-	start, fds, cwd, ok = observe(pid)
+	start, cwd, fds, _, ok = ObserveFDs(pid)
 	return start, cwd, fds, ok
 }
 
@@ -475,7 +488,7 @@ func readLsof(pid int) (fds []string, cwd string, err error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lsofTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, lsof, "-nP", "-p", strconv.Itoa(pid), "-Ffn")
+	cmd := exec.CommandContext(ctx, lsof, "-nP", "-a", "-p", strconv.Itoa(pid), "-d", "cwd,0-65535", "-Ffn")
 	cmd.WaitDelay = time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

@@ -1,0 +1,909 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { createDOM } from './support/overlay-dom.mjs';
+import {
+  CHAT_WORKING_ENTER_KEY, readWorkingEnterMode, writeWorkingEnterMode,
+  isSlashCommandText, chatSlashMatches, resolveChatSendMode,
+  reconcileChatReceipts, CHAT_DELIVERED_GRACE_MS,
+  chatReceiptStatus, capChatReceipts, chatScope, nearChatBottom,
+} from '../../js/agent-chat-model.js';
+import { projectChat } from '../../js/agent-chat-tools-model.js';
+import { ChatWindow } from '../../js/agent-chat-window.js';
+import * as deliveryModel from '../../js/delivery-model.js';
+import * as ime from '../../js/ime.js';
+import * as quote from '../../js/agent-chat-quote.js';
+import * as drop from '../../js/drop-format.js';
+import * as clip from '../../js/clip-model.js';
+import * as xfer from '../../js/xfer-format.js';
+import * as usage from '../../js/usage.js';
+import * as chatModelModel from '../../js/chat-model-model.js';
+import { askChoices, askLabels } from '../../js/ask-model.js';
+import { messageQuote } from '../../js/quote-model.js';
+import { MAX_CODE_CONTEXTS } from '../../js/code-context-model.js';
+
+const readJS = (name) => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
+const unmodule = (src) => src.replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
+const flush = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+
+const CLAUDE_SLASH_TABLE = [
+  { name: 'context', desc: '查看上下文占用' },
+  { name: 'rename', aliases: ['name'], desc: '给当前会话改名' },
+  { name: 'usage', aliases: ['cost', 'stats'], desc: '查看本会话的费用和额度用量', picker: true },
+  { name: 'status', desc: '查看版本、模型、账号和连接状态', picker: true },
+  { name: 'resume', aliases: ['continue'], desc: '续接之前的会话', picker: true },
+  { name: 'effort', desc: '调整推理强度', picker: true },
+  { name: 'model', desc: '选择模型', picker: true },
+  { name: 'clear', aliases: ['reset', 'new'], desc: '清空上下文，开始新会话' },
+  { name: 'compact', desc: '压缩上下文' },
+  { name: 'exit', aliases: ['quit'], desc: '退出 Claude Code' },
+];
+const CODEX_SLASH_TABLE = [
+  { name: 'new', desc: '开始新的对话' },
+  { name: 'compact', desc: '压缩上下文' },
+  { name: 'status', desc: '查看状态' },
+  { name: 'permissions', desc: '选择权限模式', picker: true },
+  { name: 'clear', desc: '清屏并开始新对话' },
+  { name: 'model', desc: '选择模型和推理强度', picker: true },
+  { name: 'resume', desc: '续接保存的会话', picker: true },
+  { name: 'rename', desc: '重命名当前会话' },
+];
+
+function createChatFixture(t, { managed = true, engine = 'claude', isMac = true } = {}) {
+  const dom = createDOM();
+  const { document, window, Node } = dom;
+  Node.prototype.insertBefore = function (node, before) {
+    if (node === before) return node;
+    node.remove();
+    const at = before == null ? this.childNodes.length : this.childNodes.indexOf(before);
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, node);
+    node.parentNode = this;
+    return node;
+  };
+  Node.prototype.replaceWith = function (node) { this.parentNode.insertBefore(node, this); this.remove(); };
+  Node.prototype.after = function (node) { this.parentNode.insertBefore(node, this.parentNode.childNodes[this.parentNode.childNodes.indexOf(this) + 1] || null); };
+  Object.defineProperty(Node.prototype, 'ownerDocument', { get: () => document });
+  Object.defineProperty(Node.prototype, 'childElementCount', { get: () => this.children.length });
+  document.head = document.createElement('head'); document.prepend(document.head);
+  document.getSelection = () => null;
+  window.localStorage = dom.storage;
+
+  const utilSrc = readJS('util.js');
+  const slice = (text, from, to) => text.slice(text.indexOf(from), text.indexOf(to, text.indexOf(from)));
+  const helpers = unmodule(slice(utilSrc, 'export function h(', '// put(el,'))
+    + slice(utilSrc, 'function listen(', '\nconst OPAQUE')
+    + unmodule(slice(utilSrc, 'export class Emitter', '\nexport const bus'));
+
+  const delivered = [], replies = [], switchedModels = [], terminalModels = [], cancelDialogCalls = [], copied = [], toasts = [], historyOpens = [], usageOpens = [];
+  let deliverResult = { ok: true, delivered: true };
+  let cancelDialogResult = { sent: true };
+  let pageData = { identity: { engine, session: 's-1', ...(managed ? { run: 'run-1' } : { pid: 101, start: '100', started: '2026-01-01T00:00:00Z' }) }, source: 'src-1', items: [], start: 0, end: 0, newer: false };
+  const cards = new Map();
+  if (managed) {
+    cards.set('run-1', {
+      run: 'run-1', terminal: 'pane-1', id: 's-1', engine, profile: engine === 'codex' ? 'Codex' : 'Claude Code',
+      state: 'done', effort: 'high', cwd: '/repo/demo',
+      usage: { model: engine === 'codex' ? 'gpt-5.4' : 'claude-sonnet-5-5', context: 40000, window: 200000, percent: 20, compactions: 1, cache: { hits: 8, misses: 2 } },
+      modelSelection: engine === 'codex' ? 'gpt-5.4' : 'claude-sonnet-5-5',
+    });
+  }
+  const api = {
+    terminalChat: async (_id, q = {}) => (q.identity ? { identity: pageData.identity, end: pageData.end ?? 0 } : structuredClone(pageData)),
+    agentApprovals: async () => ({ items: [] }),
+    queue: async () => ({ run: 'run-1', items: [], later: [], sent: [] }),
+    replyAgent: async (run, body, opts) => {
+      replies.push({ run, body, opts });
+      opts?.onDispatch?.();
+      return { status: 'sent', id: body.questionID };
+    },
+    switchModel: async (run, model, opts) => {
+      switchedModels.push({ run, model, opts });
+      return { switched: true, model, message: `Set model to ${model}` };
+    },
+    terminalModel: async (id, body) => {
+      terminalModels.push({ id, body });
+      return { switched: true, model: body.model, message: `Set model to ${body.model}` };
+    },
+    cancelTerminalDialog: async (id, target) => {
+      cancelDialogCalls.push({ id, target });
+      return cancelDialogResult;
+    },
+  };
+
+  class Observer {
+    observe() {}
+    disconnect() {}
+  }
+
+  const context = vm.createContext({
+    ...dom, ...deliveryModel, ...ime, ...quote, ...drop, ...clip, ...xfer, ...usage, ...chatModelModel,
+    CHAT_WORKING_ENTER_KEY, readWorkingEnterMode, writeWorkingEnterMode,
+    isSlashCommandText, chatSlashMatches, resolveChatSendMode,
+    reconcileChatReceipts, CHAT_DELIVERED_GRACE_MS, chatReceiptStatus, capChatReceipts, chatScope, nearChatBottom,
+    projectChat, ChatWindow, askChoices, askLabels, messageQuote, MAX_CODE_CONTEXTS,
+    slashTable: async (eng) => (eng === 'codex' ? CODEX_SLASH_TABLE : CLAUDE_SLASH_TABLE),
+    chatElapsed: () => '12 秒', resolveToolFile: (_it, p) => ({ path: p, open: true }),
+    chatToolNode: (it) => context.h('div.chat-tool', it.text || ''),
+    renderMarkdown: (text) => [context.h('p', text)],
+    isImage: () => false, fileURL: () => '', extractChatImagePaths: (t) => ({ paths: [], displayText: t }), chatImageURL: () => '',
+    viewImage() {}, openLocalPath() {}, questionAnswered() {},
+    copyText: (text, msg) => copied.push({ text, msg }),
+    toast: (...args) => toasts.push(args),
+    newAttemptID: () => `att-${Math.random().toString(36).slice(2, 8)}`,
+    LINK_WAIT_MS: 1000,
+    apiFor: () => api, approvalSnapshotVersion: () => 0, agentApprovalCard: () => context.h('div'),
+    activeHostID: () => 'host-1', visiblePane: () => true, isMac, asset: (v) => v,
+    app: { wsId: 'ws-1', home: '/home/dev', agents: { bound: () => cards } },
+    IntersectionObserver: Observer, ResizeObserver: Observer,
+    AbortController, FormData, URL, console, setTimeout, clearTimeout,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: (id) => clearTimeout(id),
+    ChatNavigation: class { constructor() { this.el = context.h('div.nav'); this.panel = { hidden: true }; this.ime = ime.createImeGuard(); } reset() {} updateReady() {} pause() {} resume() {} dispose() {} open() {} },
+    ChatRail: null,
+  });
+  vm.runInContext(`${helpers}\nglobalThis.bus = new Emitter(); globalThis.icon = (n, cls='') => h('span', { class: cls ? 'i ' + cls : 'i', dataset: { icon: n } });`, context);
+  const chatSrc = readJS('agent-chat.js')
+    .replace(/^import .*;\n/gm, '')
+    .replace('export class AgentChat', 'class AgentChat')
+    .replace(/export function /g, 'function ')
+    .replace("await import('./chat-model.js')", 'globalThis.chatModelModule');
+  vm.runInContext(`${chatSrc}\nglobalThis.AgentChat = AgentChat; globalThis.setChatDelivery = setChatDelivery;`, context);
+  context.setChatDelivery(async (req) => {
+    delivered.push(req);
+    return typeof deliverResult === 'function' ? deliverResult(req) : deliverResult;
+  });
+
+  const pane = {
+    hostID: 'host-1', ws: 'ws-1', id: 'pane-1', key: 'terminal:pane-1', ctx: 'root:/repo',
+    agent: managed ? { run: 'run-1', engine } : null,
+    info: {
+      id: 'pane-1', cwd: '/repo/demo',
+      unmanaged: managed ? null : { engine, state: 'done', effort: 'medium', usage: { model: 'claude-sonnet-5-5' }, session: { engine, id: 's-1', source: 'src-1', identity: pageData.identity } },
+    },
+    el: context.h('section.pane-term'), head: context.h('header', context.h('div.acts')), host: context.h('div'),
+    markSeen() {}, flushOutbox() {}, ensureOpen() {}, refit() {}, focus() {},
+  };
+  pane.el.append(pane.head, pane.host);
+  document.body.append(pane.el);
+  const chat = new context.AgentChat(pane);
+  chat.visible = true;
+  chat.setActive(true, false);
+  chat._loadHistoryModule = async () => ({ openAgentHistory: (opts) => historyOpens.push(opts) });
+  chat._loadUsageModule = async () => ({ openUsagePanel: () => usageOpens.push(true) });
+  t.after(() => { if (!chat.disposed) chat.dispose(); });
+  return {
+    dom, context, pane, chat, api, cards, delivered, replies, switchedModels, terminalModels,
+    cancelDialogCalls, copied, toasts, historyOpens, usageOpens,
+    setPage: (p) => { pageData = p; },
+    setDeliverResult: (r) => { deliverResult = r; },
+    setCancelDialogResult: (r) => { cancelDialogResult = r; },
+  };
+}
+
+test('pure helpers: workingEnterMode storage, isSlashCommandText, chatSlashMatches pinning, resolveChatSendMode matrix', () => {
+  const bag = new Map();
+  const storage = { getItem: (k) => bag.get(k) ?? null, setItem: (k, v) => bag.set(k, String(v)) };
+  assert.equal(readWorkingEnterMode(storage), 'cli');
+  assert.equal(writeWorkingEnterMode(storage, 'queue'), 'queue');
+  assert.equal(bag.get(CHAT_WORKING_ENTER_KEY), 'queue');
+  assert.equal(readWorkingEnterMode(storage), 'queue');
+  assert.equal(writeWorkingEnterMode(storage, 'bogus'), 'cli');
+  assert.equal(readWorkingEnterMode(storage), 'cli');
+
+  // isSlashCommandText matches single-line commands, rejects paths and multiline
+  for (const ok of ['/compact', '/compact focus on auth', '/model claude-opus-5-5', '/my_skill:run arg1', '  /status  ']) {
+    assert.equal(isSlashCommandText(ok), true, ok);
+  }
+  for (const bad of ['/tmp/foo', '/Users/a/b', '/etc/hosts', '/./run', '/../run', '/compact\nline2', 'hello /compact', '/', '/123', '']) {
+    assert.equal(isSlashCommandText(bad), false, bad);
+  }
+
+  // chatSlashMatches pins top commands for Claude & Codex regardless of table order
+  assert.deepEqual(chatSlashMatches(CLAUDE_SLASH_TABLE, '', 'claude').slice(0, 4).map((c) => c.name), ['compact', 'clear', 'model', 'effort']);
+  assert.deepEqual(chatSlashMatches(CODEX_SLASH_TABLE, '', 'codex').slice(0, 4).map((c) => c.name), ['compact', 'clear', 'new', 'model']);
+  assert.equal(chatSlashMatches(CLAUDE_SLASH_TABLE, 'cost', 'claude')[0]?.name, 'usage');
+  assert.equal(chatSlashMatches(CLAUDE_SLASH_TABLE, 'cost', 'claude')[0]?.via, 'cost');
+
+  // resolveChatSendMode Rule 1: Claude & Codex working + 'cli' + empty queue -> Enter steers, secondary is '排队'
+  for (const eng of ['claude', 'codex']) {
+    const r = resolveChatSendMode({ managed: true, engine: eng, card: { state: 'working' }, text: 'check tests', workingEnterMode: 'cli', isMac: true });
+    assert.equal(r.enter, 'steer', eng);
+    assert.equal(r.modEnter, 'queue');
+    assert.equal(r.secondary.label, '排队');
+    assert.equal(r.secondary.when, 'queue');
+    assert.equal(r.interrupt.show, true);
+    assert.equal(r.showEnterModeToggle, true);
+    assert.equal(r.keyboardHint, 'Enter 发给 CLI · ⌘Enter 排队 · Shift+Enter 换行');
+  }
+  const winHint = resolveChatSendMode({ managed: true, engine: 'claude', card: { state: 'working' }, text: 'hi', workingEnterMode: 'cli', isMac: false });
+  assert.equal(winHint.keyboardHint, 'Enter 发给 CLI · Ctrl+Enter 排队 · Shift+Enter 换行');
+
+  // Rule 2: falls back to Enter -> 'auto' when queue mode, pending Argo queue, slash, or Codex approvals restricted
+  const qMode = resolveChatSendMode({ managed: true, engine: 'claude', card: { state: 'working' }, text: 'hi', workingEnterMode: 'queue', isMac: true });
+  assert.equal(qMode.enter, 'auto');
+  assert.equal(qMode.secondary.label, '插话');
+  assert.equal(qMode.secondary.disabled, false);
+
+  const pendingQ = resolveChatSendMode({ managed: true, engine: 'claude', card: { state: 'working', queued: 1 }, text: 'hi', workingEnterMode: 'cli', isMac: true });
+  assert.equal(pendingQ.enter, 'auto', 'FIFO preserved when Argo queue has pending items');
+  assert.equal(pendingQ.secondary.label, '插话');
+  assert.equal(pendingQ.secondary.disabled, false, 'user can still jump Argo queue with 插话');
+
+  const slashWorking = resolveChatSendMode({ managed: true, engine: 'claude', card: { state: 'working' }, text: '/compact', workingEnterMode: 'cli', isMac: true });
+  assert.equal(slashWorking.enter, 'auto', 'slash commands never steer');
+  assert.equal(slashWorking.secondary.disabled, true);
+  assert.equal(slashWorking.interrupt.disabled, true);
+
+  const codexRestricted = resolveChatSendMode({ managed: true, engine: 'codex', card: { state: 'working', permission: 'ask' }, text: 'hi', workingEnterMode: 'cli', isMac: true });
+  assert.equal(codexRestricted.enter, 'auto');
+  assert.equal(codexRestricted.secondary.disabled, true);
+
+  // Rule 3a: Waiting single-choice question -> Enter replies directly, secondary is '排队'
+  const askCard = { state: 'waiting', ask: { kind: 'question', questionID: 'q1', text: 'Continue?', options: ['Yes', 'No'] } };
+  const replyMode = resolveChatSendMode({ managed: true, engine: 'claude', card: askCard, text: 'Yes', isMac: true });
+  assert.equal(replyMode.enter, 'reply');
+  assert.equal(replyMode.canDirectReply, true);
+  assert.equal(replyMode.secondary.label, '排队');
+  assert.equal(replyMode.secondary.when, 'queue');
+  assert.equal(replyMode.keyboardHint, 'Enter 回复此问题 · ⌘Enter 回答后排队 · Shift+Enter 换行');
+
+  // Rule 3b: Waiting with attachments, slash, permission prompt, or terminalOnly -> never direct reply
+  assert.equal(resolveChatSendMode({ managed: true, engine: 'claude', card: askCard, text: 'Yes', hasAttachments: true }).enter, 'auto');
+  assert.equal(resolveChatSendMode({ managed: true, engine: 'claude', card: askCard, text: '/status' }).enter, 'auto');
+  assert.equal(resolveChatSendMode({ managed: true, engine: 'claude', card: { state: 'waiting', ask: { kind: 'permission', questionID: 'p1' } }, text: 'Yes' }).enter, 'auto');
+  assert.equal(resolveChatSendMode({ managed: true, engine: 'codex', card: { state: 'waiting', ask: { kind: 'question', questionID: 'q2', terminalOnly: '请在终端审批' } }, text: 'Yes' }).enter, 'auto');
+});
+
+test('reconcileChatReceipts Pass 0 clears slash receipts immediately on post-boundary events while preserving pre-boundary and idle-grace guards', () => {
+  const id = { run: 'r1', engine: 'claude', session: 's1' };
+  const mk = (extra) => ({ id: 'a1', text: '/compact', kind: 'delivered', status: '已投递', boundaryOffset: 200, deliveredAt: 1000, context: { identity: id, source: 'src1' }, ...extra });
+
+  // Pre-boundary compact event must NOT clear.
+  const pre = reconcileChatReceipts([mk()], [{ id: 'ev0', offset: 150, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' }], { identity: id, source: 'src1', now: 2000 });
+  assert.equal(pre.changed, false);
+  assert.equal(pre.remaining.length, 1);
+
+  // Post-boundary compact event clears /compact (and /compact with args) immediately.
+  const hitCompact = reconcileChatReceipts(
+    [mk({ id: 'c1', text: '/compact' }), mk({ id: 'c2', text: '/compact focus on auth' })],
+    [{ id: 'ev1', offset: 200, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 50000 tokens' }],
+    { identity: id, source: 'src1', now: 2000 },
+  );
+  assert.equal(hitCompact.changed, true);
+  assert.equal(hitCompact.remaining.length, 0);
+
+  // Matching command event clears only that command, not a different pending slash command.
+  const cmdMatch = reconcileChatReceipts(
+    [mk({ id: 's1', text: '/context' }), mk({ id: 's2', text: '/effort high' })],
+    [{ id: 'ev2', offset: 250, type: 'event', role: 'system', name: 'command', text: '/context' }],
+    { identity: id, source: 'src1', now: 2000 },
+  );
+  assert.equal(cmdMatch.changed, true);
+  assert.deepEqual(cmdMatch.remaining.map((r) => r.id), ['s2']);
+
+  // Post-boundary command_output clears slash receipt immediately.
+  const outMatch = reconcileChatReceipts(
+    [mk({ id: 's2', text: '/effort high' })],
+    [{ id: 'ev3', offset: 260, type: 'event', role: 'system', name: 'command_output', text: 'Set effort level to high' }],
+    { identity: id, source: 'src1', now: 2000 },
+  );
+  assert.equal(outMatch.changed, true);
+  assert.equal(outMatch.remaining.length, 0);
+
+  // Empty rows still retains /compact until idle grace expires.
+  const emptyWait = reconcileChatReceipts([mk()], [], { identity: id, source: 'src1', now: 2000, working: false });
+  assert.equal(emptyWait.remaining.length, 1);
+  const emptyGrace = reconcileChatReceipts([mk()], [], { identity: id, source: 'src1', now: 1000 + CHAT_DELIVERED_GRACE_MS, working: false });
+  assert.equal(emptyGrace.remaining.length, 0);
+});
+
+test('projectChat projects event rows top-level, pairs adjacent command + command_output, and caches by row identity', () => {
+  const a1 = { id: 'a1', offset: 10, type: 'message', role: 'assistant', text: 'before' };
+  const compact = { id: 'ev-c', offset: 20, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' };
+  const cmd = { id: 'ev-cmd', offset: 30, type: 'event', role: 'system', name: 'command', text: '/context', at: '2026-12-08T00:00:01Z' };
+  const out = { id: 'ev-out', offset: 40, type: 'event', role: 'system', name: 'command_output', text: 'Context: 42k / 200k', failed: false, at: '2026-12-08T00:00:02Z' };
+  const errOut = { id: 'ev-err', offset: 50, type: 'event', role: 'system', name: 'command_output', text: 'Unknown command', failed: true };
+  const a2 = { id: 'a2', offset: 60, type: 'message', role: 'assistant', text: 'after' };
+
+  // Poll 1: command without output yet -> standalone command event; flushes assistant turn a1.
+  const p1 = projectChat([a1, compact, cmd]);
+  assert.deepEqual(p1.groups.map((g) => g.kind), ['assistant', 'event', 'event']);
+  assert.equal(p1.groups[1].name, 'compact');
+  assert.equal(p1.groups[2].name, 'command');
+  assert.equal(p1.groups[2].command, '/context');
+  assert.equal(p1.groups[2].text, '');
+
+  // Poll 2: command_output arrives -> pairs with cmd, reuses compact by identity, starts new assistant turn a2!
+  const p2 = projectChat([a1, compact, cmd, out, errOut, a2], p1);
+  assert.deepEqual(p2.groups.map((g) => g.kind), ['assistant', 'event', 'event', 'event', 'assistant']);
+  assert.equal(p2.groups[1], p1.groups[1], 'unchanged compact event keeps O(1) reference identity');
+  assert.notEqual(p2.groups[2], p1.groups[2], 'command group invalidates once paired with output');
+  assert.equal(p2.groups[2].id, 'ev-cmd');
+  assert.equal(p2.groups[2].command, '/context');
+  assert.equal(p2.groups[2].text, 'Context: 42k / 200k');
+  assert.deepEqual(p2.groups[2].mergedIds, ['ev-cmd', 'ev-out']);
+  assert.equal(p2.groups[3].name, 'command_output');
+  assert.equal(p2.groups[3].failed, true);
+
+  // Poll 3: unchanged poll preserves paired event group reference identity.
+  const p3 = projectChat([a1, compact, cmd, out, errOut, a2], p2);
+  assert.equal(p3.groups[2], p2.groups[2]);
+  assert.equal(p3.groups[3], p2.groups[3]);
+});
+
+test('AgentChat renders event rows (compact, short command, collapsible long stderr), compacting status, fresh empty & Codex /new unlock', async (t) => {
+  const f = createChatFixture(t, { managed: true, engine: 'claude' });
+  // 1. Fresh empty page unlocks input immediately with zero waiting block.
+  f.setPage({ identity: { run: 'run-1', engine: 'claude', session: 's-fresh' }, source: 'src-fresh', fresh: true, items: [], start: 0, end: 0, newer: false });
+  await f.chat.load('latest');
+  assert.equal(f.chat.waiting, false);
+  assert.equal(f.chat.input.disabled, false);
+  assert.equal(f.chat.empty.hidden, false);
+  assert.match(f.chat.emptyTitle.textContent, /Claude/);
+
+  // 2. Event rows render compact pill, short command pill, and collapsible <details> on multi-line stderr.
+  const longStderr = 'line 1 error details\nline 2 stack trace\nline 3 more info';
+  f.setPage({
+    identity: f.chat.identity, source: 'src-fresh', start: 0, end: 100, newer: false,
+    items: [
+      { id: 'ev1', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 12000 tokens' },
+      { id: 'ev2', offset: 20, type: 'event', role: 'system', name: 'command', text: '/effort high' },
+      { id: 'ev3', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Set effort level to high', failed: false },
+      { id: 'ev4', offset: 40, type: 'event', role: 'system', name: 'command_output', text: longStderr, failed: true },
+    ],
+  });
+  await f.chat.load('latest');
+  const evNodes = f.chat.list.querySelectorAll('.chat-event');
+  assert.equal(evNodes.length, 3);
+  assert.equal(evNodes[0].dataset.event, 'compact');
+  assert.match(evNodes[0].textContent, /已手动压缩上下文/);
+  assert.equal(evNodes[1].dataset.event, 'command');
+  assert.equal(evNodes[1].dataset.failed, 'false');
+  assert.equal(evNodes[1].querySelector('details'), null, 'short 1-line command output stays compact');
+  assert.match(evNodes[1].textContent, /\/effort high/);
+  assert.equal(evNodes[2].dataset.event, 'command_output');
+  assert.equal(evNodes[2].dataset.failed, 'true');
+  assert.ok(evNodes[2].querySelector('details.chat-event-details'), 'multi-line output renders collapsible <details>');
+
+  // 3. Compacting status shows 正在压缩上下文… even when state !== 'working'.
+  f.chat.renderRun({ state: 'done', compacting: true, stateStartedAt: '2026-12-08T00:00:00Z' });
+  assert.equal(f.chat.runStatus.hidden, false);
+  assert.match(f.chat.runText.textContent, /正在压缩上下文…/);
+
+  // 4. Identity change (after /clear) clears delivered slash receipt immediately without failing it.
+  f.chat.input.value = '/clear';
+  f.chat.updateComposer();
+  await f.chat.send('auto');
+  await flush();
+  assert.equal(f.chat.pending.length, 1);
+  assert.equal(f.chat.pending[0].text, '/clear');
+  f.setPage({ identity: { run: 'run-1', engine: 'claude', session: 's-after-clear' }, source: 'src-fresh', fresh: true, items: [], start: 0, end: 0, newer: false });
+  await f.chat.load('latest');
+  assert.equal(f.chat.pending.length, 0, 'delivered /clear receipt cleared immediately on identity rotation');
+
+  // 5. Unbound writable Codex (before first turn) keeps input enabled and sends WITHOUT target!
+  const cx = createChatFixture(t, { managed: true, engine: 'codex' });
+  cx.setPage({ waiting: '正在等待当前 CLI 的原生会话记录', writable: true, fresh: true, engine: 'codex', run: 'run-1', items: [] });
+  await cx.chat.load('latest');
+  assert.equal(cx.chat.identity ?? null, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(cx.chat.unboundWritable)), { engine: 'codex', run: 'run-1' });
+  assert.equal(cx.chat.input.disabled, false);
+  cx.chat.input.value = 'first codex message';
+  cx.chat.updateComposer();
+  assert.equal(cx.chat.sendBtn.disabled, false);
+  await cx.chat.send();
+  await flush();
+  assert.equal(cx.delivered.length, 1);
+  assert.equal(cx.delivered[0].target, undefined, 'unbound writable Codex sends without target');
+  assert.equal(cx.delivered[0].run, 'run-1');
+
+  // 6. Rollout binds with echoed first message (reconciles unbound receipt!), then Codex /new clears displayed list, shows cleared banner, clears receipt, keeps input enabled.
+  cx.setPage({ identity: { run: 'run-1', engine: 'codex', session: 'cx-1' }, source: 'cx-src', items: [{ id: 'u1', offset: 0, type: 'message', role: 'user', text: 'first codex message' }], start: 0, end: 10, newer: false });
+  await cx.chat.load('latest');
+  assert.equal(cx.chat.pending.length, 0, 'first unbound Codex message reconciles automatically once rollout binds');
+  assert.equal(cx.chat.list.children.length, 1);
+  cx.chat.input.value = '/new';
+  cx.chat.updateComposer();
+  await cx.chat.send();
+  await flush();
+  assert.equal(cx.chat.pending.length, 0, 'Codex /new receipt cleared immediately');
+  assert.equal(cx.chat.list.children.length, 0, 'displayed list cleared on Codex /new');
+  assert.equal(cx.chat.clearedBar.hidden, false);
+  assert.equal(cx.chat.input.disabled, false);
+});
+
+test('AgentChat slash menu, all 6 native Picker handlers (ZERO auto-switch to terminal), attachment guard, and never-steer guard', async (t) => {
+  const f = createChatFixture(t, { managed: true, engine: 'claude' });
+  await f.chat.load('latest');
+  let activeSwitches = 0;
+  const origSetActive = f.chat.setActive.bind(f.chat);
+  f.chat.setActive = (active, user) => {
+    if (!active) activeSwitches++;
+    return origSetActive(active, user);
+  };
+  let modelOpened = [];
+  f.chat.changeModel = async (retry, opts) => { modelOpened.push({ retry, opts }); };
+
+  // 1. Typing '/' opens slash menu with pinned order; '/tmp/foo' closes it; '/' button toggles it.
+  f.chat.input.value = '/';
+  f.chat.input.selectionStart = 1;
+  f.dom.dispatch(f.chat.input, 'input');
+  await flush();
+  assert.equal(f.chat.slashMenu.hidden, false);
+  assert.deepEqual(
+    f.chat.slashMenu.querySelectorAll('.chat-slash-item').slice(0, 4).map((el) => el.dataset.command),
+    ['compact', 'clear', 'model', 'effort'],
+  );
+  // ArrowDown moves selection, Tab fills '/clear ', Escape closes without touching draft.
+  f.dom.dispatch(f.chat.input, 'keydown', { key: 'ArrowDown' });
+  assert.equal(f.chat.slashIndex, 1);
+  f.dom.dispatch(f.chat.input, 'keydown', { key: 'Tab' });
+  assert.equal(f.chat.input.value, '/clear ');
+  assert.equal(f.chat.slashMenu.hidden, true);
+  // Filesystem path does not open slash menu.
+  f.chat.input.value = '/tmp/foo';
+  f.chat.input.selectionStart = 8;
+  f.dom.dispatch(f.chat.input, 'input');
+  await flush();
+  assert.equal(f.chat.slashMenu.hidden, true);
+  // Toolbar '/' button opens menu on empty input; Escape closes cleanly.
+  f.chat.input.value = '';
+  f.chat.slashBtn.click();
+  await flush();
+  assert.equal(f.chat.slashMenu.hidden, false);
+  f.dom.dispatch(f.chat.input, 'keydown', { key: 'Escape' });
+  assert.equal(f.chat.slashMenu.hidden, true);
+
+  // 2. Native handler 1: /model (no args) opens model picker; /model <id> (idle) switches in-place.
+  f.chat.input.value = '/model';
+  f.chat.updateComposer();
+  await f.chat.send();
+  assert.equal(modelOpened.length, 1);
+  assert.equal(f.delivered.length, 0);
+  assert.equal(f.chat.pending.length, 0);
+  assert.equal(activeSwitches, 0);
+
+  f.chat.input.value = '/model claude-opus-5-5';
+  f.chat.updateComposer();
+  await f.chat.send();
+  assert.equal(f.switchedModels.length, 1);
+  assert.equal(f.switchedModels[0].model, 'claude-opus-5-5');
+  assert.equal(f.switchedModels[0].opts.resume, false);
+  assert.equal(f.delivered.length, 0);
+  assert.equal(activeSwitches, 0);
+
+  // 3. Native handler 2: /effort (no args) opens inline effort popover with current effort marked; clicking option sends /effort max.
+  f.chat.input.value = '/effort';
+  f.chat.updateComposer();
+  await f.chat.send();
+  assert.equal(f.chat.effortPopover.hidden, false);
+  assert.equal(f.delivered.length, 0);
+  assert.equal(f.chat.effortPopover.querySelector('[data-effort="high"]').getAttribute('aria-current'), 'true');
+  f.chat.effortPopover.querySelector('[data-effort="max"]').click();
+  await flush();
+  assert.equal(f.chat.effortPopover.hidden, true);
+  assert.equal(f.delivered.at(-1).text, '/effort max');
+  assert.equal(f.delivered.at(-1).when, 'auto');
+  assert.equal(activeSwitches, 0);
+
+  // 4. Native handler 3: /usage, /cost, /stats render inline usage card with 打开用量统计 button.
+  const deliveredBeforeUsage = f.delivered.length;
+  for (const cmd of ['/usage', '/cost', '/stats']) {
+    f.chat.input.value = cmd;
+    f.chat.updateComposer();
+    await f.chat.send();
+    const card = f.chat.inlineCardHost.querySelector('.chat-inline-card[data-card="usage"]');
+    assert.ok(card, `${cmd} renders inline usage card`);
+    assert.match(card.textContent, /claude-sonnet-5-5/);
+  }
+  f.chat.inlineCardHost.querySelector('.chat-inline-action').click();
+  await flush();
+  assert.equal(f.usageOpens.length, 1);
+  assert.equal(f.delivered.length, deliveredBeforeUsage, '/usage never writes to PTY');
+  assert.equal(activeSwitches, 0);
+
+  // 5. Native handler 4: /status renders inline status card with effort, session copy, and compacting flag.
+  f.cards.get('run-1').compacting = true;
+  f.chat.input.value = '/status';
+  f.chat.updateComposer();
+  await f.chat.send();
+  const statusCard = f.chat.inlineCardHost.querySelector('.chat-inline-card[data-card="status"]');
+  assert.ok(statusCard);
+  assert.match(statusCard.textContent, /high/);
+  assert.match(statusCard.textContent, /正在压缩上下文/);
+  statusCard.querySelector('.chat-inline-copy').click();
+  assert.equal(f.copied.at(-1).text, 's-1');
+  assert.equal(f.delivered.length, deliveredBeforeUsage);
+  assert.equal(activeSwitches, 0);
+
+  // 6. Native handler 5: /resume & /continue open native agent history filtered to engine.
+  for (const cmd of ['/resume', '/continue']) {
+    f.chat.input.value = cmd;
+    f.chat.updateComposer();
+    await f.chat.send();
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(f.historyOpens)), [{ engine: 'claude' }, { engine: 'claude' }]);
+  assert.equal(f.delivered.length, deliveredBeforeUsage);
+  assert.equal(activeSwitches, 0);
+
+  // 7. Native handler 6: /permissions renders inline terminal-dialog card (ZERO auto-switch); 发 Esc 取消 calls cancelTerminalDialog; only explicit click switches!
+  f.chat.input.value = '/permissions';
+  f.chat.updateComposer();
+  await f.chat.send();
+  const dlgCard = f.chat.inlineCardHost.querySelector('.chat-inline-card[data-card="terminal-dialog"]');
+  assert.ok(dlgCard);
+  assert.equal(activeSwitches, 0, '/permissions MUST NEVER auto-switch to terminal');
+  const btns = [...dlgCard.querySelectorAll('.chat-inline-action')];
+  assert.deepEqual(btns.map((b) => b.textContent), ['切到终端操作', '发 Esc 取消']);
+  btns[1].click();
+  await flush();
+  assert.equal(f.cancelDialogCalls.length, 1);
+  assert.match(f.chat.notice.textContent, /已发送 Esc 取消终端对话框/);
+  assert.equal(activeSwitches, 0);
+
+  // Delivery refusal code === 'dialog' also shows inline card with zero auto-switch!
+  f.setDeliverResult({ ok: false, notSent: true, code: 'dialog', error: '终端正显示确认框' });
+  f.chat.input.value = 'hello';
+  f.chat.updateComposer();
+  await f.chat.send();
+  await flush();
+  assert.ok(f.chat.inlineCardHost.querySelector('.chat-inline-card[data-card="terminal-dialog"]'));
+  assert.equal(activeSwitches, 0, 'dialog refusal MUST NEVER auto-switch to terminal');
+
+  // 8. Attachment guard blocks slash command without clearing input or attachments.
+  f.setDeliverResult({ ok: true, delivered: true });
+  f.chat.attachments = [{ kind: 'file', label: 'a.txt', text: '文件引用：@/repo/a.txt' }];
+  f.chat.input.value = '/compact';
+  f.chat.updateComposer();
+  const countBeforeGuard = f.delivered.length;
+  await f.chat.send();
+  assert.equal(f.delivered.length, countBeforeGuard);
+  assert.equal(f.chat.input.value, '/compact', 'input preserved on attachment guard');
+  assert.equal(f.chat.attachments.length, 1, 'attachments preserved on attachment guard');
+  assert.match(f.chat.notice.textContent, /斜杠命令不能携带附件或引用/);
+
+  // 9. Never-steer guard: while working in 'cli' mode, /compact sends when: 'auto' (never 'steer')!
+  f.chat.attachments = [];
+  f.cards.get('run-1').state = 'working';
+  f.cards.get('run-1').compacting = false;
+  f.chat.input.value = '/compact';
+  f.chat.updateComposer();
+  f.dom.dispatch(f.chat.input, 'keydown', { key: 'Enter' });
+  await flush();
+  assert.equal(f.delivered.at(-1).text, '/compact');
+  assert.equal(f.delivered.at(-1).when, 'auto');
+});
+
+test('AgentChat waiting single-choice question replies directly on Enter via replyAgent and queues on Mod+Enter', async (t) => {
+  const f = createChatFixture(t, { managed: true, engine: 'claude', isMac: true });
+  await f.chat.load('latest');
+  f.cards.get('run-1').state = 'waiting';
+  f.cards.get('run-1').ask = { kind: 'question', questionID: 'q-42', text: 'Apply patch?', options: ['Yes', 'No'] };
+  f.chat.input.value = '  Yes  ';
+  f.chat.updateComposer();
+  f.chat.renderQuestion();
+  assert.equal(f.chat.interjectBtn.textContent, '排队');
+  assert.equal(f.chat.interjectBtn.dataset.when, 'queue');
+  assert.match(f.chat.keyboardHint.textContent, /Enter 回复此问题/);
+
+  // Bare Enter calls replyAgent with normalized option label and NEVER posts to /queue.
+  f.dom.dispatch(f.chat.input, 'keydown', { key: 'Enter' });
+  await flush();
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.replies[0].run, 'run-1');
+  assert.equal(f.replies[0].body.questionID, 'q-42');
+  assert.equal(f.replies[0].body.text, 'Yes');
+  assert.equal(f.delivered.length, 0, 'waiting direct reply never posts to /queue');
+  assert.equal(f.chat.input.value, '');
+  assert.equal(f.chat.answeredQuestion, 'q-42');
+
+  // New waiting question + Mod+Enter queues instead of replying.
+  f.cards.get('run-1').ask = { kind: 'question', questionID: 'q-43', text: 'Next?', options: ['A', 'B'] };
+  f.chat.input.value = 'follow up after answer';
+  f.chat.updateComposer();
+  f.dom.dispatch(f.chat.input, 'keydown', { key: 'Enter', metaKey: true });
+  await flush();
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.delivered.length, 1);
+  assert.equal(f.delivered[0].when, 'queue');
+});
+
+test('placeQuote routes to active Chat UI addQuoteChip (managed & unmanaged) and terminals.js unmanagedSignature tracks model/compacting/effort', async () => {
+  // 1. Verify unmanagedSignature in terminals.js reacts to usage.model, compacting, and effort.
+  const termSrc = readJS('terminals.js');
+  const sigLine = termSrc.match(/^const unmanagedSignature = .*;$/m)?.[0];
+  assert.ok(sigLine, 'unmanagedSignature exists in terminals.js');
+  const unmanagedSignature = vm.runInNewContext(`${sigLine}\nunmanagedSignature;`);
+  const base = { engine: 'claude', state: 'done', usage: { model: 'claude-sonnet-5-5' }, compacting: false, effort: 'medium' };
+  assert.notEqual(unmanagedSignature(base), unmanagedSignature({ ...base, usage: { model: 'claude-opus-5-5' } }));
+  assert.notEqual(unmanagedSignature(base), unmanagedSignature({ ...base, compacting: true }));
+  assert.notEqual(unmanagedSignature(base), unmanagedSignature({ ...base, effort: 'high' }));
+
+  // 2. Verify placeQuote routes directly to pane.chat.addQuoteChip when pane.chat.active is true.
+  const quoteSrc = readJS('quote-to.js').replace(/^import .*;\n/gm, '').replace(/export async function/g, 'async function').replace(/export function/g, 'function');
+  const addedChips = [], legacyQuotes = [], toasts = [];
+  const chatPane = {
+    id: 'p1', agent: { run: 'r1' }, isAgentPane: true,
+    chat: { active: true, addQuoteChip: (q) => { addedChips.push(q); return true; } },
+    label: () => 'Claude',
+  };
+  const scope = {
+    document: { addEventListener() {} },
+    app: { agents: new Map(), ui: { ctx: 'c' }, wsId: 'w' },
+    paneOf: (id) => (id === 'p1' ? chatPane : null),
+    addQuote: (...args) => { legacyQuotes.push(args); return true; },
+    grantPageTo() {},
+    toast: (msg) => toasts.push(msg),
+    displayName: () => 'Claude',
+    targetKey: (x) => x.terminal,
+    contextMenu() {}, contextTerminals: () => [], allPanes: () => [], quoteTargetOrder: () => [], workspaceTerminals: () => [],
+  };
+  vm.runInNewContext(`${quoteSrc}\nglobalThis.placeQuote = placeQuote;`, scope);
+  const ok = await scope.placeQuote('p1', { kind: 'requirements', label: '回顾要求', text: '1. 保留现有接口' });
+  assert.equal(ok, true);
+  assert.equal(addedChips.length, 1);
+  assert.equal(addedChips[0].text, '1. 保留现有接口');
+  assert.equal(legacyQuotes.length, 0, 'hidden .dq-composer addQuote must not be used when Chat UI is active');
+});
+
+test('chat-model.js: local candidate source badges, compatible profile switch, 0-turn Codex fresh restart, and unmanaged Codex modal', async () => {
+  const modelSrc = readJS('chat-model.js').replace(/^import .*;\n/gm, '').replace('export async function', 'async function');
+  const walk = (n) => (n && typeof n === 'object' ? [n, ...(n.children || []).flatMap(walk)] : []);
+  const h = (selector, attrs, ...children) => {
+    if (!attrs || typeof attrs !== 'object' || attrs.selector) { children.unshift(attrs); attrs = {}; }
+    return { selector, value: attrs.value || '', attrs, children, focus() {} };
+  };
+
+  // Case A: Local candidates render Chinese source badges (never paths) and compatible profile triggers profile restart.
+  let restartArgs = null, modalOpts = null;
+  const replacement = { notice: {}, setActive() {} };
+  const chatA = {
+    p: { hostID: 'h1', ws: 'w1', id: 't1', agent: { run: 'r1', engine: 'claude' }, info: {} },
+    identity: { run: 'r1', engine: 'claude', session: 's1' },
+    pending: [], attachments: [], input: { value: '', selectionStart: 0 }, notice: {}, modelBtn: { disabled: false },
+    sameSession: () => true, saveDraft() {}, modelDraftOwner: (o) => o, handoffModelDraft: () => ({ session: 's1' }),
+    api: {
+      agent: async () => ({ run: 'r1', terminal: 't1', id: 's1', engine: 'claude', profile: 'Claude', state: 'done', usage: { model: 'claude-sonnet-5-5' } }),
+      terminalChatModels: async () => ({
+        engine: 'claude', managed: true, profile: 'Claude',
+        current: { observed: 'claude-sonnet-5-5', selection: 'claude-sonnet-5-5', effort: 'high' },
+        canSwitchInPlace: true, canRestartFresh: false,
+        candidates: [{ id: 'claude-opus-5-5', sources: ['settings', 'project_settings', 'recent_local'] }],
+        profiles: [{ name: 'Claude Alt', command: 'claude-alt', models: ['claude-opus-5-5'], current: false }],
+      }),
+      restartAgent: async (run, body) => { restartArgs = { run, body }; return { terminal: { id: 't2' } }; },
+    },
+  };
+  let ctlCloseValue = null;
+  const scopeA = {
+    h, bus: { emit() {} }, activeHostID: () => 'h1',
+    app: { wsId: 'w1', agents: { bound: () => new Map([['r1', { state: 'done' }]]) } },
+    allPanes: () => [{ hostID: 'h1', id: 't1' }, { hostID: 'h1', id: 't2', chat: replacement }],
+    adoptTerminal() {}, swapTerminal: () => true, defaultSize: () => ({ cols: 80, rows: 24 }),
+    ...chatModelModel,
+    modal: async (options) => {
+      modalOpts = options;
+      options.init?.({ box: { classList: { add() {} } }, close: (v) => { ctlCloseValue = v; } });
+      const profileBtn = walk(options.body).find((n) => n.selector === 'button.btn.sm.chat-model-profile-btn');
+      assert.ok(profileBtn, 'compatible profile button rendered');
+      profileBtn.attrs.onclick();
+      return ctlCloseValue;
+    },
+  };
+  vm.runInNewContext(`${modelSrc}\nglobalThis.switchChatModel = switchChatModel;`, scopeA);
+  await scopeA.switchChatModel(chatA, { hostID: 'h1', ws: 'w1', run: 'r1', identity: chatA.identity });
+  const serializedBody = JSON.stringify(modalOpts.body);
+  assert.match(serializedBody, /设置/);
+  assert.match(serializedBody, /项目设置/);
+  assert.match(serializedBody, /本地常用/);
+  assert.equal(restartArgs.body.profile, 'Claude Alt');
+  assert.equal(restartArgs.body.force, false);
+
+  // Case B: 0-turn Codex (canRestartFresh: true, identity: null) restarts with fresh: true!
+  let freshRestartBody = null;
+  const chatB = {
+    ...chatA,
+    p: { hostID: 'h1', ws: 'w1', id: 't1', agent: { run: 'r1', engine: 'codex' }, info: {} },
+    identity: null,
+    unboundWritable: { engine: 'codex', run: 'r1' },
+    api: {
+      agent: async () => ({ run: 'r1', terminal: 't1', id: '', engine: 'codex', profile: 'Codex', state: 'done' }),
+      terminalChatModels: async () => ({
+        engine: 'codex', managed: true, profile: 'Codex',
+        current: { observed: '', selection: '', effort: '' },
+        canSwitchInPlace: false, canRestartFresh: true,
+        candidates: [{ id: 'gpt-5.4', sources: ['codex_config'] }],
+        profiles: [],
+      }),
+      restartAgent: async (_run, body) => { freshRestartBody = body; return { terminal: { id: 't2' } }; },
+    },
+  };
+  scopeA.modal = async (options) => {
+    const input = walk(options.body).find((n) => n.selector === 'input.text');
+    input.value = 'gpt-5.4';
+    return options.buttons.find((b) => b.primary).onClick();
+  };
+  await scopeA.switchChatModel(chatB, { hostID: 'h1', ws: 'w1', run: 'r1', identity: null });
+  assert.equal(freshRestartBody.model, 'gpt-5.4');
+  assert.equal(freshRestartBody.fresh, true);
+  assert.equal(freshRestartBody.target, undefined);
+  assert.equal(freshRestartBody.force, false);
+
+  // Case C: Unmanaged Codex opens informational modal with candidates and explicit '在终端打开 /model' button (cancel never switches to terminal).
+  let setActiveCalls = 0;
+  const chatC = {
+    ...chatA,
+    p: { hostID: 'h1', ws: 'w1', id: 't1', agent: null, info: { unmanaged: { engine: 'codex', state: 'done' } } },
+    identity: { engine: 'codex', session: 'cx-u' },
+    setActive: () => { setActiveCalls++; },
+    api: {
+      terminalChatModels: async () => ({
+        engine: 'codex', managed: false, profile: 'Codex',
+        current: { observed: 'gpt-5.4', selection: '', effort: '' },
+        canSwitchInPlace: false, canRestartFresh: false,
+        candidates: [{ id: 'gpt-5.4', sources: ['observed', 'codex_config'] }],
+        profiles: [],
+      }),
+    },
+  };
+  let seenLabels = [];
+  scopeA.modal = async (options) => { seenLabels = Array.from(options.buttons, (b) => b.label); return null; };
+  await scopeA.switchChatModel(chatC, { hostID: 'h1', ws: 'w1', run: '', identity: chatC.identity });
+  assert.deepEqual(seenLabels, ['取消', '在终端打开 /model']);
+  assert.equal(setActiveCalls, 0);
+
+  // Case D: Compatible profile switch buttons stay disabled while working or waiting (never hit 409 busy).
+  let profileBtnDisabled = false;
+  const chatD = {
+    ...chatA,
+    api: {
+      ...chatA.api,
+      agent: async () => ({ run: 'r1', terminal: 't1', id: 's1', engine: 'claude', profile: 'Claude', state: 'working', usage: { model: 'claude-sonnet-5-5' } }),
+    },
+  };
+  scopeA.modal = async (options) => {
+    const btn = walk(options.body).find((n) => n.selector === 'button.btn.sm.chat-model-profile-btn');
+    profileBtnDisabled = !!btn?.attrs?.disabled;
+    return null;
+  };
+  await scopeA.switchChatModel(chatD, { hostID: 'h1', ws: 'w1', run: 'r1', identity: chatD.identity });
+  assert.equal(profileBtnDisabled, true, 'profile switch buttons disabled while working');
+
+  // Case E: Unbound unmanaged Claude (canSwitchInPlace: false / identity: null) opens read-only picker and never POSTs /model.
+  let unboundLabels = [];
+  let unboundBodyText = '';
+  let termModelPosts = 0;
+  const chatE = {
+    ...chatC,
+    identity: null,
+    p: { hostID: 'h1', ws: 'w1', id: 't1', agent: null, info: { unmanaged: { engine: 'claude', state: 'done' } } },
+    api: {
+      terminalChatModels: async () => ({
+        engine: 'claude', managed: false, profile: 'Claude Code',
+        current: { observed: '', selection: '', effort: '' },
+        canSwitchInPlace: false, canRestartFresh: false,
+        candidates: [{ id: 'claude-sonnet-5-5', sources: ['settings'] }],
+        profiles: [],
+      }),
+      terminalModel: async () => { termModelPosts++; return { switched: true }; },
+    },
+  };
+  scopeA.modal = async (options) => {
+    unboundLabels = Array.from(options.buttons, (b) => b.label);
+    unboundBodyText = JSON.stringify(options.body);
+    return null;
+  };
+  await scopeA.switchChatModel(chatE, { hostID: 'h1', ws: 'w1', run: '', identity: null });
+  assert.deepEqual(unboundLabels, ['取消', '在终端打开 /model']);
+  assert.match(unboundBodyText, /手动启动 Claude/);
+  assert.equal(termModelPosts, 0);
+});
+
+test('r30 review regressions: unbound draft handoff/carry, queued Codex /new guard, non-slash draft preservation, unknownQuestion guard, mixed-case slash receipt', async (t) => {
+  // 1. 0-turn Codex fresh restart restores resumedDraft ('unbound') on applyWaitingPage,
+  //    and typing while unbound is carried (not wiped) when first rollout binds.
+  const cx = createChatFixture(t, { managed: true, engine: 'codex' });
+  cx.chat.resumedDraft = { text: 'handed-off fresh draft', refs: [], caret: 5, session: 'unbound' };
+  cx.setPage({ waiting: '正在等待当前 CLI 的原生会话记录', writable: true, fresh: true, engine: 'codex', run: 'run-1', items: [] });
+  await cx.chat.load('latest');
+  assert.equal(cx.chat.input.value, 'handed-off fresh draft', 'fresh Codex restart restores handed-off draft');
+  cx.chat.input.value = 'follow-up typed before rollout binds';
+  cx.setPage({ identity: { run: 'run-1', engine: 'codex', session: 'cx-bound-1' }, source: 'cx-src', items: [{ id: 'u1', offset: 0, type: 'message', role: 'user', text: 'first' }], start: 0, end: 10, newer: false });
+  await cx.chat.load('latest');
+  assert.equal(cx.chat.input.value, 'follow-up typed before rollout binds', 'unbound draft survives first rollout bind');
+
+  // 2. Queued /new on working Codex does NOT wipe displayed messages until actually delivered or page.cleared arrives.
+  cx.cards.get('run-1').state = 'working';
+  cx.setDeliverResult({ ok: true, delivered: false, queued: true });
+  cx.chat.input.value = '/new';
+  cx.chat.updateComposer();
+  await cx.chat.send();
+  await flush();
+  assert.equal(cx.chat.list.children.length, 1, 'queued /new keeps existing messages visible until executed');
+  assert.equal(cx.chat.clearedBar.hidden, true);
+  // Once queued /new drains and server reports page.cleared: true, list clears and drained slash receipt clears.
+  cx.chat.pending[0].queueDelivered = true;
+  cx.setPage({ identity: cx.chat.identity, source: 'cx-src', fresh: true, cleared: true, items: [], start: 0, end: 0, newer: false });
+  await cx.chat.load('latest');
+  assert.equal(cx.chat.list.children.length, 0);
+  assert.equal(cx.chat.clearedBar.hidden, false);
+  assert.equal(cx.chat.pending.length, 0, 'drained queued /new receipt clears on page.cleared');
+
+  // 3. Clicking '/' menu -> native /status preserves existing non-slash composer draft!
+  const cl = createChatFixture(t, { managed: true, engine: 'claude' });
+  await cl.chat.load('latest');
+  cl.chat.input.value = 'my unsent multi-line prompt';
+  cl.chat.slashBtn.click();
+  await flush();
+  const statusItem = cl.chat.slashMenu.querySelector('[data-command="status"]');
+  assert.ok(statusItem);
+  statusItem.click();
+  await flush();
+  assert.equal(cl.chat.input.value, 'my unsent multi-line prompt', 'native /status from menu preserves non-slash draft');
+  assert.ok(cl.chat.inlineCardHost.querySelector('.chat-inline-card[data-card="status"]'));
+
+  // 4. Waiting question unknownQuestion prevents duplicate Enter /reply and composerReplying disables sendBtn.
+  cl.cards.get('run-1').state = 'waiting';
+  cl.cards.get('run-1').ask = { kind: 'question', questionID: 'q-unk', text: 'Proceed?', options: ['Yes', 'No'] };
+  cl.chat.unknownQuestion = 'q-unk';
+  cl.chat.input.value = 'Yes';
+  cl.chat.updateComposer();
+  assert.equal(cl.chat.currentSendDecision().enter, 'auto', 'unknownQuestion must not allow duplicate direct reply');
+  cl.chat.composerReplying = true;
+  cl.chat.updateComposer();
+  assert.equal(cl.chat.sendBtn.disabled, true, 'composerReplying disables sendBtn while replyAgent is in flight');
+  cl.chat.composerReplying = false;
+
+  // 5. Case-insensitive slash receipt clearing on post-boundary event.
+  const id = { run: 'r1', engine: 'claude', session: 's1' };
+  const mixed = reconcileChatReceipts(
+    [{ id: 'm1', text: '/COMPACT', kind: 'delivered', status: '已投递', boundaryOffset: 100, deliveredAt: 1000, context: { identity: id, source: 'src1' } }],
+    [{ id: 'ev1', offset: 120, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' }],
+    { identity: id, source: 'src1', now: 2000 },
+  );
+  assert.equal(mixed.changed, true);
+  assert.equal(mixed.remaining.length, 0);
+
+  // 6. Codex /new -> first follow-up message rebinds from cleared S1 to new rollout S2 at offset 0 and reconciles cleanly (never stuck!).
+  const cx2 = createChatFixture(t, { managed: true, engine: 'codex' });
+  const idS1 = { run: 'run-1', engine: 'codex', session: 'S1' };
+  const idS2 = { run: 'run-1', engine: 'codex', session: 'S2' };
+  cx2.setPage({ identity: idS1, source: 'cx-s1', items: [{ id: 'old-1', offset: 0, type: 'message', role: 'assistant', text: 'old turn' }], start: 0, end: 500, newer: false });
+  await cx2.chat.load('latest');
+  // Queued /new on working Codex -> server tail poll returns cleared:true, end:0 (even before applyQueueView sets queueDelivered!).
+  cx2.cards.get('run-1').state = 'working';
+  cx2.setDeliverResult({ ok: true, delivered: false, queued: true, item: { id: 'q-new-2' } });
+  cx2.chat.input.value = '/new';
+  cx2.chat.updateComposer();
+  await cx2.chat.send();
+  await flush();
+  assert.equal(cx2.chat.pending.length, 1);
+  cx2.setPage({ identity: idS1, source: 'cx-s1', fresh: true, cleared: true, items: [], start: 0, end: 0, newer: false });
+  await cx2.chat.load('tail');
+  assert.equal(cx2.chat.pending.length, 0, 'queued /new receipt clears on cleared tail page even before queue poll');
+  assert.equal(cx2.chat.clearedSession, 'S1');
+  assert.equal(cx2.chat.end, 0);
+  // User sends first follow-up message while S1 is cleared; ?identity=1 returns cleared:true, end:0.
+  cx2.cards.get('run-1').state = 'done';
+  cx2.setPage({ identity: idS1, source: 'cx-s1', fresh: true, cleared: true, items: [], start: 0, end: 0, newer: false, alive: true });
+  cx2.setDeliverResult({ ok: true, delivered: true, queued: false });
+  cx2.chat.input.value = 'first message in new thread';
+  cx2.chat.updateComposer();
+  await cx2.chat.send();
+  await flush();
+  assert.equal(cx2.chat.pending.length, 1);
+  assert.equal(cx2.chat.pending[0].clearedFromSession, 'S1');
+  assert.equal(cx2.chat.pending[0].boundaryOffset, 0);
+  // Codex creates new rollout S2 at offset 0 echoing the message -> identity rotates S1->S2, receipt rebinds and clears!
+  cx2.setPage({
+    identity: idS2,
+    source: 'cx-s2',
+    items: [{ id: 'u-s2', offset: 0, type: 'message', role: 'user', text: 'first message in new thread' }],
+    start: 0,
+    end: 80,
+    newer: false,
+  });
+  await cx2.chat.load('tail');
+  assert.equal(cx2.chat.identity.session, 'S2');
+  assert.equal(cx2.chat.pending.length, 0, 'post-clear follow-up receipt rebinds to S2 and reconciles instead of sticking forever');
+});

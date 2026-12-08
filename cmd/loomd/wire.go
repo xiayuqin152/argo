@@ -715,6 +715,7 @@ func (f *features) start(s *server.Server) error {
 	s.ReopenAgent, s.AgentResumable = f.restore.Reopen, restore.Resumable
 	s.ReopenAgentWithContext = f.restore.ReopenWithContext
 	s.ReopenAgentModel = f.restore.ReopenWithContextSession
+	s.ReopenAgentFreshModel = f.restore.ReopenFreshModel
 	// B-01: an Agent waiting in browser ask-user is shown as waiting for the
 	// user; the hub wakes the Agent poll when such a request starts,
 	// reaches its reminder or ends.

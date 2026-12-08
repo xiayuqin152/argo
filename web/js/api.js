@@ -606,6 +606,9 @@ export function createApi(hostClient) {
   allTerminals: (opts) => waitingSeenRead(hostClient.hostID, async () => cloneEnvelope(await req('GET', '/api/terminals', undefined, opts)), conditionalSeenData),
   terminalChat: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat?${qs(q)}`, undefined, { quiet: true, signal }),
   terminalChatNavigation: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/navigation?${qs(q)}`, undefined, { quiet: true, signal }),
+  terminalChatModels: (id, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/models`, undefined, { quiet: true, signal }),
+  terminalModel: (id, body) => req('POST', `/api/terminals/${enc(id)}/model`, body),
+  cancelTerminalDialog: (id, target = null) => req('POST', `/api/terminals/${enc(id)}/cancel-dialog`, target ? { target } : {}),
   terminalUserTurns: async (id, q = {}, { signal = null, conditional = null } = {}) => {
     const query = qs(q);
     const reply = cloneEnvelope(await req('GET', `/api/terminals/${enc(id)}/user-turns${query ? '?' + query : ''}`, undefined, { quiet: true, signal, conditional }));
@@ -908,8 +911,12 @@ export function createApi(hostClient) {
   resumeCheck: (id, { ws, run, engine, source, profile, autoProfile, context, newTab }) => req('GET', `/api/sessions/${enc(id)}/resume-check?${qs({ ws, run, engine, source, profile, autoProfile, context, newTab: newTab ? '1' : undefined })}`, undefined, { quiet: true }),
   forkSession: (id, body) => pageLaunch(`/api/sessions/${enc(id)}/fork`, body),
   resume: (run, body) => req('POST', `/api/agents/${enc(run)}/resume`, body),
-  // FT100-05: `/model <id>`, then 续跑 once Claude Code has set it
-  switchModel: (run, model) => req('POST', `/api/agents/${enc(run)}/model`, { model }),
+  // FT100-05: `/model <id>`, then 续跑 once Claude Code has set it (or resume: false for in-place chat switch)
+  switchModel: (run, model, opts = {}) => req('POST', `/api/agents/${enc(run)}/model`, {
+    model,
+    ...(opts && opts.resume !== undefined ? { resume: opts.resume } : {}),
+    ...(opts && opts.target ? { target: opts.target } : {}),
+  }),
   // v1.45 automatic continuation: global switch, per-run state and override.
   continueSettings: () => req('GET', '/api/agents/continue/settings'),
   setContinueSettings: (body) => req('PUT', '/api/agents/continue/settings', body),

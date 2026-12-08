@@ -207,11 +207,13 @@ for (const name of ['stopBtn', 'jump']) test(`session reset releases a retained 
   assert.deepEqual([f.chat.input.selectionStart, f.chat.input.selectionEnd], [2, 7]);
 });
 
-function modelFixture(disableBlurs) {
+function modelFixture(disableBlurs, engine = 'codex') {
   const f = fixture();
-  Object.assign(f.card, { state: 'done', ask: null, profile: 'Fixture', engine: 'claude', modelSelection: '', usage: { model: 'observed' } });
+  f.chat.p.agent = { run: 'run', engine };
+  f.chat.identity = { run: 'run', session: 'one', engine };
+  Object.assign(f.card, { state: 'done', ask: null, profile: 'Fixture', engine, modelSelection: '', usage: { model: 'observed' } });
   f.chat.api.agent = async () => f.card;
-  f.chat.api.modelTiers = async () => ({ tiers: [{ profile: 'Fixture', engine: 'claude', model: 'configured', available: true }] });
+  f.chat.api.modelTiers = async () => ({ tiers: [{ profile: 'Fixture', engine, model: 'configured', available: true }] });
   f.chat.modelDraftOwner = owner => owner;
   f.chat.handoffModelDraft = owner => ({ session: owner.identity.session });
   f.context.defaultSize = () => ({ cols: 80, rows: 24 });
@@ -354,6 +356,26 @@ for (const disableBlurs of [true, false]) {
     restart.response.resolve({ terminal: { id: 'new-terminal' }, resumed: true }); await switching;
     assert.equal(f.document.activeElement, replacementInput);
     assert.notEqual(f.document.activeElement, f.chat.modelBtn);
+    assertModelListenersReleased(f);
+  });
+
+  test(`Claude in-place model switch success and failure restore keyboard opener without pane swap (disableBlurs=${disableBlurs})`, async () => {
+    const f = modelFixture(disableBlurs, 'claude'); modelDialog(f, 'configured');
+    const switched = [];
+    f.chat.api.switchModel = async (run, model, opts) => { switched.push({ run, model, opts }); return { switched: true, model }; };
+    f.chat.poll = () => {};
+    await f.chat.changeModel();
+    assert.equal(switched.length, 1);
+    assert.equal(switched[0].model, 'configured');
+    assert.equal(switched[0].opts.resume, false);
+    assert.equal(f.document.activeElement, f.chat.modelBtn);
+    assert.equal(f.chat.modelBtn.disabled, false);
+    assertModelListenersReleased(f);
+
+    f.chat.api.switchModel = async () => { throw Error('in-place refused'); };
+    await f.chat.changeModel();
+    assert.equal(f.document.activeElement, f.chat.modelBtn);
+    assert.equal(f.chat.modelBtn.disabled, false);
     assertModelListenersReleased(f);
   });
 }

@@ -269,6 +269,7 @@ type refusal struct {
 	msg    string
 	stage  error
 	dialog bool
+	code   string
 }
 
 func (r refusal) Error() string { return r.msg }
@@ -285,6 +286,14 @@ func guardRefusal(stage error, why string) refusal {
 		return refusal{msg: "已填进输入框，回车没有按：" + why + "；请在终端里查看", stage: stage}
 	}
 	return refusal{msg: why + "，常用命令没有发送；请先在终端里看一下", stage: stage}
+}
+
+// codedRefusal is a guardRefusal that carries an explicit machine code
+// (such as "session_changed" or "terminal_exited") instead of generic "guard".
+func codedRefusal(stage error, code, why string) refusal {
+	r := guardRefusal(stage, why)
+	r.code = code
+	return r
 }
 
 // writeUnlessWaiting runs write unless run waits on a permission prompt or a
@@ -321,7 +330,13 @@ func (s *Server) writeUnlessWaiting(run, terminal string, inputAt time.Time, wai
 			// the screen (BG86-01).
 			answeredAt := s.agents.permissionAnsweredAt(terminal, inputAt, false) // under e.mu: never wait
 			open := s.agents.permissionDialogOpen(e, terminal, answeredAt, 0)
-			if state.Of(answeredPermissions(e.snap, answeredAt, open), e.track.ResetAt, time.Now()).State == state.Waiting {
+			snap := answeredPermissions(e.snap, answeredAt, open)
+			if e.manifest.Profile.Engine == "claude" && terminal != "" && hasWaitingAsk(snap) && hasStaleIdlePromptAsk(snap) {
+				if s.agents.idlePromptCleanLocked(e, terminal, snap.IdlePromptAt, 0) {
+					snap = clearIdlePromptAsks(snap, snap.IdlePromptAt)
+				}
+			}
+			if state.Of(snap, e.track.ResetAt, time.Now()).State == state.Waiting {
 				return waiting
 			}
 			return write()

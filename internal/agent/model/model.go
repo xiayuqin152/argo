@@ -528,7 +528,10 @@ type Agent struct {
 	Cwd string
 	// Compacting is true between PreCompact and PostCompact.
 	Compacting bool
-	Usage      Usage
+	// Effort is the reasoning/effort level the CLI last reported (e.g. "low",
+	// "medium", "high", "xhigh", "max", "auto").
+	Effort string
+	Usage  Usage
 	Changes    []Change // one entry per file, latest first
 	// HookAt is the latest hook event for this agent. Hooks arrive while the
 	// native transcript is still being written, so it is evidence of life
@@ -1356,6 +1359,9 @@ type Snapshot struct {
 	UserHookFailures int `json:"-"`
 	// Workflows are the session's Workflow runs, oldest first (FT99-01).
 	Workflows []Workflow `json:"-"`
+	// IdlePromptAt is the latest root Notification(idle_prompt) timestamp, used
+	// with live screen corroboration to clear stale waiting asks.
+	IdlePromptAt time.Time `json:"-"`
 }
 
 func isCleanUTF8(s string) bool {

@@ -64,7 +64,7 @@ setAgentPaste(async (terminal, text, selection) => {
 setCodeContextComposer(id => toggleComposer(id, true, { focus: false, compact: true }));
 // A pasted or phone-frame image path (terminals.js pasteImage).
 setAgentDeliver(deliver);
-setChatDelivery(deliver, { openQueue, setQueued });
+setChatDelivery(deliver, { openQueue, setQueued, resumeRun });
 
 const agentName = displayName;
 const queuedOf = (run) => app.agents.get(run)?.queued || 0;

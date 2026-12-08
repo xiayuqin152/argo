@@ -19,7 +19,7 @@ const sources = {
 };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(retainDisabled = false, dirty = false) {
+function fixture(retainDisabled = false, dirty = false, engine = 'codex') {
   const listeners = new Map(), windowListeners = new Map();
   const add = (map, name, handler) => { if (!map.has(name)) map.set(name, new Set()); map.get(name).add(handler); };
   const remove = (map, name, handler) => map.get(name)?.delete(handler);
@@ -50,7 +50,7 @@ function fixture(retainDisabled = false, dirty = false) {
   const walk = element => element instanceof Element ? [element, ...element.children.flatMap(walk)] : [];
   let host = 'host', dialog, registrations = 0, phase = 'catalog', post;
   const controls = [], focusScopes = new Set();
-  const agent = { run: 'run', terminal: 'old', id: 'native', profile: 'Fixture', engine: 'claude', state: 'done' };
+  const agent = { run: 'run', terminal: 'old', id: 'native', profile: 'Fixture', engine, state: 'done' };
   const scope = { document, h, icon: () => h('svg'), activeHostID: () => host,
     window: { addEventListener: (name, handler) => add(windowListeners, name, handler), removeEventListener: (name, handler) => remove(windowListeners, name, handler) },
     app: { wsId: 'ws', agents: { bound: () => new Map([['run', agent]]) } }, toast() {},
@@ -74,13 +74,14 @@ function fixture(retainDisabled = false, dirty = false) {
   vm.runInContext(sources['chat-model.js'].replace(/^import .*;\n/gm, '').replace('export async function', 'async function'), scope);
   scope.chatModelModule = { switchChatModel: scope.switchChatModel };
   vm.runInContext(`class Chat { ${sources['agent-chat.js'].replace("await import('./chat-model.js')", 'globalThis.chatModelModule')} } globalThis.Chat = Chat;`, scope);
-  const identity = { engine: 'claude', run: 'run', session: 'native' };
-  const chat = Object.assign(new scope.Chat(), { active: true, identity, p: { hostID: 'host', ws: 'ws', id: 'old', agent: { run: 'run' } },
-    pending: [], notice: {}, modelBtn: h('button'), input: h('textarea'), updateComposer() {}, saveDraft() {},
+  const identity = { engine, run: 'run', session: 'native' };
+  const chat = Object.assign(new scope.Chat(), { active: true, identity, p: { hostID: 'host', ws: 'ws', id: 'old', agent: { run: 'run', engine } },
+    pending: [], notice: {}, modelBtn: h('button'), input: h('textarea'), updateComposer() {}, saveDraft() {}, poll() {},
     sessionContext() { return { identity: this.identity, hostID: 'host', ws: 'ws', run: 'run' }; },
     sameSession(context) { return !this.disposed && this.identity === context.identity && this.p.agent.run === context.run; },
     modelDraftOwner: owner => owner, handoffModelDraft: () => ({}),
-    api: { agent: async () => agent, modelTiers: async () => ({ tiers: [{ profile: 'Fixture', engine: 'claude', model: 'A', available: true }] }),
+    api: { agent: async () => agent, modelTiers: async () => ({ tiers: [{ profile: 'Fixture', engine, model: 'A', available: true }] }),
+      switchModel: async (_run, model) => { phase = 'in-place'; post = model; return { switched: true, model }; },
       restartAgent: async (_run, body) => { phase = 'restart'; post = body.model; throw Error('fixture restart failure'); } } });
   chat.modelBtn.focus();
   const released = () => {
@@ -89,7 +90,8 @@ function fixture(retainDisabled = false, dirty = false) {
     for (const map of [listeners, windowListeners]) for (const handlers of map.values()) assert.equal(handlers.size, 0);
   };
   const close = value => dialog.close(value);
-  const confirm = () => walk(dialog.box).find(element => element.children.includes('按所选模型重启并恢复')).onclick();
+  const primaryLabel = engine === 'claude' ? '切换模型' : '按所选模型重启并恢复';
+  const confirm = () => walk(dialog.box).find(element => element.children.includes(primaryLabel)).onclick();
   const select = () => walk(dialog.box).find(element => element.selector === 'select.text');
   const input = () => walk(dialog.box).find(element => element.selector === 'input.text');
   return { chat, scope, document, other: h('textarea'), close, confirm, select, input, released, post: () => post,
@@ -217,6 +219,15 @@ for (const retainDisabled of [false, true]) {
     assert.equal(f.document.activeElement, f.other); assert.equal(f.post(), undefined);
   });
 }
+
+test('Claude in-place dialog confirms with 切换模型 and restores opener focus cleanly', async () => {
+  const f = fixture(false, false, 'claude'), pending = f.chat.changeModel(); await tick();
+  f.input().value = 'claude-opus-5-5'; f.input().oninput();
+  f.confirm(); await pending; f.released();
+  assert.equal(f.phase(), 'in-place');
+  assert.equal(f.post(), 'claude-opus-5-5');
+  assert.equal(f.document.activeElement, f.chat.modelBtn);
+});
 
 test('shared modal without Chat ownership options still restores its opener', async () => {
   const f = fixture(); f.other.focus();

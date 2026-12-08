@@ -500,6 +500,29 @@ func codexCurrentModel(o object) string {
 	return model.Clip(model.OneLine(name), 120)
 }
 
+func codexCurrentEffort(o object) string {
+	p := obj(o["payload"])
+	var effort string
+	switch str(o["type"]) {
+	case "turn_context":
+		effort = firstNonEmpty(
+			str(p["effort"]),
+			str(p["reasoning_effort"]),
+			str(nested(p["collaboration_mode"], "settings", "reasoning_effort")),
+		)
+	case "event_msg":
+		if str(p["type"]) == "thread_settings_applied" {
+			ts := obj(p["thread_settings"])
+			effort = firstNonEmpty(
+				str(ts["effort"]),
+				str(ts["reasoning_effort"]),
+				str(nested(ts["collaboration_mode"], "settings", "reasoning_effort")),
+			)
+		}
+	}
+	return model.Clip(model.OneLine(effort), 40)
+}
+
 // trimCodexCommand cuts a CommandExecution record's output before decoding,
 // except an ephemeral-env CLI command whose output names environments.
 func trimCodexCommand(line []byte) []byte {
@@ -1747,13 +1770,27 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 	case "turn_context":
 		if hasPayload {
 			var tc struct {
-				Model string `json:"model"`
+				Model             string `json:"model"`
+				Effort            string `json:"effort"`
+				ReasoningEffort   string `json:"reasoning_effort"`
+				CollaborationMode *struct {
+					Settings *struct {
+						ReasoningEffort string `json:"reasoning_effort"`
+					} `json:"settings"`
+				} `json:"collaboration_mode"`
 			}
 			if err := json.Unmarshal(pb, &tc); err != nil {
 				return err
 			}
 			if name := model.Clip(model.OneLine(tc.Model), 120); name != "" {
 				a.Usage.Model = name
+			}
+			collabEffort := ""
+			if tc.CollaborationMode != nil && tc.CollaborationMode.Settings != nil {
+				collabEffort = tc.CollaborationMode.Settings.ReasoningEffort
+			}
+			if effort := model.Clip(model.OneLine(firstNonEmpty(tc.Effort, tc.ReasoningEffort, collabEffort)), 40); effort != "" {
+				a.Effort = effort
 			}
 		}
 		return nil
@@ -1810,13 +1847,27 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				}
 				if tsb, ok := codexTrimObject(ts.ThreadSettings); ok {
 					var settings struct {
-						Model string `json:"model"`
+						Model             string `json:"model"`
+						Effort            string `json:"effort"`
+						ReasoningEffort   string `json:"reasoning_effort"`
+						CollaborationMode *struct {
+							Settings *struct {
+								ReasoningEffort string `json:"reasoning_effort"`
+							} `json:"settings"`
+						} `json:"collaboration_mode"`
 					}
 					if err := json.Unmarshal(tsb, &settings); err != nil {
 						return err
 					}
 					if name := model.Clip(model.OneLine(settings.Model), 120); name != "" {
 						a.Usage.Model = name
+					}
+					collabEffort := ""
+					if settings.CollaborationMode != nil && settings.CollaborationMode.Settings != nil {
+						collabEffort = settings.CollaborationMode.Settings.ReasoningEffort
+					}
+					if effort := model.Clip(model.OneLine(firstNonEmpty(settings.Effort, settings.ReasoningEffort, collabEffort)), 40); effort != "" {
+						a.Effort = effort
 					}
 				}
 				return nil
@@ -2562,6 +2613,9 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	}
 	if name := codexCurrentModel(o); name != "" {
 		a.Usage.Model = name
+	}
+	if effort := codexCurrentEffort(o); effort != "" {
+		a.Effort = effort
 	}
 	// Model settings are metadata, not Agent activity. In particular, picking a
 	// model after task_complete must leave the session's done state untouched.

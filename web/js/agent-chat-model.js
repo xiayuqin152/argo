@@ -1,10 +1,244 @@
 // Delivery receipts are local state, not proof that a native row has the same
 // author. Without a real native attempt link, same-text rows stay unconfirmed.
-import { isDeliveryUnknown, UNKNOWN_DELIVERY_MESSAGE } from './delivery-model.js';
+import { isDeliveryUnknown, UNKNOWN_DELIVERY_MESSAGE, answerTarget, WAITING_REFUSAL } from './delivery-model.js';
 
 export const CHAT_WINDOW = 300;
 export const CHAT_RECEIPT_LIMIT = 20;
 export const CHAT_DELIVERED_GRACE_MS = 60_000;
+export const CHAT_WORKING_ENTER_KEY = 'argo.chat.workingEnter';
+
+export function readWorkingEnterMode(storage) {
+  try {
+    return storage?.getItem?.(CHAT_WORKING_ENTER_KEY) === 'queue' ? 'queue' : 'cli';
+  } catch {
+    return 'cli';
+  }
+}
+
+export function writeWorkingEnterMode(storage, mode) {
+  const value = mode === 'queue' ? 'queue' : 'cli';
+  try { storage?.setItem?.(CHAT_WORKING_ENTER_KEY, value); } catch { /* storage blocked */ }
+  return value;
+}
+
+const SLASH_COMMAND_RE = /^\/([A-Za-z][A-Za-z0-9_:-]*)(?:[ \t]+[^\r\n]*)?$/;
+export function isSlashCommandText(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) return false;
+  return SLASH_COMMAND_RE.test(trimmed);
+}
+
+function firstWord(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return '';
+  const idx = s.search(/\s/);
+  return idx < 0 ? s : s.slice(0, idx);
+}
+
+function slashCommandWord(text) {
+  if (!isSlashCommandText(text)) return '';
+  return firstWord(text).toLowerCase();
+}
+
+function eventMatchesCommand(evText, cmd) {
+  const fw = firstWord(evText).toLowerCase();
+  if (!fw) return false;
+  return fw === cmd || (!fw.startsWith('/') && `/${fw}` === cmd);
+}
+
+const PINNED_SLASH = {
+  claude: ['compact', 'clear', 'model', 'effort'],
+  codex: ['compact', 'clear', 'new', 'model'],
+};
+
+export function chatSlashMatches(table, q = '', engine = '') {
+  const query = String(q ?? '').toLowerCase();
+  const list = Array.isArray(table) ? table : [];
+  const matched = [];
+  for (const c of list) {
+    if (!c?.name) continue;
+    if (c.name.toLowerCase().startsWith(query)) {
+      matched.push(c);
+    } else {
+      const via = (c.aliases || []).find((a) => String(a || '').toLowerCase().startsWith(query));
+      if (via) matched.push({ ...c, via });
+    }
+  }
+  const pinned = PINNED_SLASH[engine] || [];
+  if (!pinned.length || matched.length < 2) return matched;
+  const rank = new Map(pinned.map((name, idx) => [name, idx]));
+  return matched
+    .map((item, idx) => ({ item, idx, pin: rank.has(item.name) ? rank.get(item.name) : pinned.length }))
+    .sort((a, b) => (a.pin - b.pin) || (a.idx - b.idx))
+    .map((x) => x.item);
+}
+
+export function resolveChatSendMode({
+  managed = false,
+  engine = '',
+  card = null,
+  queueView = null,
+  text = '',
+  hasAttachments = false,
+  isSlash = undefined,
+  workingEnterMode = 'cli',
+  answeredQuestion = null,
+  isMac = false,
+} = {}) {
+  const state = card?.state || '';
+  const steerableEngine = !!managed && (engine === 'claude' || engine === 'codex');
+  const codexApprovalsOK = engine !== 'codex'
+    || ((!card?.permission || card.permission === 'full') && (!card?.autonomy || card.autonomy === 'full'));
+  const qItems = Array.isArray(queueView?.items) ? queueView.items : [];
+  const hasArgoQueuePending = (card?.queued || 0) > 0
+    || qItems.some((it) => !it.native && !it.deliveryUnknown)
+    || (queueView?.later?.length || 0) > 0
+    || qItems.some((it) => !!it.pasted || !!it.deliveryUnknown || (it.native && it.native.state !== 'accepted'))
+    || !!queueView?.hold;
+  const slash = isSlash !== undefined ? !!isSlash : isSlashCommandText(text);
+  const enterMode = workingEnterMode === 'queue' ? 'queue' : 'cli';
+  const replyInfo = managed && state === 'waiting' && !hasAttachments && !slash ? answerTarget(card) : null;
+  const canDirectReply = !!(replyInfo?.mode === 'reply' && (!answeredQuestion || answeredQuestion !== card?.ask?.questionID));
+  const modEnter = isMac ? '⌘Enter' : 'Ctrl+Enter';
+  const modShiftEnter = isMac ? '⌘⇧Enter' : 'Ctrl+Shift+Enter';
+
+  if (managed && state === 'working') {
+    const canDefaultSteer = steerableEngine && codexApprovalsOK && enterMode === 'cli'
+      && !slash && !hasArgoQueuePending && !card?.ask;
+    if (canDefaultSteer) {
+      return {
+        enter: 'steer',
+        modEnter: 'queue',
+        modShiftEnter: 'steer',
+        canDirectReply: false,
+        hasArgoQueuePending,
+        codexApprovalsOK,
+        showEnterModeToggle: true,
+        secondary: {
+          show: true,
+          label: '排队',
+          when: 'queue',
+          disabled: false,
+          title: `排到本轮结束后按顺序送达 · ${modEnter}`,
+        },
+        interrupt: {
+          show: true,
+          label: '打断并发送',
+          disabled: false,
+          title: '先按 Esc 打断当前回合，等 Agent 回到输入框再发送这条消息',
+        },
+        keyboardHint: `Enter 发给 CLI · ${modEnter} 排队 · Shift+Enter 换行`,
+      };
+    }
+    const steerDisabled = slash || (steerableEngine && !codexApprovalsOK);
+    const steerTitle = slash
+      ? '斜杠命令会在本轮结束后执行，不支持运行中插话'
+      : (steerableEngine && !codexApprovalsOK)
+        ? 'Codex 当前需要终端审批确认，暂不支持运行中插话'
+        : steerableEngine
+          ? `工作中把这句插进当前回合：它在下一步（当前工具调用之后）就看到，不打断 · ${modShiftEnter}`
+          : `Agent 工作中立即写入，不打断当前回合 · ${modShiftEnter}`;
+    return {
+      enter: 'auto',
+      modEnter: 'queue',
+      modShiftEnter: slash ? 'auto' : (steerableEngine ? (codexApprovalsOK ? 'steer' : 'blocked') : 'now'),
+      canDirectReply: false,
+      hasArgoQueuePending,
+      codexApprovalsOK,
+      showEnterModeToggle: steerableEngine,
+      secondary: {
+        show: true,
+        label: '插话',
+        when: steerableEngine ? 'steer' : 'now',
+        disabled: steerDisabled,
+        title: steerTitle,
+      },
+      interrupt: {
+        show: steerableEngine,
+        label: '打断并发送',
+        disabled: slash,
+        title: slash ? '斜杠命令不支持打断并发送' : '先按 Esc 打断当前回合，等 Agent 回到输入框再发送这条消息',
+      },
+      keyboardHint: `Enter 排队 · ${modShiftEnter} 插话 · Shift+Enter 换行`,
+    };
+  }
+
+  if (managed && state === 'waiting') {
+    if (canDirectReply) {
+      return {
+        enter: 'reply',
+        modEnter: 'queue',
+        modShiftEnter: 'refuse-waiting',
+        canDirectReply: true,
+        hasArgoQueuePending,
+        codexApprovalsOK,
+        showEnterModeToggle: steerableEngine && hasArgoQueuePending,
+        secondary: {
+          show: true,
+          label: '排队',
+          when: 'queue',
+          disabled: false,
+          title: `回答后再送达 · ${modEnter}`,
+        },
+        interrupt: { show: false, label: '打断并发送', disabled: true, title: '' },
+        keyboardHint: `Enter 回复此问题 · ${modEnter} 回答后排队 · Shift+Enter 换行`,
+      };
+    }
+    return {
+      enter: 'auto',
+      modEnter: 'queue',
+      modShiftEnter: 'refuse-waiting',
+      canDirectReply: false,
+      hasArgoQueuePending,
+      codexApprovalsOK,
+      showEnterModeToggle: steerableEngine && hasArgoQueuePending,
+      secondary: {
+        show: true,
+        label: '插话',
+        when: 'steer',
+        disabled: true,
+        title: WAITING_REFUSAL,
+      },
+      interrupt: { show: false, label: '打断并发送', disabled: true, title: '' },
+      keyboardHint: 'Enter 排队 · Shift+Enter 换行',
+    };
+  }
+
+  if (managed && (state === 'error' || hasArgoQueuePending)) {
+    return {
+      enter: 'auto',
+      modEnter: 'queue',
+      modShiftEnter: 'now',
+      canDirectReply: false,
+      hasArgoQueuePending,
+      codexApprovalsOK,
+      showEnterModeToggle: steerableEngine && hasArgoQueuePending,
+      secondary: {
+        show: true,
+        label: '立即发送',
+        when: 'now',
+        disabled: false,
+        title: `跳过排队，立即写入终端 · ${modShiftEnter}`,
+      },
+      interrupt: { show: false, label: '打断并发送', disabled: true, title: '' },
+      keyboardHint: `Enter 排队 · ${modShiftEnter} 立即发送 · Shift+Enter 换行`,
+    };
+  }
+
+  return {
+    enter: 'auto',
+    modEnter: managed ? 'queue' : 'auto',
+    modShiftEnter: managed ? 'auto' : null,
+    canDirectReply: false,
+    hasArgoQueuePending,
+    codexApprovalsOK,
+    showEnterModeToggle: false,
+    secondary: { show: false, label: '插话', when: 'steer', disabled: true, title: '' },
+    interrupt: { show: false, label: '打断并发送', disabled: true, title: '' },
+    keyboardHint: 'Enter 发送 · Shift+Enter 换行',
+  };
+}
 export function capChatReceipts(items) {
  return (items || []).slice(-CHAT_RECEIPT_LIMIT);
 }
@@ -149,9 +383,15 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
 
   const map = claimed instanceof Map ? claimed : new Map();
   const byOffset = new Map();
+  const events = [];
   if (rows && typeof rows[Symbol.iterator] === 'function') {
     for (const row of rows) {
-      if (!row || row.type !== 'message' || row.role !== 'user' || !Number.isFinite(row.offset) || row.offset < minBoundary) continue;
+      if (!row || !Number.isFinite(row.offset) || row.offset < minBoundary) continue;
+      if (row.type === 'event') {
+        events.push(row);
+        continue;
+      }
+      if (row.type !== 'message' || row.role !== 'user') continue;
       let rec = byOffset.get(row.offset);
       if (!rec) {
         rec = { offset: row.offset, firstId: String(row.id ?? ''), texts: [], truncated: false, imageCount: 0 };
@@ -165,6 +405,29 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
 
   const matched = new Array(list.length).fill(false);
   let changed = false;
+
+  // Pass 0: slash-command receipts clear immediately when a post-boundary native
+  // event confirms execution (/compact -> compact|command|command_output; any
+  // /<cmd> -> matching command|command_output).
+  if (events.length > 0) {
+    for (let idx = 0; idx < list.length; idx++) {
+      if (!eligible[idx] || matched[idx]) continue;
+      const cmd = slashCommandWord(list[idx].text);
+      if (!cmd) continue;
+      const boundary = boundaries[idx];
+      for (const ev of events) {
+        if (ev.offset < boundary) continue;
+        const ok = cmd === '/compact'
+          ? (ev.name === 'compact' || ev.name === 'command_output' || (ev.name === 'command' && eventMatchesCommand(ev.text, '/compact')))
+          : (ev.name === 'command_output' || (ev.name === 'command' && eventMatchesCommand(ev.text, cmd)));
+        if (ok) {
+          matched[idx] = true;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
 
   if (byOffset.size > 0) {
     const records = [];
@@ -211,7 +474,7 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
       // Pass 1a: exact matches across all eligible receipts first, so a shorter
       // receipt never steals a longer exact echo via substring match.
       for (let idx = 0; idx < list.length; idx++) {
-        if (!eligible[idx] || !normTexts[idx]) continue;
+        if (!eligible[idx] || matched[idx] || !normTexts[idx]) continue;
         const boundary = boundaries[idx];
         const a = normTexts[idx];
         const aLen = normLens[idx];

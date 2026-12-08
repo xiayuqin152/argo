@@ -505,6 +505,7 @@ type teamView struct {
 	// the self-heal card writes it as is.
 	ResumeText string `json:"resumeText,omitempty"`
 	Compacting bool   `json:"compacting,omitempty"`
+	Effort     string `json:"effort,omitempty"`
 	// Fallback is the lead's switch to a fallback model (FT150-01), absent
 	// while the primary model answers.
 	Fallback *fallbackView `json:"fallback,omitempty"`
@@ -644,6 +645,8 @@ type agentCard struct {
 	Upstream    bool   `json:"upstream,omitempty"`
 	ResetsClock string `json:"resetsClock,omitempty"` // see teamView
 	ResumeText  string `json:"resumeText,omitempty"`  // see teamView
+	Compacting  bool   `json:"compacting,omitempty"`
+	Effort      string `json:"effort,omitempty"`
 	CWD         string `json:"cwd,omitempty"`
 	// Plan is the lead's plan (api.md v1.40).
 	Plan *model.Plan `json:"plan,omitempty"`
@@ -1184,6 +1187,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		v.Title = agentTitle(m, snap, lead, project)
 		v.LatestTitle = latestTitle(m, snap, lead, project)
 		v.Compacting = lead.Compacting
+		v.Effort = lead.Effort
 		if f := lead.Fallback; f.To != "" {
 			v.Fallback = &fallbackView{From: f.From, To: f.To, Trigger: f.Trigger, At: f.At}
 		}
@@ -1574,6 +1578,8 @@ func summarize(v teamView) agentCard {
 	s.Usage = v.Usage
 	s.ID = v.ID
 	s.ModelSelection = v.ModelSelection
+	s.Compacting = v.Compacting
+	s.Effort = v.Effort
 	s.WaitingIDs = v.WaitingIDs
 	s.Busy, s.Stuck, s.Patrol = v.Busy, v.Stuck, v.Patrol
 	s.Permission, s.PermissionArgs, s.PermissionFrom, s.PermissionAllowed = v.Permission, v.PermissionArgs, v.PermissionFrom, v.PermissionAllowed

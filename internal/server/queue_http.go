@@ -9,9 +9,35 @@ import (
 	"loom/internal/ptyd"
 )
 
+// codedError attaches a stable machine code to an error while preserving
+// errors.Is/As unwrapping and avoiding duplicate apierr detail fields.
+type codedError struct {
+	err  error
+	code string
+}
+
+func (e codedError) Error() string   { return e.err.Error() }
+func (e codedError) Unwrap() error   { return e.err }
+func (e codedError) Summary() string { return e.err.Error() }
+func (e codedError) Code() string    { return e.code }
+
+func withCode(err error, code string) error {
+	if err == nil || code == "" {
+		return err
+	}
+	return codedError{err: err, code: code}
+}
+
 func queueFail(w http.ResponseWriter, err error) {
 	var held errHeld
-	if errors.As(err, &held) || errors.Is(err, errWakeOrigin) {
+	switch {
+	case errors.Is(err, errWakeOrigin):
+		writeError(w, http.StatusConflict, withCode(err, "session_changed"))
+		return
+	case errors.Is(err, errDialog):
+		writeError(w, http.StatusConflict, withCode(err, "dialog"))
+		return
+	case errors.As(err, &held):
 		writeError(w, http.StatusConflict, err)
 		return
 	}
@@ -332,8 +358,8 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	defer s.queue.release(run, q)
-	if hold := nowHold(t); hold != "" {
-		writeError(w, http.StatusConflict, markNotSent(errors.New(hold)))
+	if err := nowHoldErr(t); err != nil {
+		writeError(w, http.StatusConflict, markNotSent(err))
 		return
 	}
 	q.mu.Lock()
@@ -460,11 +486,19 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 						if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
 							return n + 1, markMaybeSent(err)
 						}
-						return n + 1, markMaybeSent(errHeld{noEnter.msg})
+						heldErr := error(errHeld{noEnter.msg})
+						if noEnter.dialog {
+							heldErr = withCode(heldErr, "dialog_enter")
+						}
+						return n + 1, markMaybeSent(heldErr)
 					}
 					var notAt errNotAtPrompt
 					if errors.As(err, &notAt) {
-						return n, markNotSent(errHeld{notAt.msg + "，没有写入"})
+						heldErr := error(errHeld{notAt.msg + "，没有写入"})
+						if notAt.dialog {
+							heldErr = withCode(heldErr, "dialog")
+						}
+						return n, markNotSent(heldErr)
 					}
 					return n, err
 				}

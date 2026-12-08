@@ -183,9 +183,65 @@ func (d *Deliverer) Deliver(ctx context.Context, m Message) (handled bool, err e
 		if errors.Is(err, context.DeadlineExceeded) {
 			return false, fmt.Errorf("%w: codex queue 超时", ErrOutcomeUnknown)
 		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && isDefinitePreEnqueueFailure(exit.ExitCode(), out) {
+			return false, nil
+		}
 		return false, fmt.Errorf("%w: codex queue 失败：%s%s", ErrOutcomeUnknown, err, detail(out))
 	}
 	return true, nil
+}
+
+var preEnqueueFailurePhrases = []string{
+	"thread not found",
+	"no active thread",
+	"thread is not active",
+	"thread not active",
+	"thread not running",
+	"ipc unavailable",
+	"ipc socket",
+	"failed to connect",
+	"connection refused",
+	"not listening",
+	"no running codex",
+	"socket not found",
+}
+
+var ambiguousTransportFailurePhrases = []string{
+	"timed out",
+	"timeout",
+	"broken pipe",
+	"connection reset",
+	"unexpected eof",
+}
+
+// isDefinitePreEnqueueFailure reports CLI exits that definitely failed before
+// any message was accepted into Codex's queue (clap usage exit 2 or explicit
+// pre-connect / inactive-thread IPC rejections). Signal kills, ambiguous
+// post-connect I/O failures, generic errors such as "session not found",
+// timeouts, and cancellations remain ErrOutcomeUnknown.
+func isDefinitePreEnqueueFailure(exitCode int, out []byte) bool {
+	if exitCode <= 0 {
+		return false
+	}
+	if exitCode == 2 {
+		return true
+	}
+	if len(out) == 0 {
+		return false
+	}
+	lower := strings.ToLower(string(out))
+	for _, phrase := range ambiguousTransportFailurePhrases {
+		if strings.Contains(lower, phrase) {
+			return false
+		}
+	}
+	for _, phrase := range preEnqueueFailurePhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // usableThread rejects an empty thread and control characters, which cannot

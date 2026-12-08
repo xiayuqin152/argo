@@ -231,10 +231,17 @@ func TestChatRecordWanted(t *testing.T) {
 		{"claude queued attachment type first", "claude", `{"type":"attachment","attachment":{"type":"queued_command","prompt":"hi"}}`, true},
 		{"claude queued attachment native order", "claude", `{"parentUuid":"p1","isSidechain":false,"attachment":{"type":"queued_command","prompt":"hi"},"type":"attachment"}`, true},
 		{"claude attachment ambiguous nested", "claude", `{"parentUuid":"p1","attachment":{"origin":{"kind":"peer"},"type":"queued_command"},"type":"attachment"}`, true},
+		{"claude system compact_boundary", "claude", `{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto"}}`, true},
+		{"claude system compact_boundary reversed", "claude", `{"subtype":"compact_boundary","type":"system"}`, true},
+		{"claude system local_command", "claude", `{"type":"system","subtype":"local_command","content":"<local-command-stdout>ok</local-command-stdout>"}`, true},
+		{"claude system local_command reversed", "claude", `{"subtype":"local_command","type":"system"}`, true},
 		// Claude rejected
 		{"claude system api_error", "claude", `{"type":"system","subtype":"api_error","retryAttempt":3,"maxRetries":3}`, false},
 		{"claude system api_error reversed", "claude", `{"subtype":"api_error","type":"system","retryAttempt":3}`, false},
 		{"claude system turn_duration", "claude", `{"type":"system","subtype":"turn_duration"}`, false},
+		{"claude system init", "claude", `{"type":"system","subtype":"init"}`, false},
+		{"claude system no subtype complete", "claude", `{"type":"system","uuid":"s1"}`, false},
+		{"claude compact_boundary on progress", "claude", `{"subtype":"compact_boundary","type":"progress"}`, false},
 		{"claude queue-operation", "claude", `{"type":"queue-operation","operation":"enqueue","content":"x"}`, false},
 		{"claude custom-title", "claude", `{"type":"custom-title","customTitle":"t"}`, false},
 		{"claude ai-title", "claude", `{"type":"ai-title","aiTitle":"t"}`, false},
@@ -260,6 +267,9 @@ func TestChatRecordWanted(t *testing.T) {
 		{"codex event_msg item_completed truncated", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"1"`, true},
 		{"codex event_msg CommandExecution", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c"}}}`, true},
 		{"codex event_msg FileChange", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f"}}}`, true},
+		{"codex event_msg ContextCompaction", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction","id":"cmp"}}}`, true},
+		{"codex event_msg context_compacted", "codex", `{"type":"event_msg","payload":{"type":"context_compacted","id":"cc"}}`, true},
+		{"codex compacted", "codex", `{"type":"compacted","payload":{"message":"","replacement_history":[]}}`, true},
 		// Codex rejected
 		{"codex session_meta", "codex", `{"type":"session_meta","payload":{"id":"s"}}`, false},
 		{"codex turn_context", "codex", `{"type":"turn_context","payload":{"model":"gpt-5"}}`, false},
@@ -277,6 +287,165 @@ func TestChatRecordWanted(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ChatRecordWanted(tc.engine, []byte(tc.prefix)); got != tc.want {
 				t.Fatalf("ChatRecordWanted(%q, %s) = %v, want %v", tc.engine, tc.prefix, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClaudeChatRecordPrefixZeroAlloc(t *testing.T) {
+	for _, sample := range [][]byte{
+		[]byte(`{"parentUuid":null,"type":"user","message":{"role":"user","content":"hi"}}`),
+		[]byte(`{"parentUuid":null,"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto"}}`),
+		[]byte(`{"parentUuid":null,"subtype":"local_command","type":"system","content":"<local-command-stdout>ok</local-command-stdout>"}`),
+		[]byte(`{"parentUuid":null,"type":"system","subtype":"api_error","retryAttempt":3}`),
+		[]byte(`{"parentUuid":null,"type":"system","subtype":"turn_duration","durationMs":12}`),
+		[]byte(`{"parentUuid":"p1","attachment":{"type":"queued_command","prompt":"hi"},"type":"attachment"}`),
+		[]byte(`{"type":"progress","data":{"type":"hook_progress"}}`),
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = claudeChatRecordPrefix(sample)
+		})
+		if allocs != 0 {
+			t.Fatalf("claudeChatRecordPrefix(%s) allocated %v times, want 0", sample, allocs)
+		}
+	}
+}
+
+func TestChatEventProjection(t *testing.T) {
+	parse := func(raw string) map[string]any {
+		t.Helper()
+		var o map[string]any
+		if err := json.Unmarshal([]byte(raw), &o); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+
+	// Claude compact_boundary variants
+	for _, tc := range []struct {
+		name, raw, wantID, wantText string
+	}{
+		{
+			"manual with preTokens",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-1","cwd":"/work","timestamp":"2026-12-08T01:00:00Z","compactMetadata":{"trigger":"manual","preTokens":123456}}`,
+			"cb-1", "已手动压缩上下文 · 压缩前 123456 tokens",
+		},
+		{
+			"auto with preTokens",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-2","timestamp":"2026-12-08T01:01:00Z","compactMetadata":{"trigger":"auto","preTokens":88000}}`,
+			"cb-2", "已自动压缩上下文 · 压缩前 88000 tokens",
+		},
+		{
+			"unknown trigger without preTokens",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-3","timestamp":"2026-12-08T01:02:00Z","compactMetadata":{}}`,
+			"cb-3", "已压缩上下文",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := ChatRecord("claude", parse(tc.raw))
+			if len(items) != 1 {
+				t.Fatalf("got %+v, want 1 event", items)
+			}
+			it := items[0]
+			if it.ID != tc.wantID || it.Type != "event" || it.Role != "system" || it.Name != "compact" || it.Text != tc.wantText || it.Failed || it.Cwd != "" {
+				t.Fatalf("unexpected compact event: %+v", it)
+			}
+		})
+	}
+
+	// Claude system local_command stdout/stderr + ANSI + trailing tags
+	sysOut := ChatRecord("claude", parse(`{"type":"system","subtype":"local_command","uuid":"lc-1","cwd":"/work","timestamp":"2026-12-08T01:03:00Z","content":"<local-command-stdout>\u001b[2mSet model to Opus\u001b[22m</local-command-stdout>\n<forked-skill-launch>ignored</forked-skill-launch>"}`))
+	if len(sysOut) != 1 || sysOut[0].ID != "lc-1" || sysOut[0].Type != "event" || sysOut[0].Role != "system" || sysOut[0].Name != "command_output" || sysOut[0].Text != "Set model to Opus" || sysOut[0].Failed || sysOut[0].Cwd != "" {
+		t.Fatalf("system local_command stdout: %+v", sysOut)
+	}
+	sysErr := ChatRecord("claude", parse(`{"type":"system","subtype":"local_command","uuid":"lc-2","timestamp":"2026-12-08T01:03:01Z","content":"<local-command-stderr>\u001b[31mUnknown model\u001b[0m</local-command-stderr>"}`))
+	if len(sysErr) != 1 || sysErr[0].Name != "command_output" || sysErr[0].Text != "Unknown model" || !sysErr[0].Failed {
+		t.Fatalf("system local_command stderr: %+v", sysErr)
+	}
+	if empty := ChatRecord("claude", parse(`{"type":"system","subtype":"local_command","uuid":"lc-3","content":"<local-command-stdout>  \u001b[2m \u001b[22m </local-command-stdout>"}`)); len(empty) != 0 {
+		t.Fatalf("empty local_command output must drop: %+v", empty)
+	}
+
+	// Claude user local command string & array forms
+	cmdOnly := ChatRecord("claude", parse(`{"type":"user","uuid":"u-cmd-1","cwd":"/work","timestamp":"2026-12-08T01:04:00Z","message":{"role":"user","content":"<command-name>/compact</command-name>"}}`))
+	if len(cmdOnly) != 1 || cmdOnly[0].Type != "event" || cmdOnly[0].Role != "system" || cmdOnly[0].Name != "command" || cmdOnly[0].Text != "/compact" || cmdOnly[0].Failed || cmdOnly[0].Cwd != "" {
+		t.Fatalf("user command-name: %+v", cmdOnly)
+	}
+	cmdArgs := ChatRecord("claude", parse(`{"type":"user","uuid":"u-cmd-2","message":{"role":"user","content":"<command-message>compact</command-message>\n<command-name>/compact</command-name>\n<command-args>focus on auth</command-args>"}}`))
+	if len(cmdArgs) != 1 || cmdArgs[0].Name != "command" || cmdArgs[0].Text != "/compact focus on auth" {
+		t.Fatalf("user command-name + args: %+v", cmdArgs)
+	}
+	arrCmd := ChatRecord("claude", parse(`{"type":"user","uuid":"u-arr","message":{"role":"user","content":[{"type":"text","text":"<local-command-stdout>Done</local-command-stdout>"},{"type":"text","text":"<local-command-stderr>Bad arg</local-command-stderr>"},{"type":"text","text":"<local-command-caveat>drop me</local-command-caveat>"}]}}`))
+	if len(arrCmd) != 2 || arrCmd[0].Name != "command_output" || arrCmd[0].Text != "Done" || arrCmd[0].Failed || arrCmd[1].Name != "command_output" || arrCmd[1].Text != "Bad arg" || !arrCmd[1].Failed {
+		t.Fatalf("user array local command events: %+v", arrCmd)
+	}
+
+	// Harness tags and meta/sidechain/compactSummary records remain 100% dropped
+	for _, raw := range []string{
+		`{"type":"user","isMeta":true,"uuid":"m1","message":{"role":"user","content":"<local-command-caveat>caveat</local-command-caveat>"}}`,
+		`{"type":"user","isMeta":true,"uuid":"m2","message":{"role":"user","content":"<command-name>/compact</command-name>"}}`,
+		`{"type":"system","isMeta":true,"subtype":"compact_boundary","uuid":"m3","compactMetadata":{"trigger":"manual"}}`,
+		`{"type":"system","isSidechain":true,"subtype":"compact_boundary","uuid":"m4","compactMetadata":{"trigger":"auto"}}`,
+		`{"type":"user","isCompactSummary":true,"uuid":"m5","message":{"role":"user","content":"<command-name>/compact</command-name>"}}`,
+		`{"type":"user","uuid":"h1","message":{"role":"user","content":"<local-command-caveat>drop <command-name>/x</command-name></local-command-caveat>"}}`,
+		`{"type":"user","uuid":"h2","message":{"role":"user","content":"<system-reminder>reminder <local-command-stdout>x</local-command-stdout></system-reminder>"}}`,
+		`{"type":"user","uuid":"h3","message":{"role":"user","content":"<environment_context>cwd=/x</environment_context>"}}`,
+		`{"type":"user","uuid":"h4","message":{"role":"user","content":"<fork-boilerplate>forked</fork-boilerplate>"}}`,
+		`{"type":"user","uuid":"h5","message":{"role":"user","content":"# AGENTS.md\nrules"}}`,
+		`{"type":"user","uuid":"h6","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}}`,
+	} {
+		if got := ChatRecord("claude", parse(raw)); len(got) != 0 {
+			t.Fatalf("must remain dropped for %s: got %+v", raw, got)
+		}
+	}
+
+	// ChatClaudeLocalCommandWanted exact parity
+	for text, want := range map[string]bool{
+		"<command-name>/compact</command-name>":                     true,
+		"<local-command-stdout>Compacted</local-command-stdout>":    true,
+		"<local-command-stderr>Failed</local-command-stderr>":       true,
+		"<local-command-stdout>   </local-command-stdout>":          false,
+		"<local-command-caveat>caveat</local-command-caveat>":       false,
+		"<system-reminder>sys</system-reminder>":                    false,
+		"ordinary prompt":                                           false,
+		"# AGENTS.md\nrules":                                        false,
+	} {
+		if got := ChatClaudeLocalCommandWanted(text); got != want {
+			t.Fatalf("ChatClaudeLocalCommandWanted(%q) = %v, want %v", text, got, want)
+		}
+	}
+
+	// Codex compact records (all 3 native shapes; never dumps replacement_history)
+	for _, tc := range []struct {
+		name, raw, wantID string
+	}{
+		{
+			"item_completed ContextCompaction",
+			`{"type":"event_msg","timestamp":"2026-12-08T02:00:00Z","payload":{"type":"item_completed","item":{"type":"ContextCompaction","id":"cx-1"}}}`,
+			"cx-1",
+		},
+		{
+			"context_compacted",
+			`{"type":"event_msg","timestamp":"2026-12-08T02:01:00Z","payload":{"type":"context_compacted","id":"cx-2"}}`,
+			"cx-2",
+		},
+		{
+			"compacted with replacement_history",
+			`{"type":"compacted","timestamp":"2026-12-08T02:02:00Z","payload":{"id":"cx-3","message":"summary","replacement_history":[{"text":"PRIVATE_HISTORY_MUST_NOT_DUMP"}]}}`,
+			"cx-3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := ChatRecord("codex", parse(tc.raw))
+			if len(items) != 1 {
+				t.Fatalf("got %+v, want 1 event", items)
+			}
+			it := items[0]
+			if it.ID != tc.wantID || it.Type != "event" || it.Role != "system" || it.Name != "compact" || it.Text != "已压缩上下文" || it.Failed || it.Cwd != "" {
+				t.Fatalf("unexpected codex compact event: %+v", it)
+			}
+			if strings.Contains(it.Text, "PRIVATE_HISTORY") {
+				t.Fatalf("replacement_history leaked: %+v", it)
 			}
 		})
 	}

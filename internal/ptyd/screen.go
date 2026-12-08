@@ -10,6 +10,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	termvt "github.com/charmbracelet/x/vt"
 )
@@ -184,6 +185,7 @@ type Screen struct {
 	CursorX      int      `json:"cursor_x"`
 	CursorY      int      `json:"cursor_y"`
 	CursorHidden bool     `json:"cursor_hidden,omitempty"`
+	DimRows      []int    `json:"dim_rows,omitempty"`
 }
 
 // terminalScreen maintains an incremental VT emulator and the last rendered
@@ -336,6 +338,94 @@ func fallbackScreen(cols, rows int) Screen {
 	}
 }
 
+func isDimSpaceCell(content string) bool {
+	return content == "" || content == " " || content == "\t" || content == " " || strings.TrimSpace(content) == ""
+}
+
+func isDimBoxEdgeCell(content string) bool {
+	return content == "│" || content == "┃"
+}
+
+func isDimLeadingSkipCell(content string) bool {
+	return isDimSpaceCell(content) || isDimBoxEdgeCell(content)
+}
+
+func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
+	w := min(cols, emu.Width())
+	h := min(rows, emu.Height())
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	var dimRows []int
+	for y := 0; y < h; y++ {
+		x := 0
+		hasLeadingBorder := false
+		for x < w {
+			c := emu.CellAt(x, y)
+			if c == nil || c.Width <= 0 {
+				x++
+				continue
+			}
+			if isDimLeadingSkipCell(c.Content) {
+				if isDimBoxEdgeCell(c.Content) {
+					hasLeadingBorder = true
+				}
+				x += c.Width
+				continue
+			}
+			break
+		}
+		if x < w {
+			if c := emu.CellAt(x, y); c != nil && (c.Content == "❯" || c.Content == "›") {
+				x += max(c.Width, 1)
+				for x < w {
+					sc := emu.CellAt(x, y)
+					if sc == nil || sc.Width <= 0 {
+						x++
+						continue
+					}
+					if isDimSpaceCell(sc.Content) {
+						x += sc.Width
+						continue
+					}
+					break
+				}
+			}
+		}
+		endX := w
+		if hasLeadingBorder {
+			for endX > x {
+				c := emu.CellAt(endX-1, y)
+				if c == nil || c.Width <= 0 || isDimSpaceCell(c.Content) {
+					endX--
+					continue
+				}
+				if isDimBoxEdgeCell(c.Content) {
+					endX--
+				}
+				break
+			}
+		}
+		visible := 0
+		allFaint := true
+		for ; x < endX; x++ {
+			c := emu.CellAt(x, y)
+			if c == nil || c.Width <= 0 || isDimSpaceCell(c.Content) {
+				continue
+			}
+			visible++
+			if c.Style.Attrs&uv.AttrFaint == 0 {
+				allFaint = false
+				break
+			}
+		}
+		if visible > 0 && allFaint {
+			dimRows = append(dimRows, y)
+		}
+	}
+	return dimRows
+}
+
 func snapshotEmulator(emu *termvt.Emulator, cols, rows int) Screen {
 	pos := emu.CursorPosition()
 	return Screen{
@@ -345,11 +435,13 @@ func snapshotEmulator(emu *termvt.Emulator, cols, rows int) Screen {
 		CursorX:      pos.X,
 		CursorY:      pos.Y,
 		CursorHidden: emu.CursorHidden(),
+		DimRows:      dimRowsOf(emu, cols, rows),
 	}
 }
 
 func cloneScreen(sc Screen) Screen {
 	sc.Lines = slices.Clone(sc.Lines)
+	sc.DimRows = slices.Clone(sc.DimRows)
 	return sc
 }
 

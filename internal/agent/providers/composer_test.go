@@ -412,15 +412,54 @@ func TestComposerDraft(t *testing.T) {
 	}
 }
 
-// FT118-02: only Codex's own commands skip `codex queue`.
+// FT118-02: Codex built-in and single-line custom slash commands skip `codex queue`,
+// while filesystem paths and multi-line text remain ordinary prompts.
 func TestCodexSlashCommand(t *testing.T) {
 	for text, want := range map[string]bool{
 		"/compact": true, " /compact\n": true, "/model gpt-5.1": true, "/new": true,
-		"/compacts": false, "/tmp/x.log 看一下": false, "compact": false, "请 /compact": false, "/": false,
+		"/compacts": true, "/my-skill arg": true, "/plugin:cmd_1 foo": true,
+		"/tmp/x.log 看一下": false, "/tmp/a.png": false, "/usr/local/bin/go": false,
+		"/./foo": false, "/../bar": false, "/foo\nbar": false,
+		"compact": false, "请 /compact": false, "/": false,
 	} {
 		if got := CodexSlashCommand(text); got != want {
 			t.Errorf("%q: %v, want %v", text, got, want)
 		}
+	}
+}
+
+func TestIsSlashCommandText(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"/compact", true},
+		{" /compact\n", true},
+		{"/foo bar", true},
+		{"/foo\tbar baz", true},
+		{"/plugin:skill-name_2 /tmp/a.png", true},
+		{"/tmp/a.png", false},
+		{"/usr/local/bin/go", false},
+		{"/Users/a/b", false},
+		{"/etc/hosts", false},
+		{"/./foo", false},
+		{"/../bar", false},
+		{"//comment", false},
+		{"/", false},
+		{"/123", false},
+		{"/compact\nsecond line", false},
+		{"/foo\rbar", false},
+		{"compact", false},
+		{"请 /compact", false},
+		{"", false},
+		{"   ", false},
+	} {
+		if got := IsSlashCommandText(tc.text); got != tc.want {
+			t.Errorf("IsSlashCommandText(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+	if SlashCommandOf("codex", "/compacts") != nil {
+		t.Fatal("SlashCommandOf must remain restricted to built-in command table")
 	}
 }
 

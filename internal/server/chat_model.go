@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 )
 
@@ -15,9 +16,22 @@ const modelSwitchHold = "正在切换模型并恢复原会话，请稍后重试�
 // A state mark, not a mutex across callbacks: restore/launch must be able to
 // initialize the same queue's independent viewer-start hold.
 func (s *Server) holdModelSwitch(m model.Manifest, expected *terminalAgentIdentity) (func(), error) {
+	return s.holdModelSwitchWith(m, expected, false)
+}
+
+func (s *Server) holdModelSwitchWith(m model.Manifest, expected *terminalAgentIdentity, fresh bool) (func(), error) {
 	run := m.ID
-	if expected == nil || expected.Run != run || !expected.Valid() {
-		return nil, invalid("切换模型需要当前聊天会话标识，请重新打开模型选择")
+	if !fresh {
+		if expected == nil || expected.Run != run || !expected.Valid() {
+			return nil, invalid("切换模型需要当前聊天会话标识，请重新打开模型选择")
+		}
+	} else if expected != nil {
+		if (expected.Run != "" && expected.Run != run) || (expected.Engine != "" && expected.Engine != m.Profile.Engine) {
+			return nil, invalid("切换模型需要当前聊天会话标识，请重新打开模型选择")
+		}
+		if expected.Session != "" {
+			return nil, errHeld{"原聊天会话已变化，请重新打开模型选择"}
+		}
 	}
 	q, err := s.queue.get(run)
 	if err != nil {
@@ -41,8 +55,14 @@ func (s *Server) holdModelSwitch(m model.Manifest, expected *terminalAgentIdenti
 	// Agent state reads take the agent mutex. Never nest those under q.mu:
 	// automatic resume uses the established agent -> queue lock order.
 	check := func() error {
-		if !expected.Matches(managedOrigin(m)) {
-			return errHeld{"原聊天会话已变化，请重新打开模型选择"}
+		if !fresh {
+			if !expected.Matches(managedOrigin(m)) {
+				return errHeld{"原聊天会话已变化，请重新打开模型选择"}
+			}
+		} else {
+			if s.AgentResumable(m) || providers.BindExplicit(m).SessionID != "" || providers.LiveCodexThread(m) != "" {
+				return errHeld{"原聊天会话已变化，请重新打开模型选择"}
+			}
 		}
 		terms, err := s.agentTerminals()
 		if err != nil {
@@ -56,11 +76,18 @@ func (s *Server) holdModelSwitch(m model.Manifest, expected *terminalAgentIdenti
 			return err
 		}
 		if !retry {
-			if err := s.verifyChatTarget(t.info.ID, *expected); err != nil {
-				if errors.Is(err, errWakeOrigin) {
+			if !fresh {
+				if err := s.verifyChatTarget(t.info.ID, *expected); err != nil {
+					if errors.Is(err, errWakeOrigin) {
+						return errHeld{"原聊天会话已变化，请重新打开模型选择"}
+					}
+					return err
+				}
+			} else {
+				info, gerr := s.PTY.Get(t.info.ID)
+				if gerr != nil || !info.Alive || agentOf(info) == nil || agentOf(info).Run != run {
 					return errHeld{"原聊天会话已变化，请重新打开模型选择"}
 				}
-				return err
 			}
 			if t.hold != "" {
 				return errHeld{t.hold}

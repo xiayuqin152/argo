@@ -339,8 +339,8 @@ func TestTerminalChatIdentityOnlyEndpoint(t *testing.T) {
 	}
 
 	// Brand-new managed session (before binding or transcript exists on disk)
-	// resolves {"identity": origin} immediately on ?identity=1 while ordinary
-	// /chat still returns waiting until the transcript exists.
+	// resolves {"identity": origin} immediately on ?identity=1 and returns a
+	// fresh empty page on ordinary /chat so Chat UI is writable immediately.
 	var got map[string]any
 	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1", nil, &got)
 	if _, hasItems := got["items"]; hasItems {
@@ -351,10 +351,24 @@ func TestTerminalChatIdentityOnlyEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawID, &id); err != nil || !id.Valid() || id.Session != m.RootSessionID {
 		t.Fatalf("brand-new managed identity=1 returned %+v", got)
 	}
-	var ordinaryWaiting map[string]any
-	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat", nil, &ordinaryWaiting)
-	if ordinaryWaiting["waiting"] == nil {
-		t.Fatalf("ordinary /chat without transcript should still wait: %+v", ordinaryWaiting)
+	var ordinaryFresh map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat", nil, &ordinaryFresh)
+	if ordinaryFresh["waiting"] != nil || ordinaryFresh["fresh"] != true {
+		t.Fatalf("ordinary /chat for live fresh managed run should return fresh empty page: %+v", ordinaryFresh)
+	}
+	if start, ok := ordinaryFresh["start"].(float64); !ok || start != 0 {
+		t.Fatalf("fresh ordinary /chat start = %#v, want 0", ordinaryFresh["start"])
+	}
+	if end, ok := ordinaryFresh["end"].(float64); !ok || end != 0 {
+		t.Fatalf("fresh ordinary /chat end = %#v, want 0", ordinaryFresh["end"])
+	}
+	if items, ok := ordinaryFresh["items"].([]any); !ok || len(items) != 0 {
+		t.Fatalf("fresh ordinary /chat items = %#v, want []", ordinaryFresh["items"])
+	}
+	rawFreshID, _ := json.Marshal(ordinaryFresh["identity"])
+	var freshID terminalAgentIdentity
+	if err := json.Unmarshal(rawFreshID, &freshID); err != nil || !freshID.Valid() || freshID.Session != m.RootSessionID {
+		t.Fatalf("fresh ordinary /chat identity = %+v", ordinaryFresh["identity"])
 	}
 
 	// When binding names a transcript path that does not exist yet on disk,
@@ -468,7 +482,7 @@ func TestTerminalChatUnmanagedClaudePasteOnlyAndNotSent(t *testing.T) {
 		t.Fatalf("pre-write draft refusal = %d %s, want 409 with notSent:true", w.Code, w.Body)
 	}
 
-	// Pre-write stale target refusal includes notSent: true.
+	// Pre-write stale target refusal returns structured session_changed with notSent: true.
 	stale := target
 	stale.Session = "stale-session"
 	w = e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
@@ -476,8 +490,8 @@ func TestTerminalChatUnmanagedClaudePasteOnlyAndNotSent(t *testing.T) {
 	}, bearer)
 	resp = map[string]any{}
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
-	if w.Code != http.StatusConflict || resp["code"] != "guard" || resp["notSent"] != true {
-		t.Fatalf("stale target refusal = %d %s, want 409 code=guard notSent:true", w.Code, w.Body)
+	if w.Code != http.StatusConflict || resp["code"] != "session_changed" || resp["notSent"] != true {
+		t.Fatalf("stale target refusal = %d %s, want 409 code=session_changed notSent:true", w.Code, w.Body)
 	}
 
 	// Pre-write permission dialog refuses even paste-only with code="dialog" and notSent: true.
@@ -569,7 +583,21 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 		t.Fatalf("Stage 2 Enter rejected open Claude box: %v", err)
 	}
 
-	// 3. Codex borderless open box: allowed ONLY for paste-only Stage 1, NOT submit=true or Stage 2 Enter.
+	// 3. Codex parked cursor with EMPTY box: allowed for submit=true Stage 1 (allowParkedEmptyBox),
+	// rejected for automatic (both flags false).
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{"", "› Ask Codex to do anything", "", "  ? for shortcuts"}, CursorX: 0, CursorY: 0}, nil
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, true); err != nil {
+		t.Fatalf("Codex empty parked box rejected for allowParkedEmptyBox: %v", err)
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, false); err == nil {
+		t.Fatal("automatic Codex send accepted parked cursor")
+	}
+
+	// 4. Codex borderless open NON-EMPTY box: allowed for paste-only Stage 1 and Stage 2 Enter
+	// (matching Claude parity so a paste into a parked Codex box is not stranded without Enter),
+	// but REJECTED for submit=true Stage 1 (allowParkedEmptyBox).
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"", "› draft text", "  second line", "gpt-5.4 high · 95% left · ~/repo"}, CursorX: 0, CursorY: 0}, nil
 	}
@@ -577,10 +605,17 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 		t.Fatalf("Codex paste-only rejected borderless open box: %v", err)
 	}
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, true); err == nil {
-		t.Fatal("Codex submit=true Stage 1 accepted parked cursor")
+		t.Fatal("Codex submit=true Stage 1 accepted non-empty parked box")
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaitingEnter, false, true); err != nil {
+		t.Fatalf("Codex Stage 2 Enter rejected open Codex box: %v", err)
+	}
+	// Stage 2 Enter still rejects a parked Codex screen when no open input box exists.
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{"• Working...", "  running checks"}, CursorX: 0, CursorY: 0}, nil
 	}
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaitingEnter, false, true); err == nil {
-		t.Fatal("Codex Stage 2 Enter accepted parked cursor")
+		t.Fatal("Codex Stage 2 Enter accepted screen without open box")
 	}
 }
 

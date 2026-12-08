@@ -44,12 +44,12 @@ function element(selector = '', attrs, ...children) {
 }
 
 for (const alreadyMounted of [false, true]) test(`terminal-list removal retry focuses Chat across a late sibling close (${alreadyMounted ? 'replacement already mounted in background' : 'new replacement control'})`, async () => {
-  const identity = { engine: 'claude', run: 'run-A', session: 'native-A' };
+  const identity = { engine: 'codex', run: 'run-A', session: 'native-A' };
   const oldInfo = { id: 'old-terminal', hostID: 'host-a', ws: 'shared', context: 'root:/repo', cwd: '/repo', alive: true };
   const newInfo = { ...oldInfo, id: 'new-terminal' };
   const values = new Map(), events = [], toasts = [], adoptions = [], focused = [], created = [];
   const storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value) };
-  const agent = { run: 'run-A', engine: 'claude', profile: 'Saved profile', state: 'done', usage: { model: 'observed' }, modelSelection: 'old' };
+  const agent = { run: 'run-A', engine: 'codex', profile: 'Saved profile', state: 'done', usage: { model: 'observed' }, modelSelection: 'old' };
   const app = {
     get hostId() { return activeHostID(); }, wsId: 'shared',
     ws: { id: 'shared', roots: [{ path: '/repo' }] },
@@ -59,7 +59,7 @@ for (const alreadyMounted of [false, true]) test(`terminal-list removal retry fo
   };
   const panes = new HostScopedMap(), termCtx = new HostScopedMap();
   const oldPane = { key: 'terminal:old-terminal', kind: 'terminal', hostID: 'host-a', ws: 'shared', id: 'old-terminal', ctx: 'root:/repo', info: oldInfo,
-    agent: { run: 'run-A', engine: 'claude' }, released: false, el: element(), observeTerminal(info) { this.info = info; },
+    agent: { run: 'run-A', engine: 'codex' }, released: false, el: element(), observeTerminal(info) { this.info = info; },
     dispose() { this.released = true; } };
   const pool = { panes: new Map([[resourceKey('host-a', 'terminal', 'old-terminal'), oldPane]]), get(key) { return this.panes.get(key) || null; } };
   const bus = { emit: (...args) => events.push(args) };
@@ -104,7 +104,7 @@ for (const alreadyMounted of [false, true]) test(`terminal-list removal retry fo
       assert.equal(leaf.id, newInfo.id);
       created.push(leaf.id);
       const p = { key: 'terminal:new-terminal', kind: 'terminal', hostID: 'host-a', ws: 'shared', id: newInfo.id, ctx, info: newInfo,
-        agent: { run: 'run-A', engine: 'claude' }, el: element(), markSeen() {}, ensureOpen() {}, refit() {},
+        agent: { run: 'run-A', engine: 'codex' }, el: element(), markSeen() {}, ensureOpen() {}, refit() {},
         focus() { focused.push(this.chat?.active ? 'input' : 'terminal'); if (this.chat?.active) this.chat.focus(); } };
       const c = Object.create(scope.AgentChat.prototype);
       Object.assign(c, { p, identity: { ...identity }, pending: [], attachments: [], draftCaret: null,

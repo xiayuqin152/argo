@@ -362,11 +362,24 @@ type runQueue struct {
 	// Agent to stop: nothing else may be written into that gap.
 	interrupting bool
 	// starting is set (in memory) while a resumed run that took over another
-	// run's messages waits for its CLI to come up (FT16-02).
-	starting bool
+	// run's messages waits for its CLI to come up (FT16-02). startWaitDone marks
+	// that the background waitReady goroutine already exited without clearing
+	// starting (e.g. waitReady timeout), allowing maybeClearTimedOutStarting to
+	// self-heal once live CLI readiness is positively proven or the run exits.
+	starting      bool
+	startWaitDone bool
 	// switchingModel claims an idle restart without holding mu across restore,
 	// which itself initializes this queue for protected viewer startup.
 	switchingModel bool
+	// codexClearedSession holds the Codex thread ID that was active when /new
+	// or /clear was written to this run's PTY (scoped to codexClearedLaunch so
+	// restarting the run clears any stale mark). While LiveCodexThread(m) still
+	// reports that pre-clear thread (before Codex opens a new rollout fd),
+	// native `codex queue` delivery is bypassed and /chat returns a fresh
+	// cleared page; it auto-clears once LiveCodexThread moves to a new session
+	// or the run relaunches.
+	codexClearedSession string
+	codexClearedLaunch  string
 	// later are the scheduled messages (queue_later.go); laterErr is set when
 	// their file cannot be used.
 	later          []queueItem
@@ -631,9 +644,48 @@ func (h *queueHub) release(run string, q *runQueue) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	q.users--
-	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting {
+	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.codexClearedSession == "" {
 		delete(h.runs, run)
 	}
+}
+
+func isCodexClearCommand(text string) bool {
+	cmd := providers.SlashCommandOf("codex", text)
+	return cmd != nil && (cmd.Name == "new" || cmd.Name == "clear")
+}
+
+// codexSessionCleared reports whether run's managed Codex recently received
+// /new or /clear on session (during launch) and has not yet bound a
+// replacement rollout or relaunched.
+func (s *Server) codexSessionCleared(run, session, launch string) bool {
+	if s == nil || s.queue == nil || run == "" || session == "" {
+		return false
+	}
+	return s.queue.isCodexCleared(run, session, launch)
+}
+
+func (h *queueHub) isCodexCleared(run, session, launch string) bool {
+	h.mu.Lock()
+	q := h.runs[run]
+	if q != nil {
+		q.users++
+	}
+	h.mu.Unlock()
+	if q == nil {
+		return false
+	}
+	defer h.release(run, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.codexClearedSession == "" {
+		return false
+	}
+	if q.codexClearedSession != session || (q.codexClearedLaunch != "" && launch != "" && q.codexClearedLaunch != launch) {
+		q.codexClearedSession = ""
+		q.codexClearedLaunch = ""
+		return false
+	}
+	return true
 }
 
 // count is the number of queued and scheduled messages of run (0 when it
@@ -787,7 +839,7 @@ func (h *queueHub) deliverAll() {
 	var runs, steering []string
 	for run, q := range all {
 		q.mu.Lock()
-		if pendingCount(q.doc.Items) > 0 || !q.doc.HeldAt.IsZero() || q.laterDue(time.Now()) {
+		if pendingCount(q.doc.Items) > 0 || !q.doc.HeldAt.IsZero() || q.laterDue(time.Now()) || (q.starting && q.startWaitDone) {
 			runs = append(runs, run)
 		}
 		if q.steerPending(time.Now()) {
@@ -806,6 +858,41 @@ func (h *queueHub) deliverAll() {
 			h.changed(run, terms)
 		}
 	}
+}
+
+// maybeClearTimedOutStarting self-heals a q.starting flag whose background
+// waitReady goroutine already exited on error/timeout once either the run is
+// dead (so q can unpin from h.runs) or live CLI readiness is positively proven.
+// q.mu must be held.
+func (h *queueHub) maybeClearTimedOutStarting(q *runQueue, t target) bool {
+	if !q.starting || !q.startWaitDone {
+		return false
+	}
+	if !t.info.Alive {
+		q.starting = false
+		q.startWaitDone = false
+		return true
+	}
+	if t.hold != "" || t.info.AwaitingViewer {
+		return false
+	}
+	ready := !t.info.CLIStartedAt.IsZero() && (t.view.State == state.Working ||
+		t.view.State == state.Waiting ||
+		(t.view.State == state.Done && t.view.StateStartedAt.After(t.info.CLIStartedAt)) ||
+		t.info.InputAt.After(t.info.CLIStartedAt))
+	if !ready && t.info.ID != "" {
+		if screen, err := resumeScreen(h.s, t.info.ID); err == nil {
+			ready = providers.ComposerAtPrompt(t.engine, screen.Lines, screen.CursorY) ||
+				(t.engine == "codex" && providers.CodexInputBoxOpen(screen.Lines)) ||
+				(t.engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines))
+		}
+	}
+	if !ready {
+		return false
+	}
+	q.starting = false
+	q.startWaitDone = false
+	return true
 }
 
 // deliverReady sends queued messages of run while it is ready for them: every
@@ -829,6 +916,9 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 	}()
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if h.maybeClearTimedOutStarting(q, t) {
+		notify = true
+	}
 	for _, it := range slices.Clone(q.doc.Items) {
 		if it.Native == nil && it.DeliveryUnknown == "" && it.Target != nil && it.Source != debateSource {
 			if err := h.checkIdentity(t, it); errors.Is(err, errWakeOrigin) {
@@ -1065,7 +1155,7 @@ func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 		if v.Hold == "" && !q.interrupting && !q.starting {
 			head := items[nextLive(items)]
 			if !pasteAppendsDraft(head) {
-				v.Hold = h.draftHold(t)
+				v.Hold = h.draftHoldView(t)
 			}
 			if v.Hold == "" {
 				v.Hold = h.automaticPageHold(t, head)
@@ -1312,6 +1402,11 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		return res, nil
 	}
 	if err != nil {
+		if errors.Is(err, errNoAgent) {
+			if _, merr := s.agents.manifest(run); merr == nil {
+				return DeliverResult{}, markNotSent(withCode(err, "terminal_exited"))
+			}
+		}
 		return DeliverResult{}, markNotSent(err)
 	}
 	interrupted := false
@@ -1351,6 +1446,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		q.mu.Unlock()
 		return DeliverResult{}, preWrite(errHeld{modelSwitchHold})
 	}
+	h.maybeClearTimedOutStarting(q, t)
 	// The user's own message after 「打断」 is the user talking again: the
 	// held messages go first, in order, under the usual rules.
 	held := q.doc
@@ -1387,8 +1483,8 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			}
 		}
 		if opt.When == "now" {
-			if hold := nowHold(t); hold != "" {
-				return DeliverResult{}, preWrite(errHeld{hold})
+			if err := nowHoldErr(t); err != nil {
+				return DeliverResult{}, preWrite(err)
 			}
 			if q.pastedHead() != nil {
 				return DeliverResult{}, preWrite(errHeld{pastedHold})
@@ -1402,20 +1498,16 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		note := ""
 		if opt.When == "steer" {
 			if t.hold != "" {
-				return DeliverResult{}, preWrite(errHeld{t.hold + "，没有写入"})
+				return DeliverResult{}, preWrite(holdErr(t, t.hold+"，没有写入"))
 			}
 			hold := steerHold(run, q, t, time.Now())
 			if hold == "" {
-				hold = h.draftHold(t)
-			}
-			if hold == "" && h.permissionShown(t) {
-				hold = "终端里有权限框还没回答"
+				hold = h.waitSteerDraft(t)
 			}
 			if hold == "" {
 				return h.steer(run, q, t, it)
 			}
-			// Not into a question, an error or a message the CLI has not
-			// taken yet: the message waits like any other.
+			// Not into a question, an error or a user draft: the message waits like any other.
 			note = "没有插话：" + hold + "，已排队"
 			opt.When = "queue"
 		}
@@ -1444,7 +1536,14 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				}
 			}
 		}
-		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || pasteAttachment || (opt.When == "auto" && nextLive(q.doc.Items) < 0 && (t.hold != "" || autoHold(t, q.doc, now) == ""))
+		deadHold := t.hold != "" && !(t.awaitingViewer && t.info.Alive)
+		resumeFromError := opt.When == "auto" && opt.User && opt.Source == "chat" && opt.Submit &&
+			nextLive(q.doc.Items) < 0 && !q.starting && !q.interrupting && q.doc.HeldAt.IsZero() &&
+			q.pastedHead() == nil && q.nativeUnknownHold() == "" && t.hold == "" && t.wait == "" &&
+			!justSubmitted(q.doc, t, now) && t.view.State == state.Error && h.errorChatPromptIdle(t)
+		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || pasteAttachment || resumeFromError ||
+			(opt.When == "auto" && opt.User && opt.Source == "chat" && deadHold) ||
+			(opt.When == "auto" && nextLive(q.doc.Items) < 0 && (deadHold || (!q.starting && autoHold(t, q.doc, now) == "")))
 		if !opt.User && opt.When != "now" && h.automaticPageHold(t, it) != "" {
 			direct = false
 		}
@@ -1455,7 +1554,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		}
 		if direct {
 			if t.hold != "" {
-				return DeliverResult{}, preWrite(errHeld{t.hold + "，没有写入"})
+				return DeliverResult{}, preWrite(holdErr(t, t.hold+"，没有写入"))
 			}
 			handled, changed, nativeErr := h.nativeDeliver(run, q, t, it)
 			if changed {
@@ -1504,9 +1603,17 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 					}
 					q.doc.Items = beforeItems
 					q.hidden = beforeHidden
-					return DeliverResult{}, preWrite(errHeld{notAt.msg + "，没有写入"})
+					heldErr := error(errHeld{notAt.msg + "，没有写入"})
+					if notAt.dialog {
+						heldErr = withCode(heldErr, "dialog")
+					}
+					return DeliverResult{}, preWrite(heldErr)
 				case errors.As(err, &notAt):
-					return DeliverResult{}, preWrite(errHeld{notAt.msg + "，没有写入"})
+					heldErr := error(errHeld{notAt.msg + "，没有写入"})
+					if notAt.dialog {
+						heldErr = withCode(heldErr, "dialog")
+					}
+					return DeliverResult{}, preWrite(heldErr)
 				case errors.As(err, &noEnter):
 					q.doc.Notice = noEnter.msg
 					var saveErr error
@@ -1518,7 +1625,11 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 					if err := saveErr; err != nil {
 						return DeliverResult{}, markMaybeSent(err)
 					}
-					return DeliverResult{}, markMaybeSent(errHeld{noEnter.msg})
+					heldErr := error(errHeld{noEnter.msg})
+					if noEnter.dialog {
+						heldErr = withCode(heldErr, "dialog_enter")
+					}
+					return DeliverResult{}, markMaybeSent(heldErr)
 				case errors.Is(err, errDialog) && opt.When != "now":
 					// An automatic delivery waits behind the dialog instead.
 					return h.enqueue(run, q, t, it, "终端里有权限框，没有写入，已排队")
@@ -1535,6 +1646,9 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				}
 			}
 			return DeliverResult{Delivered: true, Queue: h.view(run, q, t)}, nil
+		}
+		if note == "" && opt.When == "auto" && t.awaitingViewer && t.info.Alive {
+			note = t.hold
 		}
 		return h.enqueue(run, q, t, it, note)
 	}()
@@ -1653,9 +1767,9 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 		q.mu.Unlock()
 		return t, false, markNotSent(errHeld{modelSwitchHold})
 	}
-	if hold := nowHold(t); hold != "" {
+	if err := nowHoldErr(t); err != nil {
 		q.mu.Unlock()
-		return t, false, markNotSent(errHeld{hold})
+		return t, false, markNotSent(err)
 	}
 	if q.interrupting {
 		q.mu.Unlock()
@@ -1697,8 +1811,8 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 	if err != nil {
 		return fail(err)
 	}
-	if hold := nowHold(fresh); hold != "" {
-		return fail(errHeld{hold})
+	if err := nowHoldErr(fresh); err != nil {
+		return fail(err)
 	}
 	return fresh, true, nil
 }
