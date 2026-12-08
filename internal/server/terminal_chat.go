@@ -46,7 +46,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			fail(w, invalid("仅聊天接口支持 identity=1"))
 			return
 		}
-		origin, path, err := s.chatOriginWithPath(r.PathValue("id"))
+		origin, path, lc, err := s.chatOriginWithLifecycle(r.PathValue("id"))
 		if err != nil {
 			fail(w, err)
 			return
@@ -56,7 +56,9 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			return
 		}
 		if !origin.Valid() {
-			writeJSON(w, http.StatusOK, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录"})
+			resp := map[string]any{"waiting": lc.waitingMessage()}
+			lc.applyMap(resp)
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		resp := map[string]any{"identity": origin}
@@ -65,6 +67,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 				resp["end"] = st.Size()
 			}
 		}
+		lc.applyMap(resp)
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -77,7 +80,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		return
 	}
 	expected := query.Get("session")
-	origin, path, alive, liveEngine, runID, cleared, err := s.chatSourceInfo(r.PathValue("id"), expected)
+	origin, path, lc, liveEngine, runID, cleared, err := s.chatSourceInfo(r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
@@ -86,10 +89,15 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
-	if !origin.Valid() || path == "" {
-		if alive && liveEngine == "codex" {
+	writeWaiting := func(message string) {
+		resp := map[string]any{"waiting": message, "items": []providers.ChatItem{}}
+		lc.applyMap(resp)
+		writeJSON(w, http.StatusOK, resp)
+	}
+	if !origin.Valid() {
+		if lc.Alive && liveEngine == "codex" {
 			resp := map[string]any{
-				"waiting":  "正在等待当前 CLI 的原生会话记录",
+				"waiting":  lc.waitingMessage(),
 				"writable": true,
 				"fresh":    true,
 				"engine":   "codex",
@@ -98,10 +106,11 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			if runID != "" {
 				resp["run"] = runID
 			}
+			lc.applyMap(resp)
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录", "items": []providers.ChatItem{}})
+		writeWaiting(lc.waitingMessage())
 		return
 	}
 	before, after := r.URL.Query().Get("before"), r.URL.Query().Get("after")
@@ -168,9 +177,18 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		if isCleared {
 			resp["cleared"] = true
 		}
+		lc.applyMap(resp)
 		writeJSON(w, http.StatusOK, resp)
 	}
-	if alive && cleared {
+	if path == "" {
+		if lc.Alive {
+			writeFreshEmpty(cleared)
+			return
+		}
+		writeWaiting(lc.waitingMessage())
+		return
+	}
+	if lc.Alive && cleared {
 		writeFreshEmpty(true)
 		return
 	}
@@ -190,11 +208,11 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		return
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		if alive {
+		if lc.Alive {
 			writeFreshEmpty(false)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"waiting": "正在等待 CLI 写入原生记录", "items": []providers.ChatItem{}})
+		writeWaiting(lc.waitingMessage())
 		return
 	}
 	if err != nil {
@@ -207,7 +225,9 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		}
 	}
 	source := sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: path})
-	writeJSON(w, http.StatusOK, map[string]any{"identity": origin, "source": source, "items": items, "start": page.Start, "end": page.End, "size": page.Size, "older": page.Start > 0, "newer": page.End < page.Size, "skipped": page.Skipped})
+	resp := map[string]any{"identity": origin, "source": source, "items": items, "start": page.Start, "end": page.End, "size": page.Size, "older": page.Start > 0, "newer": page.End < page.Size, "skipped": page.Skipped}
+	lc.applyMap(resp)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // The mobile opt-in owns its block cursors and byte budget. The ordinary chat
@@ -231,7 +251,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	expected := query.Get("session")
-	origin, path, alive, liveEngine, runID, cleared, err := s.chatSourceInfo(r.PathValue("id"), expected)
+	origin, path, lc, liveEngine, runID, cleared, err := s.chatSourceInfo(r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
@@ -241,14 +261,16 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	waiting := func(message string) {
-		writeJSON(w, http.StatusOK, map[string]any{"bounded": true, "byteLimit": sessions.BoundedChatBytes, "waiting": message, "items": []sessions.BoundedChatItem{}})
+		resp := map[string]any{"bounded": true, "byteLimit": sessions.BoundedChatBytes, "waiting": message, "items": []sessions.BoundedChatItem{}}
+		lc.applyMap(resp)
+		writeJSON(w, http.StatusOK, resp)
 	}
-	if !origin.Valid() || path == "" {
-		if alive && liveEngine == "codex" {
+	if !origin.Valid() {
+		if lc.Alive && liveEngine == "codex" {
 			resp := map[string]any{
 				"bounded":   true,
 				"byteLimit": sessions.BoundedChatBytes,
-				"waiting":   "正在等待当前 CLI 的原生会话记录",
+				"waiting":   lc.waitingMessage(),
 				"writable":  true,
 				"fresh":     true,
 				"engine":    "codex",
@@ -257,10 +279,11 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 			if runID != "" {
 				resp["run"] = runID
 			}
+			lc.applyMap(resp)
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		waiting("正在等待当前 CLI 的原生会话记录")
+		waiting(lc.waitingMessage())
 		return
 	}
 	writeFreshEmpty := func(isCleared bool) {
@@ -268,36 +291,50 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: sessions.ErrBadCursor.Error(), Code: "bad_cursor"})
 			return
 		}
+		slc := lc.toSessions()
 		writeJSON(w, http.StatusOK, sessions.BoundedChatPage{
-			Bounded:   true,
-			ByteLimit: sessions.BoundedChatBytes,
-			Identity:  origin,
-			Fresh:     true,
-			Cleared:   isCleared,
-			Items:     []sessions.BoundedChatItem{},
-			Start:     "0:0",
-			End:       "0:0",
-			Size:      0,
-			Older:     false,
-			Newer:     false,
-			Skipped:   0,
+			Bounded:        true,
+			ByteLimit:      sessions.BoundedChatBytes,
+			Identity:       origin,
+			Fresh:          true,
+			Cleared:        isCleared,
+			Alive:          slc.Alive,
+			Exited:         slc.Exited,
+			Released:       slc.Released,
+			AwaitingViewer: slc.AwaitingViewer,
+			ExitCode:       slc.ExitCode,
+			Items:          []sessions.BoundedChatItem{},
+			Start:          "0:0",
+			End:            "0:0",
+			Size:           0,
+			Older:          false,
+			Newer:          false,
+			Skipped:        0,
 		})
 	}
-	if alive && cleared {
+	if path == "" {
+		if lc.Alive {
+			writeFreshEmpty(cleared)
+			return
+		}
+		waiting(lc.waitingMessage())
+		return
+	}
+	if lc.Alive && cleared {
 		writeFreshEmpty(true)
 		return
 	}
-	page, err := sessions.ReadBoundedChatPage(r.Context(), origin.Engine, path, raw, direction, origin)
+	page, err := sessions.ReadBoundedChatPageWithLifecycle(r.Context(), origin.Engine, path, raw, direction, origin, lc.toSessions())
 	if errors.Is(err, sessions.ErrBadCursor) {
 		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: err.Error(), Code: "bad_cursor"})
 		return
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		if alive {
+		if lc.Alive {
 			writeFreshEmpty(false)
 			return
 		}
-		waiting("正在等待 CLI 写入原生记录")
+		waiting(lc.waitingMessage())
 		return
 	}
 	if err != nil {
@@ -310,30 +347,157 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 var (
 	chatForegroundProcesses   = providers.ForegroundProcesses
 	chatBindManualSession     = providers.BindManualSessionWithManaged
+	chatBindManualSessionProbe = providers.BindManualSessionProbe
 	chatLiveUnmanagedIdentity = (*Server).unmanagedIdentity
 	chatReadUserTurns         = sessions.ReadChatUserTurns
 )
 
+type chatLifecycle struct {
+	Alive          bool
+	Exited         bool
+	Released       bool
+	AwaitingViewer bool
+	ExitCode       *int
+}
+
+func (lc chatLifecycle) applyMap(m map[string]any) {
+	m["alive"] = lc.Alive
+	if lc.Exited {
+		m["exited"] = true
+	}
+	if lc.Released {
+		m["released"] = true
+	}
+	if lc.AwaitingViewer {
+		m["awaitingViewer"] = true
+	}
+	if lc.Exited && lc.ExitCode != nil {
+		m["exitCode"] = *lc.ExitCode
+	}
+}
+
+func (lc chatLifecycle) toSessions() sessions.ChatLifecycle {
+	alive := lc.Alive
+	out := sessions.ChatLifecycle{
+		Alive:          &alive,
+		Exited:         lc.Exited,
+		Released:       lc.Released,
+		AwaitingViewer: lc.AwaitingViewer,
+	}
+	if lc.Exited && lc.ExitCode != nil {
+		code := *lc.ExitCode
+		out.ExitCode = &code
+	}
+	return out
+}
+
+func (lc chatLifecycle) waitingMessage() string {
+	if lc.Released {
+		return "原 Agent 已退出并返回终端 shell"
+	}
+	if lc.Exited || !lc.Alive {
+		return "当前终端或 CLI 已退出"
+	}
+	return "正在等待当前 CLI 的原生会话记录"
+}
+
+func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycle {
+	copyExit := func(p *int) *int {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	readRunRuntime := func(run string) (rt model.Runtime, sameLaunch bool, ok bool) {
+		if run == "" {
+			return model.Runtime{}, false, false
+		}
+		if err := store.Read(run, "runtime.json", &rt); err != nil {
+			return model.Runtime{}, false, false
+		}
+		sameLaunch = true
+		if s != nil && s.agents != nil {
+			if m, err := s.agents.manifest(run); err == nil {
+				sameLaunch = rt.LaunchID == "" || m.LaunchID == "" || rt.LaunchID == m.LaunchID
+			}
+		}
+		return rt, sameLaunch, true
+	}
+
+	if a := agentOf(info); a != nil {
+		rt, sameLaunch, hasRT := readRunRuntime(a.Run)
+		rtExited := hasRT && sameLaunch && rt.Exited != nil
+		if !info.Alive || rtExited {
+			code := copyExit(info.ExitCode)
+			if code == nil && hasRT && sameLaunch {
+				code = copyExit(rt.ExitCode)
+			}
+			return chatLifecycle{
+				Alive:    false,
+				Exited:   true,
+				ExitCode: code,
+			}
+		}
+		return chatLifecycle{
+			Alive:          true,
+			AwaitingViewer: info.AwaitingViewer,
+		}
+	}
+
+	if ea := endedAgentOf(info); ea != nil {
+		if info.Alive && liveEngine != "" {
+			return chatLifecycle{Alive: true}
+		}
+		code := copyExit(info.ExitCode)
+		if code == nil {
+			if rt, sameLaunch, hasRT := readRunRuntime(ea.Run); hasRT && sameLaunch {
+				code = copyExit(rt.ExitCode)
+			}
+		}
+		return chatLifecycle{
+			Alive:    false,
+			Exited:   true,
+			Released: true,
+			ExitCode: code,
+		}
+	}
+
+	if info.Alive {
+		return chatLifecycle{Alive: true}
+	}
+	return chatLifecycle{
+		Alive:    false,
+		Exited:   true,
+		ExitCode: copyExit(info.ExitCode),
+	}
+}
+
 func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
-	origin, _, err := s.chatOriginWithPath(id)
+	origin, _, _, err := s.chatOriginWithLifecycle(id)
 	return origin, err
 }
 
 func (s *Server) chatOriginWithPath(id string) (terminalAgentIdentity, string, error) {
+	origin, path, _, err := s.chatOriginWithLifecycle(id)
+	return origin, path, err
+}
+
+func (s *Server) chatOriginWithLifecycle(id string) (terminalAgentIdentity, string, chatLifecycle, error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
-		return terminalAgentIdentity{}, "", err
+		return terminalAgentIdentity{}, "", chatLifecycle{}, err
 	}
 	if a := agentOf(info); a != nil {
 		m, err := s.agents.manifest(a.Run)
 		if err != nil {
-			return terminalAgentIdentity{}, "", err
+			return terminalAgentIdentity{}, "", chatLifecycle{}, err
 		}
 		origin := managedOrigin(m)
-		return origin, managedChatTranscriptPath(m, origin), nil
+		return origin, managedChatTranscriptPath(m, origin), s.chatLifecycleOf(info, m.Profile.Engine), nil
 	}
-	_, _, _, origin, path := chatLiveUnmanagedIdentity(s, info)
-	return origin, path, nil
+	liveEngine, _, _, origin, path := chatLiveUnmanagedIdentity(s, info)
+	return origin, path, s.chatLifecycleOf(info, liveEngine), nil
 }
 
 func managedChatTranscriptPath(m model.Manifest, origin terminalAgentIdentity) string {
@@ -360,17 +524,16 @@ func (s *Server) chatSource(id, expectedSession string) (terminalAgentIdentity, 
 	return origin, path, err
 }
 
-func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgentIdentity, path string, alive bool, liveEngine string, runID string, cleared bool, err error) {
+func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, err error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
-		return terminalAgentIdentity{}, "", false, "", "", false, err
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, err
 	}
-	alive = info.Alive
 	if a := agentOf(info); a != nil {
 		runID = a.Run
 		m, err := s.agents.manifest(a.Run)
 		if err != nil {
-			return origin, "", alive, "", runID, false, err
+			return origin, "", s.chatLifecycleOf(info, ""), "", runID, false, err
 		}
 		liveEngine = m.Profile.Engine
 		origin = managedOrigin(m)
@@ -378,10 +541,10 @@ func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgen
 		if origin.Engine == "codex" && origin.Session != "" {
 			cleared = s.codexSessionCleared(a.Run, origin.Session, m.LaunchID)
 		}
-		return origin, path, alive, liveEngine, runID, cleared, nil
+		return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, cleared, nil
 	}
 	origin, path, liveEngine = s.unmanagedChatSource(info, expectedSession)
-	return origin, path, alive, liveEngine, "", false, nil
+	return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, "", false, nil
 }
 
 func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (terminalAgentIdentity, string, string) {
@@ -401,12 +564,12 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 				break
 			}
 		}
-		if ms, ok := s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool) {
+		if ms, ok := s.terminalObservations.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
 			var managed []string
 			if engine == "claude" {
 				managed = s.managedNativeSessions(info.CwdNow)
 			}
-			return chatBindManualSession(engine, procs, managed...)
+			return bindManualSessionFor(chatBindManualSession, chatBindManualSessionProbe, engine, procs, managed...)
 		}); ok {
 			path = ms.Transcript
 			if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
@@ -424,7 +587,9 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 		refreshStart := time.Now()
 		liveEngine, _, _, liveOrigin, livePath := chatLiveUnmanagedIdentity(s, info)
 		if liveOrigin != origin || livePath != path {
-			s.terminalObservations.clearManualSession(info.ID, refreshStart)
+			if !liveOrigin.Valid() {
+				s.terminalObservations.clearManualSession(info.ID, refreshStart)
+			}
 		}
 		return liveOrigin, livePath, liveEngine
 	}
@@ -459,6 +624,17 @@ func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) err
 // A real user draft stays untouched and returns the same explicit refusal.
 func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error {
 	deadline := time.Now().Add(time.Second)
+	repainted := false
+	eval := func(screen ptyd.Screen) (dialog, hasDraft bool) {
+		if providers.DialogShown(expected.Engine, screen.Lines) || (expected.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
+			return true, false
+		}
+		draft := providers.ComposerDraftFull(expected.Engine, screen.Lines, screen.CursorX, screen.CursorY, screen.CursorHidden, screen.DimRows)
+		if !draft && expected.Engine == "claude" && !(!screen.CursorHidden && providers.PromptEmptyCursor("claude", screen.Lines, screen.CursorX, screen.CursorY)) {
+			draft = providers.ClaudeInputBoxOpen(screen.Lines) && !providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
+		}
+		return false, draft
+	}
 	for {
 		if err := s.verifyChatTarget(id, expected); err != nil {
 			return guardRefusal(errAgentWaiting, err.Error())
@@ -467,11 +643,16 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 		if err != nil {
 			return guardRefusal(errAgentWaiting, "读不到终端画面（"+err.Error()+"）")
 		}
-		if providers.DialogShown(expected.Engine, screen.Lines) || (expected.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
+		dialog, hasDraft := eval(screen)
+		if !repainted && ((dialog && screenNeedsRepaint(expected.Engine, screen)) || (hasDraft && (screenNeedsRepaint(expected.Engine, screen) || screen.CursorHidden))) {
+			repainted = true
+			if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+				dialog, hasDraft = eval(fresh)
+			}
+		}
+		if dialog {
 			return dialogRefusal(errAgentWaiting)
 		}
-		hasDraft := providers.ComposerDraft(expected.Engine, screen.Lines, screen.CursorX, screen.CursorY) ||
-			(expected.Engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines) && !providers.ClaudeInputBoxEmpty(screen.Lines))
 		if !hasDraft {
 			return nil
 		}

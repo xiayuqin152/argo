@@ -34,6 +34,8 @@ type terminalObservation struct {
 	screenKey         terminalScreenKey
 	screen            *ptyd.Screen
 	screenFlight      *screenFlight
+	lastRepaint       time.Time
+	lastRepaintScreen *ptyd.Screen
 	waitingSeen       []string // current manual CLI questions acknowledged by the UI
 }
 
@@ -141,6 +143,40 @@ func (c *terminalObservations) clearManualSession(id string, at time.Time) {
 // identity and user input are unchanged (ignoring streaming OutputAt ticks
 // until quietProcessCheck elapses), and never holds o.mu across proc/disk reads.
 func (c *terminalObservations) manualSession(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool)) (providers.ManualSession, bool) {
+	return c.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
+		ms, ok := load()
+		return ms, ok, false
+	})
+}
+
+// peekManualSession returns the previously cached manual session if it matches
+// the exact same live process incarnation (and for Claude passes live session
+// file refresh). Used to preserve a proven binding across transient FD probe
+// failures without reviving an exited or rotated process.
+func (c *terminalObservations) peekManualSession(id, engine string, ownerPID int, ownerStart string) (providers.ManualSession, bool) {
+	if id == "" {
+		return providers.ManualSession{}, false
+	}
+	o := c.entry(id)
+	o.mu.Lock()
+	cached := o.session
+	same := o.sessionOK && o.sessionEngine == engine &&
+		o.sessionOwnerPID == ownerPID && o.sessionOwnerStart == ownerStart
+	o.mu.Unlock()
+	if !same || cached.PID <= 0 || cached.ProcessStart == "" || providers.ProcessStart(cached.PID) != cached.ProcessStart {
+		return providers.ManualSession{}, false
+	}
+	if engine == "claude" {
+		return providers.RefreshManualSessionProcess(cached)
+	}
+	return cached, true
+}
+
+// manualSessionProbe is manualSession whose loader also reports probeDegraded
+// when a transient FD probe failure occurred while no binding was found. On
+// probeDegraded, a previously proven binding for the exact same live process
+// incarnation is preserved instead of being clobbered.
+func (c *terminalObservations) manualSessionProbe(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
 	o := c.entry(info.ID)
 	now := time.Now()
 	o.mu.Lock()
@@ -159,7 +195,21 @@ func (c *terminalObservations) manualSession(info ptyd.Info, engine string, owne
 			return cached, true
 		}
 	}
-	ms, ok := load()
+	ms, ok, degraded := load()
+	if !ok && degraded {
+		if preserved, pok := c.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
+			o.mu.Lock()
+			if !o.sessionChecked.After(now) {
+				o.sessionPID, o.sessionEngine = info.PID, engine
+				o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
+				o.sessionInput = info.InputAt
+				o.sessionChecked = time.Now()
+				o.session, o.sessionOK = preserved, true
+			}
+			o.mu.Unlock()
+			return preserved, true
+		}
+	}
 	o.mu.Lock()
 	if !o.sessionChecked.After(now) {
 		o.sessionPID, o.sessionEngine = info.PID, engine
@@ -170,6 +220,59 @@ func (c *terminalObservations) manualSession(info ptyd.Info, engine string, owne
 	}
 	o.mu.Unlock()
 	return ms, ok
+}
+
+// tryClaimRepaint rate-limits non-destructive SIGWINCH repaints per terminal
+// so polling loops (waitChatDraft 25ms, deliverAll 1s) never spam SIGWINCH.
+func (c *terminalObservations) tryClaimRepaint(id string, now time.Time, cooldown time.Duration) bool {
+	if id == "" {
+		return false
+	}
+	o := c.entry(id)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if cooldown > 0 && !o.lastRepaint.IsZero() && now.Sub(o.lastRepaint) < cooldown {
+		return false
+	}
+	o.lastRepaint = now
+	return true
+}
+
+// tryClaimRepaintScreen extends tryClaimRepaint with same-screen backoff: when
+// an earlier repaint already observed the exact same screen (e.g. a real user
+// draft or persistent blank/dialog screen in a 1s deliverAll loop), skip
+// re-signaling for 15*cooldown so periodic loops do not spam SIGWINCH every tick.
+func (c *terminalObservations) tryClaimRepaintScreen(id string, before ptyd.Screen, now time.Time, cooldown time.Duration) bool {
+	if id == "" {
+		return false
+	}
+	o := c.entry(id)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if cooldown > 0 && !o.lastRepaint.IsZero() {
+		elapsed := now.Sub(o.lastRepaint)
+		if elapsed < cooldown {
+			return false
+		}
+		if o.lastRepaintScreen != nil && screensEqual(before, *o.lastRepaintScreen) && elapsed < 15*cooldown {
+			return false
+		}
+	}
+	o.lastRepaint = now
+	return true
+}
+
+func (c *terminalObservations) noteRepaintScreen(id string, sc ptyd.Screen) {
+	if id == "" {
+		return
+	}
+	o := c.entry(id)
+	cp := sc
+	cp.Lines = slices.Clone(sc.Lines)
+	cp.DimRows = slices.Clone(sc.DimRows)
+	o.mu.Lock()
+	o.lastRepaintScreen = &cp
+	o.mu.Unlock()
 }
 
 func (s *Server) peekManualScreen(info ptyd.Info) (ptyd.Screen, bool) {
@@ -235,7 +338,7 @@ func (c *terminalObservations) noteLiveScreen(id string, screen ptyd.Screen) {
 		return
 	}
 	o.mu.Lock()
-	if o.screen != nil && (o.screen.CursorX != screen.CursorX || o.screen.CursorY != screen.CursorY || !slices.Equal(o.screen.Lines, screen.Lines)) {
+	if o.screen != nil && !screensEqual(*o.screen, screen) {
 		o.screen = nil
 	}
 	o.mu.Unlock()

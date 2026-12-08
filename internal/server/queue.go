@@ -362,8 +362,12 @@ type runQueue struct {
 	// Agent to stop: nothing else may be written into that gap.
 	interrupting bool
 	// starting is set (in memory) while a resumed run that took over another
-	// run's messages waits for its CLI to come up (FT16-02).
-	starting bool
+	// run's messages waits for its CLI to come up (FT16-02). startWaitDone marks
+	// that the background waitReady goroutine already exited without clearing
+	// starting (e.g. waitReady timeout), allowing maybeClearTimedOutStarting to
+	// self-heal once live CLI readiness is positively proven or the run exits.
+	starting      bool
+	startWaitDone bool
 	// switchingModel claims an idle restart without holding mu across restore,
 	// which itself initializes this queue for protected viewer startup.
 	switchingModel bool
@@ -835,7 +839,7 @@ func (h *queueHub) deliverAll() {
 	var runs, steering []string
 	for run, q := range all {
 		q.mu.Lock()
-		if pendingCount(q.doc.Items) > 0 || !q.doc.HeldAt.IsZero() || q.laterDue(time.Now()) {
+		if pendingCount(q.doc.Items) > 0 || !q.doc.HeldAt.IsZero() || q.laterDue(time.Now()) || (q.starting && q.startWaitDone) {
 			runs = append(runs, run)
 		}
 		if q.steerPending(time.Now()) {
@@ -854,6 +858,41 @@ func (h *queueHub) deliverAll() {
 			h.changed(run, terms)
 		}
 	}
+}
+
+// maybeClearTimedOutStarting self-heals a q.starting flag whose background
+// waitReady goroutine already exited on error/timeout once either the run is
+// dead (so q can unpin from h.runs) or live CLI readiness is positively proven.
+// q.mu must be held.
+func (h *queueHub) maybeClearTimedOutStarting(q *runQueue, t target) bool {
+	if !q.starting || !q.startWaitDone {
+		return false
+	}
+	if !t.info.Alive {
+		q.starting = false
+		q.startWaitDone = false
+		return true
+	}
+	if t.hold != "" || t.info.AwaitingViewer {
+		return false
+	}
+	ready := !t.info.CLIStartedAt.IsZero() && (t.view.State == state.Working ||
+		t.view.State == state.Waiting ||
+		(t.view.State == state.Done && t.view.StateStartedAt.After(t.info.CLIStartedAt)) ||
+		t.info.InputAt.After(t.info.CLIStartedAt))
+	if !ready && t.info.ID != "" {
+		if screen, err := resumeScreen(h.s, t.info.ID); err == nil {
+			ready = providers.ComposerAtPrompt(t.engine, screen.Lines, screen.CursorY) ||
+				(t.engine == "codex" && providers.CodexInputBoxOpen(screen.Lines)) ||
+				(t.engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines))
+		}
+	}
+	if !ready {
+		return false
+	}
+	q.starting = false
+	q.startWaitDone = false
+	return true
 }
 
 // deliverReady sends queued messages of run while it is ready for them: every
@@ -877,6 +916,9 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 	}()
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if h.maybeClearTimedOutStarting(q, t) {
+		notify = true
+	}
 	for _, it := range slices.Clone(q.doc.Items) {
 		if it.Native == nil && it.DeliveryUnknown == "" && it.Target != nil && it.Source != debateSource {
 			if err := h.checkIdentity(t, it); errors.Is(err, errWakeOrigin) {
@@ -1113,7 +1155,7 @@ func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 		if v.Hold == "" && !q.interrupting && !q.starting {
 			head := items[nextLive(items)]
 			if !pasteAppendsDraft(head) {
-				v.Hold = h.draftHold(t)
+				v.Hold = h.draftHoldView(t)
 			}
 			if v.Hold == "" {
 				v.Hold = h.automaticPageHold(t, head)
@@ -1399,6 +1441,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		q.mu.Unlock()
 		return DeliverResult{}, preWrite(errHeld{modelSwitchHold})
 	}
+	h.maybeClearTimedOutStarting(q, t)
 	// The user's own message after 「打断」 is the user talking again: the
 	// held messages go first, in order, under the usual rules.
 	held := q.doc
@@ -1488,7 +1531,14 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				}
 			}
 		}
-		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || pasteAttachment || (opt.When == "auto" && nextLive(q.doc.Items) < 0 && (t.hold != "" || autoHold(t, q.doc, now) == ""))
+		deadHold := t.hold != "" && !(t.awaitingViewer && t.info.Alive)
+		resumeFromError := opt.When == "auto" && opt.User && opt.Source == "chat" && opt.Submit &&
+			nextLive(q.doc.Items) < 0 && !q.starting && !q.interrupting && q.doc.HeldAt.IsZero() &&
+			q.pastedHead() == nil && q.nativeUnknownHold() == "" && t.hold == "" && t.wait == "" &&
+			!justSubmitted(q.doc, t, now) && t.view.State == state.Error && h.errorChatPromptIdle(t)
+		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || pasteAttachment || resumeFromError ||
+			(opt.When == "auto" && opt.User && opt.Source == "chat" && deadHold) ||
+			(opt.When == "auto" && nextLive(q.doc.Items) < 0 && (deadHold || (!q.starting && autoHold(t, q.doc, now) == "")))
 		if !opt.User && opt.When != "now" && h.automaticPageHold(t, it) != "" {
 			direct = false
 		}
@@ -1579,6 +1629,9 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				}
 			}
 			return DeliverResult{Delivered: true, Queue: h.view(run, q, t)}, nil
+		}
+		if note == "" && opt.When == "auto" && t.awaitingViewer && t.info.Alive {
+			note = t.hold
 		}
 		return h.enqueue(run, q, t, it, note)
 	}()

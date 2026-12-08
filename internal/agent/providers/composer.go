@@ -3,7 +3,9 @@ package providers
 import (
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"loom/internal/agent/model"
@@ -13,6 +15,7 @@ import (
 // dialog waits for a choice.
 var (
 	runningScreenText = []string{"esc to interrupt", "ctrl+c to interrupt"}
+	dialogFooterText  = []string{"enter to confirm", "esc to cancel"}
 	dialogScreenText  = []string{"enter to confirm", "esc to cancel", "do you want to"}
 	busyScreenText    = append(append([]string{}, runningScreenText...), dialogScreenText...)
 )
@@ -102,7 +105,7 @@ func ComposerIdle(kind string, lines []string, x, y int) bool {
 	// contents and every continuation row empty, up to a known box boundary.
 	_, text, _ := strings.Cut(lines[y], markerStr)
 	text = strings.TrimSpace(text)
-	if text != "" && !(kind == "codex" && text == "Ask Codex to do anything") {
+	if text != "" && !(kind == "codex" && isCodexEmptyPlaceholder(text)) {
 		return false
 	}
 	if !composerIdleTailEmpty(kind, lines, y) {
@@ -286,7 +289,7 @@ func borderlessCodexDraftEnd(lines []string, prompt int) int {
 		return -1
 	}
 	_, promptText, _ := strings.Cut(lines[prompt], "›")
-	placeholder := strings.TrimSpace(promptText) == "Ask Codex to do anything"
+	placeholder := isCodexEmptyPlaceholder(strings.TrimSpace(promptText))
 	for i := prompt + 1; i < len(lines) && i-prompt <= 30; i++ {
 		line := lines[i]
 		row := strings.TrimSpace(line)
@@ -374,7 +377,7 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 	}
 	_, text, _ := strings.Cut(lines[prompt], marker)
 	text = strings.TrimSpace(text)
-	if text == "Ask Codex to do anything" {
+	if isCodexEmptyPlaceholder(text) {
 		return false
 	}
 	for i := prompt + 1; i <= y; i++ {
@@ -462,34 +465,61 @@ func ClaudeInputBoxOpen(lines []string) bool {
 // and empty (single prompt row with no draft text), allowing safe submission
 // even when Ink hides or parks the terminal cursor.
 func ClaudeInputBoxEmpty(lines []string) bool {
+	return ClaudeInputBoxEmptyWithDim(lines, nil)
+}
+
+// ClaudeInputBoxEmptyWithDim is ClaudeInputBoxEmpty that also recognises faint/dim
+// ghost prompt suggestions (including wrapped ghost text on narrow PTYs) recorded
+// in dimRows.
+func ClaudeInputBoxEmptyWithDim(lines []string, dimRows []int) bool {
 	prompt, end, ok := claudeInputBoxBounds(lines)
-	if !ok || end != prompt+1 {
+	if !ok {
 		return false
 	}
 	_, afterPrompt, found := strings.Cut(lines[prompt], "❯")
-	return found && strings.TrimSpace(afterPrompt) == ""
+	if !found {
+		return false
+	}
+	trimmed := strings.TrimSpace(afterPrompt)
+	promptDim := slices.Contains(dimRows, prompt)
+	if trimmed != "" && !promptDim {
+		return false
+	}
+	if end == prompt+1 {
+		return true
+	}
+	// Multi-row box is empty only when wrapped dim ghost text occupies extra rows;
+	// a multi-line blank Shift+Enter draft has no dim rows and stays non-empty.
+	anyDim := promptDim
+	for i := prompt + 1; i < end; i++ {
+		if slices.Contains(dimRows, i) {
+			anyDim = true
+			continue
+		}
+		if strings.TrimSpace(lines[i]) != "" {
+			return false
+		}
+	}
+	return anyDim
 }
 
-// CodexInputBoxOpen reports that Codex's composer box is open near the bottom
-// of the screen with no dialog shown, supporting paste-only writes even when
-// the terminal cursor is parked away from the prompt.
-func CodexInputBoxOpen(lines []string) bool {
+func codexInputBoxBounds(lines []string) (prompt, end int, ok bool) {
 	if len(lines) == 0 || DialogShown("codex", lines) {
-		return false
+		return -1, -1, false
 	}
-	prompt := lastPromptRow("›", lines)
+	prompt = lastPromptRow("›", lines)
 	if prompt < 0 {
-		return false
+		return -1, -1, false
 	}
-	end := boxedDraftEnd("codex", lines, prompt)
+	end = boxedDraftEnd("codex", lines, prompt)
 	if end >= 0 {
 		if end <= prompt || end-prompt > 30 {
-			return false
+			return -1, -1, false
 		}
 	} else {
 		end = borderlessCodexDraftEnd(lines, prompt)
 		if end < 0 {
-			return false
+			return -1, -1, false
 		}
 	}
 	for i := end + 1; i < len(lines); i++ {
@@ -501,6 +531,44 @@ func CodexInputBoxOpen(lines []string) bool {
 			isCodexSlashMenuRow(row) || isModalOverlayHint(row) ||
 			strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ") ||
 			(isComposerStatusRow(row) && !isCodexFooterRow(row) && !isInterruptBanner(row)) {
+			return -1, -1, false
+		}
+	}
+	return prompt, end, true
+}
+
+// CodexInputBoxOpen reports that Codex's composer box is open near the bottom
+// of the screen with no dialog shown, supporting paste-only writes even when
+// the terminal cursor is parked away from the prompt.
+func CodexInputBoxOpen(lines []string) bool {
+	_, _, ok := codexInputBoxBounds(lines)
+	return ok
+}
+
+// CodexInputBoxEmpty reports that Codex's composer box is open and empty (or
+// holds only its built-in empty placeholder), allowing safe submission even
+// when Ratatui hides or parks the terminal cursor.
+func CodexInputBoxEmpty(lines []string) bool {
+	return CodexInputBoxEmptyWithDim(lines, nil)
+}
+
+// CodexInputBoxEmptyWithDim is CodexInputBoxEmpty that also recognises faint/dim
+// ghost placeholder rows recorded in dimRows.
+func CodexInputBoxEmptyWithDim(lines []string, dimRows []int) bool {
+	prompt, end, ok := codexInputBoxBounds(lines)
+	if !ok {
+		return false
+	}
+	_, afterPrompt, found := strings.Cut(lines[prompt], "›")
+	if !found {
+		return false
+	}
+	trimmed := strings.TrimSpace(afterPrompt)
+	if trimmed != "" && !isCodexEmptyPlaceholder(trimmed) && !slices.Contains(dimRows, prompt) {
+		return false
+	}
+	for i := prompt + 1; i < end; i++ {
+		if strings.TrimSpace(lines[i]) != "" && !slices.Contains(dimRows, i) {
 			return false
 		}
 	}
@@ -563,6 +631,22 @@ func toLowerASCII(b byte) byte {
 		return b + ('a' - 'A')
 	}
 	return b
+}
+
+func equalFoldASCII(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		if toLowerASCII(s[i]) != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isCodexEmptyPlaceholder(trimmed string) bool {
+	return equalFoldASCII(trimmed, "ask codex to do anything") || equalFoldASCII(trimmed, "ask codex anything")
 }
 
 func hasPrefixFoldASCII(s, lowerPrefix string) bool {
@@ -797,14 +881,34 @@ func composerBannerScan(engine string, lines []string, y int, includeInterrupt b
 	return false
 }
 
+// HasPromptRow reports whether lines contains a recognised prompt row for engine.
+func HasPromptRow(engine string, lines []string) bool {
+	return lastPromptRow(promptMarks(engine), lines) >= 0
+}
+
 // DialogShown reports a dialog of an agent CLI of engine waiting for a choice
 // on screen: its wording, or a highlighted numbered entry ("❯ 1. Yes",
 // "● 1. Allow once"). An Enter, a digit or a shortcut letter typed now
 // answers it (D69). Only rows below the last row of the input box count: a
 // dialog takes the box's place, while the Agent's own answer ("Do you want
-// to …", a numbered list) stays above it (BG43-01).
+// to …", a numbered list) stays above it (BG43-01). When no prompt row is
+// visible (evicted/wrapped replay), bare "do you want to" prose alone is not
+// treated as a dialog without a selection choice row or explicit footer hint.
 func DialogShown(engine string, lines []string) bool {
 	prompt := lastPromptRow(promptMarks(engine), lines)
+	if prompt < 0 {
+		for _, line := range lines {
+			for _, text := range dialogFooterText {
+				if containsFoldASCII(line, text) {
+					return true
+				}
+			}
+			if isSelectionChoiceRow(line) {
+				return true
+			}
+		}
+		return false
+	}
 	from := prompt + 1
 	if end := boxedDraftEnd(engine, lines, prompt); end >= 0 {
 		from = end + 1
@@ -975,6 +1079,61 @@ func numberedChoice(rest string) bool {
 	return i > start && i < len(rest) && (rest[i] == '.' || rest[i] == ')')
 }
 
+func runeVisualWidth(r rune) int {
+	if r < 0x80 {
+		if r < 0x20 || r == 0x7f {
+			return 0
+		}
+		return 1
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	if (r >= 0x1100 && r <= 0x115f) ||
+		r == 0x2329 || r == 0x232a ||
+		(r >= 0x2e80 && r <= 0xa4cf && r != 0x303f) ||
+		(r >= 0xac00 && r <= 0xd7a3) ||
+		(r >= 0xf900 && r <= 0xfaff) ||
+		(r >= 0xfe10 && r <= 0xfe19) ||
+		(r >= 0xfe30 && r <= 0xfe6f) ||
+		(r >= 0xff00 && r <= 0xff60) ||
+		(r >= 0xffe0 && r <= 0xffe6) ||
+		(r >= 0x1f300 && r <= 0x1faff) ||
+		(r >= 0x20000 && r <= 0x3fffd) {
+		return 2
+	}
+	return 1
+}
+
+func promptVisualCol(marker rune, line string) int {
+	col := 0
+	for _, r := range line {
+		if r == marker {
+			break
+		}
+		col += runeVisualWidth(r)
+	}
+	return col
+}
+
+// PromptEmptyCursor reports that the cursor stands on the prompt row at or
+// before the empty caret column (marker visual col + 2).
+func PromptEmptyCursor(engine string, lines []string, x, y int) bool {
+	var marker rune
+	switch engine {
+	case "claude":
+		marker = '❯'
+	case "codex":
+		marker = '›'
+	default:
+		return false
+	}
+	if x < 0 || !ComposerAtPrompt(engine, lines, y) {
+		return false
+	}
+	return x <= promptVisualCol(marker, lines[y])+2
+}
+
 // ComposerDraft reports positive evidence that the CLI's input box holds
 // text the user typed and has not sent (CMP-Q): the cursor stands after text
 // on the prompt line, or on a non-blank continuation row of a multi-line or
@@ -984,6 +1143,41 @@ func numberedChoice(rest string) bool {
 // keeps the cursor two columns after the marker even when Codex shows its
 // placeholder; a draft's continuation rows are indented under it.
 func ComposerDraft(engine string, lines []string, x, y int) bool {
+	return composerDraft(engine, lines, x, y, false, nil)
+}
+
+// ComposerDraftFull is ComposerDraft with hidden-cursor and dim-placeholder
+// awareness from ptyd.Screen.
+func ComposerDraftFull(engine string, lines []string, x, y int, cursorHidden bool, dimRows []int) bool {
+	return composerDraft(engine, lines, x, y, cursorHidden, dimRows)
+}
+
+func lineVisualWidth(line string) int {
+	trimmed := strings.TrimRight(line, " \t")
+	w := 0
+	for _, r := range trimmed {
+		w += runeVisualWidth(r)
+	}
+	return w
+}
+
+// isSoftWrappedDraftRow reports whether a non-indented row at lines[i] can be a
+// terminal soft-wrap continuation of lines[i-1] (e.g. a long single-line paste
+// wrapping at column 0 in a raw/hosted terminal without gutter indentation).
+func isSoftWrappedDraftRow(engine, prevLine, line, row, trimmedPrompt string) bool {
+	if trimmedPrompt == "" || (engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt)) {
+		return false
+	}
+	if isClaudeTranscriptRow(line, row) || strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ") {
+		return false
+	}
+	return lineVisualWidth(prevLine) >= 58
+}
+
+func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, dimRows []int) bool {
+	if cursorHidden {
+		return false
+	}
 	var marker rune
 	var markerStr string
 	switch engine {
@@ -1001,25 +1195,46 @@ func ComposerDraft(engine string, lines []string, x, y int) bool {
 	if prompt < 0 || y < prompt {
 		return false
 	}
+	_, afterPrompt, _ := strings.Cut(lines[prompt], markerStr)
+	trimmedPrompt := strings.TrimSpace(afterPrompt)
 	if y == prompt {
-		col := 0
-		for _, r := range lines[prompt] {
-			if r == marker {
-				break
-			}
-			col++
+		col := promptVisualCol(marker, lines[prompt])
+		if x <= col+2 {
+			return false
 		}
-		return x > col+2
+		if trimmedPrompt == "" {
+			return false
+		}
+		if slices.Contains(dimRows, prompt) {
+			return false
+		}
+		if engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt) {
+			return false
+		}
+		return true
 	}
-	// Continuation rows: indented text, no rule line, at most 10 rows down.
+	// Continuation rows: indented (or soft-wrapped) non-border/non-footer text,
+	// at most 10 rows down.
 	if y-prompt > 10 {
 		return false
 	}
+	allDim := slices.Contains(dimRows, prompt) || trimmedPrompt == ""
 	for i := prompt + 1; i <= y; i++ {
-		row := strings.TrimSpace(lines[i])
-		if row == "" || strings.Trim(row, "─━") == "" {
+		line := lines[i]
+		row := strings.TrimSpace(line)
+		if row == "" || isBoxBorder(row) || isTopBoxBorder(row) || isDashedBorder(row) ||
+			isCodexFooterRow(row) || isComposerStatusRow(row) || isModalOverlayHint(row) ||
+			isSelectionChoiceRow(line) ||
+			(!isIndentedBoxRow(line) && !isSoftWrappedDraftRow(engine, lines[i-1], line, row, trimmedPrompt)) ||
+			(engine == "codex" && isCodexSlashMenuRow(row)) {
 			return false
 		}
+		if !slices.Contains(dimRows, i) {
+			allDim = false
+		}
+	}
+	if allDim {
+		return false
 	}
 	return true
 }

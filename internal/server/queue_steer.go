@@ -117,7 +117,7 @@ func (h *queueHub) waitSteerDraft(t target) string {
 		if providers.DialogShown(t.engine, screen.Lines) {
 			return dialogWait
 		}
-		if !providers.ComposerDraft(t.engine, screen.Lines, screen.CursorX, screen.CursorY) {
+		if !providers.ComposerDraftFull(t.engine, screen.Lines, screen.CursorX, screen.CursorY, screen.CursorHidden, screen.DimRows) {
 			return ""
 		}
 		if !time.Now().Before(deadline) {

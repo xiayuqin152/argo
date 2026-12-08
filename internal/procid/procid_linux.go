@@ -677,22 +677,31 @@ func fdsOwned(pid int) []string {
 	return out
 }
 
+// ObserveFDs returns the start identity, cwd, open files, and whether the FD
+// listing succeeded for one same-user process. The start is rechecked after
+// cwd/fds are read so callers can tie every returned value to the same process
+// incarnation.
+func ObserveFDs(pid int) (start, cwd string, fds []string, fdsOK, ok bool) {
+	if pid <= 0 {
+		return "", "", nil, false, false
+	}
+	start, ok = startLinux(pid)
+	if !ok || !owned(pid) {
+		return "", "", nil, false, false
+	}
+	cwd, fds = cwdOwned(pid), fdsOwned(pid)
+	if !startMatchesLinux(pid, start) {
+		return "", "", nil, false, false
+	}
+	return start, cwd, fds, fds != nil, true
+}
+
 // Observe returns the start identity, cwd and open files for one same-user
 // process. The start is rechecked after cwd/fds are read so callers can tie
 // every returned value to the same process incarnation.
 func Observe(pid int) (start, cwd string, fds []string, ok bool) {
-	if pid <= 0 {
-		return "", "", nil, false
-	}
-	start, ok = startLinux(pid)
-	if !ok || !owned(pid) {
-		return "", "", nil, false
-	}
-	cwd, fds = cwdOwned(pid), fdsOwned(pid)
-	if !startMatchesLinux(pid, start) {
-		return "", "", nil, false
-	}
-	return start, cwd, fds, true
+	start, cwd, fds, _, ok = ObserveFDs(pid)
+	return start, cwd, fds, ok
 }
 
 // Zombie reports whether the process has exited but has not been reaped.

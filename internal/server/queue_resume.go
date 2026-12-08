@@ -157,6 +157,7 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 		}
 	}
 	dst.starting = true
+	dst.startWaitDone = false
 	return len(take) + len(takeLater), nil
 }
 
@@ -195,6 +196,14 @@ func (s *Server) adoptQueues(m model.Manifest, term, home, session string) {
 		if err := s.waitReady(s.ctx, term, m); err != nil {
 			if errors.Is(err, errViewerStart) {
 				log.Printf("queue %s: %v; queued messages retained", m.ID, err)
+				if q, qerr := s.queue.get(m.ID); qerr == nil {
+					q.mu.Lock()
+					if q.starting {
+						q.startWaitDone = true
+					}
+					q.mu.Unlock()
+					s.queue.release(m.ID, q)
+				}
 				return
 			}
 			log.Printf("queue %s: %v; delivering by the normal rules", m.ID, err)
@@ -202,6 +211,7 @@ func (s *Server) adoptQueues(m model.Manifest, term, home, session string) {
 		if q, err := s.queue.get(m.ID); err == nil {
 			q.mu.Lock()
 			q.starting = false
+			q.startWaitDone = false
 			q.mu.Unlock()
 			s.queue.release(m.ID, q)
 		}

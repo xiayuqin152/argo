@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,8 +79,9 @@ type terminalView struct {
 	Command  []string `json:"command"`
 	Cols      int              `json:"cols"`
 	Rows      int              `json:"rows"`
-	Alive     bool             `json:"alive"`
-	ExitCode  *int             `json:"exitCode"`
+	Alive          bool             `json:"alive"`
+	AwaitingViewer bool             `json:"awaitingViewer,omitempty"`
+	ExitCode       *int             `json:"exitCode"`
 	Created   time.Time        `json:"created"`
 	Creator   *terminalCreator `json:"creator,omitempty"`
 	Agent     *terminalAgent   `json:"agent,omitempty"`
@@ -274,9 +276,24 @@ func unmanagedFallbackTitle(native *model.Snapshot) string {
 }
 
 var (
-	unmanagedBindManualSession   = providers.BindManualSessionWithManaged
-	unmanagedEnrichManualSession = providers.EnrichManualSession
+	unmanagedBindManualSession      = providers.BindManualSessionWithManaged
+	unmanagedBindManualSessionProbe = providers.BindManualSessionProbe
+	unmanagedEnrichManualSession    = providers.EnrichManualSession
 )
+
+func bindManualSessionFor(
+	custom func(string, []providers.ForegroundProcess, ...string) (providers.ManualSession, bool),
+	probe func(string, []providers.ForegroundProcess, ...string) (providers.ManualSession, bool, bool),
+	engine string,
+	procs []providers.ForegroundProcess,
+	managed ...string,
+) (providers.ManualSession, bool, bool) {
+	if reflect.ValueOf(custom).Pointer() != reflect.ValueOf(providers.BindManualSessionWithManaged).Pointer() {
+		ms, ok := custom(engine, procs, managed...)
+		return ms, ok, false
+	}
+	return probe(engine, procs, managed...)
+}
 
 // unmanagedIdentity resolves only the foreground CLI engine, display name,
 // proven native session identity, and transcript path without parsing the
@@ -291,11 +308,26 @@ func (s *Server) unmanagedIdentity(info ptyd.Info) (engine, process, name string
 		return "", "", "", terminalAgentIdentity{}, ""
 	}
 	name = unmanagedDisplayName(process)
+	ownerPID, ownerStart := 0, ""
+	for _, p := range procs {
+		if e, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); e == engine {
+			ownerPID, ownerStart = p.PID, p.Start
+			break
+		}
+	}
 	var managed []string
 	if engine == "claude" {
 		managed = s.managedNativeSessions(info.CwdNow)
 	}
-	ms, ok := unmanagedBindManualSession(engine, procs, managed...)
+	detectStart := time.Now()
+	ms, ok, degraded := bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
+	if ok {
+		if info.ID != "" {
+			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
+		}
+	} else if degraded {
+		ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+	}
 	if ok {
 		transcript = ms.Transcript
 		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
@@ -382,20 +414,25 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	seen := s.terminalSignals(info.ID, owner, !opts.pollOnly)
 	var ms providers.ManualSession
 	var ok bool
-	bind := func() (providers.ManualSession, bool) {
+	bind := func() (providers.ManualSession, bool, bool) {
 		var managed []string
 		if engine == "claude" {
 			managed = s.managedNativeSessions(info.CwdNow)
 		}
-		return unmanagedBindManualSession(engine, procs, managed...)
+		return bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
 	}
 	if opts.useBindingCache {
-		ms, ok = s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, bind)
+		ms, ok = s.terminalObservations.manualSessionProbe(info, engine, ownerPID, ownerStart, bind)
 	} else {
 		detectStart := time.Now()
-		ms, ok = bind()
+		var degraded bool
+		ms, ok, degraded = bind()
 		if ok {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
+		} else if degraded {
+			if preserved, pok := s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
+				ms, ok = preserved, true
+			}
 		} else {
 			s.terminalObservations.clearManualSession(info.ID, detectStart)
 		}
@@ -754,7 +791,7 @@ func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setup
 	if info.External && info.WS == "" {
 		info = s.resolveExternalTerminal(info, "")
 	}
-	v := terminalView{Scheduled: s.wakes.summary(info.ID), ID: info.ID, WS: info.WS, Title: info.Title, Pinned: info.Pinned, CWD: info.CWD, CwdNow: info.CwdNow, Context: info.Context, External: info.External, Command: info.Command, Cols: info.Cols, Rows: info.Rows, Alive: info.Alive, ExitCode: info.ExitCode, Created: info.Created, Creator: terminalCreatorView(info.Creator, cache)}
+	v := terminalView{Scheduled: s.wakes.summary(info.ID), ID: info.ID, WS: info.WS, Title: info.Title, Pinned: info.Pinned, CWD: info.CWD, CwdNow: info.CwdNow, Context: info.Context, External: info.External, Command: info.Command, Cols: info.Cols, Rows: info.Rows, Alive: info.Alive, AwaitingViewer: info.AwaitingViewer, ExitCode: info.ExitCode, Created: info.Created, Creator: terminalCreatorView(info.Creator, cache)}
 	if v.Command == nil {
 		v.Command = []string{}
 	}
@@ -1503,7 +1540,11 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		var remote *ptyd.RemoteError
 		if errors.As(err, &remote) && remote.Code() == "terminal_exited" {
-			writeError(w, http.StatusConflict, err)
+			if errors.As(err, &postPaste) {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			writeError(w, http.StatusConflict, markNotSent(err))
 			return
 		}
 		fail(w, err)
@@ -1867,27 +1908,44 @@ func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiL
 	if err != nil {
 		return guardRefusal(stage, "读不到终端画面（"+err.Error()+"）")
 	}
-	if providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
-		return dialogRefusal(stage)
-	}
-	if engine == "claude" || engine == "codex" {
-		atInput := providers.ComposerAtPrompt(engine, screen.Lines, screen.CursorY)
+	eval := func(sc ptyd.Screen) (dialog, atInput bool) {
+		if providers.DialogShown(engine, sc.Lines) || (engine == "claude" && providers.ClaudePermissionShown(sc.Lines)) {
+			return true, false
+		}
+		if engine != "claude" && engine != "codex" {
+			return false, true
+		}
+		atInput = providers.ComposerAtPrompt(engine, sc.Lines, sc.CursorY)
 		if !atInput {
 			switch {
 			case stage == errAgentWaitingEnter:
-				atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY) ||
-					(engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines))
+				atInput = providers.ComposerInBox(engine, sc.Lines, sc.CursorX, sc.CursorY) ||
+					(engine == "claude" && providers.ClaudeInputBoxOpen(sc.Lines)) ||
+					(engine == "codex" && providers.CodexInputBoxOpen(sc.Lines))
 			case stage == errAgentWaiting && allowMultiLineDraft:
-				atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY) ||
-					(engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines)) ||
-					(engine == "codex" && providers.CodexInputBoxOpen(screen.Lines))
+				atInput = providers.ComposerInBox(engine, sc.Lines, sc.CursorX, sc.CursorY) ||
+					(engine == "claude" && providers.ClaudeInputBoxOpen(sc.Lines)) ||
+					(engine == "codex" && providers.CodexInputBoxOpen(sc.Lines))
 			case stage == errAgentWaiting && allowParkedEmptyBox:
-				atInput = engine == "claude" && providers.ClaudeInputBoxEmpty(screen.Lines)
+				atInput = (engine == "claude" && providers.ClaudeInputBoxEmptyWithDim(sc.Lines, sc.DimRows)) ||
+					(engine == "codex" && providers.CodexInputBoxEmptyWithDim(sc.Lines, sc.DimRows))
 			}
 		}
-		if !atInput {
-			return guardRefusal(stage, "Agent 没有停在输入框上")
+		return false, atInput
+	}
+	dialog, atInput := eval(screen)
+	if stage == errAgentWaiting && (engine == "claude" || engine == "codex") {
+		if (dialog && screenNeedsRepaint(engine, screen)) || (!dialog && !atInput) {
+			if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+				dialog, atInput = eval(fresh)
+			}
 		}
+	}
+	if dialog {
+		return dialogRefusal(stage)
+	}
+	if !atInput {
+		return guardRefusal(stage, "Agent 没有停在输入框上")
 	}
 	return nil
 }

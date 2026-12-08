@@ -1165,6 +1165,7 @@ type hookLog struct {
 	latestStop        HookEvent
 	hasLatestStop     bool
 	latestEnd         time.Time
+	latestIdlePrompt  time.Time
 	lastNonLoomHookAt time.Time
 
 	// Compacted replay state: O(S + A + active_tail) per poll with exact equivalence
@@ -1344,6 +1345,9 @@ func (h *hookLog) appendEvent(e HookEvent) {
 	}
 	if (e.Event == "SessionEnd" || e.Event == interruptedEvent) && e.Received.After(h.latestEnd) {
 		h.latestEnd = e.Received
+	}
+	if e.AgentID == "" && e.Event == "Notification" && e.NotificationType == "idle_prompt" && e.Received.After(h.latestIdlePrompt) {
+		h.latestIdlePrompt = e.Received
 	}
 	if !strings.HasPrefix(e.Event, "loom:") {
 		h.lastNonLoomHookAt = e.Received
@@ -1727,6 +1731,9 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 	// The latest progress hook of each agent (maintained incrementally by hookLog):
 	// non-progress hooks do not advance latest and cannot cancel a pending wait.
 	latest := h.latestProgress
+	if h.latestIdlePrompt.After(s.IdlePromptAt) {
+		s.IdlePromptAt = h.latestIdlePrompt
+	}
 	// Snapshot pre-hook native Seen per agent key before replay mutates Seen via
 	// PostToolUse/PostToolUseFailure hooks.
 	nativeSeen := make(map[string]time.Time, len(s.Agents))
@@ -1994,6 +2001,9 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				// and no pending question/permission has no turn running: a prompt
 				// cancelled before any reply, or a /compact. Its turn is over.
 				if target == root && e.Event == "Notification" && e.NotificationType == "idle_prompt" {
+					if e.Received.After(s.IdlePromptAt) {
+						s.IdlePromptAt = e.Received
+					}
 					if target.Status == model.Active && len(target.Open) == 0 && target.Ask == nil && !hasLiveAsk(target, nativeSeen[""], openCalls[""], asks[""]) && !hasLiveAsk(target, nativeSeen[""], openCalls[""], perms[""]) && !nativeSeen[""].After(e.Received) && !latest[""].After(e.Received) {
 						model.SetAgentStatus(target, model.Done, e.Received)
 					}

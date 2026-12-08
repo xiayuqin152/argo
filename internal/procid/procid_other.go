@@ -24,9 +24,11 @@ func Tree(int) []int                       { return nil }
 func StartedAt(int) (time.Time, bool)      { return time.Time{}, false }
 func StartedAtToken(string) (time.Time, bool) { return time.Time{}, false }
 func Started(string) (time.Time, bool)     { return time.Time{}, false }
-func Cwd(int) string                     { return "" }
-func FDs(int) []string                   { return nil }
-func Zombie(int) bool                    { return false }
+func Cwd(int) string                                                { return "" }
+func FDs(int) []string                                              { return nil }
+func Observe(int) (string, string, []string, bool)                  { return "", "", nil, false }
+func ObserveFDs(int) (string, string, []string, bool, bool)         { return "", "", nil, false, false }
+func Zombie(int) bool                                               { return false }
 
 type Listing struct {
 	PIDs []int

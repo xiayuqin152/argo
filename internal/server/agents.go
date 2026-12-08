@@ -86,6 +86,26 @@ type agentRun struct {
 	overlapsGen uint64
 	// workingChild caches HasChildStartedAfter for silent-stuck detection, under mu.
 	workingChild workingChildCheck
+	// staleWorkflow caches managed Claude stale WorkflowRunning screen/proc probes, under mu.
+	staleWorkflow staleWorkflowCheck
+	// idlePrompt caches screen corroboration for Notification(idle_prompt) clearing stale asks, under mu.
+	idlePrompt idlePromptCheck
+}
+
+type staleWorkflowCheck struct {
+	terminal        string
+	pid             int
+	outputAt        time.Time
+	earliestStarted time.Time
+	at              time.Time
+	check           manualWorkflowCheck
+}
+
+type idlePromptCheck struct {
+	terminal     string
+	idlePromptAt time.Time
+	at           time.Time
+	clean        bool
 }
 
 type workingChildCheck struct {
@@ -683,6 +703,7 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 	// executes completely outside e.mu.
 	snap := e.snap
 	manifest := e.manifest
+	probeNow := time.Now()
 	needPerm := terminal != "" && hasPermissionAsk(snap)
 	needOther := manifest.Profile.Engine == "other" && terminal != "" && !snap.ProcessExited
 	needStuck := terminal != "" && e.view.Stuck != nil && e.view.Stuck.Suspected && e.view.Stuck.Reason == "silent" && e.view.Stuck.Agent == ""
@@ -690,6 +711,9 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 	if needStuck {
 		stuckSince = e.view.Stuck.Since
 	}
+	staleWFEarliest, hasStaleWF := managedStaleWorkflowCandidate(manifest, snap, probeNow)
+	needStaleWFCandidate := terminal != "" && hasStaleWF
+	needIdlePromptCandidate := manifest.Profile.Engine == "claude" && terminal != "" && hasWaitingAsk(snap) && hasStaleIdlePromptAsk(snap)
 	type multiAskProbe struct {
 		questionID string
 		items      []model.AskItem
@@ -703,7 +727,7 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 		}
 	}
 
-	needInfoFetch := info == nil && terminal != "" && h.s != nil && h.s.PTY != nil && (needPerm || len(multiAsks) > 0 || needStuck || needOther)
+	needInfoFetch := info == nil && terminal != "" && h.s != nil && h.s.PTY != nil && (needPerm || len(multiAsks) > 0 || needStuck || needOther || needStaleWFCandidate || needIdlePromptCandidate)
 
 	var needPermScreen bool
 	var permAnsweredAt time.Time
@@ -711,6 +735,8 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 	var needWorkingChild bool
 	var needOtherScreen bool
 	var otherKind string
+	var needStaleWFProbe bool
+	var needIdlePromptProbe bool
 
 	if !needInfoFetch && info != nil {
 		if needPerm {
@@ -739,6 +765,12 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 				needWorkingChild = true
 			}
 		}
+		if needStaleWFCandidate && info.Alive {
+			sw := e.staleWorkflow
+			if !(sw.terminal == terminal && sw.pid == info.PID && sw.outputAt.Equal(info.OutputAt) && sw.earliestStarted.Equal(staleWFEarliest) && time.Since(sw.at) < workingChildCacheTTL) {
+				needStaleWFProbe = true
+			}
+		}
 		if needOther && info.Alive && AgentRunOf(*info) == manifest.ID {
 			seen := h.s.terminalSignals(terminal, "", false)
 			gs := genericTerminalState(*info, seen, time.Now())
@@ -752,6 +784,12 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 			}
 		}
 	}
+	if !needInfoFetch && needIdlePromptCandidate {
+		ip := e.idlePrompt
+		if !(ip.terminal == terminal && ip.idlePromptAt.Equal(snap.IdlePromptAt) && time.Since(ip.at) < dialogCheckAge) {
+			needIdlePromptProbe = true
+		}
+	}
 
 	var forkRunID string
 	needForkTitle := e.view.Fork != nil && e.view.Fork.Title == ""
@@ -761,12 +799,14 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 
 	var fetchedPos map[string]dialogCache
 	var fetchedOtherScreen *ptyd.Screen
-	if needForkTitle || needInfoFetch || needPermScreen || len(missedAsks) > 0 || needWorkingChild || needOtherScreen {
+	if needForkTitle || needInfoFetch || needPermScreen || len(missedAsks) > 0 || needWorkingChild || needOtherScreen || needStaleWFProbe || needIdlePromptProbe {
 		// Snapshot current cache headers before releasing e.mu when info had to
 		// be fetched first so we still skip redundant screens/proc scans.
 		curDialog := e.dialog
 		curPos := e.position
 		curWC := e.workingChild
+		curSW := e.staleWorkflow
+		curIP := e.idlePrompt
 		e.mu.Unlock()
 
 		if needForkTitle {
@@ -808,6 +848,11 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 					needWorkingChild = true
 				}
 			}
+			if needInfoFetch && needStaleWFCandidate && info.Alive {
+				if !(curSW.terminal == terminal && curSW.pid == info.PID && curSW.outputAt.Equal(info.OutputAt) && curSW.earliestStarted.Equal(staleWFEarliest) && time.Since(curSW.at) < workingChildCacheTTL) {
+					needStaleWFProbe = true
+				}
+			}
 			if needInfoFetch && needOther && info.Alive && AgentRunOf(*info) == manifest.ID {
 				seen := h.s.terminalSignals(terminal, "", false)
 				gs := genericTerminalState(*info, seen, time.Now())
@@ -821,6 +866,11 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 						}
 					}
 				}
+			}
+		}
+		if needInfoFetch && needIdlePromptCandidate {
+			if !(curIP.terminal == terminal && curIP.idlePromptAt.Equal(snap.IdlePromptAt) && time.Since(curIP.at) < dialogCheckAge) {
+				needIdlePromptProbe = true
 			}
 		}
 
@@ -858,6 +908,50 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 				alive:    providers.HasChildStartedAfter(info.PID, stuckSince),
 			}
 		}
+		var swResult *staleWorkflowCheck
+		if needStaleWFProbe && info != nil && info.Alive {
+			var check manualWorkflowCheck
+			if sc, serr := h.s.manualScreen(*info); serr == nil {
+				check.ScreenChecked = true
+				check.ScreenBanner = providers.ComposerWorkflowBanner("claude", sc.Lines, sc.CursorY) || providers.ComposerRunning("claude", sc.Lines, sc.CursorY)
+				check.ScreenIdle = providers.ComposerIdle("claude", sc.Lines, sc.CursorX, sc.CursorY) || providers.ClaudeInputBoxEmptyWithDim(sc.Lines, sc.DimRows)
+				// Only probe child processes when the stale workflow belongs to this PTY
+				// launch; a resumed launch's own CLI/children started after an older
+				// workflow's Started timestamp and cannot belong to that earlier run.
+				sameLaunchWF := (info.Created.IsZero() || !staleWFEarliest.Before(info.Created)) &&
+					(info.CLIStartedAt.IsZero() || !staleWFEarliest.Before(info.CLIStartedAt))
+				if !check.ScreenBanner && check.ScreenIdle && !staleWFEarliest.IsZero() && info.PID > 0 && sameLaunchWF {
+					check.HasLiveChild = providers.HasChildStartedAfter(info.PID, staleWFEarliest)
+				}
+			}
+			swResult = &staleWorkflowCheck{
+				terminal:        terminal,
+				pid:             info.PID,
+				outputAt:        info.OutputAt,
+				earliestStarted: staleWFEarliest,
+				at:              time.Now(),
+				check:           check,
+			}
+		}
+		var ipResult *idlePromptCheck
+		if needIdlePromptProbe {
+			clean := false
+			if info == nil || info.Alive {
+				sc, serr := resumeScreen(h.s, terminal)
+				if serr == nil && screenNeedsRepaint("claude", sc) && info != nil && info.Alive {
+					if fresh, ok := h.s.repaintAndRescreen(terminal, sc); ok {
+						sc = fresh
+					}
+				}
+				clean = serr == nil && idlePromptScreenClean(sc)
+			}
+			ipResult = &idlePromptCheck{
+				terminal:     terminal,
+				idlePromptAt: snap.IdlePromptAt,
+				at:           time.Now(),
+				clean:        clean,
+			}
+		}
 		if needOtherScreen && info != nil && otherKind != "" {
 			if sc, serr := h.s.manualScreen(*info); serr == nil {
 				fetchedOtherScreen = &sc
@@ -873,6 +967,12 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 		}
 		if wcResult != nil {
 			e.workingChild = *wcResult
+		}
+		if swResult != nil {
+			e.staleWorkflow = *swResult
+		}
+		if ipResult != nil {
+			e.idlePrompt = *ipResult
 		}
 		refreshViewLocked()
 		if needForkTitle && e.view.Fork != nil && e.view.Fork.Run == forkRunID && e.view.Fork.Title == "" {
@@ -922,6 +1022,18 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 		snap = answeredPermissions(snap, answeredAt, open)
 	}
 	now := time.Now()
+	if earliest, ok := managedStaleWorkflowCandidate(manifest, snap, now); ok && terminal != "" && info != nil && info.Alive {
+		sw := e.staleWorkflow
+		if sw.terminal == terminal && sw.pid == info.PID && sw.outputAt.Equal(info.OutputAt) && sw.earliestStarted.Equal(earliest) && time.Since(sw.at) < workingChildCacheTTL {
+			snap = settleStaleManualWorkflows(snap, providers.ManualSession{Engine: "claude"}, sw.check, now)
+		}
+	}
+	if manifest.Profile.Engine == "claude" && terminal != "" && hasWaitingAsk(snap) && hasStaleIdlePromptAsk(snap) {
+		ip := e.idlePrompt
+		if ip.terminal == terminal && ip.idlePromptAt.Equal(snap.IdlePromptAt) && time.Since(ip.at) < dialogCheckAge && ip.clean {
+			snap = clearIdlePromptAsks(snap, snap.IdlePromptAt)
+		}
+	}
 	raw := state.Of(snap, e.track.ResetAt, now)
 	v.View, v.evidenceAt = e.track.Update(raw, now), raw.At
 	v.View = handedView(v.View, v.HandedTo)
@@ -1096,6 +1208,111 @@ func hasPermissionAsk(s model.Snapshot) bool {
 		}
 	}
 	return false
+}
+
+func hasWaitingAsk(s model.Snapshot) bool {
+	for _, a := range s.Agents {
+		if a.Ask != nil && !a.Status.Ended() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStaleIdlePromptAsk(s model.Snapshot) bool {
+	if s.IdlePromptAt.IsZero() {
+		return false
+	}
+	for _, a := range s.Agents {
+		if a.Ask != nil && !a.Status.Ended() && s.IdlePromptAt.After(a.Ask.At) {
+			return true
+		}
+	}
+	return false
+}
+
+func idlePromptScreenClean(sc ptyd.Screen) bool {
+	return !providers.DialogShown("claude", sc.Lines) &&
+		!providers.ClaudePermissionShown(sc.Lines) &&
+		(providers.ComposerAtPrompt("claude", sc.Lines, sc.CursorY) || providers.ClaudeInputBoxEmptyWithDim(sc.Lines, sc.DimRows))
+}
+
+func (h *agentHub) idlePromptCleanLocked(e *agentRun, terminal string, idleAt time.Time, maxAge time.Duration) bool {
+	if terminal == "" || idleAt.IsZero() || e.manifest.Profile.Engine != "claude" {
+		return false
+	}
+	c := e.idlePrompt
+	if maxAge > 0 && c.terminal == terminal && c.idlePromptAt.Equal(idleAt) && time.Since(c.at) < maxAge {
+		return c.clean
+	}
+	sc, err := resumeScreen(h.s, terminal)
+	clean := err == nil && idlePromptScreenClean(sc)
+	e.idlePrompt = idlePromptCheck{terminal: terminal, idlePromptAt: idleAt, at: time.Now(), clean: clean}
+	return clean
+}
+
+func clearIdlePromptAsks(s model.Snapshot, idleAt time.Time) model.Snapshot {
+	if idleAt.IsZero() || len(s.Agents) == 0 {
+		return s
+	}
+	var agents []model.Agent
+	for i := range s.Agents {
+		a := s.Agents[i]
+		if a.Status.Ended() {
+			continue
+		}
+		clearAsk := a.Ask != nil && idleAt.After(a.Ask.At)
+		clearPerm := a.Permission != nil && idleAt.After(a.Permission.At)
+		if !clearAsk && !clearPerm {
+			continue
+		}
+		if agents == nil {
+			agents = slices.Clone(s.Agents)
+		}
+		if clearAsk {
+			agents[i].Ask = nil
+		}
+		if clearPerm {
+			agents[i].Permission = nil
+		}
+		if clearAsk && len(agents[i].Open) == 0 {
+			model.SetAgentStatus(&agents[i], model.Done, idleAt)
+		}
+	}
+	if agents != nil {
+		s.Agents = agents
+	}
+	return s
+}
+
+func managedStaleWorkflowCandidate(manifest model.Manifest, snap model.Snapshot, now time.Time) (time.Time, bool) {
+	if manifest.Profile.Engine != "claude" || snap.ProcessExited || len(snap.Agents) == 0 || len(snap.Workflows) == 0 {
+		return time.Time{}, false
+	}
+	lead := snap.Agents[0]
+	if (lead.Status != model.Done && lead.Status != model.Complete) || lead.StatusAt.IsZero() {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	has := false
+	for _, w := range snap.Workflows {
+		if w.Status != model.WorkflowRunning {
+			continue
+		}
+		last := manualWorkflowLastActivity(snap, w)
+		if last.IsZero() || now.Sub(last) <= manualWorkflowStale {
+			continue
+		}
+		has = true
+		since := w.Started
+		if since.IsZero() {
+			since = last
+		}
+		if earliest.IsZero() || since.Before(earliest) {
+			earliest = since
+		}
+	}
+	return earliest, has
 }
 
 // PTY input after a permission prompt answers that modal prompt — once the

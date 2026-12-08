@@ -1359,6 +1359,9 @@ type Snapshot struct {
 	UserHookFailures int `json:"-"`
 	// Workflows are the session's Workflow runs, oldest first (FT99-01).
 	Workflows []Workflow `json:"-"`
+	// IdlePromptAt is the latest root Notification(idle_prompt) timestamp, used
+	// with live screen corroboration to clear stale waiting asks.
+	IdlePromptAt time.Time `json:"-"`
 }
 
 func isCleanUTF8(s string) bool {

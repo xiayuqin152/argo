@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,6 +112,105 @@ const heldContinue = "Agent 被打断后在等你，没有自动续跑"
 
 // resumeScreen is the terminal's screen, replaceable in tests.
 var resumeScreen = func(s *Server, id string) (ptyd.Screen, error) { return s.PTY.Screen(id) }
+
+// repaintTerminal sends a non-destructive same-size SIGWINCH to a live terminal,
+// replaceable in tests.
+var repaintTerminal = func(s *Server, id string) error {
+	if s == nil || s.PTY == nil {
+		return nil
+	}
+	return s.PTY.Repaint(id)
+}
+
+var (
+	repaintSettleMax = 200 * time.Millisecond
+	repaintCooldown  = time.Second
+)
+
+func screenNeedsRepaint(engine string, sc ptyd.Screen) bool {
+	if engine != "claude" && engine != "codex" {
+		return false
+	}
+	allBlank := true
+	for _, line := range sc.Lines {
+		if strings.TrimSpace(line) != "" {
+			allBlank = false
+			break
+		}
+	}
+	return allBlank || !providers.HasPromptRow(engine, sc.Lines)
+}
+
+func screensEqual(a, b ptyd.Screen) bool {
+	return a.Cols == b.Cols && a.Rows == b.Rows &&
+		a.CursorX == b.CursorX && a.CursorY == b.CursorY &&
+		a.CursorHidden == b.CursorHidden &&
+		slices.Equal(a.Lines, b.Lines) &&
+		slices.Equal(a.DimRows, b.DimRows)
+}
+
+// repaintAndRescreen triggers at most one rate-limited non-destructive SIGWINCH
+// repaint on a live, unblocked terminal and polls resumeScreen until the screen
+// changes (plus one short settle tick) or repaintSettleMax elapses.
+func (s *Server) repaintAndRescreen(id string, before ptyd.Screen) (ptyd.Screen, bool) {
+	if s == nil || s.PTY == nil || id == "" {
+		return before, false
+	}
+	info, err := s.PTY.Get(id)
+	if err != nil || !info.Alive || info.AwaitingViewer || info.StartupTrust == ptyd.TrustPending {
+		return before, false
+	}
+	if !s.terminalObservations.tryClaimRepaintScreen(id, before, time.Now(), repaintCooldown) {
+		return before, false
+	}
+	if err := repaintTerminal(s, id); err != nil {
+		return before, false
+	}
+	sleepStep := func(d time.Duration) bool {
+		if d <= 0 {
+			return true
+		}
+		if s.ctx == nil {
+			time.Sleep(d)
+			return true
+		}
+		return s.sleep(d)
+	}
+	deadline := time.Now().Add(repaintSettleMax)
+	fresh := before
+	for {
+		step := 25 * time.Millisecond
+		if rem := time.Until(deadline); rem < step {
+			step = rem
+		}
+		if step > 0 && !sleepStep(step) {
+			s.terminalObservations.noteRepaintScreen(id, fresh)
+			return fresh, !screensEqual(fresh, before)
+		}
+		sc, serr := resumeScreen(s, id)
+		if serr == nil {
+			fresh = sc
+			if !screensEqual(sc, before) {
+				if rem := time.Until(deadline); rem > 0 {
+					if sleepStep(min(25*time.Millisecond, rem)) {
+						if sc2, serr2 := resumeScreen(s, id); serr2 == nil {
+							fresh = sc2
+						}
+					}
+				}
+				s.terminalObservations.noteLiveScreen(id, fresh)
+				s.terminalObservations.noteRepaintScreen(id, fresh)
+				return fresh, true
+			}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+	}
+	s.terminalObservations.noteLiveScreen(id, fresh)
+	s.terminalObservations.noteRepaintScreen(id, fresh)
+	return fresh, true
+}
 
 // composerIdle reports that the run's CLI is at an empty prompt, so 「继续」
 // would be a new instruction and not part of a draft or an answer.

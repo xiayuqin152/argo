@@ -769,6 +769,13 @@ func (c *Client) Resize(id string, cols, rows int) error {
 	return err
 }
 
+// Repaint asks ptyd to send a non-destructive same-size SIGWINCH to the
+// terminal's foreground process group so full-screen TUIs repaint.
+func (c *Client) Repaint(id string) error {
+	_, err := c.call(Request{Op: "repaint", ID: id})
+	return err
+}
+
 // Rename sets a terminal's title; an empty title returns to automatic titles.
 func (c *Client) Rename(id, title string) error {
 	_, err := c.call(Request{Op: "rename", ID: id, Title: title})

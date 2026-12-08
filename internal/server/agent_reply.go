@@ -321,7 +321,13 @@ func (s *Server) writeUnlessWaiting(run, terminal string, inputAt time.Time, wai
 			// the screen (BG86-01).
 			answeredAt := s.agents.permissionAnsweredAt(terminal, inputAt, false) // under e.mu: never wait
 			open := s.agents.permissionDialogOpen(e, terminal, answeredAt, 0)
-			if state.Of(answeredPermissions(e.snap, answeredAt, open), e.track.ResetAt, time.Now()).State == state.Waiting {
+			snap := answeredPermissions(e.snap, answeredAt, open)
+			if e.manifest.Profile.Engine == "claude" && terminal != "" && hasWaitingAsk(snap) && hasStaleIdlePromptAsk(snap) {
+				if s.agents.idlePromptCleanLocked(e, terminal, snap.IdlePromptAt, 0) {
+					snap = clearIdlePromptAsks(snap, snap.IdlePromptAt)
+				}
+			}
+			if state.Of(snap, e.track.ResetAt, time.Now()).State == state.Waiting {
 				return waiting
 			}
 			return write()

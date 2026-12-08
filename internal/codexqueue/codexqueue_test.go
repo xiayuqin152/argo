@@ -343,3 +343,49 @@ func TestDeliverLeavesTextsCodexCannotTakeToThePTY(t *testing.T) {
 		})
 	}
 }
+
+func TestDeliverPreEnqueueFailuresFallBackToPTY(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		exitCode int
+		stderr   string
+		wantFall bool
+	}{
+		{"clap usage exit 2", 2, "error: invalid value", true},
+		{"thread not found", 1, "Error: Thread not found", true},
+		{"no active thread", 1, "no active thread for id", true},
+		{"thread not active", 1, "thread is not active", true},
+		{"ipc unavailable", 1, "IPC unavailable", true},
+		{"connection refused", 1, "failed to connect: Connection refused", true},
+		{"socket not found", 1, "IPC socket not found", true},
+		{"ipc socket timed out stays unknown", 1, "error reading response from IPC socket: timed out", false},
+		{"ipc socket broken pipe stays unknown", 1, "IPC socket: broken pipe", false},
+		{"ipc socket connection reset stays unknown", 1, "IPC socket: connection reset by peer", false},
+		{"generic session not found stays unknown", 3, "session not found", false},
+		{"unknown exit 1 stays unknown", 1, "internal queue error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "#!/bin/sh\n" +
+				"if [ \"$1\" = queue ] && [ \"$2\" = --help ]; then\n" +
+				"  echo '--thread <THREAD>'; echo '--message <TEXT>'; exit 0\n" +
+				"fi\n" +
+				"echo '" + tc.stderr + "' >&2\n" +
+				"exit " + string(rune('0'+tc.exitCode)) + "\n"
+			d := testDeliverer(writeScript(t, body))
+			handled, err := d.Deliver(context.Background(), Message{Thread: "thread-1", Text: "hello"})
+			if handled {
+				t.Fatalf("handled = true, want false")
+			}
+			if tc.wantFall {
+				if err != nil {
+					t.Fatalf("err = %v, want nil (fallback to PTY)", err)
+				}
+			} else if !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+			}
+		})
+	}
+	if isDefinitePreEnqueueFailure(-1, []byte("thread not found")) {
+		t.Fatal("signal-killed exit (-1) must not classify as definite pre-enqueue failure")
+	}
+}

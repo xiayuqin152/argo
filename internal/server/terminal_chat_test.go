@@ -583,7 +583,21 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 		t.Fatalf("Stage 2 Enter rejected open Claude box: %v", err)
 	}
 
-	// 3. Codex borderless open box: allowed ONLY for paste-only Stage 1, NOT submit=true or Stage 2 Enter.
+	// 3. Codex parked cursor with EMPTY box: allowed for submit=true Stage 1 (allowParkedEmptyBox),
+	// rejected for automatic (both flags false).
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{"", "› Ask Codex to do anything", "", "  ? for shortcuts"}, CursorX: 0, CursorY: 0}, nil
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, true); err != nil {
+		t.Fatalf("Codex empty parked box rejected for allowParkedEmptyBox: %v", err)
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, false); err == nil {
+		t.Fatal("automatic Codex send accepted parked cursor")
+	}
+
+	// 4. Codex borderless open NON-EMPTY box: allowed for paste-only Stage 1 and Stage 2 Enter
+	// (matching Claude parity so a paste into a parked Codex box is not stranded without Enter),
+	// but REJECTED for submit=true Stage 1 (allowParkedEmptyBox).
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"", "› draft text", "  second line", "gpt-5.4 high · 95% left · ~/repo"}, CursorX: 0, CursorY: 0}, nil
 	}
@@ -591,10 +605,17 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 		t.Fatalf("Codex paste-only rejected borderless open box: %v", err)
 	}
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, true); err == nil {
-		t.Fatal("Codex submit=true Stage 1 accepted parked cursor")
+		t.Fatal("Codex submit=true Stage 1 accepted non-empty parked box")
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaitingEnter, false, true); err != nil {
+		t.Fatalf("Codex Stage 2 Enter rejected open Codex box: %v", err)
+	}
+	// Stage 2 Enter still rejects a parked Codex screen when no open input box exists.
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{"• Working...", "  running checks"}, CursorX: 0, CursorY: 0}, nil
 	}
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaitingEnter, false, true); err == nil {
-		t.Fatal("Codex Stage 2 Enter accepted parked cursor")
+		t.Fatal("Codex Stage 2 Enter accepted screen without open box")
 	}
 }
 

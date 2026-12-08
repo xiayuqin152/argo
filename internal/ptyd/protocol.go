@@ -40,6 +40,11 @@
 //	    writes only to that managed launch, atomically with shell handoff;
 //	    older daemons reject this operation instead of ignoring its guards.
 //	{"op":"resize","id":ID,"cols":C,"rows":R}
+//	{"op":"repaint","id":ID} → {"ok":true}
+//	    sends a non-destructive same-size SIGWINCH to the live foreground
+//	    process group (no-op while dead, awaiting viewer, or startup trust
+//	    is active) without changing Cols/Rows, vt.sizes, or emitting resize
+//	    events. Added within version 1; an older daemon answers unknown op.
 //	{"op":"rename","id":ID,"title":T}
 //	{"op":"release-agent","id":ID} → {"ok":true,"command":[…],"env":[…]}
 //	{"op":"release-agent-safe","id":ID} → same, after atomically discarding unread Agent input
