@@ -1083,6 +1083,292 @@ func TestCrossStackSeamContracts(t *testing.T) {
 	}
 }
 
+func TestTerminalChatModelsClaudeOverrideStrictFiltering(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+
+	claudeHome := filepath.Join(e.home, ".claude")
+	write(t, filepath.Join(claudeHome, "settings.json"), `{
+		"model": "claude-opus-5-5",
+		"availableModels": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+		"env": {
+			"ANTHROPIC_MODEL": "claude-opus-5-5",
+			"ANTHROPIC_API_KEY": "sk-home-secret-must-not-leak"
+		}
+	}`)
+	write(t, filepath.Join(root, ".claude", "settings.json"), `{"model": "claude-project-leak"}`)
+
+	runtimeSettings := filepath.Join(e.home, "runtime-settings.json")
+	write(t, runtimeSettings, `{
+		"model": "custom/a",
+		"availableModels": ["custom/a", "custom/b"],
+		"enforceAvailableModels": true,
+		"modelPicker": {
+			"options": [
+				{"model": "custom/a", "label": "Model A"},
+				{"model": "custom/b", "label": "Model B"}
+			],
+			"replaceBuiltInOptions": true
+		},
+		"env": {
+			"ANTHROPIC_API_KEY": "sk-override-secret-must-not-leak"
+		}
+	}`)
+
+	templateSettings := filepath.Join(claudeHome, "bin", "strict-template.json")
+	write(t, templateSettings, `{
+		"model": "tpl/a",
+		"availableModels": ["tpl/a", "tpl/b"],
+		"enforceAvailableModels": true,
+		"modelPicker": {
+			"options": [
+				{"model": "tpl/a", "label": "Template A"},
+				{"model": "tpl/b", "label": "Template B"}
+			],
+			"replaceBuiltInOptions": true
+		}
+	}`)
+
+	fakeClaude := filepath.Join(e.home, "bin", "claude")
+	writeExec(t, fakeClaude, "#!/bin/sh\nwhile :; do sleep 1; done\n")
+
+	liveWrapper := filepath.Join(e.home, "bin", "claude-live-override")
+	writeExec(t, liveWrapper, fmt.Sprintf("#!/bin/sh\nTEMPLATE=\"$HOME/.claude/bin/strict-template.json\"\nexec %q --settings %q \"$@\"\n", fakeClaude, runtimeSettings))
+
+	tplWrapper := filepath.Join(e.home, "bin", "claude-tpl-only")
+	writeExec(t, tplWrapper, "#!/bin/sh\nTEMPLATE=\"$HOME/.claude/bin/strict-template.json\"\nOUT=\"$(mktemp /tmp/argo-r31-XXXXXX.json)\"\nif false; then cp \"$TEMPLATE\" \"$OUT\"; exec claude --settings \"$OUT\" \"$@\"; fi\nsleep 60\n")
+
+	plainWrapper := filepath.Join(e.home, "bin", "claude-plain")
+	writeExec(t, plainWrapper, "#!/bin/sh\nsleep 60\n")
+
+	cfgDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom")
+	write(t, filepath.Join(cfgDir, "config.json"), fmt.Sprintf(`{"profiles":[
+		{"name":"Strict Live","engine":"claude","command":%q,"models":["claude-profile-leak"],"native_home":%q},
+		{"name":"Strict Tpl","engine":"claude","command":%q,"models":["claude-profile-leak"],"native_home":%q},
+		{"name":"Plain CC","engine":"claude","command":%q,"native_home":%q}
+	]}`, liveWrapper, claudeHome, tplWrapper, claudeHome, plainWrapper, claudeHome))
+	write(t, filepath.Join(cfgDir, "model-tiers.json"), `{"version":1,"tiers":[
+		{"id":"Strict Live/custom/a","cli":"Strict Live","model":"custom/a","rank":1,"speed":"fast","quota":"unknown","strengths":"exact-profile-meta","weaknesses":"none","suitable":"coding"},
+		{"id":"Plain CC/claude-opus-5-5","cli":"Plain CC","model":"claude-opus-5-5","rank":1,"speed":"medium","quota":"unknown","strengths":"cross-profile-leak","weaknesses":"none","suitable":"coding"}
+	]}`)
+
+	// Seed an unrelated same-home run that would normally appear via recentLocalModels.
+	e.s.agents.mu.Lock()
+	e.s.agents.runs["recent-same-home-leak"] = &agentRun{
+		manifest: model.Manifest{ID: "recent-same-home-leak", NativeHome: claudeHome, Profile: model.Profile{Engine: "claude", NativeHome: claudeHome}},
+		snap:     model.Snapshot{Agents: []model.Agent{{ID: "lead", Usage: model.Usage{Model: "claude-recent-leak"}}}},
+		ready:    make(chan struct{}),
+	}
+	e.s.agents.mu.Unlock()
+
+	checkNoSecretsOrPaths := func(t *testing.T, body string) {
+		t.Helper()
+		for _, bad := range []string{"sk-home-secret-must-not-leak", "sk-override-secret-must-not-leak", e.home, root, claudeHome, runtimeSettings, templateSettings} {
+			if strings.Contains(body, bad) {
+				t.Fatalf("/chat/models leaked secret or path %q in %s", bad, body)
+			}
+		}
+	}
+
+	// 1. Managed wrapper launching live child `claude --settings <runtimeSettings>`:
+	// strictly returns ONLY custom/a (with label + exact-profile tier meta) and custom/b.
+	var liveTerm terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": root, "profile": "Strict Live"}, &liveTerm)
+	sawSettingsArg := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if info, err := e.s.PTY.Get(liveTerm.ID); err == nil && info.Alive && info.PID > 0 {
+			for _, p := range providers.ForegroundProcesses(info.PID) {
+				if len(providers.ExtractSettingsPathsFromArgs(p.Argv, root, e.home)) > 0 {
+					sawSettingsArg = true
+					break
+				}
+			}
+		}
+		if sawSettingsArg {
+			break
+		}
+	}
+	if !sawSettingsArg {
+		t.Fatal("managed live wrapper did not spawn child with --settings in argv")
+	}
+	w := e.do(http.MethodGet, "/api/terminals/"+liveTerm.ID+"/chat/models", nil, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("managed live override /chat/models = %d %s", w.Code, w.Body)
+	}
+	checkNoSecretsOrPaths(t, w.Body.String())
+	var liveResp chatModelsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &liveResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(liveResp.Candidates) != 2 || liveResp.Candidates[0].ID != "custom/a" || liveResp.Candidates[1].ID != "custom/b" {
+		t.Fatalf("managed live override candidates = %+v, want strictly [custom/a, custom/b]", liveResp.Candidates)
+	}
+	if liveResp.Candidates[0].Label != "Model A" || liveResp.Candidates[1].Label != "Model B" {
+		t.Fatalf("managed live override labels = %+v", liveResp.Candidates)
+	}
+	if liveResp.Candidates[0].Rank != 1 || liveResp.Candidates[0].Speed != "fast" || liveResp.Candidates[0].Strengths != "exact-profile-meta" {
+		t.Fatalf("exact-profile tier metadata missing on restricted candidate: %+v", liveResp.Candidates[0])
+	}
+
+	// 2. Managed wrapper with static TEMPLATE="$HOME/.claude/bin/strict-template.json" fallback:
+	// strictly returns ONLY tpl/a and tpl/b with labels, no ~/.claude/settings.json, tiers, or recentLocalModels.
+	var tplTerm terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": root, "profile": "Strict Tpl"}, &tplTerm)
+	w = e.do(http.MethodGet, "/api/terminals/"+tplTerm.ID+"/chat/models", nil, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("managed template override /chat/models = %d %s", w.Code, w.Body)
+	}
+	checkNoSecretsOrPaths(t, w.Body.String())
+	var tplResp chatModelsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &tplResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(tplResp.Candidates) != 2 || tplResp.Candidates[0].ID != "tpl/a" || tplResp.Candidates[0].Label != "Template A" ||
+		tplResp.Candidates[1].ID != "tpl/b" || tplResp.Candidates[1].Label != "Template B" {
+		t.Fatalf("managed template override candidates = %+v, want strictly [tpl/a, tpl/b]", tplResp.Candidates)
+	}
+
+	// 3. Unmanaged Claude terminal launched with `--settings <runtimeSettings>`:
+	// strictly returns ONLY custom/a and custom/b with labels, no leaks.
+	var uTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root}, &uTerm)
+	e.api(http.MethodPost, "/api/terminals/"+uTerm.ID+"/input", map[string]any{"data": fakeClaude + " --settings " + runtimeSettings + "\n"}, nil)
+	var uPID int
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if info, err := e.s.PTY.Get(uTerm.ID); err == nil && info.Alive {
+			for _, p := range providers.ForegroundProcesses(info.PID) {
+				if eng, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); eng == "claude" &&
+					len(providers.ExtractSettingsPathsFromArgs(p.Argv, root, e.home)) > 0 {
+					uPID = p.PID
+					break
+				}
+			}
+		}
+		if uPID > 0 {
+			break
+		}
+	}
+	if uPID == 0 {
+		t.Fatal("unmanaged claude with --settings did not start")
+	}
+	uSID := "62222222-3333-4444-8555-666666666662"
+	write(t, filepath.Join(claudeHome, "sessions", fmt.Sprintf("%d.json", uPID)),
+		fmt.Sprintf(`{"pid":%d,"procStart":%q,"sessionId":%q,"cwd":%q}`, uPID, providers.ProcessStart(uPID), uSID, root))
+	w = e.do(http.MethodGet, "/api/terminals/"+uTerm.ID+"/chat/models", nil, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unmanaged override /chat/models = %d %s", w.Code, w.Body)
+	}
+	checkNoSecretsOrPaths(t, w.Body.String())
+	var uResp chatModelsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &uResp); err != nil {
+		t.Fatal(err)
+	}
+	if uResp.Managed || uResp.Engine != "claude" || len(uResp.Candidates) != 2 ||
+		uResp.Candidates[0].ID != "custom/a" || uResp.Candidates[0].Label != "Model A" ||
+		uResp.Candidates[1].ID != "custom/b" || uResp.Candidates[1].Label != "Model B" {
+		t.Fatalf("unmanaged override candidates = %+v, want strictly [custom/a, custom/b]", uResp)
+	}
+
+	// 4. Normal Claude terminal without --settings still works cleanly, and respects
+	// enforceAvailableModels when set directly in ~/.claude/settings.json.
+	var plainTerm terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": root, "profile": "Plain CC"}, &plainTerm)
+	var plainResp chatModelsResponse
+	e.api(http.MethodGet, "/api/terminals/"+plainTerm.ID+"/chat/models", nil, &plainResp)
+	plainIDs := map[string]bool{}
+	for _, c := range plainResp.Candidates {
+		plainIDs[c.ID] = true
+	}
+	if !plainIDs["claude-opus-5-5"] || !plainIDs["claude-recent-leak"] {
+		t.Fatalf("unrestricted plain Claude missing expected home/recent models: %+v", plainResp.Candidates)
+	}
+
+	write(t, filepath.Join(claudeHome, "settings.json"), `{
+		"availableModels": ["claude-home-only"],
+		"enforceAvailableModels": true,
+		"modelPicker": {
+			"options": [{"model": "claude-home-only", "label": "Home Only"}]
+		}
+	}`)
+	plainResp = chatModelsResponse{}
+	e.api(http.MethodGet, "/api/terminals/"+plainTerm.ID+"/chat/models", nil, &plainResp)
+	if len(plainResp.Candidates) != 1 || plainResp.Candidates[0].ID != "claude-home-only" || plainResp.Candidates[0].Label != "Home Only" {
+		t.Fatalf("home-enforced plain Claude candidates = %+v, want strictly [claude-home-only]", plainResp.Candidates)
+	}
+
+	// 5. Multiple --settings flags follow last-flag-wins precedence, and a relative
+	// --settings path resolves against the live child process CWD after cd.
+	subDir := filepath.Join(root, "sub dir")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(subDir, "sub settings.json"), `{
+		"availableModels": ["rel/sub-model"],
+		"enforceAvailableModels": true,
+		"modelPicker": {
+			"options": [{"model": "rel/sub-model", "label": "Sub Model"}],
+			"replaceBuiltInOptions": true
+		}
+	}`)
+	relWrapper := filepath.Join(e.home, "bin", "claude-rel-multi")
+	writeExec(t, relWrapper, fmt.Sprintf("#!/bin/sh\ncd %q || exit 1\nexec %q --settings %q --settings \"./sub settings.json\" \"$@\"\n", subDir, fakeClaude, runtimeSettings))
+	write(t, filepath.Join(cfgDir, "config.json"), fmt.Sprintf(`{"profiles":[
+		{"name":"Strict Live","engine":"claude","command":%q,"models":["claude-profile-leak"],"native_home":%q},
+		{"name":"Strict Tpl","engine":"claude","command":%q,"models":["claude-profile-leak"],"native_home":%q},
+		{"name":"Plain CC","engine":"claude","command":%q,"native_home":%q},
+		{"name":"Rel Multi","engine":"claude","command":%q,"native_home":%q}
+	]}`, liveWrapper, claudeHome, tplWrapper, claudeHome, plainWrapper, claudeHome, relWrapper, claudeHome))
+
+	var relTerm terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": root, "profile": "Rel Multi"}, &relTerm)
+	sawRelArg := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if info, err := e.s.PTY.Get(relTerm.ID); err == nil && info.Alive && info.PID > 0 {
+			for _, p := range providers.ForegroundProcesses(info.PID) {
+				if hasRelativeSettingsArg(p.Argv) {
+					sawRelArg = true
+					break
+				}
+			}
+		}
+		if sawRelArg {
+			break
+		}
+	}
+	if !sawRelArg {
+		t.Fatal("rel-multi wrapper did not spawn child with relative --settings in argv")
+	}
+	w = e.do(http.MethodGet, "/api/terminals/"+relTerm.ID+"/chat/models", nil, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rel-multi /chat/models = %d %s", w.Code, w.Body)
+	}
+	checkNoSecretsOrPaths(t, w.Body.String())
+	var relResp chatModelsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &relResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(relResp.Candidates) != 1 || relResp.Candidates[0].ID != "rel/sub-model" || relResp.Candidates[0].Label != "Sub Model" {
+		t.Fatalf("rel-multi candidates = %+v, want strictly [rel/sub-model]", relResp.Candidates)
+	}
+
+	// 6. unmanagedExecutablePath resolves shell wrappers launched with interpreter flags (e.g. -e)
+	// and does not confuse `sh -c <cmd>` with a script file.
+	if got := unmanagedExecutablePath("claude", "claude-plain", []providers.ForegroundProcess{
+		{Argv: []string{"/bin/sh", "-e", plainWrapper}},
+	}); got != plainWrapper {
+		t.Fatalf("unmanagedExecutablePath with -e = %q, want %q", got, plainWrapper)
+	}
+	if got := unmanagedExecutablePath("claude", "nonexistent-sh-c-target", []providers.ForegroundProcess{
+		{Argv: []string{"/bin/sh", "-c", "nonexistent-sh-c-target"}},
+	}); got != "" {
+		t.Fatalf("unmanagedExecutablePath must ignore sh -c command string, got %q", got)
+	}
+}
+
 func mustListPTY(t *testing.T, e *env) []ptyd.Info {
 	t.Helper()
 	list, err := e.s.PTY.List()

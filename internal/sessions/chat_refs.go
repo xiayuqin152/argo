@@ -69,11 +69,18 @@ func walkChatFileReferences(text string, cut bool, yield func(string, [2]int) bo
 	add := func(value string, span [2]int) bool {
 		return !chatReferencePath(value) || yield(value, span)
 	}
+	inAttached := false
 	offset := 0
 	for line := range strings.Lines(text) {
 		lineStart := offset
 		offset += len(line)
 		terminated := strings.HasSuffix(line, "\n")
+		if inAttached {
+			if !walkAttachedLine(line, lineStart, text[offset:], cut, terminated, &inAttached, add) {
+				return
+			}
+			continue
+		}
 		value := strings.TrimSpace(line)
 		start := lineStart + strings.Index(line, value)
 		span := [2]int{start, start + len(value)}
@@ -102,30 +109,187 @@ func walkChatFileReferences(text string, cut bool, yield func(string, [2]int) bo
 			break
 		}
 		if !explicit {
-			for next := 0; next < len(line); {
-				match := chatMarkdownLink.FindStringIndex(line[next:])
-				if match == nil {
-					break
-				}
-				match[0] += next
-				match[1] += next
-				next = match[1]
-				// An escaped '[' is literal text, not a Markdown link.
-				slashes := 0
-				for i := match[0] - 1; i >= 0 && line[i] == '\\'; i-- {
-					slashes++
-				}
-				if slashes%2 != 0 {
-					continue
-				}
-				dest, end, ok := chatMarkdownDestination(line[match[1]:])
-				next = match[1] + end
-				if ok && !add(chatLocalDestination(dest), [2]int{lineStart + match[1], lineStart + next}) {
-					return
-				}
+			if !walkAttachedLine(line, lineStart, text[offset:], cut, terminated, &inAttached, add) {
+				return
 			}
 		}
 	}
+}
+
+func walkAttachedLine(seg string, segStart int, restText string, cut, terminated bool, inAttached *bool, add func(string, [2]int) bool) bool {
+	const (
+		attachedOpen  = "<attached_images>"
+		attachedClose = "</attached_images>"
+	)
+	pos := 0
+	for pos < len(seg) {
+		if *inAttached {
+			closeIdx := indexASCIICase(seg[pos:], attachedClose)
+			if closeIdx < 0 {
+				if trimmed := strings.TrimSpace(seg[pos:]); trimmed != "" {
+					if p, ok := parseAttachedImageValue(trimmed, cut, terminated); ok {
+						s := segStart + pos + strings.Index(seg[pos:], trimmed)
+						if !add(p, [2]int{s, s + len(trimmed)}) {
+							return false
+						}
+					}
+				}
+				return true
+			}
+			inner := seg[pos : pos+closeIdx]
+			if trimmed := strings.TrimSpace(inner); trimmed != "" {
+				if p, ok := parseAttachedImageValue(trimmed, cut, true); ok {
+					s := segStart + pos + strings.Index(inner, trimmed)
+					if !add(p, [2]int{s, s + len(trimmed)}) {
+						return false
+					}
+				}
+			}
+			*inAttached = false
+			pos += closeIdx + len(attachedClose)
+			continue
+		}
+		mdStart := pos
+		searchPos := pos
+		opened := false
+		for searchPos < len(seg) {
+			relOpen := indexASCIICase(seg[searchPos:], attachedOpen)
+			if relOpen < 0 {
+				break
+			}
+			openAt := searchPos + relOpen
+			afterOpen := openAt + len(attachedOpen)
+			closeRel := indexASCIICase(seg[afterOpen:], attachedClose)
+			nextOpenRel := indexASCIICase(seg[afterOpen:], attachedOpen)
+			if nextOpenRel >= 0 && (closeRel < 0 || nextOpenRel < closeRel) {
+				searchPos = afterOpen
+				continue
+			}
+			if closeRel < 0 {
+				beforeTrim := strings.TrimSpace(seg[mdStart:openAt])
+				afterTrim := strings.TrimSpace(seg[afterOpen:])
+				nextClose := indexASCIICase(restText, attachedClose)
+				nextOpen := indexASCIICase(restText, attachedOpen)
+				closedAhead := nextClose >= 0 && (nextOpen < 0 || nextOpen > nextClose)
+				clippedAhead := cut && nextClose < 0 && nextOpen < 0
+				if (beforeTrim != "" && afterTrim != "") || (!closedAhead && !clippedAhead) {
+					searchPos = afterOpen
+					continue
+				}
+			}
+			if openAt > mdStart {
+				if !scanMarkdownLinks(seg[mdStart:openAt], segStart+mdStart, add) {
+					return false
+				}
+			}
+			*inAttached = true
+			pos = afterOpen
+			opened = true
+			break
+		}
+		if !opened {
+			return scanMarkdownLinks(seg[mdStart:], segStart+mdStart, add)
+		}
+	}
+	return true
+}
+
+func scanMarkdownLinks(line string, lineStart int, add func(string, [2]int) bool) bool {
+	for next := 0; next < len(line); {
+		match := chatMarkdownLink.FindStringIndex(line[next:])
+		if match == nil {
+			break
+		}
+		match[0] += next
+		match[1] += next
+		next = match[1]
+		// An escaped '[' is literal text, not a Markdown link.
+		slashes := 0
+		for i := match[0] - 1; i >= 0 && line[i] == '\\'; i-- {
+			slashes++
+		}
+		if slashes%2 != 0 {
+			continue
+		}
+		dest, end, ok := chatMarkdownDestination(line[match[1]:])
+		next = match[1] + end
+		if ok && !add(chatLocalDestination(dest), [2]int{lineStart + match[1], lineStart + next}) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseAttachedImageValue(value string, cut, complete bool) (string, bool) {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return "", false
+	}
+	if len(v) >= 5 && strings.EqualFold(v[:5], "path:") {
+		v = strings.TrimSpace(v[5:])
+	}
+	if strings.HasPrefix(v, "@") {
+		v = v[1:]
+	}
+	if v == "" {
+		return "", false
+	}
+	if strings.HasPrefix(v, `"`) {
+		var decoded string
+		if json.Unmarshal([]byte(v), &decoded) != nil || strings.HasPrefix(decoded, "//") {
+			return "", false
+		}
+		return decoded, true
+	}
+	if strings.HasPrefix(v, "'") {
+		if len(v) < 2 || !strings.HasSuffix(v, "'") {
+			return "", false
+		}
+		inner := v[1 : len(v)-1]
+		if strings.ContainsRune(inner, '\'') || strings.HasPrefix(inner, "//") {
+			return "", false
+		}
+		return inner, true
+	}
+	if (cut && !complete) || strings.ContainsRune(v, '"') || strings.HasPrefix(v, "//") {
+		return "", false
+	}
+	return v, true
+}
+
+func indexASCIICase(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		if s[i] != first && s[i] != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }
 
 // Source spans are transient and never enter the page DTO. A valid path in a

@@ -2,10 +2,12 @@ package server
 
 import (
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
@@ -21,6 +23,7 @@ type chatModelCurrent struct {
 
 type chatModelCandidate struct {
 	ID        string   `json:"id"`
+	Label     string   `json:"label,omitempty"`
 	Sources   []string `json:"sources"`
 	Rank      int      `json:"rank,omitempty"`
 	Speed     string   `json:"speed,omitempty"`
@@ -72,6 +75,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		profileName      string
 		nativeHome       string
 		cwd              string
+		launchCWD        string
 		execPath         string
 		profileArgs      []string
 		profileModels    []string
@@ -84,6 +88,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		isResumable      bool
 		managedManifest  model.Manifest
 		hasManagedTarget bool
+		fgProcs          []providers.ForegroundProcess
 	)
 
 	if a := agentOf(info); a != nil {
@@ -103,6 +108,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		profileName = m.Profile.Name
 		nativeHome = providers.RunSessionHome(m)
 		cwd = m.CWD
+		launchCWD = m.CWD
 		profileArgs = m.Profile.Args
 		profileModels = m.Profile.Models
 		fallbackModels = m.Profile.FallbackModels
@@ -112,6 +118,9 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 			if resolved, rerr := providers.Executable(m.Profile); rerr == nil {
 				execPath = resolved
 			}
+		}
+		if engine == "claude" && info.Alive && info.PID > 0 {
+			fgProcs = providers.ForegroundProcesses(info.PID)
 		}
 		if s.agents.ensureLoadedBy(a.Run, time.Now().Add(200*time.Millisecond)) {
 			if v, _, verr := s.agents.teamWithInfo(a.Run, info.ID, &info, 0, false); verr == nil {
@@ -137,6 +146,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		procs := providers.ForegroundProcesses(info.PID)
+		fgProcs = procs
 		u, proven := s.unmanagedRead(info, procs)
 		if u == nil || (u.Engine != "claude" && u.Engine != "codex") {
 			writeJSON(w, http.StatusOK, empty(false))
@@ -167,11 +177,35 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		}
 		canSwitchInPlace = engine == "claude" && proven != nil && u.identity.Valid()
 		nativeHome = providers.RunSessionHomeFor(model.Manifest{Profile: model.Profile{Engine: engine}}, b)
-		if u.Process != "" {
-			if resolved, rerr := providers.Executable(model.Profile{Engine: engine, Command: u.Process}); rerr == nil {
-				execPath = resolved
+		execPath = unmanagedExecutablePath(engine, u.Process, procs)
+	}
+
+	userHome, _ := os.UserHomeDir()
+	var overrideSettingsPaths []string
+	if engine == "claude" {
+		addOverrideSettings := func(args []string, procCWD string) {
+			baseCWD := procCWD
+			if baseCWD == "" {
+				baseCWD = cwd
+			}
+			extracted := providers.ExtractSettingsPathsFromArgs(args, baseCWD, userHome)
+			// Preserve CLI last-flag-wins precedence: later --settings flags are highest priority.
+			for j := len(extracted) - 1; j >= 0; j-- {
+				p := extracted[j]
+				if !slices.Contains(overrideSettingsPaths, p) {
+					overrideSettingsPaths = append(overrideSettingsPaths, p)
+				}
 			}
 		}
+		// Inspect deeper child processes (e.g. claude --settings ...) before parent wrappers.
+		for i := len(fgProcs) - 1; i >= 0; i-- {
+			procCWD := fgProcs[i].CWD
+			if procCWD == "" && fgProcs[i].PID > 0 && hasRelativeSettingsArg(fgProcs[i].Argv) {
+				procCWD = providers.ProcessCWDForStart(fgProcs[i].PID, fgProcs[i].Start)
+			}
+			addOverrideSettings(fgProcs[i].Argv, procCWD)
+		}
+		addOverrideSettings(profileArgs, launchCWD)
 	}
 
 	catalog, catErr := providers.CachedCatalog()
@@ -224,23 +258,28 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	discovered := providers.DiscoverLocalModels(providers.ModelDiscoveryOptions{
-		Engine:         engine,
-		NativeHome:     nativeHome,
-		CWD:            cwd,
-		ExecutablePath: execPath,
-		ProfileArgs:    profileArgs,
-		ProfileModels:  profileModels,
-		FallbackModels: fallbackModels,
-		Observed:       observed,
-		Selection:      selection,
-		Tiers:          matchingTiers,
+	discovered := providers.DiscoverLocalModelsDetailed(providers.ModelDiscoveryOptions{
+		Engine:                engine,
+		NativeHome:            nativeHome,
+		HomeDir:               userHome,
+		CWD:                   cwd,
+		ExecutablePath:        execPath,
+		OverrideSettingsPaths: overrideSettingsPaths,
+		ProfileArgs:           profileArgs,
+		ProfileModels:         profileModels,
+		FallbackModels:        fallbackModels,
+		Observed:              observed,
+		Selection:             selection,
+		Tiers:                 matchingTiers,
 	})
 
-	candidates := make([]chatModelCandidate, 0, len(discovered))
-	candIndex := make(map[string]int, len(discovered))
-	addCandidate := func(id string, sources []string) {
+	candidates := make([]chatModelCandidate, 0, len(discovered.Models))
+	candIndex := make(map[string]int, len(discovered.Models))
+	addCandidate := func(id, label string, sources []string) {
 		if idx, exists := candIndex[id]; exists {
+			if candidates[idx].Label == "" && label != "" {
+				candidates[idx].Label = label
+			}
 			for _, src := range sources {
 				if !slices.Contains(candidates[idx].Sources, src) {
 					candidates[idx].Sources = append(candidates[idx].Sources, src)
@@ -250,9 +289,10 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		}
 		c := chatModelCandidate{
 			ID:      id,
+			Label:   label,
 			Sources: append([]string{}, sources...),
 		}
-		if t, ok := tierMeta[id]; ok {
+		if t, ok := tierMeta[id]; ok && (!discovered.Restricted || exactTier[id]) {
 			c.Rank = t.Rank
 			c.Speed = t.Speed
 			c.Quota = t.Quota
@@ -262,11 +302,13 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		candIndex[id] = len(candidates)
 		candidates = append(candidates, c)
 	}
-	for _, d := range discovered {
-		addCandidate(d.ID, d.Sources)
+	for _, d := range discovered.Models {
+		addCandidate(d.ID, d.Label, d.Sources)
 	}
-	for _, id := range s.recentLocalModels(engine, nativeHome) {
-		addCandidate(id, []string{"recent_local"})
+	if !discovered.Restricted {
+		for _, id := range s.recentLocalModels(engine, nativeHome) {
+			addCandidate(id, "", []string{"recent_local"})
+		}
 	}
 
 	profilesOut := []chatModelProfile{}
@@ -315,19 +357,95 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func hasRelativeSettingsArg(args []string) bool {
+	check := func(raw string) bool {
+		p := strings.TrimSpace(raw)
+		if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'')) {
+			p = p[1 : len(p)-1]
+		}
+		if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") || strings.HasPrefix(p, "{") || strings.HasPrefix(p, "[") || strings.Contains(p, "://") {
+			return false
+		}
+		return true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--settings" {
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				if check(args[i]) {
+					return true
+				}
+			}
+			continue
+		}
+		if val, ok := strings.CutPrefix(a, "--settings="); ok && check(val) {
+			return true
+		}
+	}
+	return false
+}
+
+func unmanagedExecutablePath(engine, process string, procs []providers.ForegroundProcess) string {
+	if process == "" {
+		return ""
+	}
+	for _, p := range procs {
+		if len(p.Argv) == 0 {
+			continue
+		}
+		cand := p.Argv[0]
+		if filepath.Base(cand) != process && len(p.Argv) > 1 {
+			switch filepath.Base(cand) {
+			case "sh", "bash", "dash", "zsh", "ksh":
+				for j := 1; j < len(p.Argv); j++ {
+					arg := p.Argv[j]
+					if arg == "--" {
+						if j+1 < len(p.Argv) && filepath.Base(p.Argv[j+1]) == process {
+							cand = p.Argv[j+1]
+						}
+						break
+					}
+					if strings.HasPrefix(arg, "-") {
+						if arg == "-c" || (len(arg) > 1 && arg[1] != '-' && strings.ContainsRune(arg[1:], 'c')) {
+							break
+						}
+						if arg == "-o" || arg == "+o" {
+							j++
+						}
+						continue
+					}
+					if filepath.Base(arg) == process {
+						cand = arg
+					}
+					break
+				}
+			}
+		}
+		if filepath.IsAbs(cand) && filepath.Base(cand) == process {
+			if fi, err := os.Stat(cand); err == nil && fi.Mode().IsRegular() {
+				return filepath.Clean(cand)
+			}
+		}
+	}
+	if resolved, err := providers.Executable(model.Profile{Engine: engine, Command: process}); err == nil {
+		return resolved
+	}
+	return ""
+}
+
 func cleanChatModelID(raw string) (string, bool) {
 	id := strings.TrimSpace(raw)
-	if id == "" || id == "<synthetic>" || providers.ValidTaskModel(id) != nil {
+	if id == "" || id == "<synthetic>" || !utf8.ValidString(id) || strings.ContainsRune(id, utf8.RuneError) || providers.ValidTaskModel(id) != nil {
 		return "", false
 	}
-	if strings.ContainsAny(id, "$`\"';\\") {
+	if strings.ContainsAny(id, "$`\"';\\") || strings.Contains(id, "://") {
 		return "", false
 	}
 	if strings.HasPrefix(id, "/") || strings.HasPrefix(id, "./") || strings.HasPrefix(id, "../") || strings.HasPrefix(id, "~/") {
-		return "", false
-	}
-	lower := strings.ToLower(id)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		return "", false
 	}
 	return id, true
