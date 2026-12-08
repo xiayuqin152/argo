@@ -64,6 +64,8 @@ type BoundedChatPage struct {
 	Bounded   bool                        `json:"bounded"`
 	ByteLimit int                         `json:"byteLimit"`
 	Identity  model.TerminalAgentIdentity `json:"identity"`
+	Fresh     bool                        `json:"fresh,omitempty"`
+	Cleared   bool                        `json:"cleared,omitempty"`
 	Items     []BoundedChatItem           `json:"items"`
 	Start     string                      `json:"start"`
 	End       string                      `json:"end"`
@@ -635,7 +637,7 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 			if text == "" {
 				continue
 			}
-			if str(object["type"]) == "user" && !providers.ChatUserTextWanted(text) {
+			if str(object["type"]) == "user" && !providers.ChatUserTextWanted(text) && !providers.ChatClaudeLocalCommandWanted(text) {
 				continue
 			}
 		case "image":

@@ -424,7 +424,7 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 			// library: the session check and the launch are one step.
 			err = providers.WithTaskLaunchLock(func() error {
 				var err error
-				info, resumed, err = s.reopenAgentWithContext(ws, e, a, cols, rows, nil, model.CodexContextUpdate{}, "", viewer...)
+				info, resumed, err = s.reopenAgentWithContext(ws, e, a, cols, rows, nil, model.CodexContextUpdate{}, "", false, viewer...)
 				return err
 			})
 		} else {
@@ -549,22 +549,30 @@ var ErrSessionChanged = errors.New("原聊天会话已变化")
 // profile instead and records it in the manifest with the new launch (the
 // caller checked that it can continue the session: CheckSwitchProfile).
 func (s *Service) Reopen(wsID, run, context, title string, cols, rows int, to *model.Profile) (ptyd.Info, bool, error) {
-	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, model.CodexContextUpdate{}, "")
+	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, model.CodexContextUpdate{}, "", false)
 }
 
 // ReopenWithContext commits session options under the same restore/manifest
 // locks as the launch id, and rolls them back if no process could be started.
 func (s *Service) ReopenWithContext(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error) {
-	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, "", viewer...)
+	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, "", false, viewer...)
 }
 
 // ReopenWithContextSession additionally requires the native session confirmed
 // by a Chat model switch to remain current through the manifest commit.
 func (s *Service) ReopenWithContextSession(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
-	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, expectedSession, viewer...)
+	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, expectedSession, false, viewer...)
 }
 
-func (s *Service) reopenWithContext(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
+// ReopenFreshModel restarts a verified 0-turn fresh run (Codex before its
+// first message) with a new launch profile/model. It refuses with
+// ErrSessionChanged if a native session already exists or appears before the
+// manifest commit.
+func (s *Service) ReopenFreshModel(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error) {
+	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, "", true, viewer...)
+}
+
+func (s *Service) reopenWithContext(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, allowFresh bool, viewer ...bool) (ptyd.Info, bool, error) {
 	wsp, err := s.o.WS.Get(wsID)
 	if err != nil {
 		return ptyd.Info{}, false, err
@@ -589,7 +597,7 @@ func (s *Service) reopenWithContext(wsID, run, context, title string, cols, rows
 	)
 	err = providers.WithTaskLaunchLock(func() error {
 		var err error
-		info, resumed, err = s.reopenAgentWithContext(wsp, e, agentOf(e), cols, rows, to, update, expectedSession, viewer...)
+		info, resumed, err = s.reopenAgentWithContext(wsp, e, agentOf(e), cols, rows, to, update, expectedSession, allowFresh, viewer...)
 		return err
 	})
 	return info, resumed, err
@@ -598,10 +606,10 @@ func (s *Service) reopenWithContext(wsID, run, context, title string, cols, rows
 // reopenAgent restarts the run in a new terminal, resuming its session. A
 // non-nil to is the profile it starts on instead of the manifest's own.
 func (s *Service) reopenAgent(ws workspace.Workspace, e ptyd.ManifestEntry, a *agentMeta, cols, rows int, to *model.Profile) (ptyd.Info, bool, error) {
-	return s.reopenAgentWithContext(ws, e, a, cols, rows, to, model.CodexContextUpdate{}, "")
+	return s.reopenAgentWithContext(ws, e, a, cols, rows, to, model.CodexContextUpdate{}, "", false)
 }
 
-func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.ManifestEntry, a *agentMeta, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
+func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.ManifestEntry, a *agentMeta, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, allowFresh bool, viewer ...bool) (ptyd.Info, bool, error) {
 	if err := checkContext(e.Context); err != nil {
 		return ptyd.Info{}, false, err
 	}
@@ -629,14 +637,21 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 		}
 	}
 	sid, ok := session(m)
-	if expectedSession != "" && ok && sid != expectedSession {
-		return ptyd.Info{}, false, ErrSessionChanged
-	}
-	if !ok && to != nil {
-		return ptyd.Info{}, false, fmt.Errorf("原生会话已不可用，没有新建会话；请检查原会话后重试切换")
-	}
-	if !ok {
+	if allowFresh {
+		if ok || sid != "" || (m.Profile.Engine == "codex" && providers.LiveCodexThread(m) != "") {
+			return ptyd.Info{}, false, ErrSessionChanged
+		}
 		sid = ""
+	} else {
+		if expectedSession != "" && ok && sid != expectedSession {
+			return ptyd.Info{}, false, ErrSessionChanged
+		}
+		if !ok && to != nil {
+			return ptyd.Info{}, false, fmt.Errorf("原生会话已不可用，没有新建会话；请检查原会话后重试切换")
+		}
+		if !ok {
+			sid = ""
+		}
 	}
 	if sid != "" {
 		// Another task or a live Agent run (on any ptyd) owns the session: a
@@ -683,7 +698,11 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 		if e.ID == "run:"+a.Run && a.Launch != "" && (cur.LaunchID != a.Launch || cur.WorkspaceID != e.WS) {
 			return errors.New("这个 Agent 已再次启动或移到其他工作区，请刷新后重试")
 		}
-		if expectedSession != "" {
+		if allowFresh {
+			if current, valid := session(cur); valid || current != "" || (cur.Profile.Engine == "codex" && providers.LiveCodexThread(cur) != "") {
+				return ErrSessionChanged
+			}
+		} else if expectedSession != "" {
 			current, valid := session(cur)
 			if !valid || current != expectedSession {
 				return ErrSessionChanged

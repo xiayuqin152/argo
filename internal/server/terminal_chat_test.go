@@ -339,8 +339,8 @@ func TestTerminalChatIdentityOnlyEndpoint(t *testing.T) {
 	}
 
 	// Brand-new managed session (before binding or transcript exists on disk)
-	// resolves {"identity": origin} immediately on ?identity=1 while ordinary
-	// /chat still returns waiting until the transcript exists.
+	// resolves {"identity": origin} immediately on ?identity=1 and returns a
+	// fresh empty page on ordinary /chat so Chat UI is writable immediately.
 	var got map[string]any
 	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1", nil, &got)
 	if _, hasItems := got["items"]; hasItems {
@@ -351,10 +351,24 @@ func TestTerminalChatIdentityOnlyEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawID, &id); err != nil || !id.Valid() || id.Session != m.RootSessionID {
 		t.Fatalf("brand-new managed identity=1 returned %+v", got)
 	}
-	var ordinaryWaiting map[string]any
-	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat", nil, &ordinaryWaiting)
-	if ordinaryWaiting["waiting"] == nil {
-		t.Fatalf("ordinary /chat without transcript should still wait: %+v", ordinaryWaiting)
+	var ordinaryFresh map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat", nil, &ordinaryFresh)
+	if ordinaryFresh["waiting"] != nil || ordinaryFresh["fresh"] != true {
+		t.Fatalf("ordinary /chat for live fresh managed run should return fresh empty page: %+v", ordinaryFresh)
+	}
+	if start, ok := ordinaryFresh["start"].(float64); !ok || start != 0 {
+		t.Fatalf("fresh ordinary /chat start = %#v, want 0", ordinaryFresh["start"])
+	}
+	if end, ok := ordinaryFresh["end"].(float64); !ok || end != 0 {
+		t.Fatalf("fresh ordinary /chat end = %#v, want 0", ordinaryFresh["end"])
+	}
+	if items, ok := ordinaryFresh["items"].([]any); !ok || len(items) != 0 {
+		t.Fatalf("fresh ordinary /chat items = %#v, want []", ordinaryFresh["items"])
+	}
+	rawFreshID, _ := json.Marshal(ordinaryFresh["identity"])
+	var freshID terminalAgentIdentity
+	if err := json.Unmarshal(rawFreshID, &freshID); err != nil || !freshID.Valid() || freshID.Session != m.RootSessionID {
+		t.Fatalf("fresh ordinary /chat identity = %+v", ordinaryFresh["identity"])
 	}
 
 	// When binding names a transcript path that does not exist yet on disk,

@@ -650,7 +650,19 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
 			return markMaybeSent(err)
 		}
-		q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+		if t.engine == "codex" && isCodexClearCommand(it.Text) {
+			session := t.session
+			if session == "" && t.manifest.ID != "" {
+				session = providers.LiveCodexThread(t.manifest)
+			}
+			if session != "" {
+				q.codexClearedSession = session
+				q.codexClearedLaunch = t.manifest.LaunchID
+			}
+			q.doc.SubmittedAt, q.doc.SubmittedRev = time.Time{}, ""
+		} else {
+			q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+		}
 	}
 	q.doc.Notice = ""
 	return nil

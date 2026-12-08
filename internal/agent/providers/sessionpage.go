@@ -137,6 +137,119 @@ func claudeRecordPrefix(b []byte, wantSystemAPIError bool) bool {
 	}
 }
 
+// claudeChatRecordPrefix classifies a Claude JSONL record for Chat projection
+// without allocating. In addition to user, assistant, and queued_command
+// attachments, it accepts system records ONLY when subtype is
+// "compact_boundary" or "local_command", and falls back conservatively to true
+// on truncated prefixes, escaped inspected strings, or unexpected nested values.
+func claudeChatRecordPrefix(b []byte) bool {
+	const (
+		typeUnknown = iota
+		typeAttachment
+		typeSystem
+	)
+	const (
+		subUnknown = iota
+		subChatEvent
+		subOther
+	)
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return true
+	}
+	i++
+	topType := typeUnknown
+	subtype := subUnknown
+	for {
+		i = skipSpace(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipSpace(b, i+1)
+		}
+		if i < len(b) && b[i] == '}' {
+			return false
+		}
+		key, next, ok := plainString(b, i)
+		if !ok {
+			return true
+		}
+		i = skipSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return true
+		}
+		i = skipSpace(b, i+1)
+		if i >= len(b) {
+			return true
+		}
+		switch b[i] {
+		case '"':
+			switch string(key) {
+			case "type":
+				val, next, ok := plainString(b, i)
+				if !ok {
+					return true
+				}
+				switch string(val) {
+				case "user", "assistant":
+					return true
+				case "attachment":
+					topType = typeAttachment
+				case "system":
+					if subtype == subChatEvent {
+						return true
+					}
+					if subtype == subOther {
+						return false
+					}
+					topType = typeSystem
+				default:
+					return false
+				}
+				i = next
+			case "subtype":
+				val, next, ok := plainString(b, i)
+				if !ok {
+					return true
+				}
+				if string(val) == "compact_boundary" || string(val) == "local_command" {
+					if topType == typeSystem {
+						return true
+					}
+					subtype = subChatEvent
+				} else {
+					if topType == typeSystem {
+						return false
+					}
+					subtype = subOther
+				}
+				i = next
+			default:
+				next, ok := skipJSONString(b, i)
+				if !ok {
+					return true
+				}
+				i = next
+			}
+		case '{':
+			if string(key) == "attachment" {
+				attType := sessionPageLeadingType(b[i:])
+				return len(attType) == 0 || string(attType) == "queued_command"
+			}
+			return true
+		case '[':
+			return true
+		default: // number, true, false or null
+			j := i
+			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
+				j++
+			}
+			if j == i || j >= len(b) {
+				return true
+			}
+			i = j
+		}
+	}
+}
+
 // sessionPageLeadingType returns the leading "type" field of a JSON object as
 // a subslice of b without allocating, matching leadingTypes with no descent.
 func sessionPageLeadingType(b []byte) []byte {

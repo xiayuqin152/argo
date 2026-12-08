@@ -26,8 +26,9 @@ type agentEvent struct {
 	State     string `json:"state,omitempty"`
 	Unread    bool   `json:"unread,omitempty"`
 	Attention int    `json:"attention,omitempty"`
-	Stuck     bool   `json:"stuck,omitempty"`
-	Removed   bool   `json:"removed,omitempty"`
+	Stuck      bool   `json:"stuck,omitempty"`
+	Compacting bool   `json:"compacting,omitempty"`
+	Removed    bool   `json:"removed,omitempty"`
 	// Title also carries the managed card's resolved title, so title-only
 	// changes publish even when the transcript revision is unchanged.
 	// Terminal/Title/Pinned carry a user rename of a terminal that is not a
@@ -133,7 +134,7 @@ func (e agentEvent) MarshalJSON() ([]byte, error) {
 }
 
 func newAgentEvent(run, ws string, v teamView) agentEvent {
-	ev := agentEvent{Run: run, WS: ws, Revision: v.Revision, Title: v.Title, State: string(v.State), Unread: v.Unread, Attention: v.Attention, Stuck: v.Stuck != nil && v.Stuck.Suspected, at: v.StateStartedAt, overlap: overlapKey(v.Overlaps), notices: noticeKey(v.Checkout)}
+	ev := agentEvent{Run: run, WS: ws, Revision: v.Revision, Title: v.Title, State: string(v.State), Unread: v.Unread, Attention: v.Attention, Stuck: v.Stuck != nil && v.Stuck.Suspected, Compacting: v.Compacting, at: v.StateStartedAt, overlap: overlapKey(v.Overlaps), notices: noticeKey(v.Checkout)}
 	if ev.Stuck {
 		ev.stuckAt = v.Stuck.Since
 	}
@@ -419,6 +420,9 @@ type unmanagedFingerprint struct {
 	memberSummary      string
 	userTurns          int
 	lastUserTurnID     string
+	model              string
+	compacting         bool
+	effort             string
 }
 
 func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint {
@@ -436,6 +440,11 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 		backgroundCommands: u.BackgroundCommands,
 		userTurns:          u.userTurns,
 		lastUserTurnID:     u.lastUserTurnID,
+		compacting:         u.Compacting,
+		effort:             u.Effort,
+	}
+	if u.Usage != nil {
+		fp.model = u.Usage.Model
 	}
 	if u.Ask != nil {
 		fp.askQuestionID = u.Ask.QuestionID
@@ -557,10 +566,20 @@ func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.
 		seen[info.ID] = true
 		fp := fingerprintUnmanaged(info.WS, u)
 		if snap != nil && len(snap.Agents) > 0 {
-			turns := snap.Agents[0].UserTurns
+			lead := snap.Agents[0]
+			turns := lead.UserTurns
 			fp.userTurns = len(turns)
 			if n := len(turns); n > 0 {
 				fp.lastUserTurnID = turns[n-1].NativeID
+			}
+			if fp.model == "" {
+				fp.model = lead.Usage.Model
+			}
+			if !fp.compacting {
+				fp.compacting = lead.Compacting
+			}
+			if fp.effort == "" {
+				fp.effort = lead.Effort
 			}
 		}
 		if fp.cwd == "" {

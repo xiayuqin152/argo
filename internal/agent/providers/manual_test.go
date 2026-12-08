@@ -1279,3 +1279,130 @@ func TestClaudeTranscriptCWDsProbesAndFallback(t *testing.T) {
 		t.Fatalf("noTailCWD fallback = id=%q head=%q tail=%q ok=%v", id, head, tail, ok)
 	}
 }
+
+func TestManualClaudeProcessRecordDerivesCanonicalTranscriptPath(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	cwd, config := t.TempDir(), t.TempDir()
+	cmd := exec.Command("sleep", "30")
+	cmd.Dir = cwd
+	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+config)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid := cmd.Process.Pid
+	start := procid.Start(pid)
+	const freshSID = "22222222-3333-4444-8555-666666666666"
+
+	// Write sessions/<pid>.json for a fresh/post-/clear session whose .jsonl does
+	// not exist on disk yet.
+	sessPath := filepath.Join(config, "sessions", fmt.Sprint(pid)+".json")
+	if err := os.MkdirAll(filepath.Dir(sessPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(map[string]any{
+		"pid":       pid,
+		"procStart": claudeRecordStart(t, pid),
+		"sessionId": freshSID,
+		"cwd":       cwd,
+		"status":    "idle",
+	})
+	if err := os.WriteFile(sessPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	procs := []ForegroundProcess{{PID: pid, Start: start, Name: "claude", Argv: []string{"claude"}}}
+	s, ok := BindManualSession("claude", procs)
+	wantPath := ClaudeTranscriptPath(config, cwd, freshSID)
+	if !ok || s.ID != freshSID || s.Binding != "process-session-file" || s.Transcript != wantPath {
+		t.Fatalf("fresh process-session-file must derive canonical path: got %+v ok=%v wantPath=%q", s, ok, wantPath)
+	}
+	if _, err := os.Stat(s.Transcript); !os.IsNotExist(err) {
+		t.Fatalf("derived path should not yet exist on disk: %v", err)
+	}
+
+	// Contrast: argv-session without sessions/<pid>.json still requires an
+	// existing verified transcript file on disk.
+	if err := os.Remove(sessPath); err != nil {
+		t.Fatal(err)
+	}
+	procs[0].Argv = []string{"claude", "--session-id", freshSID}
+	if got, ok := BindManualSession("claude", procs); ok {
+		t.Fatalf("argv-session with missing transcript must stay unbound: %+v", got)
+	}
+}
+
+func TestManualSessionEffortExtraction(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	claudePath := filepath.Join(dir, "claude-effort.jsonl")
+	writeLines(t, claudePath,
+		object{"type": "assistant", "timestamp": "2026-12-08T01:00:00Z", "effort": "high", "message": object{"model": "claude-sonnet-5-5", "usage": object{"input_tokens": 100}}},
+	)
+	cs := EnrichManualSession(ManualSession{Engine: "claude", ID: "c1", Transcript: claudePath}, true)
+	if cs.Effort != "high" || cs.Usage.Model != "claude-sonnet-5-5" {
+		t.Fatalf("initial claude effort = %q model = %q", cs.Effort, cs.Usage.Model)
+	}
+	f, err := os.OpenFile(claudePath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"type":"system","subtype":"local_command","timestamp":"2026-12-08T01:01:00Z","content":"<local-command-stdout>Set effort level to max</local-command-stdout>"}` + "\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	cs = EnrichManualSession(ManualSession{Engine: "claude", ID: "c1", Transcript: claudePath}, true)
+	if cs.Effort != "max" {
+		t.Fatalf("delta claude effort = %q, want max", cs.Effort)
+	}
+
+	codexPath := filepath.Join(dir, "codex-effort.jsonl")
+	writeLines(t, codexPath,
+		object{"type": "turn_context", "timestamp": "2026-12-08T02:00:00Z", "payload": object{"model": "gpt-6.1-sol", "reasoning_effort": "medium"}},
+		object{"type": "event_msg", "timestamp": "2026-12-08T02:00:01Z", "payload": object{"type": "token_count", "info": object{"last_token_usage": object{"total_tokens": 120}, "model_context_window": 128000}}},
+	)
+	xs := EnrichManualSession(ManualSession{Engine: "codex", ID: "x1", Transcript: codexPath}, true)
+	if xs.Effort != "medium" || xs.Usage.Model != "gpt-6.1-sol" {
+		t.Fatalf("initial codex effort = %q model = %q", xs.Effort, xs.Usage.Model)
+	}
+	xf, err := os.OpenFile(codexPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := xf.WriteString(`{"type":"event_msg","timestamp":"2026-12-08T02:01:00Z","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6-astra","effort":"xhigh"}}}` + "\n"); err != nil {
+		xf.Close()
+		t.Fatal(err)
+	}
+	xf.Close()
+	xs = EnrichManualSession(ManualSession{Engine: "codex", ID: "x1", Transcript: codexPath}, true)
+	if xs.Effort != "xhigh" || xs.Usage.Model != "gpt-6-astra" {
+		t.Fatalf("delta codex effort = %q model = %q", xs.Effort, xs.Usage.Model)
+	}
+
+	// Cold-read regression: effort set earlier in the tail must not be dropped
+	// when a newer assistant / model-only record already fills model + context.
+	claudeColdPath := filepath.Join(dir, "claude-effort-cold.jsonl")
+	writeLines(t, claudeColdPath,
+		object{"type": "system", "subtype": "local_command", "timestamp": "2026-12-08T03:00:00Z", "content": "<local-command-stdout>Set effort level to max</local-command-stdout>"},
+		object{"type": "assistant", "timestamp": "2026-12-08T03:00:05Z", "message": object{"model": "claude-opus-5-5", "usage": object{"input_tokens": 200}}},
+	)
+	csCold := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-cold", Transcript: claudeColdPath}, true)
+	if csCold.Effort != "max" || csCold.Usage.Model != "claude-opus-5-5" {
+		t.Fatalf("cold claude effort = %q model = %q, want max / claude-opus-5-5", csCold.Effort, csCold.Usage.Model)
+	}
+
+	codexColdPath := filepath.Join(dir, "codex-effort-cold.jsonl")
+	writeLines(t, codexColdPath,
+		object{"type": "turn_context", "timestamp": "2026-12-08T03:00:00Z", "payload": object{"model": "gpt-6.1-sol", "reasoning_effort": "high"}},
+		object{"type": "event_msg", "timestamp": "2026-12-08T03:00:01Z", "payload": object{"type": "thread_settings_applied", "thread_settings": object{"model": "gpt-6-astra"}}},
+		object{"type": "event_msg", "timestamp": "2026-12-08T03:00:02Z", "payload": object{"type": "token_count", "info": object{"last_token_usage": object{"total_tokens": 120}, "model_context_window": 128000, "total_token_usage": object{"input_tokens": 120}}}},
+	)
+	xsCold := EnrichManualSession(ManualSession{Engine: "codex", ID: "x-cold", Transcript: codexColdPath}, true)
+	if xsCold.Effort != "high" || xsCold.Usage.Model != "gpt-6-astra" {
+		t.Fatalf("cold codex effort = %q model = %q, want high / gpt-6-astra", xsCold.Effort, xsCold.Usage.Model)
+	}
+}

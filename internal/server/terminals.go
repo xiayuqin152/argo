@@ -135,6 +135,7 @@ type terminalUnmanaged struct {
 	waitingAsks    []askView
 	userTurns      int
 	lastUserTurnID string
+	hasNative      bool
 	Engine         string `json:"engine"`
 	// Name is the public display name of the recognised CLI (OpenCode,
 	// Gemini CLI, …); empty for a custom wrapper.
@@ -170,6 +171,8 @@ type terminalUnmanaged struct {
 	BackgroundCommands int                   `json:"backgroundCommands,omitempty"`
 	Workflows          []workflowView        `json:"workflows,omitempty"`
 	Members            []memberSummary       `json:"members,omitempty"`
+	Compacting         bool                  `json:"compacting,omitempty"`
+	Effort             string                `json:"effort,omitempty"`
 }
 
 // unmanagedAsk is a hand-started CLI's open question, read-only: Loom does not
@@ -419,10 +422,15 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 			settled := s.settleManualWorkflows(snap, ms, info, seen, now)
 			native = &settled
 			if len(native.Agents) > 0 {
-				turns := native.Agents[0].UserTurns
+				lead := native.Agents[0]
+				turns := lead.UserTurns
 				u.userTurns = len(turns)
 				if n := len(turns); n > 0 {
 					u.lastUserTurnID = turns[n-1].NativeID
+				}
+				u.Compacting = lead.Compacting
+				if lead.Effort != "" {
+					u.Effort = lead.Effort
 				}
 			}
 		}
@@ -431,10 +439,22 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		}
 		session = ms
 		proven = &unmanagedNative{Session: ms, Snap: native}
+		if u.Effort == "" && ms.Effort != "" {
+			u.Effort = ms.Effort
+		}
 		// Model metadata does not depend on token accounting. Without either,
 		// usage stays nil; zero token and window fields continue to mean unknown.
-		if !opts.pollOnly && opts.wantUsage && (ms.HasUsage || ms.Usage.Model != "") {
-			v := usage(ms.Usage)
+		if !opts.pollOnly && opts.wantUsage {
+			usageData := ms.Usage
+			if usageData.Model == "" && native != nil && len(native.Agents) > 0 && native.Agents[0].Usage.Model != "" {
+				usageData.Model = native.Agents[0].Usage.Model
+			}
+			if ms.HasUsage || usageData.Model != "" {
+				v := usage(usageData)
+				u.Usage = &v
+			}
+		} else if opts.pollOnly && native != nil && len(native.Agents) > 0 && native.Agents[0].Usage.Model != "" {
+			v := usageView{Percent: -1, Model: native.Agents[0].Usage.Model}
 			u.Usage = &v
 		}
 		if opts.pollOnly {
@@ -487,6 +507,7 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 		u.Members = unmanagedMembersAt(*native, now)
 	}
 	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
+	u.hasNative = recorded
 	gs, u.Ask = s.manualInputState(engine, info, gs, u.Ask, recorded)
 	if opts.pollOnly {
 		u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
@@ -1426,8 +1447,9 @@ type terminalInput struct {
 	automatic bool
 	origin    terminalAgentIdentity
 	waitAfter time.Time
-	errorAt   time.Time // automatic upstream retry; zero for ordinary wakes
-	compact   bool      // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
+	errorAt     time.Time // automatic upstream retry; zero for ordinary wakes
+	compact     bool      // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
+	modelSwitch bool      // in-place /model switch of a hand-started Claude (agent_model.go)
 }
 
 func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
@@ -1577,10 +1599,24 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errHeld{why}
 				}
 			}
+			if body.modelSwitch {
+				if u.Engine != "claude" {
+					return invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选")
+				}
+				if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
+					return dialogRefusal(errAgentWaiting)
+				}
+				if u.State == string(state.Waiting) || u.Ask != nil {
+					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
+				}
+				if u.State == string(state.Working) && (u.hasNative || !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process})) {
+					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
+				}
+			}
 			if body.automatic && !body.waitAfter.IsZero() && !u.StateAt.After(body.waitAfter) {
 				return errHeld{"上一条消息还在等待 Agent 接收，下一轮结束后送达"}
 			}
-			if body.automatic && body.errorAt.IsZero() && (u.State != string(state.Done) || u.Ask != nil) {
+			if body.automatic && !body.modelSwitch && body.errorAt.IsZero() && (u.State != string(state.Done) || u.Ask != nil) {
 				return errHeld{"Agent 正忙或在等你回答，定时消息继续等待"}
 			}
 			if body.automatic && !body.errorAt.IsZero() {
@@ -1589,7 +1625,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errHeld{"Agent 已继续或在等你，已停止自动续跑"}
 				}
 			}
-			if body.automatic {
+			if body.automatic && !body.modelSwitch {
 				if why := s.pageDraftHold(id); why != "" {
 					if !body.errorAt.IsZero() {
 						why = automaticInputUnavailable
@@ -1600,6 +1636,12 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 			if body.automatic && !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
 				if body.compact {
 					return errHeld{compactDraftHeld}
+				}
+				if body.modelSwitch {
+					if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || (u.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
+						return dialogRefusal(errAgentWaiting)
+					}
+					return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
 				}
 				return errHeld{automaticInputUnavailable}
 			}
@@ -1668,6 +1710,9 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				if body.compact {
 					return guardRefusal(stage, compactMovedWhy)
 				}
+				if body.modelSwitch {
+					return errWakeOrigin
+				}
 				man, err := s.agents.manifest(m.Run)
 				if err != nil {
 					return err
@@ -1684,11 +1729,28 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return errWakeOrigin
 				}
 			}
-			if why := s.pageDraftHold(id); why != "" {
-				if !body.errorAt.IsZero() {
-					why = automaticInputUnavailable
+			if !body.modelSwitch {
+				if why := s.pageDraftHold(id); why != "" {
+					if !body.errorAt.IsZero() {
+						why = automaticInputUnavailable
+					}
+					return guardRefusal(stage, why)
 				}
-				return guardRefusal(stage, why)
+			}
+			if body.modelSwitch && stage == errAgentWaiting {
+				if screen, serr := resumeScreen(s, id); serr == nil && (providers.DialogShown(u.Engine, screen.Lines) || providers.ClaudePermissionShown(screen.Lines)) {
+					return dialogRefusal(stage)
+				}
+				if u.State == string(state.Waiting) || u.Ask != nil {
+					return errHeld{"Agent 正在等你回答，回答后再切换模型"}
+				}
+				idle := s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process})
+				if u.State == string(state.Working) && (u.hasNative || !idle) {
+					return errHeld{"Agent 正在运行，等这一轮结束后再切换模型"}
+				}
+				if !idle {
+					return errHeld{"终端输入框里有你还没发出的内容或正显示对话框，请先处理后再切换模型"}
+				}
 			}
 			if body.compact && stage == errAgentWaiting {
 				// The first lock-time checks may have gone stale while the user

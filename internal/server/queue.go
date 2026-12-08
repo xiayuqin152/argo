@@ -367,6 +367,15 @@ type runQueue struct {
 	// switchingModel claims an idle restart without holding mu across restore,
 	// which itself initializes this queue for protected viewer startup.
 	switchingModel bool
+	// codexClearedSession holds the Codex thread ID that was active when /new
+	// or /clear was written to this run's PTY (scoped to codexClearedLaunch so
+	// restarting the run clears any stale mark). While LiveCodexThread(m) still
+	// reports that pre-clear thread (before Codex opens a new rollout fd),
+	// native `codex queue` delivery is bypassed and /chat returns a fresh
+	// cleared page; it auto-clears once LiveCodexThread moves to a new session
+	// or the run relaunches.
+	codexClearedSession string
+	codexClearedLaunch  string
 	// later are the scheduled messages (queue_later.go); laterErr is set when
 	// their file cannot be used.
 	later          []queueItem
@@ -631,9 +640,48 @@ func (h *queueHub) release(run string, q *runQueue) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	q.users--
-	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting {
+	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.codexClearedSession == "" {
 		delete(h.runs, run)
 	}
+}
+
+func isCodexClearCommand(text string) bool {
+	cmd := providers.SlashCommandOf("codex", text)
+	return cmd != nil && (cmd.Name == "new" || cmd.Name == "clear")
+}
+
+// codexSessionCleared reports whether run's managed Codex recently received
+// /new or /clear on session (during launch) and has not yet bound a
+// replacement rollout or relaunched.
+func (s *Server) codexSessionCleared(run, session, launch string) bool {
+	if s == nil || s.queue == nil || run == "" || session == "" {
+		return false
+	}
+	return s.queue.isCodexCleared(run, session, launch)
+}
+
+func (h *queueHub) isCodexCleared(run, session, launch string) bool {
+	h.mu.Lock()
+	q := h.runs[run]
+	if q != nil {
+		q.users++
+	}
+	h.mu.Unlock()
+	if q == nil {
+		return false
+	}
+	defer h.release(run, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.codexClearedSession == "" {
+		return false
+	}
+	if q.codexClearedSession != session || (q.codexClearedLaunch != "" && launch != "" && q.codexClearedLaunch != launch) {
+		q.codexClearedSession = ""
+		q.codexClearedLaunch = ""
+		return false
+	}
+	return true
 }
 
 // count is the number of queued and scheduled messages of run (0 when it
@@ -1406,16 +1454,12 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			}
 			hold := steerHold(run, q, t, time.Now())
 			if hold == "" {
-				hold = h.draftHold(t)
-			}
-			if hold == "" && h.permissionShown(t) {
-				hold = "终端里有权限框还没回答"
+				hold = h.waitSteerDraft(t)
 			}
 			if hold == "" {
 				return h.steer(run, q, t, it)
 			}
-			// Not into a question, an error or a message the CLI has not
-			// taken yet: the message waits like any other.
+			// Not into a question, an error or a user draft: the message waits like any other.
 			note = "没有插话：" + hold + "，已排队"
 			opt.When = "queue"
 		}

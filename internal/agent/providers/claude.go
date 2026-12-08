@@ -1162,6 +1162,7 @@ type claudeWireRecord struct {
 	CustomTitle         string             `json:"customTitle"`
 	AITitle             string             `json:"aiTitle"`
 	Summary             string             `json:"summary"`
+	Effort              string             `json:"effort"`
 	Message             *claudeMessageWire `json:"message"`
 	ToolUseResult       claudeRawJSON      `json:"toolUseResult"`
 	ToolUseResultSnake  claudeRawJSON      `json:"tool_use_result"`
@@ -1724,6 +1725,9 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	nativeID := w.UUID
 	if w.Type == "assistant" {
 		f.replied = true
+		if effort := model.Clip(model.OneLine(w.Effort), 40); effort != "" {
+			agent.Effort = effort
+		}
 		if msg != nil {
 			if agent.Fallback.From != "" && msg.Model == agent.Fallback.From {
 				agent.Fallback = model.ModelFallback{}
@@ -1819,6 +1823,11 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		agent.Wakeup = nil
 	}
 	if contentStr != "" {
+		if w.Type == "user" {
+			if effort := claudeEffortFromLocalCommand(contentStr); effort != "" {
+				agent.Effort = effort
+			}
+		}
 		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: contentStr, NativeID: nativeID})
 		if titled {
 			agent.Task = promptTitle(contentStr)
@@ -1829,6 +1838,11 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		blk := &blocks[i]
 		switch blk.Type {
 		case "text":
+			if w.Type == "user" {
+				if effort := claudeEffortFromLocalCommand(blk.Text); effort != "" {
+					agent.Effort = effort
+				}
+			}
 			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: blk.Text, NativeID: nativeID})
 			if w.Type == "assistant" && agent.ParentID != "" {
 				msgID := ""
@@ -2176,6 +2190,15 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 				agent.Wakeup = nil
 				model.SetAgentStatus(agent, model.Active, stamp)
 				f.replied = false
+			case "local_command":
+				if cb := bytes.TrimSpace(w.Content); len(cb) > 0 && cb[0] == '"' {
+					var text string
+					if json.Unmarshal(cb, &text) == nil {
+						if effort := claudeEffortFromLocalCommand(text); effort != "" {
+							agent.Effort = effort
+						}
+					}
+				}
 			case "api_error":
 				if w.MaxRetries > 0 && w.RetryAttempt >= w.MaxRetries {
 					var errMsg string
@@ -2668,6 +2691,9 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	nativeID := str(o["uuid"])
 	if role == "assistant" {
 		f.replied = true
+		if effort := model.Clip(model.OneLine(str(o["effort"])), 40); effort != "" {
+			agent.Effort = effort
+		}
 		// The CLI tries the primary again at each user turn; its answer
 		// ends the fallback.
 		if agent.Fallback.From != "" && str(message["model"]) == agent.Fallback.From {
@@ -2701,6 +2727,10 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			agent.Wakeup = nil
 			model.SetAgentStatus(agent, model.Active, stamp)
 			f.replied = false
+		case "local_command":
+			if effort := claudeEffortFromLocalCommand(str(o["content"])); effort != "" {
+				agent.Effort = effort
+			}
 		case "api_error":
 			// Claude Code writes one of these per retry of a failed request;
 			// the last retry is the turn's failure. Earlier ones keep working.
@@ -2781,6 +2811,11 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		agent.Wakeup = nil // a new turn: the agreed wakeup is over (FT99-02)
 	}
 	if text := str(content); text != "" {
+		if role == "user" {
+			if effort := claudeEffortFromLocalCommand(text); effort != "" {
+				agent.Effort = effort
+			}
+		}
 		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: text, NativeID: nativeID})
 		if titled {
 			agent.Task = promptTitle(text)
@@ -2791,6 +2826,11 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		c := obj(chunk)
 		switch str(c["type"]) {
 		case "text":
+			if role == "user" {
+				if effort := claudeEffortFromLocalCommand(str(c["text"])); effort != "" {
+					agent.Effort = effort
+				}
+			}
 			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: str(c["text"]), NativeID: nativeID})
 			if role == "assistant" && agent.ParentID != "" {
 				f.reply(agent, str(message["id"]), str(c["text"]), stamp)

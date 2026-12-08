@@ -57,6 +57,7 @@ func (s *Server) agentRestart(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AwaitViewer  bool                     `json:"awaitViewer,omitempty"`
 		Force        bool                     `json:"force"`
+		Fresh        bool                     `json:"fresh,omitempty"`
 		Profile      string                   `json:"profile"`
 		Model        string                   `json:"model"`
 		Target       *terminalAgentIdentity   `json:"target,omitempty"`
@@ -68,7 +69,7 @@ func (s *Server) agentRestart(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	res, err := s.restartAgentWithModel(r.PathValue("run"), body.Force, body.Cols, body.Rows, body.Profile, body.CodexContext, body.Model, body.Target, body.AwaitViewer)
+	res, err := s.restartAgentWithModelOptions(r.PathValue("run"), body.Force, body.Fresh, body.Cols, body.Rows, body.Profile, body.CodexContext, body.Model, body.Target, body.AwaitViewer)
 	var busy errBusy
 	switch {
 	case errors.As(err, &busy):
@@ -112,6 +113,10 @@ func (s *Server) restartAgent(run string, force bool, cols, rows int, profile st
 }
 
 func (s *Server) restartAgentWithModel(run string, force bool, cols, rows int, profile string, update model.CodexContextUpdate, selected string, expected *terminalAgentIdentity, viewer ...bool) (restartResult, error) {
+	return s.restartAgentWithModelOptions(run, force, false, cols, rows, profile, update, selected, expected, viewer...)
+}
+
+func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, cols, rows int, profile string, update model.CodexContextUpdate, selected string, expected *terminalAgentIdentity, viewer ...bool) (restartResult, error) {
 	if s.ReopenAgent == nil || s.AgentResumable == nil {
 		return restartResult{}, errors.New("这个 Argo 不支持重启 Agent")
 	}
@@ -123,7 +128,20 @@ func (s *Server) restartAgentWithModel(run string, force bool, cols, rows int, p
 	if err != nil {
 		return restartResult{}, errNoAgent
 	}
-	if !s.AgentResumable(m) {
+	if fresh {
+		if selected == "" {
+			return restartResult{}, invalid("fresh 仅用于 0 轮 Codex 模型切换")
+		}
+		if force {
+			return restartResult{}, invalid("切换模型只能在空闲时进行，不支持强制重启")
+		}
+		if m.Profile.Engine != "codex" {
+			return restartResult{}, invalid("仅 0 轮 Codex 新会话支持 fresh 模式切换模型")
+		}
+		if s.AgentResumable(m) || providers.BindExplicit(m).SessionID != "" || providers.LiveCodexThread(m) != "" {
+			return restartResult{}, errHeld{"这个 Codex 已有原生会话，不能使用新建会话切换模型；请刷新后按续接方式切换"}
+		}
+	} else if !s.AgentResumable(m) {
 		return restartResult{}, errHeld{"这个 Agent 没有可以续接的原生会话（还没收到第一条消息，或不是 Claude Code / Codex），没有重启"}
 	}
 	to, err := switchTarget(m, profile)
@@ -143,12 +161,16 @@ func (s *Server) restartAgentWithModel(run string, force bool, cols, rows int, p
 			return restartResult{}, invalid("%s", err)
 		}
 		to = &p
-		if s.ReopenAgentModel == nil {
+		if fresh {
+			if s.ReopenAgentFreshModel == nil {
+				return restartResult{}, errors.New("这个 Argo 不支持 0 轮 Codex 模型切换")
+			}
+		} else if s.ReopenAgentModel == nil {
 			return restartResult{}, errors.New("这个 Argo 不支持保留会话身份的模型切换")
 		}
 		// Serialize the idle check and restart against Argo queue writes. No
 		// pending message is reassigned a model or discarded by this operation.
-		release, err := s.holdModelSwitch(m, expected)
+		release, err := s.holdModelSwitchWith(m, expected, fresh)
 		if err != nil {
 			return restartResult{}, err
 		}
@@ -174,11 +196,11 @@ func (s *Server) restartAgentWithModel(run string, force bool, cols, rows int, p
 	if err != nil {
 		return restartResult{}, err
 	}
-	if awaitViewer && s.ReopenAgentWithContext == nil {
+	if awaitViewer && !fresh && s.ReopenAgentWithContext == nil {
 		return restartResult{}, errors.New("这个 Argo 不支持等待页面就绪的重启，没有结束旧终端")
 	}
 	expectedSession := ""
-	if selected != "" && expected != nil {
+	if selected != "" && !fresh && expected != nil {
 		expectedSession = expected.Session
 	}
 	info, err := s.agentViewTerminal(run)
@@ -191,7 +213,7 @@ func (s *Server) restartAgentWithModel(run string, force bool, cols, rows int, p
 		if !s.canRetryRestart(m) {
 			return restartResult{}, errNoAgent
 		}
-		return s.relaunch(m, to, "", "", "", cols, rows, update, expectedSession, awaitViewer)
+		return s.relaunchMode(m, to, "", "", "", cols, rows, update, expectedSession, fresh, awaitViewer)
 	}
 	released := endedAgentOf(info) != nil
 	if !released && info.Alive && !force {
@@ -219,7 +241,7 @@ func (s *Server) restartAgentWithModel(run string, force bool, cols, rows int, p
 		// keep it open and start the resumed Agent beside it. No old terminal
 		// is named, so the page opens a new tab instead of swapping the shell
 		// out of its pane.
-		return s.relaunch(m, to, "", info.Context, title, cols, rows, update, expectedSession, awaitViewer)
+		return s.relaunchMode(m, to, "", info.Context, title, cols, rows, update, expectedSession, fresh, awaitViewer)
 	}
 	if err := s.PTY.Kill(info.ID); err != nil {
 		return restartResult{}, err
@@ -237,7 +259,7 @@ func (s *Server) restartAgentWithModel(run string, force bool, cols, rows int, p
 		}
 	}
 	s.ends.settle(run)
-	return s.relaunch(m, to, info.ID, info.Context, title, cols, rows, update, expectedSession, awaitViewer)
+	return s.relaunchMode(m, to, info.ID, info.Context, title, cols, rows, update, expectedSession, fresh, awaitViewer)
 }
 
 // Shared by ordinary restarts and identity-constrained Chat model retries.
@@ -259,11 +281,17 @@ func (s *Server) restartingTerminal(run string) (ptyd.Info, bool) {
 }
 
 func (s *Server) relaunch(m model.Manifest, to *model.Profile, old, context, title string, cols, rows int, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (restartResult, error) {
+	return s.relaunchMode(m, to, old, context, title, cols, rows, update, expectedSession, false, viewer...)
+}
+
+func (s *Server) relaunchMode(m model.Manifest, to *model.Profile, old, context, title string, cols, rows int, update model.CodexContextUpdate, expectedSession string, fresh bool, viewer ...bool) (restartResult, error) {
 	var info ptyd.Info
 	var resumed bool
 	var err error
 	awaitViewer := len(viewer) > 0 && viewer[0]
-	if expectedSession != "" {
+	if fresh {
+		info, resumed, err = s.ReopenAgentFreshModel(m.WorkspaceID, m.ID, context, title, cols, rows, to, update, awaitViewer)
+	} else if expectedSession != "" {
 		info, resumed, err = s.ReopenAgentModel(m.WorkspaceID, m.ID, context, title, cols, rows, to, update, expectedSession, awaitViewer)
 	} else if update.Present || awaitViewer {
 		info, resumed, err = s.ReopenAgentWithContext(m.WorkspaceID, m.ID, context, title, cols, rows, to, update, awaitViewer)

@@ -528,7 +528,10 @@ type Agent struct {
 	Cwd string
 	// Compacting is true between PreCompact and PostCompact.
 	Compacting bool
-	Usage      Usage
+	// Effort is the reasoning/effort level the CLI last reported (e.g. "low",
+	// "medium", "high", "xhigh", "max", "auto").
+	Effort string
+	Usage  Usage
 	Changes    []Change // one entry per file, latest first
 	// HookAt is the latest hook event for this agent. Hooks arrive while the
 	// native transcript is still being written, so it is evidence of life

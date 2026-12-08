@@ -32,6 +32,11 @@ const (
 	steerWatch = time.Hour // how long a mark is looked for in the transcript
 )
 
+// steerDraftWait bounds how long a working steer waits for the CLI to finish
+// consuming an immediately preceding Enter before treating remaining text in
+// the input box as a real user draft and falling back to the Argo queue.
+var steerDraftWait = 500 * time.Millisecond
+
 type steerMark struct {
 	ID     string    `json:"id"`
 	Text   string    `json:"text"`
@@ -83,12 +88,45 @@ func steerHold(run string, q *runQueue, t target, now time.Time) string {
 		return "Agent 没有在工作"
 	case q.interrupting:
 		return "「打断并发送」还在进行"
-	case justSubmitted(q.doc, t, now):
-		return "上一条刚发出，Agent 还没开始处理"
 	case q.pastedHead() != nil:
 		return "上一条还在输入框里没按回车"
 	}
 	return ""
+}
+
+// waitSteerDraft polls the terminal screen under lockSubmit (preserving the
+// strict q.mu -> lockSubmit lock ordering) until the CLI's input box is clear
+// of any transient post-Enter echo, or falls back to an Argo queue hold if a
+// permission dialog, TUI dialog, or user draft stays present past
+// steerDraftWait. Returns "" immediately on the fast path when clear.
+func (h *queueHub) waitSteerDraft(t target) string {
+	if (t.engine != "claude" && t.engine != "codex") || t.info.ID == "" {
+		return ""
+	}
+	deadline := time.Now().Add(steerDraftWait)
+	for {
+		unlock := h.s.lockSubmit(t.info.ID)
+		screen, err := resumeScreen(h.s, t.info.ID)
+		unlock()
+		if err != nil {
+			return ""
+		}
+		if t.engine == "claude" && providers.ClaudePermissionShown(screen.Lines) {
+			return "终端里有权限框还没回答"
+		}
+		if providers.DialogShown(t.engine, screen.Lines) {
+			return dialogWait
+		}
+		if !providers.ComposerDraft(t.engine, screen.Lines, screen.CursorX, screen.CursorY) {
+			return ""
+		}
+		if !time.Now().Before(deadline) {
+			return "终端输入框里有你还没发出的内容；发出或清空后再自动送达"
+		}
+		if !h.s.sleep(25 * time.Millisecond) {
+			return "Argo 正在退出"
+		}
+	}
 }
 
 // steer writes it into t's working CLI and remembers where its transcript
@@ -103,7 +141,7 @@ func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (Deliv
 	if st, err := os.Stat(path); err == nil {
 		offset = st.Size()
 	}
-	if err := h.write(q, t, it); err != nil {
+	if err := h.writePTY(q, t, it, it.attempt != nil || indexOf(q.doc.Items, it.ID) >= 0, true); err != nil {
 		if err == errPasted {
 			return DeliverResult{Pasted: true, Item: q.pastedHead(), Note: errPasted.msg, Queue: h.view(run, q, t)}, nil
 		}

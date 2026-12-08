@@ -12,6 +12,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
+	"loom/internal/ptyd"
 )
 
 // FT75-01: 「插话」 (when "steer") pastes and submits into a working Claude
@@ -66,8 +67,27 @@ func TestSteerTypesOnlyIntoAWorkingClaude(t *testing.T) {
 	if v := getQueue(t, e, run); len(v.Steers) != 1 || v.Steers[0].ID != res.Item.ID || v.Steers[0].Seen {
 		t.Fatalf("steer mark: %+v", v.Steers)
 	}
-	// Not picked up yet: a second 插话 queues.
-	refused("just sent", "再补一句", "还没开始处理")
+	// Consecutive steers while working succeed without the 60s justSubmitted
+	// false block when the composer draft is clear.
+	res2 := steer("再补一句")
+	if !res2.Delivered || !res2.Steered || res2.Item == nil || len(res2.Queue.Items) != 0 {
+		t.Fatalf("consecutive steer while working: %+v", res2)
+	}
+	waitLog(t, log, ps+"别动 proto，只改 handler"+pe+"\r"+ps+"再补一句"+pe+"\r")
+	if v := getQueue(t, e, run); len(v.Steers) != 2 || v.Steers[1].ID != res2.Item.ID || v.Steers[1].Seen {
+		t.Fatalf("consecutive steer marks: %+v", v.Steers)
+	}
+	// When ComposerDraft remains non-empty past steerDraftWait, steer falls
+	// back cleanly to the Argo queue instead of submitting the user's draft.
+	origWait := steerDraftWait
+	steerDraftWait = 60 * time.Millisecond
+	origScreen := resumeScreen
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{"", "❯ user draft"}, CursorX: 12, CursorY: 1}, nil
+	}
+	refused("composer draft", "草稿还在", "还没发出")
+	resumeScreen = origScreen
+	steerDraftWait = origWait
 
 	// The CLI hands it to the model mid-turn (the real attachment shape).
 	m, err := store.Manifest(run)
@@ -89,7 +109,7 @@ func TestSteerTypesOnlyIntoAWorkingClaude(t *testing.T) {
 	}
 	f.WriteString(line)
 	f.Close()
-	waitQueue(t, e, run, func(v queueView) bool { return len(v.Steers) == 1 && v.Steers[0].Seen })
+	waitQueue(t, e, run, func(v queueView) bool { return len(v.Steers) == 2 && v.Steers[0].Seen && !v.Steers[1].Seen })
 
 	hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": "make proto"}})
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Waiting })

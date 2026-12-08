@@ -24,9 +24,17 @@ const localCommandTail = 256 << 10
 // API call — "Set model to `Sonnet 5.5` and saved as your default…" or why
 // it could not. Text typed before that is lost or joins the model name.
 func ClaudeLocalCommandAfter(m model.Manifest, since time.Time) (string, bool) {
-	path := claudeTranscript(m, BindExplicit(m))
+	return ClaudeLocalCommandAfterPath(claudeTranscript(m, BindExplicit(m)), since)
+}
+
+// ClaudeLocalCommandAfterPath is ClaudeLocalCommandAfter for a known transcript
+// path, shared by managed and unmanaged Claude model switching.
+func ClaudeLocalCommandAfterPath(path string, since time.Time) (string, bool) {
+	if path == "" {
+		return "", false
+	}
 	f, err := os.Open(path)
-	if path == "" || err != nil {
+	if err != nil {
 		return "", false
 	}
 	defer f.Close()
@@ -70,4 +78,39 @@ func ClaudeLocalCommandAfter(m model.Manifest, since time.Time) (string, bool) {
 		}
 	}
 	return out, found
+}
+
+// claudeEffortFromLocalCommand extracts the observed effort level from Claude
+// Code's <local-command-stdout> confirmation ("Set effort level to <lvl>" or
+// "Effort level set to <lvl>"). Returns "" otherwise.
+func claudeEffortFromLocalCommand(text string) string {
+	_, body, failed, ok := claudeLocalCommandOutputEvent(text)
+	if !ok || failed {
+		return ""
+	}
+	lower := strings.ToLower(strings.TrimSpace(body))
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "set effort level to "):
+		rest = lower[len("set effort level to "):]
+	case strings.HasPrefix(lower, "effort level set to "):
+		rest = lower[len("effort level set to "):]
+	default:
+		return ""
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	lvl := strings.Trim(fields[0], "`'\".,;:!()")
+	if lvl == "" || len(lvl) > 40 {
+		return ""
+	}
+	for i := 0; i < len(lvl); i++ {
+		c := lvl[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return ""
+		}
+	}
+	return lvl
 }

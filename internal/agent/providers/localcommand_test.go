@@ -47,4 +47,18 @@ func TestClaudeLocalCommandAfter(t *testing.T) {
 	if !ok || got != "Set model to `Opus 4.6`" {
 		t.Fatalf("system local_command = %q %v, want %q", got, ok, "Set model to `Opus 4.6`")
 	}
+
+	// Direct path helper used by unmanaged Claude model switching.
+	if got, ok := ClaudeLocalCommandAfterPath(sysPath, time.Date(2026, 11, 6, 3, 39, 0, 0, time.UTC)); !ok || got != "Set model to `Opus 4.6`" {
+		t.Fatalf("ClaudeLocalCommandAfterPath(sys) = %q %v, want %q", got, ok, "Set model to `Opus 4.6`")
+	}
+	if got, ok := ClaudeLocalCommandAfterPath(path, time.Date(2026, 11, 6, 3, 38, 45, 0, time.UTC)); !ok || got != "Set model to `Sonnet 5.5` and saved as your default for new sessions" {
+		t.Fatalf("ClaudeLocalCommandAfterPath(user) = %q %v", got, ok)
+	}
+	if _, ok := ClaudeLocalCommandAfterPath("", time.Time{}); ok {
+		t.Fatal("empty path must return false")
+	}
+	if _, ok := ClaudeLocalCommandAfterPath(filepath.Join(dir, "nope.jsonl"), time.Time{}); ok {
+		t.Fatal("missing path must return false")
+	}
 }

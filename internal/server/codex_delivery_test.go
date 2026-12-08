@@ -284,3 +284,36 @@ func TestCodexDelivererSessionIdentity(t *testing.T) {
 		t.Fatalf("wrong native target: %s", got)
 	}
 }
+
+func TestCodexDelivererSlashCommandBypass(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	script := codexFake(t)
+	run := codexFixture(t, "codex", script, t.TempDir(), true)
+	d := fixtureDeliverer(t, script)
+
+	for _, slash := range []string{"/compact", "/new", "/clear", "/my-skill", "/custom:cmd arg1 arg2"} {
+		argsOut := filepath.Join(t.TempDir(), "args")
+		t.Setenv("ARGS_OUT", argsOut)
+		handled, err := d.DeliverNative(context.Background(), NativeMessage{Run: run, Text: slash, Submit: true})
+		if err != nil || handled {
+			t.Fatalf("slash %q: handled=%v err=%v, want bypass (false, nil)", slash, handled, err)
+		}
+		if _, statErr := os.Stat(argsOut); statErr == nil {
+			t.Fatalf("slash %q invoked codex queue instead of bypassing to TUI", slash)
+		}
+	}
+
+	for _, nonSlash := range []string{"/tmp/foo", "/Users/a/b", "/etc/hosts", "/my-skill\nsecond line"} {
+		argsOut := filepath.Join(t.TempDir(), "args")
+		t.Setenv("ARGS_OUT", argsOut)
+		handled, err := d.DeliverNative(context.Background(), NativeMessage{Run: run, Text: nonSlash, Submit: true})
+		if err != nil || !handled {
+			t.Fatalf("non-slash %q: handled=%v err=%v, want native delivery (true, nil)", nonSlash, handled, err)
+		}
+		if _, statErr := os.Stat(argsOut); statErr != nil {
+			t.Fatalf("non-slash %q did not invoke codex queue: %v", nonSlash, statErr)
+		}
+	}
+}
