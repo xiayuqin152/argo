@@ -34,8 +34,9 @@ public final class WarmPool<Stream> {
         /// `LocalStreamLimits.directOpens` this stays within the gateway's
         /// per-address limit for unauthenticated connections.
         public var parallel = LocalStreamLimits.warmOpens
-        /// Seconds an idle stream may wait before it is replaced.
-        public var maxAge: TimeInterval = 60
+        /// Seconds an idle stream may wait before it is replaced (safely under
+        /// the gateway's 180 s DefaultWarmIdle).
+        public var maxAge: TimeInterval = 150
         /// Seconds before the first retry of a failed open; doubled per
         /// consecutive failure, up to eight times.
         public var retryDelay: TimeInterval = 1
@@ -47,7 +48,7 @@ public final class WarmPool<Stream> {
         /// claim activity, reducing idle TLS churn while keeping fast first-byte
         /// latency. `nil` always maintains `target`.
         public var idleTarget: Int? = nil
-        public var idleAfter: TimeInterval = 120
+        public var idleAfter: TimeInterval = 1800
 
         public init() {}
     }

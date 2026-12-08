@@ -32,19 +32,21 @@ public enum WindowPlacement {
 
 /// MAC-10: a closed host window is put away instead of torn down for a
 /// while, so opening it again shows the same page at once (no reload, no
-/// terminal reconnects). The window still ends after `keep`, on memory
-/// pressure, on Quit and on 「重新载入」.
+/// terminal reconnects). The window still ends after `keep`, on sustained
+/// critical memory pressure, on Quit and on 「重新载入」.
 public enum WindowRetention {
-    /// Ten minutes: long enough for "close it, come back after a coffee".
-    public static let keep: TimeInterval = 10 * 60
+    /// Twenty-four hours: keep a hidden non-fullscreen window resident across
+    /// normal work sessions so reopening it never forces a cold reload.
+    public static let keep: TimeInterval = 24 * 60 * 60
 
     public enum CloseAction: Equatable { case hide, close }
 
     /// `forced`: the shell itself closes it (Quit, host removed, rebuild,
     /// retention ended). A full-screen window owns its own Space; hiding it
     /// would leave an empty Space behind, so it closes as before. A page that
-    /// never loaded has nothing worth keeping.
-    public static func onClose(forced: Bool, fullScreen: Bool, pageLoaded: Bool, memoryPressure: Bool) -> CloseAction {
-        forced || fullScreen || !pageLoaded || memoryPressure ? .close : .hide
+    /// never loaded has nothing worth keeping. Transient `.warning` memory
+    /// pressure does not force-close the window; only `.critical` does.
+    public static func onClose(forced: Bool, fullScreen: Bool, pageLoaded: Bool, memoryPressure: MemoryPressureLevel) -> CloseAction {
+        forced || fullScreen || !pageLoaded || memoryPressure == .critical ? .close : .hide
     }
 }

@@ -107,8 +107,8 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         config.target = Self.warmStreams
         config.maxAge = 150
         config.sweepEvery = 15
-        config.idleTarget = 2
-        config.idleAfter = 120
+        config.idleTarget = 6
+        config.idleAfter = 1800
         return WarmPool<OpenedStream>(
             config: config,
             open: { [weak self] done in

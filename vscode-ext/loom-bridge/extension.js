@@ -40,11 +40,12 @@ const MAX_DOCUMENT = 5 * 1024 * 1024; // characters sent for definition/outline
 const SELECTION_DEBOUNCE = 150;
 const REQUEST_TIMEOUT = 10000;
 const DIFF_SCHEME = 'loom-diff';
-const MAX_DIFF_DOCS = 32;
+const MAX_DIFF_DOCS = 512;
 
 // Proposed contents for Claude Code's openDiff (v1.22): a virtual scheme
 // keeps the file on disk untouched and lets the diff be a preview tab.
 const diffContent = new Map();
+const pendingDiffPaths = new Set();
 let diffSeq = 1;
 
 const DIAGNOSTIC_SEVERITY = ['Error', 'Warning', 'Info', 'Hint'];
@@ -366,7 +367,7 @@ const driftPending = new Set();
 const answered = new Map(); // document path → stamp of its latest changed answer
 const rendered = new Map(); // document path → the stamp its last render used
 const wantRefresh = new Set(); // documents rendered before an answer was there
-const MAX_DOC_CACHE = 64;
+const MAX_DOC_CACHE = 512;
 let stamps = 0;
 const PREVIEW_WAIT = 300; // ms an opening preview waits for the answers
 const WRITER_TTL = { found: 5 * 60000, none: 30000 };
@@ -962,25 +963,85 @@ async function openFile(msg) {
   return { ok: true, path: msg.path, line: editor.selection.active.line + 1, column: editor.selection.active.character + 1 };
 }
 
+function collectDiffTabPaths(tabs, out) {
+  for (const tab of tabs || []) {
+    const input = tab?.input;
+    if (!input) continue;
+    for (const uri of [input.uri, input.original, input.modified]) {
+      if (uri?.scheme === DIFF_SCHEME && typeof uri.path === 'string') out.add(uri.path);
+    }
+    if (Array.isArray(input.textDiffs)) {
+      for (const diff of input.textDiffs) {
+        for (const uri of [diff?.original, diff?.modified]) {
+          if (uri?.scheme === DIFF_SCHEME && typeof uri.path === 'string') out.add(uri.path);
+        }
+      }
+    }
+  }
+}
+
+function openDiffTabPaths() {
+  const open = new Set();
+  for (const group of vscode.window?.tabGroups?.all || []) {
+    collectDiffTabPaths(group?.tabs, open);
+  }
+  return open;
+}
+
+function openDiffPaths() {
+  const open = openDiffTabPaths();
+  for (const doc of vscode.workspace?.textDocuments || []) {
+    if (!doc.isClosed && doc.uri?.scheme === DIFF_SCHEME && typeof doc.uri.path === 'string') {
+      open.add(doc.uri.path);
+    }
+  }
+  for (const p of pendingDiffPaths) open.add(p);
+  return open;
+}
+
+function pruneDiffContent(keepPaths) {
+  if (diffContent.size <= MAX_DIFF_DOCS) return;
+  const open = openDiffPaths();
+  if (keepPaths) {
+    for (const p of keepPaths) open.add(p);
+  }
+  for (const key of diffContent.keys()) {
+    if (diffContent.size <= MAX_DIFF_DOCS) break;
+    if (!open.has(key)) diffContent.delete(key);
+  }
+}
+
 // showDiff renders loomd's before/after snapshots without writing anything:
 // the file on disk changes as soon as Claude applies the edit, so neither
 // side may read it. It is a preview tab by default and never steals focus.
 async function showDiff(msg) {
   const doc = (text) => {
     const key = `/${diffSeq++}/${path.basename(msg.path)}`;
-    diffContent.set(key, String(text == null ? '' : text));
-    return vscode.Uri.from({ scheme: DIFF_SCHEME, path: key });
+    const uri = vscode.Uri.from({ scheme: DIFF_SCHEME, path: key });
+    diffContent.set(uri.path, String(text == null ? '' : text));
+    return uri;
   };
   const left = doc(msg.oldContent);
   const right = doc(msg.content);
-  while (diffContent.size > MAX_DIFF_DOCS) {
-    const oldest = diffContent.keys().next().value;
-    diffContent.delete(oldest);
+  pendingDiffPaths.add(left.path);
+  pendingDiffPaths.add(right.path);
+  pruneDiffContent();
+  try {
+    await vscode.commands.executeCommand(
+      'vscode.diff', left, right, msg.title || 'Argo diff',
+      { preview: msg.preview !== false, preserveFocus: msg.preserveFocus !== false });
+    return { ok: true, path: msg.path };
+  } catch (err) {
+    pendingDiffPaths.delete(left.path);
+    pendingDiffPaths.delete(right.path);
+    const open = openDiffPaths();
+    if (!open.has(left.path)) diffContent.delete(left.path);
+    if (!open.has(right.path)) diffContent.delete(right.path);
+    throw err;
+  } finally {
+    pendingDiffPaths.delete(left.path);
+    pendingDiffPaths.delete(right.path);
   }
-  await vscode.commands.executeCommand(
-    'vscode.diff', left, right, msg.title || 'Argo diff',
-    { preview: msg.preview !== false, preserveFocus: msg.preserveFocus !== false });
-  return { ok: true, path: msg.path };
 }
 
 function diagnosticView(d) {
@@ -1253,7 +1314,7 @@ const definitions = {
 // same-version requests into one RPC.
 const outlines = new Map(); // uri -> {version, symbols}
 const outlineRequests = new Map(); // uri -> {version, waiters, cancel, promise}
-const MAX_OUTLINES = 64;
+const MAX_OUTLINES = 512;
 
 function makeCancelToken() {
   let cancelled = false;
@@ -1470,7 +1531,12 @@ async function activate(context) {
     provideTextDocumentContent(uri) { return diffContent.get(uri.path) || ''; },
   }));
   context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((doc) => {
-    if (doc.uri.scheme === DIFF_SCHEME) diffContent.delete(doc.uri.path);
+    if (doc.uri.scheme === DIFF_SCHEME) {
+      if (!openDiffTabPaths().has(doc.uri.path) && !pendingDiffPaths.has(doc.uri.path)) {
+        diffContent.delete(doc.uri.path);
+      }
+      pruneDiffContent();
+    }
     let key = null;
     const getKey = () => (key === null ? (key = doc.uri.toString()) : key);
     if (outlines.size) outlines.delete(getKey());
@@ -1487,6 +1553,19 @@ async function activate(context) {
       reportContext(vscode.window.activeTextEditor?.document === doc ? null : vscode.window.activeTextEditor);
     }
   }));
+  if (vscode.window.tabGroups?.onDidChangeTabs) {
+    context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs((e) => {
+      if (!e?.closed?.length || !diffContent.size) return;
+      const closedPaths = new Set();
+      collectDiffTabPaths(e.closed, closedPaths);
+      if (!closedPaths.size) return;
+      const stillOpen = openDiffPaths();
+      for (const p of closedPaths) {
+        if (!stillOpen.has(p)) diffContent.delete(p);
+      }
+      pruneDiffContent();
+    }));
+  }
   const commandDiagnostics = diagnosticsFeature.activate(context, vscode, { uriFor, log });
   // FT12-01: hand a parsed compile/test error to an Agent, or go back to its command.
   require('./fix-with-agent').register(context, vscode, { diagnostics: commandDiagnostics, pickAgent: (purpose) => reviewView.pickAgent(purpose),
@@ -1511,6 +1590,9 @@ function deactivate() {
   symbolRetryTimers.clear();
   for (const flight of outlineRequests.values()) flight.cancel();
   outlineRequests.clear();
+  pendingDiffPaths.clear();
+  diffContent.clear();
+  outlines.clear();
   if (socket) socket.destroy();
   socket = null;
   bufferParts = [];
@@ -1519,5 +1601,7 @@ function deactivate() {
 module.exports = {
   activate,
   deactivate,
-  _docCaches: { writers, drifts, symbolSets, answered, rendered, wantRefresh, evictDocCaches, lruSet, MAX_DOC_CACHE },
+  _docCaches: { writers, drifts, symbolSets, answered, rendered, wantRefresh, evictDocCaches, lruSet, MAX_DOC_CACHE, MAX_OUTLINES },
+  _diffCache: { DIFF_SCHEME, MAX_DIFF_DOCS, diffContent, pendingDiffPaths, openDiffPaths, openDiffTabPaths, pruneDiffContent, showDiff },
+  _limits: { MAX_SELECTION, MAX_DOCUMENT },
 };

@@ -27,8 +27,8 @@ public struct ForwardedPort: Equatable, Sendable {
 }
 
 public final class PortForwardTable: @unchecked Sendable {
-    /// How long an unused forward stays open. The Tunnel sweeps periodically.
-    public static let idleTimeout: TimeInterval = 300
+    /// How long an unused forward stays open (12 hours). The Tunnel sweeps periodically.
+    public static let idleTimeout: TimeInterval = 12 * 60 * 60
 
     private struct Entry {
         let localPort: Int

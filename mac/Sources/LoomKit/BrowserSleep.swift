@@ -1,14 +1,14 @@
 import Foundation
 
-/// FT65-02: a web tab nobody has seen for 30 minutes gives its WebContent
-/// process back. The shell keeps the URL, title, scroll position and last
-/// frame, releases the view, and on the next show puts the frame up as a
-/// placeholder while `webView(for:)` loads the page again.
+/// FT65-02: a web tab nobody has seen for 3 hours (when enabled in settings)
+/// gives its WebContent process back. The shell keeps the URL, title, scroll
+/// position and last frame, releases the view, and on the next show puts the
+/// frame up as a placeholder while `webView(for:)` loads the page again.
 ///
 /// Times are uptime seconds (the shell's clock for every browser timer), so a
 /// Mac asleep does not count as "not shown".
 public enum BrowserSleep {
-    public static let idleLimit: Double = 30 * 60
+    public static let idleLimit: Double = 3 * 60 * 60
     /// How often the shell looks for tabs that crossed the limit.
     public static let checkInterval: Double = 60
 
@@ -134,7 +134,6 @@ public struct BrowserSleepBook {
     }
 
     /// Awake tabs hidden for at least `limit` with no capture in flight.
-    /// MAC-11 memory pressure asks with a shorter limit.
     public func due(now: Double, limit: Double = BrowserSleep.idleLimit) -> [String] {
         hiddenSince.compactMap { tab, since in
             pending[tab] == nil && now - since >= limit ? tab : nil

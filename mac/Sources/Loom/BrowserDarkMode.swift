@@ -41,9 +41,9 @@ final class BrowserDarkModeController {
     )
     private var networkGeneration: UInt64 = 0
     private var isShutdown = false
-    private static let cacheTTL: UInt64 = 60_000_000_000
-    private static let maxCacheEntries = 64
-    private static let maxCacheBytes = 32 * 1024 * 1024
+    private static let cacheTTL: UInt64 = 1_800_000_000_000
+    private static let maxCacheEntries = 512
+    private static let maxCacheBytes = 128 * 1024 * 1024
 
     init(settings: BrowserDarkModeSettings = BrowserDarkModeSettings()) {
         self.settings = settings

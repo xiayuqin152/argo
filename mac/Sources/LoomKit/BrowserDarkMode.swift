@@ -184,9 +184,9 @@ public enum BrowserDarkFetchPolicy {
 /// both an entry count limit and a total encoded byte cap so large CDN assets
 /// cannot grow memory unboundedly.
 public struct BrowserDarkFetchCache<Value> {
-    public static var defaultTTL: UInt64 { 60_000_000_000 }
-    public static var defaultMaxEntries: Int { 64 }
-    public static var defaultMaxBytes: Int { 32 * 1024 * 1024 }
+    public static var defaultTTL: UInt64 { 1_800_000_000_000 }
+    public static var defaultMaxEntries: Int { 512 }
+    public static var defaultMaxBytes: Int { 128 * 1024 * 1024 }
 
     private struct Entry {
         let value: Value

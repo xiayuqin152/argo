@@ -1172,7 +1172,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     /// Returns what was released, for the log line.
     func relieveMemory(_ level: MemoryPressureLevel) -> String {
-        if level != .normal && (retainedHidden || occlusionCover.isHidden) {
+        if MemoryPressurePlan.clearsOcclusionSnapshot(level) && (retainedHidden || occlusionCover.isHidden) {
             clearOcclusionSnapshot()
         }
         var done: [String] = []
@@ -2667,7 +2667,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self.closeFlushPending = false
                 let action = WindowRetention.onClose(
                     forced: false, fullScreen: self.window?.styleMask.contains(.fullScreen) == true,
-                    pageLoaded: self.pageLoaded, memoryPressure: MemoryPressureCenter.shared.level != .normal)
+                    pageLoaded: self.pageLoaded, memoryPressure: MemoryPressureCenter.shared.level)
                 if action == .hide { self.hideForReuse(); return }
                 self.allowClose = true
                 self.window?.close()

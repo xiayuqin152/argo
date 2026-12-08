@@ -348,4 +348,13 @@ extension TunnelWiringTests {
         let callbackBody = String(finish[contentProcessed...])
         XCTAssertTrue(callbackBody.contains("guard !closed else { return }"))
     }
+
+    func testWarmPoolKeepsHighSpecIdleTargetIdleAfterAndMaxAge() throws {
+        let warm = try LoomSource.slice(source, from: "private lazy var warmPool:", to: "private var control:")
+        XCTAssertTrue(source.contains("public static let warmStreams = 8"))
+        XCTAssertTrue(warm.contains("config.target = Self.warmStreams"))
+        XCTAssertTrue(warm.contains("config.maxAge = 150"))
+        XCTAssertTrue(warm.contains("config.idleTarget = 6"))
+        XCTAssertTrue(warm.contains("config.idleAfter = 1800"))
+    }
 }

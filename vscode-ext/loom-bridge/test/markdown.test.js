@@ -316,34 +316,40 @@ test('WPBV-03: extension.js avoids eager onDidOpenTextDocument prepareLinks and 
   assert.doesNotMatch(src, /onDidOpenTextDocument\([^)]*\)\s*=>\s*\{[^}]*prepareLinks/, 'no eager prepareLinks on plain Markdown opens');
   assert.match(src, /if \(msg\.markdown\) await prepareLinks\(msg\.path\);/, 'openFile still pre-warms Markdown previews');
 
-  // Verify evictDocCaches and 64-entry LRU cap directly.
+  // Verify evictDocCaches and 512-entry LRU cap directly.
   const Module = require('node:module');
   const origLoad = Module._load;
   Module._load = (request, parent, isMain) => (request === 'vscode' ? {} : origLoad(request, parent, isMain));
-  let caches;
+  let ext;
   try {
     delete require.cache[require.resolve('../extension')];
-    caches = require('../extension')._docCaches;
+    ext = require('../extension');
   } finally {
     Module._load = origLoad;
   }
-  assert.equal(caches.MAX_DOC_CACHE, 64);
-  for (let i = 0; i < 80; i++) {
+  const caches = ext._docCaches;
+  assert.equal(caches.MAX_DOC_CACHE, 512);
+  assert.equal(caches.MAX_OUTLINES, 512);
+  assert.equal(ext._limits.MAX_SELECTION, 64 * 1024, 'selection safety cap preserved');
+  assert.equal(ext._limits.MAX_DOCUMENT, 5 * 1024 * 1024, 'document safety cap preserved');
+  for (let i = 0; i < 530; i++) {
     const p = `/doc/${i}.md`;
     caches.lruSet(caches.writers, p, { w: null, at: i });
     caches.lruSet(caches.drifts, p, { named: false, files: new Map(), at: i });
     caches.lruSet(caches.symbolSets, p, { hits: new Map(), at: i });
   }
-  assert.equal(caches.writers.size, 64, 'writers Map bounded at 64 entries');
-  assert.equal(caches.drifts.size, 64, 'drifts Map bounded at 64 entries');
-  assert.equal(caches.symbolSets.size, 64, 'symbolSets Map bounded at 64 entries');
+  assert.equal(caches.writers.size, 512, 'writers Map bounded at 512 entries');
+  assert.equal(caches.drifts.size, 512, 'drifts Map bounded at 512 entries');
+  assert.equal(caches.symbolSets.size, 512, 'symbolSets Map bounded at 512 entries');
   assert.equal(caches.writers.has('/doc/0.md'), false, 'oldest entries evicted');
-  assert.equal(caches.writers.has('/doc/79.md'), true, 'newest entries kept');
+  assert.equal(caches.writers.has('/doc/17.md'), false, 'first 18 entries evicted');
+  assert.equal(caches.writers.has('/doc/18.md'), true, '512 newest entries kept');
+  assert.equal(caches.writers.has('/doc/529.md'), true, 'newest entries kept');
 
-  caches.evictDocCaches('/doc/79.md');
-  assert.equal(caches.writers.has('/doc/79.md'), false, 'evictDocCaches clears writers');
-  assert.equal(caches.drifts.has('/doc/79.md'), false, 'evictDocCaches clears drifts');
-  assert.equal(caches.symbolSets.has('/doc/79.md'), false, 'evictDocCaches clears symbolSets');
+  caches.evictDocCaches('/doc/529.md');
+  assert.equal(caches.writers.has('/doc/529.md'), false, 'evictDocCaches clears writers');
+  assert.equal(caches.drifts.has('/doc/529.md'), false, 'evictDocCaches clears drifts');
+  assert.equal(caches.symbolSets.has('/doc/529.md'), false, 'evictDocCaches clears symbolSets');
 });
 
 test('WPBV-04: markdown-preview.js loads mermaid lazily, caches SVGs per theme/source, skips caching errors, and markdown-pdf.js reads mermaid.min.js lazily', async (t) => {
@@ -478,6 +484,31 @@ test('WPBV-04: markdown-preview.js loads mermaid lazily, caches SVGs per theme/s
   withDiagrams.fireUpdate();
   await withDiagrams.sandbox.loomMarkdownReady;
   assert.equal(withDiagrams.renderedSources.length, 5, 'invalid syntax is never cached');
+
+  // (c2) Mermaid SVG cache retains up to 256 distinct diagrams before evicting the oldest.
+  const largeCache = createPreviewHarness([]);
+  const batch = Array.from({ length: 256 }, (_, i) => `graph LR\nN${i}-->M${i}`);
+  largeCache.setBlocks(batch);
+  largeCache.fireUpdate();
+  await largeCache.sandbox.loomMarkdownReady;
+  assert.equal(largeCache.renderedSources.length, 256, 'all 256 distinct diagrams render once');
+
+  // Re-showing diagram #0 hits the cache synchronously without re-rendering.
+  largeCache.setBlocks([batch[0]]);
+  largeCache.fireUpdate();
+  assert.equal(largeCache.getBlocks()[0].dataset.rendered, 'true', 'diagram #0 still cached at 256 entries');
+  await largeCache.sandbox.loomMarkdownReady;
+  assert.equal(largeCache.renderedSources.length, 256, 'no re-render for cached 256-entry hit');
+
+  // Adding a 257th diagram evicts the LRU entry (batch[1], since batch[0] was just touched).
+  largeCache.setBlocks(['graph LR\nEXTRA-->END']);
+  largeCache.fireUpdate();
+  await largeCache.sandbox.loomMarkdownReady;
+  assert.equal(largeCache.renderedSources.length, 257);
+  largeCache.setBlocks([batch[1]]);
+  largeCache.fireUpdate();
+  await largeCache.sandbox.loomMarkdownReady;
+  assert.equal(largeCache.renderedSources.length, 258, 'oldest LRU diagram evicted once cache exceeds 256');
 
   // (d) serveDocument does not read mermaid.min.js until explicitly requested over HTTP.
   _resetMermaidCache();

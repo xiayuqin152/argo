@@ -174,15 +174,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// MAC-11: every window gives back what the plan lists for the level;
-    /// critical also ends the windows MAC-10 keeps hidden.
+    /// sustained critical also ends the windows MAC-10 keeps hidden.
     private func relieveMemory(_ level: MemoryPressureLevel) {
+        let reliefs = MemoryPressurePlan.reliefs(level)
+        guard !reliefs.isEmpty else { return }
         var released = [main?.relieveMemory(level) ?? ""].filter { !$0.isEmpty }
-        if MemoryPressurePlan.reliefs(level).contains(.releaseHiddenWindows) {
+        if reliefs.contains(.releaseHiddenWindows) {
             let hidden = [main].compactMap { $0 }.filter(\.retainedHidden)
             hidden.forEach { $0.endRetention() }
             if !hidden.isEmpty { released.append("\(hidden.count) 个已关闭但暂留的窗口") }
         }
-        if level != .normal { MemoryPressureCenter.record(level, released: released.joined(separator: "、")) }
+        if level == .critical { MemoryPressureCenter.record(level, released: released.joined(separator: "、")) }
     }
 
     /// Opens the window, or brings the existing one forward. There is exactly one:

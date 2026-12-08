@@ -1944,9 +1944,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func sleepCheck() { sleepTabs(hiddenFor: BrowserSleep.idleLimit) }
 
-    /// Tabs hidden for `limit` begin to sleep; MAC-11 memory pressure asks
-    /// with a shorter limit, through the same holds and capture. Returns how
-    /// many began.
+    /// Tabs hidden for `limit` begin to sleep, through the same holds and
+    /// capture. Returns how many began.
     @discardableResult
     func sleepTabs(hiddenFor limit: Double) -> Int {
         guard !closed else { return 0 }

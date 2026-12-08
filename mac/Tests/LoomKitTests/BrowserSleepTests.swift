@@ -25,10 +25,12 @@ final class BrowserSleepTests: XCTestCase {
         XCTAssertNil(BrowserSleep.hold(.init()), "nothing holds a clean, unused tab")
     }
 
-    func testDueExactlyAtThirtyMinutesHidden() {
+    func testDueExactlyAtThreeHoursHidden() {
+        XCTAssertEqual(BrowserSleep.idleLimit, 3 * 60 * 60)
         var book = BrowserSleepBook()
         book.hidden("t", now: 100)
         book.hidden("t", now: 900)  // repeated layouts do not restart the clock
+        XCTAssertEqual(book.due(now: 100 + 30 * 60), [], "30 minutes hidden must not sleep")
         XCTAssertEqual(book.due(now: 100 + limit - 0.001), [])
         XCTAssertEqual(book.due(now: 100 + limit), ["t"])
     }
