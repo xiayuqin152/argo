@@ -16,12 +16,13 @@ export function onSleepState(fn) {
 }
 
 // Settings › 浏览器 row; null without shell state (an older shell).
-export function sleepSettingsRow() {
+export function sleepSettingsRow(performanceMode = 'high') {
   const state = sleepState();
   if (!state) return null;
   const label = '长时间未显示的网页休眠';
+  const idleText = performanceMode === 'eco' ? '30 分钟' : '3 小时';
   const flip = () => setSleep(!state.enabled);
-  return h('div.set-row', h('div.lbl', label, h('small', '30 分钟没显示、Agent 没在用、没有下载/对话框/未提交的输入时释放网页进程；再次打开会重新加载')),
+  return h('div.set-row', h('div.lbl', label, h('small', `${idleText}没显示、Agent 没在用、没有下载/对话框/未提交的输入时释放网页进程；再次打开会重新加载`)),
     h('div.switch', { role: 'switch', tabindex: '0', 'aria-checked': state.enabled ? 'true' : 'false', 'aria-label': label,
       dataset: { key: 'browserSleep' }, onclick: flip,
       onkeydown: (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(); } } }, h('span.knob')));

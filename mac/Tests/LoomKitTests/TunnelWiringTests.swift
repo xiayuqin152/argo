@@ -349,12 +349,15 @@ extension TunnelWiringTests {
         XCTAssertTrue(callbackBody.contains("guard !closed else { return }"))
     }
 
-    func testWarmPoolKeepsHighSpecIdleTargetIdleAfterAndMaxAge() throws {
-        let warm = try LoomSource.slice(source, from: "private lazy var warmPool:", to: "private var control:")
+    func testWarmPoolFollowsPerformanceModeAndSupportsLiveUpdate() throws {
+        let warmCfg = try LoomSource.slice(source, from: "private func warmPoolConfig(for mode: PerformanceMode)", to: "private var control:")
         XCTAssertTrue(source.contains("public static let warmStreams = 8"))
-        XCTAssertTrue(warm.contains("config.target = Self.warmStreams"))
-        XCTAssertTrue(warm.contains("config.maxAge = 150"))
-        XCTAssertTrue(warm.contains("config.idleTarget = 6"))
-        XCTAssertTrue(warm.contains("config.idleAfter = 1800"))
+        XCTAssertTrue(warmCfg.contains("config.target = Self.warmStreams"))
+        XCTAssertTrue(warmCfg.contains("config.maxAge = mode.warmPoolMaxAge"))
+        XCTAssertTrue(warmCfg.contains("config.idleTarget = mode.warmPoolIdleTarget"))
+        XCTAssertTrue(warmCfg.contains("config.idleAfter = mode.warmPoolIdleAfter"))
+        XCTAssertTrue(source.contains("public func setPerformanceMode(_ mode: PerformanceMode)"))
+        XCTAssertTrue(source.contains("self.forwardTable.idleTimeout = mode.portForwardIdleTimeout"))
+        XCTAssertTrue(source.contains("self.warmPool.updateConfig(self.warmPoolConfig(for: mode))"))
     }
 }

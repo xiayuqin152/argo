@@ -10,11 +10,15 @@ import LoomKit
 @MainActor
 final class MemoryPressureCenter {
     static let shared = MemoryPressureCenter()
-    private var gate = MemoryPressureGate()
+    private var gate = MemoryPressureGate(mode: PerformanceModeCenter.shared.mode)
     private var criticalTimer: Timer?
     var level: MemoryPressureLevel { gate.effectiveLevel }
     private var source: DispatchSourceMemoryPressure?
     var onPressure: ((MemoryPressureLevel) -> Void)?
+
+    func setPerformanceMode(_ mode: PerformanceMode) {
+        apply(gate.setMode(mode, liveLevel: Self.currentSystemLevel))
+    }
 
     func start() {
         guard source == nil else { return }
@@ -77,6 +81,8 @@ final class MemoryPressureCenter {
             criticalTimer?.invalidate()
             criticalTimer = nil
         case .emit(let effective):
+            criticalTimer?.invalidate()
+            criticalTimer = nil
             onPressure?(effective)
         }
     }

@@ -13,17 +13,36 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	termvt "github.com/charmbracelet/x/vt"
+
+	"loom/internal/perfmode"
 )
 
 // maxAltScreenIncrementalBytes caps how many bytes an alt-screen emulator
-// processes incrementally before rebuilding from the 4 MiB replay buffer, since
+// processes incrementally before rebuilding from the replay buffer, since
 // SetScrollbackSize only bounds the main screen's scrollback.
-const maxAltScreenIncrementalBytes = 64 << 20
+const (
+	maxAltScreenIncrementalBytes    = 64 << 20
+	ecoMaxAltScreenIncrementalBytes = 4 << 20
+	defaultCachedScreenEmulators    = 64
+	ecoCachedScreenEmulators        = 4
+)
 
 // maxCachedScreenEmulators bounds how many live terminals simultaneously pin a
 // VT emulator (~4.5 MiB each due to the 4 MiB ANSI parser data buffer) in memory,
-// keeping active terminals incremental without LRU thrashing (capped at ~288 MiB).
-var maxCachedScreenEmulators = 64
+// keeping active terminals incremental without LRU thrashing (capped at ~288 MiB
+// in high mode, ~18 MiB in ARGO_PERFORMANCE_MODE=eco).
+var maxCachedScreenEmulators = defaultCachedScreenEmulators
+
+func effectiveAltScreenIncrementalBytes() int64 {
+	return perfmode.Pick(int64(maxAltScreenIncrementalBytes), int64(ecoMaxAltScreenIncrementalBytes))
+}
+
+func effectiveCachedScreenEmulators() int {
+	if maxCachedScreenEmulators == defaultCachedScreenEmulators {
+		return perfmode.Pick(defaultCachedScreenEmulators, ecoCachedScreenEmulators)
+	}
+	return maxCachedScreenEmulators
+}
 
 // maxPooledScreenCells caps the high-water cell count of emulators retained in
 // screenEmuPool so unusually large panes are discarded after use.
@@ -122,7 +141,7 @@ func screenCacheTouch(st *terminalScreen) []*terminalScreen {
 		copy(screenEmuCache.order[1:], screenEmuCache.order[:len(screenEmuCache.order)-1])
 		screenEmuCache.order[0] = st
 	}
-	limit := maxCachedScreenEmulators
+	limit := effectiveCachedScreenEmulators()
 	if limit < 1 {
 		limit = 1
 	}
@@ -816,7 +835,7 @@ func (t *terminal) screen() Screen {
 	}
 
 	hasResizeSince := t.vt != nil && len(t.vt.sizes) > 0 && t.vt.sizes[len(t.vt.sizes)-1].Offset > st.end
-	if st.emu != nil && st.cols == cols && st.rows == rows && st.end >= start && st.end < end && !hasResizeSince && (!st.emu.IsAltScreen() || st.fedBytes < maxAltScreenIncrementalBytes) {
+	if st.emu != nil && st.cols == cols && st.rows == rows && st.end >= start && st.end < end && !hasResizeSince && (!st.emu.IsAltScreen() || st.fedBytes < effectiveAltScreenIncrementalBytes()) {
 		readStart, readLen := st.end, int(end-st.end)
 		t.replay.RLock()
 		t.mu.Unlock()

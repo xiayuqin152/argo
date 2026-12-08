@@ -1,13 +1,15 @@
 // E-02 / FT65-01 / WEB-01: which hidden editor iframes to unload. A live iframe
 // is one running workbench in the page and one extension host on the dev
-// machine. Timed idle eviction is disabled by default (`idleMs: Infinity`); a
-// hidden clean iframe is unloaded only beyond the `maxHidden` most recently
-// shown clean ones (or when a caller explicitly supplies a finite `idleMs`),
-// while manual 「释放后台的」 remains available on demand. The shown frame,
-// frames with a review open, and frames whose window reports unsaved changes or
-// cannot say are never unloaded and do not count. E-01 makes a reopened frame
-// restore its editors. Pure so node --test can cover it.
-export const EDITOR_UNLOAD = { idleMs: Infinity, maxHidden: 16 };
+// machine. Timed idle eviction is controlled by performanceMode (high default:
+// {idleMs: Infinity, maxHidden: 16}; eco: {idleMs: 10m, maxHidden: 3}), while
+// manual 「释放后台的」 remains available on demand. The shown frame, frames
+// with a review open, and frames whose window reports unsaved changes or cannot
+// say are never unloaded and do not count. E-01 makes a reopened frame restore
+// its editors. Pure so node --test can cover it.
+import { DEFAULT_PERFORMANCE_MODE, performanceProfile } from './performance-model.js';
+
+export const EDITOR_UNLOAD = performanceProfile(DEFAULT_PERFORMANCE_MODE).editorUnload;
+export const editorUnloadPolicy = (mode = DEFAULT_PERFORMANCE_MODE) => performanceProfile(mode).editorUnload;
 
 const hiddenLive = (frames) => frames.filter((f) => f.live && !f.shown && !f.review);
 

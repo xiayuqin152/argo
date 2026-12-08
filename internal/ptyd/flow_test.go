@@ -205,7 +205,7 @@ func TestFloodSlowClientsStayFastClientUnaffected(t *testing.T) {
 	again.mu.Lock()
 	defer again.mu.Unlock()
 	snap := again.snapshot()
-	if snap.Resume || snap.Offset <= size-ReplaySize || again.sinceSnap > ReplaySize {
+	if snap.Resume || snap.Offset <= size-int64(ReplaySize) || again.sinceSnap > int64(ReplaySize) {
 		t.Fatalf("reattach snapshot %+v, %d bytes", snap, again.sinceSnap)
 	}
 	if !bytes.HasPrefix(again.tail, []byte("xxxx")) || !bytes.HasSuffix(bytes.TrimRight(again.tail, "\r\n"), []byte("FLOOD-DONE")) {
@@ -753,7 +753,7 @@ func TestRealPTYExitWithoutSafeCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for read := int64(0); read < ReplaySize; {
+	for read := int64(0); read < int64(ReplaySize); {
 		data, ev, err := warm.Next()
 		if err != nil {
 			t.Fatal(err)

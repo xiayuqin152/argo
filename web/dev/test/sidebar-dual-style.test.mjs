@@ -410,15 +410,18 @@ test('command palette registers toggleSidebarStyle and Part A/C caps & tokens ma
   const mainSrc = read('js/main.js');
   assert.match(mainSrc, /C\('toggleSidebarStyle',\s*'切换侧边栏风格（Persona \/ 经典）'/);
 
-  // Part A caps
+  // Part A caps (backed by performance-model.js default high profile)
   assert.equal(MAX_EDITOR_TABS, 32);
   assert.equal(MAX_EDITOR_FRAMES, 24);
   const quickOpenSrc = read('js/quick-open.js');
-  assert.match(quickOpenSrc, /export const LIST_TTL = 300000;/);
-  assert.match(quickOpenSrc, /export const CACHE_MAX = 128;/);
+  assert.match(quickOpenSrc, /export const LIST_TTL = performanceProfile\(DEFAULT_PERFORMANCE_MODE\)\.quickOpen\.listTtlMs;/);
+  assert.match(quickOpenSrc, /export const CACHE_MAX = performanceProfile\(DEFAULT_PERFORMANCE_MODE\)\.quickOpen\.cacheMax;/);
 
-  // Part A WebGL pressure handler: no shrink on .warning, shrink on .critical to half (6)
-  assert.match(terminalSource, /webglPool\.setMax\(level === 'critical' \? Math\.min\(WEBGL_MAX, Math\.max\(shown, Math\.ceil\(WEBGL_MAX \/ 2\)\)\) : WEBGL_MAX\)/);
+  // Part A WebGL pressure handler: profile-driven via webglPressureBudget
+  assert.match(terminalSource, /webglPool\.setMax\(webglPressureBudget\(level,\s*\{\s*mode,\s*shown\s*\}\)\);/);
+  const chatCss = read('css/agent-chat.css');
+  assert.match(chatCss, /\.agent-chat\s*\{[^}]*background:\s*var\(--chat-surface\);/);
+  assert.match(chatCss, /\.chat-dock\s*\{[^}]*background:\s*var\(--chat-surface\);/);
 
   // Part C: redundant trailing .bell removed from Agent tabs carrying .st, kept only for plain-shell EX1-06 tabs (!st)
   assert.doesNotMatch(terminalSource, /isUnread \? icon\('bell', 'bell'\)/);

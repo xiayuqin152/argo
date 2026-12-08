@@ -128,6 +128,7 @@ import { installRegionKeys, nextRegion, regionOf } from './regions.js';
 import { isImeOwned } from './ime.js';
 import { initPorts } from './ports.js';
 import { initAppearance } from './appearance.js';
+import { initPerformanceMode } from './performance-mode.js';
 import { initTermScheme } from './term-scheme.js';
 import { applyGitStatus, gitErrorText } from './git-status.js';
 import { errorLine } from './error-model.js';
@@ -145,6 +146,7 @@ recordPageMain(import.meta.url);
 if (inNativeShell() && isMac) document.documentElement.classList.add('loom-mac');
 // 界面外观 (data-theme) before any pane builds, so terminals start on the right scheme.
 initAppearance();
+initPerformanceMode();
 initTermScheme();
 const titlebar = h('div#titlebar', { 'aria-hidden': 'true' });
 setToastWhere(() => (app.ws ? titlebar.textContent : ''));

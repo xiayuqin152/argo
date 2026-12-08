@@ -677,7 +677,7 @@ func (t *terminal) allStoppedLocked() bool {
 		if !c.flow || c.gone || c.stalled {
 			continue
 		}
-		if !c.blocked && t.replay.End()-c.pos < ReplaySize/2 {
+		if !c.blocked && t.replay.End()-c.pos < int64(ReplaySize/2) {
 			return false
 		}
 		stopped = true

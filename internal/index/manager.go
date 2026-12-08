@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"loom/internal/perfmode"
 )
 
 // Options configures a Manager. Zero values select the defaults.
@@ -127,7 +129,7 @@ func NewManager(opts Options) (*Manager, error) {
 		opts.HeadCheckInterval = 2 * time.Second
 	}
 	if opts.IdleTimeout <= 0 {
-		opts.IdleTimeout = 24 * time.Hour
+		opts.IdleTimeout = perfmode.Pick(24*time.Hour, 30*time.Minute)
 	}
 	if opts.MaxGenerated <= 0 {
 		opts.MaxGenerated = 20000

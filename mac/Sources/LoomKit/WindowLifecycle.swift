@@ -35,18 +35,27 @@ public enum WindowPlacement {
 /// terminal reconnects). The window still ends after `keep`, on sustained
 /// critical memory pressure, on Quit and on 「重新载入」.
 public enum WindowRetention {
-    /// Twenty-four hours: keep a hidden non-fullscreen window resident across
-    /// normal work sessions so reopening it never forces a cold reload.
-    public static let keep: TimeInterval = 24 * 60 * 60
+    /// Default retention duration (`.high`: 24 hours; `.eco`: 10 minutes).
+    public static let keep: TimeInterval = PerformanceMode.default.windowRetentionKeep
+
+    public static func keep(for mode: PerformanceMode) -> TimeInterval {
+        mode.windowRetentionKeep
+    }
 
     public enum CloseAction: Equatable { case hide, close }
 
     /// `forced`: the shell itself closes it (Quit, host removed, rebuild,
     /// retention ended). A full-screen window owns its own Space; hiding it
     /// would leave an empty Space behind, so it closes as before. A page that
-    /// never loaded has nothing worth keeping. Transient `.warning` memory
-    /// pressure does not force-close the window; only `.critical` does.
-    public static func onClose(forced: Bool, fullScreen: Bool, pageLoaded: Bool, memoryPressure: MemoryPressureLevel) -> CloseAction {
-        forced || fullScreen || !pageLoaded || memoryPressure == .critical ? .close : .hide
+    /// never loaded has nothing worth keeping. In `.high` mode transient
+    /// `.warning` pressure hides normally (only `.critical` closes); in `.eco`
+    /// mode any non-normal pressure closes immediately.
+    public static func onClose(forced: Bool, fullScreen: Bool, pageLoaded: Bool,
+                               memoryPressure: MemoryPressureLevel,
+                               mode: PerformanceMode = .default) -> CloseAction {
+        let pressureClose = mode.closeHiddenWindowOnWarning
+            ? memoryPressure != .normal
+            : memoryPressure == .critical
+        return forced || fullScreen || !pageLoaded || pressureClose ? .close : .hide
     }
 }

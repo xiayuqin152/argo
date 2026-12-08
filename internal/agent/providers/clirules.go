@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"loom/internal/agent/model"
+	"loom/internal/perfmode"
 )
 
 // CLIRuleSet is the declarative rule table extensions contribute via
@@ -849,10 +850,31 @@ type clirulesInstanceCmdCacheEntry struct {
 	cachedBytes     int64
 }
 
-var (
-	clirulesMaxInstanceCmdCacheEntries = 1024
-	clirulesMaxInstanceCmdCacheBytes   = int64(256 << 20)
+const (
+	defaultCLIRulesMaxInstanceCmdEntries = 1024
+	ecoCLIRulesMaxInstanceCmdEntries     = 128
+	defaultCLIRulesMaxInstanceCmdBytes   = int64(256 << 20)
+	ecoCLIRulesMaxInstanceCmdBytes       = int64(64 << 20)
 )
+
+var (
+	clirulesMaxInstanceCmdCacheEntries = defaultCLIRulesMaxInstanceCmdEntries
+	clirulesMaxInstanceCmdCacheBytes   = defaultCLIRulesMaxInstanceCmdBytes
+)
+
+func effectiveCLIRulesMaxInstanceCmdCacheEntries() int {
+	if clirulesMaxInstanceCmdCacheEntries == defaultCLIRulesMaxInstanceCmdEntries {
+		return perfmode.Pick(defaultCLIRulesMaxInstanceCmdEntries, ecoCLIRulesMaxInstanceCmdEntries)
+	}
+	return clirulesMaxInstanceCmdCacheEntries
+}
+
+func effectiveCLIRulesMaxInstanceCmdCacheBytes() int64 {
+	if clirulesMaxInstanceCmdCacheBytes == defaultCLIRulesMaxInstanceCmdBytes {
+		return perfmode.Pick(defaultCLIRulesMaxInstanceCmdBytes, ecoCLIRulesMaxInstanceCmdBytes)
+	}
+	return clirulesMaxInstanceCmdCacheBytes
+}
 
 var clirulesInstanceCmdCache = struct {
 	mu         sync.Mutex
@@ -862,11 +884,11 @@ var clirulesInstanceCmdCache = struct {
 }{byPath: map[string]*clirulesInstanceCmdCacheEntry{}}
 
 func clirulesEvictInstanceCmdCacheLocked(keep *clirulesInstanceCmdCacheEntry) {
-	maxEntries := clirulesMaxInstanceCmdCacheEntries
+	maxEntries := effectiveCLIRulesMaxInstanceCmdCacheEntries()
 	if maxEntries < 1 {
 		maxEntries = 1
 	}
-	maxBytes := clirulesMaxInstanceCmdCacheBytes
+	maxBytes := effectiveCLIRulesMaxInstanceCmdCacheBytes()
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -909,7 +931,7 @@ func (e *clirulesInstanceCmdCacheEntry) syncCachedBytes(next int64) {
 	e.cachedBytes = next
 	clirulesInstanceCmdCache.mu.Lock()
 	if e.elem != nil {
-		maxBytes := clirulesMaxInstanceCmdCacheBytes
+		maxBytes := effectiveCLIRulesMaxInstanceCmdCacheBytes()
 		if maxBytes < 0 {
 			maxBytes = 0
 		}

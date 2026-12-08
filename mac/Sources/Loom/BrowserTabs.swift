@@ -1942,7 +1942,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             unsaved: unsaved)
     }
 
-    private func sleepCheck() { sleepTabs(hiddenFor: BrowserSleep.idleLimit) }
+    private func sleepCheck() {
+        sleepTabs(hiddenFor: BrowserSleep.idleLimit(for: PerformanceModeCenter.shared.mode))
+    }
+
+    func applyPerformanceMode(_ mode: PerformanceMode) {
+        darkMode.applyPerformanceMode(mode)
+        if sleepSettings.enabled {
+            sleepTabs(hiddenFor: BrowserSleep.idleLimit(for: mode))
+        }
+    }
 
     /// Tabs hidden for `limit` begin to sleep, through the same holds and
     /// capture. Returns how many began.

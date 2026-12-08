@@ -8,7 +8,8 @@ import Foundation
 /// Times are uptime seconds (the shell's clock for every browser timer), so a
 /// Mac asleep does not count as "not shown".
 public enum BrowserSleep {
-    public static let idleLimit: Double = 3 * 60 * 60
+    public static let idleLimit: Double = PerformanceMode.default.browserSleepIdleLimit
+    public static func idleLimit(for mode: PerformanceMode) -> Double { mode.browserSleepIdleLimit }
     /// How often the shell looks for tabs that crossed the limit.
     public static let checkInterval: Double = 60
 

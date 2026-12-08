@@ -20,6 +20,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
+	"loom/internal/perfmode"
 	"loom/internal/ptyd"
 )
 
@@ -367,9 +368,21 @@ func (h *agentHub) lockManifest(path string, fn func() error) error {
 	return h.withManifest(filepath.Base(filepath.Dir(path)), fn)
 }
 
+const (
+	defaultClosedCachedRuns = 64
+	ecoClosedCachedRuns     = 0
+)
+
 // maxClosedCachedRuns bounds how many recently accessed closed/historical runs
 // stay cached in agentHub.runs after their terminal leaves keep.
-var maxClosedCachedRuns = 64
+var maxClosedCachedRuns = defaultClosedCachedRuns
+
+func effectiveClosedCachedRuns() int {
+	if maxClosedCachedRuns == defaultClosedCachedRuns {
+		return perfmode.Pick(defaultClosedCachedRuns, ecoClosedCachedRuns)
+	}
+	return maxClosedCachedRuns
+}
 
 func (h *agentHub) forget(keep map[string]bool) {
 	h.mu.Lock()
@@ -445,7 +458,7 @@ func (h *agentHub) prune(keep map[string]bool) {
 			delete(h.follow, run)
 		}
 	}
-	limit := maxClosedCachedRuns
+	limit := effectiveClosedCachedRuns()
 	if limit < 0 {
 		limit = 0
 	}

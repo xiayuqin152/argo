@@ -11,13 +11,13 @@ import { apiFor, SLOW_READ_TIMEOUT_MS } from './api.js';
 import { app, ensureEditorTabs, newEditorTabID, saveUi, refreshProjectViews, focusRef, stillFocused } from './state.js';
 import { navigationIntent } from './navigation.js';
 import { activeHostID, clientFor, pageHostID, pageOrigin } from './host-client.js';
-import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES } from './layout-model.js';
+import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES, editorLimits } from './layout-model.js';
 import { contextRoots, contextLabel, rootKey, editorUsesAllRoots, editorTabForPath } from './contexts.js';
 import { expectWindow, expectWindowPending, clearExpectedWindow, expectedWindowID, sendToCode, onBridge, onWindowsChange, connectionForScope } from './vsbridge.js';
 import { editorFrameURL, EditorSessions } from './editor-origin.js';
 import { inNativeShell } from './bridge.js';
 import { hostView } from './hosts.js';
-import { planUnload, nextUnloadAt, releaseOrder, EDITOR_UNLOAD } from './editor-unload-model.js';
+import { planUnload, nextUnloadAt, releaseOrder, EDITOR_UNLOAD, editorUnloadPolicy } from './editor-unload-model.js';
 import { toast, pickFolder, contextMenu, noProjectState, toastError } from './ui.js';
 import { registerRelease } from './release-background.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
@@ -219,8 +219,27 @@ onWindowsChange(() => {
     f.window = c.window; f.host ||= c.host;
   }
 });
-let unloadPolicy = EDITOR_UNLOAD, unloadTimer = 0, unloading = false;
-export function setUnloadPolicy(p) { unloadPolicy = { ...EDITOR_UNLOAD, ...p }; scheduleUnload(); } // e2e only
+const resolveUnloadPolicy = () => {
+  const p = typeof editorUnloadPolicy === 'function' ? editorUnloadPolicy(app.settings?.performanceMode) : null;
+  return p && typeof p.maxHidden === 'number' ? p : EDITOR_UNLOAD;
+};
+let customUnloadPolicy = null;
+let unloadPolicy = resolveUnloadPolicy();
+let unloadTimer = 0, unloading = false;
+export function setUnloadPolicy(p) {
+  customUnloadPolicy = p ? { ...EDITOR_UNLOAD, ...p } : null;
+  unloadPolicy = customUnloadPolicy || resolveUnloadPolicy();
+  scheduleUnload();
+} // e2e only
+function syncUnloadPolicy() {
+  if (customUnloadPolicy) return;
+  const next = resolveUnloadPolicy();
+  if (next.idleMs === unloadPolicy.idleMs && next.maxHidden === unloadPolicy.maxHidden) return;
+  unloadPolicy = next;
+  scheduleUnload();
+}
+bus.on('performance-mode', syncUnloadPolicy);
+bus.on('settings', syncUnloadPolicy);
 const isLive = f => !!f.url && f.iframe.src !== 'about:blank';
 const shownAt = new Map(); // frameKey -> when its tab was last shown (outlives an unloaded frame)
 // BG103-01: frames this page unloaded after their window said nothing is
@@ -738,7 +757,9 @@ export function activateTab(id, { manual = true } = {}) {
 // frame cap, unload the least recently viewed clean frame. false when none.
 async function makeRoom(forTabCap) {
   const s = state(), ws = app.wsId;
-  const tabCap = typeof forTabCap === 'boolean' ? forTabCap : s.tabs.length >= MAX_EDITOR_TABS;
+  const limits = typeof editorLimits === 'function' ? editorLimits(app.settings?.performanceMode) : null;
+  const maxTabs = typeof limits?.tabs === 'number' ? limits.tabs : MAX_EDITOR_TABS;
+  const tabCap = typeof forTabCap === 'boolean' ? forTabCap : s.tabs.length >= maxTabs;
   const items = tabCap
     ? s.tabs.map(t => { const key = frameKey(activeHostID(), ws, t), f = frames.get(key), live = !!f && isLive(f); return { key, live, cleanUnloaded: !live && cleanUnloaded.has(key), shown: key === shown, review: reviews.has(key) || closing.has(key), lastShown: shownAt.get(key) || 0 }; })
     : unloadView().filter(v => v.live);
@@ -769,11 +790,13 @@ async function openTab(ctx, roots, { manual = true } = {}) {
   dismissed.delete(activeHostID()); // an explicit open is a new attempt
   const s = state();
   if (!s || !ctx || !allowed(app.ws, roots)) return null;
-  const frameCap = typeof MAX_EDITOR_FRAMES === 'number' ? MAX_EDITOR_FRAMES : MAX_EDITOR_TABS;
+  const limits = typeof editorLimits === 'function' ? editorLimits(app.settings?.performanceMode) : null;
+  const maxTabs = typeof limits?.tabs === 'number' ? limits.tabs : MAX_EDITOR_TABS;
+  const frameCap = typeof limits?.frames === 'number' ? limits.frames : (typeof MAX_EDITOR_FRAMES === 'number' ? MAX_EDITOR_FRAMES : MAX_EDITOR_TABS);
   let tab = s.tabs.find(t => t.context === ctx && sameFolders(t.roots, roots));
   if (!tab) {
-    if (s.tabs.length >= MAX_EDITOR_TABS && (!await makeRoom(true) || state() !== s)) {
-      toast(`最多保留 ${MAX_EDITOR_TABS} 个编辑器标签，没有能确认已保存、可以自动关掉的；请先关闭不用的标签`, 'warn'); return null;
+    if (s.tabs.length >= maxTabs && (!await makeRoom(true) || state() !== s)) {
+      toast(`最多保留 ${maxTabs} 个编辑器标签，没有能确认已保存、可以自动关掉的；请先关闭不用的标签`, 'warn'); return null;
     }
     if (frames.size >= frameCap && (!await makeRoom(false) || state() !== s)) {
       toast(`最多保留 ${frameCap} 个同时运行的编辑器窗口，没有能确认已保存、可以自动释放的；请先关闭不用的标签`, 'warn'); return null;
@@ -901,7 +924,10 @@ async function ensureFrame(tab, ws = app.wsId) {
     await f.ready;
     return frames.get(key) === f ? f : null;
   }
-  const frameCap = typeof MAX_EDITOR_FRAMES === 'number' ? MAX_EDITOR_FRAMES : MAX_EDITOR_TABS;
+  const limits = typeof editorLimits === 'function' ? editorLimits(app.settings?.performanceMode) : null;
+  const frameCap = typeof limits?.frames === 'number'
+    ? limits.frames
+    : (typeof MAX_EDITOR_FRAMES === 'number' ? MAX_EDITOR_FRAMES : MAX_EDITOR_TABS);
   if (frames.size >= frameCap) {
     if (typeof makeRoom === 'function') await makeRoom(false);
     if (hostID !== activeHostID() || ws !== app.wsId || !hasEditor() || (typeof state === 'function' && !state()?.tabs.includes(tab))) return null;

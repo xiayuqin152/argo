@@ -33,6 +33,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/gitx"
+	"loom/internal/perfmode"
 	"loom/internal/sessions"
 	"loom/internal/workspace"
 )
@@ -40,11 +41,21 @@ import (
 var completeMaxFiles = 50000 // a var for tests
 
 const (
-	completeListTimeout  = 3 * time.Second
-	completeCacheTTL     = 30 * time.Second
-	completeCacheEntries = 64
-	completeRepoWorkers  = 4
+	completeListTimeout     = 3 * time.Second
+	completeCacheTTL        = 30 * time.Second
+	ecoCompleteCacheTTL     = 2 * time.Second
+	completeCacheEntries    = 64
+	ecoCompleteCacheEntries = 8
+	completeRepoWorkers     = 4
 )
+
+func effectiveCompleteCacheTTL() time.Duration {
+	return perfmode.Pick(completeCacheTTL, ecoCompleteCacheTTL)
+}
+
+func effectiveCompleteCacheEntries() int {
+	return perfmode.Pick(completeCacheEntries, ecoCompleteCacheEntries)
+}
 
 type completeCacheKey struct {
 	realCWD  string
@@ -169,7 +180,7 @@ func (c *completeListCache) listWith(ctx context.Context, cwd string, shallow bo
 
 	c.mu.Lock()
 	entry, ok := c.entries[key]
-	if ok && time.Since(entry.at) >= completeCacheTTL {
+	if ok && time.Since(entry.at) >= effectiveCompleteCacheTTL() {
 		ok = false
 	}
 	c.mu.Unlock()
@@ -201,7 +212,7 @@ func (c *completeListCache) listWith(ctx context.Context, cwd string, shallow bo
 				if c.entries == nil {
 					c.entries = make(map[completeCacheKey]completeCacheEntry)
 				}
-				if _, exists := c.entries[key]; !exists && len(c.entries) >= completeCacheEntries {
+				if _, exists := c.entries[key]; !exists && len(c.entries) >= effectiveCompleteCacheEntries() {
 					var oldestKey completeCacheKey
 					var oldestAt time.Time
 					first := true

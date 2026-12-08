@@ -25,7 +25,7 @@ type outputTimes []outputStamp
 
 func (ts *outputTimes) record(start, end int64, now time.Time) {
 	i := 0
-	for i < len(*ts) && ((*ts)[i].end <= end-ReplaySize || now.Sub((*ts)[i].at) >= fileGrantTTL) {
+	for i < len(*ts) && ((*ts)[i].end <= end-int64(ReplaySize) || now.Sub((*ts)[i].at) >= fileGrantTTL) {
 		i++
 	}
 	if i > 0 {

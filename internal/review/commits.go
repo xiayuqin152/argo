@@ -14,6 +14,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/gitx"
+	"loom/internal/perfmode"
 )
 
 // The commits a run made (FT87-01, docs/api.md「本趟提交」).
@@ -90,7 +91,19 @@ type reflogRead struct {
 	next    time.Time
 }
 
-var maxReflogCache = 1024
+const (
+	defaultReflogCache = 1024
+	ecoReflogCache     = 128
+)
+
+var maxReflogCache = defaultReflogCache
+
+func effectiveReflogCache() int {
+	if maxReflogCache == defaultReflogCache {
+		return perfmode.Pick(defaultReflogCache, ecoReflogCache)
+	}
+	return maxReflogCache
+}
 
 // reflogAction maps a reflog subject ("commit (amend): msg") to the kinds a
 // run's commits are; ok false for checkouts, resets, rebases, fast-forwards…
@@ -221,7 +234,7 @@ func readReflog(ctx context.Context, repo, gitDir string) (reflogRead, error) {
 			existing.log = read
 			reflogs.order.MoveToFront(existing.elem)
 		} else {
-			limit := maxReflogCache
+			limit := effectiveReflogCache()
 			if limit < 1 {
 				limit = 1
 			}

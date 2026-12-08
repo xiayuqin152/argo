@@ -132,8 +132,12 @@ public enum ShellCapability {
     /// the shell owns auto/on/off and one per-window-scoped IOPM assertion.
     public static let keepAwake = "agent.keepawake"
 
+    /// Settings › 终端与显示 「性能模式」: `performanceMode` messages carry
+    /// high or eco and the shell pushes its persisted mode on load.
+    public static let performanceMode = "performance.mode"
+
     public static let all = [browserFind, browserZoom, browserHistory, appUpdate, appUpdateCheck, deviceTools, localPorts, hostMetricsRequest, layoutPatch, agentNotify, agentNotifySound,
                              clipboardWrite, clipboardImage, pageState, screenCapture, browserDownloads, browserReopen,
                              fileDownload, away, browserProblems, fileDownloadDir, configTransfer, diagBundle, presentation,
-                             browserQuote, attentionNext, pastedPath, hostsManage, shortcutOverrides, openInApps, browserDark, browserDarkAppearance, appearance, keepAwake]
+                             browserQuote, attentionNext, pastedPath, hostsManage, shortcutOverrides, openInApps, browserDark, browserDarkAppearance, appearance, keepAwake, performanceMode]
 }

@@ -12,6 +12,7 @@ import { isNotifySound, isNotifyVolume } from './notify-bridge-model.js';
 import { validateSpec } from './shortcuts-model.js';
 import { BROWSER_DARK_MODES, browserDarkMigrate, validBrowserDarkExceptions } from './browser-dark-model.js';
 import { validAppearance } from './appearance-model.js';
+import { validPerformanceMode } from './performance-model.js';
 import { validTermTheme } from './terminal-themes.js';
 
 export const FORMAT = 'argo-config';
@@ -27,6 +28,7 @@ export const PAGE_SETTINGS = Object.freeze({
   termLineHeight: { label: '终端行距', ok: (v) => Number.isFinite(v) && v >= 0.8 && v <= 3 },
   termMinContrast: { label: '自动提亮看不清的文字', ok: (v) => typeof v === 'boolean' },
   uiAppearance: { label: '界面外观', ok: validAppearance },
+  performanceMode: { label: '性能模式', ok: validPerformanceMode },
   termThemeDark: { label: '暗色时的终端配色', ok: (v) => validTermTheme(v, 'dark') },
   termThemeLight: { label: '亮色时的终端配色', ok: (v) => validTermTheme(v, 'light') },
   termFontFamily: { label: '终端字体', ok: (v) => typeof v === 'string' && normalizeFontFamily(v) === v },

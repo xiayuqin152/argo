@@ -234,9 +234,8 @@ final class BrowserDarkModeWiringTests: XCTestCase {
 
         let complete = try LoomSource.slice(dark, from: "didCompleteWithError error: Error?", to: "\n}\n")
         XCTAssertTrue(complete.contains("bytes.base64EncodedString()"), "encoding runs inside DarkFetchTask off @MainActor")
-        XCTAssertTrue(dark.contains("private static let cacheTTL: UInt64 = 1_800_000_000_000"))
-        XCTAssertTrue(dark.contains("private static let maxCacheEntries = 512"))
-        XCTAssertTrue(dark.contains("private static let maxCacheBytes = 128 * 1024 * 1024"))
+        XCTAssertTrue(dark.contains("BrowserDarkFetchCache<[String: Any]>(mode: PerformanceModeCenter.shared.mode)"))
+        XCTAssertTrue(dark.contains("fetchCache.apply(mode: mode, now: DispatchTime.now().uptimeNanoseconds)"))
     }
 
     func testOfficialDetectorAndDynamicSwitchStayInTheInjectedGlue() throws {

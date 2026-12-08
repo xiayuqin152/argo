@@ -123,6 +123,7 @@ export function setSidebarStyle(next) {
 export function toggleSidebarStyle() {
   return setSidebarStyle(sidebarStyle === 'persona' ? 'classic' : 'persona');
 }
+bus.on('sidebar-style-request', (next) => { setSidebarStyle(next); });
 export function getStatusFilter() { return statusFilter; }
 export function setStatusFilter(next) {
   const value = sidebarStyle === 'persona' && ['all', 'unseen', 'working', 'attention', 'pinned'].includes(next) ? next : 'all';
