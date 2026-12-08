@@ -19,7 +19,18 @@ export function chatSourceFile(text, source, markdown = false) {
   }
   const token = globalThis.loomPathTokens.codePath(value);
   if (!token || /^[a-z][\w+.-]*:/i.test(token.path)) return null;
-  const path = resolveTermPath(token.path, source.cwd, '');
-  if (!path) return null;
-  return { hostID: source.hostID, ws: source.ws, ctx: source.ctx, terminal: source.terminal, path, line: line || token.line, column: token.col };
+  const isRelative = !token.path.startsWith('/') && !token.path.startsWith('~/');
+  const path = resolveTermPath(token.path, source.cwd, source.home || '');
+  if (!path && !isRelative) return null;
+  const result = {
+    hostID: source.hostID,
+    ws: source.ws,
+    ctx: source.ctx,
+    terminal: source.terminal,
+    path: path || '',
+    line: line || token.line,
+    column: token.col,
+  };
+  if (isRelative) result.relPath = token.path;
+  return result;
 }

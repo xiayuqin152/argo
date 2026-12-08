@@ -120,19 +120,33 @@ async function copyValue(text, done) {
 function inlineNodes(nodes, options) {
   const local = (text, children, markdown = false) => {
     const file = options?.openFile && chatSourceFile(text, options.source, markdown);
-    return file ? h('a.chat-source-link', { href: '#', title: `${file.path}${file.line ? ':' + file.line : ''}`, onclick: (e) => { e.preventDefault(); options.openFile(file); } }, ...children) : null;
+    const labelPath = file ? (file.path || file.relPath || '') : '';
+    return file ? h('a.chat-source-link', { href: '#', title: `${labelPath}${file.line ? ':' + file.line : ''}`, onclick: (e) => { e.preventDefault(); options.openFile(file); } }, ...children) : null;
   };
   return nodes.map((n) => {
     switch (n.type) {
       case 'code': {
         const chip = n.text.length > 0 && n.text.length <= 24 && !/\s/.test(n.text);
-        return h('code', chip ? { dataset: { chip: '' } } : null, local(n.text, [n.text]) || n.text);
+        const link = options?.inLink ? null : local(n.text, [n.text]);
+        if (link || !n.text || options?.inLink) return h('code', chip ? { dataset: { chip: '' } } : null, link || n.text);
+        const codeEl = h('code', {
+          dataset: chip ? { chip: '', copyCode: '' } : { copyCode: '' },
+          title: '点击复制',
+          onclick: (e) => {
+            if (e && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) return;
+            if (codeEl.closest?.('a')) return;
+            const sel = typeof document !== 'undefined' && typeof document.getSelection === 'function' ? document.getSelection() : null;
+            if (sel && !sel.isCollapsed && String(sel.toString?.() || '').trim()) return;
+            Promise.resolve(copyValue(n.text, '已复制')).then((ok) => { if (ok !== false) flashMdCopied(codeEl); });
+          },
+        }, n.text);
+        return codeEl;
       }
       case 'strong': return h('strong', ...inlineNodes(n.children, options));
       case 'em': return h('em', ...inlineNodes(n.children, options));
       case 'image': return markdownImageNode(n, options);
       case 'link': {
-        const children = inlineNodes(n.children);
+        const children = inlineNodes(n.children, { inLink: true });
         if (n.relative) return local(n.href, children, true) || h('span', { title: n.href }, ...children);
         return h('a', { href: n.href, rel: 'noopener noreferrer', target: '_blank', onclick: (e) => { e.preventDefault(); openExternal(n.href); } }, ...children);
       }

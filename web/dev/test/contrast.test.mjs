@@ -30,6 +30,31 @@ test('user message surface separates the dark bubble from page, text and code', 
   assert.match(chat, /\.chat-message\[data-role="user"\] \.chat-message-content \{[^}]*background: var\(--message-user-bg\)/);
   assert.match(chat, /\.chat-message \.sv-text pre \{[^}]*background: var\(--secondary\)/);
 });
+test('dark: chat Markdown emphasis tokens clear WCAG AA on chat-surface, user bubble, inline code and blockquote', () => {
+  const surface = tok('background');
+  const user = tok('message-user-bg');
+  const codeBg = mix(tok('foreground'), 0.07, tok('secondary'));
+  const userCodeBg = mix(surface, 0.28, user);
+  const codeHoverBg = mix(tok('chat-code-fg'), 0.10, tok('secondary'));
+  const userCodeHoverBg = mix(tok('chat-code-fg'), 0.08, tok('card'));
+  const copiedBg = mix(tok('agent-done'), 0.14, tok('card'));
+  const quoteBg = mix(tok('chat-quote-border'), 0.06, tok('card'));
+  for (const name of ['chat-strong', 'chat-code-fg', 'chat-quote-fg', 'chat-link']) {
+    assert.ok(ratio(tok(name), surface) >= 4.5, `--${name} on chat-surface = ${ratio(tok(name), surface).toFixed(2)}`);
+    assert.ok(ratio(tok(name), user) >= 4.5, `--${name} on message-user-bg = ${ratio(tok(name), user).toFixed(2)}`);
+    assert.ok(ratio(tok(name), quoteBg) >= 4.5, `--${name} on quoteBg = ${ratio(tok(name), quoteBg).toFixed(2)}`);
+  }
+  assert.ok(ratio(tok('chat-code-fg'), codeBg) >= 4.5, `--chat-code-fg on codeBg = ${ratio(tok('chat-code-fg'), codeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-code-fg'), userCodeBg) >= 4.5, `--chat-code-fg on userCodeBg = ${ratio(tok('chat-code-fg'), userCodeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-code-fg'), codeHoverBg) >= 4.5, `--chat-code-fg on codeHoverBg = ${ratio(tok('chat-code-fg'), codeHoverBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-code-fg'), userCodeHoverBg) >= 4.5, `--chat-code-fg on userCodeHoverBg = ${ratio(tok('chat-code-fg'), userCodeHoverBg).toFixed(2)}`);
+  assert.ok(ratio(tok('agent-done'), copiedBg) >= 4.5, `--agent-done on copiedBg = ${ratio(tok('agent-done'), copiedBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-link'), codeBg) >= 4.5, `--chat-link on codeBg = ${ratio(tok('chat-link'), codeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-link'), userCodeBg) >= 4.5, `--chat-link on userCodeBg = ${ratio(tok('chat-link'), userCodeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-quote-border'), surface) >= 3, `--chat-quote-border on surface = ${ratio(tok('chat-quote-border'), surface).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-quote-border'), user) >= 3, `--chat-quote-border on user = ${ratio(tok('chat-quote-border'), user).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-quote-border'), quoteBg) >= 3, `--chat-quote-border on quoteBg = ${ratio(tok('chat-quote-border'), quoteBg).toFixed(2)}`);
+});
 test('「等你回答」 badge text on its orange 15% wash (sidebar and selected row)', () => {
   for (const under of [tok('worktree-sidebar'), tok('worktree-sidebar-accent'), mix(tok('foreground'), 0.10, tok('worktree-sidebar'))]) {
     const bg = mix(tok('agent-question'), 0.15, under);

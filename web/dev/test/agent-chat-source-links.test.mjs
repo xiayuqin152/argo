@@ -24,14 +24,18 @@ test('local Markdown destinations retain spaces, punctuation escapes and file li
   }
 });
 
-test('inline code paths use recorded cwd and preserve native line/column or ranges', () => {
-  assert.deepEqual(chatSourceFile('src/chat.go:42:8', source), { hostID: source.hostID, ws: source.ws, ctx: source.ctx, terminal: source.terminal, path: '/repo/src/chat.go', line: 42, column: 8 });
+test('inline code paths use recorded cwd and preserve native line/column, relPath or ranges', () => {
+  assert.deepEqual(chatSourceFile('src/chat.go:42:8', source), { hostID: source.hostID, ws: source.ws, ctx: source.ctx, terminal: source.terminal, path: '/repo/src/chat.go', relPath: 'src/chat.go', line: 42, column: 8 });
 });
 
-test('relative source paths stay unresolved without a recorded absolute cwd', () => {
+test('relative source paths preserve relPath for workspace-root probing while tilde paths require home', () => {
   for (const cwd of ['', 'relative/repo', undefined]) {
-    assert.equal(chatSourceFile('src/chat.go:42', { ...source, cwd }), null);
+    assert.deepEqual(chatSourceFile('src/chat.go:42', { ...source, cwd }), {
+      hostID: source.hostID, ws: source.ws, ctx: source.ctx, terminal: source.terminal,
+      path: '', relPath: 'src/chat.go', line: 42, column: 0,
+    });
     assert.equal(chatSourceFile('~/chat.go:42', { ...source, cwd }), null);
+    assert.equal(chatSourceFile('~/chat.go:42', { ...source, cwd, home: '/home/dev' }).path, '/home/dev/chat.go');
     assert.equal(chatSourceFile('/repo/chat.go:42', { ...source, cwd }).path, '/repo/chat.go');
   }
   assert.equal(chatSourceFile('src/chat.go:42-49', source).line, 42);
@@ -43,7 +47,7 @@ test('source identity is captured with the target rather than read from current 
   const original = { ...source };
   const file = chatSourceFile('chat.go:12', original);
   Object.assign(original, { hostID: 'other-host', ws: 'other-ws', ctx: 'root:/elsewhere', cwd: '/elsewhere' });
-  assert.deepEqual(file, { hostID: source.hostID, ws: source.ws, ctx: source.ctx, terminal: source.terminal, path: '/repo/chat.go', line: 12, column: 0 });
+  assert.deepEqual(file, { hostID: source.hostID, ws: source.ws, ctx: source.ctx, terminal: source.terminal, path: '/repo/chat.go', relPath: 'chat.go', line: 12, column: 0 });
   assert.equal(chatSourceFile('/repo/chat.go', { ...source, hostID: '' }), null);
 });
 

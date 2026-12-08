@@ -73,15 +73,18 @@ export function editorDefaultRoot(ws, key, preferred) {
 export function contextRoots(ws, key) {
   const k = parseKey(key);
   if (!ws || !k) return [];
-  if (k.type === 'root') return ws.roots.some((r) => r.path === k.path) ? [k.path] : [];
-  const t = (ws.tasks || []).find((x) => x.name === k.name);
-  if (!t || !t.roots.length) return [];
-  if (t.roots.length === 1) {
-    const p = t.roots[0];
-    return ws.roots.some((r) => r.path === p) ? [p] : [];
+  const roots = Array.isArray(ws.roots) ? ws.roots : [];
+  if (!roots.length) return [];
+  if (k.type === 'root') return roots.some((r) => r?.path === k.path) ? [k.path] : [];
+  const t = (Array.isArray(ws.tasks) ? ws.tasks : []).find((x) => x?.name === k.name);
+  const taskRoots = Array.isArray(t?.roots) ? t.roots : [];
+  if (!taskRoots.length) return [];
+  if (taskRoots.length === 1) {
+    const p = taskRoots[0];
+    return roots.some((r) => r?.path === p) ? [p] : [];
   }
-  const rootSet = new Set(ws.roots.map((r) => r.path));
-  return t.roots.filter((p) => rootSet.has(p));
+  const rootSet = new Set(roots.map((r) => r?.path).filter(Boolean));
+  return taskRoots.filter((p) => rootSet.has(p));
 }
 export const contextExists = (ws, key) => contextRoots(ws, key).length > 0;
 

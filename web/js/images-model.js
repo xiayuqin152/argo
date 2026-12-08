@@ -179,6 +179,42 @@ function parseExplicitAttachmentPath(rest) {
   return v;
 }
 
+function replaceOutsideFences(text, fn) {
+  const lines = text.split('\n');
+  const out = [];
+  let buf = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+  const flush = () => {
+    if (!buf.length) return;
+    out.push(fn(buf.join('\n')));
+    buf = [];
+  };
+  for (const line of lines) {
+    const stripped = line.replace(/\r$/, '');
+    if (fenceChar) {
+      out.push(line);
+      const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(stripped);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(stripped);
+    if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+      flush();
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      out.push(line);
+      continue;
+    }
+    buf.push(line);
+  }
+  flush();
+  return out.join('\n');
+}
+
 export function extractChatImagePaths(text, cwd = '', home = '') {
   const rawText = String(text || '');
   const paths = [];
@@ -187,7 +223,7 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
     if (abs && !seen.has(abs)) { seen.add(abs); paths.push(abs); }
   };
   let strippedAny = false;
-  const afterBlocks = rawText.replace(ATTACHED_IMAGES_RE, (full, inner) => {
+  const afterBlocks = replaceOutsideFences(rawText, (chunk) => chunk.replace(ATTACHED_IMAGES_RE, (full, inner) => {
     const lines = String(inner || '').split(/\r?\n/);
     const kept = [];
     let blockExtracted = 0;
@@ -197,7 +233,12 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
       let cand = t.replace(/^path:\s*/i, '').trim();
       if (cand.startsWith('@')) cand = cand.slice(1);
       if (cand.startsWith('"') && cand.endsWith('"') && cand.length >= 2) {
-        try { const parsed = JSON.parse(cand); if (typeof parsed === 'string') cand = parsed; } catch { /* keep raw */ }
+        try {
+          const parsed = JSON.parse(cand);
+          cand = typeof parsed === 'string' ? parsed : cand.slice(1, -1);
+        } catch {
+          cand = cand.slice(1, -1);
+        }
       } else if (cand.startsWith("'") && cand.endsWith("'") && cand.length >= 2) {
         cand = cand.slice(1, -1);
       }
@@ -209,7 +250,7 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
     strippedAny = true;
     if (!kept.length) return '';
     return `<attached_images>\n${kept.join('\n')}\n</attached_images>`;
-  });
+  }));
   const keptLines = [];
   let fenceChar = '';
   let fenceLen = 0;

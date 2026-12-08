@@ -16,7 +16,10 @@ function mergeCandidatesFallback(catalog, tiers, agent, allowCatalog) {
     const id = typeof c === 'string' ? c : c?.id;
     if (!chatModelNameOK(id) || seen.has(id)) continue;
     seen.add(id);
-    out.push(typeof c === 'string' ? { id, sources: [] } : { id, sources: Array.isArray(c.sources) ? c.sources : [] });
+    const label = typeof c === 'object' && typeof c?.label === 'string' ? c.label.trim() : '';
+    out.push(typeof c === 'string'
+      ? { id, sources: [] }
+      : { id, ...(label && label !== id ? { label } : {}), sources: Array.isArray(c.sources) ? c.sources : [] });
   }
   if (agent) {
     for (const id of chatModelOptions(tiers, agent)) {
@@ -153,10 +156,14 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
     oninput: () => { if (select && input.value !== select.value) select.value = ''; },
   });
   const error = h('p.error-text', { role: 'alert' });
-  const select = options.length
+  const candidateLabel = (c) => (typeof c?.label === 'string' && c.label.trim() && c.label.trim() !== c.id ? c.label.trim() : '');
+  const select = candidates.length
     ? h('select.text', { 'aria-label': '已配置的模型', onchange: (e) => { input.value = e.target.value; } },
       h('option', { value: '' }, '选择已配置模型，或在下方输入…'),
-      ...options.map(model => h('option', { value: model }, model)))
+      ...candidates.map(c => {
+        const lbl = candidateLabel(c);
+        return h('option', { value: c.id }, lbl ? `${lbl} (${c.id})` : c.id);
+      }))
     : null;
 
   const validate = (action) => {
@@ -254,16 +261,20 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
       ...candidates.map(c => {
         const badges = (c.sources || []).map(sourceBadgeText).filter(Boolean);
         const uniqueBadges = [...new Set(badges)];
+        const lbl = candidateLabel(c);
         const labelNodes = [
+          ...(lbl ? [h('span.chat-model-chip-label', lbl)] : []),
           h('span.chat-model-chip-id', c.id),
           ...uniqueBadges.map(b => h('span.chat-model-chip-src', b)),
         ];
+        const title = lbl ? `${lbl} (${c.id})` : c.id;
         if (readOnlyPicker) {
-          return h('span.chat-model-chip', { dataset: { model: c.id } }, ...labelNodes);
+          return h('span.chat-model-chip', { dataset: { model: c.id }, title }, ...labelNodes);
         }
         return h('button.btn.sm.chat-model-chip', {
           type: 'button',
           dataset: { model: c.id },
+          title,
           onclick: () => {
             input.value = c.id;
             if (select) select.value = options.includes(c.id) ? c.id : '';

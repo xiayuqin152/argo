@@ -136,6 +136,12 @@
   --surface-pane: var(--pane);
   --surface-field: var(--secondary);
   --message-user-bg: #303030;     /* own-message bubble; code keeps --secondary */
+  /* chat markdown emphasis (WCAG AA >= 4.5:1 on both --chat-surface and --message-user-bg) */
+  --chat-strong: #7dd3fc;
+  --chat-code-fg: #67d4e8;
+  --chat-quote-border: #4ade80;
+  --chat-quote-fg: #86efac;
+  --chat-link: #60a5fa;
   --seam: var(--border);
   --radius-panel: var(--radius-md);
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;

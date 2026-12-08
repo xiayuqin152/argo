@@ -505,7 +505,11 @@ test('an image batch is atomic across failure, retry, draft persistence and fina
   const draft = c.input.value;
   await c.send();
   assert.equal(delivered.length, 1);
-  assert.equal(delivered[0].text, [draft, ...refs].join('\n'));
+  assert.equal(delivered[0].text, [
+    draft,
+    original.text,
+    '<attached_images>\npath:/uploads/a.png\npath:/uploads/b.png\n</attached_images>',
+  ].join('\n'));
   for (const path of ['/private/keep.txt', '/uploads/a.png', '/uploads/b.png']) {
     assert.equal(delivered[0].text.split(path).length - 1, 1, path);
   }

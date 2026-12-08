@@ -30,6 +30,31 @@ test('light: user message surface separates the bubble from page, text and code'
   assert.ok(ratio(tok('muted-foreground'), user) >= 4.5, `quote/user = ${ratio(tok('muted-foreground'), user).toFixed(3)}`);
   assert.notEqual(user, tok('secondary'));
 });
+test('light: chat Markdown emphasis tokens clear WCAG AA on chat-surface, user bubble, inline code and blockquote', () => {
+  const surface = tok('pane');
+  const user = tok('message-user-bg');
+  const codeBg = mix(tok('foreground'), 0.07, tok('secondary'));
+  const userCodeBg = mix(tok('background'), 0.28, user);
+  const codeHoverBg = mix(tok('chat-code-fg'), 0.10, tok('secondary'));
+  const userCodeHoverBg = mix(tok('chat-code-fg'), 0.08, tok('card'));
+  const copiedBg = mix(tok('agent-done'), 0.14, tok('card'));
+  const quoteBg = mix(tok('chat-quote-border'), 0.06, tok('card'));
+  for (const name of ['chat-strong', 'chat-code-fg', 'chat-quote-fg', 'chat-link']) {
+    assert.ok(ratio(tok(name), surface) >= 4.5, `light --${name} on chat-surface = ${ratio(tok(name), surface).toFixed(2)}`);
+    assert.ok(ratio(tok(name), user) >= 4.5, `light --${name} on message-user-bg = ${ratio(tok(name), user).toFixed(2)}`);
+    assert.ok(ratio(tok(name), quoteBg) >= 4.5, `light --${name} on quoteBg = ${ratio(tok(name), quoteBg).toFixed(2)}`);
+  }
+  assert.ok(ratio(tok('chat-code-fg'), codeBg) >= 4.5, `light --chat-code-fg on codeBg = ${ratio(tok('chat-code-fg'), codeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-code-fg'), userCodeBg) >= 4.5, `light --chat-code-fg on userCodeBg = ${ratio(tok('chat-code-fg'), userCodeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-code-fg'), codeHoverBg) >= 4.5, `light --chat-code-fg on codeHoverBg = ${ratio(tok('chat-code-fg'), codeHoverBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-code-fg'), userCodeHoverBg) >= 4.5, `light --chat-code-fg on userCodeHoverBg = ${ratio(tok('chat-code-fg'), userCodeHoverBg).toFixed(2)}`);
+  assert.ok(ratio(tok('agent-done'), copiedBg) >= 4.5, `light --agent-done on copiedBg = ${ratio(tok('agent-done'), copiedBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-link'), codeBg) >= 4.5, `light --chat-link on codeBg = ${ratio(tok('chat-link'), codeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-link'), userCodeBg) >= 4.5, `light --chat-link on userCodeBg = ${ratio(tok('chat-link'), userCodeBg).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-quote-border'), surface) >= 3, `light --chat-quote-border on surface = ${ratio(tok('chat-quote-border'), surface).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-quote-border'), user) >= 3, `light --chat-quote-border on user = ${ratio(tok('chat-quote-border'), user).toFixed(2)}`);
+  assert.ok(ratio(tok('chat-quote-border'), quoteBg) >= 3, `light --chat-quote-border on quoteBg = ${ratio(tok('chat-quote-border'), quoteBg).toFixed(2)}`);
+});
 // Some agent colors also color small text (stuck label, plan chips, error counts):
 // 4.5:1 on the surfaces that text sits on. --agent-question has its own text token.
 for (const f of ['agent-working', 'agent-done', 'agent-error']) {

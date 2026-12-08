@@ -341,11 +341,13 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
   f.setPage([]);
   await f.chat.load('latest');
 
-  // 1. Composer addFiles creates blob preview, preserves exact persisted keys ['label', 'text', 'title'], and prunes on removal.
+  // 1. Composer addFiles creates blob preview, emits <attached_images> with image: true, and prunes on removal.
   const pngFile = new File(['png fixture bytes'], 'shot.png', { type: 'image/png' });
   await f.chat.addFiles([pngFile]);
   assert.equal(f.chat.attachments.length, 1);
-  assert.deepEqual(Object.keys(f.chat.attachments[0]).sort(), ['label', 'text', 'title']);
+  assert.deepEqual(Object.keys(f.chat.attachments[0]).sort(), ['image', 'label', 'text', 'title']);
+  assert.equal(f.chat.attachments[0].image, true);
+  assert.equal(f.chat.attachments[0].text, `<attached_images>\npath:${f.chat.attachments[0].title}\n</attached_images>`);
   assert.equal(f.createdBlobs.length, 1);
   const thumb = f.chat.attachmentList.querySelector('.chat-attachment.chat-attachment-image');
   assert.ok(thumb, 'image attachment renders square thumbnail tile');
@@ -374,7 +376,8 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
     },
   });
   assert.equal(f.chat.attachments.length, 1);
-  assert.match(f.chat.attachments[0].text, /查看图片/);
+  assert.equal(f.chat.attachments[0].image, true);
+  assert.equal(f.chat.attachments[0].text, '<attached_images>\npath:/repo/assets/diagram.png\n</attached_images>');
   const droppedImg = f.chat.attachmentList.querySelector('.chat-attachment.chat-attachment-image img');
   assert.ok(droppedImg && droppedImg.getAttribute('src').includes('/api/image?'));
   f.chat.attachments = [];
