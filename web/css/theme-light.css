@@ -25,6 +25,7 @@
   --worktree-sidebar-ring: #8b8b93;
   --editor-surface: #ffffff;
   --pane: #ffffff;
+  --chat-surface: var(--pane);
   --secondary: #efeff2;
   --message-user-bg: #d4d4d8;
   --accent: #e4e4e8;

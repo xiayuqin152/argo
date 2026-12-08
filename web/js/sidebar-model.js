@@ -482,3 +482,59 @@ export function justStarted(seen, items, now = Date.now()) {
 // or pen without a modifier (a modified click, a right/middle press and a
 // touch, which may become a scroll, are left to their own handlers).
 export const selectsOnPress = (e) => e.button === 0 && e.pointerType !== 'touch' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
+
+// Dual-style sidebar preference ('persona' default <-> 'classic' fallback).
+export const SIDEBAR_STYLE_KEY = 'argo.sidebar.style';
+export const DEFAULT_SIDEBAR_STYLE = 'persona';
+export function normalizeSidebarStyle(raw) {
+  if (typeof raw !== 'string') return DEFAULT_SIDEBAR_STYLE;
+  const trimmed = raw.trim().replace(/^"|"$/g, '');
+  return trimmed === 'classic' ? 'classic' : 'persona';
+}
+
+// Persona sidebar quick status filters (pure predicate + summary counter).
+export const SIDEBAR_FILTERS = Object.freeze(['all', 'unseen', 'working', 'attention', 'pinned']);
+
+export function matchesStatusFilter(row, filter) {
+  if (!filter || filter === 'all' || filter === 'pinned') return true;
+  if (!row) return false;
+  const ind = sidebarRowIndicator(row);
+  if (filter === 'unseen') return ind === 'unread-done';
+  if (filter === 'working') return ind === 'working' || ind === 'background';
+  if (filter === 'attention') return ind === 'waiting' || ind === 'error';
+  return true;
+}
+
+export function summarizeSidebarCounts(workspaces, agentsByWs, terminals = [], now = Date.now()) {
+  const byWs = new Map();
+  for (const t of terminals || []) {
+    if (!t || !t.alive || !t.ws) continue;
+    if (!t.agent?.run && !t.unmanaged?.engine) continue;
+    let list = byWs.get(t.ws);
+    if (!list) { list = []; byWs.set(t.ws, list); }
+    list.push(t);
+  }
+  let unseen = 0, working = 0, attention = 0;
+  for (const ws of workspaces || []) {
+    if (!ws?.id) continue;
+    const managed = agentsByWs?.get?.(ws.id) || [];
+    const terms = byWs.get(ws.id) || [];
+    if (!managed.length && !terms.length) continue;
+    for (const r of agentRows(ws.id, managed, terms, now)) {
+      const ind = sidebarRowIndicator(r);
+      if (ind === 'unread-done') unseen++;
+      else if (ind === 'waiting' || ind === 'error') attention++;
+      else if (ind === 'working' || ind === 'background') working++;
+    }
+  }
+  return { unseen, working, attention };
+}
+
+// Signal-priority trailing metadata for Persona Agent rows:
+// urgent rowWord (waiting / error / stuck) > expiring cache > quiet recency age.
+export function rowTrailingSignal({ word = null, cache = '', age = '' } = {}) {
+  if (word?.text) return { text: word.text, tone: word.tone || 'waiting' };
+  if (cache) return { text: cache, tone: 'cache' };
+  if (age) return { text: age, tone: 'age' };
+  return null;
+}

@@ -1,18 +1,19 @@
 // xterm instance budget across workspaces (docs/api.md v1.10 「终端」): hidden
 // terminals keep their xterm and socket and go on receiving output; only the
-// least recently used beyond `max` (default 40) are released. Released panes
+// least recently used beyond `max` (default 128) are released. Released panes
 // of the current workspace come back on demand (one replay write); released
 // panes of other workspaces are dropped. Pure bookkeeping over LRU.
 import { LRU } from './lru.js';
 
-export const DEFAULT_MAX = 40;
+export const DEFAULT_MAX = 128;
 
-// MAC-11: under the Mac's memory pressure the budget drops a step (warning:
-// half, critical: a quarter) and comes back when the system says normal. It
-// never goes below what is on screen plus a little headroom, so the visible
-// tab is never the one released.
+// MAC-11 / WEB-02: transient macOS .warning pressure keeps the full terminal
+// budget so builds/Docker spikes do not evict live terminals; only sustained
+// .critical pressure trims the pool (to 40 at default 128), and it comes back
+// when the system says normal. It never goes below what is on screen plus a
+// little headroom, so the visible tab is never the one released.
 export function pressureBudget(level, { base = DEFAULT_MAX, shown = 0 } = {}) {
-  const step = level === 'critical' ? Math.ceil(base / 4) : level === 'warning' ? Math.ceil(base / 2) : base;
+  const step = level === 'critical' ? Math.ceil(base * 5 / 16) : base;
   return Math.max(step, shown + 2);
 }
 

@@ -1,12 +1,13 @@
-// E-02 / FT65-01: which hidden editor iframes to unload. A live iframe is one
-// running workbench in the page and one extension host on the dev machine.
-// A hidden one whose window reports no unsaved changes is unloaded once it
-// has been hidden for idleMs, and beyond the maxHidden most recently shown
-// clean ones. The shown frame, frames with a review open, and frames whose
-// window reports unsaved changes or cannot say are never unloaded and do not
-// count. E-01 makes a reopened frame restore its editors. Pure so node
-// --test can cover it.
-export const EDITOR_UNLOAD = { idleMs: 10 * 60 * 1000, maxHidden: 3 };
+// E-02 / FT65-01 / WEB-01: which hidden editor iframes to unload. A live iframe
+// is one running workbench in the page and one extension host on the dev
+// machine. Timed idle eviction is disabled by default (`idleMs: Infinity`); a
+// hidden clean iframe is unloaded only beyond the `maxHidden` most recently
+// shown clean ones (or when a caller explicitly supplies a finite `idleMs`),
+// while manual 「释放后台的」 remains available on demand. The shown frame,
+// frames with a review open, and frames whose window reports unsaved changes or
+// cannot say are never unloaded and do not count. E-01 makes a reopened frame
+// restore its editors. Pure so node --test can cover it.
+export const EDITOR_UNLOAD = { idleMs: Infinity, maxHidden: 16 };
 
 const hiddenLive = (frames) => frames.filter((f) => f.live && !f.shown && !f.review);
 
@@ -14,15 +15,18 @@ const hiddenLive = (frames) => frames.filter((f) => f.live && !f.shown && !f.rev
 // isDirty(key) resolves true, false, or null when unknown (kept).
 export async function planUnload(frames, now, { idleMs, maxHidden } = EDITOR_UNLOAD, isDirty = async () => null) {
   const hidden = hiddenLive(frames);
-  if (hidden.length <= maxHidden && !hidden.some((f) => now - f.hiddenAt >= idleMs)) return [];
+  const timed = Number.isFinite(idleMs);
+  if (hidden.length <= maxHidden && !(timed && hidden.some((f) => now - f.hiddenAt >= idleMs))) return [];
   const clean = [];
   for (const f of hidden) if ((await isDirty(f.key)) === false) clean.push(f);
   clean.sort((a, b) => b.lastShown - a.lastShown); // most recently shown first
-  return clean.filter((f, i) => i >= maxHidden || now - f.hiddenAt >= idleMs).map((f) => f.key);
+  return clean.filter((f, i) => i >= maxHidden || (timed && now - f.hiddenAt >= idleMs)).map((f) => f.key);
 }
 
-// When the next check is due: the earliest moment a hidden frame turns idle.
+// When the next check is due: the earliest moment a hidden frame turns idle,
+// or Infinity when timed idle eviction is disabled.
 export function nextUnloadAt(frames, { idleMs } = EDITOR_UNLOAD) {
+  if (!Number.isFinite(idleMs)) return Infinity;
   let at = Infinity;
   for (const f of hiddenLive(frames)) at = Math.min(at, f.hiddenAt + idleMs);
   return at;

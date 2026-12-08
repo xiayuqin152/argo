@@ -4838,7 +4838,7 @@ function renderTabs() {
       rm && !ren ? h('span.tab-remote', { title: rm.title, 'aria-hidden': 'true' }, rm.short) : null,
       link ? tabLinkState(link) : null,
       keys.length > 1 ? h('span.n', { 'aria-hidden': 'true' }, `×${keys.length}`) : null,
-      isUnread ? icon('bell', 'bell') : null,
+      isUnread && !st ? icon('bell', 'bell') : null,
       h('button.close', { type: 'button', tabindex: '-1', 'aria-label': '关闭标签', title: '关闭标签', onclick: (e) => { e.stopPropagation(); holdTabWidth(); closeTab(tab.id); } }, icon('x')));
     if (ren) ren.focusPending = false;
     // Everything that can move a tab in the strip. Only a change here needs
@@ -8096,7 +8096,7 @@ window.addEventListener('loom:native', (e) => {
   const before = pool.live().length;
   const shown = shownPanes().length;
   pool.setMax(pressureBudget(level, { shown }));
-  webglPool.setMax(level === 'normal' ? WEBGL_MAX : Math.max(shown, level === 'critical' ? Math.ceil(WEBGL_MAX / 4) : Math.ceil(WEBGL_MAX / 2)));
+  webglPool.setMax(level === 'critical' ? Math.min(WEBGL_MAX, Math.max(shown, Math.ceil(WEBGL_MAX / 2))) : WEBGL_MAX);
   if (level !== 'normal') console.info(`memory pressure ${level}: xterm budget ${pool.max}, webgl budget ${webglPool.max}, released ${Math.max(0, before - pool.live().length)}`);
 });
 // A rename of a hand-started CLI made in another window. It arrives on the

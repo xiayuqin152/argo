@@ -14,8 +14,8 @@ import { fuzzy } from './fuzzy.js';
 import { rankFiles, readRecent, normalizeRoots, entryOfSorted, parseQuery, QUICK_LIMIT } from './quick-open-model.js';
 import { fileApiErrorMessage } from './file-api-error.js';
 
-const LIST_TTL = 30000;
-const CACHE_MAX = 32;
+export const LIST_TTL = 300000;
+export const CACHE_MAX = 128;
 const cache = new Map(); // `${host}|${ws}|${root}` → {at, items, truncated}
 const inflight = new Map(); // key → {promise, signal}; an aborted walk is never reused
 let current = null;

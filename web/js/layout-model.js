@@ -99,7 +99,8 @@ const SENSITIVE = new Set([
   'refresh_token', 'id_token', 'sessiontoken', 'session_token',
 ]);
 
-export const MAX_EDITOR_TABS = 12;
+export const MAX_EDITOR_TABS = 32;
+export const MAX_EDITOR_FRAMES = 24;
 
 // One borrowed pane, with its original placement left in contexts[]. No PTY
 // contents or runtime identities belong in the layout (including native saves).

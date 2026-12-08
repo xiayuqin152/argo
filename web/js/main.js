@@ -1363,6 +1363,11 @@ for (const [id, title, key] of [['gitPanel', '源代码管理', 'Mod+Shift+G'],
   } });
 }
 C('toggleSidebar', '显示/隐藏侧栏', () => { if (app.ui.codeFocused) setCodeFocus(false); app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
+C('toggleSidebarStyle', '切换侧边栏风格（Persona / 经典）', () => {
+  const next = sidebar.toggleSidebarStyle();
+  toast(`侧边栏已切换为「${next === 'persona' ? 'Persona' : '经典'}」风格`);
+  return true;
+}, undefined, { icon: 'layoutLeft', category: '视图', keywords: '侧边栏 风格 样式 切换 persona classic 经典 sidebar style' });
 C('focusTerminal', '聚焦终端', () => { if (!term.focusCurrent()) term.newTerminal(); return true; }, 'Mod+Ctrl+`', { icon: 'terminal', category: '终端', enabled: needCtx });
 C('focusLastTerminal', '回到上一个终端', () => focusLastTerminal(), 'Mod+Ctrl+\\', { icon: 'back', category: '终端', enabled: needWs });
 // A-01: keyboard regions (regions.js). The sidebar command also shows a

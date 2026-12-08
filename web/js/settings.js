@@ -335,7 +335,7 @@ function buildPage({ quiet = false } = {}) {
         sw('usageIndicator', '状态栏显示今日 Token', s)),
       gatewayRow),
     h('div.set-group', h('h3', 'VS Code'),
-      h('p.settings-desc', 'Argo 右侧的内嵌编辑器，编辑器、快捷键、主题和插件都在它自己的设置里。编辑器标签独立于左侧终端：切换标签或工作区会保留未保存内容，关闭标签时由 VS Code 确认保存，最多保留 12 个编辑器窗口。'))) });
+      h('p.settings-desc', 'Argo 右侧的内嵌编辑器，编辑器、快捷键、主题和插件都在它自己的设置里。编辑器标签独立于左侧终端：切换标签或工作区会保留未保存内容，关闭标签时由 VS Code 确认保存，最多保留 32 个编辑器标签（同时运行最多 24 个窗口）。'))) });
 
   // v1.30: shell lines and Agent launch presets, global or per Project.
   add('quick', '常用命令', 'terminal', { keep: true, render: (box) => quickCommandSettings(box) });

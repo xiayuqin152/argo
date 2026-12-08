@@ -11,7 +11,7 @@ import { apiFor, SLOW_READ_TIMEOUT_MS } from './api.js';
 import { app, ensureEditorTabs, newEditorTabID, saveUi, refreshProjectViews, focusRef, stillFocused } from './state.js';
 import { navigationIntent } from './navigation.js';
 import { activeHostID, clientFor, pageHostID, pageOrigin } from './host-client.js';
-import { MAX_EDITOR_TABS } from './layout-model.js';
+import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES } from './layout-model.js';
 import { contextRoots, contextLabel, rootKey, editorUsesAllRoots, editorTabForPath } from './contexts.js';
 import { expectWindow, expectWindowPending, clearExpectedWindow, expectedWindowID, sendToCode, onBridge, onWindowsChange, connectionForScope } from './vsbridge.js';
 import { editorFrameURL, EditorSessions } from './editor-origin.js';
@@ -241,22 +241,30 @@ async function frameDirty(key) {
 async function unloadIdle() {
   if (unloading) return;
   unloading = true;
+  let evicted = 0;
   try {
     const view = unloadView();
     for (const key of await planUnload(view, Date.now(), unloadPolicy, frameDirty)) {
       const f = frames.get(key), before = view.find(v => v.key === key);
       // Still the same frame, still hidden since the plan was made.
       if (!f || shown === key || f.hiddenAt !== before.hiddenAt || closing.has(key) || reviews.has(key)) continue;
-      evict(key); cleanUnloaded.add(key); // the logical tab and its seed stay; showing it reopens the same workspace
+      evict(key); cleanUnloaded.add(key); evicted++; // the logical tab and its seed stay; showing it reopens the same workspace
     }
-  } finally { unloading = false; scheduleUnload(); }
+  } finally { unloading = false; scheduleUnload({ backoff: evicted === 0 }); }
 }
-function scheduleUnload() {
+function scheduleUnload({ backoff = false } = {}) {
   clearTimeout(unloadTimer); unloadTimer = 0;
   const view = unloadView();
   const hidden = view.filter(v => v.live && !v.shown && !v.review).length;
-  const at = hidden > unloadPolicy.maxHidden ? Date.now() : nextUnloadAt(view, unloadPolicy);
-  if (at !== Infinity) unloadTimer = setTimeout(unloadIdle, Math.max(0, at - Date.now()));
+  const idleAt = nextUnloadAt(view, unloadPolicy);
+  const now = Date.now();
+  // When hidden > maxHidden (or an idle deadline already passed) but dirty or
+  // disconnected frames prevented any eviction, back off instead of spinning
+  // at 0 ms and hammering editorWindow status checks.
+  const at = hidden > unloadPolicy.maxHidden
+    ? (backoff ? Math.min(idleAt, now + 60_000) : now)
+    : (backoff && idleAt <= now ? now + 60_000 : idleAt);
+  if (at !== Infinity) unloadTimer = setTimeout(unloadIdle, Math.max(0, at - now));
 }
 function markHidden(f) { if (f.hiddenAt == null) f.hiddenAt = Date.now(); }
 
@@ -728,9 +736,9 @@ export function activateTab(id, { manual = true } = {}) {
 // closed it clean (closeWindow, the same check as closeTab, BG103-02), an
 // unloaded one only when this page unloaded it clean (BG103-01). At the
 // frame cap, unload the least recently viewed clean frame. false when none.
-async function makeRoom() {
+async function makeRoom(forTabCap) {
   const s = state(), ws = app.wsId;
-  const tabCap = s.tabs.length >= MAX_EDITOR_TABS;
+  const tabCap = typeof forTabCap === 'boolean' ? forTabCap : s.tabs.length >= MAX_EDITOR_TABS;
   const items = tabCap
     ? s.tabs.map(t => { const key = frameKey(activeHostID(), ws, t), f = frames.get(key), live = !!f && isLive(f); return { key, live, cleanUnloaded: !live && cleanUnloaded.has(key), shown: key === shown, review: reviews.has(key) || closing.has(key), lastShown: shownAt.get(key) || 0 }; })
     : unloadView().filter(v => v.live);
@@ -738,7 +746,7 @@ async function makeRoom() {
     if (app.wsId !== ws || state() !== s) return false;
     const f = frames.get(key), live = !!f && isLive(f);
     if (!tabCap) {
-      if (live && await frameDirty(key) === false && app.wsId === ws && shown !== key) { evict(key); cleanUnloaded.add(key); return true; }
+      if (live && await frameDirty(key) === false && frames.get(key) === f && !closing.has(key) && !reviews.has(key) && app.wsId === ws && state() === s && shown !== key) { evict(key); cleanUnloaded.add(key); return true; }
       continue;
     }
     if (live) {
@@ -761,10 +769,14 @@ async function openTab(ctx, roots, { manual = true } = {}) {
   dismissed.delete(activeHostID()); // an explicit open is a new attempt
   const s = state();
   if (!s || !ctx || !allowed(app.ws, roots)) return null;
+  const frameCap = typeof MAX_EDITOR_FRAMES === 'number' ? MAX_EDITOR_FRAMES : MAX_EDITOR_TABS;
   let tab = s.tabs.find(t => t.context === ctx && sameFolders(t.roots, roots));
   if (!tab) {
-    if ((s.tabs.length >= MAX_EDITOR_TABS || frames.size >= MAX_EDITOR_TABS) && (!await makeRoom() || state() !== s)) {
-      toast(`最多保留 ${MAX_EDITOR_TABS} 个编辑器窗口，没有能确认已保存、可以自动关掉的；请先关闭不用的标签`, 'warn'); return null;
+    if (s.tabs.length >= MAX_EDITOR_TABS && (!await makeRoom(true) || state() !== s)) {
+      toast(`最多保留 ${MAX_EDITOR_TABS} 个编辑器标签，没有能确认已保存、可以自动关掉的；请先关闭不用的标签`, 'warn'); return null;
+    }
+    if (frames.size >= frameCap && (!await makeRoom(false) || state() !== s)) {
+      toast(`最多保留 ${frameCap} 个同时运行的编辑器窗口，没有能确认已保存、可以自动释放的；请先关闭不用的标签`, 'warn'); return null;
     }
     tab = { id: newEditorTabID(), title: roots.length === 1 ? basename(roots[0]) || '/' : ctx.slice(5), context: ctx, roots: [...roots] };
     s.tabs.push(tab);
@@ -889,7 +901,18 @@ async function ensureFrame(tab, ws = app.wsId) {
     await f.ready;
     return frames.get(key) === f ? f : null;
   }
-  if (frames.size >= MAX_EDITOR_TABS) { toast(`已有 ${MAX_EDITOR_TABS} 个编辑器窗口，请先关闭不用的标签`, 'warn'); return null; }
+  const frameCap = typeof MAX_EDITOR_FRAMES === 'number' ? MAX_EDITOR_FRAMES : MAX_EDITOR_TABS;
+  if (frames.size >= frameCap) {
+    if (typeof makeRoom === 'function') await makeRoom(false);
+    if (hostID !== activeHostID() || ws !== app.wsId || !hasEditor() || (typeof state === 'function' && !state()?.tabs.includes(tab))) return null;
+    f = frames.get(key);
+    if (f) {
+      if (visible()) { if (f.scope) expectWindow(f.ctx, f.token, f.scope, f.roots, f.since, f.host); else expectWindowPending(f.ctx, f.token, f.roots); }
+      await f.ready;
+      return frames.get(key) === f ? f : null;
+    }
+    if (frames.size >= frameCap) { toast(`已有 ${frameCap} 个编辑器窗口，请先关闭不用的标签`, 'warn'); return null; }
+  }
   const skel = h('div.skeleton', { 'aria-hidden': 'true' }, h('div.msg', `正在打开 VS Code：${tab.title}…`));
   // allow-scripts + allow-same-origin are both needed by the workbench; there
   // is deliberately no allow-top-navigation*, so the editor cannot replace

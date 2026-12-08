@@ -181,7 +181,7 @@ test('xterm budget: only the least recently used beyond max are released', () =>
   assert.deepEqual(pool.live(), ['d', 'a', 'c']);
   pool.setMax(1);
   assert.deepEqual(released, ['b', 'a', 'c']);
-  assert.equal(new TermPool({ release() {} }).max, 40, 'default 40 instances');
+  assert.equal(new TermPool({ release() {} }).max, 128, 'default 128 instances');
 });
 
 // ---------- tasks ----------
