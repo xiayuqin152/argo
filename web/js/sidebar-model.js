@@ -6,6 +6,7 @@
 // and its terminal never produce two rows.
 import { handedText } from './fork-model.js';
 import { uiStatus, attention, isUnread, isNeedsYou, stateLabel, asking } from './agentstate.js';
+import { statusText } from './status-words.js';
 import { isStuck, busySeconds, stuckAt } from './usage.js';
 import { nameTags, contextName } from './name-tags.js';
 import { spanText, runningWorkflows, workflowPhaseText } from './agent-insight-model.js';
@@ -90,7 +91,7 @@ export function unmanagedDisplayStatus(u) {
     workflows: Array.isArray(u.workflows) ? u.workflows : null,
     members: Array.isArray(u.members) ? u.members : null,
   });
-  return (own === 'unknown' || own === 'done') && promoted === 'idle' ? own : promoted;
+  return (own === 'unknown' || own === 'done' || own === 'interrupted') && promoted === 'idle' ? own : promoted;
 }
 
 // FT70-04: how long each running child has run, longest first, from its
@@ -531,10 +532,23 @@ export function summarizeSidebarCounts(workspaces, agentsByWs, terminals = [], n
 }
 
 // Signal-priority trailing metadata for Persona Agent rows:
-// urgent rowWord (waiting / error / stuck) > expiring cache > quiet recency age.
-export function rowTrailingSignal({ word = null, cache = '', age = '' } = {}) {
+// urgent rowWord (waiting / error / stuck) > expiring cache > unread-done ('未看')
+// > interrupted ('已中断') > quiet recency age.
+export function rowTrailingSignal({ word = null, cache = '', indicator = '', age = '' } = {}) {
   if (word?.text) return { text: word.text, tone: word.tone || 'waiting' };
   if (cache) return { text: cache, tone: 'cache' };
+  if (indicator === 'unread-done') return { text: '未看', tone: 'unseen' };
+  if (indicator === 'interrupted') return { text: statusText('interrupted'), tone: 'interrupted' };
   if (age) return { text: age, tone: 'age' };
   return null;
+}
+
+export function personaTrailingMeta(row, { word = undefined, cache = '', indicator = undefined, age = undefined, now = Date.now() } = {}) {
+  if (!row) return null;
+  return rowTrailingSignal({
+    word: word === undefined ? rowWord(row, now) : word,
+    cache,
+    indicator: indicator === undefined ? sidebarRowIndicator(row) : indicator,
+    age: age === undefined ? rowAge(row, now) : age,
+  });
 }

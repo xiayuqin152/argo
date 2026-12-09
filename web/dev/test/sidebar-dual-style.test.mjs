@@ -206,24 +206,76 @@ test('matchesStatusFilter and summarizeSidebarCounts stay mutually consistent ac
   assert.equal(rows.filter((r) => model.matchesStatusFilter(r, 'all')).length, 7);
 });
 
-test('rowTrailingSignal prioritizes urgent word > expiring cache > quiet recency age', () => {
+test('rowTrailingSignal prioritizes urgent word > expiring cache > unseen > interrupted > quiet recency age', () => {
   assert.deepEqual(
-    model.rowTrailingSignal({ word: { text: '等你回答', tone: 'waiting' }, cache: '缓存 2 分', age: '5m' }),
+    model.rowTrailingSignal({ word: { text: '等你回答', tone: 'waiting' }, cache: '缓存 2 分', indicator: 'unread-done', age: '5m' }),
     { text: '等你回答', tone: 'waiting' },
   );
   assert.deepEqual(
-    model.rowTrailingSignal({ word: { text: '上游出错', tone: 'error' }, cache: '缓存 2 分', age: '1m' }),
+    model.rowTrailingSignal({ word: { text: '上游出错', tone: 'error' }, cache: '缓存 2 分', indicator: 'interrupted', age: '1m' }),
     { text: '上游出错', tone: 'error' },
   );
   assert.deepEqual(
-    model.rowTrailingSignal({ word: null, cache: '缓存 3 分', age: '5m' }),
+    model.rowTrailingSignal({ word: null, cache: '缓存 3 分', indicator: 'unread-done', age: '5m' }),
     { text: '缓存 3 分', tone: 'cache' },
+  );
+  assert.deepEqual(
+    model.rowTrailingSignal({ word: null, cache: '', indicator: 'unread-done', age: '4m' }),
+    { text: '未看', tone: 'unseen' },
+  );
+  assert.deepEqual(
+    model.rowTrailingSignal({ word: null, cache: '', indicator: 'interrupted', age: '12m' }),
+    { text: '已中断', tone: 'interrupted' },
+  );
+  assert.deepEqual(
+    model.rowTrailingSignal({ word: null, cache: '', indicator: 'seen', age: '2h' }),
+    { text: '2h', tone: 'age' },
   );
   assert.deepEqual(
     model.rowTrailingSignal({ word: null, cache: '', age: '2h' }),
     { text: '2h', tone: 'age' },
   );
   assert.equal(model.rowTrailingSignal({ word: null, cache: '', age: '' }), null);
+});
+
+test('personaTrailingMeta distinguishes unread-done, interrupted, background, seen, idle and urgent states', () => {
+  const now = Date.parse('2026-12-08T12:00:00Z');
+  const ago = (ms) => new Date(now - ms).toISOString();
+  const managed = [
+    { run: 'r-wait', terminal: 't-wait', ws: 'w0', state: 'waiting', stateText: '等你回答', unread: true, stateStartedAt: ago(2 * 60e3), created: ago(10 * 60e3) },
+    { run: 'r-err', terminal: 't-err', ws: 'w0', state: 'error', stateText: '上游出错', unread: true, stateStartedAt: ago(1 * 60e3), created: ago(10 * 60e3) },
+    { run: 'r-stuck', terminal: 't-stuck', ws: 'w0', state: 'working', stateStartedAt: ago(20 * 60e3), created: ago(20 * 60e3), stuck: { suspected: true, since: ago(15 * 60e3) }, busy: { tool: 'Bash', since: ago(15 * 60e3) } },
+    { run: 'r-unseen', terminal: 't-unseen', ws: 'w0', state: 'done', unread: true, stateStartedAt: ago(4 * 60e3), created: ago(10 * 60e3) },
+    { run: 'r-seen', terminal: 't-seen', ws: 'w0', state: 'done', unread: false, stateStartedAt: ago(2 * 3600e3), created: ago(3 * 3600e3) },
+    { run: 'r-idle', terminal: 't-idle', ws: 'w0', state: 'idle', created: ago(4 * 86400e3) },
+    { run: 'r-int', terminal: 't-int', ws: 'w0', state: 'done', interrupted: true, unread: false, stateStartedAt: ago(12 * 60e3), created: ago(20 * 60e3) },
+    { run: 'r-int-bg', terminal: 't-int-bg', ws: 'w0', state: 'done', interrupted: true, backgroundCommands: 2, stateStartedAt: ago(3 * 60e3), created: ago(20 * 60e3) },
+    { run: 'r-unseen-bg', terminal: 't-unseen-bg', ws: 'w0', state: 'done', unread: true, backgroundCommands: 1, stateStartedAt: ago(3 * 60e3), created: ago(20 * 60e3) },
+    { run: 'r-ask', terminal: 't-ask', ws: 'w0', state: 'done', unread: true, endsAsking: '要继续吗？', stateStartedAt: ago(5 * 60e3), created: ago(10 * 60e3) },
+  ];
+  const terms = [
+    { id: 't-u-unseen', ws: 'w0', alive: true, created: ago(15 * 60e3), unmanaged: { engine: 'claude', state: 'done', unread: true, stateAt: ago(6 * 60e3) } },
+    { id: 't-u-int', ws: 'w0', alive: true, created: ago(15 * 60e3), unmanaged: { engine: 'claude', state: 'interrupted', stateAt: ago(7 * 60e3) } },
+  ];
+  const byTerm = new Map(model.agentRows('w0', managed, terms, now).map((r) => [r.terminalId, r]));
+
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-wait'), { now }), { text: '等你回答', tone: 'waiting' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-err'), { now }), { text: '上游出错', tone: 'error' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-stuck'), { now }), { text: '疑似卡住 15 分', tone: 'stuck' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-unseen'), { cache: '缓存 2 分', now }), { text: '缓存 2 分', tone: 'cache' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-unseen'), { now }), { text: '未看', tone: 'unseen' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-u-unseen'), { now }), { text: '未看', tone: 'unseen' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-int'), { now }), { text: '已中断', tone: 'interrupted' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-u-int'), { now }), { text: '已中断', tone: 'interrupted' });
+  assert.equal(model.sidebarRowIndicator(byTerm.get('t-int-bg')), 'background');
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-int-bg'), { now }), { text: '3m', tone: 'age' });
+  assert.equal(model.sidebarRowIndicator(byTerm.get('t-unseen-bg')), 'background');
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-unseen-bg'), { now }), { text: '3m', tone: 'age' });
+  assert.equal(model.sidebarRowIndicator(byTerm.get('t-ask')), 'waiting');
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-ask'), { now }), { text: '5m', tone: 'age' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-seen'), { now }), { text: '2h', tone: 'age' });
+  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-idle'), { now }), { text: '4d', tone: 'age' });
+  assert.equal(model.personaTrailingMeta(null, { now }), null);
 });
 
 // ---------- 2. Dual-style toggling, persistence, and DOM parity ----------
@@ -308,14 +360,139 @@ test('empty model renders zero literal "unknown" in both Persona and Classic, wh
     assert.equal(workRow.querySelector('.agent-model').getAttribute('title'), 'claude-sonnet-4-6');
     assert.equal(workRow.classList.contains('is-working'), true);
 
-    // Trailing signal slot carries urgent word > age.
+    // Trailing signal slot carries urgent word > unseen > interrupted > age.
     assert.equal(waitRow.querySelector('.agent-trailing').dataset.tone, 'waiting');
     assert.equal(waitRow.querySelector('.agent-trailing').textContent, '等你回答');
     assert.equal(errRow.querySelector('.agent-trailing').dataset.tone, 'error');
     assert.equal(errRow.querySelector('.agent-trailing').textContent, '上游出错');
+    assert.equal(unseenRow.classList.contains('is-unread-done'), true);
+    assert.equal(unseenRow.querySelector('.agent-trailing').dataset.tone, 'unseen');
+    assert.equal(unseenRow.querySelector('.agent-trailing').textContent, '未看');
+    assert.match(unseenRow.querySelector('.agent-trailing').getAttribute('title'), /^未看 · 4m$/);
+    assert.match(unseenRow.getAttribute('title'), /状态已持续 4m/);
+    assert.equal(seenRow.classList.contains('is-unread-done'), false);
     assert.equal(seenRow.querySelector('.agent-trailing').dataset.tone, 'age');
     assert.equal(seenRow.querySelector('.agent-trailing').textContent, '3h');
   }
+});
+
+test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserves quiet a11y nodes, and invalidates W8 cache on state transitions', () => {
+  const now = Date.now();
+  const iso = (d) => new Date(now - d).toISOString();
+  const agents = new Map([
+    ['w0', [
+      { run: 'r-work', terminal: 't-work', ws: 'w0', title: '运行中任务', profile: 'claude', engine: 'claude', state: 'working', stateStartedAt: iso(5 * 60e3), created: iso(20 * 60e3), usage: {} },
+      { run: 'r-unseen', terminal: 't-unseen', ws: 'w0', title: '完成未看任务', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: iso(4 * 60e3), created: iso(19 * 60e3), usage: {} },
+      { run: 'r-seen', terminal: 't-seen', ws: 'w0', title: '已看历史任务', profile: 'claude', engine: 'claude', state: 'done', unread: false, stateStartedAt: iso(2 * 3600e3), created: iso(18 * 60e3), usage: {} },
+      { run: 'r-idle', terminal: 't-idle', ws: 'w0', title: '空闲历史任务', profile: 'codex', engine: 'codex', state: 'idle', created: iso(4 * 86400e3), usage: {} },
+      { run: 'r-int', terminal: 't-int', ws: 'w0', title: '手动打断任务', profile: 'codex', engine: 'codex', state: 'done', interrupted: true, stateStartedAt: iso(12 * 60e3), created: iso(17 * 60e3), usage: {} },
+      { run: 'r-int-bg', terminal: 't-int-bg', ws: 'w0', title: '打断但后台仍在跑', profile: 'claude', engine: 'claude', state: 'done', interrupted: true, backgroundCommands: 2, stateStartedAt: iso(3 * 60e3), created: iso(16 * 60e3), usage: {} },
+    ]],
+  ]);
+  const p = createSidebarPage({
+    agentsByWs: agents,
+    projects: [{ id: 'p0', name: 'Project Alpha', path: '/repo/alpha' }],
+    workspaces: [{ id: 'w0', projectId: 'p0', name: 'Workspace Alpha', path: '/repo/alpha', roots: [] }],
+  });
+
+  // Unread-done row: .is-unread-done + filled check + 「未看」 pill with age tooltip.
+  const unseenRow = p.row('t-unseen');
+  assert.equal(unseenRow.classList.contains('is-unread-done'), true);
+  assert.ok(unseenRow.querySelector(':scope > .st.complete.unread-done'));
+  assert.equal(unseenRow.querySelector('.agent-trailing').dataset.tone, 'unseen');
+  assert.equal(unseenRow.querySelector('.agent-trailing').textContent, '未看');
+  assert.equal(unseenRow.querySelector('.agent-trailing').getAttribute('title'), '未看 · 4m');
+  assert.match(unseenRow.getAttribute('title'), /状态已持续 4m/);
+
+  // Interrupted row (no background commands): pause icon + 「已中断」 pill with age tooltip.
+  const intRow = p.row('t-int');
+  assert.equal(intRow.classList.contains('is-unread-done'), false);
+  assert.ok(intRow.querySelector(':scope > .st.interrupted'));
+  assert.equal(intRow.querySelector('.agent-trailing').dataset.tone, 'interrupted');
+  assert.equal(intRow.querySelector('.agent-trailing').textContent, '已中断');
+  assert.equal(intRow.querySelector('.agent-trailing').getAttribute('title'), '已中断 · 12m');
+
+  // Interrupted row with active background commands stays 'background' (clock + age, NOT '已中断').
+  const intBgRow = p.row('t-int-bg');
+  assert.ok(intBgRow.querySelector(':scope > .st.complete'));
+  assert.equal(intBgRow.querySelector('.agent-trailing').dataset.tone, 'age');
+  assert.equal(intBgRow.querySelector('.agent-trailing').textContent, '3m');
+
+  // Quiet rows preserve exact indicator DOM nodes & a11y attributes (CSS hides them visually via opacity: 0).
+  for (const [termId, cls] of [['t-seen', 'seen'], ['t-idle', 'idle']]) {
+    const r = p.row(termId);
+    const st = r.querySelector(`:scope > .st.${cls}`);
+    assert.ok(st, `${termId} preserves .st.${cls} DOM node`);
+    assert.equal(st.getAttribute('role'), 'img');
+    assert.ok(st.getAttribute('aria-label'), `${termId} preserves status aria-label`);
+    assert.equal(r.classList.contains('is-unread-done'), false);
+    assert.equal(r.querySelector('.agent-trailing').dataset.tone, 'age');
+  }
+
+  // Selected + unread-done: single-click with sidebarFollowOnPress=false selects the row while keeping .is-unread-done and 「未看」 pill.
+  p.app.settings.sidebarFollowOnPress = false;
+  p.dispatch(p.row('t-unseen'), 'click', { detail: 1 });
+  const selectedUnseenRow = p.row('t-unseen');
+  assert.equal(selectedUnseenRow.getAttribute('aria-selected'), 'true');
+  assert.equal(selectedUnseenRow.classList.contains('is-unread-done'), true);
+  assert.ok(selectedUnseenRow.querySelector(':scope > .st.complete.unread-done'));
+  assert.equal(selectedUnseenRow.querySelector('.agent-trailing').dataset.tone, 'unseen');
+  assert.equal(selectedUnseenRow.querySelector('.agent-trailing').textContent, '未看');
+
+  // Transition 1: unread-done -> seen while selected invalidates W8 cache immediately and clears .is-unread-done & 「未看」 pill.
+  const list = p.app.agentsByWs.get('w0');
+  list.find((a) => a.run === 'r-unseen').unread = false;
+  p.render();
+  const nowSeenRow = p.row('t-unseen');
+  assert.equal(nowSeenRow.getAttribute('aria-selected'), 'true');
+  assert.equal(nowSeenRow.classList.contains('is-unread-done'), false);
+  assert.ok(nowSeenRow.querySelector(':scope > .st.seen'));
+  assert.equal(nowSeenRow.querySelector('.agent-trailing').dataset.tone, 'age');
+  assert.equal(nowSeenRow.querySelector('.agent-trailing').textContent, '4m');
+
+  // Transition 2: working -> interrupted invalidates W8 cache immediately and shows 「已中断」 pill.
+  const workCard = list.find((a) => a.run === 'r-work');
+  workCard.state = 'done';
+  workCard.interrupted = true;
+  p.render();
+  const nowIntRow = p.row('t-work');
+  assert.ok(nowIntRow.querySelector(':scope > .st.interrupted'));
+  assert.equal(nowIntRow.querySelector('.agent-trailing').dataset.tone, 'interrupted');
+  assert.equal(nowIntRow.querySelector('.agent-trailing').textContent, '已中断');
+
+  // Transition 3: background commands finish on interrupted row -> flips from age to 「已中断」 pill.
+  list.find((a) => a.run === 'r-int-bg').backgroundCommands = 0;
+  p.render();
+  const nowIntBgRow = p.row('t-int-bg');
+  assert.ok(nowIntBgRow.querySelector(':scope > .st.interrupted'));
+  assert.equal(nowIntBgRow.querySelector('.agent-trailing').dataset.tone, 'interrupted');
+  assert.equal(nowIntBgRow.querySelector('.agent-trailing').textContent, '已中断');
+
+  // Workspace row wsStatus reflects unread-done only when an agent has indicator === 'unread-done' (not background).
+  const wsPage = createSidebarPage({
+    agentsByWs: new Map([['w0', [
+      { run: 'r-u', terminal: 't-u', ws: 'w0', title: '完成未看', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: iso(4 * 60e3), created: iso(10 * 60e3), usage: {} },
+      { run: 'r-bg', terminal: 't-bg', ws: 'w0', title: '后台命令中', profile: 'claude', engine: 'claude', state: 'done', unread: true, backgroundCommands: 1, stateStartedAt: iso(3 * 60e3), created: iso(9 * 60e3), usage: {} },
+    ]]]),
+    projects: [{ id: 'p0', name: 'Project Alpha', path: '/repo/alpha' }],
+    workspaces: [{ id: 'w0', projectId: 'p0', name: 'Workspace Alpha', path: '/repo/alpha', roots: [] }],
+  });
+  assert.ok(wsPage.card('w0').querySelector('.ws-row').querySelector(':scope > .st.complete.unread-done'));
+  wsPage.app.agentsByWs.get('w0').find((a) => a.run === 'r-u').unread = false;
+  wsPage.render();
+  assert.ok(wsPage.card('w0').querySelector('.ws-row').querySelector(':scope > .st.seen'), 'ws-row drops unread-done when only background-command done agent remains unread');
+
+  // CSS rules: Persona hides quiet indicators visually via opacity: 0 while keeping layout/DOM, lifts interrupted glyph, highlights .is-unread-done (including selected + Lead badge), and styles unseen/interrupted pills.
+  const css = read('css/app.css');
+  assert.match(css, /\.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 22%, var\(--muted-foreground\)\);/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row > \.st\.seen\s*\{/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.seen,\s*\n#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.idle\s*\{\s*opacity:\s*0;\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.interrupted\s*\{\s*color:\s*var\(--muted-foreground\);\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done\s*\{[^}]*box-shadow:\s*inset 2\.5px 0 0 var\(--agent-done\)/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done \.agent-team-entry:not\(:hover\):not\(:focus-visible\)\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done\[aria-selected="true"\][\s\S]*?box-shadow:\s*inset 2\.5px 0 0 var\(--agent-done\)/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="unseen"\]\s*\{[^}]*color:\s*var\(--agent-done\)/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="interrupted"\]\s*\{[^}]*color:\s*var\(--muted-foreground\)/);
 });
 
 // ---------- 4. Quick status filters & transient expansion ----------
@@ -397,11 +574,16 @@ test('Persona mark-all-seen bar calls markSeen on unseen-done cards only and hid
   assert.equal(seenBar.hidden, false);
 
   // Clicking 「全部标为已看」 marks ONLY r-unseen (never r-wait, r-err, or r-work).
+  assert.equal(p.row('t-unseen').classList.contains('is-unread-done'), true);
+  assert.equal(p.row('t-unseen').querySelector('.agent-trailing').dataset.tone, 'unseen');
   seenBtn.click();
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(p.markSeenCalls, [['r-unseen']]);
   p.render();
   assert.equal(seenBar.hidden, true, 'bar hides once all unseen-done cards are cleared');
+  assert.equal(p.row('t-unseen').classList.contains('is-unread-done'), false);
+  assert.equal(p.row('t-unseen').querySelector('.agent-trailing').dataset.tone, 'age');
+  assert.equal(p.row('t-unseen').querySelector('.agent-trailing').textContent, '4m');
 });
 
 // ---------- 6. Command palette, Part A relaxations & Part C chrome/tokens ----------
@@ -538,6 +720,7 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
   const light = tokenReader(lightRoot, dark);
   for (const [mode, tok] of [['dark', dark], ['light', light]]) {
     const sb = tok('worktree-sidebar');
+    const card = tok('card');
     const fg = tok('foreground');
     const mf = tok('muted-foreground');
     const scm = tok('sidebar-current-muted');
@@ -545,6 +728,15 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
     const cardAct = colorMix(fg, 0.05, sb);
     const rowHov = colorMix(fg, 0.06, cardAct);
     const rowSel = colorMix(fg, 0.10, cardAct);
+    const unseenRowInact = colorMix(tok('agent-done'), 0.09, sb);
+    const unseenRow = colorMix(tok('agent-done'), 0.09, cardAct);
+    const unseenRowHov = colorMix(tok('agent-done'), 0.13, cardAct);
+    const unseenRowSel = colorMix(tok('agent-done'), 0.15, cardAct);
+    const unseenPillBg = colorMix(tok('agent-done'), 0.14, card);
+    const interruptedPillBg = colorMix(fg, 0.07, card);
+    const classicCardAct = colorMix(fg, 0.10, sb);
+    const classicRowHov = colorMix(tok('accent'), 0.18, classicCardAct);
+    const classicRowSel = colorMix(tok('accent'), 0.70, classicCardAct);
     const pillPress = colorMix(fg, 0.08, sb);
     const seenBg = colorMix(tok('agent-done'), 0.10, sb);
 
@@ -559,6 +751,17 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
       ['trailing cache (status-warn) on selected row', tok('status-warn'), rowSel],
       ['trailing waiting badge on selected row', tok('agent-question-text'), colorMix(tok('agent-question'), 0.14, rowSel)],
       ['trailing error badge on selected row', tok('agent-error-text'), colorMix(tok('agent-error'), 0.14, rowSel)],
+      ['trailing unseen pill on opaque pill bg', tok('agent-done'), unseenPillBg],
+      ['trailing interrupted pill on opaque pill bg', mf, interruptedPillBg],
+      ['unseen row title on inactive card', fg, unseenRowInact],
+      ['unseen row title on unseen row', fg, unseenRow],
+      ['unseen row title on unseen hover row', fg, unseenRowHov],
+      ['unseen row title on unseen selected row', fg, unseenRowSel],
+      ['unseen row title-tail on unseen row', colorMix(fg, 0.75, unseenRow), unseenRow],
+      ['unseen row title-tail on unseen selected row', colorMix(fg, 0.75, unseenRowSel), unseenRowSel],
+      ['unseen row title-field/team-entry on unseen row', scm, unseenRow],
+      ['unseen row title-field/team-entry on unseen hover row', scm, unseenRowHov],
+      ['unseen row title-field/team-entry on unseen selected row', scm, unseenRowSel],
       ['filter unseen count on sb', tok('agent-done'), sb],
       ['filter pressed count (inherited fg)', fg, pillPress],
       ['seen-all button on seen bar', tok('agent-done'), seenBg],
@@ -568,9 +771,25 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
       const r = contrastRatio(a, b);
       assert.ok(r >= 4.5, `${mode} ${label}: ${r.toFixed(2)} < 4.5`);
     }
-    for (const [label, bg] of [['active card', cardAct], ['selected row', rowSel], ['pressed pill', pillPress]]) {
-      const r = contrastRatio(ring, bg);
-      assert.ok(r >= 3.0, `${mode} focus ring on ${label}: ${r.toFixed(2)} < 3.0`);
+    const nonTextPairs = [
+      ['focus ring on active card', ring, cardAct],
+      ['focus ring on selected row', ring, rowSel],
+      ['focus ring on pressed pill', ring, pillPress],
+      ['focus ring on unseen row', ring, unseenRow],
+      ['focus ring on unseen hover row', ring, unseenRowHov],
+      ['focus ring on unseen selected row', ring, unseenRowSel],
+      ['unread-done check & rail on unseen selected row', tok('agent-done'), unseenRowSel],
+      ['persona interrupted pause glyph on active card', mf, cardAct],
+      ['persona interrupted pause glyph on selected row', scm, rowSel],
+      ['classic seen check on sb', colorMix(tok('agent-done'), 0.22, mf), sb],
+      ['classic seen check on active card', colorMix(tok('agent-done'), 0.22, mf), classicCardAct],
+      ['classic seen check on hover row', colorMix(tok('agent-done'), 0.34, scm), classicRowHov],
+      ['classic seen check on selected row', colorMix(tok('agent-done'), 0.34, scm), classicRowSel],
+      ['persona ws seen check on active card', colorMix(mf, 0.75, cardAct), cardAct],
+    ];
+    for (const [label, a, b] of nonTextPairs) {
+      const r = contrastRatio(a, b);
+      assert.ok(r >= 3.0, `${mode} ${label}: ${r.toFixed(2)} < 3.0`);
     }
   }
 });
