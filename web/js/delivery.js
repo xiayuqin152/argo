@@ -88,7 +88,7 @@ const historyErrorOf = (run) => app.agents.get(run)?.nativeSourcesError || '';
 // ok consumes the attempt, including unknown; only notSent permits retry.
 // attempt/waitLink/signal (FT37-01): a whole message's id for loomd's
 // duplicate check, how long it may wait for an unknown link, and a cancel.
-export async function deliver({ terminal, run, ctx, text, submit = false, source = '', when = 'auto', notBefore = null, readonly = false, focus = true, notify = true, attempt = '', waitLink = 0, signal = null, onDispatch = null, valid = () => true, hostID = activeHostID(), target = null } = {}) {
+export async function deliver({ terminal, run, ctx, text, images = [], submit = false, source = '', when = 'auto', notBefore = null, readonly = false, focus = true, notify = true, attempt = '', waitLink = 0, signal = null, onDispatch = null, valid = () => true, hostID = activeHostID(), target = null } = {}) {
   const hostApi = apiFor(hostID);
   const pane = !target && terminal ? paneOf(terminal, hostID) : null;
   const t = target ? { terminal, run: target.run || null }
@@ -97,8 +97,9 @@ export async function deliver({ terminal, run, ctx, text, submit = false, source
   if (t.error) { toast(t.error, 'warn'); return { ok: false, notSent: true, error: t.error }; }
   const p = paneOf(t.terminal, hostID);
   const cwd = p?.info.cwdNow || p?.info.cwd || app.terms.get(t.terminal)?.cwdNow || app.terms.get(t.terminal)?.cwd || '';
+  const imageList = Array.isArray(images) ? images.filter((img) => typeof img === 'string' && img.length > 0) : [];
   const body = M.cleanText(typeof text === 'function' ? text({ terminal: t.terminal, run: t.run, cwd }) : text);
-  if (!body.trim()) return { ok: false, notSent: true, error: '消息内容为空' };
+  if (!body.trim() && !imageList.length) return { ok: false, notSent: true, error: '消息内容为空' };
   const dispatch = () => {
     if (!valid() || activeHostID() !== hostID) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
     onDispatch?.();
@@ -115,12 +116,14 @@ export async function deliver({ terminal, run, ctx, text, submit = false, source
       return { ok: false, notSent: true, error, terminal: t.terminal, run: null, name };
     }
     const discussPrefix = M.DISCUSS_PREFIX || '只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。';
-    const textBody = readonly ? discussPrefix + body : body;
+    const textBody = body.trim() ? (readonly ? discussPrefix + body : body) : (readonly ? discussPrefix : '');
     // A manual write can wait behind earlier terminal input. Check the caller
     // now and again in the queued callback immediately before its HTTP write.
     if (manual && (!valid() || activeHostID() !== hostID)) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null, name };
-    const sent = manual ? await quickSend(t.terminal, M.directPayload(textBody, { agent: true }), submit, { hostID, target, attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
-    const ok = manual ? sent.ok : await writeTo(t.terminal, M.directPayload(textBody, { bracketedMode: !!p?.bracketedMode, submit }));
+    const payload = textBody ? M.directPayload(textBody, { agent: true }) : '';
+    const sent = manual ? await quickSend(t.terminal, payload, submit, { hostID, target, ...(imageList.length ? { images: imageList } : {}), attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
+    const plainText = imageList.length ? (textBody ? `${imageList.join(' ')} ${textBody}` : imageList.join(' ')) : textBody;
+    const ok = manual ? sent.ok : await writeTo(t.terminal, M.directPayload(plainText, { bracketedMode: !!p?.bracketedMode, submit }));
     const unknown = manual ? M.isDeliveryUnknown(sent) : !ok;
     if (unknown && notify) toast(M.UNKNOWN_DELIVERY_MESSAGE, 'warn');
     else if (!ok && sent?.message && notify) toast(sent.message, 'warn');
@@ -132,7 +135,8 @@ export async function deliver({ terminal, run, ctx, text, submit = false, source
   if (target && hostID !== activeHostID()) return { ok: false, notSent: true, error: '请切到消息所属主机再发送' };
   if (!(await confirmHanded(t.run, { valid })) || !valid() || activeHostID() !== hostID) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: t.run };
   try {
-    const res = await hostApi.enqueue(t.run, { text: body, submit, source, when, ...(target ? { target } : {}), ...(readonly ? { readonly: true } : {}), ...(notBefore ? { notBefore: new Date(notBefore).toISOString() } : {}) }, { attempt, waitLink, signal, onDispatch: dispatch });
+    const bodyText = body.trim() ? body : '';
+    const res = await hostApi.enqueue(t.run, { text: bodyText, ...(imageList.length ? { images: imageList } : {}), submit, source, when, ...(target ? { target } : {}), ...(readonly ? { readonly: true } : {}), ...(notBefore ? { notBefore: new Date(notBefore).toISOString() } : {}) }, { attempt, waitLink, signal, onDispatch: dispatch });
     if (!res) throw Object.assign(new Error('未收到有效投递回执'), { mayHaveBeenDelivered: true });
     if (res.delivered) { if (focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal); }
     else if (res.pasted) toast(res.note, 'warn'); // BG103-04: in the CLI's input box, no Enter
@@ -429,6 +433,7 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
     return full.item;
   }
   function fullText(it, row, rev, later = false, loaded = () => {}) {
+    const imgFallback = (x) => (x?.images?.length > 1 ? `[${x.images.length} 张图片]` : x?.images?.length === 1 ? '[图片]' : '');
     const pre = h('pre.dq-text');
     let complete = false;
     const details = h('details', { ontoggle: async () => {
@@ -437,16 +442,16 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
       try {
         const full = await readFull(it, row(), rev, later);
         if (!details.open || !rowCurrent(row(), rev) || row()._queueEditing) return;
-        pre.textContent = full.text;
+        pre.textContent = full.text || (full.images?.length ? full.images.join('\n') : imgFallback(full));
         loaded(full);
         complete = true;
       } catch (e) { if (rowCurrent(row(), rev)) pre.textContent = e.message; }
-    } }, h('summary.dq-text', M.preview(it.text, 240), it.truncatedFields?.length ? '（预览，展开查看全文）' : ''), pre);
+    } }, h('summary.dq-text', M.preview(it.text, 240) || imgFallback(it), it.truncatedFields?.length ? '（预览，展开查看全文）' : ''), pre);
     const copy = h('button.btn.sm.dq-copy', { type: 'button', onclick: async () => {
       try {
         await copyLater(readFull(it, row(), rev, later), full => {
           if (!rowCurrent(row(), rev) || row()._queueEditing) throw new Error('消息状态已变化，请重新复制');
-          return full.text;
+          return full.text || (full.images?.length ? full.images.join('\n') : '');
         });
         if (rowCurrent(row(), rev)) toast('已复制全文');
       } catch (e) { if (rowCurrent(row(), rev)) toastError('复制失败：', e); }
@@ -457,7 +462,7 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
     const rev = revision;
     let li;
     li = h('li.dq-item.dq-later', fullText(it, () => li, rev, true),
-      h('div.dq-meta', h('span.dq-at', M.laterText(it.not_before)), it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null),
+      h('div.dq-meta', h('span.dq-at', M.laterText(it.not_before)), it.images?.length ? h('span.dq-src.dq-img-count', `附图 ${it.images.length} 张`) : null, it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null),
       h('div.dq-acts', h('button.btn.sm.danger', { type: 'button', 'aria-label': `取消 ${M.laterText(it.not_before)} 的定时消息`, onclick: () => act(() => hostApi.withdrawQueued(run, it.id), '已取消定时发送') }, '取消')));
     return li;
   }
@@ -471,7 +476,7 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
       + (unknown ? '移除后其余排队消息可继续发送。' : '');
     let li;
     li = h('li.dq-item.dq-native',
-      h('div.dq-meta', h('strong', label), it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null),
+      h('div.dq-meta', h('strong', label), it.images?.length ? h('span.dq-src.dq-img-count', `附图 ${it.images.length} 张`) : null, it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null),
       fullText(it, () => li, rev, false, full => { note.textContent = status(full); }),
       note,
       it.target?.session ? h('div.dq-meta', `原会话：${it.target.session}`) : null,
@@ -498,7 +503,7 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
     const src = auto
       ? h(auto.jump ? 'button.dq-src.dq-origin' : 'span.dq-src.dq-origin', { type: auto.jump ? 'button' : undefined, title: auto.title, onclick: auto.jump ? () => openOrigin(auto.jump) : undefined }, auto.text)
       : it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null;
-    const meta = h('div.dq-meta', it.parked ? h('span.dq-parked', { title: '这条在打断前排队，会话随后被清空（/clear）：不会自动送进新会话，要送就点「立即发送」，不要就撤回' }, '会话已清空，不会自动送出') : null, a.mark ? h('span.dq-pasted', a.mark) : null, src, it.submit ? h('span.dq-enter', { title: '送达后按回车提交' }, '发送后回车') : h('span', '只粘贴，不回车'));
+    const meta = h('div.dq-meta', it.parked ? h('span.dq-parked', { title: '这条在打断前排队，会话随后被清空（/clear）：不会自动送进新会话，要送就点「立即发送」，不要就撤回' }, '会话已清空，不会自动送出') : null, a.mark ? h('span.dq-pasted', a.mark) : null, it.images?.length ? h('span.dq-src.dq-img-count', `附图 ${it.images.length} 张`) : null, src, it.submit ? h('span.dq-enter', { title: '送达后按回车提交' }, '发送后回车') : h('span', '只粘贴，不回车'));
     const sendBtn = h('button.btn.sm.dq-send-now', { type: 'button', disabled: !!blocked, title: blocked || a.sendTitle, onclick: () => { if (actionable() && !blocked) return act(() => hostApi.sendQueued(run, it.id), '已发送'); } }, a.send);
     (me._sendButtons ||= []).push({ btn: sendBtn, sendTitle: a.sendTitle });
     li = h('li.dq-item', text, meta,
@@ -517,12 +522,18 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
       if (!rowCurrent(li, rev) || li._queueEditing || !M.queuedActions(full).editable || full.deliveryUnknown) return;
       li._queueEditing = true;
       me._editingLi = li;
-      const ta = h('textarea.text.dq-edit', { 'aria-label': '编辑排队消息', rows: Math.min(12, Math.max(3, full.text.split('\n').length)) });
-      ta.value = full.text;
+      const fullBody = typeof full.text === 'string' ? full.text : '';
+      const hasImages = Array.isArray(full.images) && full.images.length > 0;
+      const ta = h('textarea.text.dq-edit', { 'aria-label': '编辑排队消息', rows: Math.min(12, Math.max(3, fullBody.split('\n').length)), ...(hasImages ? { placeholder: '附带图片（正文可留空）' } : {}) });
+      ta.value = fullBody;
       const enter = h('input', { type: 'checkbox', checked: full.submit });
-      li.replaceChildren(ta, h('label.dq-check', enter, '送达后按回车'),
+      li.replaceChildren(ta, ...(hasImages ? [h('div.dq-meta', h('span.dq-src.dq-img-count', `附图 ${full.images.length} 张`))] : []), h('label.dq-check', enter, '送达后按回车'),
         h('div.dq-acts',
-          h('button.btn.sm.primary', { type: 'button', onclick: () => { if (current() && !writing && list.contains(li) && li._queueEditing) act(() => hostApi.editQueued(run, it.id, { text: ta.value, submit: enter.checked })); } }, '保存'),
+          h('button.btn.sm.primary', { type: 'button', onclick: () => {
+            if (!current() || writing || !list.contains(li) || !li._queueEditing) return;
+            if (!ta.value.trim() && !hasImages) { toast('消息内容为空', 'warn'); return; }
+            act(() => hostApi.editQueued(run, it.id, { text: ta.value, submit: enter.checked }));
+          } }, '保存'),
           h('button.btn.sm', { type: 'button', onclick: () => {
             li._queueEditing = false;
             if (me._editingLi === li) me._editingLi = null;

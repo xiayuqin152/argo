@@ -255,7 +255,8 @@ export function chatReceiptStatus(result) {
 export function normalizeEchoText(text) {
   return String(text ?? '')
     .replace(/<attached_images>[\s\S]*?<\/attached_images>/gi, '')
-    .replace(/<\/?pasted_content[^>]*>/gi, '')
+    .replace(/<\/?pasted_content(?:\s[^>]*)?>/gi, '')
+    .replace(/<image(?:\s[^>]*)?>|<\/image>/gi, '')
     .replace(/\[Image #\d+\]/gi, '')
     .replace(/\s+/gu, '');
 }

@@ -15,7 +15,7 @@ import { resolveTermPath } from './linkage.js';
 import { checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths } from './drop-format.js';
 import { pastedImages, unsupportedImagesText } from './clip-model.js';
 import { isRemoteDrag, readRemoteDrag } from './xfer-format.js';
-import { chatScope, capChatReceipts, chatReceiptStatus, nearChatBottom, CHAT_DELIVERED_GRACE_MS, reconcileChatReceipts, readWorkingEnterMode, writeWorkingEnterMode, isSlashCommandText, chatSlashMatches, resolveChatSendMode } from './agent-chat-model.js';
+import { chatScope, capChatReceipts, chatReceiptStatus, nearChatBottom, CHAT_DELIVERED_GRACE_MS, reconcileChatReceipts, isSlashCommandText, chatSlashMatches, resolveChatSendMode } from './agent-chat-model.js';
 import { slashTable } from './slash-commands.js';
 import { usageMetrics, consumptionRows, cacheExpiryNote, resumeRefusal } from './usage.js';
 import { chatModelNameOK } from './chat-model-model.js';
@@ -24,7 +24,7 @@ import { ChatNavigation } from './agent-chat-navigation.js';
 import { ChatRail } from './agent-chat-rail.js';
 import { projectChat, chatElapsed, resolveToolFile } from './agent-chat-tools-model.js';
 import { chatToolNode } from './agent-chat-tools.js';
-import { isImage, fileURL, extractChatImagePaths, chatImageURL } from './images-model.js';
+import { isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
 import { viewImage } from './images.js';
 import { copyText } from './clipboard.js';
 import { openLocalPath } from './file-links.js';
@@ -161,56 +161,64 @@ function fallbackIsSlashText(text) {
   const trimmed = text.trim();
   return !!trimmed && !/[\r\n]/.test(trimmed) && SLASH_CMD_FALLBACK_RE.test(trimmed);
 }
-function shortDirLabel(cwd) {
-  const raw = String(cwd || '').trim();
-  if (!raw) return '';
-  const clean = raw.replace(/\/+$/, '');
-  if (!clean) return '/';
-  return clean.split('/').filter(Boolean).pop() || '/';
-}
+const RASTER_IMAGE_RE = /\.(?:png|jpe?g|gif|webp)$/i;
+const LEGACY_IMAGE_PREFIXES = ['请用 Read查看图片：', '请用图片查看工具查看图片：'];
 const NON_IMAGE_KINDS = new Set(['message', 'comment', 'terminal', 'web', 'page', 'answer', 'path', 'requirements', 'code', 'restored']);
 const ATTACHED_IMAGE_BLOCK_EXACT_RE = /^<attached_images>\r?\n((?:(?!<\/attached_images>)[\s\S])*?)\r?\n<\/attached_images>$/i;
-function attachedImageLinesOf(a) {
+function parseLegacyImagePath(raw) {
+  let v = String(raw || '').trim();
+  if (!v) return '';
+  if (v.startsWith('@')) v = v.slice(1).trim();
+  if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+    try {
+      const parsed = JSON.parse(v);
+      v = typeof parsed === 'string' ? parsed : v.slice(1, -1);
+    } catch { v = v.slice(1, -1); }
+  } else if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
+    v = v.slice(1, -1);
+  }
+  return v.trim();
+}
+function nativeImagePathsOf(a) {
   if (!a || typeof a !== 'object') return null;
   if (typeof a.kind === 'string' && NON_IMAGE_KINDS.has(a.kind)) return null;
   const text = typeof a.text === 'string' ? a.text.trim() : '';
   const m = ATTACHED_IMAGE_BLOCK_EXACT_RE.exec(text);
   if (m) {
-    const lines = m[1].split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (lines.length) return lines;
+    const paths = [];
+    for (const rawLine of m[1].split(/\r?\n/)) {
+      const t = rawLine.trim();
+      if (!t) continue;
+      const p = parseLegacyImagePath(t.replace(/^path:\s*/i, ''));
+      if (p) paths.push(p);
+    }
+    if (paths.length) return paths;
   }
-  if (a.image === true && typeof a.title === 'string' && a.title) return [`path:${a.title}`];
-  return null;
-}
-function coalesceImageAttachments(attachments) {
-  const list = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
-  const coalesceRuns = (items) => {
-    const out = [];
-    let imgLines = null;
-    const flush = () => {
-      if (!imgLines) return;
-      out.push({ image: true, text: `<attached_images>\n${imgLines.join('\n')}\n</attached_images>` });
-      imgLines = null;
-    };
-    for (const a of items) {
-      const lines = attachedImageLinesOf(a);
-      if (lines) {
-        if (!imgLines) imgLines = [];
-        imgLines.push(...lines);
-      } else {
-        flush();
-        out.push(a);
+  for (const prefix of LEGACY_IMAGE_PREFIXES) {
+    if (text.startsWith(prefix)) {
+      const rest = text.slice(prefix.length);
+      if (!/[\r\n]/.test(rest)) {
+        const p = parseLegacyImagePath(rest);
+        if (p) return [p];
       }
     }
-    flush();
-    return out;
-  };
-  const comments = list.filter((a) => a?.kind === 'comment');
-  if (comments.length > 1) {
-    const others = list.filter((a) => a?.kind !== 'comment');
-    return [...coalesceRuns(others), ...comments];
   }
-  return coalesceRuns(list);
+  if (a.image === true) {
+    const p = (typeof a.title === 'string' && a.title.trim()) || text;
+    if (p) return [p];
+  }
+  return null;
+}
+function partitionChatAttachments(attachments) {
+  const images = [];
+  const otherAttachments = [];
+  for (const a of Array.isArray(attachments) ? attachments : []) {
+    if (!a) continue;
+    const imgPaths = nativeImagePathsOf(a);
+    if (imgPaths && imgPaths.length) images.push(...imgPaths);
+    else otherAttachments.push(a);
+  }
+  return { images, otherAttachments };
 }
 const store = (() => { try { return window.localStorage; } catch { return null; } })();
 if (!document.querySelector('link[data-loom="agent-chat"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/agent-chat.css'), dataset: { loom: 'agent-chat' } }));
@@ -242,12 +250,10 @@ export class AgentChat {
     this.lastIdentity = null;
     this.attentionReceipts = new Set();
     this.resumingError = false;
-    this.workingEnterMode = typeof readWorkingEnterMode === 'function' ? readWorkingEnterMode(store) : 'cli';
     this.slashItems = [];
     this.slashIndex = 0;
     this.slashMenuOpen = false;
     this.slashLookupSeq = 0;
-    this.slashForced = false;
     this.effortOpen = false;
     this.seq = 0;
     this.stuck = true;
@@ -380,17 +386,8 @@ export class AgentChat {
       this.focus();
     } });
     this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('plus'), '添加附件');
-    this.slashBtn = h('button.btn.sm.chat-slash-btn', {
-      type: 'button', disabled: true, 'aria-label': '命令菜单', 'aria-haspopup': 'listbox', 'aria-expanded': 'false',
-      title: '打开斜杠命令菜单（也可直接输入 /）', onclick: () => this.toggleSlashMenu(),
-    }, '/');
     this.modelLabel = h('span.chat-model-label', '模型：读取中…');
     this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLabel, icon('chevronDown'));
-    this.enterModeBtn = h('button.btn.sm.chat-enter-mode', {
-      type: 'button', hidden: true, 'aria-label': '切换运行中回车默认行为',
-      title: '点击切换运行中按 Enter 的默认行为：发给 CLI 或 排队',
-      onclick: () => this.toggleWorkingEnterMode(),
-    }, this.workingEnterMode === 'queue' ? 'Enter：排队' : 'Enter：发给 CLI');
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
     this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onclick: () => this.send('interrupt') }, '打断并发送');
     this.interjectBtn = h('button.btn.sm.chat-interject', { type: 'button', hidden: true, disabled: true, onclick: () => {
@@ -399,28 +396,10 @@ export class AgentChat {
     } }, '插话');
     this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onclick: () => this.send() }, '发送', icon('send'));
     this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
-      h('div.chat-compose-actions', this.attachBtn, this.slashBtn, this.modelBtn, this.enterModeBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
+      h('div.chat-compose-actions', this.attachBtn, this.modelBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
     this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
-    this.footerCwd = h('span.chat-footer-cwd', '支持粘贴图片或拖入文件');
-    this.contextBarFill = h('span.chat-context-bar-fill');
-    this.contextBar = h('span.chat-context-bar', { 'aria-hidden': 'true' }, this.contextBarFill);
-    this.contextText = h('span.chat-context-text');
-    this.contextBtn = h('button.chat-footer-context', {
-      type: 'button',
-      hidden: true,
-      title: '查看本会话上下文与用量详情',
-      onclick: () => this.showUsageCard(this.currentCard()),
-    }, this.contextText, this.contextBar);
-    this.compactBtn = h('button.btn.sm.chat-footer-compact', {
-      type: 'button',
-      hidden: true,
-      title: '发送 /compact 压缩上下文',
-      onclick: () => { void this.triggerCompact(); },
-    }, '压缩');
-    this.footerUsage = h('div.chat-footer-usage', { hidden: true }, this.contextBtn, this.compactBtn);
-    this.footerRail = h('div.chat-footer-rail', this.footerCwd, this.footerUsage);
-    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer, this.footerRail);
+    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer);
     this.navigation = new ChatNavigation(this);
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
@@ -581,7 +560,6 @@ export class AgentChat {
     window.addEventListener('pagehide', this.onPageHide);
     const token = this.preferenceToken();
     try { this.preferred = !!token && store?.getItem?.(this.scope) === token; } catch { this.preferred = false; }
-    this.renderFooter(this.currentCard());
   }
   static clearStoredPreference(pane) {
     if (!pane) return;
@@ -785,171 +763,13 @@ export class AgentChat {
     const attachBusy = String(!!this.uploading);
     if (this.sendBtn.disabled !== sendDisabled) this.sendBtn.disabled = sendDisabled;
     if (this.attachBtn.disabled !== attachDisabled) this.attachBtn.disabled = attachDisabled;
-    if (this.slashBtn && this.slashBtn.disabled !== attachDisabled) this.slashBtn.disabled = attachDisabled;
     if (this.lastAttachBusy !== attachBusy) {
       this.lastAttachBusy = attachBusy;
       this.attachBtn.setAttribute('aria-busy', attachBusy);
     }
     this.updateDeliveryControls(this.currentCard());
-    this.renderFooter?.(this.currentCard());
     this.navigation?.updateReady(!!this.identity && !this.waiting && (this.isDead() || !this.input.disabled) && !this.modelSwitching);
     this.selectionBar?.syncBadgeNumber?.();
-  }
-  renderFooter(card = this.currentCard()) {
-    if (!this.footerRail) return;
-    const rawCwd = String(card?.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '').trim();
-    const shortDir = shortDirLabel(rawCwd);
-    const leftText = shortDir || '支持粘贴图片或拖入文件';
-    const leftTitle = rawCwd || '支持粘贴图片或拖入文件';
-    const u = card?.usage || null;
-    const m = u && typeof usageMetrics === 'function' ? usageMetrics(u) : null;
-    const hasUsage = !!m && ((m.percent !== null && m.percent > 0) || !!m.context);
-    let ctxText = '';
-    let barPct = null;
-    let level = '';
-    if (hasUsage) {
-      if (m.percent !== null) {
-        const detail = m.context && m.window ? `${m.context} / ${m.window}` : (m.context || '');
-        ctxText = detail ? `上下文 ${m.percent}% · ${detail}` : `上下文 ${m.percent}%`;
-        barPct = Math.max(0, Math.min(100, m.percent));
-      } else {
-        ctxText = `上下文 ${m.context}`;
-      }
-      level = m.contextLevel || '';
-    }
-    const ctxTitle = hasUsage
-      ? (m.contextNote ? `${ctxText} · ${m.contextNote}（点击查看用量详情）` : `${ctxText}（点击查看用量详情）`)
-      : '查看本会话上下文与用量详情';
-    const showCompact = hasUsage && !!m.contextWarn && !this.isDead();
-    const compactDisabled = !showCompact || !this.isComposerReady() || !!card?.compacting || !!this.compactingTrigger;
-    const compactTitle = (card?.compacting || this.compactingTrigger) ? '正在压缩上下文…' : '发送 /compact 压缩上下文';
-    const key = `${leftText}\0${leftTitle}\0${hasUsage ? 1 : 0}\0${ctxText}\0${ctxTitle}\0${barPct ?? ''}\0${level}\0${showCompact ? 1 : 0}\0${compactDisabled ? 1 : 0}\0${compactTitle}`;
-    if (this.lastFooterKey === key) return;
-    this.lastFooterKey = key;
-    if (this.footerCwd) {
-      if (this.footerCwd.textContent !== leftText) this.footerCwd.textContent = leftText;
-      if (this.footerCwd.title !== leftTitle) this.footerCwd.title = leftTitle;
-    }
-    if (this.footerUsage) {
-      if (this.footerUsage.hidden !== !hasUsage) this.footerUsage.hidden = !hasUsage;
-      if (this.footerUsage.dataset) {
-        if (level) this.footerUsage.dataset.level = level;
-        else delete this.footerUsage.dataset.level;
-      }
-    }
-    if (this.contextBtn) {
-      if (this.contextBtn.hidden !== !hasUsage) this.contextBtn.hidden = !hasUsage;
-      if (this.contextBtn.title !== ctxTitle) this.contextBtn.title = ctxTitle;
-      this.contextBtn.setAttribute?.('aria-label', ctxTitle);
-    }
-    if (this.contextText && this.contextText.textContent !== ctxText) this.contextText.textContent = ctxText;
-    if (this.contextBar) {
-      const barHidden = barPct === null;
-      if (this.contextBar.hidden !== barHidden) this.contextBar.hidden = barHidden;
-      if (!barHidden && this.contextBarFill?.style) this.contextBarFill.style.width = `${barPct}%`;
-    }
-    if (this.compactBtn) {
-      if (this.compactBtn.hidden !== !showCompact) this.compactBtn.hidden = !showCompact;
-      if (this.compactBtn.disabled !== compactDisabled) this.compactBtn.disabled = compactDisabled;
-      if (this.compactBtn.title !== compactTitle) this.compactBtn.title = compactTitle;
-    }
-  }
-  async triggerCompact() {
-    if (this.compactingTrigger || this.disposed || !this.isComposerReady() || this.currentCard()?.compacting || !deliverMessage) return;
-    if (activeHostID() !== this.p.hostID) { this.notice.textContent = '请切到消息所属主机再发送'; return; }
-    this.compactingTrigger = true;
-    this.renderFooter?.(this.currentCard());
-    try {
-      if (!this.input?.value?.trim() && !(this.attachments?.length) && !this.uploading && !this.composerReplying) {
-        this.input.value = '/compact';
-        this.updateComposer();
-        await this.send('auto');
-        return;
-      }
-      const identity = this.identity;
-      const unbound = !identity && this.unboundWritable ? this.unboundWritable : null;
-      const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
-      const hostID = this.p.hostID;
-      const pending = {
-        id: newAttemptID(),
-        text: '/compact',
-        draft: '/compact',
-        when: 'auto',
-        attachments: [],
-        kind: 'sending',
-        context: { identity, source: this.source || '', hostID, ws: this.p.ws, terminal: this.p.id, run: this.p.agent?.run || '' },
-      };
-      this.pending.push(pending);
-      this.renderPending();
-      const sending = this.sending ||= new Set();
-      sending.add(pending);
-      let result, dispatched = false;
-      try {
-        if (identity) {
-          const boundary = await this.api.terminalChat(this.p.id, { identity: 1 });
-          if (!this.canRetry(pending)) throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true });
-          this.applyLifecycle(boundary);
-          if (this.isDead()) throw Object.assign(new Error('当前 CLI 已退出，消息未发送'), { notSent: true });
-          if (!boundary?.identity || boundary.waiting || JSON.stringify(boundary.identity) !== JSON.stringify(identity)) {
-            throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, sessionChanged: true });
-          }
-          pending.boundaryOffset = Number.isFinite(boundary?.end) ? boundary.end : Math.max(this.tailEnd ?? 0, this.end || 0);
-        } else {
-          pending.boundaryOffset = 0;
-        }
-        result = await deliverMessage({
-          terminal: this.p.id,
-          run: runForSend || undefined,
-          hostID,
-          ...(identity ? { target: identity } : {}),
-          text: '/compact',
-          submit: true,
-          source: 'chat',
-          when: 'auto',
-          focus: false,
-          notify: false,
-          attempt: pending.id,
-          waitLink: LINK_WAIT_MS,
-          valid: () => this.canRetry(pending),
-          onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
-        });
-      } catch (e) {
-        result = dispatched && !e.notSent
-          ? { ok: true, unknown: true }
-          : { ok: false, notSent: true, error: e.message, ...(e.code ? { code: e.code } : {}) };
-      } finally { sending.delete(pending); delete pending.dispatched; }
-      if (!result.ok && !result.notSent) result = { ...result, ok: true, unknown: true };
-      pending.notSent = !!result.notSent;
-      pending.unknown = !!(result.unknown || (result.item?.native && result.item.native.state !== 'accepted'));
-      if (result.ok) {
-        delete pending.failed;
-        pending.confirmed = result.item?.native?.state === 'accepted';
-        pending.kind = pending.unknown ? 'unknown' : pending.confirmed ? 'native-accepted' : result.pasted ? 'pasted' : result.queued ? 'queued' : 'delivered';
-        if (pending.kind === 'queued' || pending.kind === 'pasted') pending.queueItemId = result.item?.id || '';
-        if (pending.kind === 'queued') pending.queueDelivered = false;
-        if (pending.kind === 'delivered') pending.deliveredAt = Date.now();
-        pending.status = chatReceiptStatus(result);
-        if (this.canRetry(pending) && result.queue) {
-          this.cancelQueueRead();
-          this.applyQueueView(result.queue, { syncBadge: true });
-        }
-      } else {
-        pending.kind = 'failed';
-        pending.failed = result.error || '压缩命令发送失败';
-        if (this.canRetry(pending)) {
-          if (result.code === 'dialog' || result.code === 'dialog_enter') {
-            this.showTerminalDialogCard?.({ message: result.error || '终端当前存在待确认的对话框，本次消息未发送。' });
-          }
-          this.notice.textContent = pending.failed;
-        }
-      }
-      this.reconcilePending(this.windowPage?.items);
-      this.renderPending();
-      this.poll();
-    } finally {
-      this.compactingTrigger = false;
-      if (!this.disposed) this.renderFooter?.(this.currentCard());
-    }
   }
   currentCard() {
     if (this.p?.agent) {
@@ -960,12 +780,6 @@ export class AgentChat {
     }
     return this.p?.info?.unmanaged || null;
   }
-  toggleWorkingEnterMode() {
-    const next = this.workingEnterMode === 'queue' ? 'cli' : 'queue';
-    this.workingEnterMode = typeof writeWorkingEnterMode === 'function' ? writeWorkingEnterMode(store, next) : next;
-    this.updateDeliveryControls(this.currentCard());
-    this.focus();
-  }
   currentSendDecision(card = this.currentCard()) {
     const run = this.p?.agent?.run || this.unboundWritable?.run || '';
     const engine = this.currentEngine();
@@ -973,7 +787,6 @@ export class AgentChat {
     const hasAttachments = !!(this.attachments?.length);
     const isSlash = fallbackIsSlashText(text);
     const mac = typeof isMac !== 'undefined' && isMac;
-    const mode = this.workingEnterMode === 'queue' ? 'queue' : 'cli';
     const qid = card?.ask?.questionID || '';
     const settledQuestion = qid && (this.answeredQuestion === qid || this.unknownQuestion === qid) ? qid : this.answeredQuestion;
     if (typeof resolveChatSendMode === 'function') {
@@ -985,39 +798,25 @@ export class AgentChat {
         text,
         hasAttachments,
         isSlash,
-        workingEnterMode: mode,
+        workingEnterMode: 'cli',
         answeredQuestion: settledQuestion,
         isMac: mac,
       });
     }
     return {
       enter: 'auto', modEnter: run ? 'queue' : 'auto', modShiftEnter: run ? 'auto' : null,
-      canDirectReply: false, hasArgoQueuePending: false, codexApprovalsOK: true, showEnterModeToggle: false,
+      canDirectReply: false, hasArgoQueuePending: false, codexApprovalsOK: true,
       secondary: { show: false, label: '插话', when: 'steer', disabled: true, title: '' },
       interrupt: { show: false, label: '打断并发送', disabled: true, title: '' },
       keyboardHint: 'Enter 发送 · Shift+Enter 换行',
     };
   }
   updateDeliveryControls(card) {
-    if (!this.interjectBtn && !this.interruptSendBtn && !this.keyboardHint && !this.enterModeBtn) return;
-    const run = this.p?.agent?.run || this.unboundWritable?.run || '';
-    const engine = this.currentEngine();
+    if (!this.interjectBtn && !this.interruptSendBtn && !this.keyboardHint) return;
     const ready = this.isComposerReady();
     const hasPayload = !!(this.input?.value?.trim() || this.attachments?.length);
     const canSend = ready && !this.uploading && hasPayload;
     const decision = this.currentSendDecision(card);
-    const showModeToggle = decision.showEnterModeToggle
-      || (!!run && (engine === 'claude' || engine === 'codex') && !!(this.queuePanel && !this.queuePanel.hidden));
-    if (this.enterModeBtn) {
-      if (this.enterModeBtn.hidden !== !showModeToggle) this.enterModeBtn.hidden = !showModeToggle;
-      const modeText = this.workingEnterMode === 'queue' ? 'Enter：排队' : 'Enter：发给 CLI';
-      if (this.enterModeBtn.textContent !== modeText) this.enterModeBtn.textContent = modeText;
-      const pressed = String(this.workingEnterMode !== 'queue');
-      if (this.lastEnterModePressed !== pressed) {
-        this.lastEnterModePressed = pressed;
-        this.enterModeBtn.setAttribute('aria-pressed', pressed);
-      }
-    }
     if (this.interjectBtn) {
       const sec = decision.secondary;
       if (this.interjectBtn.hidden !== !sec.show) this.interjectBtn.hidden = !sec.show;
@@ -1315,7 +1114,7 @@ export class AgentChat {
     if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
     if (this.preferred && !this.active) this.setActive(true);
     if (this.active) {
-      this.renderQuestion(); this.renderApprovals(); this.renderFooter?.(this.currentCard());
+      this.renderQuestion(); this.renderApprovals();
       if (!this.p.agent && this.p.info?.unmanaged) {
         const umSig = `${this.p.info.unmanaged.state || ''}:${this.p.info.unmanaged.session?.id || ''}`;
         if (umSig !== this.lastUnmanagedSig) {
@@ -1411,7 +1210,6 @@ export class AgentChat {
   async poll() {
     if (!this.canPoll()) return;
     clearTimeout(this.timer);
-    this.renderFooter?.(this.currentCard());
     if (!this.loading && this.mode === 'latest') await this.load(this.identity ? 'tail' : 'latest');
     else this.schedulePoll();
   }
@@ -1730,7 +1528,6 @@ export class AgentChat {
       }
       if (this.canRender()) {
         const card = this.currentCard();
-        this.renderFooter?.(card);
         if (card?.state === 'working' || card?.compacting) this.renderRun(card);
       }
       if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
@@ -2099,6 +1896,7 @@ export class AgentChat {
       const isUser = it.role === 'user';
       const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
       let displayText = it.text || '';
+      let copyRawText = it.text;
       let imageEntries = [];
       let mdOpts = {
         source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: effectiveCwd, home: this.hostHome() },
@@ -2112,6 +1910,7 @@ export class AgentChat {
         const media = this.userBubbleMedia(it);
         imageEntries = media.entries;
         displayText = media.displayText;
+        copyRawText = media.copyText;
       } else {
         mdCache = [];
         mdPrevText = displayText.includes('\r') ? displayText.replace(/\r\n?/g, '\n') : displayText;
@@ -2140,7 +1939,7 @@ export class AgentChat {
         dataset: { role: it.role, ...(it.offset !== undefined && it.offset !== null ? { offset: String(it.offset) } : {}) },
         'aria-label': isUser ? '你的消息' : `${speaker} 的消息`,
       }, ...parts);
-      article._msgText = it.text;
+      article._msgText = copyRawText;
       article._msgCwd = effectiveCwd;
       article._msgRawImages = it.images;
       article._msgIdentity = identity;
@@ -2292,11 +2091,16 @@ export class AgentChat {
   }
   userBubbleMedia(it) {
     const raw = it.text || '';
+    const unwrapped = typeof unwrapPastedContent === 'function' ? unwrapPastedContent(raw) : raw;
+    const hasNativeImages = Array.isArray(it.images) && it.images.length > 0;
+    const cleaned = hasNativeImages && typeof stripNativeImagePlaceholders === 'function'
+      ? stripNativeImagePlaceholders(unwrapped)
+      : unwrapped;
     const cwd = it.cwd || '';
     const home = this.hostHome();
     const extracted = typeof extractChatImagePaths === 'function'
-      ? extractChatImagePaths(raw, cwd, home)
-      : { paths: [], displayText: raw };
+      ? extractChatImagePaths(cleaned, cwd, home)
+      : { paths: [], displayText: cleaned };
     const entries = [];
     const seen = new Set();
     const push = (spec) => {
@@ -2306,7 +2110,7 @@ export class AgentChat {
       seen.add(spec.key);
       entries.push(entry);
     };
-    if (Array.isArray(it.images)) {
+    if (hasNativeImages) {
       for (const img of it.images) {
         const offset = Number.isInteger(img.offset) ? img.offset : it.offset;
         if (!Number.isInteger(offset) || offset < 0) continue;
@@ -2327,7 +2131,7 @@ export class AgentChat {
         push({ key: `path:${p}`, offset: it.offset, path: p, name: p.split('/').pop() });
       }
     }
-    return { entries, displayText: entries.length ? extracted.displayText : raw };
+    return { entries, displayText: entries.length ? extracted.displayText : cleaned, copyText: cleaned };
   }
   assistantMarkdownOpts(it, inlinePaths, gallery = null, memo = null) {
     const cwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
@@ -2654,9 +2458,13 @@ export class AgentChat {
       const statusText = it.failed
         || (it.note && it.status && !it.status.includes(it.note) ? `${it.status}（${it.note}）` : it.status)
         || '正在发送…';
+      const imgCount = Array.isArray(it.images) ? it.images.length : 0;
+      const imgFallback = imgCount > 1 ? `[${imgCount} 张图片]` : imgCount === 1 ? '[图片]' : '';
+      const summaryText = (it.text || '').replace(/\s+/g, ' ').trim().slice(0, 100) || imgFallback;
+      const preText = it.text || (imgCount ? it.images.join('\n') : '');
       return h('div.chat-pending-item', { dataset: { attempt: it.id, failed: String(!!it.failed), warn: String(warn) } },
-        h('details.chat-receipt-message', h('summary', it.text.replace(/\s+/g, ' ').slice(0, 100)), h('pre', it.text)),
-        h('small', statusText),
+        h('details.chat-receipt-message', h('summary', summaryText), h('pre', preText)),
+        h('small', statusText, ...(imgCount ? [' · ', h('span.chat-queue-badge', `附图 ${imgCount} 张`)] : [])),
         h('div.chat-receipt-actions',
           canRetry ? h('button.btn.sm', { type: 'button', onclick: () => {
             if (!it.failed || !it.notSent || it.unknown) return;
@@ -2686,7 +2494,7 @@ export class AgentChat {
           } }, '放入当前输入框') : null,
           recoverable && !canRetry ? h('button.btn.sm', { type: 'button', onclick: () => {
             if (!it.failed || !it.notSent || it.unknown) return;
-            copyText(it.text, '已复制待发内容');
+            copyText(it.text || (imgCount ? it.images.join('\n') : ''), '已复制待发内容');
           } }, '复制待发内容') : null,
           h('button.btn.sm', { type: 'button', onclick: () => { this.pending = this.pending.filter((p) => p !== it); this.renderPending(); } }, '移除提示')));
     }, null, false, (it) => [it, canRetryRow(it), this.canCopyDraft(it)]);
@@ -2851,7 +2659,6 @@ export class AgentChat {
     }
   }
   renderModel(card) {
-    this.renderFooter?.(card);
     // Agent/terminal cards arrive independently of the native transcript.
     // A launch choice belongs to the terminal; an observation also needs the
     // snapshot's session, not the run's possibly newer current binding.
@@ -3035,11 +2842,11 @@ export class AgentChat {
       this.notice.textContent = '消息所属主机或会话已切换；请检查原终端中的送达情况'; return;
     }
     const ownedFailures = [...(this.uploadFailures || [])], ownedReadyVersion = this.uploadReadyVersion || 0;
-    const payloadAttachments = coalesceImageAttachments(attachments);
+    const { images, otherAttachments } = partitionChatAttachments(attachments);
     const text = typeof formatChatPayload === 'function'
-      ? formatChatPayload(draft, payloadAttachments)
-      : [draft, ...payloadAttachments.map((a) => a.text)].filter(Boolean).join('\n');
-    if (!text) return;
+      ? formatChatPayload(draft, otherAttachments)
+      : [draft, ...otherAttachments.map((a) => a.text)].filter(Boolean).join('\n');
+    if (!text && !images.length) return;
     this.closeSlashMenu?.();
     this.closeEffortPopover?.(false);
     this.selectionBar?.close?.();
@@ -3058,9 +2865,10 @@ export class AgentChat {
     const retry = this.retryIntent;
     // Content equality only checks an explicitly restored intent's payload;
     // it never identifies a new send as a retry. Changing when mints a new ID.
-    const pending = retry && this.canRetry(retry) && retry.text === text && (retry.when || 'auto') === mode ? retry
+    const sameImages = JSON.stringify(retry?.images || []) === JSON.stringify(images);
+    const pending = retry && this.canRetry(retry) && retry.text === text && sameImages && (retry.when || 'auto') === mode ? retry
       : {
-        id: newAttemptID(), text, draft, when: mode, attachments: [...attachments],
+        id: newAttemptID(), text, ...(images.length ? { images: [...images] } : {}), draft, when: mode, attachments: [...attachments],
         context: { identity, source: this.source || '', hostID, ws, terminal: this.p.id, run: this.p.agent?.run || '' },
       };
     this.retryIntent = null;
@@ -3126,6 +2934,7 @@ export class AgentChat {
         hostID,
         ...(identity ? { target: identity } : {}),
         text,
+        ...(images.length ? { images } : {}),
         submit: true,
         source: 'chat',
         when: mode,
@@ -3261,7 +3070,6 @@ export class AgentChat {
     }
   }
   renderRun(card) {
-    this.renderFooter?.(card);
     const working = card?.state === 'working';
     const compacting = !!card?.compacting;
     const busy = working || compacting;
@@ -3395,7 +3203,8 @@ export class AgentChat {
         if (p.kind === 'queued') {
           if (itemsById.has(qid)) {
             const qi = itemsById.get(qid);
-            if (typeof qi.text === 'string' && qi.text && !qi.truncatedFields?.length && p.text !== qi.text) {
+            const textTruncated = Array.isArray(qi.truncatedFields) && qi.truncatedFields.includes('text');
+            if (typeof qi.text === 'string' && (qi.text || qi.images?.length) && !textTruncated && p.text !== qi.text) {
               p.text = qi.text;
               pendingChanged = true;
             }
@@ -3481,9 +3290,9 @@ export class AgentChat {
       blocked, acting: !!this.queueActing, expanded: !!this.queueExpanded,
       hasDetail: typeof chatQueueActions?.openQueue === 'function',
       canResume: typeof chatQueueActions?.resumeRun === 'function',
-      pending: pendingItems.map((it) => [it.id, it.text, it.source, !!it.parked, !!it.pasted]),
-      later: later.map((it) => [it.id, it.text, it.not_before, it.source]),
-      unknown: unknownItems.map((it) => [it.id, it.text, !!it.native, it.native?.state || '', it.deliveryUnknown || '']),
+      pending: pendingItems.map((it) => [it.id, it.text, it.images?.length || 0, it.source, !!it.parked, !!it.pasted]),
+      later: later.map((it) => [it.id, it.text, it.images?.length || 0, it.not_before, it.source]),
+      unknown: unknownItems.map((it) => [it.id, it.text, it.images?.length || 0, !!it.native, it.native?.state || '', it.deliveryUnknown || '']),
     });
     if (key === this.queueRenderKey && !this.queuePanel.hidden) return;
     this.queueRenderKey = key;
@@ -3511,7 +3320,11 @@ export class AgentChat {
       h('span.chat-queue-title', summaryText),
       headActs);
     const holdBar = reason ? h('div.chat-queue-hold', { role: 'status' }, reason) : null;
-    const previewOf = (text) => (typeof preview === 'function' ? preview(text, 120) : String(text || '').replace(/\s+/g, ' ').trim().slice(0, 120));
+    const imageFallback = (it) => (it?.images?.length > 1 ? `[${it.images.length} 张图片]` : it?.images?.length === 1 ? '[图片]' : '');
+    const previewOf = (it) => {
+      const p = typeof preview === 'function' ? preview(it?.text, 120) : String(it?.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      return p || imageFallback(it);
+    };
     const srcOf = (source) => (typeof sourceLabel === 'function' ? sourceLabel(source) : source || '');
     const rowModels = [
       ...pendingItems.map((it) => ({ kind: 'pending', it })),
@@ -3526,11 +3339,12 @@ export class AgentChat {
         const badges = [];
         if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', '会话已清空'));
         if (it.pasted) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
+        if (it.images?.length) badges.push(h('span.chat-queue-badge', `附图 ${it.images.length} 张`));
         const src = it.source ? srcOf(it.source) : '';
         if (src) badges.push(h('span.chat-queue-src', src));
         return h('div.chat-queue-row', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || '' }, previewOf(it.text)),
+            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
             badges.length ? h('div.chat-queue-meta', ...badges) : null),
           h('div.chat-queue-row-acts',
             h('button.btn.sm.chat-queue-send-now', {
@@ -3549,8 +3363,8 @@ export class AgentChat {
         const whenLabel = typeof laterText === 'function' ? laterText(it.not_before) : '定时发送';
         return h('div.chat-queue-row.is-later', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || '' }, previewOf(it.text)),
-            h('div.chat-queue-meta', h('span.chat-queue-badge', whenLabel), it.source ? h('span.chat-queue-src', srcOf(it.source)) : null)),
+            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+            h('div.chat-queue-meta', h('span.chat-queue-badge', whenLabel), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []), it.source ? h('span.chat-queue-src', srcOf(it.source)) : null)),
           h('div.chat-queue-row-acts',
             h('button.btn.sm.chat-queue-withdraw', {
               type: 'button',
@@ -3560,8 +3374,8 @@ export class AgentChat {
       }
       return h('div.chat-queue-row.is-unknown', { dataset: { id: it.id } },
         h('div.chat-queue-main',
-          h('span.chat-queue-text', { title: it.text || '' }, previewOf(it.text)),
-          h('div.chat-queue-meta', h('span.chat-queue-badge.is-warn', it.native ? '接收结果未知' : '终端接收结果未知'))),
+          h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+          h('div.chat-queue-meta', h('span.chat-queue-badge.is-warn', it.native ? '接收结果未知' : '终端接收结果未知'), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []))),
         h('div.chat-queue-row-acts',
           typeof chatQueueActions?.openQueue === 'function' ? h('button.btn.sm.chat-queue-detail', {
             type: 'button',
@@ -3903,7 +3717,7 @@ export class AgentChat {
         if (!this.identity && !this.unboundWritable) { this.notice.textContent = '正在等待会话身份，请稍后添加附件'; return; }
         if (this.attachments.length + paths.length > 20) { this.notice.textContent = '一条消息最多添加 20 个附件'; return; }
         for (const path of paths) {
-          const img = typeof isImage === 'function' && isImage(path);
+          const img = RASTER_IMAGE_RE.test(path);
           const name = path.split('/').pop();
           this.attachPath(path, name, img);
           if (img && typeof fileURL === 'function') {
@@ -3932,7 +3746,7 @@ export class AgentChat {
     if (target.length >= 20) throw Error('一条消息最多添加 20 个附件');
     if (target === this.attachments) this.editDraft();
     if (image) {
-      target.push({ label, title: path, image: true, text: `<attached_images>\npath:${path}\n</attached_images>` });
+      target.push({ label, title: path, image: true, text: path });
       return;
     }
     const engine = this.identity?.engine || this.unboundWritable?.engine || this.currentEngine();
@@ -3990,7 +3804,7 @@ export class AgentChat {
       }
       this.saveDraft(); this.renderAttachments();
       this.uploadReadyVersion = (this.uploadReadyVersion || 0) + 1;
-      this.uploadReady = '附件已就绪；图片通过路径引用查看，点击发送才投递' + (pasteWarning ? `；${pasteWarning}` : '');
+      this.uploadReady = '附件已就绪；点击发送才投递' + (pasteWarning ? `；${pasteWarning}` : '');
       this.updateUploadNotice();
     } catch (e) {
       revokeBatchBlobs();
@@ -4095,7 +3909,7 @@ export class AgentChat {
     this.onOutsidePointerDown = (e) => {
       if (this.disposed) return;
       const target = e?.target;
-      if (this.slashMenuOpen && this.slashMenu && !this.slashMenu.contains?.(target) && target !== this.slashBtn && !this.slashBtn?.contains?.(target) && target !== this.input) {
+      if (this.slashMenuOpen && this.slashMenu && !this.slashMenu.contains?.(target) && target !== this.input) {
         this.closeSlashMenu();
       }
       if (this.effortOpen && this.effortPopover && !this.effortPopover.contains?.(target)) {
@@ -4119,26 +3933,10 @@ export class AgentChat {
       return m ? { start: 0, q: m[1] } : null;
     })();
     if (!sq) {
-      if (!this.slashForced || val) this.closeSlashMenu();
-      return;
-    }
-    this.slashForced = false;
-    await this.openSlashMenu(sq.q);
-  }
-  async toggleSlashMenu() {
-    if (this.disposed || !this.slashMenu || !this.isComposerReady()) return;
-    if (this.slashMenuOpen) {
       this.closeSlashMenu();
-      this.focus();
       return;
     }
-    this.closeEffortPopover(false);
-    const val = this.input?.value || '';
-    const caret = Number.isInteger(this.input?.selectionStart) ? this.input.selectionStart : val.length;
-    const sq = typeof slashQuery === 'function' ? slashQuery(val, caret) : null;
-    this.slashForced = !sq;
-    await this.openSlashMenu(sq ? sq.q : '');
-    this.focus();
+    await this.openSlashMenu(sq.q);
   }
   async openSlashMenu(q = '') {
     const engine = this.currentEngine();
@@ -4156,7 +3954,6 @@ export class AgentChat {
     this.slashIndex = keepIdx >= 0 ? keepIdx : 0;
     this.slashMenuOpen = true;
     this.slashMenu.hidden = false;
-    this.slashBtn?.setAttribute?.('aria-expanded', 'true');
     this.renderSlashMenu();
     this.bindPopoverOutsideClose();
   }
@@ -4179,13 +3976,11 @@ export class AgentChat {
   }
   closeSlashMenu() {
     this.slashLookupSeq = (this.slashLookupSeq || 0) + 1;
-    this.slashForced = false;
     if (!this.slashMenuOpen) return;
     this.slashMenuOpen = false;
     this.slashItems = [];
     this.slashIndex = 0;
     if (this.slashMenu) { this.slashMenu.hidden = true; this.slashMenu.replaceChildren(); }
-    this.slashBtn?.setAttribute?.('aria-expanded', 'false');
     this.unbindPopoverOutsideClose();
   }
   handleSlashKeyDown(e) {
