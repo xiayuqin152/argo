@@ -26,7 +26,7 @@ import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { unseenOf } from '../../js/seen-all-model.js';
 import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES } from '../../js/layout-model.js';
-import { darkRoot, lightRoot, reader as tokenReader, mix as colorMix, ratio as contrastRatio } from './contrast-helpers.mjs';
+import { appCss, lightCss, darkRoot, lightRoot, tokenTable, reader as tokenReader, mix as colorMix, ratio as contrastRatio } from './contrast-helpers.mjs';
 import { createDOM } from './support/overlay-dom.mjs';
 
 const read = (rel) => fs.readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8');
@@ -418,7 +418,7 @@ test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserv
   assert.equal(intBgRow.querySelector('.agent-trailing').dataset.tone, 'age');
   assert.equal(intBgRow.querySelector('.agent-trailing').textContent, '3m');
 
-  // Quiet rows preserve exact indicator DOM nodes & a11y attributes (CSS hides them visually via opacity: 0).
+  // Quiet rows preserve exact indicator DOM nodes & a11y attributes (Persona renders .st.seen as a bare mint checkmark by hiding only its outer circle, and hides .st.idle visually via opacity: 0).
   for (const [termId, cls] of [['t-seen', 'seen'], ['t-idle', 'idle']]) {
     const r = p.row(termId);
     const st = r.querySelector(`:scope > .st.${cls}`);
@@ -482,17 +482,28 @@ test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserv
   wsPage.render();
   assert.ok(wsPage.card('w0').querySelector('.ws-row').querySelector(':scope > .st.seen'), 'ws-row drops unread-done when only background-command done agent remains unread');
 
-  // CSS rules: Persona hides quiet indicators visually via opacity: 0 while keeping layout/DOM, lifts interrupted glyph, highlights .is-unread-done (including selected + Lead badge), and styles unseen/interrupted pills.
+  // CSS rules: Persona uses obsidian --persona-sidebar surface, bare mint seen checks (hiding outer circle, keeping idle hidden via opacity: 0), crisp non-grey titles/logos, opaque matching .ws-row hover/selected surfaces, lifted interrupted glyph, .is-unread-done highlight (including selected + Lead badge), and unseen/interrupted pills.
   const css = read('css/app.css');
+  const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const lightSheet = read('css/theme-light.css');
+  assert.match(css, /--persona-sidebar:\s*var\(--card\);/);
+  assert.match(lightSheet, /--persona-sidebar:\s*var\(--worktree-sidebar\);/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\]\s*\{[^}]*background:\s*var\(--persona-sidebar\);[^}]*--sidebar-row-surface:\s*var\(--persona-sidebar\);/);
   assert.match(css, /\.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 22%, var\(--muted-foreground\)\);/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row > \.st\.seen\s*\{/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.seen,\s*\n#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.idle\s*\{\s*opacity:\s*0;\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.interrupted\s*\{\s*color:\s*var\(--muted-foreground\);\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row > \.st\.seen,\s*\n#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 56%, var\(--muted-foreground\)\);\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row > \.st\.seen svg circle\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row > \.st\.seen svg path\s*\{[^}]*transform-box:\s*fill-box;[^}]*transform-origin:\s*center;[^}]*transform:\s*scale\(1\.45\)/);
+  assert.match(cssNoComments, /(?:^|\})\s*#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.idle\s*\{\s*opacity:\s*0;\s*\}/);
+  assert.doesNotMatch(cssNoComments, /\.st\.seen[^{]*\{[^}]*opacity:\s*0(?:\.0+)?\s*[;}]/, '.st.seen must stay visible (bare mint check, never opacity: 0)');
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card \.ws-row\[aria-selected="true"\]\s*\{[^}]*--sidebar-row-surface:\s*color-mix\(in srgb, var\(--foreground\) 9%, var\(--persona-sidebar\)\);[^}]*background:\s*var\(--sidebar-row-surface\);/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row\[aria-selected="true"\] \.nm\s*\{\s*color:\s*var\(--foreground\);\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.logo\s*\{\s*color:\s*color-mix\(in srgb, var\(--foreground\) 84%, transparent\);\s*\}/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.interrupted\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done\s*\{[^}]*box-shadow:\s*inset 2\.5px 0 0 var\(--agent-done\)/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done \.agent-team-entry:not\(:hover\):not\(:focus-visible\)\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done\[aria-selected="true"\][\s\S]*?box-shadow:\s*inset 2\.5px 0 0 var\(--agent-done\)/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="unseen"\]\s*\{[^}]*color:\s*var\(--agent-done\)/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="interrupted"\]\s*\{[^}]*color:\s*var\(--muted-foreground\)/);
+  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="interrupted"\]\s*\{[^}]*color:\s*var\(--sidebar-current-muted\)/);
 });
 
 // ---------- 4. Quick status filters & transient expansion ----------
@@ -715,32 +726,70 @@ test('Persona mark-all-seen excludes non-sidebar/background cards and guards aga
   assert.equal(seenBtn.disabled, false);
 });
 
-test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ring) in both dark and light themes', () => {
+test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ring & glyphs) in dark, light, and high-contrast themes', () => {
   const dark = tokenReader(darkRoot);
   const light = tokenReader(lightRoot, dark);
-  for (const [mode, tok] of [['dark', dark], ['light', light]]) {
-    const sb = tok('worktree-sidebar');
+  const darkHcBlock = appCss.match(/@media\s*\(prefers-contrast:\s*more\)\s*\{\s*:root\s*\{([^}]*)\}/)?.[1] || '';
+  const lightHcBlock = lightCss.match(/@media\s*\(prefers-contrast:\s*more\)\s*\{\s*:root\[data-theme='light'\]\s*\{([^}]*)\}/)?.[1] || '';
+  const darkHc = tokenReader(darkHcBlock, dark);
+  const lightHc = tokenReader(lightHcBlock, light);
+  const darkTable = tokenTable(darkRoot);
+  const lightTable = new Map([...darkTable, ...tokenTable(lightRoot)]);
+  const resolveToken = (table, tok, name) => {
+    const alias = table.get(name)?.match(/^var\(--([\w-]+)\)$/);
+    return alias ? resolveToken(table, tok, alias[1]) : tok(name);
+  };
+
+  for (const [mode, tok, table] of [
+    ['dark', dark, darkTable],
+    ['dark+HC', darkHc, darkTable],
+    ['light', light, lightTable],
+    ['light+HC', lightHc, lightTable],
+  ]) {
+    const classicSb = tok('worktree-sidebar');
     const card = tok('card');
+    const pane = tok('pane');
+    const sb = resolveToken(table, tok, 'persona-sidebar');
     const fg = tok('foreground');
     const mf = tok('muted-foreground');
     const scm = tok('sidebar-current-muted');
     const ring = tok('ring');
-    const cardAct = colorMix(fg, 0.05, sb);
-    const rowHov = colorMix(fg, 0.06, cardAct);
-    const rowSel = colorMix(fg, 0.10, cardAct);
-    const unseenRowInact = colorMix(tok('agent-done'), 0.09, sb);
-    const unseenRow = colorMix(tok('agent-done'), 0.09, cardAct);
-    const unseenRowHov = colorMix(tok('agent-done'), 0.13, cardAct);
-    const unseenRowSel = colorMix(tok('agent-done'), 0.15, cardAct);
+    const isLight = mode.startsWith('light');
+    const cardBase = isLight ? pane : colorMix(fg, 0.02, sb);
+    const cardAct = isLight ? pane : colorMix(fg, 0.05, sb);
+    const wsRowHov = isLight ? colorMix(fg, 0.04, pane) : colorMix(fg, 0.07, sb);
+    const wsRowSel = isLight ? colorMix(fg, 0.07, pane) : colorMix(fg, 0.09, sb);
+    const rowHov = isLight ? colorMix(fg, 0.04, pane) : colorMix(fg, 0.06, cardAct);
+    const rowSel = isLight ? colorMix(fg, 0.07, pane) : colorMix(fg, 0.10, cardAct);
+    const rowSelInact = isLight ? colorMix(fg, 0.07, pane) : colorMix(fg, 0.10, cardBase);
+    const hostPillAct = colorMix(fg, 0.06, cardAct);
+    const navBg = isLight ? pane : colorMix(fg, 0.04, sb);
+    const unseenRowInact = colorMix(tok('agent-done'), 0.10, cardBase);
+    const unseenRow = colorMix(tok('agent-done'), 0.10, cardAct);
+    const unseenRowHov = colorMix(tok('agent-done'), 0.14, cardAct);
+    const unseenRowSel = colorMix(tok('agent-done'), 0.16, cardAct);
     const unseenPillBg = colorMix(tok('agent-done'), 0.14, card);
     const interruptedPillBg = colorMix(fg, 0.07, card);
-    const classicCardAct = colorMix(fg, 0.10, sb);
+    const classicCardAct = colorMix(fg, 0.10, classicSb);
     const classicRowHov = colorMix(tok('accent'), 0.18, classicCardAct);
     const classicRowSel = colorMix(tok('accent'), 0.70, classicCardAct);
-    const pillPress = colorMix(fg, 0.08, sb);
+    const pillPress = isLight ? colorMix(fg, 0.08, pane) : colorMix(fg, 0.08, sb);
     const seenBg = colorMix(tok('agent-done'), 0.10, sb);
+    const mintSeen = colorMix(tok('agent-done'), 0.56, mf);
+    const mintSeenActive = colorMix(tok('agent-done'), 0.72, mf);
 
     const textPairs = [
+      ['nav item on nav bg', colorMix(fg, 0.78, navBg), navBg],
+      ['filter chip on sb', colorMix(fg, 0.72, sb), sb],
+      ['project title on sb', colorMix(fg, 0.80, sb), sb],
+      ['workspace title on base card', colorMix(fg, 0.94, cardBase), cardBase],
+      ['workspace title on selected ws-row', fg, wsRowSel],
+      ['host pill on active card', mf, hostPillAct],
+      ['seen agent title on base card', colorMix(fg, 0.86, cardBase), cardBase],
+      ['seen agent title on active card', colorMix(fg, 0.86, cardAct), cardAct],
+      ['working agent title on active card', colorMix(fg, 0.95, cardAct), cardAct],
+      ['working agent title-tail on active card', colorMix(fg, 0.72, cardAct), cardAct],
+      ['idle agent title on active card', colorMix(fg, 0.76, cardAct), cardAct],
       ['title-tail on sb', mf, sb],
       ['title-tail on active card', mf, cardAct],
       ['trailing age on sb', mf, sb],
@@ -752,7 +801,7 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
       ['trailing waiting badge on selected row', tok('agent-question-text'), colorMix(tok('agent-question'), 0.14, rowSel)],
       ['trailing error badge on selected row', tok('agent-error-text'), colorMix(tok('agent-error'), 0.14, rowSel)],
       ['trailing unseen pill on opaque pill bg', tok('agent-done'), unseenPillBg],
-      ['trailing interrupted pill on opaque pill bg', mf, interruptedPillBg],
+      ['trailing interrupted pill on opaque pill bg', scm, interruptedPillBg],
       ['unseen row title on inactive card', fg, unseenRowInact],
       ['unseen row title on unseen row', fg, unseenRow],
       ['unseen row title on unseen hover row', fg, unseenRowHov],
@@ -773,20 +822,37 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
     }
     const nonTextPairs = [
       ['focus ring on active card', ring, cardAct],
+      ['focus ring on hovered ws-row', ring, wsRowHov],
+      ['focus ring on selected ws-row', ring, wsRowSel],
       ['focus ring on selected row', ring, rowSel],
+      ['focus ring on inactive selected row', ring, rowSelInact],
       ['focus ring on pressed pill', ring, pillPress],
       ['focus ring on unseen row', ring, unseenRow],
       ['focus ring on unseen hover row', ring, unseenRowHov],
       ['focus ring on unseen selected row', ring, unseenRowSel],
       ['unread-done check & rail on unseen selected row', tok('agent-done'), unseenRowSel],
-      ['persona interrupted pause glyph on active card', mf, cardAct],
-      ['persona interrupted pause glyph on selected row', scm, rowSel],
-      ['classic seen check on sb', colorMix(tok('agent-done'), 0.22, mf), sb],
+      ['unread-done filled check inner cutout on active card', cardAct, tok('agent-done')],
+      ['unread-done filled check inner cutout on selected ws-row', wsRowSel, tok('agent-done')],
+      ['waiting glyph on selected row', tok('agent-question'), rowSel],
+      ['waiting glyph on selected ws-row', tok('agent-question'), wsRowSel],
+      ['error glyph on selected row', tok('agent-error'), rowSel],
+      ['working spinner on selected row', tok('agent-working'), rowSel],
+      ['persona codex logo on active card', colorMix(fg, 0.84, cardAct), cardAct],
+      ['persona codex logo on selected row', colorMix(fg, 0.84, rowSel), rowSel],
+      ['persona mint seen check on base card', mintSeen, cardBase],
+      ['persona mint seen check on active card', mintSeen, cardAct],
+      ['persona mint seen check on hover row', mintSeenActive, rowHov],
+      ['persona mint seen check on selected row', mintSeenActive, rowSel],
+      ['persona interrupted pause glyph on active card', scm, cardAct],
+      ['persona interrupted pause glyph on selected row', fg, rowSel],
+      ['classic seen check on sb', colorMix(tok('agent-done'), 0.22, mf), classicSb],
       ['classic seen check on active card', colorMix(tok('agent-done'), 0.22, mf), classicCardAct],
       ['classic seen check on hover row', colorMix(tok('agent-done'), 0.34, scm), classicRowHov],
       ['classic seen check on selected row', colorMix(tok('agent-done'), 0.34, scm), classicRowSel],
-      ['persona ws seen check on active card', colorMix(mf, 0.75, cardAct), cardAct],
     ];
+    if (mode.startsWith('light')) {
+      nonTextPairs.push(['light ws-row idle dot on selected ws-row', tok('agent-idle'), wsRowSel]);
+    }
     for (const [label, a, b] of nonTextPairs) {
       const r = contrastRatio(a, b);
       assert.ok(r >= 3.0, `${mode} ${label}: ${r.toFixed(2)} < 3.0`);
@@ -890,6 +956,7 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
   const P = '#sidebar[data-sidebar-style="persona"]';
   const sbTree = rule(`${P} .sb-tree`);
   const wsCard = rule(`${P} .ws-card`);
+  const wsCardActive = rule(`${P} .ws-card[data-active="true"]`);
   const projectRow = rule(`${P} .t-row.project-row`);
   const projectTw = rule(`${P} .t-row.project-row > .tw`);
   const wsRow = rule(`${P} .t-row.ws-row`);
@@ -903,7 +970,11 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
   const sshDropsTw = rule(`${P} .ws-card > .t-row.ssh-drops-row > .tw`);
   const agentSublist = rule(`${P} .ws-card > .agent-sublist`);
 
-  // Structural invariants: .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
+  // Structural invariants: .ws-card uses border: 0 + inset box-shadow so cardOrigin stays 12px; .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
+  assert.equal(prop(wsCard, 'border'), '0');
+  assert.doesNotMatch(wsCardActive, /(?:^|;)\s*border(?:-(?:left|inline(?:-start)?))?(?:-(?:width|style))?\s*:/);
+  assert.match(prop(wsCard, 'box-shadow'), /^inset 0 0 0 1px\b/);
+  assert.match(prop(wsCardActive, 'box-shadow'), /^inset 0 0 0 1px\b/);
   assert.equal(prop(wsTw, 'position'), 'absolute');
   assert.equal(prop(wsNoChildrenTw, 'display'), 'none');
   assert.equal(prop(sshDropsTw, 'display'), 'none');

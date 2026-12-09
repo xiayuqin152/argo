@@ -40,20 +40,20 @@ export class ChatNavigation {
     this.chat = chat; this.window = new ChatWindow(); this.seq = 0;
     const mac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
     this.searchBtn = h('button.btn.sm', {
-      type: 'button', disabled: true, 'aria-pressed': 'false',
+      type: 'button', disabled: true, 'aria-pressed': 'false', 'aria-label': '查找',
       title: `查找本会话消息 · ${mac ? '⌘F' : 'Ctrl+F'}`,
       onclick: () => (!this.panel.hidden && this.mode === 'search' ? this.close(true) : this.open('search')),
-    }, icon('search'), '查找');
+    }, icon('search'));
     this.outlineBtn = h('button.btn.sm', {
-      type: 'button', disabled: true, 'aria-pressed': 'false',
+      type: 'button', disabled: true, 'aria-pressed': 'false', 'aria-label': '提问目录',
       title: '浏览本会话提问目录',
       onclick: () => (!this.panel.hidden && this.mode === 'questions' ? this.close(true) : this.open('questions')),
-    }, icon('recents'), '提问目录');
+    }, icon('recents'));
     const wide = readWide();
     this.wide = wide;
     this.wideIcon = icon(wide ? 'restore' : 'maximize');
     const wideTitle = wide ? '恢复自适应适中页宽' : '铺满当前窗格宽度';
-    this.wideBtn = h('button.btn.sm.chat-wide-toggle', { type: 'button', 'aria-pressed': String(wide), title: wideTitle, onclick: () => this.toggleWide() }, this.wideIcon, '铺满');
+    this.wideBtn = h('button.btn.sm.chat-wide-toggle', { type: 'button', 'aria-pressed': String(wide), 'aria-label': '铺满', title: wideTitle, onclick: () => this.toggleWide() }, this.wideIcon);
     this.wideBtn.title = wideTitle;
     this.query = h('input.text.chat-find-query', { type: 'search', 'aria-label': '查找本会话消息', placeholder: '查找本会话消息…', autocomplete: 'off' });
     this.prev = h('button.btn.sm', { type: 'button', onclick: () => this.step(-1) }, '上一条');
@@ -67,7 +67,8 @@ export class ChatNavigation {
       h('div.chat-find-controls', this.query, this.prev, this.next,
         h('button.icon-btn', { type: 'button', title: '关闭会话导航 · Esc', 'aria-label': '关闭会话导航', onclick: () => this.close(true) }, icon('x'))),
       this.status, this.retry, this.rows, h('div.chat-find-pages', this.older, this.newer));
-    this.el = h('div.chat-navigation', h('div.chat-navigation-actions', { role: 'group', 'aria-label': '会话导航' }, this.searchBtn, this.outlineBtn, this.wideBtn), this.panel);
+    this.actions = h('div.chat-navigation-actions', { role: 'group', 'aria-label': '会话导航', hidden: true }, this.searchBtn, this.outlineBtn, this.wideBtn);
+    this.el = h('div.chat-navigation', { hidden: true }, this.panel);
     liveNavs.add(this);
     this.chat?.el?.classList?.toggle?.('chat-wide', wide);
     for (const button of [this.searchBtn, this.outlineBtn]) button.addEventListener('pointerdown', () => { if (this.panel.hidden) this.rememberFocus(); });
@@ -113,9 +114,13 @@ export class ChatNavigation {
         items[nextIdx].scrollIntoView?.({ block: 'nearest' });
       }
     });
-    this.el.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !e.isComposing && !this.ime.composing) { e.preventDefault(); e.stopPropagation(); this.close(true); }
-    });
+    const onEscape = (e) => {
+      if (!this.panel.hidden && e.key === 'Escape' && !e.isComposing && !this.ime.composing) {
+        e.preventDefault(); e.stopPropagation(); this.close(true);
+      }
+    };
+    this.el.addEventListener('keydown', onEscape);
+    this.actions.addEventListener('keydown', onEscape);
   }
   updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
   toggleWide() {
@@ -138,7 +143,7 @@ export class ChatNavigation {
         this.wideIcon = nextIcon;
       } else if (typeof this.wideBtn.replaceChildren === 'function') {
         this.wideIcon = nextIcon;
-        this.wideBtn.replaceChildren(nextIcon, '铺满');
+        this.wideBtn.replaceChildren(nextIcon);
       }
     }
     this.chat?.scheduleResizeInput?.();
@@ -151,6 +156,7 @@ export class ChatNavigation {
     if (!this.chat.identity || this.chat.waiting) return;
     if (this.panel.hidden && !this.returnFocus) this.rememberFocus();
     this.cancel(); this.mode = mode; this.selected = null; this.hasPage = false; this.window.clear();
+    if (this.el) this.el.hidden = false;
     this.panel.hidden = false; this.query.hidden = mode !== 'search';
     this.searchBtn.setAttribute('aria-pressed', String(mode === 'search'));
     this.outlineBtn.setAttribute('aria-pressed', String(mode === 'questions'));
@@ -160,10 +166,11 @@ export class ChatNavigation {
   }
   close(restore = false) {
     this.cancel(); this.panel.hidden = true;
+    if (this.el) this.el.hidden = true;
     this.searchBtn.setAttribute('aria-pressed', 'false'); this.outlineBtn.setAttribute('aria-pressed', 'false');
     if (restore) {
       const saved = this.returnFocus;
-      if (saved?.el?.isConnected && this.chat.el.contains(saved.el)) {
+      if (saved?.el?.isConnected && (this.chat.el.contains(saved.el) || this.actions?.contains?.(saved.el))) {
         saved.el.focus({ preventScroll: true });
         if (typeof saved.el.setSelectionRange === 'function' && saved.start !== null) saved.el.setSelectionRange(saved.start, saved.end);
       } else this.chat.focus();
@@ -283,5 +290,5 @@ export class ChatNavigation {
       text.replaceWith(...nodes);
     }
   }
-  dispose() { liveNavs.delete(this); this.cancel(); this.unbindIme(); }
+  dispose() { liveNavs.delete(this); this.cancel(); this.unbindIme(); this.actions?.remove?.(); }
 }

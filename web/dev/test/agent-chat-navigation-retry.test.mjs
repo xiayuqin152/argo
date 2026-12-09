@@ -49,6 +49,7 @@ function fixture(t) {
     pending.push(request); return request.promise;
   } };
   const n = chat.navigation = new scope.classes.ChatNavigation(chat); chat.el.append(n.el);
+  n.actions.hidden = false; dom.document.body.append(n.actions);
   n.updateReady(true);
   chat.invalidateSession = () => { chat.identity = null; n.reset(); };
   const retry = () => {
@@ -228,4 +229,31 @@ test('search and outline buttons toggle close when active, arrow keys traverse r
   f.retry().click();
   await f.succeed(4, page(chat.identity, [message('q1', 10)]));
   assert.equal(n.status.dataset.error, 'false');
+});
+
+test('Escape from pane-head navigation actions closes open panel without bubbling, and passes through when closed', async t => {
+  const f = fixture(t), { n, chat } = f;
+  chat.input.focus();
+  n.outlineBtn.focus();
+  n.outlineBtn.click();
+  await f.succeed(0, page(chat.identity, [message('q1', 10)]));
+  assert.equal(n.panel.hidden, false);
+  assert.equal(n.el.hidden, false);
+
+  // While open: Escape on pane-head button closes drawer and blocks bubbling to window/pane-zoom.
+  let bubbledOpen = 0;
+  f.document.body.addEventListener('keydown', () => { bubbledOpen++; });
+  const evOpen = f.dispatch(n.outlineBtn, 'keydown', { key: 'Escape' });
+  assert.equal(evOpen.defaultPrevented, true);
+  assert.equal(bubbledOpen, 0, 'Escape stops propagation while navigation drawer is open');
+  assert.equal(n.panel.hidden, true);
+  assert.equal(n.el.hidden, true);
+  assert.equal(f.document.activeElement, n.outlineBtn);
+
+  // While closed: Escape passes through unprevented so pane zoom / global handlers still work.
+  let bubbledClosed = 0;
+  f.document.body.addEventListener('keydown', () => { bubbledClosed++; });
+  const evClosed = f.dispatch(n.outlineBtn, 'keydown', { key: 'Escape' });
+  assert.equal(evClosed.defaultPrevented, false);
+  assert.equal(bubbledClosed, 1, 'Escape bubbles normally when navigation drawer is closed');
 });

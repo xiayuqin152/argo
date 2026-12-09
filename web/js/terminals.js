@@ -1911,8 +1911,11 @@ class TerminalPane {
     const chipAria = chip ? `${chip.title}，查看会话信息` : '查看 Agent 状态详情';
     if (this.stateChip.getAttribute?.('aria-label') !== chipAria) this.stateChip.setAttribute('aria-label', chipAria);
     // A plain shell alone in its tab needs no header (the tab names it); agents and
-    // manual CLIs keep theirs for usage, review and session actions.
-    this.el.classList.toggle('pane-rich', !!this.agent || !!um);
+    // manual CLIs (including exited ones whose chat transcript remains browsable)
+    // keep theirs for usage, review, and pane-head chat controls.
+    const exitedEngine = this.info?.alive === false ? this.info?.unmanagedExited?.engine : '';
+    const hasChat = !!(this.chat && !this.chat.toggle?.hidden) || exitedEngine === 'claude' || exitedEngine === 'codex';
+    this.el.classList.toggle('pane-rich', !!this.agent || !!um || hasChat);
     // v1.10: an agent CLI typed by hand in a plain terminal (loomd: terminal.unmanaged)
     const handed = !um && this.card()?.handedTo;
     const tagHidden = !um && !background && !handed;

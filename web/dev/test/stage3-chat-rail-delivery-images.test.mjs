@@ -1309,15 +1309,16 @@ test('Multi-image gallery wiring across composer, user bubbles, assistant Markdo
   assert.equal(f.openedImageCalls.at(-1).opts.images.length, 5);
 });
 
-test('Adaptive fluid Chat width CSS + persisted ChatNavigation wideBtn toggle, multi-pane sync, and dispose cleanup', (t) => {
-  // 1. Verify CSS rules for fluid default width, .chat-wide override, alignment, and narrow-pane hiding.
+test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNavigation wideBtn toggle, multi-pane sync, and dispose cleanup', (t) => {
+  // 1. Verify CSS rules for fluid default width, .chat-wide override, pane-head alignment, collapsible .chat-navigation, and narrow-pane hiding.
   const css = fs.readFileSync(new URL('../../css/agent-chat.css', import.meta.url), 'utf8');
   assert.match(css, /\.agent-chat\s*\{[^}]*--chat-width:\s*clamp\(920px,\s*86cqw,\s*1360px\);/);
   assert.match(css, /\.agent-chat\.chat-wide\s*\{[^}]*--chat-width:\s*100%;/);
-  assert.match(css, /\.chat-navigation-actions\s+\.chat-wide-toggle\s*\{[^}]*margin-left:\s*auto;/);
-  assert.match(css, /@container\s*\(max-width:\s*640px\)\s*\{[^}]*\.chat-wide-toggle\s*\{[^}]*display:\s*none;/);
+  assert.match(css, /\.chat-navigation\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /\.pane-term\.chat-active \.pane-head \.pane-model\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /@container\s+pane\s*\(max-width:\s*640px\)\s*\{[^}]*\.chat-wide-toggle\s*\{[^}]*display:\s*none;/);
 
-  // 2. Verify ChatNavigation wideBtn state, persistence, multi-instance sync, and liveNavs cleanup.
+  // 2. Verify ChatNavigation actions mount into pane.head before .agent-chat-toggle, stay hidden until chat is active, and use icon-only buttons with aria-label.
   const f = chatFixture(t, { managed: true });
   f.context.icon = (name) => f.context.h('span.i', { dataset: { icon: name } });
 
@@ -1334,8 +1335,36 @@ test('Adaptive fluid Chat width CSS + persisted ChatNavigation wideBtn toggle, m
   };
 
   const nav1 = f.chat.navigation;
-  const actions = nav1.el.querySelector('.chat-navigation-actions');
+  const actions = f.pane.head.querySelector('.chat-navigation-actions');
+  assert.equal(actions, nav1.actions, 'chat-navigation-actions mounts inside pane.head');
+  assert.equal(nav1.el.querySelector('.chat-navigation-actions'), null, 'chat-navigation drawer no longer renders a permanent 4th action strip');
+  assert.equal(nav1.el.hidden, true, 'chat-navigation drawer stays hidden (0px) when search/outline panel is closed');
+  assert.equal(actions.hidden, true, 'pane-head nav actions stay hidden while pane is in terminal mode');
+  assert.equal(f.chat.terminalBtn.getAttribute('aria-label'), '终端');
+  assert.equal(f.chat.chatBtn.getAttribute('aria-label'), '聊天');
+  assert.equal(f.chat.terminalBtn.textContent, '', 'terminal switcher button is icon-only');
+  assert.equal(f.chat.chatBtn.textContent, '', 'chat switcher button is icon-only');
+  assert.equal(nav1.searchBtn.getAttribute('aria-label'), '查找');
+  assert.equal(nav1.outlineBtn.getAttribute('aria-label'), '提问目录');
+  assert.equal(nav1.wideBtn.getAttribute('aria-label'), '铺满');
+  assert.equal(nav1.searchBtn.textContent, '', 'search button is icon-only');
+  assert.equal(nav1.outlineBtn.textContent, '', 'outline button is icon-only');
+  assert.equal(nav1.wideBtn.textContent, '', 'wide button is icon-only');
   assert.deepEqual([...actions.children], [nav1.searchBtn, nav1.outlineBtn, nav1.wideBtn], 'wideBtn placed after outlineBtn inside .chat-navigation-actions');
+  f.chat.setActive(true);
+  assert.equal(actions.hidden, false, 'pane-head nav actions become visible when chat view is active');
+  // Ctrl+F from pane-head navigation actions opens Chat search when chat is active.
+  f.chat.identity = { engine: 'claude', session: 'sess-1' };
+  f.chat.waiting = false;
+  nav1.query.select = () => {};
+  nav1.updateReady(true);
+  f.dispatch(nav1.outlineBtn, 'keydown', { key: 'f', ctrlKey: true });
+  assert.equal(nav1.panel.hidden, false, 'Ctrl+F on pane-head nav button opens search panel');
+  assert.equal(nav1.el.hidden, false);
+  assert.equal(nav1.mode, 'search');
+  nav1.close();
+  f.chat.setActive(false);
+  assert.equal(actions.hidden, true, 'pane-head nav actions hide again when switching back to terminal view');
   assert.equal(nav1.wideBtn.disabled, false);
   nav1.updateReady(false);
   assert.equal(nav1.searchBtn.disabled, true);
