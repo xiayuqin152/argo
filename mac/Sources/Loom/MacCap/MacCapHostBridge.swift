@@ -102,7 +102,7 @@ final class MacCapHostBridge {
         send(["type": "channel-stats", "channels": stats.map(\.json)])
     }
 
-    func stop() {
+    func stop(forTermination: Bool = false) {
         stopped = true
         recovery.pause()
         transport.observeChannelStats(nil)
@@ -111,14 +111,14 @@ final class MacCapHostBridge {
         pingTimer = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
-        abortAll("Argo 与远程的连接已断开")
+        abortAll("Argo 与远程的连接已断开", closeChannels: !forTermination)
         center.endSession(hostID)
         session.invalidateAndCancel()
     }
 
     /// Cancels every running call (switch off or disconnect). Cancelled calls
     /// still answer, with code `aborted`, while the connection is up.
-    func abortAll(_ reason: String) {
+    func abortAll(_ reason: String, closeChannels: Bool = true) {
         abortSimulators()
         // loomd sends the operations still running again on the next connection.
         for id in remote.reset() {
@@ -133,7 +133,7 @@ final class MacCapHostBridge {
         firstUse.clear()
         pairEpoch += 1
         pairRecordsAllowed = false
-        channels.suspend()
+        channels.suspend(closeTransport: closeChannels)
         // Bump the file epoch before cancelling tasks: a detached chunk that
         // was already queued cannot create or publish into the old connection.
         _ = files.abortAll()

@@ -242,12 +242,20 @@ final class HostSessionCenter {
 
     /// App termination. Closing the registration WebSocket already revokes
     /// every route server-side; no per-host unregister is required.
-    func shutdown() {
+    func shutdown(forTermination: Bool = false, totalBudget: TimeInterval = 0.5) {
         hostObservation?.cancel()
         hostObservation = nil
         externalRecovery?.stop()
         externalRecovery = nil
-        for session in sessions.values { session.shutdown() }
+        let deadline = MonotonicClock.now() + max(0.05, totalBudget)
+        for session in sessions.values {
+            if forTermination {
+                let remaining = max(0, min(0.25, deadline - MonotonicClock.now()))
+                session.shutdown(forTermination: true, timeout: remaining)
+            } else {
+                session.shutdown()
+            }
+        }
         registration.stop()
         sessions.removeAll()
         publish()

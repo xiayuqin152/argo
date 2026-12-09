@@ -1050,4 +1050,287 @@ final class AppUpdateTests: XCTestCase {
             }
         }
     }
+
+    // MARK: Post-update relaunch, Cmd+Q, and bounded termination (R32)
+
+    func testHasInstalledUpdateIsTrueOnlyInRelaunchingAndInstalledPhases() {
+        var flow = AppUpdateFlow()
+        XCTAssertFalse(flow.hasInstalledUpdate, "idle")
+
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertFalse(flow.hasInstalledUpdate, "checking")
+
+        XCTAssertTrue(flow.apply(.checkedUpToDate(Date())))
+        XCTAssertFalse(flow.hasInstalledUpdate, "upToDate")
+
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.foundConflict([offer("150", host: "A", commit: "aaa1111"),
+                                                 offer("150", host: "B", commit: "bbb2222")])))
+        XCTAssertFalse(flow.hasInstalledUpdate, "conflict")
+
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.foundRejected([offer("150")])))
+        XCTAssertFalse(flow.hasInstalledUpdate, "rejected")
+
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.checkFailed("timeout")))
+        XCTAssertFalse(flow.hasInstalledUpdate, "failed")
+
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.found(offer("150"))))
+        XCTAssertFalse(flow.hasInstalledUpdate, "available")
+
+        XCTAssertTrue(flow.apply(.confirmationStarted))
+        XCTAssertFalse(flow.hasInstalledUpdate, "confirming")
+
+        XCTAssertTrue(flow.apply(.confirmed))
+        XCTAssertFalse(flow.hasInstalledUpdate, "confirmed")
+
+        XCTAssertTrue(flow.apply(.downloadStarted))
+        XCTAssertFalse(flow.hasInstalledUpdate, "downloading")
+
+        XCTAssertTrue(flow.apply(.downloadFinished))
+        XCTAssertFalse(flow.hasInstalledUpdate, "verifying")
+        XCTAssertFalse(flow.blocksTermination)
+
+        XCTAssertTrue(flow.apply(.verifySucceeded))
+        XCTAssertFalse(flow.hasInstalledUpdate, "installing")
+        XCTAssertTrue(flow.blocksTermination, "blocksTermination remains true only in .installing")
+
+        XCTAssertTrue(flow.apply(.installSucceeded))
+        XCTAssertTrue(flow.hasInstalledUpdate, "relaunching")
+        XCTAssertFalse(flow.blocksTermination)
+
+        XCTAssertTrue(flow.apply(.relaunchFailed("spawn failed")))
+        XCTAssertTrue(flow.hasInstalledUpdate, "installed")
+        XCTAssertFalse(flow.blocksTermination)
+    }
+
+    func testRelaunchScriptBodyAndArguments() throws {
+        let body = AppUpdateRelaunch.scriptBody()
+        XCTAssertTrue(body.hasPrefix("#!/bin/sh\n"), body)
+        XCTAssertTrue(body.contains("trap '' HUP INT TERM"), body)
+        XCTAssertTrue(body.contains("trap '/bin/rm -f \"$0\"' EXIT"), body)
+        XCTAssertTrue(body.contains("if [ \"$i\" -ge 150 ]; then exit 1; fi"), body)
+        XCTAssertTrue(body.contains("/bin/sleep 0.2"), body)
+        XCTAssertTrue(body.contains("/bin/sleep 0.4"), body)
+        XCTAssertTrue(body.contains("/usr/bin/open -n \"$2\" || /usr/bin/open \"$2\""), body)
+
+        XCTAssertTrue(AppUpdateRelaunch.scriptBody(maxIterations: 42).contains("-ge 42"))
+        XCTAssertTrue(AppUpdateRelaunch.scriptBody(maxIterations: 0).contains("-ge 1"))
+
+        XCTAssertEqual(
+            AppUpdateRelaunch.arguments(scriptPath: "/tmp/relaunch.sh", pid: 4242, appPath: "/Applications/Argo.app"),
+            ["/bin/sh", "/tmp/relaunch.sh", "4242", "/Applications/Argo.app"]
+        )
+
+        if FileManager.default.isExecutableFile(atPath: "/bin/sh") {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("relaunch-syntax-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let script = dir.appendingPathComponent("relaunch.sh")
+            try body.write(to: script, atomically: true, encoding: .utf8)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-n", script.path]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0, "relaunch script must pass /bin/sh -n")
+        }
+    }
+
+    func testTunnelTerminationReturnsWithinTimeoutEvenWhenQueueIsBusy() {
+        let busyQueue = DispatchQueue(label: "loom.test.termination.busy")
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let ran = DispatchSemaphore(value: 0)
+
+        busyQueue.async {
+            entered.signal()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+
+        let started = MonotonicClock.now()
+        let completedWhileBusy = TunnelTermination.run(on: busyQueue, timeout: 0.05) {
+            ran.signal()
+        }
+        let elapsed = MonotonicClock.now() - started
+        XCTAssertFalse(completedWhileBusy, "blocked queue must time out instead of hanging caller")
+        XCTAssertLessThan(elapsed, 0.5, "bounded termination wait took \(elapsed)s")
+
+        let zeroStart = MonotonicClock.now()
+        let completedZero = TunnelTermination.run(on: busyQueue, timeout: 0) {}
+        XCTAssertFalse(completedZero)
+        XCTAssertLessThan(MonotonicClock.now() - zeroStart, 0.2)
+
+        #if canImport(Network)
+        let host = LoomHost(name: "Busy", address: "127.0.0.1", gatewayPort: 1,
+                            fingerprint: String(repeating: "a", count: 64), deviceID: "dev")
+        let tunnel = Tunnel(host: host, localPort: 0, token: String(repeating: "b", count: 64), queue: busyQueue)
+        let tunnelStart = MonotonicClock.now()
+        let tunnelStopped = tunnel.stopForTermination(timeout: 0.05)
+        let tunnelElapsed = MonotonicClock.now() - tunnelStart
+        XCTAssertFalse(tunnelStopped, "Tunnel.stopForTermination must return within timeout while queue is busy")
+        XCTAssertLessThan(tunnelElapsed, 0.5)
+        #endif
+
+        release.signal()
+        XCTAssertEqual(ran.wait(timeout: .now() + 2), .success, "queued teardown still runs once queue drains")
+
+        let idleDone = DispatchSemaphore(value: 0)
+        XCTAssertTrue(TunnelTermination.run(on: busyQueue, timeout: 0.5) {
+            idleDone.signal()
+        })
+        XCTAssertEqual(idleDone.wait(timeout: .now() + 1), .success)
+    }
+
+    func testPostUpdateTerminationDeadlockAndTeardownWiring() throws {
+        let updateCenter = try LoomSource.read("AppUpdateCenter.swift")
+        XCTAssertTrue(updateCenter.contains("var hasInstalledUpdate: Bool { flow.hasInstalledUpdate }"))
+
+        let runInstall = try LoomSource.slice(updateCenter, from: "private func runInstall(", to: "} catch {")
+        let relaunchRange = try XCTUnwrap(runInstall.range(of: "try scheduleRelaunch(currentApp)"))
+        let watchdogRange = try XCTUnwrap(runInstall.range(of: "armTerminationWatchdog()"))
+        let closeRange = try XCTUnwrap(runInstall.range(of: "panel.close()"))
+        let prepareRange = try XCTUnwrap(runInstall.range(of: "await AppDelegate.shared?.prepareForUpdateTermination()"))
+        let scheduleRange = try XCTUnwrap(runInstall.range(of: "AppDelegate.shared?.scheduleCleanTermination()"))
+        XCTAssertLessThan(relaunchRange.upperBound, watchdogRange.lowerBound)
+        XCTAssertLessThan(watchdogRange.upperBound, closeRange.lowerBound)
+        XCTAssertLessThan(closeRange.upperBound, prepareRange.lowerBound)
+        XCTAssertLessThan(prepareRange.upperBound, scheduleRange.lowerBound)
+        XCTAssertFalse(runInstall.contains("NSApp.terminate(nil)"),
+                       "runInstall must never call NSApp.terminate(nil) synchronously inside @MainActor Task")
+
+        let watchdog = try LoomSource.slice(updateCenter, from: "private func armTerminationWatchdog()", to: "private func scheduleRelaunch(")
+        XCTAssertTrue(watchdog.contains("DispatchQueue.global(qos: .userInitiated)"))
+        XCTAssertTrue(watchdog.contains("+ 4.0"))
+        XCTAssertTrue(watchdog.contains("CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue)"))
+        XCTAssertTrue(watchdog.contains("shutdownForTerminationOnce()"))
+        XCTAssertTrue(watchdog.contains("Darwin.exit(0)"))
+        XCTAssertTrue(watchdog.contains("+ 6.5"))
+        XCTAssertTrue(watchdog.contains("Darwin._exit(0)"))
+
+        let scheduleRelaunch = try LoomSource.slice(updateCenter, from: "private func scheduleRelaunch(", to: "\n}\n")
+        XCTAssertTrue(scheduleRelaunch.contains("AppUpdateRelaunch.scriptBody()"))
+        XCTAssertTrue(scheduleRelaunch.contains("AppUpdateRelaunch.arguments("))
+        XCTAssertTrue(scheduleRelaunch.contains("AppUpdateRelaunch.spawnDetached("))
+        XCTAssertFalse(scheduleRelaunch.contains("Process()"), "scheduleRelaunch must use detached posix_spawn")
+
+        let alertFn = try LoomSource.slice(updateCenter, from: "private func alert(title: String, message: String)", to: "private func presentAlert(")
+        XCTAssertTrue(alertFn.contains("CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue)"))
+        XCTAssertTrue(alertFn.contains("CFRunLoopWakeUp(mainRunLoop)"))
+
+        let delegate = try LoomSource.read("AppDelegate.swift")
+        let shouldTerminate = try LoomSource.slice(delegate, from: "func applicationShouldTerminate(", to: "func applicationWillTerminate(")
+        XCTAssertTrue(shouldTerminate.contains("RunLoop.main.add(timer, forMode: .common)"))
+        XCTAssertTrue(shouldTerminate.contains("CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue)"))
+        XCTAssertTrue(shouldTerminate.contains("finishTerminationFlush()"))
+        XCTAssertFalse(shouldTerminate.contains("Task { @MainActor"),
+                       "applicationShouldTerminate flush reply must not hop through Task { @MainActor }")
+
+        let finishFlush = try LoomSource.slice(delegate, from: "private func finishTerminationFlush()", to: "func dismissBlockingUIForTermination()")
+        XCTAssertTrue(finishFlush.contains("NSApp.reply(toApplicationShouldTerminate: true)"))
+        XCTAssertFalse(finishFlush.contains("Task { @MainActor"))
+
+        let prepare = try LoomSource.slice(delegate, from: "func prepareForUpdateTermination() async", to: "func scheduleCleanTermination()")
+        XCTAssertTrue(prepare.contains("dismissBlockingUIForTermination()"))
+        XCTAssertTrue(prepare.contains("withCheckedContinuation"))
+        XCTAssertTrue(prepare.contains("main?.forceClose()"))
+
+        let cleanTerm = try LoomSource.slice(delegate, from: "func scheduleCleanTermination()", to: "func shutdownForTerminationOnce()")
+        XCTAssertTrue(cleanTerm.contains("CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue)"))
+        XCTAssertTrue(cleanTerm.contains("MainActor.assumeIsolated { NSApp.terminate(nil) }"))
+        XCTAssertTrue(cleanTerm.contains("CFRunLoopWakeUp(mainRunLoop)"))
+
+        let willTerm = try LoomSource.slice(delegate, from: "func applicationWillTerminate(", to: "nonisolated static func performOnMainRunLoop(")
+        XCTAssertTrue(willTerm.contains("shutdownForTerminationOnce()"))
+
+        let shutdownOnce = try LoomSource.slice(delegate, from: "func shutdownForTerminationOnce()", to: "@objc func quitFromMenu(")
+        let closeMain = try XCTUnwrap(shutdownOnce.range(of: "main?.forceClose()"))
+        let stopSessions = try XCTUnwrap(shutdownOnce.range(of: "HostSessionCenter.shared.shutdown(forTermination: true)"))
+        XCTAssertLessThan(closeMain.upperBound, stopSessions.lowerBound, "main?.forceClose() must run before sockets close")
+        XCTAssertTrue(shutdownOnce.contains("MacCapCenter.shared.stop(forTermination: true)"))
+
+        let quitMenu = try LoomSource.slice(delegate, from: "@objc func quitFromMenu(", to: "/// MAC-11:")
+        let installedGuard = try XCTUnwrap(quitMenu.range(of: "if AppUpdateCenter.shared.hasInstalledUpdate"))
+        let promptDecide = try XCTUnwrap(quitMenu.range(of: "QuitPrompt.decide(states: states, defaults: .standard)"))
+        XCTAssertLessThan(installedGuard.lowerBound, promptDecide.lowerBound)
+        XCTAssertTrue(quitMenu.contains("if visible.isEmpty {\n                NSApp.terminate(sender)"))
+
+        let tunnel = try LoomSource.read("Tunnel.swift", target: "LoomKit")
+        XCTAssertTrue(tunnel.contains("public func stopForTermination(timeout: TimeInterval = 0.25)"))
+        XCTAssertTrue(tunnel.contains("TunnelTermination.run(on: queue, timeout: timeout)"))
+        XCTAssertTrue(tunnel.contains("DispatchSemaphore(value: 0)"))
+
+        let sessionCenter = try LoomSource.read("HostSessionCenter.swift")
+        XCTAssertTrue(sessionCenter.contains("func shutdown(forTermination: Bool = false, totalBudget: TimeInterval = 0.5)"))
+        XCTAssertTrue(sessionCenter.contains("session.shutdown(forTermination: true, timeout: remaining)"))
+
+        let session = try LoomSource.read("HostSession.swift")
+        XCTAssertTrue(session.contains("func shutdown(forTermination: Bool = false, timeout: TimeInterval = 0.25)"))
+        XCTAssertTrue(session.contains("tunnel?.stopForTermination(timeout: timeout)"))
+        XCTAssertTrue(session.contains("MacCapCenter.shared.disconnect(hostID, forTermination: forTermination)"))
+
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        XCTAssertTrue(bridge.contains("func stop(forTermination: Bool = false)"))
+        XCTAssertTrue(bridge.contains("abortAll(\"Argo 与远程的连接已断开\", closeChannels: !forTermination)"))
+        XCTAssertTrue(bridge.contains("channels.suspend(closeTransport: closeChannels)"))
+    }
+
+    func testTerminationDismissalUsesNonThrowingStopModalAndGuardsSyncFlushAndShutdown() throws {
+        let delegate = try LoomSource.read("AppDelegate.swift")
+
+        let dismiss = try LoomSource.slice(delegate, from: "func dismissBlockingUIForTermination()", to: "func prepareForUpdateTermination() async")
+        XCTAssertFalse(dismiss.contains("abortModal("),
+                       "NSApp.abortModal() raises NSAbortModalException across Swift frames and skips remaining cleanup/exit")
+        XCTAssertTrue(dismiss.contains("NSApp.stopModal(withCode: .abort)"))
+        XCTAssertTrue(dismiss.contains(".applicationDefined"))
+        XCTAssertTrue(dismiss.contains("NSApp.postEvent(wakeup, atStart: true)"))
+        XCTAssertTrue(dismiss.contains("NSApp.mainMenu?.cancelTrackingWithoutAnimation()"))
+        XCTAssertTrue(dismiss.contains("MenuBarCenter.shared.cancelTracking()"))
+        XCTAssertTrue(dismiss.contains("for sheet in window.sheets"))
+
+        let prepare = try LoomSource.slice(delegate, from: "func prepareForUpdateTermination() async", to: "func scheduleCleanTermination()")
+        XCTAssertTrue(prepare.contains("let hadModal = NSApp.modalWindow != nil"))
+        XCTAssertTrue(prepare.contains("CFRunLoopMode.defaultMode.rawValue"),
+                      "prepareForUpdateTermination must let a stopped modal unwind to defaultMode before scheduling terminate")
+        let flushRange = try XCTUnwrap(prepare.range(of: "pending.flushLayout"))
+        let secondDismiss = try XCTUnwrap(prepare[flushRange.upperBound...].range(of: "dismissBlockingUIForTermination()"))
+        let forceCloseRange = try XCTUnwrap(prepare[flushRange.upperBound...].range(of: "main?.forceClose()"))
+        XCTAssertLessThan(secondDismiss.upperBound, forceCloseRange.lowerBound,
+                          "must re-dismiss blocking UI opened during the layout flush before forceClose")
+
+        let shouldTerminate = try LoomSource.slice(delegate, from: "func applicationShouldTerminate(", to: "func applicationWillTerminate(")
+        XCTAssertTrue(shouldTerminate.contains("terminationFlushStarting = true"))
+        XCTAssertTrue(shouldTerminate.contains("terminationFlushStarting = false"))
+        XCTAssertTrue(shouldTerminate.contains("if !terminationFlushPending {\n            return .terminateNow"))
+
+        let finishFlush = try LoomSource.slice(delegate, from: "private func finishTerminationFlush()", to: "func dismissBlockingUIForTermination()")
+        XCTAssertTrue(finishFlush.contains("if !terminationFlushStarting {\n            NSApp.reply(toApplicationShouldTerminate: true)"),
+                      "must never call NSApp.reply(toApplicationShouldTerminate:) synchronously before returning .terminateLater")
+
+        let quitMenu = try LoomSource.slice(delegate, from: "@objc func quitFromMenu(", to: "/// MAC-11:")
+        let installedGuard = try XCTUnwrap(quitMenu.range(of: "if AppUpdateCenter.shared.hasInstalledUpdate"))
+        let installedBranch = quitMenu[installedGuard.lowerBound...]
+        let dismissRange = try XCTUnwrap(installedBranch.range(of: "dismissBlockingUIForTermination()"))
+        let terminateRange = try XCTUnwrap(installedBranch.range(of: "NSApp.terminate(sender)"))
+        XCTAssertLessThan(dismissRange.upperBound, terminateRange.lowerBound,
+                          "Cmd+Q after an installed update must dismiss open sheets/popovers before NSApp.terminate")
+
+        let updateCenter = try LoomSource.read("AppUpdateCenter.swift")
+        let alertFn = try LoomSource.slice(updateCenter, from: "private func alert(title: String, message: String)", to: "private func presentAlert(")
+        XCTAssertTrue(alertFn.contains("guard AppDelegate.shared?.isTerminating != true else { return }"))
+
+        let presentAlertFn = try LoomSource.slice(updateCenter, from: "private func presentAlert(", to: "// MARK: Bundle checks")
+        XCTAssertTrue(presentAlertFn.contains("defer { continuation.resume() }"))
+        XCTAssertTrue(presentAlertFn.contains("guard AppDelegate.shared?.isTerminating != true else { return }"))
+
+        let runCheck = try LoomSource.slice(updateCenter, from: "private func runCheck(", to: "// MARK: Publish")
+        XCTAssertTrue(runCheck.contains("guard !Task.isCancelled, shouldPublish else { return }"))
+
+        let staleBranch = try LoomSource.slice(updateCenter, from: "case .stalePackage:", to: "case .signatureRejected:")
+        XCTAssertTrue(staleBranch.contains("guard !Task.isCancelled else { return }"))
+    }
 }

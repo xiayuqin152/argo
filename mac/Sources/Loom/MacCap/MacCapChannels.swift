@@ -113,11 +113,11 @@ final class MacCapChannels {
         }
     }
 
-    func suspend() {
+    func suspend(closeTransport: Bool = true) {
         synchronized = false
         revision += 1
         restoring?.cancel()
-        service.suspend()
+        service.suspend(closeTransport: closeTransport)
     }
 
     func revoke() {

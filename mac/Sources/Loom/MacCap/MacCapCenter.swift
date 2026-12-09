@@ -50,7 +50,7 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
         refreshActivity()
     }
 
-    func stop() {
+    func stop(forTermination: Bool = false) {
         MacCapHotKey.unregister()
         activityTimer?.invalidate()
         activityTimer = nil
@@ -61,7 +61,7 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
         statusMenu.delegate = nil
         statusMenu.removeAllItems()
         onChange = nil
-        bridges.values.forEach { $0.stop() }
+        bridges.values.forEach { $0.stop(forTermination: forTermination) }
         bridges = [:]
         indicator?.stop()
         indicator = nil
@@ -191,8 +191,8 @@ final class MacCapCenter: NSObject, ObservableObject, NSMenuDelegate {
 
     func link(_ host: UUID, live: Bool) { bridges[host]?.link(live) }
 
-    func disconnect(_ host: UUID) {
-        bridges[host]?.stop()
+    func disconnect(_ host: UUID, forTermination: Bool = false) {
+        bridges[host]?.stop(forTermination: forTermination)
         bridges[host] = nil
         endSession(host)
     }

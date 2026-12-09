@@ -758,6 +758,18 @@ public struct AppUpdateFlow: Equatable, Sendable {
         if case .installing = phase { return true }
         return false
     }
+
+    /// The replacement bundle is already on disk and waiting for this process
+    /// to exit (either relaunching now or after an automatic relaunch failure).
+    /// Cmd+Q must terminate immediately rather than offering 「只关闭窗口」.
+    public var hasInstalledUpdate: Bool {
+        switch phase {
+        case .relaunching, .installed:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// Facts gathered after extracting the new bundle; the AppKit shell fills

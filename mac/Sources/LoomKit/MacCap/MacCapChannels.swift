@@ -263,9 +263,9 @@ public final class MacCapChannelService {
         try save()
     }
 
-    public func suspend() {
+    public func suspend(closeTransport: Bool = true) {
         revision += 1
-        transport.closeChannels()
+        if closeTransport { transport.closeChannels() }
     }
 
     public func revoke() {

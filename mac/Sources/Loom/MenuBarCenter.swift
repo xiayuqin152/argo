@@ -102,6 +102,11 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
         item = nil
     }
 
+    func cancelTracking() {
+        menu.cancelTrackingWithoutAnimation()
+        menuTracking = false
+    }
+
     /// FT8-01 复制诊断信息: the same host rows as the status menu.
     var hostRows: [MenuBarHost] { snapshot.hosts }
     /// BG211-01: the host the status menu's jump goes to (see MenuBarState).
