@@ -534,8 +534,8 @@ export function initSidebar(node, hk) {
       h('button.icon-btn.sb-foot-overview', { type: 'button', title: `总览 (${shortcutOf('overview')})`, 'aria-label': '总览', onclick: () => bus.emit('run', 'overview') }, icon('layout')),
       h('button.icon-btn', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, icon('settings')),
       h('span.fill'),
-      h('button.icon-btn', { type: 'button', title: '浏览工作区文件', 'aria-label': '浏览工作区文件', onclick: () => bus.emit('run', 'workspaceFiles') }, icon('files')),
-      h('button.icon-btn', { type: 'button', title: '选择工作目录', 'aria-label': '选择工作目录', onclick: () => openDirectories(app.ws) }, icon('folder')),
+      h('button.icon-btn', { type: 'button', title: '浏览工作区文件', 'aria-label': '浏览工作区文件', onclick: () => bus.emit('run', 'workspaceFiles') }, icon('listTree')),
+      h('button.icon-btn', { type: 'button', title: '选择工作目录', 'aria-label': '选择工作目录', onclick: () => openDirectories(app.ws) }, icon('folderOpen')),
       h('button.icon-btn', { type: 'button', title: `切换上下文 (${shortcutOf('switchContext')})`, 'aria-label': '切换上下文', onclick: () => bus.emit('run', 'switchContext') }, icon('search'))));
   // A hidden page reads nothing; the shared request entry checks visibility
   // for lifecycle events, direct calls and in-flight rereads alike.

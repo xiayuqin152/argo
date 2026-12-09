@@ -18,6 +18,15 @@ import (
 // which checks the model with one API call first; tests shorten it.
 var modelSwitchWait = 30 * time.Second
 
+// modelSwitchScreen reads the terminal's live screen while waiting for a Claude
+// Code `/model <id>` switch to complete; replaceable in tests.
+var modelSwitchScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	if s == nil || s.PTY == nil {
+		return ptyd.Screen{}, errors.New("no pty")
+	}
+	return s.PTY.Screen(id)
+}
+
 // modelSwitch is the answer of POST /api/agents/{run}/model and
 // POST /api/terminals/{id}/model.
 type modelSwitch struct {
@@ -98,8 +107,14 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, modelSwitch{Message: msg})
 		return
 	}
+	var termID string
+	if info, terr := s.agentViewTerminal(run); terr == nil && info.Alive {
+		termID = info.ID
+	}
 	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
 		return providers.ClaudeLocalCommandAfter(m, since)
+	}, func() (string, bool) {
+		return s.confirmClaudeModelSwitch(termID, run, target)
 	})
 	if cancelled {
 		return
@@ -210,6 +225,8 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 	}
 	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
 		return providers.ClaudeLocalCommandAfterPath(transcriptPath, since)
+	}, func() (string, bool) {
+		return s.confirmClaudeModelSwitch(termID, "", body.Target)
 	})
 	if cancelled {
 		return
@@ -281,7 +298,74 @@ func writeTerminalModelInputErr(w http.ResponseWriter, err error) {
 	fail(w, err)
 }
 
-func waitClaudeModelOutput(r *http.Request, poll func() (string, bool)) (out string, ok bool, cancelled bool) {
+// confirmClaudeModelSwitch checks whether Claude Code opened its mid-session
+// "Switch model?" cache-invalidation dialog after `/model <id>` was submitted,
+// and confirms the focused "Yes, switch to <model>" option with a single Enter
+// under lockSubmit. PreModelSwitch hook asks and billing consent prompts are
+// never auto-confirmed; instead they fail fast with a clear message.
+func (s *Server) confirmClaudeModelSwitch(termID, run string, target *terminalAgentIdentity) (blockedMsg string, confirmed bool) {
+	if s == nil || s.PTY == nil || termID == "" {
+		return "", false
+	}
+	sc, err := modelSwitchScreen(s, termID)
+	if err != nil {
+		return "", false
+	}
+	switch providers.ClaudeModelSwitchPrompt(sc.Lines) {
+	case providers.ModelSwitchPromptHookAsk:
+		return "PreModelSwitch hook 需要确认，请在终端中完成模型切换", false
+	case providers.ModelSwitchPromptConsent:
+		return "目标模型需要确认计费或额度授权，请在终端中完成确认", false
+	case providers.ModelSwitchPromptConfirmCache:
+	default:
+		return "", false
+	}
+	unlock := s.lockSubmit(termID)
+	defer unlock()
+	info, err := s.PTY.Get(termID)
+	if err != nil || !info.Alive {
+		return "", false
+	}
+	if run != "" {
+		if a := agentOf(info); a == nil || a.Run != run {
+			return "", false
+		}
+	} else if target != nil {
+		uEngine, _, _, liveOrigin, _ := chatLiveUnmanagedIdentity(s, info)
+		if uEngine != "claude" || !liveOrigin.Valid() || !target.Matches(liveOrigin) {
+			return "", false
+		}
+	}
+	sc, err = modelSwitchScreen(s, termID)
+	if err != nil {
+		return "", false
+	}
+	switch providers.ClaudeModelSwitchPrompt(sc.Lines) {
+	case providers.ModelSwitchPromptHookAsk:
+		return "PreModelSwitch hook 需要确认，请在终端中完成模型切换", false
+	case providers.ModelSwitchPromptConsent:
+		return "目标模型需要确认计费或额度授权，请在终端中完成确认", false
+	case providers.ModelSwitchPromptConfirmCache:
+	default:
+		return "", false
+	}
+	var writeErr error
+	if run != "" {
+		a := agentOf(info)
+		if a == nil || a.Run != run {
+			return "", false
+		}
+		writeErr = s.PTY.InputAgent(info.ID, a.Run, a.Launch, []byte("\r"), true)
+	} else {
+		writeErr = s.PTY.InputOrigin(termID, []byte("\r"), true)
+	}
+	if writeErr != nil {
+		return "", false
+	}
+	return "", true
+}
+
+func waitClaudeModelOutput(r *http.Request, poll func() (string, bool), confirm func() (string, bool)) (out string, ok bool, cancelled bool) {
 	deadline := time.Now().Add(modelSwitchWait)
 	var timer *time.Timer
 	defer func() {
@@ -289,9 +373,17 @@ func waitClaudeModelOutput(r *http.Request, poll func() (string, bool)) (out str
 			timer.Stop()
 		}
 	}()
+	confirmed := false
 	for {
 		if out, ok := poll(); ok {
 			return out, true, false
+		}
+		if !confirmed && confirm != nil {
+			if blockedMsg, didConfirm := confirm(); blockedMsg != "" {
+				return blockedMsg, true, false
+			} else if didConfirm {
+				confirmed = true
+			}
 		}
 		if time.Now().After(deadline) {
 			return "", false, false

@@ -109,6 +109,7 @@ const deps = {
   './seen-all.js': { unseenIn: (list) => seenModel.unseenOf(list, (run) => leadAgents.get(run)), markSeen: async (list) => { seenCalls.push(list.map((a) => a.run)); return list.length; } }, // FT51-02
   './board-model.js': await import('../js/board-model.js'),
   './team-board-model.js': await import('../js/team-board-model.js'),
+  './team-timeline-model.js': await import('../js/team-timeline-model.js'),
   './settings.js': { addSettingsSection: (cat, fn) => sections.push(fn) }, './agents.js': { memberExtras: extras, memberOrder: orders, teamHeaderExtras: teamHeaders, contextOfRun: () => 'root:/repo', openChange: (ch, ctx, terminal) => openedChanges.push([ch.path, ctx, terminal]) },
   './changes-model.js': await import('../js/changes-model.js'),
   './navigation.js': await import('../js/navigation.js'),

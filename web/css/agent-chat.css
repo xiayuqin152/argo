@@ -4,7 +4,12 @@
 .agent-chat-toggle button svg.i { width: 13px; height: 13px; flex: none; }
 .agent-chat-toggle button:hover { color: var(--foreground); }
 .agent-chat-toggle button[aria-pressed="true"] { background: var(--secondary); color: var(--foreground); }
-.pane-term.chat-active > .xterm-host, .pane-term.chat-active > .dq-composer, .pane-term.chat-active > .agent-rail, .pane-term.chat-active .pane-head .pane-model { display: none; }
+.pane-term.chat-active > .xterm-host, .pane-term.chat-active > .dq-composer, .pane-term.chat-active > .agent-rail, .pane-term.chat-active .pane-head .pane-model, .pane-term.chat-active .pane-head .dq-toggle { display: none; }
+.pane-head .chat-navigation-actions:not([hidden]) { padding-left: 6px; border-left: 1px solid var(--border); }
+.pane-term .pane-head .acts:not(:has(> :not([hidden]))),
+.pane-term.chat-active .pane-head .acts:not(:has(> :not([hidden]):not(.dq-toggle))) { display: none; }
+.pane-head .acts:has(~ .pane-more:not([hidden])) { opacity: 1; }
+.pane-head .agent-chat-toggle:not([hidden]) + .acts:not(:empty) { padding-left: 5px; margin-left: 1px; border-left: 1px solid var(--border); }
 .agent-chat { --chat-width: clamp(920px, 86cqw, 1360px); --chat-gutter: 24px; --chat-rail-gutter: 48px; display: flex; flex: 1; min-height: 0; min-width: 0; flex-direction: column; overflow: hidden; container-type: inline-size; background: var(--chat-surface); color: var(--foreground); font-size: var(--fs-xl); }
 .agent-chat.chat-wide { --chat-width: 100%; }
 .chat-stage { position: relative; flex: 1; min-height: 48px; min-width: 0; display: flex; flex-direction: column; }

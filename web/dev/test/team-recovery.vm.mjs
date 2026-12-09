@@ -15,6 +15,7 @@ import * as multisendModel from '../../js/multisend-model.js';
 import * as timeText from '../../js/time-text.js';
 import * as brandIcons from '../../js/cli-brand-icons.js';
 import * as teamBoardModel from '../../js/team-board-model.js';
+import * as teamTimelineModel from '../../js/team-timeline-model.js';
 import * as drafts from '../../js/draft.js';
 import * as failureDiagnostics from '../../js/failure-diagnostics-model.js';
 import { workspaceKey } from '../../js/host-client.js';
@@ -120,7 +121,7 @@ async function fixture() {
     './delivery-model.js': deliveryModel, './multisend-model.js': multisendModel, './board-model.js': boardModel, './ledger-model.js': ledgerModel,
     './sessions.js': { openSessions() {} }, './delivery.js': { deliver() {} }, './autonomy.js': autonomy,
     './error-model.js': errorModel, './tasks.js': { progressExtras: [] }, './seen-all.js': { unseenIn: () => [], markSeen() {} },
-    './team-board-model.js': teamBoardModel, './draft.js': drafts, './failure-diagnostics-model.js': failureDiagnostics,
+    './team-board-model.js': teamBoardModel, './team-timeline-model.js': teamTimelineModel, './draft.js': drafts, './failure-diagnostics-model.js': failureDiagnostics,
     './polling.js': { createVisiblePoller() {}, bindPageVisibility() {} }, './model-tiers.js': {},
     './clipboard.js': { copyText: async () => true },
   };

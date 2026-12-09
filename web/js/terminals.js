@@ -835,8 +835,8 @@ class TerminalPane {
     this.pointerUp = null;
     this._headUpdaters = [];
     this._headHadAgent = !!this.agent;
-    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, ...paneChips.map((fn) => fn(this)).filter(Boolean), this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn, this.moreBtn,
-        h('div.acts', ...paneActions.map((fn) => fn(this)).filter(Boolean)), this.closeBtn);
+    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, ...paneChips.map((fn) => fn(this)).filter(Boolean), this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn,
+        h('div.acts', ...paneActions.map((fn) => fn(this)).filter(Boolean)), this.moreBtn, this.closeBtn);
     this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
       this.head, this.sshEl, this.host, this.banner);
     this.el.addEventListener('mousedown', (e) => {

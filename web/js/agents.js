@@ -38,6 +38,7 @@ import { agentContext, agentCwd } from './contexts.js';
 import { planChip } from './agentplan.js';
 import { FOCUSABLE, captureFocusTarget, findFocusTarget } from './focus.js';
 import { sameFileSection } from './overlap.js';
+import { extractMemberTimelineSteps } from './team-timeline-model.js';
 import { continueChip, continueBlock } from './agentcontinue.js';
 import { register } from './commands.js';
 import { planOf, currentStep } from './agentplan-model.js';
@@ -911,7 +912,7 @@ class AgentSessionPane {
     this.loading = false;
     this.seq = 0;
     this.selected = leaf.memberId ?? null; // member id, restored with this pane's layout leaf
-    this.teamLayout = leaf.teamLayout === 'list' ? 'list' : 'board';
+    this.teamLayout = leaf.teamLayout === 'list' ? 'list' : leaf.teamLayout === 'board' ? 'board' : 'timeline';
     this.member = null;          // {id, data, error, loading}
     this.memberSeq = 0;          // invalidates older member requests in this pane
     this.detailAbort = null;
@@ -1949,12 +1950,29 @@ function renderMemberView(p, body, { workspace = false, retainMember = false } =
   if (workspace) body.append(h('h3.team-result-heading', '改动与结果'));
   if (a) for (const fn of memberExtras) { const x = fn(rec, a, { detail: true, open: (id) => p.openMember(id), pane: p, workspace }); if (x) body.append(x); }
   if (workspace) {
-    const actions = (rec.process || []).flatMap((item) => item.type === 'steps' ? item.steps || [] : []).slice(-6);
+    const steps = typeof extractMemberTimelineSteps === 'function'
+      ? extractMemberTimelineSteps(rec)
+      : (rec.process || []).flatMap((item) => item.type === 'steps' ? item.steps || [] : []).slice(-6).map((item, i) => ({
+        id: `step-${i}`, timeText: '', durationText: '', badge: '步骤', tone: 'neutral',
+        summary: item.Text || item.text || item.Kind || item.kind || '操作', count: 0, failed: false, live: false,
+      }));
     const processKey = 'member-process:' + (rec.task?.id || rec.id);
-    body.append(h('details.team-detail-note.team-member-process', { dataset: { key: processKey } },
-      h('summary', { dataset: { key: processKey + ':summary' } }, '过程记录'), actions.length
-        ? h('ul', ...actions.map((item) => h('li', item.Text || item.text || item.Kind || item.kind || '操作')))
-        : h('p', rec.task ? '完整过程可在「在终端旁查看」中读取。' : '暂无操作记录')));
+    const summaryLabel = steps.length ? `执行时间线 · ${steps.length} 步` : '执行时间线';
+    const openTimeline = p.teamLayout !== 'board' && p.teamLayout !== 'list';
+    const processEl = h('details.team-detail-note.team-member-process', { ...(openTimeline ? { open: true } : {}), dataset: { key: processKey } },
+      h('summary', { dataset: { key: processKey + ':summary' } }, summaryLabel), steps.length
+        ? h('ul.team-vtl', ...steps.map((step) => h('li.team-agent-step' + (step.live ? '.is-live' : '') + (step.failed ? '.is-failed' : ''), { dataset: { tone: step.tone } },
+          h('span.team-vtl-time', step.timeText || '—'),
+          h('span.team-vtl-rail', { 'aria-hidden': 'true' }, h('span.team-agent-dot', { dataset: { state: step.live ? 'running' : step.failed ? 'error' : step.tone === 'done' ? 'complete' : 'neutral' } })),
+          h('div.team-vtl-card',
+            h('div.team-vtl-head',
+              h('span.team-vtl-badge', { dataset: { tone: step.tone } }, step.badge),
+              h('span.team-vtl-text', step.summary),
+              step.count ? h('span.team-vtl-count', `×${step.count}`) : null,
+              step.durationText ? h('span.team-vtl-dur', step.durationText) : null)))))
+        : h('p', rec.task ? '完整过程可在「在终端旁查看」中读取。' : '暂无操作记录'));
+    processEl.open = openTimeline;
+    body.append(processEl);
   }
   const usageKey = 'member-usage:' + (rec.task?.id || rec.id);
   body.append(workspace ? h('details.team-member-usage', { dataset: { key: usageKey } },
