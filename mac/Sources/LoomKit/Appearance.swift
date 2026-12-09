@@ -28,7 +28,7 @@ public enum Appearance: String, Equatable, Sendable {
     public var windowBackground: (red: Double, green: Double, blue: Double) {
         switch self {
         case .dark: return (0.075, 0.078, 0.094)
-        case .light: return (0xf1 / 255.0, 0xf1 / 255.0, 0xf3 / 255.0)
+        case .light: return (0xf9 / 255.0, 0xf9 / 255.0, 0xfb / 255.0)
         }
     }
 }
