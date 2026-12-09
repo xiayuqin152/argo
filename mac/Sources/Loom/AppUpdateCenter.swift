@@ -1,4 +1,6 @@
 import AppKit
+import CoreFoundation
+import Darwin
 import Foundation
 import LoomKit
 
@@ -48,12 +50,17 @@ final class AppUpdateCenter {
     private var signingReason: String?
     private let panel = AppUpdateProgressPanel()
     private let checkInterval: TimeInterval = 6 * 60 * 60
+    private var terminationWatchdogArmed = false
 
     private init() {}
 
     /// AppDelegate asks before quitting: replacing the bundle is the one
     /// window where a quit could leave the install location empty.
     var blocksTermination: Bool { flow.blocksTermination }
+
+    /// True once the replacement bundle is already on disk (`.relaunching` /
+    /// `.installed`) so Cmd+Q terminates immediately without asking to hide.
+    var hasInstalledUpdate: Bool { flow.hasInstalledUpdate }
 
     /// A running build must always say which build it is. Missing metadata
     /// disables the feature rather than pretending every package is newer
@@ -359,7 +366,11 @@ final class AppUpdateCenter {
             flow.apply(.found(best))
             onChange?()
             if idleWatch != nil { agentsChanged() }
-            if opensSheet { confirmAndInstall() }
+            if opensSheet {
+                AppDelegate.performOnMainRunLoop { [weak self] in
+                    self?.confirmAndInstall()
+                }
+            }
             return
         case .conflict(let offers):
             // D50 Q2: never pick one host's variant. The menu row opens the
@@ -419,8 +430,22 @@ final class AppUpdateCenter {
         }
         let app = Bundle.main.bundleURL
         let prompt = AppUpdateSeed.prompt(version: currentVersion, build: build, targets: targets)
-        guard ask(title: "Argo 更新", message: text + "\n\n" + prompt, confirm: "发布到远程", cancel: "不发布") else { return }
         let endpoints = Dictionary(uniqueKeysWithValues: hosts.map { ($0.0, $0.2) })
+        let fullMessage = text + "\n\n" + prompt
+        let shouldPublish = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            AppDelegate.performOnMainRunLoop { [weak self] in
+                guard let self, AppDelegate.shared?.isTerminating != true else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                guard ask(title: "Argo 更新", message: fullMessage, confirm: "发布到远程", cancel: "不发布") else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                continuation.resume(returning: true)
+            }
+        }
+        guard !Task.isCancelled, shouldPublish else { return }
         publishTask = Task { [weak self] in
             await self?.runPublish(app: app, build: build, targets: targets, endpoints: endpoints)
         }
@@ -493,6 +518,7 @@ final class AppUpdateCenter {
     /// it is open (`confirming`) checks cannot start, and the download is only
     /// legal after `confirmed` (F4/F5).
     func confirmAndInstall() {
+        guard AppDelegate.shared?.isTerminating != true else { return }
         guard installTask == nil, publishTask == nil else { return }
         // The conflict row explains the disagreement; it never offers install.
         if case .conflict(let offers) = flow.phase {
@@ -706,8 +732,10 @@ final class AppUpdateCenter {
 
             panel.update("正在重启 Argo…", progress: nil)
             try scheduleRelaunch(currentApp)
+            armTerminationWatchdog()
             panel.close()
-            NSApp.terminate(nil)
+            await AppDelegate.shared?.prepareForUpdateTermination()
+            AppDelegate.shared?.scheduleCleanTermination()
         } catch {
             switch AppUpdateErrorClassifier.classify(error) {
             case .cancelled:
@@ -722,7 +750,8 @@ final class AppUpdateCenter {
                 flow.apply(.reset)
                 onChange?()
                 panel.close()
-                alert("远程上的包已更新，将重新检查并请你确认新版本。")
+                await presentAlert("远程上的包已更新，将重新检查并请你确认新版本。")
+                guard !Task.isCancelled else { return }
                 // The requeue travels with this one call; an early return
                 // cannot leave it for a later automatic check (C1-03).
                 installTask = nil
@@ -931,13 +960,41 @@ final class AppUpdateCenter {
 
     private func alert(title: String, message: String) {
         panel.close()
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: "好")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+            MainActor.assumeIsolated {
+                guard AppDelegate.shared?.isTerminating != true else { return }
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = title
+                alert.informativeText = message
+                alert.addButton(withTitle: "好")
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+        CFRunLoopWakeUp(mainRunLoop)
+    }
+
+    private func presentAlert(_ message: String, title: String = "Argo 更新") async {
+        panel.close()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let mainRunLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated {
+                    defer { continuation.resume() }
+                    guard AppDelegate.shared?.isTerminating != true else { return }
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = title
+                    alert.informativeText = message
+                    alert.addButton(withTitle: "好")
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                }
+            }
+            CFRunLoopWakeUp(mainRunLoop)
+        }
     }
 
     // MARK: Bundle checks (run off the main actor)
@@ -1019,27 +1076,54 @@ final class AppUpdateCenter {
 
     // MARK: Relaunch
 
+    /// Hard-exit watchdog armed only after `scheduleRelaunch` has succeeded and
+    /// the replacement bundle is already on disk. Runs on a background queue so
+    /// neither a stalled `DispatchQueue.main` nor a hung main thread can trap
+    /// the old process past the detached relauncher's 30 s wait loop.
+    private func armTerminationWatchdog() {
+        guard !terminationWatchdogArmed else { return }
+        terminationWatchdogArmed = true
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.asyncAfter(deadline: .now() + 4.0) {
+            let mainRunLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated {
+                    NSLog("Argo: 更新后 4.0s 仍未退出，执行兜底清理并 exit(0)")
+                    AppDelegate.shared?.dismissBlockingUIForTermination()
+                    AppDelegate.shared?.shutdownForTerminationOnce()
+                    Darwin.exit(0)
+                }
+            }
+            CFRunLoopWakeUp(mainRunLoop)
+        }
+        queue.asyncAfter(deadline: .now() + 6.5) {
+            NSLog("Argo: 更新后 6.5s 主线程仍未退出，强制 _exit(0)")
+            Darwin._exit(0)
+        }
+    }
+
     /// A detached shell waits for this process to exit, then opens the new
-    /// bundle. It is a tiny script rather than a helper binary so the app
-    /// keeps its size.
+    /// bundle. Spawned in its own session with `/dev/null` stdio and
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT` so parent exit or session teardown cannot
+    /// kill it and it inherits no descriptors.
     private func scheduleRelaunch(_ app: URL) throws {
         let script = FileManager.default.temporaryDirectory
             .appendingPathComponent("argo-relaunch-" + UUID().uuidString + ".sh")
-        let body = """
-        #!/bin/sh
-        while /bin/kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done
-        /bin/sleep 0.4
-        /usr/bin/open "$2"
-        /bin/rm -f "$0"
-        """
+        let body = AppUpdateRelaunch.scriptBody()
         do {
             try body.write(to: script, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier), app.path]
-            try process.run()
+            let arguments = AppUpdateRelaunch.arguments(
+                scriptPath: script.path,
+                pid: ProcessInfo.processInfo.processIdentifier,
+                appPath: app.path
+            )
+            _ = try AppUpdateRelaunch.spawnDetached(arguments: arguments)
+        } catch let failure as AppUpdateRelaunchFailure {
+            try? FileManager.default.removeItem(at: script)
+            throw failure
         } catch {
+            try? FileManager.default.removeItem(at: script)
             throw AppUpdateRelaunchFailure(reason: error.localizedDescription)
         }
     }

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"loom/internal/agent/providers"
@@ -247,7 +248,14 @@ func (h *queueHub) seeSteers(run string, terms map[string]ptyd.Info) {
 				offset = 0
 			}
 		}
-		seen, next, err := providers.SawPrompt(engine, path, offset, job.text)
+		var seen bool
+		var next int64
+		var err error
+		if strings.TrimSpace(job.text) == "" {
+			seen, next, err = providers.SawAnyPrompt(engine, path, offset)
+		} else {
+			seen, next, err = providers.SawPrompt(engine, path, offset, job.text)
+		}
 		if err != nil {
 			log.Printf("queue %s: steer transcript: %v", run, err)
 			continue

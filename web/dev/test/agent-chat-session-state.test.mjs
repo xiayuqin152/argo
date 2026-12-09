@@ -508,11 +508,10 @@ test('an image batch is atomic across failure, retry, draft persistence and fina
   assert.equal(delivered[0].text, [
     draft,
     original.text,
-    '<attached_images>\npath:/uploads/a.png\npath:/uploads/b.png\n</attached_images>',
   ].join('\n'));
-  for (const path of ['/private/keep.txt', '/uploads/a.png', '/uploads/b.png']) {
-    assert.equal(delivered[0].text.split(path).length - 1, 1, path);
-  }
+  assert.deepEqual([...delivered[0].images], ['/uploads/a.png', '/uploads/b.png']);
+  assert.equal(delivered[0].text.includes('<attached_images>'), false);
+  assert.equal(delivered[0].text.split('/private/keep.txt').length - 1, 1, '/private/keep.txt');
 });
 
 test('successful repeated image additions remain intentional duplicates', async () => {

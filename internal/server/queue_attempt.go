@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"loom/internal/agent/handoff"
@@ -17,15 +18,17 @@ import (
 )
 
 type queueAttemptMetadata struct {
-	Key            string    `json:"key"`
-	Fingerprint    string    `json:"fingerprint"`
-	ItemID         string    `json:"item_id"`
-	ExpiresAt      time.Time `json:"expires_at"`
-	normalizedText string
+	Key              string    `json:"key"`
+	Fingerprint      string    `json:"fingerprint"`
+	ItemID           string    `json:"item_id"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	normalizedText   string
+	normalizedImages []string
 }
 
 type queuePostBody struct {
 	Text      *string                `json:"text"`
+	Images    []string               `json:"images,omitempty"`
 	Submit    bool                   `json:"submit"`
 	Source    string                 `json:"source"`
 	When      string                 `json:"when"`
@@ -87,7 +90,11 @@ func (s *Server) prepareQueueAttempt(r *http.Request, body queuePostBody, id str
 		text = handoff.DiscussPrefix + text
 	}
 	text = cleanQueueText(text)
+	if len(body.Images) > 0 && strings.TrimSpace(text) == "" {
+		text = ""
+	}
 	semantic.Text = &text
+	semantic.Images = slices.Clone(body.Images)
 	if semantic.When == "" {
 		semantic.When = "auto"
 	}
@@ -97,7 +104,7 @@ func (s *Server) prepareQueueAttempt(r *http.Request, body queuePostBody, id str
 		return nil, invalid("消息投递参数无法规范化：%v", err)
 	}
 	return &queueAttemptRequest{Body: body, LegacyID: nativeAttemptID(id), Metadata: &queueAttemptMetadata{
-		Key: key, Fingerprint: fingerprint, ItemID: queueID(), ExpiresAt: time.Now().UTC().Add(attemptTTL), normalizedText: text,
+		Key: key, Fingerprint: fingerprint, ItemID: queueID(), ExpiresAt: time.Now().UTC().Add(attemptTTL), normalizedText: text, normalizedImages: slices.Clone(body.Images),
 	}}, nil
 }
 
@@ -116,9 +123,19 @@ func (s *Server) queueAttempt(next http.HandlerFunc) http.HandlerFunc {
 			fail(w, markNotSent(err))
 			return
 		}
-		if body.Text == nil {
-			fail(w, markNotSent(invalid("缺少 text")))
+		images, err := checkQueueImages(body.Images)
+		if err != nil {
+			fail(w, markNotSent(err))
 			return
+		}
+		body.Images = images
+		if body.Text == nil {
+			if len(body.Images) == 0 {
+				fail(w, markNotSent(invalid("缺少 text")))
+				return
+			}
+			empty := ""
+			body.Text = &empty
 		}
 		req := &queueAttemptRequest{Body: body}
 		if id != "" {
@@ -152,7 +169,7 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 	row, found, err := q.lookupQueueAttempt(req.Metadata, req.LegacyID, time.Now())
 	var res DeliverResult
 	if found && err == nil {
-		res = row.attemptResult(s.queue.view(run, q, t), req.Metadata.normalizedText)
+		res = row.attemptResultMeta(s.queue.view(run, q, t), req.Metadata)
 	}
 	q.mu.Unlock()
 	if err != nil {
@@ -167,6 +184,7 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 }
 
 func queueSessionItem(it queueItem) sessionQueueItem {
+	it.Images = slices.Clone(it.Images)
 	row := sessionQueueItem{Item: it, Attempt: it.attempt}
 	if it.Native != nil {
 		row.NativeHome, row.Terminal = it.Native.home, it.Native.terminal
@@ -176,6 +194,7 @@ func queueSessionItem(it queueItem) sessionQueueItem {
 
 func (row sessionQueueItem) restoreItem() queueItem {
 	it := row.Item
+	it.Images = slices.Clone(it.Images)
 	it.attempt = row.Attempt
 	if it.Native != nil {
 		it.Native.home, it.Native.terminal = row.NativeHome, row.Terminal
@@ -198,6 +217,17 @@ func (row sessionQueueItem) attemptResult(v queueView, requestText string) Deliv
 		}
 	}
 	return DeliverResult{Item: &it, Delivered: row.Delivered, Steered: row.Steered, Pasted: it.Pasted != nil, Note: note, Queue: v}
+}
+
+func (row sessionQueueItem) attemptResultMeta(v queueView, meta *queueAttemptMetadata) DeliverResult {
+	if meta == nil {
+		return row.attemptResult(v, "")
+	}
+	res := row.attemptResult(v, meta.normalizedText)
+	if res.Item != nil && len(res.Item.Images) == 0 && len(meta.normalizedImages) > 0 {
+		res.Item.Images = slices.Clone(meta.normalizedImages)
+	}
+	return res
 }
 
 func queueHiddenExpired(row sessionQueueItem, now time.Time) bool {
@@ -285,6 +315,7 @@ func (q *runQueue) retainQueueAttempt(it queueItem, delivered bool, note string)
 	}
 	row := queueSessionItem(it)
 	row.Item.Text = ""
+	row.Item.Images = nil
 	row.Delivered, row.Note, row.HiddenAt = delivered, note, time.Now().UTC()
 	row.Steered = slices.ContainsFunc(q.doc.Steers, func(mark steerMark) bool { return mark.ID == it.ID })
 	q.hidden = slices.DeleteFunc(pruneQueueHidden(q.hidden, time.Now()), func(old sessionQueueItem) bool { return old.Item.ID == it.ID })

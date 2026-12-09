@@ -15,7 +15,7 @@ import { parseMarkdown } from '../../js/markdown-model.js';
 import { chatSourceFile } from '../../js/chat-source-links-model.js';
 import { contextExists, contextRoots } from '../../js/contexts.js';
 import { resolveTermPath } from '../../js/linkage.js';
-import { isImage, previewKind, previewsPath, extractChatImagePaths } from '../../js/images-model.js';
+import { isImage, previewKind, previewsPath, extractChatImagePaths, unwrapPastedContent, stripNativeImagePlaceholders } from '../../js/images-model.js';
 import * as chatModelModel from '../../js/chat-model-model.js';
 import * as chatModelReceipts from '../../js/agent-chat-model.js';
 import * as deliveryModel from '../../js/delivery-model.js';
@@ -179,7 +179,7 @@ function makeChatFixture(t, { managed = true, engine = 'claude', withUsage = tru
     ...chatModelReceipts,
     ...(withUsage ? usage : {}),
     projectChat, ChatWindow, askChoices, askLabels, MAX_CODE_CONTEXTS,
-    parseMarkdown, chatSourceFile, resolveTermPath, isImage, extractChatImagePaths,
+    parseMarkdown, chatSourceFile, resolveTermPath, isImage, extractChatImagePaths, unwrapPastedContent, stripNativeImagePlaceholders,
     fileURL: () => '', chatImageURL: () => '', chatElapsed: () => '5 秒',
     resolveToolFile: (_it, p) => ({ path: p, open: true }),
     chatToolNode: (it) => context.h('div.chat-tool', it.text || ''),
@@ -235,92 +235,40 @@ function makeChatFixture(t, { managed = true, engine = 'claude', withUsage = tru
 }
 
 // ---------------------------------------------------------------------------
-// 2. Chat UI bottom live context usage bar
+// 2. Chat UI composer simplification (no redundant footer rail, '/' btn, or enter-mode toggle)
 // ---------------------------------------------------------------------------
-test('Item 2: footer rail replaces boilerplate hint, keeps composer buttons intact, updates managed & unmanaged usage, opens usage card & triggers /compact', async (t) => {
+test('Item 2: composer drops redundant footer rail, "/" button, and enter-mode toggle while preserving paste hint, "/" typing autocomplete, and /usage card', async (t) => {
   const f = makeChatFixture(t, { managed: true, cwd: '/workspace/projects/argo' });
   await f.chat.load('latest');
 
-  // Composer buttons remain untouched and paste/drop hint stays on attachBtn title.
+  // Redundant footer rail, '/' button, and enter-mode toggle button are removed; paste/drop hint stays on attachBtn title.
+  assert.equal(f.chat.footerRail, undefined);
+  assert.equal(f.chat.dock.querySelector('.chat-footer-rail'), null);
   assert.equal(f.chat.dock.querySelector('.chat-attachment-hint'), null);
+  assert.equal(f.chat.slashBtn, undefined);
+  assert.equal(f.chat.composer.querySelector('.chat-slash-btn'), null);
+  assert.equal(f.chat.enterModeBtn, undefined);
+  assert.equal(f.chat.composer.querySelector('.chat-enter-mode'), null);
   assert.match(f.chat.attachBtn.getAttribute('title') || f.chat.attachBtn.title || '', /粘贴图片.*拖入文件/);
   const actionKids = [...f.chat.composer.querySelector('.chat-compose-actions').children];
   assert.deepEqual(actionKids, [
-    f.chat.attachBtn, f.chat.slashBtn, f.chat.modelBtn, f.chat.enterModeBtn,
+    f.chat.attachBtn, f.chat.modelBtn,
     f.chat.keyboardHint, f.chat.interruptSendBtn, f.chat.interjectBtn, f.chat.sendBtn,
   ]);
 
-  // Left shows short workspace directory name with full path in title; right shows live usage + 38% bar.
-  assert.equal(f.chat.footerCwd.textContent, 'argo');
-  assert.equal(f.chat.footerCwd.title, '/workspace/projects/argo');
-  assert.equal(f.chat.footerUsage.hidden, false);
-  assert.equal(f.chat.contextText.textContent, '上下文 38% · 7.6万 / 20万');
-  assert.equal(f.chat.contextBar.hidden, false);
-  assert.equal(f.chat.contextBarFill.style.width, '38%');
-  assert.equal(f.chat.footerUsage.dataset.level, undefined);
-  assert.equal(f.chat.compactBtn.hidden, true, 'compact button hidden in normal zone');
-
-  // Clicking context readout opens existing showUsageCard.
-  f.chat.contextBtn.click();
+  // Typing /usage still opens inline usage card cleanly.
+  f.chat.input.value = '/usage';
+  f.chat.updateComposer();
+  await f.chat.send();
   assert.ok(f.chat.inlineCardHost.querySelector('.chat-inline-card[data-card="usage"]'));
 
-  // Warn zone (level 1 / >80%) sets data-level="warn" and reveals compact button.
-  f.cards.get('run-1').usage = { model: 'claude-sonnet-4-6', context: 168000, window: 200000, percent: 84, level: 1 };
-  f.chat.renderModel(f.cards.get('run-1'));
-  assert.equal(f.chat.footerUsage.dataset.level, 'warn');
-  assert.equal(f.chat.contextBarFill.style.width, '84%');
-  assert.equal(f.chat.compactBtn.hidden, false);
-  assert.equal(f.chat.compactBtn.disabled, false);
-
-  // Clicking 压缩 with empty composer triggers /compact directly.
-  f.chat.compactBtn.click();
-  await flush();
-  assert.equal(f.delivered.at(-1).text, '/compact');
-  assert.equal(f.delivered.at(-1).when, 'auto');
-
-  // High/critical zone (level 2 / >=95%) sets data-level="bad"; clicking 压缩 preserves active composer draft!
-  f.cards.get('run-1').usage = { model: 'claude-sonnet-4-6', context: 192000, window: 200000, percent: 96, level: 2 };
-  f.chat.renderRun(f.cards.get('run-1'));
-  assert.equal(f.chat.footerUsage.dataset.level, 'bad');
-  f.chat.input.value = 'unsent prompt that must survive compact';
+  // Working default Enter stays CLI-native steer without any toggle button clutter.
+  f.cards.get('run-1').state = 'working';
+  f.chat.input.value = 'continue';
   f.chat.updateComposer();
-  f.chat.compactBtn.click();
-  await flush();
-  assert.equal(f.delivered.at(-1).text, '/compact');
-  assert.equal(f.chat.input.value, 'unsent prompt that must survive compact', 'draft preserved when compact clicked');
-
-  // Window unknown shows token count and hides progress bar.
-  f.cards.get('run-1').usage = { context: 42000 };
-  f.chat.renderFooter(f.cards.get('run-1'));
-  assert.equal(f.chat.footerUsage.hidden, false);
-  assert.equal(f.chat.contextText.textContent, '上下文 4.2万');
-  assert.equal(f.chat.contextBar.hidden, true);
-  assert.equal(f.chat.compactBtn.hidden, true);
-
-  // Zero or absent usage hides right usage readout; absent cwd falls back to subtle paste/drop hint.
-  f.cards.get('run-1').usage = { context: 0, window: 200000, percent: 0 };
-  f.cards.get('run-1').cwd = '';
-  f.pane.info.cwd = '';
-  f.chat.update();
-  assert.equal(f.chat.footerUsage.hidden, true);
-  assert.equal(f.chat.footerCwd.textContent, '支持粘贴图片或拖入文件');
-
-  // Unmanaged session live updates via update() and poll().
-  const u = makeChatFixture(t, { managed: false, cwd: '/repo/manual-dir' });
-  await u.chat.load('latest');
-  assert.equal(u.chat.footerCwd.textContent, 'manual-dir');
-  assert.equal(u.chat.footerUsage.hidden, false);
-  assert.equal(u.chat.contextText.textContent, '上下文 25% · 5万 / 20万');
-  u.pane.info.unmanaged.usage = { model: 'claude-sonnet-4-6', context: 170000, window: 200000, percent: 85, level: 1 };
-  await u.chat.poll();
-  assert.equal(u.chat.contextText.textContent, '上下文 85% · 17万 / 20万');
-  assert.equal(u.chat.footerUsage.dataset.level, 'warn');
-  assert.equal(u.chat.compactBtn.hidden, false);
-
-  // VM sandbox without usageMetrics degrades cleanly without throwing.
-  const noUsage = makeChatFixture(t, { managed: true, withUsage: false });
-  await noUsage.chat.load('latest');
-  assert.equal(noUsage.chat.footerUsage.hidden, true);
+  assert.equal(f.chat.currentSendDecision().enter, 'steer');
+  assert.equal(f.chat.interjectBtn.textContent, '排队');
+  assert.equal(f.chat.interjectBtn.dataset.when, 'queue');
 });
 
 // ---------------------------------------------------------------------------
@@ -551,10 +499,10 @@ test('Item 6: app.css, theme-light.css, and agent-chat.css wire all 5 paired Mar
 });
 
 // ---------------------------------------------------------------------------
-// 7. <attached_images> emission, multi-image coalescing, & legacy compatibility
+// 7. Native images:[...] delivery, legacy draft conversion, receipt & legacy read compatibility
 // ---------------------------------------------------------------------------
-test('Item 7: image attachments emit <attached_images>, coalesce consecutive images, reconcile receipts, and preserve legacy parsing', async (t) => {
-  // 7a. Outgoing emission & consecutive multi-image coalescing across Claude and Codex.
+test('Item 7: image attachments send native images array (zero <attached_images>), convert legacy drafts, reconcile receipts, and preserve legacy parsing', async (t) => {
+  // 7a. Outgoing native images:[...] emission across Claude and Codex (including image-only & legacy restored drafts).
   for (const engine of ['claude', 'codex']) {
     const f = makeChatFixture(t, { managed: true, engine });
     await f.chat.load('latest');
@@ -563,7 +511,7 @@ test('Item 7: image attachments emit <attached_images>, coalesce consecutive ima
     f.chat.attachPath('/repo/notes.txt', 'notes.txt', false);
     f.chat.attachPath('/tmp/third.jpg', 'third.jpg', true);
     assert.equal(f.chat.attachments[0].image, true);
-    assert.equal(f.chat.attachments[0].text, '<attached_images>\npath:/tmp/first shot.png\n</attached_images>');
+    assert.equal(f.chat.attachments[0].text, '/tmp/first shot.png');
     assert.equal(f.chat.attachments[2].image, undefined);
     assert.match(f.chat.attachments[2].text, /^文件引用：/);
 
@@ -571,22 +519,63 @@ test('Item 7: image attachments emit <attached_images>, coalesce consecutive ima
     f.chat.updateComposer();
     await f.chat.send();
     await flush();
-    const expected = [
+    const expectedText = [
       '帮我看这些图',
-      '<attached_images>\npath:/tmp/first shot.png\npath:/tmp/second.webp\n</attached_images>',
-      f.chat.attachments.length ? '' : (engine === 'claude' ? '文件引用：@/repo/notes.txt' : '文件引用："/repo/notes.txt"'),
-      '<attached_images>\npath:/tmp/third.jpg\n</attached_images>',
+      engine === 'claude' ? '文件引用：@/repo/notes.txt' : '文件引用："/repo/notes.txt"',
     ].join('\n');
-    assert.equal(f.delivered.at(-1).text, expected, `${engine} coalesces consecutive images only`);
+    assert.equal(f.delivered.at(-1).text, expectedText, `${engine} sends clean text without <attached_images>`);
+    assert.deepEqual([...f.delivered.at(-1).images], ['/tmp/first shot.png', '/tmp/second.webp', '/tmp/third.jpg']);
+
+    // Image-only send (empty text) is permitted and emits images:[...] with text: ''.
+    f.chat.attachPath('/tmp/only.png', 'only.png', true);
+    f.chat.input.value = '';
+    f.chat.updateComposer();
+    await f.chat.send();
+    await flush();
+    assert.equal(f.delivered.at(-1).text, '');
+    assert.deepEqual([...f.delivered.at(-1).images], ['/tmp/only.png']);
+
+    // Legacy restored <attached_images> and 请用 Read查看图片： draft chips convert cleanly to native images:[...].
+    f.chat.attachments = [
+      { label: 'old1.png', title: '/tmp/old1.png', image: true, text: '<attached_images>\npath:/tmp/old1.png\n</attached_images>' },
+      { label: 'old2.jpg', title: '/tmp/old2.jpg', text: '请用 Read查看图片：@"/tmp/old 2.jpg"' },
+    ];
+    f.chat.input.value = 'legacy draft';
+    f.chat.updateComposer();
+    await f.chat.send();
+    await flush();
+    assert.equal(f.delivered.at(-1).text, 'legacy draft');
+    assert.deepEqual([...f.delivered.at(-1).images], ['/tmp/old1.png', '/tmp/old 2.jpg']);
   }
 
-  // 7b. isImageAttachment & reconcileChatReceipts handle <attached_images> AND legacy receipts (both native image rows & echoed <attached_images> text rows).
+  // 7b. isImageAttachment & reconcileChatReceipts handle native image receipts, Codex <image> framing, AND legacy receipts.
   const id = { run: 'r1', engine: 'claude', session: 's1' };
-  assert.equal(chatModelReceipts.isImageAttachment({ label: 'blob', title: '/tmp/blob', image: true, text: '<attached_images>\npath:/tmp/blob\n</attached_images>' }), true);
+  assert.equal(chatModelReceipts.isImageAttachment({ label: 'blob', title: '/tmp/blob', image: true, text: '/tmp/blob' }), true);
   assert.equal(chatModelReceipts.isImageAttachment({ label: 'blob', title: '/tmp/blob', text: '<attached_images>\npath:/tmp/blob\n</attached_images>' }), true);
   assert.equal(chatModelReceipts.isImageAttachment({ label: 'legacy', title: '/tmp/blob', text: '请用 Read查看图片：@/tmp/blob' }), true);
   assert.equal(chatModelReceipts.isImageAttachment({ label: 'legacy2', title: '/tmp/blob', text: '请用图片查看工具查看图片："/tmp/blob"' }), true);
   assert.equal(chatModelReceipts.isImageAttachment({ label: 'doc', title: '/tmp/a.txt', text: '文件引用：@/tmp/a.txt' }), false);
+
+  const codexId = { run: 'r2', engine: 'codex', session: 's2' };
+  const codexImgReceipt = {
+    id: 'cx-img-1',
+    text: '看这张图',
+    images: ['/tmp/cx.png'],
+    draft: '看这张图',
+    attachments: [{ label: 'cx.png', title: '/tmp/cx.png', image: true, text: '/tmp/cx.png' }],
+    kind: 'delivered',
+    status: '已投递 · 等待原生确认',
+    boundaryOffset: 100,
+    deliveredAt: 1000,
+    context: { identity: codexId, source: 'src2' },
+  };
+  const recCodex = chatModelReceipts.reconcileChatReceipts(
+    [codexImgReceipt],
+    [{ id: 'u3:0', offset: 150, type: 'message', role: 'user', text: '<image name=[Image #1] path="/tmp/cx.png">\n</image>\n看这张图', images: [{ index: 0, type: 'image/png' }] }],
+    { identity: codexId, source: 'src2', claimed: new Map(), now: 2000 },
+  );
+  assert.equal(recCodex.changed, true);
+  assert.equal(recCodex.remaining.length, 0);
 
   const attachedReceipt = {
     id: 'att-img-1',
@@ -779,44 +768,7 @@ test('Regression: file-link multi-root probe handles empty/unmounted ws and trai
   assert.deepEqual(errors, ['打开文件失败：文件不存在或无权读取']);
 });
 
-test('Regression: footer rail guards narrow-pane overflow and triggerCompact honors input.disabled / in-flight state', async (t) => {
-  const css = read('css/agent-chat.css');
-  assert.match(css, /\.chat-footer-rail \{[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;/);
-  assert.match(css, /\.chat-footer-usage \{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/);
-  assert.match(css, /\.chat-context-text \{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/);
-  assert.match(css, /@container \(max-width: 360px\) \{[\s\S]*?\.chat-context-bar \{ display: none; \}/);
-
-  const f = makeChatFixture(t, { managed: true, cwd: '/workspace/demo' });
-  await f.chat.load('latest');
-  f.cards.get('run-1').usage = { model: 'claude-sonnet-4-6', context: 180000, window: 200000, percent: 90, level: 1 };
-  f.chat.renderFooter(f.cards.get('run-1'));
-  assert.equal(f.chat.compactBtn.hidden, false);
-  assert.equal(f.chat.compactBtn.disabled, false);
-
-  // Disabled composer must NOT get polluted with '/compact'.
-  f.chat.input.disabled = true;
-  f.chat.updateComposer();
-  assert.equal(f.chat.compactBtn.disabled, true);
-  await f.chat.triggerCompact();
-  assert.equal(f.chat.input.value, '');
-  assert.equal(f.delivered.length, 0);
-
-  // In-flight triggerCompact disables compactBtn until settled and re-enables cleanly.
-  f.chat.input.disabled = false;
-  f.chat.updateComposer();
-  let releaseDeliver;
-  f.context.setChatDelivery(() => new Promise((resolve) => {
-    releaseDeliver = () => resolve({ ok: true, delivered: true });
-  }));
-  const pendingCompact = f.chat.triggerCompact();
-  await flush(2);
-  assert.equal(f.chat.compactBtn.disabled, true, 'compactBtn disabled while triggerCompact in flight');
-  releaseDeliver();
-  await pendingCompact;
-  assert.equal(f.chat.compactBtn.disabled, false, 'compactBtn re-enabled after triggerCompact finishes');
-});
-
-test('Regression: <attached_images> coalescing preserves quotes/comments ordering, 2+ comment layout, and failed-send restoration', async (t) => {
+test('Regression: native images partitioning preserves quotes/comments ordering, 2+ comment layout, and failed-send restoration', async (t) => {
   // Non-image quote kinds (including page with .png URL) are never misclassified as images.
   assert.equal(chatModelReceipts.isImageAttachment({
     kind: 'page', label: '此页 diagram.png', title: 'Photo\nhttps://example.com/diagram.png',
@@ -834,7 +786,7 @@ test('Regression: <attached_images> coalescing preserves quotes/comments orderin
   const f = makeChatFixture(t, { managed: true, engine: 'claude' });
   await f.chat.load('latest');
 
-  // 1) 1 inline comment between images preserves exact order.
+  // 1) 1 inline comment between images emits images: [...] and clean comment text with zero <attached_images>.
   f.chat.attachPath('/tmp/one.png', 'one.png', true);
   const c1 = quoteModel.messageComment('excerpt one', { speaker: 'Claude', comment: 'note one' }).quote;
   f.chat.attachments.push(c1);
@@ -843,12 +795,8 @@ test('Regression: <attached_images> coalescing preserves quotes/comments orderin
   f.chat.updateComposer();
   await f.chat.send();
   await flush();
-  assert.equal(f.delivered.at(-1).text, [
-    '先看这个',
-    '<attached_images>\npath:/tmp/one.png\n</attached_images>',
-    c1.text,
-    '<attached_images>\npath:/tmp/two.png\n</attached_images>',
-  ].join('\n'));
+  assert.equal(f.delivered.at(-1).text, ['先看这个', c1.text].join('\n'));
+  assert.deepEqual([...f.delivered.at(-1).images], ['/tmp/one.png', '/tmp/two.png']);
 
   // 2) 2+ inline comments with interleaved images + failed-send restoration + retry!
   let failOnce = true;
@@ -870,9 +818,10 @@ test('Regression: <attached_images> coalescing preserves quotes/comments orderin
   await f.chat.send();
   await flush();
   const failedAttempt = f.delivered.at(-1);
-  // First attempt coalesced [a.png, b.png] into ONE <attached_images> block ahead of the numbered 2-comment section!
-  assert.equal(failedAttempt.text.split('<attached_images>').length - 1, 1);
-  assert.match(failedAttempt.text, /^综合修改意见\n\n<attached_images>\npath:\/tmp\/a\.png\npath:\/tmp\/b\.png\n<\/attached_images>\n\n以下是我对前面消息的 2 条划词评论：/);
+  // First attempt partitions [a.png, b.png] into images:[...] and keeps numbered 2-comment section cleanly in text (zero <attached_images>)!
+  assert.equal(failedAttempt.text.includes('<attached_images>'), false);
+  assert.deepEqual([...failedAttempt.images], ['/tmp/a.png', '/tmp/b.png']);
+  assert.match(failedAttempt.text, /^综合修改意见\n\n以下是我对前面消息的 2 条划词评论：/);
   // Failed send restores all 4 individual attachment objects (preserving exact comment object identities and image items).
   assert.equal(f.chat.input.value, '综合修改意见');
   assert.equal(f.chat.attachments.length, 4);
@@ -883,12 +832,13 @@ test('Regression: <attached_images> coalescing preserves quotes/comments orderin
   assert.equal(f.chat.attachments[3], cm2, 'comment object identity preserved for anchor WeakMap');
   assert.ok(f.chat.retryIntent, 'retryIntent armed');
 
-  // Retrying produces the exact same coalesced payload and reuses the attempt ID!
+  // Retrying produces the exact same payload + images and reuses the attempt ID!
   await f.chat.send();
   await flush();
   const retryAttempt = f.delivered.at(-1);
   assert.equal(retryAttempt.attempt, failedAttempt.attempt);
   assert.equal(retryAttempt.text, failedAttempt.text);
+  assert.deepEqual([...retryAttempt.images], [...failedAttempt.images]);
   assert.equal(f.chat.attachments.length, 0);
 });
 

@@ -635,3 +635,115 @@ test('vscode ensureFrame exits silently without toast or orphan iframe if worksp
   assert.equal(appended, 0, 'no orphan iframe mounted after workspace switch');
   assert.equal(frames.size, 1);
 });
+
+test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignment across depths D = 0, 1, 2', () => {
+  const css = read('css/app.css');
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = css.match(new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'm'));
+    assert.ok(m, `missing CSS rule: ${selector}`);
+    return m[1];
+  };
+  const evalCalc = (expr, vars) => {
+    const substituted = expr.replace(/var\((--[a-z-]+),\s*([^)]+)\)/g, (_m, name, fb) => String(vars[name] ?? Number(fb)));
+    const cleaned = substituted.replace(/^calc\((.*)\)$/, '$1').replace(/px/g, '');
+    return vm.runInNewContext(`(${cleaned})`);
+  };
+  const prop = (body, name) => {
+    const m = body.match(new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`));
+    assert.ok(m, `missing property ${name} in: ${body}`);
+    return m[1].trim();
+  };
+  const fourthOrLeft = (shorthand) => {
+    // Handles 4-value shorthand (top right bottom left) with calc(...) containing spaces.
+    const parts = [];
+    let cur = '', depth = 0;
+    for (const ch of shorthand) {
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      if (ch === ' ' && depth === 0) { if (cur) { parts.push(cur); cur = ''; } }
+      else cur += ch;
+    }
+    if (cur) parts.push(cur);
+    return parts.length === 4 ? parts[3] : (parts.length === 3 || parts.length === 2) ? parts[1] : parts[0];
+  };
+
+  const P = '#sidebar[data-sidebar-style="persona"]';
+  const sbTree = rule(`${P} .sb-tree`);
+  const wsCard = rule(`${P} .ws-card`);
+  const projectRow = rule(`${P} .t-row.project-row`);
+  const projectTw = rule(`${P} .t-row.project-row > .tw`);
+  const wsRow = rule(`${P} .t-row.ws-row`);
+  const wsTw = rule(`${P} .t-row.ws-row > .tw`);
+  const wsNoChildrenTw = rule(`${P} .t-row.ws-row:not(.has-children) > .tw`);
+  const pinnedWsRow = rule(`${P} .t-row.ws-row.pinned-ws-row`);
+  const pinnedWsTw = rule(`${P} .t-row.ws-row.pinned-ws-row > .tw`);
+  const wsMeta = rule(`${P} .ws-card > .ws-meta`);
+  const agentRow = rule(`${P} .ws-card > .t-row.agent-row`);
+  const sshDropsRow = rule(`${P} .ws-card > .t-row.ssh-drops-row`);
+  const sshDropsTw = rule(`${P} .ws-card > .t-row.ssh-drops-row > .tw`);
+  const agentSublist = rule(`${P} .ws-card > .agent-sublist`);
+
+  // Structural invariants: .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
+  assert.equal(prop(wsTw, 'position'), 'absolute');
+  assert.equal(prop(wsNoChildrenTw, 'display'), 'none');
+  assert.equal(prop(sshDropsTw, 'display'), 'none');
+  assert.equal(prop(wsRow, 'border'), '0');
+  assert.equal(prop(agentRow, 'border'), '0');
+  assert.equal(prop(sshDropsRow, 'border'), '0');
+
+  const sbTreePadL = evalCalc(fourthOrLeft(prop(sbTree, 'padding')), {});
+  const wsCardPadL = evalCalc(fourthOrLeft(prop(wsCard, 'padding')), {});
+  assert.equal(sbTreePadL, 8);
+  assert.equal(wsCardPadL, 4);
+  const cardOrigin = sbTreePadL + wsCardPadL; // 12px from #sidebar left edge
+
+  // Level 0 Project: .project-ico and hover .tw align pixel-for-pixel at 15px (8 + 1 border + 6 pad).
+  const projPadL = evalCalc(fourthOrLeft(prop(projectRow, 'padding')), { '--lvl': 0 });
+  const projTwL = evalCalc(prop(projectTw, 'left'), { '--lvl': 0 });
+  const projIconAbs = sbTreePadL + 1 + projPadL;
+  const projTwAbs = sbTreePadL + 1 + projTwL;
+  assert.equal(projIconAbs, 15);
+  assert.equal(projTwAbs, projIconAbs, 'Project hover chevron aligns pixel-for-pixel with folder icon');
+
+  const agentPadL = evalCalc(fourthOrLeft(prop(agentRow, 'padding')), {});
+  const sshPadL = evalCalc(fourthOrLeft(prop(sshDropsRow, 'padding')), {});
+  assert.equal(agentPadL, 6);
+  assert.equal(sshPadL, 6);
+
+  for (const depth of [0, 1, 2]) {
+    const lvl = depth + 1;
+    const vars = { '--lvl': lvl, '--lineage-depth': depth };
+    const wsPadL = evalCalc(fourthOrLeft(prop(wsRow, 'padding')), vars);
+    const wsTwRel = evalCalc(prop(wsTw, 'left'), vars);
+    const pinnedPadL = evalCalc(prop(pinnedWsRow, 'padding-left'), vars);
+    const pinnedTwRel = evalCalc(prop(pinnedWsTw, 'left'), vars);
+    const wsMetaML = evalCalc(fourthOrLeft(prop(wsMeta, 'margin')), vars);
+    const agentML = evalCalc(fourthOrLeft(prop(agentRow, 'margin')), vars);
+    const sshML = evalCalc(fourthOrLeft(prop(sshDropsRow, 'margin')), vars);
+    const sublistML = evalCalc(prop(agentSublist, 'margin-left'), vars);
+
+    const wsCheckAbs = cardOrigin + wsPadL;
+    const wsTwAbs = cardOrigin + wsTwRel;
+    const pinnedCheckAbs = sbTreePadL + pinnedPadL;
+    const pinnedTwAbs = sbTreePadL + pinnedTwRel;
+    const wsMetaAbs = cardOrigin + wsMetaML;
+    const agentBoxAbs = cardOrigin + agentML;
+    const agentCheckAbs = agentBoxAbs + agentPadL;
+    const sshBoxAbs = cardOrigin + sshML;
+    const sublistRailAbs = cardOrigin + sublistML;
+
+    assert.equal(wsCheckAbs, 29 + depth * 14, `D=${depth} .ws-row check column`);
+    assert.equal(pinnedCheckAbs, wsCheckAbs, `D=${depth} .pinned-ws-row matches .ws-row check column`);
+    assert.ok(wsTwRel >= 0 && pinnedTwRel >= 0, `D=${depth} zero negative .tw coordinates`);
+    assert.equal(wsTwAbs, 13 + depth * 14, `D=${depth} .ws-row.has-children > .tw gutter`);
+    assert.equal(pinnedTwAbs, wsTwAbs, `D=${depth} .pinned-ws-row > .tw matches .ws-row > .tw`);
+    assert.equal(wsMetaAbs, wsCheckAbs + 14, `D=${depth} .ws-meta is +14px right of its .ws-row`);
+    assert.equal(agentCheckAbs, wsMetaAbs, `D=${depth} .agent-row .st.sm shares exact vertical rail with .ws-meta`);
+    assert.equal(sshBoxAbs, agentBoxAbs, `D=${depth} .ssh-drops-row aligns with .agent-row`);
+    assert.equal(sublistRailAbs, agentCheckAbs + 5, `D=${depth} .agent-sublist rail centered on 10px .agent-row .st.sm`);
+    assert.ok(projIconAbs < wsCheckAbs && wsCheckAbs < agentCheckAbs && agentCheckAbs < sublistRailAbs, `D=${depth} strictly monotonic visual tree`);
+  }
+  // Level 2 child workspace check shares the exact vertical rail of Level 1 .ws-meta & .agent-row .st.sm (43px).
+  assert.equal(cardOrigin + evalCalc(fourthOrLeft(prop(wsRow, 'padding')), { '--lvl': 2 }), cardOrigin + evalCalc(fourthOrLeft(prop(wsMeta, 'margin')), { '--lineage-depth': 0 }));
+});

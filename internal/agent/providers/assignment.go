@@ -67,6 +67,10 @@ func LatestPromptTitle(text string, earlier []string) string {
 // context a CLI injects as a user message (instructions, environment, echoes).
 func promptTitle(text string) string {
 	text = strings.TrimSpace(text)
+	if text == "" || isHarnessInjectedUserText(text) || strings.HasPrefix(text, "# AGENTS.md") || strings.HasPrefix(text, "Caveat:") {
+		return ""
+	}
+	text = strings.TrimSpace(UnwrapPastedContent(text))
 	if strings.HasPrefix(text, handoff.Header) {
 		if i := strings.LastIndex(text, "\n---\n用户的新指令："); i >= 0 {
 			text = text[i+len("\n---\n用户的新指令："):]

@@ -1120,9 +1120,15 @@ func decodeNavCodex(wantRole string, line []byte) []providers.ChatItem {
 	if wantRole != "" && role != wantRole {
 		return nil
 	}
+	content := r.Payload.Content
+	blockType := func(k int) string { return content[k].Type }
+	blockText := func(k int) string { return content[k].Text }
 	var texts []string
-	for _, c := range r.Payload.Content {
+	for i, c := range content {
 		if c.Type == "input_text" || c.Type == "output_text" {
+			if role == "user" && providers.IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
+				continue
+			}
 			texts = append(texts, c.Text)
 		}
 	}

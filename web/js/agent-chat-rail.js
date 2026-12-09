@@ -5,6 +5,7 @@
 import { h, icon } from './util.js';
 import { copyText } from './clipboard.js';
 import { previewText, autoLabel, normalizeUserTurns } from './agentrail-model.js';
+import { unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
 
 const TICK_PITCH = 9;
 const MAX_CHAT_TICKS = 200;
@@ -17,6 +18,8 @@ const TICK_KEYS = '；按 C 复制全文，I 放进输入框';
 
 const ATTACHED_BLOCK_RE = /<attached_images>[\s\S]*?<\/attached_images>/gi;
 const ATTACHMENT_LINE_PREFIXES = ['请用 Read查看图片：', '请用图片查看工具查看图片：'];
+const RAIL_CODEX_IMAGE_TAG_RE = /<image(?:\s[^>]*)?>|<\/image>/gi;
+const RAIL_STANDALONE_IMAGE_LINE_RE = /^(?:\[Image #\d+\][ \t]*)+$/i;
 const MD_HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const MD_IMAGE_RE = /!\[((?:\\.|[^\]\\\r\n])*)\]\([ \t]*(?:<[^>\r\n]*>|(?:[^\s()\r\n]|\([^\s()\r\n]*\))*)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
 const MD_LINK_RE = /\[((?:\\.|[^\]\\\r\n])*)\]\([ \t]*(?:<[^>\r\n]*>|(?:[^\s()\r\n]|\([^\s()\r\n]*\))*)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
@@ -140,18 +143,31 @@ export function plainMarkdownExcerpt(raw, max = 220) {
 }
 
 export function cleanTurnText(raw) {
-  const src = String(raw || '').replace(/\r\n?/g, '\n');
+  let src = String(raw || '').replace(/\r\n?/g, '\n');
+  if (typeof unwrapPastedContent === 'function') src = unwrapPastedContent(src);
   let hadImageBoilerplate = false;
-  const noAttached = src.replace(ATTACHED_BLOCK_RE, () => {
+  let noAttached = src.replace(ATTACHED_BLOCK_RE, () => {
     hadImageBoilerplate = true;
     return '';
   });
+  if (typeof stripNativeImagePlaceholders === 'function') {
+    const stripped = stripNativeImagePlaceholders(noAttached);
+    if (stripped !== noAttached) {
+      hadImageBoilerplate = true;
+      noAttached = stripped;
+    }
+  } else {
+    noAttached = noAttached.replace(RAIL_CODEX_IMAGE_TAG_RE, () => {
+      hadImageBoilerplate = true;
+      return '';
+    });
+  }
   const questionLines = [];
   const quoteLines = [];
   for (const rawLine of noAttached.split('\n')) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
-    if (ATTACHMENT_LINE_PREFIXES.some((p) => trimmed.startsWith(p))) {
+    if (ATTACHMENT_LINE_PREFIXES.some((p) => trimmed.startsWith(p)) || RAIL_STANDALONE_IMAGE_LINE_RE.test(trimmed)) {
       hadImageBoilerplate = true;
       continue;
     }
@@ -1075,12 +1091,14 @@ export class ChatRail {
   }
 
   copyTurn(text) {
-    if (text && typeof copyText === 'function') copyText(text, '已复制这条消息的全文');
+    const clean = typeof unwrapPastedContent === 'function' ? unwrapPastedContent(text) : text;
+    if (clean && typeof copyText === 'function') copyText(clean, '已复制这条消息的全文');
   }
 
   draftTurn(text) {
-    if (!text) return false;
-    const ok = this.chat.insertDraft?.(text);
+    const clean = typeof unwrapPastedContent === 'function' ? unwrapPastedContent(text) : text;
+    if (!clean) return false;
+    const ok = this.chat.insertDraft?.(clean);
     if (ok) this.close();
     return !!ok;
   }

@@ -81,8 +81,8 @@ func TestRestoredNativeHistoryKeepsOriginalReadOnlySource(t *testing.T) {
 				t.Fatal(err)
 			}
 			var durable sessionQueueDoc
-			if json.Unmarshal(before, &durable) != nil || durable.Version != 4 || len(durable.Items) != 1 || durable.Items[0].Attempt == nil {
-				t.Fatal("original v4 attempt missing")
+			if json.Unmarshal(before, &durable) != nil || durable.Version != sessionQueueState.Current || len(durable.Items) != 1 || durable.Items[0].Attempt == nil {
+				t.Fatal("original session attempt missing")
 			}
 			terminal, _ := c.e.s.agentTerminal(c.run)
 			c.e.api(http.MethodDelete, "/api/terminals/"+terminal.ID, nil, nil)

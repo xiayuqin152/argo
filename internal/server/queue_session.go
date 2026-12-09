@@ -21,8 +21,8 @@ const sessionQueueFile = "queue-session.json"
 
 var sessionQueueState = statefile.Register(statefile.Kind{
 	Text: statefile.UserText, Name: "agent-session-queue", Class: "agent-session-queue", Label: "绑定原会话的排队消息",
-	Root: statefile.StateRoot, Glob: "sessions/*/queue-session.json", Current: 4,
-	Steps: []statefile.Step{{From: 1, Up: statefile.SameShape}, {From: 2, Up: statefile.SameShape}, {From: 3, Up: upgradeQueueAttempts}},
+	Root: statefile.StateRoot, Glob: "sessions/*/queue-session.json", Current: 5,
+	Steps: []statefile.Step{{From: 1, Up: statefile.SameShape}, {From: 2, Up: statefile.SameShape}, {From: 3, Up: upgradeQueueAttempts}, {From: 4, Up: statefile.SameShape}},
 })
 
 type sessionQueueItem struct {
@@ -118,7 +118,7 @@ func (q *runQueue) loadSession(run string) error {
 		if row.Attempt == nil && row.Item.Native == nil && slices.Contains(q.doc.Sent, row.Item.ID) {
 			continue
 		}
-		if row.Attempt == nil && row.Item.Target == nil && row.Item.DeliveryUnknown == "" {
+		if row.Attempt == nil && row.Item.Target == nil && row.Item.DeliveryUnknown == "" && len(row.Item.Images) == 0 {
 			row.Item.Target = &terminalAgentIdentity{}
 		} // absent identity is never current-session permission
 		row.Item = row.restoreItem()
@@ -132,7 +132,7 @@ func (q *runQueue) loadSession(run string) error {
 		if hidden[it.ID] || slices.Contains(q.doc.Sent, it.ID) {
 			continue
 		}
-		if it.Target == nil && it.attempt == nil {
+		if it.Target == nil && it.attempt == nil && len(it.Images) == 0 {
 			it.Target = &terminalAgentIdentity{}
 		}
 		if indexOf(q.doc.Items, it.ID) < 0 {
@@ -145,14 +145,14 @@ func (q *runQueue) loadSession(run string) error {
 func (q *runQueue) saveSession(run string, saveOrdinary func() error) error {
 	f := sessionQueueDoc{Version: sessionQueueState.Current, Hidden: pruneQueueHidden(q.hidden, time.Now())}
 	for i, it := range q.doc.Items {
-		if it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil {
+		if it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil || len(it.Images) > 0 {
 			row := queueSessionItem(it)
 			row.Position = i
 			f.Items = append(f.Items, row)
 		}
 	}
 	for _, it := range q.later {
-		if it.Target != nil || it.attempt != nil {
+		if it.Target != nil || it.attempt != nil || len(it.Images) > 0 {
 			f.Later = append(f.Later, queueSessionItem(it))
 		}
 	}
@@ -263,7 +263,7 @@ func queueMigrationProtection(run string, f sessionQueueDoc) (*sessionQueueDoc, 
 
 func withoutSession(items []queueItem) []queueItem {
 	return slices.DeleteFunc(slices.Clone(items), func(it queueItem) bool {
-		return it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil
+		return it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil || len(it.Images) > 0
 	})
 }
 

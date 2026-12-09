@@ -1,5 +1,6 @@
-#if canImport(Network)
+import Dispatch
 import Foundation
+#if canImport(Network)
 import Network
 #if canImport(AppKit)
 import AppKit
@@ -212,6 +213,18 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     /// Closes the listeners and every stream. A pending waitHello throws CancellationError.
     public func stop() {
         queue.sync { self.shutDown(nil) }
+    }
+
+    /// Bounded shutdown for app termination: schedules `shutDown(nil)` onto
+    /// `queue` and waits at most `max(0.01, timeout)` seconds (or returns
+    /// immediately when `timeout <= 0`) so the main thread never blocks
+    /// indefinitely behind an in-flight `TailcatForward.bundledHelper()`
+    /// SHA-256 or socket probe.
+    @discardableResult
+    public func stopForTermination(timeout: TimeInterval = 0.25) -> Bool {
+        TunnelTermination.run(on: queue, timeout: timeout) {
+            self.shutDown(nil)
+        }
     }
 
     /// Explicit user reconnect: start a new recovery cycle immediately.
@@ -1285,3 +1298,20 @@ final class SocksHandshake: @unchecked Sendable {
 }
 
 #endif
+
+/// Bounded synchronous wait for an async teardown block on a serial queue.
+/// Lives outside `#if canImport(Network)` so Linux tests exercise the exact
+/// timeout semantics used by `Tunnel.stopForTermination(timeout:)`.
+public enum TunnelTermination {
+    @discardableResult
+    public static func run(on queue: DispatchQueue, timeout: TimeInterval,
+                           _ work: @escaping @Sendable () -> Void) -> Bool {
+        let sema = DispatchSemaphore(value: 0)
+        queue.async {
+            work()
+            sema.signal()
+        }
+        let deadline: DispatchTime = timeout <= 0 ? .now() : .now() + max(0.01, timeout)
+        return sema.wait(timeout: deadline) == .success
+    }
+}

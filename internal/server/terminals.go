@@ -1479,6 +1479,7 @@ func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {
 type terminalInput struct {
 	Target    *terminalAgentIdentity `json:"target,omitempty"`
 	Data      *string                `json:"data"`
+	Images    []string               `json:"images,omitempty"`
 	User      *bool                  `json:"user"`
 	Submit    bool                   `json:"submit"`
 	Guard     bool                   `json:"guard"`
@@ -1497,11 +1498,21 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 		fail(w, markNotSent(err))
 		return
 	}
-	if body.Data == nil {
-		fail(w, markNotSent(invalid("缺少 data")))
+	images, err := checkQueueImages(body.Images)
+	if err != nil {
+		fail(w, markNotSent(err))
 		return
 	}
-	err := s.writeTerminalInput(r.PathValue("id"), body)
+	body.Images = images
+	if body.Data == nil {
+		if len(body.Images) == 0 {
+			fail(w, markNotSent(invalid("缺少 data")))
+			return
+		}
+		empty := ""
+		body.Data = &empty
+	}
+	err = s.writeTerminalInput(r.PathValue("id"), body)
 	// A dialog seen tells the page what was typed (FT142-02): "dialog"
 	// nothing, the command may still go later; "dialog_enter" the paste,
 	// without Enter. Any other refusal of the guard is "guard" (BG205-01);
@@ -1562,6 +1573,17 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 // writeTerminalInput is shared by page input and deferred origin messages.
 // The submit lock covers both the state check and the existing read-before-write guards.
 func (s *Server) writeTerminalInput(id string, body terminalInput) error {
+	if len(body.Images) > 0 {
+		images, err := checkQueueImages(body.Images)
+		if err != nil {
+			return err
+		}
+		body.Images = images
+	}
+	raw := ""
+	if body.Data != nil {
+		raw = *body.Data
+	}
 	user := body.User == nil || *body.User
 	write := func(data []byte, _ error) error {
 		return s.PTY.InputOrigin(id, data, user)
@@ -1570,7 +1592,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 	var pending *compactPending
 	var resolvedAlive bool
 	var resolvedTarget *terminalAgentIdentity
-	if body.Submit || body.Guard || body.Program || body.automatic || body.Target != nil {
+	if body.Submit || body.Guard || body.Program || body.automatic || body.Target != nil || len(body.Images) > 0 {
 		// One submit at a time per terminal, from the paste to its Enter
 		// (BG57-02), and none while its CLI is taken over (BG138-01).
 		defer s.lockSubmit(id)()
@@ -1707,9 +1729,15 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		}
 		if cli != nil {
 			// A CLI without hooks: its recognised input box (BG32-01).
-			draft := strings.TrimSuffix(strings.TrimPrefix(*body.Data, pasteStart), pasteEnd)
+			draft := strings.TrimSuffix(strings.TrimPrefix(raw, pasteStart), pasteEnd)
+			if draft == "" && len(body.Images) > 0 {
+				draft = body.Images[len(body.Images)-1]
+			}
 			allowDraft := !body.Submit && !body.automatic
 			write = func(data []byte, stage error) error {
+				if stage == errAgentWaitingEnter && !(len(data) == 1 && data[0] == '\r') {
+					return s.writeNoHookFollowup(*cli, id, data, user)
+				}
 				return s.writeNoHook(*cli, id, data, user, stage, draft, allowDraft)
 			}
 		} else if engine != "" {
@@ -1855,16 +1883,51 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 			return guarded(data, stage)
 		}
 	}
-	err := write([]byte(*body.Data), errAgentWaiting)
-	if err == nil && body.Submit {
-		if !s.sleep(s.timing.enterDelay(engine)) {
-			return errors.New("Argo 正在退出")
-		}
-		if err = write([]byte("\r"), errAgentWaitingEnter); err != nil {
-			err = postPasteErr{err}
+	wroteAny := false
+	chipCount := 0
+	if len(body.Images) > 0 && (engine == "claude" || engine == "codex") {
+		if screen, serr := resumeScreen(s, id); serr == nil {
+			chipCount = providers.CountComposerImageChips(engine, screen.Lines)
 		}
 	}
-	return err
+	stage := func() error {
+		if wroteAny {
+			return errAgentWaitingEnter
+		}
+		return errAgentWaiting
+	}
+	wrapErr := func(err error) error {
+		if err != nil && wroteAny {
+			return postPasteErr{err}
+		}
+		return err
+	}
+	for _, img := range body.Images {
+		if err := write(bracketedPaste(img+" "), stage()); err != nil {
+			return wrapErr(err)
+		}
+		wroteAny = true
+		var ok bool
+		chipCount, ok = s.waitImagePaste(id, engine, chipCount)
+		if !ok {
+			return wrapErr(errors.New("Argo 正在退出"))
+		}
+	}
+	if len(body.Images) == 0 || (raw != "" && raw != pasteStart+pasteEnd) {
+		if err := write([]byte(raw), stage()); err != nil {
+			return wrapErr(err)
+		}
+		wroteAny = true
+	}
+	if body.Submit {
+		if !s.sleep(s.timing.enterDelay(engine)) {
+			return wrapErr(errors.New("Argo 正在退出"))
+		}
+		if err := write([]byte("\r"), errAgentWaitingEnter); err != nil {
+			return postPasteErr{err}
+		}
+	}
+	return nil
 }
 
 // postPasteErr marks an error from the Enter write after the paste bytes were

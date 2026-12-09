@@ -22,7 +22,7 @@ import { MAX_CODE_CONTEXTS } from '../../js/code-context-model.js';
 import { checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths } from '../../js/drop-format.js';
 import { pastedImages, unsupportedImagesText } from '../../js/clip-model.js';
 import { isRemoteDrag, readRemoteDrag } from '../../js/xfer-format.js';
-import { isImage, fileURL, extractChatImagePaths, chatImageURL } from '../../js/images-model.js';
+import { isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedContent, stripNativeImagePlaceholders } from '../../js/images-model.js';
 import { setHostDirectory, setActiveHost, SELF_HOST } from '../../js/host-client.js';
 import { installCommandBlocks } from '../../js/cmdblocks.js';
 
@@ -146,7 +146,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
     ...dom, ...delivery, ...receipts, ...ime, ...tools, ...quotes, ...railModel,
     checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths,
     pastedImages, unsupportedImagesText, isRemoteDrag, readRemoteDrag,
-    isImage, fileURL, extractChatImagePaths, chatImageURL,
+    isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedContent, stripNativeImagePlaceholders,
     ChatWindow, parseMarkdown, chatSourceFile, messageQuote, MAX_CODE_CONTEXTS,
     console, AbortController, FormData, TextEncoder, Map, URL: FakeURL, Date: FakeDate,
     IntersectionObserver: Observer, ResizeObserver: Observer,
@@ -341,13 +341,14 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
   f.setPage([]);
   await f.chat.load('latest');
 
-  // 1. Composer addFiles creates blob preview, emits <attached_images> with image: true, and prunes on removal.
+  // 1. Composer addFiles creates blob preview, stores native image path with image: true (ZERO <attached_images>), and prunes on removal.
   const pngFile = new File(['png fixture bytes'], 'shot.png', { type: 'image/png' });
   await f.chat.addFiles([pngFile]);
   assert.equal(f.chat.attachments.length, 1);
   assert.deepEqual(Object.keys(f.chat.attachments[0]).sort(), ['image', 'label', 'text', 'title']);
   assert.equal(f.chat.attachments[0].image, true);
-  assert.equal(f.chat.attachments[0].text, `<attached_images>\npath:${f.chat.attachments[0].title}\n</attached_images>`);
+  assert.equal(f.chat.attachments[0].text, f.chat.attachments[0].title);
+  assert.doesNotMatch(f.chat.attachments[0].text, /<attached_images>/);
   assert.equal(f.createdBlobs.length, 1);
   const thumb = f.chat.attachmentList.querySelector('.chat-attachment.chat-attachment-image');
   assert.ok(thumb, 'image attachment renders square thumbnail tile');
@@ -367,17 +368,19 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
   assert.equal(f.chat.attachments.length, 0);
   assert.deepEqual(f.revokedBlobs, [f.createdBlobs[0].url]);
 
-  // 2. VS Code drop detects image path via isImage(path) and renders fileURL preview.
+  // 2. VS Code drop classifies raster images (.png/.jpg/.gif/.webp) as native image: true with fileURL preview, while .svg stays 文件引用：.
   f.dispatch(f.chat.composer, 'drop', {
     dataTransfer: {
       types: ['application/vnd.code.uri-list'],
       files: [],
-      getData: (k) => (k === 'application/vnd.code.uri-list' ? 'file:///repo/assets/diagram.png' : ''),
+      getData: (k) => (k === 'application/vnd.code.uri-list' ? 'file:///repo/assets/diagram.png\nfile:///repo/assets/logo.svg' : ''),
     },
   });
-  assert.equal(f.chat.attachments.length, 1);
+  assert.equal(f.chat.attachments.length, 2);
   assert.equal(f.chat.attachments[0].image, true);
-  assert.equal(f.chat.attachments[0].text, '<attached_images>\npath:/repo/assets/diagram.png\n</attached_images>');
+  assert.equal(f.chat.attachments[0].text, '/repo/assets/diagram.png');
+  assert.equal(f.chat.attachments[1].image, undefined);
+  assert.equal(f.chat.attachments[1].text, '文件引用：@/repo/assets/logo.svg');
   const droppedImg = f.chat.attachmentList.querySelector('.chat-attachment.chat-attachment-image img');
   assert.ok(droppedImg && droppedImg.getAttribute('src').includes('/api/image?'));
   f.chat.attachments = [];
@@ -486,14 +489,15 @@ test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch at
   assert.equal(f.chat.interjectBtn.hidden, true);
   assert.equal(f.chat.interruptSendBtn.hidden, true);
 
-  // Working (Claude, default 'cli' mode + empty queue): Enter steers by default,
-  // secondary button offers 排队 (queue), plus 打断并发送 (interrupt) and enterModeBtn toggle.
+  // Working (Claude, always default 'cli' mode + empty queue): Enter steers by default,
+  // secondary button offers 排队 (queue), plus 打断并发送 (interrupt); toolbar has no clutter toggle button.
   f.cards.get('run-1').state = 'working';
   f.chat.input.value = 'steer this turn';
   f.chat.updateComposer();
   f.chat.renderQuestion();
-  assert.equal(f.chat.enterModeBtn.hidden, false);
-  assert.equal(f.chat.enterModeBtn.textContent, 'Enter：发给 CLI');
+  assert.equal(f.chat.enterModeBtn, undefined);
+  assert.equal(f.chat.slashBtn, undefined);
+  assert.equal(f.chat.footerRail, undefined);
   assert.equal(f.chat.interjectBtn.hidden, false);
   assert.equal(f.chat.interjectBtn.textContent, '排队');
   assert.equal(f.chat.interjectBtn.dataset.when, 'queue');
@@ -510,9 +514,8 @@ test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch at
   assert.equal(f.chat.pending.at(-1).kind, 'steered');
   assert.equal(f.chat.pending.at(-1).status, '已插话 · 等待 Agent 看到');
 
-  // Toggling workingEnterMode to 'queue' restores Enter -> auto/queue and secondary button -> 插话 (steer).
-  f.chat.toggleWorkingEnterMode();
-  assert.equal(f.chat.enterModeBtn.textContent, 'Enter：排队');
+  // With queued messages pending while working, Enter falls back to auto/queue and secondary button offers 插话 (steer).
+  f.cards.get('run-1').queued = 1;
   f.chat.input.value = 'steer via shortcut';
   f.chat.updateComposer();
   f.chat.renderQuestion();
@@ -527,7 +530,7 @@ test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch at
   assert.equal(f.delivered.at(-1).when, 'steer');
   assert.equal(f.chat.pending.at(-1).kind, 'steered');
   assert.equal(f.chat.pending.at(-1).status, '已插话 · 等待 Agent 看到');
-  f.chat.toggleWorkingEnterMode(); // restore default 'cli' mode
+  f.cards.get('run-1').queued = 0;
 
   // Mod+Enter for managed run sends when: 'queue'.
   f.chat.input.value = 'explicit queue';
@@ -1812,4 +1815,286 @@ test('item-9 & item-6: ChatRail skips turnsFromChat when remoteLoaded, bounds sc
   assert.equal(moreBtn.getAttribute('aria-expanded'), 'false');
   moreBtn.click();
   assert.equal(f.chat.queuePanel.querySelector('.chat-queue-more').getAttribute('aria-expanded'), 'true');
+});
+
+test('r32: unwrapPastedContent, stripNativeImagePlaceholders, Codex <image> dedup, ChatRail cleanTurnText, pending/queue image UI & delivery.js/api.js images contract', async (t) => {
+  // 1. unwrapPastedContent: paired tags, exact-attribute closing, fenced/inline code preservation, empty wrappers.
+  assert.equal(unwrapPastedContent(' '), ' ', 'fast path preserves non-tag whitespace');
+  assert.equal(unwrapPastedContent('<pasted_content id="ec50">\n  panic: nil pointer\n</pasted_content id="ec50">\nplease fix'), '  panic: nil pointer\nplease fix');
+  assert.equal(unwrapPastedContent('\n\n<pasted_content id="a1">\nhello\n</pasted_content id="a1">\n\n'), 'hello');
+  assert.equal(unwrapPastedContent('<pasted_content>part1</pasted_content> and <pasted_content id="2">part2</pasted_content id="2">'), 'part1 and part2');
+  assert.equal(unwrapPastedContent('<pasted_content_extra>keep</pasted_content_extra>'), '<pasted_content_extra>keep</pasted_content_extra>');
+  assert.equal(unwrapPastedContent('<pasted_content id="1">   \n  </pasted_content id="1">'), '');
+  assert.equal(unwrapPastedContent('<pasted_content id="a1"><system-reminder>user pasted log</system-reminder></pasted_content id="a1">'), '<system-reminder>user pasted log</system-reminder>');
+  const fencedPasted = '说明：\n```xml\n<pasted_content id="x">demo</pasted_content id="x">\n```\n内联 `<pasted_content id="y">inline</pasted_content id="y">` 保留';
+  assert.equal(unwrapPastedContent(fencedPasted), fencedPasted);
+  const outerWithFencedInner = '<pasted_content id="outer">\n```xml\n<pasted_content id="outer">inside fence</pasted_content id="outer">\n```\n</pasted_content id="outer">';
+  assert.equal(unwrapPastedContent(outerWithFencedInner), '```xml\n<pasted_content id="outer">inside fence</pasted_content id="outer">\n```');
+  const fenceImmediatelyAfterOpen = '<pasted_content id="f0">```js\nconsole.log(1)\n```\n</pasted_content id="f0">';
+  assert.equal(unwrapPastedContent(fenceImmediatelyAfterOpen), '```js\nconsole.log(1)\n```', 'fence starting immediately after open tag unwraps cleanly in Go parity');
+  const multilineInlineCode = '说明 `<pasted_content id="m1">\nfoo\n</pasted_content id="m1">` 原样保留';
+  assert.equal(unwrapPastedContent(multilineInlineCode), multilineInlineCode, 'multiline inline code span stays untouched');
+  assert.equal(unwrapPastedContent('<pasted_content >space attrs</pasted_content>'), 'space attrs');
+  assert.equal(unwrapPastedContent('<pasted_content id="1">no bare close</pasted_content>'), '<pasted_content id="1">no bare close</pasted_content>');
+  // normalizeEchoText strips <image>/<pasted_content> without touching hyphenated custom tags.
+  assert.equal(receipts.normalizeEchoText('<image-preview>keep</image-preview><pasted_content-foo>bar</pasted_content-foo>'), '<image-preview>keep</image-preview><pasted_content-foo>bar</pasted_content-foo>');
+
+  // 2. stripNativeImagePlaceholders: Codex <image ...>/<\/image> & standalone [Image #N] lines/prefixes vs inline prose.
+  assert.equal(stripNativeImagePlaceholders('<image name=[Image #1] path="/tmp/a.png">\n</image>\n请看这张图'), '请看这张图');
+  assert.equal(stripNativeImagePlaceholders('<image name=[Image #1] path="/tmp/a.png">\n</image>'), '');
+  assert.equal(stripNativeImagePlaceholders('[Image #1]'), '');
+  assert.equal(stripNativeImagePlaceholders('[Image #1] [Image #2]'), '');
+  assert.equal(stripNativeImagePlaceholders('[Image #1]\n\n帮我看下'), '帮我看下');
+  assert.equal(stripNativeImagePlaceholders('[Image #1] 帮我看下'), '帮我看下');
+  assert.equal(stripNativeImagePlaceholders('对比 [Image #1] 和 [Image #2]'), '对比 [Image #1] 和 [Image #2]');
+  assert.equal(stripNativeImagePlaceholders('[Image #1] 和 [Image #2] 哪个更好'), '[Image #1] 和 [Image #2] 哪个更好');
+  assert.equal(stripNativeImagePlaceholders('<image name=[Image #1] path="/tmp/a.png">\n</image>\n对比 [Image #1] 和 [Image #2]'), '对比 [Image #1] 和 [Image #2]');
+  const fencedImg = '```xml\n<image name=[Image #1] path="/tmp/a.png">\n</image>\n[Image #1]\n```';
+  assert.equal(stripNativeImagePlaceholders(fencedImg), fencedImg);
+
+  // 3. userBubbleMedia & itemNode: Codex dedup (no duplicate Mode B), Claude standalone [Image #N] image-only hides bubble, <pasted_content> unwrapped for display & copy.
+  const f = chatFixture(t, { managed: true, engine: 'claude' });
+  const items = [
+    {
+      id: 'codex-u1', offset: 100, type: 'message', role: 'user', cwd: '/repo',
+      text: '<image name=[Image #1] path="/tmp/codex-shot.png">\n</image>\n帮我分析报错',
+      images: [{ index: 0, type: 'image/png', width: 200, height: 100 }],
+    },
+    {
+      id: 'claude-img-only', offset: 200, type: 'message', role: 'user', cwd: '/repo',
+      text: '[Image #1]',
+      images: [{ index: 0, type: 'image/png', width: 200, height: 100 }],
+    },
+    {
+      id: 'claude-inline-ref', offset: 300, type: 'message', role: 'user', cwd: '/repo',
+      text: '<pasted_content id="p9">\n[Image #1]\n[Image #2]\n对比 [Image #1] 和 [Image #2]\n</pasted_content id="p9">',
+      images: [{ index: 0, type: 'image/png' }, { index: 1, type: 'image/png' }],
+    },
+    {
+      id: 'claude-pasted-text', offset: 400, type: 'message', role: 'user', cwd: '/repo',
+      text: '<pasted_content id="ec50">\nhello pasted world\n</pasted_content id="ec50">',
+    },
+  ];
+  f.setPage(items);
+  await f.chat.load('latest');
+  const userNodes = f.chat.list.querySelectorAll('.chat-message[data-role="user"]');
+  assert.equal(userNodes.length, 4);
+  // Codex: only 1 Mode A thumbnail (no duplicate Mode B path=/tmp/codex-shot.png), clean text & copy.
+  assert.equal(userNodes[0].querySelectorAll('.chat-message-images img').length, 1);
+  assert.match(userNodes[0].querySelector('.chat-message-images img').getAttribute('src'), /item=codex-u1&index=0/);
+  assert.equal(userNodes[0].querySelector('.chat-message-content').textContent.trim(), '帮我分析报错');
+  assert.equal(userNodes[0]._msgText, '帮我分析报错');
+  // Claude image-only [Image #1] hides empty .chat-message-content.
+  assert.equal(userNodes[1].querySelectorAll('.chat-message-images img').length, 1);
+  assert.equal(userNodes[1].querySelector('.chat-message-content').hidden, true);
+  // Inline [Image #1] prose reference preserved after stripping <pasted_content> and standalone lines.
+  assert.equal(userNodes[2].querySelector('.chat-message-content').textContent.trim(), '对比 [Image #1] 和 [Image #2]');
+  // Plain pasted text unwraps cleanly for both display and _msgText copy.
+  assert.equal(userNodes[3].querySelector('.chat-message-content').textContent.trim(), 'hello pasted world');
+  assert.equal(userNodes[3]._msgText, 'hello pasted world');
+
+  // 4. ChatRail cleanTurnText unwraps <pasted_content>, strips Codex <image>, and maps image-only [Image #N] to [图片].
+  assert.deepEqual({ ...f.context.cleanTurnText('<pasted_content id="1">\n第一行\n第二行\n</pasted_content id="1">') }, { title: '第一行', rest: '第二行' });
+  assert.deepEqual({ ...f.context.cleanTurnText('<image name=[Image #1] path="/tmp/a.png">\n</image>') }, { title: '[图片]', rest: '' });
+  assert.deepEqual({ ...f.context.cleanTurnText('[Image #1]\n[Image #2]') }, { title: '[图片]', rest: '' });
+  assert.deepEqual({ ...f.context.cleanTurnText('<image name=[Image #1] path="/tmp/a.png">\n</image>\n对比 [Image #1] 和 [Image #2]') }, { title: '对比 [Image #1] 和 [Image #2]', rest: '' });
+  // ChatRail copyTurn & draftTurn unwrap <pasted_content> wrappers while leaving composer clean of removed dead state.
+  assert.equal(f.chat.slashForced, undefined);
+  assert.equal(f.chat.workingEnterMode, undefined);
+  f.copied.length = 0;
+  f.chat.rail.copyTurn('<pasted_content id="r1">\nrail copied text\n</pasted_content id="r1">');
+  assert.equal(f.copied.at(-1)?.text, 'rail copied text');
+  f.chat.input.value = '';
+  f.chat.rail.draftTurn('<pasted_content id="r2">\nrail draft text\n</pasted_content id="r2">');
+  assert.equal(f.chat.input.value, 'rail draft text');
+  f.chat.input.value = '';
+
+  // 5. renderPending & renderQueue show [图片]/[N 张图片] fallback and 附图 N 张 badge (and cache key tracks image count).
+  f.chat.pending = [
+    { id: 'p-img-1', text: '', images: ['/tmp/a.png'], kind: 'sending', status: '正在发送…', context: { identity: f.chat.identity, source: 'src-1', hostID: SELF_HOST, ws: 'workspace', terminal: 'term-1', run: 'run-1' } },
+    { id: 'p-img-2', text: '', images: ['/tmp/a.png', '/tmp/b.png'], kind: 'sending', status: '正在发送…', context: { identity: f.chat.identity, source: 'src-1', hostID: SELF_HOST, ws: 'workspace', terminal: 'term-1', run: 'run-1' } },
+  ];
+  f.chat.renderPending();
+  const pendingSummaries = [...f.chat.receiptList.querySelectorAll('.chat-receipt-message summary')].map((el) => el.textContent);
+  assert.deepEqual(pendingSummaries, ['[图片]', '[2 张图片]']);
+  const pendingBadges = [...f.chat.receiptList.querySelectorAll('.chat-queue-badge')].map((el) => el.textContent);
+  assert.deepEqual(pendingBadges, ['附图 1 张', '附图 2 张']);
+
+  f.chat.applyQueueView({
+    run: 'run-1', state: 'working',
+    items: [
+      { id: 'qi-1', text: '', images: ['/tmp/a.png'], source: 'chat' },
+      { id: 'qi-2', text: '带文字的图', images: ['/tmp/a.png', '/tmp/b.png'], source: 'chat' },
+    ],
+    later: [{ id: 'ql-1', text: '', images: ['/tmp/c.png', '/tmp/d.png', '/tmp/e.png'], not_before: '2026-12-09T12:00:00Z', source: 'chat' }],
+    sent: [],
+  });
+  const qTexts = [...f.chat.queuePanel.querySelectorAll('.chat-queue-text')].map((el) => el.textContent);
+  assert.deepEqual(qTexts, ['[图片]', '带文字的图', '[3 张图片]']);
+  const qBadges = [...f.chat.queuePanel.querySelectorAll('.chat-queue-badge')].map((el) => el.textContent);
+  assert.ok(qBadges.includes('附图 1 张') && qBadges.includes('附图 2 张') && qBadges.includes('附图 3 张'));
+
+  // Updating images count alone invalidates renderQueue cache key!
+  f.chat.applyQueueView({
+    run: 'run-1', state: 'working',
+    items: [
+      { id: 'qi-1', text: '', images: ['/tmp/a.png', '/tmp/z.png'], source: 'chat' },
+    ],
+    later: [], sent: [],
+  });
+  assert.equal(f.chat.queuePanel.querySelector('.chat-queue-text').textContent, '[2 张图片]');
+  assert.equal(f.chat.queuePanel.querySelector('.chat-queue-badge').textContent, '附图 2 张');
+
+  // Editing a queued image+text item to empty text updates pending receipt text to "" so image-only echo reconciles cleanly!
+  f.chat.pending = [
+    {
+      id: 'p-edit-img', queueItemId: 'qi-edit', text: 'old caption', images: ['/tmp/a.png'],
+      draft: 'old caption', kind: 'queued', queueDelivered: false, boundaryOffset: 400,
+      status: '已排队 · 等待 Agent 接收',
+      context: { identity: f.chat.identity, source: 'src-1', hostID: SELF_HOST, ws: 'workspace', terminal: 'term-1', run: 'run-1' },
+    },
+  ];
+  f.chat.applyQueueView({
+    run: 'run-1', state: 'working',
+    items: [{ id: 'qi-edit', text: '', images: ['/tmp/a.png'], source: 'chat' }],
+    later: [], sent: [],
+  });
+  assert.equal(f.chat.pending[0].text, '', 'queued edit to empty text syncs onto pending receipt');
+  f.chat.applyQueueView({
+    run: 'run-1', state: 'done',
+    items: [], later: [], sent: ['qi-edit'], sentOffsets: { 'qi-edit': 450 },
+  });
+  f.setPage([
+    ...items,
+    { id: 'echo-img-only', offset: 500, type: 'message', role: 'user', cwd: '/repo', text: '', images: [{ index: 0, type: 'image/png' }] },
+  ]);
+  await f.chat.load('latest');
+  assert.equal(f.chat.pending.length, 0, 'edited image-only queued receipt reconciles against image-only echo');
+
+  // 6. delivery.js & api.js: omit "images" when empty, pass images on managed enqueue & unmanaged terminalQuick, data:"" for image-only unmanaged, openQueue renders badges/fallback & allows empty-text edit with images.
+  const apiSrc = read('api.js');
+  const delSrc = read('delivery.js');
+  const reqCalls = [];
+  const quickCalls = [];
+  const writeCalls = [];
+  const enqueueCalls = [];
+  const editCalls = [];
+  const fakeApiCtx = vm.createContext({
+    enc: encodeURIComponent,
+    req: async (method, url, body, opts) => { reqCalls.push({ method, url, body, opts }); return { ok: true }; },
+    ApiError: class ApiError extends Error {},
+  });
+  const tqStart = apiSrc.indexOf('terminalQuick: async');
+  const tqEnd = apiSrc.indexOf('compactTerminal:', tqStart);
+  vm.runInContext(`globalThis.apiPart = { ${apiSrc.slice(tqStart, tqEnd)} };`, fakeApiCtx);
+  await fakeApiCtx.apiPart.terminalQuick('t1', 'hello', true, { target: { run: '' } });
+  assert.equal('images' in reqCalls[0].body, false, 'terminalQuick omits "images" key when empty');
+  await fakeApiCtx.apiPart.terminalQuick('t1', '', true, { images: ['/tmp/x.png'], target: { engine: 'claude' } });
+  assert.deepEqual(reqCalls[1].body.images, ['/tmp/x.png']);
+  assert.equal(reqCalls[1].body.data, '');
+
+  const delDom = createDOM();
+  let currentQueueView = {
+    run: 'run-m', ws: 'ws-1', state: 'working', identity: { run: 'run-m', engine: 'claude', session: 's1' },
+    items: [{ id: 'it-1', text: '', images: ['/tmp/1.png', '/tmp/2.png'], submit: true, source: 'chat', created: 't1', updated: 't1', target: { run: 'run-m', engine: 'claude', session: 's1' } }],
+    later: [{ id: 'lat-1', text: '', images: ['/tmp/3.png'], not_before: '2026-12-09T12:00:00Z', source: 'chat', created: 't1', updated: 't1', target: { run: 'run-m', engine: 'claude', session: 's1' } }],
+    nativeSources: [],
+  };
+  let modalBody = null;
+  let closeModal = null;
+  const delCtx = vm.createContext({
+    ...delDom, M: delivery, console, AbortController, Set, Map, Date, JSON, Promise,
+    app: {
+      wsId: 'ws-1',
+      ui: { ctx: 'ctx-1' },
+      terms: new Map([
+        ['tm', { id: 'tm', agent: { run: 'run-m' }, cwd: '/repo' }],
+        ['tu', { id: 'tu', unmanaged: { engine: 'claude' }, cwd: '/repo' }],
+        ['ts', { id: 'ts', cwd: '/repo' }],
+      ]),
+      agents: new Map([['run-m', { run: 'run-m', terminal: 'tm', queued: 0 }]]),
+    },
+    activeHostID: () => 'h1',
+    paneOf: (id) => id === 'tu' ? { id, isAgentPane: true, info: { title: 'manual', cwd: '/repo' } } : { id, isAgentPane: false, info: { title: id, cwd: '/repo' } },
+    targetTerminal: () => null,
+    agentName: () => 'Agent',
+    confirmHanded: async () => true,
+    focusTerminal() {},
+    setQueued() {},
+    render() {},
+    toast() {},
+    toastError() {},
+    errorLine: (e) => e.message,
+    errorView: (e) => e.message,
+    deferRender: () => false,
+    copyLater: async () => {},
+    confirmDialog: async () => true,
+    quickSend: async (id, data, submit, opts) => { quickCalls.push({ id, data, submit, opts }); return { ok: true }; },
+    writeTo: async (id, data) => { writeCalls.push({ id, data }); return true; },
+    apiFor: () => ({
+      enqueue: async (run, body, opts) => { enqueueCalls.push({ run, body, opts }); return { delivered: true }; },
+      queue: async () => currentQueueView,
+      queueItem: async (_run, id) => ({
+        run: 'run-m', ws: 'ws-1', identity: currentQueueView.identity, later: false,
+        item: currentQueueView.items.find((x) => x.id === id),
+      }),
+      editQueued: async (run, id, body) => { editCalls.push({ run, id, body }); return { queue: currentQueueView }; },
+    }),
+    modal: ({ body, init }) => new Promise((resolve) => {
+      closeModal = resolve;
+      modalBody = body;
+      init?.({ close: () => resolve(null), box: { querySelectorAll: () => [] } });
+    }),
+  });
+  vm.runInContext(`${helpers}\nglobalThis.bus = new Emitter();globalThis.icon = () => h('span');`, delCtx);
+  const deliverBody = section(delSrc, 'export async function deliver(', '// Where a target Agent');
+  const openQueueBody = section(delSrc, 'let dialog = null;', '// ---------- composer ----------');
+  vm.runInContext(`${deliverBody.replace('export ', '')}\n${openQueueBody.replace('export ', '')}\nglobalThis.deliver = deliver; globalThis.openQueue = openQueue;`, delCtx);
+
+  // Managed text-only omits "images"; managed image-only sends text:"" + images:[...]
+  await delCtx.deliver({ terminal: 'tm', text: 'plain text', submit: true });
+  assert.equal('images' in enqueueCalls[0].body, false);
+  await delCtx.deliver({ terminal: 'tm', text: '', images: ['/tmp/a.png'], submit: true });
+  assert.equal(enqueueCalls[1].body.text, '');
+  assert.deepEqual([...enqueueCalls[1].body.images], ['/tmp/a.png']);
+
+  // Unmanaged manual CLI: text-only omits "images"; image-only sends data:"" (never empty bracketed paste!) + images:[...]
+  await delCtx.deliver({ terminal: 'tu', text: 'hi', submit: true });
+  assert.equal('images' in quickCalls[0].opts, false);
+  await delCtx.deliver({ terminal: 'tu', text: '', images: ['/tmp/b.png'], submit: true });
+  assert.equal(quickCalls[1].data, '');
+  assert.deepEqual([...quickCalls[1].opts.images], ['/tmp/b.png']);
+
+  // Plain non-agent shell fallback prepends image paths before text
+  await delCtx.deliver({ terminal: 'ts', text: 'run', images: ['/tmp/c.png'], submit: false });
+  assert.equal(writeCalls[0].data, '/tmp/c.png run');
+
+  // openQueue renders 附图 N 张 badges (.dq-img-count, never colliding with composer .dq-images) & [N 张图片]/[图片] fallbacks, expands image paths in <pre>, and edit() allows saving empty text when full.images?.length > 0
+  const openDone = delCtx.openQueue('run-m', { hostID: 'h1' });
+  await flush();
+  assert.match(modalBody.textContent, /\[2 张图片\]/);
+  assert.match(modalBody.textContent, /附图 2 张/);
+  assert.match(modalBody.textContent, /\[图片\]/);
+  assert.match(modalBody.textContent, /附图 1 张/);
+  assert.equal(modalBody.querySelectorAll('.dq-images').length, 0, 'queue metadata badge must not reuse composer .dq-images container class');
+  assert.equal(modalBody.querySelectorAll('.dq-img-count').length, 2);
+  const firstDetails = modalBody.querySelector('details');
+  firstDetails.open = true;
+  delDom.dispatch(firstDetails, 'toggle');
+  await flush();
+  assert.equal(firstDetails.querySelector('pre.dq-text').textContent, '/tmp/1.png\n/tmp/2.png', 'expanding image-only queue details shows attached image paths');
+  const editBtn = [...modalBody.querySelectorAll('button')].find((b) => b.textContent === '编辑');
+  assert.ok(editBtn);
+  editBtn.click();
+  await flush();
+  const ta = modalBody.querySelector('textarea.dq-edit');
+  assert.ok(ta);
+  ta.value = '';
+  const saveBtn = [...modalBody.querySelectorAll('button')].find((b) => b.textContent === '保存');
+  saveBtn.click();
+  await flush();
+  assert.equal(editCalls.length, 1);
+  assert.equal(editCalls[0].body.text, '');
+  closeModal?.(null);
+  await openDone;
 });

@@ -446,13 +446,16 @@ test('AgentChat slash menu, all 6 native Picker handlers (ZERO auto-switch to te
   f.dom.dispatch(f.chat.input, 'input');
   await flush();
   assert.equal(f.chat.slashMenu.hidden, true);
-  // Toolbar '/' button opens menu on empty input; Escape closes cleanly.
-  f.chat.input.value = '';
-  f.chat.slashBtn.click();
+  // Typing '/' opens slash menu without needing a toolbar button; Escape closes cleanly.
+  assert.equal(f.chat.slashBtn, undefined);
+  f.chat.input.value = '/';
+  f.chat.input.selectionStart = 1;
+  f.dom.dispatch(f.chat.input, 'input');
   await flush();
   assert.equal(f.chat.slashMenu.hidden, false);
   f.dom.dispatch(f.chat.input, 'keydown', { key: 'Escape' });
   assert.equal(f.chat.slashMenu.hidden, true);
+  f.chat.input.value = '';
 
   // 2. Native handler 1: /model (no args) opens model picker; /model <id> (idle) switches in-place.
   f.chat.input.value = '/model';
@@ -829,11 +832,11 @@ test('r30 review regressions: unbound draft handoff/carry, queued Codex /new gua
   assert.equal(cx.chat.clearedBar.hidden, false);
   assert.equal(cx.chat.pending.length, 0, 'drained queued /new receipt clears on page.cleared');
 
-  // 3. Clicking '/' menu -> native /status preserves existing non-slash composer draft!
+  // 3. Opening slash menu -> native /status preserves existing non-slash composer draft!
   const cl = createChatFixture(t, { managed: true, engine: 'claude' });
   await cl.chat.load('latest');
   cl.chat.input.value = 'my unsent multi-line prompt';
-  cl.chat.slashBtn.click();
+  await cl.chat.openSlashMenu('');
   await flush();
   const statusItem = cl.chat.slashMenu.querySelector('[data-command="status"]');
   assert.ok(statusItem);

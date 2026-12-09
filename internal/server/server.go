@@ -388,6 +388,12 @@ type Timing struct {
 	EnterDelay   time.Duration // between a paste and its Enter (enterDelay)
 	// KnownEnterDelay replaces EnterDelay for Claude Code and Codex.
 	KnownEnterDelay time.Duration
+	// ImagePasteGap is the minimum pause after pasting a native image path
+	// before polling or sending the next image or text.
+	ImagePasteGap time.Duration
+	// ImagePasteSettle bounds how long loomd waits for Claude Code / Codex to
+	// render an [Image #N] chip after a native image path paste.
+	ImagePasteSettle time.Duration
 	// IndexSettle is how long loomd index def/symbols wait for a root's
 	// first index before answering 「索引还在建」 (FT161-01).
 	IndexSettle time.Duration
@@ -395,7 +401,7 @@ type Timing struct {
 
 // DefaultTiming is what loomd runs with.
 func DefaultTiming() Timing {
-	return Timing{ExternalEvery: 5 * time.Second, DebateEvery: 1500 * time.Millisecond, DebateGrace: 15 * time.Second, DebateTokens: 5 * time.Second, LoadEvery: time.Second, PollEvery: time.Second, QueueEvery: time.Second, EnterDelay: 400 * time.Millisecond, KnownEnterDelay: 10 * time.Millisecond, IndexSettle: 2 * time.Second}
+	return Timing{ExternalEvery: 5 * time.Second, DebateEvery: 1500 * time.Millisecond, DebateGrace: 15 * time.Second, DebateTokens: 5 * time.Second, LoadEvery: time.Second, PollEvery: time.Second, QueueEvery: time.Second, EnterDelay: 400 * time.Millisecond, KnownEnterDelay: 10 * time.Millisecond, ImagePasteGap: 50 * time.Millisecond, ImagePasteSettle: 1500 * time.Millisecond, IndexSettle: 2 * time.Second}
 }
 
 // enterDelay is the wait between a paste into a CLI of engine and the Enter
@@ -442,6 +448,12 @@ func (t Timing) withDefaults() Timing {
 	}
 	if t.KnownEnterDelay == 0 {
 		t.KnownEnterDelay = d.KnownEnterDelay
+	}
+	if t.ImagePasteGap == 0 {
+		t.ImagePasteGap = d.ImagePasteGap
+	}
+	if t.ImagePasteSettle == 0 {
+		t.ImagePasteSettle = d.ImagePasteSettle
 	}
 	if t.IndexSettle == 0 {
 		t.IndexSettle = d.IndexSettle

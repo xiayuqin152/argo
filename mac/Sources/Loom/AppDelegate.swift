@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import Dispatch
 import LoomKit
 import SwiftUI
@@ -14,6 +15,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var main: LoomWindowController?
     private var terminating = false
     private var terminationFlushPending = false
+    private var terminationFlushStarting = false
+    private var terminationFlushTimer: Timer?
+    private var terminationShutdownDone = false
+
+    var isTerminating: Bool { terminating }
 
     static func main() {
         // Writing to a socket the other end closed must fail with EPIPE, not end Loom.
@@ -112,25 +118,169 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let pending = main, pending.needsLayoutFlush else { return .terminateNow }
         if terminationFlushPending { return .terminateLater }
         terminationFlushPending = true
-        pending.flushLayout { _ in
-            Task { @MainActor in
-                self.terminationFlushPending = false
-                NSApp.reply(toApplicationShouldTerminate: true)
+        terminationFlushStarting = true
+        terminationFlushTimer?.invalidate()
+        // RunLoop.main .common-mode timers run inside NSModalPanelRunLoopMode
+        // and are not gated by __CFTSDKeyIsInGCDMainQ, preventing any
+        // CFRunLoop/GCD main-queue self-deadlock on .terminateLater.
+        let timer = Timer(timeInterval: 1.6, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finishTerminationFlush() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        terminationFlushTimer = timer
+        pending.flushLayout { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.finishTerminationFlush() }
+            } else {
+                let mainRunLoop = CFRunLoopGetMain()
+                CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+                    MainActor.assumeIsolated { self?.finishTerminationFlush() }
+                }
+                CFRunLoopWakeUp(mainRunLoop)
             }
+        }
+        terminationFlushStarting = false
+        if !terminationFlushPending {
+            return .terminateNow
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shutdownForTerminationOnce()
+    }
+
+    /// Runs a `@MainActor` block on `CFRunLoopGetMain()` in `.commonModes` so it
+    /// executes outside `_dispatch_main_queue_drain` (`__CFTSDKeyIsInGCDMainQ == 0`).
+    nonisolated static func performOnMainRunLoop(_ block: @escaping @MainActor @Sendable () -> Void) {
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+            MainActor.assumeIsolated { block() }
+        }
+        CFRunLoopWakeUp(mainRunLoop)
+    }
+
+    private func finishTerminationFlush() {
+        guard terminationFlushPending else { return }
+        terminationFlushPending = false
+        terminationFlushTimer?.invalidate()
+        terminationFlushTimer = nil
+        // Never reply synchronously before applicationShouldTerminate returns
+        // .terminateLater; applicationShouldTerminate observes !terminationFlushPending
+        // and returns .terminateNow directly.
+        if !terminationFlushStarting {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+    }
+
+    /// Dismisses open menus, modals, popovers, non-modal cards, and attached
+    /// sheets so AppKit cannot silently cancel `NSApp.terminate(nil)`. Uses
+    /// `stopModal(withCode: .abort)` plus a synthetic `.applicationDefined`
+    /// wakeup event instead of `abortModal()` because `abortModal()` throws
+    /// `NSAbortModalException` across Swift frames.
+    func dismissBlockingUIForTermination() {
+        NSApp.mainMenu?.cancelTrackingWithoutAnimation()
+        MenuBarCenter.shared.cancelTracking()
+        if NSApp.modalWindow != nil {
+            NSApp.stopModal(withCode: .abort)
+            if let wakeup = NSEvent.otherEvent(
+                with: .applicationDefined,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 0,
+                data1: 0,
+                data2: 0
+            ) {
+                NSApp.postEvent(wakeup, atStart: true)
+            }
+        }
+        AttentionCenter.shared.closePanel()
+        MacCapCard.dismissAll()
+        for window in Array(NSApp.windows) {
+            for sheet in window.sheets {
+                window.endSheet(sheet, returnCode: .abort)
+            }
+            var guardCount = 0
+            while let sheet = window.attachedSheet, guardCount < 16 {
+                guardCount += 1
+                window.endSheet(sheet, returnCode: .abort)
+                if window.attachedSheet === sheet { break }
+            }
+        }
+    }
+
+    /// Invoked by `AppUpdateCenter.runInstall` while still in an async Task so
+    /// the layout flush completes while `DispatchQueue.main` and `CFRunLoop`
+    /// drain freely, and `main` is force-closed so `applicationShouldTerminate`
+    /// returns `.terminateNow` with zero nested `.terminateLater` loop.
+    func prepareForUpdateTermination() async {
+        let hadModal = NSApp.modalWindow != nil
+        dismissBlockingUIForTermination()
+        if hadModal {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let gate = TerminationFlushGate(continuation)
+                gate.arm(timeout: 0.25)
+                let mainRunLoop = CFRunLoopGetMain()
+                CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.defaultMode.rawValue) {
+                    MainActor.assumeIsolated { gate.complete() }
+                }
+                CFRunLoopWakeUp(mainRunLoop)
+            }
+        }
+        if let pending = main, pending.needsLayoutFlush {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let gate = TerminationFlushGate(continuation)
+                gate.arm(timeout: 1.6)
+                pending.flushLayout { _ in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { gate.complete() }
+                    } else {
+                        Self.performOnMainRunLoop { gate.complete() }
+                    }
+                }
+            }
+        }
+        dismissBlockingUIForTermination()
+        main?.forceClose()
+    }
+
+    /// Enqueues `NSApp.terminate(nil)` directly on `CFRunLoopGetMain()` in
+    /// `.commonModes` so `__CFTSDKeyIsInGCDMainQ == 0` when AppKit enters its
+    /// termination path.
+    func scheduleCleanTermination() {
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
+        CFRunLoopWakeUp(mainRunLoop)
+    }
+
+    /// Idempotent, bounded teardown shared by `applicationWillTerminate` and
+    /// the post-update exit watchdog. Closes `main` first so
+    /// `BrowserTabsController` flushes `addressHistory` and detaches cleanly
+    /// before sockets close.
+    func shutdownForTerminationOnce() {
+        guard !terminationShutdownDone else { return }
+        terminationShutdownDone = true
         terminating = true
+        terminationFlushPending = false
+        terminationFlushStarting = false
+        terminationFlushTimer?.invalidate()
+        terminationFlushTimer = nil
+        main?.forceClose()
+        main = nil
         // Only the gateway connections end; loomd keeps every terminal and agent running.
-        // The bounded layout flush already completed in applicationShouldTerminate.
+        // The bounded layout flush already completed in applicationShouldTerminate
+        // (or prepareForUpdateTermination).
         MenuBarCenter.shared.stop()
         AttentionCenter.shared.stop()
         KeepAwakeCenter.shared.stop()
         HostResourceCenter.shared.stop()
-        HostSessionCenter.shared.shutdown()
-        MacCapCenter.shared.stop()
+        HostSessionCenter.shared.shutdown(forTermination: true)
+        MacCapCenter.shared.stop(forTermination: true)
         MemoryPressureCenter.shared.stop()
     }
 
@@ -139,6 +289,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// answer picked (BG241-01). The quit itself still goes through
     /// `applicationShouldTerminate`, so the updater's guard holds.
     @objc func quitFromMenu(_ sender: Any?) {
+        if AppUpdateCenter.shared.hasInstalledUpdate {
+            dismissBlockingUIForTermination()
+            NSApp.terminate(sender)
+            return
+        }
         // A loomd without per-run states still lists its open questions.
         let states = AttentionCenter.shared.orderedHosts.filter(\.online).flatMap { host in
             host.snapshot?.agents?.map(\.state)
@@ -164,7 +319,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .quit:
             NSApp.terminate(sender)
         case .closeWindows:
-            for window in NSApp.windows where window.isVisible && window.styleMask.contains([.titled, .closable]) { window.performClose(nil) }
+            let visible = NSApp.windows.filter { $0.isVisible && $0.styleMask.contains([.titled, .closable]) }
+            if visible.isEmpty {
+                NSApp.terminate(sender)
+            } else {
+                for window in visible { window.performClose(nil) }
+            }
         }
     }
 
@@ -417,5 +577,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let raw = info[Notifier.hostKey] as? String
         guard let raw, let id = UUID(uuidString: raw) else { return }
         await MainActor.run { self.focusHost(id) }
+    }
+}
+
+@MainActor
+private final class TerminationFlushGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var timer: Timer?
+
+    init(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    func arm(timeout: TimeInterval) {
+        self.timer?.invalidate()
+        let timer = Timer(timeInterval: timeout, repeats: false) { _ in
+            MainActor.assumeIsolated { self.complete() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func complete() {
+        timer?.invalidate()
+        timer = nil
+        guard let continuation else { return }
+        self.continuation = nil
+        continuation.resume()
     }
 }

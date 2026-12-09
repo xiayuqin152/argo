@@ -103,6 +103,41 @@ function resolveChatImagePath(raw, cwd = '', home = '', { decodeURI = false } = 
   return resolveTermPath(p, cwd || '', home || '');
 }
 
+function maskInlineBackticks(raw) {
+  if (!raw.includes('`')) return raw;
+  let out = '';
+  let pos = 0;
+  const unmatched = new Set();
+  while (pos < raw.length) {
+    const start = raw.indexOf('`', pos);
+    if (start < 0) { out += raw.slice(pos); break; }
+    let tickEnd = start;
+    while (tickEnd < raw.length && raw[tickEnd] === '`') tickEnd++;
+    const ticks = tickEnd - start;
+    let closeEnd = -1;
+    if (!unmatched.has(ticks)) {
+      let search = tickEnd;
+      while (search < raw.length) {
+        const next = raw.indexOf('`', search);
+        if (next < 0) break;
+        let runEnd = next;
+        while (runEnd < raw.length && raw[runEnd] === '`') runEnd++;
+        if (runEnd - next === ticks) { closeEnd = runEnd; break; }
+        search = runEnd;
+      }
+      if (closeEnd < 0) unmatched.add(ticks);
+    }
+    if (closeEnd > 0) {
+      out += raw.slice(pos, start) + ' '.repeat(closeEnd - start);
+      pos = closeEnd;
+    } else {
+      out += raw.slice(pos, tickEnd);
+      pos = tickEnd;
+    }
+  }
+  return out;
+}
+
 function maskMarkdownCode(text) {
   const lines = text.split('\n');
   let fenceChar = '';
@@ -130,37 +165,297 @@ function maskMarkdownCode(text) {
         continue;
       }
     }
-    if (raw.includes('`')) {
-      let out = '';
-      let pos = 0;
-      while (pos < raw.length) {
-        const start = raw.indexOf('`', pos);
-        if (start < 0) { out += raw.slice(pos); break; }
-        let tickEnd = start;
-        while (tickEnd < raw.length && raw[tickEnd] === '`') tickEnd++;
-        const ticks = tickEnd - start;
-        let search = tickEnd;
-        let closeEnd = -1;
-        while (search < raw.length) {
-          const next = raw.indexOf('`', search);
-          if (next < 0) break;
-          let runEnd = next;
-          while (runEnd < raw.length && raw[runEnd] === '`') runEnd++;
-          if (runEnd - next === ticks) { closeEnd = runEnd; break; }
-          search = runEnd;
-        }
-        if (closeEnd > 0) {
-          out += raw.slice(pos, start) + ' '.repeat(closeEnd - start);
-          pos = closeEnd;
-        } else {
-          out += raw.slice(pos, tickEnd);
-          pos = tickEnd;
-        }
-      }
-      lines[i] = out;
-    }
+    lines[i] = maskInlineBackticks(raw);
   }
   return lines.join('\n');
+}
+
+const PASTED_OPEN_PREFIX = '<pasted_content';
+const PASTED_CLOSE_PREFIX = '</pasted_content';
+const NATIVE_IMAGE_FAST_RE = /<\/?image(?:\b|(?=>))|\[Image #\d+\]/i;
+const CODEX_IMAGE_TAG_RE = /<image(?:\s[^>]*)?>|<\/image>/gi;
+const STANDALONE_IMAGE_PLACEHOLDER_LINE_RE = /^(?:\[Image #\d+\][ \t]*)+$/i;
+const LEADING_IMAGE_PLACEHOLDER_PREFIX_RE = /^((?:\[Image #\d+\][ \t]+)+)([\s\S]+)$/i;
+const IMAGE_PLACEHOLDER_TOKEN_RE = /\[Image #\d+\]/i;
+const IMAGE_PROSE_CONT_RE = /^(?:和|与|跟|及|或|对比|相比|比较|vs\b|and\b|or\b|[,，、:：])/i;
+
+function isAsciiSpace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v';
+}
+
+function parseFenceOpenAt(text, lineStart) {
+  let p = lineStart;
+  for (let spaces = 0; spaces < 3 && p < text.length && text[p] === ' '; spaces++) p++;
+  if (p >= text.length) return null;
+  const ch = text[p];
+  if (ch !== '`' && ch !== '~') return null;
+  let q = p;
+  while (q < text.length && text[q] === ch) q++;
+  const length = q - p;
+  if (length < 3) return null;
+  const nl = text.indexOf('\n', q);
+  const lineEnd = nl < 0 ? text.length : nl + 1;
+  if (ch === '`') {
+    const infoEnd = nl < 0 ? lineEnd : nl;
+    const bt = text.indexOf('`', q);
+    if (bt >= 0 && bt < infoEnd) return null;
+  }
+  return { ch, length, lineEnd };
+}
+
+function isFenceCloseAt(text, lineStart, ch, minLen) {
+  let p = lineStart;
+  for (let spaces = 0; spaces < 3 && p < text.length && text[p] === ' '; spaces++) p++;
+  let q = p;
+  while (q < text.length && text[q] === ch) q++;
+  if (q - p < minLen) return -1;
+  const nl = text.indexOf('\n', q);
+  const end = nl < 0 ? text.length : nl;
+  const lineEnd = nl < 0 ? text.length : nl + 1;
+  for (let k = q; k < end; k++) {
+    const c = text[k];
+    if (c !== ' ' && c !== '\t' && c !== '\r') return -1;
+  }
+  return lineEnd;
+}
+
+function matchInlineCodeSpanAt(text, pos, unmatched) {
+  let q = pos;
+  while (q < text.length && text[q] === '`') q++;
+  const n = q - pos;
+  if (unmatched.has(n)) return q;
+  for (let j = q; j < text.length;) {
+    const next = text.indexOf('`', j);
+    if (next < 0) break;
+    let k = next;
+    while (k < text.length && text[k] === '`') k++;
+    if (k - next === n) return k;
+    j = k;
+  }
+  unmatched.add(n);
+  return q;
+}
+
+function parsePastedOpenTagAt(text, pos) {
+  const after = pos + PASTED_OPEN_PREFIX.length;
+  if (after >= text.length) return null;
+  if (text[after] === '>') return { attrs: '', tagEnd: after + 1 };
+  if (!isAsciiSpace(text[after])) return null;
+  for (let k = after; k < text.length; k++) {
+    const c = text[k];
+    if (c === '<' || c === '\n' || c === '\r') return null;
+    if (c === '>') return { attrs: text.slice(after, k), tagEnd: k + 1 };
+  }
+  return null;
+}
+
+function findPastedCloseTagAt(text, start, closeTag) {
+  if (text.indexOf(closeTag, start) < 0) return -1;
+  let inFence = false;
+  let fenceCh = '';
+  let fenceLen = 0;
+  let atLineStart = true;
+  const unmatched = new Set();
+  for (let i = start; i < text.length;) {
+    if (inFence) {
+      if (atLineStart) {
+        const end = isFenceCloseAt(text, i, fenceCh, fenceLen);
+        if (end >= 0) {
+          i = end;
+          inFence = false;
+          atLineStart = true;
+          continue;
+        }
+      }
+      const nl = text.indexOf('\n', i);
+      if (nl < 0) return -1;
+      i = nl + 1;
+      atLineStart = true;
+      continue;
+    }
+    if (atLineStart) {
+      const open = parseFenceOpenAt(text, i);
+      if (open) {
+        i = open.lineEnd;
+        inFence = true;
+        fenceCh = open.ch;
+        fenceLen = open.length;
+        atLineStart = true;
+        continue;
+      }
+    }
+    if (text[i] === '`') {
+      i = matchInlineCodeSpanAt(text, i, unmatched);
+      atLineStart = false;
+      continue;
+    }
+    if (text[i] === '<' && text.startsWith(closeTag, i)) return i;
+    const ch = text[i];
+    i++;
+    atLineStart = ch === '\n';
+  }
+  return -1;
+}
+
+export function unwrapPastedContent(text) {
+  if (typeof text !== 'string') return '';
+  if (!text.includes(PASTED_OPEN_PREFIX)) return text;
+  let out = '';
+  let unwrapped = false;
+  let inFence = false;
+  let fenceCh = '';
+  let fenceLen = 0;
+  let atLineStart = true;
+  const unmatched = new Set();
+  for (let i = 0; i < text.length;) {
+    if (inFence) {
+      if (atLineStart) {
+        const end = isFenceCloseAt(text, i, fenceCh, fenceLen);
+        if (end >= 0) {
+          out += text.slice(i, end);
+          i = end;
+          inFence = false;
+          atLineStart = true;
+          continue;
+        }
+      }
+      const nl = text.indexOf('\n', i);
+      if (nl < 0) {
+        out += text.slice(i);
+        break;
+      }
+      const end = nl + 1;
+      out += text.slice(i, end);
+      i = end;
+      atLineStart = true;
+      continue;
+    }
+    if (atLineStart) {
+      const open = parseFenceOpenAt(text, i);
+      if (open) {
+        out += text.slice(i, open.lineEnd);
+        i = open.lineEnd;
+        inFence = true;
+        fenceCh = open.ch;
+        fenceLen = open.length;
+        atLineStart = true;
+        continue;
+      }
+    }
+    if (text[i] === '`') {
+      const end = matchInlineCodeSpanAt(text, i, unmatched);
+      out += text.slice(i, end);
+      i = end;
+      atLineStart = false;
+      continue;
+    }
+    if (text[i] === '<' && text.startsWith(PASTED_OPEN_PREFIX, i)) {
+      const open = parsePastedOpenTagAt(text, i);
+      if (open) {
+        let closeTag = `${PASTED_CLOSE_PREFIX}${open.attrs}>`;
+        let closePos = findPastedCloseTagAt(text, open.tagEnd, closeTag);
+        if (closePos < 0 && !open.attrs.trim()) {
+          closeTag = `${PASTED_CLOSE_PREFIX}>`;
+          closePos = findPastedCloseTagAt(text, open.tagEnd, closeTag);
+        }
+        if (closePos >= 0) {
+          let inner = text.slice(open.tagEnd, closePos);
+          if (inner.startsWith('\r\n')) inner = inner.slice(2);
+          else if (inner.startsWith('\n')) inner = inner.slice(1);
+          if (inner.endsWith('\r\n')) inner = inner.slice(0, -2);
+          else if (inner.endsWith('\n')) inner = inner.slice(0, -1);
+          out += inner;
+          i = closePos + closeTag.length;
+          unwrapped = true;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+    const ch = text[i];
+    out += ch;
+    i++;
+    atLineStart = ch === '\n';
+  }
+  if (!unwrapped) return text;
+  out = out.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+  return out.trim() ? out : '';
+}
+
+function stripCodexImageTagsOnLine(line) {
+  const masked = maskInlineBackticks(line);
+  CODEX_IMAGE_TAG_RE.lastIndex = 0;
+  let match = CODEX_IMAGE_TAG_RE.exec(masked);
+  if (!match) return { text: line, stripped: false };
+  let out = '';
+  let pos = 0;
+  while (match) {
+    out += line.slice(pos, match.index);
+    pos = match.index + match[0].length;
+    match = CODEX_IMAGE_TAG_RE.exec(masked);
+  }
+  out += line.slice(pos);
+  return { text: out, stripped: true };
+}
+
+export function stripNativeImagePlaceholders(text) {
+  if (typeof text !== 'string') return '';
+  if (!NATIVE_IMAGE_FAST_RE.test(text)) return text;
+  const lines = text.split('\n');
+  const kept = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+  let changed = false;
+  let seenContent = false;
+  for (const rawLine of lines) {
+    const hasCR = rawLine.endsWith('\r');
+    const line = hasCR ? rawLine.slice(0, -1) : rawLine;
+    if (fenceChar) {
+      const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      kept.push(rawLine);
+      seenContent = true;
+      continue;
+    }
+    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      kept.push(rawLine);
+      seenContent = true;
+      continue;
+    }
+    const wasNonBlank = line.trim().length > 0;
+    const tagRes = stripCodexImageTagsOnLine(line);
+    let cur = tagRes.text;
+    if (tagRes.stripped) {
+      changed = true;
+      if (wasNonBlank && !cur.trim()) continue;
+    }
+    const trimmed = cur.trim();
+    if (trimmed && STANDALONE_IMAGE_PLACEHOLDER_LINE_RE.test(trimmed)) {
+      changed = true;
+      continue;
+    }
+    if (!seenContent && trimmed) {
+      const lead = LEADING_IMAGE_PLACEHOLDER_PREFIX_RE.exec(trimmed);
+      if (lead) {
+        const rest = lead[2].trim();
+        if (rest && !IMAGE_PLACEHOLDER_TOKEN_RE.test(rest) && !IMAGE_PROSE_CONT_RE.test(rest)) {
+          cur = rest;
+          changed = true;
+        }
+      }
+    }
+    if (cur.trim()) seenContent = true;
+    kept.push(hasCR ? `${cur}\r` : cur);
+  }
+  if (!changed) return text;
+  const out = kept.join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+  return out.trim() ? out : '';
 }
 
 function parseExplicitAttachmentPath(rest) {

@@ -34,7 +34,7 @@ import (
 // "/usr/local/bin/codex")` anywhere in mac/Sources → red.
 
 // spawnAllowed is the number of process starts allowed per file.
-var spawnAllowed = map[string]int{"LoomKit/ScreenCapture.swift": 1, "LoomKit/MacCap/MacCapRun.swift": 2, "Loom/MacCap/MacCapHostBridge.swift": 1, "Loom/BrowserInspection.swift": 1, "LoomKit/LocalRuntime.swift": 1, "LoomKit/TailcatForward.swift": 1, "Loom/AppUpdateCenter.swift": 2, "Loom/OpenInAppService.swift": 4}
+var spawnAllowed = map[string]int{"LoomKit/ScreenCapture.swift": 1, "LoomKit/MacCap/MacCapRun.swift": 2, "Loom/MacCap/MacCapHostBridge.swift": 1, "Loom/BrowserInspection.swift": 1, "LoomKit/LocalRuntime.swift": 1, "LoomKit/TailcatForward.swift": 1, "Loom/AppUpdateCenter.swift": 1, "LoomKit/AppUpdateRelaunch.swift": 1, "Loom/OpenInAppService.swift": 4}
 
 // executableAllowed: adb from MacCapPhone's private run, TailcatForward's
 // immutable bundled executable (its internal injection is test-only), and
@@ -167,6 +167,47 @@ func TestRegressOR4MacShellNeverSpawnsAgentCLIs(t *testing.T) {
 	checkScreenCapture(t, root)
 	checkSafariInspection(t, root)
 	checkLocalRuntimeRunner(t, root)
+	checkAppUpdateRelaunch(t, root)
+}
+
+// checkAppUpdateRelaunch keeps the detached relaunch helper pinned to the fixed
+// POSIX /bin/sh executable and callable only from AppUpdateCenter.scheduleRelaunch.
+func checkAppUpdateRelaunch(t *testing.T, root string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, "LoomKit", "AppUpdateRelaunch.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	if !strings.Contains(src, `public static let shell = "/bin/sh"`) {
+		t.Error("AppUpdateRelaunch.shell must be pinned to /bin/sh")
+	}
+	if !strings.Contains(src, "posix_spawn(&child, shell,") {
+		t.Error("AppUpdateRelaunch.spawnDetached must spawn only the fixed shell constant")
+	}
+	if strings.Contains(src, "posix_spawnp(") {
+		t.Error("AppUpdateRelaunch must not use PATH-searching posix_spawnp")
+	}
+	callers := 0
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".swift") {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		raw, _ := os.ReadFile(p)
+		for n, line := range strings.Split(string(raw), "\n") {
+			if strings.Contains(code(line), "AppUpdateRelaunch.spawnDetached(") {
+				callers++
+				if filepath.ToSlash(rel) != "Loom/AppUpdateCenter.swift" {
+					t.Errorf("%s:%d calls AppUpdateRelaunch.spawnDetached outside Loom/AppUpdateCenter.swift", rel, n+1)
+				}
+			}
+		}
+		return nil
+	})
+	if callers != 1 {
+		t.Errorf("AppUpdateRelaunch.spawnDetached has %d call sites, want 1 (AppUpdateCenter.scheduleRelaunch)", callers)
+	}
 }
 
 // checkScreenCapture keeps the screenshot launch to the system tool: its

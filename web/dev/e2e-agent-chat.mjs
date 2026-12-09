@@ -23,7 +23,7 @@ trackTestEnv(env);
 const fixtureEnvs = [env];
 let registration;
 const fake = String.raw`#!/usr/bin/env python3
-import os,sys,json,uuid,datetime,time,select,tty,re,subprocess
+import os,sys,json,uuid,datetime,time,select,tty,re,subprocess,base64
 if '--version' in sys.argv or '--help' in sys.argv or not os.isatty(0):
  print('Native fixture 1.0');sys.exit(0)
 engine='claude' if os.path.basename(sys.argv[0])=='fake-cc' else 'codex'
@@ -42,6 +42,19 @@ def record(o):
 def user(text):
  if engine=='claude':record({'type':'user','uuid':str(uuid.uuid4()),'sessionId':sid,'cwd':cwd,'message':{'role':'user','content':text}})
  else:record({'type':'response_item','payload':{'type':'message','id':str(uuid.uuid4()),'role':'user','content':[{'type':'input_text','text':text}]}})
+def user_with_images(imgs,text):
+ blocks=[]
+ for idx,p in enumerate(imgs,1):
+  try:b64=base64.b64encode(open(p,'rb').read()).decode('ascii')
+  except Exception:b64=''
+  if engine=='claude':blocks.append({'type':'image','source':{'type':'base64','media_type':'image/png','data':b64}})
+  else:
+   blocks.append({'type':'input_text','text':'<image name=[Image #'+str(idx)+'] path="'+p+'">'})
+   blocks.append({'type':'input_image','image_url':'data:image/png;base64,'+b64})
+   blocks.append({'type':'input_text','text':'</image>'})
+ if text:blocks.append({'type':'text' if engine=='claude' else 'input_text','text':text})
+ if engine=='claude':record({'type':'user','uuid':str(uuid.uuid4()),'sessionId':sid,'cwd':cwd,'message':{'role':'user','content':blocks}})
+ else:record({'type':'response_item','payload':{'type':'message','id':str(uuid.uuid4()),'role':'user','content':blocks}})
 def assistant(text):
  if engine=='claude':record({'type':'assistant','uuid':str(uuid.uuid4()),'sessionId':sid,'message':{'role':'assistant','stop_reason':'end_turn','content':[{'type':'text','text':text}]}})
  else:record({'type':'response_item','payload':{'type':'message','id':str(uuid.uuid4()),'role':'assistant','content':[{'type':'output_text','text':text}]}});record({'type':'event_msg','payload':{'type':'task_complete','last_agent_message':text}})
@@ -81,7 +94,7 @@ def draw(draft=''):
  shown=draft if len(draft)<60 and '\n' not in draft else '[Pasted text +'+str(draft.count('\n')+1)+' lines]'
  sys.stdout.write('\x1b[2J\x1b[HNative chat fixture '+label+'\r\nTERMINAL-RETAINED\r\n\r\n'+('✻ Working… (esc to interrupt)\r\n' if busy else '')+mark+' '+shown);sys.stdout.flush()
 tty.setraw(0);sys.stdout.write('\x1b[?2004h');draw()
-buf='';hold=[];lastcontrol='';question=False
+buf='';paste_buf='';pasted_images=[];esc_carry='';hold=[];lastcontrol='';question=False
 rawlog=open(home+'/'+label+'-raw','a',buffering=1)
 while True:
  if os.path.exists(control):
@@ -109,24 +122,36 @@ while True:
      draw()
  if not select.select([0],[],[],.04)[0]:continue
  data=os.read(0,65536).decode('utf-8','replace')
- rawlog.write(repr(data)+'\n')
+ rawlog.write(json.dumps(data,ensure_ascii=False)+'\n')
+ data=esc_carry+data;esc_carry=''
  while data:
-  if data.startswith('\x1b[200~'):pasting=True;data=data[6:];continue
-  if data.startswith('\x1b[201~'):pasting=False;data=data[6:];continue
+  if data.startswith('\x1b[200~'):pasting=True;paste_buf='';data=data[6:];continue
+  if data.startswith('\x1b[201~'):
+   pasting=False;data=data[6:]
+   cand=paste_buf.strip()
+   if re.search(r'\.(?:png|jpe?g|gif|webp)$',cand,re.I) and os.path.isfile(cand):
+    pasted_images.append(cand);buf+='[Image #'+str(len(pasted_images))+'] '
+   else:buf+=paste_buf
+   paste_buf='';draw(buf);continue
+  if len(data)<6 and data.startswith('\x1b[') and any(seq.startswith(data) for seq in ('\x1b[200~','\x1b[201~')):
+   esc_carry=data;break
   c=data[0];data=data[1:]
   if c=='\x1b' and busy:
    busy=False;log.write(json.dumps('interrupt')+'\n')
    if engine=='claude':record({'type':'user','uuid':'busy-result','message':{'content':[{'type':'tool_result','tool_use_id':'busy-call','content':'Interrupted','is_error':True}]}})
    else:record({'type':'response_item','payload':{'type':'function_call_output','call_id':'busy-call','output':'Process exited with code 130\nInterrupted'}})
    assistant('Interrupted');draw();continue
-  if pasting:buf+=c;draw(buf);continue
+  if pasting:paste_buf+=c;continue
   if question and c in ('1','2'):
    question=False;log.write(json.dumps('answer:'+c)+'\n')
    record({'type':'user','uuid':str(uuid.uuid4()),'message':{'content':[{'type':'tool_result','tool_use_id':'ask-ui','content':'Answered'}]}})
    assistant('Question answered');draw();continue
   if c in ('\r','\n'):
-   text=buf;buf='';log.write(json.dumps(text,ensure_ascii=False)+'\n')
-   if text.startswith('rapid ') or text=='repeat':hold.append(text)
+   imgs=pasted_images;pasted_images=[];raw_text=buf;buf=''
+   text=re.sub(r'^(?:\[Image #\d+\]\s*)+','',raw_text).strip() if imgs else raw_text
+   log.write(json.dumps({'images':imgs,'text':text} if imgs else text,ensure_ascii=False)+'\n')
+   if imgs:user_with_images(imgs,text);assistant('Received: '+(text or '[images]'))
+   elif text.startswith('rapid ') or text=='repeat':hold.append(text)
    elif text:user(text);assistant('Received: '+text)
    draw()
   elif c=='\x7f':buf=buf[:-1];draw(buf)
@@ -156,6 +181,7 @@ const dispose = registerDisposer(async () => {
 });
 function ok(v, name) { assert.ok(v, name); checks.push(name); console.log('PASS', name); }
 async function api(method, p, body) { const r = await fetch(`http://127.0.0.1:${port}${p}`, { method, headers: auth, body: body === undefined ? undefined : JSON.stringify(body) }); const text = await r.text(); if (!r.ok) throw Error(`${method} ${p}: ${r.status} ${text}`); return text ? JSON.parse(text) : null; }
+const decodeRawLog = (s) => String(s || '').split('\n').filter(Boolean).map((line) => JSON.parse(line)).join('');
 const command = (label, cmds) => {
  const file = `${env.HOME}/${label}-control`;
  fs.writeFileSync(file + '.next', JSON.stringify(cmds));
@@ -413,7 +439,7 @@ try {
     const contrast = await pane.locator('.agent-chat').evaluate((root) => {
      const rgb = (s) => s.match(/[\d.]+/g)?.map(Number);
      const lum = (v) => v.slice(0, 3).map((x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((s, x, i) => s + x * [.2126, .7152, .0722][i], 0);
-     return ['.chat-turn-head', '.chat-activity > summary', '.chat-activity-failure', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-footer-cwd', '.chat-added', '.chat-removed'].flatMap((selector) => {
+     return ['.chat-turn-head', '.chat-activity > summary', '.chat-activity-failure', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-keyboard-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
       const el = root.querySelector(selector); if (!el || !el.getClientRects().length || !el.textContent) return [];
       let bg = el, color;
       while (bg) { color = rgb(getComputedStyle(bg).backgroundColor); if (color?.length === 3 || color?.[3] === 1) break; bg = bg.parentElement; }
@@ -559,6 +585,7 @@ try {
   await pane.getByRole('button', { name: '移除附件 picked-notes.txt', exact: true }).click();
   await pasteImage(pane);
   await until(() => pane.locator('.chat-attachment.chat-attachment-image img').count().then((n) => n === 1), `${t.label} pasted image renders square preview thumbnail`);
+  const imgAttachPath = await pane.locator('.chat-attachment.chat-attachment-image').first().getAttribute('title');
   await dropFile(pane);
   await until(() => pane.locator('.chat-attachment').count().then((n) => n === 2), `${t.label} attachments uploaded`);
   ok(await page.evaluate(async (id) => (await import('/js/delivery.js')).composerDraftTerminals().includes(id), t.id), `${t.label}: attachment-only drafts protect automatic delivery`);
@@ -595,7 +622,10 @@ try {
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('查看附件'), `${t.label} attachment input`);
   await until(() => pane.locator('.chat-pending').isHidden(), `${t.label}: echoed attachment send auto-clears delivery receipt`);
   await until(() => pane.locator('.chat-message[data-role="user"] .chat-message-images img').last().evaluate((img) => img.complete && img.naturalWidth > 0 && img.src.includes('/chat/image')), `${t.label}: echoed image attachment renders loaded thumbnail via /chat/image`);
-  ok(fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes(t.label.startsWith('claude') ? ' Read' : '图片查看工具'), `${t.label}: CLI receives explicit image path reference`);
+  const rawAfterAttach = decodeRawLog(fs.readFileSync(`${env.HOME}/${t.label}-raw`, 'utf8'));
+  const inputAfterAttach = fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8');
+  ok(imgAttachPath && rawAfterAttach.includes(`\x1b[200~${imgAttachPath} \x1b[201~`) && rawAfterAttach.includes('\x1b[200~查看附件'), `${t.label}: CLI receives separate native bracketed pastes for image path and text`);
+  ok(!rawAfterAttach.includes('<attached_images>') && !inputAfterAttach.includes('<attached_images>') && !inputAfterAttach.includes('请用 Read') && !inputAfterAttach.includes('图片查看工具'), `${t.label}: zero <attached_images> or legacy Read boilerplate emitted`);
   ok(await pane.locator('.chat-attachment').count() === 0, `${t.label}: successful delivery clears attachment draft`);
   await pane.locator('.chat-input').fill('保留的草稿');
   command(t.label, [{ type: 'terminal' }]);
@@ -843,6 +873,8 @@ try {
  await remotePane.locator('.chat-input').fill('查看远程附件'); await remotePane.locator('.chat-send').click();
  await until(() => remotePane.locator('.chat-pending').isHidden(), 'remote echoed attachment send auto-clears receipt');
  await until(() => remotePane.locator('.chat-message[data-role="user"] .chat-message-images img').last().evaluate((img, hostId) => img.complete && img.naturalWidth > 0 && img.src.includes(`/api/hosts/${hostId}/terminals/`), remoteID), 'remote echoed image attachment loads through owning host /chat/image');
+ const remoteRaw = decodeRawLog(fs.readFileSync(`${remoteEnv.HOME}/claude-manual-raw`, 'utf8'));
+ ok(remoteRaw.includes(`\x1b[200~${remotePaths[0]} \x1b[201~`) && remoteRaw.includes('\x1b[200~查看远程附件') && !remoteRaw.includes('<attached_images>'), 'remote CLI receives separate native bracketed pastes without <attached_images>');
  ok(requests.some((r) => r.method === 'POST' && r.path === `/api/hosts/${remoteID}/paste-image`) && requests.some((r) => r.method === 'POST' && r.path === `/api/hosts/${remoteID}/upload`), 'image and file uploads carry the owning host prefix');
  ok(fs.readFileSync(`${env.HOME}/claude-manual-input`, 'utf8') === localBefore, 'remote send reaches the remote CLI and leaves the local terminal unchanged');
  // A deferred native EOF read must not become permission to write after its

@@ -1026,20 +1026,20 @@ final class HostSession {
                                        supported: nativeAttention, recovery: core.attentionRecovery)
     }
 
-    private func unbindLocalDependents() {
+    private func unbindLocalDependents(forTermination: Bool = false) {
         browserHost?.stop(reason: "disconnect")
         browserHost = nil
         FileTransferCenter.shared.disconnect(hostID)
         AttentionCenter.shared.disconnect(hostID)
-        MacCapCenter.shared.disconnect(hostID)
+        MacCapCenter.shared.disconnect(hostID, forTermination: forTermination)
     }
 
-    private func unbindDependents() {
+    private func unbindDependents(forTermination: Bool = false) {
         browserHost?.stop(reason: "disconnect")
         browserHost = nil
         FileTransferCenter.shared.disconnect(hostID)
         AttentionCenter.shared.disconnect(hostID)
-        MacCapCenter.shared.disconnect(hostID)
+        MacCapCenter.shared.disconnect(hostID, forTermination: forTermination)
         AttentionCenter.shared.link(hostID, live: false)
         MacCapCenter.shared.link(hostID, live: false)
     }
@@ -1348,22 +1348,26 @@ final class HostSession {
         tunnel?.setPerformanceMode(mode)
     }
 
-    func stopTunnel() {
+    func stopTunnel(forTermination: Bool = false, timeout: TimeInterval = 0.25) {
         tunnelEventSeq += 1
         healthHello = nil
         if host.isLocal {
-            unbindLocalDependents()
+            unbindLocalDependents(forTermination: forTermination)
             _ = localConnection.invalidate()
         } else {
-            unbindDependents()
+            unbindDependents(forTermination: forTermination)
         }
-        tunnel?.stop()
+        if forTermination {
+            tunnel?.stopForTermination(timeout: timeout)
+        } else {
+            tunnel?.stop()
+        }
         tunnel = nil
     }
 
     /// Application quit: end the transport but leave the host saved. The
     /// registration WebSocket closing already revokes every server-side route.
-    func shutdown() {
+    func shutdown(forTermination: Bool = false, timeout: TimeInterval = 0.25) {
         stopped = true
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
@@ -1374,7 +1378,7 @@ final class HostSession {
         cancelBackgroundUpgrade()
         connectTask = nil
         stopLocalMonitor()
-        stopTunnel()
+        stopTunnel(forTermination: forTermination, timeout: timeout)
         domainCleanup.stop()
         core.shutdown()
     }

@@ -122,7 +122,7 @@ func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
 		origin := managedOrigin(man)
 		target = &origin
 	}
-	res, err := s.Deliver(r.PathValue("run"), *body.Text, DeliverOptions{ID: requestID, attempt: req.Metadata, legacyAttemptID: req.LegacyID, Submit: body.Submit, Source: body.Source, When: body.When, NotBefore: body.NotBefore, Readonly: body.Readonly, User: !caller.Agent, MaxPending: limit, Target: target})
+	res, err := s.Deliver(r.PathValue("run"), *body.Text, DeliverOptions{ID: requestID, attempt: req.Metadata, legacyAttemptID: req.LegacyID, Images: body.Images, Submit: body.Submit, Source: body.Source, When: body.When, NotBefore: body.NotBefore, Readonly: body.Readonly, User: !caller.Agent, MaxPending: limit, Target: target})
 	if err != nil {
 		queueFail(w, err)
 		return
@@ -205,7 +205,7 @@ func (s *Server) putQueueItem(w http.ResponseWriter, r *http.Request) {
 			return errHeld{"这条已粘进 Agent 的输入框，不能再改：撤回后重新发送"}
 		}
 		if body.Text != nil {
-			text, err := checkQueueText(*body.Text)
+			text, err := checkQueueTextFor(*body.Text, len(it.Images) > 0)
 			if err != nil {
 				return err
 			}
