@@ -1,6 +1,7 @@
 // Delivery receipts are local state, not proof that a native row has the same
 // author. Without a real native attempt link, same-text rows stay unconfirmed.
 import { isDeliveryUnknown, UNKNOWN_DELIVERY_MESSAGE, answerTarget, WAITING_REFUSAL } from './delivery-model.js';
+import { runningWorkflows, workflowPhaseText } from './agent-insight-model.js';
 
 export const CHAT_WINDOW = 300;
 export const CHAT_RECEIPT_LIMIT = 20;
@@ -615,4 +616,95 @@ export function chatDiffCounts(diff) {
     start = end + 1;
   }
   return { added, removed };
+}
+
+const BG_EPOCH_2000 = Date.UTC(2000, 0, 1);
+const isZeroStamp = (t) => {
+  if (!t) return true;
+  const ms = Date.parse(t);
+  return !(ms >= BG_EPOCH_2000);
+};
+const isRunningSubagent = (m) => !m?.task
+  && (m?.status === 'active' || m?.status === 'working' || m?.status === 'running')
+  && isZeroStamp(m.ended);
+
+// Summarize background activity (background shell commands, plus running
+// workflows and active non-task subagents when the main turn is not working).
+export function backgroundActivitySummary(card) {
+  if (!card || typeof card !== 'object') return null;
+  if (card.state === 'exited' || card.state === 'closed' || card.state === 'dead'
+    || card.exited === true || card.released === true || card.alive === false
+    || Number.isInteger(card.exitCode)) {
+    return null;
+  }
+  const rawBg = Number(card.backgroundCommands);
+  const bgCount = Number.isFinite(rawBg) && rawBg > 0 ? Math.floor(rawBg) : 0;
+  const bgNames = bgCount > 0 && Array.isArray(card.backgroundNames)
+    ? card.backgroundNames.map((s) => String(s ?? '').trim()).filter(Boolean)
+    : [];
+  const mainWorking = card.state === 'working';
+  const wfs = !mainWorking ? runningWorkflows(card.workflows) : [];
+  const hasWorkflow = wfs.length > 0;
+  const activeMemberList = !mainWorking && Array.isArray(card.members)
+    ? card.members.filter(isRunningSubagent)
+    : [];
+  const activeMembers = activeMemberList.length;
+
+  if (!bgCount && !hasWorkflow && !activeMembers) return null;
+
+  const textParts = [];
+  const titleParts = [];
+
+  if (bgCount > 0) {
+    if (bgNames.length > 0) {
+      const namePreview = bgCount === 1 ? bgNames[0] : `${bgNames[0]} 等`;
+      textParts.push(`后台 ${bgCount} 个命令运行中 · ${namePreview}`);
+      const allNames = bgNames.join('、');
+      titleParts.push(
+        bgCount > bgNames.length
+          ? `后台 ${bgCount} 个命令运行中：${allNames} 等`
+          : `后台 ${bgCount} 个命令运行中：${allNames}`,
+      );
+    } else {
+      textParts.push(`后台 ${bgCount} 个命令运行中`);
+      titleParts.push(`后台 ${bgCount} 个命令运行中`);
+    }
+  }
+
+  if (hasWorkflow) {
+    const w = wfs[0];
+    const wfName = String(w.name || '').trim();
+    const phase = workflowPhaseText(w);
+    const head = wfName ? `后台工作流 ${wfName}` : '后台工作流';
+    textParts.push(phase ? `${head}（${phase}）运行中` : `${head} 运行中`);
+    const wfDetails = wfs.map((item) => {
+      const n = String(item.name || '').trim();
+      const p = workflowPhaseText(item);
+      const counts = item.agents > 0 ? `${item.done || 0}/${item.agents}` : '';
+      return [n ? `工作流 ${n}` : '工作流', p, counts].filter(Boolean).join(' · ');
+    });
+    titleParts.push(wfDetails.join('；'));
+  }
+
+  const runningWfIDs = new Set(wfs.map((w) => w?.id).filter(Boolean));
+  const standaloneMembers = hasWorkflow
+    ? activeMemberList.filter((m) => !m.workflow || (runningWfIDs.size > 0 && !runningWfIDs.has(m.workflow)))
+    : activeMemberList;
+  if (standaloneMembers.length > 0) {
+    textParts.push(`${standaloneMembers.length} 个后台子 Agent 运行中`);
+    const memberNames = standaloneMembers.map((m) => String(m.name || m.id || '').trim()).filter(Boolean);
+    titleParts.push(
+      memberNames.length
+        ? `${standaloneMembers.length} 个后台子 Agent 运行中：${memberNames.slice(0, 5).join('、')}${memberNames.length > 5 ? ' 等' : ''}`
+        : `${standaloneMembers.length} 个后台子 Agent 运行中`,
+    );
+  }
+
+  return {
+    text: textParts.join(' · '),
+    title: titleParts.join('\n'),
+    bgCount,
+    hasWorkflow,
+    activeMembers,
+  };
 }

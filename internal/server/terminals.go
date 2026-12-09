@@ -171,6 +171,7 @@ type terminalUnmanaged struct {
 	Patrol             *patrolView           `json:"patrol,omitempty"`
 	Continue           *terminalContinueView `json:"continue,omitempty"`
 	BackgroundCommands int                   `json:"backgroundCommands,omitempty"`
+	BackgroundNames    []string              `json:"backgroundNames,omitempty"`
 	Workflows          []workflowView        `json:"workflows,omitempty"`
 	Members            []memberSummary       `json:"members,omitempty"`
 	Compacting         bool                  `json:"compacting,omitempty"`
@@ -540,6 +541,9 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	if native != nil {
 		gs, u.Ask = manualTerminalState(*native, session, info, seen, gs, now)
 		u.BackgroundCommands = countBackgroundCommands(*native)
+		if u.BackgroundCommands > 0 {
+			u.BackgroundNames = bgCommandNames(native.Agents)
+		}
 		u.Workflows = currentWorkflows(workflowViews(native.Workflows), *native, time.Time{})
 		u.Members = unmanagedMembersAt(*native, now)
 	}

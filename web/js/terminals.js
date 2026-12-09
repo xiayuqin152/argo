@@ -739,8 +739,8 @@ class TerminalPane {
       if (key && e.key !== 'Enter' && e.key !== ' ') return;
       if (this.tagEl.classList.contains('background-state') && this.agent) {
         if (key) { e.preventDefault(); e.stopPropagation(); }
-        const run = this.agent.run, label = this.label();
-        void import('./bg-commands.js').then((m) => m.openBackground(run, label));
+        const run = this.agent.run, label = this.label(), hostID = this.hostID;
+        void import('./bg-commands.js').then((m) => m.openBackground(run, label, hostID));
         return;
       }
       if (this.agent || !this.info.unmanaged?.engine) return;
