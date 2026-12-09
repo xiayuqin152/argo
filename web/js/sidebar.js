@@ -30,7 +30,7 @@ import { projectRootRemovalText } from './project-root-model.js';
 import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
-import { agentRows, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_STYLE_KEY, DEFAULT_SIDEBAR_STYLE, normalizeSidebarStyle, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal } from './sidebar-model.js';
+import { agentRows, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_STYLE_KEY, DEFAULT_SIDEBAR_STYLE, normalizeSidebarStyle, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal, personaTrailingMeta } from './sidebar-model.js';
 import { unseenIn, markSeen } from './seen-all.js';
 import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
 import { leadBadge, workerCounts } from './lead-badge-model.js';
@@ -1335,12 +1335,16 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         const ct = rowCacheText(it);
         const wd = rowWord(it);
         const ag = rowAge(it);
+        const ind = sidebarRowIndicator(it);
+        const tr = typeof personaTrailingMeta === 'function'
+          ? personaTrailingMeta(it, { word: wd, cache: ct, indicator: ind, age: ag })
+          : (typeof rowTrailingSignal === 'function' ? rowTrailingSignal({ word: wd, cache: ct, indicator: ind, age: ag }) : null);
         const nx = navSigs ? navExtraItemSig(it, ws.id) : null;
-        rowMeta.set(it, { gi, ct, wd, ag, nx });
+        rowMeta.set(it, { gi, ct, wd, ag, ind, tr, nx });
         if (navSigs) navSigs[i] = nx;
         groupItems[i] = gi;
         cacheTexts[i] = ct;
-        itemWords[i] = [wd?.text || '', ag, rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
+        itemWords[i] = [wd?.text || '', ag, ind, tr?.text || '', tr?.tone || '', rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
       }
       d.rowMeta = rowMeta;
       d.key = groupSig([focused, needle, activeFilter, projectHit, navigationSig, hostSig,
@@ -1391,7 +1395,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
       const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!currentAgent && visible.some((it) => it.terminalId === currentAgent);
-      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => it.unseenDone) ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
+      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => (rowMeta?.get(it)?.ind ?? sidebarRowIndicator(it)) === 'unread-done') ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
       // FT30-01: git status is read for the current workspace only.
       const opRoots = focused && ws.id === app.wsId ? ws.roots.map((r) => r.path) : [];
       const ops = opsOf(app.git, opRoots);
@@ -1556,9 +1560,13 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const cache = pre ? pre.ct : rowCacheText(item);
   const word = pre ? pre.wd : rowWord(item);
   const age = pre ? pre.ag : rowAge(item);
+  const indicator = pre ? pre.ind : sidebarRowIndicator(item);
+  const trailing = pre ? pre.tr : (typeof personaTrailingMeta === 'function'
+    ? personaTrailingMeta(item, { word, cache, indicator, age })
+    : (typeof rowTrailingSignal === 'function' ? rowTrailingSignal({ word, cache, indicator, age }) : null));
   const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
   const style = typeof sidebarStyle !== 'undefined' ? sidebarStyle : 'classic';
-  const key = groupSig([ws.id, ws.hostID || '', style, gi, lvl, selected, cache, word?.text || '', age, nx]);
+  const key = groupSig([ws.id, ws.hostID || '', style, gi, lvl, selected, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
   const parts = titleParts(title);
@@ -1581,7 +1589,6 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const tag = item.nameTag || '';
   const model = item.model || '';
   const modelText = Object.hasOwn(SIDEBAR_MODELS, model) ? SIDEBAR_MODELS[model] : model;
-  const trailing = typeof rowTrailingSignal === 'function' ? rowTrailingSignal({ word, cache, age }) : null;
   const engine = cliLabel(item.engine || item.profile) || 'Agent';
   const plan = planOf({ plan: item.agent?.plan });
   const lead = leadBadge(item.agent);
@@ -1605,16 +1612,17 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     parts.type ? h('span.agent-title-sep', ' | ') : null,
     h('span.agent-title-topic', h('span.agent-title-lead', topic.lead), topic.tail ? h('span.agent-title-tail', topic.tail) : null),
     tag ? h('span.agent-title-tag', '· ' + tag) : null);
+  const trailingTitle = trailing ? (age && trailing.tone !== 'age' ? `${trailing.text} · ${age}` : trailing.text) : '';
   const node = row({
-    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' ? ' is-working' : ''),
+    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' ? ' is-working' : ''),
     selected,
     label: aria,
     title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...childRunLines(managed ? item.agent : item), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
-    kids: [statusEl(sidebarRowIndicator(item), { sm: true, label: status }),
+    kids: [statusEl(indicator, { sm: true, label: status }),
       cliLogo(item.profile || item.engine, item.engine),
       titleNode,
       modelText ? h('span.agent-model', { title: model }, modelText) : null,
-      trailing ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailing.text }, trailing.text) : null,
+      trailing ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
       managed && lead ? h('button.agent-team-entry', {
         type: 'button', tabindex: '-1', title: `查看团队：${title}\n${lead.title}\n${status}`, 'aria-label': `查看团队：${title}，${lead.title}，${status}`,
         onclick: (e) => { e.stopPropagation(); openTeam(ws, item); },

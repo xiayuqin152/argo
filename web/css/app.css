@@ -591,8 +591,8 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .st.waiting { color: var(--agent-question); }
 .st.complete { color: var(--agent-done); }
 .st.complete.unread-done { filter: drop-shadow(0 0 3px color-mix(in srgb, var(--agent-done) 45%, transparent)); }
-.st.seen { color: color-mix(in srgb, var(--agent-done) 68%, var(--muted-foreground)); }
-.t-row:hover > .st.seen, .t-row[aria-selected="true"] > .st.seen { color: color-mix(in srgb, var(--agent-done) 84%, var(--muted-foreground)); }
+.st.seen { color: color-mix(in srgb, var(--agent-done) 22%, var(--muted-foreground)); }
+.t-row:hover > .st.seen, .t-row[aria-selected="true"] > .st.seen { color: color-mix(in srgb, var(--agent-done) 34%, var(--sidebar-current-muted)); }
 .st.error { color: var(--agent-error); }
 .t-row > .st.waiting { filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--agent-question) 40%, transparent)); }
 .t-row > .st.error { filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--agent-error) 35%, transparent)); }
@@ -657,6 +657,9 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar[data-sidebar-style="persona"] .t-row.ws-row.pinned-ws-row > .tw { left: calc(var(--lvl, 1) * 14px - 9px); }
 #sidebar[data-sidebar-style="persona"] .t-row.ws-row .nm { font-size: var(--fs-md); font-weight: 500; line-height: 22px; }
 #sidebar[data-sidebar-style="persona"] .t-row.ws-row.unread .nm { font-weight: 600; color: var(--foreground); }
+#sidebar[data-sidebar-style="persona"] .t-row.ws-row > .st.seen { color: color-mix(in srgb, var(--muted-foreground) 75%, transparent); }
+#sidebar[data-sidebar-style="persona"] .t-row.ws-row:hover > .st.seen,
+#sidebar[data-sidebar-style="persona"] .t-row.ws-row[aria-selected="true"] > .st.seen { color: var(--muted-foreground); }
 #sidebar[data-sidebar-style="persona"] .ws-card .ws-row[aria-selected="true"] { background: color-mix(in srgb, var(--foreground) 9%, transparent); color: var(--foreground); }
 #sidebar[data-sidebar-style="persona"] .ws-card > .ws-meta { grid-column: 1; margin: 1px 4px 2px calc(31px + var(--lineage-depth, 0) * 14px); min-height: 18px; line-height: 18px; font-size: var(--fs-xs); gap: 5px; }
 #sidebar[data-sidebar-style="persona"][data-multi-host="false"] .ws-host-pill[data-host-kind="local"] { display: none; }
@@ -672,6 +675,32 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row[aria-selected="true"]:hover,
 #sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row[aria-selected="true"]:focus-within { background: color-mix(in srgb, var(--foreground) 10%, transparent); border-color: transparent; box-shadow: none; --title-lead: var(--foreground); --title-tail: color-mix(in srgb, var(--foreground) 75%, transparent); }
 #sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row[aria-selected="true"]::before { display: none; }
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row > .st.seen,
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row > .st.idle { opacity: 0; }
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row > .st.interrupted { color: var(--muted-foreground); }
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row:hover > .st.interrupted,
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row:focus-within > .st.interrupted,
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row[aria-selected="true"] > .st.interrupted { color: var(--sidebar-current-muted); }
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.seen):not(:hover):not(:focus-within):not([aria-selected="true"]),
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.idle):not(:hover):not(:focus-within):not([aria-selected="true"]) { --title-lead: var(--muted-foreground); --title-tail: var(--muted-foreground); }
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.seen) > .logo,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.idle) > .logo { opacity: .72; transition: opacity .12s var(--ease); }
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.seen):hover > .logo,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.seen):focus-within > .logo,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.seen)[aria-selected="true"] > .logo,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.idle):hover > .logo,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.idle):focus-within > .logo,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.idle)[aria-selected="true"] > .logo { opacity: 1; }
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done { background: color-mix(in srgb, var(--agent-done) 9%, transparent); box-shadow: inset 2.5px 0 0 var(--agent-done); --title-lead: var(--foreground); --title-tail: color-mix(in srgb, var(--foreground) 75%, transparent); font-weight: 600; }
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done .agent-title-field,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done .agent-title-sep,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done .agent-title-tag,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done .agent-team-entry:not(:hover):not(:focus-visible) { color: var(--sidebar-current-muted); }
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done:hover,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done:focus-within { background: color-mix(in srgb, var(--agent-done) 13%, transparent); box-shadow: inset 2.5px 0 0 var(--agent-done); }
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done[aria-selected="true"],
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done[aria-selected="true"]:hover,
+#sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row.is-unread-done[aria-selected="true"]:focus-within { background: color-mix(in srgb, var(--agent-done) 15%, transparent); box-shadow: inset 2.5px 0 0 var(--agent-done); }
 #sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.waiting) { --title-lead: var(--agent-question-text); --title-tail: var(--agent-question-text); }
 #sidebar[data-sidebar-style="persona"] .ws-card > .t-row.agent-row:has(> .st.error) { --title-lead: var(--agent-error-text); --title-tail: var(--agent-error-text); }
 #sidebar[data-sidebar-style="persona"] .t-row.agent-row .agent-title { flex: 1 1 auto; min-width: 0; font-size: var(--fs-md); }
@@ -688,6 +717,8 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar[data-sidebar-style="persona"] .t-row.agent-row .agent-trailing[data-tone="error"] { padding: 0 5px; border-radius: var(--radius-xs); font-weight: 600; color: var(--agent-error-text); background: color-mix(in srgb, var(--agent-error) 14%, transparent); }
 #sidebar[data-sidebar-style="persona"] .t-row.agent-row .agent-trailing[data-tone="stuck"] { color: var(--agent-working); font-weight: 500; }
 #sidebar[data-sidebar-style="persona"] .t-row.agent-row .agent-trailing[data-tone="cache"] { color: var(--status-warn); font-weight: 500; }
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row .agent-trailing[data-tone="unseen"] { padding: 1px 6px; border-radius: 9999px; font-weight: 600; line-height: 14px; color: var(--agent-done); background: color-mix(in srgb, var(--agent-done) 14%, var(--card)); border: 1px solid color-mix(in srgb, var(--agent-done) 34%, transparent); }
+#sidebar[data-sidebar-style="persona"] .t-row.agent-row .agent-trailing[data-tone="interrupted"] { padding: 1px 5px; border-radius: var(--radius-xs); font-weight: 500; line-height: 14px; color: var(--muted-foreground); background: color-mix(in srgb, var(--foreground) 7%, var(--card)); border: 1px solid color-mix(in srgb, var(--border) 80%, transparent); }
 #sidebar[data-sidebar-style="persona"] .ws-card > .agent-sublist { margin-left: calc(36px + var(--lineage-depth, 0) * 14px); }
 @container sidebar (min-width: 280px) {
   #sidebar[data-sidebar-style="persona"] .t-row.agent-row.is-working .agent-model { display: inline; }
