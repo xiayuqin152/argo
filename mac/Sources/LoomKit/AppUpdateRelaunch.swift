@@ -12,6 +12,7 @@ import Darwin
 /// holds inherited file descriptors open.
 public enum AppUpdateRelaunch {
     public static let defaultMaxIterations = 150
+    public static let shell = "/bin/sh"
 
     /// Self-cleaning POSIX `/bin/sh` script that ignores `HUP`/`INT`/`TERM`,
     /// deletes itself on exit, waits up to `maxIterations` * 0.2 s for the old
@@ -41,13 +42,15 @@ public enum AppUpdateRelaunch {
     }
 
     #if canImport(Darwin)
-    /// Spawns `executable` in its own session (`POSIX_SPAWN_SETSID`), closing
-    /// every inherited descriptor (`POSIX_SPAWN_CLOEXEC_DEFAULT`) and
-    /// redirecting stdin/stdout/stderr to `/dev/null`.
-    /// `arguments` is the full `argv` vector starting with `argv[0]`.
+    /// Spawns the fixed POSIX `/bin/sh` relaunch script in its own session
+    /// (`POSIX_SPAWN_SETSID`), closing every inherited descriptor
+    /// (`POSIX_SPAWN_CLOEXEC_DEFAULT`) and redirecting stdin/stdout/stderr to
+    /// `/dev/null`. `arguments` is the full `argv` vector starting with
+    /// `argv[0]`.
     @discardableResult
-    public static func spawnDetached(executable: String, arguments: [String]) throws -> pid_t {
-        guard !executable.isEmpty, !executable.contains("\0"),
+    public static func spawnDetached(arguments: [String]) throws -> pid_t {
+        guard !arguments.isEmpty,
+              arguments.first == shell,
               arguments.allSatisfy({ !$0.contains("\0") }) else {
             throw AppUpdateRelaunchFailure(reason: "重启参数无效")
         }
@@ -79,8 +82,7 @@ public enum AppUpdateRelaunch {
             throw AppUpdateRelaunchFailure(reason: "无法设置重启进程会话属性：\(String(cString: strerror(flagRC)))")
         }
 
-        let argvStrings = arguments.isEmpty ? [executable] : arguments
-        let argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        let argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
         let envStrings = ProcessInfo.processInfo.environment
             .filter { !$0.key.hasPrefix("DYLD_") && !$0.key.contains("\0") && !$0.value.contains("\0") }
             .map { "\($0.key)=\($0.value)" }
@@ -92,7 +94,7 @@ public enum AppUpdateRelaunch {
         var child: pid_t = 0
         let rc = argv.withUnsafeBufferPointer { a in
             env.withUnsafeBufferPointer { e in
-                posix_spawn(&child, executable, &actions, &attr,
+                posix_spawn(&child, shell, &actions, &attr,
                             UnsafeMutablePointer(mutating: a.baseAddress!),
                             UnsafeMutablePointer(mutating: e.baseAddress!))
             }

@@ -1118,7 +1118,7 @@ final class AppUpdateCenter {
                 pid: ProcessInfo.processInfo.processIdentifier,
                 appPath: app.path
             )
-            _ = try AppUpdateRelaunch.spawnDetached(executable: "/bin/sh", arguments: arguments)
+            _ = try AppUpdateRelaunch.spawnDetached(arguments: arguments)
         } catch let failure as AppUpdateRelaunchFailure {
             try? FileManager.default.removeItem(at: script)
             throw failure
