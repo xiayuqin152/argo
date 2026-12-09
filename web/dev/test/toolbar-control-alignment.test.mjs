@@ -28,8 +28,10 @@ test('窗格文字、图标与终端/聊天动作共享 22px 外高', () => {
   const iconAction = style(rule('app.css', '.icon-btn'), rule('app.css', '.pane-head .icon-btn'));
   const chatGroup = rule('agent-chat.css', '.agent-chat-toggle');
   const chatOption = rule('agent-chat.css', '.agent-chat-toggle button');
+  const navGroup = rule('agent-chat.css', '.chat-navigation-actions');
+  const navBtn = rule('agent-chat.css', '.chat-navigation-actions .btn');
   const chatHeight = px(chatOption.height) + verticalPadding(chatGroup.padding) + 2 * px(chatGroup.border);
-  for (const [name, declarations] of Object.entries({ textAction, iconAction, chatGroup })) {
+  for (const [name, declarations] of Object.entries({ textAction, iconAction, chatGroup, navGroup, navBtn })) {
     assert.equal(px(declarations.height), 22, name);
   }
   assert.equal(chatHeight, 22, 'terminal/chat options and group chrome stay on the same integer grid');

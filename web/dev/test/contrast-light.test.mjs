@@ -33,7 +33,7 @@ test('light: user message surface separates the bubble from page, text and code'
 test('light: chat Markdown emphasis tokens clear WCAG AA on chat-surface, user bubble, inline code and blockquote', () => {
   const surface = tok('pane');
   const user = tok('message-user-bg');
-  const codeBg = mix(tok('foreground'), 0.07, tok('secondary'));
+  const codeBg = tok('secondary');
   const userCodeBg = mix(tok('background'), 0.28, user);
   const codeHoverBg = mix(tok('chat-code-fg'), 0.10, tok('secondary'));
   const userCodeHoverBg = mix(tok('chat-code-fg'), 0.08, tok('card'));

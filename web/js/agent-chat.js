@@ -259,8 +259,8 @@ export class AgentChat {
     this.stuck = true;
     this.start = this.end = 0;
     this.mode = 'latest';
-    this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', onclick: () => this.setActive(false, true) }, '终端');
-    this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', onclick: () => this.setActive(true, true) }, '聊天');
+    this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', 'aria-label': '终端', title: '终端视图', onclick: () => this.setActive(false, true) }, icon('terminal'));
+    this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', 'aria-label': '聊天', title: '聊天视图', onclick: () => this.setActive(true, true) }, icon('chat'));
     this.toggle = h('div.agent-chat-toggle', { role: 'group', 'aria-label': 'Agent 视图', hidden: true }, this.terminalBtn, this.chatBtn);
     const acts = pane.head.querySelector('.acts');
     if (acts?.before) acts.before(this.toggle);
@@ -411,6 +411,11 @@ export class AgentChat {
     this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
     this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer);
     this.navigation = new ChatNavigation(this);
+    if (this.navigation.actions) {
+      if (this.toggle?.before) this.toggle.before(this.navigation.actions);
+      else if (this.toggle && pane.head?.insertBefore) pane.head.insertBefore(this.navigation.actions, this.toggle);
+      else pane.head?.append?.(this.navigation.actions);
+    }
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
     this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
@@ -458,16 +463,22 @@ export class AgentChat {
     this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.syncDraftPresence(); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); this.syncSlashMenu(); });
     this.input.addEventListener('select', () => { this.draftCaretDirty = true; if (document.activeElement === this.input) this.draftCaret = null; });
     this.input.addEventListener('blur', () => { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); });
+    const onFindKeyDown = (e) => {
+      if (!this.active || this.disposed || e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
+      const mac = typeof isMac !== 'undefined' && isMac;
+      if ((mac ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault(); e.stopPropagation(); this.navigation.open('search');
+      }
+    };
     this.el.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
       if (e.key === 'Escape' && this.effortOpen) {
         e.preventDefault(); e.stopPropagation(); this.closeEffortPopover(true); return;
       }
-      const mac = typeof isMac !== 'undefined' && isMac;
-      if ((mac ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
-        e.preventDefault(); e.stopPropagation(); this.navigation.open('search');
-      }
+      onFindKeyDown(e);
     });
+    this.navigation.actions?.addEventListener?.('keydown', onFindKeyDown);
+    this.toggle?.addEventListener?.('keydown', onFindKeyDown);
     this.bindAttachments();
     this.scroller.addEventListener('scroll', () => {
       const wasStuck = this.stuck;
@@ -1099,6 +1110,7 @@ export class AgentChat {
     const engine = this.p.agent?.engine || this.p.info?.unmanaged?.engine || (this.p.info?.alive === false ? this.p.info?.unmanagedExited?.engine : '');
     const available = engine === 'claude' || engine === 'codex';
     this.toggle.hidden = !available;
+    if (!available && this.navigation?.actions) this.navigation.actions.hidden = true;
     if (!available) {
       this.clearPreference();
       if (this.active) this.setActive(false);
@@ -1158,6 +1170,7 @@ export class AgentChat {
       } catch { /* selection still lives in this pane */ }
     }
     this.el.hidden = !active;
+    if (this.navigation?.actions) this.navigation.actions.hidden = !active;
     this.p.el.classList.toggle('chat-active', active);
     this.p.rail?.applyVisible();
     this.terminalBtn.setAttribute('aria-pressed', String(!active));
