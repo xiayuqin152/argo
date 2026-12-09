@@ -84,7 +84,7 @@ func (s *Server) setLoadEvery(d time.Duration) { s.loadEvery.Store(int64(d)) }
 
 // fastTiming makes every background loop tick in tens of milliseconds.
 func fastTiming() Timing {
-	return Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond, QueueEvery: 20 * time.Millisecond, EnterDelay: 5 * time.Millisecond}
+	return Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond, QueueEvery: 20 * time.Millisecond, EnterDelay: 5 * time.Millisecond, ImagePasteGap: time.Millisecond, ImagePasteSettle: 20 * time.Millisecond}
 }
 
 // newEnvWith is newEnv with the Server's loop intervals set at construction:

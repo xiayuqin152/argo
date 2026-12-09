@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"loom/internal/agent/store"
+	"loom/internal/statefile"
 )
 
 func isUploadDateSegment(s string) bool {
@@ -67,6 +68,28 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 	prefix := filepath.Clean(root) + sep
 	const segLen = 10 + 1 + 16
 	pins := map[string]bool{}
+	scanText := func(text string) {
+		for {
+			idx := strings.Index(text, prefix)
+			if idx < 0 {
+				break
+			}
+			rest := text[idx+len(prefix):]
+			if len(rest) >= segLen && rest[10] == filepath.Separator &&
+				isUploadDateSegment(rest[:10]) && isUploadRandSegment(rest[11:27]) {
+				pins[filepath.Join(root, rest[:10], rest[11:27])] = true
+				text = rest[segLen:]
+			} else {
+				text = rest
+			}
+		}
+	}
+	scanItem := func(it queueItem) {
+		scanText(it.Text)
+		for _, img := range it.Images {
+			scanText(img)
+		}
+	}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -87,21 +110,27 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 				return nil, fmt.Errorf("%s: %w", path, err)
 			}
 			for _, it := range doc.Items {
-				text := it.Text
-				for {
-					idx := strings.Index(text, prefix)
-					if idx < 0 {
-						break
-					}
-					rest := text[idx+len(prefix):]
-					if len(rest) >= segLen && rest[10] == filepath.Separator &&
-						isUploadDateSegment(rest[:10]) && isUploadRandSegment(rest[11:27]) {
-						pins[filepath.Join(root, rest[:10], rest[11:27])] = true
-						text = rest[segLen:]
-					} else {
-						text = rest
-					}
-				}
+				scanItem(it)
+			}
+		}
+		sessionPath := filepath.Join(runs, e.Name(), sessionQueueFile)
+		d, err := sessionQueueState.LoadReadOnly(sessionPath)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", sessionPath, err)
+		}
+		if d.ReadOnly {
+			return nil, &statefile.ReadOnlyError{Kind: sessionQueueState, Path: sessionPath, Version: d.From}
+		}
+		if d.Data != nil {
+			var doc sessionQueueDoc
+			if err := json.Unmarshal(d.Data, &doc); err != nil {
+				return nil, fmt.Errorf("%s: %w", sessionPath, err)
+			}
+			for _, row := range doc.Items {
+				scanItem(row.Item)
+			}
+			for _, row := range doc.Later {
+				scanItem(row.Item)
 			}
 		}
 	}

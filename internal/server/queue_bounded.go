@@ -36,6 +36,7 @@ func readQueueBinding(run string) (queueReadBinding, error) {
 }
 
 func cloneQueueItem(it queueItem) queueItem {
+	it.Images = slices.Clone(it.Images)
 	if it.Origin != nil {
 		v := *it.Origin
 		it.Origin = &v
@@ -243,6 +244,13 @@ func previewQueueItem(it queueItem, preview *queuePreviewStrings) queuePreviewIt
 	v := queuePreviewItem{queueItem: cloneQueueItem(it)}
 	clip := func(s *string, field string) { previewQueueString(s, field, &v.TruncatedFields, preview) }
 	clip(&v.Text, "text")
+	var imageTruncated []string
+	for i := range v.Images {
+		previewQueueString(&v.Images[i], "images", &imageTruncated, preview)
+	}
+	if len(imageTruncated) > 0 {
+		v.TruncatedFields = append(v.TruncatedFields, "images")
+	}
 	clip(&v.Source, "source")
 	clip(&v.DeliveryUnknown, "deliveryUnknown")
 	if v.Native != nil {

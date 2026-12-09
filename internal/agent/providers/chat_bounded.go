@@ -6,7 +6,10 @@ import "strings"
 // block indexing, without cleaning/clipping a body that isn't on the page.
 // The ordinary ChatRecord projection remains unchanged.
 func ChatUserTextWanted(text string) bool {
-	return text != "" && !isHarnessInjectedUserText(text) && !strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
+	if text == "" || isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md") {
+		return false
+	}
+	return UnwrapPastedContent(text) != ""
 }
 
 // ChatClaudeLocalCommandWanted reports whether a filtered Claude user text

@@ -137,17 +137,27 @@ func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
 	if json.Unmarshal(line, &o) != nil {
 		return false, false
 	}
+	match := func(c any) (bool, bool) {
+		raw, hasImage := promptContent(c)
+		isHarness := isHarnessInjectedUserText(raw)
+		got := raw
+		if !isHarness && raw != "" {
+			got = strings.TrimSpace(UnwrapPastedContent(raw))
+		}
+		wasWrapped := !isHarness && got != raw && strings.Contains(raw, pastedContentOpenPrefix)
+		exactMatch := want != "" && !isHarness && (got == want || (hasImage && stripLeadingImageChipsPrompt(got) == want))
+		userTyped := !isHarness && (typed(got) || (wasWrapped && got != "")) || hasImage
+		return exactMatch, userTyped
+	}
 	switch {
 	case o.Type == "attachment" && o.Attachment.Type == "queued_command":
 		a := o.Attachment
 		if a.CommandMode == "prompt" && a.Origin.Kind == "human" {
-			got := promptText(a.Prompt)
-			return got == want, typed(got)
+			return match(a.Prompt)
 		}
 	case o.Type == "user" && o.Message.Role == "user":
-		got := promptText(o.Message.Content)
-		exact = got == want
-		anyUser = !o.IsMeta && !o.IsCompactSummary && (o.Origin.Kind == "" || o.Origin.Kind == "human") && typed(got)
+		exact, userTyped := match(o.Message.Content)
+		anyUser = !o.IsMeta && !o.IsCompactSummary && (o.Origin.Kind == "" || o.Origin.Kind == "human") && userTyped
 		return exact, anyUser
 	}
 	return false, false
@@ -160,6 +170,17 @@ func claudeTyped(line []byte, _ string) bool {
 
 func typed(text string) bool {
 	return text != "" && !strings.HasPrefix(text, "<") && !strings.HasPrefix(text, "[Request interrupted")
+}
+
+func stripLeadingImageChipsPrompt(s string) string {
+	for {
+		trimmed := strings.TrimSpace(s)
+		loc := leadingImageChipRe.FindStringIndex(trimmed)
+		if loc == nil {
+			return trimmed
+		}
+		s = trimmed[loc[1]:]
+	}
 }
 
 func codexTyped(line []byte, _ string) bool {
@@ -183,6 +204,9 @@ func codexTyped(line []byte, _ string) bool {
 		if c.Type == "text" && strings.TrimSpace(c.Text) != "" {
 			return true
 		}
+		if c.Type == "image" || c.Type == "local_image" || c.Type == "input_image" {
+			return true
+		}
 	}
 	return false
 }
@@ -202,6 +226,9 @@ func CodexSawPrompt(path string, offset int64, text string) (seen bool, next int
 }
 
 func codexSawPrompt(line []byte, want string) bool {
+	if want == "" {
+		return false
+	}
 	var o struct {
 		Type    string `json:"type"`
 		Payload struct {
@@ -216,13 +243,24 @@ func codexSawPrompt(line []byte, want string) bool {
 	if json.Unmarshal(line, &o) != nil || o.Type != "response_item" || o.Payload.Type != "message" || o.Payload.Role != "user" {
 		return false
 	}
+	content := o.Payload.Content
+	blockType := func(k int) string { return content[k].Type }
+	blockText := func(k int) string { return content[k].Text }
 	var parts []string
-	for _, c := range o.Payload.Content {
-		if c.Type == "input_text" {
-			parts = append(parts, c.Text)
+	for i := range content {
+		if content[i].Type != "input_text" {
+			continue
 		}
+		if IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
+			continue
+		}
+		parts = append(parts, content[i].Text)
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n")) == want
+	raw := strings.TrimSpace(strings.Join(parts, "\n"))
+	if isHarnessInjectedUserText(raw) {
+		return false
+	}
+	return strings.TrimSpace(UnwrapPastedContent(raw)) == want
 }
 
 var (
@@ -389,22 +427,30 @@ func sawPrompt(line []byte, want string) bool {
 	return exact
 }
 
-// promptText is a message content (a string or text blocks) as one trimmed
-// string.
-func promptText(c any) string {
+// promptContent returns a message content's trimmed text and whether it
+// includes any native image blocks.
+func promptContent(c any) (string, bool) {
 	switch v := c.(type) {
 	case string:
-		return strings.TrimSpace(v)
+		return strings.TrimSpace(v), false
 	case []any:
 		var parts []string
+		hasImage := false
 		for _, b := range v {
-			if m, ok := b.(map[string]any); ok && m["type"] == "text" {
+			m, ok := b.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch m["type"] {
+			case "text":
 				if s, ok := m["text"].(string); ok {
 					parts = append(parts, s)
 				}
+			case "image":
+				hasImage = true
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, "\n"))
+		return strings.TrimSpace(strings.Join(parts, "\n")), hasImage
 	}
-	return ""
+	return "", false
 }

@@ -1440,12 +1440,25 @@ func codexDecodeChunks(raw codexRawJSON) ([]codexContentChunk, error) {
 }
 
 func codexContentText(chunks []codexContentChunk) string {
+	return codexContentTextFor(chunks, false)
+}
+
+func codexUserContentText(chunks []codexContentChunk) string {
+	return codexContentTextFor(chunks, true)
+}
+
+func codexContentTextFor(chunks []codexContentChunk, stripImageFraming bool) string {
 	var first string
 	var parts []string
-	for _, chunk := range chunks {
+	blockType := func(k int) string { return chunks[k].Type }
+	blockText := func(k int) string { return chunks[k].Text }
+	for i, chunk := range chunks {
 		switch chunk.Type {
 		case "input_text", "output_text", "text", "Text":
 			if chunk.Text == "" {
+				continue
+			}
+			if stripImageFraming && IsCodexImageFramingBlock(i, len(chunks), blockType, blockText) {
 				continue
 			}
 			if parts == nil {
@@ -2130,8 +2143,17 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			if role == "" {
 				role = msg.Author + " → " + msg.Recipient
 			}
-			text := codexContentText(chunks)
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: text, NativeID: msg.ID})
+			var text string
+			if role == "user" {
+				text = codexUserContentText(chunks)
+			} else {
+				text = codexContentText(chunks)
+			}
+			entryText := text
+			if role == "user" && !isCodexHarnessUserText(text) && text != "" {
+				entryText = UnwrapPastedContent(text)
+			}
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: entryText, NativeID: msg.ID})
 			if role == "user" {
 				trimmed := strings.TrimSpace(text)
 				switch {
@@ -2819,8 +2841,17 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			if role == "" {
 				role = str(p["author"]) + " → " + str(p["recipient"])
 			}
-			text := contentText(p["content"])
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: text, NativeID: messageID})
+			var text string
+			if role == "user" {
+				text = codexUserContentTextAny(p["content"])
+			} else {
+				text = contentText(p["content"])
+			}
+			entryText := text
+			if role == "user" && !isCodexHarnessUserText(text) && text != "" {
+				entryText = UnwrapPastedContent(text)
+			}
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: entryText, NativeID: messageID})
 			if role == "user" {
 				trimmed := strings.TrimSpace(text)
 				switch {
@@ -3198,11 +3229,25 @@ func codexRulesChunks(chunks []codexContentChunk, at time.Time) *model.CodexRule
 }
 
 func contentText(v any) string {
+	return contentTextFor(v, false)
+}
+
+func codexUserContentTextAny(v any) string {
+	return contentTextFor(v, true)
+}
+
+func contentTextFor(v any, stripImageFraming bool) string {
+	chunks := arr(v)
 	var parts []string
-	for _, chunk := range arr(v) {
+	blockType := func(k int) string { return str(obj(chunks[k])["type"]) }
+	blockText := func(k int) string { return str(obj(chunks[k])["text"]) }
+	for i, chunk := range chunks {
 		c := obj(chunk)
 		switch str(c["type"]) {
 		case "input_text", "output_text", "text", "Text":
+			if stripImageFraming && IsCodexImageFramingBlock(i, len(chunks), blockType, blockText) {
+				continue
+			}
 			if t := str(c["text"]); t != "" {
 				parts = append(parts, t)
 			}

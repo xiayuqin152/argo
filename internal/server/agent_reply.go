@@ -397,6 +397,28 @@ func (s *Server) writeNoHook(c noHookCLI, id string, data []byte, user bool, sta
 	return write()
 }
 
+// writeNoHookFollowup writes an additional paste part (subsequent image or text
+// after an earlier image paste) into a no-hook CLI while preserving post-paste
+// refusal semantics (errAgentWaitingEnter omits notSent).
+func (s *Server) writeNoHookFollowup(c noHookCLI, id string, data []byte, user bool) error {
+	write := func() error {
+		if c.managed != nil {
+			return s.writeAgentInput(*c.managed, data, user)
+		}
+		return s.PTY.InputOrigin(id, data, user)
+	}
+	if c.byHand && c.kind == "" {
+		if s.dialogOnScreen(id, c.engine) {
+			return refusal{msg: fmt.Sprintf("%s 的画面上有对话框，%s", c.name, stageText(errAgentWaitingEnter)), stage: errAgentWaitingEnter, dialog: true}
+		}
+		return write()
+	}
+	if why := s.noHookWaitFor(c.kind, c.name, id, true, true); why != "" {
+		return refusal{msg: why + "，" + stageText(errAgentWaitingEnter), stage: errAgentWaitingEnter, dialog: s.noHookDialog(c, id)}
+	}
+	return write()
+}
+
 // noHookDialog reports what kept c's write back was a dialog on its screen
 // (its own recogniser or any CLI's dialog shape), not an unread screen or a
 // box Loom does not see: only then is it the page's 「dialog」 (BG205-01).

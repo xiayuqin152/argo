@@ -78,6 +78,7 @@ var (
 type queueItem struct {
 	ID      string    `json:"id"`
 	Text    string    `json:"text"`
+	Images  []string  `json:"images,omitempty"`
 	Submit  bool      `json:"submit"`           // press Enter after the paste
 	Source  string    `json:"source,omitempty"` // reference | note | drop | fork | composer | …
 	Created time.Time `json:"created"`
@@ -776,14 +777,47 @@ func cleanQueueText(text string) string {
 }
 
 func checkQueueText(text string) (string, error) {
+	return checkQueueTextFor(text, false)
+}
+
+func checkQueueTextFor(text string, hasImages bool) (string, error) {
 	text = cleanQueueText(text)
-	if strings.TrimSpace(text) == "" {
-		return "", invalid("消息内容为空")
-	}
 	if len(text) > queueMaxText {
 		return "", invalid("消息超过 256 KiB")
 	}
+	if strings.TrimSpace(text) == "" {
+		if hasImages {
+			return "", nil
+		}
+		return "", invalid("消息内容为空")
+	}
 	return text, nil
+}
+
+const queueMaxImagePath = 4096
+
+func checkQueueImages(images []string) ([]string, error) {
+	if len(images) == 0 {
+		return nil, nil
+	}
+	if len(images) > uploadMaxFiles {
+		return nil, invalid("一次最多附带 %d 张图片", uploadMaxFiles)
+	}
+	out := make([]string, len(images))
+	for i, p := range images {
+		if !utf8.ValidString(p) || p == "" || strings.TrimSpace(p) == "" {
+			return nil, invalid("图片路径为空或不是有效 UTF-8")
+		}
+		if len(p) > queueMaxImagePath {
+			return nil, invalid("图片路径超过 %d 字节", queueMaxImagePath)
+		}
+		if strings.ContainsFunc(p, func(r rune) bool { return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) }) ||
+			strings.Contains(p, pasteStart) || strings.Contains(p, pasteEnd) {
+			return nil, invalid("图片路径包含非法控制字符")
+		}
+		out[i] = p
+	}
+	return out, nil
 }
 
 // checkSource keeps the label short and printable.
@@ -1222,7 +1256,8 @@ type DeliverOptions struct {
 	legacyAttemptID string
 	// MaxPending bounds Agent-originated additions under the queue lock.
 	MaxPending int
-	Submit     bool   // press Enter after the paste (a complete instruction)
+	Images     []string // native image paths pasted separately before Text
+	Submit     bool     // press Enter after the paste (a complete instruction)
 	Source     string // label shown in the queue: reference, note, drop, fork, composer…
 	// When is "auto" (default: deliver now unless the Agent is working or
 	// messages are already queued, else queue), "queue" (always queue),
@@ -1276,7 +1311,7 @@ func (h *queueHub) checkDeliverLocked(run string, q *runQueue, t target, opt Del
 			return DeliverResult{}, false, err
 		}
 		if found {
-			return row.attemptResult(h.view(run, q, t), opt.attempt.normalizedText), true, nil
+			return row.attemptResultMeta(h.view(run, q, t), opt.attempt), true, nil
 		}
 		if err := q.queueAttemptRoom(opt.attempt); err != nil {
 			return DeliverResult{}, false, err
@@ -1308,10 +1343,14 @@ func (h *queueHub) checkDeliverLocked(run string, q *runQueue, t target, opt Del
 // cleaned and pasted as one bracketed paste.
 func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, error) {
 	h := s.queue
+	images, err := checkQueueImages(opt.Images)
+	if err != nil {
+		return DeliverResult{}, markNotSent(err)
+	}
 	if opt.Readonly {
 		text = handoff.DiscussPrefix + text
 	}
-	text, err := checkQueueText(text)
+	text, err = checkQueueTextFor(text, len(images) > 0)
 	if err != nil {
 		return DeliverResult{}, markNotSent(err)
 	}
@@ -1353,7 +1392,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return DeliverResult{}, targetErr
 			}
 			q.mu.Lock()
-			res := row.attemptResult(h.view(run, q, t), opt.attempt.normalizedText)
+			res := row.attemptResultMeta(h.view(run, q, t), opt.attempt)
 			q.mu.Unlock()
 			return res, nil
 		}
@@ -1379,7 +1418,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		if id == "" {
 			id = queueID()
 		}
-		it := queueItem{ID: id, Text: text, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC(), NotBefore: opt.NotBefore.UTC()}
+		it := queueItem{ID: id, Text: text, Images: images, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC(), NotBefore: opt.NotBefore.UTC()}
 		q.mu.Lock()
 		if q.switchingModel {
 			q.mu.Unlock()
@@ -1439,7 +1478,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	if id == "" {
 		id = queueID()
 	}
-	it := queueItem{ID: id, Text: text, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC()}
+	it := queueItem{ID: id, Text: text, Images: images, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC()}
 	nativeChanged := false
 	q.mu.Lock()
 	if q.switchingModel {
@@ -1686,7 +1725,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return res, lookupErr
 			}
 			if found {
-				res = row.attemptResult(h.view(run, q, t), opt.attempt.normalizedText)
+				res = row.attemptResultMeta(h.view(run, q, t), opt.attempt)
 				if !res.Delivered && res.Note == "" {
 					res.Note = prevNote
 				}

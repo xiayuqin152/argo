@@ -687,15 +687,68 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 			return markNotSent(err)
 		}
 	}
-	if err = h.s.writeAgentInput(t.info, bracketedPaste(it.Text), true); err != nil {
-		return err
+	chipCount := 0
+	if len(it.Images) > 0 && (t.engine == "claude" || t.engine == "codex") && termID != "" {
+		if screen, serr := resumeScreen(h.s, termID); serr == nil {
+			chipCount = providers.CountComposerImageChips(t.engine, screen.Lines)
+		}
 	}
-	// A later identity or Enter refusal must not replay this successful paste.
-	pasted = true
+	recheckAfterPaste := func() error {
+		// Mid-paste (more images or text remain): any dialog aborts without
+		// falsely marking the incomplete paste as errPasted (ready for Enter).
+		if perm, dialog := h.screenDialogBlock(t, hooked, false); perm || dialog {
+			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
+		}
+		if it.Target != nil {
+			if err := h.checkIdentity(t, it); err != nil {
+				return markMaybeSent(err)
+			}
+		}
+		return nil
+	}
+	for _, img := range it.Images {
+		if pasted {
+			if err = recheckAfterPaste(); err != nil {
+				return err
+			}
+		}
+		if err = h.s.writeAgentInput(t.info, bracketedPaste(img+" "), true); err != nil {
+			if pasted {
+				return markMaybeSent(err)
+			}
+			return err
+		}
+		// A later image, text, identity, or Enter failure must not replay earlier pastes.
+		pasted = true
+		var ok bool
+		chipCount, ok = h.s.waitImagePaste(termID, t.engine, chipCount)
+		if !ok {
+			return markMaybeSent(errors.New("Argo 正在退出"))
+		}
+	}
+	if it.Text != "" {
+		if pasted {
+			if err = recheckAfterPaste(); err != nil {
+				return err
+			}
+		}
+		if err = h.s.writeAgentInput(t.info, bracketedPaste(it.Text), true); err != nil {
+			if pasted {
+				return markMaybeSent(err)
+			}
+			return err
+		}
+		// A later identity or Enter refusal must not replay this successful paste.
+		pasted = true
+	}
 	if it.Submit {
 		time.Sleep(h.s.timing.enterDelay(t.engine))
 		if noHooks(t.engine) {
-			if wait := h.s.noHookEnterWait(t.prompt, t.name, termID, it.Text); wait != "" {
+			draft := it.Text
+			if draft == "" && len(it.Images) > 0 {
+				draft = it.Images[len(it.Images)-1]
+			}
+			if wait := h.s.noHookEnterWait(t.prompt, t.name, termID, draft); wait != "" {
 				return markMaybeSent(errNoEnter{msg: wait + "；在终端里处理后自己按回车"})
 			}
 		}
@@ -715,7 +768,7 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
 			return markMaybeSent(err)
 		}
-		if t.engine == "codex" && isCodexClearCommand(it.Text) {
+		if t.engine == "codex" && len(it.Images) == 0 && isCodexClearCommand(it.Text) {
 			session := t.session
 			if session == "" && t.manifest.ID != "" {
 				session = providers.LiveCodexThread(t.manifest)
@@ -733,6 +786,42 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 	return nil
 }
 
+// waitImagePaste pauses after pasting a native image path into a CLI so async
+// disk reads render an [Image #N] chip before the next image, text, or Enter.
+// Exits immediately once the chip count increases or a dialog takes the screen;
+// returns ok=false if the server is shutting down.
+func (s *Server) waitImagePaste(termID, engine string, beforeCount int) (int, bool) {
+	if !s.sleep(s.timing.ImagePasteGap) {
+		return beforeCount + 1, false
+	}
+	if (engine != "claude" && engine != "codex") || termID == "" {
+		return beforeCount + 1, true
+	}
+	deadline := time.Now().Add(s.timing.ImagePasteSettle)
+	for {
+		screen, err := resumeScreen(s, termID)
+		if err != nil {
+			return beforeCount + 1, true
+		}
+		if providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
+			return beforeCount, true
+		}
+		if n := providers.CountComposerImageChips(engine, screen.Lines); n > beforeCount {
+			return n, true
+		}
+		if !time.Now().Before(deadline) {
+			return beforeCount + 1, true
+		}
+		wait := 25 * time.Millisecond
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if wait > 0 && !s.sleep(wait) {
+			return beforeCount + 1, false
+		}
+	}
+}
+
 // notePlaceholder records the placeholder a folded paste got, at the first
 // look that sees the box holding only it.
 func (h *queueHub) notePlaceholder(t target, it *queueItem) {
@@ -746,7 +835,7 @@ func (h *queueHub) notePlaceholder(t target, it *queueItem) {
 	if providers.ClaudePermissionShown(screen.Lines) || providers.DialogShown(t.engine, screen.Lines) {
 		return
 	}
-	it.Pasted.Placeholder = providers.PastePlaceholder(t.engine, screen.Lines, it.Text)
+	it.Pasted.Placeholder = providers.PastePlaceholderWithImages(t.engine, screen.Lines, it.Text, len(it.Images))
 }
 
 // enterPasted is 「发送（回车）」 of the pasted head it: only the Enter its
@@ -826,7 +915,7 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	screen, err := resumeScreen(h.s, t.info.ID)
 	state := providers.PasteUnknown
 	if err == nil {
-		state = providers.PastedInBox(t.engine, screen.Lines, it.Text, it.Pasted.Placeholder)
+		state = providers.PastedInBoxWithImages(t.engine, screen.Lines, it.Text, it.Pasted.Placeholder, len(it.Images))
 	}
 	switch state {
 	case providers.PasteExact:

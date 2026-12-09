@@ -138,7 +138,7 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 	if it.Native != nil {
 		return true, false, markNotSent(errHeld{nativeReadOnly})
 	}
-	if !it.Submit || h.s.Native == nil || t.engine != "codex" || nativeHold(t) != "" {
+	if !it.Submit || len(it.Images) > 0 || h.s.Native == nil || t.engine != "codex" || nativeHold(t) != "" {
 		return false, false, nil
 	}
 	if why := q.nativeUnknownHold(); why != "" {

@@ -346,3 +346,30 @@ func TestPromptTextHarnessRejectionAndPastedTags(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexPairedImageFramingInSessionIndexAndNavigation(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	id := "0199aaaa-0000-7000-8000-000000000099"
+	path := filepath.Join(home, ".codex", "sessions", "2026", "12", "09", "rollout-"+id+".jsonl")
+	writeFile(t, path, ""+
+		`{"type":"session_meta","payload":{"id":"`+id+`","cwd":"/p"}}`+"\n"+
+		`{"type":"response_item","timestamp":"2026-12-09T01:00:00Z","payload":{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"<image name=[Image #1] path=\"/tmp/a.png\">"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="},{"type":"input_text","text":"</image>"},{"type":"input_text","text":"修复登录超时"}]}}`+"\n"+
+		`{"type":"response_item","timestamp":"2026-12-09T01:00:01Z","payload":{"type":"message","id":"m2","role":"user","content":[{"type":"input_text","text":"<image name=[Image #2] path=\"/tmp/b.png\">"},{"type":"local_image","path":"/tmp/b.png"},{"type":"input_text","text":"</image>"}]}}`+"\n"+
+		`{"type":"response_item","timestamp":"2026-12-09T01:00:02Z","payload":{"type":"message","id":"a1","role":"assistant","content":[{"type":"output_text","text":"已定位原因"}]}}`+"\n")
+
+	list, err := ix.List(context.Background(), "")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v err=%v", list, err)
+	}
+	if list[0].FirstPrompt != "修复登录超时" || list[0].RecentPrompt != "修复登录超时" || list[0].FirstReply != "已定位原因" {
+		t.Fatalf("codex paired image framing leaked into session index: %+v", list[0])
+	}
+
+	_, items, err := ReadChatNavigation(context.Background(), "codex", path, 0, true, "", "user")
+	if err != nil {
+		t.Fatalf("ReadChatNavigation: %v", err)
+	}
+	if len(items) != 1 || items[0].Text != "修复登录超时" {
+		t.Fatalf("ReadChatNavigation codex user items = %+v, want single clean item", items)
+	}
+}

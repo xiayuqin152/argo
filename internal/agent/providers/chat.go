@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"loom/internal/agent/model"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -252,15 +253,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 			}
 			content := arr(p["content"])
 			if role == "user" {
-				var texts []string
-				for _, c := range content {
-					b := obj(c)
-					switch str(b["type"]) {
-					case "input_text", "output_text":
-						texts = append(texts, str(b["text"]))
-					}
-				}
-				if isFilteredChatUserText(strings.Join(texts, "\n")) {
+				if isFilteredChatUserText(strings.Join(codexMessageTexts(content, role), "\n")) {
 					return "", nil, false
 				}
 			}
@@ -428,6 +421,67 @@ func extractCodexChatImage(blocks []any, index int, allowGenericImage bool) (str
 	return "", nil, false
 }
 
+var codexImageOpenTagRe = regexp.MustCompile(`^<image(?:\s[^>]*)?>$`)
+
+// IsCodexImageBlockType reports whether a Codex content block type is a native
+// image block wrapped by synthetic <image ...> / </image> input_text markers.
+func IsCodexImageBlockType(blockType string) bool {
+	return blockType == "input_image" || blockType == "local_image"
+}
+
+// IsCodexImageOpenTag reports whether text is Codex's synthetic <image ...>
+// framing block immediately preceding an input_image/local_image block.
+func IsCodexImageOpenTag(text string) bool {
+	t := strings.TrimSpace(text)
+	if !strings.HasPrefix(t, "<image") || !strings.HasSuffix(t, ">") {
+		return false
+	}
+	return codexImageOpenTagRe.MatchString(t)
+}
+
+// IsCodexImageCloseTag reports whether text is Codex's synthetic </image>
+// framing block immediately following an input_image/local_image block.
+func IsCodexImageCloseTag(text string) bool {
+	return strings.TrimSpace(text) == "</image>"
+}
+
+// IsCodexImageFramingBlock reports whether index i in a Codex user message
+// content slice is a paired synthetic <image ...> or </image> input_text block
+// immediately wrapping an input_image/local_image block.
+func IsCodexImageFramingBlock(i, n int, blockType func(int) string, blockText func(int) string) bool {
+	if blockType(i) != "input_text" {
+		return false
+	}
+	if i+1 < n && IsCodexImageOpenTag(blockText(i)) && IsCodexImageBlockType(blockType(i+1)) {
+		return true
+	}
+	if i >= 2 && IsCodexImageCloseTag(blockText(i)) && IsCodexImageBlockType(blockType(i-1)) && blockType(i-2) == "input_text" && IsCodexImageOpenTag(blockText(i-2)) {
+		return true
+	}
+	return false
+}
+
+// codexMessageTexts extracts text blocks from a Codex response_item message.
+// For user messages, it excludes Codex's synthetic <image ...> and </image>
+// input_text framing blocks immediately wrapping an input_image or local_image
+// block, while preserving standalone user text that has no sibling image block.
+func codexMessageTexts(content []any, role string) []string {
+	var texts []string
+	blockType := func(k int) string { return str(obj(content[k])["type"]) }
+	blockText := func(k int) string { return str(obj(content[k])["text"]) }
+	for i := 0; i < len(content); i++ {
+		t := blockType(i)
+		switch t {
+		case "input_text", "output_text":
+			if role == "user" && IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
+				continue
+			}
+			texts = append(texts, blockText(i))
+		}
+	}
+	return texts
+}
+
 func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int) []ChatItem {
 	o := obj(record)
 	recordCwd := chatCWD(o)
@@ -455,12 +509,25 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		items = append(items, item)
 	}
 	user := func(id, text string, imgs []ChatImage) {
-		if !isFilteredChatUserText(text) {
-			add(id, "message", "user", text, "", "", "", imgs)
+		if isFilteredChatUserText(text) {
+			return
 		}
+		if text != "" {
+			text = UnwrapPastedContent(text)
+		}
+		if text == "" && len(imgs) == 0 {
+			return
+		}
+		add(id, "message", "user", text, "", "", "", imgs)
 	}
 	claudeUser := func(id, text string, imgs []ChatImage) {
 		if !isFilteredChatUserText(text) {
+			if text != "" {
+				text = UnwrapPastedContent(text)
+			}
+			if text == "" && len(imgs) == 0 {
+				return
+			}
 			add(id, "message", "user", text, "", "", "", imgs)
 			return
 		}
@@ -599,13 +666,12 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				if role != "user" && role != "assistant" {
 					return nil
 				}
-				var texts []string
+				content := arr(p["content"])
+				texts := codexMessageTexts(content, role)
 				var imgs []ChatImage
-				for _, c := range arr(p["content"]) {
+				for _, c := range content {
 					b := obj(c)
 					switch str(b["type"]) {
-					case "input_text", "output_text":
-						texts = append(texts, str(b["text"]))
 					case "input_image", "local_image":
 						if img, ok := codexBlockChatImage(b, len(imgs), false); ok {
 							imgs = append(imgs, img)

@@ -39,6 +39,13 @@ var claudePastedText = regexp.MustCompile(`\[Pasted text #\d+ \+(\d+) lines\]`)
 // told by its placeholder: placeholder is the one this paste got (from
 // PastePlaceholder); another paste of as many lines has another number.
 func PastedInBox(engine string, lines []string, text, placeholder string) PasteState {
+	return PastedInBoxWithImages(engine, lines, text, placeholder, 0)
+}
+
+// PastedInBoxWithImages is PastedInBox for a message that also pasted
+// imageCount native images ahead of text (rendering leading [Image #N] chips
+// in Claude Code's input box).
+func PastedInBoxWithImages(engine string, lines []string, text, placeholder string, imageCount int) PasteState {
 	if engine != "claude" || ClaudePermissionShown(lines) {
 		return PasteUnknown
 	}
@@ -46,6 +53,47 @@ func PastedInBox(engine string, lines []string, text, placeholder string) PasteS
 	if !ok {
 		return PasteUnknown
 	}
+	if squash(raw) == "" {
+		return PasteGone
+	}
+	if imageCount <= 0 {
+		return matchPastedText(raw, text, placeholder)
+	}
+	restRaw, peeled := peelLeadingImageChips(raw, imageCount)
+	restBox := squash(restRaw)
+	if squash(text) == "" {
+		if peeled == imageCount && restBox == "" {
+			return PasteExact
+		}
+		if peeled == 0 && !composerImageChipRe.MatchString(raw) {
+			return PasteGone
+		}
+		return PasteEdited
+	}
+	textState := matchPastedText(restRaw, text, placeholder)
+	if peeled == imageCount {
+		if textState == PasteGone {
+			return PasteEdited
+		}
+		return textState
+	}
+	switch textState {
+	case PasteExact, PasteEdited:
+		return PasteEdited
+	case PasteUnverified:
+		if peeled == 0 && !composerImageChipRe.MatchString(raw) {
+			return PasteGone
+		}
+		return PasteEdited
+	default:
+		if peeled > 0 {
+			return PasteEdited
+		}
+		return PasteGone
+	}
+}
+
+func matchPastedText(raw, text, placeholder string) PasteState {
 	box := squash(raw)
 	if box == "" {
 		return PasteGone
@@ -74,12 +122,25 @@ func PastedInBox(engine string, lines []string, text, placeholder string) PasteS
 // box holds that paste and nothing else ("" otherwise): read right after the
 // paste, it tells this paste from a later one of as many lines.
 func PastePlaceholder(engine string, lines []string, text string) string {
+	return PastePlaceholderWithImages(engine, lines, text, 0)
+}
+
+// PastePlaceholderWithImages is PastePlaceholder for a message carrying
+// imageCount leading [Image #N] chips ahead of the folded text paste.
+func PastePlaceholderWithImages(engine string, lines []string, text string, imageCount int) string {
 	if engine != "claude" || ClaudePermissionShown(lines) {
 		return ""
 	}
 	raw, ok := claudeInputBox(lines)
 	if !ok {
 		return ""
+	}
+	if imageCount > 0 {
+		var peeled int
+		raw, peeled = peelLeadingImageChips(raw, imageCount)
+		if peeled != imageCount {
+			return ""
+		}
 	}
 	if m := foldedPastes(raw, text); len(m) == 1 && squash(raw) == squash(m[0]) {
 		return m[0]

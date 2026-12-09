@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -1401,14 +1400,19 @@ func replyPreviewWire(isStr bool, strVal string, blocks []indexTextBlock) string
 	return ""
 }
 
-func contentTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+func codexUserContentTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
 	if isStr {
 		return strVal
 	}
 	var parts []string
+	blockType := func(k int) string { return blocks[k].Type }
+	blockText := func(k int) string { return blocks[k].Text }
 	for i := range blocks {
 		switch blocks[i].Type {
 		case "text", "input_text", "output_text":
+			if providers.IsCodexImageFramingBlock(i, len(blocks), blockType, blockText) {
+				continue
+			}
 			if blocks[i].Text != "" {
 				parts = append(parts, blocks[i].Text)
 			}
@@ -1733,7 +1737,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		if p.Role != "user" {
 			return true
 		}
-		text, ok := promptText(contentTextWire(isStr, strVal, blocks))
+		text, ok := promptText(codexUserContentTextWire(isStr, strVal, blocks))
 		if !ok {
 			return true
 		}
@@ -2027,7 +2031,7 @@ func parseCodex(st *fileState, o map[string]any) {
 		if str(p["role"]) != "user" {
 			return
 		}
-		text, ok := promptText(contentText(p["content"]))
+		text, ok := promptText(codexUserContentText(p["content"]))
 		if !ok {
 			return
 		}
@@ -2124,11 +2128,10 @@ func noteOrigin(st *fileState, engine, origin string) {
 	}
 }
 
-var pastedContentTagRe = regexp.MustCompile(`</?pasted_content(?:\s[^<>]*)?>`)
-
 // stripLeadingPastedTags slices off leading <pasted_content...> and
 // </pasted_content...> wrappers (plus intervening ASCII whitespace) in O(tag)
-// without matching tags like <pasted_content_extra>.
+// without matching tags like <pasted_content_extra>. Used as a fallback when a
+// truncated prefix cuts off before the closing tag.
 func stripLeadingPastedTags(s string) string {
 	for {
 		s = strings.TrimLeft(s, " \t\r\n\f\v")
@@ -2171,12 +2174,8 @@ func promptText(raw string) (string, bool) {
 	if trimmed == "" || !providers.ChatUserTextWanted(trimmed) || strings.HasPrefix(trimmed, "Caveat:") || strings.HasPrefix(trimmed, "<permissions instructions>") {
 		return "", false
 	}
-	s := stripLeadingPastedTags(trimmed)
+	s := stripLeadingPastedTags(providers.UnwrapPastedContent(trimmed))
 	text := model.OneLineBounded(s, firstPromptLimit)
-	if strings.Contains(text, "pasted_content") {
-		bounded := model.OneLineBounded(s, firstPromptLimit+128)
-		text = model.OneLineBounded(pastedContentTagRe.ReplaceAllString(bounded, " "), firstPromptLimit)
-	}
 	if text == "" {
 		return "", false
 	}
@@ -2207,16 +2206,21 @@ func replyPreview(v any) string {
 	return ""
 }
 
-func contentText(v any) string {
+func codexUserContentText(v any) string {
 	switch value := v.(type) {
 	case string:
 		return value
 	case []any:
 		var parts []string
-		for _, chunk := range value {
+		blockType := func(k int) string { return str(obj(value[k])["type"]) }
+		blockText := func(k int) string { return str(obj(value[k])["text"]) }
+		for i, chunk := range value {
 			c := obj(chunk)
 			switch str(c["type"]) {
 			case "text", "input_text", "output_text":
+				if providers.IsCodexImageFramingBlock(i, len(value), blockType, blockText) {
+					continue
+				}
 				if t := str(c["text"]); t != "" {
 					parts = append(parts, t)
 				}

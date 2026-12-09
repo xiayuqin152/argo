@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -411,7 +412,8 @@ func TestNativeSourcesDoNotMaskCurrentQueueErrors(t *testing.T) {
 	}{{"future", 409}, {"read-error", 500}} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "future" {
-				if err := os.WriteFile(path, []byte(`{"version":5,"items":[]}`), 0600); err != nil {
+				future := fmt.Sprintf(`{"version":%d,"items":[]}`, sessionQueueState.Current+1)
+				if err := os.WriteFile(path, []byte(future), 0600); err != nil {
 					t.Fatal(err)
 				}
 			} else {
