@@ -145,7 +145,7 @@ const context = createContext({
     vmModules.push(mod);
     return mod;
   };
-  const paneFiles = new Set(['agents.js', 'team.js', 'team-model.js', 'team-board-model.js', 'agent-members-model.js', 'lead-badge-model.js', 'team-workspace.js', 'task-report-comparison.js', 'team-report-search.js']);
+  const paneFiles = new Set(['agents.js', 'team.js', 'team-model.js', 'team-board-model.js', 'team-timeline-model.js', 'agent-members-model.js', 'lead-badge-model.js', 'team-workspace.js', 'task-report-comparison.js', 'team-report-search.js']);
   const url = (file) => process.env.ARGO_TEAM_BASE_WEB && !paneFiles.has(file)
     ? pathToFileURL(resolve(process.env.ARGO_TEAM_BASE_WEB, 'js', file)) : new URL('../js/' + file, import.meta.url);
   const read = (file) => readFile(url(file), 'utf8');
@@ -213,7 +213,7 @@ const context = createContext({
     }),
     keyTerminal: () => null,
   };
-  const real = { './util.js': util };
+  const real = { './util.js': util, './time-text.js': time };
   for (const file of ['agentstate.js', 'usage.js', 'status-words.js', 'agent-insight-model.js',
     'agentplan-model.js', 'changes-model.js', 'effects-model.js', 'ask-model.js', 'env-diff-model.js', 'ime.js', 'focus.js', 'sidebar-model.js', 'linkage.js', 'error-model.js', 'redact.js']) {
     real['./' + file] = await pure(file);
@@ -262,6 +262,7 @@ const context = createContext({
   real['./lead-badge-model.js'] = await load('lead-badge-model.js');
   real['./navigation.js'] = await load('navigation.js');
   real['./team-board-model.js'] = await load('team-board-model.js');
+  real['./team-timeline-model.js'] = await load('team-timeline-model.js');
   real['./team-report-search.js'] = await load('team-report-search.js');
   // Real clipboard writes: team-workspace's copy-id button exercises the
   // production copyText/toast path against the test context's navigator.

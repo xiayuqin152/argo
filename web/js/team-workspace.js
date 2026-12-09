@@ -5,6 +5,7 @@ import { toast } from './ui.js';
 import { copyText } from './clipboard.js';
 import { groupFamilies, teamTreeRows, teamModelGroups, teamRootKey, teamNodeKey, memberLifecycle, taskAsk, reportBadge } from './team-model.js';
 import { normalTeamResult, teamReviewState as reviewStateOf, teamMemberState as stateOf, TEAM_BOARD_LANES, teamBoardLane, teamBoardProgress } from './team-board-model.js';
+import { normalizeTeamLayout, buildTeamTimeline, formatTimelineSpan, formatCompactTokens, formatStepClock, firstTimelineMs } from './team-timeline-model.js';
 import { workerCounts } from './lead-badge-model.js';
 import { activeHostID, workspaceKey } from './host-client.js';
 import { app } from './state.js';
@@ -138,8 +139,12 @@ export function teamMemberById(members, run, id) {
 export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, retainMember = false, fileContext, createReportSearch }) {
   p.teamCollapsed ||= new Set();
   p.teamModelCollapsed ||= new Set();
-  const board = p.teamLayout !== 'list';
-  const byModel = !board && p.teamViewMode === 'model';
+  p.teamTimelineCollapsed ||= new Set();
+  const layoutMode = normalizeTeamLayout(p.teamLayout);
+  const timeline = layoutMode === 'timeline';
+  const board = layoutMode === 'board';
+  const flatOverview = timeline || board;
+  const byModel = !flatOverview && p.teamViewMode === 'model';
   const members = teamMembers(p);
   // Use coverage from the same response as the roster, never stale detail.
   const retention = p.agent?.members ? p.agent.memberRetention : p.detail?.memberRetention;
@@ -156,7 +161,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   const prevWorkspace = findChild(p.body, (el) => el.classList?.contains('team-workspace'));
   const prevColumns = findChild(prevWorkspace, (el) => el.classList?.contains('team-columns'));
   const prevOutline = findChild(prevColumns, (el) => el.dataset?.key === 'team-outline');
-  const previousRows = new Map(prevOutline ? [...prevOutline.querySelectorAll('.team-task, .team-worker-card')].map((el) => [el.dataset.key, el]) : []);
+  const previousRows = new Map(prevOutline ? [...prevOutline.querySelectorAll('.team-task, .team-worker-card, .team-tl-row')].map((el) => [el.dataset.key, el]) : []);
   const member = p.member?.scope === scope && String(p.member.id) === String(p.selected)
     && (!p.member.data || String(p.member.data.id) === String(p.selected)) ? p.member : null;
   const modelOf = (m) => memberModel(String(member?.id) === String(m.id) ? member?.data : null, m, details.get(String(m.id)));
@@ -184,7 +189,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
     const failed = m.task ? ['failed', 'crashed'].includes(m.task.state)
       || m.task.state === 'done' && ['failed', 'protocol_error'].includes(m.task.outcome) : m.status === 'error';
     return filter === 'active' && ['running', 'starting'].includes(life)
-      || filter === 'attention' && (life === 'waiting' || failed || reviewStateOf(m) || board && teamBoardLane(m) === 'attention')
+      || filter === 'attention' && (life === 'waiting' || failed || reviewStateOf(m) || flatOverview && teamBoardLane(m) === 'attention')
       || filter === 'unopened' && normalTeamResult(m) && !opened?.has(JSON.stringify(teamResultKey(activeHostID(), app.wsId, p.run, m)))
       || filter === 'waiting' && life === 'waiting' || filter === 'queued' && life === 'queued'
       || filter === 'blocked' && m.task?.state === 'done' && m.task.outcome === 'blocked' && !m.task.autoPending && !m.task.autoNext
@@ -196,18 +201,18 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   // Consuming a match never removes the row under the keyboard. The next
   // navigation/commit can drop it once focus has left, without selecting B.
   const focused = filter === 'unopened' && p.body.contains(document.activeElement) ? document.activeElement : null;
-  const focusedRow = focused?.closest('.team-task, .team-worker-card')?.dataset.key
-    || focused?.closest('.team-model-group')?.dataset.heldRow;
+  const focusedRow = focused?.closest('.team-task, .team-worker-card, .team-tl-row')?.dataset.key
+    || focused?.closest('.team-model-group, .team-tl-phase')?.dataset.heldRow;
   const lineage = [];
   for (const m of allRows) {
     lineage.length = Math.max(0, m.treeDepth - 1);
     lineage[m.treeDepth - 1] = m;
     const search = query ? teamMemberMatch(m, query, modelOf(m)) : { askMatch: '' };
-    const match = search && matchesState(m) && (board || lifeById.get(m.id) || p.teamHistoryOpen || filtering);
+    const match = search && matchesState(m) && (flatOverview || lifeById.get(m.id) || p.teamHistoryOpen || filtering);
     if (!match && focusedRow !== 'member:' + m.id) continue;
     if (match) matched.add(m.id);
     if (match && search.askMatch) askMatches.set(m.id, search.askMatch);
-    if (byModel || board) continue;
+    if (byModel || flatOverview) continue;
     kept.add(m.id);
     for (let d = m.treeDepth - 2; d >= 0; d--) {
       const ancestor = lineage[d];
@@ -219,7 +224,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   // The resolved tree already has the ancestry needed to hide folded branches.
   let hiddenBelow = collapsed.has(teamRootKey(p.run)) ? 0 : Infinity;
   const rows = allRows.filter((m) => {
-    if (byModel || board) return matched.has(m.id) || focusedRow === 'member:' + m.id;
+    if (byModel || flatOverview) return matched.has(m.id) || focusedRow === 'member:' + m.id;
     if (m.treeDepth > hiddenBelow) return false;
     hiddenBelow = collapsed.has(m.key) ? m.treeDepth : Infinity;
     return kept.has(m.id);
@@ -243,23 +248,24 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   [['all', '全部状态'], ['attention', '需关注'], ['unopened', '待看结果'], ['active', '进行中'], ['waiting', '待回复'], ['blocked', '受阻'], ['failed', '失败'], ['queued', '排队中']]
     .map(([value, label]) => h('option', { value, selected: filter === value }, label)));
   const setLayout = (layout) => {
-    const current = board ? 'board' : 'list';
+    const current = layoutMode;
     if (layout === current) return;
     const outline = p.body.querySelector('[data-key="team-outline"]');
     const positions = p.teamLayoutScroll ||= {};
     positions[current] = { top: outline.scrollTop, left: outline.scrollLeft };
     p.teamLayout = layout;
     p.renderSummary();
-    const next = p.body.querySelector('[data-key="team-outline"]'), saved = positions[layout];
-    if (next && saved) { next.scrollTop = saved.top; next.scrollLeft = saved.left; }
+    const next = p.body.querySelector('[data-key="team-outline"]'), saved = positions[layout] || { top: 0, left: 0 };
+    if (next) { next.scrollTop = saved.top; next.scrollLeft = saved.left; }
   };
   const layoutButton = (layout, label) => h('button.ov-view', { type: 'button', key: 'layout:' + layout,
-    dataset: { key: 'team-layout-' + layout, layout }, 'aria-pressed': String(board === (layout === 'board')),
-    title: layout === 'board' ? '按真实执行状态分列；状态由记录自动更新' : '保留现有层级/模型列表',
+    dataset: { key: 'team-layout-' + layout, layout }, 'aria-pressed': String(layoutMode === layout),
+    title: layout === 'timeline' ? '按并发时间轴与阶段查看各 Agent 进度与耗时'
+      : layout === 'board' ? '按真实执行状态分列；状态由记录自动更新' : '保留现有层级/模型列表',
     onclick: () => setLayout(layout) }, label);
   const layoutSwitch = h('div.ov-view-switch.team-layout-switch', { role: 'group', 'aria-label': '团队视图' },
-    layoutButton('board', '看板'), layoutButton('list', '列表'));
-  const viewMode = h('select.text.team-view-mode', { 'aria-label': '团队任务分类', dataset: { key: 'team-view-mode' }, hidden: board || !!reportSearch,
+    layoutButton('timeline', '时间线'), layoutButton('board', '看板'), layoutButton('list', '列表'));
+  const viewMode = h('select.text.team-view-mode', { 'aria-label': '团队任务分类', dataset: { key: 'team-view-mode' }, hidden: flatOverview || !!reportSearch,
     title: '按层级查看真实父子关系，或按记录的模型分类', onchange: (e) => {
       const outline = p.body.querySelector('[data-key="team-outline"]');
       const top = outline.scrollTop;
@@ -285,8 +291,10 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
         p.body.querySelector('[data-key="' + (p.teamReportSearch ? 'team-report-query' : 'team-search') + '"]')?.focus();
       } }, reportSearch ? '返回任务搜索' : '汇报与文件'),
     stateFilter, viewMode));
-  const list = h('div.team-outline' + (board ? '.team-board-wrap' : ''), { role: board ? 'region' : 'tree',
-    'aria-label': board ? 'worker 执行状态看板' : '任务大纲', dataset: { key: 'team-outline', layout: board ? 'board' : 'list' } });
+  const outlineCls = timeline ? '.team-timeline-wrap' : board ? '.team-board-wrap' : '';
+  const outlineLabel = timeline ? '多 Agent 并发时间线' : board ? 'worker 执行状态看板' : '任务大纲';
+  const list = h('div.team-outline' + outlineCls, { role: flatOverview ? 'region' : 'tree',
+    'aria-label': outlineLabel, dataset: { key: 'team-outline', layout: layoutMode } });
   const navigation = [null];
   const open = (id) => { if (id === null) p.back(); else p.openMember(id, { askQuery: askMatches.has(id) ? query : '' }); };
   const selectedRecord = members.find((r) => String(r.id) === String(p.selected)) || member?.data;
@@ -352,7 +360,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
       askMatch ? h('span.team-task-match', askMatch) : null)]);
     return el;
   };
-  const emptyRows = () => h('p.team-empty', filtering ? '没有匹配任务' : p.loading ? '正在补充团队信息…' : board ? '当前没有执行记录' : '当前没有执行中的任务',
+  const emptyRows = () => h('p.team-empty', filtering ? '没有匹配任务' : p.loading ? '正在补充团队信息…' : flatOverview ? '当前没有执行记录' : '当前没有执行中的任务',
     filtering ? ' ' : null,
     filtering ? h('button.btn.sm', { type: 'button', dataset: { key: 'team-filter-reset' }, onclick: () => {
       p.teamQuery = ''; p.teamStateFilter = 'all';
@@ -366,6 +374,127 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
     list.setAttribute('role', 'region');
     list.setAttribute('aria-label', '汇报与文件搜索');
     list.append(reportSearch.render(fileContext));
+  } else if (timeline) {
+    const nowTick = Math.floor(Date.now() / 1000) * 1000;
+    const tl = buildTeamTimeline({
+      run: p.run, name, detail: p.detail, agent: p.agent, rows,
+      detailsMap: details, lifeById, stateOf, modelOf, ownerOf, now: nowTick,
+    });
+    const navEntries = [null];
+    for (const g of tl.groups) {
+      if (!p.teamTimelineCollapsed.has(g.key)) {
+        for (const it of g.items) navEntries.push(it.m);
+      }
+    }
+    const navigateTimeline = (e, entry) => {
+      const current = navEntries.indexOf(entry);
+      if (current < 0) return false;
+      const at = e.key === 'ArrowDown' ? Math.min(current + 1, navEntries.length - 1)
+        : e.key === 'ArrowUp' ? Math.max(current - 1, 0)
+        : e.key === 'Home' ? 0 : e.key === 'End' ? navEntries.length - 1 : null;
+      if (at === null) return false;
+      e.preventDefault(); focusEntry(navEntries[at]); return true;
+    };
+    const gridlines = () => h('span.team-tl-grid', { 'aria-hidden': 'true' },
+      ...(tl.range.ticks.length ? tl.range.ticks : [{ pct: 0 }, { pct: 25 }, { pct: 50 }, { pct: 75 }, { pct: 100 }]).map(() => h('i')));
+    const leadModel = memberModel(p.detail, p.agent);
+    const leadSelected = p.selected === null;
+    const timelineSelectionVisible = leadSelected || navEntries.some((entry) => entry && isSelected(entry));
+    const leadBarLabel = [tl.leadBar.stateText, tl.leadBar.durationText].filter(Boolean).join(' · ');
+    const leadRow = memoChildren(h('div.team-tl-row.team-tl-lead' + (leadSelected ? '.is-selected' : ''), {
+      key: 'team-lead', role: 'button', tabindex: leadSelected || !timelineSelectionVisible ? '0' : '-1',
+      'aria-label': `Lead · ${name}${leadBarLabel ? '，' + leadBarLabel : ''}${leadSelected ? '，当前已选中' : ''}`,
+      dataset: { key: 'team-lead', selected: leadSelected ? 'true' : 'false' },
+      onclick: () => open(null),
+      onkeydown: (e) => {
+        if (e.isComposing || e.keyCode === 229 || e.target !== e.currentTarget) return;
+        if (navigateTimeline(e, null)) return;
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focusEntry(null); }
+      },
+    }), previousRows.get('team-lead'), JSON.stringify([scope, 'team-lead', 'timeline', name, leadModel, tl.leadBar.leftPct, tl.leadBar.widthPct, leadBarLabel, tl.leadBar.live, tl.range.hasLive]), () => [
+      h('div.team-tl-name',
+        h('span.team-agent-dot', { 'aria-hidden': 'true', dataset: { state: tl.leadBar.live ? 'running' : 'lead' } }),
+        h('span.team-tl-label', 'Lead · ' + name),
+        leadModel && leadModel !== '模型未知' ? h('span.team-tl-model', { title: leadModel }, leadModel) : null),
+      h('div.team-tl-lane',
+        h('div.team-tl-track',
+          gridlines(),
+          h('span.team-agent-bar', {
+            dataset: { state: tl.leadBar.live ? 'lead-live' : 'lead', timed: String(tl.leadBar.hasTime) },
+            style: tl.leadBar.hasTime ? { '--bar-left': `${tl.leadBar.leftPct}%`, '--bar-width': `${tl.leadBar.widthPct}%` } : { width: '100%' },
+            title: leadBarLabel,
+          }, h('span.team-tl-bar-text', leadBarLabel)),
+          tl.range.hasLive ? h('span.team-agent-now', { 'aria-hidden': 'true' }) : null)),
+    ]);
+
+    const axis = h('div.team-tl-axis', { key: 'team-tl-axis' },
+      h('div.team-tl-axis-head', `Workflow / Agent (${rows.length})`),
+      h('div.team-tl-ticks',
+        ...(tl.range.ticks.length
+          ? tl.range.ticks.map((t) => h('span.team-tl-tick' + (t.live ? '.is-now' : ''), t.label))
+          : [h('span.team-tl-tick', '时间轴')])));
+
+    const tlBody = h('div.team-tl-body', { key: 'team-timeline', dataset: { key: 'team-timeline' } }, leadRow);
+    for (const g of tl.groups) {
+      const held = g.items.some((it) => focusedRow === 'member:' + it.id && !matched.has(it.id));
+      const folded = p.teamTimelineCollapsed.has(g.key);
+      tlBody.append(h('button.team-tl-phase', {
+        type: 'button', key: 'phase:' + g.key, 'aria-expanded': String(!folded),
+        dataset: { key: 'phase:' + g.key, ...(held ? { heldRow: focusedRow } : {}) },
+        onclick: () => {
+          if (folded) p.teamTimelineCollapsed.delete(g.key); else p.teamTimelineCollapsed.add(g.key);
+          p.renderSummary();
+        },
+      }, h('span.team-tl-phase-caret', { 'aria-hidden': 'true' }, folded ? '▸' : '▾'),
+      h('span.team-tl-phase-title', g.title),
+      g.meta ? h('span.team-tl-phase-meta', g.meta) : null));
+      if (folded) continue;
+      for (const it of g.items) {
+        const m = it.m, selected = isSelected(m), key = 'member:' + it.id;
+        const askMatch = askMatches.get(it.id) || '';
+        const barSummary = [it.durationText || it.state.text, it.changesCount ? `改 ${it.changesCount} 文件` : '', it.activityText && !it.changesCount ? it.activityText : ''].filter(Boolean).join(' · ');
+        const aria = [it.label, it.state.text, it.durationText, `${it.owner}，模型：${it.model}`, it.activityText, askMatch].filter(Boolean).join('，');
+        const indent = Math.min(3, Math.max(0, (it.treeDepth || 1) - 1)) * 12;
+        const tlRow = memoChildren(h('div.team-tl-row', {
+          key, role: 'button', tabindex: selected ? '0' : '-1',
+          'aria-current': selected ? 'true' : undefined, 'aria-label': aria,
+          dataset: { key, execution: String(m.task?.id || it.id), state: it.barState },
+          title: [it.label, `${it.state.text}${it.durationText ? ' · ' + it.durationText : ''}`, it.activityText].filter(Boolean).join('\n'),
+          onclick: () => open(it.id),
+          onkeydown: (e) => {
+            if (e.isComposing || e.keyCode === 229 || e.target !== e.currentTarget) return;
+            if (navigateTimeline(e, m)) return;
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focusEntry(m); }
+          },
+        }), previousRows.get(key), JSON.stringify([scope, it.id, 'timeline', it.label, it.model, it.owner, it.barState, it.state.text, it.leftPct, it.widthPct, it.hasTime, barSummary, askMatch, indent, tl.range.hasLive]), () => [
+          h('div.team-tl-name', { style: indent ? { paddingInlineStart: `${14 + indent}px` } : undefined },
+            h('span.team-agent-dot', { 'aria-hidden': 'true', dataset: { state: it.barState } }),
+            h('span.team-tl-label', it.label),
+            it.model && it.model !== '模型未知' ? h('span.team-tl-model', { title: it.model }, it.model) : null),
+          h('div.team-tl-lane',
+            h('div.team-tl-track',
+              gridlines(),
+              h('span.team-agent-bar', {
+                dataset: { state: it.barState, timed: String(it.hasTime) },
+                style: it.hasTime ? { '--bar-left': `${it.leftPct}%`, '--bar-width': `${it.widthPct}%` } : { width: '100%' },
+              }, h('span.team-tl-bar-text', barSummary || it.state.text)),
+              askMatch ? h('span.team-task-match.team-tl-match', askMatch) : null,
+              tl.range.hasLive ? h('span.team-agent-now', { 'aria-hidden': 'true' }) : null)),
+        ]);
+        tlBody.append(tlRow);
+      }
+    }
+    if (filtering) list.append(h('div.team-outline-label', { role: 'status', dataset: { key: 'team-match-count' } }, `匹配 ${matched.size} 个任务`));
+    if (tl.stats.totalSpanText || tl.stats.totalTokensText || tl.stats.totalChanges) {
+      list.append(h('div.team-tl-summary', { key: 'team-tl-summary' },
+        tl.stats.doneCount ? h('span.team-count.complete', `✓ ${tl.stats.doneCount} 已完成`) : null,
+        tl.stats.failedCount ? h('span.team-count.failed', `▲ ${tl.stats.failedCount} 失败`) : null,
+        tl.stats.totalSpanText ? h('span.team-tl-stat', `总跨度 ${tl.stats.totalSpanText}`) : null,
+        tl.stats.totalTokensText ? h('span.team-tl-stat', `${tl.stats.totalTokensText} tok`) : null,
+        tl.stats.totalChanges ? h('span.team-tl-stat', `改 ${tl.stats.totalChanges} 文件`) : null));
+    }
+    list.append(axis, tlBody);
+    if (!rows.length) list.append(emptyRows());
   } else if (board) {
     const parentById = new Map(), lineage = [];
     for (const m of allRows) {
@@ -522,12 +651,29 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
     const st = stateOf(selected);
     const ownerText = ownerOf(selected);
     const modelText = modelOf(selected);
+    const detMeta = details.get(String(selected.id));
+    const startMs = firstTimelineMs(rec.started, selected.started, detMeta?.started, selected.task?.started);
+    const endMs = firstTimelineMs(rec.ended, selected.ended, detMeta?.ended, selected.task?.ended);
+    const durText = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+      ? `耗时 ${formatTimelineSpan(endMs - startMs)}`
+      : (Number.isFinite(startMs) ? `开始于 ${formatStepClock(startMs)}` : '');
+    const wfPhase = [rec.workflow || selected.workflow || detMeta?.workflow, rec.phase || selected.phase || detMeta?.phase].filter(Boolean).join(' · ');
+    const tokText = formatCompactTokens(rec.usage || detMeta?.usage || selected.usage);
+    const chCount = Array.isArray(rec.changes) ? rec.changes.length
+      : (typeof detMeta?.changes === 'number' ? detMeta.changes : (typeof selected.changes === 'number' ? selected.changes : 0));
+    const kpiParts = [
+      durText,
+      wfPhase,
+      tokText ? `${tokText} tok` : '',
+      chCount > 0 ? `改 ${chCount} 文件` : '',
+    ].filter(Boolean);
     detail.append(h('div.team-detail-heading', { key: 'team-detail-heading' }, h('h2', titleText),
       h('div.team-detail-meta', h('span.team-task-state.' + st.tone, st.text),
         h('span.team-eyebrow', h('span.team-task-owner', ownerText), ' · ', h('span.team-task-model', modelText)),
         executionID ? h('span.team-detail-id', h('span.team-detail-id-text', executionID),
           h('button.icon-btn.team-id-copy', { type: 'button', title: '复制执行 ID', 'aria-label': `复制执行 ID ${executionID}`,
-            onclick: (e) => { e.stopPropagation(); copyText(executionID, `已复制执行 ID：${executionID}`); } }, icon('copy'))) : null)));
+            onclick: (e) => { e.stopPropagation(); copyText(executionID, `已复制执行 ID：${executionID}`); } }, icon('copy'))) : null),
+      kpiParts.length ? h('div.team-detail-kpis', ...kpiParts.map((text) => h('span.team-detail-kpi', text))) : null));
     if (memberError) detail.append(memberError);
     // Feed summaries remain current even when the full member read fails.
     // Only the response-owned goal, process and result below are retained.
@@ -555,7 +701,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
       h('summary', { dataset: { key: 'round-history-summary:' + selectionKey } }, `历史轮次 · ${olderSorted.length}`),
       ...olderSorted.map((m) => h('button.btn.sm', { type: 'button', key: 'round:' + teamNodeKey(p.run, m.id), dataset: { key: 'round:' + teamNodeKey(p.run, m.id) }, onclick: () => p.openMember(m.id) }, `第 ${m.task.round} 轮 · ${nameOf(m)} · ${stateOf(m).text}`))));
     detail._memberDetail = true;
-    detail._summarySig = JSON.stringify([selectionKey, titleText, st.tone, st.text, ownerText, modelText, executionID, member?.error || '', ask, recentAction, hasHierarchyNote, olderSummary]);
+    detail._summarySig = JSON.stringify([selectionKey, titleText, st.tone, st.text, ownerText, modelText, executionID, kpiParts, member?.error || '', ask, recentAction, hasHierarchyNote, olderSummary]);
   } else if (memberError) detail.append(memberError);
   else detail.append(h('p.team-empty', member?.loading || p.loading ? '正在读取选中成员…' : '选中成员已不在当前团队中'));
   const workspace = h('div.team-workspace', toolbar, h('div.team-columns', list, detail));

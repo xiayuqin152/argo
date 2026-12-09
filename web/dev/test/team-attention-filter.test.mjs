@@ -60,7 +60,7 @@ test('one attention choice combines replies and failures of current families wit
   assert.equal(p.body.querySelector('.team-filters'), filters);
   assert.equal(filters.querySelectorAll('input').length, 1);
   assert.equal(filters.querySelectorAll('select').length, 2, 'state filter and the existing hierarchy/model classifier');
-  assert.equal(filters.querySelectorAll('button').length, 3, 'board/list view switch and the explicit report search entry');
+  assert.equal(filters.querySelectorAll('button').length, 4, 'timeline/board/list view switch and the explicit report search entry');
   assert.equal(byKey(p, 'team-report-mode').textContent, '汇报与文件');
   assert.equal(JSON.stringify(f.card.members), original, 'filtering does not mutate persisted/feed records');
   assert.equal(f.calls.length, calls, 'filtering does not fetch or poll');

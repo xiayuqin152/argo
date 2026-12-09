@@ -998,6 +998,122 @@ func ComposerInputOpen(kind string, lines []string, y int) bool {
 	return true
 }
 
+// ModelSwitchPromptKind classifies a Claude Code `/model <id>` confirmation
+// prompt currently shown at the bottom of the PTY screen.
+type ModelSwitchPromptKind int
+
+const (
+	ModelSwitchPromptNone ModelSwitchPromptKind = iota
+	// ModelSwitchPromptConfirmCache is Claude Code's cache-invalidation prompt
+	// ("Switch model?" / "Yes, switch to <model>" focused / "No, go back"),
+	// safe to confirm with Enter after an explicit user-initiated model switch.
+	ModelSwitchPromptConfirmCache
+	// ModelSwitchPromptHookAsk is a PreModelSwitch hook explicitly asking for
+	// user confirmation; never bypassed automatically.
+	ModelSwitchPromptHookAsk
+	// ModelSwitchPromptConsent is a usage-credits / billing consent prompt;
+	// never confirmed automatically.
+	ModelSwitchPromptConsent
+)
+
+// ClaudeModelSwitchPrompt inspects the active bottom dialog on a Claude Code
+// screen to distinguish the cache re-read confirmation dialog from hook asks,
+// billing consent dialogs, generic permission prompts, and stale scrollback.
+func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
+	// Find the last non-blank row and scan only the active bottom dialog window.
+	lastNonBlank := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			lastNonBlank = i
+			break
+		}
+	}
+	if lastNonBlank < 0 {
+		return ModelSwitchPromptNone
+	}
+	winStart := max(0, lastNonBlank-22)
+
+	// Locate the last "Switch model?" heading inside the bottom window.
+	titleIdx := -1
+	for i := lastNonBlank; i >= winStart; i-- {
+		if containsFoldASCII(lines[i], "switch model?") {
+			titleIdx = i
+			break
+		}
+	}
+	if titleIdx < 0 {
+		// Check for Claude Code's usage-credits consent dialog when switching to
+		// an overage/credits-gated model.
+		hasCredits, hasChoice := false, false
+		for i := winStart; i <= lastNonBlank; i++ {
+			if containsFoldASCII(lines[i], "usage credits") {
+				hasCredits = true
+			}
+			if isSelectionChoiceRow(lines[i]) || containsFoldASCII(lines[i], "enter to confirm") {
+				hasChoice = true
+			}
+		}
+		if hasCredits && hasChoice {
+			return ModelSwitchPromptConsent
+		}
+		return ModelSwitchPromptNone
+	}
+
+	// Only inspect lines from the dialog heading down to the bottom of the screen.
+	var hasYes, yesFocused, hasNo, noFocused, hasHookAsk, hasCredits, hasCacheNotice, hasConfirmFooter bool
+	for i := titleIdx; i <= lastNonBlank; i++ {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		// If an empty prompt row appears below the choices, the dialog is stale scrollback.
+		if i > titleIdx && hasYes && hasNo && promptRow("❯", line) {
+			return ModelSwitchPromptNone
+		}
+		if containsFoldASCII(trimmed, "do you want to") || containsFoldASCII(trimmed, "allow execution") || containsFoldASCII(trimmed, "allow once") {
+			return ModelSwitchPromptNone
+		}
+		if containsFoldASCII(trimmed, "premodelswitch") {
+			hasHookAsk = true
+		}
+		if containsFoldASCII(trimmed, "usage credits") {
+			hasCredits = true
+		}
+		if containsFoldASCII(trimmed, "cached for the current") || containsFoldASCII(trimmed, "slower and use more tokens") || containsFoldASCII(trimmed, "full history gets re-read") {
+			hasCacheNotice = true
+		}
+		if containsFoldASCII(trimmed, "enter to confirm") || containsFoldASCII(trimmed, "esc to cancel") {
+			hasConfirmFooter = true
+		}
+		if containsFoldASCII(trimmed, "yes, switch to") {
+			hasYes = true
+			if hasLeadingSelectionMark(line) {
+				yesFocused = true
+			}
+		}
+		if containsFoldASCII(trimmed, "no, go back") {
+			hasNo = true
+			if hasLeadingSelectionMark(line) {
+				noFocused = true
+			}
+		}
+	}
+	if hasCredits {
+		return ModelSwitchPromptConsent
+	}
+	if hasHookAsk && (hasYes || hasNo) {
+		return ModelSwitchPromptHookAsk
+	}
+	if hasYes && hasNo && yesFocused && !noFocused && (hasCacheNotice || hasConfirmFooter) {
+		return ModelSwitchPromptConfirmCache
+	}
+	return ModelSwitchPromptNone
+}
+
+func hasLeadingSelectionMark(line string) bool {
+	trimmed := strings.TrimLeft(line, " \t│┃")
+	r, size := utf8.DecodeRuneInString(trimmed)
+	return size > 0 && strings.ContainsRune(selectionMarks, r)
+}
+
 func isGeminiTopEdge(line string) bool {
 	row := strings.TrimSpace(line)
 	return strings.HasPrefix(row, "▄") || strings.HasPrefix(row, "╭") || strings.HasPrefix(row, "─")

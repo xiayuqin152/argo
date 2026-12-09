@@ -1315,7 +1315,7 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.match(css, /\.agent-chat\s*\{[^}]*--chat-width:\s*clamp\(920px,\s*86cqw,\s*1360px\);/);
   assert.match(css, /\.agent-chat\.chat-wide\s*\{[^}]*--chat-width:\s*100%;/);
   assert.match(css, /\.chat-navigation\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
-  assert.match(css, /\.pane-term\.chat-active \.pane-head \.pane-model\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /\.pane-term\.chat-active \.pane-head \.pane-model,\s*\.pane-term\.chat-active \.pane-head \.dq-toggle\s*\{\s*display:\s*none;\s*\}/);
   assert.match(css, /@container\s+pane\s*\(max-width:\s*640px\)\s*\{[^}]*\.chat-wide-toggle\s*\{[^}]*display:\s*none;/);
 
   // 2. Verify ChatNavigation actions mount into pane.head before .agent-chat-toggle, stay hidden until chat is active, and use icon-only buttons with aria-label.
