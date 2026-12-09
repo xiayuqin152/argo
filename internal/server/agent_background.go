@@ -155,20 +155,38 @@ func (s *Server) agentBackgroundOutput(w http.ResponseWriter, r *http.Request) {
 }
 
 // bgCommandNames is what the card names of the run's background commands
-// (FT120-02): the first described ones, oldest first. It reads no output.
+// (FT120-02): the first described ones, oldest first (tie-broken by id so
+// parallel same-timestamp launches keep a deterministic order and never flap
+// unmanagedFingerprint). It reads no output.
 func bgCommandNames(agents []model.Agent) []string {
-	var tasks []model.BackgroundTask
+	type item struct {
+		id   string
+		task model.BackgroundTask
+	}
+	byID := map[string]model.BackgroundTask{}
 	for _, a := range agents {
-		for _, t := range a.Background {
-			if t.Description != "" {
-				tasks = append(tasks, t)
+		for id, t := range a.Background {
+			if t.Description == "" {
+				continue
+			}
+			if prev, ok := byID[id]; !ok || t.Started.Before(prev.Started) {
+				byID[id] = t
 			}
 		}
 	}
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Started.Before(tasks[j].Started) })
+	tasks := make([]item, 0, len(byID))
+	for id, t := range byID {
+		tasks = append(tasks, item{id: id, task: t})
+	}
+	sort.Slice(tasks, func(i, j int) bool {
+		if !tasks[i].task.Started.Equal(tasks[j].task.Started) {
+			return tasks[i].task.Started.Before(tasks[j].task.Started)
+		}
+		return tasks[i].id < tasks[j].id
+	})
 	var out []string
-	for _, t := range tasks[:min(len(tasks), 3)] {
-		out = append(out, model.Clip(model.OneLine(t.Description), 80))
+	for _, it := range tasks[:min(len(tasks), 3)] {
+		out = append(out, model.Clip(model.OneLine(it.task.Description), 80))
 	}
 	return out
 }

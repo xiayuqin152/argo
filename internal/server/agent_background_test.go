@@ -1,13 +1,18 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/ptyd"
 )
 
 // FT120-01: what 「后台 N」 opens: each command, how long it has run and the
@@ -72,5 +77,141 @@ func TestBackgroundNamesOnTheCard(t *testing.T) {
 	}}}
 	if got := strings.Join(bgCommandNames(agents), "|"); got != "go test ./...|make build|npm run dev" {
 		t.Fatalf("names %q", got)
+	}
+}
+
+func TestBackgroundNamesDeterministicOrderAndDedup(t *testing.T) {
+	sameTime := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	agents := []model.Agent{
+		{Background: map[string]model.BackgroundTask{
+			"bg-3": {Description: "swift test", Started: sameTime},
+			"bg-1": {Description: "go test ./...", Started: sameTime},
+			"bg-2": {Description: "make build", Started: sameTime},
+			"bg-4": {Description: "npm run dev", Started: sameTime},
+		}},
+		// Duplicate ID across agents must not appear twice; earliest Started wins.
+		{Background: map[string]model.BackgroundTask{
+			"bg-2": {Description: "make build", Started: sameTime.Add(time.Second)},
+		}},
+	}
+	want := []string{"go test ./...", "make build", "swift test"}
+	for range 30 {
+		got := bgCommandNames(agents)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("bgCommandNames = %#v, want deterministic %#v", got, want)
+		}
+	}
+}
+
+func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
+	dir := t.TempDir()
+	sid := "31111111-2222-3333-4444-555555555555"
+	transcript := filepath.Join(dir, sid+".jsonl")
+	lines := []string{
+		`{"type":"assistant","timestamp":"2026-12-09T10:00:00Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"go test ./...","description":"go test ./...","run_in_background":true}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T10:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"Command running in background","is_error":false}]},"toolUseResult":{"backgroundTaskId":"bg-1"}}`,
+		`{"type":"assistant","timestamp":"2026-12-09T10:00:02Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"c2","name":"Bash","input":{"command":"make build","description":"make build","run_in_background":true}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"Command running in background","is_error":false}]},"toolUseResult":{"backgroundTaskId":"bg-2"}}`,
+		`{"type":"assistant","timestamp":"2026-12-09T10:00:04Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Running in background."}]}}`,
+	}
+	if err := os.WriteFile(transcript, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origBind, origEnrich, origScreen := unmanagedBindManualSession, unmanagedEnrichManualSession, resumeScreen
+	t.Cleanup(func() {
+		unmanagedBindManualSession, unmanagedEnrichManualSession, resumeScreen = origBind, origEnrich, origScreen
+	})
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, nil }
+	unmanagedBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+		return providers.ManualSession{
+			Engine:     "claude",
+			ID:         sid,
+			Transcript: transcript,
+			CWD:        dir,
+		}, true
+	}
+	unmanagedEnrichManualSession = func(ms providers.ManualSession, _ bool) providers.ManualSession {
+		return ms
+	}
+
+	ready := make(chan struct{})
+	close(ready)
+	s := &Server{
+		ctx:         context.Background(),
+		signalWatch: map[string]*signalWatch{"t-bg": {ready: ready}},
+	}
+	t.Cleanup(s.manualTails.Close)
+	info := ptyd.Info{ID: "t-bg", Alive: true, PID: os.Getpid(), CWD: dir, CwdNow: dir}
+	procs := []providers.ForegroundProcess{{PID: os.Getpid(), Name: "claude", CWD: dir}}
+
+	var u *terminalUnmanaged
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		u, _ = s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+		if u != nil && u.hasNative {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if u == nil || !u.hasNative {
+		t.Fatalf("expected warm native unmanaged observation, got %+v", u)
+	}
+	if u.BackgroundCommands != 2 {
+		t.Fatalf("BackgroundCommands = %d, want 2", u.BackgroundCommands)
+	}
+	wantNames := []string{"go test ./...", "make build"}
+	if !reflect.DeepEqual(u.BackgroundNames, wantNames) {
+		t.Fatalf("BackgroundNames = %#v, want %#v", u.BackgroundNames, wantNames)
+	}
+
+	raw, err := json.Marshal(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire["backgroundCommands"] != float64(2) {
+		t.Fatalf("wire backgroundCommands = %#v, want 2", wire["backgroundCommands"])
+	}
+	gotWireNames, _ := wire["backgroundNames"].([]any)
+	if len(gotWireNames) != 2 || gotWireNames[0] != "go test ./..." || gotWireNames[1] != "make build" {
+		t.Fatalf("wire backgroundNames = %#v, want %v", wire["backgroundNames"], wantNames)
+	}
+
+	// Fingerprint reacts to backgroundNames changes even when backgroundCommands stays equal.
+	uRenamed := *u
+	uRenamed.BackgroundNames = []string{"go test ./...", "swift test"}
+	if fingerprintUnmanaged("ws1", u) == fingerprintUnmanaged("ws1", &uRenamed) {
+		t.Fatal("backgroundNames change must alter unmanaged fingerprint")
+	}
+
+	// Once both background tasks complete, count drops to 0 and backgroundNames is omitted from JSON.
+	doneLines := []string{
+		`{"type":"user","timestamp":"2026-12-09T10:00:10Z","message":{"role":"user","content":"<task-notification>\n<task-id>bg-1</task-id>\n<tool-use-id>c1</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>"},"origin":{"kind":"task-notification"},"promptSource":"system","turnOrigin":"task_notification"}`,
+		`{"type":"user","timestamp":"2026-12-09T10:00:11Z","message":{"role":"user","content":"<task-notification>\n<task-id>bg-2</task-id>\n<tool-use-id>c2</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>"},"origin":{"kind":"task-notification"},"promptSource":"system","turnOrigin":"task_notification"}`,
+	}
+	f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Join(doneLines, "\n") + "\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	uDone, _ := s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+	if uDone.BackgroundCommands != 0 || len(uDone.BackgroundNames) != 0 {
+		t.Fatalf("after completion: BackgroundCommands=%d BackgroundNames=%#v, want 0/empty", uDone.BackgroundCommands, uDone.BackgroundNames)
+	}
+	rawDone, err := json.Marshal(uDone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawDone), `"backgroundNames"`) {
+		t.Fatalf("empty backgroundNames must be omitted from JSON: %s", rawDone)
 	}
 }

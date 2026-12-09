@@ -413,6 +413,7 @@ type unmanagedFingerprint struct {
 	hasAsk             bool
 	askQuestionID      string
 	backgroundCommands int
+	backgroundNames    string
 	workflows          string
 	activeMembers      int
 	waitingMembers     int
@@ -438,6 +439,7 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 		waitingIDs:         strings.Join(u.WaitingIDs, "\x00"),
 		hasAsk:             u.Ask != nil,
 		backgroundCommands: u.BackgroundCommands,
+		backgroundNames:    strings.Join(u.BackgroundNames, "\x00"),
 		userTurns:          u.userTurns,
 		lastUserTurnID:     u.lastUserTurnID,
 		compacting:         u.Compacting,

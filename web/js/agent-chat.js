@@ -15,7 +15,7 @@ import { resolveTermPath } from './linkage.js';
 import { checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths } from './drop-format.js';
 import { pastedImages, unsupportedImagesText } from './clip-model.js';
 import { isRemoteDrag, readRemoteDrag } from './xfer-format.js';
-import { chatScope, capChatReceipts, chatReceiptStatus, nearChatBottom, CHAT_DELIVERED_GRACE_MS, reconcileChatReceipts, isSlashCommandText, chatSlashMatches, resolveChatSendMode } from './agent-chat-model.js';
+import { chatScope, capChatReceipts, chatReceiptStatus, nearChatBottom, CHAT_DELIVERED_GRACE_MS, reconcileChatReceipts, isSlashCommandText, chatSlashMatches, resolveChatSendMode, backgroundActivitySummary } from './agent-chat-model.js';
 import { slashTable } from './slash-commands.js';
 import { usageMetrics, consumptionRows, cacheExpiryNote, resumeRefusal } from './usage.js';
 import { chatModelNameOK } from './chat-model-model.js';
@@ -374,6 +374,16 @@ export class AgentChat {
     } }, icon('stop'), '打断');
     this.lifecycleBar = h('div.chat-lifecycle-banner', { role: 'status', hidden: true });
     this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), this.runText, this.stopBtn);
+    this.bgText = h('span.chat-bg-text');
+    this.bgActionBtn = h('button.btn.sm.chat-bg-action', {
+      type: 'button',
+      hidden: true,
+      'aria-label': '查看后台活动',
+      onclick: () => this.openBackgroundActivity(),
+    });
+    this.bgStatus = h('div.chat-bg-status', { hidden: true, role: 'status' },
+      h('span.chat-bg-dot', { 'aria-hidden': 'true' }), this.bgText, this.bgActionBtn);
+    this.bgStatusKey = '';
     this.slashMenu = h('div.chat-slash-menu', { role: 'listbox', 'aria-label': '斜杠命令', hidden: true });
     this.effortPopover = h('div.chat-effort-popover', { role: 'dialog', 'aria-label': '选择推理强度', hidden: true });
     this.attachmentList = bindChatImageStrip(h('div.chat-attachments', { 'aria-label': '待发附件' }));
@@ -398,7 +408,7 @@ export class AgentChat {
     this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
       h('div.chat-compose-actions', this.attachBtn, this.modelBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
-    this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
+    this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
     this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer);
     this.navigation = new ChatNavigation(this);
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
@@ -519,12 +529,18 @@ export class AgentChat {
       else { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
-    this.unsub = bus.on('agents', (d) => { if (d?.wsID && d.wsID !== this.p.ws) return; if (this.active) { this.renderQuestion(); this.syncQueue(); } });
+    this.unsub = bus.on('agents', (d) => {
+      if (d?.hostID && d.hostID !== this.p.hostID) return;
+      if (d?.wsID && d.wsID !== this.p.ws) return;
+      if (this.active) { this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.syncQueue(); }
+    });
     this.unsubAgentEvent = bus.on('agent-event', (m) => {
       if (!this.canPoll() || !m) return;
+      if (m.hostID && m.hostID !== this.p.hostID) return;
       if (m.ws && m.ws !== this.p.ws) return;
       const run = this.p.agent?.run || '';
       if ((run && m.run === run) || (m.terminal && m.terminal === this.p.id)) {
+        this.renderBackgroundStatus?.(this.currentCard());
         this.schedulePoll(150);
         if (run && m.run === run) this.syncQueue();
         this.rail?.onAgentActivity?.(m);
@@ -535,6 +551,7 @@ export class AgentChat {
       if (m.hostID && m.hostID !== this.p.hostID) return;
       if (m.ws && m.ws !== this.p.ws) return;
       if (m.terminal !== this.p.id) return;
+      this.renderBackgroundStatus?.(this.currentCard());
       this.schedulePoll(150);
       this.rail?.onAgentActivity?.(m);
     });
@@ -616,7 +633,8 @@ export class AgentChat {
     this.unbindCommentEditIme?.();
     this.unbindCommentEditIme = null;
     this.selectionBar?.close?.();
-    if (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn) document.activeElement.blur();
+    if (document.activeElement && (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn || document.activeElement === this.bgActionBtn)) document.activeElement.blur?.();
+    this.renderBackgroundStatus?.(null);
     this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
     this.composerReplying = false;
     this.resumingError = false;
@@ -683,6 +701,7 @@ export class AgentChat {
     this.lifecycle = { alive, exited, released, awaitingViewer, exitCode };
     this.renderLifecycleBanner();
     if (prevDead !== this.isDead()) {
+      this.renderBackgroundStatus?.(this.currentCard());
       if (this.active && this.cards) this.renderQuestion();
       if (this.receipts && this.pending?.length) this.renderPending();
     }
@@ -1094,6 +1113,7 @@ export class AgentChat {
         exitCode: paneDead && Number.isInteger(this.p?.info?.exitCode) ? this.p.info.exitCode : null,
       };
       this.renderLifecycleBanner();
+      this.renderBackgroundStatus?.(null);
       return;
     }
     if (this.identity && this.identity.engine !== engine) {
@@ -1114,7 +1134,7 @@ export class AgentChat {
     if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
     if (this.preferred && !this.active) this.setActive(true);
     if (this.active) {
-      this.renderQuestion(); this.renderApprovals();
+      this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals();
       if (!this.p.agent && this.p.info?.unmanaged) {
         const umSig = `${this.p.info.unmanaged.state || ''}:${this.p.info.unmanaged.session?.id || ''}`;
         if (umSig !== this.lastUnmanagedSig) {
@@ -1529,6 +1549,7 @@ export class AgentChat {
       if (this.canRender()) {
         const card = this.currentCard();
         if (card?.state === 'working' || card?.compacting) this.renderRun(card);
+        else this.renderBackgroundStatus?.(card);
       }
       if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
       const jumpHidden = this.stuck && this.mode === 'latest';
@@ -1926,12 +1947,12 @@ export class AgentChat {
         ? bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': isUser ? '发送的图片' : '消息中的图片' },
           ...imageEntries.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }))))
         : null;
-      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
       const copyBtn = h('button.icon-btn.chat-copy', {
         type: 'button', title: '复制消息', 'aria-label': '复制消息',
         onclick: () => Promise.resolve(copyText(article._msgText ?? it.text, '已复制消息')).then((ok) => { if (ok !== false) flashCopyButton(copyBtn); }),
       }, icon('copy', 'copy-glyph'), icon('check', 'copied-glyph'));
-      const actions = h('div.chat-message-actions', quote, copyBtn);
+      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
+      const actions = h('div.chat-message-actions', copyBtn, quote);
       const parts = isUser
         ? [...(imagesBar ? [imagesBar] : []), content, actions]
         : [content, ...(imagesBar ? [imagesBar] : []), actions];
@@ -3069,7 +3090,105 @@ export class AgentChat {
       this.poll();
     }
   }
+  renderBackgroundStatus(card = this.currentCard()) {
+    if (!this.bgStatus || typeof backgroundActivitySummary !== 'function') return;
+    const dead = this.isDead() || !!this.p?.exited;
+    const summary = dead ? null : backgroundActivitySummary(card);
+    const run = this.p?.agent?.run || '';
+    let actionKind = '';
+    let actionLabel = '';
+    if (summary?.bgCount > 0) {
+      if (run) {
+        actionKind = 'managed-bg';
+        actionLabel = '查看后台';
+      } else {
+        actionKind = 'terminal';
+        actionLabel = '去终端查看';
+      }
+    }
+    const key = summary
+      ? `${summary.text}\0${summary.title}\0${actionKind}\0${actionLabel}`
+      : '';
+    if (key === this.bgStatusKey) return;
+    this.bgStatusKey = key;
+    const hidingBtn = !summary || !actionKind;
+    const restoreFocus = hidingBtn && this.bgActionBtn && typeof this.holdControlFocus === 'function'
+      ? this.holdControlFocus(this.bgActionBtn)
+      : null;
+    if (!summary) {
+      if (!this.bgStatus.hidden) this.bgStatus.hidden = true;
+      if (this.bgText) {
+        if (this.bgText.textContent) this.bgText.textContent = '';
+        if (this.bgText.title) this.bgText.title = '';
+      }
+      if (this.bgActionBtn) {
+        if (!this.bgActionBtn.hidden) this.bgActionBtn.hidden = true;
+        if (this.bgActionBtn.textContent) this.bgActionBtn.textContent = '';
+        if (this.bgActionBtn.title) this.bgActionBtn.title = '';
+        if (this.bgActionBtn.getAttribute?.('aria-label') !== '查看后台活动') {
+          this.bgActionBtn.setAttribute?.('aria-label', '查看后台活动');
+        }
+        if (this.bgActionBtn.dataset?.action) delete this.bgActionBtn.dataset.action;
+      }
+      restoreFocus?.(this.input);
+      return;
+    }
+    if (this.bgStatus.hidden) this.bgStatus.hidden = false;
+    if (this.bgText) {
+      if (this.bgText.textContent !== summary.text) this.bgText.textContent = summary.text;
+      const nextTitle = summary.title || summary.text;
+      if (this.bgText.title !== nextTitle) this.bgText.title = nextTitle;
+    }
+    if (this.bgActionBtn) {
+      const hasAction = !!actionKind;
+      if (this.bgActionBtn.hidden !== !hasAction) this.bgActionBtn.hidden = !hasAction;
+      if (hasAction) {
+        if (this.bgActionBtn.textContent !== actionLabel) this.bgActionBtn.textContent = actionLabel;
+        if (this.bgActionBtn.getAttribute?.('aria-label') !== actionLabel) {
+          this.bgActionBtn.setAttribute?.('aria-label', actionLabel);
+        }
+        if (this.bgActionBtn.dataset && this.bgActionBtn.dataset.action !== actionKind) {
+          this.bgActionBtn.dataset.action = actionKind;
+        }
+        const btnTitle = actionKind === 'managed-bg'
+          ? '查看后台运行中的命令列表与输出'
+          : '切换到终端视图查看后台命令';
+        if (this.bgActionBtn.title !== btnTitle) this.bgActionBtn.title = btnTitle;
+      } else {
+        if (this.bgActionBtn.textContent) this.bgActionBtn.textContent = '';
+        if (this.bgActionBtn.title) this.bgActionBtn.title = '';
+        if (this.bgActionBtn.getAttribute?.('aria-label') !== '查看后台活动') {
+          this.bgActionBtn.setAttribute?.('aria-label', '查看后台活动');
+        }
+        if (this.bgActionBtn.dataset?.action) delete this.bgActionBtn.dataset.action;
+        restoreFocus?.(this.input);
+      }
+    }
+  }
+  openBackgroundActivity() {
+    if (this.disposed || this.isDead() || this.p?.exited) return;
+    const action = this.bgActionBtn?.dataset?.action || '';
+    if (action === 'managed-bg') {
+      const run = this.p?.agent?.run || '';
+      if (!run) return;
+      const label = typeof this.p?.label === 'function' ? this.p.label() : (this.currentCard()?.title || this.agentLabel);
+      const hostID = this.p?.hostID || '';
+      const loader = this._loadBgCommandsModule ? this._loadBgCommandsModule() : import('./bg-commands.js');
+      void Promise.resolve(loader)
+        .then((m) => {
+          if (!this.disposed && !this.isDead() && !this.p?.exited && (this.p?.agent?.run || '') === run) {
+            return m?.openBackground?.(run, label, hostID);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    if (action === 'terminal') {
+      this.setActive(false, true);
+    }
+  }
   renderRun(card) {
+    this.renderBackgroundStatus?.(card);
     const working = card?.state === 'working';
     const compacting = !!card?.compacting;
     const busy = working || compacting;
