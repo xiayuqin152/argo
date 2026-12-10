@@ -1215,6 +1215,7 @@ export class ChatRail {
     const scroller = this.chat.scroller;
     if (!scroller) return;
     e.preventDefault();
+    this.chat.markUserScrollIntent?.({ away: !(Number.isFinite(e.deltaY) && e.deltaY > 0) });
     const unit = e.deltaMode === 1 ? 24 : (e.deltaMode === 2 ? (scroller.clientHeight || 300) : 1);
     if (typeof scroller.scrollBy === 'function') {
       scroller.scrollBy({ top: e.deltaY * unit, left: e.deltaX * unit });
@@ -1281,6 +1282,8 @@ export class ChatRail {
     if (node) {
       const scrollBefore = scroller?.scrollTop;
       this.lastJumpScrollTop = undefined;
+      this.chat.cancelLayoutPin?.();
+      this.chat.stuck = false;
       this.jumping++;
       try {
         if (scroller && typeof node.getBoundingClientRect === 'function' && typeof scroller.getBoundingClientRect === 'function') {
@@ -1290,7 +1293,6 @@ export class ChatRail {
         this.jumping = Math.max(0, this.jumping - 1);
       }
       this.armPostJumpLock(scrollBefore);
-      this.chat.stuck = false;
       if (this.chat.jump) this.chat.jump.hidden = false;
       this.chat.navigation?.highlight?.(node, '');
       this.navIndex = index;
@@ -1300,6 +1302,7 @@ export class ChatRail {
       return true;
     }
     if (turn.offset === null) return false;
+    this.chat.cancelLayoutPin?.();
     const scrollBefore = scroller?.scrollTop;
     this.lastJumpScrollTop = undefined;
     this.jumping++;

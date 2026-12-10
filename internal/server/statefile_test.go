@@ -171,7 +171,7 @@ func TestManifestRewriteHoldsRenameAndFirstRead(t *testing.T) {
 		}
 		renamed, read := make(chan error, 1), make(chan model.Manifest, 1)
 		if err := e.s.WithManifest(run, func() error {
-			go func() { _, err := e.s.agents.rename(run, "新名字"); renamed <- err }()
+			go func() { _, _, _, err := e.s.agents.rename(run, "新名字", false); renamed <- err }()
 			if !loaded {
 				go func() { m, _ := e.s.agents.manifest(run); read <- m }()
 			}

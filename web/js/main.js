@@ -245,7 +245,15 @@ function applyLayout() {
   codeEl.style.setProperty('--code-w', Math.round(Math.max(minCode, avail * u.sizes.code)) + 'px');
   sashLeft.setAttribute('aria-valuenow', String(Math.round(sbW)));
   sashCode.setAttribute('aria-valuenow', String(Math.round(u.sizes.code * 100)));
+  syncCenterReveal();
   if (!refitRaf) refitRaf = requestAnimationFrame(() => { refitRaf = 0; term.refitAll(); });
+}
+let centerHidden = false;
+function syncCenterReveal() {
+  const hidden = !!(mainEl.classList?.contains?.('settings-active') || mainEl.classList?.contains?.('code-focus'));
+  const revealed = centerHidden && !hidden;
+  centerHidden = hidden;
+  if (revealed) term.revealVisibleChats?.();
 }
 let refitRaf = 0;
 let resizeLayoutRaf = 0;
@@ -1373,7 +1381,8 @@ function closeSettingsForNavigation() {
 bus.on('settings-visibility', (open) => {
   mainEl.classList.toggle('settings-active', !!open);
   settingsEl.hidden = !open;
-  if (!open) { applyLayout(); requestAnimationFrame(() => term.refitAll()); }
+  if (open) { if (typeof syncCenterReveal === 'function') syncCenterReveal(); }
+  else { applyLayout(); requestAnimationFrame(() => term.refitAll()); }
 });
 settings.initSettings(settingsEl);
 // UX-C03 「回到上一个终端」: one key jumps between the two terminals focused

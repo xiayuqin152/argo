@@ -297,17 +297,18 @@ func bindManualSessionFor(
 	return probe(engine, procs, managed...)
 }
 
-// unmanagedIdentity resolves only the foreground CLI engine, display name,
-// proven native session identity, and transcript path without parsing the
-// transcript, settling workflows, or replaying the VT screen.
-func (s *Server) unmanagedIdentity(info ptyd.Info) (engine, process, name string, identity terminalAgentIdentity, transcript string) {
+// bindUnmanagedSession resolves the foreground CLI engine, display name, and
+// live native session binding directly from process/FD inspection (bypassing
+// manualSessionProbe's 5-second cache) without parsing the transcript, settling
+// workflows, or replaying the VT screen.
+func (s *Server) bindUnmanagedSession(info ptyd.Info, allowDegradedFallback bool) (engine, process, name string, ms providers.ManualSession, ok bool) {
 	if !info.Alive || info.PID <= 0 {
-		return "", "", "", terminalAgentIdentity{}, ""
+		return "", "", "", providers.ManualSession{}, false
 	}
 	procs := providers.ForegroundProcesses(info.PID)
 	engine, process = providers.UnmanagedProcessEngine(procs)
 	if engine == "" {
-		return "", "", "", terminalAgentIdentity{}, ""
+		return "", "", "", providers.ManualSession{}, false
 	}
 	name = unmanagedDisplayName(process)
 	ownerPID, ownerStart := 0, ""
@@ -322,14 +323,27 @@ func (s *Server) unmanagedIdentity(info ptyd.Info) (engine, process, name string
 		managed = s.managedNativeSessions(info.CwdNow)
 	}
 	detectStart := time.Now()
-	ms, ok, degraded := bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
+	var degraded bool
+	ms, ok, degraded = bindManualSessionFor(unmanagedBindManualSession, unmanagedBindManualSessionProbe, engine, procs, managed...)
 	if ok {
 		if info.ID != "" {
 			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
 		}
 	} else if degraded {
-		ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+		if allowDegradedFallback {
+			ms, ok = s.terminalObservations.peekManualSession(info.ID, engine, ownerPID, ownerStart)
+		}
+	} else if info.ID != "" {
+		s.terminalObservations.clearManualSession(info.ID, detectStart)
 	}
+	return engine, process, name, ms, ok
+}
+
+// unmanagedIdentity resolves only the foreground CLI engine, display name,
+// proven native session identity, and transcript path without parsing the
+// transcript, settling workflows, or replaying the VT screen.
+func (s *Server) unmanagedIdentity(info ptyd.Info) (engine, process, name string, identity terminalAgentIdentity, transcript string) {
+	engine, process, name, ms, ok := s.bindUnmanagedSession(info, true)
 	if ok {
 		transcript = ms.Transcript
 		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
@@ -1330,6 +1344,8 @@ func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	unlock := s.terminalRenameLocks.lock(id)
+	defer unlock()
 	info, err := s.PTY.Get(id)
 	if err != nil {
 		fail(w, err)
@@ -1343,11 +1359,12 @@ func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
 			fail(w, invalid("标题不能包含换行或控制字符，且不超过 200 字"))
 			return
 		}
-		m, err := s.agents.rename(meta.Run, title)
+		m, oldTitle, gen, err := s.agents.rename(meta.Run, title, true)
 		if err != nil {
 			agentFail(w, err)
 			return
 		}
+		s.syncManagedNativeTitle(m, oldTitle, title, gen)
 		s.agents.renamedSource(m.ID)
 		view := s.terminalView(info)
 		// Project the Agent's accepted title without creating a second PTY
@@ -1365,7 +1382,16 @@ func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
-	if err := s.PTY.Rename(id, *body.Title); err != nil {
+	title := model.TitleLine(strings.TrimSpace(*body.Title))
+	if runes := []rune(title); len(runes) > 200 {
+		title = strings.TrimSpace(string(runes[:200]))
+	}
+	beforeInfo := info
+	oldTitle := ""
+	if beforeInfo.Pinned {
+		oldTitle = strings.TrimSpace(beforeInfo.Title)
+	}
+	if err := s.PTY.Rename(id, title); err != nil {
 		fail(w, err)
 		return
 	}
@@ -1374,6 +1400,11 @@ func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	effectiveTitle := ""
+	if info.Pinned {
+		effectiveTitle = strings.TrimSpace(info.Title)
+	}
+	s.syncUnmanagedNativeTitle(info, oldTitle, effectiveTitle)
 	info = s.resolveExternalTerminal(info, "")
 	// A hand-started CLI has no Agent run, so the client cannot learn about
 	// this rename from the Agent revision stream alone. The events socket is
@@ -1400,10 +1431,11 @@ func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
 		return
 	}
 	if meta := agentOf(info); meta != nil {
-		m, err := s.agents.rename(meta.Run, title)
+		m, _, _, err := s.agents.rename(meta.Run, title, false)
 		if err != nil {
 			return
 		}
+		s.cancelManagedNativeTitle(m.ID)
 		s.agents.renamedSource(m.ID)
 		return
 	}

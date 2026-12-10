@@ -620,6 +620,16 @@ func codexThreadTitle(home, id string) string {
 	return title
 }
 
+func invalidateCodexTitleCache(paths ...string) {
+	codexTitleCache.Lock()
+	for _, p := range paths {
+		if p != "" {
+			delete(codexTitleCache.byPath, p)
+		}
+	}
+	codexTitleCache.Unlock()
+}
+
 // Rebinding re-reads the process's open files: /proc on Linux is cheap, but
 // every read on Darwin runs lsof, once per Codex Agent.
 const (

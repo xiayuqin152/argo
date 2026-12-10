@@ -96,9 +96,20 @@ type agentRun struct {
 	// terminal left keep. Live-only state (follow, continues, active overlap
 	// files, PTY observations, active writers) ignores closed runs.
 	closed atomic.Bool
+	// nativeTitleSync records the last Argo-written native title for this run
+	// so a concurrent whole-transcript readAll applies it to its newly installed
+	// frozen Loader without dropping the update. Guarded by mu.
+	nativeTitleSync nativeTitleSyncState
 	// lastAccess is a monotonic access sequence under agentHub.mu for LRU
 	// eviction of closed runs.
 	lastAccess uint64
+}
+
+type nativeTitleSyncState struct {
+	gen       uint64
+	engine    string
+	sessionID string
+	title     string
 }
 
 type staleWorkflowCheck struct {
@@ -570,6 +581,7 @@ func (h *agentHub) readAll(e *agentRun) {
 		defer e.loading.Store(false)
 		e.mu.Lock()
 		m := e.manifest
+		titleGen := e.nativeTitleSync.gen
 		e.mu.Unlock()
 		// Keep the entry's incremental member parser independent until the
 		// complete first snapshot replaces it below.
@@ -587,7 +599,13 @@ func (h *agentHub) readAll(e *agentRun) {
 			e.mu.Lock()
 		}
 		defer e.mu.Unlock()
-		e.loader, e.snap, e.metadata, e.loadedAt = l, snap, l.TaskMetadata(), time.Now()
+		loadedAt := time.Now()
+		if e.nativeTitleSync.gen != titleGen {
+			l.ApplyNativeTitle(e.nativeTitleSync.engine, e.nativeTitleSync.sessionID, e.nativeTitleSync.title)
+			loadedAt = time.Time{}
+			e.viewRev, e.viewAt = "", time.Time{}
+		}
+		e.loader, e.snap, e.metadata, e.loadedAt = l, snap, l.TaskMetadata(), loadedAt
 		if !e.loaded() {
 			if e.memberRead {
 				e.loadedAt = time.Time{}
@@ -1607,27 +1625,64 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 	return v, ok, nil
 }
 
-// rename stores the user's manual title in the run manifest (v1.22). The
-// native records are not touched. The title goes into the file as it is now,
-// not into the cached copy: a resume may just have written a new launch id.
-func (h *agentHub) rename(run, title string) (model.Manifest, error) {
+// rename stores the user's manual title in the run manifest (v1.22) and returns
+// the updated manifest, previous manual title, and native-title sync generation.
+// The title goes into the file as it is now, not into the cached copy: a resume
+// may just have written a new launch id.
+func (h *agentHub) rename(run, title string, syncNative bool) (model.Manifest, string, uint64, error) {
 	if _, err := h.entry(run); err != nil {
-		return model.Manifest{}, err
+		return model.Manifest{}, "", 0, err
 	}
 	var m model.Manifest
+	var oldTitle string
+	var gen uint64
 	err := h.withManifest(run, func() error {
 		cur, err := store.Manifest(run)
 		if err != nil {
 			return err
 		}
+		oldTitle = cur.Title
 		cur.Title = title
 		m = cur
-		return store.Write(run, "manifest.json", cur)
+		if err := store.Write(run, "manifest.json", cur); err != nil {
+			return err
+		}
+		if h.s != nil && h.s.nativeTitles != nil {
+			if syncNative && (cur.Profile.Engine == "claude" || cur.Profile.Engine == "codex") {
+				gen = h.s.nativeTitles.advanceGen(run, oldTitle, title == "")
+			} else {
+				h.s.nativeTitles.cancel(run)
+			}
+		}
+		return nil
 	})
 	if err != nil {
-		return model.Manifest{}, err
+		return model.Manifest{}, "", 0, err
 	}
-	return m, nil
+	return m, oldTitle, gen, nil
+}
+
+// invalidateSnapshot forces the next load of run to refresh from disk instead
+// of returning a snapshot cached within loadEvery (used right after Argo
+// appends a native title record) and updates any frozen ended Loader.
+func (h *agentHub) invalidateSnapshot(run, engine, sessionID, title string) {
+	h.mu.Lock()
+	e := h.runs[run]
+	h.mu.Unlock()
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.nativeTitleSync.gen++
+	e.nativeTitleSync.engine = engine
+	e.nativeTitleSync.sessionID = sessionID
+	e.nativeTitleSync.title = title
+	if e.loader != nil {
+		e.loader.ApplyNativeTitle(engine, sessionID, title)
+	}
+	e.loadedAt = time.Time{}
+	e.viewRev, e.viewAt = "", time.Time{}
+	e.mu.Unlock()
 }
 
 // renamedSource rebuilds the views of run's forks, which show its title

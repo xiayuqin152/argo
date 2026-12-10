@@ -1102,6 +1102,8 @@ type sessionPlan struct {
 	trustedRunID   string
 	explicitSource bool
 	crossWorkspace bool
+	prevTitle      string
+	titleExplicit  bool
 }
 
 // prepareSession checks a resume (or fork) of native session id: every
@@ -1281,7 +1283,8 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 	if ok {
 		p.m.Notify = prev.Notify
 		if !fork {
-			p.m.Title = strings.TrimSpace(prev.Title)
+			p.prevTitle = strings.TrimSpace(prev.Title)
+			p.m.Title = p.prevTitle
 			// WF-21: a Lead's session resumes as the Lead, with its ledger.
 			p.m.Leader = p.m.Leader || prev.Leader
 			p.m.CodexContext = prev.CodexContext
@@ -1299,6 +1302,7 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 	// the manifest or starts a CLI. Omission keeps every existing resume caller.
 	if body.Title != nil {
 		p.m.Title = title
+		p.titleExplicit = true
 	}
 	if err := body.CodexContext.Apply(&p.m); err != nil {
 		return nil, &sessionRefusal{err: invalid("%s", err)}
@@ -1564,6 +1568,9 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 		return ptyd.Info{}, &sessionRefusal{err: err}
 	}
 	if !p.fork {
+		if p.titleExplicit {
+			s.syncManagedNativeTitle(p.m, p.prevTitle, p.m.Title, 0)
+		}
 		// FT16-02: the user's queued messages move to the new run; when the
 		// session has runs in another workspace, scope adoption to p.m's
 		// workspace so cross-workspace newTab resumes cannot steal foreign queues.

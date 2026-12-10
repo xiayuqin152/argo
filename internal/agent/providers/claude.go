@@ -1159,7 +1159,7 @@ type claudeWireRecord struct {
 	TurnOrigin          string             `json:"turnOrigin"`
 	PromptSource        string             `json:"promptSource"`
 	Origin              claudeRawJSON      `json:"origin"`
-	CustomTitle         string             `json:"customTitle"`
+	CustomTitle         *string            `json:"customTitle"`
 	AITitle             string             `json:"aiTitle"`
 	Summary             string             `json:"summary"`
 	Effort              string             `json:"effort"`
@@ -2136,8 +2136,8 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 		}
 		switch w.Type {
 		case "custom-title":
-			if title := model.TitleLine(w.CustomTitle); title != "" {
-				f.customTitle = title
+			if w.CustomTitle != nil {
+				f.customTitle = model.TitleLine(*w.CustomTitle)
 			}
 		case "ai-title":
 			if title := model.TitleLine(w.AITitle); title != "" {
@@ -2485,22 +2485,25 @@ type claudeTitles struct {
 }
 
 func (t *claudeTitles) apply(o object) bool {
-	var dst *string
-	var key string
 	switch str(o["type"]) {
 	case "custom-title":
-		dst, key = &t.customTitle, "customTitle"
+		if raw, ok := o["customTitle"].(string); ok {
+			t.customTitle = model.TitleLine(raw)
+		}
+		return true
 	case "ai-title":
-		dst, key = &t.aiTitle, "aiTitle"
+		if title := model.TitleLine(str(o["aiTitle"])); title != "" {
+			t.aiTitle = title
+		}
+		return true
 	case "summary":
-		dst, key = &t.summaryTitle, "summary"
+		if title := model.TitleLine(str(o["summary"])); title != "" {
+			t.summaryTitle = title
+		}
+		return true
 	default:
 		return false
 	}
-	if title := model.TitleLine(str(o[key])); title != "" {
-		*dst = title
-	}
-	return true
 }
 
 func (t *claudeTitles) title() string {

@@ -608,6 +608,8 @@ function createChatFixture(t, { sharedHighlights = null, sharedDom = null, paneI
 test('floating selection bar triggers on pointer drag and keyboard selection, never steals focus, guards drag flicker and IME, and supports CSS Custom Highlight', async (t) => {
   const f = createChatFixture(t);
   await f.chat.load('latest');
+  f.flushFrames();
+  f.flushFrames();
   const bar = f.chat.selectionBar;
   assert.ok(bar, 'ChatSelectionBar mounted on AgentChat');
   assert.equal(bar.el.parentNode, f.chat.stage);

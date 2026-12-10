@@ -146,7 +146,26 @@ func TestVaultTitleRefreshBypassesSnapshotAge(t *testing.T) {
 			refresh(native, native)
 			e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": "argo"}, nil)
 			native = "手动覆盖期间的最新完整原生标题"
-			setTitle(native)
+			if engine == "claude" {
+				// Automatic native title sync wrote custom-title="argo", which shadows
+				// ai-title. Append a newer CLI custom-title so NativeTitle changes on
+				// disk during the manual override (matching Codex's thread_name) and
+				// clearing "argo" does not invoke SyncNativeTitle to mask ?refresh=1.
+				f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.NewEncoder(f).Encode(map[string]any{"type": "custom-title", "sessionId": id, "customTitle": native}); err != nil {
+					f.Close()
+					t.Fatal(err)
+				}
+				f.Close()
+			} else {
+				setTitle(native)
+			}
+			if got := read(false); len(got.Sessions) != 1 || got.Sessions[0].Title != "argo" || got.Sessions[0].NativeTitle != "argo" || got.Scan.Scanning {
+				t.Fatalf("fixture did not keep cached snapshot during manual override: %+v", got)
+			}
 			refresh("argo", native)
 			e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": ""}, nil)
 			if got := read(false); len(got.Sessions) != 1 || got.Sessions[0].Title != native {

@@ -624,3 +624,166 @@ func TestSessionsSinceNonZeroAndZero(t *testing.T) {
 		t.Fatalf("sessionsSince(future) must be non-nil empty: %#v", none)
 	}
 }
+
+func TestClaudeCustomTitleClearRestoresFallback(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	dir := filepath.Join(home, ".claude", "projects", "-w")
+
+	// 1. With ai-title: empty customTitle clears CustomTitle and restores AITitle.
+	sidAI := "c1a00001-0000-4000-8000-000000000001"
+	pAI := filepath.Join(dir, sidAI+".jsonl")
+	writeFile(t, pAI,
+		`{"type":"user","sessionId":"`+sidAI+`","cwd":"/w","timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"最初的问题"}}`+"\n"+
+			`{"type":"ai-title","sessionId":"`+sidAI+`","aiTitle":"自动生成标题"}`+"\n"+
+			`{"type":"custom-title","sessionId":"`+sidAI+`","customTitle":"用户手动名"}`+"\n"+
+			`{"type":"custom-title","sessionId":"`+sidAI+`"}`+"\n") // missing customTitle key must not clear
+
+	s, ok, err := ix.Touch(ctx, "claude", filepath.Join(home, ".claude"), pAI)
+	if err != nil || !ok || s.CustomTitle != "用户手动名" || s.NativeTitle != "用户手动名" || s.Title != "用户手动名" {
+		t.Fatalf("before clear (with ai-title): %+v ok=%v err=%v", s, ok, err)
+	}
+	appendFile(t, pAI, `{"type":"custom-title","sessionId":"`+sidAI+`","customTitle":""}`+"\n")
+	s, ok, err = ix.Touch(ctx, "claude", filepath.Join(home, ".claude"), pAI)
+	if err != nil || !ok || s.CustomTitle != "" || s.NativeTitle != "自动生成标题" || s.Title != "自动生成标题" {
+		t.Fatalf("after clear (with ai-title): %+v ok=%v err=%v", s, ok, err)
+	}
+
+	// 2. Without ai-title: empty customTitle clears CustomTitle and falls back to first prompt.
+	sidPrompt := "c1a00002-0000-4000-8000-000000000002"
+	pPrompt := filepath.Join(dir, sidPrompt+".jsonl")
+	writeFile(t, pPrompt,
+		`{"type":"user","sessionId":"`+sidPrompt+`","cwd":"/w","timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"排查构建失败原因"}}`+"\n"+
+			`{"type":"custom-title","sessionId":"`+sidPrompt+`","customTitle":"临时名字"}`+"\n"+
+			`{"type":"custom-title","sessionId":"`+sidPrompt+`","customTitle":""}`+"\n")
+	s, ok, err = ix.Touch(ctx, "claude", filepath.Join(home, ".claude"), pPrompt)
+	if err != nil || !ok || s.CustomTitle != "" || s.NativeTitle != "" || s.Title != "排查构建失败原因" {
+		t.Fatalf("after clear (prompt fallback): %+v ok=%v err=%v", s, ok, err)
+	}
+
+	// 3. Generic object fallback (parseClaude) preserves the exact same clear semantics.
+	st := &fileState{AITitle: "回退 AI 标题"}
+	parseClaude(st, map[string]any{"type": "custom-title", "customTitle": "手动名"})
+	if st.CustomTitle != "手动名" {
+		t.Fatalf("parseClaude set: %+v", st)
+	}
+	parseClaude(st, map[string]any{"type": "custom-title"})
+	if st.CustomTitle != "手动名" {
+		t.Fatalf("parseClaude missing key cleared title: %+v", st)
+	}
+	parseClaude(st, map[string]any{"type": "custom-title", "customTitle": ""})
+	if st.CustomTitle != "" || nativeTitle(st) != "回退 AI 标题" {
+		t.Fatalf("parseClaude empty clear: %+v native=%q", st, nativeTitle(st))
+	}
+}
+
+func TestClaudeTitleOnlyAppendPreservesUpdatedOrder(t *testing.T) {
+	ix, home, cacheDir := newIndex(t)
+	ctx := context.Background()
+	claudeHome := filepath.Join(home, ".claude")
+	dir := filepath.Join(claudeHome, "projects", "-w")
+
+	oldID := "c1a00013-0000-4000-8000-000000000001"
+	newID := "c1a00013-0000-4000-8000-000000000002"
+	oldPath := filepath.Join(dir, oldID+".jsonl")
+	newPath := filepath.Join(dir, newID+".jsonl")
+	tOld := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+
+	// Small (< headBytes = 4096 B) transcript exercises the small-file prefix hash path (T13).
+	writeFile(t, oldPath, `{"type":"user","sessionId":"`+oldID+`","cwd":"/w","timestamp":"2026-10-01T10:00:00Z","message":{"role":"user","content":"old prompt"}}`+"\n")
+	writeFile(t, newPath, `{"type":"user","sessionId":"`+newID+`","cwd":"/w","timestamp":"2026-11-15T10:00:00Z","message":{"role":"user","content":"new prompt"}}`+"\n")
+	if err := os.Chtimes(oldPath, tOld, tOld); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newPath, tNew, tNew); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := ix.Snapshot()
+	if len(snap) != 2 || snap[0].ID != newID || snap[1].ID != oldID || !snap[1].Updated.Equal(tOld) {
+		t.Fatalf("initial vault order/updated: %+v", snap)
+	}
+
+	// Append title-only custom-title record (advances filesystem mtime to now).
+	appendFile(t, oldPath, `{"type":"custom-title","sessionId":"`+oldID+`","customTitle":"旧会话改名"}`+"\n")
+	ix.SyncNativeTitle(ctx, "claude", claudeHome, oldID, oldPath)
+
+	snap, _ = ix.Snapshot()
+	if len(snap) != 2 {
+		t.Fatalf("snapshot after rename: %+v", snap)
+	}
+	if snap[0].ID != newID || snap[1].ID != oldID {
+		t.Fatalf("title-only append reordered vault: [0]=%s(%v) [1]=%s(%v)", snap[0].ID, snap[0].Updated, snap[1].ID, snap[1].Updated)
+	}
+	if snap[1].Title != "旧会话改名" || !snap[1].Updated.Equal(tOld) {
+		t.Fatalf("old session after title-only append: title=%q updated=%v want %v", snap[1].Title, snap[1].Updated, tOld)
+	}
+
+	// Cold scan of a file ending with custom-title must also preserve its original Updated timestamp.
+	coldIx := New(Options{
+		ClaudeHomes: []string{claudeHome},
+		CodexHomes:  []string{filepath.Join(home, ".codex")},
+		CacheDir:    filepath.Join(cacheDir, "cold"),
+	})
+	if err := coldIx.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	coldSnap, _ := coldIx.Snapshot()
+	if len(coldSnap) != 2 || coldSnap[0].ID != newID || coldSnap[1].ID != oldID || !coldSnap[1].Updated.Equal(tOld) || coldSnap[1].Title != "旧会话改名" {
+		t.Fatalf("cold scan trailing custom-title altered order/updated: %+v", coldSnap)
+	}
+
+	// Appending a real user turn DOES bump Updated.
+	appendFile(t, oldPath, `{"type":"user","sessionId":"`+oldID+`","cwd":"/w","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"real turn"}}`+"\n")
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = ix.Snapshot()
+	if len(snap) != 2 || snap[0].ID != oldID || !snap[0].Updated.After(tNew) {
+		t.Fatalf("real user turn did not bump Updated/order: %+v", snap)
+	}
+}
+
+func TestSyncNativeTitleBusyScanGateQueuesRefresh(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	claudeHome := filepath.Join(home, ".claude")
+	sid := "c1a00010-0000-4000-8000-000000000001"
+	p := filepath.Join(claudeHome, "projects", "-w", sid+".jsonl")
+	writeFile(t, p, `{"type":"user","sessionId":"`+sid+`","cwd":"/w","timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"busy test"}}`+"\n")
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, p, `{"type":"custom-title","sessionId":"`+sid+`","customTitle":"忙时新标题"}`+"\n")
+
+	// Simulate a non-Refresh scanGate holder (e.g. Touch / List / peek with vaultQueued == false).
+	gate := ix.scanSlot()
+	<-gate
+	done := make(chan struct{})
+	go func() {
+		ix.SyncNativeTitle(ctx, "claude", claudeHome, sid, p)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		gate <- struct{}{}
+		t.Fatal("SyncNativeTitle blocked while scanGate was held")
+	}
+	gate <- struct{}{}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, status := ix.Snapshot()
+		if !status.Scanning && len(snap) == 1 && snap[0].Title == "忙时新标题" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued refresh after busy scanGate did not publish new title: snap=%+v status=%+v", snap, status)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
