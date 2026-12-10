@@ -694,6 +694,110 @@ func (ix *Index) Touch(ctx context.Context, engine, home, path string) (Session,
 	return s, ok, nil
 }
 
+// SyncNativeTitle refreshes an already-indexed session after Argo wrote a
+// native title record (Claude custom-title or Codex session_index.jsonl),
+// updating any published vault snapshot without blocking behind a full scan.
+func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, transcript string) {
+	if ix == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gate := ix.scanSlot()
+	select {
+	case <-gate:
+	default:
+		if ctx.Err() == nil {
+			ix.Refresh(ctx, true)
+		} else {
+			ix.vaultMu.Lock()
+			if ix.vaultQueued {
+				ix.vaultRescan = true
+			}
+			ix.vaultMu.Unlock()
+		}
+		return
+	}
+	defer func() { gate <- struct{}{} }()
+
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	changed := false
+	switch engine {
+	case "codex":
+		if ix.titleCache != nil && home != "" {
+			delete(ix.titleCache, filepath.Join(home, "session_index.jsonl"))
+			if canon := paths.Canonical(home); canon != "" && canon != home {
+				delete(ix.titleCache, filepath.Join(canon, "session_index.jsonl"))
+			}
+		}
+		if len(ix.states) > 0 && sessionID != "" {
+			var titlesByHome map[string]map[string]string
+			for path, st := range ix.states {
+				if st == nil || st.Engine != "codex" || st.ID != sessionID {
+					continue
+				}
+				if home != "" && !paths.SameDir(st.Home, home) {
+					continue
+				}
+				if titlesByHome == nil {
+					titlesByHome = map[string]map[string]string{}
+				}
+				titles, ok := titlesByHome[st.Home]
+				if !ok {
+					if ix.titleCache != nil {
+						delete(ix.titleCache, filepath.Join(st.Home, "session_index.jsonl"))
+					}
+					titles = ix.threadTitles(st.Home)
+					titlesByHome[st.Home] = titles
+				}
+				if title := titles[st.ID]; st.CustomTitle != title {
+					cp := *st
+					cp.CustomTitle = title
+					ix.states[path] = &cp
+					changed = true
+				}
+			}
+		}
+	case "claude":
+		if len(ix.states) > 0 && transcript != "" {
+			var key string
+			var prev *fileState
+			if st := ix.states[transcript]; st != nil {
+				key, prev = transcript, st
+			} else if canon := paths.Canonical(transcript); canon != "" {
+				for k, st := range ix.states {
+					if st != nil && st.Engine == "claude" && paths.Canonical(k) == canon {
+						key, prev = k, st
+						break
+					}
+				}
+			}
+			if prev != nil {
+				homeDir, path := prev.Home, prev.Path
+				ix.mu.Unlock()
+				st, ch, err := ix.update(ctx, "claude", homeDir, path, prev)
+				ix.mu.Lock()
+				if err == nil && st != nil {
+					ix.states[key] = st
+					changed = ch
+				}
+			}
+		}
+	}
+	if !changed {
+		return
+	}
+	ix.unsaved = true
+	ix.vaultMu.Lock()
+	hasVault := ix.vaultSnapshot != nil
+	ix.vaultMu.Unlock()
+	if hasVault {
+		ix.publishVault(ix.states)
+	}
+}
+
 // peek returns path's library entry as the index last read it, without
 // reading the file and without waiting for a running scan (busy). ok is false
 // for a file the index does not hold, or holds nothing to show for yet.
@@ -983,8 +1087,37 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 	var computedHead string
 	good := prev
 	if prev != nil {
-		reset := info.Size() < prev.Offset || (prev.Offset < headBytes && info.Size() != prev.Offset)
-		if !reset && prev.Head != "" && (info.Size() == prev.Offset || prev.Offset >= headBytes) {
+		reset := info.Size() < prev.Offset
+		if !reset && prev.Offset < headBytes && info.Size() != prev.Offset {
+			if prev.Offset > 0 && prev.Size == prev.Offset && info.Size() > prev.Offset && prev.Head != "" {
+				f, err = os.Open(path)
+				if err != nil {
+					return good, false, readFailure(path, err)
+				}
+				var b [headBytes]byte
+				n, rerr := f.ReadAt(b[:], 0)
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					return good, false, readFailure(path, rerr)
+				}
+				if int64(n) < prev.Size {
+					reset = true
+				} else {
+					sumOld := sha256.Sum256(b[:prev.Size])
+					var hexOld [sha256.Size * 2]byte
+					hex.Encode(hexOld[:], sumOld[:])
+					if string(hexOld[:]) != prev.Head {
+						reset = true
+					} else {
+						sumNew := sha256.Sum256(b[:n])
+						var hexNew [sha256.Size * 2]byte
+						hex.Encode(hexNew[:], sumNew[:])
+						computedHead = string(hexNew[:])
+					}
+				}
+			} else {
+				reset = true
+			}
+		} else if !reset && prev.Head != "" && (info.Size() == prev.Offset || prev.Offset >= headBytes) {
 			// A replaced file can keep its length; the head hash tells it
 			// apart from an unchanged one. An append leaves the head alone.
 			f, err = os.Open(path)
@@ -1001,6 +1134,7 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		}
 		if reset {
 			prev = nil
+			computedHead = ""
 		}
 	}
 	if prev == nil {
@@ -1010,6 +1144,11 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		cp.seenPrompts = prev.seenPrompts.clone()
 		prev = &cp
 	}
+	hadUpdated := !prev.Updated.IsZero()
+	startOffset := prev.Offset
+	sawTitle := false
+	sawNonTitle := false
+	lastType := ""
 	changed := false
 	if info.Size() > prev.Offset {
 		if f == nil {
@@ -1018,7 +1157,7 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 				return good, false, readFailure(path, err)
 			}
 		}
-		if prev.Head == "" && computedHead != "" {
+		if computedHead != "" {
 			prev.Head = computedHead
 		}
 		var hr *headHashReader
@@ -1032,7 +1171,18 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 				}
 			}
 		}
-		offset, err := consumeFileHead(ctx, f, prev.Offset, hr, func(line []byte) { parseLine(engine, prev, line) })
+		offset, err := consumeFileHead(ctx, f, prev.Offset, hr, func(line []byte) {
+			recType := parseLine(engine, prev, line)
+			lastType = recType
+			if engine == "claude" && isClaudeTitleType(recType) {
+				sawTitle = true
+			} else {
+				sawNonTitle = true
+			}
+		}, func() {
+			sawNonTitle = true
+			lastType = ""
+		})
 		if err != nil {
 			return good, false, readFailure(path, err)
 		}
@@ -1051,7 +1201,9 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 			prev.ID = id
 		}
 	}
-	if prev.Updated.IsZero() || info.ModTime().After(prev.Updated) {
+	titleOnlyAppend := hadUpdated && prev.Offset > startOffset && sawTitle && !sawNonTitle
+	coldTrailingCustomTitle := !hadUpdated && engine == "claude" && !prev.Updated.IsZero() && lastType == "custom-title"
+	if !titleOnlyAppend && !coldTrailingCustomTitle && (prev.Updated.IsZero() || info.ModTime().After(prev.Updated)) {
 		prev.Updated = info.ModTime()
 	}
 	if prev.Size != info.Size() || !prev.ModTime.Equal(info.ModTime()) {
@@ -1100,14 +1252,14 @@ func consume(ctx context.Context, path string, offset int64, visit func([]byte))
 		return offset, err
 	}
 	defer f.Close()
-	return consumeFileHead(ctx, f, offset, nil, visit)
+	return consumeFileHead(ctx, f, offset, nil, visit, nil)
 }
 
 func consumeFile(ctx context.Context, f *os.File, offset int64, visit func([]byte)) (int64, error) {
-	return consumeFileHead(ctx, f, offset, nil, visit)
+	return consumeFileHead(ctx, f, offset, nil, visit, nil)
 }
 
-func consumeFileHead(ctx context.Context, f *os.File, offset int64, hr *headHashReader, visit func([]byte)) (int64, error) {
+func consumeFileHead(ctx context.Context, f *os.File, offset int64, hr *headHashReader, visit func([]byte), onSkipped func()) (int64, error) {
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return offset, err
 	}
@@ -1167,7 +1319,11 @@ func consumeFileHead(ctx context.Context, f *os.File, offset int64, hr *headHash
 				return offset, err
 			}
 			offset += size
-			if !skipped && len(bytes.TrimSpace(long.Bytes())) > 0 {
+			if skipped {
+				if onSkipped != nil {
+					onSkipped()
+				}
+			} else if len(bytes.TrimSpace(long.Bytes())) > 0 {
 				visit(long.Bytes())
 			}
 			continue
@@ -1341,7 +1497,7 @@ type claudeIndexWire struct {
 	SessionID         string         `json:"sessionId"`
 	CWD               string         `json:"cwd"`
 	Entrypoint        string         `json:"entrypoint"`
-	CustomTitle       string         `json:"customTitle"`
+	CustomTitle       *string        `json:"customTitle"`
 	AITitle           string         `json:"aiTitle"`
 	Summary           string         `json:"summary"`
 	IsSidechain       bool           `json:"isSidechain"`
@@ -1480,27 +1636,31 @@ func noteClaudeSessionPromptKeys(st *fileState, uuid, originMsgID string) bool {
 	return true
 }
 
-func parseLine(engine string, st *fileState, line []byte) {
+func isClaudeTitleType(t string) bool {
+	return t == "custom-title" || t == "ai-title" || t == "summary"
+}
+
+func parseLine(engine string, st *fileState, line []byte) string {
 	if !relevant(engine, st, line) {
-		return // tool traffic and attachments are never decoded
+		return "" // tool traffic and attachments are never decoded
 	}
 	switch engine {
 	case "claude":
-		if parseClaudeWire(st, line) {
-			return
+		if recType, ok := parseClaudeWire(st, line); ok {
+			return recType
 		}
 	case "codex":
 		if parseCodexWire(st, line) {
-			return
+			return ""
 		}
 	}
-	parseLineObject(engine, st, line)
+	return parseLineObject(engine, st, line)
 }
 
-func parseLineObject(engine string, st *fileState, line []byte) {
+func parseLineObject(engine string, st *fileState, line []byte) string {
 	var o map[string]any
 	if json.Unmarshal(line, &o) != nil {
-		return
+		return ""
 	}
 	stamp := stampOf(o["timestamp"])
 	if stamp.IsZero() {
@@ -1515,19 +1675,22 @@ func parseLineObject(engine string, st *fileState, line []byte) {
 	switch engine {
 	case "claude":
 		parseClaude(st, o)
+		t, _ := o["type"].(string)
+		return t
 	case "codex":
 		parseCodex(st, o)
 	}
+	return ""
 }
 
-func parseClaudeWire(st *fileState, line []byte) bool {
+func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 	var w claudeIndexWire
 	if err := json.Unmarshal(line, &w); err != nil {
 		var te *json.UnmarshalTypeError
-		return !errors.As(err, &te) // non-type syntax errors don't need untyped fallback
+		return "", !errors.As(err, &te) // non-type syntax errors don't need untyped fallback
 	}
 	if w.Type == "attachment" {
-		return false
+		return "", false
 	}
 	var origin struct {
 		Kind  string `json:"kind"`
@@ -1537,12 +1700,12 @@ func parseClaudeWire(st *fileState, line []byte) bool {
 		if err := json.Unmarshal(ob, &origin); err != nil {
 			var te *json.UnmarshalTypeError
 			if errors.As(err, &te) {
-				return false
+				return "", false
 			}
 		}
 	}
 	if w.Type == "user" && origin.Kind == "peer" {
-		return false
+		return "", false
 	}
 	var isStr bool
 	var strVal string
@@ -1557,13 +1720,13 @@ func parseClaudeWire(st *fileState, line []byte) bool {
 			if err := json.Unmarshal(mb, &msg); err != nil {
 				var te *json.UnmarshalTypeError
 				if errors.As(err, &te) {
-					return false
+					return "", false
 				}
 			} else {
 				var fb bool
 				isStr, strVal, blocks, fb = decodeIndexContent(msg.Content)
 				if fb {
-					return false
+					return "", false
 				}
 			}
 		}
@@ -1585,8 +1748,8 @@ func parseClaudeWire(st *fileState, line []byte) bool {
 	noteOrigin(st, "claude", w.Entrypoint)
 	switch w.Type {
 	case "custom-title":
-		if v := model.TitleLine(w.CustomTitle); v != "" {
-			st.CustomTitle = v
+		if w.CustomTitle != nil {
+			st.CustomTitle = model.TitleLine(*w.CustomTitle)
 		}
 	case "ai-title":
 		if v := model.TitleLine(w.AITitle); v != "" {
@@ -1602,18 +1765,18 @@ func parseClaudeWire(st *fileState, line []byte) bool {
 		}
 	case "user":
 		if !needContent {
-			return true
+			return w.Type, true
 		}
 		raw := claudeUserPromptTextWire(isStr, strVal, blocks)
 		if strings.TrimSpace(raw) == "" {
-			return true
+			return w.Type, true
 		}
 		text, ok := promptText(raw)
 		if !ok {
-			return true
+			return w.Type, true
 		}
 		if !noteClaudeSessionPromptKeys(st, w.UUID, origin.MsgID) {
-			return true
+			return w.Type, true
 		}
 		st.Messages++
 		st.RecentPrompt = text
@@ -1621,7 +1784,7 @@ func parseClaudeWire(st *fileState, line []byte) bool {
 			st.FirstPrompt = text
 		}
 	}
-	return true
+	return w.Type, true
 }
 
 func parseCodexWire(st *fileState, line []byte) bool {
@@ -1928,8 +2091,8 @@ func parseClaude(st *fileState, o map[string]any) {
 	noteOrigin(st, "claude", str(o["entrypoint"]))
 	switch str(o["type"]) {
 	case "custom-title":
-		if v := model.TitleLine(str(o["customTitle"])); v != "" {
-			st.CustomTitle = v
+		if raw, ok := o["customTitle"].(string); ok {
+			st.CustomTitle = model.TitleLine(raw)
 		}
 	case "ai-title":
 		if v := model.TitleLine(str(o["aiTitle"])); v != "" {

@@ -163,21 +163,30 @@ test('history replacement keeps its top anchor', async () => {
 });
 
 test('detached polling scans new pages once without advancing the displayed cursor', async () => {
+  let latestLoaded = false;
   const c = chat(q => q.after === 100 ? page(blocks(901, 100, 'New'), 100, 200, true)
     : q.after === 200 ? page([], 200, 250, true)
     : q.after === 250 ? page(blocks(2, 250, 'Last'), 250, 300)
-    : q.after === 300 ? page([], 300, 300) : page(blocks(4)));
+    : q.after === 300 ? page([], 300, 300)
+    : latestLoaded ? page([...blocks(901, 100, 'New'), ...blocks(2, 250, 'Last')], 100, 300, false)
+    : page(blocks(4)));
   c.active = c.visible = true;
-  await c.load('latest'); c.stuck = false;
+  await c.load('latest'); latestLoaded = true; c.stuck = false;
   const visible = ids(c), top = c.scroller.scrollTop;
   for (let i = 0; i < 4; i++) await c.poll();
   assert.deepEqual(c.calls.slice(1).map(q => q.after), [100, 200, 250, 300]);
   assert.deepEqual(ids(c), visible);
   assert.equal(c.end, 100); assert.equal(c.windowPage.end, 100);
   assert.equal(c.scroller.scrollTop, top); assert.equal(c.jump.hidden, false);
+  // Resuming at bottom when >1 page behind (newer:true) skips stale intermediate crawl and jumps straight to latest.
   c.stuck = true;
-  for (let i = 0; i < 3; i++) await c.poll();
-  assert.deepEqual(c.calls.slice(-3).map(q => q.after), [100, 200, 250]);
+  await c.poll();
+  assert.equal(c.calls.at(-1).after, 100);
+  assert.equal(c.end, 100, 'stale intermediate page with newer:true is not rendered');
+  assert.equal(c.pendingJumpLatest, true);
+  assert.equal(c.pollDelay, 0);
+  await c.poll();
+  assert.deepEqual({ ...c.calls.at(-1) }, {});
   assert.equal(c.end, 300);
   assert.equal(ids(c).at(-1), 'Last1');
   assert.equal(c.windowPage.items.filter(it => it.id.startsWith('New')).length, 901);
@@ -185,20 +194,27 @@ test('detached polling scans new pages once without advancing the displayed curs
 
 test('an in-flight scanned page never skips undisplayed records when following resumes', async t => {
   for (const detachAgain of [false, true]) await t.test(detachAgain ? 'scrolls back up before the response' : 'remains at the bottom', async () => {
-    let release, waiting = false;
+    let release, waiting = false, loaded = false;
     const c = chat(q => {
       if (q.after === 200 && !waiting) { waiting = true; return new Promise(resolve => { release = resolve; }); }
-      return q.after === 100 ? page(blocks(2, 100, 'First'), 100, 200, true) : page(blocks(4));
+      if (q.after === 100) return page(blocks(2, 100, 'First'), 100, 200, true);
+      return loaded ? page([...blocks(2, 100, 'First'), ...blocks(2, 200, 'Second')], 100, 300, false) : page(blocks(4));
     });
     c.active = c.visible = true;
-    await c.load('latest'); c.stuck = false; await c.poll();
+    await c.load('latest'); loaded = true; c.stuck = false; await c.poll();
     const pending = c.poll(); c.stuck = true;
     if (detachAgain) c.stuck = false;
     release(page(blocks(2, 200, 'Second'), 200, 300)); await pending;
     assert.equal(c.end, 100); assert.deepEqual(ids(c), blocks(4).map(it => it.id));
     c.stuck = true; await c.poll();
     assert.equal(c.calls.at(-1).after, 100);
-    assert.equal(c.end, 200); assert.equal(ids(c).at(-1), 'First1');
+    assert.equal(c.pendingJumpLatest, true);
+    assert.equal(c.pollDelay, 0);
+    await c.poll();
+    assert.deepEqual({ ...c.calls.at(-1) }, {});
+    assert.equal(c.end, 300);
+    assert.ok(c.items.has('First0') && c.items.has('First1'), 'undisplayed First records are included, never skipped');
+    assert.equal(ids(c).at(-1), 'Second1');
   });
 });
 

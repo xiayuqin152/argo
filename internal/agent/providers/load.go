@@ -309,6 +309,30 @@ func (loader *Loader) LoadMember(ctx context.Context, m model.Manifest, id strin
 	return s, metadata, nil
 }
 
+// ApplyNativeTitle updates a frozen Loader's cached native custom title after
+// Argo appends a native title or clear record. Unfrozen loaders pick up the
+// record on their next Refresh in transcript order; frozen ended loaders stay
+// frozen to external post-exit activity while reflecting Argo's own write.
+func (loader *Loader) ApplyNativeTitle(engine, sessionID, title string) {
+	state := &loader.state
+	state.Lock()
+	defer state.Unlock()
+	if !state.nativeFrozen {
+		return
+	}
+	clean := model.TitleLine(strings.TrimSpace(title))
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "claude":
+		if state.claude != nil && state.claude.main != nil && (sessionID == "" || state.claude.root.ID == "" || state.claude.root.ID == sessionID) {
+			state.claude.main.customTitle = clean
+		}
+	case "codex":
+		if state.codex != nil && (sessionID == "" || state.codex.rootID == sessionID) {
+			state.codex.title = clean
+		}
+	}
+}
+
 func (loader *Loader) load(m model.Manifest, keep bool) (model.Snapshot, bool) {
 	s, _, ok := loader.loadFor(nil, m, keep, "")
 	return s, ok

@@ -301,15 +301,17 @@ func (s *Server) agentFollow(w http.ResponseWriter, r *http.Request) {
 }
 
 // renameAgent is PUT /api/agents/{run} {title} (v1.22): store the manual
-// title in the manifest. An empty title clears the rename and restores the
+// title in the manifest and automatically sync it into Claude Code's
+// custom-title transcript record or Codex's session_index.jsonl so Persona and
+// CLI --resume reflect Argo renames without typing into the PTY. An empty
+// title clears the rename (and clears the native record only when it still
+// matches Argo's previous manual title) and restores the
 // native/first-prompt/directory priority.
 //
-// FT130-03: native asks the CLI to keep the title too, for its own resume
-// list: "/rename <title>" goes through the queue (at once while idle, after
-// the turn while working). Measured (composer report r13): Claude Code
-// 2.1.289 writes a custom-title record, Codex 0.163 a thread_name in its
-// session index. Other CLIs have no such command: refused before anything
-// changes. The native records are never written by loomd.
+// FT130-03: native additionally asks the CLI to keep the title via
+// "/rename <title>" through the queue (at once while idle, after the turn
+// while working). Other CLIs have no such command: refused before anything
+// changes.
 func (s *Server) renameAgent(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Title  string `json:"title"`
@@ -337,11 +339,12 @@ func (s *Server) renameAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	m, err := s.agents.rename(run, title)
+	m, oldTitle, gen, err := s.agents.rename(run, title, true)
 	if err != nil {
 		agentFail(w, err)
 		return
 	}
+	s.syncManagedNativeTitle(m, oldTitle, title, gen)
 	s.agents.renamedSource(m.ID)
 	if info, terr := s.agentTerminal(m.ID); terr == nil && info.Alive {
 		syncTitle := m.Title

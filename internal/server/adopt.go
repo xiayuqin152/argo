@@ -70,7 +70,13 @@ func (s *Server) adoptTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	// Everything the resume needs is checked before the CLI gets a key: a
 	// refusal after its exit would leave the user with nothing (BG133-01).
-	plan, refused := s.prepareSession(r.Context(), sessionAction{AwaitViewer: body.AwaitViewer, WS: info.WS, Engine: engine, Profile: typedProfile(info.LastCommand, engine), Context: context, Cols: cols, Rows: rows}, u.Session.ID, false)
+	action := sessionAction{AwaitViewer: body.AwaitViewer, WS: info.WS, Engine: engine, Profile: typedProfile(info.LastCommand, engine), Context: context, Cols: cols, Rows: rows}
+	if info.Pinned {
+		if t := strings.TrimSpace(info.Title); t != "" {
+			action.Title = &t
+		}
+	}
+	plan, refused := s.prepareSession(r.Context(), action, u.Session.ID, false)
 	if refused != nil {
 		refused.write(w)
 		return

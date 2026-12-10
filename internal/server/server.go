@@ -115,9 +115,10 @@ const Embedded = desktop.Embedded
 type Server struct {
 	ledgerDispatchMu sync.Mutex                                                   // one selection's start + association, not a task queue
 	startLedgerTask  func(providers.TaskSpec, string) (providers.TaskMeta, error) // nil: native task engine
-	wsDeleteMu       sync.Mutex                                                   // one workspace deletion or restore at a time
-	taskLocks        keyedLocks                                                   // per-project/name/repo task locks (tasks.go)
-	retiredMu        sync.Mutex                                                   // serializes retired task name file access (tasks.go)
+	wsDeleteMu          sync.Mutex // one workspace deletion or restore at a time
+	taskLocks           keyedLocks // per-project/name/repo task locks (tasks.go)
+	terminalRenameLocks keyedLocks // per-terminal rename serialization (terminals.go)
+	retiredMu           sync.Mutex // serializes retired task name file access (tasks.go)
 	tasks            taskIndex                                                    // GET /api/tasks record cache
 	races            raceWatch                                                    // FT56-03: race settle state for /api/attention
 	taskAgents       providers.TaskAgents                                         // task.stuck transcripts (FT129-02)
@@ -287,8 +288,9 @@ type Server struct {
 	linked     *linkedWorktrees // D65 linked worktrees of the Projects' repositories (linked.go)
 	gitCache   *gitStatusCache
 	headCache  *gitHeadCache
-	agents     *agentHub
-	bgWatch    *backgroundWatch // FT149-02 host-wide Claude --bg jobs (background.go)
+	agents       *agentHub
+	nativeTitles *nativeTitleSyncer // automatic Claude/Codex native session title sync
+	bgWatch      *backgroundWatch   // FT149-02 host-wide Claude --bg jobs (background.go)
 	bgFeed     *backgroundHub   // shared per-profile background feed pollers (background.go)
 	queue      *queueHub        // v1.22 #6 message queue (queue.go)
 	conditions *conditionHub
@@ -580,6 +582,7 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.external = newExternalWatch(s)
 	s.sessionSearchSlots = make(chan struct{}, 2)
 	s.agents = newAgentHub(s)
+	s.nativeTitles = newNativeTitleSyncer(s)
 	s.bgWatch = newBackgroundWatch(s)
 	s.bgFeed = newBackgroundHub(s)
 	unreload, unlock := statefile.OnTextRewritten(s.agents.reloadManifests), statefile.LockText("run-manifest", s.agents.lockManifest)

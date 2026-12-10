@@ -178,9 +178,11 @@ export class FloatingTerminal {
   toggle(pane) { return this.state ? (this.state.collapsed ? this.show() : this.collapse()) : this.open(pane); }
   show() {
     if (!this.state) return false;
+    const wasHidden = !!(this.state.collapsed || this.el?.hidden);
     this.state.collapsed = false;
     this.activity = false;
     this.paint();
+    if (wasHidden) this.pane?.chat?.onReveal?.();
     this.pane?.ensureOpen();
     this.pane?.focus();
     this.save();

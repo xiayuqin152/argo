@@ -607,14 +607,18 @@ export class AgentChat {
     this.pinningLayout = false;
     this.scrollPinSeq = 0;
     this.scrollPinFrame = 0;
+    this.scrollPinFrame2 = 0;
     this.userScrollUntil = 0;
+    this.userScrollAwayUntil = 0;
     this._inBottom = false;
     this.programmaticToggle = new WeakMap();
     this._revealingDisclosures = false;
     this.pollDelay = null;
+    this.pendingJumpLatest = false;
     this.runTickTimer = null;
     this.scroller.addEventListener('scroll', () => {
       if (this._inBottom) return;
+      if (!this.visible && !this.hasRecentUserScrollIntent()) return;
       const wasStuck = this.stuck;
       const geomChanged = this.hasScrollGeomChanged();
       if (wasStuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent() && (this.pinningLayout || geomChanged)) {
@@ -626,6 +630,7 @@ export class AgentChat {
         return;
       }
       this.stuck = nearChatBottom(this.scroller);
+      if (!wasStuck && this.stuck) this.userScrollAwayUntil = 0;
       this.recordScrollGeom();
       const jumpHidden = this.stuck && this.mode === 'latest';
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
@@ -645,6 +650,22 @@ export class AgentChat {
     };
     this.list.addEventListener('load', onImageSettle, true);
     this.list.addEventListener('error', onImageSettle, true);
+    this.list.addEventListener('click', (e) => {
+      if (e?.defaultPrevented) return;
+      const target = e?.target?.nodeType === 1 ? e.target : e?.target?.parentElement;
+      const summary = target?.closest?.('summary');
+      if (!summary || !this.list.contains?.(summary)) return;
+      const interactive = target?.closest?.('button, a, input, select, textarea');
+      if (interactive && summary.contains?.(interactive)) return;
+      const det = summary.parentElement || summary.parentNode;
+      if (!det || det.tagName !== 'DETAILS') return;
+      let firstSummary = null;
+      for (const c of det.children || []) {
+        if (c.tagName === 'SUMMARY') { firstSummary = c; break; }
+      }
+      if (firstSummary !== summary) return;
+      this.markUserScrollIntent();
+    });
     this.list.addEventListener('toggle', (e) => {
       const det = e?.target;
       if (!det || det.tagName !== 'DETAILS' || this._revealingDisclosures) return;
@@ -660,8 +681,9 @@ export class AgentChat {
         this.reconcileDisclosureToggle();
       }
     }, true);
-    const onScrollInteract = () => {
-      this.markUserScrollIntent();
+    const onScrollInteract = (e) => {
+      const away = !(e?.type === 'wheel' && Number.isFinite(e.deltaY) && e.deltaY > 0);
+      this.markUserScrollIntent({ away });
       if (this.active && !this.disposed && !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
         this.p.markSeen?.();
       }
@@ -672,8 +694,10 @@ export class AgentChat {
       if (!e?.target || e.target === this.scroller) this.markUserScrollIntent();
     }, { passive: true });
     this.scroller.addEventListener('keydown', (e) => {
-      if (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'End' || e.key === ' ') {
-        this.markUserScrollIntent();
+      if (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp' || (e.key === ' ' && e.shiftKey)) {
+        this.markUserScrollIntent({ away: true });
+      } else if (e.key === 'PageDown' || e.key === 'End' || e.key === ' ') {
+        this.markUserScrollIntent({ away: false });
       }
     });
     this.observer = new IntersectionObserver((entries) => {
@@ -681,7 +705,7 @@ export class AgentChat {
       this.visible = entries.at(-1).isIntersecting;
       this.lastScrollerHeight = undefined;
       if (this.visible) {
-        if (!wasVisible && this.active && this.stuck && this.mode === 'latest') {
+        if (!wasVisible && this.active && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
           this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
         }
         this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
@@ -698,7 +722,7 @@ export class AgentChat {
           const sh = this.scroller.clientHeight;
           if (sh !== this.lastScrollerHeight) {
             this.lastScrollerHeight = sh;
-            if (this.stuck && this.mode === 'latest') this.bottom();
+            if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
           }
           return;
         }
@@ -713,7 +737,12 @@ export class AgentChat {
     this.resizeObserver.observe(this.navigation.el);
     this.onVisibility = () => {
       if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
-      else { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      else {
+        if (this.active && this.visible && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
+          this.pinToBottomAfterLayout({ immediate: true });
+        }
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+      }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
     this.unsub = bus.on('agents', (d) => {
@@ -1094,7 +1123,7 @@ export class AgentChat {
       if (!this.disposed) this.resizeInput();
     });
   }
-  resizeInput() {
+  resizeInput({ skipBottom = false } = {}) {
     // Batch all DOM layout reads BEFORE style/class mutations to avoid forced reflows.
     const width = this.el.clientWidth;
     if (!this.active || !width) { this.lastScrollerHeight = undefined; return; }
@@ -1207,7 +1236,7 @@ export class AgentChat {
     if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
     const scrollerChanged = this.lastScrollerHeight !== scrollerHeight;
     this.lastScrollerHeight = scrollerHeight;
-    if ((scrollerChanged || widthChanged || this.hasScrollGeomChanged()) && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
+    if (!skipBottom && (scrollerChanged || widthChanged || this.hasScrollGeomChanged()) && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
     else this.recordScrollGeom();
     if (widthChanged || heightChanged || scrollerChanged || (this.rail?.preview && !this.rail.preview.hidden)) this.rail?.onResize?.();
     if (widthChanged || heightChanged || scrollerChanged || this.selectionBar?.open) this.selectionBar?.onResize?.();
@@ -1371,8 +1400,9 @@ export class AgentChat {
       this.applyLifecycle(null);
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       if (user) this.p.markSeen?.();
-      this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); if (user) this.focus();
-      if (this.stuck && this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: !this.el.clientWidth });
+      const willPin = this.stuck && this.mode === 'latest';
+      this.p.takeoverToast?.remove(); this.resizeInput({ skipBottom: willPin }); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); if (user) this.focus();
+      if (willPin) this.pinToBottomAfterLayout({ immediate: true });
     } else {
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
       if (this.editingComment) {
@@ -1440,8 +1470,11 @@ export class AgentChat {
     if (!this.canPoll()) return;
     clearTimeout(this.timer);
     this.pollDelay = null;
-    if (!this.loading && this.mode === 'latest') await this.load(this.identity ? 'tail' : 'latest');
-    else this.schedulePoll();
+    if (!this.loading && this.mode === 'latest') {
+      const jumpLatest = this.pendingJumpLatest && this.stuck;
+      this.pendingJumpLatest = false;
+      await this.load(!this.identity || jumpLatest ? 'latest' : 'tail');
+    } else this.schedulePoll();
   }
   applyWaitingPage(page) {
     this.applyLifecycle(page);
@@ -1527,6 +1560,7 @@ export class AgentChat {
     if (location?.signal?.aborted || (location?.valid && !location.valid())) return;
     if (dir === 'around' || dir === 'latest' || ((dir === 'before' || dir === 'after') && this.loading && this.loadingDir === 'tail')) this.cancelRead();
     if (this.loading || this.disposed) return;
+    if (dir !== 'tail') this.pendingJumpLatest = false;
     if (this.windowPage.move(dir)) { this.showWindow(dir, true); this.schedulePoll(); return; }
     const seq = ++this.seq;
     this.loading = true;
@@ -1672,6 +1706,15 @@ export class AgentChat {
         if (page.items.length && this.reconcilePending(page.items)) this.renderPending();
         return;
       }
+      if (dir === 'tail' && page.newer && !page.cleared && this.stuck && this.mode === 'latest') {
+        // We fell >1 page behind while pinned to latest (e.g. returning to a tab
+        // left idle for hours). Skip rendering stale intermediate pages and jump
+        // straight to the newest page immediately instead of crawling 5s/page.
+        if (page.items?.length && this.reconcilePending(page.items)) this.renderPending();
+        this.pendingJumpLatest = true;
+        nextPollMs = 0;
+        return;
+      }
       if (dir === 'tail' && !page.cleared && q.after !== this.end) {
         // The user reached the bottom while a scanned-cursor request was in
         // flight. Read from the displayed cursor on the next poll to fill gaps.
@@ -1740,7 +1783,9 @@ export class AgentChat {
     this.claimedEchoRows?.clear?.();
     this.windowPage.clear(); this.items.clear();
     this.tailEnd = undefined;
+    this.pendingJumpLatest = false;
     this.lastScrollGeom = null;
+    this.userScrollAwayUntil = 0;
     this.cancelLayoutPin?.();
     this.projectedRows = this.projected = this.renderedProjection = null;
     this.start = this.end = 0; this.mode = 'latest'; this.stuck = true;
@@ -1816,8 +1861,17 @@ export class AgentChat {
     this.renderItems(replace);
     this.renderPending(); this.renderQuestion(); this.renderApprovals();
     if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
-    if ((dir === 'latest' || dir === 'tail') && this.stuck) this.bottom();
-    else if (replace && dir !== 'latest') { this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; this.recordScrollGeom(); }
+    if ((dir === 'latest' || dir === 'tail') && this.stuck && !this.hasRecentUserScrollAwayIntent()) {
+      if (this.active && this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: true });
+      else this.bottom();
+    } else if ((dir === 'latest' || dir === 'tail') && this.stuck) {
+      if (typeof nearChatBottom === 'function' && Number.isFinite(this.scroller?.scrollHeight) && Number.isFinite(this.scroller?.clientHeight) && this.scroller.clientHeight > 0) {
+        this.stuck = nearChatBottom(this.scroller);
+        const jumpHidden = this.stuck && this.mode === 'latest';
+        if (this.jump && this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+      }
+      this.recordScrollGeom();
+    } else if (replace && dir !== 'latest') { this.cancelLayoutPin(); this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; this.recordScrollGeom(); }
     else if (!this.stuck) { this.jump.hidden = false; this.recordScrollGeom(); }
     else this.recordScrollGeom();
     this.rail?.onItemsChanged?.(dir);
@@ -3343,7 +3397,7 @@ export class AgentChat {
     this.renderPending();
     const wasHistory = this.mode === 'history';
     this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.saveDraft();
-    if (!wasHistory) { this.stuck = true; this.bottom(); }
+    if (!wasHistory) { this.userScrollAwayUntil = 0; this.stuck = true; this.bottom(); }
     this.focus();
     // Input remains editable during delivery. A failing older request restores
     // its text only if no newer draft/send has taken its place.
@@ -3516,6 +3570,7 @@ export class AgentChat {
     this.renderPending();
     if (wasHistory) {
       if (result.ok && this.canRetry(pending)) {
+        this.userScrollAwayUntil = 0;
         if (this.windowPage?.later) {
           this.stuck = true;
           void this.load('latest');
@@ -4499,30 +4554,53 @@ export class AgentChat {
       cancelAnimationFrame(this.scrollPinFrame);
     }
     this.scrollPinFrame = 0;
+    if (this.scrollPinFrame2 && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scrollPinFrame2);
+    }
+    this.scrollPinFrame2 = 0;
   }
-  markUserScrollIntent() {
+  markUserScrollIntent({ away = true } = {}) {
     this.cancelLayoutPin();
-    this.userScrollUntil = Date.now() + 250;
+    const until = Date.now() + 250;
+    this.userScrollUntil = until;
+    this.userScrollAwayUntil = away ? until : 0;
   }
   hasRecentUserScrollIntent() {
     return Date.now() <= (this.userScrollUntil || 0);
   }
+  hasRecentUserScrollAwayIntent() {
+    return Date.now() <= (this.userScrollAwayUntil || 0);
+  }
+  onReveal() {
+    if (this.disposed || !this.active) return;
+    if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
+      this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
+    }
+  }
   pinToBottomAfterLayout({ immediate = true } = {}) {
     if (!this.active || !this.scroller || this.disposed) return;
+    this.cancelLayoutPin();
     const seq = (this.scrollPinSeq = (this.scrollPinSeq || 0) + 1);
     this.pinningLayout = true;
     this.stuck = true;
     if (immediate) this.bottom();
     if (typeof requestAnimationFrame === 'function') {
-      if (this.scrollPinFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrollPinFrame);
+      const canPin = () => seq === this.scrollPinSeq && !this.disposed && this.active && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent();
       this.scrollPinFrame = requestAnimationFrame(() => {
-        if (seq !== this.scrollPinSeq || this.disposed) return;
         this.scrollPinFrame = 0;
-        if (this.active && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
-          this.bottom();
+        if (seq !== this.scrollPinSeq || this.disposed) return;
+        if (!canPin()) {
+          this.pinningLayout = false;
+          return;
         }
-        Promise.resolve().then(() => {
-          if (seq === this.scrollPinSeq) this.pinningLayout = false;
+        this.bottom();
+        this.scrollPinFrame2 = requestAnimationFrame(() => {
+          this.scrollPinFrame2 = 0;
+          if (seq !== this.scrollPinSeq || this.disposed) return;
+          if (canPin()) this.bottom();
+          Promise.resolve().then(() => {
+            if (seq === this.scrollPinSeq) this.pinningLayout = false;
+          });
         });
       });
     } else {
@@ -4717,6 +4795,7 @@ export class AgentChat {
   async latest() {
     this.jumpFocus?.();
     const restore = this.jumpFocus = this.holdControlFocus(this.jump);
+    this.userScrollAwayUntil = 0;
     this.stuck = true;
     try { await this.load('latest'); }
     finally {

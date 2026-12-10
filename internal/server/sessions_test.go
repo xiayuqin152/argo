@@ -466,7 +466,7 @@ func TestNativeTitleUpdatesReachCachedViewCardEventsAndHistory(t *testing.T) {
 			}
 			sub, cancel := e.s.agents.subscribe()
 			defer cancel()
-			check := func(want string) teamView {
+			check := func(want, wantCustom string) teamView {
 				t.Helper()
 				var v teamView
 				e.api(http.MethodGet, "/api/agents/"+m.ID, nil, &v)
@@ -475,8 +475,8 @@ func TestNativeTitleUpdatesReachCachedViewCardEventsAndHistory(t *testing.T) {
 				}
 				var history []sessionView
 				e.api(http.MethodGet, "/api/sessions?ws="+ws, nil, &history)
-				if len(history) != 1 || history[0].Title != want || history[0].CustomTitle != "" {
-					t.Fatalf("native history/provenance: %+v, want %q", history, want)
+				if len(history) != 1 || history[0].Title != want || history[0].CustomTitle != wantCustom {
+					t.Fatalf("native history/provenance: %+v, want title=%q custom=%q", history, want, wantCustom)
 				}
 				// The existing shared feed must publish while the native CLI
 				// stays quiet, well before the view's 30-second age expires.
@@ -493,23 +493,32 @@ func TestNativeTitleUpdatesReachCachedViewCardEventsAndHistory(t *testing.T) {
 					}
 				}
 			}
-			before := check("初始原生标题")
+			before := check("初始原生标题", "")
 			longTitle := "test 修复主标签侧栏历史的原生标题自动同步与中文边界 👩‍💻"
 			setNative(longTitle)
-			after := check(longTitle)
+			after := check(longTitle, "")
 			if after.Revision == before.Revision {
 				t.Fatal("native rename did not invalidate the cached revision")
 			}
 			var renamed struct{ Title string }
 			e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": "argo"}, &renamed)
-			manual := check("argo")
-			if manual.Revision != after.Revision || newAgentEvent(m.ID, ws, manual).sameAs(newAgentEvent(m.ID, ws, after)) {
+			wantCustom := ""
+			if engine == "claude" {
+				wantCustom = "argo"
+			}
+			manual := check("argo", wantCustom)
+			if newAgentEvent(m.ID, ws, manual).sameAs(newAgentEvent(m.ID, ws, after)) {
+				t.Fatal("manual rename must publish a distinct agent event")
+			}
+			sameRev := after
+			sameRev.Title = "argo"
+			if newAgentEvent(m.ID, ws, sameRev).sameAs(newAgentEvent(m.ID, ws, after)) {
 				t.Fatal("manual rename must publish even with an unchanged transcript revision")
 			}
 			setNative("后续原生标题继续更新并且不得覆盖用户主动设置的 argo")
-			check("argo")
+			check("argo", wantCustom)
 			e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": ""}, &renamed)
-			check("后续原生标题继续更新并且不得覆盖用户主动设置的 argo")
+			check("后续原生标题继续更新并且不得覆盖用户主动设置的 argo", "")
 			if saved, err := store.Manifest(m.ID); err != nil || saved.Title != "" {
 				t.Fatalf("native title was copied into the manual override: %+v %v", saved, err)
 			}
