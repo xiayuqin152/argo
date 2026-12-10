@@ -85,9 +85,14 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                加 --snapshot 附带操作后的交互快照，加 --diff 附带相对上次快照的变化
   wait <ms> | wait --text <文本> | wait --load   [--timeout <ms>]
   screenshot [--full | --ref @eN | --selector <css> | --clip x,y,w,h] [--annotate]
+             [--width <px>] [--height <px>] [--hide <css>]… [--scroll-selector <css>]
              [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] <png 路径>
                                默认截当前可见区域；--ref/--selector 只截该元素（--padding 外扩），
-                               --clip 截页面坐标区域（CSS 像素），--full 原生整页捕获（上限 4000 万像素）；
+                               --clip 截页面坐标区域（CSS 像素），--full 原生整页捕获（自动识别 SPA 内部滚动容器，
+                               可用 --scroll-selector 指定容器；上限 4000 万像素）；
+                               --width（320..3840）/ --height（240..2160）/ --hide <css>（可重复，最多 20 条）
+                               在后台独立的宽屏离屏视图里用同一登录态截图，不影响用户可见的浏览器窗格
+                               （宽屏/隐藏模式不能与 --annotate 或 --ref 联用，局部截图用 --selector）；
                                --dpr 2 出 Retina 清晰图（默认跟随本地 viewport）；--wait-idle 先等网络空闲和字体加载；
                                --copy 同时放进 Mac 剪贴板（需打开 Mac 能力的剪贴板开关）。上限 8 MiB
   pdf [--paper A4|Letter] [--landscape] <pdf 路径>   整页 PDF（上限 8 MiB）
@@ -609,6 +614,50 @@ func parseBrowserStep(words []string) (browserStep, error) {
 				return st, usageErr("--padding 应为 0 到 1000 的像素数：%q", v)
 			}
 			args["padding"] = n
+		case op == "screenshot" && w == "--width":
+			v, err := next()
+			if err != nil {
+				return st, err
+			}
+			n, perr := strconv.Atoi(v)
+			if perr != nil || n < 320 || n > 3840 {
+				return st, usageErr("--width 应为 320..3840 的整数像素：%q", v)
+			}
+			args["width"] = n
+		case op == "screenshot" && w == "--height":
+			v, err := next()
+			if err != nil {
+				return st, err
+			}
+			n, perr := strconv.Atoi(v)
+			if perr != nil || n < 240 || n > 2160 {
+				return st, usageErr("--height 应为 240..2160 的整数像素：%q", v)
+			}
+			args["height"] = n
+		case op == "screenshot" && w == "--hide":
+			v, err := next()
+			if err != nil {
+				return st, err
+			}
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" || len(trimmed) > 500 {
+				return st, usageErr("--hide 应为非空 CSS 选择器（最多 500 字节）：%q", v)
+			}
+			cur, _ := args["hideSelectors"].([]string)
+			if len(cur) >= 20 {
+				return st, usageErr("--hide 最多指定 20 个 CSS 选择器")
+			}
+			args["hideSelectors"] = append(cur, trimmed)
+		case op == "screenshot" && w == "--scroll-selector":
+			v, err := next()
+			if err != nil {
+				return st, err
+			}
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" || len(trimmed) > 2000 {
+				return st, usageErr("--scroll-selector 应为非空 CSS 选择器（最多 2000 字节）：%q", v)
+			}
+			args["scrollSelector"] = trimmed
 		case op == "pdf" && w == "--paper":
 			v, err := next()
 			if err != nil {
@@ -808,7 +857,7 @@ func parseBrowserStep(words []string) (browserStep, error) {
 			err = usageErr("用法：argo browser wait <ms> | --text <文本> | --load")
 		}
 	case "screenshot":
-		if err = need(1, "[--full|--ref @eN|--selector <css>|--clip x,y,w,h] [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] <png 路径>"); err == nil {
+		if err = need(1, "[--full|--ref @eN|--selector <css>|--clip x,y,w,h] [--width <px>] [--height <px>] [--hide <css>]… [--scroll-selector <css>] [--annotate] [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] <png 路径>"); err == nil {
 			st.shot, err = filepath.Abs(pos[0])
 		}
 	case "pdf":

@@ -74,7 +74,10 @@ final class BrowserScreenshotWiringTests: XCTestCase {
         let source = try LoomSource.read("BrowserAutomation.swift")
         let shot = try LoomSource.slice(source, from: "private func screenshot(", to: "private func captureMutationAllowed")
         XCTAssertTrue(shot.contains("var scrolledDuringCapture = false"))
-        XCTAssertTrue(shot.contains("if scrolledDuringCapture, tabs.catalog.tab(view.tabID)?.takeover != true"),
+        XCTAssertTrue(shot.contains("let canRestore = tabs.catalog.tab(view.tabID)?.takeover != true"))
+        XCTAssertTrue(shot.contains("if canRestore, let originalScroller, scrolledDuringCapture"),
+                      "inner scroller restoration runs only when scrolled and not taken over")
+        XCTAssertTrue(shot.contains("if canRestore, (mayHaveScrolledWindow || (originalScroller == nil && scrolledDuringCapture))"),
                       "viewport-only screenshot must not call scrollTo when no scroll happened")
         let scroll = try LoomSource.slice(source, from: "private func scrollTo(", to: "private func snapshot(")
         XCTAssertTrue(scroll.contains("setTimeout(finish, 50)"),
@@ -91,8 +94,11 @@ final class BrowserScreenshotWiringTests: XCTestCase {
     func testLoopbackProxyBypassScrollRestoreCleanupAndUserDisconnectWiring() throws {
         let auto = try LoomSource.read("BrowserAutomation.swift")
         let shot = try LoomSource.slice(auto, from: "private func screenshot(", to: "private func captureMutationAllowed")
-        XCTAssertTrue(shot.contains("scrollTo(view, x: original.x, y: original.y, checkGate: false)"),
-                      "screenshot scroll restoration must run even when capture failed after revoke/timeout")
+        let scrollerRestore = try XCTUnwrap(shot.range(of: "await restoreScroll(view, to: originalScroller)"))
+        let resetScroller = try XCTUnwrap(shot.range(of: "await resetCaptureScroller(view)"))
+        let windowRestore = try XCTUnwrap(shot.range(of: "await restoreScroll(view, to: originalWindow)"))
+        XCTAssertTrue(scrollerRestore.lowerBound < resetScroller.lowerBound && resetScroller.lowerBound < windowRestore.lowerBound,
+                      "live cleanup must restore inner scroller, reset captureScroller, and then restore original window scroll")
         let restore = try LoomSource.slice(auto, from: "private func restoreScroll(", to: "private func restoreFixed(")
         XCTAssertTrue(restore.contains("checkGate: false"))
 

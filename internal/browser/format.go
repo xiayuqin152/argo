@@ -208,11 +208,21 @@ func Format(op string, out map[string]any) string {
 		v, _ := json.Marshal(out["value"])
 		line("%s", v)
 	case "screenshot":
+		path := out["path"]
+		if path == nil {
+			path = out["savedPath"]
+		}
 		w, h := out["width"], out["height"]
 		if w != nil && h != nil {
-			line("已保存 %s（%v×%v，%v 字节）", out["path"], w, h, out["bytes"])
+			line("已保存 %s（%v×%v，%v 字节）", path, w, h, out["bytes"])
 		} else {
-			line("已保存 %s（%v 字节）", out["path"], out["bytes"])
+			line("已保存 %s（%v 字节）", path, out["bytes"])
+		}
+		if sp, _ := out["savedPath"].(string); sp != "" && out["path"] != nil && fmt.Sprint(out["path"]) != sp {
+			line("远程保存：%s", sp)
+		}
+		if off, _ := out["offscreen"].(bool); off {
+			line("已使用后台宽屏离屏视图截图（未改动可见浏览器窗格）")
 		}
 		if c, _ := out["copied"].(bool); c {
 			line("已放进 Mac 剪贴板，可以直接 Cmd+V 粘贴")

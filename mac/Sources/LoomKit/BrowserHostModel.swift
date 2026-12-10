@@ -295,7 +295,12 @@ public enum BrowserAuthorization {
                 && BrowserCapturePolicy.mutates(full: command.bool("full"),
                                                 ref: command.string("ref"),
                                                 selector: command.string("selector"),
-                                                hasClip: command.args["clip"] != nil)
+                                                hasClip: command.args["clip"] != nil,
+                                                width: command.number("width"),
+                                                height: command.number("height"),
+                                                hideSelectors: BrowserCapturePlan.hideSelectors(from: command.args["hideSelectors"]),
+                                                scrollSelector: command.string("scrollSelector"),
+                                                padding: command.number("padding"))
             if BrowserRequest.mutates(command.op, args: command.args) || mutatingScreenshot {
                 return .takenOver
             }
@@ -570,11 +575,21 @@ public struct BrowserHostAvailability: Equatable, Sendable {
 }
 
 /// Screenshot capture policy: a taken-over tab still permits a viewport-only
-/// read, but every full-page/element/selector/clip capture that scrolls or
-/// changes styles is a mutation and must be refused.
+/// read or an explicit offscreen capture (which never touches the live tab),
+/// while live full-page/element/selector/clip captures that scroll or change
+/// styles are mutations and must be refused.
 public enum BrowserCapturePolicy {
-    public static func mutates(full: Bool, ref: String?, selector: String?, hasClip: Bool) -> Bool {
-        full || (ref?.isEmpty == false) || (selector?.isEmpty == false) || hasClip
+    public static func mutates(full: Bool, ref: String?, selector: String?, hasClip: Bool,
+                               width: Double? = nil, height: Double? = nil,
+                               hideSelectors: [String] = [],
+                               scrollSelector: String? = nil,
+                               padding: Double? = nil) -> Bool {
+        if width != nil || height != nil || !hideSelectors.isEmpty {
+            return false
+        }
+        let hasScrollSelector = scrollSelector?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasPadding = padding.map { $0.isFinite && $0 > 0 } ?? false
+        return full || (ref?.isEmpty == false) || (selector?.isEmpty == false) || hasClip || hasScrollSelector || hasPadding
     }
 
     public static func allowsMutation(takeover: Bool) -> Bool {

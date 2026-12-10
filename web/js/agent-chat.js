@@ -147,6 +147,123 @@ function dispatchDisclosureToggle(det) {
     for (const l of [...(det.listeners.get('toggle') || [])]) (typeof l === 'function' ? l : l.fn)(ev);
   }
 }
+function activityStats(items) {
+  let toolCount = 0, thinkingCount = 0, failedCount = 0, running = false;
+  for (let i = 0; i < items.length; i++) {
+    const child = items[i];
+    if (child.kind === 'reads') {
+      const sub = child.children;
+      for (let j = 0; j < sub.length; j++) {
+        const c = sub[j];
+        if (c.type === 'tool') {
+          toolCount++;
+          if (c.failed) failedCount++;
+          if (!c.done) running = true;
+        } else if (c.type === 'thinking') {
+          thinkingCount++;
+        }
+      }
+    } else if (child.type === 'tool') {
+      toolCount++;
+      if (child.failed) failedCount++;
+      if (!child.done) running = true;
+    } else if (child.type === 'thinking') {
+      thinkingCount++;
+    }
+  }
+  return { toolCount, thinkingCount, failedCount, running };
+}
+function isVisibleTurnMessage(row) {
+  return row?.type === 'message' && (
+    (typeof row.text === 'string' && row.text.trim().length > 0)
+    || (Array.isArray(row.images) && row.images.length > 0)
+  );
+}
+function processStats(items) {
+  let stepCount = 0, toolCount = 0, thinkingCount = 0, failedCount = 0, running = false;
+  for (let i = 0; i < items.length; i++) {
+    const child = items[i];
+    if (isVisibleTurnMessage(child)) {
+      stepCount++;
+    } else if (child.kind === 'activity') {
+      const s = activityStats(child.children);
+      toolCount += s.toolCount;
+      thinkingCount += s.thinkingCount;
+      failedCount += s.failedCount;
+      if (s.running) running = true;
+    }
+  }
+  return { stepCount, toolCount, thinkingCount, failedCount, running };
+}
+function isPinnedTurnItem(row) {
+  return row?.type === 'tool' && (row.kind === 'plan' || row.kind === 'question');
+}
+function foldTurnProcessRows(rows, turnId = '') {
+  let lastMsgIdx = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (isVisibleTurnMessage(rows[i])) { lastMsgIdx = i; break; }
+  }
+  let hasEarlierMsg = false;
+  for (let i = 0; i < lastMsgIdx; i++) {
+    if (isVisibleTurnMessage(rows[i])) { hasEarlierMsg = true; break; }
+  }
+  if (!hasEarlierMsg) return rows;
+  const out = [];
+  let seg = [];
+  let segStart = 0;
+  const flushSeg = () => {
+    if (!seg.length) return;
+    if (seg.some(isVisibleTurnMessage)) {
+      const id = segStart === 0 && turnId ? `process:${turnId}` : `process:${seg[0].id}`;
+      out.push({ id, kind: 'process', children: seg });
+    } else {
+      out.push(...seg);
+    }
+    seg = [];
+  };
+  for (let i = 0; i < lastMsgIdx; i++) {
+    const row = rows[i];
+    if (isPinnedTurnItem(row)) {
+      flushSeg();
+      out.push(row);
+      segStart = i + 1;
+    } else {
+      if (!seg.length) segStart = i;
+      seg.push(row);
+    }
+  }
+  flushSeg();
+  for (let i = lastMsgIdx; i < rows.length; i++) out.push(rows[i]);
+  return out;
+}
+function moveNodeTo(target, el) {
+  const prevParent = el.parentNode || el.parent;
+  if (prevParent === target) return;
+  target.append(el);
+  if (prevParent && Array.isArray(prevParent.children)) {
+    const idx = prevParent.children.indexOf(el);
+    if (idx >= 0) prevParent.children.splice(idx, 1);
+  }
+}
+function revealEnclosingDisclosures(node, stopAt = null, onOpen = null) {
+  const chain = [];
+  for (let cur = node?.parentElement || node?.parentNode || node?.parent; cur && cur !== stopAt; cur = cur.parentElement || cur.parentNode || cur.parent) {
+    if (cur.tagName === 'DETAILS' || cur.classList?.contains?.('chat-process') || cur.classList?.contains?.('chat-activity') || cur.classList?.contains?.('chat-tool')) {
+      chain.push(cur);
+    }
+  }
+  let opened = false;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const det = chain[i];
+    if (!det.open) {
+      onOpen?.(det);
+      det.open = true;
+      dispatchDisclosureToggle(det);
+      opened = true;
+    }
+  }
+  return opened;
+}
 const EFFORT_OPTIONS = [
   { id: 'low', label: 'low', desc: '低 · 快速响应' },
   { id: 'medium', label: 'medium', desc: '中 · 平衡' },
@@ -272,7 +389,7 @@ export class AgentChat {
     this.list.addEventListener('keydown', (e) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229) return;
       const parentEl = (el) => el?.parentElement || el?.parentNode || null;
-      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-activity') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details'));
+      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-activity') || el.classList?.contains?.('chat-process') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details'));
       const directSummary = (det) => {
         for (const c of det?.children || []) if (c.tagName === 'SUMMARY') return c;
         return null;
@@ -284,6 +401,7 @@ export class AgentChat {
             e.stopPropagation();
             cur.open = false;
             dispatchDisclosureToggle(cur);
+            this.reconcileDisclosureToggle();
             directSummary(cur)?.focus?.({ preventScroll: true });
             return;
           }
@@ -308,11 +426,13 @@ export class AgentChat {
         if (!det.open) {
           det.open = true;
           dispatchDisclosureToggle(det);
+          this.reconcileDisclosureToggle();
           return;
         }
         for (const s of det.querySelectorAll?.('summary') || []) {
           if (s !== e.target && isVisibleSummary(s)) {
             s.focus?.({ preventScroll: true });
+            this.markUserScrollIntent();
             s.scrollIntoView?.({ block: 'nearest' });
             return;
           }
@@ -324,19 +444,20 @@ export class AgentChat {
         if (det.open) {
           det.open = false;
           dispatchDisclosureToggle(det);
+          this.reconcileDisclosureToggle();
           return;
         }
         for (let p = parentEl(det); p && p !== this.list; p = parentEl(p)) {
           if (isDisclosure(p)) {
             const ps = directSummary(p);
-            if (ps) { ps.focus?.({ preventScroll: true }); ps.scrollIntoView?.({ block: 'nearest' }); }
+            if (ps) { ps.focus?.({ preventScroll: true }); this.markUserScrollIntent(); ps.scrollIntoView?.({ block: 'nearest' }); }
             return;
           }
         }
         return;
       }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
-      const scope = det.closest?.('.chat-turn-body') || det.closest?.('.chat-activity') || this.list;
+      const scope = det.closest?.('.chat-turn-body') || det.closest?.('.chat-process') || det.closest?.('.chat-activity') || this.list;
       const summaries = [...(scope.querySelectorAll?.('summary') || [])].filter(isVisibleSummary);
       const idx = summaries.indexOf(e.target);
       if (idx < 0 || !summaries.length) return;
@@ -348,6 +469,7 @@ export class AgentChat {
       e.preventDefault();
       if (nextIdx !== idx) {
         summaries[nextIdx].focus?.({ preventScroll: true });
+        this.markUserScrollIntent();
         summaries[nextIdx].scrollIntoView?.({ block: 'nearest' });
       }
     });
@@ -487,6 +609,8 @@ export class AgentChat {
     this.scrollPinFrame = 0;
     this.userScrollUntil = 0;
     this._inBottom = false;
+    this.programmaticToggle = new WeakMap();
+    this._revealingDisclosures = false;
     this.pollDelay = null;
     this.runTickTimer = null;
     this.scroller.addEventListener('scroll', () => {
@@ -521,6 +645,21 @@ export class AgentChat {
     };
     this.list.addEventListener('load', onImageSettle, true);
     this.list.addEventListener('error', onImageSettle, true);
+    this.list.addEventListener('toggle', (e) => {
+      const det = e?.target;
+      if (!det || det.tagName !== 'DETAILS' || this._revealingDisclosures) return;
+      if (this.programmaticToggle?.has(det)) {
+        const expected = this.programmaticToggle.get(det);
+        this.programmaticToggle.delete(det);
+        if (!!det.open === expected) return;
+      }
+      this.cancelLayoutPin();
+      if (det.open && det.classList?.contains?.('chat-tool') && !det.chatFilled) {
+        Promise.resolve().then(() => this.reconcileDisclosureToggle());
+      } else {
+        this.reconcileDisclosureToggle();
+      }
+    }, true);
     const onScrollInteract = () => {
       this.markUserScrollIntent();
       if (this.active && !this.disposed && !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
@@ -1551,6 +1690,12 @@ export class AgentChat {
           (el) => el.dataset.id === location.id || el._chatIds?.includes?.(location.id),
         );
         if (node) {
+          try {
+            this._revealingDisclosures = true;
+            revealEnclosingDisclosures(node, this.list, (det) => this.programmaticToggle?.set(det, true));
+          } finally {
+            this._revealingDisclosures = false;
+          }
           this.navigation.highlight(node, location.query);
           this.scroller.scrollTop += node.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top - 16;
         }
@@ -1559,6 +1704,7 @@ export class AgentChat {
         this.stuck = true;
         this.jump.hidden = true;
       }
+      if (dir === 'around' || location) this.recordScrollGeom();
     } catch (e) {
       const locationCanceled = !!(locationSignal?.aborted || (location?.valid && !location.valid()));
       if (ctl.signal.aborted || this.disposed || seq !== this.seq || locationCanceled) {
@@ -1702,7 +1848,7 @@ export class AgentChat {
       return turn;
     }, (node, it) => {
       if (it.kind !== 'assistant') return false;
-      this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children);
+      this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children, it.id);
     }, true);
     this.recordScrollGeom?.();
   }
@@ -1730,7 +1876,7 @@ export class AgentChat {
     }
     return this.projected = projected;
   }
-  renderTurn(parent, children) {
+  renderTurn(parent, children, turnId = '') {
     const rows = [];
     const nonMsg = [];
     for (let i = 0; i < children.length; i++) {
@@ -1741,6 +1887,7 @@ export class AgentChat {
       if (activity && last?.kind === 'activity') last.children.push(child);
       else rows.push(activity ? { id: `activity:${child.id}`, kind: 'activity', children: [child] } : child);
     }
+    const displayRows = foldTurnProcessRows(rows, turnId);
     let turnImages = [];
     if (typeof chatImageURL === 'function' && nonMsg.length) {
       const imgCtxKey = `${this.identity?.session || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.id}`;
@@ -1766,28 +1913,19 @@ export class AgentChat {
       parent._turnImgResult = null;
     }
     if (turnImages.length) {
-      let at = rows.findIndex((r) => r.type === 'message');
-      if (at < 0) at = rows.length;
-      rows.splice(at, 0, {
+      let at = displayRows.findIndex(isVisibleTurnMessage);
+      if (at < 0) at = displayRows.length;
+      displayRows.splice(at, 0, {
         id: `turn-images:${children[0]?.id || 'turn'}`,
         kind: 'turn-images',
         images: turnImages,
         key: turnImages.map((e) => e.key).join('\0'),
       });
     }
-    this.syncNodes(parent, rows, (it, previous) => {
-      if (it.kind === 'activity') {
-        const label = h('span.chat-activity-label');
-        const failure = h('span.chat-activity-failure');
-        const actBody = h('div.chat-activity-body');
-        const act = h('details.chat-activity',
-          h('summary', { tabindex: '0' }, icon('chevron'), h('span.chat-activity-dot', { 'aria-hidden': 'true' }), label, failure),
-          actBody);
-        act._actLabel = label;
-        act._actFailure = failure;
-        act._actBody = actBody;
-        return act;
-      }
+    this.reparentTurnNodes(parent, displayRows);
+    this.syncNodes(parent, displayRows, (it, previous) => {
+      if (it.kind === 'process') return this.makeProcessNode();
+      if (it.kind === 'activity') return this.makeActivityNode();
       if (it.kind === 'turn-images') {
         const { gallery, indexOf } = this.buildImageGallery(it.images);
         const strip = bindChatImageStrip(h('div.chat-turn-images', { role: 'group', 'aria-label': '本轮查看的图片' },
@@ -1795,8 +1933,11 @@ export class AgentChat {
         strip._turnImagesKey = it.key;
         return strip;
       }
-      return this.itemNode(it, previous);
+      const node = this.itemNode(it, previous);
+      if (it.type === 'message') node.classList?.remove?.('chat-message-step');
+      return node;
     }, (node, it) => {
+      if (it.kind === 'process') return this.updateProcessNode(node, it);
       if (it.kind === 'turn-images') {
         if (node._turnImagesKey === it.key) return true;
         node._turnImagesKey = it.key;
@@ -1804,133 +1945,278 @@ export class AgentChat {
         node.replaceChildren(...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true, gallery, index: indexOf.get(e) ?? 0 })));
         return true;
       }
-      if (it.type === 'message' && node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source) {
-        const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
-        if (node._msgText === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
-        const body = node._msgBody || node.querySelector('.sv-text');
-        if (!body) return false;
-        node._msgText = it.text;
-        node._msgCwd = effectiveCwd;
-        node._msgRawImages = it.images;
-        const inlinePaths = new Set();
-        const gallery = node._msgGallery ||= [];
-        gallery.length = 0;
-        const cacheKey = `${effectiveCwd}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
-        const prevCache = node._mdCache;
-        const curKids = body.childNodes;
-        let canReuse = Array.isArray(prevCache) && prevCache.length > 0
-          && node._mdCacheKey === cacheKey
-          && prevCache.length === curKids.length
-          && !body.querySelector?.('mark[data-chat-find]');
-        if (canReuse) {
-          for (let i = 0; i < prevCache.length; i++) {
-            if (prevCache[i]?.node !== curKids[i]) { canReuse = false; break; }
-          }
-        }
-        const nextCache = [];
-        const rawText = it.text || '';
-        const normText = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
-        const freshBlocks = renderMarkdown(normText, this.assistantMarkdownOpts(it, inlinePaths, gallery, {
-          reuse: canReuse ? prevCache : null,
-          prevText: canReuse ? (node._mdPrevText || '') : '',
-          cacheOut: nextCache,
-        }));
-        node._mdCache = nextCache;
-        node._mdCacheKey = cacheKey;
-        node._mdPrevText = normText;
-        // Reuse unchanged leading block DOM nodes during streaming so text
-        // selection on completed paragraphs and <pre> scroll positions survive.
-        let prefix = 0;
-        const limit = Math.min(curKids.length, freshBlocks.length);
-        while (prefix < limit && curKids[prefix] === freshBlocks[prefix]) prefix++;
-        if (prefix < limit && typeof curKids[prefix]?.outerHTML === 'string') {
-          while (prefix < limit) {
-            const cur = curKids[prefix], fresh = freshBlocks[prefix];
-            if (cur === fresh) { prefix++; continue; }
-            if (cur.tagName !== fresh.tagName) break;
-            if (cur.outerHTML === fresh.outerHTML || (cur.outerHTML.includes(' data-copied="true"') && cur.outerHTML.replace(/ data-copied="true"/g, '') === fresh.outerHTML)) {
-              if (nextCache[prefix]) nextCache[prefix].node = cur;
-              prefix++;
-            } else break;
-          }
-        }
-        if (prefix > 0) {
-          while (body.childNodes.length > prefix) body.childNodes[body.childNodes.length - 1].remove();
-          for (let i = prefix; i < freshBlocks.length; i++) body.append(freshBlocks[i]);
-        } else {
-          body.replaceChildren(...freshBlocks);
-        }
-        const inlineCount = gallery.length;
-        const extra = this.assistantExtraImages(it, inlinePaths);
-        const { indexOf } = this.buildImageGallery(extra, gallery);
-        const imagesKey = extra.length ? `${inlineCount}\0${extra.map((e) => e.key).join('\0')}` : '';
-        if (imagesKey !== (node._msgImagesKey || '')) {
-          node._msgImagesKey = imagesKey;
-          const prevBar = node._msgImagesBar ?? node.querySelector('.chat-message-images');
-          if (extra.length) {
-            const tiles = extra.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }));
-            if (prevBar) prevBar.replaceChildren(...tiles);
-            else {
-              const bar = bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': '消息中的图片' }, ...tiles));
-              node._msgImagesBar = bar;
-              const acts = node._msgActions || node.querySelector('.chat-message-actions');
-              if (acts && typeof node.insertBefore === 'function') node.insertBefore(bar, acts);
-              else node.append(bar);
-            }
-          } else if (prevBar) {
-            prevBar.remove();
-            node._msgImagesBar = null;
-          }
-        }
-        return true;
+      if (it.type === 'message') {
+        node.classList?.remove?.('chat-message-step');
+        return this.updateMessageNode(node, it);
       }
-      if (it.kind !== 'activity') return false;
-      let toolCount = 0, thinkingCount = 0, failedCount = 0, running = false;
-      for (let i = 0; i < it.children.length; i++) {
-        const child = it.children[i];
-        if (child.kind === 'reads') {
-          const sub = child.children;
-          for (let j = 0; j < sub.length; j++) {
-            const c = sub[j];
-            if (c.type === 'tool') {
-              toolCount++;
-              if (c.failed) failedCount++;
-              if (!c.done) running = true;
-            } else if (c.type === 'thinking') {
-              thinkingCount++;
-            }
-          }
-        } else if (child.type === 'tool') {
-          toolCount++;
-          if (child.failed) failedCount++;
-          if (!child.done) running = true;
-        } else if (child.type === 'thinking') {
-          thinkingCount++;
-        }
-      }
-      let text = '';
-      if (toolCount) text = `${toolCount} 项工具活动`;
-      if (thinkingCount) text = text ? `${text} · ${thinkingCount} 次思考` : `${thinkingCount} 次思考`;
-      if (running) text = text ? `${text} · 等待结果` : '等待结果';
-      const failureText = failedCount ? `${failedCount} 项失败` : '';
-      const label = node._actLabel || node.querySelector('.chat-activity-label');
-      const failure = node._actFailure || node.querySelector('.chat-activity-failure');
-      const actBody = node._actBody || node.querySelector('.chat-activity-body');
-      if (label.textContent !== text) label.textContent = text;
-      if (failure.textContent !== failureText) failure.textContent = failureText;
-      const failedStr = String(!!failedCount);
-      if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
-      const runningStr = String(running);
-      if (node.dataset.running !== runningStr) node.dataset.running = runningStr;
-      this.syncNodes(actBody, it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
-        if (child.kind !== 'reads' || typeof childNode.chatUpdateSummary !== 'function') return false;
-        childNode.chatUpdateSummary(child);
-        if (childNode.chatFilled) {
-          const run = childNode.querySelector('.chat-read-run');
-          if (run) this.syncNodes(run, child.children, (c, prev) => this.itemNode(c, prev), null, true);
-        }
-      }, true);
+      if (it.kind === 'activity') return this.updateActivityNode(node, it);
+      return false;
     }, true);
+  }
+  reparentTurnNodes(parent, displayRows) {
+    const topById = new Map();
+    const procNodes = new Map();
+    const existingProcs = [];
+    const curKids = parent.children || [];
+    for (let i = 0; i < curKids.length; i++) {
+      const el = curKids[i];
+      const id = el.dataset?.id;
+      if (id) topById.set(id, el);
+      if (el._procBody) {
+        if (id) procNodes.set(id, el);
+        existingProcs.push(el);
+      }
+    }
+    if (!topById.size && !existingProcs.length) return;
+    const wantedTopIds = new Set();
+    const wantedProcByChild = new Map();
+    const wantedProcs = [];
+    for (let i = 0; i < displayRows.length; i++) {
+      const r = displayRows[i];
+      if (r.kind === 'process') {
+        wantedProcs.push(r);
+        for (let j = 0; j < r.children.length; j++) wantedProcByChild.set(r.children[j].id, r.id);
+      } else {
+        wantedTopIds.add(r.id);
+      }
+    }
+    for (let i = 0; i < existingProcs.length; i++) {
+      const oldProc = existingProcs[i];
+      const oldId = oldProc.dataset?.id;
+      if (!oldId) continue;
+      const bodyKids = oldProc._procBody?.children || [];
+      let retainsSameProc = false;
+      for (let j = 0; j < bodyKids.length; j++) {
+        const childId = bodyKids[j].dataset?.id;
+        if (childId && wantedProcByChild.get(childId) === oldId) {
+          retainsSameProc = true;
+          break;
+        }
+      }
+      if (!retainsSameProc) {
+        if (procNodes.get(oldId) === oldProc) procNodes.delete(oldId);
+        if (topById.get(oldId) === oldProc) topById.delete(oldId);
+        oldProc.remove?.();
+      }
+    }
+    const ensureProcNode = (procId, inheritOpenFrom = null) => {
+      let proc = procNodes.get(procId);
+      if (!proc) {
+        proc = this.makeProcessNode();
+        proc.dataset.id = procId;
+        if (inheritOpenFrom?.open) {
+          this.programmaticToggle?.set(proc, true);
+          proc.open = true;
+        }
+        parent.append(proc);
+        procNodes.set(procId, proc);
+      } else if (inheritOpenFrom?.open && !proc.open) {
+        this.programmaticToggle?.set(proc, true);
+        proc.open = true;
+      }
+      return proc;
+    };
+    for (let i = 0; i < existingProcs.length; i++) {
+      const oldProc = existingProcs[i];
+      const oldId = oldProc.dataset?.id;
+      const body = oldProc._procBody;
+      const bodyKids = [...(body?.children || [])];
+      for (let j = 0; j < bodyKids.length; j++) {
+        const el = bodyKids[j];
+        const id = el.dataset?.id;
+        if (!id) continue;
+        if (wantedTopIds.has(id) && !topById.has(id)) {
+          el.classList?.remove?.('chat-message-step');
+          moveNodeTo(parent, el);
+          topById.set(id, el);
+        } else {
+          const targetProcId = wantedProcByChild.get(id);
+          if (targetProcId && targetProcId !== oldId) {
+            const targetProc = ensureProcNode(targetProcId, oldProc);
+            if (el.dataset?.role === 'assistant') el.classList?.add?.('chat-message-step');
+            moveNodeTo(targetProc._procBody, el);
+          }
+        }
+      }
+    }
+    for (let i = 0; i < wantedProcs.length; i++) {
+      const r = wantedProcs[i];
+      for (let j = 0; j < r.children.length; j++) {
+        const id = r.children[j].id;
+        const el = topById.get(id);
+        if (!el || el._procBody) continue;
+        const targetProc = ensureProcNode(r.id);
+        if (r.children[j].type === 'message') el.classList?.add?.('chat-message-step');
+        moveNodeTo(targetProc._procBody, el);
+        topById.delete(id);
+      }
+    }
+  }
+  makeActivityNode() {
+    const label = h('span.chat-activity-label');
+    const failure = h('span.chat-activity-failure');
+    const actBody = h('div.chat-activity-body');
+    const act = h('details.chat-activity',
+      h('summary', { tabindex: '0' }, icon('chevron'), h('span.chat-activity-dot', { 'aria-hidden': 'true' }), label, failure),
+      actBody);
+    act._actLabel = label;
+    act._actFailure = failure;
+    act._actBody = actBody;
+    return act;
+  }
+  updateActivityNode(node, it) {
+    const actBody = node._actBody || node.querySelector?.('.chat-activity-body');
+    if (!actBody) return false;
+    const { toolCount, thinkingCount, failedCount, running } = activityStats(it.children);
+    let text = '';
+    if (toolCount) text = `${toolCount} 项工具活动`;
+    if (thinkingCount) text = text ? `${text} · ${thinkingCount} 次思考` : `${thinkingCount} 次思考`;
+    if (running) text = text ? `${text} · 等待结果` : '等待结果';
+    const failureText = failedCount ? `${failedCount} 项失败` : '';
+    const label = node._actLabel || node.querySelector('.chat-activity-label');
+    const failure = node._actFailure || node.querySelector('.chat-activity-failure');
+    if (label.textContent !== text) label.textContent = text;
+    if (failure.textContent !== failureText) failure.textContent = failureText;
+    const failedStr = String(!!failedCount);
+    if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
+    const runningStr = String(running);
+    if (node.dataset.running !== runningStr) node.dataset.running = runningStr;
+    this.syncNodes(actBody, it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
+      if (child.kind !== 'reads' || typeof childNode.chatUpdateSummary !== 'function') return false;
+      childNode.chatUpdateSummary(child);
+      if (childNode.chatFilled) {
+        const run = childNode.querySelector('.chat-read-run');
+        if (run) this.syncNodes(run, child.children, (c, prev) => this.itemNode(c, prev), null, true);
+      }
+    }, true);
+    return true;
+  }
+  makeProcessNode() {
+    const label = h('span.chat-process-label');
+    const failure = h('span.chat-process-failure');
+    const procBody = h('div.chat-process-body');
+    const proc = h('details.chat-process',
+      h('summary', { tabindex: '0' }, icon('chevron'), h('span.chat-process-dot', { 'aria-hidden': 'true' }), label, failure),
+      procBody);
+    proc._procLabel = label;
+    proc._procFailure = failure;
+    proc._procBody = procBody;
+    return proc;
+  }
+  updateProcessNode(node, it) {
+    const procBody = node._procBody || node.querySelector?.('.chat-process-body');
+    if (!procBody) return false;
+    const { stepCount, toolCount, thinkingCount, failedCount, running } = processStats(it.children);
+    const parts = ['执行过程'];
+    if (stepCount) parts.push(`${stepCount} 步进展`);
+    if (toolCount) parts.push(`${toolCount} 项工具`);
+    if (thinkingCount) parts.push(`${thinkingCount} 次思考`);
+    if (running) parts.push('等待结果');
+    const text = parts.join(' · ');
+    const failureText = failedCount ? `${failedCount} 项失败` : '';
+    const label = node._procLabel || node.querySelector('.chat-process-label');
+    const failure = node._procFailure || node.querySelector('.chat-process-failure');
+    if (label.textContent !== text) label.textContent = text;
+    if (failure.textContent !== failureText) failure.textContent = failureText;
+    const failedStr = String(!!failedCount);
+    if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
+    const runningStr = String(running);
+    if (node.dataset.running !== runningStr) node.dataset.running = runningStr;
+    this.syncNodes(procBody, it.children, (child, previous) => {
+      if (child.kind === 'activity') return this.makeActivityNode();
+      const el = this.itemNode(child, previous);
+      if (child.type === 'message') el.classList?.add?.('chat-message-step');
+      return el;
+    }, (childNode, child) => {
+      if (child.kind === 'activity') return this.updateActivityNode(childNode, child);
+      if (child.type === 'message') {
+        childNode.classList?.add?.('chat-message-step');
+        return this.updateMessageNode(childNode, child);
+      }
+      return false;
+    }, true);
+    return true;
+  }
+  updateMessageNode(node, it) {
+    if (!(node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source)) return false;
+    const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
+    if (node._msgText === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
+    const body = node._msgBody || node.querySelector('.sv-text');
+    if (!body) return false;
+    node._msgText = it.text;
+    node._msgCwd = effectiveCwd;
+    node._msgRawImages = it.images;
+    const inlinePaths = new Set();
+    const gallery = node._msgGallery ||= [];
+    gallery.length = 0;
+    const cacheKey = `${effectiveCwd}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
+    const prevCache = node._mdCache;
+    const curKids = body.childNodes;
+    let canReuse = Array.isArray(prevCache) && prevCache.length > 0
+      && node._mdCacheKey === cacheKey
+      && prevCache.length === curKids.length
+      && !body.querySelector?.('mark[data-chat-find]');
+    if (canReuse) {
+      for (let i = 0; i < prevCache.length; i++) {
+        if (prevCache[i]?.node !== curKids[i]) { canReuse = false; break; }
+      }
+    }
+    const nextCache = [];
+    const rawText = it.text || '';
+    const normText = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
+    const freshBlocks = renderMarkdown(normText, this.assistantMarkdownOpts(it, inlinePaths, gallery, {
+      reuse: canReuse ? prevCache : null,
+      prevText: canReuse ? (node._mdPrevText || '') : '',
+      cacheOut: nextCache,
+    }));
+    node._mdCache = nextCache;
+    node._mdCacheKey = cacheKey;
+    node._mdPrevText = normText;
+    // Reuse unchanged leading block DOM nodes during streaming so text
+    // selection on completed paragraphs and <pre> scroll positions survive.
+    let prefix = 0;
+    const limit = Math.min(curKids.length, freshBlocks.length);
+    while (prefix < limit && curKids[prefix] === freshBlocks[prefix]) prefix++;
+    if (prefix < limit && typeof curKids[prefix]?.outerHTML === 'string') {
+      while (prefix < limit) {
+        const cur = curKids[prefix], fresh = freshBlocks[prefix];
+        if (cur === fresh) { prefix++; continue; }
+        if (cur.tagName !== fresh.tagName) break;
+        if (cur.outerHTML === fresh.outerHTML || (cur.outerHTML.includes(' data-copied="true"') && cur.outerHTML.replace(/ data-copied="true"/g, '') === fresh.outerHTML)) {
+          if (nextCache[prefix]) nextCache[prefix].node = cur;
+          prefix++;
+        } else break;
+      }
+    }
+    if (prefix > 0) {
+      while (body.childNodes.length > prefix) body.childNodes[body.childNodes.length - 1].remove();
+      for (let i = prefix; i < freshBlocks.length; i++) body.append(freshBlocks[i]);
+    } else {
+      body.replaceChildren(...freshBlocks);
+    }
+    const inlineCount = gallery.length;
+    const extra = this.assistantExtraImages(it, inlinePaths);
+    const { indexOf } = this.buildImageGallery(extra, gallery);
+    const imagesKey = extra.length ? `${inlineCount}\0${extra.map((e) => e.key).join('\0')}` : '';
+    if (imagesKey !== (node._msgImagesKey || '')) {
+      node._msgImagesKey = imagesKey;
+      const prevBar = node._msgImagesBar ?? node.querySelector('.chat-message-images');
+      if (extra.length) {
+        const tiles = extra.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }));
+        if (prevBar) prevBar.replaceChildren(...tiles);
+        else {
+          const bar = bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': '消息中的图片' }, ...tiles));
+          node._msgImagesBar = bar;
+          const acts = node._msgActions || node.querySelector('.chat-message-actions');
+          if (acts && typeof node.insertBefore === 'function') node.insertBefore(bar, acts);
+          else node.append(bar);
+        }
+      } else if (prevBar) {
+        prevBar.remove();
+        node._msgImagesBar = null;
+      }
+    }
+    return true;
   }
   syncNodes(parent, items, make, update, transcript = false, keyOf = null) {
     const existing = new Map();
@@ -1973,6 +2259,11 @@ export class AgentChat {
         if (!fresh.chatRestoreFocus) {
           const open = [node, ...node.querySelectorAll('details')].map((el) => !!el.open);
           for (const [i, el] of [fresh, ...fresh.querySelectorAll('details')].entries()) if (open[i]) el.open = true;
+        }
+        if (transcript) {
+          for (const el of [fresh, ...(fresh.querySelectorAll?.('details') || [])]) {
+            if (el?.tagName === 'DETAILS' && el.open) this.programmaticToggle?.set(el, true);
+          }
         }
         node.replaceWith(fresh);
         fresh.chatRestoreFocus?.();
@@ -2462,6 +2753,13 @@ export class AgentChat {
       node = messages.find((el) => el.dataset?.offset !== undefined && el.dataset?.offset !== '' && Number(el.dataset.offset) === comment.offset) || null;
     }
     if (!node) return null;
+    this.cancelLayoutPin();
+    try {
+      this._revealingDisclosures = true;
+      revealEnclosingDisclosures(node, this.list, (det) => this.programmaticToggle?.set(det, true));
+    } finally {
+      this._revealingDisclosures = false;
+    }
     if (this.scroller && typeof node.getBoundingClientRect === 'function' && typeof this.scroller.getBoundingClientRect === 'function') {
       const delta = node.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top - 24;
       const curTop = Number.isFinite(this.scroller.scrollTop) ? this.scroller.scrollTop : 0;
@@ -2479,6 +2777,7 @@ export class AgentChat {
       this.stuck = nearBottom && this.mode === 'latest';
       if (this.jump) this.jump.hidden = this.stuck && this.mode === 'latest';
     }
+    this.recordScrollGeom();
     this.navigation?.highlight?.(node, '');
     flashCommentSource(node);
     return node;
@@ -4174,6 +4473,25 @@ export class AgentChat {
     const sh = this.scroller.scrollHeight || 0;
     return w !== this.lastScrollGeom.w || h !== this.lastScrollGeom.h || sh !== this.lastScrollGeom.sh;
   }
+  reconcileDisclosureToggle() {
+    if (this.disposed || !this.active || !this.scroller) return;
+    this.cancelLayoutPin();
+    const hasGeom = Number.isFinite(this.scroller.scrollHeight)
+      && Number.isFinite(this.scroller.clientHeight)
+      && Number.isFinite(this.scroller.scrollTop)
+      && this.scroller.clientHeight > 0;
+    if (hasGeom) {
+      const wasStuck = this.stuck;
+      this.stuck = nearChatBottom(this.scroller);
+      this.recordScrollGeom();
+      const jumpHidden = this.stuck && this.mode === 'latest';
+      if (this.jump && this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+      if (!wasStuck && this.stuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
+        this.schedulePoll(0);
+      }
+    }
+    if (this.selectionBar?.open) this.selectionBar.onResize?.();
+  }
   cancelLayoutPin() {
     this.pinningLayout = false;
     this.scrollPinSeq = (this.scrollPinSeq || 0) + 1;
@@ -4220,6 +4538,8 @@ export class AgentChat {
     let anchorOffset = 0;
     let anchorInnerId = null;
     let anchorInnerOffset = 0;
+    let anchorStepId = null;
+    let anchorStepOffset = 0;
     const list = this.list;
     if (list && typeof this.scroller.getBoundingClientRect === 'function') {
       const scrollerRect = this.scroller.getBoundingClientRect();
@@ -4248,6 +4568,23 @@ export class AgentChat {
               if (ib > scrollerTop) {
                 anchorInnerId = innerId;
                 anchorInnerOffset = ir.top - scrollerTop;
+                const procBody = inner.open
+                  ? (inner._procBody || (inner.classList?.contains?.('chat-process') ? inner.querySelector?.('.chat-process-body') : null))
+                  : null;
+                const stepKids = procBody?.children || [];
+                for (let k = 0; k < stepKids.length; k++) {
+                  const step = stepKids[k];
+                  const stepId = step?.dataset?.id;
+                  if (!stepId || typeof step.getBoundingClientRect !== 'function') continue;
+                  const sr = step.getBoundingClientRect();
+                  if (!sr || !Number.isFinite(sr.top)) continue;
+                  const sb = Number.isFinite(sr.bottom) ? sr.bottom : sr.top;
+                  if (sb > scrollerTop) {
+                    anchorStepId = stepId;
+                    anchorStepOffset = sr.top - scrollerTop;
+                    break;
+                  }
+                }
                 break;
               }
             }
@@ -4256,7 +4593,7 @@ export class AgentChat {
         }
       }
     }
-    return { stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset };
+    return { stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset, anchorStepId, anchorStepOffset };
   }
   restoreScrollState(saved) {
     if (!saved || !this.active || !this.scroller || this.disposed) return;
@@ -4281,11 +4618,54 @@ export class AgentChat {
           if (saved.anchorInnerId) {
             const body = direct._turnBody || direct.querySelector?.('.chat-turn-body');
             const innerKids = body?.children || [];
+            let innerMatch = null;
             for (let i = 0; i < innerKids.length; i++) {
               if (innerKids[i]?.dataset?.id === saved.anchorInnerId) {
-                target = innerKids[i];
-                offset = saved.anchorInnerOffset;
+                innerMatch = innerKids[i];
                 break;
+              }
+            }
+            if (innerMatch) {
+              target = innerMatch;
+              offset = saved.anchorInnerOffset;
+              if (saved.anchorStepId && innerMatch.open) {
+                const procBody = innerMatch._procBody || (innerMatch.classList?.contains?.('chat-process') ? innerMatch.querySelector?.('.chat-process-body') : null);
+                const stepKids = procBody?.children || [];
+                for (let j = 0; j < stepKids.length; j++) {
+                  if (stepKids[j]?.dataset?.id === saved.anchorStepId) {
+                    target = stepKids[j];
+                    offset = saved.anchorStepOffset;
+                    break;
+                  }
+                }
+              }
+            } else {
+              const wantId = saved.anchorStepId || saved.anchorInnerId;
+              const wantOffset = saved.anchorStepId ? saved.anchorStepOffset : saved.anchorInnerOffset;
+              if (saved.anchorStepId) {
+                for (let i = 0; i < innerKids.length; i++) {
+                  if (innerKids[i]?.dataset?.id === saved.anchorStepId) {
+                    target = innerKids[i];
+                    offset = saved.anchorStepOffset;
+                    break;
+                  }
+                }
+              }
+              if (target === direct) {
+                for (let i = 0; i < innerKids.length; i++) {
+                  const inner = innerKids[i];
+                  if (!inner?.open) continue;
+                  const procBody = inner._procBody || (inner.classList?.contains?.('chat-process') ? inner.querySelector?.('.chat-process-body') : null);
+                  const stepKids = procBody?.children || [];
+                  for (let j = 0; j < stepKids.length; j++) {
+                    if (stepKids[j]?.dataset?.id === wantId) {
+                      target = stepKids[j];
+                      offset = wantOffset;
+                      break;
+                    }
+                  }
+                  if (target !== direct) break;
+                }
               }
             }
           }

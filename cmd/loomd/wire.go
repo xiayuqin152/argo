@@ -175,6 +175,20 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 			}
 			return s.BrowserUpload(ctx, c, paths)
 		},
+		CheckScreenshotSavePath: func(ctx context.Context, c browser.Caller, path string) (string, error) {
+			s := f.srv.Load()
+			if s == nil {
+				return "", errServerStarting
+			}
+			return s.BrowserCheckScreenshotSavePath(ctx, c, path)
+		},
+		SaveScreenshot: func(ctx context.Context, c browser.Caller, path string, png []byte) (string, error) {
+			s := f.srv.Load()
+			if s == nil {
+				return "", errServerStarting
+			}
+			return s.BrowserSaveScreenshot(ctx, c, path, png)
+		},
 		Copy: func(ctx context.Context, png []byte) error {
 			if f.mac == nil {
 				return errors.New("Mac 剪贴板未连接")

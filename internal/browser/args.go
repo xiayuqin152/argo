@@ -6,6 +6,7 @@ import (
 	"loom/internal/control"
 	"math"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -41,7 +42,7 @@ var ops = map[string]opSpec{
 	"drag":       {keys: []string{"ref", "to", "offset", "by", "timeout", "snapshot", "diff"}},
 	"downloads":  {readOnly: true, keys: []string{"wait", "since"}},
 	"wait":       {readOnly: true, keys: []string{"ms", "text", "url", "load", "timeout"}},
-	"screenshot": {readOnly: true, keys: []string{"full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy"}},
+	"screenshot": {readOnly: true, keys: []string{"full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy", "width", "height", "hideSelectors", "scrollSelector", "savePath"}},
 	"pdf":        {readOnly: true, keys: []string{"paper", "landscape"}},
 	"eval":       {keys: []string{"script"}},
 	"text":       {readOnly: true},
@@ -576,7 +577,124 @@ func checkScreenshotArgs(args map[string]any) error {
 			return usage("padding 应为 0 到 1000 的像素数")
 		}
 	}
+	hasWidth := false
+	if v, ok := args["width"]; ok {
+		n, ok := v.(float64)
+		if !ok || !(n >= 320 && n <= 3840 && n == math.Trunc(n)) {
+			return usage("width 应为 320..3840 的整数像素")
+		}
+		hasWidth = true
+	}
+	hasHeight := false
+	if v, ok := args["height"]; ok {
+		n, ok := v.(float64)
+		if !ok || !(n >= 240 && n <= 2160 && n == math.Trunc(n)) {
+			return usage("height 应为 240..2160 的整数像素")
+		}
+		hasHeight = true
+	}
+	hasHide := false
+	if v, ok := args["hideSelectors"]; ok {
+		list, ok := v.([]any)
+		if !ok || len(list) == 0 || len(list) > 20 {
+			return usage("hideSelectors 应为 1..20 个非空 CSS 选择器")
+		}
+		cleaned := make([]string, 0, len(list))
+		for _, item := range list {
+			s, ok := item.(string)
+			trimmed := strings.TrimSpace(s)
+			if !ok || trimmed == "" || len(trimmed) > 500 {
+				return usage("hideSelectors 的每一项应为非空 CSS 选择器（最多 500 字节）")
+			}
+			cleaned = append(cleaned, trimmed)
+		}
+		args["hideSelectors"] = cleaned
+		hasHide = true
+	}
+	hasScroll := false
+	if v, ok := args["scrollSelector"]; ok {
+		s, ok := v.(string)
+		trimmed := strings.TrimSpace(s)
+		if !ok || trimmed == "" || len(trimmed) > 2000 {
+			return usage("scrollSelector 应为非空 CSS 选择器（最多 2000 字节）")
+		}
+		args["scrollSelector"] = trimmed
+		hasScroll = true
+	}
+	if v, ok := args["savePath"]; ok {
+		s, ok := v.(string)
+		if !ok || s == "" || !filepath.IsAbs(s) || len(s) > 4096 ||
+			strings.ContainsAny(s, "\x00\r\n") || strings.HasSuffix(s, "/") ||
+			strings.HasSuffix(s, string(filepath.Separator)) ||
+			strings.HasSuffix(s, "/.") || strings.HasSuffix(s, "/..") {
+			return usage("savePath 应为非空绝对文件路径（最多 4096 字节，不能以 / 结尾）")
+		}
+	}
+	offscreen := hasWidth || hasHeight || hasHide
+	if offscreen {
+		if ann, _ := args["annotate"].(bool); ann {
+			return usage("指定宽屏视口或隐藏元素时不能同时开启 --annotate；请先取消宽屏/隐藏参数或直接用 --selector")
+		}
+		if _, hasRef := args["ref"]; hasRef {
+			return usage("指定宽屏视口或隐藏元素时请用 --selector 代替 --ref（后台宽屏视图不复用当前标签的临时 ref）")
+		}
+	}
+	if hasScroll {
+		if ann, _ := args["annotate"].(bool); ann {
+			return usage("scrollSelector 不能与 annotate 同时使用")
+		}
+		if _, hasRef := args["ref"]; hasRef {
+			return usage("scrollSelector 不能与 ref 同时使用；请改用 --selector 配合 --scroll-selector，或单独使用 --ref")
+		}
+		_, hasSelector := args["selector"]
+		if args["full"] != true && !hasSelector {
+			return usage("scrollSelector 只能配合 full=true 或 selector 使用")
+		}
+	}
 	return nil
+}
+
+// screenshotMutates reports whether a validated screenshot command mutates the
+// live tab (scrolling, hiding fixed headers, etc.). Explicit offscreen captures
+// (width, height, or hideSelectors) run in a separate background view and never
+// touch the live tab; plain viewport captures also leave the live tab untouched.
+// Mirrors Mac's BrowserCapturePolicy.mutates.
+func screenshotMutates(args map[string]any) bool {
+	if args["width"] != nil {
+		return false
+	}
+	if args["height"] != nil {
+		return false
+	}
+	switch hs := args["hideSelectors"].(type) {
+	case []string:
+		if len(hs) > 0 {
+			return false
+		}
+	case []any:
+		if len(hs) > 0 {
+			return false
+		}
+	}
+	if args["full"] == true {
+		return true
+	}
+	if ref, _ := args["ref"].(string); ref != "" {
+		return true
+	}
+	if sel, _ := args["selector"].(string); strings.TrimSpace(sel) != "" {
+		return true
+	}
+	if args["clip"] != nil {
+		return true
+	}
+	if sc, _ := args["scrollSelector"].(string); strings.TrimSpace(sc) != "" {
+		return true
+	}
+	if pad, _ := args["padding"].(float64); pad > 0 {
+		return true
+	}
+	return false
 }
 
 // checkClip accepts [x, y, width, height] in page CSS pixels.

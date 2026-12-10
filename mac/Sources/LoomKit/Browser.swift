@@ -329,7 +329,7 @@ public struct BrowserRequest {
         "fill": ["ref", "text", "timeout", "snapshot", "diff"], "select": ["ref", "value", "values", "timeout", "snapshot", "diff"],
         "type": ["text", "snapshot", "diff"], "press": ["key", "ref", "timeout", "snapshot", "diff"],
         "scroll": ["ref", "dx", "dy", "snapshot", "diff"], "wait": ["ms", "text", "url", "load", "timeout"],
-        "screenshot": ["full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy"],
+        "screenshot": ["full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy", "width", "height", "hideSelectors", "scrollSelector"],
         "pdf": ["paper", "landscape"], "eval": ["script"], "text": [], "close": [],
         "console": ["errors", "since", "limit"], "network": ["failed", "filter", "since", "limit"],
         "dialog": ["action", "text", "snapshot", "diff"], "upload": ["ref", "files", "snapshot", "diff"],

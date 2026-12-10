@@ -716,7 +716,7 @@ struct BrowserPageFrames: Sendable {
         let r = m.affine.apply(local)
         let page = try await agent(.main, "return __loomAgent.pageSize()") as? [String: Any]
         let sx = (page?["scrollX"] as? NSNumber)?.doubleValue ?? 0, sy = (page?["scrollY"] as? NSNumber)?.doubleValue ?? 0
-        return ["x": r.minX + sx, "y": r.minY + sy, "width": r.width, "height": r.height]
+        return ["x": r.minX + sx, "y": r.minY + sy, "width": r.width, "height": r.height, "scrollX": sx, "scrollY": sy]
     }
 
     // MARK: Pick
