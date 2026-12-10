@@ -10,6 +10,7 @@ BROWSER_JS_TESTS := \
 	web/dev/test/browser-agent-history.test.mjs \
 	web/dev/test/browser-agent-observe.test.mjs \
 	web/dev/test/browser-agent-pick.test.mjs \
+	web/dev/test/browser-agent-screenshot.test.mjs \
 	web/dev/test/browser-agent-snapshot.test.mjs \
 	web/dev/test/browser-agent-upload.test.mjs \
 	web/dev/test/browser-ask-point.test.mjs

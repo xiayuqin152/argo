@@ -100,6 +100,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private(set) var epoch = ""
     private var views: [String: LoomBrowserView] = [:]
     private var provisional: [String: LoomBrowserView] = [:]
+    private var ephemeralCaptures: [ObjectIdentifier: LoomBrowserView] = [:]
+    private var ephemeralDelegates: [ObjectIdentifier: OffscreenCaptureDelegate] = [:]
     private var pendingOpens = BrowserPendingOpens()
     private var panes = BrowserPaneModel()
     /// Argo's page (re)load owes the Web side one re-send of every tab's zoom; the
@@ -174,6 +176,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var hostReady = false
     private var grant: BrowserGrant?
     private var closed = false
+    var isClosed: Bool { closed }
     private var provisionalSeq = 1
     private var requestSeq = 1
     private var dialogSeq = 0
@@ -214,7 +217,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var closingInfo: [String: (ws: String, url: String, title: String, user: Bool)] = [:]
     /// Takeover releases waiting for the server's ack (UD04-3, BG1-11).
     private var takeoverReleases = BrowserTakeoverReleases()
-    private var networkSetupError: String?
+    private(set) var networkSetupError: String?
     private var networkSetupErrorShown = false
     /// What `configureNetwork` actually applied: `true` when navigation goes
     /// through the dev machine's SOCKS listener. Direct egress (`false`) owns
@@ -629,7 +632,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         lifecycleObservers = []
         for view in views.values { drop(view) }
         for view in provisional.values { drop(view) }
+        for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
         views.removeAll(); provisional.removeAll()
+        ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
         overlayRects = []; overlayFocus = BrowserOverlayFocus()
         downloads?.close(); downloads = nil
         // No `closed` frame here: window/app teardown must preserve the server catalog.
@@ -903,6 +908,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         invalidateGrantPrompts()
         for view in provisional.values { drop(view) }
         provisional.removeAll()
+        for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
+        ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
         abandonUncommitted()
         pendingClose.removeAll()
         pendingUI.removeAll()
@@ -1106,6 +1113,58 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard !view.loaded, let url = wokenURL.flatMap(BrowserURL.check) ?? BrowserURL.check(tab.url) else { return }
         view.loaded = true
         view.load(URLRequest(url: url))
+    }
+
+    // MARK: Offscreen capture
+
+    /// Allocates an ephemeral WKWebView sharing this host's WKWebsiteDataStore
+    /// (preserving login cookies, localStorage, IndexedDB, and SOCKS5 egress)
+    /// mounted below Argo's opaque page at `size`, with `pageZoom = 1.0`,
+    /// `magnification = 1.0`, and `inactiveSchedulingPolicy = .none`.
+    /// Never registered in `views`, `provisional`, `catalog`, `sleepBook`, or
+    /// KVO `observers`, and never runs `scheduleFit`, so the user's visible
+    /// split-pane tab stays untouched.
+    func makeOffscreenCaptureView(size: CGSize) throws -> LoomBrowserView {
+        guard !closed else { throw BrowserError.hostNotReady }
+        if let networkError = networkSetupError {
+            throw BrowserError("blocked_egress", networkError)
+        }
+        guard let container else { throw BrowserError.hostNotReady }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = store
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.inactiveSchedulingPolicy = .none
+        Self.installBaseScripts(config.userContentController)
+        config.userContentController.add(BrowserFrameRelay(tabs: self), contentWorld: Self.agentWorld, name: BrowserFrameRelay.name)
+        let view = LoomBrowserView(frame: NSRect(origin: .zero, size: size), configuration: config)
+        view.tabID = "offscreen-\(UUID().uuidString.prefix(8))"
+        view.customUserAgent = Self.userAgent
+        view.pageZoom = 1.0
+        view.magnification = 1.0
+        view.allowsMagnification = false
+        view.allowsBackForwardNavigationGestures = false
+        view.parked = true
+        view.isHidden = false
+        let delegate = OffscreenCaptureDelegate(tabs: self)
+        view.navigationDelegate = delegate
+        view.uiDelegate = delegate
+        let key = ObjectIdentifier(view)
+        ephemeralCaptures[key] = view
+        ephemeralDelegates[key] = delegate
+        container.addSubview(view, positioned: .below, relativeTo: page)
+        return view
+    }
+
+    func releaseOffscreenCaptureView(_ view: LoomBrowserView) {
+        let key = ObjectIdentifier(view)
+        guard ephemeralCaptures.removeValue(forKey: key) != nil else { return }
+        ephemeralDelegates.removeValue(forKey: key)
+        view.onOffscreenTerminate = nil
+        view.stopLoading()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: BrowserFrameRelay.name, contentWorld: Self.agentWorld)
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.removeFromSuperview()
     }
 
     private func drop(_ view: LoomBrowserView) {
@@ -4050,6 +4109,10 @@ final class LoomBrowserView: WKWebView {
     var modals = 0
     /// Woken from sleep: where to scroll once loaded; its cover is in `sleepCovers`.
     var wakeRecord: BrowserSleep.Record?
+    /// Ephemeral offscreen capture state (never used on canonical tabs).
+    var offscreenTerminated = false
+    var offscreenBlockedEgress: String?
+    var onOffscreenTerminate: (@MainActor () -> Void)?
 
     /// Menus are drawn by Argo's page underneath this native view. Their
     /// holes reveal that page; while a popup is up all pointer events go to
@@ -4227,5 +4290,131 @@ final class BrowserDemoRelay: NSObject, WKScriptMessageHandler {
     init(tabs: BrowserTabsController) { self.tabs = tabs }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         tabs?.demoReported(message)
+    }
+}
+
+/// Dedicated navigation & UI delegate for ephemeral offscreen capture views:
+/// enforces the same egress/loopback policy without showing UI toasts,
+/// suppresses downloads/popups/JS dialogs/file choosers, and notifies the
+/// in-flight capture immediately if the WebContent process terminates.
+@MainActor
+private final class OffscreenCaptureDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private weak var tabs: BrowserTabsController?
+
+    init(tabs: BrowserTabsController) {
+        self.tabs = tabs
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let tabs, !tabs.isClosed else { return .cancel }
+        let isMain = action.targetFrame?.isMainFrame ?? true
+        let isMainFrame = action.targetFrame?.isMainFrame == true
+        if let networkError = tabs.networkSetupError, isMain {
+            if let view = webView as? LoomBrowserView {
+                view.offscreenBlockedEgress = networkError
+                view.lastError = networkError
+            }
+            return .cancel
+        }
+        guard let url = action.request.url, let scheme = url.scheme?.lowercased() else {
+            if isMainFrame, let view = webView as? LoomBrowserView, view.commits == 0 {
+                view.lastError = "离屏截图遇到无效地址"
+            }
+            return .cancel
+        }
+        if let refusal = tabs.loopbackRefusalMessage(for: url) {
+            if isMain, let view = webView as? LoomBrowserView {
+                view.offscreenBlockedEgress = refusal
+                view.lastError = refusal
+            }
+            return .cancel
+        }
+        if ["http", "https", "about", "blob", "data"].contains(scheme) {
+            if isMain, let view = webView as? LoomBrowserView {
+                view.mainFrameIntent = url
+                view.mainFrameStatus = nil
+            }
+            return .allow
+        }
+        if isMainFrame, let view = webView as? LoomBrowserView, view.commits == 0 {
+            view.lastError = "离屏截图被重定向到不支持的协议（\(scheme):）"
+        }
+        return .cancel
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        if response.isForMainFrame, let view = webView as? LoomBrowserView {
+            let status = (response.response as? HTTPURLResponse)?.statusCode
+            view.mainFrameStatus = status
+            if let status, (status == 204 || status == 205), view.commits == 0 {
+                view.lastError = "离屏截图页面返回 HTTP \(status)（无页面内容）"
+                return .cancel
+            }
+        }
+        if response.canShowMIMEType { return .allow }
+        if response.isForMainFrame, let view = webView as? LoomBrowserView {
+            view.lastError = "离屏截图页面返回了不可显示的内容类型（触发下载）"
+        }
+        return .cancel
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard let view = webView as? LoomBrowserView else { return }
+        view.lastError = nil
+        view.offscreenBlockedEgress = nil
+        view.commits += 1
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        recordFailure(webView, error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        recordFailure(webView, error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard let view = webView as? LoomBrowserView else { return }
+        view.offscreenTerminated = true
+        view.lastError = "离屏截图的网页渲染进程意外退出"
+        view.onOffscreenTerminate?()
+    }
+
+    private func recordFailure(_ webView: WKWebView, _ error: Error) {
+        guard let view = webView as? LoomBrowserView else { return }
+        let ns = error as NSError
+        let failing = (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
+            ?? (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:))
+        if let intent = view.mainFrameIntent, let failing,
+           failing != intent, let current = view.url, failing != current {
+            return
+        }
+        let url = failing ?? view.mainFrameIntent ?? view.url
+        if let message = BrowserLoadError.message(domain: ns.domain, code: ns.code, url: url) {
+            view.lastError = message
+        }
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        nil
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo) async {}
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo) async -> Bool {
+        false
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
+        nil
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo) async -> [URL]? {
+        nil
     }
 }

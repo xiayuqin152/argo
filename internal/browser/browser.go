@@ -69,6 +69,12 @@ type Options struct {
 	// file inside the workspace or the calling Agent's cwd, within the size
 	// limits. The Mac then downloads them through /api/download.
 	Upload func(ctx context.Context, c Caller, paths []string) ([]UploadFile, error)
+	// CheckScreenshotSavePath validates a screenshot savePath up front before
+	// asking the Mac to capture, returning the canonical target path if allowed.
+	CheckScreenshotSavePath func(ctx context.Context, c Caller, path string) (string, error)
+	// SaveScreenshot writes a validated PNG to path inside the caller's allowed
+	// roots atomically without following symlinks, returning the canonical path.
+	SaveScreenshot func(ctx context.Context, c Caller, path string, png []byte) (string, error)
 	// Describe names a caller in the Mac authorization prompt; WorkspaceName
 	// gives the workspace's display name.
 	Describe      func(c Caller) string
@@ -229,7 +235,7 @@ type Hub struct {
 	// unhookGuides stops writing demo.md again after the purge (Close).
 	unhookGuides func()
 	// stopReap cancels the pending reapSessions timer (agent_tabs.go).
-	stopReap     func()
+	stopReap        func()
 	audit           []AuditEvent
 	auditErr        error
 	auditWarning    *statefile.Warning
@@ -404,6 +410,9 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 	if p.Op == "find" && a["scroll"] == true {
 		spec.readOnly = false
 	}
+	if p.Op == "screenshot" && screenshotMutates(a) {
+		spec.readOnly = false
+	}
 	if p.Op == "tabs" {
 		h.mu.Lock()
 		v := h.callerTabsStateLocked(c)
@@ -473,6 +482,19 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 		h.mu.Unlock()
 		if foreign {
 			return nil, foreignPageFault()
+		}
+	}
+	savePath := ""
+	if p.Op == "screenshot" {
+		if sp, ok := a["savePath"].(string); ok {
+			savePath = sp
+			delete(a, "savePath")
+			if h.opts.CheckScreenshotSavePath == nil || h.opts.SaveScreenshot == nil {
+				return nil, faultFor("unsupported", "截图保存能力不可用")
+			}
+			if _, err := h.opts.CheckScreenshotSavePath(ctx, c, savePath); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if p.GrantWaitMS > 0 {
@@ -584,6 +606,14 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 		}
 		if len(png) > MaxScreenshot {
 			return nil, fault(400, "too_large", "截图超过 8 MiB")
+		}
+		if savePath != "" {
+			canonicalPath, err := h.opts.SaveScreenshot(ctx, c, savePath, png)
+			if err != nil {
+				return nil, err
+			}
+			obj["savedPath"] = canonicalPath
+			obj["bytes"] = len(png)
 		}
 		if copy, _ := a["copy"].(bool); copy {
 			if h.opts.Copy == nil {

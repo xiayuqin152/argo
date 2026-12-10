@@ -1248,3 +1248,369 @@ func TestBrokerFaultConstructionNormalizesRealCallsites(t *testing.T) {
 		}
 	}
 }
+
+func TestBrokerScreenshotSavePathFlow(t *testing.T) {
+	t.Parallel()
+	const onePNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0x8AAAAASUVORK5CYII="
+
+	// 1. Without SaveScreenshot hook, savePath fails explicitly BEFORE calling Mac.
+	eNoHook := newBrokerEnv(t)
+	fNoHook := eNoHook.dial(t)
+	defer fNoHook.conn.CloseNow()
+	eNoHook.waitReady(t, fNoHook)
+	fNoHook.grant("w1")
+	tabNoHook, _ := sessionOpenPage(t, eNoHook, fNoHook, mustCaller("w1", "r1"), "https://a/", false)
+	if _, err := eNoHook.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+		Op:   "screenshot",
+		Tab:  tabNoHook.ID,
+		Args: json.RawMessage(`{"savePath":"/work/out.png"}`),
+	}); err == nil || !strings.Contains(err.Error(), "不可用") {
+		t.Fatalf("expected unsupported error without SaveScreenshot hook, got: %v", err)
+	}
+
+	// 2. With hooks: fail-fast BEFORE calling Mac, strip savePath before Mac, and write validated PNG.
+	var checkedPaths []string
+	var savedBytes []byte
+	var saveCalls int
+	e := newBrokerEnvWith(t, func(o *Options) {
+		o.CheckScreenshotSavePath = func(_ context.Context, _ Caller, path string) (string, error) {
+			checkedPaths = append(checkedPaths, path)
+			if strings.HasPrefix(path, "/forbidden") {
+				return "", fault(403, "forbidden", "路径不允许")
+			}
+			return "/canonical" + path, nil
+		}
+		o.SaveScreenshot = func(_ context.Context, _ Caller, path string, png []byte) (string, error) {
+			saveCalls++
+			savedBytes = append([]byte(nil), png...)
+			return "/canonical" + path, nil
+		}
+	})
+	f := e.dial(t)
+	defer f.conn.CloseNow()
+	e.waitReady(t, f)
+	f.grant("w1")
+	tab, _ := sessionOpenPage(t, e, f, mustCaller("w1", "r1"), "https://a/", false)
+
+	// Monitor host commands in background so we can prove forbidden savePath never reaches Mac.
+	cmds := make(chan hostMessage, 4)
+	go func() {
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var m hostMessage
+			err := wsjson.Read(ctx, f.conn, &m)
+			cancel()
+			if err != nil {
+				return
+			}
+			if m.Type == "command" {
+				cmds <- m
+			}
+		}
+	}()
+
+	// Forbidden savePath fails fast without calling Mac.
+	if _, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+		Op:   "screenshot",
+		Tab:  tab.ID,
+		Args: json.RawMessage(`{"savePath":"/forbidden/pwn.png","width":1440}`),
+	}); err == nil || !strings.Contains(err.Error(), "路径不允许") {
+		t.Fatalf("expected pre-capture forbidden error, got: %v", err)
+	}
+	select {
+	case unexpected := <-cmds:
+		t.Fatalf("Mac must not receive command when CheckScreenshotSavePath fails: %+v", unexpected)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if saveCalls != 0 {
+		t.Fatalf("SaveScreenshot called %d times on pre-check failure", saveCalls)
+	}
+
+	// Valid savePath: Mac receives widescreen args WITHOUT savePath; daemon saves PNG & sets savedPath/bytes.
+	done := make(chan any, 1)
+	go func() {
+		v, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+			Op:   "screenshot",
+			Tab:  tab.ID,
+			Args: json.RawMessage(`{"savePath":"/ok/fig.png","width":1440,"height":900,"full":true,"scrollSelector":"#app","hideSelectors":[".nav"]}`),
+		})
+		if err != nil {
+			done <- err
+			return
+		}
+		done <- v
+	}()
+	cmd := <-cmds
+	if cmd.Op != "screenshot" {
+		t.Fatalf("unexpected op: %+v", cmd)
+	}
+	if _, leaked := cmd.Args["savePath"]; leaked {
+		t.Fatalf("savePath leaked to Mac host: %+v", cmd.Args)
+	}
+	if cmd.Args["width"] != float64(1440) || cmd.Args["height"] != float64(900) || cmd.Args["scrollSelector"] != "#app" {
+		t.Fatalf("widescreen args not forwarded to Mac: %+v", cmd.Args)
+	}
+	f.reply(idOf(t, cmd), map[string]any{"png": onePNG, "width": 1440, "height": 900, "offscreen": true})
+	v := <-done
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result: %v", v)
+	}
+	if m["png"] != onePNG || m["savedPath"] != "/canonical/ok/fig.png" || m["bytes"] != len(savedBytes) || !IsPNG(savedBytes) || saveCalls != 1 {
+		t.Fatalf("unexpected saved result: %+v (saveCalls=%d, pngLen=%d)", m, saveCalls, len(savedBytes))
+	}
+
+	// Invalid PNG from Mac must NOT invoke SaveScreenshot.
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+			Op:   "screenshot",
+			Tab:  tab.ID,
+			Args: json.RawMessage(`{"savePath":"/ok/bad.png"}`),
+		})
+		done2 <- err
+	}()
+	cmd2 := <-cmds
+	f.reply(idOf(t, cmd2), map[string]any{"png": "bm90LXBuZw=="}) // "not-png"
+	if err := <-done2; err == nil {
+		t.Fatal("invalid PNG accepted")
+	}
+	if saveCalls != 1 {
+		t.Fatalf("SaveScreenshot must not run on invalid PNG (calls=%d)", saveCalls)
+	}
+}
+
+func TestBrokerScreenshotTakeoverPolicy(t *testing.T) {
+	t.Parallel()
+	const onePNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0x8AAAAASUVORK5CYII="
+
+	// (a) UD-04: idle taken-over tab is released before dispatching mutating live screenshot.
+	t.Run("idle takeover released for mutating live screenshot", func(t *testing.T) {
+		t.Parallel()
+		e := newBrokerEnv(t)
+		f := e.dial(t)
+		defer f.conn.CloseNow()
+		tab := takenTab(t, e, f)
+		e.idleReport(t, f, tab, true)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+				Op:   "screenshot",
+				Tab:  tab,
+				Args: json.RawMessage(`{"full":true}`),
+			})
+			done <- err
+		}()
+		sawRelease := false
+		for {
+			m := f.read()
+			if m.Type == "catalog" && takeoverIn(m, tab) == false {
+				sawRelease = true
+			}
+			if m.Type == "command" {
+				if !sawRelease {
+					t.Fatal("mutating screenshot command arrived before idle takeover release catalog")
+				}
+				if m.Op != "screenshot" || messageTabID(m.Tab) != tab {
+					t.Fatalf("unexpected command: %+v", m)
+				}
+				f.reply(f.commandID(m), map[string]any{"png": onePNG, "width": 1, "height": 1})
+				break
+			}
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("mutating live screenshot after idle release failed: %v", err)
+		}
+		if got := e.tab(tab); got.Takeover || got.AgentWaiting {
+			t.Fatalf("tab still marked takeover/waiting after release: %+v", got)
+		}
+	})
+
+	// (b) Actively held tab rejects mutating live screenshots with 409 takeover,
+	// marks AgentWaiting, sends historyRejected, and never sends a host command or browserActivity.
+	t.Run("active takeover rejects mutating live screenshot and marks waiting", func(t *testing.T) {
+		t.Parallel()
+		e := newBrokerEnv(t)
+		f := e.dial(t)
+		defer f.conn.CloseNow()
+		tab := takenTab(t, e, f)
+		sub := e.events(t, "w1")
+
+		msgs := make(chan hostMessage, 64)
+		go func() {
+			for {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var m hostMessage
+				err := wsjson.Read(ctx, f.conn, &m)
+				cancel()
+				if err != nil {
+					return
+				}
+				msgs <- m
+			}
+		}()
+
+		mutatingArgs := []string{
+			`{"full":true}`,
+			`{"ref":"@e1"}`,
+			`{"selector":".card"}`,
+			`{"clip":[0,0,100,100]}`,
+			`{"padding":16}`,
+			`{"full":true,"scrollSelector":"#main"}`,
+		}
+		for _, rawArgs := range mutatingArgs {
+			_, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+				Op:   "screenshot",
+				Tab:  tab,
+				Args: json.RawMessage(rawArgs),
+			})
+			var flt *Fault
+			if !errors.As(err, &flt) || flt.Code != "takeover" || flt.Status != 409 || flt.Exit != 1 {
+				t.Fatalf("args %s: got %#v, want 409 takeover Fault", rawArgs, err)
+			}
+		}
+		if got := e.tab(tab); !got.Takeover || !got.AgentWaiting {
+			t.Fatalf("tab after active takeover rejection: %+v", got)
+		}
+		sub.waitTab(t, tab, func(m map[string]any) bool { return m["agentWaiting"] == true })
+
+		sawHistory := 0
+		sawWaitingCatalog := false
+		deadline := time.After(3 * time.Second)
+		for sawHistory < len(mutatingArgs) || !sawWaitingCatalog {
+			select {
+			case m := <-msgs:
+				if m.Type == "command" {
+					t.Fatalf("host must not receive command for rejected mutating screenshot: %+v", m)
+				}
+				if m.Type == "historyRejected" && m.Op == "screenshot" && messageTabID(m.Tab) == tab {
+					sawHistory++
+				}
+				if m.Type == "catalog" && waitingIn(m, tab) {
+					sawWaitingCatalog = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for host notices: historyRejected=%d/%d waitingCatalog=%v", sawHistory, len(mutatingArgs), sawWaitingCatalog)
+			}
+		}
+		// Ensure no trailing command arrived and no spurious browserActivity was published.
+		select {
+		case m := <-msgs:
+			if m.Type == "command" {
+				t.Fatalf("unexpected trailing command: %+v", m)
+			}
+		case <-time.After(80 * time.Millisecond):
+		}
+		sub.mu.Lock()
+		for _, ev := range sub.msgs {
+			if ev["type"] == "browserActivity" && ev["op"] == "screenshot" {
+				sub.mu.Unlock()
+				t.Fatalf("spurious browserActivity emitted for rejected screenshot: %+v", ev)
+			}
+		}
+		sub.mu.Unlock()
+	})
+
+	// (c) Concurrent ask-user (h.asks[id]==true) rejects mutating live screenshot
+	// even before t.Takeover flips, without setting AgentWaiting or sending command.
+	t.Run("ask-user protects tab against mutating live screenshot", func(t *testing.T) {
+		t.Parallel()
+		e := newBrokerEnv(t)
+		f := e.dial(t)
+		defer f.conn.CloseNow()
+		e.waitReady(t, f)
+		f.grant("w1")
+		tab := openTab(t, e, f)
+		e.h.mu.Lock()
+		e.h.asks = map[string]bool{tab: true}
+		e.h.mu.Unlock()
+
+		msgs := make(chan hostMessage, 16)
+		go func() {
+			for {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var m hostMessage
+				err := wsjson.Read(ctx, f.conn, &m)
+				cancel()
+				if err != nil {
+					return
+				}
+				msgs <- m
+			}
+		}()
+
+		for _, rawArgs := range []string{`{"full":true}`, `{"padding":12}`} {
+			_, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+				Op:   "screenshot",
+				Tab:  tab,
+				Args: json.RawMessage(rawArgs),
+			})
+			var flt *Fault
+			if !errors.As(err, &flt) || flt.Code != "takeover" || flt.Status != 409 {
+				t.Fatalf("ask-user args %s: got %#v, want 409 takeover", rawArgs, err)
+			}
+		}
+		if got := e.tab(tab); got.AgentWaiting {
+			t.Fatalf("ask-user must not set AgentWaiting: %+v", got)
+		}
+		sawHistory := 0
+		deadline := time.After(3 * time.Second)
+		for sawHistory < 2 {
+			select {
+			case m := <-msgs:
+				if m.Type == "command" {
+					t.Fatalf("host must not receive command during ask-user: %+v", m)
+				}
+				if m.Type == "historyRejected" && m.Op == "screenshot" && messageTabID(m.Tab) == tab {
+					sawHistory++
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for historyRejected during ask-user: got %d/2", sawHistory)
+			}
+		}
+	})
+
+	// (d) Bare viewport and explicit offscreen screenshots stay readOnly during active takeover and ask-user.
+	t.Run("viewport and explicit offscreen screenshots stay allowed during takeover and ask-user", func(t *testing.T) {
+		t.Parallel()
+		e := newBrokerEnv(t)
+		f := e.dial(t)
+		defer f.conn.CloseNow()
+		tab := takenTab(t, e, f)
+		e.h.mu.Lock()
+		e.h.asks = map[string]bool{tab: true}
+		e.h.mu.Unlock()
+
+		allowedArgs := []string{
+			`{}`,
+			`{"padding":0}`,
+			`{"annotate":true}`,
+			`{"width":1440,"full":true}`,
+			`{"height":900,"selector":".card"}`,
+			`{"hideSelectors":[".nav"],"full":true,"scrollSelector":"#main"}`,
+		}
+		for _, rawArgs := range allowedArgs {
+			done := make(chan error, 1)
+			go func() {
+				_, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{
+					Op:   "screenshot",
+					Tab:  tab,
+					Args: json.RawMessage(rawArgs),
+				})
+				done <- err
+			}()
+			cmd := f.nextCommand()
+			if cmd.Op != "screenshot" || messageTabID(cmd.Tab) != tab {
+				t.Fatalf("args %s: unexpected command %+v", rawArgs, cmd)
+			}
+			f.reply(f.commandID(cmd), map[string]any{"png": onePNG, "width": 1, "height": 1})
+			if err := <-done; err != nil {
+				t.Fatalf("allowed screenshot %s failed during takeover: %v", rawArgs, err)
+			}
+		}
+		if got := e.tab(tab); !got.Takeover || got.AgentWaiting {
+			t.Fatalf("non-mutating screenshots altered takeover state: %+v", got)
+		}
+	})
+}

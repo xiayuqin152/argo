@@ -2,6 +2,7 @@ package browser
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -150,5 +151,178 @@ func TestObserveArgsAndFormat(t *testing.T) {
 	click := Format("click", map[string]any{"page": map[string]any{"url": "u", "title": "t", "navigated": false}, "consoleErrors": 2.0, "consoleSince": 41.0})
 	if click != "已点击\n页面（未导航）：t  u\n动作期间新增 2 条 console 错误（argo browser console --errors --since 41）\n" {
 		t.Errorf("click %q", click)
+	}
+}
+
+func TestScreenshotWidescreenArgs(t *testing.T) {
+	t.Parallel()
+	maxHide := make([]string, 20)
+	for i := range maxHide {
+		maxHide[i] = ".s"
+	}
+	maxHideJSON, _ := json.Marshal(maxHide)
+	tooManyHideJSON, _ := json.Marshal(append(maxHide, ".extra"))
+	exact500, _ := json.Marshal([]string{strings.Repeat("a", 500)})
+	over500, _ := json.Marshal([]string{strings.Repeat("a", 501)})
+	exact2000, _ := json.Marshal(strings.Repeat("b", 2000))
+	over2000, _ := json.Marshal(strings.Repeat("b", 2001))
+	exact4096, _ := json.Marshal("/" + strings.Repeat("p", 4095))
+	over4096, _ := json.Marshal("/" + strings.Repeat("p", 4096))
+
+	for _, tc := range []struct {
+		args, want string
+	}{
+		{`{"width":320}`, `{"width":320}`},
+		{`{"width":3840}`, `{"width":3840}`},
+		{`{"height":240}`, `{"height":240}`},
+		{`{"height":2160}`, `{"height":2160}`},
+		{`{"width":1440,"height":900,"full":true,"scrollSelector":"  #main-scroll  ","hideSelectors":[" .nav ",".sidebar"]}`,
+			`{"full":true,"height":900,"hideSelectors":[".nav",".sidebar"],"scrollSelector":"#main-scroll","width":1440}`},
+		{`{"width":1440,"annotate":false,"selector":".card"}`, `{"annotate":false,"selector":".card","width":1440}`},
+		{`{"hideSelectors":` + string(maxHideJSON) + `}`, `{"hideSelectors":` + string(maxHideJSON) + `}`},
+		{`{"hideSelectors":` + string(exact500) + `}`, `{"hideSelectors":` + string(exact500) + `}`},
+		{`{"full":true,"scrollSelector":` + string(exact2000) + `}`, `{"full":true,"scrollSelector":` + string(exact2000) + `}`},
+		{`{"selector":".card","scrollSelector":".scroller"}`, `{"scrollSelector":".scroller","selector":".card"}`},
+		{`{"full":true,"annotate":false,"scrollSelector":".scroller"}`, `{"annotate":false,"full":true,"scrollSelector":".scroller"}`},
+		{`{"savePath":"/work/out/shot.png","width":1440}`, `{"savePath":"/work/out/shot.png","width":1440}`},
+		{`{"savePath":` + string(exact4096) + `}`, `{"savePath":` + string(exact4096) + `}`},
+	} {
+		got, err := checkArgs("screenshot", ops["screenshot"], json.RawMessage(tc.args))
+		b, _ := json.Marshal(got)
+		if err != nil || string(b) != tc.want {
+			t.Errorf("screenshot %s → %s %v", tc.args, b, err)
+		}
+	}
+
+	// Mutual exclusion exact messages.
+	const wantAnnotateErr = "指定宽屏视口或隐藏元素时不能同时开启 --annotate；请先取消宽屏/隐藏参数或直接用 --selector"
+	const wantRefErr = "指定宽屏视口或隐藏元素时请用 --selector 代替 --ref（后台宽屏视图不复用当前标签的临时 ref）"
+	const wantScrollAnnotateErr = "scrollSelector 不能与 annotate 同时使用"
+	const wantScrollRefErr = "scrollSelector 不能与 ref 同时使用；请改用 --selector 配合 --scroll-selector，或单独使用 --ref"
+	const wantScrollModeErr = "scrollSelector 只能配合 full=true 或 selector 使用"
+	for _, tc := range []struct {
+		args, want string
+	}{
+		{`{"width":1440,"annotate":true}`, wantAnnotateErr},
+		{`{"height":900,"annotate":true}`, wantAnnotateErr},
+		{`{"hideSelectors":[".nav"],"annotate":true}`, wantAnnotateErr},
+		{`{"width":1440,"ref":"@e1"}`, wantRefErr},
+		{`{"height":900,"ref":"e2"}`, wantRefErr},
+		{`{"hideSelectors":[".nav"],"ref":"ref=e3"}`, wantRefErr},
+		// Offscreen mutual-exclusion takes precedence over scrollSelector rules.
+		{`{"width":1440,"annotate":true,"scrollSelector":".scroller"}`, wantAnnotateErr},
+		{`{"width":1440,"ref":"@e1","scrollSelector":".scroller"}`, wantRefErr},
+		// scrollSelector restrictions (Q05 + Q17).
+		{`{"scrollSelector":".scroller"}`, wantScrollModeErr},
+		{`{"full":false,"scrollSelector":".scroller"}`, wantScrollModeErr},
+		{`{"width":1440,"scrollSelector":".scroller"}`, wantScrollModeErr},
+		{`{"clip":[0,0,100,100],"scrollSelector":".scroller"}`, wantScrollModeErr},
+		{`{"ref":"@e5","scrollSelector":".scroller"}`, wantScrollRefErr},
+		{`{"annotate":true,"scrollSelector":".scroller"}`, wantScrollAnnotateErr},
+		{`{"full":true,"annotate":true,"scrollSelector":".scroller"}`, wantScrollAnnotateErr},
+		{`{"selector":".card","annotate":true,"scrollSelector":".scroller"}`, wantScrollAnnotateErr},
+	} {
+		_, err := checkArgs("screenshot", ops["screenshot"], json.RawMessage(tc.args))
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("screenshot %s: got %v, want %q", tc.args, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		`{"width":319}`,
+		`{"width":3841}`,
+		`{"width":1440.5}`,
+		`{"width":"1440"}`,
+		`{"width":true}`,
+		`{"width":null}`,
+		`{"height":239}`,
+		`{"height":2161}`,
+		`{"height":900.25}`,
+		`{"height":"900"}`,
+		`{"height":false}`,
+		`{"height":null}`,
+		`{"hideSelectors":[]}`,
+		`{"hideSelectors":` + string(tooManyHideJSON) + `}`,
+		`{"hideSelectors":[""]}`,
+		`{"hideSelectors":["   "]}`,
+		`{"hideSelectors":` + string(over500) + `}`,
+		`{"hideSelectors":[123]}`,
+		`{"hideSelectors":".nav"}`,
+		`{"hideSelectors":null}`,
+		`{"scrollSelector":""}`,
+		`{"scrollSelector":"   "}`,
+		`{"scrollSelector":` + string(over2000) + `}`,
+		`{"scrollSelector":123}`,
+		`{"scrollSelector":null}`,
+		`{"savePath":""}`,
+		`{"savePath":"relative/out.png"}`,
+		`{"savePath":"/work/dir/"}`,
+		`{"savePath":"/"}`,
+		`{"savePath":"/work/a\u0000b.png"}`,
+		`{"savePath":"/work/a\nb.png"}`,
+		`{"savePath":"/work/a\rb.png"}`,
+		`{"savePath":"/work/sub/."}`,
+		`{"savePath":"/work/sub/.."}`,
+		`{"savePath":` + string(over4096) + `}`,
+		`{"savePath":123}`,
+	} {
+		if _, err := checkArgs("screenshot", ops["screenshot"], json.RawMessage(bad)); err == nil {
+			t.Errorf("screenshot %s accepted", bad)
+		}
+	}
+}
+
+func TestFormatScreenshotSavedPathAndOffscreen(t *testing.T) {
+	t.Parallel()
+	// Existing output format stays identical when neither savedPath nor offscreen is set.
+	got := Format("screenshot", map[string]any{"path": "/w/a.png", "width": 1280, "height": 800, "bytes": 4096})
+	if want := "已保存 /w/a.png（1280×800，4096 字节）\n"; got != want {
+		t.Fatalf("basic format = %q, want %q", got, want)
+	}
+	// savedPath fallback + offscreen notice.
+	gotOff := Format("screenshot", map[string]any{"savedPath": "/w/wide.png", "width": 1440, "height": 900, "bytes": 8192, "offscreen": true})
+	wantOff := "已保存 /w/wide.png（1440×900，8192 字节）\n已使用后台宽屏离屏视图截图（未改动可见浏览器窗格）\n"
+	if gotOff != wantOff {
+		t.Fatalf("offscreen format = %q, want %q", gotOff, wantOff)
+	}
+}
+
+func TestScreenshotMutates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		args string
+		want bool
+	}{
+		{`{}`, false},
+		{`{"full":false}`, false},
+		{`{"annotate":true}`, false},
+		{`{"padding":0}`, false},
+		{`{"width":1440,"full":true}`, false},
+		{`{"height":900,"selector":".card"}`, false},
+		{`{"hideSelectors":[".nav"],"full":true}`, false},
+		{`{"width":1440,"padding":24}`, false},
+		{`{"hideSelectors":[".nav"],"full":true,"scrollSelector":"#main"}`, false},
+		{`{"full":true}`, true},
+		{`{"ref":"@e3"}`, true},
+		{`{"selector":".card"}`, true},
+		{`{"clip":[0,0,100,100]}`, true},
+		{`{"padding":16}`, true},
+		{`{"full":true,"scrollSelector":"#main"}`, true},
+		{`{"selector":".card","scrollSelector":"#main"}`, true},
+	} {
+		parsed, err := checkArgs("screenshot", ops["screenshot"], json.RawMessage(tc.args))
+		if err != nil {
+			t.Fatalf("checkArgs(%s): %v", tc.args, err)
+		}
+		if got := screenshotMutates(parsed); got != tc.want {
+			t.Errorf("screenshotMutates(%s) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+	// Direct helper check for scrollSelector alone (in sync with BrowserCapturePolicy.mutates).
+	if !screenshotMutates(map[string]any{"scrollSelector": ".panel"}) {
+		t.Error("screenshotMutates(scrollSelector) = false, want true")
+	}
+	if screenshotMutates(map[string]any{"scrollSelector": "   "}) {
+		t.Error("screenshotMutates(whitespace scrollSelector) = true, want false")
 	}
 }

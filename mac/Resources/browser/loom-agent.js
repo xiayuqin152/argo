@@ -1029,14 +1029,122 @@
 
   // [element, previous inline visibility, its priority] hidden by hideFixed().
   let hidden = [];
+  // Active inner scroll container bound for stitched screenshot capture (null = window).
+  let captureScroller = null;
+
+  function isDocumentScroller(el) {
+    return !el || el === document.scrollingElement || el === document.documentElement;
+  }
+
+  function containsDeep(ancestor, node) {
+    if (!ancestor || !node) return false;
+    for (let cur = node; cur; cur = cur.parentNode || cur.host || null) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  }
+
+  function scrollportRect(el) {
+    const r = el.getBoundingClientRect();
+    return intersect({
+      x: r.left + el.clientLeft,
+      y: r.top + el.clientTop,
+      width: el.clientWidth,
+      height: el.clientHeight,
+    }, viewRect(window));
+  }
+
+  function ensureScrollerInView(el) {
+    const r = el.getBoundingClientRect();
+    if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    }
+  }
+
+  function enclosingScrollerOf(el) {
+    const doc = el.ownerDocument;
+    const win = doc.defaultView;
+    for (let e = el.parentElement || (el.getRootNode() && el.getRootNode().host);
+         e && e.nodeType === 1 && !isDocumentScroller(e);
+         e = e.parentElement || (e.getRootNode() && e.getRootNode().host)) {
+      const cs = win.getComputedStyle(e);
+      const y = /(auto|scroll|overlay)/.test(cs.overflowY) && e.scrollHeight > e.clientHeight + 2;
+      const x = /(auto|scroll|overlay)/.test(cs.overflowX) && e.scrollWidth > e.clientWidth + 2;
+      if (x || y) return e;
+    }
+    return doc.scrollingElement || doc.documentElement;
+  }
+
+  function detectPrimaryScroller() {
+    const minW = window.innerWidth * 0.35;
+    const minH = window.innerHeight * 0.35;
+    const root = document.body || document.documentElement;
+    if (!root) return null;
+    const candidates = [];
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      if (isDocumentScroller(el)) continue;
+      const tag = el.localName;
+      if (tag === 'select' || tag === 'textarea' || tag === 'input') continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+      const scrollsY = /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 20;
+      const scrollsX = /(auto|scroll|overlay)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 20;
+      if (!scrollsY && !scrollsX) continue;
+      const clip = scrollportRect(el);
+      if (clip.width < minW || clip.height < minH) continue;
+      const isMain = tag === 'main' || el.getAttribute('role') === 'main' || !!el.closest('main, [role="main"]');
+      const area = clip.width * clip.height;
+      const overflow = Math.max(0, el.scrollHeight - el.clientHeight) * Math.max(1, el.clientWidth)
+        + Math.max(0, el.scrollWidth - el.clientWidth) * Math.max(1, el.clientHeight);
+      candidates.push({ el, isMain, area, overflow });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) =>
+      (Number(b.isMain) - Number(a.isMain))
+      || (b.area - a.area)
+      || (b.overflow - a.overflow)
+    );
+    return candidates[0].el;
+  }
+
+  function isCanvasNonEmpty(canvas) {
+    if (!(canvas.width > 0 && canvas.height > 0)) return false;
+    const pw = Math.min(canvas.width, 64);
+    const ph = Math.min(canvas.height, 64);
+    const scratch = document.createElement('canvas');
+    scratch.width = pw;
+    scratch.height = ph;
+    let ctx;
+    try { ctx = scratch.getContext('2d', { willReadFrequently: true }); } catch { return true; }
+    if (!ctx) return true;
+    try {
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(canvas, 0, 0, pw, ph);
+      const data = ctx.getImageData(0, 0, pw, ph).data;
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i] !== 0) return true;
+      }
+      return false;
+    } catch {
+      // SecurityError means cross-origin media was drawn onto the canvas -> non-empty.
+      return true;
+    }
+  }
 
   function pageBox(el, key, what) {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const r = el.getBoundingClientRect();
     if (!(r.width > 0 && r.height > 0)) fail('not_visible', `${what} 不可见（尺寸为 0 或未渲染）`);
     const b = toInstance(key, { x: r.left, y: r.top, width: r.width, height: r.height });
-    return { x: b.x + window.scrollX, y: b.y + window.scrollY, width: b.width, height: b.height,
-      devicePixelRatio: window.devicePixelRatio };
+    return {
+      x: b.x + window.scrollX,
+      y: b.y + window.scrollY,
+      width: b.width,
+      height: b.height,
+      scrollX: window.scrollX,
+      scrollY: window.scrollY,
+      devicePixelRatio: window.devicePixelRatio,
+    };
   }
 
   function valueOf(el) {
@@ -1841,10 +1949,110 @@
       return !!win && !!win.document.body && win.document.body.innerText.includes(text);
     },
 
-    pageSize() {
+    resetCaptureScroller() {
+      captureScroller = null;
+      return true;
+    },
+
+    pageSize(scrollSelector = null, autoScroller = false) {
+      if (scrollSelector && typeof scrollSelector === 'object') {
+        autoScroller = !!scrollSelector.autoScroller;
+        scrollSelector = scrollSelector.scrollSelector || null;
+      }
+      const winX = window.scrollX;
+      const winY = window.scrollY;
       const d = document.documentElement;
-      return { width: Math.max(d.scrollWidth, window.innerWidth), height: Math.max(d.scrollHeight, document.body ? document.body.scrollHeight : 0, window.innerHeight),
-        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, scrollX: window.scrollX, scrollY: window.scrollY };
+      const body = document.body;
+      const docW = Math.max(d.scrollWidth, window.innerWidth);
+      const docH = Math.max(d.scrollHeight, body ? body.scrollHeight : 0, window.innerHeight);
+      const windowMetrics = () => {
+        captureScroller = null;
+        return {
+          width: docW,
+          height: docH,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          scrollX: window.scrollX,
+          scrollY: window.scrollY,
+          windowScrollX: winX,
+          windowScrollY: winY,
+          scroller: 'window',
+          originX: 0,
+          originY: 0,
+          clientWidth: window.innerWidth,
+          clientHeight: window.innerHeight,
+          clipX: 0,
+          clipY: 0,
+          clipWidth: window.innerWidth,
+          clipHeight: window.innerHeight,
+        };
+      };
+      const elementMetrics = (el, label) => {
+        ensureScrollerInView(el);
+        const clip = scrollportRect(el);
+        if (!(clip.width >= 1 && clip.height >= 1)) {
+          window.scrollTo({ left: winX, top: winY, behavior: 'instant' });
+          fail('not_visible', `滚动容器不可见（尺寸为 0 或在视口外）：${label}`);
+        }
+        const sr = el.getBoundingClientRect();
+        captureScroller = el;
+        return {
+          width: Math.max(el.scrollWidth, el.clientWidth, clip.width),
+          height: Math.max(el.scrollHeight, el.clientHeight, clip.height),
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          scrollX: el.scrollLeft,
+          scrollY: el.scrollTop,
+          windowScrollX: winX,
+          windowScrollY: winY,
+          scroller: 'element',
+          originX: sr.left + el.clientLeft,
+          originY: sr.top + el.clientTop,
+          clientWidth: el.clientWidth,
+          clientHeight: el.clientHeight,
+          clipX: clip.x,
+          clipY: clip.y,
+          clipWidth: clip.width,
+          clipHeight: clip.height,
+        };
+      };
+      if (typeof scrollSelector === 'string' && scrollSelector.trim() !== '') {
+        let el;
+        try { el = document.querySelector(scrollSelector); } catch { fail('usage', `不是合法的 CSS 选择器：${scrollSelector}`); }
+        if (!el) fail('not_found', `找不到 scrollSelector 对应的滚动容器：${scrollSelector}`);
+        return isDocumentScroller(el) ? windowMetrics() : elementMetrics(el, scrollSelector);
+      }
+      if (autoScroller) {
+        const se = document.scrollingElement;
+        const dCS = getComputedStyle(d);
+        const vpCS = (dCS.overflowX === 'visible' && dCS.overflowY === 'visible' && body) ? getComputedStyle(body) : dCS;
+        const docScrolls = !!se && (
+          (se.scrollHeight > se.clientHeight + 20 && !/(hidden|clip)/.test(vpCS.overflowY))
+          || (se.scrollWidth > se.clientWidth + 20 && !/(hidden|clip)/.test(vpCS.overflowX))
+        );
+        if (!docScrolls) {
+          const primary = detectPrimaryScroller();
+          if (primary) return elementMetrics(primary, pickLabel(primary));
+        }
+      }
+      return windowMetrics();
+    },
+
+    async scrollCaptureTarget(x, y) {
+      const sc = captureScroller && captureScroller.isConnected ? captureScroller : null;
+      if (sc) {
+        sc.scrollTo({ left: x, top: y, behavior: 'instant' });
+      } else {
+        window.scrollTo({ left: x, top: y, behavior: 'instant' });
+      }
+      await new Promise(resolve => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        setTimeout(finish, 50);
+        requestAnimationFrame(() => requestAnimationFrame(finish));
+      });
+      if (sc) return { x: sc.scrollLeft, y: sc.scrollTop };
+      return { x: window.scrollX, y: window.scrollY };
     },
 
     // screenshot --ref / --selector (v1.24): scrolls the element into view and
@@ -1868,12 +2076,200 @@
     },
 
     // First match of a CSS selector in the top document; `matches` tells the
-    // Agent when the selector was ambiguous.
-    selectorBox(selector) {
+    // Agent when the selector was ambiguous. Inner-scroll-container aware so
+    // tall cards inside 100vh SPA shells are measured in the scroller's full
+    // content space without clipping.
+    selectorBox(selector, scrollSelector = null) {
       let all;
       try { all = document.querySelectorAll(selector); } catch { fail('usage', `不是合法的 CSS 选择器：${selector}`); }
       if (!all.length) fail('not_found', `找不到选择器对应的元素：${selector}`);
-      return { ...pageBox(all[0], '', selector), matches: all.length };
+      const el = all[0];
+      let sc = null;
+      if (typeof scrollSelector === 'string' && scrollSelector.trim() !== '') {
+        try { sc = document.querySelector(scrollSelector); } catch { fail('usage', `不是合法的 CSS 选择器：${scrollSelector}`); }
+        if (!sc) fail('not_found', `找不到 scrollSelector 对应的滚动容器：${scrollSelector}`);
+        if (!isDocumentScroller(sc) && !containsDeep(sc, el)) {
+          fail('usage', `选择器 ${selector} 不在 scrollSelector（${scrollSelector}）内`);
+        }
+      } else {
+        sc = enclosingScrollerOf(el);
+      }
+      if (sc && !isDocumentScroller(sc)) {
+        const winX = window.scrollX;
+        const winY = window.scrollY;
+        if (el !== sc) {
+          const pre = el.getBoundingClientRect();
+          if (!(pre.width > 0 && pre.height > 0)) fail('not_visible', `${selector} 不可见（尺寸为 0 或未渲染）`);
+        }
+        ensureScrollerInView(sc);
+        const clip = scrollportRect(sc);
+        if (!(clip.width >= 1 && clip.height >= 1)) {
+          window.scrollTo({ left: winX, top: winY, behavior: 'instant' });
+          fail('not_visible', `${selector} 所在的滚动容器不可见（尺寸为 0 或未渲染）`);
+        }
+        const sr = sc.getBoundingClientRect();
+        const originX = sr.left + sc.clientLeft;
+        const originY = sr.top + sc.clientTop;
+        let x, y, width, height;
+        if (el === sc) {
+          x = 0;
+          y = 0;
+          width = Math.max(sc.scrollWidth, sc.clientWidth);
+          height = Math.max(sc.scrollHeight, sc.clientHeight);
+        } else {
+          const er = el.getBoundingClientRect();
+          if (!(er.width > 0 && er.height > 0)) {
+            window.scrollTo({ left: winX, top: winY, behavior: 'instant' });
+            fail('not_visible', `${selector} 不可见（尺寸为 0 或未渲染）`);
+          }
+          x = er.left - originX + sc.scrollLeft;
+          y = er.top - originY + sc.scrollTop;
+          width = er.width;
+          height = er.height;
+        }
+        captureScroller = sc;
+        return {
+          x,
+          y,
+          width,
+          height,
+          devicePixelRatio: window.devicePixelRatio,
+          scroller: 'element',
+          originX,
+          originY,
+          clientWidth: sc.clientWidth,
+          clientHeight: sc.clientHeight,
+          clipX: clip.x,
+          clipY: clip.y,
+          clipWidth: clip.width,
+          clipHeight: clip.height,
+          contentWidth: Math.max(sc.scrollWidth, sc.clientWidth, clip.width),
+          contentHeight: Math.max(sc.scrollHeight, sc.clientHeight, clip.height),
+          scrollX: sc.scrollLeft,
+          scrollY: sc.scrollTop,
+          matches: all.length,
+        };
+      }
+      captureScroller = null;
+      return {
+        ...pageBox(el, '', selector),
+        scroller: 'window',
+        originX: 0,
+        originY: 0,
+        clientWidth: window.innerWidth,
+        clientHeight: window.innerHeight,
+        clipX: 0,
+        clipY: 0,
+        clipWidth: window.innerWidth,
+        clipHeight: window.innerHeight,
+        matches: all.length,
+      };
+    },
+
+    // Hide distracting chrome (sidebars, banners, floating widgets) in an
+    // ephemeral offscreen capture view so main content expands to full width.
+    hideSelectors(selectors) {
+      if (!Array.isArray(selectors)) fail('usage', 'hideSelectors 应为 CSS 选择器数组');
+      const clean = [];
+      const rules = [];
+      for (const raw of selectors) {
+        const sel = typeof raw === 'string' ? raw.trim() : '';
+        if (!sel) fail('usage', 'hideSelectors 不能包含空的选择器');
+        try { document.querySelectorAll(sel); } catch { fail('usage', `不是合法的 CSS 选择器：${sel}`); }
+        let selectorText = '';
+        try {
+          const probe = new CSSStyleSheet();
+          probe.insertRule(`${sel}\n{ display: none !important; }`, 0);
+          const rule = probe.cssRules[0];
+          const ok = probe.cssRules.length === 1
+            && rule
+            && rule.type === CSSRule.STYLE_RULE
+            && (!rule.cssRules || rule.cssRules.length === 0)
+            && rule.style.length === 1
+            && rule.style.getPropertyValue('display') === 'none'
+            && rule.style.getPropertyPriority('display') === 'important';
+          if (!ok) fail('usage', `不是合法的 CSS 选择器：${sel}`);
+          selectorText = rule.selectorText;
+        } catch (err) {
+          if (err && err.__loomCode) throw err;
+          fail('usage', `不是合法的 CSS 选择器：${sel}`);
+        }
+        clean.push(sel);
+        rules.push(`${selectorText} { display: none !important; }`);
+      }
+      const prev = document.getElementById('__loom_hide_selectors');
+      if (prev) prev.remove();
+      if (!clean.length) return 0;
+      const matched = new Set();
+      for (const sel of clean) {
+        for (const el of document.querySelectorAll(sel)) matched.add(el);
+      }
+      const style = document.createElement('style');
+      style.id = '__loom_hide_selectors';
+      (document.head || document.documentElement).appendChild(style);
+      if (style.sheet) {
+        try {
+          for (const ruleText of rules) {
+            style.sheet.insertRule(ruleText, style.sheet.cssRules.length);
+          }
+        } catch {
+          // Strict CSP fallback uses inline style below.
+        }
+      }
+      for (const el of matched) {
+        if (getComputedStyle(el).display !== 'none') {
+          el.style.setProperty('display', 'none', 'important');
+        }
+      }
+      void document.documentElement.offsetHeight;
+      window.dispatchEvent(new Event('resize'));
+      return matched.size;
+    },
+
+    // Taint-safe readiness snapshot for SPA hydration and ECharts/Canvas settle.
+    settleState(selector = null, includeCanvases = true) {
+      let targetReady = false;
+      if (typeof selector === 'string' && selector.trim() !== '') {
+        try {
+          const el = document.querySelector(selector);
+          if (el) {
+            const r = el.getBoundingClientRect();
+            targetReady = r.width > 0 && r.height > 0;
+          }
+        } catch {
+          targetReady = false;
+        }
+      } else {
+        const body = document.body;
+        targetReady = document.readyState !== 'loading'
+          && !!body
+          && (((body.innerText || '').trim().length > 0) || body.querySelectorAll('canvas,svg,img,table').length > 0);
+      }
+      const sc = captureScroller && captureScroller.isConnected ? captureScroller : null;
+      const d = document.documentElement;
+      const scrollWidth = sc
+        ? Math.max(sc.scrollWidth, sc.clientWidth)
+        : Math.max(d.scrollWidth, window.innerWidth);
+      const scrollHeight = sc
+        ? Math.max(sc.scrollHeight, sc.clientHeight)
+        : Math.max(d.scrollHeight, document.body ? document.body.scrollHeight : 0, window.innerHeight);
+      let canvasCount = 0;
+      let nonEmptyCanvasCount = 0;
+      if (includeCanvases) {
+        for (const canvas of document.querySelectorAll('canvas')) {
+          const r = canvas.getBoundingClientRect();
+          if (!(r.width > 0 && r.height > 0 && canvas.width > 0 && canvas.height > 0)) continue;
+          canvasCount++;
+          if (isCanvasNonEmpty(canvas)) nonEmptyCanvasCount++;
+        }
+      }
+      return {
+        targetReady,
+        scrollWidth: Math.round(scrollWidth),
+        scrollHeight: Math.round(scrollHeight),
+        canvasCount,
+        nonEmptyCanvasCount,
+      };
     },
 
     // What --wait-idle waits for besides fetch/XHR (counted by netidle.js in
@@ -1904,11 +2300,34 @@
     // after the first row the shell hides them, then restores them.
     hideFixed() {
       if (hidden.length) return hidden.length;
+      const seen = new Set();
       const toHide = [];
-      for (const el of document.querySelectorAll('body *')) {
-        const pos = getComputedStyle(el).position;
-        if (pos !== 'fixed' && pos !== 'sticky') continue;
+      const collect = (el) => {
+        if (seen.has(el)) return;
+        seen.add(el);
         toHide.push([el, el.style.getPropertyValue('visibility'), el.style.getPropertyPriority('visibility')]);
+      };
+      const sc = captureScroller && captureScroller.isConnected ? captureScroller : null;
+      if (sc) {
+        const clip = scrollportRect(sc);
+        for (const el of sc.querySelectorAll('*')) {
+          const pos = getComputedStyle(el).position;
+          if (pos === 'sticky' || pos === 'fixed') collect(el);
+        }
+        for (const el of document.querySelectorAll('body *')) {
+          if (el === sc || containsDeep(el, sc)) continue;
+          const pos = getComputedStyle(el).position;
+          if (pos !== 'fixed') continue;
+          const r = el.getBoundingClientRect();
+          const hit = intersect({ x: r.left, y: r.top, width: r.width, height: r.height }, clip);
+          if (hit.width > 0 && hit.height > 0) collect(el);
+        }
+      } else {
+        for (const el of document.querySelectorAll('body *')) {
+          const pos = getComputedStyle(el).position;
+          if (pos !== 'fixed' && pos !== 'sticky') continue;
+          collect(el);
+        }
       }
       for (const entry of toHide) {
         hidden.push(entry);
@@ -1984,14 +2403,22 @@
     // local frames), for screenshot --annotate.
     boxes(limit) {
       const out = [];
+      const sc = captureScroller && captureScroller.isConnected ? captureScroller : null;
+      const clip = sc ? scrollportRect(sc) : viewRect(window);
       for (const ref of lastSnapshotRefs) {
         if (out.length >= (limit || 300)) break;
         const info = refInfo.get(ref);
         const el = info && info.element.deref();
         if (!el || !el.isConnected) continue;
         let b;
-        try { b = box(el, info.key); } catch { continue; }
-        if (!b || b.x + b.width < 0 || b.y + b.height < 0 || b.x > window.innerWidth || b.y > window.innerHeight) continue;
+        try {
+          if (sc) {
+            const topEl = info.key ? localChain(info.key)[0] : el;
+            if (!containsDeep(sc, topEl)) continue;
+          }
+          b = box(el, info.key);
+        } catch { continue; }
+        if (!b || b.x + b.width <= clip.x || b.y + b.height <= clip.y || b.x >= clip.x + clip.width || b.y >= clip.y + clip.height) continue;
         out.push({ ref, ...b });
       }
       return out;

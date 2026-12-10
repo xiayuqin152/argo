@@ -845,17 +845,24 @@ final class BrowserAutomation {
         try await currentGate().sleep(nanos)
     }
 
-    private func waitLoad(_ view: LoomBrowserView, timeout: TimeInterval) async throws -> Bool {
+    private func waitLoad(
+        _ view: LoomBrowserView,
+        timeout: TimeInterval,
+        healthCheck: (@MainActor () throws -> Void)? = nil
+    ) async throws -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         try await sleep(view, 100_000_000)
+        try healthCheck?()
         while view.isLoading {
             if Date() > deadline { return false }
             try await sleep(view, 100_000_000)
+            try healthCheck?()
         }
         // The delegate reports a failed provisional navigation around the same
         // time `isLoading` turns false; give it one tick to record the reason
         // (OR-016) so a blank page is never reported as loaded.
         try await sleep(view, 20_000_000)
+        try healthCheck?()
         if let message = view.lastError { throw BrowserError("load_failed", message) }
         return true
     }
@@ -1132,7 +1139,7 @@ final class BrowserAutomation {
 
     // MARK: Screenshot / PDF (api.md v1.24)
 
-    /// Page size, viewport and scroll position in CSS pixels.
+    /// Page or inner scroll container size, viewport, scrollport clip and scroll position in CSS pixels.
     private struct PageMetrics {
         var width: CGFloat
         var height: CGFloat
@@ -1140,6 +1147,17 @@ final class BrowserAutomation {
         var viewportHeight: CGFloat
         var scrollX: CGFloat
         var scrollY: CGFloat
+        var windowScrollX: CGFloat
+        var windowScrollY: CGFloat
+        var scroller: String
+        var originX: CGFloat
+        var originY: CGFloat
+        var clientWidth: CGFloat
+        var clientHeight: CGFloat
+        var clipX: CGFloat
+        var clipY: CGFloat
+        var clipWidth: CGFloat
+        var clipHeight: CGFloat
     }
 
     private struct Paper {
@@ -1154,156 +1172,310 @@ final class BrowserAutomation {
 
     /// Document figures. The region is the visible viewport by default, the
     /// whole page (--full), one element (--ref/--selector, plus --padding) or
-    /// --clip, all in page CSS pixels. The region is captured in viewport-sized
-    /// slices with WKWebView.takeSnapshot(with:) — `rect` picks the slice in
-    /// view points (CSS × pageZoom), `snapshotWidth` sets its resolution — and
-    /// stitched, because WebKit only renders what is inside the view. --dpr is
-    /// output pixels per CSS pixel (default: the screen's backing scale).
+    /// --clip, all in page CSS pixels. Offscreen capture runs only for explicit
+    /// `width`, `height`, or `hideSelectors` requests via an ephemeral offscreen
+    /// WKWebView sharing the same WKWebsiteDataStore (torn down immediately on
+    /// completion or cancellation), so live SPA/POST/modal/sessionStorage state
+    /// is preserved on plain captures and the user's visible split-pane tab is
+    /// never resized or mutated on explicit widescreen/hide captures. The region
+    /// is captured in scrollport-sized slices with WKWebView.takeSnapshot(with:)
+    /// and stitched, then PNG-encoded off the main actor.
     private func screenshot(_ view: LoomBrowserView, _ r: BrowserRequest) async throws -> Any {
         try check(view)
         let copy = r.bool("copy")
         // --copy is refused up front so a refusal never costs a capture.
         if copy { try clipboardAllowed(r, bytes: nil) }
-        var idle: [String: Any]?
-        if r.bool("waitIdle") { idle = try await waitIdle(view) }
-        let screenScale = view.window?.backingScaleFactor ?? 2
-        let dpr = try pixelRatio(r.number("dpr"), screenScale: screenScale)
-        let zoom = view.pageZoom * view.magnification
-        guard zoom > 0 else { throw BrowserError("screenshot_failed", "页面缩放无效") }
+        let full = r.bool("full")
         let annotate = r.bool("annotate")
-        let mutatingCapture = BrowserCapturePolicy.mutates(full: r.bool("full"),
-                                                            ref: r.string("ref"),
-                                                            selector: r.string("selector"),
-                                                            hasClip: r.args["clip"] != nil)
-        let page = try await pageMetrics(view)
-        let original = CGPoint(x: page.scrollX, y: page.scrollY)
-
-        // A taken-over tab is the user's: a viewport-only read is still allowed,
-        // but every scroll/style mutation is rechecked immediately before it.
+        let ref = r.string("ref")
+        let selector = r.string("selector")
+        let hasClip = r.args["clip"] != nil
+        let padding = r.number("padding")
+        let sourceURL = view.url ?? tabs.catalog.tab(view.tabID).flatMap { BrowserURL.check($0.url) }
+        let plan = try BrowserCapturePlan.resolve(
+            full: full,
+            annotate: annotate,
+            ref: ref,
+            selector: selector,
+            hasClip: hasClip,
+            widthRaw: r.args["width"],
+            heightRaw: r.args["height"],
+            hideSelectorsRaw: r.args["hideSelectors"],
+            scrollSelectorRaw: r.args["scrollSelector"],
+            sourceURL: sourceURL
+        )
+        let mutatingCapture = BrowserCapturePolicy.mutates(
+            full: full,
+            ref: ref,
+            selector: selector,
+            hasClip: hasClip,
+            width: r.number("width"),
+            height: r.number("height"),
+            hideSelectors: plan.hideSelectors,
+            scrollSelector: plan.scrollSelector,
+            padding: padding
+        )
+        // A taken-over tab is the user's: a viewport-only read or explicit
+        // offscreen capture is still allowed, while live scroll/style mutations
+        // are rechecked immediately before they run.
         if mutatingCapture { try captureMutationAllowed(view) }
-        var region: CGRect
-        var matches: Int?
-        do {
-            (region, matches) = try await captureRegion(r, view, page: page)
-            if mutatingCapture { try captureMutationAllowed(view) }
-        } catch {
-            // elementBox/selectorBox may already have scrolled.
-            await restoreScroll(view, to: original)
-            throw error
-        }
-        if let padding = r.number("padding"), padding > 0 {
-            region = region.insetBy(dx: -CGFloat(padding), dy: -CGFloat(padding))
-        }
-        // Whole CSS pixels, never past the page end (the last slice must not be clamped short).
-        region = region.integral.intersection(CGRect(x: 0, y: 0, width: page.width.rounded(.down), height: page.height.rounded(.down)))
-        guard !region.isNull, region.width >= 1, region.height >= 1 else {
-            await restoreScroll(view, to: original)
-            throw BrowserError("not_visible", "截图区域为空（元素或 clip 在页面范围外）")
-        }
-        if mutatingCapture, !CGRect(x: page.scrollX, y: page.scrollY, width: page.viewportWidth, height: page.viewportHeight).contains(region) {
-            try captureMutationAllowed(view)
-        }
-        let pixelsWide = Int((region.width * dpr).rounded())
-        let pixelsHigh = Int((region.height * dpr).rounded())
-        guard pixelsWide * pixelsHigh <= Self.maxPixels else {
-            await restoreScroll(view, to: original)
-            throw BrowserError("too_large", "截图 \(pixelsWide)×\(pixelsHigh) 像素太大；用 --dpr 1，或用 --clip 分段截")
-        }
-        // One slice is what the view shows, in CSS pixels.
-        let sliceW = max(1, min(page.viewportWidth, view.bounds.width / zoom).rounded(.down))
-        let sliceH = max(1, min(page.viewportHeight, view.bounds.height / zoom).rounded(.down))
-        let cols = Int(ceil(region.width / sliceW))
-        let rows = Int(ceil(region.height / sliceH))
-        guard cols * rows <= Self.maxSlices else {
-            await restoreScroll(view, to: original)
-            throw BrowserError("too_large", "需要分 \(cols * rows) 段拼接，页面太长；用 --clip 分段截")
-        }
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, bitsPerSample: 8,
-                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: rep) else {
-            throw BrowserError("screenshot_failed", "截图内存分配失败")
-        }
-        // One bitmap point is one output pixel.
-        rep.size = NSSize(width: pixelsWide, height: pixelsHigh)
 
-        var boxes: [[String: Any]] = []
-        var seen = Set<String>()
-        var hidFixed = false
-        var scrolledDuringCapture = false
-        var failure: Error?
-        do {
-            for row in 0..<rows {
-                try check(view)
+        var offscreenView: LoomBrowserView?
+        defer {
+            if let offscreenView { tabs.releaseOffscreenCaptureView(offscreenView) }
+        }
+        let cancelSlot = OffscreenCaptureCancellation(tabs: tabs)
+
+        struct CapturedBitmap {
+            var rep: NSBitmapImageRep
+            var pixelsWide: Int
+            var pixelsHigh: Int
+            var region: CGRect
+            var cols: Int
+            var rows: Int
+            var dpr: CGFloat
+            var matches: Int?
+            var boxes: [[String: Any]]
+            var idle: [String: Any]?
+        }
+
+        let captured: CapturedBitmap = try await withTaskCancellationHandler {
+            var idle: [String: Any]?
+            let targetView: LoomBrowserView
+            if let offscreenSize = plan.size, let sourceURL {
+                let prepared = try await prepareOffscreenCapture(
+                    sourceURL: sourceURL,
+                    size: offscreenSize,
+                    plan: plan,
+                    selector: selector,
+                    waitIdleRequested: r.bool("waitIdle"),
+                    onAllocated: {
+                        offscreenView = $0
+                        cancelSlot.register($0)
+                    }
+                )
+                targetView = prepared.view
+                idle = prepared.idle
+            } else {
+                if r.bool("waitIdle") { idle = try await waitIdle(view) }
+                targetView = view
+            }
+
+            let screenScale = targetView.window?.backingScaleFactor ?? view.window?.backingScaleFactor ?? 2
+            let dpr = try pixelRatio(r.number("dpr"), screenScale: screenScale)
+            let zoom = targetView.pageZoom * targetView.magnification
+            guard zoom > 0 else { throw BrowserError("screenshot_failed", "页面缩放无效") }
+
+            if offscreenView == nil && (mutatingCapture || plan.scrollSelector != nil || full) {
+                try captureMutationAllowed(view)
+            }
+            var page = try await pageMetrics(targetView, scrollSelector: plan.scrollSelector, autoScroller: full)
+            let originalWindow = CGPoint(x: page.windowScrollX, y: page.windowScrollY)
+            var originalScroller: CGPoint? = page.scroller == "element" ? CGPoint(x: page.scrollX, y: page.scrollY) : nil
+            var mayHaveScrolledWindow = page.scroller == "element"
+            var hidFixed = false
+            var scrolledDuringCapture = false
+            var region = CGRect.zero
+            var matches: Int?
+            var pixelsWide = 0
+            var pixelsHigh = 0
+            var cols = 0
+            var rows = 0
+            var rep: NSBitmapImageRep?
+            var context: NSGraphicsContext?
+            var boxes: [[String: Any]] = []
+            var seen = Set<String>()
+            var failure: Error?
+
+            do {
                 if mutatingCapture { try captureMutationAllowed(view) }
-                if row == 1 {
-                    // Fixed headers and sticky bars belong in the first row only.
-                    hidFixed = true
-                    _ = try await agent(view, "return __loomAgent.hideFixed()", [:])
+                let preCaptureScroll = originalScroller ?? originalWindow
+                if (ref?.isEmpty == false) || (selector?.isEmpty == false) {
+                    mayHaveScrolledWindow = true
                 }
-                for col in 0..<cols {
+                (region, matches) = try await captureRegion(r, targetView, page: &page, scrollSelector: plan.scrollSelector)
+                if page.scroller == "element" {
+                    if originalScroller == nil {
+                        originalScroller = CGPoint(x: page.scrollX, y: page.scrollY)
+                    }
+                    mayHaveScrolledWindow = true
+                }
+                if mutatingCapture { try captureMutationAllowed(view) }
+
+                if let padding, padding > 0 {
+                    region = region.insetBy(dx: -CGFloat(padding), dy: -CGFloat(padding))
+                }
+                // One slice is what the active scrollport shows inside the view, in CSS pixels.
+                let clipRect = CGRect(x: page.clipX, y: page.clipY, width: page.clipWidth, height: page.clipHeight)
+                    .intersection(CGRect(x: 0, y: 0, width: targetView.bounds.width / zoom, height: targetView.bounds.height / zoom))
+                guard !clipRect.isNull, clipRect.width >= 1, clipRect.height >= 1 else {
+                    throw BrowserError("not_visible", "截图滚动区域不在可见范围内")
+                }
+                let leadX = max(0, clipRect.minX - page.originX)
+                let leadY = max(0, clipRect.minY - page.originY)
+                // Whole CSS pixels, clamped to the reachable scrollport content bounds.
+                let boundsRect: CGRect
+                if page.scroller == "element" {
+                    let minX = leadX.rounded(.up)
+                    let minY = leadY.rounded(.up)
+                    let maxX = min(page.width, max(0, page.width - page.clientWidth) + leadX + clipRect.width).rounded(.down)
+                    let maxY = min(page.height, max(0, page.height - page.clientHeight) + leadY + clipRect.height).rounded(.down)
+                    boundsRect = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+                } else {
+                    boundsRect = CGRect(x: 0, y: 0, width: page.width.rounded(.down), height: page.height.rounded(.down))
+                }
+                region = region.integral.intersection(boundsRect)
+                guard !region.isNull, region.width >= 1, region.height >= 1 else {
+                    throw BrowserError("not_visible", "截图区域为空（元素或 clip 在页面范围外）")
+                }
+                if mutatingCapture, !CGRect(x: page.scrollX + leadX, y: page.scrollY + leadY, width: clipRect.width, height: clipRect.height).contains(region) {
+                    try captureMutationAllowed(view)
+                }
+                pixelsWide = Int((region.width * dpr).rounded())
+                pixelsHigh = Int((region.height * dpr).rounded())
+                guard pixelsWide * pixelsHigh <= Self.maxPixels else {
+                    throw BrowserError("too_large", "截图 \(pixelsWide)×\(pixelsHigh) 像素太大；用 --dpr 1，或用 --clip 分段截")
+                }
+                let sliceW = max(1, clipRect.width.rounded(.down))
+                let sliceH = max(1, clipRect.height.rounded(.down))
+                cols = Int(ceil(region.width / sliceW))
+                rows = Int(ceil(region.height / sliceH))
+                guard cols * rows <= Self.maxSlices else {
+                    throw BrowserError("too_large", "需要分 \(cols * rows) 段拼接，页面太长；用 --clip 分段截")
+                }
+                guard let allocatedRep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, bitsPerSample: 8,
+                                                          samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                                          bytesPerRow: 0, bitsPerPixel: 0),
+                      let allocatedContext = NSGraphicsContext(bitmapImageRep: allocatedRep) else {
+                    throw BrowserError("screenshot_failed", "截图内存分配失败")
+                }
+                // One bitmap point is one output pixel.
+                allocatedRep.size = NSSize(width: pixelsWide, height: pixelsHigh)
+                rep = allocatedRep
+                context = allocatedContext
+
+                let clipViewRect = CGRect(x: clipRect.minX * zoom, y: clipRect.minY * zoom,
+                                          width: clipRect.width * zoom, height: clipRect.height * zoom)
+                    .intersection(targetView.bounds)
+                let contentOrigin = CGPoint(x: page.originX, y: page.originY)
+                var currentScroll = CGPoint(x: page.scrollX, y: page.scrollY)
+                var pendingPaintScroll = currentScroll != preCaptureScroll
+                for row in 0..<rows {
                     try check(view)
+                    if targetView.offscreenTerminated {
+                        throw BrowserError("load_failed", targetView.lastError ?? "离屏截图的网页渲染进程意外退出")
+                    }
                     if mutatingCapture { try captureMutationAllowed(view) }
-                    let slice = CGRect(x: region.minX + CGFloat(col) * sliceW, y: region.minY + CGFloat(row) * sliceH,
-                                       width: min(sliceW, region.maxX - (region.minX + CGFloat(col) * sliceW)),
-                                       height: min(sliceH, region.maxY - (region.minY + CGFloat(row) * sliceH)))
-                    let scroll: CGPoint
-                    if mutatingCapture || slice.minX != original.x || slice.minY != original.y {
-                        scrolledDuringCapture = true
-                        scroll = try await scrollTo(view, x: slice.minX, y: slice.minY)
-                    } else {
-                        // Viewport-only read: do not mutate scroll just to take it.
-                        scroll = original
+                    if row == 1 {
+                        // Fixed headers and sticky bars belong in the first row only.
+                        if offscreenView == nil { try captureMutationAllowed(view) }
+                        hidFixed = true
+                        _ = try await agent(targetView, "return __loomAgent.hideFixed()", [:])
                     }
-                    // Where the slice is inside the view once scrolled (clamped at the page end).
-                    let inView = CGRect(x: (slice.minX - scroll.x) * zoom, y: (slice.minY - scroll.y) * zoom,
-                                        width: slice.width * zoom, height: slice.height * zoom)
-                    let image = try await snapshot(view, rect: inView, pixelsWide: slice.width * dpr, screenScale: screenScale)
-                    let x = ((slice.minX - region.minX) * dpr).rounded()
-                    let y = ((slice.minY - region.minY) * dpr).rounded()
-                    let w = min(CGFloat(pixelsWide) - x, (slice.width * dpr).rounded())
-                    let h = min(CGFloat(pixelsHigh) - y, (slice.height * dpr).rounded())
-                    if w > 0, h > 0 {
-                        NSGraphicsContext.saveGraphicsState()
-                        NSGraphicsContext.current = context
-                        // Bitmap contexts are bottom-left; page rows go top-down.
-                        image.draw(in: NSRect(x: x, y: CGFloat(pixelsHigh) - y - h, width: w, height: h))
-                        NSGraphicsContext.restoreGraphicsState()
-                    }
-                    if annotate {
+                    for col in 0..<cols {
                         try check(view)
-                        for b in try await visibleBoxes(view, scroll: scroll) {
-                            guard let ref = b["ref"] as? String, seen.insert(ref).inserted else { continue }
-                            boxes.append(b)
+                        if targetView.offscreenTerminated {
+                            throw BrowserError("load_failed", targetView.lastError ?? "离屏截图的网页渲染进程意外退出")
+                        }
+                        if mutatingCapture { try captureMutationAllowed(view) }
+                        let slice = CGRect(x: region.minX + CGFloat(col) * sliceW, y: region.minY + CGFloat(row) * sliceH,
+                                           width: min(sliceW, region.maxX - (region.minX + CGFloat(col) * sliceW)),
+                                           height: min(sliceH, region.maxY - (region.minY + CGFloat(row) * sliceH)))
+                        let targetScrollX = max(0, slice.minX - leadX)
+                        let targetScrollY = max(0, slice.minY - leadY)
+                        let scroll: CGPoint
+                        if (mutatingCapture && offscreenView == nil) || pendingPaintScroll || targetScrollX != currentScroll.x || targetScrollY != currentScroll.y {
+                            if offscreenView == nil {
+                                try captureMutationAllowed(view)
+                                scrolledDuringCapture = true
+                            }
+                            scroll = try await scrollTo(targetView, x: targetScrollX, y: targetScrollY)
+                            currentScroll = scroll
+                            pendingPaintScroll = false
+                        } else {
+                            // Viewport-only read: do not mutate scroll just to take it.
+                            scroll = currentScroll
+                        }
+                        // Where the slice is inside the view once scrolled (clamped at the end).
+                        let inView = CGRect(x: (page.originX + slice.minX - scroll.x) * zoom,
+                                            y: (page.originY + slice.minY - scroll.y) * zoom,
+                                            width: slice.width * zoom, height: slice.height * zoom)
+                        let clipped = inView.intersection(clipViewRect)
+                        guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else {
+                            throw BrowserError("not_visible", "截取区域不在页面可见范围内")
+                        }
+                        let image = try await snapshot(targetView, rect: clipped, pixelsWide: (clipped.width / zoom) * dpr, screenScale: screenScale)
+                        let x = ((slice.minX + (clipped.minX - inView.minX) / zoom - region.minX) * dpr).rounded()
+                        let y = ((slice.minY + (clipped.minY - inView.minY) / zoom - region.minY) * dpr).rounded()
+                        let w = min(CGFloat(pixelsWide) - x, ((clipped.width / zoom) * dpr).rounded())
+                        let h = min(CGFloat(pixelsHigh) - y, ((clipped.height / zoom) * dpr).rounded())
+                        if w > 0, h > 0 {
+                            NSGraphicsContext.saveGraphicsState()
+                            NSGraphicsContext.current = allocatedContext
+                            // Bitmap contexts are bottom-left; page rows go top-down.
+                            image.draw(in: NSRect(x: x, y: CGFloat(pixelsHigh) - y - h, width: w, height: h))
+                            NSGraphicsContext.restoreGraphicsState()
+                        }
+                        if annotate {
+                            try check(view)
+                            for b in try await visibleBoxes(targetView, scroll: scroll, clipRect: clipRect, origin: contentOrigin) {
+                                guard let ref = b["ref"] as? String, seen.insert(ref).inserted else { continue }
+                                boxes.append(b)
+                            }
                         }
                     }
                 }
+            } catch {
+                failure = error
             }
-        } catch {
-            failure = error
+            // Cleanup is deliberately narrower than a command gate: only restore
+            // styles and scroll positions this capture touched. It never enables
+            // navigation/input after a revoke and must run even if the permission
+            // gate is now failing.
+            if offscreenView == nil {
+                if hidFixed { await restoreFixed(view) }
+                let canRestore = tabs.catalog.tab(view.tabID)?.takeover != true
+                if canRestore, let originalScroller, scrolledDuringCapture {
+                    await restoreScroll(view, to: originalScroller)
+                }
+                await resetCaptureScroller(view)
+                if canRestore, (mayHaveScrolledWindow || (originalScroller == nil && scrolledDuringCapture)) {
+                    await restoreScroll(view, to: originalWindow)
+                }
+            }
+            if let failure { throw failure }
+            try check(view)
+            guard let rep, let context else {
+                throw BrowserError("screenshot_failed", "截图内存分配失败")
+            }
+            if !boxes.isEmpty {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = context
+                drawBoxes(boxes, origin: region.origin, dpr: dpr, height: pixelsHigh)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            context.flushGraphics()
+            return CapturedBitmap(
+                rep: rep,
+                pixelsWide: pixelsWide,
+                pixelsHigh: pixelsHigh,
+                region: region,
+                cols: cols,
+                rows: rows,
+                dpr: dpr,
+                matches: matches,
+                boxes: boxes,
+                idle: idle
+            )
+        } onCancel: {
+            cancelSlot.cancel()
         }
-        // Cleanup is deliberately narrower than a command gate: only restore
-        // styles this capture hid. It never enables navigation/input after a
-        // revoke and must run even if the permission gate is now failing.
-        if hidFixed { await restoreFixed(view) }
-        if scrolledDuringCapture, tabs.catalog.tab(view.tabID)?.takeover != true {
-            _ = try? await scrollTo(view, x: original.x, y: original.y, checkGate: false)
-        }
-        if let failure { throw failure }
-        try check(view)
 
-        if !boxes.isEmpty {
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = context
-            drawBoxes(boxes, origin: region.origin, dpr: dpr, height: pixelsHigh)
-            NSGraphicsContext.restoreGraphicsState()
-        }
-        context.flushGraphics()
         // The bitmap is finished: PNG deflate and base64 (seconds at --full) run off the
         // main actor so the window keeps drawing and taking input. The tab may be closed,
         // taken over or the grant revoked meanwhile; the gate is checked again before
         // anything is copied or replied.
-        let bitmap = UncheckedSendable(rep)
+        let bitmap = UncheckedSendable(captured.rep)
         let encoded = try await Task.detached(priority: .userInitiated) {
             guard let png = bitmap.value.representation(using: .png, properties: [:]) else {
                 throw BrowserError("screenshot_failed", "截图编码失败")
@@ -1312,11 +1484,16 @@ final class BrowserAutomation {
         }.value
         try check(view)
         var result = BrowserScreenshotEncoding.reply(
-            encoded, width: pixelsWide, height: pixelsHigh, dpr: Double(dpr),
-            rect: [region.minX, region.minY, region.width, region.height].map { Double($0) }, slices: cols * rows)
-        if let matches { result["matches"] = matches }
-        if annotate { result["refs"] = boxes.compactMap { $0["ref"] as? String } }
-        if let idle { result.merge(idle) { _, new in new } }
+            encoded, width: captured.pixelsWide, height: captured.pixelsHigh, dpr: Double(captured.dpr),
+            rect: [captured.region.minX, captured.region.minY, captured.region.width, captured.region.height].map { Double($0) },
+            slices: captured.cols * captured.rows)
+        if let matches = captured.matches { result["matches"] = matches }
+        if annotate { result["refs"] = captured.boxes.compactMap { $0["ref"] as? String } }
+        if let idle = captured.idle { result.merge(idle) { _, new in new } }
+        if let offscreenSize = plan.size, offscreenView != nil {
+            result["offscreen"] = true
+            result["viewport"] = [Int(offscreenSize.width.rounded()), Int(offscreenSize.height.rounded())]
+        }
         if copy {
             try check(view)
             // The switch may have gone off while capturing.
@@ -1353,17 +1530,224 @@ final class BrowserAutomation {
             arguments: [:], in: nil, contentWorld: BrowserTabsController.agentWorld)
     }
 
-    /// The region in page CSS pixels, and how many elements a selector matched.
-    private func captureRegion(_ r: BrowserRequest, _ view: LoomBrowserView, page: PageMetrics) async throws -> (CGRect, Int?) {        try check(view)
+    private func resetCaptureScroller(_ view: LoomBrowserView) async {
+        _ = try? await view.callAsyncJavaScript(
+            "if (globalThis.__loomAgent && typeof __loomAgent.resetCaptureScroller === 'function') return __loomAgent.resetCaptureScroller(); return true",
+            arguments: [:], in: nil, contentWorld: BrowserTabsController.agentWorld)
+    }
+
+    /// Allocates and prepares an ephemeral offscreen capture view for `sourceURL`
+    /// without touching the user's visible tab. Pre-checks loopback egress,
+    /// loads the page, detects HTTP errors / renderer crashes / SSO login
+    /// redirects, waits for SPA hydration, applies `hideSelectors`, and runs a
+    /// bounded settle pass so polling dashboards settle promptly.
+    private func prepareOffscreenCapture(
+        sourceURL: URL,
+        size: CGSize,
+        plan: BrowserCapturePlan,
+        selector: String?,
+        waitIdleRequested: Bool,
+        onAllocated: (LoomBrowserView) -> Void
+    ) async throws -> (view: LoomBrowserView, idle: [String: Any]?) {
+        try check()
+        if let refusal = tabs.loopbackRefusalMessage(for: sourceURL) {
+            throw BrowserError("blocked_egress", refusal)
+        }
+        let captureView = try tabs.makeOffscreenCaptureView(size: size)
+        onAllocated(captureView)
+        let idle = try await waitOffscreenReady(
+            captureView: captureView,
+            sourceURL: sourceURL,
+            plan: plan,
+            selector: selector,
+            waitIdleRequested: waitIdleRequested
+        )
+        return (captureView, idle)
+    }
+
+    private func waitOffscreenReady(
+        captureView: LoomBrowserView,
+        sourceURL: URL,
+        plan: BrowserCapturePlan,
+        selector: String?,
+        waitIdleRequested: Bool
+    ) async throws -> [String: Any]? {
+        var terminatedNow = false
+        captureView.offscreenTerminated = false
+        captureView.offscreenBlockedEgress = nil
+        captureView.lastError = nil
+        captureView.mainFrameStatus = nil
+        captureView.onOffscreenTerminate = { terminatedNow = true }
+        defer { captureView.onOffscreenTerminate = nil }
+
+        func checkOffscreenHealth() throws {
+            try check(captureView)
+            if terminatedNow || captureView.offscreenTerminated {
+                throw BrowserError("load_failed", captureView.lastError ?? "离屏截图的网页渲染进程意外退出")
+            }
+            if let blocked = captureView.offscreenBlockedEgress {
+                throw BrowserError("blocked_egress", blocked)
+            }
+            if let message = captureView.lastError {
+                throw BrowserError("load_failed", message)
+            }
+            if let status = captureView.mainFrameStatus, status >= 400 {
+                throw BrowserError("load_failed", "离屏截图页面返回 HTTP \(status)")
+            }
+        }
+
+        func checkLoginRedirect() throws {
+            if let finalURL = captureView.url,
+               BrowserCapturePlan.looksLikeLoginRedirect(source: sourceURL, final: finalURL) {
+                throw BrowserError("login_redirect", "离屏截图被重定向到登录页（\(BrowserRedact.url(finalURL.absoluteString))），已保持当前可见标签不变")
+            }
+        }
+
+        let commitsBefore = captureView.commits
+        captureView.load(URLRequest(url: sourceURL))
+        let loadDeadline = Date().addingTimeInterval(20)
+        try await sleep(captureView, 50_000_000)
+        while Date() < loadDeadline {
+            try checkOffscreenHealth()
+            if !captureView.isLoading && captureView.commits > commitsBefore {
+                break
+            }
+            try await sleep(captureView, 50_000_000)
+        }
+        try await sleep(captureView, 20_000_000)
+        try checkOffscreenHealth()
+        if captureView.commits == commitsBefore {
+            if captureView.isLoading {
+                throw BrowserError("timeout", "离屏截图页面在 20 秒内没有加载完")
+            }
+            throw BrowserError("load_failed", "离屏截图页面未能加载任何内容")
+        }
+        try checkLoginRedirect()
+
+        // Inject hideSelectors right after initial load so CSS rules validate
+        // immediately and sidebars collapse before/during SPA chart hydration.
+        var earlyHiddenMatches = 0
+        var commitsAtHide = captureView.commits
+        if !plan.hideSelectors.isEmpty {
+            try checkOffscreenHealth()
+            commitsAtHide = captureView.commits
+            let count = try await agent(captureView, "return __loomAgent.hideSelectors(selectors)", ["selectors": plan.hideSelectors])
+            earlyHiddenMatches = (count as? NSNumber)?.intValue ?? 0
+        }
+
+        // Wait for SPA hydration of the target selector / scrollSelector (bounded 8 s).
+        let hydrateSelector = (selector?.isEmpty == false ? selector : nil) ?? plan.scrollSelector
+        let hydrateDeadline = Date().addingTimeInterval(hydrateSelector != nil ? 8 : 3)
+        while Date() < hydrateDeadline {
+            try checkOffscreenHealth()
+            try checkLoginRedirect()
+            let state = (try? await agent(captureView, "return __loomAgent.settleState(selector, false)",
+                                          ["selector": hydrateSelector ?? NSNull()])) as? [String: Any]
+            if (state?["targetReady"] as? Bool) == true {
+                break
+            }
+            try await sleep(captureView, 100_000_000)
+        }
+        try checkOffscreenHealth()
+        try checkLoginRedirect()
+
+        if !plan.hideSelectors.isEmpty {
+            let navigated = captureView.commits != commitsAtHide
+            let targetCommits = captureView.commits
+            let lateCount = try await agent(captureView, "return __loomAgent.hideSelectors(selectors)", ["selectors": plan.hideSelectors])
+            commitsAtHide = targetCommits
+            let lateMatches = (lateCount as? NSNumber)?.intValue ?? 0
+            if navigated || lateMatches != earlyHiddenMatches {
+                try await sleep(captureView, 150_000_000)
+            } else if lateMatches > 0 {
+                try await sleep(captureView, 100_000_000)
+            }
+        }
+
+        var idle: [String: Any]?
+        if waitIdleRequested {
+            idle = try await waitIdle(captureView, healthCheck: {
+                try checkOffscreenHealth()
+                try checkLoginRedirect()
+            })
+        } else {
+            _ = try? await captureView.callAsyncJavaScript(
+                "if (document.fonts) await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, ms))]); return true",
+                arguments: ["ms": 1500], in: nil, contentWorld: BrowserTabsController.agentWorld)
+        }
+
+        // Short bounded layout & canvas stability pass (max 2.5 s) so ECharts /
+        // async charts paint cleanly without hanging on 2 s metric polling.
+        let settleDeadline = Date().addingTimeInterval(2.5)
+        var lastSnapshot: (Int, Int, Int, Int)?
+        while Date() < settleDeadline {
+            try checkOffscreenHealth()
+            try checkLoginRedirect()
+            if !plan.hideSelectors.isEmpty && captureView.commits != commitsAtHide {
+                let targetCommits = captureView.commits
+                if (try? await agent(captureView, "return __loomAgent.hideSelectors(selectors)", ["selectors": plan.hideSelectors])) != nil {
+                    commitsAtHide = targetCommits
+                    lastSnapshot = nil
+                }
+            }
+            let state = (try? await agent(captureView, "return __loomAgent.settleState(selector)",
+                                          ["selector": hydrateSelector ?? NSNull()])) as? [String: Any]
+            let targetReady = (state?["targetReady"] as? Bool) ?? (hydrateSelector == nil)
+            let sw = (state?["scrollWidth"] as? NSNumber)?.intValue ?? 0
+            let sh = (state?["scrollHeight"] as? NSNumber)?.intValue ?? 0
+            let canvasCount = (state?["canvasCount"] as? NSNumber)?.intValue ?? 0
+            let nonEmptyCanvas = (state?["nonEmptyCanvasCount"] as? NSNumber)?.intValue ?? 0
+            let current = (sw, sh, canvasCount, nonEmptyCanvas)
+            let canvasesReady = canvasCount == 0 || nonEmptyCanvas >= canvasCount
+            if targetReady && canvasesReady, let prev = lastSnapshot, prev == current {
+                break
+            }
+            lastSnapshot = current
+            try await sleep(captureView, 150_000_000)
+        }
+        try checkOffscreenHealth()
+        try checkLoginRedirect()
+        if !plan.hideSelectors.isEmpty && captureView.commits != commitsAtHide {
+            _ = try await agent(captureView, "return __loomAgent.hideSelectors(selectors)", ["selectors": plan.hideSelectors])
+            try await sleep(captureView, 150_000_000)
+        }
+        return idle
+    }
+
+    /// The region in page or inner-scroll-container CSS pixels, and how many elements a selector matched.
+    private func captureRegion(_ r: BrowserRequest, _ view: LoomBrowserView, page: inout PageMetrics,
+                               scrollSelector: String?) async throws -> (CGRect, Int?) {
+        try check(view)
         if r.bool("full") {
             return (CGRect(x: 0, y: 0, width: page.width, height: page.height), nil)
         }
         if let ref = r.string("ref"), !ref.isEmpty {
             let b = try await frames(view).elementBox(ref: ref)
+            if let sx = (b?["scrollX"] as? NSNumber)?.doubleValue, sx.isFinite, sx >= 0 { page.scrollX = CGFloat(sx) }
+            if let sy = (b?["scrollY"] as? NSNumber)?.doubleValue, sy.isFinite, sy >= 0 { page.scrollY = CGFloat(sy) }
             return (try boxRect(b, what: ref), nil)
         }
         if let selector = r.string("selector"), !selector.isEmpty {
-            let b = try await agent(view, "return __loomAgent.selectorBox(selector)", ["selector": selector]) as? [String: Any]
+            let b = try await agent(view, "return __loomAgent.selectorBox(selector, scrollSelector)",
+                                    ["selector": selector, "scrollSelector": scrollSelector ?? NSNull()]) as? [String: Any]
+            if (b?["scroller"] as? String) == "element" {
+                page.scroller = "element"
+                if let cx = (b?["clipX"] as? NSNumber)?.doubleValue, cx.isFinite, cx >= 0 { page.clipX = CGFloat(cx) }
+                if let cy = (b?["clipY"] as? NSNumber)?.doubleValue, cy.isFinite, cy >= 0 { page.clipY = CGFloat(cy) }
+                if let cw = (b?["clipWidth"] as? NSNumber)?.doubleValue, cw.isFinite, cw > 0 { page.clipWidth = CGFloat(cw) }
+                if let ch = (b?["clipHeight"] as? NSNumber)?.doubleValue, ch.isFinite, ch > 0 { page.clipHeight = CGFloat(ch) }
+                if let ox = (b?["originX"] as? NSNumber)?.doubleValue, ox.isFinite { page.originX = CGFloat(ox) } else { page.originX = page.clipX }
+                if let oy = (b?["originY"] as? NSNumber)?.doubleValue, oy.isFinite { page.originY = CGFloat(oy) } else { page.originY = page.clipY }
+                if let clw = (b?["clientWidth"] as? NSNumber)?.doubleValue, clw.isFinite, clw > 0 { page.clientWidth = CGFloat(clw) } else { page.clientWidth = page.clipWidth }
+                if let clh = (b?["clientHeight"] as? NSNumber)?.doubleValue, clh.isFinite, clh > 0 { page.clientHeight = CGFloat(clh) } else { page.clientHeight = page.clipHeight }
+                if let w = (b?["contentWidth"] as? NSNumber)?.doubleValue, w.isFinite, w > 0 { page.width = CGFloat(w) }
+                if let h = (b?["contentHeight"] as? NSNumber)?.doubleValue, h.isFinite, h > 0 { page.height = CGFloat(h) }
+                if let sx = (b?["scrollX"] as? NSNumber)?.doubleValue, sx.isFinite, sx >= 0 { page.scrollX = CGFloat(sx) }
+                if let sy = (b?["scrollY"] as? NSNumber)?.doubleValue, sy.isFinite, sy >= 0 { page.scrollY = CGFloat(sy) }
+            } else {
+                if let sx = (b?["scrollX"] as? NSNumber)?.doubleValue, sx.isFinite, sx >= 0 { page.scrollX = CGFloat(sx) }
+                if let sy = (b?["scrollY"] as? NSNumber)?.doubleValue, sy.isFinite, sy >= 0 { page.scrollY = CGFloat(sy) }
+            }
             return (try boxRect(b, what: selector), (b?["matches"] as? NSNumber)?.intValue)
         }
         if let raw = r.args["clip"] {
@@ -1373,7 +1757,9 @@ final class BrowserAutomation {
             }
             return (CGRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3]), nil)
         }
-        return (CGRect(x: page.scrollX, y: page.scrollY, width: page.viewportWidth, height: page.viewportHeight), nil)
+        return (CGRect(x: page.scrollX + max(0, page.clipX - page.originX),
+                       y: page.scrollY + max(0, page.clipY - page.originY),
+                       width: page.clipWidth, height: page.clipHeight), nil)
     }
 
     private func boxRect(_ b: [String: Any]?, what: String) throws -> CGRect {
@@ -1385,18 +1771,52 @@ final class BrowserAutomation {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    private func pageMetrics(_ view: LoomBrowserView) async throws -> PageMetrics {
+    private func pageMetrics(_ view: LoomBrowserView, scrollSelector: String? = nil, autoScroller: Bool = false) async throws -> PageMetrics {
         try check(view)
-        let s = try await agent(view, "return __loomAgent.pageSize()", [:]) as? [String: Any]
+        let s = try await agent(view, "return __loomAgent.pageSize(scrollSelector, autoScroller)",
+                                ["scrollSelector": scrollSelector ?? NSNull(), "autoScroller": autoScroller]) as? [String: Any]
         func n(_ key: String) throws -> CGFloat {
             guard let v = (s?[key] as? NSNumber)?.doubleValue, v.isFinite, v >= 0 else {
                 throw BrowserError("js_error", "读不到页面尺寸（\(key)）")
             }
             return CGFloat(v)
         }
-        return PageMetrics(width: max(1, try n("width")), height: max(1, try n("height")),
-                           viewportWidth: max(1, try n("viewportWidth")), viewportHeight: max(1, try n("viewportHeight")),
-                           scrollX: try n("scrollX"), scrollY: try n("scrollY"))
+        func opt(_ key: String, fallback: CGFloat) -> CGFloat {
+            guard let v = (s?[key] as? NSNumber)?.doubleValue, v.isFinite, v >= 0 else { return fallback }
+            return CGFloat(v)
+        }
+        func optSigned(_ key: String, fallback: CGFloat) -> CGFloat {
+            guard let v = (s?[key] as? NSNumber)?.doubleValue, v.isFinite else { return fallback }
+            return CGFloat(v)
+        }
+        let vw = max(1, try n("viewportWidth"))
+        let vh = max(1, try n("viewportHeight"))
+        let sx = try n("scrollX")
+        let sy = try n("scrollY")
+        let scroller = (s?["scroller"] as? String) ?? "window"
+        let clipX = opt("clipX", fallback: 0)
+        let clipY = opt("clipY", fallback: 0)
+        let clipWidth = max(1, opt("clipWidth", fallback: vw))
+        let clipHeight = max(1, opt("clipHeight", fallback: vh))
+        return PageMetrics(
+            width: max(1, try n("width")),
+            height: max(1, try n("height")),
+            viewportWidth: vw,
+            viewportHeight: vh,
+            scrollX: sx,
+            scrollY: sy,
+            windowScrollX: opt("windowScrollX", fallback: sx),
+            windowScrollY: opt("windowScrollY", fallback: sy),
+            scroller: scroller,
+            originX: optSigned("originX", fallback: clipX),
+            originY: optSigned("originY", fallback: clipY),
+            clientWidth: max(1, opt("clientWidth", fallback: clipWidth)),
+            clientHeight: max(1, opt("clientHeight", fallback: clipHeight)),
+            clipX: clipX,
+            clipY: clipY,
+            clipWidth: clipWidth,
+            clipHeight: clipHeight
+        )
     }
 
     private func pixelRatio(_ value: Double?, screenScale: CGFloat) throws -> CGFloat {
@@ -1405,12 +1825,15 @@ final class BrowserAutomation {
         return CGFloat(value)
     }
 
-    /// Scrolls without smooth-scroll animation, waits two frames so WebKit has
-    /// painted the new position, and reports where the page actually is
-    /// (clamped at its end).
+    /// Scrolls the active capture target (inner scroll container or window)
+    /// without smooth-scroll animation, waits two frames so WebKit has painted
+    /// the new position, and reports where it actually landed (clamped at end).
     private func scrollTo(_ view: LoomBrowserView, x: CGFloat, y: CGFloat, checkGate: Bool = true) async throws -> CGPoint {
         if checkGate { try check(view) }
         let js = """
+        if (globalThis.__loomAgent && typeof __loomAgent.scrollCaptureTarget === 'function') {
+          return await __loomAgent.scrollCaptureTarget(x, y);
+        }
         window.scrollTo({left: x, top: y, behavior: 'instant'});
         await new Promise(r => {
           let done = false;
@@ -1431,7 +1854,7 @@ final class BrowserAutomation {
         } catch {
             throw BrowserError("js_error", "滚动页面失败：\(Self.jsMessage(error))")
         }
-        try check(view)
+        if checkGate { try check(view) }
         guard let sx = (out?["x"] as? NSNumber)?.doubleValue, let sy = (out?["y"] as? NSNumber)?.doubleValue else {
             throw BrowserError("js_error", "滚动后读不到页面位置")
         }
@@ -1465,32 +1888,41 @@ final class BrowserAutomation {
     /// for 500 ms — no unfinished fetch/XHR (netidle.js, page world), no
     /// image still loading, no new resource timing entry. Gives up after 15 s
     /// and says what was still pending; the screenshot is taken either way.
-    private func waitIdle(_ view: LoomBrowserView) async throws -> [String: Any] {
-        try check(view)
+    private func waitIdle(
+        _ view: LoomBrowserView,
+        healthCheck: (@MainActor () throws -> Void)? = nil
+    ) async throws -> [String: Any] {
+        func checkHealth() throws {
+            try check(view)
+            try healthCheck?()
+        }
+        try checkHealth()
         let deadline = Date().addingTimeInterval(15)
-        _ = try await waitLoad(view, timeout: 10)
-        try check(view)
-        try check(view)
+        _ = try await waitLoad(view, timeout: 10, healthCheck: healthCheck)
+        try checkHealth()
         _ = try? await view.callAsyncJavaScript(
             "if (document.fonts) await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, ms))]); return true",
             arguments: ["ms": 5000], in: nil, contentWorld: BrowserTabsController.agentWorld)
-        try check(view)
+        try checkHealth()
         var quietSince: Date?
         var lastResources = -1
         var pending = ""
         while Date() < deadline {
-            try check(view)
+            try checkHealth()
             let net = ((try? await view.callAsyncJavaScript(
                 "const f = globalThis[Symbol.for('loom.netPending')]; return typeof f === 'function' ? f() : 0",
                 arguments: [:], in: nil, contentWorld: .page)) as? NSNumber)?.intValue ?? 0
+            try checkHealth()
             let state: [String: Any]?
             do {
                 state = try await agent(view, "return __loomAgent.idleState()", [:]) as? [String: Any]
             } catch let error as BrowserError where ["cancelled", "control_revoked", "takeover"].contains(error.code) {
                 throw error
             } catch {
+                try checkHealth()
                 state = nil
             }
+            try checkHealth()
             let ready = (state?["ready"] as? Bool) ?? false
             let fonts = (state?["fonts"] as? String) ?? "loading"
             let images = (state?["images"] as? NSNumber)?.intValue ?? 0
@@ -1511,6 +1943,7 @@ final class BrowserAutomation {
             }
             try await sleep(view, 100_000_000)
         }
+        try checkHealth()
         return ["idle": false, "pending": pending.isEmpty ? "未知" : pending]
     }
 
@@ -1535,15 +1968,22 @@ final class BrowserAutomation {
         if bytes != nil { center.auditBrowserClipboard(tabs.hostID, caller: caller, target: target, error: nil) }
     }
 
-    /// Visible ref boxes from the last snapshot, moved to page coordinates.
-    private func visibleBoxes(_ view: LoomBrowserView, scroll: CGPoint) async throws -> [[String: Any]] {
+    /// Visible ref boxes from the last snapshot inside `clipRect`, mapped into
+    /// active scroller/page coordinates relative to `origin`.
+    private func visibleBoxes(_ view: LoomBrowserView, scroll: CGPoint, clipRect: CGRect, origin: CGPoint) async throws -> [[String: Any]] {
         try check(view)
         guard let list = try await agent(view, "return __loomAgent.boxes(300)", [:]) as? [[String: Any]] else { return [] }
         try check(view)
-        return list.map { b in
+        return list.compactMap { b in
+            guard let vx = (b["x"] as? NSNumber)?.doubleValue,
+                  let vy = (b["y"] as? NSNumber)?.doubleValue,
+                  let vw = (b["width"] as? NSNumber)?.doubleValue,
+                  let vh = (b["height"] as? NSNumber)?.doubleValue else { return nil }
+            let clipped = CGRect(x: vx, y: vy, width: vw, height: vh).intersection(clipRect)
+            guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return nil }
             var out = b
-            out["x"] = ((b["x"] as? NSNumber)?.doubleValue ?? 0) + Double(scroll.x)
-            out["y"] = ((b["y"] as? NSNumber)?.doubleValue ?? 0) + Double(scroll.y)
+            out["x"] = vx - Double(origin.x) + Double(scroll.x)
+            out["y"] = vy - Double(origin.y) + Double(scroll.y)
             return out
         }
     }
@@ -1704,4 +2144,45 @@ final class BrowserAutomation {
 private struct UncheckedSendable<Value>: @unchecked Sendable {
     let value: Value
     init(_ value: Value) { self.value = value }
+}
+
+/// Lock-protected cancellation slot for an ephemeral offscreen WKWebView.
+/// `WKWebView.callAsyncJavaScript` and `takeSnapshot` do not observe Swift task
+/// cancellation, so cancelling the command immediately dispatches teardown onto
+/// `@MainActor`; `releaseOffscreenCaptureView` is idempotent so a later `defer`
+/// or `hostStopped` safely no-ops.
+private final class OffscreenCaptureCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var tabs: BrowserTabsController?
+    private weak var view: LoomBrowserView?
+    private var cancelled = false
+
+    init(tabs: BrowserTabsController) {
+        self.tabs = tabs
+    }
+
+    @MainActor
+    func register(_ view: LoomBrowserView) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled { self.view = view }
+        let tabs = self.tabs
+        lock.unlock()
+        if alreadyCancelled {
+            tabs?.releaseOffscreenCaptureView(view)
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let view = self.view
+        let tabs = self.tabs
+        self.view = nil
+        lock.unlock()
+        guard let view, let tabs else { return }
+        Task { @MainActor in
+            tabs.releaseOffscreenCaptureView(view)
+        }
+    }
 }

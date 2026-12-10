@@ -211,7 +211,7 @@ final class BrowserProtocolTests: XCTestCase {
 
     func testArgKeysCoverEveryHostOpAndEvalUsesScript() {
         XCTAssertEqual(BrowserRequest.argKeys["eval"], ["script"])
-        for key in ["copy", "waitIdle", "clip", "dpr", "padding", "selector", "ref"] {
+        for key in ["copy", "waitIdle", "clip", "dpr", "padding", "selector", "ref", "width", "height", "hideSelectors", "scrollSelector"] {
             XCTAssertTrue(BrowserRequest.argKeys["screenshot"]?.contains(key) == true, key)
         }
         XCTAssertEqual(BrowserRequest.argKeys["pdf"], ["paper", "landscape"])

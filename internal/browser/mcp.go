@@ -236,17 +236,46 @@ var mcpTools = []mcpTool{
 	{name: "browser_wait", desc: "等待：ms 毫秒、text 出现，或 load=true 等页面加载完；ms、text、load 选一个",
 		props:  map[string]any{"ms": prop("integer", "毫秒"), "text": prop("string", "等这段文本出现"), "load": prop("boolean", "等页面加载完"), "timeout": prop("integer", "最长毫秒数")},
 		params: fixed("wait")},
-	{name: "browser_screenshot", desc: "截图并以图片返回（默认可见区域）；full、ref、selector、clip 选一个。图片很占上下文，能用快照就别截图；要存文件用 argo browser screenshot <路径>",
+	{name: "browser_screenshot", desc: "截图并以图片返回（默认可见区域）；full、ref、selector、clip 选一个。图片很占上下文，能用快照就别截图。" +
+		"传 width（如 1440，height 默认 900）、height 或 hideSelectors 时，会在后台独立的宽屏离屏视图里复用用户登录态打开页面截图，不会改动或缩放用户可见的左右分屏浏览器窗格（适合文档配图、监控看板等宽屏页面；离屏截图不能与 annotate 或 ref 联用，局部截图请用 selector）；" +
+		"不传 width/height/hideSelectors 时直接截取当前活标签，保留临时的 POST 结果、弹窗与 sessionStorage 状态。" +
+		"full=true 会自动识别 SPA 内部滚动容器，也可用 scrollSelector 指定滚动容器（scrollSelector 仅配合 full=true 或 selector 使用，不能与 ref、clip、annotate 联用）；hideSelectors 可在离屏截图里隐藏导航栏或侧边栏；" +
+		"savePath 会把 PNG 保存到远程磁盘（工作区、Agent 启动目录或浏览器下载目录内），同时仍返回图片供视觉核验。",
 		props: map[string]any{
-			"full":     prop("boolean", "整页"),
-			"ref":      pRef,
-			"selector": prop("string", "CSS 选择器"),
-			"clip":     map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "minItems": 4, "maxItems": 4, "description": "[x, y, w, h] 页面 CSS 像素"},
-			"annotate": prop("boolean", "在图上标出 ref"),
-			"dpr":      map[string]any{"type": "integer", "enum": []int{1, 2}, "description": "1 或 2"},
-			"padding":  prop("integer", "元素截图外扩像素"),
-			"waitIdle": prop("boolean", "先等网络空闲和字体加载"),
-		}, params: fixed("screenshot")},
+			"full":           prop("boolean", "整页（自动识别 SPA 内部滚动容器，可配合 scrollSelector）"),
+			"ref":            pRef,
+			"selector":       prop("string", "CSS 选择器"),
+			"clip":           map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "minItems": 4, "maxItems": 4, "description": "[x, y, w, h] 页面 CSS 像素"},
+			"annotate":       prop("boolean", "在图上标出 ref（不能与 width/height/hideSelectors 或 scrollSelector 同时使用）"),
+			"dpr":            map[string]any{"type": "integer", "enum": []int{1, 2}, "description": "1 或 2"},
+			"padding":        prop("integer", "元素截图外扩像素"),
+			"waitIdle":       prop("boolean", "先等网络空闲和字体加载"),
+			"width":          map[string]any{"type": "integer", "minimum": 320, "maximum": 3840, "description": "后台离屏宽屏视口宽度（320..3840 像素；如 1440，只给 width 时 height 默认 900），复用用户登录态且不改动或缩放用户可见浏览器窗格"},
+			"height":         map[string]any{"type": "integer", "minimum": 240, "maximum": 2160, "description": "后台离屏视口高度（240..2160 像素；只给 height 时 width 默认 1440），复用用户登录态且不改动或缩放用户可见浏览器窗格"},
+			"hideSelectors":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 20, "description": "离屏截图时要隐藏的元素 CSS 选择器列表（1..20 条，如侧边栏、导航栏）；传入后自动在后台离屏视图运行，不改动用户可见窗格"},
+			"scrollSelector": prop("string", "配合 full=true 或 selector 指定内部滚动容器 CSS 选择器（不能与 ref、clip、annotate 联用）"),
+			"savePath":       prop("string", "把 PNG 保存到远程路径（相对路径按 Agent 当前目录解析，须在工作区、Agent 启动目录或浏览器下载目录内）；保存的同时仍返回图片供视觉核验"),
+		},
+		params: func(args map[string]any, dir string) (Params, error) {
+			if v, ok := args["savePath"]; ok {
+				s, ok := v.(string)
+				if !ok || s == "" {
+					return Params{}, usage("savePath 应为非空文件路径")
+				}
+				if strings.ContainsAny(s, "\x00\r\n") || strings.HasSuffix(s, "/") ||
+					strings.HasSuffix(s, string(filepath.Separator)) ||
+					s == "." || s == ".." || strings.HasSuffix(s, "/.") || strings.HasSuffix(s, "/..") {
+					return Params{}, usage("savePath 应为非空文件路径（不能以 / 结尾或含控制字符）")
+				}
+				if !filepath.IsAbs(s) {
+					if dir == "" {
+						return Params{}, usage("不知道当前目录，请用绝对路径：%s", s)
+					}
+					args["savePath"] = filepath.Join(dir, s)
+				}
+			}
+			return withArgs(Params{Op: "screenshot"}, args)
+		}},
 	{name: "browser_console", desc: "授权期间记录的 console 输出与未捕获异常（最新在后）；errors=true 只看错误，since 只看该序号之后",
 		props: map[string]any{"errors": prop("boolean", "只看错误"), "since": prop("integer", "序号"), "limit": prop("integer", "最多几条")}, params: fixed("console")},
 	{name: "browser_network", desc: "授权期间的 fetch/XHR：方法、URL、状态、耗时、大小、类型；不含请求体和请求头；本地（localhost）和项目主机上状态 ≥400 的文本响应带响应体前 2 KB（已脱敏），其他站点不带；token 类参数已脱敏。有失败请求时附“失败汇总”：HTTP 4xx/5xx、401/403（登录失效或无权限）、被重定向到登录页、请求超时、网络错误（页面层区分不了 DNS/TLS/连接，只按耗时给推测）",
@@ -332,7 +361,18 @@ func (m *MCP) call(ctx context.Context, name string, args map[string]any) map[st
 		if err != nil || !IsPNG(b) || len(b) > MaxScreenshot {
 			return mcp.TextResult("截图无效", true)
 		}
-		text := fmt.Sprintf("截图 %v×%v（%d 字节）", out["width"], out["height"], len(b))
+		var text string
+		if savedPath, _ := out["savedPath"].(string); savedPath != "" {
+			text = fmt.Sprintf("已保存到 %s（%v×%v，%d 字节）", savedPath, out["width"], out["height"], len(b))
+		} else {
+			text = fmt.Sprintf("截图 %v×%v（%d 字节）", out["width"], out["height"], len(b))
+		}
+		if off, _ := out["offscreen"].(bool); off {
+			text += "\n已使用后台宽屏离屏视图截图（未改动可见浏览器窗格）"
+		}
+		if idle, ok := out["idle"].(bool); ok && !idle {
+			text += fmt.Sprintf("\n注意：等待超时，页面仍未空闲（%v），截图可能缺内容", out["pending"])
+		}
 		return map[string]any{"content": []map[string]any{
 			{"type": "image", "data": s, "mimeType": "image/png"},
 			{"type": "text", "text": text},

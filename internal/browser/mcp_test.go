@@ -397,3 +397,135 @@ func TestMCPReportsConnected(t *testing.T) {
 		t.Fatalf("Connected ran %d times", n)
 	}
 }
+
+func TestMCPScreenshotWidescreenAndSavePath(t *testing.T) {
+	t.Parallel()
+	const onePNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0x8AAAAASUVORK5CYII="
+
+	// Schema check: browser_screenshot exposes all new properties.
+	var shotTool map[string]any
+	for _, tl := range MCPTools() {
+		if tl["name"] == "browser_screenshot" {
+			shotTool = tl
+			break
+		}
+	}
+	if shotTool == nil {
+		t.Fatal("browser_screenshot missing")
+	}
+	props := shotTool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	for _, key := range []string{"width", "height", "hideSelectors", "scrollSelector", "savePath"} {
+		if props[key] == nil {
+			t.Errorf("browser_screenshot missing prop %q", key)
+		}
+	}
+	desc, _ := shotTool["description"].(string)
+	for _, want := range []string{"1440", "900", "离屏", "登录态", "sessionStorage", "POST", "scrollSelector"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("browser_screenshot description missing %q: %q", want, desc)
+		}
+	}
+
+	// Relative savePath resolves against m.Dir; missing m.Dir returns usage error.
+	var captured Params
+	m := &MCP{Dir: "/work", Call: func(_ context.Context, p Params) (json.RawMessage, error) {
+		captured = p
+		return json.RawMessage(`{"png":"` + onePNG + `","width":1440,"height":900,"savedPath":"/work/docs/fig.png","offscreen":true,"idle":false,"pending":2}`), nil
+	}}
+	res := m.call(context.Background(), "browser_screenshot", map[string]any{
+		"width":          float64(1440),
+		"height":         float64(900),
+		"full":           true,
+		"scrollSelector": "#content",
+		"hideSelectors":  []any{".nav", ".sidebar"},
+		"savePath":       "docs/fig.png",
+	})
+	if res["isError"] != false {
+		t.Fatalf("unexpected error result: %+v", res)
+	}
+	var sentArgs map[string]any
+	if err := json.Unmarshal(captured.Args, &sentArgs); err != nil {
+		t.Fatal(err)
+	}
+	if sentArgs["savePath"] != "/work/docs/fig.png" {
+		t.Fatalf("relative savePath not resolved: %+v", sentArgs)
+	}
+	// MUST return BOTH image block AND text block with savedPath, offscreen & idle notes.
+	content := res["content"].([]map[string]any)
+	if len(content) != 2 {
+		t.Fatalf("expected 2 content blocks (image + text), got %d: %+v", len(content), content)
+	}
+	if content[0]["type"] != "image" || content[0]["data"] != onePNG || content[0]["mimeType"] != "image/png" {
+		t.Fatalf("image block wrong: %+v", content[0])
+	}
+	txt, _ := content[1]["text"].(string)
+	for _, want := range []string{"已保存到 /work/docs/fig.png（1440×900", "离屏", "页面仍未空闲"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("text block %q missing %q", txt, want)
+		}
+	}
+
+	// Relative savePath without Dir fails with usage error before calling broker.
+	mNoDir := &MCP{Call: func(context.Context, Params) (json.RawMessage, error) {
+		t.Fatal("must not call broker")
+		return nil, nil
+	}}
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"savePath": "rel.png"}, "参数错误：不知道当前目录，请用绝对路径：rel.png"},
+		{map[string]any{"savePath": "/work/dir/"}, "参数错误：savePath"},
+		{map[string]any{"savePath": ""}, "参数错误：savePath"},
+	} {
+		text, isErr := direct(t, mNoDir, "browser_screenshot", tc.args)
+		if !isErr || !strings.HasPrefix(text, tc.want) {
+			t.Errorf("args %v: got (%q, %v), want prefix %q", tc.args, text, isErr, tc.want)
+		}
+	}
+
+	// End-to-end Hub + fakeHost + MCP: savePath stripped from Mac, PNG written, MCP gets both image + savedPath text.
+	var savedFile []byte
+	e := newBrokerEnvWith(t, func(o *Options) {
+		o.CheckScreenshotSavePath = func(_ context.Context, _ Caller, path string) (string, error) {
+			return path, nil
+		}
+		o.SaveScreenshot = func(_ context.Context, _ Caller, path string, png []byte) (string, error) {
+			savedFile = append([]byte(nil), png...)
+			return path, nil
+		}
+	})
+	f := e.dial(t)
+	defer f.conn.CloseNow()
+	e.waitReady(t, f)
+	f.grant("w1")
+	tab, _ := sessionOpenPage(t, e, f, mustCaller("w1", "r1"), "https://doc.example/", false)
+	client := serveMCP(t, &MCP{Call: hubCall(e), Version: "test", Dir: "/work"})
+	client.send(10, "tools/call", map[string]any{
+		"name": "browser_screenshot",
+		"arguments": map[string]any{
+			"tab":           tab.ID,
+			"width":         1440,
+			"hideSelectors": []string{".sidebar"},
+			"savePath":      "out/widescreen.png",
+		},
+	})
+	cmd := f.nextCommand()
+	if _, leaked := cmd.Args["savePath"]; leaked {
+		t.Fatalf("savePath leaked to Mac: %+v", cmd.Args)
+	}
+	f.reply(f.commandID(cmd), map[string]any{"png": onePNG, "width": 1440, "height": 900, "offscreen": true})
+	reply := client.reply(10)["result"].(map[string]any)
+	blocks := reply["content"].([]any)
+	if reply["isError"] != false || len(blocks) != 2 {
+		t.Fatalf("end-to-end screenshot reply: %+v", reply)
+	}
+	img := blocks[0].(map[string]any)
+	txtBlock := blocks[1].(map[string]any)
+	if img["type"] != "image" || img["data"] != onePNG || img["mimeType"] != "image/png" {
+		t.Fatalf("end-to-end image block: %+v", img)
+	}
+	if !strings.Contains(txtBlock["text"].(string), "已保存到 /work/out/widescreen.png（1440×900") || !IsPNG(savedFile) {
+		t.Fatalf("end-to-end text/file: %q, pngValid=%v", txtBlock["text"], IsPNG(savedFile))
+	}
+}

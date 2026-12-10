@@ -302,6 +302,19 @@ func TestLoopbackEgressBoundaryWiring(t *testing.T) {
 	requireContains(t, auto, reload, `throw BrowserError("blocked_egress", refusal)`)
 	requireContains(t, auto, ba, "let mark = tabs.loopbackRefusalMark")
 	requireContains(t, auto, ba, "tabs.takeLoopbackRefusal(after: mark)")
+
+	// r40: ephemeral offscreen screenshot views enforce the same loopback
+	// and network egress boundary without showing UI alerts.
+	offscreenMake := sectionFrom(t, tabs, bt, "func makeOffscreenCaptureView(size: CGSize)", 32)
+	requireContains(t, tabs, offscreenMake, "config.websiteDataStore = store")
+	requireContains(t, tabs, offscreenMake, "if let networkError = networkSetupError")
+	requireContains(t, tabs, offscreenMake, "OffscreenCaptureDelegate(tabs: self)")
+	offscreenPolicy := sectionFrom(t, tabs, bt, "private final class OffscreenCaptureDelegate:", 40)
+	requireContains(t, tabs, offscreenPolicy, "tabs.networkSetupError")
+	requireContains(t, tabs, offscreenPolicy, "tabs.loopbackRefusalMessage(for: url)")
+	offscreenPrep := sectionFrom(t, auto, ba, "private func prepareOffscreenCapture(", 20)
+	requireContains(t, auto, offscreenPrep, "tabs.loopbackRefusalMessage(for: sourceURL)")
+	requireContains(t, auto, offscreenPrep, `throw BrowserError("blocked_egress", refusal)`)
 }
 
 // X3/X5/N1: the system-browser exit forwards a dev machine's loopback through
