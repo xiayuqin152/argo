@@ -32,23 +32,45 @@ func TestRegressM2OtherPortsNeverSeeTheToken(t *testing.T) {
 	}))
 	defer other.Close()
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar, Transport: browserTransport{}}
-	get := func(url string) int {
+	pageKey := ""
+	client := &http.Client{
+		Jar:       jar,
+		Transport: browserTransport{},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Fragment != "" {
+				_, k, _ := strings.Cut(req.URL.Fragment, "loom-key=")
+				k, _, _ = strings.Cut(k, "&")
+				pageKey = k
+			}
+			return nil
+		},
+	}
+	get := func(url, key string) int {
 		t.Helper()
-		resp, err := client.Get(url)
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != "" {
+			req.Header.Set(PageKeyHeader, key)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	if c := get(loomd.URL + "/?t=" + guardToken); c != http.StatusOK {
-		t.Fatalf("token link: %d", c)
+	if c := get(loomd.URL+"/?t="+guardToken, ""); c != http.StatusOK || len(pageKey) != 64 {
+		t.Fatalf("token link: %d keyLen=%d", c, len(pageKey))
 	}
-	if c := get(loomd.URL + "/api/health"); c != http.StatusOK {
-		t.Fatalf("session cookie: %d", c)
+	if c := get(loomd.URL+"/api/health", ""); c != http.StatusUnauthorized {
+		t.Fatalf("cookie-only /api/health: %d, want 401", c)
 	}
-	get(other.URL + "/")
+	if c := get(loomd.URL+"/api/health", pageKey); c != http.StatusOK {
+		t.Fatalf("session cookie + page key: %d", c)
+	}
+	get(other.URL+"/", "")
 	mu.Lock()
 	seen := strings.Join(leaked, "\n")
 	mu.Unlock()
@@ -125,9 +147,9 @@ func TestSessionCookieRefusedFromOtherSites(t *testing.T) {
 		if site != "" {
 			r.Header.Set("Sec-Fetch-Site", site)
 		}
+		r.Header.Set(PageKeyHeader, guardSessions.PageKey(id))
 		if method != http.MethodGet {
 			r.Header.Set("Origin", "http://127.0.0.1:3430")
-			r.Header.Set(PageKeyHeader, guardSessions.PageKey(id))
 		}
 		return r
 	}
@@ -301,7 +323,10 @@ func TestSessionsRestartWarmCacheAndChmodRevokeRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPage, wantEditor := a.PageKey(id), a.EditorKey(id)
+	wantPage, wantEditor, wantMedia := a.PageKey(id), a.EditorKey(id), a.MediaKey(id)
+	if wantMedia == "" || wantMedia == wantPage || wantMedia == wantEditor || wantMedia == id {
+		t.Fatalf("media key not distinct: page=%q editor=%q media=%q", wantPage, wantEditor, wantMedia)
+	}
 
 	// Simulate daemon restart: fresh Sessions has an empty cache.
 	b, err := OpenSessions(path, guardToken)
@@ -339,8 +364,13 @@ func TestSessionsRestartWarmCacheAndChmodRevokeRecovery(t *testing.T) {
 	if !warmed {
 		t.Fatal("Valid did not warm session cache after restart")
 	}
-	if b.PageKey(id) != wantPage || b.EditorKey(id) != wantEditor || !b.pageKeyOK(id, wantPage) || !b.editorKeyOK(id, wantEditor) {
+	if b.PageKey(id) != wantPage || b.EditorKey(id) != wantEditor || b.MediaKey(id) != wantMedia ||
+		!b.pageKeyOK(id, wantPage) || !b.editorKeyOK(id, wantEditor) || !b.mediaKeyOK(id, wantMedia) {
 		t.Fatal("cached derived keys do not match")
+	}
+	if b.mediaKeyOK("", wantMedia) || b.mediaKeyOK("invalid", wantMedia) || b.mediaKeyOK(strings.Repeat("0", 64), wantMedia) ||
+		b.mediaKeyOK(id, "") || b.mediaKeyOK(id, wantPage) || b.mediaKeyOK(id, wantEditor) {
+		t.Fatal("mediaKeyOK accepted invalid session or wrong key")
 	}
 
 	// Unsafe mode must fail closed even when cached, and chmod 0600 must recover.
@@ -369,6 +399,9 @@ func TestSessionsRestartWarmCacheAndChmodRevokeRecovery(t *testing.T) {
 	}
 	if b.Valid(id) {
 		t.Fatal("externally revoked session accepted via cache")
+	}
+	if b.mediaKeyOK(id, wantMedia) {
+		t.Fatal("externally revoked session accepted by mediaKeyOK")
 	}
 	b.mu.RLock()
 	afterRevoke := len(b.cache)
@@ -405,6 +438,7 @@ func TestSessionsConcurrentValidIssueRevokeRace(t *testing.T) {
 	}
 	page := s.PageKey(seed)
 	editor := s.EditorKey(seed)
+	media := s.MediaKey(seed)
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
@@ -423,8 +457,11 @@ func TestSessionsConcurrentValidIssueRevokeRace(t *testing.T) {
 					_ = s.Valid(invalid)
 					_ = s.pageKeyOK(seed, page)
 					_ = s.editorKeyOK(seed, editor)
+					_ = s.mediaKeyOK(seed, media)
+					_ = s.mediaKeyOK(invalid, media)
 					_ = s.PageKey(seed)
 					_ = s.EditorKey(seed)
+					_ = s.MediaKey(seed)
 				}
 			}
 		}(r)
@@ -498,6 +535,7 @@ func BenchmarkGuardWrapSessionAPIParallel(b *testing.B) {
 			req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
 			req.Host = "127.0.0.1:3430"
 			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set(PageKeyHeader, pageKey)
 			req.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
 			for pb.Next() {
 				w := httptest.NewRecorder()

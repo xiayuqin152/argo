@@ -9,7 +9,7 @@ import {
   reconcileChatReceipts, CHAT_DELIVERED_GRACE_MS,
   chatReceiptStatus, capChatReceipts, chatScope, nearChatBottom,
 } from '../../js/agent-chat-model.js';
-import { projectChat } from '../../js/agent-chat-tools-model.js';
+import { projectChat, formatCompactText, cleanCompactSummary } from '../../js/agent-chat-tools-model.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
 import * as deliveryModel from '../../js/delivery-model.js';
 import * as ime from '../../js/ime.js';
@@ -356,7 +356,9 @@ test('AgentChat renders event rows (compact, short command, collapsible long std
   const evNodes = f.chat.list.querySelectorAll('.chat-event');
   assert.equal(evNodes.length, 3);
   assert.equal(evNodes[0].dataset.event, 'compact');
-  assert.match(evNodes[0].textContent, /已手动压缩上下文/);
+  assert.match(evNodes[0].textContent, /已手动压缩上下文 · 压缩前 1\.2 万/);
+  assert.equal(evNodes[0].querySelector('.chat-event-pill'), null, 'Option A compact divider uses minimalist hairline without pill');
+  assert.ok(evNodes[0].querySelector('.chat-event-compact-row'));
   assert.equal(evNodes[1].dataset.event, 'command');
   assert.equal(evNodes[1].dataset.failed, 'false');
   assert.equal(evNodes[1].querySelector('details'), null, 'short 1-line command output stays compact');
@@ -365,10 +367,12 @@ test('AgentChat renders event rows (compact, short command, collapsible long std
   assert.equal(evNodes[2].dataset.failed, 'true');
   assert.ok(evNodes[2].querySelector('details.chat-event-details'), 'multi-line output renders collapsible <details>');
 
-  // 3. Compacting status shows 正在压缩上下文… even when state !== 'working'.
-  f.chat.renderRun({ state: 'done', compacting: true, stateStartedAt: '2026-12-08T00:00:00Z' });
+  // 3. Compacting status shows 正在压缩上下文… without falling back to stateStartedAt, and shows elapsed only when compactingAt is set.
+  f.chat.renderRun({ state: 'done', compacting: true, stateStartedAt: '2026-12-08T00:00:00Z', stateAt: '2026-12-08T00:00:00Z' });
   assert.equal(f.chat.runStatus.hidden, false);
-  assert.match(f.chat.runText.textContent, /正在压缩上下文…/);
+  assert.equal(f.chat.runText.textContent, '正在压缩上下文…', 'never fall back to stateStartedAt/stateAt when compactingAt is absent');
+  f.chat.renderRun({ state: 'done', compacting: true, compactingAt: new Date(Date.now() - 5000).toISOString(), stateStartedAt: '2026-12-08T00:00:00Z' });
+  assert.match(f.chat.runText.textContent, /^正在压缩上下文… · 已用时 \d+ 秒$/);
 
   // 4. Identity change (after /clear) clears delivered slash receipt immediately without failing it.
   f.chat.input.value = '/clear';
@@ -617,9 +621,10 @@ test('placeQuote routes to active Chat UI addQuoteChip (managed & unmanaged) and
   const sigLine = termSrc.match(/^const unmanagedSignature = .*;$/m)?.[0];
   assert.ok(sigLine, 'unmanagedSignature exists in terminals.js');
   const unmanagedSignature = vm.runInNewContext(`${sigLine}\nunmanagedSignature;`);
-  const base = { engine: 'claude', state: 'done', usage: { model: 'claude-sonnet-5-5' }, compacting: false, effort: 'medium' };
+  const base = { engine: 'claude', state: 'done', usage: { model: 'claude-sonnet-5-5' }, compacting: false, compactingAt: '', effort: 'medium' };
   assert.notEqual(unmanagedSignature(base), unmanagedSignature({ ...base, usage: { model: 'claude-opus-5-5' } }));
   assert.notEqual(unmanagedSignature(base), unmanagedSignature({ ...base, compacting: true }));
+  assert.notEqual(unmanagedSignature({ ...base, compacting: true }), unmanagedSignature({ ...base, compacting: true, compactingAt: '2026-12-10T01:02:03Z' }));
   assert.notEqual(unmanagedSignature(base), unmanagedSignature({ ...base, effort: 'high' }));
 
   // 2. Verify placeQuote routes directly to pane.chat.addQuoteChip when pane.chat.active is true.
@@ -909,4 +914,288 @@ test('r30 review regressions: unbound draft handoff/carry, queued Codex /new gua
   await cx2.chat.load('tail');
   assert.equal(cx2.chat.identity.session, 'S2');
   assert.equal(cx2.chat.pending.length, 0, 'post-clear follow-up receipt rebinds to S2 and reconciles instead of sticking forever');
+});
+
+test('Image #14: compact boundary folds adjacent /compact command/output, formats tokens, strips ctrl+o boilerplate, toggles summary, and never swallows failed /compact', async (t) => {
+  // 1. Token count formatting
+  assert.equal(formatCompactText('已手动压缩上下文 · 压缩前 687359 tokens'), '已手动压缩上下文 · 压缩前 68.7 万');
+  assert.equal(formatCompactText('已自动压缩上下文 · 压缩前 100000 tokens'), '已自动压缩上下文 · 压缩前 10 万');
+  assert.equal(formatCompactText('已手动压缩上下文 · 压缩前 68.7 万'), '已手动压缩上下文 · 压缩前 68.7 万');
+  assert.equal(formatCompactText('已手动压缩上下文 · 压缩前 8500 tokens'), '已手动压缩上下文 · 压缩前 8500 tokens');
+
+  // 2. Boilerplate stripping
+  assert.equal(cleanCompactSummary('Compacted (ctrl+o to see full summary)'), '');
+  assert.equal(cleanCompactSummary('Compacted\n(ctrl+o to see full summary)'), '');
+  assert.equal(cleanCompactSummary('Compacted (ctrl+o to see full summary)\n\n已完成分支清理。\n待确认是否提交 MR。'), '已完成分支清理。\n待确认是否提交 MR。');
+
+  // 3. [compact, /compact command, /compact output] with boilerplate only -> single quiet compact divider with all mergedIds
+  const p1 = projectChat([
+    { id: 'cb1', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 687359 tokens' },
+    { id: 'cmd1', offset: 20, type: 'event', role: 'system', name: 'command', text: '/COMPACT' },
+    { id: 'out1', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)', failed: false },
+  ]);
+  assert.equal(p1.groups.length, 1);
+  assert.equal(p1.groups[0].name, 'compact');
+  assert.equal(p1.groups[0].id, 'cb1');
+  assert.equal(p1.groups[0].text, '已手动压缩上下文 · 压缩前 68.7 万');
+  assert.equal(p1.groups[0].summary, undefined);
+  assert.deepEqual(p1.groups[0].mergedIds, ['cb1', 'cmd1', 'out1']);
+
+  // 4. [compact, /compact output] with meaningful summary -> folded with summary preserved
+  const p2 = projectChat([
+    { id: 'cb2', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已自动压缩上下文 · 压缩前 100000 tokens' },
+    { id: 'out2', offset: 20, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)\n保留了关键重构上下文。', failed: false },
+  ]);
+  assert.equal(p2.groups.length, 1);
+  assert.equal(p2.groups[0].text, '已自动压缩上下文 · 压缩前 10 万');
+  assert.equal(p2.groups[0].summary, '保留了关键重构上下文。');
+  assert.deepEqual(p2.groups[0].mergedIds, ['cb2', 'out2']);
+
+  // 5. [/compact command, compact, /compact output] -> folded into single compact event with summary
+  const p3 = projectChat([
+    { id: 'cmd3', offset: 10, type: 'event', role: 'system', name: 'command', text: '/compact focus on tests' },
+    { id: 'cb3', offset: 20, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 687359 tokens' },
+    { id: 'out3', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted\n聚焦测试状态。', failed: false },
+  ]);
+  assert.equal(p3.groups.length, 1);
+  assert.equal(p3.groups[0].id, 'cb3');
+  assert.equal(p3.groups[0].summary, '聚焦测试状态。');
+  assert.deepEqual(p3.groups[0].mergedIds, ['cmd3', 'cb3', 'out3']);
+
+  // 6. Failed /compact output is NEVER swallowed (both standalone and after compact)
+  const pFailStandalone = projectChat([
+    { id: 'cmdF1', offset: 10, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'outF1', offset: 20, type: 'event', role: 'system', name: 'command_output', text: 'Error: failed to compact', failed: true },
+  ]);
+  assert.equal(pFailStandalone.groups.length, 1);
+  assert.equal(pFailStandalone.groups[0].name, 'command');
+  assert.equal(pFailStandalone.groups[0].failed, true);
+
+  const pFailAfterCompact = projectChat([
+    { id: 'cbF', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    { id: 'cmdF2', offset: 20, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'outF2', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted failed: timeout', failed: true },
+  ]);
+  assert.equal(pFailAfterCompact.groups.length, 2);
+  assert.equal(pFailAfterCompact.groups[0].name, 'compact');
+  assert.equal(pFailAfterCompact.groups[1].name, 'command');
+  assert.equal(pFailAfterCompact.groups[1].failed, true);
+
+  // 7. DOM rendering: quiet hairline without summary, interactive disclosure toggle when summary exists
+  const f = createChatFixture(t, { managed: true, engine: 'claude' });
+  f.setPage({
+    identity: { run: 'run-1', engine: 'claude', session: 's-cmp' },
+    source: 'src-cmp',
+    start: 0,
+    end: 100,
+    newer: false,
+    items: [
+      { id: 'cb-quiet', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 687359 tokens' },
+      { id: 'cmd-quiet', offset: 20, type: 'event', role: 'system', name: 'command', text: '/compact' },
+      { id: 'out-quiet', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)', failed: false },
+      { id: 'cb-sum', offset: 40, type: 'event', role: 'system', name: 'compact', text: '已自动压缩上下文 · 压缩前 100000 tokens' },
+      { id: 'out-sum', offset: 50, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)\n已完成分支清理并补全单测。', failed: false },
+    ],
+  });
+  await f.chat.load('latest');
+  const events = f.chat.list.querySelectorAll('.chat-event');
+  assert.equal(events.length, 2, 'redundant /compact boxes folded away');
+
+  // Quiet compact divider
+  const quiet = events[0];
+  assert.equal(quiet.getAttribute('role'), 'separator');
+  assert.equal(quiet.querySelector('.chat-event-pill'), null);
+  assert.equal(quiet.querySelector('.chat-event-summary-toggle'), null);
+  assert.equal(quiet.querySelector('.chat-event-summary'), null);
+  assert.equal(quiet.querySelector('.chat-event-compact-label')?.textContent, '已手动压缩上下文 · 压缩前 68.7 万');
+  assert.deepEqual(quiet._chatIds, ['cb-quiet', 'cmd-quiet', 'out-quiet']);
+
+  // Compact divider with summary toggle
+  const withSum = events[1];
+  assert.equal(withSum.getAttribute('role'), 'group');
+  assert.equal(withSum.querySelector('.chat-event-pill'), null);
+  assert.equal(withSum.querySelector('.chat-event-compact-label')?.textContent, '已自动压缩上下文 · 压缩前 10 万');
+  const toggle = withSum.querySelector('.chat-event-summary-toggle');
+  const summaryBox = withSum.querySelector('.chat-event-summary');
+  assert.ok(toggle && summaryBox);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.textContent, '查看摘要 ▸');
+  assert.equal(summaryBox.hidden, true);
+  assert.match(summaryBox.textContent, /已完成分支清理并补全单测/);
+  toggle.click();
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.textContent, '收起摘要 ▾');
+  assert.equal(summaryBox.hidden, false);
+  toggle.click();
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.textContent, '查看摘要 ▸');
+  assert.equal(summaryBox.hidden, true);
+});
+
+test('F12/F13/F14/F15: compact folding rejects unrelated /model|/effort outputs, isolates consecutive compactions, cleans split-window boilerplate, and fixes compact icon specificity', () => {
+  // F12: unrelated non-failed command_output (e.g. /model, /effort, 'Compacted 5 files') is NEVER swallowed into compact summary.
+  const f12A = projectChat([
+    { id: 'cb1', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 120000 tokens' },
+    { id: 'cmd1', offset: 20, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'outModel', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Set model to claude-opus-4-6 for this session only', failed: false },
+  ]);
+  assert.equal(f12A.groups.length, 2, 'F12: [compact, /compact, /model output] leaves /model output standalone');
+  assert.equal(f12A.groups[0].name, 'compact');
+  assert.equal(f12A.groups[0].summary, undefined);
+  assert.equal(f12A.groups[1].name, 'command_output');
+  assert.match(f12A.groups[1].text, /Set model to claude-opus-4-6/);
+
+  const f12B = projectChat([
+    { id: 'cmd2', offset: 10, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'cb2', offset: 20, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    { id: 'outEffort', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Effort level set to max.', failed: false },
+  ]);
+  assert.equal(f12B.groups.length, 2, 'F12: [/compact, compact, /effort output] leaves /effort output standalone');
+  assert.equal(f12B.groups[0].name, 'compact');
+  assert.equal(f12B.groups[0].summary, undefined);
+  assert.equal(f12B.groups[1].name, 'command_output');
+  assert.equal(f12B.groups[1].text, 'Effort level set to max.');
+
+  const f12C = projectChat([
+    { id: 'cmd3', offset: 10, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'outFiles', offset: 20, type: 'event', role: 'system', name: 'command_output', text: 'Compacted 5 files', failed: false },
+    { id: 'cb3', offset: 30, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+  ]);
+  assert.equal(f12C.groups.length, 2, 'F12/F14: non-Claude "Compacted 5 files" output is not treated as compaction summary');
+  assert.equal(f12C.groups[0].name, 'command');
+  assert.equal(f12C.groups[0].text, 'Compacted 5 files');
+  assert.equal(f12C.groups[1].name, 'compact');
+
+  // F13: auto-compaction does not steal a subsequent manual /compact command/summary, and consecutive manual compactions stay isolated.
+  const f13A = projectChat([
+    { id: 'cbAuto', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已自动压缩上下文 · 压缩前 100000 tokens' },
+    { id: 'cmdManual', offset: 20, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'outManual', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted\nManual summary', failed: false },
+    { id: 'cbManual', offset: 40, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 200000 tokens' },
+  ]);
+  assert.equal(f13A.groups.length, 2);
+  assert.equal(f13A.groups[0].id, 'cbAuto');
+  assert.equal(f13A.groups[0].summary, undefined, 'F13: auto-compaction must not steal manual /compact summary');
+  assert.deepEqual(f13A.groups[0].mergedIds, ['cbAuto']);
+  assert.equal(f13A.groups[1].id, 'cbManual');
+  assert.equal(f13A.groups[1].summary, 'Manual summary');
+  assert.deepEqual(f13A.groups[1].mergedIds, ['cmdManual', 'outManual', 'cbManual']);
+
+  const f13B = projectChat([
+    { id: 'cbFirst', offset: 10, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    { id: 'cmdSecond', offset: 20, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'cbSecond', offset: 30, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    { id: 'outSecond', offset: 40, type: 'event', role: 'system', name: 'command_output', text: 'Compacted\nSecond summary', failed: false },
+  ]);
+  assert.equal(f13B.groups.length, 2);
+  assert.deepEqual(f13B.groups[0].mergedIds, ['cbFirst'], 'F13: first compact must not steal second /compact command');
+  assert.equal(f13B.groups[1].id, 'cbSecond');
+  assert.equal(f13B.groups[1].summary, 'Second summary');
+  assert.deepEqual(f13B.groups[1].mergedIds, ['cmdSecond', 'cbSecond', 'outSecond']);
+
+  // F14: page or sliding-window split past compact_boundary cleans ctrl+o boilerplate cleanly.
+  const f14Pair = projectChat([
+    { id: 'cmdSplit', offset: 20, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'outSplit', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)', failed: false },
+  ]);
+  assert.equal(f14Pair.groups.length, 1);
+  assert.equal(f14Pair.groups[0].name, 'compact');
+  assert.equal(f14Pair.groups[0].text, '已手动压缩上下文');
+  assert.equal(f14Pair.groups[0].summary, undefined);
+
+  const f14OrphanQuiet = projectChat([
+    { id: 'outOrphan1', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)', failed: false },
+  ]);
+  assert.equal(f14OrphanQuiet.groups.length, 1);
+  assert.equal(f14OrphanQuiet.groups[0].name, 'compact');
+  assert.equal(f14OrphanQuiet.groups[0].text, '已压缩上下文');
+  assert.equal(f14OrphanQuiet.groups[0].summary, undefined);
+
+  const f14OrphanSum = projectChat([
+    { id: 'outOrphan2', offset: 30, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)\n已保留核心上下文。', failed: false },
+  ]);
+  assert.equal(f14OrphanSum.groups.length, 1);
+  assert.equal(f14OrphanSum.groups[0].name, 'compact');
+  assert.equal(f14OrphanSum.groups[0].summary, '已保留核心上下文。');
+
+  // ChatWindow 300-item sliding-window trim past compact_boundary never leaks ctrl+o pill.
+  const win = new ChatWindow();
+  const initial = [
+    { id: 'cbHead', offset: 1, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    { id: 'cmdHead', offset: 2, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'outHead', offset: 3, type: 'event', role: 'system', name: 'command_output', text: 'Compacted (ctrl+o to see full summary)', failed: false },
+    ...Array.from({ length: 297 }, (_, idx) => ({ id: `m${idx}`, offset: idx + 10, type: 'message', role: 'assistant', text: `msg ${idx}` })),
+  ];
+  win.read({ items: initial, start: 0, end: 400, newer: false }, 'latest');
+  win.read({ items: [{ id: 'mTail', offset: 401, type: 'message', role: 'assistant', text: 'new tail' }], start: 400, end: 410, newer: false }, 'tail');
+  assert.equal(win.visible[0].id, 'cmdHead', 'compact_boundary evicted by 300-item window');
+  const trimmedProj = projectChat(win.visible);
+  assert.equal(trimmedProj.groups[0].name, 'compact', 'F14: split head still projects as clean compact divider');
+  assert.equal(trimmedProj.groups[0].summary, undefined);
+
+  // F15: compact icon selector in agent-chat.css beats app.css svg.i specificity.
+  const css = fs.readFileSync(new URL('../../css/agent-chat.css', import.meta.url), 'utf8');
+  assert.match(css, /svg\.i\.chat-event-compact-ico\s*\{[^}]*width:\s*13px;\s*height:\s*13px;/);
+});
+
+test('F11: compacting/working elapsed timer ticks every 1000ms even when scrolled up or in history, stops on hide/idle/dispose, and shortens armed 5000ms idle poll', async (t) => {
+  const f = createChatFixture(t, { managed: true, engine: 'claude' });
+  await flush();
+  const fakeTimers = new Map();
+  let nextTimerId = 1;
+  let elapsedSec = 0;
+  f.context.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    fakeTimers.set(id, { fn, ms });
+    return id;
+  };
+  f.context.clearTimeout = (id) => { fakeTimers.delete(id); };
+  f.context.chatElapsed = () => `${elapsedSec} 秒`;
+
+  // 1. Idle state arms a 5000ms poll timer.
+  f.cards.get('run-1').state = 'done';
+  f.cards.get('run-1').compacting = false;
+  f.chat.identity = { run: 'run-1', engine: 'claude', session: 's-1' };
+  f.chat.schedulePoll();
+  assert.equal(f.chat.pollDelay, 5000);
+
+  // 2. Idle -> compacting via bus.emit('agents') while scrolled up in history mode:
+  // shortens armed 5000ms idle poll to 1200ms AND starts a 1000ms run-tick timer!
+  f.chat.stuck = false;
+  f.chat.mode = 'history';
+  f.cards.get('run-1').compacting = true;
+  f.cards.get('run-1').compactingAt = '2026-12-10T00:00:00Z';
+  f.context.bus.emit('agents', { hostID: 'host-1', wsID: 'ws-1' });
+  assert.equal(f.chat.pollDelay, 1200, 'F11: armed 5000ms idle poll immediately shortened to 1200ms on compacting');
+  assert.equal(f.chat.runText.textContent, '正在压缩上下文… · 已用时 0 秒');
+  assert.ok(f.chat.runTickTimer != null && fakeTimers.has(f.chat.runTickTimer), 'F11: 1000ms run-tick timer armed');
+  assert.equal(fakeTimers.get(f.chat.runTickTimer).ms, 1000);
+
+  // Fire the 1000ms tick while still scrolled up / in history mode -> counter advances and re-arms!
+  elapsedSec = 1;
+  const tickId = f.chat.runTickTimer;
+  const tickEntry = fakeTimers.get(tickId);
+  fakeTimers.delete(tickId);
+  tickEntry.fn();
+  assert.equal(f.chat.runText.textContent, '正在压缩上下文… · 已用时 1 秒');
+  assert.ok(f.chat.runTickTimer != null && fakeTimers.has(f.chat.runTickTimer), 'F11: run-tick self-reschedules while compacting');
+
+  // 3. Clearing compacting stops the run-tick timer immediately.
+  f.cards.get('run-1').compacting = false;
+  f.cards.get('run-1').compactingAt = '';
+  f.chat.renderRun(f.cards.get('run-1'));
+  assert.equal(f.chat.runTickTimer, null);
+
+  // 4. Working state arms run-tick; setActive(false) and dispose() stop it cleanly.
+  f.cards.get('run-1').state = 'working';
+  f.cards.get('run-1').stateStartedAt = '2026-12-10T00:00:00Z';
+  f.chat.renderRun(f.cards.get('run-1'));
+  assert.ok(f.chat.runTickTimer != null);
+  f.chat.setActive(false);
+  assert.equal(f.chat.runTickTimer, null, 'F11: setActive(false) stops run-tick timer');
+  f.chat.setActive(true);
+  f.chat.renderRun(f.cards.get('run-1'));
+  assert.ok(f.chat.runTickTimer != null);
+  f.chat.dispose();
+  assert.equal(f.chat.runTickTimer, null, 'F11: dispose() stops run-tick timer');
 });

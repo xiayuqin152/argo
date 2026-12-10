@@ -732,44 +732,81 @@ func TestCancelTerminalDialog(t *testing.T) {
 
 func TestCompactingEffortAndUnmanagedModelEvents(t *testing.T) {
 	t.Parallel()
-	now := time.Now().UTC()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	compAt1 := now.Add(-15 * time.Second)
+	compAt2 := now.Add(-5 * time.Second)
 	m := model.Manifest{ID: "run-ce", WorkspaceID: "w1", CWD: "/tmp", Profile: model.Profile{Name: "CC", Engine: "claude", Command: "claude"}}
 	snap := model.Snapshot{
 		Revision: "rev1",
 		Agents: []model.Agent{{
-			ID:         "lead",
-			Status:     model.Active,
-			StatusAt:   now,
-			Started:    now,
-			Seen:       now,
-			Compacting: true,
-			Effort:     "high",
-			Usage:      model.Usage{Model: "claude-opus-5-5"},
+			ID:           "lead",
+			Status:       model.Active,
+			StatusAt:     now,
+			Started:      now,
+			Seen:         now,
+			Compacting:   true,
+			CompactingAt: compAt1,
+			Effort:       "high",
+			Usage:        model.Usage{Model: "claude-opus-5-5"},
 		}},
 	}
 	tv := buildTeam(m, "t1", snap, now, "")
-	if !tv.Compacting || tv.Effort != "high" {
-		t.Fatalf("teamView compacting/effort = %v/%q", tv.Compacting, tv.Effort)
+	if !tv.Compacting || !tv.CompactingAt.Equal(compAt1) || tv.Effort != "high" {
+		t.Fatalf("teamView compacting/compactingAt/effort = %v/%v/%q", tv.Compacting, tv.CompactingAt, tv.Effort)
 	}
 	card := summarize(tv)
-	if !card.Compacting || card.Effort != "high" {
-		t.Fatalf("agentCard compacting/effort = %v/%q", card.Compacting, card.Effort)
+	if !card.Compacting || !card.CompactingAt.Equal(compAt1) || card.Effort != "high" {
+		t.Fatalf("agentCard compacting/compactingAt/effort = %v/%v/%q", card.Compacting, card.CompactingAt, card.Effort)
 	}
 	ev1 := newAgentEvent("run-ce", "w1", tv)
-	if !ev1.Compacting {
-		t.Fatalf("agentEvent compacting = false, want true")
+	if !ev1.Compacting || !ev1.CompactingAt.Equal(compAt1) {
+		t.Fatalf("agentEvent compacting/compactingAt = %v/%v, want true/%v", ev1.Compacting, ev1.CompactingAt, compAt1)
+	}
+	rawEv1, err := json.Marshal(ev1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawEv1), `"compactingAt":"2026-12-10T11:59:45Z"`) {
+		t.Fatalf("compacting agentEvent JSON = %s", rawEv1)
+	}
+	// Same instant in a different timezone must still deduplicate.
+	tvSameInstant := tv
+	tvSameInstant.CompactingAt = compAt1.In(time.FixedZone("CST", 8*3600))
+	if !ev1.sameAs(newAgentEvent("run-ce", "w1", tvSameInstant)) {
+		t.Fatal("agentEvent.sameAs failed for equal CompactingAt instant in different zone")
+	}
+	// Different CompactingAt while still compacting must NOT deduplicate.
+	tvNewCompact := tv
+	tvNewCompact.CompactingAt = compAt2
+	if ev1.sameAs(newAgentEvent("run-ce", "w1", tvNewCompact)) {
+		t.Fatal("CompactingAt change must not be deduplicated by agentEvent.sameAs")
 	}
 	tv.Compacting = false
+	tv.CompactingAt = time.Time{}
 	ev2 := newAgentEvent("run-ce", "w1", tv)
 	if ev1.sameAs(ev2) {
 		t.Fatal("compacting toggle must not be deduplicated by agentEvent.sameAs")
 	}
+	rawEv2, err := json.Marshal(ev2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawEv2), "compactingAt") || strings.Contains(string(rawEv2), "0001-01-01") {
+		t.Fatalf("non-compacting agentEvent JSON must omit compactingAt: %s", rawEv2)
+	}
 
-	// Unmanaged fingerprint invalidates on model, compacting, and effort changes.
+	// Unmanaged JSON and fingerprint carry compactingAt and invalidate on model, compacting, compactingAt, and effort changes.
 	base := &terminalUnmanaged{
 		Engine: "claude", State: "done",
 		Usage:  &usageView{Model: "claude-sonnet-5-5"},
 		Effort: "medium",
+	}
+	rawBase, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawBase), "compactingAt") || strings.Contains(string(rawBase), "0001-01-01") {
+		t.Fatalf("non-compacting terminalUnmanaged JSON must omit compactingAt: %s", rawBase)
 	}
 	fp0 := fingerprintUnmanaged("w1", base)
 	mChanged := *base
@@ -779,8 +816,27 @@ func TestCompactingEffortAndUnmanagedModelEvents(t *testing.T) {
 	}
 	cChanged := *base
 	cChanged.Compacting = true
-	if fingerprintUnmanaged("w1", &cChanged) == fp0 {
+	cChanged.CompactingAt = compAt1
+	rawComp, err := json.Marshal(&cChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawComp), `"compactingAt":"2026-12-10T11:59:45Z"`) {
+		t.Fatalf("compacting terminalUnmanaged JSON = %s", rawComp)
+	}
+	fpComp1 := fingerprintUnmanaged("w1", &cChanged)
+	if fpComp1 == fp0 {
 		t.Fatal("fingerprintUnmanaged ignored Compacting change")
+	}
+	cSameInstant := cChanged
+	cSameInstant.CompactingAt = compAt1.In(time.FixedZone("CST", 8*3600))
+	if fingerprintUnmanaged("w1", &cSameInstant) != fpComp1 {
+		t.Fatal("fingerprintUnmanaged diverged for same CompactingAt instant in different zone")
+	}
+	cAtChanged := cChanged
+	cAtChanged.CompactingAt = compAt2
+	if fingerprintUnmanaged("w1", &cAtChanged) == fpComp1 {
+		t.Fatal("fingerprintUnmanaged ignored CompactingAt change")
 	}
 	eChanged := *base
 	eChanged.Effort = "high"

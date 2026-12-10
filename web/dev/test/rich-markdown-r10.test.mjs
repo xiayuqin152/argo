@@ -97,3 +97,66 @@ test('BUG-02: destroyed RichMarkdownEditor ignores late promptDialog confirmatio
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(slashRan, false, 'destroy() cancels pending slashTimer');
 });
+
+test('F06: mermaidLibrary awaits ensureMediaKey before creating script, cleans failed script, and retries after error', async () => {
+  const fnStart = source.indexOf('let mermaidPromise');
+  const fnEnd = source.indexOf('const darkTheme =', fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart);
+  const snippet = source.slice(fnStart, fnEnd);
+
+  let currentMedia = '';
+  let ensureCalls = 0;
+  const scripts = [];
+  const head = {
+    children: [],
+    append(el) { this.children.push(el); scripts.push(el); },
+  };
+  const ctx = vm.createContext({
+    document: { head },
+    clientFor: () => ({ path: (p) => p }),
+    pageHostID: () => 'self',
+    ensureMediaKey: async () => {
+      ensureCalls++;
+      if (ensureCalls === 1) return false;
+      currentMedia = 'aa'.repeat(32);
+      return true;
+    },
+    mediaURL: (u) => currentMedia ? `${u}?mk=${currentMedia}` : u,
+    h: (tag, attrs = {}) => ({
+      tag,
+      ...attrs,
+      removed: false,
+      remove() {
+        this.removed = true;
+        const i = head.children.indexOf(this);
+        if (i >= 0) head.children.splice(i, 1);
+      },
+    }),
+  });
+  const mermaidLibrary = vm.runInContext(`${snippet}\nmermaidLibrary;`, ctx);
+
+  // First attempt: ensureMediaKey resolves false -> script loads without ?mk= -> onerror removes script and clears mermaidPromise.
+  const first = mermaidLibrary();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ensureCalls, 1);
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0].src, '/api/files/mermaid.js');
+  scripts[0].onerror();
+  await assert.rejects(first, /Mermaid 发行包加载失败/);
+  assert.equal(scripts[0].removed, true, 'failed script element removed from head');
+
+  // Second attempt: mermaidPromise was cleared on rejection -> retries ensureMediaKey(), gets ?mk=, and resolves globalThis.mermaid.
+  const second = mermaidLibrary();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ensureCalls, 2);
+  assert.equal(scripts.length, 2);
+  assert.equal(scripts[1].src, `/api/files/mermaid.js?mk=${'aa'.repeat(32)}`);
+  const fakeMermaid = { initialize() {}, render: async () => ({ svg: '<svg/>' }) };
+  ctx.mermaid = fakeMermaid;
+  scripts[1].onload();
+  assert.equal(await second, fakeMermaid);
+
+  // Subsequent call reuses resolved promise without creating another script.
+  assert.equal(await mermaidLibrary(), fakeMermaid);
+  assert.equal(scripts.length, 2);
+});

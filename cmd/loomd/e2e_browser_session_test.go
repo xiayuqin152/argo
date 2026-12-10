@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -65,11 +66,14 @@ func TestBrowserSessionSurvivesServeRestart(t *testing.T) {
 		}
 		return resp.Cookies()[0]
 	}
-	health := func(cookie string) int {
+	health := func(cookie, key string) int {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodGet, base+"/api/health", nil)
 		req.AddCookie(&http.Cookie{Name: name, Value: cookie})
 		req.Header.Set("Sec-Fetch-Site", "same-origin") // what the page's own fetch sends
+		if key != "" {
+			req.Header.Set(auth.PageKeyHeader, key)
+		}
 		resp, err := noRedirect.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -86,15 +90,20 @@ func TestBrowserSessionSurvivesServeRestart(t *testing.T) {
 	if c.Value == e.token || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Path != "/" {
 		t.Fatalf("page cookie: %+v", c)
 	}
-	if code := health(c.Value); code != http.StatusOK {
-		t.Fatalf("session cookie: %d", code)
+	// Bug #09 / BG10-01: cookie-only GET /api/* is refused even with forged
+	// Sec-Fetch-Site; the page key opens it.
+	if code := health(c.Value, ""); code != http.StatusUnauthorized {
+		t.Fatalf("cookie-only /api/health: %d, want 401", code)
+	}
+	if code := health(c.Value, cKey); code != http.StatusOK {
+		t.Fatalf("session cookie + page key: %d", code)
 	}
 
 	// serve dies hard; the supervisor starts it again with the same version.
 	old := e.servePID()
 	syscall.Kill(old, syscall.SIGKILL)
 	e.waitServe(30*time.Second, func(pid int) bool { return pid != old })
-	if code := health(c.Value); code != http.StatusOK {
+	if code := health(c.Value, cKey); code != http.StatusOK {
 		t.Fatalf("session cookie after a serve restart: %d, want 200", code)
 	}
 	// Only HMAC(token, id) is stored, in a private file.
@@ -109,10 +118,10 @@ func TestBrowserSessionSurvivesServeRestart(t *testing.T) {
 	// A cookie of the old scheme (the token itself) is no longer a session;
 	// the next ?t= navigation (what the Mac shell does after an upgrade)
 	// replaces it with one.
-	if code := health(e.token); code != http.StatusUnauthorized {
+	if code := health(e.token, cKey); code != http.StatusUnauthorized {
 		t.Fatalf("token cookie: %d, want 401", code)
 	}
-	if fresh := open(e.token); fresh.Value == e.token || health(fresh.Value) != http.StatusOK {
+	if fresh := open(e.token); fresh.Value == e.token || health(fresh.Value, pageKey) != http.StatusOK {
 		t.Fatalf("token link with an old cookie: %+v", fresh)
 	}
 
@@ -141,6 +150,35 @@ func TestBrowserSessionSurvivesServeRestart(t *testing.T) {
 		t.Fatalf("change with the page key: %d", code)
 	}
 
+	// Bug #09: POST /api/auth/media-key returns a distinct media key that never
+	// opens JSON APIs like /api/health.
+	mkReq, _ := http.NewRequest(http.MethodPost, base+auth.MediaKeyPath, nil)
+	mkReq.AddCookie(&http.Cookie{Name: name, Value: c.Value})
+	mkReq.Header.Set("Origin", base)
+	mkReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	mkReq.Header.Set(auth.PageKeyHeader, cKey)
+	mkResp, err := noRedirect.Do(mkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mkBody struct{ Key string }
+	err = json.NewDecoder(mkResp.Body).Decode(&mkBody)
+	mkResp.Body.Close()
+	if mkResp.StatusCode != http.StatusOK || err != nil || len(mkBody.Key) != 64 || mkBody.Key == cKey {
+		t.Fatalf("POST %s: status=%d err=%v key=%q", auth.MediaKeyPath, mkResp.StatusCode, err, mkBody.Key)
+	}
+	badMKReq, _ := http.NewRequest(http.MethodGet, base+"/api/health?"+auth.MediaKeyQuery+"="+mkBody.Key, nil)
+	badMKReq.AddCookie(&http.Cookie{Name: name, Value: c.Value})
+	badMKReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badMKResp, err := noRedirect.Do(badMKReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badMKResp.Body.Close()
+	if badMKResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("/api/health with media key: %d, want 401", badMKResp.StatusCode)
+	}
+
 	// BG10-02: revoking ends the session's open WebSocket too.
 	// The page's one WebSocket is the window event socket.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -154,7 +192,7 @@ func TestBrowserSessionSurvivesServeRestart(t *testing.T) {
 	if out, err := e.loomd("token", "--revoke-sessions"); err != nil || !strings.Contains(out, "已结束") {
 		t.Fatalf("revoke: %v %s", err, out)
 	}
-	if code := health(c.Value); code != http.StatusUnauthorized {
+	if code := health(c.Value, cKey); code != http.StatusUnauthorized {
 		t.Fatalf("revoked session: %d, want 401", code)
 	}
 	for {

@@ -912,8 +912,19 @@ func recordHookWire(m model.Manifest, dir string, w *hookInputWire) error {
 		e.Error = model.Clip(model.OneLine(w.Error), 80)
 		e.Message = model.Clip(model.OneLine(firstNonEmpty(w.ErrorDetails, w.LastAssistant)), 300)
 	case "SessionStart":
+		if w.Source == "compact" {
+			if _, err := os.Stat(filepath.Join(dir, "events.jsonl")); err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+			e.Event = "PostCompact"
+			e.Transcript = "" // never create binding.json from a compact SessionStart
+			break
+		}
 		if !sessionStartSources[w.Source] {
-			return nil // compaction and unknown sources do not start a session
+			return nil // unknown sources do not start a session
 		}
 		e.Source = w.Source
 		if e.Source == "resume" {
@@ -993,10 +1004,22 @@ func recordHook(m model.Manifest, dir string, raw object) error {
 		e.Error = model.Clip(model.OneLine(str(raw["error"])), 80)
 		e.Message = model.Clip(model.OneLine(firstNonEmpty(str(raw["error_details"]), str(raw["last_assistant_message"]))), 300)
 	case "SessionStart":
-		if !sessionStartSources[str(raw["source"])] {
-			return nil // compaction and unknown sources do not start a session
+		src := str(raw["source"])
+		if src == "compact" {
+			if _, err := os.Stat(filepath.Join(dir, "events.jsonl")); err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+			e.Event = "PostCompact"
+			e.Transcript = "" // never create binding.json from a compact SessionStart
+			break
 		}
-		e.Source = str(raw["source"])
+		if !sessionStartSources[src] {
+			return nil // unknown sources do not start a session
+		}
+		e.Source = src
 		if e.Source == "resume" {
 			e.Recache = hookRecache(raw)
 		}
@@ -1086,6 +1109,7 @@ type hookAgentFold struct {
 	latestCwd          string
 	compactingSet      bool
 	compacting         bool
+	compactingAt       time.Time
 	latestPlanCallSet  bool
 	latestPlanCall     string
 	latestSettleTools  time.Time
@@ -1255,6 +1279,14 @@ func isHookActiveEvent(e HookEvent) bool {
 	return false
 }
 
+func clearsCompactingSessionStart(source string) bool {
+	switch source {
+	case "compact", "clear", "startup", "resume", "fork":
+		return true
+	}
+	return false
+}
+
 func (h *hookLog) foldOneEvent(f *hookAgentFold, e HookEvent) {
 	f.noteHook(e.Received)
 	switch e.Event {
@@ -1263,28 +1295,44 @@ func (h *hookLog) foldOneEvent(f *hookAgentFold, e HookEvent) {
 		if e.Event == "UserPromptSubmit" {
 			f.noteSettleTools(e.Received)
 		}
-		if e.Event == "PreToolUse" && e.Tool == "ExitPlanMode" {
-			f.latestPlanCallSet = true
-			f.latestPlanCall = e.ToolUseID
+		if e.Event == "PreToolUse" {
+			f.compactingSet = true
+			f.compacting = false
+			f.compactingAt = time.Time{}
+			if e.Tool == "ExitPlanMode" {
+				f.latestPlanCallSet = true
+				f.latestPlanCall = e.ToolUseID
+			}
 		}
 	case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
 		f.noteToolSeen(e.Received)
 		f.closeCall(e.ToolUseID, e.Tool, e.Received)
+		f.compactingSet = true
+		f.compacting = false
+		f.compactingAt = time.Time{}
 	case "PreCompact":
 		f.compactingSet = true
 		f.compacting = true
-	case "PostCompact", "Stop":
+		f.compactingAt = e.Received
+	case "PostCompact", "Stop", "SubagentStop":
 		f.compactingSet = true
 		f.compacting = false
+		f.compactingAt = time.Time{}
 	case "StopFailure":
 		f.compactingSet = true
 		f.compacting = false
+		f.compactingAt = time.Time{}
 		f.addFailureEntry(e)
 	case "CwdChanged":
 		if e.NewCwd != "" && filepath.IsAbs(e.NewCwd) {
 			f.latestCwd = e.NewCwd
 		}
 	case "SessionStart":
+		if clearsCompactingSessionStart(e.Source) {
+			f.compactingSet = true
+			f.compacting = false
+			f.compactingAt = time.Time{}
+		}
 		if e.AgentID == "" {
 			if e.Source == "clear" && e.SessionID != "" {
 				if h.clearedAt == nil {
@@ -1468,6 +1516,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 			preIdx := -1
 			openCount := 0
 			hasAsk := false
+			hasPreCompact := false
 			hasBarrierAfter := false
 			hasActiveAfter := false
 			sawExitPlan := false
@@ -1479,6 +1528,9 @@ func (h *hookLog) appendCompact(e HookEvent) {
 				}
 				if isHookAskProducer(ev) {
 					hasAsk = true
+				}
+				if ev.Event == "PreCompact" {
+					hasPreCompact = true
 				}
 				if ev.Event == "PreToolUse" {
 					openCount++
@@ -1502,13 +1554,16 @@ func (h *hookLog) appendCompact(e HookEvent) {
 					}
 				}
 			}
-			if preIdx >= 0 && openCount < 32 && !hasAsk && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" && (h.tail[preIdx].Tool != "ExitPlanMode" || !hasEarlierExitPlan) {
+			if preIdx >= 0 && openCount < 32 && !hasAsk && !hasPreCompact && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" && (h.tail[preIdx].Tool != "ExitPlanMode" || !hasEarlierExitPlan) {
 				pre := h.tail[preIdx]
 				f := h.agentFold(k)
 				f.noteActive(pre.Received)
 				f.noteHook(e.Received)
 				f.noteToolSeen(e.Received)
 				f.closeCall(e.ToolUseID, pre.Tool, e.Received)
+				f.compactingSet = true
+				f.compacting = false
+				f.compactingAt = time.Time{}
 				if len(f.closedCalls) > 4096 {
 					clear(f.closedCalls)
 				}
@@ -1807,6 +1862,11 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			}
 			if f.compactingSet {
 				target.Compacting = f.compacting
+				if f.compacting {
+					target.CompactingAt = f.compactingAt
+				} else {
+					target.CompactingAt = time.Time{}
+				}
 			}
 			if f.latestPlanCallSet {
 				planCalls[key] = f.latestPlanCall
@@ -1881,6 +1941,8 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				if target == nil {
 					continue
 				}
+				target.Compacting = false
+				target.CompactingAt = time.Time{}
 				model.SetAgentStatus(target, model.Active, e.Received)
 				if e.Tool != "" {
 					if e.Tool == "ExitPlanMode" {
@@ -1899,15 +1961,21 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			case "PreCompact":
 				if target != nil {
 					target.Compacting = true
+					target.CompactingAt = e.Received
 				}
 			case "PostCompact":
 				if target != nil {
 					target.Compacting = false
+					target.CompactingAt = time.Time{}
 				}
 			case "SessionStart":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
 				clearSyncAsk(target, e.Received)
+				if target != nil && clearsCompactingSessionStart(e.Source) {
+					target.Compacting = false
+					target.CompactingAt = time.Time{}
+				}
 				// FT118-04: the lead's current session began with /clear.
 				if e.AgentID == "" && e.Source == "clear" && e.SessionID != "" && e.SessionID == current {
 					s.Cleared = e.Received
@@ -1937,6 +2005,7 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				for i := range s.Agents {
 					a := &s.Agents[i]
 					a.Compacting = false
+					a.CompactingAt = time.Time{}
 					if a.Permission != nil && !a.Permission.At.After(e.Received) {
 						a.Permission = nil
 					}
@@ -1956,6 +2025,8 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 					target.Note(e.Received)
 					target.CloseTool(e.ToolUseID, e.Tool)
 					clearToolAsk(target, e.Tool, e.ToolUseID, e.Received)
+					target.Compacting = false
+					target.CompactingAt = time.Time{}
 				}
 				clearHookAsksForTool(asks, e.AgentID, e.Tool, e.ToolUseID, e.Received)
 				clearHookAsksForTool(perms, e.AgentID, e.Tool, e.ToolUseID, e.Received)
@@ -1966,6 +2037,7 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				// still current is this turn's: Stop must not hide it.
 				if target != nil {
 					target.Compacting = false
+					target.CompactingAt = time.Time{}
 					clearSyncAsk(target, e.Received)
 					if target.Status != model.Failed {
 						model.SetAgentStatus(target, model.Done, e.Received)
@@ -1980,6 +2052,7 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				// errors need the user, so they are a plain error with the reason.
 				if target != nil {
 					target.Compacting = false
+					target.CompactingAt = time.Time{}
 					clearSyncAsk(target, e.Received)
 					model.SetAgentStatus(target, model.Failed, e.Received)
 					if target.StatusAt.Equal(e.Received) {
@@ -2093,6 +2166,7 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				for i := range s.Agents {
 					a := &s.Agents[i]
 					a.Compacting = false
+					a.CompactingAt = time.Time{}
 					if a.Permission != nil && !a.Permission.At.After(e.Received) {
 						a.Permission = nil
 					}
@@ -2133,6 +2207,8 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				if e.Event == "SubagentStart" {
 					model.SetAgentStatus(a, model.Active, e.Received)
 				} else {
+					a.Compacting = false
+					a.CompactingAt = time.Time{}
 					clearHookAsksBefore(asks, e.AgentID, e.Received)
 					clearHookAsksBefore(perms, e.AgentID, e.Received)
 					clearSyncAsk(a, e.Received)

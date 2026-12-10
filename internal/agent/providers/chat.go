@@ -588,7 +588,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					label = "已自动压缩上下文"
 				}
 				if pre, ok := cm["preTokens"].(float64); ok && int(pre) > 0 {
-					label += " · 压缩前 " + strconv.Itoa(int(pre)) + " tokens"
+					label += " · 压缩前 " + formatCompactPreTokens(int(pre))
 				}
 				add(id, "event", "system", label, "compact", "", "", nil)
 			case "local_command":
@@ -755,6 +755,22 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		}
 	}
 	return items
+}
+
+// formatCompactPreTokens formats pre-compaction token counts concisely in
+// Argo's Chinese magnitude units (e.g. "68.7 万", "10 万", "1 亿") for counts
+// >= 10000, and "<N> tokens" below 10000.
+func formatCompactPreTokens(n int) string {
+	if n < 10000 {
+		return strconv.Itoa(n) + " tokens"
+	}
+	if n < 100000000 {
+		wan := strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1e4), ".0")
+		if wan != "10000" {
+			return wan + " 万"
+		}
+	}
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1e8), ".0") + " 亿"
 }
 
 // Normalize actual native objects before clipping: cutting their JSON would

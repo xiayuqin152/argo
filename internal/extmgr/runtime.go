@@ -415,9 +415,10 @@ func stripExtCredentials(r *http.Request) {
 	}
 	if r.URL != nil {
 		q := r.URL.Query()
-		if q.Has("t") || q.Has(auth.PageKeyQuery) {
+		if q.Has("t") || q.Has(auth.PageKeyQuery) || q.Has(auth.MediaKeyQuery) {
 			q.Del("t")
 			q.Del(auth.PageKeyQuery)
+			q.Del(auth.MediaKeyQuery)
 			r.URL.RawQuery = q.Encode()
 		}
 	}

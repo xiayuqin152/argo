@@ -168,6 +168,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     'file-api-error.js': { fileApiErrorMessage: e => e.message },
     'pane-close.js': { createPaneCloseButton: () => new Element('button') },
     'images-model.js': { isImage: p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p), fileURL: f => `${f.hostID}|${f.ws}|${f.path}` },
+    'page-key.js': { mediaURL: (u) => u },
     'html-preview.js': { prepareHTMLPreview: (text, file, roots, options) => request('html-preview', { text, file, roots, ...options }) },
     'file-markdown.js': { renderFileMarkdown: () => [] }, 'file-markdown-model.js': { resolveDocPath: () => null },
     'quick-open-model.js': { noteRecentFile: value => recent.push(value) }, 'file-links.js': { openLocalPath: noop },

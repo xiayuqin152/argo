@@ -23,26 +23,48 @@ func TestRegressOR12TwoHostsKeepTheirOwnSession(t *testing.T) {
 	b := httptest.NewServer(New(tokenB, MemorySessions(tokenB)).Wrap(ok))
 	defer b.Close()
 	jar, _ := cookiejar.New(nil) // ignores ports, like browsers
-	client := &http.Client{Jar: jar, Transport: browserTransport{}}
-	get := func(base, path string) int {
+	lastKey := ""
+	client := &http.Client{
+		Jar:       jar,
+		Transport: browserTransport{},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Fragment != "" {
+				_, k, _ := strings.Cut(req.URL.Fragment, "loom-key=")
+				k, _, _ = strings.Cut(k, "&")
+				lastKey = k
+			}
+			return nil
+		},
+	}
+	get := func(base, path, key string) int {
 		t.Helper()
-		resp, err := client.Get(base + path)
+		req, err := http.NewRequest(http.MethodGet, base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != "" {
+			req.Header.Set(PageKeyHeader, key)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	if c := get(a.URL, "/?t="+tokenA); c != http.StatusOK {
-		t.Fatalf("login A: %d", c)
+	if c := get(a.URL, "/?t="+tokenA, ""); c != http.StatusOK || len(lastKey) != 64 {
+		t.Fatalf("login A: %d keyLen=%d", c, len(lastKey))
 	}
-	if c := get(b.URL, "/?t="+tokenB); c != http.StatusOK {
-		t.Fatalf("login B: %d", c)
+	keyA := lastKey
+	lastKey = ""
+	if c := get(b.URL, "/?t="+tokenB, ""); c != http.StatusOK || len(lastKey) != 64 {
+		t.Fatalf("login B: %d keyLen=%d", c, len(lastKey))
 	}
-	if c := get(a.URL, "/api/health"); c != http.StatusOK {
+	keyB := lastKey
+	if c := get(a.URL, "/api/health", keyA); c != http.StatusOK {
 		t.Fatalf("host A after logging in to host B: %d", c)
 	}
-	if c := get(b.URL, "/api/health"); c != http.StatusOK {
+	if c := get(b.URL, "/api/health", keyB); c != http.StatusOK {
 		t.Fatalf("host B: %d", c)
 	}
 	if CookieName(strings.TrimPrefix(a.URL, "http://")) == CookieName(strings.TrimPrefix(b.URL, "http://")) {

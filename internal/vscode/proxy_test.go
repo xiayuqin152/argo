@@ -628,3 +628,25 @@ func TestProxyVerifyTTLSkipsStaticAndInvalidates(t *testing.T) {
 		t.Fatal("ErrorHandler did not invalidate verify TTL")
 	}
 }
+
+func TestIsUpgradeInspectsAllHeaderValues(t *testing.T) {
+	cases := []struct {
+		name string
+		hdr  http.Header
+		want bool
+	}{
+		{"plain", http.Header{"Connection": {"keep-alive"}}, false},
+		{"no upgrade header", http.Header{"Connection": {"Upgrade"}}, false},
+		{"empty upgrade header", http.Header{"Connection": {"Upgrade"}, "Upgrade": {""}}, false},
+		{"standard websocket", http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}}, true},
+		{"duplicate connection", http.Header{"Connection": {"keep-alive", "Upgrade"}, "Upgrade": {"websocket"}}, true},
+		{"duplicate upgrade", http.Header{"Connection": {"keep-alive", "upgrade"}, "Upgrade": {"", "websocket"}}, true},
+		{"non-websocket upgrade", http.Header{"Connection": {"keep-alive", "Upgrade"}, "Upgrade": {"h2c"}}, true},
+	}
+	for _, tc := range cases {
+		r := &http.Request{Header: tc.hdr}
+		if got := isUpgrade(r); got != tc.want {
+			t.Errorf("%s: isUpgrade = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

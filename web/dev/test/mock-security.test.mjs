@@ -79,15 +79,19 @@ test('?t= sets an HttpOnly SameSite=Strict cookie named loom_<port>; other port 
   assert.match(r.headers.location, /^\/#loom-key=[0-9a-f]{64}&loom-editor=[0-9a-f]{64}$/, 'the keys travel only in the fragment');
   assert.match(r.headers['set-cookie'][0], new RegExp(`^loom_${info.port}=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=/`));
   const sid = r.headers['set-cookie'][0].match(/=([0-9a-f]{64});/)[1];
+  const [key, editor] = r.headers.location.match(/#loom-key=([0-9a-f]{64})&loom-editor=([0-9a-f]{64})/).slice(1);
   assert.notEqual(sid, info.token, 'the cookie is a session id, not the token (audit M2)');
   assert.equal((await raw('GET', '/?t=' + 'a'.repeat(64), { Host: host })).status, 401);
   const page = { 'Sec-Fetch-Site': 'same-origin' };
-  assert.equal((await raw('GET', '/api/health', { Host: host, ...page, Cookie: `loom_${info.port}=${sid}` })).status, 200);
-  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom_${info.port}=${sid}` })).status, 401, 'no fetch metadata: not a browser (BG10-01)');
-  assert.equal((await raw('GET', '/api/health', { Host: host, ...page, Cookie: `loom_${info.port}=${info.token}` })).status, 401, 'an old token cookie');
-  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom_${info.port}=${sid}`, 'Sec-Fetch-Site': 'same-site' })).status, 401, 'another 127.0.0.1 port');
-  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom=${sid}` })).status, 401);
-  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom_1=${sid}` })).status, 401);
+  assert.equal((await raw('GET', '/', { Host: host, ...page, Cookie: `loom_${info.port}=${sid}` })).status, 200, 'HTML page loads with cookie so it can recover pageKey');
+  assert.equal((await raw('GET', '/api/health', { Host: host, ...page, Cookie: `loom_${info.port}=${sid}` })).status, 401, 'Bug #09: cookie-only GET /api/* requires X-Loom-Session');
+  assert.equal((await raw('GET', '/api/health', { Host: host, ...page, Cookie: `loom_${info.port}=${sid}`, 'X-Loom-Session': key })).status, 200, 'cookie + X-Loom-Session authorizes GET /api/*');
+  assert.equal((await raw('GET', '/api/health', { Host: host, ...page, Cookie: `loom_${info.port}=${sid}`, 'X-Loom-Session': editor })).status, 401, 'editor key does not authorize GET /api/*');
+  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom_${info.port}=${sid}`, 'X-Loom-Session': key })).status, 401, 'no fetch metadata: not a browser (BG10-01)');
+  assert.equal((await raw('GET', '/api/health', { Host: host, ...page, Cookie: `loom_${info.port}=${info.token}`, 'X-Loom-Session': key })).status, 401, 'an old token cookie');
+  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom_${info.port}=${sid}`, 'Sec-Fetch-Site': 'same-site', 'X-Loom-Session': key })).status, 401, 'another 127.0.0.1 port');
+  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom=${sid}`, 'X-Loom-Session': key })).status, 401);
+  assert.equal((await raw('GET', '/api/health', { Host: host, Cookie: `loom_1=${sid}`, 'X-Loom-Session': key })).status, 401);
 });
 test('non-loopback Host → 403', async () => {
   assert.equal((await raw('GET', '/api/health', { Host: 'evil.example:80', Authorization: 'Bearer ' + info.token })).status, 403);
@@ -111,6 +115,38 @@ test('state change with ?t= only → 401; forged Origin → 403', async () => {
   const asked = await raw('POST', '/api/auth/editor-key', { ...page, 'X-Loom-Session': key });
   assert.equal(asked.status, 200);
   assert.equal(JSON.parse(asked.body).key, editor);
+
+  // Bug #09: media-key endpoint and narrow ?mk= enforcement.
+  assert.equal((await raw('POST', '/api/auth/media-key', page)).status, 401, 'media-key requires X-Loom-Session');
+  assert.equal((await raw('POST', '/api/auth/media-key', { Host: host, Authorization: 'Bearer ' + info.token })).status, 400, 'media-key is only for browser sessions');
+  const mediaRes = await raw('POST', '/api/auth/media-key', { ...page, 'X-Loom-Session': key });
+  assert.equal(mediaRes.status, 200);
+  const media = JSON.parse(mediaRes.body).key;
+  assert.match(media, /^[0-9a-f]{64}$/);
+  assert.notEqual(media, key);
+  assert.notEqual(media, editor);
+
+  const artifactPath = `/api/artifact?ws=${wsId}&path=${encodeURIComponent(roots.api + '/go.mod')}`;
+  assert.equal((await raw('GET', artifactPath, page)).status, 401, 'cookie-only GET /api/artifact denied');
+  assert.equal((await raw('GET', `${artifactPath}&mk=${media}`, page)).status, 200, 'narrow subresource accepts ?mk=mediaKey');
+  assert.equal((await raw('GET', `${artifactPath}&mk=${key}`, page)).status, 401, 'pageKey cannot be used as ?mk=');
+  assert.equal((await raw('GET', `${artifactPath}&mk=${editor}`, page)).status, 401, 'editorKey cannot be used as ?mk=');
+  assert.equal((await raw('GET', `/api/health?mk=${media}`, page)).status, 401, '?mk= does not open general GET /api/*');
+  assert.equal((await raw('GET', '/api/health', { ...page, 'X-Loom-Session': media })).status, 401, 'mediaKey cannot be used as X-Loom-Session');
+  assert.equal((await raw('POST', '/api/terminals', { ...page, 'X-Loom-Session': media }, body)).status, 401, 'mediaKey cannot authorize writes');
+
+  // F01/F07: /api/ext/* JSON APIs are never opened to ?mk= via Accept: text/event-stream,
+  // and raw request path rejects dot-segment traversal, %2F/%2E/%5C/%00, and trailing slashes.
+  assert.equal((await raw('GET', '/api/ext/example/psm', { ...page, 'X-Loom-Session': key })).status, 200, 'ext JSON route works with X-Loom-Session');
+  assert.equal((await raw('GET', `/api/ext/example/psm?mk=${media}`, { ...page, Accept: 'text/event-stream' })).status, 401, 'F01: Accept: text/event-stream must not open /api/ext/* JSON APIs to ?mk=');
+  assert.equal((await raw('GET', `/api/ext/?mk=${media}`, { ...page, Accept: 'text/event-stream' })).status, 401, 'F07: trailing slash /api/ext/ rejected for ?mk=');
+  assert.equal((await raw('GET', `/api/workspaces/../image?ws=${wsId}&path=${encodeURIComponent(roots.api + '/go.mod')}&mk=${media}`, page)).status, 401, 'F07: dot-segment traversal rejected for ?mk=');
+  assert.equal((await raw('GET', `/api/hosts/%2e%2e/image?ws=${wsId}&path=${encodeURIComponent(roots.api + '/go.mod')}&mk=${media}`, page)).status, 401, 'F07: percent-encoded %2e%2e traversal rejected for ?mk=');
+  assert.equal((await raw('GET', `/api/terminals/a%2fb/chat/image?mk=${media}`, page)).status, 401, 'F07: percent-encoded %2f inside segment rejected for ?mk=');
+  assert.equal((await raw('GET', `/api/artifact/?ws=${wsId}&path=${encodeURIComponent(roots.api + '/go.mod')}&mk=${media}`, page)).status, 401, 'F07: trailing slash rejected for ?mk=');
+  assert.equal((await raw('GET', `/api/review/events?ws=${wsId}&mk=${media}`, page)).status, 401, 'SSE allowlist requires Accept: text/event-stream');
+  assert.notEqual((await raw('GET', `/api/review/events?ws=${wsId}&mk=${media}`, { ...page, Accept: 'text/event-stream' })).status, 401, 'exact /api/review/events passes ?mk= auth with Accept: text/event-stream');
+  assert.notEqual((await raw('GET', `/api/cleanup/events?mk=${media}`, { ...page, Accept: 'text/event-stream' })).status, 401, 'exact /api/cleanup/events passes ?mk= auth with Accept: text/event-stream');
 });
 test('paths outside the roots → 403 (../, symlink, absolute) for stat and terminal cwd', async () => {
   const stat = (p) => get(`/api/stat?ws=${wsId}&path=${encodeURIComponent(p)}`);

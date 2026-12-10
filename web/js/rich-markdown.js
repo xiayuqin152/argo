@@ -3,14 +3,28 @@ import { parseRichMarkdown, richSchema as schema, safeDestination } from './rich
 import { h } from './util.js';
 import { promptDialog, toast } from './ui.js';
 import { clientFor, pageHostID } from './host-client.js';
+import { ensureMediaKey, mediaURL, retryImageWithMediaKey } from './page-key.js';
 
 let mermaidPromise, renderQueue = Promise.resolve(), diagramID = 0;
 function mermaidLibrary() {
-  if (!mermaidPromise) mermaidPromise = new Promise((resolve, reject) => {
-    const libraryURL = clientFor(pageHostID()).path('/api/files/mermaid.js');
-    const script = h('script', { src: libraryURL, onload: () => resolve(globalThis.mermaid), onerror: () => reject(new Error('Mermaid 发行包加载失败')) });
-    document.head.append(script);
-  });
+  if (!mermaidPromise) {
+    const load = (async () => {
+      await ensureMediaKey();
+      return await new Promise((resolve, reject) => {
+        const libraryURL = mediaURL(clientFor(pageHostID()).path('/api/files/mermaid.js'));
+        const script = h('script', {
+          src: libraryURL,
+          onload: () => globalThis.mermaid ? resolve(globalThis.mermaid) : (script.remove(), reject(new Error('Mermaid 发行包加载失败'))),
+          onerror: () => { script.remove(); reject(new Error('Mermaid 发行包加载失败')); },
+        });
+        document.head.append(script);
+      });
+    })().catch((err) => {
+      if (mermaidPromise === load) mermaidPromise = null;
+      throw err;
+    });
+    mermaidPromise = load;
+  }
   return mermaidPromise;
 }
 const darkTheme = () => getComputedStyle(document.documentElement).colorScheme.includes('dark');
@@ -128,7 +142,10 @@ export class RichMarkdownEditor {
         inline_math: (n) => { const dom = h('span.rmd-inline-math', { title: n.attrs.value }); mathPreview(dom, n.attrs.value, false); return { dom }; },
         image: (n) => {
           const src = this.imageURL(n.attrs.src);
-          return { dom: src ? h('img.rmd-image', { src, alt: n.attrs.alt, title: n.attrs.title, loading: 'lazy' }) : h('span.rmd-image-off', `图片：${n.attrs.alt || n.attrs.src}`) };
+          if (!src) return { dom: h('span.rmd-image-off', `图片：${n.attrs.alt || n.attrs.src}`) };
+          const dom = h('img.rmd-image', { src: mediaURL(src), alt: n.attrs.alt, title: n.attrs.title, loading: 'lazy' });
+          if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(dom, src);
+          return { dom };
         },
         list_item: (n, view, getPos) => {
           let node = n;

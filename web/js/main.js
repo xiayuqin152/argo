@@ -7,6 +7,7 @@ import { beginNavigation, navigationIntent } from './navigation.js';
 import { collapseEditorWhenNarrow, codeColumnVisible, sidebarDrag, sidebarWidth, SIDEBAR_WIDTH } from './layout-model.js';
 import { h, bus, store, isMac, soon, debounce, icon, highlight, asset } from './util.js';
 import { api, apiFor, closeHostSockets, openEarly, terminalIoPath } from './api.js';
+import { ensureMediaKey, mediaKey, pageKey } from './page-key.js';
 import { activeClient, activeHostID, client, HostScopedMap, hostDirectory, pageHostID, pageOrigin, sameHostID, setActiveHost, workspaceKey, resourceKey } from './host-client.js';
 import { initHosts, hostView, hostViews, catalogOf, catalogMap, noteCatalog, loadCatalog, readRouter, routerProblem, hostAction, lastFocus as lastWorkspaceFocus, rememberFocus } from './hosts.js';
 import { workspaceListFailure } from './workspace-failure-model.js';
@@ -432,6 +433,58 @@ let wsListTimer = 0;
 const wsListCycle = new ReconnectCycle(MAX_AUTO_FAILURES);
 let wsListPermanentStop = false;
 let wsListManualPending = false;
+const mediaKeyCycle = new ReconnectCycle(MAX_AUTO_FAILURES);
+let mediaKeyLoading = false;
+let mediaKeySeq = 0;
+let mediaKeyTimer = 0;
+
+async function refreshMediaKey({ manual = false } = {}) {
+  if (!pageKey() || mediaKey()) {
+    clearTimeout(mediaKeyTimer); mediaKeyTimer = 0;
+    mediaKeyCycle.reset();
+    return !!mediaKey();
+  }
+  if (manual) {
+    clearTimeout(mediaKeyTimer); mediaKeyTimer = 0;
+    mediaKeyCycle.reset();
+  } else if (mediaKeyCycle.isExhausted) {
+    return false;
+  }
+  if (mediaKeyLoading || mediaKeyTimer) return false;
+  mediaKeyLoading = true;
+  const my = ++mediaKeySeq;
+  try {
+    for (;;) {
+      if (my !== mediaKeySeq || !pageKey() || mediaKey()) {
+        if (mediaKey()) mediaKeyCycle.reset();
+        return !!mediaKey();
+      }
+      if (linkUnknown(pageHostID())) {
+        await waitForLinkLive(pageHostID());
+        continue;
+      }
+      const ok = await ensureMediaKey().catch(() => false);
+      if (my !== mediaKeySeq) return !!mediaKey();
+      if (ok || mediaKey()) {
+        mediaKeyCycle.reset();
+        return true;
+      }
+      if (!pageKey()) return false;
+      if (linkUnknown(pageHostID())) continue;
+      const failure = mediaKeyCycle.recordFailure();
+      if (!failure.exhausted && failure.delay) {
+        mediaKeyTimer = setTimeout(() => {
+          mediaKeyTimer = 0;
+          void refreshMediaKey();
+        }, failure.delay);
+        mediaKeyTimer?.unref?.();
+      }
+      return false;
+    }
+  } finally {
+    if (my === mediaKeySeq) mediaKeyLoading = false;
+  }
+}
 
 function terminalCycleFor(id, reset = false) {
   const key = workspaceKey(activeHostID(), id); // the same ws id on another host is another list
@@ -1128,8 +1181,11 @@ bus.on('layout-owner-error', ({ message, retry } = {}) => {
     location.reload();
   });
 });
-bus.on('link', () => {
+bus.on('link', (d) => {
   refreshAgentStateSoon();
+  if (pageKey() && !mediaKey() && !linkUnknown(pageHostID())) {
+    void refreshMediaKey({ manual: d?.state === 'live' && (!d?.hostID || d.hostID === pageHostID()) });
+  }
   if (linkUnknown() || document.documentElement.dataset.ready !== '1') return;
   // Passive live does not restart a failed list cycle. It only
   // completes a user's manual-reconnect intent that arrived while the native
@@ -1151,6 +1207,7 @@ bus.on('link', () => {
 // reload the terminal area under the user's cursor). Only the page-level
 // event streams call this.
 function resyncAfterReconnect() {
+  if (pageKey() && !mediaKey() && !linkUnknown(pageHostID())) void refreshMediaKey({ manual: true });
   if (document.documentElement.dataset.ready !== '1' || !app.wsId) return;
   // A user-initiated reconnect already schedules its own one-shot list reads;
   // the socket reopen it causes must not add a duplicate request.
@@ -1160,7 +1217,11 @@ function resyncAfterReconnect() {
   term.refreshAgentState();
 }
 bus.on('transport-reconnect', resyncAfterReconnect);
+bus.on('workspace-lists', () => {
+  if (pageKey() && !mediaKey() && !linkUnknown(pageHostID())) void refreshMediaKey({ manual: true });
+});
 bus.on('manual-reconnect', () => {
+  if (pageKey() && !mediaKey()) void refreshMediaKey({ manual: true });
   if (document.documentElement.dataset.ready !== '1') return;
   manualReconnectAt = Date.now();
   if (linkUnknown()) {
@@ -2210,6 +2271,16 @@ function maybeAutoOpen() {
 
 let bootHostres = null;
 const ready = (async () => {
+  // Obtain the session's narrow media subresource key in parallel with startup
+  // reads so initial chat/file/image subresources carry ?mk= (non-fatal offline/unauthed).
+  const mediaKeyReady = !pageKey() || mediaKey()
+    ? Promise.resolve(!!mediaKey())
+    : linkUnknown(pageHostID())
+      ? (void refreshMediaKey(), Promise.resolve(false))
+      : ensureMediaKey().catch(() => false).then((ok) => {
+          if (!ok && pageKey() && !mediaKey()) void refreshMediaKey();
+          return ok;
+        });
   // W5: a host's workspace list, the terminal list for the workspace the page
   // is about to enter and its health have no data dependency on each other, so
   // they share one round trip instead of running in series. The page's own
@@ -2304,6 +2375,7 @@ const ready = (async () => {
     for (const w of freshWarnings(warnings)) toast(w.message, 'warn');
   }, () => { if (activeHostID() === bootHost) setCaps(hostView(bootHost)?.capabilities || []); /* status bar shows it */ });
   if (bootHost === pageHostID() && !Array.isArray(boot.capabilities)) await health;
+  await mediaKeyReady;
   const bootWs = (bootHost === pageHostID() ? deepWs : null) || want || last;
   const bootSnap = readBootSnapshot(bootWs);
   let bootOpening = null;

@@ -310,9 +310,10 @@ type memberView struct {
 	Changes    int          `json:"changes"`
 	Ask        bool         `json:"ask"`
 	Task       *taskCard    `json:"task,omitempty"` // background tasks (v1.23)
-	CWD        string       `json:"cwd,omitempty"`
-	Compacting bool         `json:"compacting,omitempty"`
-	Busy       *busyView    `json:"busy,omitempty"`
+	CWD          string       `json:"cwd,omitempty"`
+	Compacting   bool         `json:"compacting,omitempty"`
+	CompactingAt time.Time    `json:"compactingAt,omitzero"`
+	Busy         *busyView    `json:"busy,omitempty"`
 	Stuck      *stuckView   `json:"stuck,omitempty"`
 	Plan       *model.Plan  `json:"plan,omitempty"`     // the member's own plan (v1.40)
 	Said       *saidView    `json:"said,omitempty"`     // FT97-01, while it works
@@ -503,9 +504,10 @@ type teamView struct {
 	ResetsClock string `json:"resetsClock,omitempty"`
 	// ResumeText is what 「续跑」 types for the current error (resumeText);
 	// the self-heal card writes it as is.
-	ResumeText string `json:"resumeText,omitempty"`
-	Compacting bool   `json:"compacting,omitempty"`
-	Effort     string `json:"effort,omitempty"`
+	ResumeText   string    `json:"resumeText,omitempty"`
+	Compacting   bool      `json:"compacting,omitempty"`
+	CompactingAt time.Time `json:"compactingAt,omitzero"`
+	Effort       string    `json:"effort,omitempty"`
 	// Fallback is the lead's switch to a fallback model (FT150-01), absent
 	// while the primary model answers.
 	Fallback *fallbackView `json:"fallback,omitempty"`
@@ -644,9 +646,10 @@ type agentCard struct {
 	Error       string `json:"error,omitempty"`
 	Upstream    bool   `json:"upstream,omitempty"`
 	ResetsClock string `json:"resetsClock,omitempty"` // see teamView
-	ResumeText  string `json:"resumeText,omitempty"`  // see teamView
-	Compacting  bool   `json:"compacting,omitempty"`
-	Effort      string `json:"effort,omitempty"`
+	ResumeText   string    `json:"resumeText,omitempty"` // see teamView
+	Compacting   bool      `json:"compacting,omitempty"`
+	CompactingAt time.Time `json:"compactingAt,omitzero"`
+	Effort       string    `json:"effort,omitempty"`
 	CWD         string `json:"cwd,omitempty"`
 	// Plan is the lead's plan (api.md v1.40).
 	Plan *model.Plan `json:"plan,omitempty"`
@@ -1187,6 +1190,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		v.Title = agentTitle(m, snap, lead, project)
 		v.LatestTitle = latestTitle(m, snap, lead, project)
 		v.Compacting = lead.Compacting
+		v.CompactingAt = compactingTime(lead.Compacting, lead.CompactingAt)
 		v.Effort = lead.Effort
 		if f := lead.Fallback; f.To != "" {
 			v.Fallback = &fallbackView{From: f.From, To: f.To, Trigger: f.Trigger, At: f.At}
@@ -1233,7 +1237,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		parentID, depth := memberHierarchyByIndex(snap.Agents[0].ID, snap.Agents, idxByID, a)
 		v.Members = append(v.Members, memberView{
 			ID: a.ID, Name: memberName(a), ParentID: parentID, Depth: depth, Status: a.Status, CLI: externalCLI(a.Kind),
-			CWD: a.Cwd, Compacting: a.Compacting,
+			CWD: a.Cwd, Compacting: a.Compacting, CompactingAt: compactingTime(a.Compacting, a.CompactingAt),
 			Now: text, Tone: tone, Started: a.Started, Ended: ended(a), Usage: usage(a.Usage),
 			Changes: len(a.Changes), Ask: a.Ask != nil, Task: card, Busy: busy, Stuck: stuck, Plan: a.Plan,
 			Said: saidLine(a), Workflow: a.Workflow, Phase: a.Phase,
@@ -1579,6 +1583,7 @@ func summarize(v teamView) agentCard {
 	s.ID = v.ID
 	s.ModelSelection = v.ModelSelection
 	s.Compacting = v.Compacting
+	s.CompactingAt = compactingTime(v.Compacting, v.CompactingAt)
 	s.Effort = v.Effort
 	s.WaitingIDs = v.WaitingIDs
 	s.Busy, s.Stuck, s.Patrol = v.Busy, v.Stuck, v.Patrol
@@ -1634,9 +1639,10 @@ type memberDetail struct {
 	Started    time.Time     `json:"started"`
 	Ended      time.Time     `json:"ended"`
 	Seen       time.Time     `json:"seen"`
-	CWD        string        `json:"cwd,omitempty"`
-	Compacting bool          `json:"compacting,omitempty"`
-	Activity   string        `json:"activity"`
+	CWD          string        `json:"cwd,omitempty"`
+	Compacting   bool          `json:"compacting,omitempty"`
+	CompactingAt time.Time     `json:"compactingAt,omitzero"`
+	Activity     string        `json:"activity"`
 	Usage      usageView     `json:"usage"`
 	Ask        *model.Ask    `json:"ask"`
 	Busy       *busyView     `json:"busy,omitempty"`
@@ -1660,6 +1666,13 @@ type memberDetail struct {
 	checkout     string      // the directory changes are scoped against
 }
 
+func compactingTime(compacting bool, at time.Time) time.Time {
+	if !compacting {
+		return time.Time{}
+	}
+	return at
+}
+
 // buildMember is a member's record: the dispatch once, then messages and
 // the actions between them in order.
 func buildMember(m model.Manifest, snap model.Snapshot, id string) (memberDetail, bool) {
@@ -1674,7 +1687,7 @@ func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, m
 		v := memberDetail{
 			Run: m.ID, ID: a.ID, Name: memberName(a), Lead: a.ParentID == "", Kind: a.Kind, CLI: externalCLI(a.Kind),
 			Engine: m.Profile.Engine, MainCLI: profileCLI(m.Profile), Status: a.Status, Started: a.Started, Ended: ended(a), Seen: a.Seen,
-			CWD: a.Cwd, Compacting: a.Compacting,
+			CWD: a.Cwd, Compacting: a.Compacting, CompactingAt: compactingTime(a.Compacting, a.CompactingAt),
 			Activity: model.Clean(a.Activity), Usage: usage(a.Usage), Ask: a.Ask,
 			NoRecord: a.Source == "" && !m.Demo, Process: []processItem{}, Changes: []changeView{},
 		}

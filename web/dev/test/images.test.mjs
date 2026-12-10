@@ -267,6 +267,13 @@ async function loadImagesHarness({ nativeShell = true } = {}) {
       this.setExport('absoluteURL', (p) => 'http://127.0.0.1' + p);
       this.setExport('clientFor', () => ({ leafPath: (p) => p }));
     }, { context });
+    else if (specifier === './page-key.js') mod = new vm.SyntheticModule(['mediaURL', 'mediaKey', 'pageKey', 'ensureMediaKey', 'retryImageWithMediaKey'], function () {
+      this.setExport('mediaURL', (u) => u);
+      this.setExport('mediaKey', () => '');
+      this.setExport('pageKey', () => '');
+      this.setExport('ensureMediaKey', async () => false);
+      this.setExport('retryImageWithMediaKey', (img, _u, onFail) => img?.addEventListener?.('error', () => onFail?.(), { once: true }));
+    }, { context });
     else if (specifier === './navigation.js') mod = new vm.SyntheticModule(['navigationIntent'], function () {
       this.setExport('navigationIntent', () => () => true);
     }, { context });

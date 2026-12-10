@@ -6,6 +6,7 @@ import { copyText } from './clipboard.js';
 import { parseMarkdown } from './markdown-model.js';
 import { chatSourceFile } from './chat-source-links-model.js';
 import { viewImage } from './images.js';
+import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 
 const safeImgURL = (url) => typeof url === 'string' && (url.startsWith('/api/') || url.startsWith('blob:'));
 
@@ -23,7 +24,7 @@ function markdownImageNode(n, options) {
   const gallery = options?._gallery;
   const idx = Array.isArray(gallery) ? gallery.length : -1;
   if (Array.isArray(gallery)) gallery.push(info);
-  const img = h('img', { src: url, alt, loading: 'lazy', decoding: 'async' });
+  const img = h('img', { src: typeof mediaURL === 'function' ? mediaURL(url) : url, alt, loading: 'lazy', decoding: 'async' });
   const btn = h('button.chat-md-image', {
     type: 'button',
     title: name,
@@ -35,12 +36,14 @@ function markdownImageNode(n, options) {
       else open(info);
     },
   }, img);
-  img.addEventListener('error', () => {
+  const onFail = () => {
     btn.classList.add('chat-image-failed');
     btn.title = '图片无法读取或已过期';
     btn.setAttribute('aria-label', '图片无法读取或已过期');
     btn.replaceChildren(h('span.chat-image-failed-icon', icon('image')));
-  }, { once: true });
+  };
+  if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, url, onFail);
+  else img.addEventListener('error', onFail, { once: true });
   return btn;
 }
 

@@ -9,6 +9,7 @@ import { h, icon, asset, ensureStylesheet, bus } from './util.js';
 import { apiFor, api } from './api.js';
 import { activeHostID, clientFor, HostScopedMap } from './host-client.js';
 import { fileURL } from './images-model.js';
+import { mediaURL } from './page-key.js';
 import { isImagePath } from './image-diff-core.js';
 import { createImageDiff } from './image-diff-view.js';
 import { app } from './state.js';
@@ -419,9 +420,9 @@ function imageDiffEl(d, { ws, cpId, repo, path, imgScope }) {
   // The checkpoint side comes from its own commit; the working side reuses
   // /api/image, exactly as the file viewer does.
   const beforeURL = d.before
-    ? client.path(`/api/checkpoints/${encodeURIComponent(cpId)}/image?${new URLSearchParams({ ws: ws.id, repo, path, side: 'before' })}`)
+    ? mediaURL(client.path(`/api/checkpoints/${encodeURIComponent(cpId)}/image?${new URLSearchParams({ ws: ws.id, repo, path, side: 'before' })}`))
     : null;
-  const afterURL = d.after ? fileURL({ ws: ws.id, path, hostID }) : null;
+  const afterURL = d.after ? mediaURL(fileURL({ ws: ws.id, path, hostID })) : null;
   const view = createImageDiff({
     before: beforeURL ? { url: beforeURL, label: '检查点版本' } : null,
     after: afterURL ? { url: afterURL, label: '当前文件' } : null,

@@ -31,6 +31,7 @@ var uuid = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-
 type Options struct {
 	Token        string
 	Capabilities func() []string
+	MediaSSE     []string
 	Timeout      time.Duration
 	EditorTTL    time.Duration
 }
@@ -64,6 +65,7 @@ func New(o Options) *Router {
 	if o.EditorTTL <= 0 {
 		o.EditorTTL = 5 * time.Minute
 	}
+	o.MediaSSE = append([]string(nil), o.MediaSSE...)
 	return &Router{o: o, hosts: make(map[string]*route), sessions: make(map[*session]struct{})}
 }
 
@@ -81,7 +83,7 @@ func IsPath(path string) bool { return path == prefix || strings.HasPrefix(path,
 // handler in-process, retaining its authentication and workspace checks.
 // sessions are the leaf guard's browser sessions.
 func (d *Router) Handler(sessions *auth.Sessions, leaf http.Handler) http.Handler {
-	return auth.New(d.o.Token, sessions).Embed(Embedded).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return auth.New(d.o.Token, sessions).Embed(Embedded).AllowMediaSSE(d.o.MediaSSE...).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == prefix && r.Method == http.MethodGet:
 			d.list(w, r)

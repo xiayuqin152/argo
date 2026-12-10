@@ -537,6 +537,8 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	for i := range s.Agents {
 		if s.Agents[i].Status.Ended() {
 			s.Agents[i].Ask = nil
+			s.Agents[i].Compacting = false
+			s.Agents[i].CompactingAt = time.Time{}
 		}
 	}
 	metadata := loader.taskMetadata()
@@ -567,7 +569,10 @@ func settleBeforeLaunch(s *model.Snapshot, launched time.Time) {
 		}
 		if a.Status == model.Active && a.StatusAt.Before(launched) {
 			a.Status, a.StatusAt, a.Interrupted = model.Stopped, launched, true
-			a.Open, a.Compacting = nil, false
+			a.Open, a.Compacting, a.CompactingAt = nil, false, time.Time{}
+		}
+		if a.Compacting && (a.CompactingAt.IsZero() || a.CompactingAt.Before(launched)) {
+			a.Compacting, a.CompactingAt = false, time.Time{}
 		}
 		if a.Ask != nil && a.Ask.At.Before(launched) {
 			a.Ask = nil
@@ -596,7 +601,7 @@ func settleBeforeLaunch(s *model.Snapshot, launched time.Time) {
 			a := &s.Agents[i]
 			if settledWF[a.Workflow] && !a.Status.Ended() {
 				a.Status, a.StatusAt = model.Stopped, launched
-				a.Open, a.Compacting, a.Ask = nil, false, nil
+				a.Open, a.Compacting, a.CompactingAt, a.Ask = nil, false, time.Time{}, nil
 			}
 		}
 	}

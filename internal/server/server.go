@@ -98,6 +98,13 @@ type EventFeeder interface {
 	Feed(m *events.Mux)
 }
 
+// mediaSSEProvider is an optional interface implemented by Registrars (such as
+// extmgr.Manager) that declare exact /api/... SSE routes permitted to
+// authenticate with the narrow ?mk= media key.
+type mediaSSEProvider interface {
+	MediaSSEPaths() []string
+}
+
 // Embedded is the path prefix of the embedded VS Code: loomd adds no CSP to
 // its responses, leaves their caching headers alone and lets the page frame
 // them (X-Frame-Options SAMEORIGIN). It is the same prefix the desktop guard
@@ -504,7 +511,7 @@ func NewLocal(token string, ws *workspace.Store, pty *ptyd.Client, web fs.FS, ex
 	if err != nil {
 		return nil, err
 	}
-	opts := desktop.Options{Token: token, Capabilities: CurrentCapabilities}
+	opts := desktop.Options{Token: token, Capabilities: CurrentCapabilities, MediaSSE: s.mediaSSEPaths()}
 	// Test entry: an e2e can shorten the editor credential lifetime to observe
 	// one renewal without waiting five minutes. Invalid or non-positive values
 	// keep the production default.
@@ -723,6 +730,16 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
+func (s *Server) mediaSSEPaths() []string {
+	var paths []string
+	for _, x := range s.extras {
+		if p, ok := x.(mediaSSEProvider); ok {
+			paths = append(paths, p.MediaSSEPaths()...)
+		}
+	}
+	return paths
+}
+
 func (s *Server) build() http.Handler {
 	mux := http.NewServeMux()
 	s.apiMux = mux
@@ -739,7 +756,7 @@ func (s *Server) build() http.Handler {
 			f.Feed(s.events)
 		}
 	}
-	leaf := auth.New(s.Token, s.BrowserSessions).Embed(Embedded).Wrap(mux)
+	leaf := auth.New(s.Token, s.BrowserSessions).Embed(Embedded).AllowMediaSSE(s.mediaSSEPaths()...).Wrap(mux)
 	if s.desktop != nil {
 		return s.desktop.Handler(s.BrowserSessions, leaf)
 	}

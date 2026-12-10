@@ -9,6 +9,7 @@ import { registerPaneType, addPane, allPanes, revealPane, notePaneFocus, closePa
 import { createPaneCloseButton } from './pane-close.js';
 import { readRange, lines } from './file-read.js';
 import { isImage, fileURL } from './images-model.js';
+import { ensureMediaKey, mediaKey, mediaURL, pageKey, retryImageWithMediaKey } from './page-key.js';
 import { renderFileMarkdown } from './file-markdown.js';
 import { resolveDocPath } from './file-markdown-model.js';
 import { prepareHTMLPreview } from './html-preview.js';
@@ -221,10 +222,17 @@ class FilePane {
         }
       }
       if (!this.file.skill && isImage(this.file.path)) {
+        if (typeof mediaKey === 'function' && typeof pageKey === 'function' && !mediaKey() && pageKey() && typeof ensureMediaKey === 'function') {
+          await ensureMediaKey();
+          if (this.disposed || ctl !== this.ctl) return false;
+        }
         this.find.hidden = true;
         this.plainView = null; this.markdownView = null; this.loadedLines = null;
-        const img = h('img.file-image', { src: fileURL(this.file), alt: this.label() });
-        img.addEventListener('error', () => { this.statusEl.textContent = '图片无法读取，请检查文件是否仍存在'; });
+        const rawUrl = fileURL(this.file);
+        const img = h('img.file-image', { src: typeof mediaURL === 'function' ? mediaURL(rawUrl) : rawUrl, alt: this.label() });
+        const onFail = () => { this.statusEl.textContent = '图片无法读取，请检查文件是否仍存在'; };
+        if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, rawUrl, onFail);
+        else img.addEventListener('error', onFail);
         this.body.replaceChildren(h('div.file-image-wrap', img)); this.statusEl.textContent = ''; this.refreshStamp(); return true;
       }
       if (!this.file.skill && PDF(this.file.path)) {

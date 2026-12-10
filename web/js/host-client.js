@@ -29,6 +29,45 @@ const ROUTE_LEAF = Object.freeze({ leaf: true });
 const ROUTE_REMOTE = Object.freeze({ leaf: false });
 const APPROVAL_RE = /^\/api\/agent-approvals\/([A-Za-z0-9_-]{1,128})\/(approve|reject)$/;
 
+// Lightweight hooks registered by page-key.js so host-client.js stays free of
+// circular imports while attaching X-Loom-Session on every /api/ fetch and
+// ?mk= on EventSource URLs.
+let pageKeyHeadersFn = null;
+export function setPageKeyHeaders(fn) { pageKeyHeadersFn = typeof fn === 'function' ? fn : null; }
+let mediaURLFn = null;
+export function setMediaURL(fn) { mediaURLFn = typeof fn === 'function' ? fn : null; }
+
+function hasHeader(headers, name) {
+  const target = name.toLowerCase();
+  if (!headers) return false;
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) return headers.has(name);
+  if (Array.isArray(headers)) return headers.some(([k]) => typeof k === 'string' && k.toLowerCase() === target);
+  if (typeof headers === 'object') return Object.keys(headers).some((k) => k.toLowerCase() === target);
+  return false;
+}
+
+function mergePageKeyHeaders(headers) {
+  const extra = pageKeyHeadersFn?.();
+  if (!extra || typeof extra !== 'object') return headers;
+  const missing = Object.entries(extra).filter(([k, v]) => v !== undefined && v !== null && v !== '' && !hasHeader(headers, k));
+  if (!missing.length) return headers;
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    const next = new Headers(headers);
+    for (const [k, v] of missing) next.set(k, v);
+    return next;
+  }
+  if (Array.isArray(headers)) return [...headers, ...missing];
+  const next = headers && typeof headers === 'object' ? { ...headers } : {};
+  for (const [k, v] of missing) next[k] = v;
+  return next;
+}
+
+function withPageKeyInit(init) {
+  const nextHeaders = mergePageKeyHeaders(init?.headers);
+  if (nextHeaders === init?.headers) return init;
+  return init ? { ...init, headers: nextHeaders } : { headers: nextHeaders };
+}
+
 // A page-local computation worker, independent of terminal host routing.
 // Keep the only Worker constructor here and use the page's content URLs.
 // Inject util.asset to keep this module independent of DOM helpers. Module
@@ -332,7 +371,7 @@ export class HostClient {
     if (entry.kind === 'local') throw new HostError(HOST_MISSING, '本地编辑器不使用独立来源', id, 400);
     if (entry.state === 'offline') throw new HostError(HOST_OFFLINE, `宿主离线：${entry.name}`, id, 503);
     const response = await globalThis.fetch(`/api/hosts/${id}/editor${force ? '?refresh=1' : ''}`,
-      { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json', ...headers } });
+      { method: 'POST', credentials: 'same-origin', headers: mergePageKeyHeaders({ Accept: 'application/json', ...headers }) });
     const text = await response.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = null; }
@@ -361,7 +400,7 @@ export class HostClient {
         });
       }
     }
-    return globalThis.fetch(url, init);
+    return globalThis.fetch(url, withPageKeyInit(init));
   }
 
   // fetchRouted fetches a URL this client already produced with path(): the
@@ -374,7 +413,7 @@ export class HostClient {
     if (typeof url !== 'string' || !url.startsWith(prefix) || (isLeaf && url.startsWith('/api/hosts'))) {
       return Promise.reject(new HostError(HOST_MISSING, `不是这个宿主的资源：${String(url)}`, this.hostID, 400));
     }
-    return globalThis.fetch(url, init);
+    return globalThis.fetch(url, withPageKeyInit(init));
   }
 
   wsUrl(leaf) {
@@ -386,7 +425,10 @@ export class HostClient {
 
   // `Impl` is a test seam for the socket constructor.
   openSocket(leaf, Impl = globalThis.WebSocket) { return new Impl(this.wsUrl(leaf)); }
-  openEventSource(leaf) { return new globalThis.EventSource(this.path(leaf)); }
+  openEventSource(leaf) {
+    const url = this.path(leaf);
+    return new globalThis.EventSource(mediaURLFn ? mediaURLFn(url) : url);
+  }
 
   // An opened XMLHttpRequest, kept for upload progress and cancel.
   openXHR(method, leaf) {
@@ -412,7 +454,7 @@ export function absoluteURL(path) {
 // The page reads it once at start and then through hosts.js. A failed read is an
 // error, not "no other hosts": the caller keeps the directory it has.
 export async function discoverHosts() {
-  const response = await globalThis.fetch('/api/hosts', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  const response = await globalThis.fetch('/api/hosts', withPageKeyInit({ method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } }));
   if (response.status === 404) return [];
   if (!response.ok) throw new HostError(HOST_UNREACHABLE, `读取宿主目录失败（HTTP ${response.status}）`, '', response.status);
   const list = await response.json();

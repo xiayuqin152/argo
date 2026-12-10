@@ -27,6 +27,7 @@ const {
   parseSlot, storageSlot,
 } = await import('../../js/host-storage.js');
 const { api, apiFor, LiveSocket } = await import('../../js/api.js');
+const { takePageKey, ensureMediaKey } = await import('../../js/page-key.js');
 const { BrowserConnection } = await import('../../js/browser-client.js');
 const state = await import('../../js/state.js');
 
@@ -497,4 +498,69 @@ test('HostClient route singletons, fragment registry blocking, and route-before-
   setHostDirectory([entry(A, { state: 'offline' })]);
   assert.throws(() => client(A).path('/not-api'), code('host_offline'));
   assert.throws(() => client(A).leafPath('/api/hosts'), code('host_offline'));
+});
+
+test('Bug #09: HostClient injects X-Loom-Session on fetch/fetchRouted/editor/discoverHosts and ?mk= on openEventSource without mutating caller init', async (t) => {
+  reset();
+  const K = 'aa'.repeat(32);
+  const M = 'bb'.repeat(32);
+  const mem = new Map();
+  const st = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
+  takePageKey({ hash: '#loom-key=' + K, pathname: '/', search: '' }, st, null);
+  await ensureMediaKey(async () => ({ ok: true, status: 200, json: async () => ({ key: M }) }), st);
+  t.after(() => { takePageKey({ hash: '', pathname: '/', search: '' }, { getItem: () => null }, null); });
+
+  const calls = t.mock.method(globalThis, 'fetch', async () => json([]));
+
+  // 1. fetch(leaf) with undefined init and plain object init (does not mutate init)
+  await client(SELF_HOST).fetch('/api/health');
+  assert.deepEqual(calls.mock.calls[0].arguments[1], { headers: { 'X-Loom-Session': K } });
+
+  const initPlain = { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } };
+  await client(SELF_HOST).fetch('/api/projects', initPlain);
+  assert.deepEqual(initPlain.headers, { Accept: 'application/json' }, 'caller init.headers must not be mutated');
+  assert.deepEqual(calls.mock.calls[1].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': K });
+
+  // 2. Existing X-Loom-Session header is preserved (case-insensitive)
+  const initExisting = { method: 'GET', headers: { 'x-loom-session': 'custom-key' } };
+  await client(SELF_HOST).fetch('/api/projects', initExisting);
+  assert.equal(calls.mock.calls[2].arguments[1], initExisting);
+
+  // 3. Headers instance and entry-array headers preserved without mutation
+  const hdrs = new Headers({ Accept: 'text/plain' });
+  await client(SELF_HOST).fetchRouted('/api/image?ws=w1', { credentials: 'same-origin', headers: hdrs });
+  assert.equal(hdrs.has('X-Loom-Session'), false, 'caller Headers instance not mutated');
+  assert.equal(calls.mock.calls[3].arguments[1].headers instanceof Headers, true);
+  assert.equal(calls.mock.calls[3].arguments[1].headers.get('X-Loom-Session'), K);
+  assert.equal(calls.mock.calls[3].arguments[1].headers.get('Accept'), 'text/plain');
+
+  const arrHdrs = [['Accept', 'application/octet-stream']];
+  await client(A).fetchRouted(`/api/hosts/${A}/image?ws=w1`, { headers: arrHdrs });
+  assert.equal(arrHdrs.length, 1, 'caller array headers not mutated');
+  assert.deepEqual(calls.mock.calls[4].arguments[1].headers, [['Accept', 'application/octet-stream'], ['X-Loom-Session', K]]);
+
+  // 4. discoverHosts() includes X-Loom-Session
+  await discoverHosts();
+  assert.equal(calls.mock.calls[5].arguments[0], '/api/hosts');
+  assert.deepEqual(calls.mock.calls[5].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': K });
+
+  // 5. editor() includes X-Loom-Session when not supplied, and preserves caller's when supplied
+  calls.mock.mockImplementation(async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ origin: 'http://127.0.0.1:52002', expiresAt: new Date().toISOString() }) }));
+  await client(A).editor(false);
+  assert.deepEqual(calls.mock.calls[6].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': K });
+  await client(A).editor(true, { 'X-Loom-Session': 'override-key' });
+  assert.deepEqual(calls.mock.calls[7].arguments[1].headers, { Accept: 'application/json', 'X-Loom-Session': 'override-key' });
+
+  // 6. openEventSource wraps routed path with ?mk=
+  const opened = [];
+  class FakeES { constructor(url) { opened.push(url); } }
+  const savedES = globalThis.EventSource;
+  globalThis.EventSource = FakeES;
+  t.after(() => { if (savedES === undefined) delete globalThis.EventSource; else globalThis.EventSource = savedES; });
+  client(SELF_HOST).openEventSource('/api/review/events?ws=w1');
+  client(A).openEventSource('/api/ext/example/purge/events');
+  assert.deepEqual(opened, [
+    `/api/review/events?ws=w1&mk=${M}`,
+    `/api/hosts/${A}/ext/example/purge/events?mk=${M}`,
+  ]);
 });

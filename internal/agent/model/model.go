@@ -527,7 +527,9 @@ type Agent struct {
 	// paths and links follow the agent after it changes directory.
 	Cwd string
 	// Compacting is true between PreCompact and PostCompact.
-	Compacting bool
+	// CompactingAt is when the active compaction began (zero when not compacting).
+	Compacting   bool
+	CompactingAt time.Time
 	// Effort is the reasoning/effort level the CLI last reported (e.g. "low",
 	// "medium", "high", "xhigh", "max", "auto").
 	Effort string

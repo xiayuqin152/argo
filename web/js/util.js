@@ -798,6 +798,7 @@ const P = {
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/>',
   collapse: '<path d="m7 15 5-5 5 5"/><path d="M5 20h14"/>',
+  compress: '<path d="M12 21v-5.5M12 8.5V3M4 12h16M9.5 18l2.5-2.5 2.5 2.5M9.5 6l2.5 2.5L14.5 6"/>',
   newFile: '<path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13 3v6h6M12 12.5v5M9.5 15h5"/>',
   newFolder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h7.4a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/>',
   folderPlus: '<path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h7.4a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/>',

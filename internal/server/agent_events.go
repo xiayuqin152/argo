@@ -26,9 +26,10 @@ type agentEvent struct {
 	State     string `json:"state,omitempty"`
 	Unread    bool   `json:"unread,omitempty"`
 	Attention int    `json:"attention,omitempty"`
-	Stuck      bool   `json:"stuck,omitempty"`
-	Compacting bool   `json:"compacting,omitempty"`
-	Removed    bool   `json:"removed,omitempty"`
+	Stuck        bool      `json:"stuck,omitempty"`
+	Compacting   bool      `json:"compacting,omitempty"`
+	CompactingAt time.Time `json:"compactingAt,omitzero"`
+	Removed      bool      `json:"removed,omitempty"`
 	// Title also carries the managed card's resolved title, so title-only
 	// changes publish even when the transcript revision is unchanged.
 	// Terminal/Title/Pinned carry a user rename of a terminal that is not a
@@ -95,6 +96,10 @@ func (s agentEventSent) duplicate(ev agentEvent) bool {
 // sameAs reports that two events tell a subscriber the same thing: every field
 // but the evidence time at, which travels with an event but never makes one.
 func (e agentEvent) sameAs(o agentEvent) bool {
+	if !e.CompactingAt.Equal(o.CompactingAt) {
+		return false
+	}
+	e.CompactingAt, o.CompactingAt = time.Time{}, time.Time{}
 	e.at, o.at = time.Time{}, time.Time{}
 	e.stuckAt, o.stuckAt = time.Time{}, time.Time{}
 	e.rawJSON, o.rawJSON = "", ""
@@ -134,7 +139,7 @@ func (e agentEvent) MarshalJSON() ([]byte, error) {
 }
 
 func newAgentEvent(run, ws string, v teamView) agentEvent {
-	ev := agentEvent{Run: run, WS: ws, Revision: v.Revision, Title: v.Title, State: string(v.State), Unread: v.Unread, Attention: v.Attention, Stuck: v.Stuck != nil && v.Stuck.Suspected, Compacting: v.Compacting, at: v.StateStartedAt, overlap: overlapKey(v.Overlaps), notices: noticeKey(v.Checkout)}
+	ev := agentEvent{Run: run, WS: ws, Revision: v.Revision, Title: v.Title, State: string(v.State), Unread: v.Unread, Attention: v.Attention, Stuck: v.Stuck != nil && v.Stuck.Suspected, Compacting: v.Compacting, CompactingAt: compactingTime(v.Compacting, v.CompactingAt), at: v.StateStartedAt, overlap: overlapKey(v.Overlaps), notices: noticeKey(v.Checkout)}
 	if ev.Stuck {
 		ev.stuckAt = v.Stuck.Since
 	}
@@ -423,7 +428,15 @@ type unmanagedFingerprint struct {
 	lastUserTurnID     string
 	model              string
 	compacting         bool
+	compactingAt       time.Time
 	effort             string
+}
+
+func normalizedCompactingAt(compacting bool, at time.Time) time.Time {
+	if !compacting || at.IsZero() {
+		return time.Time{}
+	}
+	return at.UTC().Round(0)
 }
 
 func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint {
@@ -443,6 +456,7 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 		userTurns:          u.userTurns,
 		lastUserTurnID:     u.lastUserTurnID,
 		compacting:         u.Compacting,
+		compactingAt:       normalizedCompactingAt(u.Compacting, u.CompactingAt),
 		effort:             u.Effort,
 	}
 	if u.Usage != nil {
@@ -579,6 +593,9 @@ func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.
 			}
 			if !fp.compacting {
 				fp.compacting = lead.Compacting
+			}
+			if fp.compacting && fp.compactingAt.IsZero() {
+				fp.compactingAt = normalizedCompactingAt(lead.Compacting, lead.CompactingAt)
 			}
 			if fp.effort == "" {
 				fp.effort = lead.Effort

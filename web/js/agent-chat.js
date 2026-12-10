@@ -26,6 +26,7 @@ import { projectChat, chatElapsed, resolveToolFile } from './agent-chat-tools-mo
 import { chatToolNode } from './agent-chat-tools.js';
 import { isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
 import { viewImage } from './images.js';
+import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { copyText } from './clipboard.js';
 import { openLocalPath } from './file-links.js';
 import { questionAnswered } from './agent-seen.js';
@@ -480,9 +481,28 @@ export class AgentChat {
     this.navigation.actions?.addEventListener?.('keydown', onFindKeyDown);
     this.toggle?.addEventListener?.('keydown', onFindKeyDown);
     this.bindAttachments();
+    this.lastScrollGeom = null;
+    this.pinningLayout = false;
+    this.scrollPinSeq = 0;
+    this.scrollPinFrame = 0;
+    this.userScrollUntil = 0;
+    this._inBottom = false;
+    this.pollDelay = null;
+    this.runTickTimer = null;
     this.scroller.addEventListener('scroll', () => {
+      if (this._inBottom) return;
       const wasStuck = this.stuck;
+      const geomChanged = this.hasScrollGeomChanged();
+      if (wasStuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent() && (this.pinningLayout || geomChanged)) {
+        if (!nearChatBottom(this.scroller)) this.bottom();
+        else {
+          this.recordScrollGeom();
+          if (!this.jump.hidden) this.jump.hidden = true;
+        }
+        return;
+      }
       this.stuck = nearChatBottom(this.scroller);
+      this.recordScrollGeom();
       const jumpHidden = this.stuck && this.mode === 'latest';
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
       if (!wasStuck && this.stuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
@@ -502,17 +522,33 @@ export class AgentChat {
     this.list.addEventListener('load', onImageSettle, true);
     this.list.addEventListener('error', onImageSettle, true);
     const onScrollInteract = () => {
+      this.markUserScrollIntent();
       if (this.active && !this.disposed && !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
         this.p.markSeen?.();
       }
     };
     this.scroller.addEventListener('wheel', onScrollInteract, { passive: true });
     this.scroller.addEventListener('touchmove', onScrollInteract, { passive: true });
+    this.scroller.addEventListener('pointerdown', (e) => {
+      if (!e?.target || e.target === this.scroller) this.markUserScrollIntent();
+    }, { passive: true });
+    this.scroller.addEventListener('keydown', (e) => {
+      if (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'End' || e.key === ' ') {
+        this.markUserScrollIntent();
+      }
+    });
     this.observer = new IntersectionObserver((entries) => {
+      const wasVisible = this.visible;
       this.visible = entries.at(-1).isIntersecting;
       this.lastScrollerHeight = undefined;
-      if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
-      else { this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (this.visible) {
+        if (!wasVisible && this.active && this.stuck && this.mode === 'latest') {
+          this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
+        }
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+      } else {
+        this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+      }
     });
     this.observer.observe(pane.el);
     this.resizeObserver = new ResizeObserver((entries) => {
@@ -529,6 +565,7 @@ export class AgentChat {
         }
       }
       this.ignoreNextDockResize = false;
+      if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
       this.scheduleResizeInput();
     });
     this.resizeObserver.observe(this.el);
@@ -536,14 +573,20 @@ export class AgentChat {
     this.resizeObserver.observe(this.attention);
     this.resizeObserver.observe(this.navigation.el);
     this.onVisibility = () => {
-      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else { this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
     this.unsub = bus.on('agents', (d) => {
       if (d?.hostID && d.hostID !== this.p.hostID) return;
       if (d?.wsID && d.wsID !== this.p.ws) return;
-      if (this.active) { this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.syncQueue(); }
+      if (this.active) {
+        this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.syncQueue();
+        if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
+          const card = this.currentCard();
+          if (card?.state === 'working' || !!card?.compacting) this.schedulePoll();
+        }
+      }
     });
     this.unsubAgentEvent = bus.on('agent-event', (m) => {
       if (!this.canPoll() || !m) return;
@@ -633,6 +676,7 @@ export class AgentChat {
     if (this.identity && (this.identity.run || '') !== (this.p.agent?.run || '')) this.invalidateSession('session');
   }
   resetSessionActions() {
+    this.stopRunTick?.();
     this.retryIntent = null;
     this.failedModelSwitch = null;
     this.modelSwitching?.restoreFocus?.();
@@ -1024,7 +1068,8 @@ export class AgentChat {
     if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
     const scrollerChanged = this.lastScrollerHeight !== scrollerHeight;
     this.lastScrollerHeight = scrollerHeight;
-    if ((scrollerChanged || widthChanged) && this.stuck && this.mode === 'latest') this.bottom();
+    if ((scrollerChanged || widthChanged || this.hasScrollGeomChanged()) && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
+    else this.recordScrollGeom();
     if (widthChanged || heightChanged || scrollerChanged || (this.rail?.preview && !this.rail.preview.hidden)) this.rail?.onResize?.();
     if (widthChanged || heightChanged || scrollerChanged || this.selectionBar?.open) this.selectionBar?.onResize?.();
   }
@@ -1150,6 +1195,10 @@ export class AgentChat {
     if (this.preferred && !this.active) this.setActive(true);
     if (this.active) {
       this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals();
+      if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
+        const card = this.currentCard();
+        if (card?.state === 'working' || !!card?.compacting) this.schedulePoll();
+      }
       if (!this.p.agent && this.p.info?.unmanaged) {
         const umSig = `${this.p.info.unmanaged.state || ''}:${this.p.info.unmanaged.session?.id || ''}`;
         if (umSig !== this.lastUnmanagedSig) {
@@ -1184,6 +1233,7 @@ export class AgentChat {
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       if (user) this.p.markSeen?.();
       this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); if (user) this.focus();
+      if (this.stuck && this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: !this.el.clientWidth });
     } else {
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
       if (this.editingComment) {
@@ -1196,7 +1246,7 @@ export class AgentChat {
           this.renderAttachments();
         }
       }
-      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.stopRunTick?.(); this.cancelLayoutPin?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
     }
   }
@@ -1231,24 +1281,26 @@ export class AgentChat {
     restoreFocus.ownsFocus = () => owned;
     return restoreFocus;
   }
-  cancelRead() { clearTimeout(this.timer); this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; this.loadingDir = null; }
+  cancelRead() { clearTimeout(this.timer); this.pollDelay = null; this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; this.loadingDir = null; }
   canRender() { return this.canPoll() && activeHostID() === this.p.hostID && visiblePane(this.p.key); }
   canPoll() { return !this.disposed && this.active && this.visible && !document.hidden; }
   schedulePoll() {
     const overrideMs = arguments.length ? arguments[0] : null;
     clearTimeout(this.timer);
-    if (!this.canPoll()) return;
+    if (!this.canPoll()) { this.pollDelay = null; return; }
     let ms = overrideMs;
     if (ms === null) {
       const card = this.currentCard();
       const busy = !this.identity || !!this.unboundWritable || this.waiting || (this.sending?.size > 0) || card?.state === 'working' || !!card?.compacting;
       ms = busy ? 1200 : 5000;
     }
+    this.pollDelay = ms;
     this.timer = setTimeout(() => this.poll(), ms);
   }
   async poll() {
     if (!this.canPoll()) return;
     clearTimeout(this.timer);
+    this.pollDelay = null;
     if (!this.loading && this.mode === 'latest') await this.load(this.identity ? 'tail' : 'latest');
     else this.schedulePoll();
   }
@@ -1542,6 +1594,8 @@ export class AgentChat {
     this.claimedEchoRows?.clear?.();
     this.windowPage.clear(); this.items.clear();
     this.tailEnd = undefined;
+    this.lastScrollGeom = null;
+    this.cancelLayoutPin?.();
     this.projectedRows = this.projected = this.renderedProjection = null;
     this.start = this.end = 0; this.mode = 'latest'; this.stuck = true;
     this.earlier.hidden = this.next.hidden = true;
@@ -1617,8 +1671,9 @@ export class AgentChat {
     this.renderPending(); this.renderQuestion(); this.renderApprovals();
     if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
     if ((dir === 'latest' || dir === 'tail') && this.stuck) this.bottom();
-    else if (replace && dir !== 'latest') { this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; }
-    else if (!this.stuck) this.jump.hidden = false;
+    else if (replace && dir !== 'latest') { this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; this.recordScrollGeom(); }
+    else if (!this.stuck) { this.jump.hidden = false; this.recordScrollGeom(); }
+    else this.recordScrollGeom();
     this.rail?.onItemsChanged?.(dir);
     this.selectionBar?.onItemsChanged?.();
   }
@@ -1638,9 +1693,9 @@ export class AgentChat {
     if (this.emptyText.textContent !== emptyText) this.emptyText.textContent = emptyText;
     const earlierText = orphans ? `加载更早的一页（${orphans} 项工具结果的调用在前页）` : '加载更早的一页';
     if (this.earlier.textContent !== earlierText) this.earlier.textContent = earlierText;
-    this.syncNodes(this.list, groups, (it) => {
-      if (it.kind === 'user') return this.itemNode(it);
-      if (it.kind === 'event') return this.eventNode(it);
+    this.syncNodes(this.list, groups, (it, previous) => {
+      if (it.kind === 'user') return this.itemNode(it, previous);
+      if (it.kind === 'event') return this.eventNode(it, previous);
       const turnBody = h('div.chat-turn-body');
       const turn = h('section.chat-turn', h('div.chat-turn-head', icon('agents'), this.agentLabel), turnBody);
       turn._turnBody = turnBody;
@@ -1649,6 +1704,7 @@ export class AgentChat {
       if (it.kind !== 'assistant') return false;
       this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children);
     }, true);
+    this.recordScrollGeom?.();
   }
   projection() {
     const prev = this.projectedRows;
@@ -2031,16 +2087,47 @@ export class AgentChat {
     }
     return chatToolNode(it, this.p, previous, this.toolImageOpts());
   }
-  eventNode(it) {
+  eventNode(it, previous = null) {
     const name = it.name || 'event';
     const failed = !!it.failed;
     const dataset = { event: name, failed: String(failed) };
+    const chatIds = Array.isArray(it.mergedIds) && it.mergedIds.length ? it.mergedIds : [it.id];
     if (name === 'compact') {
       const label = it.text || '已压缩上下文';
-      return h('div.chat-event.chat-event-compact', { role: 'separator', 'aria-label': label, dataset },
+      const summaryText = typeof it.summary === 'string' ? it.summary.trim() : '';
+      let summaryBtn = null;
+      let summaryBox = null;
+      if (summaryText) {
+        const wasOpen = previous?.querySelector?.('.chat-event-summary-toggle')?.getAttribute?.('aria-expanded') === 'true';
+        summaryBox = h('div.chat-event-summary', { hidden: !wasOpen },
+          h('div.chat-event-summary-title', '压缩摘要'),
+          h('div.chat-event-summary-body', summaryText));
+        summaryBtn = h('button.chat-event-summary-toggle', {
+          type: 'button',
+          'aria-expanded': String(wasOpen),
+          onclick: () => {
+            const open = summaryBox.hidden;
+            summaryBox.hidden = !open;
+            summaryBtn.setAttribute('aria-expanded', String(open));
+            summaryBtn.textContent = open ? '收起摘要 ▾' : '查看摘要 ▸';
+          },
+        }, wasOpen ? '收起摘要 ▾' : '查看摘要 ▸');
+      }
+      const center = h('span.chat-event-compact-center',
+        icon('compress', 'chat-event-compact-ico'),
+        h('span.chat-event-compact-label', label),
+        summaryBtn);
+      const row = h('div.chat-event-compact-row',
         h('span.chat-event-line', { 'aria-hidden': 'true' }),
-        h('span.chat-event-pill', label),
+        center,
         h('span.chat-event-line', { 'aria-hidden': 'true' }));
+      const node = h('div.chat-event.chat-event-compact', {
+        role: summaryText ? 'group' : 'separator',
+        'aria-label': label,
+        dataset,
+      }, row, summaryBox);
+      node._chatIds = chatIds;
+      return node;
     }
     const cmd = it.command || '';
     const body = String(it.text || '').trim();
@@ -2056,15 +2143,19 @@ export class AgentChat {
       const det = h('details.chat-event-details',
         h('summary', { tabindex: '0' }, ...summaryParts),
         h('pre.chat-event-output', body));
-      return h('div.chat-event', { dataset, 'aria-label': cmd ? `命令 ${cmd}` : '命令输出' }, det);
+      const node = h('div.chat-event', { dataset, 'aria-label': cmd ? `命令 ${cmd}` : '命令输出' }, det);
+      node._chatIds = chatIds;
+      return node;
     }
     const pillParts = [
       cmd ? h('code.chat-event-cmd', cmd) : null,
       body ? h('span.chat-event-text', body) : (cmd ? h('span.chat-event-text', '已执行') : null),
       failed ? h('span.chat-event-badge', '报错') : null,
     ].filter(Boolean);
-    return h('div.chat-event', { dataset, 'aria-label': [cmd, body].filter(Boolean).join(' ') || '系统事件' },
+    const node = h('div.chat-event', { dataset, 'aria-label': [cmd, body].filter(Boolean).join(' ') || '系统事件' },
       h('span.chat-event-pill', ...pillParts));
+    node._chatIds = chatIds;
+    return node;
   }
   openChatImage(file, opts) {
     if (typeof viewImage === 'function') viewImage(file, opts).catch?.(() => {});
@@ -2116,7 +2207,7 @@ export class AgentChat {
       }, h('span.chat-image-failed-icon', icon('image')));
     }
     const img = h('img', {
-      src: entry.url,
+      src: typeof mediaURL === 'function' ? mediaURL(entry.url) : entry.url,
       alt: entry.name || '图片',
       loading: 'lazy',
       decoding: 'async',
@@ -2132,12 +2223,14 @@ export class AgentChat {
         else this.openChatImage(file);
       },
     }, img);
-    img.addEventListener('error', () => {
+    const onFail = () => {
       btn.classList.add('chat-image-failed');
       btn.title = '图片无法读取或已过期';
       btn.setAttribute('aria-label', '图片无法读取或已过期');
       btn.replaceChildren(h('span.chat-image-failed-icon', icon('image')));
-    }, { once: true });
+    };
+    if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, entry.url, onFail);
+    else img.addEventListener('error', onFail, { once: true });
     return btn;
   }
   hostHome() {
@@ -3241,6 +3334,7 @@ export class AgentChat {
     const busy = working || compacting;
     const restore = !busy && (this.stopFocus || (typeof this.holdControlFocus === 'function' ? this.holdControlFocus(this.stopBtn) : null));
     if (!busy) {
+      this.stopRunTick?.();
       if (!this.runStatus.hidden) this.runStatus.hidden = true;
       if (this.sendBtn.title !== '发送消息 · Enter') this.sendBtn.title = '发送消息 · Enter';
       this.stopFocus = null; restore?.(this.input); return;
@@ -3252,11 +3346,12 @@ export class AgentChat {
       : '发送消息 · 运行时由现有投递规则处理';
     const proj = this.projection();
     if (compacting) {
-      const since = card.stateStartedAt || card.stateAt;
+      const since = card.compactingAt || '';
       const elapsed = since ? chatElapsed(since) : '';
       this.runText.textContent = elapsed && elapsed !== '计时中'
         ? `正在压缩上下文… · 已用时 ${elapsed}`
         : '正在压缩上下文…';
+      this.syncRunTick?.(!!since && elapsed !== '计时中');
       return;
     }
     if (proj.activeToolLabel === undefined) {
@@ -3280,6 +3375,27 @@ export class AgentChat {
       proj.activeToolLabel = label;
     }
     this.runText.textContent = `正在运行 · 已用时 ${chatElapsed(card.stateStartedAt || proj.lastUser?.at || card.stateAt)} · ${proj.activeToolLabel || '正在回复'}`;
+    this.syncRunTick?.(true);
+  }
+  stopRunTick() {
+    if (this.runTickTimer) {
+      clearTimeout(this.runTickTimer);
+      this.runTickTimer = null;
+    }
+  }
+  syncRunTick(active) {
+    if (!active || this.disposed || typeof setTimeout !== 'function' || typeof clearTimeout !== 'function'
+      || typeof this.canRender !== 'function' || !this.canRender()) {
+      this.stopRunTick();
+      return;
+    }
+    if (this.runTickTimer) return;
+    this.runTickTimer = setTimeout(() => {
+      this.runTickTimer = null;
+      if (this.disposed || !this.canRender()) return;
+      this.renderRun(this.currentCard());
+    }, 1000);
+    this.runTickTimer?.unref?.();
   }
   async interrupt() {
     this.syncRun();
@@ -3670,7 +3786,7 @@ export class AgentChat {
       const item = previewByAttachment.get(a);
       if (item) {
         const { preview, file, index } = item;
-        const img = h('img', { src: preview.url, alt: a.label || '图片', loading: 'lazy', decoding: 'async' });
+        const img = h('img', { src: typeof mediaURL === 'function' ? mediaURL(preview.url) : preview.url, alt: a.label || '图片', loading: 'lazy', decoding: 'async' });
         const previewBtn = h('button.chat-attachment-preview', {
           type: 'button',
           title: a.label || a.title || '预览图片',
@@ -4043,13 +4159,179 @@ export class AgentChat {
     const key = JSON.stringify([...ids]);
     if (key !== this.approvalKey) { this.approvalKey = key; this.approvals.replaceChildren(...nodes); }
   }
-  bottom() {
-    const wasStuck = this.stuck;
-    this.scroller.scrollTop = this.scroller.scrollHeight;
+  recordScrollGeom() {
+    if (!this.scroller) return;
+    this.lastScrollGeom = {
+      w: this.scroller.clientWidth || 0,
+      h: this.scroller.clientHeight || 0,
+      sh: this.scroller.scrollHeight || 0,
+    };
+  }
+  hasScrollGeomChanged() {
+    if (!this.scroller || !this.lastScrollGeom) return false;
+    const w = this.scroller.clientWidth || 0;
+    const h = this.scroller.clientHeight || 0;
+    const sh = this.scroller.scrollHeight || 0;
+    return w !== this.lastScrollGeom.w || h !== this.lastScrollGeom.h || sh !== this.lastScrollGeom.sh;
+  }
+  cancelLayoutPin() {
+    this.pinningLayout = false;
+    this.scrollPinSeq = (this.scrollPinSeq || 0) + 1;
+    if (this.scrollPinFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scrollPinFrame);
+    }
+    this.scrollPinFrame = 0;
+  }
+  markUserScrollIntent() {
+    this.cancelLayoutPin();
+    this.userScrollUntil = Date.now() + 250;
+  }
+  hasRecentUserScrollIntent() {
+    return Date.now() <= (this.userScrollUntil || 0);
+  }
+  pinToBottomAfterLayout({ immediate = true } = {}) {
+    if (!this.active || !this.scroller || this.disposed) return;
+    const seq = (this.scrollPinSeq = (this.scrollPinSeq || 0) + 1);
+    this.pinningLayout = true;
     this.stuck = true;
-    if (this.mode === 'latest' && !this.jump.hidden) this.jump.hidden = true;
-    if (!wasStuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
-      this.schedulePoll(0);
+    if (immediate) this.bottom();
+    if (typeof requestAnimationFrame === 'function') {
+      if (this.scrollPinFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrollPinFrame);
+      this.scrollPinFrame = requestAnimationFrame(() => {
+        if (seq !== this.scrollPinSeq || this.disposed) return;
+        this.scrollPinFrame = 0;
+        if (this.active && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
+          this.bottom();
+        }
+        Promise.resolve().then(() => {
+          if (seq === this.scrollPinSeq) this.pinningLayout = false;
+        });
+      });
+    } else {
+      this.pinningLayout = false;
+    }
+  }
+  captureScrollState() {
+    if (!this.active || !this.scroller || this.disposed) return null;
+    const stuck = !!(this.stuck && this.mode === 'latest');
+    const scrollTop = this.scroller.scrollTop || 0;
+    if (stuck) return { stuck: true, scrollTop };
+    let anchorId = null;
+    let anchorOffset = 0;
+    let anchorInnerId = null;
+    let anchorInnerOffset = 0;
+    const list = this.list;
+    if (list && typeof this.scroller.getBoundingClientRect === 'function') {
+      const scrollerRect = this.scroller.getBoundingClientRect();
+      const scrollerTop = scrollerRect?.top;
+      if (Number.isFinite(scrollerTop)) {
+        const kids = list.children || [];
+        for (let i = 0; i < kids.length; i++) {
+          const child = kids[i];
+          const id = child?.dataset?.id;
+          if (!id || typeof child.getBoundingClientRect !== 'function') continue;
+          const r = child.getBoundingClientRect();
+          if (!r || !Number.isFinite(r.top)) continue;
+          const bottom = Number.isFinite(r.bottom) ? r.bottom : r.top;
+          if (bottom > scrollerTop) {
+            anchorId = id;
+            anchorOffset = r.top - scrollerTop;
+            const body = child._turnBody || child.querySelector?.('.chat-turn-body');
+            const innerKids = body?.children || [];
+            for (let j = 0; j < innerKids.length; j++) {
+              const inner = innerKids[j];
+              const innerId = inner?.dataset?.id;
+              if (!innerId || typeof inner.getBoundingClientRect !== 'function') continue;
+              const ir = inner.getBoundingClientRect();
+              if (!ir || !Number.isFinite(ir.top)) continue;
+              const ib = Number.isFinite(ir.bottom) ? ir.bottom : ir.top;
+              if (ib > scrollerTop) {
+                anchorInnerId = innerId;
+                anchorInnerOffset = ir.top - scrollerTop;
+                break;
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+    return { stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset };
+  }
+  restoreScrollState(saved) {
+    if (!saved || !this.active || !this.scroller || this.disposed) return;
+    if (saved.stuck) {
+      if (this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: true });
+      return;
+    }
+    this.cancelLayoutPin();
+    this.stuck = false;
+    const applyAnchor = () => {
+      if (this.disposed || !this.active || !this.scroller) return;
+      let target = null;
+      let offset = saved.anchorOffset;
+      if (saved.anchorId && this.list) {
+        const kids = this.list.children || [];
+        let direct = null;
+        for (let i = 0; i < kids.length; i++) {
+          if (kids[i]?.dataset?.id === saved.anchorId) { direct = kids[i]; break; }
+        }
+        if (direct) {
+          target = direct;
+          if (saved.anchorInnerId) {
+            const body = direct._turnBody || direct.querySelector?.('.chat-turn-body');
+            const innerKids = body?.children || [];
+            for (let i = 0; i < innerKids.length; i++) {
+              if (innerKids[i]?.dataset?.id === saved.anchorInnerId) {
+                target = innerKids[i];
+                offset = saved.anchorInnerOffset;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (target && typeof target.getBoundingClientRect === 'function' && typeof this.scroller.getBoundingClientRect === 'function') {
+        const sr = this.scroller.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        if (sr && tr && Number.isFinite(sr.top) && Number.isFinite(tr.top)) {
+          const delta = (tr.top - sr.top) - offset;
+          this.scroller.scrollTop = Math.max(0, (this.scroller.scrollTop || 0) + delta);
+        } else {
+          this.scroller.scrollTop = saved.scrollTop || 0;
+        }
+      } else {
+        this.scroller.scrollTop = saved.scrollTop || 0;
+      }
+      this.stuck = nearChatBottom(this.scroller);
+      const jumpHidden = this.stuck && this.mode === 'latest';
+      if (this.jump && this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+      this.recordScrollGeom();
+    };
+    applyAnchor();
+    if (!(this.scroller.clientHeight > 0) && typeof requestAnimationFrame === 'function') {
+      const seq = (this.scrollPinSeq = (this.scrollPinSeq || 0) + 1);
+      this.scrollPinFrame = requestAnimationFrame(() => {
+        if (seq !== this.scrollPinSeq || this.disposed || this.hasRecentUserScrollIntent()) return;
+        this.scrollPinFrame = 0;
+        applyAnchor();
+      });
+    }
+  }
+  bottom() {
+    if (this._inBottom) return;
+    this._inBottom = true;
+    try {
+      const wasStuck = this.stuck;
+      this.recordScrollGeom();
+      this.scroller.scrollTop = this.scroller.scrollHeight;
+      this.stuck = true;
+      if (this.mode === 'latest' && !this.jump.hidden) this.jump.hidden = true;
+      if (!wasStuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
+        this.schedulePoll(0);
+      }
+    } finally {
+      this._inBottom = false;
     }
   }
   async latest() {
@@ -4569,7 +4851,7 @@ export class AgentChat {
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
-    this.saveDraft(); this.disposed = true; this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
+    this.saveDraft(); this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.(); this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
     this.pruneAttachmentPreviews(true);
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();

@@ -5,6 +5,7 @@ import { chatDiffLines } from './agent-chat-model.js';
 import { resolveToolFile, readRunLabel } from './agent-chat-tools-model.js';
 import { chatImageURL } from './images-model.js';
 import { viewImage } from './images.js';
+import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 
 const DIFF_LINE_LIMIT = 200;
 function diffView(diff, saved) {
@@ -214,7 +215,7 @@ function buildToolImages(it, pane, opts) {
       }, h('span.chat-image-failed-label', '图片无法读取或已过期'));
     }
     const img = h('img', {
-      src: entry.url,
+      src: typeof mediaURL === 'function' ? mediaURL(entry.url) : entry.url,
       alt: entry.name || '图片',
       loading: 'lazy',
       decoding: 'async',
@@ -228,11 +229,13 @@ function buildToolImages(it, pane, opts) {
         openImage?.(item.file, { images: toolGallery, index: item.index });
       },
     }, img);
-    img.addEventListener('error', () => {
+    const onFail = () => {
       btn.classList.add('chat-image-failed');
       btn.title = '图片无法读取或已过期';
       btn.replaceChildren(h('span.chat-image-failed-label', '图片无法读取或已过期'));
-    }, { once: true });
+    };
+    if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, entry.url, onFail);
+    else img.addEventListener('error', onFail, { once: true });
     return btn;
   });
   const strip = h('div.chat-tool-images', { role: 'group', 'aria-label': '工具图片' }, ...tiles);

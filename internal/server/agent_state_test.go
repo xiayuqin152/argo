@@ -261,17 +261,66 @@ func TestAgentStatesThroughTheAPI(t *testing.T) {
 
 func TestCompactingAndAgentCwdInViews(t *testing.T) {
 	t.Parallel()
-	lead := model.Agent{ID: "root", Status: model.Active, Compacting: true, Cwd: "/repo/sub"}
-	snap := model.Snapshot{Agents: []model.Agent{lead, {ID: "w", ParentID: "root", Status: model.Active, Cwd: "/repo/other", Compacting: true}}}
-	if text, tone := memberNow(snap, lead, "claude", time.Now()); text != "压缩中" || tone != toneActive {
+	leadAt := time.Date(2026, 12, 10, 10, 0, 5, 0, time.UTC)
+	workerAt := time.Date(2026, 12, 10, 10, 1, 15, 0, time.UTC)
+	now := workerAt.Add(10 * time.Second)
+	lead := model.Agent{ID: "root", Status: model.Active, Compacting: true, CompactingAt: leadAt, Cwd: "/repo/sub"}
+	snap := model.Snapshot{Agents: []model.Agent{lead, {ID: "w", ParentID: "root", Status: model.Active, Cwd: "/repo/other", Compacting: true, CompactingAt: workerAt}}}
+	if text, tone := memberNow(snap, lead, "claude", now); text != "压缩中" || tone != toneActive {
 		t.Fatalf("compacting now = %q %q", text, tone)
 	}
-	v := buildTeam(model.Manifest{ID: "run", CWD: "/repo"}, "term", snap, time.Now(), "")
-	if v.CWD != "/repo/sub" || !v.Compacting {
+	v := buildTeam(model.Manifest{ID: "run", CWD: "/repo"}, "term", snap, now, "")
+	if v.CWD != "/repo/sub" || !v.Compacting || !v.CompactingAt.Equal(leadAt) {
 		t.Fatalf("team follows agent cwd/compaction: %+v", v)
 	}
-	if len(v.Members) != 1 || v.Members[0].CWD != "/repo/other" || !v.Members[0].Compacting {
+	if len(v.Members) != 1 || v.Members[0].CWD != "/repo/other" || !v.Members[0].Compacting || !v.Members[0].CompactingAt.Equal(workerAt) {
 		t.Fatalf("member cwd/compaction: %+v", v.Members)
+	}
+	card := summarize(v)
+	if !card.Compacting || !card.CompactingAt.Equal(leadAt) {
+		t.Fatalf("card compaction: %v %v", card.Compacting, card.CompactingAt)
+	}
+	detail, ok := buildMember(model.Manifest{ID: "run", CWD: "/repo"}, snap, "w")
+	if !ok || !detail.Compacting || !detail.CompactingAt.Equal(workerAt) {
+		t.Fatalf("member detail compaction: ok=%v compacting=%v compactingAt=%v", ok, detail.Compacting, detail.CompactingAt)
+	}
+	for name, val := range map[string]any{"teamView": v, "agentCard": card, "memberView": v.Members[0], "memberDetail": detail} {
+		raw, err := json.Marshal(val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"compactingAt":"2026-12-10T10:`) {
+			t.Fatalf("%s JSON missing compactingAt: %s", name, raw)
+		}
+	}
+
+	// Non-compacting views must omit compactingAt (never serialize zero time).
+	idleSnap := model.Snapshot{Agents: []model.Agent{
+		{ID: "root", Status: model.Done, Compacting: false, CompactingAt: leadAt},
+		{ID: "w", ParentID: "root", Status: model.Done, Compacting: false, CompactingAt: workerAt},
+	}}
+	iv := buildTeam(model.Manifest{ID: "run", CWD: "/repo"}, "term", idleSnap, now, "")
+	ic := summarize(iv)
+	id, _ := buildMember(model.Manifest{ID: "run", CWD: "/repo"}, idleSnap, "w")
+	for name, val := range map[string]any{"teamView": iv, "agentCard": ic, "memberView": iv.Members[0], "memberDetail": id} {
+		raw, err := json.Marshal(val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"compactingAt"`) {
+			t.Fatalf("%s JSON must omit compactingAt when not compacting: %s", name, raw)
+		}
+	}
+
+	// Reconciling a stale active member clears Compacting and CompactingAt.
+	staleSnap := model.Snapshot{Agents: []model.Agent{
+		{ID: "root", Status: model.Done, StatusAt: leadAt},
+		{ID: "w", ParentID: "root", Status: model.Active, StatusAt: leadAt, Compacting: true, CompactingAt: workerAt},
+	}}
+	staleTeam := buildTeam(model.Manifest{ID: "run", CWD: "/repo"}, "term", staleSnap, now, "")
+	reconciled := currentMembers(staleTeam.Members, staleSnap, "claude", time.Time{}, now.Add(state.ChildTTL+time.Minute))
+	if len(reconciled) != 1 || reconciled[0].Compacting || !reconciled[0].CompactingAt.IsZero() {
+		t.Fatalf("reconciled member left compacting=%v compactingAt=%v", reconciled[0].Compacting, reconciled[0].CompactingAt)
 	}
 }
 
