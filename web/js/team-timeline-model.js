@@ -310,9 +310,16 @@ export function buildTeamTimeline({
 
   const leadStart = firstTimelineMs(detail?.started, detail?.created, agent?.created);
   const leadEnded = firstTimelineMs(detail?.ended);
+  const leadStatus = detail?.status ?? agent?.status ?? '';
+  const leadState = agent?.state || detail?.state || '';
+  const leadTerminal = leadStatus === 'complete' || leadStatus === 'error' || leadStatus === 'stopped'
+    || Boolean(detail?.endReason || agent?.endReason) || detail?.exitCode != null || agent?.exitCode != null;
   const leadHasRunningChild = rows.some((m) => isRunningLifecycle(m.status, lifeById.has(m.id) ? lifeById.get(m.id) : undefined));
-  const leadLive = !Number.isFinite(leadEnded) && (agent?.state === 'working' || detail?.status === 'working' || leadHasRunningChild);
-  const leadEnd = Number.isFinite(leadEnded) ? leadEnded : (leadLive ? now : firstTimelineMs(detail?.updated, agent?.updated));
+  const leadHasRunningWorkflow = wfMetaList.some((w) => w.status === 'running');
+  const leadStatusActive = leadStatus === 'active' || leadStatus === 'working';
+  const leadOwnActive = !Number.isFinite(leadEnded) && (leadState === 'working' || (leadStatusActive && leadState !== 'done' && leadState !== 'error'));
+  const leadLive = !leadTerminal && (leadOwnActive || leadState === 'working' || leadHasRunningChild || leadHasRunningWorkflow);
+  const leadEnd = leadLive ? now : (Number.isFinite(leadEnded) ? leadEnded : firstTimelineMs(detail?.updated, agent?.updated));
   noteRange(leadStart, leadEnd, leadLive);
   for (const w of wfMetaList) noteRange(parseTimelineMs(w.started), NaN, w.status === 'running');
 
@@ -325,8 +332,9 @@ export function buildTeamTimeline({
     const live = barState === 'running';
     const startMs = firstTimelineMs(m.started, det?.started, m.task?.started);
     const endedMs = firstTimelineMs(m.ended, det?.ended, m.task?.ended);
-    const endMs = Number.isFinite(endedMs) ? endedMs : (live ? now : NaN);
-    noteRange(startMs, endMs, live);
+    const openSpan = (live && (!Number.isFinite(endedMs) || life === 'starting')) || (barState === 'waiting' && !Number.isFinite(endedMs));
+    const endMs = openSpan ? now : endedMs;
+    noteRange(startMs, endMs, openSpan);
 
     const usageObj = det?.usage || m.usage || null;
     const tok = usageTokenTotal(usageObj);
@@ -351,6 +359,7 @@ export function buildTeamTimeline({
       state,
       barState,
       live,
+      openSpan,
       startMs,
       endMs: clampedEnd,
       durationMs,
@@ -415,7 +424,7 @@ export function buildTeamTimeline({
       }
     }
     for (const it of prepared) {
-      const geom = projectBar(it.startMs, it.endMs, it.live);
+      const geom = projectBar(it.startMs, it.endMs, it.openSpan);
       const item = { ...it, ...geom };
       if (it.wfKey || it.phaseKey) {
         const wf = wfById.get(it.wfKey) || wfByName.get(it.wfKey);
@@ -438,7 +447,8 @@ export function buildTeamTimeline({
           gEnd = Math.max(gEnd, it.startMs);
         }
         if (Number.isFinite(it.endMs)) gEnd = Math.max(gEnd, it.endMs);
-        if (it.live) { gLive = true; gRun++; }
+        if (it.live) gRun++;
+        if (it.openSpan) gLive = true;
         if (it.barState === 'complete') gDone++;
       }
       const rangeText = hasRange && Number.isFinite(gStart)
@@ -451,7 +461,7 @@ export function buildTeamTimeline({
     const activeItems = [];
     const endedItems = [];
     for (const it of prepared) {
-      const geom = projectBar(it.startMs, it.endMs, it.live);
+      const geom = projectBar(it.startMs, it.endMs, it.openSpan);
       const item = { ...it, ...geom };
       if (it.live || it.barState === 'waiting' || it.barState === 'error' || it.barState === 'warn') activeItems.push(item);
       else endedItems.push(item);

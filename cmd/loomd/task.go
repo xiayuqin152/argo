@@ -288,8 +288,11 @@ func taskCommand(args []string) error {
 		}
 		return providers.RunTaskMutation(args[1])
 	case "_drain":
+		if len(args) == 2 && args[1] == "--once" {
+			return providers.DrainQueue()
+		}
 		if len(args) != 1 {
-			return usageError(errors.New("usage: argo task _drain"))
+			return usageError(errors.New("usage: argo task _drain [--once]"))
 		}
 		return providers.RunQueueWaker()
 	case "wait":

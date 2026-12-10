@@ -291,33 +291,86 @@ const (
 // counts from cwd ("" skips it).
 func agentPaths(repo, cwd string, snap model.Snapshot) ([]string, map[string]time.Time) {
 	seen := map[string]time.Time{}
+	if repo == "" {
+		return nil, seen
+	}
+	type dirRes struct {
+		path string
+		ok   bool
+	}
+	dirCache := map[string]dirRes{}
+	resolveDir := func(dir string) (string, bool) {
+		dir = filepath.Clean(dir)
+		if r, ok := dirCache[dir]; ok {
+			return r.path, r.ok
+		}
+		anc := existingDir(dir)
+		realAnc, err := filepath.EvalSymlinks(anc)
+		if err != nil {
+			dirCache[dir] = dirRes{dir, false}
+			return dir, false
+		}
+		res := realAnc
+		if anc != dir {
+			tail, err := filepath.Rel(anc, dir)
+			if err != nil || tail == ".." || strings.HasPrefix(tail, "../") {
+				dirCache[dir] = dirRes{dir, false}
+				return dir, false
+			}
+			res = filepath.Join(realAnc, tail)
+		}
+		dirCache[dir] = dirRes{res, true}
+		return res, true
+	}
+	cleanRepo := filepath.Clean(repo)
+	realRepo, repoOK := resolveDir(cleanRepo)
+	baseCWD := ""
+	if cwd != "" {
+		cleanCWD := filepath.Clean(cwd)
+		if repoOK {
+			if rc, ok := resolveDir(cleanCWD); ok {
+				baseCWD = rc
+			} else {
+				baseCWD = cleanCWD
+			}
+		} else {
+			baseCWD = cleanCWD
+		}
+	}
 	var out []string
-	realRepo, _ := filepath.EvalSymlinks(repo)
 	for _, a := range snap.Agents {
 		for _, ch := range a.Changes {
 			p := ch.Path
-			if !filepath.IsAbs(p) {
-				if cwd == "" || p == "" {
-					continue
-				}
-				p = filepath.Join(cwd, p)
+			if p == "" {
+				continue
 			}
-			for _, r := range []string{repo, realRepo} {
-				if r == "" {
+			if !filepath.IsAbs(p) {
+				if baseCWD == "" {
 					continue
 				}
-				rel, err := filepath.Rel(r, filepath.Clean(p))
-				if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
-					continue
+				p = filepath.Join(baseCWD, p)
+			}
+			cleanP := filepath.Clean(p)
+			var rel string
+			var err error
+			if repoOK {
+				if rd, ok := resolveDir(filepath.Dir(cleanP)); ok {
+					rel, err = filepath.Rel(realRepo, filepath.Join(rd, filepath.Base(cleanP)))
+				} else {
+					rel, err = filepath.Rel(cleanRepo, cleanP)
 				}
-				at, ok := seen[rel]
-				if !ok {
-					out = append(out, rel)
-				}
-				if !ok || ch.At.After(at) {
-					seen[rel] = ch.At
-				}
-				break
+			} else {
+				rel, err = filepath.Rel(cleanRepo, cleanP)
+			}
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			at, ok := seen[rel]
+			if !ok {
+				out = append(out, rel)
+			}
+			if !ok || ch.At.After(at) {
+				seen[rel] = ch.At
 			}
 		}
 	}

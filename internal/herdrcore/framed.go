@@ -251,14 +251,13 @@ func (fc *framedConn) dispatch(f rawFrame) {
 		if waiter != nil {
 			reap = waiter.reap
 			delete(fc.pending, rawID)
-		}
-		fc.pendingMu.Unlock()
-		if waiter != nil {
-			if reap {
-				go fc.reapOpenedChannel(env)
-			} else {
+			if !reap {
 				waiter.ch <- env
 			}
+		}
+		fc.pendingMu.Unlock()
+		if waiter != nil && reap {
+			go fc.reapOpenedChannel(env)
 		}
 		return
 	}

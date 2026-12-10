@@ -1128,7 +1128,11 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 	if spec.Priority, err = normalPriority(spec.Priority); err != nil {
 		return TaskMeta{}, &control.Error{Msg: "--priority: " + err.Error(), Code: control.CodeUsage}
 	}
-	if spec.Autonomy, err = capTaskAutonomy(spec.Autonomy); err != nil {
+	var cap callerCap
+	if spec.Autonomy, cap, err = capTaskAutonomyWithCap(spec.Autonomy); err != nil {
+		return TaskMeta{}, err
+	}
+	if err := checkCallerExplicitCheck(cap, spec.Check, spec.Race); err != nil {
 		return TaskMeta{}, err
 	}
 	if spec.Autonomy == "" {
@@ -1333,10 +1337,14 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 		}
 		for i := range tasks {
 			if !tasks[i].Ended() && tasks[i].Status != TaskQueued {
-				tasks[i], err = RefreshTask(tasks[i].ID)
+				fresh, err := RefreshTask(tasks[i].ID)
 				if err != nil {
-					return err
+					var incomplete taskCleanupIncompleteError
+					if !errors.As(err, &incomplete) || fresh.Ended() {
+						return err
+					}
 				}
+				tasks[i] = fresh
 			}
 		}
 		if err := recordTaskSpecParent(&t, tasks, spec); err != nil {

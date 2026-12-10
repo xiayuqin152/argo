@@ -484,12 +484,15 @@ func occupancyRevision(list []Occupant, unknown bool) string {
 // A shell with no Agent below it stays, because it is the thing occupying the
 // directory.
 func dropHostsAboveAgents(byRoot map[string][]Occupant, byPID map[int]*procid.Info) {
-	drop := map[int]bool{}
-	for _, rows := range byRoot {
+	for root, rows := range byRoot {
+		if len(rows) < 2 {
+			continue
+		}
 		inRoot := make(map[int]Occupant, len(rows))
 		for _, o := range rows {
 			inRoot[o.PID] = o
 		}
+		drop := map[int]bool{}
 		for _, o := range rows {
 			info := byPID[o.PID]
 			if info == nil {
@@ -498,8 +501,9 @@ func dropHostsAboveAgents(byRoot map[string][]Occupant, byPID map[int]*procid.In
 			for p, depth := info.PPID, 0; p > 0 && depth < 64; depth++ {
 				if ancestor, ok := inRoot[p]; ok {
 					// The shell or wrapper above an Agent, and a pure wrapper
-					// above anything, is not what the user has running.
-					if o.Agent || wrapperHost(ancestor.Command) {
+					// above anything, is not what the user has running. Never
+					// drop a live Agent that spawned another process.
+					if !ancestor.Agent && (o.Agent || wrapperHost(ancestor.Command)) {
 						drop[ancestor.PID] = true
 					}
 				}
@@ -510,8 +514,9 @@ func dropHostsAboveAgents(byRoot map[string][]Occupant, byPID map[int]*procid.In
 				p = parent.PPID
 			}
 		}
-	}
-	for root, rows := range byRoot {
+		if len(drop) == 0 {
+			continue
+		}
 		kept := rows[:0]
 		for _, o := range rows {
 			if !drop[o.PID] {

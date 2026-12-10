@@ -95,7 +95,13 @@ func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseF
 	if len(cands) == 0 {
 		return out, nil
 	}
-	others, edited := othersAround(m, dir, now)
+	var earliest time.Time
+	for _, f := range cands {
+		if earliest.IsZero() || f.At.Before(earliest) {
+			earliest = f.At
+		}
+	}
+	others, edited := othersAround(m, dir, earliest, now)
 	for _, f := range cands {
 		if !coversMerged(others, f.At) && !edited[f.Name] {
 			out.Files = append(out.Files, f)
@@ -105,29 +111,40 @@ func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseF
 	return out, nil
 }
 
-// othersAround are the busy spans of the other runs whose directory
-// overlaps dir, and the names of dir's first level their edit records name.
-// A run without native records gives no evidence of when it worked and is
-// left out (cli_more 缺口 6, as in command changes).
-func othersAround(m model.Manifest, dir string, now time.Time) ([]span, map[string]bool) {
+// othersAround are the busy spans of the other runs whose directory overlaps
+// dir or whose edit records name dir (plus unreadable runs whose wrapper may
+// have been running), and the names of dir's first level their edit records
+// name. A run without native records gives no evidence of when it worked and
+// is left out (cli_more 缺口 6, as in command changes).
+func othersAround(m model.Manifest, dir string, earliest, now time.Time) ([]span, map[string]bool) {
 	edited := map[string]bool{}
-	runs, err := store.List()
+	runs, broken, err := store.ListChecked()
 	if err != nil {
 		return []span{{time.Time{}, now.Add(busySlack)}}, edited // unknown: all time
 	}
 	var out []span
+	for _, b := range broken {
+		if s, ok := unreadableSpan(b.Run, now); ok {
+			out = append(out, s)
+		}
+	}
 	deadline := now.Add(othersWait)
 	for _, o := range runs {
-		if o.ID == m.ID || o.Demo || o.Created.After(now) || !nativeRecords(o) || !overlaps(o.CWD, dir) {
+		if o.ID == m.ID || o.Demo || o.Created.After(now) || !nativeRecords(o) {
 			continue
 		}
+		ort, ortErr := store.ReadWrapperProcess(o.ID)
+		hasORT := ortErr == nil
+		endedBefore := hasORT && ort.Exited != nil && ort.Exited.Add(busySlack).Before(earliest)
 		snap, ok := snapshotOf(o, max(time.Until(deadline), time.Millisecond))
-		out = append(out, runSpans(o, snap, ok, now)...)
 		paths, _ := agentPaths(dir, o.CWD, snap)
 		for _, p := range paths {
 			if !strings.Contains(p, "/") {
 				edited[p] = true
 			}
+		}
+		if !endedBefore && (overlaps(o.CWD, dir) || len(paths) > 0) {
+			out = append(out, runSpansWithRuntime(o, ort, hasORT, snap, ok, now)...)
 		}
 	}
 	return mergeSpans(out), edited

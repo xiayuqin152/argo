@@ -186,12 +186,15 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	scope := cliScopeIdentity{}
 	cli := req.Method == "cli.request" || req.Method == "cli.context"
 	terminalCreate := req.Method == "ui.terminal.new" || req.Method == "ui.terminal.split"
+	promote := req.Method == "terminal.promote" || req.Method == "terminal.promote.check"
+	promoteAttach := req.Method == "terminal.promote.attach"
+	reviewCall := strings.HasPrefix(req.Method, "review.")
 	claimedTask := req.Task
 	ownedTask := false
 	var target struct{ Method, Path string }
 	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
 	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics"
-	needCaller := cli || terminalCreate || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.")
+	needCaller := cli || terminalCreate || reviewCall || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.")
 	var peerTask providers.TaskPeerCap
 	if needCaller {
 		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
@@ -205,7 +208,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			req.TaskUnowned = true
 		}
 	}
-	if cli || terminalCreate {
+	if cli || terminalCreate || promote || reviewCall {
 		scope, _ = s.cliScopeIdentity(peer)
 		if !scope.agent && !scope.user {
 			var err error
@@ -233,7 +236,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		// verified explicit claims. Report reads retain their explicit-run contract.
 		req.Run, req.Terminal = "", ""
 	}
-	if cli || terminalCreate {
+	if cli || terminalCreate || promote || reviewCall {
 		// A task uses its recorded team without synthesizing the enclosing
 		// interactive lead's run/terminal.
 		if req.Run == "" && !ownedTask {
@@ -245,7 +248,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if scope.agent {
 			req.Agent = true
 		}
-		if req.Run == "" && req.Task == "" && !scope.user {
+		if req.Run == "" && !ownedTask && !scope.user && (req.Task == "" || reviewCall) {
 			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
 			// connecting process as a fallback when no scope is available.
 			peerRunChecked = true
@@ -334,7 +337,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	interactiveCap := false
 	if !isTaskMethodAllowed(req.Method) {
 		if interactiveRun == "" {
-			if !(cli || terminalCreate) {
+			if !(cli || terminalCreate || promote || reviewCall) {
 				scope, _ = s.cliScopeIdentity(peer)
 				if !scope.agent && !scope.user {
 					var scopeErr error
@@ -396,7 +399,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			}
 		}
 	}
-	if level != "" && level != providers.AutonomyFull && !isTaskMethodAllowed(req.Method) {
+	if level != "" && level != providers.AutonomyFull && !isTaskMethodAllowed(req.Method) && !(promoteAttach && interactiveCap && !ownedTask && req.Task == "") {
 		if interactiveCap {
 			return &control.Error{Msg: fmt.Sprintf("Agent %s（自主级别 %s）不能调用 %s：受限自主级别只能用 argo ui 显示内容、做只读的 review/扩展/index 查询", from, level, req.Method), Code: control.CodeFailed}
 		}
@@ -410,6 +413,19 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		// ordinary user dispatch. A task was refused above even with outer claims.
 		if req.Run != "" || s.externalPeer(peer) != nil {
 			req.Agent = true
+		}
+	}
+	if promote {
+		if !scope.user || scope.agent || ownedTask || req.Agent || req.Run != "" || req.Task != "" || req.Terminal == "" || level != "" {
+			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
+		}
+		if run, err := agentRunFromPeer(peer); err != nil {
+			return err
+		} else if run != "" {
+			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
+		}
+		if s.externalPeer(peer) != nil {
+			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
 		}
 	}
 	return nil

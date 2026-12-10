@@ -948,3 +948,54 @@ func TestRaceShareSendAfterAgainTargetsTheAgainRound(t *testing.T) {
 		t.Fatalf("share prompt lost the reference:\n%s", prompt)
 	}
 }
+
+// B23: When a later race member fails after creating its task directory but
+// before publishing meta.json, rollbackRace must not let WaitTasks abort on
+// os.ErrNotExist and leak earlier running members' worktrees and branches.
+func TestRaceRollbackCleansEarlierMembersWhenLaterMemberUnpublished(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	raceCLI(t, filepath.Join(e.dir, "dscc"), "dscc", "sleep 30", 0)
+	// Start member 0 for real with a worktree and live runner.
+	m0, err := StartTaskSpec(TaskSpec{
+		CLI: "dscc", Autonomy: AutonomyFull, Name: "rb/m0",
+		Workdir: e.repo, Prompt: "member 0", Worktree: raceBranch("rb", "m0"),
+		Race: &TaskRace{ID: "rb", Member: "m0", Members: []string{"m0", "m1"}},
+	}, e.runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate member 1 having failed after createTaskDir + prompt.md write,
+	// before writeTask published meta.json (its worktree already rolled back).
+	unpubID, unpubDir, err := createTaskDir(func() string { return "t-unpublished-m1" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unpubDir, "prompt.md"), []byte("member 1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m1 := TaskMeta{ID: unpubID}
+
+	cause := errors.New("member 1 writeTask failed")
+	rbErr := rollbackRace([]TaskMeta{m0, m1}, cause)
+	if !errors.Is(rbErr, cause) {
+		t.Fatalf("rollbackRace error = %v, want cause wrapped", rbErr)
+	}
+	if strings.Contains(rbErr.Error(), "没有结束或无法读取") || strings.Contains(rbErr.Error(), "no such file") {
+		t.Fatalf("rollbackRace failed to wait/clean published member due to unpublished member: %v", rbErr)
+	}
+	if _, err := os.Stat(m0.Worktree.Path); !os.IsNotExist(err) {
+		t.Fatalf("member 0 worktree leaked at %s: %v", m0.Worktree.Path, err)
+	}
+	if out := branchList(t, e.repo); strings.Contains(out, raceBranch("rb", "m0")) {
+		t.Fatalf("member 0 branch leaked: %q", out)
+	}
+	if _, err := os.Stat(unpubDir); !os.IsNotExist(err) {
+		t.Fatalf("unpublished member directory leaked at %s: %v", unpubDir, err)
+	}
+	if tasks, _ := ListTasks(); len(tasks) != 0 {
+		t.Fatalf("tasks leaked after rollback: %+v", tasks)
+	}
+}

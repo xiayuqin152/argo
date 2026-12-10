@@ -70,10 +70,18 @@ export function parseSpec(spec) {
   return k;
 }
 
-// 修饰键固定排序后的规范形，冲突比较用：'mod+ctrl+alt+shift+key'。
-export function canonicalSpec(spec) {
+// 修饰键固定排序后的规范形，冲突比较用。
+// Mac 保持 'mod+ctrl+alt+shift+key'；非 Mac 按 commands.js:matches() 的实际物理修饰键
+// 归一化（Mod/Ctrl 都对应 Ctrl，Mod+Ctrl 与 Ctrl+Alt/Mod+Alt 同为 ctrl+alt），
+// 避免 Ctrl+Alt 与 Mod+Ctrl 绕过冲突检测。
+export function canonicalSpec(spec, mac = true) {
   const k = parseSpec(spec);
   if (!k) return '';
+  if (!mac) {
+    const ctrl = k.mod || k.ctrl;
+    const alt = k.alt || (k.mod && k.ctrl);
+    return (ctrl ? 'ctrl+' : '') + (alt ? 'alt+' : '') + (k.shift ? 'shift+' : '') + k.key;
+  }
   return (k.mod ? 'mod+' : '') + (k.ctrl ? 'ctrl+' : '') + (k.alt ? 'alt+' : '') + (k.shift ? 'shift+' : '') + k.key;
 }
 
@@ -100,14 +108,16 @@ export function eventKeyName(code) {
 }
 
 // 捕获态里把一个真实 keydown 事件转成 spec。Mac 上 Meta→Mod，其他平台
-// Ctrl→Mod，与默认 spec 的平台映射一致。事件只有修饰键时返回 null（继续等）。
+// Ctrl→Mod、Ctrl+Alt→Mod+Ctrl（与 commands.js/keylabel.js 的平台映射一致；
+// 非 Mac 的 Meta/Super 不会被 commands.js 匹配，直接忽略）。只有修饰键时返回 null。
 export function specFromEvent(e, mac) {
   const name = eventKeyName(e.code || '');
   if (!name || !isKeyName(name.toLowerCase())) return null;
+  if (!mac && e.metaKey) return null;
   const mods = [];
   if (mac ? e.metaKey : e.ctrlKey) mods.push('Mod');
-  if (mac ? e.ctrlKey : e.metaKey) mods.push('Ctrl');
-  if (e.altKey) mods.push('Alt');
+  if (mac ? e.ctrlKey : (e.ctrlKey && e.altKey)) mods.push('Ctrl');
+  if (mac ? e.altKey : (!e.ctrlKey && e.altKey)) mods.push('Alt');
   if (e.shiftKey) mods.push('Shift');
   // 纯 Shift 组合只是大小写/符号输入，不是快捷键（validateSpec 同样拒绝）。
   if (!mods.length || mods.every((m) => m === 'Shift')) return null;
@@ -171,7 +181,7 @@ export function findConflicts(commands, overrides, mac) {
   for (const c of commands) {
     const specs = effectiveSpecs(c.defaultSpecs || [], overrides.has(c.id) ? overrides.get(c.id) : undefined, mac);
     for (const spec of specs) {
-      const canon = canonicalSpec(spec);
+      const canon = canonicalSpec(spec, mac);
       if (!canon) continue;
       if (!byKey.has(canon)) byKey.set(canon, []);
       const list = byKey.get(canon);
@@ -193,8 +203,11 @@ export function findConflicts(commands, overrides, mac) {
 //   {conflicts:[], next}                              空闲键，直接生效。
 // titles: Map(id → 标题)，只用于把冲突命令的标题带给 UI。
 export function planReassign(commands, overrides, targetId, spec, mac, titles = new Map()) {
-  const canon = canonicalSpec(spec);
-  if (mac && RESERVED_MAC_KEYS.has(canon)) return { reserved: RESERVED_MAC_KEYS.get(canon) };
+  if (mac) {
+    const macCanon = canonicalSpec(spec, true);
+    if (RESERVED_MAC_KEYS.has(macCanon)) return { reserved: RESERVED_MAC_KEYS.get(macCanon) };
+  }
+  const targetCanons = new Set(effectiveSpecs([], spec, mac).map((s) => canonicalSpec(s, mac)).filter(Boolean));
   const conflicts = [];
   const next = new Map(overrides);
   for (const c of commands) {
@@ -203,7 +216,8 @@ export function planReassign(commands, overrides, targetId, spec, mac, titles = 
     let hit = false;
     let firstLeft = null;
     for (const s of current) {
-      if (canonicalSpec(s) === canon) hit = true;
+      const sCanons = effectiveSpecs([], s, mac).map((x) => canonicalSpec(x, mac));
+      if (sCanons.some((canon) => targetCanons.has(canon))) hit = true;
       else if (firstLeft === null) firstLeft = s;
     }
     if (!hit) continue;

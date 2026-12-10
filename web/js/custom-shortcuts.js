@@ -18,10 +18,28 @@ import { toast } from './ui.js';
 const SETTING_KEY = 'customShortcuts';
 // 只列有标题、当前不隐藏的命令；内部隐藏命令不开放改键。
 const editableCommands = () => allCommands().filter((c) => c.title && !(typeof c.hidden === 'function' ? c.hidden() : c.hidden));
-const knownIds = () => new Set(editableCommands().map((c) => c.id));
+const knownIds = () => new Set(allCommands().map((c) => c.id));
 
 function storedMap(known = knownIds()) {
   return normalizeOverrides(app.settings[SETTING_KEY] || {}, known);
+}
+// 仅清洗非法值；保留动态隐藏和尚未注册命令的合法覆盖，防止跨主机或启动时丢失配置。
+function cleanStored(raw = app.settings[SETTING_KEY]) {
+  const out = new Map();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [id, spec] of Object.entries(raw)) {
+    if (spec === null) { out.set(id, null); continue; }
+    if (typeof spec === 'string' && validateSpec(spec).ok) out.set(id, spec);
+  }
+  return out;
+}
+function withPreserved(next, known = knownIds()) {
+  const merged = new Map();
+  for (const [id, spec] of cleanStored()) {
+    if (!known.has(id)) merged.set(id, spec);
+  }
+  for (const [id, spec] of next) merged.set(id, spec);
+  return merged;
 }
 // 有效键的展示文本（无键返回空串）。
 const keyText = (c) => displayKeyOf(c);
@@ -32,7 +50,7 @@ function persist(next) {
   // settings-sync 的 changedFields 能把「全部恢复默认」同步给其他窗口。
   app.settings[SETTING_KEY] = Object.fromEntries(next);
   saveSettings();
-  setOverrides(normalizeOverrides(app.settings[SETTING_KEY], knownIds()));
+  setOverrides(cleanStored());
   syncShell();
 }
 // 把当前覆盖层发给 Mac 壳重建原生菜单；旧壳或普通浏览器静默跳过。
@@ -43,14 +61,14 @@ export function syncShell() {
 // 启动或配置导入后，按存储值重建页面按键并同步壳。
 export function applyStoredShortcuts() {
   closeConflict();
-  const map = storedMap();
   const raw = app.settings[SETTING_KEY];
-  // 存储里有未知命令 id 或非法值时，清洗后写回（只在真的发生变化时）。
-  if (raw && typeof raw === 'object' && JSON.stringify(Object.fromEntries(map)) !== JSON.stringify(raw)) {
-    app.settings[SETTING_KEY] = Object.fromEntries(map);
+  const cleaned = cleanStored(raw);
+  // 存储里有非法值时清洗后写回（只在真的发生变化时）；合法的未注册或动态隐藏命令保留。
+  if (raw && typeof raw === 'object' && JSON.stringify(Object.fromEntries(cleaned)) !== JSON.stringify(raw)) {
+    app.settings[SETTING_KEY] = Object.fromEntries(cleaned);
     saveSettings();
   }
-  setOverrides(map);
+  setOverrides(cleaned);
   syncShell();
 }
 
@@ -59,7 +77,7 @@ export function applyStoredShortcuts() {
 bus.on('settings-external', ({ keys } = {}) => {
   if (Array.isArray(keys) && keys.includes(SETTING_KEY)) {
     closeConflict();
-    setOverrides(storedMap());
+    setOverrides(cleanStored());
     syncShell();
   }
 });
@@ -67,9 +85,8 @@ bus.on('settings-external', ({ keys } = {}) => {
 window.addEventListener('loom:native', (e) => {
   const d = e.detail;
   if (d?.type !== 'shortcutOverrides' || !d.overrides || typeof d.overrides !== 'object') return;
-  const known = knownIds();
-  const incoming = normalizeOverrides(d.overrides, known);
-  const current = storedMap(known);
+  const incoming = cleanStored(d.overrides);
+  const current = cleanStored();
   const same = incoming.size === current.size && [...incoming].every(([id, spec]) => current.get(id) === spec);
   if (same) return;
   closeConflict();
@@ -186,9 +203,9 @@ function renderHint(id, text) {
   if (chip) chip.textContent = text;
 }
 function finishCapture(id, spec, event) {
-  const commands = editableCommands();
+  const commands = allCommands();
   const known = new Set(commands.map((c) => c.id));
-  const titles = new Map(commands.map((c) => [c.id, c.title]));
+  const titles = new Map(commands.map((c) => [c.id, c.title || c.id]));
   const plan = planReassign(commands.map((c) => ({ id: c.id, defaultSpecs: defaultSpecOf(c.id) })), storedMap(known), id, spec, isMac, titles);
   captureAbort?.();
   captureAbort = null;
@@ -199,12 +216,13 @@ function finishCapture(id, spec, event) {
     toast(`macOS 已把 ${keyLabel(spec)} 留给「${plan.reserved}」，不能绑定给 Argo 命令`, 'warn');
     return;
   }
+  const next = withPreserved(plan.next, known);
   if (plan.conflicts.length) {
     renderMounted();
-    askConflict(id, spec, plan);
+    askConflict(id, spec, { ...plan, next });
     return;
   }
-  persist(plan.next);
+  persist(next);
   renderMounted();
 }
 // 冲突选择用贴在行内的弹层（不是屏幕中央的模态框）：说清谁占着这个键，
@@ -247,13 +265,13 @@ function askConflict(id, spec, plan) {
 
 // ---------- 单行操作 ----------
 function clearOne(id) {
-  const next = storedMap();
+  const next = cleanStored();
   next.set(id, null);
   persist(next);
   renderMounted();
 }
 function resetOne(id) {
-  const next = storedMap();
+  const next = cleanStored();
   next.delete(id);
   persist(next);
   renderMounted();
@@ -305,9 +323,11 @@ function fill(box) {
   if (mounted && mounted !== box && (capturingId || repeatAbort)) cancelCapture();
   mounted = box;
   const commands = editableCommands();
-  const known = new Set(commands.map((c) => c.id));
+  const all = allCommands();
+  const known = new Set(all.map((c) => c.id));
   const stored = storedMap(known);
-  const conflicts = findConflicts(commands.map((c) => ({ id: c.id, defaultSpecs: defaultSpecOf(c.id) })), stored, isMac);
+  const allStored = cleanStored();
+  const conflicts = findConflicts(all.map((c) => ({ id: c.id, defaultSpecs: defaultSpecOf(c.id) })), stored, isMac);
   const conflictIds = new Set();
   for (const ids of conflicts.values()) for (const cid of ids) conflictIds.add(cid);
   const groups = new Map();
@@ -319,7 +339,7 @@ function fill(box) {
   const ordered = [];
   for (const list of groups.values()) for (const c of list) ordered.push(c);
   const shellNoteOn = inNativeShell() && !shellHas(SHELL_CAP.shortcutOverrides);
-  const resetAllDisabled = stored.size === 0;
+  const resetAllDisabled = allStored.size === 0;
 
   const canPatch = !!mountedState
     && mountedState.box === box

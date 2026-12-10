@@ -164,6 +164,30 @@ public enum MacCapPolicyEngine {
         }
         return next
     }
+
+    /// Re-validates every required capability against the live policy after
+    /// `ask(...)` returns (so narrowing a capability to `.off` or `.ask` while
+    /// a non-modal approval card is visible refuses execution).
+    public static func revalidateAfterAsk(
+        needs: [MacCapability],
+        asked: [MacCapability],
+        policy: MacCapHostPolicy,
+        session: MacCapSessionGrants,
+        caller: String
+    ) -> MacCapError? {
+        guard policy.enabled else { return MacCapError(.aborted, "Mac 能力已关闭") }
+        for need in needs {
+            switch decide(need, policy: policy, session: session, caller: caller) {
+            case .deny(let error):
+                return error
+            case .ask where !asked.contains(need):
+                return MacCapError(.aborted, "「\(need.title)」授权已收紧，请重试")
+            case .ask, .allow:
+                break
+            }
+        }
+        return nil
+    }
 }
 
 /// The per-host policy in UserDefaults (`loom.maccap.<host>`). A stored value

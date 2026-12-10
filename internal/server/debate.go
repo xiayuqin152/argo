@@ -225,12 +225,10 @@ func (h *debateHub) sideGone(d debate.Debate, role string, now time.Time) {
 		h.setHeld(d.ID, roleName(role)+"的终端暂时读不到，正在等它恢复")
 		return
 	}
-	h.clearGone(d.ID)
-	h.setHeld(d.ID, "")
-	if out := d.Awaiting(); out != nil && d.Side(out.To).Run != "" {
-		if err := h.dropQueued(d.Side(out.To).Run, d.Marker(out.Seq)); err != nil {
-			h.setHeld(d.ID, "撤回消息失败："+err.Error())
-			return
+	var dropErr error
+	if d.Status != debate.StatusStopped {
+		if out := d.Awaiting(); out != nil && d.Side(out.To).Run != "" {
+			dropErr = h.dropQueued(d.Side(out.To).Run, d.Marker(out.Seq))
 		}
 	}
 	if _, err := h.store.Update(d.ID, func(x *debate.Debate) error {
@@ -245,11 +243,19 @@ func (h *debateHub) sideGone(d debate.Debate, role string, now time.Time) {
 		}
 		x.Status = debate.StatusInterrupted
 		x.Notice = roleName(role) + "的终端已关闭、CLI 已退出或原会话已切换，对抗审阅中断；已有的争议清单保留"
-		x.Say(now, "中断：%s不在了", roleName(role))
+		if dropErr != nil {
+			x.Notice += "（撤回排队消息失败：" + dropErr.Error() + "）"
+			x.Say(now, "中断：%s不在了（撤回排队消息失败：%v）", roleName(role), dropErr)
+		} else {
+			x.Say(now, "中断：%s不在了", roleName(role))
+		}
 		return nil
 	}); err != nil {
 		h.setHeld(d.ID, "保存失败："+err.Error())
+		return
 	}
+	h.clearGone(d.ID)
+	h.setHeld(d.ID, "")
 }
 
 func (h *debateHub) advance(ctx context.Context, d debate.Debate, now time.Time) error {
@@ -378,11 +384,12 @@ func (h *debateHub) process(d debate.Debate, o debate.Out, text string, now time
 func (h *debateHub) finish(d debate.Debate, reason, detail string, now time.Time) error {
 	h.watchTokens(d, now, true)
 	// The relay still waiting in a managed side's queue goes with it.
+	// If withdrawing fails (e.g. corrupt queue.json), still transition to
+	// StatusStopped: queueHold blocks delivery once stopped is persisted.
+	var dropErr error
 	if o := d.Awaiting(); o != nil {
 		if side := d.Side(o.To); side.Run != "" {
-			if err := h.dropQueued(side.Run, d.Marker(o.Seq)); err != nil {
-				return err
-			}
+			dropErr = h.dropQueued(side.Run, d.Marker(o.Seq))
 		}
 	}
 	_, err := h.store.Update(d.ID, func(x *debate.Debate) error {
@@ -395,6 +402,15 @@ func (h *debateHub) finish(d debate.Debate, reason, detail string, now time.Time
 			if !x.Outs[i].Sent {
 				x.Outs[i].Sent, x.Outs[i].Done, x.Outs[i].Text = true, true, ""
 			}
+		}
+		if dropErr != nil {
+			msg := "撤回排队消息失败：" + dropErr.Error()
+			if x.Notice == "" {
+				x.Notice = msg
+			} else {
+				x.Notice += "（" + msg + "）"
+			}
+			x.Say(now, "撤回排队消息失败：%v", dropErr)
 		}
 		return nil
 	})

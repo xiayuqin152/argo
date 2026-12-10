@@ -34,6 +34,9 @@ func isolate(t *testing.T) string {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_AUTHOR_NAME", "t")
@@ -414,6 +417,103 @@ func TestRelocate(t *testing.T) {
 	}
 	if _, _, ok := Relocate([]string{"a", "b", "y", "c"}, note); ok {
 		t.Fatal("should be outdated")
+	}
+}
+
+func TestRelocateBlankLinesAndPersistence(t *testing.T) {
+	// 1. Multi-line selection ending on a blank line ("foo\n").
+	trailing := Note{StartLine: 1, EndLine: 2, Side: SideNew, Anchor: Anchor{Before: []string{}, Selected: "foo\n", After: []string{"bar"}}}
+	if s, e, ok := Relocate([]string{"foo", "", "bar"}, trailing); !ok || s != 1 || e != 2 {
+		t.Fatalf("trailing blank unchanged: got (%d,%d,%v), want (1,2,true)", s, e, ok)
+	}
+	if s, e, ok := Relocate([]string{"x", "y", "foo", "", "bar"}, trailing); !ok || s != 3 || e != 4 {
+		t.Fatalf("trailing blank shifted: got (%d,%d,%v), want (3,4,true)", s, e, ok)
+	}
+	if _, _, ok := Relocate([]string{"foo", "edited", "bar"}, trailing); ok {
+		t.Fatal("trailing blank edited must be outdated")
+	}
+	if _, _, ok := Relocate([]string{}, trailing); ok {
+		t.Fatal("trailing blank on deleted file must be outdated")
+	}
+
+	// Two blank lines selected ("\n").
+	twoBlanks := Note{StartLine: 2, EndLine: 3, Side: SideNew, Anchor: Anchor{Before: []string{"a"}, Selected: "\n", After: []string{"b"}}}
+	if s, e, ok := Relocate([]string{"a", "", "", "b"}, twoBlanks); !ok || s != 2 || e != 3 {
+		t.Fatalf("two blanks unchanged: got (%d,%d,%v), want (2,3,true)", s, e, ok)
+	}
+	if _, _, ok := Relocate([]string{"a", "", "b"}, twoBlanks); ok {
+		t.Fatal("two blanks shrunk to one must be outdated")
+	}
+
+	// 2. Single-line selection on a blank line (Selected == "").
+	blank := Note{StartLine: 2, EndLine: 2, Side: SideNew, Anchor: Anchor{Before: []string{"a"}, Selected: "", After: []string{"b"}}}
+	if s, e, ok := Relocate([]string{"a", "", "b"}, blank); !ok || s != 2 || e != 2 {
+		t.Fatalf("single blank unchanged: got (%d,%d,%v), want (2,2,true)", s, e, ok)
+	}
+	if s, e, ok := Relocate([]string{"x", "y", "", "z", "a", "", "b"}, blank); !ok || s != 6 || e != 6 {
+		t.Fatalf("single blank shifted with context: got (%d,%d,%v), want (6,6,true)", s, e, ok)
+	}
+	if _, _, ok := Relocate([]string{"a", "nonblank", "b"}, blank); ok {
+		t.Fatal("single blank rewritten without blank lines must be outdated")
+	}
+	if _, _, ok := Relocate([]string{}, blank); ok {
+		t.Fatal("single blank on deleted file must be outdated")
+	}
+
+	// Invalid bounds fail closed.
+	if _, _, ok := Relocate([]string{"a"}, Note{StartLine: 0, EndLine: 0}); ok {
+		t.Fatal("StartLine < 1 must not match")
+	}
+
+	// 3. HTTP GET /api/review/notes (Notes.relocate persistence) and AskText.
+	e := newTestEnv(t)
+	app := filepath.Join(e.repo, "src/app.go")
+	write(t, app, "package app\n\nfunc A() {}\n")
+
+	var nMulti, nBlank Note
+	if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+		"ws": e.ws.ID, "repo": e.repo, "path": "src/app.go", "startLine": 1, "endLine": 2, "body": "multi",
+	}, &nMulti); code != http.StatusCreated {
+		t.Fatalf("create multi note: %d", code)
+	}
+	if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+		"ws": e.ws.ID, "repo": e.repo, "path": "src/app.go", "startLine": 2, "endLine": 2, "body": "blank",
+	}, &nBlank); code != http.StatusCreated {
+		t.Fatalf("create blank note: %d", code)
+	}
+
+	// AskText must preserve trailing blank line in Code block.
+	if ask := AskText(nMulti); !strings.Contains(ask, "Code:\n```\npackage app\n\n```\n") {
+		t.Fatalf("AskText dropped trailing blank line:\n%s", ask)
+	}
+
+	var list []Note
+	if code := e.do(t, "GET", "/api/review/notes?"+q("ws", e.ws.ID, "repo", e.repo), nil, &list); code != 200 || len(list) != 2 {
+		t.Fatalf("list notes unchanged: %d %+v", code, list)
+	}
+	byID := map[string]Note{}
+	for _, n := range list {
+		byID[n.ID] = n
+	}
+	if got := byID[nMulti.ID]; got.StartLine != 1 || got.EndLine != 2 || got.Outdated {
+		t.Fatalf("multi note corrupted on read: %+v", got)
+	}
+	if got := byID[nBlank.ID]; got.StartLine != 2 || got.EndLine != 2 || got.Outdated {
+		t.Fatalf("blank note corrupted on read: %+v", got)
+	}
+
+	// Delete the file: both notes must become Outdated.
+	if err := os.Remove(app); err != nil {
+		t.Fatal(err)
+	}
+	list = nil
+	if code := e.do(t, "GET", "/api/review/notes?"+q("ws", e.ws.ID, "repo", e.repo), nil, &list); code != 200 || len(list) != 2 {
+		t.Fatalf("list notes deleted: %d %+v", code, list)
+	}
+	for _, n := range list {
+		if !n.Outdated {
+			t.Fatalf("note %s not marked outdated after file delete: %+v", n.ID, n)
+		}
 	}
 }
 

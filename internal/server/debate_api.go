@@ -350,10 +350,21 @@ func (s *Server) putDebateBrief(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.debates.lock(d.ID)()
-	if out := d.Awaiting(); out != nil && out.Kind == debate.OutBrief && d.Author.Run != "" {
-		if err := s.debates.dropQueued(d.Author.Run, d.Marker(out.Seq)); err != nil {
-			debateFail(w, err)
-			return
+	d, ok = s.debates.store.Get(d.ID)
+	if !ok {
+		debateFail(w, debate.ErrNotFound)
+		return
+	}
+	if d.Status != debate.StatusBriefing && d.Status != debate.StatusBriefReady {
+		debateFail(w, debateConflict("简报只能在审阅方启动前修改"))
+		return
+	}
+	if d.Status == debate.StatusBriefing && d.Author.Run != "" {
+		if out := d.Awaiting(); out != nil && out.Kind == debate.OutBrief {
+			if err := s.debates.dropQueued(d.Author.Run, d.Marker(out.Seq)); err != nil {
+				debateFail(w, err)
+				return
+			}
 		}
 	}
 	now := time.Now()

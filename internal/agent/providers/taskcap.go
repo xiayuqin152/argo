@@ -60,6 +60,8 @@ type taskCapEntry struct {
 	id                string // meta.ID (may differ from dirID or be "" if corrupt)
 	autonomy          string
 	ended             bool
+	checkActive       bool
+	checkConfirmable  bool
 	pid               int
 	processStart      string
 	runnerPID         int
@@ -73,6 +75,29 @@ type taskCapEntry struct {
 	warningOrRO       bool
 	absent            bool
 	brokenErr         error
+}
+
+// taskCheckPIDAncestryActive reports an ended reported_done task whose runner
+// is still live for an unsettled Argo check. On hosts without systemd user
+// scopes, keeping RunnerPID indexed during checks keeps PID-ancestry autonomy
+// caps and L3 delegation limits intact even if the check unsets LOOM_TASK_ID.
+func taskCheckPIDAncestryActive(t TaskMeta) bool {
+	return t.Ended() && t.Outcome == OutcomeReportedDone &&
+		t.RunnerPID > 0 && t.RunnerStart != "" && CheckInProgress(t)
+}
+
+// taskCheckConfirmable reports an ended reported_done task whose repo/role
+// default check can still be confirmed (or retried after a crashed confirmed
+// runner). Keeping such entries in taskCapIndex.reprobe ensures an in-place
+// ConfirmTaskCheck meta.json update re-indexes the new _check RunnerPID on
+// hosts without systemd user scopes.
+func taskCheckConfirmable(t TaskMeta) bool {
+	c := t.CheckSpec
+	return t.Ended() && t.Outcome == OutcomeReportedDone &&
+		t.Race == nil && c != nil && c.Command != "" &&
+		(c.Source == CheckSourceRepo || c.Source == CheckSourceRole) &&
+		!tierRunsCommands(t.Autonomy) &&
+		(t.Check == nil || t.Check.State == checkRunning)
 }
 
 func (e taskCapEntry) toOwnerMeta() TaskMeta {
@@ -203,7 +228,7 @@ func (idx *taskCapIndex) unindexEntryLocked(e taskCapEntry) {
 			idx.byMetaID[e.id] = next
 		}
 	}
-	if !e.ended && !e.absent && e.brokenErr == nil {
+	if (!e.ended || e.checkActive) && !e.absent && e.brokenErr == nil {
 		for _, p := range [3]int{e.pid, e.runnerPID, e.processOwnerPID} {
 			if p <= 0 {
 				continue
@@ -227,7 +252,7 @@ func (idx *taskCapIndex) indexEntryLocked(e taskCapEntry) {
 		}
 		idx.byMetaID[e.id] = appendUniqueStr(idx.byMetaID[e.id], e.dirID)
 	}
-	if !e.ended {
+	if !e.ended || e.checkActive {
 		if idx.activeByPID == nil {
 			idx.activeByPID = map[int][]string{}
 		}
@@ -320,9 +345,21 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 		stamp = taskFileStamp(info)
 		outsideTick = now.Sub(info.ModTime()) >= taskMetaMtimeGuard && now.Sub(taskMetaCtime(info)) >= taskMetaMtimeGuard
 		if hasPrev && !prev.absent && prev.brokenErr == nil && !prev.warningOrRO && prev.stamp != "" && prev.stamp == stamp && outsideTick {
+			if prev.ended && prev.checkActive {
+				if prev.runnerPID <= 0 || prev.runnerStart == "" || !taskProcessAlive(prev.runnerPID) || ProcessStart(prev.runnerPID) != prev.runnerStart {
+					settled := prev
+					settled.checkActive = false
+					settled.runnerPID = 0
+					settled.runnerStart = ""
+					return taskCapProbeResult{
+						entry:       settled,
+						keepReprobe: settled.checkConfirmable,
+					}
+				}
+			}
 			return taskCapProbeResult{
 				entry:       prev,
-				keepReprobe: !prev.ended,
+				keepReprobe: !prev.ended || prev.checkActive || prev.checkConfirmable,
 			}
 		}
 	}
@@ -342,19 +379,23 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 	}
 
 	ended := t.Ended()
+	checkActive := taskCheckPIDAncestryActive(t)
+	checkConfirmable := taskCheckConfirmable(t)
 	warnOrRO := doc.Warning != nil || doc.ReadOnly
 	cachedStamp := ""
 	if regular && outsideTick {
 		cachedStamp = stamp
 	}
 	entry := taskCapEntry{
-		dirID:       dirID,
-		id:          t.ID,
-		autonomy:    t.Autonomy,
-		ended:       ended,
-		run:         t.Run,
-		stamp:       cachedStamp,
-		warningOrRO: warnOrRO,
+		dirID:            dirID,
+		id:               t.ID,
+		autonomy:         t.Autonomy,
+		ended:            ended,
+		checkActive:      checkActive,
+		checkConfirmable: checkConfirmable,
+		run:              t.Run,
+		stamp:            cachedStamp,
+		warningOrRO:      warnOrRO,
 	}
 	if !ended {
 		entry.pid = t.PID
@@ -363,12 +404,15 @@ func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly b
 		entry.runnerStart = t.RunnerStart
 		entry.processOwnerPID = t.ProcessOwnerPID
 		entry.processOwnerStart = t.ProcessOwnerStart
+	} else if checkActive {
+		entry.runnerPID = t.RunnerPID
+		entry.runnerStart = t.RunnerStart
 	}
 	if t.Level != nil {
 		entry.hasLevel = true
 		entry.level = *t.Level
 	}
-	keepReprobe := !ended || warnOrRO || !regular || !outsideTick
+	keepReprobe := !ended || checkActive || checkConfirmable || warnOrRO || !regular || !outsideTick
 	return taskCapProbeResult{
 		entry:       entry,
 		keepReprobe: keepReprobe,
@@ -601,7 +645,7 @@ func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []task
 		if a.start != "" {
 			for _, dirID := range idx.activeByPID[a.pid] {
 				e, ok := idx.entries[dirID]
-				if !ok || e.ended || e.absent || e.brokenErr != nil {
+				if !ok || (e.ended && !e.checkActive) || e.absent || e.brokenErr != nil {
 					continue
 				}
 				if e.pid == a.pid && e.processStart == a.start ||
@@ -797,6 +841,8 @@ func taskProcessOwners(pid int, tasks []TaskMeta) []taskProcessOwner {
 			if task.ProcessOwnerPID > 0 && task.ProcessOwnerStart != "" {
 				byPID[task.ProcessOwnerPID] = append(byPID[task.ProcessOwnerPID], task)
 			}
+		} else if taskCheckPIDAncestryActive(task) {
+			byPID[task.RunnerPID] = append(byPID[task.RunnerPID], task)
 		}
 	}
 	var owners []taskProcessOwner
@@ -816,8 +862,9 @@ func taskProcessOwners(pid int, tasks []TaskMeta) []taskProcessOwner {
 		info, ok := procid.StatMeta(pid)
 		if ok && info.Start != "" {
 			for _, task := range byPID[pid] {
-				if task.PID == pid && task.ProcessStart == info.Start || task.RunnerPID == pid && task.RunnerStart == info.Start ||
-					task.ProcessOwnerPID == pid && task.ProcessOwnerStart == info.Start {
+				if (!task.Ended() && (task.PID == pid && task.ProcessStart == info.Start ||
+					task.ProcessOwnerPID == pid && task.ProcessOwnerStart == info.Start)) ||
+					task.RunnerPID == pid && task.RunnerStart == info.Start {
 					add(task, pid)
 				}
 			}
@@ -959,7 +1006,7 @@ func brokenCallerError(peer int, broken []taskReadProblem) error {
 	}
 	for _, p := range ancestors {
 		scoped, runner := cgroupTask(p.PID), ""
-		if len(p.Argv) >= 4 && p.Argv[1] == "task" && p.Argv[2] == "_run" {
+		if len(p.Argv) >= 4 && p.Argv[1] == "task" && (p.Argv[2] == "_run" || p.Argv[2] == "_check") {
 			runner = p.Argv[3] // restrictive evidence only, as for _agent above
 		}
 		if len(p.Argv) == 3 && p.Argv[1] == taskProcessOwnerArg {
@@ -1090,16 +1137,23 @@ func TaskRunIdentity(peer int, explicit, claimed string) (string, error) {
 	return explicit, nil
 }
 
-// capTaskAutonomy applies callerTaskCap to a requested level: an unspecified
-// level takes the caller's, one with any capability the caller lacks is
-// refused (BG78-01: workspace from workspace-shell adds sub-agents).
-func capTaskAutonomy(requested string) (string, error) {
+type callerCap struct {
+	limit     string
+	from      string
+	fromAgent bool
+}
+
+// capTaskAutonomyWithCap applies callerTaskCap to a requested level and returns
+// the resolved caller cap so callers can also gate explicit --check commands
+// without re-walking process ancestry.
+func capTaskAutonomyWithCap(requested string) (string, callerCap, error) {
 	limit, from, fromAgent, err := callerTaskCap()
+	c := callerCap{limit: limit, from: from, fromAgent: fromAgent}
 	if err != nil || limit == "" {
-		return requested, err
+		return requested, c, err
 	}
 	if requested == "" {
-		return limit, nil
+		return limit, c, nil
 	}
 	if !autonomyWithin(requested, limit) {
 		hint := "--autonomy " + limit
@@ -1107,11 +1161,40 @@ func capTaskAutonomy(requested string) (string, error) {
 			hint += " 或 readonly"
 		}
 		if fromAgent {
-			return "", fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能派出或续跑自主级别 %s 的任务：它多出%s；改用 %s", from, limit, requested, autonomyExtra(requested, limit), hint)
+			return "", c, fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能派出或续跑自主级别 %s 的任务：它多出%s；改用 %s", from, limit, requested, autonomyExtra(requested, limit), hint)
 		}
-		return "", fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能派出或续跑自主级别 %s 的任务：它多出%s；改用 %s", from, limit, requested, autonomyExtra(requested, limit), hint)
+		return "", c, fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能派出或续跑自主级别 %s 的任务：它多出%s；改用 %s", from, limit, requested, autonomyExtra(requested, limit), hint)
 	}
-	return requested, nil
+	return requested, c, nil
+}
+
+// capTaskAutonomy applies callerTaskCap to a requested level: an unspecified
+// level takes the caller's, one with any capability the caller lacks is
+// refused (BG78-01: workspace from workspace-shell adds sub-agents).
+func capTaskAutonomy(requested string) (string, error) {
+	level, _, err := capTaskAutonomyWithCap(requested)
+	return level, err
+}
+
+// checkCallerExplicitCheck prevents a capped worker or restricted interactive
+// Agent from running arbitrary unsandboxed host commands through an explicit
+// --check (CheckSourceTask) or race --check. Explicit opt-out (--check ""),
+// omitted --check, and inherited repo/role defaults remain allowed and stay
+// governed by D76 (CheckAwaitsConfirm / checkSandboxed).
+func checkCallerExplicitCheck(c callerCap, check *TaskCheckSpec, race *TaskRace) error {
+	if c.limit == "" || c.limit == AutonomyFull {
+		return nil
+	}
+	explicitTaskCheck := check != nil && strings.TrimSpace(check.Command) != "" &&
+		check.Source != CheckSourceRepo && check.Source != CheckSourceRole
+	explicitRaceCheck := race != nil && strings.TrimSpace(race.Check) != ""
+	if !explicitTaskCheck && !explicitRaceCheck {
+		return nil
+	}
+	if c.fromAgent {
+		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能通过 --check 运行自定义复核命令；去掉 --check，或由用户自行确认仓库/角色默认复核", c.from, c.limit)
+	}
+	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能通过 --check 运行自定义复核命令；去掉 --check，或由用户自行确认仓库/角色默认复核", c.from, c.limit)
 }
 
 // taskIdentityEnvironment sets LOOM_TASK_ID for a task's CLI, replacing one

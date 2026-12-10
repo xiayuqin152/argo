@@ -577,3 +577,144 @@ func TestContinuationRefusedWhileMemberCheckRuns(t *testing.T) {
 		t.Fatalf("a finished check still blocked continuation: %v", err)
 	}
 }
+
+// B22: RemoveTaskWorktree must refuse deleting a shared checkout while any
+// sibling/successor task sharing that path is queued/starting/running or has
+// an in-progress --check, even when --force / --ignore-occupants are set and
+// even when ignored files exist.
+func TestTaskWorktreeRemoveRefusesLiveOrCheckingSibling(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	rec := e.fixtureRace(t, "b22wt", "alpha", "beta")
+	alpha := rec.Members[0]
+	orig, err := ReadTask(alpha.Task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Merge alpha into main so requireMerged passes and only sibling occupancy decides.
+	gitFixture(t, e.repo, "merge", "--no-ff", "-m", "merge alpha", alpha.Branch)
+	// Add a gitignored file so we also verify sibling refusal takes precedence over IgnoredFilesError.
+	if err := os.WriteFile(filepath.Join(alpha.Path, ".gitignore"), []byte("*.ign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, alpha.Path, "add", ".gitignore")
+	gitFixture(t, alpha.Path, "commit", "-qm", "add gitignore")
+	gitFixture(t, e.repo, "merge", "--no-ff", "-m", "merge gitignore", alpha.Branch)
+	if err := os.WriteFile(filepath.Join(alpha.Path, "cache.ign"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Queued successor sharing the worktree blocks RemoveTaskWorktree with
+	// both zero options (never masked as IgnoredFilesError) and Force+IgnoreOccupants.
+	succ := TaskMeta{
+		ID: "b22-succ", ProtocolVersion: TaskProtocolVersion,
+		CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC", Autonomy: AutonomyFull,
+		Workdir: alpha.Path, Worktree: orig.Worktree, Prev: orig.ID,
+		Status: TaskQueued, Created: time.Now().UTC(),
+	}
+	writeTaskFixture(t, succ, "follow up")
+	if _, err := RemoveTaskWorktree(orig.ID, RemoveOptions{}); err == nil {
+		t.Fatal("RemoveTaskWorktree deleted checkout under queued successor")
+	} else {
+		var ie *IgnoredFilesError
+		if errors.As(err, &ie) {
+			t.Fatalf("queued sibling refusal was masked as IgnoredFilesError: %v", err)
+		}
+		if !strings.Contains(err.Error(), "b22-succ") {
+			t.Fatalf("queued sibling error should name b22-succ: %v", err)
+		}
+	}
+	if _, err := RemoveTaskWorktree(orig.ID, RemoveOptions{Force: true, IgnoreOccupants: true, IgnoreProtection: true}); err == nil || !strings.Contains(err.Error(), "b22-succ") {
+		t.Fatalf("RemoveTaskWorktree --force bypassed queued sibling: %v", err)
+	}
+
+	// (b) Ended successor with a queued/running --check blocks RemoveTaskWorktree with ErrCheckRunning.
+	done := time.Now().UTC()
+	succ.Status, succ.Finished, succ.Outcome = TaskDone, &done, OutcomeReportedDone
+	succ.RunnerPID, succ.RunnerStart = os.Getpid(), ProcessStart(os.Getpid())
+	succ.CheckSpec = &TaskCheckSpec{Command: "make test", Source: CheckSourceTask}
+	succ.Check = &TaskCheck{Command: "make test", State: checkRunning, Queued: &done}
+	succ.Coordination = &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true}
+	succ.Report = &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: "make test", OK: true}}}
+	if err := writeTask(succ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveTaskWorktree(orig.ID, RemoveOptions{Force: true, IgnoreOccupants: true, IgnoreProtection: true}); !errors.Is(err, ErrCheckRunning) {
+		t.Fatalf("RemoveTaskWorktree during sibling queued check = %v, want ErrCheckRunning", err)
+	}
+
+	// (c) Once the sibling check settles, RemoveTaskWorktree --force succeeds.
+	succ.Check.State = checkPassed
+	if err := writeTask(succ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveTaskWorktree(orig.ID, RemoveOptions{Force: true}); err != nil {
+		t.Fatalf("RemoveTaskWorktree after sibling check settled: %v", err)
+	}
+}
+
+// B22: PickRaceInto (and checkRaceMerge) must refuse when a loser or winner
+// has an ended successor whose --check is still queued or running, and
+// removeTaskWorktree must re-check under LockWorktreeMutation against a
+// late-published sibling task.
+func TestRacePickRefusesLoserOrWinnerWithCheckingSuccessor(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	rec := e.fixtureRace(t, "b22pick", "alpha", "beta")
+	alpha := rec.Members[0]
+	beta := rec.Members[1]
+	origAlpha, err := ReadTask(alpha.Task)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := time.Now().UTC()
+	checkingSucc := TaskMeta{
+		ID: "alpha-succ-chk", ProtocolVersion: TaskProtocolVersion,
+		CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC", Autonomy: AutonomyFull,
+		Workdir: alpha.Path, Worktree: origAlpha.Worktree, Prev: origAlpha.ID,
+		Status: TaskDone, Finished: &done, Outcome: OutcomeReportedDone, Created: done,
+		RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
+		CheckSpec:    &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:        &TaskCheck{Command: "make test", State: checkRunning, Queued: &done},
+		Coordination: &TaskCoordination{Messages: []TaskMessage{}, NativeComplete: true},
+		Report:       &TaskReport{Status: "done", Summary: "ok", Verified: []VerifiedStep{{Cmd: "make test", OK: true}}},
+	}
+	writeTaskFixture(t, checkingSucc, "follow up")
+
+	// Pick beta -> loser alpha has checking successor -> must refuse before changing race state.
+	mustRefuse(t, e, rec, "beta", false, "conflict", "alpha-succ-chk")
+	if _, err := os.Stat(alpha.Path); err != nil {
+		t.Fatalf("loser worktree removed despite checking successor: %v", err)
+	}
+
+	// Pick alpha with --merge -> winner alpha has checking successor -> checkRaceMerge must refuse.
+	mustRefuse(t, e, rec, "alpha", true, "conflict", "alpha-succ-chk")
+
+	// Settle alpha's successor check, then verify direct removeTaskWorktree still
+	// refuses when a brand-new queued sibling exists right before LockWorktreeMutation.
+	checkingSucc.Check.State = checkPassed
+	if err := writeTask(checkingSucc); err != nil {
+		t.Fatal(err)
+	}
+	origBeta, err := ReadTask(beta.Task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTaskFixture(t, TaskMeta{
+		ID: "beta-late-succ", ProtocolVersion: TaskProtocolVersion,
+		CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC", Autonomy: AutonomyFull,
+		Workdir: beta.Path, Worktree: origBeta.Worktree, Prev: origBeta.ID,
+		Status: TaskQueued, Created: time.Now().UTC(),
+	}, "late successor")
+	if _, err := removeTaskWorktree(beta.Task, false, RemoveOptions{Force: true, IgnoreOccupants: true}); err == nil || !strings.Contains(err.Error(), "beta-late-succ") {
+		t.Fatalf("removeTaskWorktree bypassed late queued sibling: %v", err)
+	}
+	if _, err := os.Stat(beta.Path); err != nil {
+		t.Fatalf("beta worktree deleted out from under late queued sibling: %v", err)
+	}
+}

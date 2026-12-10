@@ -49,6 +49,7 @@ type ptySession interface {
 	Wait() int
 	Hangup(pid int, exited <-chan struct{}, fgDone <-chan struct{}) <-chan struct{}
 	OnRename(title string)
+	OnAttachAgent(run, launch string) error
 	OnReleaseAgent()
 	Close() error
 }
@@ -302,6 +303,8 @@ func (p *pipeSession) Hangup(pid int, exited <-chan struct{}, fgDone <-chan stru
 }
 
 func (p *pipeSession) OnRename(string) {}
+
+func (p *pipeSession) OnAttachAgent(string, string) error { return nil }
 
 func (p *pipeSession) OnReleaseAgent() {}
 

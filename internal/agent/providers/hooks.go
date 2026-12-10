@@ -257,7 +257,6 @@ func LaunchArgs(m model.Manifest, executable string, environ ...[]string) ([]str
 		}
 		kitLead = &model.KitLead{Source: source, Chars: utf8.RuneCountInString(lead)}
 	}
-	command := shellQuote(executable) + " hook"
 	if m.Profile.Engine == "codex" {
 		// Trust only the directory this launch was started in (and its
 		// canonical alias), never the whole filesystem.
@@ -291,29 +290,8 @@ func LaunchArgs(m model.Manifest, executable string, environ ...[]string) ([]str
 		return nil, fmt.Errorf("unsupported engine %q", m.Profile.Engine)
 	}
 	args = append(args, fallbackArgs(m.Profile)...)
-	dir, err := store.Dir(m.ID)
+	plugin, err := writeClaudeObserverPlugin(m.ID, executable)
 	if err != nil {
-		return nil, err
-	}
-	plugin := filepath.Join(dir, "observer")
-	for _, sub := range []string{".claude-plugin", "hooks"} {
-		if err := os.MkdirAll(filepath.Join(plugin, sub), 0700); err != nil {
-			return nil, err
-		}
-	}
-	meta := []byte(`{"name":"argo-observer","version":"0.1.0","description":"Session-scoped Argo activity observer"}` + "\n")
-	if err := os.WriteFile(filepath.Join(plugin, ".claude-plugin", "plugin.json"), meta, 0600); err != nil {
-		return nil, err
-	}
-	hooks := map[string]any{}
-	for _, name := range observedHooks {
-		hooks[name] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}
-	}
-	b, err := json.MarshalIndent(map[string]any{"hooks": hooks}, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(plugin, "hooks", "hooks.json"), b, 0600); err != nil {
 		return nil, err
 	}
 	// --mcp-config takes several values: the next argument must be a flag.
@@ -350,6 +328,36 @@ func LaunchArgs(m model.Manifest, executable string, environ ...[]string) ([]str
 		args = append(args, "--resume", m.ForkSourceID, "--fork-session")
 	}
 	return args, nil
+}
+
+func writeClaudeObserverPlugin(runID, executable string) (string, error) {
+	dir, err := store.Dir(runID)
+	if err != nil {
+		return "", err
+	}
+	plugin := filepath.Join(dir, "observer")
+	for _, sub := range []string{".claude-plugin", "hooks"} {
+		if err := os.MkdirAll(filepath.Join(plugin, sub), 0700); err != nil {
+			return "", err
+		}
+	}
+	meta := []byte(`{"name":"argo-observer","version":"0.1.0","description":"Session-scoped Argo activity observer"}` + "\n")
+	if err := os.WriteFile(filepath.Join(plugin, ".claude-plugin", "plugin.json"), meta, 0600); err != nil {
+		return "", err
+	}
+	command := shellQuote(executable) + " hook"
+	hooks := map[string]any{}
+	for _, name := range observedHooks {
+		hooks[name] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}
+	}
+	b, err := json.MarshalIndent(map[string]any{"hooks": hooks}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(plugin, "hooks", "hooks.json"), b, 0600); err != nil {
+		return "", err
+	}
+	return plugin, nil
 }
 
 // Replace only explicitly set session keys in the local argv clone. Preserve
@@ -1032,12 +1040,14 @@ func recordHook(m model.Manifest, dir string, raw object) error {
 }
 
 func persistHookEvent(m model.Manifest, dir string, e HookEvent, source string) error {
-	if m.Profile.Engine == "claude" && e.SessionID != "" && e.AgentID == "" && e.SessionID != store.CurrentSession(m) {
+	current := store.CurrentSession(m)
+	if m.Profile.Engine == "claude" && e.SessionID != "" && e.AgentID == "" && e.SessionID != current {
 		switch {
-		case e.Event == "SessionStart" && rootSwitchSources[source] && claudeTranscriptOf(e.SessionID, e.Transcript):
-			// The running CLI moved to another session: it is the run's
-			// session from now on. The write is under the run lock, so
-			// no hook of the old session binds after it.
+		case e.Event == "SessionStart" && (rootSwitchSources[source] || (m.InPlace && current == "" && sessionStartSources[source])) && claudeTranscriptOf(e.SessionID, e.Transcript):
+			// The running CLI moved to another session (or an unbound in-place run
+			// reported its initial SessionStart): it is the run's session from now
+			// on. The write is under the run lock, so no hook of another session
+			// binds after it.
 			tx := claudeTranscript(m, Binding{SessionID: e.SessionID, Transcript: e.Transcript})
 			if err := store.Write(m.ID, "binding.json", Binding{SessionID: e.SessionID, Transcript: tx}); err != nil {
 				return err

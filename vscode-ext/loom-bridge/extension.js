@@ -78,6 +78,7 @@ const SYMBOL_KINDS = {
 };
 
 let socket = null;
+let connecting = null;
 let bufferParts = [];
 let nextId = 1;
 const pending = new Map();
@@ -157,8 +158,14 @@ function connect() {
   const socketPath = process.env.LOOM_BRIDGE_SOCKET;
   if (stopped || !socketPath) return;
   const s = net.createConnection(socketPath);
+  connecting = s;
   s.setEncoding('utf8');
   s.on('connect', () => {
+    if (connecting === s) connecting = null;
+    if (stopped) {
+      s.destroy();
+      return;
+    }
     socket = s;
     bufferParts = [];
     retryDelay = 500;
@@ -198,6 +205,7 @@ function connect() {
   });
   s.on('error', (err) => log(`socket error: ${err.message}`));
   s.on('close', () => {
+    if (connecting === s) connecting = null;
     if (socket === s) {
       cancelAppearanceWaits();
       socket = null;
@@ -1584,6 +1592,7 @@ function deactivate() {
   stopped = true;
   cancelAppearanceWaits();
   clearTimeout(retryTimer);
+  retryTimer = null;
   clearTimeout(selectionTimer);
   clearTimeout(contextTimer); contextTimer = null;
   for (const t of symbolRetryTimers.values()) clearTimeout(t);
@@ -1593,6 +1602,10 @@ function deactivate() {
   pendingDiffPaths.clear();
   diffContent.clear();
   outlines.clear();
+  if (connecting) {
+    connecting.destroy();
+    connecting = null;
+  }
   if (socket) socket.destroy();
   socket = null;
   bufferParts = [];

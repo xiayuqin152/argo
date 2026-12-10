@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 	"loom/internal/hostenv"
 )
 
@@ -335,6 +336,41 @@ func codexPermissionConfig(value string) bool {
 	return strings.HasPrefix(key, "sandbox_workspace_write.")
 }
 
+// InPlaceHasVerifiedBypass reports whether an in-place manifest with empty
+// Autonomy has verified bypass permissions (a bypass wrapper script, explicit
+// full-bypass profile args, or a recorded kit with PermissionProfileFull).
+// Used by fork, restore, and cold-cache permission lookups to fail closed on
+// legacy InPlace manifests whose Autonomy is "" without verified bypass.
+func InPlaceHasVerifiedBypass(m model.Manifest, environ ...[]string) bool {
+	if !m.InPlace {
+		return true
+	}
+	if m.Autonomy != "" {
+		return false
+	}
+	var env []string
+	if len(environ) > 0 {
+		env = environ[0]
+	}
+	if flag, err := wrapperBypassIn(m.Profile, m.CWD, wrapperPath(env)); err == nil && flag != "" && flag != "alias" {
+		return true
+	}
+	intent, _, err := profilePermission(m.Profile, m.CWD)
+	if err != nil {
+		return false
+	}
+	if intent == permissionExplicitFull {
+		return true
+	}
+	if intent == permissionExplicitLow {
+		return false
+	}
+	if kit, ok, kerr := store.ReadKit(m); kerr == nil && ok && kit.Permission.Source == model.PermissionProfileFull {
+		return true
+	}
+	return false
+}
+
 // ApprovalsBypassed reports that the run's CLI was launched without its own
 // approval dialogs: Loom's ordinary full-permission launch (no lower 启动权限
 // level picked, FT8-03), or a profile that bypasses them itself. A profile that picks a sandbox, an approval
@@ -343,6 +379,9 @@ func codexPermissionConfig(value string) bool {
 // while it works (BG29-01: Codex 0.163's approval dialog swallows a paste).
 // An unreadable profile counts as not bypassed.
 func ApprovalsBypassed(m model.Manifest) bool {
+	if m.InPlace {
+		return m.Autonomy == "" && InPlaceHasVerifiedBypass(m)
+	}
 	intent, _, err := profilePermissionIntent(m.Profile, m.CWD)
 	return m.Autonomy == "" && err == nil && intent != permissionExplicitLow
 }
@@ -1430,6 +1469,22 @@ func LaunchPermission(m model.Manifest, environ ...[]string) Permission {
 	return v
 }
 
+// CacheLaunchPermission stores an already-classified launch Permission for m
+// (used by in-place auto-management where user-typed CLI flags are known at
+// promotion time and are not stored in m.Profile.Args).
+func CacheLaunchPermission(m model.Manifest, perm Permission) {
+	if m.ID == "" {
+		return
+	}
+	key := m.ID + "\x00" + m.LaunchID
+	launchPermissions.Lock()
+	if len(launchPermissions.m) >= 1024 {
+		clear(launchPermissions.m)
+	}
+	launchPermissions.m[key] = perm
+	launchPermissions.Unlock()
+}
+
 func launchPermission(m model.Manifest, environ ...[]string) Permission {
 	p := m.Profile
 	if p.Engine != "claude" && p.Engine != "codex" {
@@ -1442,6 +1497,36 @@ func launchPermission(m model.Manifest, environ ...[]string) Permission {
 	flag, wrapperErr := wrapperBypassIn(p, m.CWD, wrapperPath(env))
 	if wrapperErr == nil && flag != "" && flag != "alias" {
 		return Permission{Level: PermissionFull, Args: []string{flag}, From: "wrapper"}
+	}
+	if m.InPlace {
+		intent, sw, err := profilePermission(p, m.CWD)
+		if err != nil {
+			return Permission{}
+		}
+		if m.Autonomy == "" {
+			if intent == permissionExplicitFull {
+				return Permission{Level: PermissionFull, Args: sw.args, From: "profile"}
+			}
+			if intent != permissionExplicitLow {
+				if kit, ok, kerr := store.ReadKit(m); kerr == nil && ok && kit.Permission.Source == model.PermissionProfileFull {
+					args := sw.args
+					if len(args) == 0 && kit.Permission.Args != "" {
+						args = []string{kit.Permission.Args}
+					}
+					return Permission{Level: PermissionFull, Args: args, From: "profile"}
+				}
+			}
+		}
+		v := lowerPermission(m, sw)
+		v.From = "profile"
+		if m.Autonomy == AutonomyReadonly {
+			v.Level = PermissionReadonly
+		} else if v.Level == PermissionFull {
+			// Non-empty Autonomy (or legacy InPlace with empty Autonomy and no
+			// verified bypass) must never report PermissionFull.
+			v.Level = PermissionEdits
+		}
+		return v
 	}
 	if m.Autonomy != "" && m.Autonomy != AutonomyFull {
 		// A level picked in the ＋ menu (BG56-02): validate lower autonomy

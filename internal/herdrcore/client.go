@@ -542,9 +542,15 @@ func (c *Client) dialAndHandshake(ctx context.Context, wantFramed bool, allowAut
 func (c *Client) performHello(ctx context.Context, conn net.Conn, wantFramed bool) (*bufio.Reader, *HelloResult, error) {
 	hctx, cancel := context.WithTimeout(ctx, c.effectiveHelloTimeout())
 	defer cancel()
-	stop := context.AfterFunc(hctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	done := make(chan struct{})
+	stop := context.AfterFunc(hctx, func() {
+		defer close(done)
+		_ = conn.SetDeadline(time.Unix(1, 0))
+	})
 	defer func() {
-		stop()
+		if !stop() {
+			<-done
+		}
 		_ = conn.SetDeadline(time.Time{})
 	}()
 

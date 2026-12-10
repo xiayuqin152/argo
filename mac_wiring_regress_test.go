@@ -190,10 +190,61 @@ func TestEditorOriginRetirementWiring(t *testing.T) {
 	for _, want := range []string{"loom_editor_\\(port)", "getAllCookies", "store.delete(cookie"} {
 		requireContains(t, window, del, want)
 	}
+	requireContains(t, window, lw, "private var committedLocalOrigin: String?")
+	commit := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!)", "\n    }")
+	requireContains(t, window, commit, "if let origin = webView.url.flatMap(EditorOrigins.origin(of:))")
+	requireContains(t, window, commit, "committedLocalOrigin = origin")
+
 	policy := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async", "\n    }")
-	for _, want := range []string{"sourceEditor", "currentEditor", "pageOrigin", "acceptsFrame(isMainFrame: false"} {
+	for _, want := range []string{
+		"sourceEditor", "currentEditor", "pageOrigin", "acceptsFrame(isMainFrame: false",
+		"Self.frameOrigin(action.sourceFrame)", "action.targetFrame.flatMap(Self.frameOrigin)",
+		"EditorOrigins.allowsAboutFrame(", "EditorOrigins.targetsLocalPort(url, port: session.localPort)",
+		"action.sourceFrame.isMainFrame && (source == nil || sameLocal || source == committedLocalOrigin)",
+		"return sameLocal ? .allow : .cancel",
+	} {
 		requireContains(t, window, policy, want)
 	}
+	requireNotContains(t, window, policy, `if url.scheme == "about" { return .allow }`)
+	requireNotContains(t, window, policy, "source == nil || source == local")
+
+	frameOrigin := sectionUntil(t, window, lw, "private static func frameOrigin(_ frame: WKFrameInfo) -> String? {", "\n    }")
+	requireContains(t, window, frameOrigin, "frame.securityOrigin")
+	requireContains(t, window, frameOrigin, "EditorOrigins.origin(protocol: origin.protocol, host: origin.host, port: origin.port)")
+	requireNotContains(t, window, frameOrigin, "request.url")
+
+	popup := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,", "\n    }")
+	for _, want := range []string{
+		"EditorOrigins.targetsLocalPort(url, port: session.localPort)",
+		"EditorOrigins.resolvePopupHost(",
+		"HostSessionCenter.shared.editorHostID(forOrigin:",
+		"openLink(url, action.modifierFlags, host: targetHost)",
+	} {
+		requireContains(t, window, popup, want)
+	}
+	requireNotContains(t, window, popup, `url.host == "127.0.0.1" && url.port == session.localPort`)
+
+	panelHelper := sectionUntil(t, window, lw, "private func jsPanelMessage(_ message: String, initiatedByFrame frame: WKFrameInfo) -> String? {", "\n    }")
+	for _, want := range []string{
+		"EditorOrigins.resolvePanelMessage(",
+		"sourceOrigin: Self.frameOrigin(frame)",
+		"HostSessionCenter.shared.editorHostName(forOrigin: $0)",
+	} {
+		requireContains(t, window, panelHelper, want)
+	}
+
+	uiSection := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage", "private func showJSModalAlert(")
+	for _, want := range []string{
+		"guard let text = jsPanelMessage(message, initiatedByFrame: frame) else { return }",
+		"guard let text = jsPanelMessage(message, initiatedByFrame: frame) else { return false }",
+		"guard let text = jsPanelMessage(prompt, initiatedByFrame: frame) else { return nil }",
+	} {
+		requireContains(t, window, uiSection, want)
+	}
+	requireNotContains(t, window, uiSection, "editorHostName(for: frame.request.url)")
+	requireNotContains(t, window, uiSection, "EditorOrigins.panelMessage(")
+
+	requireContains(t, center, cs, "func editorHostID(forOrigin origin: String?) -> UUID?")
 }
 
 // R1: the page learns the browser egress that is actually applied, not the
@@ -341,8 +392,8 @@ func TestForwardedSystemOpenWiring(t *testing.T) {
 	openPort := sectionFrom(t, window, lw, `case "openPort":`, 10)
 	requireContains(t, window, openPort, `path: body["path"] as? String`)
 	requireContains(t, window, openPort, `secure: body["secure"] as? Bool == true`)
-	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {", 22)
-	// U159: openLink needs the focused host's own session (no fallback to this Mac's).
+	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {", 24)
+	// U159: openLink needs the target host's own session (no fallback to this Mac's).
 	requireContains(t, window, link, "BrowserEgress.systemOpen(url: url, remote: !routed.isLocal)")
 	requireContains(t, window, link, "case .refused(let reason):")
 	requireContains(t, window, link, "reportSystemOpenRefusal(reason, hostID: routed.hostID, url: url)")
@@ -464,10 +515,11 @@ func TestLoopbackEntriesWiring(t *testing.T) {
 	requireContains(t, hs, sectionFrom(t, hs, h, "private func startBrowserHost() {", 4), "BrowserHostConnection(port: localPort, token: token, tabs: tabs,")
 
 	lw := readMacSource(t, window)
-	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {", 24)
-	requireContains(t, window, link, "browsers[focusedHost]?.openUserTab(url)")
+	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {", 25)
+	requireContains(t, window, link, "let targetHost = host ?? focusedHost")
+	requireContains(t, window, link, "browsers[targetHost]?.openUserTab(url)")
 	requireNotContains(t, window, link, "?? browsers[hostID]")
-	requireContains(t, window, link, "guard let routed = bound[focusedHost] else { return }")
+	requireContains(t, window, link, "guard let routed = bound[targetHost] else { return }")
 	ext := sectionFrom(t, window, lw, `case "openExternal":`, 12)
 	requireContains(t, window, ext, "if routed == nil, BrowserEgress.isLoopback(url) { return }")
 	requireContains(t, window, ext, "BrowserEgress.systemOpen(url: url, remote:")

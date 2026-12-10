@@ -739,6 +739,188 @@ func TestWorktreeGitEventIsolationAndRefTargets(t *testing.T) {
 	}
 }
 
+func TestGitRefWatchRecoversAfterPackRefsDeletesAndRecreatesBranchDir(t *testing.T) {
+	h, rec := setup(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRepo := filepath.Join(base, "main")
+	write(t, filepath.Join(mainRepo, "a.txt"), "base\n")
+	git(t, mainRepo, "init", "-q")
+	git(t, mainRepo, "add", ".")
+	git(t, mainRepo, "commit", "-qm", "init")
+	git(t, mainRepo, "checkout", "-q", "-b", "feat/a")
+	wtB := filepath.Join(base, "wt-b")
+	git(t, mainRepo, "worktree", "add", "-q", "-b", "feat/b", wtB)
+
+	sub, err := h.Subscribe([]string{mainRepo, wtB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	gitCount := func(root string) int {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.git[root]
+	}
+	resetCounts := func() {
+		time.Sleep(120 * time.Millisecond)
+		rec.mu.Lock()
+		clear(rec.git)
+		rec.mu.Unlock()
+	}
+
+	// 1. pack-refs --all deletes empty .git/refs/heads/feat, then an immediate
+	//    commit on feat/a recreates .git/refs/heads/feat on a new inode.
+	git(t, mainRepo, "pack-refs", "--all")
+	git(t, mainRepo, "commit", "-q", "--allow-empty", "-m", "recreate-dir")
+	eventually(t, "git event after pack-refs+commit", func() bool {
+		return gitCount(mainRepo) > 0 && gitCount(wtB) > 0
+	})
+	resetCounts()
+
+	// Subsequent ref-only commits on both feat/a and feat/b must still be observed.
+	git(t, mainRepo, "commit", "-q", "--allow-empty", "-m", "after-recreate-a")
+	eventually(t, "mainRepo commit observed after ref dir recreate", func() bool {
+		return gitCount(mainRepo) > 0
+	})
+	resetCounts()
+	git(t, wtB, "commit", "-q", "--allow-empty", "-m", "after-recreate-b")
+	eventually(t, "wtB commit observed after ref dir recreate", func() bool {
+		return gitCount(wtB) > 0
+	})
+
+	// 2. pack-refs --all WITHOUT immediate commit must fall back to watching
+	//    refs/heads so a later commit recreating refs/heads/feat is observed.
+	git(t, mainRepo, "pack-refs", "--all")
+	featDir := filepath.Join(mainRepo, ".git", "refs", "heads", "feat")
+	headsDir := filepath.Join(mainRepo, ".git", "refs", "heads")
+	eventually(t, "deleted feat dir unowned and refs/heads watched", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.gitDirs[featDir] == nil && h.gitDirs[headsDir] != nil
+	})
+	resetCounts()
+	git(t, wtB, "commit", "-q", "--allow-empty", "-m", "late-recreate-b")
+	eventually(t, "wtB commit observed via fallback refs/heads watch", func() bool {
+		return gitCount(wtB) > 0
+	})
+}
+
+func TestConcurrentRefreshGitWatchesDoesNotUnownCurrentBranch(t *testing.T) {
+	h, rec := setup(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "repo")
+	write(t, filepath.Join(repo, "a.txt"), "base\n")
+	git(t, repo, "init", "-q")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "init")
+	git(t, repo, "branch", "alpha/x")
+	git(t, repo, "branch", "beta/y")
+
+	sub, err := h.Subscribe([]string{repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	h.mu.Lock()
+	r := h.roots[repo]
+	h.mu.Unlock()
+	if r == nil {
+		t.Fatal("root missing")
+	}
+	alphaDir := filepath.Join(repo, ".git", "refs", "heads", "alpha")
+	betaDir := filepath.Join(repo, ".git", "refs", "heads", "beta")
+
+	// Point HEAD to alpha/x while holding fsMu so call #1 reads alpha/x and
+	// pauses inside h.own(true, alphaDir, r) waiting on fsMu.
+	headPath := filepath.Join(repo, ".git", "HEAD")
+	if err := os.WriteFile(headPath, []byte("ref: refs/heads/alpha/x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	h.fsMu.Lock()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		h.refreshGitWatches(r)
+	}()
+
+	eventually(t, "call #1 entered refresh with alpha/x targets", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return r.gitRefreshing && r.gitRefTargets[alphaDir]["x"]
+	})
+
+	// Switch HEAD to beta/y and invoke a concurrent refreshGitWatches(r).
+	// Call #2 must coalesce (setting gitRefreshPending) and return immediately
+	// rather than racing call #1.
+	if err := os.WriteFile(headPath, []byte("ref: refs/heads/beta/y\n"), 0644); err != nil {
+		h.fsMu.Unlock()
+		t.Fatal(err)
+	}
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		h.refreshGitWatches(r)
+	}()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		h.fsMu.Unlock()
+		t.Fatal("concurrent refreshGitWatches blocked instead of coalescing")
+	}
+	h.mu.Lock()
+	pending := r.gitRefreshPending
+	h.mu.Unlock()
+	if !pending {
+		h.fsMu.Unlock()
+		t.Fatal("expected gitRefreshPending to be set by coalesced call")
+	}
+
+	h.fsMu.Unlock()
+	select {
+	case <-done1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("call #1 did not finish after releasing fsMu")
+	}
+
+	// Final state must own betaDir (current branch) and NOT stale alphaDir.
+	h.mu.Lock()
+	_, ownsBeta := r.gitDirs[betaDir]
+	_, ownsAlpha := r.gitDirs[alphaDir]
+	betaTarget := r.gitRefTargets[betaDir]["y"]
+	stillRefreshing := r.gitRefreshing
+	h.mu.Unlock()
+	if !ownsBeta || ownsAlpha || !betaTarget || stillRefreshing {
+		t.Fatalf("post-race watch state: ownsBeta=%v ownsAlpha=%v betaTarget=%v refreshing=%v", ownsBeta, ownsAlpha, betaTarget, stillRefreshing)
+	}
+
+	// A commit on beta/y (ref-only update, HEAD unchanged) must deliver OnGit.
+	time.Sleep(120 * time.Millisecond)
+	rec.mu.Lock()
+	clear(rec.git)
+	rec.mu.Unlock()
+	git(t, repo, "commit", "-q", "--allow-empty", "-m", "beta-commit")
+	eventually(t, "commit on beta/y observed after concurrent refresh", func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.git[repo] > 0
+	})
+}
+
 func BenchmarkReleaseSmallRootAmong50kDirs(b *testing.B) {
 	h := NewHub()
 	defer h.Close()

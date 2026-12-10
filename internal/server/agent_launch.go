@@ -115,6 +115,9 @@ func (s *Server) editAgentProfile(w http.ResponseWriter, r *http.Request) {
 	if body.Action == "models" && s.UsageProfilesChanged != nil {
 		s.UsageProfilesChanged()
 	}
+	if err := ptyd.RefreshAutoAliases(); err != nil {
+		log.Printf("auto-manage: refresh shell aliases: %v", err)
+	}
 	s.agentProfiles(w, r)
 }
 

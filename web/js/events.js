@@ -186,13 +186,14 @@ function unsubscribeFeed(src, only) {
   stop(feed);
   feeds.delete(src);
   sock?.send({ type: 'unsubscribe', src });
+  if (feeds.size === 0 && hostClient.hostID !== activeHostID()) retireEvents(hostClient.hostID);
 }
 
 // A message for the feed, tagged with the workspace it was written for. False
-// when the socket is not open or the feed is not subscribed.
+// when the socket is not open or the feed is not subscribed and open.
 function sendFeed(src, data) {
   const feed = feeds.get(src);
-  if (!feed || !sock?.open) return false;
+  if (!feed || feed.state !== 'open' || !sock?.open) return false;
   const id = ++sentSeq;
   if (!sock.send({ src, ws: feed.ws, id, data })) return false;
   const now = Date.now();
@@ -201,9 +202,10 @@ function sendFeed(src, data) {
   return true;
 }
 
-// True while the feed is subscribed and its socket is open.
+// True while the feed is subscribed, open, and its socket is open.
 function feedIsOpen(src) {
-  return feeds.has(src) && !!sock?.open;
+  const feed = feeds.get(src);
+  return !!feed && feed.state === 'open' && !!sock?.open;
 }
 
 // Ask loomd for the feed's snapshot again and give its retry budget back
@@ -252,11 +254,12 @@ function hostBus(ref = activeClient()) {
   if (!hub) { hub = createHostBus(client); hostBuses.set(client.hostID, hub); }
   return hub;
 }
+const existingBus = (ref = activeClient()) => hostBuses.get(clientFor(ref).hostID);
 export const subscribeFeed = (src, ws, params = {}, handlers = {}) => hostBus(handlers.client || activeClient()).subscribeFeed(src, ws, params, handlers);
-// Cleanup may run after retireEvents removed the bus; never resurrect its listeners.
-export const unsubscribeFeed = (src, only) => hostBuses.get(clientFor(only?.client || activeClient()).hostID)?.unsubscribeFeed(src, only);
-export const sendFeed = (src, data) => hostBus().sendFeed(src, data);
-export const feedIsOpen = (src) => hostBus().feedIsOpen(src);
-export const resubscribeFeed = (src) => hostBus().resubscribeFeed(src);
-export const eventsInfo = () => hostBus().eventsInfo();
+// Cleanup and read/send calls may run after retireEvents removed the bus; never resurrect its listeners.
+export const unsubscribeFeed = (src, only) => existingBus(only?.client || activeClient())?.unsubscribeFeed(src, only);
+export const sendFeed = (src, data) => existingBus()?.sendFeed(src, data) ?? false;
+export const feedIsOpen = (src) => existingBus()?.feedIsOpen(src) ?? false;
+export const resubscribeFeed = (src) => existingBus()?.resubscribeFeed(src) ?? false;
+export const eventsInfo = () => existingBus()?.eventsInfo() ?? { open: false, state: 'idle', feeds: [] };
 export function retireEvents(hostID) { hostBuses.get(hostID)?.close(); hostBuses.delete(hostID); }

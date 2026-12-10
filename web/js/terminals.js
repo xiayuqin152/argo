@@ -893,8 +893,15 @@ class TerminalPane {
     this.pointerUp = null;
     this._headUpdaters = [];
     this._headHadAgent = !!this.agent;
-    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, ...paneChips.map((fn) => fn(this)).filter(Boolean), this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn,
-        h('div.acts', ...paneActions.map((fn) => fn(this)).filter(Boolean)), this.moreBtn, this.closeBtn);
+    this._headAgentRun = this.agent ? (this.agent.run || '__agent__') : '';
+    this._mountedChips = new Map();
+    this._mountedActions = new Map();
+    const chipAnchor = typeof document !== 'undefined' && typeof document.createComment === 'function' ? document.createComment('pane-chips') : null;
+    this._chipAnchor = chipAnchor && (typeof Node === 'undefined' || chipAnchor instanceof Node) ? chipAnchor : null;
+    this._actsEl = h('div.acts');
+    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn,
+        this._actsEl, this.moreBtn, this.closeBtn);
+    this.mountPanePlugins();
     this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
       this.head, this.sshEl, this.host, this.banner);
     this.el.addEventListener('mousedown', (e) => {
@@ -1300,6 +1307,8 @@ class TerminalPane {
   get ctx() { return isFloating(this) ? floating.state.ctx : termCtx.bound(this.hostID).get(this.id); }
   get floating() { return isFloating(this); }
   get agent() { return this.info.agent || null; }
+  get agentReleased() { return !!this.releasedRun; }
+  set agentReleased(v) { this.releasedRun = v ? (this.releasedRun || true) : null; }
   get isAgentPane() { return !!this.agent || !!this.info?.unmanaged?.engine; }
   get bracketedMode() { return !!this.term?.modes?.bracketedPasteMode; }
   setBroadcastHint(on) {
@@ -1655,6 +1664,7 @@ class TerminalPane {
         }
         else if (m.type === 'block' && m.block) { this.blocks.onBlock(m.block); this.updateSshDrop(); } // v1.22 command blocks
         else if (m.type === 'title' && typeof m.title === 'string') noteTitle(this, m.title);
+        else if (m.type === 'agent-attached') this.onAgentAttached(m);
         else if (m.type === 'agent-released') this.onAgentReleased(m);
         else if (m.type === 'exit') {
           const hadManual = unmanagedSignature(this.info.unmanaged) !== '';
@@ -2068,11 +2078,84 @@ class TerminalPane {
     this.gitOpEl.hidden = !op;
     return true;
   }
-  onAgentReleased(m) {
-    this.agentReleased = true;
+  mountPanePlugins() {
+    if (!this.head) return;
+    this._mountedChips ||= new Map();
+    this._mountedActions ||= new Map();
+    const chipAnchor = this._chipAnchor?.parentNode === this.head ? this._chipAnchor : (this.cacheEl?.parentNode === this.head ? this.cacheEl : null);
+    for (let i = 0; i < paneChips.length; i++) {
+      const fn = paneChips[i];
+      if (this._mountedChips.has(fn)) continue;
+      const node = fn(this);
+      if (!node) continue;
+      let before = chipAnchor;
+      for (let j = i + 1; j < paneChips.length; j++) {
+        const next = this._mountedChips.get(paneChips[j]);
+        if (next?.parentNode === this.head) { before = next; break; }
+      }
+      this.head.insertBefore(node, before);
+      this._mountedChips.set(fn, node);
+    }
+    if (this._actsEl) {
+      for (let i = 0; i < paneActions.length; i++) {
+        const fn = paneActions[i];
+        if (this._mountedActions.has(fn)) continue;
+        const node = fn(this);
+        if (!node) continue;
+        let before = null;
+        for (let j = i + 1; j < paneActions.length; j++) {
+          const next = this._mountedActions.get(paneActions[j]);
+          if (next?.parentNode === this._actsEl) { before = next; break; }
+        }
+        this._actsEl.insertBefore(node, before);
+        this._mountedActions.set(fn, node);
+      }
+    }
+  }
+  onAgentAttached(m) {
+    if (!m?.agent || typeof m.agent !== 'object') return;
+    this.releasedRun = null;
     this.wsTitle = null;
     this.refreshing?.abort();
     this.refreshing = null;
+    this.info.agent = m.run && !m.agent.run ? { ...m.agent, run: m.run } : m.agent;
+    const attachedRun = this.info.agent?.run || '';
+    if (attachedRun) this.releasedRuns?.delete(attachedRun);
+    this.agentEventAt = Date.now();
+    this.wsAgent = { run: attachedRun, at: this.agentEventAt, socket: this.sock, generation: this.sock?.generation };
+    this.info.unmanaged = undefined;
+    this.info.awaitingViewer = false;
+    if (typeof m.pinned === 'boolean') this.info.pinned = m.pinned;
+    if (typeof m.title === 'string') this.info.title = m.title;
+    this.mountPanePlugins?.();
+    this.syncRail?.();
+    const current = hostFocused(this.hostID) && app.wsId === this.info.ws && panes.get(this.key) === this;
+    if (current) app.terms.set(this.id, this.info);
+    this.update();
+    this.chat?.onLifecycleChange?.();
+    if (isFloating(this)) floating.paint();
+    if (!current) return;
+    renderTabs();
+    const tab = tabOf(this.ctx, this.key);
+    applyBroadcast(tab);
+    reconcileBroadcast(tab);
+    bus.emit('terminals-changed');
+  }
+  onAgentReleased(m) {
+    const releasedId = (typeof m?.run === 'string' && m.run) || this.info.agent?.run || '';
+    this.releasedRun = releasedId || true;
+    if (releasedId) {
+      const released = (this.releasedRuns ||= new Set());
+      released.delete(releasedId);
+      released.add(releasedId);
+      while (released.size > 32) released.delete(released.values().next().value);
+    }
+    this.wsAgent = null;
+    this.agentEventAt = Date.now();
+    this.wsTitle = null;
+    this.refreshing?.abort();
+    this.refreshing = null;
+    const hadAgent = !!this.info.agent;
     this.info.agent = undefined;
     this.info.awaitingViewer = false;
     this.info.pinned = m?.pinned === true;
@@ -2084,6 +2167,7 @@ class TerminalPane {
     if (current) app.terms.set(this.id, this.info);
     if (this.info.alive !== false && typeof AgentChat === 'function') AgentChat.clearStoredPreference?.(this);
     this.update();
+    if (hadAgent && this.chat?.active) this.chat.onLifecycleChange?.();
     if (isFloating(this)) floating.paint();
     if (!current) return;
     renderTabs();
@@ -2101,8 +2185,14 @@ class TerminalPane {
   updateAgentInfo() {
     const a = this.card();
     const on = !!this.agent;
-    if (on !== this._headHadAgent) {
-      this._headHadAgent = on;
+    const run = on ? (this.agent.run || '__agent__') : '';
+    if (on) this.mountPanePlugins?.();
+    const headChanged = this._headAgentRun === undefined
+      ? (this._headHadAgent !== undefined && on !== this._headHadAgent)
+      : run !== this._headAgentRun;
+    this._headAgentRun = run;
+    this._headHadAgent = on;
+    if (headChanged) {
       for (const fn of this._headUpdaters || []) fn(this);
     }
     // FT4-04: 「需确认」/「只读」 for a launch without full permission.
@@ -2239,9 +2329,32 @@ class TerminalPane {
   // that read for panes and delivery targets rather than keeping two views.
   observeTerminal(t, after = null) {
     if (this.gone) return;
-    if (this.agentReleased && t.agent) return;
     const current = hostFocused(this.hostID) && app.wsId === this.info.ws && panes.get(this.key) === this;
     if ((!current && !isFloating(this)) || t.ws !== this.info.ws || t.id !== this.id) return;
+    const batch = after && !Array.isArray(after) ? after : null;
+    const incomingRun = t.agent?.run || '';
+    const currentRun = this.info.agent?.run || '';
+    const releasedHit = !!(t.agent && (
+      this.releasedRun === true
+      || (this.releasedRun && incomingRun === this.releasedRun)
+      || (incomingRun && this.releasedRuns?.has(incomingRun))
+    ));
+    const staleAgentTransition = Number.isFinite(batch?.startedAt)
+      && Number.isFinite(this.agentEventAt)
+      && batch.startedAt <= this.agentEventAt
+      && (!!t.agent !== !!this.info.agent || incomingRun !== currentRun);
+    const liveWsStrip = !t.agent && !!this.wsAgent && !!this.info.agent
+      && currentRun === this.wsAgent.run
+      && !Number.isFinite(batch?.startedAt)
+      && !!this.sock?.open
+      && this.wsAgent.socket === this.sock
+      && this.wsAgent.generation === this.sock.generation;
+    if (releasedHit || staleAgentTransition || liveWsStrip) {
+      if (current) app.terms.set(this.id, this.info);
+      return;
+    }
+    if (this.releasedRun) this.releasedRun = null;
+    if (this.wsAgent && (!t.agent || incomingRun !== this.wsAgent.run)) this.wsAgent = null;
     // A complete observation supersedes the pending single-terminal read.
     // Keep its owner check effective even if the transport finishes after abort.
     this.refreshing?.abort();
@@ -2251,6 +2364,7 @@ class TerminalPane {
     const wasAlive = this.info.alive;
     const wasAwaitingViewer = !!this.info.awaitingViewer;
     const wasAgent = !!this.info.agent;
+    const prevRun = this.info.agent?.run || '';
     const wasPinned = this.info.pinned === true;
     const keptExitCode = this.info.exitCode;
     const keptUnmanagedExited = this.info.unmanagedExited;
@@ -2270,7 +2384,6 @@ class TerminalPane {
     this.info.remoteEnded = t.remoteEnded;
     this.info.setup = t.setup;
     this.info.scheduled = t.scheduled;
-    const batch = after && !Array.isArray(after) ? after : null;
     // Monotonic WS exit guard: an older in-flight HTTP snapshot must never
     // flip alive back to true, clear exitCode, or resurrect a dead unmanaged CLI.
     if (this.exited) {
@@ -2288,7 +2401,7 @@ class TerminalPane {
       || (Number.isFinite(batch?.startedAt) && batch.startedAt <= this.wsTitle.at)
     );
     if (keepWsTitle) this.info.title = this.wsTitle.title;
-    else if (this.info.pinned || wasPinned) this.wsTitle = null;
+    else if (t.agent || this.info.pinned || wasPinned) this.wsTitle = null;
     if (current) app.terms.set(this.id, this.info);
     // A complete list installs every pane's identity before any observation
     // renders or reconciles the group. Single-terminal observations run now.
@@ -2300,6 +2413,7 @@ class TerminalPane {
       if (wasAgent && !this.info.agent) {
         this.inputHold.drop();
       }
+      if (this.info.agent) this.mountPanePlugins?.();
       this.syncRail?.();
       this.applySetupSummary({ update: false });
       const isVisible = typeof visiblePane !== 'function'
@@ -2316,7 +2430,8 @@ class TerminalPane {
         this._updateDirty = true;
         this.updateSshDrop?.();
       }
-      if (this.chat?.active && (wasAlive !== this.info.alive || wasAwaitingViewer !== !!this.info.awaitingViewer || (keptExitCode ?? null) !== (this.info.exitCode ?? null) || (wasAgent && !this.info.agent))) {
+      const nextRun = this.info.agent?.run || '';
+      if (this.chat?.active && (wasAlive !== this.info.alive || wasAwaitingViewer !== !!this.info.awaitingViewer || (keptExitCode ?? null) !== (this.info.exitCode ?? null) || wasAgent !== !!this.info.agent || prevRun !== nextRun)) {
         this.chat.onLifecycleChange?.();
       }
       if (typeof syncRemotePoller === 'function') syncRemotePoller();
@@ -2328,7 +2443,7 @@ class TerminalPane {
       // Counts and the sidebar only need identity/liveness changes; usage grows
       // without moving any Agent count. The tab label follows the native title
       // (or the pinned user title), so it is re-rendered here too.
-      if (unmanagedSignature(this.info.unmanaged) === before && this.info.alive === wasAlive && wasAgent === !!this.info.agent && !manualLabelChanged) {
+      if (unmanagedSignature(this.info.unmanaged) === before && this.info.alive === wasAlive && wasAgent === !!this.info.agent && prevRun === nextRun && !manualLabelChanged) {
         if (remoteSignature(this.info.remote) !== beforeRemote || creatorSignature(this.info.creator) !== beforeCreator) {
           if (batch) batch.dirtyTabs = true;
           else renderTabs(); // the tab's 「→ host」 and creator tooltip
@@ -4445,13 +4560,14 @@ export function initTerminals(area) {
   syncRemotePoller();
   bus.on('agent-terminals', (list, hostID) => {
     if (!hostFocused(hostID)) return;
-    const batch = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: undefined, dirtyDedupeTabs: null, changed: false };
+    const batch = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: undefined, dirtyDedupeTabs: null, changed: false, startedAt: list?._startedAt };
     for (const t of list) {
       const p = floating?.pane?.hostID === hostID && floating.pane.id === t.id ? floating.pane : t.ws === app.wsId ? panes.get(termKey(t.id)) : null;
       // Managed panes normally use run events. A released Agent or managed
       // lifecycle transition (alive / awaitingViewer / exitCode) must still
       // update the pane even when its IO socket was evicted.
       const managedLifecycleChanged = !!(p?.agent && t.agent && (
+        t.agent.run !== p.agent.run ||
         t.alive !== p.info.alive ||
         !!t.awaitingViewer !== !!p.info.awaitingViewer ||
         (t.exitCode ?? null) !== (p.info.exitCode ?? null)
@@ -6071,15 +6187,15 @@ export function showWorkspace(list, { save = true, prune = true, startedAt } = {
   reconcile(stamped, { prune });
   const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, dirtyDedupeTabs: null, changed: false, save, startedAt };
   for (const t of stamped) {
-    if (save && typeof AgentChat === 'function') {
-      const engine = t.agent?.engine || t.unmanaged?.engine;
-      if (t.alive !== false && engine !== 'claude' && engine !== 'codex') AgentChat.clearStoredPreference?.(t);
-    }
     const old = pool.get(poolKey(t.id, hostID));
     if (old) {
       panes.set(old.key, old);
       old.observeTerminal(t, observations);
       continue;
+    }
+    if (save && typeof AgentChat === 'function') {
+      const engine = t.agent?.engine || t.unmanaged?.engine;
+      if (t.alive !== false && engine !== 'claude' && engine !== 'codex') AgentChat.clearStoredPreference?.(t);
     }
     panes.set(termKey(t.id), PANE_TYPES.get('terminal').create({ k: 'terminal', id: t.id }, undefined, { lazy: true, deferPump: true }));
   }
@@ -6159,15 +6275,15 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
   reconcile(stamped, { prune });
   const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, dirtyDedupeTabs: null, changed: false, save, startedAt };
   for (const t of stamped) {
-    if (save && typeof AgentChat === 'function') {
-      const engine = t.agent?.engine || t.unmanaged?.engine;
-      if (t.alive !== false && engine !== 'claude' && engine !== 'codex') AgentChat.clearStoredPreference?.(t);
-    }
     const old = pool.get(poolKey(t.id, t.hostID || hostID));
     if (old) {
       panes.set(old.key, old);
       old.observeTerminal(t, observations);
       continue;
+    }
+    if (save && typeof AgentChat === 'function') {
+      const engine = t.agent?.engine || t.unmanaged?.engine;
+      if (t.alive !== false && engine !== 'claude' && engine !== 'codex') AgentChat.clearStoredPreference?.(t);
     }
     panes.set(termKey(t.id), PANE_TYPES.get('terminal').create({ k: 'terminal', id: t.id }, undefined, { lazy: true, deferPump: true }));
   }

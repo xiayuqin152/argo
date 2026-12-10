@@ -57,6 +57,16 @@ func reapOrphanWorkerContext(ctx context.Context, t TaskMeta) (TaskMeta, error) 
 	return cur, err
 }
 
+// taskCleanupIncompleteError marks a persisted task_cleanup_failed outcome
+// where updateTaskContext itself succeeded and only orphan cleanup residue
+// remained. Host-wide startup, queue-drain, and session-busy scans retain the
+// non-ended snapshot for ownership checks instead of failing unrelated work;
+// genuine read/lock/write errors remain unwrapped.
+type taskCleanupIncompleteError struct{ err error }
+
+func (e taskCleanupIncompleteError) Error() string { return e.err.Error() }
+func (e taskCleanupIncompleteError) Unwrap() error { return e.err }
+
 // cleanupOrphanTaskContext has no live runner's group anchor. A scope
 // outliving both runner and CLI is observed, never terminated:
 // its members may include a shared service with a different lifetime.
@@ -84,6 +94,9 @@ func cleanupOrphanTaskContext(ctx context.Context, t TaskMeta) (TaskMeta, bool, 
 		}
 		return cur.StopSignaled != beforeTerm || cur.StopKilled != beforeKill
 	})
+	if err == nil && sigErr != nil {
+		return cur, pending, taskCleanupIncompleteError{err: sigErr}
+	}
 	return cur, pending, errors.Join(err, sigErr)
 }
 
@@ -541,10 +554,14 @@ func checkTaskSessionBusy(ctx context.Context, engine, home, session string, rea
 			continue
 		}
 		if !readOnly && t.Status != TaskQueued {
-			t, err = RefreshTask(t.ID)
+			fresh, err := RefreshTask(t.ID)
 			if err != nil {
-				return err
+				var incomplete taskCleanupIncompleteError
+				if !errors.As(err, &incomplete) || fresh.Ended() {
+					return err
+				}
 			}
+			t = fresh
 		}
 		if !t.Ended() && t.Engine == engine && t.SessionID == session && mayShareHome(home, t.NativeHome) {
 			return sessionBusy(fmt.Errorf("%w: native session is owned by task %s (%s)", ErrTaskSessionBusy, t.ID, t.Status))

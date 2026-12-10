@@ -53,7 +53,11 @@ final class MacCapChannels {
         pending[spec.name] = spec
         defer { pending[spec.name] = nil; cancelled.remove(spec.name) }
         func check() throws {
-            guard rev == revision, !cancelled.contains(spec.name), policy().enabled, !Task.isCancelled else {
+            let current = policy()
+            guard rev == revision, !cancelled.contains(spec.name), current.enabled,
+                  current.grant(.channels) != .off,
+                  (!spec.needsPhone || current.grant(.phone) != .off),
+                  !Task.isCancelled else {
                 throw MacCapError(.aborted, "端口通道已关闭")
             }
         }
@@ -64,7 +68,14 @@ final class MacCapChannels {
         if spec.kind == .hdc { try await MacCapPhone.checkHDC() }
         if spec.kind == .usbmux { try MacCapPhone.checkUSBMux() }
         try check()
-        return try await service.open(spec)
+        let resolved = try await service.open(spec)
+        do {
+            try check()
+        } catch {
+            try? service.close(spec.name)
+            throw error
+        }
+        return resolved
     }
 
     func synchronize(_ current: [MacCapChannelSpec]) throws {
@@ -139,12 +150,31 @@ final class MacCapChannels {
 
     func revokePhone() {
         restoring?.cancel()
-        for (name, spec) in pending where spec.needsPhone { cancelled.insert(name) }
+        let pendingPhone = pending.compactMap { $0.value.needsPhone ? $0.key : nil }
+        for name in pendingPhone { cancelled.insert(name) }
+        var savedPhone: [String] = []
+        var firstError: Error?
         do {
-            for spec in try service.saved() where spec.needsPhone { try service.close(spec.name) }
-            if synchronized { restore(try service.saved()) }
+            savedPhone = try service.saved().filter(\.needsPhone).map(\.name)
         } catch {
-            NSLog("Argo 手机通道关闭失败（%@）：%@", hostName(), error.localizedDescription)
+            firstError = error
+        }
+        for name in Set(pendingPhone).union(savedPhone) {
+            do {
+                try service.close(name)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if synchronized {
+            do {
+                restore(try service.saved())
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError {
+            NSLog("Argo 手机通道关闭失败（%@）：%@", hostName(), firstError.localizedDescription)
         }
     }
 }

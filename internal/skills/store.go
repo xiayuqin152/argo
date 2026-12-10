@@ -429,6 +429,9 @@ func (s Store) pruneVersions(history []Record) error {
 	keep := map[string]bool{}
 	groups := map[string][]int{}
 	for i, r := range history {
+		if !validID.MatchString(r.ID) {
+			continue
+		}
 		key := r.Target.Root + "\x00" + r.Name
 		groups[key] = append(groups[key], i)
 	}
@@ -557,7 +560,7 @@ func (s Store) prepareRollback(target Target, name string) (Review, error) {
 	if err != nil {
 		return Review{}, err
 	}
-	if len(history) == 0 || history[len(history)-1].Previous == "" {
+	if len(history) == 0 || history[len(history)-1].Previous == "" || !validID.MatchString(history[len(history)-1].ID) {
 		return Review{}, fmt.Errorf("%w：没有可回滚的上一版", ErrInvalid)
 	}
 	last := history[len(history)-1]
@@ -766,7 +769,7 @@ func (s Store) Uninstall(target Target, name string) (Record, error) {
 		return Record{}, err
 	}
 	for _, rec := range all {
-		if rec.Target.Root == target.Root && rec.Name == name {
+		if rec.Target.Root == target.Root && rec.Name == name && validID.MatchString(rec.ID) {
 			os.RemoveAll(filepath.Join(s.Dir, "versions", rec.ID))
 		}
 	}

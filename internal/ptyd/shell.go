@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/hostenv"
+	"loom/internal/install"
 	"loom/internal/paths"
 )
 
@@ -85,6 +88,9 @@ fi
     PS0="${PS0:-}"$'\033]133;C\007'
   fi
 fi
+__argo_auto_rc="${BASH_SOURCE[0]%/*}/../auto-aliases.sh"
+[ -r "$__argo_auto_rc" ] && . "$__argo_auto_rc"
+unset __argo_auto_rc
 `
 
 // zshStartup sources the user's file of the same name with ZDOTDIR set to
@@ -122,6 +128,13 @@ const zshHooks = `if [[ -z $__loom_si ]]; then
 fi
 `
 
+// zshAutoAliases sources Argo's optional interactive auto-manage aliases while
+// ZDOTDIR still points at <state>/shell/zsh.
+const zshAutoAliases = `__argo_auto_rc="${ZDOTDIR:-}/../auto-aliases.sh"
+[[ -r "$__argo_auto_rc" ]] && . "$__argo_auto_rc"
+unset __argo_auto_rc
+`
+
 // zshDone hands ZDOTDIR back to the user once the last startup file ran.
 const zshDone = `ZDOTDIR=$LOOM_USER_ZDOTDIR
 unset LOOM_USER_ZDOTDIR
@@ -133,7 +146,7 @@ func shellFiles() map[string]string {
 		"zsh/.zshenv":   zshStartup(".zshenv"),
 		"zsh/.zprofile": zshStartup(".zprofile"),
 		// U175: after the user's files, which may set PATH afresh.
-		"zsh/.zshrc":  zshStartup(".zshrc") + hostenv.ToolPathShell + zshHooks + "[[ -o login ]] || {\n" + zshDone + "}\n",
+		"zsh/.zshrc":  zshStartup(".zshrc") + hostenv.ToolPathShell + zshHooks + zshAutoAliases + "[[ -o login ]] || {\n" + zshDone + "}\n",
 		"zsh/.zlogin": zshStartup(".zlogin") + hostenv.ToolPathShell + zshDone,
 	}
 }
@@ -146,18 +159,323 @@ func writeShellFiles(dir string) error {
 		}
 	}
 	for name, content := range shellFiles() {
-		path := filepath.Join(dir, name)
-		if old, err := os.ReadFile(path); err == nil && string(old) == content {
+		if err := writeShellFileAtomic(filepath.Join(dir, name), content); err != nil {
+			return err
+		}
+	}
+	profiles, _ := providers.SnapshotProfiles()
+	_ = writeAutoAliasesFile(dir, profiles)
+	return nil
+}
+
+// RefreshAutoAliases regenerates <state>/shell/auto-aliases.sh atomically from
+// the current profile catalog (called on daemon startup and after profile or
+// auto-manage setting edits).
+func RefreshAutoAliases() error {
+	state, err := paths.StateDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(state, "shell")
+	for _, d := range []string{state, dir} {
+		if err := paths.PrivateDir(d); err != nil {
+			return err
+		}
+	}
+	catalog, err := providers.Catalog()
+	var profiles []model.Profile
+	if err == nil {
+		profiles = providers.ProfilesFromCatalog(catalog)
+	}
+	return writeAutoAliasesFile(dir, profiles)
+}
+
+var validAutoAliasName = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+
+type autoAliasEntry struct {
+	cmd     string
+	isAlias bool
+}
+
+func autoAliasEntries(profiles []model.Profile) []autoAliasEntry {
+	hidden := map[string]bool{}
+	seen := map[string]int{}
+	var entries []autoAliasEntry
+	add := func(cmd string, isAlias bool) {
+		cmd = strings.TrimSpace(cmd)
+		if cmd == "" || strings.ContainsRune(cmd, filepath.Separator) || !validAutoAliasName.MatchString(cmd) {
+			return
+		}
+		if idx, ok := seen[cmd]; ok {
+			if isAlias {
+				entries[idx].isAlias = true
+			}
+			return
+		}
+		seen[cmd] = len(entries)
+		entries = append(entries, autoAliasEntry{cmd: cmd, isAlias: isAlias})
+	}
+	for _, p := range profiles {
+		if p.Hidden {
+			hidden[strings.TrimSpace(p.Command)] = true
+		}
+	}
+	for _, builtin := range []string{"claude", "codex"} {
+		if !hidden[builtin] {
+			add(builtin, false)
+		}
+	}
+	for _, p := range profiles {
+		if p.Hidden || (p.Engine != "claude" && p.Engine != "codex") {
 			continue
 		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
-			return err
+		add(p.Command, p.Alias)
+	}
+	return entries
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func renderAutoAliases(argoBin string, profiles []model.Profile) string {
+	entries := autoAliasEntries(profiles)
+	var b strings.Builder
+	b.WriteString("# Argo auto-manage CLI shell integration, written by argo. Not a user file.\n")
+	b.WriteString("__argo_bin=" + shellSingleQuote(argoBin) + "\n\n")
+	b.WriteString(`__argo_auto_bypass() {
+  [ -n "${ARGO_NO_AUTO_MANAGE:-}" ] && return 0
+  [ -z "${LOOM_TERMINAL_ID:-}" ] && return 0
+  [ -n "${LOOM_RUN_ID:-}" ] && return 0
+  [ -n "${LOOM_TASK_ID:-}" ] && return 0
+  [ -n "${TMUX:-}" ] && return 0
+  [ -n "${STY:-}" ] && return 0
+  [ -t 0 ] && [ -t 1 ] || return 0
+  [ -n "${__argo_bin:-}" ] && [ -x "$__argo_bin" ] || return 0
+  return 1
+}
+
+__argo_auto_cli() {
+  local __cmd="$1"
+  shift
+  if __argo_auto_bypass; then
+    command -- "$__cmd" "$@"
+    return $?
+  fi
+  "$__argo_bin" _auto -- "$__cmd" "$@"
+}
+
+__argo_auto_cli_fn() {
+  local __cmd="$1"
+  shift
+  if ! __argo_auto_bypass && "$__argo_bin" _auto --check --alias -- "$__cmd" "$@"; then
+    "$__argo_bin" _auto --alias -- "$__cmd" "$@"
+    return $?
+  fi
+  local __had=0 __prev="${ARGO_NO_AUTO_MANAGE:-}" __ec=0
+  [ -n "${ARGO_NO_AUTO_MANAGE+x}" ] && __had=1
+  ARGO_NO_AUTO_MANAGE=1
+  export ARGO_NO_AUTO_MANAGE
+  "__argo_orig_fn_$__cmd" "$@" || __ec=$?
+  if [ "$__had" = "1" ]; then
+    ARGO_NO_AUTO_MANAGE="$__prev"
+  else
+    unset ARGO_NO_AUTO_MANAGE
+  fi
+  return $__ec
+}
+
+__argo_auto_eval_orig() {
+  local __cmd="$1" __orig="$2" __ec=0
+  shift 2
+  local -x ARGO_NO_AUTO_MANAGE=1
+  unalias -- "$__cmd" 2>/dev/null || true
+  eval "__argo_auto_eval_fn() {
+$__orig \"\$@\"
+}" || __ec=$?
+  alias -- "$__cmd=__argo_auto_cli_alias $__cmd"
+  if [ "$__ec" -ne 0 ]; then
+    unset -f __argo_auto_eval_fn 2>/dev/null || true
+    return "$__ec"
+  fi
+  __argo_auto_eval_fn "$@" || __ec=$?
+  unset -f __argo_auto_eval_fn 2>/dev/null || true
+  return "$__ec"
+}
+
+if [ -n "${ZSH_VERSION:-}" ]; then
+  typeset -gA __argo_orig_aliases 2>/dev/null || true
+  __argo_auto_cli_alias() {
+    local __cmd="$1"
+    shift
+    local __orig="${__argo_orig_aliases[$__cmd]:-}"
+    if [ -z "$__orig" ]; then
+      command -- "$__cmd" "$@"
+      return $?
+    fi
+    if __argo_auto_bypass; then
+      __argo_auto_eval_orig "$__cmd" "$__orig" "$@"
+      return $?
+    fi
+    if "$__argo_bin" _auto --check --alias -- "$__cmd" "$@"; then
+      "$__argo_bin" _auto --alias -- "$__cmd" "$@"
+      return $?
+    fi
+    __argo_auto_eval_orig "$__cmd" "$__orig" "$@"
+  }
+  __argo_install_auto_alias() {
+    local __cmd="$1" __is_alias="$2" __kind
+    __kind=$(whence -w -- "$__cmd" 2>/dev/null) || __kind=""
+    case "$__kind" in
+      *": alias")
+        if [ "$__is_alias" = "1" ]; then
+          local __cur="${aliases[$__cmd]:-}"
+          case "$__cur" in
+            ""|__argo_auto_cli*) ;;
+            *)
+              __argo_orig_aliases[$__cmd]="$__cur"
+              alias -- "$__cmd=__argo_auto_cli_alias $__cmd"
+              ;;
+          esac
+        fi
+        ;;
+      *": function")
+        if [ "$__is_alias" = "1" ]; then
+          local __cur="${functions[$__cmd]:-}"
+          case "$__cur" in
+            ""|*__argo_auto_cli_fn*|*"builtin autoload -X"*) ;;
+            *)
+              setopt localoptions noaliases 2>/dev/null || true
+              functions[__argo_orig_fn_$__cmd]="$__cur"
+              functions[$__cmd]="__argo_auto_cli_fn '$__cmd' \"\$@\""
+              ;;
+          esac
+        fi
+        ;;
+      *": builtin"|*": reserved")
+        ;;
+      *)
+        alias -- "$__cmd=__argo_auto_cli $__cmd"
+        ;;
+    esac
+  }
+elif [ -n "${BASH_VERSION:-}" ]; then
+  if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] 2>/dev/null; then
+    eval 'declare -A __argo_orig_aliases' 2>/dev/null || true
+    __argo_auto_cli_alias() {
+      local __cmd="$1"
+      shift
+      local __orig="${__argo_orig_aliases[$__cmd]:-}"
+      if [ -z "$__orig" ]; then
+        command -- "$__cmd" "$@"
+        return $?
+      fi
+      if __argo_auto_bypass; then
+        __argo_auto_eval_orig "$__cmd" "$__orig" "$@"
+        return $?
+      fi
+      if "$__argo_bin" _auto --check --alias -- "$__cmd" "$@"; then
+        "$__argo_bin" _auto --alias -- "$__cmd" "$@"
+        return $?
+      fi
+      __argo_auto_eval_orig "$__cmd" "$__orig" "$@"
+    }
+  fi
+  __argo_install_auto_alias() {
+    local __cmd="$1" __is_alias="$2" __kind
+    __kind=$(type -t -- "$__cmd" 2>/dev/null) || __kind=""
+    case "$__kind" in
+      alias)
+        if [ "$__is_alias" = "1" ] && [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] 2>/dev/null; then
+          local __cur="${BASH_ALIASES[$__cmd]:-}"
+          case "$__cur" in
+            ""|__argo_auto_cli*) ;;
+            *)
+              __argo_orig_aliases["$__cmd"]="$__cur"
+              alias -- "$__cmd=__argo_auto_cli_alias $__cmd"
+              ;;
+          esac
+        fi
+        ;;
+      function)
+        if [ "$__is_alias" = "1" ]; then
+          local __body __had_ea=0
+          __body=$(declare -f -- "$__cmd" 2>/dev/null) || __body=""
+          case "$__body" in
+            ""|*__argo_auto_cli_fn*) ;;
+            *)
+              if shopt -q expand_aliases 2>/dev/null; then
+                __had_ea=1
+                shopt -u expand_aliases
+              fi
+              if eval -- "__argo_orig_fn_${__body}" 2>/dev/null; then
+                eval -- "$__cmd () { __argo_auto_cli_fn '$__cmd' \"\$@\"; }"
+              fi
+              [ "$__had_ea" = "1" ] && shopt -s expand_aliases
+              ;;
+          esac
+        fi
+        ;;
+      builtin|keyword)
+        ;;
+      *)
+        alias -- "$__cmd=__argo_auto_cli $__cmd"
+        ;;
+    esac
+  }
+fi
+
+if [ -n "${ZSH_VERSION:-}${BASH_VERSION:-}" ]; then
+`)
+	for _, e := range entries {
+		flag := "0"
+		if e.isAlias {
+			flag = "1"
 		}
-		if err := os.Rename(tmp, path); err != nil {
-			os.Remove(tmp)
-			return err
-		}
+		fmt.Fprintf(&b, "  __argo_install_auto_alias %s %s\n", shellSingleQuote(e.cmd), flag)
+	}
+	b.WriteString("  unset -f __argo_install_auto_alias 2>/dev/null || true\nfi\n")
+	return b.String()
+}
+
+func writeAutoAliasesFile(dir string, profiles []model.Profile) error {
+	exe, err := paths.Executable()
+	if err != nil {
+		exe = ""
+	} else {
+		exe = install.StablePath(exe)
+	}
+	content := renderAutoAliases(exe, profiles)
+	return writeShellFileAtomic(filepath.Join(dir, "auto-aliases.sh"), content)
+}
+
+func writeShellFileAtomic(path, content string) error {
+	if old, err := os.ReadFile(path); err == nil && string(old) == content {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	return nil
 }

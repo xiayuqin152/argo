@@ -16,6 +16,7 @@ const HOST = [
   { fields: { continuePlan: 'plan', continuePlanLimit: 'planLimit', autoResume: 'errors' }, get: (a) => a.continueSettings(),
     put: (a, body) => a.setContinueSettings(body) },
   { fields: { fastForwardLocalMain: 'fastForwardLocalMain' }, get: (a) => a.gitSettings(), put: (a, body) => a.setGitSettings(body) },
+  { fields: { autoManageCLI: 'enabled' }, get: (a) => a.autoManageSettings(), put: (a, body) => a.setAutoManageSettings(body) },
 ];
 export const sourceOf = (key) => HOST.find((src) => key in src.fields);
 const valid = (key, v) => typeof v === typeof DEFAULT_SETTINGS[key] && (typeof v !== 'number' || (Number.isInteger(v) && v > 0));
@@ -73,7 +74,7 @@ export function restoreHostSettings() {
 function refreshHostSource(src, state, id, { batch = false } = {}) {
   if (id !== activeHostID()) return;
   showHostSource(src, state);
-  saveSettings();
+  if (!Object.values(state.fields).some((f) => !f.confirmed && f.pending > 0)) saveSettings();
   bus.emit('host-settings', { batch });
 }
 
@@ -84,7 +85,8 @@ export function writeHost(src, body, { hostID: id = activeHostID(), onError } = 
   const patch = { ...body }, versions = {};
   for (const [key, name] of Object.entries(src.fields)) {
     if (!(name in patch)) continue;
-    const field = state.fields[key] ||= { value: app.settings[key], version: 0, pending: 0, confirmed: false };
+    const field = state.fields[key] ||= { value: app.settings[key], fallback: app.settings[key], version: 0, pending: 0, confirmed: false };
+    if (!field.confirmed && !field.pending) field.fallback = field.value;
     versions[key] = ++field.version;
     field.pending++;
     field.value = patch[name];
@@ -101,7 +103,10 @@ export function writeHost(src, body, { hostID: id = activeHostID(), onError } = 
         const field = state.fields[key];
         if (version !== field.version) continue;
         if (field.confirmed) field.value = field.saved;
-        else host.errors[key] = '尚未读到这台主机的当前值';
+        else {
+          field.value = field.fallback;
+          host.errors[key] ||= '尚未读到这台主机的当前值';
+        }
         if (id === activeHostID()) onError?.(err);
       }
       throw err;

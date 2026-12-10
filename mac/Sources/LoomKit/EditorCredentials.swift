@@ -88,9 +88,98 @@ public enum EditorOrigins {
         return "来自远程 \(editorHostName) 的编辑器\n\n\(message)"
     }
 
+    /// Attributes a native JS modal panel (`alert`/`confirm`/`prompt`) to its
+    /// initiating frame and fails closed (`nil`) for opaque/sandboxed or
+    /// retired/unknown frames so untrusted subframes cannot spoof native dialogs.
+    public static func resolvePanelMessage(
+        _ message: String,
+        sourceOrigin: String?,
+        pageOrigin: String,
+        editorHostName: (String) -> String?
+    ) -> String? {
+        if let local = canonical(pageOrigin), sourceOrigin == local {
+            return message
+        }
+        if let sourceOrigin, let hostName = editorHostName(sourceOrigin), !hostName.isEmpty {
+            return panelMessage(message, editorHostName: hostName)
+        }
+        return nil
+    }
+
     public static func origin(of url: URL) -> String? {
         guard url.scheme == "http", url.host == "127.0.0.1", let port = url.port else { return nil }
         return canonical("http://127.0.0.1:\(port)")
+    }
+
+    /// Derives a canonical loopback HTTP origin from a WebKit `WKSecurityOrigin`
+    /// tuple. Opaque/sandboxed origins (`protocol == ""`, `host == ""`, `port == 0`)
+    /// stay `nil` rather than falling back to a frame's request URL.
+    public static func origin(protocol scheme: String, host: String, port: Int) -> String? {
+        guard scheme == "http", host == "127.0.0.1", (1...65535).contains(port) else { return nil }
+        return canonical("http://127.0.0.1:\(port)")
+    }
+
+    /// `about:` navigations are restricted to `about:blank` / `about:srcdoc` in
+    /// subframes initiated either by the trusted main page (e.g. unloading an
+    /// editor iframe via `iframe.src = 'about:blank'`) or by a registered
+    /// `E_host` editor within its own origin (never targeting the main frame or
+    /// a frame belonging to another origin).
+    public static func allowsAboutFrame(
+        url: URL,
+        targetIsMainFrame: Bool,
+        sourceIsMainFrame: Bool,
+        sourceOrigin: String?,
+        sourceEditor: String?,
+        currentOrigin: String?,
+        pageOrigin: String
+    ) -> Bool {
+        guard !targetIsMainFrame else { return false }
+        let target = url.absoluteString.lowercased()
+        guard target == "about:blank" || target == "about:srcdoc" else { return false }
+        if sourceIsMainFrame {
+            guard let local = canonical(pageOrigin), sourceOrigin == local else { return false }
+            return true
+        }
+        if let sourceEditor {
+            return currentOrigin == nil || currentOrigin == sourceEditor
+        }
+        return false
+    }
+
+    /// Whether `url` targets the Mac's local daemon port via any loopback host
+    /// spelling (`127.0.0.1`, `localhost`, `[::1]`, numeric IPv4, etc.).
+    public static func targetsLocalPort(_ url: URL, port: Int) -> Bool {
+        guard port > 0, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return false
+        }
+        guard BrowserEgress.isLoopback(url) else { return false }
+        let effectivePort = url.port ?? (scheme == "https" ? 443 : 80)
+        return effectivePort == port
+    }
+
+    public enum PopupHostResolution: Equatable, Sendable {
+        case focusedHost
+        case editorHost(UUID)
+        case reject
+    }
+
+    /// Attributes a popup (`window.open` / `target="_blank"`) to its initiating
+    /// frame: the trusted main page uses `focusedHost`, a registered editor
+    /// frame (or its inherited-origin `about:blank` child) uses its owning
+    /// remote host, and opaque/unknown subframes are rejected.
+    public static func resolvePopupHost(
+        sourceIsMainFrame: Bool,
+        sourceOrigin: String?,
+        pageOrigin: String,
+        editorHostID: (String) -> UUID?
+    ) -> PopupHostResolution {
+        if sourceIsMainFrame, let local = canonical(pageOrigin), sourceOrigin == local {
+            return .focusedHost
+        }
+        if let sourceOrigin, let hostID = editorHostID(sourceOrigin) {
+            return .editorHost(hostID)
+        }
+        return .reject
     }
 }
 

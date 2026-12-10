@@ -2,6 +2,7 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -592,6 +593,13 @@ func TestTaskRunnerProcess(t *testing.T) {
 	}
 	if len(os.Args) > 2 && os.Args[len(os.Args)-2] == "_check" {
 		if err := RunConfirmedCheck(os.Args[len(os.Args)-1]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) > 2 && os.Args[len(os.Args)-2] == "_drain" && os.Args[len(os.Args)-1] == "--once" {
+		if err := DrainQueue(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -1410,5 +1418,118 @@ func TestWaitReturnsAfterTheRunnerIsDone(t *testing.T) {
 	first.Close()
 	if got, err := WaitTasks([]string{"chain-1"}, time.Second); err != nil || got[0].ID != "chain-2" {
 		t.Errorf("after the first runner let go: %+v %v", got, err)
+	}
+}
+
+// B20: An orphaned task stuck in task_cleanup_failed must still protect its
+// own checkout and session, without bricking unrelated StartTaskSpec,
+// DrainQueue, or checkTaskSessionBusy calls host-wide. Genuine read/store
+// failures must still fail closed.
+func TestTaskStartNotBlockedByUnrelatedCleanupFailedOrphan(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	taskTestScript(t, filepath.Join(dir, "dscc"), "cat >/dev/null\nexit 0")
+
+	orphanDir := t.TempDir()
+	otherDir := t.TempDir()
+	home := filepath.Join(dir, ".claude")
+
+	// Live orphan PGID leader whose runner died while StopRequested is true ->
+	// RefreshTask triggers cleanupOrphanTaskContext -> errTaskGroupUnverified
+	// and persists ErrorCode="task_cleanup_failed" while remaining !Ended().
+	ready := filepath.Join(dir, "orphan-ready")
+	cmd := exec.Command("sh", "-c", `trap '' TERM; : > "$1"; while :; do sleep 1; done`, "orphan", ready)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cli := startTaskTestProcess(t, cmd)
+	awaitTaskCondition(t, func() bool { _, err := os.Stat(ready); return err == nil })
+
+	pid := cli.cmd.Process.Pid
+	orphanMeta := TaskMeta{
+		ID: "orphan-stuck", ProtocolVersion: TaskProtocolVersion,
+		CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC", Autonomy: AutonomyFull,
+		Workdir: orphanDir, WriteRoot: orphanDir, NativeHome: home,
+		SessionID: "sess-orphan", Status: TaskRunning, StopRequested: true,
+		PID: pid, ProcessStart: ProcessStart(pid), RunnerPID: exitedTaskPID(t),
+		Created: time.Now().Add(-time.Minute),
+	}
+	writeTaskFixture(t, orphanMeta, "orphan prompt")
+
+	// 1. Unrelated StartTaskSpec in another checkout/session must succeed.
+	unrelated, err := StartTaskSpec(TaskSpec{
+		CLI: "dscc", Autonomy: AutonomyFull, Name: "unrelated", Workdir: otherDir, Prompt: "work",
+	}, "/bin/true")
+	if err != nil {
+		t.Fatalf("unrelated StartTaskSpec blocked by task_cleanup_failed orphan: %v", err)
+	}
+	gotOrphan, err := ReadTask("orphan-stuck")
+	if err != nil || gotOrphan.Ended() || gotOrphan.ErrorCode != "task_cleanup_failed" {
+		t.Fatalf("orphan should remain non-ended task_cleanup_failed: %+v %v", gotOrphan, err)
+	}
+
+	// 2. Conflicting StartTaskSpec in the orphan's own checkout must still be refused.
+	if _, err := StartTaskSpec(TaskSpec{
+		CLI: "dscc", Autonomy: AutonomyFull, Name: "conflict-checkout", Workdir: orphanDir, Prompt: "work",
+	}, "/bin/true"); err == nil {
+		t.Fatal("StartTaskSpec in orphan's own checkout was unexpectedly allowed")
+	}
+
+	// 3. checkTaskSessionBusy must still refuse the orphan's own session, while
+	// an orphan with empty SessionID must not block unrelated sessions.
+	if err := checkTaskSessionBusy(context.Background(), "claude", home, "sess-orphan", false); !errors.Is(err, ErrTaskSessionBusy) {
+		t.Fatalf("orphan session check = %v, want ErrTaskSessionBusy", err)
+	}
+	if _, err := updateTask("orphan-stuck", func(m *TaskMeta) bool { m.SessionID = ""; return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkTaskSessionBusy(context.Background(), "claude", home, "sess-unrelated", false); err != nil {
+		t.Fatalf("unrelated session blocked by empty-session task_cleanup_failed orphan: %v", err)
+	}
+
+	// 4. DrainQueue with a dependent queued on orphan-stuck must keep the
+	// dependent in QueueAfter without failing unrelated queued tasks.
+	if _, err := updateTask(unrelated.ID, func(m *TaskMeta) bool {
+		done := time.Now().UTC()
+		m.Status, m.Finished = TaskDone, &done
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := StartTaskSpec(TaskSpec{
+		CLI: "dscc", Autonomy: AutonomyReadonly, Name: "dep", Workdir: t.TempDir(), Prompt: "after orphan",
+		After: []string{"orphan-stuck"},
+	}, "/bin/true")
+	if err != nil || dep.Status != TaskQueued || dep.QueueReason != QueueAfter {
+		t.Fatalf("dependent queued behind orphan: %+v %v", dep, err)
+	}
+	writeTaskFixture(t, TaskMeta{
+		ID: "queued-other", CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC",
+		Autonomy: AutonomyReadonly, Workdir: t.TempDir(), Status: TaskQueued,
+		Created: time.Now(), Executable: "/bin/true",
+	}, "other")
+	if err := DrainQueue(); err != nil {
+		t.Fatalf("DrainQueue failed due to task_cleanup_failed prerequisite: %v", err)
+	}
+	if got := mustRead(t, dep.ID); got.Status != TaskQueued || got.QueueReason != QueueAfter {
+		t.Fatalf("dependent should stay QueueAfter: %+v", got)
+	}
+	if got := mustRead(t, "queued-other"); got.Status == TaskQueued {
+		t.Fatalf("unrelated queued task was not drained: %+v", got)
+	}
+
+	// 5. Genuine unreadable/corrupt meta.json must still fail StartTaskSpec closed.
+	writeTaskFixture(t, TaskMeta{ID: "corrupt-live", Status: TaskRunning, Created: time.Now(), Workdir: t.TempDir()}, "p")
+	corruptPath, err := TaskFile("corrupt-live", "meta.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartTaskSpec(TaskSpec{
+		CLI: "dscc", Autonomy: AutonomyReadonly, Name: "after-corrupt", Workdir: t.TempDir(), Prompt: "work",
+	}, "/bin/true"); err == nil {
+		t.Fatal("corrupt task record did not fail StartTaskSpec closed")
 	}
 }

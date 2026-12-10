@@ -575,3 +575,69 @@ func TestSkillsPrepareRejectsMidFetchSymlinkRedirectAndCleansStage(t *testing.T)
 		t.Fatalf("staging or review dirs left behind after rejected Prepare: %v", entries)
 	}
 }
+
+func TestSkillsSecondUninstallPreservesOtherBackupsAndPruneIgnoresUninstalls(t *testing.T) {
+	base := t.TempDir()
+	srcKeep := filepath.Join(base, "src-keep")
+	srcDemo := filepath.Join(base, "src-demo")
+	srcChurn := filepath.Join(base, "src-churn")
+	s := Store{Dir: filepath.Join(base, "state")}
+	target := Target{Scope: "global", CLI: "codex", Root: filepath.Join(base, "selected")}
+
+	// Install and upgrade unrelated skill "keep" so it has rollbackable version backups.
+	fixture(t, srcKeep, "keep-v1")
+	keep1 := installOnce(t, s, target, "keep", Source{Kind: "local", Path: srcKeep})
+	fixture(t, srcKeep, "keep-v2")
+	keep2 := installOnce(t, s, target, "keep", Source{Kind: "local", Path: srcKeep})
+
+	// Install and uninstall "demo" twice. The second uninstall sees the earlier
+	// empty-ID uninstall record in history.json and must not wipe versions/.
+	fixture(t, srcDemo, "demo-v1")
+	installOnce(t, s, target, "demo", Source{Kind: "local", Path: srcDemo})
+	if _, err := s.Uninstall(target, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	fixture(t, srcDemo, "demo-v2")
+	installOnce(t, s, target, "demo", Source{Kind: "local", Path: srcDemo})
+	if _, err := s.Uninstall(target, "demo"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{keep1.ID, keep2.ID} {
+		if _, err := os.Stat(filepath.Join(s.Dir, "versions", id)); err != nil {
+			t.Fatalf("unrelated skill backup %s was wiped by second uninstall: %v", id, err)
+		}
+	}
+
+	// Rollback of "keep" must still succeed and restore keep-v1.
+	rb, err := s.Prepare(context.Background(), target, "keep", Source{}, nil, true)
+	if err != nil {
+		t.Fatalf("rollback Prepare of unrelated skill failed: %v", err)
+	}
+	if _, err := s.Apply(rb.ID); err != nil {
+		t.Fatalf("rollback Apply of unrelated skill failed: %v", err)
+	}
+	if got := string(mustRead(t, filepath.Join(target.Root, "keep", "SKILL.md"))); !strings.Contains(got, "keep-v1") {
+		t.Fatalf("rollback did not restore keep-v1: %q", got)
+	}
+
+	// Empty-ID uninstall records must not consume VersionKeep slots during pruneVersions.
+	for i := 0; i < 3; i++ {
+		fixture(t, srcChurn, "churn-pre-"+string(rune('0'+i)))
+		installOnce(t, s, target, "churn", Source{Kind: "local", Path: srcChurn})
+		if _, err := s.Uninstall(target, "churn"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var keptIDs []string
+	for i := 0; i < VersionKeep; i++ {
+		fixture(t, srcChurn, "churn-keep-"+string(rune('0'+i)))
+		rec := installOnce(t, s, target, "churn", Source{Kind: "local", Path: srcChurn})
+		keptIDs = append(keptIDs, rec.ID)
+	}
+	for _, id := range keptIDs {
+		if _, err := os.Stat(filepath.Join(s.Dir, "versions", id)); err != nil {
+			t.Fatalf("version backup %s prematurely evicted by uninstall records: %v", id, err)
+		}
+	}
+}

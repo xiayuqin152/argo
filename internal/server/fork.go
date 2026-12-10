@@ -208,6 +208,9 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	}
 	// A fork keeps the source's lower permission level (FT8-03); a target
 	// that cannot apply it is refused before anything is recorded.
+	if source.InPlace && source.Autonomy == "" && !providers.InPlaceHasVerifiedBypass(source) {
+		return forkView{}, invalid("原位托管会话未记录全权限绕过，不能静默升级为全权限分叉")
+	}
 	if source.Autonomy != "" {
 		if m.Autonomy, err = s.launchAutonomy(m.Profile, m.CWD, source.Autonomy); err != nil {
 			return forkView{}, invalid("%s", err.Error())

@@ -221,13 +221,22 @@ function rebuild(skipCatalog = null) {
   // up try again. The link module answers by asking the gate below.
   for (const v of next) {
     const was = prev.find((p) => p.id === v.id);
-    if (was && was.online !== v.online) bus.emit('link', { hostID: v.id });
+    if (was && was.online !== v.online) {
+      cancelCatalogLoad(v.id);
+      if (issues.delete(v.id)) bus.emit('hosts-catalog', v.id);
+      bus.emit('link', { hostID: v.id });
+    }
   }
   for (const v of next) if (!catalogs.has(v.id)) { const s = readSnapshot(v.id); if (s) catalogs.set(v.id, s); }
   // A host that just became usable starts a new read cycle.
   for (const v of next) {
     const was = prev.find((p) => p.id === v.id);
-    if (v.online && (!was || !was.online)) { cycleOf(v.id).reset(); if (v.id !== skipCatalog) void loadCatalog(v.id); }
+    if (v.online && (!was || !was.online)) {
+      cancelCatalogLoad(v.id);
+      issues.delete(v.id);
+      cycleOf(v.id).reset();
+      if (v.id !== skipCatalog) void loadCatalog(v.id);
+    }
   }
   // A host that left the list is gone from memory. Its saved snapshot is only
   // removed when the shell's own list says so: the shell's saved hosts are
@@ -243,9 +252,19 @@ function rebuild(skipCatalog = null) {
   if (!same) bus.emit('hosts', views);
 }
 
+function cancelCatalogLoad(id) {
+  const inflight = loading.get(id);
+  if (inflight) {
+    loading.delete(id);
+    inflight.ctl?.abort?.();
+  }
+  clearTimeout(timers.get(id));
+  timers.delete(id);
+}
+
 function forget(id, { snapshot }) {
-  catalogs.delete(id); issues.delete(id); cycles.delete(id); loading.delete(id);
-  clearTimeout(timers.get(id)); timers.delete(id);
+  cancelCatalogLoad(id);
+  catalogs.delete(id); issues.delete(id); cycles.delete(id);
   if (!snapshot) return;
   // F9: the shell's saved-host list no longer has it, so the page's own
   // records for that host (layout, drafts, recents, catalog) go too. A router
@@ -261,23 +280,30 @@ export async function loadCatalog(hostID, { manual = false } = {}) {
   const view = hostView(hostID);
   if (!view || !view.online || hostID === activeHostID()) return false; // the focused host's lists are main.js's
   const cycle = cycleOf(hostID);
-  if (manual) cycle.reset();
-  else if (cycle.isExhausted) return false;
-  if (loading.has(hostID)) return false;
+  if (manual) {
+    cycle.reset();
+    const prev = loading.get(hostID);
+    if (prev) { loading.delete(hostID); prev.ctl?.abort?.(); }
+  } else {
+    if (cycle.isExhausted) return false;
+    if (loading.has(hostID)) return false;
+  }
   const my = ++sequence;
-  loading.set(hostID, my);
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  loading.set(hostID, { seq: my, ctl });
   clearTimeout(timers.get(hostID)); timers.delete(hostID);
   try {
     const bound = apiFor(hostID);
-    const [projects, workspaces] = await Promise.all([bound.projects(), bound.workspaces()]);
-    if (loading.get(hostID) !== my) return false;
+    const opts = ctl ? { signal: ctl.signal } : undefined;
+    const [projects, workspaces] = await Promise.all([bound.projects(opts), bound.workspaces(opts)]);
+    if (loading.get(hostID)?.seq !== my || !hostView(hostID)?.online) return false;
     if (!Array.isArray(projects) || !Array.isArray(workspaces)) throw new Error('项目或工作区列表格式异常');
     cycle.reset();
     bus.emit('workspace-list-read', { hostID, workspaces });
     if (hostID !== activeHostID()) noteCatalog(hostID, projects, workspaces);
     return true;
   } catch (e) {
-    if (loading.get(hostID) !== my) return false;
+    if (loading.get(hostID)?.seq !== my || hostID === activeHostID() || !hostView(hostID)?.online) return false;
     // A dev machine that refuses the shell's credential needs pairing again;
     // the row says so even after a reload (the verdict is re-learned here).
     // Only a 401 that carries this host's own id came from that host: a bare
@@ -292,7 +318,7 @@ export async function loadCatalog(hostID, { manual = false } = {}) {
     bus.emit('hosts-catalog', hostID);
     return false;
   } finally {
-    if (loading.get(hostID) === my) loading.delete(hostID);
+    if (loading.get(hostID)?.seq === my) loading.delete(hostID);
   }
 }
 
@@ -350,6 +376,7 @@ export async function initHosts({ router: isRouter = false, skipCatalog = null }
     routerPausedRetry = false;
     void readRouter();
   };
+  bus.on('host', (id) => { if (typeof id === 'string') cancelCatalogLoad(id); });
   bus.on('manual-reconnect', () => onRouterReconnect({ manual: true }));
   bus.on('transport-reconnect', () => onRouterReconnect({ manual: false }));
   if (typeof document !== 'undefined') {

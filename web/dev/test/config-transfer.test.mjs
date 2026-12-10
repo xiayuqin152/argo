@@ -54,7 +54,7 @@ test('every page setting is a page default, and the argo-owned switches stay out
   for (const k of carried) assert.ok(defaults.includes(k), k);
   // These are written through loomd (the host's sections), never from the page.
   assert.deepEqual(defaults.filter((k) => !carried.includes(k)).sort(),
-    ['browserAgentTabLimit', 'browserAgentTools', 'checkpointAuto', 'checkpointAutoError', 'checkpointKeep', 'continuePlan', 'continuePlanLimit', 'fastForwardLocalMain', 'phoneAgentTools', 'uiAgentTools']);
+    ['autoManageCLI', 'browserAgentTabLimit', 'browserAgentTools', 'checkpointAuto', 'checkpointAutoError', 'checkpointKeep', 'continuePlan', 'continuePlanLimit', 'fastForwardLocalMain', 'phoneAgentTools', 'uiAgentTools']);
 });
 
 test('customShortcuts: a valid override map is carried, a malformed one is skipped', () => {

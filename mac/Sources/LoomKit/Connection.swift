@@ -23,14 +23,16 @@ public enum Health {
     }
 
     /// A URL session that never goes through a proxy (the tunnel is on
-    /// loopback) and keeps no cookies or cache.
+    /// loopback), never follows redirects (which would leak the Bearer token
+    /// or allow SSRF), and keeps no cookies or cache.
     public static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
+        config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: HealthRedirectGuard(), delegateQueue: nil)
     }()
 
     /// Why one health request did not succeed, in words for a failure message.
@@ -151,6 +153,15 @@ public enum Health {
             try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
         }
         return result
+    }
+}
+
+/// Refuses all HTTP redirects on `Health.session` so loopback Bearer tokens
+/// are never forwarded to another port/host and remote peers cannot trigger SSRF.
+private final class HealthRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 

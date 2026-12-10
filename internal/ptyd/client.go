@@ -810,6 +810,69 @@ func (c *Client) DetachShutdown() error {
 	return err
 }
 
+// AttachAgentSpec describes an in-place Agent promotion on a live plain terminal.
+type AttachAgentSpec struct {
+	Agent     json.RawMessage
+	Run       string
+	Launch    string
+	PID       int
+	Start     string
+	AutoTitle string
+}
+
+// ErrAttachAgentUnsupported is an older daemon's refusal of attach-agent.
+var ErrAttachAgentUnsupported = errors.New("终端服务版本旧，暂不支持原位托管")
+
+// ErrDetachAgentUnsupported is an older daemon's refusal of detach-agent.
+var ErrDetachAgentUnsupported = errors.New("终端服务版本旧，暂不支持原位解除托管")
+
+// AttachAgent promotes a live non-external plain terminal into an in-place
+// managed Agent bound to spec.PID/spec.Start. Older daemons return
+// ErrAttachAgentUnsupported so callers can fall back seamlessly.
+func (c *Client) AttachAgent(id string, spec AttachAgentSpec) (Info, error) {
+	return c.AttachAgentContext(context.Background(), id, spec)
+}
+
+// AttachAgentContext is AttachAgent bound to the caller's context lifetime.
+func (c *Client) AttachAgentContext(ctx context.Context, id string, spec AttachAgentSpec) (Info, error) {
+	resp, err := c.callContext(ctx, Request{
+		Op:        "attach-agent",
+		ID:        id,
+		Run:       spec.Run,
+		Launch:    spec.Launch,
+		PID:       spec.PID,
+		Start:     spec.Start,
+		Agent:     spec.Agent,
+		AutoTitle: spec.AutoTitle,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), `unknown op "attach-agent"`) {
+			return Info{}, ErrAttachAgentUnsupported
+		}
+		return Info{}, err
+	}
+	if resp.Terminal == nil {
+		return Info{}, errors.New("ptyd 没有返回终端信息")
+	}
+	return *resp.Terminal, nil
+}
+
+// DetachAgent atomically flushes unread input and demotes an in-place Agent
+// terminal back to its waiting shell. Accepted only from the attached owner
+// process (same PID and kernel start identity).
+func (c *Client) DetachAgent(id, run, launch string) error {
+	_, err := c.call(Request{
+		Op:     "detach-agent",
+		ID:     id,
+		Run:    run,
+		Launch: launch,
+	})
+	if err != nil && strings.Contains(err.Error(), `unknown op "detach-agent"`) {
+		return ErrDetachAgentUnsupported
+	}
+	return err
+}
+
 // ReleaseAgent turns id's own Agent terminal into a login shell. The daemon
 // accepts this only from the terminal's current _agent process, and returns
 // the exact integrated argv/environment for that process to exec.

@@ -319,7 +319,9 @@ func (h *debateHub) queueHold(t target, id string) string {
 		if err := h.checkQueueIdentity(t.run, id); err != nil {
 			return "参与者已切换会话，对抗审阅不再投递"
 		}
-		if out.Kind == debate.OutVerdict && d.Status == debate.StatusStopped || d.Status == debate.StatusRunning || out.Kind == debate.OutBrief && d.Status == debate.StatusBriefing {
+		if out.Kind == debate.OutVerdict && d.Status == debate.StatusStopped ||
+			d.Status == debate.StatusRunning && out.Kind != debate.OutBrief && out.Kind != debate.OutVerdict ||
+			out.Kind == debate.OutBrief && d.Status == debate.StatusBriefing {
 			if h.hasDraft(t.info.ID) {
 				return "页面输入框里有你还没发出的草稿；发出或清空后再自动送达"
 			}
@@ -503,6 +505,9 @@ func (h *debateHub) dropQueued(run, marker string) error {
 	s := h.s
 	q, err := s.queue.get(run)
 	if err != nil {
+		if errors.Is(err, errNoAgent) {
+			return nil
+		}
 		return err
 	}
 	defer s.queue.release(run, q)

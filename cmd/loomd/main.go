@@ -285,6 +285,8 @@ func run(args []string) error {
 		return rollbacksCommand(args[1:], os.Stdout)
 	case "_agent":
 		return agentCommand(args[1:])
+	case "_auto":
+		return autoManageCommand(args[1:])
 	case "_env":
 		// The last command of a login-shell snapshot (internal/loginenv).
 		return loginenv.Dump(os.Stdout)
@@ -483,6 +485,15 @@ func agentCommand(args []string) error {
 	if err := store.Write(run, "runtime.json", rt); err != nil {
 		return err
 	}
+	terminalID := os.Getenv("LOOM_TERMINAL_ID")
+	if m.InPlace && terminalID != "" {
+		attachCtx, attachCancel := context.WithTimeout(context.Background(), autoManageCallTimeout)
+		_ = control.Call(attachCtx, "terminal.promote.attach", struct {
+			Run    string `json:"run"`
+			Launch string `json:"launch"`
+		}{Run: run, Launch: m.LaunchID}, nil)
+		attachCancel()
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// Start the direct child in its own process group and promote it onto fd 0
@@ -510,8 +521,10 @@ func agentCommand(args []string) error {
 	}
 	// Pre-write <runDir>/shell-handoff.json before starting CLI so if ptyd is
 	// temporarily down when the CLI exits, _agent can still exec the login shell.
-	terminalID := os.Getenv("LOOM_TERMINAL_ID")
-	writeShellHandoffFallback(run, terminalID)
+	// In-place runs return straight to their already-running parent shell.
+	if !m.InPlace {
+		writeShellHandoffFallback(run, terminalID)
+	}
 
 	signals := make(chan os.Signal, 4)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGPIPE)
@@ -637,6 +650,21 @@ func agentCommand(args []string) error {
 	if !hungUp && isTTY(0) {
 		_ = tcsetpgrp(0, syscall.Getpgrp())
 		flushTTYInputFD(0)
+	}
+	if m.InPlace {
+		if !hungUp && terminalID != "" {
+			clearDone := startClearHCTerminalAgentLabels()
+			if socket, sockErr := ptyd.SocketPath(); sockErr == nil {
+				_ = (&ptyd.Client{Socket: socket}).DetachAgent(terminalID, run, m.LaunchID)
+			}
+			if clearDone != nil {
+				<-clearDone
+			}
+		} else {
+			clearHCTerminalAgentLabels()
+		}
+		os.Exit(code)
+		return nil
 	}
 	var handoffErr error
 	if !hungUp && terminalID != "" && (!viewerLaunch || nativeStarted) {

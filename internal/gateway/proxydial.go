@@ -9,16 +9,47 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	xproxy "golang.org/x/net/proxy"
 
 	"loom/internal/fetch"
 )
+
+const maxConnectResponse = 64 << 10
+
+// validConnectHost accepts bare IPv4/IPv6 literals (without zone suffixes) or
+// ASCII hostnames of 1..255 bytes drawn from [A-Za-z0-9._-]. Rejecting CR, LF,
+// whitespace, control characters, and IPv6 zones prevents HTTP CONNECT header
+// injection and request smuggling.
+func validConnectHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] <= 0x20 || host[i] >= 0x7f {
+			return false
+		}
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	for i := 0; i < len(host); i++ {
+		b := host[i]
+		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		isDigit := b >= '0' && b <= '9'
+		if !isAlpha && !isDigit && b != '.' && b != '-' && b != '_' {
+			return false
+		}
+	}
+	return true
+}
 
 // dialBrowserTarget is the dev-machine egress of a browser `connect` stream.
 // It honors the same network setting as downloads (env/custom/off, with
@@ -28,6 +59,9 @@ func dialBrowserTarget(ctx context.Context, addr string) (net.Conn, error) {
 	host, portText, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("目标地址无效：%v", err)
+	}
+	if !validConnectHost(host) {
+		return nil, fmt.Errorf("目标主机名无效：%q", host)
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port < 1 || port > 65535 {
@@ -71,6 +105,15 @@ func proxyAddress(pu *url.URL, fallback string) string {
 // https proxy is verified normally; the tunneled target is the caller's own
 // TLS session and is never terminated here.
 func dialViaHTTPConnect(ctx context.Context, pu *url.URL, host string, port int) (net.Conn, error) {
+	if !validConnectHost(host) {
+		return nil, fmt.Errorf("目标主机名无效：%q", host)
+	}
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("目标端口无效：%d", port)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fallback := "80"
 	if pu.Scheme == "https" {
 		fallback = "443"
@@ -93,25 +136,63 @@ func dialViaHTTPConnect(ctx context.Context, pu *url.URL, host string, port int)
 		}
 		conn = tc
 	}
-	if err := conn.SetDeadline(time.Now().Add(dialTimeout)); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	deadline := time.Now().Add(dialTimeout)
+	if d, hasDeadline := ctx.Deadline(); hasDeadline && d.Before(deadline) {
+		deadline = d
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cancelled)
+		_ = conn.SetDeadline(time.Unix(1, 0))
+	})
+	var stopOnce sync.Once
+	var stopped bool
+	stopCancel := func() bool {
+		stopOnce.Do(func() {
+			stopped = stop()
+			if !stopped {
+				<-cancelled
+			}
+		})
+		return stopped
+	}
+	defer stopCancel()
+
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 	var req strings.Builder
 	fmt.Fprintf(&req, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
 	if pu.User != nil {
 		user := pu.User.Username()
 		password, _ := pu.User.Password()
+		if strings.ContainsAny(user, "\r\n\x00") || strings.ContainsAny(password, "\r\n\x00") {
+			return nil, fmt.Errorf("代理认证凭据包含非法控制字符")
+		}
 		token := base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
 		fmt.Fprintf(&req, "Proxy-Authorization: Basic %s\r\n", token)
 	}
 	req.WriteString("\r\n")
 	if _, err := io.WriteString(conn, req.String()); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("写入 CONNECT 请求失败：%v", err)
 	}
-	br := bufio.NewReader(conn)
+	lr := &io.LimitedReader{R: conn, N: maxConnectResponse + 1}
+	br := bufio.NewReader(lr)
 	line, err := br.ReadString('\n')
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if lr.N == 0 {
+			return nil, fmt.Errorf("代理 CONNECT 响应超过 %d 字节上限", maxConnectResponse)
+		}
 		return nil, fmt.Errorf("读取 CONNECT 响应失败：%v", err)
 	}
 	fields := strings.Fields(strings.TrimSpace(line))
@@ -124,16 +205,39 @@ func dialViaHTTPConnect(ctx context.Context, pu *url.URL, host string, port int)
 	}
 	tp := textproto.NewReader(br)
 	if _, err := tp.ReadMIMEHeader(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if lr.N == 0 {
+			return nil, fmt.Errorf("代理 CONNECT 响应头超过 %d 字节上限", maxConnectResponse)
+		}
 		return nil, fmt.Errorf("读取 CONNECT 响应头失败：%v", err)
+	}
+	consumed := (maxConnectResponse + 1) - lr.N - int64(br.Buffered())
+	if consumed > maxConnectResponse {
+		return nil, fmt.Errorf("代理 CONNECT 响应超过 %d 字节上限", maxConnectResponse)
 	}
 	if code != 200 {
 		return nil, fmt.Errorf("代理拒绝 CONNECT：HTTP %d %s", code, httpStatusText(code))
+	}
+	var rest []byte
+	if n := br.Buffered(); n > 0 {
+		rest = make([]byte, n)
+		if _, err := io.ReadFull(br, rest); err != nil {
+			return nil, err
+		}
+	}
+	if !stopCancel() {
+		return nil, ctx.Err()
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return nil, err
 	}
 	ok = true
-	return &bufferedConn{Conn: conn, r: br}, nil
+	if len(rest) == 0 {
+		return conn, nil
+	}
+	return &bufferedConn{Conn: conn, rest: rest}, nil
 }
 
 // dialViaSOCKS5 opens a SOCKS5 tunnel. socks5h hands the hostname to the
@@ -175,10 +279,20 @@ func httpStatusText(code int) string { return http.StatusText(code) }
 // header block; the tunnel's first bytes may already be there.
 type bufferedConn struct {
 	net.Conn
-	r *bufio.Reader
+	rest []byte
 }
 
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	if len(c.rest) > 0 {
+		n := copy(p, c.rest)
+		c.rest = c.rest[n:]
+		if len(c.rest) == 0 {
+			c.rest = nil
+		}
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
 
 // CloseWrite keeps Pipe's half-close behavior; without it a CONNECT tunnel
 // would be fully closed as soon as one direction ended.

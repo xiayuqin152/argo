@@ -553,12 +553,14 @@ class FilePane {
     if (this.edit.dirty || this.edit.saving) markdownDrafts.set(this.draftKey, { edit: this.edit, applySourceInput: this.applySourceInput, saveNote });
     else markdownDrafts.delete(this.draftKey);
   }
-  notifySaveResult(note) {
+  notifySaveResult(note, { reloaded = false } = {}) {
     // Navigation can replace the view while the same draft finishes saving.
     if (markdownDrafts.get(this.draftKey)?.edit === this.edit) this.rememberDraft(note);
     for (const pane of allPanes()) {
       if (pane.disposed || pane.draftKey !== this.draftKey || pane.edit !== this.edit) continue;
-      pane.note = note; pane.updateEditUI();
+      pane.note = note;
+      if (reloaded) { pane.text = pane.edit.draft; pane.render(); }
+      else pane.updateEditUI();
     }
   }
   setDraft(text) { this.edit.edit(text); this.text = text; this.note = ''; this.rememberDraft(); this.updateEditUI(); }
@@ -643,6 +645,7 @@ class FilePane {
   }
   async save(options) {
     if (!this.edit || this.disposed || this.edit.saving) return false;
+    if (!this.edit.dirty && !options?.overwrite) return !this.edit.remote && !this.edit.blocked;
     try {
       const request = this.edit.beginSave(options); this.note = ''; this.markdownEtag = ''; this.rememberDraft(); this.updateEditUI();
       this.diskGeneration = (this.diskGeneration || 0) + 1;
@@ -650,7 +653,12 @@ class FilePane {
       this.edit.saved(snapshot); this.notifySaveResult('已保存');
       return !this.edit.dirty;
     } catch (e) {
-      this.edit.failed(e.body?.current, e.body?.recovery); this.notifySaveResult(`保存失败：${e.message}；草稿已保留`); return false;
+      const prevBase = this.edit.base;
+      this.edit.failed(e.body?.current, e.body?.recovery);
+      const reloaded = this.edit.base !== prevBase;
+      const note = reloaded && !e.body?.recovery ? '文件已更新，已重新加载' : `保存失败：${e.message}；草稿已保留`;
+      this.notifySaveResult(note, { reloaded });
+      return false;
     }
   }
   beforeClose() {

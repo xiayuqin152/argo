@@ -680,3 +680,91 @@ func TestReopenAgentOnAnotherProfile(t *testing.T) {
 		t.Fatalf("plain reopen after the switch: %v cli=%q profile=%+v", err, gotCLI, got.Profile)
 	}
 }
+
+func TestReopenInPlaceClearsFlagRollsBackAndRefusesUnverifiedLegacy(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("PATH", testisolate.Path())
+	root := t.TempDir()
+	s, st, _ := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "w", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(cli, []byte("\x7fELFfake"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	claudeHome := filepath.Join(t.TempDir(), ".claude")
+	entry := ptyd.ManifestEntry{ID: "e-ip", WS: ws.ID, CWD: root}
+
+	// 1. Legacy InPlace manifest with Autonomy == "" and no verified bypass must fail closed.
+	legacy := model.Manifest{
+		Version:       1,
+		ID:            "run-ip-legacy",
+		Created:       time.Now().UTC(),
+		CWD:           root,
+		WorkspaceID:   ws.ID,
+		Profile:       model.Profile{Name: "Claude", Command: "claude", Path: cli, Engine: "claude"},
+		NativeHome:    claudeHome,
+		RootSessionID: "sess-legacy",
+		LaunchID:      "old-legacy",
+		InPlace:       true,
+	}
+	if err := store.Create(legacy); err != nil {
+		t.Fatal(err)
+	}
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		t.Fatalf("Launch must not be called for legacy unverified InPlace manifest: %+v", lm)
+		return ptyd.Info{}, nil
+	}
+	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: legacy.ID}, 80, 24, nil); err == nil {
+		t.Fatal("reopenAgent unexpectedly succeeded for legacy InPlace manifest with empty Autonomy")
+	}
+
+	// 2. Non-bypass InPlace manifest with AutonomyWorkspace clears InPlace on reopen
+	//    (and rolls back InPlace=true when Launch fails).
+	m := model.Manifest{
+		Version:       1,
+		ID:            "run-ip-ws",
+		Created:       time.Now().UTC(),
+		CWD:           root,
+		WorkspaceID:   ws.ID,
+		Profile:       model.Profile{Name: "Claude", Command: "claude", Path: cli, Engine: "claude"},
+		NativeHome:    claudeHome,
+		RootSessionID: "sess-ws",
+		LaunchID:      "old-ws",
+		Autonomy:      providers.AutonomyWorkspace,
+		InPlace:       true,
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+
+	launchErr := errors.New("launch boom")
+	var gotManifest model.Manifest
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		gotManifest = lm
+		return ptyd.Info{}, launchErr
+	}
+	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: m.ID}, 80, 24, nil); !errors.Is(err, launchErr) {
+		t.Fatalf("failed reopen err = %v, want %v", err, launchErr)
+	}
+	if gotManifest.InPlace || gotManifest.Autonomy != providers.AutonomyWorkspace {
+		t.Fatalf("launched manifest had InPlace=%v Autonomy=%q", gotManifest.InPlace, gotManifest.Autonomy)
+	}
+	if saved, err := store.Manifest(m.ID); err != nil || !saved.InPlace || saved.LaunchID != "old-ws" {
+		t.Fatalf("failed reopen did not roll back InPlace/LaunchID: %+v %v", saved, err)
+	}
+
+	// Succeeding reopen clears persisted InPlace=false so dedicated PTY uses ReleaseAgent.
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		gotManifest = lm
+		return ptyd.Info{ID: "t-reopened"}, nil
+	}
+	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: m.ID}, 80, 24, nil); err != nil {
+		t.Fatalf("reopen in-place workspace run: %v", err)
+	}
+	if saved, err := store.Manifest(m.ID); err != nil || saved.InPlace || saved.Autonomy != providers.AutonomyWorkspace || saved.LaunchID == "old-ws" {
+		t.Fatalf("reopened manifest mismatch: %+v %v", saved, err)
+	}
+}

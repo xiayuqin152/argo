@@ -720,3 +720,255 @@ func TestRemoveWaitsForWorktreeCreationOrReuse(t *testing.T) {
 		t.Fatalf("worktree still present: %v", err)
 	}
 }
+
+func (f *fixture) adoptedTask(id, status, path string) {
+	f.t.Helper()
+	dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "tasks", id)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		f.t.Fatal(err)
+	}
+	meta := map[string]any{
+		"id": id, "name": "任务 " + id, "cli": "claude", "engine": "claude", "autonomy": "full",
+		"workdir": path, "status": status, "created": time.Now().UTC().Format(time.RFC3339Nano),
+		"worktree": map[string]any{"repo": f.repo, "branch": "adopted", "base": "main", "path": path, "adopted": true},
+	}
+	b, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), b, 0600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func TestPruneWaitsForRepoMutationLock(t *testing.T) {
+	for _, kind := range []string{"registered_stale", "unregistered_missing_task"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFixture(t)
+			wt := f.add("stale-locked")
+			if kind == "unregistered_missing_task" {
+				f.task("unreg-task", "done", wt)
+			}
+			if err := os.RemoveAll(wt); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "unregistered_missing_task" {
+				git(t, f.repo, "worktree", "prune")
+			}
+
+			unlock, err := providers.LockWorktreeMutation(f.repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				pr  PruneResult
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				pr, err := f.service().Prune(context.Background(), PruneRequest{
+					Project: f.project.ID,
+					Paths:   []string{wt},
+				})
+				done <- result{pr, err}
+			}()
+
+			select {
+			case r := <-done:
+				unlock()
+				t.Fatalf("prune did not wait for repo mutation lock: %+v %v", r.pr, r.err)
+			case <-time.After(300 * time.Millisecond):
+			}
+			unlock()
+
+			select {
+			case r := <-done:
+				if r.err != nil || r.pr.RemovedCount != 1 {
+					t.Fatalf("prune after unlock = %+v, err=%v", r.pr, r.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("prune did not resume after repo mutation lock was released")
+			}
+			if kind == "registered_stale" {
+				if list := git(t, f.repo, "worktree", "list", "--porcelain"); strings.Contains(list, wt) {
+					t.Fatalf("stale registration still present: %s", list)
+				}
+			} else {
+				task, err := providers.ReadTask("unreg-task")
+				if err != nil || task.Worktree == nil || task.Worktree.RemovedAt == nil {
+					t.Fatalf("unregistered task not marked removed: %+v, %v", task, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPruneScopesResultsToRequestedPathsAndRechecksUnderLock(t *testing.T) {
+	t.Run("unrequested_unregistered_tasks_do_not_pollute_results", func(t *testing.T) {
+		f := newFixture(t)
+		wantedWT := f.add("wanted-stale")
+		otherWT := f.add("other-unreg")
+		otherAdoptedWT := f.add("other-adopted")
+		f.task("other-task", "done", otherWT)
+		f.adoptedTask("other-adopted-task", "done", otherAdoptedWT)
+
+		if err := os.RemoveAll(wantedWT); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(otherWT); err != nil {
+			t.Fatal(err)
+		}
+		git(t, f.repo, "worktree", "remove", otherWT)
+		if err := os.RemoveAll(otherAdoptedWT); err != nil {
+			t.Fatal(err)
+		}
+		git(t, f.repo, "worktree", "remove", otherAdoptedWT)
+
+		pr, err := f.service().Prune(context.Background(), PruneRequest{
+			Project: f.project.ID,
+			Paths:   []string{wantedWT},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pr.RemovedCount != 1 || len(pr.Failed) != 0 {
+			t.Fatalf("prune polluted by unrequested tasks: %+v", pr)
+		}
+		if len(pr.Repos) != 1 || len(pr.Repos[0].Removed) != 1 || paths.Canonical(pr.Repos[0].Removed[0]) != paths.Canonical(wantedWT) {
+			t.Fatalf("repo removed = %+v, want only %s", pr.Repos, wantedWT)
+		}
+		// Documented BG80-01 backfill still marks non-adopted unregistered task metadata.
+		otherTask, err := providers.ReadTask("other-task")
+		if err != nil || otherTask.Worktree == nil || otherTask.Worktree.RemovedAt == nil {
+			t.Fatalf("other-task should be backfilled with removed_at: %+v, %v", otherTask, err)
+		}
+		// Unrequested adopted task must remain unmarked and not pollute Failed.
+		adoptedTask, err := providers.ReadTask("other-adopted-task")
+		if err != nil || adoptedTask.Worktree == nil || adoptedTask.Worktree.RemovedAt != nil {
+			t.Fatalf("adopted task must not be marked removed: %+v, %v", adoptedTask, err)
+		}
+	})
+
+	t.Run("reappeared_dir_under_lock_is_not_marked_removed", func(t *testing.T) {
+		f := newFixture(t)
+		wt := f.add("reappear")
+		f.task("reappear-task", "done", wt)
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+		git(t, f.repo, "worktree", "prune")
+
+		unlock, err := providers.LockWorktreeMutation(f.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type result struct {
+			pr  PruneResult
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			pr, err := f.service().Prune(context.Background(), PruneRequest{
+				Project: f.project.ID,
+				Paths:   []string{wt},
+			})
+			done <- result{pr, err}
+		}()
+
+		// Give Prune time to pass the fast-path Lstat and block on the repo lock.
+		time.Sleep(150 * time.Millisecond)
+		if err := os.MkdirAll(wt, 0700); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("prune err = %v", r.err)
+			}
+			if r.pr.RemovedCount != 0 || len(r.pr.Failed) != 1 || !strings.Contains(r.pr.Failed[0].Error, ErrNotStaleRecord.Error()) {
+				t.Fatalf("reappeared prune result = %+v, want ErrNotStaleRecord", r.pr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("prune timed out after unlock")
+		}
+		task, err := providers.ReadTask("reappear-task")
+		if err != nil || task.Worktree == nil || task.Worktree.RemovedAt != nil {
+			t.Fatalf("reappeared task was wrongly marked removed: %+v, %v", task, err)
+		}
+	})
+}
+
+func TestPruneProtectsTaskAdoptedWorktreesAndFailsClosedOnTaskReadError(t *testing.T) {
+	t.Run("registered_task_adopted", func(t *testing.T) {
+		f := newFixture(t)
+		wt := f.add("task-adopted-reg")
+		f.adoptedTask("adopted-reg", "done", wt)
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+
+		pr, err := f.service().Prune(context.Background(), PruneRequest{
+			Project: f.project.ID,
+			Paths:   []string{wt},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pr.RemovedCount != 0 || len(pr.Failed) != 1 || !strings.Contains(pr.Failed[0].Error, ErrAdopted.Error()) {
+			t.Fatalf("prune of task-adopted registered worktree = %+v, want ErrAdopted", pr)
+		}
+		if list := git(t, f.repo, "worktree", "list", "--porcelain"); !strings.Contains(list, wt) {
+			t.Fatalf("task-adopted git registration was pruned: %s", list)
+		}
+		task, err := providers.ReadTask("adopted-reg")
+		if err != nil || task.Worktree == nil || task.Worktree.RemovedAt != nil {
+			t.Fatalf("task-adopted record was marked removed: %+v, %v", task, err)
+		}
+	})
+
+	t.Run("unregistered_task_adopted", func(t *testing.T) {
+		f := newFixture(t)
+		wt := f.add("task-adopted-unreg")
+		f.adoptedTask("adopted-unreg", "done", wt)
+		git(t, f.repo, "worktree", "remove", wt)
+
+		pr, err := f.service().Prune(context.Background(), PruneRequest{
+			Project: f.project.ID,
+			Paths:   []string{wt},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pr.RemovedCount != 0 || len(pr.Failed) != 1 || !strings.Contains(pr.Failed[0].Error, ErrAdopted.Error()) {
+			t.Fatalf("prune of task-adopted unregistered worktree = %+v, want ErrAdopted", pr)
+		}
+		task, err := providers.ReadTask("adopted-unreg")
+		if err != nil || task.Worktree == nil || task.Worktree.RemovedAt != nil {
+			t.Fatalf("task-adopted record was marked removed: %+v, %v", task, err)
+		}
+	})
+
+	t.Run("list_tasks_error_fails_closed", func(t *testing.T) {
+		f := newFixture(t)
+		wt := f.add("unreadable-tasks")
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom")
+		if err := os.MkdirAll(stateDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "tasks"), []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.service().Prune(context.Background(), PruneRequest{
+			Project: f.project.ID,
+			Paths:   []string{wt},
+		}); !errors.Is(err, ErrTasksFail) {
+			t.Fatalf("prune with unreadable tasks = %v, want ErrTasksFail", err)
+		}
+		if list := git(t, f.repo, "worktree", "list", "--porcelain"); !strings.Contains(list, wt) {
+			t.Fatalf("git registration was pruned despite ListTasks error: %s", list)
+		}
+	})
+}

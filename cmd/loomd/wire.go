@@ -816,7 +816,13 @@ func (f *features) start(s *server.Server) error {
 	s.RegisterTaskStuckControl(f.control)    // task.stuck (FT129-02)
 	s.RegisterIndexControl(f.control)        // index.def, index.symbols (FT161-01)
 	s.RegisterTerminalReadControl(f.control) // terminal.list/read/wait (FT107-01)
+	s.RegisterAutoManageControl(f.control)   // terminal.promote / terminal.promote.check
 	s.RegisterCLIControl(f.control)          // version-matched argo-cli JSON commands
+	go func() {
+		if err := ptyd.RefreshAutoAliases(); err != nil {
+			log.Printf("auto-manage: refresh shell aliases: %v", err)
+		}
+	}()
 	s.TerminalSplit = f.ui.SplitTerminal
 	s.TerminalNew = f.ui.NewTerminal
 	f.ui.TerminalApproval = s.ApproveUITerminal
@@ -1056,6 +1062,7 @@ func (f *features) configSwitches() []server.ConfigSwitch {
 	browserLayout, _ := browser.DefaultLayout()
 	phoneLayout, _ := phone.DefaultLayout()
 	uiFile, _ := uimcp.SettingsFile()
+	configPath, _ := providers.ConfigPath()
 	return []server.ConfigSwitch{
 		{ID: "checkpointAuto", Label: "自动创建检查点", File: filepath.Join(state, "checkpoints", "settings.json"),
 			Get: func() (bool, error) { return f.checkpoints.Settings().Auto, nil },
@@ -1074,6 +1081,7 @@ func (f *features) configSwitches() []server.ConfigSwitch {
 			Get: func() (bool, error) { st, err := phoneLayout.Settings(); return st.AgentTools, err },
 			Set: func(v bool) error { return phoneLayout.SaveSettings(phone.Settings{AgentTools: v}) }},
 		{ID: "uiAgentTools", Label: "为 Agent 自动注册界面工具", File: uiFile, Get: uimcp.AgentTools, Set: uimcp.SaveAgentTools},
+		{ID: "autoManageCLI", Label: "终端内自动托管手敲的 Agent CLI", File: configPath, Get: providers.AutoManageEnabled, Set: providers.SetAutoManageEnabled},
 	}
 }
 

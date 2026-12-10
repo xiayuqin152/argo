@@ -45,14 +45,9 @@ type statKey struct {
 	ino   uint64
 }
 
-type cachedProbe struct {
-	info BinaryInfo
-	err  error
-}
-
 var (
 	probeMu    sync.Mutex
-	probeCache = map[statKey]cachedProbe{}
+	probeCache = map[statKey]BinaryInfo{}
 
 	versionTokenRe   = regexp.MustCompile(`(?i)\b(?:hc|herdr-core)\s+v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\b`)
 	bareSemverRe     = regexp.MustCompile(`\bv?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\b`)
@@ -287,16 +282,19 @@ func ProbeBinary(binPath string) (BinaryInfo, error) {
 	probeMu.Lock()
 	if hit, ok := probeCache[key]; ok {
 		probeMu.Unlock()
-		return hit.info, hit.err
+		return hit, nil
 	}
 	probeMu.Unlock()
 
 	info, probeErr := execProbeBinary(clean)
+	if probeErr != nil {
+		return BinaryInfo{}, probeErr
+	}
 
 	probeMu.Lock()
-	probeCache[key] = cachedProbe{info: info, err: probeErr}
+	probeCache[key] = info
 	probeMu.Unlock()
-	return info, probeErr
+	return info, nil
 }
 
 func execProbeBinary(binPath string) (BinaryInfo, error) {

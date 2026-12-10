@@ -21,6 +21,7 @@ var signalsOnce sync.Once
 func Start(t testing.TB, socket string) *ptyd.Client {
 	t.Helper()
 	signalsOnce.Do(func() {
+		ptyd.IgnoreOuterScopeForTest()
 		procsig.Absorb(syscall.SIGHUP, syscall.SIGINT, syscall.SIGPIPE)
 	})
 	daemon := ptyd.NewServer()

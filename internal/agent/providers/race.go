@@ -443,6 +443,15 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 			return RaceRecord{}, raceInvalid("--check-timeout 需要同时设置 --check")
 		}
 	}
+	if strings.TrimSpace(spec.Check) != "" {
+		limit, from, fromAgent, err := callerTaskCap()
+		if err != nil {
+			return RaceRecord{}, err
+		}
+		if err := checkCallerExplicitCheck(callerCap{limit: limit, from: from, fromAgent: fromAgent}, nil, &TaskRace{Check: spec.Check}); err != nil {
+			return RaceRecord{}, err
+		}
+	}
 	prompt, with := spec.Prompt, []TaskWithFile(nil)
 	if len(spec.With) > 0 {
 		// Read the shared rules once: every member gets the same bytes.
@@ -528,13 +537,19 @@ func raceBranch(name, member string) string { return "race/" + name + "/" + memb
 // removed. Nothing that existed before the call is touched. cause is returned
 // with any cleanup problem joined to it.
 func rollbackRace(created []TaskMeta, cause error) error {
-	ids := make([]string, len(created))
-	for i, t := range created {
-		ids[i] = t.ID
+	ids := make([]string, 0, len(created))
+	for _, t := range created {
+		if _, err := ReadTaskReadOnly(t.ID); err != nil {
+			continue
+		}
+		ids = append(ids, t.ID)
 		_ = StopTask(t.ID)
 	}
-	_ = DrainQueue()
-	_, waitErr := WaitTasks(ids, 30*time.Second)
+	var waitErr error
+	if len(ids) > 0 {
+		_ = DrainQueue()
+		_, waitErr = WaitTasks(ids, 30*time.Second)
+	}
 	var problems []error
 	for _, t := range created {
 		cur, err := ReadTask(t.ID)
@@ -1224,7 +1239,7 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 				problems = append(problems, fmt.Sprintf("%s：工作树 %s 仍被任务 %s 使用；先等它结束或 task stop", m.Name, t.Worktree.Path, strings.Join(users, ", ")))
 				continue
 			}
-			if err := checkTaskWorktreeRemovable(context.Background(), t, false, o, false); err != nil {
+			if err := checkTaskWorktreeRemovableWith(context.Background(), t, false, o, false, all); err != nil {
 				var ie *IgnoredFilesError
 				if errors.As(err, &ie) {
 					for _, w := range ie.Files {
@@ -1316,21 +1331,22 @@ func liveWorktreeTasks(path, exclude string) ([]string, error) {
 }
 
 func raceLiveWorktreeTasksFrom(tasks []TaskMeta, path, exclude string) []string {
-	clean := filepath.Clean(path)
 	var ids []string
 	for _, t := range tasks {
-		if t.ID == exclude || t.Worktree == nil || t.Worktree.RemovedAt != nil {
-			continue
-		}
-		if filepath.Clean(t.Worktree.Path) != clean {
+		if t.ID == exclude || !taskUsesWorktreePath(t, path) {
 			continue
 		}
 		if !t.Ended() {
 			if fresh, err := RefreshTask(t.ID); err == nil {
 				t = fresh
+			} else {
+				var incomplete taskCleanupIncompleteError
+				if errors.As(err, &incomplete) && !fresh.Ended() {
+					t = fresh
+				}
 			}
 		}
-		if !t.Ended() {
+		if !t.Ended() || CheckInProgress(t) {
 			ids = append(ids, t.ID)
 		}
 	}

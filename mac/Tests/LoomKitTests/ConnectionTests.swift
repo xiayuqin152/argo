@@ -171,6 +171,7 @@ final class NativeBridgeTests: XCTestCase {
 
 final class HealthTests: XCTestCase {
     var server: LocalHTTPFixture?
+    var extraServers: [LocalHTTPFixture] = []
     var port = 0
     let token = String(repeating: "a", count: 64)
 
@@ -196,9 +197,16 @@ final class HealthTests: XCTestCase {
                     f.write("%s auth=%s\\n" % (self.path, "ok" if auth else "bad"))
                 if self.path != "/api/health" or not auth:
                     self.send_response(401); self.end_headers(); return
-                if open(sys.argv[3]).read() == "slow": time.sleep(2)
+                m = open(sys.argv[3]).read()
+                if m.startswith("redirect:"):
+                    self.send_response(302)
+                    self.send_header("Location", m[len("redirect:"):])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if m == "slow": time.sleep(2)
                 body = json.dumps({"version": "0.2.0", "capabilities": ["health.capabilities", "rg.install"],
-                    "vscode": False, "rg": False, "installations": {"vscode": {"state": open(sys.argv[3]).read() or "downloading", "error": "upstream unavailable"}}}).encode()
+                    "vscode": False, "rg": False, "installations": {"vscode": {"state": m or "downloading", "error": "upstream unavailable"}}}).encode()
                 self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
         class Server(http.server.ThreadingHTTPServer):
             def server_bind(self):
@@ -221,6 +229,8 @@ final class HealthTests: XCTestCase {
     lazy var mode: URL = FileManager.default.temporaryDirectory.appendingPathComponent("loomkit-health-\(UUID().uuidString)")
 
     override func tearDown() {
+        for extra in extraServers { extra.stop() }
+        extraServers.removeAll()
         server?.stop()
         server = nil
         try? FileManager.default.removeItem(at: mode)
@@ -289,6 +299,46 @@ final class HealthTests: XCTestCase {
             XCTAssertEqual(ready?.rg, false)
             XCTAssertLessThan(Date().timeIntervalSince(started), 1.8)
         }
+    }
+
+    func testProbeRefusesRedirectsWithoutLeakingTokenToTarget() async throws {
+        XCTAssertFalse(Health.session.configuration.httpShouldSetCookies)
+        let targetPort = Ports.pick(excluding: [port])
+        let target = try await MainActor.run {
+            try LocalHTTPFixture(port: targetPort, script: """
+            import http.server, signal, socketserver, sys
+            if hasattr(signal, "pthread_sigmask"):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+            class H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_GET(self):
+                    with open(sys.argv[-3], "a") as f:
+                        f.write("HIT %s auth=%s\\n" % (self.path, self.headers.get("Authorization") or ""))
+                    body = b'{"version":"9.9.9"}'
+                    self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            class Server(http.server.ThreadingHTTPServer):
+                def server_bind(self):
+                    socketserver.TCPServer.server_bind(self)
+                    self.server_name = self.server_address[0]
+                    self.server_port = self.server_address[1]
+            server = Server(("127.0.0.1", int(sys.argv[1])), H)
+            open(sys.argv[-1], "w").write("ready")
+            server.serve_forever()
+            """, arguments: [], secret: token)
+        }
+        extraServers.append(target)
+        try target.waitReady()
+
+        try Data("redirect:http://127.0.0.1:\(targetPort)/redirect-secret-probe".utf8).write(to: mode)
+        let result = await Health.probeResult(port: port, token: token, timeout: 2)
+        guard case .failure(let failure) = result else {
+            return XCTFail("302 redirect must be refused, not followed")
+        }
+        XCTAssertEqual(failure.reason, "HTTP 302")
+        XCTAssertFalse(target.evidence().contains("HIT /redirect-secret-probe"),
+                       "redirect target must receive zero redirected requests:\n\(target.evidence())")
+        XCTAssertFalse(target.evidence().contains("<redacted-token>"),
+                       "Bearer token must never leak to redirect target:\n\(target.evidence())")
     }
 }
 

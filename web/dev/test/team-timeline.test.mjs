@@ -293,7 +293,108 @@ test('Team timeline CSS meets WCAG AA contrast in dark & light themes, footer us
 
   // Pane-head orders moreBtn after .acts (before closeBtn) and hides terminal-only .dq-toggle in chat mode.
   const terminalsJs = readWeb('js/terminals.js');
-  assert.match(terminalsJs, /h\('div\.acts',[^\n]+\),\s*this\.moreBtn,\s*this\.closeBtn\)/);
+  assert.match(terminalsJs, /this\._actsEl\s*=\s*h\('div\.acts'/);
+  assert.match(terminalsJs, /(?:h\('div\.acts',[^\n]+\)|this\._actsEl),\s*this\.moreBtn,\s*this\.closeBtn\)/);
   const chatCss = readWeb('css/agent-chat.css');
   assert.match(chatCss, /\.pane-term\.chat-active \.pane-head \.dq-toggle\s*\{\s*display:\s*none;\s*\}/);
+});
+
+test('B29: buildTeamTimeline handles real Go active/done Lead payloads and live waiting worker spans', () => {
+  const base = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const iso = (sec) => new Date(base + sec * 1000).toISOString();
+  const now = base + 300_000;
+
+  // 1. Real Go active Lead (status: 'active', zero ended) extends to now as 编排中.
+  const activeLead = buildTeamTimeline({
+    run: 'lead',
+    name: 'Lead',
+    detail: { status: 'active', started: iso(0), ended: '0001-01-01T00:00:00Z' },
+    agent: { state: '' },
+    rows: [],
+    now,
+  });
+  assert.equal(activeLead.leadBar.live, true);
+  assert.equal(activeLead.leadBar.stateText, '编排中');
+  assert.equal(activeLead.leadBar.durationText, '5m');
+  assert.equal(activeLead.range.hasLive, true);
+
+  // 2. Lead finished dispatching (status: 'done', non-zero ended) while worker or workflow runs stays live to now.
+  const dispatching = buildTeamTimeline({
+    run: 'lead',
+    name: 'Lead',
+    detail: {
+      status: 'done',
+      started: iso(0),
+      ended: iso(30),
+      workflows: [{ id: 'wf-1', name: 'build', status: 'running', phases: ['Run'], started: iso(5) }],
+    },
+    rows: [
+      { id: 'w1', name: 'worker-run', status: 'active', workflow: 'wf-1', phase: 'Run', started: iso(30), ended: '0001-01-01T00:00:00Z' },
+      { id: 'w2', name: 'worker-wait', status: 'active', workflow: 'wf-1', phase: 'Run', started: iso(60), ended: '0001-01-01T00:00:00Z', ask: true },
+      { id: 'w3', name: 'worker-blocked-done', status: 'done', workflow: 'wf-1', phase: 'Run', started: iso(60), ended: iso(120), task: { state: 'done', outcome: 'blocked', ended: iso(120) } },
+    ],
+    lifeById: new Map([['w1', 'running'], ['w2', 'waiting'], ['w3', 'waiting']]),
+    stateOf: (m) => ({
+      text: m.id === 'w1' ? '运行中' : '等待回复',
+      tone: m.id === 'w1' ? 'running' : 'waiting',
+    }),
+    now,
+  });
+  assert.equal(dispatching.leadBar.live, true);
+  assert.equal(dispatching.leadBar.stateText, '编排中');
+  assert.equal(dispatching.leadBar.widthPct, 100);
+  const runGroup = dispatching.groups.find((g) => g.title === 'build · Run');
+  const waitLive = runGroup.items.find((it) => it.id === 'w2');
+  const waitDone = runGroup.items.find((it) => it.id === 'w3');
+  assert.equal(waitLive.barState, 'waiting');
+  assert.equal(waitLive.live, false, 'waiting bar keeps waiting semantics and does not inflate runningCount');
+  assert.equal(waitLive.openSpan, true);
+  assert.equal(waitLive.durationText, '4m');
+  assert.equal(waitLive.widthPct, 80, 'live waiting worker spans to now instead of collapsing to 3%');
+  assert.equal(waitDone.openSpan, false);
+  assert.equal(waitDone.durationText, '1m');
+  assert.equal(waitDone.widthPct, 20, 'finished blocked task stays bounded at its finish time');
+  assert.equal(runGroup.runningCount, 1);
+
+  // 3. Only a live waiting worker (no running worker) still advances range to now and renders full bar.
+  const onlyWaiting = buildTeamTimeline({
+    run: 'lead',
+    name: 'Lead',
+    detail: { status: 'done', started: iso(0), ended: iso(30) },
+    rows: [{ id: 'w-wait', name: 'ask-worker', status: 'active', started: iso(60), ended: '0001-01-01T00:00:00Z', ask: true }],
+    lifeById: new Map([['w-wait', 'waiting']]),
+    stateOf: () => ({ text: '待回复', tone: 'waiting' }),
+    now,
+  });
+  assert.equal(onlyWaiting.range.hasLive, true);
+  assert.equal(onlyWaiting.range.ticks.at(-1).label, 'now');
+  assert.equal(onlyWaiting.groups[0].items[0].widthPct, 80);
+  assert.equal(onlyWaiting.groups[0].items[0].durationText, '4m');
+
+  // 4. Terminated Lead (stopped/complete/error) and user-reset Lead (state: 'done') stay non-live.
+  for (const status of ['stopped', 'complete', 'error']) {
+    const term = buildTeamTimeline({
+      run: 'lead',
+      name: 'Lead',
+      detail: { status, started: iso(0), ended: iso(90), workflows: [{ id: 'wf-1', name: 'w', status: 'running', phases: ['P'], started: iso(5) }] },
+      rows: [{ id: 'stale', name: 'stale', status: 'active', started: iso(10), ended: '0001-01-01T00:00:00Z' }],
+      lifeById: new Map([['stale', 'running']]),
+      stateOf: () => ({ text: '运行中', tone: 'running' }),
+      now,
+    });
+    assert.equal(term.leadBar.live, false, `${status} lead stays non-live`);
+    assert.equal(term.leadBar.stateText, 'Lead');
+    assert.equal(term.leadBar.durationText, '1m 30s');
+  }
+
+  const resetLead = buildTeamTimeline({
+    run: 'lead',
+    name: 'Lead',
+    detail: { status: 'active', started: iso(0), ended: '0001-01-01T00:00:00Z', updated: iso(45) },
+    agent: { state: 'done', updated: iso(45) },
+    rows: [],
+    now,
+  });
+  assert.equal(resetLead.leadBar.live, false, 'user-reset Lead does not stay falsely live');
+  assert.equal(resetLead.leadBar.stateText, 'Lead');
 });

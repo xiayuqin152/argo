@@ -80,7 +80,7 @@ test('Markdown round trips and local editing', async (t) => {
     const first = parseRichMarkdown(BOM + '# Title\r\n\r\nlast');
     let state = EditorState.create({ doc: first.doc });
     const withoutFirst = first.serialize(state.tr.delete(0, state.doc.firstChild.nodeSize).doc);
-    assert.equal(withoutFirst, BOM + '\r\n\r\nlast');
+    assert.equal(withoutFirst, BOM + 'last');
     assert.equal(bomCount(withoutFirst), 1);
 
     const all = parseRichMarkdown(BOM + '# Title\r\n');

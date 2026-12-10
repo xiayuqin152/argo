@@ -175,6 +175,7 @@ var JSONRoutes = []Route{
 	{"GET /api/model-tiers", Read}, {"PUT /api/model-tiers", WriteGlobal}, {"DELETE /api/model-tiers", Destructive},
 	{"GET /api/tasks/capacity", Read}, {"PUT /api/tasks/capacity", WriteGlobal}, {"PUT /api/tasks/limits", WriteGlobal},
 	{"GET /api/agents/continue/settings", Read}, {"PUT /api/agents/continue/settings", WriteGlobal},
+	{"GET /api/agents/auto-manage/settings", Read}, {"PUT /api/agents/auto-manage/settings", WriteGlobal},
 	{"GET /api/browser/settings", Read}, {"PUT /api/browser/settings", WriteGlobal}, {"GET /api/phone/settings", Read}, {"PUT /api/phone/settings", WriteGlobal},
 	{"GET /api/ui/settings", Read}, {"PUT /api/ui/settings", WriteGlobal}, {"GET /api/automation/settings", Read}, {"PUT /api/automation/settings", WriteGlobal},
 	{"GET /api/automation/handoff", Read}, {"PUT /api/automation/handoff", WriteGlobal},

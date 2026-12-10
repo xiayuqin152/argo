@@ -617,6 +617,9 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 	if err != nil {
 		return ptyd.Info{}, false, fmt.Errorf("读不到这个 Agent 的记录：%w", err)
 	}
+	if m.InPlace && m.Autonomy == "" && !providers.InPlaceHasVerifiedBypass(m) {
+		return ptyd.Info{}, false, errors.New("原位托管会话未记录全权限绕过，不能静默升级为全权限续接")
+	}
 	if to != nil {
 		m.Profile = *to
 	}
@@ -688,10 +691,14 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 	launch, previous := store.UUID(), ""
 	var was model.Profile
 	var previousContext *model.CodexContext
+	var previousInPlace bool
 	if err := s.o.WithManifest(m.ID, func() error {
 		cur, err := store.Manifest(m.ID)
 		if err != nil {
 			return err
+		}
+		if cur.InPlace && cur.Autonomy == "" && !providers.InPlaceHasVerifiedBypass(cur) {
+			return errors.New("原位托管会话未记录全权限绕过，不能静默升级为全权限续接")
 		}
 		// The ended offer and its optional terminal mapping describe one
 		// launch. Another resume may have replaced it while we checked it.
@@ -710,7 +717,9 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 		}
 		previous, was = cur.LaunchID, cur.Profile
 		previousContext = cur.CodexContext
+		previousInPlace = cur.InPlace
 		cur.LaunchID = launch
+		cur.InPlace = false
 		if to != nil {
 			cur.Profile = *to
 		}
@@ -736,6 +745,7 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 			}
 			cur.LaunchID, cur.Profile = previous, was
 			cur.CodexContext = previousContext
+			cur.InPlace = previousInPlace
 			return store.Write(m.ID, "manifest.json", cur)
 		}); werr != nil {
 			log.Printf("restore: put back the launch of %s: %v", m.ID, werr)

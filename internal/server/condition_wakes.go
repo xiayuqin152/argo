@@ -656,7 +656,7 @@ func (c *conditionHub) loop() {
 					c.s.applyHerdrAppTitleEvent(ev)
 					continue
 				}
-				if ev.Type == "agent-released" && c.s.agents != nil {
+				if (ev.Type == "agent-released" || ev.Type == "agent-attached") && c.s.agents != nil {
 					c.s.agents.wakeSoon()
 				}
 				if !hasPending {

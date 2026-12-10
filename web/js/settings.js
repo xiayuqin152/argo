@@ -209,6 +209,7 @@ export const SETTINGS_INDEX = [
   { cat: 'terminal', sel: '#herdr-core-h', label: '终端运行时（herdr-core）', k: 'herdr-core herdr persona 终端 后端 运行时 版本 热重启 更新 socket holder' },
   { cat: 'quick', sel: '.qc-toolbar .btn', label: '常用命令', k: '快捷命令 预设 启动预设 quick command' },
   { cat: 'agent', sel: '.edit-confirm', label: 'Agent 改文件的确认', k: '确认 审批 权限 改动 编辑 diff' },
+  { cat: 'agent', sel: '[data-key="autoManageCLI"]', label: '终端手敲 Claude / Codex 时自动托管', k: '自动托管 手敲 终端 原地 claude codex cli auto manage' },
   { cat: 'agent', sel: '#team-roles-h', label: '团队角色', k: 'team role leader lead 分工 团队' },
   { cat: 'agent', sel: '#model-tiers-h', label: '模型档位', k: 'model tier 模型 能力 额度 不限量 速度 lead ld 自动调度 worker' },
   { cat: 'agent', sel: '#team-cli-h', label: 'Agent CLI', k: 'claude codex gemini cli 连通 测连通 隐藏 手动添加' },
@@ -370,6 +371,9 @@ function buildPage({ quiet = false } = {}) {
         sw('uiAgentTools', '为 Agent 自动注册界面工具', s)),
       h('div.set-row', h('div.lbl', '选 CLI 时提示联网搜索不可用', h('small', '某个 CLI 最近几次 WebSearch 都没有真正搜索时，在 ＋ 菜单等选 CLI 的地方标出来；只提示，不拦启动')),
         sw('webSearchHint', '选 CLI 时提示联网搜索不可用', s)),
+      h('div.set-row', h('div.lbl', '终端手敲 Claude / Codex 时自动托管', h('small', hostScopeNote() + '默认开。在普通终端交互式启动 Claude / Codex 时原地转为托管 Agent，保留原有终端环境和权限参数，退出后直接回到原 shell；管道、脚本和单次命令（如 -p / exec）自动直通，也可加 ARGO_NO_AUTO_MANAGE=1 或 \\claude 临时跳过'),
+        h('small.set-scope', '远程端执行，对已打开终端的下一次命令立即生效')),
+        sw('autoManageCLI', '终端手敲 Claude / Codex 时自动托管', s)),
       h('div.set-row', h('div.lbl', '在普通终端里认出手敲的 Agent CLI 时，提示一次可以转托管', h('small', '认出 Claude / Codex 的原生会话时提示一次；也可随时点窗格头的「未托管」转为托管')),
         sw('takeoverHint', '在普通终端里认出手敲的 Agent CLI 时，提示一次可以转托管', s)),
       h('div.set-row', h('div.lbl', '侧栏点击跟随', h('small', '默认关：单击 Agent 只选中，双击或按 Enter 打开；开启后单击直接跳到该 Agent 的终端')),
@@ -384,9 +388,9 @@ function buildPage({ quiet = false } = {}) {
     h('h2.settings-h', '工作区与 Git'),
     h('p.settings-desc', '创建任务和给任务添加仓库时，对仓库的 Git 状态做什么。'),
     h('div.set-group', h('h3', '新建任务'),
-      h('div.set-row', h('div.lbl', '创建时安全快进本地默认分支', h('small', '默认关。开启后，创建前获取 origin 的默认分支，只在本地分支与远端同名、主检出干净、没有本地独有提交、不在 rebase/合并/cherry-pick 中、没有活跃写入者时，把本地 main/master 快进到远端最新；任一条件不满足就跳过并说明原因，不影响创建。只在创建时执行，不做后台同步。')),
+      h('div.set-row', h('div.lbl', '创建时安全快进本地默认分支', h('small', '默认关。开启后，创建前获取 origin 的默认分支，只在本地分支与远端同名、主检出干净、没有本地独有提交、不在 rebase/合并/cherry-pick 中、没有活跃写入者时，把本地 main/master 快进到远端最新；任一条件不满足就跳过并说明原因，不影响创建。只在创建时执行，不做后台同步。'),
         h('small.set-scope', '远程端执行')),
-      sw('fastForwardLocalMain', '创建时安全快进本地默认分支', s))) });
+        sw('fastForwardLocalMain', '创建时安全快进本地默认分支', s)))) });
 
   // IA-04: every way Argo carries on after an error or a stop, with where it
   // runs. Both switches are loomd's (/api/agents/continue/settings: errors
@@ -951,9 +955,10 @@ function agentTabLimitInput(s) {
   labels.browserAgentTabLimit = '每个 Agent 最多开几个标签';
   return h('input.num', { type: 'number', min: '1', max: '20', step: '1', value: s.browserAgentTabLimit, 'aria-label': '每个 Agent 最多开几个标签', dataset: { key: 'browserAgentTabLimit' },
     onchange: (e) => {
-      const v = Math.max(1, Math.min(20, Number.isFinite(e.target.valueAsNumber) ? Math.round(e.target.valueAsNumber) : s.browserAgentTabLimit));
+      const hasNum = Number.isFinite(e.target.valueAsNumber);
+      const v = Math.max(1, Math.min(20, hasNum ? Math.round(e.target.valueAsNumber) : s.browserAgentTabLimit));
       e.target.value = v;
-      if (v !== s.browserAgentTabLimit) setAgentTabLimit(v);
+      if (v !== s.browserAgentTabLimit || (hostState().errors.browserAgentTabLimit && hasNum)) setAgentTabLimit(v);
     } });
 }
 function continueLimitInput(s) {
@@ -974,9 +979,10 @@ function checkpointKeepInput(s) {
   labels.checkpointKeep = '每类检查点保留几个';
   return h('input.num', { type: 'number', min: '1', max: '200', step: '1', value: s.checkpointKeep, 'aria-label': '每类检查点保留几个', dataset: { checkpointKeep: '1', key: 'checkpointKeep' },
     onchange: (e) => {
-      const v = Math.max(1, Math.min(200, Number.isFinite(e.target.valueAsNumber) ? Math.round(e.target.valueAsNumber) : s.checkpointKeep));
+      const hasNum = Number.isFinite(e.target.valueAsNumber);
+      const v = Math.max(1, Math.min(200, hasNum ? Math.round(e.target.valueAsNumber) : s.checkpointKeep));
       e.target.value = v;
-      if (v !== s.checkpointKeep) setCheckpointKeep(v);
+      if (v !== s.checkpointKeep || (hostState().errors.checkpointKeep && hasNum)) setCheckpointKeep(v);
     } });
 }
 function num(key, min, max, label, s, step = 1) {

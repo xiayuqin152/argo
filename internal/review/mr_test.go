@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,17 +19,23 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/control"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
 )
 
 // fakeMR is an in-memory MRBackend: refs are "g/r!<n>", the head is set by
 // the test, every call is logged.
 type fakeMR struct {
-	mu     sync.Mutex
-	on     bool
-	head   string
-	calls  []string
-	drafts []MRDraft // the account's drafts on the MR
-	seq    int
+	mu        sync.Mutex
+	on        bool
+	head      string
+	calls     []string
+	drafts    []MRDraft // the account's drafts on the MR
+	posted    []MRPosted
+	pubErr    error
+	onDraft   func()
+	onPublish func()
+	seq       int
 }
 
 func (f *fakeMR) log(s string)  { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
@@ -59,16 +67,23 @@ func (f *fakeMR) Draft(ctx context.Context, r MRRef, body string, pos Position) 
 	}
 	f.log(fmt.Sprintf("draft %s %s:%d-%d %s %s..%s", body, pos.Path, pos.StartLine, pos.EndLine, pos.Side, short(pos.OldCommit), short(pos.NewCommit)))
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.seq++
 	id := fmt.Sprintf("d%d", f.seq)
 	f.drafts = append(f.drafts, MRDraft{ID: id, Body: body})
+	hook := f.onDraft
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return id, nil
 }
 func (f *fakeMR) List(ctx context.Context, r MRRef) (MRListing, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return MRListing{Drafts: append([]MRDraft(nil), f.drafts...)}, nil
+	return MRListing{
+		Drafts: append([]MRDraft(nil), f.drafts...),
+		Posted: append([]MRPosted(nil), f.posted...),
+	}, nil
 }
 func (f *fakeMR) SentBody(body string) string { return strings.TrimSpace(body) }
 func (f *fakeMR) DeleteDraft(ctx context.Context, r MRRef, id string) error {
@@ -86,9 +101,16 @@ func (f *fakeMR) DeleteDraft(ctx context.Context, r MRRef, id string) error {
 func (f *fakeMR) Publish(ctx context.Context, r MRRef, body string) error {
 	f.log("publish")
 	f.mu.Lock()
-	f.drafts = nil
+	err := f.pubErr
+	hook := f.onPublish
+	if err == nil {
+		f.drafts = nil
+	}
 	f.mu.Unlock()
-	return nil
+	if hook != nil {
+		hook()
+	}
+	return err
 }
 func (f *fakeMR) Reply(ctx context.Context, r MRRef, thread, body string) (json.RawMessage, error) {
 	f.log("reply " + thread)
@@ -578,5 +600,319 @@ func TestSubmitInvalidWSBeforeDuplicateNoteID(t *testing.T) {
 	}, &res)
 	if code != http.StatusNotFound {
 		t.Fatalf("invalid WS with duplicate note IDs: code=%d err=%q; want 404 (not 400 duplicate)", code, res.Error)
+	}
+}
+
+func TestMRSubmitValidatesPreconditionsBeforeSettlingDrafts(t *testing.T) {
+	e := newTestEnv(t)
+	f := &fakeMR{on: true}
+	e.svc.MR = f
+	run(t, e.repo, "remote", "add", "origin", "git@git.example.com:g/r.git")
+	run(t, e.repo, "update-ref", "refs/remotes/origin/main", "main")
+	run(t, e.repo, "checkout", "-q", "-b", "feature")
+	write(t, filepath.Join(e.repo, "src/app.go"), "package app\n\nfunc A() {}\nfunc B() {}\n")
+	run(t, e.repo, "commit", "-q", "-am", "feat")
+	f.head = run(t, e.repo, "rev-parse", "HEAD")
+
+	mkNote := func(body, mr string, line int) Note {
+		t.Helper()
+		var n Note
+		if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+			"ws": e.ws.ID, "repo": e.repo, "path": "src/app.go", "ref": f.head,
+			"startLine": line, "endLine": line, "body": body, "mr": mr, "mrHead": f.head,
+		}, &n); code != http.StatusCreated {
+			t.Fatalf("create note %s: %d", body, code)
+		}
+		return n
+	}
+
+	// (a) Cross-MR note with unsettled DraftID submitted against MR #2 must not clear DraftID or mark Published.
+	nMR1 := mkNote("from mr1", "g/r!1", 3)
+	if _, err := e.svc.Notes.SetMR(nMR1.ID, func(m *MRLink) { m.Draft, m.DraftID = true, "d-mr1" }); err != nil {
+		t.Fatal(err)
+	}
+	// Even when MR #2 has a matching draft ID or a matching posted comment:
+	f.drafts = []MRDraft{{ID: "d-mr1", Body: "unrelated"}}
+	f.posted = []MRPosted{{Body: "from mr1", Inline: Inline{Path: "src/app.go", Side: SideNew, StartLine: 3, EndLine: 3}}}
+	callsBefore := len(f.calls)
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!2", "head": f.head, "notes": []string{nMR1.ID},
+	}, nil); code != http.StatusBadRequest {
+		t.Fatalf("cross-MR submit = %d, want 400", code)
+	}
+	gotMR1, err := e.svc.Notes.Get(nMR1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMR1.MR == nil || !gotMR1.MR.Draft || gotMR1.MR.DraftID != "d-mr1" || gotMR1.MR.Published || gotMR1.MR.URL != "mr:g/r!1" {
+		t.Fatalf("cross-MR submit mutated note state: %+v", gotMR1.MR)
+	}
+	for _, call := range f.calls[callsBefore:] {
+		if call != "get" {
+			t.Fatalf("cross-MR submit performed remote write: %v", f.calls[callsBefore:])
+		}
+	}
+
+	// (b) Same-MR note with unsettled DraftID + foreign draft on MR -> 409 with zero DeleteDraft / SetMR writes.
+	nMine := mkNote("mine", "g/r!9", 3)
+	if _, err := e.svc.Notes.SetMR(nMine.ID, func(m *MRLink) { m.Draft, m.DraftID = true, "d-mine" }); err != nil {
+		t.Fatal(err)
+	}
+	f.drafts = []MRDraft{{ID: "d-mine", Body: "mine"}, {ID: "d-web", Body: "web"}}
+	f.posted = nil
+	callsBefore = len(f.calls)
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "head": f.head, "notes": []string{nMine.ID},
+	}, nil); code != http.StatusConflict {
+		t.Fatalf("foreign draft submit = %d, want 409", code)
+	}
+	gotMine, _ := e.svc.Notes.Get(nMine.ID)
+	if !gotMine.MR.Draft || gotMine.MR.DraftID != "d-mine" {
+		t.Fatalf("foreign draft submit cleared local DraftID: %+v", gotMine.MR)
+	}
+	if len(f.drafts) != 2 {
+		t.Fatalf("foreign draft submit deleted remote draft: %+v", f.drafts)
+	}
+	for _, call := range f.calls[callsBefore:] {
+		if call != "get" {
+			t.Fatalf("foreign draft submit wrote remotely: %v", f.calls[callsBefore:])
+		}
+	}
+
+	// (c) Same-MR note #1 with unsettled DraftID paired with invalid note #2 -> 400 with zero writes.
+	nOther := mkNote("other mr", "g/r!8", 4)
+	f.drafts = []MRDraft{{ID: "d-mine", Body: "mine"}}
+	callsBefore = len(f.calls)
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "head": f.head, "notes": []string{nMine.ID, nOther.ID},
+	}, nil); code != http.StatusBadRequest {
+		t.Fatalf("mixed valid+invalid batch = %d, want 400", code)
+	}
+	gotMine, _ = e.svc.Notes.Get(nMine.ID)
+	if !gotMine.MR.Draft || gotMine.MR.DraftID != "d-mine" || len(f.drafts) != 1 {
+		t.Fatalf("invalid batch mutated draft state: note=%+v remote=%+v", gotMine.MR, f.drafts)
+	}
+	for _, call := range f.calls[callsBefore:] {
+		if call != "get" {
+			t.Fatalf("invalid batch wrote remotely: %v", f.calls[callsBefore:])
+		}
+	}
+
+	// (d) Valid settlement where note #1 was already posted and note #2 is drafted keeps batchPos aligned.
+	nSecond := mkNote("second", "g/r!9", 4)
+	f.drafts = nil
+	f.posted = []MRPosted{{Body: "mine", Inline: Inline{Path: "src/app.go", Side: SideNew, StartLine: 3, EndLine: 3}}}
+	var subRes submitResult
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "head": f.head, "notes": []string{nMine.ID, nSecond.ID},
+	}, &subRes); code != http.StatusOK {
+		t.Fatalf("partial already-posted submit = %d", code)
+	}
+	if len(subRes.Already) != 1 || subRes.Already[0] != nMine.ID || len(subRes.Published) != 1 || subRes.Published[0] != nSecond.ID {
+		t.Fatalf("unexpected submitResult: %+v", subRes)
+	}
+
+	// (e) SetMR persistence failure during keep rolls back remote draft before Publish.
+	nKeepErr := mkNote("keep err", "g/r!9", 3)
+	f.drafts = nil
+	f.posted = nil
+	f.onDraft = func() { _ = e.svc.Notes.Delete(nKeepErr.ID) }
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "head": f.head, "notes": []string{nKeepErr.ID},
+	}, nil); code == http.StatusOK {
+		t.Fatalf("expected error when SetMR fails in keep, got 200")
+	}
+	f.onDraft = nil
+	if len(f.drafts) != 0 {
+		t.Fatalf("rollback did not remove remote draft after keep SetMR error: %+v", f.drafts)
+	}
+
+	// (f) SetMR persistence failure after Publish returns explicit error instead of 200.
+	nPubErr := mkNote("pub save err", "g/r!9", 3)
+	f.onPublish = func() { _ = e.svc.Notes.Delete(nPubErr.ID) }
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "head": f.head, "notes": []string{nPubErr.ID},
+	}, nil); code == http.StatusOK {
+		t.Fatalf("expected error when SetMR fails after Publish, got 200")
+	}
+
+	// (g) SetMR persistence failure inside afterPublishError (case posted) must not return 200.
+	nAfterErr := mkNote("after pub err", "g/r!9", 4)
+	f.pubErr = errors.New("network timeout")
+	f.onPublish = func() {
+		f.mu.Lock()
+		f.drafts = nil
+		f.posted = []MRPosted{{Body: "after pub err", Inline: Inline{Path: "src/app.go", Side: SideNew, StartLine: 4, EndLine: 4}}}
+		f.mu.Unlock()
+		_ = e.svc.Notes.Delete(nAfterErr.ID)
+	}
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "head": f.head, "notes": []string{nAfterErr.ID},
+	}, nil); code == http.StatusOK {
+		t.Fatalf("expected error when SetMR fails in afterPublishError, got 200")
+	}
+	f.pubErr = nil
+	f.onPublish = nil
+}
+
+func TestControlReplyWorkspaceIsolationAndNotifyWS(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+
+	// Create a second isolated workspace wsB with its own repository repoB.
+	repoB := newRepo(t, filepath.Join(e.base, "home/repos/other/main"))
+	rootB, err := workspace.MakeRoot(repoB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB, err := workspacetest.Create(e.svc.WS, "wsB", []workspace.Root{rootB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startControl(t, e.svc)
+
+	store.Create(model.Manifest{Version: 1, ID: "run-wsA", Created: time.Now(), CWD: e.repo, WorkspaceID: e.ws.ID})
+	store.Create(model.Manifest{Version: 1, ID: "run-wsB", Created: time.Now(), CWD: repoB, WorkspaceID: wsB.ID})
+
+	// Create and resolve a note in wsB.
+	nB, err := e.svc.createNote(ctx, wsB, repoB, NewNote{Path: "src/app.go", StartLine: 1, EndLine: 1, Body: "secret in wsB"}, AuthorUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved := true
+	if _, err := e.svc.Notes.Update(nB.ID, Patch{Resolved: &resolved}); err != nil {
+		t.Fatal(err)
+	}
+
+	chA, cancelA := e.svc.hub.subscribe(e.ws.ID)
+	defer cancelA()
+	chB, cancelB := e.svc.hub.subscribe(wsB.ID)
+	defer cancelB()
+
+	// Agent in wsA must be refused from replying to wsB's note and must not mutate it or emit SSE.
+	t.Setenv("LOOM_RUN_ID", "run-wsA")
+	var leaked Note
+	err = control.Call(ctx, MethodReply, ReplyParams{ID: nB.ID, Body: "cross-ws"}, &leaked)
+	if err == nil || control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "不存在") {
+		t.Fatalf("cross-workspace reply err = %v (code %d), want CodeFailed containing 不存在", err, control.ExitCode(err))
+	}
+	if leaked.ID != "" || len(leaked.Messages) != 0 {
+		t.Fatalf("cross-workspace reply leaked note: %+v", leaked)
+	}
+	stored, err := e.svc.Notes.Get(nB.ID)
+	if err != nil || len(stored.Messages) != 1 || stored.Status != StatusResolved || stored.Unread {
+		t.Fatalf("cross-workspace reply mutated note: %+v %v", stored, err)
+	}
+	select {
+	case ev := <-chA:
+		t.Fatalf("unexpected wsA SSE event: %+v", ev)
+	case ev := <-chB:
+		t.Fatalf("unexpected wsB SSE event: %+v", ev)
+	default:
+	}
+
+	// Missing run manifest must fail closed.
+	t.Setenv("LOOM_RUN_ID", "run-missing")
+	if err := control.Call(ctx, MethodReply, ReplyParams{ID: nB.ID, Body: "missing"}, nil); err == nil {
+		t.Fatal("missing run manifest reply succeeded, want fail-closed error")
+	}
+
+	// Agent in wsB succeeds and notifies ONLY wsB with non-empty ev.WS.
+	t.Setenv("LOOM_RUN_ID", "run-wsB")
+	var okReply Note
+	if err := control.Call(ctx, MethodReply, ReplyParams{ID: nB.ID, Body: "legit"}, &okReply); err != nil {
+		t.Fatalf("same-workspace reply failed: %v", err)
+	}
+	select {
+	case ev := <-chB:
+		if ev.Type != "notes" || ev.WS != wsB.ID || ev.ID != nB.ID || ev.Change != "replied" {
+			t.Fatalf("unexpected wsB SSE event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing wsB SSE event")
+	}
+	select {
+	case ev := <-chA:
+		t.Fatalf("wsB reply leaked SSE event to wsA: %+v", ev)
+	default:
+	}
+
+	// Unbound caller resolves wsB and notifies only wsB (not wsA).
+	t.Setenv("LOOM_RUN_ID", "")
+	if err := control.Call(ctx, MethodReply, ReplyParams{ID: nB.ID, Body: "unbound"}, nil); err != nil {
+		t.Fatalf("unbound reply failed: %v", err)
+	}
+	select {
+	case ev := <-chB:
+		if ev.WS != wsB.ID {
+			t.Fatalf("unbound reply SSE WS = %q, want %q", ev.WS, wsB.ID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing wsB SSE event for unbound reply")
+	}
+	select {
+	case ev := <-chA:
+		t.Fatalf("unbound reply leaked SSE event to wsA: %+v", ev)
+	default:
+	}
+}
+
+func TestControlOpenMRBoundWorkspaceDoesNotFallbackToFirstWorkspace(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	f := &fakeMR{on: true}
+	e.svc.MR = f
+
+	// First workspace (e.ws) has a repo with remote g/r so fallback to list[0] would match it.
+	run(t, e.repo, "remote", "add", "origin", "git@git.example.com:g/r.git")
+	f.head = run(t, e.repo, "rev-parse", "HEAD")
+
+	// Second workspace (wsB) has a non-git WorkspaceKit root (so findWorkspace(run, wsBRoot) fails repoIn).
+	wsBRoot := filepath.Join(e.base, "home/ws-b-non-git")
+	if err := os.MkdirAll(wsBRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := workspace.MakeRoot(wsBRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB, err := workspacetest.Create(e.svc.WS, "wsB", []workspace.Root{rootB})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var opened []Event
+	e.svc.Open = func(_ context.Context, ev Event) error {
+		opened = append(opened, ev)
+		return nil
+	}
+	startControl(t, e.svc)
+
+	store.Create(model.Manifest{Version: 1, ID: "run-wsB-open", Created: time.Now(), CWD: wsBRoot, WorkspaceID: wsB.ID})
+	t.Setenv("LOOM_RUN_ID", "run-wsB-open")
+
+	var res OpenResult
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: wsBRoot, MR: "g/r!9"}, &res); err != nil {
+		t.Fatalf("review.open --mr from bound non-git root failed: %v", err)
+	}
+	if res.WS != wsB.ID || res.Repo != "" {
+		t.Fatalf("review.open --mr result = %+v, want WS=%s Repo=\"\" (must not fall back to list[0]=%s)", res, wsB.ID, e.ws.ID)
+	}
+	if len(opened) != 1 || opened[0].WS != wsB.ID || opened[0].Repo != "" {
+		t.Fatalf("review.open --mr emitted event %+v, want WS=%s", opened, wsB.ID)
+	}
+
+	// Passing a foreign workspace's repo via --repo must be refused.
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: wsBRoot, Repo: e.repo, MR: "g/r!9"}, nil); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("foreign --repo err = %v (code %d), want CodeUsage", err, control.ExitCode(err))
+	}
+
+	// Missing run manifest must fail closed rather than falling back to list[0].
+	t.Setenv("LOOM_RUN_ID", "run-does-not-exist")
+	if err := control.Call(ctx, MethodOpen, OpenParams{CWD: wsBRoot, MR: "g/r!9"}, nil); err == nil {
+		t.Fatal("missing run manifest open --mr succeeded, want fail-closed error")
+	}
+	if len(opened) != 1 {
+		t.Fatalf("refused open calls emitted unexpected events: %+v", opened)
 	}
 }
