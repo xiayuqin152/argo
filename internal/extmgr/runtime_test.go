@@ -165,7 +165,7 @@ func TestExtensionSocketLongIDLongStateDirPrivateAndStripsCredentials(t *testing
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/ext/"+longID+"/echo?keep=yes&t=secret-token&"+auth.PageKeyQuery+"=secret-pk", nil)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/ext/"+longID+"/echo?keep=yes&t=secret-token&"+auth.PageKeyQuery+"=secret-pk&"+auth.MediaKeyQuery+"=secret-mk", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,9 @@ func TestExtensionSocketLongIDLongStateDirPrivateAndStripsCredentials(t *testing
 			t.Errorf("proxied request leaked %s = %q", key, echoed[key])
 		}
 	}
-	if strings.Contains(echoed["query"], "secret-token") || strings.Contains(echoed["query"], "secret-pk") || !strings.Contains(echoed["query"], "keep=yes") {
+	if strings.Contains(echoed["query"], "secret-token") || strings.Contains(echoed["query"], "secret-pk") ||
+		strings.Contains(echoed["query"], "secret-mk") || strings.Contains(echoed["query"], auth.MediaKeyQuery+"=") ||
+		!strings.Contains(echoed["query"], "keep=yes") {
 		t.Errorf("unexpected forwarded query %q", echoed["query"])
 	}
 	if echoed["customHeader"] != "allowed-value" {

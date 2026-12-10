@@ -47,8 +47,29 @@ func TestRequestsWithoutAValidTokenAreRefused(t *testing.T) {
 			t.Errorf("Host %q: %d, want 200", h, w.Code)
 		}
 	}
+	// Cookie alone (even with Sec-Fetch-Site: same-origin) must never read /api/*.
+	cookieOnly := func(r *http.Request) {
+		cookie(e.session())(r)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
+	if w := e.do(http.MethodGet, "/api/health", nil, cookieOnly); w.Code != http.StatusUnauthorized {
+		t.Errorf("cookie-only /api/health: %d, want 401", w.Code)
+	}
 	if w := e.do(http.MethodGet, "/api/health", nil, e.pageCookie()); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"version"`) {
-		t.Errorf("cookie: %d %s", w.Code, w.Body)
+		t.Errorf("cookie + page key: %d %s", w.Code, w.Body)
+	}
+	// MediaKey fetched via POST /api/auth/media-key opens only allowed subresources,
+	// never JSON APIs like /api/health or /api/workspaces.
+	mkResp := e.do(http.MethodPost, auth.MediaKeyPath, nil, e.pageCookie(), origin("http://"+e.host))
+	wantMK := e.s.BrowserSessions.MediaKey(e.session())
+	if mkResp.Code != http.StatusOK || strings.TrimSpace(mkResp.Body.String()) != `{"key":"`+wantMK+`"}` {
+		t.Fatalf("POST %s: %d %s", auth.MediaKeyPath, mkResp.Code, mkResp.Body)
+	}
+	if w := e.do(http.MethodGet, "/api/health?"+auth.MediaKeyQuery+"="+wantMK, nil, cookieOnly); w.Code != http.StatusUnauthorized {
+		t.Errorf("/api/health with media key: %d, want 401", w.Code)
+	}
+	if w := e.do(http.MethodGet, "/api/files/mermaid.js?"+auth.MediaKeyQuery+"="+wantMK, nil, cookieOnly); w.Code == http.StatusUnauthorized || w.Code == http.StatusForbidden {
+		t.Errorf("/api/files/mermaid.js with media key was refused by auth: %d %s", w.Code, w.Body)
 	}
 }
 

@@ -409,6 +409,7 @@ func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bo
 		a.StatusAt = endAt
 		a.Ask = nil
 		a.Compacting = false
+		a.CompactingAt = time.Time{}
 		a.Open = nil
 		return a, true
 	}
@@ -472,6 +473,7 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 		m.Ask = wantAsk
 		m.Status, m.Started, m.Ended = reconciled.Status, reconciled.Started, ended(reconciled)
 		m.Compacting = reconciled.Compacting
+		m.CompactingAt = compactingTime(reconciled.Compacting, reconciled.CompactingAt)
 		text, tone := memberNowWith(snap, reconciled, engine, now, &assignIdx)
 		if m.Task != nil && m.Task.Report != nil && m.Task.Report.Summary != "" && reconciled.Status.Ended() {
 			text = model.OneLine(m.Task.Report.Summary)

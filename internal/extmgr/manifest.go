@@ -66,6 +66,7 @@ type Contributes struct {
 
 type APISpec struct {
 	Prefixes []string `json:"prefixes,omitempty"`
+	SSEPaths []string `json:"sse_paths,omitempty"`
 }
 
 type CLISpec struct {

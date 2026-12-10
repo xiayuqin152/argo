@@ -327,6 +327,7 @@ test('fileRows and openPlan guard createImageDiff on row collapse and modal clos
     activeHostID: () => 'host-a',
     clientFor: () => ({ path: (p) => p, fetchRouted: async () => ({ ok: true, blob: async () => ({}) }) }),
     fileURL: ({ path }) => `/api/image?path=${path}`,
+    mediaURL: (u) => u,
     isImagePath: () => true,
     groupByDir: (items) => [{ dir: '', files: items }],
     apiFor: () => ({

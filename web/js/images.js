@@ -5,6 +5,7 @@ import { modal, toastError } from './ui.js';
 import { post, inNativeShell } from './bridge.js';
 import { isImage, previewKind, fileURL, inlineURL, referencedFiles, zoomTo } from './images-model.js';
 import { activeHostID, absoluteURL, clientFor } from './host-client.js';
+import { ensureMediaKey, mediaKey, mediaURL, pageKey, retryImageWithMediaKey } from './page-key.js';
 import { navigationIntent } from './navigation.js';
 import { agentContext } from './contexts.js';
 
@@ -28,7 +29,7 @@ export function hoverImage(ev, file) {
   leaveImage();
   const x = ev.clientX, y = ev.clientY;
   hoverTimer = setTimeout(() => {
-    const img = h('img', { src: fileURL(file), alt: basename(file.path) });
+    const img = h('img', { src: mediaURL(fileURL(file)), alt: basename(file.path) });
     bubble = h('div.image-hover', { 'data-native-overlay': true, role: 'tooltip', style: { left: Math.max(4, Math.min(x, window.innerWidth - 250)) + 'px', top: Math.max(4, Math.min(y + 18, window.innerHeight - 210)) + 'px' } }, img);
     img.addEventListener('error', leaveImage, { once: true });
     document.body.append(bubble);
@@ -108,7 +109,7 @@ function dragOut(el, fileOrFn, srcOrFn) {
       const direct = typeof file.url === 'string' && file.url.startsWith('/api/') ? file.url
         : file.path ? fileURL(file, isImage(file.path)) : '';
       if (direct) {
-        const url = absoluteURL(direct);
+        const url = absoluteURL(mediaURL(direct));
         e.dataTransfer.setData('text/uri-list', url);
         e.dataTransfer.setData('DownloadURL', `application/octet-stream:${name}:${url}`);
       }
@@ -140,6 +141,9 @@ const WHEEL_STEP_COOLDOWN_MS = 280;
 export async function viewImage(file, opts = {}) {
   ensureStylesheet('images', asset('/css/images.css'));
   leaveImage();
+  if (typeof mediaKey === 'function' && typeof pageKey === 'function' && !mediaKey() && pageKey() && typeof ensureMediaKey === 'function') {
+    await ensureMediaKey();
+  }
   const rawList = Array.isArray(opts?.images) ? opts.images
     : Array.isArray(file?.images) ? file.images
       : null;
@@ -195,7 +199,7 @@ export async function viewImage(file, opts = {}) {
   let lastWheelStepAt = 0;
   let swipe = null;
 
-  const img = h('img.image-full', { src: currentSrc(), alt: current().title });
+  const img = h('img.image-full', { src: mediaURL(currentSrc()), alt: current().title });
   dragOut(img, currentFile, currentSrc);
 
   const label = h('output', '100%');
@@ -231,13 +235,13 @@ export async function viewImage(file, opts = {}) {
     openCodeBtn.disabled = !canOpen;
   };
   img.addEventListener('load', () => {
-    if (img.getAttribute('src') !== currentSrc()) return;
+    if (img.getAttribute('src') !== mediaURL(currentSrc())) return;
     imgFailed = false;
     error.textContent = '';
     syncOpenCode();
   });
   img.addEventListener('error', () => {
-    if (img.getAttribute('src') !== currentSrc()) return;
+    if (img.getAttribute('src') !== mediaURL(currentSrc())) return;
     imgFailed = true;
     error.textContent = '图片无法读取，临时路径可能已过期或文件已移走。';
     syncOpenCode();
@@ -260,7 +264,7 @@ export async function viewImage(file, opts = {}) {
   let filmstrip = null;
   if (multi) {
     filmButtons = items.map((it, i) => {
-      const thumbImg = h('img', { src: it.src, alt: it.title, loading: 'lazy', decoding: 'async' });
+      const thumbImg = h('img', { src: mediaURL(it.src), alt: it.title, loading: 'lazy', decoding: 'async' });
       const btn = h('button.image-filmstrip-item', {
         type: 'button',
         title: it.title,
@@ -294,7 +298,7 @@ export async function viewImage(file, opts = {}) {
     viewport.scrollLeft = 0;
     viewport.scrollTop = 0;
     error.textContent = '';
-    img.setAttribute('src', item.src);
+    img.setAttribute('src', mediaURL(item.src));
     img.setAttribute('alt', item.title);
     if (heading) heading.textContent = item.title;
     if (counter) counter.textContent = `${index + 1} / ${items.length}`;
@@ -421,9 +425,11 @@ export function messageImages(text, images, file) {
   const add = (f, src, alt) => {
     const idx = gallery.length;
     gallery.push(f);
-    const img = h('img', { src, alt, loading: 'lazy' });
+    const img = h('img', { src: mediaURL(src), alt, loading: 'lazy' });
     const button = h('button.image-thumb', { type: 'button', title: '点击放大；拖动导出', onclick: () => viewImage(f, { images: gallery, index: idx }) }, img);
-    img.addEventListener('error', () => { button.classList.add('image-unavailable'); button.title = '图片无法读取或授权已过期'; });
+    const onFail = () => { button.classList.add('image-unavailable'); button.title = '图片无法读取或授权已过期'; };
+    if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, src, onFail);
+    else img.addEventListener('error', onFail);
     dragOut(img, f, src); box.append(button);
   };
   for (const path of referencedFiles(text, file.cwd, app.home).filter(isImage)) add({ ...file, path }, fileURL({ ...file, path }), basename(path));
@@ -453,7 +459,10 @@ export async function previewArtifact(file) {
   } else if (inNativeShell()) {
     await nativeArtifact('preview', { hostID: file.hostID, url: fileURL(file, kind === 'image', { leaf: true }), name: basename(file.path) });
   } else {
-    const frame = h('iframe.artifact-frame', { src: fileURL(file, false), sandbox: '', title: basename(file.path) });
+    if (typeof mediaKey === 'function' && typeof pageKey === 'function' && !mediaKey() && pageKey() && typeof ensureMediaKey === 'function') {
+      await ensureMediaKey();
+    }
+    const frame = h('iframe.artifact-frame', { src: mediaURL(fileURL(file, false)), sandbox: '', title: basename(file.path) });
     bus.emit('overlay', true);
     modal({ title: basename(file.path), body: frame }).finally(() => bus.emit('overlay', false));
   }

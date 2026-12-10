@@ -93,7 +93,7 @@ function cookieToken(req) {
 // only taken with the browser's fetch metadata for this origin (a WebSocket
 // handshake may lack it). Changes and WebSockets also need the page key that
 // the ?t= redirect hands over in its fragment (BG10-01).
-const sessions = new Map(); // session id → {page, editor} keys (the editor's is not the page's, SEC-L5)
+const sessions = new Map(); // session id → {page, editor, media} keys (the editor's/media's are not the page's, SEC-L5)
 function sessionId(req, ws) {
   const site = req.headers['sec-fetch-site'];
   if (site === undefined ? !ws : !['same-origin', 'none'].includes(site)) return null;
@@ -105,6 +105,43 @@ const VSCODE_KEYED = /^\/vscode\/~([^/]*)(\/.*)?$/;
 function pageKeyOk(req, url, id, ws) {
   const key = isVscode(url) ? VSCODE_KEYED.exec(url.pathname)?.[1] : ws ? url.searchParams.get('pk') : req.headers['x-loom-session'];
   return typeof key === 'string' && key === sessions.get(id)?.[isVscode(url) ? 'editor' : 'page'];
+}
+function headerHas(value, token) {
+  const want = token.toLowerCase();
+  const list = Array.isArray(value) ? value : [value];
+  return list.some((v) => String(v || '').split(',').some((part) => part.trim().toLowerCase() === want));
+}
+function singleSegmentBetween(p, prefix, suffix) {
+  if (!p.startsWith(prefix) || !p.endsWith(suffix)) return false;
+  const seg = p.slice(prefix.length, p.length - suffix.length);
+  return !!seg && seg !== '.' && seg !== '..' && !seg.includes('/');
+}
+function mediaSubresourceAllowed(req) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const rawPath = String(req.url || '').split(/[?#]/, 1)[0];
+  if (!rawPath || rawPath[0] !== '/' || /%(?:2f|5c|2e|00)/i.test(rawPath)) return false;
+  let pathname;
+  try { pathname = decodeURIComponent(rawPath); } catch { return false; }
+  if (!pathname || pathname[0] !== '/' || (pathname.length > 1 && pathname.endsWith('/')) || path.posix.normalize(pathname) !== pathname || /[\\\x00]/.test(pathname)) return false;
+  let leaf = pathname;
+  if (pathname.startsWith('/api/hosts/')) {
+    const tail = pathname.slice('/api/hosts/'.length);
+    const slash = tail.indexOf('/');
+    const hostSeg = slash >= 0 ? tail.slice(0, slash) : '';
+    const rest = slash >= 0 ? tail.slice(slash + 1) : '';
+    if (!hostSeg || hostSeg === '.' || hostSeg === '..' || !rest) return false;
+    leaf = '/api/' + rest;
+  }
+  if (leaf === '/api/image' || leaf === '/api/artifact' || leaf === '/api/files/mermaid.js') return true;
+  if (singleSegmentBetween(leaf, '/api/terminals/', '/chat/image') || singleSegmentBetween(leaf, '/api/checkpoints/', '/image')) return true;
+  if (leaf === '/api/review/events' || leaf === '/api/cleanup/events') {
+    return headerHas(req.headers.accept, 'text/event-stream');
+  }
+  return false;
+}
+function mediaKeyOk(url, id) {
+  const mk = url.searchParams.get('mk');
+  return typeof mk === 'string' && mk.length > 0 && mk === sessions.get(id)?.media;
 }
 function hostOk(req) {
   const host = req.headers.host || '';
@@ -125,7 +162,14 @@ function authorize(req, url, { ws = false, strictOrigin = false } = {}) {
   // ?t= is only the token link (SEC-L5): no WebSocket or API request takes it.
   if (ws) return viaBearer || keyed ? null : [401, '需要访问口令'];
   if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method)) return viaBearer || keyed ? null : [401, session ? '缺少页面密钥' : '需要访问口令'];
-  return viaBearer || session ? null : [401, '需要访问口令'];
+  if (viaBearer) return null;
+  if (!session) return [401, '需要访问口令'];
+  if (url.pathname.startsWith('/api/')) {
+    if (keyed) return null;
+    if (mediaSubresourceAllowed(req) && mediaKeyOk(url, session)) return null;
+    return [401, '缺少页面密钥'];
+  }
+  return null;
 }
 
 function absoluteDirectoryPath(p, what) {
@@ -2188,7 +2232,7 @@ const server = http.createServer(async (req, res) => {
       const headers = {};
       if (!id) {
         id = randomBytes(32).toString('hex');
-        sessions.set(id, { page: randomBytes(32).toString('hex'), editor: randomBytes(32).toString('hex') });
+        sessions.set(id, { page: randomBytes(32).toString('hex'), editor: randomBytes(32).toString('hex'), media: randomBytes(32).toString('hex') });
         headers['Set-Cookie'] = `${cookieName(req)}=${id}; HttpOnly; SameSite=Strict; Path=/`;
       }
       const rest = new URLSearchParams(url.search);
@@ -2204,6 +2248,11 @@ const server = http.createServer(async (req, res) => {
       const id = sessionId(req, false);
       if (!id) fail(400, '编辑器密钥只给浏览器会话');
       return sendJSON(res, 200, { key: sessions.get(id).editor });
+    }
+    if (url.pathname === '/api/auth/media-key' && req.method === 'POST') {
+      const id = sessionId(req, false);
+      if (!id) fail(400, '媒体密钥只给浏览器会话');
+      return sendJSON(res, 200, { key: sessions.get(id).media });
     }
     if (isVscode(url)) return await proxyHttp(req, res, url, unkeyVscode(req, url));
     if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/__mock/')) return await api(req, res, url);

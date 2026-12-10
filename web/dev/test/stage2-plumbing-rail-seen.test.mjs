@@ -547,6 +547,13 @@ test('images.js viewImage supports /api/ and blob: file.url with leafUrl and rej
       this.setExport('absoluteURL', (p) => 'http://127.0.0.1' + p);
       this.setExport('clientFor', () => ({ leafPath: (p) => p }));
     }, { context });
+    else if (specifier === './page-key.js') mod = new vm.SyntheticModule(['mediaURL', 'mediaKey', 'pageKey', 'ensureMediaKey', 'retryImageWithMediaKey'], function () {
+      this.setExport('mediaURL', (u) => u);
+      this.setExport('mediaKey', () => '');
+      this.setExport('pageKey', () => '');
+      this.setExport('ensureMediaKey', async () => false);
+      this.setExport('retryImageWithMediaKey', (img, _u, onFail) => img?.addEventListener?.('error', () => onFail?.(), { once: true }));
+    }, { context });
     else if (specifier === './navigation.js') mod = new vm.SyntheticModule(['navigationIntent'], function () { this.setExport('navigationIntent', () => () => true); }, { context });
     else if (specifier === './contexts.js') mod = new vm.SyntheticModule(['agentContext'], function () { this.setExport('agentContext', () => 'c1'); }, { context });
     else if (specifier === './data-preview.js') mod = new vm.SyntheticModule(['openDataPreview'], function () { this.setExport('openDataPreview', async () => {}); }, { context });

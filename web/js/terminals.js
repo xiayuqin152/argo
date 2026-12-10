@@ -443,7 +443,7 @@ const pasteModes = (p) => ({ pane: p, bracketedMode: p.bracketedMode, alternate:
 // Identity of the unmanaged observation. Observed model, compacting, and
 // effort changes propagate so Chat UI refreshes immediately on /model, /effort,
 // and compaction without waiting for unrelated state transitions.
-const unmanagedSignature = (u) => (u?.engine ? [u.engine, u.name || '', u.process || '', u.session?.id || '', u.title || '', u.state || '', u.stateText || '', u.unread, ...(u.waitingIDs || []), u.ask?.text || '', (u.ask?.options || []).join('\u0000'), u.usage?.model || '', u.compacting ? '1' : '', u.effort || ''].join('|') : '');
+const unmanagedSignature = (u) => (u?.engine ? [u.engine, u.name || '', u.process || '', u.session?.id || '', u.title || '', u.state || '', u.stateText || '', u.unread, ...(u.waitingIDs || []), u.ask?.text || '', (u.ask?.options || []).join('\u0000'), u.usage?.model || '', u.compacting ? '1' : '', u.compactingAt || '', u.effort || ''].join('|') : '');
 
 // ---------- split tree ----------
 const leaves = (n) => (!n ? [] : n.k ? [n] : [...leaves(n.a), ...leaves(n.b)]);
@@ -5236,11 +5236,16 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   if (mounted) for (const key of leafKeys(tab.tree)) panes.get(key).el.classList.toggle('focused', tab.focus === key);
   else {
     const scrollState = [];
+    const chatScrollState = [];
     for (const key of tab.tree ? leafKeys(tab.tree) : []) {
       const p = panes.get(key);
       if (p?.term && !p.released) {
         const buf = p.term.buffer?.active;
         scrollState.push([p, { atBottom: !buf || buf.viewportY >= buf.baseY, viewportY: buf?.viewportY ?? 0 }]);
+      }
+      if (p?.chat && !p.released) {
+        const savedChat = p.chat.captureScrollState?.();
+        if (savedChat) chatScrollState.push([p, savedChat]);
       }
     }
     el.textContent = '';
@@ -5252,6 +5257,10 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
       if (vp) { vp._latestYDisp = undefined; vp.queueSync?.(); }
       if (saved.atBottom) p.term.scrollToBottom?.();
       else p.term.scrollToLine?.(saved.viewportY);
+    }
+    for (const [p, saved] of chatScrollState) {
+      if (p.released || !p.chat) continue;
+      p.chat.restoreScrollState?.(saved);
     }
   }
   el.classList.toggle('single', !!tab.tree?.k);

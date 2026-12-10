@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -61,6 +62,89 @@ func (m *Manager) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/cleanup/mac/ack", m.httpDomainCleanupAck)
 	mux.HandleFunc("GET /api/cleanup/events", m.httpDomainCleanupEvents)
 	mux.HandleFunc("GET /api/ext/mr/badge", m.httpMRBadge)
+}
+
+// MediaSSEPaths returns exact, manifest-declared SSE endpoints (such as
+// domain_cleanup.events_path and api.sse_paths) that sit strictly under each
+// extension's own mounted /api/.../ prefixes. Non-SSE JSON endpoints and core
+// /api/ routes are never included.
+func (m *Manager) MediaSSEPaths() []string {
+	if m == nil {
+		return nil
+	}
+	mounted := map[string]bool{}
+	seen := map[string]bool{}
+	var out []string
+	for _, ext := range m.Extensions() {
+		ownPrefix := "/api/ext/" + ext.Manifest.ID + "/"
+		rawPrefixes := []string{ownPrefix}
+		if ext.Manifest.Contributes.API != nil {
+			rawPrefixes = append(rawPrefixes, ext.Manifest.Contributes.API.Prefixes...)
+		}
+		var owned []string
+		for _, pfx := range rawPrefixes {
+			if !strings.HasPrefix(pfx, "/") || !strings.HasSuffix(pfx, "/") || mounted[pfx] {
+				continue
+			}
+			mounted[pfx] = true
+			if validExtSSEPrefix(pfx, ownPrefix) {
+				owned = append(owned, pfx)
+			}
+		}
+		var candidates []string
+		if dc := ext.Manifest.Contributes.DomainCleanup; dc != nil && dc.EventsPath != "" {
+			candidates = append(candidates, dc.EventsPath)
+		}
+		if api := ext.Manifest.Contributes.API; api != nil {
+			candidates = append(candidates, api.SSEPaths...)
+		}
+		for _, p := range candidates {
+			if seen[p] || !validExtSSEPath(p, owned) {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func validExtSSEPrefix(pfx, ownExtPrefix string) bool {
+	if !strings.HasPrefix(pfx, "/api/") || !strings.HasSuffix(pfx, "/") || strings.ContainsAny(pfx, "\\\x00?#") {
+		return false
+	}
+	trimmed := strings.TrimSuffix(pfx, "/")
+	if trimmed == "/api" || path.Clean(trimmed) != trimmed {
+		return false
+	}
+	if trimmed == "/api/hosts" || strings.HasPrefix(trimmed, "/api/hosts/") {
+		return false
+	}
+	if trimmed == "/api/auth" || strings.HasPrefix(trimmed, "/api/auth/") {
+		return false
+	}
+	if trimmed == "/api/ext" || (strings.HasPrefix(pfx, "/api/ext/") && !strings.HasPrefix(pfx, ownExtPrefix)) {
+		return false
+	}
+	return true
+}
+
+func validExtSSEPath(p string, ownedPrefixes []string) bool {
+	if p == "" || !strings.HasPrefix(p, "/api/") || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00?#") {
+		return false
+	}
+	if p == "/api/hosts" || strings.HasPrefix(p, "/api/hosts/") {
+		return false
+	}
+	if p == "/api/auth" || strings.HasPrefix(p, "/api/auth/") {
+		return false
+	}
+	for _, pfx := range ownedPrefixes {
+		if strings.HasPrefix(p, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) httpMRBadge(w http.ResponseWriter, r *http.Request) {

@@ -94,6 +94,7 @@ async function fixture(t, { hidden = false } = {}) {
     './code-context-model.js': synthetic({ joinCodeContexts: noop }),
     './markdown-model.js': synthetic(markdown),
     './highlight-model.js': synthetic(highlight),
+    './page-key.js': synthetic({ mediaURL: (u) => u }),
   };
   async function load(file) {
     const source = await readFile(new URL('../../js/' + file, import.meta.url), 'utf8');

@@ -113,6 +113,7 @@ export class FloatingTerminal {
     }
   }
   attach(pane, { focus = true } = {}) {
+    const chatScroll = pane?.chat?.captureScrollState?.();
     this.pane = pane;
     this.env.pin(pane, true);
     // A replacement resolved off-workspace has no parent; retain the source
@@ -125,6 +126,7 @@ export class FloatingTerminal {
     this.paint();
     if (!this.state.collapsed) { pane.ensureOpen(); pane.refit(); if (focus) pane.focus(); }
     else if (!pane.sock) pane.connect();
+    if (chatScroll) pane.chat?.restoreScrollState?.(chatScroll);
   }
   open(pane) {
     if (!pane || pane.kind !== 'terminal') return false;
@@ -212,11 +214,17 @@ export class FloatingTerminal {
     this.pane = null;
     this.activity = false;
     if (pane) {
+      const chatScroll = pane.chat?.captureScrollState?.();
       pane.el.classList.remove('in-floating-terminal');
-      if (this.placeholder?.isConnected) this.placeholder.replaceWith(pane.el);
-      else pane.el.remove(); // parked; showWorkspace will reuse the pooled pane
+      if (this.placeholder?.isConnected) {
+        this.placeholder.replaceWith(pane.el);
+        if (chatScroll) pane.chat?.restoreScrollState?.(chatScroll);
+      } else {
+        pane.el.remove(); // parked; showWorkspace will reuse the pooled pane
+      }
       this.env.returnPane(pane, state, focus);
       this.env.pin(pane, false);
+      if (chatScroll && pane.el.isConnected) pane.chat?.restoreScrollState?.(chatScroll);
     }
     this.body.replaceChildren();
     this.paint();

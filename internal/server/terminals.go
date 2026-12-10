@@ -175,6 +175,7 @@ type terminalUnmanaged struct {
 	Workflows          []workflowView        `json:"workflows,omitempty"`
 	Members            []memberSummary       `json:"members,omitempty"`
 	Compacting         bool                  `json:"compacting,omitempty"`
+	CompactingAt       time.Time             `json:"compactingAt,omitzero"`
 	Effort             string                `json:"effort,omitempty"`
 }
 
@@ -467,6 +468,7 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 					u.lastUserTurnID = turns[n-1].NativeID
 				}
 				u.Compacting = lead.Compacting
+				u.CompactingAt = compactingTime(lead.Compacting, lead.CompactingAt)
 				if lead.Effort != "" {
 					u.Effort = lead.Effort
 				}

@@ -156,7 +156,8 @@ func stripCredentials(r *http.Request) {
 	}
 	q := r.URL.Query()
 	q.Del("t")
-	q.Del(auth.PageKeyQuery) // the local page key means nothing to another host
+	q.Del(auth.PageKeyQuery)  // the local page key means nothing to another host
+	q.Del(auth.MediaKeyQuery) // the local media key means nothing to another host
 	r.URL.RawQuery = q.Encode()
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -762,5 +763,80 @@ func TestBootingExtensionReturns503Not502(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), "standard-prefix") {
 		t.Fatalf("GET after ready = %d %q, want 200 standard-prefix", resp.StatusCode, string(b))
+	}
+}
+
+func TestMediaSSEPathsValidation(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") == "1" {
+		return
+	}
+	var nilMgr *Manager
+	if got := nilMgr.MediaSSEPaths(); got != nil {
+		t.Fatalf("nil Manager.MediaSSEPaths() = %v, want nil", got)
+	}
+
+	mgr := newManagerFromList([]Installed{
+		{
+			Manifest: Manifest{
+				ID: "alpha",
+				Contributes: Contributes{
+					API: &APISpec{
+						Prefixes: []string{
+							"/api/acme/",
+							"/api/",             // too broad: must never open core routes
+							"/api/hosts/",       // reserved desktop namespace
+							"/api/auth/",        // reserved auth namespace
+							"/api/ext/",         // shared /api/ext/ root
+							"/api/ext/beta/",    // belongs to another extension
+							"/non-api/",         // outside /api/
+							"/api/dirty/../ok/", // non-clean
+						},
+						SSEPaths: []string{
+							"/api/ext/alpha/events",      // valid under own standard prefix
+							"/api/acme/live/events",      // valid under own custom prefix
+							"/api/acme/purge/events",     // duplicate of DomainCleanup.EventsPath
+							"/api/workspaces",            // core route: rejected
+							"/api/hosts/self/events",     // desktop namespace: rejected
+							"/api/auth/media-key",        // auth namespace: rejected
+							"/api/ext/mr/badge",          // outside /api/ext/alpha/: rejected
+							"/api/ext/beta/events",       // belongs to beta: rejected
+							"/api/acme-other/events",     // prefix boundary mismatch: rejected
+							"/api/acme/",                 // trailing slash: rejected
+							"/api/acme/../workspaces",    // traversal: rejected
+							"/api/acme/events?q=1",       // query string: rejected
+							"/api/acme/events\x00stream", // NUL byte: rejected
+							"/non-api/events",            // outside /api/: rejected
+						},
+					},
+					DomainCleanup: &DomainCleanupSpec{
+						StatePath:  "/api/acme/cleanup/mac",
+						AckPath:    "/api/acme/cleanup/mac/ack",
+						EventsPath: "/api/acme/purge/events",
+					},
+				},
+			},
+		},
+		{
+			Manifest: Manifest{
+				ID: "gamma",
+				Contributes: Contributes{
+					API: &APISpec{
+						Prefixes: []string{"/api/acme/", "/api/gamma/"}, // /api/acme/ already claimed by alpha
+						SSEPaths: []string{"/api/acme/hijack/events", "/api/gamma/events"},
+					},
+				},
+			},
+		},
+	})
+
+	got := mgr.MediaSSEPaths()
+	want := []string{
+		"/api/acme/purge/events",
+		"/api/ext/alpha/events",
+		"/api/acme/live/events",
+		"/api/gamma/events",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("MediaSSEPaths() = %v, want %v", got, want)
 	}
 }

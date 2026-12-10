@@ -486,6 +486,7 @@
   .chat-slash-item,
   .chat-effort-option,
   .chat-event-chevron,
+  .chat-event-summary-toggle,
   .chat-queue-row,
   .chat-queue-withdraw,
   .chat-stage > .agent-rail.chat-rail .agent-rail-tick .bar,
@@ -494,15 +495,25 @@
 }
 .chat-cleared-banner { display: flex; align-items: center; justify-content: center; margin: 0 auto 14px; padding: 7px 14px; max-width: 100%; border: 1px solid var(--border); border-radius: 9999px; background: var(--card); color: var(--muted-foreground); font-size: var(--fs-md); text-align: center; }
 .chat-event { display: flex; align-items: center; justify-content: center; min-width: 0; max-width: 100%; margin: 2px 0; font-size: var(--fs-sm); }
-.chat-event-compact { gap: 10px; }
-.chat-event-line { flex: 1; height: 1px; background: var(--border); }
+.chat-event-compact { flex-direction: column; align-items: stretch; gap: 8px; margin: 6px 0; }
+.chat-event-compact-row { display: flex; align-items: center; gap: 12px; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.4; }
+.chat-event-line { flex: 1; height: 1px; background: linear-gradient(90deg, transparent, var(--border) 25%, var(--border) 75%, transparent); }
+.chat-event-compact-center { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; max-width: 100%; min-width: 0; }
+svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacity: .75; }
+.chat-event-compact-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-event-summary-toggle { flex-shrink: 0; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--border); background: transparent; color: var(--muted-foreground); border-radius: 9999px; font: inherit; font-size: var(--fs-xs); line-height: 1.4; padding: 1px 7px; cursor: pointer; transition: background-color .14s, color .14s, border-color .14s; }
+.chat-event-summary-toggle:hover { color: var(--foreground); background: var(--secondary); }
+.chat-event-summary-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.chat-event-summary { width: 100%; box-sizing: border-box; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); color: var(--foreground); font-size: var(--fs-md); line-height: 1.6; padding: 10px 14px; }
+.chat-event-summary-title { margin-bottom: 4px; color: var(--muted-foreground); font-size: var(--fs-xs); font-weight: 600; }
+.chat-event-summary-body { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .chat-event-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 10px; border: 1px solid var(--border); border-radius: 9999px; background: color-mix(in srgb, var(--foreground) 3%, var(--card)); color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.45; }
 .chat-event[data-failed="true"] .chat-event-pill { border-color: color-mix(in srgb, var(--status-bad) 38%, var(--border)); background: color-mix(in srgb, var(--status-bad) 10%, var(--card)); color: var(--status-bad); }
 .chat-event-cmd { font-family: var(--font-mono); font-size: var(--fs-sm); font-weight: 600; color: var(--foreground); }
 .chat-event[data-failed="true"] .chat-event-cmd { color: var(--status-bad); }
 .chat-event-text, .chat-event-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-event-badge { flex-shrink: 0; padding: 1px 6px; border-radius: 9999px; font-size: var(--fs-xs); font-weight: 500; color: var(--status-bad); background: color-mix(in srgb, var(--status-bad) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--status-bad) 30%, transparent); }
-.chat-event-details { width: 100%; max-width: 640px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); font-size: var(--fs-md); overflow: hidden; }
+.chat-event-details { width: 100%; max-width: 100%; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); font-size: var(--fs-md); overflow: hidden; }
 .chat-event[data-failed="true"] .chat-event-details { border-color: color-mix(in srgb, var(--status-bad) 38%, var(--border)); background: color-mix(in srgb, var(--status-bad) 8%, var(--card)); }
 .chat-event-details > summary { display: flex; align-items: center; gap: 6px; padding: 5px 10px; color: var(--muted-foreground); cursor: pointer; list-style: none; }
 .chat-event-details > summary::-webkit-details-marker { display: none; }

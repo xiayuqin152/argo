@@ -13,10 +13,17 @@
 //   - it is only taken from requests that carry the browser's fetch metadata
 //     for this origin or the user (Sec-Fetch-Site same-origin or none; a
 //     WebSocket handshake, which Chromium sends without it, needs Origin);
-//   - a change (any method but GET/HEAD) needs the page key in the
-//     X-Loom-Session header, and a WebSocket under /api/ needs it in the pk
-//     query. The page key reaches the page only in the #loom-key= fragment
-//     of the ?t= redirect, which no server sees;
+//   - every API request under /api/ (GET/HEAD reads as well as state-changing
+//     methods) needs the page key in the X-Loom-Session header, and a
+//     WebSocket under /api/ needs it in the pk query. The page key reaches the
+//     page only in the #loom-key= fragment of the ?t= redirect, which no server
+//     sees;
+//   - narrow browser-native subresources under /api/ (<img>, <iframe>,
+//     mermaid.js, and EventSource SSE streams) cannot send X-Loom-Session, so
+//     they carry a separate media key (Sessions.MediaKey, fetched via
+//     POST /api/auth/media-key with the page key) in the mk query. That key is
+//     accepted only on that explicit GET/HEAD allowlist and never opens JSON
+//     APIs, downloads, changes, WebSockets, or /vscode/;
 //   - an embedded application (/vscode/) sends no header Loom chooses, so
 //     every request under it, reads included, carries a key in its path:
 //     /vscode/~<editor key>/… (EmbeddedKeyMark). That is a separate key
@@ -42,9 +49,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -197,6 +206,7 @@ type Guard struct {
 	tokenBytes []byte
 	sessions   *Sessions
 	embedded   []string
+	mediaSSE   map[string]struct{}
 }
 
 // New returns a guard for token whose browser sessions are sessions. Every
@@ -214,6 +224,36 @@ func (g *Guard) Embed(prefixes ...string) *Guard {
 	return g
 }
 
+// AllowMediaSSE registers exact /api/... SSE paths (such as manifest-declared
+// extension event streams) that may authenticate with ?mk= when GET/HEAD
+// requests ask for Accept: text/event-stream. Both direct /api/<path> and
+// desktop-routed /api/hosts/<id>/<path> requests match the registered leaf.
+func (g *Guard) AllowMediaSSE(paths ...string) *Guard {
+	for _, p := range paths {
+		if !validMediaSSEPath(p) {
+			continue
+		}
+		if g.mediaSSE == nil {
+			g.mediaSSE = make(map[string]struct{})
+		}
+		g.mediaSSE[p] = struct{}{}
+	}
+	return g
+}
+
+func validMediaSSEPath(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/api/") || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00?#") {
+		return false
+	}
+	if p == "/api/hosts" || strings.HasPrefix(p, "/api/hosts/") {
+		return false
+	}
+	if p == EditorKeyPath || p == MediaKeyPath {
+		return false
+	}
+	return true
+}
+
 // embeddedPrefix is the embedded prefix path is under, or "".
 func (g *Guard) embeddedPrefix(path string) string {
 	for _, p := range g.embedded {
@@ -228,11 +268,14 @@ func (g *Guard) valid(candidate string) bool {
 	return candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), g.tokenBytes) == 1
 }
 
-// PageKeyHeader carries the page key of a browser session on changes;
-// PageKeyQuery carries it on WebSocket upgrades, which cannot send headers.
+// PageKeyHeader carries the page key of a browser session on API requests;
+// PageKeyQuery carries it on WebSocket upgrades, which cannot send headers;
+// MediaKeyQuery carries the narrow media key on allowed browser subresources
+// (<img>, <iframe>, mermaid.js, EventSource) that cannot attach custom headers.
 const (
 	PageKeyHeader = "X-Loom-Session"
 	PageKeyQuery  = "pk"
+	MediaKeyQuery = "mk"
 )
 
 // browserSessionKey marks a request the guard authenticated as a browser page
@@ -240,17 +283,22 @@ const (
 type browserSessionKey struct{}
 
 // BrowserSession reports whether r reached its handler through a browser page
-// session: the HttpOnly session cookie, with the page key on a change. The key
-// reaches the page only in its URL fragment, which no terminal or Agent has,
-// so handlers that act for the user (not for whoever holds the token) require
-// this. Bearer-token requests return false.
+// session: the HttpOnly session cookie, with the page key (or media key on
+// allowed browser subresources). The key reaches the page only in its URL
+// fragment, which no terminal or Agent has, so handlers that act for the user
+// (not for whoever holds the token) require this. Bearer-token requests return
+// false.
 func BrowserSession(r *http.Request) bool {
 	v, _ := r.Context().Value(browserSessionKey{}).(bool)
 	return v
 }
 
 // EditorKeyPath answers a page its session's editor key (BG69-02).
-const EditorKeyPath = "/api/auth/editor-key"
+// MediaKeyPath answers a page its session's media subresource key.
+const (
+	EditorKeyPath = "/api/auth/editor-key"
+	MediaKeyPath  = "/api/auth/media-key"
+)
 
 // EmbeddedKeyMark starts the path segment that carries the page key under an
 // embedded prefix: <prefix>~<page key>[/…].
@@ -310,19 +358,160 @@ func fail(w http.ResponseWriter, status int, msg string) {
 	json.NewEncoder(w).Encode(body)
 }
 
-// websocket reports whether r asks to upgrade to a WebSocket.
+// websocket reports whether r asks to upgrade the HTTP connection (including
+// WebSocket upgrades and any non-empty Upgrade protocol paired with
+// Connection: upgrade across all header values).
 func websocket(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && headerHas(r.Header.Get("Connection"), "upgrade")
-}
-
-func headerHas(value, token string) bool {
-	for _, part := range strings.Split(value, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), token) {
+	if !headerHas(r.Header.Values("Connection"), "upgrade") {
+		return false
+	}
+	for _, v := range r.Header.Values("Upgrade") {
+		if v != "" {
 			return true
 		}
 	}
 	return false
 }
+
+func headerHas(values []string, token string) bool {
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func singleSegmentBetween(p, prefix, suffix string) bool {
+	rest, ok := strings.CutPrefix(p, prefix)
+	if !ok {
+		return false
+	}
+	seg, ok := strings.CutSuffix(rest, suffix)
+	if !ok || seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "/") {
+		return false
+	}
+	return true
+}
+
+type mediaSubresourceKind uint8
+
+const (
+	mediaSubresourceNone mediaSubresourceKind = iota
+	mediaSubresourceStatic
+	mediaSubresourceSSE
+)
+
+// mediaSubresourceKind classifies whether r targets one of the narrow GET/HEAD
+// browser subresource endpoints (<img>, <iframe>, mermaid.js, EventSource)
+// that cannot send X-Loom-Session and therefore may authenticate with ?mk=.
+func (g *Guard) mediaSubresourceKind(r *http.Request) mediaSubresourceKind {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return mediaSubresourceNone
+	}
+	p := r.URL.Path
+	if p == "" || p[0] != '/' || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00") {
+		return mediaSubresourceNone
+	}
+	leaf := p
+	if tail, ok := strings.CutPrefix(p, "/api/hosts/"); ok {
+		hostSeg, rest, hasRest := strings.Cut(tail, "/")
+		if !hasRest || hostSeg == "" || hostSeg == "." || hostSeg == ".." || rest == "" {
+			return mediaSubresourceNone
+		}
+		leaf = "/api/" + rest
+	}
+	switch leaf {
+	case "/api/image", "/api/artifact", "/api/files/mermaid.js":
+		return mediaSubresourceStatic
+	case "/api/review/events", "/api/cleanup/events":
+		if headerHas(r.Header.Values("Accept"), "text/event-stream") {
+			return mediaSubresourceSSE
+		}
+		return mediaSubresourceNone
+	}
+	if singleSegmentBetween(leaf, "/api/terminals/", "/chat/image") ||
+		singleSegmentBetween(leaf, "/api/checkpoints/", "/image") {
+		return mediaSubresourceStatic
+	}
+	if _, ok := g.mediaSSE[leaf]; ok {
+		if headerHas(r.Header.Values("Accept"), "text/event-stream") {
+			return mediaSubresourceSSE
+		}
+		return mediaSubresourceNone
+	}
+	return mediaSubresourceNone
+}
+
+// sseOnlyWriter enforces that 2xx responses on ?mk=-authenticated SSE routes
+// carry Content-Type: text/event-stream (defense in depth against a
+// misconfigured or non-streaming handler leaking JSON/HTML under the media
+// key). It implements both http.Flusher and Unwrap() so direct type assertions
+// and http.NewResponseController(w).Flush() both work cleanly.
+type sseOnlyWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+	blocked     bool
+}
+
+func isEventStreamContentType(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	return err == nil && strings.EqualFold(mt, "text/event-stream")
+}
+
+func (w *sseOnlyWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.wroteHeader = true
+	if (status == http.StatusSwitchingProtocols || (status >= 200 && status < 300)) && !isEventStreamContentType(w.Header().Get("Content-Type")) {
+		w.blocked = true
+		h := w.Header()
+		h.Del("Content-Length")
+		h.Del("Content-Encoding")
+		h.Del("Content-Disposition")
+		h.Del("ETag")
+		h.Del("Last-Modified")
+		h.Del("Accept-Ranges")
+		fail(w.ResponseWriter, http.StatusForbidden, "媒体密钥仅允许事件流响应")
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *sseOnlyWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.blocked {
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *sseOnlyWriter) Flush() {
+	if w.blocked {
+		return
+	}
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+		if w.blocked {
+			return
+		}
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *sseOnlyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Wrap returns next behind the token checks.
 func (g *Guard) Wrap(next http.Handler) http.Handler {
@@ -379,6 +568,10 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 					fail(w, http.StatusBadRequest, "编辑器密钥只给浏览器会话")
 					return
 				}
+				if r.URL.Path == MediaKeyPath {
+					fail(w, http.StatusBadRequest, "媒体密钥只给浏览器会话")
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -411,6 +604,11 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 				json.NewEncoder(w).Encode(map[string]string{"key": g.sessions.EditorKey(cookie)})
 				return
 			}
+			if r.URL.Path == MediaKeyPath {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				json.NewEncoder(w).Encode(map[string]string{"key": g.sessions.MediaKey(cookie)})
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -436,7 +634,19 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 				fail(w, http.StatusUnauthorized, "缺少页面密钥：请重新打开页面（/?t=<口令>）")
 				return
 			} else if strings.HasPrefix(r.URL.Path, "/api/") {
-				next.ServeHTTP(w, r)
+				if g.sessions.pageKeyOK(cookie, r.Header.Get(PageKeyHeader)) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				if kind := g.mediaSubresourceKind(r); kind != mediaSubresourceNone && g.sessions.mediaKeyOK(cookie, r.URL.Query().Get(MediaKeyQuery)) {
+					if kind == mediaSubresourceSSE {
+						next.ServeHTTP(&sseOnlyWriter{ResponseWriter: w}, r)
+						return
+					}
+					next.ServeHTTP(w, r)
+					return
+				}
+				fail(w, http.StatusUnauthorized, "缺少页面密钥：请重新打开页面（/?t=<口令>）")
 				return
 			}
 		}

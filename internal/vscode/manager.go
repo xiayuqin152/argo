@@ -426,11 +426,23 @@ func modifyResponse(resp *http.Response) error {
 }
 
 func isUpgrade(r *http.Request) bool {
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	hasConnUpgrade := false
+	for _, value := range r.Header.Values("Connection") {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
+				hasConnUpgrade = true
+				break
+			}
+		}
+		if hasConnUpgrade {
+			break
+		}
+	}
+	if !hasConnUpgrade {
 		return false
 	}
-	for _, part := range strings.Split(r.Header.Get("Connection"), ",") {
-		if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
+	for _, v := range r.Header.Values("Upgrade") {
+		if v != "" {
 			return true
 		}
 	}

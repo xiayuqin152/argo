@@ -62,8 +62,21 @@ func newHarness(t testing.TB, options Options) *harness {
 	h.client = &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	h.sessions = auth.MemorySessions(mainToken)
-	leaf := auth.New(mainToken, h.sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sseSet := map[string]bool{
+		"/api/review/events":  true,
+		"/api/cleanup/events": true,
+	}
+	for _, p := range options.MediaSSE {
+		sseSet[p] = true
+	}
+	leaf := auth.New(mainToken, h.sessions).AllowMediaSSE(options.MediaSSE...).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.local.Add(1)
+		if sseSet[r.URL.Path] && r.URL.Query().Get("bad_ct") != "1" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(": ok\n\n"))
+			return
+		}
 		writeJSON(w, 200, map[string]string{"owner": "local", "path": r.URL.Path})
 	}))
 	h.srv = httptest.NewServer(h.d.Handler(h.sessions, leaf))
@@ -306,9 +319,10 @@ func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
 	for _, tc := range []struct{ id, owner, address, token string }{{hostA, "A", a.URL, tokenA}, {hostB, "B", b.URL, tokenB}} {
 		for _, leaf := range []string{"projects", "workspaces/w1", "terminals/t1/input"} {
 			header := http.Header{"Authorization": {"Bearer " + mainToken}, "Cookie": {"main=secret; other=secret"},
+				auth.PageKeyHeader: {"local-page-key"},
 				"Forwarded": {"for=secret"}, "X-Forwarded-For": {"secret"}, "X-Forwarded-Host": {"secret"},
 				"X-Forwarded-Proto": {"secret"}, "X-Forwarded-Custom": {"secret"}, "Origin": {h.srv.URL}, "X-Keep": {"yes"}}
-			r, body := h.request("POST", prefix+"/"+tc.id+"/"+leaf+"?q=keep&t="+mainToken, header)
+			r, body := h.request("POST", prefix+"/"+tc.id+"/"+leaf+"?q=keep&t="+mainToken+"&"+auth.PageKeyQuery+"=local-pk&"+auth.MediaKeyQuery+"=local-mk", header)
 			var data map[string]string
 			if err := json.Unmarshal(body, &data); err != nil || r.StatusCode != 200 || data["owner"] != tc.owner || data["projectId"] != "p1" || data["wsId"] != "w1" || data["terminal"] != "t1" || data["path"] != "/same/repo" {
 				t.Fatalf("cross-host result: %d %s %v", r.StatusCode, body, err)
@@ -320,7 +334,7 @@ func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
 				t.Fatal("target, path, query or authentication header was not rewritten correctly")
 			}
 			for name := range got.header {
-				if strings.EqualFold(name, "Cookie") || strings.EqualFold(name, "Forwarded") || strings.HasPrefix(strings.ToLower(name), "x-forwarded-") {
+				if strings.EqualFold(name, "Cookie") || strings.EqualFold(name, "Forwarded") || strings.EqualFold(name, auth.PageKeyHeader) || strings.HasPrefix(strings.ToLower(name), "x-forwarded-") {
 					t.Fatalf("client header leaked upstream: %s", name)
 				}
 			}
@@ -957,3 +971,230 @@ func TestFaultContractErrorAndNotSent(t *testing.T) {
 	}
 }
 
+func TestHostRoutesRequirePageOrMediaKeyAndStripMediaKey(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+
+	type seen struct {
+		path   string
+		query  string
+		header http.Header
+	}
+	remoteSeen := make(chan seen, 16)
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		remoteSeen <- seen{path: r.URL.Path, query: r.URL.RawQuery, header: r.Header.Clone()}
+		if r.URL.Path == "/api/review/events" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(": ok\n\n"))
+			return
+		}
+		writeJSON(w, 200, map[string]string{"owner": "remote", "path": r.URL.Path, "query": r.URL.RawQuery})
+	})
+	h.bind(hostA, a.URL, tokenA)
+
+	id, err := h.sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := auth.CookieName(strings.TrimPrefix(h.srv.URL, "http://")) + "=" + id
+	pageKey := h.sessions.PageKey(id)
+	mediaKey := h.sessions.MediaKey(id)
+
+	// Browser fetches media key via POST /api/auth/media-key through desktop guard.
+	r, body := h.request(http.MethodPost, auth.MediaKeyPath, http.Header{
+		"Cookie":           {cookie},
+		"Sec-Fetch-Site":   {"same-origin"},
+		"Origin":           {h.srv.URL},
+		auth.PageKeyHeader: {pageKey},
+	})
+	if r.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != `{"key":"`+mediaKey+`"}` {
+		t.Fatalf("POST %s: status=%d body=%s", auth.MediaKeyPath, r.StatusCode, body)
+	}
+
+	// Host directory itself requires PageKey (never cookie-only or MediaKey).
+	for name, hdr := range map[string]http.Header{
+		"cookie only": {"Cookie": {cookie}, "Sec-Fetch-Site": {"same-origin"}},
+		"media key":   {"Cookie": {cookie}, "Sec-Fetch-Site": {"same-origin"}},
+	} {
+		target := prefix
+		if name == "media key" {
+			target += "?" + auth.MediaKeyQuery + "=" + mediaKey
+		}
+		if resp, _ := h.request(http.MethodGet, target, hdr); resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("GET %s (%s): status=%d, want 401", target, name, resp.StatusCode)
+		}
+	}
+	if resp, _ := h.request(http.MethodGet, prefix, http.Header{
+		"Cookie":           {cookie},
+		"Sec-Fetch-Site":   {"same-origin"},
+		auth.PageKeyHeader: {pageKey},
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s with page key: status=%d, want 200", prefix, resp.StatusCode)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		hostID string
+		remote bool
+	}{
+		{"local", localID, false},
+		{"remote", hostA, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseHdr := func() http.Header {
+				return http.Header{"Cookie": {cookie}, "Sec-Fetch-Site": {"same-origin"}}
+			}
+			// Cookie-only GETs on /api/hosts/<id>/* are refused.
+			for _, leaf := range []string{"projects", "image?path=pic.png"} {
+				if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/"+leaf, baseHdr()); resp.StatusCode != http.StatusUnauthorized {
+					t.Errorf("cookie-only %s: status=%d, want 401", leaf, resp.StatusCode)
+				}
+			}
+			// MediaKey is rejected on non-media APIs, and PageKey is rejected in ?mk=.
+			if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/projects?"+auth.MediaKeyQuery+"="+mediaKey, baseHdr()); resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("projects with ?mk=: status=%d, want 401", resp.StatusCode)
+			}
+			if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/image?"+auth.MediaKeyQuery+"="+pageKey, baseHdr()); resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("image with PageKey in ?mk=: status=%d, want 401", resp.StatusCode)
+			}
+
+			// PageKey header authenticates both local (outer+inner guard) and remote (stripped on proxy).
+			hdr := baseHdr()
+			hdr.Set(auth.PageKeyHeader, pageKey)
+			if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/projects?keep=1", hdr); resp.StatusCode != http.StatusOK {
+				t.Fatalf("projects with page key: status=%d, want 200", resp.StatusCode)
+			}
+			if tc.remote {
+				got := <-remoteSeen
+				if got.path != "/api/projects" || got.query != "keep=1" || got.header.Get(auth.PageKeyHeader) != "" || got.header.Get("Cookie") != "" {
+					t.Fatalf("remote projects leaked credentials: %+v", got)
+				}
+			}
+
+			// MediaKey authenticates narrow subresources; remote proxy strips ?mk= before forwarding.
+			if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/image?path=pic.png&"+auth.MediaKeyQuery+"="+mediaKey, baseHdr()); resp.StatusCode != http.StatusOK {
+				t.Fatalf("image with media key: status=%d, want 200", resp.StatusCode)
+			}
+			if tc.remote {
+				got := <-remoteSeen
+				if got.path != "/api/image" || got.query != "path=pic.png" || strings.Contains(got.query, mediaKey) || strings.Contains(got.query, auth.MediaKeyQuery+"=") {
+					t.Fatalf("remote image leaked media key: %+v", got)
+				}
+			}
+
+			// SSE endpoint under /api/hosts/<id>/* requires Accept: text/event-stream for ?mk=.
+			if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/review/events?"+auth.MediaKeyQuery+"="+mediaKey, baseHdr()); resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("SSE without Accept header: status=%d, want 401", resp.StatusCode)
+			}
+			sseHdr := baseHdr()
+			sseHdr.Set("Accept", "text/event-stream")
+			if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/review/events?ws=w1&"+auth.MediaKeyQuery+"="+mediaKey, sseHdr); resp.StatusCode != http.StatusOK {
+				t.Fatalf("SSE with Accept + media key: status=%d, want 200", resp.StatusCode)
+			}
+			if tc.remote {
+				got := <-remoteSeen
+				if got.path != "/api/review/events" || got.query != "ws=w1" || strings.Contains(got.query, mediaKey) {
+					t.Fatalf("remote SSE leaked media key: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestDesktopAllowMediaSSECustomExtensionRoutes(t *testing.T) {
+	h := newHarness(t, Options{MediaSSE: []string{"/api/demo/purge/events", "/api/ext/sample/events"}})
+	h.bindLocal()
+
+	type seen struct {
+		path  string
+		query string
+	}
+	remoteSeen := make(chan seen, 16)
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		remoteSeen <- seen{path: r.URL.Path, query: r.URL.RawQuery}
+		if (r.URL.Path == "/api/demo/purge/events" || r.URL.Path == "/api/ext/sample/events") && r.URL.Query().Get("bad_ct") != "1" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(": ok\n\n"))
+			return
+		}
+		writeJSON(w, 200, map[string]string{"owner": "remote", "secret": "json-body", "path": r.URL.Path})
+	})
+	h.bind(hostA, a.URL, tokenA)
+
+	id, err := h.sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := auth.CookieName(strings.TrimPrefix(h.srv.URL, "http://")) + "=" + id
+	mediaKey := h.sessions.MediaKey(id)
+	sseHdr := func() http.Header {
+		return http.Header{
+			"Cookie":         {cookie},
+			"Sec-Fetch-Site": {"same-origin"},
+			"Accept":         {"text/event-stream"},
+		}
+	}
+	plainHdr := func() http.Header {
+		return http.Header{
+			"Cookie":         {cookie},
+			"Sec-Fetch-Site": {"same-origin"},
+		}
+	}
+
+	// Direct leaf custom SSE path works only with Accept: text/event-stream; sibling JSON returns 401.
+	if resp, body := h.request(http.MethodGet, "/api/demo/purge/events?"+auth.MediaKeyQuery+"="+mediaKey, sseHdr()); resp.StatusCode != http.StatusOK || !strings.Contains(string(body), ": ok") {
+		t.Fatalf("direct custom SSE with ?mk=: status=%d body=%s", resp.StatusCode, body)
+	}
+	if resp, _ := h.request(http.MethodGet, "/api/demo/purge/events?"+auth.MediaKeyQuery+"="+mediaKey, plainHdr()); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("direct custom SSE without Accept: status=%d, want 401", resp.StatusCode)
+	}
+	for _, blocked := range []string{"/api/demo/status", "/api/ext/mr/badge", "/api/ext/sample/status"} {
+		if resp, _ := h.request(http.MethodGet, blocked+"?"+auth.MediaKeyQuery+"="+mediaKey, sseHdr()); resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("direct %s with ?mk=+Accept SSE: status=%d, want 401", blocked, resp.StatusCode)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		hostID string
+		remote bool
+	}{
+		{"local", localID, false},
+		{"remote", hostA, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, leafPath := range []string{"demo/purge/events", "ext/sample/events"} {
+				if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/"+leafPath+"?"+auth.MediaKeyQuery+"="+mediaKey, plainHdr()); resp.StatusCode != http.StatusUnauthorized {
+					t.Errorf("%s without Accept: status=%d, want 401", leafPath, resp.StatusCode)
+				}
+				if resp, body := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/"+leafPath+"?k=1&"+auth.MediaKeyQuery+"="+mediaKey, sseHdr()); resp.StatusCode != http.StatusOK || !strings.Contains(string(body), ": ok") {
+					t.Fatalf("%s with ?mk=+Accept SSE: status=%d body=%s", leafPath, resp.StatusCode, body)
+				}
+				if tc.remote {
+					got := <-remoteSeen
+					if got.path != "/api/"+leafPath || got.query != "k=1" || strings.Contains(got.query, mediaKey) {
+						t.Fatalf("remote %s leaked mk: %+v", leafPath, got)
+					}
+				}
+			}
+
+			// Sibling JSON endpoints under the custom prefix and /api/ext/* remain 401 under ?mk=.
+			for _, blocked := range []string{"demo/status", "ext/mr/badge", "ext/sample/status"} {
+				if resp, _ := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/"+blocked+"?"+auth.MediaKeyQuery+"="+mediaKey, sseHdr()); resp.StatusCode != http.StatusUnauthorized {
+					t.Errorf("blocked %s with ?mk=+Accept SSE: status=%d, want 401", blocked, resp.StatusCode)
+				}
+			}
+
+			// Defense-in-depth: a non-SSE JSON 200 response on an allowlisted SSE path is rejected with 403.
+			resp, body := h.request(http.MethodGet, prefix+"/"+tc.hostID+"/demo/purge/events?bad_ct=1&"+auth.MediaKeyQuery+"="+mediaKey, sseHdr())
+			if tc.remote {
+				<-remoteSeen
+			}
+			if resp.StatusCode != http.StatusForbidden || strings.Contains(string(body), "json-body") || strings.Contains(string(body), `"owner"`) {
+				t.Fatalf("non-SSE response on SSE path under ?mk=: status=%d body=%s, want 403 without JSON body", resp.StatusCode, body)
+			}
+		})
+	}
+}

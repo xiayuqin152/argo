@@ -309,10 +309,15 @@ func TestCompactionHooksShowCompacting(t *testing.T) {
 	}
 	m := hookRun(t, "compact-run")
 	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	before := time.Now().Add(-time.Second)
 	hook(t, map[string]any{"hook_event_name": "PreCompact", "session_id": "root", "trigger": "auto"})
+	after := time.Now().Add(time.Second)
 	s := team(m)
 	if !s.Agents[0].Compacting {
 		t.Fatal("PreCompact did not mark the agent compacting")
+	}
+	if s.Agents[0].CompactingAt.IsZero() || s.Agents[0].CompactingAt.Before(before) || s.Agents[0].CompactingAt.After(after) {
+		t.Fatalf("PreCompact CompactingAt = %v, want within [%v, %v]", s.Agents[0].CompactingAt, before, after)
 	}
 	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Working {
 		t.Fatalf("compacting state = %+v", r)
@@ -320,8 +325,419 @@ func TestCompactionHooksShowCompacting(t *testing.T) {
 	time.Sleep(2 * time.Millisecond)
 	hook(t, map[string]any{"hook_event_name": "PostCompact", "session_id": "root", "trigger": "auto"})
 	s = team(m)
-	if s.Agents[0].Compacting {
-		t.Fatal("PostCompact left the agent compacting")
+	if s.Agents[0].Compacting || !s.Agents[0].CompactingAt.IsZero() {
+		t.Fatalf("PostCompact left compacting=%v compactingAt=%v", s.Agents[0].Compacting, s.Agents[0].CompactingAt)
+	}
+}
+
+func TestCompactingAtFoldAndTailReplay(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+
+	runSeq := func(t *testing.T, name string, events []HookEvent) model.Snapshot {
+		t.Helper()
+		m := hookRun(t, "compact-"+name)
+		dir, err := store.Dir(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf strings.Builder
+		for _, ev := range events {
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf.Write(raw)
+			buf.WriteByte('\n')
+		}
+		if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(buf.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		sCompact := makeSnap()
+		hlCompact := &hookLog{compactOnly: true}
+		readHooksWith(m, &sCompact, hlCompact, nil)
+
+		sFull := makeSnap()
+		hlFull := &hookLog{replayUnordered: true}
+		readHooksWith(m, &sFull, hlFull, nil)
+
+		if !reflect.DeepEqual(sCompact, sFull) {
+			t.Fatalf("%s: compactOnly diverged from full replay:\ncompact=%+v\nfull=%+v", name, sCompact.Agents, sFull.Agents)
+		}
+		return sCompact
+	}
+
+	// 1. Tail-replayed PreCompact sets Compacting and CompactingAt == e.Received.
+	s := runSeq(t, "tail-precompact", []HookEvent{
+		{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+		{Received: at(10), Event: "PreCompact", SessionID: "root"},
+	})
+	if !s.Agents[0].Compacting || !s.Agents[0].CompactingAt.Equal(at(10)) {
+		t.Fatalf("tail PreCompact = (%v, %v), want (true, %v)", s.Agents[0].Compacting, s.Agents[0].CompactingAt, at(10))
+	}
+
+	// 2. Folded PreCompact (folded by later UserPromptSubmit) preserves Compacting & CompactingAt.
+	s = runSeq(t, "folded-precompact", []HookEvent{
+		{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+		{Received: at(10), Event: "PreCompact", SessionID: "root"},
+		{Received: at(12), Event: "UserPromptSubmit", SessionID: "root"},
+	})
+	if !s.Agents[0].Compacting || !s.Agents[0].CompactingAt.Equal(at(10)) {
+		t.Fatalf("folded PreCompact = (%v, %v), want (true, %v)", s.Agents[0].Compacting, s.Agents[0].CompactingAt, at(10))
+	}
+
+	// 3. Clearing events (both tail-replayed and folded by a subsequent UserPromptSubmit).
+	clearCases := []struct {
+		name  string
+		event HookEvent
+	}{
+		{"postcompact", HookEvent{Received: at(15), Event: "PostCompact", SessionID: "root"}},
+		{"stop", HookEvent{Received: at(15), Event: "Stop", SessionID: "root"}},
+		{"stopfailure", HookEvent{Received: at(15), Event: "StopFailure", SessionID: "root", Error: "rate_limit"}},
+		{"sessionstart-compact", HookEvent{Received: at(15), Event: "SessionStart", SessionID: "root", Source: "compact"}},
+		{"sessionstart-clear", HookEvent{Received: at(15), Event: "SessionStart", SessionID: "root", Source: "clear"}},
+		{"sessionstart-startup", HookEvent{Received: at(15), Event: "SessionStart", SessionID: "root", Source: "startup"}},
+		{"sessionstart-resume", HookEvent{Received: at(15), Event: "SessionStart", SessionID: "root", Source: "resume"}},
+		{"sessionstart-fork", HookEvent{Received: at(15), Event: "SessionStart", SessionID: "root", Source: "fork"}},
+		{"pretooluse", HookEvent{Received: at(15), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "u1"}},
+		{"posttooluse", HookEvent{Received: at(15), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "u1"}},
+		{"posttoolusefailure", HookEvent{Received: at(15), Event: "PostToolUseFailure", SessionID: "root", Tool: "Read", ToolUseID: "u1"}},
+		{"permissiondenied", HookEvent{Received: at(15), Event: "PermissionDenied", SessionID: "root", Tool: "Bash", ToolUseID: "u1"}},
+		{"sessionend", HookEvent{Received: at(15), Event: "SessionEnd", SessionID: "root"}},
+		{"interrupted", HookEvent{Received: at(15), Event: interruptedEvent, SessionID: "root"}},
+	}
+	for _, tc := range clearCases {
+		t.Run("tail-"+tc.name, func(t *testing.T) {
+			got := runSeq(t, "tail-"+tc.name, []HookEvent{
+				{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: at(10), Event: "PreCompact", SessionID: "root"},
+				tc.event,
+			})
+			if got.Agents[0].Compacting || !got.Agents[0].CompactingAt.IsZero() {
+				t.Fatalf("tail %s left (%v, %v)", tc.name, got.Agents[0].Compacting, got.Agents[0].CompactingAt)
+			}
+		})
+		t.Run("folded-"+tc.name, func(t *testing.T) {
+			got := runSeq(t, "folded-"+tc.name, []HookEvent{
+				{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: at(10), Event: "PreCompact", SessionID: "root"},
+				tc.event,
+				{Received: at(20), Event: "UserPromptSubmit", SessionID: "root"},
+			})
+			if got.Agents[0].Compacting || !got.Agents[0].CompactingAt.IsZero() {
+				t.Fatalf("folded %s left (%v, %v)", tc.name, got.Agents[0].Compacting, got.Agents[0].CompactingAt)
+			}
+		})
+	}
+
+	// 4. PreCompact + PreToolUse + PostToolUse fast-fold ordering equivalence.
+	for _, tc := range []struct {
+		name   string
+		events []HookEvent
+	}{
+		{
+			"precompact-then-tool-pair",
+			[]HookEvent{
+				{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: at(5), Event: "PreCompact", SessionID: "root"},
+				{Received: at(6), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "t1"},
+				{Received: at(7), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "t1"},
+			},
+		},
+		{
+			"pretool-then-precompact-then-posttool",
+			[]HookEvent{
+				{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: at(5), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "t1"},
+				{Received: at(6), Event: "PreCompact", SessionID: "root"},
+				{Received: at(7), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "t1"},
+			},
+		},
+		{
+			"folded-precompact-then-tool-pair",
+			[]HookEvent{
+				{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: at(5), Event: "PreCompact", SessionID: "root"},
+				{Received: at(6), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: at(7), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "t1"},
+				{Received: at(8), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "t1"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runSeq(t, tc.name, tc.events)
+			if got.Agents[0].Compacting || !got.Agents[0].CompactingAt.IsZero() {
+				t.Fatalf("%s left (%v, %v)", tc.name, got.Agents[0].Compacting, got.Agents[0].CompactingAt)
+			}
+		})
+	}
+
+	// 5. SubagentStop clears Compacting and CompactingAt in both tail replay and folded replay.
+	for _, tc := range []struct {
+		name       string
+		events     []HookEvent
+		wantStatus model.Status
+	}{
+		{
+			"subagent-tail-stop",
+			[]HookEvent{
+				{Received: at(1), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+				{Received: at(10), Event: "PreCompact", SessionID: "root", AgentID: "sub1"},
+				{Received: at(15), Event: "SubagentStop", SessionID: "root", AgentID: "sub1"},
+			},
+			model.Done,
+		},
+		{
+			"subagent-folded-stop-prompt",
+			[]HookEvent{
+				{Received: at(1), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+				{Received: at(10), Event: "PreCompact", SessionID: "root", AgentID: "sub1"},
+				{Received: at(15), Event: "SubagentStop", SessionID: "root", AgentID: "sub1"},
+				{Received: at(20), Event: "UserPromptSubmit", SessionID: "root", AgentID: "sub1"},
+			},
+			model.Active,
+		},
+		{
+			"subagent-folded-stop-restart",
+			[]HookEvent{
+				{Received: at(1), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+				{Received: at(10), Event: "PreCompact", SessionID: "root", AgentID: "sub1"},
+				{Received: at(15), Event: "SubagentStop", SessionID: "root", AgentID: "sub1"},
+				{Received: at(20), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+				{Received: at(25), Event: "SubagentStop", SessionID: "root", AgentID: "sub1"},
+			},
+			model.Done,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runSeq(t, tc.name, tc.events)
+			sub := agentByID(&got, "sub1")
+			if sub == nil {
+				t.Fatalf("%s: sub1 missing from snapshot", tc.name)
+			}
+			if sub.Status != tc.wantStatus || sub.Compacting || !sub.CompactingAt.IsZero() {
+				t.Fatalf("%s: sub1 = (status=%s compacting=%v compactingAt=%v), want (status=%s compacting=false zero)",
+					tc.name, sub.Status, sub.Compacting, sub.CompactingAt, tc.wantStatus)
+			}
+		})
+	}
+
+	// 6. settleBeforeLaunch clears pre-launch and zero-timestamp Compacting/CompactingAt,
+	// while keeping post-launch compaction intact.
+	snap := model.Snapshot{
+		Agents: []model.Agent{
+			{ID: "root", Status: model.Active, StatusAt: at(5), Compacting: true, CompactingAt: at(6)},
+			{ID: "wf-member", Status: model.Waiting, StatusAt: at(5), Workflow: "wf_1", Compacting: true, CompactingAt: at(6)},
+			{ID: "done-zero-ts", Status: model.Done, StatusAt: at(5), Compacting: true},
+			{ID: "done-prelaunch", Status: model.Done, StatusAt: at(5), Compacting: true, CompactingAt: at(6)},
+			{ID: "active-postlaunch", Status: model.Active, StatusAt: at(11), Compacting: true, CompactingAt: at(12)},
+		},
+		Workflows: []model.Workflow{{ID: "wf_1", Status: model.WorkflowRunning, Started: at(1), Updated: at(5)}},
+	}
+	settleBeforeLaunch(&snap, at(10))
+	for _, a := range snap.Agents {
+		if a.ID == "active-postlaunch" {
+			if !a.Compacting || !a.CompactingAt.Equal(at(12)) {
+				t.Fatalf("settleBeforeLaunch cleared post-launch %s: compacting=%v compactingAt=%v", a.ID, a.Compacting, a.CompactingAt)
+			}
+			continue
+		}
+		if a.Compacting || !a.CompactingAt.IsZero() {
+			t.Fatalf("settleBeforeLaunch left %s compacting=%v compactingAt=%v", a.ID, a.Compacting, a.CompactingAt)
+		}
+	}
+}
+
+func TestSessionStartCompactAndForkClearCompacting(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+
+	t.Run("compact-wire-clears-without-binding", func(t *testing.T) {
+		m := hookRun(t, "compact-wire")
+		transcript := filepath.Join(t.TempDir(), "projects", "proj", "root.jsonl")
+		hook(t, map[string]any{"hook_event_name": "PreCompact", "session_id": "root", "trigger": "auto"})
+		if s := team(m); !s.Agents[0].Compacting || s.Agents[0].CompactingAt.IsZero() {
+			t.Fatalf("PreCompact = (%v, %v), want compacting", s.Agents[0].Compacting, s.Agents[0].CompactingAt)
+		}
+		time.Sleep(2 * time.Millisecond)
+		hook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": "root", "transcript_path": transcript, "source": "compact"})
+		s := team(m)
+		if s.Agents[0].Compacting || !s.Agents[0].CompactingAt.IsZero() {
+			t.Fatalf("SessionStart(compact) left (%v, %v)", s.Agents[0].Compacting, s.Agents[0].CompactingAt)
+		}
+		dir, _ := store.Dir(m.ID)
+		if _, err := os.Stat(filepath.Join(dir, "binding.json")); !os.IsNotExist(err) {
+			t.Fatalf("SessionStart(compact) created binding.json: err=%v", err)
+		}
+		evs := events(t, m)
+		if len(evs) != 2 || evs[1].Event != "PostCompact" || evs[1].Transcript != "" || evs[1].Source != "" {
+			t.Fatalf("normalized events = %+v, want [PreCompact, PostCompact(empty transcript/source)]", evs)
+		}
+	})
+
+	t.Run("compact-fallback-recordHook-clears-without-binding", func(t *testing.T) {
+		m := hookRun(t, "compact-fallback")
+		transcript := filepath.Join(t.TempDir(), "projects", "proj", "root.jsonl")
+		hook(t, map[string]any{"hook_event_name": "PreCompact", "session_id": "root", "trigger": "auto"})
+		time.Sleep(2 * time.Millisecond)
+		// Non-string message triggers json.UnmarshalTypeError -> recordHook fallback.
+		hook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": "root", "transcript_path": transcript, "source": "compact", "message": 123})
+		s := team(m)
+		if s.Agents[0].Compacting || !s.Agents[0].CompactingAt.IsZero() {
+			t.Fatalf("fallback SessionStart(compact) left (%v, %v)", s.Agents[0].Compacting, s.Agents[0].CompactingAt)
+		}
+		dir, _ := store.Dir(m.ID)
+		if _, err := os.Stat(filepath.Join(dir, "binding.json")); !os.IsNotExist(err) {
+			t.Fatalf("fallback SessionStart(compact) created binding.json: err=%v", err)
+		}
+		evs := events(t, m)
+		if len(evs) != 2 || evs[1].Event != "PostCompact" || evs[1].Transcript != "" {
+			t.Fatalf("fallback normalized events = %+v", evs)
+		}
+	})
+
+	t.Run("compact-fallback-unopened-run-dropped", func(t *testing.T) {
+		m := hookRun(t, "compact-unopened-fallback")
+		transcript := filepath.Join(t.TempDir(), "projects", "proj", "root.jsonl")
+		hook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": "root", "transcript_path": transcript, "source": "compact", "message": 123})
+		dir, _ := store.Dir(m.ID)
+		if _, err := os.Stat(filepath.Join(dir, "events.jsonl")); !os.IsNotExist(err) {
+			t.Fatalf("unopened fallback SessionStart(compact) created events.jsonl: err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "binding.json")); !os.IsNotExist(err) {
+			t.Fatalf("unopened fallback SessionStart(compact) created binding.json: err=%v", err)
+		}
+	})
+
+	t.Run("fork-switches-binding-and-clears-compacting", func(t *testing.T) {
+		m := hookRun(t, "fork-clears-compact")
+		t.Setenv("HOME", t.TempDir())
+		projDir := filepath.Join(t.TempDir(), "projects", "proj")
+		if err := os.MkdirAll(projDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		forkedTx := filepath.Join(projDir, "forked.jsonl")
+		if err := os.WriteFile(forkedTx, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+		hook(t, map[string]any{"hook_event_name": "PreCompact", "session_id": "root", "trigger": "manual"})
+		if s := team(m); !s.Agents[0].Compacting || s.Agents[0].CompactingAt.IsZero() {
+			t.Fatalf("PreCompact = (%v, %v), want compacting", s.Agents[0].Compacting, s.Agents[0].CompactingAt)
+		}
+		time.Sleep(2 * time.Millisecond)
+		hook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": "forked", "transcript_path": forkedTx, "source": "fork"})
+		var b Binding
+		if err := store.Read(m.ID, "binding.json", &b); err != nil {
+			t.Fatalf("reading binding.json after fork: %v", err)
+		}
+		if b.SessionID != "forked" || b.Transcript != forkedTx {
+			t.Fatalf("binding after fork = %+v, want {SessionID:forked Transcript:%s}", b, forkedTx)
+		}
+		s := team(m)
+		if s.Agents[0].Compacting || !s.Agents[0].CompactingAt.IsZero() {
+			t.Fatalf("SessionStart(fork) left (%v, %v)", s.Agents[0].Compacting, s.Agents[0].CompactingAt)
+		}
+	})
+}
+
+func TestEndedProcessClearsCompacting(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	started := base
+	exitAt := base.Add(30 * time.Second)
+	code0 := 0
+	code1 := 1
+
+	cases := []struct {
+		name           string
+		leadEvents     []HookEvent
+		exitCode       *int
+		endReason      string
+		wantLeadStatus model.Status
+	}{
+		{
+			name: "nonzero-crash-during-compaction",
+			leadEvents: []HookEvent{
+				{Received: started.Add(1 * time.Second), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: started.Add(2 * time.Second), Event: "SubagentStart", SessionID: "root", AgentID: "w1", AgentType: "worker"},
+				{Received: started.Add(3 * time.Second), Event: "PreCompact", SessionID: "root"},
+				{Received: started.Add(4 * time.Second), Event: "PreCompact", SessionID: "root", AgentID: "w1"},
+			},
+			exitCode:       &code1,
+			endReason:      model.EndExit,
+			wantLeadStatus: model.Failed,
+		},
+		{
+			name: "oom-during-compaction",
+			leadEvents: []HookEvent{
+				{Received: started.Add(1 * time.Second), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: started.Add(2 * time.Second), Event: "SubagentStart", SessionID: "root", AgentID: "w1", AgentType: "worker"},
+				{Received: started.Add(3 * time.Second), Event: "PreCompact", SessionID: "root"},
+				{Received: started.Add(4 * time.Second), Event: "PreCompact", SessionID: "root", AgentID: "w1"},
+			},
+			exitCode:       nil,
+			endReason:      model.EndOOM,
+			wantLeadStatus: model.Stopped,
+		},
+		{
+			name: "clean-exit-after-idle-precompact",
+			leadEvents: []HookEvent{
+				{Received: started.Add(1 * time.Second), Event: "UserPromptSubmit", SessionID: "root"},
+				{Received: started.Add(2 * time.Second), Event: "Stop", SessionID: "root"},
+				{Received: started.Add(3 * time.Second), Event: "SubagentStart", SessionID: "root", AgentID: "w1", AgentType: "worker"},
+				{Received: started.Add(4 * time.Second), Event: "PreCompact", SessionID: "root"},
+				{Received: started.Add(5 * time.Second), Event: "PreCompact", SessionID: "root", AgentID: "w1"},
+			},
+			exitCode:       &code0,
+			endReason:      model.EndExit,
+			wantLeadStatus: model.Complete,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			m := hookRun(t, "ended-"+tc.name)
+			writeHookEvents(t, m, tc.leadEvents...)
+			rt := model.Runtime{
+				LaunchID:  m.LaunchID,
+				PID:       1,
+				Started:   started,
+				Exited:    &exitAt,
+				ExitCode:  tc.exitCode,
+				EndReason: tc.endReason,
+			}
+			if err := store.Write(m.ID, "runtime.json", rt); err != nil {
+				t.Fatal(err)
+			}
+			s := Load(m)
+			if !s.ProcessExited {
+				t.Fatal("expected ProcessExited=true")
+			}
+			if s.Agents[0].Status != tc.wantLeadStatus || !s.Agents[0].Status.Ended() {
+				t.Fatalf("lead status = %s, want %s", s.Agents[0].Status, tc.wantLeadStatus)
+			}
+			if s.Agents[0].Compacting || !s.Agents[0].CompactingAt.IsZero() {
+				t.Fatalf("ended lead kept compacting=%v compactingAt=%v", s.Agents[0].Compacting, s.Agents[0].CompactingAt)
+			}
+			sub := agentByID(&s, "w1")
+			if sub == nil || sub.Status != model.Stopped || !sub.Status.Ended() {
+				t.Fatalf("subagent w1 = %+v, want Stopped", sub)
+			}
+			if sub.Compacting || !sub.CompactingAt.IsZero() {
+				t.Fatalf("ended subagent kept compacting=%v compactingAt=%v", sub.Compacting, sub.CompactingAt)
+			}
+		})
 	}
 }
 

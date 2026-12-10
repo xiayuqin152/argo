@@ -197,6 +197,7 @@ func TestCookieNameFollowsTheHostPort(t *testing.T) {
 		r.Host = "127.0.0.1:3430"
 		r.AddCookie(&http.Cookie{Name: name, Value: session})
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set(PageKeyHeader, guardSessions.PageKey(session))
 		return r
 	}
 	for _, name := range []string{"loom", "loom_3431", "loom_343", "Loom_3430"} {
@@ -358,19 +359,25 @@ func TestQueryTokenEncodingAndAPIParity(t *testing.T) {
 		}
 	}
 
-	// /api/health?t=<token> with a live session passes through (200 OK).
+	// /api/health?t=<token> with a live session cookie alone is refused (401);
+	// with the session's page key it passes through (200 OK).
 	r = httptest.NewRequest(http.MethodGet, "/api/health?t="+guardToken, nil)
 	r.Host = "127.0.0.1:3430"
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
 	r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+	if w = guarded(r); w.Code != http.StatusUnauthorized {
+		t.Fatalf("/api/health?t=<token> with cookie only: code=%d, want 401", w.Code)
+	}
+	r.Header.Set(PageKeyHeader, guardSessions.PageKey(id))
 	if w = guarded(r); w.Code != http.StatusOK {
-		t.Fatalf("/api/health?t=<token> with live session: code=%d, want 200", w.Code)
+		t.Fatalf("/api/health?t=<token> with live session and page key: code=%d, want 200", w.Code)
 	}
 
 	// Multi-line Cookie headers (with a leading empty Cookie header) still authenticate.
 	r = httptest.NewRequest(http.MethodGet, "/api/health", nil)
 	r.Host = "127.0.0.1:3430"
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.Header.Set(PageKeyHeader, guardSessions.PageKey(id))
 	r.Header["Cookie"] = []string{"", "loom_3430=" + id}
 	if w = guarded(r); w.Code != http.StatusOK {
 		t.Fatalf("multi-line Cookie header: code=%d, want 200", w.Code)

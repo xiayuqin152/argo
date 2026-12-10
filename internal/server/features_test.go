@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"loom/internal/auth"
 	"loom/internal/events"
 	"loom/internal/watch"
 )
@@ -240,6 +241,80 @@ func TestExtrasMountBehindTheGuardAndVSCodeKeepsItsHeaders(t *testing.T) {
 			t.Errorf("%s: %d %v", p, w.Code, w.Header())
 		}
 	}
+}
+
+type fakeExtSSE struct{}
+
+func (fakeExtSSE) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/demo/purge/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(": ok\n\n"))
+	})
+	mux.HandleFunc("GET /api/demo/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("GET /api/ext/mr/badge", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]int{"count": 1})
+	})
+}
+
+func (fakeExtSSE) MediaSSEPaths() []string {
+	return []string{"/api/demo/purge/events"}
+}
+
+func TestExtrasMountWiresMediaSSEPaths(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	check := func(t *testing.T, e *env, pathPrefix string) {
+		t.Helper()
+		mk := e.s.BrowserSessions.MediaKey(e.session())
+		cookieOnly := func(r *http.Request) {
+			cookie(e.session())(r)
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
+		sseAccept := func(r *http.Request) {
+			r.Header.Set("Accept", "text/event-stream")
+		}
+		if w := e.do(http.MethodGet, pathPrefix+"/demo/purge/events?"+auth.MediaKeyQuery+"="+mk, nil, cookieOnly, sseAccept); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), ": ok") {
+			t.Fatalf("GET %s/demo/purge/events with ?mk=+Accept SSE: %d %s", pathPrefix, w.Code, w.Body)
+		}
+		if w := e.do(http.MethodGet, pathPrefix+"/demo/purge/events?"+auth.MediaKeyQuery+"="+mk, nil, cookieOnly); w.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s/demo/purge/events without Accept SSE: %d, want 401", pathPrefix, w.Code)
+		}
+		for _, blocked := range []string{"/demo/status", "/ext/mr/badge"} {
+			if w := e.do(http.MethodGet, pathPrefix+blocked+"?"+auth.MediaKeyQuery+"="+mk, nil, cookieOnly, sseAccept); w.Code != http.StatusUnauthorized {
+				t.Errorf("GET %s%s with ?mk=+Accept SSE: %d, want 401", pathPrefix, blocked, w.Code)
+			}
+		}
+	}
+
+	t.Run("leaf", func(t *testing.T) {
+		e := newEnv(t, fakeExtSSE{})
+		check(t, e, "/api")
+	})
+
+	t.Run("local-desktop", func(t *testing.T) {
+		e := newEnvUsing(t, NewLocal, fakeExtSSE{})
+		check(t, e, "/api")
+		c, resp, err := e.dial("/api/hosts/register", http.Header{"Authorization": {"Bearer " + testToken}, "Origin": {e.srv.URL}})
+		if err != nil {
+			t.Fatalf("native register: %v %v", err, resp)
+		}
+		defer c.CloseNow()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		const id = "00000000-0000-0000-0000-000000000001"
+		b, _ := json.Marshal(map[string]any{"op": "register", "kind": "local", "hostID": id, "name": "本地", "endpoint": e.host, "bearer": testToken})
+		if err := c.Write(ctx, websocket.MessageText, b); err != nil {
+			t.Fatal(err)
+		}
+		if _, rep, err := c.Read(ctx); err != nil || !strings.Contains(string(rep), `"ok":true`) {
+			t.Fatalf("declaration: %s %v", rep, err)
+		}
+		check(t, e, "/api/hosts/"+id)
+	})
 }
 
 func TestStaticFilesAndHeaders(t *testing.T) {

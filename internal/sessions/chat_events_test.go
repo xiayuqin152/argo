@@ -52,7 +52,7 @@ func TestChatEventsProjectedAndExcludedFromUserTurnsAndNavigation(t *testing.T) 
 	if events[0].Name != "command" || events[0].Text != "/compact focus auth" || events[0].Role != "system" || events[0].Cwd != "" || events[0].Failed {
 		t.Fatalf("event[0] = %+v", events[0])
 	}
-	if events[1].Name != "compact" || events[1].Text != "已手动压缩上下文 · 压缩前 64000 tokens" || events[1].Cwd != "" {
+	if events[1].Name != "compact" || events[1].Text != "已手动压缩上下文 · 压缩前 6.4 万" || events[1].Cwd != "" {
 		t.Fatalf("event[1] = %+v", events[1])
 	}
 	if events[2].Name != "command_output" || events[2].Text != "Compacted" || events[2].Failed || events[2].Cwd != "" {

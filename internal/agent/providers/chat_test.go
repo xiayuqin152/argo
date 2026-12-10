@@ -328,17 +328,42 @@ func TestChatEventProjection(t *testing.T) {
 		{
 			"manual with preTokens",
 			`{"type":"system","subtype":"compact_boundary","uuid":"cb-1","cwd":"/work","timestamp":"2026-12-08T01:00:00Z","compactMetadata":{"trigger":"manual","preTokens":123456}}`,
-			"cb-1", "已手动压缩上下文 · 压缩前 123456 tokens",
+			"cb-1", "已手动压缩上下文 · 压缩前 12.3 万",
 		},
 		{
 			"auto with preTokens",
 			`{"type":"system","subtype":"compact_boundary","uuid":"cb-2","timestamp":"2026-12-08T01:01:00Z","compactMetadata":{"trigger":"auto","preTokens":88000}}`,
-			"cb-2", "已自动压缩上下文 · 压缩前 88000 tokens",
+			"cb-2", "已自动压缩上下文 · 压缩前 8.8 万",
 		},
 		{
 			"unknown trigger without preTokens",
 			`{"type":"system","subtype":"compact_boundary","uuid":"cb-3","timestamp":"2026-12-08T01:02:00Z","compactMetadata":{}}`,
 			"cb-3", "已压缩上下文",
+		},
+		{
+			"below 10k keeps tokens",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-4","timestamp":"2026-12-08T01:03:00Z","compactMetadata":{"trigger":"manual","preTokens":9999}}`,
+			"cb-4", "已手动压缩上下文 · 压缩前 9999 tokens",
+		},
+		{
+			"exact 10k trims .0",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-5","timestamp":"2026-12-08T01:04:00Z","compactMetadata":{"trigger":"manual","preTokens":10000}}`,
+			"cb-5", "已手动压缩上下文 · 压缩前 1 万",
+		},
+		{
+			"exact 100k trims .0",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-6","timestamp":"2026-12-08T01:05:00Z","compactMetadata":{"trigger":"auto","preTokens":100000}}`,
+			"cb-6", "已自动压缩上下文 · 压缩前 10 万",
+		},
+		{
+			"large 687359 rounds to 68.7 万",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-7","timestamp":"2026-12-08T01:06:00Z","compactMetadata":{"trigger":"manual","preTokens":687359}}`,
+			"cb-7", "已手动压缩上下文 · 压缩前 68.7 万",
+		},
+		{
+			"rounds across 1亿 boundary",
+			`{"type":"system","subtype":"compact_boundary","uuid":"cb-8","timestamp":"2026-12-08T01:07:00Z","compactMetadata":{"trigger":"auto","preTokens":99999999}}`,
+			"cb-8", "已自动压缩上下文 · 压缩前 1 亿",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

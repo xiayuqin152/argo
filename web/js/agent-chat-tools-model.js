@@ -179,6 +179,53 @@ export function resolveToolFile(it, path, home = '') {
   return { path, open: false };
 }
 
+const isCompactCommandText = (text) => (String(text || '').trim().split(/\s+/)[0] || '').toLowerCase() === '/compact';
+const isCompactOutputText = (text) => {
+  const first = (String(text || '').trim().split(/\r?\n/)[0] || '').trim();
+  return /^Compacted(?:\s*\(ctrl\+o to see full summary\))?(?:\s*[:：]|$)/i.test(first)
+    || (/^Compacted\b/i.test(first) && /\(ctrl\+o to see full summary\)\s*$/i.test(first));
+};
+
+export function formatCompactText(text) {
+  return String(text || '').replace(/压缩前\s+(\d+)\s*tokens?\b/gi, (_m, digits) => {
+    const n = Number(digits);
+    if (!Number.isFinite(n) || n < 10000) return `压缩前 ${digits} tokens`;
+    if (n >= 1e8) return `压缩前 ${(n / 1e8).toFixed(1).replace(/\.0$/, '')} 亿`;
+    const wan = (n / 1e4).toFixed(1).replace(/\.0$/, '');
+    return wan === '10000' ? '压缩前 1 亿' : `压缩前 ${wan} 万`;
+  });
+}
+
+export function cleanCompactSummary(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const kept = [];
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (kept.length) kept.push('');
+      continue;
+    }
+    if (/^Compacted(?:\s*\(ctrl\+o to see full summary\))?\s*$/i.test(trimmed)) continue;
+    if (/^\(ctrl\+o to see full summary\)\s*$/i.test(trimmed)) continue;
+    let line = raw.trimEnd();
+    const cleaned = trimmed
+      .replace(/^Compacted(?:\s*\(ctrl\+o to see full summary\))?\s*[:：]\s*/i, '')
+      .replace(/\s*\(ctrl\+o to see full summary\)\s*$/i, '')
+      .trim();
+    if (!cleaned) continue;
+    if (cleaned !== trimmed) line = cleaned;
+    kept.push(line);
+  }
+  while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
+  return kept.join('\n').trim();
+}
+
+function nextNonResult(rows, from) {
+  let j = from;
+  while (j < rows.length && rows[j].type === 'result') j++;
+  return j < rows.length ? j : -1;
+}
+
 // Pair before grouping: a native result may arrive in a later poll, or after
 // another call. It must update its own row instead of becoming assistant prose.
 export function projectChat(rows, previous) {
@@ -200,19 +247,87 @@ export function projectChat(rows, previous) {
     if (it.type === 'result') continue;
     if (it.type === 'event') {
       const run = [it];
-      if (it.name === 'command') {
-        let j = i + 1;
-        while (j < rows.length && rows[j].type === 'result') j++;
-        if (j < rows.length && rows[j].type === 'event' && rows[j].name === 'command_output') {
+      let compactBlock = it.name === 'compact' ? it : null;
+      let compactOut = null;
+      if (it.name === 'compact') {
+        const j = nextNonResult(rows, i + 1);
+        if (j >= 0 && rows[j].type === 'event') {
+          if (rows[j].name === 'command' && !rows[j].failed && isCompactCommandText(rows[j].text)
+            && !/^已自动压缩/.test(String(it.text || '').trim())) {
+            const k = nextNonResult(rows, j + 1);
+            if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'command_output') {
+              if (!rows[k].failed) {
+                run.push(rows[j]);
+                i = j;
+                if (isCompactOutputText(rows[k].text)) {
+                  run.push(rows[k]);
+                  compactOut = rows[k];
+                  i = k;
+                }
+              }
+            } else if (!(k >= 0 && rows[k].type === 'event' && rows[k].name === 'compact')) {
+              run.push(rows[j]);
+              i = j;
+            }
+          } else if (rows[j].name === 'command_output' && !rows[j].failed && isCompactOutputText(rows[j].text)) {
+            run.push(rows[j]);
+            compactOut = rows[j];
+            i = j;
+          }
+        }
+      } else if (it.name === 'command') {
+        const j = nextNonResult(rows, i + 1);
+        if (!it.failed && isCompactCommandText(it.text) && j >= 0 && rows[j].type === 'event' && rows[j].name === 'compact') {
+          compactBlock = rows[j];
+          run.push(rows[j]);
+          i = j;
+          const k = nextNonResult(rows, j + 1);
+          if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'command_output' && !rows[k].failed && isCompactOutputText(rows[k].text)) {
+            run.push(rows[k]);
+            compactOut = rows[k];
+            i = k;
+          }
+        } else if (!it.failed && isCompactCommandText(it.text) && j >= 0 && rows[j].type === 'event' && rows[j].name === 'command_output' && !rows[j].failed && isCompactOutputText(rows[j].text)) {
+          const k = nextNonResult(rows, j + 1);
+          if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'compact') {
+            compactBlock = rows[k];
+            compactOut = rows[j];
+            run.push(rows[j], rows[k]);
+            i = k;
+          } else {
+            run.push(rows[j]);
+            compactOut = rows[j];
+            i = j;
+          }
+        } else if (j >= 0 && rows[j].type === 'event' && rows[j].name === 'command_output') {
           run.push(rows[j]);
           i = j;
         }
+      } else if (it.name === 'command_output' && !it.failed && isCompactOutputText(it.text)) {
+        compactOut = it;
       }
       const cached = previous?.events?.get(run[0]);
       const prevRun = cached ? previous?.eventBlocks?.get(cached) : null;
       let ev;
       if (cached && prevRun && prevRun.length === run.length && run.every((b, idx) => b === prevRun[idx])) {
         ev = cached;
+      } else if (compactBlock || compactOut) {
+        const anchor = compactBlock || run[0];
+        const summary = compactOut ? cleanCompactSummary(compactOut.text) : '';
+        ev = {
+          kind: 'event',
+          type: 'event',
+          id: anchor.id,
+          name: 'compact',
+          text: compactBlock
+            ? formatCompactText(compactBlock.text || '')
+            : (run[0].name === 'command' ? '已手动压缩上下文' : '已压缩上下文'),
+          ...(summary ? { summary } : {}),
+          failed: !!anchor.failed,
+          offset: anchor.offset,
+          at: compactOut?.at || anchor.at || run[0].at || '',
+          mergedIds: run.map((b) => b.id),
+        };
       } else if (run.length === 2) {
         const [cmd, out] = run;
         ev = {
