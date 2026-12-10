@@ -227,6 +227,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	// v1.45 automatic continuation: the global switch and per-run overrides.
 	mux.HandleFunc("GET /api/agents/continue/settings", s.continueSettings)
 	mux.HandleFunc("PUT /api/agents/continue/settings", s.updateContinueSettings)
+	mux.HandleFunc("GET /api/agents/auto-manage/settings", s.autoManageSettings)
+	mux.HandleFunc("PUT /api/agents/auto-manage/settings", s.updateAutoManageSettings)
 	mux.HandleFunc("GET /api/agents/{run}/continue", s.agentContinue)
 	mux.HandleFunc("PUT /api/agents/{run}/continue", s.setAgentContinue)
 	mux.HandleFunc("POST /api/agents/{run}/continue/cancel", s.cancelAgentContinue)

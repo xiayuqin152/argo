@@ -996,21 +996,34 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 
 	agentMeta := entry.Agent
 	endedAgent := entry.EndedAgent
+	ownerPID := entry.AgentOwnerPID
+	ownerStart := entry.AgentOwnerStart
 	cmdArgv := append([]string(nil), entry.Command...)
 	if len(cmdArgv) == 0 {
 		cmdArgv = append([]string(nil), s.loginArgv...)
 	}
 	// If _agent finished and cleared argo.run on herdr-core while ptyd was down,
-	// promote Agent -> EndedAgent so the readopted terminal is a plain shell.
+	// or an in-place owner process died while ptyd was down, demote Agent ->
+	// EndedAgent so the readopted terminal returns cleanly to a plain shell.
 	demoted := false
-	if len(agentMeta) > 0 && ht.Labels["argo.run"] == "" {
+	ownerDead := ownerPID > 0 && (ownerStart == "" || procid.Start(ownerPID) != ownerStart)
+	if len(agentMeta) > 0 && (ht.Labels["argo.run"] == "" || ownerDead) {
 		endedAgent = agentMeta
 		agentMeta = nil
+		ownerPID = 0
+		ownerStart = ""
 		cmdArgv = append([]string(nil), s.loginArgv...)
 		demoted = true
+		if ownerDead && ht.Labels["argo.run"] != "" {
+			sess.OnReleaseAgent()
+		}
 	}
 
 	autoTitle := cleanTitle(filepath.Base(cmdArgv[0]))
+	prevAutoTitle := ""
+	if ownerPID > 0 {
+		prevAutoTitle = autoTitle
+	}
 	title := entry.Title
 	if title == "" || (demoted && !entry.Pinned && autoTitle != "") {
 		title = autoTitle
@@ -1044,19 +1057,23 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 			Context:    entry.Context,
 			Creator:    entry.Creator,
 		},
-		wsName:     wsName,
-		autoTitle:  autoTitle,
-		pinned:     entry.Pinned,
-		oscCwd:     entry.CwdNow,
-		sess:       sess,
-		loginShell: len(agentMeta) == 0,
-		replay:     newRing(ReplaySize),
-		vt:         newVT(),
-		clients:    map[*client]struct{}{},
-		exited:     make(chan struct{}),
-		killDone:   make(chan struct{}),
-		readDone:   make(chan struct{}),
-		inq:        make(chan queuedInput, inputQueueLen),
+		wsName:          wsName,
+		shellStart:      procid.Start(sess.PID()),
+		autoTitle:       autoTitle,
+		prevAutoTitle:   prevAutoTitle,
+		agentOwnerPID:   ownerPID,
+		agentOwnerStart: ownerStart,
+		pinned:          entry.Pinned,
+		oscCwd:          entry.CwdNow,
+		sess:            sess,
+		loginShell:      len(agentMeta) == 0 || ownerPID > 0,
+		replay:          newRing(ReplaySize),
+		vt:              newVT(),
+		clients:         map[*client]struct{}{},
+		exited:          make(chan struct{}),
+		killDone:        make(chan struct{}),
+		readDone:        make(chan struct{}),
+		inq:             make(chan queuedInput, inputQueueLen),
 	}
 	t.vt.Resize(cols, rows)
 	t.titleSig = titleSignature(t.meta.Title)
@@ -1075,6 +1092,9 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 	go t.readLoop()
 	go t.waitLoop()
 	go t.inputLoop()
+	if ownerPID > 0 {
+		t.startAgentOwnerWatcher(ownerPID, ownerStart)
+	}
 	return nil
 }
 
@@ -1606,6 +1626,9 @@ type hcSession struct {
 	pauseMu        sync.Mutex
 	outputPaused   bool
 	deferredCredit uint32
+
+	agentLabelMu  sync.Mutex
+	agentLabelGen atomic.Uint64
 }
 
 func (s *hcSession) BindTerminal(t *terminal) {
@@ -2524,9 +2547,48 @@ func (s *hcSession) OnRename(title string) {
 	_ = herdrcore.SyncHerdrAppTitle(ctx, lc, s.addr, s.getWSName(), title)
 }
 
+func (s *hcSession) OnAttachAgent(run, launch string) error {
+	if s.closed.Load() || s.fc == nil || s.addr == "" {
+		return os.ErrClosed
+	}
+	gen := s.agentLabelGen.Add(1)
+	s.agentLabelMu.Lock()
+	defer s.agentLabelMu.Unlock()
+	if s.closed.Load() {
+		return os.ErrClosed
+	}
+	if s.agentLabelGen.Load() != gen {
+		return errTerminalIdentityChanged
+	}
+	base := s.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, 1500*time.Millisecond)
+	defer cancel()
+	_, err := s.fc.TerminalLabel(ctx, s.addr, map[string]string{
+		"argo.run":    run,
+		"argo.launch": launch,
+	})
+	return err
+}
+
 func (s *hcSession) OnReleaseAgent() {
+	if s.closed.Load() || s.fc == nil || s.addr == "" {
+		return
+	}
+	gen := s.agentLabelGen.Add(1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		s.agentLabelMu.Lock()
+		defer s.agentLabelMu.Unlock()
+		if s.agentLabelGen.Load() != gen || s.closed.Load() {
+			return
+		}
+		base := s.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(base, 2*time.Second)
 		defer cancel()
 		_, _ = s.fc.TerminalLabel(ctx, s.addr, map[string]string{
 			"argo.run":    "",

@@ -25,6 +25,7 @@ import (
 
 	"loom/internal/acceptloop"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/hostenv"
 	"loom/internal/paths"
 	"loom/internal/peercred"
@@ -43,6 +44,7 @@ var killGrace = 3 * time.Second
 // Server owns the terminals.
 type Server struct {
 	mu        sync.Mutex
+	attachMu  sync.Mutex
 	terms     map[string]*terminal
 	creating  map[string]chan struct{} // in-flight viewer creates; lookup(id) waits per-ID if FIFO gate falls back
 	subs      map[chan Event]struct{}
@@ -95,6 +97,46 @@ func NewServer() *Server {
 // terminalScope is why terminals start unscoped on this host, "" when each
 // gets its own scope; a variable so a test can probe again.
 var terminalScope = userscope.Unavailable
+
+var (
+	peerScopeMembersMu   sync.RWMutex
+	peerScopeMembers     = userscope.Members
+	ignoreOuterScopeOnce sync.Once
+)
+
+func callPeerScopeMembers(pid int) (string, []int, error) {
+	peerScopeMembersMu.RLock()
+	fn := peerScopeMembers
+	peerScopeMembersMu.RUnlock()
+	return fn(pid)
+}
+
+// IgnoreOuterScopeForTest ignores an inherited test-runner systemd user scope
+// (matching internal/server/private_main_test.go) so `go test` run from inside
+// an Argo terminal does not self-reject attach-agent calls.
+func IgnoreOuterScopeForTest() {
+	ignoreOuterScopeOnce.Do(func() {
+		if outerUnit, _, err := userscope.Members(os.Getpid()); err == nil && outerUnit != "" {
+			peerScopeMembersMu.Lock()
+			orig := peerScopeMembers
+			peerScopeMembers = func(pid int) (string, []int, error) {
+				unit, pids, err := orig(pid)
+				if err == nil && unit == outerUnit {
+					return "", nil, errors.New("inherited outer test-runner scope")
+				}
+				return unit, pids, err
+			}
+			peerScopeMembersMu.Unlock()
+		}
+	})
+}
+
+func isManagedScopeUnit(unit string) bool {
+	return strings.HasPrefix(unit, "argo-runner-") ||
+		strings.HasPrefix(unit, "loom-runner-") ||
+		strings.HasPrefix(unit, "argo-term-") ||
+		strings.HasPrefix(unit, "loom-term-")
+}
 
 // SocketPath is the private, length-bounded daemon socket.
 func SocketPath() (string, error) {
@@ -406,6 +448,10 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		switch {
 		case req.Op == "release-agent", req.Op == "release-agent-safe":
 			resp = s.releaseAgent(req, peer)
+		case req.Op == "attach-agent":
+			resp = s.attachAgent(req, peer)
+		case req.Op == "detach-agent":
+			resp = s.detachAgent(req, peer)
 		case req.Op == "viewer-started":
 			resp = s.viewerStarted(req, peer)
 		case req.Op == "search":
@@ -839,6 +885,7 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		},
 		wsName:     strings.TrimSpace(spec.WSName),
 		shellEnv:   append([]string(nil), spec.ShellEnv...),
+		shellStart: procid.Start(pid),
 		autoTitle:  auto,
 		pinned:     title != "",
 		sess:       sess,
@@ -969,6 +1016,7 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	argv := append([]string(nil), s.loginArgv...)
 	env := s.terminalEnvironment(t.meta.ID, t.meta.Context, t.shellEnv)
 	command, env := s.integratedLogin(argv, env)
+	releasedRun, _ := agentIdentityFromMeta(t.meta.Agent)
 	t.meta.EndedAgent = t.meta.Agent
 	t.meta.Agent = nil
 	t.meta.Command = argv
@@ -1007,6 +1055,7 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	ev := Event{
 		Type:    "agent-released",
 		ID:      t.meta.ID,
+		Run:     releasedRun,
 		Title:   releasedTitle,
 		Pinned:  &pinned,
 		Command: releasedCmd,
@@ -1021,6 +1070,532 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	t.mu.Unlock()
 	s.publish(ev)
 	return Response{OK: true, Command: command, Env: env}
+}
+
+// agentOwnerWatchInterval is how often watchAgentOwner checks liveness of an
+// in-place Agent owner process in case OSC 133 is unavailable or disabled.
+var agentOwnerWatchInterval = time.Second
+
+func agentIdentityFromMeta(raw json.RawMessage) (run, launch string) {
+	var meta struct {
+		Run    string `json:"run"`
+		Launch string `json:"launch"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &meta) != nil {
+		return "", ""
+	}
+	return meta.Run, meta.Launch
+}
+
+// isDescendantOf reports whether pid is a live strict descendant of ancestorPID
+// (verified against ancestorStart when non-empty).
+func isDescendantOf(pid, ancestorPID int, ancestorStart string) bool {
+	if pid <= 1 || ancestorPID <= 1 || pid == ancestorPID {
+		return false
+	}
+	seen := map[int]bool{}
+	cur := pid
+	for hop := 0; hop < 64 && cur > 1; hop++ {
+		if seen[cur] {
+			return false
+		}
+		seen[cur] = true
+		st, ok := procid.StatMeta(cur)
+		if !ok || st.Zombie {
+			return false
+		}
+		if hop > 0 && cur == ancestorPID {
+			return ancestorStart == "" || st.Start == ancestorStart
+		}
+		if st.PPID == cur {
+			return false
+		}
+		cur = st.PPID
+	}
+	return false
+}
+
+type demoteResult struct {
+	run          string
+	title        string
+	pinned       bool
+	titleChanged bool
+	command      []string
+}
+
+// isForegroundTerminalChild verifies that childPID/childStart is a live
+// non-zombie foreground descendant of shellPID/shellStart on the exact same
+// controlling TTY.
+func isForegroundTerminalChild(childPID int, childStart string, shellPID int, shellStart string) bool {
+	if childPID <= 1 || childStart == "" || shellPID <= 1 {
+		return false
+	}
+	childInfo, ok := procid.StatMeta(childPID)
+	if !ok || childInfo.Zombie || childInfo.Start == "" || childInfo.Start != childStart {
+		return false
+	}
+	shellInfo, ok := procid.StatMeta(shellPID)
+	if !ok || shellInfo.Zombie || shellInfo.Start == "" || (shellStart != "" && shellInfo.Start != shellStart) {
+		return false
+	}
+	if childInfo.TTY == 0 || childInfo.TTY != shellInfo.TTY {
+		return false
+	}
+	if childInfo.PGID <= 0 || childInfo.TPGID <= 0 || childInfo.PGID != childInfo.TPGID || shellInfo.TPGID != childInfo.PGID {
+		return false
+	}
+	return isDescendantOf(childPID, shellPID, shellStart)
+}
+
+func (s *Server) isPeerInLiveTerminal(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	type termProc struct {
+		pid   int
+		start string
+	}
+	s.mu.Lock()
+	procs := make([]termProc, 0, len(s.terms))
+	for _, t := range s.terms {
+		t.mu.Lock()
+		if t.meta.Alive && t.meta.PID > 1 {
+			procs = append(procs, termProc{pid: t.meta.PID, start: t.shellStart})
+		}
+		t.mu.Unlock()
+	}
+	s.mu.Unlock()
+	for _, tp := range procs {
+		if pid == tp.pid {
+			if tp.start == "" || procid.Start(pid) == tp.start {
+				return true
+			}
+			continue
+		}
+		if isDescendantOf(pid, tp.pid, tp.start) {
+			return true
+		}
+	}
+	return false
+}
+
+// attachAgent dynamically promotes a live non-external plain terminal to an
+// in-place managed Agent bound to child process (req.PID, req.Start).
+func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
+	if !peer.Alive() {
+		return errResponse(errors.New("发起连接的进程已退出或无法核实，拒绝原位托管"))
+	}
+	peerTask := providers.ResolveTaskPeer(peer.PID, "", false)
+	if peerTask.CapErr != nil {
+		return errResponse(peerTask.CapErr)
+	}
+	if peerTask.CallerErr != nil {
+		return errResponse(peerTask.CallerErr)
+	}
+	if peerTask.HasCaller || peerTask.CapLevel != "" {
+		return errResponse(errors.New("后台任务不能执行原位托管"))
+	}
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) {
+		return errResponse(errors.New("终端或任务 scope 内的进程不能执行原位托管"))
+	}
+	if peerRun, err := providers.AgentRunFromPeer(peer.PID); err != nil {
+		return errResponse(err)
+	} else if peerRun != "" {
+		return errResponse(errors.New("受管 Agent 不能执行原位托管"))
+	}
+	if s.isPeerInLiveTerminal(peer.PID) {
+		return errResponse(errors.New("终端进程树内的进程不能执行原位托管"))
+	}
+	if !peer.Alive() {
+		return errResponse(errors.New("发起连接的进程已退出或无法核实，拒绝原位托管"))
+	}
+
+	if req.ID == "" || req.Run == "" || req.Launch == "" || req.PID <= 1 || req.Start == "" || len(req.Agent) == 0 {
+		return errResponse(errors.New("attach-agent 缺少必要参数"))
+	}
+	metaRun, metaLaunch := agentIdentityFromMeta(req.Agent)
+	if metaRun != req.Run || metaLaunch != req.Launch {
+		return errResponse(errors.New("attach-agent 元数据与 run/launch 不匹配"))
+	}
+	m, err := store.Manifest(req.Run)
+	if err != nil || m.LaunchID != req.Launch {
+		return errResponse(errors.New("attach-agent manifest 不存在或 launch 不匹配"))
+	}
+	if !m.InPlace {
+		return errResponse(errors.New("attach-agent 仅允许原位托管的 manifest"))
+	}
+	if rt, rerr := store.ReadLaunchRuntime(m); rerr == nil {
+		if rt.Exited != nil || rt.PID != req.PID || rt.ProcessStart != req.Start {
+			return errResponse(errors.New("attach-agent launch 已启动或已结束"))
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return errResponse(errors.New("attach-agent 无法读取 launch 运行状态"))
+	}
+	if procid.Start(req.PID) != req.Start {
+		return errResponse(errTerminalIdentityChanged)
+	}
+
+	t, err := s.lookup(req.ID)
+	if err != nil {
+		return errResponse(err)
+	}
+	s.reapDeadAgentOwner(t)
+
+	s.attachMu.Lock()
+	s.mu.Lock()
+	others := make([]*terminal, 0, len(s.terms))
+	for _, other := range s.terms {
+		others = append(others, other)
+	}
+	s.mu.Unlock()
+	for _, other := range others {
+		if other == t {
+			continue
+		}
+		other.mu.Lock()
+		alive := other.meta.Alive
+		otherRun, _ := agentIdentityFromMeta(other.meta.Agent)
+		otherPID, otherStart := other.agentOwnerPID, other.agentOwnerStart
+		other.mu.Unlock()
+		if !alive {
+			continue
+		}
+		if otherRun == req.Run || (otherPID == req.PID && otherStart == req.Start) {
+			s.attachMu.Unlock()
+			return errResponse(errTerminalIdentityChanged)
+		}
+	}
+
+	t.inputMu.Lock()
+	t.mu.Lock()
+	if !t.meta.Alive || t.meta.External || len(t.meta.Agent) != 0 || t.agentOwnerPID != 0 {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		s.attachMu.Unlock()
+		return errResponse(errTerminalIdentityChanged)
+	}
+	if m.WorkspaceID == "" || m.WorkspaceID != t.meta.WS {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		s.attachMu.Unlock()
+		return errResponse(errors.New("attach-agent 工作区与终端不匹配"))
+	}
+	if !isForegroundTerminalChild(req.PID, req.Start, t.meta.PID, t.shellStart) {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		s.attachMu.Unlock()
+		return errResponse(errTerminalIdentityChanged)
+	}
+	sess := t.session()
+	if sess == nil {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		s.attachMu.Unlock()
+		return errResponse(os.ErrClosed)
+	}
+
+	prevEnded := t.meta.EndedAgent
+	prevAutoTitle := t.autoTitle
+	prevTitle := t.meta.Title
+	prevTitleSig := t.titleSig
+	prevCmd := append([]string(nil), t.meta.Command...)
+	prevLogin := t.loginShell
+
+	agentRaw := append(json.RawMessage(nil), req.Agent...)
+	t.prevAutoTitle = t.autoTitle
+	t.meta.Agent = agentRaw
+	t.meta.EndedAgent = nil
+	t.agentOwnerPID = req.PID
+	t.agentOwnerStart = req.Start
+	t.inputHandoff++
+	t.loginShell = true
+	if len(s.loginArgv) > 0 && len(t.meta.Command) == 0 {
+		t.meta.Command = append([]string(nil), s.loginArgv...)
+	}
+	auto := cleanTitle(req.AutoTitle)
+	titleChanged := false
+	if auto != "" {
+		t.autoTitle = auto
+		if !t.pinned {
+			titleChanged = t.meta.Title != auto
+			t.meta.Title = auto
+			t.titleSig = titleSignature(auto)
+		}
+	}
+	attachedTitle := t.meta.Title
+	attachedPinned := t.pinned
+	info := t.infoLocked()
+	t.mu.Unlock()
+	t.inputMu.Unlock()
+	s.attachMu.Unlock()
+
+	rollback := func() bool {
+		t.inputMu.Lock()
+		t.mu.Lock()
+		clearLabel := false
+		if t.agentOwnerPID == req.PID && t.agentOwnerStart == req.Start {
+			t.meta.Agent = nil
+			t.meta.EndedAgent = prevEnded
+			t.agentOwnerPID = 0
+			t.agentOwnerStart = ""
+			t.prevAutoTitle = ""
+			t.autoTitle = prevAutoTitle
+			t.meta.Title = prevTitle
+			t.titleSig = prevTitleSig
+			t.meta.Command = prevCmd
+			t.loginShell = prevLogin
+			t.inputHandoff++
+			clearLabel = true
+		} else if t.meta.Alive && len(t.meta.Agent) == 0 && t.agentOwnerPID == 0 {
+			clearLabel = true
+		}
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return clearLabel
+	}
+
+	if err := sess.OnAttachAgent(req.Run, req.Launch); err != nil {
+		rollback()
+		return errResponse(fmt.Errorf("同步终端标签失败：%w", err))
+	}
+	if err := s.flushPersist(); err != nil {
+		if rollback() {
+			sess.OnReleaseAgent()
+		}
+		return errResponse(fmt.Errorf("保存原位托管状态失败：%w", err))
+	}
+
+	pinned := attachedPinned
+	ev := Event{
+		Type:   "agent-attached",
+		ID:     t.meta.ID,
+		Run:    req.Run,
+		Agent:  agentRaw,
+		Title:  attachedTitle,
+		Pinned: &pinned,
+	}
+	t.mu.Lock()
+	stillOwner := t.meta.Alive && t.agentOwnerPID == req.PID && t.agentOwnerStart == req.Start
+	needClearLabel := !stillOwner && t.meta.Alive && len(t.meta.Agent) == 0 && t.agentOwnerPID == 0
+	if stillOwner {
+		t.queueLocked(ev)
+		if titleChanged {
+			t.queueLocked(Event{Type: "title", Title: attachedTitle})
+		}
+	}
+	t.mu.Unlock()
+	if !stillOwner {
+		if needClearLabel {
+			sess.OnReleaseAgent()
+		}
+		return errResponse(errTerminalIdentityChanged)
+	}
+	if titleChanged {
+		go sess.OnRename(attachedTitle)
+	}
+	s.publish(ev)
+	t.startAgentOwnerWatcher(req.PID, req.Start)
+	return Response{OK: true, Terminal: &info}
+}
+
+// detachAgent atomically flushes unread input and demotes an in-place Agent
+// terminal back to its live parent shell. Only the attached owner process may
+// invoke it.
+func (s *Server) detachAgent(req Request, peer peercred.Process) Response {
+	if req.ID == "" || req.Run == "" || req.Launch == "" {
+		return errResponse(errTerminalIdentityChanged)
+	}
+	t, err := s.lookup(req.ID)
+	if err != nil {
+		return errResponse(err)
+	}
+	t.inputMu.Lock()
+	t.mu.Lock()
+	metaRun, metaLaunch := agentIdentityFromMeta(t.meta.Agent)
+	if !t.meta.Alive || t.agentOwnerPID <= 0 || peer.PID != t.agentOwnerPID || peer.Start == "" || peer.Start != t.agentOwnerStart || procid.Start(peer.PID) != peer.Start || metaRun != req.Run || metaLaunch != req.Launch {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return errResponse(errTerminalIdentityChanged)
+	}
+	sess := t.session()
+	if sess == nil {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return errResponse(fmt.Errorf("清理 Agent 未消费的终端输入失败：%w", os.ErrClosed))
+	}
+	// Release t.mu while FlushInput drains/RPCs, keeping t.inputMu held so
+	// guarded Agent writes and demotion stay serialized.
+	t.mu.Unlock()
+	if err := sess.FlushInput(); err != nil {
+		t.inputMu.Unlock()
+		return errResponse(fmt.Errorf("清理 Agent 未消费的终端输入失败：%w", err))
+	}
+	t.mu.Lock()
+	metaRun, metaLaunch = agentIdentityFromMeta(t.meta.Agent)
+	if !t.meta.Alive || t.agentOwnerPID <= 0 || peer.PID != t.agentOwnerPID || peer.Start != t.agentOwnerStart || procid.Start(peer.PID) != peer.Start || metaRun != req.Run || metaLaunch != req.Launch {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return errResponse(errTerminalIdentityChanged)
+	}
+	res := t.demoteInPlaceLocked()
+	t.mu.Unlock()
+	t.inputMu.Unlock()
+
+	sess.OnReleaseAgent()
+	if res.titleChanged {
+		go sess.OnRename(res.title)
+	}
+	err = s.flushPersist()
+	s.emitAgentReleased(t, res)
+	if err != nil {
+		return errResponse(fmt.Errorf("保存 Agent 退出后的 shell 状态失败：%w", err))
+	}
+	return Response{OK: true}
+}
+
+func (t *terminal) demoteInPlaceLocked() demoteResult {
+	t.stopAgentOwnerWatcherLocked()
+	releasedRun, _ := agentIdentityFromMeta(t.meta.Agent)
+	t.meta.EndedAgent = t.meta.Agent
+	t.meta.Agent = nil
+	t.agentOwnerPID = 0
+	t.agentOwnerStart = ""
+	t.inputHandoff++
+	restoredAuto := t.prevAutoTitle
+	if restoredAuto == "" && len(t.meta.Command) > 0 {
+		restoredAuto = cleanTitle(filepath.Base(t.meta.Command[0]))
+	}
+	t.prevAutoTitle = ""
+	t.autoTitle = restoredAuto
+	titleChanged := false
+	if !t.pinned && restoredAuto != "" {
+		titleChanged = t.meta.Title != restoredAuto
+		t.meta.Title = restoredAuto
+		t.titleSig = titleSignature(restoredAuto)
+	}
+	return demoteResult{
+		run:          releasedRun,
+		title:        t.meta.Title,
+		pinned:       t.pinned,
+		titleChanged: titleChanged,
+		command:      append([]string(nil), t.meta.Command...),
+	}
+}
+
+func (s *Server) emitAgentReleased(t *terminal, res demoteResult) {
+	pinned := res.pinned
+	ev := Event{
+		Type:    "agent-released",
+		ID:      t.meta.ID,
+		Run:     res.run,
+		Title:   res.title,
+		Pinned:  &pinned,
+		Command: res.command,
+	}
+	t.mu.Lock()
+	if t.meta.Alive {
+		t.queueLocked(ev)
+		if res.titleChanged {
+			t.queueLocked(Event{Type: "title", Title: res.title})
+		}
+	}
+	t.mu.Unlock()
+	s.publish(ev)
+}
+
+// reapDeadAgentOwner self-heals a terminal whose in-place Agent owner process
+// died unexpectedly (e.g. SIGKILL/OOM) without calling detach-agent.
+func (s *Server) reapDeadAgentOwner(t *terminal) {
+	t.mu.Lock()
+	pid, start := t.agentOwnerPID, t.agentOwnerStart
+	alive := t.meta.Alive
+	t.mu.Unlock()
+	if !alive || pid <= 0 {
+		return
+	}
+	if start != "" && procid.Start(pid) == start {
+		return
+	}
+	t.inputMu.Lock()
+	t.mu.Lock()
+	if !t.meta.Alive || t.agentOwnerPID != pid || t.agentOwnerStart != start || (start != "" && procid.Start(pid) == start) {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return
+	}
+	sess := t.session()
+	if sess != nil {
+		// Release t.mu while FlushInput drains/RPCs, keeping t.inputMu held so
+		// guarded Agent writes and demotion stay serialized.
+		t.mu.Unlock()
+		if err := sess.FlushInput(); err != nil {
+			log.Printf("ptyd: reap dead agent owner flush input failed terminal=%s: %v", t.meta.ID, err)
+		}
+		t.mu.Lock()
+		if !t.meta.Alive || t.agentOwnerPID != pid || t.agentOwnerStart != start || (start != "" && procid.Start(pid) == start) {
+			t.mu.Unlock()
+			t.inputMu.Unlock()
+			return
+		}
+		sess = t.session()
+	}
+	res := t.demoteInPlaceLocked()
+	t.mu.Unlock()
+	t.inputMu.Unlock()
+	if sess != nil {
+		sess.OnReleaseAgent()
+		if res.titleChanged {
+			go sess.OnRename(res.title)
+		}
+	}
+	if err := s.flushPersist(); err != nil {
+		log.Printf("ptyd: reap dead agent owner flush failed terminal=%s: %v", t.meta.ID, err)
+	}
+	s.emitAgentReleased(t, res)
+}
+
+func (t *terminal) startAgentOwnerWatcher(pid int, start string) {
+	t.mu.Lock()
+	if !t.meta.Alive || t.agentOwnerPID != pid || t.agentOwnerStart != start {
+		t.mu.Unlock()
+		return
+	}
+	t.stopAgentOwnerWatcherLocked()
+	stop := make(chan struct{})
+	t.ownerWatchStop = stop
+	t.mu.Unlock()
+	go t.watchAgentOwner(pid, start, stop)
+}
+
+func (t *terminal) stopAgentOwnerWatcherLocked() {
+	if t.ownerWatchStop != nil {
+		close(t.ownerWatchStop)
+		t.ownerWatchStop = nil
+	}
+}
+
+func (t *terminal) watchAgentOwner(pid int, start string, stop <-chan struct{}) {
+	interval := agentOwnerWatchInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.exited:
+			return
+		case <-ticker.C:
+			if procid.Start(pid) != start {
+				if t.server != nil {
+					t.server.reapDeadAgentOwner(t)
+				}
+				return
+			}
+		}
+	}
 }
 
 var errTerminalIdentityChanged = errors.New("terminal identity changed")
@@ -1061,7 +1636,7 @@ func (s *Server) remove(t *terminal) {
 func (s *Server) publish(ev Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ev.Type != "command_failed" && ev.Type != "agent-released" {
+	if ev.Type != "command_failed" && ev.Type != "agent-released" && ev.Type != "agent-attached" {
 		s.changedLocked() // created, removed, title, exit
 	}
 	for ch := range s.subs {
@@ -1114,10 +1689,15 @@ type terminal struct {
 
 	mu            sync.Mutex
 	meta          Info
-	wsName        string
-	shellEnv      []string
-	autoTitle     string
-	pinned        bool       // renamed by the user; OSC titles no longer apply
+	wsName          string
+	shellEnv        []string
+	shellStart      string
+	autoTitle       string
+	prevAutoTitle   string
+	agentOwnerPID   int
+	agentOwnerStart string
+	ownerWatchStop  chan struct{}
+	pinned          bool       // renamed by the user; OSC titles no longer apply
 	removing      bool       // guarded by server.mu
 	cond          *sync.Cond // on mu: awaitViewer state changes
 	readerWaiting bool       // readLoop waits for flow-controlled clients
@@ -1453,6 +2033,15 @@ func (t *terminal) readLoop() {
 			if isInitialRedraw && t.loginShell && t.vt.cwd != "" && len(marks) == 0 && len(t.blocks.list) == 0 {
 				marks = []oscMark{{kind: 'A', off: t.replay.End(), cwd: t.vt.lastCwd}}
 			}
+			reapOwner := false
+			if t.agentOwnerPID > 0 {
+				for _, m := range marks {
+					if m.kind == 'D' || m.kind == 'A' {
+						reapOwner = true
+						break
+					}
+				}
+			}
 			failures := t.applyMarksAtLocked(marks, now)
 			t.blocks.prune(start)
 			title, changed := t.vt.title, false
@@ -1488,6 +2077,9 @@ func (t *terminal) readLoop() {
 				t.signalAllClientsLocked()
 			}
 			t.mu.Unlock()
+			if reapOwner && t.server != nil {
+				go t.server.reapDeadAgentOwner(t)
+			}
 			needWait = allStopped
 			if allStopped {
 				t.syncOutputPaused()
@@ -1549,6 +2141,7 @@ func (t *terminal) waitLoop() {
 // may end while flow control or a remaining PTY writer still holds the reader.
 // Whichever finishes second queues the final marker, after all accepted bytes.
 func (t *terminal) recordExitLocked(code int) {
+	t.stopAgentOwnerWatcherLocked()
 	t.meta.Alive = false
 	t.meta.ExitCode = &code
 	t.queueLocked(Event{Type: "exit", Code: &code})
@@ -1708,6 +2301,7 @@ func (t *terminal) close() {
 	t.closing.Store(true)
 	_ = t.closeSession()
 	t.mu.Lock()
+	t.stopAgentOwnerWatcherLocked()
 	t.closedClients = true
 	for c := range t.clients {
 		time.AfterFunc(closeGrace, func() {

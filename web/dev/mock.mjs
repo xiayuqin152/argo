@@ -1234,6 +1234,8 @@ const continueSettings = { plan: false, planLimit: 3, errors: false }; // GET/PU
 const continueView = () => ({ ...continueSettings, defaults: { plan: false, planLimit: 3, errors: false } });
 const gitSettings = { fastForwardLocalMain: false }; // GET/PUT /api/git/settings (WF-FF)
 const gitSettingsView = () => ({ ...gitSettings, defaults: { fastForwardLocalMain: false } });
+const autoManageSettings = { enabled: true }; // GET/PUT /api/agents/auto-manage/settings
+const autoManageSettingsView = () => ({ ...autoManageSettings, defaults: { enabled: true } });
 const tpsSettings = { gatewayMetricsURL: '' }; // GET/PUT /api/tps/settings
 let manualZone = '', observedZone = ''; // PUT /api/timezone; the page's last reported zone
 async function api(req, res, url) {
@@ -1361,6 +1363,15 @@ async function api(req, res, url) {
       if (typeof b.agentTools !== 'boolean') return sendJSON(res, 400, { error: '需要 agentTools' });
       uiAgentTools = b.agentTools;
       return sendJSON(res, 200, { agentTools: uiAgentTools });
+    }
+  }
+  if (p === '/api/agents/auto-manage/settings') {
+    if (m === 'GET') return sendJSON(res, 200, autoManageSettingsView());
+    if (m === 'PUT') {
+      const b = await readBody(req);
+      if (typeof b.enabled !== 'boolean') fail(400, '需要 enabled');
+      autoManageSettings.enabled = b.enabled;
+      return sendJSON(res, 200, autoManageSettingsView());
     }
   }
   // FT77-02: the built-in lead prompt, read-only here (real loomd: e2e-agent-kit).

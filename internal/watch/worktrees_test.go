@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 type wtRecorder struct {
@@ -174,4 +176,122 @@ func TestWorktreeListWatchSharedWithGitWatch(t *testing.T) {
 	if n := rec.n(common); n != before {
 		t.Fatalf("dropped repository still notified (%d → %d)", before, n)
 	}
+}
+
+func TestWorktreeWatchRecoversAfterRapidDeleteRecreate(t *testing.T) {
+	debounce(t, 20*time.Millisecond, 40*time.Millisecond)
+	repo, common := newRepo(t)
+	wt1 := filepath.Join(filepath.Dir(repo), "wt1")
+	git(t, repo, "worktree", "add", "-q", "-b", "wt1", wt1)
+
+	rec := &wtRecorder{calls: map[string]int{}}
+	h := NewHub()
+	h.OnWorktrees = rec.on
+	defer h.Close()
+	if err := h.WatchWorktrees([]string{common}); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := filepath.Join(common, "worktrees")
+	if got := h.WorktreeWatches()[common]; got != wtDir {
+		t.Fatalf("initial watch = %q, want %q", got, wtDir)
+	}
+
+	// Simulate prune deleting <common>/worktrees and an immediate recreate on a
+	// brand-new inode before reattachWorktrees runs.
+	if err := os.RemoveAll(wtDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Also exercise handle() directly with a Remove event while wtDir already
+	// exists on disk (the exact race where old w.dir == want short-circuited).
+	h.handle(fsnotify.Event{Name: wtDir, Op: fsnotify.Remove})
+	eventually(t, "reattached to recreated worktrees dir", func() bool {
+		return h.WorktreeWatches()[common] == wtDir
+	})
+	time.Sleep(3 * GitDebounce)
+
+	before := rec.n(common)
+	if err := os.Mkdir(filepath.Join(wtDir, "wt-after-recreate"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "worktree notification after rapid delete+recreate", func() bool {
+		return rec.n(common) > before
+	})
+}
+
+func TestWorktreeWatchPreservesFallbackOnFailedAddAndRetriesEmpty(t *testing.T) {
+	debounce(t, 20*time.Millisecond, 40*time.Millisecond)
+	oldMax := MaxWatches
+	t.Cleanup(func() { MaxWatches = oldMax })
+
+	repo, common := newRepo(t)
+	repo2, common2 := newRepo(t)
+	rec := &wtRecorder{calls: map[string]int{}}
+	h := NewHub()
+	h.OnWorktrees = rec.on
+	defer h.Close()
+
+	// Subscribe repo so common is shared with h.gitDirs, then watch worktrees on common.
+	sub, err := h.Subscribe([]string{repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.WatchWorktrees([]string{common}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.WorktreeWatches()[common]; got != common {
+		t.Fatalf("initial watch = %q, want %q", got, common)
+	}
+
+	// Cap MaxWatches at current usage: adding an unshared <common>/worktrees must
+	// fail without tearing down the existing watch on common, and adding common2
+	// leaves common2 with w.dir == "".
+	h.mu.Lock()
+	MaxWatches = h.watchedLocked()
+	h.mu.Unlock()
+	if err := os.Mkdir(filepath.Join(common, "worktrees"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * GitDebounce)
+	if got := h.WorktreeWatches()[common]; got != common {
+		t.Fatalf("failed Add tore down existing fallback watch: got %q, want %q", got, common)
+	}
+	if err := h.WatchWorktrees([]string{common, common2}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.WorktreeWatches()[common2]; got != "" {
+		t.Fatalf("expected empty watch for common2 at MaxWatches limit, got %q", got)
+	}
+
+	// Once watch capacity is available again, a subsequent WatchWorktrees call
+	// must retry both the failed entry (w.dir == "") and the fallback common
+	// watch (w.dir == w.common) so common upgrades to <common>/worktrees.
+	h.mu.Lock()
+	MaxWatches = oldMax
+	h.mu.Unlock()
+	if err := h.WatchWorktrees([]string{common, common2}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := h.WorktreeWatches()[common], filepath.Join(common, "worktrees"); got != want {
+		t.Fatalf("WatchWorktrees did not upgrade fallback common watch: got %q, want %q", got, want)
+	}
+	if got := h.WorktreeWatches()[common2]; got != common2 {
+		t.Fatalf("WatchWorktrees did not retry previously failed entry: got %q, want %q", got, common2)
+	}
+	beforeCommon := rec.n(common)
+	git(t, repo, "worktree", "add", "-q", "-b", "wt-upgrade", filepath.Join(filepath.Dir(repo), "wt-upgrade"))
+	eventually(t, "upgraded common worktree event", func() bool {
+		return rec.n(common) > beforeCommon
+	})
+	before := rec.n(common2)
+	git(t, repo2, "worktree", "add", "-q", "-b", "wt-retry", filepath.Join(filepath.Dir(repo2), "wt-retry"))
+	eventually(t, "recovered common2 worktree event", func() bool {
+		return rec.n(common2) > before
+	})
 }

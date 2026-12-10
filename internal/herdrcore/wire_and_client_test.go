@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1260,6 +1261,304 @@ func TestAbandonedChannelOpenReapsLateServerChannel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for late channel 42 FrameClose")
 	}
+}
+
+type deadlineRaceConn struct {
+	net.Conn
+	onHelloRead func()
+	readOnce    sync.Once
+	mu          sync.Mutex
+	last        time.Time
+	hit1970     chan struct{}
+	hitOnce     sync.Once
+}
+
+func (c *deadlineRaceConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.onHelloRead != nil {
+		c.readOnce.Do(c.onHelloRead)
+	}
+	return n, err
+}
+
+func (c *deadlineRaceConn) SetDeadline(t time.Time) error {
+	if t.Equal(time.Unix(1, 0)) {
+		c.hitOnce.Do(func() { close(c.hit1970) })
+		time.Sleep(40 * time.Millisecond)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = t
+	return c.Conn.SetDeadline(t)
+}
+
+func TestPerformHelloAfterFuncRaceDoesNotPoisonConnDeadline(t *testing.T) {
+	clientRaw, srv := net.Pipe()
+	defer clientRaw.Close()
+	defer srv.Close()
+
+	go func() {
+		br := bufio.NewReader(srv)
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(line, &req); err != nil {
+			return
+		}
+		_, _ = srv.Write([]byte(`{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(req.ID)) + `,"result":{"generation":1,"version":"0.1.22","core":{"id":"c1","name":"m"},"framed":true}}` + "\n"))
+		// Echo one post-hello byte to prove the returned conn is usable and not timed out.
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(br, buf); err == nil {
+			_, _ = srv.Write(buf)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tracked := &deadlineRaceConn{
+		Conn:    clientRaw,
+		hit1970: make(chan struct{}),
+	}
+	tracked.onHelloRead = func() {
+		// Trigger AfterFunc right as hello finishes reading and wait until the
+		// AfterFunc goroutine enters SetDeadline(time.Unix(1, 0)).
+		cancel()
+		<-tracked.hit1970
+	}
+
+	c, err := NewClient(ClientOptions{Socket: "/tmp/unused-hello-race.sock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, res, err := c.performHello(ctx, tracked, true)
+	if err != nil {
+		t.Fatalf("performHello err = %v, want nil", err)
+	}
+	if res == nil || !res.Framed {
+		t.Fatalf("performHello result = %+v", res)
+	}
+
+	// Even after the AfterFunc delay window, the connection deadline must remain cleared.
+	time.Sleep(60 * time.Millisecond)
+	tracked.mu.Lock()
+	last := tracked.last
+	tracked.mu.Unlock()
+	if !last.IsZero() {
+		t.Fatalf("conn deadline poisoned after performHello: last=%v, want zero time", last)
+	}
+
+	if _, err := tracked.Write([]byte("ping")); err != nil {
+		t.Fatalf("post-hello Write failed (deadline poisoned): %v", err)
+	}
+	echo := make([]byte, 4)
+	if _, err := io.ReadFull(br, echo); err != nil || string(echo) != "ping" {
+		t.Fatalf("post-hello Read = (%q, %v), want (\"ping\", nil)", echo, err)
+	}
+}
+
+func TestDispatchAndCallOpeningChannelTimeoutNeverLeaksChannel(t *testing.T) {
+	t.Run("dispatch_sends_waiter_reply_before_releasing_pendingMu", func(t *testing.T) {
+		const rounds = 200
+		for i := 1; i <= rounds; i++ {
+			clientConn, srvConn := net.Pipe()
+			closedCh := make(chan uint32, 1)
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				br := bufio.NewReader(srvConn)
+				ch, kind, _, err := readTestFrame(br)
+				if err == nil && kind == FrameClose {
+					closedCh <- ch
+				}
+			}()
+
+			fc := &framedConn{
+				conn:     clientConn,
+				done:     make(chan struct{}),
+				pending:  map[string]*pendingRPC{},
+				channels: map[uint32]channelSink{},
+				stashed:  map[uint32][]rawFrame{},
+			}
+			idStr := strconv.Itoa(i)
+			chID := uint32(100 + i)
+			waiter := &pendingRPC{ch: make(chan rpcEnvelope, 1)}
+			fc.pending[idStr] = waiter
+
+			frame := rawFrame{
+				channel: 0,
+				kind:    FrameData,
+				payload: []byte(`{"jsonrpc":"2.0","id":` + idStr + `,"result":{"channel":` + strconv.Itoa(int(chID)) + `}}`),
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var callerGotEnv bool
+			go func() {
+				defer wg.Done()
+				<-start
+				fc.dispatch(frame)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				fc.pendingMu.Lock()
+				if cur := fc.pending[idStr]; cur == waiter {
+					waiter.reap = true
+				}
+				fc.pendingMu.Unlock()
+				select {
+				case <-waiter.ch:
+					callerGotEnv = true
+				default:
+				}
+			}()
+			close(start)
+			wg.Wait()
+
+			if !callerGotEnv {
+				// If caller missed waiter.ch, dispatch MUST have observed waiter.reap == true
+				// and launched reapOpenedChannel to send FrameClose for chID.
+				select {
+				case got := <-closedCh:
+					if got != chID {
+						clientConn.Close()
+						srvConn.Close()
+						<-readDone
+						t.Fatalf("round %d: closed channel = %d, want %d", i, got, chID)
+					}
+				case <-time.After(2 * time.Second):
+					clientConn.Close()
+					srvConn.Close()
+					<-readDone
+					t.Fatalf("round %d: channel %d leaked (neither caller received env nor dispatch sent FrameClose)", i, chID)
+				}
+			}
+			clientConn.Close()
+			srvConn.Close()
+			<-readDone
+		}
+	})
+
+	t.Run("end_to_end_attach_timeout_reaps_every_opened_channel", func(t *testing.T) {
+		var mu sync.Mutex
+		opened := map[uint32]bool{}
+		closed := map[uint32]bool{}
+		allClosed := make(chan struct{}, 1)
+		var nextCh atomic.Uint32
+
+		fc, err := NewFramedClient(ClientOptions{
+			Socket: "/tmp/unused-b08-e2e.sock",
+			DialFunc: func(_ context.Context, _ string) (net.Conn, error) {
+				c, s := net.Pipe()
+				go func() {
+					defer s.Close()
+					br := bufio.NewReader(s)
+					line, err := br.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var req struct {
+						ID json.RawMessage `json:"id"`
+					}
+					if err := json.Unmarshal(line, &req); err != nil {
+						return
+					}
+					_, _ = s.Write([]byte(`{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(req.ID)) + `,"result":{"generation":1,"version":"0.1.22","core":{"id":"c1","name":"m"},"framed":true}}` + "\n"))
+					var writeMu sync.Mutex
+					for {
+						ch, kind, payload, err := readTestFrame(br)
+						if err != nil {
+							return
+						}
+						if ch == 0 && kind == FrameData {
+							var rpc struct {
+								ID     json.RawMessage `json:"id"`
+								Method string          `json:"method"`
+							}
+							if json.Unmarshal(payload, &rpc) != nil {
+								return
+							}
+							if rpc.Method == "terminal.attach" {
+								id := string(bytes.TrimSpace(rpc.ID))
+								chID := nextCh.Add(1)
+								mu.Lock()
+								opened[chID] = true
+								mu.Unlock()
+								go func() {
+									time.Sleep(time.Duration(chID%3) * time.Millisecond)
+									resp := `{"jsonrpc":"2.0","id":` + id + `,"result":{"channel":` + strconv.Itoa(int(chID)) + `,"terminal":{"id":"t1"}}}`
+									writeMu.Lock()
+									_, _ = s.Write(encodeTestFrame(0, FrameData, []byte(resp)))
+									writeMu.Unlock()
+								}()
+							}
+						} else if kind == FrameClose {
+							mu.Lock()
+							closed[ch] = true
+							if len(closed) >= len(opened) {
+								select {
+								case allClosed <- struct{}{}:
+								default:
+								}
+							}
+							mu.Unlock()
+						}
+					}
+				}()
+				return c, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fc.Close()
+
+		initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer initCancel()
+		if _, err := fc.Connect(initCtx); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+
+		for i := range 40 {
+			attCtx, attCancel := context.WithTimeout(context.Background(), time.Duration(i%4)*time.Millisecond)
+			att, err := fc.Attach(attCtx, AttachParams{Terminal: "t1"})
+			attCancel()
+			if err == nil {
+				_ = att.Close()
+			} else if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Attach iter %d unexpected err: %v", i, err)
+			}
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			mu.Lock()
+			var leaked []uint32
+			for ch := range opened {
+				if !closed[ch] {
+					leaked = append(leaked, ch)
+				}
+			}
+			openN, closeN := len(opened), len(closed)
+			mu.Unlock()
+			if len(leaked) == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d/%d opened server channel(s) never received FrameClose (closed=%d, leaked=%v)", len(leaked), openN, closeN, leaked)
+			}
+			select {
+			case <-allClosed:
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	})
 }
 
 

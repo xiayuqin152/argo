@@ -52,6 +52,12 @@
 //	    becomes an ordinary shell (Agent moves to read-only EndedAgent), and the
 //	    wrapper execs the returned integrated login shell without changing PTY,
 //	    working directory or replay. An older peer rejects the unknown op.
+//	{"op":"attach-agent","id":ID,"run":RUN,"launch":LAUNCH,"pid":P,"start":S,"agent":RAW,"autoTitle":T} → {"ok":true,"terminal":Info}
+//	    dynamically promotes a live non-external plain terminal to an in-place
+//	    managed Agent bound to child process (P, S). Older peers reject the op.
+//	{"op":"detach-agent","id":ID,"run":RUN,"launch":LAUNCH} → {"ok":true}
+//	    atomically flushes unread input and demotes an in-place Agent back to
+//	    its waiting parent shell. Accepted only from the attached owner process.
 //	{"op":"kill","id":ID}                  ends the process group (SIGHUP, SIGKILL after 3 s) and forgets the terminal
 //	{"op":"kill-verified","id":ID,"pid":P,"start":S,"noClients":bool}
 //	    does the same only while the shell's pid/start still matches; noClients
@@ -309,11 +315,13 @@ type Request struct {
 	Spec    *CreateSpec `json:"spec,omitempty"`
 	Data    []byte      `json:"data,omitempty"`
 	User    *bool       `json:"user,omitempty"` // input: ordinary user/model input; nil means true
-	// input-agent is a distinct operation: old daemons must refuse rather
-	// than ignore these guards on their ordinary input operation.
-	Run    string    `json:"run,omitempty"`
-	Launch string    `json:"launch,omitempty"`
-	At     time.Time `json:"at,omitzero"` // viewer-started: wrapper timestamp after cmd.Start
+	// input-agent / attach-agent / detach-agent: distinct operations so older
+	// daemons refuse rather than ignoring these guards.
+	Run       string          `json:"run,omitempty"`
+	Launch    string          `json:"launch,omitempty"`
+	Agent     json.RawMessage `json:"agent,omitempty"`
+	AutoTitle string          `json:"autoTitle,omitempty"`
+	At        time.Time       `json:"at,omitzero"` // viewer-started: wrapper timestamp after cmd.Start
 	Cols   int       `json:"cols,omitempty"`
 	Rows   int       `json:"rows,omitempty"`
 	Title  string    `json:"title,omitempty"`
@@ -368,9 +376,11 @@ type Geometry struct {
 type Event struct {
 	Viewer  *ViewerReady `json:"viewer,omitempty"` // current snapshot's proof
 	At      time.Time    `json:"at,omitzero"`      // viewer-started: actual cmd.Start succeeded
-	Type    string       `json:"type"`
-	ID      string       `json:"id,omitempty"`
-	Title   string       `json:"title,omitempty"`
+	Type    string          `json:"type"`
+	ID      string          `json:"id,omitempty"`
+	Run     string          `json:"run,omitempty"`
+	Agent   json.RawMessage `json:"agent,omitempty"`
+	Title   string          `json:"title,omitempty"`
 	Pinned  *bool        `json:"pinned,omitempty"`
 	Command []string     `json:"command,omitempty"`
 	Source  string       `json:"source,omitempty"`

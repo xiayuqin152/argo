@@ -853,3 +853,115 @@ func TestScriptInterpreterMatches(t *testing.T) {
 		}
 	}
 }
+
+func TestDropHostsAboveAgentsPerRootAndPreservesParentAgent(t *testing.T) {
+	base := t.TempDir()
+	outer := filepath.Join(base, "outer")
+	inner := filepath.Join(outer, "inner")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(os.Getuid())
+
+	t.Run("nested_shell_in_inner_with_child_agent_in_outer", func(t *testing.T) {
+		scanner := newTestOccupantScanner(t)
+		scanner.env = noEnv
+		scanner.startOf = func(int) string { return "s" }
+		scanner.args = func(int) []string { return nil }
+		shellPID := fakePIDBase + 301
+		agentPID := fakePIDBase + 302
+		scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+			return procid.Snapshot{
+				Processes: []procid.Info{
+					{PID: shellPID, PPID: 1, UID: uid, Start: "s", Name: "bash", TTY: 1},
+					{PID: agentPID, PPID: shellPID, UID: uid, Start: "s", Name: "claude", TTY: 1},
+				},
+				Cwds: map[int]string{
+					shellPID: inner,
+					agentPID: outer,
+				},
+			}, nil
+		}
+		got, err := scanner.Scan(context.Background(), []string{outer, inner}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got[inner]) != 1 || got[inner][0].PID != shellPID {
+			t.Fatalf("inner occupants = %+v, want shell pid %d kept", got[inner], shellPID)
+		}
+		if len(got[outer]) != 1 || got[outer][0].PID != agentPID {
+			t.Fatalf("outer occupants = %+v, want only child agent pid %d", got[outer], agentPID)
+		}
+	})
+
+	t.Run("nested_agent_in_inner_with_child_agent_in_outer", func(t *testing.T) {
+		scanner := newTestOccupantScanner(t)
+		scanner.env = noEnv
+		scanner.startOf = func(int) string { return "s" }
+		scanner.args = func(int) []string { return nil }
+		parentAgentPID := fakePIDBase + 303
+		childAgentPID := fakePIDBase + 304
+		scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+			return procid.Snapshot{
+				Processes: []procid.Info{
+					{PID: parentAgentPID, PPID: 1, UID: uid, Start: "s", Name: "claude", TTY: 1},
+					{PID: childAgentPID, PPID: parentAgentPID, UID: uid, Start: "s", Name: "codex", TTY: 1},
+				},
+				Cwds: map[int]string{
+					parentAgentPID: inner,
+					childAgentPID:  outer,
+				},
+			}, nil
+		}
+		got, err := scanner.Scan(context.Background(), []string{outer, inner}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got[inner]) != 1 || got[inner][0].PID != parentAgentPID || !got[inner][0].Agent {
+			t.Fatalf("inner occupants = %+v, want parent agent pid %d", got[inner], parentAgentPID)
+		}
+		if len(got[outer]) != 2 {
+			t.Fatalf("outer occupants = %+v, want both parent and child agents", got[outer])
+		}
+	})
+
+	t.Run("parent_agent_spawning_child_agent_in_same_worktree", func(t *testing.T) {
+		scanner := newTestOccupantScanner(t)
+		scanner.env = noEnv
+		scanner.startOf = func(int) string { return "s" }
+		scanner.args = func(int) []string { return nil }
+		parentAgentPID := fakePIDBase + 305
+		childAgentPID := fakePIDBase + 306
+		scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+			return procid.Snapshot{
+				Processes: []procid.Info{
+					{PID: parentAgentPID, PPID: 1, UID: uid, Start: "s", Name: "claude", TTY: 1},
+					{PID: childAgentPID, PPID: parentAgentPID, UID: uid, Start: "s", Name: "codex", TTY: 1},
+				},
+				Cwds: map[int]string{
+					parentAgentPID: outer,
+					childAgentPID:  outer,
+				},
+			}, nil
+		}
+		got, err := scanner.Scan(context.Background(), []string{outer}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got[outer]) != 2 {
+			t.Fatalf("outer occupants = %+v, want both parent and child agents preserved", got[outer])
+		}
+		foundParent, foundChild := false, false
+		for _, o := range got[outer] {
+			if o.PID == parentAgentPID && o.Agent {
+				foundParent = true
+			}
+			if o.PID == childAgentPID && o.Agent {
+				foundChild = true
+			}
+		}
+		if !foundParent || !foundChild {
+			t.Fatalf("expected both parent %d and child %d agents in %+v", parentAgentPID, childAgentPID, got[outer])
+		}
+	})
+}

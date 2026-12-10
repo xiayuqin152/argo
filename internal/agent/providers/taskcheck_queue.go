@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -65,6 +68,61 @@ func CancelTaskCheck(id, why string) (TaskMeta, error) {
 	return t, err
 }
 
+func stripTaskCallerEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			switch key {
+			case "LOOM_TASK_ID", "LOOM_RUN_ID", "LOOM_RUN_DIR", "LOOM_LAUNCH_ID", "LOOM_TERMINAL_ID":
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// drainQueueFromCheck triggers queue draining outside the checking runner's
+// process tree: on hosts without systemd user scopes, the check runner's PID
+// stays indexed for PID-ancestry autonomy/L3 checks while the check runs, so
+// spawning unrelated queued task runners directly as children of this runner
+// would falsely cap or mark them ambiguous.
+func drainQueueFromCheck() error {
+	tasks, err := ListTasks()
+	if err != nil {
+		return err
+	}
+	var queued *TaskMeta
+	for i := range tasks {
+		if tasks[i].Status == TaskQueued && !tasks[i].Ended() {
+			queued = &tasks[i]
+			break
+		}
+	}
+	if queued == nil {
+		return nil
+	}
+	dir, err := TasksDir()
+	if err != nil {
+		return err
+	}
+	executable, err := taskExecutable(*queued)
+	if err != nil {
+		return err
+	}
+	// A short-lived shell forks `task _drain --once` in the background and exits
+	// immediately, reparenting the single-shot drain (and any task runners it
+	// starts) outside this check runner's ancestry without contending on
+	// .drain.lock with an already-sleeping queue waker.
+	logPath := filepath.Join(dir, ".drain.log")
+	sh := exec.Command("/bin/sh", "-c", `"$1" task _drain --once </dev/null >>"$2" 2>&1 &`, "argo-check-drain", executable, logPath)
+	sh.Dir = dir
+	sh.Env = stripTaskCallerEnv(os.Environ())
+	sh.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return sh.Run()
+}
+
 // waitCheckSlot blocks until id's check is admitted and returns its start.
 // The task queue is drained once, after the admission or while the check
 // waits: a free task slot must not wait behind a check, and admitGap spaces
@@ -74,7 +132,7 @@ func waitCheckSlot(id string) (time.Time, error) {
 	drain := func() {
 		if !drained {
 			drained = true
-			if err := DrainQueue(); err != nil {
+			if err := drainQueueFromCheck(); err != nil {
 				fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
 			}
 		}

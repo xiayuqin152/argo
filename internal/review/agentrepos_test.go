@@ -255,3 +255,161 @@ func TestAgentStartedAtSkipsEditSnapshots(t *testing.T) {
 		t.Fatalf("start snapshot: %v %v", at, ok)
 	}
 }
+
+func TestAgentPathsAndReposThroughSymlinkedPaths(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	turn := now.Add(-10 * time.Minute)
+
+	// Symlink aliases pointing to the workspace root and pack repo (e.g. /tmp -> /private/tmp).
+	linkRoot := filepath.Join(e.base, "link-ws")
+	if err := os.Symlink(e.root, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	linkPack := filepath.Join(linkRoot, "repos/pack/main")
+
+	// Create an escaping directory symlink and a leaf file symlink inside pack.
+	outside := filepath.Join(e.base, "outside-secret")
+	write(t, filepath.Join(outside, "secret.txt"), "secret\n")
+	if err := os.Symlink(outside, filepath.Join(e.pack, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(e.pack, "leaf_link.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	write(t, filepath.Join(e.pack, "abs_via_link.go"), "package pack\n")
+	write(t, filepath.Join(e.pack, "rel_via_link.go"), "package pack\n")
+
+	// Unit test agentPaths directly for symlinked absolute, relative, deleted subdir, leaf symlink, and escaping dir symlink.
+	snap := model.Snapshot{Agents: []model.Agent{{
+		Status:    model.Active,
+		UserTurns: []model.Entry{{Time: turn}},
+		Seen:      now,
+		Changes: []model.Change{
+			{Path: filepath.Join(linkPack, "abs_via_link.go"), At: turn.Add(10 * time.Second)},
+			{Path: "repos/pack/main/rel_via_link.go", At: turn.Add(20 * time.Second)},
+			{Path: filepath.Join(linkPack, "deleted_dir/gone.go"), At: turn.Add(30 * time.Second)},
+			{Path: filepath.Join(linkPack, "leaf_link.go"), At: turn.Add(40 * time.Second)},
+			{Path: filepath.Join(linkPack, "escape_dir/secret.txt"), At: turn.Add(50 * time.Second)},
+		},
+	}}}
+	gotPaths, _ := agentPaths(e.pack, linkRoot, snap)
+	wantPaths := "abs_via_link.go,deleted_dir/gone.go,leaf_link.go,rel_via_link.go"
+	if strings.Join(gotPaths, ",") != wantPaths {
+		t.Fatalf("agentPaths = %v, want [%s]", gotPaths, wantPaths)
+	}
+
+	// Remove the test symlinks before the end-to-end check so commandChanges does
+	// not attribute those untracked files to run-sym's busy span.
+	_ = os.Remove(filepath.Join(e.pack, "escape_dir"))
+	_ = os.Remove(filepath.Join(e.pack, "leaf_link.go"))
+
+	// End-to-end: httpAgentRepos and Resolve(KindAgent) must not drop symlinked edit-tool files.
+	store.Create(model.Manifest{Version: 1, ID: "run-sym", Created: now.Add(-time.Hour), CWD: linkRoot})
+	fakeSnapshots(t, map[string]model.Snapshot{"run-sym": {Agents: []model.Agent{{
+		Status:    model.Active,
+		UserTurns: []model.Entry{{Time: turn}},
+		Seen:      now,
+		Changes: []model.Change{
+			{Path: filepath.Join(linkPack, "abs_via_link.go"), At: turn.Add(10 * time.Second)},
+			{Path: "repos/pack/main/rel_via_link.go", At: turn.Add(20 * time.Second)},
+		},
+	}}}})
+
+	var got struct {
+		Repos []AgentRepo `json:"repos"`
+	}
+	if code := e.do(t, "GET", "/api/review/agent-repos?"+q("ws", e.ws.ID, "run", "run-sym"), nil, &got); code != 200 {
+		t.Fatalf("agent-repos %d", code)
+	}
+	if len(got.Repos) != 1 || got.Repos[0].Repo != e.pack || got.Repos[0].Files != 2 {
+		t.Fatalf("agent-repos through symlink = %+v, want 1 repo with 2 files", got.Repos)
+	}
+	c, err := Resolve(context.Background(), e.pack, Spec{Kind: KindAgent, Run: "run-sym"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(c.Paths, ",") != "abs_via_link.go,rel_via_link.go" || len(c.Shell) != 0 {
+		t.Fatalf("Resolve(KindAgent) paths=%v shell=%v", c.Paths, c.Shell)
+	}
+}
+
+func TestLooseFilesProtectsSymlinkedOtherAgentAndUnreadableRun(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	turn := now.Add(-10 * time.Minute)
+
+	linkRoot := filepath.Join(e.base, "link-ws-loose")
+	if err := os.Symlink(e.root, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	linkPack := filepath.Join(linkRoot, "repos/pack/main")
+
+	store.Create(model.Manifest{Version: 1, ID: "run-a", Created: now.Add(-time.Hour), CWD: e.root})
+	// run-b works in the same workspace via a symlinked CWD.
+	store.Create(model.Manifest{Version: 1, ID: "run-b", Created: now.Add(-time.Hour), CWD: linkPack})
+	// run-c works elsewhere, but edited a file in e.root via the symlinked path.
+	store.Create(model.Manifest{Version: 1, ID: "run-c", Created: now.Add(-time.Hour), CWD: "/tmp/unrelated-dir"})
+
+	fakeSnapshots(t, map[string]model.Snapshot{
+		"run-a": {Agents: []model.Agent{{Status: model.Active, UserTurns: []model.Entry{{Time: turn}}, Seen: now}}},
+		"run-b": {Agents: []model.Agent{{
+			Status:    model.Done,
+			UserTurns: []model.Entry{{Time: now.Add(-8 * time.Minute)}},
+			Seen:      now.Add(-7 * time.Minute),
+			Changes:   []model.Change{{Path: filepath.Join(linkRoot, "b_edited.txt"), At: now.Add(-5 * time.Minute)}},
+		}}},
+		"run-c": {Agents: []model.Agent{{
+			Status:  model.Done,
+			Seen:    now.Add(-9 * time.Minute),
+			Changes: []model.Change{{Path: filepath.Join(linkRoot, "c_edited.txt"), At: now.Add(-6 * time.Minute)}},
+		}}},
+	})
+
+	births := map[string]time.Time{}
+	file := func(name, body string, born time.Time) {
+		write(t, filepath.Join(e.root, name), body)
+		births[filepath.Join(e.root, name)] = born
+	}
+	file("mine.tmp", "a\n", now.Add(-4*time.Minute))
+	file("b_busy.txt", "b\n", now.Add(-7*time.Minute-30*time.Second))
+	file("b_edited.txt", "b-edit\n", now.Add(-4*time.Minute))
+	file("c_edited.txt", "c-edit\n", now.Add(-4*time.Minute))
+	defer func(f func(string) (time.Time, bool)) { birthOf = f }(birthOf)
+	birthOf = func(p string) (time.Time, bool) { at, ok := births[p]; return at, ok }
+
+	var got LooseFiles
+	if code := e.do(t, "GET", "/api/review/agent-loose?"+q("ws", e.ws.ID, "run", "run-a"), nil, &got); code != 200 {
+		t.Fatalf("agent-loose %d", code)
+	}
+	if len(got.Files) != 1 || got.Files[0].Name != "mine.tmp" {
+		t.Fatalf("loose files = %+v, want only [mine.tmp]", got.Files)
+	}
+	for _, protected := range []string{"b_busy.txt", "b_edited.txt", "c_edited.txt"} {
+		if code := e.do(t, "POST", "/api/review/agent-loose/delete", map[string]any{"ws": e.ws.ID, "run": "run-a", "name": protected}, nil); code != http.StatusConflict {
+			t.Fatalf("delete protected %s = %d, want 409", protected, code)
+		}
+		if _, err := os.Stat(filepath.Join(e.root, protected)); err != nil {
+			t.Fatalf("protected file %s was deleted", protected)
+		}
+	}
+
+	// An unreadable manifest whose wrapper was running during mine.tmp's birth
+	// must also block listing and deletion.
+	store.Create(model.Manifest{Version: 1, ID: "run-broken"})
+	dir, _ := store.Dir("run-broken")
+	write(t, filepath.Join(dir, "manifest.json"), `{"version":1,"id":"broken`)
+	write(t, filepath.Join(dir, "runtime.json"), jsonOf(t, model.Runtime{PID: 1, Started: now.Add(-15 * time.Minute)}))
+
+	got = LooseFiles{}
+	if code := e.do(t, "GET", "/api/review/agent-loose?"+q("ws", e.ws.ID, "run", "run-a"), nil, &got); code != 200 {
+		t.Fatalf("agent-loose with broken run: %d", code)
+	}
+	if len(got.Files) != 0 {
+		t.Fatalf("expected 0 loose files while unreadable wrapper is running, got %+v", got.Files)
+	}
+	if code := e.do(t, "POST", "/api/review/agent-loose/delete", map[string]any{"ws": e.ws.ID, "run": "run-a", "name": "mine.tmp"}, nil); code != http.StatusConflict {
+		t.Fatalf("delete during unreadable run = %d, want 409", code)
+	}
+}

@@ -56,7 +56,11 @@ type ManifestEntry struct {
 	// EndedAgent is display history only; Agent is empty on a released shell.
 	// statefile:discard-safe ptyd-terminals: 旧版丢弃后按普通 shell 恢复，仅少显示已退出卡片，不会误恢复 CLI 或向 shell 投递。
 	EndedAgent json.RawMessage `json:"endedAgent,omitempty"`
-	Created    time.Time       `json:"created"`
+	// statefile:discard-safe ptyd-terminals: 旧版丢弃原位托管进程记录后仍按 argo.run 标签与普通终端恢复，不会误投递输入。
+	AgentOwnerPID int `json:"agentOwnerPid,omitempty"`
+	// statefile:discard-safe ptyd-terminals: 旧版丢弃原位托管进程启动令牌后不影响普通终端恢复。
+	AgentOwnerStart string    `json:"agentOwnerStart,omitempty"`
+	Created         time.Time `json:"created"`
 	// statefile:discard-safe ptyd-terminals: 旧版丢弃 creator 仅少显示创建任务，不能改变终端身份、权限或清理。
 	Creator *TerminalCreator `json:"creator,omitempty"`
 }
@@ -272,9 +276,11 @@ func (t *terminal) manifestEntry() (ManifestEntry, bool) {
 		Command:    append([]string(nil), t.meta.Command...),
 		Title:      t.meta.Title,
 		Pinned:     t.pinned,
-		Agent:      t.meta.Agent,
-		EndedAgent: t.meta.EndedAgent,
-		Created:    t.meta.Created,
+		Agent:           t.meta.Agent,
+		EndedAgent:      t.meta.EndedAgent,
+		AgentOwnerPID:   t.agentOwnerPID,
+		AgentOwnerStart: t.agentOwnerStart,
+		Created:         t.meta.Created,
 		Creator:    t.meta.Creator,
 	}
 	pid := t.meta.PID

@@ -540,8 +540,9 @@ func (m *mockCreateSession) Hangup(int, <-chan struct{}, <-chan struct{}) <-chan
 	close(ch)
 	return ch
 }
-func (m *mockCreateSession) OnRename(string) {}
-func (m *mockCreateSession) OnReleaseAgent() {}
+func (m *mockCreateSession) OnRename(string)                     {}
+func (m *mockCreateSession) OnAttachAgent(string, string) error  { return nil }
+func (m *mockCreateSession) OnReleaseAgent()                     {}
 func (m *mockCreateSession) Close() error {
 	m.closeOnce.Do(func() { close(m.closed) })
 	return nil

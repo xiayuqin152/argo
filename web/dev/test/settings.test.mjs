@@ -165,12 +165,14 @@ test('openSettings coalesces syncHost reads into one batched render, hoists tool
       return json({ agentTools: false, agentTabLimit: 3, defaults: { agentTools: true, agentTabLimit: 3 } });
     }
     if (path === '/api/checkpoints/settings' || path === '/api/browser/settings' || path === '/api/phone/settings' ||
-        path === '/api/ui/settings' || path === '/api/agents/continue/settings' || path === '/api/git/settings') {
+        path === '/api/ui/settings' || path === '/api/agents/continue/settings' || path === '/api/git/settings' ||
+        path === '/api/agents/auto-manage/settings') {
       const data = path === '/api/checkpoints/settings' ? { auto: false, keep: 30, defaults: { auto: false, keep: 30 } }
         : path === '/api/browser/settings' ? { agentTools: true, agentTabLimit: 3, defaults: { agentTools: true, agentTabLimit: 3 } }
           : path === '/api/agents/continue/settings' ? { plan: false, planLimit: 3, errors: true, defaults: { plan: false, planLimit: 3, errors: true } }
             : path === '/api/git/settings' ? { fastForwardLocalMain: false, defaults: { fastForwardLocalMain: false } }
-              : { agentTools: true, defaults: { agentTools: true } };
+              : path === '/api/agents/auto-manage/settings' ? { enabled: true, defaults: { enabled: true } }
+                : { agentTools: true, defaults: { agentTools: true } };
       return new Promise((resolve) => hostReads.push(() => resolve(json(data))));
     }
     if (path === '/api/agents/tool-drift') return json({ agents: [] });
@@ -182,17 +184,17 @@ test('openSettings coalesces syncHost reads into one batched render, hoists tool
     settings.initSettings(host);
     settings.openSettings('terminal');
     assert.equal(renderCount, 1, 'initial openSettings performs exactly 1 render');
-    assert.equal(hostReads.length, 6, 'syncHost dispatches all 6 host setting reads');
+    assert.equal(hostReads.length, 7, 'syncHost dispatches all 7 host setting reads');
     assert.equal(apiCounts.get('/api/agents/tool-drift') || 0, 1, 'toolDriftRow fetches once for both browser and phone rows');
     assert.equal(apiCounts.get('/api/channels') || 0, 1, 'phoneChannelRow fetches once on buildPage');
     assert.equal(apiCounts.get('/api/notify/targets') || 0, 0, 'hidden notify tab does not fetch notifyTargets');
     assert.equal(apiCounts.get('/api/notify/status') || 0, 0, 'hidden notify tab does not fetch notifyStatus');
     assert.equal(apiCounts.get('/api/digest/settings') || 0, 0, 'hidden notify tab does not fetch digestSettings');
 
-    // Release all 6 host reads in the same tick: they must coalesce into ONE rAF render.
+    // Release all 7 host reads in the same tick: they must coalesce into ONE rAF render.
     for (const release of hostReads) release();
     await settle();
-    assert.equal(renderCount, 2, '6 batched syncHost responses coalesce into 1 rAF render');
+    assert.equal(renderCount, 2, '7 batched syncHost responses coalesce into 1 rAF render');
     assert.equal(apiCounts.get('/api/agents/tool-drift'), 1, 'hoisted toolDriftRow does not re-fetch on re-render');
     assert.equal(apiCounts.get('/api/channels'), 1, 'hoisted phoneChannelRow does not re-fetch on re-render');
 
@@ -475,6 +477,7 @@ test('notifyout and digest defer fetches while hidden, avoid duplicate initial d
     if (path === '/api/phone/settings' || path === '/api/ui/settings') return json({ agentTools: true, defaults: { agentTools: true } });
     if (path === '/api/agents/continue/settings') return json({ plan: false, planLimit: 3, errors: true, defaults: { plan: false, planLimit: 3, errors: true } });
     if (path === '/api/git/settings') return json({ fastForwardLocalMain: false, defaults: { fastForwardLocalMain: false } });
+    if (path === '/api/agents/auto-manage/settings') return json({ enabled: true, defaults: { enabled: true } });
     return json({});
   };
 

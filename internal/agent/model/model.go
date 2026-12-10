@@ -120,6 +120,12 @@ type Manifest struct {
 	// the thresholds already announced.
 	// statefile:discard-safe run-manifest: 旧版本丢弃此字段是安全的：只是提醒阈值和提醒记录，降级后提醒不再触发，用户可重新设置。
 	Budget *Budget `json:"budget,omitempty"`
+	// InPlace marks an Agent promoted in-place inside an existing interactive
+	// shell terminal (`argo _auto` -> `argo _agent`): on exit `_agent` detaches
+	// via ptyd `detach-agent` and returns straight to the waiting parent shell
+	// instead of exec'ing a new login shell.
+	// statefile:discard-safe run-manifest: 旧版不支持原位托管，丢弃后只影响已结束记录展示，不影响原生会话或权限。
+	InPlace bool `json:"inPlace,omitempty"`
 }
 
 // LeadPromptSnapshot stores only Argo's LD template, never native instructions,

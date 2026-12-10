@@ -500,3 +500,42 @@ func TestExtractTarGzHardenedAgainstChainedSymlinkTarSlip(t *testing.T) {
 		}
 	})
 }
+
+func TestProbeBinaryDoesNotCacheTransientFailure(t *testing.T) {
+	invalidateProbeCache()
+	t.Cleanup(invalidateProbeCache)
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ready")
+	bin := filepath.Join(dir, "herdr-core")
+	script := fmt.Sprintf("#!/bin/sh\nif [ -f %q ]; then\n  echo 'hc 0.1.22'\n  exit 0\nfi\nexit 1\n", marker)
+	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// First probe fails transiently without altering bin's stat metadata.
+	if _, err := ProbeBinary(bin); err == nil {
+		t.Fatal("first ProbeBinary unexpectedly succeeded before marker existed")
+	}
+
+	// Transient condition clears while bin's stat metadata remains identical.
+	if err := os.WriteFile(marker, []byte("ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ProbeBinary(bin)
+	if err != nil {
+		t.Fatalf("second ProbeBinary failed (transient error was cached): %v", err)
+	}
+	if info.Version != "0.1.22" || info.Generation != RequiredGeneration {
+		t.Fatalf("ProbeBinary info = %+v, want version 0.1.22 generation %d", info, RequiredGeneration)
+	}
+
+	// Successful probe remains cached even if the marker is removed.
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := ProbeBinary(bin)
+	if err != nil || cached.Version != "0.1.22" {
+		t.Fatalf("third ProbeBinary = (%+v, %v), want cached success", cached, err)
+	}
+}

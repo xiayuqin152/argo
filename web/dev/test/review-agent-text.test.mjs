@@ -13,13 +13,19 @@ function loadReview(deliverImpl, order) {
   const sent = [];
   const errors = [];
   const noop = () => {};
+  let currentHost = 'host-a';
+  const app = {
+    wsId: 'ws-a',
+    terms: new Map([['t1', { agent: { run: 'run-1' }, alive: true }]]),
+    agents: new Map(), profiles: [], ui: { ctx: 'root:/r' }, ws: { roots: [] },
+  };
+  const focusRef = () => ({ hostID: currentHost, wsID: app.wsId });
+  const stillFocused = (ref) => !!ref && ref.hostID === currentHost && ref.wsID === app.wsId;
   const sandbox = {
     console, setTimeout, clearTimeout,
     document: { querySelector: () => null, querySelectorAll: () => [], head: { append: noop } },
-    app: {
-      terms: new Map([['t1', { agent: { run: 'run-1' }, alive: true }]]),
-      agents: new Map(), profiles: [], ui: { ctx: 'root:/r' }, ws: { roots: [] },
-    },
+    app, focusRef, stillFocused,
+    storageSlot: (prefix, hostID, id = '') => (id === '' ? `${prefix}.${hostID}` : `${prefix}.${hostID}.${id}`),
     F: { resolveNoteTarget: () => ({ terminal: 't1' }) },
     deliver: (...args) => deliverImpl(...args),
     onBridge: (type, fn) => handlers.set(type, fn),
@@ -41,7 +47,12 @@ function loadReview(deliverImpl, order) {
     }
   }
   vm.runInNewContext(source, sandbox, { filename });
-  return { handler: handlers.get('agentText'), sent, errors };
+  return {
+    handler: handlers.get('agentText'),
+    sent,
+    errors,
+    setFocus: ({ hostID = currentHost, wsId = app.wsId } = {}) => { currentHost = hostID; app.wsId = wsId; },
+  };
 }
 
 const message = {
@@ -84,4 +95,29 @@ test('a refused delivery shows an error and replies with failure', async () => {
   assert.equal(sent[0].requestId, 'r1');
   assert.equal(sent[0].ok, false);
   assert.equal(sent[0].error, '目标已退出');
+});
+
+test('mid-flight host or workspace switch drops agentTextResult and passes origin guards to deliver', async () => {
+  for (const next of [{ hostID: 'host-b' }, { wsId: 'ws-b' }]) {
+    const order = [];
+    const receivedOpts = [];
+    let finish;
+    const { handler, sent, errors, setFocus } = loadReview((opts) => {
+      receivedOpts.push(opts);
+      order.push('deliver-start');
+      return new Promise((resolve) => {
+        finish = () => { order.push('deliver-finish'); resolve({ ok: true }); };
+      });
+    }, order);
+    const pending = handler(message, { hostID: 'host-a', wsId: 'ws-a' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(receivedOpts[0].hostID, 'host-a');
+    assert.equal(receivedOpts[0].valid(), true);
+    setFocus(next);
+    assert.equal(receivedOpts[0].valid(), false);
+    finish();
+    await pending;
+    assert.deepEqual(sent, [], `must not reply onto switched bridge (${JSON.stringify(next)})`);
+    assert.deepEqual(errors, []);
+  }
 });

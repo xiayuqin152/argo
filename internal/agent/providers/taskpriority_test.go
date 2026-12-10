@@ -171,7 +171,9 @@ func awaitNoWaker(t *testing.T) {
 				continue
 			}
 			args := procid.Args(pid)
-			if len(args) > 0 && args[len(args)-1] == "_drain" && procid.Cwd(pid) == dir {
+			isDrain := len(args) > 0 && args[len(args)-1] == "_drain" ||
+				len(args) > 1 && args[len(args)-2] == "_drain" && args[len(args)-1] == "--once"
+			if isDrain && procid.Cwd(pid) == dir {
 				return false
 			}
 		}

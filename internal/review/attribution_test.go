@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -533,5 +534,157 @@ func TestMergeSpansCoversMergedAndRuntimeClamping(t *testing.T) {
 	mOther := model.Manifest{ID: "run-other", Created: sec(100), Profile: model.Profile{Engine: "other"}}
 	if spans := runSpansWithRuntime(mOther, model.Runtime{Exited: &earlyExit}, true, model.Snapshot{}, false, sec(500)); len(spans) != 0 {
 		t.Fatalf("inverted non-native span not dropped: %v", spans)
+	}
+}
+
+func TestOverlapsSymlinksAndRoot(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real", "ws")
+	subDir := filepath.Join(realDir, "repo")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link-ws")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if !overlaps(linkDir, subDir) || !overlaps(subDir, linkDir) {
+		t.Fatal("overlaps missed symlinked parent/child")
+	}
+	if !overlaps(filepath.Join(linkDir, "deleted-sub"), realDir) {
+		t.Fatal("overlaps missed deleted subdirectory under symlink")
+	}
+	if !overlaps("/", "/sub") || !overlaps("/sub", "/") {
+		t.Fatal("overlaps missed root directory containment")
+	}
+	if overlaps("/", "rel") || overlaps("rel", "/") {
+		t.Fatal("overlaps matched relative path against root")
+	}
+	if overlaps("/a/b", "/a/bc") || overlaps("", "/a") {
+		t.Fatal("overlaps false positive on sibling prefix or empty path")
+	}
+}
+
+func TestCommandChangesRecognizesSymlinkedOtherAgent(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	now := time.Now()
+	t1 := now.Add(-5 * time.Minute)
+	linkRepo := filepath.Join(e.base, "link-repo")
+	if err := os.Symlink(e.repo, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	store.Create(model.Manifest{Version: 1, ID: "run-a", Created: now.Add(-time.Hour), CWD: e.repo})
+	store.Create(model.Manifest{Version: 1, ID: "run-b", Created: now.Add(-time.Hour), CWD: linkRepo})
+	fakeSnapshots(t, map[string]model.Snapshot{
+		"run-a": {Agents: []model.Agent{{Status: model.Active, UserTurns: []model.Entry{{Time: t1}}, Seen: now}}},
+		"run-b": {Agents: []model.Agent{{
+			Status:    model.Done,
+			UserTurns: []model.Entry{{Time: now.Add(-2 * time.Minute)}},
+			Seen:      now.Add(-1 * time.Minute),
+			Changes:   []model.Change{{Path: filepath.Join(linkRepo, "b_tool.go"), At: now.Add(-90 * time.Second)}},
+		}}},
+	})
+	touch(t, filepath.Join(e.repo, "a_only.go"), "package a\n", now.Add(-30*time.Second))
+	touch(t, filepath.Join(e.repo, "b_shell.go"), "package b\n", now.Add(-90*time.Second))
+	touch(t, filepath.Join(e.repo, "b_tool.go"), "package b\n", now.Add(-20*time.Second)) // touched during a-only window, but in b's symlinked edit records
+
+	c, err := Resolve(ctx, e.repo, Spec{Kind: KindAgent, Run: "run-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(c.Shell, []string{"a_only.go"}) {
+		t.Fatalf("shell = %v, want [a_only.go]", c.Shell)
+	}
+	if c.Unlisted != 2 {
+		t.Fatalf("unlisted = %d, want 2 (b_shell.go, b_tool.go)", c.Unlisted)
+	}
+}
+
+// K14: othersAround must still collect edited[p] from exited Agents whose
+// wrapper exited before earliest - busySlack, so files they edited cannot be
+// attributed to another Agent's loose-file list or deleted (e.g., on
+// filesystems without birth time or after atomic temp+rename writes), while
+// still skipping their busy spans.
+func TestLooseFilesProtectsExitedAgentEditedFiles(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	turn := now.Add(-10 * time.Minute)
+	exited := now.Add(-30 * time.Minute) // well before earliest (-5m) - busySlack
+
+	store.Create(model.Manifest{Version: 1, ID: "run-a", Created: now.Add(-time.Hour), CWD: e.root})
+	store.Create(model.Manifest{Version: 1, ID: "run-b", Created: now.Add(-time.Hour), CWD: e.root})
+	store.Create(model.Manifest{Version: 1, ID: "run-c", Created: now.Add(-time.Hour), CWD: e.pack})
+	for _, id := range []string{"run-b", "run-c"} {
+		if err := store.Write(id, "runtime.json", model.Runtime{
+			PID:     1,
+			Started: now.Add(-50 * time.Minute),
+			Exited:  &exited,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fakeSnapshots(t, map[string]model.Snapshot{
+		"run-a": {Agents: []model.Agent{{
+			Status:    model.Active,
+			UserTurns: []model.Entry{{Time: turn}},
+			Seen:      now,
+		}}},
+		// run-b exited at -30m, but names exited-b.txt in its edit records.
+		// Also include a late bogus mark at -5m to verify endedBefore still skips its spans.
+		"run-b": {Agents: []model.Agent{{
+			Status:    model.Done,
+			UserTurns: []model.Entry{{Time: now.Add(-45 * time.Minute)}},
+			Entries:   []model.Entry{{Time: now.Add(-5 * time.Minute)}},
+			Changes:   []model.Change{{Path: filepath.Join(e.root, "exited-b.txt"), Kind: "create", At: now.Add(-40 * time.Minute)}},
+			Seen:      now.Add(-5 * time.Minute),
+		}}},
+		// run-c worked in e.pack and exited at -30m, but edited exited-c.txt at e.root.
+		"run-c": {Agents: []model.Agent{{
+			Status:    model.Done,
+			UserTurns: []model.Entry{{Time: now.Add(-45 * time.Minute)}},
+			Changes:   []model.Change{{Path: filepath.Join(e.root, "exited-c.txt"), Kind: "create", At: now.Add(-40 * time.Minute)}},
+			Seen:      now.Add(-35 * time.Minute),
+		}}},
+	})
+
+	births := map[string]time.Time{}
+	write(t, filepath.Join(e.root, "mine.txt"), "a\n")
+	births[filepath.Join(e.root, "mine.txt")] = now.Add(-5 * time.Minute)
+
+	// Atomic rewrite gives exited-b.txt a new birth time inside run-a's busy span.
+	write(t, filepath.Join(e.root, "exited-b.txt"), "b\n")
+	births[filepath.Join(e.root, "exited-b.txt")] = now.Add(-4 * time.Minute)
+
+	// Filesystem without birth time falls back to ModTime inside run-a's busy span.
+	touch(t, filepath.Join(e.root, "exited-c.txt"), "c\n", now.Add(-3*time.Minute))
+
+	defer func(f func(string) (time.Time, bool)) { birthOf = f }(birthOf)
+	birthOf = func(p string) (time.Time, bool) { at, ok := births[p]; return at, ok }
+
+	var got LooseFiles
+	if code := e.do(t, "GET", "/api/review/agent-loose?"+q("ws", e.ws.ID, "run", "run-a"), nil, &got); code != http.StatusOK {
+		t.Fatalf("agent-loose = %d", code)
+	}
+	var names []string
+	for _, f := range got.Files {
+		names = append(names, f.Name)
+	}
+	if !slices.Equal(names, []string{"mine.txt"}) {
+		t.Fatalf("loose files = %v, want [mine.txt]", names)
+	}
+
+	for _, name := range []string{"exited-b.txt", "exited-c.txt"} {
+		if code := e.do(t, "POST", "/api/review/agent-loose/delete", map[string]any{
+			"ws": e.ws.ID, "run": "run-a", "name": name,
+		}, nil); code != http.StatusConflict {
+			t.Fatalf("delete %s = %d, want 409 Conflict", name, code)
+		}
+		if _, err := os.Stat(filepath.Join(e.root, name)); err != nil {
+			t.Fatalf("refused delete removed %s: %v", name, err)
+		}
 	}
 }

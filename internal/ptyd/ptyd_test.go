@@ -24,6 +24,7 @@ import (
 // The daemon under test runs as a separate process (this test binary
 // re-executed), like the real `loomd ptyd`, so clients can come and go.
 func TestMain(m *testing.M) {
+	IgnoreOuterScopeForTest()
 	// In-process fixtures and the re-exec'd daemon both mirror loomd ptyd:
 	// an inherited ignore must not reach any terminal children.
 	procsig.Absorb(syscall.SIGHUP, syscall.SIGINT, syscall.SIGPIPE)

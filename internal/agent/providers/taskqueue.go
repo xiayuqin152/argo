@@ -756,7 +756,10 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		}
 		fresh, err := RefreshTask(t.ID)
 		if err != nil {
-			return nil, time.Time{}, err
+			var incomplete taskCleanupIncompleteError
+			if !errors.As(err, &incomplete) || fresh.Ended() {
+				return nil, time.Time{}, err
+			}
 		}
 		*t = fresh
 	}

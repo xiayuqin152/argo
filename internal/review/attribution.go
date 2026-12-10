@@ -14,6 +14,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/gitx"
 )
 
 // Command changes of an Agent (WF-06, docs/api.md「Agent 改动的来源」).
@@ -299,9 +300,8 @@ func overlaps(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	a, b = filepath.Clean(a), filepath.Clean(b)
-	in := func(x, y string) bool { return x == y || strings.HasPrefix(x, y+string(filepath.Separator)) }
-	return in(a, b) || in(b, a)
+	a, b = gitx.RealPath(a), gitx.RealPath(b)
+	return withinRoot(a, b) || withinRoot(b, a)
 }
 
 // changedFiles lists the files that differ between c's base and the working

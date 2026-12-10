@@ -642,7 +642,72 @@ func RemoveTaskWorktree(id string, o RemoveOptions) (TaskMeta, error) {
 // checkout dirty, so they are refused separately unless o.Force says the user
 // confirmed losing them. Non-Git work is read from the same protection
 // snapshot as the worktree manager; an unreadable snapshot always refuses.
+func taskUsesWorktreePath(other TaskMeta, target string) bool {
+	if other.Worktree != nil && other.Worktree.RemovedAt != nil {
+		return false
+	}
+	canonTarget := paths.Canonical(target)
+	if canonTarget == "" {
+		return false
+	}
+	if other.Worktree != nil && other.Worktree.Path != "" {
+		if paths.SameDir(other.Worktree.Path, target) || within(canonTarget, paths.Canonical(other.Worktree.Path)) {
+			return true
+		}
+	}
+	if other.Workdir != "" {
+		if paths.SameDir(other.Workdir, target) || within(canonTarget, paths.Canonical(other.Workdir)) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkWorktreeSiblingTasks refuses removing a checkout while any other task
+// sharing that directory is still queued/starting/running or has a queued or
+// running Argo --check. When tasks is nil, ListTasks is read fresh (and fails
+// closed on error) so removeTaskWorktree re-verifies under LockWorktreeMutation.
+func checkWorktreeSiblingTasks(t TaskMeta, path string, tasks []TaskMeta) error {
+	if tasks == nil {
+		var err error
+		if tasks, err = ListTasks(); err != nil {
+			return fmt.Errorf("检查工作树占用失败：%v", err)
+		}
+	}
+	var live []string
+	for _, other := range tasks {
+		if other.ID == t.ID || !taskUsesWorktreePath(other, path) {
+			continue
+		}
+		if !other.Ended() {
+			if fresh, err := RefreshTask(other.ID); err == nil {
+				other = fresh
+			} else {
+				var incomplete taskCleanupIncompleteError
+				if errors.As(err, &incomplete) && !fresh.Ended() {
+					other = fresh
+				}
+			}
+		}
+		if !other.Ended() {
+			live = append(live, other.ID)
+			continue
+		}
+		if CheckInProgress(other) {
+			return fmt.Errorf("%w：工作树 %s 中任务 %s 的复核还在排队或运行，等复核结束后再删除工作树", ErrCheckRunning, path, other.ID)
+		}
+	}
+	if len(live) > 0 {
+		return fmt.Errorf("工作树 %s 仍被任务 %s 使用；先等它结束或 task stop", path, strings.Join(live, ", "))
+	}
+	return nil
+}
+
 func checkTaskWorktreeRemovable(ctx context.Context, t TaskMeta, requireMerged bool, o RemoveOptions, archived bool) error {
+	return checkTaskWorktreeRemovableWith(ctx, t, requireMerged, o, archived, nil)
+}
+
+func checkTaskWorktreeRemovableWith(ctx context.Context, t TaskMeta, requireMerged bool, o RemoveOptions, archived bool, tasks []TaskMeta) error {
 	w := t.Worktree
 	if w == nil {
 		return errors.New("这个任务没有 Argo 工作树")
@@ -674,6 +739,9 @@ func checkTaskWorktreeRemovable(ctx context.Context, t TaskMeta, requireMerged b
 			}
 			return fmt.Errorf("工作树目录不存在：%s", w.Path)
 		}
+		return err
+	}
+	if err := checkWorktreeSiblingTasks(t, w.Path, tasks); err != nil {
 		return err
 	}
 	if err := checkWorktreeProtection(ctx, []string{w.Path}, o.IgnoreProtection); err != nil {

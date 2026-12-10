@@ -124,8 +124,14 @@ export class MarkdownDocument {
     this._hasSourceBlock = new WeakSet();
     const nodes = ast.children.map((n) => this.convert(n));
     this.doc = richSchema.node('doc', null, nodes.length ? nodes : [richSchema.node('paragraph')]);
-    let end = this.bom.length;
-    for (const n of nodes) { const r = this.records.get(n.attrs.origin); r.before = this.source.slice(end, r.start); end = r.end; }
+    let end = this.bom.length, prevOrigin = 0;
+    for (const n of nodes) {
+      const r = this.records.get(n.attrs.origin);
+      r.before = this.source.slice(end, r.start);
+      r.prevOrigin = prevOrigin;
+      prevOrigin = n.attrs.origin;
+      end = r.end;
+    }
     this.tail = this.source.slice(end);
   }
   remember(ast, type, extra = {}, content = null) {
@@ -404,12 +410,14 @@ export class MarkdownDocument {
   }
   serialize(doc = this.doc) {
     if (doc.eq(this.doc)) return this.source;
-    const used = new Set(); let out = '';
+    const used = new Set(); let out = '', prevOrigin = 0;
     doc.forEach((node, _, index) => {
-      const r = this.records.get(node.attrs.origin), reusable = r && r.before !== undefined && !used.has(node.attrs.origin);
-      const gap = reusable ? r.before : (index ? this.eol + this.eol : '');
+      const r = this.records.get(node.attrs.origin);
+      const reusable = !!(r && r.before !== undefined && node.type === r.node.type && !used.has(node.attrs.origin));
+      const gap = reusable && prevOrigin === r.prevOrigin ? r.before : (index ? this.eol + this.eol : '');
       if (reusable) used.add(node.attrs.origin);
       out += gap + (reusable ? this.patch(node) : this.canonical(node));
+      prevOrigin = reusable ? node.attrs.origin : null;
     });
     return this.bom + out + this.tail;
   }

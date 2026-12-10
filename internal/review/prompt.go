@@ -53,7 +53,7 @@ func AskText(n Note) string {
 	fmt.Fprintf(&b, "File: %s\n", filepath.Join(n.Repo, n.Path))
 	fmt.Fprintf(&b, "Lines: %s\n", linesLabel(n))
 	if code := n.Anchor.Selected; code != "" {
-		lines := splitLines(redact.Text(code))
+		lines := strings.Split(redact.Text(code), "\n")
 		cut := ""
 		if len(lines) > maxCodeLines {
 			cut = fmt.Sprintf("\n…（已截断，共 %d 行，只附前 %d 行）", len(lines), maxCodeLines)

@@ -7,8 +7,8 @@
 //   FT70-03 「交回的结果」 of an ended member (D77): its last reply, folded to
 //           20 lines, with 「复制」 and 「引用到输入框」 (the lead's draft).
 import { h, icon, bus } from './util.js';
-import { api } from './api.js';
-import { app } from './state.js';
+import { apiFor } from './api.js';
+import { app, focusRef, stillFocused } from './state.js';
 import { toast, confirmDialog, toastError } from './ui.js';
 import { sessionNotices, memberResults, memberExtras, memberOrder, memberGroups, saidNode, foldText } from './agents.js';
 import { paneOf, focusTerminal, swapTerminal, adoptTerminal, defaultSize } from './terminals.js';
@@ -22,39 +22,59 @@ const cardOf = (run) => {
   return null;
 };
 const titleOf = (a) => a?.title || a?.profile || 'Agent';
-const restarting = new Set(); // runs with a restart in flight on this page
+const restarting = new Set(); // `${hostID}\0${run}` with a restart in flight on this page
 
 export async function restartKeepSession(run) {
+  const focus = focusRef();
   const a = cardOf(run);
-  if (!a || restarting.has(run)) return false;
-  restarting.add(run);
+  if (!a || (a.hostID && a.hostID !== focus.hostID)) return false;
+  const key = `${focus.hostID}\0${run}`;
+  if (restarting.has(key)) return false;
+  restarting.add(key);
+  let pane = null;
   try {
-    const [d, profiles] = await Promise.all([api.agent(run), api.profiles()]);
+    const hostApi = apiFor(focus.hostID);
+    const [d, profiles] = await Promise.all([hostApi.agent(run), hostApi.profiles()]);
+    if (!stillFocused(focus)) return false;
     const block = restartBlock(a, d, profiles);
     if (block) { toast(`「${titleOf(a)}」${block}`, 'warn'); return false; }
     if (!(await confirmDialog(RESTART_LABEL, '结束它的进程，用同一个会话重新启动，状态钩子换成当前版本。这一轮还没写进会话的内容会丢。', { ok: '重启' }))) return false;
+    if (!stillFocused(focus)) return false;
     const old = a.terminal;
-    const pane = paneOf(old);
+    const candidate = old ? paneOf(old, focus.hostID) : null;
+    pane = !a.released && candidate?.agent?.run === run ? candidate : null;
     pane?.showBanner?.('正在重启，接着原会话…');
     // Use the existing server restart transaction: capability checks run
     // before the old CLI is ended, and a failed launch is retried in place.
     let result;
-    try { result = await api.restartAgent(run, { force: true, ...defaultSize() }); }
+    try { result = await hostApi.restartAgent(run, { force: true, ...defaultSize() }); }
     catch (e) {
       pane?.showBanner?.(null);
-      toast(e.message, 'err', { action: { label: '再次重启', run: () => restartAgent(a) } });
+      if (stillFocused(focus)) {
+        const card = a.hostID ? a : { ...a, hostID: focus.hostID };
+        toast(e.message, 'err', { action: { label: '再次重启', run: () => restartAgent(card) } });
+      }
       return false;
     }
-    const info = result.terminal;
-    if (!swapTerminal(old, info) && a.ws === app.wsId) adoptTerminal(info, { placement: 'tab', focus: true });
+    if (!stillFocused(focus)) {
+      pane?.showBanner?.(null);
+      return true;
+    }
+    const info = result.terminal && !result.terminal.hostID ? { ...result.terminal, hostID: focus.hostID } : result.terminal;
+    const swapped = !!(result.old && info && swapTerminal(result.old, info));
+    if (!swapped) {
+      pane?.showBanner?.(null);
+      if (info && a.ws === app.wsId) adoptTerminal(info, { placement: 'tab', focus: true });
+    }
     bus.emit('agents-changed');
     toast(`已重启「${titleOf(a)}」，接着原会话`);
     return true;
   } catch (e) {
-    toastError(`重启「${titleOf(a)}」失败：`, e);
+    pane?.showBanner?.(null);
+    if (stillFocused(focus)) toastError(`重启「${titleOf(a)}」失败：`, e);
     return false;
   } finally {
-    restarting.delete(run);
+    restarting.delete(key);
   }
 }
 bus.on('agent-restart-keep', (run) => restartKeepSession(run));

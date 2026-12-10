@@ -186,6 +186,46 @@ final class MacCapPolicyTests: XCTestCase {
         XCTAssertEqual(MacCapRequest(id: 1, op: op, run: nil, terminal: nil, args: [:]).grantee, "cli")
     }
 
+    func testRevalidateAfterAskRefusesCapabilitiesNarrowedWhileCardWasOpen() {
+        var policy = MacCapPolicyEngine.switched(MacCapHostPolicy(), on: true)
+        policy.setGrant(.ask, for: .clipboard)
+        policy.setGrant(.always, for: .channels)
+        policy.setGrant(.ask, for: .phone)
+        var session = MacCapSessionGrants()
+
+        // Single asked cap remaining `.ask` passes once approved on the card.
+        XCTAssertNil(MacCapPolicyEngine.revalidateAfterAsk(
+            needs: [.clipboard], asked: [.clipboard], policy: policy, session: session, caller: "run:r1"))
+
+        // Narrowing an asked cap to `.off` while the card was open refuses execution.
+        var clipboardOff = policy
+        clipboardOff.setGrant(.off, for: .clipboard)
+        XCTAssertEqual(MacCapPolicyEngine.revalidateAfterAsk(
+            needs: [.clipboard], asked: [.clipboard], policy: clipboardOff, session: session, caller: "run:r1")?.code, .disabled)
+
+        // Switching master switch off refuses execution.
+        let disabled = MacCapPolicyEngine.switched(policy, on: false)
+        XCTAssertEqual(MacCapPolicyEngine.revalidateAfterAsk(
+            needs: [.clipboard], asked: [.clipboard], policy: disabled, session: session, caller: "run:r1")?.code, .aborted)
+
+        // Multi-capability call (e.g. phone channel): `.channels` was `.always`, only `.phone` was on the card.
+        // Narrowing `.channels` to `.off` or `.ask` while `.phone` card is open must refuse.
+        var channelsOff = policy
+        channelsOff.setGrant(.off, for: .channels)
+        XCTAssertEqual(MacCapPolicyEngine.revalidateAfterAsk(
+            needs: [.channels, .phone], asked: [.phone], policy: channelsOff, session: session, caller: "run:r1")?.code, .disabled)
+
+        var channelsAsk = policy
+        channelsAsk.setGrant(.ask, for: .channels)
+        XCTAssertEqual(MacCapPolicyEngine.revalidateAfterAsk(
+            needs: [.channels, .phone], asked: [.phone], policy: channelsAsk, session: session, caller: "run:r1")?.code, .aborted)
+
+        // Session grant satisfies `.ask` even if not in `asked`.
+        session.allow(.channels, caller: "run:r1")
+        XCTAssertNil(MacCapPolicyEngine.revalidateAfterAsk(
+            needs: [.channels, .phone], asked: [.phone], policy: channelsAsk, session: session, caller: "run:r1"))
+    }
+
     /// PM-06: the card says what the capability can do and how long an answer lasts.
     func testAskCardNamesPowerAndDuration() {
         let phone = MacCapAskText.card(caller: "agent:r1", caps: [.channels, .phone], action: "打开端口通道 adb → 127.0.0.1:5037",

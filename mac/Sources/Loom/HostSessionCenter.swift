@@ -222,13 +222,25 @@ final class HostSessionCenter {
         onEditorOriginRetired?(id, origin)
     }
 
+    /// The online host owning this issued editor origin.
+    func editorHostID(forOrigin origin: String?) -> UUID? {
+        guard let origin,
+              let id = editorOrigins.first(where: { $0.value == origin })?.key,
+              sessions[id]?.isOnline == true else { return nil }
+        return id
+    }
+
+    /// The name of the dev machine owning this editor origin, for native JS
+    /// panels opened by a sandboxed editor frame or its `about:blank` children.
+    func editorHostName(forOrigin origin: String?) -> String? {
+        guard let id = editorHostID(forOrigin: origin) else { return nil }
+        return sessions[id]?.displayName
+    }
+
     /// The name of the dev machine owning this editor origin, for native JS
     /// panels opened by a sandboxed editor frame.
     func editorHostName(for url: URL?) -> String? {
-        guard let url, let origin = EditorOrigins.origin(of: url),
-              let id = editorOrigins.first(where: { $0.value == origin })?.key,
-              sessions[id]?.isOnline == true else { return nil }
-        return sessions[id]?.displayName
+        editorHostName(forOrigin: url.flatMap(EditorOrigins.origin(of:)))
     }
 
     /// The origins an iframe may load right now: issued by the router for a

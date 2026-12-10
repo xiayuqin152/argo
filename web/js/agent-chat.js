@@ -841,7 +841,20 @@ export class AgentChat {
     return this.identity === context.identity && this.p.hostID === context.hostID && this.p.ws === context.ws && (this.p.agent?.run || '') === context.run;
   }
   syncRun() {
-    if (this.identity && (this.identity.run || '') !== (this.p.agent?.run || '')) this.invalidateSession('session');
+    const curRun = this.p.agent?.run || '';
+    const identityChanged = !!this.identity && (this.identity.run || '') !== curRun;
+    const releasedChanged = !!this.lifecycle?.released && !!curRun && this.p.info?.alive !== false
+      && curRun !== (this.identity?.run || this.lastIdentity?.run || this.lifecycle.releasedRun || '');
+    if (releasedChanged) {
+      this.lifecycle = { alive: true, exited: false, released: false, awaitingViewer: !!this.p.info?.awaitingViewer, exitCode: null };
+      this.renderLifecycleBanner();
+    }
+    if (this.lastIdentity && (identityChanged || releasedChanged) && (this.lastIdentity.run || '') !== curRun) {
+      this.lastIdentity = null;
+    }
+    if (identityChanged || releasedChanged) {
+      this.invalidateSession('session');
+    }
   }
   resetSessionActions() {
     this.stopRunTick?.();
@@ -912,6 +925,11 @@ export class AgentChat {
     const alive = !(pageDead || paneDead);
     const exited = (page ? page.exited === true : !!prev?.exited) || pageDead || paneDead;
     const released = page ? page.released === true : (!!prev?.released && !alive);
+    const releasedRun = released
+      ? (page
+        ? (page.identity?.run || this.identity?.run || this.lastIdentity?.run || (prev?.released ? prev.releasedRun : '') || this.p?.agent?.run || (typeof this.p?.releasedRun === 'string' ? this.p.releasedRun : ''))
+        : (prev?.releasedRun || ''))
+      : '';
     const awaitingViewer = alive && !exited && !released && (
       page
         ? (typeof page.alive === 'boolean' ? page.awaitingViewer === true : (page.awaitingViewer === true || this.p?.info?.awaitingViewer === true))
@@ -924,7 +942,7 @@ export class AgentChat {
           ? this.p.info.exitCode
           : (!page && Number.isInteger(prev?.exitCode) ? prev.exitCode : null)))
       : null;
-    this.lifecycle = { alive, exited, released, awaitingViewer, exitCode };
+    this.lifecycle = { alive, exited, released, ...(releasedRun ? { releasedRun } : {}), awaitingViewer, exitCode };
     this.renderLifecycleBanner();
     if (prevDead !== this.isDead()) {
       this.renderBackgroundStatus?.(this.currentCard());
@@ -1354,8 +1372,14 @@ export class AgentChat {
       try { stored = store?.getItem?.(this.scope) || null; } catch { stored = null; }
     }
     if (stored && stored !== token) {
-      this.clearPreference();
-      if (this.active) this.setActive(false);
+      if (this.p.agent?.run && stored === `chat:unmanaged:${engine}` && token === `chat:run:${this.p.agent.run}`) {
+        this.preferred = true;
+        this.storedPref = token;
+        try { store?.setItem?.(this.scope, token); } catch { /* selection still lives in this pane */ }
+      } else {
+        this.clearPreference();
+        if (this.active) this.setActive(false);
+      }
     } else if (stored && stored === token) {
       this.preferred = true;
     }

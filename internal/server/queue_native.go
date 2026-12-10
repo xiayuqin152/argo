@@ -178,17 +178,16 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 	if !origin.Valid() {
 		return false, false, nil
 	}
-	if it.Target != nil && !it.Target.Matches(origin) {
-		return false, false, markNotSent(errWakeOrigin)
-	}
 	if it.Source == debateSource {
-		origin, err = h.s.debate().queueIdentity(run, it.ID, false)
+		origin, err = h.s.debate().queueIdentity(run, it.ID, true)
 		if err != nil {
 			return false, false, markNotSent(err)
 		}
 		if !origin.Valid() {
 			return false, false, nil
 		}
+	} else if it.Target != nil && !it.Target.Matches(origin) {
+		return false, false, markNotSent(errWakeOrigin)
 	}
 
 	before := q.doc

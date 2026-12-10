@@ -97,10 +97,12 @@ type root struct {
 	gitDirs       map[string]struct{} // directories owned by this root in h.gitDirs
 	ready         chan struct{}       // closed once the initial watches are in place
 
-	files     map[string]struct{} // pending changed paths (resolved)
-	fileSubs  int                 // live file subscriptions naming this root
-	fileTimer *time.Timer
-	gitTimer  *time.Timer
+	files             map[string]struct{} // pending changed paths (resolved)
+	fileSubs          int                 // live file subscriptions naming this root
+	fileTimer         *time.Timer
+	gitTimer          *time.Timer
+	gitRefreshing     bool
+	gitRefreshPending bool
 }
 
 // Sub is one subscription; C delivers git events of its roots.
@@ -811,8 +813,10 @@ func (h *Hub) loop(w *fsnotify.Watcher) {
 func (h *Hub) handle(ev fsnotify.Event) {
 	dir := filepath.Dir(ev.Name)
 	base := filepath.Base(ev.Name)
+	var toRemove []string
+	var refreshGit []*root
 	h.mu.Lock()
-	reattachWT := h.handleWorktreesLocked(ev, dir, base)
+	reattachWT := h.handleWorktreesLocked(ev, dir, base, &toRemove)
 	if owners := h.gitDirs[dir]; owners != nil {
 		for r := range owners {
 			if r.matchesGitEventLocked(dir, base) {
@@ -820,18 +824,16 @@ func (h *Hub) handle(ev fsnotify.Event) {
 			}
 		}
 	}
-	owners := h.dirs[dir]
-	if owners == nil || base == ".git" {
-		h.mu.Unlock()
-		h.reattachWorktrees(reattachWT)
-		return
-	}
-	list := make([]*root, 0, len(owners))
-	for r := range owners {
-		list = append(list, r)
-	}
-	var toRemove []string
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+		if gitOwners := h.gitDirs[ev.Name]; gitOwners != nil {
+			refreshGit = make([]*root, 0, len(gitOwners))
+			for r := range gitOwners {
+				refreshGit = append(refreshGit, r)
+			}
+			for _, r := range refreshGit {
+				h.unownLocked(true, ev.Name, r, &toRemove)
+			}
+		}
 		if h.dirs[ev.Name] != nil || len(h.dirChildren[ev.Name]) > 0 {
 			// BFS only the removed directory's watched subtree instead of
 			// scanning all watched directories on every file delete/rename.
@@ -851,17 +853,27 @@ func (h *Hub) handle(ev fsnotify.Event) {
 			}
 		}
 	}
-	if ev.Op != fsnotify.Chmod {
-		for _, r := range list {
-			if h.OnFiles != nil || r.fileSubs > 0 {
-				h.fileChangedLocked(r, ev.Name)
+	var list []*root
+	if owners := h.dirs[dir]; owners != nil && base != ".git" {
+		list = make([]*root, 0, len(owners))
+		for r := range owners {
+			list = append(list, r)
+		}
+		if ev.Op != fsnotify.Chmod {
+			for _, r := range list {
+				if h.OnFiles != nil || r.fileSubs > 0 {
+					h.fileChangedLocked(r, ev.Name)
+				}
 			}
 		}
 	}
 	h.mu.Unlock()
-	h.reattachWorktrees(reattachWT)
 	h.removeWatches(toRemove)
-	if ev.Has(fsnotify.Create) && !skipName(base) {
+	h.reattachWorktrees(reattachWT)
+	for _, r := range refreshGit {
+		h.refreshGitWatches(r)
+	}
+	if len(list) > 0 && ev.Has(fsnotify.Create) && !skipName(base) {
 		if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() {
 			h.enqueueDirCreates(list, ev.Name)
 		}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -712,5 +714,423 @@ func TestDebateFeedOpenPublishOrderingAndResourceCleanup(t *testing.T) {
 	hub.close()
 	if _, err := (debateFeed{hub: hub}).Open(events.Request{}, &recordDebateSink{}); err == nil {
 		t.Fatal("Open on closed debateHub succeeded, want error")
+	}
+}
+
+// B19: A BindPending Codex reviewer whose rollout binds before OutReview is
+// delivered must deliver via nativeDeliver with the bound target instead of
+// rejecting the pre-bind Target with errWakeOrigin and discarding OutReview.
+func TestDebateCodexBindPendingNativeDeliver(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond, DebateGrace: time.Nanosecond})
+	fakeAgent(t, e)
+	svc, err := usagestats.New(usagestats.Options{StateFile: filepath.Join(e.home, "usage-state.json"), ConfigFile: filepath.Join(e.home, "usage-config.json"), Homes: []usagestats.Home{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Close)
+	e.s.SessionUsage = svc.UsageOfFiles
+
+	var nativeMu sync.Mutex
+	var delivered []NativeMessage
+	e.s.Native = nativeHandoffFunc(func(_ context.Context, msg NativeMessage) (bool, error) {
+		nativeMu.Lock()
+		delivered = append(delivered, msg)
+		nativeMu.Unlock()
+		return true, nil
+	})
+
+	bin := filepath.Dir(e.s.Exe)
+	writeExec(t, filepath.Join(bin, "fakecc"), debateFakeCLI)
+	writeExec(t, filepath.Join(bin, "fakecodex"), strings.ReplaceAll(debateFakeCLI, "❯", "›"))
+	cfg := map[string]any{"profiles": []map[string]string{
+		{"name": "Fake CC", "engine": "claude", "command": "fakecc", "native_home": filepath.Join(e.home, ".claude")},
+		{"name": "Fake Codex", "engine": "codex", "command": "fakecodex", "native_home": filepath.Join(e.home, ".codex")},
+	}}
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(b))
+
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	_, man, af := e.managedSide(ws, root)
+	af.turn("implementation", "done")
+	d := e.startDebate(ws, map[string]any{"author": map[string]any{"run": man.ID}, "reviewer": "Fake Codex", "brief": debateBrief})
+	e.api(http.MethodPost, e.debatePath(ws, d.ID)+"/confirm", map[string]any{}, nil)
+
+	h := e.s.debates
+	cur, ok := h.store.Get(d.ID)
+	if !ok || !cur.Reviewer.BindPending || cur.Reviewer.Origin.Valid() {
+		t.Fatalf("expected BindPending Codex reviewer with invalid pre-bind origin: %+v", cur.Reviewer)
+	}
+	// Hold delivery while stepping so OutReview is queued with pre-bind Target
+	// and Sent=true BEFORE Codex writes its rollout binding.json.
+	sub := &debateSub{hub: h, sink: discardDebateSink{}}
+	h.mu.Lock()
+	h.subs[sub] = true
+	h.mu.Unlock()
+	defer sub.Close()
+	// Deliver directly via deliverRun + store update (same as h.send) while
+	// binding.json already appears before deliverReady runs nativeDeliver.
+	out := cur.Pending()
+	if out == nil || out.Kind != debate.OutReview {
+		t.Fatalf("expected pending OutReview: %+v", cur.Outs)
+	}
+	// Queue with pre-bind side.Origin (Session=="") via Deliver (what deliverRun does),
+	// while a page draft holds immediate delivery so it stays queued until binding.json exists.
+	draftJSON, _ := json.Marshal(map[string]any{"drafts": []string{cur.Reviewer.Terminal}})
+	sub.Inbound(draftJSON)
+	if _, err := e.s.Deliver(cur.Reviewer.Run, out.Text, DeliverOptions{
+		ID: debateQueueID(cur.ID, out.Seq), Submit: true, When: "queue", Source: debateSource, Target: &cur.Reviewer.Origin,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Update(d.ID, func(x *debate.Debate) error {
+		x.Outs[0].Sent, x.Outs[0].SentAt, x.Outs[0].Text = true, time.Now(), ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Codex initializes and writes binding.json BEFORE OutReview leaves the queue.
+	const sid = "81111111-2222-4333-8444-555555555555"
+	transcript := filepath.Join(e.home, ".codex", "sessions", "2026", "11", "11", "rollout-b19-"+sid+".jsonl")
+	write(t, transcript, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`+"\n", sid, root))
+	if err := store.Write(cur.Reviewer.Run, "binding.json", providers.Binding{SessionID: sid, Transcript: transcript}); err != nil {
+		t.Fatal(err)
+	}
+	sub.Inbound(json.RawMessage(`{"drafts":[]}`))
+	// Deliver ready queue items -> must bind Reviewer.Origin and invoke Native.DeliverNative (not discard).
+	terms, err := e.s.agentTerminals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.queue.deliverReady(cur.Reviewer.Run, terms); err != nil {
+		t.Fatalf("deliverReady failed for BindPending Codex reviewer: %v", err)
+	}
+	nativeMu.Lock()
+	gotDelivered := append([]NativeMessage(nil), delivered...)
+	nativeMu.Unlock()
+	if len(gotDelivered) != 1 || gotDelivered[0].Target == nil || gotDelivered[0].Target.Session != sid || !strings.Contains(gotDelivered[0].Text, d.Marker(1)) {
+		t.Fatalf("expected 1 native delivery bound to %s, got %+v", sid, gotDelivered)
+	}
+	bound, _ := h.store.Get(d.ID)
+	if bound.Reviewer.BindPending || bound.Reviewer.Origin.Session != sid {
+		t.Fatalf("reviewer was not durably bound to %s: %+v", sid, bound.Reviewer)
+	}
+
+	// Once bound, switching to a different Codex session must reject a later debate
+	// item with errWakeOrigin and never deliver it natively.
+	const otherSID = "92222222-2222-4333-8444-555555555555"
+	otherTr := filepath.Join(filepath.Dir(transcript), "rollout-b19-other.jsonl")
+	write(t, otherTr, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`+"\n", otherSID, root))
+	if err := store.Write(cur.Reviewer.Run, "binding.json", providers.Binding{SessionID: otherSID, Transcript: otherTr}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Update(d.ID, func(x *debate.Debate) error {
+		o := x.Enqueue(debate.RoleReviewer, debate.OutRelay, "round 2", true)
+		o.Sent, o.SentAt = true, time.Now()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bound, _ = h.store.Get(d.ID)
+	if _, err := e.s.Deliver(cur.Reviewer.Run, "round 2", DeliverOptions{
+		ID: debateQueueID(bound.ID, 2), Submit: true, When: "queue", Source: debateSource, Target: &bound.Reviewer.Origin,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	terms, err = e.s.agentTerminals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = e.s.queue.deliverReady(cur.Reviewer.Run, terms)
+	nativeMu.Lock()
+	afterCount := len(delivered)
+	nativeMu.Unlock()
+	if afterCount != 1 {
+		t.Fatalf("switched session received native delivery: %d deliveries", afterCount)
+	}
+}
+
+// B21: Debate must remain stoppable (POST /stop) and interruptible (sideGone)
+// when an awaiting side's run directory/manifest is missing or its queue.json
+// is corrupt.
+func TestDebateStopAndSideGoneWhenAwaitingQueueMissingOrCorrupt(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setup := func(t *testing.T) (*env, string, debateView, *debateHub) {
+		t.Helper()
+		e := newEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond, DebateGrace: time.Nanosecond})
+		fakeAgent(t, e)
+		e.s.Native = nil
+		svc, err := usagestats.New(usagestats.Options{StateFile: filepath.Join(e.home, "usage-state.json"), ConfigFile: filepath.Join(e.home, "usage-config.json"), Homes: []usagestats.Home{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+		e.s.SessionUsage = svc.UsageOfFiles
+		bin := filepath.Dir(e.s.Exe)
+		writeExec(t, filepath.Join(bin, "fakecc"), debateFakeCLI)
+		cfg := map[string]any{"profiles": []map[string]string{
+			{"name": "Fake CC", "engine": "claude", "command": "fakecc", "native_home": filepath.Join(e.home, ".claude")},
+		}}
+		b, _ := json.Marshal(cfg)
+		write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(b))
+		root, _ := e.repos()
+		ws := e.workspace(root)
+		_, man, af := e.managedSide(ws, root)
+		af.turn("impl", "done")
+		d := e.startDebate(ws, map[string]any{"author": map[string]any{"run": man.ID}, "reviewer": "Fake CC", "brief": debateBrief})
+		e.api(http.MethodPost, e.debatePath(ws, d.ID)+"/confirm", map[string]any{}, nil)
+		h := e.s.debates
+		h.step(d.ID)
+		cur := e.debate(ws, d.ID)
+		if cur.Awaiting() == nil {
+			t.Fatalf("expected awaiting out after step: %+v", cur)
+		}
+		return e, ws, cur, h
+	}
+
+	t.Run("stop_missing_manifest", func(t *testing.T) {
+		e, ws, cur, _ := setup(t)
+		runDir, err := store.Dir(cur.Reviewer.Run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(runDir); err != nil {
+			t.Fatal(err)
+		}
+		e.api(http.MethodPost, e.debatePath(ws, cur.ID)+"/stop", map[string]any{}, nil)
+		stopped := e.debate(ws, cur.ID)
+		if stopped.Status != debate.StatusStopped || stopped.Stop == nil || stopped.Stop.Reason != debate.StopUser {
+			t.Fatalf("debate not stopped with missing manifest: %+v", stopped)
+		}
+		// Surviving author must no longer be blocked from starting a new debate.
+		next := e.startDebate(ws, map[string]any{"author": map[string]any{"run": cur.Author.Run}, "reviewer": "Fake CC", "brief": debateBrief})
+		if next.ID == cur.ID {
+			t.Fatal("failed to start new debate after stopping")
+		}
+	})
+
+	t.Run("sideGone_missing_manifest", func(t *testing.T) {
+		e, ws, cur, h := setup(t)
+		if err := e.s.PTY.Kill(cur.Reviewer.Terminal); err != nil {
+			t.Fatal(err)
+		}
+		runDir, err := store.Dir(cur.Reviewer.Run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(runDir); err != nil {
+			t.Fatal(err)
+		}
+		// Two steps: first records gone start time; second passes DebateGrace (1ns) -> StatusInterrupted.
+		h.step(cur.ID)
+		time.Sleep(time.Millisecond)
+		h.step(cur.ID)
+		got := e.debate(ws, cur.ID)
+		if got.Status != debate.StatusInterrupted {
+			t.Fatalf("debate stuck instead of StatusInterrupted with missing manifest: status=%s held=%q", got.Status, got.Held)
+		}
+	})
+
+	t.Run("stop_and_sideGone_corrupt_queue", func(t *testing.T) {
+		for _, mode := range []string{"stop", "sideGone"} {
+			t.Run(mode, func(t *testing.T) {
+				e, ws, cur, h := setup(t)
+				runDir, err := store.Dir(cur.Reviewer.Run)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Drop cached queue so queue.get reloads the corrupt queue.json.
+				e.s.queue.mu.Lock()
+				delete(e.s.queue.runs, cur.Reviewer.Run)
+				e.s.queue.mu.Unlock()
+				if err := os.WriteFile(filepath.Join(runDir, "queue.json"), []byte("{corrupt"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "stop" {
+					e.api(http.MethodPost, e.debatePath(ws, cur.ID)+"/stop", map[string]any{}, nil)
+					got := e.debate(ws, cur.ID)
+					if got.Status != debate.StatusStopped || !strings.Contains(got.Notice, "撤回排队消息失败") {
+						t.Fatalf("stop with corrupt queue.json: status=%s notice=%q", got.Status, got.Notice)
+					}
+				} else {
+					if err := e.s.PTY.Kill(cur.Reviewer.Terminal); err != nil {
+						t.Fatal(err)
+					}
+					h.step(cur.ID)
+					time.Sleep(time.Millisecond)
+					h.step(cur.ID)
+					got := e.debate(ws, cur.ID)
+					if got.Status != debate.StatusInterrupted || !strings.Contains(got.Notice, "撤回排队消息失败") {
+						t.Fatalf("sideGone with corrupt queue.json: status=%s notice=%q held=%q", got.Status, got.Notice, got.Held)
+					}
+				}
+			})
+		}
+	})
+}
+
+type signalBodyReader struct {
+	r    io.Reader
+	done chan struct{}
+	once sync.Once
+}
+
+func (s *signalBodyReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err == io.EOF {
+		s.once.Do(func() { close(s.done) })
+	}
+	return n, err
+}
+
+// B24: putDebateBrief must reload the debate state under s.debates.lock(d.ID)
+// so a concurrent stepMode delivering OutBrief never leaves an orphaned
+// OutBrief message stranded in the author's queue, and a concurrent transition
+// out of briefing returns 409 without touching the queue.
+func TestDebatePutBriefReloadsUnderLockAndDropsQueuedOutBrief(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond, DebateGrace: time.Nanosecond})
+	fakeAgent(t, e)
+	e.s.Native = nil
+	svc, err := usagestats.New(usagestats.Options{StateFile: filepath.Join(e.home, "usage-state.json"), ConfigFile: filepath.Join(e.home, "usage-config.json"), Homes: []usagestats.Home{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Close)
+	e.s.SessionUsage = svc.UsageOfFiles
+	bin := filepath.Dir(e.s.Exe)
+	writeExec(t, filepath.Join(bin, "fakecc"), debateFakeCLI)
+	cfg := map[string]any{"profiles": []map[string]string{
+		{"name": "Fake CC", "engine": "claude", "command": "fakecc", "native_home": filepath.Join(e.home, ".claude")},
+	}}
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(b))
+
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	_, man, af := e.managedSide(ws, root)
+	af.turn("impl", "done")
+	// Start debate WITHOUT brief -> StatusBriefing, OutBrief unsent (Awaiting()==nil).
+	d := e.startDebate(ws, map[string]any{"author": map[string]any{"run": man.ID}, "reviewer": "Fake CC"})
+	h := e.s.debates
+	// Hold page draft on author so OutBrief stays queued in author's run queue when sent.
+	sub := &debateSub{hub: h, sink: discardDebateSink{}}
+	h.mu.Lock()
+	h.subs[sub] = true
+	h.mu.Unlock()
+	defer sub.Close()
+	draftJSON, _ := json.Marshal(map[string]any{"drafts": []string{d.Author.Terminal}})
+	sub.Inbound(draftJSON)
+
+	// Hold debate lock while putDebateBrief snapshots stale pre-lock d (Sent==false)
+	// and blocks on s.debates.lock(d.ID).
+	unlock := h.lock(d.ID)
+	bodyDone := make(chan struct{})
+	req := httptest.NewRequest(http.MethodPut, e.debatePath(ws, d.ID)+"/brief", &signalBodyReader{
+		r:    strings.NewReader(`{"brief":"user supplied brief"}`),
+		done: bodyDone,
+	})
+	req.SetPathValue("id", ws)
+	req.SetPathValue("debate", d.ID)
+	rec := httptest.NewRecorder()
+	putDone := make(chan struct{})
+	go func() {
+		defer close(putDone)
+		e.s.putDebateBrief(rec, req)
+	}()
+	// Wait until putDebateBrief finished s.debateOf + decodeStrict and is waiting on lock(d.ID).
+	<-bodyDone
+	time.Sleep(15 * time.Millisecond)
+
+	// Simulate stepMode delivering OutBrief into the author's queue under lock(d.ID).
+	cur, _ := h.store.Get(d.ID)
+	o := cur.Pending()
+	if o == nil || o.Kind != debate.OutBrief {
+		unlock()
+		t.Fatalf("expected pending OutBrief: %+v", cur.Outs)
+	}
+	if _, err := e.s.Deliver(cur.Author.Run, o.Text, DeliverOptions{
+		ID: debateQueueID(cur.ID, o.Seq), Submit: true, When: "queue", Source: debateSource, Target: &cur.Author.Origin,
+	}); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	if _, err := h.store.Update(d.ID, func(x *debate.Debate) error {
+		x.Outs[0].Sent, x.Outs[0].SentAt, x.Outs[0].Text = true, time.Now(), ""
+		return nil
+	}); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	if got := e.s.queue.count(cur.Author.Run); got != 1 {
+		unlock()
+		t.Fatalf("fixture: author queue count = %d, want 1", got)
+	}
+
+	// Release lock -> putDebateBrief must reload d, see Awaiting()==OutBrief, and drop it.
+	unlock()
+	<-putDone
+	if rec.Code != http.StatusOK {
+		t.Fatalf("putDebateBrief returned %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := e.s.queue.count(cur.Author.Run); got != 0 {
+		t.Fatalf("orphaned OutBrief remained in author queue: count=%d", got)
+	}
+	updated, _ := h.store.Get(d.ID)
+	if updated.Status != debate.StatusBriefReady || updated.Brief != "user supplied brief" {
+		t.Fatalf("unexpected debate state after putDebateBrief: %+v", updated)
+	}
+
+	// Reverse race: putDebateBrief snapshots StatusBriefReady, then debate transitions
+	// to StatusRunning while waiting on lock -> must return 409 and NOT drop author queue items.
+	unlock2 := h.lock(d.ID)
+	bodyDone2 := make(chan struct{})
+	req2 := httptest.NewRequest(http.MethodPut, e.debatePath(ws, d.ID)+"/brief", &signalBodyReader{
+		r:    strings.NewReader(`{"brief":"late edit"}`),
+		done: bodyDone2,
+	})
+	req2.SetPathValue("id", ws)
+	req2.SetPathValue("debate", d.ID)
+	rec2 := httptest.NewRecorder()
+	putDone2 := make(chan struct{})
+	go func() {
+		defer close(putDone2)
+		e.s.putDebateBrief(rec2, req2)
+	}()
+	<-bodyDone2
+	time.Sleep(15 * time.Millisecond)
+
+	if _, err := h.store.Update(d.ID, func(x *debate.Debate) error {
+		x.Status = debate.StatusRunning
+		r := x.Enqueue(debate.RoleAuthor, debate.OutRelay, "review round", true)
+		r.Sent, r.SentAt = true, time.Now()
+		return nil
+	}); err != nil {
+		unlock2()
+		t.Fatal(err)
+	}
+	cur, _ = h.store.Get(d.ID)
+	relay := cur.Awaiting()
+	if _, err := e.s.Deliver(cur.Author.Run, cur.Marker(relay.Seq)+" relay", DeliverOptions{
+		ID: debateQueueID(cur.ID, relay.Seq), Submit: true, When: "queue", Source: debateSource, Target: &cur.Author.Origin,
+	}); err != nil {
+		unlock2()
+		t.Fatal(err)
+	}
+	unlock2()
+	<-putDone2
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("late putDebateBrief returned %d, want 409: %s", rec2.Code, rec2.Body.String())
+	}
+	if got := e.s.queue.count(cur.Author.Run); got != 1 {
+		t.Fatalf("conflicting putDebateBrief mutated author queue: count=%d, want 1", got)
 	}
 }

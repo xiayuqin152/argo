@@ -137,4 +137,69 @@ final class MacCapWiringTests: XCTestCase {
         let errCheck = try XCTUnwrap(prepare.range(of: "if let error { throw error }"))
         XCTAssertLessThan(adopted.lowerBound, errCheck.lowerBound, "must adopt +1 raw pointer via takeRetainedValue() before throwing error")
     }
+
+    func testPhoneChannelRevocationAbortsInFlightOpensAndPairRecords() throws {
+        let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        let openBody = try LoomSource.slice(channels, from: "private func open(", to: "func synchronize(")
+        XCTAssertTrue(openBody.contains("current.grant(.channels) != .off"), openBody)
+        XCTAssertTrue(openBody.contains("(!spec.needsPhone || current.grant(.phone) != .off)"), openBody)
+        let serviceOpen = try XCTUnwrap(openBody.range(of: "let resolved = try await service.open(spec)"))
+        let closeOnFail = try XCTUnwrap(openBody.range(of: "try? service.close(spec.name)"))
+        XCTAssertLessThan(serviceOpen.lowerBound, closeOnFail.lowerBound, "must re-check and close after service.open")
+
+        let revokePhone = try LoomSource.slice(channels, from: "func revokePhone()", to: "\n}\n")
+        XCTAssertTrue(revokePhone.contains("let pendingPhone = pending.compactMap"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("Set(pendingPhone).union(savedPhone)"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("try service.close(name)"), revokePhone)
+
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let revokeBridgePhone = try LoomSource.slice(bridge, from: "func revokePhoneChannels()", to: "private func abortSimulators()")
+        XCTAssertTrue(revokeBridgePhone.contains("for (id, opening) in openingChannels where opening.needsPhone { running[id]?.cancel() }"), revokeBridgePhone)
+        XCTAssertTrue(revokeBridgePhone.contains("MacCapOp.named(name)?.capability == .phone"), revokeBridgePhone)
+
+        let pair = try LoomSource.slice(bridge, from: "private func authorizePairRecord(", to: "private func filePolicy()")
+        XCTAssertEqual(pair.components(separatedBy: "grant(.phone) != .off").count - 1, 2, "both pre-card and post-card guards must enforce .phone != .off")
+        XCTAssertEqual(pair.components(separatedBy: "!stopped").count - 1, 2, "both pre-card and post-card guards must enforce !stopped")
+    }
+
+    func testPostAskRevalidationAndNarrowedCancellation() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let revokeSession = try LoomSource.slice(bridge, from: "func revokeSession(", to: "func abortTools()")
+        XCTAssertTrue(revokeSession.contains("for (id, needs) in runningNeeds where needs.contains(cap)"), revokeSession)
+        XCTAssertTrue(revokeSession.contains("running[id]?.cancel()"), revokeSession)
+
+        let ask = try LoomSource.slice(bridge, from: "private func ask(", to: "private struct Box")
+        let offGuard = try XCTUnwrap(ask.range(of: "caps.allSatisfy({ current.grant($0) != .off })"))
+        let switchAnswer = try XCTUnwrap(ask.range(of: "switch answer {"))
+        XCTAssertLessThan(offGuard.lowerBound, switchAnswer.lowerBound, "must reject narrowed/off cards before recording session grants")
+
+        let execute = try LoomSource.slice(bridge, from: "private func execute(", to: "private func copyBrowserScreenshot(")
+        let askCall = try XCTUnwrap(execute.range(of: "if !asks.isEmpty { try await ask(r, caps: asks, target: target) }"))
+        let revalidate = try XCTUnwrap(execute.range(of: "MacCapPolicyEngine.revalidateAfterAsk("))
+        let firstUse = try XCTUnwrap(execute.range(of: "firstUse.shouldNotify("))
+        XCTAssertLessThan(askCall.lowerBound, revalidate.lowerBound)
+        XCTAssertLessThan(revalidate.lowerBound, firstUse.lowerBound)
+    }
+
+    func testGenerationScopedRequestTrackingAcrossReconnects() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let stop = try LoomSource.slice(bridge, from: "func stop(", to: "func abortAll(")
+        XCTAssertTrue(stop.contains("clearRequestTracking()"), stop)
+        let link = try LoomSource.slice(bridge, from: "func link(", to: "private func restartAfterExternalEvent()")
+        XCTAssertTrue(link.contains("clearRequestTracking()"), link)
+        let dropped = try LoomSource.slice(bridge, from: "private func dropped(", to: "private func send(")
+        XCTAssertTrue(dropped.contains("clearRequestTracking()"), dropped)
+        let connect = try LoomSource.slice(bridge, from: "private func connect()", to: "private func ping(")
+        XCTAssertTrue(connect.contains("clearRequestTracking()"), connect)
+
+        let handle = try LoomSource.slice(bridge, from: "private func handle(", to: "private func execute(")
+        let cleanupGuard = try XCTUnwrap(handle.range(of: "if gen == self.generation {\n                self.running[id] = nil"))
+        XCTAssertNotNil(cleanupGuard)
+        XCTAssertTrue(handle.contains("self.runningNeeds[id] = nil"), handle)
+
+        let perform = try LoomSource.slice(bridge, from: "private func perform(", to: "private func authorizePairRecord(")
+        let genGuard = try XCTUnwrap(perform.range(of: "guard gen == generation, !Task.isCancelled else"))
+        let relayWrite = try XCTUnwrap(perform.range(of: "runRelays[r.id] = relay"))
+        XCTAssertLessThan(genGuard.lowerBound, relayWrite.lowerBound, "stale-generation task must not overwrite new generation's runRelays")
+    }
 }

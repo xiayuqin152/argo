@@ -194,17 +194,41 @@ final class AppUpdateImpactWiringTests: XCTestCase {
     }
 
     /// While waiting, the menu row lists the Agents still waited for, and a
-    /// click asks 「现在更新 / 取消提醒 / 继续等」 before the confirmation.
+    /// click transitions into `.confirming` before asking 「现在更新 / 取消提醒 / 继续等」
+    /// so `.common`-mode timer ticks cannot re-enter or drop 「现在更新」.
     func testWaitingRowListsWhoAndAsksFirst() throws {
         let source = try LoomSource.read("AppUpdateCenter.swift")
         let menu = try LoomSource.slice(source, from: "var menuStatus: MenuBarUpdate?", to: "case .confirming(let offer)")
         XCTAssertTrue(menu.contains("remaining: idleWatch.remaining(agentHosts(next: offer.manifest.remoteLoomd))"), menu)
         let body = try LoomSource.slice(source, from: "func confirmAndInstall()", to: "private func runInstall(")
-        let waiting = try XCTUnwrap(body.range(of: "switch askWhileWaiting(watch.remaining(agentHosts(next: offer.manifest.remoteLoomd)))"))
         let start = try XCTUnwrap(body.range(of: "guard flow.apply(.confirmationStarted)"))
-        XCTAssertTrue(waiting.lowerBound < start.lowerBound)
+        let waiting = try XCTUnwrap(body.range(of: "switch askWhileWaiting(watch.remaining(agentHosts(next: offer.manifest.remoteLoomd)))"))
+        let confirmCall = try XCTUnwrap(body.range(of: "let choice = confirm(offer"))
+        XCTAssertTrue(start.lowerBound < waiting.lowerBound, "must enter .confirming before blocking modal")
+        XCTAssertTrue(waiting.lowerBound < confirmCall.lowerBound, "askWhileWaiting must still run before confirm")
         let cancel = try LoomSource.slice(body, from: "case .cancelReminder:", to: "case .keepWaiting:")
-        XCTAssertTrue(cancel.contains("idleWatch = nil") && cancel.contains("return"), cancel)
+        XCTAssertTrue(cancel.contains("idleWatch = nil") && cancel.contains("flow.apply(.cancelled)") && cancel.contains("return"), cancel)
+        let keep = try LoomSource.slice(body, from: "case .keepWaiting:", to: "// Acting on the offer")
+        XCTAssertTrue(keep.contains("flow.apply(.cancelled)") && keep.contains("onChange?()") && keep.contains("agentsChanged()") && keep.contains("return"), keep)
+    }
+
+    func testConfirmingStateBlocksReentryAndRevertsOnCancel() {
+        var flow = AppUpdateFlow()
+        let manifest = AppUpdateManifest(arch: "arm64", build: "130", version: "0.2.0", size: 1,
+                                         sha256: String(repeating: "c", count: 64), publishedAt: "2026-11-06T12:00:00Z", file: "a.zip")
+        let offer = AppUpdateOffer(hostID: UUID(), hostName: "dev", manifest: manifest)
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.found(offer)))
+        XCTAssertFalse(flow.busy)
+
+        XCTAssertTrue(flow.apply(.confirmationStarted))
+        XCTAssertTrue(flow.busy, "confirming blocks timer checks while waiting modal is open")
+        XCTAssertFalse(flow.apply(.confirmationStarted), "duplicate menu click cannot re-enter while modal is open")
+        XCTAssertFalse(flow.apply(.checkStarted), "background check cannot preempt confirming")
+
+        XCTAssertTrue(flow.apply(.cancelled))
+        XCTAssertFalse(flow.busy)
+        XCTAssertEqual(flow.phase, .available(offer))
     }
 
     /// The watch is re-evaluated on every menu-bar refresh (Agent and

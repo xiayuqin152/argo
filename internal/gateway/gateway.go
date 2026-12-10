@@ -678,8 +678,8 @@ func (g *Gateway) handle(raw net.Conn, ip, ipkey string, banned bool, release fu
 			g.pipeTo(s, g.o.API, "http")
 		}
 	case "connect":
-		if h.Host == "" || h.Port < 1 || h.Port > 65535 {
-			s.fail(CodeBadRequest, "connect 需要 host 和 1–65535 的 port")
+		if !validConnectHost(h.Host) || h.Port < 1 || h.Port > 65535 {
+			s.fail(CodeBadRequest, "connect 需要合法的 host 和 1–65535 的 port")
 			s.Close()
 			return
 		}

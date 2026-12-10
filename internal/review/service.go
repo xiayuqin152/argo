@@ -582,8 +582,8 @@ func withinRoot(path, root string) bool {
 	if path == root {
 		return true
 	}
-	if root == "/" {
-		return true
+	if root == string(filepath.Separator) {
+		return strings.HasPrefix(path, root)
 	}
 	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
@@ -985,20 +985,41 @@ func noteWhere(n Note) string {
 	return where
 }
 
+// runWorkspace resolves the workspace bound to an Agent run. A missing or
+// unreadable manifest or workspace fails closed rather than falling through
+// to unrelated workspaces.
+func (s *Service) runWorkspace(run string) (workspace.Workspace, bool, error) {
+	if run == "" {
+		return workspace.Workspace{}, false, nil
+	}
+	m, err := store.Manifest(run)
+	if err != nil {
+		return workspace.Workspace{}, false, fmt.Errorf("无法读取 Agent（%s）的工作区绑定：%w", run, err)
+	}
+	if m.WorkspaceID == "" {
+		return workspace.Workspace{}, false, nil
+	}
+	ws, err := s.WS.Get(m.WorkspaceID)
+	if err != nil {
+		return workspace.Workspace{}, false, fmt.Errorf("无法读取 Agent 所属的 Argo 工作区：%w", err)
+	}
+	return ws, true, nil
+}
+
 // findWorkspace picks the workspace for an agent CLI call: the run's own
 // workspace when it has one, else the first one containing path. The
 // repository must lie inside it.
 func (s *Service) findWorkspace(run, path string) (workspace.Workspace, string, error) {
-	if run != "" {
-		if m, err := store.Manifest(run); err == nil && m.WorkspaceID != "" {
-			if ws, err := s.WS.Get(m.WorkspaceID); err == nil {
-				top, err := repoIn(ws, path)
-				if err != nil {
-					return ws, "", errors.New("该路径不在 Agent 所属的 Argo 工作区内：" + path)
-				}
-				return ws, top, nil
-			}
+	ws, bound, err := s.runWorkspace(run)
+	if err != nil {
+		return workspace.Workspace{}, "", err
+	}
+	if bound {
+		top, err := repoIn(ws, path)
+		if err != nil {
+			return ws, "", errors.New("该路径不在 Agent 所属的 Argo 工作区内：" + path)
 		}
+		return ws, top, nil
 	}
 	list, err := s.WS.List()
 	if err != nil {

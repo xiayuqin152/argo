@@ -834,10 +834,10 @@ func (n *Notes) relocate(repo string, content func(ref, path string) ([]string, 
 // the occurrence whose surrounding 3 lines match best, nearest to the old
 // position on ties. Not found means the note is outdated.
 func Relocate(lines []string, note Note) (int, int, bool) {
-	sel := splitLines(note.Anchor.Selected)
-	if len(sel) == 0 {
-		return note.StartLine, note.EndLine, true
+	if note.StartLine < 1 || note.EndLine < note.StartLine {
+		return note.StartLine, note.EndLine, false
 	}
+	sel := strings.Split(note.Anchor.Selected, "\n")
 	at := func(i int) bool { // sel matches lines[i:]
 		if i < 0 || i+len(sel) > len(lines) {
 			return false
@@ -882,13 +882,6 @@ func Relocate(lines []string, note Note) (int, int, bool) {
 		return note.StartLine, note.EndLine, false
 	}
 	return best + 1, best + len(sel), true
-}
-
-func splitLines(s string) []string {
-	if s == "" {
-		return nil
-	}
-	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 }
 
 // SetViewed records (or clears, blob "") a file's 「已看」 mark: the blob id

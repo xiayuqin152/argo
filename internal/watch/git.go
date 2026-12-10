@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,13 +11,57 @@ import (
 
 // Watch the current branch's ref as well as HEAD and index. A commit can
 // move the ref without rewriting HEAD, including in a linked worktree.
+// Calls are serialized per root so concurrent refreshes never overwrite a
+// newer HEAD/ref watch set with a stale snapshot.
 func (h *Hub) refreshGitWatches(r *root) {
 	h.mu.Lock()
-	dir := r.gitDir
-	h.mu.Unlock()
-	if dir == "" {
+	if !h.activeLocked(r) || r.gitDir == "" {
+		h.mu.Unlock()
 		return
 	}
+	if r.gitRefreshing {
+		r.gitRefreshPending = true
+		h.mu.Unlock()
+		return
+	}
+	r.gitRefreshing = true
+	dir := r.gitDir
+	h.mu.Unlock()
+
+	done := false
+	defer func() {
+		if !done {
+			h.mu.Lock()
+			r.gitRefreshing = false
+			r.gitRefreshPending = false
+			h.mu.Unlock()
+		}
+	}()
+
+	vanishedRetries := 0
+	for {
+		vanished := h.refreshGitWatchesOnce(r, dir)
+		h.mu.Lock()
+		retryVanished := vanished && vanishedRetries < 3
+		if retryVanished {
+			vanishedRetries++
+		} else {
+			vanishedRetries = 0
+		}
+		if (!r.gitRefreshPending && !retryVanished) || !h.activeLocked(r) || r.gitDir == "" {
+			r.gitRefreshing = false
+			r.gitRefreshPending = false
+			done = true
+			h.mu.Unlock()
+			return
+		}
+		r.gitRefreshPending = false
+		dir = r.gitDir
+		h.mu.Unlock()
+	}
+}
+
+func (h *Hub) refreshGitWatchesOnce(r *root, dir string) bool {
 	want := map[string]bool{dir: true}
 	common := dir
 	if b, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
@@ -83,25 +128,33 @@ func (h *Hub) refreshGitWatches(r *root) {
 	h.mu.Lock()
 	if !h.activeLocked(r) {
 		h.mu.Unlock()
-		return
+		return false
 	}
 	r.commonDir = common
 	r.gitRefTargets = refTargets
 	h.mu.Unlock()
 
 	h.own(true, dir, r) // HEAD/index take priority over optional loose refs
+	vanished := false
 	for path := range want {
 		if path != dir {
-			h.own(true, path, r)
+			if !h.own(true, path, r) {
+				if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+					vanished = true
+				}
+			}
 		}
 	}
 	var toRemove []string
 	h.mu.Lock()
-	for path := range r.gitDirs {
-		if !want[path] {
-			h.unownLocked(true, path, r, &toRemove)
+	if h.activeLocked(r) {
+		for path := range r.gitDirs {
+			if !want[path] {
+				h.unownLocked(true, path, r, &toRemove)
+			}
 		}
 	}
 	h.mu.Unlock()
 	h.removeWatches(toRemove)
+	return vanished
 }

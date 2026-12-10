@@ -366,6 +366,27 @@ final class MacCapChannelServiceTests: XCTestCase {
         XCTAssertFalse(peer.contains("pending"))
     }
 
+    @MainActor func testCloseAbortsInFlightPhoneChannelOpenWithoutPersisting() async throws {
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())
+        let adb = try MacCapChannelSpec(channel(["name": "adb", "kind": "adb", "target": "127.0.0.1:5037"]))
+        peer.delayOpen = true
+        let opening = Task { try await service.open(adb) }
+        while !peer.pending { await Task.yield() }
+        // Closing an in-flight phone channel marks service.cancelled and closes transport.
+        try service.close(adb.name)
+        XCTAssertFalse(peer.contains("adb"))
+        peer.finish()
+        do {
+            _ = try await opening.value
+            XCTFail("revoked in-flight phone channel must abort instead of persisting")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+        XCTAssertTrue(try service.saved().isEmpty)
+        XCTAssertFalse(peer.contains("adb"))
+    }
+
     func testSnapshotValidationAndFailedListeners() throws {
         XCTAssertEqual(try MacCapChannelSpec.snapshot([
             ["name": "broken", "kind": "to-mac", "port": 3000, "error": "port busy"],

@@ -27,6 +27,13 @@ func argoToolContext(tools []model.KitTool) string {
 // profile and command overrides, then append Argo context in this process's
 // argv. The user's config file and existing instruction text are preserved.
 func appendCodexInstructions(args []string, home, note string) ([]string, error) {
+	return appendCodexInstructionsWithExtra(args, nil, home, note)
+}
+
+// appendCodexInstructionsWithExtra scans both top-level args and trailing
+// subcommand flags (extra), each stopping at "--", before appending the merged
+// developer_instructions override to args.
+func appendCodexInstructionsWithExtra(args, extra []string, home, note string) ([]string, error) {
 	if note == "" {
 		return args, nil
 	}
@@ -42,31 +49,70 @@ func appendCodexInstructions(args []string, home, note string) ([]string, error)
 	}
 	profile, _ := config["profile"].(string)
 	var overrides []map[string]any
-	for i, arg := range args {
-		switch {
-		case (arg == "-p" || arg == "--profile") && i+1 < len(args):
-			profile = args[i+1]
-		case strings.HasPrefix(arg, "--profile="):
-			profile = strings.TrimPrefix(arg, "--profile=")
-		}
-		value := ""
-		if (arg == "-c" || arg == "--config") && i+1 < len(args) {
-			value = args[i+1]
-		} else if strings.HasPrefix(arg, "--config=") {
-			value = strings.TrimPrefix(arg, "--config=")
-		}
+	applyOverride := func(value string) {
 		if value == "" {
-			continue
+			return
 		}
 		var override map[string]any
 		if err := toml.Unmarshal([]byte(value), &override); err != nil {
-			continue
+			return
 		} // the CLI owns unrelated override validation
 		if p, ok := override["profile"].(string); ok {
 			profile = p
 		}
 		overrides = append(overrides, override)
 	}
+	scan := func(slice []string) {
+		for i := 0; i < len(slice); i++ {
+			arg := slice[i]
+			if arg == "--" {
+				break
+			}
+			if !strings.HasPrefix(arg, "-") || arg == "-" {
+				continue
+			}
+			switch {
+			case (arg == "-p" || arg == "--profile") && i+1 < len(slice):
+				profile = slice[i+1]
+				i++
+				continue
+			case strings.HasPrefix(arg, "--profile="):
+				profile = strings.TrimPrefix(arg, "--profile=")
+				continue
+			case len(arg) > 2 && strings.HasPrefix(arg, "-p"):
+				profile = strings.TrimPrefix(arg[2:], "=")
+				continue
+			case (arg == "-c" || arg == "--config") && i+1 < len(slice):
+				applyOverride(slice[i+1])
+				i++
+				continue
+			case strings.HasPrefix(arg, "--config="):
+				applyOverride(strings.TrimPrefix(arg, "--config="))
+				continue
+			case len(arg) > 2 && strings.HasPrefix(arg, "-c"):
+				applyOverride(strings.TrimPrefix(arg[2:], "="))
+				continue
+			}
+			flagName, _, hasEq := strings.Cut(arg, "=")
+			if hasEq {
+				continue
+			}
+			if flagName == "-i" || flagName == "--image" {
+				for i+1 < len(slice) && !strings.HasPrefix(slice[i+1], "-") {
+					i++
+				}
+				continue
+			}
+			if codexSingleValueFlags[flagName] {
+				if i+1 < len(slice) {
+					i++
+				}
+				continue
+			}
+		}
+	}
+	scan(args)
+	scan(extra)
 	user, _ := config["developer_instructions"].(string)
 	profileInstructions := func(cfg map[string]any) (string, bool) {
 		profiles, _ := cfg["profiles"].(map[string]any)

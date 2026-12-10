@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"loom/internal/control"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
+	"loom/internal/review"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
 )
@@ -480,4 +482,341 @@ func TestControlGateRestrictedInteractiveAgentAutonomy(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestControlGateTerminalPromote(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+
+	// Plain user terminal -> authorized for both terminal.promote and terminal.promote.check.
+	plainTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: "w", CWD: e.home, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"terminal.promote", "terminal.promote.check"} {
+		req := control.Request{Method: method}
+		if err := e.s.ControlGate(plainTerm.PID, &req); err != nil {
+			t.Fatalf("plain terminal caller rejected for %s: %v", method, err)
+		}
+		if req.Terminal != plainTerm.ID || req.Run != "" || req.Task != "" || req.Agent {
+			t.Fatalf("plain terminal caller got unexpected identity for %s: %+v", method, req)
+		}
+	}
+
+	// Forged LOOM_TERMINAL_ID pointing at another terminal -> rejected.
+	otherTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: "w", CWD: e.home, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := control.Request{Method: "terminal.promote", Terminal: otherTerm.ID}
+	if err := e.s.ControlGate(plainTerm.PID, &forged); err == nil {
+		t.Fatal("forged LOOM_TERMINAL_ID bypassed ControlGate for terminal.promote")
+	}
+
+	// Process outside any Argo terminal -> rejected.
+	stranger := exec.Command("/bin/sleep", "60")
+	if err := stranger.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stranger.Process.Kill(); _ = stranger.Wait() })
+	outside := control.Request{Method: "terminal.promote"}
+	if err := e.s.ControlGate(stranger.Process.Pid, &outside); err == nil {
+		t.Fatal("non-terminal process bypassed ControlGate for terminal.promote")
+	}
+
+	// Managed Agent terminal -> rejected.
+	agentTerm, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: "w", CWD: e.home, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24,
+		Agent: json.RawMessage(`{"run":"managed-1","launch":"l1","profile":"Claude Code","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedReq := control.Request{Method: "terminal.promote"}
+	if err := e.s.ControlGate(agentTerm.PID, &managedReq); err == nil {
+		t.Fatal("managed Agent terminal bypassed ControlGate for terminal.promote")
+	}
+
+	// Background task (even with full autonomy!) -> rejected.
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, level := range []string{providers.AutonomyShell, providers.AutonomyFull} {
+		taskID := "promote-task-" + level
+		raw, _ := json.Marshal(providers.TaskMeta{
+			ID: taskID, ProtocolVersion: providers.TaskProtocolVersion,
+			Engine: "claude", Autonomy: level, Status: providers.TaskRunning,
+			PID: plainTerm.PID, ProcessStart: providers.ProcessStart(plainTerm.PID),
+			Created: time.Now(),
+		})
+		write(t, filepath.Join(tasksDir, taskID, "meta.json"), string(raw))
+		req := control.Request{Method: "terminal.promote"}
+		if err := e.s.ControlGate(plainTerm.PID, &req); err == nil {
+			t.Fatalf("background task (%s) bypassed ControlGate for terminal.promote", level)
+		}
+		_ = os.RemoveAll(filepath.Join(tasksDir, taskID))
+	}
+}
+
+// K11: ControlGate must populate req.TaskRun for background tasks and recover
+// req.Run for interactive Agents on review.* methods so review/ctl.go confines
+// every call to the caller's bound workspace, while leaving plain user calls
+// unbound.
+func TestControlGateReviewWorkspaceIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+
+	initGitRepo := func(name string) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"init"},
+			{"config", "user.name", "Test"},
+			{"config", "user.email", "test@example.com"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		write(t, filepath.Join(dir, "a.txt"), "hello\n")
+		for _, args := range [][]string{
+			{"add", "a.txt"},
+			{"commit", "-m", "init"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		realDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return dir
+		}
+		return realDir
+	}
+
+	repo1 := initGitRepo("repo1")
+	repo2 := initGitRepo("repo2")
+	_, ws1, err := e.s.WS.CreateProject("ws-one", repo1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ws2, err := e.s.WS.CreateProject("ws-two", repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rev, err := review.New(e.s.WS, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev.Open = func(_ context.Context, _ review.Event) error { return nil }
+
+	note1, err := rev.Notes.Create(repo1, review.NewNote{
+		Path: "a.txt", Side: review.SideNew, StartLine: 1, EndLine: 1,
+		Anchor: review.Anchor{Selected: "hello"}, Body: "note in ws1",
+	}, "user", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	note2, err := rev.Notes.Create(repo2, review.NewNote{
+		Path: "a.txt", Side: review.SideNew, StartLine: 1, EndLine: 1,
+		Anchor: review.Anchor{Selected: "hello"}, Body: "note in ws2",
+	}, "user", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create lead-ws2 bound to ws2.
+	leadProc := exec.Command("/bin/sleep", "60")
+	if err := leadProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = leadProc.Process.Kill(); _ = leadProc.Wait() })
+	if err := store.Create(model.Manifest{
+		Version: 1, ID: "lead-ws2", Created: time.Now().UTC(), CWD: repo2, WorkspaceID: ws2.ID,
+		LaunchID: "l-ws2", Profile: model.Profile{Name: "CC", Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("lead-ws2", "runtime.json", model.Runtime{
+		LaunchID: "l-ws2", PID: leadProc.Process.Pid, ProcessStart: providers.ProcessStart(leadProc.Process.Pid), Started: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unit check on ControlGate: background tasks (readonly, workspace-shell, full)
+	//    get req.TaskRun = CallerRun for review.* methods.
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTask := func(id, autonomy string, pid int, callerRun string) {
+		t.Helper()
+		raw, _ := json.Marshal(providers.TaskMeta{
+			ID: id, ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude",
+			Autonomy: autonomy, Status: providers.TaskRunning, Run: callerRun,
+			PID: pid, ProcessStart: providers.ProcessStart(pid), Created: time.Now(),
+		})
+		write(t, filepath.Join(tasksDir, id, "meta.json"), string(raw))
+	}
+
+	taskProc := exec.Command("/bin/sleep", "60")
+	if err := taskProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = taskProc.Process.Kill(); _ = taskProc.Wait() })
+
+	for _, tc := range []struct {
+		autonomy string
+		method   string
+	}{
+		{providers.AutonomyReadonly, review.MethodList},
+		{providers.AutonomyReadonly, review.MethodOpen},
+		{providers.AutonomyShell, review.MethodList},
+		{providers.AutonomyShell, review.MethodOpen},
+		{providers.AutonomyFull, review.MethodList},
+		{providers.AutonomyFull, review.MethodOpen},
+		{providers.AutonomyFull, review.MethodReply},
+	} {
+		tid := "rev-task-" + tc.autonomy + "-" + strings.ReplaceAll(tc.method, ".", "-")
+		makeTask(tid, tc.autonomy, taskProc.Process.Pid, "lead-ws2")
+		req := control.Request{Method: tc.method}
+		if err := e.s.ControlGate(taskProc.Process.Pid, &req); err != nil {
+			t.Fatalf("ControlGate(%s, %s) failed: %v", tc.autonomy, tc.method, err)
+		}
+		if req.TaskRun != "lead-ws2" || req.Run != "" || !req.Agent {
+			t.Fatalf("ControlGate(%s, %s) = %+v, want TaskRun=lead-ws2 Run='' Agent=true", tc.autonomy, tc.method, req)
+		}
+		_ = os.RemoveAll(filepath.Join(tasksDir, tid))
+	}
+
+	// 2. Unit check: interactive Agent with unset LOOM_RUN_ID (even with an unverified
+	//    LOOM_TASK_ID!) recovers req.Run on review.* methods.
+	for _, method := range []string{review.MethodList, review.MethodOpen, review.MethodReply} {
+		req := control.Request{Method: method, Task: "forged-unverified-task"}
+		if err := e.s.ControlGate(leadProc.Process.Pid, &req); err != nil {
+			t.Fatalf("ControlGate(interactive unset LOOM_RUN_ID, %s) failed: %v", method, err)
+		}
+		if req.Run != "lead-ws2" {
+			t.Fatalf("ControlGate(interactive unset LOOM_RUN_ID, %s) did not recover Run: %+v", method, req)
+		}
+	}
+
+	// 3. Unit check: plain user terminal & non-Agent shell remain unbound.
+	plainTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws1.ID, CWD: repo1, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainReq := control.Request{Method: review.MethodList}
+	if err := e.s.ControlGate(plainTerm.PID, &plainReq); err != nil {
+		t.Fatalf("ControlGate(plainTerm, review.list) failed: %v", err)
+	}
+	if plainReq.Run != "" || plainReq.TaskRun != "" || plainReq.Agent {
+		t.Fatalf("plain terminal caller should remain unbound: %+v", plainReq)
+	}
+	stranger := exec.Command("/bin/sleep", "60")
+	if err := stranger.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stranger.Process.Kill(); _ = stranger.Wait() })
+	shellReq := control.Request{Method: review.MethodList}
+	if err := e.s.ControlGate(stranger.Process.Pid, &shellReq); err != nil {
+		t.Fatalf("ControlGate(stranger, review.list) failed: %v", err)
+	}
+	if shellReq.Run != "" || shellReq.TaskRun != "" || shellReq.Agent {
+		t.Fatalf("non-Agent shell should remain unbound: %+v", shellReq)
+	}
+
+	// 4. End-to-end check wiring review.Service.RegisterControl + ControlGate on a real control.Server!
+	ctrl := control.NewServer()
+	ctrl.SetGate(e.s.ControlGate)
+	rev.RegisterControl(ctrl)
+	ctrlSock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	// 4a. Background full task owned by lead-ws2 (bound to ws2):
+	makeTask("e2e-full-task", providers.AutonomyFull, os.Getpid(), "lead-ws2")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-full-task")) })
+
+	var notes []review.Note
+	if err := control.Call(context.Background(), review.MethodList, review.ListParams{Repo: repo1}, &notes); err == nil {
+		t.Fatalf("background task bound to ws2 listed ws1 notes: %+v", notes)
+	}
+	if err := control.Call(context.Background(), review.MethodList, review.ListParams{Repo: repo2}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note2.ID {
+		t.Fatalf("background task review.list(repo2): err=%v notes=%+v", err, notes)
+	}
+	if err := control.Call(context.Background(), review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "cross-ws"}, nil); err == nil {
+		t.Fatal("background task bound to ws2 replied to ws1 note1")
+	}
+	if err := control.Call(context.Background(), review.MethodOpen, review.OpenParams{Repo: repo1}, nil); err == nil {
+		t.Fatal("background task bound to ws2 opened ws1 repo1")
+	}
+	if err := control.Call(context.Background(), review.MethodReply, review.ReplyParams{ID: note2.ID, Body: "same-ws ok"}, nil); err != nil {
+		t.Fatalf("background task review.reply(note2) failed: %v", err)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-full-task"))
+
+	// 4b. Background readonly task owned by lead-ws2: review.list / review.open confined to ws2.
+	makeTask("e2e-ro-task", providers.AutonomyReadonly, os.Getpid(), "lead-ws2")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, "e2e-ro-task")) })
+	if err := control.Call(context.Background(), review.MethodList, review.ListParams{Repo: repo1}, &notes); err == nil {
+		t.Fatalf("readonly background task bound to ws2 listed ws1 notes: %+v", notes)
+	}
+	if err := control.Call(context.Background(), review.MethodOpen, review.OpenParams{Repo: repo1}, nil); err == nil {
+		t.Fatal("readonly background task bound to ws2 opened ws1 repo1")
+	}
+	notes = nil
+	if err := control.Call(context.Background(), review.MethodList, review.ListParams{CWD: repo2}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note2.ID {
+		t.Fatalf("readonly background task review.list(CWD=repo2) should bind to ws2: err=%v notes=%+v", err, notes)
+	}
+	var openRes review.OpenResult
+	if err := control.Call(context.Background(), review.MethodOpen, review.OpenParams{Repo: repo2}, &openRes); err != nil || openRes.WS != ws2.ID {
+		t.Fatalf("readonly background task review.open(repo2) should bind to ws2: err=%v res=%+v", err, openRes)
+	}
+	_ = os.RemoveAll(filepath.Join(tasksDir, "e2e-ro-task"))
+
+	// 4c. Interactive Agent (os.Getpid() owns lead-ws2) with LOOM_RUN_ID unset AND forged LOOM_TASK_ID:
+	if err := store.Write("lead-ws2", "runtime.json", model.Runtime{
+		LaunchID: "l-ws2", PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Started: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TASK_ID", "forged-unverified-task")
+	if err := control.Call(context.Background(), review.MethodReply, review.ReplyParams{ID: note1.ID, Body: "bypass"}, nil); err == nil {
+		t.Fatal("interactive Agent with unset LOOM_RUN_ID + forged LOOM_TASK_ID replied to cross-workspace note1")
+	}
+	if err := control.Call(context.Background(), review.MethodList, review.ListParams{Repo: repo1}, &notes); err == nil {
+		t.Fatalf("interactive Agent with unset LOOM_RUN_ID + forged LOOM_TASK_ID listed ws1 notes: %+v", notes)
+	}
+	if err := control.Call(context.Background(), review.MethodOpen, review.OpenParams{Repo: repo1}, nil); err == nil {
+		t.Fatal("interactive Agent with unset LOOM_RUN_ID + forged LOOM_TASK_ID opened ws1 repo1")
+	}
+	notes = nil
+	if err := control.Call(context.Background(), review.MethodList, review.ListParams{CWD: repo2}, &notes); err != nil || len(notes) != 1 || notes[0].ID != note2.ID {
+		t.Fatalf("interactive Agent review.list(CWD=repo2) should bind to ws2 (note2): err=%v notes=%+v", err, notes)
+	}
+	_ = ws1
 }

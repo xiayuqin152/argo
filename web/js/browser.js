@@ -71,7 +71,7 @@ const zooms = new HostScopedMap(); // tab id → {level, mode} for tabs the shel
 // retry button; a committed document clears it.
 const loadErrors = new HostScopedMap();
 // FT65-02: tabs whose page the shell released (the `sleeping` event).
-let sleeping = new HostScopedSet();
+const sleeping = new HostScopedSet();
 let historyPopover = null;
 // FT119-01: per tab, what the shell records ({recording, errors, failed}).
 const problems = new Map();
@@ -113,13 +113,32 @@ function showCatalogWarning() {
 let lastMine = null;
 let picking = null; // tab the user is picking an element on (toolbar 选取元素)
 let recording = null;
+// In-flight cross-host stops keyed by `${hostID}\0${ws}\0${tab}` so leaving a
+// recording host frees `recording` immediately while keeping step deletions and
+// tab title for the delayed stop event.
+const stoppingDemos = new Map();
 const pendingDemos = new HostScopedMap(); // host + workspace → unfinished review
 const pendingDemo = () => pendingDemos.get(app.wsId);
+const demoStopKey = (hostID, ws, tab) => `${hostID}\0${ws || ''}\0${tab || ''}`;
 function stopRecording() {
   if (recording && !recording.stopping) {
     recording.stopping = true;
-    nativeBrowser('record', { tab: recording.tab, ws: recording.ws, on: false });
+    const hostID = recording.hostID || workspaceHost || activeHostID();
+    nativeAction({ type: 'browser', hostID, op: 'record', ws: recording.ws, tab: recording.tab, on: false });
   }
+  liveSteps?.close();
+}
+function detachRecording(hostID = null) {
+  if (!recording) return;
+  const recHost = recording.hostID || workspaceHost || activeHostID();
+  if (hostID && recHost !== hostID) return;
+  stopRecording();
+  stoppingDemos.set(demoStopKey(recHost, recording.ws, recording.tab), {
+    deleted: recording.deleted,
+    title: recording.title || '',
+  });
+  if (stoppingDemos.size > 20) stoppingDemos.delete(stoppingDemos.keys().next().value);
+  recording = null;
 }
 // S1 / BUG-08: allow explicit keyboard Tab/Shift+Tab navigation into the
 // address bar while the in-page find bar is open, without weakening the guard
@@ -997,7 +1016,7 @@ class BrowserPane {
     this.lastBarWidth = barWidth;
     this.toolbarDirty = false;
     const cur = this.cur();
-    const rec = recording?.tab === cur?.id && recording?.ws === this.ws;
+    const rec = (!recording?.hostID || recording.hostID === this.hostID) && recording?.tab === cur?.id && recording?.ws === this.ws;
     const plan = M.toolbarPlan({
       width: barWidth, single: this.singleMode === true, native: this.native, recording: !!rec,
       history: histories.get(cur?.id)?.length > 0,
@@ -1342,7 +1361,9 @@ class BrowserPane {
   renderDownloads() {
     // B-07: this workspace's recent downloads, not only the current tab's;
     // each row has the actions its state allows (the shell does them).
-    const rows = M.downloadRows([...downloads.values()], this.ws, { hidden: hiddenDownloads });
+    const dlBucket = typeof downloads.bound === 'function' ? downloads.bound(this.hostID) : downloads;
+    const hiddenSet = typeof hiddenDownloads.bound === 'function' ? hiddenDownloads.bound(this.hostID).get(this.ws) : hiddenDownloads;
+    const rows = M.downloadRows([...dlBucket.values()], this.ws, { hidden: hiddenSet });
     const hidden = !rows.length;
     if (this.downloadBar.hidden !== hidden) this.downloadBar.hidden = hidden;
     if (hidden) {
@@ -1358,7 +1379,7 @@ class BrowserPane {
     this.downloadBar.replaceChildren(...rows.map((r) => h('span.bw-dl', h('span', r.text),
       ...r.actions.map((a) => h('button.btn.dl', { type: 'button', disabled: !!a.disabled || (!can && a.action !== 'clear'),
         title: !can && a.action !== 'clear' ? shellUpgradeToast('下载操作') : a.title || a.label, 'aria-label': `${a.label}：${r.text}`,
-        onclick: () => downloadAction(r.id, a.action, this.cur()) }, a.label)))));
+        onclick: () => downloadAction(r.id, a.action, this.cur(), this.ws, this.hostID) }, a.label)))));
   }
   onTabKey(e) {
     const list = [...this.tabsEl.querySelectorAll('[role=tab]')];
@@ -1644,11 +1665,12 @@ class BrowserPane {
     this.extBtn.disabled = !t && !this.addr.value;
     this.inspectBtn.disabled = !t || !this.native;
     if (!this.native) setHidden(this.inspectBtn, true);
-    const rec = recording?.tab === t?.id && recording?.ws === this.ws;
-    const item = pendingDemos.get(this.ws);
+    const rec = (!recording?.hostID || recording.hostID === this.hostID) && recording?.tab === t?.id && recording?.ws === this.ws;
+    const item = typeof pendingDemos.bound === 'function' ? pendingDemos.bound(this.hostID).get(this.ws) : pendingDemos.get(this.ws);
+    const stopping = !!recording?.stopping && (!recording.hostID || recording.hostID === this.hostID);
     this.bar.classList.toggle('bw-recording', !!rec);
     if (!this.native) setHidden(this.recordBtn, true);
-    this.recordBtn.disabled = !this.native || (!rec && !item && !M.isWebUrl(t?.url)) || !!recording?.stopping || !!item?.delivering || !!item?.reviewing;
+    this.recordBtn.disabled = !this.native || (!rec && !item && !M.isWebUrl(t?.url)) || stopping || !!item?.delivering || !!item?.reviewing;
     const again = item ? (item.edited ? '重试交给 Agent' : '检查演示') : '';
     setText(this.recordBtn, rec ? '● 停止' : again || '●');
     this.recordBtn.setAttribute('aria-pressed', String(!!rec));
@@ -1778,6 +1800,7 @@ class BrowserPane {
     closeHistoryPopover();
     if (typeof closeProblemsPopover === 'function') closeProblemsPopover();
     this.findUI.close(false);
+    if (typeof liveSteps !== 'undefined' && liveSteps?.pane === this.key) liveSteps.close();
     if (recording?.pane === this.key) stopRecording();
     this.disposed = true;
     nativeFocus.delete(this.id);
@@ -1805,6 +1828,7 @@ registerPaneType('browser', {
 // shell stops laying out a native view for a host no longer on screen. The tab
 // catalog stays with the host; the pane comes back with the saved layout.
 export function retireHost(hostID) {
+  if (typeof detachRecording === 'function') detachRecording(hostID);
   const own = bpanes.bound(hostID);
   for (const p of [...own.values()]) p.dispose();
   own.clear();
@@ -2074,12 +2098,18 @@ addClosedSection((close) => {
     h('span.session-time', M.closedAgo(c.closedAt))))));
 });
 // Rows the user cleared (✕): the shell forgets the file, the page the row.
-const hiddenDownloads = new Set();
-function downloadAction(id, action, tab) {
-  if (action === 'clear') hiddenDownloads.add(id);
+const hiddenDownloads = new HostScopedMap(); // host -> (ws -> Set of cleared download ids)
+function downloadAction(id, action, tab, ws = workspace, hostID = workspaceHost || activeHostID()) {
+  if (action === 'clear' && ws) {
+    const byWs = hiddenDownloads.bound(hostID);
+    let set = byWs.get(ws);
+    if (!set) { set = new Set(); byWs.set(ws, set); }
+    set.add(id);
+  }
   if (action === 'agent' || action === 'path') sendingDownloads.set(id, tab?.id || null);
-  if (inShell()) nativeBrowser('download', { id, action });
-  for (const p of bpanes.values()) p.renderDownloads();
+  if (inShell()) nativeBrowser('download', { id, action, ...(ws ? { ws } : {}), ...(hostID ? { hostID } : {}) });
+  const panes = typeof bpanes.bound === 'function' ? bpanes.bound(hostID) : bpanes;
+  for (const p of panes.values()) p.renderDownloads();
 }
 // B-08 / FT42-01: the shell uploaded the file (a local host keeps its path).
 const sendingDownloads = new Map();
@@ -2118,10 +2148,12 @@ function onPick(ev) {
   if (ev.selection && typeof ev.selection.pageRef === 'string') void sendPick(ev.selection);
 }
 function onDemo(ev) {
+  const hostID = ev.hostID || workspaceHost || activeHostID();
+  const onHost = hostID === (workspaceHost || activeHostID());
   if (ev.active) {
-    if (!recording || recording.tab !== ev.tab) {
+    if (!recording || recording.tab !== ev.tab || recording.hostID !== hostID) {
       const pane = findPane(p => p.st.tab === ev.tab && p.ws === ev.ws && p.frame().visible) || findPane(p => p.st.tab === ev.tab && p.ws === ev.ws);
-      recording = { tab: ev.tab, ws: ev.ws, pane: pane?.key, count: 0, target: pickTarget(tabById(ev.tab)), steps: [], deleted: new Set() };
+      recording = { hostID, tab: ev.tab, ws: ev.ws, pane: pane?.key, count: 0, target: pickTarget(tabById(ev.tab)), title: tabById(ev.tab)?.title || '', steps: [], deleted: new Set() };
     }
     recording.count = ev.count || 0;
     // FT127-01: the step just stored, at its index (a merged fill replaces its row).
@@ -2131,24 +2163,34 @@ function onDemo(ev) {
     }
     liveSteps?.paint();
   } else {
-    const target = recording?.target, deleted = recording?.deleted || new Set();
-    recording = null;
-    liveSteps?.close();
+    const sameRec = recording && (!recording.hostID || recording.hostID === hostID) && (!ev.tab || recording.tab === ev.tab);
+    const stopKey = `${hostID}\0${ev.ws || ''}\0${ev.tab || ''}`;
+    const stashed = !sameRec && typeof stoppingDemos !== 'undefined' ? stoppingDemos.get(stopKey) : null;
+    if (stashed) stoppingDemos.delete(stopKey);
+    const target = sameRec ? recording.target : null;
+    const deleted = sameRec ? recording.deleted : (stashed?.deleted || new Set());
+    const title = onHost && ev.ws === app.wsId ? (tabById(ev.tab)?.title || stashed?.title || (sameRec ? recording.title : '') || '') : (stashed?.title || (sameRec ? recording.title : '') || '');
+    if (sameRec) {
+      recording = null;
+      liveSteps?.close();
+    }
     if (ev.demo?.steps?.length) {
       // FT127-01: the steps are reviewed before anything is stored or handed over.
-      pendingDemos.set(ev.ws, { hostID: workspaceHost || activeHostID(), demo: ev.demo, tab: ev.tab, ws: ev.ws, target, deleted, vars: new Map(),
-        name: defaultDemoName(tabById(ev.tab)?.title, ev.demo.url) });
-      void reviewDemo();
-    } else if (ev.demo) toast('演示已结束，没有录到操作');
+      pendingDemos.bound(hostID).set(ev.ws, { hostID, demo: ev.demo, tab: ev.tab, ws: ev.ws, target, deleted, vars: new Map(),
+        name: defaultDemoName(title, ev.demo.url) });
+      if (onHost && hostID === activeHostID() && ev.ws === app.wsId) void reviewDemo();
+    } else if (ev.demo && onHost && hostID === activeHostID() && ev.ws === app.wsId) {
+      toast('演示已结束，没有录到操作');
+    }
   }
-  if (ev.error) toast(ev.error, 'warn');
-  renderAll();
+  if (ev.error && onHost) toast(ev.error, 'warn');
+  if (onHost) renderAll();
 }
 // FT127-01 ②: while recording, the steps so far; a mis-click is deleted here.
 let liveSteps = null;
 function showLiveSteps(pane) {
   liveSteps?.close();
-  if (!recording || recording.pane !== pane.key) return;
+  if (!recording || recording.pane !== pane.key || (recording.hostID && recording.hostID !== pane.hostID)) return;
   const anchor = pane.demoStepsBtn;
   const list = h('ol.bw-history-list.bw-demo-steps');
   const pop = h('div.menu.bw-history-popover.bw-demo-live', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '已录的演示步骤', tabindex: '-1' },
@@ -2178,7 +2220,7 @@ function showLiveSteps(pane) {
     }).filter(Boolean));
     list.scrollTop = list.scrollHeight;
   };
-  liveSteps = { close, paint };
+  liveSteps = { pane: pane.key, close, paint };
   document.body.append(pop);
   paint(); position(); window.addEventListener('resize', position);
   anchor.setAttribute('aria-expanded', 'true');
@@ -2901,7 +2943,13 @@ function onBrowserState(s) {
 }
 function syncWorkspace() {
   if (workspace === app.wsId && workspaceHost === activeHostID()) return;
-  stopRecording();
+  if (typeof liveSteps !== 'undefined') liveSteps?.close();
+  if (workspaceHost && workspaceHost !== activeHostID()) {
+    if (typeof detachRecording === 'function') detachRecording(workspaceHost);
+    else stopRecording();
+  } else {
+    stopRecording();
+  }
   resetBrowserControl();
   sock?.close(); sock = null;
   histories.clear(); zooms.clear(); actionCues.clear(); closeHistoryPopover();
@@ -3112,6 +3160,7 @@ export function onNativeBrowser(ev) {
     return true;
   }
   if (ev.type === 'remoteChooser') return handleRemoteChooser(ev);
+  if (ev.type === 'demo' && !ev.active) { onDemo(ev); return true; }
   if (ev.hostID !== (workspaceHost || activeHostID())) return false;
   if (ev?.type === 'history') {
     if (ev.ws !== workspace) return false;
@@ -3209,7 +3258,9 @@ export function onNativeBrowser(ev) {
     if (ev.ws !== workspace) return false;
     const next = M.sleepingFrom(ev);
     if (!next) return false;
-    sleeping = next;
+    const own = sleeping.bound(ev.hostID || workspaceHost || activeHostID());
+    own.clear();
+    for (const id of next) own.add(id);
     renderAll();
     return true;
   }

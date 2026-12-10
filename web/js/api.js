@@ -482,7 +482,7 @@ export function createApi(hostClient) {
   sendDigest: (body) => req('POST', '/api/digest/send', body || {}),
   setDigestBranch: (repo, branch) => req('PUT', '/api/digest/branch', { repo, branch }),
   perfDiag: (report) => req('POST', '/api/diag/perf', report), // 性能诊断 (perfdiag.js)
-  projects: () => req('GET', '/api/projects'),
+  projects: (options = {}) => req('GET', '/api/projects', undefined, options),
   projectLayout: () => req('GET', '/api/project-layout'),
   setProjectPinned: (id, pinned, beforeId = '') => req('PUT', `/api/projects/${enc(id)}/pin`, { pinned, beforeId }),
   setWorkspacePinned: (id, pinned, beforeId = '') => req('PUT', `/api/workspaces/${enc(id)}/pin`, { pinned, beforeId }),
@@ -505,7 +505,7 @@ export function createApi(hostClient) {
   addWorktreeScanRoot: (project, path) => req('POST', `/api/projects/${enc(project)}/worktrees/scan-roots`, { path }),
   removeWorktreeScanRoot: (project, path) => req('POST', `/api/projects/${enc(project)}/worktrees/scan-roots/remove`, { path }),
   setExternalWorktree: (project, body) => req('POST', `/api/projects/${enc(project)}/worktrees/external`, body),
-  workspaces: () => req('GET', '/api/workspaces'),
+  workspaces: (options = {}) => req('GET', '/api/workspaces', undefined, options),
   createWorkspace: (body) => req('POST', '/api/workspaces', body),
   // POST-only selectedRoot is the canonical Project member identity.
   addProjectRoot: (id, path) => req('POST', `/api/projects/${enc(id)}/roots`, { path }),
@@ -920,6 +920,9 @@ export function createApi(hostClient) {
   // v1.45 automatic continuation: global switch, per-run state and override.
   continueSettings: () => req('GET', '/api/agents/continue/settings'),
   setContinueSettings: (body) => req('PUT', '/api/agents/continue/settings', body),
+  // In-place auto-management of hand-typed Claude/Codex CLIs in plain terminals.
+  autoManageSettings: () => req('GET', '/api/agents/auto-manage/settings'),
+  setAutoManageSettings: (body) => req('PUT', '/api/agents/auto-manage/settings', body),
   // WF-FF: the optional safe fast-forward of a local default branch when a
   // task worktree is created.
   gitSettings: () => req('GET', '/api/git/settings'),

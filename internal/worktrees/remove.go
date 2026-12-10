@@ -472,20 +472,30 @@ func (s *Service) Prune(ctx context.Context, req PruneRequest) (PruneResult, err
 	if err != nil {
 		return PruneResult{}, err
 	}
+	if adopted == nil {
+		adopted = map[string]bool{}
+	}
+	tasks, err := providers.ListTasks()
+	if err != nil {
+		return PruneResult{}, fmt.Errorf("%w：%v", ErrTasksFail, err)
+	}
+	tasksByRepo := map[string][]providers.TaskMeta{}
+	for _, t := range tasks {
+		w := t.Worktree
+		if w == nil {
+			continue
+		}
+		if w.Adopted && w.Path != "" {
+			adopted[paths.Canonical(w.Path)] = true
+		}
+		if w.RemovedAt != nil || w.Repo == "" || w.Path == "" {
+			continue
+		}
+		repoKey := paths.Canonical(w.Repo)
+		tasksByRepo[repoKey] = append(tasksByRepo[repoKey], t)
+	}
 	out := PruneResult{Repos: []PruneRepo{}, Failed: []FailedItem{}, Rescued: []RescuedRef{}}
 	done := map[string]bool{}
-	tasks, tasksErr := providers.ListTasks()
-	tasksByRepo := map[string][]providers.TaskMeta{}
-	if tasksErr == nil {
-		for _, t := range tasks {
-			w := t.Worktree
-			if w == nil || w.RemovedAt != nil || w.Repo == "" {
-				continue
-			}
-			repoKey := paths.Canonical(w.Repo)
-			tasksByRepo[repoKey] = append(tasksByRepo[repoKey], t)
-		}
-	}
 	for _, repo := range repos {
 		item := PruneRepo{Repo: repo.Path, Name: repo.Name, Removed: []string{}}
 		raws, err := listRaw(ctx, repo.Path)
@@ -516,29 +526,43 @@ func (s *Service) Prune(ctx context.Context, req PruneRequest) (PruneResult, err
 		// registration, but its task record still points at a path that no
 		// longer exists. Mark those too so send/--again no longer dead-ends.
 		// This only writes Argo's task metadata, never Git state.
-		if tasksErr != nil {
-			item.Error = strings.TrimSpace(item.Error + "；读取任务记录失败，未补记 removed_at：" + tasksErr.Error())
-		} else {
-			repoKey := paths.Canonical(repo.Path)
-			for _, t := range tasksByRepo[repoKey] {
-				w := t.Worktree
-				key := paths.Canonical(w.Path)
-				if registered[key] || done[key] {
-					continue
-				}
-				if _, err := os.Stat(w.Path); err == nil || !os.IsNotExist(err) {
-					continue // still present (or unreadable: fail closed)
-				}
-				if adopted[key] {
-					done[key] = true
-					out.Failed = append(out.Failed, FailedItem{Path: w.Path, Error: ErrAdopted.Error()})
-					continue
-				}
-				item.Removed = append(item.Removed, w.Path)
+		repoKey := paths.Canonical(repo.Path)
+		for _, t := range tasksByRepo[repoKey] {
+			w := t.Worktree
+			key := paths.Canonical(w.Path)
+			if registered[key] || done[key] {
+				continue
+			}
+			if _, err := os.Lstat(w.Path); !errors.Is(err, os.ErrNotExist) {
+				continue // still present (or unreadable: fail closed)
+			}
+			if adopted[key] {
 				done[key] = true
-				if _, err := providers.MarkWorktreeRemoved(w.Path); err != nil {
-					item.Error = strings.TrimSpace(item.Error + "；标记任务记录失败：" + err.Error())
+				if wanted[key] {
+					out.Failed = append(out.Failed, FailedItem{Path: w.Path, Error: ErrAdopted.Error()})
 				}
+				continue
+			}
+			marked, err := markMissingTaskWorktree(repo.Path, w.Path)
+			done[key] = true
+			if err != nil {
+				if wanted[key] {
+					out.Failed = append(out.Failed, FailedItem{Path: w.Path, Error: err.Error()})
+				} else if item.Error == "" {
+					item.Error = err.Error()
+				} else {
+					item.Error = item.Error + "；" + err.Error()
+				}
+				continue
+			}
+			if !marked {
+				if wanted[key] {
+					out.Failed = append(out.Failed, FailedItem{Path: w.Path, Error: ErrNotStaleRecord.Error()})
+				}
+				continue
+			}
+			if wanted[key] {
+				item.Removed = append(item.Removed, w.Path)
 			}
 		}
 		out.RemovedCount += len(item.Removed)
@@ -553,10 +577,29 @@ func (s *Service) Prune(ctx context.Context, req PruneRequest) (PruneResult, err
 	return out, nil
 }
 
+// markMissingTaskWorktree verifies under repo's mutation lock that path is
+// still absent on disk before recording removed_at on its task metadata.
+// It returns marked=false, err=nil when path reappeared (or could not be
+// confirmed absent) by the time the lock was acquired.
+func markMissingTaskWorktree(repoPath, path string) (bool, error) {
+	unlock, err := providers.LockWorktreeMutation(repoPath)
+	if err != nil {
+		return false, fmt.Errorf("%w：无法锁定工作树变更：%v", ErrTasksFail, err)
+	}
+	defer unlock()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if _, err := providers.MarkWorktreeRemoved(path); err != nil {
+		return false, fmt.Errorf("标记任务记录失败：%w", err)
+	}
+	return true, nil
+}
+
 // pruneOne re-reads one confirmed record under the worktree lock and removes
 // only its own registration. It returns the rescue ref it created, if any.
 func (s *Service) pruneOne(ctx context.Context, project string, repo repoRef, path string, mayRescue bool, adopted map[string]bool) (*RescuedRef, error) {
-	unlock, err := providers.LockWorktreeMutation(path)
+	unlock, err := providers.LockWorktreeMutation(repo.Path)
 	if err != nil {
 		return nil, fmt.Errorf("%w：无法锁定工作树变更：%v", ErrTasksFail, err)
 	}

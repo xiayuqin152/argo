@@ -681,6 +681,7 @@ export async function refreshAgentTerminals() {
         const cache = agentTerminalCache.bound(hostID);
         const prev = cache.get('all');
         const sentEtag = prev?._etag || '';
+        const startedAt = Date.now();
         const res = await apiFor(hostID).allTerminals({ quiet: true, conditional: { etag: sentEtag } });
         if (my !== terminalSeq) return;
         if (res?.notModified) {
@@ -703,6 +704,7 @@ export async function refreshAgentTerminals() {
           continue;
         }
         Object.defineProperty(observed, '_json', { value: nextJson, configurable: true });
+        Object.defineProperty(observed, '_startedAt', { value: startedAt, configurable: true });
         cache.set('all', observed);
         bus.emit('agent-terminals', observed, hostID);
         if (hostFocused(hostID) && treeEl) renderSoon();

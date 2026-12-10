@@ -243,6 +243,7 @@ async function openPage(category = 'appearance', overrides = {}) {
     assert.ok(!init.method || init.method === 'GET', 'no unexpected network writes: ' + url);
     if (r.path === '/api/phone/settings' || r.path === '/api/ui/settings') return response({ agentTools: true, defaults: { agentTools: true } });
     if (r.path === '/api/git/settings') return response({ fastForwardLocalMain: false, defaults: { fastForwardLocalMain: false } });
+    if (r.path === '/api/agents/auto-manage/settings') return response({ enabled: true, defaults: { enabled: true } });
     if (r.path === '/api/channels') return response([]);
     return response({});
   };

@@ -2289,18 +2289,30 @@ type pageBlockEvent struct {
 
 type pageAgentReleasedEvent struct {
 	Type    string   `json:"type"`
+	Run     string   `json:"run,omitempty"`
 	Title   string   `json:"title,omitempty"`
 	Pinned  bool     `json:"pinned"`
 	Command []string `json:"command,omitempty"`
+}
+
+type pageAgentAttachedEvent struct {
+	Type   string          `json:"type"`
+	Run    string          `json:"run,omitempty"`
+	Agent  json.RawMessage `json:"agent,omitempty"`
+	Title  string          `json:"title,omitempty"`
+	Pinned bool            `json:"pinned"`
 }
 
 // pageEvent is the page's form of a ptyd stream event; nil for events the
 // page does not get.
 func pageEvent(ev *ptyd.Event) any {
 	switch ev.Type {
+	case "agent-attached":
+		pinned := ev.Pinned != nil && *ev.Pinned
+		return pageAgentAttachedEvent{Type: "agent-attached", Run: ev.Run, Agent: ev.Agent, Title: ev.Title, Pinned: pinned}
 	case "agent-released":
 		pinned := ev.Pinned != nil && *ev.Pinned
-		return pageAgentReleasedEvent{Type: "agent-released", Title: ev.Title, Pinned: pinned, Command: ev.Command}
+		return pageAgentReleasedEvent{Type: "agent-released", Run: ev.Run, Title: ev.Title, Pinned: pinned, Command: ev.Command}
 	case "exit":
 		code := 0
 		if ev.Code != nil {

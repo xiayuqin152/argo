@@ -58,9 +58,10 @@ test('eventKeyName/specFromEvent 把 keydown 转成注册风格 spec', () => {
   const ev = (code, mods = {}) => ({ code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods });
   assert.equal(specFromEvent(ev('KeyP', { metaKey: true, shiftKey: true }), mac), 'Mod+Shift+P');
   assert.equal(specFromEvent(ev('KeyJ', { ctrlKey: true, metaKey: true }), mac), 'Mod+Ctrl+J');
-  // 非 Mac：Ctrl 是 Mod，Meta 记为 Ctrl（与 commands.js 的平台映射一致）。
+  // 非 Mac：Ctrl 是 Mod，Ctrl+Alt 记为 Mod+Ctrl（与 commands.js/keylabel.js 映射一致），Meta 不可绑定。
   assert.equal(specFromEvent(ev('KeyP', { ctrlKey: true }), linux), 'Mod+P');
-  assert.equal(specFromEvent(ev('KeyP', { metaKey: true }), linux), 'Ctrl+P');
+  assert.equal(specFromEvent(ev('KeyP', { ctrlKey: true, altKey: true }), linux), 'Mod+Ctrl+P');
+  assert.equal(specFromEvent(ev('KeyP', { metaKey: true }), linux), null);
   assert.equal(specFromEvent(ev('KeyP', { shiftKey: true }), mac), null, '纯 Shift 不产生 spec');
   assert.equal(specFromEvent(ev('ShiftLeft', { shiftKey: true }), mac), null, '只按修饰键继续等');
 });
@@ -82,15 +83,15 @@ test('标点主键在捕获、解析、校验、冲突改派及存储往返中�
         const commands = [{ id: 'owner', defaultSpecs: [spec] }, { id: 'target', defaultSpecs: [] }];
         const overrides = normalizeOverrides(JSON.parse(JSON.stringify({ target: spec })), ['owner', 'target']);
         assert.equal(overrides.get('target'), spec, '存储往返不丢标点覆盖');
-        assert.deepEqual(findConflicts(commands, overrides, mac).get(`mod+${key}`), ['owner', 'target']);
+        assert.deepEqual(findConflicts(commands, overrides, mac).get(canonicalSpec(spec, mac)), ['owner', 'target']);
         const alias = `Mod+Ctrl+${code}`;
         if (!mac) {
-          assert.deepEqual(findConflicts(commands, new Map([['target', alias]]), mac).get(`mod+ctrl+${key}`), ['owner', 'target'], '终端别名参与冲突检测');
+          assert.deepEqual(findConflicts(commands, new Map([['target', alias]]), mac).get(`ctrl+alt+${key}`), ['owner', 'target'], '终端别名参与冲突检测');
         }
         const plan = planReassign(commands, new Map(), 'target', `Mod+${code}`, mac);
         assert.deepEqual(plan.conflicts, [{ id: 'owner', title: 'owner' }]);
-        assert.equal(plan.next.get('owner'), mac ? null : `Mod+Ctrl+${key}`, '原命令让出主键，保留独立的终端别名');
-        if (mac) assert.equal(findConflicts(commands, plan.next, mac).size, 0);
+        assert.equal(plan.next.get('owner'), null, '原命令让出主键及其非 Mac 终端别名');
+        assert.equal(findConflicts(commands, plan.next, mac).size, 0);
         const own = planReassign(commands, new Map([['owner', 'Mod+Y']]), 'owner', spec, mac);
         assert.deepEqual(own.conflicts, [], '默认键可以重新捕获并设回');
         assert.deepEqual(effectiveSpecs([spec], own.next.get('owner'), mac), effectiveSpecs([spec], undefined, mac));
@@ -147,9 +148,11 @@ test('findConflicts 报出多命令占用的同一规范键', () => {
 
 test('findConflicts 非 Mac 把终端别名也算进冲突口径', () => {
   const base = [{ id: 'x', defaultSpecs: ['Mod+K'] }, { id: 'y', defaultSpecs: [] }];
-  // y 绑 Mod+Ctrl+K：x 的非 Mac 别名正好是它。
+  // y 绑 Mod+Ctrl+K 或 Mod+Alt+K：x 的非 Mac 别名与它们同为 ctrl+alt+k。
   const conflicts = findConflicts(base, new Map([['y', 'Mod+Ctrl+K']]), linux);
-  assert.deepEqual(conflicts.get('mod+ctrl+k'), ['x', 'y']);
+  assert.deepEqual(conflicts.get('ctrl+alt+k'), ['x', 'y']);
+  const altConflicts = findConflicts(base, new Map([['y', 'Mod+Alt+K']]), linux);
+  assert.deepEqual(altConflicts.get('ctrl+alt+k'), ['x', 'y']);
 });
 
 test('planReassign 空闲键直接生效，占用键给出冲突并让占用者让出', () => {

@@ -113,15 +113,44 @@ func (s *Service) RegisterControl(c *control.Server) {
 		if !ValidNoteID(p.ID) {
 			return nil, usage("讨论串 id 不合法：" + p.ID)
 		}
+		scopeRun := firstNonEmpty(req.Run, req.TaskRun)
+		ws, bound, err := s.runWorkspace(scopeRun)
+		if err != nil {
+			return nil, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
+		}
+		n, err := s.Notes.Get(p.ID)
+		if err != nil {
+			return nil, asControl(err)
+		}
+		if bound {
+			if noteInWS(ws, n) != nil {
+				return nil, &control.Error{Msg: "讨论串不存在或不在当前工作区内", Code: control.CodeFailed}
+			}
+		} else {
+			list, lerr := s.WS.List()
+			if lerr != nil {
+				return nil, &control.Error{Msg: lerr.Error(), Code: control.CodeFailed}
+			}
+			found := false
+			for _, cand := range list {
+				if noteInWS(cand, n) == nil {
+					ws, found = cand, true
+					break
+				}
+			}
+			if !found {
+				return nil, &control.Error{Msg: "讨论串不存在或不在任何 Argo 工作区内", Code: control.CodeFailed}
+			}
+		}
 		author := AgentAuthor(req.Run)
 		if req.Run == "" {
 			author = "agent:unknown"
 		}
-		n, err := s.Notes.Reply(p.ID, author, cliName(req.Run), p.Body)
+		n, err = s.Notes.Reply(p.ID, author, cliName(req.Run), p.Body)
 		if err != nil {
 			return nil, asControl(err)
 		}
-		s.notify("", n.Repo, n.ID, "replied")
+		s.notify(ws.ID, n.Repo, n.ID, "replied")
 		if req.Run != "" && s.OnAgentReply != nil {
 			s.OnAgentReply(req.Run, n)
 		}
@@ -136,7 +165,7 @@ func (s *Service) RegisterControl(c *control.Server) {
 		if path == "" {
 			path = p.CWD
 		}
-		ws, top, err := s.findWorkspace(req.Run, path)
+		ws, top, err := s.findWorkspace(firstNonEmpty(req.Run, req.TaskRun), path)
 		if err != nil {
 			return nil, usage(err.Error())
 		}
@@ -154,6 +183,7 @@ func (s *Service) RegisterControl(c *control.Server) {
 }
 
 func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams) (OpenResult, error) {
+	scopeRun := firstNonEmpty(req.Run, req.TaskRun)
 	path := p.Repo
 	if path == "" {
 		path = p.CWD
@@ -163,20 +193,35 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 		if err != nil {
 			return OpenResult{}, err
 		}
-		ws, top, err := s.findWorkspace(req.Run, path)
-		if err != nil && p.Repo != "" {
-			return OpenResult{}, usage(err.Error())
-		}
-		if err != nil { // cwd outside every workspace: match in the run's or the first workspace
-			list, lerr := s.WS.List()
-			if lerr != nil || len(list) == 0 {
-				return OpenResult{}, usage(err.Error())
-			}
-			ws, top = list[0], ""
+		ws, bound, err := s.runWorkspace(scopeRun)
+		if err != nil {
+			return OpenResult{}, &control.Error{Msg: err.Error(), Code: control.CodeFailed}
 		}
 		repo := ""
-		if p.Repo != "" {
-			repo = top
+		if bound {
+			if p.Repo != "" {
+				top, err := repoIn(ws, p.Repo)
+				if err != nil {
+					return OpenResult{}, usage("该路径不在 Agent 所属的 Argo 工作区内：" + p.Repo)
+				}
+				repo = top
+			}
+		} else {
+			var top string
+			ws, top, err = s.findWorkspace("", path)
+			if err != nil && p.Repo != "" {
+				return OpenResult{}, usage(err.Error())
+			}
+			if err != nil { // cwd outside every workspace: unbound caller falls back to the first workspace
+				list, lerr := s.WS.List()
+				if lerr != nil || len(list) == 0 {
+					return OpenResult{}, usage(err.Error())
+				}
+				ws, top = list[0], ""
+			}
+			if p.Repo != "" {
+				repo = top
+			}
 		}
 		mr, err := s.openMR(ctx, ws, ref, repo, p.Fetch)
 		if err != nil {
@@ -188,7 +233,7 @@ func (s *Service) ctlOpen(ctx context.Context, req control.Request, p OpenParams
 		}
 		return OpenResult{WS: ws.ID, Repo: mr.Repo, Spec: mr.Spec, MR: ref.URL, NeedFetch: mr.NeedFetch}, nil
 	}
-	ws, top, err := s.findWorkspace(req.Run, path)
+	ws, top, err := s.findWorkspace(scopeRun, path)
 	if err != nil {
 		return OpenResult{}, usage(err.Error())
 	}

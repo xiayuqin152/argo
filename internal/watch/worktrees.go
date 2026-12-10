@@ -68,9 +68,12 @@ func (h *Hub) WatchWorktrees(commons []string) error {
 		}
 	}
 	for c := range want {
-		if h.wt[c] == nil {
-			w := &wtWatch{common: c}
+		w := h.wt[c]
+		if w == nil {
+			w = &wtWatch{common: c}
 			h.wt[c] = w
+		}
+		if w.dir == "" || w.dir == w.common {
 			h.attachWtLocked(w)
 		}
 	}
@@ -91,40 +94,58 @@ func (h *Hub) WorktreeWatches() map[string]string {
 // attachWtLocked watches common/worktrees when it exists, else common.
 func (h *Hub) attachWtLocked(w *wtWatch) {
 	want := worktreesDir(w.common)
-	if info, err := os.Stat(want); err != nil || !info.IsDir() {
-		want = w.common
+	if info, err := os.Stat(want); err == nil && info.IsDir() {
+		if h.setWtDirLocked(w, want) {
+			return
+		}
 	}
-	h.setWtDirLocked(w, want)
+	h.setWtDirLocked(w, w.common)
 }
 
-func (h *Hub) setWtDirLocked(w *wtWatch, dir string) {
+func (h *Hub) setWtDirLocked(w *wtWatch, dir string) bool {
 	if w.dir == dir {
-		return
+		return true
 	}
-	if old := w.dir; old != "" {
-		delete(h.wtDirs, old)
-		w.dir = ""
-		if !h.sharedLocked(old) {
-			h.fs.Remove(old) // fails harmlessly for directories already gone
-		}
-	}
+	old := w.dir
 	if dir == "" {
-		return
+		if old != "" {
+			if h.wtDirs[old] == w {
+				delete(h.wtDirs, old)
+			}
+			w.dir = ""
+			if !h.sharedLocked(old) && h.wtDirs[old] == nil {
+				_ = h.fs.Remove(old) // fails harmlessly for directories already gone
+			}
+		}
+		return true
 	}
 	if !h.sharedLocked(dir) && h.wtDirs[dir] == nil {
-		if h.watchedLocked() >= MaxWatches {
+		freed := 0
+		if old != "" && h.wtDirs[old] == w && !h.sharedLocked(old) {
+			freed = 1
+		}
+		if h.watchedLocked()-freed >= MaxWatches {
 			log.Printf("watch %s: 目录监听数量已达上限", dir)
-			return
+			return false
 		}
 		if err := h.fs.Add(dir); err != nil {
-			if !errors.Is(err, fsnotify.ErrClosed) {
+			if !errors.Is(err, fsnotify.ErrClosed) && !errors.Is(err, os.ErrNotExist) {
 				log.Printf("watch %s: %v", dir, err)
 			}
-			return
+			return false
+		}
+	}
+	if old != "" {
+		if h.wtDirs[old] == w {
+			delete(h.wtDirs, old)
+		}
+		if !h.sharedLocked(old) && h.wtDirs[old] == nil {
+			_ = h.fs.Remove(old) // fails harmlessly for directories already gone
 		}
 	}
 	h.wtDirs[dir] = w
 	w.dir = dir
+	return true
 }
 
 // sharedLocked reports whether a root's recursive or git watch owns dir.
@@ -136,7 +157,7 @@ func (h *Hub) sharedLocked(dir string) bool {
 
 // handleWorktreesLocked reacts to an event in or on a worktree list watch and
 // returns any wtWatch whose watched directory needs to be re-attached under fsMu.
-func (h *Hub) handleWorktreesLocked(ev fsnotify.Event, dir, base string) []*wtWatch {
+func (h *Hub) handleWorktreesLocked(ev fsnotify.Event, dir, base string, toRemove *[]string) []*wtWatch {
 	var reattach []*wtWatch
 	if w := h.wtDirs[dir]; w != nil {
 		if dir == w.common {
@@ -149,8 +170,15 @@ func (h *Hub) handleWorktreesLocked(ev fsnotify.Event, dir, base string) []*wtWa
 			h.worktreesChangedLocked(w)
 		}
 	}
-	// The list directory itself went away (prune of the last worktree).
-	if w := h.wtDirs[ev.Name]; w != nil && ev.Name != w.common && (ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename)) {
+	// The list directory (or common dir) itself went away (e.g. prune of the
+	// last worktree, or delete/recreate). Clear w.dir immediately so
+	// reattachWorktrees always re-registers the new inode with h.fs.Add.
+	if w := h.wtDirs[ev.Name]; w != nil && (ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename)) {
+		delete(h.wtDirs, w.dir)
+		w.dir = ""
+		if !h.sharedLocked(ev.Name) {
+			*toRemove = append(*toRemove, ev.Name)
+		}
 		reattach = append(reattach, w)
 		h.worktreesChangedLocked(w)
 	}

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +63,14 @@ func SettingsPath(run string) (string, error) {
 // launch environment names it (SettingsEnv) so a wrapper can merge it into
 // the settings it renders. cli is the command as the profile names it.
 func LaunchArgs(m model.Manifest, executable, cli string, skipDangerous bool, environ ...[]string) ([]string, error) {
+	return LaunchArgsWithUserArgs(m, executable, cli, skipDangerous, nil, environ...)
+}
+
+// LaunchArgsWithUserArgs is LaunchArgs with additional user-typed CLI arguments
+// checked alongside m.Profile.Args so a user-supplied --settings cleanly omits
+// Argo's --settings flag while still writing statusline-settings.json for
+// LOOM_STATUSLINE_SETTINGS.
+func LaunchArgsWithUserArgs(m model.Manifest, executable, cli string, skipDangerous bool, userArgs []string, environ ...[]string) ([]string, error) {
 	if m.Profile.Engine != "claude" {
 		return nil, nil
 	}
@@ -91,10 +98,31 @@ func LaunchArgs(m model.Manifest, executable, cli string, skipDangerous bool, en
 	if m.Profile.Path != "" {
 		target = m.Profile.Path
 	}
-	if ownsSettings(target, m.Profile.Args, environ...) {
+	checkArgs := m.Profile.Args
+	if len(userArgs) > 0 {
+		// Scan profile args and user args before "--" independently so a "--"
+		// inside profile args never hides a user-typed --settings flag.
+		if hasSettingsFlag(m.Profile.Args) || hasSettingsFlag(userArgs) {
+			return nil, nil
+		}
+		checkArgs = nil
+	}
+	if ownsSettings(target, checkArgs, environ...) {
 		return nil, nil
 	}
 	return []string{"--settings", filepath.Join(dir, settingsFile)}, nil
+}
+
+func hasSettingsFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--settings" || strings.HasPrefix(a, "--settings=") {
+			return true
+		}
+	}
+	return false
 }
 
 // ownsSettings reports that a launch must not get Loom's --settings: the
@@ -102,7 +130,7 @@ func LaunchArgs(m model.Manifest, executable, cli string, skipDangerous bool, en
 // CLI cannot be read to tell. Claude Code itself (a native binary, or its
 // node entry script) does not.
 func ownsSettings(cli string, args []string, environ ...[]string) bool {
-	if slices.ContainsFunc(args, func(a string) bool { return a == "--settings" || strings.HasPrefix(a, "--settings=") }) {
+	if hasSettingsFlag(args) {
 		return true
 	}
 	path, err := lookPathInEnv(cli, environ...)

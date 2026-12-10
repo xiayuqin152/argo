@@ -15,12 +15,20 @@ func TestCodexToolContextKeepsSelectedProfileAndOverrideInstructions(t *testing.
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		args []string
-		want string
+		args  []string
+		extra []string
+		want  string
 	}{
-		{nil, "global rules"}, {[]string{"-p", "work"}, "profile rules"}, {[]string{"--profile=work", "-c", `developer_instructions="override rules"`}, "override rules"},
+		{nil, nil, "global rules"},
+		{[]string{"-p", "work"}, nil, "profile rules"},
+		{[]string{"-pwork"}, nil, "profile rules"},
+		{[]string{"--profile=work", "-c", `developer_instructions="override rules"`}, nil, "override rules"},
+		{[]string{`-cdeveloper_instructions="short override"`}, nil, "short override"},
+		{nil, []string{"resume", "-p", "work", "sess-1"}, "profile rules"},
+		{nil, []string{"fork", "-p", "work", "sess-1"}, "profile rules"},
+		{nil, []string{"resume", "--", "-p", "work"}, "global rules"},
 	} {
-		args, err := appendCodexInstructions(tc.args, home, "Argo context")
+		args, err := appendCodexInstructionsWithExtra(tc.args, tc.extra, home, "Argo context")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -29,7 +37,7 @@ func TestCodexToolContextKeepsSelectedProfileAndOverrideInstructions(t *testing.
 			t.Fatal(err)
 		}
 		if value["developer_instructions"] != tc.want+"\n\nArgo context" {
-			t.Fatalf("instruction text: %+v", value)
+			t.Fatalf("args=%v extra=%v instruction text: %+v (want %q)", tc.args, tc.extra, value, tc.want)
 		}
 	}
 	unchanged, err := os.ReadFile(file)

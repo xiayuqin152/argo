@@ -525,22 +525,30 @@ final class AppUpdateCenter {
             showConflict(offers)
             return
         }
+        guard flow.apply(.confirmationStarted), let offer = flow.pendingOffer else { return }
         // FT146-02: while waiting, the row lists who is still waited for;
         // 「现在更新」 goes on to the confirmation, 「取消提醒」 ends the wait.
-        if let watch = idleWatch, let offer = flow.pendingOffer, idleWatchOffer == IdleWatchOfferKey(offer) {
+        // Transitioning to `.confirming` before running the blocking modal keeps
+        // `.common`-mode timer ticks, connection changes, and duplicate menu
+        // clicks from re-entering or replacing the offer while waiting.
+        if let watch = idleWatch, idleWatchOffer == IdleWatchOfferKey(offer) {
             switch askWhileWaiting(watch.remaining(agentHosts(next: offer.manifest.remoteLoomd))) {
-            case .now: break
+            case .now:
+                break
             case .cancelReminder:
                 idleWatch = nil
                 idleReady = false
                 idleWatchOffer = nil
+                flow.apply(.cancelled)
                 onChange?()
                 return
             case .keepWaiting:
+                flow.apply(.cancelled)
+                onChange?()
+                agentsChanged()
                 return
             }
         }
-        guard flow.apply(.confirmationStarted), let offer = flow.pendingOffer else { return }
         // Acting on the offer ends a pending reminder; 「提醒我」 arms a new one.
         idleWatch = nil
         idleReady = false

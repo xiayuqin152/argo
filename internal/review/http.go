@@ -909,6 +909,21 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 	if err != nil {
 		return res, err
 	}
+	// Every note is checked before the first write: one note off the MR's
+	// versions, outdated or already published refuses the whole review.
+	allPos := make([]Position, len(notes))
+	var checkCache mrCheckCache
+	for i, n := range notes {
+		if n.MR != nil && n.MR.Published {
+			return res, invalid("评论 %s 已发布到 MR，不能重复发布", noteWhere(n))
+		}
+		if n.Outdated {
+			return res, invalid("评论 %s 已过时（代码已改动），不能发布到 MR", noteWhere(n))
+		}
+		if allPos[i], err = checkNoteOnMRCached(ctx, n, ref, info, &checkCache); err != nil {
+			return res, err
+		}
+	}
 	list, err := b.List(ctx, ref)
 	if err != nil {
 		return res, err
@@ -917,11 +932,27 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 	for _, d := range list.Drafts {
 		onMR[d.ID] = true
 	}
+	known := map[string]bool{}
+	for _, n := range notes {
+		if n.MR != nil && n.MR.DraftID != "" {
+			known[n.MR.DraftID] = true
+		}
+	}
+	foreign := 0
+	for id := range onMR {
+		if !known[id] {
+			foreign++
+		}
+	}
+	if foreign > 0 {
+		return res, conflict("MR 上有 %d 条不在这次列表里的草稿（例如在 Codebase 网页上写的），提交会把它们一起公开；请先在 Codebase 上发布或删除它们", foreign)
+	}
 	// Settle drafts an earlier review left with an unknown outcome (BG1-07):
 	// still on the MR: removed and drafted again below; shown as a posted
 	// comment: it was published; neither: it is gone, so it is sent again.
 	var batch []Note
-	for _, n := range notes {
+	var batchPos []Position
+	for i, n := range notes {
 		if n.MR != nil && n.MR.DraftID != "" {
 			id := n.MR.DraftID
 			switch {
@@ -931,52 +962,42 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 				}
 				delete(onMR, id)
 			case posted(b, list, n):
-				s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" })
+				if _, err := s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" }); err != nil {
+					return res, err
+				}
 				res.Already = append(res.Already, n.ID)
 				continue
 			}
-			s.Notes.SetMR(n.ID, func(m *MRLink) { m.Draft, m.DraftID = false, "" })
+			if _, err := s.Notes.SetMR(n.ID, func(m *MRLink) { m.Draft, m.DraftID = false, "" }); err != nil {
+				return res, err
+			}
 			n.MR.Draft, n.MR.DraftID = false, ""
 		}
 		batch = append(batch, n)
-	}
-	if len(onMR) > 0 {
-		return res, conflict("MR 上有 %d 条不在这次列表里的草稿（例如在 Codebase 网页上写的），提交会把它们一起公开；请先在 Codebase 上发布或删除它们", len(onMR))
-	}
-	// Every note is checked before the first write: one note off the MR's
-	// versions, outdated or already published refuses the whole review.
-	pos := make([]Position, len(batch))
-	var checkCache mrCheckCache
-	for i, n := range batch {
-		if n.MR != nil && n.MR.Published {
-			return res, invalid("评论 %s 已发布到 MR，不能重复发布", noteWhere(n))
-		}
-		if n.Outdated {
-			return res, invalid("评论 %s 已过时（代码已改动），不能发布到 MR", noteWhere(n))
-		}
-		if pos[i], err = checkNoteOnMRCached(ctx, n, ref, info, &checkCache); err != nil {
-			return res, err
-		}
+		batchPos = append(batchPos, allPos[i])
 	}
 	if len(batch) == 0 {
 		return res, nil
 	}
 	drafted := map[string]string{} // note id → draft id
-	keep := func(note, draft string) {
+	keep := func(note, draft string) error {
 		drafted[note] = draft
-		s.Notes.SetMR(note, func(m *MRLink) { m.URL, m.Head, m.Draft, m.DraftID = ref.URL, info.HeadCommit, true, draft })
+		_, err := s.Notes.SetMR(note, func(m *MRLink) { m.URL, m.Head, m.Draft, m.DraftID = ref.URL, info.HeadCommit, true, draft })
+		return err
 	}
 	// rollback removes this review's drafts; a draft the host did not
 	// confirm removing keeps its id on the note for the next submit.
 	rollback := func() {
 		for note, id := range drafted {
 			if b.DeleteDraft(ctx, ref, id) == nil {
-				s.Notes.SetMR(note, func(m *MRLink) { m.Draft, m.DraftID = false, "" })
+				if _, err := s.Notes.SetMR(note, func(m *MRLink) { m.Draft, m.DraftID = false, "" }); err != nil {
+					log.Printf("review: clear draft %s for %s: %v", id, note, err)
+				}
 			}
 		}
 	}
 	for i, n := range batch {
-		id, err := b.Draft(ctx, ref, n.Messages[0].Body, pos[i])
+		id, err := b.Draft(ctx, ref, n.Messages[0].Body, batchPos[i])
 		if err != nil {
 			// The draft may exist although the call failed: adopt it by its
 			// text so the rollback removes it too.
@@ -988,7 +1009,9 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 				}
 				for _, d := range l.Drafts {
 					if d.Body == body && !draftIDs[d.ID] {
-						keep(n.ID, d.ID)
+						if kerr := keep(n.ID, d.ID); kerr != nil {
+							log.Printf("review: save adopted draft %s for %s: %v", d.ID, n.ID, kerr)
+						}
 						break
 					}
 				}
@@ -996,7 +1019,10 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 			rollback()
 			return res, err
 		}
-		keep(n.ID, id)
+		if err := keep(n.ID, id); err != nil {
+			rollback()
+			return res, err
+		}
 	}
 	if err := s.checkDrafts(ctx, b, ref, info.HeadCommit, drafted); err != nil {
 		rollback()
@@ -1005,9 +1031,19 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 	if pubErr := b.Publish(ctx, ref, req.Body); pubErr != nil {
 		return res, s.afterPublishError(ctx, b, ref, batch, drafted, pubErr, &res)
 	}
+	var saveErr error
 	for _, n := range batch {
-		s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" })
+		if _, err := s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" }); err != nil {
+			log.Printf("review: mark published %s: %v", n.ID, err)
+			if saveErr == nil {
+				saveErr = err
+			}
+			continue
+		}
 		res.Published = append(res.Published, n.ID)
+	}
+	if saveErr != nil {
+		return res, fmt.Errorf("评论已发布到 MR，但保存本地发布状态失败：%w", saveErr)
 	}
 	return res, nil
 }
@@ -1030,10 +1066,16 @@ func (s *Service) afterPublishError(ctx context.Context, b MRBackend, ref MRRef,
 		switch {
 		case still[id]:
 			if b.DeleteDraft(ctx, ref, id) == nil {
-				s.Notes.SetMR(n.ID, func(m *MRLink) { m.Draft, m.DraftID = false, "" })
+				if _, err := s.Notes.SetMR(n.ID, func(m *MRLink) { m.Draft, m.DraftID = false, "" }); err != nil {
+					log.Printf("review: clear draft %s for %s: %v", id, n.ID, err)
+				}
 			}
 		case posted(b, l, n):
-			s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" })
+			if _, err := s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" }); err != nil {
+				log.Printf("review: mark published %s: %v", n.ID, err)
+				unknown++
+				continue
+			}
 			res.Published = append(res.Published, n.ID)
 		default:
 			unknown++

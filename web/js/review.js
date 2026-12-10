@@ -13,7 +13,7 @@
 import { h, icon, bus, cliLabel, store, asset, ensureStylesheet, stamp } from './util.js';
 import { api, apiFor } from './api.js';
 import { app, loadProfiles, focusRef, stillFocused } from './state.js';
-import { activeSlot } from './host-storage.js';
+import { storageSlot } from './host-storage.js';
 import { noRepoToast } from './repo-hint.js';
 import { register, run as runCommand, get as getCommand, commandSource } from './commands.js';
 import { modal, toast, toastError, confirmDialog } from './ui.js';
@@ -196,47 +196,52 @@ const reviewTargetContext = (a) => a.run ? contextOfRun(a.run) : a.context || co
 bus.on('agent-review', ({ run } = {}) => {
   if (typeof run === 'string' && run) reviewAgent(run, app.ui.ctx);
 });
-// FT87-01: a commit of the drawer's 提交 list, refs mode against its parent,
-// in the run's checkout.
-bus.on('commit-review', ({ ctx, repo, base, head } = {}) => {
-  if (!ctx || typeof repo !== 'string' || !repo) return;
-  openReview(ctx, { mode: 'refs', repo, base, head });
+bus.on('commit-review', ({ ctx, repo, base, head, dir, commit } = {}) => {
+  // FT87-01: a commit of the drawer's 提交 list, refs mode against its parent,
+  // in the run's checkout.
+  if (ctx && typeof repo === 'string' && repo && !commit) {
+    openReview(ctx, { mode: 'refs', repo, base, head });
+    return;
+  }
+  // 「审阅这个提交」 from a commit link (FT80-01) or rescued worktree: refs mode
+  // <sha>^ → <sha> in the context's git root holding dir, or commit.repo (FT175-01).
+  if (commit && typeof commit === 'object') {
+    const resolved = commit.repo || gitRoots(ctx).filter((r) => dir === r || dir?.startsWith(r.replace(/\/+$/, '') + '/')).sort((a, b) => b.length - a.length)[0];
+    if (!resolved) { toast('这个提交所在的仓库不在当前上下文里', 'warn'); return; }
+    openReview(ctx, { mode: 'refs', base: commit.base, head: commit.sha, repo: resolved });
+    return;
+  }
+  // FT33-03: a pane-head commit notice opens that commit against its parent.
+  if (typeof commit === 'string' && /^[0-9a-f]{7,40}$/.test(commit)) {
+    openReview(app.ui.ctx, { mode: 'refs', base: `${commit}^`, head: commit, repo });
+  }
 });
 
-// 「审阅这个提交」 from a commit link (FT80-01): refs mode <sha>^ → <sha> in
-// the context's git root holding the directory the commit was shown for.
-// FT175-01: a commit loomd found in one of an Agent's repositories (the
-// pane's directory is in none) names that checkout.
-bus.on('commit-review', ({ ctx, dir, commit } = {}) => {
-  if (!commit) return; // the drawer's {repo, base, head} form, handled above
-  const repo = commit.repo || gitRoots(ctx).filter((r) => dir === r || dir?.startsWith(r.replace(/\/+$/, '') + '/')).sort((a, b) => b.length - a.length)[0];
-  if (!repo) { toast('这个提交所在的仓库不在当前上下文里', 'warn'); return; }
-  openReview(ctx, { mode: 'refs', base: commit.base, head: commit.sha, repo });
-});
-
-// FT33-03: a pane-head commit notice opens that commit against its parent.
-bus.on('commit-review', ({ repo, commit } = {}) => {
-  if (typeof commit === 'string' && /^[0-9a-f]{7,40}$/.test(commit)) openReview(app.ui.ctx, { mode: 'refs', base: `${commit}^`, head: commit, repo });
-});
-
-const LAST = () => activeSlot('loom.review.last'); // {mode, base, head}
-function repoSelect(ctx, id) {
-  const roots = gitRoots(ctx);
+const lastSlotOf = (hostID) => storageSlot('loom.review.last', hostID); // {mode, base, head}
+function repoSelect(roots, nameOf, id) {
   if (roots.length < 2) return null;
   return h('select.text', { id, 'aria-label': '仓库' },
     h('option', { value: '' }, `全部 ${roots.length} 个仓库（按仓库分组）`),
-    roots.map((p) => h('option', { value: p }, rootName(p))));
+    roots.map((p) => h('option', { value: p }, nameOf(p))));
 }
 export async function compareDialog(ctx = app.ui.ctx) {
   ensureStylesheet('review', asset('/css/review.css'));
-  if (!ctx || !gitRoots(ctx).length) { noRepoToast('这个上下文没有 git 仓库'); return false; }
-  const last = store.get(LAST(), {}) || {};
+  const origin = focusRef();
+  const hostApi = apiFor(origin.hostID);
+  const originRoots = gitRoots(ctx);
+  if (!ctx || !originRoots.length) { noRepoToast('这个上下文没有 git 仓库'); return false; }
+  const originNames = new Map(originRoots.map((p) => [p, rootName(p)]));
+  const originRootName = (p) => originNames.get(p) || p;
+  const taskCtx = isTaskCtx(ctx);
+  const originSingleRepo = originRoots.length === 1 ? originRoots[0] : undefined;
+  const lastSlot = lastSlotOf(origin.hostID);
+  const last = store.get(lastSlot, {}) || {};
   let mode = last.mode === 'refs' ? 'refs' : 'branch';
-  const defaultBase = isTaskCtx(ctx) ? '默认任务创建时的基线提交' : '默认 origin/HEAD 指向的分支';
+  const defaultBase = taskCtx ? '默认任务创建时的基线提交' : '默认 origin/HEAD 指向的分支';
   const base = h('input.text.code', { id: 'rv-base', 'aria-describedby': 'rv-cmp-err', spellcheck: 'false', autocomplete: 'off', value: typeof last.base === 'string' ? last.base : '', placeholder: defaultBase });
   const head = h('input.text.code', { id: 'rv-head', 'aria-describedby': 'rv-cmp-err', spellcheck: 'false', autocomplete: 'off', value: typeof last.head === 'string' ? last.head : '', placeholder: '分支、提交或标签' });
   const headRow = h('div.form-row', h('label', { for: 'rv-head' }, '对比（head）'), head);
-  const repo = repoSelect(ctx, 'rv-repo');
+  const repo = repoSelect(originRoots, originRootName, 'rv-repo');
   // WF-13: optional fetch of the remote branches this comparison names.
   const fetchFirst = h('input', { type: 'checkbox', id: 'rv-fetch', checked: last.fetch === true ? true : undefined });
   const status = h('div.hint', { role: 'status', 'aria-live': 'polite' });
@@ -246,8 +251,7 @@ export async function compareDialog(ctx = app.ui.ctx) {
   // FT71-01: an empty base is each repository's default (a task worktree's
   // own base first); the placeholder names it once loomd answered.
   const defaults = new Map();
-  const roots = gitRoots(ctx);
-  const hint = () => F.baseHint((repo?.value ? [repo.value] : roots).map((p) => ({ name: rootName(p), info: defaults.get(p) || null })), defaultBase);
+  const hint = () => F.baseHint((repo?.value ? [repo.value] : originRoots).map((p) => ({ name: originRootName(p), info: defaults.get(p) || null })), defaultBase);
   const sync = () => {
     headRow.hidden = mode !== 'refs'; err.textContent = '';
     const h1 = hint();
@@ -256,17 +260,34 @@ export async function compareDialog(ctx = app.ui.ctx) {
   };
   sync();
   repo?.addEventListener('change', sync);
-  const wsId = app.wsId;
-  Promise.all(roots.map((p) => api.reviewDefaultBase(wsId, p).then((d) => defaults.set(p, d), () => {}))).then(() => { if (base.isConnected) sync(); });
+  Promise.all(originRoots.map((p) => hostApi.reviewDefaultBase(origin.wsID, p).then((d) => defaults.set(p, d), () => {}))).then(() => { if (base.isConnected && stillFocused(origin)) sync(); });
   const { name, sub } = contextLabel(app.ws, ctx);
+  const titleLabel = `${name}${sub ? ' · ' + sub : ''}`;
+  let dlgCtl = null;
+  const leave = () => { if (!stillFocused(origin) && (!busy || !dlgCtl?.background)) dlgCtl?.close(null); };
+  const offHost = bus.on('host', leave), offWorkspace = bus.on('workspace', leave);
+  let cleaned = false;
+  const cleanup = () => { if (cleaned) return; cleaned = true; offHost?.(); offWorkspace?.(); };
   // After 「打开对比」; also onLate when the user chose 「后台继续」 during 「先 fetch」 (FT54-03).
-  const open = (ok) => {
+  const open = (ok, { background = false } = {}) => {
     if (!ok) return;
-    store.set(LAST(), { mode: ok.mode, base: ok.base.trim(), head: ok.head.trim(), fetch: fetchFirst.checked });
-    openReview(ctx, ok.mode === 'branch' && !ok.base.trim() ? { ...ok, baseLabel: hint().label } : ok);
+    store.set(lastSlot, { mode: ok.mode, base: ok.base.trim(), head: ok.head.trim(), fetch: fetchFirst.checked });
+    const reviewFields = ok.mode === 'branch' && !ok.base.trim() ? { ...ok, baseLabel: hint().label } : ok;
+    if (!background && stillFocused(origin)) {
+      openReview(ctx, reviewFields);
+    } else {
+      toast(`已完成 fetch：${titleLabel}`, '', {
+        action: {
+          label: '打开对比',
+          run: () => bus.emit('open-in-workspace', { hostID: origin.hostID, ws: origin.wsID, ctx, then: () => openReview(ctx, reviewFields) }),
+        },
+      });
+    }
   };
   const ok = await modal({
-    title: `对比分支：${name}${sub ? ' · ' + sub : ''}`, onLate: open,
+    title: `对比分支：${titleLabel}`, onLate: open,
+    init: (ctl) => { dlgCtl = ctl; },
+    onDispose: cleanup,
     body: h('div.rv-form',
       h('div.form-row.mode-pick', { role: 'radiogroup', 'aria-label': '对比对象' },
         radio('branch', '当前分支相对基准', 'merge-base(基准, HEAD) → 工作区，含未提交改动；视图里可勾选「只看已提交」'),
@@ -281,7 +302,8 @@ export async function compareDialog(ctx = app.ui.ctx) {
       { label: '取消', value: null },
       { label: '打开对比', primary: true, onClick: async (ctl) => {
         if (busy) return false;
-        const fields = { mode, base: base.value, head: head.value, repo: repo ? repo.value : repoOf(ctx), taskBase: isTaskCtx(ctx) };
+        if (!stillFocused(origin)) return null;
+        const fields = { mode, base: base.value, head: head.value, repo: repo ? repo.value : originSingleRepo, taskBase: taskCtx };
         try { F.reviewMessage({ context: ctx, ...fields }); } catch (e) {
           showError(err, e);
           const b = base.value.trim();
@@ -291,11 +313,19 @@ export async function compareDialog(ctx = app.ui.ctx) {
           bad.focus();
           return false;
         }
-        if (fetchFirst.checked && !(await fetchRefs(ctx, fields, { status, err, ctl, set: (v) => { busy = v; } }))) return false;
+        if (fetchFirst.checked && !(await fetchRefs(ctx, fields, { status, err, ctl, set: (v) => { busy = v; }, hostApi, wsId: origin.wsID, originRoots, originNames }))) {
+          if (ctl.background && !stillFocused(origin)) {
+            const why = err.textContent.trim();
+            ctl.close(null);
+            if (why) toast(`「对比分支：${titleLabel}」没有完成：${why}`, 'err');
+          }
+          return false;
+        }
         return fields;
       } },
     ],
   });
+  if (!dlgCtl?.background) cleanup();
   open(ok);
   return true;
 }
@@ -304,20 +334,20 @@ export async function compareDialog(ctx = app.ui.ctx) {
 // parallel; loomd fetches only remote-tracking refs it names (an empty base
 // = origin's default branch unless the branch has a task base). A failure
 // keeps the dialog open with git's message, so the user can retry or untick.
-async function fetchRefs(ctx, fields, { status, err, ctl, set }) {
-  const repos = fields.repo ? [fields.repo] : gitRoots(ctx);
+async function fetchRefs(ctx, fields, { status, err, ctl, set, hostApi = api, wsId = app.wsId, originRoots = null, originNames = null }) {
+  const repos = fields.repo ? [fields.repo] : (originRoots || gitRoots(ctx));
   const refs = fields.mode === 'refs' ? [fields.base.trim(), fields.head.trim()] : [fields.base.trim()];
   const btn = ctl.box.querySelector('footer .btn.primary');
   set(true);
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   err.textContent = '';
   status.textContent = repos.length > 1 ? `正在 fetch ${repos.length} 个仓库…` : '正在 fetch…';
   try {
-    const res = await Promise.allSettled(repos.map((r) => api.reviewFetch(app.wsId, { repo: r, refs })));
+    const res = await Promise.allSettled(repos.map((r) => hostApi.reviewFetch(wsId, { repo: r, refs })));
     const bad = res.map((x, i) => [x, repos[i]]).filter(([x]) => x.status === 'rejected');
     if (bad.length) {
       status.textContent = '';
-      err.textContent = bad.map(([x, r]) => `${rootName(r)}：${x.reason?.message || x.reason}`).join('；');
+      err.textContent = bad.map(([x, r]) => `${originNames?.get(r) || rootName(r)}：${x.reason?.message || x.reason}`).join('；');
       return false;
     }
     const got = [...new Set(res.flatMap((x) => x.value?.fetched || []))];
@@ -325,7 +355,7 @@ async function fetchRefs(ctx, fields, { status, err, ctl, set }) {
     return true;
   } finally {
     set(false);
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -557,14 +587,26 @@ bus.on('review-replied', ({ run, note, repo, path, line } = {}) => {
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (repliedBtns.has(p)) paintReplied(p); });
 
 // ---------- 问 Agent: target picker (bridge pickAgent → pickedAgent) ----------
-const CLI_KEY = () => activeSlot('loom.review.cli');
+const cliSlotOf = (hostID) => storageSlot('loom.review.cli', hostID);
+const bridgeOrigin = (meta) => {
+  const current = focusRef();
+  return {
+    hostID: meta?.hostID || current.hostID,
+    wsID: meta?.wsId ?? current.wsID,
+  };
+};
 let picking = null; // {ctl}
-onBridge('pickAgent', async (m) => {
+onBridge('pickAgent', async (m, meta) => {
   if (!F.requestIdOk(m.requestId)) return;
-  if (m.purpose === 'handoff') return answerHandoff(m);
+  const origin = bridgeOrigin(meta);
+  if (!stillFocused(origin)) return;
+  if (m.purpose === 'handoff') return answerHandoff(m, origin);
   const prev = m.target && typeof m.target === 'object' ? m.target : null;
-  const reply = (target) => sendBridge({ type: 'pickedAgent', context: m.context, requestId: m.requestId, window: m.window,
-    folders: Array.isArray(m.folders) ? m.folders : undefined, target });
+  const reply = (target) => {
+    if (!stillFocused(origin)) return false;
+    return sendBridge({ type: 'pickedAgent', context: m.context, requestId: m.requestId, window: m.window,
+      folders: Array.isArray(m.folders) ? m.folders : undefined, target });
+  };
   picking?.ctl?.close(null); // a newer request cancels the older picker even when answered directly
   if (m.purpose === 'followup') {
     // RV-04: the user replied in a thread that went to an Agent; while that
@@ -588,10 +630,10 @@ onBridge('pickAgent', async (m) => {
     }
   }
   const choice = await pickAgentDialog(ctx,
-    { existingOnly: m.purpose === 'checklog' || m.purpose === 'diagnostics', repo: typeof m.repo === 'string' ? m.repo : '', purpose: m.purpose, prev, scope: repoScope(m) });
+    { existingOnly: m.purpose === 'checklog' || m.purpose === 'diagnostics', repo: typeof m.repo === 'string' ? m.repo : '', purpose: m.purpose, prev, scope: repoScope(m), origin });
   reply(F.pickedTarget(choice));
 });
-async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose = '', prev = null, scope = {} } = {}) {
+async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose = '', prev = null, scope = {}, origin = focusRef() } = {}) {
   ensureStylesheet('review', asset('/css/review.css'));
   const mine = {};
   picking = mine;
@@ -605,12 +647,12 @@ async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose =
   if (inRepo.length) list = [...inRepo, ...list.filter((a) => !inRepo.includes(a))];
   if (existingOnly && !list.length) { picking = null; toast('当前工作区没有可用的 Agent', 'warn'); return null; }
   let profiles = app.profiles;
-  const focus = focusRef();
   if (!profiles.length) { try { profiles = await loadProfiles(); } catch { profiles = []; } }
   // A task needs a claude or codex engine; other CLIs only run as terminals.
   const clis = profiles.filter((p) => p.available !== false && !p.hidden && (p.engine === 'claude' || p.engine === 'codex'));
-  if (picking !== mine || !stillFocused(focus)) return null; // replaced, or the page moved to another host, while loading
-  const savedCli = store.get(CLI_KEY(), '');
+  if (picking !== mine || !stillFocused(origin)) return null; // replaced, or the page moved to another host/workspace, while loading
+  const cliSlot = cliSlotOf(origin.hostID);
+  const savedCli = store.get(cliSlot, '');
   const who = (a) => [a.title && a.title !== cliLabel(a.profile) ? a.title : '', cliLabel(a.profile)].filter(Boolean).join(' · ');
   let kind = recent ? 'recent' : list.length ? 'agent' : 'new';
   let preset = recent && targetKey(recent);
@@ -647,6 +689,10 @@ async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose =
   const radio = (v, title, desc, extra, disabled) => h('label' + (disabled ? '.disabled' : ''),
     h('input', { type: 'radio', name: 'pa-kind', value: v, checked: kind === v ? true : undefined, disabled: disabled ? true : undefined, onchange: () => { kind = v; err.textContent = ''; } }),
     h('div', h('b', title), h('small', desc), extra));
+  const leave = () => { if (!stillFocused(origin)) mine.ctl?.close(null); };
+  const offHost = bus.on('host', leave), offWorkspace = bus.on('workspace', leave);
+  let cleaned = false;
+  const cleanup = () => { if (cleaned) return; cleaned = true; offHost?.(); offWorkspace?.(); };
   const result = await modal({
     title: '问 Agent',
     body: h('div.rv-form',
@@ -656,18 +702,21 @@ async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose =
         !existingOnly && radio('new', '新开一个只读解答', '后台起一个只读任务（argo task start），只回答、不改文件', cliSel, !clis.length)),
       hint, err),
     init: (ctl) => { mine.ctl = ctl; },
+    onDispose: cleanup,
     buttons: [
       { label: '取消', value: null },
       { label: '发送', primary: true, onClick: () => {
+        if (!stillFocused(origin)) return null;
         if (kind === 'recent' && recent) return { kind, terminal: recent.terminal, run: recent.run, name: who(recent) };
         const selected = reviewTargets().find((a) => targetKey(a) === agentSel.value);
         if (kind === 'agent' && selected) return { kind, run: selected.run, terminal: selected.terminal, name: who(selected) };
-        if (kind === 'new' && clis.some((p) => p.name === cliSel.value)) { store.set(CLI_KEY(), cliSel.value); return { kind, cli: cliSel.value, name: `只读解答（${cliLabel(cliSel.value)}）` }; }
+        if (kind === 'new' && clis.some((p) => p.name === cliSel.value)) { store.set(cliSlot, cliSel.value); return { kind, cli: cliSel.value, name: `只读解答（${cliLabel(cliSel.value)}）` }; }
         err.textContent = '请选一个可用的目标';
         return false;
       } },
     ],
   });
+  cleanup();
   if (picking === mine) picking = null;
   return result || null;
 }
@@ -675,13 +724,14 @@ async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose =
 // RV-02: one repository's share of 「把未解决评论交给 Agent」. Only that
 // repository's live Agents are offered; with none there the user picks one
 // explicitly (nothing preselected) or skips the repository.
-async function answerHandoff(m) {
+async function answerHandoff(m, origin = focusRef()) {
   picking?.ctl?.close(null);
-  const choice = await handoffDialog(typeof m.repo === 'string' ? m.repo : '', repoScope(m));
-  sendBridge({ type: 'pickedAgent', context: m.context, requestId: m.requestId, window: m.window,
+  const choice = await handoffDialog(typeof m.repo === 'string' ? m.repo : '', repoScope(m), origin);
+  if (!stillFocused(origin)) return false;
+  return sendBridge({ type: 'pickedAgent', context: m.context, requestId: m.requestId, window: m.window,
     folders: Array.isArray(m.folders) ? m.folders : undefined, target: F.handoffTarget(choice) });
 }
-async function handoffDialog(repo, scope) {
+async function handoffDialog(repo, scope, origin = focusRef()) {
   ensureStylesheet('review', asset('/css/review.css'));
   const mine = {};
   picking = mine;
@@ -694,6 +744,10 @@ async function handoffDialog(repo, scope) {
   const sel = list.length ? h('select.text', { id: 'ho-agent', 'aria-label': '发给哪个 Agent' },
     own.length ? own.map(opt) : [h('option', { value: '' }, '请选择一个 Agent…'), ...others.map(opt)]) : null;
   const err = h('div.error-text', { role: 'alert' });
+  const leave = () => { if (!stillFocused(origin)) mine.ctl?.close(null); };
+  const offHost = bus.on('host', leave), offWorkspace = bus.on('workspace', leave);
+  let cleaned = false;
+  const cleanup = () => { if (cleaned) return; cleaned = true; offHost?.(); offWorkspace?.(); };
   const result = await modal({
     title: `交给 Agent · ${name}`,
     body: h('div.rv-form',
@@ -701,10 +755,12 @@ async function handoffDialog(repo, scope) {
         : list.length ? `${name} 里没有 Agent。可以指定一个其它仓库的 Agent，或者跳过这个仓库的评论。` : `${name} 里没有 Agent，当前工作区也没有其它 Agent，只能跳过。`),
       sel, err),
     init: (ctl) => { mine.ctl = ctl; },
+    onDispose: cleanup,
     buttons: [
       { label: '取消', value: null },
       { label: '跳过这个仓库', value: 'skip' },
       { label: '发送', primary: true, onClick: () => {
+        if (!stillFocused(origin)) return null;
         const selected = reviewTargets().find((a) => targetKey(a) === sel?.value);
         if (selected) return selected.run ? { run: selected.run } : { terminal: selected.terminal };
         err.textContent = list.length ? '请选一个 Agent' : '没有可用的 Agent，请跳过';
@@ -712,17 +768,18 @@ async function handoffDialog(repo, scope) {
       } },
     ],
   });
+  cleanup();
   if (picking === mine) picking = null;
   return result || null;
 }
 
 export async function sendTextToAgent(text, ctx = app.ui.ctx, allowed = () => true) {
   const focus = focusRef();
-  const choice = await pickAgentDialog(ctx, { existingOnly: true });
+  const choice = await pickAgentDialog(ctx, { existingOnly: true, origin: focus });
   if (!choice) return false;
   if (!allowed()) throw new Error('此功能已关闭');
   if (!stillFocused(focus)) throw new Error('工作区已改变，请重新选择 Agent');
-  return deliverAgentText(F.pickedTarget(choice), text);
+  return deliverAgentText(F.pickedTarget(choice), text, { hostID: focus.hostID, valid: () => stillFocused(focus) });
 }
 function agentTerminal(target) {
   const t = F.resolveNoteTarget(target, { terms: app.terms, agents: app.agents });
@@ -740,21 +797,27 @@ export function draftTextToAgent(target, text) {
   if (!draftInsert(terminal, text)) throw new Error('无法打开 Agent 输入框');
   return true;
 }
-async function deliverAgentText(target, text) {
+async function deliverAgentText(target, text, opts = {}) {
   const terminal = agentTerminal(target);
   // Both the web picker and VS Code agentText arrive here. Pass the original
   // reference to the ordinary queue; delivery owns cleanup, paste and Enter.
-  const result = await deliver({ terminal, text, source: 'reference' });
+  const result = await deliver({ terminal, text, source: 'reference', ...opts });
   if (!result.ok) throw new Error(result.error || '投递失败');
   return true;
 }
-onBridge('agentText', async (m) => {
-  const reply = (r) => sendBridge({ type: 'agentTextResult', context: m.context, requestId: m.requestId,
-    window: m.window, folders: Array.isArray(m.folders) ? m.folders : undefined, ...r });
+onBridge('agentText', async (m, meta) => {
+  const origin = bridgeOrigin(meta);
+  if (!stillFocused(origin)) return;
+  const reply = (r) => {
+    if (!stillFocused(origin)) return false;
+    return sendBridge({ type: 'agentTextResult', context: m.context, requestId: m.requestId,
+      window: m.window, folders: Array.isArray(m.folders) ? m.folders : undefined, ...r });
+  };
   try {
-    await deliverAgentText(m.target, m.text);
+    await deliverAgentText(m.target, m.text, { hostID: origin.hostID, valid: () => stillFocused(origin) });
     reply({ ok: true });
   } catch (e) {
+    if (!stillFocused(origin)) return;
     const error = String(e?.message || e || '投递失败');
     toastError('发给 Agent：', e);
     reply({ ok: false, error });
@@ -762,13 +825,16 @@ onBridge('agentText', async (m) => {
 });
 
 // ---------- sendNote: write a note into the chosen agent terminal ----------
-onBridge('sendNote', async (m) => {
-  const reply = (r) => { if (m.id !== undefined) sendBridge({ type: 'sendNoteResult', id: m.id, ...r }); };
+onBridge('sendNote', async (m, meta) => {
+  const origin = bridgeOrigin(meta);
+  if (!stillFocused(origin)) return;
+  const reply = (r) => { if (m.id !== undefined && stillFocused(origin)) sendBridge({ type: 'sendNoteResult', id: m.id, ...r }); };
   const t = F.resolveNoteTarget(m.target, { terms: app.terms, agents: app.agents });
   if (t.error) { toast('问 Agent：' + t.error, 'warn'); reply({ error: t.error }); return; }
   if (!F.cleanNote(m.text)) { reply({ error: '评论内容为空' }); return; }
   // Queued while the Agent is working (v1.22 #6); the note is a paste, no Enter.
-  const r = await deliver({ terminal: t.terminal, text: F.cleanNote(m.text), source: 'note' });
+  const r = await deliver({ terminal: t.terminal, text: F.cleanNote(m.text), source: 'note', hostID: origin.hostID, valid: () => stillFocused(origin) });
+  if (!stillFocused(origin)) return;
   if (r.ok) { focusTerminal(t.terminal); reply({ result: { terminal: t.terminal } }); }
   else reply({ error: r.error || '写入终端失败' });
 });
