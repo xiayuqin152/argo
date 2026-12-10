@@ -131,6 +131,7 @@ func decodeCatalog(b []byte) (catalog, error) {
 	// Pre-group catalogs displayed one list per owner. Preserve those pages
 	// and current selections as a group when first loading the new schema.
 	legacy := map[string]string{}
+	legacyStart := len(c.Groups)
 	for i := range c.Tabs {
 		t := &c.Tabs[i]
 		if t.Group != "" {
@@ -158,10 +159,19 @@ func decodeCatalog(b []byte) (catalog, error) {
 		}
 		t.Group = id
 	}
+	byID := make(map[string]Tab, len(c.Tabs))
+	for _, t := range c.Tabs {
+		byID[t.ID] = t
+	}
 	for i := range c.Groups {
 		g := &c.Groups[i]
+		if g.Session == "" || (i < legacyStart && g.Current != "") {
+			continue
+		}
 		if id := c.Current[g.Session]; id != "" {
-			g.Current = id
+			if t, ok := byID[id]; ok && t.Group == g.ID && t.WS == g.WS {
+				g.Current = id
+			}
 		}
 	}
 	max := uint64(0)

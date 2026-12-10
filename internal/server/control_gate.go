@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -223,6 +224,10 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			return &control.Error{Msg: fmt.Sprintf("LOOM_TERMINAL_ID=%s 不属于发起调用的进程（它不在这个终端的进程树或 scope 里）；不在该终端里运行时去掉 LOOM_TERMINAL_ID", req.Terminal), Code: control.CodeUsage}
 		}
 	}
+	// Preserve any verified interactive run before ownedTask clears req.Run so
+	// interactive Autonomy limits apply even across nested tasks or unset env.
+	interactiveRun := req.Run
+	peerRunChecked := false
 	if ownedTask && !reportRead {
 		// Task ownership wins over an enclosing interactive run, including
 		// verified explicit claims. Report reads retain their explicit-run contract.
@@ -243,6 +248,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if req.Run == "" && req.Task == "" && !scope.user {
 			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
 			// connecting process as a fallback when no scope is available.
+			peerRunChecked = true
 			identify := agentRunFromPeer
 			if reportRead {
 				identify = providers.AgentRunFromPeerReadOnly
@@ -252,6 +258,13 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 				return err
 			}
 			req.Run = run
+		}
+		if interactiveRun == "" {
+			if req.Run != "" {
+				interactiveRun = req.Run
+			} else if scope.run != "" {
+				interactiveRun = scope.run
+			}
 		}
 	}
 	if req.Method == "browser" && req.Terminal == "" {
@@ -288,6 +301,12 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	var err error
 	if needCaller {
 		level, from, err = peerTask.CapLevel, peerTask.CapFrom, peerTask.CapErr
+	} else if !isTaskMethodAllowed(req.Method) {
+		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
+		level, from, err = peerTask.CapLevel, peerTask.CapFrom, peerTask.CapErr
+		if err == nil && peerTask.CallerErr != nil {
+			err = peerTask.CallerErr
+		}
 	} else if readOnlyCap {
 		level, from, err = providers.TaskCapOfReadOnly(peer, claimedTask)
 	} else {
@@ -312,7 +331,75 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			}
 		}
 	}
+	interactiveCap := false
+	if !isTaskMethodAllowed(req.Method) {
+		if interactiveRun == "" {
+			if !(cli || terminalCreate) {
+				scope, _ = s.cliScopeIdentity(peer)
+				if !scope.agent && !scope.user {
+					var scopeErr error
+					scope, scopeErr = s.cliPeerTerminal(peer)
+					if scopeErr != nil {
+						return scopeErr
+					}
+				}
+				if scope.run != "" {
+					interactiveRun = scope.run
+				}
+			}
+			if interactiveRun == "" && !peerRunChecked && !scope.user && peer > 1 {
+				identify := agentRunFromPeer
+				if readOnlyCap {
+					identify = providers.AgentRunFromPeerReadOnly
+				}
+				run, runErr := identify(peer)
+				if runErr != nil {
+					return runErr
+				}
+				interactiveRun = run
+			}
+		}
+		applyRunAutonomy := func(runID string, ignoreMissing bool) error {
+			loadManifest := store.Manifest
+			if readOnlyCap {
+				loadManifest = store.ManifestReadOnly
+			}
+			m, mErr := loadManifest(runID)
+			if mErr != nil {
+				if ignoreMissing && errors.Is(mErr, os.ErrNotExist) {
+					return nil
+				}
+				return mErr
+			}
+			if m.Autonomy != "" && m.Autonomy != providers.AutonomyFull {
+				req.Agent = true
+				if level == "" {
+					level, from, interactiveCap = m.Autonomy, runID, true
+				} else {
+					combined := providers.StricterAutonomy(level, m.Autonomy)
+					if level == providers.AutonomyFull {
+						level, from, interactiveCap = combined, runID, true
+					} else {
+						level = combined
+					}
+				}
+			}
+			return nil
+		}
+		if interactiveRun != "" {
+			if err := applyRunAutonomy(interactiveRun, false); err != nil {
+				return err
+			}
+		} else if taskRun := firstNonEmpty(req.TaskRun, peerTask.CallerRun); taskRun != "" {
+			if err := applyRunAutonomy(taskRun, true); err != nil {
+				return err
+			}
+		}
+	}
 	if level != "" && level != providers.AutonomyFull && !isTaskMethodAllowed(req.Method) {
+		if interactiveCap {
+			return &control.Error{Msg: fmt.Sprintf("Agent %s（自主级别 %s）不能调用 %s：受限自主级别只能用 argo ui 显示内容、做只读的 review/扩展/index 查询", from, level, req.Method), Code: control.CodeFailed}
+		}
 		return &control.Error{Msg: fmt.Sprintf("后台任务 %s（自主级别 %s）不能调用 %s：后台任务只能用 argo ui 显示内容、做只读的 review/扩展/index 查询", from, level, req.Method), Code: control.CodeFailed}
 	}
 	if terminalCreate {

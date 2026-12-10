@@ -85,6 +85,7 @@ test('U158 quote command stages the focused shell selection in the existing Agen
   const staged = [], commands = {}, terminalMenuExtras = [];
   const context = {
     app: { ui: { ctx: 'ctx' } }, focusedPane: () => focused, paneOf: id => panes[id],
+    focusRef: () => ({ hostID: 'host', wsID: 'ws' }), stillFocused: () => true, navigationIntent: () => () => true,
     // B is the most recently focused terminal; the linkage helper still prefers A.
     targetTerminal: () => pickTarget([{ id: shell.id, agent: false, alive: true }, { id: agent.id, agent: true, alive: true }]),
     codeReferenceTarget: () => agent, turnFor: async () => null, sourceName: p => p.label(), terminalQuote,

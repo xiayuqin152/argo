@@ -411,3 +411,42 @@ func TestTerminalProxyEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestWithStoredSecretScopesToSchemeHostPortAndUser(t *testing.T) {
+	saved := NetworkSettings{Mode: NetworkModeCustom, Proxy: "https://user:supersecret@proxy.test:8080"}
+	if got := saved.WithStoredSecret("  https://user:" + SecretMask + "@proxy.test:8080  "); got != "https://user:supersecret@proxy.test:8080" {
+		t.Fatalf("exact match (trimmed) should keep password: %q", got)
+	}
+	for name, incoming := range map[string]string{
+		"scheme downgrade http":   "http://user:" + SecretMask + "@proxy.test:8080",
+		"scheme change socks5":    "socks5://user:" + SecretMask + "@proxy.test:8080",
+		"host changed":            "https://user:" + SecretMask + "@attacker.test:8080",
+		"port changed":            "https://user:" + SecretMask + "@proxy.test:9090",
+		"username changed":        "https://other:" + SecretMask + "@proxy.test:8080",
+		"whitespace + host spoof": "  http://user:" + SecretMask + "@attacker.test:8080  ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := saved.WithStoredSecret(incoming)
+			if strings.Contains(got, "supersecret") || strings.Contains(got, SecretMask) || strings.Contains(got, "%2A") {
+				t.Fatalf("WithStoredSecret(%q) = %q, must strip mask and never reattach stored secret", incoming, got)
+			}
+			u, err := url.Parse(got)
+			if err != nil {
+				t.Fatalf("invalid output URL %q: %v", got, err)
+			}
+			if u.User != nil {
+				if _, hasPW := u.User.Password(); hasPW {
+					t.Fatalf("unexpected password left in %q", got)
+				}
+			}
+		})
+	}
+	// When no saved password exists, SecretMask is stripped instead of kept literally.
+	empty := NetworkSettings{Mode: NetworkModeCustom, Proxy: "http://proxy.test:8080"}
+	if got := empty.WithStoredSecret("http://user:" + SecretMask + "@proxy.test:8080"); got != "http://user@proxy.test:8080" {
+		t.Fatalf("no saved password should strip mask: %q", got)
+	}
+	if got := empty.WithStoredSecret("http://:" + SecretMask + "@proxy.test:8080"); got != "http://proxy.test:8080" {
+		t.Fatalf("empty username with mask should drop userinfo: %q", got)
+	}
+}

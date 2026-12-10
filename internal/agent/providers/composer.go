@@ -755,6 +755,15 @@ func hasBusyScreenText(line string) bool {
 	return false
 }
 
+func hasDialogFooterText(line string) bool {
+	for _, text := range dialogFooterText {
+		if containsFoldASCII(line, text) {
+			return true
+		}
+	}
+	return false
+}
+
 // workflowProgressRe matches Claude Code's bottom workflow progress row
 // rendered below the input box border, e.g. "○ my-workflow 1/3 · 17m17s".
 var workflowProgressRe = regexp.MustCompile(`^[○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S.*\s\d+/\d+\s*·\s*\d+[hms]`)
@@ -874,6 +883,63 @@ func composerBannerScan(engine string, lines []string, y int, includeInterrupt b
 	if footerStart >= 0 {
 		for i := footerStart; i < len(lines); i++ {
 			if isWorkflowBanner(lines[i]) || isWorkflowProgressRow(lines[i]) || (includeInterrupt && isInterruptBanner(lines[i])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ComposerBusy reports active-turn or dialog-footer indicators around the live
+// Claude/Codex input box that composerBannerScan's 2-row / boxed-footer window
+// can miss:
+//   - upward from the live prompt row to the previous prompt row (or top of
+//     screen) for interrupt banners ("esc to interrupt", "ctrl+c to interrupt")
+//     and dialog footer indicators ("enter to confirm", "esc to cancel");
+//   - downward across all footer rows below the input box (including borderless
+//     Codex prompts after borderlessCodexDraftEnd or prompt+1) for interrupt
+//     banners, workflow banners, and workflow progress rows.
+//
+// Text inside a bounded input box and rows above the previous prompt row are
+// excluded.
+func ComposerBusy(engine string, lines []string) bool {
+	if engine != "claude" && engine != "codex" {
+		return false
+	}
+	marks := promptMarks(engine)
+	prompt := lastPromptRow(marks, lines)
+	if prompt < 0 {
+		return false
+	}
+	for i := prompt - 1; i >= 0; i-- {
+		if promptRow(marks, lines[i]) {
+			break
+		}
+		if isInterruptBanner(lines[i]) || hasDialogFooterText(lines[i]) {
+			return true
+		}
+	}
+	footerStart := -1
+	if end := boxedDraftEnd(engine, lines, prompt); end >= 0 {
+		footerStart = end + 1
+	} else {
+		for i := prompt + 1; i < len(lines); i++ {
+			if isBoxBorder(lines[i]) {
+				footerStart = i + 1
+				break
+			}
+		}
+		if footerStart < 0 && engine == "codex" {
+			if end := borderlessCodexDraftEnd(lines, prompt); end >= 0 {
+				footerStart = end
+			} else {
+				footerStart = prompt + 1
+			}
+		}
+	}
+	if footerStart >= 0 {
+		for i := footerStart; i < len(lines); i++ {
+			if isInterruptBanner(lines[i]) || isWorkflowBanner(lines[i]) || isWorkflowProgressRow(lines[i]) {
 				return true
 			}
 		}

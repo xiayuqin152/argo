@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +21,9 @@ import (
 // terminal controls, and never through a symlink.
 func TestAgentBackgroundCommands(t *testing.T) {
 	dir := t.TempDir()
+	origRoot := bgCommandTaskRoot
+	bgCommandTaskRoot = func() string { return dir }
+	t.Cleanup(func() { bgCommandTaskRoot = origRoot })
 	write := func(name, body string) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
@@ -213,5 +217,107 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 	}
 	if strings.Contains(string(rawDone), `"backgroundNames"`) {
 		t.Fatalf("empty backgroundNames must be omitted from JSON: %s", rawDone)
+	}
+}
+
+func TestBgCommandOutputRejectsSymlinkIntermediateFIFOAndHardlink(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "claude-root")
+	if err := os.MkdirAll(filepath.Join(root, "proj", "sess", "tasks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "bg1.output")
+	if err := os.WriteFile(secret, []byte("TOP-SECRET-DATA\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origRoot := bgCommandTaskRoot
+	bgCommandTaskRoot = func() string { return root }
+	t.Cleanup(func() { bgCommandTaskRoot = origRoot })
+
+	// 1. Legitimate regular file under nested real dirs works.
+	legit := filepath.Join(root, "proj", "sess", "tasks", "ok.output")
+	if err := os.WriteFile(legit, []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if text, cut, err := bgCommandOutput(legit, 1024); err != nil || cut || text != "line1\nline2\n" {
+		t.Fatalf("legit output = %q cut=%v err=%v", text, cut, err)
+	}
+
+	// 2. Intermediate directory symlink pointing outside root must be rejected.
+	symParent := filepath.Join(root, "proj", "sym-sess")
+	if err := os.MkdirAll(symParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(symParent, "tasks")); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, err := bgCommandOutput(filepath.Join(symParent, "tasks", "bg1.output"), 1024); err == nil || strings.Contains(text, "TOP-SECRET") {
+		t.Fatalf("intermediate directory symlink was followed: text=%q err=%v", text, err)
+	}
+
+	// 3. FIFO leaf must be rejected promptly without blocking.
+	fifoPath := filepath.Join(root, "proj", "sess", "tasks", "pipe.output")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := bgCommandOutput(fifoPath, 1024)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO was unexpectedly accepted")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bgCommandOutput blocked on FIFO (missing O_NONBLOCK)")
+	}
+
+	// 4. Hard-linked file (Nlink > 1) must be rejected.
+	hardlink := filepath.Join(root, "proj", "sess", "tasks", "hard.output")
+	if err := os.Link(secret, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, err := bgCommandOutput(hardlink, 1024); err == nil || strings.Contains(text, "TOP-SECRET") {
+		t.Fatalf("hard link was unexpectedly accepted: text=%q err=%v", text, err)
+	}
+
+	// 5. Path outside root must be rejected.
+	if text, _, err := bgCommandOutput(secret, 1024); err == nil || strings.Contains(text, "TOP-SECRET") {
+		t.Fatalf("outside path was unexpectedly accepted: text=%q err=%v", text, err)
+	}
+
+	// 6. Symlinked task root itself must be rejected.
+	symRoot := filepath.Join(base, "sym-claude-root")
+	if err := os.Symlink(outside, symRoot); err != nil {
+		t.Fatal(err)
+	}
+	bgCommandTaskRoot = func() string { return symRoot }
+	if text, _, err := bgCommandOutput(filepath.Join(symRoot, "bg1.output"), 1024); err == nil || strings.Contains(text, "TOP-SECRET") {
+		t.Fatalf("symlinked task root was followed: text=%q err=%v", text, err)
+	}
+
+	// 7. World-writable task root must be rejected.
+	worldRoot := filepath.Join(base, "world-claude-root")
+	if err := os.MkdirAll(worldRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(worldRoot, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(worldRoot, 0o700) })
+	worldFile := filepath.Join(worldRoot, "ok.output")
+	if err := os.WriteFile(worldFile, []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bgCommandTaskRoot = func() string { return worldRoot }
+	if _, _, err := bgCommandOutput(worldFile, 1024); err == nil {
+		t.Fatal("world-writable task root was accepted")
 	}
 }

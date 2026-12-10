@@ -21,6 +21,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/argocli"
 	"loom/internal/sessions"
 	"loom/internal/statefile"
 )
@@ -1430,5 +1431,278 @@ externalCase:
 		case <-deadline:
 			t.Fatalf("external terminalSeen (ws=%q) did not publish External event", extInfo.WS)
 		}
+	}
+}
+
+// Regression test for Bug #10, R02, and cross-workspace newTab approval:
+// 1. Agents attempting cross-workspace newTab:true resume get 403 immediately
+//    on foreign target workspace, 202 Pending Approval (with no launch) via
+//    cliRequest for their own workspace, and 403 on unapproved dispatchCLIRequest;
+//    approving executes while preserving FT8-03 readonly Autonomy and refusing Leader.
+// 2. R02: Agents sharing a root with another workspace are refused with 403 on
+//    both POST /api/sessions/{id}/resume (newTab:false) and POST /api/sessions/{id}/fork.
+// 3. Human cross-workspace newTab:true resumes preserve FT8-03 restricted Autonomy
+//    (never widening back to full or Leader), including after /clear moved binding.json
+//    and in read-only resume previews.
+func TestSessionResumeNewTabWorkspaceIsolationAndAutonomyPreservation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	e.s.Handler()
+	fakeAgent(t, e)
+
+	rootA := sessionRoot(t, e, "ws-a")
+	rootB := sessionRoot(t, e, "ws-b")
+	wsA := e.workspace(rootA)
+	wsB := e.workspace(rootB)
+	wsShared := e.workspace(rootB)
+
+	claudeHome := filepath.Join(e.home, ".claude")
+	sid := store.UUID()
+	trPath := writeClaudeSession(t, e.home, rootB, sid, "restricted review", "review")
+
+	restrictedRun := model.Manifest{
+		Version: 1, ID: "run-ws-b-readonly", Created: time.Now().UTC(),
+		CWD: rootB, WorkspaceID: wsB, NativeHome: claudeHome,
+		RootSessionID: sid, Transcript: trPath,
+		Title: "wsB private title", Autonomy: providers.AutonomyReadonly,
+		Profile: model.Profile{Name: "Fake CC", Engine: "claude", Command: "fakecc", NativeHome: claudeHome},
+	}
+	if err := store.Create(restrictedRun); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(restrictedRun.ID, "binding.json", providers.Binding{SessionID: sid, Transcript: trPath}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.sessions.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.s.LoginEnvPeek = func() ([]string, bool) { return []string{"PATH=" + os.Getenv("PATH")}, true }
+
+	// 1a. Foreign target workspace (--workspace wsB from wsA) fails immediately
+	// with 403 "不属于调用方工作区" and creates NO approval.
+	agentA := cliCaller{Run: "agent-in-ws-a", Workspace: wsA, Agent: true}
+	foreignWSBody, _ := json.Marshal(map[string]any{
+		"ws": wsB, "engine": "claude", "newTab": true, "profile": "Fake CC",
+	})
+	respForeignWS, err := e.s.cliRequest(context.Background(), e.s.apiMux, argocli.Request{
+		Method: http.MethodPost, Path: "/api/sessions/" + sid + "/resume", Body: foreignWSBody,
+	}, agentA)
+	if err != nil {
+		t.Fatalf("cliRequest foreign target workspace: %v", err)
+	}
+	if respForeignWS.Status != http.StatusForbidden || !strings.Contains(string(respForeignWS.Body), "不属于调用方工作区") {
+		t.Fatalf("foreign target ws status=%d body=%s, want 403 不属于调用方工作区", respForeignWS.Status, respForeignWS.Body)
+	}
+	if len(e.s.approvals.pending()) != 0 {
+		t.Fatalf("foreign target ws unexpectedly created approval: %+v", e.s.approvals.pending())
+	}
+
+	// 1b. Unapproved Agent in wsA attempting cross-workspace newTab:true resume
+	// of wsB's session gets 202 Pending Approval with NO terminal/agent launched,
+	// and direct dispatchCLIRequest without Approved:true still fails closed with 403.
+	reqBody, _ := json.Marshal(map[string]any{
+		"ws": wsA, "engine": "claude", "newTab": true, "profile": "Fake CC",
+	})
+	reqCross := argocli.Request{
+		Method: http.MethodPost, Path: "/api/sessions/" + sid + "/resume", Body: reqBody,
+	}
+	resp, err := e.s.cliRequest(context.Background(), e.s.apiMux, reqCross, agentA)
+	if err != nil {
+		t.Fatalf("cliRequest cross-workspace newTab resume: %v", err)
+	}
+	if resp.Status != http.StatusAccepted {
+		t.Fatalf("Agent cross-workspace newTab resume status = %d, want 202 Accepted (%s)", resp.Status, resp.Body)
+	}
+	var pendingA struct {
+		Pending bool   `json:"pending"`
+		ID      string `json:"id"`
+	}
+	if err := json.Unmarshal(resp.Body, &pendingA); err != nil || !pendingA.Pending || pendingA.ID == "" {
+		t.Fatalf("cross-workspace newTab pending receipt: %s (%v)", resp.Body, err)
+	}
+	if terms, err := e.s.PTY.List(); err != nil || len(terms) != 0 {
+		t.Fatalf("unapproved cross-workspace newTab launched terminal: %+v %v", terms, err)
+	}
+	if item, err := e.s.approvals.get(pendingA.ID); err != nil || !strings.Contains(item.Summary, "跨工作区恢复会话到新标签") {
+		t.Fatalf("cross-workspace approval summary = %+v, err=%v", item, err)
+	}
+	rDirect, hDirect, routeDirect, err := e.s.prepareCLIRequest(context.Background(), e.s.apiMux, reqCross)
+	if err != nil {
+		t.Fatalf("prepareCLIRequest: %v", err)
+	}
+	directResp, err := e.s.dispatchCLIRequest(rDirect, reqCross, hDirect, routeDirect, agentA)
+	if err != nil || directResp.Status != http.StatusForbidden {
+		t.Fatalf("unapproved dispatchCLIRequest status=%d err=%v body=%s, want 403 Forbidden", directResp.Status, err, directResp.Body)
+	}
+
+	// 1c. Agent in wsShared (sharing rootB with wsB):
+	// - newTab:true routes to 202 Pending Approval (no launch), and direct unapproved dispatch gets 403.
+	// - R02: newTab:false and /fork are both refused with 403 Forbidden (even if Approved were true).
+	agentShared := cliCaller{Run: "agent-in-ws-shared", Workspace: wsShared, Agent: true}
+	sharedBody, _ := json.Marshal(map[string]any{
+		"ws": wsShared, "engine": "claude", "newTab": true, "profile": "Fake CC",
+	})
+	reqShared := argocli.Request{
+		Method: http.MethodPost, Path: "/api/sessions/" + sid + "/resume", Body: sharedBody,
+	}
+	respShared, err := e.s.cliRequest(context.Background(), e.s.apiMux, reqShared, agentShared)
+	if err != nil {
+		t.Fatalf("cliRequest shared-root newTab resume: %v", err)
+	}
+	if respShared.Status != http.StatusAccepted {
+		t.Fatalf("Agent shared-root foreign-run newTab resume status = %d, want 202 Accepted (%s)", respShared.Status, respShared.Body)
+	}
+	if terms, err := e.s.PTY.List(); err != nil || len(terms) != 0 {
+		t.Fatalf("unapproved shared-root newTab launched terminal: %+v %v", terms, err)
+	}
+	rSh, hSh, routeSh, err := e.s.prepareCLIRequest(context.Background(), e.s.apiMux, reqShared)
+	if err != nil {
+		t.Fatalf("prepareCLIRequest shared: %v", err)
+	}
+	if directSh, err := e.s.dispatchCLIRequest(rSh, reqShared, hSh, routeSh, agentShared); err != nil || directSh.Status != http.StatusForbidden {
+		t.Fatalf("unapproved shared-root dispatch status=%d err=%v body=%s, want 403 Forbidden", directSh.Status, err, directSh.Body)
+	}
+
+	// R02 regression: newTab:false and /fork from agentShared must be refused with 403.
+	pendingBeforeR02 := len(e.s.approvals.pending())
+	for _, tc := range []struct {
+		name string
+		path string
+		body map[string]any
+	}{
+		{"resume newTab=false", "/api/sessions/" + sid + "/resume", map[string]any{"ws": wsShared, "engine": "claude", "newTab": false, "profile": "Fake CC"}},
+		{"fork", "/api/sessions/" + sid + "/fork", map[string]any{"ws": wsShared, "engine": "claude", "profile": "Fake CC"}},
+	} {
+		raw, _ := json.Marshal(tc.body)
+		req := argocli.Request{Method: http.MethodPost, Path: tc.path, Body: raw}
+		got, err := e.s.cliRequest(context.Background(), e.s.apiMux, req, agentShared)
+		if err != nil {
+			t.Fatalf("R02 %s cliRequest: %v", tc.name, err)
+		}
+		if got.Status != http.StatusForbidden {
+			t.Fatalf("R02 %s status = %d, want 403 Forbidden (%s)", tc.name, got.Status, got.Body)
+		}
+		// Even Approved:true must not bypass R02 on newTab:false or /fork.
+		r2, h2, route2, err := e.s.prepareCLIRequest(context.Background(), e.s.apiMux, req)
+		if err != nil {
+			t.Fatalf("R02 %s prepareCLIRequest: %v", tc.name, err)
+		}
+		approvedShared := agentShared
+		approvedShared.Approved = true
+		if got2, err := e.s.dispatchCLIRequest(r2, req, h2, route2, approvedShared); err != nil || got2.Status != http.StatusForbidden {
+			t.Fatalf("R02 %s approved dispatch status=%d err=%v body=%s, want 403 Forbidden", tc.name, got2.Status, err, got2.Body)
+		}
+	}
+	if len(e.s.approvals.pending()) != pendingBeforeR02 {
+		t.Fatalf("R02 refused paths unexpectedly created approval")
+	}
+
+	// 2a. Human cross-workspace newTab:true resume is allowed, keeps wsB's
+	// restricted Autonomy (never widens to full), and does not inherit wsB's
+	// team/title/trustedRunID.
+	plan, refused := e.s.prepareSession(context.Background(), sessionAction{
+		WS: wsA, Engine: "claude", NewTab: true, Profile: "Fake CC",
+	}, sid, false)
+	if refused != nil {
+		t.Fatalf("human cross-workspace newTab resume refused: %+v", refused)
+	}
+	if plan.m.Autonomy != providers.AutonomyReadonly {
+		t.Fatalf("cross-workspace newTab resume dropped Autonomy: got %q, want %q", plan.m.Autonomy, providers.AutonomyReadonly)
+	}
+	if plan.trustedRunID != "" || plan.m.Title != "" || !plan.crossWorkspace {
+		t.Fatalf("cross-workspace plan leaked foreign trust or missed flag: trusted=%q title=%q crossWS=%v", plan.trustedRunID, plan.m.Title, plan.crossWorkspace)
+	}
+
+	// 2b. Human cross-workspace newTab:true requesting Leader mode on a
+	// previously restricted session must be refused.
+	if _, refusedLeader := e.s.prepareSession(context.Background(), sessionAction{
+		WS: wsA, Engine: "claude", NewTab: true, Profile: "Fake CC", Leader: true,
+	}, sid, false); refusedLeader == nil || refusedLeader.err == nil || !strings.Contains(refusedLeader.err.Error(), "团队 Leader") {
+		t.Fatalf("cross-workspace newTab resume allowed Leader on restricted session: %+v", refusedLeader)
+	}
+
+	// 2c. Read-only resume preview also reports readonly across workspaces.
+	previewPlan, previewRefused := e.s.prepareSessionPreview(context.Background(), sessionAction{
+		WS: wsA, Engine: "claude", NewTab: true, Profile: "Fake CC",
+	}, sid)
+	if previewRefused != nil {
+		t.Fatalf("cross-workspace preview refused: %+v", previewRefused)
+	}
+	if got := previewPlan.resumePreview().Autonomy; got != providers.AutonomyReadonly {
+		t.Fatalf("cross-workspace preview Autonomy = %q, want %q", got, providers.AutonomyReadonly)
+	}
+
+	// 1d. Approving agentA's pending cross-workspace newTab:true request executes
+	// cleanly, preserves FT8-03 readonly Autonomy on the launched Agent, and
+	// still refuses Leader mode after approval.
+	approvedW := e.do(http.MethodPost, "/api/agent-approvals/"+pendingA.ID+"/approve", nil, e.pageCookie(), origin("http://"+e.host))
+	if approvedW.Code != http.StatusOK {
+		t.Fatalf("approve cross-workspace newTab: %d %s", approvedW.Code, approvedW.Body)
+	}
+	var approvedView agentApprovalView
+	if err := json.Unmarshal(approvedW.Body.Bytes(), &approvedView); err != nil || approvedView.Status != approvalExecuted || approvedView.HTTPStatus != http.StatusOK {
+		t.Fatalf("approved cross-workspace view: %+v (%v)", approvedView, err)
+	}
+	var launchedTerm terminalView
+	if err := json.Unmarshal(approvedView.Result, &launchedTerm); err != nil || launchedTerm.ID == "" || launchedTerm.WS != wsA || launchedTerm.Agent == nil {
+		t.Fatalf("approved cross-workspace launched terminal: %s (%v)", approvedView.Result, err)
+	}
+	launchedManifest, err := store.Manifest(launchedTerm.Agent.Run)
+	if err != nil {
+		t.Fatalf("store.Manifest(%s): %v", launchedTerm.Agent.Run, err)
+	}
+	if launchedManifest.Autonomy != providers.AutonomyReadonly {
+		t.Fatalf("approved cross-workspace Agent dropped FT8-03 Autonomy: got %q, want %q", launchedManifest.Autonomy, providers.AutonomyReadonly)
+	}
+	e.api(http.MethodDelete, "/api/terminals/"+launchedTerm.ID, nil, nil)
+	if dir, err := store.Dir(launchedTerm.Agent.Run); err == nil {
+		_ = os.RemoveAll(dir)
+	}
+
+	leaderBody, _ := json.Marshal(map[string]any{
+		"ws": wsA, "engine": "claude", "newTab": true, "profile": "Fake CC", "leader": true,
+	})
+	respLeader, err := e.s.cliRequest(context.Background(), e.s.apiMux, argocli.Request{
+		Method: http.MethodPost, Path: "/api/sessions/" + sid + "/resume", Body: leaderBody,
+	}, agentA)
+	if err != nil || respLeader.Status != http.StatusAccepted {
+		t.Fatalf("cross-workspace leader pending status=%d err=%v body=%s", respLeader.Status, err, respLeader.Body)
+	}
+	var pendingLeader struct{ ID string }
+	if err := json.Unmarshal(respLeader.Body, &pendingLeader); err != nil || pendingLeader.ID == "" {
+		t.Fatalf("leader pending id: %s (%v)", respLeader.Body, err)
+	}
+	leaderApproveW := e.do(http.MethodPost, "/api/agent-approvals/"+pendingLeader.ID+"/approve", nil, e.pageCookie(), origin("http://"+e.host))
+	var leaderView agentApprovalView
+	if leaderApproveW.Code != http.StatusOK || json.Unmarshal(leaderApproveW.Body.Bytes(), &leaderView) != nil || leaderView.Status != approvalFailed || !strings.Contains(string(leaderView.Result), "团队 Leader") {
+		t.Fatalf("approved cross-workspace leader must be refused: code=%d view=%+v result=%s", leaderApproveW.Code, leaderView, leaderView.Result)
+	}
+
+	// 2d. Even after /clear moves binding.json to another session, the original
+	// launch alias still enforces readonly autonomy across workspaces.
+	otherTr := filepath.Join(filepath.Dir(trPath), store.UUID()+".jsonl")
+	if err := store.Write(restrictedRun.ID, "binding.json", providers.Binding{SessionID: "after-clear", Transcript: otherTr}); err != nil {
+		t.Fatal(err)
+	}
+	planAfterClear, refusedAfterClear := e.s.prepareSession(context.Background(), sessionAction{
+		WS: wsA, Engine: "claude", NewTab: true, Profile: "Fake CC",
+	}, sid, false)
+	if refusedAfterClear != nil {
+		t.Fatalf("resume after /clear refused: %+v", refusedAfterClear)
+	}
+	if planAfterClear.m.Autonomy != providers.AutonomyReadonly {
+		t.Fatalf("autonomy dropped after /clear moved binding: got %q, want %q", planAfterClear.m.Autonomy, providers.AutonomyReadonly)
+	}
+
+	// 2e. Corrupt binding.json on a restricted run in the same native home fails closed.
+	if err := store.WriteFile(restrictedRun.ID, "binding.json", []byte("{broken")); err != nil {
+		t.Fatal(err)
+	}
+	if _, refusedCorrupt := e.s.prepareSession(context.Background(), sessionAction{
+		WS: wsA, Engine: "claude", NewTab: true, Profile: "Fake CC",
+	}, sid, false); refusedCorrupt == nil {
+		t.Fatal("corrupt binding.json on restricted run must fail closed")
 	}
 }

@@ -221,4 +221,117 @@ final class MacCapRunTests: XCTestCase {
         relay.cancel()
         await fulfillment(of: [done], timeout: 1)
     }
+
+    func testFastExitingLargeOutputDrainsCompletelyOverSlowRemoteRelay() async throws {
+        let relay = MacCapRunRelay()
+        let process = MacCapProcess(onStop: { relay.cancel() })
+        let output = RunCapture()
+        let script = #"dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\0' 'A'"#
+        let code = try await process.run(path: "/bin/sh", args: ["-c", script], timeout: 5) { stream, data in
+            try relay.emit(stream: stream, data: data) { seq, s, chunk in
+                output.put(s, chunk)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+                    relay.acknowledge(seq)
+                }
+            }
+        }
+        XCTAssertEqual(code, 0)
+        XCTAssertNil(process.outputWarning, "normal EOF drain must not trigger escaped-descendant warning")
+        let text = output.text("stdout")
+        XCTAssertEqual(text.count, 65536, "all 64 KiB must arrive even when remote acks exceed 250 ms")
+        XCTAssertEqual(text, String(repeating: "A", count: 65536))
+    }
+
+    func testRelayFailureDuringPostExitDrainIsNotSwallowed() async throws {
+        let relay = MacCapRunRelay()
+        let process = MacCapProcess(onStop: { relay.cancel() })
+        let script = #"dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\0' 'B'"#
+        do {
+            _ = try await process.run(path: "/bin/sh", args: ["-c", script], timeout: 5) { stream, data in
+                try relay.emit(stream: stream, data: data) { seq, _, _ in
+                    if seq == 1 {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+                            relay.acknowledge(seq)
+                        }
+                    } else {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+                            relay.cancel()
+                        }
+                    }
+                }
+            }
+            XCTFail("relay failure during post-exit drain must not return exit code 0")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+    }
+
+    #if os(Linux)
+    func testSpammingEscapedDescendantIsBoundedAfterLeaderExit() async throws {
+        var previous: Int32 = 0
+        XCTAssertEqual(withUnsafeMutablePointer(to: &previous) { runTestPrctl(37, UInt(bitPattern: $0), 0, 0, 0) }, 0)
+        XCTAssertEqual(runTestPrctl(36, 1, 0, 0, 0), 0)
+        defer { _ = runTestPrctl(36, UInt(previous), 0, 0, 0) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pidFile = dir.appendingPathComponent("spam.pid").path
+        defer {
+            if let text = try? String(contentsOfFile: pidFile),
+               let child = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                _ = kill(child, SIGKILL)
+                var status: Int32 = 0
+                while waitpid(child, &status, 0) < 0 && errno == EINTR {}
+            }
+        }
+        let process = MacCapProcess()
+        let script = "setsid /bin/sh -c 'echo $$ > \"\(pidFile)\"; exec yes' & while [ ! -s \"\(pidFile)\" ]; do :; done; exit 7"
+        let start = Date()
+        let code = try await process.run(path: "/bin/sh", args: ["-c", script], timeout: 10) { _, _ in }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(code, 7)
+        XCTAssertLessThan(elapsed, 2.0, "spamming escaped descendant must be cut off promptly after leader exit")
+        XCTAssertTrue(process.outputWarning?.contains("有子进程仍持有输出") == true)
+    }
+
+    func testTricklingEscapedDescendantIsBoundedOverSlowRemoteRelay() async throws {
+        var previous: Int32 = 0
+        XCTAssertEqual(withUnsafeMutablePointer(to: &previous) { runTestPrctl(37, UInt(bitPattern: $0), 0, 0, 0) }, 0)
+        XCTAssertEqual(runTestPrctl(36, 1, 0, 0, 0), 0)
+        defer { _ = runTestPrctl(36, UInt(previous), 0, 0, 0) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pidFile = dir.appendingPathComponent("trickle.pid").path
+        defer {
+            if let text = try? String(contentsOfFile: pidFile),
+               let child = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                _ = kill(child, SIGKILL)
+                var status: Int32 = 0
+                while waitpid(child, &status, 0) < 0 && errno == EINTR {}
+            }
+        }
+        let relay = MacCapRunRelay()
+        let process = MacCapProcess(onStop: { relay.cancel() })
+        let output = RunCapture()
+        let script = """
+        setsid /bin/sh -c 'echo $$ > "\(pidFile)"; i=0; while [ "$i" -lt 200 ]; do printf "0123456789abcdef"; sleep 0.03; i=$((i+1)); done' &
+        while [ ! -s "\(pidFile)" ]; do :; done
+        exit 7
+        """
+        let start = Date()
+        let code = try await process.run(path: "/bin/sh", args: ["-c", script], timeout: 5) { stream, data in
+            try relay.emit(stream: stream, data: data) { seq, s, chunk in
+                output.put(s, chunk)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+                    relay.acknowledge(seq)
+                }
+            }
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(code, 7)
+        XCTAssertLessThan(elapsed, 2.0, "trickling escaped descendant over slow relay must obey post-exit wall-clock budget")
+        XCTAssertTrue(process.outputWarning?.contains("有子进程仍持有输出") == true)
+    }
+    #endif
 }

@@ -913,3 +913,186 @@ func TestComposerClaudeInputBoxOpenAndIndentedRows(t *testing.T) {
 		t.Fatal("ComposerInBox(codex) rejected multi-paragraph draft with interior blank line above model footer")
 	}
 }
+
+func TestComposerBusy(t *testing.T) {
+	t.Parallel()
+	rule := "────────────────────────────────────────────────────────────────────────────────"
+	for _, tc := range []struct {
+		name   string
+		engine string
+		lines  []string
+		want   bool
+	}{
+		{
+			name:   "claude active turn with >=2 non-blank rows above input box",
+			engine: "claude",
+			lines: []string{
+				"✻ Thinking… (12s · esc to interrupt)",
+				"  ⎿  Running go test ./...",
+				"◐ medium · /effort",
+				rule,
+				"❯ ",
+				rule,
+				"status",
+			},
+			want: true,
+		},
+		{
+			name:   "claude active turn with >=2 blank rows above input box",
+			engine: "claude",
+			lines: []string{
+				"✻ Working… (ctrl+c to interrupt)",
+				"",
+				"",
+				rule,
+				"❯ ",
+				rule,
+			},
+			want: true,
+		},
+		{
+			name:   "claude active turn with bordered block between spinner and input box",
+			engine: "claude",
+			lines: []string{
+				"✻ Working… (12s · esc to interrupt)",
+				"╭────────────────────╮",
+				"│ tool output        │",
+				"╰────────────────────╯",
+				rule,
+				"❯ ",
+				rule,
+			},
+			want: true,
+		},
+		{
+			name:   "claude dialog footer above prompt",
+			engine: "claude",
+			lines: []string{
+				"Enter to confirm · Esc to cancel",
+				"",
+				"",
+				rule,
+				"❯ ",
+				rule,
+			},
+			want: true,
+		},
+		{
+			name:   "codex active turn with >=2 non-blank rows above borderless prompt",
+			engine: "codex",
+			lines: []string{
+				"• Working (13s • esc to interrupt)",
+				"  Ran go test ./...",
+				"  queued tool output",
+				"› Ask Codex to do anything",
+				"",
+				"  ? for shortcuts",
+			},
+			want: true,
+		},
+		{
+			name:   "codex active turn with >=2 blank rows above borderless prompt",
+			engine: "codex",
+			lines: []string{
+				"• Working (13s • esc to interrupt)",
+				"",
+				"",
+				"› Ask Codex to do anything",
+				"",
+				"  ? for shortcuts",
+			},
+			want: true,
+		},
+		{
+			name:   "codex borderless workflow banner in footer below shortcuts",
+			engine: "codex",
+			lines: []string{
+				"",
+				"› Ask Codex to do anything",
+				"",
+				"  ? for shortcuts",
+				"  1 agent running in the background",
+			},
+			want: true,
+		},
+		{
+			name:   "codex borderless workflow progress row in footer below shortcuts",
+			engine: "codex",
+			lines: []string{
+				"",
+				"› Ask Codex to do anything",
+				"",
+				"  ? for shortcuts",
+				"  ○ my-workflow 1/3 · 17m17s",
+			},
+			want: true,
+		},
+		{
+			name:   "codex borderless interrupt footer without shortcuts row",
+			engine: "codex",
+			lines: []string{
+				"",
+				"› Ask Codex to do anything",
+				"",
+				"  esc to interrupt",
+			},
+			want: true,
+		},
+		{
+			name:   "earlier turn interrupt above previous prompt is ignored",
+			engine: "claude",
+			lines: []string{
+				"✻ Thinking… (esc to interrupt)",
+				"❯ earlier prompt",
+				"● Done.",
+				rule,
+				"❯ ",
+				rule,
+			},
+			want: false,
+		},
+		{
+			name:   "boxed user draft containing interrupt or workflow text is ignored",
+			engine: "claude",
+			lines: []string{
+				rule,
+				"❯ check:",
+				"  esc to interrupt",
+				"  ○ my-workflow 1/3 · 17m17s",
+				rule,
+				"  status",
+			},
+			want: false,
+		},
+		{
+			name:   "idle claude screen with assistant prose asking do you want to",
+			engine: "claude",
+			lines: []string{
+				"● Fixed it. Do you want to run the remaining checks?",
+				rule,
+				"❯ ",
+				rule,
+				"  status",
+			},
+			want: false,
+		},
+		{
+			name:   "idle borderless codex screen with shortcuts and model footer",
+			engine: "codex",
+			lines: []string{
+				"• Done.",
+				"› Ask Codex to do anything",
+				"",
+				"  ? for shortcuts",
+				"  gpt-5.4 high · 90% left",
+			},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ComposerBusy(tc.engine, tc.lines); got != tc.want {
+				t.Fatalf("ComposerBusy(%s, %s) = %v, want %v", tc.engine, tc.name, got, tc.want)
+			}
+		})
+	}
+}

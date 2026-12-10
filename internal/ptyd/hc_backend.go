@@ -32,10 +32,15 @@ const (
 	hcPlainInputChunkBytes = 64 << 10
 	hcCreditBatchBytes     = 16 << 10
 	hcUnreadHighWater      = 1024
+	hcInputWaitMin         = 2 * time.Millisecond
+	hcInputWaitMax         = 50 * time.Millisecond
 	maxSelfDocVersions     = 64
 )
 
-var unreadSlaveInput = unreadSlaveInputByPID
+var (
+	unreadSlaveInput    = unreadSlaveInputByPID
+	hcInputStallTimeout = 8 * time.Second
+)
 
 var (
 	ownedSocketRefsMu sync.Mutex
@@ -2006,31 +2011,58 @@ func (s *hcSession) writeChunkNoReconnect(data []byte, user bool) (*herdrcore.At
 }
 
 func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint64, check func() error) error {
-	t.writeMu.Lock()
+	return s.WriteInputContext(context.Background(), t, data, user, handoff, t.interruptSeq.Load(), check)
+}
+
+func (s *hcSession) WriteInputContext(ctx context.Context, t *terminal, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.closed.Load() {
+		return errTerminalExited
+	}
+	if err := t.writeMu.LockContext(ctx, t.exited); err != nil {
+		return err
+	}
 	defer t.writeMu.Unlock()
 	if s.closed.Load() {
 		return errTerminalExited
 	}
 
+	var sctxDone <-chan struct{}
+	if s.ctx != nil {
+		sctxDone = s.ctx.Done()
+	}
+	ctxDone := ctx.Done()
+
 	var at time.Time
 	firstChunk := true
 	reattachedForChunk := false
+	var stallDeadline time.Time
+	lastProgressUnread := -1
+	backoff := hcInputWaitMin
 	var waitTimer *time.Timer
 	defer func() {
 		if waitTimer != nil {
 			waitTimer.Stop()
 		}
 	}()
+	exitedErr := func() error {
+		if firstChunk {
+			return errTerminalExited
+		}
+		return os.ErrClosed
+	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		t.inputMu.Lock()
 		t.mu.Lock()
 		if s.closed.Load() {
 			t.mu.Unlock()
 			t.inputMu.Unlock()
-			if firstChunk {
-				return errTerminalExited
-			}
-			return os.ErrClosed
+			return exitedErr()
 		}
 		if handoff != t.inputHandoff {
 			t.mu.Unlock()
@@ -2040,7 +2072,7 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		if !t.meta.Alive {
 			t.mu.Unlock()
 			t.inputMu.Unlock()
-			return errTerminalExited
+			return exitedErr()
 		}
 		if check != nil {
 			if err := check(); err != nil {
@@ -2063,6 +2095,12 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		if isAgent {
 			chunkLimit = hcInputChunkBytes
 		}
+		multiChunk := !firstChunk || len(data) > chunkLimit
+		if multiChunk && t.interruptSeq.Load() != startIntSeq {
+			t.mu.Unlock()
+			t.inputMu.Unlock()
+			return errInputInterrupted
+		}
 
 		// Pace multi-chunk writes on Agent terminals against the kernel slave
 		// TTY input queue so unread paste bytes never pile up in herdr-core's
@@ -2083,27 +2121,75 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 			}
 			if unread >= limit {
 				t.inputMu.Unlock()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				intSeq, intCh := t.interruptSignal()
+				if intSeq != startIntSeq {
+					return errInputInterrupted
+				}
+				now := time.Now()
+				if stallDeadline.IsZero() || unread < lastProgressUnread {
+					stallDeadline = now.Add(hcInputStallTimeout)
+					lastProgressUnread = unread
+					backoff = hcInputWaitMin
+				} else if unread > lastProgressUnread {
+					lastProgressUnread = unread
+				}
+				rem := stallDeadline.Sub(now)
+				if rem <= 0 {
+					return errInputStalled
+				}
+				step := backoff
+				if rem < step {
+					step = rem
+				}
 				select {
 				case <-s.flushWake:
+					backoff = hcInputWaitMin
+				case <-intCh:
+					return errInputInterrupted
+				case <-ctxDone:
+					return ctx.Err()
 				case <-s.exitDone:
-				case <-s.ctx.Done():
-				case <-resetTimer(&waitTimer, 2*time.Millisecond).C:
+					return exitedErr()
+				case <-sctxDone:
+					return exitedErr()
+				case <-resetTimer(&waitTimer, step).C:
+					if backoff < hcInputWaitMax {
+						backoff *= 2
+						if backoff > hcInputWaitMax {
+							backoff = hcInputWaitMax
+						}
+					}
 				}
 				continue
 			}
 			t.mu.Lock()
+			if err := ctx.Err(); err != nil {
+				t.mu.Unlock()
+				t.inputMu.Unlock()
+				return err
+			}
+			if multiChunk && t.interruptSeq.Load() != startIntSeq {
+				t.mu.Unlock()
+				t.inputMu.Unlock()
+				return errInputInterrupted
+			}
 			if s.closed.Load() {
 				t.mu.Unlock()
 				t.inputMu.Unlock()
-				if firstChunk {
-					return errTerminalExited
-				}
-				return os.ErrClosed
+				return exitedErr()
+			}
+			if handoff != t.inputHandoff {
+				t.mu.Unlock()
+				t.inputMu.Unlock()
+				return errTerminalIdentityChanged
 			}
 			if !t.meta.Alive {
 				t.mu.Unlock()
 				t.inputMu.Unlock()
-				return errTerminalExited
+				return exitedErr()
 			}
 			if check != nil {
 				if err := check(); err != nil {
@@ -2130,15 +2216,27 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		if err != nil {
 			t.inputMu.Unlock()
 			if !reattachedForChunk && (errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, net.ErrClosed)) && !s.closed.Load() {
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+				if multiChunk && t.interruptSeq.Load() != startIntSeq {
+					return errInputInterrupted
+				}
 				if ok, _ := s.reattachAfterDisconnect(att); ok {
 					reattachedForChunk = true
 					continue
 				}
 			}
+			if errors.Is(err, errTerminalExited) {
+				return exitedErr()
+			}
 			return err
 		}
 		reattachedForChunk = false
 		firstChunk = false
+		stallDeadline = time.Time{}
+		lastProgressUnread = -1
+		backoff = hcInputWaitMin
 		data = data[len(chunk):]
 		if len(data) == 0 {
 			if user {
@@ -2159,13 +2257,33 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		// the chunk to reach the kernel PTY slave queue (or be consumed) so we
 		// keep at most one chunk in flight in userspace across release-agent handoffs.
 		if s.fc != nil && !s.closed.Load() {
-			fctx, fcancel := context.WithTimeout(s.ctx, 500*time.Millisecond)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if multiChunk && t.interruptSeq.Load() != startIntSeq {
+				return errInputInterrupted
+			}
+			fctx, fcancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			var stopAfter func() bool
+			if s.ctx != nil {
+				stopAfter = context.AfterFunc(s.ctx, fcancel)
+			}
 			_, _ = s.fc.TerminalGet(fctx, s.addr)
+			if stopAfter != nil {
+				stopAfter()
+			}
 			fcancel()
 		}
 		settleDeadline := time.Now().Add(5 * time.Millisecond)
 		settleStep := 500 * time.Microsecond
 		for time.Now().Before(settleDeadline) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			intSeq, intCh := t.interruptSignal()
+			if multiChunk && intSeq != startIntSeq {
+				return errInputInterrupted
+			}
 			if s.closed.Load() || s.readBytes.Load() != readBefore {
 				break
 			}
@@ -2176,10 +2294,14 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 			select {
 			case <-s.flushWake:
 				settleDeadline = time.Time{}
+			case <-intCh:
+				return errInputInterrupted
+			case <-ctxDone:
+				return ctx.Err()
 			case <-s.exitDone:
-				settleDeadline = time.Time{}
-			case <-s.ctx.Done():
-				settleDeadline = time.Time{}
+				return exitedErr()
+			case <-sctxDone:
+				return exitedErr()
 			case <-resetTimer(&waitTimer, settleStep).C:
 			}
 			if settleStep < time.Millisecond {

@@ -624,10 +624,57 @@ func (idx *taskCapIndex) invalidateDir(dir string) {
 	idx.mu.Unlock()
 }
 
-// callerTaskCap returns the strictest autonomy of the tasks this process was
-// started from, and which task set it; "" when it was not started by a task.
-func callerTaskCap() (level, from string, err error) {
-	return TaskCapOf(os.Getpid(), os.Getenv(envTaskID))
+// callerTaskCap returns the strictest autonomy of the background tasks and
+// enclosing interactive Agent runs this process was started from, and which
+// task or Agent run set it; "" when uncapped.
+func callerTaskCap() (level, from string, fromAgent bool, err error) {
+	peerTask := ResolveTaskPeer(os.Getpid(), os.Getenv(envTaskID), false)
+	if peerTask.CapErr != nil {
+		return "", "", false, peerTask.CapErr
+	}
+	level, from = peerTask.CapLevel, peerTask.CapFrom
+	applyRun := func(runID string, ignoreMissing bool) error {
+		if runID == "" {
+			return nil
+		}
+		m, err := store.Manifest(runID)
+		if err != nil {
+			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if m.Autonomy == "" || m.Autonomy == AutonomyFull {
+			return nil
+		}
+		if !ValidAutonomy(m.Autonomy) {
+			return fmt.Errorf("Agent %s 自主级别无效：%q", runID, m.Autonomy)
+		}
+		if level == "" {
+			level, from, fromAgent = m.Autonomy, runID, true
+		} else if combined := stricterAutonomy(level, m.Autonomy); combined != level {
+			level, from, fromAgent = combined, runID, true
+		}
+		return nil
+	}
+	peerRun, err := AgentRunFromPeer(os.Getpid())
+	if err != nil {
+		return "", "", false, err
+	}
+	if err := applyRun(peerRun, false); err != nil {
+		return "", "", false, err
+	}
+	if peerTask.CallerRun != "" && peerTask.CallerRun != peerRun {
+		if err := applyRun(peerTask.CallerRun, true); err != nil {
+			return "", "", false, err
+		}
+	}
+	if claimedRun := os.Getenv("LOOM_RUN_ID"); claimedRun != "" && claimedRun != peerRun && claimedRun != peerTask.CallerRun {
+		if err := applyRun(claimedRun, true); err != nil {
+			return "", "", false, err
+		}
+	}
+	return level, from, fromAgent, nil
 }
 
 // TaskCapOf is callerTaskCap for another process: pid and its ancestors, and
@@ -1047,7 +1094,7 @@ func TaskRunIdentity(peer int, explicit, claimed string) (string, error) {
 // level takes the caller's, one with any capability the caller lacks is
 // refused (BG78-01: workspace from workspace-shell adds sub-agents).
 func capTaskAutonomy(requested string) (string, error) {
-	limit, from, err := callerTaskCap()
+	limit, from, fromAgent, err := callerTaskCap()
 	if err != nil || limit == "" {
 		return requested, err
 	}
@@ -1058,6 +1105,9 @@ func capTaskAutonomy(requested string) (string, error) {
 		hint := "--autonomy " + limit
 		if limit != AutonomyReadonly {
 			hint += " 或 readonly"
+		}
+		if fromAgent {
+			return "", fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），不能派出或续跑自主级别 %s 的任务：它多出%s；改用 %s", from, limit, requested, autonomyExtra(requested, limit), hint)
 		}
 		return "", fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），不能派出或续跑自主级别 %s 的任务：它多出%s；改用 %s", from, limit, requested, autonomyExtra(requested, limit), hint)
 	}

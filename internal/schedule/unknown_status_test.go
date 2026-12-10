@@ -530,3 +530,164 @@ func (s *scriptedShell) startCount() int {
 	defer s.mu.Unlock()
 	return len(s.starts)
 }
+
+// Bug #29: reconcileUnknown runs while the daemon is live and must only run
+// missed-slot bookkeeping for its own item, never marking unrelated due items
+// as missed before the next Tick fires.
+func TestReconcileUnknownDoesNotMarkUnrelatedItemMissed(t *testing.T) {
+	cases := []struct {
+		name      string
+		probes    []agentProbe
+		drainErr  error
+		wantState RunStatus
+	}{
+		{
+			name:      "ended",
+			probes:    []agentProbe{{err: errors.New("transient")}, {state: AgentState{Ended: true, Outcome: "reported_done"}}},
+			wantState: RunDone,
+		},
+		{
+			name:      "gone",
+			probes:    []agentProbe{{err: errors.New("transient")}, {err: os.ErrNotExist}},
+			wantState: RunFailed,
+		},
+		{
+			name:      "alive",
+			probes:    []agentProbe{{err: errors.New("transient")}, {state: AgentState{Ended: false}}},
+			wantState: RunRunning,
+		},
+		{
+			name:      "exhausted",
+			drainErr:  errors.New("permanent"),
+			wantState: RunUnknown,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newScriptedStatusAgent()
+			f := newFixture(t, func(o *Options) {
+				o.Agent = agent
+				o.PollInterval = time.Millisecond
+			})
+			itemA := f.createWith("待对账任务A", func(it *Item) {
+				it.Cron = "* * * * *"
+				it.CatchUp = false
+			})
+			itemB := f.createWith("无关定时任务B", func(it *Item) {
+				it.Cron = "* * * * *"
+				it.CatchUp = false
+			})
+
+			start := f.clk.Now()
+			old := f.seedRunningRound(itemA, "old-task", start.Add(-5*time.Minute))
+			// Seed B's cursor at start so nothing is missed at startup.
+			f.svc.mu.Lock()
+			st := f.svc.doc.clone()
+			st.Cursors[itemB.ID] = start
+			if err := f.svc.saveLocked(st); err != nil {
+				f.svc.mu.Unlock()
+				t.Fatal(err)
+			}
+			f.svc.mu.Unlock()
+
+			if tc.drainErr != nil {
+				agent.setDrainErr("old-task", tc.drainErr)
+			} else {
+				// Hold reconcileUnknown on transient failures until we advance the clock.
+				agent.setDrainErr("old-task", errors.New("transient"))
+			}
+
+			f.svc.resume()
+			f.svc.markMissed(start)
+
+			// Advance wall clock to itemB's next scheduled minute before Tick runs.
+			dueAt := start.Add(time.Minute)
+			f.clk.Set(dueAt)
+
+			if tc.drainErr == nil {
+				agent.setDrainErr("old-task", nil)
+				agent.setProbes("old-task", tc.probes[1:])
+			}
+
+			waitFor(t, "reconcileUnknown finished for itemA", func() bool {
+				f.svc.mu.Lock()
+				_, stillUnknown := f.svc.unknown[itemA.ID]
+				f.svc.mu.Unlock()
+				if tc.wantState == RunRunning {
+					if stillUnknown {
+						return false
+					}
+					// For alive, wait until itemA's missed slot has been recorded.
+					runs, _ := f.svc.Runs(itemA.ID, 10)
+					for _, r := range runs {
+						if r.Status == RunMissed {
+							return true
+						}
+					}
+					return false
+				}
+				r, _ := f.svc.Run(old.ID)
+				return !stillUnknown && r.Status == tc.wantState
+			})
+
+			// Unrelated itemB must NOT have been marked missed.
+			runsB, err := f.svc.Runs(itemB.ID, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range runsB {
+				if r.Status == RunMissed {
+					t.Fatalf("unrelated itemB was falsely marked missed: %+v", r)
+				}
+			}
+			for _, n := range f.svc.Notices() {
+				if strings.Contains(n.Body, itemB.Name) {
+					t.Fatalf("unrelated itemB appeared in missed notice: %+v", n)
+				}
+			}
+
+			// The next live Tick must dispatch itemB normally.
+			f.svc.Tick(dueAt)
+			runsB, err = f.svc.Runs(itemB.ID, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(runsB) != 1 || runsB[0].Status != RunRunning {
+				t.Fatalf("unrelated itemB did not run on Tick after reconcileUnknown: %+v", runsB)
+			}
+		})
+	}
+}
+
+func TestMarkMissedForSkipsDispatchAfterClose(t *testing.T) {
+	agent := newScriptedStatusAgent()
+	f := newFixture(t, func(o *Options) {
+		o.Agent = agent
+		o.PollInterval = time.Millisecond
+	})
+	item := f.createWith("关闭后不补跑", func(it *Item) {
+		it.Cron = "* * * * *"
+		it.CatchUp = true
+	})
+	now := f.clk.Now()
+	f.svc.mu.Lock()
+	st := f.svc.doc.clone()
+	st.Cursors[item.ID] = now.Add(-5 * time.Minute)
+	if err := f.svc.saveLocked(st); err != nil {
+		f.svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.svc.mu.Unlock()
+
+	f.svc.Close()
+	f.svc.markMissedFor(now, item.ID)
+
+	if agent.startCount() != 0 {
+		t.Fatalf("markMissedFor dispatched %d starts after Close()", agent.startCount())
+	}
+	runs, _ := f.svc.Runs(item.ID, 10)
+	if len(runs) != 0 {
+		t.Fatalf("markMissedFor mutated runs after Close(): %+v", runs)
+	}
+}

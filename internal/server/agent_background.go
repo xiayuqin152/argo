@@ -13,15 +13,24 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"loom/internal/agent/model"
 )
+
+// bgCommandTaskRoot is this user's Claude Code temp directory, matching
+// providers.claudeTaskRoot; tests replace it.
+var bgCommandTaskRoot = func() string { return fmt.Sprintf("/tmp/claude-%d", os.Getuid()) }
 
 const (
 	bgTailBytes = 4 << 10 // what a row's last lines are read from
@@ -64,18 +73,110 @@ func bgCommandList(agents []model.Agent, now time.Time) []bgCommand {
 	return out
 }
 
+// openBgCommandOutput walks from the canonical parent of root down to path one
+// component at a time with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC. Only filepath.Dir(root)
+// is resolved through EvalSymlinks (so macOS /tmp -> /private/tmp works while
+// root itself and every descendant beneath it are never followed as symlinks).
+// Root must be a directory owned by this user and not world-writable; the leaf
+// must be a single-link regular file owned by this user.
+func openBgCommandOutput(root, path string) (*os.File, os.FileInfo, error) {
+	if root == "" || path == "" || strings.ContainsAny(path, "\x00") || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, nil, errors.New("输出路径无效")
+	}
+	root = filepath.Clean(root)
+	if !filepath.IsAbs(root) || root == "/" {
+		return nil, nil, errors.New("任务目录无效")
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, nil, errors.New("输出路径超出允许范围")
+	}
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(root))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !filepath.IsAbs(parentReal) {
+		return nil, nil, errors.New("任务目录无效")
+	}
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	step := func(part string, dir bool) error {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "/\x00") {
+			syscall.Close(fd)
+			return errors.New("输出路径无效")
+		}
+		flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+		if dir {
+			flags |= syscall.O_DIRECTORY
+		}
+		next, err := unix.Openat(fd, part, flags, 0)
+		syscall.Close(fd)
+		if err != nil {
+			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+				return errors.New("不是普通文件")
+			}
+			return err
+		}
+		fd = next
+		return nil
+	}
+	for _, part := range strings.FieldsFunc(parentReal, func(r rune) bool { return r == '/' }) {
+		if err := step(part, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := step(filepath.Base(root), true); err != nil {
+		return nil, nil, err
+	}
+	var rootSt syscall.Stat_t
+	if err := syscall.Fstat(fd, &rootSt); err != nil {
+		syscall.Close(fd)
+		return nil, nil, err
+	}
+	uid := uint32(os.Getuid())
+	if rootSt.Mode&syscall.S_IFMT != syscall.S_IFDIR || rootSt.Uid != uid || rootSt.Mode&0o002 != 0 {
+		syscall.Close(fd)
+		return nil, nil, errors.New("任务目录权限或归属不安全")
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	for i, part := range parts {
+		if err := step(part, i < len(parts)-1); err != nil {
+			return nil, nil, err
+		}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, errors.New("不是普通文件")
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		if sys.Uid != uid {
+			f.Close()
+			return nil, nil, errors.New("输出文件不属于当前用户")
+		}
+		if sys.Nlink != 1 {
+			f.Close()
+			return nil, nil, errors.New("输出文件不允许有多个硬链接")
+		}
+	}
+	if fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); err == nil {
+		_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFL, fl&^unix.O_NONBLOCK)
+	}
+	return f, st, nil
+}
+
 // bgCommandOutput is the last max bytes of a regular output file, from its
 // first whole line, without terminal controls; truncated when it started
 // later than the file does.
 func bgCommandOutput(path string, limit int64) (string, bool, error) {
-	st, err := os.Lstat(path)
-	if err != nil {
-		return "", false, err
-	}
-	if !st.Mode().IsRegular() {
-		return "", false, errors.New("不是普通文件")
-	}
-	f, err := os.Open(path)
+	f, st, err := openBgCommandOutput(bgCommandTaskRoot(), path)
 	if err != nil {
 		return "", false, err
 	}

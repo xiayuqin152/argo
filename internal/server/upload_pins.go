@@ -110,6 +110,9 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 				return nil, fmt.Errorf("%s: %w", path, err)
 			}
 			for _, it := range doc.Items {
+				if it.nativeAccepted() && it.DeliveryUnknown == "" {
+					continue
+				}
 				scanItem(it)
 			}
 		}
@@ -127,6 +130,9 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 				return nil, fmt.Errorf("%s: %w", sessionPath, err)
 			}
 			for _, row := range doc.Items {
+				if row.Item.nativeAccepted() && row.Item.DeliveryUnknown == "" {
+					continue
+				}
 				scanItem(row.Item)
 			}
 			for _, row := range doc.Later {

@@ -325,6 +325,18 @@ async function forgetSeed(key) {
   const seeds = store.get(SEEDS_KEY, {});
   if (seeds && typeof seeds === 'object' && key in seeds) { delete seeds[key]; store.set(SEEDS_KEY, seeds); }
 }
+async function forgetHostSeeds(hostID) {
+  if (!hostID || !await seedsOwned) return;
+  const seeds = store.get(SEEDS_KEY, {});
+  if (!seeds || typeof seeds !== 'object' || Array.isArray(seeds)) return;
+  const prefix = `${hostID}|`;
+  const next = { ...seeds };
+  let removed = false;
+  for (const k of Object.keys(next)) {
+    if (k.startsWith(prefix)) { delete next[k]; removed = true; }
+  }
+  if (removed) store.set(SEEDS_KEY, next);
+}
 const state = () => ensureEditorTabs(app.ws);
 const activeTab = () => state()?.tabs.find(t => t.id === state().active) || null;
 function sameFolders(a, b) {
@@ -395,16 +407,31 @@ function retryHost(hostID) {
 // requests with one valid cookie throughout. `ensure` without force already
 // rotates once the renewal margin is reached; a visible page checks again in
 // case a background timer was throttled.
+function hasLiveRemoteFrame(hostID, origin = null) {
+  const view = hostView(hostID);
+  if (!view?.online) return false;
+  return [...frames.values()].some((f) =>
+    f.hostID === hostID
+    && f.editorOrigin
+    && f.url
+    && !f.offline
+    && (!view.editorOrigin || view.editorOrigin === f.editorOrigin)
+    && (!origin || f.editorOrigin === origin));
+}
 async function renew(hostID) {
-  if (![...frames.values()].some((f) => f.hostID === hostID && f.editorOrigin && f.url)) return;
+  if (!hasLiveRemoteFrame(hostID)) return;
   try {
-    scheduleRenewal(hostID, await sessions.ensure(hostID));
+    const session = await sessions.ensure(hostID);
+    if (hasLiveRemoteFrame(hostID, session.origin)) scheduleRenewal(hostID, session);
   } catch {
     clearRenew(hostID);
-    renewTimers.set(hostID, setTimeout(() => {
+    if (!hasLiveRemoteFrame(hostID)) return;
+    const timer = setTimeout(() => {
+      if (renewTimers.get(hostID) === timer) renewTimers.delete(hostID);
       const cached = sessions.peek(hostID);
-      if (cached) scheduleRenewal(hostID, cached);
-    }, RENEW_RETRY_MS));
+      if (cached && hasLiveRemoteFrame(hostID, cached.origin)) scheduleRenewal(hostID, cached);
+    }, RENEW_RETRY_MS);
+    renewTimers.set(hostID, timer);
   }
 }
 function scheduleRenewal(hostID, session) {
@@ -415,7 +442,9 @@ function scheduleRenewal(hostID, session) {
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
-    for (const hostID of new Set([...frames.values()].filter((f) => f.editorOrigin).map((f) => f.hostID))) renew(hostID);
+    for (const hostID of new Set([...frames.values()].filter((f) => f.editorOrigin).map((f) => f.hostID))) {
+      if (hasLiveRemoteFrame(hostID)) renew(hostID);
+    }
   });
 }
 
@@ -536,6 +565,70 @@ function hostStateChanged() {
   }
 }
 bus.on('hosts', hostStateChanged);
+
+export function retireHost(hostID) {
+  if (!hostID) return;
+  const prefix = `${hostID}|`;
+  for (const [key, f] of [...frames]) {
+    if (f.hostID === hostID) evict(key);
+  }
+  for (const key of [...shownAt.keys()]) {
+    if (key.startsWith(prefix)) shownAt.delete(key);
+  }
+  for (const key of [...cleanUnloaded]) {
+    if (key.startsWith(prefix)) cleanUnloaded.delete(key);
+  }
+  dismissed.delete(hostID);
+  sessions.forget(hostID);
+  clearRenew(hostID);
+  if (editorHealthHost === hostID) {
+    editorHealth = null;
+    editorHealthHost = null;
+  }
+  void forgetHostSeeds(hostID);
+  scheduleUnload();
+}
+
+export function retireWorkspace(hostID, wsID) {
+  if (!hostID || !wsID) return;
+  const prefix = `${hostID}|${wsID}|`;
+  for (const [key, f] of [...frames]) {
+    if (f.hostID === hostID && f.ws === wsID) evict(key);
+  }
+  for (const key of [...shownAt.keys()]) {
+    if (key.startsWith(prefix)) shownAt.delete(key);
+  }
+  for (const key of [...cleanUnloaded]) {
+    if (key.startsWith(prefix)) cleanUnloaded.delete(key);
+  }
+  scheduleUnload();
+}
+
+function pruneMissingWorkspaces(hostID, workspaces) {
+  if (!hostID || !Array.isArray(workspaces)) return;
+  const present = new Set(workspaces.map((w) => w?.id).filter(Boolean));
+  const missing = new Set();
+  for (const f of frames.values()) {
+    if (f.hostID === hostID && !present.has(f.ws)) missing.add(f.ws);
+  }
+  const prefix = `${hostID}|`;
+  for (const key of shownAt.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const ws = key.slice(prefix.length).split('|')[0];
+    if (ws && !present.has(ws)) missing.add(ws);
+  }
+  for (const key of cleanUnloaded) {
+    if (!key.startsWith(prefix)) continue;
+    const ws = key.slice(prefix.length).split('|')[0];
+    if (ws && !present.has(ws)) missing.add(ws);
+  }
+  for (const wsID of missing) retireWorkspace(hostID, wsID);
+}
+
+bus.on('hosts-removed', (ids) => { for (const id of ids || []) retireHost(id); });
+bus.on('workspace-deleted', ({ hostID, wsID } = {}) => retireWorkspace(hostID, wsID));
+bus.on('workspace-lists', () => pruneMissingWorkspaces(activeHostID(), app.workspaces));
+bus.on('workspace-list-read', ({ hostID, workspaces } = {}) => pruneMissingWorkspaces(hostID, workspaces));
 
 function revealActive() {
   if (!tabsEl || app.ui.codeHidden || (app.settings.rightPanel || 'files') !== 'editor') return;
@@ -896,6 +989,13 @@ function evict(key) {
   stopFrameAppearance(f);
   f.installView?.stop();
   clearExpectedWindow(f.ctx, f.token);
+  if (typeof reviewPending !== 'undefined') {
+    const pending = reviewPending.get(f.token);
+    if (pending) {
+      pending.cancel?.();
+      reviewPending.delete(f.token);
+    }
+  }
   // Let the workbench unload before the element goes: removing the iframe in
   // the same task drops its extension host connection without the goodbye,
   // and openvscode then keeps that host for its 3 h reconnection grace (E-02).
@@ -1174,14 +1274,23 @@ registerRelease('editor', { label: '编辑器', release: async () => {
 function exitReview(f) {
   if (reviewPending.has(f.token)) return;
   const r = reviews.get(frameKeyFor(f)), requestId = `review-exit-${++reviewSeq}`;
+  let done = false;
   const timer = setTimeout(() => finish('编辑器没有响应，审阅窗口保留'), 20000);
+  const cancel = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    reviewPending.delete(f.token);
+  };
   const finish = error => {
+    if (done) return;
+    done = true;
     clearTimeout(timer); reviewPending.delete(f.token);
     if (error) toast('返回代码失败：' + error, 'err');
     else if (reviews.get(frameKeyFor(f)) === r) reviews.delete(frameKeyFor(f));
     renderBar();
   };
-  reviewPending.set(f.token, { requestId, finish, frame: f }); renderBar();
+  reviewPending.set(f.token, { requestId, finish, cancel, frame: f }); renderBar();
   sendToCode({ type: 'reviewExit', context: f.ctx, requestId }, ok => { if (!ok) finish('编辑器未连接'); });
 }
 onBridge('reviewExit', (m, meta) => {

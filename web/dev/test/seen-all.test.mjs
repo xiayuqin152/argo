@@ -105,3 +105,41 @@ test('undo restores only the completed turn the batch originally marked', async 
   assert.equal(a.unread, false, 'undo must not make a later already-viewed turn unread');
   assert.equal(kept.size, 0);
 });
+
+test('custom match predicate marks finished-unread cards past UNREAD_FOR while default keeps 30m cutoff', async () => {
+  const recent = card('recent', { stateStartedAt: ago(5) });
+  const older = card('older', { stateStartedAt: ago(90) });
+  const askingOld = card('asking-old', { stateStartedAt: ago(90), endsAsking: '继续吗？' });
+  const waitingCard = card('waiting', { state: 'waiting', stateStartedAt: ago(90) });
+  const list = [recent, older, askingOld, waitingCard];
+  const liveMap = new Map(list.map((c) => [c.run, c]));
+  const live = (run) => liveMap.get(run);
+
+  // Default behavior preserves 30-minute UNREAD_FOR cutoff for Overview/Team.
+  assert.deepEqual(unseenOf(list, live, now).map((a) => a.run), ['recent']);
+
+  // Custom predicate (Persona sidebar indefinite unread-done) includes older done-unread cards.
+  const match = (a) => !!a && a.state === 'done' && !a.interrupted && a.unread === true && !a.endsAsking;
+  assert.deepEqual(unseenOf(list, live, now, match).map((a) => a.run), ['recent', 'older']);
+
+  const sent = [];
+  const kept = new Map();
+  let undo;
+  const marked = await markAllSeen(list, {
+    live,
+    seen: async (run) => { sent.push(run); },
+    emit() {},
+    say: (_text, _kind, opts) => { undo = opts?.action?.run; },
+    kept,
+    now: () => now,
+    match,
+  });
+  assert.equal(marked, 2);
+  assert.deepEqual(sent, ['recent', 'older']);
+  assert.equal(recent.unread, false);
+  assert.equal(older.unread, false);
+  assert.equal(askingOld.unread, true);
+  undo();
+  assert.equal(older.unread, true);
+  assert.equal(keepUnread(kept, [card('older', { stateStartedAt: ago(90), unread: false })])[0].unread, true);
+});

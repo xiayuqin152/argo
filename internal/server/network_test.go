@@ -1,14 +1,19 @@
 package server
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"loom/internal/argocli"
 	"loom/internal/fetch"
 )
 
@@ -172,5 +177,96 @@ func TestNetworkTestEndpoint(t *testing.T) {
 	}
 	if res.OK || res.Error == "" {
 		t.Fatalf("closed proxy result: %+v", res)
+	}
+}
+
+func TestNetworkProxyTestDoesNotExfiltrateStoredPassword(t *testing.T) {
+	home := networkEnv(t)
+	writeNetworkConfig(t, home, `{"network":{"mode":"custom","proxy":"https://user:supersecret@proxy.test:8080"}}`)
+
+	var seenAuth atomic.Value
+	seenAuth.Store("")
+	var hits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		seenAuth.Store(r.Header.Get("Proxy-Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(attacker.Close)
+
+	au, err := url.Parse(attacker.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofed := "http://user:" + fetch.SecretMask + "@" + au.Host
+
+	// 1. Direct POST /api/network/proxy/test with different host/scheme must never
+	// attach the stored password or SecretMask in Proxy-Authorization.
+	w := httptest.NewRecorder()
+	(&Server{}).testNetworkProxy(w, networkHTTPRequest(t, http.MethodPost, map[string]any{
+		"mode": "custom", "proxy": spoofed, "target": "http://checks.test/",
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("test POST = %d %s", w.Code, w.Body)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("expected direct test request to reach test proxy")
+	}
+	gotAuth := seenAuth.Load().(string)
+	wantSecret := base64.StdEncoding.EncodeToString([]byte("user:supersecret"))
+	if strings.Contains(gotAuth, wantSecret) || strings.Contains(gotAuth, "supersecret") {
+		t.Fatalf("Proxy-Authorization exfiltrated stored password: %q", gotAuth)
+	}
+	if gotAuth != "" {
+		if raw, ok := strings.CutPrefix(gotAuth, "Basic "); ok {
+			if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil && (strings.Contains(string(decoded), "supersecret") || strings.Contains(string(decoded), fetch.SecretMask)) {
+				t.Fatalf("Proxy-Authorization leaked secret/mask: %q", string(decoded))
+			}
+		}
+	}
+
+	// 2. PUT /api/network/proxy changing host or downgrading scheme with SecretMask
+	// must strip the mask and never save the old password to the new host/scheme.
+	for _, nextProxy := range []string{
+		"http://user:" + fetch.SecretMask + "@proxy.test:8080",
+		"https://user:" + fetch.SecretMask + "@other.test:8080",
+		"https://user:" + fetch.SecretMask + "@proxy.test:9090",
+	} {
+		writeNetworkConfig(t, home, `{"network":{"mode":"custom","proxy":"https://user:supersecret@proxy.test:8080"}}`)
+		pw := httptest.NewRecorder()
+		(&Server{}).putNetworkProxy(pw, networkHTTPRequest(t, http.MethodPut, map[string]any{
+			"mode": "custom", "proxy": nextProxy,
+		}))
+		if pw.Code != http.StatusOK {
+			t.Fatalf("PUT %s = %d %s", nextProxy, pw.Code, pw.Body)
+		}
+		st, err := fetch.LoadNetworkSettings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(st.Proxy, "supersecret") || strings.Contains(st.Proxy, fetch.SecretMask) || strings.Contains(st.Proxy, "%2A") {
+			t.Fatalf("PUT %s leaked/kept secret in saved proxy %q", nextProxy, st.Proxy)
+		}
+	}
+
+	// 3. Agent calling POST /api/network/proxy/test over cli.request requires
+	// WriteGlobal approval (202 Pending) and must not dial the proxy without approval.
+	hits.Store(0)
+	e := newEnv(t)
+	e.s.Handler()
+	body, _ := json.Marshal(map[string]any{
+		"mode": "custom", "proxy": spoofed, "target": "http://checks.test/",
+	})
+	resp, err := e.s.cliRequest(context.Background(), e.s.apiMux, argocli.Request{
+		Method: http.MethodPost, Path: "/api/network/proxy/test", Body: body,
+	}, cliCaller{Run: "agent-probe", Workspace: "ws1", Agent: true})
+	if err != nil {
+		t.Fatalf("cliRequest proxy test: %v", err)
+	}
+	if resp.Status != http.StatusAccepted {
+		t.Fatalf("Agent POST /api/network/proxy/test status = %d, want 202 pending approval (%s)", resp.Status, resp.Body)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("unapproved Agent proxy test dialed proxy %d times", hits.Load())
 	}
 }

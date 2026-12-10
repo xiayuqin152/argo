@@ -215,8 +215,44 @@ func (s *Server) repaintAndRescreen(id string, before ptyd.Screen) (ptyd.Screen,
 // composerIdle reports that the run's CLI is at an empty prompt, so 「继续」
 // would be a new instruction and not part of a draft or an answer.
 func (s *Server) composerIdle(id string, p model.Profile) bool {
+	kind := providers.ComposerKind(p)
+	if kind == "" {
+		return false
+	}
 	screen, err := resumeScreen(s, id)
-	return err == nil && providers.ComposerIdle(providers.ComposerKind(p), screen.Lines, screen.CursorX, screen.CursorY)
+	if err != nil {
+		return false
+	}
+	if kind != "claude" && kind != "codex" {
+		return providers.ComposerIdle(kind, screen.Lines, screen.CursorX, screen.CursorY)
+	}
+	if screenNeedsRepaint(kind, screen) {
+		if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+			screen = fresh
+		}
+	}
+	if providers.DialogShown(kind, screen.Lines) || (kind == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
+		return false
+	}
+	// Pass -1 in addition to CursorY because ComposerRunning returns false early
+	// whenever 0 <= y < prompt, which would otherwise miss running banners when
+	// the CLI parks its cursor at (0,0) above the input box. Also check
+	// ComposerBusy so active turns with >=2 output/blank/bordered rows between
+	// the interrupt spinner and input box, or borderless Codex workflow/progress
+	// footers, never fall through to ClaudeInputBoxEmptyWithDim /
+	// CodexInputBoxEmptyWithDim.
+	if providers.ComposerRunning(kind, screen.Lines, screen.CursorY) ||
+		providers.ComposerRunning(kind, screen.Lines, -1) ||
+		providers.ComposerBusy(kind, screen.Lines) {
+		return false
+	}
+	if providers.ComposerIdle(kind, screen.Lines, screen.CursorX, screen.CursorY) {
+		return true
+	}
+	if kind == "claude" {
+		return providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
+	}
+	return providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
 }
 
 // resumeDeliver writes the resume sentence: the delivery path every message

@@ -514,6 +514,9 @@ func (s *Service) HandleAgentState(ws, run, state string, at time.Time) {
 	if event == EventAgentDone && (info.Interrupted || info.Reset) {
 		return // not a finished turn (BG376-01)
 	}
+	if !s.claimAgentSent(run, state) {
+		return
+	}
 	body := strings.TrimSpace(info.Question)
 	if event == EventAgentError {
 		body = strings.TrimSpace(info.Error)
@@ -676,6 +679,23 @@ func (s *Service) noteAgentState(run, state string, at time.Time) bool {
 	switch state {
 	case "waiting", "error", "ptyd-restarted", "done":
 	default:
+		return false
+	}
+	if at, ok := rt.sent[state]; ok && now.Sub(at) < s.opts.DedupWindow {
+		return false
+	}
+	return true
+}
+
+// claimAgentSent stamps the dedup window once HandleAgentState has confirmed
+// the event will actually be dispatched, so suppressed Interrupted/Reset done
+// transitions do not poison rt.sent["done"].
+func (s *Service) claimAgentSent(run, state string) bool {
+	now := s.now()
+	s.agentMu.Lock()
+	defer s.agentMu.Unlock()
+	rt := s.agents[run]
+	if rt == nil {
 		return false
 	}
 	if at, ok := rt.sent[state]; ok && now.Sub(at) < s.opts.DedupWindow {

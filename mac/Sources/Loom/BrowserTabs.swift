@@ -1165,7 +1165,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func refresh(_ view: LoomBrowserView, trigger: BrowserTabStateCoalescer.Trigger = .changed) {
         let id = view.tabID
-        guard !closed else { return }
+        guard !closed, views[id] === view else { return }
         guard let tab = catalog.tab(id) else {
             stateCoalescer.forget(tab: id)
             return
@@ -2608,6 +2608,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             if let view = provisional.removeValue(forKey: pid) { drop(view) }
             return
         }
+        let replacedExisting: Bool
+        if let existing = views.removeValue(forKey: tab.id), existing !== view {
+            drop(existing)
+            lastState[tab.id] = nil
+            replacedExisting = true
+        } else {
+            replacedExisting = false
+        }
         view.tabID = tab.id
         views[tab.id] = view
         panes.rekey(tab: pid, to: tab.id, ws: tab.ws)
@@ -2617,6 +2625,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         syncObservation(view)
         loadInitial(view, tab: tab)
+        if replacedExisting { refresh(view, trigger: .resync) }
         pushTabs()
         layout()
     }
@@ -2636,6 +2645,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return nil
         }
         let view = makeView(tabID: meta.id)
+        if let existing = views.removeValue(forKey: meta.id), existing !== view {
+            drop(existing)
+            lastState[meta.id] = nil
+        }
         views[meta.id] = view
         syncObservation(view)
         if let url = BrowserURL.check(meta.url) {
@@ -3583,7 +3596,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             if case .accept(let text) = answer { return text ?? "" }
             return nil
         }
-        guard let window = page.window, !closed else {
+        guard !closed, let window = page.window else {
+            finishDialog(id, webView: webView, accepted: false)
+            return nil
+        }
+        if let view = webView as? LoomBrowserView,
+           views[view.tabID] !== view, provisional[view.tabID] !== view {
             finishDialog(id, webView: webView, accepted: false)
             return nil
         }
@@ -3614,7 +3632,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private enum DialogKind { case alert, confirm }
     private func nativeDialog(_ webView: WKWebView, message: String, kind: DialogKind,
                               frame: WKFrameInfo, notice: String?) async -> NSApplication.ModalResponse {
-        guard let window = page.window, !closed else {
+        guard !closed, let window = page.window else {
+            finishDialog(notice, webView: webView, accepted: false)
+            return .cancel
+        }
+        if let view = webView as? LoomBrowserView,
+           views[view.tabID] !== view, provisional[view.tabID] !== view {
             finishDialog(notice, webView: webView, accepted: false)
             return .cancel
         }
@@ -3876,10 +3899,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         case .answered?: return nil
         case .native?, nil: break
         }
+        guard !closed, let window = page.window else { return nil }
+        if let view = webView as? LoomBrowserView,
+           views[view.tabID] !== view, provisional[view.tabID] !== view {
+            return nil
+        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = parameters.allowsDirectories
-        guard let window = page.window else { return nil }
         // B-12: a file on the dev machine (not for folder choosers).
         let remote = BrowserRemoteChoice()
         if !parameters.allowsDirectories, onTransferEndpoint?() != nil,
@@ -3891,6 +3918,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             untrackPrompt(token)
             if response == .OK { return panel.urls }
             guard remote.chosen else { return nil }
+            guard !closed, views[view.tabID] === view, onTransferEndpoint?() != nil else { return nil }
             return await remoteChooser(tab: view.tabID, ws: tab.ws, multiple: parameters.allowsMultipleSelection)
         }
         let token = trackPrompt { [weak panel] in panel?.cancel(nil) }
@@ -3901,6 +3929,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     /// B-12: ask the page to pick dev-machine files; staged like `upload`.
     private func remoteChooser(tab: String, ws: String, multiple: Bool) async -> [URL]? {
+        guard !closed, views[tab] != nil else { return nil }
         remoteChooserSeq += 1
         let id = "rc\(remoteChooserSeq)"
         let token = trackPrompt { [weak self] in self?.finishRemoteChooser(id, nil) }

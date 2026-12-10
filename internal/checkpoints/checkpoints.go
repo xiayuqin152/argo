@@ -471,12 +471,16 @@ func (s *Service) StartupWarning() *statefile.Warning {
 	return &w
 }
 
-func (s *Service) saveSettingsLocked() error {
+func (s *Service) writeSettingsLocked(st Settings) error {
 	path, err := s.settingsPath()
 	if err != nil {
 		return err
 	}
-	return settingsKind.Write(path, settingsFile{Version: settingsKind.Current, Settings: s.settings})
+	return settingsKind.Write(path, settingsFile{Version: settingsKind.Current, Settings: st})
+}
+
+func (s *Service) saveSettingsLocked() error {
+	return s.writeSettingsLocked(s.settings)
 }
 
 // The checkpoint files (D68): settings had no version in A2; the
@@ -519,29 +523,30 @@ func (s *Service) Settings() Settings {
 // UpdateSettings changes the automatic switch and retention count, and
 // records an answered prompt. Turning the switch on answers the prompt too.
 func (s *Service) UpdateSettings(auto *bool, keep *int, hintAnswered bool) (Settings, error) {
+	if keep != nil && (*keep < 1 || *keep > 200) {
+		return Settings{}, fmt.Errorf("%w：保留数量只能是 1–200", ErrInvalid)
+	}
 	s.mu.Lock()
+	next := s.settings
 	if auto != nil {
-		s.settings.Auto = *auto
-		s.settings.HintAnswered = s.settings.HintAnswered || *auto
+		next.Auto = *auto
+		next.HintAnswered = next.HintAnswered || *auto
 	}
-	s.settings.HintAnswered = s.settings.HintAnswered || hintAnswered
+	next.HintAnswered = next.HintAnswered || hintAnswered
 	if keep != nil {
-		if *keep < 1 || *keep > 200 {
-			s.mu.Unlock()
-			return Settings{}, fmt.Errorf("%w：保留数量只能是 1–200", ErrInvalid)
-		}
-		s.settings.Keep = *keep
+		next.Keep = *keep
 	}
-	err := s.saveSettingsLocked()
+	if err := s.writeSettingsLocked(next); err != nil {
+		s.mu.Unlock()
+		return Settings{}, err
+	}
+	s.settings = next
 	st := s.settings
 	st.AutoErrors = map[string]AutoError{}
 	for k, v := range s.settings.AutoErrors {
 		st.AutoErrors[k] = v
 	}
 	s.mu.Unlock()
-	if err != nil {
-		return Settings{}, err
-	}
 	s.syncAuto()
 	s.healthChanged()
 	return st, nil
@@ -1037,11 +1042,11 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 	cp.Repos = sortedRepos(cp.Repos)
 	s.deltas(context.Background(), st, &cp)
 	st.Checkpoints = append([]Checkpoint{cp}, st.Checkpoints...)
-	if err := s.pruneLocked(w.ID, &st); err != nil {
-		// The new checkpoint and its metadata are still written; an over-limit
-		// old ref may remain until the next create retries the same cleanup.
-		log.Printf("checkpoints: 清理旧检查点引用失败：%v", err)
+	protectID := ""
+	if cp.Trigger == TriggerRestore {
+		protectID = cp.RestoreOf
 	}
+	drop, sweep := pruneState(&st, s.keepLimit(), false, nil, protectID)
 	if err := s.writeState(w.ID, st); err != nil {
 		for _, r := range cp.Repos {
 			if dir := refDir(r); dir != "" {
@@ -1049,6 +1054,13 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 			}
 		}
 		return CreateResult{}, err
+	}
+	if sweep {
+		if err := s.deletePrunedRefs(w.ID, st, drop, false); err != nil {
+			// The new checkpoint and its metadata are already written; an over-limit
+			// old ref may remain until the next create retries the same cleanup.
+			log.Printf("checkpoints: 清理旧检查点引用失败：%v", err)
+		}
 	}
 	return CreateResult{Checkpoint: cp}, nil
 }
@@ -1242,8 +1254,10 @@ func (s *Service) pruneLocked(wsID string, st *stateFile) error {
 // each kind and the rest. explicit is the user's 「清理旧检查点」: it never
 // selects a pre-restore checkpoint (the way to undo a restore), which then
 // does not count against the automatic quota either. A pinned checkpoint is
-// never selected and takes no slot; a newer file selects nothing.
-func pruneSelect(st stateFile, keep int, explicit bool) (retained, drop []Checkpoint) {
+// never selected and takes no slot; a newer file selects nothing. protectID
+// (used when creating a pre-restore checkpoint) is also retained even if it
+// would otherwise exceed keep, so Restore never deletes its own target.
+func pruneSelect(st stateFile, keep int, explicit bool, protectID string) (retained, drop []Checkpoint) {
 	if st.newer() {
 		return st.Checkpoints, nil
 	}
@@ -1261,7 +1275,7 @@ func pruneSelect(st stateFile, keep int, explicit bool) (retained, drop []Checkp
 			continue
 		}
 		*n++
-		if *n <= keep {
+		if *n <= keep || (protectID != "" && cp.ID == protectID) {
 			retained = append(retained, cp)
 		} else {
 			drop = append(drop, cp)
@@ -1270,17 +1284,15 @@ func pruneSelect(st stateFile, keep int, explicit bool) (retained, drop []Checkp
 	return retained, drop
 }
 
-// pruneKeep keeps the newest keep checkpoints of each kind (0 keeps none).
-// explicit is the user's cleanup: pre-restore checkpoints are kept, the
-// compare ref is removed (the next comparison recreates it), and only the
-// checkpoints in confirmed are deleted (nil: no restriction, for the
-// automatic retention limit).
-func (s *Service) pruneKeep(wsID string, st *stateFile, keep int, explicit bool, confirmed map[string]bool) error {
+// pruneState selects over-limit checkpoints and updates st.Checkpoints in
+// memory without deleting any Git refs. Callers must persist st before calling
+// deletePrunedRefs so a failed metadata write never orphans retained records.
+func pruneState(st *stateFile, keep int, explicit bool, confirmed map[string]bool, protectID string) (drop []Checkpoint, sweep bool) {
 	if st.newer() {
-		return nil // nor its refs: the newer loomd's naming is not known here
+		return nil, false // nor its refs: the newer loomd's naming is not known here
 	}
 	// Manual and automatic/restore checkpoints have independent quotas.
-	retainedCP, drop := pruneSelect(*st, keep, explicit)
+	retainedCP, drop := pruneSelect(*st, keep, explicit, protectID)
 	if confirmed != nil {
 		var kept []Checkpoint
 		dropped := drop[:0]
@@ -1301,14 +1313,19 @@ func (s *Service) pruneKeep(wsID string, st *stateFile, keep int, explicit bool,
 		}
 		retainedCP = kept
 	}
-	dropCompare := explicit
-	if len(drop) == 0 && !dropCompare {
-		return nil
+	if len(drop) == 0 && !explicit {
+		return nil, false
 	}
 	if retainedCP == nil {
 		retainedCP = []Checkpoint{}
 	}
 	st.Checkpoints = retainedCP
+	return drop, true
+}
+
+// deletePrunedRefs deletes the Git refs of dropped checkpoints plus any refs
+// that metadata no longer lists (and compare refs when dropCompare is true).
+func (s *Service) deletePrunedRefs(wsID string, st stateFile, drop []Checkpoint, dropCompare bool) error {
 	retained := map[string]bool{}
 	for _, cp := range st.Checkpoints {
 		for _, r := range cp.Repos {
@@ -1364,7 +1381,7 @@ func (s *Service) pruneKeep(wsID string, st *stateFile, keep int, explicit bool,
 	// between ref creation and the metadata write).
 	listed := map[string]bool{}
 	comparePrefix := refPrefix(wsID) + "compare/"
-	for _, r := range latestRepos(*st, drop) {
+	for _, r := range latestRepos(st, drop) {
 		dir := resolveDir(r)
 		if dir == "" || listed[dir] {
 			continue
@@ -1398,6 +1415,19 @@ func (s *Service) pruneKeep(wsID string, st *stateFile, keep int, explicit bool,
 		return fmt.Errorf("%w：%s", ErrBusy, strings.Join(errs, "；"))
 	}
 	return nil
+}
+
+// pruneKeep keeps the newest keep checkpoints of each kind (0 keeps none).
+// explicit is the user's cleanup: pre-restore checkpoints are kept, the
+// compare ref is removed (the next comparison recreates it), and only the
+// checkpoints in confirmed are deleted (nil: no restriction, for the
+// automatic retention limit).
+func (s *Service) pruneKeep(wsID string, st *stateFile, keep int, explicit bool, confirmed map[string]bool) error {
+	drop, sweep := pruneState(st, keep, explicit, confirmed, "")
+	if !sweep {
+		return nil
+	}
+	return s.deletePrunedRefs(wsID, *st, drop, explicit)
 }
 
 // latestRepos collects the repository paths of retained and dropped records,
@@ -1640,7 +1670,7 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 	if err := ctx.Err(); err != nil {
 		return PrunePlan{}, err
 	}
-	retained, drop := pruneSelect(st, keep, true)
+	retained, drop := pruneSelect(st, keep, true, "")
 	p := PrunePlan{Keep: keep, Remove: []PruneItem{}}
 	for _, cp := range drop {
 		p.Remove = append(p.Remove, PruneItem{ID: cp.ID, Created: cp.Created, Trigger: cp.Trigger, Note: cp.Note, Agent: cp.Agent})
@@ -1745,9 +1775,13 @@ func (s *Service) Prune(wsID string, keep int, ids []string, all bool) ([]Checkp
 	if err != nil {
 		return nil, err
 	}
-	pruneErr := s.pruneKeep(wsID, &st, keep, true, confirmed)
+	drop, sweep := pruneState(&st, keep, true, confirmed, "")
 	if err := s.writeState(wsID, st); err != nil {
 		return nil, err
+	}
+	var pruneErr error
+	if sweep {
+		pruneErr = s.deletePrunedRefs(wsID, st, drop, true)
 	}
 	return st.Checkpoints, pruneErr
 }

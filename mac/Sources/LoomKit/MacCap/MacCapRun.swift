@@ -185,6 +185,12 @@ public final class MacCapProcess: @unchecked Sendable {
     }
     #endif
 
+    private func recordOutputWarning() {
+        lock.lock()
+        warning = "有子进程仍持有输出或输出未排空，已关闭输出管道"
+        lock.unlock()
+    }
+
     private func spawnAndRead(path: String, args: [String], timeout: TimeInterval, stdout: inout [Int32], stderr: inout [Int32],
                               output: @escaping @Sendable (String, Data) throws -> Void,
                               spawn: (UnsafeMutablePointer<pid_t>, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32) throws -> Int32 {
@@ -211,30 +217,78 @@ public final class MacCapProcess: @unchecked Sendable {
         let readers = DispatchGroup()
         let failure = RunFailure()
         let drain = RunOutputDrain()
+        let postExitPollBudgetNs: UInt64 = 250_000_000
+        let postExitLiveByteLimit = 64 * 1024
         for (stream, fd) in [("stdout", stdout[0]), ("stderr", stderr[0])] {
             readers.enter()
             DispatchQueue.global().async {
                 defer { readers.leave() }
                 var buffer = [UInt8](repeating: 0, count: 16 * 1024)
                 let wakeFD = drain.wakeReadFD
-                while !drain.expired {
+                var postExitLiveBytes = 0
+                while true {
+                    let exitedAt = drain.leaderExitedAt
                     var items: [pollfd] = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
-                    if wakeFD >= 0 { items.append(pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)) }
-                    let ready = items.withUnsafeMutableBufferPointer { buf in
-                        poll(buf.baseAddress, nfds_t(buf.count), wakeFD >= 0 ? -1 : 50)
+                    let timeoutMs: Int32
+                    if let exitedAt {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        let elapsed = now > exitedAt ? now - exitedAt : 0
+                        let remainingNs = elapsed >= postExitPollBudgetNs ? 0 : (postExitPollBudgetNs - elapsed)
+                        timeoutMs = remainingNs == 0 ? 0 : Int32(min(Int64((remainingNs + 999_999) / 1_000_000), Int64(Int32.max)))
+                    } else if wakeFD >= 0 {
+                        items.append(pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0))
+                        timeoutMs = -1
+                    } else {
+                        timeoutMs = 50
                     }
-                    if ready == 0 { continue }
+                    let ready = items.withUnsafeMutableBufferPointer { buf in
+                        poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
+                    }
+                    if ready == 0 {
+                        if exitedAt != nil {
+                            self.recordOutputWarning()
+                            break
+                        }
+                        continue
+                    }
                     if ready < 0 {
                         if errno == EINTR { continue }
                         failure.set(MacCapError(.failed, "等待 Mac 工具输出失败")); self.cancel(); break
                     }
-                    if drain.expired { break }
-                    if (items[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) == 0 { continue }
+                    let revents = items[0].revents
+                    if (revents & Int16(POLLNVAL)) != 0 { break }
+                    if (revents & Int16(POLLIN | POLLHUP | POLLERR)) == 0 { continue }
+                    let hup = (revents & Int16(POLLHUP)) != 0
                     let count = read(fd, &buffer, buffer.count)
                     if count == 0 { break }
-                    if count < 0 { if errno == EINTR || errno == EAGAIN { continue }; failure.set(MacCapError(.failed, "读取 Mac 工具输出失败")); self.cancel(); break }
+                    if count < 0 {
+                        if errno == EINTR || errno == EAGAIN {
+                            if let exitedAt, !hup {
+                                let now = DispatchTime.now().uptimeNanoseconds
+                                let elapsed = now > exitedAt ? now - exitedAt : 0
+                                if elapsed >= postExitPollBudgetNs {
+                                    self.recordOutputWarning()
+                                    break
+                                }
+                            }
+                            continue
+                        }
+                        failure.set(MacCapError(.failed, "读取 Mac 工具输出失败")); self.cancel(); break
+                    }
                     do { try output(stream, Data(buffer.prefix(count))) }
-                    catch { if !drain.expired { failure.set(error); self.cancel() }; break }
+                    catch {
+                        if !self.cancelled { failure.set(error); self.cancel() }
+                        break
+                    }
+                    if let exitedAt, !hup {
+                        postExitLiveBytes += count
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        let elapsed = now > exitedAt ? now - exitedAt : 0
+                        if postExitLiveBytes >= postExitLiveByteLimit || elapsed >= postExitPollBudgetNs {
+                            self.recordOutputWarning()
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -242,14 +296,7 @@ public final class MacCapProcess: @unchecked Sendable {
         // `lock` so stop() can never signal a reused PID.
         var status: Int32 = 0
         self.waitForChildExit(child, status: &status, failure: failure)
-        if readers.wait(timeout: .now() + 0.25) == .timedOut {
-            lock.lock()
-            warning = "有子进程仍持有输出或输出未排空，已关闭输出管道"
-            lock.unlock()
-            drain.expire()
-            onStop() // releases an output callback waiting for relay credit
-        }
-        drain.expire()
+        drain.markLeaderExited()
         readers.wait()
         drain.closePipes()
         lock.lock()
@@ -311,7 +358,7 @@ public final class MacCapProcess: @unchecked Sendable {
 
 private final class RunOutputDrain: @unchecked Sendable {
     private let lock = NSLock()
-    private var value = false
+    private var exitedAtNs: UInt64?
     private var wakePipe: [Int32] = [-1, -1]
 
     init() {
@@ -327,12 +374,12 @@ private final class RunOutputDrain: @unchecked Sendable {
     }
 
     var wakeReadFD: Int32 { lock.lock(); defer { lock.unlock() }; return wakePipe[0] }
-    var expired: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    var leaderExitedAt: UInt64? { lock.lock(); defer { lock.unlock() }; return exitedAtNs }
 
-    func expire() {
+    func markLeaderExited() {
         lock.lock()
-        let first = !value
-        value = true
+        let first = exitedAtNs == nil
+        if first { exitedAtNs = DispatchTime.now().uptimeNanoseconds }
         let wfd = wakePipe[1]
         lock.unlock()
         if first && wfd >= 0 {

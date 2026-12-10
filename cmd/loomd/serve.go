@@ -364,26 +364,56 @@ func serve(o serveOptions, token string, supervisor int) error {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
+	return runHTTPServer(srv, ln, 2*time.Second, feats.ext.WaitReady, func() {
+		fmt.Printf("%s argo %s pid %d on http://127.0.0.1:%d (token in %s)\n", time.Now().Format(time.RFC3339), server.Version, os.Getpid(), o.port, o.tokenFile)
+	}, signals, upgraded)
+}
+
+// runHTTPServer serves ln until signals or upgraded fires (or Serve fails),
+// always stopping the signal watcher and waiting for srv.Shutdown + srv.Close
+// before returning so callers never tear down backing services while HTTP
+// handlers are still in flight.
+func runHTTPServer(
+	srv *http.Server,
+	ln net.Listener,
+	grace time.Duration,
+	waitReady func(context.Context) error,
+	onReady func(),
+	signals <-chan os.Signal,
+	upgraded <-chan restartServe,
+) error {
 	waitCtx, cancelWait := context.WithCancel(context.Background())
 	defer cancelWait()
 	next := make(chan restartServe, 1)
+	stopWatch := make(chan struct{})
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		select {
 		case <-signals:
 		case r := <-upgraded:
 			next <- r
+		case <-stopWatch:
 		}
 		cancelWait()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), grace)
 		defer cancel()
 		srv.Shutdown(ctx)
 		srv.Close() // WebSockets do not end on their own
 	}()
-	if err := feats.ext.WaitReady(waitCtx); err == nil && waitCtx.Err() == nil {
-		fmt.Printf("%s argo %s pid %d on http://127.0.0.1:%d (token in %s)\n", time.Now().Format(time.RFC3339), server.Version, os.Getpid(), o.port, o.tokenFile)
-		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-			return err
+	var serveErr error
+	if err := waitReady(waitCtx); err == nil && waitCtx.Err() == nil {
+		if onReady != nil {
+			onReady()
 		}
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			serveErr = err
+		}
+	}
+	close(stopWatch)
+	<-shutdownDone
+	if serveErr != nil {
+		return serveErr
 	}
 	select {
 	case r := <-next:

@@ -231,7 +231,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   });
   const groups = byModel ? teamModelGroups(rows, modelOf) : [];
   const reportSearch = p.teamReportSearch?.current() ? p.teamReportSearch : null;
-  const search = reportSearch ? reportSearch.input() : h('input.text.team-search', { type: 'search', value: p.teamQuery || '', placeholder: '搜索任务、模型、负责人或问题/阻塞正文',
+  const search = reportSearch ? reportSearch.input() : h('input.text.team-search', { key: 'team-search', type: 'search', value: p.teamQuery || '', placeholder: '搜索任务、模型、负责人或问题/阻塞正文',
     'aria-label': '搜索团队任务', dataset: { key: 'team-search' }, oninput: (e) => { p.teamQuery = e.currentTarget.value; p.renderSummary(); },
     oncompositionstart: () => { p.teamSearchComposing = true; }, oncompositionend: (e) => { p.teamSearchComposing = false; p.teamQuery = e.currentTarget.value; p.renderSummary(); } });
   const stateFilter = h('select.text.team-state-filter', { 'aria-label': '筛选团队任务状态', dataset: { key: 'team-state-filter' },
@@ -769,7 +769,7 @@ export function reconcileTeamWorkspace(previous, next) {
         if (value === null) old.removeAttribute(attr); else old.setAttribute(attr, value);
       }
     }
-    morph(old, [...fresh.childNodes]);
+    morph(old, [...fresh.childNodes], selector === '.team-toolbar' ? { hold: 'none' } : undefined);
   }
   previous._selection = next._selection;
   return { target, next: fresh, sameSelection, memberDetail, sameDetailSummary, captureScroll };

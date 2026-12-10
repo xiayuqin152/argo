@@ -453,4 +453,43 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         XCTAssertTrue(setObs.contains("content.userScripts.filter { !$0.source.hasPrefix(Self.observeScriptMarker) }"))
         XCTAssertFalse(setObs.contains("Self.installBaseScripts(content)"), "must not wipe all user scripts and clobber demo/dark-mode scripts")
     }
+
+    func testAdoptAndPrepareAgentOpenDropPreExistingViewAndRefreshGuardsOwnership() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let adopt = try LoomSource.slice(tabs, from: "func adopt(provisional pid: String", to: "func rejectProvisional(")
+        let dropIdx = try XCTUnwrap(adopt.range(of: "if let existing = views.removeValue(forKey: tab.id), existing !== view")).lowerBound
+        let assignIdx = try XCTUnwrap(adopt.range(of: "views[tab.id] = view")).lowerBound
+        XCTAssertLessThan(dropIdx, assignIdx, "adopt must drop any pre-created view before assigning views[tab.id]")
+        XCTAssertTrue(adopt.contains("drop(existing)"))
+        XCTAssertTrue(adopt.contains("lastState[tab.id] = nil"))
+        XCTAssertTrue(adopt.contains("if replacedExisting { refresh(view, trigger: .resync) }"))
+
+        let prepare = try LoomSource.slice(tabs, from: "func prepareAgentOpen(", to: "func closeAgentTab(")
+        let prepDropIdx = try XCTUnwrap(prepare.range(of: "if let existing = views.removeValue(forKey: meta.id), existing !== view")).lowerBound
+        let prepAssignIdx = try XCTUnwrap(prepare.range(of: "views[meta.id] = view")).lowerBound
+        XCTAssertLessThan(prepDropIdx, prepAssignIdx, "prepareAgentOpen must drop any pre-existing view before overwriting")
+        XCTAssertTrue(prepare.contains("drop(existing)"))
+
+        let refresh = try LoomSource.slice(tabs, from: "private func refresh(", to: "func recordRejectedHistory(")
+        XCTAssertTrue(refresh.contains("guard !closed, views[id] === view else { return }"),
+                      "orphaned or non-canonical views must never mutate lastState or emit state")
+    }
+
+    func testRunOpenPanelAndRemoteChooserCheckClosedAndOwnership() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let panel = try LoomSource.slice(tabs, from: "runOpenPanelWith parameters:", to: "/// B-12: ask the page to pick dev-machine files")
+        let closedGuard = try XCTUnwrap(panel.range(of: "guard !closed, let window = page.window else { return nil }")).lowerBound
+        let panelAlloc = try XCTUnwrap(panel.range(of: "let panel = NSOpenPanel()")).lowerBound
+        XCTAssertLessThan(closedGuard, panelAlloc, "!closed must short-circuit before dereferencing page and allocating NSOpenPanel")
+        XCTAssertTrue(panel.contains("views[view.tabID] !== view, provisional[view.tabID] !== view"),
+                      "detached view must not open an NSOpenPanel after agentDialog resumes")
+        let remoteCall = try XCTUnwrap(panel.range(of: "return await remoteChooser(")).lowerBound
+        let recheck = try XCTUnwrap(panel.range(of: "guard !closed, views[view.tabID] === view, onTransferEndpoint?() != nil else { return nil }")).lowerBound
+        XCTAssertLessThan(recheck, remoteCall, "must re-check controller/tab/endpoint liveness before entering remoteChooser")
+
+        let ask = try LoomSource.slice(tabs, from: "private func remoteChooser(", to: "private func finishRemoteChooser(")
+        let askGuard = try XCTUnwrap(ask.range(of: "guard !closed, views[tab] != nil else { return nil }")).lowerBound
+        let askSeq = try XCTUnwrap(ask.range(of: "remoteChooserSeq += 1")).lowerBound
+        XCTAssertLessThan(askGuard, askSeq, "remoteChooser must bail out before arming timeout/continuation when closed")
+    }
 }

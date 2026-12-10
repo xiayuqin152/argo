@@ -1,6 +1,7 @@
 package digest
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"loom/internal/statefile"
 )
 
 type fakeSender struct {
@@ -591,4 +594,176 @@ func TestSendNowAndRelocateLeaveConfigFileUntouched(t *testing.T) {
 	if !os.SameFile(before, afterRelocate) || !afterRelocate.ModTime().Equal(oldTime) {
 		t.Fatalf("Relocate rewrote config file: same=%v mtime=%v want %v", os.SameFile(before, afterRelocate), afterRelocate.ModTime(), oldTime)
 	}
+}
+
+// Bug #32: Service.Save must not mutate in-memory config, NextPlan, or
+// broadcast HealthChanged when persisting digest.json or digest-schedule.json
+// fails, and must not leave digest.json partially overwritten on disk.
+func TestSaveDoesNotMutateStateOrDiskOnPersistenceFailure(t *testing.T) {
+	t.Run("newer-version digest.json preserves memory and does not schedule", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "digest.json")
+		statePath := filepath.Join(dir, "digest-schedule.json")
+		newer := []byte(`{"version":99,"enabled":false,"time":"19:00","targets":[]}`)
+		if err := os.WriteFile(cfgPath, newer, 0600); err != nil {
+			t.Fatal(err)
+		}
+		now := at(t, "2026-11-02T18:59:00+08:00")
+		send := &fakeSender{}
+		healthCalls := 0
+		svc, err := New(Options{
+			ConfigFile: cfgPath, StateFile: statePath,
+			Now: func() time.Time { return now }, Loc: loc(t),
+			Build: contentBuilder, Send: send,
+			HealthChanged: func() { healthCalls++ },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := svc.Settings()
+		_, err = svc.Save(Config{Enabled: true, Time: "19:00", Targets: []string{"t1"}, OnlyWhenContent: true})
+		var ro *statefile.ReadOnlyError
+		if !errors.As(err, &ro) {
+			t.Fatalf("Save err = %v, want ReadOnlyError", err)
+		}
+		if healthCalls != 0 {
+			t.Fatalf("HealthChanged called %d times on failed Save", healthCalls)
+		}
+		after := svc.Settings()
+		if after.Enabled != before.Enabled || after.Time != before.Time || !reflect.DeepEqual(after.Targets, before.Targets) || after.NextPlan != nil {
+			t.Fatalf("in-memory settings mutated on failed Save: before=%+v after=%+v", before, after)
+		}
+		// Background tick at 19:00 must not send using the unpersisted config.
+		now = at(t, "2026-11-02T19:00:00+08:00")
+		svc.Tick(now)
+		if send.count() != 0 {
+			t.Fatalf("scheduler sent %d digests using unpersisted config", send.count())
+		}
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil || !bytes.Equal(raw, newer) {
+			t.Fatalf("newer digest.json modified: err=%v raw=%s", err, raw)
+		}
+	})
+
+	t.Run("newer-version digest-schedule.json fails before modifying digest.json", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "digest.json")
+		statePath := filepath.Join(dir, "digest-schedule.json")
+		if err := configKind.Write(cfgPath, Config{Version: 1, Enabled: false, Time: "19:00", Targets: []string{}, OnlyWhenContent: true}); err != nil {
+			t.Fatal(err)
+		}
+		cfgBefore, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newerState := []byte(`{"version":99}`)
+		if err := os.WriteFile(statePath, newerState, 0600); err != nil {
+			t.Fatal(err)
+		}
+		now := at(t, "2026-11-02T18:00:00+08:00")
+		healthCalls := 0
+		svc, err := New(Options{
+			ConfigFile: cfgPath, StateFile: statePath,
+			Now: func() time.Time { return now }, Loc: loc(t),
+			Build: contentBuilder, Send: &fakeSender{},
+			HealthChanged: func() { healthCalls++ },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := svc.Settings()
+		_, err = svc.Save(Config{Enabled: true, Time: "20:00", Targets: []string{"t1"}, OnlyWhenContent: true})
+		var ro *statefile.ReadOnlyError
+		if !errors.As(err, &ro) {
+			t.Fatalf("Save err = %v, want ReadOnlyError", err)
+		}
+		if healthCalls != 0 {
+			t.Fatalf("HealthChanged called %d times on failed Save", healthCalls)
+		}
+		after := svc.Settings()
+		if after.Enabled != before.Enabled || after.Time != before.Time || after.NextPlan != nil {
+			t.Fatalf("in-memory settings mutated on read-only state file: before=%+v after=%+v", before, after)
+		}
+		cfgAfter, err := os.ReadFile(cfgPath)
+		if err != nil || !bytes.Equal(cfgAfter, cfgBefore) {
+			t.Fatalf("digest.json was partially overwritten when digest-schedule.json was read-only")
+		}
+	})
+
+	t.Run("unwritable state directory rolls back digest.json and preserves memory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("permission-based state write failure requires non-root")
+		}
+		base := t.TempDir()
+		cfgDir := filepath.Join(base, "cfg")
+		stateDir := filepath.Join(base, "state")
+		if err := os.MkdirAll(cfgDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stateDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "digest.json")
+		statePath := filepath.Join(stateDir, "digest-schedule.json")
+		now := at(t, "2026-11-02T18:00:00+08:00")
+		healthCalls := 0
+		svc, err := New(Options{
+			ConfigFile: cfgPath, StateFile: statePath,
+			Now: func() time.Time { return now }, Loc: loc(t),
+			Build: contentBuilder, Send: &fakeSender{},
+			HealthChanged: func() { healthCalls++ },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: digest.json did not exist beforehand -> rollback removes it.
+		if err := os.Chmod(stateDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(stateDir, 0700) })
+
+		if _, err := svc.Save(Config{Enabled: true, Time: "20:00", Targets: []string{"t1"}, OnlyWhenContent: true}); err == nil {
+			t.Fatal("expected Save to fail when state directory is read-only")
+		}
+		if healthCalls != 0 {
+			t.Fatalf("HealthChanged called %d times on failed Save", healthCalls)
+		}
+		if st := svc.Settings(); st.Enabled || st.Time != DefaultTime || st.NextPlan != nil {
+			t.Fatalf("in-memory state mutated on stateDir write error: %+v", st)
+		}
+		if _, err := os.Stat(cfgPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("newly created digest.json was not rolled back: err=%v", err)
+		}
+
+		// Case 2: digest.json existed beforehand -> rollback restores previous saved config.
+		if err := os.Chmod(stateDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		saved1, err := svc.Save(Config{Enabled: true, Time: "19:00", Targets: []string{"t1"}, OnlyWhenContent: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		healthCalls = 0
+		if err := os.Chmod(stateDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Save(Config{Enabled: true, Time: "21:30", Targets: []string{"t2"}, OnlyWhenContent: false}); err == nil {
+			t.Fatal("expected second Save to fail when state directory is read-only")
+		}
+		if healthCalls != 0 {
+			t.Fatalf("HealthChanged called %d times on second failed Save", healthCalls)
+		}
+		after := svc.Settings()
+		if !after.Enabled || after.Time != "19:00" || !reflect.DeepEqual(after.Targets, []string{"t1"}) || after.NextPlan == nil || !after.NextPlan.Equal(*saved1.NextPlan) {
+			t.Fatalf("in-memory settings/NextPlan mutated: got=%+v want=%+v", after, saved1)
+		}
+		diskCfg, err := readConfig(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diskCfg.Time != "19:00" || !reflect.DeepEqual(diskCfg.Targets, []string{"t1"}) {
+			t.Fatalf("digest.json not rolled back to previous config: %+v", diskCfg)
+		}
+	})
 }

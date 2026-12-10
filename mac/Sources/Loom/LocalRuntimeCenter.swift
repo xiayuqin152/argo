@@ -18,6 +18,41 @@ struct LocalGatewayChannels: MacCapChannelTransport {
     func closeChannels() {}
 }
 
+private final class LocalPortReservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: ArgoLocalPorts.Reservation?
+
+    func reserve(preferred: Int, owner: ArgoLocalPorts.Owner, excluding: Set<Int>) -> Int {
+        release()
+        guard let res = ArgoLocalPorts.shared.reserve(preferred: preferred, owner: owner, excluding: excluding) else {
+            return 0
+        }
+        lock.lock()
+        current = res
+        lock.unlock()
+        return res.port
+    }
+
+    func reserveExact(_ port: Int, owner: ArgoLocalPorts.Owner, excluding: Set<Int>) -> Bool {
+        release()
+        guard let res = ArgoLocalPorts.shared.reserveExact(port, owner: owner, excluding: excluding) else {
+            return false
+        }
+        lock.lock()
+        current = res
+        lock.unlock()
+        return true
+    }
+
+    func release() {
+        lock.lock()
+        let prev = current
+        current = nil
+        lock.unlock()
+        if let prev { ArgoLocalPorts.shared.releaseReservation(prev.port, token: prev.token) }
+    }
+}
+
 /// App-wide local runtime owner. It can start/reuse the verified local loomd
 /// but it NEVER stops the daemon, supervisor or ptyd on window close/app quit.
 @MainActor
@@ -112,12 +147,19 @@ final class LocalRuntimeCenter {
                     hydration = prewarmedHydration
                 }
                 if case .ready(let endpoint) = outcome.probe {
+                    if !HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: hostID) {
+                        HostStore.shared.reconcileLocalPort(endpoint.port, for: hostID)
+                    }
                     return endpoint
                 }
             }
             let bundle = try await loadBundle()
             let baseEnv = baseEnvironment()
             let excluded = HostStore.shared.ports(except: hostID)
+            let excludedSet = Set(excluded)
+            let hostName = HostStore.shared.host(hostID)?.displayName ?? "本地"
+            let reservation = LocalPortReservation()
+            defer { reservation.release() }
             let starter = LocalRuntimeStarter(
                 paths: runtimePaths,
                 bundle: bundle,
@@ -126,8 +168,22 @@ final class LocalRuntimeCenter {
                     await Health.probe(port: port, token: token)?.info
                 },
                 excludedPorts: excluded,
+                portChooser: { preferred in
+                    reservation.reserve(
+                        preferred: preferred ?? 0,
+                        owner: .init(host: hostID, hostName: hostName, service: "本地运行时 Argo"),
+                        excluding: excludedSet
+                    )
+                },
+                portReserver: { port in
+                    reservation.reserveExact(
+                        port,
+                        owner: .init(host: hostID, hostName: hostName, service: "本地运行时 Argo"),
+                        excluding: excludedSet
+                    )
+                },
                 hasher: hasher)
-            return try await starter.start(
+            let endpoint = try await starter.start(
                 preferredPort: preferredPort,
                 baseEnvironment: baseEnv,
                 confirmUpgrade: confirmUpgrade,
@@ -138,6 +194,10 @@ final class LocalRuntimeCenter {
             ) { text in
                 Task { @MainActor in progress(text) }
             }
+            if !HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: hostID) {
+                HostStore.shared.reconcileLocalPort(endpoint.port, for: hostID)
+            }
+            return endpoint
         }
         startTask = task
         defer { startTask = nil }

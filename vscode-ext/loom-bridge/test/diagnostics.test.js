@@ -514,3 +514,143 @@ test('VSC-04: resolveRoots skips deleted/virtual folders, Diagnostics remaps sym
   assert.deepEqual(diag.originOf(path.join(linkOuter, 'internal-link', 'in.go'), 2, 'internal link'), { terminal: 't1', seq: 7, command: 'go test ./...' });
   assert.equal(diag.originOf(path.join(realOuter, 'top.go'), 4, 'canonical top'), null);
 });
+
+async function waitUntil(fn, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.fail('timed out waiting for condition');
+}
+
+test('PtydCommandSource reconciles dead terminals after subscribe disconnect/restart while preserving surviving ones', { timeout: 10000 }, async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'loom-diag-reconcile-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'repo');
+  await fs.mkdir(root);
+  const goneFile = path.join(root, 'gone.go');
+  const aliveFile = path.join(root, 'alive.go');
+  await fs.writeFile(goneFile, 'package r\n');
+  await fs.writeFile(aliveFile, 'package r\n');
+
+  const socketPath = path.join(dir, 'ptyd.sock');
+  const sockets = new Set();
+  let subSocket = null;
+  let phase = 1; // 1: both live with errors, 2: t-gone exited & t-alive has empty replay, 3: all gone
+  let listCount = 0;
+
+  const server = net.createServer((socket) => {
+    sockets.add(socket); socket.on('close', () => sockets.delete(socket));
+    let buffer = Buffer.alloc(0);
+    socket.on('data', (bytes) => {
+      buffer = Buffer.concat([buffer, bytes]);
+      while (buffer.length >= 5 && buffer.length >= buffer.readUInt32BE(1) + 5) {
+        const n = buffer.readUInt32BE(1), req = JSON.parse(buffer.subarray(5, n + 5));
+        buffer = buffer.subarray(n + 5);
+        if (req.op === 'hello') socket.write(frame({ ok: true, version: 1 }));
+        else if (req.op === 'subscribe') { subSocket = socket; socket.write(frame({ ok: true })); }
+        else if (req.op === 'list') {
+          listCount++;
+          const terminals = phase === 1
+            ? [{ id: 't-gone', cwd: root }, { id: 't-alive', cwd: root }]
+            : phase === 2
+              ? [{ id: 't-alive', cwd: root }]
+              : [];
+          socket.write(frame({ ok: true, terminals }));
+        } else if (req.op === 'attach') {
+          socket.write(frame({ ok: true }));
+          if (phase === 1) {
+            const out = Buffer.from(req.id === 't-gone' ? 'gone.go:1:1: error: gone err\n' : 'alive.go:2:1: error: alive err\n');
+            socket.write(frame({ type: 'snapshot', offset: 0, blocks: [{ seq: 1, state: 'done', start: 0, end: out.length, cwd: root, command: 'go test' }] }));
+            socket.write(frame(out, 'D'));
+          } else {
+            // Surviving terminal after readopt/reconnect has an empty replay window.
+            socket.write(frame({ type: 'snapshot', offset: 0, blocks: [] }));
+          }
+        }
+      }
+    });
+  });
+  server.listen(socketPath); await once(server, 'listening');
+
+  const vscode = fakeVSCode(root);
+  const source = new PtydCommandSource(socketPath);
+  const diagnostics = new Diagnostics(vscode, { uriFor: (p) => p, log: () => {} }, source);
+  t.after(async () => { diagnostics.dispose(); for (const s of sockets) s.destroy(); await new Promise((r) => server.close(r)); });
+
+  await waitUntil(() => vscode.entries.has(goneFile) && vscode.entries.has(aliveFile));
+  assert.equal(diagnostics.results.size, 2);
+  assert.equal(diagnostics.origins.size, 2);
+
+  // Drop subscribe socket while t-gone exits and t-alive survives without replay.
+  phase = 2;
+  const listsBeforeDrop = listCount;
+  subSocket.destroy();
+  await waitUntil(() => listCount > listsBeforeDrop && !vscode.entries.has(goneFile));
+  assert.equal(vscode.entries.has(goneFile), false, 'dead terminal diagnostics must be removed after reconnect');
+  assert.equal(diagnostics.results.has('t-gone'), false);
+  assert.equal(diagnostics.origins.has('t-gone'), false);
+  assert.equal(vscode.entries.has(aliveFile), true, 'surviving terminal diagnostics must be preserved across reconnect');
+  assert.equal(diagnostics.results.has('t-alive'), true);
+
+  // Full ptyd restart where no pre-restart terminals remain.
+  phase = 3;
+  const listsBeforeRestart = listCount;
+  subSocket.destroy();
+  await waitUntil(() => listCount > listsBeforeRestart && vscode.entries.size === 0);
+  assert.equal(diagnostics.results.size, 0);
+  assert.equal(diagnostics.origins.size, 0);
+});
+
+test('PtydCommandSource reconciles dead terminal after attach socket closes without a removed event', { timeout: 10000 }, async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'loom-diag-attach-drop-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'repo');
+  await fs.mkdir(root);
+  const dropFile = path.join(root, 'drop.go');
+  await fs.writeFile(dropFile, 'package r\n');
+
+  const socketPath = path.join(dir, 'ptyd.sock');
+  const sockets = new Set();
+  let attachSocket = null;
+  let alive = true;
+
+  const server = net.createServer((socket) => {
+    sockets.add(socket); socket.on('close', () => sockets.delete(socket));
+    let buffer = Buffer.alloc(0);
+    socket.on('data', (bytes) => {
+      buffer = Buffer.concat([buffer, bytes]);
+      while (buffer.length >= 5 && buffer.length >= buffer.readUInt32BE(1) + 5) {
+        const n = buffer.readUInt32BE(1), req = JSON.parse(buffer.subarray(5, n + 5));
+        buffer = buffer.subarray(n + 5);
+        if (req.op === 'hello') socket.write(frame({ ok: true, version: 1 }));
+        else if (req.op === 'subscribe') socket.write(frame({ ok: true }));
+        else if (req.op === 'list') socket.write(frame({ ok: true, terminals: alive ? [{ id: 't-drop', cwd: root }] : [] }));
+        else if (req.op === 'attach') {
+          attachSocket = socket;
+          socket.write(frame({ ok: true }));
+          const out = Buffer.from('drop.go:1:1: error: dropped err\n');
+          socket.write(frame({ type: 'snapshot', offset: 0, blocks: [{ seq: 1, state: 'done', start: 0, end: out.length, cwd: root, command: 'go test' }] }));
+          socket.write(frame(out, 'D'));
+        }
+      }
+    });
+  });
+  server.listen(socketPath); await once(server, 'listening');
+
+  const vscode = fakeVSCode(root);
+  const source = new PtydCommandSource(socketPath);
+  const diagnostics = new Diagnostics(vscode, { uriFor: (p) => p, log: () => {} }, source);
+  t.after(async () => { diagnostics.dispose(); for (const s of sockets) s.destroy(); await new Promise((r) => server.close(r)); });
+
+  await waitUntil(() => vscode.entries.has(dropFile));
+  assert.equal(diagnostics.results.has('t-drop'), true);
+
+  // Terminal exits and attach socket closes without emitting a subscribe 'removed' event.
+  alive = false;
+  attachSocket.destroy();
+  await waitUntil(() => vscode.entries.size === 0);
+  assert.equal(diagnostics.results.size, 0);
+  assert.equal(diagnostics.origins.size, 0);
+});

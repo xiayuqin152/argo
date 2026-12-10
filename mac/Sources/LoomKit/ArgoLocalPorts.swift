@@ -33,33 +33,158 @@ public final class ArgoLocalPorts: @unchecked Sendable {
         }
     }
 
+    public struct Reservation: Equatable, Sendable {
+        public let port: Int
+        public let token: UUID
+
+        public init(port: Int, token: UUID) {
+            self.port = port
+            self.token = token
+        }
+    }
+
+    private struct PendingEntry {
+        let owner: Owner
+        let token: UUID
+    }
+
     public static let shared = ArgoLocalPorts()
 
     private let lock = NSLock()
     private var owners: [Int: Owner] = [:]
     private var saved: [Int: Owner] = [:]
+    private var pending: [Int: PendingEntry] = [:]
 
     public init() {}
 
+    /// Atomically picks and reserves a free local loopback port for `owner`
+    /// while connection startup is in flight. Probes sockets outside the lock
+    /// and retries on concurrent reservation contention.
+    public func reserve(preferred: Int = 0, owner: Owner, excluding: Set<Int> = []) -> Reservation? {
+        var tried = excluding
+        for _ in 0..<64 {
+            lock.lock()
+            let blocked = blockedPortsLocked(for: owner.host, excluding: tried)
+            lock.unlock()
+
+            let candidate: Int
+            if (1...65535).contains(preferred), !blocked.contains(preferred), Ports.isFree(preferred) {
+                candidate = preferred
+            } else {
+                var avoid = blocked
+                if preferred > 0 { avoid.insert(preferred) }
+                candidate = Ports.pick(excluding: Array(avoid))
+            }
+            guard (1...65535).contains(candidate) else { return nil }
+
+            lock.lock()
+            if canReserveLocked(candidate, for: owner.host, excluding: excluding) {
+                let token = UUID()
+                pending[candidate] = PendingEntry(owner: owner, token: token)
+                lock.unlock()
+                return Reservation(port: candidate, token: token)
+            }
+            lock.unlock()
+            tried.insert(candidate)
+        }
+        return nil
+    }
+
+    /// Atomically reserves a specific local loopback port for `owner` without
+    /// probing socket availability (used when upgrading or restarting an
+    /// existing local daemon that may still be bound before `stop()`).
+    public func reserveExact(_ port: Int, owner: Owner, excluding: Set<Int> = []) -> Reservation? {
+        guard (1...65535).contains(port) else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard canReserveLocked(port, for: owner.host, excluding: excluding) else { return nil }
+        let token = UUID()
+        pending[port] = PendingEntry(owner: owner, token: token)
+        return Reservation(port: port, token: token)
+    }
+
+    /// Releases an in-flight reservation if it still matches `token`.
+    public func releaseReservation(_ port: Int, token: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        if pending[port]?.token == token { pending[port] = nil }
+    }
+
     /// Records that `owner` listens on port. It fails, changing nothing, when
-    /// another host holds the port (listening or saved).
+    /// another host holds the port (listening, saved, or pending).
     @discardableResult
     public func claim(_ port: Int, _ owner: Owner) -> Bool {
         guard (1...65535).contains(port) else { return false }
         lock.lock(); defer { lock.unlock() }
-        for held in [owners[port], saved[port]] {
+        for held in [owners[port], saved[port], pending[port]?.owner] {
             if let held, held.host != owner.host { return false }
         }
         owners[port] = owner
+        if pending[port]?.owner.host == owner.host { pending[port] = nil }
+        return true
+    }
+
+    /// Deduplicates legacy cross-host (and same-host) saved port collisions,
+    /// keeping the local host first and then earlier hosts in order, and
+    /// zeroing colliding saved ports on later hosts.
+    @discardableResult
+    public static func deduplicateSavedPorts(_ hosts: inout [LoomHost]) -> Bool {
+        var seen: Set<Int> = []
+        var changed = false
+        let order = hosts.indices.filter { hosts[$0].isLocal } + hosts.indices.filter { !hosts[$0].isLocal }
+        for i in order {
+            if hosts[i].localPort > 0 {
+                if seen.contains(hosts[i].localPort) {
+                    hosts[i].localPort = 0
+                    changed = true
+                } else {
+                    seen.insert(hosts[i].localPort)
+                }
+            }
+            if hosts[i].socksPort > 0 {
+                if seen.contains(hosts[i].socksPort) {
+                    hosts[i].socksPort = 0
+                    changed = true
+                } else {
+                    seen.insert(hosts[i].socksPort)
+                }
+            }
+        }
+        return changed
+    }
+
+    /// Reconciles `hosts` so a verified live local daemon on `port` owns that
+    /// saved port, clearing stale conflicting saved ports on any other host not
+    /// actively listening on `port`.
+    @discardableResult
+    public func reconcileLocalSavedPort(_ port: Int, for id: UUID, in hosts: inout [LoomHost]) -> Bool {
+        guard (1...65535).contains(port),
+              let index = hosts.firstIndex(where: { $0.id == id }),
+              hosts[index].isLocal else { return false }
+        var updated = hosts
+        for i in updated.indices where updated[i].id != id {
+            guard updated[i].localPort == port || updated[i].socksPort == port else { continue }
+            if listening(host: updated[i].id).contains(where: { $0.port == port }) {
+                return false
+            }
+            if updated[i].localPort == port { updated[i].localPort = 0 }
+            if updated[i].socksPort == port { updated[i].socksPort = 0 }
+        }
+        updated[index].localPort = port
+        updated[index].socksPort = 0
+        hosts = updated
         return true
     }
 
     /// Replaces the saved hosts' tunnel ports (the host list changed).
     public func setSavedHosts(_ hosts: [LoomHost]) {
         var next: [Int: Owner] = [:]
-        for host in hosts {
-            if host.localPort > 0 { next[host.localPort] = Owner(host: host.id, hostName: host.name, service: "页面隧道") }
-            if host.socksPort > 0 { next[host.socksPort] = Owner(host: host.id, hostName: host.name, service: "SOCKS 出网") }
+        let order = hosts.filter(\.isLocal) + hosts.filter { !$0.isLocal }
+        for host in order {
+            if host.localPort > 0, next[host.localPort] == nil {
+                next[host.localPort] = Owner(host: host.id, hostName: host.name, service: host.isLocal ? "本地运行时 Argo" : "页面隧道")
+            }
+            if host.socksPort > 0, next[host.socksPort] == nil {
+                next[host.socksPort] = Owner(host: host.id, hostName: host.name, service: "SOCKS 出网")
+            }
         }
         lock.lock(); defer { lock.unlock() }
         saved = next
@@ -74,18 +199,35 @@ public final class ArgoLocalPorts: @unchecked Sendable {
     public func releaseAll(host: UUID) {
         lock.lock(); defer { lock.unlock() }
         owners = owners.filter { $0.value.host != host }
+        pending = pending.filter { $0.value.owner.host != host }
     }
 
-    /// Who holds port: a saved host's tunnel first, then what listens now.
+    /// Who holds port: a saved host's tunnel first, then what listens now, then
+    /// an in-flight startup reservation.
     public func owner(of port: Int) -> Owner? {
         lock.lock(); defer { lock.unlock() }
-        return saved[port] ?? owners[port]
+        return saved[port] ?? owners[port] ?? pending[port]?.owner
     }
 
-    /// All ports currently claimed or saved by any host.
+    /// All ports currently claimed, saved, or reserved in flight by any host.
     public func reservedPorts() -> Set<Int> {
         lock.lock(); defer { lock.unlock() }
-        return Set(owners.keys).union(saved.keys)
+        return Set(owners.keys).union(saved.keys).union(pending.keys)
+    }
+
+    private func blockedPortsLocked(for host: UUID, excluding: Set<Int>) -> Set<Int> {
+        var out = excluding
+        for (port, owner) in owners where owner.host != host { out.insert(port) }
+        for (port, owner) in saved where owner.host != host { out.insert(port) }
+        for port in pending.keys { out.insert(port) }
+        return out
+    }
+
+    private func canReserveLocked(_ port: Int, for host: UUID, excluding: Set<Int>) -> Bool {
+        guard !excluding.contains(port), pending[port] == nil else { return false }
+        if let held = owners[port], held.host != host { return false }
+        if let held = saved[port], held.host != host { return false }
+        return true
     }
 
     /// Only live listeners, excluding merely reserved/saved ports.

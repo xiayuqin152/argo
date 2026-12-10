@@ -679,12 +679,12 @@ func (v *scriptVars) expand(word string) (string, bool) {
 		}
 		i++
 		if i < len(word) && word[i] == '{' {
-			end := strings.IndexByte(word[i:], '}')
+			end := usageMatchingBrace(word, i+1)
 			if end < 0 {
 				return "", false
 			}
-			expr := word[i+1 : i+end]
-			i += end + 1
+			expr := word[i+1 : end]
+			i = end + 1
 			name, def, hasDef := expr, "", false
 			if j := strings.IndexAny(expr, ":-"); j >= 0 {
 				op := expr[j:]

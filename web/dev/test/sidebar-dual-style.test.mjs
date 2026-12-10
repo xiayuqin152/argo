@@ -24,7 +24,7 @@ import { captureFocusTarget, findFocusTarget } from '../../js/focus.js';
 import { sparseRoots, sparseLabel, sparseTitle } from '../../js/sparse-model.js';
 import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
-import { unseenOf } from '../../js/seen-all-model.js';
+import { unseenOf, markAllSeen } from '../../js/seen-all-model.js';
 import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES } from '../../js/layout-model.js';
 import { appCss, lightCss, darkRoot, lightRoot, tokenTable, reader as tokenReader, mix as colorMix, ratio as contrastRatio } from './contrast-helpers.mjs';
 import { createDOM } from './support/overlay-dom.mjs';
@@ -112,12 +112,17 @@ function createSidebarPage({ initialStyle = null, agentsByWs = null, pinnedWorks
     workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
     askText, unmanagedAgents, captureFocusTarget, findFocusTarget, createImeGuard, bindImeGuard,
-    unseenIn: (list) => unseenOf(list, liveLookup),
-    markSeen: async (list) => {
+    unseenIn: (list, opts) => unseenOf(list, liveLookup, Date.now(), opts?.match),
+    markSeen: async (list, opts) => {
       markSeenCalls.push(Array.from(list, (c) => c.run));
-      if (markSeenImpl) return markSeenImpl(list);
-      for (const c of list) c.unread = false;
-      return list.length;
+      if (markSeenImpl) return markSeenImpl(list, opts);
+      return markAllSeen(list, {
+        live: liveLookup,
+        seen: async () => {},
+        emit: () => {},
+        say: () => {},
+        match: opts?.match,
+      });
     },
     toggleProjectPin: noop, projectPinItems: () => [],
     count: (key) => { counts[key] = (counts[key] || 0) + 1; },
@@ -595,6 +600,42 @@ test('Persona mark-all-seen bar calls markSeen on unseen-done cards only and hid
   assert.equal(p.row('t-unseen').classList.contains('is-unread-done'), false);
   assert.equal(p.row('t-unseen').querySelector('.agent-trailing').dataset.tone, 'age');
   assert.equal(p.row('t-unseen').querySelector('.agent-trailing').textContent, '4m');
+});
+
+test('Persona 完成未看 count and 全部标为已看 stay in sync for managed done-unread agents older than 30 minutes', async () => {
+  const iso = (ms) => new Date(Date.now() - ms).toISOString();
+  const oldAt = iso(95 * 60e3);
+  const recentAt = iso(5 * 60e3);
+  const p = createSidebarPage({
+    agentsByWs: new Map([
+      ['w0', [
+        { run: 'r-old', terminal: 't-old', ws: 'w0', title: '95分钟前完成', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: oldAt, created: iso(110 * 60e3), usage: {} },
+        { run: 'r-recent', terminal: 't-recent', ws: 'w0', title: '5分钟前完成', profile: 'claude', engine: 'claude', state: 'done', unread: true, stateStartedAt: recentAt, created: iso(20 * 60e3), usage: {} },
+        { run: 'r-ask', terminal: 't-ask', ws: 'w0', title: '问句结尾', profile: 'claude', engine: 'claude', state: 'done', unread: true, endsAsking: '需要我继续吗？', stateStartedAt: oldAt, created: iso(100 * 60e3), usage: {} },
+        { run: 'r-bg', terminal: 't-bg', ws: 'w0', title: '后台任务', profile: 'claude', engine: 'claude', state: 'done', unread: true, backgroundCommands: 1, stateStartedAt: oldAt, created: iso(99 * 60e3), usage: {} },
+      ]],
+    ]),
+  });
+  const root = p.getRoot();
+  const unseenPillCount = root.querySelector('.sb-agent-filter[data-filter="unseen"] .sb-agent-filter-count');
+  const seenBar = root.querySelector('.sb-agent-seen-bar');
+  const seenBtn = root.querySelector('.sb-agent-seen-btn');
+  const seenCount = root.querySelector('.sb-agent-seen-count');
+
+  assert.equal(unseenPillCount.textContent, '2', 'filter pill counts both recent and >30m done-unread cards');
+  assert.equal(seenBar.hidden, false, 'seen bar stays visible when >30m done-unread cards exist');
+  assert.equal(seenCount.textContent, '2 个完成未看', 'seen bar count matches 完成未看 filter pill');
+
+  seenBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(p.markSeenCalls, [['r-old', 'r-recent']]);
+  p.render();
+  assert.equal(seenBar.hidden, true, 'bar hides once both old and recent cards are marked seen');
+  assert.equal(p.app.agentsByWs.get('w0').find((a) => a.run === 'r-old').unread, false, '>30m done-unread card is cleared');
+  assert.equal(p.app.agentsByWs.get('w0').find((a) => a.run === 'r-recent').unread, false);
+  assert.equal(p.app.agentsByWs.get('w0').find((a) => a.run === 'r-ask').unread, true, 'asking card untouched');
+  assert.equal(p.app.agentsByWs.get('w0').find((a) => a.run === 'r-bg').unread, true, 'background-command card untouched');
+  assert.equal(p.row('t-old').classList.contains('is-unread-done'), false);
 });
 
 // ---------- 6. Command palette, Part A relaxations & Part C chrome/tokens ----------

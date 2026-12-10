@@ -151,10 +151,18 @@ final class BrowserDialogTests: XCTestCase {
         XCTAssertTrue(uiDelegate.contains("BrowserDialogOrigin.title("))
         let promptFn = try LoomSource.slice(uiDelegate, from: "runJavaScriptTextInputPanelWithPrompt", to: "private func dialogOriginTitle(")
         XCTAssertTrue(promptFn.contains("alert.messageText = dialogOriginTitle(frame: frame, webView: webView)"))
-        XCTAssertTrue(promptFn.contains("guard let window = page.window, !closed else {\n            finishDialog(id, webView: webView, accepted: false)"))
+        let promptClosedGuard = try XCTUnwrap(promptFn.range(of: "guard !closed, let window = page.window else {\n            finishDialog(id, webView: webView, accepted: false)")).lowerBound
+        let promptOwnership = try XCTUnwrap(promptFn.range(of: "views[view.tabID] !== view, provisional[view.tabID] !== view")).lowerBound
+        let promptAlert = try XCTUnwrap(promptFn.range(of: "let alert = NSAlert()")).lowerBound
+        XCTAssertLessThan(promptClosedGuard, promptOwnership)
+        XCTAssertLessThan(promptOwnership, promptAlert)
         let nativeFn = try LoomSource.slice(uiDelegate, from: "private func nativeDialog(", to: "return response")
         XCTAssertTrue(nativeFn.contains("alert.messageText = dialogOriginTitle(frame: frame, webView: webView)"))
-        XCTAssertTrue(nativeFn.contains("guard let window = page.window, !closed else {\n            finishDialog(notice, webView: webView, accepted: false)"))
+        let nativeClosedGuard = try XCTUnwrap(nativeFn.range(of: "guard !closed, let window = page.window else {\n            finishDialog(notice, webView: webView, accepted: false)")).lowerBound
+        let nativeOwnership = try XCTUnwrap(nativeFn.range(of: "views[view.tabID] !== view, provisional[view.tabID] !== view")).lowerBound
+        let nativeAlert = try XCTUnwrap(nativeFn.range(of: "let alert = NSAlert()")).lowerBound
+        XCTAssertLessThan(nativeClosedGuard, nativeOwnership)
+        XCTAssertLessThan(nativeOwnership, nativeAlert)
     }
 }
 

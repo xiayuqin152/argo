@@ -1,9 +1,72 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
+
 // Only bounded snapshots cross the bridge. Clean whole files are references;
 // dirty whole files must use the editor buffer, never the older disk contents.
 const MAX_SNAPSHOT = 64 * 1024;
-const fileLike = (doc) => doc && ['file', 'vscode-remote'].includes(doc.uri.scheme);
+const fileLike = (doc) => !!(doc?.uri && ['file', 'vscode-remote'].includes(doc.uri.scheme));
+
+function withinRoot(real, root) {
+  return root === path.sep || real === root || real.startsWith(root + path.sep);
+}
+
+// Match internal/vscode/bridge.go:resolveExisting: resolve symlinks on the
+// longest existing ancestor, rejecting dangling symlinks and non-ENOENT errors.
+function resolveExisting(target) {
+  let cur = target;
+  const rest = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return rest.length ? path.join(real, ...rest.reverse()) : real;
+    } catch (err) {
+      if (err.code !== 'ENOENT') return null;
+    }
+    try {
+      fs.lstatSync(cur);
+      return null; // dangling symlink: target is unknown
+    } catch (err) {
+      if (err.code !== 'ENOENT') return null;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    rest.push(path.basename(cur));
+    cur = parent;
+  }
+}
+
+function resolveWorkspaceRoots(folders) {
+  const roots = [];
+  const seen = new Set();
+  for (const folder of folders || []) {
+    if (!fileLike(folder)) continue;
+    const fsPath = folder.uri.fsPath;
+    if (typeof fsPath !== 'string' || !path.isAbsolute(fsPath) || fsPath.includes('\0')) continue;
+    try {
+      const real = fs.realpathSync(path.resolve(fsPath));
+      if (!seen.has(real)) {
+        seen.add(real);
+        roots.push(real);
+      }
+    } catch {
+      // Skip unreadable or non-existent roots, matching internal/vscode/bridge.go:insideRoots.
+    }
+  }
+  return roots;
+}
+
+function normalizeLabel(label, fsPath) {
+  const raw = (typeof label === 'string' ? label : path.basename(fsPath)).replace(/\0/g, '');
+  if (Buffer.byteLength(raw, 'utf8') <= 300) return raw;
+  let out = '';
+  for (const ch of raw) {
+    if (Buffer.byteLength(out + ch, 'utf8') > 300) break;
+    out += ch;
+  }
+  return out;
+}
 
 function describe(editor) {
   if (!fileLike(editor?.document)) return null;
@@ -46,13 +109,32 @@ function snapshot(vscode, request) {
 function editorStatus(vscode) {
   const docs = vscode.workspace.textDocuments || [];
   const tabs = (vscode.window.tabGroups?.all || []).flatMap(g => g.tabs);
-  const dirtyDocs = docs.filter(d => d.isDirty && (fileLike(d) || d.uri.scheme === 'untitled')).length;
+  const dirtyDocs = docs.filter(d => d.isDirty && (fileLike(d) || d.uri?.scheme === 'untitled')).length;
   const dirtyTabs = tabs.filter(t => t.isDirty).length;
   const dirtyFiles = new Map(), recentFiles = new Map();
+  // Real VS Code always defines workspace.workspaceFolders (even when undefined
+  // for an empty window, which fails closed with zero roots); only minimal
+  // unit-test stubs omit the property entirely.
+  const filterByWorkspace = 'workspaceFolders' in vscode.workspace;
+  const roots = filterByWorkspace ? resolveWorkspaceRoots(vscode.workspace.workspaceFolders) : null;
+  const resolved = filterByWorkspace ? new Map() : null;
+  const inWorkspace = (fsPath) => {
+    if (!filterByWorkspace) return true;
+    if (!roots.length) return false;
+    let real;
+    if (resolved.has(fsPath)) {
+      real = resolved.get(fsPath);
+    } else {
+      real = resolveExisting(path.resolve(fsPath));
+      resolved.set(fsPath, real);
+    }
+    return !!real && roots.some((root) => withinRoot(real, root));
+  };
   const add = (map, uri, tab, dirty) => {
-    if (!uri || !fileLike({ uri }) || typeof uri.fsPath !== 'string' || !uri.fsPath.startsWith('/')) return;
+    if (!uri || !fileLike({ uri }) || typeof uri.fsPath !== 'string' || !path.isAbsolute(uri.fsPath) || uri.fsPath.includes('\0')) return;
+    if (!inWorkspace(uri.fsPath)) return;
     const old = map.get(uri.fsPath);
-    const value = { path: uri.fsPath, label: typeof tab.label === 'string' ? tab.label : uri.fsPath.split('/').pop(), active: !!tab.isActive, dirty: !!dirty };
+    const value = { path: uri.fsPath, label: normalizeLabel(tab.label, uri.fsPath), active: !!tab.isActive, dirty: !!dirty };
     map.set(uri.fsPath, old ? { ...value, label: old.label || value.label, active: old.active || value.active, dirty: old.dirty || value.dirty } : value);
   };
   for (const tab of tabs) {

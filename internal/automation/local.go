@@ -31,10 +31,11 @@ func (l LocalChanges) Changes(ctx context.Context, ev AgentEvent) (ChangeSet, er
 	if err != nil {
 		return ChangeSet{}, err
 	}
-	if _, err := ws.Resolve(ev.CWD); err != nil {
+	cwd, err := ws.Resolve(ev.CWD)
+	if err != nil {
 		return ChangeSet{}, err
 	}
-	out, err := gitx.Run(ctx, ev.CWD, nil, "rev-parse", "--show-toplevel")
+	out, err := gitx.Run(ctx, cwd.Real, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return ChangeSet{}, err
 	}
@@ -60,14 +61,11 @@ func (l LocalChanges) Changes(ctx context.Context, ev AgentEvent) (ChangeSet, er
 	paths := []string{}
 	for _, p := range ev.Paths {
 		if !filepath.IsAbs(p) {
-			p = filepath.Join(ev.CWD, p)
+			p = filepath.Join(cwd.Real, p)
 		}
-		resolved, err := ws.Resolve(p)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		p, err = resolveMemberPath(ws, p)
+		if err != nil {
 			return ChangeSet{}, err
-		}
-		if err == nil {
-			p = resolved.Real
 		}
 		rel, err := filepath.Rel(top.Real, p)
 		if err != nil || !filepath.IsLocal(rel) || rel == "." {
@@ -158,6 +156,37 @@ func (l LocalChanges) Changes(ctx context.Context, ev AgentEvent) (ChangeSet, er
 	}
 	set.Patch = strings.ToValidUTF8(string(data), "�")
 	return set, nil
+}
+
+// resolveMemberPath resolves an existing or deleted file path inside ws to its
+// canonical real path. When the leaf (or parent directories) was deleted, it
+// walks up to the nearest existing ancestor via ws.Resolve so symlinked
+// workspace/home prefixes are normalized while boundary checks remain intact.
+func resolveMemberPath(ws workspace.Workspace, p string) (string, error) {
+	p = filepath.Clean(p)
+	resolved, err := ws.Resolve(p)
+	if err == nil {
+		return resolved.Real, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	for anc := filepath.Dir(p); ; anc = filepath.Dir(anc) {
+		ancRes, ancErr := ws.Resolve(anc)
+		if ancErr == nil {
+			tail, relErr := filepath.Rel(anc, p)
+			if relErr != nil || !filepath.IsLocal(tail) {
+				return "", workspace.ErrForbidden
+			}
+			return filepath.Join(ancRes.Real, tail), nil
+		}
+		if !errors.Is(ancErr, os.ErrNotExist) {
+			return "", ancErr
+		}
+		if anc == filepath.Dir(anc) {
+			return "", workspace.ErrForbidden
+		}
+	}
 }
 
 type LocalNotes struct{ Review *review.Service }

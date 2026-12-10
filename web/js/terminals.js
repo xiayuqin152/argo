@@ -639,19 +639,73 @@ async function takeOver(pane) {
 // (oldTerminalFree); a wrapper script still running after the CLI keeps it,
 // in a tab of its own (BG133-02).
 function swapPaneTerminal(old, info) {
-  const hostApi = apiFor(activeHostID());
+  if (!old || !info?.id || info.id === old.id) return;
+  const hostID = old.hostID || activeHostID();
+  info = withHost(info, hostID);
+  const hostApi = apiFor(hostID);
   const ctx = old.ctx;
   const tab = tabOf(ctx, old.key);
+  const floated = isFloating(old);
+  const newKey = termKey(info.id);
+  if (floated) {
+    floating.replace(info.id);
+    if (!info.oldTerminalFree) {
+      old.el.classList.remove('in-floating-terminal');
+      pool.unpin(poolKey(old.id, old.hostID));
+    }
+  }
   app.terms.set(info.id, info);
-  termCtx.set(info.id, ctx);
-  const p = PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
-  panes.set(p.key, p);
+  let p = panes.get(newKey) || pool.get(poolKey(info.id, hostID));
+  const dirtyContexts = new Set();
+  if (p) {
+    panes.set(newKey, p);
+    p.observeTerminal?.(info);
+    if (tab) {
+      termCtx.set(info.id, ctx);
+      for (const [cKey, c] of Object.entries(app.ui.contexts || {})) {
+        if (!c?.tabs?.length) continue;
+        for (const t of [...c.tabs]) {
+          if (t === tab || !treeHasKey(t.tree, newKey)) continue;
+          t.tree = removeEven(t.tree, newKey);
+          if (!t.tree) {
+            const idx = c.tabs.indexOf(t);
+            if (idx >= 0) c.tabs.splice(idx, 1);
+            broadcasts.delete(t.id);
+            broadcastMeta.delete(t.id);
+            broadcastWs.delete(t.id);
+            zoomed.delete(t.id);
+            if (c.active === t.id) c.active = (c.tabs[idx] || c.tabs[idx - 1])?.id || null;
+          } else {
+            if (t.focus === newKey) t.focus = leafKeys(t.tree)[0];
+            reconcileBroadcast(t);
+          }
+          const os = spaces.get(cKey);
+          if (os) os.order = os.order.filter((x) => x !== newKey);
+          dirtyContexts.add(cKey);
+        }
+      }
+    } else if (!termCtx.has(info.id)) {
+      termCtx.set(info.id, ctx);
+    }
+  } else {
+    termCtx.set(info.id, ctx);
+    p = PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
+    if (!p) return;
+    panes.set(p.key, p);
+  }
   if (tab) {
-    tab.tree = replaceLeaf(tab.tree, old.key, { k: 'terminal', id: info.id });
+    if (treeHasKey(tab.tree, newKey)) {
+      tab.tree = removeEven(tab.tree, old.key);
+    } else {
+      tab.tree = replaceLeaf(tab.tree, old.key, { k: 'terminal', id: info.id });
+    }
     if (tab.focus === old.key) tab.focus = p.key;
   }
   const s = spaces.get(ctx);
-  if (s) s.order = s.order.map((x) => (x === old.key ? p.key : x));
+  if (s) {
+    const replaced = s.order.map((x) => (x === old.key ? p.key : x));
+    s.order = replaced.filter((x, i) => replaced.indexOf(x) === i);
+  }
   old.takeoverToast?.remove();
   if (info.oldTerminalFree) {
     old.dispose({ closed: true });
@@ -660,15 +714,19 @@ function swapPaneTerminal(old, info) {
     termCtx.delete(old.id);
     hostApi.deleteTerminal(old.id).catch(() => { /* already gone */ });
   } else {
+    panes.set(old.key, old);
+    termCtx.set(old.id, ctx);
     ctxUi(ctx).tabs.push({ id: `tab-${old.id}-${Date.now().toString(36)}`, tree: { k: 'terminal', id: old.id }, focus: old.key });
-    if (s) s.order.push(old.key);
+    if (s && !s.order.includes(old.key)) s.order.push(old.key);
     toast('原终端里还有程序在运行，未关闭；已移到新标签');
   }
   saveUiNow();
   if (tab) reconcileBroadcast(tab);
+  for (const otherCtx of dirtyContexts) if (otherCtx !== ctx) renderContext(otherCtx);
   renderContext(ctx);
   renderTabs();
-  focusTerminal(info.id);
+  if (floated) floating.attach(p, { focus: !floating.state?.collapsed });
+  else focusTerminal(info.id);
   bus.emit('terminals-changed');
 }
 
@@ -5800,6 +5858,7 @@ function clearWorkspaceView() {
   for (const pending of pendingNewTabs.values()) pending.el.remove();
   pendingNewTabs.clear();
   pendingNewTab = null;
+  if (typeof pendingSplits !== 'undefined') pendingSplits.clear();
   for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
   for (const s of spaces.values()) s.el.remove();
   panes.clear(); spaces.clear(); termCtx.clear();
@@ -5811,6 +5870,16 @@ function clearWorkspaceView() {
 // every message about it still names it. Terminal panes park in the pool (their
 // sockets keep the output); other panes — the browser's native views — dispose.
 export function retireHost(hostID) {
+  if (typeof pendingNewTabs !== 'undefined') {
+    const ownNewTabs = typeof pendingNewTabs.bound === 'function' ? pendingNewTabs.bound(hostID) : pendingNewTabs;
+    for (const pending of ownNewTabs.values()) pending.el.remove();
+    ownNewTabs.clear();
+  }
+  if (typeof pendingNewTab !== 'undefined' && pendingNewTab && (pendingNewTab.hostID === hostID || hostID === activeHostID())) pendingNewTab = null;
+  if (typeof pendingSplits !== 'undefined') {
+    const ownSplits = typeof pendingSplits.bound === 'function' ? pendingSplits.bound(hostID) : pendingSplits;
+    ownSplits.clear();
+  }
   const own = panes.bound(hostID);
   for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
   for (const s of [...spaces.bound(hostID).values()]) s.el.remove();
@@ -6486,16 +6555,17 @@ export async function newTerminal(cwd = defaultRoot(), { source } = {}) {
         typed.lines += input.value + key;
         input.value = '';
       } });
-    const pending = { id: 'pending-' + (++pendingNewSerial), ctx, cwd, selected: true, input,
+    const ownNewTabs = typeof pendingNewTabs.bound === 'function' ? pendingNewTabs.bound(focus.hostID) : pendingNewTabs;
+    const pending = { id: 'pending-' + (++pendingNewSerial), hostID: focus.hostID, ctx, cwd, selected: true, input,
       el: h('div.term-tabview', { role: 'tabpanel', tabindex: '-1', 'aria-label': '正在新建终端' },
         h('div.pane.pane-term', { role: 'status', 'aria-label': '正在新建终端' }, h('div.xterm-host'), input)) };
     if (pendingNewTab) pendingNewTab.selected = false;
-    pendingNewTabs.set(pending.id, pending);
+    ownNewTabs.set(pending.id, pending);
     pendingNewTab = pending;
     const s = space(ctx);
     s.el.append(pending.el);
     for (const el of s.tabEls.values()) el.hidden = true;
-    for (const other of pendingNewTabs.values()) if (other !== pending && other.ctx === ctx) other.el.hidden = true;
+    for (const other of ownNewTabs.values()) if (other !== pending && other.ctx === ctx) other.el.hidden = true;
     if (ctx === cur()) renderTabs();
     input.focus();
     let created;
@@ -6504,7 +6574,7 @@ export async function newTerminal(cwd = defaultRoot(), { source } = {}) {
     finally {
       restoreFocus = pending.el.contains(document.activeElement);
       pending.el.remove();
-      pendingNewTabs.delete(pending.id);
+      ownNewTabs.delete(pending.id);
       if (pendingNewTab === pending) {
         pendingNewTab = null;
         if (!completed && stillFocused(focus)) renderContext(ctx);
@@ -6706,14 +6776,15 @@ async function split(key, dir, { connect = '' } = {}) {
   }
   cwd ||= defaultRoot(ctx);
   const request = hostApi.createTerminalIO({ ws, cwd: p.kind === 'terminal' ? (p.info?.cwd || cwd) : cwd, context: ctx, sourceTerminal: p.kind === 'terminal' ? p.id : undefined, cols: p.term?.cols || 80, rows: p.term?.rows || 24 });
+  const ownSplits = typeof pendingSplits.bound === 'function' ? pendingSplits.bound(hostID) : pendingSplits;
   const pending = { tab, dir, el: h('div.pane.pane-term', { role: 'status', 'aria-label': '正在新建终端' }, h('div.xterm-host')) };
-  const waiting = pendingSplits.get(key) || [];
+  const waiting = ownSplits.get(key) || [];
   waiting.push(pending);
-  pendingSplits.set(key, waiting);
+  ownSplits.set(key, waiting);
   renderTab(ctx, tab);
   const removePending = () => {
-    const rest = (pendingSplits.get(key) || []).filter((x) => x !== pending);
-    if (rest.length) pendingSplits.set(key, rest); else pendingSplits.delete(key);
+    const rest = (ownSplits.get(key) || []).filter((x) => x !== pending);
+    if (rest.length) ownSplits.set(key, rest); else ownSplits.delete(key);
   };
   let info, handoff;
   try { ({ info, socket: handoff } = await request); }
@@ -6752,7 +6823,7 @@ async function split(key, dir, { connect = '' } = {}) {
   const splitTree = { d: dir, r: 0.5, a: source, b: leaf };
   const plain = replaceLeaf(tab.tree, key, splitTree);
   const inPlace = JSON.stringify(plain) === JSON.stringify(even);
-  const canInPlace = inPlace && pending.box?.isConnected && pending.el.isConnected && !(pendingSplits.get(key) || []).length && tabOf(ctx, key) === tab;
+  const canInPlace = inPlace && pending.box?.isConnected && pending.el.isConnected && !(ownSplits.get(key) || []).length && tabOf(ctx, key) === tab;
   const replaceLeafInPlace = (n, target, replacement) => {
     if (!n) return n;
     if (n.k) return paneKey(n) === target ? replacement : n;
@@ -7045,33 +7116,70 @@ const batchClosedToast = (n) => toast(`已关闭 ${n} 个终端 · ${shortcutOf(
 // One question for every tab being closed (ST-06 关闭其他/右侧), naming what
 // still runs; then each pane closes without asking again.
 async function closeTabs(ids, why) {
-  const tabs = ids.map((id) => T()?.tabs.find((t) => t.id === id)).filter(Boolean);
+  const focus = focusRef();
+  const ctx = cur();
+  const stillHereCtx = () => stillFocused(focus) && cur() === ctx;
+  const tabIds = [...new Set(ids)];
+  const currentTabs = () => {
+    const list = ctxUi(ctx)?.tabs || [];
+    return tabIds.map((id) => list.find((t) => t.id === id)).filter(Boolean);
+  };
+  const tabs = currentTabs();
   if (!tabs.length) return;
   const keys = tabs.flatMap((tab) => leafKeys(tab.tree));
-  const live = keys.filter((k) => asksBeforeClose(panes.get(k)));
+  const snap = new Map(keys.map((k) => [k, panes.get(k)]).filter(([, p]) => p));
+  const stillHere = (k) => snap.has(k) && panes.get(k) === snap.get(k);
+  const currentKeys = (list = currentTabs()) => {
+    const seen = new Set();
+    return list.flatMap((tab) => leafKeys(tab.tree)).filter((k) => {
+      if (seen.has(k) || !stillHere(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  };
+  const live = currentKeys(tabs).filter((k) => asksBeforeClose(snap.get(k)));
   // AG-15: the question also names the messages still queued for them.
-  const queued = live.length ? await queueNoteOf(live.map((k) => panes.get(k).agent?.run)) : '';
-  const liveText = () => closeTabText(live.map((k) => `「${panes.get(k).label()}」`).join('、'), live.length, live.filter((k) => panes.get(k).agent).length, bgOf(live.map((k) => panes.get(k))), queued);
+  const queued = live.length ? await queueNoteOf(live.map((k) => snap.get(k).agent?.run)) : '';
+  if (!stillHereCtx()) return;
+  const liveText = (list) => closeTabText(list.map((k) => `「${snap.get(k).label()}」`).join('、'), list.length, list.filter((k) => snap.get(k).agent).length, bgOf(list.map((k) => snap.get(k))), queued);
   // FT19-01: a tile tab first asks whether its panes go back where they were.
-  const tiles = tabs.filter(isTileTab);
-  const tile = tiles.length ? await confirmTileClose(tiles, live.length ? liveText().body : '') : null;
-  if (tile === 'cancel') return;
-  if (tile === 'back') { const rest = tabs.filter((t) => !tiles.includes(t)); if (rest.length) await closeTabs(rest.map((t) => t.id)); return; }
-  if (live.length && tile !== 'end') {
-    const { title, body, ok } = liveText();
-    if (!(await confirmDialog(title, body, { ok, danger: true }))) return;
+  const activeTabs = currentTabs();
+  if (!activeTabs.length) return;
+  const tiles = activeTabs.filter(isTileTab);
+  const tileLive = currentKeys(activeTabs).filter((k) => asksBeforeClose(snap.get(k)));
+  const tile = tiles.length ? await confirmTileClose(tiles, tileLive.length ? liveText(tileLive).body : '') : null;
+  if (tile === 'cancel' || !stillHereCtx()) return;
+  if (tile === 'back') {
+    const tileIds = new Set(tiles.map((t) => t.id));
+    const rest = currentTabs().filter((t) => !tileIds.has(t.id));
+    if (rest.length) await closeTabs(rest.map((t) => t.id), why);
+    return;
   }
-  const silent = keys.some((k) => panes.get(k)?.info?.alive) && !live.length;
-  for (const tab of tabs) {
+  const confirmed = new Set(tile === 'end' ? tileLive : []);
+  const askKeys = currentKeys();
+  const needAsk = askKeys.filter((k) => !confirmed.has(k) && asksBeforeClose(snap.get(k)));
+  if (needAsk.length) {
+    const { title, body, ok } = liveText(needAsk);
+    if (!(await confirmDialog(title, body, { ok, danger: true })) || !stillHereCtx()) return;
+    for (const k of needAsk) confirmed.add(k);
+  }
+  const survivingTabs = currentTabs();
+  const targetKeys = currentKeys(survivingTabs).filter((k) => confirmed.has(k) || !asksBeforeClose(snap.get(k)));
+  if (!targetKeys.length) return;
+  const targetSet = new Set(targetKeys);
+  const asked = tile === 'end' || confirmed.size > 0;
+  const silent = targetKeys.some((k) => snap.get(k)?.info?.alive) && !asked;
+  for (const tab of survivingTabs) {
+    if (!leafKeys(tab.tree).some((k) => targetSet.has(k))) continue;
     // Its panes disappear one by one; do not toast 「只剩一个终端」 mid-close.
     const wasBroadcasting = broadcasts.delete(tab.id);
     broadcastMeta.delete(tab.id);
     broadcastWs.delete(tab.id);
     if (wasBroadcasting) { applyBroadcast(tab); bus.emit('broadcast-changed'); }
   }
-  const n = await closeBatch(keys, why);
+  const n = await closeBatch(targetKeys, why);
   if (n > 1) batchClosedToast(n);
-  else if (silent) toast(`已关闭 · ${shortcutOf('reopenClosedTerminal')} 重新打开`);
+  else if (n === 1 && silent) toast(`已关闭 · ${shortcutOf('reopenClosedTerminal')} 重新打开`);
 }
 
 // FT15-02 收拾这个上下文…: every terminal of the current context in one

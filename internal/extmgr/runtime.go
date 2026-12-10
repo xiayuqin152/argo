@@ -3,6 +3,7 @@ package extmgr
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,10 +22,16 @@ import (
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/auth"
 	"loom/internal/control"
 	"loom/internal/heal"
 	"loom/internal/paths"
+	"loom/internal/peercred"
 )
+
+// checkExtPeerCred verifies that an extension Unix socket belongs to this user;
+// overridden in tests to exercise foreign-UID refusal.
+var checkExtPeerCred = peercred.Check
 
 // Manager discovers installed extensions, supervises their out-of-process
 // daemons, mounts their HTTP/Web routes, and exposes host bridge interfaces.
@@ -267,17 +274,19 @@ func (e *Extension) start(ctx context.Context) error {
 	}
 	e.mu.Unlock()
 
-	sockDir := os.TempDir()
-	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
-		sockDir = rt
-	} else if st, err := paths.StateDir(); err == nil {
-		sockDir = st
-	}
-	sockPath, err := paths.ResolveSocketPath(filepath.Join(sockDir, fmt.Sprintf("argo-ext-%s-%d.sock", e.Manifest.ID, os.Getpid())))
+	stateDir, err := paths.StateDir()
 	if err != nil {
-		sockPath = filepath.Join(os.TempDir(), fmt.Sprintf("ae-%s-%d.sock", e.Manifest.ID, os.Getpid()))
+		return fmt.Errorf("resolve state dir: %w", err)
 	}
-	_ = os.Remove(sockPath)
+	idHash := sha256.Sum256([]byte(e.Manifest.ID))
+	sockName := fmt.Sprintf("ext-%x-%d.sock", idHash[:8], os.Getpid())
+	sockPath, err := paths.EnsureSocketPath(filepath.Join(stateDir, "ext-sockets", sockName))
+	if err != nil {
+		return fmt.Errorf("prepare extension socket: %w", err)
+	}
+	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale socket %s: %w", sockPath, err)
+	}
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = e.Dir
@@ -311,20 +320,54 @@ func (e *Extension) start(ctx context.Context) error {
 
 	go func() {
 		_ = cmd.Wait()
+		e.mu.Lock()
+		var exitedClient *http.Client
+		if e.done == done {
+			exitedClient = e.client
+			e.client = nil
+			e.proxy = nil
+		}
 		close(done)
+		e.mu.Unlock()
+		if exitedClient != nil {
+			exitedClient.CloseIdleConnections()
+		}
 	}()
 
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			select {
+			case <-done:
+				return nil, errors.New("extension is not running")
+			default:
+			}
 			var d net.Dialer
-			return d.DialContext(dctx, "unix", sockPath)
+			conn, err := d.DialContext(dctx, "unix", sockPath)
+			if err != nil {
+				return nil, err
+			}
+			uc, ok := conn.(*net.UnixConn)
+			if !ok {
+				_ = conn.Close()
+				return nil, errors.New("extension socket is not a unix connection")
+			}
+			if err := checkExtPeerCred(uc, os.Getuid()); err != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("extension socket peer check failed: %w", err)
+			}
+			return uc, nil
 		},
 	}
 	client := &http.Client{Transport: tr}
 	target, _ := url.Parse("http://ext.local")
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = tr
-	proxy.FlushInterval = -1 // stream SSE without buffering
+	proxy := &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1, // stream SSE without buffering
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			stripExtCredentials(pr.Out)
+		},
+	}
 
 	healthPath := e.Manifest.Runtime.HealthPath
 	if healthPath == "" {
@@ -341,6 +384,14 @@ func (e *Extension) start(ctx context.Context) error {
 	}
 
 	e.mu.Lock()
+	select {
+	case <-done:
+		e.mu.Unlock()
+		client.CloseIdleConnections()
+		e.stop()
+		return errors.New("extension exited before becoming ready")
+	default:
+	}
 	if e.stopped {
 		e.mu.Unlock()
 		client.CloseIdleConnections()
@@ -351,6 +402,25 @@ func (e *Extension) start(ctx context.Context) error {
 	e.proxy = proxy
 	e.mu.Unlock()
 	return nil
+}
+
+// stripExtCredentials removes Loom authentication headers, cookies, forwarding
+// headers, and query credentials before proxying requests to an extension.
+func stripExtCredentials(r *http.Request) {
+	for name := range r.Header {
+		lower := strings.ToLower(name)
+		if lower == "cookie" || lower == "authorization" || lower == "forwarded" || strings.HasPrefix(lower, "x-forwarded-") || lower == strings.ToLower(auth.PageKeyHeader) {
+			r.Header.Del(name)
+		}
+	}
+	if r.URL != nil {
+		q := r.URL.Query()
+		if q.Has("t") || q.Has(auth.PageKeyQuery) {
+			q.Del("t")
+			q.Del(auth.PageKeyQuery)
+			r.URL.RawQuery = q.Encode()
+		}
+	}
 }
 
 func (e *Extension) waitHealthy(ctx context.Context, client *http.Client, healthPath string, done <-chan struct{}) error {

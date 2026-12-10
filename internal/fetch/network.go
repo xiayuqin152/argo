@@ -305,9 +305,12 @@ func (s NetworkSettings) HasPassword() bool {
 }
 
 // WithStoredSecret replaces a SecretMask password in incoming with the saved
-// password, so saving an unchanged redacted form does not erase it.
+// password only when scheme, host (including port), and username match the
+// saved proxy, so saving an unchanged redacted form does not erase it while
+// changing scheme/host/port/account never leaks the stored secret.
 func (s NetworkSettings) WithStoredSecret(incoming string) string {
-	u, err := url.Parse(incoming)
+	trimmed := strings.TrimSpace(incoming)
+	u, err := url.Parse(trimmed)
 	if err != nil || u.User == nil {
 		return incoming
 	}
@@ -315,19 +318,25 @@ func (s NetworkSettings) WithStoredSecret(incoming string) string {
 	if !ok || password != SecretMask {
 		return incoming
 	}
-	old, err := url.Parse(s.Proxy)
+	clearMask := func() string {
+		if u.User.Username() == "" {
+			u.User = nil
+		} else {
+			u.User = url.User(u.User.Username())
+		}
+		return u.String()
+	}
+	old, err := url.Parse(strings.TrimSpace(s.Proxy))
 	if err != nil || old.User == nil {
-		return incoming
+		return clearMask()
 	}
 	saved, ok := old.User.Password()
 	if !ok {
-		u.User = url.User(u.User.Username())
-		return u.String()
+		return clearMask()
 	}
-	if old.User.Username() != u.User.Username() {
-		// The user changed the account; the old password does not apply.
-		u.User = url.User(u.User.Username())
-		return u.String()
+	if old.Scheme == "" || old.Host == "" || old.Scheme != u.Scheme || old.Host != u.Host || old.User.Username() != u.User.Username() {
+		// Scheme, host/port, or account changed; the old password does not apply.
+		return clearMask()
 	}
 	u.User = url.UserPassword(u.User.Username(), saved)
 	return u.String()

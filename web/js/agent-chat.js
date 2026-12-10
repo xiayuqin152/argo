@@ -18,7 +18,7 @@ import { isRemoteDrag, readRemoteDrag } from './xfer-format.js';
 import { chatScope, capChatReceipts, chatReceiptStatus, nearChatBottom, CHAT_DELIVERED_GRACE_MS, reconcileChatReceipts, isSlashCommandText, chatSlashMatches, resolveChatSendMode, backgroundActivitySummary } from './agent-chat-model.js';
 import { slashTable } from './slash-commands.js';
 import { usageMetrics, consumptionRows, cacheExpiryNote, resumeRefusal } from './usage.js';
-import { chatModelNameOK } from './chat-model-model.js';
+import { chatModelNameOK, chatModelBlock } from './chat-model-model.js';
 import { ChatWindow } from './agent-chat-window.js';
 import { ChatNavigation } from './agent-chat-navigation.js';
 import { ChatRail } from './agent-chat-rail.js';
@@ -399,12 +399,12 @@ export class AgentChat {
     this.modelLabel = h('span.chat-model-label', '模型：读取中…');
     this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLabel, icon('chevronDown'));
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
-    this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onclick: () => this.send('interrupt') }, '打断并发送');
-    this.interjectBtn = h('button.btn.sm.chat-interject', { type: 'button', hidden: true, disabled: true, onclick: () => {
+    this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send('interrupt') }, '打断并发送');
+    this.interjectBtn = h('button.btn.sm.chat-interject', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => {
       if (this.interjectBtn.dataset?.when === 'queue') this.send('queue');
       else this.sendImmediate();
     } }, '插话');
-    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onclick: () => this.send() }, '发送', icon('send'));
+    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, '发送', icon('send'));
     this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
       h('div.chat-compose-actions', this.attachBtn, this.modelBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
@@ -584,7 +584,10 @@ export class AgentChat {
       this.approvalItems.set(item.id, item);
       this.renderApprovals();
     });
-    this.onPageHide = () => this.saveDraft();
+    this.onPageHide = () => {
+      this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: false, render: true });
+      this.saveDraft();
+    };
     window.addEventListener('pagehide', this.onPageHide);
     const token = this.preferenceToken();
     try { this.preferred = !!token && store?.getItem?.(this.scope) === token; } catch { this.preferred = false; }
@@ -1184,11 +1187,14 @@ export class AgentChat {
     } else {
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
       if (this.editingComment) {
-        this.editingComment = null;
-        this.flushCommentEdit = null;
-        this.unbindCommentEditIme?.();
-        this.unbindCommentEditIme = null;
-        this.renderAttachments();
+        const flushed = this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: false, render: true });
+        if (flushed === undefined) {
+          this.editingComment = null;
+          this.flushCommentEdit = null;
+          this.unbindCommentEditIme?.();
+          this.unbindCommentEditIme = null;
+          this.renderAttachments();
+        }
       }
       this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
@@ -1253,6 +1259,7 @@ export class AgentChat {
       if (this.identity) {
         const prevIdentity = this.identity;
         this.lastIdentity = prevIdentity;
+        this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
         this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
         this.clearDeliveredSlashReceipts?.(prevIdentity);
         for (const it of this.pending) {
@@ -1326,6 +1333,7 @@ export class AgentChat {
     if (this.pending.length !== before) this.renderPending();
   }
   async load(dir, location = null) {
+    if (location?.signal?.aborted || (location?.valid && !location.valid())) return;
     if (dir === 'around' || dir === 'latest' || ((dir === 'before' || dir === 'after') && this.loading && this.loadingDir === 'tail')) this.cancelRead();
     if (this.loading || this.disposed) return;
     if (this.windowPage.move(dir)) { this.showWindow(dir, true); this.schedulePoll(); return; }
@@ -1334,6 +1342,9 @@ export class AgentChat {
     this.loadingDir = dir;
     let nextPollMs = null;
     const ctl = new AbortController(); this.controller = ctl;
+    const locationSignal = location?.signal || null;
+    const onLocationAbort = locationSignal ? () => ctl.abort() : null;
+    if (onLocationAbort) locationSignal.addEventListener?.('abort', onLocationAbort, { once: true });
     const after = dir === 'tail' && !this.stuck ? this.tailEnd ?? this.end : this.end;
     let q = dir === 'around' ? { around: location.offset } : dir === 'before' ? { before: this.start } : dir === 'after' || dir === 'tail' ? { after } : {};
     if (this.identity && dir !== 'latest') q.session = this.identity.session;
@@ -1341,6 +1352,7 @@ export class AgentChat {
     try {
       let page = await this.api.terminalChat(this.p.id, q, ctl.signal);
       if (this.disposed || seq !== this.seq) return;
+      if (locationSignal?.aborted || (location?.valid && !location.valid())) { nextPollMs = 0; return; }
       if (page.waiting) {
         this.applyWaitingPage(page);
         return;
@@ -1369,6 +1381,8 @@ export class AgentChat {
         const carryUnboundDraft = !prevIdentity && wasUnboundWritable && (!!this.input?.value || !!this.attachments?.length);
         const prevDraftID = carryUnboundDraft ? this.draftID : '';
         const prevStoreKey = carryUnboundDraft ? this.draftStoreKey : '';
+        const hadEditingComment = !!this.editingComment;
+        this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
         if (!carryUnboundDraft) this.saveDraft();
         if (prevIdentity && (JSON.stringify(prevIdentity) !== identityKey || source !== (this.source || ''))) this.clearUploadState();
         if (prevIdentity) {
@@ -1415,6 +1429,7 @@ export class AgentChat {
           const drafts = loadDrafts(store, prevStoreKey);
           if (drafts.has(prevDraftID)) setDraft(drafts, store, prevStoreKey, prevDraftID, { text: '', refs: [] }, Date.now());
           this.saveDraft();
+          if (hadEditingComment) this.renderAttachments();
         } else {
           this.restoreDraft();
         }
@@ -1476,7 +1491,7 @@ export class AgentChat {
       if (dir === 'around') {
         const located = new ChatWindow(); located.read(page, dir);
         if (!located.seek(location.id, location.offset)) throw Error('原消息位置已变化，请重新查找');
-        this.windowPage = located; this.mode = 'history';
+        this.windowPage = located; this.mode = located.later ? 'history' : 'latest';
       } else changed = this.windowPage.read(page, dir);
       this.showWindow(dir, replace, changed);
       if (location) {
@@ -1488,14 +1503,23 @@ export class AgentChat {
           this.scroller.scrollTop += node.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top - 16;
         }
       }
+      if (dir === 'around' && this.mode === 'latest' && typeof nearChatBottom === 'function' && nearChatBottom(this.scroller)) {
+        this.stuck = true;
+        this.jump.hidden = true;
+      }
     } catch (e) {
-      if (ctl.signal.aborted || this.disposed || seq !== this.seq) return;
+      const locationCanceled = !!(locationSignal?.aborted || (location?.valid && !location.valid()));
+      if (ctl.signal.aborted || this.disposed || seq !== this.seq || locationCanceled) {
+        if (locationCanceled && !this.disposed && seq === this.seq) nextPollMs = 0;
+        return;
+      }
       if (e.status === 409 || identityChanged) {
         this.invalidateSession(e.code === 'session_changed' || identityChanged ? 'session' : 'cursor');
       }
       this.notice.textContent = e.status === 409 ? '会话或记录已变化，正在重新读取…' : `读取失败：${e.message}`;
       this.readNote = this.notice.textContent;
     } finally {
+      if (onLocationAbort) locationSignal.removeEventListener?.('abort', onLocationAbort);
       if (seq === this.seq) {
         this.loading = false;
         this.loadingDir = null;
@@ -1508,6 +1532,7 @@ export class AgentChat {
     this.navigation?.reset();
     this.rail?.onSessionReset?.();
     const wasEditingComment = !!this.editingComment;
+    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     this.editingComment = null;
     this.flushCommentEdit = null;
     this.unbindCommentEditIme?.();
@@ -1523,6 +1548,7 @@ export class AgentChat {
   }
   invalidateSession() {
     const reason = arguments[0] ?? 'cursor';
+    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
     this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
     const prevIdentity = this.identity;
     if (prevIdentity) {
@@ -1543,7 +1569,15 @@ export class AgentChat {
     this.resetWindow(); this.renderItems(true); this.input.disabled = true; this.updateComposer();
     this.schedulePoll();
   }
-  async locateMessage(item, query = '') { await this.load('around', { id: item.id, offset: item.offset, query }); }
+  async locateMessage(item, query = '', opts = null) {
+    await this.load('around', {
+      id: item.id,
+      offset: item.offset,
+      query,
+      valid: opts?.valid || null,
+      signal: opts?.signal || null,
+    });
+  }
   showWindow(dir, replace, changed = true) {
     this.tailEnd = undefined;
     if (dir === 'tail' && !changed) {
@@ -1576,7 +1610,7 @@ export class AgentChat {
     this.start = this.windowPage.start; this.end = this.windowPage.end;
     this.earlier.hidden = !this.windowPage.older;
     this.next.hidden = !this.windowPage.later;
-    if (dir === 'before' || dir === 'after') this.mode = this.windowPage.later ? 'history' : 'latest';
+    if (dir === 'before' || dir === 'after' || dir === 'around') this.mode = this.windowPage.later ? 'history' : 'latest';
     else if (dir === 'latest') this.mode = 'latest';
     this.reconcilePending(this.windowPage.items);
     this.renderItems(replace);
@@ -2841,10 +2875,10 @@ export class AgentChat {
     }
   }
   async send(when = undefined) {
-    if ((!this.identity && !this.unboundWritable) || !deliverMessage || this.sendBtn.disabled || this.isDead()) return;
+    if ((!this.identity && !this.unboundWritable) || !deliverMessage || this.sendBtn.disabled || this.isDead() || this.modelSwitching) return;
     if (activeHostID() !== this.p.hostID) { this.notice.textContent = '请切到消息所属主机再发送'; return; }
     if (this.uploading) { this.notice.textContent = '附件正在上传，请稍候再发送'; return; }
-    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
+    if (this.editingComment && this.flushCommentEdit && !this.flushCommentEdit({ restoreFocus: false, silentInvalid: false, render: true })) return;
     const card = this.currentCard();
     const draft = cleanText(this.input.value).trim(), attachments = this.attachments;
     const isSlash = fallbackIsSlashText(draft);
@@ -3594,6 +3628,8 @@ export class AgentChat {
     }
   }
   renderAttachments() {
+    const liveEditEl = this.editingComment ? this.attachmentList?.querySelector?.('.chat-comment-edit') : null;
+    const liveEditValue = liveEditEl && liveEditEl._editingComment === this.editingComment ? liveEditEl.value : null;
     this.unbindCommentEditIme?.();
     this.unbindCommentEditIme = null;
     this.flushCommentEdit = null;
@@ -3618,6 +3654,16 @@ export class AgentChat {
         gallery.push(file);
       }
     }
+    const removeAttachment = (target, { resize = false } = {}) => {
+      this.editDraft();
+      this.attachments = this.attachments.filter((it) => it !== target);
+      this.pruneAttachmentPreviews();
+      const editKeptOpen = !!(this.editingComment && this.flushCommentEdit && !this.flushCommentEdit({ restoreFocus: false, silentInvalid: false, render: false }));
+      this.saveDraft();
+      this.renderAttachments();
+      if (resize) this.resizeInput();
+      if (!editKeptOpen) this.focus();
+    };
     let commentNumber = 0;
     let focusEditInput = null;
     this.attachmentList.replaceChildren(...this.attachments.map((a) => {
@@ -3643,23 +3689,22 @@ export class AgentChat {
             type: 'button',
             'aria-label': `移除附件 ${a.label}`,
             onmousedown: (e) => e.preventDefault(),
-            onclick: () => {
-              this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
-              this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
-            },
+            onclick: () => removeAttachment(a),
           }, icon('x')));
       }
       if (a.kind === 'comment') {
         const num = ++commentNumber;
         if (a === this.editingComment) {
+          const initialEditValue = liveEditValue !== null ? liveEditValue : (a.comment || '');
           const editInput = h('input.chat-comment-edit', {
             type: 'text',
-            value: a.comment || '',
+            value: initialEditValue,
             placeholder: '添加可选评论…',
             'aria-label': `编辑评论 ${num} 内容`,
             autocomplete: 'off',
           });
-          editInput.value = a.comment || '';
+          editInput.value = initialEditValue;
+          editInput._editingComment = a;
           const editIme = createImeGuard();
           this.unbindCommentEditIme = bindImeGuard(editInput, editIme);
           let settled = false;
@@ -3756,7 +3801,7 @@ export class AgentChat {
           chipEl.addEventListener('focusout', (e) => {
             if (settled || this.editingComment !== a) return;
             if (e.relatedTarget && chipEl.contains(e.relatedTarget)) return;
-            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
+            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: false, render: true });
           });
           focusEditInput = editInput;
           return chipEl;
@@ -3778,7 +3823,7 @@ export class AgentChat {
           'aria-label': `评论 ${num}：${summary}；点击定位原文并编辑`,
           onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },
           onclick: () => {
-            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
+            if (this.editingComment && this.flushCommentEdit && !this.flushCommentEdit({ restoreFocus: false, silentInvalid: false, render: false })) return;
             this.locateCommentSource(a);
             this.editingComment = a;
             this.renderAttachments();
@@ -3791,16 +3836,7 @@ export class AgentChat {
           'aria-label': `移除评论 ${num}`,
           title: '移除评论',
           onmousedown: (e) => e.preventDefault(),
-          onclick: () => {
-            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
-            this.editDraft();
-            this.attachments = this.attachments.filter((it) => it !== a);
-            this.pruneAttachmentPreviews();
-            this.saveDraft();
-            this.renderAttachments();
-            this.resizeInput();
-            this.focus();
-          },
+          onclick: () => removeAttachment(a, { resize: true }),
         }, icon('x')));
       }
       return h('span.chat-attachment', { title: a.title || a.text },
@@ -3808,15 +3844,12 @@ export class AgentChat {
           type: 'button',
           'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`,
           onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },
-          onclick: () => {
-            this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
-            this.editDraft(); this.attachments = this.attachments.filter((it) => it !== a); this.pruneAttachmentPreviews(); this.saveDraft(); this.renderAttachments(); this.focus();
-          },
+          onclick: () => removeAttachment(a),
         }, '×'));
     }));
     if (focusEditInput) {
       focusEditInput.focus?.({ preventScroll: true });
-      focusEditInput.select?.();
+      if (liveEditValue === null) focusEditInput.select?.();
     }
     this.updateComposer();
     this.selectionBar?.syncCommentAnchors?.(this.attachments);
@@ -4234,8 +4267,7 @@ export class AgentChat {
           this.notice.textContent = '模型 ID 格式无效，请检查后重试';
           return true;
         }
-        this.clearComposerDraft();
-        await this.switchClaudeModelInPlace(args);
+        await this.switchClaudeModelInPlace(args, card, { clearDraft: true });
         return true;
       }
       return false;
@@ -4298,20 +4330,45 @@ export class AgentChat {
       this.notice.textContent = `无法打开历史会话面板：${e?.message || e}`;
     }
   }
-  async switchClaudeModelInPlace(modelId) {
+  async switchClaudeModelInPlace(modelId, card = this.currentCard(), { clearDraft = false } = {}) {
+    if (this.modelSwitching) return;
     const context = this.sessionContext();
-    const run = this.p?.agent?.run || '';
+    if (activeHostID() !== context.hostID || app.wsId !== context.ws) {
+      this.notice.textContent = '请切到此会话所属的主机和工作区后再切换模型';
+      return;
+    }
+    const block = typeof chatModelBlock === 'function' ? chatModelBlock(this, card) : '';
+    if (block) {
+      this.notice.textContent = block;
+      return;
+    }
+    this.modelSwitching = context;
+    this.modelBtn.disabled = true;
+    if (clearDraft) this.clearComposerDraft();
+    else this.updateComposer();
+    const run = context.run || '';
     this.notice.textContent = `正在将模型原地切换为 ${modelId}…`;
+    const restoreCommand = () => {
+      if (!this.input.value && !this.attachments.length) {
+        this.input.value = `/model ${modelId}`;
+        this.editDraft();
+        this.resizeInput();
+        this.saveDraft();
+        this.updateComposer();
+      }
+    };
     try {
       const res = run
-        ? await this.api.switchModel(run, modelId, { resume: false, ...(this.identity ? { target: this.identity } : {}) })
-        : await this.api.terminalModel(this.p.id, { model: modelId, ...(this.identity ? { target: this.identity } : {}) });
+        ? await this.api.switchModel(run, modelId, { resume: false, ...(context.identity ? { target: context.identity } : {}) })
+        : await this.api.terminalModel(this.p.id, { model: modelId, ...(context.identity ? { target: context.identity } : {}) });
       if (!this.sameSession(context)) return;
       if (res?.switched === false) {
         this.notice.textContent = res.message ? `模型未切换：${res.message}` : `未能确认切换到 ${modelId}，请检查终端输出`;
+        restoreCommand();
         return;
       }
-      this.notice.textContent = `已将模型切换为 ${res?.model || modelId}${res?.message ? `（${res.message}）` : ''}；后续请求生效。`;
+      if (this.failedModelSwitch?.context.identity === context.identity) this.failedModelSwitch = null;
+      this.notice.textContent = `已将模型切换为 ${res?.model || modelId}${res?.message ? `（${res.message}）` : ''}；后续请求生效。${context.attachmentNotice || ''}`;
       bus.emit('agents-changed');
       this.poll();
     } catch (e) {
@@ -4319,7 +4376,22 @@ export class AgentChat {
       if (e?.code === 'dialog' || e?.code === 'dialog_enter') {
         this.showTerminalDialogCard({ message: e.message || '终端当前存在对话框，模型切换未执行。' });
       }
+      const failed = this.failedModelSwitch = { context, agent: card, model: modelId };
       this.notice.textContent = `切换模型失败：${e.message}`;
+      restoreCommand();
+      if (typeof toast === 'function') {
+        toast(this.notice.textContent, 'err', { action: { label: '重试', run: () => {
+          if (this.sameSession(context) && this.failedModelSwitch === failed) return this.changeModel(failed);
+        } } });
+      }
+    } finally {
+      if (this.modelSwitching === context) {
+        this.modelSwitching = null;
+        if (!this.disposed) {
+          this.modelBtn.disabled = false;
+          this.updateComposer();
+        }
+      }
     }
   }
   openEffortPopover() {
@@ -4494,6 +4566,7 @@ export class AgentChat {
   }
   dispose() {
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
+    this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
     this.saveDraft(); this.disposed = true; this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();

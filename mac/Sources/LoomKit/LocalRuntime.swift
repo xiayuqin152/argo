@@ -397,6 +397,7 @@ public enum LocalRuntimeError: LocalizedError, Equatable, Sendable {
 public actor LocalRuntimeStarter {
     public typealias HealthProbe = @Sendable (Int, String) async -> Health.Info?
     public typealias PortChooser = @Sendable (_ preferred: Int?) -> Int
+    public typealias PortReserver = @Sendable (_ port: Int) -> Bool
 
     public enum WarmProbeResult: Sendable, Equatable {
         case ready(LocalRuntimeEndpoint)
@@ -408,6 +409,7 @@ public actor LocalRuntimeStarter {
     private let runner: any LocalRuntimeCommandRunning
     private let healthProbe: HealthProbe
     private let portChooser: PortChooser
+    private let portReserver: PortReserver
     private let excludedPorts: [Int]
     private let commandTimeout: TimeInterval
     private let startTimeout: TimeInterval
@@ -422,6 +424,7 @@ public actor LocalRuntimeStarter {
                     if let preferred, (1...65535).contains(preferred), Ports.isFree(preferred) { return preferred }
                     return Ports.pick(excluding: preferred.map { [$0] } ?? [])
                 },
+                portReserver: @escaping PortReserver = { _ in true },
                 commandTimeout: TimeInterval = 60,
                 startTimeout: TimeInterval = 25,
                 hasher: (any LocalRuntimeFileHashing)? = nil) {
@@ -430,6 +433,7 @@ public actor LocalRuntimeStarter {
         self.runner = runner
         self.healthProbe = healthProbe
         self.portChooser = portChooser
+        self.portReserver = portReserver
         self.excludedPorts = excludedPorts
         self.commandTimeout = commandTimeout
         self.startTimeout = startTimeout
@@ -466,8 +470,21 @@ public actor LocalRuntimeStarter {
                 return try await endpoint(status, environment: env)
             }
             progress?("正在升级本地运行环境…")
+            let existingPort = status.serve?.port.flatMap { (1...65535).contains($0) ? $0 : nil }
+            let reservedExisting = existingPort.map { portReserver($0) } ?? false
             try await stop(environment: env)
-            let port = status.serve?.port ?? portChooser(preferredPort)
+            var port: Int
+            if reservedExisting, let existingPort {
+                port = existingPort
+            } else {
+                port = portChooser(existingPort ?? preferredPort)
+                if excludedPorts.contains(port) {
+                    port = Ports.pick(excluding: excludedPorts + ((existingPort ?? preferredPort).map { [$0] } ?? []))
+                }
+            }
+            guard (1...65535).contains(port) else {
+                throw LocalRuntimeError.path("没有可用的本地回环端口")
+            }
             try await startDaemon(port: port, environment: env,
                                   resolveStartEnvironment: resolveStartEnvironment,
                                   progress: progress)
@@ -767,9 +784,15 @@ public actor LocalRuntimeStarter {
                             resolveStartEnvironment: (@Sendable () async -> [String: String])?,
                             progress: (@Sendable (String) -> Void)?) async throws -> LocalRuntimeEndpoint {
         let forced = forcePort ? preferredPort : nil
-        var port = forced ?? portChooser(preferredPort)
-        if forced == nil, excludedPorts.contains(port) {
-            port = Ports.pick(excluding: excludedPorts + (preferredPort.map { [$0] } ?? []))
+        var port: Int
+        if let forced {
+            _ = portReserver(forced)
+            port = forced
+        } else {
+            port = portChooser(preferredPort)
+            if excludedPorts.contains(port) {
+                port = Ports.pick(excluding: excludedPorts + (preferredPort.map { [$0] } ?? []))
+            }
         }
         guard (1...65535).contains(port) else {
             throw LocalRuntimeError.path("没有可用的本地回环端口")
