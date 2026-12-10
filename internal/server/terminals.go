@@ -1746,7 +1746,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 			}
 		} else if engine != "" {
 			allowDraft := !body.Submit && !body.automatic
-			allowParkedEmpty := body.Submit && !body.automatic
+			allowParkedEmpty := body.Submit
 			managedRun := ""
 			if m := agentOf(info); m != nil {
 				managedRun = m.Run

@@ -1101,6 +1101,7 @@ type sessionPlan struct {
 	profileOrigin  string
 	trustedRunID   string
 	explicitSource bool
+	crossWorkspace bool
 }
 
 // prepareSession checks a resume (or fork) of native session id: every
@@ -1168,6 +1169,11 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 		if !ok {
 			return nil, refuseSession(http.StatusNotFound, "没有这个会话")
 		}
+		if caller := cliCallerFrom(ctx); caller.Agent && !caller.Approved {
+			if newSessionScope(at.ws).context(at.sess.CWD) == "" {
+				return nil, refuseSession(http.StatusForbidden, "Agent 不能跨工作区恢复其他工作区的会话")
+			}
+		}
 		at.cwd, err = workspaceCWD(at.ws, "")
 		if err != nil {
 			return nil, &sessionRefusal{err: err}
@@ -1195,6 +1201,20 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 			return nil, &sessionRefusal{err: err}
 		}
 		context = body.Context
+	}
+	// Inspect recorded runs across workspaces (read-only) to preserve FT8-03
+	// autonomy restrictions across workspace boundaries and prevent Agents from
+	// hijacking another workspace's session even when roots overlap.
+	hist, err := inspectSessionHistory(ctx, sess, body.WS)
+	if err != nil {
+		return nil, &sessionRefusal{err: err}
+	}
+	if caller := cliCallerFrom(ctx); caller.Agent && !(caller.Approved && body.NewTab && !fork) && hist.newestWorkspace != "" && hist.newestWorkspace != body.WS {
+		msg := "Agent 不能跨工作区恢复其他工作区的会话"
+		if fork {
+			msg = "Agent 不能跨工作区分叉其他工作区的会话"
+		}
+		return nil, refuseSession(http.StatusForbidden, msg)
 	}
 	// Resolve the saved launch before choosing a profile. Only this scoped,
 	// trusted predecessor can supply resume defaults; a matching native ID
@@ -1225,7 +1245,7 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 	if err != nil {
 		return nil, &sessionRefusal{err: err}
 	}
-	p := &sessionPlan{awaitViewer: awaitViewer, sess: sess, cli: cli, context: context, fork: fork, cols: body.Cols, rows: body.Rows}
+	p := &sessionPlan{awaitViewer: awaitViewer, sess: sess, cli: cli, context: context, fork: fork, cols: body.Cols, rows: body.Rows, crossWorkspace: hist.hasForeignWS}
 	if !fork {
 		p.explicitSource = body.Source != ""
 		p.trustedRunID = prev.ID
@@ -1283,13 +1303,25 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 	if err := body.CodexContext.Apply(&p.m); err != nil {
 		return nil, &sessionRefusal{err: invalid("%s", err)}
 	}
-	// FT8-03: the session continues at the permission level its last run
-	// had; a resume or fork from history never widens it back to full.
+	// FT8-03: the session continues at the strictest permission level its runs
+	// had (including across workspace boundaries on newTab:true); a resume or
+	// fork from history never widens a restricted session back to full or Leader.
+	autonomy := ""
 	if ok && prev.Autonomy != "" {
+		autonomy = prev.Autonomy
+	}
+	if hist.strictestAutonomy != "" && hist.strictestAutonomy != providers.AutonomyFull {
+		if autonomy == "" {
+			autonomy = hist.strictestAutonomy
+		} else {
+			autonomy = providers.StricterAutonomy(autonomy, hist.strictestAutonomy)
+		}
+	}
+	if autonomy != "" {
 		if p.m.Leader {
 			return nil, &sessionRefusal{err: invalid("团队 Leader 只能以「完全自主」启动")}
 		}
-		if p.m.Autonomy, err = inputs.autonomy(target, cwd, prev.Autonomy); err != nil {
+		if p.m.Autonomy, err = inputs.autonomy(target, cwd, autonomy); err != nil {
 			return nil, &sessionRefusal{err: invalid("%s", err.Error())}
 		}
 	}
@@ -1532,10 +1564,270 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 		return ptyd.Info{}, &sessionRefusal{err: err}
 	}
 	if !p.fork {
-		// FT16-02: the user's queued messages move to the new run.
-		s.adoptQueues(p.m, info.ID, p.sess.Home, p.sess.ID)
+		// FT16-02: the user's queued messages move to the new run; when the
+		// session has runs in another workspace, scope adoption to p.m's
+		// workspace so cross-workspace newTab resumes cannot steal foreign queues.
+		if p.crossWorkspace {
+			s.adoptSameWorkspaceQueues(p.m, info.ID, p.sess.Home, p.sess.ID)
+		} else {
+			s.adoptQueues(p.m, info.ID, p.sess.Home, p.sess.ID)
+		}
 	}
 	return info, nil
+}
+
+type sessionHistoryMeta struct {
+	strictestAutonomy string
+	newestWorkspace   string
+	hasForeignWS      bool
+}
+
+// inspectSessionHistory scans recorded runs read-only across all workspaces
+// matching (Engine, canonical NativeHome, SessionID, canonical Transcript) via
+// both current bindings and original launch aliases. It never migrates state or
+// publishes warnings, so prepareSessionPreview stays strictly read-only.
+func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS string) (sessionHistoryMeta, error) {
+	if sess.Engine == "" || sess.ID == "" || !filepath.IsAbs(sess.Home) {
+		return sessionHistoryMeta{}, nil
+	}
+	cleanHome := filepath.Clean(sess.Home)
+	if paths.ValidatePath(cleanHome) != nil {
+		return sessionHistoryMeta{}, nil
+	}
+	canonCache := map[string]string{}
+	canonical := func(p string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if p == "" {
+			return "", nil
+		}
+		if got, ok := canonCache[p]; ok {
+			return got, nil
+		}
+		got, err := paths.CanonicalContext(ctx, p)
+		if err != nil {
+			return "", err
+		}
+		canonCache[p] = got
+		return got, nil
+	}
+	wantHome, err := canonical(cleanHome)
+	if err != nil {
+		if ctx.Err() != nil {
+			return sessionHistoryMeta{}, err
+		}
+		return sessionHistoryMeta{}, nil
+	}
+	wantTranscript := ""
+	if filepath.IsAbs(sess.Transcript) {
+		cleanTr := filepath.Clean(sess.Transcript)
+		if paths.ValidatePath(cleanTr) == nil {
+			if tr, err := canonical(cleanTr); err == nil {
+				wantTranscript = tr
+			} else if ctx.Err() != nil {
+				return sessionHistoryMeta{}, err
+			}
+		}
+	}
+	runs, _, err := store.ListReadOnly()
+	if err != nil {
+		return sessionHistoryMeta{}, err
+	}
+	transcriptMatches := func(cand string) bool {
+		if wantTranscript == "" || cand == "" {
+			return true
+		}
+		if !filepath.IsAbs(cand) {
+			return false
+		}
+		cleanCand := filepath.Clean(cand)
+		if paths.ValidatePath(cleanCand) != nil {
+			return false
+		}
+		tr, err := canonical(cleanCand)
+		return err == nil && tr == wantTranscript
+	}
+	var out sessionHistoryMeta
+	for _, m := range runs { // newest first
+		if m.Profile.Engine != sess.Engine {
+			continue
+		}
+		invalidPath := false
+		for _, p := range []string{m.NativeHome, m.Profile.NativeHome, m.Transcript, m.CWD} {
+			if p != "" && paths.ValidatePath(filepath.Clean(p)) != nil {
+				invalidPath = true
+				break
+			}
+		}
+		if invalidPath {
+			continue
+		}
+		rawHome := m.NativeHome
+		if rawHome == "" {
+			rawHome = m.Profile.NativeHome
+		}
+		var runHome string
+		if filepath.IsAbs(rawHome) {
+			runHome, err = canonical(filepath.Clean(rawHome))
+			if err != nil {
+				if ctx.Err() != nil {
+					return sessionHistoryMeta{}, err
+				}
+				continue
+			}
+			if runHome != wantHome {
+				continue
+			}
+		}
+		var observed providers.Binding
+		bindErr := store.Read(m.ID, "binding.json", &observed)
+		hasBinding := bindErr == nil
+		bindUnreadable := bindErr != nil && !errors.Is(bindErr, os.ErrNotExist)
+		if runHome == "" {
+			if m.Transcript != "" {
+				runHome = sessionTranscriptHome(ctx, m.Profile.Engine, m.Transcript, canonical)
+			}
+			if runHome == "" && hasBinding && observed.Transcript != "" {
+				runHome = sessionTranscriptHome(ctx, m.Profile.Engine, observed.Transcript, canonical)
+			}
+			if runHome != wantHome {
+				continue
+			}
+		}
+		restricted := m.Autonomy != "" && m.Autonomy != providers.AutonomyFull
+		if bindUnreadable && restricted {
+			return sessionHistoryMeta{}, invalid("无法确认会话权限：已有受限 run %s 的绑定记录不可读", m.ID)
+		}
+		matched := false
+		if !bindUnreadable {
+			b := providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+			if hasBinding {
+				b = observed
+			}
+			if b.SessionID == sess.ID && transcriptMatches(b.Transcript) {
+				matched = true
+			}
+		}
+		if !matched && m.RootSessionID == sess.ID {
+			launchTr := m.Transcript
+			if launchTr == "" && m.Profile.Engine == "claude" && filepath.IsAbs(m.CWD) {
+				cand := providers.ClaudeTranscriptPath(wantHome, m.CWD, m.RootSessionID)
+				project := filepath.Join(wantHome, "projects", providers.ClaudeProjectPath(m.CWD))
+				parent, pErr := canonical(filepath.Dir(cand))
+				canonProj, projErr := canonical(project)
+				if pErr == nil && projErr == nil && parent == canonProj {
+					launchTr = cand
+				}
+			}
+			if transcriptMatches(launchTr) {
+				matched = true
+			}
+		}
+		if !matched {
+			continue
+		}
+		if out.newestWorkspace == "" && m.WorkspaceID != "" {
+			out.newestWorkspace = m.WorkspaceID
+		}
+		if targetWS != "" && m.WorkspaceID != "" && m.WorkspaceID != targetWS {
+			out.hasForeignWS = true
+		}
+		if restricted {
+			if out.strictestAutonomy == "" {
+				out.strictestAutonomy = m.Autonomy
+			} else {
+				out.strictestAutonomy = providers.StricterAutonomy(out.strictestAutonomy, m.Autonomy)
+			}
+		}
+	}
+	return out, nil
+}
+
+func sessionTranscriptHome(ctx context.Context, engine, transcript string, canonical func(string) (string, error)) string {
+	if !filepath.IsAbs(transcript) || !strings.HasSuffix(transcript, ".jsonl") || strings.HasPrefix(filepath.Base(transcript), ".") {
+		return ""
+	}
+	clean := filepath.Clean(transcript)
+	if ctx.Err() != nil || paths.ValidatePath(clean) != nil {
+		return ""
+	}
+	if engine == "claude" {
+		projects := filepath.Dir(filepath.Dir(clean))
+		if filepath.Base(projects) == "projects" {
+			home, _ := canonical(filepath.Dir(projects))
+			return home
+		}
+	}
+	if engine == "codex" {
+		for dir := filepath.Dir(clean); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if ctx.Err() != nil {
+				return ""
+			}
+			if filepath.Base(dir) == "sessions" {
+				home, _ := canonical(filepath.Dir(dir))
+				return home
+			}
+			if strings.HasPrefix(filepath.Base(dir), ".") {
+				break
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) adoptSameWorkspaceQueues(m model.Manifest, term, home, session string) {
+	all, err := runsOfSession(m, home, session)
+	if err != nil {
+		log.Printf("queue %s: %v", m.ID, err)
+		return
+	}
+	var from []string
+	for _, runID := range all {
+		rm, err := store.ManifestReadOnly(runID)
+		if err != nil {
+			continue
+		}
+		if m.WorkspaceID != "" && rm.WorkspaceID != "" && rm.WorkspaceID != m.WorkspaceID {
+			continue
+		}
+		from = append(from, runID)
+	}
+	if len(from) == 0 {
+		return
+	}
+	n, err := s.queue.adopt(m.ID, from)
+	if err != nil {
+		log.Printf("queue %s: moving the queued messages of the resumed session: %v", m.ID, err)
+	}
+	if n == 0 {
+		return
+	}
+	s.goBG(func() {
+		if err := s.waitReady(s.ctx, term, m); err != nil {
+			if errors.Is(err, errViewerStart) {
+				log.Printf("queue %s: %v; queued messages retained", m.ID, err)
+				if q, qerr := s.queue.get(m.ID); qerr == nil {
+					q.mu.Lock()
+					if q.starting {
+						q.startWaitDone = true
+					}
+					q.mu.Unlock()
+					s.queue.release(m.ID, q)
+				}
+				return
+			}
+			log.Printf("queue %s: %v; delivering by the normal rules", m.ID, err)
+		}
+		if q, err := s.queue.get(m.ID); err == nil {
+			q.mu.Lock()
+			q.starting = false
+			q.startWaitDone = false
+			q.mu.Unlock()
+			s.queue.release(m.ID, q)
+		}
+		s.queue.kick(m.ID)
+	})
 }
 
 const sessionOutsideWorkspace = "这个会话的工作目录不在当前工作区"

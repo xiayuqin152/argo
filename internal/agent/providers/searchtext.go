@@ -182,12 +182,24 @@ func searchClaudeUserTextFromBlocks(blocks []claudeRawTextBlock) string {
 }
 
 func searchContentTextFromBlocks(blocks []claudeRawTextBlock) string {
+	return searchContentTextFromBlocksFor(blocks, false)
+}
+
+func searchContentTextFromBlocksFor(blocks []claudeRawTextBlock, stripImageFraming bool) string {
 	var first string
 	var parts []string
-	for _, b := range blocks {
+	var blockType, blockText func(int) string
+	if stripImageFraming {
+		blockType = func(k int) string { return blocks[k].Type }
+		blockText = func(k int) string { return blocks[k].Text }
+	}
+	for i, b := range blocks {
 		switch b.Type {
 		case "input_text", "output_text", "text", "Text":
 			if b.Text == "" {
+				continue
+			}
+			if stripImageFraming && IsCodexImageFramingBlock(i, len(blocks), blockType, blockText) {
 				continue
 			}
 			if first == "" {
@@ -323,9 +335,9 @@ func searchCodexMessageFromFields(topType, timestamp, payloadType, role, payload
 		if isString {
 			text = payloadStr
 		} else {
-			text = searchContentTextFromBlocks(payloadBlocks)
+			text = searchContentTextFromBlocksFor(payloadBlocks, role == "user")
 		}
-		if role == "user" && isHarnessInjectedUserText(text) {
+		if role == "user" && isCodexHarnessUserText(text) {
 			return SearchMessage{}, false
 		}
 		return searchMessage(role, text, payloadID, searchParseTime(timestamp))
@@ -694,8 +706,13 @@ func codexSearchMessage(o object) (SearchMessage, bool) {
 		if role != "user" && role != "assistant" {
 			return SearchMessage{}, false
 		}
-		text := searchContentText(p["content"])
-		if role == "user" && isHarnessInjectedUserText(text) {
+		var text string
+		if role == "user" {
+			text = searchCodexUserContentText(p["content"])
+		} else {
+			text = searchContentText(p["content"])
+		}
+		if role == "user" && isCodexHarnessUserText(text) {
 			return SearchMessage{}, false
 		}
 		return searchMessage(role, text, str(p["id"]), when(o["timestamp"]))
@@ -727,4 +744,11 @@ func searchContentText(v any) string {
 		return s
 	}
 	return contentText(v)
+}
+
+func searchCodexUserContentText(v any) string {
+	if s := str(v); s != "" {
+		return s
+	}
+	return codexUserContentTextAny(v)
 }

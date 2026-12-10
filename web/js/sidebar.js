@@ -133,6 +133,10 @@ export function setStatusFilter(next) {
   return statusFilter;
 }
 let markingSeen = false;
+// Persona sidebar treats finished-unseen managed Agents as `unread-done`
+// indefinitely (without attention()'s 30-minute UNREAD_FOR expiry).
+const isUnseenDoneCard = (a) => !!a && agentDisplayStatus(a) === 'done' && a.unread === true
+  && !(a.backgroundCommands > 0) && !asking(a) && !wakeupOf(a);
 function unseenFocusedCards(terminals = agentTerminals()) {
   const byWs = new Map();
   for (const t of terminals || []) {
@@ -152,7 +156,7 @@ function unseenFocusedCards(terminals = agentTerminals()) {
       if (r.managed && r.agent?.run && sidebarRowIndicator(r) === 'unread-done') candidates.push(r.agent);
     }
   }
-  if (typeof unseenIn === 'function') return unseenIn(candidates);
+  if (typeof unseenIn === 'function') return unseenIn(candidates, { match: isUnseenDoneCard });
   return candidates;
 }
 function syncTriageBars(counts, pinnedCount, unseenCardCount) {
@@ -230,7 +234,16 @@ const landingOn = () => (landing && landing.seq === navSeq && landing.ws === app
 // over. Only attributes change: the tree is press-deferred (press.js) and its
 // order held under the pointer (OR-006). A press that ends without that click
 // (a drag, a release elsewhere, a cancel) puts the marks and the pane back.
-let pressed = null; // { row, was: [[row, aria-selected]], undo }
+let pressed = null; // { row, was: [[row, aria-selected]], undo, renderSeq }
+let renderSeq = 0;
+function invalidateRowCache(x) {
+  delete x._sidebarKey;
+  const card = x.closest('.ws-card');
+  if (card) {
+    delete card._sidebarKey;
+    if (card._sidebarGroup) groups.delete(card._sidebarGroup);
+  }
+}
 function ownerAgentRow(target) {
   const sub = target?.closest?.('.subagent-row') ? target.closest('.agent-sublist') : null;
   if (!sub?.dataset?.sublistFor || !treeEl) return null;
@@ -254,29 +267,29 @@ function pressSelect(e) {
   // Only invalidate cached keys on the actually mutated rows, their owning
   // workspace cards, and their owning project groups (instead of nuking all
   // sidebar render caches on every click).
-  for (const [x] of changed) {
-    delete x._sidebarKey;
-    const card = x.closest('.ws-card');
-    if (card) delete card._sidebarKey;
-    const wsID = x.dataset?.ws;
-    if (wsID) {
-      const wsObj = app.workspaces.find((w) => w.id === wsID);
-      if (wsObj?.projectId) groups.delete(`${activeHostID()}|${wsObj.projectId}`);
-    }
-  }
+  for (const [x] of changed) invalidateRowCache(x);
   if (!changed.length) delete r._sidebarKey;
   const was = changed;
   // B5: 点侧栏 Agent 行默认只选中、不跳转主视图（设置「侧栏点击跟随」默认关）；
   // 显式开启后才恢复自动跟随切换到该 Agent 终端。
   const undo = app.settings.sidebarFollowOnPress && r.dataset.kind === 'agent' && r.dataset.ws === app.wsId ? showOnPress(r.dataset.id.slice('agent:'.length)) : null;
-  pressed = { row: r, was, undo };
+  pressed = { row: r, was, undo, renderSeq };
 }
 function unpress() {
   const p = pressed;
   pressed = null;
   if (!p) return;
   p.undo?.();
-  for (const [x, v] of p.was) if (x.isConnected) x.setAttribute('aria-selected', v);
+  let mutated = false;
+  for (const [x, v] of p.was) {
+    if (!x.isConnected) continue;
+    if (x.getAttribute('aria-selected') !== v) {
+      x.setAttribute('aria-selected', v);
+      invalidateRowCache(x);
+      mutated = true;
+    }
+  }
+  if (mutated && p.renderSeq !== renderSeq) renderSoon();
 }
 // Collapsed project / workspace ids are the focused host's own: the same id on
 // another host is another row. Each host's set is read from its storage key once.
@@ -502,7 +515,7 @@ export function initSidebar(node, hk) {
         markingSeen = true;
         if (btn) btn.disabled = true;
         try {
-          await markSeen(cards);
+          await markSeen(cards, { match: isUnseenDoneCard });
           renderSoon();
         } finally {
           markingSeen = false;
@@ -568,25 +581,47 @@ export function initSidebar(node, hk) {
   // without waiting for the 20 s fallback refresh.
   bus.on('terminal-title', ({ hostID, id, title, pinned }) => {
     if (!hostFocused(hostID)) return;
-    const t = (agentTerminalCache.get('all') || []).find((x) => x.id === id);
+    const list = agentTerminalCache.get('all');
+    const t = (list || []).find((x) => x.id === id);
     if (!t) return;
     t.title = title;
     if (typeof pinned === 'boolean') t.pinned = pinned;
+    delete list._etag;
+    delete list._json;
     renderSoon();
   });
   bus.on('terminal-seen', ({ hostID, id, waitingIDs }) => {
-    const t = (agentTerminalCache.bound(hostID).get('all') || []).find((x) => x.id === id);
+    const list = agentTerminalCache.bound(hostID).get('all');
+    const t = (list || []).find((x) => x.id === id);
     const u = t?.unmanaged;
-    if (u?.state === 'waiting') acknowledgeWaiting(u, waitingIDs);
-    else if (u && u.state !== 'working') u.unread = false;
+    if (u?.state === 'waiting') {
+      acknowledgeWaiting(u, waitingIDs);
+      delete list._etag;
+      delete list._json;
+    } else if (u && u.state !== 'working') {
+      u.unread = false;
+      delete list._etag;
+      delete list._json;
+    }
     if (hostFocused(hostID)) renderSoon();
   });
   bus.on('agent-seen', ({ hostID, run, waitingIDs, state, stateStartedAt, errorAt }) => {
-    for (const t of agentTerminalCache.bound(hostID).get('all') || []) {
+    const list = agentTerminalCache.bound(hostID).get('all');
+    let mutated = false;
+    for (const t of list || []) {
       if (t.agent?.run !== run) continue;
-      if (t.agent.state === 'waiting') acknowledgeWaiting(t.agent, waitingIDs);
-      else if (t.agent.state === state && t.agent.stateStartedAt === stateStartedAt
-        && (t.agent.state !== 'error' || t.agent.errorAt === errorAt)) t.agent.unread = false;
+      if (t.agent.state === 'waiting') {
+        acknowledgeWaiting(t.agent, waitingIDs);
+        mutated = true;
+      } else if (t.agent.state === state && t.agent.stateStartedAt === stateStartedAt
+        && (t.agent.state !== 'error' || t.agent.errorAt === errorAt)) {
+        t.agent.unread = false;
+        mutated = true;
+      }
+    }
+    if (mutated && list) {
+      delete list._etag;
+      delete list._json;
     }
     if (hostFocused(hostID)) renderSoon();
   });
@@ -645,9 +680,14 @@ export async function refreshAgentTerminals() {
       try {
         const cache = agentTerminalCache.bound(hostID);
         const prev = cache.get('all');
-        const res = await apiFor(hostID).allTerminals({ quiet: true, conditional: { etag: prev?._etag || '' } });
+        const sentEtag = prev?._etag || '';
+        const res = await apiFor(hostID).allTerminals({ quiet: true, conditional: { etag: sentEtag } });
         if (my !== terminalSeq) return;
         if (res?.notModified) {
+          if (sentEtag && prev && prev._etag !== sentEtag) {
+            read.pending = true;
+            continue;
+          }
           if (res.etag && prev && prev._etag !== res.etag) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
           continue;
         }
@@ -659,9 +699,10 @@ export async function refreshAgentTerminals() {
         const prevJson = prev?._json ?? JSON.stringify(prev);
         if (prevJson === nextJson) {
           if (res?.etag && prev) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
+          if (prev && !prev._json) Object.defineProperty(prev, '_json', { value: nextJson, configurable: true });
           continue;
         }
-        Object.defineProperty(observed, '_json', { value: nextJson });
+        Object.defineProperty(observed, '_json', { value: nextJson, configurable: true });
         cache.set('all', observed);
         bus.emit('agent-terminals', observed, hostID);
         if (hostFocused(hostID) && treeEl) renderSoon();
@@ -900,6 +941,7 @@ export function render() {
   count('render.sidebar');
   if (renaming?.composing || renaming?.cancelOnBlur) { renameRenderPending = true; return; }
   renameRenderPending = false;
+  renderSeq++;
   const active = document.activeElement;
   const renameFocus = active?.matches('.ws-rename') ? { id: active.dataset.renameWs, start: active.selectionStart, end: active.selectionEnd } : null;
   const hadFocus = treeEl.contains(document.activeElement);
@@ -1029,6 +1071,7 @@ export function render() {
       for (const { name } of [...card.attributes]) if (!node.hasAttribute(name)) card.removeAttribute(name);
       card._sig = node._sig;
       card._sidebarKey = node._sidebarKey;
+      card._sidebarGroup = node._sidebarGroup;
       // Assign the roving tab stop above before comparing fresh/current rows.
       // Changing a summary must not discard unchanged Agent descendants.
       const next = children || [...node.childNodes];
@@ -1357,8 +1400,9 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     const headKey = shown.some((d) => d.key === null)
       ? null
       : groupSig([focused, projectSigOf(project), ownMembers.length, open, needle, activeFilter, projectHit, navigationSig, hostSig, hintSig, summary]);
+    const groupId = `${hostID}|${project.id}`;
     const groupKey = headKey === null ? null : headKey + '\0' + shown.map((d) => d.key).join('\0');
-    const cached = groupKey !== null && groups.get(`${hostID}|${project.id}`);
+    const cached = groupKey !== null && groups.get(groupId);
     if (cached && cached.key === groupKey) {
       if (open) {
         for (const { ws, items, wsHit, hits } of shown) {
@@ -1367,13 +1411,13 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
           }
         }
       }
-      nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, start: out.length, end: out.push(...cached.nodes) });
+      nextGroups.set(groupId, { key: groupKey, start: out.length, end: out.push(...cached.nodes) });
       count('patch.sidebarGroupKept');
       continue;
     }
     const groupStart = out.length;
     out.push(renderProjectRow(containsActive, summary));
-    if (!open) { if (groupKey !== null) nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, start: groupStart, end: out.length }); continue; }
+    if (!open) { if (groupKey !== null) nextGroups.set(groupId, { key: groupKey, start: groupStart, end: out.length }); continue; }
     const hint = focused ? repoHintRow(project) : null;
     if (hint) out.push(hint);
     if (!ownMembers.length && focused) out.push(h('div.project-empty', h('button.btn.sm', { type: 'button', onclick: () => newWorkspace(project.id) }, icon('plus'), '添加工作区')));
@@ -1391,6 +1435,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       // Keep unchanged workspaces before allocating their rows. This cache is
       // carried by the mounted card, so removed/hidden cards retain no history.
       if (key !== null && previous?._sidebarKey === key) {
+        previous._sidebarGroup = groupId;
         if (agentOpen) drawnItems.push(...visible);
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
@@ -1451,12 +1496,13 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const card = stamp(h('div.ws-card', { role: 'presentation', dataset: { wsCard: ws.id, wsCardHost: hostID, active: String(focused && ws.id === app.wsId), lineageDepth: String(entry.depth), parent: ws.parentId || '' }, style: { '--lineage-depth': entry.depth } }),
         hostID, wsSigOf(ws), focused && ws.id === app.wsId, cardRows.map((r) => r._sig));
       card._sidebarKey = key;
+      card._sidebarGroup = groupId;
       // Some children already belong to the mounted card. Keep them attached
       // until render assigns tab stops and patchChildren places the final list.
       card._sidebarChildren = cardRows;
       out.push(card);
     }
-    if (groupKey !== null) nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, start: groupStart, end: out.length });
+    if (groupKey !== null) nextGroups.set(groupId, { key: groupKey, start: groupStart, end: out.length });
   }
 }
 // The small server glyph every workspace of a remote host carries; the host's

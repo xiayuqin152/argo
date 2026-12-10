@@ -66,7 +66,7 @@ export class TeamReportSearch {
       this.query = e.currentTarget.value; this.changed();
       if (!this.pane.teamSearchComposing && !e.isComposing) this.pane.renderSummary();
     };
-    return h('input.text.team-search', { type: 'search', value: this.query, maxlength: '200',
+    return h('input.text.team-search', { key: 'team-report-query', type: 'search', value: this.query, maxlength: '200',
       placeholder: '结论词或文件路径，按 Enter 搜索', 'aria-label': '搜索团队汇报与文件', dataset: { key: 'team-report-query' },
       oninput: change, oncompositionstart: () => { this.pane.teamSearchComposing = true; },
       oncompositionend: (e) => { this.pane.teamSearchComposing = false; change(e); },

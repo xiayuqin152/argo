@@ -1,5 +1,4 @@
 import AppKit
-import UniformTypeIdentifiers
 import LoomKit
 import WebKit
 
@@ -2236,8 +2235,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case "configExport":
             // FT28-01: the saved host list (no credentials) and every other
             // connected host's export; the page reads its own host itself.
-            guard let id = (body["id"] as? NSNumber)?.intValue else { return }
-            exportConfiguration(id: id)
+            guard let id = (body["id"] as? NSNumber)?.intValue, let routed else { return }
+            exportConfiguration(id: id, currentSession: routed)
         case "layoutSave":
             // The frame/origin/port checks above and the host id here make an
             // untrusted iframe or another origin unable to read or write a
@@ -2506,16 +2505,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
     }
 
-    /// Reads every other online remote host's `/api/config/export` in
-    /// parallel and answers the page once (ConfigTransfer).
-    private func exportConfiguration(id: Int) {
-        let own = hostID
-        let jobs = HostSessionCenter.shared.remoteSessions.compactMap { other -> (String, Int, String)? in
-            guard other.hostID != own, let request = other.resourceRequest else { return nil }
-            return (HostStore.shared.host(other.hostID)?.displayName ?? "未命名主机", request.port, request.token)
+    /// Reads every other online host's `/api/config/export` in parallel and
+    /// answers the page once (ConfigTransfer).
+    private func exportConfiguration(id: Int, currentSession: HostSession) {
+        let own = currentSession.hostID
+        let jobs = HostSessionCenter.shared.orderedSessions.compactMap { other -> (String, Int, String)? in
+            guard other.hostID != own, let request = other.metricsRequest else { return nil }
+            return (HostStore.shared.host(other.hostID)?.displayName ?? other.displayName, request.port, request.token)
         }
         let hosts = ConfigTransfer.portableHosts(HostStore.shared.hosts)
-        let currentName = session.displayName
+        let currentName = HostStore.shared.host(own)?.displayName ?? currentSession.displayName
         Task { @MainActor [weak self] in
             var machines: [ConfigTransfer.Machine] = []
             await withTaskGroup(of: (Int, ConfigTransfer.Machine).self) { group in
@@ -2535,16 +2534,31 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     // MARK: WKUIDelegate
 
-    /// 「导入配置…」's file input (FT28-01): one JSON file from a sheet.
+    /// Main-frame file picker: honors each `<input type="file">` control's
+    /// selection flags (Chat attachments, image restore, config import).
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo) async -> [URL]? {
-        guard frame.isMainFrame, let window else { return nil }
+        guard !closed, frame.isMainFrame, let window else { return nil }
         let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.json]
-        let response = await panel.beginSheetModal(for: window)
-        return response == .OK ? panel.urls : nil
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.canChooseFiles = !parameters.allowsDirectories
+        let response = await sheetPrompts.run(
+            cancelledResponse: .cancel,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.cancel)
+                    return
+                }
+                panel.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak panel] in
+                panel?.cancel(nil)
+            }
+        )
+        return (!closed && response == .OK) ? panel.urls : nil
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 )
 
 // BG1-05: workspace-shell promises no sub-agents; on Codex that is the
@@ -209,5 +210,216 @@ func TestAddDirSymlinkCannotDodgeWriteConflict(t *testing.T) {
 	next := TaskMeta{Engine: "claude", Autonomy: AutonomyShell, WriteRoot: filepath.Join(base, "mine"), AddDirs: dirs}
 	if err := checkTaskOwnership([]TaskMeta{writer}, next); err == nil || !strings.Contains(err.Error(), "write_conflict") {
 		t.Fatalf("symlinked --add-dir into another checkout: %v", err)
+	}
+}
+
+// Regression test for R01: restricted interactive Agents cannot escalate via
+// StartTaskSpec (task start, --again, send, answer, race start) by passing
+// --autonomy full, omitting --autonomy, or selecting a full-autonomy role.
+func TestTaskStartedByRestrictedInteractiveAgentIsCapped(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("\x7fELF native"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("\x7fELF native"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_ID", "")
+	t.Setenv("LOOM_RUN_ID", "")
+
+	writeInteractiveRun := func(id, autonomy string, pid int) {
+		t.Helper()
+		m := model.Manifest{
+			Version: 1, ID: id, Created: time.Now().UTC(), CWD: dir,
+			Profile:  model.Profile{Engine: "claude", Command: "claude", Name: "Claude Code"},
+			Autonomy: autonomy,
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if pid > 0 {
+			rt := model.Runtime{PID: pid, ProcessStart: ProcessStart(pid), Started: time.Now()}
+			if err := store.Write(id, "runtime.json", rt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	removeRun := func(id string) {
+		if d, err := store.Dir(id); err == nil {
+			_ = os.RemoveAll(d)
+		}
+	}
+
+	const runID = "interactive-shell"
+	writeInteractiveRun(runID, AutonomyShell, os.Getpid())
+	defer removeRun(runID)
+
+	trySpec := func(spec TaskSpec) (TaskMeta, error) {
+		if spec.Workdir == "" {
+			spec.Workdir = t.TempDir()
+		}
+		if spec.Prompt == "" {
+			spec.Prompt = "test prompt"
+		}
+		if spec.Name == "" {
+			spec.Name = "child"
+		}
+		return StartTaskSpec(spec, "/bin/false")
+	}
+
+	// Explicit --autonomy full is refused and error names the interactive Agent run.
+	if _, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyFull}); err == nil || !strings.Contains(err.Error(), "Agent "+runID+"（自主级别 workspace-shell）") {
+		t.Fatalf("explicit full from restricted interactive Agent: %v", err)
+	}
+
+	// Omitted --autonomy defaults to interactive Agent's cap instead of AutonomyFull.
+	child, err := trySpec(TaskSpec{CLI: "claude"})
+	if err != nil || child.Autonomy != AutonomyShell {
+		t.Fatalf("omitted autonomy under workspace-shell Agent: got (%+v, %v), want workspace-shell", child, err)
+	}
+
+	// Narrower autonomy (readonly) is allowed.
+	roChild, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyReadonly})
+	if err != nil || roChild.Autonomy != AutonomyReadonly {
+		t.Fatalf("readonly child under workspace-shell Agent: got (%+v, %v)", roChild, err)
+	}
+
+	// Disjoint autonomy (workspace adds sub-agents) is refused.
+	if _, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyWorkspace}); err == nil || !strings.Contains(err.Error(), "多出子 Agent") {
+		t.Fatalf("workspace child under workspace-shell Agent: %v", err)
+	}
+
+	// Role coder defaults to AutonomyFull and must be refused.
+	if _, err := trySpec(TaskSpec{Role: "coder"}); err == nil || !strings.Contains(err.Error(), "Agent "+runID+"（自主级别 workspace-shell）") {
+		t.Fatalf("role coder under workspace-shell Agent: %v", err)
+	}
+
+	// SendTask and AgainTask on an existing full-autonomy task must be refused.
+	fullMeta := TaskMeta{
+		ID: "orig-full", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyFull, Status: TaskDone, Created: time.Now(),
+		Workdir: dir, Run: runID, SessionID: "sess-full", NativeHome: filepath.Join(dir, ".claude"),
+	}
+	writeTaskRecord(t, fullMeta)
+	promptPath, err := TaskFile(fullMeta.ID, "prompt.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(promptPath, []byte("original prompt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SendTask(fullMeta.ID, "继续", "/bin/false"); err == nil || !strings.Contains(err.Error(), "Agent "+runID+"（自主级别 workspace-shell）") {
+		t.Fatalf("SendTask to full task from workspace-shell Agent: %v", err)
+	}
+	if _, err := AgainTask(fullMeta.ID, TaskSpec{}, "/bin/false"); err == nil || !strings.Contains(err.Error(), "Agent "+runID+"（自主级别 workspace-shell）") {
+		t.Fatalf("AgainTask on full task from workspace-shell Agent: %v", err)
+	}
+
+	// StartRace with explicit full or full-autonomy role must be refused; omitted autonomy is capped.
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	repo := newGitRepo(t)
+	if _, err := StartRace(RaceSpec{
+		Name: "r01-full", CLIs: []string{"claude", "codex"},
+		Autonomy: AutonomyFull, Workdir: repo, Prompt: "race prompt",
+	}, "/bin/false"); err == nil || !strings.Contains(err.Error(), "Agent "+runID+"（自主级别 workspace-shell）") {
+		t.Fatalf("StartRace full under workspace-shell Agent: %v", err)
+	}
+	if _, err := StartRace(RaceSpec{
+		Name: "r01-role", Role: "coder", Count: 2,
+		Workdir: repo, Prompt: "race prompt",
+	}, "/bin/false"); err == nil || !strings.Contains(err.Error(), "Agent "+runID+"（自主级别 workspace-shell）") {
+		t.Fatalf("StartRace role coder under workspace-shell Agent: %v", err)
+	}
+	rec, err := StartRace(RaceSpec{
+		Name: "r01-default", CLIs: []string{"claude", "codex"},
+		Workdir: repo, Prompt: "race prompt",
+	}, "/bin/false")
+	if err != nil {
+		t.Fatalf("StartRace omitted autonomy under workspace-shell Agent: %v", err)
+	}
+	for _, member := range rec.Members {
+		tm, err := ReadTask(member.Task)
+		if err != nil {
+			t.Fatalf("ReadTask(%s): %v", member.Task, err)
+		}
+		if tm.Autonomy != AutonomyShell {
+			t.Fatalf("race member %s autonomy = %q, want %q", member.Name, tm.Autonomy, AutonomyShell)
+		}
+	}
+
+	// Enclosing restricted interactive Agent still caps a nested full-autonomy background task.
+	writeTaskRecord(t, TaskMeta{
+		ID: "nested-full", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyFull, Status: TaskRunning, Created: time.Now(),
+		Workdir: dir, Run: runID, PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid()),
+	})
+	if _, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyFull}); err == nil || !strings.Contains(err.Error(), "Agent "+runID+"（自主级别 workspace-shell）") {
+		t.Fatalf("nested full task under workspace-shell Agent: %v", err)
+	}
+	nestedDone, _ := ReadTask("nested-full")
+	nestedDone.Status, nestedDone.PID = TaskDone, 0
+	if err := writeTask(nestedDone); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove live wrapper so AgentRunFromPeer(os.Getpid()) returns "".
+	removeRun(runID)
+
+	// Narrowing-only LOOM_RUN_ID: nonexistent ID is ignored; existing restricted run caps; corrupt manifest fails closed.
+	t.Setenv("LOOM_RUN_ID", "nonexistent-synthetic-run")
+	if got, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyFull}); err != nil || got.Autonomy != AutonomyFull {
+		t.Fatalf("nonexistent LOOM_RUN_ID should not cap: got (%+v, %v)", got, err)
+	}
+
+	writeInteractiveRun("claimed-ro", AutonomyReadonly, 0)
+	defer removeRun("claimed-ro")
+	t.Setenv("LOOM_RUN_ID", "claimed-ro")
+	if _, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyShell}); err == nil || !strings.Contains(err.Error(), "Agent claimed-ro（自主级别 readonly）") {
+		t.Fatalf("restricted LOOM_RUN_ID did not cap: %v", err)
+	}
+
+	corruptDir, err := store.Dir("corrupt-claimed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "manifest.json"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(corruptDir)
+	t.Setenv("LOOM_RUN_ID", "corrupt-claimed")
+	if _, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyReadonly}); err == nil {
+		t.Fatal("corrupt LOOM_RUN_ID manifest must fail closed")
+	}
+	t.Setenv("LOOM_RUN_ID", "")
+
+	// Detached full-autonomy background task whose TaskMeta.Run points to a restricted run stays capped.
+	writeTaskRecord(t, TaskMeta{
+		ID: "detached-full", ProtocolVersion: TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Profile: "Claude Code",
+		Autonomy: AutonomyFull, Status: TaskRunning, Created: time.Now(),
+		Workdir: dir, Run: "claimed-ro", PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid()),
+	})
+	if _, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyFull}); err == nil || !strings.Contains(err.Error(), "Agent claimed-ro（自主级别 readonly）") {
+		t.Fatalf("detached full task under restricted TaskMeta.Run: %v", err)
+	}
+	detachedDone, _ := ReadTask("detached-full")
+	detachedDone.Status, detachedDone.PID = TaskDone, 0
+	if err := writeTask(detachedDone); err != nil {
+		t.Fatal(err)
+	}
+
+	// Full-autonomy interactive Agent remains uncapped.
+	writeInteractiveRun("interactive-full", AutonomyFull, os.Getpid())
+	defer removeRun("interactive-full")
+	if got, err := trySpec(TaskSpec{CLI: "claude", Autonomy: AutonomyFull}); err != nil || got.Autonomy != AutonomyFull {
+		t.Fatalf("full interactive Agent should allow full task: got (%+v, %v)", got, err)
 	}
 }

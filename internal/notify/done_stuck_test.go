@@ -176,3 +176,72 @@ func TestAgentDoneSkipsInterruptedAndReset(t *testing.T) {
 	}
 	waitNone(t, f.ch, 150*time.Millisecond)
 }
+
+// Bug #34: an Interrupted or Reset done transition sends nothing and must not
+// stamp rt.sent["done"] into the 30s dedup window, so a follow-up turn on the
+// same run that genuinely finishes within DedupWindow still emits agent.done.
+func TestInterruptedAndResetDoneDoNotPoisonDedupWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interrupted bool
+		reset       bool
+		shortTurn   bool // true: done -> done without intermediate working poll
+	}{
+		{name: "interrupted then working-done", interrupted: true},
+		{name: "interrupted then short done-done", interrupted: true, shortTurn: true},
+		{name: "reset then working-done", reset: true},
+		{name: "reset then short done-done", reset: true, shortTurn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suppressed := true
+			infoCalls := 0
+			f := newFake(t)
+			h := fakeHarness(t, f, func(o *Options) {
+				o.AgentInfo = func(run string) (AgentInfo, bool) {
+					infoCalls++
+					return AgentInfo{
+						WS:          "ws1",
+						WSName:      "支付",
+						Run:         run,
+						Title:       "跟进任务",
+						Reply:       "真正完成了",
+						Interrupted: suppressed && tc.interrupted,
+						Reset:       suppressed && tc.reset,
+					}, true
+				}
+			})
+			h.targets(t, "", bodyTarget(f.url+"/done", KindJSON, EventAgentDone))
+
+			t1 := h.now()
+			h.s.HandleAgentState("ws1", "run1", "working", t1)
+			h.s.HandleAgentState("ws1", "run1", "done", t1)
+			// Duplicate snapshot of the same suppressed done event should be ignored without calling AgentInfo again.
+			h.s.HandleAgentState("ws1", "run1", "done", t1)
+			waitNone(t, f.ch, 100*time.Millisecond)
+			if infoCalls != 1 {
+				t.Fatalf("AgentInfo calls on suppressed done + duplicate = %d, want 1", infoCalls)
+			}
+
+			// Real follow-up turn finishes 5 seconds later (well within 30s DedupWindow).
+			suppressed = false
+			h.advance(5 * time.Second)
+			t2 := h.now()
+			if !tc.shortTurn {
+				h.s.HandleAgentState("ws1", "run1", "working", t2)
+			}
+			h.s.HandleAgentState("ws1", "run1", "done", t2)
+
+			c := waitOne(t, f.ch)
+			if c.raw["event"] != EventAgentDone || c.raw["run"] != "run1" || c.raw["body"] != "真正完成了" {
+				t.Fatalf("unexpected follow-up done message: %s", c.body)
+			}
+
+			// A second real done within DedupWindow after a real send must still be deduplicated.
+			h.advance(5 * time.Second)
+			t3 := h.now()
+			h.s.HandleAgentState("ws1", "run1", "working", t3)
+			h.s.HandleAgentState("ws1", "run1", "done", t3)
+			waitNone(t, f.ch, 100*time.Millisecond)
+		})
+	}
+}

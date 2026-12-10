@@ -20,10 +20,12 @@ final class HostStore: ObservableObject {
 
     private init() {
         hosts = archive.hosts
+        let deduplicated = ArgoLocalPorts.deduplicateSavedPorts(&hosts)
         ArgoLocalPorts.shared.setSavedHosts(hosts) // observers do not run in init
         storageError = archive.loadError
         recoveryNotice = archive.recoveryNotice
         unreadable = archive.unreadable
+        if deduplicated, !isReadOnly { persist() }
         // BG187-02: an unreadable 「本地」 entry gets a stand-in with its id,
         // never a second local host.
         if let standIn = archive.localStandIn() { hosts.insert(standIn, at: 0) }
@@ -169,13 +171,35 @@ final class HostStore: ObservableObject {
     }
 
     /// Records the local ports a connection picked; ignored when the host was
-    /// deleted meanwhile.
-    func setPorts(local: Int, socks: Int, for id: UUID) {
-        guard let index = hosts.firstIndex(where: { $0.id == id }),
-              hosts[index].localPort != local || hosts[index].socksPort != socks else { return }
+    /// deleted meanwhile or when another host already owns a requested port.
+    @discardableResult
+    func setPorts(local: Int, socks: Int, for id: UUID) -> Bool {
+        guard let index = hosts.firstIndex(where: { $0.id == id }) else { return false }
+        if local > 0, socks > 0, local == socks { return false }
+        let taken = Set(ports(except: id))
+        if (local > 0 && taken.contains(local)) || (socks > 0 && taken.contains(socks)) {
+            return false
+        }
+        guard hosts[index].localPort != local || hosts[index].socksPort != socks else { return true }
         hosts[index].localPort = local
         hosts[index].socksPort = socks
         persist()
+        return true
+    }
+
+    /// Reconciles a verified live local daemon's port against stale offline
+    /// remote entries so `ArgoLocalPorts` always protects the live local loomd.
+    @discardableResult
+    func reconcileLocalPort(_ port: Int, for id: UUID) -> Bool {
+        var updated = hosts
+        guard ArgoLocalPorts.shared.reconcileLocalSavedPort(port, for: id, in: &updated) else {
+            return false
+        }
+        if updated != hosts {
+            hosts = updated
+            if !isReadOnly { persist() }
+        }
+        return true
     }
 
     private func persist() {

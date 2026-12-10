@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ImageIO
+import LoomKit
 import Quartz
 import UniformTypeIdentifiers
 import WebKit
@@ -257,10 +258,8 @@ struct ArtifactSource: @unchecked Sendable {
             inlinePrefixLen = matched.prefix.utf8.count
             inlineType = matched.mime
         } else {
-            guard let path = body["url"] as? String, let relative = URLComponents(string: path),
-                  relative.scheme == nil, relative.host == nil, relative.fragment == nil,
-                  ["/api/image", "/api/artifact"].contains(relative.path),
-                  let url = URL(string: "http://127.0.0.1:\(port)" + path), url.host == "127.0.0.1", url.port == port else { throw ArtifactError("只允许读取 Argo 产物接口") }
+            guard let path = body["url"] as? String,
+                  let url = ArtifactURLPolicy.validatedURL(for: path, port: port) else { throw ArtifactError("只允许读取 Argo 产物接口") }
             var r = URLRequest(url: url)
             r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             r.timeoutInterval = 30

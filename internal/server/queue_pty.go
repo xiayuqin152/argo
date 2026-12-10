@@ -109,17 +109,42 @@ func resolveTranscriptCursor(run, curPath string, curOffset int64, engine *strin
 	return path, offset
 }
 
+// refreshRev forces an incremental snapshot refresh outside q.mu so callers
+// that just detected a user-submitted prompt via pastedSent can observe the
+// fresh revision and whether a whole-transcript reload is in flight.
+func (h *agentHub) refreshRev(run string) (rev string, loading bool) {
+	if h == nil {
+		return "", false
+	}
+	e, err := h.entry(run)
+	if err != nil {
+		return "", false
+	}
+	if !e.loaded() {
+		return "", true
+	}
+	e.mu.Lock()
+	h.refresh(e)
+	rev = shortRevision(e.snap.Revision)
+	loading = e.loading.Load()
+	e.mu.Unlock()
+	return rev, loading
+}
+
 // pastedSent reports that the pasted head left the input box for the model:
 // the user pressed Enter in the terminal, and the transcript shows the text —
 // or, edited there first (BG200-02), any message the user typed after the
 // paste: whatever went out took the box's content with it. edited says it
 // was not the text as queued, and changed says Path or Offset advanced.
-// q.mu must be held on entry and is held on return; transcript I/O runs
-// outside q.mu so slow files never stall queue operations.
-func (q *runQueue) pastedSent(run string) (sent, edited, changed bool) {
+// When seen is true, rev and loading carry the refreshed agentHub revision so
+// callers can detect whether their pre-lock target is stale.
+// q.mu must be held on entry and is held on return; transcript I/O and
+// refreshRev run outside q.mu so slow files never stall queue operations and
+// s.agents is never locked under q.mu.
+func (q *runQueue) pastedSent(run string) (sent, edited, changed bool, rev string, loading bool) {
 	it := q.pastedHead()
 	if it == nil || it.DeliveryUnknown != "" || it.Native != nil {
-		return false, false, false
+		return false, false, false, "", false
 	}
 	itemID := it.ID
 	itemText := it.Text
@@ -135,21 +160,24 @@ func (q *runQueue) pastedSent(run string) (sent, edited, changed bool) {
 	if path != "" && engine != "" {
 		seen, anyEdited, next, err = providers.SawPromptOrAny(engine, path, offset, itemText)
 	}
+	if err == nil && seen && q.hub != nil && q.hub.s != nil && q.hub.s.agents != nil {
+		rev, loading = q.hub.s.agents.refreshRev(run)
+	}
 	q.mu.Lock()
 
 	if err != nil {
 		log.Printf("queue %s: pasted message transcript: %v", run, err)
-		return false, false, false
+		return false, false, false, "", false
 	}
 	cur := q.pastedHead()
 	if cur == nil || cur.ID != itemID || cur.Pasted == nil || cur.DeliveryUnknown != "" || cur.Native != nil {
-		return false, false, false
+		return false, false, false, "", false
 	}
 	if cur.Pasted.Path != oldPath || cur.Pasted.Offset != oldOffset {
 		if seen {
-			return true, anyEdited, false
+			return true, anyEdited, false, rev, loading
 		}
-		return false, false, false
+		return false, false, false, "", false
 	}
 	if path != "" && (cur.Pasted.Path != path || cur.Pasted.Offset != next) {
 		cur.Pasted.Path = path
@@ -159,7 +187,7 @@ func (q *runQueue) pastedSent(run string) (sent, edited, changed bool) {
 		}
 		changed = true
 	}
-	return seen, anyEdited, changed
+	return seen, anyEdited, changed, rev, loading
 }
 
 // pastedSentLocked performs the same check without releasing q.mu (used only
@@ -192,10 +220,20 @@ func (q *runQueue) pastedSentLocked(run string) (sent, edited, changed bool) {
 }
 
 // pastedOut records that the pasted head went out from the terminal, for
-// the queue view; q is locked.
-func (q *runQueue) pastedOut(run string, it queueItem, edited bool) error {
+// the queue view; q is locked. When markSubmitted is non-nil it also stamps
+// SubmittedAt/SubmittedRev atomically with the save so concurrent callers
+// holding a stale pre-Enter target wait for the new turn to settle.
+func (q *runQueue) pastedOut(run string, it queueItem, edited bool, markSubmitted *target) error {
+	before := q.doc
+	if markSubmitted != nil {
+		q.submitted(*markSubmitted)
+	}
 	q.doc.PastedOut = &pastedOut{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Edited: edited}
-	return q.completePTY(run, it, true, "")
+	if err := q.completePTY(run, it, true, ""); err != nil {
+		q.doc = before
+		return err
+	}
+	return nil
 }
 
 // pastedMarkOf is where t's transcript ends now, for a message about to be
@@ -454,6 +492,23 @@ func (h *queueHub) draftHoldView(t target) string {
 	return h.draftHoldWithRepaint(t, false)
 }
 
+func screenHasDraft(engine string, screen ptyd.Screen) bool {
+	if providers.ComposerDraftFull(engine, screen.Lines, screen.CursorX, screen.CursorY, screen.CursorHidden, screen.DimRows) {
+		return true
+	}
+	if !screen.CursorHidden && providers.PromptEmptyCursor(engine, screen.Lines, screen.CursorX, screen.CursorY) {
+		return false
+	}
+	switch engine {
+	case "claude":
+		return providers.ClaudeInputBoxOpen(screen.Lines) && !providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
+	case "codex":
+		return providers.CodexInputBoxOpen(screen.Lines) && !providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
+	default:
+		return false
+	}
+}
+
 func (h *queueHub) draftHoldWithRepaint(t target, allowRepaint bool) string {
 	if t.engine != "claude" && t.engine != "codex" {
 		return ""
@@ -462,13 +517,12 @@ func (h *queueHub) draftHoldWithRepaint(t target, allowRepaint bool) string {
 	if err != nil {
 		return ""
 	}
-	hasDraft := providers.ComposerDraftFull(t.engine, screen.Lines, screen.CursorX, screen.CursorY, screen.CursorHidden, screen.DimRows)
-	if !hasDraft {
+	if !screenHasDraft(t.engine, screen) {
 		return ""
 	}
 	if allowRepaint {
 		if fresh, ok := h.s.repaintAndRescreen(t.info.ID, screen); ok {
-			if !providers.ComposerDraftFull(t.engine, fresh.Lines, fresh.CursorX, fresh.CursorY, fresh.CursorHidden, fresh.DimRows) {
+			if !screenHasDraft(t.engine, fresh) {
 				return ""
 			}
 		}
@@ -587,6 +641,10 @@ func (h *queueHub) write(q *runQueue, t target, it queueItem) (err error) {
 // persist also protects an immediate user message that has not joined the
 // queue yet. Fresh internal when:now calls retain their existing claim contract.
 func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkDraft bool) (err error) {
+	return h.writePTYWith(q, t, it, persist, checkDraft, false)
+}
+
+func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, checkDraft, refuseWorking bool) (err error) {
 	if it.Native != nil {
 		return markNotSent(errHeld{nativeReadOnly})
 	}
@@ -641,6 +699,15 @@ func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkD
 		return markNotSent(errDialog)
 	} else if dialog {
 		return markNotSent(errNotAtPrompt{msg: dialogWait, dialog: true})
+	}
+	if refuseWorking && (t.engine == "claude" || t.engine == "codex") {
+		if screen, serr := resumeScreen(h.s, termID); serr == nil {
+			if providers.ComposerRunning(t.engine, screen.Lines, screen.CursorY) ||
+				providers.ComposerRunning(t.engine, screen.Lines, -1) ||
+				providers.ComposerBusy(t.engine, screen.Lines) {
+				return markNotSent(errHeld{"Agent 正在运行，等这一轮结束后再切换模型"})
+			}
+		}
 	}
 	var mark *pastedMark
 	if it.Submit {
@@ -853,9 +920,10 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	}
 	// Scan the transcript outside q.mu before acquiring lockSubmit to avoid
 	// stalling queue operations and preserve q.mu -> lockSubmit lock ordering.
-	var out, edited bool
+	var out, edited, loading bool
+	var freshRev string
 	if p := q.pastedHead(); p != nil && p.ID == it.ID {
-		out, edited, _ = q.pastedSent(t.run)
+		out, edited, _, freshRev, loading = q.pastedSent(t.run)
 	}
 	if q.interrupting {
 		return false, markNotSent(errHeld{"「打断并发送」还在进行，稍后再试"})
@@ -890,7 +958,11 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		return false, markNotSent(errHeld{pastedHold})
 	}
 	if out {
-		return true, q.pastedOut(t.run, cur, edited)
+		var mark *target
+		if loading || (freshRev != "" && freshRev != t.rev) {
+			mark = &t
+		}
+		return true, q.pastedOut(t.run, cur, edited, mark)
 	}
 	it = cur
 	if t.info.ID != "" {
@@ -906,7 +978,7 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	}
 	if p := q.pastedHead(); p != nil && p.ID == it.ID {
 		if out, edited, _ := q.pastedSentLocked(t.run); out {
-			return true, q.pastedOut(t.run, it, edited)
+			return true, q.pastedOut(t.run, it, edited, &t)
 		}
 	}
 	if perm, dialog := h.screenDialogBlock(t, true, true); perm || dialog {

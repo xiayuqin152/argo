@@ -490,19 +490,45 @@ final class HostSession {
                 return
             }
 
-            let taken = HostStore.shared.ports(except: hostID)
+            let tailcatAddress: String?
+            if host.transport == .tailcat {
+                tailcatAddress = try await Task.detached(priority: .userInitiated) {
+                    try TailcatCredentialStore.read(hostID)
+                }.value
+                try checkOpen(seq)
+            } else {
+                tailcatAddress = nil
+            }
+
+            let taken = Set(HostStore.shared.ports(except: hostID))
             let saved = HostStore.shared.host(hostID) ?? host
-            let needsTailcat = host.transport == .tailcat
-            let (ports, tailcatAddress) = try await Task.detached(priority: .userInitiated) { () throws -> ((Int, Int), String?) in
-                func keep(_ p: Int, _ avoid: [Int]) -> Int {
-                    if p != 0, !avoid.contains(p), Ports.isFree(p) { return p }
-                    return Ports.pick(excluding: avoid + [p])
+            let hostName = saved.name
+            let localExclude = saved.socksPort > 0 && saved.socksPort != saved.localPort
+                ? taken.union([saved.socksPort]) : taken
+            let (localRes, socksRes) = try await Task.detached(priority: .userInitiated) { () throws -> (ArgoLocalPorts.Reservation, ArgoLocalPorts.Reservation) in
+                guard let local = ArgoLocalPorts.shared.reserve(
+                    preferred: saved.localPort,
+                    owner: .init(host: hostID, hostName: hostName, service: "页面隧道"),
+                    excluding: localExclude
+                ) else {
+                    throw GatewayError.localPort("没有可用的本地回环端口")
                 }
-                let local = keep(saved.localPort, taken)
-                let tailcat = needsTailcat ? try TailcatCredentialStore.read(hostID) : nil
-                return ((local, keep(saved.socksPort, taken + [local])), tailcat)
+                guard let socks = ArgoLocalPorts.shared.reserve(
+                    preferred: saved.socksPort,
+                    owner: .init(host: hostID, hostName: hostName, service: "SOCKS 出网"),
+                    excluding: taken.union([local.port])
+                ) else {
+                    ArgoLocalPorts.shared.releaseReservation(local.port, token: local.token)
+                    throw GatewayError.localPort("没有可用的本地回环端口")
+                }
+                return (local, socks)
             }.value
+            defer {
+                ArgoLocalPorts.shared.releaseReservation(localRes.port, token: localRes.token)
+                ArgoLocalPorts.shared.releaseReservation(socksRes.port, token: socksRes.token)
+            }
             try checkOpen(seq)
+            let ports = (localRes.port, socksRes.port)
             activePort = ports.0
             activeSocksPort = ports.1
             HostStore.shared.setPorts(local: ports.0, socks: ports.1, for: hostID)
@@ -630,12 +656,15 @@ final class HostSession {
             try checkOpen(seq)
             activePort = endpoint.port
             activeSocksPort = 0
-            HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: host.id)
+            if !HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: host.id) {
+                HostStore.shared.reconcileLocalPort(endpoint.port, for: host.id)
+            }
             tabs?.configureNetwork(socksPort: 0)
             recordAppliedEgress(0)
             _ = localConnection.verified(endpoint)
             core.localOnline(port: endpoint.port, token: endpoint.token,
                              capabilities: endpoint.health.capabilities ?? [])
+            ensureLocalPortClaimed(endpoint.port)
             bindLocalDependents(endpoint)
             pushConnection()
             onLocalEndpoint?(endpoint)
@@ -649,6 +678,12 @@ final class HostSession {
                                retryable: false) // local runtime problems need the user
             pushConnection()
             onStatus?(error.localizedDescription, false, true)
+        }
+    }
+
+    private func ensureLocalPortClaimed(_ port: Int) {
+        if !ArgoLocalPorts.shared.listening(host: host.id).contains(where: { $0.port == port }) {
+            ArgoLocalPorts.shared.claim(port, .init(host: host.id, hostName: core.name, service: "本地运行时 Argo"))
         }
     }
 
@@ -1092,11 +1127,14 @@ final class HostSession {
                 unbindLocalDependents()
                 activePort = endpoint.port
                 activeSocksPort = 0
-                HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: host.id)
+                if !HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: host.id) {
+                    HostStore.shared.reconcileLocalPort(endpoint.port, for: host.id)
+                }
                 tabs?.configureNetwork(socksPort: 0)
                 recordAppliedEgress(0)
                 core.localOnline(port: endpoint.port, token: endpoint.token,
                                  capabilities: endpoint.health.capabilities ?? [])
+                ensureLocalPortClaimed(endpoint.port)
                 core.restartStreamsAfterExternalEvent(linkRecovered: true)
                 bindLocalDependents(endpoint)
                 onLocalEndpoint?(endpoint)
@@ -1104,9 +1142,18 @@ final class HostSession {
                 // A transient failure took the local declaration offline and the
                 // same incarnation answered again: declare it once more, since
                 // no remote can register before the local host is declared.
+                if !HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: host.id) {
+                    HostStore.shared.reconcileLocalPort(endpoint.port, for: host.id)
+                }
                 core.localOnline(port: endpoint.port, token: endpoint.token,
                                  capabilities: endpoint.health.capabilities ?? [])
+                ensureLocalPortClaimed(endpoint.port)
                 reregistered = true
+            } else if !ArgoLocalPorts.shared.listening(host: host.id).contains(where: { $0.port == endpoint.port }) {
+                if !HostStore.shared.setPorts(local: endpoint.port, socks: 0, for: host.id) {
+                    HostStore.shared.reconcileLocalPort(endpoint.port, for: host.id)
+                }
+                ensureLocalPortClaimed(endpoint.port)
             }
             core.localProbeSucceeded()
             localLifeNotice = nil

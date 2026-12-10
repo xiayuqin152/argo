@@ -469,6 +469,21 @@ func (s *Server) approvalSummary(p argocli.Request, route argocli.Route) string 
 		}
 		_ = json.Unmarshal(p.Body, &body)
 		return "测试 CLI「" + model.Clip(model.OneLine(body.CLI), 80) + "」能否联通：向它的模型发一条 pong 请求，会消耗一次额度"
+	case "POST /api/sessions/{id}/resume":
+		var body sessionAction
+		_ = json.Unmarshal(p.Body, &body)
+		sid := ""
+		if u, err := url.Parse(p.Path); err == nil && u != nil {
+			sid = strings.TrimSuffix(strings.TrimPrefix(u.Path, "/api/sessions/"), "/resume")
+		}
+		if sid == "" {
+			sid = p.Path
+		}
+		summary := "跨工作区恢复会话到新标签：" + model.Clip(model.OneLine(sid), 120)
+		if body.WS != "" {
+			summary += "（目标工作区 " + model.Clip(model.OneLine(body.WS), 80) + "）"
+		}
+		return summary
 	case "DELETE /api/sessions/{id}":
 		return "删除本地会话 " + strings.TrimPrefix(p.Path, "/api/sessions/") + "（确认后移入 Argo 回收站，保留 7 天）"
 	case "POST /api/sessions/cleanup-plans/{plan}/execute":
@@ -701,7 +716,7 @@ func (s *Server) executeApproval(ctx context.Context, item agentApproval) (argoc
 	if route.Pattern != item.Pattern || route.Capability != item.Capability {
 		return argocli.Response{}, errors.New("审批对应的路由能力已变化，拒绝执行")
 	}
-	caller := cliCaller{Run: item.Run, Terminal: item.Terminal, Workspace: item.Workspace, Agent: true, Creator: item.Creator}
+	caller := cliCaller{Run: item.Run, Terminal: item.Terminal, Workspace: item.Workspace, Agent: true, Approved: true, Creator: item.Creator}
 	return s.dispatchCLIRequest(r, request, handler, route, caller)
 }
 

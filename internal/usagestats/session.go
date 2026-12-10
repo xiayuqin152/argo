@@ -147,7 +147,7 @@ func (c *sessionCache) entry(path string) *sessionFile {
 			delete(c.files, oldestKey)
 		}
 	}
-	f := &sessionFile{lastUsed: c.seq}
+	f := &sessionFile{size: -1, lastUsed: c.seq}
 	c.files[path] = f
 	return f
 }
@@ -170,12 +170,12 @@ func (c *sessionCache) read(engine, path string) (map[string]aggregateValue, err
 
 	info, err := os.Stat(path)
 	if err != nil {
-		f.scanner, f.models, f.size, f.mtime = nil, nil, 0, time.Time{}
+		f.scanner, f.models, f.size, f.mtime = nil, nil, -1, time.Time{}
 		c.dropIfSame(path, f)
 		return nil, err
 	}
 	if f.scanner == nil || info.Size() != f.size || !info.ModTime().Equal(f.mtime) {
-		if f.scanner == nil || info.Size() < f.size {
+		if f.scanner == nil || info.Size() < f.size || info.Size() < f.scanner.Offset() {
 			f.scanner = providers.NewUsageScanner(engine, path, 0, "", "")
 			f.models = map[string]*aggregateValue{}
 		}
@@ -199,7 +199,11 @@ func (c *sessionCache) read(engine, path string) (map[string]aggregateValue, err
 				v.requests++
 			}
 		}
-		f.size, f.mtime = info.Size(), info.ModTime()
+		if readErr == nil {
+			f.size, f.mtime = info.Size(), info.ModTime()
+		} else {
+			f.size, f.mtime = -1, time.Time{}
+		}
 		err = readErr
 	}
 	if len(f.models) == 0 {

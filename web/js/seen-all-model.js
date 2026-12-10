@@ -4,11 +4,16 @@
 // node --test web/dev/test/seen-all.test.mjs
 import { attentionKind } from './agentstate.js';
 
-// The cards of list that are finished and unread now (attentionKind
-// 'unread': not waiting, asking, failed, stuck or working). A card the page
-// has a live copy of is judged by that copy.
-export function unseenOf(list, live, now = Date.now()) {
-  return (list || []).filter((a) => a?.run && attentionKind(live(a.run, a) || a, now) === 'unread');
+const defaultMatch = (a, at) => attentionKind(a, at) === 'unread';
+
+// The cards of list that are finished and unread now (by default attentionKind
+// 'unread': not waiting, asking, failed, stuck or working, within UNREAD_FOR).
+// Callers whose surface keeps finished-unread rows past UNREAD_FOR pass a
+// custom `match` predicate. A card the page has a live copy of is judged by
+// that copy.
+export function unseenOf(list, live, now = Date.now(), match = defaultMatch) {
+  const test = typeof match === 'function' ? match : defaultMatch;
+  return (list || []).filter((a) => a?.run && test(live(a.run, a) || a, now));
 }
 
 export const seenText = (n, failed = 0) => (n ? `已标记 ${n} 个` : '没有做完未看的 Agent') + (failed ? `，${failed} 个没标上` : '');
@@ -21,12 +26,13 @@ export const seenText = (n, failed = 0) => (n ? `已标记 ${n} 个` : '没有�
 // next read of the cards does not drop the mark again (keepUnread). The card
 // is passed to live/seen/kept too: a card may belong to another host, and its
 // read, write and undo entry must use that host.
-export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(), now = () => Date.now() }) {
+export async function markAllSeen(list, { live, seen, emit, say, kept = new Map(), now = () => Date.now(), match = defaultMatch }) {
+  const test = typeof match === 'function' ? match : defaultMatch;
   const marked = [];
   let failed = 0;
   for (const a of list || []) {
     const cur = live(a.run, a) || a;
-    if (attentionKind(cur, now()) !== 'unread') continue;
+    if (!test(cur, now())) continue;
     const at = cur.stateStartedAt;
     try { await seen(a.run, a); } catch { failed++; continue; }
     for (const c of new Set([cur, a])) if (c.state === 'done' && c.stateStartedAt === at) c.unread = false;

@@ -46,17 +46,32 @@ final class ConfigTransferTests: XCTestCase {
         XCTAssertEqual(machines[1]["error"] as? String, "这台主机的 Argo 版本较旧，没有导出接口")
     }
 
-    func testTheWindowAnswersForOtherHostsOnlyAndOffersAJSONPanel() throws {
+    func testTheWindowAnswersForOtherHostsOnlyAndHonorsOpenPanelParameters() throws {
         XCTAssertTrue(ShellCapability.all.contains(ShellCapability.configTransfer))
         let text = try LoomSource.read("LoomWindow.swift")
+        XCTAssertFalse(text.contains("import UniformTypeIdentifiers"), "no hardcoded .json UTType import")
         let bridge = try LoomSource.slice(text, from: "case \"configExport\":", to: "case \"layoutSave\":")
-        XCTAssertTrue(bridge.contains("exportConfiguration(id: id)"))
-        let export = try LoomSource.slice(text, from: "private func exportConfiguration(id: Int)", to: "// MARK: WKUIDelegate")
+        XCTAssertTrue(bridge.contains("let routed"), "configExport must route through the active host session")
+        XCTAssertTrue(bridge.contains("exportConfiguration(id: id, currentSession: routed)"))
+        let export = try LoomSource.slice(text, from: "private func exportConfiguration(id: Int, currentSession: HostSession)", to: "// MARK: WKUIDelegate")
+        XCTAssertTrue(export.contains("let own = currentSession.hostID"))
+        XCTAssertTrue(export.contains("HostSessionCenter.shared.orderedSessions"), "must include local Mac session in deterministic order")
+        XCTAssertFalse(export.contains("remoteSessions"), "must not omit local Mac when focused on a remote host")
+        XCTAssertTrue(export.contains("other.metricsRequest"), "must use metricsRequest so local Mac session is readable")
+        XCTAssertFalse(export.contains("other.resourceRequest"), "resourceRequest returns nil for local Mac")
         XCTAssertTrue(export.contains("other.hostID != own"), "the page reads its own host; the shell must not add it twice")
+        XCTAssertTrue(export.contains("currentSession.displayName"))
+        XCTAssertFalse(export.contains("session.displayName"))
         XCTAssertTrue(export.contains("ConfigTransfer.portableHosts(HostStore.shared.hosts)"))
         XCTAssertFalse(export.contains("DeviceTokenStore"), "no credential is read")
         let panel = try LoomSource.slice(text, from: "runOpenPanelWith parameters", to: "func webView(_ webView: WKWebView, createWebViewWith")
         XCTAssertTrue(panel.contains("frame.isMainFrame"))
-        XCTAssertTrue(panel.contains("allowedContentTypes = [.json]"))
+        XCTAssertTrue(panel.contains("panel.allowsMultipleSelection = parameters.allowsMultipleSelection"))
+        XCTAssertTrue(panel.contains("panel.canChooseDirectories = parameters.allowsDirectories"))
+        XCTAssertTrue(panel.contains("panel.canChooseFiles = !parameters.allowsDirectories"))
+        XCTAssertTrue(panel.contains("sheetPrompts.run("))
+        XCTAssertTrue(panel.contains("panel?.cancel(nil)"))
+        XCTAssertTrue(panel.contains("return (!closed && response == .OK) ? panel.urls : nil"))
+        XCTAssertFalse(panel.contains("allowedContentTypes = [.json]"), "must not block Chat attachments or image restore pickers")
     }
 }

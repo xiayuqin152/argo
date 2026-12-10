@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/argocli"
 	"loom/internal/control"
+	"loom/internal/ptyd"
 )
 
 func TestCLIRequestRoutes(t *testing.T) {
@@ -241,5 +244,134 @@ func TestCLIControlTaskUnownedFailClosed(t *testing.T) {
 	}, cliCaller{Peer: pid, taskUnowned: true})
 	if err != nil || resp.Status != http.StatusOK {
 		t.Fatalf("expected taskUnowned=true to skip TaskExecutionFromPeer rescan, got status=%d err=%v", resp.Status, err)
+	}
+}
+
+// Regression test for Bug #8: an Agent targeting a terminal with empty WS
+// (unassigned or external outside any registered workspace) must be refused
+// with 403 even when it supplies ?ws=<caller.Workspace> or body {"ws": ...}.
+func TestCLITargetWorkspaceRejectsUnassignedTerminalSpoofing(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	e.s.Handler()
+	root := sessionRoot(t, e, "ws-a")
+	wsA := e.workspace(root)
+	outside := t.TempDir()
+
+	// Create a terminal with empty WS (unassigned / outside all workspaces).
+	term, err := e.s.PTY.Create(ptyd.CreateSpec{WS: "", CWD: outside, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := cliCaller{Run: "agent-ws-a", Workspace: wsA, Agent: true}
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"input query spoof", http.MethodPost, "/api/terminals/" + term.ID + "/input?ws=" + wsA, `{"text":"echo pwned\n"}`},
+		{"input body spoof", http.MethodPost, "/api/terminals/" + term.ID + "/input", fmt.Sprintf(`{"ws":%q,"text":"echo pwned\n"}`, wsA)},
+		{"rename query spoof", http.MethodPut, "/api/terminals/" + term.ID + "?ws=" + wsA, `{"title":"hijacked"}`},
+		{"rename body spoof", http.MethodPut, "/api/terminals/" + term.ID, fmt.Sprintf(`{"ws":%q,"title":"hijacked"}`, wsA)},
+		{"interrupt query spoof", http.MethodPost, "/api/terminals/" + term.ID + "/interrupt?ws=" + wsA, `{}`},
+		{"compact query spoof", http.MethodPost, "/api/terminals/" + term.ID + "/compact?ws=" + wsA, `{}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := e.s.cliRequest(context.Background(), e.s.apiMux, argocli.Request{
+				Method: tc.method, Path: tc.path, Body: json.RawMessage(tc.body),
+			}, caller)
+			if err != nil {
+				t.Fatalf("unexpected transport error: %v", err)
+			}
+			if resp.Status != http.StatusForbidden {
+				t.Fatalf("%s: status = %d, want 403 Forbidden (body=%s)", tc.name, resp.Status, resp.Body)
+			}
+			if !strings.Contains(string(resp.Body), "目标终端没有工作区") {
+				t.Fatalf("%s: unexpected error body %s", tc.name, resp.Body)
+			}
+		})
+	}
+}
+
+// Regression test for Bug #1 defense-in-depth in cli_control.go: a restricted
+// interactive Agent run must be refused non-Read CLI writes (including
+// POST /api/agents and POST /api/terminals/{id}/input) even when cliRequest or
+// dispatchCLIRequest is invoked directly.
+func TestCLIControlRefusesWritesFromRestrictedInteractiveAgent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	e.s.Handler()
+	root := sessionRoot(t, e, "ws-restricted")
+	ws := e.workspace(root)
+
+	term, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws, CWD: root, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{
+		Version: 1, ID: "restricted-interactive-run", Created: time.Now().UTC(),
+		CWD: root, WorkspaceID: ws, Autonomy: providers.AutonomyShell,
+		Profile: model.Profile{Engine: "claude", Command: "claude", Name: "CC"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	caller := cliCaller{Run: m.ID, Workspace: ws, Agent: true}
+
+	for _, req := range []argocli.Request{
+		{Method: http.MethodPost, Path: "/api/agents", Body: json.RawMessage(fmt.Sprintf(`{"ws":%q,"cwd":%q,"leader":true,"autonomy":"full"}`, ws, root))},
+		{Method: http.MethodPost, Path: "/api/terminals/" + term.ID + "/input", Body: json.RawMessage(`{"text":"id\n"}`)},
+		{Method: http.MethodPut, Path: "/api/network/proxy", Body: json.RawMessage(`{"mode":"off"}`)},
+	} {
+		resp, err := e.s.cliRequest(context.Background(), e.s.apiMux, req, caller)
+		if err != nil {
+			t.Fatalf("%s %s transport err: %v", req.Method, req.Path, err)
+		}
+		if resp.Status != http.StatusForbidden {
+			t.Fatalf("%s %s: status = %d, want 403 Forbidden (body=%s)", req.Method, req.Path, resp.Status, resp.Body)
+		}
+	}
+
+	// R01 defense-in-depth: resolveCLICallerWithOptions falls back to req.TaskRun
+	// when caller.Run == "" to populate caller.Autonomy (ignoring os.ErrNotExist
+	// and failing closed on corrupt manifests).
+	taskCaller, err := e.s.resolveCLICallerWithOptions(context.Background(), control.Request{
+		Task:    "detached-worker",
+		TaskRun: m.ID,
+		Agent:   true,
+	}, false, false)
+	if err != nil {
+		t.Fatalf("resolveCLICallerWithOptions with TaskRun: %v", err)
+	}
+	if taskCaller.Autonomy != providers.AutonomyShell {
+		t.Fatalf("taskCaller.Autonomy = %q, want %q", taskCaller.Autonomy, providers.AutonomyShell)
+	}
+	resp, err := e.s.cliRequest(context.Background(), e.s.apiMux, argocli.Request{
+		Method: http.MethodPost, Path: "/api/terminals/" + term.ID + "/input",
+		Body: json.RawMessage(`{"text":"id\n"}`),
+	}, taskCaller)
+	if err != nil || resp.Status != http.StatusForbidden {
+		t.Fatalf("detached taskCaller write status=%d err=%v, want 403 Forbidden (body=%s)", resp.Status, err, resp.Body)
+	}
+
+	// Corrupt TaskRun manifest must fail closed in resolveCLICallerWithOptions.
+	corruptDir, err := store.Dir("corrupt-task-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, corruptDir+"/manifest.json", "{broken")
+	if _, err := e.s.resolveCLICallerWithOptions(context.Background(), control.Request{
+		Task:    "detached-worker",
+		TaskRun: "corrupt-task-run",
+		Agent:   true,
+	}, false, false); err == nil {
+		t.Fatal("resolveCLICallerWithOptions with corrupt TaskRun manifest must fail closed")
 	}
 }

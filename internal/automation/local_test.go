@@ -215,3 +215,78 @@ func TestLocalChangesRejectOtherRootOfTheWorkspace(t *testing.T) {
 		t.Fatalf("other root accepted: %v", err)
 	}
 }
+
+// Bug #31: deleted files (including under deleted nested directories) reported
+// through a symlinked workspace/home path must resolve against the canonical
+// repo toplevel, while symlinks escaping to another workspace root or outside
+// must remain forbidden even when the leaf does not exist.
+func TestLocalChangesDeletedFilesInSymlinkedWorkspace(t *testing.T) {
+	wsStore, ws, ev, repo := localFixture(t)
+	nested := filepath.Join(repo, "sub", "deep", "gone.go")
+	writeTest(t, nested, "package deep\nfunc Gone() {}\n")
+	gitTest(t, repo, "add", "sub/deep/gone.go")
+	gitTest(t, repo, "commit", "-q", "-m", "add nested file")
+
+	// Access the repo through a symlinked parent directory (mirroring /tmp -> /private/tmp or symlinked $HOME).
+	linkParent := filepath.Join(filepath.Dir(filepath.Dir(repo)), "linked-home")
+	if err := os.Symlink(filepath.Dir(repo), linkParent); err != nil {
+		t.Fatal(err)
+	}
+	symRepo := filepath.Join(linkParent, filepath.Base(repo))
+
+	// Delete both a top-level file and the entire nested directory tree.
+	if err := os.Remove(filepath.Join(repo, "own.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(repo, "sub")); err != nil {
+		t.Fatal(err)
+	}
+
+	ev.CWD = symRepo
+	ev.Paths = []string{
+		filepath.Join(symRepo, "own.go"),
+		filepath.Join(symRepo, "sub", "deep", "gone.go"),
+		"own.go",
+		filepath.Join("sub", "deep", "gone.go"),
+	}
+	changes, err := (LocalChanges{Store: wsStore}).Changes(context.Background(), ev)
+	if err != nil {
+		t.Fatalf("deleted files in symlinked workspace rejected: %v", err)
+	}
+	if !slices.Equal(changes.Paths, []string{"own.go", "sub/deep/gone.go"}) {
+		t.Fatalf("deleted paths = %v, want [own.go sub/deep/gone.go]", changes.Paths)
+	}
+	if !strings.Contains(changes.Patch, "func Value()") || !strings.Contains(changes.Patch, "func Gone()") {
+		t.Fatalf("patch missing deleted file hunks: %s", changes.Patch)
+	}
+
+	// Symlink inside the repo pointing to another root of the same workspace
+	// must still be rejected even when the target file does not exist.
+	otherRoot := filepath.Join(filepath.Dir(repo), "other-root")
+	if err := os.MkdirAll(otherRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := wsStore.AddProjectRoot(ws.ProjectID, otherRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherRoot, filepath.Join(repo, "to-other-root")); err != nil {
+		t.Fatal(err)
+	}
+	ev.Paths = []string{filepath.Join(symRepo, "to-other-root", "deleted.txt")}
+	if _, err := (LocalChanges{Store: wsStore}).Changes(context.Background(), ev); !errors.Is(err, workspace.ErrForbidden) {
+		t.Fatalf("deleted file via symlink to other workspace root accepted: %v", err)
+	}
+
+	// Symlink pointing outside the workspace to a missing file must also be forbidden.
+	outsideDir := filepath.Join(filepath.Dir(filepath.Dir(repo)), "outside-dir")
+	if err := os.MkdirAll(outsideDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repo, "to-outside")); err != nil {
+		t.Fatal(err)
+	}
+	ev.Paths = []string{filepath.Join(symRepo, "to-outside", "missing.txt")}
+	if _, err := (LocalChanges{Store: wsStore}).Changes(context.Background(), ev); !errors.Is(err, workspace.ErrForbidden) {
+		t.Fatalf("missing file via symlink outside workspace accepted: %v", err)
+	}
+}

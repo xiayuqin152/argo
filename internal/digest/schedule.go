@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -308,17 +309,21 @@ func (s *Service) advanceLocked() {
 	s.state.NextPlan = &next
 }
 
-func (s *Service) nextAfter(t time.Time) time.Time {
-	hour, minute, _ := parseClock(s.cfg.Time)
-	t = t.In(s.loc())
-	at := time.Date(t.Year(), t.Month(), t.Day(), hour, minute, 0, 0, s.loc())
+func nextAfterFor(cfg Config, loc *time.Location, t time.Time) time.Time {
+	hour, minute, _ := parseClock(cfg.Time)
+	t = t.In(loc)
+	at := time.Date(t.Year(), t.Month(), t.Day(), hour, minute, 0, 0, loc)
 	if !at.After(t) {
 		at = at.AddDate(0, 0, 1)
 	}
-	for s.cfg.Days == DaysWeekdays && (at.Weekday() == time.Saturday || at.Weekday() == time.Sunday) {
+	for cfg.Days == DaysWeekdays && (at.Weekday() == time.Saturday || at.Weekday() == time.Sunday) {
 		at = at.AddDate(0, 0, 1)
 	}
 	return at
+}
+
+func (s *Service) nextAfter(t time.Time) time.Time {
+	return nextAfterFor(s.cfg, s.loc(), t)
 }
 
 // daysName is Settings.days: "daily" or "weekdays".
@@ -333,11 +338,29 @@ func (s *Service) persistStateLocked() error {
 	return stateKind.Write(s.opts.StateFile, s.state)
 }
 
-func (s *Service) persistLocked() error {
-	if err := configKind.Write(s.opts.ConfigFile, s.cfg); err != nil {
+func (s *Service) persistLocked(cfg Config, state ScheduleState) error {
+	if err := configKind.Writable(s.opts.ConfigFile); err != nil {
 		return err
 	}
-	return s.persistStateLocked()
+	if err := stateKind.Writable(s.opts.StateFile); err != nil {
+		return err
+	}
+	_, statErr := os.Stat(s.opts.ConfigFile)
+	existed := statErr == nil
+	if err := configKind.Write(s.opts.ConfigFile, cfg); err != nil {
+		return err
+	}
+	if err := stateKind.Write(s.opts.StateFile, state); err != nil {
+		if existed {
+			if rbErr := configKind.Write(s.opts.ConfigFile, s.cfg); rbErr != nil {
+				s.opts.Logf("digest: 回滚配置失败：%v", rbErr)
+			}
+		} else if rbErr := os.Remove(s.opts.ConfigFile); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
+			s.opts.Logf("digest: 清理未提交配置失败：%v", rbErr)
+		}
+		return err
+	}
+	return nil
 }
 
 // report builds the window and prepends the durable offline-skip notes.
@@ -470,34 +493,44 @@ func (s *Service) Save(in Config) (Settings, error) {
 	}
 	// Deferred first so it runs after both unlocks: the switch decides
 	// whether a failure warns.
-	defer s.healthChanged()
+	saved := false
+	defer func() {
+		if saved {
+			s.healthChanged()
+		}
+	}()
 	s.tickMu.Lock()
 	defer s.tickMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old := s.cfg
-	s.cfg = Config{Version: configVersion, Enabled: in.Enabled, Time: timeText, Targets: targets, OnlyWhenContent: in.OnlyWhenContent, Days: days, Branches: old.Branches}
-	now := s.opts.Now().In(s.loc())
+	nextCfg := Config{Version: configVersion, Enabled: in.Enabled, Time: timeText, Targets: targets, OnlyWhenContent: in.OnlyWhenContent, Days: days, Branches: old.Branches}
+	nextState := s.state
+	loc := s.loc()
+	now := s.opts.Now().In(loc)
 	switch {
-	case !s.cfg.Enabled:
-		s.state.NextPlan = nil
-	case !old.Enabled || old.Time != timeText || old.Days != days || s.state.NextPlan == nil:
-		next := s.nextAfter(now)
-		s.state.NextPlan = &next
+	case !nextCfg.Enabled:
+		nextState.NextPlan = nil
+	case !old.Enabled || old.Time != timeText || old.Days != days || nextState.NextPlan == nil:
+		next := nextAfterFor(nextCfg, loc, now)
+		nextState.NextPlan = &next
 	}
-	if err := s.persistLocked(); err != nil {
+	if err := s.persistLocked(nextCfg, nextState); err != nil {
 		return Settings{}, err
 	}
+	s.cfg = nextCfg
+	s.state = nextState
+	saved = true
 	// Return the same projection as GET without re-locking.
-	next := localPtr(s.state.NextPlan, s.loc())
+	next := localPtr(s.state.NextPlan, loc)
 	return Settings{
 		Enabled: s.cfg.Enabled, Time: s.cfg.Time, Targets: append([]string{}, s.cfg.Targets...),
-		OnlyWhenContent: s.cfg.OnlyWhenContent, Days: daysName(s.cfg.Days), Timezone: s.loc().String(),
-		NextPlan: next, LastSentPlan: localPtr(s.state.LastSentPlan, s.loc()),
-		LastSentAt: localPtr(s.state.LastSentAt, s.loc()), LastOK: s.state.LastOK,
+		OnlyWhenContent: s.cfg.OnlyWhenContent, Days: daysName(s.cfg.Days), Timezone: loc.String(),
+		NextPlan: next, LastSentPlan: localPtr(s.state.LastSentPlan, loc),
+		LastSentAt: localPtr(s.state.LastSentAt, loc), LastOK: s.state.LastOK,
 		LastError: s.state.LastError, LastSkipped: s.state.LastSkipped,
 		LastResults: append([]DeliveryState{}, s.state.LastResults...),
-		Missed:      localList(s.state.Missed, s.loc()),
+		Missed:      localList(s.state.Missed, loc),
 	}, nil
 }
 

@@ -494,13 +494,24 @@ func (s *Service) nextSlotLocked(c Cron, item Item, cursor time.Time) (nextSlot,
 // neither drop nor repeat it. One notice lists every item that missed rounds,
 // except items set not to notify.
 func (s *Service) markMissed(now time.Time) {
+	s.markMissedFor(now, "")
+}
+
+func (s *Service) markMissedFor(now time.Time, onlyItemID string) {
 	s.mu.Lock()
+	if s.closed || s.readOnly != "" {
+		s.mu.Unlock()
+		return
+	}
 	next := s.doc.clone()
 	changed := false
 	var starts []pendingStart
 	var lines []string
 	var added []string
 	for _, item := range next.Items {
+		if onlyItemID != "" && item.ID != onlyItemID {
+			continue
+		}
 		if !item.Enabled {
 			continue
 		}
@@ -592,9 +603,15 @@ func (s *Service) markMissed(now time.Time) {
 	if notice != nil {
 		s.publishLocked(*notice)
 	}
+	if len(starts) > 0 {
+		s.wg.Add(1)
+	}
 	s.mu.Unlock()
-	for _, p := range starts {
-		s.start(p.item, p.runID)
+	if len(starts) > 0 {
+		defer s.wg.Done()
+		for _, p := range starts {
+			s.start(p.item, p.runID)
+		}
 	}
 }
 
@@ -843,14 +860,24 @@ func (s *Service) reconcileUnknown(run Run) {
 		}
 		live, ast, sh, probeErr := s.observeRound(run)
 		if live == livenessUnknown {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return
+			}
 			failures++
 			if s.statusReadFailed(run, failures, probeErr) {
-				s.markMissed(s.opts.Now())
+				s.markMissedFor(s.opts.Now(), run.ItemID)
 				return
 			}
 			continue
 		}
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
 		cur, err := s.runByIDLocked(run.ID)
 		if err != nil || cur.Status != RunRunning || s.inflight[run.ItemID] != run.ID {
 			// Purged, finished elsewhere or superseded by another round. Delete
@@ -867,12 +894,17 @@ func (s *Service) reconcileUnknown(run Run) {
 		case livenessAlive:
 			// Retroactively record the missed slots; the held inflight slot
 			// makes the catch-up skip instead of starting a duplicate round.
-			s.markMissed(s.opts.Now())
+			s.markMissedFor(s.opts.Now(), run.ItemID)
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return
+			}
+			s.wg.Add(1)
+			s.mu.Unlock()
 			if run.TaskID != "" {
-				s.wg.Add(1)
 				go s.watchAgent(run.ID, run.TaskID)
 			} else {
-				s.wg.Add(1)
 				go s.watchShell(run.ID, run.TerminalID)
 			}
 		case livenessEnded:
@@ -884,10 +916,10 @@ func (s *Service) reconcileUnknown(run Run) {
 				s.finish(run.ID, status, summary, failure, s.opts.Now())
 			}
 			// The slot is free now; the latest missed slot is caught up once.
-			s.markMissed(s.opts.Now())
+			s.markMissedFor(s.opts.Now(), run.ItemID)
 		case livenessGone:
 			s.finish(run.ID, RunFailed, "", errors.New("重启后任务或终端记录已不存在"), s.opts.Now())
-			s.markMissed(s.opts.Now())
+			s.markMissedFor(s.opts.Now(), run.ItemID)
 		}
 		return
 	}

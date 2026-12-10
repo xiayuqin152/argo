@@ -360,4 +360,18 @@ extension TunnelWiringTests {
         XCTAssertTrue(source.contains("self.forwardTable.idleTimeout = mode.portForwardIdleTimeout"))
         XCTAssertTrue(source.contains("self.warmPool.updateConfig(self.warmPoolConfig(for: mode))"))
     }
+
+    func testEveryJoinCallForwardsOpenedRestBytes() throws {
+        let forward = try LoomSource.slice(source, from: "private func acceptForward(", to: "private func closeForward(")
+        XCTAssertTrue(forward.contains("self.join(local, opened.connection, toLocal: opened.rest,"),
+                      "acceptForward must pass opened.rest so initial remote server bytes are never lost")
+        let joinCalls = source.split(separator: "\n").map(String.init).filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return !trimmed.hasPrefix("//") && trimmed.contains(".join(") && !trimmed.contains("private func join(")
+        }
+        XCTAssertEqual(joinCalls.count, 4, "expected 4 stream join sites in Tunnel.swift")
+        for call in joinCalls {
+            XCTAssertTrue(call.contains("toLocal:"), "every Tunnel.join call must forward toLocal bytes: \(call)")
+        }
+    }
 }

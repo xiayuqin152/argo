@@ -106,3 +106,116 @@ func TestSessionUsageReadsOneSessionWithTheSamePricing(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionCacheRetriesAfterOpenFailureWithoutCachingZero(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 0000 permission check")
+	}
+
+	home := t.TempDir()
+	main := filepath.Join(home, "projects", "-w", sid+".jsonl")
+	writeLines(t, main, claudeLine("m1", 100, 10, 0, 0))
+	svc, err := New(Options{StateFile: filepath.Join(t.TempDir(), "s.json"), Homes: []Home{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Make transcript unreadable while preserving its (size, mtime).
+	if err := os.Chmod(main, 0000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(main, 0600) })
+
+	// First failed read must report the error and not cache (size, mtime).
+	got, err := svc.UsageOfFiles("claude", []string{main})
+	if err == nil {
+		t.Fatalf("first unreadable read: got nil error, usage=%+v", got)
+	}
+	if got.Total != 0 {
+		t.Fatalf("first unreadable read: got total=%d, want 0", got.Total)
+	}
+
+	// Second read while still unreadable must continue returning an error.
+	got, err = svc.UsageOfFiles("claude", []string{main})
+	if err == nil {
+		t.Fatalf("second unreadable read: got nil error (cached stale failure), usage=%+v", got)
+	}
+
+	// Restore read permission without changing size or mtime; next read must succeed.
+	if err := os.Chmod(main, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.UsageOfFiles("claude", []string{main})
+	if err != nil {
+		t.Fatalf("read after permission restored: %v", err)
+	}
+	if got.Input != 100 || got.Output != 10 || got.Requests != 1 || got.Total != 110 {
+		t.Fatalf("usage after recovery = %+v, want input=100 output=10 requests=1 total=110", got)
+	}
+
+	// Grow transcript, make it unreadable, fail once, then restore permissions:
+	// incremental read must resume from previous offset with no double-counting.
+	appendLines(t, main, claudeLine("m2", 50, 5, 0, 0))
+	if err := os.Chmod(main, 0000); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.UsageOfFiles("claude", []string{main})
+	if err == nil {
+		t.Fatalf("grown unreadable read: got nil error, usage=%+v", got)
+	}
+	if got.Input != 100 || got.Output != 10 || got.Requests != 1 {
+		t.Fatalf("grown unreadable read lost prior usage: %+v", got)
+	}
+
+	if err := os.Chmod(main, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.UsageOfFiles("claude", []string{main})
+	if err != nil {
+		t.Fatalf("grown read after recovery: %v", err)
+	}
+	if got.Input != 150 || got.Output != 15 || got.Requests != 2 || got.Total != 165 {
+		t.Fatalf("usage after incremental recovery = %+v, want input=150 output=15 requests=2 total=165", got)
+	}
+
+	// If the file is truncated after an error invalidated cached size to -1,
+	// checking against scanner.Offset() must reset and re-read from the start.
+	if err := os.Chmod(main, 0000); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.UsageOfFiles("claude", []string{main})
+	if err := os.Chmod(main, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, main, claudeLine("m3", 7, 3, 0, 0))
+	got, err = svc.UsageOfFiles("claude", []string{main})
+	if err != nil {
+		t.Fatalf("truncated read after failed poll: %v", err)
+	}
+	if got.Input != 7 || got.Output != 3 || got.Requests != 1 || got.Total != 10 {
+		t.Fatalf("usage after truncation = %+v, want input=7 output=3 requests=1 total=10", got)
+	}
+}
+
+func TestSessionCacheKeepsMalformedLineWarningAcrossPolls(t *testing.T) {
+	home := t.TempDir()
+	main := filepath.Join(home, "projects", "-w", sid+".jsonl")
+	writeLines(t, main,
+		`{"type":"assistant","usage":BROKEN`,
+		claudeLine("m1", 40, 6, 0, 0),
+	)
+	svc, err := New(Options{StateFile: filepath.Join(t.TempDir(), "s.json"), Homes: []Home{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		got, err := svc.UsageOfFiles("claude", []string{main})
+		if err == nil {
+			t.Fatalf("poll %d: expected malformed-line warning, got nil", attempt)
+		}
+		if got.Input != 40 || got.Output != 6 || got.Requests != 1 || got.Total != 46 {
+			t.Fatalf("poll %d: usage = %+v, want input=40 output=6 requests=1 total=46", attempt, got)
+		}
+	}
+}

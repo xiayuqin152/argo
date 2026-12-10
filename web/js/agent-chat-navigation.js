@@ -150,7 +150,7 @@ export class ChatNavigation {
   }
   rememberFocus() {
     const el = document.activeElement;
-    this.returnFocus = { el, start: el.selectionStart, end: el.selectionEnd };
+    this.returnFocus = el ? { el, start: el.selectionStart, end: el.selectionEnd } : null;
   }
   open(mode = 'search') {
     if (!this.chat.identity || this.chat.waiting) return;
@@ -168,6 +168,7 @@ export class ChatNavigation {
     this.cancel(); this.panel.hidden = true;
     if (this.el) this.el.hidden = true;
     this.searchBtn.setAttribute('aria-pressed', 'false'); this.outlineBtn.setAttribute('aria-pressed', 'false');
+    this.clearHighlights();
     if (restore) {
       const saved = this.returnFocus;
       if (saved?.el?.isConnected && (this.chat.el.contains(saved.el) || this.actions?.contains?.(saved.el))) {
@@ -180,9 +181,8 @@ export class ChatNavigation {
   reset() {
     this.close(); this.window.clear(); this.query.value = ''; this.mode = null; this.selected = null; this.hasPage = false; this.error = '';
     this.rows.replaceChildren(); this.rowsKey = ''; this.status.textContent = ''; this.status.dataset.error = 'false';
-    this.chat.list?.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
   }
-  cancel() { clearTimeout(this.timer); this.timer = null; this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; this.reading = this.paused = this.failedRead = null; this.error = ''; this.retryFocus?.(); this.retryFocus = null; }
+  cancel() { clearTimeout(this.timer); this.timer = null; this.controller?.abort(); this.controller = null; this.locateController?.abort(); this.locateController = null; this.seq++; this.loading = false; this.reading = this.paused = this.failedRead = null; this.error = ''; this.retryFocus?.(); this.retryFocus = null; }
   pause() {
     // A completed failure has no active read to pause; keep its manual recovery.
     if (this.failedRead) return;
@@ -266,8 +266,20 @@ export class ChatNavigation {
   }
   async select(item) {
     if (!item || this.loading) return;
+    this.locateController?.abort();
+    const ctl = new AbortController();
+    this.locateController = ctl;
+    const seq = this.seq;
+    const query = this.mode === 'search' ? this.query.value.trim() : '';
     this.selected = item; this.paint();
-    await this.chat.locateMessage(item, this.mode === 'search' ? this.query.value.trim() : '');
+    try {
+      await this.chat.locateMessage(item, query, {
+        signal: ctl.signal,
+        valid: () => !ctl.signal.aborted && seq === this.seq && !this.panel.hidden && sameItem(this.selected, item),
+      });
+    } finally {
+      if (this.locateController === ctl) this.locateController = null;
+    }
   }
   step(delta) {
     if (this.loading || this.panel.hidden) return;
@@ -277,12 +289,24 @@ export class ChatNavigation {
     if (delta < 0 && this.window.older) this.load('before', true);
     else if (delta > 0 && this.window.later) this.load('after', true);
   }
+  clearHighlights() {
+    const list = this.chat?.list;
+    if (!list?.querySelectorAll) return;
+    list.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
+    const parents = new Set();
+    list.querySelectorAll('mark[data-chat-find]').forEach((el) => {
+      if (el.parentNode) parents.add(el.parentNode);
+      el.replaceWith(el.textContent);
+    });
+    for (const parent of parents) parent.normalize?.();
+  }
   highlight(node, query) {
-    this.chat.list.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
-    this.chat.list.querySelectorAll('mark[data-chat-find]').forEach(el => el.replaceWith(el.textContent));
+    this.clearHighlights();
     node.classList.add('chat-location');
     if (!query) return;
-    const root = node.querySelector('.sv-text'), walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
+    const root = node.querySelector('.sv-text');
+    if (!root) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
     while (walker.nextNode()) texts.push(walker.currentNode);
     for (const text of texts) if (text.nodeValue.toLowerCase().includes(query.toLowerCase())) {
       const nodes = markedText(text.nodeValue, query);

@@ -6,8 +6,10 @@
 // chip's 「改发给」 moves it to another Agent. Web selections (B-05) use the
 // same chips through browser.js.
 import { cliLabel } from './util.js';
-import { api } from './api.js';
-import { app } from './state.js';
+import { apiFor } from './api.js';
+import { app, focusRef, stillFocused } from './state.js';
+import { activeHostID } from './host-client.js';
+import { navigationIntent } from './navigation.js';
 import { toast, toastError } from './ui.js';
 import { register, shortcutOf } from './commands.js';
 import { focusedPane, paneOf, terminalMenuExtras } from './terminals.js';
@@ -28,11 +30,14 @@ const sourceName = (p) => {
 
 // The user turn the selected output belongs to: the rail's native prompts
 // located in this buffer, the last one at or above the selection.
-async function turnFor(p, buffer, row) {
+async function turnFor(p, term, buffer, row) {
   if (buffer.type !== 'normal') return null; // a full-screen program: no prompt rows to anchor to
   let turns = p.rail?.turnsLoaded ? p.rail.turns : null;
   if (!turns) {
-    try { turns = normalizeUserTurns((await api.agent(p.agent.run))?.userTurns); } catch { return null; }
+    const run = p.agent?.run;
+    if (!run) return null;
+    try { turns = normalizeUserTurns((await apiFor(p.hostID || activeHostID()).agent(run))?.userTurns); } catch { return null; }
+    if (p.released || p.term !== term || term.buffer?.active !== buffer || p.agent?.run !== run) return null;
   }
   if (!turns.length) return null;
   const rows = locateTurns(turns, logicalLines(buffer), { cursorRow: buffer.baseY + buffer.cursorY });
@@ -43,16 +48,28 @@ export async function quoteSelection(p) {
   const term = p?.term;
   if (!term?.hasSelection()) { toast('先在终端里选中一段输出', 'warn'); return false; }
   const range = term.getSelectionPosition();
+  if (!range) { toast('先在终端里选中一段输出', 'warn'); return false; }
   const buffer = term.buffer.active;
   // Read the text before any await: the selection may change meanwhile.
   // xterm's own selection text already joins the rows it wrapped and skips
   // the continuation cell of a wide character and the empty cell a wide
   // character left at a row end (measured in e2e-input, U158).
   const raw = term.getSelection();
+  const focus = focusRef();
+  const intent = navigationIntent();
+  const ctx = app.ui.ctx;
   const target = p.agent && p.info.alive !== false ? p : codeReferenceTarget();
   if (!target) { toast('当前上下文没有可见的 Agent；先打开一个 Agent 再引用', 'warn'); return false; }
-  const turn = p.agent ? await turnFor(p, buffer, Math.min(range.start.y, range.end.y)) : null;
-  const r = terminalQuote(raw, { agent: sourceName(p), turn });
+  if ((target.hostID && target.hostID !== focus.hostID) || (target.ws && target.ws !== focus.wsID)) {
+    toast('引用要放进当前主机和工作区可见的 Agent 输入框', 'warn');
+    return false;
+  }
+  const agent = sourceName(p);
+  const turn = p.agent ? await turnFor(p, term, buffer, Math.min(range.start.y, range.end.y)) : null;
+  if (!intent() || !stillFocused(focus) || app.ui.ctx !== ctx || p.released || p.term !== term || target.released || target.info?.alive === false || !target.agent || paneOf(target.id, focus.hostID) !== target) {
+    return false;
+  }
+  const r = terminalQuote(raw, { agent, turn });
   if (r.error) { toast(r.error, 'warn'); return false; }
   return addQuote(target.id, r.quote);
 }
@@ -82,14 +99,27 @@ terminalMenuExtras.push((p, selection) => (selection ? { label: '引用给 Agent
 // workspace can be picked. Only the composer gets it.
 const PEEK_BYTES = 1 << 20; // the peek's own bound
 export async function quotePath(file) {
+  const focus = focusRef();
+  const intent = navigationIntent();
+  if ((file?.hostID && file.hostID !== focus.hostID) || (file?.ws && file.ws !== focus.wsID)) {
+    toast('引用要放进当前主机和工作区可见的 Agent 输入框', 'warn');
+    return false;
+  }
+  const current = () => intent() && stillFocused(focus);
   let w;
   try {
     const r = await readRange(file, PEEK_BYTES);
+    if (!current()) return false;
     if (r.binary) { toast('二进制文件不能引用', 'warn'); return false; }
     w = peekWindow(lines(r), file.line, r.complete);
-  } catch (e) { toastError('读取文件失败：', e); return false; }
+  } catch (e) {
+    if (!current()) return false;
+    toastError('读取文件失败：', e);
+    return false;
+  }
+  if (!current()) return false;
   if (w.problem) { toast(w.problem, 'warn'); return false; }
-  const src = paneOf(file.terminal);
+  const src = file.terminal ? paneOf(file.terminal, focus.hostID) : null;
   const q = pathQuote({ path: file.path, line: file.line, lines: w.lines, agent: src?.agent ? sourceName(src) : '' });
   if (q.error) { toast(q.error, 'warn'); return false; }
   return chooseQuoteTarget(q.quote, { ctx: file.ctx || app.ui.ctx, prefer: src?.agent ? src.id : '' }).length > 0;

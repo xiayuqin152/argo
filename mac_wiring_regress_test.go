@@ -87,7 +87,7 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 	// F1: the successful remote pass runs the page-dependent work itself, and a
 	// new pass starts from a clean delivery state.
 	hs := readMacSource(t, hostSession)
-	remote := sectionFrom(t, hostSession, hs, "private func runRemote(seq: Int) async {", 130)
+	remote := sectionFrom(t, hostSession, hs, "private func runRemote(seq: Int) async {", 150)
 	requireContains(t, hostSession, remote, "applyReady(ready.connected(")
 	connect := sectionFrom(t, hostSession, hs, "private func connect(manual: Bool) {", 30)
 	requireContains(t, hostSession, connect, "ready.beginConnect()")

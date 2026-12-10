@@ -413,6 +413,11 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 			if resp, next, gone = s.searchWatched(conn, req); gone {
 				return
 			}
+		case req.Op == "input", req.Op == "input-agent":
+			var gone bool
+			if resp, next, gone = s.inputWatched(conn, req); gone {
+				return
+			}
 		case req.Op == "create" || req.Op == "create-await-viewer":
 			resp = s.createRequest(req, peer)
 		default:
@@ -571,31 +576,8 @@ func (s *Server) request(req Request) Response {
 		}
 		screen := t.screen()
 		return s.observationResponse(Response{OK: true, Screen: &screen})
-	case "input":
-		t, err := s.lookup(req.ID)
-		if err != nil {
-			return errResponse(err)
-		}
-		user := req.User == nil || *req.User
-		var inputErr error
-		if user {
-			inputErr = t.input(req.Data)
-		} else {
-			inputErr = t.inputAuto(req.Data)
-		}
-		if inputErr != nil {
-			return errResponse(inputErr)
-		}
-		return Response{OK: true}
-	case "input-agent":
-		t, err := s.lookup(req.ID)
-		if err != nil {
-			return errResponse(err)
-		}
-		if err := t.inputAgent(req.Run, req.Launch, req.Data, req.User == nil || *req.User); err != nil {
-			return errResponse(err)
-		}
-		return Response{OK: true}
+	case "input", "input-agent":
+		return s.inputRequest(context.Background(), req)
 	case "resize":
 		t, err := s.lookup(req.ID)
 		if err != nil {
@@ -1178,10 +1160,13 @@ type terminal struct {
 	// lock: it must never wait for input while holding the trust observer lock.
 	// inputMu makes each nonblocking part atomic with handoff. Poll waits hold
 	// neither inputMu nor mu, so handoff can cancel a pending paste.
-	writeMu      sync.Mutex
+	writeMu      writeLock
 	inputMu      sync.Mutex
 	inputHandoff uint64 // guarded by inputMu; changes only at Agent → shell
 	userInput    atomic.Bool
+	interruptSeq atomic.Uint64
+	interruptMu  sync.Mutex
+	interruptCh  chan struct{}
 	inq          chan queuedInput // input of attached clients, written by inputLoop
 	startupStage int              // 0 none, 1 Down sent, 2 Enter sent
 	trust        *trustObserver
@@ -1191,11 +1176,74 @@ type terminal struct {
 	screenState  terminalScreen
 }
 
+// writeLock is a zero-value-usable cap-1 semaphore preserving Lock, TryLock,
+// and Unlock while letting context-aware writers cancel on disconnect or exit.
+type writeLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *writeLock) init() chan struct{} {
+	l.once.Do(func() {
+		l.ch = make(chan struct{}, 1)
+	})
+	return l.ch
+}
+
+func (l *writeLock) Lock() {
+	l.init() <- struct{}{}
+}
+
+func (l *writeLock) TryLock() bool {
+	select {
+	case l.init() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *writeLock) LockContext(ctx context.Context, exited <-chan struct{}) error {
+	ch := l.init()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-exited:
+		return errTerminalExited
+	default:
+	}
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	select {
+	case ch <- struct{}{}:
+		return nil
+	case <-exited:
+		return errTerminalExited
+	case <-done:
+		return ctx.Err()
+	}
+}
+
+func (l *writeLock) Unlock() {
+	<-l.init()
+}
+
+type ctxInputSession interface {
+	WriteInputContext(ctx context.Context, t *terminal, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error
+}
+
 var (
 	errTerminalExited    = errors.New("terminal has exited")
 	errInputAlreadyStart = errors.New("terminal input already started")
 	errStartupStage      = errors.New("startup trust stage mismatch")
 	errSnapshotStale     = errors.New("startup trust snapshot changed")
+	errInputStalled      = errors.New("terminal input stalled")
+	errInputInterrupted  = errors.New("terminal input interrupted")
 )
 
 // info is the terminal with its current working directory: while the
@@ -1699,6 +1747,86 @@ type queuedInput struct {
 	data    []byte
 	user    bool
 	handoff uint64
+	intSeq  uint64
+}
+
+// inputWatched runs an input or input-agent RPC while watching its connection,
+// so a client that disconnects (e.g. RPC deadline expiry) cancels any stalled
+// multi-chunk Agent write instead of holding writeMu indefinitely.
+func (s *Server) inputWatched(conn net.Conn, req Request) (resp Response, next []byte, gone bool) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type peek struct {
+		b   []byte
+		err error
+	}
+	watched := make(chan peek, 1)
+	go func() {
+		var b [1]byte
+		n, err := conn.Read(b[:])
+		if n == 0 && err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			cancel()
+		}
+		watched <- peek{b[:n], err}
+	}()
+	resp = s.inputRequest(ctx, req)
+	conn.SetReadDeadline(time.Now())
+	p := <-watched
+	conn.SetReadDeadline(time.Time{})
+	if len(p.b) > 0 {
+		return resp, p.b, false
+	}
+	return resp, nil, p.err != nil && !errors.Is(p.err, os.ErrDeadlineExceeded)
+}
+
+func (s *Server) inputRequest(ctx context.Context, req Request) Response {
+	t, err := s.lookup(req.ID)
+	if err != nil {
+		return errResponse(err)
+	}
+	user := req.User == nil || *req.User
+	var inputErr error
+	switch req.Op {
+	case "input":
+		if user {
+			inputErr = t.inputContext(ctx, req.Data)
+		} else {
+			inputErr = t.inputAutoContext(ctx, req.Data)
+		}
+	case "input-agent":
+		inputErr = t.inputAgentContext(ctx, req.Run, req.Launch, req.Data, user)
+	default:
+		return errResponse(fmt.Errorf("unknown op %q", req.Op))
+	}
+	if inputErr != nil {
+		return errResponse(inputErr)
+	}
+	return Response{OK: true}
+}
+
+func isInterruptInput(data []byte) bool {
+	return len(data) == 1 && (data[0] == 0x03 || data[0] == 0x1c || data[0] == 0x1b)
+}
+
+func (t *terminal) interruptSignal() (uint64, <-chan struct{}) {
+	t.interruptMu.Lock()
+	if t.interruptCh == nil {
+		t.interruptCh = make(chan struct{})
+	}
+	seq := t.interruptSeq.Load()
+	ch := t.interruptCh
+	t.interruptMu.Unlock()
+	return seq, ch
+}
+
+func (t *terminal) signalInterrupt() {
+	t.interruptMu.Lock()
+	t.interruptSeq.Add(1)
+	if t.interruptCh != nil {
+		close(t.interruptCh)
+		t.interruptCh = make(chan struct{})
+	}
+	t.interruptMu.Unlock()
 }
 
 // enqueueInput hands a client's input frame to inputLoop and returns at once,
@@ -1714,8 +1842,12 @@ func (t *terminal) enqueueInput(data []byte, user bool) {
 		t.userInput.Store(true)
 	}
 	t.inputMu.Unlock()
+	if isInterruptInput(data) {
+		t.signalInterrupt()
+	}
+	intSeq := t.interruptSeq.Load()
 	select {
-	case t.inq <- queuedInput{data: data, user: user, handoff: handoff}:
+	case t.inq <- queuedInput{data: data, user: user, handoff: handoff, intSeq: intSeq}:
 	case <-t.exited:
 	}
 }
@@ -1724,7 +1856,7 @@ func (t *terminal) inputLoop() {
 	for {
 		select {
 		case in := <-t.inq:
-			t.writeInputAt(in.data, in.user, in.handoff, nil)
+			t.writeInputAtContext(context.Background(), in.data, in.user, in.handoff, in.intSeq, nil)
 		case <-t.exited:
 			return
 		}
@@ -1732,20 +1864,53 @@ func (t *terminal) inputLoop() {
 }
 
 func (t *terminal) input(data []byte) error {
-	return t.writeInput(data, true, nil)
+	return t.inputContext(context.Background(), data)
+}
+
+func (t *terminal) inputContext(ctx context.Context, data []byte) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if isInterruptInput(data) {
+		t.signalInterrupt()
+	}
+	return t.writeInputContext(ctx, data, true, nil)
 }
 
 // inputAuto is terminal-generated input (DA/DSR/color replies from the real
 // xterm viewer). It reaches the CLI but does not count as a user/model
 // interaction and never cancels the startup trust protocol.
 func (t *terminal) inputAuto(data []byte) error {
-	return t.writeInput(data, false, nil)
+	return t.inputAutoContext(context.Background(), data)
+}
+
+func (t *terminal) inputAutoContext(ctx context.Context, data []byte) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if isInterruptInput(data) {
+		t.signalInterrupt()
+	}
+	return t.writeInputContext(ctx, data, false, nil)
 }
 
 // inputAgent binds every partial write to the captured launch. PID/start
 // alone is insufficient: exec'ing the shell retains both.
 func (t *terminal) inputAgent(run, launch string, data []byte, user bool) error {
-	return t.writeInput(data, user, func() error {
+	return t.inputAgentContext(context.Background(), run, launch, data, user)
+}
+
+func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, data []byte, user bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	check := func() error {
 		var current struct {
 			Run    string `json:"run"`
 			Launch string `json:"launch"`
@@ -1754,20 +1919,41 @@ func (t *terminal) inputAgent(run, launch string, data []byte, user bool) error 
 			return errTerminalIdentityChanged
 		}
 		return nil
-	})
+	}
+	if isInterruptInput(data) {
+		t.mu.Lock()
+		valid := check() == nil
+		t.mu.Unlock()
+		if valid {
+			t.signalInterrupt()
+		}
+	}
+	return t.writeInputContext(ctx, data, user, check)
 }
 
 func (t *terminal) writeInput(data []byte, user bool, check func() error) error {
+	return t.writeInputContext(context.Background(), data, user, check)
+}
+
+func (t *terminal) writeInputContext(ctx context.Context, data []byte, user bool, check func() error) error {
 	t.inputMu.Lock()
 	handoff := t.inputHandoff
 	t.inputMu.Unlock()
-	return t.writeInputAt(data, user, handoff, check)
+	startIntSeq := t.interruptSeq.Load()
+	return t.writeInputAtContext(ctx, data, user, handoff, startIntSeq, check)
 }
 
 func (t *terminal) writeInputAt(data []byte, user bool, handoff uint64, check func() error) error {
+	return t.writeInputAtContext(context.Background(), data, user, handoff, t.interruptSeq.Load(), check)
+}
+
+func (t *terminal) writeInputAtContext(ctx context.Context, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error {
 	sess := t.session()
 	if sess == nil {
 		return errTerminalExited
+	}
+	if cs, ok := sess.(ctxInputSession); ok {
+		return cs.WriteInputContext(ctx, t, data, user, handoff, startIntSeq, check)
 	}
 	return sess.WriteInput(t, data, user, handoff, check)
 }

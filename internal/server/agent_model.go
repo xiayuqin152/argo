@@ -94,7 +94,16 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	since := time.Now().Add(-time.Millisecond) // the transcript stamps milliseconds
-	deliverRes, err := s.Deliver(run, "/model "+id, DeliverOptions{Submit: true, Source: "model", When: "now", Target: target, User: true})
+	deliverRes, err := s.Deliver(run, "/model "+id, DeliverOptions{
+		Submit:        true,
+		Source:        "model",
+		When:          "now",
+		Target:        target,
+		User:          true,
+		RefuseWorking: true,
+		CheckDraft:    true,
+		KeepHold:      true,
+	})
 	if err != nil {
 		queueFail(w, err)
 		return
@@ -113,8 +122,8 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 	}
 	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
 		return providers.ClaudeLocalCommandAfter(m, since)
-	}, func() (string, bool) {
-		return s.confirmClaudeModelSwitch(termID, run, target)
+	}, func(allowConfirm bool) (string, bool) {
+		return s.confirmClaudeModelSwitch(termID, run, target, allowConfirm)
 	})
 	if cancelled {
 		return
@@ -225,8 +234,8 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 	}
 	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
 		return providers.ClaudeLocalCommandAfterPath(transcriptPath, since)
-	}, func() (string, bool) {
-		return s.confirmClaudeModelSwitch(termID, "", body.Target)
+	}, func(allowConfirm bool) (string, bool) {
+		return s.confirmClaudeModelSwitch(termID, "", body.Target, allowConfirm)
 	})
 	if cancelled {
 		return
@@ -301,9 +310,10 @@ func writeTerminalModelInputErr(w http.ResponseWriter, err error) {
 // confirmClaudeModelSwitch checks whether Claude Code opened its mid-session
 // "Switch model?" cache-invalidation dialog after `/model <id>` was submitted,
 // and confirms the focused "Yes, switch to <model>" option with a single Enter
-// under lockSubmit. PreModelSwitch hook asks and billing consent prompts are
-// never auto-confirmed; instead they fail fast with a clear message.
-func (s *Server) confirmClaudeModelSwitch(termID, run string, target *terminalAgentIdentity) (blockedMsg string, confirmed bool) {
+// under lockSubmit when allowConfirm is true. PreModelSwitch hook asks and
+// billing consent prompts are never auto-confirmed; instead they fail fast
+// with a clear message both before and after cache confirmation.
+func (s *Server) confirmClaudeModelSwitch(termID, run string, target *terminalAgentIdentity, allowConfirm bool) (blockedMsg string, confirmed bool) {
 	if s == nil || s.PTY == nil || termID == "" {
 		return "", false
 	}
@@ -317,6 +327,9 @@ func (s *Server) confirmClaudeModelSwitch(termID, run string, target *terminalAg
 	case providers.ModelSwitchPromptConsent:
 		return "目标模型需要确认计费或额度授权，请在终端中完成确认", false
 	case providers.ModelSwitchPromptConfirmCache:
+		if !allowConfirm {
+			return "", false
+		}
 	default:
 		return "", false
 	}
@@ -329,6 +342,12 @@ func (s *Server) confirmClaudeModelSwitch(termID, run string, target *terminalAg
 	if run != "" {
 		if a := agentOf(info); a == nil || a.Run != run {
 			return "", false
+		}
+		if target != nil {
+			cur, merr := store.Manifest(run)
+			if merr != nil || !target.Matches(managedOrigin(cur)) {
+				return "", false
+			}
 		}
 	} else if target != nil {
 		uEngine, _, _, liveOrigin, _ := chatLiveUnmanagedIdentity(s, info)
@@ -365,7 +384,7 @@ func (s *Server) confirmClaudeModelSwitch(termID, run string, target *terminalAg
 	return "", true
 }
 
-func waitClaudeModelOutput(r *http.Request, poll func() (string, bool), confirm func() (string, bool)) (out string, ok bool, cancelled bool) {
+func waitClaudeModelOutput(r *http.Request, poll func() (string, bool), confirm func(allowConfirm bool) (string, bool)) (out string, ok bool, cancelled bool) {
 	deadline := time.Now().Add(modelSwitchWait)
 	var timer *time.Timer
 	defer func() {
@@ -378,8 +397,8 @@ func waitClaudeModelOutput(r *http.Request, poll func() (string, bool), confirm 
 		if out, ok := poll(); ok {
 			return out, true, false
 		}
-		if !confirmed && confirm != nil {
-			if blockedMsg, didConfirm := confirm(); blockedMsg != "" {
+		if confirm != nil {
+			if blockedMsg, didConfirm := confirm(!confirmed); blockedMsg != "" {
 				return blockedMsg, true, false
 			} else if didConfirm {
 				confirmed = true

@@ -233,7 +233,7 @@ function channel(socketPath, request, receive, closed) {
 class PtydCommandSource {
   constructor(socketPath) {
     this.socketPath = socketPath;
-    this.sockets = new Set(); this.terminals = new Map(); this.timers = new Set();
+    this.sockets = new Set(); this.terminals = new Map(); this.known = new Set(); this.timers = new Set();
     this.stopped = false; this.delay = 500;
     this.listing = false; this.listPending = false;
   }
@@ -256,7 +256,7 @@ class PtydCommandSource {
       if (event.type === 'created' || event.type === 'agent-released') this.list();
       if (event.type === 'removed') {
         const old = this.terminals.get(event.id);
-        this.terminals.delete(event.id); old?.destroy();
+        this.terminals.delete(event.id); this.known.delete(event.id); old?.destroy();
         this.handlers.onRemove(event.id);
       }
     }, (error) => {
@@ -283,11 +283,13 @@ class PtydCommandSource {
     const socket = this.open({ op: 'list' }, (_, event) => {
       const eligible = (event.terminals || []).filter((t) => !t.agent);
       const ids = new Set(eligible.map((t) => t.id));
-      for (const [id, old] of this.terminals) if (!ids.has(id)) {
-        this.terminals.delete(id); old.destroy(); this.handlers.onRemove(id);
+      for (const id of [...this.known]) if (!ids.has(id)) {
+        const old = this.terminals.get(id);
+        this.terminals.delete(id); this.known.delete(id); old?.destroy();
+        this.handlers.onRemove(id);
       }
       for (const info of eligible) {
-        if (!this.terminals.has(info.id)) this.attach(info);
+        if (!this.stopped && !this.terminals.has(info.id)) this.attach(info);
       }
       socket.destroy();
     }, (error) => {
@@ -306,12 +308,13 @@ class PtydCommandSource {
       if (this.connected) this.later(() => this.list(), 1000);
     });
     this.terminals.set(info.id, socket);
+    this.known.add(info.id);
   }
   dispose() {
     this.stopped = true;
     for (const timer of this.timers) clearTimeout(timer);
     for (const socket of this.sockets) socket.destroy();
-    this.sockets.clear(); this.terminals.clear(); this.timers.clear();
+    this.sockets.clear(); this.terminals.clear(); this.known.clear(); this.timers.clear();
   }
 }
 

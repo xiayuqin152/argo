@@ -357,6 +357,7 @@ type runQueue struct {
 	hub    *queueHub  // back-reference for summary/teams cache invalidation on writes
 	mu     sync.Mutex // serializes changes and deliveries of the run
 	users  int        // protected by queueHub.mu, includes callers waiting on mu
+	gen    uint64     // protected by queueHub.mu; bumped on acquire/release to prevent stale-snapshot eviction
 	loaded bool
 	doc    queueDoc
 	// interrupting is set (under mu) while an 「打断并发送」 waits for the
@@ -408,6 +409,7 @@ type queueHub struct {
 	s      *Server
 	mu     sync.Mutex
 	runs   map[string]*runQueue
+	gen    uint64 // monotonic touch sequence for runs, protected by mu
 	kickCh chan string
 	stop   chan struct{}
 	untext func()
@@ -613,6 +615,8 @@ func (h *queueHub) getContextChecked(ctx context.Context, run string, manifestKn
 		q = &runQueue{hub: h}
 		h.runs[run] = q
 	}
+	h.gen++
+	q.gen = h.gen
 	q.users++
 	h.mu.Unlock()
 	q.mu.Lock()
@@ -647,7 +651,10 @@ func (h *queueHub) release(run string, q *runQueue) {
 	q.users--
 	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.codexClearedSession == "" {
 		delete(h.runs, run)
+		return
 	}
+	h.gen++
+	q.gen = h.gen
 }
 
 func isCodexClearCommand(text string) bool {
@@ -845,26 +852,37 @@ func indexOf(items []queueItem, id string) int {
 	return -1
 }
 
+// queueAgentTerminals lists live agent terminals for deliverAll; replaceable
+// in tests to deterministically exercise concurrent launch/eviction races.
+var queueAgentTerminals = func(s *Server) (map[string]ptyd.Info, error) {
+	return s.agentTerminals()
+}
+
 // deliverAll is one pass of the delivery loop.
 func (h *queueHub) deliverAll() {
 	// Not under h.mu: a run's lock is held across a paste and its Enter.
 	h.mu.Lock()
 	empty := len(h.runs) == 0
+	snapGen := h.gen
 	h.mu.Unlock()
 	if empty {
 		return
 	}
-	terms, err := h.s.agentTerminals()
+	terms, err := queueAgentTerminals(h.s)
 	if err != nil {
 		return
 	}
 	h.mu.Lock()
 	all := make(map[string]*runQueue, len(h.runs))
 	for run, q := range h.runs {
-		if _, ok := terms[run]; !ok && q.users == 0 {
-			// The disk remains the source of truth for historical queues. An
-			// active caller pins its lock until it has saved its changes.
-			delete(h.runs, run)
+		if _, ok := terms[run]; !ok {
+			if q.users == 0 && q.gen <= snapGen {
+				// The disk remains the source of truth for historical queues. An
+				// active caller pins its lock until it has saved its changes, and
+				// any run touched after snapGen may belong to a terminal created
+				// concurrently with agentTerminals().
+				delete(h.runs, run)
+			}
 			continue
 		}
 		all[run] = q
@@ -1004,7 +1022,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 		if it.Pasted != nil {
 			// Its text waits in the input box: nothing goes in behind it
 			// until the transcript shows the user sent it.
-			sent, edited, changed := q.pastedSent(run)
+			sent, edited, changed, freshRev, loading := q.pastedSent(run)
 			if q.interrupting || q.starting || q.switchingModel || !q.doc.HeldAt.IsZero() {
 				return n, nil
 			}
@@ -1020,11 +1038,15 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 				continue
 			}
 			if sent {
-				if err := q.pastedOut(run, it, edited); err != nil {
+				var mark *target
+				if loading || (freshRev != "" && freshRev != t.rev) {
+					mark = &t
+				}
+				if err := q.pastedOut(run, it, edited, mark); err != nil {
 					return n, err
 				}
 				n++
-				continue
+				break
 			}
 			beforePlaceholder := it.Pasted.Placeholder
 			h.notePlaceholder(t, &q.doc.Items[curIdx])
@@ -1285,6 +1307,16 @@ type DeliverOptions struct {
 	// messages go first (AG-04, userFirst): the check runs under the run's
 	// queue lock right before the write and fails with errUserFirst.
 	UserFirst bool
+	// RefuseWorking refuses When:"now" while the Agent is actively running a
+	// turn (state.Working, q.starting, justSubmitted, or live running screen),
+	// while keeping state.Done and state.Error allowed.
+	RefuseWorking bool
+	// CheckDraft runs draftHold under lockSubmit even when When:"now" so
+	// immediate slash commands like /model never append onto an unsent draft.
+	CheckDraft bool
+	// KeepHold prevents User:true from releasing a HeldAt interrupt hold so
+	// out-of-band commands like /model do not unblock held queued messages.
+	KeepHold bool
 }
 
 // DeliverResult says what Deliver did.
@@ -1410,6 +1442,9 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	if err != nil {
 		return DeliverResult{}, markNotSent(err)
 	}
+	if opt.RefuseWorking && s.agents != nil {
+		s.agents.refreshRev(run)
+	}
 	t, err := h.targetOf(run, terms)
 	if !opt.NotBefore.IsZero() {
 		// Scheduled: kept whatever the terminal does now; at its time the
@@ -1482,14 +1517,20 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	nativeChanged := false
 	q.mu.Lock()
 	if q.switchingModel {
+		if interrupted {
+			q.interrupting = false
+		}
 		q.mu.Unlock()
+		if interrupted {
+			h.kick(run)
+		}
 		return DeliverResult{}, preWrite(errHeld{modelSwitchHold})
 	}
 	h.maybeClearTimedOutStarting(q, t)
 	// The user's own message after 「打断」 is the user talking again: the
 	// held messages go first, in order, under the usual rules.
 	held := q.doc
-	if opt.User {
+	if opt.User && !opt.KeepHold {
 		q.releaseHold(t)
 	}
 	if interrupted {
@@ -1534,6 +1575,19 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return DeliverResult{}, preWrite(errUserFirst{why})
 			}
 		}
+		if opt.When == "now" {
+			if q.interrupting {
+				return DeliverResult{}, preWrite(errHeld{"「打断并发送」还在进行，稍后再试"})
+			}
+			if opt.RefuseWorking {
+				switch {
+				case q.starting:
+					return DeliverResult{}, preWrite(errHeld{"Agent 正在启动，稍后再切换模型"})
+				case t.view.State == state.Working || justSubmitted(q.doc, t, time.Now()):
+					return DeliverResult{}, preWrite(errHeld{"Agent 正在运行，等这一轮结束后再切换模型"})
+				}
+			}
+		}
 		note := ""
 		if opt.When == "steer" {
 			if t.hold != "" {
@@ -1560,8 +1614,8 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		// directly into an open input box holding a user draft (while dialogs
 		// and running turns still hold it via ComposerInputOpen).
 		now := time.Now()
-		pasteWhileWorking := opt.When == "auto" && !opt.Submit && t.hold == "" && t.view.State == state.Working && nextLive(q.doc.Items) < 0 && dialogsVisible(run)
-		pasteNoHookReady := opt.When == "auto" && !opt.Submit && noHooks(t.engine) && t.prompt != "" && t.hold == "" && q.doc.HeldAt.IsZero() && (t.view.State == state.Done || t.view.State == state.Working) && nextLive(q.doc.Items) < 0 && !justSubmitted(q.doc, t, now) && h.promptWaitFor(t, false, true) == ""
+		pasteWhileWorking := opt.When == "auto" && !opt.Submit && !q.interrupting && t.hold == "" && t.view.State == state.Working && nextLive(q.doc.Items) < 0 && dialogsVisible(run)
+		pasteNoHookReady := opt.When == "auto" && !opt.Submit && !q.interrupting && noHooks(t.engine) && t.prompt != "" && t.hold == "" && q.doc.HeldAt.IsZero() && (t.view.State == state.Done || t.view.State == state.Working) && nextLive(q.doc.Items) < 0 && !justSubmitted(q.doc, t, now) && h.promptWaitFor(t, false, true) == ""
 		pasteAttachment := false
 		if opt.When == "auto" && !opt.Submit && opt.User && (opt.Source == "paste-image" || opt.Source == "drop") && t.hold == "" && !q.starting && !q.interrupting && q.doc.HeldAt.IsZero() && q.pastedHead() == nil && q.nativeUnknownHold() == "" && !hasLivePaste(q.doc.Items) {
 			if noHooks(t.engine) {
@@ -1582,7 +1636,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			!justSubmitted(q.doc, t, now) && t.view.State == state.Error && h.errorChatPromptIdle(t)
 		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || pasteAttachment || resumeFromError ||
 			(opt.When == "auto" && opt.User && opt.Source == "chat" && deadHold) ||
-			(opt.When == "auto" && nextLive(q.doc.Items) < 0 && (deadHold || (!q.starting && autoHold(t, q.doc, now) == "")))
+			(opt.When == "auto" && nextLive(q.doc.Items) < 0 && (deadHold || (!q.starting && !q.interrupting && autoHold(t, q.doc, now) == "")))
 		if !opt.User && opt.When != "now" && h.automaticPageHold(t, it) != "" {
 			direct = false
 		}
@@ -1612,7 +1666,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			if persistPTY {
 				preOffset, hasPreOffset = t.preWriteTranscriptEOF()
 			}
-			if err := h.writePTY(q, t, it, persistPTY, opt.When != "now" && opt.Submit); err != nil {
+			if err := h.writePTYWith(q, t, it, persistPTY, (opt.When != "now" || opt.CheckDraft) && opt.Submit, opt.RefuseWorking); err != nil {
 				if err == errPasted {
 					p := cloneQueueItem(*q.pastedHead())
 					return DeliverResult{Pasted: true, Item: &p, Note: errPasted.msg, Queue: h.view(run, q, t)}, nil
@@ -1814,17 +1868,28 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 		q.mu.Unlock()
 		return t, false, markNotSent(errHeld{"上一条「打断并发送」还在进行，稍后再试"})
 	}
-	if t.view.State != state.Working || h.s.composerIdle(t.info.ID, m.Profile) {
+	if t.view.State != state.Working {
+		q.mu.Unlock()
+		return t, false, nil
+	}
+	unlockSubmit := func() {}
+	if t.info.ID != "" {
+		unlockSubmit = h.s.lockSubmit(t.info.ID)
+	}
+	if h.s.composerIdle(t.info.ID, m.Profile) {
+		unlockSubmit()
 		q.mu.Unlock()
 		return t, false, nil
 	}
 	// Esc on a permission dialog declines the tool call (BG86-01).
 	if h.permissionShown(t) {
+		unlockSubmit()
 		q.mu.Unlock()
 		return t, false, markNotSent(errDialog)
 	}
 	q.interrupting = true
 	err = h.s.writeAgentInput(t.info, []byte(key), true)
+	unlockSubmit()
 	q.mu.Unlock()
 	fail := func(err error) (target, bool, error) {
 		q.mu.Lock()

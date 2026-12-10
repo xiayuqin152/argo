@@ -1032,7 +1032,11 @@ bus.on('editor-show', ({ ctx, root } = {}) => {
 bus.on('editor-layout', applyLayout);
 bus.on('open-agent', (run) => agents.openDrawer(run));
 bus.on('toggle-code', (force) => toggleCode(force));
-bus.on('right-panel', () => { applyLayout(); code.show(); });
+bus.on('right-panel', (mode) => {
+  if ((mode ?? files.rightPanel()) !== 'editor' && app.ui.codeFocused) clearCodeFocus();
+  applyLayout();
+  code.show();
+});
 bus.on('toggle-code-focus', (force) => toggleCodeFocus(force));
 bus.on('choose-focus', (id) => {
   const ws = app.workspaces.find((w) => w.id === (id || app.wsId));
@@ -1204,12 +1208,24 @@ function showAuth() {
 
 function toggleCode(force) {
   if (!hasCap(CAP.editor) || !ensureEditorTabs(app.ws)) return false;
-  // In focus mode the editor is already the whole content area: Mod+B exits
-  // focus and restores the exact pre-focus visibility instead of applying a
-  // second, ambiguous hide/show toggle.
-  if (app.ui.codeFocused) return setCodeFocus(false);
+  const hiddenBefore = app.ui.codeHidden || files.rightPanel() !== 'editor';
+  if (app.ui.codeFocused) {
+    if (hiddenBefore) {
+      clearCodeFocus();
+    } else if (force === true) {
+      applyLayout();
+      emitCodeVisibility(true);
+      code.show();
+      return true;
+    } else {
+      // In focus mode the editor is already the whole content area: Mod+B exits
+      // focus and restores the exact pre-focus visibility instead of applying a
+      // second, ambiguous hide/show toggle.
+      return setCodeFocus(false);
+    }
+  }
   app.editorChosen = true; app.ui.codeNarrowAuto = false;
-  const show = force === undefined ? (app.ui.codeHidden || files.rightPanel() !== 'editor') : !!force;
+  const show = force === undefined ? (hiddenBefore || app.ui.codeHidden || files.rightPanel() !== 'editor') : !!force;
   files.setRightPanel(show ? 'editor' : 'none');
   app.ui.codeHidden = !show;
   saveUiNow();
@@ -1224,15 +1240,26 @@ function toggleCode(force) {
 // their persisted values are never rewritten. The pre-focus codeHidden and
 // sidebarHidden values are restored on exit.
 let codeFocusReturn = null;
+function clearCodeFocus() {
+  const restore = app.ui.codeFocusRestore;
+  codeFocusReturn = null;
+  app.ui.codeFocusRestore = null;
+  app.ui.codeFocused = false;
+  if (restore?.codeHidden !== undefined) app.ui.codeHidden = restore.codeHidden;
+  if (restore?.sidebarHidden !== undefined) app.ui.sidebarHidden = restore.sidebarHidden;
+  saveUiNow();
+  bus.emit('code-focus', false);
+}
 function setCodeFocus(on) {
   on = !!on;
   if (on && !hasCap(CAP.editor)) return false;
+  if (on && app.ui.codeFocused && (files.rightPanel() !== 'editor' || app.ui.codeHidden)) clearCodeFocus();
   if (on === !!app.ui.codeFocused) { bus.emit('code-focus', on); return true; }
   if (on) {
     if (!ensureEditorTabs(app.ws)) return false;
     if (settings.settingsOpen()) settings.closeSettings({ focus: false });
     app.editorChosen = true; app.ui.codeNarrowAuto = false;
-    app.ui.codeFocusRestore = { codeHidden: app.ui.codeHidden, sidebarHidden: app.ui.sidebarHidden };
+    app.ui.codeFocusRestore = { codeHidden: app.ui.codeHidden, sidebarHidden: app.ui.sidebarHidden, rightPanel: files.rightPanel() };
     const returnEl = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
     codeFocusReturn = { terminal: term.terminalHasFocus(), el: returnEl, target: captureFocusTarget(returnEl) };
     app.ui.codeHidden = false; // temporary: the editor is the focus surface
@@ -1250,22 +1277,18 @@ function setCodeFocus(on) {
   // Visibility comes from the persisted per-workspace snapshot (survives a
   // workspace switch); the element/terminal focus is session-only.
   const back = {
-    codeHidden: app.ui.codeFocusRestore?.codeHidden,
-    sidebarHidden: app.ui.codeFocusRestore?.sidebarHidden,
+    rightPanel: app.ui.codeFocusRestore?.rightPanel,
     terminal: codeFocusReturn?.terminal,
     el: codeFocusReturn?.el,
     target: codeFocusReturn?.target,
   };
-  codeFocusReturn = null;
-  app.ui.codeFocusRestore = null;
-  app.ui.codeFocused = false;
-  // Restore the exact visibility the user had before entering focus mode.
-  if (back.codeHidden !== undefined) app.ui.codeHidden = back.codeHidden;
-  if (back.sidebarHidden !== undefined) app.ui.sidebarHidden = back.sidebarHidden;
-  saveUiNow();
-  applyLayout();
-  emitCodeVisibility(!app.ui.codeHidden);
-  bus.emit('code-focus', false);
+  clearCodeFocus();
+  if (['files', 'history', 'editor', 'none'].includes(back.rightPanel) && files.rightPanel() === 'editor' && back.rightPanel !== 'editor') {
+    files.setRightPanel(back.rightPanel);
+  } else {
+    applyLayout();
+    code.show();
+  }
   requestAnimationFrame(() => {
     if (back?.terminal) { term.focusCurrent(); return; }
     const backEl = back?.el?.isConnected ? back.el : findFocusTarget(back?.target);
@@ -1274,7 +1297,13 @@ function setCodeFocus(on) {
   });
   return true;
 }
-function toggleCodeFocus(force) { return setCodeFocus(force === undefined ? !app.ui.codeFocused : force); }
+function toggleCodeFocus(force) {
+  if (force === undefined) {
+    const active = !!app.ui.codeFocused && files.rightPanel() === 'editor' && !app.ui.codeHidden;
+    return setCodeFocus(!active);
+  }
+  return setCodeFocus(force);
+}
 
 // ---------- settings page (contents owned by settings.js) ----------
 function closeSettingsForNavigation() {
@@ -1350,7 +1379,7 @@ C('quickOpen', '快速打开文件…', () => {
   return import('./quick-open.js').then((m) => m.openQuickOpen()).catch((e) => toastError('打开快速打开失败：', e));
 }, 'Mod+P', { icon: 'search', category: '视图', enabled: needCtx });
 C('toggleCodeFocus', '编辑器专注模式', () => toggleCodeFocus(), 'Mod+Shift+E', { icon: 'maximize', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => !!app.ws && hasCap(CAP.editor) });
-C('focusCode', '聚焦编辑器', () => { if (app.ui.codeHidden) toggleCode(true); askEditor(); setTimeout(() => code.focus(), 0); return true; }, undefined, { icon: 'code', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
+C('focusCode', '聚焦编辑器', () => { if (app.ui.codeHidden || files.rightPanel() !== 'editor') toggleCode(true); askEditor(); setTimeout(() => code.focus(), 0); return true; }, undefined, { icon: 'code', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
 C('reloadCode', '重新加载编辑器', () => code.reload(), undefined, { icon: 'refresh', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
 // K-04: Mac menu items that only VS Code implements. With the editor iframe
 // focused the key never gets here (VS Code takes it); anywhere else the menu
@@ -2142,6 +2171,7 @@ bus.on('hosts-removed', (ids) => {
     agents.retireHost(id);
     term.closeHost(id);
     browser.retireHost(id);
+    code.retireHost(id);
     retireEvents(id);
     closeHostSockets(id);
     forgetAuthFailure(id);

@@ -284,3 +284,200 @@ func TestControlGateDeduplicatesTaskCallerAndCapPrecedence(t *testing.T) {
 		t.Fatal("ui.notify with broken task did not fail closed")
 	}
 }
+
+// Regression test for Bug #1: interactive Agents launched with restricted
+// autonomy (readonly, workspace, workspace-shell) must be gated identically to
+// restricted background tasks on control.sock, both with and without LOOM_RUN_ID
+// set, and even when spawning a nested full-autonomy background task.
+func TestControlGateRestrictedInteractiveAgentAutonomy(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { child.Process.Kill(); child.Wait() })
+	peer := child.Process.Pid
+
+	writeInteractiveRun := func(id, autonomy string, pid int) {
+		t.Helper()
+		m := model.Manifest{
+			Version: 1, ID: id, Created: time.Now().UTC(), CWD: e.home,
+			Profile:  model.Profile{Engine: "claude", Command: "claude", Name: "CC"},
+			Autonomy: autonomy,
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		rt := model.Runtime{PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now()}
+		if err := store.Write(id, "runtime.json", rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deniedMethods := []string{
+		"cli.request", "cli.context", "browser", "phone.action",
+		"gateway.pair", "gateway.revoke", "mac.open", "mac.run",
+		"channel.open", "agent.fork", "agent.continue",
+		"ui.terminal.new", "ui.terminal.split", "ui.terminal.focus",
+		"review.reply", "review.comment",
+	}
+	allowedMethods := []string{
+		"ui.open", "ui.diff", "ui.preview", "ui.notify",
+		"review.list", "review.open", "index.def", "worktree.protection",
+	}
+
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		t.Run("restricted-"+level, func(t *testing.T) {
+			runID := "interactive-" + level
+			writeInteractiveRun(runID, level, peer)
+			t.Cleanup(func() {
+				dir, err := store.Dir(runID)
+				if err == nil {
+					_ = os.RemoveAll(dir)
+				}
+			})
+
+			for _, claimRun := range []string{runID, ""} {
+				for _, method := range deniedMethods {
+					req := control.Request{Method: method, Run: claimRun}
+					err := e.s.ControlGate(peer, &req)
+					if err == nil || !strings.Contains(err.Error(), "自主级别 "+level) {
+						t.Errorf("level=%s runClaim=%q method=%s: got %v, want autonomy refusal", level, claimRun, method, err)
+					}
+				}
+				for _, method := range allowedMethods {
+					req := control.Request{Method: method, Run: claimRun}
+					if err := e.s.ControlGate(peer, &req); err != nil {
+						t.Errorf("level=%s runClaim=%q allowed method=%s refused: %v", level, claimRun, method, err)
+					}
+				}
+			}
+
+			// Even if a nested background task claims full autonomy on the same
+			// peer, the enclosing restricted interactive Agent must still cap it.
+			tasksDir, _ := providers.TasksDir()
+			nestedID := "nested-full-" + level
+			meta := providers.TaskMeta{
+				ID: nestedID, ProtocolVersion: providers.TaskProtocolVersion,
+				Engine: "claude", Autonomy: providers.AutonomyFull,
+				Status: providers.TaskRunning, PID: peer,
+				ProcessStart: providers.ProcessStart(peer), Created: time.Now(),
+			}
+			raw, _ := json.Marshal(meta)
+			write(t, filepath.Join(tasksDir, nestedID, "meta.json"), string(raw))
+			t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, nestedID)) })
+
+			for _, method := range []string{"browser", "cli.request", "gateway.pair"} {
+				req := control.Request{Method: method, Run: runID}
+				err := e.s.ControlGate(peer, &req)
+				if err == nil || !strings.Contains(err.Error(), "自主级别 "+level) {
+					t.Errorf("nested full task under %s on %s: got %v, want autonomy refusal", level, method, err)
+				}
+			}
+		})
+	}
+
+	// Full-autonomy interactive Agents remain permitted.
+	t.Run("full-interactive-allowed", func(t *testing.T) {
+		writeInteractiveRun("interactive-full", providers.AutonomyFull, peer)
+		t.Cleanup(func() {
+			if dir, err := store.Dir("interactive-full"); err == nil {
+				_ = os.RemoveAll(dir)
+			}
+		})
+		for _, method := range []string{"browser", "agent.fork", "cli.request", "ui.terminal.new"} {
+			req := control.Request{Method: method, Run: "interactive-full"}
+			if err := e.s.ControlGate(peer, &req); err != nil {
+				t.Errorf("full interactive agent method=%s refused: %v", method, err)
+			}
+		}
+	})
+
+	// Regression test for R01: a detached full-autonomy background task (separate
+	// process tree with no enclosing interactive wrapper) whose TaskMeta.Run
+	// points to a restricted interactive run must still be gated on control.sock
+	// for both needCaller (cli.request) and non-needCaller methods (browser,
+	// mac.run, phone.action, gateway.pair, etc.).
+	t.Run("detached-task-under-restricted-run", func(t *testing.T) {
+		detached := exec.Command("sleep", "60")
+		detached.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := detached.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { detached.Process.Kill(); detached.Wait() })
+		detachedPID := detached.Process.Pid
+
+		tasksDir, _ := providers.TasksDir()
+		for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+			runID := "detached-owner-" + level
+			// No runtime.json on detachedPID's ancestry: only the manifest exists.
+			m := model.Manifest{
+				Version: 1, ID: runID, Created: time.Now().UTC(), CWD: e.home,
+				Profile:  model.Profile{Engine: "claude", Command: "claude", Name: "CC"},
+				Autonomy: level,
+			}
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			taskID := "detached-full-" + level
+			meta := providers.TaskMeta{
+				ID: taskID, ProtocolVersion: providers.TaskProtocolVersion,
+				Engine: "claude", Autonomy: providers.AutonomyFull,
+				Run: runID, Status: providers.TaskRunning,
+				PID: detachedPID, ProcessStart: providers.ProcessStart(detachedPID),
+				Created: time.Now(),
+			}
+			raw, _ := json.Marshal(meta)
+			write(t, filepath.Join(tasksDir, taskID, "meta.json"), string(raw))
+
+			for _, method := range []string{"cli.request", "cli.context", "browser", "mac.run", "mac.open", "phone.action", "gateway.pair", "channel.open", "review.reply"} {
+				req := control.Request{Method: method}
+				err := e.s.ControlGate(detachedPID, &req)
+				if err == nil || !strings.Contains(err.Error(), "自主级别 "+level) {
+					t.Errorf("detached task under %s calling %s: got %v, want autonomy refusal", level, method, err)
+				}
+				if method == "browser" && (req.Task != "" || req.TaskRun != "") {
+					t.Errorf("non-needCaller method %s mutated Task=%q TaskRun=%q", method, req.Task, req.TaskRun)
+				}
+			}
+			for _, method := range allowedMethods {
+				req := control.Request{Method: method}
+				if err := e.s.ControlGate(detachedPID, &req); err != nil {
+					t.Errorf("detached task under %s calling allowed method %s: %v", level, method, err)
+				}
+			}
+			_ = os.RemoveAll(filepath.Join(tasksDir, taskID))
+			if dir, err := store.Dir(runID); err == nil {
+				_ = os.RemoveAll(dir)
+			}
+		}
+
+		// Corrupt manifest on TaskMeta.Run must fail closed for both cli.request and browser.
+		corruptRun := "detached-owner-corrupt"
+		corruptDir, err := store.Dir(corruptRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(corruptDir, "manifest.json"), "{broken")
+		t.Cleanup(func() { _ = os.RemoveAll(corruptDir) })
+		corruptTask := "detached-corrupt-task"
+		raw, _ := json.Marshal(providers.TaskMeta{
+			ID: corruptTask, ProtocolVersion: providers.TaskProtocolVersion,
+			Engine: "claude", Autonomy: providers.AutonomyFull,
+			Run: corruptRun, Status: providers.TaskRunning,
+			PID: detachedPID, ProcessStart: providers.ProcessStart(detachedPID),
+			Created: time.Now(),
+		})
+		write(t, filepath.Join(tasksDir, corruptTask, "meta.json"), string(raw))
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(tasksDir, corruptTask)) })
+		for _, method := range []string{"cli.request", "browser", "mac.run"} {
+			req := control.Request{Method: method}
+			if err := e.s.ControlGate(detachedPID, &req); err == nil {
+				t.Errorf("detached task with corrupt TaskMeta.Run manifest bypassed %s", method)
+			}
+		}
+	})
+}

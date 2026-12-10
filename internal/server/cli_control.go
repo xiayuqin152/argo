@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strings"
 
@@ -27,7 +28,9 @@ type cliCaller struct {
 	Terminal    string
 	Task        string
 	Workspace   string
+	Autonomy    string
 	Agent       bool
+	Approved    bool
 	Peer        int
 	Creator     *ptyd.TerminalCreator
 	External    *hostedCaller
@@ -145,6 +148,30 @@ func (s *Server) resolveCLICallerWithOptions(ctx context.Context, req control.Re
 		}
 		caller.Workspace = ws
 	}
+	if caller.Run != "" {
+		loadManifest := store.Manifest
+		if reportRead {
+			loadManifest = store.ManifestReadOnly
+		}
+		m, err := loadManifest(caller.Run)
+		if err != nil {
+			return cliCaller{}, err
+		}
+		caller.Autonomy = m.Autonomy
+	} else if req.TaskRun != "" {
+		loadManifest := store.Manifest
+		if reportRead {
+			loadManifest = store.ManifestReadOnly
+		}
+		m, err := loadManifest(req.TaskRun)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return cliCaller{}, err
+			}
+		} else {
+			caller.Autonomy = m.Autonomy
+		}
+	}
 	if needExternal && caller.Run == "" && caller.Terminal == "" && caller.Task == "" {
 		caller.External = s.externalPeer(req.Peer)
 		if caller.External != nil {
@@ -152,6 +179,31 @@ func (s *Server) resolveCLICallerWithOptions(ctx context.Context, req control.Re
 		}
 	}
 	return caller, nil
+}
+
+// callerRestrictedAutonomy reports a non-full autonomy level for an Agent
+// caller (either pre-populated on caller or loaded from its run manifest).
+// Corrupt/unreadable manifests fail closed; absent manifests (synthetic test
+// callers) return "".
+func callerRestrictedAutonomy(caller cliCaller) (string, error) {
+	if !caller.Agent {
+		return "", nil
+	}
+	level := caller.Autonomy
+	if level == "" && caller.Run != "" {
+		m, err := store.Manifest(caller.Run)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", nil
+			}
+			return "", err
+		}
+		level = m.Autonomy
+	}
+	if level != "" && level != providers.AutonomyFull {
+		return level, nil
+	}
+	return "", nil
 }
 
 type repoCloneCLIKey struct{}
@@ -193,6 +245,11 @@ func (s *Server) prepareCLIRequest(ctx context.Context, mux *http.ServeMux, p ar
 	if !ok {
 		return bad("这个接口不在 argo-cli 的 JSON 接口列表中；运行 argo-cli api --help 查看")
 	}
+	if route.Pattern == "POST /api/network/proxy/test" {
+		// Outbound HTTP/proxy probing must require user approval for Agents,
+		// matching POST /api/agents/ping and POST /api/notify/history/{id}/retry.
+		route.Capability = argocli.WriteGlobal
+	}
 	return r, handler, route, nil
 }
 
@@ -205,6 +262,18 @@ func (s *Server) cliRequest(ctx context.Context, mux *http.ServeMux, p argocli.R
 }
 
 func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route argocli.Route, p argocli.Request, caller cliCaller) (argocli.Response, error) {
+	if caller.Agent && route.Capability != argocli.Read {
+		level, err := callerRestrictedAutonomy(caller)
+		if err != nil {
+			return argocli.Response{}, err
+		}
+		if level != "" {
+			body, marshalErr := json.Marshal(map[string]string{
+				"error": fmt.Sprintf("Agent %s（自主级别 %s）不能通过 argo-cli 执行写操作 %s", firstNonEmpty(caller.Run, caller.Task), level, route.Pattern),
+			})
+			return argocli.Response{Status: http.StatusForbidden, Body: body}, marshalErr
+		}
+	}
 	terminalCreate := route.Pattern == "POST /api/terminals"
 	if terminalCreate && caller.Task != "" {
 		return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
@@ -238,7 +307,34 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 			return argocli.Response{Status: http.StatusForbidden, Body: body}, marshalErr
 		}
 	}
-	if caller.Agent && (terminalCreate || route.Capability == argocli.WriteGlobal || route.Capability == argocli.Destructive) {
+	needsApproval := caller.Agent && (terminalCreate || route.Capability == argocli.WriteGlobal || route.Capability == argocli.Destructive)
+	if caller.Agent && route.Pattern == "POST /api/sessions/{id}/resume" {
+		var body sessionAction
+		if json.Unmarshal(p.Body, &body) == nil && body.NewTab {
+			wsID, err := s.cliTargetWorkspace(r, p.Body)
+			if err == nil && wsID != caller.Workspace {
+				err = fmt.Errorf("目标工作区 %s 不属于调用方工作区 %s", wsID, caller.Workspace)
+			}
+			if err != nil {
+				errBody, marshalErr := json.Marshal(map[string]string{"error": err.Error()})
+				return argocli.Response{Status: http.StatusForbidden, Body: errBody}, marshalErr
+			}
+			if s.WS != nil && s.sessions != nil && body.WS != "" {
+				if ws, err := s.workspaceOf(body.WS); err == nil {
+					if sid := cliPathValue(route.Pattern, r, "id"); sid != "" {
+						if sess, ok, err := s.lookupSession(r.Context(), body.Engine, sid, body.Profile, body.Source); err == nil && ok {
+							if newSessionScope(ws).context(sess.CWD) == "" {
+								needsApproval = true
+							} else if hist, err := inspectSessionHistory(r.Context(), sess, body.WS); err == nil && hist.newestWorkspace != "" && hist.newestWorkspace != body.WS {
+								needsApproval = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if needsApproval {
 		if s.approvals == nil {
 			return argocli.Response{}, errors.New("Agent 审批存储不可用")
 		}
@@ -311,6 +407,17 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 			writeError(w, http.StatusForbidden, errors.New("Agent 只能修改自己的预算，不能修改其他 Run"))
 			return
 		}
+		if caller.Agent && route.Capability != argocli.Read {
+			level, err := callerRestrictedAutonomy(caller)
+			if err != nil {
+				writeError(w, http.StatusForbidden, err)
+				return
+			}
+			if level != "" {
+				writeError(w, http.StatusForbidden, fmt.Errorf("Agent %s（自主级别 %s）不能通过 argo-cli 执行写操作 %s", firstNonEmpty(caller.Run, caller.Task), level, route.Pattern))
+				return
+			}
+		}
 		if caller.Agent && route.Capability == argocli.WriteOwnWS {
 			ws, err := s.cliTargetWorkspace(routed, p.Body)
 			if err == nil && ws != caller.Workspace {
@@ -338,6 +445,22 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 		return argocli.Response{}, fmt.Errorf("接口返回非 JSON 内容（HTTP %d）", w.status)
 	}
 	return argocli.Response{Status: w.status, Body: json.RawMessage(w.body.Bytes())}, nil
+}
+
+// cliPathValue extracts a named path segment using Go's ServeMux pattern matching
+// without consuming r.Body or dispatching through the full API mux.
+func cliPathValue(pattern string, r *http.Request, name string) string {
+	var val string
+	mux := http.NewServeMux()
+	mux.HandleFunc(pattern, func(_ http.ResponseWriter, routed *http.Request) {
+		val = routed.PathValue(name)
+	})
+	clone := r.Clone(r.Context())
+	clone.Body = http.NoBody
+	if _, pat := mux.Handler(clone); pat == pattern {
+		mux.ServeHTTP(&cliWriter{header: make(http.Header)}, clone)
+	}
+	return val
 }
 
 // cliTargetWorkspace resolves the one resource scope used by both the guard
@@ -378,6 +501,9 @@ func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage) (stri
 			return "", err
 		}
 		term = s.resolveExternalTerminal(term, "")
+		if term.WS == "" {
+			return "", errors.New("目标终端没有工作区")
+		}
 		add(term.WS)
 	}
 	for _, ws := range r.URL.Query()["ws"] {

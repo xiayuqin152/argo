@@ -61,9 +61,11 @@ func (s *Server) agentInterrupt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// interruptAgent decides and writes under the run's queue lock, the same lock
-// every queued or composer write takes, so nothing is pasted between the
-// check and the key, and two clicks write one key.
+// interruptAgent decides and writes under the run's queue lock and the
+// terminal's submit lock (q.mu -> lockSubmit, matching writePTY/steer), so
+// neither queued writes nor direct submit-lock writers (quick commands,
+// question replies, dialog cancels, model confirmations) can race between the
+// screen check and the Esc key, and two clicks write one key.
 func (s *Server) interruptAgent(run string) (interruptResult, error) {
 	h := s.queue
 	q, err := h.get(run)
@@ -101,15 +103,22 @@ func (s *Server) interruptAgent(run string) (interruptResult, error) {
 		res.Reason = "not_working"
 		return res, nil
 	}
+	unlockSubmit := func() {}
+	if t.info.ID != "" {
+		unlockSubmit = s.lockSubmit(t.info.ID)
+	}
 	if s.composerIdle(t.info.ID, m.Profile) {
+		unlockSubmit()
 		q.mu.Unlock()
 		res.Reason = "idle"
 		return res, nil
 	}
 	if err := interruptInput(s, t.info, []byte(key)); err != nil {
+		unlockSubmit()
 		q.mu.Unlock()
 		return interruptResult{}, err
 	}
+	unlockSubmit()
 	res.Sent, res.TurnStartedAt = true, t.view.StateStartedAt
 	q.interrupting = true
 	// Only messages already queued are held (BG38-01): with none, a later

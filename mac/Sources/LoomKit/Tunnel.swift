@@ -424,12 +424,19 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             halt(.protocolError(error.localizedDescription))
             return
         }
+        // BG85-01: no other host's from-mac channel may reach these, and
+        // claiming before binding prevents two hosts from racing on the same port.
+        guard ArgoLocalPorts.shared.claim(localPort, portOwner("页面隧道")) else {
+            halt(.localPort("本地端口 127.0.0.1:\(localPort) 已被其他主机占用，请重新连接"))
+            return
+        }
+        if socksPort > 0, !ArgoLocalPorts.shared.claim(socksPort, portOwner("SOCKS 出网")) {
+            halt(.localPort("本地 SOCKS 端口 127.0.0.1:\(socksPort) 已被其他主机占用，请重新连接"))
+            return
+        }
         do {
             listeners.append(try listen(localPort) { [weak self] in self?.serveHTTP($0) })
             if socksPort > 0 { listeners.append(try listen(socksPort) { [weak self] in self?.serveSocks($0) }) }
-            // BG85-01: no other host's from-mac channel may reach these.
-            ArgoLocalPorts.shared.claim(localPort, portOwner("页面隧道"))
-            if socksPort > 0 { ArgoLocalPorts.shared.claim(socksPort, portOwner("SOCKS 出网")) }
         } catch let error as GatewayError {
             halt(error)
             return
@@ -918,10 +925,14 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         header.host = "127.0.0.1"
         header.port = remotePort
         openGated(.auxiliary, header, stillWanted: { Self.isLive(local) }) { [weak self] result in
-            guard let self else { local.cancel(); return }
+            guard let self else {
+                if case .success(let opened) = result { opened.connection.cancel() }
+                local.cancel()
+                return
+            }
             switch result {
             case .success(let opened):
-                self.join(local, opened.connection, onClose: { [weak self] in self?.forwardTable.closed(remotePort) })
+                self.join(local, opened.connection, toLocal: opened.rest, onClose: { [weak self] in self?.forwardTable.closed(remotePort) })
             case .failure:
                 self.forwardTable.closed(remotePort)
                 local.cancel()

@@ -199,6 +199,7 @@ const quoteFocusContext = vm.createContext({
   h: () => ({}), icon: () => ({}), highlight: text => text,
   floatingRect: value => value, sanitizeFloatingTerminal: value => value, trackPointer: () => {},
   app: { ws: {}, projects: [], ui: { ctx: 'ctx' } }, terminalQuote,
+  focusRef: () => ({ hostID: 'host', wsID: 'ws' }), stillFocused: () => true, navigationIntent: () => () => true,
   turnFor: async () => null, sourceName: pane => pane.label(), codeReferenceTarget: () => quoteAgent,
   addQuote: (id, quote) => {
     const source = quote.text.includes('NEW-SHELL-B') ? 'shell-B' : quote.text.includes('OLD-AGENT-A') ? 'agent-A' : 'unknown';
@@ -222,6 +223,7 @@ const quotePaletteChoose = quoteFocusBetween(quoteFocusRead('palette.js'), '  fu
 const quotePaletteCommands = quoteFocusBetween(quoteFocusRead('palette.js'), '  function updateCommands(q) {', '\n  function update() {');
 vm.runInContext(`
   const panes = new Map([['agent-A', quoteAgent], ['shell-B', quoteShell]]);
+  const paneOf = id => panes.get(id);
   const spaces = new Map([['ctx', { order: ['agent-A', 'shell-B'] }]]);
   const tab = { id: 'tab', focus: 'agent-A' };
   const cur = () => 'ctx', T = () => ({ tabs: [tab], active: tab.id }), leafKeys = () => ['agent-A'];

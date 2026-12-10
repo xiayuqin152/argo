@@ -541,6 +541,148 @@ final class LocalRuntimeStarterTests: XCTestCase {
         XCTAssertTrue(installed && stopped && started)
     }
 
+    func testVersionUpgradeReservesExistingPortBeforeStopAndFallsBackOnConflict() async throws {
+        // Case 1: portReserver succeeds before `stop` -> existing port reused, portChooser untouched.
+        do {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try await fixture.bundle()
+            final class Events: @unchecked Sendable {
+                private let lock = NSLock()
+                var log: [String] = []
+                func add(_ item: String) { lock.lock(); log.append(item); lock.unlock() }
+            }
+            let events = Events()
+            var started = false
+            let runner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: started
+                        ? statusJSON(running: true, verified: true, port: 34567)
+                        : statusJSON(running: true, verified: true, port: 34567, version: "0.0.9", commit: "old"), stderr: "")
+                }
+                if call.arguments == ["stop"] {
+                    events.add("stop")
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]) {
+                    events.add("serve:\(call.arguments[4])")
+                    started = true
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+            }
+            let starter = LocalRuntimeStarter(
+                paths: paths, bundle: bundle, runner: runner,
+                healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                portChooser: { _ in events.add("choose"); return 34599 },
+                portReserver: { port in events.add("reserve:\(port)"); return true }
+            )
+            let endpoint = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTAssertEqual(endpoint.port, 34567)
+            XCTAssertEqual(events.log, ["reserve:34567", "stop", "serve:34567"],
+                           "upgrade must reserve existing port before stopping the old daemon")
+        }
+
+        // Case 2: portReserver refuses (conflict) -> falls back to portChooser after `stop`.
+        do {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try await fixture.bundle()
+            final class Events: @unchecked Sendable {
+                private let lock = NSLock()
+                var log: [String] = []
+                func add(_ item: String) { lock.lock(); log.append(item); lock.unlock() }
+            }
+            let events = Events()
+            var started = false
+            let runner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: started
+                        ? statusJSON(running: true, verified: true, port: 34588)
+                        : statusJSON(running: true, verified: true, port: 34567, version: "0.0.9", commit: "old"), stderr: "")
+                }
+                if call.arguments == ["stop"] {
+                    events.add("stop")
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]) {
+                    events.add("serve:\(call.arguments[4])")
+                    started = true
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+            }
+            let starter = LocalRuntimeStarter(
+                paths: paths, bundle: bundle, runner: runner,
+                healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                portChooser: { preferred in events.add("choose:\(preferred ?? 0)"); return 34588 },
+                portReserver: { port in events.add("reserve:\(port)"); return false }
+            )
+            let endpoint = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTAssertEqual(endpoint.port, 34588)
+            XCTAssertEqual(events.log, ["reserve:34567", "stop", "choose:34567", "serve:34588"],
+                           "conflicting upgrade port must fall back to portChooser after stop")
+        }
+    }
+
+    func testSupervisorRestartReservesForcedPortWithoutSwitching() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        final class Events: @unchecked Sendable {
+            private let lock = NSLock()
+            var log: [String] = []
+            func add(_ item: String) { lock.lock(); log.append(item); lock.unlock() }
+        }
+        let events = Events()
+        var started = false
+        let runner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: started
+                    ? statusJSON(running: true, verified: true, port: 34567)
+                    : statusJSON(running: false, verified: false, port: 34567,
+                                 reason: "process_gone", supervisorRunning: true), stderr: "")
+            }
+            if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]) {
+                events.add("serve:\(call.arguments[4])")
+                started = true
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(
+            paths: paths, bundle: bundle, runner: runner,
+            healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+            portChooser: { _ in events.add("choose"); return 34599 },
+            portReserver: { port in events.add("reserve:\(port)"); return false }
+        )
+        let endpoint = try await starter.start(preferredPort: nil, baseEnvironment: [:])
+        XCTAssertEqual(endpoint.port, 34567)
+        XCTAssertEqual(events.log, ["reserve:34567", "serve:34567"],
+                       "supervisor restart must invoke portReserver before serve and keep its forced port")
+    }
+
     func testProbeDetectsRuntimeDeathAndRecovery() async throws {
         let fixture = try RuntimeFixture()
         let paths = fixture.paths()

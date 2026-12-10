@@ -23,12 +23,12 @@ const live = (run, a, hostID = activeHostID()) => {
 const kept = new HostScopedMap();
 bus.on('agent-seen', ({ run, hostID }) => kept.bound(hostID).delete(run));
 
-export const unseenIn = (list) => unseenOf(list, live);
+export const unseenIn = (list, opts) => unseenOf(list, live, Date.now(), opts?.match);
 export const keepUnread = (list, hostID = activeHostID()) => keep(kept.bound(hostID), list);
 // A wall card may belong to another host (the overview's 全部主机 scope): its
 // seen request and restored mark use its own host; the focused host's live
 // copy stays bound to the action's starting host if focus moves mid-request.
-export const markSeen = (list) => {
+export const markSeen = (list, opts) => {
   const hostID = activeHostID();
   return markAllSeen(list, {
     live: (run, a) => live(run, a, hostID),
@@ -36,5 +36,6 @@ export const markSeen = (list) => {
     emit: () => bus.emit('agents'),
     say: toast,
     kept: { set: (run, at, a) => kept.bound(a?.hostID || hostID).set(run, at) },
+    match: opts?.match,
   });
 };
