@@ -108,7 +108,7 @@ export function termThemeRow(mode, label, desc, s, onChange, { inUse = false, ui
   let previewTheme = savedTheme;
   const nodes = new Map();
 
-  const search = h('input.scheme-search', {
+  const search = h(`input.scheme-search#scheme-search-${key}`, {
     type: 'text', placeholder: '按名字搜索配色', 'aria-label': `搜索${label}`, spellcheck: 'false', autocomplete: 'off',
     oninput: (e) => { if (!e.isComposing) applyQuery(e.target.value); },
     oncompositionend: (e) => applyQuery(e.target.value),

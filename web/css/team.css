@@ -368,7 +368,7 @@ button.team-disclosure { cursor: pointer; }
 .team-agent-step.is-failed .team-vtl-card { border-color: color-mix(in srgb, var(--agent-error) 45%, var(--border)); background: color-mix(in srgb, var(--agent-error) 8%, var(--card)); }
 .team-vtl-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex-wrap: wrap; }
 .team-vtl-badge { flex: none; padding: 0 5px; border-radius: var(--radius-xs); background: var(--secondary); color: var(--foreground); font-size: var(--fs-xs); font-family: var(--font-mono); font-weight: 600; line-height: 16px; }
-.team-vtl-badge[data-tone="edit"] { color: var(--chat-strong); }
+.team-vtl-badge[data-tone="edit"] { color: var(--team-edit-fg); }
 .team-vtl-badge[data-tone="bash"] { color: var(--status-ok); }
 .team-vtl-badge[data-tone="error"] { color: var(--status-bad); }
 .team-vtl-text { flex: 1 1 120px; min-width: 0; font-size: var(--fs-sm); line-height: 1.45; overflow-wrap: anywhere; color: var(--foreground); }

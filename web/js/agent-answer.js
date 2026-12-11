@@ -4,15 +4,16 @@
 // (FT76-01) shows a waiting plan in the same layer. Esc closes it;
 // nothing stays on screen. The copy is the native Markdown, not the TUI's
 // hard-wrapped rendering.
-import { h, icon, bus } from './util.js';
+import { h, icon, bus, isMac } from './util.js';
 import { api } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { displayName } from './agent-name.js';
 import { modal, toast, toastError } from './ui.js';
-import { openExternal } from './bridge.js';
+import { inNativeShell, openExternal } from './bridge.js';
+import { handleTerminalLink, isLoopbackUrl, remoteLinkHint, terminalLinkHint } from './link-actions.js';
 import { openLocalPath, pathRoutes } from './file-links.js';
-import { parseMarkdown } from './markdown-model.js';
+import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
 import { autoLabel } from './agentrail-model.js';
 import { answerable, pathSegments, processSummary, answerTables, turnCache, locateHit } from './agent-answer-model.js';
 import { tableView } from './table-view.js';
@@ -254,7 +255,21 @@ async function linkContext(src, texts, close) {
   const [routes, commits] = src.ws === app.wsId
     ? await Promise.all([probePaths(texts, cwd, src), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
     : [new Map(), new Map()];
-  return { cwd, ctx: src.ctx, routes, commits, commitSrc, open: (file) => { close(); openLocalPath({ ws: src.ws, terminal: src.terminal, ctx: src.ctx, ...file }); } };
+  const hostID = src.hostID || activeHostID();
+  const remoteHost = info?.remote?.host || '';
+  const sameWs = src.ws === app.wsId;
+  return {
+    cwd,
+    ctx: sameWs ? (src.ctx || undefined) : undefined,
+    key: sameWs && src.terminal ? 'terminal:' + src.terminal : undefined,
+    hostID,
+    remoteHost,
+    leave: close,
+    routes,
+    commits,
+    commitSrc,
+    open: (file) => { close(); openLocalPath({ ws: src.ws, terminal: src.terminal, ctx: src.ctx, ...file }); },
+  };
 }
 
 // The menu and palette copy runs inside the click: WebKit refuses a clipboard
@@ -337,13 +352,73 @@ function withCommits(text, link) {
   return out;
 }
 
-function inlineNodes(nodes, link) {
+function answerLinkHint(href, link) {
+  const mac = typeof isMac === 'boolean' ? isMac : false;
+  if (link?.remoteHost && typeof isLoopbackUrl === 'function' && isLoopbackUrl(href)) {
+    return remoteLinkHint(link.remoteHost, { mac });
+  }
+  return typeof terminalLinkHint === 'function'
+    ? terminalLinkHint({ native: typeof inNativeShell === 'function' ? inNativeShell() : false, mac, swap: !!app.settings?.browserLinkSwap })
+    : '';
+}
+
+function answerPointerSelectionOn(e, el) {
+  if (!e || !(e.detail > 0)) return false;
+  const sel = typeof document !== 'undefined' && typeof document.getSelection === 'function' ? document.getSelection() : null;
+  if (!sel || sel.isCollapsed || !String(sel.toString?.() || '').trim()) return false;
+  if (el && typeof sel.containsNode === 'function') return sel.containsNode(el, true);
+  return true;
+}
+
+function answerExternalLink(href, children, link, cls = '') {
+  const title = answerLinkHint(href, link);
+  return h(cls ? `a.${cls}` : 'a', {
+    href,
+    rel: 'noopener noreferrer',
+    target: '_blank',
+    ...(title ? { title } : {}),
+    onauxclick: (e) => {
+      if (e?.button === 1) e.preventDefault?.();
+    },
+    onclick: (e) => {
+      if (answerPointerSelectionOn(e, e?.currentTarget)) {
+        e?.preventDefault?.();
+        return;
+      }
+      if (typeof handleTerminalLink === 'function') {
+        const handled = handleTerminalLink(href, e, {
+          native: typeof inNativeShell === 'function' ? inNativeShell() : false,
+          mac: typeof isMac === 'boolean' ? isMac : false,
+          swap: !!app.settings?.browserLinkSwap,
+          ctx: link?.ctx,
+          key: link?.key,
+          hostID: link?.hostID,
+          remoteHost: link?.remoteHost || '',
+          onArgo: link?.leave,
+        });
+        if (handled === true) return;
+        if (handled === false) {
+          e?.preventDefault?.();
+          return;
+        }
+      }
+      e?.preventDefault?.();
+      openExternal(href);
+    },
+  }, ...children);
+}
+
+function inlineNodes(nodes, link, inLink = false) {
   return nodes.flatMap((n) => {
     switch (n.type) {
-      case 'code': return [h('code', ...withPaths(n.text, link))];
-      case 'strong': return [h('strong', ...inlineNodes(n.children, link))];
-      case 'em': return [h('em', ...inlineNodes(n.children, link))];
-      case 'link': return [h('a', { href: n.href, rel: 'noopener noreferrer', target: '_blank', onclick: (e) => { e.preventDefault(); openExternal(n.href); } }, ...inlineNodes(n.children, link))];
+      case 'code': {
+        const codeUrl = inLink ? '' : safeCodeHttpUrl(n.text);
+        if (codeUrl) return [answerExternalLink(codeUrl, [h('code', n.text)], link, 'chat-code-link')];
+        return [h('code', ...withPaths(n.text, link))];
+      }
+      case 'strong': return [h('strong', ...inlineNodes(n.children, link, inLink))];
+      case 'em': return [h('em', ...inlineNodes(n.children, link, inLink))];
+      case 'link': return [answerExternalLink(n.href, inlineNodes(n.children, link, true), link)];
       default: return withPaths(n.text, link);
     }
   });

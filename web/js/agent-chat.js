@@ -7,6 +7,8 @@ import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { visiblePane } from './terminals.js';
 import { renderMarkdown } from './session-markdown.js';
+import { inNativeShell } from './bridge.js';
+import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
 import { askChoices, askLabels } from './ask-model.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { newAttemptID, LINK_WAIT_MS } from './link.js';
@@ -2394,6 +2396,8 @@ export class AgentChat {
       let mdOpts = {
         source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: effectiveCwd, home: this.hostHome() },
         openFile: openLocalPath,
+        openLink: (url, ev) => this.openHttpLink(url, ev),
+        linkHint: (url) => this.httpLinkHint(url),
       };
       const inlinePaths = new Set();
       const msgGallery = [];
@@ -2663,11 +2667,61 @@ export class AgentChat {
     }
     return { entries, displayText: entries.length ? extracted.displayText : cleaned, copyText: cleaned };
   }
+  openHttpLink(url, ev) {
+    const origin = typeof document !== 'undefined' ? document.activeElement : null;
+    const fromTranscript = !!(origin && origin !== this.input && this.el?.contains?.(origin));
+    const focusBack = () => {
+      if (this.disposed) return false;
+      if (!this.active) { this.p?.focus?.(); return true; }
+      if (fromTranscript && origin.isConnected && !origin.disabled) return false;
+      if (this.input?.isConnected && !this.input.disabled) {
+        this.input.focus({ preventScroll: true });
+        if (typeof document === 'undefined' || document.activeElement === this.input) return true;
+      }
+      if (this.scroller?.isConnected) {
+        this.scroller.focus({ preventScroll: true });
+        if (typeof document === 'undefined' || document.activeElement === this.scroller) return true;
+      }
+      return false;
+    };
+    if (typeof this.p?.activateHttpLink === 'function') {
+      return this.p.activateHttpLink(url, ev, { focusTerminal: focusBack });
+    }
+    if (typeof handleTerminalLink === 'function') {
+      return handleTerminalLink(url, ev, {
+        native: typeof inNativeShell === 'function' ? inNativeShell() : false,
+        mac: typeof isMac === 'boolean' ? isMac : false,
+        swap: !!app?.settings?.browserLinkSwap,
+        ctx: this.p?.ctx,
+        key: this.p?.key,
+        hostID: this.p?.hostID,
+        remoteHost: typeof this.p?.remoteHost === 'function' ? this.p.remoteHost() : '',
+        focusTerminal: focusBack,
+      });
+    }
+    return undefined;
+  }
+  httpLinkHint(url) {
+    if (typeof this.p?.urlHint === 'function') return this.p.urlHint(url);
+    if (typeof terminalLinkHint === 'function') {
+      return terminalLinkHint({
+        native: typeof inNativeShell === 'function' ? inNativeShell() : false,
+        mac: typeof isMac === 'boolean' ? isMac : false,
+        swap: !!app?.settings?.browserLinkSwap,
+      });
+    }
+    return '';
+  }
   assistantMarkdownOpts(it, inlinePaths, gallery = null, memo = null) {
     const cwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
     const home = this.hostHome();
     const source = { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd, home };
-    const opts = { source, openFile: openLocalPath };
+    const opts = {
+      source,
+      openFile: openLocalPath,
+      openLink: (url, ev) => this.openHttpLink(url, ev),
+      linkHint: (url) => this.httpLinkHint(url),
+    };
     let activeBlockPaths = null;
     if (memo) {
       if (memo.reuse) {

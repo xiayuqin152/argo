@@ -27,7 +27,7 @@ const model = new SourceTextModule(await readFile(new URL('../js/host-egress-mod
 await model.link(() => assert.fail('the model imports nothing'));
 await model.evaluate();
 const routing = new SourceTextModule(await readFile(new URL('../js/link-routing.js', import.meta.url), 'utf8'), { context });
-await routing.link(() => assert.fail('routing imports nothing'));
+await routing.link((path) => (path === './host-egress-model.js' ? model : assert.fail(`unexpected import: ${path}`)));
 await routing.evaluate();
 const deps = {
   './util.js': { bus: { emit: (name, ev) => argo.push({ name, ...ev }) }, isMac: true },

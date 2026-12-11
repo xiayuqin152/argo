@@ -129,7 +129,7 @@ try {
   Object.defineProperty(globalThis, 'navigator', { value: { platform: 'MacIntel', userAgent: 'node', language: 'zh-CN' }, configurable: true });
 } catch { /* Node already defines navigator; it is only read. */ }
 globalThis.location = { search: '', origin: 'http://localhost', href: 'http://localhost/', protocol: 'http:' };
-const records = new Map([['loom.settings', JSON.stringify({uiAppearance: 'dark', termThemeDark: 'argo-dark', termThemeLight: 'argo-light', browserAgentTabLimit: 3})]]);
+const records = new Map([['loom.settings', JSON.stringify({uiAppearance: 'dark', termThemeDark: 'argo-dark', termThemeLight: 'argo-light', chatThemeDark: 'clean-neutral', chatThemeLight: 'clean-neutral-light', browserAgentTabLimit: 3})]]);
 let refuseStorage = false;
 globalThis.localStorage = { getItem: (key) => records.get(key) ?? null, setItem: (key, value) => { if (refuseStorage) throw new Error('QuotaExceededError'); records.set(key, String(value)); }, removeItem: (key) => records.delete(key) };
 globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -229,7 +229,7 @@ async function openPage(category = 'appearance', overrides = {}) {
   writes = []; reads = []; heldReads = [];
   setHostDirectory([{ id: 'self', name: 'A', kind: 'local', state: 'online' }, { id: 'other', name: 'B', kind: 'remote', state: 'online' }]);
   setActiveHost('self'); bus.emit('host', 'self');
-  Object.assign(app.settings, { uiAppearance: 'dark', termThemeDark: 'argo-dark', termThemeLight: 'argo-light', browserAgentTabLimit: 3 });
+  Object.assign(app.settings, { uiAppearance: 'dark', termThemeDark: 'argo-dark', termThemeLight: 'argo-light', chatThemeDark: 'clean-neutral', chatThemeLight: 'clean-neutral-light', browserAgentTabLimit: 3 });
   saveSettings();
   globalThis.fetch = async (url, init = {}) => {
     const r = route(url);

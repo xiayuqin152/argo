@@ -2,6 +2,7 @@
 // Plain Web never displays or controls arbitrary sites.
 import { h, icon, bus, isMac, cliLogo, cliLabel, soon, stamp, patchChildren, inert, timeTag } from './util.js';
 import { app, saveUiNow, hostFocused, stillFocused } from './state.js';
+import { contextExists } from './contexts.js';
 import { beginNavigation } from './navigation.js';
 import { manualReconnect } from './reconnect.js';
 import { activeClient, activeHostID, pageHostID, HostScopedMap, HostScopedSet } from './host-client.js';
@@ -2759,14 +2760,15 @@ function openClaimed(url, claim, { reuse = false } = {}) {
 }
 function openInLoom(url, { ctx, key, claim, reuse } = {}) {
   if (claim && inShell()) return openClaimed(url, claim, { reuse });
-  const c = ctx || app.ui.ctx;
+  const c = ctx && contextExists(app.ws, ctx) ? ctx : app.ui.ctx;
   let p = findPane((x) => !x.st.run && !x.group()?.session && x.ctx === c && x.frame().visible) || findPane((x) => !x.st.run && !x.group()?.session && x.ctx === c);
   if (!p) {
     const leaf = { k: 'browser', id: newId() };
     Object.assign(paneState(leaf.id), { tab: null, run: null });
     // Beside an Agent's terminal the browser takes most of the room; beside a plain shell it splits evenly.
-    const beside = key ? allPanes().find((x) => x.key === key) : null;
-    p = addPane(leaf, key ? { ctx: c, nextTo: key, dir: 'h', share: beside?.isAgentPane ? M.AUTO_SPLIT_SHARE : 0.5, focus: false } : { ctx: c, focus: false });
+    const beside = key ? allPanes().find((x) => x.key === key && x.ctx === c) : null;
+    p = addPane(leaf, beside ? { ctx: c, nextTo: key, dir: 'h', share: beside.isAgentPane ? M.AUTO_SPLIT_SHARE : 0.5, focus: false } : { ctx: c, focus: false });
+    if (p && !p.frame().visible) revealPane(p.key);
   } else revealPane(p.key);
   if (!p) return false;
   const url2 = M.normalizeUrl(url);

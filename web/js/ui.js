@@ -297,7 +297,7 @@ export function promptDialog(title, { value = '', placeholder = '', label = '', 
 let menuEl = null;
 const NO_RESTORE_MENU_REASONS = new Set(['blur', 'outside', 'replace', 'programmatic']);
 export const menuOpen = () => !!menuEl;
-export function closeMenu(reason = 'programmatic') { if (menuEl) { const m = menuEl; menuEl = null; m._restore?.(reason); m.remove(); } }
+export function closeMenu(reason = 'programmatic') { if (menuEl) { const m = menuEl; menuEl = null; m._cleanup?.(); m._restore?.(reason); m.remove(); } }
 // items: [{label, id, icon, logo, key, sub, warn, mark, onClick, disabled, danger, checked, keep} | '-' | {header}]
 // `warn` paints `sub` in the warning color (FT21-01); `mark` is a node after
 // the label (IA-06 「新」).
@@ -462,21 +462,55 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
   el.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 6)) + 'px';
   el.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 6)) + 'px';
   menuEl = el;
+  el.tabIndex = -1;
+  // Clicking the non-interactive URL header or separator must not blur focus
+  // out of the menu (which would break Escape, arrows, and modal focus traps).
+  el.addEventListener('mousedown', (e) => {
+    if (!e.target?.closest?.('[role^="menuitem"]:not([aria-disabled])')) e.preventDefault();
+  });
   const firstItem = enabledButtons()[Math.min(focusIndex, enabledButtons().length - 1)];
   // A text-only menu (status-bar details) takes the focus itself, so Esc closes it and returns the keyboard.
   if (firstItem) firstItem.focus();
-  else { el.tabIndex = -1; el.focus(); }
-  el.addEventListener('keydown', (e) => {
+  else el.focus();
+  const onMenuKeyDown = (e) => {
+    if (menuEl !== el || !el.isConnected || e.isComposing) return;
+    const active = document.activeElement;
+    const inMenu = (active && el.contains(active)) || (e.target && el.contains(e.target));
+    if (!inMenu) {
+      const lost = !active || active === document.body || active === document.documentElement;
+      if (!lost) return;
+      for (let sib = el.nextElementSibling; sib; sib = sib.nextElementSibling) {
+        if (sib.matches?.('.backdrop, .menu, .tbs, .ports-pop, .ws-details-pop, [role="dialog"]')) return;
+      }
+    }
     const btns = enabledButtons();
-    const i = btns.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown') { e.preventDefault(); btns[(i + 1) % btns.length]?.focus(); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); btns[(i - 1 + btns.length) % btns.length]?.focus(); }
-    else if (e.key === 'Home') { e.preventDefault(); btns[0]?.focus(); }
-    else if (e.key === 'End') { e.preventDefault(); btns[btns.length - 1]?.focus(); }
-    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu('escape'); }
-    else if ((e.key === 'Delete' || e.key === 'Backspace') && document.activeElement?._onDelete) { e.preventDefault(); document.activeElement._onDelete(); }
-    else if (e.key === 'Tab') { e.preventDefault(); }
-  });
+    const i = btns.indexOf(active);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (btns.length) btns[(i + 1) % btns.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (btns.length) btns[i <= 0 ? btns.length - 1 : i - 1]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      if (btns.length) btns[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      if (btns.length) btns[btns.length - 1]?.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      closeMenu('escape');
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && el.contains(active) && active?._onDelete) {
+      e.preventDefault();
+      active._onDelete();
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+    }
+  };
+  document.addEventListener('keydown', onMenuKeyDown, true);
+  el._cleanup = () => document.removeEventListener('keydown', onMenuKeyDown, true);
   return el;
 }
 document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeMenu('outside'); }, true);

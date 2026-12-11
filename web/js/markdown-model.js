@@ -261,6 +261,26 @@ export function safeHref(url) {
   } catch { return ''; }
 }
 
+// safeCodeHttpUrl validates a pure http(s) URL inside an inline code span
+// (e.g. `https://docs.example.com/page`). Rejects whitespace, control chars,
+// URI-template placeholders like `{id}` / `<id>` / `https://...` / `*.host`
+// so API templates and snippets stay copyable code pills without mutation.
+export function safeCodeHttpUrl(text) {
+  const raw = String(text || '').trim();
+  if (!raw || /[\s\x00-\x1f\x7f{}<>\\"`]/.test(raw) || !/^https?:\/\//i.test(raw)) return '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    const host = u.hostname;
+    if (!host) return '';
+    if (!/^\[[0-9a-f:.]+\]$/i.test(host)) {
+      const trimmed = host.endsWith('.') && host.length > 1 ? host.slice(0, -1) : host;
+      if (!trimmed || !/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/i.test(trimmed)) return '';
+    }
+    return u.href;
+  } catch { return ''; }
+}
+
 // relativeDest is a document destination a file preview may resolve itself:
 // no scheme (javascript:, data:, file:), no protocol-relative //host, no
 // control characters, at most 2 KiB.
