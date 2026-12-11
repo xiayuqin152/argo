@@ -138,6 +138,11 @@
 .chat-message .sv-text :not(pre) > code[data-copy-code] { cursor: pointer; transition: background-color .14s, border-color .14s, color .14s; }
 .chat-message .sv-text :not(pre) > code[data-copy-code]:hover { background: color-mix(in srgb, var(--chat-code-fg) 10%, var(--secondary)); border-color: color-mix(in srgb, var(--chat-code-fg) 45%, var(--border)); }
 .chat-message[data-role="user"] .sv-text :not(pre) > code[data-copy-code]:hover { background: color-mix(in srgb, var(--chat-code-fg) 8%, var(--card)); border-color: color-mix(in srgb, var(--chat-code-fg) 45%, var(--border)); }
+.chat-message .sv-text a > code { color: inherit; transition: background-color .14s, border-color .14s, color .14s; }
+.chat-message .sv-text a:hover > code { border-color: color-mix(in srgb, var(--chat-link) 45%, var(--border)); }
+.chat-message .sv-text a.chat-code-link { text-decoration: none; }
+.chat-message .sv-text a.chat-code-link > code { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--chat-link) 45%, transparent); text-underline-offset: 2px; }
+.chat-message .sv-text a.chat-code-link:hover > code { text-decoration-color: currentColor; }
 .agent-chat .chat-message .sv-text :not(pre) > code[data-copy-code][data-copied="true"] { color: var(--agent-done); background: color-mix(in srgb, var(--agent-done) 14%, var(--card)); border-color: color-mix(in srgb, var(--agent-done) 45%, var(--border)); animation: chat-copy-hold 1.5s linear 1; }
 .chat-message .sv-text pre { max-width: 100%; min-width: 0; overflow-x: auto; white-space: pre; overflow-wrap: normal; padding: 13px 16px; tab-size: 2; background: var(--secondary); margin: 0; }
 .chat-message .sv-text pre code { white-space: pre; overflow-wrap: normal; background: transparent; padding: 0; font-size: var(--fs-md); line-height: 1.65; }
@@ -363,6 +368,7 @@
   .agent-chat .chat-message:focus-within > .chat-message-actions .chat-copy > svg.i,
   .agent-chat .chat-message-actions:has([data-copied="true"]) .chat-copy > svg.i,
   .chat-message .sv-text a,
+  .chat-message .sv-text a > code,
   .chat-message .sv-text :not(pre) > code[data-copy-code],
   .chat-message .sv-table-copy,
   .agent-chat .chat-copy,

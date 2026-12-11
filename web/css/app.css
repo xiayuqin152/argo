@@ -137,12 +137,14 @@
   --surface-pane: var(--pane);
   --surface-field: var(--secondary);
   --message-user-bg: #303030;     /* own-message bubble; code keeps --secondary */
-  /* chat markdown emphasis (WCAG AA >= 4.5:1 on both --chat-surface and --message-user-bg) */
-  --chat-strong: #7dd3fc;
-  --chat-code-fg: #67d4e8;
-  --chat-quote-border: #4ade80;
-  --chat-quote-fg: #86efac;
+  /* chat markdown emphasis (default scheme: clean-neutral; overridden live by chat-scheme.js; WCAG AA >= 4.5:1) */
+  --chat-strong: #ffffff;
+  --chat-code-fg: #e4e4e7;
+  --chat-quote-border: #8a8a93;
+  --chat-quote-fg: #a8a8b3;
   --chat-link: #60a5fa;
+  /* team timeline edit-tool badge (decoupled from configurable Chat UI themes; WCAG AA >= 4.5:1 on --secondary) */
+  --team-edit-fg: #7dd3fc;
   --seam: var(--border);
   --radius-panel: var(--radius-md);
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;

@@ -275,7 +275,7 @@ test('Team timeline CSS meets WCAG AA contrast in dark & light themes, footer us
       ['lead bar text on 12% data-1/card', fg, colorMix(tok('data-1'), 0.12, card)],
       ['step text on live card', fg, colorMix(tok('agent-working'), 0.08, card)],
       ['step text on failed card', fg, colorMix(tok('agent-error'), 0.08, card)],
-      ['step edit badge on secondary', tok('chat-strong'), sec],
+      ['step edit badge on secondary', tok('team-edit-fg'), sec],
       ['step bash badge on secondary', tok('status-ok'), sec],
       ['step error badge on secondary', tok('status-bad'), sec],
       ['row label on hover pane', fg, colorMix(fg, 0.04, pane)],

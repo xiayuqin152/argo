@@ -57,8 +57,9 @@ export function refuseLoopback(raw, hostID = activeHostID()) {
   window.dispatchEvent(new CustomEvent('loom:native', { detail: { type: 'loopbackRefusal', hostID, url: raw, message: LOOPBACK_UNREACHABLE } }));
 }
 
-function run(destination, raw, { ctx, key, hostID, claim, reuse } = {}) {
+function run(destination, raw, { ctx, key, hostID, claim, reuse, onArgo } = {}) {
   if (destination.kind === 'argo') {
+    onArgo?.();
     // browser.js owns the pane wiring and will reject unsupported contexts.
     bus.emit('open-url', { url: raw, force: 'argo', ctx, key, claim, reuse });
     return;
@@ -75,13 +76,22 @@ function restore(focusTerminal, reason) {
   // Escape and explicit menu actions return to the originating terminal;
   // outside/blur/replace/programmatic closes leave focus where the user moved it.
   if (reason !== 'escape' && reason !== 'action') return false;
-  if (typeof focusTerminal === 'function') { try { focusTerminal(); return true; } catch { /* pane may have closed */ } }
+  if (typeof focusTerminal === 'function') {
+    try { if (focusTerminal() !== false) return true; } catch { /* pane may have closed */ }
+  }
   return false;
 }
 
 function placeMenu(ev, items, focusTerminal) {
-  const x = Number.isFinite(ev?.clientX) ? ev.clientX : 8;
-  const y = Number.isFinite(ev?.clientY) ? ev.clientY : 8;
+  let x = Number.isFinite(ev?.clientX) ? ev.clientX : 8;
+  let y = Number.isFinite(ev?.clientY) ? ev.clientY : 8;
+  if (x === 0 && y === 0 && !ev?.detail) {
+    const rect = ev?.currentTarget?.getBoundingClientRect?.() || ev?.target?.getBoundingClientRect?.();
+    if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.bottom)) {
+      x = rect.left;
+      y = rect.bottom + 4;
+    }
+  }
   const el = contextMenu(x, y, items, { label: '链接操作' });
   const baseRestore = el._restore;
   el._restore = (reason) => {
@@ -93,16 +103,16 @@ function placeMenu(ev, items, focusTerminal) {
 // FT66-04: ⌘/Ctrl+点击 on a localhost link in a pane that is on another
 // machine: the address is that machine's, so ask before opening the dev
 // machine's same port. Two rows only; nothing opens without the second click.
-function openRemoteMenu(raw, ev, target, { remoteHost, focusTerminal, ctx, key, hostID }) {
+function openRemoteMenu(raw, ev, target, { remoteHost, focusTerminal, ctx, key, hostID, onArgo }) {
   const t = remoteLoopbackLabels(remoteHost, raw);
   placeMenu(ev, [
     { header: t.header, title: raw, url: true },
     { label: t.copy, icon: 'copy', onClick: () => { void copy(raw); } },
-    { label: t.open, icon: target.icon, title: `${target.label}：${raw}`, onClick: () => run(target, raw, { ctx, key, hostID }) },
+    { label: t.open, icon: target.icon, title: `${target.label}：${raw}`, onClick: () => run(target, raw, { ctx, key, hostID, onArgo }) },
   ], focusTerminal);
 }
 
-function openMenu(raw, ev, { native, mac, swap, focusTerminal, ctx, key, remoteHost, hostID }) {
+function openMenu(raw, ev, { native, mac, swap, focusTerminal, ctx, key, remoteHost, hostID, onArgo }) {
   const { primary, alternate } = linkDestinations({ native, mac, swap });
   const extra = providedItems(raw, ctx);
   const remote = remoteHost && isLoopbackUrl(raw);
@@ -111,9 +121,9 @@ function openMenu(raw, ev, { native, mac, swap, focusTerminal, ctx, key, remoteH
     ...(extra.length ? [...extra, '-'] : []),
     { label: '复制链接', icon: 'copy', onClick: () => { void copy(raw); } },
     '-',
-    { label: primary.label, icon: primary.icon, key: primary.hint, onClick: () => run(primary, raw, { ctx, key, hostID }) },
+    { label: primary.label, icon: primary.icon, key: primary.hint, onClick: () => run(primary, raw, { ctx, key, hostID, onArgo }) },
   ];
-  if (alternate) items.push({ label: alternate.label, icon: alternate.icon, key: alternate.hint, onClick: () => run(alternate, raw, { ctx, key, hostID }) });
+  if (alternate) items.push({ label: alternate.label, icon: alternate.icon, key: alternate.hint, onClick: () => run(alternate, raw, { ctx, key, hostID, onArgo }) });
   placeMenu(ev, items, focusTerminal);
 }
 
@@ -141,9 +151,9 @@ export function handleTerminalLink(raw, ev, opts = {}) {
     const { primary, alternate } = linkDestinations({ native, mac, swap });
     const target = ev.shiftKey ? (alternate || primary) : primary;
     if (opts.remoteHost && isLoopbackUrl(raw)) openRemoteMenu(raw, ev, target, opts);
-    else run(target, raw, { ctx: opts.ctx, key: opts.key, hostID: opts.hostID });
+    else run(target, raw, { ctx: opts.ctx, key: opts.key, hostID: opts.hostID, onArgo: opts.onArgo });
   } else {
-    openMenu(raw, ev, { native, mac, swap, focusTerminal: opts.focusTerminal, ctx: opts.ctx, key: opts.key, remoteHost: opts.remoteHost, hostID: opts.hostID });
+    openMenu(raw, ev, { native, mac, swap, focusTerminal: opts.focusTerminal, ctx: opts.ctx, key: opts.key, remoteHost: opts.remoteHost, hostID: opts.hostID, onArgo: opts.onArgo });
   }
   return true;
 }

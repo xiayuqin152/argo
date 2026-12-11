@@ -88,12 +88,13 @@
   --hl-com: #6e7781;
   --hl-tag: #116329;
   --hl-attr: #0550ae;
-  /* chat markdown emphasis (darkened to clear WCAG AA >= 4.5:1 on both --chat-surface and --message-user-bg) */
-  --chat-strong: #1e3a5f;
-  --chat-code-fg: #0f5270;
-  --chat-quote-border: #15803d;
-  --chat-quote-fg: #166534;
+  /* chat markdown emphasis (default scheme: clean-neutral-light; overridden live by chat-scheme.js; WCAG AA >= 4.5:1) */
+  --chat-strong: #09090b;
+  --chat-code-fg: #1f2328;
+  --chat-quote-border: #6b7280;
+  --chat-quote-fg: #4b5563;
   --chat-link: #1d4ed8;
+  --team-edit-fg: #1e3a5f;
 }
 /* FT38-01 for the light set: 「增加对比度」 darkens the ring, idle dot,
    separators and secondary text (same targets as app.css's dark block). */

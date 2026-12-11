@@ -1,5 +1,7 @@
 // Pure terminal-link routing rules: no DOM imports, so the real modifier /
 // swap / capability matrix and raw-URL validation are unit-testable.
+import { isLoopbackHost } from './host-egress-model.js';
+
 export function isHttpUrl(raw) {
   if (typeof raw !== 'string' || !raw || /[\s\x00-\x1f]/.test(raw)) return false;
   try {
@@ -56,8 +58,7 @@ export function displayUrl(raw) {
 // Names only: a LAN address (10.x, 192.168.x) is the same host from here.
 export function isLoopbackUrl(raw) {
   if (!isHttpUrl(raw)) return false;
-  const h = new URL(raw).hostname.toLowerCase();
-  return h === 'localhost' || h.endsWith('.localhost') || /^127(?:\.\d{1,3}){3}$/.test(h) || h === '[::1]' || h === '0.0.0.0';
+  return isLoopbackHost(new URL(raw).hostname);
 }
 const mod = (mac) => (mac ? '⌘' : 'Ctrl');
 export const remoteLinkHint = (host, { mac = false } = {}) => `这是 ${host} 上的地址；${mod(mac)}+点击先确认：远程上同一端口是另一个服务`;

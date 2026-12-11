@@ -14,6 +14,7 @@ import { BROWSER_DARK_MODES, browserDarkMigrate, validBrowserDarkExceptions } fr
 import { validAppearance } from './appearance-model.js';
 import { validPerformanceMode } from './performance-model.js';
 import { validTermTheme } from './terminal-themes.js';
+import { validChatTheme } from './chat-themes.js';
 
 export const FORMAT = 'argo-config';
 export const VERSION = 1;
@@ -31,6 +32,8 @@ export const PAGE_SETTINGS = Object.freeze({
   performanceMode: { label: '性能模式', ok: validPerformanceMode },
   termThemeDark: { label: '暗色时的终端配色', ok: (v) => validTermTheme(v, 'dark') },
   termThemeLight: { label: '亮色时的终端配色', ok: (v) => validTermTheme(v, 'light') },
+  chatThemeDark: { label: '暗色时的聊天配色', ok: (v) => validChatTheme(v, 'dark') },
+  chatThemeLight: { label: '亮色时的聊天配色', ok: (v) => validChatTheme(v, 'light') },
   termFontFamily: { label: '终端字体', ok: (v) => typeof v === 'string' && normalizeFontFamily(v) === v },
   termScrollback: { label: '回看行数', ok: (v) => [5000, 10000, 20000].includes(v) },
   termOptionMeta: { label: 'Option 作为 Meta 键', ok: (v) => ['off', 'left', 'both'].includes(v) },

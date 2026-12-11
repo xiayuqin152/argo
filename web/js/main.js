@@ -131,6 +131,7 @@ import { initPorts } from './ports.js';
 import { initAppearance } from './appearance.js';
 import { initPerformanceMode } from './performance-mode.js';
 import { initTermScheme } from './term-scheme.js';
+import { initChatScheme } from './chat-scheme.js';
 import { applyGitStatus, gitErrorText } from './git-status.js';
 import { errorLine } from './error-model.js';
 import './git-op-menu.js';
@@ -149,6 +150,7 @@ if (inNativeShell() && isMac) document.documentElement.classList.add('loom-mac')
 initAppearance();
 initPerformanceMode();
 initTermScheme();
+initChatScheme();
 const titlebar = h('div#titlebar', { 'aria-hidden': 'true' });
 setToastWhere(() => (app.ws ? titlebar.textContent : ''));
 const sideEl = h('aside#sidebar', { 'aria-label': '工作区与上下文' });

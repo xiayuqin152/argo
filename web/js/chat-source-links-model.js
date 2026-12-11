@@ -18,7 +18,7 @@ export function chatSourceFile(text, source, markdown = false) {
     else { try { value = decodeURIComponent(value); } catch { return null; } }
   }
   const token = globalThis.loomPathTokens.codePath(value);
-  if (!token || /^[a-z][\w+.-]*:/i.test(token.path)) return null;
+  if (!token || /^[a-z][\w+.-]*:/i.test(token.path) || token.path.includes('://')) return null;
   const isRelative = !token.path.startsWith('/') && !token.path.startsWith('~/');
   const path = resolveTermPath(token.path, source.cwd, source.home || '');
   if (!path && !isRelative) return null;

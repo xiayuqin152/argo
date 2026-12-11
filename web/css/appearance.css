@@ -38,6 +38,15 @@
 .term-preview-sel, .term-preview-cursor { display: inline-block; vertical-align: top; }
 .term-preview-sel { border-radius: 2px; }
 .term-preview-cursor { width: 1ch; }
+.chat-swatch i { width: 6px; }
+.chat-theme-preview { flex: 1; min-width: 0; padding: 11px 13px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  font-size: var(--fs-md); line-height: 1.65; display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.chat-preview-p { margin: 0; }
+.chat-preview-p strong { font-weight: 600; }
+.chat-preview-code { font-family: var(--font-mono); font-size: var(--fs-sm); padding: 1px 5px; border-radius: var(--radius-xs); border: 1px solid transparent; }
+.chat-preview-link { text-decoration: underline; text-underline-offset: 2px; }
+.chat-preview-quote { padding: 5px 9px; border-left: 3px solid transparent; border-radius: 0 var(--radius-xs) var(--radius-xs) 0; font-size: var(--fs-sm); }
+.chat-preview-note { margin-top: auto; padding-top: 4px; font-size: var(--fs-xs); line-height: 1.45; }
 @media (max-width: 760px) {
   .scheme-picker { grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "list" "preview"; }
 }

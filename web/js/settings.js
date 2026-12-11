@@ -58,6 +58,8 @@ import { SIDEBAR_STYLE_KEY, DEFAULT_SIDEBAR_STYLE, normalizeSidebarStyle } from 
 import { BROWSER_DARK_LABELS } from './browser-dark-model.js';
 import { themeById } from './terminal-themes.js';
 import { termThemeRow } from './term-theme-settings.js';
+import { chatThemeById } from './chat-themes.js';
+import { chatThemeRow } from './chat-theme-settings.js';
 import { herdrCoreSettings } from './herdr-core-settings.js';
 
 // Feature modules add groups to one category: fn() → Node (may fill itself
@@ -109,7 +111,7 @@ bus.on('appearance', (mode) => {
 // External choices such as scrollback, performanceMode or an appearance with unchanged colors
 // need a settings paint even when no appearance event fires.
 bus.on('settings-external', ({ keys }) => {
-  if (open && keys.some((key) => ['uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'termScrollback'].includes(key))) page?.render();
+  if (open && keys.some((key) => ['uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
 });
 bus.on('performance-mode', () => { if (open) page?.render(); });
 bus.on('sidebar-style', () => { if (open) page?.render(); });
@@ -201,6 +203,8 @@ export const SETTINGS_INDEX = [
   { cat: 'appearance', sel: '[data-key="sidebarStyle"]', label: '侧栏风格', k: '侧栏 侧边栏 sidebar persona 经典 风格 样式' },
   { cat: 'appearance', sel: '[data-key="termThemeDark"]', label: '暗色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme dracula nord solarized gruvbox tokyo catppuccin' },
   { cat: 'appearance', sel: '[data-key="termThemeLight"]', label: '亮色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme solarized github one light' },
+  { cat: 'appearance', sel: '[data-key="chatThemeDark"]', label: '暗色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
+  { cat: 'appearance', sel: '[data-key="chatThemeLight"]', label: '亮色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
   { cat: 'terminal', sel: '[data-key="performanceMode"]', label: '性能模式', k: '性能 高性能 省内存 内存 回收 卸载 缓存 performance eco memory' },
   { cat: 'terminal', sel: '[data-key="termFont"]', label: '终端字号', k: '字体 字号 文字大小 font size' },
   { cat: 'terminal', sel: '[data-key="termLineHeight"]', label: '终端行距', k: '行高 line height' },
@@ -260,7 +264,7 @@ function buildPage({ quiet = false } = {}) {
 
   // `own` is re-rendered on every render(); `secs` holds the feature sections
   // built once per open; `optional` hides the tab while both are empty.
-  const add = (id, label, iconName, { keep = false, optional = false, render } = {}) => {
+  const add = (id, label, iconName, { keep = false, optional = false, localOnly = false, render } = {}) => {
     const tabId = 'settings-tab-' + id, panelId = 'settings-panel-' + id;
     const own = h('div.settings-own');
     const secs = h('div.settings-ext-sections');
@@ -269,7 +273,7 @@ function buildPage({ quiet = false } = {}) {
     panel.hidden = true;
     const tab = h('button.settings-tab', { type: 'button', role: 'tab', id: tabId, 'aria-controls': panelId, 'aria-selected': 'false', tabindex: '-1',
       dataset: { cat: id }, onclick: () => show(id) }, icon(iconName), h('span', label), quiet ? null : newDot('set:' + id));
-    const def = { id, label, keep, optional, own, secs, box, panel, tab, render };
+    const def = { id, label, keep, optional, localOnly, own, secs, box, panel, tab, render };
     defs.push(def);
     nav.append(tab);
     content.append(panel);
@@ -296,11 +300,14 @@ function buildPage({ quiet = false } = {}) {
   // The scheme pickers keep their search text while the page re-renders after
   // a pick; closing and reopening 设置 starts clean.
   const schemeUi = { dark: { query: '', scroll: 0 }, light: { query: '', scroll: 0 } };
-  add('appearance', '外观', 'eye', { render: (box) => {
+  const chatSchemeUi = { dark: { query: '', scroll: 0 }, light: { query: '', scroll: 0 } };
+  add('appearance', '外观', 'eye', { localOnly: true, render: (box) => {
     const choose = () => { saveSettings(); page?.render(); };
     const mode = effectiveAppearance();
     labels.termThemeDark = '暗色外观时的终端配色';
     labels.termThemeLight = '亮色外观时的终端配色';
+    labels.chatThemeDark = '暗色外观时的聊天配色';
+    labels.chatThemeLight = '亮色外观时的聊天配色';
     box.append(
       h('h2.settings-h', '外观'),
       h('p.settings-desc', '只影响这台电脑上 Argo 的显示，保存在本地，切换后立即生效，不用刷新页面。'),
@@ -309,6 +316,10 @@ function buildPage({ quiet = false } = {}) {
           seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s)),
         h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona（默认）：四态状态图标、快速筛选与一键全部已读；经典：传统紧凑列表。与侧栏「项目」栏切换按钮实时同步')),
           sidebarStyleSeg())),
+      h('div.set-group', h('h3', '聊天配色'),
+        h('p.settings-desc', '独立于终端配色，专门调整聊天视图里加粗文字、行内代码、链接与引用块的颜色。悬停或按 ↑↓ 先在旁边预览，点选或按回车立即生效，Esc 取消。'),
+        chatThemeRow('dark', '暗色外观时用', '默认「极简中性」，也可以随时换成蓝色、珊瑚红、暖金、Catppuccin 等多种风格', s, choose, { inUse: mode === 'dark', ui: chatSchemeUi.dark, accessibleName: '暗色外观时的聊天配色' }),
+        chatThemeRow('light', '亮色外观时用', '默认「极简中性」，在亮色纸白底上保持清晰对比度', s, choose, { inUse: mode === 'light', ui: chatSchemeUi.light, accessibleName: '亮色外观时的聊天配色' })),
       h('div.set-group', h('h3', '终端配色'),
         h('p.settings-desc', '暗色和亮色外观各用一套终端配色。悬停或按 ↑↓ 先在旁边预览，点选或按回车才保存并应用到所有已打开的终端，Esc 取消。配色悬停可看来源和许可。'),
         termThemeRow('dark', '暗色外观时用', '默认「Argo 默认」与以往的终端配色完全一致', s, choose, { inUse: mode === 'dark', ui: schemeUi.dark }),
@@ -563,15 +574,19 @@ function buildPage({ quiet = false } = {}) {
   let cmdCache = null;
   const invalidateIndex = () => { cmdCache = null; };
   const visibleTabs = () => defs.filter((d) => !d.tab.hidden).map((d) => d.tab);
-  const render = () => {
+  const render = ({ hostOnly = false } = {}) => {
     const claim = page?.content === content ? page.resetFocus : null;
     claim?.beforePaint();
     try {
       invalidateIndex();
       const active = document.activeElement;
       const focusKey = active && content.contains(active) ? active.dataset.key || active.id || null : null;
+      const focusById = !!(active && content.contains(active) && !active.dataset.key && active.id);
+      const sel = active && content.contains(active) && active.tagName === 'INPUT' && typeof active.selectionStart === 'number'
+        ? { start: active.selectionStart, end: active.selectionEnd, dir: active.selectionDirection }
+        : null;
       for (const d of defs) {
-        if (d.keep && d.own.childNodes.length) continue;
+        if ((d.keep || (hostOnly && d.localOnly)) && d.own.childNodes.length) continue;
         d.own.textContent = '';
         d.render(d.own);
         if (d.optional) d.tab.hidden = !d.own.childNodes.length && !d.secs.childNodes.length;
@@ -580,8 +595,15 @@ function buildPage({ quiet = false } = {}) {
       // Reset buttons are created here, so restore their focus afterwards too.
       decorate(content);
       if (focusKey) {
-        const again = [...content.querySelectorAll('[data-key]')].find((x) => x.dataset.key === focusKey);
-        again?.focus();
+        const again = focusById
+          ? [...content.querySelectorAll('[id]')].find((x) => x.id === focusKey)
+          : [...content.querySelectorAll('[data-key]')].find((x) => x.dataset.key === focusKey);
+        if (again && again !== document.activeElement) {
+          again.focus();
+          if (sel && again.tagName === 'INPUT' && typeof again.setSelectionRange === 'function') {
+            try { again.setSelectionRange(sel.start, sel.end, sel.dir); } catch { /* non-text input */ }
+          }
+        }
       }
       // A sync landing right after a palette reveal re-renders the row: keep
       // its flash on the new node.
@@ -722,15 +744,27 @@ function buildCommandIndex(p) {
     if (at) matched.get(at).push(e);
     else unmatched.push(e);
   }
-  const rows = items.map((it) => ({
-    id: 'setting:' + it.key,
-    key: it.key,
-    title: '设置：' + it.title,
-    category: it.kind === 'cat' ? '设置' : '设置 · ' + it.catLabel,
-    baseKeywords: [it.desc, it.keywords].filter(Boolean).join(' '),
-    switchKey: it.kind === 'row' ? (it.el.querySelector('[role="switch"][data-key]')?.dataset.key || '') : '',
-    indexEntries: matched.get(it),
-  }));
+  const titleCounts = new Map();
+  for (const it of items) {
+    if (it.kind !== 'row') continue;
+    const k = `${it.cat}\0${it.title}`;
+    titleCounts.set(k, (titleCounts.get(k) || 0) + 1);
+  }
+  const rows = items.map((it) => {
+    const entries = matched.get(it);
+    const duplicate = it.kind === 'row' && (titleCounts.get(`${it.cat}\0${it.title}`) || 0) > 1;
+    const rowKey = duplicate ? (it.el.querySelector('[data-key]:not(.set-reset)')?.dataset?.key || '') : '';
+    const label = duplicate ? ((rowKey && labels[rowKey]) || (entries.length === 1 && entries[0].label) || it.title) : it.title;
+    return {
+      id: 'setting:' + it.key,
+      key: it.key,
+      title: '设置：' + label,
+      category: it.kind === 'cat' ? '设置' : '设置 · ' + it.catLabel,
+      baseKeywords: [it.desc, it.keywords].filter(Boolean).join(' '),
+      switchKey: it.kind === 'row' ? (it.el.querySelector('[role="switch"][data-key]')?.dataset.key || '') : '',
+      indexEntries: entries,
+    };
+  });
   return { indexLen: SETTINGS_INDEX.length, rows, unmatched };
 }
 
@@ -832,13 +866,13 @@ bus.on('host-settings', (detail) => {
     if (!hostRenderFrame) {
       hostRenderFrame = requestAnimationFrame(() => {
         hostRenderFrame = 0;
-        if (open) page?.render();
+        if (open) page?.render({ hostOnly: true });
       });
     }
     return;
   }
   cancelHostRender();
-  page?.render();
+  page?.render({ hostOnly: true });
 });
 bus.on('host', () => {
   stale = true;
@@ -850,7 +884,7 @@ bus.on('host', () => {
 const labels = {}; // key -> the label of its control
 const onOff = (v) => (v ? '开' : '关');
 // How a default reads in the 「已改」 mark: a switch as 开/关, a choice by its label.
-const CHOICE_TEXT = { uiAppearance: (v) => APPEARANCE_LABELS[v], performanceMode: (v) => PERFORMANCE_MODE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name };
+const CHOICE_TEXT = { uiAppearance: (v) => APPEARANCE_LABELS[v], performanceMode: (v) => PERFORMANCE_MODE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name, chatThemeDark: (v) => chatThemeById(v)?.name, chatThemeLight: (v) => chatThemeById(v)?.name };
 const valueText = (v, key) => (typeof v === 'boolean' ? onOff(v) : CHOICE_TEXT[key]?.(v) ?? String(v));
 const defaultOf = (key) => (sourceOf(key) ? hostState().defaults[key] : DEFAULT_SETTINGS[key]);
 
@@ -929,7 +963,7 @@ function resetSetting(key) {
   // A body fallback or a disconnected node alone never establishes ownership.
   const focus = () => {
     validate();
-    if (current()) pick(owner.content).find((x) => x.dataset.key === key)?.focus();
+    if (current()) focusSettingControl(owner.content, key);
   };
   const restore = (saving) => saving.then(focus).finally(cancel);
   if (typeof def === 'boolean') { restore(setSwitch(key, def)); return; }
@@ -944,6 +978,23 @@ function resetSetting(key) {
 
 // ---- small controls (shared by the built-in categories) ----
 const pick = (root) => [...root.querySelectorAll('[data-key]')];
+function focusSettingControl(root, key) {
+  const el = pick(root).find((x) => x.dataset.key === key);
+  if (!el) return;
+  const role = el.getAttribute?.('role');
+  const nativeFocusable = el.tagName === 'BUTTON' || el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA' || el.tagName === 'A';
+  if (role === 'radiogroup' || role === 'group' || (!nativeFocusable && !el.hasAttribute?.('tabindex'))) {
+    const kids = pick(el).filter((x) => x !== el);
+    const active = kids.find((x) => x.getAttribute?.('aria-checked') === 'true' || x.getAttribute?.('aria-pressed') === 'true')
+      || kids.find((x) => x.getAttribute?.('tabindex') === '0')
+      || kids[0];
+    if (active) { active.focus(); return; }
+    const row = el.closest?.('.set-row');
+    const fallback = row?.querySelector?.('input, button:not(.set-reset), select, textarea');
+    if (fallback) { fallback.focus(); return; }
+  }
+  el.focus();
+}
 function setPlanLimit(v) {
   return hostWrite('continuePlanLimit', v, '没有保存自动续跑次数：');
 }

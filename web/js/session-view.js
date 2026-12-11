@@ -3,7 +3,7 @@
 // from the end of its transcript. It opens at the last Agent answer, or at a
 // full-text hit; scrolling up loads earlier records. Nothing is launched:
 // 「恢复」 and 「分叉」 are explicit buttons.
-import { h, cliLogo, cliLabel, bus, timeTag, soon } from './util.js';
+import { h, cliLogo, cliLabel, bus, timeTag, soon, isMac } from './util.js';
 import { api } from './api.js';
 import { app } from './state.js';
 import { toast, toastError, confirmDialog } from './ui.js';
@@ -11,7 +11,8 @@ import { registerPaneType, addPane, revealPane, notePaneFocus, allPanes, closePa
 import { renderMarkdown } from './session-markdown.js';
 export { renderMarkdown } from './session-markdown.js';
 import { createPaneCloseButton } from './pane-close.js';
-import { openExternal } from './bridge.js';
+import { inNativeShell } from './bridge.js';
+import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
 import { openAnswer, checkAnswerSource } from './agent-answer.js';
 import { copyLater } from './clipboard.js';
 import { activeHostID } from './host-client.js';
@@ -308,7 +309,14 @@ class SessionPane {
         h('ol', ...steps.map((s) => h('li', { title: s.Text || s.text || '' }, s.Text || s.text || ''))));
     }
     const text = it.text || '';
-    const body = h('div.sv-text', ...renderMarkdown(text));
+    const linkOpts = {
+      openLink: (url, ev) => handleTerminalLink(url, ev, {
+        native: inNativeShell(), mac: isMac, swap: !!app.settings?.browserLinkSwap,
+        ctx: this.ws === app.wsId ? this.ctx : undefined, key: this.ws === app.wsId ? this.key : undefined, hostID: this.answerHostID,
+      }),
+      linkHint: () => terminalLinkHint({ native: inNativeShell(), mac: isMac, swap: !!app.settings?.browserLinkSwap }),
+    };
+    const body = h('div.sv-text', ...renderMarkdown(text, linkOpts));
     const node = h('div.sv-msg', { dataset: { role: it.role || '' } },
       h('div.sv-meta', h('span.sv-role', roleLabel(it)), timeTag(it.at, { cls: '.sv-time' })),
       body);

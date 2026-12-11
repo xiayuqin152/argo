@@ -17,9 +17,10 @@ import { DEFAULT_BROWSER_DARK_MODE, browserDarkMode, validBrowserDarkExceptions 
 import { DEFAULT_APPEARANCE, validAppearance } from './appearance-model.js';
 import { DEFAULT_PERFORMANCE_MODE, validPerformanceMode } from './performance-model.js';
 import { TERM_THEME_DEFAULTS, validTermTheme } from './terminal-themes.js';
+import { CHAT_THEME_DEFAULTS, validChatTheme } from './chat-themes.js';
 import { boot } from './caps.js';
 
-export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, uiAppearance: DEFAULT_APPEARANCE, performanceMode: DEFAULT_PERFORMANCE_MODE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, autoManageCLI: true, takeoverHint: true, webSearchHint: true, customShortcuts: {} }; // Orca: terminal 14px
+export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, uiAppearance: DEFAULT_APPEARANCE, performanceMode: DEFAULT_PERFORMANCE_MODE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, chatThemeDark: CHAT_THEME_DEFAULTS.dark, chatThemeLight: CHAT_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, autoManageCLI: true, takeoverHint: true, webSearchHint: true, customShortcuts: {} }; // Orca: terminal 14px
 
 // U082: the old single `notify` switch was both halves' initial value. The
 // value migrates once; there is no remaining `notify` branch.
@@ -181,25 +182,46 @@ export function markProjectViewsStale() {
 }
 export const projectViewsSettled = () => viewsStale?.promise;
 
-app.settings.termLineHeight = typeof app.settings.termLineHeight === 'number' && Number.isFinite(app.settings.termLineHeight) ? Math.min(3, Math.max(0.8, Math.round(app.settings.termLineHeight * 100) / 100)) : 1;
+function sanitizeStoredSettings(target, { onlyPresent = false } = {}) {
+  if (!onlyPresent || 'termLineHeight' in target) {
+    target.termLineHeight = typeof target.termLineHeight === 'number' && Number.isFinite(target.termLineHeight) ? Math.min(3, Math.max(0.8, Math.round(target.termLineHeight * 100) / 100)) : 1;
+  }
+  if (!onlyPresent || 'termScrollback' in target) {
+    if (!SCROLLBACK_CHOICES.includes(target.termScrollback)) target.termScrollback = DEFAULT_SETTINGS.termScrollback;
+  }
+  if (!onlyPresent || 'termFontFamily' in target) {
+    const f = normalizeFontFamily(target.termFontFamily);
+    target.termFontFamily = f === null ? '' : f;
+  }
+  if (!onlyPresent || 'termOptionMeta' in target) {
+    if (!OPTION_META_CHOICES.includes(target.termOptionMeta)) target.termOptionMeta = DEFAULT_SETTINGS.termOptionMeta;
+  }
+  if (!onlyPresent || 'browserDarkMode' in target) {
+    target.browserDarkMode = browserDarkMode(target.browserDarkMode);
+  }
+  if (!onlyPresent || 'uiAppearance' in target) {
+    if (!validAppearance(target.uiAppearance)) target.uiAppearance = DEFAULT_SETTINGS.uiAppearance;
+  }
+  if (!onlyPresent || 'performanceMode' in target) {
+    if (!validPerformanceMode(target.performanceMode)) target.performanceMode = DEFAULT_SETTINGS.performanceMode;
+  }
+  for (const mode of ['dark', 'light']) {
+    const key = mode === 'dark' ? 'termThemeDark' : 'termThemeLight';
+    if ((!onlyPresent || key in target) && !validTermTheme(target[key], mode)) target[key] = DEFAULT_SETTINGS[key];
+    const chatKey = mode === 'dark' ? 'chatThemeDark' : 'chatThemeLight';
+    if ((!onlyPresent || chatKey in target) && !validChatTheme(target[chatKey], mode)) target[chatKey] = DEFAULT_SETTINGS[chatKey];
+  }
+  if (!onlyPresent || 'browserDarkExceptions' in target) {
+    if (!validBrowserDarkExceptions(target.browserDarkExceptions)) target.browserDarkExceptions = DEFAULT_SETTINGS.browserDarkExceptions;
+  }
+  return target;
+}
+
 // TM-10 / TM-09: only the offered values survive a hand-edited store.
 export const SCROLLBACK_CHOICES = [5000, 10000, 20000];
 export const OPTION_META_CHOICES = ['off', 'left', 'both'];
-if (!SCROLLBACK_CHOICES.includes(app.settings.termScrollback)) app.settings.termScrollback = DEFAULT_SETTINGS.termScrollback;
-// FT18-02: a stored font list that is not one falls back to the default.
-{ const f = normalizeFontFamily(app.settings.termFontFamily); app.settings.termFontFamily = f === null ? '' : f; }
-if (!OPTION_META_CHOICES.includes(app.settings.termOptionMeta)) app.settings.termOptionMeta = DEFAULT_SETTINGS.termOptionMeta;
-// 网页暗色: the old `force` is read as `app` (browser-dark-model.js); an unknown mode falls back to the default.
-app.settings.browserDarkMode = browserDarkMode(app.settings.browserDarkMode);
-// 界面外观、性能模式 and 终端配色: only the offered values survive a hand-edited store.
-if (!validAppearance(app.settings.uiAppearance)) app.settings.uiAppearance = DEFAULT_SETTINGS.uiAppearance;
-if (!validPerformanceMode(app.settings.performanceMode)) app.settings.performanceMode = DEFAULT_SETTINGS.performanceMode;
+sanitizeStoredSettings(app.settings);
 export const performanceModeStoredAtBoot = () => validPerformanceMode(storedSnapshot.performanceMode);
-for (const mode of ['dark', 'light']) {
-  const key = mode === 'dark' ? 'termThemeDark' : 'termThemeLight';
-  if (!validTermTheme(app.settings[key], mode)) app.settings[key] = DEFAULT_SETTINGS[key];
-}
-if (!validBrowserDarkExceptions(app.settings.browserDarkExceptions)) app.settings.browserDarkExceptions = DEFAULT_SETTINGS.browserDarkExceptions;
 
 // The legacy `notify` migration and the normalizations above changed this
 // page's values at boot. They are pending like a later edit, as the old
@@ -368,6 +390,7 @@ export function saveSettings() {
     // The page now runs on the record it wrote, other windows' fields included.
     // Write the raw value, not through the proxy: these are not local edits.
     Object.assign(settingsValue, merged);
+    sanitizeStoredSettings(settingsValue);
     settingsWrites.clear();
   }
   bus.emit('settings', app.settings, { persisted });
@@ -382,7 +405,8 @@ window.addEventListener('storage', (event) => {
   let record;
   try { record = JSON.parse(event.newValue); } catch { return; }
   if (!record || typeof record !== 'object' || Array.isArray(record)) return;
-  const applied = applyExternalSettings(settingsValue, record, settingsWrites);
+  const sanitized = sanitizeStoredSettings({ ...record }, { onlyPresent: true });
+  const applied = applyExternalSettings(settingsValue, sanitized, settingsWrites);
   if (!applied.length) return;
   bus.emit('settings', app.settings);
   bus.emit('settings-external', { keys: applied });

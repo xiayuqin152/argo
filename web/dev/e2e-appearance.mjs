@@ -507,7 +507,7 @@ async function runEngine(pw, engine) {
       await openSettings('appearance');
       // 两个选择器之间按设置页分组的节奏（18px 外距 + 分隔线 + 12px 内距），不再贴着上面的列表。
       const gap = await ev(`(() => {
-        const rows = document.querySelectorAll('#settings .scheme-row');
+        const rows = [...document.querySelectorAll('#settings .scheme-row')].filter((r) => r.querySelector('[data-key="termThemeDark"], [data-key="termThemeLight"]'));
         return Math.round(rows[1].querySelector('.lbl').getBoundingClientRect().top - rows[0].querySelector('.scheme-picker').getBoundingClientRect().bottom);
       })()`);
       ok(gap >= 28, `亮色标题离暗色选择器 ${gap}px`);
@@ -550,14 +550,29 @@ async function runEngine(pw, engine) {
           ms: performance.now() - t0,
           pickers: document.querySelectorAll('#settings .scheme-picker').length,
           previews: document.querySelectorAll('#settings .term-theme-preview').length,
+          chatPreviews: document.querySelectorAll('#settings .chat-theme-preview').length,
           options: document.querySelectorAll('#settings .scheme-opt').length,
         }));
       })`);
-      ok(t.pickers === 2 && t.previews === 2, JSON.stringify(t));
-      ok(t.options >= 26, `两套共 ${t.options} 项`);
+      ok(t.pickers === 4 && t.previews === 2 && t.chatPreviews === 2, JSON.stringify(t));
+      ok(t.options >= 50, `聊天+终端共 ${t.options} 项`);
       ok(t.ms < 1500, `打开耗时 ${Math.round(t.ms)}ms`);
-      console.log(`     打开外观设置并画出两套配色：${Math.round(t.ms)}ms（${t.options} 项，${t.previews} 个预览）`);
+      console.log(`     打开外观设置并画出聊天与终端配色：${Math.round(t.ms)}ms（${t.options} 项，${t.chatPreviews}+${t.previews} 个预览）`);
       await shot('dark-13b-term-scheme-reopen');
+    });
+    await check('chat schemes: independent from terminal schemes, live CSS update, search and Escape cancel', async () => {
+      await openSettings('appearance');
+      ok(await css('--chat-strong') === '#ffffff', '默认极简中性 --chat-strong');
+      await page.locator('#settings button[data-key="chatThemeDark:azure-bold"]').click();
+      await until(`getComputedStyle(document.documentElement).getPropertyValue('--chat-strong').trim() === '#7dd3fc'`, '切到澄蓝强调立即生效');
+      ok(await ev(`__loom.term.paneOf(${JSON.stringify(sh1.id)}).term.options.theme.background`) === '#141414', '切聊天配色不影响终端画布');
+      await page.locator('#settings .scheme-search[aria-label="搜索暗色外观时的聊天配色"]').fill('rose pine');
+      await sleep(100);
+      ok((await page.locator('#settings [data-key="chatThemeDark"] .scheme-opt').count()) === 1, 'rose pine 折叠音标命中 Rosé Pine');
+      await page.locator('#settings .scheme-search[aria-label="搜索暗色外观时的聊天配色"]').fill('');
+      await sleep(100);
+      await page.locator('#settings button[data-key="chatThemeDark:clean-neutral"]').click();
+      await until(`getComputedStyle(document.documentElement).getPropertyValue('--chat-strong').trim() === '#ffffff'`, '恢复极简中性');
     });
 
     // ---------- 跟随系统 ----------

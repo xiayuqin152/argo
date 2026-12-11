@@ -3,7 +3,7 @@ import { h, icon } from './util.js';
 import { openExternal } from './bridge.js';
 import { toast } from './ui.js';
 import { copyText } from './clipboard.js';
-import { parseMarkdown } from './markdown-model.js';
+import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
 import { chatSourceFile } from './chat-source-links-model.js';
 import { viewImage } from './images.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
@@ -120,6 +120,90 @@ async function copyValue(text, done) {
   }
 }
 
+function hasNonEmptySelection() {
+  const sel = typeof document !== 'undefined' && typeof document.getSelection === 'function' ? document.getSelection() : null;
+  return !!(sel && !sel.isCollapsed && String(sel.toString?.() || '').trim());
+}
+
+// Only suppress pointer clicks whose active selection intersects the link;
+// keyboard Enter (detail === 0) and unrelated selections elsewhere still open.
+function hasPointerSelectionOn(e, el) {
+  if (!e || !(e.detail > 0)) return false;
+  const sel = typeof document !== 'undefined' && typeof document.getSelection === 'function' ? document.getSelection() : null;
+  if (!sel || sel.isCollapsed || !String(sel.toString?.() || '').trim()) return false;
+  if (el && typeof sel.containsNode === 'function') return sel.containsNode(el, true);
+  return true;
+}
+
+// Pure http(s) URL inside an inline code span (e.g. `https://...`): treated
+// as an actionable link instead of copy-only so users can open it in Argo's
+// browser, the system browser, or copy it from the shared link menu.
+function resolveCodeHttpUrl(text) {
+  if (typeof safeCodeHttpUrl === 'function') return safeCodeHttpUrl(text);
+  const raw = String(text || '').trim();
+  if (!raw || /[\s\x00-\x1f\x7f{}<>\\"`]/.test(raw) || !/^https?:\/\//i.test(raw)) return '';
+  if (typeof URL === 'function') {
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      const host = u.hostname;
+      if (!host) return '';
+      if (!/^\[[0-9a-f:.]+\]$/i.test(host)) {
+        const trimmed = host.endsWith('.') && host.length > 1 ? host.slice(0, -1) : host;
+        if (!trimmed || !/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/i.test(trimmed)) return '';
+      }
+      return u.href;
+    } catch { return ''; }
+  }
+  const parsed = parseMarkdown(raw);
+  const first = parsed.length === 1 && parsed[0].type === 'para' && parsed[0].inline?.length === 1 ? parsed[0].inline[0] : null;
+  if (!(first?.type === 'link' && !first.relative && first.href)) return '';
+  const m = first.href.match(/^https?:\/\/(\[[0-9a-f:.]+\]|[^/:?#]+)/i);
+  const host = m ? m[1] : '';
+  if (!host) return '';
+  if (!/^\[[0-9a-f:.]+\]$/i.test(host)) {
+    const trimmed = host.endsWith('.') && host.length > 1 ? host.slice(0, -1) : host;
+    if (!trimmed || !/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/i.test(trimmed)) return '';
+  }
+  return first.href;
+}
+
+function makeExternalLink(href, children, options, cls = '') {
+  const title = typeof options?.linkHint === 'function' ? options.linkHint(href) : '';
+  const attrs = {
+    href,
+    rel: 'noopener noreferrer',
+    target: '_blank',
+    ...(title ? { title } : {}),
+    onauxclick: (e) => {
+      if (e?.button === 1) e.preventDefault?.();
+    },
+    onclick: (e) => {
+      if (hasPointerSelectionOn(e, e?.currentTarget)) {
+        e?.preventDefault?.();
+        return;
+      }
+      if (typeof options?.openLink === 'function') {
+        const handled = options.openLink(href, e);
+        if (handled === true) return;
+        if (handled === false) {
+          e?.preventDefault?.();
+          return;
+        }
+      }
+      e?.preventDefault?.();
+      openExternal(href);
+    },
+  };
+  if (typeof options?.linkHint === 'function') {
+    attrs.onmouseenter = (e) => {
+      const next = options.linkHint(href) || '';
+      if (e?.currentTarget && next && e.currentTarget.title !== next) e.currentTarget.title = next;
+    };
+  }
+  return h(cls ? `a.${cls}` : 'a', attrs, ...children);
+}
+
 function inlineNodes(nodes, options) {
   const local = (text, children, markdown = false) => {
     const file = options?.openFile && chatSourceFile(text, options.source, markdown);
@@ -130,16 +214,20 @@ function inlineNodes(nodes, options) {
     switch (n.type) {
       case 'code': {
         const chip = n.text.length > 0 && n.text.length <= 24 && !/\s/.test(n.text);
-        const link = options?.inLink ? null : local(n.text, [n.text]);
-        if (link || !n.text || options?.inLink) return h('code', chip ? { dataset: { chip: '' } } : null, link || n.text);
+        if (!options?.inLink) {
+          const link = local(n.text, [n.text]);
+          if (link) return h('code', chip ? { dataset: { chip: '' } } : null, link);
+          const codeUrl = resolveCodeHttpUrl(n.text);
+          if (codeUrl) return makeExternalLink(codeUrl, [h('code', chip ? { dataset: { chip: '' } } : null, n.text)], options, 'chat-code-link');
+        }
+        if (!n.text || options?.inLink) return h('code', chip ? { dataset: { chip: '' } } : null, n.text);
         const codeEl = h('code', {
           dataset: chip ? { chip: '', copyCode: '' } : { copyCode: '' },
           title: '点击复制',
           onclick: (e) => {
             if (e && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) return;
             if (codeEl.closest?.('a')) return;
-            const sel = typeof document !== 'undefined' && typeof document.getSelection === 'function' ? document.getSelection() : null;
-            if (sel && !sel.isCollapsed && String(sel.toString?.() || '').trim()) return;
+            if (hasNonEmptySelection()) return;
             Promise.resolve(copyValue(n.text, '已复制')).then((ok) => { if (ok !== false) flashMdCopied(codeEl); });
           },
         }, n.text);
@@ -151,7 +239,7 @@ function inlineNodes(nodes, options) {
       case 'link': {
         const children = inlineNodes(n.children, { inLink: true });
         if (n.relative) return local(n.href, children, true) || h('span', { title: n.href }, ...children);
-        return h('a', { href: n.href, rel: 'noopener noreferrer', target: '_blank', onclick: (e) => { e.preventDefault(); openExternal(n.href); } }, ...children);
+        return makeExternalLink(n.href, children, options);
       }
       default: return document.createTextNode(n.text);
     }
