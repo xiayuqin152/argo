@@ -108,7 +108,7 @@ func (q *runQueue) schedule(run string, it queueItem) error {
 // The queue is written first, so a failed write moves nothing and the next
 // look tries again. When only the scheduled file cannot be rewritten
 // afterwards, this loomd still drops the messages from its schedule (they
-// are queued now) and logs it; ids already queued are never added twice.
+// are queued now) and logs it; ids already queued or sent are never added again.
 func (h *queueHub) promoteDue(run string, q *runQueue, now time.Time) (int, error) {
 	if q.laterErr != "" || len(q.later) == 0 {
 		return 0, nil
@@ -129,7 +129,7 @@ func (h *queueHub) promoteDue(run string, q *runQueue, now time.Time) (int, erro
 	items := append([]queueItem{}, before...)
 	added := 0
 	for _, it := range due {
-		if indexOf(items, it.ID) < 0 {
+		if indexOf(items, it.ID) < 0 && !slices.Contains(q.doc.Sent, it.ID) {
 			items = append(items, it)
 			added++
 		}

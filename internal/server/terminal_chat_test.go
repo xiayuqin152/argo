@@ -422,6 +422,62 @@ func TestTerminalChatIdentityOnlyEndpoint(t *testing.T) {
 	}
 }
 
+func TestTerminalChatIdentitySourceMatchesOrdinaryPage(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	term, m := notificationAgent(t, e, ws, root)
+	path := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
+	base := "/api/terminals/" + term.ID + "/chat"
+
+	assertSource := func(requireSource bool, wantEnd int64) {
+		t.Helper()
+		var ordinary struct {
+			Source string `json:"source"`
+		}
+		e.api(http.MethodGet, base+"?session="+m.RootSessionID, nil, &ordinary)
+		w := e.do(http.MethodGet, base+"?identity=1&session="+m.RootSessionID, nil, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("identity=1 status = %d %s", w.Code, w.Body)
+		}
+		var identity struct {
+			Identity terminalAgentIdentity `json:"identity"`
+			Source   string                `json:"source"`
+			End      int64                 `json:"end"`
+			Items    json.RawMessage       `json:"items"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &identity); err != nil {
+			t.Fatal(err)
+		}
+		if !identity.Identity.Valid() || identity.Identity.Session != m.RootSessionID {
+			t.Fatalf("identity=1 identity = %+v", identity.Identity)
+		}
+		if identity.Source != ordinary.Source || requireSource && ordinary.Source == "" {
+			t.Fatalf("identity source = %q, ordinary page source = %q", identity.Source, ordinary.Source)
+		}
+		if len(identity.Items) != 0 {
+			t.Fatalf("identity=1 returned items: %s", identity.Items)
+		}
+		if identity.End != wantEnd {
+			t.Fatalf("identity=1 end = %d, want %d", identity.End, wantEnd)
+		}
+		body := w.Body.String()
+		if strings.Contains(body, path) || strings.Contains(body, root) || strings.Contains(body, e.home) {
+			t.Fatalf("identity=1 leaked an absolute path: %s", body)
+		}
+	}
+
+	// A missing transcript keeps the same source semantics as the ordinary
+	// fresh page; identity=1 must not infer a different source.
+	assertSource(false, 0)
+	line := `{"type":"user","uuid":"u","message":{"content":"native user"}}` + "\n"
+	write(t, path, line)
+	assertSource(true, int64(len(line)))
+}
+
 func TestTerminalChatUnmanagedClaudePasteOnlyAndNotSent(t *testing.T) {
 	if isolate(t) {
 		return

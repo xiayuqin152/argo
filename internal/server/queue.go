@@ -1280,7 +1280,7 @@ type DeliverOptions struct {
 	MaxPending int
 	Images     []string // native image paths pasted separately before Text
 	Submit     bool     // press Enter after the paste (a complete instruction)
-	Source     string // label shown in the queue: reference, note, drop, fork, composer…
+	Source     string   // label shown in the queue: reference, note, drop, fork, composer…
 	// When is "auto" (default: deliver now unless the Agent is working or
 	// messages are already queued, else queue), "queue" (always queue),
 	// "now" (write at once, even while it works), "steer" (Claude Code and
@@ -1574,6 +1574,19 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			if why := userFirst(q, t, time.Now()); why != "" {
 				return DeliverResult{}, preWrite(errUserFirst{why})
 			}
+		}
+		// An unanswered native async Codex question has no dialog, but that fact
+		// alone never authorises a terminal write. Only the user's ordinary Chat
+		// auto-send enters this scoped path, with no pending or scheduled delivery
+		// to jump. It goes to Codex's native queue so the CLI owns delivery timing;
+		// if native queueing is unavailable it remains in Argo's queue.
+		if opt.When == "auto" && opt.User && opt.Source == "chat" && opt.Submit && len(it.Images) == 0 &&
+			!providers.CodexSlashCommand(it.Text) && t.engine == "codex" && t.view.State == state.Waiting &&
+			t.asyncAskOnly && t.hold == "" && !q.starting && !q.interrupting && !q.switchingModel &&
+			pendingCount(q.doc.Items) == 0 && len(q.later) == 0 && q.nativeUnknownHold() == "" {
+			res, changed, err := h.deliverAsyncChat(run, q, t, it)
+			nativeChanged = changed
+			return res, err
 		}
 		if opt.When == "now" {
 			if q.interrupting {

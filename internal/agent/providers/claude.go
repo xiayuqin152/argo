@@ -1248,7 +1248,7 @@ func claudeUserEntryText(text string) string {
 	return UnwrapPastedContent(text)
 }
 
-func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire) (string, []model.Image) {
+func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire, directImages []model.Image) (string, []model.Image) {
 	if contentStr != "" {
 		if isHarnessInjectedUserText(contentStr) {
 			return "", nil
@@ -1259,26 +1259,17 @@ func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire) (s
 		return "", nil
 	}
 	var parts []string
-	hasImage := false
 	for i := range blocks {
-		switch blocks[i].Type {
-		case "tool_result":
+		if blocks[i].Type != "text" {
 			continue
-		case "text":
-			text := blocks[i].Text
-			if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
-				continue
-			}
-			parts = append(parts, text)
-		case "image":
-			hasImage = true
 		}
+		text := blocks[i].Text
+		if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
+			continue
+		}
+		parts = append(parts, text)
 	}
-	var imgs []model.Image
-	if hasImage {
-		imgs = claudeImagesWire(blocks, false)
-	}
-	return strings.Join(parts, "\n"), imgs
+	return strings.Join(parts, "\n"), directImages
 }
 
 func claudePersonaPeerWire(origin *claudeOriginWire, hasOrigin bool, contentStr string, blocks []claudeContentBlockWire) (text string, stop, ok bool) {
@@ -1752,7 +1743,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	}
 	if w.Type == "user" && hasOrigin && origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification" {
 		if len(blocks) > 0 {
-			addClaudeImagesList(agent, claudeImagesWire(blocks, true), model.Entry{Time: stamp, Role: w.Type})
+			addClaudeImagesList(agent, collectClaudeImagesWire(blocks, false).images, model.Entry{Time: stamp, Role: w.Type})
 		}
 		text := contentStr
 		if text == "" {
@@ -1788,13 +1779,10 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		f.replied = false
 		return
 	}
+	entryImages := collectClaudeImagesWire(blocks, true)
 	var prompted bool
-	var predecodedDirectImages []model.Image
-	hadDirectImageScan := false
 	if w.Type == "user" && !w.IsMeta && !w.IsCompactSummary {
-		uText, uImages := claudeUserPromptWire(contentStr, blocks)
-		predecodedDirectImages = uImages
-		hadDirectImageScan = true
+		uText, uImages := claudeUserPromptWire(contentStr, blocks, entryImages.direct)
 		if uText != "" || len(uImages) > 0 {
 			var originMsgID string
 			if hasOrigin {
@@ -1807,22 +1795,6 @@ func (f *claudeFile) applyUserOrAssistantWire(
 			trimUserTurnImages(agent)
 			prompted = true
 		}
-	}
-	if len(blocks) > 0 {
-		var entryImages []model.Image
-		if hadDirectImageScan {
-			toolImgs := claudeImagesWireMode(blocks, false, true)
-			if len(predecodedDirectImages) > 0 && len(toolImgs) > 0 {
-				entryImages = append(append([]model.Image(nil), predecodedDirectImages...), toolImgs...)
-			} else if len(predecodedDirectImages) > 0 {
-				entryImages = predecodedDirectImages
-			} else {
-				entryImages = toolImgs
-			}
-		} else {
-			entryImages = claudeImagesWire(blocks, true)
-		}
-		addClaudeImagesList(agent, entryImages, model.Entry{Time: stamp, Role: w.Type})
 	}
 	titled := w.Type == "user" && s != nil && agent.Task == "" && !w.IsMeta && !w.IsCompactSummary
 	started := prompted || (w.Type == "user" && claudeHarnessTurnWire(w, contentStr, blocks))
@@ -1845,8 +1817,16 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		}
 	}
 	asked := false
+	imageCursor := 0
 	for i := range blocks {
 		blk := &blocks[i]
+		firstImage := imageCursor
+		for imageCursor < len(entryImages.topBlocks) && entryImages.topBlocks[imageCursor] == i {
+			imageCursor++
+		}
+		if firstImage < imageCursor {
+			addClaudeImagesList(agent, entryImages.images[firstImage:imageCursor], model.Entry{Time: stamp, Role: w.Type})
+		}
 		switch blk.Type {
 		case "text":
 			if w.Type == "user" {
@@ -1996,7 +1976,9 @@ func (f *claudeFile) applyUserOrAssistantWire(
 			}
 			if f.asks[callID] {
 				delete(f.asks, callID)
-				agent.Ask = nil
+				if agent.Ask != nil && agent.Ask.ID == callID {
+					agent.Ask = nil
+				}
 			}
 			delete(f.dispatchCalls, callID)
 			delete(f.shellCalls, callID)
@@ -2815,9 +2797,10 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	}
 	meta, _ := o["isMeta"].(bool)
 	summary, _ := o["isCompactSummary"].(bool)
+	entryImages := collectClaudeImages(content, true)
 	var prompted bool
 	if role == "user" && !meta && !summary {
-		uText, uImages := claudeUserPrompt(content)
+		uText, uImages := claudeUserPromptText(content), entryImages.direct
 		if uText != "" || len(uImages) > 0 {
 			if !f.noteCommand(o) {
 				return
@@ -2826,7 +2809,6 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			prompted = true
 		}
 	}
-	addClaudeImages(agent, content, model.Entry{Time: stamp, Role: role})
 	titled := role == "user" && s != nil && agent.Task == "" && !meta && !summary
 	started := prompted || (role == "user" && claudeHarnessTurn(o, content))
 	if started {
@@ -2848,8 +2830,16 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		}
 	}
 	asked := false
-	for _, chunk := range arr(content) {
+	imageCursor := 0
+	for i, chunk := range arr(content) {
 		c := obj(chunk)
+		firstImage := imageCursor
+		for imageCursor < len(entryImages.topBlocks) && entryImages.topBlocks[imageCursor] == i {
+			imageCursor++
+		}
+		if firstImage < imageCursor {
+			addClaudeImagesList(agent, entryImages.images[firstImage:imageCursor], model.Entry{Time: stamp, Role: role})
+		}
 		switch str(c["type"]) {
 		case "text":
 			if role == "user" {
@@ -3027,7 +3017,9 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			}
 			if f.asks[callID] {
 				delete(f.asks, callID)
-				agent.Ask = nil
+				if agent.Ask != nil && agent.Ask.ID == callID {
+					agent.Ask = nil
+				}
 			}
 			delete(f.dispatchCalls, callID)
 			delete(f.shellCalls, callID)
@@ -3817,30 +3809,39 @@ func addClaudeUserTurn(a *model.Agent, o object) bool {
 // and images outside tool_result blocks are kept. It never inspects another
 // record, so snapshot/replay idempotence stays with AddUserTurn.
 func claudeUserPrompt(content any) (string, []model.Image) {
-	if text := str(content); text != "" {
-		if isHarnessInjectedUserText(text) {
-			return "", nil
-		}
-		return text, nil
-	}
-	parts := []string{}
 	plain := []any{}
 	for _, block := range arr(content) {
 		c := obj(block)
 		switch str(c["type"]) {
-		case "tool_result":
-			continue // tool output, not a user prompt
-		case "text":
-			text := str(c["text"])
-			if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
-				continue
-			}
-			parts = append(parts, text)
+		case "tool_result", "text":
+			continue
 		default:
 			plain = append(plain, block)
 		}
 	}
-	return strings.Join(parts, "\n"), claudeImages(plain)
+	return claudeUserPromptText(content), claudeImages(plain)
+}
+
+func claudeUserPromptText(content any) string {
+	if text := str(content); text != "" {
+		if isHarnessInjectedUserText(text) {
+			return ""
+		}
+		return text
+	}
+	parts := []string{}
+	for _, block := range arr(content) {
+		c := obj(block)
+		if str(c["type"]) != "text" {
+			continue
+		}
+		text := str(c["text"])
+		if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
+			continue
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n")
 }
 
 // claudeWakeup is the turn's agreed wakeup after a tool call (FT99-02): set by

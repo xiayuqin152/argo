@@ -2433,6 +2433,13 @@ func (ix *Index) threadTitles(home string) map[string]string {
 	path := filepath.Join(home, "session_index.jsonl")
 	info, err := os.Stat(path)
 	if err != nil {
+		// An observed removal must also invalidate a later same-size/mtime
+		// recreation. A missing index means no native titles; other failures
+		// retain the last good ones until the next successful read.
+		delete(ix.titleCache, path)
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]string{}
+		}
 		return nil
 	}
 	if c, ok := ix.titleCache[path]; ok && c.size == info.Size() && c.mtime.Equal(info.ModTime()) {

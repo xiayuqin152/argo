@@ -33,7 +33,7 @@ const helpers = unmodule(section(util, 'export function h(', '// put(el,'))
   + section(util, 'function listen(', '\nconst OPAQUE')
   + unmodule(section(util, 'export class Emitter', '\nexport const bus'));
 
-function fixture(t) {
+function fixture(t, engine = 'claude') {
   const dom = createDOM();
   const { document, window, Node } = dom;
   Node.prototype.insertBefore = function (node, before) {
@@ -130,7 +130,7 @@ function fixture(t) {
 
   const pane = {
     hostID: 'host', ws: 'workspace', id: 'pane', key: 'terminal:pane', ctx: 'root:/fixture',
-    info: { cwd: '/fixture', unmanaged: { engine: 'claude' } },
+    info: { cwd: '/fixture', unmanaged: { engine } },
     el: context.h('section'), head: context.h('header', context.h('div.acts')), host: context.h('div'),
     markSeen() {}, flushOutbox() {}, ensureOpen() {}, refit() {}, focus() {},
   };
@@ -144,7 +144,7 @@ function fixture(t) {
 
   const setPage = (items, more = {}) => {
     page = {
-      identity: { engine: 'claude', session: 'session-r40' },
+      identity: { engine, session: 'session-r40' },
       source: 'source-r40',
       items,
       start: items[0]?.offset || 0,
@@ -171,7 +171,7 @@ const thinking = (id, text, offset) => ({ id, offset, type: 'thinking', text });
 const toolCall = (id, name, args, offset) => ({ id, call: id, offset, type: 'tool', name, cwd: '/fixture', text: JSON.stringify(args) });
 const toolRes = (callId, text, offset, failed = false) => ({ id: `res:${callId}`, call: callId, offset, type: 'result', text, failed });
 
-test('1. Single-message turn ([activity, msg] / [msg] / [activity]) stays flat with NO .chat-process wrapper', async (t) => {
+test('1. Activity gets ONE collapsed process; a text-only turn stays flat', async (t) => {
   const f = fixture(t);
   f.setPage([
     userMsg('u1', 'check status', 10),
@@ -184,12 +184,29 @@ test('1. Single-message turn ([activity, msg] / [msg] / [activity]) stays flat w
 
   const turnBody = f.chat.list.querySelector('.chat-turn-body');
   assert.ok(turnBody);
-  assert.equal(turnBody.querySelector('.chat-process'), null, 'ordinary single-message turn has no .chat-process');
+  const proc = turnBody.querySelector('.chat-process');
+  assert.ok(proc, 'activity and one reply still have a process entry');
+  assert.equal(Boolean(proc.open), false);
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '工作过程');
   assert.equal(turnBody.children.length, 2);
-  assert.equal(turnBody.children[0].classList.contains('chat-activity'), true);
+  assert.equal(turnBody.children[0], proc);
   assert.equal(turnBody.children[1].classList.contains('chat-message'), true);
   assert.equal(turnBody.children[1].classList.contains('chat-message-step'), false);
   assert.equal(turnBody.children[1].dataset.id, 'm1');
+  assert.deepEqual(proc.querySelector('.chat-process-body').children.map((el) => el.dataset.id), ['th1', 't1']);
+  assert.equal(proc.querySelector('.chat-activity'), null, 'tools are direct process details, not a second count disclosure');
+  const done = proc.querySelector('.chat-tool-done');
+  assert.ok(done);
+  assert.equal(done.textContent, '已返回', 'compact styling retains the accessible completion text');
+  assert.ok(done.querySelector('.chat-tool-done-ico'), 'the visible check is the existing completion icon child');
+
+  f.setPage([userMsg('u2', 'text only', 60), asstMsg('m2', 'Just the answer.', 70)]);
+  await f.chat.load('latest');
+  assert.equal(f.chat.list.querySelector('.chat-process'), null, 'a lone answer does not manufacture an entry');
+
+  f.setPage([userMsg('u3', 'activity only', 80), toolCall('t3', 'Bash', { command: 'pwd' }, 90), toolRes('t3', '/fixture', 100)]);
+  await f.chat.load('latest');
+  assert.equal(f.chat.list.querySelectorAll('.chat-process').length, 1, 'activity-only work still has one entry');
 });
 
 test('2. Multi-phase turn folds [act1, msg1, act2, msg2, act3] into ONE collapsed .chat-process while keeping finalMsg visible outside', async (t) => {
@@ -224,19 +241,26 @@ test('2. Multi-phase turn folds [act1, msg1, act2, msg2, act3] into ONE collapse
   assert.equal(Boolean(proc.open), false, '.chat-process is collapsed by default');
   assert.equal(proc.dataset.failed, 'true');
   assert.equal(proc.dataset.running, 'false');
-  assert.equal(proc.querySelector('.chat-process-label').textContent, '执行过程 · 2 步进展 · 5 项工具 · 3 次思考');
-  assert.equal(proc.querySelector('.chat-process-failure').textContent, '1 项失败');
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '工作过程');
+  assert.equal(proc.querySelector('.chat-process-failure').textContent, '失败');
 
-  // Inside .chat-process-body: chronological [act1, m1(.chat-message-step), act2, m2(.chat-message-step), act3]
+  // 一次展开即按时间看到思考、逐条工具和阶段正文，没有第二层计数。
   const procBody = proc.querySelector('.chat-process-body');
-  assert.equal(procBody.children.length, 5);
-  assert.equal(procBody.children[0].classList.contains('chat-activity'), true);
-  assert.equal(procBody.children[1].dataset.id, 'm1');
-  assert.equal(procBody.children[1].classList.contains('chat-message-step'), true);
-  assert.equal(procBody.children[2].classList.contains('chat-activity'), true);
-  assert.equal(procBody.children[3].dataset.id, 'm2');
-  assert.equal(procBody.children[3].classList.contains('chat-message-step'), true);
-  assert.equal(procBody.children[4].classList.contains('chat-activity'), true);
+  assert.deepEqual(procBody.children.map((el) => el.dataset.id), ['th1', 'reads:t1', 'm1', 'th2', 't3', 'm2', 'th3', 't4', 't5']);
+  assert.equal(proc.querySelector('.chat-activity'), null);
+  assert.equal(procBody.children[2].classList.contains('chat-message-step'), true);
+  assert.equal(procBody.children[5].classList.contains('chat-message-step'), true);
+  proc.open = true;
+  f.dispatch(proc, 'toggle');
+  const reads = procBody.children[1];
+  assert.equal(reads.open, true, 'opening the process lazily reveals each read target');
+  assert.deepEqual(reads.querySelector('.chat-read-run').children.map((el) => el.dataset.id), ['t1', 't2']);
+  reads.open = false;
+  proc.open = false;
+  f.dispatch(proc, 'toggle');
+  proc.open = true;
+  f.dispatch(proc, 'toggle');
+  assert.equal(reads.open, false, 'a manual reads collapse is not overridden on later process toggles');
 
   // Final message stays visible outside in full primary typography (no .chat-message-step)
   const finalNode = turnBody.children[1];
@@ -245,7 +269,7 @@ test('2. Multi-phase turn folds [act1, msg1, act2, msg2, act3] into ONE collapse
   assert.equal(finalNode.classList.contains('chat-message-step'), false);
   assert.match(finalNode.textContent, /Final summary: bug fixed/);
 
-  // Zero-count omission: messages-only multi-phase turn omits 项工具 and 次思考.
+  // 只有多条正文时保留阶段折叠，但不生成计数文案。
   f.setPage([
     userMsg('u2', 'two replies', 10),
     asstMsg('x1', 'step one', 20),
@@ -253,11 +277,11 @@ test('2. Multi-phase turn folds [act1, msg1, act2, msg2, act3] into ONE collapse
   ]);
   await f.chat.load('latest');
   const proc2 = f.chat.list.querySelector('.chat-process');
-  assert.equal(proc2.querySelector('.chat-process-label').textContent, '执行过程 · 1 步进展');
+  assert.equal(proc2.querySelector('.chat-process-label').textContent, '工作过程');
   assert.equal(proc2.querySelector('.chat-process-failure').textContent, '');
   assert.equal(proc2.dataset.failed, 'false');
 
-  // Unfinished earlier tool inside .chat-process surfaces data-running="true" + 等待结果, then clears once result arrives.
+  // 未完成的工具让唯一入口显示进行中，结果回填后恢复工作过程。
   f.setPage([
     userMsg('u3', 'bg tool', 10),
     toolCall('bg1', 'Bash', { command: 'sleep 10' }, 20),
@@ -267,7 +291,7 @@ test('2. Multi-phase turn folds [act1, msg1, act2, msg2, act3] into ONE collapse
   await f.chat.load('latest');
   const proc3 = f.chat.list.querySelector('.chat-process');
   assert.equal(proc3.dataset.running, 'true');
-  assert.equal(proc3.querySelector('.chat-process-label').textContent, '执行过程 · 1 步进展 · 1 项工具 · 等待结果');
+  assert.equal(proc3.querySelector('.chat-process-label').textContent, '进行中');
 
   f.setPage([
     userMsg('u3', 'bg tool', 10),
@@ -278,10 +302,10 @@ test('2. Multi-phase turn folds [act1, msg1, act2, msg2, act3] into ONE collapse
   ]);
   await f.chat.load('latest');
   assert.equal(proc3.dataset.running, 'false');
-  assert.equal(proc3.querySelector('.chat-process-label').textContent, '执行过程 · 1 步进展 · 1 项工具');
+  assert.equal(proc3.querySelector('.chat-process-label').textContent, '工作过程');
 });
 
-test('3. Active running turn ([act1, msg1, act2, msg2, liveAct3]) keeps latest msg2 AND trailing liveAct3 visible below .chat-process', async (t) => {
+test('3. Active trailing work joins the SAME process while the latest message stays outside', async (t) => {
   const f = fixture(t);
   f.setPage([
     userMsg('u1', 'deploy pipeline', 10),
@@ -296,17 +320,19 @@ test('3. Active running turn ([act1, msg1, act2, msg2, liveAct3]) keeps latest m
   await f.chat.load('latest');
 
   const turnBody = f.chat.list.querySelector('.chat-turn-body');
-  assert.equal(turnBody.children.length, 3, 'top-level turn body has [process, latestMsg, liveActivity]');
+  assert.equal(turnBody.children.length, 2, 'top-level turn body has [process, latestMsg]');
   assert.equal(turnBody.children[0].classList.contains('chat-process'), true);
-  assert.equal(turnBody.children[0].querySelector('.chat-process-label').textContent, '执行过程 · 1 步进展 · 2 项工具');
+  const proc = turnBody.children[0];
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '进行中');
   assert.equal(turnBody.children[1].dataset.id, 'm2');
   assert.equal(turnBody.children[1].classList.contains('chat-message-step'), false);
-  assert.equal(turnBody.children[2].classList.contains('chat-activity'), true);
-  assert.equal(turnBody.children[2].dataset.running, 'true', 'live trailing activity remains visible outside collapsed history');
-  assert.match(turnBody.children[2].querySelector('.chat-activity-label').textContent, /等待结果/);
+  assert.equal(proc.dataset.running, 'true');
+  assert.ok(proc.querySelector('[data-id="t3"]'), 'activity after the latest body is inside the same entry');
+  assert.equal(turnBody.querySelectorAll('.chat-process').length, 1);
+  assert.equal(turnBody.querySelector('.chat-activity'), null);
 });
 
-test('4. Manual open state on .chat-process survives live polls AND folding reuses existing message/activity DOM nodes with zero Markdown re-parse', async (t) => {
+test('4. Manual open state on .chat-process survives live polls AND folding reuses existing message/tool DOM nodes with zero Markdown re-parse', async (t) => {
   const f = fixture(t);
   const poll1 = [
     userMsg('u1', 'iterate', 10),
@@ -317,11 +343,13 @@ test('4. Manual open state on .chat-process survives live polls AND folding reus
   f.setPage(poll1);
   await f.chat.load('latest');
   const turnBody = f.chat.list.querySelector('.chat-turn-body');
-  const act1Node = turnBody.querySelector('.chat-activity');
+  const proc = turnBody.querySelector('.chat-process');
+  const tool1Node = proc.querySelector('[data-id="t1"]');
   const m1Node = turnBody.querySelector('.chat-message');
-  act1Node.open = true;
+  assert.equal(Boolean(proc.open), false);
+  tool1Node.open = true;
 
-  // Poll 2 transitions from single-message turn -> multi-phase turn: m1 & act1 move into .chat-process without rebuilding!
+  // Poll 2把 m1 移入既有 process，继续复用工具和消息 DOM。
   f.counts.markdown = 0;
   const poll2 = [
     ...poll1,
@@ -333,11 +361,10 @@ test('4. Manual open state on .chat-process survives live polls AND folding reus
   await f.chat.load('latest');
 
   assert.equal(f.counts.markdown, 1, 'only new m2 parses Markdown; folded m1 reuses its DOM node');
-  const proc = turnBody.querySelector('.chat-process');
-  assert.ok(proc);
-  assert.equal(Boolean(proc.open), false, 'newly created process starts collapsed');
-  assert.equal(proc.querySelector('.chat-activity'), act1Node, 'act1 DOM node preserved on fold');
-  assert.equal(act1Node.open, true, 'act1 manual open state preserved on fold');
+  assert.equal(turnBody.querySelector('.chat-process'), proc, 'stable process ID reuses the original node');
+  assert.equal(Boolean(proc.open), false, 'process remains collapsed until the user opens it');
+  assert.equal(proc.querySelector('[data-id="t1"]'), tool1Node, 'tool DOM node preserved on fold');
+  assert.equal(tool1Node.open, true, 'tool manual open state preserved on fold');
   assert.equal(proc.querySelector('.chat-message'), m1Node, 'm1 DOM node preserved on fold');
   assert.equal(m1Node.classList.contains('chat-message-step'), true);
 
@@ -357,7 +384,7 @@ test('4. Manual open state on .chat-process survives live polls AND folding reus
   assert.equal(f.counts.markdown, 1, 'only new m3 parses Markdown; m2 moves into process without re-parsing');
   assert.equal(turnBody.querySelector('.chat-process'), proc, 'stable process ID retains exact DOM node');
   assert.equal(proc.open, true, 'user manual open state is preserved across live polls');
-  assert.equal(proc.querySelector('.chat-process-label').textContent, '执行过程 · 2 步进展 · 3 项工具');
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '工作过程');
   assert.equal(proc.querySelectorAll('.chat-message')[1], m2Node, 'm2 DOM node reused inside .chat-process');
   assert.equal(m2Node.classList.contains('chat-message-step'), true);
   assert.equal(turnBody.children[1].dataset.id, 'm3');
@@ -441,6 +468,7 @@ test('6. plan and question blocks are NEVER folded inside .chat-process, and tur
 
   const turnBody = f.chat.list.querySelector('.chat-turn-body');
   const procs = turnBody.querySelectorAll('.chat-process');
+  assert.equal(procs.length, 1, 'plans/questions never split a turn into multiple entries');
   for (const proc of procs) {
     assert.equal(proc.querySelector('[data-tool="plan"]'), null, 'plan must NEVER be inside .chat-process');
     assert.equal(proc.querySelector('[data-tool="question"]'), null, 'question must NEVER be inside .chat-process');
@@ -453,10 +481,10 @@ test('6. plan and question blocks are NEVER folded inside .chat-process, and tur
   assert.ok(planIdx >= 0, 'plan is a direct child of .chat-turn-body');
   assert.ok(qIdx > planIdx, 'question is a direct child of .chat-turn-body after plan');
   assert.ok(imgIdx >= 0 && finalIdx === imgIdx + 1, 'turn-images sits directly above visible finalMsg outside .chat-process');
-  // Chronological order preserved: [process(img1, m1), plan1, process(t2, m2), q1, act(t3), turn-images, m3]
+  // 主对话保留 process、plan、question、图片与最终正文；后续工具仍归入同一 process。
   assert.equal(turnBody.children[0].classList.contains('chat-process'), true);
-  assert.equal(turnBody.children[planIdx + 1].classList.contains('chat-process'), true);
-  assert.equal(turnBody.children[qIdx + 1].classList.contains('chat-activity'), true);
+  assert.equal(turnBody.children[planIdx + 1], turnBody.children[qIdx], 'pinned blocks stay adjacent without a second process');
+  assert.ok(procs[0].querySelector('[data-id="t3"]'), 'tool after the question joins the same chronological process');
 });
 
 test('7. Keyboard disclosure navigation supports .chat-process (ArrowRight/ArrowLeft/ArrowDown/Escape)', async (t) => {
@@ -481,18 +509,18 @@ test('7. Keyboard disclosure navigation supports .chat-process (ArrowRight/Arrow
   f.dispatch(procSummary, 'keydown', { key: 'ArrowRight' });
   assert.equal(proc.open, true);
 
-  // Second ArrowRight moves focus into first nested .chat-activity summary
+  // Second ArrowRight moves focus into the first direct tool summary
   f.dispatch(procSummary, 'keydown', { key: 'ArrowRight' });
-  const nestedActs = proc.querySelectorAll('.chat-activity');
-  assert.equal(nestedActs.length, 2);
-  assert.equal(f.document.activeElement, nestedActs[0].children[0]);
+  const nestedTools = proc.querySelectorAll('.chat-tool');
+  assert.equal(nestedTools.length, 2);
+  assert.equal(f.document.activeElement, nestedTools[0].children[0]);
 
-  // ArrowDown moves to second nested .chat-activity summary
-  f.dispatch(nestedActs[0].children[0], 'keydown', { key: 'ArrowDown' });
-  assert.equal(f.document.activeElement, nestedActs[1].children[0]);
+  // ArrowDown moves to the second direct tool summary
+  f.dispatch(nestedTools[0].children[0], 'keydown', { key: 'ArrowDown' });
+  assert.equal(f.document.activeElement, nestedTools[1].children[0]);
 
   // ArrowLeft on collapsed nested summary returns focus to enclosing .chat-process summary
-  f.dispatch(nestedActs[1].children[0], 'keydown', { key: 'ArrowLeft' });
+  f.dispatch(nestedTools[1].children[0], 'keydown', { key: 'ArrowLeft' });
   assert.equal(f.document.activeElement, procSummary);
 
   // Escape inside open .chat-process collapses it and restores focus to .chat-process summary
@@ -505,16 +533,21 @@ test('7. Keyboard disclosure navigation supports .chat-process (ArrowRight/Arrow
 
 test('8. Design-system CSS tokens & WCAG AA contrast for .chat-process and .chat-message-step in dark & light themes', () => {
   const css = fs.readFileSync(new URL('../../css/agent-chat.css', import.meta.url), 'utf8');
-  assert.match(css, /\.chat-process > summary \{/);
+  assert.match(css, /\.chat-process > summary \{[^}]*width:\s*fit-content/);
   assert.match(css, /\.chat-process-body \{[^}]*border-left:\s*1\.5px solid var\(--border\)/);
+  assert.match(css, /\.chat-process-body > \.chat-tool \{[^}]*font-size:\s*var\(--fs-md\)/);
+  assert.match(css, /\.chat-process-body \.chat-tool-done \{[^}]*order:\s*-1;[^}]*font-size:\s*0;/);
+  assert.match(css, /\.chat-process-body \.chat-tool-chevron \{[^}]*order:\s*2;[^}]*margin-left:\s*auto;/);
+  assert.match(css, /\.chat-process-body \.chat-tool > summary:focus-visible \{[^}]*outline:\s*2px solid var\(--ring\);/);
   assert.match(css, /\.chat-message\.chat-message-step \{[^}]*color:\s*var\(--muted-foreground\);[^}]*font-size:\s*var\(--fs-md\);[^}]*line-height:\s*1\.6;/);
   assert.match(css, /\.agent-chat \.chat-process-dot \{[^}]*background:\s*var\(--agent-working\)/);
 
   const dark = reader(darkRoot);
   const light = reader(lightRoot, dark);
   for (const [theme, tok, surfaceToken] of [['dark', dark, 'background'], ['light', light, 'pane']]) {
-    const summaryBg = mix(tok('foreground'), 0.03, tok('card'));
-    const summaryHoverBg = mix(tok('foreground'), 0.05, tok('card'));
+    const summaryBg = tok('card');
+    const runningBg = mix(tok('agent-working'), 0.08, tok('card'));
+    const summaryHoverBg = mix(tok('agent-working'), 0.12, tok('card'));
     const failureBg = mix(tok('status-bad'), 0.12, tok('card'));
     const chatSurface = tok(surfaceToken);
 
@@ -523,14 +556,14 @@ test('8. Design-system CSS tokens & WCAG AA contrast for .chat-process and .chat
     assert.ok(ratio(tok('status-bad'), failureBg) >= 4.5, `${theme} process failure badge contrast`);
     assert.ok(ratio(tok('muted-foreground'), chatSurface) >= 4.5, `${theme} step message muted prose contrast`);
     assert.ok(ratio(tok('foreground'), tok('secondary')) >= 4.5, `${theme} step message code block contrast`);
-    assert.ok(ratio(tok('agent-working'), summaryBg) >= 3, `${theme} process running dot WCAG 1.4.11 contrast`);
+    assert.ok(ratio(tok('agent-working'), runningBg) >= 3, `${theme} process running dot WCAG 1.4.11 contrast`);
   }
 });
 
 test('9. Q21: Whitespace-only assistant messages never hijack lastMsgIdx, stepCount, or turn-images; image-only messages count as visible', async (t) => {
   const f = fixture(t);
 
-  // 9a. Single visible message followed by trailing whitespace-only assistant block stays flat (no .chat-process hiding m1).
+  // 9a. 尾部空白正文不劫持最后可见消息，活动和真实正文仍共用一个入口。
   f.setPage([
     userMsg('u1', 'summarize', 10),
     toolCall('t1', 'Read', { file_path: '/fixture/a.js' }, 20),
@@ -540,7 +573,7 @@ test('9. Q21: Whitespace-only assistant messages never hijack lastMsgIdx, stepCo
   ]);
   await f.chat.load('latest');
   let turnBody = f.chat.list.querySelector('.chat-turn-body');
-  assert.equal(turnBody.querySelector('.chat-process'), null, 'trailing whitespace-only message must not fold real final answer');
+  assert.equal(turnBody.querySelectorAll('.chat-process').length, 1, 'activity still has one process; whitespace does not hide the answer');
   const m1Flat = [...turnBody.children].find((el) => el.dataset.id === 'm1');
   assert.ok(m1Flat, 'real final answer m1 stays directly in .chat-turn-body');
   assert.equal(m1Flat.classList.contains('chat-message-step'), false);
@@ -560,12 +593,12 @@ test('9. Q21: Whitespace-only assistant messages never hijack lastMsgIdx, stepCo
   turnBody = f.chat.list.querySelector('.chat-turn-body');
   let procs = turnBody.querySelectorAll('.chat-process');
   assert.equal(procs.length, 1);
-  assert.equal(procs[0].querySelector('.chat-process-label').textContent, '执行过程 · 1 步进展 · 2 项工具');
+  assert.equal(procs[0].querySelector('.chat-process-label').textContent, '工作过程');
   assert.equal(procs[0].querySelector('[data-id="m2"]'), null, 'm2 must stay outside .chat-process');
   const m2Top = [...turnBody.children].find((el) => el.dataset.id === 'm2');
   assert.ok(m2Top && !m2Top.classList.contains('chat-message-step'));
 
-  // 9c. Leading whitespace-only message in single-message turn does NOT create .chat-process and does NOT pull turn-images above activity.
+  // 9c. 前导空白不制造额外入口，图片仍位于唯一 process 与可见正文之间。
   f.setPage([
     userMsg('u3', 'view shot', 10),
     asstMsg('m0', '\n\n', 15),
@@ -575,8 +608,8 @@ test('9. Q21: Whitespace-only assistant messages never hijack lastMsgIdx, stepCo
   ]);
   await f.chat.load('latest');
   turnBody = f.chat.list.querySelector('.chat-turn-body');
-  assert.equal(turnBody.querySelector('.chat-process'), null, 'leading whitespace-only message must not trigger .chat-process');
-  const actIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-activity'));
+  assert.equal(turnBody.querySelectorAll('.chat-process').length, 1, 'leading whitespace and activity produce only one entry');
+  const actIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-process'));
   const imgIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-turn-images'));
   const finalIdx = turnBody.children.findIndex((el) => el.dataset.id === 'm1');
   assert.ok(actIdx >= 0 && imgIdx > actIdx && finalIdx === imgIdx + 1, 'turn-images sits after activity and directly before visible m1');
@@ -601,7 +634,7 @@ test('9. Q21: Whitespace-only assistant messages never hijack lastMsgIdx, stepCo
   turnBody = f.chat.list.querySelector('.chat-turn-body');
   procs = turnBody.querySelectorAll('.chat-process');
   assert.equal(procs.length, 1, 'whitespace-only pre-plan segment must not create an empty .chat-process');
-  assert.equal(procs[0].querySelector('.chat-process-label').textContent, '执行过程 · 1 步进展 · 1 项工具');
+  assert.equal(procs[0].querySelector('.chat-process-label').textContent, '工作过程');
 
   // 9e. Image-only assistant message (empty text + images array) still counts as a visible turn message.
   f.setPage([
@@ -613,7 +646,7 @@ test('9. Q21: Whitespace-only assistant messages never hijack lastMsgIdx, stepCo
   turnBody = f.chat.list.querySelector('.chat-turn-body');
   procs = turnBody.querySelectorAll('.chat-process');
   assert.equal(procs.length, 1);
-  assert.equal(procs[0].querySelector('.chat-process-label').textContent, '执行过程 · 1 步进展');
+  assert.equal(procs[0].querySelector('.chat-process-label').textContent, '工作过程');
   assert.equal(turnBody.children[1].dataset.id, 'm2', 'image-only assistant message remains visible as final answer');
 });
 
@@ -698,23 +731,23 @@ test('10. Q22: Expanding/collapsing disclosures reconciles stuck/scrollGeom with
   assert.equal(chat.stuck, false);
   assert.equal(chat.lastScrollGeom.sh, 2200);
 
-  const nestedActs = proc.querySelectorAll('.chat-activity');
-  nestedActs[0].children[0].scrollIntoView = () => {
+  const nestedTools = proc.querySelectorAll('.chat-tool');
+  nestedTools[0].children[0].scrollIntoView = () => {
     scrollTop = 580;
     dispatch(chat.scroller, 'scroll');
   };
-  nestedActs[1].children[0].scrollIntoView = () => {
+  nestedTools[1].children[0].scrollIntoView = () => {
     scrollTop = 640;
     dispatch(chat.scroller, 'scroll');
   };
   dispatch(procSummary, 'keydown', { key: 'ArrowRight' });
   assert.equal(scrollTop, 580, 'second ArrowRight scrollIntoView stays at nested summary instead of yanking to bottom');
-  dispatch(nestedActs[0].children[0], 'keydown', { key: 'ArrowDown' });
+  dispatch(nestedTools[0].children[0], 'keydown', { key: 'ArrowDown' });
   assert.equal(scrollTop, 640, 'ArrowDown scrollIntoView stays at next summary instead of yanking to bottom');
 
   // Escape collapses back and reconciles geometry.
   scrollTop = 500;
-  dispatch(nestedActs[1].children[0], 'keydown', { key: 'Escape' });
+  dispatch(nestedTools[1].children[0], 'keydown', { key: 'Escape' });
   assert.equal(proc.open, false);
   assert.equal(chat.stuck, true);
   assert.equal(chat.lastScrollGeom.sh, 1000);
@@ -880,15 +913,14 @@ test('11. Q23: captureScrollState/restoreScrollState anchors inner step inside e
   assert.equal(finalMsg.getBoundingClientRect().top - geom.top, -10, 'fallback locates anchorStepId at top level of .chat-turn-body');
 });
 
-test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${turnId} ID collision and .open leakage', async (t) => {
+test('12. Q24: Sliding-window clips keep ONE stable process and the user open/collapsed choice', async (t) => {
   const f = fixture(t);
   const { chat } = f;
   const planTool = toolCall('plan1', 'update_plan', {
     plan: [{ step: 'Analyze', status: 'completed' }, { step: 'Implement', status: 'in_progress' }],
   }, 20);
 
-  // 12a. proc1 (open=true) before plan1, proc2 (open=false) after plan1.
-  // Clipping m1 + plan1 assigns surviving post-plan segment process:${turnId} -> MUST stay closed and reuse proc2 children!
+  // 12a. plan 不拆分 process；跨过 plan 的窗口裁切仍复用节点和展开状态。
   f.setPage([
     asstMsg('m1', 'Step before plan.', 10),
     planTool,
@@ -904,17 +936,13 @@ test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${
   let turnBody = turn.querySelector('.chat-turn-body');
   assert.equal(turn.dataset.id, 'turn:m1');
   let procs = turnBody.querySelectorAll('.chat-process');
-  assert.equal(procs.length, 2);
-  const proc1 = procs[0];
-  const proc2 = procs[1];
-  assert.equal(proc1.dataset.id, 'process:turn:m1');
-  assert.equal(proc2.dataset.id, 'process:activity:t2');
-  proc1.open = true;
-  proc2.open = false;
-  const act2Node = proc2.querySelector('.chat-activity');
-  const m2Node = proc2.querySelector('[data-id="m2"]');
+  assert.equal(procs.length, 1);
+  const proc = procs[0];
+  assert.equal(proc.dataset.id, 'process:turn:m1');
+  proc.open = true;
+  const tool2Node = proc.querySelector('[data-id="t2"]');
+  const m2Node = proc.querySelector('[data-id="m2"]');
 
-  // Window clips m1 and plan1; projection() preserves leading turn id 'turn:m1'.
   f.setPage([
     toolCall('t2', 'Bash', { command: 'check' }, 30),
     toolRes('t2', 'ok', 35),
@@ -928,13 +956,13 @@ test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${
   assert.equal(turn.dataset.id, 'turn:m1', 'projection keeps leading turn ID across clip');
   procs = turnBody.querySelectorAll('.chat-process');
   assert.equal(procs.length, 1);
-  assert.equal(procs[0].dataset.id, 'process:turn:m1');
-  assert.notEqual(procs[0], proc1, 'dead scrolled-off proc1 is pruned rather than reused');
-  assert.equal(Boolean(procs[0].open), false, 'collapsed post-plan segment must NOT inherit scrolled-off proc1.open=true');
-  assert.equal(procs[0].querySelector('.chat-activity'), act2Node, 'surviving act2 DOM node is reused');
+  assert.equal(procs[0], proc);
+  assert.equal(procs[0].open, true, 'manual expansion survives clipping across a pinned plan');
+  assert.equal(procs[0].querySelector('[data-id="t2"]'), tool2Node, 'surviving tool DOM node is reused');
   assert.equal(procs[0].querySelector('[data-id="m2"]'), m2Node, 'surviving m2 DOM node is reused');
 
-  // 12b. When the surviving post-plan segment itself WAS open (proc1 closed, proc2 open), its own open=true IS preserved.
+  // 12b. 手动收起同样跨裁切保持，不被新记录自动展开。
+  proc.open = false;
   chat.resetWindow();
   f.setPage([
     asstMsg('m1', 'Step before plan.', 10),
@@ -946,10 +974,8 @@ test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${
     asstMsg('m3', 'Final answer.', 50),
   ]);
   await chat.load('latest');
-  procs = chat.list.querySelectorAll('.chat-process');
-  procs[0].open = false;
-  procs[1].open = true;
-
+  const collapsedProc = chat.list.querySelector('.chat-process');
+  collapsedProc.open = false;
   f.setPage([
     toolCall('t2', 'Bash', { command: 'check' }, 30),
     toolRes('t2', 'ok', 35),
@@ -957,11 +983,10 @@ test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${
     asstMsg('m3', 'Final answer.', 50),
   ]);
   await chat.load('latest');
-  procs = chat.list.querySelectorAll('.chat-process');
-  assert.equal(procs.length, 1);
-  assert.equal(procs[0].open, true, 'surviving post-plan segment preserves its own open=true state');
+  assert.equal(chat.list.querySelector('.chat-process'), collapsedProc);
+  assert.equal(collapsedProc.open, false);
 
-  // 12c. Brand-new segment formed on the same poll that clips open proc1 + plan1 starts collapsed.
+  // 12c. 裁切后最后正文变成历史正文，也不替换 process 或丢失展开状态。
   chat.resetWindow();
   f.setPage([
     asstMsg('m1', 'Step before plan.', 10),
@@ -971,20 +996,19 @@ test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${
   ]);
   await chat.load('latest');
   const oldProc = chat.list.querySelector('.chat-process');
-  assert.ok(oldProc);
+  const oldFinal = chat.list.querySelector('[data-id="m2"]');
   oldProc.open = true;
-
   f.setPage([
     asstMsg('m2', 'Previously final reply.', 40),
     asstMsg('m3', 'Brand new final reply.', 50),
   ]);
   await chat.load('latest');
-  const newProc = chat.list.querySelector('.chat-process');
-  assert.ok(newProc);
-  assert.notEqual(newProc, oldProc);
-  assert.equal(Boolean(newProc.open), false, 'newly formed segment must not inherit open=true from clipped proc1');
+  assert.equal(chat.list.querySelector('.chat-process'), oldProc);
+  assert.equal(oldProc.open, true);
+  assert.equal(oldProc.querySelector('[data-id="m2"]'), oldFinal);
+  assert.equal(oldFinal.classList.contains('chat-message-step'), true);
 
-  // 12d. Clipping inside the first segment WITHOUT crossing plan/question preserves exact proc1 DOM node and open=true.
+  // 12d. 同一片段内部裁切继续复用 process 与展开状态。
   chat.resetWindow();
   f.setPage([
     toolCall('t1', 'Bash', { command: 'one' }, 10),
@@ -998,7 +1022,6 @@ test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${
   await chat.load('latest');
   const sameProc = chat.list.querySelector('.chat-process');
   sameProc.open = true;
-
   f.setPage([
     toolCall('t2', 'Bash', { command: 'two' }, 30),
     toolRes('t2', 'ok', 35),
@@ -1006,8 +1029,8 @@ test('12. Q24: Sliding-window clip across pinned plan/question avoids process:${
     asstMsg('m3', 'Final.', 50),
   ]);
   await chat.load('latest');
-  assert.equal(chat.list.querySelector('.chat-process'), sameProc, 'within-segment clip preserves exact .chat-process DOM node');
-  assert.equal(sameProc.open, true, 'within-segment clip preserves open=true');
+  assert.equal(chat.list.querySelector('.chat-process'), sameProc);
+  assert.equal(sameProc.open, true);
 });
 
 test('13. Q25: .chat-message-step first/last-child margin resets have (0,4,0) specificity and follow step p/ul/ol margin rules', () => {
@@ -1020,5 +1043,273 @@ test('13. Q25: .chat-message-step first/last-child margin resets have (0,4,0) sp
   assert.ok(listRuleIdx > pRuleIdx, 'step list margin rule exists');
   assert.ok(firstResetIdx > listRuleIdx, 'step first-child margin-top reset follows step p/ul/ol rules');
   assert.ok(lastResetIdx > firstResetIdx, 'step last-child margin-bottom reset follows first-child reset');
+});
+
+test('14. Process labels use reliable timestamps only and expose running elapsed time', async (t) => {
+  const f = fixture(t);
+  f.setPage([
+    userMsg('u1', 'timed', 10),
+    { ...toolCall('t1', 'Bash', { command: 'test' }, 20), at: '2026-01-01T00:00:00Z' },
+    toolRes('t1', 'ok', 25),
+    { ...asstMsg('m1', 'Done.', 30), at: '2026-01-01T00:00:18Z' },
+  ]);
+  await f.chat.load('latest');
+  const proc = f.chat.list.querySelector('.chat-process');
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '已工作 18 秒');
+  assert.equal(proc.querySelector('.chat-process-elapsed').textContent, '');
+  const unmanaged = f.chat.p.info.unmanaged;
+  unmanaged.state = 'working';
+  f.chat.renderRun(unmanaged);
+  assert.equal(proc.dataset.running, 'true', 'the latest process follows run state even with completed tools');
+  unmanaged.state = 'done';
+  f.chat.renderRun(unmanaged);
+  assert.equal(proc.dataset.running, 'false', 'completion without a new native row clears 进行中');
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '已工作 18 秒');
+  delete unmanaged.state;
+
+  f.setPage([
+    userMsg('u2', 'unknown time', 40),
+    { ...toolCall('t2', 'Bash', { command: 'test' }, 50), at: 'not-a-time' },
+    toolRes('t2', 'ok', 55),
+    { ...asstMsg('m2', 'Done without a reliable start.', 60), at: '2026-01-01T00:00:18Z' },
+  ]);
+  await f.chat.load('latest');
+  assert.equal(f.chat.list.querySelector('.chat-process-label').textContent, '工作过程');
+
+  const started = new Date(Date.now() - 8000).toISOString();
+  f.setPage([
+    userMsg('u3', 'running time', 70),
+    { ...toolCall('t3', 'Bash', { command: 'sleep 10' }, 80), at: started },
+    { ...asstMsg('m3', 'Still checking.', 90), at: new Date().toISOString() },
+  ]);
+  await f.chat.load('latest');
+  const running = f.chat.list.querySelector('.chat-process');
+  assert.equal(running.dataset.running, 'true');
+  assert.equal(running.querySelector('.chat-process-label').textContent, '进行中');
+  assert.match(running.querySelector('.chat-process-elapsed').textContent, /^\d+ (?:秒|分)/);
+  assert.ok(running.querySelector('.chat-process-dot'));
+});
+
+test('15. user-notice stays in the main transcript across updates and reloads', async (t) => {
+  const f = fixture(t);
+  const parent = f.context.h('div.chat-turn-body');
+  const n1 = {
+    id: 'n1', call: 'n1', type: 'tool', kind: 'user-notice', name: 'send_message_to_user_async',
+    message: '**已完成备份**\n第二行正文', text: '{"message":"raw arguments must stay hidden"}',
+    done: true, failed: false, output: '',
+  };
+  const n2 = {
+    id: 'n2', call: 'n2', type: 'tool', kind: 'user-notice', name: 'send_message_to_user_async',
+    message: '第二条通知', text: '{"message":"raw two"}', done: true, failed: true, output: 'failed',
+  };
+  const rows = [n1, asstMsg('m1', 'Earlier progress.', 20), n2, asstMsg('m2', 'Final answer.', 30)];
+  f.chat.renderTurn(parent, rows, 'turn:notice');
+
+  let notices = parent.querySelectorAll('.chat-user-notice');
+  assert.equal(notices.length, 2);
+  assert.deepEqual(notices.map((node) => node.dataset.id), ['n1', 'n2']);
+  const n1Node = notices[0], n2Node = notices[1];
+  assert.equal(n1Node.parentNode, parent);
+  assert.equal(n2Node.parentNode, parent);
+  assert.equal(n1Node.querySelector('strong').textContent, '已完成备份');
+  assert.match(n1Node.textContent, /第二行正文/);
+  assert.equal(n1Node._msgText, n1.message);
+  assert.ok(n1Node.querySelector('.chat-copy'));
+  assert.ok(n1Node.querySelector('.chat-quote'));
+  assert.doesNotMatch(parent.textContent, /raw arguments|send_message_to_user_async/);
+  assert.equal(n1Node.querySelector('.chat-user-notice-failure').hidden, true);
+  assert.equal(n2Node.querySelector('.chat-user-notice-failure').hidden, false);
+  assert.match(n2Node.textContent, /通知发送失败/);
+  assert.equal(parent.querySelectorAll('.chat-process').length, 1);
+  assert.equal(parent.querySelector('.chat-process').querySelector('.chat-user-notice'), null);
+  assert.equal(parent.querySelector('.chat-question'), null);
+  assert.equal(parent.children.at(-1).dataset.id, 'm2');
+
+  const updated = [n1, asstMsg('m1', 'Earlier progress.', 20), { ...n2, failed: false, output: 'sent' }, asstMsg('m2', 'Final answer.', 30), asstMsg('m3', 'A later final answer.', 40)];
+  f.chat.renderTurn(parent, updated, 'turn:notice');
+  notices = parent.querySelectorAll('.chat-user-notice');
+  assert.equal(notices.length, 2, 'result backfill and a later answer do not duplicate notices');
+  assert.equal(notices[0], n1Node);
+  assert.equal(notices[1], n2Node);
+  assert.equal(n2Node.dataset.failed, 'false');
+  assert.equal(n2Node.querySelector('.chat-user-notice-failure').hidden, true);
+  assert.equal(parent.querySelectorAll('.chat-process').length, 1);
+  assert.equal(parent.children.at(-1).dataset.id, 'm3');
+
+  const reloaded = f.context.h('div.chat-turn-body');
+  f.chat.renderTurn(reloaded, updated, 'turn:notice');
+  assert.deepEqual(reloaded.querySelectorAll('.chat-user-notice').map((node) => node.dataset.id), ['n1', 'n2']);
+  for (const notice of reloaded.querySelectorAll('.chat-user-notice')) assert.equal(notice.parentNode, reloaded);
+  assert.equal(reloaded.children.at(-1).dataset.id, 'm3');
+
+  const projection = f.chat.projection;
+  f.chat.projection = () => ({ groups: [{ children: [{ ...n1, done: false, label: n1.name }] }], activeToolLabel: undefined, lastUser: null });
+  f.chat.renderRun({ state: 'working', stateStartedAt: 'invalid' });
+  assert.doesNotMatch(f.chat.runText.textContent, /send_message_to_user_async/);
+  f.chat.projection = projection;
+});
+
+test('16. Late timestamps, next user and history mode settle the SAME process node', async (t) => {
+  const rows = [
+    userMsg('u', 'test', 10),
+    { ...toolCall('c', 'exec_command', { cmd: 'ls' }, 20), at: '2026-01-01T00:00:00Z' },
+    toolRes('c', 'ok', 25),
+  ];
+  const text = { ...asstMsg('txt', 'final', 80), at: '2026-01-01T00:00:18Z' };
+  const f = fixture(t), c = f.chat;
+  const show = (items) => { c.items = new Map(items.map((item) => [item.id, item])); c.renderItems(false); };
+  show(rows);
+  const proc = c.list.querySelector('.chat-process');
+  const tool = proc.querySelector('[data-id="c"]');
+  proc.open = true;
+  f.counts.markdown = 0;
+  show([...rows, text]);
+  assert.equal(c.list.querySelector('.chat-process'), proc, 'late final timestamp updates the existing process');
+  assert.equal(proc.querySelector('[data-id="c"]'), tool);
+  assert.equal(proc.open, true);
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '已工作 18 秒');
+  assert.equal(f.counts.markdown, 1, 'only the late answer renders Markdown');
+
+  c.renderRun({ state: 'working' });
+  assert.equal(proc.dataset.running, 'true');
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '进行中');
+  show([...rows, text, userMsg('u2', 'next', 110)]);
+  c.renderRun({ state: 'working' });
+  assert.equal(c.list.querySelector('.chat-process'), proc, 'old DOM is retained after the next user arrives');
+  assert.equal(proc.querySelector('[data-id="c"]'), tool);
+  assert.equal(proc.open, true);
+  assert.equal(proc.dataset.running, 'false');
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '已工作 18 秒');
+  assert.equal(proc.querySelector('.chat-process-elapsed').textContent, '');
+
+  const g = fixture(t);
+  g.chat.mode = 'history';
+  g.chat.currentCard = () => ({ state: 'working' });
+  g.chat.items = new Map([...rows, text].map((item) => [item.id, item]));
+  g.chat.renderItems(false);
+  const historical = g.chat.list.querySelector('.chat-process');
+  assert.equal(historical.dataset.running, 'false');
+  assert.equal(historical.querySelector('.chat-process-label').textContent, '已工作 18 秒');
+  g.chat.renderRun({ state: 'working' });
+  assert.equal(historical.dataset.running, 'false');
+  assert.equal(historical.querySelector('.chat-process-label').textContent, '已工作 18 秒');
+
+  const h = fixture(t);
+  const pending = [
+    userMsg('hu', 'history pending', 10),
+    { ...toolCall('hc', 'exec_command', { cmd: 'sleep 10' }, 20), at: '2026-01-01T00:00:00Z' },
+  ];
+  h.chat.items = new Map(pending.map((item) => [item.id, item]));
+  h.chat.mode = 'history';
+  h.chat.currentCard = () => ({ state: 'working' });
+  h.chat.renderItems(false);
+  const pendingProc = h.chat.list.querySelector('.chat-process');
+  assert.equal(pendingProc.dataset.running, 'false');
+  assert.equal(pendingProc.querySelector('.chat-process-label').textContent, '工作过程');
+  assert.equal(pendingProc.querySelector('.chat-process-elapsed').textContent, '');
+  h.chat.renderRun({ state: 'working' });
+  assert.equal(pendingProc.dataset.running, 'false');
+
+  h.chat.mode = 'latest';
+  h.chat.currentCard = () => null;
+  h.chat.renderItems(false);
+  assert.equal(h.chat.list.querySelector('.chat-process'), pendingProc, 'mode-only changes reuse the process');
+  assert.equal(pendingProc.dataset.running, 'true', 'latest pending tool keeps no-card running compatibility');
+  assert.equal(pendingProc.querySelector('.chat-process-label').textContent, '进行中');
+  h.chat.mode = 'history';
+  h.chat.currentCard = () => ({ state: 'working' });
+  h.chat.renderItems(false);
+  assert.equal(h.chat.list.querySelector('.chat-process'), pendingProc);
+  assert.equal(pendingProc.dataset.running, 'false');
+  assert.equal(pendingProc.querySelector('.chat-process-label').textContent, '工作过程');
+  assert.equal(pendingProc.querySelector('.chat-process-elapsed').textContent, '');
+});
+
+test('17. Explicit done/error settle an unreturned Claude/Codex tool across replay and page changes', async (t) => {
+  for (const engine of ['claude', 'codex']) {
+    for (const end of [{ state: 'done' }, { state: 'done', interrupted: true }, { state: 'error' }]) {
+      const f = fixture(t, engine);
+      const run = f.chat.p.info.unmanaged;
+      Object.assign(run, { state: 'working', interrupted: false, stateStartedAt: '2026-01-01T00:00:00Z' });
+      const answer = end.state === 'error' ? 'Failed.' : end.interrupted ? 'Interrupted.' : 'Done.';
+      const rows = [
+        userMsg('u1', 'run until stopped'),
+        { ...toolCall('t1', engine === 'claude' ? 'Bash' : 'exec_command', engine === 'claude' ? { command: 'sleep 60' } : { cmd: 'sleep 60' }, 20), at: '2026-01-01T00:00:00Z' },
+        { ...asstMsg('m1', answer, 30), at: '2026-01-01T00:00:18Z' },
+      ];
+      const context = `${engine} ${end.state}${end.interrupted ? '+interrupted' : ''}`;
+      f.setPage(rows);
+      await f.chat.load('latest');
+      const proc = f.chat.list.querySelector('.chat-process');
+      assert.equal(proc.dataset.running, 'true', `${context}: working starts active`);
+      proc.open = true;
+
+      Object.assign(run, end);
+      f.chat.renderRun(run);
+      assert.equal(proc.dataset.running, 'false', `${context}: terminal state overrides the missing result`);
+      assert.equal(proc.querySelector('.chat-process-label').textContent, '已工作 18 秒', context);
+      assert.equal(proc.querySelector('.chat-process-elapsed').textContent, '', context);
+      assert.equal(f.chat.runStatus.hidden, true, `${context}: existing non-busy controls stay unchanged`);
+
+      f.setPage(rows);
+      await f.chat.load('latest');
+      assert.equal(f.chat.list.querySelector('.chat-process'), proc, `${context}: replay reuses the process`);
+      assert.equal(f.chat.list.querySelectorAll('.chat-process').length, 1, context);
+      assert.equal(f.chat.list.querySelectorAll('[data-id="m1"]').length, 1, context);
+      assert.equal(proc.open, true, `${context}: replay preserves manual disclosure`);
+      assert.equal(proc.dataset.running, 'false', `${context}: replay does not resurrect 进行中`);
+      assert.equal(proc.querySelector('.chat-process-label').textContent, '已工作 18 秒', context);
+
+      f.chat.mode = 'history';
+      f.chat.renderItems(false);
+      Object.assign(run, { state: 'working', interrupted: false });
+      f.chat.renderRun(run);
+      assert.equal(proc.dataset.running, 'false', `${context}: history does not follow the live run`);
+      f.chat.mode = 'latest';
+      Object.assign(run, end);
+      f.chat.renderItems(false);
+      f.chat.renderRun(run);
+      assert.equal(f.chat.list.querySelector('.chat-process'), proc, context);
+      assert.equal(proc.dataset.running, 'false', `${context}: returning to latest stays settled`);
+      assert.equal(proc.open, true, context);
+    }
+  }
+});
+
+test('18. Codex waiting ask.async and unknown state retain pending-tool activity without changing busy controls', async (t) => {
+  const f = fixture(t, 'codex');
+  const run = f.chat.p.info.unmanaged;
+  Object.assign(run, { state: 'working', stateStartedAt: '2026-01-01T00:00:00Z' });
+  const rows = [
+    userMsg('u1', 'continue while the async question is open'),
+    { ...toolCall('t1', 'exec_command', { cmd: 'sleep 60' }, 20), at: '2026-01-01T00:00:00Z' },
+    { ...asstMsg('m1', 'Continuing while the asynchronous question is open.', 30), at: '2026-01-01T00:00:18Z' },
+  ];
+  f.setPage(rows);
+  await f.chat.load('latest');
+  const proc = f.chat.list.querySelector('.chat-process');
+  assert.equal(proc.dataset.running, 'true');
+  assert.equal(f.chat.runStatus.hidden, false);
+
+  Object.assign(run, { state: 'waiting', ask: { async: true, question: 'Continue?' } });
+  f.chat.renderRun(run);
+  assert.equal(f.chat.runStatus.hidden, true, 'waiting keeps the existing non-busy status controls');
+  assert.equal(proc.dataset.running, 'true', 'an async question must not settle a still-pending Codex tool');
+  assert.equal(proc.querySelector('.chat-process-label').textContent, '进行中');
+
+  f.setPage(rows);
+  await f.chat.load('latest');
+  assert.equal(f.chat.list.querySelector('.chat-process'), proc);
+  assert.equal(proc.dataset.running, 'true', 'waiting replay retains pending-tool activity');
+
+  delete run.ask;
+  run.state = 'unknown';
+  f.chat.renderRun(run);
+  assert.equal(f.chat.runStatus.hidden, true, 'unknown state keeps the existing non-busy status controls');
+  assert.equal(proc.dataset.running, 'true', 'unknown state retains the pending-tool fallback');
+
+  run.state = 'done';
+  f.chat.renderRun(run);
+  assert.equal(proc.dataset.running, 'false', 'a later explicit done still settles the process');
 });
 

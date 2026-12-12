@@ -164,6 +164,111 @@ func TestChatCommandExecutionPreservesFailedStatusWithZeroExit(t *testing.T) {
 	}
 }
 
+func TestChatCommandExecutionCompletedWire(t *testing.T) {
+	wire := func(t *testing.T, item ChatItem) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, tt := range []struct {
+		name   string
+		status string
+		failed bool
+	}{
+		{name: "successful empty output", status: "completed"},
+		{name: "failed empty output", status: "failed", failed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var record map[string]any
+			raw := `{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"same","type":"CommandExecution","command":["true"],"status":"` + tt.status + `","exit_code":null,"aggregated_output":null}}}`
+			if err := json.Unmarshal([]byte(raw), &record); err != nil {
+				t.Fatal(err)
+			}
+			items := ChatRecord("codex", record)
+			if len(items) != 1 || !items[0].Completed || items[0].Failed != tt.failed {
+				t.Fatalf("completed command = %+v", items)
+			}
+			out := wire(t, items[0])
+			if out["completed"] != true {
+				t.Fatalf("completed missing from wire: %v", out)
+			}
+			if _, ok := out["output"]; ok {
+				t.Fatalf("empty output was fabricated: %v", out)
+			}
+			if _, ok := out["exit"]; ok {
+				t.Fatalf("nil exit was fabricated: %v", out)
+			}
+			if failed, ok := out["failed"]; ok != tt.failed || ok && failed != true {
+				t.Fatalf("failed wire value = %v, present=%v", failed, ok)
+			}
+		})
+	}
+
+	var record map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"response_item","payload":{"type":"function_call","id":"same","call_id":"same","name":"exec_command","arguments":"{\"cmd\":\"true\"}"}}`), &record); err != nil {
+		t.Fatal(err)
+	}
+	items := ChatRecord("codex", record)
+	if len(items) != 1 || items[0].Completed {
+		t.Fatalf("ordinary function call marked complete: %+v", items)
+	}
+	if _, ok := wire(t, items[0])["completed"]; ok {
+		t.Fatal("ordinary function call serialized completed")
+	}
+}
+
+func TestChatFileChangeCompletedWire(t *testing.T) {
+	for _, status := range []string{"", "completed", "declined", "failed"} {
+		name := status
+		if name == "" {
+			name = "missing status"
+		}
+		t.Run(name, func(t *testing.T) {
+			item := map[string]any{
+				"type": "FileChange", "id": "fc",
+				"changes": map[string]any{"x.go": map[string]any{"type": "update", "unified_diff": "@@ -1 +1 @@\n-old\n+new"}},
+			}
+			if status != "" {
+				item["status"] = status
+			}
+			items := ChatRecord("codex", map[string]any{"type": "event_msg", "payload": map[string]any{
+				"type": "item_completed", "item": item,
+			}})
+			wantFailed := status == "failed"
+			if len(items) != 1 || !items[0].Completed || items[0].Failed != wantFailed {
+				t.Fatalf("completed FileChange = %+v", items)
+			}
+			if !strings.Contains(items[0].Text, "unified_diff") || !strings.Contains(items[0].Diff, "+new") {
+				t.Fatalf("original FileChange record lost: %+v", items[0])
+			}
+			raw, err := json.Marshal(items[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out map[string]any
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out["completed"] != true {
+				t.Fatalf("completed missing from FileChange wire: %v", out)
+			}
+			if failed, ok := out["failed"]; ok != wantFailed || ok && failed != true {
+				t.Fatalf("failed wire value = %v, present=%v", failed, ok)
+			}
+			if _, ok := out["output"]; ok {
+				t.Fatalf("FileChange output was fabricated: %v", out)
+			}
+		})
+	}
+}
+
 func TestChatCodexToolNamespace(t *testing.T) {
 	var record map[string]any
 	if err := json.Unmarshal([]byte(`{"type":"response_item","payload":{"type":"function_call","name":"run","namespace":"web","call_id":"search","arguments":"{\"search_query\":[{\"search\":\"documentation\"}]}"}}`), &record); err != nil {

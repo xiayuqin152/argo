@@ -31,6 +31,7 @@ func TestAnswerKeysChooseTheClickedOptionPerCLI(t *testing.T) {
 		fails        bool
 	}{
 		{"claude option is its number", "claude", q(nil), "Beta", "2", false},
+		{"claude duplicate option label is ambiguous", "claude", q(func(a *model.Ask) { a.Options = []string{"Beta", "Beta"} }), "Beta", "", true},
 		{"codex option is its number", "codex", q(nil), "Gamma", "3", false},
 		// Review WF-1, measured with option previews: a number only moves the
 		// highlight, Enter submits, and there is no "Type something" row.

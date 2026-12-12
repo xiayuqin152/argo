@@ -227,7 +227,10 @@ export class ChatNavigation {
       const page = await this.chat.api.terminalChatNavigation(this.chat.p.id, q, ctl.signal);
       if (ctl.signal.aborted || seq !== this.seq || this.chat.identity !== identity) return;
       if (page.waiting) { this.error = page.waiting; return; }
-      if (JSON.stringify(page.identity) !== this.chat.identityKey) { this.chat.invalidateSession('session'); this.chat.poll(); return; }
+      if (JSON.stringify(page.identity) !== this.chat.identityKey
+        || page.source !== undefined && (page.source || '') !== (this.chat.source || '')) {
+        this.chat.invalidateSession('session'); this.chat.poll(); return;
+      }
       this.window.read(page, dir); this.hasPage = true; this.skipped = page.skipped || 0;
       if (!keepSelection) this.selected = null;
       this.loading = false; this.paint(); if (pick) this.select(dir === 'before' ? this.window.visible.at(-1) : this.window.visible[0]);

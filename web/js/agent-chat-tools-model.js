@@ -12,16 +12,19 @@ export function toolArgs(text) {
 }
 const commandTools = ['bash', 'exec_command', 'commandexecution', 'shell', 'shell_command', '命令'];
 const isCommand = (key, args) => commandTools.includes(key) || key === 'exec' && !!(args.cmd || args.command);
+const isUserNoticeTool = (name, args) => (name === 'send_message_to_user_async' || name === 'functions.send_message_to_user_async')
+  && typeof args.message === 'string' && !!args.message.trim();
 function outputOf(it, result, key, args) {
-  const raw = result?.output ?? result?.text ?? it.output ?? '';
+  const userNotice = isUserNoticeTool(it.name, args);
+  const raw = userNotice && result && !result.output && result.text ? result.text : result?.output ?? result?.text ?? it.output ?? '';
   const textResult = result && result.output === undefined;
   // Claude Bash returns plain stdout; its native is_error is already Failed.
   const command = key !== 'bash' && (isCommand(key, args) || key === 'write_stdin');
   const mcp = /^(?:functions\.)?mcp(?:__|\.)/.test(it.name || '');
   // The provider has normalized native objects into Output/Failed/Exit.
-  // Only serialized Codex command/MCP results still need envelope parsing;
-  // normalized Output and CommandExecution stdout are always plain data.
-  const parsed = textResult && (command || mcp) ? toolArgs(raw) : {};
+  // Only serialized Codex command/MCP results and the exact user-notice tool
+  // need envelope parsing; normalized Output and command stdout stay plain data.
+  const parsed = userNotice || textResult && (command || mcp) ? toolArgs(raw) : {};
   let output = typeof parsed.output === 'string' ? parsed.output : Array.isArray(parsed.content)
     ? parsed.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : raw;
   const error = parsed.error;
@@ -44,7 +47,7 @@ function outputOf(it, result, key, args) {
     // A code-mode script's own outcome is separate from any command it prints.
     scriptFailed = key === 'exec' && !command && /^Script failed(?:\r?\n|$)/.test(raw);
   }
-  return { output, exit, failed: !!(it.failed || result?.failed || parsed.isError === true || hasError || scriptFailed || exit !== null && exit !== 0) };
+  return { output, exit, failed: !!(it.failed || result?.failed || parsed.isError === true || hasError || userNotice && parsed.accepted === false || scriptFailed || exit !== null && exit !== 0) };
 }
 // A deliberately small shell subset: classify only a single known read-only
 // executable with literal arguments. Operators/expansions keep the command
@@ -86,10 +89,16 @@ function searchCount(info, args) {
 }
 export function toolPresentation(it, result) {
   const a = toolArgs(it.text), name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
-  const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.output !== undefined || it.exit !== undefined };
+  const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.completed === true || it.output !== undefined || it.exit !== undefined };
   const resultImages = tagItemImages(result?.images, result?.id, result?.offset);
   if (resultImages) info.images = resultImages;
   const invalid = () => ({ ...info, kind: 'other', label: `${name} · 参数格式无法识别`, readonly: false });
+  if (isUserNoticeTool(it.name, a)) {
+    info.kind = 'user-notice';
+    info.label = '发送消息';
+    info.message = a.message;
+    return info;
+  }
   const path = a.file_path || a.path || a.image_path || a.file || '';
   if (typeof path !== 'string') return invalid();
   let patch = a.patch || a.input || it.diff || '';
@@ -226,10 +235,54 @@ function nextNonResult(rows, from) {
   return j < rows.length ? j : -1;
 }
 
+const codexFunctionCalls = new Set(['exec_command', 'shell', 'functions.exec_command', 'functions.shell']);
+function codexCommandKey(it) {
+  const args = toolArgs(it.text);
+  let command = args.cmd || args.command;
+  if (Array.isArray(command)) {
+    if (command.some((part) => typeof part !== 'string')) return '';
+    if (command.length === 3 && (command[1] === '-lc' || command[1] === '-c')) command = command[2];
+    else command = command.join(' ');
+  }
+  return typeof command === 'string' ? command.trim() : '';
+}
+
+// A rollout writes one ordinary shell invocation as both function_call and
+// CommandExecution. Pair only their distinct native shapes with one call ID and
+// the same command; code-mode exec-* records and ambiguous repeats stay intact.
+function pairCodexCommands(rows, previous) {
+  const candidates = new Map(), paired = new Map(), completed = new Set();
+  for (const it of rows) {
+    if (it.type !== 'tool' || !it.id || !it.call) continue;
+    const functionCall = codexFunctionCalls.has(it.name) && it.id !== it.call && it.output === undefined && it.exit === undefined;
+    const execution = it.name === 'exec_command' && it.id === it.call
+      && (it.completed === true || it.output !== undefined || it.exit !== undefined || it.failed !== undefined);
+    if (!functionCall && !execution) continue;
+    let entry = candidates.get(it.call);
+    if (!entry) { entry = {}; candidates.set(it.call, entry); }
+    const key = functionCall ? 'call' : 'execution';
+    if (entry[key]) entry.ambiguous = true;
+    else entry[key] = it;
+  }
+  for (const entry of candidates.values()) {
+    if (entry.ambiguous || !entry.call || !entry.execution) continue;
+    if (previous?.tools?.get(entry.call)?.execution === entry.execution) {
+      paired.set(entry.call, entry.execution);
+      completed.add(entry.execution);
+      continue;
+    }
+    const command = codexCommandKey(entry.call);
+    if (!command || command !== codexCommandKey(entry.execution)) continue;
+    paired.set(entry.call, entry.execution);
+    completed.add(entry.execution);
+  }
+  return { paired, completed };
+}
+
 // Pair before grouping: a native result may arrive in a later poll, or after
 // another call. It must update its own row instead of becoming assistant prose.
 export function projectChat(rows, previous) {
-  const results = new Map(), calls = new Set();
+  const results = new Map(), calls = new Set(), commandPairs = pairCodexCommands(rows, previous);
   for (const it of rows) {
     if (it.type === 'result' && it.call) results.set(it.call, it);
     if (it.type === 'tool' && it.call) calls.add(it.call);
@@ -244,7 +297,7 @@ export function projectChat(rows, previous) {
   const groups = []; let group;
   for (let i = 0; i < rows.length; i++) {
     const it = rows[i];
-    if (it.type === 'result') continue;
+    if (it.type === 'result' || commandPairs.completed.has(it)) continue;
     if (it.type === 'event') {
       const run = [it];
       let compactBlock = it.name === 'compact' ? it : null;
@@ -427,9 +480,20 @@ export function projectChat(rows, previous) {
     if (!group) { group = { id: `turn:${it.id}`, kind: 'assistant', children: [] }; groups.push(group); }
     let item = it;
     if (it.type === 'tool') {
-      const result = results.get(it.call), cached = previous?.tools?.get(it);
-      item = cached && cached.result === result ? cached.view : toolPresentation(it, result);
-      tools.set(it, { result, view: item });
+      const result = results.get(it.call), execution = commandPairs.paired.get(it), cached = previous?.tools?.get(it);
+      let source = it;
+      if (execution) {
+        source = { ...it };
+        for (const field of ['output', 'failed', 'exit', 'completed', 'images']) {
+          if (Object.hasOwn(execution, field)) source[field] = execution[field];
+        }
+        if (execution.truncatedFields?.includes('output')) {
+          source.truncated = true;
+          source.truncatedFields = [...new Set([...(it.truncatedFields || []), 'output'])];
+        }
+      }
+      item = cached && cached.result === result && cached.execution === execution ? cached.view : toolPresentation(source, result);
+      tools.set(it, { result, execution, view: item });
     }
     const last = group.children.at(-1);
     if (item.readonly && (last?.readonly || last?.kind === 'reads')) {

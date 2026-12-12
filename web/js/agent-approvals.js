@@ -173,6 +173,7 @@ async function refresh(client) {
     for (const [id, decision] of state.decisions) items.set(id, decision.item);
     bus.emit('agent-approval', { hostID, live: false, snapshot: request, items: [...items.values()] });
   } catch (e) {
+    if (request < state.applied) return;
     if (activeClient().hostID === hostID) toastError('读取审批卡失败：', e);
   }
 }

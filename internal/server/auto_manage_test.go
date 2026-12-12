@@ -599,6 +599,9 @@ func TestAutoManageEndToEndWithControlGate(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	// A worker-exported task ID legitimately disables auto-manage; this fixture
+	// models a fresh interactive shell rather than a nested task.
+	t.Setenv("LOOM_TASK_ID", "")
 	bashBin, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash required")

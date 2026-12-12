@@ -261,6 +261,45 @@ func TestClaudeUnmatchedAskClearedByTurnDurationRewindErrorAndTurnEnd(t *testing
 	}
 }
 
+func TestClaudeParallelQuestionResultOnlyClosesItsOwnAsk(t *testing.T) {
+	t.Parallel()
+	ask := func(id, text string) object {
+		return object{"type": "tool_use", "id": id, "name": "AskUserQuestion", "input": object{"questions": []any{object{"question": text, "options": []any{object{"label": "a"}, object{"label": "b"}}}}}}
+	}
+	result := func(ts, id string) object {
+		return claudeRec("user", ts, object{"role": "user", "content": []any{object{"type": "tool_result", "tool_use_id": id, "content": "answered"}}}, nil)
+	}
+	records := []any{
+		claudePrompt("2026-11-01T10:00:00Z", "go"),
+		claudeAssistant("2026-11-01T10:00:01Z", "tool_use", ask("q1", "first?"), ask("q2", "second?")),
+		result("2026-11-01T10:00:02Z", "q1"),
+	}
+	for _, mode := range []string{"wire", "record"} {
+		t.Run(mode, func(t *testing.T) {
+			apply := func(extra ...any) model.Agent {
+				all := append(append([]any(nil), records...), extra...)
+				if mode == "wire" {
+					a, _ := claudeStateOf(t, all...)
+					return a
+				}
+				a := model.Agent{ID: "root"}
+				f := newClaudeFile("")
+				for _, record := range all {
+					f.applyRecord(record.(object), &a, nil, nil, time.Time{})
+				}
+				return a
+			}
+			a := apply()
+			if a.Ask == nil || a.Ask.ID != "q2" || a.Ask.Text != "second?" {
+				t.Fatalf("q1 result cleared or replaced the still-open q2: %+v", a.Ask)
+			}
+			if a = apply(result("2026-11-01T10:00:03Z", "q2")); a.Ask != nil {
+				t.Fatalf("q2 result did not close its own question: %+v", a.Ask)
+			}
+		})
+	}
+}
+
 func TestClaudeEscClearsPendingPermissionAndElicitation(t *testing.T) {
 	if isolate(t) {
 		return

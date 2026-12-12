@@ -251,6 +251,72 @@ func TestCodexCallErrorFailsItsResult(t *testing.T) {
 	}
 }
 
+func TestCodexFunctionCallOutputObjectResults(t *testing.T) {
+	t.Parallel()
+	parsers := []struct {
+		name  string
+		parse func(*codexCollector, string, string) error
+	}{
+		{"wire", (*codexCollector).parse},
+		{"generic", codexParseReference},
+	}
+	cases := []struct {
+		name      string
+		output    any
+		failed    bool
+		errorText string
+		bound     bool
+	}{
+		{"native object error", object{"error": "thread limit reached"}, true, "thread limit reached", false},
+		{"string error keeps its behavior", `{"error":"thread limit reached"}`, true, "thread limit reached", false},
+		{"native object agent ID binds the call", object{"agent_id": "child"}, false, "", true},
+		{"string agent ID keeps its binding", `{"agent_id":"child"}`, false, "", true},
+		{"array text is not a structured error", []any{object{"type": "output_text", "text": `{"error":"display only"}`}}, false, "", false},
+		{"quoted", js(`{"error":"display only"}`), false, "", false},
+		{"empty output keeps its behavior", "", false, "", false},
+	}
+	for _, parser := range parsers {
+		for _, tc := range cases {
+			t.Run(parser.name+"/"+tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "root.jsonl")
+				writeLines(t, path,
+					codexMeta("root", "", ""),
+					native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+					call("s1", "spawn_agent", object{"task_name": "/root/worker", "message": "go"}, 2),
+					native("response_item", object{"type": "function_call_output", "call_id": "s1", "output": tc.output}, 3))
+				c := newCodexCollector(model.Agent{ID: "root", Status: model.Unknown})
+				if err := parser.parse(c, path, "root"); err != nil {
+					t.Fatal(err)
+				}
+				a := c.agents["root"]
+				if len(a.Results) != 1 {
+					t.Fatalf("results %+v", a.Results)
+				}
+				r := a.Results[0]
+				if r.Failed != tc.failed || r.Dispatch == tc.failed || r.Error != tc.errorText {
+					t.Errorf("result %+v, want failed=%v dispatch=%v error=%q", r, tc.failed, !tc.failed, tc.errorText)
+				}
+				task := c.tasks["delegate:s1"]
+				if task == nil {
+					t.Fatal("spawn did not create its task")
+				}
+				if failed := task.Status == model.Failed; failed != tc.failed {
+					t.Errorf("task %+v, want failed=%v", task, tc.failed)
+				}
+				child, bound := c.agents["child"]
+				if bound != tc.bound {
+					t.Errorf("child binding=%v, want %v", bound, tc.bound)
+				}
+				if tc.bound && bound {
+					if child.ParentID != "root" || task.Owner != "child" || c.links[task.ID].Child != "child" || len(c.assignments["child"]) != 1 {
+						t.Errorf("incomplete binding: child=%+v task=%+v link=%+v assignments=%+v", child, task, c.links[task.ID], c.assignments["child"])
+					}
+				}
+			})
+		}
+	}
+}
+
 // The same commands, run headless (`codex exec --json`) and interactively,
 // are the same results: one action either way.
 func TestCodexHeadlessAndInteractiveResultsAgree(t *testing.T) {

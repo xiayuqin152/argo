@@ -66,6 +66,31 @@ func TestClaudeSawPrompt(t *testing.T) {
 	}
 }
 
+func TestClaudeSawPromptRejectsNonHumanRecords(t *testing.T) {
+	const text = "same words"
+	for _, tc := range []struct {
+		name, record string
+	}{
+		{"meta user", `{"type":"user","isMeta":true,"message":{"role":"user","content":"same words"}}`},
+		{"compact summary", `{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"same words"}}`},
+		{"peer user", `{"type":"user","origin":{"kind":"peer"},"message":{"role":"user","content":"same words"}}`},
+		{"meta queued command", `{"type":"attachment","isMeta":true,"attachment":{"type":"queued_command","prompt":"same words","commandMode":"prompt","origin":{"kind":"human"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "s.jsonl")
+			if err := os.WriteFile(path, []byte(tc.record+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if seen, edited, _, err := SawPromptOrAny("claude", path, 0, text); err != nil || seen || edited {
+				t.Fatalf("SawPromptOrAny accepted non-human record: seen=%v edited=%v err=%v", seen, edited, err)
+			}
+			if seen, _, err := ClaudeSawPrompt(path, 0, text); err != nil || seen {
+				t.Fatalf("ClaudeSawPrompt accepted non-human record: seen=%v err=%v", seen, err)
+			}
+		})
+	}
+}
+
 // FT94-01: Codex 0.163 takes a paste and Enter mid-turn into the running
 // turn; its rollout then holds the text as a user message right after the
 // tool's output (real lines, composer-evidence/round8). A message `codex

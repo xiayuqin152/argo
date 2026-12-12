@@ -265,17 +265,35 @@ func claudeImageRecord(record object) bool {
 	return len(claudeImages(nested(record, "message", "content"))) > 0
 }
 
+type claudeLocatedImages struct {
+	images    []model.Image
+	topBlocks []int
+	direct    []model.Image
+}
+
 // Images from native Claude records are data, never HTML. Retain validated
 // raster blocks only, including blocks nested in tool_result content.
 func claudeImages(content any) []model.Image {
-	var out []model.Image
+	return collectClaudeImages(content, false).images
+}
+
+// collectClaudeImages validates each image once with one record-wide Entries
+// budget. When locating blocks it also retains direct prompt images under
+// their original independent UserTurns budget, without a second traversal.
+func collectClaudeImages(content any, locate bool) claudeLocatedImages {
+	var out claudeLocatedImages
 	budget := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
-	var visit func(any)
-	visit = func(content any) {
-		for _, block := range arr(content) {
+	directBudget := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
+	var visit func(any, int, bool)
+	visit = func(content any, parentBlock int, inToolResult bool) {
+		for i, block := range arr(content) {
+			topBlock := parentBlock
+			if topBlock < 0 {
+				topBlock = i
+			}
 			c := obj(block)
 			if str(c["type"]) == "tool_result" {
-				visit(c["content"])
+				visit(c["content"], topBlock, true)
 				continue
 			}
 			if str(c["type"]) != "image" {
@@ -283,47 +301,63 @@ func claudeImages(content any) []model.Image {
 			}
 			source := obj(c["source"])
 			data := str(source["data"])
-			if str(source["type"]) != "base64" || len(data) > budget {
+			entryFit := len(data) <= budget
+			directFit := locate && !inToolResult && len(data) <= directBudget
+			if str(source["type"]) != "base64" || (!entryFit && !directFit) {
 				continue
 			}
 			kind, ok := validateRasterBase64(data)
 			if !ok {
 				continue
 			}
-			out = append(out, model.Image{Type: kind, Data: data})
-			budget -= len(data)
+			image := model.Image{Type: kind, Data: data}
+			if entryFit {
+				out.images = append(out.images, image)
+				if locate {
+					out.topBlocks = append(out.topBlocks, topBlock)
+				}
+				budget -= len(data)
+			}
+			if directFit {
+				out.direct = append(out.direct, image)
+				directBudget -= len(data)
+			}
 		}
 	}
-	visit(content)
+	visit(content, -1, false)
 	return out
 }
 
-func claudeImagesWire(blocks []claudeContentBlockWire, includeToolResult bool) []model.Image {
-	return claudeImagesWireMode(blocks, true, includeToolResult)
-}
-
-func claudeImagesWireMode(blocks []claudeContentBlockWire, includeDirect, includeToolResult bool) []model.Image {
-	var out []model.Image
+func collectClaudeImagesWire(blocks []claudeContentBlockWire, locate bool) claudeLocatedImages {
+	var out claudeLocatedImages
 	budget := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
-	var visit func([]claudeContentBlockWire, bool, bool)
-	visit = func(list []claudeContentBlockWire, directOK, toolOK bool) {
+	directBudget := base64.StdEncoding.EncodedLen(maxRetainedImageBytes)
+	var visit func([]claudeContentBlockWire, int, bool)
+	visit = func(list []claudeContentBlockWire, parentBlock int, inToolResult bool) {
 		for i := range list {
+			topBlock := parentBlock
+			if topBlock < 0 {
+				topBlock = i
+			}
 			blk := &list[i]
 			if blk.Type == "tool_result" {
-				if !toolOK || len(blk.Content) == 0 || !bytes.Contains(blk.Content, claudeImageNeedle) {
+				if len(blk.Content) == 0 || !bytes.Contains(blk.Content, claudeImageNeedle) {
 					continue
 				}
 				b := bytes.TrimSpace(blk.Content)
 				if len(b) > 0 && b[0] == '[' {
 					var nested []claudeContentBlockWire
 					if json.Unmarshal(b, &nested) == nil {
-						visit(nested, true, true)
+						visit(nested, topBlock, true)
 					} else {
 						var raw any
 						if json.Unmarshal(b, &raw) == nil {
 							for _, img := range claudeImages(raw) {
 								if len(img.Data) <= budget {
-									out = append(out, img)
+									out.images = append(out.images, img)
+									if locate {
+										out.topBlocks = append(out.topBlocks, topBlock)
+									}
 									budget -= len(img.Data)
 								}
 							}
@@ -332,7 +366,7 @@ func claudeImagesWireMode(blocks []claudeContentBlockWire, includeDirect, includ
 				}
 				continue
 			}
-			if !directOK || blk.Type != "image" || len(blk.Source) == 0 {
+			if blk.Type != "image" || len(blk.Source) == 0 {
 				continue
 			}
 			var src struct {
@@ -342,18 +376,30 @@ func claudeImagesWireMode(blocks []claudeContentBlockWire, includeDirect, includ
 			if json.Unmarshal(blk.Source, &src) != nil {
 				continue
 			}
-			if src.Type != "base64" || len(src.Data) > budget {
+			entryFit := len(src.Data) <= budget
+			directFit := locate && !inToolResult && len(src.Data) <= directBudget
+			if src.Type != "base64" || (!entryFit && !directFit) {
 				continue
 			}
 			kind, ok := validateRasterBase64(src.Data)
 			if !ok {
 				continue
 			}
-			out = append(out, model.Image{Type: kind, Data: src.Data})
-			budget -= len(src.Data)
+			image := model.Image{Type: kind, Data: src.Data}
+			if entryFit {
+				out.images = append(out.images, image)
+				if locate {
+					out.topBlocks = append(out.topBlocks, topBlock)
+				}
+				budget -= len(src.Data)
+			}
+			if directFit {
+				out.direct = append(out.direct, image)
+				directBudget -= len(src.Data)
+			}
 		}
 	}
-	visit(blocks, includeDirect, includeToolResult)
+	visit(blocks, -1, false)
 	return out
 }
 

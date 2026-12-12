@@ -157,6 +157,13 @@ func (c *codexAgent) ask() {
 	})
 }
 
+func (c *codexAgent) askSync() {
+	c.record("response_item", map[string]any{
+		"type": "function_call", "name": "request_user_input", "call_id": "ask-sync-1",
+		"arguments": `{"questions":[{"title":"请选择后继续"}]}`,
+	})
+}
+
 func (c *codexAgent) waitState(want string) {
 	c.e.t.Helper()
 	waitCard(c.e.t, c.e, c.ws, c.run, func(card agentCard) bool { return string(card.State) == want })
@@ -332,8 +339,8 @@ func TestQueueFallsBackToPTYForOldCodex(t *testing.T) {
 	}
 }
 
-// While Codex waits on a question, neither the native queue nor the PTY may
-// receive an automatically queued message.
+// A non-Chat source keeps the original rule: while Codex waits even on an
+// async question, neither the native queue nor the PTY may receive it.
 func TestQueueDoesNotAnswerWaitingCodex(t *testing.T) {
 	if isolate(t) {
 		return
@@ -357,6 +364,296 @@ func TestQueueDoesNotAnswerWaitingCodex(t *testing.T) {
 	if v := c.queue(); len(v.Items) != 1 {
 		t.Fatalf("queued message lost: %+v", v)
 	}
+}
+
+// A synchronous question also holds user Chat. Its tool result is the user's
+// answer: the same turn works again and releases the queue head natively.
+func TestQueueReleasesAfterSynchronousCodexAnswer(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	c.working()
+	c.askSync()
+	c.waitState("waiting")
+
+	res := c.post(map[string]any{"text": "while waiting", "submit": true, "source": "chat"})
+	if res.Delivered || res.Item == nil || !strings.Contains(res.Queue.Hold, "等你回答") {
+		t.Fatalf("auto while waiting: %+v", res)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if calls := c.nativeCalls(); len(calls) != 0 {
+		t.Fatalf("native queue received a message while waiting: %q", calls)
+	}
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("PTY received %q while waiting", got)
+	}
+	if v := c.queue(); len(v.Items) != 1 {
+		t.Fatalf("queued message lost: %+v", v)
+	}
+
+	c.record("response_item", map[string]any{
+		"type": "function_call_output", "call_id": "ask-sync-1", "output": `{"answer":"继续"}`,
+	})
+	c.waitState("working")
+	c.waitNative("while waiting")
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("PTY received %q after the answer", got)
+	}
+	if v := c.queue(); v.Pending != 0 || v.NativeHistory != 1 {
+		t.Fatalf("answered question did not release the queue: %+v", v)
+	}
+}
+
+// request_user_input_async opens no modal dialog (FT104-03), so an ordinary
+// Chat message must not be held behind it as though it were a synchronous
+// choice. Codex's own queue accepts the exact text, nothing reaches the PTY,
+// and accepted handoffs do not block the next message or the next turn.
+func TestQueueDeliversOrdinaryChatDuringCodexAsyncQuestion(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	c.working()
+	c.ask()
+	c.waitState("waiting")
+	stubScreen(t, ptyd.Screen{}, errors.New("synthetic unrecognised composer"))
+
+	for _, text := range []string{"先别改测试", "再补充一条普通消息"} {
+		res := c.post(map[string]any{"text": text, "submit": true, "source": "chat", "when": "auto"})
+		if res.Delivered || res.Item == nil || !res.Item.nativeAccepted() || res.Item.Text != text || res.Queue.Pending != 0 {
+			t.Fatalf("async question held ordinary chat %q: %+v", text, res)
+		}
+		c.waitNative(text)
+	}
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("ordinary chat became terminal input during an async question: %q", got)
+	}
+
+	// A native question-panel answer clears the ask while this turn continues.
+	c.record("response_item", map[string]any{"type": "message", "role": "user", "content": []any{
+		map[string]any{"type": "input_text", "text": "<send_user_message_question_reply>synthetic answer</send_user_message_question_reply>"},
+	}})
+	c.waitState("working")
+	c.done()
+	c.waitState("done")
+	res := c.post(map[string]any{"text": "下一回合", "submit": true, "source": "chat"})
+	if res.Item == nil || !res.Item.nativeAccepted() || res.Queue.Pending != 0 {
+		t.Fatalf("next turn after the async answer: %+v", res)
+	}
+	c.waitNative("下一回合")
+	if calls := c.nativeCalls(); len(calls) != 3 {
+		t.Fatalf("native calls = %q, want exactly three", calls)
+	}
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("PTY received %q", got)
+	}
+}
+
+// Even a recognised empty Codex composer does not switch ordinary Chat auto
+// to steer. The CLI owns delivery timing; explicit queue remains in Argo.
+func TestQueueUsesNativeForChatDuringRunningCodexAsyncQuestion(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	c.working()
+	c.ask()
+	c.waitState("waiting")
+	stubScreen(t, ptyd.Screen{
+		Lines:   []string{"• Working (esc to interrupt)", "› ", "  ? for shortcuts"},
+		CursorX: 2, CursorY: 1,
+	}, nil)
+
+	res := c.post(map[string]any{"text": "先补充约束", "submit": true, "source": "chat", "when": "auto"})
+	if res.Delivered || res.Steered || res.Item == nil || !res.Item.nativeAccepted() || res.Queue.Pending != 0 {
+		t.Fatalf("async chat must use native queue: %+v", res)
+	}
+	c.waitNative("先补充约束")
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("ordinary async chat wrote PTY: %q", got)
+	}
+
+	queued := c.post(map[string]any{"text": "显式排队", "submit": true, "source": "chat", "when": "queue"})
+	if queued.Delivered || queued.Steered || queued.Item == nil || queued.Queue.Pending != 1 {
+		t.Fatalf("explicit queue during async question: %+v", queued)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("explicit queue wrote PTY: %q", got)
+	}
+	if calls := c.nativeCalls(); len(calls) != 1 {
+		t.Fatalf("explicit queue was handed off: %q", calls)
+	}
+}
+
+// Seeing only the first of two native user records must not release a later
+// message to the PTY. If that record settles the old question, a fresh async
+// question re-establishes the exact waiting state before the third send.
+func TestQueueAsyncChatKeepsNativeOrderAfterFirstUserTurn(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	c.working()
+	c.ask()
+	c.waitState("waiting")
+	post := func(text string) DeliverResult {
+		return c.post(map[string]any{"text": text, "submit": true, "source": "chat", "when": "auto"})
+	}
+
+	stubScreen(t, ptyd.Screen{}, errors.New("unknown"))
+	one := post("one")
+	if one.Item == nil || !one.Item.nativeAccepted() {
+		t.Fatalf("first native handoff: %+v", one)
+	}
+	stubScreen(t, ptyd.Screen{Lines: []string{"• Working (esc to interrupt)", "› ", "  ? for shortcuts"}, CursorX: 2, CursorY: 1}, nil)
+	two := post("two")
+	if two.Steered || two.Item == nil || !two.Item.nativeAccepted() || len(c.nativeCalls()) != 2 || c.ptyInput() != "" {
+		t.Fatalf("second message overtook first: steered=%v, PTY=%q, native=%v", two.Steered, c.ptyInput(), c.nativeCalls())
+	}
+
+	// Only the first queued text has a native user record. Complete that turn,
+	// then open a fresh async question to prove the third send in Waiting.
+	c.record("response_item", map[string]any{"type": "message", "id": "user-one", "role": "user", "content": []any{
+		map[string]any{"type": "input_text", "text": "one"},
+	}})
+	c.done()
+	c.working()
+	c.ask()
+	c.waitState("waiting")
+	three := post("three")
+	if three.Delivered || three.Steered || three.Item == nil || !three.Item.nativeAccepted() {
+		t.Fatalf("third message left native queue: %+v", three)
+	}
+	c.waitNative("three")
+	calls := c.nativeCalls()
+	if len(calls) != 3 {
+		t.Fatalf("native calls = %q, want one/two/three", calls)
+	}
+	for i, want := range []string{"one", "two", "three"} {
+		if !strings.Contains(calls[i], "--message="+want) {
+			t.Fatalf("native order = %q, want %q at %d", calls, want, i)
+		}
+	}
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("native order regression wrote PTY: %q", got)
+	}
+}
+
+// The private native async marker survives task_complete even though the
+// public ask.Async becomes false. An ordinary Chat can still be handed to
+// Codex's native queue, without a PTY write or an invented question answer.
+func TestQueueChatAfterUnansweredCodexAsyncTurnEnded(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	c.working()
+	c.ask()
+	c.waitState("waiting")
+	c.done()
+	card := waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.Ask != nil && !card.Ask.Async })
+	if card.State != "waiting" {
+		t.Fatalf("unanswered async question after turn: %+v", card)
+	}
+	res := c.post(map[string]any{"text": "结束后再补充", "submit": true, "source": "chat", "when": "auto"})
+	if res.Delivered || res.Steered || res.Item == nil || !res.Item.nativeAccepted() || res.Queue.Pending != 0 {
+		t.Fatalf("ended async chat handoff: %+v", res)
+	}
+	c.waitNative("结束后再补充")
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("ended async question received PTY input: %q", got)
+	}
+}
+
+// Ordinary async Chat never depends on composer recognition or approval-mode
+// steer safety. Native support accepts it; otherwise Argo holds it without PTY.
+func TestQueueAsyncChatNativeFallbackNeverWritesPTY(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		native   bool
+		screen   ptyd.Screen
+		err      error
+		accepted bool
+	}{
+		{name: "approval mode", args: []string{"--sandbox", "read-only"}, native: true,
+			screen: ptyd.Screen{Lines: []string{"• Working (esc to interrupt)", "› ", "  ? for shortcuts"}, CursorX: 2, CursorY: 1}, accepted: true},
+		{name: "unrecognised with native", native: true, err: errors.New("synthetic unreadable screen"), accepted: true},
+		{name: "unrecognised without native", native: false, err: errors.New("synthetic unreadable screen")},
+		{name: "clear composer without native", native: false,
+			screen: ptyd.Screen{Lines: []string{"• Working (esc to interrupt)", "› ", "  ? for shortcuts"}, CursorX: 2, CursorY: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startCodexAgentArgs(t, tc.native, tc.args)
+			c.working()
+			c.ask()
+			c.waitState("waiting")
+			stubScreen(t, tc.screen, tc.err)
+			res := c.post(map[string]any{"text": "不能冒险写终端", "submit": true, "source": "chat", "when": "auto"})
+			if res.Delivered || res.Steered || res.Item == nil {
+				t.Fatalf("async native-only result: %+v", res)
+			}
+			if tc.accepted && (!res.Item.nativeAccepted() || res.Queue.Pending != 0) {
+				t.Fatalf("native handoff: %+v", res)
+			}
+			if !tc.accepted && (res.Item.Native != nil || res.Queue.Pending != 1) {
+				t.Fatalf("unavailable native fallback: %+v", res)
+			}
+			time.Sleep(100 * time.Millisecond)
+			if got := c.ptyInput(); got != "" {
+				t.Fatalf("native-only fallback wrote PTY: %q", got)
+			}
+			if calls := c.nativeCalls(); tc.accepted && len(calls) != 1 || !tc.accepted && len(calls) != 0 {
+				t.Fatalf("native calls = %q, accepted=%v", calls, tc.accepted)
+			}
+		})
+	}
+}
+
+// User=false is not ChatUI even when its source string is chat. It stays at
+// the queue head, and a later real Chat may not jump it to the native queue.
+// Slash input likewise retains the original waiting and native-command rules.
+func TestQueueAsyncChatExceptionExcludesAutomaticAndSlash(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("automatic and queue order", func(t *testing.T) {
+		c := startCodexAgent(t, true)
+		c.working()
+		c.ask()
+		c.waitState("waiting")
+		stubScreen(t, ptyd.Screen{Lines: []string{"• Working (esc to interrupt)", "› ", "  ? for shortcuts"}, CursorX: 2, CursorY: 1}, nil)
+		automatic, err := c.e.s.Deliver(c.run, "automatic chat source", DeliverOptions{Submit: true, Source: "chat", When: "auto", User: false})
+		if err != nil || automatic.Item == nil || automatic.Queue.Pending != 1 {
+			t.Fatalf("automatic source: %+v %v", automatic, err)
+		}
+		chat := c.post(map[string]any{"text": "real user chat", "submit": true, "source": "chat", "when": "auto"})
+		if chat.Delivered || chat.Steered || chat.Item == nil || chat.Queue.Pending != 2 {
+			t.Fatalf("chat jumped existing queue: %+v", chat)
+		}
+		if got := c.ptyInput(); got != "" || len(c.nativeCalls()) != 0 {
+			t.Fatalf("blocked sources were sent: PTY=%q native=%q", got, c.nativeCalls())
+		}
+	})
+	t.Run("slash", func(t *testing.T) {
+		c := startCodexAgent(t, true)
+		c.working()
+		c.ask()
+		c.waitState("waiting")
+		stubScreen(t, ptyd.Screen{Lines: []string{"• Working (esc to interrupt)", "› ", "  ? for shortcuts"}, CursorX: 2, CursorY: 1}, nil)
+		res := c.post(map[string]any{"text": "/compact", "submit": true, "source": "chat", "when": "auto"})
+		if res.Delivered || res.Steered || res.Item == nil || res.Item.Native != nil || res.Queue.Pending != 1 {
+			t.Fatalf("slash during async question: %+v", res)
+		}
+		if got := c.ptyInput(); got != "" || len(c.nativeCalls()) != 0 {
+			t.Fatalf("slash was sent: PTY=%q native=%q", got, c.nativeCalls())
+		}
+	})
 }
 
 // Submit=false means "leave it in the composer": it is never sent natively;
@@ -705,4 +1002,3 @@ func TestQueueCodexApprovalModePasteAttachmentUsesScreenEvidence(t *testing.T) {
 		t.Fatalf("paste-image with unreadable Codex screen should queue: %+v", res)
 	}
 }
-

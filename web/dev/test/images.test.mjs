@@ -58,6 +58,27 @@ test('message thumbnails never fetch remote or active URI schemes', () => {
   assert.deepEqual(referencedFiles('![x](a%ZZ.png)', '/repo'), []);
   assert.deepEqual(referencedFiles('relative.png', ''), []);
 });
+test('plain and quoted image paths keep literal percent characters; only Markdown destinations URI-decode', () => {
+  const literal = '/tmp/100%20中文.png', malformedEscape = '/tmp/100%ZZ.png';
+  const actual = {
+    tokens: [literal, malformedEscape].map((text) => imagePathTokens(text).map((t) => t.path)),
+    plain: referencedFiles(literal, '/repo'),
+    quoted: referencedFiles(`"${literal}"`, '/repo'),
+    chatPlain: extractChatImagePaths(literal, '/repo').paths,
+    chatQuoted: extractChatImagePaths(`请用 Read查看图片：@"${literal}"`, '/repo').paths,
+    markdown: referencedFiles('![x](/tmp/100%20%E4%B8%AD%E6%96%87.png)', '/repo'),
+    chatMarkdown: extractChatImagePaths('![x](/tmp/100%20%E4%B8%AD%E6%96%87.png)', '/repo').paths,
+  };
+  assert.deepEqual(actual, {
+    tokens: [[literal], [malformedEscape]],
+    plain: [literal],
+    quoted: [literal],
+    chatPlain: [literal],
+    chatQuoted: [literal],
+    markdown: ['/tmp/100 中文.png'],
+    chatMarkdown: ['/tmp/100 中文.png'],
+  });
+});
 test('inline thumbnails only accept bounded raster data URIs', () => {
   assert.equal(inlineURL({ type: 'image/png', data: 'YWJjZA==' }), 'data:image/png;base64,YWJjZA==');
   for (const image of [null, { type: 'image/svg+xml', data: 'AAAA' }, { type: 'text/html', data: 'AAAA' }, { type: 'image/png', data: '<script>' }, { type: 'image/png', data: 'a'.repeat(28 * 1024 * 1024 + 1) }]) assert.equal(inlineURL(image), null);

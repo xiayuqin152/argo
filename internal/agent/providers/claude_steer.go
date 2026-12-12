@@ -134,7 +134,7 @@ type claudePromptRecord struct {
 
 func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
 	var o claudePromptRecord
-	if json.Unmarshal(line, &o) != nil {
+	if json.Unmarshal(line, &o) != nil || o.IsMeta || o.IsCompactSummary {
 		return false, false
 	}
 	match := func(c any) (bool, bool) {
@@ -156,9 +156,10 @@ func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
 			return match(a.Prompt)
 		}
 	case o.Type == "user" && o.Message.Role == "user":
-		exact, userTyped := match(o.Message.Content)
-		anyUser = !o.IsMeta && !o.IsCompactSummary && (o.Origin.Kind == "" || o.Origin.Kind == "human") && userTyped
-		return exact, anyUser
+		if o.Origin.Kind != "" && o.Origin.Kind != "human" {
+			return false, false
+		}
+		return match(o.Message.Content)
 	}
 	return false, false
 }

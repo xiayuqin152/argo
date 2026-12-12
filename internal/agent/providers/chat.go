@@ -30,20 +30,21 @@ type ChatImage struct {
 // Cwd is present only with a reliable absolute cwd in that native record;
 // the live terminal cwd is never substituted. No raw image bytes are exposed.
 type ChatItem struct {
-	ID     string      `json:"id"`
-	Offset int64       `json:"offset"`
-	Type   string      `json:"type"`
-	Role   string      `json:"role,omitempty"`
-	Text   string      `json:"text"`
-	Name   string      `json:"name,omitempty"`
-	Call   string      `json:"call,omitempty"`
-	Diff   string      `json:"diff,omitempty"`
-	At     string      `json:"at,omitempty"`
-	Cwd    string      `json:"cwd,omitempty"`
-	Output string      `json:"output,omitempty"`
-	Failed bool        `json:"failed,omitempty"`
-	Exit   *int        `json:"exit,omitempty"`
-	Images []ChatImage `json:"images,omitempty"`
+	ID        string      `json:"id"`
+	Offset    int64       `json:"offset"`
+	Type      string      `json:"type"`
+	Role      string      `json:"role,omitempty"`
+	Text      string      `json:"text"`
+	Name      string      `json:"name,omitempty"`
+	Call      string      `json:"call,omitempty"`
+	Diff      string      `json:"diff,omitempty"`
+	At        string      `json:"at,omitempty"`
+	Cwd       string      `json:"cwd,omitempty"`
+	Output    string      `json:"output,omitempty"`
+	Failed    bool        `json:"failed,omitempty"`
+	Exit      *int        `json:"exit,omitempty"`
+	Completed bool        `json:"completed,omitempty"`
+	Images    []ChatImage `json:"images,omitempty"`
 }
 
 func ChatRecordWanted(engine string, prefix []byte) bool {
@@ -734,6 +735,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					raw, _ := json.Marshal(map[string]any{"cmd": commandText(it["command"])})
 					add(str(it["id"]), "tool", "assistant", string(raw), "exec_command", str(it["id"]), "", nil)
 					last := &items[len(items)-1]
+					last.Completed = true
 					last.Output = model.ClipMasked(model.Clean(str(it["aggregated_output"])), 65536)
 					last.Failed = str(it["status"]) == "failed"
 					if code, ok := it["exit_code"].(float64); ok {
@@ -744,6 +746,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 					// json.Marshal keeps changes deterministic across repeated page reads.
 					raw, _ := json.Marshal(it["changes"])
 					add(str(it["id"]), "tool", "assistant", string(raw), "文件改动", str(it["id"]), codexChatDiff(obj(it["changes"])), nil)
+					last := &items[len(items)-1]
+					last.Completed = true
+					last.Failed = str(it["status"]) == "failed"
 				case "ContextCompaction":
 					add(str(it["id"]), "event", "system", "已压缩上下文", "compact", "", "", nil)
 				}
