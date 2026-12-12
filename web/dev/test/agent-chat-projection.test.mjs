@@ -9,10 +9,12 @@ const source = fs.readFileSync(new URL('../../js/agent-chat.js', import.meta.url
 const from = source.indexOf('  renderItems(replace) {'), to = source.indexOf('  renderTurn(', from);
 const runFrom = source.indexOf('  renderRun(card) {'), runTo = source.indexOf('  async interrupt()', runFrom);
 const resetFrom = source.indexOf('  resetWindow() {'), resetTo = source.indexOf('  invalidateSession()', resetFrom);
+const turnStateFrom = source.indexOf('function processTurnRunning(card) {'), turnStateTo = source.indexOf('function foldTurnProcessRows', turnStateFrom);
 assert.ok(from >= 0 && to > from && runFrom >= 0 && runTo > runFrom);
+assert.ok(turnStateFrom >= 0 && turnStateTo > turnStateFrom);
 function harness(project = projectChat) {
   let projections = 0, renders = 0, clears = 0;
-  const Chat = vm.runInNewContext(`class Chat {${source.slice(from, to)}${source.slice(runFrom, runTo)}${source.slice(resetFrom, resetTo)}}; Chat`, {
+  const Chat = vm.runInNewContext(`${source.slice(turnStateFrom, turnStateTo)}class Chat {${source.slice(from, to)}${source.slice(runFrom, runTo)}${source.slice(resetFrom, resetTo)}}; Chat`, {
     projectChat: (rows, previous) => { projections++; return project(rows, previous); }, chatElapsed: () => '1 秒',
   });
   const chat = new Chat();

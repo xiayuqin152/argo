@@ -16,6 +16,7 @@ import { chatSourceFile } from '../../js/chat-source-links-model.js';
 import {
   messageQuote,
   messageComment,
+  commentPreviewParts,
   formatChatPayload,
   MAX_INLINE_COMMENTS,
   QUOTE_MAX,
@@ -101,6 +102,25 @@ test('messageComment strips controls, redacts credentials before folding/fencing
   assert.ok(q.title.length < 1600);
   assert.ok(q.text.includes(longText));
   assert.ok(q.text.includes(longNote));
+});
+
+test('message previews never split an emoji surrogate pair at truncation boundaries', () => {
+  const wellFormed = (text) => !/(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF])/u.test(text);
+  const excerpt = '文'.repeat(999) + '😀尾';
+  const note = '评'.repeat(399) + '😀尾';
+  const comment = messageComment(excerpt, { comment: note }).quote;
+  const noteLabel = messageComment('selected', { comment: '评'.repeat(58) + '😀尾' }).quote;
+  const excerptLabel = messageComment('😀'.repeat(41)).quote;
+  const quoted = messageQuote(excerpt).quote;
+  for (const [field, text] of [
+    ['comment tooltip excerpt', comment.title],
+    ['comment tooltip note', messageComment('selected', { comment: note }).quote.title],
+    ['comment chip note', noteLabel.label],
+    ['comment chip excerpt', excerptLabel.label],
+    ['message quote tooltip', quoted.title],
+  ]) assert.equal(wellFormed(text), true, `${field} must not contain a lone surrogate`);
+  assert.ok(comment.text.includes(excerpt), 'preview clipping must not truncate the payload');
+  assert.ok(quoted.text.includes(excerpt), 'message quote payload retains the full emoji text');
 });
 
 test('formatChatPayload keeps byte-for-byte parity for 0 or 1 comments and formats 2+ comments as 1..N numbered list', () => {
@@ -443,6 +463,7 @@ function createChatFixture(t, { sharedHighlights = null, sharedDom = null, paneI
     chatSourceFile,
     messageQuote,
     messageComment,
+  commentPreviewParts,
     formatChatPayload,
     MAX_INLINE_COMMENTS,
     MAX_CODE_CONTEXTS,
@@ -783,6 +804,25 @@ test('dead or locked sessions degrade floating bar to copy-only and refuse addin
   assert.equal(f.chat.addMessageComment('historical text', { comment: 'no' }), false);
   assert.equal(f.chat.attachments.length, 0);
   assert.match(f.chat.notice.textContent, /请稍后添加评论/);
+});
+
+test('rendered comment attachment summaries never split emoji surrogate pairs', async (t) => {
+  const f = createChatFixture(t);
+  await f.chat.load('latest');
+  const leaf = f.chat.list.querySelectorAll('.chat-message')[1].querySelector('.sv-text').childNodes[0];
+  const excerpt = '😀'.repeat(41), note = '评'.repeat(58) + '😀尾';
+  assert.equal(f.chat.addMessageComment(excerpt, { speaker: 'Claude' }, f.makeRange(leaf, leaf)), true);
+  assert.equal(f.chat.addMessageComment('选段', { speaker: 'Claude', comment: note }, f.makeRange(leaf, leaf)), true);
+
+  const chips = f.chat.attachmentList.querySelectorAll('.chat-attachment-comment');
+  const rendered = [
+    chips[0].querySelector('.chat-comment-excerpt-only').textContent,
+    chips[1].querySelector('.chat-comment-note').textContent,
+  ];
+  const loneSurrogate = /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF])/u;
+  for (const text of rendered) assert.equal(loneSurrogate.test(text), false, 'rendered chip text must remain well-formed Unicode');
+  assert.ok(f.chat.attachments[0].text.includes(excerpt), 'chip clipping leaves the excerpt payload intact');
+  assert.ok(f.chat.attachments[1].text.includes(note), 'chip clipping leaves the comment payload intact');
 });
 
 test('multi-comment chips renumber 1..N on delete, locate source with zero-timer flash, support inline editing + focusout commit, send numbered payload, and recover on failed send', async (t) => {

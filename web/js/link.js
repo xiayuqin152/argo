@@ -46,10 +46,16 @@ export const linkShell = (hostID) => entry(of(hostID)).shell || null;
 export function waitForLinkLive(hostID) {
   const id = of(hostID);
   if (stateOf(id) !== 'unknown') return Promise.resolve();
+  const followsFocus = arguments.length === 0;
   return new Promise((resolve) => {
-    const off = bus.on('link', () => {
-      if (stateOf(id) !== 'unknown') { off(); resolve(); }
+    let offLink = null, offHost = null;
+    const finish = () => { offLink?.(); offHost?.(); resolve(); };
+    offLink = bus.on('link', () => {
+      if (stateOf(id) !== 'unknown') finish();
     });
+    // Only the no-argument form follows focus (main.js's list loaders). An
+    // explicit hostID stays bound even when that host was focused at call time.
+    if (followsFocus) offHost = bus.on('host', () => { if (activeHostID() !== id) finish(); });
   });
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -193,7 +194,15 @@ func TestSubmitLockRemovedByPTYKill(t *testing.T) {
 
 func fakePTYForSubmitTest(t *testing.T, handle func(req ptyd.Request) ptyd.Response) *ptyd.Client {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), "submit.sock")
+	// t.TempDir includes the full subtest name, which can exceed the Unix
+	// socket path limit. Match newEnv's short socket root and clean it after
+	// the listener and all connection goroutines have stopped.
+	dir, err := os.MkdirTemp("/tmp", "submit-lock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "submit.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

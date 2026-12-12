@@ -428,9 +428,7 @@ func (t *terminal) writeClient(c *client) {
 			}
 			canSend := !c.blocked
 			if canSend && (c.resync || c.pos < t.replay.Start()) {
-				resync := c.resync
 				old := c.pos
-				dropped := t.replay.Start() - old
 				var snap Event
 				snap, prefix = t.snapshotLocked(c)
 				if c.awaitBoundary {
@@ -443,12 +441,10 @@ func (t *terminal) writeClient(c *client) {
 					continue
 				}
 				c.resync = false
-				if resync {
-					// The snapshot restarts at the oldest safe replay boundary.
-					// Bytes the client already had are replayed, not dropped;
-					// only bytes between its cursor and that boundary are skipped.
-					dropped = max(0, c.pos-old)
-				}
+				// The snapshot restarts at the oldest safe replay boundary.
+				// Bytes the client already had are replayed, not dropped;
+				// everything between its cursor and that boundary is skipped.
+				dropped := max(0, c.pos-old)
 				events = append(events, Event{Type: "gap", Dropped: dropped}, snap)
 				c.unacked, c.blocked, c.since = len(prefix), false, time.Time{}
 				if c.flow {

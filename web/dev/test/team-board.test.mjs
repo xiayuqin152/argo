@@ -50,6 +50,19 @@ test('worker lanes are mutually exclusive and reported_done never means accepted
   }
 });
 
+test('continued blocked rounds keep their historical outcome without waiting for another reply', () => {
+  const previous = task('old', 'done', 'blocked');
+  previous.task = { ...previous.task, taskID: 'family', latest: 'new', round: 1, rounds: 2,
+    next: ['new'], blockers: ['已由后继轮次继续处理'] };
+  const latest = task('new', 'running');
+  latest.task = { ...latest.task, taskID: 'family', round: 2, rounds: 2, prev: 'old' };
+  assert.deepEqual(teamMemberState(previous), { text: 'worker 受阻', tone: 'bad' });
+  assert.deepEqual(teamMemberState(latest), { text: '执行中', tone: 'running' });
+  const current = task('current', 'done', 'blocked');
+  current.task.blockers = ['仍等待 Lead 决定'];
+  assert.deepEqual(teamMemberState(current), { text: '待回复', tone: 'waiting' });
+});
+
 function boardMembers() {
   const wait = task('wait', 'running', 'blocked', { name: '等待验收范围' });
   wait.task.question = { question: { text: '请确认看板验收范围' } };

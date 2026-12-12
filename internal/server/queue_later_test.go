@@ -136,6 +136,47 @@ func TestScheduledMessagesWaitForTheirTime(t *testing.T) {
 	waitLog(t, log, ps+"早上跑全量"+pe+"\r"+ps+"继续"+pe+"\r")
 }
 
+// A failed queue-later rewrite can leave a due copy on disk after the ordinary
+// queue has already committed its sent receipt. Reloading must not promote that
+// stale copy into deliverReady for a second send.
+func TestScheduledPromotionDoesNotReplaySentItem(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{QueueEvery: time.Hour})
+	const run = "later-sent-restart"
+	testRun(t, run)
+	it := queueItem{ID: "already-sent", Text: "只发一次", Submit: true, NotBefore: time.Now().Add(-time.Minute).UTC()}
+	if err := store.Write(run, queueFileName, queueDoc{Sent: []string{it.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(run, laterFileName, laterDoc{Version: laterVersion, Items: []queueItem{it}}); err != nil {
+		t.Fatal(err)
+	}
+	q, err := e.s.queue.get(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.s.queue.release(run, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n, err := e.s.queue.promoteDue(run, q, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 || len(q.doc.Items) != 0 || len(q.later) != 0 {
+		t.Fatalf("sent scheduled message promoted again: n=%d items=%+v later=%+v", n, q.doc.Items, q.later)
+	}
+	// The stale scheduled copy is cleaned up rather than reappearing on the
+	// next restart.
+	if err := q.load(run); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.doc.Items) != 0 || len(q.later) != 0 {
+		t.Fatalf("sent scheduled message survived cleanup: items=%+v later=%+v", q.doc.Items, q.later)
+	}
+}
+
 // A scheduled file a newer loomd wrote (another version) is neither
 // delivered nor rewritten, and new scheduled messages are refused (D68).
 func TestScheduledFileOfAnotherVersionIsLeftAlone(t *testing.T) {

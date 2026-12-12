@@ -204,6 +204,11 @@ func answerKeys(engine string, ask *model.Ask, text string) ([]byte, error) {
 		//     questions to the terminal.
 	}
 	if i := slices.Index(ask.Options, text); i >= 0 {
+		// Clients submit the label, not its row. Duplicate labels can carry
+		// different descriptions or previews, so choosing the first is unsafe.
+		if slices.Contains(ask.Options[i+1:], text) {
+			return nil, invalid("相同标签的选项请在终端里选择")
+		}
 		if i >= 9 {
 			return nil, invalid("第 10 个及以后的选项请在终端里选择")
 		}

@@ -1488,6 +1488,30 @@ func codexContentTextFor(chunks []codexContentChunk, stripImageFraming bool) str
 	return first
 }
 
+func codexCallResultObject(output any) object {
+	var b []byte
+	switch out := output.(type) {
+	case codexRawJSON:
+		b = bytes.TrimSpace(out)
+		if len(b) > 0 && b[0] == '"' {
+			var s string
+			if json.Unmarshal(b, &s) != nil {
+				return nil
+			}
+			b = []byte(s)
+		}
+	case string:
+		b = []byte(out)
+	default:
+		return obj(output)
+	}
+	var result object
+	if len(b) == 0 || json.Unmarshal(b, &result) != nil {
+		return nil
+	}
+	return result
+}
+
 type codexLazyOutput struct {
 	raw     codexRawJSON
 	strDone bool
@@ -2076,10 +2100,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			}
 			needToolResult := call.Activity != "" && !codexRunsCommands(call.Name)
 			if needToolResult || call.TaskID != "" {
-				var result object
-				if s := lazy.str(); s != "" {
-					_ = json.Unmarshal([]byte(s), &result)
-				}
+				result := codexCallResultObject(out.Output)
 				if needToolResult {
 					failed := result["error"] != nil
 					r := model.ToolResult{Text: call.Activity, At: at, Failed: failed, Wait: waitActivity(call.Activity), Dispatch: call.Dispatch && !failed}
@@ -2803,8 +2824,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			if call.Name == "request_user_input" && a.Ask != nil && !a.Ask.At.After(call.Time) {
 				a.Ask = nil // the synchronous variant returns the answer itself
 			}
-			var result object
-			_ = json.Unmarshal([]byte(str(p["output"])), &result)
+			result := codexCallResultObject(p["output"])
 			if call.Activity != "" && !codexRunsCommands(call.Name) {
 				// A result's own error field is the only structured failure a
 				// call without an exit code has.

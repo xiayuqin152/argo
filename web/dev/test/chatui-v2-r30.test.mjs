@@ -263,14 +263,117 @@ test('reconcileChatReceipts Pass 0 clears slash receipts immediately on post-bou
   assert.equal(pre.changed, false);
   assert.equal(pre.remaining.length, 1);
 
-  // Post-boundary compact event clears /compact (and /compact with args) immediately.
+  // One native event confirms only one send, including across a replayed page.
+  const compactRows = [{ id: 'ev1', offset: 200, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 50000 tokens' }];
+  const compactClaimed = new Map();
   const hitCompact = reconcileChatReceipts(
     [mk({ id: 'c1', text: '/compact' }), mk({ id: 'c2', text: '/compact focus on auth' })],
-    [{ id: 'ev1', offset: 200, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 50000 tokens' }],
-    { identity: id, source: 'src1', now: 2000 },
+    compactRows,
+    { identity: id, source: 'src1', claimed: compactClaimed, now: 2000 },
   );
   assert.equal(hitCompact.changed, true);
-  assert.equal(hitCompact.remaining.length, 0);
+  assert.deepEqual(hitCompact.remaining.map((r) => r.id), ['c2']);
+  const replayCompact = reconcileChatReceipts(hitCompact.remaining, compactRows, { identity: id, source: 'src1', claimed: compactClaimed, now: 2001 });
+  assert.equal(replayCompact.changed, false);
+  assert.deepEqual(replayCompact.remaining.map((r) => r.id), ['c2']);
+  const lateCompact = reconcileChatReceipts(
+    replayCompact.remaining,
+    [...compactRows, { id: 'ev1b', offset: 210, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' }],
+    { identity: id, source: 'src1', claimed: compactClaimed, now: 2002 },
+  );
+  assert.equal(lateCompact.remaining.length, 0);
+
+  // Claude emits command + compact_boundary for one invocation; they are not two sends.
+  const compactInvocationRows = [
+    { id: 'ev1c', offset: 220, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'ev1d', offset: 230, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+  ];
+  const invocationClaimed = new Map();
+  const oneInvocation = reconcileChatReceipts(
+    [mk({ id: 'ic1', text: '/compact' }), mk({ id: 'ic2', text: '/compact' })],
+    compactInvocationRows,
+    { identity: id, source: 'src1', claimed: invocationClaimed, now: 2000 },
+  );
+  assert.deepEqual(oneInvocation.remaining.map((r) => r.id), ['ic2']);
+  const replayInvocation = reconcileChatReceipts(oneInvocation.remaining, compactInvocationRows, { identity: id, source: 'src1', claimed: invocationClaimed, now: 2001 });
+  assert.deepEqual(replayInvocation.remaining.map((r) => r.id), ['ic2']);
+  const secondInvocation = reconcileChatReceipts(
+    replayInvocation.remaining,
+    [
+      ...compactInvocationRows,
+      { id: 'ev1e', offset: 240, type: 'event', role: 'system', name: 'command', text: '/compact' },
+      { id: 'ev1f', offset: 250, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    ],
+    { identity: id, source: 'src1', claimed: invocationClaimed, now: 2002 },
+  );
+  assert.equal(secondInvocation.remaining.length, 0);
+
+  // The real projection also emits [compact, command, output]. Across split
+  // polls and replay, only the manual boundary consumes one of two sends.
+  const reverseRows = [
+    { id: 'rcb1', offset: 260, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    { id: 'rcmd1', offset: 270, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'rout1', offset: 280, type: 'event', role: 'system', name: 'command_output', text: 'Compacted' },
+  ];
+  const reverseClaimed = new Map();
+  const reverseFirst = reconcileChatReceipts(
+    [mk({ id: 'rc1', text: '/compact' }), mk({ id: 'rc2', text: '/compact' })],
+    reverseRows.slice(0, 1),
+    { identity: id, source: 'src1', claimed: reverseClaimed, now: 2000 },
+  );
+  assert.deepEqual(reverseFirst.remaining.map((r) => r.id), ['rc2']);
+  const reverseLateCommand = reconcileChatReceipts(reverseFirst.remaining, reverseRows, { identity: id, source: 'src1', claimed: reverseClaimed, now: 2001 });
+  assert.deepEqual(reverseLateCommand.remaining.map((r) => r.id), ['rc2']);
+  const reverseReplay = reconcileChatReceipts(reverseLateCommand.remaining, reverseRows, { identity: id, source: 'src1', claimed: reverseClaimed, now: 2002 });
+  assert.deepEqual(reverseReplay.remaining.map((r) => r.id), ['rc2']);
+  const reverseSecond = reconcileChatReceipts(
+    reverseReplay.remaining,
+    [
+      ...reverseRows,
+      { id: 'rcb2', offset: 290, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+      { id: 'rcmd2', offset: 300, type: 'event', role: 'system', name: 'command', text: '/compact' },
+      { id: 'rout2', offset: 310, type: 'event', role: 'system', name: 'command_output', text: 'Compacted' },
+    ],
+    { identity: id, source: 'src1', claimed: reverseClaimed, now: 2003 },
+  );
+  assert.equal(reverseSecond.remaining.length, 0, 'the second real compaction confirms the second send');
+
+  // The forward direction likewise waits for its boundary, even across polls.
+  const forwardRows = [
+    { id: 'fcmd1', offset: 320, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'fcb1', offset: 330, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文' },
+    { id: 'fout1', offset: 340, type: 'event', role: 'system', name: 'command_output', text: 'Compacted' },
+  ];
+  const forwardClaimed = new Map();
+  const forwardCommandOnly = reconcileChatReceipts(
+    [mk({ id: 'fc1', text: '/compact' }), mk({ id: 'fc2', text: '/compact' })],
+    forwardRows.slice(0, 1),
+    { identity: id, source: 'src1', claimed: forwardClaimed, now: 2000 },
+  );
+  assert.deepEqual(forwardCommandOnly.remaining.map((r) => r.id), ['fc1', 'fc2']);
+  const forwardBoundary = reconcileChatReceipts(forwardCommandOnly.remaining, forwardRows, { identity: id, source: 'src1', claimed: forwardClaimed, now: 2001 });
+  assert.deepEqual(forwardBoundary.remaining.map((r) => r.id), ['fc2']);
+  const forwardReplay = reconcileChatReceipts(forwardBoundary.remaining, forwardRows, { identity: id, source: 'src1', claimed: forwardClaimed, now: 2002 });
+  assert.deepEqual(forwardReplay.remaining.map((r) => r.id), ['fc2']);
+
+  // An automatic boundary neither confirms nor consumes the adjacent manual command.
+  const autoRows = [
+    { id: 'acb', offset: 350, type: 'event', role: 'system', name: 'compact', text: '已自动压缩上下文 · 压缩前 100000 tokens' },
+    { id: 'acmd', offset: 360, type: 'event', role: 'system', name: 'command', text: '/compact' },
+    { id: 'aout', offset: 370, type: 'event', role: 'system', name: 'command_output', text: 'Compacted\nManual summary' },
+  ];
+  const autoClaimed = new Map();
+  const autoOnly = reconcileChatReceipts(
+    [mk({ id: 'ac1', text: '/compact' }), mk({ id: 'ac2', text: '/compact' })],
+    autoRows,
+    { identity: id, source: 'src1', claimed: autoClaimed, now: 2000 },
+  );
+  assert.deepEqual(autoOnly.remaining.map((r) => r.id), ['ac1', 'ac2']);
+  const manualAfterAutoRows = [...autoRows, { id: 'amcb', offset: 380, type: 'event', role: 'system', name: 'compact', text: '已手动压缩上下文 · 压缩前 200000 tokens' }];
+  const manualAfterAuto = reconcileChatReceipts(autoOnly.remaining, manualAfterAutoRows, { identity: id, source: 'src1', claimed: autoClaimed, now: 2001 });
+  assert.deepEqual(manualAfterAuto.remaining.map((r) => r.id), ['ac2']);
+  const autoReplay = reconcileChatReceipts(manualAfterAuto.remaining, manualAfterAutoRows, { identity: id, source: 'src1', claimed: autoClaimed, now: 2002 });
+  assert.deepEqual(autoReplay.remaining.map((r) => r.id), ['ac2']);
 
   // Matching command event clears only that command, not a different pending slash command.
   const cmdMatch = reconcileChatReceipts(
@@ -281,14 +384,50 @@ test('reconcileChatReceipts Pass 0 clears slash receipts immediately on post-bou
   assert.equal(cmdMatch.changed, true);
   assert.deepEqual(cmdMatch.remaining.map((r) => r.id), ['s2']);
 
-  // Post-boundary command_output clears slash receipt immediately.
+  // A command's output belongs to that invocation, not to a different pending command.
+  const cmdWithOutput = reconcileChatReceipts(
+    [mk({ id: 's1', text: '/context' }), mk({ id: 's2', text: '/effort high' })],
+    [
+      { id: 'ev2a', offset: 250, type: 'event', role: 'system', name: 'command', text: '/context' },
+      { id: 'ev2b', offset: 260, type: 'event', role: 'system', name: 'command_output', text: 'Context: 42k / 200k' },
+    ],
+    { identity: id, source: 'src1', now: 2000 },
+  );
+  assert.equal(cmdWithOutput.changed, true);
+  assert.deepEqual(cmdWithOutput.remaining.map((r) => r.id), ['s2']);
+
+  // Bare output has no command/attempt identity, so it cannot confirm any send.
   const outMatch = reconcileChatReceipts(
     [mk({ id: 's2', text: '/effort high' })],
     [{ id: 'ev3', offset: 260, type: 'event', role: 'system', name: 'command_output', text: 'Set effort level to high' }],
     { identity: id, source: 'src1', now: 2000 },
   );
-  assert.equal(outMatch.changed, true);
-  assert.equal(outMatch.remaining.length, 0);
+  assert.equal(outMatch.changed, false);
+  assert.deepEqual(outMatch.remaining.map((r) => r.id), ['s2']);
+
+  // Bare output has no command/attempt identity: never guess between two commands.
+  const ambiguousOut = reconcileChatReceipts(
+    [mk({ id: 'am1', text: '/model sonnet' }), mk({ id: 'am2', text: '/effort high' })],
+    [{ id: 'ev4', offset: 270, type: 'event', role: 'system', name: 'command_output', text: 'Set effort level to high' }],
+    { identity: id, source: 'src1', now: 2000 },
+  );
+  assert.equal(ambiguousOut.changed, false);
+  assert.deepEqual(ambiguousOut.remaining.map((r) => r.id), ['am1', 'am2']);
+
+  // Repeated command-specific confirmations remain one-to-one across incremental polls.
+  const commandRows = [
+    { id: 'ev5a', offset: 280, type: 'event', role: 'system', name: 'command', text: '/effort high' },
+    { id: 'ev5b', offset: 290, type: 'event', role: 'system', name: 'command', text: '/effort high' },
+  ];
+  const commandClaimed = new Map();
+  const firstCommand = reconcileChatReceipts(
+    [mk({ id: 'o1', text: '/effort high' }), mk({ id: 'o2', text: '/effort high' })],
+    commandRows.slice(0, 1),
+    { identity: id, source: 'src1', claimed: commandClaimed, now: 2000 },
+  );
+  assert.deepEqual(firstCommand.remaining.map((r) => r.id), ['o2']);
+  const secondCommand = reconcileChatReceipts(firstCommand.remaining, commandRows, { identity: id, source: 'src1', claimed: commandClaimed, now: 2001 });
+  assert.equal(secondCommand.remaining.length, 0);
 
   // Empty rows still retains /compact until idle grace expires.
   const emptyWait = reconcileChatReceipts([mk()], [], { identity: id, source: 'src1', now: 2000, working: false });

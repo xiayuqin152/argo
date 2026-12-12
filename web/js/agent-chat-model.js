@@ -367,9 +367,45 @@ function receiptEligible(it, identity, source) {
   return it.reconcilable === true && !!it.status;
 }
 
+const receiptRetentionStates = new WeakMap();
+
 export function reconcileChatReceipts(pending, rows, { identity, source = '', claimed, now = Date.now(), working = false } = {}) {
   const list = Array.isArray(pending) ? pending : [];
   if (!list.length || !identity) return { remaining: [...list], changed: false };
+
+  const map = claimed instanceof Map ? claimed : new Map();
+  let retentionBoundary = Infinity;
+  let hasProtected = false;
+  let reliableBoundary = true;
+  for (const it of list) {
+    if (!it || typeof it !== 'object' || it.notSent === true) continue;
+    const context = it.context;
+    if (!sameReceiptIdentity(context?.identity, identity) || (context?.source ?? '') !== (source ?? '')) continue;
+    hasProtected = true;
+    const boundary = it.boundaryOffset;
+    if (!Number.isSafeInteger(boundary) || boundary < 0) reliableBoundary = false;
+    else if (boundary < retentionBoundary) retentionBoundary = boundary;
+  }
+  // Claimed rows are replay guards, not a history cache. Retire only offsets
+  // strictly before every related unresolved send. Geometric growth avoids
+  // repeated full scans; a large pinned map also retries when its floor moves.
+  if (hasProtected && reliableBoundary) {
+    let state = receiptRetentionStates.get(map);
+    if (!state || state.size > map.size) state = { size: 0, boundary: -1 };
+    const growth = map.size - state.size;
+    const grown = growth >= CHAT_RECEIPT_LIMIT && growth >= state.size;
+    const advanced = map.size >= CHAT_RECEIPT_LIMIT && retentionBoundary > state.boundary;
+    if (grown || advanced) {
+      for (const key of map.keys()) {
+        if (typeof key !== 'string') continue;
+        const match = key.startsWith('event:') ? /^event:(\d+):.+/.exec(key) : /^(\d+):/.exec(key);
+        if (!match) continue;
+        const offset = Number(match[1]);
+        if (Number.isSafeInteger(offset) && offset < retentionBoundary) map.delete(key);
+      }
+      receiptRetentionStates.set(map, { size: map.size, boundary: retentionBoundary });
+    }
+  }
 
   const eligible = new Array(list.length);
   const boundaries = new Array(list.length);
@@ -387,7 +423,6 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
   }
   if (!hasEligible) return { remaining: [...list], changed: false };
 
-  const map = claimed instanceof Map ? claimed : new Map();
   const byOffset = new Map();
   const events = [];
   if (rows && typeof rows[Symbol.iterator] === 'function') {
@@ -415,21 +450,25 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
   const matched = new Array(list.length).fill(false);
   let changed = false;
 
-  // Pass 0: slash-command receipts clear immediately when a post-boundary native
-  // event confirms execution (/compact -> compact|command|command_output; any
-  // /<cmd> -> matching command|command_output).
+  // Pass 0: a command-specific native event confirms one post-boundary send.
+  // Bare command_output has no command or attempt identity, so it cannot
+  // confirm a receipt. /compact is confirmed only by its non-auto boundary:
+  // the command and output may be projected on either side of that boundary
+  // and belong to the same invocation. Claimed events survive page replay.
   if (events.length > 0) {
-    for (let idx = 0; idx < list.length; idx++) {
-      if (!eligible[idx] || matched[idx]) continue;
-      const cmd = slashCommandWord(list[idx].text);
-      if (!cmd) continue;
-      const boundary = boundaries[idx];
-      for (const ev of events) {
-        if (ev.offset < boundary) continue;
+    for (const ev of events) {
+      const eventKey = `event:${ev.offset}:${String(ev.id ?? '')}`;
+      if (map.has(eventKey)) continue;
+      if (ev.name === 'compact' && /^已自动压缩/.test(String(ev.text || '').trim())) continue;
+      if (ev.name !== 'command' && ev.name !== 'compact') continue;
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || matched[idx] || ev.offset < boundaries[idx]) continue;
+        const cmd = slashCommandWord(list[idx].text);
         const ok = cmd === '/compact'
-          ? (ev.name === 'compact' || ev.name === 'command_output' || (ev.name === 'command' && eventMatchesCommand(ev.text, '/compact')))
-          : (ev.name === 'command_output' || (ev.name === 'command' && eventMatchesCommand(ev.text, cmd)));
+          ? ev.name === 'compact'
+          : ev.name === 'command' && eventMatchesCommand(ev.text, cmd);
         if (ok) {
+          map.set(eventKey, list[idx].id || true);
           matched[idx] = true;
           changed = true;
           break;

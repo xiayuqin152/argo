@@ -127,6 +127,37 @@ func TestQuestionReplyRejectsOldNoticeAfterQ1BecomesQ2(t *testing.T) {
 	}
 }
 
+func TestQuestionReplyRefusesAmbiguousDuplicateOption(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	_, m := notificationAgent(t, e, ws, a)
+	notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "duplicate-option", "tool_name": "AskUserQuestion", "tool_input": map[string]any{
+		"questions": []any{map[string]any{"question": "怎么继续？", "options": []any{
+			map[string]any{"label": "继续", "description": "使用缓存结果"},
+			map[string]any{"label": "继续", "description": "重新执行"},
+		}}}}})
+	q := waitingQuestion(t, e, m.ID)
+	if len(q.Options) != 2 || q.Options[0] != q.Options[1] {
+		t.Fatalf("test question lost its distinct duplicate rows: %+v", q)
+	}
+	// Web and Mac submit only the label, even when the second row was clicked.
+	// Its different description makes choosing the first row a wrong answer.
+	w := e.do(http.MethodPost, "/api/agents/"+m.ID+"/reply", replyBody(q, q.Options[1]), bearer)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("ambiguous duplicate option accepted: %d %s", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
+	waitNotificationInput(t, e, m.ID, "")
+	var claims map[string]string
+	if err := store.Read(m.ID, "question-replies.json", &claims); err == nil && len(claims) != 0 {
+		t.Fatalf("ambiguous reply claimed the question: %v", claims)
+	}
+}
+
 func TestQuestionReplyRejectsExpiredMissingAndWrongMemberQuestions(t *testing.T) {
 	if isolate(t) {
 		return

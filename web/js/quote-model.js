@@ -21,11 +21,17 @@ export function tidyQuote(text) {
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
     .replace(/\u00a0/g, ' ');
   const lines = plain.split('\n').map((s) => s.replace(/[ \t]+$/u, ''));
-  while (lines.length && !lines[0].trim()) lines.shift();
-  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-  const indents = lines.filter((s) => s.trim()).map((s) => s.match(/^[ \t]*/)[0].length);
-  const cut = indents.length ? Math.min(...indents) : 0;
-  return lines.map((s) => s.slice(Math.min(cut, s.match(/^[ \t]*/)[0].length))).join('\n');
+  let start = 0, end = lines.length;
+  while (start < end && !lines[start].trim()) start++;
+  while (end > start && !lines[end - 1].trim()) end--;
+  let cut = Infinity;
+  for (let i = start; i < end; i++) {
+    if (!lines[i].trim()) continue;
+    const indent = lines[i].match(/^[ \t]*/)[0].length;
+    if (indent < cut) cut = indent;
+  }
+  if (cut === Infinity) cut = 0;
+  return lines.slice(start, end).map((s) => s.slice(Math.min(cut, s.match(/^[ \t]*/)[0].length))).join('\n');
 }
 
 
@@ -68,6 +74,28 @@ export function quoteBlock(intro, text) {
 
 const lineCount = (text) => (text ? String(text).split('\n').length : 0);
 
+// Preview limits are UTF-16 code-unit counts; never leave half an emoji at
+// the clipping boundary. The payload itself is never clipped.
+const previewPrefix = (text, limit) => {
+  let end = Math.min(limit, text.length);
+  if (end > 0 && end < text.length) {
+    const last = text.charCodeAt(end - 1), next = text.charCodeAt(end);
+    if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  }
+  return text.slice(0, end);
+};
+
+// The stored quote and the rendered attachment chip share these exact labels.
+// Callers pass already-cleaned/redacted text; old restored drafts use the same
+// defaults without changing their payload or metadata.
+export function commentPreviewParts(excerpt, comment = '') {
+  const excerptOneLine = String(excerpt ?? '').replace(/\s+/g, ' ').trim();
+  const excerptSnippet = excerptOneLine.length > 80 ? previewPrefix(excerptOneLine, 79) + '…' : excerptOneLine;
+  const noteOneLine = String(comment ?? '').replace(/\s+/g, ' ').trim();
+  const noteSnippet = noteOneLine.length > 60 ? previewPrefix(noteOneLine, 59) + '…' : noteOneLine;
+  return { excerptSnippet, noteSnippet, label: noteSnippet || excerptSnippet };
+}
+
 // quotePreview is the folded view: the first QUOTE_FOLD lines, then how much
 // more goes out.
 export function quotePreview(text, fold = QUOTE_FOLD) {
@@ -101,7 +129,7 @@ export function messageQuote(raw, { speaker = 'Agent', selected = false } = {}) 
   const part = selected ? '选中片段' : '全文', preview = quotePreview(text);
   return { quote: {
     kind: 'message', label: `引用 ${speaker} · ${part}`,
-    title: `${source}（${part}）\n\n${preview.length > 1000 ? preview.slice(0, 1000) + '\n…（预览截短，发送全文）' : preview}`,
+    title: `${source}（${part}）\n\n${preview.length > 1000 ? previewPrefix(preview, 1000) + '\n…（预览截短，发送全文）' : preview}`,
     text: quoteBlock(`以下引用自${source}（${part}）：`, text),
   } };
 }
@@ -122,14 +150,10 @@ export function messageComment(raw, { speaker = 'Agent', comment = '', messageId
   note = note ? redactText(note) : '';
   speaker = redactText(speaker || 'Agent');
   const source = speaker === '你' ? '你的聊天消息' : `${speaker} 的聊天消息`;
-  const excerptOneLine = excerpt.replace(/\s+/g, ' ').trim();
-  const excerptSnippet = excerptOneLine.length > 80 ? excerptOneLine.slice(0, 79) + '…' : excerptOneLine;
-  const noteOneLine = note.replace(/\s+/g, ' ').trim();
-  const noteSnippet = noteOneLine.length > 60 ? noteOneLine.slice(0, 59) + '…' : noteOneLine;
-  const label = noteSnippet || excerptSnippet;
+  const { label } = commentPreviewParts(excerpt, note);
   const preview = quotePreview(excerpt);
-  const boundedPreview = preview.length > 1000 ? preview.slice(0, 1000) + '\n…（预览截短，发送全文）' : preview;
-  const boundedNote = note.length > 400 ? note.slice(0, 400) + '…' : note;
+  const boundedPreview = preview.length > 1000 ? previewPrefix(preview, 1000) + '\n…（预览截短，发送全文）' : preview;
+  const boundedNote = note.length > 400 ? previewPrefix(note, 400) + '…' : note;
   const title = note
     ? `${source}（划词评论）\n评论：${boundedNote}\n\n${boundedPreview}`
     : `${source}（划词引用）\n\n${boundedPreview}`;

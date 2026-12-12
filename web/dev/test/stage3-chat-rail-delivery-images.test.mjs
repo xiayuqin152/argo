@@ -421,10 +421,10 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
   assert.equal(userNodes[1].querySelector('.chat-message-content').hidden, true);
   assert.equal(userNodes[1].querySelectorAll('.chat-message-images img').length, 1);
 
-  // Verify turn-level .chat-turn-images sits between .chat-activity and assistant message, deduplicated (2 unique tool images).
+  // Verify turn-level .chat-turn-images sits between the single process and assistant message, deduplicated (2 unique tool images).
   const turnBody = f.chat.list.querySelector('.chat-turn-body');
   const stripIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-turn-images'));
-  const actIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-activity'));
+  const actIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-process'));
   const msgIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-message'));
   assert.ok(actIdx >= 0 && stripIdx === actIdx + 1 && msgIdx === stripIdx + 1, 'turn images strip sits between activity and reply');
   assert.equal(turnBody.children[stripIdx].querySelectorAll('img').length, 2);
@@ -579,6 +579,54 @@ test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch at
   u.chat.renderQuestion();
   assert.equal(u.chat.interjectBtn.hidden, true);
   assert.equal(u.chat.interruptSendBtn.hidden, true);
+});
+
+test('Codex terminal-only async questions keep bare Enter on native auto delivery', async (t) => {
+  const askModel = await import('../../js/ask-model.js');
+  for (const [phase, async] of [['active', true], ['ended', false]]) {
+    const f = chatFixture(t, { managed: true, engine: 'codex' });
+    f.context.askChoices = askModel.askChoices;
+    f.context.askLabels = askModel.askLabels;
+    f.context.questionAnswered = () => {};
+    f.setPage([]);
+    await f.chat.load('latest');
+    const ask = {
+      kind: 'question', text: 'Choose in Codex?', questionID: `q-${phase}`, options: ['Yes', 'No'],
+      terminalOnly: '请在 Codex 终端选择', async,
+    };
+    Object.assign(f.cards.get('run-1'), { state: 'waiting', ask });
+    const text = `ordinary ${phase} input`;
+    f.chat.input.value = text;
+    f.chat.updateComposer();
+    f.chat.renderQuestion();
+    assert.equal(f.chat.currentSendDecision().enter, 'auto');
+    let replies = 0;
+    f.api.replyAgent = async () => { replies++; return { status: 'sent', id: ask.questionID }; };
+    f.setDeliverResult({ ok: true, item: { id: `native-${phase}`, native: { state: 'accepted' } } });
+    f.dispatch(f.chat.input, 'keydown', { key: 'Enter' });
+    await flush();
+
+    assert.equal(replies, 0, 'bare Enter must not answer the native question');
+    assert.equal(f.delivered.length, 1);
+    const req = f.delivered[0];
+    assert.equal(req.text, text);
+    assert.equal(req.source, 'chat');
+    assert.equal(req.when, 'auto');
+    assert.equal(req.submit, true);
+    assert.equal(req.run, 'run-1');
+    assert.equal(req.terminal, 'term-1');
+    assert.equal(req.target.engine, 'codex');
+    const receipt = f.chat.pending.at(-1);
+    assert.equal(receipt.kind, 'native-accepted');
+    assert.equal(receipt.status, 'Codex 已接收');
+    assert.equal(receipt.confirmed, true);
+    assert.equal(receipt.queueItemId, undefined);
+    assert.doesNotMatch(f.chat.receiptStatus.textContent, /排队中|已排队/);
+    assert.equal(f.cards.get('run-1').state, 'waiting');
+    assert.equal(f.cards.get('run-1').ask, ask);
+    f.chat.renderQuestion();
+    assert.match(f.chat.cards.textContent, /Choose in Codex\?/);
+  }
 });
 
 test('Inline queue strip renders pending/pasted/later/unknown, folds >4 rows, serializes actions, and skips hidden/empty fetches', async (t) => {
@@ -2126,4 +2174,61 @@ test('r32: unwrapPastedContent, stripNativeImagePlaceholders, Codex <image> dedu
   assert.equal(editCalls[0].body.text, '');
   closeModal?.(null);
   await openDone;
+});
+
+test('send boundary rejects the same native identity from a replacement source', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  f.setPage([]);
+  await f.chat.load('latest');
+  const identity = f.chat.identity, queries = [];
+  f.api.terminalChat = async (_id, q = {}) => {
+    queries.push(q);
+    if (q.identity) return { identity, source: 'src-2', end: 0 };
+    return { identity, source: 'src-1', items: [], start: 0, end: 0, newer: false };
+  };
+  f.chat.input.value = 'source A only';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, delivered: true });
+  await f.chat.send();
+  await flush();
+  assert.equal(f.delivered.length, 0, 'replacement source must not receive the original text');
+  assert.equal(f.chat.pending[0]?.text, 'source A only');
+  assert.equal(f.chat.pending[0]?.draft, 'source A only');
+  assert.equal(f.chat.pending[0]?.context.source, 'src-1');
+  assert.equal(f.chat.pending[0]?.notSent, true);
+  assert.equal(f.chat.pending[0]?.failed, '当前会话已切换，消息未发送');
+  assert.deepEqual({ ...queries[0] }, { identity: 1 });
+  assert.equal(queries.filter(q => q.identity).length, 1);
+  assert.equal(queries.some(q => 'after' in q), false);
+});
+
+test('send identity boundary preserves same, unknown and cleared sources with one read', async (t) => {
+  for (const tc of [
+    { name: 'same source', source: 'src-1' },
+    { name: 'latest source omitted' },
+    { name: 'latest source empty', source: '' },
+    { name: 'cleared codex session', engine: 'codex', source: 'src-1', cleared: true },
+  ]) await t.test(tc.name, async (t) => {
+    const f = chatFixture(t, { managed: true, engine: tc.engine || 'claude' });
+    f.setPage([]);
+    await f.chat.load('latest');
+    const identity = f.chat.identity, queries = [];
+    f.api.terminalChat = async (_id, q = {}) => {
+      queries.push(q);
+      return { identity, end: 100, ...(tc.source !== undefined ? { source: tc.source } : {}), ...(tc.cleared ? { cleared: true } : {}) };
+    };
+    f.chat.input.value = tc.name;
+    f.chat.updateComposer();
+    f.chat.poll = () => {};
+    f.setDeliverResult({ ok: true, delivered: true });
+    await f.chat.send();
+    await flush();
+    assert.equal(f.delivered.length, 1);
+    assert.equal(f.chat.pending[0]?.kind, 'delivered');
+    assert.deepEqual(queries.map(q => ({ ...q })), [{ identity: 1 }]);
+    if (tc.cleared) {
+      assert.equal(f.chat.pending[0]?.clearedFromSession, 'sess-1');
+      assert.equal(f.chat.pending[0]?.boundaryOffset, 0);
+    }
+  });
 });

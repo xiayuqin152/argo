@@ -281,10 +281,10 @@ test('Item 3: agent-chat.css enforces stable scrollbar gutters, flush alignment,
   assert.match(css, /\.chat-attention \{[^}]*scrollbar-gutter:\s*stable;/);
   assert.match(css, /\.chat-navigation \{[^}]*overflow-y:\s*auto;[^}]*scrollbar-gutter:\s*stable;/);
   assert.match(css, /@container \(max-width: 560px\) \{[\s\S]*?\.chat-scroll \{ padding: 18px 12px 12px var\(--chat-rail-gutter\); \}/);
-  assert.match(css, /\.chat-activity > summary \{[^}]*margin-left:\s*0;/);
-  assert.doesNotMatch(css, /\.chat-activity > summary \{[^}]*margin-left:\s*-8px/);
+  assert.match(css, /\.chat-process > summary \{[^}]*margin-left:\s*0;/);
   assert.match(css, /\.chat-run \{[^}]*padding:\s*4px 0 6px;/);
-  assert.match(css, /\.chat-turn:last-child \.chat-activity:last-child \{\s*margin-bottom:\s*0;\s*\}/);
+  assert.match(css, /\.chat-turn:last-child \.chat-process:last-child \{\s*margin-bottom:\s*0;\s*\}/);
+  assert.doesNotMatch(css, /\.chat-activity/);
 });
 
 // ---------------------------------------------------------------------------

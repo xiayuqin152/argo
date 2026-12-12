@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 )
 
@@ -135,10 +136,42 @@ func (h *queueHub) native(run string, q *runQueue, t target, it queueItem) (bool
 // handled means the item is retained as accepted/unknown, not delivered chat.
 // changed reports that callers must invoke h.changed after unlocking q.mu.
 func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem) (bool, bool, error) {
+	return h.nativeDeliverMode(run, q, t, it, false)
+}
+
+// nativeAsyncChatDeliver is the narrow exception for Server.Deliver after it
+// has verified a user's ordinary Chat UI auto-send. All other callers retain
+// nativeHold's waiting-question refusal, including queued automatic sources.
+func (h *queueHub) nativeAsyncChatDeliver(run string, q *runQueue, t target, it queueItem) (bool, bool, error) {
+	return h.nativeDeliverMode(run, q, t, it, true)
+}
+
+// deliverAsyncChat gives the CLI sole ownership of delivery timing for this
+// scoped Chat exception. It never steers or writes the PTY: unsupported native
+// queueing leaves the item in Argo's queue under the original waiting holds.
+// q is locked. nativeChanged tells Deliver to publish a retained handoff.
+func (h *queueHub) deliverAsyncChat(run string, q *runQueue, t target, it queueItem) (res DeliverResult, nativeChanged bool, err error) {
+	handled, changed, err := h.nativeAsyncChatDeliver(run, q, t, it)
+	if err != nil {
+		return DeliverResult{}, changed, err
+	}
+	if handled {
+		item := cloneQueueItem(q.doc.Items[indexOf(q.doc.Items, it.ID)])
+		return DeliverResult{Item: &item, Queue: h.view(run, q, t)}, true, nil
+	}
+	res, err = h.enqueue(run, q, t, it, "")
+	return res, changed, err
+}
+
+func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queueItem, asyncChat bool) (bool, bool, error) {
 	if it.Native != nil {
 		return true, false, markNotSent(errHeld{nativeReadOnly})
 	}
-	if !it.Submit || len(it.Images) > 0 || h.s.Native == nil || t.engine != "codex" || nativeHold(t) != "" {
+	hold := nativeHold(t)
+	if asyncChat && it.Source == "chat" && t.engine == "codex" && t.view.State == state.Waiting && t.asyncAskOnly && t.hold == "" {
+		hold = ""
+	}
+	if !it.Submit || len(it.Images) > 0 || h.s.Native == nil || t.engine != "codex" || hold != "" {
 		return false, false, nil
 	}
 	if why := q.nativeUnknownHold(); why != "" {

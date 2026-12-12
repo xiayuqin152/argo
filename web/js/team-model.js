@@ -43,9 +43,9 @@ export function taskAsk(t) {
 }
 
 // One lifecycle for a team member (a native child or a CLI task card), read
-// by the Lead's LD ×N count. A finished,
-// failed or self-continuing round never waits; only then do an ask, a
-// question or blockers make a member wait (loomd's TaskWaitsOnUser).
+// by the Lead's LD ×N count. For CLI tasks, failed/cancelled and continued
+// rounds never wait; only the latest round's ask, question or blockers can
+// make a done/blocked member wait (loomd's TaskWaitsOnUser).
 // running | starting | queued | waiting, or null for an ended member.
 const hasEnded = (ended) => ended != null && ended !== '' && ended !== '0001-01-01T00:00:00Z' && Date.parse(ended) > 0;
 export function memberLifecycle(member) {
@@ -54,7 +54,7 @@ export function memberLifecycle(member) {
   // only active members require a zero ended timestamp to count as running.
   if (task) {
     if (stateEnded(task.state)) {
-      return task.state === 'done' && task.outcome === 'blocked' && !task.autoPending && !task.autoNext && taskAsk(task) ? 'waiting' : null;
+      return task.state === 'done' && (!task.latest || task.latest === task.id) && task.outcome === 'blocked' && !task.autoPending && !task.autoNext && taskAsk(task) ? 'waiting' : null;
     }
     if (task.state === 'queued') return 'queued';
     if (task.state === 'starting') return 'starting';

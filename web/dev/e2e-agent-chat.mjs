@@ -82,6 +82,7 @@ def tools():
  tool('grep','Grep' if engine=='claude' else 'exec_command',{'pattern':'foo'} if engine=='claude' else {'cmd':'rg -n foo .'},'Found 12 matches')
  tool('web','WebSearch' if engine=='claude' else 'web.run',{'query':'Go test documentation'} if engine=='claude' else {'search_query':[{'search':'Go test documentation'}]},'Documentation found')
  tool('unknown','ExampleTool',{'target':'sample','nested':{'value':1}},'Example result')
+ tool('user-notice','send_message_to_user_async',{'message':'USER-NOTICE-OUTSIDE-PROCESS'},json.dumps({'accepted':True}))
 if engine=='codex':record({'type':'session_meta','payload':{'id':sid,'cwd':cwd}})
 else:record({'type':'ai-title','sessionId':sid,'cwd':cwd,'aiTitle':'Chat fixture'})
 for i in range(180 if label=='claude-managed' else 2):user('history '+str(i));assistant('History answer '+str(i))
@@ -200,8 +201,8 @@ async function openReceipts(pane) {
  const receipts = pane.locator('.chat-pending');
  if (!await receipts.evaluate((el) => el.open)) await receipts.locator(':scope > summary').click();
 }
-async function setActivity(pane, open) {
- for (const summary of await pane.locator('.chat-activity > summary').all()) {
+async function setProcess(pane, open) {
+ for (const summary of await pane.locator('.chat-process > summary').all()) {
   if (await summary.evaluate((el) => el.parentElement.open) !== open) await summary.click();
  }
 }
@@ -380,20 +381,43 @@ try {
    chat.observer.chatCallback([{ isIntersecting: false }, { isIntersecting: true }]);
    return chat.visible && chat.canPoll();
   }, t.id), `${t.label}: batched visibility uses the final observation`);
-  ok(await pane.locator('.chat-tool[data-type="thinking"]').count() > 0, `${t.label}: native thinking is folded`);
+  const processEntry = pane.locator('.chat-process');
+  ok(await processEntry.count() === 1 && await pane.locator('.chat-activity').count() === 0, `${t.label}: one process entry per turn with no nested activity layer`);
+  ok(await processEntry.locator(':scope > .chat-process-body > .chat-tool[data-type="thinking"]').count() > 0, `${t.label}: native thinking is folded into the process body`);
   ok(!await page.evaluate(() => window.chatUnsafe), `${t.label}: transcript HTML remains text`);
   ok(!(await pane.locator('.chat-tool > summary').allTextContents()).some((s) => /file_path|new_string|"questions"|"cmd"/.test(s)), `${t.label}: collapsed tools use semantic summaries`);
   ok(await pane.locator('.chat-tool[data-type="result"]').count() === 0, `${t.label}: tool results stay with their calls`);
-  ok(await pane.locator('.chat-activity[open]').count() === 0, `${t.label}: tool activity starts collapsed`);
-  ok((await pane.locator('.chat-activity > summary').allTextContents()).some((s) => s.includes('项失败')), `${t.label}: folded activity exposes failures in text`);
-  await setActivity(pane, true);
+  ok(await processEntry.evaluate((el) => !el.open), `${t.label}: process starts collapsed`);
+  ok((await processEntry.locator('.chat-process-failure').innerText()).includes('失败'), `${t.label}: collapsed process exposes failure status`);
+  const userNotice = pane.locator('.chat-user-notice').filter({ hasText: 'USER-NOTICE-OUTSIDE-PROCESS' });
+  ok(await userNotice.count() === 1 && await userNotice.isVisible(), `${t.label}: async user notice stays visible while the process is collapsed`);
+  ok(await userNotice.evaluate((el) => !el.closest('.chat-process') && !el.classList.contains('chat-message-step')), `${t.label}: async user notice is primary content outside the process`);
+  await userNotice.evaluate((el) => { window.__chatUserNotice = el; });
+  const processSummary = processEntry.locator(':scope > summary');
+  await processSummary.focus();
+  await processSummary.press('ArrowRight');
+  ok(await processEntry.evaluate((el) => el.open), `${t.label}: ArrowRight expands the process`);
+  await processSummary.press('ArrowRight');
+  ok(await processEntry.evaluate((el) => el.contains(document.activeElement) && document.activeElement.matches('.chat-process-body > .chat-tool > summary')), `${t.label}: keyboard enters a direct tool detail without an activity layer`);
+  await page.keyboard.press('Escape');
+  ok(await processEntry.evaluate((el) => !el.open) && await processSummary.evaluate((el) => document.activeElement === el), `${t.label}: Escape collapses the process and restores summary focus`);
+  await setProcess(pane, true);
+  ok(await processEntry.locator(':scope > .chat-process-body').evaluate((el) => parseFloat(getComputedStyle(el).borderLeftWidth) > 0), `${t.label}: expanded process shows its vertical detail rail`);
   const edit = pane.locator('.chat-tool[data-tool="edit"]').filter({ hasText: 'example.go' }).first();
   ok((await edit.locator('summary').innerText()).includes('+1') && (await edit.locator('summary').innerText()).includes('−1'), `${t.label}: edit summary counts changed lines`);
   await edit.locator('summary').click();
   await until(() => pane.locator('.chat-diff').count(), `${t.label} lazy diff`);
   ok(true, `${t.label}: tool call expands with diff`);
   const reads = pane.locator('.chat-tool[data-tool="reads"]');
-  ok((await reads.locator(':scope > summary').innerText()).includes('读取了 5 个文件'), `${t.label}: consecutive reads collapse`);
+  const readsSummary = reads.locator(':scope > summary');
+  ok((await readsSummary.innerText()).includes('读取了 5 个文件'), `${t.label}: consecutive reads collapse`);
+  await until(() => reads.evaluate((el) => el.open), `${t.label} first process expansion auto-opens reads`);
+  ok(true, `${t.label}: first process expansion auto-opens reads`);
+  ok(await reads.locator(':scope > .chat-read-run > .chat-tool').count() === 5, `${t.label}: automatic reads expansion mounts every read detail`);
+  await readsSummary.click();
+  ok(await reads.evaluate((el) => !el.open), `${t.label}: reads can be manually collapsed after automatic reveal`);
+  await readsSummary.click();
+  ok(await reads.evaluate((el) => el.open), `${t.label}: manually collapsed reads can be reopened`);
   const cmd = pane.locator('.chat-tool[data-tool="command"]').filter({ hasText: '运行 go test ./x' });
   ok((await cmd.locator('summary').innerText()).includes('失败'), `${t.label}: failed command visible on one row`);
   await cmd.locator('summary').click();
@@ -407,9 +431,11 @@ try {
   command(t.label, [{ type: 'record', record: nativeResult(t.label, 'test-command', fullOutput + '\nUPDATED-OUTPUT-LINE', true) }]);
   await until(() => cmd.locator('.chat-tool-text').allTextContents().then((xs) => xs.join('').includes('UPDATED-OUTPUT-LINE')), `${t.label} updated command output`);
   ok(await cmd.locator('.chat-output-all').evaluate((el) => el.getAttribute('aria-expanded') === 'true' && document.activeElement === el), `${t.label}: latest command updates retain full output and keyboard focus`);
+  ok(await userNotice.evaluate((el) => el === window.__chatUserNotice && el.isConnected && !el.closest('.chat-process')), `${t.label}: user notice DOM survives process toggles and native result updates`);
   await cmd.locator('summary').click();
-  await reads.locator(':scope > summary').click();
+  ok(await reads.evaluate((el) => el.open), `${t.label}: reads stay open for nested detail checks`);
   const read = reads.locator('.chat-tool').first();
+  ok(await read.isVisible(), `${t.label}: nested read detail is visible before expansion`);
   await read.locator(':scope > summary').click();
   const longRead = 'read output\n'.repeat(500) + 'READ-OUTPUT-END';
   await followLatest(pane);
@@ -431,15 +457,15 @@ try {
   ok((await pane.locator('.chat-tool[data-tool="web"] > summary').innerText()).includes('搜索网页 Go test documentation'), `${t.label}: native web search uses a semantic summary`);
   ok(await pane.locator('.chat-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth + 1), `${t.label}: wide output and code never widen the pane`);
   if (t.label.endsWith('-managed')) {
-   await setActivity(pane, false);
+   await setProcess(pane, false);
    await pane.locator('.chat-message[data-role="user"]').filter({ hasText: `native welcome ${t.label}` }).scrollIntoViewIfNeeded();
    for (const theme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme: theme }); await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
-    await setActivity(pane, true);
+    await setProcess(pane, true);
     const contrast = await pane.locator('.agent-chat').evaluate((root) => {
      const rgb = (s) => s.match(/[\d.]+/g)?.map(Number);
      const lum = (v) => v.slice(0, 3).map((x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((s, x, i) => s + x * [.2126, .7152, .0722][i], 0);
-     return ['.chat-turn-head', '.chat-activity > summary', '.chat-activity-failure', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-keyboard-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
+     return ['.chat-turn-head', '.chat-process > summary', '.chat-process-failure', '.chat-user-notice', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-keyboard-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
       const el = root.querySelector(selector); if (!el || !el.getClientRects().length || !el.textContent) return [];
       let bg = el, color;
       while (bg) { color = rgb(getComputedStyle(bg).backgroundColor); if (color?.length === 3 || color?.[3] === 1) break; bg = bg.parentElement; }
@@ -448,11 +474,11 @@ try {
      });
     });
     contrasts.push({ pane: t.label, theme, values: contrast });
-    ok(contrast.every((v) => v.ratio >= 4.5), `${t.label}: ${theme} chat text contrast >= 4.5:1`);
-    await setActivity(pane, false);
+    ok(['.chat-process > summary', '.chat-process-failure', '.chat-user-notice'].every((selector) => contrast.some((v) => v.selector === selector)) && contrast.every((v) => v.ratio >= 4.5), `${t.label}: ${theme} chat text contrast >= 4.5:1`);
+    await setProcess(pane, false);
     await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-${theme}.png`) });
    }
-   await setActivity(pane, true);
+   await setProcess(pane, true);
   }
   fs.mkdirSync(`${root}/b`, { recursive: true });
   fs.writeFileSync(`${root}/example.go`, 'ROOT-EXAMPLE\n');
@@ -565,17 +591,19 @@ try {
   } else {
    ok(await pane.locator('.chat-interject').isHidden(), `${t.label}: unmanaged working Chat keeps 插话 hidden`);
   }
-  await pane.locator('.chat-activity').last().locator(':scope > summary').click();
-  await pane.locator('.chat-activity').last().locator('.chat-tool > summary').click();
-  await pane.locator('.chat-activity').last().evaluate((el) => { window.__runningActivity = el; });
+  const runningProcess = pane.locator('.chat-process').last();
+  ok(await runningProcess.evaluate((el) => !el.open && el.dataset.running === 'true'), `${t.label}: running process starts collapsed with live status`);
+  await runningProcess.locator(':scope > summary').click();
+  await runningProcess.locator(':scope > .chat-process-body > .chat-tool > summary').click();
+  await runningProcess.evaluate((el) => { window.__runningProcess = el; });
   await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-running.png`) });
   await followLatest(pane);
   await pane.locator('.chat-run').getByRole('button', { name: '打断', exact: true }).click();
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('"interrupt"'), `${t.label} CLI interrupt key`);
   ok(true, `${t.label}: running footer interrupts the owning managed or manual CLI`);
   await until(() => pane.locator('.chat-run').isHidden(), `${t.label} footer stops`);
-  await until(() => pane.locator('.chat-activity').last().innerText().then((s) => s.includes('项失败')), `${t.label} interrupted activity receives native result`);
-  ok(await pane.locator('.chat-activity').last().evaluate((el) => el === window.__runningActivity && el.open && el.querySelector('.chat-tool').open), `${t.label}: result updates preserve the expanded activity and tool`);
+  await until(() => runningProcess.locator('.chat-process-failure').innerText().then((s) => s.includes('失败')), `${t.label} interrupted process receives native failure`);
+  ok(await runningProcess.evaluate((el) => el === window.__runningProcess && el.open && el.dataset.running === 'false' && el.querySelector('.chat-process-body > .chat-tool').open), `${t.label}: result updates preserve the expanded process and direct tool`);
   const beforeAttach = fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8');
   const chooser = page.waitForEvent('filechooser');
   await pane.getByRole('button', { name: '添加附件', exact: true }).click();
@@ -733,7 +761,7 @@ try {
  pane = page.locator(`.pane[data-term="${target.id}"]`);
  await until(() => pane.locator('.chat-input').inputValue().then((s) => s === '重载后恢复的草稿'), 'draft reload');
  ok(true, 'view selection and session-scoped draft survive page reload');
- await setActivity(pane, false);
+ await setProcess(pane, false);
  for (const width of [1600, 900]) {
   await page.setViewportSize({ width, height: 1000 });
   await pane.locator('.chat-input').fill(Array.from({ length: 7 }, () => '调整分栏宽度时，输入框保持自适应高度。').join('\n'));

@@ -270,6 +270,10 @@ type target struct {
 	// prompt is the recogniser of the CLI's input box (providers.ComposerKind)
 	// for a CLI without hooks; "" for claude/codex, whose state is exact.
 	prompt string
+	// asyncAskOnly is true when every outstanding question is Codex's native,
+	// non-modal request_user_input_async. The private native marker, unlike the
+	// public Async view, remains true after the turn ends with no answer.
+	asyncAskOnly bool
 	// name is the CLI's display name, for the hints below.
 	name string
 	// wait is why a CLI without hooks may not be typed into right now: its
@@ -350,6 +354,13 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 	}
 	t.manifest = m
 	t.view, t.rev, t.engine, t.session = v.View, v.Revision, v.Engine, v.Session
+	t.asyncAskOnly = t.engine == "codex" && len(v.Asks) > 0
+	for _, ask := range v.Asks {
+		if ask.Kind != "question" || !ask.async {
+			t.asyncAskOnly = false
+			break
+		}
+	}
 	if n := len(v.UserTurns); n > 0 {
 		t.userAt = v.UserTurns[n-1].At
 	}
@@ -564,6 +575,8 @@ func (h *queueHub) errorChatPromptIdle(t target) bool {
 // queue right now ("" when it may). Working is allowed — native Codex queueing
 // exists for exactly that case — but a question the user has to answer and an
 // errored turn are not: a message delivered there could answer the prompt.
+// The one user-Chat exception is scoped to nativeAsyncChatDeliver, not this
+// shared gate used by queued and automatic sources.
 func nativeHold(t target) string {
 	if t.hold != "" {
 		return t.hold

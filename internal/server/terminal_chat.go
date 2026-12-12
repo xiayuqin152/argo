@@ -61,7 +61,10 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		resp := map[string]any{"identity": origin}
+		resp := map[string]any{
+			"identity": origin,
+			"source":   sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: path}),
+		}
 		if lc.Alive && cleared {
 			resp["cleared"] = true
 			resp["end"] = int64(0)

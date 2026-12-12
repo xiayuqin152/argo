@@ -170,6 +170,25 @@ test('a cancelled retry cannot restore an error or replace a newer query result'
   assert.equal(f.pollCalls(), 0); assert.equal(f.document.activeElement, f.n.query);
 });
 
+test('an older page with the same native ID but a different source invalidates the old search scope', async t => {
+  const f = fixture(t), { n, chat } = f, reasons = [], identity = chat.identity;
+  chat.source = 'source-home-A';
+  chat.invalidateSession = reason => { reasons.push(reason); chat.identity = null; chat.source = ''; n.reset(); };
+  n.query.value = 'needle'; n.open('search');
+  await f.succeed(0, { ...page(identity, [message('from-home-A', 100)], 100, 200, true), source: 'source-home-A' });
+  assert.equal(n.rows.children[0].dataset.id, 'from-home-A');
+  n.older.click();
+  assert.deepEqual(f.calls[1].q, { session: 'native-one', q: 'needle', before: 100 });
+  await f.succeed(1, { ...page(identity, [message('from-home-B')], 0, 100, true), source: 'source-home-B' });
+  assert.deepEqual(reasons, ['session']);
+  assert.equal(chat.identity, null);
+  assert.equal(n.window.items.length, 0);
+  assert.equal(n.rows.children.length, 0);
+  assert.equal(n.panel.hidden, true);
+  assert.equal(f.pollCalls(), 1);
+  assert.equal(f.locations.length, 0);
+});
+
 test('search and outline buttons toggle close when active, arrow keys traverse results, and status.dataset.error tracks failure state', async t => {
   const f = fixture(t), { n, chat } = f;
   // 1. Clicking active searchBtn closes panel; switching to outlineBtn stays open; clicking active outlineBtn closes panel.
