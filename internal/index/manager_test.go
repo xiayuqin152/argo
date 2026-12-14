@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -206,6 +208,161 @@ func TestGitRootListing(t *testing.T) {
 	}
 }
 
+func TestEmptyAndInvalidDotGitFallsBackToPlainWalk(t *testing.T) {
+	needGit(t)
+
+	// Parent git repo ignores src/ to prove nested roots with invalid .git
+	// neither climb into the parent repo nor inherit its ignore rules.
+	parent := t.TempDir()
+	writeFiles(t, parent, map[string]string{
+		".gitignore": "src/\n",
+		"parent.go":  "package p\nfunc ParentOnly() {}\n",
+	})
+	git(t, parent, "init", "-q")
+	git(t, parent, "add", ".gitignore", "parent.go")
+	git(t, parent, "commit", "-q", "-m", "init")
+
+	cases := []struct {
+		name  string
+		root  string
+		setup func(root string)
+	}{
+		{
+			name: "standalone empty .git dir",
+			root: filepath.Join(t.TempDir(), "empty-standalone"),
+			setup: func(root string) {
+				if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "nested empty .git dir inside parent repo",
+			root: filepath.Join(parent, "empty-nested"),
+			setup: func(root string) {
+				if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "corrupt HEAD inside parent repo",
+			root: filepath.Join(parent, "corrupt-head"),
+			setup: func(root string) {
+				if err := os.MkdirAll(filepath.Join(root, ".git", "objects"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(root, ".git", "refs"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, ".git", "HEAD"), []byte("corrupt-head\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "dangling .git file inside parent repo",
+			root: filepath.Join(parent, "dangling-gitfile"),
+			setup: func(root string) {
+				if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: ./missing\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "empty .git file",
+			root: filepath.Join(t.TempDir(), "empty-gitfile"),
+			setup: func(root string) {
+				if err := os.WriteFile(filepath.Join(root, ".git"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "broken .git symlink",
+			root: filepath.Join(t.TempDir(), "broken-symlink"),
+			setup: func(root string) {
+				if err := os.Symlink(filepath.Join(root, "nowhere"), filepath.Join(root, ".git")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "core.bare=true fallback inside parent repo",
+			root: filepath.Join(parent, "bare-worktree"),
+			setup: func(root string) {
+				git(t, root, "init", "-q")
+				git(t, root, "config", "core.bare", "true")
+			},
+		},
+		{
+			name: "malformed gitfile missing space inside parent repo",
+			root: filepath.Join(parent, "malformed-gitfile-nospace"),
+			setup: func(root string) {
+				if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir:"+filepath.Join(parent, ".git")+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "malformed gitfile leading space inside parent repo",
+			root: filepath.Join(parent, "malformed-gitfile-leadspace"),
+			setup: func(root string) {
+				if err := os.WriteFile(filepath.Join(root, ".git"), []byte("  gitdir: "+filepath.Join(parent, ".git")+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFiles(t, tc.root, map[string]string{
+				"src/app.go": "package app\nfunc FallbackSymbol() {}\n",
+				"README.md":  "# Synthetic Readme\n",
+			})
+			tc.setup(tc.root)
+
+			m, err := NewManager(Options{
+				CacheDir:          t.TempDir(),
+				Workers:           2,
+				SaveDelay:         20 * time.Millisecond,
+				HeadCheckInterval: time.Millisecond,
+				Include:           []string{"gen"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+
+			build(t, m, tc.root)
+			st := m.Status([]string{tc.root})[0]
+			if st.State != StateReady || st.Error != "" || st.Files < 2 || st.Symbols < 2 {
+				t.Fatalf("status = %+v, want ready with files/symbols and no error", st)
+			}
+			got := names(m, tc.root)
+			if !has(got, "FallbackSymbol") || !has(got, "Synthetic Readme") {
+				t.Fatalf("missing expected symbols: %v", got)
+			}
+			if has(got, "ParentOnly") {
+				t.Fatalf("climbed into parent repository: %v", got)
+			}
+
+			// Incremental updates also keep using plain-folder fallback cleanly.
+			writeFiles(t, tc.root, map[string]string{
+				"src/added.go": "package app\nfunc IncrementalSymbol() {}\n",
+			})
+			if err := m.Update(tc.root, []string{filepath.Join(tc.root, "src/added.go")}); err != nil {
+				t.Fatal(err)
+			}
+			waitRoots(t, m, tc.root)
+			if got := names(m, tc.root); !has(got, "IncrementalSymbol") {
+				t.Fatalf("incremental update missed symbol: %v", got)
+			}
+		})
+	}
+}
+
 func TestIncrementalUpdate(t *testing.T) {
 	needGit(t)
 	root := t.TempDir()
@@ -323,6 +480,217 @@ func TestGitHeadFingerprintWorktree(t *testing.T) {
 	}
 	if gitHeadFingerprint(dir) != "" {
 		t.Fatal("non-git dir has a fingerprint")
+	}
+}
+
+func TestListFilesForeignWorktreeColonPathAndOperationalErrors(t *testing.T) {
+	needGit(t)
+
+	// 1. Foreign core.worktree via (a) .git file and (b) root/.git/config:
+	//    must fall back to plain-folder walk and index root's own files, not other's.
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, root, other string)
+	}{
+		{
+			name: "gitfile pointing to foreign core.worktree",
+			setup: func(t *testing.T, root, other string) {
+				if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: "+filepath.Join(other, ".git")+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "own .git/config setting foreign core.worktree",
+			setup: func(t *testing.T, root, other string) {
+				git(t, root, "init", "-q")
+				git(t, root, "config", "core.worktree", other)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			other := filepath.Join(base, "other")
+			writeFiles(t, other, map[string]string{
+				"other.go": "package other\nfunc ForeignSymbol() {}\n",
+			})
+			git(t, other, "init", "-q")
+			git(t, other, "config", "core.worktree", other)
+			git(t, other, "add", "other.go")
+			git(t, other, "commit", "-qm", "other init")
+
+			root := filepath.Join(base, "mine")
+			writeFiles(t, root, map[string]string{
+				"mine.go": "package mine\nfunc OwnRootSymbol() {}\n",
+			})
+			tc.setup(t, root, other)
+
+			m := newTestManager(t, "")
+			build(t, m, root)
+			st := m.Status([]string{root})[0]
+			if st.State != StateReady || st.Error != "" || st.Files != 1 {
+				t.Fatalf("status = %+v, want StateReady with 1 file", st)
+			}
+			got := names(m, root)
+			if !has(got, "OwnRootSymbol") || has(got, "ForeignSymbol") {
+				t.Fatalf("symbols = %v, want OwnRootSymbol only", got)
+			}
+		})
+	}
+
+	// 2. Colon-path parent repo (where GIT_CEILING_DIRECTORIES cannot be set):
+	//    child with invalid HEAD or TOCTOU .git removal must NOT climb into parent.
+	t.Run("colon path parent climb prevention", func(t *testing.T) {
+		colonBase := filepath.Join(t.TempDir(), "a"+string(filepath.ListSeparator)+"b")
+		parent := filepath.Join(colonBase, "parent")
+		writeFiles(t, parent, map[string]string{
+			".gitignore": "src/\n",
+			"parent.go":  "package p\nfunc ParentSymbol() {}\n",
+		})
+		git(t, parent, "init", "-q")
+		git(t, parent, "add", ".gitignore", "parent.go")
+		git(t, parent, "commit", "-qm", "parent init")
+
+		for _, hc := range []struct {
+			name string
+			head string
+		}{
+			{"non-refs HEAD", "ref: foo\n"},
+			{"leading-space HEAD", " ref: refs/heads/main\n"},
+		} {
+			t.Run(hc.name, func(t *testing.T) {
+				child := filepath.Join(parent, "child-"+strings.ReplaceAll(hc.name, " ", "-"))
+				writeFiles(t, child, map[string]string{
+					"src/app.go": "package app\nfunc ColonChildSymbol() {}\n",
+					"README.md":  "# Child\n",
+				})
+				git(t, child, "init", "-q")
+				if err := os.WriteFile(filepath.Join(child, ".git", "HEAD"), []byte(hc.head), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				m := newTestManager(t, "")
+				build(t, m, child)
+				st := m.Status([]string{child})[0]
+				if st.State != StateReady || st.Error != "" {
+					t.Fatalf("status = %+v, want StateReady", st)
+				}
+				got := names(m, child)
+				if !has(got, "ColonChildSymbol") {
+					t.Fatalf("climbed into colon-path parent and dropped src/app.go: %v", got)
+				}
+			})
+		}
+
+		// TOCTOU: gitListFiles with pinned GIT_DIR + GIT_WORK_TREE must not climb
+		// to parent even if child/.git is removed after RootGitDir validated it.
+		toctouChild := filepath.Join(parent, "child-toctou")
+		writeFiles(t, toctouChild, map[string]string{
+			"src/app.go": "package app\nfunc ToctouSymbol() {}\n",
+		})
+		git(t, toctouChild, "init", "-q")
+		pinnedGitDir := filepath.Join(toctouChild, ".git")
+		if err := os.RemoveAll(pinnedGitDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gitListFiles(context.Background(), toctouChild, pinnedGitDir, 100, nil); err == nil || !isNotWorkTreeGitErr(err) {
+			t.Fatalf("gitListFiles after TOCTOU .git removal = %v, want non-worktree error (must not climb)", err)
+		}
+	})
+
+	// 3. Genuine operational git error (corrupt .git/config) must still surface StateError.
+	t.Run("corrupt git config preserves StateError", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "bad-config")
+		writeFiles(t, root, map[string]string{
+			"a.go": "package a\nfunc A() {}\n",
+		})
+		git(t, root, "init", "-q")
+		if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core\n broken\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m := newTestManager(t, "")
+		build(t, m, root)
+		st := m.Status([]string{root})[0]
+		if st.State != StateError || st.Error == "" {
+			t.Fatalf("corrupt .git/config status = %+v, want StateError", st)
+		}
+	})
+
+	// 4. isNotWorkTreeGitErr recognizes gitfile format errors as defense in depth.
+	for _, msg := range []string{
+		"fatal: not a git repository",
+		"fatal: this operation must be run in a work tree",
+		"fatal: invalid gitfile format: /tmp/x/.git",
+		"fatal: no path in gitfile: /tmp/x/.git",
+	} {
+		if !isNotWorkTreeGitErr(errors.New(msg)) {
+			t.Errorf("isNotWorkTreeGitErr(%q) = false, want true", msg)
+		}
+	}
+}
+
+func TestGitHeadFingerprintHardening(t *testing.T) {
+	makeRepo := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, ".git", "objects"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, ".git", "refs", "heads"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+
+	// Traversal and invalid HEAD symrefs must return "" without touching external paths.
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{"relative traversal", "ref: ../../../tmp/nonexistent\n"},
+		{"refs traversal", "ref: refs/../../../../../../dev/zero\n"},
+		{"non-refs symref", "ref: foo\n"},
+		{"leading space symref", " ref: refs/heads/main\n"},
+		{"backslash traversal", "ref: refs\\..\\..\\etc\\passwd\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := makeRepo(t)
+			if err := os.WriteFile(filepath.Join(root, ".git", "HEAD"), []byte(tc.head), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := gitHeadFingerprint(root); got != "" {
+				t.Fatalf("gitHeadFingerprint(%s) = %q, want empty", tc.name, got)
+			}
+		})
+	}
+
+	// Oversized loose ref file (> 4 KiB) must not be read unboundedly.
+	t.Run("oversized loose ref", func(t *testing.T) {
+		root := makeRepo(t)
+		if err := os.WriteFile(filepath.Join(root, ".git", "HEAD"), []byte("ref: refs/heads/big\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".git", "refs", "heads", "big"), bytes.Repeat([]byte("a"), 8192), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := gitHeadFingerprint(root); got != "ref: refs/heads/big" {
+			t.Fatalf("gitHeadFingerprint(oversized ref) = %q, want \"ref: refs/heads/big\" without loose ref content", got)
+		}
+	})
+
+	// FIFO loose ref file must not block.
+	if runtime.GOOS != "windows" {
+		t.Run("fifo loose ref does not block", func(t *testing.T) {
+			root := makeRepo(t)
+			if err := os.WriteFile(filepath.Join(root, ".git", "HEAD"), []byte("ref: refs/heads/fifo\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(filepath.Join(root, ".git", "refs", "heads", "fifo"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := gitHeadFingerprint(root); got != "ref: refs/heads/fifo" {
+				t.Fatalf("gitHeadFingerprint(fifo ref) = %q, want \"ref: refs/heads/fifo\"", got)
+			}
+		})
 	}
 }
 

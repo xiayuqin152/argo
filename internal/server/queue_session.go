@@ -145,14 +145,14 @@ func (q *runQueue) loadSession(run string) error {
 func (q *runQueue) saveSession(run string, saveOrdinary func() error) error {
 	f := sessionQueueDoc{Version: sessionQueueState.Current, Hidden: pruneQueueHidden(q.hidden, time.Now())}
 	for i, it := range q.doc.Items {
-		if it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil || len(it.Images) > 0 {
+		if isSessionItem(it) {
 			row := queueSessionItem(it)
 			row.Position = i
 			f.Items = append(f.Items, row)
 		}
 	}
 	for _, it := range q.later {
-		if it.Target != nil || it.attempt != nil || len(it.Images) > 0 {
+		if isSessionItem(it) {
 			f.Later = append(f.Later, queueSessionItem(it))
 		}
 	}
@@ -261,10 +261,16 @@ func queueMigrationProtection(run string, f sessionQueueDoc) (*sessionQueueDoc, 
 	return &protection, nil
 }
 
+func isSessionItem(it queueItem) bool {
+	return it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil || len(it.Images) > 0
+}
+
 func withoutSession(items []queueItem) []queueItem {
-	return slices.DeleteFunc(slices.Clone(items), func(it queueItem) bool {
-		return it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil || len(it.Images) > 0
-	})
+	return slices.DeleteFunc(slices.Clone(items), isSessionItem)
+}
+
+func onlySession(items []queueItem) []queueItem {
+	return slices.DeleteFunc(slices.Clone(items), func(it queueItem) bool { return !isSessionItem(it) })
 }
 
 // checkIdentity is called while the terminal submit lock is held, at each
@@ -356,6 +362,7 @@ func (q *runQueue) load(run string) error {
 	q.later = nil
 	q.hidden = nil
 	q.laterErr = ""
+	q.laterDirty = false
 	if err := store.Read(run, queueFileName, &q.doc); err != nil {
 		// Missing queue.json is normal for a run with only constrained messages.
 		if !errors.Is(err, os.ErrNotExist) {
@@ -363,8 +370,51 @@ func (q *runQueue) load(run string) error {
 		}
 	}
 	q.loadLater(run)
+	plainLoaded := slices.Clone(q.later)
 	if err := q.loadSession(run); err != nil {
 		return err
+	}
+	if q.laterErr == "" {
+		scrubbed := false
+		retiredChanged := false
+		// Plain items dropped by loadSession (matched by f.Hidden, including
+		// expired hidden rows) still sit in queue-later.json on disk.
+		for _, it := range plainLoaded {
+			if !isSessionItem(it) && indexOf(q.later, it.ID) < 0 {
+				scrubbed = true
+				if q.retireLaterID(it.ID) {
+					retiredChanged = true
+				}
+			}
+		}
+		if len(q.later) > 0 {
+			kept := make([]queueItem, 0, len(q.later))
+			seen := make(map[string]bool, len(q.later))
+			for _, it := range q.later {
+				if seen[it.ID] || q.isLaterSuppressed(it.ID) {
+					scrubbed = true
+					if !isSessionItem(it) && q.retireLaterID(it.ID) {
+						retiredChanged = true
+					}
+					continue
+				}
+				seen[it.ID] = true
+				kept = append(kept, it)
+			}
+			q.later = kept
+		}
+		if retiredChanged {
+			if err := q.save(run); err != nil {
+				q.laterDirty = true
+				log.Printf("queue %s: retire scrubbed scheduled messages: %v", run, err)
+			}
+		}
+		if scrubbed {
+			if err := q.saveLater(run); err != nil {
+				q.laterDirty = true
+				log.Printf("queue %s: scrub scheduled file: %v", run, err)
+			}
+		}
 	}
 	// Legacy automatic messages did not capture a native identity. Commit
 	// their withdrawal now, including the explanation, so a later downgrade

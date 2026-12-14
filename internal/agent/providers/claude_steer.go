@@ -56,7 +56,7 @@ func SawPrompt(engine, path string, offset int64, text string) (bool, int64, err
 // before pressing Enter). Measured shapes (composer report r11, real
 // transcripts): Claude's prompt line, or its mid-turn queued command;
 // isMeta, compact summaries, other origins (task-notification, peer),
-// injected "<…>" records and "[Request interrupted by user]" are not typed.
+// known harness-injected wrappers and "[Request interrupted by user]" are not typed.
 // Codex 0.163 writes what the user typed as an item_completed UserMessage
 // event (its response_item user messages also carry injected context).
 func SawAnyPrompt(engine, path string, offset int64) (bool, int64, error) {
@@ -112,14 +112,20 @@ func SawPromptOrAny(engine, path string, offset int64, text string) (seen, edite
 }
 
 type claudePromptRecord struct {
-	Type             string `json:"type"`
-	IsMeta           bool   `json:"isMeta"`
-	IsCompactSummary bool   `json:"isCompactSummary"`
-	Origin           struct {
+	Type                      string `json:"type"`
+	IsMeta                    bool   `json:"isMeta"`
+	IsCompactSummary          bool   `json:"isCompactSummary"`
+	IsSidechain               bool   `json:"isSidechain"`
+	IsVisibleInTranscriptOnly bool   `json:"isVisibleInTranscriptOnly"`
+	QueueTranscriptOnly       bool   `json:"queueTranscriptOnly"`
+	PromptSource              string `json:"promptSource"`
+	TurnOrigin                string `json:"turnOrigin"`
+	Origin                    struct {
 		Kind string `json:"kind"`
 	} `json:"origin"`
 	Attachment struct {
 		Type        string `json:"type"`
+		IsMeta      bool   `json:"isMeta"`
 		Prompt      any    `json:"prompt"`
 		CommandMode string `json:"commandMode"`
 		Origin      struct {
@@ -134,29 +140,34 @@ type claudePromptRecord struct {
 
 func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
 	var o claudePromptRecord
-	if json.Unmarshal(line, &o) != nil || o.IsMeta || o.IsCompactSummary {
+	if json.Unmarshal(line, &o) != nil || o.IsMeta || o.IsCompactSummary || o.IsSidechain || o.IsVisibleInTranscriptOnly || o.QueueTranscriptOnly {
 		return false, false
 	}
 	match := func(c any) (bool, bool) {
-		raw, hasImage := promptContent(c)
-		isHarness := isHarnessInjectedUserText(raw)
+		raw, hasImage, isHarness := promptContent(c)
 		got := raw
 		if !isHarness && raw != "" {
 			got = strings.TrimSpace(UnwrapPastedContent(raw))
 		}
-		wasWrapped := !isHarness && got != raw && strings.Contains(raw, pastedContentOpenPrefix)
 		exactMatch := want != "" && !isHarness && (got == want || (hasImage && stripLeadingImageChipsPrompt(got) == want))
-		userTyped := !isHarness && (typed(got) || (wasWrapped && got != "")) || hasImage
+		userTyped := !isHarness && (got != "" || hasImage)
 		return exactMatch, userTyped
 	}
 	switch {
 	case o.Type == "attachment" && o.Attachment.Type == "queued_command":
 		a := o.Attachment
-		if a.CommandMode == "prompt" && a.Origin.Kind == "human" {
+		if !a.IsMeta && a.CommandMode == "prompt" && a.Origin.Kind == "human" {
 			return match(a.Prompt)
 		}
 	case o.Type == "user" && o.Message.Role == "user":
 		if o.Origin.Kind != "" && o.Origin.Kind != "human" {
+			return false, false
+		}
+		if o.PromptSource == "system" {
+			return false, false
+		}
+		switch o.TurnOrigin {
+		case "scheduled", "peer", "task_notification":
 			return false, false
 		}
 		return match(o.Message.Content)
@@ -167,10 +178,6 @@ func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
 func claudeTyped(line []byte, _ string) bool {
 	_, anyUser := claudeMatchPrompt(line, "")
 	return anyUser
-}
-
-func typed(text string) bool {
-	return text != "" && !strings.HasPrefix(text, "<") && !strings.HasPrefix(text, "[Request interrupted")
 }
 
 func stripLeadingImageChipsPrompt(s string) string {
@@ -201,15 +208,47 @@ func codexTyped(line []byte, _ string) bool {
 	if json.Unmarshal(line, &o) != nil || o.Type != "event_msg" || o.Payload.Type != "item_completed" || o.Payload.Item.Type != "UserMessage" {
 		return false
 	}
-	for _, c := range o.Payload.Item.Content {
-		if c.Type == "text" && strings.TrimSpace(c.Text) != "" {
-			return true
-		}
-		if c.Type == "image" || c.Type == "local_image" || c.Type == "input_image" {
-			return true
+	content := o.Payload.Item.Content
+	blockType := func(k int) string { return content[k].Type }
+	blockText := func(k int) string { return content[k].Text }
+	var parts []string
+	hasImage := false
+	sawHarness := false
+	for i := range content {
+		switch content[i].Type {
+		case "text":
+			if strings.TrimSpace(content[i].Text) == "" {
+				continue
+			}
+			if isCodexHarnessUserText(content[i].Text) {
+				sawHarness = true
+				continue
+			}
+			parts = append(parts, content[i].Text)
+		case "input_text":
+			if IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
+				continue
+			}
+			if strings.TrimSpace(content[i].Text) == "" {
+				continue
+			}
+			if isCodexHarnessUserText(content[i].Text) {
+				sawHarness = true
+				continue
+			}
+			parts = append(parts, content[i].Text)
+		case "image", "local_image", "input_image":
+			hasImage = true
 		}
 	}
-	return false
+	if len(parts) == 0 {
+		return hasImage && !sawHarness
+	}
+	if hasImage {
+		return true
+	}
+	raw := strings.TrimSpace(strings.Join(parts, "\n"))
+	return strings.TrimSpace(UnwrapPastedContent(raw)) != ""
 }
 
 // ClaudeSawPrompt reads path from offset and reports whether text reached the
@@ -255,12 +294,15 @@ func codexSawPrompt(line []byte, want string) bool {
 		if IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
 			continue
 		}
+		if strings.TrimSpace(content[i].Text) == "" || isCodexHarnessUserText(content[i].Text) {
+			continue
+		}
 		parts = append(parts, content[i].Text)
 	}
-	raw := strings.TrimSpace(strings.Join(parts, "\n"))
-	if isHarnessInjectedUserText(raw) {
+	if len(parts) == 0 {
 		return false
 	}
+	raw := strings.TrimSpace(strings.Join(parts, "\n"))
 	return strings.TrimSpace(UnwrapPastedContent(raw)) == want
 }
 
@@ -428,15 +470,17 @@ func sawPrompt(line []byte, want string) bool {
 	return exact
 }
 
-// promptContent returns a message content's trimmed text and whether it
-// includes any native image blocks.
-func promptContent(c any) (string, bool) {
+// promptContent returns a message content's non-harness trimmed text, whether
+// it includes any native image blocks, and whether all text content was
+// harness-injected.
+func promptContent(c any) (raw string, hasImage, isHarness bool) {
 	switch v := c.(type) {
 	case string:
-		return strings.TrimSpace(v), false
+		raw = strings.TrimSpace(v)
+		return raw, false, isHarnessInjectedUserText(raw)
 	case []any:
 		var parts []string
-		hasImage := false
+		sawHarness := false
 		for _, b := range v {
 			m, ok := b.(map[string]any)
 			if !ok {
@@ -444,14 +488,23 @@ func promptContent(c any) (string, bool) {
 			}
 			switch m["type"] {
 			case "text":
-				if s, ok := m["text"].(string); ok {
-					parts = append(parts, s)
+				s, ok := m["text"].(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					continue
 				}
+				if isHarnessInjectedUserText(s) {
+					sawHarness = true
+					continue
+				}
+				parts = append(parts, s)
 			case "image":
 				hasImage = true
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, "\n")), hasImage
+		if len(parts) == 0 {
+			return "", hasImage, sawHarness
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n")), hasImage, false
 	}
-	return "", false
+	return "", false, false
 }

@@ -242,8 +242,13 @@ func (s *Server) attach(conn net.Conn, req Request) {
 		c.queueLocked(t.replay.End(), Event{Type: "output-error", Reason: t.outputError})
 	}
 	t.clients[c] = struct{}{}
+	needPauseSync := false
 	if c.flow {
 		t.mayStop.Store(true)
+		if t.readerWaiting {
+			t.signalReaderLocked()
+		}
+		needPauseSync = t.outputPaused.Load()
 	}
 	info := t.infoLocked()
 	// A view that cannot resume replays the raw output buffer; a full-screen
@@ -252,6 +257,9 @@ func (s *Server) attach(conn net.Conn, req Request) {
 	// lands after the snapshot's end, so it follows the replay.
 	repaint := !c.awaitBoundary && c.flow && !snap.Resume && t.vt.modes&altModes != 0 && t.meta.Alive
 	t.mu.Unlock()
+	if needPauseSync {
+		t.syncOutputPaused()
+	}
 	if repaint && !t.trust.active() {
 		if pgrp := t.foregroundGroup(); pgrp > 0 {
 			syscall.Kill(-pgrp, syscall.SIGWINCH)
@@ -449,6 +457,12 @@ func (t *terminal) writeClient(c *client) {
 				c.unacked, c.blocked, c.since = len(prefix), false, time.Time{}
 				if c.flow {
 					t.mayStop.Store(true)
+					if t.outputPaused.Load() {
+						needPauseSync = true
+					}
+					if t.readerWaiting {
+						t.signalReaderLocked()
+					}
 				}
 				break
 			}
@@ -589,20 +603,64 @@ func (t *terminal) writeClient(c *client) {
 
 // syncOutputPaused synchronizes the backend PTY's output pause state with
 // allStoppedLocked() outside t.mu, serialized by t.pauseMu so an earlier pause
-// never overtakes a later resume.
+// never overtakes a later resume. Lock order: t.pauseMu -> t.mu.
 func (t *terminal) syncOutputPaused() {
 	t.pauseMu.Lock()
 	defer t.pauseMu.Unlock()
 	t.mu.Lock()
 	want := t.allStoppedLocked()
-	sess := t.session()
-	t.mu.Unlock()
 	if want == t.outputPaused.Load() {
+		t.mu.Unlock()
 		return
 	}
 	t.outputPaused.Store(want)
+	sess := t.session()
+	t.mu.Unlock()
+	if want {
+		t.pauseGen++
+		gen := t.pauseGen
+		if t.pauseTimer != nil {
+			t.pauseTimer.Stop()
+		}
+		t.pauseTimer = time.AfterFunc(flowStall, func() {
+			t.stallPausedClients(gen)
+		})
+	} else if t.pauseTimer != nil {
+		t.pauseTimer.Stop()
+		t.pauseTimer = nil
+	}
 	if sess != nil {
 		sess.SetOutputPaused(want)
+	}
+}
+
+// stallPausedClients bounds any TCOOFF output pause to flowStall even when
+// readLoop is already blocked inside sess.Read waiting for new PTY output and
+// never loops back to waitReaders.
+func (t *terminal) stallPausedClients(gen uint64) {
+	t.pauseMu.Lock()
+	defer t.pauseMu.Unlock()
+	if !t.outputPaused.Load() || t.pauseGen != gen {
+		return
+	}
+	t.mu.Lock()
+	sess := t.session()
+	if t.allStoppedLocked() {
+		for c := range t.clients {
+			if c.flow && !c.gone {
+				c.stalled = true
+			}
+		}
+		t.signalReaderLocked()
+	}
+	t.outputPaused.Store(false)
+	t.mu.Unlock()
+	if t.pauseTimer != nil {
+		t.pauseTimer.Stop()
+		t.pauseTimer = nil
+	}
+	if sess != nil {
+		sess.SetOutputPaused(false)
 	}
 }
 
@@ -638,7 +696,9 @@ func (t *terminal) waitReaders() {
 		}
 		if !now.Before(deadline) {
 			for c := range t.clients {
-				c.stalled = true
+				if c.flow && !c.gone {
+					c.stalled = true
+				}
 			}
 			break
 		}
@@ -665,7 +725,7 @@ func (t *terminal) waitReaders() {
 // flow control (older peers) and stalled ones do not hold the PTY: they
 // get gaps instead.
 func (t *terminal) allStoppedLocked() bool {
-	if t.closedClients {
+	if t.closedClients || t.closing.Load() || t.outputDone || t.outputError != "" {
 		return false
 	}
 	stopped := false

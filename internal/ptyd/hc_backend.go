@@ -2409,6 +2409,11 @@ func (s *hcSession) FlushInput() error {
 	if s.closed.Load() {
 		return os.ErrClosed
 	}
+	// Sample lastWriteNano before the TerminalGet fence so a slow fence under
+	// load cannot push a just-sent write past the recent-write window and skip
+	// draining the holder's in-transit PTY master write.
+	last := s.lastWriteNano.Load()
+	recentWrite := last > 0 && time.Since(time.Unix(0, last)) < 2*time.Second
 	// Fence on the framed connection so herdr-core has read and forwarded all
 	// prior input frames to the holder before flushing the kernel slave queue.
 	bctx, bcancel := context.WithTimeout(context.Background(), time.Second)
@@ -2416,26 +2421,24 @@ func (s *hcSession) FlushInput() error {
 	bcancel()
 
 	err := flushSlaveInputByPID(s.pid, s.startToken)
-	if err == nil {
-		if last := s.lastWriteNano.Load(); last > 0 && time.Since(time.Unix(0, last)) < 500*time.Millisecond {
-			// Drain any chunk still in transit between herdr-core and the holder's
-			// master PTY write until the slave input queue stays empty.
-			maxDeadline := time.Now().Add(250 * time.Millisecond)
-			quietUntil := time.Now().Add(25 * time.Millisecond)
-			for time.Now().Before(maxDeadline) {
-				if unreadSlaveInputByPID(s.pid, s.startToken) > 0 {
-					if ferr := flushSlaveInputByPID(s.pid, s.startToken); ferr != nil {
-						err = ferr
-						break
-					}
-					quietUntil = time.Now().Add(25 * time.Millisecond)
-					continue
-				}
-				if !time.Now().Before(quietUntil) {
+	if err == nil && recentWrite {
+		// Drain any chunk still in transit between herdr-core and the holder's
+		// master PTY write until the slave input queue stays empty.
+		maxDeadline := time.Now().Add(500 * time.Millisecond)
+		quietUntil := time.Now().Add(75 * time.Millisecond)
+		for time.Now().Before(maxDeadline) {
+			if unreadSlaveInputByPID(s.pid, s.startToken) > 0 {
+				if ferr := flushSlaveInputByPID(s.pid, s.startToken); ferr != nil {
+					err = ferr
 					break
 				}
-				time.Sleep(1 * time.Millisecond)
+				quietUntil = time.Now().Add(50 * time.Millisecond)
+				continue
 			}
+			if !time.Now().Before(quietUntil) {
+				break
+			}
+			time.Sleep(1 * time.Millisecond)
 		}
 	}
 	select {

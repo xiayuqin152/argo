@@ -535,11 +535,12 @@ func conditionMessage(it terminalWake) string {
 // unmanaged idle/deadlines. No per-wake goroutine and no shell execution.
 type conditionHub struct {
 	s      *Server
+	pty    *ptyd.Client
 	kickCh chan struct{}
 }
 
 func newConditionHub(s *Server) *conditionHub {
-	return &conditionHub{s: s, kickCh: make(chan struct{}, 1)}
+	return &conditionHub{s: s, pty: s.PTY, kickCh: make(chan struct{}, 1)}
 }
 func (c *conditionHub) kick() {
 	select {
@@ -587,7 +588,7 @@ func (c *conditionHub) loop() {
 				next = at
 			}
 		}
-		wantPTY := observing || (c.s.PTY != nil && c.s.PTY.SupportsDocEvents())
+		wantPTY := c.pty != nil && (observing || c.pty.SupportsDocEvents())
 		if wantPTY && stopPTY == nil {
 			now := time.Now()
 			if !subRetryAfter.IsZero() && now.Before(subRetryAfter) {
@@ -596,7 +597,7 @@ func (c *conditionHub) loop() {
 				}
 			} else {
 				ctx, cancel := context.WithCancel(c.s.ctx)
-				ch, err := c.s.PTY.Subscribe(ctx)
+				ch, err := c.pty.Subscribe(ctx)
 				if err != nil {
 					cancel()
 					if observing {

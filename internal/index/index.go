@@ -539,7 +539,7 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []stri
 		if err != nil {
 			return nil, nil, false, gen, err
 		}
-		if len(x.cfg.include) > 0 && isGitRoot(x.root) {
+		if len(x.cfg.include) > 0 && l.usedGit {
 			g, err := listGenerated(ctx, x.root, x.cfg.include, min(x.cfg.maxGen, x.cfg.maxFiles-len(l.paths)))
 			if err != nil {
 				return nil, nil, false, gen, err

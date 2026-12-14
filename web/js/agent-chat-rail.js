@@ -5,6 +5,7 @@
 import { h, icon } from './util.js';
 import { copyText } from './clipboard.js';
 import { previewText, autoLabel, normalizeUserTurns } from './agentrail-model.js';
+import { nearChatBottom } from './agent-chat-model.js';
 import { unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
 
 const TICK_PITCH = 9;
@@ -1205,6 +1206,7 @@ export class ChatRail {
   }
 
   onTrackWheel(e) {
+    if (!e || e.ctrlKey) return;
     if (!e.deltaY && !e.deltaX) return;
     const overflow = (this.track.scrollHeight || 0) > (this.track.clientHeight || 0) + 1;
     if (overflow) {
@@ -1215,12 +1217,16 @@ export class ChatRail {
     const scroller = this.chat.scroller;
     if (!scroller) return;
     e.preventDefault();
-    this.chat.markUserScrollIntent?.({ away: !(Number.isFinite(e.deltaY) && e.deltaY > 0) });
+    if (Number.isFinite(e.deltaY) && e.deltaY !== 0) {
+      this.chat.markUserScrollIntent?.({ away: e.deltaY < 0 });
+    }
     const unit = e.deltaMode === 1 ? 24 : (e.deltaMode === 2 ? (scroller.clientHeight || 300) : 1);
+    const dx = Number.isFinite(e.deltaX) ? e.deltaX * unit : 0;
+    const dy = Number.isFinite(e.deltaY) ? e.deltaY * unit : 0;
     if (typeof scroller.scrollBy === 'function') {
-      scroller.scrollBy({ top: e.deltaY * unit, left: e.deltaX * unit });
-    } else {
-      scroller.scrollTop = (scroller.scrollTop || 0) + e.deltaY * unit;
+      scroller.scrollBy({ top: dy, left: dx });
+    } else if (dy !== 0) {
+      scroller.scrollTop = (scroller.scrollTop || 0) + dy;
     }
   }
 
@@ -1293,7 +1299,14 @@ export class ChatRail {
         this.jumping = Math.max(0, this.jumping - 1);
       }
       this.armPostJumpLock(scrollBefore);
-      if (this.chat.jump) this.chat.jump.hidden = false;
+      const hasGeom = !!scroller && Number.isFinite(scroller.scrollHeight) && Number.isFinite(scroller.clientHeight) && Number.isFinite(scroller.scrollTop) && scroller.clientHeight > 0;
+      const atBottom = hasGeom && (typeof nearChatBottom === 'function' ? nearChatBottom(scroller) : (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 48));
+      this.chat.stuck = this.chat.mode === 'latest' && atBottom;
+      if (this.chat.jump) this.chat.jump.hidden = this.chat.stuck && this.chat.mode === 'latest';
+      this.chat.recordScrollGeom?.();
+      if (this.chat.stuck && this.chat.mode === 'latest' && this.chat.tailEnd !== undefined && !this.chat.loading) {
+        this.chat.schedulePoll?.(0);
+      }
       this.chat.navigation?.highlight?.(node, '');
       this.navIndex = index;
       this.setCurrentIndex(index);

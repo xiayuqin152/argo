@@ -379,3 +379,124 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 		t.Fatalf("expected verbatim pastedOut after lazy transcript resolve: %+v", v)
 	}
 }
+
+func TestCodexPastedDraftSurvivesAsyncQuestionReply(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+	stubScreen(t, ptyd.Screen{Lines: []string{"› synthetic queued draft", "", "  ? for shortcuts"}, CursorX: 24, CursorY: 0}, nil)
+
+	fixturePath := filepath.Join("..", "agent", "providers", "testdata", "codex-async-ask.jsonl")
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(raw), "\n")
+	if len(lines) < 11 {
+		t.Fatalf("fixture has %d lines, want >= 11", len(lines))
+	}
+	replyBlock := lines[9] + lines[10]
+	if !strings.Contains(lines[9], "<send_user_message_question_reply>") || !strings.Contains(lines[10], `"UserMessage"`) {
+		t.Fatalf("unexpected fixture lines 10-11:\n%s", replyBlock)
+	}
+
+	c.working()
+	c.ask()
+	c.waitState(string(state.Waiting))
+
+	first := c.post(map[string]any{"text": "synthetic queued draft", "submit": true, "when": "queue"})
+	second := c.post(map[string]any{"text": "synthetic follow-up item", "submit": true, "when": "queue"})
+	stBefore, err := os.Stat(c.transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offsetBefore := stBefore.Size()
+
+	q, err := c.e.s.queue.get(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.Items[0].Pasted = &pastedMark{At: time.Now().UTC(), Engine: "codex", Path: c.transcript, Offset: offsetBefore}
+	if err := q.save(c.run); err != nil {
+		q.mu.Unlock()
+		c.e.s.queue.release(c.run, q)
+		t.Fatal(err)
+	}
+	q.mu.Unlock()
+	c.e.s.queue.release(c.run, q)
+
+	// Append real lines 10-11 (async question reply) from testdata/codex-async-ask.jsonl.
+	f, err := os.OpenFile(c.transcript, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(replyBlock); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stAfterReply, err := os.Stat(c.transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	terms, err := c.e.s.agentTerminals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.e.s.queue.deliverReady(c.run, terms); n != 0 || err != nil {
+		t.Fatalf("deliverReady after async question reply: n=%d err=%v, want 0 nil", n, err)
+	}
+	v := c.queue()
+	if v.PastedOut != nil {
+		t.Fatalf("async question reply unexpectedly cleared pasted draft: %+v", v.PastedOut)
+	}
+	if len(v.Items) != 2 || v.Items[0].ID != first.Item.ID || v.Items[0].Pasted == nil {
+		t.Fatalf("pasted draft did not stay at queue head: %+v", v.Items)
+	}
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("unexpected PTY bytes written: %q", got)
+	}
+	if calls := c.nativeCalls(); len(calls) != 0 {
+		t.Fatalf("unexpected native queue calls: %q", calls)
+	}
+	q, err = c.e.s.queue.get(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	gotOffset := q.doc.Items[0].Pasted.Offset
+	q.mu.Unlock()
+	c.e.s.queue.release(c.run, q)
+	if gotOffset != stAfterReply.Size() || gotOffset <= offsetBefore {
+		t.Fatalf("pasted transcript offset = %d, want %d (> %d)", gotOffset, stAfterReply.Size(), offsetBefore)
+	}
+
+	// A subsequent real manual edit in the terminal clears the pasted draft.
+	manual := `{"timestamp":"2026-11-06T06:16:00.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"synthetic edited draft"}]}}}` + "\n"
+	f, err = os.OpenFile(c.transcript, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(manual); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.e.s.queue.deliverReady(c.run, terms); n != 1 || err != nil {
+		t.Fatalf("deliverReady after manual edit: n=%d err=%v, want 1 nil", n, err)
+	}
+	v = c.queue()
+	if v.PastedOut == nil || v.PastedOut.ID != first.Item.ID || v.PastedOut.Text != "synthetic queued draft" || !v.PastedOut.Edited {
+		t.Fatalf("manual edit did not clear pasted draft as edited: %+v", v.PastedOut)
+	}
+	if len(v.Items) != 1 || v.Items[0].ID != second.Item.ID {
+		t.Fatalf("remaining queue after manual edit: %+v", v.Items)
+	}
+}

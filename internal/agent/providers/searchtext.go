@@ -90,9 +90,14 @@ type searchClaudeWireString struct {
 	} `json:"message"`
 }
 
+type searchCodexMetadata struct {
+	CompactionOutput bool `json:"compaction_output"`
+}
+
 type searchCodexWireBlocks struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
+	Type      string              `json:"type"`
+	Timestamp string              `json:"timestamp"`
+	Metadata  searchCodexMetadata `json:"metadata"`
 	Payload   struct {
 		Type    string               `json:"type"`
 		Role    string               `json:"role"`
@@ -107,8 +112,9 @@ type searchCodexWireBlocks struct {
 }
 
 type searchCodexWireString struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
+	Type      string              `json:"type"`
+	Timestamp string              `json:"timestamp"`
+	Metadata  searchCodexMetadata `json:"metadata"`
 	Payload   struct {
 		Type    string `json:"type"`
 		Role    string `json:"role"`
@@ -300,12 +306,18 @@ func searchCodexMessageFromJSON(raw []byte) (SearchMessage, bool) {
 			var w searchCodexWireString
 			err = json.Unmarshal(raw, &w)
 			if err == nil {
+				if w.Type == "response_item" && w.Metadata.CompactionOutput {
+					return SearchMessage{}, false
+				}
 				return searchCodexMessageFromFields(w.Type, w.Timestamp, w.Payload.Type, w.Payload.Role, w.Payload.ID, w.Payload.Item.Type, w.Payload.Item.ID, true, w.Payload.Content, w.Payload.Item.Content, nil, nil)
 			}
 		} else {
 			var w searchCodexWireBlocks
 			err = json.Unmarshal(raw, &w)
 			if err == nil {
+				if w.Type == "response_item" && w.Metadata.CompactionOutput {
+					return SearchMessage{}, false
+				}
 				return searchCodexMessageFromFields(w.Type, w.Timestamp, w.Payload.Type, w.Payload.Role, w.Payload.ID, w.Payload.Item.Type, w.Payload.Item.ID, false, "", "", w.Payload.Content, w.Payload.Item.Content)
 			}
 		}
@@ -697,6 +709,9 @@ func claudeSearchMessage(o object) (SearchMessage, bool) {
 func codexSearchMessage(o object) (SearchMessage, bool) {
 	switch str(o["type"]) {
 	case "response_item":
+		if isCodexCompactionOutput(o) {
+			return SearchMessage{}, false
+		}
 		p := obj(o["payload"])
 		kind := str(p["type"])
 		if kind != "message" && kind != "agent_message" {

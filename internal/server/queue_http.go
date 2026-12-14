@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"slices"
 	"time"
@@ -141,11 +142,22 @@ func (s *Server) editQueue(w http.ResponseWriter, r *http.Request, change func(q
 	}
 	defer s.queue.release(run, q)
 	q.mu.Lock()
-	before := append([]queueItem{}, q.doc.Items...)
+	beforeDoc := q.doc
+	beforeDoc.Items = append([]queueItem{}, q.doc.Items...)
+	beforeDoc.RetiredLater = slices.Clone(q.doc.RetiredLater)
+	beforeLater := slices.Clone(q.later)
+	beforePlainLater := withoutSession(beforeLater)
+	beforeSessionLater := onlySession(beforeLater)
 	beforeHidden := slices.Clone(q.hidden)
-	if err := change(q); err != nil {
-		q.doc.Items = before
+	beforeLaterDirty := q.laterDirty
+	rollback := func() {
+		q.doc = beforeDoc
+		q.later = beforeLater
 		q.hidden = beforeHidden
+		q.laterDirty = beforeLaterDirty
+	}
+	if err := change(q); err != nil {
+		rollback()
 		q.mu.Unlock()
 		var held errHeld
 		switch {
@@ -160,12 +172,64 @@ func (s *Server) editQueue(w http.ResponseWriter, r *http.Request, change func(q
 		}
 		return
 	}
-	if err := q.save(run); err != nil {
-		q.doc.Items = before
-		q.hidden = beforeHidden
-		q.mu.Unlock()
-		fail(w, err)
-		return
+	itemsChanged := len(q.doc.Items) != len(beforeDoc.Items)
+	if !itemsChanged {
+		for i := range q.doc.Items {
+			if q.doc.Items[i].ID != beforeDoc.Items[i].ID {
+				itemsChanged = true
+				break
+			}
+		}
+	}
+	afterPlainLater := withoutSession(q.later)
+	plainLaterChanged := len(afterPlainLater) != len(beforePlainLater)
+	if !plainLaterChanged {
+		for i := range afterPlainLater {
+			if afterPlainLater[i].ID != beforePlainLater[i].ID {
+				plainLaterChanged = true
+				break
+			}
+		}
+	}
+	afterSessionLater := onlySession(q.later)
+	sessionLaterChanged := len(afterSessionLater) != len(beforeSessionLater)
+	if !sessionLaterChanged {
+		for i := range afterSessionLater {
+			if afterSessionLater[i].ID != beforeSessionLater[i].ID {
+				sessionLaterChanged = true
+				break
+			}
+		}
+	}
+	if !itemsChanged && !sessionLaterChanged && plainLaterChanged && q.laterErr == "" {
+		// Pure plain q.later edit: persist only queue-later.json first so a
+		// failure rolls back cleanly in memory without touching queue.json or
+		// queue-session.json (no disk undo and no redundant saveSession).
+		if err := q.savePlainLater(run); err != nil {
+			rollback()
+			q.mu.Unlock()
+			fail(w, err)
+			return
+		}
+		if err := q.writeOrdinaryDoc(run); err != nil {
+			log.Printf("queue %s: persist retired scheduled ids: %v", run, err)
+		}
+		q.invalidateSummary(run)
+	} else {
+		if err := q.save(run); err != nil {
+			rollback()
+			q.mu.Unlock()
+			fail(w, err)
+			return
+		}
+		if q.laterErr == "" && (plainLaterChanged || q.laterDirty) {
+			if err := q.savePlainLater(run); err != nil {
+				// queue.json (and queue-session.json) already committed the edit +
+				// RetiredLater; mark dirty so deliverAll retries queue-later.json.
+				q.laterDirty = true
+				log.Printf("queue %s: scheduled file: %v", run, err)
+			}
+		}
 	}
 	v := s.queue.view(run, q, t)
 	q.mu.Unlock()
@@ -227,33 +291,49 @@ func (s *Server) putQueueItem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteQueueItem(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	run := r.PathValue("run")
 	s.editQueue(w, r, func(q *runQueue) error {
+		removedItems := false
 		if i := indexOf(q.doc.Items, id); i >= 0 {
 			if q.doc.Items[i].Native != nil {
 				return errHeld{nativeReadOnly}
 			}
-			q.retainQueueAttempt(q.doc.Items[i], false, "此消息的 Argo 记录已移除；没有重新发送")
+			item := q.doc.Items[i]
+			q.retainQueueAttempt(item, false, "此消息的 Argo 记录已移除；没有重新发送")
 			q.doc.Items = append(append([]queueItem{}, q.doc.Items[:i]...), q.doc.Items[i+1:]...)
-			return nil
+			if !item.NotBefore.IsZero() && item.Target == nil && item.attempt == nil && len(item.Images) == 0 {
+				q.retireLaterID(id)
+			}
+			removedItems = true
 		}
-		if q.laterErr != "" {
+		if !removedItems && q.laterErr != "" {
 			// It may be one of the scheduled messages loomd cannot read.
 			return errHeld{q.laterErr + "；没有撤回"}
 		}
-		i := indexOf(q.later, id)
-		if i < 0 {
+		removedLater := false
+		if q.laterErr == "" && len(q.later) > 0 {
+			kept := make([]queueItem, 0, len(q.later))
+			for _, it := range q.later {
+				if it.ID == id {
+					if !removedItems && !removedLater {
+						q.retainQueueAttempt(it, false, "此定时消息已撤回，没有发送")
+					}
+					if !isSessionItem(it) {
+						q.retireLaterID(id)
+					}
+					removedLater = true
+					continue
+				}
+				kept = append(kept, it)
+			}
+			if removedLater {
+				q.later = kept
+			}
+		}
+		if !removedItems && !removedLater {
 			if slices.Contains(q.doc.Sent, id) {
 				return errDelivered
 			}
 			return errNoItem
-		}
-		old := q.later
-		q.retainQueueAttempt(old[i], false, "此定时消息已撤回，没有发送")
-		q.later = append(append([]queueItem{}, old[:i]...), old[i+1:]...)
-		if err := q.saveLater(run); err != nil {
-			q.later = old
-			return err
 		}
 		return nil
 	})
@@ -276,30 +356,35 @@ func (s *Server) clearQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gone := func(it queueItem) bool { return slices.Contains(*body.IDs, it.ID) }
-	run := r.PathValue("run")
 	s.editQueue(w, r, func(q *runQueue) error {
 		for _, it := range q.doc.Items {
 			if it.Native != nil && gone(it) {
 				return errHeld{nativeReadOnly}
 			}
 		}
-
-		for _, items := range [][]queueItem{q.doc.Items, q.later} {
-			for _, it := range items {
-				if gone(it) {
-					q.retainQueueAttempt(it, false, "此消息的 Argo 记录已移除；没有重新发送")
+		retained := map[string]bool{}
+		for _, it := range q.doc.Items {
+			if gone(it) {
+				q.retainQueueAttempt(it, false, "此消息的 Argo 记录已移除；没有重新发送")
+				retained[it.ID] = true
+				if !it.NotBefore.IsZero() && it.Target == nil && it.attempt == nil && len(it.Images) == 0 {
+					q.retireLaterID(it.ID)
 				}
 			}
 		}
 		if q.laterErr == "" {
-			old := q.later
-			q.later = slices.DeleteFunc(slices.Clone(old), gone)
-			if len(q.later) != len(old) {
-				if err := q.saveLater(run); err != nil {
-					q.later = old
-					return err
+			for _, it := range q.later {
+				if gone(it) {
+					if !retained[it.ID] {
+						q.retainQueueAttempt(it, false, "此消息的 Argo 记录已移除；没有重新发送")
+						retained[it.ID] = true
+					}
+					if !isSessionItem(it) {
+						q.retireLaterID(it.ID)
+					}
 				}
 			}
+			q.later = slices.DeleteFunc(slices.Clone(q.later), gone)
 		}
 		q.doc.Items = slices.DeleteFunc(slices.Clone(q.doc.Items), gone)
 		if q.doc.Items == nil {

@@ -532,11 +532,18 @@ func agentCommand(args []string) error {
 	parent := os.Getppid() // holder/ptyd parent that started this wrapper on the terminal
 	nativeStarted := false
 	startChild := func() error {
+		// Promote atomically before exec when fd 0 is our controlling TTY so
+		// a fast child cannot call read(0) as a background pgrp and stop on SIGTTIN.
+		if fg, ok := tcgetpgrp(0); ok && fg == syscall.Getpgrp() {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Foreground: true, Ctty: 0}
+		}
 		if serr := cmd.Start(); serr != nil {
 			return serr
 		}
-		if isTTY(0) {
-			_ = tcsetpgrp(0, cmd.Process.Pid)
+		if !cmd.SysProcAttr.Foreground && isTTY(0) {
+			if tcsetpgrp(0, cmd.Process.Pid) == nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGCONT)
+			}
 		}
 		execPath := cmd.Path
 		if execPath == "" {

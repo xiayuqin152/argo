@@ -1,17 +1,49 @@
 package gitx
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
+
+const maxGitFileBytes = 4 << 10 // 4 KiB
+
+func readSmallRegularFile(path string, maxBytes int64) ([]byte, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(b)) > maxBytes {
+		return nil, false
+	}
+	return b, true
+}
+
+// ReadGitFile reads a regular git metadata file up to maxGitFileBytes without
+// blocking on non-regular files such as FIFOs or devices.
+func ReadGitFile(path string) ([]byte, bool) {
+	return readSmallRegularFile(path, maxGitFileBytes)
+}
 
 // Which work tree a path is in, without running git: the drawer asks this
 // for every changed file and every run on each refresh (FT84-01, FT87-01).
 
 // Dirs resolves the git directory of the work tree at root and its common
 // directory (linked worktrees share refs and packed-refs through
-// "commondir"), by stat and reads only.
+// "commondir"), by stat and bounded reads only.
 func Dirs(root string) (gitDir, commonDir string, ok bool) {
 	p := filepath.Join(root, ".git")
 	info, err := os.Stat(p)
@@ -20,27 +52,46 @@ func Dirs(root string) (gitDir, commonDir string, ok bool) {
 	}
 	dir := p
 	if !info.IsDir() {
-		raw, err := os.ReadFile(p)
-		if err != nil {
+		if !info.Mode().IsRegular() {
 			return "", "", false
 		}
-		target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
+		raw, ok := readSmallRegularFile(p, maxGitFileBytes)
 		if !ok {
 			return "", "", false
 		}
-		target = strings.TrimSpace(target)
+		line := strings.TrimRight(string(raw), "\r\n")
+		target, ok := strings.CutPrefix(line, "gitdir: ")
+		if !ok || target == "" || strings.ContainsAny(target, "\r\n\x00") {
+			return "", "", false
+		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(root, target)
+			target = filepath.Join(RealPath(root), target)
 		}
 		dir = filepath.Clean(target)
+		if targetInfo, err := os.Stat(dir); err != nil || !targetInfo.IsDir() {
+			return "", "", false
+		}
 	}
 	common := dir
-	if raw, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
-		c := strings.TrimSpace(string(raw))
+	cp := filepath.Join(dir, "commondir")
+	if _, err := os.Lstat(cp); err == nil {
+		raw, ok := readSmallRegularFile(cp, maxGitFileBytes)
+		if !ok {
+			return "", "", false
+		}
+		c := strings.TrimRight(string(raw), "\r\n")
+		if c == "" || strings.ContainsAny(c, "\r\n\x00") {
+			return "", "", false
+		}
 		if !filepath.IsAbs(c) {
-			c = filepath.Join(dir, c)
+			c = filepath.Join(RealPath(dir), c)
 		}
 		common = filepath.Clean(c)
+		if commonInfo, err := os.Stat(common); err != nil || !commonInfo.IsDir() {
+			return "", "", false
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", false
 	}
 	return dir, common, true
 }
@@ -65,7 +116,7 @@ func WorkTreeOf(p string) string {
 // IsGitDir is git's own test (setup.c is_git_directory): a HEAD file and the
 // objects and refs directories, the last two shared through commondir.
 func IsGitDir(gitDir, common string) bool {
-	if info, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil || info.IsDir() {
+	if info, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil || !info.Mode().IsRegular() {
 		return false
 	}
 	for _, d := range []string{"objects", "refs"} {
@@ -74,6 +125,87 @@ func IsGitDir(gitDir, common string) bool {
 		}
 	}
 	return true
+}
+
+func isValidHeadSymref(ref string) bool {
+	if !strings.HasPrefix(ref, "refs/") {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		if c <= 0x20 || c == 0x7f || c == '\\' {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// HasValidHead reports whether gitDir/HEAD is a regular file containing either
+// a valid symbolic ref ("ref: refs/<name>") or a 40/64-char hex object id.
+func HasValidHead(gitDir string) bool {
+	raw, ok := readSmallRegularFile(filepath.Join(gitDir, "HEAD"), maxGitFileBytes)
+	if !ok {
+		return false
+	}
+	s := strings.TrimRight(string(raw), " \t\r\n")
+	if s == "" || strings.ContainsAny(s, "\r\n\x00") {
+		return false
+	}
+	if ref, ok := strings.CutPrefix(s, "ref:"); ok {
+		ref = strings.TrimLeft(ref, " \t")
+		return isValidHeadSymref(ref)
+	}
+	return isHexOID(strings.ToLower(s))
+}
+
+// InspectGitRoot checks ONLY root's own .git entry without climbing to ancestor
+// repositories and without spawning git. A plain folder without .git returns
+// (false, "", "", nil). When .git exists but is structurally invalid, it
+// returns (true, "", "", err).
+func InspectGitRoot(root string) (hasDotGit bool, gitDir, commonDir string, err error) {
+	root = RealPath(root)
+	p := filepath.Join(root, ".git")
+	if _, err := os.Lstat(p); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, "", "", nil
+		}
+		return false, "", "", err
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return true, "", "", fmt.Errorf(".git is invalid: %v", err)
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return true, "", "", errors.New(".git is not a directory or regular file")
+	}
+	gitDir, commonDir, ok := Dirs(root)
+	if !ok {
+		return true, "", "", errors.New(".git does not point to a valid git directory")
+	}
+	if !IsGitDir(gitDir, commonDir) {
+		return true, "", "", errors.New(".git is not a valid git repository (missing HEAD, objects, or refs)")
+	}
+	if !HasValidHead(gitDir) {
+		return true, "", "", errors.New(".git/HEAD is empty or invalid")
+	}
+	return true, gitDir, commonDir, nil
+}
+
+// CeilingEnv returns a GIT_CEILING_DIRECTORIES env entry that prevents git
+// invoked in dir from climbing into an ancestor repository, or nil when dir is
+// the filesystem root or its parent contains filepath.ListSeparator.
+func CeilingEnv(dir string) []string {
+	real := RealPath(dir)
+	parent := filepath.Dir(real)
+	if parent == "" || parent == real || strings.ContainsRune(parent, filepath.ListSeparator) {
+		return nil
+	}
+	return []string{"GIT_CEILING_DIRECTORIES=" + parent}
 }
 
 // RealPath resolves symlinks of p's longest existing ancestor (a deleted or

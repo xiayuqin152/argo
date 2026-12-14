@@ -12,8 +12,266 @@ export function toolArgs(text) {
 }
 const commandTools = ['bash', 'exec_command', 'commandexecution', 'shell', 'shell_command', '命令'];
 const isCommand = (key, args) => commandTools.includes(key) || key === 'exec' && !!(args.cmd || args.command);
-const isUserNoticeTool = (name, args) => (name === 'send_message_to_user_async' || name === 'functions.send_message_to_user_async')
+export function isUserNoticeToolName(name) {
+  return name === 'send_message_to_user_async' || name === 'functions.send_message_to_user_async';
+}
+const isUserNoticeTool = (name, args) => isUserNoticeToolName(name)
   && typeof args.message === 'string' && !!args.message.trim();
+
+export function extractTruncatedNoticeMessage(text) {
+  if (typeof text !== 'string') return '';
+  let i = 0;
+  const n = text.length;
+  const end = n > 0 && text[n - 1] === '…' ? n - 1 : n;
+  const atTruncEnd = () => i >= end;
+  const skipWS = () => {
+    while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n')) i++;
+  };
+  const isHex = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+  const hex4 = (pos) => {
+    if (pos + 4 > n) return -1;
+    let v = 0;
+    for (let k = 0; k < 4; k++) {
+      const c = text.charCodeAt(pos + k);
+      if (c >= 48 && c <= 57) v = (v << 4) | (c - 48);
+      else if (c >= 65 && c <= 70) v = (v << 4) | (c - 55);
+      else if (c >= 97 && c <= 102) v = (v << 4) | (c - 87);
+      else return -1;
+    }
+    return v;
+  };
+  const isTruncHexPrefix = (pos) => {
+    if (pos > end || end - pos >= 4) return false;
+    for (let k = pos; k < end; k++) {
+      if (!isHex(text.charCodeAt(k))) return false;
+    }
+    return true;
+  };
+  const isTruncLowSurrogateEscape = (pos) => {
+    if (pos > end || end - pos >= 6) return false;
+    return /^(?:\\(?:u(?:[dD](?:[c-fC-F][0-9a-fA-F]?)?)?)?)?$/.test(text.slice(pos, end));
+  };
+  const parseString = (allowTruncated) => {
+    if (i >= n || text[i] !== '"') return { ok: false, closed: false, value: '' };
+    i++;
+    let out = '';
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '"') {
+        i++;
+        return { ok: true, closed: true, value: out };
+      }
+      if (ch === '\\') {
+        if (i + 1 >= n) return allowTruncated ? { ok: true, closed: false, value: out } : { ok: false, closed: false, value: '' };
+        const esc = text[i + 1];
+        switch (esc) {
+          case '"': out += '"'; i += 2; break;
+          case '\\': out += '\\'; i += 2; break;
+          case '/': out += '/'; i += 2; break;
+          case 'b': out += '\b'; i += 2; break;
+          case 'f': out += '\f'; i += 2; break;
+          case 'n': out += '\n'; i += 2; break;
+          case 'r': out += '\r'; i += 2; break;
+          case 't': out += '\t'; i += 2; break;
+          case 'u': {
+            const code = hex4(i + 2);
+            if (code < 0) {
+              return allowTruncated && isTruncHexPrefix(i + 2)
+                ? { ok: true, closed: false, value: out }
+                : { ok: false, closed: false, value: '' };
+            }
+            if (code >= 0xD800 && code <= 0xDBFF) {
+              if (i + 12 <= n && text[i + 6] === '\\' && text[i + 7] === 'u') {
+                const low = hex4(i + 8);
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                  out += String.fromCharCode(code, low);
+                  i += 12;
+                  break;
+                }
+              }
+              return allowTruncated && isTruncLowSurrogateEscape(i + 6)
+                ? { ok: true, closed: false, value: out }
+                : { ok: false, closed: false, value: '' };
+            }
+            if (code >= 0xDC00 && code <= 0xDFFF) {
+              return { ok: false, closed: false, value: '' };
+            }
+            out += String.fromCharCode(code);
+            i += 6;
+            break;
+          }
+          default:
+            return allowTruncated && esc === '…' && i + 2 === n
+              ? { ok: true, closed: false, value: out }
+              : { ok: false, closed: false, value: '' };
+        }
+        continue;
+      }
+      const code = text.charCodeAt(i);
+      if (code < 0x20) {
+        return { ok: false, closed: false, value: '' };
+      }
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        if (i + 1 < n) {
+          const low = text.charCodeAt(i + 1);
+          if (low >= 0xDC00 && low <= 0xDFFF) {
+            out += text.slice(i, i + 2);
+            i += 2;
+            continue;
+          }
+        }
+        return allowTruncated && i + 1 === end
+          ? { ok: true, closed: false, value: out }
+          : { ok: false, closed: false, value: '' };
+      }
+      if (code >= 0xDC00 && code <= 0xDFFF) {
+        return { ok: false, closed: false, value: '' };
+      }
+      out += ch;
+      i++;
+    }
+    return allowTruncated ? { ok: true, closed: false, value: out } : { ok: false, closed: false, value: '' };
+  };
+  const numRe = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  const truncNumRe = /^-?(?:0|[1-9]\d*)(?:\.$|(?:\.\d+)?[eE][+-]?$)/;
+  const matchLiteral = (lit, allowTruncated) => {
+    if (text.startsWith(lit, i)) {
+      i += lit.length;
+      return 'ok';
+    }
+    if (allowTruncated && i < end && end - i < lit.length && lit.startsWith(text.slice(i, end))) {
+      i = n;
+      return 'truncated';
+    }
+    return null;
+  };
+  const skipValue = (depth, allowTruncated) => {
+    if (depth > 32) return 'error';
+    skipWS();
+    if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+    const ch = text[i];
+    if (ch === '"') {
+      const str = parseString(allowTruncated);
+      if (!str.ok) return 'error';
+      return str.closed ? 'ok' : 'truncated';
+    }
+    if (ch === '{') {
+      i++;
+      let first = true;
+      while (i < n) {
+        skipWS();
+        if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        if (text[i] === '}') { i++; return 'ok'; }
+        if (!first) {
+          if (text[i] !== ',') return 'error';
+          i++;
+          skipWS();
+          if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        }
+        first = false;
+        const k = parseString(allowTruncated);
+        if (!k.ok) return 'error';
+        if (!k.closed) return 'truncated';
+        skipWS();
+        if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        if (text[i] !== ':') return 'error';
+        i++;
+        const st = skipValue(depth + 1, allowTruncated);
+        if (st !== 'ok') return st;
+      }
+      return allowTruncated ? 'truncated' : 'error';
+    }
+    if (ch === '[') {
+      i++;
+      let first = true;
+      while (i < n) {
+        skipWS();
+        if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        if (text[i] === ']') { i++; return 'ok'; }
+        if (!first) {
+          if (text[i] !== ',') return 'error';
+          i++;
+          skipWS();
+          if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        }
+        first = false;
+        const st = skipValue(depth + 1, allowTruncated);
+        if (st !== 'ok') return st;
+      }
+      return allowTruncated ? 'truncated' : 'error';
+    }
+    const lit = matchLiteral('true', allowTruncated) || matchLiteral('false', allowTruncated) || matchLiteral('null', allowTruncated);
+    if (lit) return lit;
+    numRe.lastIndex = i;
+    const num = numRe.exec(text);
+    if (num) {
+      const next = i + num[0].length;
+      if (allowTruncated && next < end && (text[next] === '.' || text[next] === 'e' || text[next] === 'E')) {
+        if (truncNumRe.test(text.slice(i, end))) {
+          i = n;
+          return 'truncated';
+        }
+      }
+      i = next;
+      return 'ok';
+    }
+    if (allowTruncated && i + 1 === end && text[i] === '-') {
+      i = n;
+      return 'truncated';
+    }
+    return 'error';
+  };
+
+  skipWS();
+  if (i >= n || text[i] !== '{') return '';
+  i++;
+  let found = false;
+  let message = '';
+  let first = true;
+  while (i < n) {
+    skipWS();
+    if (atTruncEnd()) break;
+    if (text[i] === '}') {
+      i++;
+      skipWS();
+      if (!atTruncEnd()) return '';
+      break;
+    }
+    if (!first) {
+      if (text[i] !== ',') return '';
+      i++;
+      skipWS();
+      if (atTruncEnd()) break;
+    }
+    first = false;
+    if (text[i] !== '"') return '';
+    const key = parseString(found);
+    if (!key.ok) return '';
+    if (!key.closed) break;
+    skipWS();
+    if (atTruncEnd()) break;
+    if (text[i] !== ':') return '';
+    i++;
+    skipWS();
+    if (atTruncEnd()) break;
+    if (key.value === 'message') {
+      if (text[i] !== '"') return '';
+      const val = parseString(true);
+      if (!val.ok) return '';
+      if (!val.closed) {
+        if (!val.value.trim()) return '';
+        return val.value.endsWith('…') ? val.value : `${val.value}…`;
+      }
+      found = true;
+      message = val.value;
+    } else {
+      const st = skipValue(0, found);
+      if (st === 'error') return '';
+      if (st === 'truncated') break;
+    }
+  }
+  return found && message.trim() ? message : '';
+}
 function outputOf(it, result, key, args) {
   const userNotice = isUserNoticeTool(it.name, args);
   const raw = userNotice && result && !result.output && result.text ? result.text : result?.output ?? result?.text ?? it.output ?? '';
@@ -88,7 +346,15 @@ function searchCount(info, args) {
   else if ((args.output_mode === 'content' || args.output_mode === 'files_with_matches') && info.output.trim()) info.label += `（${info.output.trim().split('\n').length} 项）`;
 }
 export function toolPresentation(it, result) {
-  const a = toolArgs(it.text), name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
+  let a = toolArgs(it.text);
+  const name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
+  const textTruncated = Array.isArray(it.truncatedFields)
+    ? it.truncatedFields.includes('text')
+    : it.truncated === true;
+  if (isUserNoticeToolName(it.name) && !isUserNoticeTool(it.name, a) && textTruncated) {
+    const message = extractTruncatedNoticeMessage(it.text);
+    if (message.trim()) a = { message };
+  }
   const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.completed === true || it.output !== undefined || it.exit !== undefined };
   const resultImages = tagItemImages(result?.images, result?.id, result?.offset);
   if (resultImages) info.images = resultImages;
@@ -229,9 +495,18 @@ export function cleanCompactSummary(text) {
   return kept.join('\n').trim();
 }
 
-function nextNonResult(rows, from) {
+const isBareCompactEvent = (row) => row?.type === 'event' && row.name === 'compact'
+  && !row.failed && String(row.text || '').trim() === '已压缩上下文';
+function compactEventsClose(a, b) {
+  const ta = a?.at ? Date.parse(a.at) : NaN;
+  const tb = b?.at ? Date.parse(b.at) : NaN;
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return true;
+  return Math.abs(tb - ta) <= 5000;
+}
+
+function nextNonResult(rows, from, skipped) {
   let j = from;
-  while (j < rows.length && rows[j].type === 'result') j++;
+  while (j < rows.length && (rows[j].type === 'result' || skipped?.has(rows[j]))) j++;
   return j < rows.length ? j : -1;
 }
 
@@ -303,11 +578,19 @@ export function projectChat(rows, previous) {
       let compactBlock = it.name === 'compact' ? it : null;
       let compactOut = null;
       if (it.name === 'compact') {
-        const j = nextNonResult(rows, i + 1);
+        if (isBareCompactEvent(it)) {
+          let next = nextNonResult(rows, i + 1, commandPairs.completed);
+          while (next >= 0 && isBareCompactEvent(rows[next]) && compactEventsClose(it, rows[next])) {
+            run.push(rows[next]);
+            i = next;
+            next = nextNonResult(rows, i + 1, commandPairs.completed);
+          }
+        }
+        const j = nextNonResult(rows, i + 1, commandPairs.completed);
         if (j >= 0 && rows[j].type === 'event') {
           if (rows[j].name === 'command' && !rows[j].failed && isCompactCommandText(rows[j].text)
             && !/^已自动压缩/.test(String(it.text || '').trim())) {
-            const k = nextNonResult(rows, j + 1);
+            const k = nextNonResult(rows, j + 1, commandPairs.completed);
             if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'command_output') {
               if (!rows[k].failed) {
                 run.push(rows[j]);
@@ -329,19 +612,19 @@ export function projectChat(rows, previous) {
           }
         }
       } else if (it.name === 'command') {
-        const j = nextNonResult(rows, i + 1);
+        const j = nextNonResult(rows, i + 1, commandPairs.completed);
         if (!it.failed && isCompactCommandText(it.text) && j >= 0 && rows[j].type === 'event' && rows[j].name === 'compact') {
           compactBlock = rows[j];
           run.push(rows[j]);
           i = j;
-          const k = nextNonResult(rows, j + 1);
+          const k = nextNonResult(rows, j + 1, commandPairs.completed);
           if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'command_output' && !rows[k].failed && isCompactOutputText(rows[k].text)) {
             run.push(rows[k]);
             compactOut = rows[k];
             i = k;
           }
         } else if (!it.failed && isCompactCommandText(it.text) && j >= 0 && rows[j].type === 'event' && rows[j].name === 'command_output' && !rows[j].failed && isCompactOutputText(rows[j].text)) {
-          const k = nextNonResult(rows, j + 1);
+          const k = nextNonResult(rows, j + 1, commandPairs.completed);
           if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'compact') {
             compactBlock = rows[k];
             compactOut = rows[j];
@@ -378,7 +661,7 @@ export function projectChat(rows, previous) {
           ...(summary ? { summary } : {}),
           failed: !!anchor.failed,
           offset: anchor.offset,
-          at: compactOut?.at || anchor.at || run[0].at || '',
+          at: compactOut?.at || anchor.at || run.at(-1).at || run[0].at || '',
           mergedIds: run.map((b) => b.id),
         };
       } else if (run.length === 2) {
@@ -420,7 +703,7 @@ export function projectChat(rows, previous) {
       if (numericOffset) {
         let j = i + 1;
         while (j < rows.length) {
-          if (rows[j].type === 'result') { j++; continue; }
+          if (rows[j].type === 'result' || commandPairs.completed.has(rows[j])) { j++; continue; }
           if (rows[j].type === 'message' && rows[j].role === 'user' && rows[j].offset === it.offset) {
             run.push(rows[j]);
             i = j;

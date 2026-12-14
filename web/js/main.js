@@ -1386,6 +1386,9 @@ bus.on('settings-visibility', (open) => {
   if (open) { if (typeof syncCenterReveal === 'function') syncCenterReveal(); }
   else { applyLayout(); requestAnimationFrame(() => term.refitAll()); }
 });
+bus.on('overview-visibility', (open) => {
+  if (!open) term.revealVisibleChats?.();
+});
 settings.initSettings(settingsEl);
 // UX-C03 「回到上一个终端」: one key jumps between the two terminals focused
 // last, like tmux last-pane, across contexts and workspaces. Another workspace
@@ -1566,7 +1569,7 @@ const attentionIO = {
     if (!await agents.refreshWs(ws, undefined, hostID)) throw new Error('Agent 列表尚未读取成功，请重试');
     return app.agentsByWs.bound(hostID).get(ws);
   },
-  focusTerminal: (id, opts) => term.openTerminal(id, opts), openDrawer: agents.openDrawer, openRace: openRaceCompare,
+  focusTerminal: (id, opts) => term.openTerminal(id, { revealLatest: true, ...opts }), openDrawer: agents.openDrawer, openRace: openRaceCompare,
   openFork: (target, opts) => openForkDialog(target.run, { mode: 'handoff', target, ...opts }),
   showTab: (tab, run, opts) => browser.showTab(tab, { run, ...opts }),
   attachBackground: attachBackgroundSession,
@@ -1725,19 +1728,19 @@ async function openAgentCard(a, stale = () => false, intent = beginNavigation())
       toast('这个 Agent 所在的工作区已经不存在了', 'warn');
       return false;
     }
-    return a.terminal ? term.openTerminal(a.terminal, { hostID, ws: a.ws || app.wsId, valid, intent }) : false;
+    return a.terminal ? term.openTerminal(a.terminal, { hostID, ws: a.ws || app.wsId, valid, intent, revealLatest: true }) : false;
   }
   const ws = a.ws || app.wsId;
   if (ws !== app.wsId && !app.workspaces.some((w) => w.id === ws)) { toast('这个 Agent 所在的工作区已经不存在了', 'warn'); return false; }
   const nav = switchWorkspace(ws, a.context || null, { intent, valid });
   // N4 (as the sidebar's Agent row): a revisited workspace is drawn from its
   // live panes before the list read ends; its terminal takes the keyboard now.
-  const early = app.wsId === ws && term.workspaceSettling() && term.focusTerminal(a.terminal, { intent, valid });
+  const early = app.wsId === ws && term.workspaceSettling() && term.focusTerminal(a.terminal, { intent, valid, revealLatest: true });
   const ui = app.ui, ctx = app.ui.ctx;
   await nav;
   if (!valid() || !sameHostID(hostID, activeHostID()) || app.wsId !== ws || app.ui !== ui || app.ui.ctx !== ctx) return false;
   if (early) return true;
-  return term.openTerminal(a.terminal, { hostID, ws, valid, intent });
+  return term.openTerminal(a.terminal, { hostID, ws, valid, intent, revealLatest: true });
 }
 overview.initOverview({ host: center, pick: (a) => openAgentCard(a), pickWorkspace: async (ws) => { await openWorkspace(ws.id, null, ws.hostID || activeHostID(), { focus: true }); return true; }, mr: overviewMrSource });
 // feat/activity-timeline: 时间线点回会话复用总览卡片的导航，点回文件先切工作区；按需加载。

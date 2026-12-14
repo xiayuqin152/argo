@@ -36,13 +36,15 @@ function markdownImageNode(n, options) {
       else open(info);
     },
   }, img);
+  const settle = typeof options?.onImageSettle === 'function' ? () => options.onImageSettle(btn) : null;
   const onFail = () => {
     btn.classList.add('chat-image-failed');
     btn.title = '图片无法读取或已过期';
     btn.setAttribute('aria-label', '图片无法读取或已过期');
     btn.replaceChildren(h('span.chat-image-failed-icon', icon('image')));
+    settle?.();
   };
-  if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, url, onFail);
+  if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, url, onFail, settle);
   else img.addEventListener('error', onFail, { once: true });
   return btn;
 }

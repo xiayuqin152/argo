@@ -257,6 +257,7 @@ export function closeOverview({ restore = true } = {}) {
   launching = false;
   overlay.hidden = true;
   document.removeEventListener('keydown', onKey, true);
+  bus.emit('overview-visibility', false);
   const prev = prevFocus, target = prevTarget;
   prevFocus = prevTarget = null;
   if (restore && (had || document.activeElement === document.body)) restoreFocus(prev, target);

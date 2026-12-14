@@ -1514,6 +1514,9 @@ type codexIndexWire struct {
 	Type      string         `json:"type"`
 	Timestamp string         `json:"timestamp"`
 	Payload   sessionRawJSON `json:"payload"`
+	Metadata  struct {
+		CompactionOutput bool `json:"compaction_output"`
+	} `json:"metadata"`
 }
 
 func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks []indexTextBlock, fallback bool) {
@@ -1858,6 +1861,16 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		return true
 
 	case "response_item":
+		if w.Metadata.CompactionOutput {
+			stamp := parseTimestamp(w.Timestamp)
+			if stamp.After(st.Updated) {
+				st.Updated = stamp
+			}
+			if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+				st.Created = stamp
+			}
+			return true
+		}
 		var p struct {
 			Type    string         `json:"type"`
 			Role    string         `json:"role"`
@@ -2178,6 +2191,9 @@ func parseCodex(st *fileState, o map[string]any) {
 		}
 		st.Root = parent == ""
 	case "response_item":
+		if obj(o["metadata"])["compaction_output"] == true {
+			return
+		}
 		if str(p["type"]) != "message" {
 			return
 		}

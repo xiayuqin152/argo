@@ -3,6 +3,7 @@ package ptyd
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"math/rand"
 	"net"
 	"os"
@@ -297,6 +298,453 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") >= 1 })
 }
 
+// A finite burst slightly over flowHigh followed by idle stdin wait must not
+// deadlock the PTY in TCOOFF when readLoop is already blocked in sess.Read
+// before writeClient pauses output: the pause timer must stall the
+// unacknowledged client and issue TCOON after flowStall.
+func TestFiniteBurstThenIdleUnpausesAfterFlowStall(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	cwd := shortTemp(t)
+	marker := filepath.Join(cwd, "done")
+	burst := flowHigh + 16<<10
+	info, err := c.Create(CreateSpec{
+		CWD: cwd,
+		Command: []string{
+			"/bin/sh", "-c",
+			"stty -echo; read go; head -c " + strconv.Itoa(burst) + " /dev/zero | tr '\\0' z; read line; echo GOT:$line; touch done; sleep 60",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tp := newTap(s, false)
+	time.Sleep(200 * time.Millisecond)
+
+	start := time.Now()
+	if err := c.Input(info.ID, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the unacknowledged client receives at least flowHigh bytes
+	// and blocks, triggering syncOutputPaused() -> TCOOFF.
+	tp.wait(t, "unacked burst reached flowHigh", 5*time.Second, func() bool {
+		return tp.total >= int64(flowHigh)
+	})
+	// Allow readLoop to finish draining the finite burst and sit idle in
+	// sess.Read while outputPaused is true (TCOOFF).
+	time.Sleep(300 * time.Millisecond)
+	tp.mu.Lock()
+	got := tp.total
+	tp.mu.Unlock()
+	if got > int64(flowHigh+frameMax) {
+		t.Fatalf("%d bytes sent without acknowledgement", got)
+	}
+
+	// Send stdin while the sole flow client stays open and unacknowledged.
+	if err := c.Input(info.ID, []byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("program was not held back by TCOOFF before flowStall")
+	}
+
+	// After flowStall, output must unpause automatically (TCOON) so the program
+	// processes "hello\n", writes GOT:hello, and creates the done marker without
+	// closing the stalled client.
+	deadline := start.Add(flowStall + 4*time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("PTY stayed deadlocked in TCOOFF for %v after finite burst + stdin", time.Since(start))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if d := time.Since(start); d < flowStall-time.Second {
+		t.Fatalf("resumed too early after %v (want >= %v)", d, flowStall-time.Second)
+	}
+	// Confirm the output written after TCOON reached ptyd's replay while the
+	// stalled client remained attached and unacknowledged.
+	obs, _, err := c.Attach(info.ID)
+	if err != nil {
+		t.Fatalf("observer attach: %v", err)
+	}
+	defer obs.Close()
+	readUntil(t, obs, "GOT:hello")
+}
+
+type pauseRecordSession struct {
+	pipeSession
+	mu      sync.Mutex
+	events  []bool
+	onPause func(bool)
+}
+
+func (p *pauseRecordSession) SetOutputPaused(paused bool) {
+	p.mu.Lock()
+	p.events = append(p.events, paused)
+	cb := p.onPause
+	p.mu.Unlock()
+	if cb != nil {
+		cb(paused)
+	}
+}
+
+func (p *pauseRecordSession) snapshot() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]bool(nil), p.events...)
+}
+
+func TestPauseTimerGenerationAndCleanup(t *testing.T) {
+	t.Parallel()
+	newFixture := func() (*terminal, *client, *pauseRecordSession) {
+		sess := &pauseRecordSession{}
+		c := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term := &terminal{
+			sess:    sess,
+			replay:  newRing(ReplaySize),
+			vt:      newVT(),
+			clients: map[*client]struct{}{c: {}},
+			meta:    Info{Alive: true},
+		}
+		term.cond = sync.NewCond(&term.mu)
+		return term, c, sess
+	}
+
+	// 1. Pause -> stale gen ignored -> current gen stalls client and wakes reader.
+	term, c, sess := newFixture()
+	term.syncOutputPaused()
+	term.pauseMu.Lock()
+	gen1 := term.pauseGen
+	timer1 := term.pauseTimer
+	term.pauseMu.Unlock()
+	if !term.outputPaused.Load() || gen1 != 1 || timer1 == nil {
+		t.Fatalf("initial pause: paused=%v gen=%d timer=%v", term.outputPaused.Load(), gen1, timer1)
+	}
+	// Idempotent sync while already paused keeps the same generation.
+	term.syncOutputPaused()
+	term.pauseMu.Lock()
+	if term.pauseGen != gen1 {
+		t.Fatalf("idempotent sync bumped pauseGen to %d", term.pauseGen)
+	}
+	term.pauseMu.Unlock()
+
+	// Ack unblocks client and clears pauseTimer.
+	term.ack(c, flowHigh)
+	term.pauseMu.Lock()
+	if term.outputPaused.Load() || term.pauseTimer != nil {
+		t.Fatalf("after ack: paused=%v timer=%v", term.outputPaused.Load(), term.pauseTimer)
+	}
+	term.pauseMu.Unlock()
+
+	// Re-block and start generation 2; firing stale gen1 must be a no-op.
+	term.mu.Lock()
+	c.blocked = true
+	c.unacked = flowHigh
+	readerNotify := term.ensureReaderNotifyLocked()
+	term.readerWaiting = true
+	term.mu.Unlock()
+	term.syncOutputPaused()
+	term.pauseMu.Lock()
+	gen2 := term.pauseGen
+	term.pauseMu.Unlock()
+	if gen2 != 2 {
+		t.Fatalf("second pause gen=%d, want 2", gen2)
+	}
+
+	term.stallPausedClients(gen1)
+	term.mu.Lock()
+	stalledAfterOld := c.stalled
+	term.mu.Unlock()
+	if !term.outputPaused.Load() || stalledAfterOld {
+		t.Fatalf("stale gen1 mutated active gen2: paused=%v stalled=%v", term.outputPaused.Load(), stalledAfterOld)
+	}
+
+	// Firing current gen2 stalls client, wakes waiting reader, clears timer, unpauses.
+	term.stallPausedClients(gen2)
+	term.mu.Lock()
+	stalledAfterCur := c.stalled
+	term.mu.Unlock()
+	term.pauseMu.Lock()
+	timerAfterCur := term.pauseTimer
+	term.pauseMu.Unlock()
+	if term.outputPaused.Load() || !stalledAfterCur || timerAfterCur != nil {
+		t.Fatalf("after gen2 stall: paused=%v stalled=%v timer=%v", term.outputPaused.Load(), stalledAfterCur, timerAfterCur)
+	}
+	select {
+	case <-readerNotify:
+	default:
+		t.Fatal("stallPausedClients did not wake waiting reader")
+	}
+	if got := sess.snapshot(); len(got) != 4 || !got[0] || got[1] || !got[2] || got[3] {
+		t.Fatalf("SetOutputPaused sequence = %v, want [true false true false]", got)
+	}
+
+	// 2. Cleanup paths (detach, finishOutput, close) stop pauseTimer and prevent re-arming.
+	for _, tc := range []struct {
+		name    string
+		cleanup func(term *terminal, c *client)
+	}{
+		{"detach", func(term *terminal, c *client) { term.detach(c) }},
+		{"finishOutput", func(term *terminal, _ *client) { term.finishOutput(io.EOF) }},
+		{"close", func(term *terminal, _ *client) { term.close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term, c, sess := newFixture()
+			term.syncOutputPaused()
+			if !term.outputPaused.Load() {
+				t.Fatal("expected outputPaused before cleanup")
+			}
+			tc.cleanup(term, c)
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			if term.outputPaused.Load() || timer != nil {
+				t.Fatalf("%s left pause active: paused=%v timer=%v", tc.name, term.outputPaused.Load(), timer)
+			}
+			// Subsequent sync must not re-arm the pause timer.
+			term.syncOutputPaused()
+			term.pauseMu.Lock()
+			timer = term.pauseTimer
+			term.pauseMu.Unlock()
+			if term.outputPaused.Load() || timer != nil {
+				t.Fatalf("%s allowed re-arming pause timer: paused=%v timer=%v", tc.name, term.outputPaused.Load(), timer)
+			}
+			if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+				t.Fatalf("%s SetOutputPaused sequence = %v, want [true false]", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestPauseTimerSyncOutputPausedLinearized(t *testing.T) {
+	t.Parallel()
+
+	t.Run("attach observes outputPaused stored under mu before SetOutputPaused completes", func(t *testing.T) {
+		pauseEntered := make(chan struct{})
+		releasePause := make(chan struct{})
+		var pauseOnce sync.Once
+		var pausedDuringCallback bool
+		sess := &pauseRecordSession{}
+		c1 := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term := &terminal{
+			sess:    sess,
+			replay:  newRing(ReplaySize),
+			vt:      newVT(),
+			clients: map[*client]struct{}{c1: {}},
+			meta:    Info{ID: "synthetic-term", Alive: true, Cols: 80, Rows: 24},
+		}
+		term.cond = sync.NewCond(&term.mu)
+		defer term.close()
+		sess.onPause = func(paused bool) {
+			if paused {
+				pauseOnce.Do(func() {
+					term.mu.Lock()
+					pausedDuringCallback = term.outputPaused.Load()
+					term.mu.Unlock()
+					close(pauseEntered)
+					<-releasePause
+				})
+			}
+		}
+
+		syncDone := make(chan struct{})
+		go func() {
+			defer close(syncDone)
+			term.syncOutputPaused()
+		}()
+		<-pauseEntered
+		if !pausedDuringCallback {
+			close(releasePause)
+			t.Fatal("outputPaused was not true under term.mu when SetOutputPaused(true) ran")
+		}
+
+		s := &Server{terms: map[string]*terminal{"synthetic-term": term}}
+		serverConn, viewerConn := net.Pipe()
+		deadline := time.Now().Add(5 * time.Second)
+		serverConn.SetDeadline(deadline)
+		viewerConn.SetDeadline(deadline)
+		attachDone := make(chan struct{})
+		since := int64(0)
+		go func() {
+			defer close(attachDone)
+			s.attach(serverConn, Request{ID: "synthetic-term", Flow: true, Since: &since})
+		}()
+		defer func() {
+			viewerConn.Close()
+			serverConn.Close()
+			select {
+			case <-attachDone:
+			case <-time.After(5 * time.Second):
+				t.Error("attach did not exit after closing fixture pipe")
+			}
+		}()
+
+		// Wait until attach has added the new active flow client under term.mu
+		// and observed outputPaused == true before blocking on pauseMu.
+		for waitDeadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			term.mu.Lock()
+			nClients := len(term.clients)
+			term.mu.Unlock()
+			if nClients == 2 {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				close(releasePause)
+				t.Fatal("attach did not register second client under term.mu")
+			}
+		}
+
+		close(releasePause)
+		<-syncDone
+
+		var resp Response
+		if err := readJSON(viewerConn, &resp); err != nil || !resp.OK {
+			t.Fatalf("attach response: %+v, %v", resp, err)
+		}
+		var snap Event
+		if err := readJSON(viewerConn, &snap); err != nil || snap.Type != "snapshot" {
+			t.Fatalf("attach snapshot: %+v, %v", snap, err)
+		}
+
+		term.pauseMu.Lock()
+		timer := term.pauseTimer
+		term.pauseMu.Unlock()
+		if term.outputPaused.Load() || timer != nil {
+			t.Fatalf("output remained paused after concurrent attach: paused=%v timer=%v", term.outputPaused.Load(), timer)
+		}
+		if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("SetOutputPaused sequence = %v, want [true false]", got)
+		}
+	})
+
+	t.Run("stallPausedClients stores false under mu before SetOutputPaused", func(t *testing.T) {
+		sess := &pauseRecordSession{}
+		c1 := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term := &terminal{
+			sess:    sess,
+			replay:  newRing(ReplaySize),
+			vt:      newVT(),
+			clients: map[*client]struct{}{c1: {}},
+			meta:    Info{ID: "synthetic-stall", Alive: true, Cols: 80, Rows: 24},
+		}
+		term.cond = sync.NewCond(&term.mu)
+		defer term.close()
+
+		term.syncOutputPaused()
+		term.pauseMu.Lock()
+		gen := term.pauseGen
+		term.pauseMu.Unlock()
+
+		pausedUnderMu := true
+		sess.onPause = func(paused bool) {
+			if !paused {
+				term.mu.Lock()
+				pausedUnderMu = term.outputPaused.Load()
+				term.mu.Unlock()
+			}
+		}
+
+		term.stallPausedClients(gen)
+		if pausedUnderMu {
+			t.Fatal("stallPausedClients left outputPaused true under term.mu when SetOutputPaused(false) ran")
+		}
+		term.mu.Lock()
+		stalled := c1.stalled
+		term.mu.Unlock()
+		term.pauseMu.Lock()
+		timer := term.pauseTimer
+		term.pauseMu.Unlock()
+		if !stalled || term.outputPaused.Load() || timer != nil {
+			t.Fatalf("after stallPausedClients: stalled=%v paused=%v timer=%v", stalled, term.outputPaused.Load(), timer)
+		}
+		if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("SetOutputPaused sequence = %v, want [true false]", got)
+		}
+	})
+
+	t.Run("concurrent syncOutputPaused and attach never leave PTY paused", func(t *testing.T) {
+		const iters = 200
+		for i := 0; i < iters; i++ {
+			sess := &pauseRecordSession{}
+			c1 := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+			term := &terminal{
+				sess:    sess,
+				replay:  newRing(ReplaySize),
+				vt:      newVT(),
+				clients: map[*client]struct{}{c1: {}},
+				meta:    Info{ID: "synthetic-race", Alive: true, Cols: 80, Rows: 24},
+			}
+			term.cond = sync.NewCond(&term.mu)
+			s := &Server{terms: map[string]*terminal{"synthetic-race": term}}
+
+			serverConn, viewerConn := net.Pipe()
+			deadline := time.Now().Add(5 * time.Second)
+			serverConn.SetDeadline(deadline)
+			viewerConn.SetDeadline(deadline)
+			since := int64(0)
+
+			start := make(chan struct{})
+			syncDone := make(chan struct{})
+			attachDone := make(chan struct{})
+			go func() {
+				defer close(syncDone)
+				<-start
+				term.syncOutputPaused()
+			}()
+			go func() {
+				defer close(attachDone)
+				<-start
+				s.attach(serverConn, Request{ID: "synthetic-race", Flow: true, Since: &since})
+			}()
+			close(start)
+
+			var resp Response
+			if err := readJSON(viewerConn, &resp); err != nil || !resp.OK {
+				term.close()
+				viewerConn.Close()
+				serverConn.Close()
+				<-syncDone
+				<-attachDone
+				t.Fatalf("iter %d attach response: %+v, %v", i, resp, err)
+			}
+			var snap Event
+			if err := readJSON(viewerConn, &snap); err != nil || snap.Type != "snapshot" {
+				term.close()
+				viewerConn.Close()
+				serverConn.Close()
+				<-syncDone
+				<-attachDone
+				t.Fatalf("iter %d attach snapshot: %+v, %v", i, snap, err)
+			}
+			<-syncDone
+
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			paused := term.outputPaused.Load()
+			events := sess.snapshot()
+
+			term.close()
+			viewerConn.Close()
+			serverConn.Close()
+			<-attachDone
+
+			if paused || timer != nil || (len(events) > 0 && events[len(events)-1]) {
+				t.Fatalf("iter %d left PTY paused after concurrent attach: paused=%v timer=%v events=%v", i, paused, timer, events)
+			}
+		}
+	})
+}
+
 // Output written in many small pieces arrives merged.
 func TestSmallWritesAreMergedIntoFrames(t *testing.T) {
 	t.Parallel()
@@ -341,7 +789,7 @@ printf 'main-screen-line\n'
 read a
 printf '\033[?1049h\033[?2004h\033[?1h\033[?1000h\033[?1006h\033[?25l'
 L=$(printf '中文\033[31mred\033[0m😀 %0500d' 0)
-yes "$L" | head -n ` + strconv.Itoa(ReplaySize/400+1000) + `
+yes "$L" | head -n `+strconv.Itoa(ReplaySize/400+1000)+`
 printf 'VIM-SCREEN-READY\n'
 read b
 printf '\033[?1049l\033[?2004l\033[?1l\033[?1000l\033[?1006l\033[?25h'

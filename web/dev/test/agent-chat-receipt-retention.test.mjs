@@ -168,3 +168,41 @@ test('event offset keys and compact slash replay remain protected at the same bo
   for (let i = 0; i < 19; i++) assert.equal(claimed.has(`${i}:old-${i}`), false);
   assert.equal(Object.getOwnPropertySymbols(claimed).length, 0);
 });
+
+test('Bug 04 retention: strict residuals survive replay without cross-clearing whitespace-distinct receipts', () => {
+  const claimed = new Map();
+  const rSpace = receipt('r-space', "打印字符串 'A B'", 300, { kind: 'steered', status: 'steered' });
+  const rCompact = receipt('r-compact', "打印字符串 'AB'", 300, { kind: 'steered', status: 'steered' });
+  const echoAB = row("打印字符串 'AB'", 300, 'native-ab');
+
+  // First poll: only 'AB' clears; 'A B' remains pending and echo is fully claimed.
+  let res = reconcileChatReceipts([rSpace, rCompact], [echoAB], options(claimed));
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.remaining.map((it) => it.id), ['r-space']);
+  assert.equal(claimed.get('300:native-ab'), '');
+
+  // Replay with same echo keeps 'A B' pending.
+  res = reconcileChatReceipts(res.remaining, [echoAB], options(claimed));
+  assert.equal(res.changed, false);
+  assert.deepEqual(res.remaining.map((it) => it.id), ['r-space']);
+
+  // Distinct echo with double space vs single space preserves strict tiering across replay.
+  const rDouble = receipt('r-double', "打印字符串 'A  B'", 300);
+  const echoSingle = row("打印字符串 'A B'", 301, 'native-single');
+  res = reconcileChatReceipts([rDouble, ...res.remaining], [echoAB, echoSingle], options(claimed));
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.remaining.map((it) => it.id), ['r-double']);
+
+  // Merged echo retains strict NUL-separated residuals in claimed map across polls.
+  const mergedClaimed = new Map();
+  const m1 = receipt('m1', 'middle123', 400);
+  const mStitch = receipt('m-stitch', 'aaaa bbbb', 400);
+  const mLeft = receipt('m-left', 'aaaa', 400);
+  const mergedRow = row('aaaa middle123 bbbb', 400, 'native-mid');
+  let mRes = reconcileChatReceipts([m1, mStitch], [mergedRow], options(mergedClaimed));
+  assert.deepEqual(mRes.remaining.map((it) => it.id), ['m-stitch']);
+  assert.equal(mergedClaimed.get('400:native-mid'), 'aaaa\u0000bbbb');
+  mRes = reconcileChatReceipts([mStitch, mLeft], [mergedRow], options(mergedClaimed));
+  assert.deepEqual(mRes.remaining.map((it) => it.id), ['m-stitch']);
+  assert.equal(mergedClaimed.get('400:native-mid'), 'bbbb');
+});

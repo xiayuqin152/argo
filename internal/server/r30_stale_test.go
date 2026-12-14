@@ -386,7 +386,9 @@ func TestR30AwaitingViewerQueueingAndStartingSelfHeal(t *testing.T) {
 		return
 	}
 	stubScreen(t, idleScreen, nil)
-	e := newEnvWith(t, fastTiming())
+	timing := fastTiming()
+	timing.QueueEvery = time.Hour
+	e := newEnvWith(t, timing)
 	fakeAgent(t, e)
 	root, _ := e.repos()
 	ws := e.workspace(root)
@@ -638,16 +640,18 @@ func TestR30StaleErrorChatAutoResume(t *testing.T) {
 	sendHook(t, map[string]any{"hook_event_name": "StopFailure", "session_id": session, "error": "rate_limit", "last_assistant_message": "429"})
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Error })
 
-	// Non-chat sources ("ios", "composer") still queue on state.Error.
-	var iosRes DeliverResult
+	// Non-chat sources ("composer") still queue on state.Error; interactive chat
+	// sources ("chat", "ios") resume on a clean idle prompt (see also
+	// TestMobileIOSErrorAutoResumeAtIdlePrompt).
+	var composerRes DeliverResult
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
-		"text": "from ios", "submit": true, "when": "auto", "source": "ios",
-	}, &iosRes)
-	if iosRes.Delivered || iosRes.Item == nil {
-		t.Fatalf("ios auto on state.Error = %+v, want queued", iosRes)
+		"text": "from composer", "submit": true, "when": "auto", "source": "composer",
+	}, &composerRes)
+	if composerRes.Delivered || composerRes.Item == nil {
+		t.Fatalf("composer auto on state.Error = %+v, want queued", composerRes)
 	}
-	// Withdraw ios item so queue is empty for interactive Chat UI test.
-	e.api(http.MethodDelete, "/api/agents/"+run+"/queue/"+iosRes.Item.ID, nil, nil)
+	// Withdraw composer item so queue is empty for interactive Chat UI test.
+	e.api(http.MethodDelete, "/api/agents/"+run+"/queue/"+composerRes.Item.ID, nil, nil)
 
 	// Interactive Chat UI send with dialog on screen still queues instead of writing into dialog.
 	stubScreen(t, ptyd.Screen{Lines: []string{"❯ ", "Do you want to proceed?", "❯ 1. Yes", "  2. No"}, CursorX: 0, CursorY: 2}, nil)

@@ -1002,3 +1002,108 @@ func TestQueueCodexApprovalModePasteAttachmentUsesScreenEvidence(t *testing.T) {
 		t.Fatalf("paste-image with unreadable Codex screen should queue: %+v", res)
 	}
 }
+
+// Boundary A: during an unanswered Codex request_user_input_async question, a
+// message scheduled far in the future must not block an immediate ordinary Chat
+// Enter from handing off to Codex's native queue; an already-due scheduled item
+// must still promote ahead of the new Chat message to preserve strict FIFO order.
+func TestQueueAsyncChatFutureAndDueScheduled(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+
+	t.Run("future scheduled does not block immediate chat", func(t *testing.T) {
+		c := startCodexAgent(t, true)
+		c.working()
+		c.ask()
+		c.waitState("waiting")
+
+		futureAt := time.Now().Add(24 * time.Hour).UTC()
+		sched := c.post(map[string]any{
+			"text":      "synthetic future task",
+			"submit":    true,
+			"source":    "chat",
+			"notBefore": futureAt.Format(time.RFC3339Nano),
+		})
+		if sched.Delivered || sched.Item == nil || len(sched.Queue.Later) != 1 || len(sched.Queue.Items) != 0 {
+			t.Fatalf("schedule 24h ahead: %+v", sched)
+		}
+
+		chat := c.post(map[string]any{
+			"text":   "synthetic immediate chat",
+			"submit": true,
+			"source": "chat",
+			"when":   "auto",
+		})
+		if chat.Delivered || chat.Steered || chat.Item == nil || !chat.Item.nativeAccepted() || pendingCount(chat.Queue.Items) != 0 || len(chat.Queue.Later) != 1 {
+			t.Fatalf("future scheduled message blocked immediate async chat: %+v", chat)
+		}
+		c.waitNative("synthetic immediate chat")
+		time.Sleep(100 * time.Millisecond)
+		if calls := c.nativeCalls(); len(calls) != 1 {
+			t.Fatalf("native calls = %q, want only immediate chat", calls)
+		}
+		if got := c.ptyInput(); got != "" {
+			t.Fatalf("PTY received %q, want nothing", got)
+		}
+	})
+
+	t.Run("already due scheduled prevents jumping ahead", func(t *testing.T) {
+		c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+		c.working()
+		c.ask()
+		c.waitState("waiting")
+
+		dueItem := queueItem{
+			ID:        "due-sched-fifo",
+			Text:      "synthetic already due task",
+			Submit:    true,
+			Source:    "composer",
+			Created:   time.Now().Add(-2 * time.Minute).UTC(),
+			NotBefore: time.Now().Add(-time.Minute).UTC(),
+		}
+		q, err := c.e.s.queue.get(c.run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.mu.Lock()
+		q.later = []queueItem{dueItem}
+		if err := q.saveLater(c.run); err != nil {
+			q.mu.Unlock()
+			t.Fatal(err)
+		}
+		q.mu.Unlock()
+		c.e.s.queue.release(c.run, q)
+
+		chat := c.post(map[string]any{
+			"text":   "synthetic chat after due",
+			"submit": true,
+			"source": "chat",
+			"when":   "auto",
+		})
+		if chat.Delivered || chat.Steered || chat.Item == nil || chat.Item.Native != nil {
+			t.Fatalf("chat jumped ahead of already-due scheduled item: %+v", chat)
+		}
+		if len(chat.Queue.Later) != 0 || len(chat.Queue.Items) != 2 || chat.Queue.Items[0].ID != dueItem.ID || chat.Queue.Items[1].ID != chat.Item.ID {
+			t.Fatalf("FIFO order violated: items=%+v later=%+v", chat.Queue.Items, chat.Queue.Later)
+		}
+		if calls := c.nativeCalls(); len(calls) != 0 || c.ptyInput() != "" {
+			t.Fatalf("delivered while waiting behind due item: native=%q pty=%q", calls, c.ptyInput())
+		}
+
+		// Once the async question is answered, both deliver natively in exact FIFO order.
+		c.record("response_item", map[string]any{"type": "message", "role": "user", "content": []any{
+			map[string]any{"type": "input_text", "text": "<send_user_message_question_reply>synthetic answer</send_user_message_question_reply>"},
+		}})
+		c.waitState("working")
+		c.e.s.queue.deliverAll()
+		c.waitNative("synthetic chat after due")
+		calls := c.nativeCalls()
+		if len(calls) != 2 || !strings.Contains(calls[0], dueItem.Text) || !strings.Contains(calls[1], "synthetic chat after due") {
+			t.Fatalf("native delivery order = %q, want due item before chat", calls)
+		}
+		if got := c.ptyInput(); got != "" {
+			t.Fatalf("PTY received %q, want nothing", got)
+		}
+	})
+}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
@@ -773,5 +774,93 @@ func TestTerminalChatCachesUnmanagedResolutionAndRefreshesOnFallback(t *testing.
 	e.api(http.MethodGet, "/api/terminals/"+shell.ID+"/chat", nil, &waitingResp)
 	if waitingResp["waiting"] == nil || liveCalls.Load() != 5 {
 		t.Fatalf("unbound terminal did not refresh live: resp=%+v live=%d", waitingResp, liveCalls.Load())
+	}
+}
+
+func TestTerminalChatCodexTranscriptFallbackOrdering(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	codexHome := filepath.Join(tmp, "codex-home")
+	session := "synthetic-thread-fallback-01"
+	m := model.Manifest{
+		ID:            "run-synthetic-codex-fallback",
+		CWD:           filepath.Join(tmp, "repo"),
+		NativeHome:    codexHome,
+		RootSessionID: session,
+		Profile:       model.Profile{Engine: "codex"},
+	}
+	origin := terminalAgentIdentity{Run: m.ID, Engine: "codex", Session: session}
+
+	touch := func(path string, at time.Time) {
+		t.Helper()
+		write(t, path, `{"type":"session_meta","payload":{"id":"`+session+`"}}`+"\n")
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// 1. Only archived rollouts: highest mtime wins; equal mtime picks later sorted filename.
+	archOld := filepath.Join(codexHome, "archived_sessions", "rollout-2026-12-08T10-00-00-"+session+".jsonl")
+	archNew := filepath.Join(codexHome, "archived_sessions", "rollout-2026-12-09T10-00-00-"+session+".jsonl")
+	touch(archOld, baseTime)
+	touch(archNew, baseTime)
+	if got := managedChatTranscriptPath(m, origin); got != archNew {
+		t.Fatalf("archived equal-mtime fallback = %q, want %q", got, archNew)
+	}
+	touch(archOld, baseTime.Add(time.Minute))
+	if got := managedChatTranscriptPath(m, origin); got != archOld {
+		t.Fatalf("archived higher-mtime fallback = %q, want %q", got, archOld)
+	}
+
+	// 2. Active sessions/ always beat archived_sessions/, even when archived has a newer mtime.
+	activeOld := filepath.Join(codexHome, "sessions", "2026", "12", "08", "rollout-2026-12-08T10-00-00-"+session+".jsonl")
+	touch(activeOld, baseTime.Add(-time.Hour))
+	touch(archNew, baseTime.Add(2*time.Hour))
+	if got := managedChatTranscriptPath(m, origin); got != activeOld {
+		t.Fatalf("active vs newer archived fallback = %q, want active %q", got, activeOld)
+	}
+
+	// 3. Multiple active sessions/: equal mtime picks last sorted entry (not files[0]).
+	activeNew := filepath.Join(codexHome, "sessions", "2026", "12", "10", "rollout-2026-12-10T10-00-00-"+session+".jsonl")
+	touch(activeOld, baseTime)
+	touch(activeNew, baseTime)
+	if got := managedChatTranscriptPath(m, origin); got != activeNew {
+		t.Fatalf("active equal-mtime fallback = %q, want %q", got, activeNew)
+	}
+
+	// 4. Multiple active sessions/: strictly newer mtime wins even on an earlier-dated path.
+	touch(activeOld, baseTime.Add(5*time.Minute))
+	if got := managedChatTranscriptPath(m, origin); got != activeOld {
+		t.Fatalf("active higher-mtime fallback = %q, want %q", got, activeOld)
+	}
+
+	// 5. Claude fallback still selects the main transcript (files[0]), never a newer subagent file.
+	claudeHome := filepath.Join(tmp, "claude-home")
+	claudeCWD := filepath.Join(tmp, "claude-repo")
+	claudeSession := "synthetic-claude-fallback-01"
+	claudeMain := providers.ClaudeTranscriptPath(claudeHome, claudeCWD, claudeSession)
+	claudeSub := filepath.Join(strings.TrimSuffix(claudeMain, ".jsonl"), "subagents", "agent-01.jsonl")
+	write(t, claudeMain, `{"type":"user","uuid":"u1","message":{"content":"synthetic main"}}`+"\n")
+	write(t, claudeSub, `{"type":"user","uuid":"u2","message":{"content":"synthetic subagent"}}`+"\n")
+	if err := os.Chtimes(claudeMain, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(claudeSub, baseTime.Add(time.Hour), baseTime.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	cm := model.Manifest{
+		ID:            "run-synthetic-claude-fallback",
+		CWD:           claudeCWD,
+		NativeHome:    claudeHome,
+		RootSessionID: "other-session-to-force-fallback",
+		Profile:       model.Profile{Engine: "claude"},
+	}
+	cOrigin := terminalAgentIdentity{Run: cm.ID, Engine: "claude", Session: claudeSession}
+	if got := managedChatTranscriptPath(cm, cOrigin); got != claudeMain {
+		t.Fatalf("claude fallback = %q, want main transcript %q", got, claudeMain)
 	}
 }

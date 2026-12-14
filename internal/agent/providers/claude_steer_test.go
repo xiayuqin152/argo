@@ -73,8 +73,18 @@ func TestClaudeSawPromptRejectsNonHumanRecords(t *testing.T) {
 	}{
 		{"meta user", `{"type":"user","isMeta":true,"message":{"role":"user","content":"same words"}}`},
 		{"compact summary", `{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"same words"}}`},
+		{"sidechain user", `{"type":"user","isSidechain":true,"message":{"role":"user","content":"same words"}}`},
+		{"transcript only user", `{"type":"user","isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"same words"}}`},
+		{"queue transcript only user", `{"type":"user","queueTranscriptOnly":true,"message":{"role":"user","content":"same words"}}`},
+		{"system prompt source", `{"type":"user","promptSource":"system","message":{"role":"user","content":"same words"}}`},
+		{"scheduled turn origin", `{"type":"user","turnOrigin":"scheduled","message":{"role":"user","content":"same words"}}`},
+		{"peer turn origin", `{"type":"user","turnOrigin":"peer","message":{"role":"user","content":"same words"}}`},
+		{"task notification turn origin", `{"type":"user","turnOrigin":"task_notification","message":{"role":"user","content":"same words"}}`},
 		{"peer user", `{"type":"user","origin":{"kind":"peer"},"message":{"role":"user","content":"same words"}}`},
+		{"harness text with image", `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>same words</system-reminder>"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}`},
 		{"meta queued command", `{"type":"attachment","isMeta":true,"attachment":{"type":"queued_command","prompt":"same words","commandMode":"prompt","origin":{"kind":"human"}}}`},
+		{"attachment meta queued command", `{"type":"attachment","attachment":{"type":"queued_command","isMeta":true,"prompt":"same words","commandMode":"prompt","origin":{"kind":"human"}}}`},
+		{"sidechain queued command", `{"type":"attachment","isSidechain":true,"attachment":{"type":"queued_command","prompt":"same words","commandMode":"prompt","origin":{"kind":"human"}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "s.jsonl")
@@ -203,5 +213,309 @@ func TestScanPromptBoundedMultiBlockAndSawPromptOrAny(t *testing.T) {
 	seen, edited, _, err = SawPromptOrAny("codex", codexPath, 0, "original codex")
 	if err != nil || !seen || !edited {
 		t.Fatalf("codex edited: seen=%v edited=%v err=%v", seen, edited, err)
+	}
+}
+
+func TestCodexAsyncReplyAndHarnessWrappersDoNotCountAsManualEdits(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("testdata/codex-async-ask.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(data), "\n")
+	if len(lines) < 11 {
+		t.Fatalf("fixture has %d lines, want >= 11", len(lines))
+	}
+	// Lines 10-11 (1-indexed) are the real response_item + item_completed UserMessage
+	// carrying <send_user_message_question_reply>.
+	replyBlock := lines[9] + lines[10]
+	if !strings.Contains(lines[9], `"response_item"`) || !strings.Contains(lines[9], "<send_user_message_question_reply>") ||
+		!strings.Contains(lines[10], `"UserMessage"`) || !strings.Contains(lines[10], "<send_user_message_question_reply>") {
+		t.Fatalf("fixture lines 10-11 changed unexpectedly:\n%s", replyBlock)
+	}
+
+	path := filepath.Join(t.TempDir(), "async-reply.jsonl")
+	if err := os.WriteFile(path, []byte(replyBlock), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seen, edited, next, err := SawPromptOrAny("codex", path, 0, "queued draft text")
+	if err != nil || seen || edited || next != int64(len(replyBlock)) {
+		t.Fatalf("real lines 10-11: seen=%v edited=%v next=%d wantNext=%d err=%v", seen, edited, next, len(replyBlock), err)
+	}
+	if anySeen, _, err := SawAnyPrompt("codex", path, 0); err != nil || anySeen {
+		t.Fatalf("SawAnyPrompt on real lines 10-11: seen=%v err=%v", anySeen, err)
+	}
+
+	// Appending a real manual edit after lines 10-11 must still be seen as edited.
+	manual := `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"manual edited follow-up"}]}}}` + "\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(manual); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seen, edited, next2, err := SawPromptOrAny("codex", path, next, "queued draft text")
+	if err != nil || !seen || !edited || next2 != int64(len(replyBlock)+len(manual)) {
+		t.Fatalf("manual edit after async reply: seen=%v edited=%v next=%d err=%v", seen, edited, next2, err)
+	}
+
+	for _, tc := range []struct {
+		name, engine, record, want string
+		wantSeen, wantEdited       bool
+	}{
+		{
+			name:   "codex environment_context UserMessage rejected",
+			engine: "codex",
+			record: `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<environment_context>cwd=/work</environment_context>"}]}}}`,
+			want:   "queued draft",
+		},
+		{
+			name:   "codex subagent_notification UserMessage rejected",
+			engine: "codex",
+			record: `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<subagent_notification>worker done</subagent_notification>"}]}}}`,
+			want:   "queued draft",
+		},
+		{
+			name:   "codex turn_aborted UserMessage rejected",
+			engine: "codex",
+			record: `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<turn_aborted>cancelled</turn_aborted>"}]}}}`,
+			want:   "queued draft",
+		},
+		{
+			name:   "codex AGENTS.md UserMessage rejected",
+			engine: "codex",
+			record: `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"# AGENTS.md instructions for /work\n<INSTRUCTIONS>rules</INSTRUCTIONS>"}]}}}`,
+			want:   "queued draft",
+		},
+		{
+			name:   "codex AGENTS.md response_item rejected even on exact match",
+			engine: "codex",
+			record: `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /work"}]}}`,
+			want:   "# AGENTS.md instructions for /work",
+		},
+		{
+			name:   "codex harness UserMessage with image block rejected",
+			engine: "codex",
+			record: `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"<send_user_message_question_reply>[{\"answer\":\"blue\"}]</send_user_message_question_reply>"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}}}`,
+			want:   "queued draft",
+		},
+		{
+			name:   "codex empty pasted_content UserMessage rejected",
+			engine: "codex",
+			record: `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<pasted_content id=\"1\">   \n  </pasted_content id=\"1\">"}]}}}`,
+			want:   "queued draft",
+		},
+		{
+			name:       "codex pasted_content wrapping system-reminder counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<pasted_content id=\"1\"><system-reminder>user pasted log</system-reminder></pasted_content id=\"1\">"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "codex image-only UserMessage with framing blocks counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"<image name=[Image #1] path=\"/tmp/a.png\">"},{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_text","text":"</image>"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "claude human typed edit counts as manual edit",
+			engine:     "claude",
+			record:     `{"type":"user","promptSource":"typed","turnOrigin":"human","message":{"role":"user","content":"manual claude edit"}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "claude exact human match reports seen without edited",
+			engine:     "claude",
+			record:     `{"type":"user","promptSource":"typed","turnOrigin":"human","message":{"role":"user","content":"queued draft"}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		// PS-01: unwrapped user prompts starting with '<' (HTML/XML/JSX/comparison)
+		// must be accepted for both Codex and Claude, while known harness wrappers
+		// and "[Request interrupted by user]" remain rejected.
+		{
+			name:       "codex unwrapped HTML prompt starting with '<' counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<div>fix navbar</div>"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "codex unwrapped JSX Button prompt starting with '<' counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<button>click</button>"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "codex unwrapped user_query tag counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<user_query>find the bug</user_query>"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "codex unwrapped comparison starting with '<=' counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<= 10ms latency target"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "codex request interrupted UserMessage stays rejected",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"[Request interrupted by user]"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   false,
+			wantEdited: false,
+		},
+		{
+			name:       "claude unwrapped HTML prompt starting with '<' counts as manual edit",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":"<div>hello</div>"}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "claude unwrapped user_query tag counts as manual edit",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":"<user_query>find the bug</user_query>"}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "claude unwrapped comparison starting with '<=' counts as manual edit",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":"<= 10ms"}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "claude unwrapped HTML prompt exact match reports seen without edited",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":"<button>click</button>"}}`,
+			want:       "<button>click</button>",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		{
+			name:       "claude request interrupted user message stays rejected",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}`,
+			want:       "queued draft",
+			wantSeen:   false,
+			wantEdited: false,
+		},
+		// PS-02: multi-block user messages mixing harness text block(s) with real user text.
+		{
+			name:       "claude prepended system-reminder + real text exact match",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"fix the bug"}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		{
+			name:       "claude prepended system-reminder + real text edited",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"manual edit"}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "claude prepended system-reminder + real text + image exact match",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"[Image #1] fix the bug"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		{
+			name:       "claude prepended system-reminder + real text + image edited",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"different words"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "claude trailing system-reminder + real text exact match is not edited",
+			engine:     "claude",
+			record:     `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"fix the bug"},{"type":"text","text":"<system-reminder>hook</system-reminder>"}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		{
+			name:       "claude queued_command mixing system-reminder + real text exact match",
+			engine:     "claude",
+			record:     `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"fix the bug"}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		{
+			name:       "codex response_item prepended harness + real text exact match",
+			engine:     "codex",
+			record:     `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd=/work</environment_context>"},{"type":"input_text","text":"fix the bug"}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		{
+			name:       "codex response_item trailing harness + real text exact match is not edited",
+			engine:     "codex",
+			record:     `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug"},{"type":"input_text","text":"<system-reminder>hook</system-reminder>"}]}}`,
+			want:       "fix the bug",
+			wantSeen:   true,
+			wantEdited: false,
+		},
+		{
+			name:       "codex UserMessage prepended harness + real text counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"edited prompt"}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+		{
+			name:       "codex UserMessage prepended harness + real text + image counts as manual edit",
+			engine:     "codex",
+			record:     `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"<environment_context>cwd=/work</environment_context>"},{"type":"input_text","text":"check screenshot"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}}}`,
+			want:       "queued draft",
+			wantSeen:   true,
+			wantEdited: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "case.jsonl")
+			if err := os.WriteFile(p, []byte(tc.record+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			seen, edited, _, err := SawPromptOrAny(tc.engine, p, 0, tc.want)
+			if err != nil || seen != tc.wantSeen || edited != tc.wantEdited {
+				t.Fatalf("SawPromptOrAny(%s) = seen:%v edited:%v err:%v, want seen:%v edited:%v", tc.engine, seen, edited, err, tc.wantSeen, tc.wantEdited)
+			}
+		})
 	}
 }

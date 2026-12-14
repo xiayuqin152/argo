@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"unicode/utf8"
 
+	"loom/internal/agent/providers"
 	"loom/internal/redact"
 )
 
@@ -14,6 +15,118 @@ var invalidUTF8JSONBytes = func() int {
 	b, _ := json.Marshal("\xff")
 	return len(b) - 2
 }()
+
+var doubleInvalidUTF8JSONBytes = func() int {
+	inner, _ := json.Marshal("\xff")
+	outer, _ := json.Marshal(string(inner[1 : len(inner)-1]))
+	return len(outer) - 2
+}()
+
+func doubleJSONRuneBytes(r rune, size int) int {
+	if r == utf8.RuneError && size == 1 {
+		return doubleInvalidUTF8JSONBytes
+	}
+	switch r {
+	case '"', '\\':
+		return 4 // inner \" or \\ -> outer \\\" or \\\\
+	case '\n', '\r', '\t':
+		return 3 // inner \n -> outer \\n
+	case '<', '>', '&', 0x2028, 0x2029:
+		return 7 // inner \uXXXX -> outer \\uXXXX
+	}
+	if r < 0x20 {
+		return 7 // inner \u00XX -> outer \\u00XX
+	}
+	return utf8.RuneLen(r)
+}
+
+// boundedUserNoticeJSON bounds a Codex user-notice tool call's JSON arguments
+// to fit cap outer-JSON-encoded bytes while keeping valid {"message":"..."}
+// JSON. Credentials across the whole message are masked before slicing.
+// handled is false when raw is not a valid user-notice payload or cap cannot
+// fit the wrapper, signaling the caller to fall back to boundedChatString.
+func boundedUserNoticeJSON(ctx context.Context, name, raw string, cap int) (string, bool, bool) {
+	if err := ctx.Err(); err != nil {
+		return "", false, false
+	}
+	n, err := jsonStringBytes(ctx, raw)
+	if err != nil {
+		return "", false, false
+	}
+	if n <= cap {
+		return raw, false, true
+	}
+	msg, ok := providers.UserNoticeMessage(name, raw)
+	if !ok {
+		return "", false, false
+	}
+	masked := redact.Text(msg)
+	type userNoticeEnvelope struct {
+		Message string `json:"message"`
+	}
+	const (
+		emptyWrapperBytes    = 20 // jsonStringBytes(`{"message":""}`)
+		ellipsisWrapperBytes = 23 // jsonStringBytes(`{"message":"…"}`)
+	)
+	if cap < ellipsisWrapperBytes {
+		if cap >= emptyWrapperBytes && len(masked) <= cap-emptyWrapperBytes {
+			if enc, err := json.Marshal(userNoticeEnvelope{Message: masked}); err == nil {
+				encoded := string(enc)
+				if b, err := jsonStringBytes(ctx, encoded); err == nil && b <= cap {
+					return encoded, true, true
+				}
+			}
+		}
+		return "", false, false
+	}
+	used := emptyWrapperBytes
+	cutBytes := 0
+	cutOverflow := false
+	truncated := false
+	for i := 0; i < len(masked); {
+		r, size := utf8.DecodeRuneInString(masked[i:])
+		cost := doubleJSONRuneBytes(r, size)
+		if !cutOverflow {
+			if used+3+cost <= cap {
+				cutBytes = i + size
+			} else {
+				cutOverflow = true
+			}
+		}
+		used += cost
+		i += size
+		if used > cap {
+			truncated = true
+			break
+		}
+	}
+	prefix := masked
+	suffix := ""
+	if truncated {
+		prefix = masked[:cutBytes]
+		suffix = "…"
+	}
+	for {
+		enc, err := json.Marshal(userNoticeEnvelope{Message: prefix + suffix})
+		if err != nil {
+			return "", false, false
+		}
+		encoded := string(enc)
+		b, err := jsonStringBytes(ctx, encoded)
+		if err != nil {
+			return "", false, false
+		}
+		if b <= cap {
+			return encoded, true, true
+		}
+		if len(prefix) == 0 {
+			return "", false, false
+		}
+		_, size := utf8.DecodeLastRuneInString(prefix)
+		prefix = prefix[:len(prefix)-size]
+		suffix = "…"
+	}
+}
 
 // BoundedJSONString returns a UTF-8 preview fitting an encoded JSON string
 // budget (including HTML escaping). cap must be at least 8 bytes.

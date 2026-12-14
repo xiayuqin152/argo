@@ -770,21 +770,22 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 	}
 	var needHosts []hostTask
 	seen := map[sessionKey]bool{}
-	add := func(e External) {
+	add := func(e External) (int, bool) {
 		if l.inHomes && e.Live {
 			homes := claudeHomes
 			if e.Engine == "codex" {
 				homes = codexHomes
 			}
 			if !slices.Contains(homes, e.Home) {
-				return
+				return -1, false
 			}
 		}
 		k := sessionKey{e.Engine, e.ID}
 		if seen[k] || active[k] {
-			return
+			return -1, false
 		}
 		seen[k] = true
+		row := len(rep.Sessions)
 		if e.Live {
 			p := table.byPID[e.PID]
 			e.ProcessStart = p.Start
@@ -792,10 +793,11 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			if cur.host != "" {
 				e.Host = cur.host
 			} else {
-				needHosts = append(needHosts, hostTask{row: len(rep.Sessions), proc: p, engine: e.Engine, entrypoint: e.Entrypoint})
+				needHosts = append(needHosts, hostTask{row: row, proc: p, engine: e.Engine, entrypoint: e.Entrypoint})
 			}
 		}
 		rep.Sessions = append(rep.Sessions, e)
+		return row, true
 	}
 
 	// 1. Claude's registry: the CLI's own record of its live sessions.
@@ -834,11 +836,12 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			// directory; a session that has not written yet has none.
 			path := filepath.Join(home, "projects", providers.ClaudeProjectPath(e.CWD), e.ID+".jsonl")
 			e.recordPath = path
-			if s, ok, version := l.touch("claude", e.ID, home, path, touchedNow, &cold); ok && s.ID == e.ID {
-				ix.enrich(&e, s)
-				e.MetadataVersion = version
+			if row, ok := add(e); ok {
+				if s, ok, version := l.touch("claude", e.ID, home, path, touchedNow, &cold); ok && s.ID == e.ID {
+					ix.enrich(&rep.Sessions[row], s)
+					rep.Sessions[row].MetadataVersion = version
+				}
 			}
-			add(e)
 		}
 	}
 
@@ -871,6 +874,7 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			continue
 		}
 		e := External{Engine: m.Engine, CLI: table.cliOf(group.top, m.Engine, classify), ID: m.ID, CWD: m.CWD, Live: true, Evidence: m.Binding, PID: group.top.PID, ProcessStart: group.top.Start}
+		var touchHome, touchPath string
 		if home := recordHome(m.Engine, m.Transcript); home != "" {
 			homes := claudeHomes
 			if m.Engine == "codex" {
@@ -878,20 +882,23 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			}
 			home, path := indexedPath(homes, home, m.Transcript, spelled)
 			e.Home, e.Transcript, e.recordPath = home, path, path
-			if s, ok, version := l.touch(m.Engine, m.ID, home, path, touchedNow, &cold); ok && s.ID == m.ID {
-				ix.enrich(&e, s)
-				e.MetadataVersion = version
-			}
+			touchHome, touchPath = home, path
 		} else {
 			e.Transcript = m.Transcript
 		}
-		row := len(rep.Sessions)
-		add(e)
-		if m.Engine == "codex" && len(rep.Sessions) > row {
-			codexStates = append(codexStates, struct {
-				row     int
-				session providers.ManualSession
-			}{row, m})
+		if row, ok := add(e); ok {
+			if touchPath != "" {
+				if s, ok, version := l.touch(m.Engine, m.ID, touchHome, touchPath, touchedNow, &cold); ok && s.ID == m.ID {
+					ix.enrich(&rep.Sessions[row], s)
+					rep.Sessions[row].MetadataVersion = version
+				}
+			}
+			if m.Engine == "codex" {
+				codexStates = append(codexStates, struct {
+					row     int
+					session providers.ManualSession
+				}{row, m})
+			}
 		}
 	}
 	// 3. Recently ended, from the index's published state; the last round's

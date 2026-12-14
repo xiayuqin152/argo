@@ -190,6 +190,7 @@ export class FloatingTerminal {
   }
   collapse() {
     if (!this.state) return false;
+    this.pane?.chat?.parkScrollState?.();
     this.state.collapsed = true;
     this.paint();
     this.trigger.focus();
@@ -222,6 +223,7 @@ export class FloatingTerminal {
         this.placeholder.replaceWith(pane.el);
         if (chatScroll) pane.chat?.restoreScrollState?.(chatScroll);
       } else {
+        pane.chat?.parkScrollState?.();
         pane.el.remove(); // parked; showWorkspace will reuse the pooled pane
       }
       this.env.returnPane(pane, state, focus);

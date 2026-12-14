@@ -317,7 +317,7 @@ func TestLoginPathDoesNotWaitForAHangingShell(t *testing.T) {
 	}
 	t.Setenv("PATH", testisolate.Path())
 	snap, home := loginPathFixture(t, "sleep 30\n")
-	snap.Timeout = 400 * time.Millisecond
+	snap.Timeout = 1500 * time.Millisecond
 	before := os.Getenv("PATH")
 	start := time.Now()
 	l := startLoginPathEvery(snap, 20*time.Millisecond)
@@ -325,13 +325,15 @@ func TestLoginPathDoesNotWaitForAHangingShell(t *testing.T) {
 		t.Fatalf("starting the watcher took %v", d)
 	}
 	defer l.close()
-	time.Sleep(700 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); snap.Changed(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("hanging shell did not time out")
+		}
+	}
 	if got := os.Getenv("PATH"); got != before {
 		t.Fatalf("PATH after a hanging shell = %q, want %q", got, before)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("export PATH=\"$HOME/late/bin:$PATH\"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeRC(t, filepath.Join(home, ".profile"), "export PATH=\"$HOME/late/bin:$PATH\"\n")
 	waitForPath(t, "the fixed rc", func(p string) bool {
 		return strings.HasPrefix(p, filepath.Join(home, "late", "bin")+":")
 	})
