@@ -239,7 +239,7 @@ func TestConditionTextSharedSubscriptionAndBudget(t *testing.T) {
 	e, source, _, _ := conditionalFixture(t)
 	target := readTerm(t, e, source.WS, `echo READY; read x; for i in $(seq 1 40000); do echo 'row with data'; done; read x`)
 	waitScreen(t, e, target, "READY")
-	hub := &conditionHub{s: e.s, kickCh: make(chan struct{}, 1)}
+	hub := newConditionHub(e.s)
 	streams := map[string]*conditionOutput{}
 	items := []terminalWake{{Source: conditionSource, Status: "observing", Condition: wakeCondition{Terminal: target, Kind: "text"}}, {Source: conditionSource, Status: "observing", Condition: wakeCondition{Terminal: target, Kind: "text"}}}
 	hub.syncText(items, streams)

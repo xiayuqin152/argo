@@ -49,22 +49,39 @@ func (q *runQueue) loadLater(run string) {
 	}
 }
 
+// writePlainLater persists only non-session items in queue-later.json; q is locked.
+func (q *runQueue) writePlainLater(run string) error {
+	items := withoutSession(q.later)
+	if len(items) == 0 {
+		dir, err := store.Dir(run)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(dir, laterFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return store.Write(run, laterFileName, laterDoc{Version: laterVersion, Items: items})
+}
+
+// savePlainLater persists only queue-later.json without re-running saveSession;
+// q is locked and q.laterErr is empty.
+func (q *runQueue) savePlainLater(run string) error {
+	err := q.writePlainLater(run)
+	if err == nil {
+		q.laterDirty = false
+	}
+	q.invalidateSummary(run)
+	return err
+}
+
 // saveLater persists q.later; q is locked and q.laterErr is empty.
 func (q *runQueue) saveLater(run string) error {
-	items := withoutSession(q.later)
-	err := q.saveSession(run, func() error {
-		if len(items) == 0 {
-			dir, err := store.Dir(run)
-			if err != nil {
-				return err
-			}
-			if err := os.Remove(filepath.Join(dir, laterFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			return nil
-		}
-		return store.Write(run, laterFileName, laterDoc{Version: laterVersion, Items: items})
-	})
+	err := q.saveSession(run, func() error { return q.writePlainLater(run) })
+	if err == nil {
+		q.laterDirty = false
+	}
 	q.invalidateSummary(run)
 	return err
 }
@@ -105,12 +122,27 @@ func (q *runQueue) schedule(run string, it queueItem) error {
 
 // promoteDue moves the scheduled messages whose time has come to the end of
 // the queue, in their time order, and returns how many moved; q is locked.
-// The queue is written first, so a failed write moves nothing and the next
-// look tries again. When only the scheduled file cannot be rewritten
-// afterwards, this loomd still drops the messages from its schedule (they
-// are queued now) and logs it; ids already queued or sent are never added again.
+// Plain scheduled items record their retirement in queue.json atomically with
+// promotion, while session-constrained items move Later -> Items atomically in
+// a single queue-session.json write (never retiring them in queue.json ahead of
+// queue-session.json). If rewriting queue-later.json fails afterwards,
+// q.laterDirty stays set so subsequent ticks retry it.
 func (h *queueHub) promoteDue(run string, q *runQueue, now time.Time) (int, error) {
-	if q.laterErr != "" || len(q.later) == 0 {
+	if q.laterErr != "" {
+		return 0, nil
+	}
+	retryDirty := func() {
+		if !q.laterDirty {
+			return
+		}
+		if err := q.saveLater(run); err != nil {
+			log.Printf("queue %s: scheduled file: %v", run, err)
+		} else {
+			q.laterDirty = false
+		}
+	}
+	if len(q.later) == 0 {
+		retryDirty()
 		return 0, nil
 	}
 	var due, keep []queueItem
@@ -122,28 +154,56 @@ func (h *queueHub) promoteDue(run string, q *runQueue, now time.Time) (int, erro
 		}
 	}
 	if len(due) == 0 {
+		retryDirty()
 		return 0, nil
 	}
 	slices.SortStableFunc(due, func(a, b queueItem) int { return a.NotBefore.Compare(b.NotBefore) })
-	before := q.doc.Items
-	items := append([]queueItem{}, before...)
+	beforeItems := q.doc.Items
+	beforeRetired := slices.Clone(q.doc.RetiredLater)
+	beforeLater := q.later
+	items := append([]queueItem{}, beforeItems...)
 	added := 0
+	retiredChanged := false
+	hasDuePlain := false
+	hasDueSession := false
 	for _, it := range due {
-		if indexOf(items, it.ID) < 0 && !slices.Contains(q.doc.Sent, it.ID) {
+		session := isSessionItem(it)
+		if session {
+			hasDueSession = true
+		} else {
+			hasDuePlain = true
+		}
+		suppressed := indexOf(items, it.ID) >= 0 ||
+			slices.Contains(q.doc.Sent, it.ID) ||
+			q.isHiddenID(it.ID) ||
+			slices.Contains(q.doc.RetiredLater, it.ID)
+		if !suppressed {
 			items = append(items, it)
 			added++
 		}
-	}
-	if added > 0 {
-		q.doc.Items = items
-		if err := q.save(run); err != nil {
-			q.doc.Items = before
-			return 0, err
+		if !session {
+			if q.retireLaterID(it.ID) {
+				retiredChanged = true
+			}
 		}
 	}
 	q.later = keep
-	if err := q.saveLater(run); err != nil {
-		log.Printf("queue %s: scheduled file: %v", run, err)
+	if added > 0 || retiredChanged || hasDueSession {
+		q.doc.Items = items
+		if err := q.save(run); err != nil {
+			q.doc.Items = beforeItems
+			q.doc.RetiredLater = beforeRetired
+			q.later = beforeLater
+			return 0, err
+		}
+	}
+	if hasDuePlain || q.laterDirty {
+		if err := q.saveLater(run); err != nil {
+			q.laterDirty = true
+			log.Printf("queue %s: scheduled file: %v", run, err)
+		} else {
+			q.laterDirty = false
+		}
 	}
 	return added, nil
 }

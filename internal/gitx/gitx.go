@@ -232,6 +232,36 @@ func GitDir(dir string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// RootGitDir validates real's own .git entry and asks git to confirm its
+// work-tree top level and absolute git directory without climbing into an
+// ancestor repository. Plain folders without .git return ("", false, nil).
+// Any invalid own .git or git validation error (dubious ownership, corrupt
+// config, core.bare=true, or a toplevel mismatch) returns ("", true, err).
+func RootGitDir(ctx context.Context, real string) (gitDir string, hasDotGit bool, err error) {
+	resolved := RealPath(real)
+	hasDotGit, _, _, err = InspectGitRoot(resolved)
+	if !hasDotGit || err != nil {
+		return "", hasDotGit, err
+	}
+	out, err := RunEnv(ctx, resolved, CeilingEnv(resolved), nil, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+	if err != nil {
+		return "", true, err
+	}
+	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	if len(lines) != 2 {
+		return "", true, fmt.Errorf("git rev-parse: unexpected output %q", strings.TrimSpace(string(out)))
+	}
+	top := strings.TrimSuffix(lines[0], "\r")
+	gd := strings.TrimSuffix(lines[1], "\r")
+	if strings.TrimSpace(top) == "" || strings.TrimSpace(gd) == "" {
+		return "", true, errors.New("git rev-parse: empty path in output")
+	}
+	if RealPath(top) != resolved {
+		return "", true, fmt.Errorf(".git resolves to a different work tree root (%s)", top)
+	}
+	return filepath.Clean(gd), true, nil
+}
+
 // FileStatus is one changed path in a work tree.
 type FileStatus struct {
 	Path   string `json:"path"`   // absolute
@@ -340,12 +370,29 @@ func entryStatus(xy string) (string, bool) {
 // Ignored returns which of names (entries of dir, "/" appended for
 // directories) git ignores. Outside a repository nothing is ignored.
 func Ignored(ctx context.Context, dir string, names []string) map[string]bool {
+	return ignoredWithEnv(ctx, dir, nil, names)
+}
+
+// RootIgnored is Ignored scoped to the work tree rooted at root, without
+// climbing into an ancestor repository if root's own .git is removed or
+// corrupted at runtime.
+func RootIgnored(ctx context.Context, root string, names []string) map[string]bool {
+	if len(names) == 0 {
+		return map[string]bool{}
+	}
+	if hasDotGit, _, _, err := InspectGitRoot(root); !hasDotGit || err != nil {
+		return map[string]bool{}
+	}
+	return ignoredWithEnv(ctx, root, CeilingEnv(root), names)
+}
+
+func ignoredWithEnv(ctx context.Context, dir string, env []string, names []string) map[string]bool {
 	result := map[string]bool{}
 	if len(names) == 0 {
 		return result
 	}
 	input := strings.Join(names, "\x00") + "\x00"
-	out, err := Run(ctx, dir, []byte(input), "check-ignore", "-z", "--stdin")
+	out, err := RunEnv(ctx, dir, env, []byte(input), "check-ignore", "-z", "--stdin")
 	if err != nil && ExitCode(err) != 1 {
 		return result // 128: not a repository
 	}
@@ -360,7 +407,10 @@ func Ignored(ctx context.Context, dir string, names []string) map[string]bool {
 // IgnoredDirs lists the ignored directories of the work tree at root,
 // absolute and without the trailing slash.
 func IgnoredDirs(ctx context.Context, root string) []string {
-	out, err := Run(ctx, root, nil, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+	if hasDotGit, _, _, err := InspectGitRoot(root); !hasDotGit || err != nil {
+		return nil
+	}
+	out, err := RunEnv(ctx, root, CeilingEnv(root), nil, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
 	if err != nil {
 		return nil
 	}

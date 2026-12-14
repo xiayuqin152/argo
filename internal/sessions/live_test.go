@@ -329,6 +329,12 @@ func TestAutomationHomesDoNotLetAForeignCopyShadowTheSession(t *testing.T) {
 	if row := byID(rep)[sid]; !row.Live || row.PID != 102 || row.Transcript != local {
 		t.Fatalf("foreign native home shadowed the configured conversation: %+v", row)
 	}
+	ix.mu.Lock()
+	_, foreignTouched := ix.states[foreign]
+	ix.mu.Unlock()
+	if foreignTouched {
+		t.Fatalf("NewLiveInHomes touched foreign transcript %q outside configured homes", foreign)
+	}
 	// Sidebar discovery retains its existing broad view.
 	rep, err = NewLive(ix).External(context.Background(), nil, time.Now())
 	if err != nil {

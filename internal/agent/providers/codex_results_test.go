@@ -268,7 +268,12 @@ func TestCodexFunctionCallOutputObjectResults(t *testing.T) {
 		bound     bool
 	}{
 		{"native object error", object{"error": "thread limit reached"}, true, "thread limit reached", false},
+		{"structured object error message", object{"error": object{"code": -32602, "message": "thread limit reached"}}, true, "thread limit reached", false},
 		{"string error keeps its behavior", `{"error":"thread limit reached"}`, true, "thread limit reached", false},
+		{"null error is not a failure", object{"error": nil, "agent_id": "child"}, false, "", true},
+		{"false bool error is not a failure", object{"error": false, "agent_id": "child"}, false, "", true},
+		{"empty string error is not a failure", object{"error": "   ", "agent_id": "child"}, false, "", true},
+		{"empty object error is not a failure", object{"error": object{}, "agent_id": "child"}, false, "", true},
 		{"native object agent ID binds the call", object{"agent_id": "child"}, false, "", true},
 		{"string agent ID keeps its binding", `{"agent_id":"child"}`, false, "", true},
 		{"array text is not a structured error", []any{object{"type": "output_text", "text": `{"error":"display only"}`}}, false, "", false},

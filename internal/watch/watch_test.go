@@ -921,6 +921,198 @@ func TestConcurrentRefreshGitWatchesDoesNotUnownCurrentBranch(t *testing.T) {
 	})
 }
 
+func TestInvalidDotGitWatchesPlainFolderWithoutTruncation(t *testing.T) {
+	base := t.TempDir()
+	// Parent git repo ignores sub/ and fresh/ so climbing would silence watches.
+	parent := filepath.Join(base, "parent")
+	write(t, filepath.Join(parent, ".gitignore"), "sub/\nfresh/\n")
+	write(t, filepath.Join(parent, "seed.txt"), "seed\n")
+	git(t, parent, "init", "-q")
+	git(t, parent, "add", ".gitignore", "seed.txt")
+	git(t, parent, "commit", "-qm", "init")
+
+	cases := []struct {
+		name  string
+		root  string
+		setup func(root string)
+	}{
+		{
+			name: "standalone empty .git dir",
+			root: filepath.Join(base, "empty-standalone"),
+			setup: func(root string) {
+				if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "nested empty .git dir inside parent repo",
+			root: filepath.Join(parent, "empty-nested"),
+			setup: func(root string) {
+				if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "corrupt HEAD inside parent repo",
+			root: filepath.Join(parent, "corrupt-head"),
+			setup: func(root string) {
+				if err := os.MkdirAll(filepath.Join(root, ".git", "objects"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(root, ".git", "refs"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				write(t, filepath.Join(root, ".git", "HEAD"), "garbage\n")
+			},
+		},
+		{
+			name: "broken .git file inside parent repo",
+			root: filepath.Join(parent, "dangling-gitfile"),
+			setup: func(root string) {
+				write(t, filepath.Join(root, ".git"), "gitdir: ./missing\n")
+			},
+		},
+		{
+			name: "core.bare=true inside parent repo",
+			root: filepath.Join(parent, "bare-root"),
+			setup: func(root string) {
+				git(t, root, "init", "-q")
+				git(t, root, "config", "core.bare", "true")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, rec := setup(t)
+			write(t, filepath.Join(tc.root, "sub", "a.go"), "package p\n")
+			tc.setup(tc.root)
+
+			s, err := h.SubscribeContext([]string{tc.root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Ready(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			st := h.Status(tc.root)
+			if st.Truncated || st.Reason != "" || st.Error != "" || st.GitError == "" || st.Watched != 2 {
+				t.Fatalf("status = %+v, want non-truncated with GitError and 2 watched dirs", st)
+			}
+			if h.Watching(tc.root) {
+				t.Fatal("invalid .git root must not report git metadata Watching=true")
+			}
+
+			// File changes inside sub/ are watched normally.
+			target := filepath.Join(tc.root, "sub", "a.go")
+			write(t, target, "package p // edited\n")
+			eventually(t, "file edit in invalid-.git root", func() bool { return rec.has(tc.root, target) })
+
+			// Newly created directory (even one ignored by parent's .gitignore) is watched without climbing.
+			freshFile := filepath.Join(tc.root, "fresh", "b.go")
+			if err := os.MkdirAll(filepath.Dir(freshFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			write(t, freshFile, "package fresh\n")
+			eventually(t, "new dir file in invalid-.git root", func() bool { return rec.has(tc.root, freshFile) })
+			if st2 := h.Status(tc.root); st2.Truncated || st2.Error != "" || st2.GitError == "" {
+				t.Fatalf("status after new dir = %+v", st2)
+			}
+		})
+	}
+}
+
+func TestRuntimeDotGitRemovalDoesNotClimbParentGitignore(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, child string)
+	}{
+		{
+			name: "remove .git directory at runtime",
+			mutate: func(t *testing.T, child string) {
+				if err := os.RemoveAll(filepath.Join(child, ".git")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "corrupt HEAD at runtime",
+			mutate: func(t *testing.T, child string) {
+				write(t, filepath.Join(child, ".git", "HEAD"), "ref: foo\n")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			parent := filepath.Join(base, "parent")
+			write(t, filepath.Join(parent, ".gitignore"), "fresh/\n")
+			write(t, filepath.Join(parent, "seed.txt"), "seed\n")
+			git(t, parent, "init", "-q")
+			git(t, parent, "add", ".gitignore", "seed.txt")
+			git(t, parent, "commit", "-qm", "init")
+
+			child := filepath.Join(parent, "child")
+			write(t, filepath.Join(child, "a.go"), "package child\n")
+			git(t, child, "init", "-q")
+
+			h, rec := setup(t)
+			s, err := h.SubscribeContext([]string{child})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Ready(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if !h.Watching(child) {
+				t.Fatal("expected valid child repo to report Watching=true")
+			}
+
+			tc.mutate(t, child)
+
+			// Creating a directory named "fresh" (ignored by parent's .gitignore)
+			// must still be watched rather than climbing to parent.
+			freshDir := filepath.Join(child, "fresh")
+			if err := os.MkdirAll(freshDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			freshFile := filepath.Join(freshDir, "added.go")
+			write(t, freshFile, "package fresh\n")
+			eventually(t, "file in fresh/ after runtime .git mutation", func() bool {
+				return rec.has(child, freshFile)
+			})
+		})
+	}
+}
+
+func TestTrailingSpaceRepoWatchesWithoutGitError(t *testing.T) {
+	base := t.TempDir()
+	endSpace := filepath.Join(base, "end ")
+	write(t, filepath.Join(endSpace, "a.go"), "package p\n")
+	git(t, endSpace, "init", "-q")
+
+	h, _ := setup(t)
+	s, err := h.SubscribeContext([]string{endSpace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := h.Status(endSpace)
+	if st.Truncated || st.Error != "" || st.GitError != "" {
+		t.Fatalf("trailing-space repo status = %+v, want clean without GitError", st)
+	}
+	if !h.Watching(endSpace) {
+		t.Fatal("trailing-space git repo must report Watching=true")
+	}
+}
+
 func BenchmarkReleaseSmallRootAmong50kDirs(b *testing.B) {
 	h := NewHub()
 	defer h.Close()

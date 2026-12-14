@@ -1430,6 +1430,9 @@ type codexWireRecord struct {
 	Timestamp string       `json:"timestamp"`
 	Ordinal   *float64     `json:"ordinal"`
 	Payload   codexRawJSON `json:"payload"`
+	Metadata  struct {
+		CompactionOutput bool `json:"compaction_output"`
+	} `json:"metadata"`
 }
 
 type codexContentChunk struct {
@@ -1932,7 +1935,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		cut = true
 	}
 	if cut {
-		if env.Type == "response_item" && hasPayload && bytes.Contains(pb, codexAgentsHeaderBytes) {
+		if env.Type == "response_item" && !env.Metadata.CompactionOutput && hasPayload && bytes.Contains(pb, codexAgentsHeaderBytes) {
 			var msg struct {
 				Type    string       `json:"type"`
 				Role    string       `json:"role"`
@@ -1960,6 +1963,9 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 	}
 
 	if env.Type == "response_item" {
+		if env.Metadata.CompactionOutput {
+			return nil
+		}
 		pt, err := codexPayloadType(pb)
 		if err != nil {
 			return err
@@ -2094,41 +2100,23 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				delete(c.ephemeralCalls, out.CallID)
 				noteEphemeralEnv(a, call, lazy.combined(), false, at)
 			}
-			call := c.calls[out.CallID]
-			if call.Name == "request_user_input" && a.Ask != nil && !a.Ask.At.After(call.Time) {
+			callID := out.CallID
+			call := c.calls[callID]
+			if call.Name == "request_user_input" && codexAskMatchesCall(a.Ask, callID, call.Time) {
 				a.Ask = nil
+				delete(c.answered, id)
 			}
 			needToolResult := call.Activity != "" && !codexRunsCommands(call.Name)
-			if needToolResult || call.TaskID != "" {
+			if needToolResult || call.TaskID != "" || call.Name == "request_user_input_async" {
 				result := codexCallResultObject(out.Output)
-				if needToolResult {
-					failed := result["error"] != nil
-					r := model.ToolResult{Text: call.Activity, At: at, Failed: failed, Wait: waitActivity(call.Activity), Dispatch: call.Dispatch && !failed}
-					if failed {
-						r.Error = fmt.Sprint(result["error"])
-					}
-					a.Result(r)
-				}
-				if call.TaskID != "" && result["error"] != nil {
-					model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
-				}
-				if call.TaskID != "" {
-					childID := str(result["agent_id"])
-					if childID == "" {
-						childID = str(result["id"])
-					}
-					if childID != "" {
-						child := c.ensure(childID, id, str(call.Input["task_name"]))
-						c.bindTask(child, call, at)
-					}
-				}
+				c.applyFunctionCallResult(a, id, callID, call, result, needToolResult, at)
 			}
-			if out.CallID != "" {
+			if callID != "" {
 				if call.TaskID == "" {
-					delete(c.calls, out.CallID)
+					delete(c.calls, callID)
 				} else if call.Input != nil {
 					call.Input = nil
-					c.calls[out.CallID] = call
+					c.calls[callID] = call
 				}
 			}
 		case "message", "agent_message":
@@ -2188,9 +2176,11 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			if role == "user" {
 				trimmed := strings.TrimSpace(text)
 				switch {
-				case strings.HasPrefix(trimmed, "<send_user_message_question_reply>"):
-					a.Ask = nil
-					delete(c.answered, id)
+				case strings.HasPrefix(trimmed, codexQuestionReplyOpen):
+					if codexReplyMatchesAsk(a.Ask, trimmed, at) {
+						a.Ask = nil
+						delete(c.answered, id)
+					}
 				case !isCodexHarnessUserText(text):
 					model.SetAgentStatus(a, model.Active, at)
 					addUserTurn(a, msg.ID, text, at, nil)
@@ -2708,7 +2698,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	}
 	// Before the fork and ordinal cuts: a fork's inherited block is still
 	// the one in its context.
-	if kind == "response_item" && str(p["type"]) == "message" && str(p["role"]) == "user" {
+	if kind == "response_item" && !isCodexCompactionOutput(o) && str(p["type"]) == "message" && str(p["role"]) == "user" {
 		if r := codexRules(p["content"], at); r != nil {
 			f.rules = r
 		}
@@ -2724,6 +2714,9 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	}
 	a.Note(at)
 	if kind == "response_item" {
+		if isCodexCompactionOutput(o) {
+			return
+		}
 		switch str(p["type"]) {
 		case "custom_tool_call":
 			act := codexExecActivity(str(p["input"]))
@@ -2811,44 +2804,27 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				}
 			}
 		case "function_call_output":
-			commandReturned(a, str(p["call_id"]), func() (bool, string) { return codexCommandResult(str(p["output"]) + "\n" + contentText(p["output"])) })
-			if call, ok := c.launchCalls[str(p["call_id"])]; ok {
-				delete(c.launchCalls, str(p["call_id"]))
+			callID := str(p["call_id"])
+			commandReturned(a, callID, func() (bool, string) { return codexCommandResult(str(p["output"]) + "\n" + contentText(p["output"])) })
+			if call, ok := c.launchCalls[callID]; ok {
+				delete(c.launchCalls, callID)
 				c.launches = append(c.launches, externalLaunches(str(p["output"]), call.cli, call.parent, at)...)
 			}
-			if call, ok := c.ephemeralCalls[str(p["call_id"])]; ok {
-				delete(c.ephemeralCalls, str(p["call_id"]))
+			if call, ok := c.ephemeralCalls[callID]; ok {
+				delete(c.ephemeralCalls, callID)
 				noteEphemeralEnv(a, call, str(p["output"])+"\n"+contentText(p["output"]), false, at)
 			}
-			call := c.calls[str(p["call_id"])]
-			if call.Name == "request_user_input" && a.Ask != nil && !a.Ask.At.After(call.Time) {
+			call := c.calls[callID]
+			if call.Name == "request_user_input" && codexAskMatchesCall(a.Ask, callID, call.Time) {
 				a.Ask = nil // the synchronous variant returns the answer itself
+				delete(c.answered, id)
 			}
-			result := codexCallResultObject(p["output"])
-			if call.Activity != "" && !codexRunsCommands(call.Name) {
-				// A result's own error field is the only structured failure a
-				// call without an exit code has.
-				failed := result["error"] != nil
-				r := model.ToolResult{Text: call.Activity, At: at, Failed: failed, Wait: waitActivity(call.Activity), Dispatch: call.Dispatch && !failed}
-				if failed {
-					r.Error = fmt.Sprint(result["error"])
-				}
-				a.Result(r)
+			needToolResult := call.Activity != "" && !codexRunsCommands(call.Name)
+			if needToolResult || call.TaskID != "" || call.Name == "request_user_input_async" {
+				result := codexCallResultObject(p["output"])
+				c.applyFunctionCallResult(a, id, callID, call, result, needToolResult, at)
 			}
-			if call.TaskID != "" && result["error"] != nil {
-				model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
-			}
-			if call.TaskID != "" {
-				childID := str(result["agent_id"])
-				if childID == "" {
-					childID = str(result["id"])
-				}
-				if childID != "" {
-					child := c.ensure(childID, id, str(call.Input["task_name"]))
-					c.bindTask(child, call, at)
-				}
-			}
-			if callID := str(p["call_id"]); callID != "" {
+			if callID != "" {
 				if call.TaskID == "" {
 					delete(c.calls, callID)
 				} else if call.Input != nil {
@@ -2885,9 +2861,11 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			if role == "user" {
 				trimmed := strings.TrimSpace(text)
 				switch {
-				case strings.HasPrefix(trimmed, "<send_user_message_question_reply>"):
-					a.Ask = nil
-					delete(c.answered, id)
+				case strings.HasPrefix(trimmed, codexQuestionReplyOpen):
+					if codexReplyMatchesAsk(a.Ask, trimmed, at) {
+						a.Ask = nil
+						delete(c.answered, id)
+					}
 				case !isCodexHarnessUserText(text):
 					model.SetAgentStatus(a, model.Active, at)
 					addUserTurn(a, messageID, text, at, nil)
@@ -3116,6 +3094,303 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 
 func isCodexHarnessUserText(text string) bool {
 	return isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
+}
+
+const (
+	codexQuestionReplyOpen  = "<send_user_message_question_reply>"
+	codexQuestionReplyClose = "</send_user_message_question_reply>"
+)
+
+func (c *codexCollector) applyFunctionCallResult(a *model.Agent, id, callID string, call codexCall, result object, needToolResult bool, at time.Time) {
+	rejectedAsync := call.Name == "request_user_input_async" && codexAsyncAskRejected(result)
+	if rejectedAsync && codexAskMatchesCall(a.Ask, callID, call.Time) {
+		a.Ask = nil
+		delete(c.answered, id)
+	}
+	errText, hasErr := codexResultError(result)
+	if needToolResult {
+		// A result's own error field is the only structured failure a call
+		// without an exit code has (plus rejected async asks).
+		failed := hasErr
+		errMsg := errText
+		if !failed && rejectedAsync {
+			failed = true
+			errMsg = firstNonEmpty(
+				strings.TrimSpace(str(result["reason"])),
+				strings.TrimSpace(str(result["message"])),
+				strings.TrimSpace(str(result["status"])),
+				"rejected",
+			)
+		}
+		r := model.ToolResult{Text: call.Activity, At: at, Failed: failed, Wait: waitActivity(call.Activity), Dispatch: call.Dispatch && !failed}
+		if failed {
+			r.Error = errMsg
+		}
+		a.Result(r)
+	}
+	if call.TaskID != "" && hasErr {
+		model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
+	}
+	if call.TaskID != "" {
+		childID := str(result["agent_id"])
+		if childID == "" {
+			childID = str(result["id"])
+		}
+		if childID != "" {
+			child := c.ensure(childID, id, str(call.Input["task_name"]))
+			c.bindTask(child, call, at)
+		}
+	}
+}
+
+func codexAskMatchesCall(ask *model.Ask, callID string, callTime time.Time) bool {
+	if ask == nil {
+		return false
+	}
+	if ask.ID != "" && callID != "" {
+		return ask.ID == callID
+	}
+	return !ask.At.After(callTime)
+}
+
+func isCodexAskToolName(s string) bool {
+	if i := strings.LastIndexByte(s, '.'); i >= 0 {
+		s = s[i+1:]
+	}
+	return s == "request_user_input" || s == "request_user_input_async"
+}
+
+func codexQuestionItemCallID(raw json.RawMessage) string {
+	return codexQuestionItemCallIDValue(raw, true)
+}
+
+func codexQuestionItemCallIDValue(raw json.RawMessage, allowRecurse bool) string {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return ""
+	}
+	switch b[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(b, &s) != nil {
+			return ""
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return ""
+		}
+		if s[0] == '[' || s[0] == '{' {
+			if !allowRecurse {
+				return ""
+			}
+			return codexQuestionItemCallIDValue(json.RawMessage(s), false)
+		}
+		return s
+	case '[':
+		var parts []any
+		if json.Unmarshal(b, &parts) != nil || len(parts) < 2 {
+			return ""
+		}
+		p0, ok0 := parts[0].(string)
+		if !ok0 {
+			return ""
+		}
+		p0 = strings.TrimSpace(p0)
+		if p0 == "" {
+			return ""
+		}
+		if p1, ok1 := parts[1].(string); ok1 {
+			p1 = strings.TrimSpace(p1)
+			if p1 == "" || p0 == "request_user_input" || strings.HasSuffix(p0, ".request_user_input") {
+				return ""
+			}
+			return p1
+		}
+		if len(parts) == 2 {
+			if _, ok1 := parts[1].(float64); ok1 && !isCodexAskToolName(p0) {
+				return p0
+			}
+		}
+		return ""
+	case '{':
+		var m object
+		if json.Unmarshal(b, &m) != nil {
+			return ""
+		}
+		return firstNonEmpty(
+			strings.TrimSpace(str(m["call_id"])),
+			strings.TrimSpace(str(m["callId"])),
+			strings.TrimSpace(str(m["id"])),
+		)
+	default:
+		return ""
+	}
+}
+
+func codexReplyMatchesAsk(ask *model.Ask, text string, at time.Time) bool {
+	if ask == nil || !ask.Async {
+		return false
+	}
+	rest := strings.TrimSpace(text)
+	for strings.HasPrefix(rest, codexQuestionReplyOpen) {
+		afterOpen := strings.TrimSpace(strings.TrimPrefix(rest, codexQuestionReplyOpen))
+		if afterOpen == "" {
+			return false
+		}
+		var (
+			tail  string
+			found bool
+		)
+		if afterOpen[0] == '[' || afterOpen[0] == '{' {
+			var items []map[string]json.RawMessage
+			dec := json.NewDecoder(strings.NewReader(afterOpen))
+			var err error
+			if afterOpen[0] == '[' {
+				err = dec.Decode(&items)
+			} else {
+				var item map[string]json.RawMessage
+				err = dec.Decode(&item)
+				if err == nil && item != nil {
+					items = []map[string]json.RawMessage{item}
+				}
+			}
+			if err != nil {
+				_, tail, found = strings.Cut(afterOpen, codexQuestionReplyClose)
+			} else {
+				rem := strings.TrimSpace(afterOpen[dec.InputOffset():])
+				validClose := rem == ""
+				if !validClose {
+					tail, found = strings.CutPrefix(rem, codexQuestionReplyClose)
+					validClose = found
+				}
+				if validClose {
+					if codexReplyItemsMatchAsk(ask, items, at) {
+						return true
+					}
+				} else {
+					_, tail, found = strings.Cut(rem, codexQuestionReplyClose)
+				}
+			}
+		} else {
+			var body string
+			body, tail, found = strings.Cut(afterOpen, codexQuestionReplyClose)
+			if strings.TrimSpace(body) != "" && (at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)) {
+				return true
+			}
+		}
+		if !found {
+			return false
+		}
+		rest = strings.TrimSpace(tail)
+	}
+	return false
+}
+
+func codexReplyItemsMatchAsk(ask *model.Ask, items []map[string]json.RawMessage, at time.Time) bool {
+	if len(items) == 0 {
+		return false
+	}
+	hasScopedID := false
+	hasAnyKeys := false
+	for _, item := range items {
+		if len(item) > 0 {
+			hasAnyKeys = true
+		}
+		for _, key := range []string{"questionItemId", "question_item_id", "call_id", "callId"} {
+			raw, ok := item[key]
+			if !ok {
+				continue
+			}
+			hasScopedID = true
+			if id := codexQuestionItemCallID(raw); id != "" && ask.ID != "" && id == ask.ID {
+				return true
+			}
+		}
+	}
+	if hasScopedID || !hasAnyKeys {
+		return false
+	}
+	return at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)
+}
+
+func codexResultError(result object) (string, bool) {
+	if result == nil {
+		return "", false
+	}
+	v, ok := result["error"]
+	if !ok || v == nil {
+		return "", false
+	}
+	switch e := v.(type) {
+	case bool:
+		if !e {
+			return "", false
+		}
+		return "true", true
+	case string:
+		s := strings.TrimSpace(e)
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	case object, map[string]any:
+		m := obj(v)
+		if len(m) == 0 {
+			return "", false
+		}
+		if s := firstNonEmpty(
+			strings.TrimSpace(str(m["message"])),
+			strings.TrimSpace(str(m["error"])),
+			strings.TrimSpace(str(m["reason"])),
+		); s != "" {
+			return s, true
+		}
+		if raw, err := json.Marshal(m); err == nil {
+			if s := strings.TrimSpace(string(raw)); s != "" && s != "{}" {
+				return s, true
+			}
+		}
+		return strings.TrimSpace(fmt.Sprint(m)), true
+	case []any:
+		if len(e) == 0 {
+			return "", false
+		}
+		if raw, err := json.Marshal(e); err == nil {
+			if s := strings.TrimSpace(string(raw)); s != "" && s != "[]" {
+				return s, true
+			}
+		}
+		return strings.TrimSpace(fmt.Sprint(e)), true
+	default:
+		s := strings.TrimSpace(fmt.Sprint(v))
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	}
+}
+
+func codexAsyncAskRejected(result object) bool {
+	if result == nil {
+		return false
+	}
+	if accepted, ok := result["accepted"].(bool); ok && !accepted {
+		return true
+	}
+	if _, hasErr := codexResultError(result); hasErr {
+		return true
+	}
+	if okVal, ok := result["ok"].(bool); ok && !okVal {
+		return true
+	}
+	if rejected, ok := result["rejected"].(bool); ok && rejected {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(str(result["status"]))) {
+	case "rejected", "error", "failed", "declined", "cancelled", "canceled", "closed":
+		return true
+	}
+	return false
 }
 
 func codexCollabStatus(st string) model.Status {

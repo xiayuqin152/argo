@@ -168,7 +168,7 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 		return true, false, markNotSent(errHeld{nativeReadOnly})
 	}
 	hold := nativeHold(t)
-	if asyncChat && it.Source == "chat" && t.engine == "codex" && t.view.State == state.Waiting && t.asyncAskOnly && t.hold == "" {
+	if asyncChat && isInteractiveChatSource(it.Source) && t.engine == "codex" && t.view.State == state.Waiting && t.asyncAskOnly && t.hold == "" {
 		hold = ""
 	}
 	if !it.Submit || len(it.Images) > 0 || h.s.Native == nil || t.engine != "codex" || hold != "" {
@@ -307,8 +307,9 @@ func nativeAttemptID(attempt string) string {
 }
 
 func (s *Server) hideNativeQueueItem(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	s.editQueue(w, r, func(q *runQueue) error {
-		i := indexOf(q.doc.Items, r.PathValue("id"))
+		i := indexOf(q.doc.Items, id)
 		if i < 0 {
 			return errNoItem
 		}
@@ -318,6 +319,21 @@ func (s *Server) hideNativeQueueItem(w http.ResponseWriter, r *http.Request) {
 		item := q.doc.Items[i]
 		q.retainQueueAttempt(item, false, "")
 		q.doc.Items = slices.Delete(slices.Clone(q.doc.Items), i, i+1)
+		scrubbedPlain := false
+		if q.laterErr == "" && len(q.later) > 0 {
+			q.later = slices.DeleteFunc(slices.Clone(q.later), func(lit queueItem) bool {
+				if lit.ID != id {
+					return false
+				}
+				if !isSessionItem(lit) {
+					scrubbedPlain = true
+				}
+				return true
+			})
+		}
+		if scrubbedPlain || (!item.NotBefore.IsZero() && item.attempt == nil && len(item.Images) == 0) {
+			q.retireLaterID(item.ID)
+		}
 		return nil
 	})
 }
@@ -346,11 +362,6 @@ func (s *Server) hideAcceptedNativeQueueItems(w http.ResponseWriter, r *http.Req
 		if len(ids) == 0 {
 			return nil
 		}
-		for _, it := range q.later {
-			if ids[it.ID] {
-				return errHeld{"定时待发消息不能按已接收记录清除，请使用撤回"}
-			}
-		}
 		found := map[string]bool{}
 		for _, it := range q.doc.Items {
 			if !ids[it.ID] {
@@ -364,6 +375,11 @@ func (s *Server) hideAcceptedNativeQueueItems(w http.ResponseWriter, r *http.Req
 				return errHeld{"接收结果未知的交接记录不能批量清除，请核对原会话后单独移除"}
 			}
 		}
+		for _, it := range q.later {
+			if ids[it.ID] && !found[it.ID] {
+				return errHeld{"定时待发消息不能按已接收记录清除，请使用撤回"}
+			}
+		}
 		if q.laterErr != "" {
 			for id := range ids {
 				if !found[id] {
@@ -371,10 +387,25 @@ func (s *Server) hideAcceptedNativeQueueItems(w http.ResponseWriter, r *http.Req
 				}
 			}
 		}
+		scrubbedPlain := map[string]bool{}
+		if q.laterErr == "" && len(q.later) > 0 {
+			q.later = slices.DeleteFunc(slices.Clone(q.later), func(lit queueItem) bool {
+				if !found[lit.ID] {
+					return false
+				}
+				if !isSessionItem(lit) {
+					scrubbedPlain[lit.ID] = true
+				}
+				return true
+			})
+		}
 		out := make([]queueItem, 0, len(q.doc.Items))
 		for _, it := range q.doc.Items {
 			if ids[it.ID] {
 				q.retainQueueAttempt(it, false, "")
+				if scrubbedPlain[it.ID] || (!it.NotBefore.IsZero() && it.attempt == nil && len(it.Images) == 0) {
+					q.retireLaterID(it.ID)
+				}
 				continue
 			}
 			out = append(out, it)
@@ -498,7 +529,7 @@ func (h *queueHub) cardSummaryContextChecked(ctx context.Context, run string, ma
 		return 0, 0, 0, nil, err
 	}
 	pending, history, unknown, sched, err = summarizeRunQueueLocked(q)
-	if err == nil && dirErr == nil && q.laterErr == "" && q.doc.SubmittedAt.IsZero() && !q.starting {
+	if err == nil && dirErr == nil && q.laterErr == "" && !q.laterDirty && q.doc.SubmittedAt.IsZero() && !q.starting {
 		postDir := statAnyStamp(dir)
 		postQ := statStamp(filepath.Join(dir, queueFileName))
 		postL := statStamp(filepath.Join(dir, laterFileName))

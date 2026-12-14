@@ -245,7 +245,10 @@ type navClaudeUserBlock struct {
 type navCodexUserLine struct {
 	Type      string `json:"type"`
 	Timestamp string `json:"timestamp"`
-	Payload   struct {
+	Metadata  struct {
+		CompactionOutput bool `json:"compaction_output"`
+	} `json:"metadata"`
+	Payload struct {
 		Type    string            `json:"type"`
 		ID      string            `json:"id"`
 		Role    string            `json:"role"`
@@ -460,7 +463,7 @@ func decodeUserTurnCodex(line []byte) []providers.ChatItem {
 	if json.Unmarshal(line, &r) != nil {
 		return nil
 	}
-	if r.Type != "response_item" || r.Payload.Type != "message" || r.Payload.Role != "user" {
+	if r.Type != "response_item" || r.Metadata.CompactionOutput || r.Payload.Type != "message" || r.Payload.Role != "user" {
 		return nil
 	}
 	if len(r.Payload.Content) == 0 {
@@ -559,28 +562,51 @@ func decodeAssistantAnswerClaude(line []byte) string {
 	return ""
 }
 
+func navCodexToolName(name, namespace string) string {
+	if namespace != "" && !strings.Contains(name, ".") {
+		return namespace + "." + name
+	}
+	return name
+}
+
 func decodeAssistantAnswerCodex(line []byte) string {
 	var r navCodexLine
 	if json.Unmarshal(line, &r) != nil {
 		return ""
 	}
-	if r.Type != "response_item" || r.Payload.Type != "message" || r.Payload.Role != "assistant" {
+	if r.Type != "response_item" || r.Metadata.CompactionOutput {
 		return ""
 	}
-	var texts []string
-	for _, c := range r.Payload.Content {
-		if (c.Type == "input_text" || c.Type == "output_text") && strings.TrimSpace(c.Text) != "" {
-			texts = append(texts, c.Text)
+	switch r.Payload.Type {
+	case "message":
+		if r.Payload.Role != "assistant" {
+			return ""
+		}
+		var texts []string
+		for _, c := range r.Payload.Content {
+			if (c.Type == "input_text" || c.Type == "output_text") && strings.TrimSpace(c.Text) != "" {
+				texts = append(texts, c.Text)
+			}
+		}
+		switch len(texts) {
+		case 0:
+			return ""
+		case 1:
+			return texts[0]
+		default:
+			return strings.Join(texts, "\n")
+		}
+	case "function_call", "custom_tool_call":
+		name := navCodexToolName(r.Payload.Name, r.Payload.Namespace)
+		args := r.Payload.Arguments
+		if args == "" {
+			args = r.Payload.Input
+		}
+		if msg, ok := providers.UserNoticeMessage(name, args); ok {
+			return msg
 		}
 	}
-	switch len(texts) {
-	case 0:
-		return ""
-	case 1:
-		return texts[0]
-	default:
-		return strings.Join(texts, "\n")
-	}
+	return ""
 }
 
 var (
@@ -844,7 +870,29 @@ func (p Page) chatNavigationLower(query, role string) []providers.ChatItem {
 	items := []providers.ChatItem{}
 	for _, record := range p.Records {
 		for _, item := range record.Chat {
-			if item.Type != "message" || item.Role != "user" && item.Role != "assistant" || role != "" && item.Role != role {
+			if item.Type == "tool" {
+				if role != "" && role != "assistant" {
+					continue
+				}
+				if item.Role != "" && item.Role != "assistant" {
+					continue
+				}
+				msg, ok := providers.UserNoticeMessage(item.Name, item.Text)
+				if !ok {
+					continue
+				}
+				text := model.ClipMasked(model.Clean(msg), 65536)
+				if strings.TrimSpace(text) == "" {
+					continue
+				}
+				item.Type = "message"
+				item.Role = "assistant"
+				item.Text = text
+				item.Name = ""
+				item.Call = ""
+				item.Diff = ""
+				item.Output = ""
+			} else if item.Type != "message" || item.Role != "user" && item.Role != "assistant" || role != "" && item.Role != role {
 				continue
 			}
 			at := 0
@@ -908,23 +956,43 @@ func navRecordWanted(engine, role string, head []byte) bool {
 		}
 		return true
 	case "codex":
-		topType, payloadType, payloadRole := navCodexLeading(head)
+		topType, payloadType, payloadRole, payloadName, payloadNS, complete := navCodexLeading(head)
 		if len(topType) > 0 && string(topType) != "response_item" {
 			return false
 		}
-		if len(payloadType) > 0 && string(payloadType) != "message" {
+		switch string(payloadType) {
+		case "":
+			return true
+		case "message":
+			if len(payloadRole) > 0 {
+				pr := string(payloadRole)
+				if pr != "user" && pr != "assistant" {
+					return false
+				}
+				if role != "" && pr != role {
+					return false
+				}
+			}
+			return true
+		case "function_call", "custom_tool_call":
+			if role == "user" {
+				return false
+			}
+			if len(payloadName) > 0 {
+				pn := string(payloadName)
+				if pn == "functions.send_message_to_user_async" {
+					return true
+				}
+				if pn == "send_message_to_user_async" {
+					pns := string(payloadNS)
+					return pns == "" || pns == "functions" || !complete
+				}
+				return false
+			}
+			return !complete
+		default:
 			return false
 		}
-		if len(payloadRole) > 0 {
-			pr := string(payloadRole)
-			if pr != "user" && pr != "assistant" {
-				return false
-			}
-			if role != "" && pr != role {
-				return false
-			}
-		}
-		return true
 	}
 	return false
 }
@@ -956,12 +1024,19 @@ type navClaudeLine struct {
 type navCodexLine struct {
 	Type      string `json:"type"`
 	Timestamp string `json:"timestamp"`
-	Payload   struct {
-		Type    string `json:"type"`
-		ID      string `json:"id"`
-		Role    string `json:"role"`
-		CWD     string `json:"cwd"`
-		Content []struct {
+	Metadata  struct {
+		CompactionOutput bool `json:"compaction_output"`
+	} `json:"metadata"`
+	Payload struct {
+		Type      string `json:"type"`
+		ID        string `json:"id"`
+		Role      string `json:"role"`
+		CWD       string `json:"cwd"`
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+		Arguments string `json:"arguments"`
+		Input     string `json:"input"`
+		Content   []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
@@ -1110,7 +1185,36 @@ func decodeNavCodex(wantRole string, line []byte) []providers.ChatItem {
 	if json.Unmarshal(line, &r) != nil {
 		return nil
 	}
-	if r.Type != "response_item" || r.Payload.Type != "message" {
+	if r.Type != "response_item" || r.Metadata.CompactionOutput {
+		return nil
+	}
+	if r.Payload.Type == "function_call" || r.Payload.Type == "custom_tool_call" {
+		if wantRole == "user" {
+			return nil
+		}
+		name := navCodexToolName(r.Payload.Name, r.Payload.Namespace)
+		args := r.Payload.Arguments
+		if args == "" {
+			args = r.Payload.Input
+		}
+		msg, ok := providers.UserNoticeMessage(name, args)
+		if !ok {
+			return nil
+		}
+		text := model.ClipMasked(model.Clean(msg), 65536)
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		return []providers.ChatItem{{
+			ID:   r.Payload.ID,
+			Type: "message",
+			Role: "assistant",
+			Text: text,
+			At:   r.Timestamp,
+			Cwd:  navCleanCWD(r.Payload.CWD),
+		}}
+	}
+	if r.Payload.Type != "message" {
 		return nil
 	}
 	role := r.Payload.Role
@@ -1281,7 +1385,7 @@ func navClaudeLeading(b []byte) (topType, msgRole []byte, sidechain, compactSumm
 			}
 		case '{':
 			if string(key) == "message" && len(msgRole) == 0 {
-				_, msgRole = navNestedTypeRole(b[i:])
+				_, msgRole, _, _, _ = navNestedTypeRole(b[i:])
 			}
 			return topType, msgRole, sidechain, compactSummary
 		case '[':
@@ -1304,10 +1408,10 @@ func navClaudeLeading(b []byte) (topType, msgRole []byte, sidechain, compactSumm
 	}
 }
 
-func navCodexLeading(b []byte) (topType, payloadType, payloadRole []byte) {
+func navCodexLeading(b []byte) (topType, payloadType, payloadRole, payloadName, payloadNS []byte, complete bool) {
 	i := navSkipSpace(b, 0)
 	if i >= len(b) || b[i] != '{' {
-		return nil, nil, nil
+		return nil, nil, nil, nil, nil, false
 	}
 	i++
 	for {
@@ -1316,57 +1420,57 @@ func navCodexLeading(b []byte) (topType, payloadType, payloadRole []byte) {
 			i = navSkipSpace(b, i+1)
 		}
 		if i < len(b) && b[i] == '}' {
-			return topType, payloadType, payloadRole
+			return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 		}
 		key, next, ok := navPlainString(b, i)
 		if !ok {
-			return topType, payloadType, payloadRole
+			return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 		}
 		i = navSkipSpace(b, next)
 		if i >= len(b) || b[i] != ':' {
-			return topType, payloadType, payloadRole
+			return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 		}
 		i = navSkipSpace(b, i+1)
 		if i >= len(b) {
-			return topType, payloadType, payloadRole
+			return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 		}
 		switch b[i] {
 		case '"':
 			if string(key) == "type" {
 				val, next, ok := navPlainString(b, i)
 				if !ok {
-					return topType, payloadType, payloadRole
+					return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 				}
 				topType = val
 				i = next
 			} else {
 				next, ok := navSkipJSONString(b, i)
 				if !ok {
-					return topType, payloadType, payloadRole
+					return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 				}
 				i = next
 			}
 		case '{':
 			if string(key) == "payload" {
-				payloadType, payloadRole = navNestedTypeRole(b[i:])
+				payloadType, payloadRole, payloadName, payloadNS, complete = navNestedTypeRole(b[i:])
 			}
-			return topType, payloadType, payloadRole
+			return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 		case '[':
-			return topType, payloadType, payloadRole
+			return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 		default:
 			_, next, ok := navSkipPrimitive(b, i)
 			if !ok {
-				return topType, payloadType, payloadRole
+				return topType, payloadType, payloadRole, payloadName, payloadNS, complete
 			}
 			i = next
 		}
 	}
 }
 
-func navNestedTypeRole(b []byte) (typ, role []byte) {
+func navNestedTypeRole(b []byte) (typ, role, name, namespace []byte, complete bool) {
 	i := navSkipSpace(b, 0)
 	if i >= len(b) || b[i] != '{' {
-		return nil, nil
+		return nil, nil, nil, nil, false
 	}
 	i++
 	for {
@@ -1375,19 +1479,19 @@ func navNestedTypeRole(b []byte) (typ, role []byte) {
 			i = navSkipSpace(b, i+1)
 		}
 		if i < len(b) && b[i] == '}' {
-			return typ, role
+			return typ, role, name, namespace, true
 		}
 		key, next, ok := navPlainString(b, i)
 		if !ok {
-			return typ, role
+			return typ, role, name, namespace, false
 		}
 		i = navSkipSpace(b, next)
 		if i >= len(b) || b[i] != ':' {
-			return typ, role
+			return typ, role, name, namespace, false
 		}
 		i = navSkipSpace(b, i+1)
 		if i >= len(b) {
-			return typ, role
+			return typ, role, name, namespace, false
 		}
 		switch b[i] {
 		case '"':
@@ -1395,30 +1499,44 @@ func navNestedTypeRole(b []byte) (typ, role []byte) {
 			case "type":
 				val, next, ok := navPlainString(b, i)
 				if !ok {
-					return typ, role
+					return typ, role, name, namespace, false
 				}
 				typ = val
 				i = next
 			case "role":
 				val, next, ok := navPlainString(b, i)
 				if !ok {
-					return typ, role
+					return typ, role, name, namespace, false
 				}
 				role = val
+				i = next
+			case "name":
+				val, next, ok := navPlainString(b, i)
+				if !ok {
+					return typ, role, name, namespace, false
+				}
+				name = val
+				i = next
+			case "namespace":
+				val, next, ok := navPlainString(b, i)
+				if !ok {
+					return typ, role, name, namespace, false
+				}
+				namespace = val
 				i = next
 			default:
 				next, ok := navSkipJSONString(b, i)
 				if !ok {
-					return typ, role
+					return typ, role, name, namespace, false
 				}
 				i = next
 			}
 		case '{', '[':
-			return typ, role
+			return typ, role, name, namespace, false
 		default:
 			_, next, ok := navSkipPrimitive(b, i)
 			if !ok {
-				return typ, role
+				return typ, role, name, namespace, false
 			}
 			i = next
 		}

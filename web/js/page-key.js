@@ -175,31 +175,38 @@ export function mediaURL(url) {
 // retryImageWithMediaKey attaches an error handler to an <img> loaded from an
 // /api/ URL. If the image failed before the session's media key was ready, it
 // fetches the media key once and retries with ?mk= before invoking onFail().
-export function retryImageWithMediaKey(img, rawUrl, onFail) {
+export function retryImageWithMediaKey(img, rawUrl, onFail, onSettle = null) {
   if (!img || typeof img.addEventListener !== 'function') return;
   let retried = false;
   let failed = false;
-  const fail = () => {
+  const fail = (asyncFailure = false) => {
     if (failed) return;
     failed = true;
     img.removeEventListener?.('error', onError);
+    const parent = img.parentNode;
     onFail?.();
+    if (typeof onSettle === 'function') {
+      onSettle(img);
+    } else if (asyncFailure && typeof Event === 'function') {
+      const target = img.isConnected ? img : (parent?.isConnected ? parent : null);
+      target?.dispatchEvent?.(new Event('chat-image-settle', { bubbles: true }));
+    }
   };
   const onError = () => {
     const cur = String(img.getAttribute?.('src') || img.src || '');
     const hasMK = /(?:[?&])mk=/.test(cur);
     if (retried || hasMK || !key || typeof rawUrl !== 'string' || !rawUrl.startsWith('/api/')) {
-      fail();
+      fail(false);
       return;
     }
     retried = true;
     Promise.resolve(ensureMediaKey()).then((ok) => {
       if (failed) return;
-      if (!ok || !media) { fail(); return; }
+      if (!ok || !media) { fail(true); return; }
       const next = mediaURL(rawUrl);
-      if (!next || next === cur) { fail(); return; }
+      if (!next || next === cur) { fail(true); return; }
       img.src = next;
-    }, fail);
+    }, () => fail(true));
   };
   img.addEventListener('error', onError);
 }

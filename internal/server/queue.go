@@ -167,9 +167,44 @@ type queueDoc struct {
 	// (BG14-01: a dialog of a CLI without hooks took the screen before its
 	// Enter); cleared by the next complete write.
 	Notice string `json:"notice,omitempty"`
+	// RetiredLater records the ids of plain scheduled messages that have
+	// already been promoted, withdrawn, or hidden from queue-later.json.
+	// Bounded separately from Sent so ordinary send turnover cannot resurrect
+	// a stale queue-later.json copy.
+	RetiredLater []string `json:"retired_later,omitempty"`
 }
 
-const sentKeep = 32
+const (
+	sentKeep         = 32
+	laterRetiredKeep = 512
+)
+
+// retireLaterID records a plain scheduled message id as retired so a stale
+// queue-later.json copy can never be re-promoted. It reports whether id was
+// newly added. While q.laterDirty is true, no ids are dropped so a pending
+// queue-later.json rewrite stays fully suppressed. q is locked.
+func (q *runQueue) retireLaterID(id string) bool {
+	if id == "" || slices.Contains(q.doc.RetiredLater, id) {
+		return false
+	}
+	retired := append(slices.Clone(q.doc.RetiredLater), id)
+	if !q.laterDirty && len(retired) > laterRetiredKeep {
+		retired = retired[len(retired)-laterRetiredKeep:]
+	}
+	q.doc.RetiredLater = retired
+	return true
+}
+
+func (q *runQueue) isHiddenID(id string) bool {
+	return slices.ContainsFunc(q.hidden, func(row sessionQueueItem) bool { return row.Item.ID == id })
+}
+
+func (q *runQueue) isLaterSuppressed(id string) bool {
+	return indexOf(q.doc.Items, id) >= 0 ||
+		slices.Contains(q.doc.Sent, id) ||
+		q.isHiddenID(id) ||
+		slices.Contains(q.doc.RetiredLater, id)
+}
 
 // pastedOut is the last pasted message the user sent from the terminal.
 type pastedOut struct {
@@ -383,9 +418,11 @@ type runQueue struct {
 	codexClearedSession string
 	codexClearedLaunch  string
 	// later are the scheduled messages (queue_later.go); laterErr is set when
-	// their file cannot be used.
+	// their file cannot be used. laterDirty tracks a failed queue-later.json
+	// rewrite after durable retirement so subsequent ticks retry saveLater.
 	later          []queueItem
 	laterErr       string
+	laterDirty     bool
 	hidden         []sessionQueueItem // bounded native anti-replay outcomes, never visible history
 	sessionPending bool               // persisted constrained entries need updating/clearing
 }
@@ -649,7 +686,7 @@ func (h *queueHub) release(run string, q *runQueue) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	q.users--
-	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.codexClearedSession == "" {
+	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.codexClearedSession == "" && !q.laterDirty {
 		delete(h.runs, run)
 		return
 	}
@@ -726,14 +763,19 @@ func (h *queueHub) scheduled(run string) *wakeSummary {
 	return v
 }
 
-// save persists q; q is locked.
-func (q *runQueue) save(run string) error {
+// writeOrdinaryDoc writes queue.json without re-running saveSession; q is locked.
+func (q *runQueue) writeOrdinaryDoc(run string) error {
 	if q.doc.Items == nil {
 		q.doc.Items = []queueItem{}
 	}
 	doc := q.doc
 	doc.Items = withoutSession(doc.Items)
-	err := q.saveSession(run, func() error { return store.Write(run, queueFileName, doc) })
+	return store.Write(run, queueFileName, doc)
+}
+
+// save persists q; q is locked.
+func (q *runQueue) save(run string) error {
+	err := q.saveSession(run, func() error { return q.writeOrdinaryDoc(run) })
 	q.invalidateSummary(run)
 	return err
 }
@@ -874,24 +916,50 @@ func (h *queueHub) deliverAll() {
 	}
 	h.mu.Lock()
 	all := make(map[string]*runQueue, len(h.runs))
+	type offlineRun struct {
+		run string
+		q   *runQueue
+	}
+	var offline []offlineRun
 	for run, q := range h.runs {
 		if _, ok := terms[run]; !ok {
 			if q.users == 0 && q.gen <= snapGen {
-				// The disk remains the source of truth for historical queues. An
-				// active caller pins its lock until it has saved its changes, and
-				// any run touched after snapGen may belong to a terminal created
-				// concurrently with agentTerminals().
-				delete(h.runs, run)
+				// Pin briefly so we can check/retry q.laterDirty without
+				// violating the q.mu -> h.mu lock order.
+				q.users++
+				offline = append(offline, offlineRun{run: run, q: q})
 			}
 			continue
 		}
 		all[run] = q
 	}
 	h.mu.Unlock()
+	for _, item := range offline {
+		item.q.mu.Lock()
+		if item.q.laterDirty && item.q.laterErr == "" {
+			if err := item.q.saveLater(item.run); err != nil {
+				log.Printf("queue %s: scheduled file: %v", item.run, err)
+			} else {
+				item.q.laterDirty = false
+			}
+		}
+		keepDirty := item.q.laterDirty
+		h.mu.Lock()
+		item.q.users--
+		if !keepDirty && item.q.users == 0 && item.q.gen <= snapGen {
+			// The disk remains the source of truth for historical queues. An
+			// active caller pins its lock until it has saved its changes, and
+			// any run touched after snapGen may belong to a terminal created
+			// concurrently with agentTerminals().
+			delete(h.runs, item.run)
+		}
+		h.mu.Unlock()
+		item.q.mu.Unlock()
+	}
 	var runs, steering []string
 	for run, q := range all {
 		q.mu.Lock()
-		if pendingCount(q.doc.Items) > 0 || !q.doc.HeldAt.IsZero() || q.laterDue(time.Now()) || (q.starting && q.startWaitDone) {
+		if pendingCount(q.doc.Items) > 0 || !q.doc.HeldAt.IsZero() || q.laterDue(time.Now()) || q.laterDirty || (q.starting && q.startWaitDone) {
 			runs = append(runs, run)
 		}
 		if q.steerPending(time.Now()) {
@@ -1332,6 +1400,13 @@ type DeliverResult struct {
 	Note    string `json:"note,omitempty"`
 }
 
+// isInteractiveChatSource reports whether source is an interactive chat UI
+// client ("chat" on desktop/web or "ios" on mobile, consistent with
+// automaticPageHold in queue_pty.go).
+func isInteractiveChatSource(source string) bool {
+	return source == "chat" || source == "ios"
+}
+
 // checkDeliverLocked validates an incoming delivery under q.mu: durable attempt
 // dedup/room, in-process ID dedup (including q.later when checkLater is true),
 // and MaxPending capacity. When existing is true, res is the idempotent answer
@@ -1577,16 +1652,32 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		}
 		// An unanswered native async Codex question has no dialog, but that fact
 		// alone never authorises a terminal write. Only the user's ordinary Chat
-		// auto-send enters this scoped path, with no pending or scheduled delivery
-		// to jump. It goes to Codex's native queue so the CLI owns delivery timing;
-		// if native queueing is unavailable it remains in Argo's queue.
-		if opt.When == "auto" && opt.User && opt.Source == "chat" && opt.Submit && len(it.Images) == 0 &&
+		// auto-send enters this scoped path, with no pending or due scheduled
+		// delivery to jump (a future scheduled message waits for its own time
+		// and does not block immediate Chat). It goes to Codex's native queue so
+		// the CLI owns delivery timing; if native queueing is unavailable it
+		// remains in Argo's queue.
+		if opt.When == "auto" && opt.User && isInteractiveChatSource(opt.Source) && opt.Submit && len(it.Images) == 0 &&
 			!providers.CodexSlashCommand(it.Text) && t.engine == "codex" && t.view.State == state.Waiting &&
 			t.asyncAskOnly && t.hold == "" && !q.starting && !q.interrupting && !q.switchingModel &&
-			pendingCount(q.doc.Items) == 0 && len(q.later) == 0 && q.nativeUnknownHold() == "" {
-			res, changed, err := h.deliverAsyncChat(run, q, t, it)
-			nativeChanged = changed
-			return res, err
+			pendingCount(q.doc.Items) == 0 && q.nativeUnknownHold() == "" {
+			now := time.Now()
+			if q.laterDue(now) {
+				if promoted, perr := h.promoteDue(run, q, now); perr != nil {
+					log.Printf("queue %s: scheduled messages: %v", run, perr)
+				} else if promoted > 0 {
+					// promoteDue already committed q.doc (including any released
+					// hold and promoted items) to disk; keep held in sync so a
+					// later enqueue error cannot roll back the committed promotion.
+					held = q.doc
+					nativeChanged = true
+				}
+			}
+			if pendingCount(q.doc.Items) == 0 && !q.laterDue(now) {
+				res, changed, err := h.deliverAsyncChat(run, q, t, it)
+				nativeChanged = nativeChanged || changed
+				return res, err
+			}
 		}
 		if opt.When == "now" {
 			if q.interrupting {
@@ -1643,12 +1734,12 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			}
 		}
 		deadHold := t.hold != "" && !(t.awaitingViewer && t.info.Alive)
-		resumeFromError := opt.When == "auto" && opt.User && opt.Source == "chat" && opt.Submit &&
+		resumeFromError := opt.When == "auto" && opt.User && isInteractiveChatSource(opt.Source) && opt.Submit &&
 			nextLive(q.doc.Items) < 0 && !q.starting && !q.interrupting && q.doc.HeldAt.IsZero() &&
 			q.pastedHead() == nil && q.nativeUnknownHold() == "" && t.hold == "" && t.wait == "" &&
 			!justSubmitted(q.doc, t, now) && t.view.State == state.Error && h.errorChatPromptIdle(t)
 		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || pasteAttachment || resumeFromError ||
-			(opt.When == "auto" && opt.User && opt.Source == "chat" && deadHold) ||
+			(opt.When == "auto" && opt.User && isInteractiveChatSource(opt.Source) && deadHold) ||
 			(opt.When == "auto" && nextLive(q.doc.Items) < 0 && (deadHold || (!q.starting && !q.interrupting && autoHold(t, q.doc, now) == "")))
 		if !opt.User && opt.When != "now" && h.automaticPageHold(t, it) != "" {
 			direct = false

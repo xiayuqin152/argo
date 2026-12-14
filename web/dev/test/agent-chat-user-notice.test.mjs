@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { projectChat, toolPresentation } from '../../js/agent-chat-tools-model.js';
+import { extractTruncatedNoticeMessage, isUserNoticeToolName, projectChat, toolPresentation } from '../../js/agent-chat-tools-model.js';
 
 const tool = (id, name, args, fields = {}) => ({
   id: `fc_${id}`, call: `call_${id}`, type: 'tool', role: 'assistant', name,
@@ -210,4 +210,158 @@ test('shell argv wrappers and structured failure state merge without replacing f
   assert.equal(views[0].output, 'FAIL');
   assert.equal(views[0].failed, true);
   assert.equal(views[0].exit, 2);
+});
+
+test('Boundary B: backend-preserved and raw severed truncated user notices render as user-notice while untruncated malformed stays other', () => {
+  assert.equal(isUserNoticeToolName('send_message_to_user_async'), true);
+  assert.equal(isUserNoticeToolName('functions.send_message_to_user_async'), true);
+  assert.equal(isUserNoticeToolName('mcp__team__send_message_to_user_async'), false);
+
+  // 1. Backend-preserved truncated notice (valid JSON with ellipsis + truncatedFields: ['text']).
+  const preserved = tool('preserved', 'send_message_to_user_async', { message: '长通知前文…' }, { truncated: true, truncatedFields: ['text'] });
+  const preservedView = toolPresentation(preserved, result(preserved.call, '{"accepted":false}'));
+  assert.equal(preservedView.kind, 'user-notice');
+  assert.equal(preservedView.message, '长通知前文…');
+  assert.equal(preservedView.failed, true);
+
+  // 2. Raw severed notice with truncatedFields: ['text'] or truncated: true recovers decoded message cleanly.
+  const severedCases = [
+    {
+      name: 'standard escapes without trailing ellipsis',
+      raw: '{"message":"第一行\\n第二行\\t\\"引用\\"\\u4e2d\\u6587',
+      want: '第一行\n第二行\t"引用"中文…',
+    },
+    {
+      name: 'already ends with ellipsis from backend cut',
+      raw: '{"message":"已截断内容…',
+      want: '已截断内容…',
+    },
+    {
+      name: 'cut right after backslash',
+      raw: '{"message":"safe prefix\\',
+      want: 'safe prefix…',
+    },
+    {
+      name: 'cut inside unicode escape with trailing ellipsis',
+      raw: '{"message":"safe prefix\\u003…',
+      want: 'safe prefix…',
+    },
+    {
+      name: 'cut between UTF-16 surrogate pair',
+      raw: '{"message":"emoji \\uD83D…',
+      want: 'emoji …',
+    },
+    {
+      name: 'complete UTF-16 surrogate pair preserved',
+      raw: '{"message":"emoji \\uD83D\\uDE00 ok',
+      want: 'emoji 😀 ok…',
+    },
+    {
+      name: 'earlier keys and nested object skipped before top-level message',
+      raw: '{"delivery":"async","meta":{"message":"nested","list":[1,true,null]},"message":"real notice',
+      want: 'real notice…',
+    },
+  ];
+  for (const tc of severedCases) {
+    assert.equal(extractTruncatedNoticeMessage(tc.raw), tc.want, tc.name);
+    const call = tool('sev', 'functions.send_message_to_user_async', tc.raw, { truncatedFields: ['text'] });
+    const view = toolPresentation(call, result(call.call, '{"accepted":false}'));
+    assert.equal(view.kind, 'user-notice', tc.name);
+    assert.equal(view.label, '发送消息', tc.name);
+    assert.equal(view.message, tc.want, tc.name);
+    assert.equal(view.failed, true, `${tc.name}: recovered notice must apply user-notice result semantics`);
+  }
+
+  // Also works with truncated: true alone (without truncatedFields).
+  const legacyFlag = tool('legacy-trunc', 'send_message_to_user_async', '{"message":"truncated via flag', { truncated: true });
+  const legacyView = toolPresentation(legacyFlag);
+  assert.equal(legacyView.kind, 'user-notice');
+  assert.equal(legacyView.message, 'truncated via flag…');
+
+  // 3. Truncated blank, non-string, or nested-only message MUST stay kind: 'other'.
+  for (const bad of [
+    '{',
+    '{"message":"   \\n\\t ',
+    '{"message":7',
+    '{"message":null',
+    '{"meta":{"message":"nested only',
+    '[{"message":"array root',
+  ]) {
+    assert.equal(extractTruncatedNoticeMessage(bad), '', `must reject ${bad}`);
+    const view = toolPresentation(tool('bad-trunc', 'send_message_to_user_async', bad, { truncated: true, truncatedFields: ['text'] }));
+    assert.equal(view.kind, 'other', `truncated bad ${bad} must stay other`);
+  }
+
+  // 4. Untruncated malformed JSON MUST stay kind: 'other' (toolArgs remains strict).
+  for (const raw of ['{', '{"message":"looks cut but not truncated']) {
+    const view = toolPresentation(tool('untrunc', 'send_message_to_user_async', raw));
+    assert.equal(view.kind, 'other', `untruncated ${raw} must stay other`);
+    assert.equal(view.message, undefined);
+  }
+
+  // 5. truncatedFields is authoritative when present: truncated: true from a non-text field (e.g. cwd) must NOT invoke truncated-notice recovery.
+  const nonTextTruncCall = tool('nontext-trunc', 'functions.send_message_to_user_async', '{"message":"unterminated malformed text', {
+    truncated: true,
+    truncatedFields: ['cwd'],
+  });
+  const nonTextTruncView = toolPresentation(nonTextTruncCall, result(nonTextTruncCall.call, '{"accepted":false,"error":"closed"}'));
+  assert.equal(nonTextTruncView.kind, 'other', 'non-text truncatedFields must not promote malformed JSON to user-notice');
+  assert.equal(nonTextTruncView.message, undefined);
+  assert.equal(nonTextTruncView.failed, false, 'non-text truncated call must not adopt user-notice result envelope parsing');
+
+  const emptyFieldsTruncView = toolPresentation(tool('empty-fields', 'send_message_to_user_async', '{"message":"unterminated', {
+    truncated: true,
+    truncatedFields: [],
+  }));
+  assert.equal(emptyFieldsTruncView.kind, 'other', 'empty truncatedFields array overrides truncated: true');
+
+  const multiFieldsTruncView = toolPresentation(tool('multi-fields', 'send_message_to_user_async', '{"message":"cut with cwd', {
+    truncated: true,
+    truncatedFields: ['cwd', 'text'],
+  }));
+  assert.equal(multiFieldsTruncView.kind, 'user-notice');
+  assert.equal(multiFieldsTruncView.message, 'cut with cwd…');
+
+  // 6. Mid-string malformed JSON escapes, control chars, lone/unpaired surrogates, and trailing garbage MUST be rejected even when truncated.
+  for (const malformed of [
+    '{"message":"C:\\ok\\Ubadpath","pad":"aaaa…',
+    '{"message":"line1\nline2","pad":"aaaa…',
+    '{"message":"tab\there","pad":"aaaa…',
+    '{"message":"bad\\u123Ztail","pad":"aaaa…',
+    '{"message":"bad\\uDC00tail","pad":"aaaa…',
+    '{"message":"bad\\uD83Dtail","pad":"aaaa…',
+    '{"message":"bad\\uD83D\\uD8…',
+    `{"message":"bad\uDC00tail","pad":"aaaa…`,
+    `{"message":"bad\uD83Dtail","pad":"aaaa…`,
+    '{"message":"hello" GARBAGE …',
+    '{"message":"hello"} GARBAGE …',
+    '{"message":"hello", 123: 456 …',
+    '{"message":"hello","other":INVALID …',
+    '{"message":"hello","n":123abc…',
+    '{"message":"hello","flag":truX…',
+    '{"message":"hello","other":"line1\nline2","pad":"aaaa…',
+  ]) {
+    assert.equal(extractTruncatedNoticeMessage(malformed), '', `malformed truncated JSON must be rejected: ${JSON.stringify(malformed)}`);
+    const view = toolPresentation(tool('malformed-trunc', 'send_message_to_user_async', malformed, {
+      truncated: true,
+      truncatedFields: ['text'],
+    }));
+    assert.equal(view.kind, 'other', `malformed truncated JSON must stay other: ${JSON.stringify(malformed)}`);
+  }
+
+  // Valid EOF/ellipsis truncation cuts (escape/surrogate/number/literal/nested post-message cuts) remain supported.
+  for (const [raw, want] of [
+    ['{"message":"trail slash\\…', 'trail slash…'],
+    ['{"message":"partial hex\\u12…', 'partial hex…'],
+    ['{"message":"partial pair\\uD83D\\uDC…', 'partial pair…'],
+    [`{"message":"raw high\uD83D…`, 'raw high…'],
+    ['{"message":"hello","other":"cut value…', 'hello'],
+    ['{"message":"hello","n":123.…', 'hello'],
+    ['{"message":"hello","n":123e+…', 'hello'],
+    ['{"message":"hello","n":-…', 'hello'],
+    ['{"message":"hello","flag":tru…', 'hello'],
+    ['{"message":"hello","meta":{"list":[1,2,"tail…', 'hello'],
+  ]) {
+    assert.equal(extractTruncatedNoticeMessage(raw), want, `valid truncated cut should recover: ${JSON.stringify(raw)}`);
+  }
 });

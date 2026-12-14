@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,7 +104,7 @@ func TestChatEventsProjectedAndExcludedFromUserTurnsAndNavigation(t *testing.T) 
 		t.Fatalf("ReadChatNavigation matched event text: %+v", navSearch)
 	}
 
-	// Codex transcript with all 3 compact record types
+	// Codex transcript with all 3 compact record types (compacted emits 0 items and never leaks replacement_history)
 	codexPath := filepath.Join(dir, "codex.jsonl")
 	codexLines := []string{
 		`{"type":"response_item","timestamp":"2026-12-08T02:00:00Z","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"Explain cache"}]}}`,
@@ -122,13 +123,16 @@ func TestChatEventsProjectedAndExcludedFromUserTurnsAndNavigation(t *testing.T) 
 	var cEvents []providers.ChatItem
 	for _, rec := range cPage.Records {
 		for _, it := range rec.Chat {
+			if strings.Contains(it.Text, "SECRET_HISTORY") {
+				t.Fatalf("compacted replacement_history leaked: %+v", it)
+			}
 			if it.Type == "event" {
 				cEvents = append(cEvents, it)
 			}
 		}
 	}
-	if len(cEvents) != 3 {
-		t.Fatalf("codex ReadChatPage events = %+v, want 3", cEvents)
+	if len(cEvents) != 2 {
+		t.Fatalf("codex ReadChatPage events = %+v, want 2 (excluding compacted)", cEvents)
 	}
 	for i, ev := range cEvents {
 		if ev.Role != "system" || ev.Name != "compact" || ev.Text != "已压缩上下文" || ev.Cwd != "" {
@@ -141,12 +145,15 @@ func TestChatEventsProjectedAndExcludedFromUserTurnsAndNavigation(t *testing.T) 
 	}
 	evCount := 0
 	for _, it := range cBounded.Items {
+		if strings.Contains(it.Text, "SECRET_HISTORY") {
+			t.Fatalf("bounded compacted replacement_history leaked: %+v", it)
+		}
 		if it.Type == "event" {
 			evCount++
 		}
 	}
-	if evCount != 3 {
-		t.Fatalf("codex ReadBoundedChatPage event count = %d, want 3", evCount)
+	if evCount != 2 {
+		t.Fatalf("codex ReadBoundedChatPage event count = %d, want 2 (excluding compacted)", evCount)
 	}
 	cTurns, _, err := ReadChatUserTurns(context.Background(), "codex", codexPath)
 	if err != nil {
@@ -161,5 +168,109 @@ func TestChatEventsProjectedAndExcludedFromUserTurnsAndNavigation(t *testing.T) 
 	}
 	if len(cNav) != 2 {
 		t.Fatalf("codex ReadChatNavigation leaked events: %+v", cNav)
+	}
+}
+
+func TestCodexCompactionSequenceAndNegativeControl(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	sessDir := filepath.Join(home, "sessions", "2026", "12", "08")
+	if err := os.MkdirAll(sessDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sid := "019a0000-0000-4000-8000-000000000088"
+	path := filepath.Join(sessDir, "rollout-2026-12-08T03-00-00-"+sid+".jsonl")
+
+	handoffHeader := "## Handoff Summary\n### Completed\n- Verified build\n### Next Steps\n- Finish cleanup\n"
+	compactionBody := handoffHeader + "COMPACTION_INTERNAL_ONLY " + strings.Repeat("s", 7956-len(handoffHeader)-len("COMPACTION_INTERNAL_ONLY "))
+	visibleHandoff := handoffHeader + "USER_REQUESTED_HANDOFF_VISIBLE"
+	quote := func(s string) string {
+		b, _ := json.Marshal(s)
+		return string(b)
+	}
+
+	lines := []string{
+		`{"type":"session_meta","timestamp":"2026-12-08T03:00:00.000Z","payload":{"id":"` + sid + `","cwd":"/work/demo","originator":"codex_cli_rs"}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:01.000Z","payload":{"type":"message","id":"u-start","role":"user","content":[{"type":"input_text","text":"Run full refactor and verify"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:02.000Z","payload":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"exec_command","arguments":"{\"cmd\":\"go test ./...\"}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:03.000Z","payload":{"type":"function_call_output","id":"fco-1","call_id":"call-1","output":"ok"}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:04.000Z","metadata":{"compaction_output":true},"payload":{"type":"reasoning","id":"cmp-reason","summary":[{"type":"summary_text","text":"COMPACTION_REASONING_HIDDEN"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:04.005Z","metadata":{"compaction_output":true},"payload":{"type":"message","id":"cmp-msg","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":` + quote(compactionBody) + `}]}}`,
+		`{"type":"compacted","timestamp":"2026-12-08T03:00:04.016Z","payload":{"id":"cmp-raw","message":"","replacement_history":[{"text":"COMPACTION_REPLACEMENT_SECRET"}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-08T03:00:04.022Z","payload":{"type":"item_completed","item":{"type":"ContextCompaction","id":"cmp-ev"}}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:05.000Z","payload":{"type":"function_call","id":"fc-2","call_id":"call-2","name":"exec_command","arguments":"{\"cmd\":\"go vet ./...\"}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:06.000Z","payload":{"type":"message","id":"a-progress","role":"assistant","content":[{"type":"output_text","text":"Continuing after compaction."}]}}`,
+		// Negative control: user asks for a handoff doc with identical headings (NO compaction_output).
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:10.000Z","payload":{"type":"message","id":"u-handoff","role":"user","content":[{"type":"input_text","text":"Please write a handoff document"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-08T03:00:11.000Z","payload":{"type":"message","id":"a-handoff","role":"assistant","content":[{"type":"output_text","text":` + quote(visibleHandoff) + `}]}}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	page, err := ReadChatPageAfter(ctx, "codex", path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactCount := 0
+	sawProgress := false
+	sawVisibleHandoff := false
+	for _, rec := range page.Records {
+		for _, it := range rec.Chat {
+			if strings.Contains(it.Text, "COMPACTION_INTERNAL_ONLY") ||
+				strings.Contains(it.Text, "COMPACTION_REASONING_HIDDEN") ||
+				strings.Contains(it.Text, "COMPACTION_REPLACEMENT_SECRET") {
+				t.Fatalf("ReadChatPageAfter leaked compaction internals: %+v", it)
+			}
+			if it.Type == "event" && it.Name == "compact" {
+				compactCount++
+			}
+			if it.ID == "a-progress" && it.Text == "Continuing after compaction." {
+				sawProgress = true
+			}
+			if it.ID == "a-handoff" && strings.Contains(it.Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+				sawVisibleHandoff = true
+			}
+		}
+	}
+	if compactCount != 1 || !sawProgress || !sawVisibleHandoff {
+		t.Fatalf("ReadChatPageAfter: compactCount=%d sawProgress=%v sawVisibleHandoff=%v", compactCount, sawProgress, sawVisibleHandoff)
+	}
+
+	bp, err := ReadBoundedChatPage(ctx, "codex", path, "0:0", "after", model.TerminalAgentIdentity{Run: "r8", Engine: "codex", Session: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCompact := 0
+	bVisibleHandoff := false
+	for _, it := range bp.Items {
+		if strings.Contains(it.Text, "COMPACTION_INTERNAL_ONLY") ||
+			strings.Contains(it.Text, "COMPACTION_REASONING_HIDDEN") ||
+			strings.Contains(it.Text, "COMPACTION_REPLACEMENT_SECRET") {
+			t.Fatalf("ReadBoundedChatPage leaked compaction internals: %+v", it)
+		}
+		if it.Type == "event" && it.Name == "compact" {
+			bCompact++
+		}
+		if it.ID == "a-handoff" && strings.Contains(it.Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+			bVisibleHandoff = true
+		}
+	}
+	if bCompact != 1 || !bVisibleHandoff {
+		t.Fatalf("ReadBoundedChatPage: bCompact=%d bVisibleHandoff=%v", bCompact, bVisibleHandoff)
+	}
+
+	// Session index FirstReply must skip compaction_output and pick the real assistant reply.
+	ix := New(Options{CodexHomes: []string{home}, CacheDir: t.TempDir()})
+	list, err := ix.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("indexed sessions = %+v, want 1", list)
+	}
+	if strings.Contains(list[0].FirstReply, "COMPACTION_INTERNAL_ONLY") || list[0].FirstReply != "Continuing after compaction." {
+		t.Fatalf("session FirstReply = %q, want %q", list[0].FirstReply, "Continuing after compaction.")
 	}
 }

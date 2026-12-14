@@ -1832,18 +1832,20 @@ async function openAgentRow(ws, item) {
   const seq = ++navSeq;
   landing = { ws: ws.id, id: item.terminalId, seq };
   let landed = false;
+  const existingPane = typeof paneOf === 'function' ? paneOf(item.terminalId, ws.hostID) : null;
+  const wantLatest = !!(item.unread || existingPane?.unread?.() || existingPane?.chat?.tailEnd !== undefined);
   try {
     const local = sameHostID(ws.hostID || activeHostID(), activeHostID());
     const nav = hooks.pick(ws.id, item.context || null, ws.hostID);
     // N4: a revisited workspace is drawn with its live panes before the list
     // read ends; the Agent's terminal takes the keyboard now.
-    const early = isFocusedWs(ws) && workspaceSettling() && focusTerminal(item.terminalId);
+    const early = isFocusedWs(ws) && workspaceSettling() && focusTerminal(item.terminalId, { revealLatest: wantLatest });
     const ui = local ? app.ui : null, ctx = app.ui.ctx;
     try { await nav; }
     catch (e) { toastError('打开 Agent 失败：', e); return; }
     if (seq !== navSeq || !isFocusedWs(ws) || (ui && (app.ui !== ui || app.ui.ctx !== ctx))) return;
     // The existing terminal is the destination; never open a new session page.
-    landed = early ? !!paneOf(item.terminalId) : await openTerminal(item.terminalId, { hostID: ws.hostID, ws: ws.id, valid: () => seq === navSeq });
+    landed = early ? !!paneOf(item.terminalId) : await openTerminal(item.terminalId, { hostID: ws.hostID, ws: ws.id, valid: () => seq === navSeq, revealLatest: wantLatest });
   } finally {
     // Not landed (failed, gone, or overtaken): the tree stops showing this
     // Agent as the destination.

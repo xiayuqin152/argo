@@ -390,6 +390,12 @@ func boundedChatItem(raw BoundedChatItem, at chatCursor, cap int) BoundedChatIte
 		var cut bool
 		if field.name == "text" && item.referenceSources != nil {
 			value, cut, item.referenceSources.spans = boundedChatStringWithSpans(*field.value, cap, item.referenceSources.spans)
+		} else if field.name == "text" && item.Type == "tool" && providers.IsUserNoticeToolName(item.Name) {
+			var handled bool
+			value, cut, handled = boundedUserNoticeJSON(context.Background(), item.Name, *field.value, cap)
+			if !handled {
+				value, cut = boundedChatString(*field.value, cap)
+			}
 		} else {
 			value, cut = boundedChatString(*field.value, cap)
 		}

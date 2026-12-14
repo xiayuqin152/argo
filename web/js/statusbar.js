@@ -451,10 +451,8 @@ function renderSlot(key, shared) {
     }
     case 'indexWarning': {
       const warning = indexWarning(index);
-      const sig = warning ? `${warning.text}\0${warning.title}` : '';
-      return updateSlot(key, sig, () => (warning
-        ? h('span.sb-item', { title: warning.title, 'aria-label': warning.text + '。' + warning.title }, warning.text)
-        : null));
+      const sig = warning ? `${warning.text}\0${warning.title || ''}` : '';
+      return updateSlot(key, sig, () => (warning ? detailItem('index-warning', '.warn', warning.text, warning.title) : null));
     }
     case 'index': {
       const idx = index.filter((x) => x.state === 'indexing');

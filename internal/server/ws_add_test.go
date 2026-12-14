@@ -309,6 +309,7 @@ func TestLinkedWorktreesComeWithTheirRepository(t *testing.T) {
 	dial := func(ws wsView, root string) *feedConn {
 		conn := e.feed(t, "watch", ws.ID, map[string]any{"roots": []string{root}})
 		readType(t, conn, "git", 5*time.Second)
+		eventually(t, "git watch in place", func() bool { return e.s.watches.Watching(root) })
 		return conn
 	}
 	conn := dial(v, a)

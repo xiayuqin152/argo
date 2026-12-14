@@ -288,7 +288,7 @@ test('Part B (renderTab): closing/collapsing split browser pane preserves Chat b
   assert.equal(chat.jump.hidden, true);
 
   // Scenario 2: User scrolls up to read mid-history message m4 (stuck = false); reopening/closing browser keeps exact anchor!
-  dispatch(chat.scroller, 'wheel');
+  dispatch(chat.scroller, 'wheel', { deltaY: -40 });
   // m1..m3 are 3*300 = 900px, so scrollTop = 940 puts m4 at top -40px from scrollerTop.
   f.setScrollTopRaw(940);
   dispatch(chat.scroller, 'scroll');
@@ -323,7 +323,25 @@ test('Part B (FloatingTerminal): floating attach and close preserve Chat bottom-
   const { pane, chat, geom, dispatch } = f;
   const viewSrc = readJS('floating-terminal.js');
 
-  const slot = { isConnected: true, replaceWith(node) { this.isConnected = false; f.resetScrollTopAsBrowserDetach(); node.isConnected = true; } };
+  const tabHost = f.context.h('div.tab-host');
+  f.document.body.append(tabHost);
+  tabHost.append(pane.el);
+  const floatBody = f.context.h('div.floating-terminal-body');
+  f.document.body.append(floatBody);
+  const origBodyReplace = floatBody.replaceChildren.bind(floatBody);
+  floatBody.replaceChildren = (...kids) => {
+    if (kids.includes(pane.el)) f.resetScrollTopAsBrowserDetach();
+    return origBodyReplace(...kids);
+  };
+  const makeSlot = () => {
+    const slotEl = f.context.h('div.floating-terminal-slot');
+    const origReplaceWith = slotEl.replaceWith.bind(slotEl);
+    slotEl.replaceWith = (...nodes) => {
+      if (nodes.includes(pane.el)) f.resetScrollTopAsBrowserDetach();
+      return origReplaceWith(...nodes);
+    };
+    return slotEl;
+  };
   const c = vm.createContext({
     document: f.document,
     window: f.window,
@@ -344,19 +362,13 @@ test('Part B (FloatingTerminal): floating attach and close preserve Chat bottom-
     pane: null,
     serial: 0,
     activity: false,
-    placeholder: slot,
+    placeholder: null,
+    slot: makeSlot,
     paint() {},
-    body: {
-      children: [],
-      replaceChildren(...kids) {
-        if (kids.includes(pane.el)) f.resetScrollTopAsBrowserDetach();
-        this.children = kids;
-      },
-    },
+    body: floatBody,
     env: { save() {}, pin() {}, returnPane() {}, focus() {}, layoutChanged() {} },
   });
   pane.host.offsetWidth = 500;
-  Object.defineProperty(pane.el, 'isConnected', { value: true, configurable: true, writable: true });
 
   // 1. Bottom-pinned Chat stays pinned across attach() and close().
   chat.bottom();
@@ -367,25 +379,22 @@ test('Part B (FloatingTerminal): floating attach and close preserve Chat bottom-
   assert.equal(chat.stuck, true, 'FloatingTerminal.attach preserves bottom-pinned stuck state');
   assert.equal(f.getScrollTop(), geom.sh - geom.h);
 
-  floating.placeholder = { isConnected: true, replaceWith() { f.resetScrollTopAsBrowserDetach(); } };
   floating.close({ focus: false });
   await f.flushRaf();
   assert.equal(chat.stuck, true, 'FloatingTerminal.close preserves bottom-pinned stuck state');
   assert.equal(f.getScrollTop(), geom.sh - geom.h);
 
   // 2. Mid-history anchor stays preserved across attach() and close().
-  dispatch(chat.scroller, 'wheel');
+  dispatch(chat.scroller, 'wheel', { deltaY: -40 });
   f.setScrollTopRaw(850); // m3 (starts at 800) at offset -50
   dispatch(chat.scroller, 'scroll');
   assert.equal(chat.stuck, false);
   floating.state = { hostID: 'host-1', ws: 'ws-1', id: pane.id, ctx: pane.ctx, collapsed: false, rect: { x: 100, y: 100, width: 500, height: 400 } };
-  floating.placeholder = { isConnected: true, replaceWith() { f.resetScrollTopAsBrowserDetach(); } };
   floating.attach(pane, { focus: false });
   await f.flushRaf();
   assert.equal(chat.stuck, false);
   assert.equal(f.getScrollTop(), 850, 'FloatingTerminal.attach restores mid-history scroll position');
 
-  floating.placeholder = { isConnected: true, replaceWith() { f.resetScrollTopAsBrowserDetach(); } };
   floating.close({ focus: false });
   await f.flushRaf();
   assert.equal(chat.stuck, false);
@@ -424,11 +433,11 @@ test('Part B (Resize/Reflow/Visibility): layout-driven scroll before rAF stays p
   assert.equal(f.getScrollTop(), 2300, 'IntersectionObserver reveal re-pins stuck latest chat to bottom');
   await f.flushRaf();
 
-  // 4. Genuine user scroll-up via wheel, touchmove, pointerdown on scroller, and PageUp keydown all unstick cleanly.
+  // 4. Genuine user scroll-up via vertical wheel, touchmove, scrollbar-track pointerdown, and PageUp keydown all unstick cleanly.
   for (const gesture of [
-    () => dispatch(chat.scroller, 'wheel'),
+    () => dispatch(chat.scroller, 'wheel', { deltaY: -40 }),
     () => dispatch(chat.scroller, 'touchmove'),
-    () => dispatch(chat.scroller, 'pointerdown'),
+    () => dispatch(chat.scroller, 'pointerdown', { clientX: geom.w - 4, clientY: geom.top + 100 }),
     () => dispatch(chat.scroller, 'keydown', { key: 'PageUp' }),
   ]) {
     chat.bottom();
@@ -449,16 +458,241 @@ test('Part B (Resize/Reflow/Visibility): layout-driven scroll before rAF stays p
   assert.equal(chat.stuck, false, 'programmatic scroll without geometry change unsticks cleanly');
   assert.equal(f.getScrollTop(), 600);
 
-  // 6. User wheel during active layout pinning cancels pinning immediately and never fights back on rAF.
+  // 6. User upward wheel during active layout pinning cancels pinning immediately and never fights back on rAF.
   chat.pinToBottomAfterLayout({ immediate: true });
   assert.equal(chat.pinningLayout, true);
-  dispatch(chat.scroller, 'wheel');
+  dispatch(chat.scroller, 'wheel', { deltaY: -40 });
   assert.equal(chat.pinningLayout, false, 'user wheel cancels active layout pin');
   f.setScrollTopRaw(400);
   dispatch(chat.scroller, 'scroll');
   await f.flushRaf();
   assert.equal(chat.stuck, false);
   assert.equal(f.getScrollTop(), 400, 'cancelled rAF must not snap user back to bottom');
+});
+
+test('Part B (Pointerdown scrollbar track): blank .chat-scroll margin clicks never unstick or cancel layout pin, while real scrollbar track clicks do', async (t) => {
+  const f = makeChatEnv(t);
+  const { chat, geom, dispatch } = f;
+  let scrollWidth = geom.w;
+  let rectWidth = geom.w;
+  let rectHeight = geom.h;
+  Object.defineProperty(chat.scroller, 'scrollWidth', { get: () => scrollWidth, configurable: true });
+  chat.scroller.getBoundingClientRect = () => ({
+    top: geom.top, bottom: geom.top + rectHeight, left: 0, right: rectWidth, width: rectWidth, height: rectHeight,
+  });
+
+  // 1. Blank left/right/bottom margin & coordinate-less pointerdown on .chat-scroll must NOT cancel pin or unstick.
+  chat.pinToBottomAfterLayout({ immediate: true });
+  assert.equal(chat.pinningLayout, true);
+  for (const init of [
+    {}, // missing coordinates
+    { clientX: 12, clientY: geom.top + 80 }, // blank left gutter
+    { clientX: geom.w / 2, clientY: geom.top + geom.h - 24 }, // blank space below .chat-list
+    { clientX: geom.w - 30, clientY: geom.top + 120 }, // inside content area left of overlay scrollbar
+  ]) {
+    dispatch(chat.scroller, 'pointerdown', init);
+    assert.equal(chat.pinningLayout, true, `blank click ${JSON.stringify(init)} must preserve active layout pin`);
+    assert.equal(chat.hasRecentUserScrollIntent(), false, `blank click ${JSON.stringify(init)} must not set scroll intent`);
+  }
+  // Clicking a child node inside .chat-list near the right edge also must not trigger scroller scrollbar intent.
+  dispatch(chat.list.children[0], 'pointerdown', { clientX: geom.w - 2, clientY: geom.top + 100 });
+  assert.equal(chat.pinningLayout, true);
+  assert.equal(chat.hasRecentUserScrollIntent(), false);
+
+  // Right-edge click when NOT overflowing vertically must NOT set scroll intent.
+  const prevSh = geom.sh;
+  geom.sh = geom.h;
+  dispatch(chat.scroller, 'pointerdown', { clientX: geom.w - 2, clientY: geom.top + 100 });
+  assert.equal(chat.pinningLayout, true, 'non-overflowing right-edge click must not cancel pin');
+  assert.equal(chat.hasRecentUserScrollIntent(), false);
+  geom.sh = prevSh;
+
+  // 2. Classic vertical scrollbar track (rect.width > clientWidth) cancels pin and marks away intent.
+  rectWidth = geom.w + 15;
+  dispatch(chat.scroller, 'pointerdown', { clientX: geom.w + 5, clientY: geom.top + 100 });
+  assert.equal(chat.pinningLayout, false, 'classic vertical scrollbar click cancels layout pin');
+  assert.equal(chat.hasRecentUserScrollAwayIntent(), true);
+  rectWidth = geom.w;
+
+  // 3. Overlay vertical scrollbar track (rect.width === clientWidth, right - 16) cancels pin and marks away intent.
+  chat.pinToBottomAfterLayout({ immediate: true });
+  chat.userScrollUntil = 0; chat.userScrollAwayUntil = 0;
+  dispatch(chat.scroller, 'pointerdown', { clientX: geom.w - 6, clientY: geom.top + 100 });
+  assert.equal(chat.pinningLayout, false, 'overlay vertical scrollbar click cancels layout pin');
+  assert.equal(chat.hasRecentUserScrollAwayIntent(), true);
+
+  // 4. Horizontal scrollbar track (scrollWidth > clientWidth) cancels pin and marks away intent.
+  scrollWidth = geom.w + 300;
+  chat.pinToBottomAfterLayout({ immediate: true });
+  chat.userScrollUntil = 0; chat.userScrollAwayUntil = 0;
+  dispatch(chat.scroller, 'pointerdown', { clientX: 120, clientY: geom.top + geom.h - 4 });
+  assert.equal(chat.pinningLayout, false, 'horizontal scrollbar click cancels layout pin');
+  assert.equal(chat.hasRecentUserScrollAwayIntent(), true);
+});
+
+test('Part B (parkScrollState & hidden restore): parking before detach prevents detached capture wipe and hidden restore waits for clientHeight > 0', async (t) => {
+  const f = makeChatEnv(t);
+  const { pane, chat, geom, dispatch, io } = f;
+
+  // Scroll up to m4 at offset -40px (m1..m3 = 3 * 400 = 1200 -> scrollTop = 1240).
+  dispatch(chat.scroller, 'wheel', { deltaY: -40 });
+  f.setScrollTopRaw(1240);
+  dispatch(chat.scroller, 'scroll');
+  assert.equal(chat.stuck, false);
+  assert.equal(chat.jump.hidden, false);
+
+  // Park scroll state BEFORE detaching pane.el (as clearWorkspaceView / retireHost / FloatingTerminal.close do).
+  const parked = chat.parkScrollState();
+  assert.equal(parked.stuck, false);
+  assert.equal(parked.anchorId, 'm4');
+  assert.equal(parked.anchorOffset, -40);
+  assert.equal(chat.pendingScrollRestore, parked);
+
+  // Detach pane.el and simulate browser resetting scrollTop to 0.
+  pane.el.remove();
+  f.resetScrollTopAsBrowserDetach();
+  assert.equal(chat.scroller.isConnected, false);
+
+  // Detached captureScrollState() returns parked state instead of wiping to { stuck: false, scrollTop: 0, anchorId: null }!
+  const detachedCapture = chat.captureScrollState();
+  assert.deepEqual(detachedCapture, parked, 'detached capture returns parked anchor instead of scrollTop=0');
+
+  // Reattach pane into a hidden tab (clientHeight === 0): restoreScrollState MUST NOT evaluate nearChatBottom(0-0-0 <= 48)!
+  f.document.body.append(pane.el);
+  geom.h = 0;
+  geom.sh = 0;
+  f.setScrollTopRaw(0);
+  chat.restoreScrollState(detachedCapture);
+  await f.flushRaf();
+  assert.equal(chat.stuck, false, 'hidden restore must never evaluate nearChatBottom at clientHeight=0');
+  assert.equal(chat.jump.hidden, false);
+  assert.deepEqual(chat.pendingScrollRestore, parked, 'hidden restore keeps pendingScrollRestore for reveal');
+
+  // Unhide tab with reflowed item heights (400 -> 300): onReveal() restores exact m4 anchor (-40px -> scrollTop=940)!
+  geom.h = 500;
+  geom.itemHeights = [300, 300, 300, 300, 300, 300];
+  geom.sh = 1800;
+  chat.onReveal();
+  assert.equal(chat.pendingScrollRestore, null, 'onReveal consumes pendingScrollRestore');
+  assert.equal(chat.stuck, false);
+  assert.equal(f.getScrollTop(), 940, 'onReveal restores exact m4 anchor despite height reflow');
+  assert.equal(chat.list.children[3].getBoundingClientRect().top - chat.scroller.getBoundingClientRect().top, -40);
+
+  // Also verify IntersectionObserver applies pendingScrollRestore when onReveal ran while clientHeight was still 0.
+  dispatch(chat.scroller, 'wheel', { deltaY: -40 });
+  f.setScrollTopRaw(620); // m3 at -20px (2 * 300 = 600)
+  dispatch(chat.scroller, 'scroll');
+  chat.userScrollUntil = 0; chat.userScrollAwayUntil = 0;
+  const parked2 = chat.parkScrollState();
+  assert.equal(parked2.anchorId, 'm3');
+  io.fire(false);
+  geom.h = 0;
+  f.setScrollTopRaw(0);
+  chat.restoreScrollState(parked2);
+  chat.onReveal(); // still clientHeight === 0, stays stashed
+  assert.deepEqual(chat.pendingScrollRestore, parked2);
+  geom.h = 500;
+  io.fire(true);
+  assert.equal(chat.pendingScrollRestore, null, 'IntersectionObserver consumes pendingScrollRestore when visible with clientHeight > 0');
+  assert.equal(chat.stuck, false);
+  assert.equal(f.getScrollTop(), 620);
+
+  // Verify terminals.js clearWorkspaceView & retireHost call parkScrollState() BEFORE p.el.remove().
+  const termSrc = readJS('terminals.js');
+  assert.match(termSrc, /function clearWorkspaceView\(\)[\s\S]{0,450}p\.chat\?\.parkScrollState\?\.\(\);\s*p\.el\.remove\(\)/);
+  assert.match(termSrc, /export function retireHost\(hostID\)[\s\S]{0,900}p\.chat\?\.parkScrollState\?\.\(\);\s*p\.el\.remove\(\)/);
+
+  // Verify FloatingTerminal.close() with disconnected placeholder calls parkScrollState() BEFORE pane.el.remove().
+  const viewSrc = readJS('floating-terminal.js');
+  const fc = vm.createContext({
+    document: f.document, window: f.window, h: f.context.h, icon: f.context.icon,
+    floatingRect, sanitizeFloatingTerminal, trackPointer: () => () => {},
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: f.context.requestAnimationFrame, cancelAnimationFrame: f.context.cancelAnimationFrame,
+  });
+  vm.runInContext(viewSrc.slice(viewSrc.indexOf('export class')).replace('export class', 'this.FloatingTerminal = class'), fc);
+  const floatBody = f.context.h('div.floating-terminal-body');
+  f.document.body.append(floatBody);
+  floatBody.append(pane.el);
+  const ops = [];
+  const origPark = chat.parkScrollState.bind(chat);
+  chat.parkScrollState = () => { ops.push(`park:connected=${chat.scroller.isConnected}`); return origPark(); };
+  const origRemove = pane.el.remove.bind(pane.el);
+  pane.el.remove = () => { ops.push('remove'); return origRemove(); };
+  const fl = Object.create(fc.FloatingTerminal.prototype);
+  Object.assign(fl, {
+    state: { hostID: 'host-1', ws: 'ws-1', id: pane.id, ctx: pane.ctx, collapsed: false, rect: { x: 10, y: 10, width: 500, height: 400 } },
+    pane, serial: 0, activity: false, placeholder: { isConnected: false },
+    paint() {}, body: floatBody,
+    env: { save() {}, pin() {}, returnPane() {}, focus() {}, layoutChanged() {} },
+  });
+  fl.close({ focus: false });
+  assert.deepEqual(ops, ['park:connected=true', 'remove'], 'FloatingTerminal.close parks scroll state while still connected before detaching pane.el');
+});
+
+test('Part B (Fonts & async image mediaKey failure settle): document.fonts.ready and async retryImageWithMediaKey onFail re-pin bottom when visible & stuck', async (t) => {
+  const f = makeChatEnv(t);
+  const { chat, geom, document, context } = f;
+
+  // 1. One-shot document.fonts.ready re-pins when late web-font swap expands scrollHeight while stuck at latest.
+  let resolveFonts;
+  document.fonts = { ready: new Promise((r) => { resolveFonts = r; }) };
+  const pane2 = {
+    ...f.pane, id: 'pane-2', key: 'terminal:pane-2',
+    el: context.h('section.pane', { dataset: { pane: 'terminal:pane-2' } }),
+    head: context.h('header', context.h('div.acts')),
+    host: context.h('div.xterm-host'),
+  };
+  pane2.el.append(pane2.head, pane2.host);
+  document.body.append(pane2.el);
+  const chat2 = new context.AgentChat(pane2);
+  t.after(() => { if (!chat2.disposed) chat2.dispose(); });
+  chat2.visible = true;
+  chat2.setActive(true, false);
+  let st2 = 0, sh2 = 2000;
+  Object.defineProperty(chat2.scroller, 'clientWidth', { get: () => 600, configurable: true });
+  Object.defineProperty(chat2.scroller, 'clientHeight', { get: () => 500, configurable: true });
+  Object.defineProperty(chat2.scroller, 'scrollHeight', { get: () => sh2, configurable: true });
+  Object.defineProperty(chat2.scroller, 'scrollTop', { get: () => st2, set: (v) => { st2 = Math.max(0, Math.min(Number(v) || 0, Math.max(0, sh2 - 500))); }, configurable: true });
+  Object.defineProperty(chat2.el, 'clientWidth', { get: () => 600, configurable: true });
+  chat2.bottom();
+  assert.equal(st2, 1500);
+  sh2 = 2240; // font swap makes content 240px taller
+  resolveFonts();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(st2, 1740, 'document.fonts.ready re-pins bottom after late font layout growth');
+
+  // 2. Async retryImageWithMediaKey failure in makeImageTile / session-markdown triggers scheduleImageSettle() -> bottom().
+  chat.bottom();
+  let asyncOnFail = null;
+  let asyncOnSettle = null;
+  context.retryImageWithMediaKey = (_img, _url, onFail, onSettle) => {
+    asyncOnFail = onFail;
+    asyncOnSettle = onSettle;
+  };
+  const tile = chat.makeImageTile({ url: '/api/chat/image?id=1', name: 'shot.png' });
+  chat.list.append(tile);
+  geom.sh = 2900; // image fallback tile alters list height after initial error
+  f.setScrollTopRaw(1900);
+  asyncOnFail();
+  asyncOnSettle?.();
+  await Promise.resolve();
+  assert.equal(f.getScrollTop(), 2400, 'async retryImageWithMediaKey failure re-pins pinned latest chat');
+
+  // Guard: hidden / zero-size chat does NOT call bottom() on image settle.
+  let bottomCalls = 0;
+  const origBottom = chat.bottom.bind(chat);
+  chat.bottom = () => { bottomCalls++; origBottom(); };
+  chat.visible = false;
+  chat.scheduleImageSettle();
+  await Promise.resolve();
+  assert.equal(bottomCalls, 0, 'hidden chat skips onImageSettle bottom()');
+  chat.visible = true;
+  geom.h = 0;
+  chat.scheduleImageSettle();
+  await Promise.resolve();
+  assert.equal(bottomCalls, 0, 'zero-height chat skips onImageSettle bottom()');
 });
 
 test('F03 (main.js): refreshMediaKey waits for link live, retries transient boot failures via ReconnectCycle, and recovers on reconnect/workspace-lists', async () => {
@@ -535,3 +769,133 @@ test('F03 (main.js): refreshMediaKey waits for link live, retries transient boot
   assert.match(mainSrc, /bus\.on\('workspace-lists',[\s\S]{0,160}refreshMediaKey/);
   assert.match(mainSrc, /const mediaKeyReady =[\s\S]{0,280}linkUnknown\(pageHostID\(\)\)/);
 });
+
+test('CSL-3 (terminals.js renderTab): hides newly created inactive tabs before restoreScrollState so parked pendingScrollRestore survives workspace switches and visibility transitions', async (t) => {
+  const f = makeChatEnv(t);
+  const { pane, chat, geom, dispatch, document, context } = f;
+  const utilSrc = readJS('util.js');
+  const helpers = unmodule(slice(utilSrc, 'export function h(', '// put(el,'));
+  const termSrc = readJS('terminals.js');
+  const termSlice = (a, b) => slice(termSrc, a, b).replace(/^export /gm, '');
+  const leaves = (n) => (!n ? [] : n.k ? [n] : [...leaves(n.a), ...leaves(n.b)]);
+  const leafKeys = (n) => leaves(n).map((x) => `${x.k}:${x.id}`);
+
+  // Layout-aware clientHeight: returns 0 whenever pane.el is detached or inside any hidden ancestor!
+  const isLayoutVisible = (node) => {
+    let cur = node;
+    while (cur) {
+      if (cur.hidden) return false;
+      cur = cur.parentNode;
+    }
+    return node.isConnected;
+  };
+  Object.defineProperty(chat.scroller, 'clientHeight', {
+    get: () => (isLayoutVisible(chat.scroller) ? geom.h : 0),
+    configurable: true,
+  });
+
+  // Scroll pane (tab-2) mid-history to m4 (-40px -> scrollTop=1240), then park and detach (A -> B).
+  dispatch(chat.scroller, 'wheel', { deltaY: -40 });
+  f.setScrollTopRaw(1240);
+  dispatch(chat.scroller, 'scroll');
+  chat.userScrollUntil = 0;
+  chat.userScrollAwayUntil = 0;
+  const parked = chat.parkScrollState();
+  assert.equal(parked.anchorId, 'm4');
+  assert.equal(parked.anchorOffset, -40);
+  pane.el.remove();
+  f.resetScrollTopAsBrowserDetach();
+
+  const pane1 = {
+    id: 'pane-1', key: 'terminal:pane-1', kind: 'terminal', ctx: 'root:/repoA',
+    released: false, mountGeneration: 1, el: context.h('section.pane'),
+    chat: null, ensureOpen() {}, refit() {}, focus() {},
+  };
+  pane.ctx = 'root:/repoA';
+  pane.released = false;
+  pane.mountGeneration = 1;
+  pane.ensureOpen = () => {};
+  pane.refit = () => {};
+  pane.focus = () => {};
+  const panes = new Map([[pane1.key, pane1], [pane.key, pane]]);
+  const spaces = new Map();
+  const bodyEl = context.h('div.term-body');
+  document.body.append(bodyEl);
+  const uiContexts = {
+    'root:/repoA': {
+      active: 'tab-1',
+      tabs: [
+        { id: 'tab-1', focus: pane1.key, tree: { k: 'terminal', id: 'pane-1' } },
+        { id: 'tab-2', focus: pane.key, tree: { k: 'terminal', id: pane.id } },
+      ],
+    },
+  };
+  const hiddenDuringAppend = [];
+  const env = vm.createContext({
+    ...f.dom, panes, spaces, bodyEl, tabsEl: context.h('div'),
+    workspaceState: 'ready', emptyCtxEl: null, pendingNewTab: null, pendingNewTabs: new Map(), pendingSplits: new Map(),
+    cur: () => 'root:/repoA', ctxUi: (c) => uiContexts[c], T: () => uiContexts['root:/repoA'],
+    paneKey: (n) => `${n.k}:${n.id}`, leafKeys, isFloating: () => false, floating: null,
+    liveZoom: () => null, bus: { emit() {} }, saveUiNow() {}, saveUi() {}, noteTabSwitch() {},
+    renderTabHeaders() {}, dedupeHeads() {}, applyBroadcast() {}, syncPaneCloseButtons() {},
+    renderEmpty() {}, renderTabs() {}, bgPump() {}, zoomFromHead() {}, markSeen() {}, onFocus() {},
+    splitDivider: () => env.h('div.pane-divider'), bindSplitDivider() {},
+    requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+  });
+  vm.runInContext(helpers, env);
+  const code = termSlice('function space(ctx)', 'export function togglePaneZoom(')
+    + termSlice('function renderTab(', '// 「3 分钟前」')
+    + termSlice('function buildNode(tab,', 'function splitDivider(')
+    + termSlice('function renderContext(ctx,', '// ---------- deferred focus ownership')
+    + '\n({ space, renderTab, renderContext, activate });';
+  const { space, renderTab, renderContext, activate } = vm.runInContext(code, env);
+
+  // Intercept space().el.append to confirm inactive tabview is already hidden before append!
+  const sA = space('root:/repoA');
+  const origAppend = sA.el.append.bind(sA.el);
+  sA.el.append = (...nodes) => {
+    for (const n of nodes) hiddenDuringAppend.push({ hidden: Boolean(n.hidden) });
+    return origAppend(...nodes);
+  };
+
+  // Return to Workspace A while tab-1 is active (tab-2 is newly created & inactive).
+  renderContext('root:/repoA');
+  assert.deepEqual(hiddenDuringAppend, [{ hidden: false }, { hidden: true }], 'newly created inactive tab has el.hidden=true before s.el.append');
+  assert.deepEqual(chat.pendingScrollRestore, parked, 'renderTab keeps pendingScrollRestore parked on newly mounted inactive tab');
+
+  // Second workspace round-trip (A -> B -> A) without visiting tab-2 must NOT lose parked anchor!
+  assert.deepEqual(chat.parkScrollState(), parked, 'parkScrollState while tab-2 is hidden preserves parked anchor');
+  pane.el.remove();
+  f.resetScrollTopAsBrowserDetach();
+  spaces.clear();
+  renderContext('root:/repoA');
+  assert.deepEqual(chat.pendingScrollRestore, parked, 'pendingScrollRestore survives repeated A->B->A->B->A without visiting tab-2');
+
+  // Activating tab-2 now reveals it and restores the exact m4 (-40px) anchor even after height reflow!
+  geom.itemHeights = [300, 300, 300, 300, 300, 300];
+  geom.sh = 1800;
+  activate('tab-2');
+  assert.equal(chat.pendingScrollRestore, null, 'activate() consumes parked pendingScrollRestore on reveal');
+  assert.equal(f.getScrollTop(), 940, 'exact m4 (-40px) anchor restored after reflow');
+
+  // Visibility transition during !mounted rebuild: visible -> hidden captures live scroll BEFORE hiding, then parks it!
+  f.setScrollTopRaw(620); // m3 at -20px
+  const tab2 = uiContexts['root:/repoA'].tabs[1];
+  const tab2El = space('root:/repoA').tabEls.get('tab-2');
+  tab2El._treeRoot = null; // force !mounted rebuild
+  uiContexts['root:/repoA'].active = 'tab-1'; // tab-2 transitions false -> true
+  renderTab('root:/repoA', tab2, false);
+  assert.equal(tab2El.hidden, true);
+  assert.equal(chat.pendingScrollRestore?.anchorId, 'm3', 'false->true rebuild captures live anchor before hiding and parks it');
+  assert.equal(chat.pendingScrollRestore?.anchorOffset, -20);
+
+  // Visibility transition during !mounted rebuild: hidden -> visible reads parked anchor BEFORE unhiding, then restores live!
+  f.resetScrollTopAsBrowserDetach();
+  tab2El._treeRoot = null; // force !mounted rebuild
+  uiContexts['root:/repoA'].active = 'tab-2'; // tab-2 transitions true -> false
+  renderTab('root:/repoA', tab2, false);
+  assert.equal(tab2El.hidden, false);
+  assert.equal(chat.pendingScrollRestore, null, 'true->false rebuild restores parked anchor after unhiding');
+  assert.equal(f.getScrollTop(), 620, 'true->false rebuild lands on parked m3 anchor instead of stale scrollTop=0');
+});
+

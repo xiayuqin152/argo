@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -89,9 +90,11 @@ type root struct {
 	refs          int
 	gitDir        string
 	commonDir     string
-	gitRefTargets map[string]map[string]bool
-	truncated     bool
-	watchErr      string
+	gitRefTargets  map[string]map[string]bool
+	truncated      bool
+	quotaExhausted bool
+	watchErr       string
+	gitErr         string
 	ignored       map[string]bool     // resolved ignored directories (immutable after activate)
 	dirs          map[string]struct{} // directories owned by this root in h.dirs
 	gitDirs       map[string]struct{} // directories owned by this root in h.gitDirs
@@ -435,6 +438,13 @@ func (h *Hub) attachOwnerLocked(git bool, dir string, r *root) {
 	}
 }
 
+func isWatchQuotaErr(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) ||
+		errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ENOMEM)
+}
+
 // own adds a watch on dir for r; false when the watch limit is reached or
 // the hub stopped watching r. git selects h.gitDirs instead of h.dirs. Kernel
 // fs.Add runs under fsMu outside h.mu so event handling and status reads never
@@ -451,7 +461,7 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 		return true
 	}
 	if h.watchedLocked() >= MaxWatches {
-		h.truncateLocked(r, "目录监听数量已达上限")
+		h.truncateQuotaLocked(r, "目录监听数量已达上限")
 		h.mu.Unlock()
 		return false
 	}
@@ -471,7 +481,7 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 		return true
 	}
 	if h.watchedLocked() >= MaxWatches {
-		h.truncateLocked(r, "目录监听数量已达上限")
+		h.truncateQuotaLocked(r, "目录监听数量已达上限")
 		h.mu.Unlock()
 		return false
 	}
@@ -483,7 +493,11 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 			log.Printf("watch %s: %v", dir, err)
 			h.mu.Lock()
 			if h.activeLocked(r) {
-				h.truncateLocked(r, err.Error())
+				if isWatchQuotaErr(err) {
+					h.truncateQuotaLocked(r, err.Error())
+				} else {
+					h.truncateGapLocked(r, err.Error())
+				}
 			}
 			h.mu.Unlock()
 		}
@@ -500,7 +514,7 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 		return false
 	}
 	if !h.sharedLocked(dir) && h.wtDirs[dir] == nil && h.watchedLocked() >= MaxWatches {
-		h.truncateLocked(r, "目录监听数量已达上限")
+		h.truncateQuotaLocked(r, "目录监听数量已达上限")
 		h.mu.Unlock()
 		_ = w.Remove(dir)
 		return false
@@ -523,13 +537,14 @@ func (h *Hub) activate(r *root) {
 		return
 	}
 	var gitDir string
+	var gitErr string
 	var ignored []string
-	if isCheckout(real) {
-		if d, err := gitx.GitDir(real); err == nil {
-			gitDir = filepath.Clean(d)
-		} else {
-			h.failRoot(r, err)
+	if d, hasDotGit, err := gitx.RootGitDir(context.Background(), real); err != nil {
+		if hasDotGit {
+			gitErr = err.Error()
 		}
+	} else if hasDotGit {
+		gitDir = filepath.Clean(d)
 		ignored = gitx.IgnoredDirs(context.Background(), real)
 	}
 	h.mu.Lock()
@@ -542,6 +557,9 @@ func (h *Hub) activate(r *root) {
 		r.ignored[d] = true
 	}
 	r.gitDir = gitDir
+	if gitErr != "" {
+		h.setGitErrLocked(r, gitErr)
+	}
 	h.mu.Unlock()
 	if gitDir != "" {
 		h.refreshGitWatches(r)
@@ -585,6 +603,9 @@ func (h *Hub) addTree(r *root, dir string, reportExisting bool) {
 			if !errors.Is(err, os.ErrNotExist) {
 				h.failRoot(r, err)
 			}
+			if isWatchQuotaErr(err) {
+				return filepath.SkipAll
+			}
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -601,7 +622,7 @@ func (h *Hub) addTree(r *root, dir string, reportExisting bool) {
 		}
 		if !h.own(false, path, r) {
 			h.mu.Lock()
-			stop := !h.activeLocked(r) || h.watchedLocked() >= MaxWatches
+			stop := !h.activeLocked(r) || r.quotaExhausted || h.watchedLocked() >= MaxWatches
 			h.mu.Unlock()
 			if stop {
 				return filepath.SkipAll
@@ -705,6 +726,7 @@ func (h *Hub) processDirCreateBatch(ctx context.Context, batch []dirCreateJob) {
 		h.mu.Lock()
 		active := h.activeLocked(r)
 		realRoot := r.real
+		hasGit := r.gitDir != ""
 		h.mu.Unlock()
 		if !active || realRoot == "" {
 			continue
@@ -731,7 +753,7 @@ func (h *Hub) processDirCreateBatch(ctx context.Context, batch []dirCreateJob) {
 			continue
 		}
 		var ignoredSet map[string]bool
-		if isCheckout(realRoot) {
+		if hasGit {
 			relNames := make([]string, 0, len(dirs))
 			relByDir := make(map[string]string, len(dirs))
 			for _, d := range dirs {
@@ -744,7 +766,7 @@ func (h *Hub) processDirCreateBatch(ctx context.Context, batch []dirCreateJob) {
 				relByDir[d] = name
 			}
 			if len(relNames) > 0 {
-				res := gitx.Ignored(ctx, realRoot, relNames)
+				res := gitx.RootIgnored(ctx, realRoot, relNames)
 				if len(res) > 0 {
 					ignoredSet = make(map[string]bool, len(res))
 					for d, name := range relByDir {
@@ -796,9 +818,15 @@ func (h *Hub) loop(w *fsnotify.Watcher) {
 				return
 			}
 			log.Printf("watch: %v", err)
+			quota := isWatchQuotaErr(err)
+			msg := err.Error()
 			h.mu.Lock()
 			for _, r := range h.roots {
-				h.truncateLocked(r, err.Error())
+				if quota {
+					h.truncateQuotaLocked(r, msg)
+				} else {
+					h.truncateGapLocked(r, msg)
+				}
 			}
 			h.mu.Unlock()
 		case ev, ok := <-w.Events:

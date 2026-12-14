@@ -26,22 +26,56 @@ type listing struct {
 	paths     []string
 	blobs     map[string]string // stage-0 regular files, from git ls-files -s
 	truncated bool              // more than maxFiles candidates existed
+	usedGit   bool              // true when produced by gitListFiles
 }
 
 func isGitRoot(root string) bool {
-	_, err := os.Lstat(filepath.Join(root, ".git"))
-	return err == nil
+	hasDotGit, _, _, err := gitx.InspectGitRoot(root)
+	return hasDotGit && err == nil
 }
 
 // listFiles lists the indexable files under root: "git ls-files" (tracked
-// plus untracked-but-not-ignored) when root holds a .git entry, otherwise a
-// directory walk that skips hidden directories, node_modules and nested git
-// checkouts (those are roots of their own). Only files with a known
+// plus untracked-but-not-ignored) when root holds its own valid .git,
+// otherwise a directory walk that skips hidden directories, node_modules and
+// nested git checkouts (those are roots of their own). Only files with a known
 // language are returned. pathspec restricts git listings (nil: all).
 func listFiles(ctx context.Context, root string, maxFiles int, pathspec []string) (listing, error) {
-	if isGitRoot(root) {
-		return gitListFiles(ctx, root, maxFiles, pathspec)
+	gitDir, hasDotGit, err := gitx.RootGitDir(ctx, root)
+	if err != nil {
+		if ctx.Err() != nil {
+			return listing{}, ctx.Err()
+		}
+		var ge *gitx.Error
+		if errors.As(err, &ge) && !isNotWorkTreeGitErr(err) {
+			return listing{}, err
+		}
+		return walkPathspec(ctx, root, maxFiles, pathspec)
 	}
+	if hasDotGit {
+		l, err := gitListFiles(ctx, root, gitDir, maxFiles, pathspec)
+		if err == nil {
+			l.usedGit = true
+			return l, nil
+		}
+		if !isNotWorkTreeGitErr(err) {
+			return listing{}, err
+		}
+	}
+	return walkPathspec(ctx, root, maxFiles, pathspec)
+}
+
+func isNotWorkTreeGitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "not a git repository") ||
+		strings.Contains(msg, "must be run in a work tree") ||
+		strings.Contains(msg, "invalid gitfile format") ||
+		strings.Contains(msg, "no path in gitfile")
+}
+
+func walkPathspec(ctx context.Context, root string, maxFiles int, pathspec []string) (listing, error) {
 	if len(pathspec) == 0 {
 		return walkFiles(ctx, root, "", maxFiles)
 	}
@@ -57,7 +91,7 @@ func listFiles(ctx context.Context, root string, maxFiles int, pathspec []string
 	return out, nil
 }
 
-func gitListFiles(ctx context.Context, root string, maxFiles int, pathspec []string) (listing, error) {
+func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathspec []string) (listing, error) {
 	// -t tags each record (H cached, S skip-worktree, ? untracked): files
 	// outside a partial checkout's directory set are in the index but not on
 	// disk, so they are not candidates.
@@ -71,11 +105,21 @@ func gitListFiles(ctx context.Context, root string, maxFiles int, pathspec []str
 	}
 	cmdCtx, cmdCancel := context.WithCancel(ctx)
 	defer cmdCancel()
+	resolved := gitx.RealPath(root)
 	cmd := exec.CommandContext(cmdCtx, "git", args...)
-	cmd.Dir = root
+	cmd.Dir = resolved
 	// GIT_OPTIONAL_LOCKS=0 keeps git from refreshing (and locking) the index
-	// of the user's checkout while they work in it.
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	// of the user's checkout while they work in it. LC_ALL=C keeps error
+	// classification stable and pinning GIT_DIR + GIT_WORK_TREE prevents climbing
+	// to a parent repository even on a TOCTOU .git removal/corruption under paths
+	// containing filepath.ListSeparator.
+	cmd.Env = append(os.Environ(),
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_TERMINAL_PROMPT=0",
+		"LC_ALL=C",
+		"GIT_DIR="+gitDir,
+		"GIT_WORK_TREE="+resolved,
+	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -304,45 +348,35 @@ func readSourceInto(path string, maxSize int64, buf *[]byte) (content []byte, in
 // returns "" for non-git roots. Linked worktrees (".git" file with
 // "gitdir:") are supported.
 func gitHeadFingerprint(root string) string {
-	gitDir := filepath.Join(root, ".git")
-	info, err := os.Lstat(gitDir)
-	if err != nil {
+	hasDotGit, gitDir, commonDir, err := gitx.InspectGitRoot(root)
+	if !hasDotGit || err != nil {
 		return ""
 	}
-	if !info.IsDir() {
-		b, err := os.ReadFile(gitDir)
-		if err != nil {
-			return ""
-		}
-		line := strings.TrimSpace(string(b))
-		if !strings.HasPrefix(line, "gitdir:") {
-			return ""
-		}
-		gitDir = strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-		if !filepath.IsAbs(gitDir) {
-			gitDir = filepath.Join(root, gitDir)
-		}
-	}
-	head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
-	if err != nil {
+	head, ok := gitx.ReadGitFile(filepath.Join(gitDir, "HEAD"))
+	if !ok {
 		return ""
 	}
-	h := strings.TrimSpace(string(head))
+	h := strings.TrimRight(string(head), " \t\r\n")
 	ref, ok := strings.CutPrefix(h, "ref:")
 	if !ok {
 		return h // detached HEAD: the commit itself
 	}
-	ref = strings.TrimSpace(ref)
+	ref = strings.TrimLeft(ref, " \t")
+	if !strings.HasPrefix(ref, "refs/") || strings.ContainsRune(ref, '\\') {
+		return ""
+	}
 	dirs := []string{gitDir}
-	if c, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		common := strings.TrimSpace(string(c))
-		if !filepath.IsAbs(common) {
-			common = filepath.Join(gitDir, common)
-		}
-		dirs = append(dirs, common)
+	if commonDir != "" && commonDir != gitDir {
+		dirs = append(dirs, commonDir)
 	}
 	for _, d := range dirs {
-		if v, err := os.ReadFile(filepath.Join(d, filepath.FromSlash(ref))); err == nil {
+		base := filepath.Clean(d)
+		refPath := filepath.Clean(filepath.Join(base, filepath.FromSlash(ref)))
+		rel, err := filepath.Rel(base, refPath)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		if v, ok := gitx.ReadGitFile(refPath); ok {
 			return h + "@" + strings.TrimSpace(string(v))
 		}
 	}

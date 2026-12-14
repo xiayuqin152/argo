@@ -8,10 +8,13 @@ import (
 
 type indexStatusView struct {
 	index.Status
-	Watched        int  `json:"watched"`
-	Limit          int  `json:"limit"`
-	Truncated      bool `json:"truncated"` // watch coverage
-	FilesTruncated bool `json:"filesTruncated,omitempty"`
+	Watched        int    `json:"watched"`
+	Limit          int    `json:"limit"`
+	Truncated      bool   `json:"truncated"` // watch coverage
+	WatchReason    string `json:"watchReason,omitempty"`
+	WatchError     string `json:"watchError,omitempty"`
+	GitError       string `json:"gitError,omitempty"`
+	FilesTruncated bool   `json:"filesTruncated,omitempty"`
 }
 
 func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
@@ -28,13 +31,19 @@ func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
 	status := s.index.Status(roots)
 	out := make([]indexStatusView, 0, len(status))
 	for _, st := range status {
-		watch := s.watches.Status(st.Root)
-		v := indexStatusView{Status: st, Watched: watch.Watched, Limit: watch.Limit, Truncated: watch.Truncated, FilesTruncated: st.Truncated}
-		if watch.Error != "" {
-			if v.Error != "" {
-				v.Error += "; "
-			}
-			v.Error += watch.Error
+		watchSt := s.watches.Status(st.Root)
+		v := indexStatusView{
+			Status:         st,
+			Watched:        watchSt.Watched,
+			Limit:          watchSt.Limit,
+			Truncated:      watchSt.Truncated,
+			WatchReason:    watchSt.Reason,
+			WatchError:     watchSt.Error,
+			GitError:       watchSt.GitError,
+			FilesTruncated: st.Truncated,
+		}
+		if watchSt.Error != "" && v.Error == "" {
+			v.Error = watchSt.Error
 		}
 		out = append(out, v)
 	}

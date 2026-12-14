@@ -204,10 +204,18 @@ func TestFreshEmptyChatAndCodexCleared(t *testing.T) {
 	if clearedIdent["cleared"] != true || clearedIdent["end"] != float64(0) {
 		t.Fatalf("post-/new codex identity=1 = %+v, want cleared=true end=0", clearedIdent)
 	}
-	var clearedBounded sessions.BoundedChatPage
-	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1&after=10:0&session="+oldThread, nil, &clearedBounded)
-	if !clearedBounded.Fresh || !clearedBounded.Cleared || clearedBounded.Start != "0:0" || clearedBounded.End != "0:0" || len(clearedBounded.Items) != 0 {
-		t.Fatalf("post-/new codex bounded after=10:0 = %+v", clearedBounded)
+	if w := e.do(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1&after=10:0&session="+oldThread, nil, bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"session_changed"`) {
+		t.Fatalf("post-/new codex bounded after=10:0 = %d %s, want 409 session_changed", w.Code, w.Body)
+	}
+	var clearedBoundedLatest sessions.BoundedChatPage
+	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1", nil, &clearedBoundedLatest)
+	if !clearedBoundedLatest.Fresh || !clearedBoundedLatest.Cleared || clearedBoundedLatest.Start != "0:0" || clearedBoundedLatest.End != "0:0" || len(clearedBoundedLatest.Items) != 0 {
+		t.Fatalf("post-/new codex bounded latest = %+v, want fresh+cleared 0:0", clearedBoundedLatest)
+	}
+	var clearedBoundedZero sessions.BoundedChatPage
+	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1&after=0:0&session="+oldThread, nil, &clearedBoundedZero)
+	if !clearedBoundedZero.Fresh || !clearedBoundedZero.Cleared || clearedBoundedZero.Start != "0:0" || clearedBoundedZero.End != "0:0" || len(clearedBoundedZero.Items) != 0 {
+		t.Fatalf("post-/new codex bounded after=0:0 = %+v, want fresh+cleared 0:0", clearedBoundedZero)
 	}
 	// Follow-up message immediately after /new bypasses native queue (goes to PTY, NOT blocked 60s by justSubmitted!).
 	var followRes DeliverResult

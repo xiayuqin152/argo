@@ -1724,8 +1724,10 @@ type terminal struct {
 	lastCommand string
 
 	sess         ptySession
-	pauseMu      sync.Mutex
+	pauseMu      sync.Mutex // lock order: pauseMu -> mu
 	outputPaused atomic.Bool
+	pauseTimer   *time.Timer // guarded by pauseMu
+	pauseGen     uint64      // guarded by pauseMu
 	loginShell   bool
 	ptmx        *os.File
 	cmd         *exec.Cmd
@@ -2155,8 +2157,11 @@ func (t *terminal) recordExitLocked(code int) {
 
 func (t *terminal) finishOutput(readErr error) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.outputDone || t.outputError != "" {
+		t.mu.Unlock()
+		if t.outputPaused.Load() {
+			t.syncOutputPaused()
+		}
 		return
 	}
 	switch {
@@ -2178,6 +2183,8 @@ func (t *terminal) finishOutput(readErr error) {
 	if t.viewer != nil {
 		t.cond.Broadcast()
 	}
+	t.mu.Unlock()
+	t.syncOutputPaused()
 }
 
 func (t *terminal) outputEndEventLocked() Event {
@@ -2316,6 +2323,7 @@ func (t *terminal) close() {
 		t.cond.Broadcast()
 	}
 	t.mu.Unlock()
+	t.syncOutputPaused()
 	t.resetScreen()
 }
 

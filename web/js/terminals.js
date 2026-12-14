@@ -5242,7 +5242,7 @@ function setZoom(ctx, tab, next, handoffKey = null) {
       for (const k of leafKeys(tab.tree)) {
         if (k === before) continue;
         const p = panes.get(k);
-        if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+        if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
       }
     }
     bgPump();
@@ -5343,10 +5343,12 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   const s = space(ctx);
   let el = s.tabEls.get(tab.id);
   const wasHidden = !el || el.hidden;
-  const revealing = ctx === cur() && tab.id === ctxUi(ctx).active && !(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+  const hidden = tab.id !== ctxUi(ctx).active || !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+  const revealing = ctx === cur() && !hidden;
   if (revealing && wasHidden) noteTabSwitch(tab, 'request', true);
   if (!el) {
     el = h('div.term-tabview', { role: 'tabpanel' });
+    el.hidden = hidden;
     el.addEventListener('dblclick', (e) => zoomFromHead(e, ctx, el));
     s.tabEls.set(tab.id, el);
     s.el.append(el);
@@ -5369,7 +5371,7 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
         const buf = p.term.buffer?.active;
         scrollState.push([p, { atBottom: !buf || buf.viewportY >= buf.baseY, viewportY: buf?.viewportY ?? 0 }]);
       }
-      if (p?.chat && !p.released) {
+      if (p?.chat && !p.chat.disposed) {
         const savedChat = p.chat.captureScrollState?.();
         if (savedChat) chatScrollState.push([p, savedChat]);
       }
@@ -5382,6 +5384,7 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   el._tab = tab;
   applyZoom(ctx, tab, el);
   const unzoomed = wasZoomed && !el.classList?.contains?.('zoomed');
+  if (el.hidden !== hidden) el.hidden = hidden;
   if (!mounted) {
     for (const [p, saved] of scrollState) {
       if (p.released || !p.term) continue;
@@ -5391,7 +5394,7 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
       else p.term.scrollToLine?.(saved.viewportY);
     }
     for (const [p, saved] of chatScrollState) {
-      if (p.released || !p.chat) continue;
+      if (!p.chat || p.chat.disposed) continue;
       p.chat.restoreScrollState?.(saved);
     }
   }
@@ -5399,14 +5402,12 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   dedupeHeads(tab);
   applyBroadcast(tab);
   if (syncCloseButtons) syncPaneCloseButtons([el]);
-  const hidden = tab.id !== ctxUi(ctx).active || !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
-  if (el.hidden !== hidden) el.hidden = hidden;
   if (!el.hidden) {
     if ((wasHidden || (mounted && unzoomed && !s.el.hidden)) && ctx === cur() && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
       for (const k of leafKeys(tab.tree)) {
         if (!wasHidden && k === prevZoomKey) continue;
         const p = panes.get(k);
-        if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+        if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
       }
     }
     if (ctx === cur()) noteTabSwitch(tab, 'reveal');
@@ -5649,7 +5650,7 @@ function renderContext(ctx, changedTabs = null) {
         if (!hidden && ctx === cur() && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
           for (const k of leafKeys(tab.tree)) {
             const p = panes.get(k);
-            if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+            if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
           }
         }
       }
@@ -5664,19 +5665,48 @@ function renderContext(ctx, changedTabs = null) {
 }
 
 function activate(tabId) {
+  const { revealLatest = false, suppressRevealKey = null } = arguments[1] || {};
   const t = T();
   const tab = t.tabs.find((x) => x.id === tabId);
   if (tab && (t.active !== tabId || pendingNewTab?.selected && pendingNewTab.ctx === cur())) noteTabSwitch(tab, 'request');
   if (pendingNewTab?.ctx === cur()) { pendingNewTab.selected = false; pendingNewTab.el.hidden = true; }
+  const unreadPanes = new Set();
+  if (tab && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
+    for (const k of leafKeys(tab.tree)) {
+      const p = panes.get(k);
+      if (p?.unread?.()) unreadPanes.add(p);
+    }
+  }
   t.active = tabId;
   const s = space(cur());
   const wasHidden = !!s.tabEls.get(tabId)?.hidden;
-  for (const [id, el] of s.tabEls) el.hidden = id !== tabId;
-  if (tab && s.tabEls.get(tabId)?.hidden === false) {
-    if (wasHidden && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
-      for (const k of leafKeys(tab.tree)) {
+  for (const [id, el] of s.tabEls) {
+    if (id !== tabId && !el.hidden && el._tab?.tree && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
+      for (const k of leafKeys(el._tab.tree)) {
         const p = panes.get(k);
-        if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+        if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.parkScrollState?.();
+      }
+    }
+    el.hidden = id !== tabId;
+  }
+  if (tab && s.tabEls.get(tabId)?.hidden === false) {
+    if (typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
+      const focusedKey = tab.focus || leafKeys(tab.tree)[0];
+      const zk = typeof zoomKey === 'function' ? zoomKey(tab) : null;
+      for (const k of leafKeys(tab.tree)) {
+        if (suppressRevealKey && k === suppressRevealKey) continue;
+        if (zk && k !== zk) continue;
+        const p = panes.get(k);
+        if (!p?.chat || p.chat.disposed || (typeof isFloating === 'function' && isFloating(p))) continue;
+        const wantLatest = (revealLatest && k === focusedKey)
+          || (unreadPanes.has(p) && (wasHidden || k === focusedKey))
+          || (wasHidden && p.chat.tailEnd !== undefined);
+        if (wantLatest) {
+          if (typeof p.chat.revealLatest === 'function') p.chat.revealLatest();
+          else p.chat.onReveal?.();
+        } else if (wasHidden) {
+          p.chat.onReveal?.();
+        }
       }
     }
     noteTabSwitch(tab, 'reveal');
@@ -5745,19 +5775,26 @@ function focusEmpty(ctx, { owner } = {}) {
   focusNextFrame(() => spaces.get(ctx)?.el.querySelector(':scope > .ctx-empty .btn.primary')?.focus(), { owner, valid: () => ctx === cur() && !ctxUi(ctx).tabs.length });
 }
 // Focus a terminal anywhere in the current workspace (switching context if needed).
-export function focusTerminal(id, { intent = beginNavigation(), valid = () => true } = {}) {
+export function focusTerminal(id, { intent = beginNavigation(), valid = () => true, revealLatest = false } = {}) {
   if (!intent() || !valid()) return false;
   const key = termKey(id);
   const p = panes.get(key);
   if (!p) return false;
-  if (isFloating(p)) return floating.show();
+  const wasUnread = !!p.unread?.();
+  const wantLatest = !!(revealLatest || wasUnread || p.chat?.tailEnd !== undefined);
+  if (isFloating(p)) {
+    const shown = floating.show();
+    if (shown && wantLatest && p.chat && !p.chat.disposed) p.chat.revealLatest?.();
+    return shown;
+  }
   const tab = tabOf(p.ctx, key);
   if (!tab) return false;
   const owner = document.activeElement;
   if (p.ctx !== cur()) bus.emit('want-context', p.ctx, { intent });
   tab.focus = key;
-  activate(tab.id);
+  activate(tab.id, wantLatest ? { suppressRevealKey: key } : undefined);
   renderTab(p.ctx, tab);
+  if (wantLatest && p.chat && !p.chat.disposed) p.chat.revealLatest?.();
   const current = () => intent() && valid() && !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id;
   if (!current()) return true;
   const active = document.activeElement;
@@ -5776,7 +5813,7 @@ export function focusTerminal(id, { intent = beginNavigation(), valid = () => tr
 }
 // API/CLI session launches create a PTY, not this window's tabs. Navigation
 // attaches that existing PTY through the same path as a history launch.
-export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId, context = null, requireAlive = false, valid = () => true, intent = beginNavigation() } = {}) {
+export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId, context = null, requireAlive = false, valid = () => true, intent = beginNavigation(), revealLatest = false } = {}) {
   const ui = app.ui, ctx = cur();
   const current = () => intent() && stillFocused({ hostID, wsID: ws }) && app.ui === ui && cur() === ctx && valid();
   if (!id || !ws || !current()) return false;
@@ -5784,7 +5821,7 @@ export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId,
   if (pane) {
     if (pane.ws !== ws || !sameHostID(pane.hostID, hostID) || (context && pane.ctx !== context)) return false;
     if (requireAlive && !pane.info.alive) { toast('这个终端已经退出；Agent 可从历史会话恢复', 'warn'); return false; }
-    if (focusTerminal(id, { intent, valid })) return true;
+    if (focusTerminal(id, { intent, valid, revealLatest })) return true;
   }
   if (workspaceStatus() !== 'ready') { toast('终端列表尚未读取成功，请重试', 'warn'); return false; }
   let info;
@@ -5806,7 +5843,7 @@ export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId,
   }
   if (context && info.context !== context) { toast('这个终端的上下文已变化，请重新选择', 'warn'); return false; }
   if (info.alive !== true) { toast('这个终端已经退出；Agent 可从历史会话恢复', 'warn'); return false; }
-  if (!adoptTerminal({ ...info, hostID }, { placement: 'tab' }) || !focusTerminal(id, { intent, valid })) {
+  if (!adoptTerminal({ ...info, hostID }, { placement: 'tab' }) || !focusTerminal(id, { intent, valid, revealLatest })) {
     toast('无法打开这个终端的标签', 'warn');
     return false;
   }
@@ -6021,7 +6058,7 @@ function clearWorkspaceView() {
   pendingNewTabs.clear();
   pendingNewTab = null;
   if (typeof pendingSplits !== 'undefined') pendingSplits.clear();
-  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
+  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); } else p.dispose(); }
   for (const s of spaces.values()) s.el.remove();
   panes.clear(); spaces.clear(); termCtx.clear();
   if (typeof syncRemotePoller === 'function') syncRemotePoller();
@@ -6043,7 +6080,7 @@ export function retireHost(hostID) {
     ownSplits.clear();
   }
   const own = panes.bound(hostID);
-  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
+  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); } else p.dispose(); }
   for (const s of [...spaces.bound(hostID).values()]) s.el.remove();
   own.clear();
   spaces.bound(hostID).clear();
@@ -6354,7 +6391,7 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
         if (!hidden && typeof cur === 'function' && ctx === cur() && el._tab?.tree && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
           for (const k of leafKeys(el._tab.tree)) {
             const p = panes.get(k);
-            if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+            if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
           }
         }
       }
@@ -6532,7 +6569,18 @@ export function showContext(ctx) {
   const wasSpaceHidden = existingSpace?.el.hidden !== false;
   const tabAlreadyUnhidden = !!(tab && existingSpace?.tabEls.get(tab.id) && !existingSpace.tabEls.get(tab.id).hidden);
   if (tab && wasSpaceHidden) noteTabSwitch(tab, 'request');
-  for (const [k, s] of spaces) s.el.hidden = k !== ctx;
+  for (const [k, s] of spaces) {
+    if (k !== ctx && !s.el.hidden && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
+      for (const el of s.tabEls.values()) {
+        if (el.hidden || !el._tab?.tree) continue;
+        for (const pk of leafKeys(el._tab.tree)) {
+          const p = panes.get(pk);
+          if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.parkScrollState?.();
+        }
+      }
+    }
+    s.el.hidden = k !== ctx;
+  }
   if (!ctx) { if (tabsEl) tabsEl.textContent = ''; renderNoDirectory(); return; }
   emptyCtxEl?.remove();
   space(ctx).el.hidden = false;
@@ -6541,7 +6589,7 @@ export function showContext(ctx) {
   if (wasSpaceHidden && tabAlreadyUnhidden && space(ctx).tabEls.get(tab.id)?.hidden === false && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
     for (const k of leafKeys(tab.tree)) {
       const p = panes.get(k);
-      if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+      if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
     }
   }
 }
@@ -8216,7 +8264,12 @@ export const leafKeysOf = (tab) => leafKeys(tab?.tree);
 export { split as splitPane, closePane, onFocus as notePaneFocus, renderTabs as refreshTabs };
 export function revealVisibleChats() {
   if (pendingNewTab?.selected && pendingNewTab.ctx === cur()) return;
-  for (const p of visiblePanes()) if (!isFloating(p)) p.chat?.onReveal?.();
+  const t = activeTab();
+  const zk = t && zoomKey(t);
+  for (const p of tabPanes(t)) {
+    if (!p?.chat || p.chat.disposed || isFloating(p) || (zk && p.key !== zk)) continue;
+    p.chat.onReveal?.();
+  }
 }
 export function refitAll() { for (const p of visiblePanes()) p.refit?.(); }
 export function endResizeDrag() { resizeGate.dragEnded(); }

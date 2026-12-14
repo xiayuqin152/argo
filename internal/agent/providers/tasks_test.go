@@ -543,19 +543,20 @@ func TestTaskRunnerProcess(t *testing.T) {
 	}
 	// A test's runner and queue waker must not queue on whatever this machine
 	// is doing (FT20-02); a test of the sample sets LOOM_TASK_TEST_USAGE.
+	// Recheck quickly for every time-held queue reason (including QueueAfter)
+	// so test cleanup's awaitNoWaker never stalls on the 30 s production poll.
 	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	taskLoadRecheck = 50 * time.Millisecond
 	if file := os.Getenv("LOOM_TASK_TEST_LOAD"); file != "" {
 		// TestTaskQueueHoldsForLoad: runners and the queue waker read the
 		// load from the test's file, and the waker rechecks quickly.
 		readTaskLoad = func() (TaskLoad, error) { return readTestLoad(file) }
-		taskLoadRecheck = 50 * time.Millisecond
 	}
 	if file := os.Getenv("LOOM_TASK_TEST_USAGE"); file != "" {
 		// TestTaskQueueHoldsForUsage: the runners and the queue waker read
 		// the CPU/memory sample from the test's file, and the waker
 		// rechecks quickly.
 		readTaskUsage = func() (TaskUsage, error) { return readTestUsage(file) }
-		taskLoadRecheck = 50 * time.Millisecond
 	}
 	if v := os.Getenv("LOOM_TASK_TEST_AUTO_BACKOFF"); v != "" {
 		// TestAutoContinue*: the backoff before a continuation after an
@@ -565,7 +566,6 @@ func TestTaskRunnerProcess(t *testing.T) {
 			panic(err)
 		}
 		autoContinueBackoff = d
-		taskLoadRecheck = 50 * time.Millisecond
 	}
 	if marker := os.Getenv("LOOM_TASK_TEST_SLOW_DRAIN"); marker != "" {
 		// TestWaitReturnsAfterTheRunnerIsDone: the runner's work after it

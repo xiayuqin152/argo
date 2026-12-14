@@ -297,7 +297,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeFreshEmpty := func(isCleared bool) {
-		if raw != "" && raw != "0:0" && !(isCleared && direction == "after") {
+		if raw != "" && raw != "0:0" {
 			code := "bad_cursor"
 			if isCleared {
 				code = "session_changed"
@@ -542,12 +542,71 @@ func managedChatTranscriptPath(m model.Manifest, origin terminalAgentIdentity) s
 		}
 	}
 	if path == "" {
-		files := usagestats.SessionTranscripts(origin.Engine, providers.NativeHome(m), m.CWD, origin.Session)
+		home := providers.NativeHome(m)
+		files := usagestats.SessionTranscripts(origin.Engine, home, m.CWD, origin.Session)
 		if len(files) > 0 {
-			path = files[0]
+			if origin.Engine == "codex" {
+				path = pickNewestCodexTranscript(home, files)
+			} else {
+				path = files[0]
+			}
 		}
 	}
 	return path
+}
+
+// pickNewestCodexTranscript chooses the newest Codex rollout from candidates
+// returned by usagestats.SessionTranscripts: active sessions/ always beat
+// archived_sessions/, then highest mtime wins, breaking ties by the later
+// sorted path (typically the newer timestamped rollout filename).
+func pickNewestCodexTranscript(home string, files []string) string {
+	best := ""
+	bestActive := false
+	bestHasStat := false
+	var bestMtime time.Time
+	for _, p := range files {
+		active := isActiveCodexTranscript(home, p)
+		info, err := os.Stat(p)
+		hasStat := err == nil
+		var mtime time.Time
+		if hasStat {
+			mtime = info.ModTime()
+		}
+		if best == "" {
+			best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
+			continue
+		}
+		if active != bestActive {
+			if active {
+				best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
+			}
+			continue
+		}
+		if hasStat != bestHasStat {
+			if hasStat {
+				best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
+			}
+			continue
+		}
+		if hasStat && !mtime.Equal(bestMtime) {
+			if mtime.After(bestMtime) {
+				best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
+			}
+			continue
+		}
+		if p > best {
+			best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
+		}
+	}
+	return best
+}
+
+func isActiveCodexTranscript(home, path string) bool {
+	if home == "" || path == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Join(home, "sessions"), path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func (s *Server) chatSource(id, expectedSession string) (terminalAgentIdentity, string, error) {

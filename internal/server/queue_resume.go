@@ -85,15 +85,37 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
 	dstItems, dstLater, dstHidden := slices.Clone(dst.doc.Items), dst.later, slices.Clone(dst.hidden)
+	seen := make(map[string]bool, len(dst.doc.Items)+len(dst.later)+len(dst.doc.Sent)+len(dst.hidden)+len(dst.doc.RetiredLater))
+	for _, it := range dst.doc.Items {
+		seen[it.ID] = true
+	}
+	for _, it := range dst.later {
+		seen[it.ID] = true
+	}
+	for _, id := range dst.doc.Sent {
+		seen[id] = true
+	}
+	for _, row := range dst.hidden {
+		seen[row.Item.ID] = true
+	}
+	for _, id := range dst.doc.RetiredLater {
+		seen[id] = true
+	}
+	countSeen := make(map[string]bool, len(seen))
+	for id := range seen {
+		countSeen[id] = true
+	}
 	movableCount := 0
 	for _, it := range q.doc.Items {
-		if movable(it) {
+		if movable(it) && !countSeen[it.ID] {
+			countSeen[it.ID] = true
 			movableCount++
 		}
 	}
 	if q.laterErr == "" && dst.laterErr == "" {
 		for _, it := range q.later {
-			if movable(it) {
+			if movable(it) && !countSeen[it.ID] {
+				countSeen[it.ID] = true
 				movableCount++
 			}
 		}
@@ -102,14 +124,16 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 		dst.makeRoomFromNativeAccepted(queueMaxItems - len(dst.later) - movableCount)
 	}
 	room := queueMaxItems - len(dst.doc.Items) - len(dst.later)
-	take, keep := split(q.doc.Items, &room)
+	take, keep, dropped := splitDedup(q.doc.Items, &room, seen)
 	take = slices.Clone(take)
 	for i := range take {
 		take[i].Pasted = nil // the new run's input box does not hold it
 	}
-	var takeLater, keepLater []queueItem
+	var takeLater, keepLater, droppedLater []queueItem
+	laterDropped := false
 	if q.laterErr == "" && dst.laterErr == "" {
-		takeLater, keepLater = split(q.later, &room)
+		takeLater, keepLater, droppedLater = splitDedup(q.later, &room, seen)
+		laterDropped = len(keepLater) != len(q.later)
 	}
 	if len(take)+len(takeLater) == 0 {
 		dst.doc.Items, dst.hidden = dstItems, dstHidden
@@ -117,37 +141,60 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 	}
 	// The new run holds them first; the source is written only then, and a
 	// failed source write puts the new run back.
+	saveDst := func() error {
+		if err := dst.save(run); err != nil {
+			return err
+		}
+		if len(takeLater) > 0 {
+			return dst.savePlainLater(run)
+		}
+		return nil
+	}
 	undoDst := func() {
 		dst.doc.Items, dst.later, dst.hidden = dstItems, dstLater, dstHidden
-		if err := errors.Join(dst.save(run), dst.saveLater(run)); err != nil {
+		if err := saveDst(); err != nil {
 			log.Printf("queue %s: undo of a failed move from %s: %v", run, src, err)
 		}
 	}
 	dst.doc.Items = append(append([]queueItem{}, dst.doc.Items...), take...)
 	dst.later = append(append([]queueItem{}, dstLater...), takeLater...)
-	if err := errors.Join(dst.save(run), dst.saveLater(run)); err != nil {
+	if err := saveDst(); err != nil {
 		undoDst()
 		return 0, err
 	}
 	oldDoc, oldLater, oldHidden := q.doc, q.later, q.hidden
-	for _, items := range [][]queueItem{take, takeLater} {
+	oldDoc.RetiredLater = slices.Clone(q.doc.RetiredLater)
+	for _, items := range [][]queueItem{take, dropped} {
 		for _, it := range items {
 			q.retainQueueAttempt(it, false, "此消息已随原会话移至 "+run+"，没有重新排队")
+			if !it.NotBefore.IsZero() && !isSessionItem(it) {
+				q.retireLaterID(it.ID)
+			}
+		}
+	}
+	for _, items := range [][]queueItem{takeLater, droppedLater} {
+		for _, it := range items {
+			q.retainQueueAttempt(it, false, "此消息已随原会话移至 "+run+"，没有重新排队")
+			if !isSessionItem(it) {
+				q.retireLaterID(it.ID)
+			}
 		}
 	}
 	q.doc.Items = keep
+	if laterDropped {
+		q.later = keepLater
+	}
 	if q.doc.headFailure() == nil {
 		q.doc.Native = nil
 	}
 	q.doc.Moved = &queueMove{Run: run, Count: len(take) + len(takeLater), At: time.Now().UTC()}
 	if err := q.save(src); err != nil {
-		q.doc, q.hidden = oldDoc, oldHidden
+		q.doc, q.later, q.hidden = oldDoc, oldLater, oldHidden
 		undoDst()
 		return 0, err
 	}
-	if len(takeLater) > 0 {
-		q.later = keepLater
-		if err := q.saveLater(src); err != nil {
+	if laterDropped {
+		if err := q.savePlainLater(src); err != nil {
 			q.doc, q.later, q.hidden = oldDoc, oldLater, oldHidden
 			if rerr := q.save(src); rerr != nil {
 				log.Printf("queue %s: undo of a failed move to %s: %v", src, run, rerr)
@@ -161,18 +208,28 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 	return len(take) + len(takeLater), nil
 }
 
-// split separates the messages the user sent (up to *room of them) from the
-// ones that stay.
-func split(items []queueItem, room *int) (take, keep []queueItem) {
+// splitDedup separates the unique messages the user sent (up to *room of them,
+// skipping ids already in seen) from the ones that stay and the deduplicated
+// ones omitted from both.
+func splitDedup(items []queueItem, room *int, seen map[string]bool) (take, keep, dropped []queueItem) {
 	for _, it := range items {
-		if movable(it) && *room > 0 {
+		if !movable(it) {
+			keep = append(keep, it)
+			continue
+		}
+		if seen[it.ID] {
+			dropped = append(dropped, it)
+			continue
+		}
+		if *room > 0 {
+			seen[it.ID] = true
 			take = append(take, it)
 			*room--
 		} else {
 			keep = append(keep, it)
 		}
 	}
-	return take, keep
+	return take, keep, dropped
 }
 
 // adoptQueues runs after a resume launched run on the native session: it

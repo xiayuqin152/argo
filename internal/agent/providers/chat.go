@@ -1,9 +1,11 @@
 package providers
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"loom/internal/agent/model"
+	"loom/internal/redact"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -56,7 +58,7 @@ func ChatRecordWanted(engine string, prefix []byte) bool {
 	case "codex":
 		t := append(leadingTypes(prefix, codexDescend), "", "")
 		switch t[0] {
-		case "", "compacted":
+		case "":
 			return true
 		case "response_item":
 			switch t[1] {
@@ -76,6 +78,132 @@ func ChatRecordWanted(engine string, prefix []byte) bool {
 		}
 	}
 	return false
+}
+
+// IsUserNoticeToolName reports whether name is one of the exact Codex user
+// notice tool names promoted to assistant prose in the chat UI.
+func IsUserNoticeToolName(name string) bool {
+	return name == "send_message_to_user_async" || name == "functions.send_message_to_user_async"
+}
+
+// UserNoticeMessage validates name and raw JSON object arguments for a Codex
+// user-notice tool call and returns its non-blank string message.
+func UserNoticeMessage(name, rawArgs string) (string, bool) {
+	if !IsUserNoticeToolName(name) {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(rawArgs)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false
+	}
+	var args map[string]json.RawMessage
+	if json.Unmarshal([]byte(trimmed), &args) != nil || args == nil {
+		return "", false
+	}
+	rawMsg, ok := args["message"]
+	if !ok {
+		return "", false
+	}
+	rawMsg = bytes.TrimSpace(rawMsg)
+	if len(rawMsg) == 0 || rawMsg[0] != '"' {
+		return "", false
+	}
+	var msg string
+	if json.Unmarshal(rawMsg, &msg) != nil || strings.TrimSpace(msg) == "" {
+		return "", false
+	}
+	return msg, true
+}
+
+// isCodexCompactionOutput reports whether a Codex record carries
+// metadata.compaction_output == true (internal compaction reasoning or handoff
+// summary, never a visible conversation message).
+func isCodexCompactionOutput(o object) bool {
+	return obj(o["metadata"])["compaction_output"] == true
+}
+
+func jsonEncodedRunes(r rune, size int) int {
+	if r == utf8.RuneError && size == 1 {
+		return 6
+	}
+	switch r {
+	case '"', '\\', '\n', '\r', '\t':
+		return 2
+	case '<', '>', '&', 0x2028, 0x2029:
+		return 6
+	}
+	if r < 0x20 {
+		return 6
+	}
+	return 1
+}
+
+// clipUserNoticeJSON preserves valid {"message":"..."} JSON strictly within
+// limit runes when a user-notice tool call's raw JSON exceeds limit, masking
+// credentials across the whole message before slicing.
+func clipUserNoticeJSON(name, raw string, limit int) (string, bool) {
+	msg, ok := UserNoticeMessage(name, raw)
+	if !ok {
+		return "", false
+	}
+	cleaned := model.Clean(msg)
+	if strings.TrimSpace(cleaned) == "" {
+		return "", false
+	}
+	const (
+		emptyWrapperRunes    = 14 // len(`{"message":""}`)
+		ellipsisWrapperRunes = 15 // utf8.RuneCountInString(`{"message":"…"}`)
+	)
+	if limit < ellipsisWrapperRunes {
+		return "", false
+	}
+	masked := redact.Text(cleaned)
+	used := emptyWrapperRunes
+	cutBytes := 0
+	cutOverflow := false
+	truncated := false
+	for i := 0; i < len(masked); {
+		r, size := utf8.DecodeRuneInString(masked[i:])
+		cost := jsonEncodedRunes(r, size)
+		if !cutOverflow {
+			if used+1+cost <= limit {
+				cutBytes = i + size
+			} else {
+				cutOverflow = true
+			}
+		}
+		used += cost
+		i += size
+		if used > limit {
+			truncated = true
+			break
+		}
+	}
+	prefix := masked
+	suffix := ""
+	if truncated {
+		prefix = masked[:cutBytes]
+		suffix = "…"
+	}
+	type userNoticeArgs struct {
+		Message string `json:"message"`
+	}
+	for {
+		enc, err := json.Marshal(userNoticeArgs{Message: prefix + suffix})
+		if err != nil {
+			return "", false
+		}
+		encoded := string(enc)
+		if utf8.RuneCountInString(encoded) <= limit {
+			return encoded, true
+		}
+		if len(prefix) == 0 {
+			return "", false
+		}
+		_, size := utf8.DecodeLastRuneInString(prefix)
+		prefix = prefix[:len(prefix)-size]
+		suffix = "…"
+	}
 }
 
 // ChatRecord keeps the full Markdown up to the explicit display limit. It
@@ -239,7 +367,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 		return "", nil, false
 
 	case "codex":
-		if str(o["type"]) != "response_item" {
+		if str(o["type"]) != "response_item" || isCodexCompactionOutput(o) {
 			return "", nil, false
 		}
 		p := obj(o["payload"])
@@ -496,13 +624,25 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		if kind == "message" && role == "user" {
 			limit = 256 << 10
 		}
-		var spans [][2]int
-		if source != nil && kind == "message" {
-			spans = source(len(items), text)
+		if kind == "tool" && IsUserNoticeToolName(name) {
+			cleaned := model.Clean(text)
+			if len(cleaned) <= limit || utf8.RuneCountInString(cleaned) <= limit {
+				text = cleaned
+			} else if clipped, ok := clipUserNoticeJSON(name, text, limit); ok {
+				text = clipped
+			} else {
+				text = model.ClipMasked(cleaned, limit)
+			}
+		} else {
+			var spans [][2]int
+			if source != nil && kind == "message" {
+				spans = source(len(items), text)
+			}
+			var mapped [][2]int
+			text, mapped = model.CleanWithSpans(text, spans)
+			text, mapped = model.ClipMaskedWithSpans(text, limit, mapped)
+			copy(spans, mapped)
 		}
-		text, mapped := model.CleanWithSpans(text, spans)
-		text, mapped = model.ClipMaskedWithSpans(text, limit, mapped)
-		copy(spans, mapped)
 		item := ChatItem{ID: id, Type: kind, Role: role, Text: text, Name: name, Call: call, Diff: model.ClipMasked(model.Clean(diff), 65536), At: recordAt, Images: imgs}
 		if kind == "tool" || kind == "message" {
 			item.Cwd = recordCwd
@@ -660,6 +800,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		p := obj(o["payload"])
 		recordCwd = chatCWD(p)
 		if str(o["type"]) == "response_item" {
+			if isCodexCompactionOutput(o) {
+				return nil
+			}
 			id := str(p["id"])
 			switch str(p["type"]) {
 			case "message":
@@ -755,8 +898,6 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			case "context_compacted":
 				add(str(p["id"]), "event", "system", "已压缩上下文", "compact", "", "", nil)
 			}
-		} else if str(o["type"]) == "compacted" {
-			add(str(p["id"]), "event", "system", "已压缩上下文", "compact", "", "", nil)
 		}
 	}
 	return items

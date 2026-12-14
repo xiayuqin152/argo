@@ -667,3 +667,151 @@ func TestBoundedChatEncodedSizeExactParityAndZeroIterIdentity(t *testing.T) {
 		t.Fatalf("stale FileRefs not cleared on span-less message item: %+v", cleaned.FileRefs)
 	}
 }
+
+func TestBoundedChatUserNoticePreservesValidJSON(t *testing.T) {
+	// 1. 3600x CJK user notice truncated under a bounded cap stays valid JSON <= cap.
+	cjkMsg := strings.Repeat("通", 3600)
+	cjkArgs, err := json.Marshal(map[string]any{"message": cjkMsg, "delivery": "async"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCJK := BoundedChatItem{
+		ChatItem: providers.ChatItem{
+			ID: "fc_cjk", Type: "tool", Role: "assistant",
+			Name: "send_message_to_user_async", Call: "call_cjk", Text: string(cjkArgs),
+		},
+	}
+	cutCJK := boundedChatItem(rawCJK, chatCursor{0, 0}, 4096)
+	wireCJK, err := json.Marshal(cutCJK.Text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wireCJK) > 4096 || !cutCJK.Truncated || !slices.Contains(cutCJK.TruncatedFields, "text") || !json.Valid([]byte(cutCJK.Text)) {
+		t.Fatalf("3600x CJK notice bound failed: wireBytes=%d truncated=%v fields=%v valid=%v", len(wireCJK), cutCJK.Truncated, cutCJK.TruncatedFields, json.Valid([]byte(cutCJK.Text)))
+	}
+	gotMsg, ok := providers.UserNoticeMessage(cutCJK.Name, cutCJK.Text)
+	if !ok || !strings.HasSuffix(gotMsg, "…") || !strings.HasPrefix(cjkMsg, strings.TrimSuffix(gotMsg, "…")) {
+		t.Fatalf("3600x CJK notice message corrupted: ok=%v len=%d", ok, len(gotMsg))
+	}
+
+	// 2. End-to-end ReadBoundedChatPage on >64 KiB CJK notice preserves valid JSON <= 64 KiB.
+	path := filepath.Join(t.TempDir(), "codex-long-notice.jsonl")
+	hugeCJK := strings.Repeat("知", 25000)
+	hugeArgs, _ := json.Marshal(map[string]any{"message": hugeCJK})
+	writeFile(t, path, claudeJSONL(t, map[string]any{
+		"type": "response_item", "timestamp": "2026-12-01T12:00:00Z",
+		"payload": map[string]any{
+			"type": "function_call", "id": "fc_huge", "call_id": "call_huge",
+			"name": "functions.send_message_to_user_async", "arguments": string(hugeArgs),
+		},
+	}))
+	bp := boundedPage(t, "codex", path, "0:0", "after")
+	if len(bp.Items) != 1 || !bp.Items[0].Truncated || !slices.Contains(bp.Items[0].TruncatedFields, "text") {
+		t.Fatalf("ReadBoundedChatPage huge notice: %+v", bp.Items)
+	}
+	wireHuge, _ := json.Marshal(bp.Items[0].Text)
+	if len(wireHuge) > boundedChatStringBytes || !json.Valid([]byte(bp.Items[0].Text)) {
+		t.Fatalf("ReadBoundedChatPage huge notice JSON invalid or oversized: bytes=%d valid=%v", len(wireHuge), json.Valid([]byte(bp.Items[0].Text)))
+	}
+	if m, ok := providers.UserNoticeMessage(bp.Items[0].Name, bp.Items[0].Text); !ok || !strings.HasSuffix(m, "…") {
+		t.Fatalf("ReadBoundedChatPage huge notice unparseable: ok=%v", ok)
+	}
+
+	// 3. Credential straddling the cut boundary is masked BEFORE slicing.
+	secret := "sk-abcdefghijkLMNOPQRST0123456789"
+	secretMsg := strings.Repeat("a", 200) + " " + secret + " " + strings.Repeat("b", 200)
+	secretArgs, _ := json.Marshal(map[string]any{"message": secretMsg})
+	cutSecret := boundedChatItem(BoundedChatItem{
+		ChatItem: providers.ChatItem{
+			ID: "fc_sec", Type: "tool", Role: "assistant",
+			Name: "send_message_to_user_async", Text: string(secretArgs),
+		},
+	}, chatCursor{0, 0}, 235)
+	wireSecret, _ := json.Marshal(cutSecret.Text)
+	if len(wireSecret) > 235 || !json.Valid([]byte(cutSecret.Text)) || strings.Contains(cutSecret.Text, "sk-") {
+		t.Fatalf("credential across cut boundary leaked or invalid JSON: bytes=%d text=%q", len(wireSecret), cutSecret.Text)
+	}
+	if _, ok := providers.UserNoticeMessage(cutSecret.Name, cutSecret.Text); !ok {
+		t.Fatalf("masked notice lost valid envelope: %q", cutSecret.Text)
+	}
+
+	// 4. Heavy HTML / quote / control / Unicode-separator escaping stays strictly <= cap.
+	htmlMsg := strings.Repeat("<>&\"\\\n\t"+string([]rune{0x2028, 0x2029})+"界", 1500)
+	htmlArgs, _ := json.Marshal(map[string]any{"message": htmlMsg})
+	cutHTML := boundedChatItem(BoundedChatItem{
+		ChatItem: providers.ChatItem{
+			ID: "fc_html", Type: "tool", Role: "assistant",
+			Name: "functions.send_message_to_user_async", Text: string(htmlArgs),
+		},
+	}, chatCursor{0, 0}, 1024)
+	wireHTML, _ := json.Marshal(cutHTML.Text)
+	if len(wireHTML) > 1024 || !json.Valid([]byte(cutHTML.Text)) || !cutHTML.Truncated {
+		t.Fatalf("HTML-escaped notice failed: bytes=%d valid=%v truncated=%v", len(wireHTML), json.Valid([]byte(cutHTML.Text)), cutHTML.Truncated)
+	}
+	if m, ok := providers.UserNoticeMessage(cutHTML.Name, cutHTML.Text); !ok || !strings.HasSuffix(m, "…") || !strings.HasPrefix(htmlMsg, strings.TrimSuffix(m, "…")) {
+		t.Fatalf("HTML-escaped notice content mismatch: ok=%v", ok)
+	}
+
+	// 5. Tiny caps: cap=23 fits {"message":"…"}; cap=16 and cap=8 fall back cleanly so halving terminates.
+	cut23 := boundedChatItem(rawCJK, chatCursor{0, 0}, 23)
+	wire23, _ := json.Marshal(cut23.Text)
+	if len(wire23) > 23 || cut23.Text != `{"message":"…"}` || !cut23.Truncated {
+		t.Fatalf("cap=23 notice: text=%q bytes=%d truncated=%v", cut23.Text, len(wire23), cut23.Truncated)
+	}
+	for _, tinyCap := range []int{16, 8} {
+		cutTiny := boundedChatItem(rawCJK, chatCursor{0, 0}, tinyCap)
+		wireTiny, _ := json.Marshal(cutTiny.Text)
+		if len(wireTiny) > tinyCap || !cutTiny.Truncated || !slices.Contains(cutTiny.TruncatedFields, "text") {
+			t.Fatalf("tinyCap=%d notice fallback failed: text=%q bytes=%d truncated=%v", tinyCap, cutTiny.Text, len(wireTiny), cutTiny.Truncated)
+		}
+	}
+}
+
+type cancelAfterErrCallsContext struct {
+	context.Context
+	cancelAt int
+	calls    int
+}
+
+func (c *cancelAfterErrCallsContext) Err() error {
+	c.calls++
+	if c.calls >= c.cancelAt {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestBoundedUserNoticeJSONCancellationExitsImmediately(t *testing.T) {
+	rawBytes, err := json.Marshal(map[string]any{"message": strings.Repeat("a", 2000)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(rawBytes)
+	const cap = 1000
+
+	// Sanity check: uncanceled call succeeds and truncates within cap.
+	got, truncated, handled := boundedUserNoticeJSON(context.Background(), "send_message_to_user_async", raw, cap)
+	if !handled || !truncated || !json.Valid([]byte(got)) {
+		t.Fatalf("uncanceled boundedUserNoticeJSON: handled=%v truncated=%v valid=%v", handled, truncated, json.Valid([]byte(got)))
+	}
+
+	// Already-canceled context aborts on the entry check.
+	preCanceled := &cancelAfterErrCallsContext{Context: context.Background(), cancelAt: 1}
+	got, truncated, handled = boundedUserNoticeJSON(preCanceled, "send_message_to_user_async", raw, cap)
+	if handled || truncated || got != "" || preCanceled.calls != 1 {
+		t.Fatalf("pre-canceled boundedUserNoticeJSON: got=%q truncated=%v handled=%v calls=%d", got, truncated, handled, preCanceled.calls)
+	}
+
+	// Mid-loop cancellation: calls 1..3 cover the entry check and initial
+	// jsonStringBytes(ctx, raw) (<4096 bytes), so call 4 is the first
+	// jsonStringBytes(ctx, encoded) inside the verification loop.
+	// boundedUserNoticeJSON must exit immediately instead of spinning O(len(prefix)).
+	midLoop := &cancelAfterErrCallsContext{Context: context.Background(), cancelAt: 4}
+	got, truncated, handled = boundedUserNoticeJSON(midLoop, "send_message_to_user_async", raw, cap)
+	if handled || truncated || got != "" {
+		t.Fatalf("mid-loop canceled boundedUserNoticeJSON: got=%q truncated=%v handled=%v", got, truncated, handled)
+	}
+	if midLoop.calls != 4 {
+		t.Fatalf("mid-loop canceled boundedUserNoticeJSON spun: Err() calls=%d, want 4", midLoop.calls)
+	}
+}
