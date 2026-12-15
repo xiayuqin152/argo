@@ -622,6 +622,42 @@ func waitProcessGone(pid int, start string, timeout time.Duration) bool {
 	return processGone(pid, start)
 }
 
+// The Mac upgrades a specific status snapshot. An omitted supervisor means
+// none, never "any". A missing local record must not fall through to stopCommand.
+func stopIfLocal(args []string) error {
+	usage := usageError(errors.New("usage: argo stop [--if-local PORT PID START [SUPERVISOR_PID SUPERVISOR_START]]"))
+	if (len(args) != 4 && len(args) != 6) || args[0] != "--if-local" {
+		return usage
+	}
+	port, portErr := strconv.Atoi(args[1])
+	pid, pidErr := strconv.Atoi(args[2])
+	if portErr != nil || port < 1 || port > 65535 || pidErr != nil || pid <= 0 || args[3] == "" {
+		return usage
+	}
+	var supervisor int
+	var supervisorStart string
+	if len(args) == 6 {
+		var err error
+		supervisor, err = strconv.Atoi(args[4])
+		supervisorStart = args[5]
+		if err != nil || supervisor <= 0 || supervisorStart == "" {
+			return usage
+		}
+	}
+
+	s, err := readLocalStatus()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("拒绝停止：无法读取本地状态：%w", err)
+	}
+	if s.Mode != "local" || s.Port != port || s.PID != pid || s.Start != args[3] ||
+		s.Supervisor != supervisor || s.SupervisorStart != supervisorStart ||
+		verifyLocalServe(s) != nil || verifyLocalSupervisor(s) != nil {
+		fmt.Println("local_changed")
+		return errors.New("本地 Argo 身份已变化，拒绝停止")
+	}
+	return stopVerifiedLocal(s, true, supervisor > 0)
+}
+
 func stopLocal(s localStatus) error {
 	serveErr := verifyLocalServe(s)
 	serveAlive := serveErr == nil
@@ -633,7 +669,10 @@ func stopLocal(s localStatus) error {
 	if s.Supervisor > 0 && supErr != nil && !errors.Is(supErr, errLocalProcessGone) {
 		return fmt.Errorf("拒绝停止：看护进程身份无法验证：%w", supErr)
 	}
+	return stopVerifiedLocal(s, serveAlive, supAlive)
+}
 
+func stopVerifiedLocal(s localStatus, serveAlive, supAlive bool) error {
 	if supAlive {
 		if err := syscall.Kill(s.Supervisor, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return err

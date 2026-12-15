@@ -121,6 +121,132 @@ final class HostArchiveTests: XCTestCase {
         XCTAssertEqual(fixture.load().hosts, [local])
     }
 
+    func testDeletingBrokenLocalKeepsRemoteUUIDSeparateAcrossRestart() throws {
+        let fixture = try ArchiveFixture()
+        var remote = try remoteHost()
+        remote.localPort = 34568
+        remote.socksPort = 34569
+        remote.transport = .tailcat
+        let remoteEntry = try JSONSerialization.jsonObject(with: JSONEncoder().encode(remote))
+        let brokenLocal = ["id": remote.id.uuidString.lowercased(), "runtime": "local", "localPort": "坏"]
+        let original = try JSONSerialization.data(withJSONObject: [brokenLocal, remoteEntry])
+        fixture.defaults.set(original, forKey: "loom.hosts")
+
+        let archive = fixture.load()
+        let local = try XCTUnwrap(LocalHostIdentity.local(in: archive.hosts) ?? archive.localStandIn())
+        XCTAssertTrue(Set(HostDataStores.all(local.id)).isDisjoint(with: HostDataStores.all(remote.id)))
+        XCTAssertEqual(archive.hosts.filter { !$0.isLocal }, [remote])
+        XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), original)
+        try archive.removeUnreadable(at: 0)
+
+        let reloaded = fixture.load()
+        XCTAssertEqual(reloaded.hosts, [local, remote])
+        XCTAssertNotEqual(reloaded.hosts.first?.id, remote.id)
+        XCTAssertTrue(reloaded.unreadable.isEmpty)
+    }
+
+    func testRemovingUnreadableRemoteFirstKeepsItsUUIDAwayFromLocal() throws {
+        let fixture = try ArchiveFixture()
+        let sharedID = UUID()
+        let brokenRemote = ["id": sharedID.uuidString, "localPort": "坏"]
+        let brokenLocal = ["id": sharedID.uuidString, "runtime": "local", "localPort": "坏"]
+        fixture.defaults.set(try JSONSerialization.data(withJSONObject: [brokenRemote, brokenLocal]), forKey: "loom.hosts")
+
+        let archive = fixture.load()
+        let local = try XCTUnwrap(LocalHostIdentity.local(in: archive.hosts) ?? archive.localStandIn())
+        XCTAssertNotEqual(local.id, sharedID)
+        XCTAssertEqual(archive.unreadable.map(\.isLocal), [false, true])
+        try archive.removeUnreadable(at: 0)
+
+        let reloaded = fixture.load()
+        XCTAssertEqual(reloaded.hosts, [local])
+        XCTAssertEqual(reloaded.unreadable.map(\.id), [sharedID])
+        XCTAssertEqual(reloaded.unreadable.map(\.isLocal), [true])
+        try reloaded.removeUnreadable(at: 0)
+        XCTAssertEqual(fixture.load().hosts, [local])
+        XCTAssertTrue(fixture.load().unreadable.isEmpty)
+    }
+
+    func testAlreadySavedLocalCollisionIsRepairedBeforePublishingHosts() throws {
+        let fixture = try ArchiveFixture()
+        var remote = try remoteHost()
+        remote.localPort = 34567
+        var conflictingLocal = LoomHost.local(id: remote.id)
+        conflictingLocal.localPort = remote.localPort
+        for hosts in [[remote, conflictingLocal], [conflictingLocal, remote]] {
+            let original = try JSONEncoder().encode(hosts)
+            fixture.defaults.set(original, forKey: "loom.hosts")
+
+            let archive = fixture.load()
+            let local = try XCTUnwrap(LocalHostIdentity.local(in: archive.hosts))
+            XCTAssertNotEqual(local.id, remote.id)
+            XCTAssertEqual(local.localPort, 0, "keep the remote's saved port")
+            XCTAssertEqual(archive.hosts.filter { !$0.isLocal }, [remote])
+            XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), original)
+            try archive.save(archive.hosts)
+
+            let reloaded = fixture.load()
+            XCTAssertEqual(reloaded.hosts.filter(\.isLocal), [local])
+            XCTAssertEqual(reloaded.hosts.filter { !$0.isLocal }, [remote])
+        }
+    }
+
+    func testBackupResetThenRemoteRestoreKeepsRepairedLocalIdentity() throws {
+        let fixture = try ArchiveFixture()
+        let remote = try remoteHost()
+        let shared = [LoomHost.local(id: remote.id), remote]
+        fixture.defaults.set(try JSONEncoder().encode(shared), forKey: "loom.hosts")
+        let repaired = fixture.load()
+        var local = try XCTUnwrap(LocalHostIdentity.local(in: repaired.hosts))
+        XCTAssertNotEqual(local.id, remote.id)
+        local.localPort = 34567
+        try repaired.save([local, remote])
+
+        let remoteEntry = try JSONSerialization.jsonObject(with: JSONEncoder().encode(remote))
+        let damaged = try JSONSerialization.data(withJSONObject: ["hosts": [remoteEntry]])
+        fixture.defaults.set(damaged, forKey: "loom.hosts")
+        let archive = fixture.load()
+        let backup = try archive.backupAndReset(keepingLocalFrom: [remote, local])
+        let backupData = try Data(contentsOf: backup)
+        XCTAssertEqual(backupData, damaged)
+        let reset = fixture.load()
+        XCTAssertEqual(reset.hosts, [local])
+
+        let backedUp = try XCTUnwrap(JSONSerialization.jsonObject(with: backupData) as? [String: Any])
+        let entries = try XCTUnwrap(backedUp["hosts"] as? [Any])
+        let restoredRemotes = try JSONDecoder().decode([LoomHost].self, from: JSONSerialization.data(withJSONObject: entries))
+        try reset.save(reset.hosts + restoredRemotes)
+        XCTAssertEqual(fixture.load().hosts, [local, remote])
+        XCTAssertNotEqual(fixture.load().hosts.first?.id, remote.id)
+    }
+
+    func testSaveAndResetRejectLocalUUIDAlreadyClaimedByRemote() throws {
+        let fixture = try ArchiveFixture()
+        let remote = try remoteHost()
+        let local = LoomHost.local(id: remote.id)
+        let original = try JSONEncoder().encode([remote])
+        fixture.defaults.set(original, forKey: "loom.hosts")
+        let archive = fixture.load()
+        XCTAssertThrowsError(try archive.save([local]))
+        XCTAssertThrowsError(try archive.save([local, remote]))
+        XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), original)
+        XCTAssertEqual(archive.hosts, [remote])
+
+        let unreadableRemote = [["id": remote.id.uuidString, "runtime": "future-remote"]]
+        let kept = try JSONSerialization.data(withJSONObject: unreadableRemote)
+        fixture.defaults.set(kept, forKey: "loom.hosts")
+        XCTAssertThrowsError(try fixture.load().save([local]))
+        XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), kept)
+
+        let damaged = Data("[{".utf8)
+        fixture.defaults.set(damaged, forKey: "loom.hosts")
+        let reset = fixture.load()
+        XCTAssertThrowsError(try reset.backupAndReset(keepingLocalFrom: [local, remote]))
+        XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), damaged)
+        XCTAssertTrue(reset.listUnreadable)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.backupDirectory.path))
+    }
+
     func testResetKeepsRunningLocalAndItsWorkspace() throws {
         let fixture = try ArchiveFixture()
         let original = Data("[{".utf8)

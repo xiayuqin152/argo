@@ -73,18 +73,41 @@ public final class HostArchive {
             recoveryNotice = nil
             return
         }
+        // A readable UUID remains reserved even when the remote entry's other
+        // fields are damaged or belong to a newer version.
+        let remoteIDs = Set(entries.compactMap(Self.remoteID(in:)))
+        var needsIndependentLocal = false
         for entry in entries {
             do {
                 let bytes = try JSONSerialization.data(withJSONObject: entry, options: [.fragmentsAllowed])
-                hosts.append(try JSONDecoder().decode(LoomHost.self, from: bytes))
+                let host = try JSONDecoder().decode(LoomHost.self, from: bytes)
+                if host.isLocal, remoteIDs.contains(host.id) {
+                    needsIndependentLocal = true
+                } else {
+                    hosts.append(host)
+                }
             } catch {
+                let note = Self.describe(entry, error)
+                if note.isLocal, let id = note.id, remoteIDs.contains(id) {
+                    needsIndependentLocal = true
+                }
                 kept.append(entry)
-                unreadable.append(Self.describe(entry, error))
+                unreadable.append(note)
             }
         }
+        let replacedLocal = needsIndependentLocal && LocalHostIdentity.local(in: hosts) == nil
+        if replacedLocal {
+            // Save this as a regular local host on the next write, including
+            // when the conflicting remote is removed before the broken local.
+            hosts.insert(LoomHost.local(), at: 0)
+        }
         loadError = newerVersionError
-        recoveryNotice = unreadable.isEmpty ? nil
-            : "\(unreadable.count) 台远程记录读不懂，已原样保留，其余远程照常可用（在「连接」里查看）"
+        let notices: [String?] = [
+            replacedLocal ? "本地原 ID 已由远程记录使用，本地已获得独立 ID。" : nil,
+            unreadable.isEmpty ? nil : "\(unreadable.count) 台远程记录读不懂，已原样保留，其余远程照常可用（在「连接」里查看）",
+        ]
+        let notice = notices.compactMap { $0 }.joined(separator: " ")
+        recoveryNotice = notice.isEmpty ? nil : notice
     }
 
     public func requireWritable() throws {
@@ -92,10 +115,9 @@ public final class HostArchive {
     }
 
     /// BG187-02: when the 「本地」 entry itself is unreadable, the app must not
-    /// create a second local host. This run gets a stand-in with the kept
-    /// entry's id (layouts, cookies and page data are stored by host id); it is
-    /// left out of every save while the original is kept, and saved under that
-    /// id once the user deletes the broken entry. nil when no stand-in is due.
+    /// create a second local host. A stand-in can reuse an unclaimed id to
+    /// retain layouts, cookies and page data. It stays out of saves while the
+    /// original is kept, then becomes permanent when the broken entry is removed.
     public func localStandIn() -> LoomHost? {
         guard LocalHostIdentity.local(in: hosts) == nil, let entry = unreadable.first(where: \.isLocal) else { return nil }
         let id = standInID ?? entry.id ?? UUID()
@@ -106,6 +128,9 @@ public final class HostArchive {
     /// Writes the hosts and, unchanged, every entry kept as unreadable.
     public func save(_ hosts: [LoomHost]) throws {
         try requireWritable()
+        let savedRemoteIDs = self.hosts.lazy.filter { !$0.isLocal }.map(\.id)
+        let unreadableRemoteIDs = unreadable.lazy.filter { !$0.isLocal }.compactMap(\.id)
+        try Self.requireDistinctLocalIdentity(hosts, reserving: Set(savedRemoteIDs).union(unreadableRemoteIDs))
         let keptLocal = unreadable.contains(where: \.isLocal)
         let written = hosts.filter { !(keptLocal && $0.isLocal && $0.id == standInID) }
         try write(written, preserving: kept)
@@ -117,6 +142,13 @@ public final class HostArchive {
         let data = try JSONSerialization.data(withJSONObject: encoded + entries, options: [.sortedKeys])
         defaults.set(data, forKey: key)
         defaults.set(Self.version, forKey: versionKey)
+    }
+
+    private static func requireDistinctLocalIdentity(_ hosts: [LoomHost], reserving reserved: Set<UUID> = []) throws {
+        let remoteIDs = reserved.union(hosts.lazy.filter { !$0.isLocal }.map(\.id))
+        guard !hosts.contains(where: { $0.isLocal && remoteIDs.contains($0.id) }) else {
+            throw LoomError.message("本地与远程记录使用同一个 ID，请先恢复本地的独立身份。")
+        }
     }
 
     /// The user removes one unreadable entry from 「连接」.
@@ -146,6 +178,7 @@ public final class HostArchive {
         guard listUnreadable, let value = defaults.object(forKey: key) else {
             throw LoomError.message("没有可备份并重置的损坏远程列表。")
         }
+        try Self.requireDistinctLocalIdentity(currentHosts)
         let url: URL
         do { url = try Self.backup(value, in: backupDirectory) } catch {
             throw LoomError.message("备份远程列表到 \(backupDirectory.path) 失败：\(error.localizedDescription)。原记录保持不变。")
@@ -165,6 +198,12 @@ public final class HostArchive {
         return url
     }
 
+    private static func remoteID(in entry: Any) -> UUID? {
+        guard let object = entry as? [String: Any], object["runtime"] as? String != "local",
+              let id = object["id"] as? String else { return nil }
+        return UUID(uuidString: id)
+    }
+
     private static func describe(_ entry: Any, _ error: Error) -> Unreadable {
         let object = entry as? [String: Any]
         let id = (object?["id"] as? String).flatMap(UUID.init(uuidString:))
@@ -180,7 +219,7 @@ public final class HostArchive {
             ? "这条记录由更新版本的 Argo 写入（\(field)），本版本无法使用，已原样保留；升级 Argo 后恢复"
             : "记录损坏（\(decodeReason(error))），已原样保留"
         let isLocal = object?["runtime"] as? String == "local"
-        let note = isLocal ? reason + "。本地本次按原来的 id 运行（布局、Cookie 不变），删除这条记录后会重新保存本地" : reason
+        let note = isLocal ? reason + "。本地会使用独立 ID，删除这条记录后会保存本地" : reason
         return Unreadable(id: id, name: name, reason: note, newer: newer, isLocal: isLocal)
     }
 

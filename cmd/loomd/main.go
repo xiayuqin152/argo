@@ -46,7 +46,9 @@ Usage:
                        gateway/pairing/Tailcat for standalone Mac use;
                        --link sets the stable argo link used for upgrade
                        rollback (default ~/.local/bin/argo)
-  argo stop           stop argo serve and its supervisor (terminals keep running in ptyd)
+  argo stop [--if-local PORT PID START [SUPERVISOR_PID SUPERVISOR_START]]
+                       stop serve and its supervisor (terminals keep running in ptyd)
+                       --if-local requires the same verified local processes as status --json
   argo logs [-f] [-n 200] [--component argo|ptyd|vscode|supervise]
                        print (and follow) a log across its rotated files
   argo status [--json]
@@ -243,8 +245,8 @@ func run(args []string) error {
 	case "serve":
 		return serveCommand(args[1:])
 	case "stop":
-		if len(args) != 1 {
-			return usageError(errors.New("usage: argo stop"))
+		if len(args) > 1 {
+			return stopIfLocal(args[1:])
 		}
 		return stopCommand()
 	case "status":

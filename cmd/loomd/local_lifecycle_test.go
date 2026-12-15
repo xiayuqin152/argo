@@ -115,19 +115,44 @@ func TestStopStopsOwnedSupervisorAfterServeDied(t *testing.T) {
 	if err := writeLocalStatus(s); err != nil {
 		t.Fatal(err)
 	}
-	// The serve process died, but the owned supervisor is still alive and may
-	// restart it. stop must stop that supervisor, not delete the record and
-	// claim success from a dead serve alone.
+	args := []string{"stop", "--if-local", strconv.Itoa(port), strconv.Itoa(s.PID), s.Start, strconv.Itoa(s.Supervisor), s.SupervisorStart}
+	// PID reuse, a different supervisor, and absence of a supervisor are
+	// distinct expectations even on the same port in the same state root.
+	for i, stale := range map[int]string{2: "12345", 3: "1", 4: "old", 5: "1", 6: "old"} {
+		previous := append([]string(nil), args...)
+		previous[i] = stale
+		if err := run(previous); commandExitCode(err) != 1 {
+			t.Fatalf("stale argument %d: %v", i, err)
+		}
+	}
+	if err := run(args[:5]); commandExitCode(err) != 1 {
+		t.Fatalf("unexpected supervisor: %v", err)
+	}
+	if err := run(args[:6]); commandExitCode(err) != 2 {
+		t.Fatalf("incomplete supervisor: %v", err)
+	}
+	if got, err := readLocalStatus(); err != nil || got != s || processGone(s.PID, s.Start) || processGone(s.Supervisor, s.SupervisorStart) {
+		t.Fatalf("conditional stop changed the replacement: %+v %v", got, err)
+	}
+
+	// A conditional upgrade must leave a restarting supervisor alone.
+	// Manual stop still stops that verified supervisor and removes its record.
 	if err := syscall.Kill(serve.Process.Pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	waitGoneForTest(t, serve.Process.Pid, s.Start)
-	if err := stopLocal(s); err != nil {
+	if err := run(args); commandExitCode(err) != 1 || processGone(s.Supervisor, s.SupervisorStart) {
+		t.Fatalf("conditional stop during supervisor recovery: %v", err)
+	}
+	if err := run([]string{"stop"}); err != nil {
 		t.Fatal(err)
 	}
 	waitGoneForTest(t, sup.Process.Pid, s.SupervisorStart)
 	if _, err := readLocalStatus(); !os.IsNotExist(err) {
 		t.Fatalf("record remained after stop: %v", err)
+	}
+	if err := run(args); commandExitCode(err) != 1 {
+		t.Fatalf("missing local record fell through to manual stop: %v", err)
 	}
 }
 

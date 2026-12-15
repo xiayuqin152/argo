@@ -220,6 +220,19 @@ public struct LoomdStatus: Decodable, Sendable, Equatable {
         return (pid, start)
     }
 
+    fileprivate func upgradeStopArguments() throws -> [String] {
+        guard verifiedLocal, let serve, let port = serve.port, let pid = serve.pid, let start = serve.start else {
+            throw LocalRuntimeError.unknownOwner("无法确认待升级的本地 Argo 身份，拒绝停止。")
+        }
+        var args = ["stop", "--if-local", String(port), String(pid), start]
+        if let owner = verifiedSupervisorIdentity {
+            args += [String(owner.pid), owner.start]
+        } else if supervisor?.running != false {
+            throw LocalRuntimeError.unknownOwner("无法确认本地看护进程身份，拒绝停止。")
+        }
+        return args
+    }
+
     /// Called with a verified listener. Matching the requested port alone
     /// does not establish that the original supervisor brought it back.
     fileprivate func recoveredFrom(_ previous: LoomdStatus) -> Bool {
@@ -479,15 +492,28 @@ public actor LocalRuntimeStarter {
         let existingPort = (wasRunning || supervised) ? preferred : nil
         let reserved = existingPort.map(portReserver) ?? false
 
-        func stopForUpgrade() async throws -> Int {
+        // A replacement may already be at the target build. Recheck it once
+        // without authorizing another stop or launching over it.
+        func stopForUpgrade(_ old: LoomdStatus) async throws -> LocalRuntimeEndpoint? {
             progress?("正在升级本地运行环境…")
-            try await stop(environment: env)
-            return try choosePort(preferred: preferred, forced: reserved ? existingPort : nil)
+            let result = try await run(paths.link, old.upgradeStopArguments(), env, timeout: 30)
+            if result.exitCode == 1, result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "local_changed" {
+                let current = try await readStatus(environment: env)
+                guard current.verifiedLocal, current.serve?.port == old.serve?.port, versionMatches(current) else {
+                    throw LocalRuntimeError.invalidStatus("本地 Argo 身份已变化，已取消本次升级。请重试。")
+                }
+                return try await Self.endpoint(current, paths: paths, healthProbe: healthProbe)
+            }
+            guard result.exitCode == 0 else {
+                throw LocalRuntimeError.commandFailed(command: "argo stop", status: result.exitCode, stderr: result.stderr)
+            }
+            return nil
         }
 
         var port: Int
         if wasRunning {
-            port = try await stopForUpgrade()
+            if let current = try await stopForUpgrade(status) { return current }
+            port = try choosePort(preferred: preferred, forced: reserved ? existingPort : nil)
         } else {
             // A live supervisor keeps its port until stopped, even on a reservation conflict.
             port = try choosePort(preferred: preferred, forced: existingPort)
@@ -507,7 +533,8 @@ public actor LocalRuntimeStarter {
         // --daemon can succeed by waiting for the old supervisor's binary.
         // Give that recovered serve the same single upgrade as a live one.
         if !wasRunning, running.recoveredFrom(status), !versionMatches(running) {
-            port = try await stopForUpgrade()
+            if let current = try await stopForUpgrade(running) { return current }
+            port = try choosePort(preferred: preferred, forced: reserved ? existingPort : nil)
             running = try await launch(port)
         }
         guard versionMatches(running) else {
@@ -519,8 +546,7 @@ public actor LocalRuntimeStarter {
         return try await Self.endpoint(running, paths: paths, healthProbe: healthProbe)
     }
 
-    /// Used only by the supported local upgrade/integration path. It never
-    /// stops ptyd and never touches user terminals.
+    /// Explicit, unconditional stop. Automatic upgrades always pin the verified snapshot.
     public func stop(environment: [String: String]) async throws {
         let env = paths.environment(base: environment)
         guard FileManager.default.fileExists(atPath: paths.link.path) else { return }

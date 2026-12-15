@@ -178,11 +178,32 @@ func TestLocalStagingStatusAndStop(t *testing.T) {
 	if err := writeLocalStatus(s); err != nil {
 		t.Fatal(err)
 	}
-	if v := readLocalStatusCLI(t, e); !v.Serve.Verified || !v.Serve.Running || v.Serve.PID != s.PID || v.Serve.Mode != "local" || v.Gateway != "disabled" || v.Tailcat != "disabled" {
+	v := readLocalStatusCLI(t, e)
+	if !v.Serve.Verified || !v.Serve.Running || v.Serve.PID != s.PID || v.Serve.Mode != "local" || v.Gateway != "disabled" || v.Tailcat != "disabled" {
 		t.Fatalf("staging status: %+v", v)
 	}
 	if err := startLocalDaemon(opts, "fixture"); err != nil || probes() != 3 {
 		t.Fatalf("verified staging reuse: %v probes=%d", err, probes())
+	}
+	// A new serve takes over after the Mac read status, before it calls stop.
+	next := fakeLocalStatus(startFakeLoomd(t, bin, args...), nil, fakeLocalPort)
+	if err := writeLocalStatus(next); err != nil {
+		t.Fatal(err)
+	}
+	out, err := e.loomd("stop", "--if-local", strconv.Itoa(v.Serve.Port), strconv.Itoa(v.Serve.PID), v.Serve.Start)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.HasPrefix(out, "local_changed\n") {
+		t.Fatalf("stop did not report the replacement: %v %s", err, out)
+	}
+	if got, err := readLocalStatus(); err != nil || got != next || processGone(next.PID, next.Start) {
+		t.Fatalf("stop changed the replacement: %+v %v", got, err)
+	}
+	mustLocalLoomd(t, e, "stop", "--if-local", strconv.Itoa(next.Port), strconv.Itoa(next.PID), next.Start)
+	if !processGone(next.PID, next.Start) || processGone(s.PID, s.Start) {
+		t.Fatal("conditional stop must terminate only the matching serve")
+	}
+	if err := writeLocalStatus(s); err != nil {
+		t.Fatal(err)
 	}
 	mustLocalLoomd(t, e, "stop")
 	if !processGone(s.PID, s.Start) || processGone(foreign.PID, foreign.Start) || processGone(mixed.Supervisor, mixed.SupervisorStart) {

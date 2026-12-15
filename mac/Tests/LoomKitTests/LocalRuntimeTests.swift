@@ -121,6 +121,9 @@ private final class RuntimeFixture {
     deinit { try? FileManager.default.removeItem(at: root) }
 }
 
+private let standaloneStop = ["stop", "--if-local", "34567", "12345", "1760000000.123456"]
+private let supervisedStop = standaloneStop + ["9001", "1760000000.000001"]
+
 private func statusJSON(running: Bool, verified: Bool, port: Int?, mode: String = "local",
                         reason: String? = nil, version: String = "0.1.0", commit: String = "abc123",
                         supervisorRunning: Bool = false, supervisorVerified: Bool = true, supervisorPID: Int? = 9001,
@@ -257,7 +260,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                     stdout: statusJSON(running: true, verified: true, port: 34567,
                                        build: state.started ? targetBuild : runningBuild), stderr: "")
             }
-            if call.arguments == ["stop"] {
+            if call.arguments == standaloneStop {
                 XCTAssertTrue(restart)
                 XCTAssertEqual(state.installed, install)
                 await transition.didStop()
@@ -302,7 +305,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
         try await checkSupervisorUpgrade(reserved: false)
     }
 
-    private func checkSupervisorUpgrade(reserved: Bool) async throws {
+    private func checkSupervisorUpgrade(reserved: Bool, replaced: Bool = false) async throws {
         let fixture = try RuntimeFixture(build: 3701)
         let paths = fixture.paths()
         try paths.ensure()
@@ -335,10 +338,11 @@ final class LocalRuntimeStarterTests: XCTestCase {
             } else if call.arguments == (state.stopped ? restart : recover) {
                 XCTAssertEqual(call.environment["PATH"], "/opt/argo-test")
                 await transition.didStart()
-            } else if call.arguments == ["stop"] {
+            } else if call.arguments == supervisedStop {
                 XCTAssertEqual(call.executable, paths.link.path)
                 XCTAssertTrue(state.started, "process_gone alone must not authorize a stop")
                 await transition.didStop()
+                if replaced { return .init(exitCode: 1, stdout: "local_changed\n", stderr: "changed") }
             } else {
                 XCTFail("unexpected command \(call.arguments)")
             }
@@ -353,7 +357,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
             }, portChooser: { preferred in
                 XCTAssertFalse(reserved)
                 XCTAssertEqual(preferred, 34567)
-                XCTAssertEqual(runner.snapshot.last?.arguments, ["stop"], "only choose a new port after stopping")
+                XCTAssertEqual(runner.snapshot.last?.arguments, supervisedStop, "only choose a new port after stopping")
                 return 34588
             }, portReserver: { port in
                 XCTAssertEqual(port, 34567)
@@ -366,13 +370,14 @@ final class LocalRuntimeStarterTests: XCTestCase {
         let resolutionCount = await resolutions.count
         XCTAssertEqual(resolutionCount, 1)
         XCTAssertEqual(endpoint.status.serve?.build, 3701)
+        XCTAssertEqual(endpoint.status.serve?.pid, 12_346)
         XCTAssertEqual(runner.snapshot.dropFirst(2).map(\.arguments), [
             ["install", "--link", paths.link.path, "--json"], ["status", "--json"],
-            recover, ["status", "--json"], ["stop"], restart, ["status", "--json"],
-        ])
+            recover, ["status", "--json"], supervisedStop,
+        ] + (replaced ? [] : [restart]) + [["status", "--json"]])
     }
 
-    private enum LaunchFailure { case version, owner, mode, stop }
+    private enum LaunchFailure { case version, owner, mode, stop, replaced }
 
     private func checkRejectedLaunch(initial: String, launched: String, commands: [String],
                                      failure: LaunchFailure = .version,
@@ -389,10 +394,15 @@ final class LocalRuntimeStarterTests: XCTestCase {
                 return .init(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":3701}"#, stderr: "")
             case "status":
                 let state = await transition.snapshot
-                return .init(exitCode: 0, stdout: state.started ? launched : initial, stderr: "")
+                return .init(exitCode: 0, stdout: state.started || state.stopped ? launched : initial, stderr: "")
             case "serve": await transition.didStart()
             case "stop":
                 if failure == .stop { return .init(exitCode: 1, stdout: "", stderr: "still running") }
+                if failure == .replaced {
+                    XCTAssertEqual(call.arguments, supervisedStop, file: file, line: line)
+                    await transition.didStop()
+                    return .init(exitCode: 1, stdout: "local_changed\n", stderr: "changed")
+                }
             default: XCTFail("unexpected command \(call.arguments)", file: file, line: line)
             }
             return .init(exitCode: 0, stdout: "", stderr: "")
@@ -414,7 +424,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                 for value in actual + target + ["34567"] {
                     XCTAssertTrue(detail.contains(value), detail, file: file, line: line)
                 }
-            case (.owner, .unknownOwner), (.mode, .wrongMode): break
+            case (.owner, .unknownOwner), (.mode, .wrongMode), (.replaced, .invalidStatus): break
             case (.stop, .commandFailed(command: "argo stop", status: 1, stderr: "still running")): break
             default: XCTFail("unexpected launch failure \(error)", file: file, line: line)
             }
@@ -472,11 +482,37 @@ final class LocalRuntimeStarterTests: XCTestCase {
         }
     }
 
+    func testLiveUpgradeRequiresCompleteSupervisorIdentity() async throws {
+        for status in [
+            statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, supervisorVerified: false),
+            statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, supervisorStart: nil),
+        ] {
+            try await checkRejectedLaunch(initial: status, launched: status, commands: [], failure: .owner)
+        }
+    }
+
     func testRecoveredBuildStillStaleAfterOneRestartIsRejected() async throws {
         let gone = statusJSON(running: false, verified: false, port: 34567, reason: "process_gone", supervisorRunning: true)
         let old = statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, build: 3699)
         try await checkRejectedLaunch(initial: gone, launched: old, commands: ["serve", "status", "stop", "serve", "status"])
         try await checkRejectedLaunch(initial: gone, launched: old, commands: ["serve", "status", "stop"], failure: .stop)
+    }
+
+    func testUpgradeRechecksSamePortReplacementWithoutStoppingIt() async throws {
+        // After recovery the replacement is already current. No second launch.
+        try await checkSupervisorUpgrade(reserved: true, replaced: true)
+
+        // A running old build can be replaced before stop, too. Recheck once
+        // without reading the token for a stale or different listener.
+        let old = statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, build: 3699)
+        for replacement in [
+            statusJSON(running: true, verified: true, port: 34567, build: 3699, pid: 12_346),
+            statusJSON(running: true, verified: true, port: 34568, build: 3701, pid: 12_346),
+            statusJSON(running: true, verified: true, port: 34567, mode: "default", build: 3701, pid: 12_346),
+        ] {
+            try await checkRejectedLaunch(initial: old, launched: replacement,
+                                          commands: ["stop", "status"], failure: .replaced)
+        }
     }
 
     func testOldLinkIsUpdatedWithoutRestartingCurrentBuild() async throws {
@@ -751,7 +787,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                 return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(
                     running: true, verified: true, port: 34567), stderr: "")
             }
-            if call.arguments == ["stop"] {
+            if call.arguments == standaloneStop {
                 stopped = true
                 return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
             }
@@ -796,7 +832,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                         ? statusJSON(running: true, verified: true, port: 34567)
                         : statusJSON(running: true, verified: true, port: 34567, version: "0.0.9", commit: "old"), stderr: "")
                 }
-                if call.arguments == ["stop"] {
+                if call.arguments == standaloneStop {
                     events.add("stop")
                     return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
                 }
@@ -844,7 +880,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                         ? statusJSON(running: true, verified: true, port: 34588)
                         : statusJSON(running: true, verified: true, port: 34567, version: "0.0.9", commit: "old"), stderr: "")
                 }
-                if call.arguments == ["stop"] {
+                if call.arguments == standaloneStop {
                     events.add("stop")
                     return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
                 }
@@ -1234,7 +1270,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                         stdout: statusJSON(running: true, verified: true, port: 34567,
                                            build: state.started ? 3701 : 3699), stderr: "")
                 }
-                if call.arguments == ["stop"] {
+                if call.arguments == standaloneStop {
                     await transition.didStop()
                     return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
