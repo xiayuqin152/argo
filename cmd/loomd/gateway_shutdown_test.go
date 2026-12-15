@@ -19,7 +19,7 @@ import (
 
 func TestGatewayUpgradeCancelsOpenTunnelKeepsTerminal(t *testing.T) {
 	t.Parallel()
-	testGatewayUpgradeWithOpenTunnel(t, "")
+	testGatewayUpgradeWithOpenTunnel(t, "", false)
 }
 
 // This release check uses real package binaries only when explicitly selected.
@@ -46,10 +46,11 @@ func TestReleasedGatewayFirstMigrationViaSupportedCommands(t *testing.T) {
 		}
 	}
 	t.Parallel()
-	testGatewayUpgradeWithOpenTunnel(t, newBinary)
+	t.Run("default", func(t *testing.T) { testGatewayUpgradeWithOpenTunnel(t, newBinary, false) })
+	t.Run("custom", func(t *testing.T) { testGatewayUpgradeWithOpenTunnel(t, newBinary, true) })
 }
 
-func testGatewayUpgradeWithOpenTunnel(t *testing.T, newBinary string) {
+func testGatewayUpgradeWithOpenTunnel(t *testing.T, newBinary string, custom bool) {
 	t.Helper()
 	e := newE2E(t)
 	gwPort := freePort(t)
@@ -57,7 +58,17 @@ func testGatewayUpgradeWithOpenTunnel(t *testing.T, newBinary string) {
 	if err := os.WriteFile(filepath.Join(e.base, "config", "loom", "config.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	e.startDaemon()
+	link := filepath.Join(e.base, "home", ".local", "bin", "argo")
+	start := func() { e.startDaemon() }
+	if custom {
+		link = filepath.Join(e.base, "home", "service's bin", "argo")
+		mustLocalLoomd(t, e, "install", "--link", link)
+		e.bin = link
+		start = func() {
+			mustLocalLoomd(t, e, "serve", "--daemon", "--link", link, "--port", strconv.Itoa(e.port()))
+		}
+	}
+	start()
 	out, err := e.loomd("token")
 	if err != nil {
 		t.Fatal(err)
@@ -157,20 +168,19 @@ func testGatewayUpgradeWithOpenTunnel(t *testing.T, newBinary string) {
 		original := e.bin
 		e.bin = newBinary
 		out, err := e.loomd("update", "--binary", newBinary)
-		if err == nil || !strings.Contains(out, "argo stop") || e.servePID() != oldServe {
+		if err == nil || !strings.Contains(out, "argo stop") || !strings.Contains(out, "install --link "+shellQuoteSingle(link)) || e.servePID() != oldServe {
 			t.Fatalf("legacy migration instructions: %v %s", err, out)
 		}
 		e.bin = original
 		mustLocalLoomd(t, e, "stop")
 		e.bin = newBinary
-		mustLocalLoomd(t, e, "install")
-		link := filepath.Join(e.base, "home", ".local", "bin", "argo")
+		mustLocalLoomd(t, e, "install", "--link", link)
 		installed, err = os.Readlink(link)
 		if err != nil {
 			t.Fatal(err)
 		}
 		e.bin = link
-		e.startDaemon()
+		start()
 	}
 	select {
 	case <-requestEnded:

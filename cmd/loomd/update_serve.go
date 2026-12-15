@@ -221,7 +221,7 @@ func (r updateRequest) restart(ctx context.Context) (string, error) {
 	// handover. Only the supervisor's result can establish success.
 	if err != nil && !(ack && control.ExitCode(err) == control.CodeDisconnected) {
 		if control.ExitCode(err) == control.CodeUsage && strings.Contains(err.Error(), "未知方法") {
-			return "", fmt.Errorf("旧版服务不支持原地更新。请在这台机器上核对 argo status 和原启动参数，执行 argo stop，用已校验的新程序执行 install，再按原参数执行 argo serve --daemon 并检查 argo status：%w", err)
+			return "", fmt.Errorf("旧版服务不支持原地更新。请在这台机器上核对 argo status 和原启动参数，执行 argo stop，用已校验的新程序执行 install --link %s，再按原参数启动服务并检查 argo status：%w", shellQuoteSingle(r.Instance.Layout.Link), err)
 		}
 		return "", fmt.Errorf("Argo 服务更新失败：%w", err)
 	}
