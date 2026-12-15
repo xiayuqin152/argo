@@ -391,7 +391,7 @@ test('Issue 1: AgentRail supports unmanaged terminalUserTurns, terminal-state, w
   const fakeApi = {
     agent: async () => { throw new Error('unmanaged rail must not call api.agent'); },
     terminalUserTurns: async (id, q, opts) => {
-      userTurnCalls.push({ id, q, etag: opts?.conditional?.etag || '' });
+      userTurnCalls.push({ id, q, etag: opts.conditional?.etag });
       if (typeof nextResponse === 'function') return nextResponse(id, q, opts);
       return nextResponse;
     },
@@ -496,6 +496,32 @@ test('Issue 1: AgentRail supports unmanaged terminalUserTurns, terminal-state, w
   assert.equal(userTurnCalls.at(-1).q.session, 'sess-2');
   assert.equal(userTurnCalls.at(-1).etag, '', 'session change clears previous ETag');
   assert.equal(rail.turns[0]?.nativeId, 'u2');
+
+  // Superseded responses may settle even when the signal was aborted.
+  for (const changed of [true, false]) {
+    let finish;
+    nextResponse = () => new Promise((resolve, reject) => {
+      finish = () => changed ? reject({ status: 409 }) : resolve({ notModified: false, etag: '"old"', data: { userTurns: [] } });
+    });
+    const pending = rail.loadTurns();
+    pane.info.unmanaged.session = { id: changed ? 'sess-3' : 'sess-4' };
+    nextResponse = { notModified: false, etag: '"fresh"', data: { userTurns: [{ nativeId: 'current', text: 'current' }] } };
+    rail.syncSource();
+    await new Promise((r) => setTimeout(r, 20));
+    finish();
+    await pending;
+    nextResponse = { notModified: true, etag: '"fresh"' };
+    await rail.loadTurns();
+    assert.equal(userTurnCalls.at(-1).etag, '"fresh"');
+    assert.equal(rail.turns[0]?.text, 'current');
+    assert.equal(rail.turnsStale, false);
+  }
+
+  nextResponse = () => { throw { status: 409, code: 'session_changed' }; };
+  await rail.loadTurns();
+  assert.equal(rail.turns.length, 0);
+  assert.equal(rail.el.hidden, true);
+  assert.equal(rail.loadTimer, null);
 
   // terminal-state event for matching terminal marks stale and refreshes.
   nextResponse = { notModified: false, etag: '"e3"', data: { userTurns: [{ id: 'u2:1', nativeId: 'u2', offset: 0, text: 'new session' }, { id: 'u3:1', nativeId: 'u3', offset: 128, text: 'second' }] } };

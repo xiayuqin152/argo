@@ -243,7 +243,6 @@ export class ChatRail {
     this.loadCtl = null;
     this.loadTimer = 0;
     this.etag = '';
-    this.cachedData = null;
     this.lastUserRev = '';
     this.lastEventRev = '';
     this.pendingEventRev = '';
@@ -490,7 +489,6 @@ export class ChatRail {
     this.reloadAfterLoad = false;
     this.loadSeq++;
     this.etag = '';
-    this.cachedData = null;
     this.remoteLoaded = false;
     this.turnsStale = true;
     this.lastUserRev = '';
@@ -680,41 +678,31 @@ export class ChatRail {
     const eventRev = this.pendingEventRev;
     const ctl = new AbortController();
     this.loadCtl = ctl;
-    let d = null;
-    let failed = false;
+    let reply, changed = false;
     try {
-      const conditional = this.etag && this.cachedData ? { etag: this.etag, data: this.cachedData } : null;
-      const q = identity?.session ? { session: identity.session } : {};
-      const reply = await this.chat.api.terminalUserTurns(this.chat.p.id, q, { signal: ctl.signal, conditional });
-      if (reply && typeof reply === 'object' && 'notModified' in reply) {
-        if (reply.etag) this.etag = reply.etag;
-        if (!reply.notModified && reply.data) this.cachedData = reply.data;
-        d = reply.notModified ? this.cachedData : reply.data;
-      } else {
-        d = reply;
-      }
+      const q = identity.session ? { session: identity.session } : {};
+      reply = await this.chat.api.terminalUserTurns(this.chat.p.id, q, { signal: ctl.signal, conditional: { etag: this.etag } });
     } catch (e) {
-      failed = true;
-      if (e?.status === 409 || e?.code === 'session_changed') {
-        this.etag = '';
-        this.cachedData = null;
-      }
+      changed = e.status === 409 || e.code === 'session_changed';
     }
     if (this.loadCtl === ctl) this.loadCtl = null;
     if (this.disposed || ctl.signal.aborted || seq !== this.loadSeq || this.chat.identity !== identity) return;
     this.loading = false;
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
-    if (!failed && d?.waiting) {
+    const d = reply?.data ?? reply;
+    if (changed || d?.waiting) {
+      this.etag = '';
+      this.lastEventRev = '';
       this.turnsStale = true;
-      this.applyTurns([], false);
-    } else if (!failed && d && Array.isArray(d.userTurns)) {
-      const next = normalizeChatTurns(d.userTurns);
-      this.lastEventRev = (typeof d.revision === 'string' && d.revision) ? d.revision : (eventRev || this.lastEventRev);
-      if (this.pendingEventRev === eventRev || (typeof d.revision === 'string' && d.revision && this.pendingEventRev === d.revision)) {
-        this.pendingEventRev = '';
+      this.applyTurns([], true);
+    } else if (reply?.notModified || Array.isArray(d?.userTurns)) {
+      if (!reply.notModified) {
+        this.etag = reply.etag || '';
+        this.applyTurns(normalizeChatTurns(d.userTurns), true);
       }
-      this.applyTurns(next, true);
+      this.lastEventRev = d.revision || eventRev || this.lastEventRev;
+      if (this.pendingEventRev === eventRev || this.pendingEventRev === d.revision) this.pendingEventRev = '';
     } else {
       this.turnsStale = true;
       if (!this.remoteLoaded) this.applyTurns(this.turnsFromChat(), false);

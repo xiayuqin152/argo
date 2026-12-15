@@ -85,7 +85,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
       return structuredClone(chatPage);
     },
     async terminalUserTurns(id, query = {}, opts = {}) {
-      apiCalls.userTurns.push({ id, query, etag: opts?.conditional?.etag || '' });
+      apiCalls.userTurns.push({ id, query, etag: opts.conditional?.etag });
       if (typeof userTurnsResponse === 'function') return userTurnsResponse(id, query, opts);
       return structuredClone(userTurnsResponse);
     },
@@ -1484,6 +1484,47 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 1);
   f.chat.dispose();
   assert.equal(vm.runInContext('liveNavs.size', f.context), 0);
+});
+
+test('ChatRail validates the first read and never restores ticks from a previous session', async (t) => {
+  const f = chatFixture(t, { managed: false });
+  const { chat } = f;
+  const data = { userTurns: [{ id: 'u1', nativeId: 'u1', text: 'current', offset: 0 }] };
+  f.setUserTurns({ notModified: false, etag: '"first"', data });
+  f.setPage([]);
+  await chat.load('latest');
+  await flush();
+  const rail = chat.rail;
+  assert.equal(f.apiCalls.userTurns[0].etag, '');
+  for (const changed of [true, false]) {
+    let finish;
+    f.setUserTurns(() => new Promise((resolve, reject) => {
+      finish = () => changed ? reject({ status: 409 }) : resolve({ notModified: false, etag: '"old"', data: { userTurns: [] } });
+    }));
+    const pending = rail.loadTurns();
+    chat.identity = { ...chat.identity, session: changed ? 'sess-2' : 'sess-3' };
+    rail.onSessionReset();
+    f.setUserTurns({ notModified: false, etag: '"fresh"', data });
+    await rail.loadTurns();
+    assert.equal(f.apiCalls.userTurns.at(-1).etag, '');
+    finish();
+    await pending;
+    f.setUserTurns({ notModified: true, etag: '"fresh"' });
+    await rail.loadTurns();
+    assert.equal(f.apiCalls.userTurns.at(-1).etag, '"fresh"');
+    assert.equal(rail.turns[0]?.text, 'current');
+    assert.equal(rail.turnsStale, false);
+  }
+
+  f.setUserTurns({ notModified: false, etag: '', data });
+  await rail.loadTurns();
+  f.setUserTurns(() => { throw { status: 409, code: 'session_changed' }; });
+  await rail.loadTurns();
+  assert.equal(f.apiCalls.userTurns.at(-1).etag, '', 'untagged 200 invalidates the previous ETag');
+  assert.equal(rail.turns.length, 0);
+  assert.equal(rail.el.hidden, true);
+  assert.equal(rail.loadTimer, 0);
+  assert.equal(rail.turnsStale, true);
 });
 
 test('r29-1-client: ChatRail debounces activity bursts, deduplicates revisions (incl. mid-flight), and skips history/trim refetches', async (t) => {
