@@ -2,10 +2,10 @@
 // #9). A supervisor process starts serve as its child, restarts it with
 // backoff when it panics, is killed or exits, and records each crash. After
 // a gateway upgrade serve exits with ExitUpgrade; the supervisor starts the
-// new binary and, when it does not answer its health check within
-// UpgradeGrace or exits UpgradeCrashes times within UpgradeWatch of passing
-// it, points the loomd link back at the previous binary and runs that
-// again. ptyd is a separate process that the supervisor only watches:
+// new binary. It switches back to the previous binary if the health check
+// fails to pass within UpgradeGrace, or if the new binary repeatedly exits
+// or fails consecutive health checks during UpgradeWatch.
+// ptyd is a separate process that the supervisor only watches:
 // it never stops or restarts it, and reports its exit as its own alert.
 // Events reach serve (GET /api/supervise) and the Mac (a ui.notify) once
 // serve answers again.
@@ -96,6 +96,8 @@ const StartAttempts = 3
 // binary. Only exits serve caused itself count (result.selfInflicted).
 const UpgradeCrashes = 2
 
+const upgradeHealthFailures = 2
+
 // BackupKeep bounds the rollback backups (StateDir/rollback-backups).
 const BackupKeep = 5
 
@@ -123,7 +125,7 @@ type Options struct {
 	Log  *logrotate.Writer // loomd.log: serve's output and the supervisor's own lines
 	// LogOptions are the rotation bounds of Log (for reading its tail).
 	LogOptions logrotate.Options
-	Health     func(ctx context.Context) error
+	Health     func(ctx context.Context, pid int) error // pid of the child being checked
 	// PTYDPing returns ptyd's pid; nil does not watch ptyd.
 	PTYDPing func() (int, error)
 	// Preflight admits the binary of an upgrade handover (D68) with the
@@ -140,8 +142,8 @@ type Options struct {
 
 	StartTimeout time.Duration // first start: 15 s
 	UpgradeGrace time.Duration // a new binary's health check: 30 s
-	// UpgradeWatch follows a new binary's first health check: UpgradeCrashes
-	// exits inside it roll the upgrade back too (2 min).
+	// UpgradeWatch follows a new binary's first successful health check.
+	// Repeated exits or consecutive failed checks roll it back (2 min).
 	UpgradeWatch  time.Duration
 	BackoffMin    time.Duration // 1 s
 	BackoffMax    time.Duration // 30 s
@@ -305,25 +307,25 @@ func Run(ctx context.Context, o Options) error {
 	// never answer end the supervisor with the reason (`serve --daemon`
 	// reports it). Once one answered, it restarts serve for good.
 	everHealthy, failed := false, 0
-	// After a new binary first answers, its exits until watchUntil count
-	// towards UpgradeCrashes (BG6-01).
+	// The new binary's first successful check sets the watch deadline for
+	// all its restarts (BG6-01).
 	var watchUntil time.Time
 	crashes := 0
 	for {
-		r := s.runChild(ctx, exe, m)
-		if r.stopped {
+		r := s.runChild(ctx, exe, m, watchUntil)
+		if ctx.Err() != nil {
 			return nil
 		}
 		if r.healthy {
 			everHealthy = true
 		}
 		if m == modeUpgrade && r.healthy {
-			watchUntil, crashes = r.healthyAt.Add(o.UpgradeWatch), 0
+			watchUntil, crashes = r.watchUntil, 0
 		}
 		switch {
-		case m == modeUpgrade && !r.healthy:
+		case r.healthLost || (m == modeUpgrade && !r.healthy):
 			s.rollback(exe, prev, r)
-			exe, m, watchUntil = prev, modeNormal, time.Time{}
+			exe, m, watchUntil, backoff = prev, modeNormal, time.Time{}, o.BackoffMin
 			continue
 		case !everHealthy:
 			if failed++; failed >= StartAttempts {
@@ -353,7 +355,7 @@ func Run(ctx context.Context, o Options) error {
 						continue
 					}
 				}
-				s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("升级到 %s，%s 内健康检查不通过、或通过后 %s 内退出 %d 次将回滚", u.Exe, o.UpgradeGrace, o.UpgradeWatch, UpgradeCrashes), Exe: u.Exe, PID: r.pid})
+				s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("升级到 %s，%s 内健康检查不通过、或通过后 %s 内退出 %d 次或连续 %d 次健康检查失败将回滚", u.Exe, o.UpgradeGrace, o.UpgradeWatch, UpgradeCrashes, upgradeHealthFailures), Exe: u.Exe, PID: r.pid})
 				exe, prev, m, backoff, watchUntil = u.Exe, prevExe, modeUpgrade, o.BackoffMin, time.Time{}
 				s.upgradeAt = time.Now()
 				continue
@@ -395,7 +397,7 @@ func Run(ctx context.Context, o Options) error {
 		switch {
 		case !everHealthy:
 			m = modeFirst // still bounded by StartTimeout
-		case !watchUntil.IsZero():
+		case time.Now().Before(watchUntil):
 			m = modeWatch // still bounded by UpgradeGrace
 		}
 	}
@@ -411,17 +413,17 @@ const (
 )
 
 type result struct {
-	stopped   bool // ctx ended; serve was stopped on purpose
-	healthy   bool // answered its health check at least once
-	pid       int
-	code      *int
-	signal    string
-	err       error // start failed
-	uptime    time.Duration
-	tail      string
-	timeout   bool // stopped for not answering in time
-	healthyAt time.Time
-	note      string // why an exit fails an upgrade, ahead of describe
+	healthy    bool // answered its health check at least once
+	pid        int
+	code       *int
+	signal     string
+	err        error // start failed
+	uptime     time.Duration
+	tail       string
+	timeout    bool      // stopped for not answering in time
+	healthLost bool      // consecutive failed health checks during UpgradeWatch
+	watchUntil time.Time // set when a new binary first answers
+	note       string    // why an exit fails an upgrade, ahead of describe
 }
 
 // selfInflicted reports whether serve ended by its own fault: it could not
@@ -455,6 +457,8 @@ func (r result) describe() string {
 		return "无法启动：" + r.err.Error()
 	case r.timeout:
 		return "没有在时限内通过健康检查"
+	case r.healthLost:
+		return fmt.Sprintf("观察期内连续 %d 次健康检查失败", upgradeHealthFailures)
 	case r.signal != "":
 		return "被信号 " + r.signal + " 结束"
 	case r.code != nil:
@@ -463,11 +467,11 @@ func (r result) describe() string {
 	return "退出"
 }
 
-// runChild runs one serve until it exits, ctx ends, or (first start and
-// upgrade) it misses its health deadline. serve writes loomd.log itself
+// runChild runs one serve until it exits, ctx ends, or it fails startup or
+// upgrade health checks. serve writes loomd.log itself
 // (its stdout and stderr are the log file, which it takes over with
 // rotation): it keeps running and logging when the supervisor dies.
-func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
+func (s *supervisor) runChild(ctx context.Context, exe string, m mode, watchUntil time.Time) result {
 	o := s.o
 	logFile, err := os.OpenFile(o.Log.Path(), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 	if err != nil {
@@ -499,33 +503,11 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	healthy := make(chan struct{})
-	probeCtx, stopProbe := context.WithCancel(ctx)
-	defer stopProbe()
-	go func() {
-		probeStart := time.Now()
-		timer := time.NewTimer(0)
-		defer timer.Stop()
-		for {
-			select {
-			case <-probeCtx.Done():
-				return
-			case <-timer.C:
-			}
-			hc, cancel := context.WithTimeout(probeCtx, 2*time.Second)
-			err := o.Health(hc)
-			cancel()
-			if err == nil {
-				close(healthy)
-				return
-			}
-			wait := o.HealthEvery
-			if time.Since(probeStart) < time.Second {
-				wait = min(20*time.Millisecond, wait)
-			}
-			timer.Reset(wait)
-		}
-	}()
+	childCtx, cancelChild := context.WithCancel(ctx)
+	defer cancelChild()
+	healthy := make(chan time.Time)
+	healthLost := make(chan struct{})
+	go s.probeChild(childCtx, pid, m, watchUntil, healthy, healthLost)
 	var deadline <-chan time.Time
 	switch m {
 	case modeFirst:
@@ -533,8 +515,6 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 	case modeUpgrade, modeWatch:
 		deadline = time.After(o.UpgradeGrace)
 	}
-	childCtx, cancelChild := context.WithCancel(ctx)
-	defer cancelChild()
 	notify := time.NewTicker(o.NotifyEvery)
 	defer notify.Stop()
 	r := result{pid: pid}
@@ -561,6 +541,13 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 		cancelChild()
 		return r
 	}
+	stopUnhealthy := func() result {
+		cancelChild()
+		s.stop(cmd, done)
+		r = finish(nil)
+		r.code = nil
+		return r
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -570,15 +557,15 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 			s.mu.Unlock()
 			cancelChild()
 			s.stop(cmd, done)
-			r.stopped = true
 			return r
 		case err := <-done:
 			return finish(err)
-		case <-healthy:
-			healthy, deadline = nil, nil
-			r.healthy, r.healthyAt = true, time.Now()
+		case until := <-healthy:
+			deadline = nil
+			r.healthy = true
 			if m == modeUpgrade {
-				s.record(Event{Kind: KindUpgraded, Message: fmt.Sprintf("新版本 %s 已通过健康检查；%s 内退出 %d 次仍会回滚", exe, o.UpgradeWatch, UpgradeCrashes), Exe: exe, PID: pid})
+				r.watchUntil = until
+				s.record(Event{Kind: KindUpgraded, Message: fmt.Sprintf("新版本 %s 已通过健康检查；%s 内退出 %d 次或连续 %d 次健康检查失败仍会回滚", exe, o.UpgradeWatch, UpgradeCrashes, upgradeHealthFailures), Exe: exe, PID: pid})
 			}
 			s.mu.Lock()
 			s.healthy = true
@@ -588,13 +575,69 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 			s.triggerFlush()
 		case <-deadline:
 			s.logf("serve %d 在时限内没有通过健康检查，结束它", pid)
-			s.stop(cmd, done)
-			r = finish(nil)
-			r.code, r.timeout = nil, true
-			return r
+			r.timeout = true
+			return stopUnhealthy()
+		case <-healthLost:
+			r.healthLost = true
+			s.logf("serve %d %s，结束它", pid, r.describe())
+			return stopUnhealthy()
 		case <-notify.C:
 			s.triggerFlush()
 		}
+	}
+}
+
+// probeChild reports readiness once. An upgrade keeps the same probe loop
+// until its original watch deadline, including across child restarts.
+func (s *supervisor) probeChild(ctx context.Context, pid int, m mode, until time.Time, healthy chan<- time.Time, lost chan<- struct{}) {
+	started := time.Now()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	watching, failures := false, 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		hc, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := s.o.Health(hc, pid)
+		cancel()
+		if ctx.Err() != nil {
+			return // a stop or the end of the watch is not a failed check
+		}
+		wait := s.o.HealthEvery
+		switch {
+		case !watching && err != nil:
+			if time.Since(started) < time.Second {
+				wait = min(20*time.Millisecond, wait)
+			}
+		case !watching:
+			if m == modeUpgrade {
+				until = time.Now().Add(s.o.UpgradeWatch)
+			}
+			select {
+			case healthy <- until:
+			case <-ctx.Done():
+				return
+			}
+			if !time.Now().Before(until) {
+				return
+			}
+			watching = true
+			var stop context.CancelFunc
+			ctx, stop = context.WithDeadline(ctx, until)
+			defer stop()
+		case err == nil:
+			failures = 0
+		default:
+			failures++
+			if failures >= upgradeHealthFailures {
+				close(lost)
+				return
+			}
+		}
+		timer.Reset(wait)
 	}
 }
 

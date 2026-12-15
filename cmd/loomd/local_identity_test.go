@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,41 +21,34 @@ import (
 // TestLocalDaemonLifecycle.
 func TestIsServeRejectsForgedArgvOnForeignExecutable(t *testing.T) {
 	t.Parallel()
-	yes, err := exec.LookPath("yes")
-	if err != nil {
-		t.Skip("yes is not available")
-	}
-	dir := t.TempDir()
-	port := freePortAvoiding(t, 0)
-	cmd := exec.Command(yes)
-	cmd.Args = []string{filepath.Join(dir, "argo"), "serve", "--local", "--port", strconv.Itoa(port)}
-	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
+	bin := fakeLoomdBinary(t)
+	foreign := filepath.Join(filepath.Dir(bin), "foreign")
+	if err := os.Rename(bin, foreign); err != nil {
 		t.Fatal(err)
 	}
-	defer devnull.Close()
-	cmd.Stdout, cmd.Stderr = devnull, devnull
+	port := fakeLocalPort
+	cmd := exec.Command(foreign, "serve", "--local", "--port", strconv.Itoa(port))
+	cmd.Args[0] = bin
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	pid := cmd.Process.Pid
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	time.Sleep(100 * time.Millisecond)
-	if execPath := procid.Executable(pid); filepath.Base(execPath) == "argo" {
-		t.Fatalf("test fixture unexpectedly has an argo kernel executable: %q", execPath)
+	s := fakeLocalStatus(cmd, nil, port)
+	if s.Start == "" || filepath.Base(s.Exec) != "foreign" {
+		t.Fatalf("expected a live foreign executable: start=%q path=%q", s.Start, s.Exec)
+	}
+	if args := procid.Args(pid); len(args) == 0 || args[0] != cmd.Args[0] {
+		t.Fatalf("the fixture did not forge argv[0]: %q", args)
 	}
 	if isServe(pid) {
 		t.Fatal("isServe accepted a forged argo argv on a foreign executable")
 	}
-	s := localStatus{
-		Schema: 1, PID: pid, Start: procid.Start(pid), Exec: procid.Executable(pid),
-		Port: port, Bound: fmt.Sprintf("127.0.0.1:%d", port), Mode: "local",
+	if err := stopLocal(s); !errors.Is(err, errLocalIdentity) {
+		t.Fatalf("expected stopLocal to reject the foreign executable, got %v", err)
 	}
-	if err := stopLocal(s); err == nil {
-		t.Fatal("stopLocal accepted a foreign executable with forged argv")
-	}
-	if err := syscall.Kill(pid, 0); err != nil {
-		t.Fatalf("stopLocal signalled the foreign process: %v", err)
+	if processGone(pid, s.Start) {
+		t.Fatal("stopLocal signalled the foreign process")
 	}
 }
 
@@ -63,7 +58,7 @@ func TestStopRefusesUnverifiedLocalStatus(t *testing.T) {
 	e.token = strings.TrimSpace(mustLocalLoomd(t, e, "token"))
 	statusPath := filepath.Join(e.base, "state", "loom", "serve-local.json")
 	fake := fmt.Sprintf(`{"schema":1,"pid":%d,"start":%q,"port":%d,"bound":%q,"mode":"local"}`,
-		os.Getpid(), procid.Start(os.Getpid()), e.port(), fmt.Sprintf("127.0.0.1:%d", e.port()))
+		os.Getpid(), procid.Start(os.Getpid()), fakeLocalPort, fmt.Sprintf("127.0.0.1:%d", fakeLocalPort))
 	if err := os.WriteFile(statusPath, []byte(fake), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -78,4 +73,178 @@ func TestStopRefusesUnverifiedLocalStatus(t *testing.T) {
 	if err := syscall.Kill(os.Getpid(), 0); err != nil {
 		t.Fatalf("stop signalled the unverified process: %v", err)
 	}
+}
+
+func recordLocalProbes(t *testing.T) func() int {
+	t.Helper()
+	original := probeHTTPClient
+	t.Cleanup(func() { probeHTTPClient = original })
+	probes := 0
+	probeHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		probes++
+		if r.Header.Get("Authorization") != "Bearer fixture" || r.URL.Path != "/api/health" {
+			t.Errorf("unexpected health request: %s", r.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	return func() int { return probes }
+}
+
+// A staging copy and a user's other standalone install can run the same
+// binary with the same flags. Copying a record must not confer ownership.
+func TestLocalStagingStatusAndStop(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newE2E(t)
+	root := filepath.Join(e.base, "home", "staging runtime")
+	e.setStateDir(filepath.Join(root, "state"))
+	e.env = append(e.env, "XDG_DATA_HOME="+filepath.Join(root, "data"), "XDG_CONFIG_HOME="+filepath.Join(root, "config"))
+	link := filepath.Join(root, "bin", "argo")
+	mustLocalLoomd(t, e, "install", "--link", link, "--json")
+	e.bin = link
+
+	bin := fakeLoomdBinary(t)
+	args := []string{"serve", "--local", "--port", strconv.Itoa(fakeLocalPort)}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	other := startFakeLoomd(t, bin, args...)
+	otherSup := startFakeLoomd(t, bin, "_supervise", "--local", "--port", strconv.Itoa(fakeLocalPort))
+	foreign := fakeLocalStatus(other, nil, fakeLocalPort)
+	t.Setenv("XDG_STATE_HOME", e.state)
+	probes := recordLocalProbes(t)
+	opts := serveOptions{local: true, port: fakeLocalPort}
+	if err := writeLocalStatus(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := startLocalDaemon(opts, "fixture"); !errors.Is(err, errLocalIdentity) || probes() != 0 {
+		t.Errorf("staging start probed another runtime: %v probes=%d", err, probes())
+	}
+	if v := readLocalStatusCLI(t, e).Serve; v.Verified || v.Running || v.Reason != "identity_mismatch" {
+		t.Errorf("staging accepted another runtime: %+v", v)
+	}
+	if out, err := e.loomd("stop"); err == nil || !strings.Contains(out, "拒绝停止") {
+		t.Fatalf("staging stop accepted another runtime: %v %s", err, out)
+	}
+	if got, err := readLocalStatus(); err != nil || got != foreign {
+		t.Fatalf("refusal changed the record: %+v %v", got, err)
+	}
+
+	own := startFakeLoomd(t, bin, args...)
+	ownSup := startFakeLoomd(t, bin, "_supervise", "--local", "--port", strconv.Itoa(fakeLocalPort))
+	restarting := fakeLocalStatus(own, ownSup, fakeLocalPort)
+	mixed := fakeLocalStatus(own, otherSup, fakeLocalPort)
+	if err := writeLocalStatus(mixed); err != nil {
+		t.Fatal(err)
+	}
+	// The Mac starter may probe directly after a verified JSON status.
+	if v := readLocalStatusCLI(t, e).Serve; v.Verified || v.Reason != "identity_mismatch" {
+		t.Errorf("status authorized a mixed local record: %+v", v)
+	}
+	if err := startLocalDaemon(opts, "fixture"); !errors.Is(err, errLocalIdentity) || probes() != 0 {
+		t.Errorf("staging accepted another supervisor: %v probes=%d", err, probes())
+	}
+	oldWait := localRestartWait
+	t.Cleanup(func() { localRestartWait = oldWait })
+	localRestartWait = 50 * time.Millisecond
+	if waitLocalRestart(opts, "fixture", restarting) || probes() != 0 {
+		t.Errorf("restart probed a record with another supervisor: probes=%d", probes())
+	}
+	if out, err := e.loomd("stop"); err == nil || !strings.Contains(out, "看护进程身份无法验证") {
+		t.Fatalf("staging stop accepted another supervisor: %v %s", err, out)
+	}
+	if err := writeLocalStatus(restarting); err != nil {
+		t.Fatal(err)
+	}
+	if v := readLocalStatusCLI(t, e).Serve; !v.Verified || v.PID != restarting.PID {
+		t.Fatalf("status refused the owned supervisor: %+v", v)
+	}
+	if !waitLocalRestart(opts, "fixture", restarting) || probes() != 1 {
+		t.Fatalf("verified restart: probes=%d", probes())
+	}
+	// A healthy serve may outlive its supervisor. Reuse the serve without
+	// authorizing stop to signal the new occupant of the supervisor PID.
+	orphan := restarting
+	orphan.SupervisorStart = "previous"
+	if err := writeLocalStatus(orphan); err != nil {
+		t.Fatal(err)
+	}
+	if err := startLocalDaemon(opts, "fixture"); err != nil || probes() != 2 {
+		t.Fatalf("orphaned serve reuse: %v probes=%d", err, probes())
+	}
+	if err := stopCommand(); !errors.Is(err, errLocalIdentity) || processGone(restarting.Supervisor, restarting.SupervisorStart) {
+		t.Fatalf("stop with a reused supervisor PID: %v", err)
+	}
+	s := fakeLocalStatus(own, nil, fakeLocalPort)
+	if err := writeLocalStatus(s); err != nil {
+		t.Fatal(err)
+	}
+	if v := readLocalStatusCLI(t, e); !v.Serve.Verified || !v.Serve.Running || v.Serve.PID != s.PID || v.Serve.Mode != "local" || v.Gateway != "disabled" || v.Tailcat != "disabled" {
+		t.Fatalf("staging status: %+v", v)
+	}
+	if err := startLocalDaemon(opts, "fixture"); err != nil || probes() != 3 {
+		t.Fatalf("verified staging reuse: %v probes=%d", err, probes())
+	}
+	mustLocalLoomd(t, e, "stop")
+	if !processGone(s.PID, s.Start) || processGone(foreign.PID, foreign.Start) || processGone(mixed.Supervisor, mixed.SupervisorStart) {
+		t.Fatal("stop must terminate only the staging process")
+	}
+	if _, err := readLocalStatus(); !os.IsNotExist(err) {
+		t.Fatalf("staging status still present: %v", err)
+	}
+}
+
+func TestLocalStateAcceptsDefaultAndAlias(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	bin := fakeLoomdBinary(t)
+	serve := startFakeLoomd(t, bin, "serve", "--local", "--port", strconv.Itoa(fakeLocalPort))
+	s := fakeLocalStatus(serve, nil, fakeLocalPort)
+	if err := verifyLocalServe(s); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "home")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Join(alias, ".local", "state"))
+	if err := verifyLocalServe(s); err != nil {
+		t.Fatalf("refused the same state directory via a symlink: %v", err)
+	}
+}
+
+func TestLocalSupervisorChecksChildBeforeProbe(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	bin := fakeLoomdBinary(t)
+	child := startFakeLoomd(t, bin, "serve", "--local", "--port", strconv.Itoa(fakeLocalPort))
+	s := fakeLocalStatus(child, nil, fakeLocalPort)
+	probes := recordLocalProbes(t)
+	check := func(name string, local bool, pid, port, wantProbes int) {
+		t.Helper()
+		before := probes()
+		health := supervisorHealth(superviseFlagValues{local: local, port: port}, "fixture")
+		err := health(t.Context(), pid)
+		if n := probes() - before; n != wantProbes || (err == nil) != (wantProbes == 1) {
+			t.Errorf("%s: health error=%v probes=%d, want %d probes", name, err, n, wantProbes)
+		}
+	}
+	check("no local record", true, s.PID, s.Port, 0)
+	check("default mode", false, s.PID, s.Port, 1)
+	if err := writeLocalStatus(s); err != nil {
+		t.Fatal(err)
+	}
+	check("another child", true, os.Getpid(), s.Port, 0)
+	check("another port", true, s.PID, s.Port+1, 0)
+	check("verified child", true, s.PID, s.Port, 1)
+	s.Start = "previous"
+	if err := writeLocalStatus(s); err != nil {
+		t.Fatal(err)
+	}
+	check("reused pid", true, s.PID, s.Port, 0)
 }

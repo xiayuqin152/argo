@@ -24,8 +24,9 @@ import (
 const localStatusSchema = 1
 
 var (
-	errLocalProcessGone = errors.New("local process is gone")
-	errLocalIdentity    = errors.New("local process identity mismatch")
+	errLocalProcessGone  = errors.New("local process is gone")
+	errLocalIdentity     = errors.New("local process identity mismatch")
+	errLocalStartChanged = fmt.Errorf("%w: start changed", errLocalIdentity)
 )
 
 // localStatus is written by a running `loomd serve --local` after it owns the
@@ -108,17 +109,26 @@ func publishLocalStatus(port int, bound string, supervisor int) error {
 	})
 }
 
-// removeOwnedLocalStatus removes the record only if it still names this exact
-// serve incarnation, so an upgrade's new process cannot lose its record to
-// the old process's deferred cleanup.
-func removeOwnedLocalStatus(pid int, start string) {
+var removeLocalStatusFile = os.Remove
+
+// The caller holds the serve PID lock across the read and unlink. A launcher
+// may already have replaced the record before we acquired the lock.
+func removeOwnedLocalStatus(pid int, start string) error {
 	s, err := readLocalStatus()
-	if err != nil || s.PID != pid || s.Start != start || start == "" {
-		return
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // serve already removed its own record on exit
 	}
-	if path, err := localStatusPath(); err == nil {
-		os.Remove(path)
+	if err != nil {
+		return err
 	}
+	if s.PID != pid || s.Start != start || start == "" {
+		return fmt.Errorf("本地状态已变化（pid %d），请检查后重试", s.PID)
+	}
+	path, err := localStatusPath()
+	if err != nil {
+		return err
+	}
+	return removeLocalStatusFile(path)
 }
 
 // verifyLoomdProcess authorizes a recorded local/serve process. The kernel
@@ -138,7 +148,7 @@ func verifyRecordedLoomdProcess(pid int, start, exec, role string, port int, req
 		return recordedFlags{}, fmt.Errorf("%w: pid %d", errLocalProcessGone, pid)
 	}
 	if current != start {
-		return recordedFlags{}, fmt.Errorf("%w: pid %d start changed", errLocalIdentity, pid)
+		return recordedFlags{}, fmt.Errorf("pid %d: %w", pid, errLocalStartChanged)
 	}
 	uid, ok := procid.UID(pid)
 	if !ok || int(uid) != os.Getuid() {
@@ -170,7 +180,25 @@ func verifyRecordedLoomdProcess(pid int, start, exec, role string, port int, req
 	if requireLocal && !rec.local {
 		return recordedFlags{}, fmt.Errorf("%w: pid %d is not local mode", errLocalIdentity, pid)
 	}
+	if rec.local && !sameLocalState(pid, start) {
+		return recordedFlags{}, fmt.Errorf("%w: pid %d local state directory", errLocalIdentity, pid)
+	}
 	return rec, nil
+}
+
+// A copied record can still describe a live local process under another
+// runtime root. Check its launch environment before probing or signalling it.
+func sameLocalState(pid int, start string) bool {
+	env, ok := procid.Env(pid, start, "XDG_STATE_HOME", "HOME")
+	if !ok {
+		return false
+	}
+	base := env["XDG_STATE_HOME"]
+	if base == "" {
+		base = filepath.Join(env["HOME"], ".local", "state")
+	}
+	state, err := paths.StateDir()
+	return err == nil && filepath.IsAbs(base) && paths.SameDir(base, filepath.Dir(state))
 }
 
 func verifyLocalServe(s localStatus) error {
@@ -200,7 +228,7 @@ func verifyLocalSupervisor(s localStatus) error {
 
 func reason(err error) string {
 	switch {
-	case errors.Is(err, errLocalProcessGone):
+	case goneForLocalStart(err):
 		return "process_gone"
 	case errors.Is(err, errLocalIdentity):
 		return "identity_mismatch"
@@ -209,7 +237,28 @@ func reason(err error) string {
 	}
 }
 
-func portFree(port int) bool {
+// A different start token proves the recorded process exited. Status and
+// startup treat it as stale. Stop must reject the new occupant of the PID.
+func goneForLocalStart(err error) bool {
+	return errors.Is(err, errLocalProcessGone) || errors.Is(err, errLocalStartChanged)
+}
+
+// All startup paths, including a supervisor restart, verify the same record
+// before sending the token. A serve can outlive its supervisor.
+func verifyLocalForStart(s localStatus, port int) error {
+	if err := verifyLocalServe(s); err != nil {
+		return err
+	}
+	if s.Port != port {
+		return fmt.Errorf("本地 Argo 已在端口 %d 运行（请求 %d）", s.Port, port)
+	}
+	if err := verifyLocalSupervisor(s); err != nil && !goneForLocalStart(err) {
+		return fmt.Errorf("看护进程身份无法验证：%w", err)
+	}
+	return nil
+}
+
+var portFree = func(port int) bool {
 	if port < 1 || port > 65535 {
 		return false
 	}
@@ -234,11 +283,11 @@ func waitLocalRestart(o serveOptions, token string, s localStatus) bool {
 	for {
 		<-timer.C
 		if s2, err := readLocalStatus(); err == nil {
-			if err := verifyLocalServe(s2); err == nil && s2.Port == o.port && probe(o.port, token) {
+			if verifyLocalForStart(s2, o.port) == nil && probe(o.port, token) {
 				return true
 			}
 		}
-		if procid.Start(s.Supervisor) == "" {
+		if processGone(s.Supervisor, s.SupervisorStart) {
 			return false
 		}
 		rem := time.Until(deadline)
@@ -259,36 +308,20 @@ func waitLocalRestart(o serveOptions, token string, s localStatus) bool {
 func resolveLocalRecordForStart(o serveOptions, token string) (bool, error) {
 	s, err := readLocalStatus()
 	if errors.Is(err, os.ErrNotExist) {
-		if serveRunning() {
-			pid, port := readPID()
-			return false, fmt.Errorf("argo serve 已在运行（pid %d，端口 %d）但没有可验证的本地状态；拒绝探测或停止它", pid, port)
-		}
-		if pid := supervisorRunning(); pid > 0 {
-			return false, fmt.Errorf("Argo 看护进程（pid %d）在运行但没有可验证的本地状态；拒绝探测或停止它", pid)
-		}
-		if !portFree(o.port) {
-			return false, fmt.Errorf("端口 %d 已被未知进程占用；拒绝发送口令或结束该进程", o.port)
-		}
-		return true, nil
+		return prepareLocalStart(o.port, nil)
 	}
 	if err != nil {
 		return false, fmt.Errorf("读取本地 Argo 状态失败：%w", err)
 	}
 
-	serveErr := verifyLocalServe(s)
+	serveErr := verifyLocalForStart(s, o.port)
 	if serveErr == nil {
-		if s.Port != o.port {
-			return false, fmt.Errorf("本地 Argo 已在端口 %d 运行（请求 %d）", s.Port, o.port)
-		}
-		if err := verifyLocalSupervisor(s); err != nil && !errors.Is(err, errLocalProcessGone) {
-			return false, fmt.Errorf("拒绝复用本地 Argo：看护进程身份无法验证：%w", err)
-		}
 		if probe(o.port, token) {
 			return false, nil
 		}
 		return false, fmt.Errorf("本地 Argo（pid %d）身份已验证但健康检查失败；请先 argo stop 再启动", s.PID)
 	}
-	if !errors.Is(serveErr, errLocalProcessGone) {
+	if !goneForLocalStart(serveErr) {
 		return false, fmt.Errorf("拒绝复用本地 Argo：%w", serveErr)
 	}
 
@@ -302,28 +335,34 @@ func resolveLocalRecordForStart(o serveOptions, token string) (bool, error) {
 			if waitLocalRestart(o, token, s) {
 				return false, nil
 			}
-			if procid.Start(s.Supervisor) != "" {
+			if !processGone(s.Supervisor, s.SupervisorStart) {
 				return false, fmt.Errorf("本地看护进程（pid %d）仍在运行，但 serve 在 %s 内没有恢复；拒绝启动第二个 daemon", s.Supervisor, localRestartWait)
 			}
 			// The verified supervisor exited while we waited; continue only
 			// after the no-lock/no-port checks below.
-		case errors.Is(supErr, errLocalProcessGone):
+		case goneForLocalStart(supErr):
 			// Verified supervisor is gone; continue.
 		default:
 			return false, fmt.Errorf("拒绝启动：看护进程身份无法验证：%w", supErr)
 		}
 	}
-	if serveRunning() {
-		pid, port := readPID()
-		return false, fmt.Errorf("argo serve 已在运行（pid %d，端口 %d）但没有可验证的本地状态；拒绝探测或停止它", pid, port)
+	return prepareLocalStart(o.port, &s)
+}
+
+func prepareLocalStart(port int, stale *localStatus) (bool, error) {
+	unlock, err := lockIdleLocalServe()
+	if err != nil {
+		return false, err
 	}
-	if pid := supervisorRunning(); pid > 0 {
-		return false, fmt.Errorf("Argo 看护进程（pid %d）在运行但没有可验证的本地状态；拒绝探测或停止它", pid)
+	defer unlock()
+	if !portFree(port) {
+		return false, fmt.Errorf("端口 %d 已被未知进程占用；拒绝发送口令或结束该进程", port)
 	}
-	if !portFree(o.port) {
-		return false, fmt.Errorf("端口 %d 已被未知进程占用；拒绝发送口令或结束该进程", o.port)
+	if stale != nil {
+		if err := removeOwnedLocalStatus(stale.PID, stale.Start); err != nil {
+			return false, err
+		}
 	}
-	removeOwnedLocalStatus(s.PID, s.Start)
 	return true, nil
 }
 
@@ -333,31 +372,40 @@ func resolveLocalRecordForStart(o serveOptions, token string) (bool, error) {
 // restarting is waited for, not replaced.
 func startLocalDaemon(o serveOptions, token string) error {
 	// Lock-free fast path only when serve-local.json already names a live,
-	// verified, healthy serve on o.port. Cold, stale, and error paths fall
-	// through to the locked resolveLocalRecordForStart without duplicate checks.
-	if s, err := readLocalStatus(); err == nil && s.Port == o.port && verifyLocalServe(s) == nil {
-		if supErr := verifyLocalSupervisor(s); supErr == nil || errors.Is(supErr, errLocalProcessGone) {
-			if probe(o.port, token) {
-				return nil
-			}
-		}
+	// verified, healthy serve on o.port. Check again under the launch lock
+	// on a miss, since another launcher may have started it in the meantime.
+	if s, err := readLocalStatus(); err == nil && verifyLocalForStart(s, o.port) == nil && probe(o.port, token) {
+		return nil
 	}
 	return startLocalSupervisor(o, token)
 }
 
-func startLocalSupervisor(o serveOptions, token string) error {
-	launch, err := paths.State("loomd.launch.lock")
+// Foreground serves and supervisor restarts publish under the PID lock
+// without taking the launch lock. Keep both PID locks until cleanup ends
+// without publishing a PID for the caller.
+func lockIdleLocalServe() (func(), error) {
+	dir, err := superviseDir()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	lf, err := os.OpenFile(launch, os.O_RDWR|os.O_CREATE, 0600)
+	f, err := lockServePID()
+	if err != nil {
+		return nil, err
+	}
+	sup, err := supervise.LockIdle(dir)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { sup.Close(); f.Close() }, nil
+}
+
+func startLocalSupervisor(o serveOptions, token string) error {
+	lf, err := lockLaunch()
 	if err != nil {
 		return err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
 	// Another launcher may have won the lock while we waited.
 	needStart, err := resolveLocalRecordForStart(o, token)
 	if err != nil {
@@ -415,15 +463,12 @@ func startLocalSupervisor(o serveOptions, token string) error {
 		default:
 		}
 		if s, err := readLocalStatus(); err == nil {
-			if verr := verifyLocalServe(s); verr == nil {
-				if s.Port != o.port {
-					return fmt.Errorf("本地 Argo 已在端口 %d 运行（请求 %d）", s.Port, o.port)
-				}
+			if verr := verifyLocalForStart(s, o.port); verr == nil {
 				if probe(o.port, token) {
 					fmt.Printf("argo serve 已在后台运行（本地模式，pid %d，端口 %d，看护进程 pid %d）\n", s.PID, s.Port, s.Supervisor)
 					return nil
 				}
-			} else if !errors.Is(verr, errLocalProcessGone) {
+			} else if !goneForLocalStart(verr) {
 				return fmt.Errorf("本地 Argo 已启动但状态身份无法验证：%w", verr)
 			}
 		}
@@ -491,7 +536,9 @@ func buildStatus() statusView {
 	}
 	if err == nil {
 		v.Serve.PID, v.Serve.Port, v.Serve.Mode = s.PID, s.Port, s.Mode
-		if verr := verifyLocalServe(s); verr == nil {
+		// The Mac starter can reuse a verified status without calling
+		// serve --daemon, so apply the same identity checks here.
+		if verr := verifyLocalForStart(s, s.Port); verr == nil {
 			v.Serve.Running, v.Serve.Verified = true, true
 			v.Serve.Version, v.Serve.Commit = s.Version, s.Commit
 			v.Serve.Build = s.Build
@@ -499,9 +546,6 @@ func buildStatus() statusView {
 			v.Gateway, v.Tailcat = "disabled", "disabled"
 		} else {
 			v.Serve.Reason = reason(verr)
-			if errors.Is(verr, errLocalProcessGone) {
-				v.Serve.Running = false
-			}
 		}
 	}
 	if !hasLocal {
@@ -590,18 +634,6 @@ func stopLocal(s localStatus) error {
 		return fmt.Errorf("拒绝停止：看护进程身份无法验证：%w", supErr)
 	}
 
-	if !serveAlive && !supAlive {
-		// Both recorded processes are gone. If a real lock is still held, a
-		// replacement lifecycle exists and must not be deleted or reported as
-		// stopped from a stale record.
-		if serveRunning() || supervisorRunning() > 0 {
-			return fmt.Errorf("本地状态记录的进程已退出，但仍有 serve/看护进程在运行；拒绝按旧记录删除或报告成功")
-		}
-		removeOwnedLocalStatus(s.PID, s.Start)
-		fmt.Println("本地 argo serve 未在运行")
-		return nil
-	}
-
 	if supAlive {
 		if err := syscall.Kill(s.Supervisor, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return err
@@ -632,16 +664,27 @@ func stopLocal(s localStatus) error {
 		}
 	}
 
-	// A concurrent start must not have published a new incarnation under the
-	// old record while we were stopping the old one.
-	if cur, err := readLocalStatus(); err == nil && (cur.PID != s.PID || cur.Start != s.Start) {
-		return fmt.Errorf("本地状态在停止过程中变化（pid %d），请检查后重试", cur.PID)
+	// Serialize cleanup with launchers even when both processes were already
+	// gone. Recheck the original record under the same locks as a cold start.
+	launch, err := lockLaunch()
+	if err != nil {
+		return err
 	}
-	removeOwnedLocalStatus(s.PID, s.Start)
+	defer launch.Close()
+	unlock, err := lockIdleLocalServe()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := removeOwnedLocalStatus(s.PID, s.Start); err != nil {
+		return err
+	}
 	if supAlive {
 		fmt.Printf("已停止本地 argo serve（pid %d）与看护进程（pid %d）；终端仍在 ptyd 中运行\n", s.PID, s.Supervisor)
-	} else {
+	} else if serveAlive {
 		fmt.Printf("已停止本地 argo serve（pid %d）；终端仍在 ptyd 中运行\n", s.PID)
+	} else {
+		fmt.Println("本地 argo serve 未在运行")
 	}
 	return nil
 }

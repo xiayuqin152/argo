@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,21 +57,22 @@ func TestHelperServe(t *testing.T) {
 	case "silent":
 		select {}
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("FAKE_PORT"))
-	if err != nil {
-		fmt.Println("listen:", err)
-		os.Exit(1)
+	// Options.Health and this process exchange per-PID files so a test can
+	// withdraw readiness while leaving the very same child running.
+	ready := probeReadyFile(dir, os.Getpid())
+	if err := os.WriteFile(ready, nil, 0600); err != nil {
+		t.Fatal(err)
 	}
-	// panic and upgrade happen only after a health check was answered.
-	hit := make(chan struct{})
-	var once sync.Once
-	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, os.Getpid())
-		once.Do(func() { close(hit) })
-	}))
 	switch step {
 	case "panic", "late", "upgrade", "killed", "term":
-		<-hit
+		for {
+			if _, err := os.Stat(ready + ".checked"); err == nil {
+				break
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	switch step {
 	case "panic":
@@ -98,7 +97,6 @@ func TestHelperServe(t *testing.T) {
 		panic("fake serve late boom")
 	case "upgrade":
 		time.Sleep(300 * time.Millisecond)
-		ln.Close()
 		if err := WriteUpgrade(os.Getenv("FAKE_STATE"), Upgrade{Exe: os.Getenv("FAKE_UPGRADE_EXE"), Confirm: os.Getenv("FAKE_UPGRADE_CONFIRM")}); err != nil {
 			fmt.Println(err)
 			os.Exit(1)
@@ -112,7 +110,6 @@ type fixture struct {
 	t      *testing.T
 	dir    string
 	state  string
-	port   int
 	log    *logrotate.Writer
 	o      Options
 	cancel context.CancelFunc
@@ -123,114 +120,36 @@ type fixture struct {
 	reports  []Status
 }
 
-const (
-	testPortLow  = 2000
-	testPortHigh = 9900
-	testPortStep = 200
-)
-
-var (
-	testPortDir  = filepath.Join(os.TempDir(), "loom-test-ports-"+strconv.Itoa(os.Getuid()))
-	testPortOnce sync.Once
-	testPortLo   int
-	testPortNext atomic.Int32
-	testPortErr  string
-	testPortFile *os.File // holds this process's chunk flock for its lifetime
-)
-
-// reserveTestPorts takes one disjoint port chunk for this process, using the
-// same files as cmd/loomd's helper so the packages never share a chunk.
-func reserveTestPorts() {
-	if err := os.MkdirAll(testPortDir, 0700); err != nil {
-		testPortErr = err.Error()
-		return
-	}
-	for lo := testPortLow; lo+testPortStep <= testPortHigh; lo += testPortStep {
-		file, err := os.OpenFile(filepath.Join(testPortDir, "chunk-"+strconv.Itoa(lo)), os.O_CREATE|os.O_RDWR, 0600)
-		if err != nil {
-			testPortErr = err.Error()
-			return
-		}
-		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			file.Close()
-			continue
-		}
-		testPortFile = file
-		testPortLo = lo
-		return
-	}
-	testPortErr = "没有可用的测试端口段"
-}
-
-// freePort is a port from this process's reserved chunk, not a kernel :0 port.
-// A :0 port is in the ephemeral range, so another test process can be handed
-// the same port between this call and the fake serve's later bind; the chunk
-// is below that range, where :0 never allocates.
-func freePort(t *testing.T) int {
-	t.Helper()
-	testPortOnce.Do(reserveTestPorts)
-	if testPortErr != "" {
-		t.Fatal(testPortErr)
-	}
-	for i := 0; i < testPortStep; i++ {
-		port := testPortLo + int(testPortNext.Add(1))%testPortStep
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		return port
-	}
-	t.Fatalf("没有可用的测试端口（%d-%d）", testPortLo, testPortLo+testPortStep)
-	return 0
-}
-
-// The fake serve binds its port only after the supervisor has started it, so
-// the port must never come from the kernel's ephemeral allocator.
-func TestFreePortIsOutsideTheEphemeralRange(t *testing.T) {
-	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
-	if err != nil {
-		t.Skipf("no kernel port range: %v", err)
-	}
-	fields := strings.Fields(string(b))
-	if len(fields) != 2 {
-		t.Skipf("unexpected port range %q", b)
-	}
-	lo, err1 := strconv.Atoi(fields[0])
-	hi, err2 := strconv.Atoi(fields[1])
-	if err1 != nil || err2 != nil {
-		t.Skipf("unexpected port range %q", b)
-	}
-	port := freePort(t)
-	if port >= lo && port <= hi {
-		t.Fatalf("fixture port %d is in the kernel ephemeral range %d-%d; another listener can take it before the fake serve binds", port, lo, hi)
-	}
+func probeReadyFile(dir string, pid int) string {
+	return filepath.Join(dir, "health-"+strconv.Itoa(pid))
 }
 
 func newFixture(t *testing.T, plan string, extra ...string) *fixture {
+	t.Helper()
 	dir := t.TempDir()
-	f := &fixture{t: t, dir: dir, state: filepath.Join(dir, "state"), port: freePort(t)}
+	f := &fixture{t: t, dir: dir, state: filepath.Join(dir, "state")}
 	log, err := logrotate.Open(filepath.Join(dir, "loomd.log"), logrotate.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { log.Close() })
 	f.log = log
-	env := append(os.Environ(), "FAKE_PLAN="+plan, "FAKE_DIR="+dir, "FAKE_PORT="+strconv.Itoa(f.port), "FAKE_STATE="+f.state)
+	env := append(os.Environ(), "FAKE_PLAN="+plan, "FAKE_DIR="+dir, "FAKE_STATE="+f.state)
 	f.o = Options{
 		Exe:      os.Args[0],
 		Args:     []string{"-test.run=^TestHelperServe$"},
 		Env:      append(env, extra...),
 		StateDir: f.state,
 		Log:      log,
-		Health: func(ctx context.Context) error {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", f.port), nil)
-			resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
-			if err != nil {
+		Health: func(_ context.Context, pid int) error {
+			if !alive(pid) {
+				return errors.New("fake serve is not running")
+			}
+			ready := probeReadyFile(dir, pid)
+			if _, err := os.Stat(ready); err != nil {
 				return err
 			}
-			resp.Body.Close()
-			return nil
+			return os.WriteFile(ready+".checked", nil, 0600)
 		},
 		Report: func(_ context.Context, s Status) error {
 			f.mu.Lock()
@@ -613,6 +532,158 @@ func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
 				t.Fatalf("left behind %v, ptyd alive %v", left, alive(ptyd.Process.Pid))
 			}
 		})
+	}
+}
+
+func newUpgradeProbeFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t, "upgrade,ok")
+	newExe := filepath.Join(f.dir, "candidate")
+	if err := os.Symlink(os.Args[0], newExe); err != nil {
+		t.Fatal(err)
+	}
+	f.o.Env = append(f.o.Env, "FAKE_UPGRADE_EXE="+newExe)
+	f.o.Link = filepath.Join(f.dir, "argo")
+	if err := os.Symlink(newExe, f.o.Link); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *fixture) startProbeUpgrade() {
+	f.t.Helper()
+	f.start()
+	f.waitFor("healthy candidate", 10*time.Second, func() bool { return f.up(2) })
+}
+
+func TestUpgradeWatchRollsBackHealthLoss(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.startProbeUpgrade()
+	pid := f.starts()[1]
+	if !alive(pid) {
+		t.Fatalf("candidate %d exited before its health was withdrawn", pid)
+	}
+	if err := os.Remove(probeReadyFile(f.dir, pid)); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("rollback after health loss", 4*time.Second, func() bool { return f.up(3) })
+	if exes := f.exes(); len(exes) != 3 || exes[2] != os.Args[0] {
+		t.Fatalf("starts ran %v, want the previous binary after rollback", exes)
+	}
+	if target, err := os.Readlink(f.o.Link); err != nil || target != os.Args[0] {
+		t.Fatalf("link → %q (%v), want %s", target, err, os.Args[0])
+	}
+	events := f.events(t)
+	if got := strings.Join(kinds(events), ","); got != "upgrade,upgraded,rollback" {
+		t.Fatalf("events %s", got)
+	}
+	if last := events[len(events)-1]; last.PID != pid || !strings.Contains(last.Message, "连续 2 次健康检查失败") || alive(pid) {
+		t.Fatalf("rollback event %+v, candidate alive %v", last, alive(pid))
+	}
+}
+
+func TestUpgradeWatchContinuesAfterExternalRestart(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.startProbeUpgrade()
+	if err := syscall.Kill(f.starts()[1], syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("restarted candidate", 5*time.Second, func() bool { return f.up(3) })
+	if err := os.Remove(probeReadyFile(f.dir, f.starts()[2])); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("rollback after restart", 5*time.Second, func() bool { return f.up(4) })
+	if got := strings.Join(kinds(f.events(t)), ","); got != "upgrade,upgraded,crash,rollback" {
+		t.Fatalf("events %s", got)
+	}
+	if exes := f.exes(); len(exes) != 4 || exes[1] != exes[2] || exes[3] != os.Args[0] {
+		t.Fatalf("unexpected start sequence: %v", exes)
+	}
+}
+
+func TestUpgradeWatchEndCancelsInFlightCheck(t *testing.T) {
+	for _, end := range []string{"expiry", "stop"} {
+		t.Run(end, func(t *testing.T) {
+			f := newUpgradeProbeFixture(t)
+			f.o.UpgradeWatch = time.Second
+			health := f.o.Health
+			var watching atomic.Bool
+			var checks atomic.Int32
+			inFlight := make(chan struct{})
+			ended := make(chan error, 1)
+			f.o.Health = func(ctx context.Context, pid int) error {
+				if !watching.Load() {
+					return health(ctx, pid)
+				}
+				switch checks.Add(1) {
+				case 1:
+					return errors.New("transient health failure")
+				case 2:
+					close(inFlight)
+					<-ctx.Done()
+					ended <- ctx.Err()
+					return ctx.Err()
+				}
+				return health(ctx, pid)
+			}
+			f.startProbeUpgrade()
+			watching.Store(true)
+			select {
+			case <-inFlight:
+			case <-time.After(f.o.UpgradeWatch):
+				t.Fatal("second health check did not start")
+			}
+			want := context.DeadlineExceeded
+			if end == "stop" {
+				f.stop()
+				want = context.Canceled
+			}
+			select {
+			case err := <-ended:
+				if !errors.Is(err, want) {
+					t.Fatalf("health check returned %v, want %v", err, want)
+				}
+			case <-time.After(1500 * time.Millisecond):
+				t.Fatal("in-flight check outlived the watch")
+			}
+			time.Sleep(2 * f.o.HealthEvery)
+			if checks.Load() != 2 || len(f.starts()) != 2 || alive(f.starts()[1]) != (end == "expiry") {
+				t.Fatalf("unexpected child lifetime: checks=%d starts=%v", checks.Load(), f.starts())
+			}
+			if got := strings.Join(kinds(f.events(t)), ","); got != "upgrade,upgraded" {
+				t.Fatalf("cancellation triggered rollback: %s", got)
+			}
+		})
+	}
+}
+
+func TestUpgradeWatchToleratesIntermittentHealthFailures(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.o.UpgradeWatch = time.Second
+	var watching atomic.Bool
+	var checks atomic.Int32
+	health := f.o.Health
+	f.o.Health = func(ctx context.Context, pid int) error {
+		if watching.Load() {
+			switch checks.Add(1) {
+			case 1, 3:
+				return errors.New("transient health failure")
+			}
+		}
+		return health(ctx, pid)
+	}
+	f.startProbeUpgrade()
+	watching.Store(true)
+	f.waitFor("four health checks during the watch", f.o.UpgradeWatch, func() bool { return checks.Load() >= 4 })
+	events := f.events(t)
+	if got := strings.Join(kinds(events), ","); got != "upgrade,upgraded" {
+		t.Fatalf("events %s", got)
+	}
+	time.Sleep(time.Until(events[1].Time.Add(f.o.UpgradeWatch + 2*f.o.HealthEvery)))
+	atEnd := checks.Load()
+	time.Sleep(3 * f.o.HealthEvery)
+	if n := checks.Load(); n != atEnd || !f.up(2) || !alive(f.starts()[1]) {
+		t.Fatalf("after the watch: checks %d → %d, starts %v", atEnd, n, f.starts())
 	}
 }
 

@@ -111,20 +111,45 @@ func serveCommand(args []string) error {
 // its pid, port and kernel start token.
 func pidFile() (string, error) { return paths.State("loomd.pid") }
 
-// lockPID takes the pid lock without waiting; it fails when a serve runs.
-func lockPID(port int) (*os.File, error) {
-	path, err := pidFile()
-	if err != nil {
-		return nil, err
-	}
+func lockServeFile(path string, flags int) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := syscall.Flock(int(f.Fd()), flags); err != nil {
 		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func lockLaunch() (*os.File, error) {
+	path, err := paths.State("loomd.launch.lock")
+	if err != nil {
+		return nil, err
+	}
+	return lockServeFile(path, syscall.LOCK_EX)
+}
+
+// lockServePID takes the pid lock without waiting or changing the record.
+func lockServePID() (*os.File, error) {
+	path, err := pidFile()
+	if err != nil {
+		return nil, err
+	}
+	f, err := lockServeFile(path, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
 		pid, p := readPID()
 		return nil, fmt.Errorf("argo serve 已在运行（pid %d，端口 %d）", pid, p)
+	}
+	return f, err
+}
+
+// lockPID publishes this serve's identity while holding the pid lock.
+func lockPID(port int) (*os.File, error) {
+	f, err := lockServePID()
+	if err != nil {
+		return nil, err
 	}
 	if err := f.Truncate(0); err != nil {
 		f.Close()
@@ -359,7 +384,11 @@ func serve(o serveOptions, token string, supervisor int) error {
 		if err := publishLocalStatus(o.port, address, supervisor); err != nil {
 			return err
 		}
-		defer removeOwnedLocalStatus(os.Getpid(), procid.Start(os.Getpid()))
+		defer func(start string) {
+			if err := removeOwnedLocalStatus(os.Getpid(), start); err != nil {
+				fmt.Fprintf(os.Stderr, "argo: 清理本地状态失败：%v\n", err)
+			}
+		}(procid.Start(os.Getpid()))
 	}
 	s.WarmSessions()
 	s.StartDependencies()
@@ -480,18 +509,11 @@ func startDaemon(o serveOptions, token string) error {
 	if probe(o.port, token) {
 		return nil
 	}
-	launch, err := paths.State("loomd.launch.lock")
-	if err != nil {
-		return err
-	}
-	lf, err := os.OpenFile(launch, os.O_RDWR|os.O_CREATE, 0600)
+	lf, err := lockLaunch()
 	if err != nil {
 		return err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
 	if probe(o.port, token) {
 		return nil // another launcher won the race
 	}
@@ -708,7 +730,7 @@ func statusCommand(args []string) error {
 		return statusJSON()
 	}
 	if s, err := readLocalStatus(); err == nil {
-		if verr := verifyLocalServe(s); verr == nil {
+		if verr := verifyLocalForStart(s, s.Port); verr == nil {
 			fmt.Printf("argo serve: 运行中（本地模式，pid %d，端口 %d）\n", s.PID, s.Port)
 		} else {
 			fmt.Printf("argo serve: 本地状态未验证（pid %d：%s）\n", s.PID, reason(verr))

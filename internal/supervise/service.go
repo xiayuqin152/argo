@@ -3,6 +3,7 @@ package supervise
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -48,9 +49,9 @@ func readIdentity(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-// Lock takes the supervisor lock without waiting; it fails when another
-// supervisor runs.
-func Lock(stateDir string) (*os.File, error) {
+// LockIdle takes the supervisor lock without waiting or publishing an
+// identity. A held lock matters even before its owner has written its PID.
+func LockIdle(stateDir string) (*os.File, error) {
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return nil, err
 	}
@@ -60,7 +61,19 @@ func Lock(stateDir string) (*os.File, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("Argo 看护进程已在运行（pid %d）", readPID(stateDir))
+	}
+	return f, nil
+}
+
+// Lock takes the supervisor lock and publishes this supervisor's identity.
+func Lock(stateDir string) (*os.File, error) {
+	f, err := LockIdle(stateDir)
+	if err != nil {
+		return nil, err
 	}
 	// the pid must land in the file, or stop/status could not find us
 	if err := f.Truncate(0); err != nil {

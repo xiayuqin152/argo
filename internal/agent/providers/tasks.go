@@ -1608,17 +1608,15 @@ func runnerStartToken(pid int) string {
 // taskExecutable is the loomd binary that runs t's runner (and the queue
 // waker): the one that recorded it, through the install link.
 func taskExecutable(t TaskMeta) (string, error) {
-	executable := install.StablePath(t.Executable)
-	if executable == "" {
-		var err error
-		if executable, err = paths.Executable(); err != nil {
-			return "", err
-		}
-		// A record written before the executable was stored, or by a build
-		// that has since been replaced: the runner must survive pruning.
-		executable = install.StablePath(executable)
+	if t.Executable != "" {
+		return install.ResolveRecordedPath(t.Executable)
 	}
-	return executable, nil
+	// Records from before the executable was stored use the current build.
+	executable, err := paths.Executable()
+	if err != nil {
+		return "", err
+	}
+	return install.StablePath(executable), nil
 }
 
 // CheckTaskTeam validates a --team name: one line, 1–40 characters, no

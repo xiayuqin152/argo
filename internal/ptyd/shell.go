@@ -93,14 +93,25 @@ __argo_auto_rc="${BASH_SOURCE[0]%/*}/../auto-aliases.sh"
 unset __argo_auto_rc
 `
 
-// zshStartup sources the user's file of the same name with ZDOTDIR set to
-// the user's, then points ZDOTDIR back here for the next file.
+// zshUserDotDir restores the user's ZDOTDIR, including when it is unset.
+const zshUserDotDir = `if (( ${+LOOM_USER_ZDOTDIR} )); then
+  ZDOTDIR=$LOOM_USER_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+`
+
+// zshStartup sources the user's file of the same name and saves any change
+// to ZDOTDIR before pointing it back here for the next file.
 func zshStartup(name string) string {
-	return fmt.Sprintf(`# Argo shell integration, written by argo ptyd. Not a user file.
+	return `# Argo shell integration, written by argo ptyd. Not a user file.
 __loom_zd=$ZDOTDIR
-ZDOTDIR=${LOOM_USER_ZDOTDIR:-$HOME}
-[[ -r $ZDOTDIR/%[1]s ]] && . $ZDOTDIR/%[1]s
-LOOM_USER_ZDOTDIR=$ZDOTDIR
+` + zshUserDotDir + fmt.Sprintf(`[[ -r "${ZDOTDIR-$HOME}/%[1]s" ]] && . "${ZDOTDIR-$HOME}/%[1]s"
+if (( ${+ZDOTDIR} )); then
+  LOOM_USER_ZDOTDIR=$ZDOTDIR
+else
+  unset LOOM_USER_ZDOTDIR
+fi
 ZDOTDIR=$__loom_zd
 unset __loom_zd
 `, name)
@@ -136,9 +147,7 @@ unset __argo_auto_rc
 `
 
 // zshDone hands ZDOTDIR back to the user once the last startup file ran.
-const zshDone = `ZDOTDIR=$LOOM_USER_ZDOTDIR
-unset LOOM_USER_ZDOTDIR
-`
+const zshDone = zshUserDotDir + "unset LOOM_USER_ZDOTDIR\n"
 
 func shellFiles() map[string]string {
 	return map[string]string{
@@ -488,11 +497,25 @@ func integrateShell(dir string, argv, env []string) ([]string, []string) {
 		// --init-file replaces the login files, which the rc file sources.
 		return []string{argv[0], "--init-file", filepath.Join(dir, "bash", "rc.bash"), "-i"}, env
 	case "zsh":
-		user := lookupEnv(env, "ZDOTDIR")
-		if user == "" {
-			user = lookupEnv(env, "HOME")
+		// Terminal overrides follow the base environment. Keep the last
+		// assignment, distinguishing ZDOTDIR= from an absent variable.
+		zshEnv := make([]string, 0, len(env)+1)
+		var saved string
+		for _, entry := range env {
+			key, _, _ := strings.Cut(entry, "=")
+			switch key {
+			case "ZDOTDIR":
+				saved = "LOOM_USER_" + entry
+			case "LOOM_USER_ZDOTDIR":
+				continue
+			default:
+				zshEnv = append(zshEnv, entry)
+			}
 		}
-		return argv, append(env, "LOOM_USER_ZDOTDIR="+user, "ZDOTDIR="+filepath.Join(dir, "zsh"))
+		if saved != "" {
+			zshEnv = append(zshEnv, saved)
+		}
+		return argv, append(zshEnv, "ZDOTDIR="+filepath.Join(dir, "zsh"))
 	}
 	return argv, env
 }

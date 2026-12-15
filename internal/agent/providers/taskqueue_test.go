@@ -3,11 +3,13 @@ package providers
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/install"
 	"loom/internal/testisolate"
 )
 
@@ -146,6 +148,99 @@ printf "%s\n" "$input"`)
 	if err != nil || done.Status != TaskDone || done.PID <= 0 {
 		log, _ := os.ReadFile(filepath.Join(mustTaskDir(t, second.ID), "runner.log"))
 		t.Fatalf("queued task was not started: %+v %v\n%s", done, err, log)
+	}
+}
+
+func TestTaskQueueSurvivesMacRuntimeUpgrade(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := taskTestEnvironment(t)
+	runtime := filepath.Join(home, "Library", "Application Support", "Argo", "runtime")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(runtime, "data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(runtime, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(runtime, "config"))
+	writeTaskConfig(t, `{"tasks":{"limit":1}}`)
+	rec := filepath.Join(home, "rec")
+	report := protocolFrame(t, TaskFrame{Kind: "result", Report: successfulReport()})
+	fakeCLI(t, filepath.Join(home, "claude"), rec, jsonLines(t, claudeStream(report, false)...), "", "", 0)
+	runner := testRunner(t, home)
+	layout, err := install.DefaultLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicLink := layout.Link
+	layout.Link = filepath.Join(runtime, "bin", "argo")
+	v1, err := layout.Install(runner, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldExe := filepath.Join(v1, "argo")
+	// Released builds recorded either the versioned executable or the public
+	// link when it existed, even in the private task store.
+	queued := []struct{ id, executable string }{
+		{"queued-with-version", oldExe},
+		{"queued-with-public-link", publicLink},
+	}
+	for _, saved := range queued {
+		writeTaskFixture(t, TaskMeta{
+			ID: saved.id, CLI: "claude", Engine: "claude", Workdir: home, Autonomy: AutonomyReadonly,
+			SessionID: "native-" + saved.id, Resume: true,
+			Status: TaskQueued, Created: time.Now(), Executable: saved.executable,
+		}, "queued on v1")
+	}
+	for _, version := range []string{"v2", "v3"} {
+		if _, err := layout.Install(runner, version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(oldExe); !os.IsNotExist(err) {
+		t.Fatalf("old runner was not pruned: %v", err)
+	}
+	drain := exec.Command(layout.Link, "task", "_drain", "--once")
+	if out, err := drain.CombinedOutput(); err != nil {
+		t.Fatalf("drain after upgrading: %v\n%s", err, out)
+	}
+	for i, saved := range queued {
+		done, err := waitTask(saved.id, 10*time.Second)
+		if err != nil || done.Status != TaskDone || done.Outcome != OutcomeReportedDone {
+			log, _ := os.ReadFile(filepath.Join(mustTaskDir(t, saved.id), "runner.log"))
+			t.Errorf("%s ended as %q: %s (outcome: %s, wait: %v)\n%s", saved.id, done.Status, done.Error, done.Outcome, err, log)
+			continue
+		}
+		args := recorded(t, rec, "args", i)
+		if !done.Resume || done.Autonomy != AutonomyReadonly || done.SessionID != "native-"+saved.id || !strings.Contains(args, "--resume\n"+done.SessionID+"\n") {
+			t.Errorf("lost continuation of %s: session=%s args=%q", saved.id, done.SessionID, args)
+		}
+	}
+
+	// An old public path, or a recent private one, must never send _run to
+	// another installation when the private link has been replaced.
+	if err := os.MkdirAll(filepath.Dir(publicLink), 0700); err != nil {
+		t.Fatal(err)
+	}
+	taskTestScript(t, publicLink, `touch "$HOME/foreign-runner"; exit 99`)
+	if err := os.Remove(layout.Link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(publicLink, layout.Link); err != nil {
+		t.Fatal(err)
+	}
+	for id, path := range map[string]string{"old-public": publicLink, "new-private": layout.Link} {
+		writeTaskFixture(t, TaskMeta{
+			ID: id, CLI: "claude", Engine: "claude", Workdir: home, Autonomy: AutonomyReadonly,
+			Status: TaskQueued, Created: time.Now(), Executable: path,
+		}, "must not run")
+		if err := DrainQueue(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadTask(id)
+		if err != nil || got.Status != TaskFailed || got.RunnerPID != 0 || !strings.Contains(got.Error, path) {
+			t.Errorf("foreign task runner selected for %q: status=%q pid=%d error=%q (%v)", path, got.Status, got.RunnerPID, got.Error, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, "foreign-runner")); !os.IsNotExist(err) {
+		t.Fatalf("foreign runner was invoked: %v", err)
 	}
 }
 

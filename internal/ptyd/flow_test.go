@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"loom/internal/testisolate"
 )
 
 // tap reads a stream in the background, keeping the events, the output
@@ -1585,13 +1587,15 @@ func TestBashShellIntegration(t *testing.T) {
 
 func TestZshIntegrationEnvironment(t *testing.T) {
 	t.Parallel()
-	argv, env := integrateShell("/state/shell", []string{"/usr/bin/zsh", "-l"}, []string{"HOME=/home/u", "PATH=/bin"})
-	if strings.Join(argv, " ") != "/usr/bin/zsh -l" || lookupEnv(env, "ZDOTDIR") != "/state/shell/zsh" || lookupEnv(env, "LOOM_USER_ZDOTDIR") != "/home/u" {
+	argv, env := integrateShell("/state/shell", []string{"/usr/bin/zsh", "-l"}, []string{"HOME=/home/u", "PATH=/bin", "LOOM_USER_ZDOTDIR=stale"})
+	if strings.Join(argv, " ") != "/usr/bin/zsh -l" || lookupEnv(env, "ZDOTDIR") != "/state/shell/zsh" || strings.Contains(strings.Join(env, "\n"), "LOOM_USER_ZDOTDIR=") {
 		t.Fatalf("%v %v", argv, env)
 	}
-	_, env = integrateShell("/state/shell", []string{"/bin/zsh", "-l"}, []string{"HOME=/home/u", "ZDOTDIR=/home/u/.zsh"})
-	if lookupEnv(env, "LOOM_USER_ZDOTDIR") != "/home/u/.zsh" {
-		t.Fatal(env)
+	for _, value := range []string{"/home/u/.zsh", ""} {
+		_, env = integrateShell("/state/shell", []string{"/bin/zsh", "-l"}, []string{"ZDOTDIR=old", "ZDOTDIR=" + value})
+		if len(env) != 2 || env[0] != "LOOM_USER_ZDOTDIR="+value || env[1] != "ZDOTDIR=/state/shell/zsh" {
+			t.Fatal(env)
+		}
 	}
 	if argv, _ := integrateShell("/s", []string{"/bin/fish", "-l"}, nil); strings.Join(argv, " ") != "/bin/fish -l" {
 		t.Fatal(argv)
@@ -1600,14 +1604,100 @@ func TestZshIntegrationEnvironment(t *testing.T) {
 	if !strings.Contains(files["zsh/.zshrc"], "add-zsh-hook precmd __loom_precmd") || !strings.Contains(files["zsh/.zlogin"], "ZDOTDIR=$LOOM_USER_ZDOTDIR") {
 		t.Fatal("zsh files")
 	}
-	if zsh, err := exec.LookPath("zsh"); err == nil {
+	if zsh, err := lookupTestShell("zsh"); err == nil {
+		home := t.TempDir()
 		for name, content := range files {
 			if strings.HasPrefix(name, "zsh/") {
-				if out, err := exec.Command(zsh, "-n", "-c", content).CombinedOutput(); err != nil {
+				cmd := exec.Command(zsh, "-d", "-n", "-c", content)
+				cmd.Env = []string{"HOME=" + home, "PATH=" + testisolate.Path()}
+				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("%s: %v %s", name, err, out)
 				}
 			}
 		}
+	}
+}
+
+func lookupTestShell(shell string) (string, error) {
+	if zsh := os.Getenv("LOOM_TEST_ZSH"); shell == "zsh" && zsh != "" {
+		return zsh, nil
+	}
+	return exec.LookPath(shell)
+}
+
+func TestZshIntegrationStartupFiles(t *testing.T) {
+	t.Parallel()
+	zsh, err := lookupTestShell("zsh")
+	if err != nil {
+		t.Skip("zsh is unavailable")
+	}
+	dir := filepath.Join(t.TempDir(), "shell")
+	if err := writeShellFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	// Use the real zsh autoloader with a private function that records both
+	// hook registrations, even on a minimal zsh without its function library.
+	if err := os.WriteFile(filepath.Join(dir, "add-zsh-hook"), []byte(`printf 'hook=%s:%s\n' "$1" "$2"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, dotDir, zshenv string
+		inherited, clear     bool
+	}{
+		{
+			name:   "zshenv selects a directory",
+			dotDir: ".config/zsh",
+			zshenv: `export ZDOTDIR="${ZDOTDIR:-$HOME/.config/zsh}"` + "\n",
+		},
+		{name: "ZDOTDIR stays unset"},
+		{name: "ZDOTDIR is inherited", dotDir: ".custom zsh", inherited: true},
+		{name: "profile clears ZDOTDIR", dotDir: ".custom zsh", inherited: true, clear: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			userDir := filepath.Join(home, tc.dotDir)
+			if err := os.MkdirAll(userDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			env := []string{"HOME=" + home, "PATH=" + testisolate.Path(), "TERM=dumb", "FPATH=" + dir}
+			zshenvDir, initial := home, "<unset>"
+			if tc.inherited {
+				zshenvDir, initial = userDir, userDir
+				env = append(env, "ZDOTDIR="+userDir)
+			}
+			writeStartup := func(dir, file, body string) {
+				t.Helper()
+				body = `printf '%s=%s\n' ` + file + ` "${ZDOTDIR-<unset>}"` + "\n" + body
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeStartup(zshenvDir, ".zshenv", tc.zshenv)
+			want := ".zshenv=" + initial + "\n"
+			final := "<unset>"
+			if tc.dotDir != "" {
+				final = userDir
+			}
+			for _, file := range []string{".zprofile", ".zshrc", ".zlogin"} {
+				want += file + "=" + final + "\n"
+				if tc.clear && file == ".zprofile" {
+					writeStartup(userDir, file, "unset ZDOTDIR\n")
+					userDir, final = home, "<unset>"
+				} else {
+					writeStartup(userDir, file, "")
+				}
+				if file == ".zshrc" {
+					want += "hook=precmd:__loom_precmd\nhook=preexec:__loom_preexec\n"
+				}
+			}
+			want += "final=" + final + " saved=0\n"
+			argv, env := integrateShell(dir, []string{zsh, "-d", "-l", "-i", "-c", `printf 'final=%s saved=%s\n' "${ZDOTDIR-<unset>}" "${+LOOM_USER_ZDOTDIR}"`}, env)
+			cmd := exec.Command(argv[0], argv[1:]...)
+			cmd.Env, cmd.Dir = env, home
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != want {
+				t.Fatalf("zsh startup: %v\ngot:\n%swant:\n%s", err, out, want)
+			}
+		})
 	}
 }
 
@@ -1927,12 +2017,12 @@ func TestShellIntegrationKeepsToolDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, shell := range []string{"bash", "zsh"} {
-		bin, err := exec.LookPath(shell)
+		bin, err := lookupTestShell(shell)
 		if err != nil {
 			t.Logf("no %s", shell)
 			continue
 		}
-		argv, env := integrateShell(dir, []string{bin, "-l"}, []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TERM=dumb"})
+		argv, env := integrateShell(dir, []string{bin, "-l"}, []string{"HOME=" + home, "PATH=" + testisolate.Path(), "TERM=dumb"})
 		cmd := exec.Command(argv[0], append(argv[1:], "-c", `printf '<%s>' "$(command -v argo-tool)"`)...)
 		cmd.Env, cmd.Dir = env, home
 		out, _ := cmd.Output()

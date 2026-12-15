@@ -128,21 +128,16 @@ func superviseCommand(args []string) error {
 		return err
 	}
 	return supervise.Run(ctx, supervise.Options{
-		Backup:     map[string]string{"state": stateRoot, "config": configRoot},
-		Skip:       rollbackSkipDirs(),
-		Exe:        exe,
-		Args:       serveArgs,
-		Dir:        home,
-		StateDir:   dir,
-		Link:       link,
-		Log:        log,
-		LogOptions: loomdLog,
-		Health: func(ctx context.Context) error {
-			if !probeContext(ctx, v.port, token) {
-				return errors.New("health check failed")
-			}
-			return nil
-		},
+		Backup:         map[string]string{"state": stateRoot, "config": configRoot},
+		Skip:           rollbackSkipDirs(),
+		Exe:            exe,
+		Args:           serveArgs,
+		Dir:            home,
+		StateDir:       dir,
+		Link:           link,
+		Log:            log,
+		LogOptions:     loomdLog,
+		Health:         supervisorHealth(v, token),
 		PTYDPing:       pty.Ping,
 		Preflight:      handoverPreflight,
 		BeforeRollback: rollbackPutBack,
@@ -150,6 +145,29 @@ func superviseCommand(args []string) error {
 		Notify:         supervise.Notify,
 		UpgradeGrace:   v.upgradeGrace,
 	})
+}
+
+func supervisorHealth(v superviseFlagValues, token string) func(context.Context, int) error {
+	return func(ctx context.Context, pid int) error {
+		if v.local {
+			// The child publishes only after binding the port. Until then
+			// an unrelated listener could receive the token.
+			s, err := readLocalStatus()
+			if err != nil {
+				return err
+			}
+			if s.PID != pid {
+				return fmt.Errorf("%w: expected child %d, recorded %d", errLocalIdentity, pid, s.PID)
+			}
+			if err := verifyLocalForStart(s, v.port); err != nil {
+				return err
+			}
+		}
+		if !probeContext(ctx, v.port, token) {
+			return errors.New("health check failed")
+		}
+		return nil
+	}
 }
 
 // upgradeExit hands an upgrade to the supervisor: serve records the new
