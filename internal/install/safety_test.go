@@ -54,6 +54,45 @@ func TestPrivateLinkCannotPruneDefaultInSameHome(t *testing.T) {
 	}
 }
 
+func TestDefaultInstallKeepsIndependentLinks(t *testing.T) {
+	l := layout(t)
+	installVersion(t, l, "first")
+	private := Layout{Base: l.Base, Link: filepath.Join(t.TempDir(), "bin", "argo")}
+	shared := Layout{Base: l.Base, Link: filepath.Join(t.TempDir(), "bin", "argo")}
+	installVersion(t, private, "private")
+	installVersion(t, shared, "first")
+	second := installVersion(t, l, "second")
+	installVersion(t, l, "third")
+	installVersion(t, l, "fourth")
+	if _, err := os.Stat(second); !os.IsNotExist(err) {
+		t.Fatalf("unused default version not reclaimed: %v", err)
+	}
+	for path, version := range map[string]string{private.Link: "private", shared.Link: "first", l.Link: "fourth"} {
+		for _, link := range []string{path, filepath.Join(filepath.Dir(path), "argo-cli")} {
+			if got, err := os.ReadFile(link); err != nil || string(got) != version {
+				t.Fatalf("%s: %q, %v", link, got, err)
+			}
+		}
+	}
+}
+
+func TestMacRuntimePrunesOldVersions(t *testing.T) {
+	public, l := macRuntimeLayouts(t)
+	other := target(t, public)
+	installVersion(t, l, "one")
+	installVersion(t, l, "two")
+	previous := installVersion(t, l, "three")
+	current := installVersion(t, l, "four")
+	requireVersion(t, previous)
+	requireVersion(t, current)
+	if got := dirs(t, l); len(got) != 2 {
+		t.Fatalf("want current and previous, got %v", got)
+	}
+	if target(t, public) != other {
+		t.Fatal("public link changed")
+	}
+}
+
 func TestInstallCheckedPreservesPlainOnRefusal(t *testing.T) {
 	l := layout(t)
 	if err := os.MkdirAll(filepath.Dir(l.Link), 0755); err != nil {
@@ -285,9 +324,48 @@ func TestInstallPreservesRunningVersions(t *testing.T) {
 	}
 }
 
+// A long-lived supervisor can run from a version older than the pair under
+// observation. Only B is executing when another installer switches to C.
+func TestInstallKeepsRollbackOfRunningVersion(t *testing.T) {
+	l := layout(t)
+	a := installVersion(t, l, "A")
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := l.Install(sleep, "B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(filepath.Join(b, "argo"), "300")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	installVersion(t, l, "C")
+	requireVersion(t, a)
+	installVersion(t, l, "D")
+	requireVersion(t, a)
+	if _, err := l.Install(sleep, "B"); err != nil {
+		t.Fatal(err)
+	}
+	requireVersion(t, a)
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	installVersion(t, l, "E")
+	if got := dirs(t, l); len(got) != 2 {
+		t.Fatalf("want only B and E after B exits, got %v", got)
+	}
+}
+
 func TestInstallLeavesUnmanagedDirectories(t *testing.T) {
 	l := layout(t)
-	installVersion(t, l, "old")
+	old := installVersion(t, l, "old")
+	if err := os.WriteFile(filepath.Join(old, "notes"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	foreign := filepath.Join(l.Base, "notes")
 	if err := os.Mkdir(foreign, 0755); err != nil {
 		t.Fatal(err)
@@ -302,6 +380,9 @@ func TestInstallLeavesUnmanagedDirectories(t *testing.T) {
 	installVersion(t, l, "latest")
 	if _, err := os.Stat(filepath.Join(foreign, "keep")); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(old, "notes")); err != nil || string(got) != "keep" {
+		t.Fatalf("unrelated file in version directory: %q, %v", got, err)
 	}
 }
 

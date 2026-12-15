@@ -150,7 +150,7 @@ func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPl
 		}
 		return "", err
 	}
-	prev, err := l.switchChecked(bin, check)
+	prev, err := l.switchChecked(bin, created, check)
 	if err != nil {
 		if !exists {
 			_ = os.Remove(bin)
@@ -159,11 +159,6 @@ func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPl
 			_ = os.Remove(dir)
 		}
 		return "", err
-	}
-	if prev == "" {
-		// The first install under this name: the previous version is the
-		// one the loomd link of an older Argo points at.
-		prev = l.legacyVersionDir()
 	}
 	if err := l.EnsureCLI(); err != nil {
 		fmt.Fprintf(os.Stderr, "Argo: argo-cli 链接未安装：%v；可用 %s cli 调用\n", err, l.Link)
@@ -274,10 +269,10 @@ func (l Layout) Adopt(exe string) error {
 // a concurrent `argo …` sees the old or the new binary, never neither).
 // It returns the version directory the link pointed into before, if any.
 func (l Layout) Switch(target string) (string, error) {
-	return l.switchChecked(target, nil)
+	return l.switchChecked(target, false, nil)
 }
 
-func (l Layout) switchChecked(target string, check func(exe, savedPlain string) error) (string, error) {
+func (l Layout) switchChecked(target string, created bool, check func(exe, savedPlain string) error) (string, error) {
 	prev := ""
 	var savedBin string
 	if old, err := os.Readlink(l.Link); err == nil {
@@ -329,18 +324,30 @@ func (l Layout) switchChecked(target string, check func(exe, savedPlain string) 
 	if err := os.MkdirAll(filepath.Dir(l.Link), 0755); err != nil {
 		return "", err
 	}
+	rollback := prev
+	legacy := l.legacyVersionDir()
 	if savedBin != "" {
 		if err := os.Rename(l.Link, savedBin); err != nil {
 			return "", err
 		}
 		// A plain file was not an owned version link before the switch.
 		// Saving it for rollback must not grant permission to prune Base.
+		rollback = filepath.Dir(savedBin)
+	} else if rollback == "" {
+		rollback = legacy
 	}
-	if err := symlinkAtomic(target, l.Link); err != nil {
+	if err := l.publish(target, rollback, created); err != nil {
 		if savedBin != "" {
 			err = errors.Join(err, os.Rename(savedBin, l.Link))
 		}
 		return "", err
+	}
+	// Only a backup we actually made or the old installation we migrated
+	// belongs to us. A matching name elsewhere in Base is not sufficient.
+	if savedBin != "" || (legacy != "" && rollback == legacy) {
+		if err := os.Symlink(".", filepath.Join(rollback, l.rollbackName())); err != nil && !os.IsExist(err) {
+			fmt.Fprintf(os.Stderr, "argo: keeping old installation %s: %v\n", rollback, err)
+		}
 	}
 	return prev, nil
 }

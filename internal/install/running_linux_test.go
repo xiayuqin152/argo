@@ -56,6 +56,20 @@ func TestUnusedVersionFencePreventsExecUntilRemoval(t *testing.T) {
 	}
 }
 
+func TestProtectVersionDoesNotFollowSiblingSymlink(t *testing.T) {
+	dir := installVersion(t, layout(t), "current")
+	if err := os.Symlink(binary(t, "unrelated"), filepath.Join(dir, "loomd")); err != nil {
+		t.Fatal(err)
+	}
+	release, _, err := protectVersion(dir)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("expected a refusal to open the symlink, got %v", err)
+	}
+}
+
 // Two plain installations can be identical but have distinct inodes. A
 // process still using the first saved one must keep a usable /proc/PID/exe.
 func TestInstallPreservesRunningPlainBackup(t *testing.T) {
