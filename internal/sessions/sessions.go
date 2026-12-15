@@ -113,11 +113,12 @@ type Index struct {
 	vaultSnapshot       []Session
 	lastPublishedStates map[string]publishedStateStamp
 	vaultGen            uint64 // bumped on every published snapshot; a vault body-search cache key
-	vaultStatus   ScanStatus
-	vaultRefresh  chan struct{}
-	vaultRescan   bool // forced invalidation arriving during a background scan
-	opts          Options
-	purged        uint64 // purges seen
+	vaultStatus         ScanStatus
+	vaultScan           *scanCompletion // the current scan, including synchronous callers
+	vaultRefresh        *scanCompletion // a queued refresh and all of its passes
+	vaultRescan         bool            // forced invalidation arriving during a background scan
+	opts                Options
+	purged              uint64 // purges seen
 
 	favoritesMu       sync.Mutex
 	favoritesLoaded   bool

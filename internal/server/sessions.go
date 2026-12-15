@@ -38,7 +38,7 @@ import (
 func (s *Server) WarmSessions() {
 	s.goBG(func() {
 		s.addProfileHomes()
-		if err := s.sessions.Scan(s.ctx); err != nil && s.ctx.Err() == nil {
+		if err := s.sessions.Warm(s.ctx); err != nil && s.ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "argo: session index: %v\n", err)
 		}
 	})
@@ -427,6 +427,9 @@ func (s *Server) sessionViewsWithAll(ctx context.Context, ws workspace.Workspace
 }
 
 func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, []sessions.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var vaultIdx *vaultIndex
 	var wsSharedRoots map[string]string
 	if allWorkspaces {
@@ -466,6 +469,9 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 		return projects[w.ID]
 	}
 	s.addProfileHomes()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	// The Loom runs (manual titles, and how each session last ended when
 	// includeEnd is set) are read while the native index answers, so they add
 	// no time to the listing.
@@ -482,35 +488,36 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 	}()
 	var list []sessions.Session
 	var err error
-	if !includeEnd && s.sessions.SnapshotGeneration() > 0 {
-		// @ completion should see newly indexed sessions on the first
-		// keystroke. Join a due refresh without waiting on a long scan.
-		if s.ctx != nil {
-			if done := s.sessions.Refresh(s.ctx, false); done != nil {
-				select {
-				case <-done:
-				case <-ctx.Done():
-					return nil, nil, ctx.Err()
-				case <-time.After(firstLoadWait):
-				}
-			}
-		}
-		snap, _ := s.sessions.Snapshot()
-		list = slices.DeleteFunc(snap, func(v sessions.Session) bool {
+	if includeEnd {
+		list, err = s.sessions.List(ctx, "")
+	} else {
+		list, err = s.sessions.SnapshotAfterRefresh(ctx, s.ctx, firstLoadWait)
+		list = slices.DeleteFunc(list, func(v sessions.Session) bool {
 			return v.Empty && v.NativeTitle == ""
 		})
-	} else {
-		list, err = s.sessions.List(ctx, "")
-	}
-	runs := <-runsDone
-	wt := <-workersDone
-	workers := wt.workers
-	if err == nil {
-		err = runs.err
 	}
 	if err != nil {
 		return nil, nil, err
 	}
+	var runs sessionRuns
+	select {
+	case runs = <-runsDone:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	if runs.err != nil {
+		return nil, nil, runs.err
+	}
+	var wt workersResult
+	select {
+	case wt = <-workersDone:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	workers := wt.workers
 	q = strings.ToLower(strings.TrimSpace(q))
 	out := []sessionView{}
 	newest := runs.newest

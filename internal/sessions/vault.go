@@ -24,25 +24,91 @@ type ScanStatus struct {
 	SourceErrors []SourceReadError `json:"sourceErrors,omitempty"`
 }
 
+type scanCompletion struct {
+	done chan struct{}
+	err  error // read after done closes
+}
+
+func (scan *scanCompletion) finish(err error) {
+	scan.err = err
+	close(scan.done)
+}
+
 // Refresh coalesces background scans. Reopening a page within 30 seconds
 // reuses the published index; an explicit refresh checks for appended files.
-// When a refresh is in progress, its channel closes after the last pass.
+// When a scan is in progress, its channel closes after the last pass.
 // A fresh snapshot needs no work and returns nil.
 func (ix *Index) Refresh(ctx context.Context, force bool) <-chan struct{} {
+	if scan, _ := ix.refresh(ctx, force); scan != nil {
+		return scan.done
+	}
+	return nil
+}
+
+// Warm starts or joins the initial refresh and waits for it to finish.
+func (ix *Index) Warm(ctx context.Context) error {
+	if scan, _ := ix.refresh(ctx, false); scan != nil {
+		<-scan.done
+		return scan.err
+	}
+	return nil
+}
+
+// SnapshotAfterRefresh joins the current scan or starts a due refresh. A
+// cold reader waits for the first complete snapshot. Once one exists, the
+// reader waits at most wait. Cancelling ctx leaves scanCtx in charge of the
+// background work.
+func (ix *Index) SnapshotAfterRefresh(ctx, scanCtx context.Context, wait time.Duration) ([]Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var scanErr error
+	if scan, cold := ix.refresh(scanCtx, false); scan != nil {
+		var timeout <-chan time.Time
+		if !cold {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			timeout = timer.C
+		}
+		select {
+		case <-scan.done:
+			if cold {
+				scanErr = scan.err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timeout:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	list, _ := ix.Snapshot()
+	return list, nil
+}
+
+func (ix *Index) refresh(ctx context.Context, force bool) (*scanCompletion, bool) {
 	ix.vaultMu.Lock()
-	if done := ix.vaultRefresh; done != nil {
+	defer ix.vaultMu.Unlock()
+	cold := ix.vaultStatus.Updated.IsZero()
+	if scan := ix.vaultRefresh; scan != nil {
 		ix.vaultRescan = ix.vaultRescan || force
-		ix.vaultMu.Unlock()
-		return done
+		return scan, cold
 	}
-	if !force && (ix.vaultStatus.Scanning || !ix.vaultStatus.Updated.IsZero() && time.Since(ix.vaultStatus.Updated) < 30*time.Second) {
-		ix.vaultMu.Unlock()
-		return nil
+	if !force {
+		if !cold && time.Since(ix.vaultStatus.Updated) < 30*time.Second {
+			return nil, false
+		}
+		if scan := ix.vaultScan; scan != nil {
+			return scan, cold
+		}
 	}
-	done := make(chan struct{})
-	ix.vaultRefresh = done
+	scan := &scanCompletion{done: make(chan struct{})}
+	ix.vaultRefresh = scan
 	ix.vaultStatus.Scanning = true
-	ix.vaultMu.Unlock()
 	go func() {
 		for {
 			err := ix.Scan(ctx)
@@ -57,16 +123,16 @@ func (ix *Index) Refresh(ctx context.Context, force bool) <-chan struct{} {
 				continue
 			}
 			ix.vaultRefresh = nil
-			close(done)
-			ix.vaultStatus.Scanning = false
+			ix.vaultStatus.Scanning = ix.vaultScan != nil
 			if err != nil {
 				ix.vaultStatus.Error = err.Error()
 			}
+			scan.finish(err)
 			ix.vaultMu.Unlock()
 			return
 		}
 	}()
-	return done
+	return scan, cold
 }
 
 func (ix *Index) Snapshot() ([]Session, ScanStatus) {
@@ -90,6 +156,7 @@ func (ix *Index) SnapshotGeneration() uint64 {
 func (ix *Index) beginVaultScan() {
 	ix.vaultMu.Lock()
 	defer ix.vaultMu.Unlock()
+	ix.vaultScan = &scanCompletion{done: make(chan struct{})}
 	ix.vaultStatus.Scanning, ix.vaultStatus.Scanned, ix.vaultStatus.Total, ix.vaultStatus.Error = true, 0, 0, ""
 	ix.vaultStatus.SourceErrors = nil
 }
@@ -104,6 +171,8 @@ func (ix *Index) endVaultScan(err error) {
 	} else {
 		ix.vaultStatus.Updated = time.Now().UTC()
 	}
+	ix.vaultScan.finish(err)
+	ix.vaultScan = nil
 }
 func (ix *Index) vaultTotal(n int) {
 	ix.vaultMu.Lock()
