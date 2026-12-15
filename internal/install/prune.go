@@ -39,6 +39,9 @@ func (l Layout) pruningContext() error {
 	if err != nil {
 		return err
 	}
+	if l.Link != def.Link && l.Link != def.LegacyLink() {
+		return errors.New("custom Link cannot establish ownership of the shared version store")
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -123,7 +126,7 @@ func managedVersion(dir string) bool {
 	if bin == "" {
 		return false
 	}
-	sha, err := fileSHA(bin)
+	sha, err := FileSHA(bin)
 	if err != nil {
 		return false
 	}

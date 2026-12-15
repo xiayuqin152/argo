@@ -2,6 +2,7 @@ package install
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,135 @@ func TestPrivateLinkCannotPruneAnotherHomeStore(t *testing.T) {
 	requireVersion(t, a)
 	if got := target(t, l); got != filepath.Join(a, "argo") {
 		t.Fatalf("original link changed: %s", got)
+	}
+}
+
+func TestPrivateLinkCannotPruneDefaultInSameHome(t *testing.T) {
+	l := layout(t)
+	old := installVersion(t, l, "default")
+	private := l
+	private.Link = filepath.Join(os.Getenv("HOME"), "private", "argo")
+	installVersion(t, private, "first")
+	installVersion(t, private, "second")
+	requireVersion(t, old)
+	if got := target(t, l); got != filepath.Join(old, "argo") {
+		t.Fatalf("default link changed: %s", got)
+	}
+}
+
+func TestInstallCheckedPreservesPlainOnRefusal(t *testing.T) {
+	l := layout(t)
+	if err := os.MkdirAll(filepath.Dir(l.Link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.Link, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Stat(l.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := binary(t, "new")
+	sha, err := FileSHA(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("preflight refused")
+	var rollback string
+	check := func(exe, saved string) error {
+		rollback = saved
+		if got, err := os.Lstat(l.Link); err != nil || !os.SameFile(got, old) {
+			t.Fatalf("moved plain file before check: %v", err)
+		}
+		if got, err := FileSHA(exe); err != nil || got != sha {
+			t.Fatalf("unverified copy: %q, %v", got, err)
+		}
+		return refused
+	}
+	if _, err := l.InstallChecked(src, "2", sha, check); !errors.Is(err, refused) {
+		t.Fatalf("refusal: %v", err)
+	}
+	if got, err := os.Lstat(l.Link); err != nil || !os.SameFile(got, old) || len(dirs(t, l)) != 0 {
+		t.Fatalf("refusal changed plain file or version store: %v, %v", err, dirs(t, l))
+	}
+	refused = nil
+	if _, err := l.InstallChecked(src, "2", sha, check); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Stat(rollback); err != nil || !os.SameFile(got, old) {
+		t.Fatalf("recorded rollback path %s does not name the old inode: %v", rollback, err)
+	}
+}
+
+func TestInstallRestoresPlainFileIfLinkCreationFails(t *testing.T) {
+	l := layout(t)
+	// The file fits, but adding the random suffix for the new symlink
+	// exceeds NAME_MAX after the old plain file has been saved.
+	l.Link = filepath.Join(t.TempDir(), strings.Repeat("a", 250))
+	if err := os.WriteFile(l.Link, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(l.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Install(binary(t, "replacement"), "2"); !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatalf("symlink creation: %v", err)
+	}
+	if info, err := os.Lstat(l.Link); err != nil || !os.SameFile(info, original) || len(dirs(t, l)) != 0 {
+		t.Fatalf("previous install not restored: %v, %v", err, dirs(t, l))
+	}
+}
+
+func TestInstallCheckedRejectsChangedOrCollidingBinary(t *testing.T) {
+	for _, kind := range []string{"source changed", "different digest", "symlinked binary", "symlinked directory"} {
+		t.Run(kind, func(t *testing.T) {
+			l := layout(t)
+			prev := installVersion(t, l, "previous")
+			src := binary(t, "new")
+			sha, err := FileSHA(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, err := DirName("2", sha)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(l.Base, name)
+			bin := filepath.Join(dir, "argo")
+			switch kind {
+			case "source changed":
+				err = os.WriteFile(src, []byte("substitute"), 0755)
+			case "symlinked directory":
+				err = os.Symlink(prev, dir)
+			default:
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "different digest" {
+					err = os.WriteFile(bin, []byte("other"), 0755)
+				} else {
+					err = os.Symlink(src, bin)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := l.InstallChecked(src, "2", sha, func(string, string) error {
+				t.Fatal("unverified file reached preflight")
+				return nil
+			}); err == nil {
+				t.Fatal("accepted unverified file")
+			}
+			if b, err := os.ReadFile(l.Link); err != nil || string(b) != "previous" || target(t, l) != filepath.Join(prev, "argo") {
+				t.Fatalf("previous version changed: %q, %v", b, err)
+			}
+			if kind == "different digest" {
+				if b, err := os.ReadFile(bin); err != nil || string(b) != "other" {
+					t.Fatalf("existing binary overwritten: %q, %v", b, err)
+				}
+			}
+		})
 	}
 }
 

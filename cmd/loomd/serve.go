@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,6 +24,7 @@ import (
 	"loom/internal/binname"
 	"loom/internal/control"
 	"loom/internal/diag"
+	"loom/internal/gateway"
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/paths"
@@ -100,7 +102,7 @@ func serveCommand(args []string) error {
 	var r *restartServe
 	if errors.As(err, &r) {
 		if supervisor != 0 {
-			return upgradeExit(r.exe, r.confirm) // the supervisor checks and runs it, and rolls back
+			return upgradeExit(r) // the supervisor checks and runs it, and rolls back
 		}
 		return execServe(r.exe, args)
 	}
@@ -193,11 +195,11 @@ func readPIDStart() string {
 
 // readPIDExec returns the kernel executable path recorded by a current serve.
 func readPIDExec() string {
-	p, err := paths.State("loomd.exec")
+	dir, err := paths.StateDir()
 	if err != nil {
 		return ""
 	}
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Join(dir, "loomd.exec"))
 	if err != nil {
 		return ""
 	}
@@ -316,6 +318,14 @@ func serve(o serveOptions, token string, supervisor int) error {
 	// daemon starts or records for a later restart calls back through the
 	// install link, which survives pruning.
 	callExe := install.StablePath(exe)
+	if o.link != "" && !legacySupervised(o.link) && sameFile(o.link, exe) {
+		// A private install can share the default store with a different
+		// ~/.local/bin/argo. Its callbacks belong to its own stable link.
+		callExe, err = filepath.Abs(o.link)
+		if err != nil {
+			return err
+		}
+	}
 	feats, err := newFeatures(store, token, callExe, supervise.NewService(sdir, supervisor))
 	if err != nil {
 		return err
@@ -353,6 +363,7 @@ func serve(o serveOptions, token string, supervisor int) error {
 	address := ln.Addr().String()
 	feats.apiAddress.Store(&address)
 	upgraded := make(chan restartServe, 1)
+	guard := &gateway.UpgradeGuard{}
 	if !o.local {
 		// The TLS gateway and Tailcat are a remote-mode feature. Local mode
 		// must not open 0.0.0.0:6779 or start the relay at all.
@@ -370,6 +381,10 @@ func serve(o serveOptions, token string, supervisor int) error {
 			return err
 		}
 		defer gw.Close()
+		guard = &gw.UpgradeGuard
+	}
+	if runtime.GOOS == "linux" && supervisor != 0 {
+		feats.control.Handle(updateMethod, updateHandler(supervisor, guard, upgraded))
 	}
 	// Publish the control socket after the mode's handlers are registered, so
 	// a pairing call cannot reach a remote daemon before its gateway is ready.
@@ -397,7 +412,9 @@ func serve(o serveOptions, token string, supervisor int) error {
 	defer close(stopBackups)
 	go hourlySnapshots(stopBackups)
 	if !o.local && !legacySupervised(o.link) {
-		go sweepLegacy(stopBackups)
+		if def, err := install.DefaultLayout(); err == nil && (o.link == "" || o.link == def.Link) {
+			go sweepLegacy(stopBackups)
+		}
 	}
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	signals := make(chan os.Signal, 1)

@@ -1,0 +1,597 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/control"
+	"loom/internal/fetch"
+	"loom/internal/gateway"
+	"loom/internal/install"
+	"loom/internal/logrotate"
+	"loom/internal/preflight"
+	"loom/internal/server"
+	"loom/internal/statefile"
+	"loom/internal/statefile/statefiletest"
+	"loom/internal/supervise"
+)
+
+const updateCommit = "0123456789abcdef0123456789abcdef01234567"
+
+func updateBuild(v string, n int, commit string) preflight.Target {
+	target := localTarget()
+	target.Version, target.Build, target.Commit = v, n, commit
+	return target
+}
+
+func updateScript(t *testing.T, target preflight.Target) []byte {
+	t.Helper()
+	b, err := json.Marshal(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []byte("#!/bin/sh\n[ \"$1 $2\" = 'version --json' ] || exit 7\nprintf '%s\\n' '" + string(b) + "'\n")
+}
+
+func updateFile(t *testing.T, target preflight.Target) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "new argo")
+	if err := os.WriteFile(path, updateScript(t, target), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func updateJSON(t *testing.T, args ...string) updateResult {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := updateCommand(append(args, "--json"), &buf); err != nil {
+		t.Fatal(err)
+	}
+	var r updateResult
+	if err := json.Unmarshal(buf.Bytes(), &r); err != nil {
+		t.Fatalf("update output %q: %v", buf.String(), err)
+	}
+	return r
+}
+
+func requireEmptyHome(t *testing.T, home string) {
+	t.Helper()
+	if entries, err := os.ReadDir(home); err != nil || len(entries) > 0 {
+		t.Fatalf("read-only operation changed HOME: %v, %v", entries, err)
+	}
+}
+
+func TestUpdateOffline(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := setupTestHome(t)
+	t.Setenv("HTTPS_PROXY", "invalid://no-network")
+	l, err := install.DefaultLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := updateBuild("1.10.0", 90, updateCommit[:12])
+	path := updateFile(t, target)
+	t.Chdir(filepath.Dir(path))
+	out, err := capture(t, func() error {
+		return run([]string{"update", "--check", "--binary", filepath.Base(path), "--json"})
+	})
+	var check updateResult
+	if err != nil || json.Unmarshal([]byte(out), &check) != nil || check.Status != "available" ||
+		!check.Available || check.Restarted || check.Target != versionOf(target) || check.Link != l.Link {
+		t.Fatalf("check: %s, %v", out, err)
+	}
+	requireEmptyHome(t, home)
+	first := updateJSON(t, "--binary", filepath.Base(path))
+	if first.Status != "installed" || first.Restarted || first.Path != filepath.Join(l.Base, "1.10.0-"+check.SHA256[:8], "argo") ||
+		!sameFile(l.Link, first.Path) || !sameFile(filepath.Join(home, ".local/bin/argo-cli"), first.Path) {
+		t.Fatalf("install: %+v", first)
+	}
+	for _, name := range []string{"loomd.pid", "supervise/supervisor.pid", "control.sock"} {
+		if _, err := os.Lstat(filepath.Join(home, "s/loom", name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stopped update touched %s: %v", name, err)
+		}
+	}
+	before, err := os.Lstat(l.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := updateJSON(t, "--binary", path)
+	if current.Status != "current" || current.Available || current.Restarted || current.Current != first.Target {
+		t.Fatalf("second call: %+v", current)
+	}
+	after, err := os.Lstat(l.Link)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("no-op replaced link: %v", err)
+	}
+	d, _ := statefile.DefaultDirs()
+	snaps, err := statefile.Snapshots(d)
+	if err != nil || len(snaps) != 1 || snaps[0].Reason != statefile.ReasonPreUpgrade {
+		t.Fatalf("snapshots: %v, %v", snaps, err)
+	}
+}
+
+func TestUpdateRelease(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name, version, commit string
+		build                 int
+		checksumFailure       bool
+	}{
+		{"short commit and plain version", "1.0.90", updateCommit[:12], 90, false},
+		{"version mismatch", "1.0.91", updateCommit, 90, false},
+		{"commit mismatch", "1.0.90", "123456789abc", 90, false},
+		{"ambiguous prefix", "1.0.90", "0", 90, false},
+		{"build mismatch", "1.0.90", updateCommit, 89, false},
+		{"digest mismatch", "1.0.90", updateCommit, 90, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupTestHome(t)
+			asset := updateScript(t, updateBuild(tc.version, tc.build, tc.commit))
+			digest := fmt.Sprintf("%x", sha256.Sum256(asset))
+			manifest := fmt.Sprintf(`{"version":"v1.0.90","build":90,"commit":"%s","sha256":{"%s":"%s"}}`, updateCommit, runtime.GOARCH, digest)
+			var downloads int
+			old := fetch.Client
+			t.Cleanup(func() { fetch.Client = old })
+			fetch.Client = func(func(*http.Request) (*url.URL, error)) *http.Client {
+				return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					var body []byte
+					switch req.URL.String() {
+					case "https://github.com/xiayuqin152/argo/releases/latest/download/argo-linux.json":
+						body = []byte(manifest)
+					case "https://github.com/xiayuqin152/argo/releases/download/v1.0.90/argo-linux-" + runtime.GOARCH:
+						downloads++
+						body = asset
+						if tc.checksumFailure {
+							body = []byte("corrupt")
+						}
+					default:
+						t.Fatalf("unexpected request: %s", req.URL)
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}, nil
+				})}
+			}
+			check := updateJSON(t, "--check")
+			if !check.Available || check.Target.Commit != updateCommit || downloads != 0 {
+				t.Fatalf("check: %+v, downloads=%d", check, downloads)
+			}
+			requireEmptyHome(t, home)
+			if tc.name == "short commit and plain version" {
+				dir, err := superviseDir()
+				if err != nil {
+					t.Fatal(err)
+				}
+				statefiletest.Write(t, supervise.RolledBackFile(dir), []byte(fmt.Sprintf(`[{"sha256":"%s","reason":"failed release"}]`, digest)))
+				for _, check := range []bool{true, false} {
+					if _, err := updateArgo(t.Context(), "", check); err == nil || !strings.Contains(err.Error(), "failed release") || downloads != 0 {
+						t.Fatalf("failed release: %v, downloads=%d", err, downloads)
+					}
+				}
+				if err := supervise.ClearRolledBack(dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := updateArgo(t.Context(), "", false)
+			if downloads != 1 {
+				t.Fatalf("%d downloads", downloads)
+			}
+			if dirs, _ := filepath.Glob(filepath.Join(home, "d/loom/bin/.update-*")); len(dirs) > 0 {
+				t.Fatalf("temporary download leaked: %v", dirs)
+			}
+			if tc.name == "short commit and plain version" {
+				if err != nil || result.Status != "installed" || !sameFile(result.Link, result.Path) || result.SHA256 != digest {
+					t.Fatalf("release: %+v, %v", result, err)
+				}
+				if again := updateJSON(t); again.Status != "current" || downloads != 1 {
+					t.Fatalf("duplicate: %+v, downloads=%d", again, downloads)
+				}
+				return
+			}
+			if err == nil || tc.checksumFailure && !errors.Is(err, fetch.ErrChecksum) ||
+				!tc.checksumFailure && !strings.Contains(err.Error(), "清单不符") {
+				t.Fatalf("identity check: %v", err)
+			}
+			if _, err := os.Lstat(check.Link); !os.IsNotExist(err) {
+				t.Fatalf("refusal touched link: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateRefusalsKeepLink(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	first := updateJSON(t, "--binary", updateFile(t, updateBuild("1.10.0", 100, "abcdef123456")))
+	before, err := os.Lstat(first.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUnchanged := func(t *testing.T) {
+		t.Helper()
+		info, err := os.Lstat(first.Link)
+		if err != nil || !os.SameFile(before, info) || !sameFile(first.Link, first.Path) {
+			t.Fatalf("current version changed on refusal: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		target preflight.Target
+		want   string
+	}{
+		{"older build", updateBuild("1.11.0", 99, "new"), "降级"},
+		{"older version", updateBuild("v1.9.0", 101, "new"), "降级"},
+		{"older git describe", updateBuild("v1.9.0-12-gabcdef0", 101, "new"), "降级"},
+		{"older with build metadata", updateBuild("1.9.0+local", 101, "new"), "降级"},
+		{"equal build different commit", updateBuild("1.10.0", 100, "new"), "替换"},
+		{"equal build different version", updateBuild("1.10.1", 100, "abcdef123456"), "替换"},
+		{"unnumbered", updateBuild("1.11.0", 0, "new"), "build"},
+		{"missing commit", updateBuild("1.11.0", 101, ""), "commit"},
+		{"missing ptyd", preflight.Target{Version: "1.11.0", Build: 101, Commit: "new"}, "ptyd"},
+		{"path traversal", updateBuild("../1.11.0", 101, "new"), "版本号"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := updateFile(t, tc.target)
+			for _, check := range []bool{true, false} {
+				r, err := updateArgo(t.Context(), path, check)
+				if err == nil || !strings.Contains(err.Error(), tc.want) || r.Status != "" || r.Restarted {
+					t.Fatalf("check=%v got %+v, %v, want %s", check, r, err, tc.want)
+				}
+			}
+			assertUnchanged(t)
+		})
+	}
+	path := updateFile(t, updateBuild("1.11.0", 101, "next"))
+	t.Run("rollback", func(t *testing.T) {
+		sha, _ := install.FileSHA(path)
+		dir, _ := superviseDir()
+		f := supervise.RolledBackFile(dir)
+		t.Cleanup(func() { os.Remove(f) })
+		statefiletest.Write(t, f, []byte(fmt.Sprintf(`[{"sha256":"%s","reason":"startup failed"}]`, sha)))
+		for _, check := range []bool{true, false} {
+			if _, err := updateArgo(t.Context(), path, check); err == nil || !strings.Contains(err.Error(), "startup failed") {
+				t.Fatalf("rolled-back binary: %v", err)
+			}
+		}
+		statefiletest.Write(t, f, []byte("[corrupt"))
+		if _, err := updateArgo(t.Context(), path, false); err == nil || !strings.Contains(err.Error(), "rolledback.json") {
+			t.Fatalf("corrupt history: %v", err)
+		}
+		assertUnchanged(t)
+	})
+	t.Run("snapshot failure", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		d, err := statefile.DefaultDirs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		statefiletest.Write(t, d.BackupRoot(), []byte("occupied"))
+		if !updateJSON(t, "--check", "--binary", path).Available {
+			t.Fatal("check tried to take a snapshot")
+		}
+		if _, err := updateArgo(t.Context(), path, false); err == nil || !strings.Contains(err.Error(), "升级前备份状态失败") {
+			t.Fatalf("snapshot failure: %v", err)
+		}
+		assertUnchanged(t)
+	})
+	t.Run("state", func(t *testing.T) {
+		d, _ := statefile.DefaultDirs()
+		newer := statefiletest.WithVersion(t, statefiletest.A2(t, "config/workspaces.json"), 9)
+		statefiletest.Write(t, filepath.Join(d.Config, "workspaces.json"), newer)
+		for _, check := range []bool{true, false} {
+			_, err := updateArgo(t.Context(), path, check)
+			var pe *preflight.Error
+			if !errors.As(err, &pe) || pe.Code != "state" {
+				t.Fatalf("state refusal: %v", err)
+			}
+		}
+		assertUnchanged(t)
+	})
+}
+
+func TestUpdateStoppedLegacyInstall(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := newOldMachine(t, true)
+	legacy := m.layout.LegacyLink()
+	old := filepath.Join(m.version, "loomd")
+	m.write(old, string(updateScript(t, updateBuild("1.0.9", 9, "old"))), 0755)
+	if _, err := updateArgo(t.Context(), updateFile(t, updateBuild("1.0.8", 8, "earlier")), false); err == nil || !strings.Contains(err.Error(), "降级") {
+		t.Fatalf("replaced newer legacy install: %v", err)
+	}
+	if _, err := os.Lstat(m.layout.Link); !os.IsNotExist(err) {
+		t.Fatalf("refusal created argo: %v", err)
+	}
+	m.symlink("loomd", m.layout.Link)
+	r := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.10", 10, "new")))
+	if r.Current.Build != 9 || r.Status != "installed" || r.Link != m.layout.Link ||
+		!sameFile(r.Path, r.Link) || !sameFile(legacy, old) || m.systemctlCalls() != "" {
+		t.Fatalf("wrong stopped migration or autostart touched: %+v", r)
+	}
+}
+
+func TestUpdateBeforeSwitch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	first := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.1", 1, "one")))
+	i, err := inspectUpdateInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := updateBuild("1.0.2", 2, "two")
+	path := updateFile(t, next)
+	sha, _ := install.FileSHA(path)
+	r := updateRequest{Instance: i, Binary: path, Target: versionOf(next), SHA256: sha}
+	mismatch := r
+	mismatch.Target.Commit = "different"
+	if _, err := mismatch.install(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "commit 不符") || !sameFile(first.Link, first.Path) {
+		t.Fatalf("accepted unchecked binary identity: %v", err)
+	}
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"relative", fifo} {
+		bad := r
+		bad.Binary = invalid
+		if _, err := bad.install(t.Context(), nil); err == nil || !sameFile(first.Link, first.Path) {
+			t.Fatalf("accepted invalid control source %q: %v", invalid, err)
+		}
+	}
+	lost := errors.New("lost ack")
+	if _, err := r.install(t.Context(), func(exe string) error {
+		if !sameFile(first.Link, first.Path) || sameFile(first.Link, exe) {
+			t.Fatal("switched before ACK")
+		}
+		return lost
+	}); !errors.Is(err, lost) || !sameFile(first.Link, first.Path) {
+		t.Fatalf("lost ACK: %v", err)
+	}
+	if _, err := r.install(t.Context(), func(string) error {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "实例已改变") || !sameFile(first.Link, first.Path) {
+		t.Fatalf("instance changed at ACK: %v", err)
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Dir(i.Dirs.State))
+	changed := r
+	changed.Instance.PID = os.Getpid()
+	b, _ := json.Marshal(changed)
+	upgraded := make(chan restartServe, 1)
+	guard := new(gateway.UpgradeGuard)
+	if _, err := updateHandler(123, guard, upgraded)(t.Context(), control.Request{Params: b}); err == nil || guard.Upgrading() || len(upgraded) != 0 {
+		t.Fatalf("foreign request accepted: %v", err)
+	}
+	newer := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.3", 3, "three")))
+	if _, err := r.install(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "降级") || !sameFile(first.Link, newer.Path) {
+		t.Fatalf("stale request replaced new installation: %v", err)
+	}
+}
+
+func TestUpdateRefusesUnverifiedLiveProcesses(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	target := updateFile(t, updateBuild("1.0.2", 2, "two"))
+	i, _ := inspectUpdateInstance()
+	for _, file := range []string{filepath.Join(i.Dirs.State, "loomd.pid"), supervise.PIDFile(i.superviseDir())} {
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			statefiletest.Write(t, file, []byte("123"))
+			lock, err := os.Open(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := updateArgo(t.Context(), target, false); err == nil || !strings.Contains(err.Error(), "看护") {
+				t.Fatalf("unverified live service: %v", err)
+			}
+			if _, err := os.Lstat(i.Layout.Link); !os.IsNotExist(err) {
+				t.Fatalf("link changed: %v", err)
+			}
+		})
+	}
+	if r := updateJSON(t, "--binary", target); r.Status != "installed" {
+		t.Fatalf("stale unlocked records: %+v", r)
+	}
+}
+
+func TestUpdateDoesNotAssumeRestart(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	i, _ := inspectUpdateInstance()
+	i.PID = 123
+	r := updateRequest{Instance: i}
+	now := time.Now().UTC()
+	const exe = "/fixture/argo"
+	var records bytes.Buffer
+	for _, e := range []supervise.Event{
+		{Kind: supervise.KindUpgrade, Exe: exe, Time: now.Add(-time.Second), PID: i.PID},
+		{Kind: supervise.KindUpgraded, Exe: exe, Time: now.Add(-time.Second), PID: 321},
+		{Kind: supervise.KindUpgrade, Exe: exe, Time: now, PID: 111},
+		{Kind: supervise.KindUpgraded, Exe: exe, Time: now, PID: 222},
+		{Kind: supervise.KindUpgradeRefused, Exe: exe, Time: now, PID: 111},
+		{Kind: supervise.KindRollback, Exe: exe, Time: now, PID: 222},
+		{Kind: supervise.KindUpgrade, Exe: exe, Time: now, PID: i.PID},
+		{Kind: supervise.KindUpgraded, Exe: "/other/argo", Time: now, PID: 333},
+	} {
+		if err := json.NewEncoder(&records).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	statefiletest.Write(t, supervise.EventsFile(i.superviseDir()), records.Bytes())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := r.waitUpgrade(ctx, now, exe); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected success at handoff: %v", err)
+	}
+	if err := json.NewEncoder(&records).Encode(supervise.Event{Kind: supervise.KindUpgraded, Exe: exe, Time: now, PID: 333}); err != nil {
+		t.Fatal(err)
+	}
+	statefiletest.Write(t, supervise.EventsFile(i.superviseDir()), records.Bytes())
+	if err := r.waitUpgrade(ctx, now, exe); err == nil || !strings.Contains(err.Error(), "实例或安装链接") {
+		t.Fatalf("reported success with no verified replacement process: %v", err)
+	}
+}
+
+func TestUpdateCLIUsageAndTaskCap(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := setupTestHome(t)
+	for _, args := range [][]string{{"--force"}, {"--binary", ""}, {"--binary"}, {"positional"}} {
+		if err := updateCommand(args, io.Discard); commandExitCode(err) != 2 {
+			t.Fatalf("args %q: %v", args, err)
+		}
+	}
+	path := updateFile(t, updateBuild("1.0.1", 1, "one"))
+	t.Setenv("PATH", filepath.Dir(path)+":"+os.Getenv("PATH"))
+	if err := updateCommand([]string{"--check", "--binary", filepath.Base(path)}, io.Discard); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resolved through PATH: %v", err)
+	}
+	requireEmptyHome(t, home)
+	s := new(server.Server)
+	if err := s.ControlGate(os.Getpid(), &control.Request{Method: updateMethod}); err != nil {
+		t.Fatalf("local user: %v", err)
+	}
+	writeTeamTask(t, providers.TaskMeta{ID: "limited", Autonomy: providers.AutonomyReadonly, Status: providers.TaskRunning, Created: time.Now()})
+	t.Setenv("LOOM_TASK_ID", "limited")
+	if err := updateCommand([]string{"--binary", path}, io.Discard); err == nil || !strings.Contains(err.Error(), "无权") {
+		t.Fatalf("limited task: %v", err)
+	}
+	if err := s.ControlGate(os.Getpid(), &control.Request{Method: updateMethod, Task: "limited"}); err == nil || !strings.Contains(err.Error(), updateMethod) {
+		t.Fatalf("limited task bypassed the control gate: %v", err)
+	}
+}
+
+// Run the real supervisor and its child-exit protocol without a listener.
+// Health follows a marker owned by the synthetic old child. The new Argo
+// passes version --json and either fails during handover or exits on serve.
+func TestUpdateSupervisorRollback(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, refuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refuse=%v", refuse), func(t *testing.T) {
+			home := setupTestHome(t)
+			ready := filepath.Join(home, "ready")
+			trigger := filepath.Join(home, "upgrade")
+			previous := updateFile(t, updateBuild("1.0.1", 1, "old"))
+			script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = serve ]; then
+  touch %q
+  while [ ! -f %q ]; do sleep 0.02; done
+  rm %q %q
+  exit %d
+fi
+`, ready, trigger, trigger, ready, supervise.ExitUpgrade)
+			if err := os.WriteFile(previous, append([]byte(script), statefiletest.Read(t, previous)...), 0700); err != nil {
+				t.Fatal(err)
+			}
+			old := updateJSON(t, "--binary", previous)
+			i, err := inspectUpdateInstance()
+			if err != nil {
+				t.Fatal(err)
+			}
+			log, err := logrotate.Open(filepath.Join(home, "supervise.log"), logrotate.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer log.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			done := make(chan error, 1)
+			reports := make(chan supervise.Status, 3)
+			started := time.Now()
+			go func() {
+				done <- supervise.Run(ctx, supervise.Options{
+					Exe: old.Path, Args: []string{"serve"}, StateDir: i.superviseDir(), Link: old.Link, Log: log,
+					Health: func(context.Context, int) error { _, err := os.Stat(ready); return err },
+					Preflight: func(exe, confirm string) error {
+						if refuse {
+							return errors.New("changed state")
+						}
+						return handoverPreflight(exe, confirm)
+					},
+					Report: func(_ context.Context, st supervise.Status) error { reports <- st; return nil },
+				})
+			}()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			report := func() supervise.Status {
+				t.Helper()
+				select {
+				case s := <-reports:
+					return s
+				case <-ctx.Done():
+					t.Fatalf("supervisor: %s", statefiletest.Read(t, log.Path()))
+					return supervise.Status{}
+				}
+			}
+			initial := report()
+			target := updateBuild("1.0.2", 2, "bad")
+			path := updateFile(t, target)
+			sha, err := install.FileSHA(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := updateRequest{Instance: i, Binary: path, Target: versionOf(target), SHA256: sha}
+			exe, err := req.install(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := supervise.WriteUpgrade(i.superviseDir(), supervise.Upgrade{Exe: exe, Previous: old.Path, At: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			statefiletest.Write(t, trigger, nil)
+			st := report()
+			if st.Exe != old.Path || st.Serve == initial.Serve || !sameFile(old.Link, old.Path) {
+				t.Fatalf("old service was not restored: %+v", st)
+			}
+			req.Instance.PID = initial.Serve
+			want := "已回滚"
+			if refuse {
+				want = "changed state"
+			}
+			if err := req.waitUpgrade(ctx, started, exe); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("handover result: %v, want %q", err, want)
+			}
+			if !refuse {
+				if err := i.rejectRolledBack(sha); err == nil {
+					t.Fatal("failed SHA was not blocked")
+				}
+			}
+		})
+	}
+}

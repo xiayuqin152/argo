@@ -13,8 +13,6 @@ package supervise
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,8 +28,10 @@ import (
 	"syscall"
 	"time"
 
+	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/procid"
+	"loom/internal/statefile"
 )
 
 // ExitUpgrade is serve's exit code after an upgrade installed a new
@@ -198,18 +198,11 @@ var EventsLog = logrotate.Options{MaxSize: 1 << 20, Files: 2}
 // WriteUpgrade is serve's side of an upgrade: it records the new binary
 // for the supervisor (atomically, mode 0600).
 func WriteUpgrade(stateDir string, u Upgrade) error {
-	if err := os.MkdirAll(stateDir, 0700); err != nil {
-		return err
-	}
 	b, err := json.Marshal(u)
 	if err != nil {
 		return err
 	}
-	tmp := UpgradeFile(stateDir) + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, UpgradeFile(stateDir))
+	return statefile.WriteAtomic(UpgradeFile(stateDir), b)
 }
 
 // takeUpgrade reads and removes upgrade.json; the new binary must be an
@@ -1080,15 +1073,25 @@ func RolledBackFile(stateDir string) string { return filepath.Join(stateDir, "ro
 // ReadRolledBack returns the recorded rolled-back binaries, oldest first; a
 // missing or unreadable file is an empty list.
 func ReadRolledBack(stateDir string) []RolledBack {
+	list, _ := LoadRolledBack(stateDir)
+	return list
+}
+
+// LoadRolledBack distinguishes an empty history from a history an updater
+// cannot verify.
+func LoadRolledBack(stateDir string) ([]RolledBack, error) {
 	b, err := os.ReadFile(RolledBackFile(stateDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var list []RolledBack
-	if json.Unmarshal(b, &list) != nil {
-		return nil
+	if err := json.Unmarshal(b, &list); err != nil {
+		return nil, fmt.Errorf("rolledback.json: %w", err)
 	}
-	return list
+	return list, nil
 }
 
 // ClearRolledBack forgets every record (loomd rollbacks clear): the next
@@ -1101,17 +1104,10 @@ func ClearRolledBack(stateDir string) error {
 }
 
 func recordRolledBack(stateDir, exe, reason string) error {
-	f, err := os.Open(exe)
+	sum, err := install.FileSHA(exe)
 	if err != nil {
 		return err
 	}
-	h := sha256.New()
-	_, err = io.Copy(h, f)
-	f.Close()
-	if err != nil {
-		return err
-	}
-	sum := hex.EncodeToString(h.Sum(nil))
 	list := []RolledBack{}
 	for _, r := range ReadRolledBack(stateDir) {
 		if r.SHA256 != sum {
@@ -1126,9 +1122,5 @@ func recordRolledBack(stateDir, exe, reason string) error {
 	if err != nil {
 		return err
 	}
-	tmp := RolledBackFile(stateDir) + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, RolledBackFile(stateDir))
+	return statefile.WriteAtomic(RolledBackFile(stateDir), b)
 }

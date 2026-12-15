@@ -413,6 +413,40 @@ func testUpgradeRollback(t *testing.T, script string, within time.Duration) {
 	}
 }
 
+func TestUpgradeRecordsLeaveExistingTempNamesAlone(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "argo")
+	if err := os.WriteFile(exe, []byte("previous"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{UpgradeFile(dir), RolledBackFile(dir)} {
+		if err := os.Symlink(exe, path+".tmp"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := WriteUpgrade(dir, Upgrade{Exe: exe}); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := takeUpgrade(dir); err != nil || u.Exe != exe {
+		t.Fatalf("handover: %+v, %v", u, err)
+	}
+	if err := recordRolledBack(dir, exe, "failed"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(exe); err != nil || string(b) != "previous" {
+		t.Fatalf("record write changed the binary: %q, %v", b, err)
+	}
+	if err := os.Mkdir(UpgradeFile(dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteUpgrade(dir, Upgrade{Exe: exe}); err == nil {
+		t.Fatal("upgrade record failure ignored")
+	}
+	if leftovers, err := filepath.Glob(filepath.Join(dir, ".upgrade.json.tmp-*")); err != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary files after write failure: %v, %v", leftovers, err)
+	}
+}
+
 // The record keeps one entry per sha (newest reason last) and at most
 // MaxRolledBack entries; clear forgets all of them.
 func TestRolledBackRecordIsBoundedAndClearable(t *testing.T) {

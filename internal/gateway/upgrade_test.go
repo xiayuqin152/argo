@@ -225,6 +225,7 @@ func TestUpgradeAnswersOnlyAfterTheClaimIsSettled(t *testing.T) {
 		code     string // "" = accepted
 		retained bool
 	}{
+		{name: "local update pending", body: good, code: CodeBusy, retained: true},
 		{name: "not a loomd", body: []byte("not a program"), code: CodeBadRequest},
 		{name: "ptyd cannot attach", body: fakeLoomd("3.0.0", 2), code: CodePTYD},
 		{name: "terminals would be stranded", body: good, code: CodePTYD, opt: func(o *Options) {
@@ -239,21 +240,22 @@ func TestUpgradeAnswersOnlyAfterTheClaimIsSettled(t *testing.T) {
 		{name: "installed", body: good, retained: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t, func(o *Options) {
-				o.InstallRoot, o.Link = root, link
-				o.Restart = func(string, string) {}
-				if tc.opt != nil {
-					tc.opt(o)
-				}
-			})
+			g := &Gateway{o: Options{InstallRoot: root, Link: link, PTYD: 1,
+				Restart: func(string, string) {}, Logf: t.Logf}}
+			if tc.opt != nil {
+				tc.opt(&g.o)
+			}
+			if tc.code == CodeBusy && !g.BeginUpgrade() {
+				t.Fatal("local update could not claim the gateway")
+			}
 			sum := sha256.Sum256(tc.body)
 			srv, cli := net.Pipe()
 			defer cli.Close()
-			probe := &replyProbe{Conn: srv, g: e.g}
-			s := &stream{Conn: probe, r: bufio.NewReader(srv), g: e.g, device: "d"}
+			probe := &replyProbe{Conn: srv, g: g}
+			s := &stream{Conn: probe, r: bufio.NewReader(srv), g: g, device: "d"}
 			done := make(chan struct{})
 			go func() {
-				e.g.handleUpgrade(s, header{Op: "upgrade", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(tc.body))})
+				g.handleUpgrade(s, header{Op: "upgrade", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(tc.body))})
 				close(done)
 			}()
 			cli.SetDeadline(time.Now().Add(10 * time.Second))
@@ -271,8 +273,13 @@ func TestUpgradeAnswersOnlyAfterTheClaimIsSettled(t *testing.T) {
 			if len(probe.upgradingAt) != 1 || probe.upgradingAt[0] != tc.retained {
 				t.Fatalf("Upgrading() when the reply was written = %v, want [%v]", probe.upgradingAt, tc.retained)
 			}
-			if e.g.Upgrading() != tc.retained {
-				t.Fatalf("Upgrading() after the handler = %v, want %v", e.g.Upgrading(), tc.retained)
+			if tc.code != "" {
+				if _, err := os.Lstat(link); !os.IsNotExist(err) {
+					t.Fatalf("refusal switched link: %v", err)
+				}
+			}
+			if g.Upgrading() != tc.retained {
+				t.Fatalf("Upgrading() after the handler = %v, want %v", g.Upgrading(), tc.retained)
 			}
 		})
 	}

@@ -131,15 +131,14 @@ func legacySupervised(link string) bool {
 	return link != "" && filepath.Base(link) == binname.Legacy
 }
 
-// serveLayout is the layout upgrades install through. Under a 1.0.9
-// supervisor its link is the one that supervisor rolls back (see the list
-// above); otherwise the default one.
+// serveLayout follows the link the supervisor actually rolls back, including
+// custom links and the loomd link of a 1.0.9 supervisor.
 func serveLayout(link string) (install.Layout, error) {
 	l, err := install.DefaultLayout()
 	if err != nil {
 		return l, err
 	}
-	if legacySupervised(link) {
+	if link != "" {
 		l.Link = link
 	}
 	return l, nil

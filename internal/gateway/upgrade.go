@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"loom/internal/binname"
@@ -62,11 +63,7 @@ func (g *Gateway) handleUpgrade(s *stream, h header) {
 			return
 		}
 	}
-	g.mu.Lock()
-	busy := g.upgrading
-	g.upgrading = true
-	g.mu.Unlock()
-	if busy {
+	if !g.BeginUpgrade() {
 		s.fail(CodeBusy, "另一个升级正在进行")
 		return
 	}
@@ -77,9 +74,7 @@ func (g *Gateway) handleUpgrade(s *stream, h header) {
 		// The claim ends before the client hears the refusal: it retries the
 		// moment it reads the reply, and must not meet this upgrade's own
 		// busy flag.
-		g.mu.Lock()
-		g.upgrading = false
-		g.mu.Unlock()
+		g.CancelUpgrade()
 		refuseUpgrade(s, err)
 		return
 	}
@@ -216,9 +211,10 @@ func (g *Gateway) preflight(t preflight.Target, confirm string) error {
 	return nil
 }
 
-// Upgrading reports whether an upload or the restart after it is under way.
-func (g *Gateway) Upgrading() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.upgrading
-}
+// UpgradeGuard serializes local updates with gateway uploads through the
+// restart. A successful handover retains the claim until serve exits.
+type UpgradeGuard struct{ busy atomic.Bool }
+
+func (g *UpgradeGuard) BeginUpgrade() bool { return g.busy.CompareAndSwap(false, true) }
+func (g *UpgradeGuard) CancelUpgrade()     { g.busy.Store(false) }
+func (g *UpgradeGuard) Upgrading() bool    { return g.busy.Load() }

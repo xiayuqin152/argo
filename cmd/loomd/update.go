@@ -1,0 +1,381 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"loom/internal/binname"
+	"loom/internal/control"
+	"loom/internal/corerelease"
+	"loom/internal/gateway"
+	"loom/internal/install"
+	"loom/internal/preflight"
+	"loom/internal/supervise"
+)
+
+type updateVersion struct {
+	Version string `json:"version"`
+	Build   int    `json:"build"`
+	Commit  string `json:"commit"`
+}
+
+func versionOf(t preflight.Target) updateVersion {
+	return updateVersion{Version: t.Version, Build: t.Build, Commit: t.Commit}
+}
+
+type updateResult struct {
+	Status    string        `json:"status"`
+	Current   updateVersion `json:"current"`
+	Target    updateVersion `json:"target"`
+	SHA256    string        `json:"sha256"`
+	Link      string        `json:"link"`
+	Path      string        `json:"path,omitempty"`
+	Available bool          `json:"available"`
+	Restarted bool          `json:"restarted"`
+}
+
+func updateCommand(args []string, stdout io.Writer) error {
+	f := flag.NewFlagSet("argo update", flag.ContinueOnError)
+	if jsonWanted(args) {
+		// main emits the single JSON error, including for malformed flags.
+		f.SetOutput(io.Discard)
+	}
+	check := f.Bool("check", false, "check for an update without downloading or installing it")
+	asJSON := f.Bool("json", false, "print a machine-readable result")
+	var binary string
+	f.Func("binary", "trusted local Argo executable (offline)", func(path string) error {
+		if path == "" {
+			return errors.New("--binary 需要本机文件路径")
+		}
+		binary = path
+		return nil
+	})
+	if err := parseCommand(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return usageError(errors.New("usage: argo update [--check] [--binary PATH] [--json]"))
+	}
+	ctx, cancel := interruptible()
+	defer cancel()
+	result, err := updateArgo(ctx, binary, *check)
+	if err != nil {
+		return &control.Error{Msg: err.Error(), Code: control.CodeFailed, Err: err}
+	}
+	if *asJSON {
+		return json.NewEncoder(stdout).Encode(result)
+	}
+	switch result.Status {
+	case "current":
+		_, err = fmt.Fprintf(stdout, "Argo 已是最新版本 %s（build %d）\n", result.Target.Version, result.Target.Build)
+	case "available":
+		_, err = fmt.Fprintf(stdout, "Argo 可更新：%s（build %d）→ %s（build %d）\n", result.Current.Version, result.Current.Build, result.Target.Version, result.Target.Build)
+	case "installed":
+		_, err = fmt.Fprintf(stdout, "已安装 Argo %s（build %d）至 %s，服务未启动\n", result.Target.Version, result.Target.Build, result.Link)
+	case "restarted":
+		_, err = fmt.Fprintf(stdout, "Argo %s（build %d）已重启并通过首次健康检查，看护进程将继续监测崩溃并按需回退\n", result.Target.Version, result.Target.Build)
+	}
+	return err
+}
+
+func updateArgo(ctx context.Context, binary string, check bool) (updateResult, error) {
+	var result updateResult
+	if runtime.GOOS != "linux" {
+		return result, errors.New("argo update 仅支持 Linux")
+	}
+	if !check {
+		if err := requireFullTaskAutonomy("argo update"); err != nil {
+			return result, err
+		}
+	}
+	instance, err := inspectUpdateInstance()
+	if err != nil {
+		return result, err
+	}
+	result.Link = instance.Layout.Link
+	var release corerelease.Release
+	var target preflight.Target
+	if binary == "" {
+		query, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		release, err = corerelease.Latest(query)
+		if err != nil {
+			return result, err
+		}
+		result.Target = updateVersion{Version: release.Version, Build: release.Build, Commit: release.Commit}
+		result.SHA256, err = release.Digest()
+	} else {
+		// Never let exec.LookPath select a different command from PATH.
+		binary, err = filepath.Abs(binary)
+		if err != nil {
+			return result, err
+		}
+		if err := validateUpdateFile(binary); err != nil {
+			return result, err
+		}
+		result.SHA256, err = install.FileSHA(binary)
+	}
+	if err != nil {
+		return result, err
+	}
+	if err := instance.rejectRolledBack(result.SHA256); err != nil {
+		return result, err
+	}
+	if binary != "" {
+		target, err = probeUpdate(binary)
+		if err != nil {
+			return result, err
+		}
+		result.Target = versionOf(target)
+	}
+	if _, err := install.DirName(result.Target.Version, result.SHA256); err != nil {
+		return result, err
+	}
+	result.Current, err = instance.compare(result.Target)
+	if err != nil {
+		return result, err
+	}
+	if result.Target.Build == result.Current.Build {
+		result.Status = "current"
+		return result, nil
+	}
+	if check {
+		if binary != "" {
+			env, err := preflight.DefaultEnv()
+			if err != nil {
+				return result, err
+			}
+			if err := checkUpgrade(env, target, ""); err != nil {
+				return result, err
+			}
+		}
+		result.Status, result.Available = "available", true
+		return result, nil
+	}
+	if binary == "" {
+		// The version store, unlike /tmp, has to permit execution.
+		if err := os.MkdirAll(instance.Layout.Base, 0755); err != nil {
+			return result, err
+		}
+		dir, err := os.MkdirTemp(instance.Layout.Base, ".update-*")
+		if err != nil {
+			return result, err
+		}
+		defer os.RemoveAll(dir)
+		download, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+		binary, err = release.Download(download, dir, nil)
+		if err != nil {
+			return result, err
+		}
+		target, err = probeUpdate(binary)
+		if err != nil {
+			return result, err
+		}
+		if !result.Target.matches(versionOf(target)) {
+			return result, fmt.Errorf("下载的 Argo 版本、build 或 commit 与发布清单不符：%+v", versionOf(target))
+		}
+		result.Target = versionOf(target)
+	}
+	request := updateRequest{Instance: instance, Binary: binary, Target: result.Target, SHA256: result.SHA256}
+	if instance.PID == 0 {
+		result.Path, err = request.install(ctx, nil)
+	} else {
+		result.Path, err = request.restart(ctx)
+	}
+	if err != nil {
+		return result, err
+	}
+	result.Status = "installed"
+	if instance.PID != 0 {
+		result.Status, result.Restarted = "restarted", true
+	}
+	return result, nil
+}
+
+func validateUpdateFile(path string) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("更新请求必须使用本机文件的绝对路径")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return errors.New("--binary 必须是本机可执行的普通文件")
+	}
+	return nil
+}
+
+func probeUpdate(path string) (preflight.Target, error) {
+	t, err := preflight.Probe(path)
+	if err != nil {
+		return t, fmt.Errorf("%s 不是可运行的 Argo：%w", path, err)
+	}
+	if t.PTYD <= 0 || t.Build <= 0 || strings.TrimSpace(t.Commit) == "" {
+		return t, errors.New("更新目标必须声明有效的 ptyd、正数 build 和 commit")
+	}
+	return t, nil
+}
+
+// The release tag has a v prefix, while older servers report a plain
+// version and a short git commit. Make builds also use git --short.
+func (v updateVersion) matches(other updateVersion) bool {
+	return v.Build == other.Build && strings.TrimPrefix(v.Version, "v") == strings.TrimPrefix(other.Version, "v") &&
+		corerelease.SameCommit(v.Commit, other.Commit)
+}
+
+func (v updateVersion) allow(next updateVersion) error {
+	if next.Build < v.Build || corerelease.Older(next.Version, v.Version) {
+		return fmt.Errorf("拒绝降级 Argo %s（build %d）→ %s（build %d）", v.Version, v.Build, next.Version, next.Build)
+	}
+	if next.Build == v.Build && !v.matches(next) {
+		return fmt.Errorf("拒绝替换同一 build %d 的不同版本或 commit（%s %s → %s %s）", v.Build, v.Version, v.Commit, next.Version, next.Commit)
+	}
+	return nil
+}
+
+func (i updateInstance) rejectRolledBack(sha string) error {
+	history, err := supervise.LoadRolledBack(i.superviseDir())
+	if err != nil {
+		return err
+	}
+	for _, failed := range history {
+		if strings.EqualFold(failed.SHA256, sha) {
+			return errors.New(gateway.RolledBackRefusal(gateway.RolledBack{SHA256: sha, Reason: failed.Reason}))
+		}
+	}
+	return nil
+}
+
+// The invoking CLI, the installed link and a still-running serve can all
+// name different versions. None may authorize a downgrade over the others.
+func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
+	current := versionOf(localTarget())
+	if err := current.allow(next); err != nil {
+		return current, err
+	}
+	link := i.Layout.Link
+	if _, err := os.Lstat(link); errors.Is(err, os.ErrNotExist) {
+		// A stopped installation from before the rename may have only
+		// loomd. Respect its version without replacing a user's own loomd.
+		legacy := i.Layout.LegacyLink()
+		if legacy != "" && i.Layout.Manages(legacy) {
+			link = legacy
+		} else {
+			link = ""
+		}
+	} else if err != nil {
+		return current, err
+	}
+	if link != "" {
+		installed, err := installedVersion(link)
+		if err != nil {
+			return current, err
+		}
+		if err := installed.allow(next); err != nil {
+			return installed, err
+		}
+		current = installed
+	}
+	if i.PID != 0 && !sameFile(link, i.Exe) {
+		running, err := installedVersion(i.Exe)
+		if err != nil {
+			return current, err
+		}
+		return running, running.allow(next)
+	}
+	return current, nil
+}
+
+func installedVersion(path string) (updateVersion, error) {
+	if sameFile(path, "/proc/self/exe") {
+		return versionOf(localTarget()), nil
+	}
+	t, err := preflight.Probe(path)
+	if err != nil {
+		return updateVersion{}, fmt.Errorf("无法核验现有 Argo %s：%w", path, err)
+	}
+	if t.PTYD <= 0 || t.Build < 0 {
+		return updateVersion{}, fmt.Errorf("现有文件 %s 没有有效的 Argo 版本声明", path)
+	}
+	return versionOf(t), nil
+}
+
+type updateRequest struct {
+	Instance updateInstance
+	Binary   string
+	Target   updateVersion
+	SHA256   string
+}
+
+// Recheck the actual copy and the version floor under the store lock. A
+// request from a different CLI cannot substitute its own state declaration.
+func (r updateRequest) install(ctx context.Context, acknowledge func(string) error) (string, error) {
+	if err := validateUpdateFile(r.Binary); err != nil {
+		return "", err
+	}
+	prepared := false
+	dir, err := r.Instance.Layout.InstallChecked(r.Binary, r.Target.Version, r.SHA256, func(exe, savedPlain string) error {
+		if err := r.Instance.rejectRolledBack(r.SHA256); err != nil {
+			return err
+		}
+		t, err := probeUpdate(exe)
+		if err != nil {
+			return err
+		}
+		if versionOf(t) != r.Target {
+			return errors.New("安装文件与预检的 Argo 版本、build 或 commit 不符")
+		}
+		current, err := r.Instance.compare(r.Target)
+		if err != nil {
+			return err
+		}
+		if current.Build == r.Target.Build {
+			return errors.New("Argo 版本已改变，请重新检查")
+		}
+		if err := admitUpgrade(t, ""); err != nil {
+			return err
+		}
+		if acknowledge != nil {
+			if err := acknowledge(exe); err != nil {
+				return err
+			}
+		}
+		instance, err := inspectUpdateInstance()
+		if err != nil {
+			return err
+		}
+		if instance != r.Instance {
+			return errors.New("Argo 服务实例已改变，未切换版本")
+		}
+		if err := ctx.Err(); err != nil || instance.PID == 0 {
+			return err
+		}
+		prev := instance.Exe
+		if savedPlain != "" && sameFile(prev, instance.Layout.Link) {
+			prev = savedPlain
+		}
+		if err := prepareUpgrade(exe, prev, ""); err != nil {
+			return err
+		}
+		prepared = true
+		return nil
+	})
+	if err != nil {
+		if prepared {
+			err = errors.Join(err, os.Remove(supervise.UpgradeFile(r.Instance.superviseDir())))
+		}
+		return "", err
+	}
+	return filepath.Join(dir, binname.Name), nil
+}

@@ -155,7 +155,7 @@ func hcStatusCommand(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func requireFullTaskAutonomyForHC(action string) error {
+func requireFullTaskAutonomy(action string) error {
 	level, from, err := providers.TaskCapOf(os.Getpid(), os.Getenv("LOOM_TASK_ID"))
 	if err != nil {
 		return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
@@ -183,7 +183,7 @@ func hcUpdateCommand(args []string, stdout io.Writer) error {
 	if strings.TrimSpace(*version) != "" && strings.TrimSpace(*from) != "" {
 		return usageError(errors.New("cannot specify both --version and --from"))
 	}
-	if err := requireFullTaskAutonomyForHC("argo hc update"); err != nil {
+	if err := requireFullTaskAutonomy("argo hc update"); err != nil {
 		return err
 	}
 
@@ -220,7 +220,7 @@ func hcRestartCommand(args []string, stdout io.Writer) error {
 	if f.NArg() != 0 {
 		return usageError(errors.New("usage: argo hc restart [--json]"))
 	}
-	if err := requireFullTaskAutonomyForHC("argo hc restart"); err != nil {
+	if err := requireFullTaskAutonomy("argo hc restart"); err != nil {
 		return err
 	}
 

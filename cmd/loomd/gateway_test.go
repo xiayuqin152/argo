@@ -542,3 +542,36 @@ func TestAutostartCrontabFromEmpty(t *testing.T) {
 		t.Fatal("bad argument accepted")
 	}
 }
+
+func TestAutostartQuotesExecutableWithSpaces(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, backend := range []string{"systemd", "crontab"} {
+		t.Run(backend, func(t *testing.T) {
+			dir := fakeTools(t, backend == "systemd", true)
+			home := filepath.Join(dir, "home with spaces")
+			t.Setenv("HOME", home)
+			exe := filepath.Join(home, ".local", "bin", "argo")
+			if err := os.MkdirAll(filepath.Dir(exe), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := autostartCommand([]string{"enable"}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "crontab")
+			want := fmt.Sprintf("@reboot %q serve --daemon >/dev/null 2>&1 %s\n", exe, cronMarker)
+			if backend == "systemd" {
+				path = filepath.Join(dir, "config", "systemd", "user", unitName)
+				want = fmt.Sprintf("ExecStart=%q serve --daemon\n", exe)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || !strings.Contains(string(data), want) {
+				t.Fatalf("want %q in %s: %v\n%s", want, path, err, data)
+			}
+		})
+	}
+}

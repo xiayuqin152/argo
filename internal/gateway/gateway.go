@@ -105,11 +105,11 @@ type Gateway struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 
-	mu        sync.Mutex
-	streams   map[*stream]struct{}
-	controls  []*session
-	pending   map[string]*pendingStream
-	upgrading bool
+	mu       sync.Mutex
+	streams  map[*stream]struct{}
+	controls []*session
+	pending  map[string]*pendingStream
+	UpgradeGuard
 }
 
 // New loads (or creates) the certificate in o.Dir. It does not listen yet.

@@ -173,14 +173,24 @@ func supervisorHealth(v superviseFlagValues, token string) func(context.Context,
 // upgradeExit hands an upgrade to the supervisor: serve records the new
 // binary and exits with ExitUpgrade instead of exec'ing it itself, so a
 // binary that does not come up is rolled back.
-func upgradeExit(exe, confirm string) error {
+func upgradeExit(r *restartServe) error {
+	if !r.prepared {
+		prev := procid.ImagePath(os.Getpid())
+		if prev == "" {
+			prev, _ = paths.Executable()
+		}
+		if err := prepareUpgrade(r.exe, prev, r.confirm); err != nil {
+			return err
+		}
+	}
+	os.Exit(supervise.ExitUpgrade)
+	return nil
+}
+
+func prepareUpgrade(exe, prev, confirm string) error {
 	dir, err := superviseDir()
 	if err != nil {
 		return err
-	}
-	prev := procid.ImagePath(os.Getpid())
-	if prev == "" {
-		prev, _ = paths.Executable()
 	}
 	if prev != "" && filepath.Clean(prev) == filepath.Clean(exe) {
 		prev = ""
@@ -188,7 +198,6 @@ func upgradeExit(exe, confirm string) error {
 	if err := supervise.WriteUpgrade(dir, supervise.Upgrade{Exe: exe, Previous: prev, At: time.Now().UTC(), Confirm: confirm}); err != nil {
 		return fmt.Errorf("记录升级失败：%w", err)
 	}
-	os.Exit(supervise.ExitUpgrade)
 	return nil
 }
 

@@ -104,6 +104,9 @@ func DirName(version, sha string) (string, error) {
 	if len(sha) != 64 {
 		return "", errors.New("内部错误：sha256 长度不对")
 	}
+	if _, err := hex.DecodeString(sha); err != nil {
+		return "", fmt.Errorf("无效的 sha256：%w", err)
+	}
 	return version + "-" + sha[:8], nil
 }
 
@@ -111,10 +114,18 @@ func DirName(version, sha string) (string, error) {
 // Pruning is conservative: an unowned link, mixed HOME/XDG context or inability
 // to identify running versions leaves old versions in place, with a diagnostic.
 func (l Layout) Install(src, version string) (string, error) {
-	sha, err := fileSHA(src)
+	sha, err := FileSHA(src)
 	if err != nil {
 		return "", err
 	}
+	return l.InstallChecked(src, version, sha, nil)
+}
+
+// InstallChecked pins the copy to sha. A self-update checks the verified
+// executable and the current installation under the same lock as Switch.
+// savedPlain is the rollback path of a plain-file install, if any.
+// Refusal leaves Link, its aliases and all previous versions untouched.
+func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPlain string) error) (string, error) {
 	name, err := DirName(version, sha)
 	if err != nil {
 		return "", err
@@ -128,16 +139,28 @@ func (l Layout) Install(src, version string) (string, error) {
 	defer unlock()
 	dir := filepath.Join(l.Base, name)
 	bin := filepath.Join(dir, binname.Name)
-	if got, err := fileSHA(bin); err != nil || got != sha {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return "", err
-		}
-		if err := copyAtomic(src, bin, sha); err != nil {
-			return "", err
-		}
-	}
-	prev, err := l.Switch(bin)
+	created, err := ensureVersionDir(dir)
 	if err != nil {
+		return "", err
+	}
+	exists, err := existingVersion(bin, sha)
+	if err == nil && !exists {
+		err = copyAtomic(src, bin, sha)
+	}
+	if err != nil {
+		if created {
+			_ = os.Remove(dir)
+		}
+		return "", err
+	}
+	prev, err := l.switchChecked(bin, check)
+	if err != nil {
+		if !exists {
+			_ = os.Remove(bin)
+		}
+		if created {
+			_ = os.Remove(dir)
+		}
 		return "", err
 	}
 	if prev == "" {
@@ -152,6 +175,43 @@ func (l Layout) Install(src, version string) (string, error) {
 		fmt.Fprintf(os.Stderr, "argo: skipping version pruning: %v\n", err)
 	}
 	return dir, nil
+}
+
+func ensureVersionDir(dir string) (created bool, err error) {
+	if err := os.Mkdir(dir, 0755); !errors.Is(err, os.ErrExist) {
+		return err == nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("版本目录 %s 不是普通目录", dir)
+	}
+	return false, nil
+}
+
+// Directory names only contain eight digest digits. Never replace another
+// executable on that evidence alone, including a saved plain-file install.
+func existingVersion(bin, sha string) (bool, error) {
+	info, err := os.Lstat(bin)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s 不是普通文件", bin)
+	}
+	got, err := FileSHA(bin)
+	if err != nil {
+		return false, err
+	}
+	if got != sha {
+		return false, fmt.Errorf("已有版本 %s 的 sha256 不符，拒绝覆盖", bin)
+	}
+	return true, nil
 }
 
 // lockStore takes the store's cross-process install lock.
@@ -190,12 +250,16 @@ func (l Layout) Adopt(exe string) error {
 		return err
 	}
 	defer unlock()
-	sha, err := fileSHA(exe)
+	sha, err := FileSHA(exe)
 	if err != nil {
 		return err
 	}
 	bin := filepath.Join(filepath.Dir(exe), binname.Name)
-	if got, err := fileSHA(bin); err != nil || got != sha {
+	exists, err := existingVersion(bin, sha)
+	if err != nil {
+		return err
+	}
+	if !exists {
 		if err := copyAtomic(exe, bin, sha); err != nil {
 			return err
 		}
@@ -213,35 +277,72 @@ func (l Layout) Adopt(exe string) error {
 // a concurrent `argo …` sees the old or the new binary, never neither).
 // It returns the version directory the link pointed into before, if any.
 func (l Layout) Switch(target string) (string, error) {
+	return l.switchChecked(target, nil)
+}
+
+func (l Layout) switchChecked(target string, check func(exe, savedPlain string) error) (string, error) {
 	prev := ""
+	var savedBin string
 	if old, err := os.Readlink(l.Link); err == nil {
 		if !filepath.IsAbs(old) {
 			old = filepath.Join(filepath.Dir(l.Link), old)
 		}
 		prev = l.versionDir(old)
 	}
-	if err := os.MkdirAll(filepath.Dir(l.Link), 0755); err != nil {
-		return "", err
-	}
 	// Preserve the existing plain-file install under the same store lock as
 	// versioned installs. Moving its inode also updates a running process's
 	// executable path, so the supervisor can still name it for rollback.
 	if info, err := os.Lstat(l.Link); err == nil && info.Mode().IsRegular() {
-		sha, err := fileSHA(l.Link)
+		sha, err := FileSHA(l.Link)
 		if err != nil {
 			return "", err
 		}
 		saved := filepath.Join(l.Base, "previous-"+sha[:8])
-		if err := os.MkdirAll(saved, 0755); err != nil {
+		savedBin = filepath.Join(saved, binname.Name)
+		created, err := ensureVersionDir(saved)
+		if err != nil {
 			return "", err
 		}
-		if err := os.Rename(l.Link, filepath.Join(saved, binname.Name)); err != nil {
+		if created {
+			// Remove only an empty directory left by a refusal.
+			defer os.Remove(saved)
+		}
+		exists, err := existingVersion(savedBin, sha)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			// The bytes match, but overwriting an executing inode would
+			// orphan its process and break a later rollback.
+			release, inUse, err := protectVersion(saved)
+			if err != nil {
+				return "", err
+			}
+			if inUse {
+				return "", fmt.Errorf("旧版本 %s 仍在运行，拒绝覆盖", savedBin)
+			}
+			defer release()
+		}
+	}
+	if check != nil {
+		if err := check(target, savedBin); err != nil {
+			return "", err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(l.Link), 0755); err != nil {
+		return "", err
+	}
+	if savedBin != "" {
+		if err := os.Rename(l.Link, savedBin); err != nil {
 			return "", err
 		}
 		// A plain file was not an owned version link before the switch.
 		// Saving it for rollback must not grant permission to prune Base.
 	}
 	if err := symlinkAtomic(target, l.Link); err != nil {
+		if savedBin != "" {
+			err = errors.Join(err, os.Rename(savedBin, l.Link))
+		}
 		return "", err
 	}
 	return prev, nil
@@ -260,7 +361,8 @@ func symlinkAtomic(target, link string) error {
 	return nil
 }
 
-func fileSHA(path string) (string, error) {
+// FileSHA returns the lowercase SHA-256 used by the version store.
+func FileSHA(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -289,7 +391,7 @@ func copyAtomic(src, dest, sha string) error {
 		err = cerr
 	}
 	if err == nil {
-		if got, herr := fileSHA(tmp); herr != nil || got != sha {
+		if got, herr := FileSHA(tmp); herr != nil || got != sha {
 			err = errors.New("复制后的 argo 校验不一致")
 		}
 	}

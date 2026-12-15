@@ -97,6 +97,9 @@ Usage:
   argo version [--json]
                        print the version; --json prints {"version","commit","ptyd","build"}
                        plus the state versions and ptyd protocols this build reads
+  argo update [--check] [--binary PATH] [--json]
+                       update Argo on Linux from GitHub or a trusted local executable;
+                       --check writes nothing; supervised updates keep terminals running
   argo rg install [--tarball PATH] [--progress] | argo rg status
                        install the pinned ripgrep to ~/.local/bin/rg
   argo uninstall [--dry-run]
@@ -230,6 +233,8 @@ func run(args []string) error {
 		return nil
 	case "version", "--version":
 		return versionCommand(args[1:], os.Stdout)
+	case "update":
+		return updateCommand(args[1:], os.Stdout)
 	case "rg":
 		return rgCommand(args[1:], os.Stdout)
 	case "hc":

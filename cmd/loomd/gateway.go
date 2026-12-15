@@ -81,7 +81,10 @@ func startGateway(ctl *control.Server, port int, token string, layout install.La
 
 // restartServe is returned by serve after an upgrade: serveCommand execs
 // the new binary with the same arguments in the same process.
-type restartServe struct{ exe, confirm string }
+type restartServe struct {
+	exe, confirm string
+	prepared     bool // local update already wrote upgrade.json before switching Link
+}
 
 func (r *restartServe) Error() string { return "restart with " + r.exe }
 
@@ -274,7 +277,7 @@ const (
 	legacyUnitName   = binname.Legacy + ".service"
 	cronMarker       = "# argo-autostart"
 	legacyCronMarker = "# loom-autostart"
-	safePathPat      = `^[A-Za-z0-9/._+-]+$`
+	safePathPat      = `^[A-Za-z0-9/._+ -]+$`
 )
 
 var safePath = regexp.MustCompile(safePathPat)
@@ -291,7 +294,7 @@ func autostartExe() (string, error) {
 		}
 	}
 	if !safePath.MatchString(exe) {
-		return "", fmt.Errorf("argo 路径 %q 含空格或特殊字符，无法写入自启动配置", exe)
+		return "", fmt.Errorf("argo 路径 %q 含有不支持的字符，无法写入自启动配置", exe)
 	}
 	return exe, nil
 }
@@ -382,6 +385,11 @@ func autostartEnable(out io.Writer) error {
 	exe, err := autostartExe()
 	if err != nil {
 		return err
+	}
+	// The path allowlist excludes characters that need escaping in either
+	// systemd's ExecStart syntax or the shell that cron uses.
+	if strings.Contains(exe, " ") {
+		exe = strconv.Quote(exe)
 	}
 	if systemdUsable() {
 		path, err := unitPath()

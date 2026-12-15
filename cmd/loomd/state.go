@@ -184,11 +184,7 @@ func admitUpgrade(t preflight.Target, confirm string) error {
 	if err != nil {
 		return err
 	}
-	r, err := preflight.Check(e, t)
-	if err != nil {
-		return fmt.Errorf("升级预检失败：%w", err)
-	}
-	if err := r.Err(t, confirm); err != nil {
+	if err := checkUpgrade(e, t, confirm); err != nil {
 		return err
 	}
 	if _, err := statefile.TakeSnapshot(e.Dirs, statefile.ReasonPreUpgrade, buildLabel()+"→"+t.Version+"-"+t.Commit, false); err != nil {
@@ -262,9 +258,13 @@ func handoverPreflight(exe, confirm string) error {
 	if err != nil {
 		return err
 	}
+	return checkUpgrade(e, t, confirm)
+}
+
+func checkUpgrade(e preflight.Env, t preflight.Target, confirm string) error {
 	r, err := preflight.Check(e, t)
 	if err != nil {
-		return err
+		return fmt.Errorf("升级预检失败：%w", err)
 	}
 	return r.Err(t, confirm)
 }
