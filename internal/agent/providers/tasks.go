@@ -388,6 +388,11 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 	if err == nil && t.ID != filepath.Base(filepath.Dir(path)) {
 		err = errTaskIDMismatch
 	}
+	if err == nil && t.Coordination != nil && slices.ContainsFunc(t.Coordination.Messages, func(m TaskMessage) bool {
+		return m.Kind == "question" && m.Question == nil
+	}) {
+		err = errors.New("任务提问缺少问题内容")
+	}
 	if err != nil {
 		return TaskMeta{}, doc, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
 	}

@@ -18,6 +18,7 @@ type taskHistoryRow struct {
 	ID          string    `json:"id"`
 	TaskID      string    `json:"taskID"`
 	Name        string    `json:"name"`
+	Team        string    `json:"team,omitempty"`
 	Run         string    `json:"run,omitempty"`
 	CLI         string    `json:"cli"`
 	Model       string    `json:"model,omitempty"`
@@ -106,6 +107,12 @@ func (s *Server) taskHistory(w http.ResponseWriter, r *http.Request, ws workspac
 	seen := make(map[string]int)
 	before := params.Get("before")
 	for _, t := range ordered {
+		// A later round or a status change can hide the cursor row between
+		// pages. Its chronological position still bounds the next page.
+		afterCursor := before == ""
+		if t.ID == before {
+			before = ""
+		}
 		id := providers.FamilyID(*t)
 		round := counts[id] - seen[id]
 		seen[id]++
@@ -127,10 +134,7 @@ func (s *Server) taskHistory(w http.ResponseWriter, r *http.Request, ws workspac
 			}
 		}
 		page.Total++
-		if before != "" {
-			if before == t.ID {
-				before = ""
-			}
+		if !afterCursor {
 			continue
 		}
 		if len(page.Rows) == pageSize {
@@ -138,7 +142,7 @@ func (s *Server) taskHistory(w http.ResponseWriter, r *http.Request, ws workspac
 			continue
 		}
 		page.Rows = append(page.Rows, taskHistoryRow{
-			ID: t.ID, TaskID: id, Name: t.Name, Run: t.Run, CLI: t.CLI, Model: t.Model, State: t.Status, Outcome: t.Outcome, Created: t.Created,
+			ID: t.ID, TaskID: id, Name: t.Name, Team: t.Team, Run: t.Run, CLI: t.CLI, Model: t.Model, State: t.Status, Outcome: t.Outcome, Created: t.Created,
 			Round: round, Rounds: counts[id], Summary: model.OneLine(reportSearchSnippet(summary, at)), AutoNext: t.AutoNext, AutoPending: t.AutoPending,
 		})
 	}

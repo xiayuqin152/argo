@@ -24,7 +24,7 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 	now := time.Now().UTC().Add(-48 * time.Hour)
 	save := func(id, family, dir, summary string, n int) {
 		at := now.Add(time.Duration(n) * time.Minute)
-		protocolTaskFixture(t, providers.TaskMeta{ID: id, TaskID: family, Name: "构建 " + id, Run: "parent", CLI: "Codex", Model: "test-model", ProtocolVersion: providers.TaskProtocolVersion, Workdir: dir, Created: at, Finished: &at, Status: providers.TaskDone, Report: &providers.TaskReport{Status: "done", Summary: summary, Verified: []providers.VerifiedStep{{Cmd: "make", OK: true}}}, Coordination: &providers.TaskCoordination{NativeComplete: true}}, "")
+		protocolTaskFixture(t, providers.TaskMeta{ID: id, TaskID: family, Name: "构建 " + id, Team: "nightly", Run: "parent", CLI: "Codex", Model: "test-model", ProtocolVersion: providers.TaskProtocolVersion, Workdir: dir, Created: at, Finished: &at, Status: providers.TaskDone, Report: &providers.TaskReport{Status: "done", Summary: summary, Verified: []providers.VerifiedStep{{Cmd: "make", OK: true}}}, Coordination: &providers.TaskCoordination{NativeComplete: true}}, "")
 	}
 	save("old", "group", root, strings.Repeat("复", 200)+"独有的旧结果", 0)
 	save("new", "group", root, "换用新包", 1)
@@ -49,7 +49,8 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 	if len(page.Rows) != 50 || page.Total != 52 || page.Next != "row-01" || page.Unreadable != 1 {
 		t.Fatalf("first len=%d total=%d next=%q unreadable=%d", len(page.Rows), page.Total, page.Next, page.Unreadable)
 	}
-	page = get("&before=" + page.Next)
+	before := page.Next
+	page = get("&before=" + before)
 	if len(page.Rows) != 2 || page.Next != "" || page.Rows[0].ID != "row-00" || page.Rows[1].ID != "new" || page.Rows[1].Rounds != 2 {
 		t.Fatalf("last page: %+v", page)
 	}
@@ -70,5 +71,24 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 		if rec := e.do(http.MethodGet, path+query, nil, bearer); rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d", query, rec.Code)
 		}
+	}
+
+	if page := get("&q=nightly"); page.Total != 53 || page.Rows[0].Team != "nightly" {
+		t.Fatalf("team search: %d rows", page.Total)
+	}
+	save("successor", before, root, "本族的新一轮", 4)
+	page = get("&before=" + before)
+	if page.Total != 52 || page.Next != "" || len(page.Rows) != 2 || page.Rows[0].ID != "row-00" || page.Rows[1].ID != "new" {
+		t.Fatalf("page after a new round supersedes the cursor: %+v", page)
+	}
+
+	protocolTaskFixture(t, providers.TaskMeta{
+		ID: "bad-question", TaskID: "group", Workdir: root, Created: now.Add(5 * time.Minute),
+		Status: providers.TaskDone, ProtocolVersion: providers.TaskProtocolVersion,
+		Coordination: &providers.TaskCoordination{Messages: []providers.TaskMessage{{TaskFrame: providers.TaskFrame{Kind: "question"}}}},
+	}, "")
+	page = get("&family=group")
+	if page.Total != 2 || page.Unreadable != 2 || len(page.Rows) != 2 || page.Rows[0].ID != "new" || page.Rows[0].Rounds != 2 {
+		t.Fatalf("family with a damaged question: %+v", page)
 	}
 }
