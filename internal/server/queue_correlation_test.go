@@ -248,3 +248,36 @@ func TestQueueSubmitMatchesOwnTurnWithoutPreciseTimestamps(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueLegacyCodexCompletion(t *testing.T) {
+	const mine = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"查看附件"}]}}` + "\n"
+	const other = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"另一个问题"}]}}` + "\n"
+	const start = `{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}` + "\n"
+	const end = `{"type":"event_msg","payload":{"type":"task_complete"}}` + "\n"
+	const taggedEnd = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t"}}` + "\n"
+	for _, tc := range []struct {
+		name, records  string
+		previous, want bool
+	}{
+		{"untagged", mine + end, false, true},
+		{"other prompt", other + end, false, false},
+		{"new prompt before end", mine + other + end, false, false},
+		{"cross turn", mine + start + end, false, false},
+		{"tagged end", mine + taggedEnd, false, false},
+		{"untagged end of tagged turn", start + mine + end, false, false},
+		{"same text from previous write", mine + end, true, false},
+		{"repeat", mine + end + mine + end, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, m, _ := openingQueueFixture(t)
+			in := queueInputOf(m, "查看附件")
+			if tc.previous {
+				in.Previous = []int64{in.Offset}
+			}
+			appendQueueTranscript(t, m.Transcript, tc.records)
+			if got := in.codexSubmitEnded(); got != tc.want {
+				t.Fatalf("settled=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}

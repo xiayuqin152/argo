@@ -86,7 +86,7 @@ func (in queueInput) codexSubmitEnded() bool {
 		return false
 	}
 	var active, matched string
-	var ended bool
+	var ended, legacyPrompt bool
 	start := in.Offset
 	if len(in.Previous) > 0 {
 		start = in.Previous[0]
@@ -95,8 +95,9 @@ func (in queueInput) codexSubmitEnded() bool {
 	_, err := providers.ScanCodexQueueEvents(in.Path, start, func(e providers.CodexQueueEvent) bool {
 		switch e.Kind {
 		case "start":
-			active = e.Turn
+			active, legacyPrompt = e.Turn, false
 		case "response", "prompt":
+			legacyPrompt = false
 			if queuePromptKey(e.Text) != in.Key || echoes.take(e) || e.Offset < in.Offset {
 				return false
 			}
@@ -107,10 +108,14 @@ func (in queueInput) codexSubmitEnded() bool {
 			if matched == "" && turn != "" && (active == "" || active == turn) {
 				matched = turn
 			}
+			// Older transcripts omit turn IDs entirely. Only the matching
+			// user record immediately preceding an untagged end can settle it.
+			legacyPrompt = matched == "" && active == "" && turn == ""
 		case "complete", "abort":
-			if e.Turn != "" && e.Turn == matched {
+			if e.Turn == matched && (matched != "" || legacyPrompt) {
 				ended = true
 			}
+			legacyPrompt = false
 			if e.Turn == active {
 				active = ""
 			}
