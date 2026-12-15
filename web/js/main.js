@@ -1284,7 +1284,14 @@ let authShown = false;
 function showAuth() {
   if (authShown) return;
   authShown = true;
-  modal({ title: '需要访问口令', center: true, body: h('div', h('p', '这个页面需要 Argo 的访问口令。在远程上执行 argo token，然后用 http://127.0.0.1:<端口>/?t=<口令> 打开。'), h('p.hint', 'Mac 版 Argo 会自动完成这一步。')), buttons: [{ label: '知道了', value: true, primary: true }] }).then(() => { authShown = false; });
+  const body = inNativeShell()
+    ? h('p', '连接已失效。请从 Argo 重新打开这个窗口，应用会自动完成授权。')
+    : h('div',
+      h('p', '在运行 Argo 服务的机器上，用启动服务的用户执行 ', h('code', 'argo token'), '。'),
+      h('p', '把下面地址中的 <口令> 换成命令输出，再在浏览器里打开。'),
+      h('code', location.origin + '/?t=<口令>'));
+  modal({ title: '需要访问口令', center: true, body, buttons: [{ label: '知道了', value: true, primary: true }] })
+    .then(() => { authShown = false; });
 }
 
 function toggleCode(force) {

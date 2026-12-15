@@ -53,11 +53,11 @@ non-UTF-8/NUL text are rejected. Reports are text, without an extension restrict
 Missing declarations, unsafe paths and unreadable files are errors, never a
 fallback to `task diff` or a transcript search. Plain `task read` is unchanged.
 
-Argo is a Mac app for working on a remote dev machine: a multi-repo explorer,
-editor, global search, split terminals and the agent team, in one window.
-`argo` runs on the dev machine; the Mac app (or a browser) talks to it over
-an SSH tunnel. This file is the contract between the daemon, the web UI and
-the Mac shell. Change it here first.
+Argo brings local and remote workspaces, terminals, code and conversations
+into one window. The Mac app runs its own local service and connects to remote
+services through a paired TLS gateway, directly or over Tailcat. Each Linux
+host installs and updates its own runtime. This document describes the API
+shared by the daemon, web UI and Mac app.
 
 ## Table of Contents
 
@@ -135,7 +135,9 @@ only an explicitly plain ptyd terminal is treated as a user call.
 
 ## Transport and auth
 
-- `argo serve [--port 3430] [--token-file PATH]` listens on 127.0.0.1 only.
+- `argo serve [--port 3430] [--token-file PATH] [--local]` binds HTTP to
+  127.0.0.1. The default mode also starts the TLS gateway on `gateway.listen`
+  (default `0.0.0.0:6779`). Local mode skips the gateway and Tailcat.
 - Token: 64 hex chars in `~/.local/state/loom/token` (0600, created on first
   start; refuse to start if the file is group/world readable). Every request
   needs `Authorization: Bearer <token>`, or the `loom_<port>` cookie set by
@@ -190,7 +192,7 @@ only an explicitly plain ptyd terminal is treated as a user call.
   back a table the other changed. WebSockets a session opened are closed
   within a second of the session ending (revoked, expired, evicted); Bearer
   WebSockets are not affected.
-- `argo token` prints the token (the Mac shell reads it over SSH).
+- `argo token` prints the local token. The Mac app uses the paired gateway for remote access.
   `argo token --revoke-sessions` ends every browser session; a running serve
   sees the rewritten file on its next request and closes those sessions'
   WebSockets.
@@ -1072,7 +1074,7 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
 用户追加：以 herdr 为主体（终端在左），右边是 VS Code（文件树 + 编辑器）；
 引入 Orca 的工作区概念（一个需求一个工作区，可给每个仓库开 worktree）；
 左右要联动（Trae 那种：编辑器里复制或选中代码，Agent 窗口里直接得到带文件和行号的引用）；
-必须支持远程；对齐 Orca：关掉 app、断开 SSH、重启或升级 Argo 都不影响正在跑的终端和 Agent。
+关闭客户端、网关断开或重启页面服务时，ptyd 继续持有终端和 Agent。
 以下条目与上文冲突时以本节为准。
 
 ## 布局（网页）
@@ -1133,15 +1135,14 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
 
 - `argo serve --daemon`：已在跑（端口上 `/api/health` 能用口令访问）就直接退出 0；否则
   `setsid` 脱离会话、标准输入输出改到 `~/.local/state/loom/loomd.log`、写 `loomd.pid` 并 flock，
-  父进程等到健康检查通过后退出。这样从 `ssh host argo serve --daemon` 启动时 ssh 能立即返回，
-  SSH 断开不影响 Argo。
+  父进程等到健康检查通过后退出，关闭启动它的终端也能继续运行。
 - 对齐 Orca：终端由一个独立、长期运行的终端守护进程 `argo ptyd` 持有（Orca 的
   `daemon-entry.js --socket` 同款做法），`argo serve` 只是它的客户端。ptyd 用 setsid 脱离，
   持有全部 PTY、子进程和每个终端 1 MiB 回放缓冲，在 `~/.local/state/loom/ptyd-v1.sock`
   （目录 0700，socket 0600，只接受同 uid，检查 SO_PEERCRED）上服务，
   `argo serve` 启动时连接已有的 ptyd，没有就拉起；socket 名带协议版本，升级 Argo
   时只要协议版本不变就复用正在跑的 ptyd，终端不受影响（协议版本变化属于破坏性升级，要在发布说明里写明）。
-  因此关闭 Mac app、断开 SSH、重启或升级 `argo serve` 都不会结束终端和 Agent；只有
+  因此关闭 Mac app、网关断开、重启或升级 `argo serve` 都不会结束终端和 Agent；只有
   `DELETE /api/terminals/{id}`（关闭该终端标签）或进程自己退出才结束。普通终端的子进程退出后，ptyd
   保留退出码和最后画面，直到终端被删除。托管 Agent 的 CLI 自行退出（正常或非零）时，`_agent`
   先照常写入 runtime 的退出码和结束原因，再通过独立的 `release-agent-safe` 操作由 ptyd 核实 wrapper 身份，
@@ -1160,8 +1161,7 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
   `argo status --json` 的 `ptyd` 对象除 `running`、`verified`、`pid` 外，还通过 `terminals`、`alive`
   分别给出终端总数和存活数；两个计数与 PID 来自同一次列表握手。ptyd 未运行或不可达时计数为 0，
   不影响其它状态输出。
-- 远程：Mac 壳通过 SSH 隧道连接任意已保存主机；浏览器访问时用户自己 `ssh -L 3430:127.0.0.1:3430 host`
-  后打开 `http://127.0.0.1:3430/?t=<token>`。
+- Mac 通过已配对的 TLS 网关访问远程主机。主机本地的浏览器可以使用 `http://127.0.0.1:3430/`。
 
 ## 网页命令 id 增补
 
@@ -1336,7 +1336,7 @@ agentdesk 时期的 `AGENTDESK_RUN_ID` 改为 `LOOM_RUN_ID`；观察插件名 `l
 
 Linux 服务由主机用户自行管理。Mac 通过配对后的网关连接，版本协商不改写远程文件。命令示例及旧版迁移请看 [连接远程](../README.md#连接远程)。
 
-- 首次安装使用同一条 Release 的 `argo-install.sh` 和 `argo-linux-amd64` 或 `argo-linux-arm64`。脚本核对内置 SHA-256，再由 `setup` 安装、设置自启动并打印配对码。离线时使用 `sh argo-install.sh --binary PATH`。已有安装使用 `argo pair`。
+- 首次安装使用同一条 Release 的 `argo-install.sh` 和 `argo-linux-amd64` 或 `argo-linux-arm64`。脚本接受 `--proxy URL` 用于首次下载。它核对内置 SHA-256，再由 `setup` 安装、保存显式代理、设置自启动并打印配对码。离线时使用 `sh argo-install.sh --binary PATH`。已有安装使用 `argo pair`。
 - `argo version --json` 输出当前可执行文件的版本、提交、build 和 ptyd 协议等信息。服务的运行状态以 `argo status` 为准。
 - `argo update [--check] [--binary PATH] [--json]` 在 Linux 服务所在主机运行。在线检查读取 `argo-linux.json`，按架构选择摘要。安装时核验程序的摘要、版本、build 与提交。`--check` 不安装或重启。离线模式会运行给定的程序，必须先核实来源与摘要。
 - JSON 结果含 `status`、`current`、`target`、`sha256`、`link`、`available` 和 `restarted`。安装后的路径见可选字段 `path`。更新前须通过实例、版本、状态格式和终端接管检查。看护进程继续监测启动失败并按需回退。
@@ -1533,7 +1533,7 @@ Argo 也要嵌入浏览器；大部分 Agent 跑在开发机上，需要 compute
 - **终端渲染**：xterm 用 WebGL 渲染器（@xterm/addon-webgl，WKWebView 支持 WebGL2；上下文丢失时退回 DOM 渲染器）；
   不可见的终端不渲染（容器 display:none，xterm 自己的 IntersectionObserver 会暂停）；scrollback 默认 5000 行。
 - **输出洪泛**：ptyd/argo 把 PTY 输出按 ≤8 ms 或 ≤64 KiB 合帧再发；页面用 xterm `write(data, callback)` 做水位控制
-  （未处理字节 > 1 MiB 时暂停读这个终端的 socket，降到 256 KiB 再恢复），让背压沿 WebSocket/SSH 传回 ptyd，
+  （未处理字节 > 1 MiB 时暂停读这个终端的 socket，降到 256 KiB 再恢复），让背压沿 WebSocket 与网关传回 ptyd，
   ptyd 的 1 MiB 环形缓冲兜底。`cat` 一个 50 MB 文件时界面仍可操作（主线程单次长任务 < 100 ms）。
 - **切换上下文**：当前工作区所有终端的 xterm 实例和 socket 保持；切到别的工作区时释放上一个工作区的 xterm（回来时回放）。
   同工作区内切换上下文 < 100 ms（不重建终端，不重载 VS Code）。避免 Orca 那种「切回去重放上千行卡顿」：回放只发生在
@@ -1543,7 +1543,7 @@ Argo 也要嵌入浏览器；大部分 Agent 跑在开发机上，需要 compute
   尊重 prefers-reduced-motion。
 - **Agent 事件**：events 推送后 200 ms 防抖再拉快照，只重绘变化的卡片/行。
 - **浏览器窗格**（方案定后适用）：帧确认后再发下一帧；解码用 `createImageBitmap`；窗格不可见时停止 screencast。
-- **Mac 壳**：不在主线程做同步 IO（ssh、文件、端口探测都在后台队列）；隧道断开重连期间不重载页面。
+- Mac 壳在后台队列处理网关连接、文件和端口探测。网关重连期间保留页面。
 - 测量：e2e 里用 CDP `Performance.getMetrics` 和长任务（PerformanceObserver longtask）记录：空闲 30 秒 CPU、洪泛期间最长任务、
   上下文切换耗时、每个 VS Code iframe 的 JS 堆。交付说明里列出数字；Mac 上 WKWebView 的真实数字由用户在 Mac 上测一次。
 
@@ -1604,14 +1604,10 @@ Argo 也要嵌入浏览器；大部分 Agent 跑在开发机上，需要 compute
 - Mac 包只含匹配本机架构的 Darwin 运行时和 Tailcat。Linux 程序独立发布。
 - 在 Linux 上，Argo 可在后台下载 ripgrep 和 openvscode-server，使用固定版本与摘要校验。代理由 Linux 主机配置。离线安装可给 `setup` 指定 `--rg-tarball PATH` 和 `--vscode-tarball PATH`。可选资源的下载不阻塞连接。
 
-## v1.8 补充（Orca 实现调研后）
+## 浏览器标签和开发机网络
 
-已从 Orca 源码确认（stablyai/orca 1bd67185，安装包 v1.4.240）：Orca 远程模式下浏览器也在 Mac 上渲染（Electron 的 Chromium），
-cookie 存在 Mac；但**出网走开发机**（session 设 SOCKS5 → Mac 本机 SOCKS → SSH 通道 → 开发机，DNS 在开发机解析，localhost 指开发机）；
-开发机上的 Agent 通过命令级 RPC（43 个白名单方法，不开放 cookie/header/原始 CDP）让 Mac 执行。Argo 照此修正：
-
-- **出网经开发机**（主机设置「浏览器经开发机出网」，默认开）：隧道 ssh 增加 `-D 127.0.0.1:<socks 端口>` 动态转发
-  （socks 端口和本地端口一样按主机固定），浏览器标签的 `WKWebsiteDataStore` 设置
+Mac 上的浏览器标签由 WKWebView 渲染。开启「浏览器经开发机出网」时，本机 SOCKS5 监听器通过配对网关的 `connect` 流转发连接。
+SOCKS 端口按主机固定。浏览器标签的 `WKWebsiteDataStore` 设置
   `proxyConfigurations = [ProxyConfiguration(socksv5Proxy: 127.0.0.1:<socks 端口>)]`。这样 Agent 给的 `http://localhost:8080`
   打开的是开发机上的服务，内网域名在开发机解析。需要 **macOS 14+**（proxyConfigurations），Mac 壳最低版本因此改为 macOS 14。
   每台主机一个独立的数据存储（`WKWebsiteDataStore(forIdentifier: host.id)`，macOS 14+），登录态按主机隔离、互不覆盖；
@@ -1621,8 +1617,6 @@ cookie 存在 Mac；但**出网走开发机**（session 设 SOCKS5 → Mac 本�
   （BG117-01）删除主机时，关掉它的窗口后删除这两个数据存储（Cookie、localStorage、缓存）和第三方 Cookie 偏好；确认框写明会清除登录状态。
   WebKit 在存储仍被占用时会拒绝删除：待删的存储记在 `loom.dataStores.pendingRemoval`，WebKit 确认后才移出，下次启动再删一次；失败写日志并发通知。
   从未创建过的存储直接视为已删除（按 id 查询会新建，所以先列出已有的标识）。
-  - 待 Mac 上实测：WebKit 对 localhost/127.0.0.1 是否也走代理；SOCKS 是否远端解析域名。localhost 不走代理时，
-    壳对 `localhost`/`127.0.0.1` 的地址改用按需 `-L` 端口转发映射（只对用户或 Agent 实际打开的端口）。
   - 关掉这个开关时，浏览器直接走 Mac 自己的网络。
 - **Agent 接口只开放命令级白名单**（v1.6 的命令集），不开放 cookie、请求头、原始调试协议、Mac 文件、剪贴板。
 - **Orca 白屏的真实原因**（修正 v1.6）：Electron 43 本身没拦请求，是页面用 `navigator.permissions.query({name:'local-network'…})`
@@ -2098,10 +2092,9 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
 
 ---
 
-# v1.14 增补（2026-10-31，用户选定）：不走 SSH，像 Orca 一样直连配对
+# 远程连接与设备配对
 
-用户：「不要用 22 这个 ssh」，选定「像 Orca 一样直连配对」（用户当前的 Orca 就是开发机上 `orca-ide serve --port 6768 --pairing-address` 的配对模式）。
-**替代** v1.4、v1.8、v1.10、v1.13 里所有基于 SSH 的部分（`ssh -L/-D/-R` 隧道、`ssh host Argo …` 启动与部署、ControlMaster）。Mac 壳不再调用 ssh。
+安装与更新由 Linux 主机上的用户执行。Mac 只需要已配对的网关和双方协商的能力。
 
 ## 网关 argo gateway
 
@@ -2120,8 +2113,8 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
 - **连接**：每条逻辑流一条 TLS 连接（TLS 1.3 会话复用，开销小，无队头阻塞）。握手后客户端先发一行 JSON 头：
   `{"v":1, "device":"<id>", "token":"<device token>", "op": ...}`，网关校验后按 op 处理：
   - `http`：转发到 127.0.0.1:3430（Mac 壳在本机 127.0.0.1:<本地端口> 开监听，每个 TCP 连接对应一条 `http` 流；WKWebView 和 URLSession 照旧访问本地端口）。
-  - `token`：返回 Argo 的 HTTP 口令（替代 `ssh host argo token`）。
-  - `connect {host, port}`：由开发机发起 TCP 连接并双向转发——Mac 壳本地 SOCKS5 服务把浏览器标签的出网请求转成 `connect` 流（替代 `ssh -D`，v1.8 出网经开发机）。开发机按文末第 6 轮增补的代理选择出网；代理失败立即返回错误。
+  - `token`：返回 Argo 的 HTTP 口令。
+  - `connect {host, port}`：由开发机发起 TCP 连接并双向转发——Mac 壳本地 SOCKS5 服务把浏览器标签的出网请求转成 `connect` 流。开发机按文末第 6 轮增补的代理选择出网；代理失败立即返回错误。
   - `control`：长连接，承载心跳（15 秒）、反向通道开流通知、版本与能力协商。服务端 hello 为
     `{"type":"hello","proto":1,"api":N,"version","commit","build","ptyd","arch","heartbeat":15,"capabilities":[…]}`。
     `build` 与 `argo version --json` 一致。`api` 用于连接兼容性检查，双方忽略未知字段。

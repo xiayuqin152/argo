@@ -17,7 +17,18 @@ Argo 是一款 Mac 开发工作台。可以直接使用本机的项目、终端�
 | 会话 | 连续提问，读长回答，跟进并行任务 | 本人消息靠右，助手回复和工具过程靠左。展开工具摘要看细节，点侧栏任务看执行记录。 |
 | 终端 | 直接操作 CLI，调试命令，使用交互式程序 | 保持原始终端输入。历史里的代码改动默认折叠，可以展开或在设置中关闭折叠。 |
 
-侧栏顶部切换工作方式。切换时保留会话进程和分栏。新会话草稿按主机、工作区和目录保存。「新建终端」和启动菜单仍可单独使用。Agent 操作浏览器时，可以在旁边的小窗观察，按需展开或接管。
+默认打开终端模式。侧栏顶部可以切换工作方式。在会话模式下按 ⌘F，留空可以浏览自己问过的问题，输入关键词可以搜索双方的消息。切换时保留会话进程和分栏。新会话草稿按主机、工作区和目录保存。「新建终端」和启动菜单仍可单独使用。Agent 操作浏览器时，可以在旁边的小窗观察，按需展开或接管。
+
+### Linux 单机使用
+
+已安装 `argo` 时，可以只在 Linux 本机运行。下面的命令仅在回环地址提供页面，网关和 Tailcat 保持关闭。
+
+```sh
+argo serve --local --daemon --port 3430
+argo status --json
+```
+
+在这台机器的浏览器中打开 `http://127.0.0.1:3430/`。需要登录时，用同一用户执行 `argo token`，把 `http://127.0.0.1:3430/?t=<口令>` 中的占位符换成输出的口令后打开。如果启动时指定了 `--token-file PATH`，取口令时也传入相同参数。`argo stop` 停止页面服务，已有终端继续由 ptyd 持有。需要连接 Mac 时，先停掉单机服务，再按下文配对。
 
 ## 连接远程
 
@@ -25,9 +36,9 @@ Mac 包只携带本机使用的运行时。每台 Linux 主机独立安装、配
 
 ### 已安装服务
 
-在远程终端执行 `argo pair`。在 Mac 的「添加远程」里粘贴一次性配对码，也可以从剪贴板读取二维码截图。配对码 10 分钟内有效，请保密。已有配对继续使用原凭据。
+在远程终端执行 `argo pair`。如果还没有运行中的服务，该命令会按默认模式启动服务。只需要文本码时可加 `--no-qr`。在 Mac 的「添加远程」里粘贴一次性配对码，也可以从剪贴板读取二维码截图。配对码 10 分钟内有效，请保密。已有配对继续使用原凭据。
 
-无法直连时执行 `argo pair --transport tailcat`，在 Mac 上选择 Tailcat。详见 [Tailcat](docs/tailcat.md)。
+无法直连时执行 `argo pair --transport tailcat`，在 Mac 上选择 Tailcat。已配对的主机可执行 `argo tailcat code`，在编辑主机时切换连接方式。两条命令都会启用 Tailcat。详见 [Tailcat](docs/tailcat.md)。
 
 ### 首次安装 Linux 服务
 
@@ -39,7 +50,7 @@ curl -fLsS --proto '=https' --proto-redir '=https' -o argo-install.sh \
 sh argo-install.sh
 ```
 
-首次安装建立 `~/.local/bin/argo` 和 `argo-cli` 链接、启用用户级自启动并打印配对码。若命令不在 PATH 中，直接使用 `~/.local/bin/argo`。需要中继时执行 `sh argo-install.sh --transport tailcat`。代理参数为 `--proxy URL`，开发机使用本机的网络配置。
+首次安装建立 `~/.local/bin/argo` 和 `argo-cli` 链接、启用用户级自启动并打印配对码。若命令不在 PATH 中，直接使用 `~/.local/bin/argo`。需要中继时执行 `sh argo-install.sh --transport tailcat`。`sh argo-install.sh --proxy URL` 会用该代理下载程序，并把代理保存到这台 Linux 主机的 Argo 配置。安装脚本本身的下载使用当前 shell 的网络设置。`sh argo-install.sh --help` 可以离线查看所有参数。
 
 离线安装请从同一条 Release 取得安装脚本和对应架构的文件。以下示例适用于 x86_64，aarch64 使用 `argo-linux-arm64`。
 
@@ -47,7 +58,9 @@ sh argo-install.sh
 sh argo-install.sh --binary ./argo-linux-amd64
 ```
 
-rg 和内置 VS Code 可以在配对后后台下载。离线环境可在安装命令后附上 `--rg-tarball PATH` 和 `--vscode-tarball PATH`。已建立安装链接但后续配置失败时，处理错误后执行 `~/.local/bin/argo setup` 继续。
+Linux 服务启动后会在后台下载缺少的 rg 和内置 VS Code。离线环境可加 `--rg-tarball PATH` 和 `--vscode-tarball PATH`。
+
+自启动优先使用已开启 lingering 的 systemd 用户服务，其次使用 crontab。两者都不可用时，安装会在配对前停下。如果安装链接已经建立，修复问题后执行 `~/.local/bin/argo setup`，重新传入原来的代理、连接方式、主机地址和离线依赖参数，省略 `--binary` 及其路径。
 
 ### 更新与回退
 
@@ -111,6 +124,7 @@ argo-cli skills get argo-cli references/browser.md
 - 跳转定义按名字找，候选按同文件 > 同目录 > 同仓库 > 其他仓库排序，重名时可能要在候选里选；
 - 没有「查找引用」「调用层级」「类型层级」和重命名重构，C++ 的虚函数、模板实例化也不能精确跳转；需要这些时用本地 IDE；
 - 被 gitignore 的生成代码（kitex_gen 等）默认不进索引，可在 `~/.config/loom/config.json` 里用 `"index": {"include": ["kitex_gen"]}` 加进来（见 docs/api.md 的符号索引一节）。
+
 ## 旧版看护进程
 
 部分早期版本的开发机上，看护进程（`argo _supervise`）还是升级前启动的那个：看护进程不会替换自己，旧版也不写身份记录（`~/.local/state/loom/supervise/supervisor.start`、`supervisor.exec`）。这时 `argo stop` 拒绝给它发信号，并给出它的 PID 和下面的步骤：
@@ -126,7 +140,8 @@ argo serve --daemon                  # 新版启动看护进程和 serve，写�
 
 ## 磁盘满
 
-- Linux 更新会在版本目录中暂存下载文件。若空间不足，请先清理无关文件，保留当前运行版本和回退所需的版本。\n- 内置 VS Code、rg 后台安装时磁盘满，编辑器页显示「开发机磁盘空间不足：<目录> 所在分区只剩 N MB」，清理后点「重试」。
+- Linux 更新会在版本目录中暂存下载文件。若空间不足，请先清理无关文件，保留当前运行版本和回退所需的版本。
+- 内置 VS Code、rg 后台安装时磁盘满，编辑器页显示「开发机磁盘空间不足：<目录> 所在分区只剩 N MB」，清理后点「重试」。
 
 ## 卸载开发机上的 Argo
 

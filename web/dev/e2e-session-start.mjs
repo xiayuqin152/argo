@@ -486,6 +486,13 @@ try {
   await pick(a.id);
   await until(`__loom.app.wsId === '${a.id}' && ${dialog} && !${dialog}.readOnly`, '返回提交成功的会话');
   ok(await ev(`!${dialog}.value && calls === 2`), '跨工作区成功回执清空已消费的草稿');
+  await ev(`document.querySelector('.start-dialog .dlg-close').click();
+    __loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
+  ok(await ev(`(() => {
+    const dialogs = [...document.querySelectorAll('.dialog')].filter(d => d.querySelector('h2')?.textContent === '需要访问口令');
+    const body = dialogs[0]?.innerText;
+    return dialogs.length === 1 && body.includes('argo token') && body.includes(location.origin + '/?t=<口令>') && !body.includes('远程');
+  })()`), '单机访问提示使用当前地址和端口，重复请求只弹出一次');
 } catch (e) {
   failed = e;
   console.error('✗', e.message);
