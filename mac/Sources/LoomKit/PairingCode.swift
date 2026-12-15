@@ -5,9 +5,7 @@ import Foundation
 /// It is valid for 10 minutes and once only; the dev machine checks that.
 public struct PairingCode: Equatable, Sendable {
     public static let prefix = "argo1:"
-    /// What a remote still running Argo 1.0.9 prints. A new Argo pairs with
-    /// such a remote before it can push the upgrade (pairing is what lets it
-    /// connect at all), so parsing reads both prefixes; this is the only place.
+    /// Argo 1.0.9 pairing codes still use the original prefix.
     public static let legacyPrefix = "loom1:"
 
     /// Host name or IP address of the gateway (IPv6 without brackets).

@@ -21,18 +21,14 @@ import (
 	"loom/internal/binname"
 	"loom/internal/control"
 	"loom/internal/gateway"
-	"loom/internal/install"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/server"
-	"loom/internal/supervise"
 )
 
 // startGateway starts the TLS gateway of `loomd serve` (docs/api.md v1.14)
 // in front of the API on 127.0.0.1:port and registers its control methods.
-// An upgrade installs through layout (see serveLayout) and restart is called
-// (it must not block) with the new binary.
-func startGateway(ctl *control.Server, port int, token string, layout install.Layout, restart func(exe, confirm string)) (*gateway.Gateway, error) {
+func startGateway(ctl *control.Server, port int, token string) (*gateway.Gateway, error) {
 	listen, err := gateway.ListenAddress()
 	if err != nil {
 		return nil, err
@@ -42,29 +38,14 @@ func startGateway(ctl *control.Server, port int, token string, layout install.La
 		return nil, err
 	}
 	g, err := gateway.New(gateway.Options{
-		Listen:      listen,
-		Dir:         dir,
-		API:         fmt.Sprintf("127.0.0.1:%d", port),
-		Token:       token,
-		Version:     server.Version,
-		Commit:      server.Commit,
-		Build:       server.Build,
-		PTYD:        ptyd.Version,
-		InstallRoot: layout.Base,
-		Link:        layout.Link,
-		Restart:     restart,
-		Preflight:   admitUpgrade,
-		RolledBack: func() []gateway.RolledBack {
-			dir, err := superviseDir()
-			if err != nil {
-				return nil
-			}
-			var out []gateway.RolledBack
-			for _, rb := range supervise.ReadRolledBack(dir) {
-				out = append(out, gateway.RolledBack{SHA256: rb.SHA256, Reason: rb.Reason})
-			}
-			return out
-		},
+		Listen:  listen,
+		Dir:     dir,
+		API:     fmt.Sprintf("127.0.0.1:%d", port),
+		Token:   token,
+		Version: server.Version,
+		Commit:  server.Commit,
+		Build:   server.Build,
+		PTYD:    ptyd.Version,
 		Logf: func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
 		},
@@ -77,19 +58,6 @@ func startGateway(ctl *control.Server, port int, token string, layout install.La
 	}
 	g.Register(ctl)
 	return g, nil
-}
-
-// restartServe is returned by serve after an upgrade: serveCommand execs
-// the new binary with the same arguments in the same process.
-type restartServe struct {
-	exe, confirm string
-	prepared     bool // local update already wrote upgrade.json before switching Link
-}
-
-func (r *restartServe) Error() string { return "restart with " + r.exe }
-
-func execServe(exe string, args []string) error {
-	return syscall.Exec(exe, append([]string{exe, "serve"}, args...), os.Environ())
 }
 
 // ensureServe starts `loomd serve --daemon` with the defaults when no serve

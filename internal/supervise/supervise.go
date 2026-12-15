@@ -1,7 +1,7 @@
 // Package supervise keeps `loomd serve --daemon` running (docs/api.md v1.22
 // #9). A supervisor process starts serve as its child, restarts it with
 // backoff when it panics, is killed or exits, and records each crash. After
-// a gateway upgrade serve exits with ExitUpgrade; the supervisor starts the
+// a host update, serve exits with ExitUpgrade; the supervisor starts the
 // new binary. It switches back to the previous binary if the health check
 // fails to pass within UpgradeGrace, or if the new binary repeatedly exits
 // or fails consecutive health checks during UpgradeWatch.
@@ -658,7 +658,7 @@ func (s *supervisor) stop(cmd *exec.Cmd, done <-chan error) {
 
 // rollback points the link back at prev when it still names the failed
 // binary (a newer upgrade or the user may have moved it since), and records
-// the failed binary's sha256 so the gateway does not install it again (IN-06).
+// the failed binary's sha256 so a later update skips it.
 func (s *supervisor) rollback(failed, prev string, r result) {
 	if err := recordRolledBack(s.o.StateDir, failed, r.describe()); err != nil {
 		s.logf("记录已回滚的版本失败：%v", err)
@@ -1054,9 +1054,7 @@ func (s *supervisor) logf(format string, args ...any) {
 }
 
 // RolledBack is one loomd binary the supervisor rolled back, kept in
-// rolledback.json across serve and supervisor restarts. The gateway names
-// these in its hello and refuses to install the same sha256 again, so a Mac
-// that still carries the broken build does not push it on every reconnect.
+// rolledback.json until explicitly cleared on this host.
 type RolledBack struct {
 	SHA256 string    `json:"sha256"`
 	Exe    string    `json:"exe"`
@@ -1069,13 +1067,6 @@ const MaxRolledBack = 16
 
 // RolledBackFile is the persistent list of rolled-back binaries.
 func RolledBackFile(stateDir string) string { return filepath.Join(stateDir, "rolledback.json") }
-
-// ReadRolledBack returns the recorded rolled-back binaries, oldest first; a
-// missing or unreadable file is an empty list.
-func ReadRolledBack(stateDir string) []RolledBack {
-	list, _ := LoadRolledBack(stateDir)
-	return list
-}
 
 // LoadRolledBack distinguishes an empty history from a history an updater
 // cannot verify.
@@ -1094,8 +1085,7 @@ func LoadRolledBack(stateDir string) ([]RolledBack, error) {
 	return list, nil
 }
 
-// ClearRolledBack forgets every record (loomd rollbacks clear): the next
-// push of such a binary is installed and health-checked again.
+// ClearRolledBack allows an explicit update to retry a failed release.
 func ClearRolledBack(stateDir string) error {
 	if err := os.Remove(RolledBackFile(stateDir)); err != nil && !os.IsNotExist(err) {
 		return err
@@ -1108,8 +1098,12 @@ func recordRolledBack(stateDir, exe, reason string) error {
 	if err != nil {
 		return err
 	}
-	list := []RolledBack{}
-	for _, r := range ReadRolledBack(stateDir) {
+	history, err := LoadRolledBack(stateDir)
+	if err != nil {
+		return err
+	}
+	list := history[:0]
+	for _, r := range history {
 		if r.SHA256 != sum {
 			list = append(list, r)
 		}

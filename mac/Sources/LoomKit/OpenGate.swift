@@ -19,7 +19,7 @@ public enum OpenGatePriority: Sendable {
 ///
 /// - 11 streams the gate may open at once,
 /// - 4 background opens in the warm pool,
-/// - 1 spare for the control stream, `loomdToken()`, `upgrade` and `pair`,
+/// - 1 spare for the control stream, `loomdToken()` and `pair`,
 ///   which do not go through the gate.
 ///
 /// Within the gate's 11, page streams keep 4 places free from auxiliary

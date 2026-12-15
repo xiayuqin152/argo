@@ -25,10 +25,7 @@ const (
 	PairMaxFailures = 5  // wrong secrets one source address may try per code
 	PairMaxTotal    = 50 // wrong secrets from all addresses that void a code
 	codePrefix      = "argo1:"
-	// legacyCodePrefix is what a remote still running Argo 1.0.9 prints. A
-	// new Mac pairs with such a remote before it can push the upgrade (the
-	// pairing is what lets it connect at all), so parsing must read both;
-	// this is the only place that does.
+	// Argo 1.0.9 pairing codes still use the original prefix.
 	legacyCodePrefix = "loom1:"
 )
 

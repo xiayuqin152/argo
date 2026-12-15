@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,7 +23,6 @@ func TestGatewayUpgradeCancelsOpenTunnelKeepsTerminal(t *testing.T) {
 }
 
 // This release check uses real package binaries only when explicitly selected.
-// The old input is the released fe550 gateway.
 // The legacy gateway recovers through the supported CLI stop/serve commands;
 // pairMac models the protocol peer, not the native Mac client's UI or reconnect.
 func TestReleasedGatewayFirstMigrationViaSupportedCommands(t *testing.T) {
@@ -150,67 +147,35 @@ func testGatewayUpgradeWithOpenTunnel(t *testing.T, newBinary string) {
 	}
 	tunnel.SetDeadline(time.Time{}) // no client timeout may release the regression
 
-	upgradeBinary := e.bin
-	if newBinary != "" {
-		upgradeBinary = newBinary
+	var installed string
+	if newBinary == "" {
+		installed = e.update()
+	} else {
+		// First migration from a pre-update server. Use the original command
+		// to stop its supervisor, then install and start from the stable link.
+		// The old control endpoint must never change the link itself.
+		original := e.bin
+		e.bin = newBinary
+		out, err := e.loomd("update", "--binary", newBinary)
+		if err == nil || !strings.Contains(out, "argo stop") || e.servePID() != oldServe {
+			t.Fatalf("legacy migration instructions: %v %s", err, out)
+		}
+		e.bin = original
+		mustLocalLoomd(t, e, "stop")
+		e.bin = newBinary
+		mustLocalLoomd(t, e, "install")
+		link := filepath.Join(e.base, "home", ".local", "bin", "argo")
+		installed, err = os.Readlink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.bin = link
+		e.startDaemon()
 	}
-	bin, err := os.ReadFile(upgradeBinary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(bin)
-	hexSum := hex.EncodeToString(sum[:])
-	conn, _, reply, err := m.open(map[string]any{"op": "upgrade", "sha256": hexSum, "size": len(bin)}, bin)
-	if err != nil || reply["ok"] != true {
-		t.Fatalf("upgrade: %v %v", reply, err)
-	}
-	conn.Close()
-	installed, ok := reply["path"].(string)
-	if !ok {
-		t.Fatal("upgrade did not return its installed path")
-	}
-	if newBinary != "" {
-		// The released old process must execute its own old deferred gateway
-		// cleanup. The fake upstream acknowledges request EOF but deliberately
-		// leaves its response open. No signal or timeout releases that peer.
-		select {
-		case <-requestEnded:
-		case <-time.After(10 * time.Second):
-			t.Fatal("old gateway did not half-close the fake upstream request")
-		}
-		if procid.Start(oldServe) != oldStart || e.servePID() != oldServe {
-			t.Fatal("released serve unexpectedly exited while upstream response remained open")
-		}
-		if status := e.api(http.MethodGet, "/api/health", nil, nil); status != 0 {
-			t.Fatalf("old API must have shut down before deferred gateway wait: %d", status)
-		}
-		if status, err := m.health(); err == nil || status != 0 {
-			t.Fatalf("old gateway listener must have closed: %d %v", status, err)
-		}
-		if _, err := os.Stat(filepath.Join(e.state, "loom", "supervise", "upgrade.json")); !os.IsNotExist(err) {
-			t.Fatalf("old serve must not have reached upgradeExit yet: %v", err)
-		}
-		if e.ptydPID() != ptydPID || procid.Start(ptydPID) != ptydStart || procid.Start(shellPID) != shellStart {
-			t.Fatal("first-migration wait changed the original ptyd or shell")
-		}
-		t.Logf("FIRST_MIGRATION_BLOCKED: installed=%s; old serve=%d/%s remains; API/gateway closed; upgradeExit pending; original ptyd=%d/%s shell=%d/%s unchanged", installed, oldServe, oldStart, ptydPID, ptydStart, shellPID, shellStart)
-		// Leave the fake response open. The supported new CLI stop command
-		// stops the old supervisor through its existing path; no test signal,
-		// peer release or timeout fallback may perform the migration.
-		e.bin = installed
-		if out, err := e.loomd("stop"); err != nil {
-			t.Fatalf("supported new CLI stop: %v %s", err, out)
-		} else {
-			t.Logf("SUPPORTED_STOP: %s stop => %s", installed, strings.TrimSpace(out))
-		}
-		if e.ptydPID() != ptydPID || procid.Start(ptydPID) != ptydStart || procid.Start(shellPID) != shellStart {
-			t.Fatal("supported stop changed the original ptyd or shell")
-		}
-		if out, err := e.loomd("serve", "--daemon", "--port", strconv.Itoa(e.port())); err != nil {
-			t.Fatalf("supported new CLI serve: %v %s", err, out)
-		} else {
-			t.Logf("SUPPORTED_SERVE: %s serve --daemon --port %d => %s", installed, e.port(), strings.TrimSpace(out))
-		}
+	select {
+	case <-requestEnded:
+	case <-time.After(10 * time.Second):
+		t.Fatal("old gateway did not close the upstream request")
 	}
 	e.waitServe(60*time.Second, func(pid int) bool {
 		exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))

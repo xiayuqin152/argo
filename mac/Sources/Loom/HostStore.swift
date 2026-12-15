@@ -77,7 +77,7 @@ final class HostStore: ObservableObject {
         hosts.first { $0.address.caseInsensitiveCompare(address) == .orderedSame && $0.gatewayPort == port }
     }
 
-    /// Saves edits to a paired host (name, auto upgrade). A new host gets its
+    /// Saves edits to a paired host. A new host gets its
     /// local ports on first connect (port probing stays off the main thread).
     func save(_ host: LoomHost) throws {
         var host = host

@@ -131,11 +131,7 @@ func testStoppedPrivateUpdate(t *testing.T, legacy bool) {
 // external download, real user directory or auxiliary restart endpoint.
 func TestE2EUpdateKeepsTerminalAndPrivateLink(t *testing.T) {
 	e := newE2E(t)
-	next := filepath.Join(e.base, "argo-linux")
-	build := exec.Command(goTool(t), "build", "-ldflags", "-X loom/internal/server.Version=1.0.90 -X loom/internal/server.Commit=0123456789ab -X loom/internal/server.buildText=90", "-o", next, ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build update: %s, %v", out, err)
-	}
+	next := nextLoomd(t)
 	home := filepath.Join(e.base, "home")
 	private := filepath.Join(home, "private/bin/argo")
 	user := filepath.Join(home, ".local/bin/argo")

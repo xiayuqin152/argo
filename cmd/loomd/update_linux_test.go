@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -21,7 +22,6 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/control"
 	"loom/internal/fetch"
-	"loom/internal/gateway"
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/preflight"
@@ -380,9 +380,9 @@ func TestUpdateBeforeSwitch(t *testing.T) {
 	changed := r
 	changed.Instance.PID = os.Getpid()
 	b, _ := json.Marshal(changed)
-	upgraded := make(chan restartServe, 1)
-	guard := new(gateway.UpgradeGuard)
-	if _, err := updateHandler(123, guard, upgraded)(t.Context(), control.Request{Params: b}); err == nil || guard.Upgrading() || len(upgraded) != 0 {
+	upgraded := make(chan struct{}, 1)
+	guard := new(atomic.Bool)
+	if _, err := updateHandler(123, guard, upgraded)(t.Context(), control.Request{Params: b}); err == nil || guard.Load() || len(upgraded) != 0 {
 		t.Fatalf("foreign request accepted: %v", err)
 	}
 	newer := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.3", 3, "three")))

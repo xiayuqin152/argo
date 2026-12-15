@@ -30,8 +30,7 @@ public enum HostSessionState: Equatable, Sendable {
     case failed(reason: String)
     /// Certificate changed or the device credential was refused.
     case needsPairing(reason: String)
-    /// D64: the host's loomd is below this Argo's minimum page protocol. It is
-    /// not connected; an upgrade (the page's button or a manual reconnect) is the fix.
+    /// The host's page protocol needs an update on the host before reconnecting.
     case needsUpgrade(reason: String)
     /// Launch did not try this host because that would have asked the user
     /// something (a locked keychain). It costs no failure of the U049 budget.
@@ -255,9 +254,6 @@ public final class HostSessionCore {
     public private(set) var rtt: Int?
     public private(set) var capabilities: [String] = []
     public private(set) var localWatch = LocalRuntimeWatchState()
-    /// A background connection met a different loomd on the dev machine and did
-    /// not push the bundled one: nobody had opened this host. The first window
-    /// reconnects once, with the upgrade question in front of the user.
     /// The registration this host currently wants, or nil while offline.
     public private(set) var registration: DesktopHostRegistration?
 
@@ -588,7 +584,7 @@ public final class HostSessionCore {
     /// What an external wake/network event should do for the transport.
     ///
     /// A connect pass can be in flight while the tunnel already exists (hello,
-    /// token, health, upgrade). R2: the event is forwarded to the tunnel *and*
+    /// token, health). R2: the event is forwarded to the tunnel *and*
     /// remembered, because that pass may tear the tunnel down and fail; the
     /// failure then claims the event. With no tunnel, an in-flight pass only
     /// remembers it; with neither, a retryable state starts at once.

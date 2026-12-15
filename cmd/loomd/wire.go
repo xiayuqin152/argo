@@ -113,6 +113,7 @@ type features struct {
 	// gateway (v1.14) is set by startGateway, after the channels already
 	// listen; they reach it through gatewayReverse.
 	gateway    atomic.Pointer[gateway.Gateway]
+	updating   atomic.Bool // held through handover, including in local mode
 	apiAddress atomic.Pointer[string]
 	tailcat    *tailtransport.Manager
 	// drift (UD-03) is the component version board; serve sets it before
@@ -858,9 +859,6 @@ func (f *features) start(s *server.Server) error {
 	return f.channels.Start()
 }
 
-// startGateway starts the v1.14 TLS gateway in front of the API on port;
-// its control methods go on the one control socket. restart gets the new
-// binary after an upgrade and must not block.
 // startNotificationThenScheduler encodes the one ordering that keeps the
 // scheduler's restart-reconciliation notices: subscribe first, then let the
 // scheduler publish. The regression test drives this function directly.
@@ -873,8 +871,8 @@ func startNotificationThenScheduler(startNotify, startScheduler func()) {
 	}
 }
 
-func (f *features) startGateway(port int, token string, layout install.Layout, restart func(exe, confirm string)) (*gateway.Gateway, error) {
-	g, err := startGateway(f.control, port, token, layout, restart)
+func (f *features) startGateway(port int, token string) (*gateway.Gateway, error) {
+	g, err := startGateway(f.control, port, token)
 	if err != nil {
 		return nil, err
 	}

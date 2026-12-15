@@ -18,7 +18,7 @@ import (
 
 // The control stream: after {"ok":true} both sides exchange JSON lines.
 //
-//	gateway → Mac  {"type":"hello","proto":1,"api":N,"version","commit","build","ptyd","arch","heartbeat":15,"capabilities":[…],"rolledBack":[{"sha256","reason"}]}
+//	gateway → Mac  {"type":"hello","proto":1,"api":N,"version","commit","build","ptyd","arch","heartbeat":15,"capabilities":[…]}
 //	               {"type":"ping","t":<unix ms>}           every heartbeat
 //	               {"type":"pong","t":…}                    answer to a Mac ping
 //	               {"type":"open","stream":"<id>","channel":"<name>"}
@@ -102,9 +102,7 @@ func (ss *session) send(v any) error {
 }
 
 // BaseCapabilities are the ops every gateway of this protocol serves.
-// upgrade-preflight: the upgrade op lists the terminals a ptyd change would
-// strand and needs their confirmTerminals code; force is ignored (D68).
-var BaseCapabilities = []string{"http", "http-warm", "token", "connect", "control", "attach", "upgrade", "upgrade-preflight"}
+var BaseCapabilities = []string{"http", "http-warm", "token", "connect", "control", "attach"}
 
 func (g *Gateway) handleControl(s *stream, dev Device) {
 	ctx, cancel := context.WithCancel(g.ctx)
@@ -112,12 +110,9 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 	ss := &session{g: g, s: s, dev: dev, done: make(chan struct{}), ctx: ctx,
 		info: ClientInfo{Device: dev.ID, Name: dev.Name, Since: g.o.Now()}}
 	defer s.Close()
-	// Prepare the hello frame before locking so callbacks (RolledBack) and JSON
-	// encoding never run while holding ss.wmu.
 	caps := append(append([]string{}, BaseCapabilities...), g.o.Capabilities...)
 	helloLine, err := json.Marshal(map[string]any{"type": "hello", "proto": Protocol, "api": apiproto.Version, "version": g.o.Version, "commit": g.o.Commit,
-		"build": g.o.Build, "ptyd": g.o.PTYD, "arch": runtime.GOARCH, "heartbeat": int(g.o.Heartbeat / time.Second), "capabilities": caps,
-		"rolledBack": g.rolledBack()})
+		"build": g.o.Build, "ptyd": g.o.PTYD, "arch": runtime.GOARCH, "heartbeat": int(g.o.Heartbeat / time.Second), "capabilities": caps})
 	if err != nil {
 		ss.closeControl("write_error", err)
 		return

@@ -11,12 +11,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"loom/internal/binname"
 	"loom/internal/control"
-	"loom/internal/gateway"
 	"loom/internal/install"
 	"loom/internal/paths"
 	"loom/internal/procid"
@@ -172,7 +172,7 @@ const updateMethod = "supervise.update"
 
 // Registered only on the same-uid control socket. ControlGate applies the
 // same caller and task restrictions as for other privileged local methods.
-func updateHandler(supervisor int, guard *gateway.UpgradeGuard, upgraded chan<- restartServe) control.Handler {
+func updateHandler(supervisor int, updating *atomic.Bool, upgraded chan<- struct{}) control.Handler {
 	return func(ctx context.Context, req control.Request) (any, error) {
 		var r updateRequest
 		if err := json.Unmarshal(req.Params, &r); err != nil {
@@ -185,19 +185,19 @@ func updateHandler(supervisor int, guard *gateway.UpgradeGuard, upgraded chan<- 
 		if i != r.Instance || i.PID != os.Getpid() || i.Supervisor != supervisor || supervisor != os.Getppid() {
 			return nil, errors.New("更新请求与当前受看护的 Argo 实例不符")
 		}
-		if !guard.BeginUpgrade() {
+		if !updating.CompareAndSwap(false, true) {
 			return nil, errors.New("另一个升级正在进行")
 		}
-		exe, err := r.install(ctx, func(exe string) error {
+		_, err = r.install(ctx, func(exe string) error {
 			// Emit waits for CallStream to acknowledge the selected path.
 			// A disconnected caller cannot leave a switched link behind.
 			return control.Emit(ctx, "stdout", []byte(exe))
 		})
 		if err != nil {
-			guard.CancelUpgrade()
+			updating.Store(false)
 			return nil, err
 		}
-		upgraded <- restartServe{exe: exe, prepared: true}
+		upgraded <- struct{}{}
 		return true, nil
 	}
 }
@@ -220,7 +220,10 @@ func (r updateRequest) restart(ctx context.Context) (string, error) {
 	// Closing serve can race the final response after an acknowledged
 	// handover. Only the supervisor's result can establish success.
 	if err != nil && !(ack && control.ExitCode(err) == control.CodeDisconnected) {
-		return "", fmt.Errorf("Argo 服务拒绝或不支持原地更新：%w", err)
+		if control.ExitCode(err) == control.CodeUsage && strings.Contains(err.Error(), "未知方法") {
+			return "", fmt.Errorf("旧版服务不支持原地更新。请在本机核对 argo status 和原启动参数，执行 argo stop，用已校验的新程序执行 install，再按原参数执行 argo serve --daemon 并检查 argo status：%w", err)
+		}
+		return "", fmt.Errorf("Argo 服务更新失败：%w", err)
 	}
 	if !ack {
 		return "", errors.New("Argo 服务未确认升级交接")

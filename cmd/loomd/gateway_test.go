@@ -3,11 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -362,20 +360,9 @@ func TestGatewayPairHTTPUpgradeRevoke(t *testing.T) {
 	}
 	servePID, ptydPID := e.servePID(), e.ptydPID()
 
-	bin, err := os.ReadFile(e.bin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(bin)
-	hexSum := hex.EncodeToString(sum[:])
-	conn, _, reply, err = m.open(map[string]any{"op": "upgrade", "sha256": hexSum, "size": len(bin)}, bin)
-	if err != nil || reply["ok"] != true {
-		t.Fatalf("upgrade: %v %v", reply, err)
-	}
-	conn.Close()
-	installed := filepath.Join(data, "loom", "bin", "dev-"+hexSum[:8], "argo")
-	if reply["path"] != installed {
-		t.Fatalf("installed at %v, want %s", reply["path"], installed)
+	installed := e.update()
+	if !strings.HasPrefix(installed, filepath.Join(data, "loom", "bin")+"/") {
+		t.Fatalf("installed outside custom data directory: %s", installed)
 	}
 	if target, err := os.Readlink(filepath.Join(e.base, "home", ".local", "bin", "argo")); err != nil || target != installed {
 		t.Fatalf("~/.local/bin/argo → %s %v", target, err)

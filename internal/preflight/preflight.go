@@ -1,6 +1,6 @@
 // Package preflight decides whether another loomd build may take over this
-// machine (D68): every upgrade entry — `loomd install`/`setup`, the gateway's
-// remote upgrade and the supervisor's handover — asks it first. The build
+// machine (D68). Install, setup, update and supervisor handover all consult
+// the same rules. The build
 // about to run declares (`loomd version --json`) which state versions it
 // reads and which ptyd protocols it can attach; a build that cannot read the
 // state on disk is refused, and one that would strand live terminals in an

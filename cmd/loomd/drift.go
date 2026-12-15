@@ -144,9 +144,7 @@ func (f *features) stackIdle() (bool, string) {
 	if f.sched != nil {
 		b.scheduled = f.sched.Running()
 	}
-	if g := f.gateway.Load(); g != nil {
-		b.upgrading = g.Upgrading()
-	}
+	b.upgrading = f.updating.Load()
 	return b.idle()
 }
 

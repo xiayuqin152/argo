@@ -76,7 +76,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// reconnect to a new port can transition the main frame from the old port
     /// to the new one without weakening subframe or cross-origin isolation.
     private var committedLocalOrigin: String?
-    /// MAC-04: the hosts whose shell reconnect/upgrade status the page is
+    /// MAC-04: the hosts whose shell connection status the page is
     /// showing in its strip, tracked per host so clears and switches never leak.
     private var pageStatusHosts: Set<UUID> = []
     /// v1.26: the page asked for the host resource rows before this page
@@ -573,8 +573,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             session.pageDidLoad()
             tabs.push()
         }
-        // A background pass that met an older loomd waited for a window to ask
-        // about the upgrade. The window is here now.
         scheduleHostsPush()
     }
 

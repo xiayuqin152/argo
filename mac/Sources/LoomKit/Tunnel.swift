@@ -17,7 +17,7 @@ import AppKit
 ///   SOCKS, port forwards and channels — is opened through one OpenGate.
 ///   11 gate slots plus the pool's 4 are 15 of the gateway's 16 unauthenticated
 ///   connections per address; the last one is left for control, token,
-///   upgrade and pair. Page HTTP and WebSockets keep 4 of the gate's slots
+///   and pairing. Page HTTP and WebSockets keep 4 of the gate's slots
 ///   free from SOCKS and forwards.
 /// - 127.0.0.1:<socksPort> (when not 0): SOCKS5 CONNECT, each request one
 ///   `connect` stream, so browser tabs reach the web through the dev machine.
@@ -71,7 +71,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     /// Streams opened at once for local connections. With the pool's
     /// `LocalStreamLimits.warmOpens` background opens this is 15 of the
     /// gateway's 16 per address; the sixteenth stays free for control,
-    /// token, upgrade and pair.
+    /// token and pair.
     public static let maxDirectOpens = LocalStreamLimits.directOpens
 
     private let credential: GatewayCredential

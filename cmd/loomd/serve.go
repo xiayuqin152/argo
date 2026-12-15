@@ -24,7 +24,6 @@ import (
 	"loom/internal/binname"
 	"loom/internal/control"
 	"loom/internal/diag"
-	"loom/internal/gateway"
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/paths"
@@ -99,12 +98,9 @@ func serveCommand(args []string) error {
 		return startDaemon(o, token)
 	}
 	err = serve(o, token, supervisor)
-	var r *restartServe
-	if errors.As(err, &r) {
-		if supervisor != 0 {
-			return upgradeExit(r) // the supervisor checks and runs it, and rolls back
-		}
-		return execServe(r.exe, args)
+	if errors.Is(err, errRestartServe) {
+		// The supervised update has already persisted its handover record.
+		os.Exit(supervise.ExitUpgrade)
 	}
 	return err
 }
@@ -362,29 +358,18 @@ func serve(o serveOptions, token string, supervisor int) error {
 	go feats.drift.Run(driftCtx, 10*time.Second)
 	address := ln.Addr().String()
 	feats.apiAddress.Store(&address)
-	upgraded := make(chan restartServe, 1)
-	guard := &gateway.UpgradeGuard{}
+	upgraded := make(chan struct{}, 1)
 	if !o.local {
 		// The TLS gateway and Tailcat are a remote-mode feature. Local mode
 		// must not open 0.0.0.0:6779 or start the relay at all.
-		layout, err := serveLayout(o.link)
-		if err != nil {
-			return err
-		}
-		gw, err := feats.startGateway(o.port, token, layout, func(exe, confirm string) {
-			select {
-			case upgraded <- restartServe{exe: exe, confirm: confirm}:
-			default:
-			}
-		})
+		gw, err := feats.startGateway(o.port, token)
 		if err != nil {
 			return err
 		}
 		defer gw.Close()
-		guard = &gw.UpgradeGuard
 	}
 	if runtime.GOOS == "linux" && supervisor != 0 {
-		feats.control.Handle(updateMethod, updateHandler(supervisor, guard, upgraded))
+		feats.control.Handle(updateMethod, updateHandler(supervisor, &feats.updating, upgraded))
 	}
 	// Publish the control socket after the mode's handlers are registered, so
 	// a pairing call cannot reach a remote daemon before its gateway is ready.
@@ -425,6 +410,8 @@ func serve(o serveOptions, token string, supervisor int) error {
 	}, signals, upgraded)
 }
 
+var errRestartServe = errors.New("hand over to supervisor")
+
 // runHTTPServer serves ln until signals or upgraded fires (or Serve fails),
 // always stopping the signal watcher and waiting for srv.Shutdown + srv.Close
 // before returning so callers never tear down backing services while HTTP
@@ -436,19 +423,19 @@ func runHTTPServer(
 	waitReady func(context.Context) error,
 	onReady func(),
 	signals <-chan os.Signal,
-	upgraded <-chan restartServe,
+	upgraded <-chan struct{},
 ) error {
 	waitCtx, cancelWait := context.WithCancel(context.Background())
 	defer cancelWait()
-	next := make(chan restartServe, 1)
+	var shutdownErr error
 	stopWatch := make(chan struct{})
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		select {
 		case <-signals:
-		case r := <-upgraded:
-			next <- r
+		case <-upgraded:
+			shutdownErr = errRestartServe
 		case <-stopWatch:
 		}
 		cancelWait()
@@ -471,12 +458,7 @@ func runHTTPServer(
 	if serveErr != nil {
 		return serveErr
 	}
-	select {
-	case r := <-next:
-		return &r // deferred cleanup runs, then serveCommand execs
-	default:
-		return nil
-	}
+	return shutdownErr
 }
 
 func startupPollInterval(elapsed time.Duration) time.Duration {

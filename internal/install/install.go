@@ -9,11 +9,8 @@
 //
 // The previous and running versions stay for rollback and restart. Older managed
 // versions are removed only when the previous link and HOME/XDG context establish
-// ownership. Two Macs with different versions each keep their own directory, and
-// the link points at whoever connected last.
-//
-// CLI install/setup and the gateway upgrade operation all use Layout.Install
-// for the same store lock, atomic link switch and safe pruning policy.
+// ownership. Install, setup and update share the store lock, atomic link
+// switch and pruning policy.
 package install
 
 import (

@@ -16,7 +16,6 @@ import (
 	"loom/internal/binname"
 	"loom/internal/control"
 	"loom/internal/corerelease"
-	"loom/internal/gateway"
 	"loom/internal/install"
 	"loom/internal/preflight"
 	"loom/internal/supervise"
@@ -251,7 +250,7 @@ func (i updateInstance) rejectRolledBack(sha string) error {
 	}
 	for _, failed := range history {
 		if strings.EqualFold(failed.SHA256, sha) {
-			return errors.New(gateway.RolledBackRefusal(gateway.RolledBack{SHA256: sha, Reason: failed.Reason}))
+			return fmt.Errorf("Argo（sha256 %s）上次启动失败，已回滚：%s。请用 argo logs --component supervise 查看记录。确认问题解决后，执行 argo rollbacks clear 再重试", sha, failed.Reason)
 		}
 	}
 	return nil
@@ -365,7 +364,7 @@ func (r updateRequest) install(ctx context.Context, acknowledge func(string) err
 		if savedPlain != "" && sameFile(prev, instance.Layout.Link) {
 			prev = savedPlain
 		}
-		if err := prepareUpgrade(exe, prev, ""); err != nil {
+		if err := prepareUpgrade(exe, prev); err != nil {
 			return err
 		}
 		prepared = true

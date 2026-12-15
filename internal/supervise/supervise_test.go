@@ -407,7 +407,7 @@ func testUpgradeRollback(t *testing.T, script string, within time.Duration) {
 	// IN-06: the failed binary is remembered by content, with the reason.
 	body, _ := os.ReadFile(bad)
 	sum := sha256.Sum256(body)
-	rb := ReadRolledBack(f.state)
+	rb := mustReadRollbacks(t, f.state)
 	if len(rb) != 1 || rb[0].SHA256 != hex.EncodeToString(sum[:]) || rb[0].Exe != bad || rb[0].Reason == "" {
 		t.Fatalf("rolled-back record %+v", rb)
 	}
@@ -463,21 +463,21 @@ func TestRolledBackRecordIsBoundedAndClearable(t *testing.T) {
 	if err := recordRolledBack(state, first, "没有在时限内通过健康检查"); err != nil {
 		t.Fatal(err)
 	}
-	if rb := ReadRolledBack(state); len(rb) != 1 || rb[0].Reason != "没有在时限内通过健康检查" {
+	if rb := mustReadRollbacks(t, state); len(rb) != 1 || rb[0].Reason != "没有在时限内通过健康检查" {
 		t.Fatalf("same sha twice: %+v", rb)
 	}
 	for i := 1; i <= MaxRolledBack; i++ {
 		recordRolledBack(state, write(i), "退出")
 	}
-	rb := ReadRolledBack(state)
+	rb := mustReadRollbacks(t, state)
 	if len(rb) != MaxRolledBack || rb[0].Exe != filepath.Join(dir, "Argo-1") {
 		t.Fatalf("bounded list: %d, oldest %s", len(rb), rb[0].Exe)
 	}
 	if info, err := os.Stat(RolledBackFile(state)); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("mode %v %v", info, err)
 	}
-	if err := ClearRolledBack(state); err != nil || ReadRolledBack(state) != nil {
-		t.Fatalf("clear: %v %+v", err, ReadRolledBack(state))
+	if err := ClearRolledBack(state); err != nil || mustReadRollbacks(t, state) != nil {
+		t.Fatalf("clear: %v %+v", err, mustReadRollbacks(t, state))
 	}
 	if err := ClearRolledBack(state); err != nil {
 		t.Fatalf("clear twice: %v", err)
@@ -1388,5 +1388,28 @@ func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
 	defer s.mu.Unlock()
 	if len(s.pending) != 0 {
 		t.Fatalf("len(pending) after evicting all alerts = %d, want 0 (%v)", len(s.pending), s.pending)
+	}
+}
+
+func mustReadRollbacks(t *testing.T, dir string) []RolledBack {
+	t.Helper()
+	list, err := LoadRolledBack(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+func TestRecordRolledBackPreservesUnreadableHistory(t *testing.T) {
+	dir := t.TempDir()
+	file := RolledBackFile(dir)
+	if err := os.WriteFile(file, []byte("truncated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordRolledBack(dir, os.Args[0], "failed"); err == nil {
+		t.Fatal("discarded unreadable history")
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "truncated" {
+		t.Fatalf("history changed: %q, %v", got, err)
 	}
 }
