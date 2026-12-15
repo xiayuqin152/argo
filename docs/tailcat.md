@@ -15,7 +15,7 @@ Use an Argo/argo build that includes the helper (see below).
 * New Mac pairing: on the development machine run
   `argo pair --transport tailcat` (optional `--host dev.example` keeps the
   usual address for a later direct connection). Paste the `argotc1:` code into
-  Argo's **添加开发机**. The existing 10-minute, single-use pairing still applies.
+  Argo's **添加远程**. The existing 10-minute, single-use pairing still applies.
 * Existing paired host: run `argo tailcat code`. In Argo, edit that host, choose
   **Tailcat**, paste the code and save, then reconnect the existing window.
   The code must match its saved certificate pin and gateway port. The host ID,
@@ -83,17 +83,17 @@ it does not implement a new network stack or gateway protocol.
   therefore carries its helper, with no system installation or PATH lookup.
   An ordinary `go build ./cmd/loomd` remains useful for development/tests, and
   explicitly rejects Tailcat enable because it has no bundled helper.
-* `mac/build.sh`: builds, signs and bundles **both** darwin-arm64 and
-  darwin-amd64 helpers in Resources/tailcat; generates SHA-256/size manifest
-  after signing, verified before every Mac launch. No brew or user-installed
+* `mac/build.sh` bundles the signed helper for the selected Mac architecture
+  in Resources/tailcat. A manifest records its SHA-256 and size after signing.
+  The client verifies the manifest before each launch. No brew or user-installed
   tailcat is required. Bundles license/notice files of every linked module;
   `scripts/tailcat-notices.py OUTPUT` collects them from the locked graph.
   It copies only license/notice documents (source files such as
   `license_test.go` are excluded) and rebuilds OUTPUT on every run, so a built
   tree stays valid for `go list ./...` and `go vet ./...`.
   The app's signature covers helpers, manifest and notices.
-* `mac/remote.sh` / `make remote`: both Linux argo architectures include their
-  helper. The `make` build also writes `bin/tailcat-licenses`; keep these notices when
+* `scripts/build-linux-release.sh` builds both Linux architectures independently.
+  Each service includes its matching helper. The `make` build also writes `bin/tailcat-licenses`; keep these notices when
   redistributing Linux binaries (`scripts/tailcat-notices.py OUTPUT` can produce
   another copy).
 

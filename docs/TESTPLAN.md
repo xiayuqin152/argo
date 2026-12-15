@@ -175,7 +175,7 @@
 | D-PTY-05 | 子进程 `trap '' HUP; sleep 1000` | DELETE | 先 SIGHUP，3 s 后 SIGKILL 进程组；孙进程也结束 | go `TestKillHangsUpThenKills` | 否 |
 | D-PTY-06 | 有 3 个终端（一个 Agent） | `argo stop` 后 `argo serve --daemon` | ptyd pid 不变；终端 id、ws、title、cwd、command、context、agent 元数据从 ptyd 取回；io 重连回放 | go `TestTerminalsSurviveServeRestart` | 否 |
 | D-PTY-07 | 同上 | 用新编译的 Argo（同 ptyd 协议版本）`make install` 后重启 serve | ptyd 复用、终端存活；`argo version --json` 的 `ptyd` 不变 | go `TestMakeInstallReplacesByRename` + sh | 否 |
-| D-PTY-08 | 同上 | 用把协议版本 +1 的构建启动 serve | 新 socket `ptyd-v2.sock`；旧 ptyd 不被杀；serve 不连接旧 socket（破坏性升级须由壳确认，见 M-DEP） | go `TestSecondDaemonRefusesAndVersionIsChecked`（补跨版本） | 否 |
+| D-PTY-08 | 同上 | 用把协议版本 +1 的构建启动 serve | 新 socket `ptyd-v2.sock`；旧 ptyd 不被杀；serve 不连接旧 socket（不兼容的切换须在主机上处理终端确认，见 M-DEP） | go `TestSecondDaemonRefusesAndVersionIsChecked`（补跨版本） | 否 |
 | D-PTY-09 | ptyd 在跑 | 再启动一个 `argo ptyd` | 第二个因 flock 拒绝，退出非 0 | go `TestSecondDaemonRefusesAndVersionIsChecked` | 否 |
 | D-PTY-10 | socket | 检查目录 0700、socket 0600；用另一个 uid（`sudo -u nobody` 不可用时用 `LOOM_PTYD_TEST_SOCKET` + 伪造 peercred 单测） | 非同 uid 被拒 | go `TestPeerAllowedOnlySameUID` | 否 |
 | D-PTY-11 | 终端里 `cd /tmp && bash` 再 `cd /etc` | `GET /api/terminals/{id}` | cwdNow=/etc（前台进程组首进程）；进程不可读时等于 cwd | go `TestCwdNowFollowsTheForegroundProcessAndContextIsKept` | 否 |
@@ -215,17 +215,17 @@
 | D-TASK-05 | runner 被 kill -9 | `status` | reconcile 为 failed，不永远 running | go `TestReconcileTask` | 否 |
 | D-TASK-06 | `LOOM_EXTERNAL_TASKS` | `<cli>-task` 外派被 lead 发起（任意 `<cli>-task` runner） | 进入团队，显示外派中 | go `TestGeminiTaskLaunchedByLeadJoinsTheTeam`、`TestOtherTaskRunnerJoinsTheTeam` | 否 |
 
-### 2.11 version / deploy / install（v1.4、v1.5、v1.8 大文件不打包）
+### 2.11 版本、安装与独立更新
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| D-VER-01 | 构建 | `argo version --json` | `{version, commit, ptyd:1}`，合法 JSON | go（补） | 否 |
-| D-VER-02 | `make remote` | 交叉编译 | `bin/linux-amd64/argo`、`bin/linux-arm64/argo` 存在，`file` 显示静态链接（CGO_ENABLED=0），arm64 用 `qemu-aarch64` 跑 `version`（若可用） | sh | 否 |
-| D-VER-03 | 旧 Argo 在跑 | `make install` | `mv -f` 原子替换，运行中的进程不受影响（`/proc/<pid>/exe` 显示 deleted 旧文件仍在跑） | go `TestMakeInstallReplacesByRename` | 否 |
-| D-VER-04 | `argo rg install`，经 `HTTPS_PROXY=http://127.0.0.1:7890` | 下载 ripgrep 15.2.0 musl | sha256 与 api.md 写死的值一致才落盘到 `~/.local/bin/rg`；校验失败不留半成品 | go（假 HTTP 服务）+ sh（真实一次） | 否 |
+| D-VER-01 | 发布构建 | `argo version --json` | 版本、build、commit、ptyd 协议与构建一致 | go | 否 |
+| D-VER-02 | 指定 VERSION、BUILD | `make linux-release` | 两种架构的 Linux 程序、`argo-linux.json` 和安装器在同一目录，程序摘要与清单及安装器一致 | sh | 否 |
+| D-VER-03 | 旧版已停止 | 使用新二进制 `install --link PATH` 并启动 | 切换现有安装链接，保留自定义路径与原有数据 | go `TestUpdateStoppedLegacyInstall`、`TestUpdateFromCustomInstallWhenStopped` | 否 |
+| D-VER-04 | 开发机需要 ripgrep | 通过 HTTPS 代理执行 `argo rg install` | 核对内置摘要后安装，校验失败不保留半成品 | go | 否 |
 | D-VER-05 | 同上，`config.json` 的 `network` | 不设环境变量只设 config | 走 config 代理 | go（补） | 否 |
 | D-VER-06 | `argo vscode install`（无 `--tarball`） | 下载 openvscode v1.109.5 | 见 V-INS | go + sh | 否 |
-| D-VER-07 | `make deploy HOST=` | 对本机 `localhost` 部署到 `$T` 目录（若 Makefile 支持 INSTALL_DIR 覆盖） | 只替换目标路径的 Argo | sh | 否 |
+| D-VER-07 | 临时目录内安装的服务 | 分别使用 `argo update --check` 和 `argo update --binary PATH` | 检查不重启。离线切换只替换目标实例，拒绝跨实例操作 | go `TestE2EUpdateWrongInstance`、`TestE2EUpdateKeepsTerminalAndPrivateLink` | 否 |
 
 ## 3. VS Code（V，api.md v1.5、v1.9）
 
@@ -491,19 +491,19 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 | B-LOG-01 | 字节 SSO | 手动登录一次 → 重启 app → Agent 打开同站 | 登录态保留；Agent 标签共用 | 手工 Mac | 是 |
 | B-LOG-02 | 谷歌登录 | 登录页输入账号 | 能输入并进入下一步；若要求人工验证，用接管完成；结果如实记录 | 手工 Mac | 是 |
 
-## 6. Mac 壳（M，api.md v1.1、v1.4、v1.8）
+## 6. Mac 客户端
 
-开发机上能做的只有 `bash -n mac/build.sh` 和代码审查；`swift` 用例指 `mac/Tests/LoomKitTests`（`worktrees/mac` 已有 `DeployTests`、`PortsTests`、`SSHTests`），在 Mac 上 `cd mac && swift test`。
+Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppKit 交互、系统权限、真机安装与重启使用 Mac 验证。
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | M-BLD-01 | 开发机 | `bash -n mac/build.sh`；`grep -n 'rg\|openvscode' mac/build.sh` | 语法通过；不再下载 rg 和 openvscode（v1.8） | sh | 否 |
-| M-BLD-02 | Mac | `mac/build.sh`（`LOOM_REMOTE_BINS` 指向 scp 来的 `bin/linux-*`） | 产出 `dist/Argo.dmg`、`dist/Argo.zip`；app 内只有 `remote/linux-{amd64,arm64}/argo` 和 `manifest.json`；`codesign -dv` 显示 ad-hoc；最低系统 macOS 14 | 手工 Mac | 是 |
+| M-BLD-02 | 具备签名与构建环境 | `mac/build.sh` 并检查 ZIP、DMG 和应用目录 | 只携带对应架构的 Darwin 服务与 Tailcat。验证签名和架构，无 Linux 二进制或远程安装清单 | `scripts/verify-mac-bundle.py`，另做实机安装 | 是 |
 | M-BLD-03 | Mac | `swift test` | 全部通过 | swift | 是 |
-| M-CON-01 | 已保存主机 | 连接 | 隧道参数：`-o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -N -L 127.0.0.1:<本地>:127.0.0.1:3430`；不用 ControlMaster；本地端口按主机固定 | swift `testTunnelListensOnLoopbackOnly`、`testTunnelNeverUsesControlMasterAndRunsNoCommand` | 是 |
-| M-CON-02 | 主机字段 | 主机名/路径含引号、反斜杠、空格、`;` | 拒绝或安全转义，远程脚本是单引号单词 | swift `testShRejectsQuotesAndBackslashes`、`testEveryScriptIsOneSingleQuotedWord` | 是 |
-| M-CON-03 | 主机密钥变更 / 未知主机 | 连接 | 变更时警告中间人；未知时要求确认 | swift `testChangedHostKeyWarnsAboutManInTheMiddle`、`testUnknownHostKeyAsksToConfirmFirst` | 是 |
-| M-CON-04 | 认证失败、Argo 不存在（127）、不可执行（126） | 连接 | 中文错误，指出原因 | swift `testAuthFailure`、`testExit127And126` | 是 |
+| M-CON-01 | 远程服务已经运行 | `argo pair` 后添加配对，退出并再次连接 | 重用原凭据，不重新配对，不写远程安装目录 | Swift、手工 | 是 |
+| M-CON-02 | 直接连接或 Tailcat | 粘贴配对码或读取剪贴板中的二维码 | 解析传输方式、主机和指纹，输入错误时不持久化凭据 | Swift、手工 | 是 |
+| M-CON-03 | 配对后远端证书变更 | 连接 | 停止重试并提示重新核实主机 | Swift、Go，手工 | 是 |
+| M-CON-04 | 配对过期、凭据撤销、API 太旧 | 分别尝试连接 | 对应原因和恢复方式明确，未就绪的主机不注册页面路由 | Swift、手工 | 是 |
 | M-CON-05 | 本地端口被占 | 连接 | 选别的空闲端口（TIME_WAIT 视为空闲） | swift `PortsTests` | 是 |
 | M-TUN-01 | 已连接 | Mac 短暂断 Wi-Fi，在三次尝试预算内恢复；再断到预算耗尽后恢复，然后合盖唤醒 | 预算内退避恢复，同version/commit不重载页面；耗尽后显示「重新连接」，合盖唤醒或网络恢复时自动开始新一轮，终端进程未受影响 | Swift `ReconnectCycleTests` + 手工 Mac | 是 |
 | M-TUN-02 | 专用测试开发机已连接 | 按自有 PID 停止测试网关再恢复 | control 自动恢复；日志分客户端关闭、读/写错误、心跳超时、服务关闭，无 token | Go `TestControlCloseReasons` / `TestControlWriteFailureRecordsFirstCauseOnce` + 手工 Mac | 是 |
@@ -511,16 +511,16 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 | M-TUN-04 | Mac 睡眠 1 小时后唤醒 | 观察；再于重试耗尽后睡眠唤醒 | 未耗尽时3秒探活，失败按剩余预算重连；已耗尽时唤醒自动开始新一轮（30 秒内不重复），不再需要用户点击，同代码页面状态保留 | Swift `testProbeCanAdvanceOneScheduledAttemptButCannotAddOrBypassExhaustion`、`ReconnectCycleTests` + 手工 Mac | 是 |
 | M-TUN-05 | 主页面已加载 | 断开后用同版本/commit 恢复，再用新 commit 恢复；加载期间再变更一次 | 同代码保留页面草稿；新版本/commit 自动绕过缓存加载新版网页并恢复布局；加载期间的第二次变化不丢 | Swift `WorkspacePageRecoveryTests` + 手工 Mac | 是 |
 | M-TUN-06 | 测试网关 | pong 延迟 300 ms，连续探活/心跳；随后手动退出 Mac | 300 ms 不误判断开；退出不自动重连；历史仅 EOF 的日志不推断为用户退出 | Go `TestControlAcceptsDelayedHeartbeatResponses`；macOS `testProbeAllowsThreeHundredMillisecondRoundTrip` + 手工 Mac | 是 |
-| M-DEP-01 | 开发机无 Argo | 连接 | 一次 ssh 探测（uname、version、sha256sum、rg）→ stdin 上传到 `~/.local/bin/.Argo.<随机>` → 校验 → chmod → mv | swift `testFreshInstallThenNothingToDo`、`testMissingPiecesInstall` | 是 |
-| M-DEP-02 | sha 相同 | 连接 | 不上传 | swift `testUpToDateInstallsNothing` | 是 |
-| M-DEP-03 | 上传后校验不符 | 连接 | 不替换 | swift `testChecksumMismatchInstallsNothing` | 是 |
-| M-DEP-04 | 版本不同、ptyd 协议相同 | Mac 连接严格“收完正文才回复”的网关 | 先头再完整正文，读唯一结果；10 秒连接限时不覆盖上传/安装期限；重启后终端存活 | Swift `GatewayUpgradeTests` / macOS `GatewayUpgradeNetworkTests`；Go `TestUpgradeDoesNotReplyBeforeCompleteBody`；升级演练四场景 | 是 |
-| M-DEP-05 | ptyd 协议不同；头被拒/上传中断 | 取消或确认升级；模拟立即拒绝、半途关闭 | 取消继续旧版；确认才发 force；拒绝显示原服务端原因，优先于 broken pipe；中途断开有明确错误并结束 | Swift `testConfirmedPTYDChangeSendsForce` / `GatewayUpgradeTests` + 手工 Mac | 是 |
-| M-DEP-06 | 自动安装关 / 自定义 Argo 路径 / 裸命令名 | 连接 | 关时不动；自定义路径同样适用；裸名不替换 | swift `testAutoInstallOffDoesNothing`、`testBareNameIsNeverReplaced` | 是 |
-| M-DEP-07 | 未知架构 | 连接 | 提示手动部署，已装的 Argo 继续用 | swift `testUnknownArchOnlyNotes` | 是 |
+| M-DEP-01 | 新的 Linux 主机 | 在主机运行 `argo-install.sh` | 校验当前架构的文件后安装，启用自启动，显示配对码 | sh、Go | 否 |
+| M-DEP-02 | 客户端和服务 build 不同，API 兼容 | 配对、重连和唤醒 | 不改写服务安装与链接，不打断现有终端 | Swift、手工 | 是 |
+| M-DEP-03 | 清单或下载文件与实际摘要不符 | 安装或更新 | 拒绝切换，原有版本可用 | `TestUpdateRelease`、sh | 否 |
+| M-DEP-04 | 服务在线，存在运行中终端 | 在主机显式更新兼容版本 | 服务恢复，终端和原 shell 存活，客户端重连 | `TestE2EUpdateKeepsTerminalAndPrivateLink` | 否 |
+| M-DEP-05 | 不兼容的状态格式、不可接管终端或新版本启动失败 | 分别执行预检和更新 | 拒绝不兼容的切换，失败切换回退并记录原因 | `TestUpdateRefusalsKeepLink`、`TestUpdateSupervisorRollback` | 否 |
+| M-DEP-06 | 旧服务使用自定义链接 | 执行迁移命令 | 沿用原路径，不生成并行安装 | `TestUpdateFromCustomInstallWhenStopped`、手工 | 否 |
+| M-DEP-07 | 不支持的 Linux 架构 | 执行安装脚本 | 说明该架构不受支持，既有安装不变 | sh | 否 |
 | M-DEP-08 | Linux 开发机缺 rg / VS Code，下载暂停或失败 | Mac 连接/浏览器直接访问 | serve 后台单次安装；主界面、普通终端立即可用；不发送 gateway control install；编辑器/历史搜索显示进度，失败后认证 POST 重试，完成自动加载，不显示手动命令；D39 本机 Mac 不安装编辑器，不显示编辑器入口 | Go `TestBackgroundDependencies` / `TestDependencyRetrySingleFlight`，Swift `testWorkspaceReadinessDoesNotWaitForOptionalDependencies`，Chromium `e2e-dependencies.mjs` + 手工 Mac | 是 |
 | M-D39-01 | 本机 Mac 无编辑器能力 | 私有 mock `--no-editor` + Chromium | `#code` 收起、无 VS Code iframe、⌘B/编辑器按钮/审阅命令不可执行、文件链接走 `openExternal` 绝对路径；开发机 mock 含 `editor` 时右侧 iframe 照常打开 | `web/dev/e2e-editor-capability.mjs`（两条断言均做变异验证） | 是 |
-| M-DEP-09 | 远端登录 shell 是 bash 且 .bashrc 有输出 | 连接 | 探测结果解析不受干扰 | swift `testWorksThroughBashLoginShell`、`testParsesNormalOutput`、`testDropsUnexpectedValues` | 是 |
+| M-DEP-09 | 有网络限制的主机 | 传入同版本的离线文件和依赖包 | 本地校验后完成安装，已有服务使用原配置 | sh、Go | 否 |
 | M-DEP-10 | 下载中关闭编辑器/历史搜索或切换工作区 | 等待/重开 | 页面轮询停止，后台下载继续；重开读取真实状态；不重建其他已加载编辑器；未变化的失败状态保留重试按钮键盘焦点 | Chromium `e2e-dependencies.mjs` + 手工 Mac | 是 |
 | M-DEP-11 | 并发重试/恶意参数/未认证/服务退出 | POST 固定依赖 retry/停止私有 serve | 单飞只下载一次；body/query/任意目标拒绝；关闭取消并回收下载；不删除完整安装 | Go `TestDependencyRetrySingleFlight` / `TestDependencyDownloadStopsWhenServerCloses` | 否 |
 | M-WIN-01 | 两台主机 | 各开一个窗口；同主机开两个窗口 | 互不影响；cookie 不互相覆盖（D-AUTH-09）；同主机两个窗口时浏览器宿主后连接的接替 | 手工 Mac | 是 |
@@ -532,7 +532,7 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 | M-NTF-03 | `setTitle` | 切上下文 | 窗口标题更新 | 手工 Mac | 是 |
 | M-NTF-04 | 普通浏览器（非 Mac 壳）、自动化或定时任务触发通知 | 在 Chromium/Safari 打开 web UI，触发自动化或定时任务通知 | 不再出现浏览器系统通知；设置页只显示「Agent 通知由 Mac 版 Argo 发出」，不请求通知权限 | cdp + 手工 | 否 |
 | M-NTF-05 | 手动启动 CLI 的 waiting/done 信号（Mac 壳） | 在普通终端手敲 claude/codex，让它提问/完成；分别开关两个通知开关 | waiting 只受「需要你时通知」控制，done 只受「完成时通知」控制；看着终端时不弹，离开后 waiting 补发；看过后通知撤回 | 手工 Mac | 是 |
-| M-IO-01 | 主线程 | Instruments Time Profiler 录连接、重连、部署过程 | 主线程无同步 ssh/文件/端口探测（无 > 100 ms 卡顿） | 手工 Mac | 是 |
+| M-IO-01 | 主线程 | Instruments Time Profiler 录连接、重连与配对过程 | 主线程无同步文件或端口探测，无超过 100 ms 的卡顿 | 手工 Mac | 是 |
 | M-CK-01 | 没有保存过选择 | 打开 设置 › 浏览器 | 「允许第三方 Cookie」默认开，说明写着和 Chrome 一致；保存的选择按开发机各一份，坏值回到默认 | swift `testDefaultIsChromesAllow`、`testChoiceIsSavedPerHost`、`testMalformedSavedValueFallsBackToAllow`；`web/dev/e2e-browser-cookies.mjs` | 部分 |
 | M-CK-02 | 策略 allow / block | 对该开发机的浏览器数据存储应用策略 | allow = 这个存储的 ITP 关，block = ITP 开；调用后读回确认；重复应用无害；来回切换都生效 | swift `testAllowTurnsItpOffAndTakes`、`testBlockTurnsItpOnAndTakes`、`testApplyingTwiceIsHarmless`、`testTogglingMovesTheStoreBothWays`（私有 SPI 只在 Mac 上，这里用假开关） | 部分 |
 | M-CK-03 | WebKit 没有 selector / 调用不生效 | 应用 allow | 不调用不存在的 selector，不崩；状态 `unsupported`/`failed`；设置里显示关且禁用并写明原因，点击不发请求；每次启动最多弹一次说明 | swift `testMissingSwitchDegradesWithoutTouchingTheStore`、`testSwitchThatDoesNotTakeIsReportedAsFailed`、`testUnreadableSwitchIsNotClaimedAsApplied`；node `browser-cookies.test.mjs`；`e2e-browser-cookies.mjs` 第 5 步 | 部分 |
@@ -676,12 +676,13 @@ snapshot 脚本（Playwright injectedScript bundle）可以先在开发机的 he
 开发机上的用例全部过了之后再做，预计 30~40 分钟。每步后面括号是对应用例，结果直接在本节打勾或把截图发回。
 
 准备（一次）
-1. 在开发机：`cd <loom 仓库> && make remote`。在 Mac：`scp -r devbox:<loom 仓库>/bin/linux-* ~/loom-bins/`，然后 `cd <loom 仓库>/mac && LOOM_REMOTE_BINS=~/loom-bins ./build.sh && swift test`。（M-BLD-02、M-BLD-03）
+1. 在具备构建环境的 Mac 上运行 `mac/build.sh` 和 `cd mac && swift test`，或取得已签名的 Release 安装包。（M-BLD-02、M-BLD-03）
 2. 打开 `dist/Argo.dmg`，拖进「应用程序」，打开 Argo。
 
-连接与部署
-3. 新建主机，填开发机 ssh 名，连接。看到进度后进入主界面；若提示安装 rg / VS Code，等它装完。（M-CON-01、M-DEP-01、M-DEP-08）
-4. 再连一次（退出 app 重开）：应该秒进，不再上传。（M-DEP-02）
+连接与配对
+
+3. 在独立的测试主机按 [安装说明](../README.md#连接远程) 启动服务。Mac 选择「添加远程」并粘贴配对码，检查可选资源尚未就绪时能否直接使用终端。（M-CON-01、M-DEP-01、M-DEP-08）
+4. 退出客户端再重开，核对主机凭据、服务 PID、版本、打开的终端和工作区。（M-DEP-02）
 
 终端与联动
 5. 点侧栏一个仓库 → 标签栏 ＋ → 新终端，敲 `htop` 再 `q`；切到另一个仓库再切回来，感受是否 < 0.1 s、不闪。（W-TERM-12、P-08）
@@ -717,7 +718,7 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 25. 子 Agent 不抢标签（OR-2）：起一个 Claude Code Agent，让它「并行派 3 个子 Agent 各读一个文件」，同时你在另一个标签的 shell 里打字：标签数量不变、当前标签不变、打字不断；子成员只出现在侧栏该 Agent 下和团队抽屉里。
 26. 不弹「恶意软件」（OR-4）：Argo 开着用 30 分钟，期间把 Argo 窗口切到后台再切回至少 10 次：不出现「已阻止恶意软件」或任何 codex/claude 相关弹窗。终端执行 `pgrep -lP $(pgrep -x Argo)`：子进程只有 `ssh`（v1.14 网关上线后应为空）。
 27. 本地网络权限放行（OR-5）：即第 15、16 步——`lna.html` 上 `local-network`、`loopback-network`、`local-network-access` 三项都显示 granted 且内网 fetch 成功；databus 页不白屏。
-28. 升级不丢终端（OR-6）：开 5 个终端（其中 1 个 Agent，正在运行），用新版 Argo.app 覆盖安装并重开（或网关上线后由连接时自动推送新 Argo）：5 个终端都在、画面回放完整、Agent 还在跑，可以继续输入。
+28. 升级不丢终端（OR-6）。开 5 个终端，其中 1 个运行 Agent。先单独更新 Mac 客户端，核对远程服务版本和 PID 未变化。再在 Linux 上更新兼容版本，验证 5 个终端和原 shell 均可接回。
 29. 远程滚动不卡（OR-8）：在终端 `less /usr/share/dict/words`（或在 Claude Code 里翻历史），两指快速上下滑：跟手、不发涩；Web Inspector「网络」→ 该终端的 WebSocket 帧：一次快速滑动发出的帧数不多于这段时间的动画帧数（明显少于滚轮格数）。状态栏应显示 RTT（v1.10；目前未实现，见第 12 节缺陷）。
 30. 断线只显示「状态未知」（OR-11）：第 10 步关 Wi-Fi 时，每个终端窗格底部显示「连接中断，终端状态未知（没有结束），正在重新连接…」，没有任何窗格或标签显示「已退出」；恢复后所有终端和 Agent 都在，标签和拆分布局不变。
 31. 多主机互不覆盖（OR-12）：两台开发机都建一个同路径的工作区（如都是 `~/workspaces/demo_workspace`），两边各开不同的标签、拆分、浏览器标签并各自登录一次：来回切换窗口、退出重开 Argo 后，两边的标签、布局、登录 cookie、浏览器登录态都是各自的，没有互相覆盖。
@@ -894,7 +895,7 @@ latest、download、sha256、坏 zip 拒绝、缺 arch、manifest 校验、版�
 | AU-23 | 更新成功 | 看 `/Applications`、废纸篓与启动后的目录 | 旧版在废纸篓里是可读的 `Argo-旧版本-XXXXXXXX.app`，Finder 可「放回原处」；没有 `.argo-backup-*` 遗留；新版可启动 | 手工 | 是 |
 | AU-24 | 同一 build/commit、两个不同 sha256 的包 | 让第一个来源的包签名者不匹配 | 下载后被 DR 拒绝，自动改选另一台并重新弹确认框；两台都不匹配时提示「这几台开发机提供的 build N 都不是由当前 Argo 的签名者签名的…」；菜单不再显示可安装行 | 手工 | 是 |
 | AU-25 | 构造 `..`、绝对路径、符号链接、重名、超高解压比、ZIP64 的 zip | 更新 | 在 `ditto` 之前被拒绝，提示「更新包格式不安全」，旧版不动；`mac/build.sh` 的正常包通过 | 手工 + Linux 单测 | 是 |
-| AU-26 | 两台 Mac 连同一台开发机；M2 先把开发机推到更新的 Argo，随后 supervisor 回滚到 M1 的版本 | 观察 M1 | M2 推送后 M1 状态栏出现「开发机上的 Argo 较新」和「降级…」；回滚后提示清除，不需要完整重连 | 手工 | 是 |
+| AU-26 | 两台 Mac 连同一台测试主机 | 在主机更新服务，再演练失败回退 | 两台 Mac 按最新服务版本重连，客户端更新不触发主机安装 | 手工 | 是 |
 | AU-27 | 故意让主机历史/缩放偏好损坏，再删除主机或清除历史 | 检查偏好 | `<key>.corrupt` 随主机/历史一起删除，不再留在偏好里 | 手工 + Linux 单测 | 是 |
 | AU-10 | 包体积 | 对比上一版构建的 `Argo-macos-<arch>.zip` 大小 | 没有明显增大；未引入 Sparkle 等第三方更新框架 | 手工 + `sh` | 部分 |
 
@@ -911,21 +912,21 @@ ZIP 中央目录预检和分离重启脚本无法在 Linux 执行；ZIP 检查�
 
 ## 版本错配（SK，A → A2 升级路径）
 
-只读审查报告第 5 节的真机清单。SK-01/02/03/04/05/06/07/08/09/10/11 需在真实 Mac 上做；
+SK-01 到 SK-11 需在真实 Mac 上执行。
 SK-12/13 在开发机上只读核对；SK-14/15 可在 Linux 上配合真实 Argo 验证。
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| SK-01 | A2 Mac，开发机是 A，自动升级开 | 打开第一个窗口 | 自动推送 A2 的 Argo；5 个终端和 1 个运行中的 Agent 都保持；页面重载一次；状态文字能看出版本变化 | 手工 | 是 |
-| SK-02 | A2 Mac，开发机是 A，自动升级关 | 在终端和浏览器窗格里按 ⌘F ⌘G ⌘= ⌘- ⌘0 ⌘R ⌘[ ⌘]，看地址栏，看设置 | 记录哪些键失效；缺少壳能力时页面禁用入口并提示升级 Mac 上的 Argo（修复后） | 手工 | 是 |
+| SK-01 | A2 Mac 和兼容的 A 服务 | 打开第一个窗口 | 能直接连接，保持原有 5 个终端和 1 个运行中的 Agent，远端程序版本不变 | 手工 | 是 |
+| SK-02 | A2 Mac 和低于最低 API 的 A 服务 | 连接、按主机提示更新服务再重连 | 首次显示版本不兼容，不加载页面。服务更新后恢复工作区与快捷键 | 手工 | 是 |
 | SK-03 | A 的 Mac 连接中，手动换开发机 Argo 为 A2 | 看重载后的页面，试查找、缩放键、清除历史 | 记录失效项；页面按 `window.loom.shell.caps` 禁用入口或提示升级（修复后） | 手工 | 是 |
-| SK-04 | 开发机是 A2，A 的 Mac | 启动 A、点「重新连接」 | 被拒绝，弹窗说明「拒绝降级…升级 Argo」；Argo 仍是 A2，serve 不重启 | 手工 + `go` | 是 |
-| SK-05 | 一台 A、一台 A2 的 Mac | 两台轮流连接 | 开发机版本不翻转；A 的降级请求被拒绝 | 手工 | 是 |
+| SK-04 | A2 服务和带旧版升级协议的客户端 | 尝试连接 | 旧升级请求收到明确的不可用回复，远端链接不变，服务不重启 | Go、手工 | 是 |
+| SK-05 | 不同版本、API 兼容的两台 Mac | 两台交替连接 | 两台均可用，服务版本保持不变 | 手工 | 是 |
 | SK-06 | A2→A 回滚（从废纸篓或 DMG 装回 A） | 打开已有主机；回滚后让 A2 启动过的 Claude 会话调用 `phone_*`，并 `/mcp` 重连 | 无崩溃；工具失败有明确提示；Keychain、Mac 能力权限的表现记录在案 | 手工 | 是 |
 | SK-07 | A 包和 A2 包 | `codesign -dr - Argo.app` 比较指定要求；手动覆盖和应用内更新各做一次 | 记录是否出现 Keychain 授权弹窗，辅助功能、屏幕录制、通知权限是否保留 | 手工 | 是 |
 | SK-08 | A 正在运行 | 直接覆盖 `/Applications/Argo.app`；选错架构的包 | 记录 Finder 的提示和启动结果；选错架构的提示清楚 | 手工 | 是 |
 | SK-09 | 测试构建在 `install()` 的 trash 和 move 之间加可控延迟 | 延迟期间 SIGKILL | 记录 `/Applications`、废纸篓、`.argo-update-*` 的状态 | 手工 | 是 |
-| SK-10 | 应用内更新完成 | 看首次启动后的窗口、标签、布局、浏览器登录态、端口 | 全部保留；首窗口自动推送 Argo 后页面重载一次 | 手工 | 是 |
+| SK-10 | 客户端应用内更新完成 | 看首次启动后的窗口、标签、布局、浏览器登录态与端口 | 原状态保留，不触发远程服务安装 | 手工 | 是 |
 | SK-11 | 本地 build 1264 的 Mac；CI 产出的包 | `argo app publish` 该 CI 包，检查更新 | `publish` 拒绝并说明两边的 build；`--force` 才能发布 | 手工 + `go` | 是 |
 | SK-12 | 开发机 | 只读检查已启用定时任务的 cron；用 `web/dev/run-upgrade-rehearsal.sh clean` 以真实 A 二进制和复制的状态走 A→A2 | A2 启动成功；无效任务在设置页显式标为 invalid 并有原因；状态文件未被改写 | 手工 + `go` | 否 |
 | SK-13 | 开发机 | 只读检查 `~/.config/loom/config.json` 有无顶层 `"proxy"` | 无；如有，在升级前用 `argo setup --proxy` 写入 `network`（A2 不再迁移该字段） | 手工 | 否 |

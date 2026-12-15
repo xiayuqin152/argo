@@ -55,8 +55,8 @@ export const ALLOWED = [
     why: 'the section that documents the rename and its migration has to name the old program, link, unit and pairing prefix',
   },
   {
-    files: /^README\.md$/, re: /^## 后台程序改名为 argo[\s\S]*?(?=\n## |$(?![\s\S]))/gm,
-    why: 'the upgrade note for users of Argo 1.0.9 names what they had (loomd, ~/.local/bin/loomd, loomd.service) and what the commands were',
+    files: /^README\.md$/, re: /旧的 `loomd` 安装沿用原状态目录/g,
+    why: 'the Linux migration note identifies the former binary name for existing installations',
   },
   {
     files: /^internal\/binname\/binname\.go$/, re: /^loomd$/g,
