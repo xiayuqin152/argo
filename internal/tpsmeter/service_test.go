@@ -224,6 +224,66 @@ func TestBackfillReadsRecentTailOnly(t *testing.T) {
 	}
 }
 
+type cancelAfterReadAt struct {
+	*strings.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelAfterReadAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.Reader.ReadAt(p, off)
+	r.cancel()
+	return n, err
+}
+
+func TestBackfillCancelDuringProbe(t *testing.T) {
+	data := strings.Repeat("x", 2<<20) + "\n"
+	for _, name := range []string{"timestamp", "model"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := cancelAfterReadAt{strings.NewReader(data), cancel}
+			var n int64
+			var err error
+			if name == "timestamp" {
+				_, n, err = recentOffset(ctx, r, r.Size(), t0)
+			} else {
+				_, n, err = lastCodexModelBefore(ctx, r, r.Size())
+			}
+			if !errors.Is(err, context.Canceled) || n != probeSize {
+				t.Fatalf("read=%d err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestBackfillLargeRecords(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.clock.set(at(10))
+	path := r.path("big.jsonl")
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	// Both timestamps follow large payloads. Samples inside those lines
+	// cannot advance the start or require a second full read.
+	for _, id := range []string{"first", "second"} {
+		row := assistant(5, id, "A", 7, 0)
+		row["message"].(line)["content"] = strings.Repeat("x", 2<<20)
+		write(t, path, row)
+	}
+	size := fileSize(t, path)
+	h := r.svc.History(t.Context(), q)
+	stats := r.svc.Stats()
+	if h.Stats.Requests != 2 || stats.BytesRead < size || stats.BytesRead > size+(1<<20) {
+		t.Fatalf("large cold read: size=%d stats=%+v calls=%d", size, stats, h.Stats.Requests)
+	}
+	// A large line in the *old* part must not pull the whole suffix into
+	// the forward scan when the cutoff can be found near the tail.
+	old := strings.Repeat(`{"timestamp":"2026-11-01T10:00:00Z"}`+"\n", 30000)
+	data := old + `{"content":"` + strings.Repeat("x", 2<<20) + `"}` + "\n" + old
+	start, read, err := recentOffset(t.Context(), strings.NewReader(data), int64(len(data)), t0.Add(-Retention))
+	if err != nil || start <= 0 || int64(len(data))-start+read > 1<<20 || data[start-1] != '\n' {
+		t.Fatalf("old middle: start=%d read=%d err=%v", start, read, err)
+	}
+}
+
 // A transcript truncated or replaced is read again; what it contributed
 // before is dropped, never counted twice.
 func TestResetFileRebuilds(t *testing.T) {
@@ -358,6 +418,229 @@ func TestHistoryWithoutSubscriber(t *testing.T) {
 		t.Fatalf("history started a watch")
 	}
 	waitStopped(t, r.svc)
+}
+
+func TestHistoryCancelledBeforeDiscovery(t *testing.T) {
+	s := New(Options{
+		Homes: func() []usagestats.Home { t.Fatal("discovered homes"); return nil },
+		Agents: func(map[string]usagestats.Home) (map[string]AgentRef, error) {
+			t.Fatal("looked up agents")
+			return nil, nil
+		},
+	})
+	defer s.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h := s.History(ctx, HistoryQuery{Range: time.Hour, Dim: DimAgent, Models: true})
+	if !reflect.DeepEqual(h, History{}) || s.Stats() != (TailStats{}) {
+		t.Fatalf("cancelled query: %+v, %+v", h, s.Stats())
+	}
+}
+
+// Cancel at an observed scanner boundary without sleeps or physical IO timing.
+type cancelOnProgress struct {
+	context.Context
+	check func()
+}
+
+func (c cancelOnProgress) Err() error {
+	if c.Context.Err() == nil {
+		c.check()
+	}
+	return c.Context.Err()
+}
+
+func TestHistoryCancelAndResume(t *testing.T) {
+	for _, stage := range []string{"cold", "append", "replace"} {
+		t.Run(stage, func(t *testing.T) {
+			r := newRig(t, time.Second)
+			r.clock.set(at(10))
+			s := r.svc
+			path, other := r.path("a.jsonl"), r.path("b.jsonl")
+			q := HistoryQuery{Range: time.Minute, Since: at(0), Step: time.Minute, Models: true}
+			if stage == "replace" {
+				write(t, path, user(0), assistant(1, "old", "old", 999, 0))
+				s.History(t.Context(), q)
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(t, path, user(-4010))
+			if stage == "append" {
+				s.History(t.Context(), q)
+			}
+			// The first split starts outside retention. Its later line moves
+			// completion into the window but only the first has the maximum.
+			write(t, path, assistant(-4000, "first", "A", 7, 0))
+			prefix := fileSize(t, path)
+			big := assistant(2, "first", "A", 5, 0)
+			big["message"].(line)["content"] = strings.Repeat("x", 2<<20)
+			write(t, path, big, user(3), assistant(7, "second", "B", 13, 3), stop(7))
+			write(t, other, user(4), assistant(9, "last", "A", 17, 0))
+			size := fileSize(t, path)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var cancelledAt time.Time
+			before := s.Stats()
+			s.History(cancelOnProgress{ctx, func() {
+				if tf := s.files[path]; tf != nil && tf.scanner != nil && tf.scanner.BytesRead() > 256<<10 {
+					cancelledAt = time.Now()
+					cancel()
+				}
+			}}, q)
+			partial := s.Stats()
+			t.Logf("cancel: bytes=%d file=%d committed=%d latency=%v", partial.BytesRead-before.BytesRead, size, prefix, time.Since(cancelledAt))
+			if ctx.Err() == nil || partial.Reads != before.Reads+1 || partial.BytesRead-before.BytesRead >= size ||
+				s.files[path].scanner.Offset() != prefix || s.meter.Len() != 1 {
+				t.Fatalf("interrupted: %v stats=%+v requests=%d", ctx.Err(), partial, s.meter.Len())
+			}
+			h := s.History(t.Context(), q)
+			after := s.Stats()
+			if got, want := after.BytesRead-partial.BytesRead, size-prefix+fileSize(t, other); got != want || after.Reads != partial.Reads+2 {
+				t.Fatalf("resume read %d, want %d bytes, stats=%+v", got, want, after)
+			}
+			fresh := New(s.opts)
+			defer fresh.Close()
+			want := fresh.History(t.Context(), q)
+			if h.Usage.Output[0] != 37 || h.Usage.Requests[0] != 3 || !reflect.DeepEqual(h, want) {
+				t.Fatalf("resumed history differs from full read: %+v vs %+v", h.Usage, want.Usage)
+			}
+			if !reflect.DeepEqual(s.History(t.Context(), q), h) || s.Stats() != after {
+				t.Fatalf("unchanged query read or applied data again: %+v", s.Stats())
+			}
+		})
+	}
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
+}
+
+func TestHistoryCancelledWalkKeepsExistingFiles(t *testing.T) {
+	r := newRig(t, time.Second)
+	s := r.svc
+	r.clock.set(at(10))
+	write(t, r.path("s.jsonl"), user(0), assistant(2, "one", "A", 7, 0))
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	initial := s.History(t.Context(), q)
+	before := s.Stats()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.now = func() time.Time { cancel(); return r.clock.now() }
+	s.History(ctx, q)
+	s.now = r.clock.now
+	if h := s.History(t.Context(), q); !reflect.DeepEqual(h, initial) || s.Stats() != before {
+		t.Fatalf("cancelled discovery lost a cursor: %+v -> %+v", before, s.Stats())
+	}
+}
+
+func TestHistoryConcurrentUpdates(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.clock.set(at(10))
+	path := r.path("s.jsonl")
+	q := HistoryQuery{Range: time.Minute, Step: time.Minute, Since: at(0), Models: true}
+	check := func(wantOutput, wantRequests, wantBytes int64) {
+		t.Helper()
+		before := r.svc.Stats()
+		const readers = 8
+		start := make(chan struct{})
+		results := make(chan History, readers)
+		for range readers {
+			go func() {
+				<-start
+				results <- r.svc.History(t.Context(), q)
+			}()
+		}
+		close(start)
+		for range readers {
+			h := <-results
+			if h.Usage == nil || h.Usage.Output[0] != wantOutput || h.Usage.Requests[0] != wantRequests {
+				t.Errorf("concurrent query: got %+v, want %d output and %d requests", h.Usage, wantOutput, wantRequests)
+			}
+		}
+		if got := r.svc.Stats().BytesRead - before.BytesRead; got != wantBytes {
+			t.Fatalf("%d readers read %d bytes, want %d", readers, got, wantBytes)
+		}
+	}
+	write(t, path, user(0), assistant(2, "split", "A", 7, 0))
+	size := fileSize(t, path)
+	check(7, 1, size)
+	write(t, path, assistant(4, "split", "A", 11, 0), user(5))
+	next := fileSize(t, path)
+	check(11, 1, next-size)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	row, err := json.Marshal(assistant(7, "new", "B", 13, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(append(row, '\r')); err != nil {
+		t.Fatal(err)
+	}
+	check(11, 1, int64(len(row)+1))
+	check(11, 1, 0)
+	if _, err := f.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	check(24, 2, int64(len(row)+2))
+	check(24, 2, 0)
+}
+
+func TestHistoryCancelWaitingForReader(t *testing.T) {
+	r := newRig(t, time.Second)
+	s := r.svc
+	s.opts.Watch = nil
+	s.opts.Agents = func(map[string]usagestats.Home) (map[string]AgentRef, error) {
+		t.Error("cancelled agent lookup started")
+		return nil, nil
+	}
+	write(t, r.path("s.jsonl"), user(0), assistant(2, "one", "A", 7, 0))
+	// Hold a real history reader after it has serialized transcript IO.
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var first sync.Once
+	s.now = func() time.Time {
+		first.Do(func() { close(started); <-release })
+		return at(10)
+	}
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	owner := make(chan History, 1)
+	go func() { owner <- s.History(t.Context(), q) }()
+	<-started
+	wait := func(query HistoryQuery) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		waiter := make(chan History, 1)
+		go func() { waiter <- s.History(ctx, query) }()
+		select {
+		case h := <-waiter:
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !reflect.DeepEqual(h, History{}) {
+				t.Errorf("waiter: %+v err=%v", h, ctx.Err())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancelled waiter blocked behind the owner")
+		}
+	}
+	wait(q)
+	// With a live subscriber the agent lookup also needs the file list.
+	stop := s.Subscribe(func(Frame) { t.Error("cancelled tail emitted a frame") })
+	wait(HistoryQuery{Dim: DimAgent})
+	stop()
+	waitStopped(t, s)
+	unblock()
+	if h := <-owner; h.Stats.Output != 7 || s.Stats().Reads != 1 {
+		t.Fatalf("owner was interrupted: %+v, %+v", h.Stats, s.Stats())
+	}
 }
 
 // Drive the real scanner, meter and HTTP response together: the same native
@@ -538,7 +821,7 @@ func TestHistoryTranscriptAliases(t *testing.T) {
 	if err := os.Link(original, link); err != nil {
 		t.Fatal(err)
 	}
-	svc.catchUp(homes, false, []string{alias, link})
+	svc.catchUp(t.Context(), homes, false, []string{alias, link})
 	check(svc.meter.History(at(-40), at(20), time.Minute, "", nil))
 	// A new enumeration order must not hide the native session name.
 	homes[0], homes[1] = homes[1], homes[0]
@@ -549,7 +832,7 @@ func TestHistoryTranscriptAliases(t *testing.T) {
 	if err := os.Remove(original); err != nil {
 		t.Fatal(err)
 	}
-	svc.catchUp(homes, false, []string{original})
+	svc.catchUp(t.Context(), homes, false, []string{original})
 	check(svc.meter.History(at(-40), at(20), time.Minute, "", nil))
 	check(svc.History(t.Context(), q))
 }
@@ -1058,7 +1341,7 @@ func TestTailSkipsNamedPipe(t *testing.T) {
 	path := r.path("replaced.jsonl")
 	write(t, path, user(0), assistant(4, "a", "A", 25, 0))
 	s := r.svc
-	s.catchUp(s.opts.Homes(), true, nil)
+	s.catchUp(t.Context(), s.opts.Homes(), true, nil)
 	if s.Stats().Files != 1 {
 		t.Fatal("no initial transcript")
 	}
@@ -1068,11 +1351,11 @@ func TestTailSkipsNamedPipe(t *testing.T) {
 	if err := syscall.Mkfifo(path, 0600); err != nil {
 		t.Fatal(err)
 	}
-	s.catchUp(s.opts.Homes(), false, []string{path})
+	s.catchUp(t.Context(), s.opts.Homes(), false, []string{path})
 	if s.Stats().Files != 0 || s.meter.Len() != 0 {
 		t.Fatalf("retained a replaced transcript: %+v", s.Stats())
 	}
-	s.catchUp(s.opts.Homes(), true, nil)
+	s.catchUp(t.Context(), s.opts.Homes(), true, nil)
 	if s.Stats().Files != 0 {
 		t.Fatalf("tailing named pipe: %+v", s.Stats())
 	}
@@ -1097,7 +1380,7 @@ func TestBackfillCodexModelWindow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		start, read, err := lastCodexModelBefore(f, info.Size())
+		start, read, err := lastCodexModelBefore(t.Context(), f, info.Size())
 		if err != nil || start != want || read > maxRead {
 			t.Fatalf("context at %d, %d bytes read, err=%v, want %d within %d bytes", start, read, err, want, maxRead)
 		}
@@ -1222,7 +1505,7 @@ func TestNamedAliasTargetReplaced(t *testing.T) {
 			r.clock.set(at(10))
 			s := r.svc
 			if mode != "discovery" {
-				s.catchUp(s.opts.Homes(), true, nil)
+				s.catchUp(t.Context(), s.opts.Homes(), true, nil)
 			}
 			// The session name wins even if the watcher reports the target first.
 			alias, target := r.path("aaaaaaaa-0000-0000-0000-000000000012.jsonl"), r.path("b.jsonl")
@@ -1234,7 +1517,7 @@ func TestNamedAliasTargetReplaced(t *testing.T) {
 			if mode == "target first" {
 				paths[0], paths[1] = target, alias
 			}
-			s.catchUp(s.opts.Homes(), mode == "discovery", paths)
+			s.catchUp(t.Context(), s.opts.Homes(), mode == "discovery", paths)
 			check := func(want int64) {
 				t.Helper()
 				got := s.meter.History(at(0), at(10), time.Minute, DimNone, nil)
@@ -1251,14 +1534,14 @@ func TestNamedAliasTargetReplaced(t *testing.T) {
 			if err := os.Chtimes(target, at(8), at(8)); err != nil {
 				t.Fatal(err)
 			}
-			s.catchUp(s.opts.Homes(), false, []string{target})
+			s.catchUp(t.Context(), s.opts.Homes(), false, []string{target})
 			check(6)
 			// Only the target is notified, although both names change identity.
 			write(t, target+".new", user(0), assistant(5, "new", "A", 5, 0))
 			if err := os.Rename(target+".new", target); err != nil {
 				t.Fatal(err)
 			}
-			s.catchUp(s.opts.Homes(), false, []string{target})
+			s.catchUp(t.Context(), s.opts.Homes(), false, []string{target})
 			check(5)
 		})
 	}

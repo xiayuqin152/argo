@@ -2,7 +2,10 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -68,11 +71,37 @@ type RateScanner struct {
 	file   jsonlFile
 	model  string
 	cwd    string
+	read   int64
 }
 
 // NewRateScanner starts at offset, which must be the start of a record.
 func NewRateScanner(engine, path string, offset int64) *RateScanner {
-	return &RateScanner{engine: engine, file: newMeterFile(engine, path, offset)}
+	s := &RateScanner{engine: engine, file: newMeterFile(engine, path, offset)}
+	s.file.reader = func(_ context.Context, f *os.File) io.Reader {
+		return rateReader{f, &s.read}
+	}
+	return s
+}
+
+type rateReader struct {
+	*os.File
+	n *int64
+}
+
+func (r rateReader) Read(p []byte) (int, error) {
+	n, err := r.File.Read(p)
+	*r.n += int64(n)
+	return n, err
+}
+
+// BytesRead includes buffered and unterminated bytes from the last read.
+func (s *RateScanner) BytesRead() int64 { return s.read }
+
+// CaughtUp also covers an unchanged, unterminated last record. A cancelled
+// scan must resume even when no more bytes have arrived.
+func (s *RateScanner) CaughtUp(info os.FileInfo) bool {
+	prev := s.file.identity
+	return s.file.eof && os.SameFile(prev, info) && prev.Size() == info.Size() && prev.ModTime().Equal(info.ModTime())
 }
 
 // Offset is the byte position after the last complete record read.
@@ -83,6 +112,15 @@ func (s *RateScanner) Offset() int64 { return s.file.offset }
 // still returned; ErrNativeUsageReset means the file was truncated or
 // replaced and the caller must start it again.
 func (s *RateScanner) Read() ([]RateEvent, error) {
+	return s.ReadContext(context.Background())
+}
+
+// ReadContext uses the same cancellable, image-aware reader as UsageScanner.
+// Even on cancellation the returned events cover all records through Offset.
+func (s *RateScanner) ReadContext(ctx context.Context) ([]RateEvent, error) {
+	s.read = 0
+	s.file.ctx = ctx
+	defer func() { s.file.ctx = nil }()
 	var out []RateEvent
 	err := s.file.readRecords(func(line []byte) bool { return rateRelevant(s.engine, line) }, func(line []byte) error {
 		switch s.engine {

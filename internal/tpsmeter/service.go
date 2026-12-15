@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"loom/internal/agent/providers"
 	"loom/internal/usagestats"
 )
@@ -62,10 +64,11 @@ type Service struct {
 	now  func() time.Time
 	tick time.Duration
 
-	// ioMu serializes transcript reads and guards the tail state.
-	ioMu      sync.Mutex
+	// ioMu serializes transcript scans and guards files. A waiting history
+	// request can leave without interrupting the reader.
+	ioMu      *semaphore.Weighted
 	files     map[string]*tailFile
-	synced    time.Time // when the files were last caught up
+	lastScan  time.Time
 	lastPrune time.Time
 
 	mu      sync.Mutex
@@ -74,7 +77,7 @@ type Service struct {
 	dirty   map[string]bool
 	last    Frame
 	hasLast bool
-	stop    chan struct{} // non-nil while the tail runs
+	stop    context.CancelFunc // non-nil while the tail runs
 	done    chan struct{}
 	closed  bool
 	stats   TailStats
@@ -108,7 +111,7 @@ func New(opts Options) *Service {
 	if opts.Tick <= 0 {
 		opts.Tick = time.Second
 	}
-	return &Service{opts: opts, now: opts.Now, tick: opts.Tick, files: map[string]*tailFile{},
+	return &Service{opts: opts, now: opts.Now, tick: opts.Tick, ioMu: semaphore.NewWeighted(1), files: map[string]*tailFile{},
 		meter: NewMeter(), subs: map[*subscriber]struct{}{}, dirty: map[string]bool{}}
 }
 
@@ -126,9 +129,10 @@ func (s *Service) Subscribe(send func(Frame)) (cancel func()) {
 	s.subs[sub] = struct{}{}
 	if s.stop == nil {
 		prevDone := s.done
-		s.stop, s.done = make(chan struct{}), make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		s.stop, s.done = cancel, make(chan struct{})
 		s.hasLast = false
-		go s.run(s.stop, s.done, prevDone)
+		go s.run(ctx, s.done, prevDone)
 	} else if s.hasLast {
 		send(s.last)
 	}
@@ -147,7 +151,7 @@ func (s *Service) unsubscribe(sub *subscriber) {
 
 func (s *Service) stopLocked() {
 	if s.stop != nil {
-		close(s.stop)
+		s.stop()
 		s.stop = nil
 	}
 }
@@ -184,20 +188,21 @@ func (s *Service) Stats() TailStats {
 	return s.stats
 }
 
-func (s *Service) run(stop, done, prevDone chan struct{}) {
+func (s *Service) run(ctx context.Context, done, prevDone chan struct{}) {
 	defer close(done)
 	if prevDone != nil {
 		<-prevDone
-		select {
-		case <-stop:
-			return
-		default:
-		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	homes := s.opts.Homes()
 	var roots []string
 	var watched []os.FileInfo
 	for _, h := range homes {
+		if ctx.Err() != nil {
+			return
+		}
 		root := usagestats.TranscriptRoot(h.Engine, h.Path)
 		if info, err := os.Stat(root); err == nil && info.IsDir() {
 			if slices.ContainsFunc(watched, func(prev os.FileInfo) bool { return os.SameFile(prev, info) }) {
@@ -211,32 +216,32 @@ func (s *Service) run(stop, done, prevDone chan struct{}) {
 		unwatch, err := s.opts.Watch(roots, s.changed)
 		if err != nil {
 			log.Printf("tps: 无法监听 transcript 目录：%v", err)
-			s.fail(stop, "无法监听 transcript 目录："+err.Error())
+			s.fail(ctx, "无法监听 transcript 目录："+err.Error())
 			return
 		}
 		defer unwatch()
 	}
-	s.catchUp(homes, true, nil)
-	s.emit()
+	s.catchUp(ctx, homes, true, nil)
+	s.emit(ctx)
 	ticker := time.NewTicker(s.tick)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-stop:
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.catchUp(homes, false, s.takeDirty())
-			s.emit()
+			s.catchUp(ctx, homes, false, s.takeDirty())
+			s.emit(ctx)
 		}
 	}
 }
 
 // fail ends the current subscribers' feed and lets the next subscription
-// start over. stop is the failing tail's; a newer tail is left alone.
-func (s *Service) fail(stop chan struct{}, msg string) {
+// start over. A newer tail is left alone.
+func (s *Service) fail(ctx context.Context, msg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stop != stop {
+	if ctx.Err() != nil {
 		return
 	}
 	f := Frame{Type: "tps", T: s.now().UnixMilli(), Error: msg}
@@ -269,9 +274,12 @@ func (s *Service) takeDirty() []string {
 	return out
 }
 
-func (s *Service) emit() {
+func (s *Service) emit(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	now := s.now()
 	s.stats.Ticks++
 	r := s.meter.Rate(now)
@@ -289,13 +297,22 @@ func (s *Service) emit() {
 
 // catchUp reads what was appended. discover lists every transcript and
 // tracks those written within Retention (a start, or a history request with
-// no tail running); otherwise only the changed paths are read.
-func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string) {
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+// no tail running); otherwise only the changed paths are read. A history
+// request supplies no homes so that discovery waits for scan admission.
+func (s *Service) catchUp(ctx context.Context, homes []usagestats.Home, discover bool, paths []string) {
+	if s.ioMu.Acquire(ctx, 1) != nil {
+		return
+	}
+	defer s.ioMu.Release(1)
+	if discover && homes == nil {
+		homes = s.opts.Homes()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	now := s.now()
 	cutoff := now.Add(-Retention)
-	if s.synced.Before(cutoff) {
+	if s.lastScan.Before(cutoff) {
 		// Nothing read for longer than the history holds: start fresh from
 		// each file's recent tail instead of reading all that was appended.
 		s.files = map[string]*tailFile{}
@@ -303,11 +320,17 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 		s.meter = NewMeter()
 		s.mu.Unlock()
 	}
+	// An interrupted first scan can already have committed complete lines.
+	// Keep their meter and cursors together for the next request.
+	s.lastScan = now
 	var targets []*tailFile
 	var retired []string
 	if !discover {
 	changes:
 		for _, path := range paths {
+			if ctx.Err() != nil {
+				return
+			}
 			h, ok := homeOf(homes, path)
 			if !ok {
 				continue
@@ -352,20 +375,26 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 				path = tf.path
 				h = usagestats.Home{Engine: tf.engine, Path: tf.home, Label: tf.cli}
 			}
-			if tf := s.track(h, path, info, cutoff); tf != nil {
-				targets = append(targets, tf)
-			}
+			targets = append(targets, s.track(h, path, info))
 		}
 	}
 	if discover {
+		trees := usagestats.ListHomeTranscripts(ctx, homes)
+		// A cancelled walk returns nil. Keep the previous owners.
+		if ctx.Err() != nil {
+			return
+		}
 		targets = targets[:0]
 		unseen := maps.Clone(s.files)
 		var incomplete []usagestats.Home
-		for _, tree := range usagestats.ListHomeTranscripts(context.Background(), homes) {
+		for _, tree := range trees {
 			if tree.Err != nil {
 				incomplete = append(incomplete, tree.Home)
 			}
 			for _, file := range tree.Files {
+				if ctx.Err() != nil {
+					return
+				}
 				path, info := file.Path, file.Info
 				delete(unseen, path)
 				if info.ModTime().Before(cutoff) {
@@ -374,15 +403,17 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 					}
 					continue
 				}
-				if tf := s.track(tree.Home, path, info, cutoff); tf != nil {
-					tf.aliases = file.Aliases
-					targets = append(targets, tf)
-				}
+				tf := s.track(tree.Home, path, info)
+				tf.aliases = file.Aliases
+				targets = append(targets, tf)
 			}
 		}
 		// A directory can be searchable but not listable. Preserve the
 		// previous file unless it disappeared or a readable alias took over.
 		for path, tf := range unseen {
+			if ctx.Err() != nil {
+				return
+			}
 			if _, failed := homeOf(incomplete, path); failed {
 				info, err := os.Stat(path)
 				stillPresent := err == nil && info.Mode().IsRegular() && os.SameFile(tf.info, info)
@@ -400,13 +431,19 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 		s.drop(retired...)
 	}
 	for _, tf := range targets {
-		s.read(tf, now, cutoff)
+		if ctx.Err() != nil {
+			break
+		}
+		s.read(ctx, tf, now, cutoff)
 	}
-	s.synced = now
 	if discover || len(targets) > 0 || len(retired) > 0 || s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= 15*time.Second || now.Before(s.lastPrune) {
-		s.lastPrune = now
 		s.mu.Lock()
-		s.meter.Prune(now)
+		// A later split can move a call's completion into retention. Keep
+		// its earlier counters until the interrupted scan has caught up.
+		if ctx.Err() == nil {
+			s.lastPrune = now
+			s.meter.Prune(now)
+		}
 		s.stats.Files = len(s.files)
 		s.mu.Unlock()
 	}
@@ -421,12 +458,13 @@ func homeOf(homes []usagestats.Home, path string) (usagestats.Home, bool) {
 	return usagestats.Home{}, false
 }
 
-// track returns the tail of path, starting a new one at its recent part.
-func (s *Service) track(h usagestats.Home, path string, info os.FileInfo, cutoff time.Time) *tailFile {
+// track records the selected file. Defer backfill until we actually read it.
+func (s *Service) track(h usagestats.Home, path string, info os.FileInfo) *tailFile {
 	var aliases []string
 	if tf := s.files[path]; tf != nil {
-		if info.Size() == tf.info.Size() && !info.ModTime().Equal(tf.info.ModTime()) {
-			// A same-length rewrite cannot be consumed as an append.
+		if !os.SameFile(info, tf.info) || info.Size() < tf.info.Size() ||
+			info.Size() == tf.info.Size() && !info.ModTime().Equal(tf.info.ModTime()) {
+			// A rewrite can replace the uncommitted part of a partial read.
 			aliases = tf.aliases
 			s.drop(path)
 		} else {
@@ -442,12 +480,7 @@ func (s *Service) track(h usagestats.Home, path string, info os.FileInfo, cutoff
 			return tf
 		}
 	}
-	offset, n, err := backfillOffset(path, h.Engine, cutoff)
-	s.addRead(n, false)
-	if err != nil {
-		return nil
-	}
-	tf := &tailFile{path: path, aliases: aliases, info: info, engine: h.Engine, home: h.Path, cli: h.Label, scanner: providers.NewRateScanner(h.Engine, path, offset)}
+	tf := &tailFile{path: path, aliases: aliases, info: info, engine: h.Engine, home: h.Path, cli: h.Label}
 	s.files[path] = tf
 	return tf
 }
@@ -461,58 +494,69 @@ func (s *Service) drop(paths ...string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) read(tf *tailFile, now, cutoff time.Time) {
-	before := tf.scanner.Offset()
-	events, err := tf.scanner.Read()
+func (s *Service) read(ctx context.Context, tf *tailFile, now, cutoff time.Time) {
+	var events []providers.RateEvent
+	var err error
+	var before int64
+	if tf.scanner != nil {
+		if tf.scanner.CaughtUp(tf.info) {
+			return
+		}
+		before = tf.scanner.Offset()
+		events, err = tf.scanner.ReadContext(ctx)
+	}
 	reset := errors.Is(err, providers.ErrNativeUsageReset)
 	if reset {
-		// Truncated or replaced: forget what this file contributed and read
-		// its recent part again.
+		// The file changed between discovery and opening it.
 		s.mu.Lock()
 		s.meter.Drop(tf.path)
 		s.mu.Unlock()
-		offset, n, berr := backfillOffset(tf.path, tf.engine, cutoff)
-		s.addRead(n, false)
+	}
+	if tf.scanner == nil || reset {
+		offset, n, berr := backfillOffset(ctx, tf.path, tf.engine, tf.info.Size(), cutoff)
+		if n > 0 {
+			s.mu.Lock()
+			s.stats.BytesRead += n
+			s.mu.Unlock()
+		}
 		if berr != nil {
 			delete(s.files, tf.path)
 			return
 		}
 		tf.scanner = providers.NewRateScanner(tf.engine, tf.path, offset)
 		before = offset
-		events, err = tf.scanner.Read()
+		events, err = tf.scanner.ReadContext(ctx)
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		s.drop(tf.path)
 		return
 	}
-	read := tf.scanner.Offset() - before
-	s.addRead(read, read > 0 || reset)
-	if len(events) == 0 {
-		return
-	}
+	// ReadContext advances through complete lines even on cancellation.
+	// Apply exactly those events before releasing the scan lock.
 	s.mu.Lock()
-	s.meter.Apply(tf.path, tf.engine, tf.cli, events, now)
-	s.mu.Unlock()
-}
-
-func (s *Service) addRead(n int64, counted bool) {
-	s.mu.Lock()
-	s.stats.BytesRead += n
-	if counted {
+	defer s.mu.Unlock()
+	s.stats.BytesRead += tf.scanner.BytesRead()
+	if tf.scanner.Offset() > before || reset {
 		s.stats.Reads++
 	}
+	if len(events) > 0 {
+		s.meter.Apply(tf.path, tf.engine, tf.cli, events, now)
+	}
+}
+
+func (s *Service) refresh(ctx context.Context) {
+	s.mu.Lock()
+	running := s.stop != nil
 	s.mu.Unlock()
+	if !running {
+		s.catchUp(ctx, nil, true, nil)
+	}
 }
 
 // Sources answers from the meter for the window ending now, reading what
 // was appended first when no tail runs (as History does).
 func (s *Service) Sources(window time.Duration) []SourceStat {
-	s.mu.Lock()
-	running := s.stop != nil
-	s.mu.Unlock()
-	if !running {
-		s.catchUp(s.opts.Homes(), true, nil)
-	}
+	s.refresh(context.Background())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -534,15 +578,20 @@ type HistoryQuery struct {
 
 // History answers from the meter. With no tail running it first reads
 // what was appended since the last read. The gateway calibration, when on,
-// is sampled after the meter's lock is released.
+// is sampled after the meter's lock is released. A cancelled query returns
+// an empty result and leaves completed records available for the next one.
 func (s *Service) History(ctx context.Context, q HistoryQuery) History {
-	s.mu.Lock()
-	running := s.stop != nil
-	s.mu.Unlock()
-	if !running {
-		s.catchUp(s.opts.Homes(), true, nil)
+	if ctx.Err() != nil {
+		return History{}
 	}
-	agents, agentsErr := s.agentLookup(q.Dim)
+	s.refresh(ctx)
+	if ctx.Err() != nil {
+		return History{}
+	}
+	agents, agentsErr := s.agentLookup(ctx, q.Dim)
+	if ctx.Err() != nil {
+		return History{}
+	}
 	h := func() History {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -556,7 +605,7 @@ func (s *Service) History(ctx context.Context, q HistoryQuery) History {
 	if agentsErr != nil {
 		h.AgentsError = "读取 Agent 记录失败，按目录分线：" + agentsErr.Error()
 	}
-	if s.opts.Gateway != nil {
+	if s.opts.Gateway != nil && ctx.Err() == nil {
 		h.Gateway = s.opts.Gateway.Speeds(ctx)
 	}
 	return h
@@ -564,16 +613,21 @@ func (s *Service) History(ctx context.Context, q HistoryQuery) History {
 
 // agentLookup maps a tailed transcript to its Argo Agent through the
 // transcript's native session id (FT162-02).
-func (s *Service) agentLookup(dim Dimension) (AgentLookup, error) {
+func (s *Service) agentLookup(ctx context.Context, dim Dimension) (AgentLookup, error) {
 	if dim != DimAgent || s.opts.Agents == nil {
 		return nil, nil
 	}
-	s.ioMu.Lock()
+	if err := s.ioMu.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
 	files := make(map[string]usagestats.Home, len(s.files))
 	for path, tf := range s.files {
 		files[path] = usagestats.Home{Engine: tf.engine, Path: tf.home}
 	}
-	s.ioMu.Unlock()
+	s.ioMu.Release(1)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	refs, err := s.opts.Agents(files)
 	if err != nil {
 		return nil, err

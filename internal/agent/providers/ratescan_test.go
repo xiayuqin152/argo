@@ -1,11 +1,52 @@
 package providers
 
 import (
+	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestRateScannerCancelInsideImage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rate.jsonl")
+	first := encoded(t, kiroLine("first", 1, 10, 20, 0, 0))
+	image := kiroLine("image", 2, 30, 40, 0, 0)
+	obj(image["message"])["content"] = []object{{"type": "image", "source": object{
+		"type": "base64", "data": meterPNG(t, 7<<20),
+	}}}
+	rest := encoded(t, image, kiroLine("last", 3, 50, 60, 0, 0))
+	mustWrite(t, path, first+rest)
+
+	s := NewRateScanner("claude", path, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Deliver the first LF and a full image fragment before cancelling
+	// inside the next source read, independent of disk speed.
+	source := s.file.reader
+	s.file.reader = func(ctx context.Context, f *os.File) io.Reader {
+		r := source(ctx, f)
+		return io.MultiReader(io.LimitReader(r, int64(len(first))+(256<<10)), &cancellingTranscriptReader{Reader: r, cancel: cancel})
+	}
+	got, err := s.ReadContext(ctx)
+	t.Logf("cancel: read=%d offset=%d file=%d", s.BytesRead(), s.Offset(), len(first)+len(rest))
+	if !errors.Is(err, context.Canceled) || len(got) != 1 || got[0].Key != "first" ||
+		s.Offset() != int64(len(first)) || s.BytesRead() != s.Offset()+(512<<10) {
+		t.Fatalf("interrupted read: events=%+v err=%v", got, err)
+	}
+
+	s.file.reader = source
+	got, err = s.Read()
+	if err != nil || len(got) != 2 || got[0].Key != "image" || got[0].Output != 40 || got[1].Key != "last" ||
+		s.Offset() != int64(len(first)+len(rest)) || s.BytesRead() != int64(len(rest)) {
+		t.Fatalf("resume: events=%+v offset=%d bytes=%d err=%v", got, s.Offset(), s.BytesRead(), err)
+	}
+	if more, err := s.Read(); err != nil || len(more) != 0 || s.BytesRead() != 0 {
+		t.Fatalf("warm: events=%+v bytes=%d err=%v", more, s.BytesRead(), err)
+	}
+}
 
 func TestRateScannerCodexInputAccounting(t *testing.T) {
 	for _, kind := range []string{"token_usage_record", "event_msg"} {
