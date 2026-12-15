@@ -46,8 +46,8 @@ type Service struct {
 	// the ledger on restart so a task that survived the daemon still blocks a
 	// new round.
 	inflight map[string]string
-	// unknown maps an item to the round whose liveness could not be established
-	// after a restart (a transient task-store/ptyd read failure). Such a round
+	// unknown maps an item to the round awaiting a status probe on restart.
+	// A transient task-store/ptyd read failure keeps the round pending. It
 	// stays "running" and keeps its concurrency slot while a bounded reconcile
 	// retries with backoff. An authoritative ended or not-found observation
 	// settles it; exhausting the retries records an explicit unknown ending and
@@ -87,10 +87,15 @@ type Service struct {
 	// Restore can put the item back with its ID, cursor and history. It is
 	// memory only: after a restart New drops the runs of items no longer listed.
 	trash map[string]deletedItem
-	// unsaved holds round results whose write failed (BG483-02). The watcher
-	// that observed the ending has exited, so Tick writes them with its next
-	// save and only then frees each item's slot and announces the result.
+	// unsaved holds endings from restart probes and failed watcher writes
+	// (BG483-02). Keep the slot until the ledger records the result.
 	unsaved []finishedRound
+	// missedUntil holds the cutoff for missed-slot bookkeeping until it is
+	// saved. Tick must apply the catch-up policy before processing live slots.
+	missedUntil map[string]time.Time
+	// A target returned by a runner already exists, even when recording its
+	// ID failed. Keep it in memory and retry the write on an otherwise idle Tick.
+	targetDirty bool
 
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -128,6 +133,10 @@ type nextSlot struct {
 	ok     bool
 }
 
+func (n nextSlot) matches(expr string, cursor time.Time) bool {
+	return n.expr == expr && n.cursor.Equal(cursor) && n.cursor.Location() == cursor.Location()
+}
+
 // Snapshot is the settings page's list response.
 type Snapshot struct {
 	Timezone string     `json:"timezone"`
@@ -155,7 +164,7 @@ func New(o Options) (*Service, error) {
 		o.PollInterval = time.Second
 	}
 	s := &Service{opts: o, inflight: map[string]string{}, unknown: map[string]string{}, seen: map[string]bool{}, nexts: map[string]nextSlot{}, prechecks: map[string]precheckRecord{},
-		invalid: map[string]string{}, subs: map[chan Notice]struct{}{}, trash: map[string]deletedItem{}}
+		invalid: map[string]string{}, subs: map[chan Notice]struct{}{}, trash: map[string]deletedItem{}, missedUntil: map[string]time.Time{}}
 	doc, found, readOnly, err := loadState(o.StateFile)
 	if err != nil {
 		return nil, fmt.Errorf("读取定时任务状态失败：%w", err)
@@ -192,13 +201,24 @@ func New(o Options) (*Service, error) {
 		}
 		s.doc.Runs = slices.DeleteFunc(s.doc.Runs, func(r Run) bool { return !listed[r.ItemID] })
 	}
-	for _, r := range s.doc.Runs {
-		s.seen[planKey(r)] = true
-	}
+	s.indexRunsLocked()
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	unreload, unlock := statefile.OnTextRewritten(s.reloadText), statefile.LockText(stateKind.Name, s.lockText)
 	s.untext = func() { unreload(); unlock() }
 	return s, nil
+}
+
+// indexRunsLocked restores the slot owners and plan keys from the ledger.
+func (s *Service) indexRunsLocked() {
+	for _, r := range s.doc.Runs {
+		s.seen[planKey(r)] = true
+		if r.Status == RunRunning {
+			// Start probes these outside mu. A manual run must not steal the
+			// slot before the probe returns.
+			s.inflight[r.ItemID] = r.ID
+			s.unknown[r.ItemID] = r.ID
+		}
+	}
 }
 
 func (s *Service) Start() {
@@ -210,6 +230,9 @@ func (s *Service) Start() {
 		return
 	}
 	s.started = true
+	// Publish the downtime boundary before an injected Tick or a concurrent
+	// edit can run. Status probes and actual launches stay outside mu.
+	s.queueMissedLocked(s.opts.Now())
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go s.run()
@@ -224,10 +247,19 @@ func (s *Service) Close() {
 	s.closed = true
 	s.cancel()
 	s.mu.Unlock()
+	s.wg.Wait()
+	s.mu.Lock()
+	// Dispatch can finish during shutdown. Preserve its target for the next
+	// daemon if storage recovered before another tick could retry the write.
+	if s.targetDirty {
+		if err := s.saveLocked(s.doc); err != nil {
+			log.Printf("schedule: 关闭时保存运行目标失败: %v", err)
+		}
+	}
+	s.mu.Unlock()
 	if s.untext != nil {
 		s.untext()
 	}
-	s.wg.Wait()
 }
 
 // reloadText takes the state file back after the purge of internal data
@@ -259,13 +291,24 @@ func (s *Service) reloadTextLocked() {
 	if err != nil || !found || doc.Items == nil || doc.Runs == nil || doc.Cursors == nil {
 		return
 	}
+	// The text rewrite read the last committed ledger. A launch since then
+	// may still be waiting for its target ID to reach disk.
+	if s.targetDirty {
+		for i := range doc.Runs {
+			r := &doc.Runs[i]
+			if r.Status == RunRunning && r.TaskID == "" && r.TerminalID == "" {
+				if cur, err := s.runByIDLocked(r.ID); err == nil {
+					r.TaskID, r.TerminalID = cur.TaskID, cur.TerminalID
+				}
+			}
+		}
+	}
 	s.doc = doc
 }
 
 func (s *Service) run() {
 	defer s.wg.Done()
-	s.resume()
-	s.markMissed(s.opts.Now())
+	s.resumeRounds()
 	ticker := time.NewTicker(s.opts.TickInterval)
 	defer ticker.Stop()
 	for {
@@ -294,7 +337,13 @@ func (s *Service) Tick(now time.Time) {
 		s.mu.Unlock()
 		return
 	}
-	var next savedState
+	s.advanceAndUnlock(now, true)
+}
+
+// advanceLocked applies queued results, downtime and (on a live Tick) new
+// slots in that order. All slot changes take effect in the same ledger write.
+func (s *Service) advanceLocked(now time.Time, live bool) []pendingStart {
+	next := s.doc
 	cloned := false
 	ensureNext := func() *savedState {
 		if !cloned {
@@ -304,30 +353,24 @@ func (s *Service) Tick(now time.Time) {
 		return &next
 	}
 	var starts []pendingStart
-	var added []string
 	var purged []string
-	if s.hasExpiredTrashLocked(now) {
+	firstRun, firstNotice := len(s.doc.Runs), len(s.doc.Notices)
+	if live && s.hasExpiredTrashLocked(now) {
 		purged = s.purgeTrashLocked(ensureNext(), now)
+		firstRun = len(next.Runs)
 	}
-	changed := len(purged) > 0 || len(s.unsaved) > 0
-	// Results queued by a failed write are applied first; the item a result
-	// frees may run its due slot in this same write.
-	var notices []Notice
+	// A result can free its item's slot for a catch-up or a live round
+	// in the same write. Leave inflight unchanged until it succeeds.
 	var freed map[string]bool
 	if len(s.unsaved) > 0 {
 		st := ensureNext()
 		freed = map[string]bool{}
 		for _, f := range s.unsaved {
-			if n := s.finishRun(st, f.runID, f.status, f.summary, f.failure, f.at); n != nil {
-				notices = append(notices, *n)
-			}
-			for itemID, runID := range s.inflight {
-				if runID == f.runID {
-					freed[itemID] = true
-				}
-			}
+			s.finishRun(st, f.runID, f.status, f.summary, f.failure, f.at)
+			freed[f.runID] = true
 		}
 	}
+	var lines []string
 	for _, item := range s.doc.Items {
 		if !item.Enabled {
 			continue
@@ -338,9 +381,15 @@ func (s *Service) Tick(now time.Time) {
 		if s.unknown[item.ID] != "" {
 			continue // liveness unproven after restart; reconcile owns this item
 		}
-		cursor := s.doc.Cursors[item.ID]
-		if !cursor.IsZero() {
-			if cached, ok := s.nexts[item.ID]; ok && cached.expr == item.Cron && cached.cursor.Equal(cursor) {
+		cutoff, pending := s.missedUntil[item.ID]
+		if !live && !pending {
+			continue
+		}
+		// The ledger preserves the instant and its old offset. Cron follows
+		// the scheduler clock's timezone, including its calendar transitions.
+		cursor := s.doc.Cursors[item.ID].In(now.Location())
+		if !pending && !cursor.IsZero() {
+			if cached, ok := s.nexts[item.ID]; ok && cached.matches(item.Cron, cursor) {
 				if !cached.ok || now.Before(cached.at) {
 					continue // fast path: cached and not due; skip cron parse & state clone
 				}
@@ -351,10 +400,34 @@ func (s *Service) Tick(now time.Time) {
 			continue // saved items are validated; never execute a broken expression
 		}
 		if cursor.IsZero() {
-			st := ensureNext()
-			st.Cursors[item.ID] = now
-			_, _ = s.nextSlotLocked(c, item, now) // warm the cache from the new cursor
-			changed = true
+			cursor = now
+			if pending {
+				cursor = cutoff.In(now.Location())
+			}
+			ensureNext().Cursors[item.ID] = cursor
+			_, _ = s.nextSlotLocked(c, item, cursor)
+		}
+		owner := s.inflight[item.ID]
+		busy := owner != "" && !freed[owner]
+		if pending {
+			// Retry the original downtime window, even if the first live
+			// slot is already due by the time storage recovers.
+			if last, _, missed, ok := c.Latest(cursor.In(cutoff.Location()), cutoff); ok {
+				cursor = last.In(now.Location())
+				st := ensureNext()
+				st.Cursors[item.ID] = cursor
+				_, _ = s.nextSlotLocked(c, item, cursor)
+				start, line := s.recordMissedLocked(st, item, last, missed+1, busy, now)
+				if start != nil {
+					starts = append(starts, *start)
+					busy = true
+				}
+				if line != "" {
+					lines = append(lines, line)
+				}
+			}
+		}
+		if !live {
 			continue
 		}
 		slot, found := s.nextSlotLocked(c, item, cursor)
@@ -363,74 +436,80 @@ func (s *Service) Tick(now time.Time) {
 		}
 		last, prior, missed, ok := c.Latest(cursor, now)
 		if !ok {
-			// A slot looked due but is not reachable from the cursor (the
-			// cache and the ledger disagreed); recompute once instead of
-			// scanning on every following tick.
-			delete(s.nexts, item.ID)
-			_, _ = s.nextSlotLocked(c, item, cursor)
 			continue
 		}
 		st := ensureNext()
-		if missed > 0 && !prior.IsZero() {
+		if missed > 0 && !s.seen[planKey(Run{ItemID: item.ID, Plan: prior, Trigger: TriggerSchedule})] {
 			run := Run{ID: store.NewID(), ItemID: item.ID, Plan: prior, Trigger: TriggerSchedule, Status: RunMissed,
 				Summary: fmt.Sprintf("错过 %d 轮（最近计划 %s）", missed, prior.In(now.Location()).Format("01-02 15:04")),
 				Started: now}
 			finished := now
 			run.Finished = &finished
 			st.Runs = append(st.Runs, run)
-			added = append(added, planKey(run))
 		}
 		st.Cursors[item.ID] = last
 		_, _ = s.nextSlotLocked(c, item, last) // cache the slot after the advance
-		changed = true
 		key := planKey(Run{ItemID: item.ID, Plan: last, Trigger: TriggerSchedule})
 		if s.seen[key] {
 			// Already recorded at this plan time. The cursor alone is not
 			// enough after a clock rollback plus an edit that reset it.
 			continue
 		}
-		if s.inflight[item.ID] != "" && !freed[item.ID] {
+		if busy {
 			run := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerSchedule, Status: RunSkipped,
 				Summary: "上一轮仍在运行，跳过本轮", Started: now}
 			finished := now
 			run.Finished = &finished
 			st.Runs = append(st.Runs, run)
-			added = append(added, planKey(run))
 			continue
 		}
 		run := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerSchedule, Status: RunRunning, Started: now}
 		st.Runs = append(st.Runs, run)
-		added = append(added, planKey(run))
 		starts = append(starts, pendingStart{item: item, runID: run.ID})
 	}
-	if !changed {
-		s.mu.Unlock()
-		return
+	if len(lines) > 0 {
+		next.Notices = append(next.Notices, Notice{ID: store.NewID(), Title: fmt.Sprintf("%d 个定时任务错过了", len(lines)), Body: strings.Join(lines, "；"), At: now.UTC()})
 	}
-	if err := s.saveLocked(next); err != nil {
-		s.mu.Unlock()
-		log.Printf("schedule: 保存调度状态失败，本轮不派发: %v", err)
-		return
+	if cloned || s.targetDirty {
+		if err := s.saveLocked(next); err != nil {
+			log.Printf("schedule: 保存调度状态失败，下次调度时重试: %v", err)
+			return nil
+		}
+	}
+	// Undo restores the old cursor, so keep its cutoff. Items awaiting a
+	// status probe also retain theirs until reconciliation can apply it.
+	for id := range s.missedUntil {
+		if _, deleted := s.trash[id]; !deleted && s.unknown[id] == "" {
+			delete(s.missedUntil, id)
+		}
 	}
 	for _, id := range purged {
 		delete(s.trash, id)
 		delete(s.inflight, id)
 		delete(s.unknown, id)
 		delete(s.invalid, id)
+		delete(s.missedUntil, id)
 	}
 	for _, f := range s.unsaved {
 		s.clearInflightLocked(f.runID)
 	}
 	s.unsaved = nil
-	for _, n := range notices {
+	for _, n := range next.Notices[firstNotice:] {
 		s.publishLocked(n)
 	}
-	for _, k := range added {
-		s.seen[k] = true
+	for _, run := range next.Runs[firstRun:] {
+		s.seen[planKey(run)] = true
 	}
 	for _, p := range starts {
 		s.inflight[p.item.ID] = p.runID
 	}
+	return starts
+}
+
+// advanceAndUnlock reserves each new round in the ledger under mu, then
+// drops the lock before calling a runner. Close waits for the whole batch.
+func (s *Service) advanceAndUnlock(now time.Time, live bool) {
+	starts := s.advanceLocked(now, live)
 	if len(starts) > 0 {
 		s.wg.Add(1)
 	}
@@ -478,7 +557,7 @@ func (s *Service) purgeTrashLocked(next *savedState, now time.Time) []string {
 // the cached value, so a per-second tick that is not due does no calendar
 // walk at all.
 func (s *Service) nextSlotLocked(c Cron, item Item, cursor time.Time) (nextSlot, bool) {
-	if n, ok := s.nexts[item.ID]; ok && n.expr == item.Cron && n.cursor.Equal(cursor) {
+	if n, ok := s.nexts[item.ID]; ok && n.matches(item.Cron, cursor) {
 		return n, n.ok
 	}
 	at, ok := c.Next(cursor)
@@ -488,131 +567,48 @@ func (s *Service) nextSlotLocked(c Cron, item Item, cursor time.Time) (nextSlot,
 	return n, ok
 }
 
-// markMissed records slots that passed while loomd was not running. An item
-// with CatchUp runs the latest of them once (FT55-01): the round's Plan is
-// that slot, and the cursor moves past it in the same write, so a restart can
-// neither drop nor repeat it. One notice lists every item that missed rounds,
-// except items set not to notify.
-func (s *Service) markMissed(now time.Time) {
-	s.markMissedFor(now, "")
+// queueMissedLocked keeps each item's original cutoff until its missed
+// slots are saved. A later enable or cron change starts a new schedule.
+func (s *Service) queueMissedLocked(now time.Time) {
+	for _, item := range s.doc.Items {
+		if !item.Enabled || s.invalid[item.ID] != "" {
+			continue
+		}
+		if _, pending := s.missedUntil[item.ID]; !pending {
+			s.missedUntil[item.ID] = now
+		}
+	}
 }
 
-func (s *Service) markMissedFor(now time.Time, onlyItemID string) {
-	s.mu.Lock()
-	if s.closed || s.readOnly != "" {
-		s.mu.Unlock()
-		return
+// recordMissedLocked adds one summary and the optional catch-up round to
+// the proposed ledger. The caller advances the cursor even for a known slot.
+func (s *Service) recordMissedLocked(next *savedState, item Item, last time.Time, count int, busy bool, now time.Time) (*pendingStart, string) {
+	run := Run{ItemID: item.ID, Plan: last, Trigger: TriggerSchedule, Status: RunMissed, Started: now, Finished: &now}
+	if s.seen[planKey(run)] {
+		return nil, "" // a cursor reset after a clock rollback can bring a slot back
 	}
-	next := s.doc.clone()
-	changed := false
-	var starts []pendingStart
-	var lines []string
-	var added []string
-	for _, item := range next.Items {
-		if onlyItemID != "" && item.ID != onlyItemID {
-			continue
+	run.ID = store.NewID()
+	run.Summary = fmt.Sprintf("错过 %d 轮（最近计划 %s）", count, last.In(now.Location()).Format("01-02 15:04"))
+	outcome := "未补跑"
+	var start *pendingStart
+	if item.CatchUp {
+		catchUp := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerCatchUp, Status: RunRunning, Started: now}
+		if busy {
+			outcome = "上一轮仍在运行，未补跑"
+			catchUp.Status, catchUp.Summary, catchUp.Finished = RunSkipped, outcome, &now
+		} else {
+			outcome = "已补跑"
+			start = &pendingStart{item: item, runID: catchUp.ID}
 		}
-		if !item.Enabled {
-			continue
-		}
-		if s.invalid[item.ID] != "" {
-			continue
-		}
-		if s.unknown[item.ID] != "" {
-			// Liveness is still unproven after the restart: do not advance the
-			// cursor or record the missed slot now. The reconcile goroutine
-			// runs this bookkeeping once the truth is known, so a catch-up can
-			// neither be skipped wrongly nor start a duplicate round.
-			continue
-		}
-		c, err := ParseCron(item.Cron)
-		if err != nil {
-			continue
-		}
-		cursor := next.Cursors[item.ID]
-		if cursor.IsZero() {
-			next.Cursors[item.ID] = now
-			_, _ = s.nextSlotLocked(c, item, now)
-			changed = true
-			continue
-		}
-		last, _, missed, ok := c.Latest(cursor, now)
-		if !ok {
-			continue
-		}
-		next.Cursors[item.ID] = last
-		_, _ = s.nextSlotLocked(c, item, last)
-		changed = true
-		schedKey := planKey(Run{ItemID: item.ID, Plan: last, Trigger: TriggerSchedule})
-		catchKey := planKey(Run{ItemID: item.ID, Plan: last, Trigger: TriggerCatchUp})
-		if s.seen[schedKey] || s.seen[catchKey] {
-			// Already recorded or caught up at this plan time (a cursor reset
-			// after a clock rollback can bring the slot back).
-			continue
-		}
-		count := missed + 1
-		run := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerSchedule, Status: RunMissed,
-			Summary: fmt.Sprintf("错过 %d 轮（最近计划 %s）", count, last.In(now.Location()).Format("01-02 15:04")),
-			Started: now}
-		finished := now
-		run.Finished = &finished
-		outcome := "未补跑"
-		var catchUp *Run
-		if item.CatchUp {
-			r := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerCatchUp, Status: RunRunning, Started: now}
-			if s.inflight[item.ID] != "" {
-				// A round that survived the restart still owns the item.
-				r.Status, r.Summary, r.Finished = RunSkipped, "上一轮仍在运行，未补跑", &finished
-				outcome, catchUp = r.Summary, &r
-			} else {
-				outcome, catchUp = "已补跑", &r
-				starts = append(starts, pendingStart{item: item, runID: r.ID})
-			}
-			run.Summary += "，" + outcome
-		}
+		run.Summary += "，" + outcome
+		next.Runs = append(next.Runs, run, catchUp)
+	} else {
 		next.Runs = append(next.Runs, run)
-		added = append(added, schedKey)
-		if catchUp != nil {
-			next.Runs = append(next.Runs, *catchUp)
-			added = append(added, catchKey)
-		}
-		if item.Notify != NotifyOff {
-			lines = append(lines, fmt.Sprintf("%s（%s）错过 %d 轮，%s", item.Name, shortWhen(last, now), count, outcome))
-		}
 	}
-	if !changed {
-		s.mu.Unlock()
-		return
+	if item.Notify == NotifyOff {
+		return start, ""
 	}
-	var notice *Notice
-	if len(lines) > 0 {
-		notice = &Notice{ID: store.NewID(), Title: fmt.Sprintf("%d 个定时任务错过了", len(lines)), Body: strings.Join(lines, "；"), At: now.UTC()}
-		next.Notices = append(next.Notices, *notice)
-	}
-	if err := s.saveLocked(next); err != nil {
-		s.mu.Unlock()
-		log.Printf("schedule: 保存错过轮次失败，不补跑: %v", err)
-		return
-	}
-	for _, k := range added {
-		s.seen[k] = true
-	}
-	for _, p := range starts {
-		s.inflight[p.item.ID] = p.runID
-	}
-	if notice != nil {
-		s.publishLocked(*notice)
-	}
-	if len(starts) > 0 {
-		s.wg.Add(1)
-	}
-	s.mu.Unlock()
-	if len(starts) > 0 {
-		defer s.wg.Done()
-		for _, p := range starts {
-			s.start(p.item, p.runID)
-		}
-	}
+	return start, fmt.Sprintf("%s（%s）错过 %d 轮，%s", item.Name, shortWhen(last, now), count, outcome)
 }
 
 // shortWhen shows a slot as 15:04 on the same local day, else with the date.
@@ -657,24 +653,20 @@ func statusBackoff(poll time.Duration, failures int) time.Duration {
 	return min(d, maxStatusBackoff)
 }
 
-// statusReadFailed keeps a round while a bounded number of consecutive reads
-// fails. At the limit it stops tracking the round instead of claiming it ended:
-// the ledger says unknown, the slot is released, and the notice keeps the target
-// so the user can inspect and manually end a task or terminal that may survive.
-func (s *Service) statusReadFailed(run Run, failures int, readErr error) bool {
+// statusReadFailure returns a terminal warning only after the retry budget
+// is exhausted. Keep the target so a surviving task can be inspected.
+func statusReadFailure(run Run, failures int, readErr error) error {
 	if failures < maxStatusFailures {
 		log.Printf("schedule: 读取运行 %s（目标 %s）状态失败（%d/%d），保留轮次与名额并重试: %v",
 			run.ID, run.TaskID+run.TerminalID, failures, maxStatusFailures, readErr)
-		return false
+		return nil
 	}
 	action := "原终端可能仍在运行，请打开对应终端检查并手动结束"
 	if run.TaskID != "" {
 		action = fmt.Sprintf("原任务可能仍在运行，请检查并手动结束：argo task stop %s", run.TaskID)
 	}
-	failure := fmt.Errorf("连续 %d 次读取运行状态失败，本轮已标为状态未知并释放名额；%s。最后错误：%w",
+	return fmt.Errorf("连续 %d 次读取运行状态失败，本轮已标为状态未知并释放名额；%s。最后错误：%w",
 		maxStatusFailures, action, readErr)
-	s.finish(run.ID, RunUnknown, "", failure, s.opts.Now())
-	return true
 }
 
 // observeRound queries one round's target. A not-found error is an
@@ -682,146 +674,102 @@ func (s *Service) statusReadFailed(run Run, failures int, readErr error) bool {
 // unknown and the caller must keep the round and its concurrency slot until a
 // later retry. Shell adapters already translate a missing terminal into an
 // Alive:false state instead of an error.
-func (s *Service) observeRound(r Run) (liveness, AgentState, ShellState, error) {
+func (s *Service) observeRound(r Run) (liveness, finishedRound, error) {
+	result := finishedRound{runID: r.ID}
 	if r.TaskID != "" && s.opts.Agent != nil {
 		st, err := s.opts.Agent.Status(r.TaskID)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			return livenessGone, AgentState{}, ShellState{}, err
+			result.status, result.failure = RunFailed, errors.New("重启后任务或终端记录已不存在")
+			return livenessGone, result, nil
 		case err != nil:
-			return livenessUnknown, AgentState{}, ShellState{}, err
+			return livenessUnknown, result, err
 		case st.Ended:
-			return livenessEnded, st, ShellState{}, nil
+			result.status, result.summary, result.failure = agentOutcome(st)
+			return livenessEnded, result, nil
 		default:
-			return livenessAlive, st, ShellState{}, nil
+			return livenessAlive, result, nil
 		}
 	}
 	if r.TerminalID != "" && s.opts.Shell != nil {
 		st, err := s.opts.Shell.Status(r.TerminalID)
 		if err != nil {
-			return livenessUnknown, AgentState{}, ShellState{}, err
+			return livenessUnknown, result, err
 		}
 		if st.Alive {
-			return livenessAlive, AgentState{}, st, nil
+			return livenessAlive, result, nil
 		}
-		return livenessEnded, AgentState{}, st, nil
+		result.status, result.summary, result.failure = shellOutcome(st)
+		return livenessEnded, result, nil
 	}
-	// No target was recorded: the daemon died between the ledger write and
-	// dispatch, so nothing can ever report a result.
-	return livenessGone, AgentState{}, ShellState{}, nil
+	// No target was recorded, or the matching runner is not wired in.
+	result.status, result.failure = RunFailed, errors.New("Argo 在派发过程中退出，本轮状态未知")
+	return livenessGone, result, nil
 }
 
-// resume reconciles rounds left "running" by a previous daemon. A task or
+// resumeRounds reconciles rounds left "running" by a previous daemon. A task or
 // terminal that survived keeps blocking the next round; a finished or
 // not-found one is recorded with its real result. A transient status read
 // proves nothing: the round stays "running" with its slot held and a
 // reconcile goroutine retries with backoff until the truth is known or the
 // bounded retry budget marks the round unknown and releases the slot.
-func (s *Service) resume() {
-	type observed struct {
-		run   Run
-		known bool
-		live  liveness
-		state AgentState
-		shell ShellState
+func (s *Service) resumeRounds() {
+	type observation struct {
+		run    Run
+		live   liveness
+		result finishedRound
 	}
 	s.mu.Lock()
-	var runs []Run
+	var observed []observation
 	for _, r := range s.doc.Runs {
-		if r.Status == RunRunning {
-			runs = append(runs, r)
+		if r.Status == RunRunning && s.unknown[r.ItemID] == r.ID {
+			observed = append(observed, observation{run: r})
 		}
 	}
 	s.mu.Unlock()
-	if len(runs) == 0 {
+
+	// Probing runners may block. Stage all the observations outside mu,
+	// then settle results and missed slots together.
+	for i := range observed {
+		o := &observed[i]
+		o.live, o.result, _ = s.observeRound(o.run)
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return
 	}
-	var observedRuns []observed
-	for _, r := range runs {
-		hasRunner := (r.TaskID != "" && s.opts.Agent != nil) || (r.TerminalID != "" && s.opts.Shell != nil)
-		o := observed{run: r, known: hasRunner}
-		if !hasRunner {
-			// No target was recorded, or the matching runner is not wired in:
-			// nothing can ever report a result for this round.
-			o.live = livenessGone
-		} else {
-			o.live, o.state, o.shell, _ = s.observeRound(r)
+	for _, o := range observed {
+		if s.unknown[o.run.ItemID] != o.run.ID {
+			continue // purged during the probe
 		}
-		observedRuns = append(observedRuns, o)
-	}
-	s.mu.Lock()
-	next := s.doc.clone()
-	noticesAt := len(next.Notices)
-	changed := false
-	var resumed []observed
-	var pending []observed
-	for _, o := range observedRuns {
-		switch o.live {
-		case livenessUnknown:
-			// Keep the round "running" and hold the slot; reconcile retries.
-			s.inflight[o.run.ItemID] = o.run.ID
-			s.unknown[o.run.ItemID] = o.run.ID
-			pending = append(pending, o)
-		case livenessGone:
-			if o.known {
-				s.finishRun(&next, o.run.ID, RunFailed, "", errors.New("重启后任务或终端记录已不存在"), s.opts.Now())
-			} else {
-				s.finishRun(&next, o.run.ID, RunFailed, "", errors.New("Argo 在派发过程中退出，本轮状态未知"), s.opts.Now())
-			}
-			changed = true
-		case livenessEnded:
-			if o.run.TaskID != "" {
-				status, summary, failure := agentOutcome(o.state)
-				s.finishRun(&next, o.run.ID, status, summary, failure, s.opts.Now())
-			} else {
-				status, summary, failure := shellOutcome(o.shell)
-				s.finishRun(&next, o.run.ID, status, summary, failure, s.opts.Now())
-			}
-			changed = true
-		case livenessAlive:
-			s.inflight[o.run.ItemID] = o.run.ID
-			resumed = append(resumed, o)
-		}
-	}
-	if changed {
-		if err := s.saveLocked(next); err != nil {
-			log.Printf("schedule: 保存重启恢复结果失败: %v", err)
-		} else {
-			for _, o := range observedRuns {
-				for _, run := range next.Runs {
-					if run.ID == o.run.ID && run.Status != RunRunning {
-						s.clearInflightLocked(run.ID)
-					}
-				}
-			}
-			for _, n := range next.Notices[noticesAt:] {
-				s.publishLocked(n)
-			}
-		}
-	}
-	s.mu.Unlock()
-	// A task that survived the daemon keeps reporting its real ending.
-	for _, o := range resumed {
-		if o.run.TaskID != "" {
+		if o.live == livenessUnknown {
 			s.wg.Add(1)
-			go s.watchAgent(o.run.ID, o.run.TaskID)
-		} else {
-			s.wg.Add(1)
-			go s.watchShell(o.run.ID, o.run.TerminalID)
+			go s.reconcileUnknown(o.run)
+			continue
 		}
+		s.resolveRoundLocked(o.run, o.live, o.result)
 	}
-	// A round whose liveness stayed unknown is retried with backoff; it keeps
-	// the slot and blocks catch-up until an authoritative observation arrives.
-	for _, o := range pending {
-		s.wg.Add(1)
-		go s.reconcileUnknown(o.run)
+	s.advanceAndUnlock(s.opts.Now(), false)
+}
+
+// An observed ending releases its slot only after a successful write. A
+// surviving target keeps the slot and hands off to the regular watcher.
+func (s *Service) resolveRoundLocked(run Run, live liveness, result finishedRound) {
+	delete(s.unknown, run.ItemID)
+	if live != livenessAlive {
+		result.at = s.opts.Now()
+		s.unsaved = append(s.unsaved, result)
+		return
+	}
+	s.wg.Add(1)
+	if run.TaskID != "" {
+		go s.watchAgent(run.ID, run.TaskID)
+	} else {
+		go s.watchShell(run.ID, run.TerminalID)
 	}
 }
 
-// reconcileUnknown retries the liveness probe for a round whose status read
-// failed during resume. The round stays "running" and holds its concurrency
-// slot while the outcome is unknown. An authoritative observation (or the
-// bounded unknown ending) then runs the missed-slot bookkeeping and catch-up.
 func waitPoll(ctx context.Context, timer *time.Timer, d time.Duration) bool {
 	timer.Reset(d)
 	select {
@@ -849,90 +797,32 @@ func newStoppedTimer() *time.Timer {
 	return t
 }
 
+// reconcileUnknown holds the slot through the probe. Once resolved, queue
+// the result and the item's missed slots under the same lock so a live Tick
+// cannot consume downtime between the two.
 func (s *Service) reconcileUnknown(run Run) {
 	defer s.wg.Done()
 	timer := newStoppedTimer()
 	defer timer.Stop()
-	failures := 0
-	for {
-		if !waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)) {
-			return
-		}
-		live, ast, sh, probeErr := s.observeRound(run)
-		if live == livenessUnknown {
-			s.mu.Lock()
-			closed := s.closed
-			s.mu.Unlock()
-			if closed {
-				return
-			}
-			failures++
-			if s.statusReadFailed(run, failures, probeErr) {
-				s.markMissedFor(s.opts.Now(), run.ItemID)
-				return
-			}
-			continue
-		}
+	for failures := 0; waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)); failures++ {
+		live, result, probeErr := s.observeRound(run)
 		s.mu.Lock()
-		if s.closed {
+		if s.closed || s.unknown[run.ItemID] != run.ID {
 			s.mu.Unlock()
 			return
 		}
-		cur, err := s.runByIDLocked(run.ID)
-		if err != nil || cur.Status != RunRunning || s.inflight[run.ItemID] != run.ID {
-			// Purged, finished elsewhere or superseded by another round. Delete
-			// clears only the retry marker; inflight deliberately survives for undo,
-			// so an authoritative observation must still finish that kept round.
-			s.mu.Unlock()
-			return
-		}
-		if s.unknown[run.ItemID] == run.ID {
-			delete(s.unknown, run.ItemID)
-		}
-		s.mu.Unlock()
-		switch live {
-		case livenessAlive:
-			// Retroactively record the missed slots; the held inflight slot
-			// makes the catch-up skip instead of starting a duplicate round.
-			s.markMissedFor(s.opts.Now(), run.ItemID)
-			s.mu.Lock()
-			if s.closed {
+		if live == livenessUnknown {
+			result.failure = statusReadFailure(run, failures+1, probeErr)
+			if result.failure == nil {
 				s.mu.Unlock()
-				return
+				continue
 			}
-			s.wg.Add(1)
-			s.mu.Unlock()
-			if run.TaskID != "" {
-				go s.watchAgent(run.ID, run.TaskID)
-			} else {
-				go s.watchShell(run.ID, run.TerminalID)
-			}
-		case livenessEnded:
-			if run.TaskID != "" {
-				status, summary, failure := agentOutcome(ast)
-				s.finish(run.ID, status, summary, failure, s.opts.Now())
-			} else {
-				status, summary, failure := shellOutcome(sh)
-				s.finish(run.ID, status, summary, failure, s.opts.Now())
-			}
-			// The slot is free now; the latest missed slot is caught up once.
-			s.markMissedFor(s.opts.Now(), run.ItemID)
-		case livenessGone:
-			s.finish(run.ID, RunFailed, "", errors.New("重启后任务或终端记录已不存在"), s.opts.Now())
-			s.markMissedFor(s.opts.Now(), run.ItemID)
+			result.status = RunUnknown
 		}
+		s.resolveRoundLocked(run, live, result)
+		s.advanceAndUnlock(s.opts.Now(), false)
 		return
 	}
-}
-
-// runByIDLocked returns one stored run; the caller holds mu.
-func (s *Service) runByIDLocked(id string) (Run, error) {
-	for i := range s.doc.Runs {
-		if s.doc.Runs[i].ID == id {
-			return s.doc.Runs[i], nil
-		}
-	}
-	return Run{}, ErrNotFound
 }
 
 func (s *Service) start(item Item, runID string) {
@@ -943,6 +833,22 @@ func (s *Service) start(item Item, runID string) {
 	dir, err := s.opts.Validate.Resolve(item.ProjectID, item.WorkspaceID, item.Dir)
 	if err != nil {
 		s.finish(runID, RunFailed, "", fmt.Errorf("目标目录不可用：%w", err), s.opts.Now())
+		return
+	}
+	if item.Mode == ModeShell {
+		s.cleanupShellTerminals(item.ID, runID)
+	}
+	// A batch is saved together but dispatched one at a time outside mu.
+	// Check ownership after potentially slow validation and terminal cleanup.
+	s.mu.Lock()
+	held := s.inflight[item.ID] == runID
+	_, deleted := s.trash[item.ID]
+	s.mu.Unlock()
+	if !held {
+		return // the round was purged
+	}
+	if deleted {
+		s.finish(runID, RunSkipped, "定时任务已删除，跳过本轮", nil, s.opts.Now())
 		return
 	}
 	name := fmt.Sprintf("定时 · %s", item.Name)
@@ -969,10 +875,6 @@ func (s *Service) start(item Item, runID string) {
 			s.finish(runID, RunFailed, "", errors.New("终端执行器未接入"), s.opts.Now())
 			return
 		}
-		// Keep just the newest terminal per item: remove terminals left by
-		// earlier rounds once they have exited. A still-running one is not
-		// touched; the concurrency check above should already have skipped.
-		s.cleanupShellTerminals(item.ID, runID)
 		id, err := s.opts.Shell.Start(ShellSpec{WS: item.WorkspaceID, CWD: dir, Command: item.Command, Title: name})
 		if err != nil {
 			s.finish(runID, RunFailed, "", err, s.opts.Now())
@@ -991,13 +893,13 @@ func (s *Service) start(item Item, runID string) {
 func (s *Service) setRunTarget(runID, taskID, terminalID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.doc.clone()
-	for i := range next.Runs {
-		if next.Runs[i].ID != runID {
+	for i := range s.doc.Runs {
+		if s.doc.Runs[i].ID != runID {
 			continue
 		}
-		next.Runs[i].TaskID, next.Runs[i].TerminalID = taskID, terminalID
-		return s.saveLocked(next) == nil
+		s.doc.Runs[i].TaskID, s.doc.Runs[i].TerminalID = taskID, terminalID
+		s.targetDirty = true
+		return s.saveLocked(s.doc) == nil
 	}
 	return false
 }
@@ -1019,7 +921,8 @@ func (s *Service) watchAgent(runID, taskID string) {
 		}
 		if err != nil {
 			failures++
-			if s.statusReadFailed(Run{ID: runID, TaskID: taskID}, failures, err) {
+			if failure := statusReadFailure(Run{ID: runID, TaskID: taskID}, failures, err); failure != nil {
+				s.finish(runID, RunUnknown, "", failure, s.opts.Now())
 				return
 			}
 			continue
@@ -1081,7 +984,8 @@ func (s *Service) watchShell(runID, terminalID string) {
 			// A missing terminal already arrives as Alive:false; an error here
 			// proves neither survival nor termination.
 			failures++
-			if s.statusReadFailed(Run{ID: runID, TerminalID: terminalID}, failures, err) {
+			if failure := statusReadFailure(Run{ID: runID, TerminalID: terminalID}, failures, err); failure != nil {
+				s.finish(runID, RunUnknown, "", failure, s.opts.Now())
 				return
 			}
 			continue
@@ -1249,7 +1153,9 @@ func planKey(r Run) string {
 	if r.Trigger == TriggerManual {
 		return "manual\x00" + r.ID
 	}
-	return r.ItemID + "\x00" + r.Plan.UTC().Format(time.RFC3339Nano) + "\x00" + r.Trigger
+	// A missed record and its catch-up share a slot. Either one can be
+	// the only surviving record after the ledger is trimmed.
+	return r.ItemID + "\x00" + r.Plan.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Service) publishLocked(n Notice) {
@@ -1351,12 +1257,13 @@ func (s *Service) nextRunLocked(item Item, cursor, now time.Time) *time.Time {
 	if !item.Enabled || s.invalid[item.ID] != "" || s.readOnly != "" {
 		return nil // a read-only scheduler runs nothing until restart
 	}
+	cursor = cursor.In(now.Location())
 	base := now
 	if cursor.After(base) {
 		base = cursor
 	}
 	if !cursor.IsZero() {
-		if cached, ok := s.nexts[item.ID]; ok && cached.expr == item.Cron && cached.cursor.Equal(cursor) && cached.cursor.Location() == base.Location() {
+		if cached, ok := s.nexts[item.ID]; ok && cached.matches(item.Cron, cursor) {
 			if !base.After(cursor) {
 				if !cached.ok {
 					return nil
@@ -1488,6 +1395,10 @@ func (s *Service) Runs(itemID string, limit int) ([]Run, error) {
 func (s *Service) Run(id string) (Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.runByIDLocked(id)
+}
+
+func (s *Service) runByIDLocked(id string) (Run, error) {
 	for i := len(s.doc.Runs) - 1; i >= 0; i-- {
 		if s.doc.Runs[i].ID == id {
 			return s.doc.Runs[i], nil
@@ -1662,11 +1573,15 @@ func (s *Service) Update(id string, p Patch) (Item, error) {
 	next.Items[idx] = item
 	// A new expression or a fresh enable starts counting from now, not from an
 	// old cursor that could immediately replay a slot.
-	if item.Cron != oldCron || (!original.Enabled && item.Enabled) {
+	reset := item.Cron != oldCron || (!original.Enabled && item.Enabled)
+	if reset {
 		next.Cursors[id] = s.opts.Now()
 	}
 	if err := s.saveLocked(next); err != nil {
 		return Item{}, err
+	}
+	if reset || !item.Enabled {
+		delete(s.missedUntil, id)
 	}
 	delete(s.invalid, id)
 	if check != nil {
@@ -1696,14 +1611,13 @@ func (s *Service) Delete(id string) error {
 	d.cursor, d.hasCursor = next.Cursors[id]
 	next.Items = slices.Delete(next.Items, idx, idx+1)
 	delete(next.Cursors, id)
-	// The runs stay until the undo window ends (purgeTrashLocked); a round
-	// still running keeps its inflight slot so an undo cannot start a second.
+	// Keep runs, probe ownership and any pending cutoff until purge. Undo
+	// restores this cursor, and must neither replay downtime nor run twice.
 	if err := s.saveLocked(next); err != nil {
 		return err
 	}
 	s.trash[id] = d
 	delete(s.nexts, id)
-	delete(s.unknown, id)
 	delete(s.prechecks, id)
 	return nil
 }
@@ -1817,11 +1731,12 @@ func (s *Service) Preview(expr string, after time.Time) ([]time.Time, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w：%v", ErrInvalid, err)
 	}
+	now := s.opts.Now()
 	if after.IsZero() {
-		after = s.opts.Now()
+		after = now
 	}
 	out := make([]time.Time, 0, 5)
-	cur := after
+	cur := after.In(now.Location())
 	for len(out) < 5 {
 		next, ok := c.Next(cur)
 		if !ok {
