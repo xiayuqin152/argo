@@ -653,6 +653,73 @@ func TestHCBackendCloseIdleSocketOwnership(t *testing.T) {
 	}
 }
 
+func TestHCBackendCloseDuringNewAttach(t *testing.T) {
+	dir := shortTemp(t)
+	t.Setenv("ARGO_HC_SOCKET", filepath.Join(dir, "hc.sock"))
+	old, next := newHCBackend("old"), newHCBackend("next")
+	if _, _, err := old.resolveSocketLocked(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(next.CloseDetach)
+
+	// The old backend has an empty live list in flight when the new one
+	// starts a terminal. Delay the attach reply until the old close finishes.
+	listing, attaching, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	spec := sessionStartSpec{ID: "new", CWD: dir, Command: []string{"/bin/true"}, Cols: 80, Rows: 24}
+	live := herdrcore.Terminal{Address: "t1", State: "live", Labels: buildHCLabels("next", spec)}
+	dial := hcPipe(t, func(method string, raw json.RawMessage) any {
+		switch method {
+		case "terminal.list":
+			var params herdrcore.ListParams
+			if err := json.Unmarshal(raw, &params); err != nil {
+				t.Error(err)
+			}
+			if !params.All {
+				close(listing)
+				select {
+				case <-attaching:
+				case <-t.Context().Done():
+					return nil
+				}
+			}
+			return herdrcore.ListResult{}
+		case "terminal.run":
+			return live
+		case "terminal.attach":
+			close(attaching)
+			<-closed
+			return herdrcore.AttachResult{Terminal: live, Channel: 1}
+		case "doc.get":
+			return &herdrcore.Error{Kind: "denied", Message: "private layout"}
+		}
+		t.Errorf("unexpected RPC during attach: %s", method)
+		return nil
+	})
+	var err error
+	next.fc, err = herdrcore.NewFramedClient(herdrcore.ClientOptions{DialFunc: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(closed)
+		old.close(func(opts herdrcore.ClientOptions) (*herdrcore.Client, error) {
+			opts.DialFunc = dial
+			return herdrcore.NewClient(opts)
+		})
+	}()
+	select {
+	case <-listing:
+	case <-closed:
+		t.Fatal("old backend closed without checking for live terminals")
+	}
+	sess, err := next.Start(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	<-sess.(*hcSession).placementDone
+}
+
 func TestUnownedLocalHCTerminalAdoptedSurvivesServerCloseAndKillsOnlyOnExplicitKill(t *testing.T) {
 	t.Parallel()
 	dir := shortTemp(t)

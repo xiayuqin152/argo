@@ -242,6 +242,46 @@ func TestFramedBufferedHelloBytesAndEarlyAttachFrames(t *testing.T) {
 	}
 }
 
+func TestFramedInitialHelloDuringStop(t *testing.T) {
+	for _, autoStart := range []bool{false, true} {
+		var dials atomic.Int32
+		fc, err := NewFramedClient(ClientOptions{
+			AutoStart: autoStart,
+			DialFunc: func(context.Context, string) (net.Conn, error) {
+				client, server := net.Pipe()
+				first := dials.Add(1) == 1
+				go func() {
+					defer server.Close()
+					var hello rpcRequest
+					if err := json.NewDecoder(server).Decode(&hello); err != nil || hello.Method != "hello" {
+						t.Errorf("hello = %+v, err = %v", hello, err)
+						return
+					}
+					if first {
+						_, _ = io.WriteString(server, `{"jsonrpc":"2.0","id":null,"error":{"message":"the core is stopping","data":{"kind":"unavailable"}}}`+"\n")
+						return
+					}
+					_ = json.NewEncoder(server).Encode(map[string]any{"id": hello.ID, "result": HelloResult{Framed: true}})
+					_, _ = io.Copy(io.Discard, server)
+				}()
+				return client, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = fc.Connect(t.Context())
+		_ = fc.Close()
+		if autoStart {
+			if err != nil || dials.Load() != 2 {
+				t.Errorf("initial hello during stop: dials=%d err=%v", dials.Load(), err)
+			}
+		} else if !IsKind(err, "unavailable") || dials.Load() != 1 {
+			t.Errorf("read-only hello: dials=%d err=%v", dials.Load(), err)
+		}
+	}
+}
+
 func TestBusySocketNeverSpawnsDuplicateServer(t *testing.T) {
 	sockDir, err := os.MkdirTemp("/tmp", "hc-busy-unit-")
 	if err != nil {

@@ -42,33 +42,62 @@ var (
 	hcInputStallTimeout = 8 * time.Second
 )
 
+type ownedSocket struct {
+	refs     int
+	stopping chan struct{}
+}
+
 var (
 	ownedSocketRefsMu sync.Mutex
-	ownedSocketRefs   = map[string]int{}
+	ownedSocketRefs   = map[string]*ownedSocket{}
 )
 
 func retainOwnedSocket(sock string) {
-	if sock == "" {
-		return
-	}
 	ownedSocketRefsMu.Lock()
-	ownedSocketRefs[sock]++
+	s := ownedSocketRefs[sock]
+	// A new user invalidates an in-flight idle check, even if it detaches
+	// before the check returns. Once stop has been sent, wait for its reply.
+	if s == nil || (s.refs == 0 && s.stopping == nil) {
+		s = &ownedSocket{}
+		ownedSocketRefs[sock] = s
+	}
+	s.refs++
+	stopping := s.stopping
 	ownedSocketRefsMu.Unlock()
+	if stopping != nil {
+		<-stopping
+	}
 }
 
-func releaseOwnedSocket(sock string) bool {
-	if sock == "" {
-		return false
-	}
+// Only the last backend may stop an idle core. Neither RPC holds the lock
+// across sockets. A detach releases its reference without a cleanup client.
+func releaseOwnedSocket(sock string, client *herdrcore.Client) {
 	ownedSocketRefsMu.Lock()
-	defer ownedSocketRefsMu.Unlock()
-	n := ownedSocketRefs[sock]
-	if n <= 1 {
-		delete(ownedSocketRefs, sock)
-		return true
+	s := ownedSocketRefs[sock]
+	s.refs--
+	if s.refs == 0 && client != nil {
+		ownedSocketRefsMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		live, err := client.TerminalList(ctx, herdrcore.ListParams{})
+		ownedSocketRefsMu.Lock()
+		if ownedSocketRefs[sock] != s {
+			ownedSocketRefsMu.Unlock()
+			return
+		}
+		if err == nil && len(live.Terminals) == 0 {
+			s.stopping = make(chan struct{})
+			ownedSocketRefsMu.Unlock()
+			_, _ = client.ServerStop(ctx)
+			ownedSocketRefsMu.Lock()
+			close(s.stopping)
+			s.stopping = nil
+		}
 	}
-	ownedSocketRefs[sock] = n - 1
-	return false
+	if s.refs == 0 {
+		delete(ownedSocketRefs, sock)
+	}
+	ownedSocketRefsMu.Unlock()
 }
 
 func randomInstanceID() string {
@@ -1554,24 +1583,7 @@ func (b *hcBackend) SyncWorkspaceName(s *Server, ws, wsName string, folders []st
 }
 
 func (b *hcBackend) CloseDetach() {
-	b.closeOnce.Do(func() {
-		b.mu.Lock()
-		b.closed = true
-		fc := b.fc
-		b.fc = nil
-		sock := b.sockPath
-		retained := b.retained
-		b.retained = false
-		b.mu.Unlock()
-
-		b.stopDocWatch()
-		if fc != nil {
-			_ = fc.Close()
-		}
-		if retained {
-			releaseOwnedSocket(sock)
-		}
-	})
+	b.close(nil)
 }
 
 func (b *hcBackend) Close() {
@@ -1596,15 +1608,17 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 			_ = fc.Close()
 		}
 
-		lastOwnedRef := retained && releaseOwnedSocket(sock)
-		if sock == "" {
+		var cleanClient *herdrcore.Client
+		if retained {
+			defer func() { releaseOwnedSocket(sock, cleanClient) }()
+		}
+		if newClient == nil || sock == "" {
 			return
 		}
 
-		ownedCopy := owned
 		cleanClient, err := newClient(herdrcore.ClientOptions{
 			Socket:    sock,
-			Owned:     &ownedCopy,
+			Owned:     &owned,
 			AutoStart: false,
 		})
 		if err != nil {
@@ -1614,6 +1628,7 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 		// Sweep any remaining argo.owned == "1" && argo.instance == instanceID terminals
 		// and prune their tabs from herdr-app in one batched CAS update.
 		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ccancel()
 		if listRes, lerr := cleanClient.TerminalList(cctx, herdrcore.ListParams{
 			All: true,
 			Labels: map[string]string{
@@ -1630,17 +1645,6 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 			if len(addrs) > 0 {
 				_ = herdrcore.RemoveHerdrAppTerminals(cctx, cleanClient, addrs)
 			}
-		}
-		ccancel()
-
-		// Only backends for isolated hc instances retain a socket reference.
-		// The last such backend stops the server once it has no live terminals.
-		if lastOwnedRef {
-			sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
-			if rem, lerr := cleanClient.TerminalList(sctx, herdrcore.ListParams{All: false}); lerr == nil && rem != nil && len(rem.Terminals) == 0 {
-				_, _ = cleanClient.ServerStop(sctx)
-			}
-			scancel()
 		}
 	})
 }

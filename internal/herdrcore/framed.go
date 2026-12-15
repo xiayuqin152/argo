@@ -776,17 +776,15 @@ func (fc *FramedClient) dialFramedWithResilience(ctx context.Context, wasConnect
 		if err == nil {
 			return newFramedConn(rawConn, br, *helloRes, &fc.base.seq, fc.onConnDisconnect), nil
 		}
-		if !fc.base.AutoStart || !errors.Is(err, ErrDisconnected) {
+		// A stopping core can drop or reject the initial hello. No command has
+		// been sent yet, so the same bounded reconnect loop is safe here.
+		if !fc.base.AutoStart || !retryFramedRequest(ctx, err) {
 			return nil, err
 		}
-		// Fall through to the bounded reconnect/auto-start loop when the daemon
-		// was mid-shutdown or mid-restart right as our initial dial connected.
 	}
 
-	// Hot-restart resilience (rule h): we were previously connected and the
-	// connection dropped (e.g. during hc update or server.restart). Poll with
-	// fast backoff 25ms..250ms up to 5s before giving up; never spawn a duplicate
-	// server while busy, and let the replacement core come up cleanly.
+	// Poll with fast backoff 25ms..250ms up to 5s to let a replacement core
+	// come up cleanly. Never spawn a duplicate server while busy.
 	deadline := time.Now().Add(reconnectWindow)
 	backoff := reconnectMinBackoff
 	startedFallback := false
@@ -847,7 +845,7 @@ func isIdempotentRPC(method string) bool {
 }
 
 // A core in handoff can reject a request as unavailable on an otherwise
-// healthy connection. Retry only reads and channel opens, never a command.
+// healthy connection. Retry only hello, reads and channel opens.
 func retryFramedRequest(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
