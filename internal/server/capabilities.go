@@ -16,7 +16,6 @@ var Capabilities = []string{
 	"agents.attention",    // Mac: native attention stream (with agents.replies)
 	"agents.replies",      // Mac: replies from a notification
 	"app.update",          // Mac: 2026-11-04 /api/app/latest and /api/app/download
-	"app.publish",         // Mac: POST /api/app/publish, a Mac seeds its own package (IN-04)
 }
 
 // CapDesktopRouter is reported by the Mac app's own local serve only (NewLocal):

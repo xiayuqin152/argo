@@ -359,6 +359,8 @@ func readTask(id string, readOnly bool, limit int64) (TaskMeta, int64, error) {
 	return t, n, err
 }
 
+var errTaskIDMismatch = errors.New("任务 ID 与保存目录不一致")
+
 func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.Doc, int64, error) {
 	var t TaskMeta
 	var doc statefile.Doc
@@ -377,8 +379,12 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 	if doc.Data == nil {
 		return t, doc, n, os.ErrNotExist
 	}
-	if err := json.Unmarshal(doc.Data, &t); err != nil {
-		return t, doc, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
+	err = json.Unmarshal(doc.Data, &t)
+	if err == nil && t.ID != filepath.Base(filepath.Dir(path)) {
+		err = errTaskIDMismatch
+	}
+	if err != nil {
+		return TaskMeta{}, doc, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
 	}
 	t.Outcome = taskOutcome(t)
 	return t, doc, n, nil
@@ -777,37 +783,9 @@ func createTaskDir(nextID func() string) (string, string, error) {
 
 // ListTasks returns every task, newest first.
 func ListTasks() ([]TaskMeta, error) {
-	dir, err := TasksDir()
-	if err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		taskListedCache.forget(nil)
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[string]bool, len(entries))
-	var tasks []TaskMeta
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		path := filepath.Join(dir, e.Name(), "meta.json")
-		t, err := taskCachedMeta(path, false, seen)
-		if errors.Is(err, os.ErrNotExist) {
-			continue // directory prepared before atomic metadata publication
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read task %s: %w", e.Name(), err)
-		}
-		tasks = append(tasks, t)
-	}
-	taskListedCache.forget(seen)
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
-	return tasks, nil
+	tasks, _, err := scanTaskRecords(false, taskScanStrict)
+	sortTasksNewest(tasks)
+	return tasks, err
 }
 
 // ListTasksLenient is ListTasks for consumers that must keep working when one
@@ -818,8 +796,36 @@ func ListTasksLenient() ([]TaskMeta, error) {
 	return listTasksLenient(false)
 }
 
+// ListTasksAfterDrain shares the queue check's snapshot with the listing
+// when the queue is empty. A drain with queued work can change metadata, so
+// it uses the normal scheduler and the listing reads its resulting state.
+// Report queue failures separately from errors in the lenient listing.
+func ListTasksAfterDrain() (tasks []TaskMeta, drainErr, listErr error) {
+	release, drainErr := lockQueue()
+	if drainErr == nil {
+		snapshot, _, err := scanTaskRecords(false, taskScanUntilQueued)
+		release()
+		if err == nil {
+			sortTasksNewest(snapshot)
+			return snapshot, nil, nil
+		}
+		drainErr = DrainQueue()
+	}
+	tasks, listErr = ListTasksLenient()
+	return tasks, drainErr, listErr
+}
+
+// ListTasksReadOnlyUnordered is the saved metadata view for aggregations
+// whose result is independent of the order of execution rows.
+func ListTasksReadOnlyUnordered() ([]TaskMeta, error) {
+	return joinTaskReadProblems(scanTaskRecords(true, taskScanLenient))
+}
+
 func listTasksLenient(readOnly bool) ([]TaskMeta, error) {
-	tasks, broken, err := listTaskRecords(readOnly)
+	return joinTaskReadProblems(listTaskRecords(readOnly))
+}
+
+func joinTaskReadProblems(tasks []TaskMeta, broken []taskReadProblem, err error) ([]TaskMeta, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -842,6 +848,26 @@ func listTasksChecked() ([]TaskMeta, []taskReadProblem, error) {
 }
 
 func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
+	tasks, problems, err := scanTaskRecords(readOnly, taskScanLenient)
+	sortTasksNewest(tasks)
+	return tasks, problems, err
+}
+
+func sortTasksNewest(tasks []TaskMeta) {
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
+}
+
+type taskScanMode uint8
+
+const (
+	taskScanLenient taskScanMode = iota
+	taskScanStrict
+	taskScanUntilQueued
+)
+
+var errTaskScanQueued = errors.New("task queue needs draining")
+
+func scanTaskRecords(readOnly bool, mode taskScanMode) ([]TaskMeta, []taskReadProblem, error) {
 	dir, err := TasksDir()
 	if err != nil {
 		return nil, nil, err
@@ -864,16 +890,24 @@ func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
 		path := filepath.Join(dir, e.Name(), "meta.json")
 		t, err := taskCachedMeta(path, readOnly, seen)
 		if errors.Is(err, os.ErrNotExist) {
-			continue
+			continue // directory prepared before atomic metadata publication
 		}
 		if err != nil {
+			if mode != taskScanLenient {
+				return nil, nil, fmt.Errorf("read task %s: %w", e.Name(), err)
+			}
 			problems = append(problems, taskReadProblem{e.Name(), fmt.Errorf("任务 %s（%s）：%w", e.Name(), path, err)})
 			continue
+		}
+		if mode == taskScanUntilQueued && t.Status == TaskQueued {
+			return nil, nil, errTaskScanQueued
+		}
+		if tasks == nil {
+			tasks = make([]TaskMeta, 0, len(entries))
 		}
 		tasks = append(tasks, t)
 	}
 	taskListedCache.forget(seen)
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
 	return tasks, problems, nil
 }
 
@@ -1757,13 +1791,16 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	prompt, err := TaskFile(id, "prompt.md")
-	if err != nil {
-		return TaskMeta{}, err
-	}
-	b, err := os.ReadFile(prompt)
-	if err != nil {
-		return TaskMeta{}, err
+	if !spec.Handoff {
+		prompt, err := TaskFile(id, "prompt.md")
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		b, err := os.ReadFile(prompt)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		spec.Prompt = string(b)
 	}
 	if spec.Role == "" && spec.CLI == "" && spec.Tier == "" {
 		spec.Role, spec.CLI = orig.Role, firstNonEmpty(orig.Profile, orig.CLI)
@@ -1817,15 +1854,25 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 		}
 		spec.Worktree, spec.ReuseWorktree, spec.Workdir = "", orig.Worktree, orig.Worktree.Path
 	}
-	spec.Prompt, spec.Run, spec.Again = string(b), firstNonEmpty(spec.Run, orig.Run), orig.ID
+	spec.Run, spec.Again = firstNonEmpty(spec.Run, orig.Run), orig.ID
 	if spec.Handoff {
-		if spec.Prompt, err = handoffPrompt(orig, prompt); err != nil {
+		if spec.Prompt, err = handoffPrompt(orig); err != nil {
 			return TaskMeta{}, err
 		}
 	}
 	spec.Origin = orig.Origin
 	spec.ForceShared = spec.ForceShared || orig.ForceShared
 	return StartTaskSpec(spec, executable)
+}
+
+// Codex can reject symlinked output directories. Resolve the existing parent
+// and keep the filename that Codex will create.
+func codexLastMessagePath(output string) (string, error) {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(output))
+	if err != nil {
+		return "", fmt.Errorf("resolve Codex output directory: %w", err)
+	}
+	return filepath.Join(dir, filepath.Base(output)), nil
 }
 
 // taskArgs are the CLI arguments of a headless task run.
@@ -1984,6 +2031,12 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	}
 	if err := os.Remove(output); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return t, failTask(t, err)
+	}
+	if p.Engine == "codex" {
+		output, err = codexLastMessagePath(output)
+		if err != nil {
+			return t, failTask(t, err)
+		}
 	}
 	events, _ := TaskFile(t.ID, "events.jsonl")
 	args, err := taskArgs(p, t, output)

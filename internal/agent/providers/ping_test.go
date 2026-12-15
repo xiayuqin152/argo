@@ -84,6 +84,36 @@ func TestPingCLIAnswersPong(t *testing.T) {
 	}
 }
 
+func TestPingCodexWithSymlinkedTempDir(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "linked-tmp")
+	if err := os.Symlink(tmp, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", link)
+	rec := filepath.Join(dir, "rec")
+	fakeCLI(t, filepath.Join(dir, "codex"), rec, codexPong, "pong", "", 0)
+	res, err := PingCLI(context.Background(), "codex")
+	if err != nil || !res.OK || res.Reply != "pong" {
+		t.Fatalf("codex pong: %+v %v", res, err)
+	}
+	args := argList(t, rec, 0)
+	o := slices.Index(args, "-o")
+	if o < 0 || o+1 >= len(args) {
+		t.Fatalf("codex args lack output path: %q", args)
+	}
+	if got := args[o+1]; filepath.Dir(filepath.Dir(got)) != tmp || filepath.Base(got) != "reply.txt" {
+		t.Fatalf("codex -o = %q, want reply.txt in a ping directory under %q", got, tmp)
+	}
+}
+
 // A check says what is wrong: the CLI that does not start, the credentials,
 // the service, or a request the service refused. A CLI that retries a refused
 // call (Claude ten times with growing delays, Codex five times) is stopped at

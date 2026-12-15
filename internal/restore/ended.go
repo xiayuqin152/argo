@@ -17,8 +17,8 @@ package restore
 //	                               gone: listed runs no longer offered)
 //	POST /api/restore/ended {ws, runs, dismiss: true} → {dismissed, gone}
 //
-// A killed Agent's exited terminal is still in ptyd: it is closed before its
-// run is reopened, so the run has one terminal.
+// A killed Agent's exited terminal is still in ptyd. It is closed once its
+// run has reopened successfully, keeping the replay available on failure.
 //
 // Only the newest run of a native session is offered (a later resume or fork
 // of it already continued the conversation), only within EndedWindow, and
@@ -554,7 +554,6 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("这些 Agent 不在可续接列表里"))
 		return
 	}
-	s.closeExited(chosen)
 	res := s.reopen(r.Context(), wsp, chosen, body.Cols, body.Rows, body.AwaitViewer)
 	res.Failed = append(failed, res.Failed...)
 	if len(want) > 0 {
@@ -566,6 +565,7 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 		done[run] = true
 		res.Restored[i].TerminalFrom = terminalFrom[run]
 	}
+	closeExited(body.WS, current, done, s.o.PTY().Kill)
 	for _, x := range res.Skipped {
 		done[x.From[len("run:"):]] = true
 	}
@@ -594,34 +594,21 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// closeExited closes the exited terminals of the runs about to be reopened:
-// an Agent the system killed left its terminal in ptyd, and a run listed with
-// two terminals (one dead) would be shown, and marked ended, by the dead one.
-// A launch that then fails keeps the run offered here.
-func (s *Service) closeExited(chosen []ptyd.ManifestEntry) {
-	runs := map[string]bool{}
-	for _, e := range chosen {
-		if a := agentOf(e); a != nil {
-			runs[e.WS+"\x00"+a.Run] = true
-		}
-	}
-	if len(runs) == 0 {
+// closeExited closes terminals that were already exited before the successful
+// reopen. A replacement that exits immediately is absent from that snapshot.
+func closeExited(ws string, before []ptyd.Info, restored map[string]bool, kill func(string) error) {
+	if len(restored) == 0 {
 		return
 	}
-	list, err := s.o.PTY().List()
-	if err != nil {
-		log.Printf("restore: list terminals to close the exited ones: %v", err)
-		return
-	}
-	for _, info := range list {
-		if info.Alive {
+	for _, info := range before {
+		if info.Alive || info.WS != ws {
 			continue
 		}
 		a := agentOf(ptyd.ManifestEntry{Agent: info.Agent})
-		if a == nil || !runs[info.WS+"\x00"+a.Run] {
+		if a == nil || !restored[a.Run] {
 			continue
 		}
-		if err := s.o.PTY().Kill(info.ID); err != nil {
+		if err := kill(info.ID); err != nil {
 			log.Printf("restore: close the exited terminal %s of %s: %v", info.ID, a.Run, err)
 		}
 	}

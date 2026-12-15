@@ -619,6 +619,32 @@ func TestTaskIndexEvictsOldMetaAndSkipsUnchangedReadDir(t *testing.T) {
 		t.Fatalf("aged task was not evicted from known into oldIDs: known=%v old=%v", stillKnown, nowOld)
 	}
 
+	// An edit under an existing task directory leaves TasksDir unchanged.
+	protocolTaskFixture(t, providers.TaskMeta{
+		ID: "old-01", ProtocolVersion: providers.TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Autonomy: providers.AutonomyReadonly,
+		Workdir: root, Status: providers.TaskRunning, Created: longAgo,
+	}, "")
+	readDirCalls, statCalls = 0, 0
+	if out, broken, err = idx.list(); err != nil || len(out) != 2 || len(broken) != 0 || readDirCalls != 0 || statCalls != 2 {
+		t.Fatalf("before history refresh: out=%d broken=%v readDirCalls=%d statCalls=%d err=%v", len(out), broken, readDirCalls, statCalls, err)
+	}
+	idx.oldRefreshAt = time.Time{}
+	out, broken, err = idx.list()
+	foundRunning := false
+	for _, meta := range out {
+		if meta.ID == "old-01" && meta.Status == providers.TaskRunning {
+			foundRunning = true
+		}
+	}
+	if err != nil || len(out) != 3 || len(broken) != 0 || !foundRunning || readDirCalls != 0 {
+		t.Fatalf("history refresh: out=%d foundRunning=%v broken=%v readDirCalls=%d err=%v", len(out), foundRunning, broken, readDirCalls, err)
+	}
+	readDirCalls, statCalls = 0, 0
+	if out, broken, err = idx.list(); err != nil || len(out) != 3 || len(broken) != 0 || readDirCalls != 0 || statCalls != 3 {
+		t.Fatalf("after history refresh: out=%d broken=%v readDirCalls=%d statCalls=%d err=%v", len(out), broken, readDirCalls, statCalls, err)
+	}
+
 	// Removing an old task directory triggers ReadDir and prunes it from oldIDs.
 	if err := os.RemoveAll(filepath.Join(tasksDir, "old-00")); err != nil {
 		t.Fatal(err)
@@ -632,5 +658,61 @@ func TestTaskIndexEvictsOldMetaAndSkipsUnchangedReadDir(t *testing.T) {
 	idx.mu.Unlock()
 	if readDirCalls != 1 || deletedOldStillPresent {
 		t.Fatalf("deleted old task: readDirCalls=%d stillInOldIDs=%v, want 1/false", readDirCalls, deletedOldStillPresent)
+	}
+}
+
+func TestTaskIndexRediscoversConfirmedCheckAfterEviction(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	finished := time.Now().Add(-48 * time.Hour)
+	meta := providers.TaskMeta{
+		ID: "interrupted", ProtocolVersion: providers.TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Autonomy: providers.AutonomyReadonly,
+		Workdir: root, Status: providers.TaskDone, Created: finished, Finished: &finished,
+		Coordination: &providers.TaskCoordination{NativeComplete: true},
+		Report:       &providers.TaskReport{Status: "done", Verified: []providers.VerifiedStep{{Cmd: "fixture", OK: true}}},
+		CheckSpec:    &providers.TaskCheckSpec{Source: providers.CheckSourceRepo, Command: "true", ConfirmedAt: &finished},
+		Check:        &providers.TaskCheck{State: providers.CheckStateRunning, Started: finished},
+	}
+	protocolTaskFixture(t, meta, "")
+	tasksDir := mustTasksDir(t)
+	past := time.Now().Add(-10 * time.Second)
+	if err := os.Chtimes(tasksDir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(tasksDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idx taskIndex
+	if out, broken, err := idx.list(); len(out) != 0 || len(broken) != 0 || err != nil {
+		t.Fatalf("aged task: out=%d broken=%v err=%v", len(out), broken, err)
+	}
+	if _, ok := idx.oldIDs[meta.ID]; !ok {
+		t.Fatal("aged task was not evicted")
+	}
+
+	runner := filepath.Join(root, "check-runner")
+	writeExec(t, runner, "#!/bin/sh\nwhile [ -d \"$PWD\" ]; do sleep 0.05; done\n")
+	confirmed, err := providers.ConfirmTaskCheck(meta.ID, meta.CheckSpec.Command, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(tasksDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskDirStampOf(before) != taskDirStampOf(after) {
+		t.Fatal("confirming check changed the tasks directory stamp")
+	}
+	if !providers.CheckInProgress(confirmed) {
+		t.Fatal("confirmed check runner is not active")
+	}
+	out, broken, err := idx.list()
+	if len(out) != 1 || len(broken) != 0 || err != nil || out[0].ID != meta.ID || out[0].RunnerPID != confirmed.RunnerPID {
+		t.Fatalf("restarted check missing from warm index: out=%v broken=%v err=%v", out, broken, err)
 	}
 }

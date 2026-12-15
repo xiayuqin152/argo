@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	pathutil "loom/internal/paths"
@@ -83,10 +84,23 @@ func projectRootAt(p Project, path string) (int, error) {
 	if !filepath.IsAbs(path) {
 		return -1, fmt.Errorf("%w：目录必须是绝对路径：%s", ErrInvalid, path)
 	}
+	if saved, ok := savedRoot(p.Roots, path); ok {
+		return slices.IndexFunc(p.Roots, func(root Root) bool { return root.Path == saved }), nil
+	}
+
+	canonical := pathutil.Canonical(path)
+	match := -1
 	for i, root := range p.Roots {
-		if root.Path == path || filepath.Clean(root.Path) == filepath.Clean(path) || pathutil.SameDir(root.Path, path) {
-			return i, nil
+		if pathutil.Canonical(root.Path) != canonical {
+			continue
 		}
+		if match >= 0 {
+			return -1, fmt.Errorf("%w：路径匹配多个登记目录，请指定登记路径：%s", ErrInvalid, path)
+		}
+		match = i
+	}
+	if match >= 0 {
+		return match, nil
 	}
 	return -1, fmt.Errorf("%w：目录未登记在项目中：%s", ErrInvalid, path)
 }
@@ -111,7 +125,7 @@ func projectRootRemovalPlan(f file, p Project, index int) (ProjectRootRemovalPla
 		DefaultPath: p.Path, NextDefaultPath: p.Path,
 		Workspaces: []ProjectRootWorkspacePlan{}, Tasks: []ProjectRootTaskPlan{},
 	}
-	if pathutil.SameDir(p.Path, selected.Path) {
+	if filepath.Clean(p.Path) == filepath.Clean(selected.Path) {
 		plan.NextDefaultPath = ""
 		if len(kept) > 0 {
 			// The first remaining saved root is explicit in the plan the user or

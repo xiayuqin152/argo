@@ -87,6 +87,64 @@ func TestBackupFailureMovesNothing(t *testing.T) {
 	}
 }
 
+func TestRestoreMetadataConflictPreservesBackupForRetry(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	dir := t.TempDir()
+	if err := f.svc.BackupData(f.ws.ID, dir, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(dir, backupManifestName)
+	backupStatePath := filepath.Join(dir, backupStateName)
+	manifest := readFile(t, manifestPath)
+	metadata := readFile(t, backupStatePath)
+	statePath, err := f.svc.statePath(f.ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Dir(statePath)
+	if err := os.Remove(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file prevents recreating the metadata directory after moving refs.
+	writeFile(t, stateDir, "blocking file")
+
+	if err := f.svc.RestoreData(f.ws.ID, dir); err == nil {
+		t.Error("restore succeeded with the metadata directory blocked")
+	}
+	for _, r := range cp.Repos {
+		want := backupRefPrefix("b1") + cp.ID + " " + r.Commit
+		if refs := gitRun(t, r.Path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/argo/"); refs != want {
+			t.Errorf("%s: refs after failed restore = %q, want %q", r.Name, refs, want)
+		}
+	}
+	if got := readFile(t, backupStatePath); got != metadata {
+		t.Fatal("backed-up metadata changed during failed restore")
+	}
+	if got := readFile(t, manifestPath); got != manifest {
+		t.Fatal("backup manifest changed during failed restore")
+	}
+
+	if err := os.Remove(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.RestoreData(f.ws.ID, dir); err != nil {
+		t.Fatalf("retry restore: %v", err)
+	}
+	if got := readFile(t, statePath); got != metadata {
+		t.Fatal("retry did not restore the checkpoint metadata")
+	}
+	for _, r := range cp.Repos {
+		want := refName(f.ws.ID, cp.ID) + " " + r.Commit
+		if refs := gitRun(t, r.Path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/argo/"); refs != want {
+			t.Errorf("%s: refs after retry = %q, want %q", r.Name, refs, want)
+		}
+	}
+	if _, err := os.Stat(manifestPath); !os.IsNotExist(err) {
+		t.Fatalf("backup manifest after retry: %v", err)
+	}
+}
+
 // Restore refuses over existing metadata and leaves the backup intact.
 func TestRestoreRefusesExistingMetadata(t *testing.T) {
 	f := newFixture(t, Options{})

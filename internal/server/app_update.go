@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -10,7 +9,6 @@ import (
 	"strconv"
 
 	"loom/internal/appupdate"
-	"loom/internal/diskspace"
 )
 
 // GET /api/app/latest?arch=arm64|amd64 returns the published manifest.
@@ -58,46 +56,6 @@ func (s *Server) appDownload(w http.ResponseWriter, r *http.Request) {
 	// The SectionReader pins the advertised length to the manifest size, so
 	// a file that grows underneath cannot run past content-length.
 	http.ServeContent(w, r, m.File, st.ModTime(), io.NewSectionReader(f, 0, m.Size))
-}
-
-// POST /api/app/publish?arch=arm64|amd64 (IN-04): a Mac app uploads a zip of
-// itself so the other Macs paired with this dev machine can update to it
-// without anyone running `loomd app publish`. The Mac asks the user first and
-// only offers a build newer than the published one; loomd applies the same
-// checks as the CLI to the bytes it stored and never forces. A receiving Mac
-// still installs only a package whose signature satisfies its own designated
-// requirement, so a token holder cannot hand other Macs a foreign app.
-func (s *Server) appPublish(w http.ResponseWriter, r *http.Request) {
-	arch := r.URL.Query().Get("arch")
-	if !appupdate.ValidArch(arch) {
-		failAppUpdate(w, appupdate.ErrInvalidArch)
-		return
-	}
-	if r.ContentLength <= 0 || r.ContentLength > appupdate.MaxZip {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("安装包大小无效：%d 字节（上限 %d）", r.ContentLength, int64(appupdate.MaxZip)))
-		return
-	}
-	dir, err := appupdate.Dir()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if err := diskspace.Need(dir, r.ContentLength); err != nil {
-		writeError(w, http.StatusInsufficientStorage, err)
-		return
-	}
-	body := http.MaxBytesReader(w, r.Body, r.ContentLength)
-	m, err := appupdate.PublishUpload(io.LimitReader(body, r.ContentLength), arch)
-	switch {
-	case err == nil:
-		writeJSON(w, http.StatusOK, m)
-	case errors.Is(err, appupdate.ErrNotNewer), errors.Is(err, appupdate.ErrOtherSigner):
-		writeError(w, http.StatusConflict, err)
-	case diskspace.IsFull(err):
-		writeError(w, http.StatusInsufficientStorage, errors.New(diskspace.Message(err, dir)))
-	default:
-		writeError(w, http.StatusBadRequest, fmt.Errorf("没有发布：%w", err))
-	}
 }
 
 // failAppUpdate keeps the two app-update statuses out of the generic fail()

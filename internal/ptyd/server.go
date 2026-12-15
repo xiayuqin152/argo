@@ -48,6 +48,7 @@ type Server struct {
 	terms     map[string]*terminal
 	creating  map[string]chan struct{} // in-flight viewer creates; lookup(id) waits per-ID if FIFO gate falls back
 	subs      map[chan Event]struct{}
+	conns     map[net.Conn]struct{}
 	listener  net.Listener
 	closed    bool
 	closeOnce sync.Once
@@ -85,6 +86,7 @@ func NewServer() *Server {
 		terms:     map[string]*terminal{},
 		creating:  map[string]chan struct{}{},
 		subs:      map[chan Event]struct{}{},
+		conns:     map[net.Conn]struct{}{},
 		uid:       os.Getuid(),
 		baseEnv:   append(kept, "TERM_PROGRAM="+hostenv.Program),
 		loginArgv: []string{LoginShell(), "-l"},
@@ -263,9 +265,22 @@ func (s *Server) Serve() error {
 			continue
 		}
 		peer := peercred.PeerProcess(uc)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			conn.Close()
+			continue
+		}
+		s.conns[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
-			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+				s.wg.Done()
+			}()
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("ptyd: recovered panic handling client pid=%d: %v\n%s", peer.PID, r, debug.Stack())
@@ -292,6 +307,7 @@ func (s *Server) Close() {
 		if ln != nil {
 			ln.Close()
 		}
+		s.disconnectClients()
 		for _, t := range terms {
 			if !t.meta.External {
 				t.hangup()
@@ -310,6 +326,7 @@ func (s *Server) Close() {
 		if backend != nil {
 			backend.Close()
 		}
+		s.wg.Wait()
 		if s.socket != "" {
 			os.Remove(s.socket)
 		}
@@ -338,6 +355,7 @@ func (s *Server) CloseDetach() {
 		if ln != nil {
 			ln.Close()
 		}
+		s.disconnectClients()
 		for _, t := range terms {
 			t.detaching.Store(true)
 			t.close()
@@ -345,6 +363,7 @@ func (s *Server) CloseDetach() {
 		if backend != nil {
 			backend.CloseDetach()
 		}
+		s.wg.Wait()
 		if s.socket != "" {
 			os.Remove(s.socket)
 		}
@@ -352,6 +371,21 @@ func (s *Server) CloseDetach() {
 			s.lockFile.Close()
 		}
 	})
+}
+
+// disconnectClients interrupts handshakes, control requests and subscriptions.
+// Both shutdown paths set closed before calling it, so Serve cannot add a new
+// handler while the owner joins the existing ones.
+func (s *Server) disconnectClients() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+	}
+	s.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 // checkPeer requires the connecting process to be the same user. The

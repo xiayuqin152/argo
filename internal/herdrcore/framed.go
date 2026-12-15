@@ -113,7 +113,7 @@ type framedConn struct {
 	closed atomic.Bool
 	done   chan struct{}
 
-	writeMu     sync.Mutex
+	writeSlot   chan struct{}
 	writeInline [FrameHeaderSize + 256]byte
 	writeBufs   [2][]byte
 	writeVec    net.Buffers
@@ -138,6 +138,7 @@ func newFramedConn(conn net.Conn, br *bufio.Reader, hello HelloResult, seq *atom
 		hello:        hello,
 		seq:          seq,
 		done:         make(chan struct{}),
+		writeSlot:    make(chan struct{}, 1),
 		pending:      map[string]*pendingRPC{},
 		stashed:      map[uint32][]rawFrame{},
 		channels:     map[uint32]channelSink{},
@@ -148,6 +149,10 @@ func newFramedConn(conn net.Conn, br *bufio.Reader, hello HelloResult, seq *atom
 }
 
 func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) error {
+	return fc.writeFrameContext(context.Background(), channel, kind, payload)
+}
+
+func (fc *framedConn) writeFrameContext(ctx context.Context, channel uint32, kind uint8, payload []byte) error {
 	if len(payload) > MaxFrameSize {
 		return fmt.Errorf("herdr-core frame payload %d exceeds max %d", len(payload), MaxFrameSize)
 	}
@@ -155,11 +160,41 @@ func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) err
 		return fc.errOrDisconnected()
 	}
 
-	fc.writeMu.Lock()
-	if fc.closed.Load() {
-		fc.writeMu.Unlock()
+	select {
+	case fc.writeSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-fc.done:
 		return fc.errOrDisconnected()
 	}
+	defer func() { <-fc.writeSlot }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fc.closed.Load() {
+		return fc.errOrDisconnected()
+	}
+
+	// Bound the shared write slot even for channel frames and long-running RPCs.
+	// Each writer replaces this deadline under the slot, leaving reads alone.
+	if err := fc.conn.SetWriteDeadline(time.Now().Add(defaultCallTimeout)); err != nil {
+		fc.shutdown(fmt.Errorf("%w: set frame write deadline: %w", ErrDisconnected, err))
+		return fc.errOrDisconnected()
+	}
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = fc.conn.SetWriteDeadline(time.Unix(1, 0))
+			close(done)
+		})
+		defer func() {
+			// A running callback must finish before the next writer sets its deadline.
+			if !stop() {
+				<-done
+			}
+		}()
+	}
+
 	binary.LittleEndian.PutUint32(fc.writeInline[0:4], channel)
 	fc.writeInline[4] = kind
 	binary.LittleEndian.PutUint32(fc.writeInline[5:9], uint32(len(payload)))
@@ -182,9 +217,9 @@ func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) err
 		fc.writeBufs[1] = nil
 		fc.writeVec = nil
 	}
-	fc.writeMu.Unlock()
 	if err != nil {
-		fc.shutdown(wrapDisconnectErr(err))
+		// A failed write may have put part of the frame on the wire.
+		fc.shutdown(fmt.Errorf("%w: write frame: %w", ErrDisconnected, err))
 		return fc.errOrDisconnected()
 	}
 	return nil
@@ -453,10 +488,13 @@ func (fc *framedConn) callOpeningChannel(
 		}
 	}
 
-	err = fc.writeFrame(0, FrameData, req)
+	err = fc.writeFrameContext(cctx, 0, FrameData, req)
 	putReqEncoder(enc)
 	if err != nil {
 		cleanupPending(false)
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("herdr-core %s: %w", method, ctxErr)
+		}
 		return nil, err
 	}
 

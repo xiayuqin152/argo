@@ -330,6 +330,15 @@ func TestCodexTaskResumesItsThread(t *testing.T) {
 		return
 	}
 	dir := taskTestEnvironment(t)
+	state, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateLink := filepath.Join(dir, "linked-state")
+	if err := os.Symlink(state, stateLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", stateLink)
 	rec := filepath.Join(dir, "rec")
 	fakeCLI(t, filepath.Join(dir, "codex"), rec, jsonLines(t,
 		object{"type": "thread.started", "thread_id": "th-42"},
@@ -356,8 +365,16 @@ func TestCodexTaskResumesItsThread(t *testing.T) {
 	}
 	sent := tasker{t}.await(SendTask(done.ID, "再补个测试", runner))
 	args = argList(t, rec, 1)
-	if sent.SessionID != "th-42" || !slices.Equal(args[:2], []string{"exec", "resume"}) || !slices.Contains(args, `sandbox_mode="workspace-write"`) || slices.Contains(args, "--sandbox") || slices.Contains(args, "-C") || args[len(args)-2] != "th-42" || args[len(args)-1] != "-" {
+	if sent.Status != TaskDone || sent.SessionID != "th-42" || !slices.Equal(args[:2], []string{"exec", "resume"}) || !slices.Contains(args, `sandbox_mode="workspace-write"`) || slices.Contains(args, "--sandbox") || slices.Contains(args, "-C") || args[len(args)-2] != "th-42" || args[len(args)-1] != "-" {
 		t.Fatalf("codex resume: %+v %q", sent, args)
+	}
+	for i, task := range []TaskMeta{done, sent} {
+		args := argList(t, rec, i)
+		o := slices.Index(args, "-o")
+		want := filepath.Join(state, "loom", "tasks", task.ID, "output.md")
+		if o < 0 || o+1 >= len(args) || args[o+1] != want {
+			t.Errorf("codex round %d: want -o %q, got %q", i+1, want, args)
+		}
 	}
 }
 

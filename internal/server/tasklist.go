@@ -2,8 +2,11 @@ package server
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -68,20 +71,22 @@ type taskRowCheck struct {
 }
 
 // taskIndex keeps parsed task records between requests; a record is read
-// again only when its meta.json changed (inode, size, mtime). Once a record
-// satisfies old(meta, now), its full TaskMeta is evicted into oldIDs so old
-// history neither consumes permanent heap nor gets stat'ed again, and whether
-// a task belongs to a workspace is cached per directory (BG1-19).
+// again only when its meta.json changed (inode, size, mtime). Old records
+// keep only file stamps. Confirmable checks are probed on each list, while
+// the rest of old history is probed periodically. Workspace membership is
+// cached per directory (BG1-19).
 type taskIndex struct {
-	mu         sync.Mutex
-	dir        string
-	dirStamp   taskDirStamp
-	dirValid   bool
-	dirGen     uint64
-	known      map[string]taskEntry  // active / recent (!old) readable tasks
-	oldIDs     map[string]struct{}   // ended tasks older than recentTasks (full TaskMeta evicted)
-	pendingIDs map[string]struct{}   // mid-creation or broken task IDs to re-stat even without ReadDir
-	where      map[taskWhereKey]bool // workspace roots + task directories → inside
+	mu           sync.Mutex
+	dir          string
+	dirStamp     taskDirStamp
+	dirValid     bool
+	dirGen       uint64
+	known        map[string]*taskEntry    // active / recent (!old) readable tasks
+	oldIDs       map[string]taskMetaStamp // ended tasks older than recentTasks (full TaskMeta evicted)
+	oldCheckIDs  map[string]taskMetaStamp // oldIDs whose default check can be confirmed or retried
+	oldRefreshAt time.Time
+	pendingIDs   map[string]struct{}   // mid-creation or broken task IDs to re-stat even without ReadDir
+	where        map[taskWhereKey]bool // workspace roots + task directories → inside
 }
 
 type taskDirStamp struct {
@@ -116,6 +121,10 @@ const recentTasks = 24 * time.Hour
 // could still sit inside the same filesystem timestamp granularity tick.
 const taskListDirMtimeGuard = 2 * time.Second
 
+// Metadata can change without changing TasksDir's stamp. Revisit settled
+// history less often than regular polls to pick up those changes as well.
+const taskListOldRefreshInterval = 30 * time.Second
+
 // old reports a task that ended longer than recentTasks ago.
 func old(t providers.TaskMeta, now time.Time) bool {
 	// A lead-less task waiting on the user's answer stays until it is
@@ -138,8 +147,8 @@ func taskDirStampOf(info os.FileInfo) taskDirStamp {
 	return st
 }
 
-// list returns the readable task records that are running or ended within
-// recentTasks, and the ones that could not be read.
+// list returns the readable task records that are active, recent or waiting
+// on the user, and the ones that could not be read.
 func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 	dir, err := providers.TasksDir()
 	if err != nil {
@@ -151,6 +160,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		if x.dir == dir {
 			clear(x.known)
 			clear(x.oldIDs)
+			clear(x.oldCheckIDs)
 			clear(x.pendingIDs)
 			x.dirValid = false
 			x.dirGen++
@@ -172,24 +182,30 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		x.dirGen++
 		clear(x.known)
 		clear(x.oldIDs)
+		clear(x.oldCheckIDs)
 		clear(x.pendingIDs)
 	}
 	startGen := x.dirGen
 	needReadDir := !x.dirValid || x.dirStamp != curDirStamp || !outsideGranularity
-	snapshot := make(map[string]taskEntry, len(x.known))
-	for id, entry := range x.known {
-		snapshot[id] = entry
-	}
+	snapshot := maps.Clone(x.known)
 	pendingSnap := make([]string, 0, len(x.pendingIDs))
 	for id := range x.pendingIDs {
 		pendingSnap = append(pendingSnap, id)
 	}
-	var oldSnap map[string]struct{}
+	var oldSnap map[string]taskMetaStamp
 	if needReadDir {
-		oldSnap = make(map[string]struct{}, len(x.oldIDs))
-		for id := range x.oldIDs {
-			oldSnap[id] = struct{}{}
+		oldSnap = maps.Clone(x.oldIDs)
+	}
+	var probeOld map[string]taskMetaStamp
+	if !now.Before(x.oldRefreshAt) {
+		x.oldRefreshAt = now.Add(taskListOldRefreshInterval)
+		if needReadDir {
+			probeOld = oldSnap
+		} else {
+			probeOld = maps.Clone(x.oldIDs)
 		}
+	} else {
+		probeOld = maps.Clone(x.oldCheckIDs)
 	}
 	x.mu.Unlock()
 
@@ -202,6 +218,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			if x.dir == dir {
 				clear(x.known)
 				clear(x.oldIDs)
+				clear(x.oldCheckIDs)
 				clear(x.pendingIDs)
 				x.dirValid = false
 				x.dirGen++
@@ -221,12 +238,14 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			id := e.Name()
 			allPresent[id] = struct{}{}
 			if _, isOld := oldSnap[id]; isOld {
-				continue // finished long ago: full TaskMeta already evicted, not stat'ed
+				if _, probe := probeOld[id]; !probe {
+					continue
+				}
 			}
 			toCheck = append(toCheck, id)
 		}
 	} else {
-		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap))
+		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap)+len(probeOld))
 		for id := range snapshot {
 			toCheck = append(toCheck, id)
 		}
@@ -235,26 +254,23 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 				toCheck = append(toCheck, id)
 			}
 		}
+		for id := range probeOld {
+			toCheck = append(toCheck, id)
+		}
 	}
 
-	var updated map[string]taskEntry
-	var newlyOld map[string]struct{}
+	type oldEntry struct {
+		stamp       taskMetaStamp
+		confirmable bool
+	}
+	var updated map[string]*taskEntry
+	var newlyOld map[string]oldEntry
 	var stillPending map[string]struct{}
-	var resolvedPending map[string]struct{}
-	var out []providers.TaskMeta
+	out := make([]providers.TaskMeta, 0, len(snapshot))
 	var broken []string
 	for _, id := range toCheck {
-		if entry, ok := snapshot[id]; ok && old(entry.meta, now) {
-			if newlyOld == nil {
-				newlyOld = map[string]struct{}{}
-			}
-			newlyOld[id] = struct{}{}
-			continue
-		}
-		path, err := providers.TaskFile(id, "meta.json")
-		if err != nil {
-			continue
-		}
+		// IDs come from directory entries in this exact TasksDir, not a request.
+		path := filepath.Join(dir, id, "meta.json")
 		info, err := statTaskMeta(path)
 		if err != nil {
 			if stillPending == nil {
@@ -267,9 +283,13 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
 			stamp.ino = uint64(sys.Ino)
 		}
+		if prev, ok := probeOld[id]; ok && prev == stamp {
+			continue
+		}
 		entry, ok := snapshot[id]
-		if !ok || entry.stamp != stamp {
-			meta, err := providers.ReadTask(id)
+		changed := !ok || entry.stamp != stamp
+		if changed {
+			meta, err := providers.ReadTaskReadOnly(id)
 			if err != nil {
 				broken = append(broken, id)
 				if stillPending == nil {
@@ -278,39 +298,35 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 				stillPending[id] = struct{}{}
 				continue
 			}
-			entry = taskEntry{stamp: stamp, meta: meta}
-			if old(entry.meta, now) {
-				if newlyOld == nil {
-					newlyOld = map[string]struct{}{}
-				}
-				newlyOld[id] = struct{}{}
-				continue
-			}
-			if updated == nil {
-				updated = map[string]taskEntry{}
-			}
-			updated[id] = entry
-		} else if old(entry.meta, now) {
+			entry = &taskEntry{stamp: stamp, meta: meta}
+		}
+		// Confirming a check starts a runner with the task's original end time.
+		if old(entry.meta, now) && !providers.CheckInProgress(entry.meta) {
 			if newlyOld == nil {
-				newlyOld = map[string]struct{}{}
+				newlyOld = map[string]oldEntry{}
 			}
-			newlyOld[id] = struct{}{}
+			newlyOld[id] = oldEntry{
+				stamp:       stamp,
+				confirmable: entry.meta.Outcome == providers.OutcomeReportedDone && providers.CheckAwaitsConfirm(entry.meta),
+			}
 			continue
 		}
-		if resolvedPending == nil {
-			resolvedPending = map[string]struct{}{}
+		if changed {
+			if updated == nil {
+				updated = map[string]*taskEntry{}
+			}
+			updated[id] = entry
 		}
-		resolvedPending[id] = struct{}{}
 		out = append(out, entry.meta)
 	}
 
 	x.mu.Lock()
 	if x.dir == dir {
 		if x.known == nil && len(updated) > 0 {
-			x.known = make(map[string]taskEntry, len(updated))
+			x.known = make(map[string]*taskEntry, len(updated))
 		}
 		if x.oldIDs == nil && len(newlyOld) > 0 {
-			x.oldIDs = make(map[string]struct{}, len(newlyOld))
+			x.oldIDs = make(map[string]taskMetaStamp, len(newlyOld))
 		}
 		if x.pendingIDs == nil && len(stillPending) > 0 {
 			x.pendingIDs = make(map[string]struct{}, len(stillPending))
@@ -318,19 +334,27 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		for id, entry := range updated {
 			x.known[id] = entry
 			delete(x.oldIDs, id)
+			delete(x.oldCheckIDs, id)
 			delete(x.pendingIDs, id)
 		}
-		for id := range newlyOld {
-			x.oldIDs[id] = struct{}{}
+		for id, entry := range newlyOld {
+			x.oldIDs[id] = entry.stamp
+			if entry.confirmable {
+				if x.oldCheckIDs == nil {
+					x.oldCheckIDs = make(map[string]taskMetaStamp)
+				}
+				x.oldCheckIDs[id] = entry.stamp
+			} else {
+				delete(x.oldCheckIDs, id)
+			}
 			delete(x.known, id)
 			delete(x.pendingIDs, id)
 		}
 		for id := range stillPending {
 			x.pendingIDs[id] = struct{}{}
 			delete(x.known, id)
-		}
-		for id := range resolvedPending {
-			delete(x.pendingIDs, id)
+			delete(x.oldIDs, id)
+			delete(x.oldCheckIDs, id)
 		}
 		if needReadDir && x.dirGen == startGen {
 			for id := range x.known {
@@ -341,6 +365,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			for id := range x.oldIDs {
 				if _, ok := allPresent[id]; !ok {
 					delete(x.oldIDs, id)
+					delete(x.oldCheckIDs, id)
 				}
 			}
 			for id := range x.pendingIDs {
@@ -428,6 +453,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if r.URL.Query().Get("history") == "1" {
+		s.taskHistory(w, r, ws)
+		return
+	}
 	tasks, broken, err := s.tasks.list()
 	if err != nil {
 		fail(w, err)
@@ -435,23 +464,37 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	// The cap keeps unfinished tasks and those waiting on the user before
 	// ended ones (BG64-01); rows are then newest first.
-	keep := func(t providers.TaskMeta) bool { return !t.Ended() || providers.TaskWaitsOnUser(t) }
-	sort.SliceStable(tasks, func(i, j int) bool {
-		if a, b := keep(tasks[i]), keep(tasks[j]); a != b {
-			return a
-		}
-		return tasks[i].Created.After(tasks[j].Created)
-	})
-	rows, more := []taskRow{}, 0
+	// Filter before ordering. A task can hold thousands of bytes of protocol
+	// state. Sort pointers, and compute the priority just once per record.
+	type candidate struct {
+		task *providers.TaskMeta
+		keep bool
+	}
 	wsKey := workspaceLocationKey(ws)
-	for _, t := range tasks {
-		if !s.tasks.inWorkspaceWithKey(ws, wsKey, t) {
-			continue
+	candidates := make([]candidate, 0, len(tasks))
+	for i := range tasks {
+		t := &tasks[i]
+		if s.tasks.inWorkspaceWithKey(ws, wsKey, *t) {
+			candidates = append(candidates, candidate{t, !t.Ended() || providers.TaskWaitsOnUser(*t)})
 		}
-		if len(rows) == maxTaskRows {
-			more++
-			continue
+	}
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if a.keep != b.keep {
+			if a.keep {
+				return -1
+			}
+			return 1
 		}
+		if c := b.task.Created.Compare(a.task.Created); c != 0 {
+			return c
+		}
+		return strings.Compare(b.task.ID, a.task.ID)
+	})
+	n := min(maxTaskRows, len(candidates))
+	more := len(candidates) - n
+	rows := make([]taskRow, 0, n)
+	for _, selected := range candidates[:n] {
+		t := *selected.task
 		pending, autoErr := providers.AutoState(t)
 		row := taskRow{
 			ID: t.ID, TaskID: t.TaskID, Name: t.Name, Team: t.Team, Priority: t.Priority, Run: t.Run, CLI: t.CLI, Role: t.Role, Autonomy: t.Autonomy,
@@ -471,7 +514,13 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = append(rows, row)
 	}
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Created.After(rows[j].Created) })
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Created.Equal(rows[j].Created) {
+			return rows[i].ID > rows[j].ID
+		}
+		return rows[i].Created.After(rows[j].Created)
+	})
+	sort.Strings(broken)
 	if broken == nil {
 		broken = []string{}
 	}

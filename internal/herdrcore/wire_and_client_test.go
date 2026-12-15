@@ -1160,15 +1160,233 @@ func TestAttachmentDrainDataIntoOrderingOverflowAndPool(t *testing.T) {
 	}
 }
 
+func TestFramedRPCInterruptedWriteClosesPartialFrame(t *testing.T) {
+	for _, name := range []string{"deadline", "cancel"} {
+		t.Run(name, func(t *testing.T) {
+			client, peer := net.Pipe()
+			defer peer.Close()
+			var seq atomic.Int64
+			fc := newFramedConn(client, bufio.NewReader(client), HelloResult{}, &seq, nil)
+			defer fc.shutdown(net.ErrClosed)
+			if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			pending := make(chan error, 1)
+			go func() { pending <- fc.call(context.Background(), 5*time.Second, "pending", nil, nil) }()
+			if _, _, _, err := readTestFrame(peer); err != nil {
+				t.Fatalf("read pending RPC: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timeout, want := 250*time.Millisecond, context.DeadlineExceeded
+			if name == "cancel" {
+				timeout, want = 5*time.Second, context.Canceled
+			}
+			interrupted := make(chan error, 1)
+			go func() { interrupted <- fc.call(ctx, timeout, "interrupted", strings.Repeat("x", 512), nil) }()
+			var partial [FrameHeaderSize + 1]byte
+			if _, err := io.ReadFull(peer, partial[:]); err != nil {
+				t.Fatalf("read partial frame: %v", err)
+			}
+			if n := binary.LittleEndian.Uint32(partial[5:9]); n <= 256 || partial[FrameHeaderSize] != '{' {
+				t.Fatalf("expected a partial large RPC frame, got length %d and first byte %q", n, partial[FrameHeaderSize])
+			}
+			queued := make(chan error, 1)
+			go func() { queued <- fc.writeFrame(7, FrameClose, nil) }()
+			if name == "cancel" {
+				cancel()
+			}
+			select {
+			case err := <-interrupted:
+				if !errors.Is(err, want) {
+					t.Fatalf("interrupted RPC = %v, want %v", err, want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("interrupted RPC remained blocked in frame write")
+			}
+			for _, waiter := range []struct {
+				name string
+				err  <-chan error
+			}{{"pending RPC", pending}, {"queued writer", queued}} {
+				select {
+				case err := <-waiter.err:
+					if !errors.Is(err, ErrDisconnected) {
+						t.Fatalf("%s = %v, want ErrDisconnected", waiter.name, err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s remained blocked after a partial frame", waiter.name)
+				}
+			}
+			if n, err := peer.Read(partial[:]); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("bytes after partial frame = (%d, %v), want EOF", n, err)
+			}
+		})
+	}
+}
+
+func TestFramedQueuedRPCTimeoutLeavesInFlightWriteIntact(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	var seq atomic.Int64
+	fc := newFramedConn(client, bufio.NewReader(client), HelloResult{}, &seq, nil)
+	defer fc.shutdown(net.ErrClosed)
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte("in-flight terminal input")
+	frame := encodeTestFrame(7, FrameData, payload)
+	first := make(chan error, 1)
+	go func() { first <- fc.writeFrame(7, FrameData, payload) }()
+	got := make([]byte, len(frame))
+	if _, err := io.ReadFull(peer, got[:1]); err != nil {
+		t.Fatalf("start partial frame read: %v", err)
+	}
+
+	queued := make(chan error, 1)
+	go func() { queued <- fc.call(context.Background(), 30*time.Millisecond, "queued", nil, nil) }()
+	select {
+	case err := <-queued:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued RPC = %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued RPC waited for a stalled terminal frame")
+	}
+	if _, err := io.ReadFull(peer, got[1:]); err != nil || !bytes.Equal(got, frame) {
+		t.Fatalf("in-flight frame = (%x, %v), want %x", got, err, frame)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("write in-flight terminal frame: %v", err)
+	}
+
+	next := make(chan error, 1)
+	go func() { next <- fc.writeFrame(7, FrameFocus, []byte{1}) }()
+	ch, kind, data, err := readTestFrame(peer)
+	if err != nil || ch != 7 || kind != FrameFocus || !bytes.Equal(data, []byte{1}) {
+		t.Fatalf("next frame = (%d, %d, %x, %v), want terminal focus", ch, kind, data, err)
+	}
+	if err := <-next; err != nil {
+		t.Fatalf("write frame after queued timeout: %v", err)
+	}
+}
+
+func TestFramedChannelWriteUsesDefaultTimeout(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	var seq atomic.Int64
+	fc := newFramedConn(client, bufio.NewReader(client), HelloResult{}, &seq, nil)
+	defer fc.shutdown(net.ErrClosed)
+
+	stalled := make(chan error, 1)
+	go func() { stalled <- fc.writeFrame(7, FrameData, []byte("unread terminal input")) }()
+	select {
+	case err := <-stalled:
+		if !errors.Is(err, ErrDisconnected) || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("stalled channel write = %v, want disconnect caused by write timeout", err)
+		}
+	case <-time.After(defaultCallTimeout + time.Second):
+		t.Fatal("channel frame write outlived the default call timeout")
+	}
+}
+
+type delayedFrameDeadlineConn struct {
+	net.Conn
+	firstWrite       sync.Once
+	cancel           context.CancelFunc
+	interruptStarted chan struct{}
+	releaseInterrupt chan struct{}
+	writeDeadlineSet chan struct{}
+}
+
+func (c *delayedFrameDeadlineConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.firstWrite.Do(func() {
+		c.cancel()
+		select {
+		case <-c.interruptStarted:
+		case <-c.releaseInterrupt:
+		}
+	})
+	return n, err
+}
+
+func (c *delayedFrameDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	if deadline.Before(time.Now()) {
+		close(c.interruptStarted)
+		<-c.releaseInterrupt
+	} else {
+		c.writeDeadlineSet <- struct{}{}
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func TestFramedWriteCancellationDoesNotPoisonNextFrame(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tracked := &delayedFrameDeadlineConn{
+		Conn:             client,
+		cancel:           cancel,
+		interruptStarted: make(chan struct{}),
+		releaseInterrupt: make(chan struct{}),
+		writeDeadlineSet: make(chan struct{}, 2),
+	}
+	var seq atomic.Int64
+	fc := newFramedConn(tracked, bufio.NewReader(tracked), HelloResult{}, &seq, nil)
+	defer fc.shutdown(net.ErrClosed)
+	release := sync.OnceFunc(func() { close(tracked.releaseInterrupt) })
+	defer release()
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	first := make(chan error, 1)
+	go func() { first <- fc.call(ctx, 5*time.Second, "cancel_after_write", nil, nil) }()
+	if _, _, _, err := readTestFrame(peer); err != nil {
+		t.Fatalf("read first RPC frame: %v", err)
+	}
+	select {
+	case <-tracked.interruptStarted:
+	case <-time.After(time.Second):
+		t.Fatal("write cancellation callback did not start")
+	}
+	<-tracked.writeDeadlineSet
+
+	next := make(chan error, 1)
+	go func() { next <- fc.writeFrame(7, FrameFocus, []byte{1}) }()
+	select {
+	case <-tracked.writeDeadlineSet:
+		t.Fatal("next frame set its deadline before the preceding cancellation finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	release()
+	ch, kind, data, err := readTestFrame(peer)
+	if err != nil || ch != 7 || kind != FrameFocus || !bytes.Equal(data, []byte{1}) {
+		t.Fatalf("next frame = (%d, %d, %x, %v), want terminal focus", ch, kind, data, err)
+	}
+	if err := <-next; err != nil {
+		t.Fatalf("write after cancellation race: %v", err)
+	}
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first RPC = %v, want Canceled", err)
+	}
+}
+
 type discardConn struct{ net.Conn }
 
-func (discardConn) Write(p []byte) (int, error) { return len(p), nil }
-func (discardConn) Close() error                { return nil }
+func (discardConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (discardConn) Close() error                     { return nil }
+func (discardConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestWriteFrameLargeZeroAllocs(t *testing.T) {
 	fc := &framedConn{
-		conn: discardConn{},
-		done: make(chan struct{}),
+		conn:      discardConn{},
+		done:      make(chan struct{}),
+		writeSlot: make(chan struct{}, 1),
 	}
 	payload := make([]byte, 4096)
 	allocs := testing.AllocsPerRun(100, func() {
@@ -1378,11 +1596,12 @@ func TestDispatchAndCallOpeningChannelTimeoutNeverLeaksChannel(t *testing.T) {
 			}()
 
 			fc := &framedConn{
-				conn:     clientConn,
-				done:     make(chan struct{}),
-				pending:  map[string]*pendingRPC{},
-				channels: map[uint32]channelSink{},
-				stashed:  map[uint32][]rawFrame{},
+				conn:      clientConn,
+				done:      make(chan struct{}),
+				writeSlot: make(chan struct{}, 1),
+				pending:   map[string]*pendingRPC{},
+				channels:  map[uint32]channelSink{},
+				stashed:   map[uint32][]rawFrame{},
 			}
 			idStr := strconv.Itoa(i)
 			chID := uint32(100 + i)
@@ -1561,11 +1780,11 @@ func TestDispatchAndCallOpeningChannelTimeoutNeverLeaksChannel(t *testing.T) {
 	})
 }
 
-
 func BenchmarkWriteFrameLarge(b *testing.B) {
 	fc := &framedConn{
-		conn: discardConn{},
-		done: make(chan struct{}),
+		conn:      discardConn{},
+		done:      make(chan struct{}),
+		writeSlot: make(chan struct{}, 1),
 	}
 	payload := make([]byte, 4096)
 	b.ReportAllocs()
@@ -1576,4 +1795,3 @@ func BenchmarkWriteFrameLarge(b *testing.B) {
 		}
 	}
 }
-

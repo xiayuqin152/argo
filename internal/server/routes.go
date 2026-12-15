@@ -37,7 +37,6 @@ func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/storage/{id}/clean", s.cleanStorage) // the module's own expiry sweep
 	mux.HandleFunc("GET /api/app/latest", s.appLatest)
 	mux.HandleFunc("GET /api/app/download", s.appDownload)
-	mux.HandleFunc("POST /api/app/publish", s.appPublish)
 
 	s.registerQuickCommands(mux)  // v1.29
 	s.registerConfigTransfer(mux) // FT28-01 导出配置 / 导入配置

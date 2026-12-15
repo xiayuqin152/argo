@@ -1562,6 +1562,13 @@ func (o *codexLazyOutput) combined() string {
 	return o.str() + "\n" + o.contentText()
 }
 
+func (o *codexLazyOutput) commandResult() (bool, string) {
+	if _, ok := codexTrimObject(o.raw); ok {
+		return codexCommandOutput(codexCallResultObject(o.raw))
+	}
+	return codexCommandResult(o.combined())
+}
+
 type codexTokensWire struct {
 	InputTokens           *float64 `json:"input_tokens"`
 	CachedInputTokens     *float64 `json:"cached_input_tokens"`
@@ -2000,7 +2007,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				return err
 			}
 			lazy := codexLazyOutput{raw: out.Output}
-			commandReturned(a, out.CallID, func() (bool, string) { return codexCommandResult(lazy.combined()) })
+			commandReturned(a, out.CallID, lazy.commandResult)
 			if bytes.Contains(out.Output, scriptRunning) {
 				if m := scriptRunningID.FindStringSubmatch(lazy.combined()); m != nil {
 					act, _ := c.execActs.get(out.CallID)
@@ -2091,7 +2098,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				return err
 			}
 			lazy := codexLazyOutput{raw: out.Output}
-			commandReturned(a, out.CallID, func() (bool, string) { return codexCommandResult(lazy.combined()) })
+			commandReturned(a, out.CallID, lazy.commandResult)
 			if call, ok := c.launchCalls[out.CallID]; ok {
 				delete(c.launchCalls, out.CallID)
 				c.launches = append(c.launches, externalLaunches(lazy.str(), call.cli, call.parent, at)...)
@@ -2732,7 +2739,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				c.launchCalls[str(p["call_id"])] = taskCall{parent: id, cli: cli}
 			}
 		case "custom_tool_call_output":
-			commandReturned(a, str(p["call_id"]), func() (bool, string) { return codexCommandResult(str(p["output"]) + "\n" + contentText(p["output"])) })
+			commandReturned(a, str(p["call_id"]), func() (bool, string) { return codexCommandOutput(p["output"]) })
 			if m := scriptRunningID.FindStringSubmatch(str(p["output"]) + "\n" + contentText(p["output"])); m != nil {
 				act, _ := c.execActs.get(str(p["call_id"]))
 				c.cells.put(m[1], act)
@@ -2805,7 +2812,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			}
 		case "function_call_output":
 			callID := str(p["call_id"])
-			commandReturned(a, callID, func() (bool, string) { return codexCommandResult(str(p["output"]) + "\n" + contentText(p["output"])) })
+			commandReturned(a, callID, func() (bool, string) { return codexCommandOutput(p["output"]) })
 			if call, ok := c.launchCalls[callID]; ok {
 				delete(c.launchCalls, callID)
 				c.launches = append(c.launches, externalLaunches(str(p["output"]), call.cli, call.parent, at)...)

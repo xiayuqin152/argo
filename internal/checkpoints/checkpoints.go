@@ -154,8 +154,8 @@ type Checkpoint struct {
 	Created time.Time `json:"created"`
 	Trigger string    `json:"trigger"`
 	Note    string    `json:"note,omitempty"`
-	// RestoreOf names the checkpoint a TriggerRestore checkpoint was taken
-	// before restoring; it makes the undo relationship visible.
+	// RestoreOf names the checkpoint this snapshot was taken or reused before
+	// restoring; it makes the undo relationship visible.
 	RestoreOf string `json:"restoreOf,omitempty"`
 	// Run, Agent, CLI, Turn and Prompt name the managed Agent whose start of
 	// work (or continuation) took an automatic checkpoint: its run id, title,
@@ -176,6 +176,10 @@ type Checkpoint struct {
 	Pinned bool `json:"pinned,omitempty"`
 
 	unknown unknownFields // written by a newer loomd (newer.go)
+}
+
+func (cp Checkpoint) isPreRestore() bool {
+	return cp.Trigger == TriggerRestore || cp.RestoreOf != ""
 }
 
 // AutoError is the last automatic-checkpoint failure of one workspace. It is
@@ -966,6 +970,14 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 	// non-manual one, or an automatic one for another Agent run is still
 	// recorded: what it says (the note, whose start it marks) is new.
 	if prev := previousFor(st, cp); prev != nil && reuses(*prev, cp) {
+		if cp.Trigger == TriggerRestore && cp.RestoreOf != "" && !prev.isPreRestore() {
+			// Persist the undo relationship before Restore changes the work tree.
+			prev.RestoreOf = cp.RestoreOf
+			st.Checkpoints[0] = *prev
+			if err := s.writeState(w.ID, st); err != nil {
+				return CreateResult{}, err
+			}
+		}
 		return CreateResult{Checkpoint: *prev, Unchanged: true}, nil
 	}
 	prevTrees := map[string]string{}
@@ -1268,11 +1280,11 @@ func pruneSelect(st stateFile, keep int, explicit bool, protectID string) (retai
 		case cp.Pinned:
 			retained = append(retained, cp)
 			continue
-		case cp.Trigger == TriggerManual:
-			n = &manual
-		case cp.Trigger == TriggerRestore && explicit:
+		case explicit && cp.isPreRestore():
 			retained = append(retained, cp)
 			continue
+		case cp.Trigger == TriggerManual:
+			n = &manual
 		}
 		*n++
 		if *n <= keep || (protectID != "" && cp.ID == protectID) {
@@ -1679,7 +1691,7 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 		switch {
 		case cp.Pinned:
 			p.PinnedKept++
-		case cp.Trigger == TriggerRestore:
+		case cp.isPreRestore():
 			p.RestoreKept++
 		}
 	}
@@ -1749,9 +1761,9 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 // Prune is the explicit 「清理旧检查点」: of the checkpoints PlanPrune(keep)
 // selects, it deletes those in ids (the list the user confirmed) with their
 // refs, plus the compare ref and refs no record names. Pre-restore and
-// pinned checkpoints are never deleted. keep 0 deletes every manual and automatic
-// checkpoint and needs all (the second confirmation). It returns what is
-// left.
+// pinned checkpoints are kept. keep 0 deletes the remaining manual and
+// automatic checkpoints and needs all (the second confirmation). It returns
+// what is left.
 func (s *Service) Prune(wsID string, keep int, ids []string, all bool) ([]Checkpoint, error) {
 	if keep < 0 || keep > 200 {
 		return nil, fmt.Errorf("%w：保留数量只能是 0–200", ErrInvalid)

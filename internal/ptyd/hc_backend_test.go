@@ -3,8 +3,10 @@ package ptyd
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -181,6 +183,83 @@ func TestSharedHCSocketCloseLeavesForeignTerminalsAndServerRunning(t *testing.T)
 	gotForeign, err := bootClient.TerminalGet(ctx, foreign.Address)
 	if err != nil || gotForeign.State != "live" {
 		t.Fatalf("foreign terminal did not survive ptyd Close(): %+v err=%v", gotForeign, err)
+	}
+}
+
+func TestHCBackendCloseIdleSocketOwnership(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		owned bool
+		calls []string
+	}{
+		{name: "shared HC_SOCKET", calls: []string{"terminal.list"}},
+		{name: "isolated ARGO_HC_SOCKET", owned: true, calls: []string{"terminal.list", "terminal.list", "server.stop"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hcSock := filepath.Join(shortTemp(t), "hc.sock")
+			t.Setenv("ARGO_HC_SOCKET", "")
+			t.Setenv("HC_SOCKET", hcSock)
+			if tt.owned {
+				t.Setenv("ARGO_HC_SOCKET", hcSock)
+			}
+
+			b := newHCBackend("idle-close")
+			b.mu.Lock()
+			_, _, err := b.resolveSocketLocked()
+			b.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var calls []string
+			b.close(func(opts herdrcore.ClientOptions) (*herdrcore.Client, error) {
+				opts.DialFunc = func(_ context.Context, sock string) (net.Conn, error) {
+					if sock != hcSock {
+						t.Errorf("dialed %q, want %q", sock, hcSock)
+					}
+					client, server := net.Pipe()
+					go serveIdleHCClose(t, server, func(method string) { calls = append(calls, method) })
+					return client, nil
+				}
+				return herdrcore.NewClient(opts)
+			})
+			if !slices.Equal(calls, tt.calls) {
+				t.Fatalf("idle hc shutdown RPCs = %v, want %v", calls, tt.calls)
+			}
+		})
+	}
+}
+
+func serveIdleHCClose(t *testing.T, conn net.Conn, record func(string)) {
+	defer conn.Close()
+	dec, enc := json.NewDecoder(conn), json.NewEncoder(conn)
+	for range 2 { // A plain hc RPC opens one connection and sends hello first.
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := dec.Decode(&req); err != nil {
+			t.Errorf("read hc shutdown RPC: %v", err)
+			return
+		}
+		var result any
+		switch req.Method {
+		case "hello":
+			result = herdrcore.HelloResult{Generation: herdrcore.RequiredGeneration, Version: herdrcore.PinnedVersion}
+		case "terminal.list":
+			record(req.Method)
+			result = herdrcore.ListResult{}
+		case "server.stop":
+			record(req.Method)
+			result = herdrcore.StopResult{}
+		default:
+			t.Errorf("unexpected hc shutdown RPC %q", req.Method)
+			return
+		}
+		if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			t.Errorf("write hc shutdown RPC response: %v", err)
+			return
+		}
 	}
 }
 
@@ -523,4 +602,3 @@ func TestHCBackendStartupSweepPrunesDeadTabsWithoutManifest(t *testing.T) {
 		t.Fatalf("startup sweep unexpectedly pruned remote tab mac/t1: %+v", titles)
 	}
 }
-

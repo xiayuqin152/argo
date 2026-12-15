@@ -75,7 +75,11 @@ func PingCLI(ctx context.Context, cli string) (PingResult, error) {
 	case "claude":
 		args = append(args, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk", "--no-session-persistence", "--tools", "")
 	case "codex":
-		args = append(args, "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-C", dir, "-o", output, "-")
+		cliOutput, err := codexLastMessagePath(output)
+		if err != nil {
+			return res, err
+		}
+		args = append(args, "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-C", dir, "-o", cliOutput, "-")
 	default:
 		return res, fmt.Errorf("%s (engine %s) is not a Claude or Codex CLI", p.Name, p.Engine)
 	}

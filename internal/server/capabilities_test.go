@@ -1,33 +1,51 @@
 package server
 
 import (
-	"loom/internal/apiproto"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
+
+	"loom/internal/apiproto"
+	"loom/internal/ptyd"
 )
 
 func TestHealthReportsCapabilities(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	s := &Server{
+		PTY: &ptyd.Client{Socket: filepath.Join(t.TempDir(), "ptyd.sock")},
+		RG:  func() string { return "" },
+	}
+	w := httptest.NewRecorder()
+	s.handleHealth(w, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("health: %d %s", w.Code, w.Body)
+	}
 	var h struct {
 		Capabilities []string `json:"capabilities"`
 		API          *int     `json:"api"`
 	}
-	e.api(http.MethodGet, "/api/health", nil, &h)
+	if err := json.Unmarshal(w.Body.Bytes(), &h); err != nil {
+		t.Fatal(err)
+	}
 	// D64: the page↔loomd protocol a client compares with its minimum.
 	if h.API == nil || *h.API != apiproto.Version {
 		t.Fatalf("health api = %v, want %d", h.API, apiproto.Version)
 	}
 	// The Mac app checks these before using the routes (HostSession,
 	// AppUpdateCenter); it is installed separately and may be older or newer.
-	for _, want := range []string{"agents.attention", "agents.replies", "files.transfer", "app.update", "app.publish"} {
+	for _, want := range []string{"agents.attention", "agents.replies", "files.transfer", "app.update"} {
 		if !slices.Contains(h.Capabilities, want) {
 			t.Fatalf("capabilities %v lack %s", h.Capabilities, want)
 		}
+	}
+	if slices.Contains(h.Capabilities, "app.publish") {
+		t.Fatalf("capabilities still advertise app.publish: %v", h.Capabilities)
 	}
 }
 

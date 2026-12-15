@@ -825,6 +825,7 @@ func taskWait(args []string) error {
 	if *anyReady {
 		return printWaitAny(tasks, *asJSON, *summary, *processOnly, timedOut, stuck, *active)
 	}
+	ready, pending := partitionWaitTasks(tasks, *processOnly, *active)
 
 	if *asJSON {
 		var rows any = tasks
@@ -855,7 +856,7 @@ func taskWait(args []string) error {
 			}
 		}
 	}
-	return waitExit(taskWaitCode(tasks, *processOnly, timedOut))
+	return waitExit(taskWaitCode(ready, *processOnly, timedOut || len(pending) > 0))
 }
 
 func waitExit(code int) error {
@@ -868,18 +869,7 @@ func waitExit(code int) error {
 // printWaitAny prints the ready tasks of `task wait --any` and the ids still
 // pending; the exit code is that of the ready tasks alone.
 func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, timedOut bool, stuck map[string]providers.TaskStuck, frozen bool) error {
-	ready, pending := []providers.TaskMeta{}, []string{}
-	isReady := providers.TaskReady
-	if frozen {
-		isReady = providers.TaskExecutionReady
-	}
-	for _, t := range tasks {
-		if isReady(t, processOnly) {
-			ready = append(ready, t)
-		} else {
-			pending = append(pending, t.ID)
-		}
-	}
+	ready, pending := partitionWaitTasks(tasks, processOnly, frozen)
 	if asJSON {
 		var rows any = ready
 		if summary {
@@ -913,6 +903,23 @@ func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, time
 		}
 	}
 	return waitExit(taskWaitCode(ready, processOnly, timedOut && len(ready) == 0))
+}
+
+// Both wait modes base report exit codes on executions that are ready.
+func partitionWaitTasks(tasks []providers.TaskMeta, processOnly, frozen bool) ([]providers.TaskMeta, []string) {
+	ready, pending := []providers.TaskMeta{}, []string{}
+	isReady := providers.TaskReady
+	if frozen {
+		isReady = providers.TaskExecutionReady
+	}
+	for _, t := range tasks {
+		if isReady(t, processOnly) {
+			ready = append(ready, t)
+		} else {
+			pending = append(pending, t.ID)
+		}
+	}
+	return ready, pending
 }
 
 // Failure > blocker > incomplete report > observation timeout (124). A semantic

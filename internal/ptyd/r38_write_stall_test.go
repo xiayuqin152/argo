@@ -100,6 +100,17 @@ func newMockHCSessionForWriteTest(t *testing.T) (*hcSession, *[]byte, *sync.Mute
 	return sess, &written, &writtenMu, cleanup
 }
 
+func waitForMockHCWrites(t *testing.T, sess *hcSession) {
+	t.Helper()
+	// net.Pipe can finish a write before the mock records it. The mock
+	// records earlier DATA frames before replying to terminal.get.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := sess.fc.TerminalGet(ctx, sess.addr); err != nil {
+		t.Fatalf("wait for mock to record input: %v", err)
+	}
+}
+
 // Bug #13: multi-chunk Agent paste stalled in unreadSlaveInput >= limit must
 // back off exponentially, abort after hcInputStallTimeout with no progress, and
 // release writeMu so subsequent input is not deadlocked.
@@ -223,6 +234,7 @@ func TestHCWriteInputInterruptWakesStalledPaste(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stalled paste goroutine did not exit after interrupt")
 	}
+	waitForMockHCWrites(t, sess)
 	writtenMu.Lock()
 	got := append([]byte(nil), (*written)...)
 	writtenMu.Unlock()
@@ -664,6 +676,7 @@ func TestHCWriteInputWaitingOnWriteMuAbortsOnPriorInterrupt(t *testing.T) {
 	if err := <-p2Err; !errors.Is(err, errInputInterrupted) {
 		t.Fatalf("Paste2 err = %v, want errInputInterrupted", err)
 	}
+	waitForMockHCWrites(t, sess)
 	writtenMu.Lock()
 	got := append([]byte(nil), (*written)...)
 	writtenMu.Unlock()

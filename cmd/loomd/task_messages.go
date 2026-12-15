@@ -39,13 +39,16 @@ func taskList(args []string) error {
 		return err
 	}
 	var problems []error
-	list := providers.ListTasksLenient
+	var tasks []providers.TaskMeta
 	if *counts {
-		list = providers.ListTasksReadOnly
-	} else if err := providers.DrainQueue(); err != nil {
-		problems = append(problems, fmt.Errorf("队列检查失败，未启动排队任务：%w", err))
+		tasks, err = providers.ListTasksReadOnlyUnordered()
+	} else {
+		var drainErr error
+		tasks, drainErr, err = providers.ListTasksAfterDrain()
+		if drainErr != nil {
+			problems = append(problems, fmt.Errorf("队列检查失败，未启动排队任务：%w", drainErr))
+		}
 	}
-	tasks, err := list()
 	if err != nil {
 		// One damaged record must not hide the readable tasks; print every
 		// broken id and file path and exit 1 after listing the rest.
@@ -58,7 +61,7 @@ func taskList(args []string) error {
 	if *summary || *latest {
 		latestIDs = taskListLatest(tasks)
 	}
-	out := []providers.TaskMeta{}
+	out := tasks[:0]
 	for _, t := range tasks {
 		if *run != "" && !runs[t.Run] || *team != "" && t.Team != *team {
 			continue
@@ -143,9 +146,23 @@ type taskListSummary struct {
 }
 
 func taskListLatest(tasks []providers.TaskMeta) map[string]string {
-	latest := make(map[string]string)
-	for family, rounds := range providers.TaskFamilies(tasks) {
-		latest[family] = rounds[len(rounds)-1].ID
+	round := make(map[string]int)
+	for i := range tasks {
+		t := &tasks[i]
+		family := providers.FamilyID(*t)
+		if prev, ok := round[family]; ok {
+			// TaskFamilies orders equal creation times by execution ID.
+			last := &tasks[prev]
+			order := t.Created.Compare(last.Created)
+			if order < 0 || order == 0 && t.ID <= last.ID {
+				continue
+			}
+		}
+		round[family] = i
+	}
+	latest := make(map[string]string, len(round))
+	for family, i := range round {
+		latest[family] = tasks[i].ID
 	}
 	return latest
 }

@@ -97,7 +97,7 @@ func TestStoreWritesAtomically(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("leftovers: %v", entries)
 	}
-	if got, err := s.Get(w.ID); err != nil || got.Name != "默认" {
+	if got, err := s.Get(w.ID); err != nil || got.Name != "default" {
 		t.Fatalf("get: %+v %v", got, err)
 	}
 	if _, err := s.Get("nope"); !errors.Is(err, ErrNotFound) {

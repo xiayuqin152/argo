@@ -190,7 +190,7 @@ func (s *Store) CreateProjects(name string, paths []string, separate bool) ([]Cr
 			}
 		}
 		p := Project{ID: newID(), Name: projectName, Path: group[0].Path, Roots: group}
-		w := Workspace{ID: newID(), ProjectID: p.ID, Name: "默认", Updated: time.Now().UTC()}
+		w := Workspace{ID: newID(), ProjectID: p.ID, Name: "default", Updated: time.Now().UTC()}
 		f.Projects = append(f.Projects, p)
 		f.Workspaces = append(f.Workspaces, w)
 		view, err := f.workspace(w)

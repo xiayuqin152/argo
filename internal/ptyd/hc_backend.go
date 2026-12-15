@@ -1505,6 +1505,10 @@ func (b *hcBackend) CloseDetach() {
 }
 
 func (b *hcBackend) Close() {
+	b.close(herdrcore.NewClient)
+}
+
+func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Client, error)) {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		b.closed = true
@@ -1522,16 +1526,13 @@ func (b *hcBackend) Close() {
 			_ = fc.Close()
 		}
 
-		lastRef := false
-		if retained {
-			lastRef = releaseOwnedSocket(sock)
-		}
+		lastOwnedRef := retained && releaseOwnedSocket(sock)
 		if sock == "" {
 			return
 		}
 
 		ownedCopy := owned
-		cleanClient, err := herdrcore.NewClient(herdrcore.ClientOptions{
+		cleanClient, err := newClient(herdrcore.ClientOptions{
 			Socket:    sock,
 			Owned:     &ownedCopy,
 			AutoStart: false,
@@ -1566,10 +1567,9 @@ func (b *hcBackend) Close() {
 		}
 		ccancel()
 
-		// CRITICAL: NEVER call server.stop when owned == false!
-		// When owned == true (isolated test/sandbox herdr-core), stop the private
-		// herdr-core server once no other in-process Server or live terminal uses it.
-		if owned && lastRef {
+		// Only backends for isolated hc instances retain a socket reference.
+		// The last such backend stops the server once it has no live terminals.
+		if lastOwnedRef {
 			sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
 			if rem, lerr := cleanClient.TerminalList(sctx, herdrcore.ListParams{All: false}); lerr == nil && rem != nil && len(rem.Terminals) == 0 {
 				_, _ = cleanClient.ServerStop(sctx)

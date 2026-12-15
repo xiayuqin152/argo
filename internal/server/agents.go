@@ -1823,13 +1823,12 @@ func (s *Server) agentTerminals() (map[string]ptyd.Info, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]ptyd.Info{}
-	for _, info := range list {
-		if m := agentOf(info); m != nil {
-			out[m.Run] = info
-			if !info.Alive {
-				s.agents.ptyExited(m.Run)
-			}
+	out := latestAgentTerminals(list)
+	for run, info := range out {
+		if agentOf(info) == nil {
+			delete(out, run)
+		} else if !info.Alive {
+			s.agents.ptyExited(run)
 		}
 	}
 	return out, nil

@@ -8,8 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-
-	"loom/internal/paths"
 )
 
 const (
@@ -25,17 +23,15 @@ type Verification struct {
 }
 
 // Verify checks the published index, the ZIP's actual size and SHA-256, and
-// every ZIP entry's CRC. Unlike Latest, it never creates or repairs the state
-// directory: a release check is strictly read-only.
+// every ZIP entry's CRC. A release check is strictly read-only.
 func Verify(arch string) (Verification, error) {
 	if !ValidArch(arch) {
 		return Verification{}, ErrInvalidArch
 	}
-	state, err := paths.StateDir()
+	dir, err := updateDir()
 	if err != nil {
 		return Verification{}, err
 	}
-	dir := filepath.Join(state, dirName)
 	m, err := readManifest(dir, arch)
 	if err != nil {
 		return Verification{}, err
