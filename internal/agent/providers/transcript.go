@@ -113,9 +113,11 @@ func readTaskTranscript(ctx context.Context, t TaskMeta, source io.Reader, offse
 			return "", offset, ctx.Err()
 		}
 		if err == io.EOF {
-			break // leave a partially written event for the next read
-		}
-		if err != nil {
+			// Only an ended stream can finish a JSON event without a newline.
+			if !t.Ended() || !json.Valid(line) {
+				break
+			}
+		} else if err != nil {
 			return "", offset, err
 		}
 		next += int64(len(line))

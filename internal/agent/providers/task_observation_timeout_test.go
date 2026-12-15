@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func observationResources(t *testing.T, lock string) (descriptors, waiters int) {
+func observationLockFDs(t *testing.T, lock string) (descriptors int) {
 	t.Helper()
 	if runtime.GOOS == "linux" {
 		entries, err := os.ReadDir("/proc/self/fd")
@@ -26,6 +26,12 @@ func observationResources(t *testing.T, lock string) (descriptors, waiters int) 
 			}
 		}
 	}
+	return
+}
+
+func observationResources(t *testing.T, lock string) (descriptors, waiters int) {
+	t.Helper()
+	descriptors = observationLockFDs(t, lock)
 	var stacks bytes.Buffer
 	if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
 		t.Fatal(err)
@@ -190,8 +196,7 @@ func awaitObservationLock(t *testing.T, lock string, want int) bool {
 	timer := time.NewTimer(250 * time.Millisecond)
 	defer timer.Stop()
 	for {
-		count, _ := observationResources(t, lock)
-		if count == want {
+		if observationLockFDs(t, lock) == want {
 			return true
 		}
 		select {
@@ -289,6 +294,64 @@ func TestTaskObservationReadyPublishedBeforeDeadline(t *testing.T) {
 	}
 }
 
+// Hold the initial runner probe after the terminal parent was read. A
+// successor first seen on the reread still owns its independent runner lock.
+func TestTaskWaitLateHandoff(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	workdir := taskTestEnvironment(t)
+	const id = "late-parent"
+	dir := writeTaskFixture(t, TaskMeta{ID: id, CLI: "codex", Engine: "codex", Workdir: workdir,
+		Status: TaskDone, AutoContinue: 1, SessionID: "native", Created: time.Now()}, "prompt")
+	parent := mustRead(t, id)
+	next := parent
+	next.ID, next.Prev, next.AutoReason, next.Resume = "late-successor", id, autoUnreported, true
+	next.Status, next.AutoContinue = TaskCrashed, 0
+	probe := filepath.Join(dir, "runner.lock")
+	if err := syscall.Mkfifo(probe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan observationResult, 1)
+	go func() {
+		rows, err := WaitTaskResults([]string{id}, 500*time.Millisecond)
+		done <- observationResult{rows: rows, err: err}
+	}()
+	// Unblock the probe and join the observer even on fixture failure.
+	defer func() {
+		gate, err := os.OpenFile(probe, os.O_RDWR|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gate.Close()
+		select {
+		case r := <-done:
+			if !errors.Is(r.err, ErrWaitTimeout) || len(r.rows) != 1 || r.rows[0].ID != next.ID || TaskReady(r.rows[0], false) {
+				t.Fatalf("late handoff returned before successor released runner.lock: err=%v", r.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("late handoff observer did not return")
+		}
+	}()
+	awaitTaskCondition(t, func() bool {
+		var stack bytes.Buffer
+		if err := pprof.Lookup("goroutine").WriteTo(&stack, 2); err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Contains(stack.Bytes(), []byte("providers.runnerBusy("))
+	})
+	writeTaskFixture(t, next, "prompt")
+	runner, err := taskRunnerLock(next.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.Close() })
+	parent.AutoNext = next.ID
+	if err := writeTask(parent); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTaskObservationDeadlineFollowsPublishedSuccessor(t *testing.T) {
 	if isolate(t) {
 		return
@@ -296,8 +359,16 @@ func TestTaskObservationDeadlineFollowsPublishedSuccessor(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("lock-specific FD barrier requires Linux")
 	}
-	for _, scenario := range []string{"ready", "runner-settling"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, scenario := range []struct {
+		name                   string
+		settling, releaseEarly bool
+	}{
+		{"ready", false, false},
+		{"runner-settling", true, false},
+		{"released-ready", false, true},
+		{"released-runner-settling", true, true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
 			workdir := taskTestEnvironment(t)
 			const id, successor, live = "published-parent", "published-successor", "pending-peer"
 			dir := writeTaskFixture(t, TaskMeta{
@@ -305,6 +376,23 @@ func TestTaskObservationDeadlineFollowsPublishedSuccessor(t *testing.T) {
 				CLI: "codex", Engine: "codex", SessionID: "private-session", AutoContinue: 1, Workdir: workdir,
 			}, "private fixture")
 			writeTaskFixture(t, TaskMeta{ID: live, Status: TaskRunning, PID: os.Getpid(), Created: time.Now()}, "private fixture")
+			// The starting parent cannot expose its successor yet. Prepare
+			// the child and its lock outside the observation budget.
+			meta := mustRead(t, id)
+			next := meta
+			next.ID, next.Prev, next.AutoReason, next.Resume = successor, id, autoUnreported, true
+			next.Status, next.AutoContinue = TaskCrashed, 0
+			writeTaskFixture(t, next, "private fixture")
+			settling := scenario.settling
+			if settling {
+				runner, err := taskRunnerLock(successor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = runner.Close() })
+			}
+			meta.Status, meta.AutoNext = TaskDone, successor
+			meta.Report, meta.Coordination.NativeComplete = successfulReport(), true
 			release := holdTranscriptLock(t, id, syscall.LOCK_EX)
 			done := make(chan observationResult, 2)
 			results := []observationResult{}
@@ -329,34 +417,25 @@ func TestTaskObservationDeadlineFollowsPublishedSuccessor(t *testing.T) {
 			if !awaitObservationLock(t, lock, 3) {
 				t.Fatal("waiters did not both reach the contended generation lock")
 			}
-			meta := mustRead(t, id)
-			next := meta
-			next.ID, next.Prev, next.AutoReason, next.Resume = successor, id, autoUnreported, true
-			next.Status, next.AutoContinue = TaskCrashed, 0
-			writeTaskFixture(t, next, "private fixture")
-			settling := scenario == "runner-settling"
-			if settling {
-				runner, err := taskRunnerLock(successor)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = runner.Close() })
-			}
-			meta.Status, meta.AutoNext = TaskDone, successor
-			meta.Report, meta.Coordination.NativeComplete = successfulReport(), true
 			if err := writeTask(meta); err != nil {
 				t.Fatal(err)
 			}
 			published := mustRead(t, successor)
 			if published.Outcome != OutcomeFailed || TaskReady(published, false) == settling || time.Since(started) >= budget/2 {
-				t.Fatal("fixture did not publish the successor and its readiness before the deadline")
+				t.Fatalf("successor after %s: outcome=%s ready=%t settling=%t", time.Since(started), published.Outcome, TaskReady(published, false), settling)
 			}
 			t.Logf("successor published after %s; runner settling=%t; budget=%s", time.Since(started), settling, budget)
+			if scenario.releaseEarly {
+				// A successful locked reread must follow the same successor
+				// and observe the same runner hold as a deadline reread.
+				release()
+				baseFD--
+			}
 			if !collectObservations(done, &results, 2, 900*time.Millisecond) {
-				t.Fatal("waiters exceeded their deadline while the generation lock remained held")
+				t.Fatal("waiters exceeded their deadline after successor publication")
 			}
 			deadlineFD, deadlineWaiters := observationResources(t, lock)
-			t.Logf("resources while lock held: baseline descriptors/waiters=%d/%d; after deadlines=%d/%d; returned=%d/2", baseFD, baseWaiters, deadlineFD, deadlineWaiters, len(results))
+			t.Logf("baseline descriptors/waiters=%d/%d; after observation=%d/%d; returned=%d/2", baseFD, baseWaiters, deadlineFD, deadlineWaiters, len(results))
 			if deadlineFD != baseFD || deadlineWaiters != baseWaiters {
 				t.Errorf("deadline reread retained resources: descriptors %+d, waiters %+d", deadlineFD-baseFD, deadlineWaiters-baseWaiters)
 			}

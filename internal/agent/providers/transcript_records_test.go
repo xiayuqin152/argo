@@ -172,6 +172,36 @@ func TestTaskTranscriptRecordBoundaries(t *testing.T) {
 	})
 }
 
+func TestTaskTranscriptUnterminatedTail(t *testing.T) {
+	const prefix = "worker diagnostic\n"
+	const truncated = `{"type":"result"`
+	large := truncated + `,"padding":"` + strings.Repeat("x", maxTranscriptChunk) + `"}`
+	for _, tc := range []struct {
+		name, status, tail, want string
+		wantNext                 int
+	}{
+		{"ended-large-json", TaskDone, large, prefix + "■ 结束\n", len(prefix) + len(large)},
+		{"running-large-json", TaskRunning, large, prefix, len(prefix)},
+		{"running-truncated-json", TaskRunning, truncated, prefix, len(prefix)},
+		{"ended-truncated-json", TaskCrashed, truncated, prefix, len(prefix)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, path := transcriptEventsFile(t)
+			meta.Status = tc.status
+			if err := os.WriteFile(path, []byte(prefix+tc.tail), 0600); err != nil {
+				t.Fatal(err)
+			}
+			text, next, err := TaskTranscript(meta, 0)
+			if err != nil || text != tc.want || next != int64(tc.wantNext) {
+				t.Fatalf("tail read: bytes=%d want=%d cursor=%d want=%d err=%v", len(text), len(tc.want), next, tc.wantNext, err)
+			}
+			if text, again, err := TaskTranscript(meta, next); err != nil || text != "" || again != next {
+				t.Fatalf("tail replay: bytes=%d cursor=%d want=%d err=%v", len(text), again, next, err)
+			}
+		})
+	}
+}
+
 func TestTaskTranscriptClaudeSemanticContent(t *testing.T) {
 	meta, path := transcriptEventsFile(t)
 	record := transcriptRecordFixture(t)

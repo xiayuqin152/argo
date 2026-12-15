@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -34,6 +35,49 @@ func TestTaskWaitAndEventsRejectAMissingTask(t *testing.T) {
 	if err := taskWait([]string{"20261102-000000-deadbeef", "other", "--timeout", "1"}); control.ExitCode(err) != control.CodeUsage {
 		t.Fatalf("multi-wait: %v", err)
 	}
+}
+
+// Each short wait runs in a fresh process. Even an old task gets its full
+// missing-owner grace, but switching observers must not restart that grace.
+func TestTaskWaitShortInvocationsConvergeLostRunner(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	inboxEnvironment(t)
+	bin := sharedLoomd(t)
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	meta := inboxRecord("lost", "team")
+	meta.Status, meta.RunnerPID, meta.PID = providers.TaskRunning, exited.Process.Pid, exited.Process.Pid
+	meta.Created = time.Now().Add(-time.Hour)
+	meta.Started = &meta.Created
+	writeTeamTask(t, meta)
+	start := time.Now()
+	for attempt := 1; attempt <= 3; attempt++ {
+		cmd := exec.Command(bin, "task", "wait", meta.ID, "--timeout", "1", "--json")
+		out, err := cmd.Output()
+		var rows []providers.TaskMeta
+		if json.Unmarshal(out, &rows) != nil || len(rows) != 1 || rows[0].ID != meta.ID {
+			t.Fatalf("wait %d: %q %v", attempt, out, err)
+		}
+		row, code := rows[0], cmd.ProcessState.ExitCode()
+		t.Logf("wait %d after %s: exit %d, %s", attempt, time.Since(start), code, row.Status)
+		if code == control.CodeWaitTimeout && row.Status == providers.TaskRunning && row.Outcome == providers.OutcomeRunning {
+			continue
+		}
+		if time.Since(start) < 2*time.Second || code != control.CodeFailed || row.Status != providers.TaskCrashed ||
+			row.Outcome != providers.OutcomeFailed || row.ErrorCode != "runner_lost" || row.Finished == nil {
+			t.Fatalf("unexpected wait %d: exit=%d task=%+v", attempt, code, row)
+		}
+		stored, err := providers.ReadTaskReadOnly(meta.ID)
+		if err != nil || stored.Status != row.Status || stored.ErrorCode != row.ErrorCode {
+			t.Fatalf("lost runner was not settled on disk: %+v %v", stored, err)
+		}
+		return
+	}
+	t.Fatal("three independent short waits left the lost runner running")
 }
 
 // Exit 2 is only ever a usage error; an observation timeout is 124.

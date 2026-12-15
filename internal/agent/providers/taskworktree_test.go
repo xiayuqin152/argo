@@ -263,10 +263,180 @@ func TestTaskWorktreeReuseRequiresTheSameCheckout(t *testing.T) {
 	if err := checkReusableWorktree(plan); err != nil {
 		t.Fatalf("fresh worktree: %v", err)
 	}
+	// A tag with the same name must not change the recorded branch.
+	gitFixture(t, repo, "tag", plan.Branch)
+	if adopted, err := planAdoptedWorktree(gitx.RealPath(plan.Path), "HEAD"); err != nil || adopted.Branch != plan.Branch {
+		t.Errorf("adopt with same-named tag: %+v %v", adopted, err)
+	}
+	t.Run("local gitdir", func(t *testing.T) {
+		t.Setenv("GIT_DIR", ".git")
+		if err := checkReusableWorktree(plan); err != nil {
+			t.Fatalf("explicit local gitdir: %v", err)
+		}
+	})
+	foreign := *plan
+	foreign.Path = newGitRepo(t)
+	gitFixture(t, foreign.Path, "checkout", "-qb", plan.Branch)
+	if err := checkReusableWorktree(&foreign); err == nil || !strings.Contains(err.Error(), "登记仓库") {
+		t.Errorf("another repository on the same branch name: %v", err)
+	}
+	t.Run("foreign common directory", func(t *testing.T) {
+		t.Setenv("GIT_COMMON_DIR", filepath.Join(foreign.Path, ".git"))
+		if err := checkReusableWorktree(plan); err == nil {
+			t.Fatal("inherited GIT_COMMON_DIR redirected the checkout")
+		}
+	})
+	gitFixture(t, plan.Path, "checkout", "--detach", "-q")
+	if err := checkReusableWorktree(plan); err == nil || !strings.Contains(err.Error(), "detached HEAD") {
+		t.Errorf("detached worktree: %v", err)
+	}
+	t.Run("foreign gitdir", func(t *testing.T) {
+		t.Setenv("GIT_DIR", filepath.Join(foreign.Path, ".git"))
+		if err := checkReusableWorktree(plan); err == nil {
+			t.Fatal("inherited GIT_DIR hid the detached checkout")
+		}
+	})
 	now := time.Now()
 	plan.RemovedAt = &now
 	if err := checkReusableWorktree(plan); err == nil || !strings.Contains(err.Error(), "已删除") {
 		t.Fatalf("removed worktree: %v", err)
+	}
+}
+
+func TestTaskWorktreeReuseBarePrimary(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	bare, linked := filepath.Join(e.dir, "primary.git"), filepath.Join(e.dir, "linked")
+	gitFixture(t, e.dir, "clone", "--local", "--bare", "-q", e.repo, bare)
+	gitFixture(t, bare, "worktree", "add", "-q", "-b", "feat/adopt", linked)
+	raceCLI(t, filepath.Join(e.dir, "dscc"), "adopt", "true", 0)
+	done := tasker{t}.await(StartTaskSpec(TaskSpec{CLI: "dscc", Workdir: linked, AdoptWorktree: true, Autonomy: AutonomyReadonly, Prompt: "read"}, e.runner))
+	if done.Status != TaskDone {
+		t.Fatalf("bare primary: status=%s err=%s", done.Status, done.Error)
+	}
+}
+
+func TestTaskWorktreeAgainRejectsBranchDrift(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	const branch, other = "feat/again-original", "feat/again-other"
+	wt := filepath.Join(gitx.RealPath(e.dir), "worktree")
+	gitFixture(t, e.repo, "worktree", "add", "-q", "-b", branch, wt)
+	w, err := planAdoptedWorktree(wt, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := TaskMeta{ID: "cancelled-round", CLI: "claude", Engine: "claude", SessionID: "native", Autonomy: AutonomyShell,
+		Workdir: wt, WriteRoot: wt, Worktree: w, Status: TaskCancelled, Created: time.Now()}
+	writeTaskFixture(t, orig, "work")
+	raceCLI(t, filepath.Join(e.dir, "claude"), "again", "git branch --show-current > worker.txt", 0)
+	gitFixture(t, wt, "checkout", "-qb", other)
+	if repeated, err := AgainTask(orig.ID, TaskSpec{}, e.runner); err == nil || repeated.ID != "" || !strings.Contains(err.Error(), branch) || !strings.Contains(err.Error(), other) {
+		if repeated.ID != "" {
+			_, _ = waitTask(repeated.ID, 10*time.Second)
+		}
+		t.Fatalf("--again did not refuse with both branch names: id=%q err=%v", repeated.ID, err)
+	}
+	if sent, err := SendTask(orig.ID, "more", e.runner); err == nil || sent.ID != "" || !strings.Contains(err.Error(), branch) {
+		t.Fatalf("send accepted a different checkout: id=%q err=%v", sent.ID, err)
+	}
+	if got := gitFixture(t, wt, "branch", "--show-current"); got != other {
+		t.Fatalf("rejection switched the checkout to %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "worker.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected task wrote in the checkout: %v", err)
+	}
+
+	// A new tip or uncommitted edits on the original branch are fine.
+	gitFixture(t, wt, "checkout", "-q", branch)
+	gitFixture(t, wt, "commit", "--allow-empty", "-qm", "registered branch work")
+	if err := os.WriteFile(filepath.Join(wt, "local.txt"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := tasker{t}.await(AgainTask(orig.ID, TaskSpec{}, e.runner))
+	written, err := os.ReadFile(filepath.Join(wt, "worker.txt"))
+	if done.Status != TaskDone || err != nil || strings.TrimSpace(string(written)) != branch {
+		t.Fatalf("--again after restoring branch: status=%s branch=%q err=%v", done.Status, written, err)
+	}
+}
+
+func TestTaskWorktreeRetryRechecksBranch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	const branch, other = "feat/retry", "feat/other"
+	wt := filepath.Join(e.dir, "linked")
+	gitFixture(t, e.repo, "worktree", "add", "-q", "-b", branch, wt)
+	t.Setenv("LOOM_TEST_TASK_RETRY_BASE", "1s")
+	t.Setenv("ATTEMPTS", filepath.Join(e.dir, "attempts"))
+	taskTestScript(t, filepath.Join(e.dir, "dscc"), `git branch --show-current >> "$ATTEMPTS"
+if [ "$(wc -l < "$ATTEMPTS")" -eq 1 ]; then
+  echo "API Error: 429 Too Many Requests" >&2
+  exit 1
+fi
+echo recovered`)
+	meta, err := StartTaskSpec(TaskSpec{CLI: "dscc", Workdir: wt, AdoptWorktree: true, Autonomy: AutonomyReadonly, Prompt: "read"}, e.runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitTaskCondition(t, func() bool { return mustRead(t, meta.ID).RetryAt != nil })
+	gitFixture(t, wt, "checkout", "-qb", other)
+	done, err := waitTask(meta.ID, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempts, err := os.ReadFile(os.Getenv("ATTEMPTS")); err != nil || string(attempts) != branch+"\n" {
+		t.Fatalf("worker launches by branch: %q %v", attempts, err)
+	}
+	if done.Status != TaskFailed || done.Attempts != 1 || done.RetryAt != nil || !strings.Contains(done.Error, other) {
+		t.Fatalf("refused retry: status=%s attempts=%d retry_at=%v error=%q", done.Status, done.Attempts, done.RetryAt, done.Error)
+	}
+}
+
+func TestTaskWorktreeAgainRechecksQueuedBranchAtLaunch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	writeTaskConfig(t, `{"tasks":{"limit":1}}`)
+	raceCLI(t, filepath.Join(e.dir, "claude"), "again", "git branch --show-current > worker.txt", 0)
+
+	const branch = "feat/queued-original"
+	const other = "feat/queued-other"
+	wt := filepath.Join(e.dir, "worktree")
+	gitFixture(t, e.repo, "worktree", "add", "-q", "-b", branch, wt)
+	base := gitFixture(t, e.repo, "rev-parse", "HEAD")
+	worktree := &TaskWorktree{Repo: e.repo, Path: wt, Branch: branch, Base: "HEAD", BaseCommit: base}
+	orig := TaskMeta{ID: "cancelled-round", CLI: "claude", Engine: "claude", Autonomy: AutonomyShell,
+		Workdir: wt, WriteRoot: wt, Worktree: worktree, Status: TaskCancelled, Created: time.Now()}
+	writeTaskFixture(t, orig, "work")
+
+	holder := TaskMeta{ID: "holder", Status: TaskRunning, Autonomy: AutonomyReadonly, RunnerPID: os.Getpid(), Created: time.Now()}
+	writeTaskFixture(t, holder, "hold")
+	queued, err := AgainTask(orig.ID, TaskSpec{}, e.runner)
+	if err != nil || queued.Status != TaskQueued || queued.QueueReason != QueueLimitTotal || queued.RunnerPID != 0 {
+		t.Fatalf("--again was not queued behind the holder: status = %s, reason = %s, err = %v", queued.Status, queued.QueueReason, err)
+	}
+	gitFixture(t, wt, "checkout", "-qb", other)
+	holder.Status = TaskDone
+	writeTaskFixture(t, holder, "hold")
+	done, err := waitTask(queued.ID, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written, err := os.ReadFile(filepath.Join(wt, "worker.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("queued --again wrote on %q (read error %v)", strings.TrimSpace(string(written)), err)
+	}
+	if done.Status != TaskFailed || done.Outcome != OutcomeFailed || done.PID != 0 || !strings.Contains(done.Error, branch) || !strings.Contains(done.Error, other) {
+		t.Fatalf("queued --again did not reject branch drift: status = %s, pid = %d, error = %q", done.Status, done.PID, done.Error)
+	}
+	if got := gitFixture(t, wt, "branch", "--show-current"); got != other {
+		t.Fatalf("queued --again switched the checkout to %q", got)
 	}
 }
 
@@ -516,7 +686,7 @@ func TestTaskWorktreeCheckReusableSymlinkAndRelativeGitdir(t *testing.T) {
 	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/reuse", wt)
 
 	// Rewrite .git file to use a relative gitdir: path, then access via a symlink
-	// in a different temp directory so resolving symlinks BEFORE gitx.Dirs is essential.
+	// in a different temp directory so the target is resolved from the real checkout.
 	gitFile := filepath.Join(wt, ".git")
 	raw, err := os.ReadFile(gitFile)
 	if err != nil {
@@ -535,7 +705,7 @@ func TestTaskWorktreeCheckReusableSymlinkAndRelativeGitdir(t *testing.T) {
 	if err := os.Symlink(wt, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkReusableWorktree(&TaskWorktree{Path: linkDir}); err != nil {
+	if err := checkReusableWorktree(&TaskWorktree{Repo: repo, Branch: "feat/reuse", Path: linkDir}); err != nil {
 		t.Fatalf("symlinked relative-gitdir worktree failed: %v", err)
 	}
 

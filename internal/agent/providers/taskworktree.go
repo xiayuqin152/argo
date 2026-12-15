@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"loom/internal/discover"
 	"loom/internal/gitx"
 	"loom/internal/paths"
 	"loom/internal/workspace"
@@ -73,6 +74,36 @@ func mainWorktree(dir string) (string, error) {
 	return path, nil
 }
 
+// A tag with the same name makes symbolic-ref --short return heads/<name>.
+// Store and compare the branch name from the full local ref instead.
+func taskWorktreeBranch(dir string) (string, error) {
+	// GIT_DIR can select another checkout while --show-toplevel still
+	// names dir. The worker must operate on dir's own HEAD and repository.
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_COMMON_DIR") != "" {
+		dirs, err := gitTrim(dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+		if err != nil {
+			return "", err
+		}
+		selected, shared, _ := strings.Cut(dirs, "\n")
+		local, common, ok := gitx.Dirs(dir)
+		if !ok || !paths.SameDir(selected, local) || !paths.SameDir(shared, common) {
+			return "", fmt.Errorf("Git 环境与工作树 %s 不匹配，请检查 GIT_DIR 和 GIT_COMMON_DIR", dir)
+		}
+	}
+	ref, err := gitTrim(dir, "symbolic-ref", "--quiet", "HEAD")
+	if gitx.ExitCode(err) == 1 {
+		return "", fmt.Errorf("工作树 %s 没有检出分支（detached HEAD）", dir)
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取工作树 %s 的当前分支失败：%w", dir, err)
+	}
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok {
+		return "", fmt.Errorf("工作树 %s 的 HEAD 指向 %q，未检出本地分支", dir, ref)
+	}
+	return branch, nil
+}
+
 // planAdoptedWorktree records an existing linked worktree as the task's
 // checkout (task start -w <worktree> --adopt-worktree [--base <ref>]). dir
 // must be the worktree's top level with a branch checked out; base defaults
@@ -99,9 +130,9 @@ func planAdoptedWorktree(dir, base string) (*TaskWorktree, error) {
 	if repo == dir {
 		return nil, fmt.Errorf("%s 是仓库的主检出，不是 linked worktree；--adopt-worktree 只接管 git worktree add 建出的工作树", dir)
 	}
-	branch, err := gitTrim(dir, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil || branch == "" {
-		return nil, fmt.Errorf("工作树 %s 没有检出分支（detached HEAD）；先切到一个分支再接管", dir)
+	branch, err := taskWorktreeBranch(dir)
+	if err != nil {
+		return nil, err
 	}
 	if base == "" {
 		base = currentBranchRef(repo)
@@ -109,7 +140,7 @@ func planAdoptedWorktree(dir, base string) (*TaskWorktree, error) {
 	if _, err := gitTrim(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", base+"^{commit}"); err != nil {
 		return nil, fmt.Errorf("仓库 %s 里没有 base %q", repo, base)
 	}
-	commit, err := gitTrim(repo, "merge-base", "--end-of-options", base, branch)
+	commit, err := gitTrim(repo, "merge-base", "--end-of-options", base, "refs/heads/"+branch)
 	if err != nil || commit == "" {
 		return nil, fmt.Errorf("分支 %s 和 base %s 没有共同祖先；用 --base 指定它的来源分支", branch, base)
 	}
@@ -586,9 +617,8 @@ func cancelSupersededChecks(ids []string) {
 	}
 }
 
-// checkReusableWorktree verifies that send/--again can continue the same
-// checkout; a removed worktree is an explicit error rather than a silent new
-// checkout.
+// checkReusableWorktree verifies that the recorded path still checks out the
+// task's branch in the recorded repository.
 func checkReusableWorktree(w *TaskWorktree) error {
 	if w == nil {
 		return nil
@@ -607,12 +637,7 @@ func checkReusableWorktree(w *TaskWorktree) error {
 	if err != nil {
 		return err
 	}
-	if gitWorktreeEnvClean() {
-		if gitDir, common, ok := gitx.Dirs(want); ok && gitx.IsGitDir(gitDir, common) {
-			return nil
-		}
-	}
-	top := gitx.Toplevel(w.Path)
+	top := gitx.Toplevel(want)
 	if top == "" {
 		return fmt.Errorf("%s 不是 git 工作树", w.Path)
 	}
@@ -622,6 +647,21 @@ func checkReusableWorktree(w *TaskWorktree) error {
 	}
 	if real != want {
 		return fmt.Errorf("任务的工作树路径已变化：%s", w.Path)
+	}
+	if w.Repo == "" || !workspace.SameRepo(want, w.Repo) {
+		// A bare primary has no checkout of its own. Git records its
+		// common directory as the primary path in worktree list.
+		checkout, err := discover.Inspect(want)
+		if err != nil || !paths.SameDir(checkout.Common, w.Repo) {
+			return fmt.Errorf("无法确认工作树 %s 属于登记仓库 %s", w.Path, w.Repo)
+		}
+	}
+	branch, err := taskWorktreeBranch(want)
+	if err != nil {
+		return fmt.Errorf("无法确认任务分支 %q：%w", w.Branch, err)
+	}
+	if branch != w.Branch {
+		return fmt.Errorf("工作树 %s 当前分支为 %q，任务分支为 %q；请检出任务分支后重试", w.Path, branch, w.Branch)
 	}
 	return nil
 }

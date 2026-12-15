@@ -74,7 +74,7 @@ func cleanupOrphanTaskContext(ctx context.Context, t TaskMeta) (TaskMeta, bool, 
 	var sigErr error
 	pending := false
 	cur, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
-		if cur.Ended() {
+		if cur.Ended() || !sameTaskOwner(cur, &t) {
 			return false
 		}
 		if taskRunnerAlive(*cur) || !cur.StopRequested && taskOwnerAlive(*cur) {

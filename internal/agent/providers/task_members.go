@@ -525,6 +525,9 @@ func (t *taskMember) readMeta(id, path string) error {
 	if err != nil {
 		return err
 	}
+	if !t.missingSince.IsZero() && !sameTaskOwner(&t.meta, &meta) {
+		t.missingSince = time.Time{}
+	}
 	t.meta = meta
 	if stamp == taskMetaStamp(after) {
 		t.stamp = stamp

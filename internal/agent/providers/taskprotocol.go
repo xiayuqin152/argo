@@ -411,18 +411,21 @@ func appendTaskMessage(t *TaskMeta, frame TaskFrame, source TaskSource) {
 	}
 }
 
+func sameTaskTeam(run, target string) (bool, error) {
+	if run == target || run == "" || target == "" {
+		return run == target, nil
+	}
+	runs, err := TeamRuns(run)
+	return runs[target], err
+}
+
 func taskRunMatches(t TaskMeta, run string) error {
-	if t.Run != run {
-		if t.Run == "" || run == "" {
-			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
-		}
-		runs, err := TeamRuns(run)
-		if err != nil {
-			return err
-		}
-		if !runs[t.Run] {
-			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
-		}
+	ok, err := sameTaskTeam(run, t.Run)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
 	}
 	return nil
 }
@@ -501,6 +504,27 @@ type TaskEvents struct {
 }
 
 func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, error) {
+	// An ID selects an execution, never the caller's identity. Authorize
+	// before RefreshTaskContext can converge a foreign execution.
+	run, scoped, err := verifiedTaskRun(os.Getpid())
+	if err != nil {
+		return TaskEvents{}, err
+	}
+	var targetRun string
+	if scoped {
+		target, err := ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskEvents{}, err
+		}
+		targetRun = target.Run
+		ok, err := sameTaskTeam(run, targetRun)
+		if err != nil {
+			return TaskEvents{}, err
+		}
+		if !ok {
+			return TaskEvents{}, fmt.Errorf("task %s does not belong to the caller's team", model.OneLine(id))
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	ctx := context.Background()
 	if timeout > 0 {
@@ -517,6 +541,9 @@ func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, err
 		}
 		if err != nil {
 			return TaskEvents{}, err
+		}
+		if scoped && t.Run != targetRun {
+			return TaskEvents{}, errors.New("task team changed during observation")
 		}
 		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: t.TaskID, Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
 		view.Error = t.Error

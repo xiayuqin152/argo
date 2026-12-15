@@ -709,7 +709,7 @@ func usageError(err error) error {
 // (never created, or already cleaned up), without the task directory's path.
 func requireTasks(ids []string) error {
 	for _, id := range ids {
-		if _, err := providers.ReadTask(id); errors.Is(err, os.ErrNotExist) {
+		if _, err := providers.ReadTaskReadOnly(id); errors.Is(err, os.ErrNotExist) {
 			return &control.Error{Msg: "任务不存在：" + model.OneLine(id), Code: control.CodeUsage}
 		}
 	}
@@ -998,38 +998,43 @@ func taskRead(args []string) error {
 	var all strings.Builder
 	var offset int64
 	generation := t.Attempts
+	initial := true
 	for {
 		fresh, chunk, next, err := providers.TaskTranscriptSnapshot(id, offset, generation)
 		if err != nil {
 			return err
 		}
 		if fresh.Attempts != generation {
-			all.Reset()
 			offset = 0
+			if initial {
+				all.Reset()
+			} else {
+				fmt.Printf("\n[retry generation %d]\n", fresh.Attempts)
+			}
 		}
 		t, generation = fresh, fresh.Attempts
-		all.WriteString(chunk)
-		if next == offset {
+		if initial {
+			all.WriteString(chunk)
+		} else {
+			_, _ = os.Stdout.WriteString(chunk)
+		}
+		// A terminal snapshot can still have more than one chunk to read.
+		if next != offset {
+			offset = next
+			continue
+		}
+		if initial {
+			writeTailLines(os.Stdout, all.String(), *lines)
+			all.Reset()
+			initial = false
+		}
+		if !*follow || t.Ended() {
 			break
 		}
-		offset = next
-	}
-	writeTailLines(os.Stdout, all.String(), *lines)
-	for *follow && !t.Ended() {
 		time.Sleep(500 * time.Millisecond)
-		if t, err = providers.RefreshTask(id); err != nil {
+		if _, err = providers.RefreshTask(id); err != nil {
 			return err
 		}
-		var fresh providers.TaskMeta
-		var text string
-		if fresh, text, offset, err = providers.TaskTranscriptSnapshot(id, offset, generation); err != nil {
-			return err
-		}
-		if fresh.Attempts != generation {
-			fmt.Printf("\n[retry generation %d]\n", fresh.Attempts)
-		}
-		t, generation = fresh, fresh.Attempts
-		_, _ = os.Stdout.WriteString(text)
 	}
 	if t.Ended() && (t.Status != providers.TaskDone || *follow) {
 		fmt.Println(taskLine(t))

@@ -228,7 +228,8 @@ type TaskMeta struct {
 	Dispatched *time.Time `json:"dispatched,omitempty"`
 	// waitBusy retains an observer's runner/chain settling decision through
 	// CLI readiness classification. It is local to the snapshot, never persisted.
-	waitBusy bool
+	waitBusy     bool
+	missingSince time.Time
 }
 
 // Ended reports whether the task's runner finished.
@@ -321,7 +322,8 @@ func upgradeTask0(b []byte) ([]byte, error) {
 
 // taskFile is the on-disk form; TaskMeta (the API shape) has no version.
 type taskFile struct {
-	Version int `json:"version"`
+	Version      int       `json:"version"`
+	MissingSince time.Time `json:"missing_since,omitzero"`
 	TaskMeta
 }
 
@@ -379,7 +381,10 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 	if doc.Data == nil {
 		return t, doc, n, os.ErrNotExist
 	}
-	err = json.Unmarshal(doc.Data, &t)
+	var record taskFile
+	err = json.Unmarshal(doc.Data, &record)
+	t = record.TaskMeta
+	t.missingSince = record.MissingSince
 	if err == nil && t.ID != filepath.Base(filepath.Dir(path)) {
 		err = errTaskIDMismatch
 	}
@@ -624,6 +629,10 @@ func taskCloneMeta(t TaskMeta) TaskMeta {
 }
 
 func writeTask(t TaskMeta) error {
+	return writeTaskWithObservation(t, time.Time{})
+}
+
+func writeTaskWithObservation(t TaskMeta, missingSince time.Time) error {
 	t.Outcome = taskOutcome(t)
 	path, err := TaskFile(t.ID, "meta.json")
 	if err != nil {
@@ -635,7 +644,7 @@ func writeTask(t TaskMeta) error {
 	if _, err := os.Stat(filepath.Dir(path)); err != nil {
 		return err
 	}
-	if err := taskKind.Write(path, taskFile{Version: taskKind.Current, TaskMeta: t}); err != nil {
+	if err := taskKind.Write(path, taskFile{Version: taskKind.Current, TaskMeta: t, MissingSince: missingSince}); err != nil {
 		return err
 	}
 	tasksDir := filepath.Dir(filepath.Dir(path))
@@ -2108,6 +2117,11 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 			t.Status, t.Finished = TaskCancelled, &finished
 			return writeTask(t)
 		}
+		// A queue delay or retry backoff can outlive the checkout validated
+		// at submission. Check again before each worker gets the directory.
+		if err := checkReusableWorktree(t.Worktree); err != nil {
+			return err
+		}
 		if err := cmd.Start(); err != nil {
 			return err
 		}
@@ -2304,7 +2318,7 @@ func failTask(t TaskMeta, cause error) error {
 			return false
 		}
 		finished := time.Now().UTC()
-		t.Status, t.Error, t.Finished = TaskFailed, cause.Error(), &finished
+		t.Status, t.Error, t.Finished, t.RetryAt = TaskFailed, cause.Error(), &finished, nil
 		if t.StopRequested {
 			t.Status = TaskCancelled
 			t.setError("", "", "")
@@ -2566,11 +2580,38 @@ func taskProcessAlive(pid int) bool {
 	return !processExited(pid)
 }
 
-func taskStartupAge(t TaskMeta) time.Duration {
+func taskStartupTime(t TaskMeta) time.Time {
 	if t.Dispatched != nil {
-		return time.Since(*t.Dispatched)
+		return *t.Dispatched
 	}
-	return time.Since(t.Created)
+	return t.Created
+}
+
+// Each attempt has its own grace period. PIDs alone can be reused.
+func sameTaskOwner(a, b *TaskMeta) bool {
+	return a.Attempts == b.Attempts &&
+		a.RunnerPID == b.RunnerPID && a.RunnerStart == b.RunnerStart &&
+		a.ProcessOwnerPID == b.ProcessOwnerPID && a.ProcessOwnerStart == b.ProcessOwnerStart &&
+		a.PID == b.PID && a.ProcessStart == b.ProcessStart
+}
+
+// Share the first observation between short waits. The observation lives
+// only in the on-disk record and expires on the next ordinary task write.
+func taskMissingSince(ctx context.Context, observed TaskMeta) (time.Time, error) {
+	var since time.Time
+	err := withTaskLockContext(ctx, observed.ID, func() error {
+		current, err := ReadTaskReadOnly(observed.ID)
+		if err != nil || current.Ended() || !sameTaskOwner(&observed, &current) || taskOwnerAlive(current) {
+			return err
+		}
+		if !current.missingSince.IsZero() {
+			since = current.missingSince
+			return nil
+		}
+		since = time.Now().UTC()
+		return writeTaskWithObservation(current, since)
+	})
+	return since, err
 }
 
 // Recheck under the lock before converging a lost runner, leaving a short
@@ -2589,9 +2630,9 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 		*missingSince = time.Time{}
 		return t, nil
 	}
-	if t.Status == TaskStarting && t.RetryAt == nil && taskStartupAge(t) > StartTimeout {
+	if t.Status == TaskStarting && t.RetryAt == nil && time.Since(taskStartupTime(t)) > StartTimeout {
 		return updateTaskContext(ctx, t.ID, func(t *TaskMeta) bool {
-			if t.Status != TaskStarting || t.RetryAt != nil || taskStartupAge(*t) <= StartTimeout {
+			if t.Status != TaskStarting || t.RetryAt != nil || time.Since(taskStartupTime(*t)) <= StartTimeout {
 				return false
 			}
 			finished := time.Now().UTC()
@@ -2599,6 +2640,12 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 			t.setError(fmt.Sprintf("CLI 在 %d 秒内没有启动", int(StartTimeout.Seconds())), "", "cli_start_timeout")
 			return true
 		})
+	}
+	// A creator writes starting before it publishes the runner. Only the
+	// startup deadline above can conclude that it never launched.
+	if t.Status == TaskStarting && t.RunnerPID <= 0 && t.RetryAt == nil {
+		*missingSince = time.Time{}
+		return t, nil
 	}
 	if taskOwnerAlive(t) {
 		*missingSince = time.Time{}
@@ -2608,19 +2655,27 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 		return t, nil
 	}
 	if missingSince.IsZero() {
-		*missingSince = time.Now()
+		*missingSince = t.missingSince
+		if missingSince.IsZero() {
+			since, err := taskMissingSince(ctx, t)
+			if err != nil || since.IsZero() {
+				return t, err
+			}
+			*missingSince = since
+		}
 	}
 	if time.Since(*missingSince) < taskMissingGrace {
 		return t, nil
 	}
 	// Detached members may outlive both original PIDs. Observe and report them
 	// before publishing a terminal state; birth scope alone cannot authorize a kill.
+	observed := t
 	t, pending, err := cleanupOrphanTaskContext(ctx, t)
 	if err != nil || pending {
 		return t, err
 	}
 	return updateTaskContext(ctx, t.ID, func(t *TaskMeta) bool {
-		if t.Ended() || taskOwnerAlive(*t) {
+		if t.Ended() || !sameTaskOwner(t, &observed) || taskOwnerAlive(*t) {
 			*missingSince = time.Time{}
 			return false
 		}
@@ -2635,7 +2690,7 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 		if t.StopRequested {
 			status, message, summary, code = TaskCancelled, "", "", "" // the stop did what was asked
 		}
-		t.Status, t.Finished = status, &finished
+		t.Status, t.Finished, t.RetryAt = status, &finished, nil
 		t.setError(message, summary, code)
 		return true
 	})
@@ -2718,12 +2773,22 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		read, isReady = readExecutionForWait, TaskExecutionReady
 	}
 	var drained time.Time
-	missing := make([]time.Time, len(ids))
 	tasks := make([]TaskMeta, len(ids))
 	for {
 		ended, queued, attention, ready := true, false, false, false
 		for i, id := range ids {
 			t, busy, err := read(id, processOnly)
+			if err == nil && !frozen && !busy && !t.Ended() {
+				var missing time.Time
+				t, err = reconcileTaskContext(ctx, t, &missing)
+				// A writer may have finished or handed off the execution
+				// while we waited for the lock. Reapply the normal chain
+				// and runner checks on both success and deadline expiry.
+				expired := ctx.Err() == context.DeadlineExceeded && errors.Is(err, ctx.Err())
+				if expired || err == nil && t.Ended() {
+					t, busy, err = read(id, processOnly)
+				}
+			}
 			if err != nil {
 				return tasks, err
 			}
@@ -2733,24 +2798,6 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 				continue
 			}
 			if !frozen {
-				// A writer must not hold an observer past its deadline. On
-				// expiry, reread what it published before classifying readiness.
-				next, err := reconcileTaskContext(ctx, t, &missing[i])
-				if err == nil {
-					t = next
-				} else if ctx.Err() != context.DeadlineExceeded || !errors.Is(err, ctx.Err()) {
-					return tasks, err
-				} else {
-					t, busy, err = read(id, processOnly)
-					if err != nil {
-						return tasks, err
-					}
-					if busy {
-						t.waitBusy = true
-						tasks[i], ended = t, false
-						continue
-					}
-				}
 				if t, err = RereadSettledCheck(t); err != nil {
 					return tasks, err
 				}
@@ -2792,13 +2839,18 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 // process-only waiter does not wait for a running check.
 func readForWait(id string, processOnly bool) (TaskMeta, bool, error) {
 	t, err := followAutoContinue(id)
-	if err != nil || !t.Ended() {
-		return t, false, err
+	for err == nil && t.Ended() {
+		if runnerSettling(t, processOnly) || t.ID != id && chainRunnerBusy(id, t.ID) {
+			return t, true, nil
+		}
+		// The releasing runner may have published a successor between
+		// our first read and the probe. Its runner has its own lock.
+		checked := t.ID
+		t, err = followAutoContinue(id)
+		if t.ID == checked {
+			break
+		}
 	}
-	if runnerSettling(t, processOnly) || t.ID != id && chainRunnerBusy(id, t.ID) {
-		return t, true, nil
-	}
-	t, err = followAutoContinue(id)
 	return t, false, err
 }
 
@@ -2850,22 +2902,11 @@ func RefreshTaskContext(ctx context.Context, id string) (t TaskMeta, err error) 
 	if err != nil {
 		return t, err
 	}
-	since := time.Now().Add(-time.Hour)
-	if t.Status == TaskStarting && t.RetryAt == nil && taskStartupAge(t) <= StartTimeout {
-		// No runner recorded yet: the creator writes the task before it
-		// publishes the runner, so only StartTimeout can say it never started.
-		if t.RunnerPID <= 0 || taskOwnerAlive(t) {
-			return t, nil
-		}
-		// A recorded runner that already exited cannot start the CLI. Apply
-		// the same missing grace as the wait loops instead of waiting for
-		// StartTimeout; a task dispatched less than the grace ago is still
-		// allowed to settle. After the grace, reconcileTask marks it crashed
-		// (or cancelled when a stop was requested).
-		if taskStartupAge(t) < taskMissingGrace {
-			return t, nil
-		}
-		since = time.Now().Add(-taskMissingGrace)
+	// A one-shot refresh converges a lost worker immediately. During
+	// startup it allows the recorded runner its grace from dispatch.
+	since := time.Now().Add(-taskMissingGrace)
+	if t.Status == TaskStarting && t.RetryAt == nil {
+		since = taskStartupTime(t)
 	}
 	return reconcileTaskContext(ctx, t, &since)
 }
