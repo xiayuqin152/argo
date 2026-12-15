@@ -19,7 +19,10 @@ function asciiMask(s, start) {
   return mask;
 }
 
-function buildMeta(target) {
+function metaOf(f) {
+  const target = f.rel || f.path || '';
+  const cached = entryMeta.get(f);
+  if (cached?.target === target) return cached;
   const relLower = target.toLowerCase();
   const base = relLower.lastIndexOf('/') + 1;
   const baseMask = asciiMask(relLower, base);
@@ -28,20 +31,7 @@ function buildMeta(target) {
     const c = relLower.charCodeAt(i);
     if (c < 128) mask |= 1 << (c & 31);
   }
-  return { target, relLower, base, mask, baseMask };
-}
-
-function cacheEntryMeta(entry) {
-  const meta = buildMeta(entry.rel || entry.path || '');
-  entryMeta.set(entry, meta);
-  return meta;
-}
-
-function metaOf(f) {
-  const target = f.rel || f.path || '';
-  const cached = entryMeta.get(f);
-  if (cached && cached.target === target) return cached;
-  const meta = buildMeta(target);
+  const meta = { target, relLower, base, mask, baseMask };
   entryMeta.set(f, meta);
   return meta;
 }
@@ -67,27 +57,24 @@ function fuzzyScore(qNorm, qCpLen, qMask, t, base, baseMask) {
     }
     return score - tLen * 0.01;
   }
-  const qLen = qNorm.length;
-  for (let pass = 0; pass < 2; pass++) {
-    if (pass === 0 && (baseMask & qMask) !== qMask) continue;
-    const start = pass === 0 ? base : 0;
-    if (pass === 1 && base === 0) break;
-    let qi = 0;
-    let qCh = qNorm.charCodeAt(0);
-    let score = 0;
-    let prev = -2;
-    for (let i = start; i < tLen; i++) {
-      if (t.charCodeAt(i) === qCh) {
-        score += 1;
-        if (i === prev + 1) score += 3;
-        if (i === 0 || isBoundaryCode(t.charCodeAt(i - 1))) score += 2;
-        if (i >= base) score += 2;
-        prev = i;
-        qi++;
-        if (qi === qLen) return score - tLen * 0.01;
-        qCh = qNorm.charCodeAt(qi);
-      }
+  if (qNorm.length === 1) return NaN;
+  // Match UTF-16 positions like fuzzy(). Search the basename first, then
+  // the full path. indexOf skips runs of unrelated directory characters.
+  const basenameFirst = base && (baseMask & qMask) === qMask;
+  for (let start = basenameFirst ? base : 0; ; start = 0) {
+    let prev = -2, score = 0, next = start;
+    for (let j = 0; j < qNorm.length; j++) {
+      const i = t.indexOf(qNorm[j], next);
+      if (i < 0) break;
+      score += 1;
+      if (i === prev + 1) score += 3;
+      if (i === 0 || isBoundaryCode(t.charCodeAt(i - 1))) score += 2;
+      if (i >= base) score += 2;
+      if (j + 1 === qNorm.length) return score - tLen * 0.01;
+      prev = i;
+      next = i + 1;
     }
+    if (start === 0) break;
   }
   return NaN;
 }
@@ -166,23 +153,18 @@ export function relativePath(path, roots) {
 // `root + '/'` prefixes) without re-normalizing on every file.
 export function entryOfSorted(path, sorted, prefixes) {
   const name = fastBasename(path);
-  const list = sorted || [];
-  for (let i = 0; i < list.length; i++) {
-    const r = list[i];
-    if (path === r) {
-      const entry = { path, name, rel: name, root: r };
-      cacheEntryMeta(entry);
-      return entry;
-    }
+  let root = '', rel = path;
+  for (let i = 0; i < (sorted?.length || 0); i++) {
+    const r = sorted[i];
     const prefix = prefixes ? prefixes[i] : r + '/';
-    if (path.startsWith(prefix)) {
-      const entry = { path, name, rel: path.slice(prefix.length), root: r };
-      cacheEntryMeta(entry);
-      return entry;
+    if (path === r || path.startsWith(prefix)) {
+      root = r;
+      rel = path === r ? name : path.slice(prefix.length);
+      break;
     }
   }
-  const entry = { path, name, rel: path, root: '' };
-  cacheEntryMeta(entry);
+  const entry = { path, name, rel, root };
+  metaOf(entry);
   return entry;
 }
 
