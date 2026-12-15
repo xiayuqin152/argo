@@ -1296,6 +1296,7 @@ var (
 	manualMarkerTurnContext   = []byte(`"turn_context"`)
 	manualMarkerTokenCount         = []byte(`"token_count"`)
 	manualMarkerThreadSetting      = []byte(`"thread_settings_applied"`)
+	manualMarkerSessionMeta        = []byte(`"session_meta"`)
 	manualMarkerLocalCommandStdout = []byte(`local-command-stdout`)
 	manualMarkerEffort             = []byte(`"effort"`)
 	manualMarkerReasoningEffort    = []byte(`"reasoning_effort"`)
@@ -1520,12 +1521,10 @@ type manualFileEntry struct {
 	usageOffset    int64
 	usageAnchor    [64]byte
 	usageAnchorLen int
-	usage          model.Usage
-	hasUsage       bool
-	effort         string
-	title          string
-	titleManual    bool
-	titles         *manualTitleReader
+	manualUsageState
+	title       string
+	titleManual bool
+	titles      *manualTitleReader
 	// scanComplete is independent of warnings/count availability. A completed
 	// scan with skipped records is cached too; only new bytes restart reads.
 	scanComplete bool
@@ -1589,11 +1588,7 @@ func manualAnalysis(engine, path string) manualFileEntry {
 				if buf, readErr := manualReadAtMost(f, readStart, want); readErr == nil && int64(len(buf)) == want && len(buf) >= anchorLen && bytes.Equal(buf[:anchorLen], e.usageAnchor[:anchorLen]) {
 					delta := buf[anchorLen:]
 					if len(delta) > 0 {
-						patch := manualUsagePatchFromRecords(engine, delta)
-						manualApplyUsagePatch(&e.usage, &e.hasUsage, patch)
-						if patch.hasEffort {
-							e.effort = patch.effort
-						}
+						e.applyUsagePatch(manualUsagePatchFromRecords(engine, delta))
 						if lastNL := bytes.LastIndexByte(delta, '\n'); lastNL >= 0 {
 							end := anchorLen + lastNL + 1
 							e.usageOffset = readStart + int64(end)
@@ -1618,12 +1613,10 @@ func manualAnalysis(engine, path string) manualFileEntry {
 		e.usageOffset = 0
 		e.usageAnchor = [64]byte{}
 		e.usageAnchorLen = 0
-		e.usage = model.Usage{Compactions: -1}
-		e.hasUsage = false
-		e.effort = ""
+		e.manualUsageState = manualUsageState{usage: model.Usage{Compactions: -1}}
 		e.size, e.mod = info.Size(), info.ModTime()
 		if snap, err := manualReadTailSnap(path, manualTailBytes); err == nil {
-			e.usage, e.hasUsage, e.effort = usageAndEffortFromRecords(engine, snap.data)
+			e.manualUsageState = usageAndEffortFromRecords(engine, snap.data)
 			e.identity = snap.identity
 			e.size, e.mod = snap.size, snap.mod
 			e.usageOffset = snap.offset
@@ -1631,7 +1624,7 @@ func manualAnalysis(engine, path string) manualFileEntry {
 			e.usageAnchorLen = snap.anchorLen
 			if !e.hasUsage && snap.size > manualTailBytes {
 				if wide, err := manualReadTailSnap(path, manualWideTailBytes); err == nil {
-					e.usage, e.hasUsage, e.effort = usageAndEffortFromRecords(engine, wide.data)
+					e.manualUsageState = usageAndEffortFromRecords(engine, wide.data)
 					e.identity = wide.identity
 					e.size, e.mod = wide.size, wide.mod
 					e.usageOffset = wide.offset
@@ -1690,6 +1683,13 @@ func manualClaudeTitle(path string) string {
 // title records are read incrementally so an early rename survives long logs.
 func ClaudeTailTitle(path string) string { return manualClaudeTitle(path) }
 
+type manualUsageState struct {
+	usage         model.Usage
+	hasUsage      bool
+	effort        string
+	modelDeclared bool // an explicit selection takes precedence over token_count.info
+}
+
 type manualUsagePatch struct {
 	hasModel   bool
 	model      string
@@ -1727,8 +1727,8 @@ type manualCodexUsageRecord struct {
 	Type      string `json:"type"`
 	Timestamp string `json:"timestamp"`
 	Payload   *struct {
-		Type              string `json:"type"`
-		Model             string `json:"model"`
+		Type string `json:"type"`
+		codexModelFields
 		Effort            string `json:"effort"`
 		ReasoningEffort   string `json:"reasoning_effort"`
 		CollaborationMode *struct {
@@ -1737,7 +1737,7 @@ type manualCodexUsageRecord struct {
 			} `json:"settings"`
 		} `json:"collaboration_mode"`
 		ThreadSettings *struct {
-			Model             string `json:"model"`
+			codexModelFields
 			Effort            string `json:"effort"`
 			ReasoningEffort   string `json:"reasoning_effort"`
 			CollaborationMode *struct {
@@ -1747,16 +1747,12 @@ type manualCodexUsageRecord struct {
 			} `json:"collaboration_mode"`
 		} `json:"thread_settings"`
 		Info *struct {
+			codexModelFields
 			LastTokenUsage *struct {
 				TotalTokens *float64 `json:"total_tokens"`
 			} `json:"last_token_usage"`
-			ModelContextWindow *float64 `json:"model_context_window"`
-			TotalTokenUsage    *struct {
-				InputTokens           *float64 `json:"input_tokens"`
-				CachedInputTokens     *float64 `json:"cached_input_tokens"`
-				CacheWriteInputTokens *float64 `json:"cache_write_input_tokens"`
-				OutputTokens          *float64 `json:"output_tokens"`
-			} `json:"total_token_usage"`
+			ModelContextWindow *float64         `json:"model_context_window"`
+			TotalTokenUsage    *codexTokensWire `json:"total_token_usage"`
 		} `json:"info"`
 	} `json:"payload"`
 }
@@ -1799,7 +1795,7 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 				}
 			}
 			if !patch.hasModel && rec.Message.Model != "" && rec.Message.Model != "<synthetic>" {
-				if name := model.Clip(model.OneLine(rec.Message.Model), 120); name != "" {
+				if name := model.OneLine(rec.Message.Model); name != "" {
 					patch.model = name
 					patch.hasModel = true
 				}
@@ -1826,7 +1822,7 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 					return true
 				}
 			} else if !bytes.Contains(line, manualMarkerTokenCount) && !bytes.Contains(line, manualMarkerTurnContext) &&
-				!bytes.Contains(line, manualMarkerThreadSetting) {
+				!bytes.Contains(line, manualMarkerThreadSetting) && !bytes.Contains(line, manualMarkerSessionMeta) {
 				return true
 			}
 			var rec manualCodexUsageRecord
@@ -1834,14 +1830,14 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 				return true
 			}
 			switch rec.Type {
-			case "turn_context":
+			case "turn_context", "session_meta":
 				if !patch.hasModel {
-					if name := model.Clip(model.OneLine(rec.Payload.Model), 120); name != "" {
+					if name := rec.Payload.name(); name != "" {
 						patch.model = name
 						patch.hasModel = true
 					}
 				}
-				if !patch.hasEffort {
+				if rec.Type == "turn_context" && !patch.hasEffort {
 					collabEffort := ""
 					if rec.Payload.CollaborationMode != nil && rec.Payload.CollaborationMode.Settings != nil {
 						collabEffort = rec.Payload.CollaborationMode.Settings.ReasoningEffort
@@ -1856,7 +1852,7 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 				case "thread_settings_applied":
 					if rec.Payload.ThreadSettings != nil {
 						if !patch.hasModel {
-							if name := model.Clip(model.OneLine(rec.Payload.ThreadSettings.Model), 120); name != "" {
+							if name := rec.Payload.ThreadSettings.name(); name != "" {
 								patch.model = name
 								patch.hasModel = true
 							}
@@ -1887,17 +1883,14 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 						patch.window = int(*info.ModelContextWindow)
 						patch.hasWindow = true
 					}
-					if !patch.hasTotal && info.TotalTokenUsage != nil && info.TotalTokenUsage.InputTokens != nil {
-						ct := codexTokens{Input: int64(*info.TotalTokenUsage.InputTokens)}
-						if info.TotalTokenUsage.CachedInputTokens != nil {
-							ct.Read = int64(*info.TotalTokenUsage.CachedInputTokens)
-							ct.Cached = true
-						}
-						if info.TotalTokenUsage.CacheWriteInputTokens != nil {
-							ct.Write = int64(*info.TotalTokenUsage.CacheWriteInputTokens)
-						}
-						if info.TotalTokenUsage.OutputTokens != nil {
-							ct.Output = int64(*info.TotalTokenUsage.OutputTokens)
+					if !patch.hasModel && patch.model == "" {
+						// Reverse scan: keep looking for a picker or turn.
+						patch.model = info.name()
+					}
+					if !patch.hasTotal {
+						ct, ok := info.TotalTokenUsage.tokens()
+						if !ok {
+							return true
 						}
 						// Single hasTotal flag keeps Telemetry and Cache atomic so a newer
 						// total_token_usage without cached_input_tokens clears Cache to nil.
@@ -1914,9 +1907,14 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 	return patch
 }
 
-func manualApplyUsagePatch(u *model.Usage, hasUsage *bool, p manualUsagePatch) {
-	if p.hasModel {
-		u.Model = p.model
+func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
+	u := &s.usage
+	if p.hasEffort {
+		s.effort = p.effort
+	}
+	if p.hasModel || !s.modelDeclared && p.model != "" {
+		u.Model = model.Clip(model.OneLine(p.model), 120)
+		s.modelDeclared = p.hasModel
 	}
 	if p.hasContext {
 		u.Context = p.context
@@ -1924,7 +1922,7 @@ func manualApplyUsagePatch(u *model.Usage, hasUsage *bool, p manualUsagePatch) {
 		if p.source != "" {
 			u.Source = p.source
 		}
-		*hasUsage = true
+		s.hasUsage = true
 	}
 	if p.hasWindow {
 		u.Window = p.window
@@ -1940,16 +1938,14 @@ func manualApplyUsagePatch(u *model.Usage, hasUsage *bool, p manualUsagePatch) {
 // Compactions starts unknown: manualAnalysis fills it from the incremental
 // CompactionScanner, which can prove the whole session's count unlike a tail.
 func usageFromRecords(engine string, b []byte) (model.Usage, bool) {
-	u, hasUsage, _ := usageAndEffortFromRecords(engine, b)
-	return u, hasUsage
+	s := usageAndEffortFromRecords(engine, b)
+	return s.usage, s.hasUsage
 }
 
-func usageAndEffortFromRecords(engine string, b []byte) (model.Usage, bool, string) {
-	u := model.Usage{Compactions: -1}
-	hasUsage := false
-	patch := manualUsagePatchFromRecords(engine, b)
-	manualApplyUsagePatch(&u, &hasUsage, patch)
-	return u, hasUsage, patch.effort
+func usageAndEffortFromRecords(engine string, b []byte) manualUsageState {
+	s := manualUsageState{usage: model.Usage{Compactions: -1}}
+	s.applyUsagePatch(manualUsagePatchFromRecords(engine, b))
+	return s
 }
 
 // manualTitleReader shares the managed title rules and the existing bounded

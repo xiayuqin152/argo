@@ -1,6 +1,7 @@
 package usagestats
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -117,5 +118,37 @@ func TestUpstreamStatusAcrossEnginesAndBurstLifecycle(t *testing.T) {
 	now = now.Add(11 * time.Minute)
 	if got := svc2.UpstreamStatus(1).Burst; got != nil {
 		t.Fatalf("expired burst: %+v", got)
+	}
+}
+
+func TestUpstreamErrorsSurviveForkAndSeparateHomes(t *testing.T) {
+	base := t.TempDir()
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	const sid = "aaaaaaaa-0000-0000-0000-000000000001"
+	stamp := fixedNow().Add(-time.Minute).Format(time.RFC3339)
+	const text = "API Error: 503 no eligible upstream account"
+	first := filepath.Join(a, "projects", "-w", sid+".jsonl")
+	writeFile(t, first, claudeUpstreamError("one", stamp, "m", text))
+	writeFile(t, filepath.Join(b, "projects", "-w", sid+".jsonl"), claudeUpstreamError("two", stamp, "m", text))
+	writeFile(t, filepath.Join(b, "projects", "-w", sid, "subagents", "a.jsonl"), claudeUpstreamError("one", stamp, "m", text))
+	svc, err := New(Options{StateFile: filepath.Join(base, "state", "usage.json"), Location: fixedNow().Location(), Now: fixedNow,
+		Homes: []Home{{Path: a, Engine: "claude", Label: "A"}, {Path: b, Engine: "claude", Label: "B"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+	if got := svc.upstreamStatus(1, time.Hour, 2, 2); got.Errors != 2 || got.ByKind[0].Sessions != 2 || got.Burst == nil || svc.upstreamBurst(time.Hour, 2, 2) == nil {
+		t.Errorf("independent error sessions across homes: %+v burst=%v", got.ByKind, got.Burst)
+	}
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	again, err := New(svc.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, again)
+	if got := again.UpstreamStatus(1); got.Errors != 2 || len(got.ByCLI) != 1 || got.ByCLI[0].Name != "B" || got.ByCLI[0].Sessions != 1 {
+		t.Errorf("surviving error copy: %+v", got.ByCLI)
 	}
 }

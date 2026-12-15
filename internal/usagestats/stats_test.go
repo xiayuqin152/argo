@@ -12,8 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"loom/internal/agent/providers"
 )
 
 func fixedNow() time.Time {
@@ -216,24 +214,31 @@ func TestIncrementalAppendTruncateAndRotation(t *testing.T) {
 		t.Fatalf("truncate: %+v", got)
 	}
 
-	// Rotate in place to a same-size file: the prefix hash replaces it.
+	// A rewrite can leave the entire first 4 KiB intact. Check both the
+	// historical index and the direct read of the very same transcript.
 	old := claudeRecord("d", "2026-11-02T11:40:00+08:00", "/work/proj-a", "m1", 8, 0, 0, 0)
-	writeFile(t, cf, old)
+	writeFile(t, cf, filler+old)
 	bumpMTime(t, cf, 1)
 	scan(t, svc)
 	if got := svc.Summary(1).Today; got.Input != 8 {
 		t.Fatalf("pre-rotation: %+v", got)
 	}
+	if got, err := svc.UsageOfFiles("claude", []string{cf}); err != nil || got.Input != 8 {
+		t.Fatalf("pre-rotation session: %+v, %v", got, err)
+	}
 	replacement := claudeRecord("e", "2026-11-02T11:41:00+08:00", "/work/proj-a", "m1", 9, 0, 0, 0)
 	if len(replacement) != len(old) {
 		t.Fatalf("test fixture must keep the same size: %d != %d", len(replacement), len(old))
 	}
-	writeFile(t, cf, replacement)
+	writeFile(t, cf, filler+replacement)
 	// Guarantee a visible mtime change even on a coarse filesystem.
 	bumpMTime(t, cf, 2)
 	scan(t, svc)
 	if got := svc.Summary(1).Today; got.Requests != 1 || got.Input != 9 {
-		t.Fatalf("rotation: %+v", got)
+		t.Errorf("rotation: %+v", got)
+	}
+	if got, err := svc.UsageOfFiles("claude", []string{cf}); err != nil || got.Input != 9 || got.Requests != 1 {
+		t.Errorf("session rotation: %+v, %v", got, err)
 	}
 }
 
@@ -391,46 +396,111 @@ func TestCodexRepeatedSnapshotAcrossFilesAndDays(t *testing.T) {
 
 func TestCodexSnapshotSurvivesIncrementalCache(t *testing.T) {
 	base := t.TempDir()
-	claude, codex := filepath.Join(base, "claude"), filepath.Join(base, "codex")
+	codex := filepath.Join(base, "codex")
 	xf := filepath.Join(codex, "sessions", "2026", "11", "02", "rollout-s1.jsonl")
-	writeFile(t, xf,
-		codexMeta("2026-11-02T10:00:00+08:00", "/work/proj-b", "gpt-5-codex")+
-			codexTokensCumulative("2026-11-02T10:00:00+08:00", 1000, 200, 100, 1000, 200, 100))
-	state := filepath.Join(t.TempDir(), "state", "usage-stats.json")
-	opts := Options{
-		StateFile: state, Location: fixedNow().Location(), Now: fixedNow,
-		Homes: []Home{{Path: claude, Engine: "claude", Label: "Claude Code"}, {Path: codex, Engine: "codex", Label: "Codex"}},
-		Projects: func() ([]Project, error) {
-			return []Project{{Name: "项目 B", Roots: []string{"/work/proj-b"}}}, nil
-		},
+	tokenCount := func(stamp string, last, total map[string]int64) string {
+		return line(map[string]any{"type": "event_msg", "timestamp": stamp, "payload": map[string]any{
+			"type": "token_count", "info": map[string]any{"last_token_usage": last, "total_token_usage": total},
+		}})
 	}
-	svc, err := New(opts)
+	first := map[string]int64{
+		"input_tokens": 1000, "cached_input_tokens": 200, "cache_write_input_tokens": 500,
+		"output_tokens": 100, "total_tokens": 1100,
+	}
+	// Pad beyond headBytes so subsequent polls take the append path.
+	pad := line(map[string]any{"type": "response_item", "payload": strings.Repeat("x", headBytes)})
+	writeFile(t, xf, pad+codexMeta("2026-11-02T10:00:00+08:00", "/work/proj-b", "gpt-5-codex")+
+		tokenCount("2026-11-02T10:00:00+08:00", first, first))
+	config := writePriceConfig(t, `{"usage":{"pricing":{
+		"gpt-5-codex":{"input":2000000,"cache_read":1000000,"cache_write":4000000,"output":8000000},
+		"model-b":{"input":20000000,"cache_read":10000000,"cache_write":40000000,"output":80000000}
+	}}}`)
+	svc := newTestService(t, filepath.Join(base, "claude"), codex, config)
+	scan(t, svc)
+	if err := svc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recreate v5's bucket with the cache write counted as ordinary input.
+	// The transcript still matches the stored size, modification time and offset.
+	old := readCacheFile(t, svc.statePath)
+	old.Version = 5
+	old.Files[xf].Buckets[0].Input = 800
+	old.Files[xf].Buckets[0].CacheWrite = 0
+	b, err := json.Marshal(old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scan(t, svc)
-	if got := svc.Summary(1).Today; got.Requests != 1 || got.Input != 800 || got.CacheRead != 200 {
-		t.Fatalf("first scan: %+v", got)
+	writeFile(t, svc.statePath, string(b))
+
+	assertUsage := func(svc *Service, want Bucket, cost float64) {
+		t.Helper()
+		check := func(source string, got Bucket) {
+			t.Helper()
+			if got.Cost == nil {
+				t.Fatalf("%s has no price: %+v", source, got)
+			}
+			if *got.Cost != cost {
+				t.Fatalf("%s cost = %g, want %g", source, *got.Cost, cost)
+			}
+			got.Cost = nil
+			if got != want {
+				t.Fatalf("%s cache-write totals: %+v, want %+v", source, got, want)
+			}
+		}
+		check("index", svc.Summary(1).Today)
+		session, err := svc.SessionUsage("codex", codex, "/work/proj-b", "s1")
+		if err != nil || !session.Found || session.Currency != "USD" {
+			t.Fatalf("session bill: %+v, err=%v", session, err)
+		}
+		check("session", session.Bucket)
+	}
+	wantFirst := Bucket{Input: 300, CacheRead: 200, CacheWrite: 500, Output: 100, Total: 1100, Requests: 1}
+	upgraded, err := New(svc.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, upgraded)
+	assertUsage(upgraded, wantFirst, 3600)
+	if err := upgraded.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := readCacheFile(t, svc.statePath)
+	if rebuilt.Version != cacheVersion {
+		t.Fatalf("rebuilt cache version = %d, want %d", rebuilt.Version, cacheVersion)
 	}
 
 	// A fresh process loads the stored snapshot; an appended duplicate after
 	// the previous offset must still be skipped.
-	svc2, err := New(opts)
+	svc2, err := New(svc.opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	appendFile(t, xf, codexTokensCumulative("2026-11-02T10:01:00+08:00", 1000, 200, 100, 1000, 200, 100))
-	scan(t, svc2)
-	if got := svc2.Summary(1).Today; got.Requests != 1 || got.Input != 800 || got.CacheRead != 200 {
-		t.Fatalf("duplicate after cache reload: %+v", got)
+	appendFile(t, xf, line(map[string]any{"type": "event_msg", "timestamp": "2026-11-02T10:01:00+08:00",
+		"payload": map[string]any{"type": "thread_settings_applied", "thread_settings": map[string]any{"model": "model-b"}}})+
+		tokenCount("2026-11-02T10:01:00+08:00", first, first))
+	info, err := os.Stat(xf)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if action := classify(xf, rebuilt.Files[xf], info, fixedNow().AddDate(0, 0, -30)); action != actionAppend {
+		t.Fatalf("expected incremental append, got %v", action)
+	}
+	scan(t, svc2)
+	assertUsage(svc2, wantFirst, 3600)
 
-	// A real advance is still counted.
-	appendFile(t, xf, codexTokensCumulative("2026-11-02T10:02:00+08:00", 500, 100, 50, 1500, 300, 150))
-	scan(t, svc2)
-	if got := svc2.Summary(1).Today; got.Requests != 2 || got.Input != 1200 || got.CacheRead != 300 || got.Output != 150 {
-		t.Fatalf("advance after cache reload: %+v", got)
+	// A real advance is billed at model B's tenfold price.
+	last := map[string]int64{
+		"input_tokens": 500, "cached_input_tokens": 100, "cache_write_input_tokens": 300,
+		"output_tokens": 50, "total_tokens": 550,
 	}
+	total := map[string]int64{
+		"input_tokens": 1500, "cached_input_tokens": 300, "cache_write_input_tokens": 800,
+		"output_tokens": 150, "total_tokens": 1650,
+	}
+	appendFile(t, xf, tokenCount("2026-11-02T10:02:00+08:00", last, total))
+	scan(t, svc2)
+	assertUsage(svc2, Bucket{Input: 400, CacheRead: 300, CacheWrite: 800, Output: 150, Total: 1650, Requests: 2}, 22600)
 }
 
 func TestDiscoverHomesMarksUndeclaredWrapper(t *testing.T) {
@@ -471,9 +541,6 @@ func TestDiscoverHomesMarksUndeclaredWrapper(t *testing.T) {
 	if len(uncovered) != 1 || uncovered[0].Name != "Gem" || !strings.Contains(uncovered[0].Reason, "native_home") {
 		t.Fatalf("uncovered: %+v", uncovered)
 	}
-	// profiles.Catalog starts a background CLI probe; wait for it before the
-	// private HOME is removed by TempDir cleanup.
-	providers.DetectCLIsNow()
 }
 
 func TestScanCleansTemporaryCacheFilesFromACrash(t *testing.T) {
@@ -595,5 +662,41 @@ func TestEnsureFreshDoesNotWaitForRunningScan(t *testing.T) {
 	}
 	if got := svc.Summary(7).Scanning; !got {
 		t.Fatal("the summary must report the in-flight scan")
+	}
+}
+
+// Independent daemons account for local transcripts. Within one index,
+// Claude's message id identifies the copied call, not the session id.
+// A Codex cumulative snapshot without a response id is local to its file.
+func TestUsageCopiesAcrossHostsAndHomes(t *testing.T) {
+	const sid = "aaaaaaaa-0000-0000-0000-000000000013"
+	stamp := fixedNow().Format(time.RFC3339)
+	var homes []Home
+	host := func(name string, output int64) Bucket {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "projects", "-w", sid+".jsonl"),
+			claudeRecord("shared", stamp, "/work/proj-a", "A", 0, 100, 0, 0)+
+				claudeRecord(name, stamp, "/work/proj-a", "A", 0, output, 0, 0))
+		snapshot := codexTokensCumulative(stamp, 10, 2, 3, 10, 2, 3)
+		writeFile(t, filepath.Join(dir, "sessions", "rollout-"+sid+".jsonl"),
+			codexTurn(stamp, "/work/proj-b", "B")+snapshot+snapshot)
+		svc := newTestService(t, dir, dir, "")
+		defer svc.Close()
+		homes = append(homes, svc.opts.Homes...)
+		scan(t, svc)
+		return svc.Summary(1).Today
+	}
+	a, b := host("host-a", 20), host("host-b", 30)
+	if a.Requests != 3 || b.Requests != 3 || a.Total != 133 || b.Total != 143 {
+		t.Fatalf("independent local reads: a=%+v b=%+v", a, b)
+	}
+	svc, err := New(Options{StateFile: filepath.Join(t.TempDir(), "usage.json"), Homes: homes, Location: fixedNow().Location(), Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	scan(t, svc)
+	if got := svc.Summary(1).Today; got.Requests != 5 || got.Total != 176 || got.CacheRead != 4 {
+		t.Fatalf("single local index: %+v", got)
 	}
 }

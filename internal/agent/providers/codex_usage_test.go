@@ -1,13 +1,114 @@
 package providers
 
 import (
+	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"loom/internal/agent/model"
 )
+
+func TestCodexTokenCountBudgetReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "root.jsonl")
+	withoutCache := codexTokenEvent(1, 30, 0, 10, 30, 0, 10)
+	delete(obj(nested(withoutCache, "payload", "info", "total_token_usage")), "cached_input_tokens")
+	writeLines(t, path, codexMeta("root", "", ""), native("turn_context", object{"model": "A"}, 0), withoutCache,
+		native("turn_context", object{"model": "B"}, 2),
+		codexTokenEvent(3, 30, 0, 10, 30, 0, 10), withoutCache)
+	c := newCodexCollector(model.Agent{ID: "root"})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	u := c.agents["root"].Usage
+	if u.Telemetry == nil || u.Telemetry.Requests != 1 || u.Cache == nil || u.Cache.Requests != 1 ||
+		!slices.Equal(u.ByModel, model.UsageByModel{{Model: "A", Input: 30, Output: 10}}) {
+		t.Fatalf("optional cache field changed the bill: telemetry=%+v cache=%+v parts=%+v", u.Telemetry, u.Cache, u.ByModel)
+	}
+}
+
+func TestCodexTokenCountBudgetCorrection(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"wire", "generic"} {
+		t.Run(mode, func(t *testing.T) {
+			c := newCodexCollector(model.Agent{ID: "root"})
+			f := &codexFile{}
+			apply := func(record object) {
+				t.Helper()
+				line := []byte(encoded(t, record))
+				if mode == "wire" {
+					if err := c.codexApplyWire(f, "root", line); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				var o object
+				if err := json.Unmarshal(line, &o); err != nil {
+					t.Fatal(err)
+				}
+				c.apply(f, "root", o)
+			}
+			apply(native("turn_context", object{"model": "A"}, 1))
+			apply(codexTokenEvent(2, 100, 0, 0, 100, 0, 0))
+			previous := c.agents["root"].Clone()
+			// A correction on just A can still be priced in full.
+			apply(codexTokenEvent(3, 80, 0, 0, 80, 0, 0))
+			if previous.Usage.ByModel[0].Input != 100 || !slices.Equal(c.agents["root"].Usage.ByModel, model.UsageByModel{{Model: "A", Input: 80}}) {
+				t.Fatalf("correction: previous=%+v current=%+v", previous.Usage.ByModel, c.agents["root"].Usage.ByModel)
+			}
+			// Empty last-usage objects do not imply an unmeasured call.
+			apply(native("event_msg", object{"type": "token_count", "info": object{"last_token_usage": object{}}}, 4))
+			apply(native("turn_context", object{"model": "B"}, 5))
+			apply(codexTokenEvent(6, 10, 0, 0, 90, 0, 0))
+			if got := c.agents["root"].Usage.ByModel; !slices.Equal(got, model.UsageByModel{{Model: "A", Input: 80}, {Model: "B", Input: 10}}) {
+				t.Fatalf("after empty snapshot: %+v", got)
+			}
+		})
+	}
+}
+
+// A last-only record updates context but leaves the session counters at
+// their previous value. The next total can then span two different models.
+func TestCodexTokenCountBudgetGap(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m, path := codexRefreshRun(t)
+	appendRaw(t, path, encoded(t,
+		native("turn_context", object{"model": "A"}, 3),
+		codexTokenEvent(4, 100, 0, 0, 100, 0, 0),
+		native("event_msg", object{"type": "token_count", "info": object{
+			"last_token_usage": object{"input_tokens": 40, "total_tokens": 40},
+		}}, 5)))
+	var loader Loader
+	first := loader.Load(m).Agents[0].Usage.ByModel
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var start int64
+	loader.state.codex.readSource = func(_ context.Context, f *os.File) io.Reader {
+		start, err = f.Seek(0, io.SeekCurrent)
+		return f
+	}
+	appendRaw(t, path, encoded(t,
+		native("turn_context", object{"model": "B"}, 6),
+		codexTokenEvent(7, 10, 0, 0, 160, 0, 0)))
+	snap, ok := loader.Refresh(m)
+	if !ok || err != nil || start != info.Size() {
+		t.Fatalf("incremental read at %d, want %d: ok=%v err=%v", start, info.Size(), ok, err)
+	}
+	if !slices.Equal(first, model.UsageByModel{{Model: "A", Input: 100}}) || snap.Agents[0].Usage.Telemetry.InputTokens != 160 {
+		t.Fatalf("before = %+v, after = %+v", first, snap.Agents[0].Usage.Telemetry)
+	}
+	if got := snap.Agents[0].Usage.ByModel; !slices.Equal(got, model.UsageByModel{{Model: "A", Input: 100}, {Input: 60}}) {
+		t.Fatalf("cross-model gap must remain unattributed: %+v", got)
+	}
+}
 
 // testdata/codex-usage.jsonl holds five consecutive token_count records from
 // a real Codex 0.163 rollout (only the session_meta is replaced): the second
@@ -110,5 +211,152 @@ func TestManualCodexTailReadsTheSessionTotal(t *testing.T) {
 	}
 	if u.Cache == nil || u.Cache.Requests != -1 || u.Cache.Misses != -1 || u.Cache.HitRatio != 15893120.0/16336686 {
 		t.Fatalf("cache = %+v", u.Cache)
+	}
+}
+
+func TestCodexTokenCountCacheBounds(t *testing.T) {
+	for _, tc := range []struct{ read, write, wantRead, wantWrite int64 }{
+		{600, 30, 500, 0},
+		{400, 200, 400, 100},
+		{-5, -10, 0, 0},
+	} {
+		counts := object{"input_tokens": 500, "cached_input_tokens": tc.read, "cache_write_input_tokens": tc.write, "output_tokens": 30, "total_tokens": 530}
+		rec := native("event_msg", object{"type": "token_count", "info": object{"total_token_usage": counts, "last_token_usage": counts}}, 2)
+		raw := []byte(encoded(t, codexMeta("root", "", ""), native("turn_context", object{"model": "A"}, 1), rec))
+		path := filepath.Join(t.TempDir(), "rollout.jsonl")
+		mustWrite(t, path, string(raw))
+		c := newCodexCollector(model.Agent{ID: "root"})
+		if err := c.parse(path, "root"); err != nil {
+			t.Fatal(err)
+		}
+		want := model.ModelTokens{Model: "A", Input: 500 - tc.wantRead - tc.wantWrite, Output: 30, CacheRead: tc.wantRead, CacheWrite: tc.wantWrite}
+		if got := c.agents["root"].Usage.ByModel; !slices.Equal(got, model.UsageByModel{want}) {
+			t.Errorf("budget cache outside input: %+v want %+v", got, want)
+		}
+		if got, ok := usageFromRecords("codex", raw); !ok || got.Context != 530 || got.Telemetry == nil ||
+			got.Telemetry.InputTokens != want.Input || got.Telemetry.CacheReadTokens != want.CacheRead || got.Telemetry.CacheCreationTokens != want.CacheWrite {
+			t.Errorf("manual cache outside input: %+v want %+v", got.Telemetry, want)
+		}
+		var event object
+		if err := json.Unmarshal([]byte(encoded(t, rec)), &event); err != nil {
+			t.Fatal(err)
+		}
+		generic := newCodexCollector(model.Agent{ID: "root"})
+		f := &codexFile{}
+		generic.apply(f, "root", native("turn_context", object{"model": "A"}, 1))
+		generic.apply(f, "root", event)
+		if got := generic.agents["root"].Usage.ByModel; !slices.Equal(got, model.UsageByModel{want}) {
+			t.Errorf("generic cache outside input: %+v want %+v", got, want)
+		}
+	}
+}
+
+func TestCodexModelForFirstCharge(t *testing.T) {
+	for _, source := range []string{"session_meta", "turn_context", "info", "picker", "long price key"} {
+		t.Run(source, func(t *testing.T) {
+			meta := native("session_meta", object{"id": "root"}, 0)
+			turn := native("turn_context", object{}, 1)
+			pick := native("event_msg", object{"type": "thread_settings_applied", "thread_settings": object{}}, 2)
+			call := codexTokenEvent(3, 100, 30, 10, 100, 30, 10)
+			name := "M"
+			switch source {
+			case "long price key":
+				name = "gateway/" + strings.Repeat("a", 120) + "/2026"
+				obj(turn["payload"])["model"] = name
+			case "session_meta":
+				obj(meta["payload"])["model"] = "M"
+			case "turn_context":
+				obj(turn["payload"])["model_name"] = "M"
+			case "info":
+				obj(nested(call, "payload", "info"))["model"] = "M"
+			case "picker":
+				obj(turn["payload"])["model"] = "old"
+				obj(nested(pick, "payload", "thread_settings"))["model"] = "M"
+				obj(nested(call, "payload", "info"))["model"] = "old"
+			}
+			raw := encoded(t, meta, turn, pick, call)
+			path := filepath.Join(t.TempDir(), "root.jsonl")
+			mustWrite(t, path, raw)
+			want := model.UsageByModel{{Model: name, Input: 70, CacheRead: 30, Output: 10}}
+			c := newCodexCollector(model.Agent{ID: "root"})
+			if err := c.parse(path, "root"); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.agents["root"].Usage.ByModel; !slices.Equal(got, want) {
+				t.Errorf("wire model from %s: %+v", source, got)
+			}
+			g := newCodexCollector(model.Agent{ID: "root"})
+			f := &codexFile{}
+			for _, record := range strings.Split(strings.TrimSpace(raw), "\n") {
+				var o object
+				if err := json.Unmarshal([]byte(record), &o); err != nil {
+					t.Fatal(err)
+				}
+				g.apply(f, "root", o)
+			}
+			if got := g.agents["root"].Usage.ByModel; !slices.Equal(got, want) {
+				t.Errorf("generic model from %s: %+v", source, got)
+			}
+			if history, err := NewUsageScanner("codex", path, 0, "", "").Read(); err != nil || len(history) != 1 || history[0].Model != name {
+				t.Errorf("history model from %s: %+v %v", source, history, err)
+			}
+			if rates, err := NewRateScanner("codex", path, 0).Read(); err != nil || len(rates) != 1 || rates[0].Model != name {
+				t.Errorf("rate model from %s: %+v %v", source, rates, err)
+			}
+			if got, ok := usageFromRecords("codex", []byte(raw)); !ok || got.Model != model.Clip(name, 120) {
+				t.Errorf("manual model from %s: %q", source, got.Model)
+			}
+		})
+	}
+}
+
+// info is a per-call fallback. It cannot permanently pin subsequent calls
+// to the first model or override an explicit picker in a previous read.
+func TestCodexModelFromConsecutiveCalls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	writeLines(t, path, native("session_meta", object{"id": "root"}, 0))
+	c := newCodexCollector(model.Agent{ID: "root"})
+	g := newCodexCollector(model.Agent{ID: "root"})
+	f := &codexFile{}
+	live := NewRateScanner("codex", path, 0)
+	history := NewUsageScanner("codex", path, 0, "", "")
+	var want model.UsageByModel
+	for i, name := range []string{"A", "B", "picker"} {
+		if name == "picker" {
+			record := native("event_msg", object{"type": "thread_settings_applied", "thread_settings": object{"model": name}}, 3)
+			appendRaw(t, path, encoded(t, record))
+			g.apply(f, "root", record)
+			if got, _ := manualUsage("codex", path); got.Model != name {
+				t.Fatalf("manual picker: %q", got.Model)
+			}
+		}
+		record := codexTokenEvent(2*i+1, 10, 0, 0, int64(i+1)*10, 0, 0)
+		obj(nested(record, "payload", "info"))["model"] = []string{"A", "B", "B"}[i]
+		appendRaw(t, path, encoded(t, record))
+		if err := c.parse(path, "root"); err != nil {
+			t.Fatal(err)
+		}
+		// The generic collector consumes JSON numbers decoded to float64.
+		var decoded object
+		if err := json.Unmarshal([]byte(encoded(t, record)), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		g.apply(f, "root", decoded)
+		want.Add(model.ModelTokens{Model: name, Input: 10})
+		for mode, got := range map[string]model.Usage{"wire": c.agents["root"].Usage, "generic": g.agents["root"].Usage} {
+			if !slices.Equal(got.ByModel, want) || got.Model != name {
+				t.Errorf("%s model %s: %+v", mode, name, got.ByModel)
+			}
+		}
+		if got, err := history.Read(); err != nil || len(got) != 1 || got[0].Model != name {
+			t.Errorf("history model %s: %+v err=%v", name, got, err)
+		}
+		history = NewUsageScanner("codex", path, history.Offset(), history.Model(), history.CWD())
+		if got, err := live.Read(); err != nil || len(got) != 1 || got[0].Model != name {
+			t.Errorf("rate model %s: %+v err=%v", name, got, err)
+		}
+		if got, ok := manualUsage("codex", path); !ok || got.Model != name {
+			t.Errorf("manual model %s: %q", name, got.Model)
+		}
 	}
 }

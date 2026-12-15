@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"loom/internal/agent/providers"
 )
 
 // TestSplitMessageCountsEachCounterMaximum covers US-01: the kiro gateway
@@ -61,7 +63,7 @@ func TestSplitMessageCountsEachCounterMaximum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := svc2.loadCache(svc2.loc, svc2.tz)[main]; st == nil || st.Offset <= headBytes || st.Claude == nil || st.Claude.Key != "k2" {
+	if st := svc2.loadCache(svc2.loc, svc2.tz)[main]; st == nil || st.Offset <= headBytes || st.Claude == nil || st.Claude.Hash != (providers.NativeUsage{Key: "k2"}).KeyHash() {
 		t.Fatalf("stored state: %+v", st)
 	}
 	appendFile(t, main, claudeRecord("k2", "2026-11-02T11:00:03+08:00", "/work/proj-a", model, 5, 40, 600, 0))
@@ -134,7 +136,7 @@ func TestOldCacheRebuildsAllFiles(t *testing.T) {
 		t.Fatalf("codex was not rebuilt: %+v", got)
 	}
 	after := readCacheFile(t, state)
-	if after.Version != cacheVersion || after.Files[cf].Claude == nil || after.Files[cf].Claude.Key != "k1" {
+	if after.Version != cacheVersion || after.Files[cf].Claude == nil || after.Files[cf].Claude.Hash != (providers.NativeUsage{Key: "k1"}).KeyHash() {
 		t.Fatalf("upgraded index: version %d claude %+v", after.Version, after.Files[cf].Claude)
 	}
 }

@@ -68,7 +68,7 @@ func feed(t *testing.T, m *Meter, engine, path string, now time.Time) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Apply(path, engine, events, now)
+	m.Apply(path, engine, engine, events, now)
 }
 
 func transcript(t *testing.T, name string, lines ...line) string {
@@ -117,7 +117,7 @@ func TestKiroSplitLinesTakeMaximum(t *testing.T) {
 		assistant(11, "k1", "kiro/claude-opus-5-5", 0, 0),
 		assistant(11.5, "k1", "kiro/claude-opus-5-5", 0, 0),
 		assistant(12, "k1", "kiro/claude-opus-5-5", 600, 0)), at(12))
-	r := m.requests["k1"]
+	r := m.requests[requestKey{"claude", "k1", 0}]
 	if r == nil || r.Output != 600 || !r.Start.Equal(at(0)) || !r.End.Equal(at(12)) || r.StartEstimated {
 		t.Fatalf("request = %+v", r)
 	}
@@ -132,7 +132,13 @@ func TestKiroSplitLinesTakeMaximum(t *testing.T) {
 func TestKiroZeroLinesAreInFlight(t *testing.T) {
 	m := NewMeter()
 	feed(t, m, "claude", transcript(t, "speed.jsonl", user(-200), assistant(-100, "s", "kiro/claude-opus-5-5", 2000, 0)), at(0))
-	feed(t, m, "claude", transcript(t, "k.jsonl", user(0), assistant(5, "k1", "kiro/claude-opus-5-5", 0, 0)), at(10))
+	pending := assistant(5, "k1", "kiro/claude-opus-5-5", 0, 0)
+	path := transcript(t, "k.jsonl", user(0), pending)
+	feed(t, m, "claude", path, at(10))
+	wantRate(t, m, at(10), 0, 20, 1)
+	feed(t, m, "claude", transcript(t, "fork.jsonl", user(0), pending), at(10))
+	wantRate(t, m, at(10), 0, 20, 1)
+	m.Drop(path)
 	wantRate(t, m, at(10), 0, 20, 1)
 }
 
@@ -168,11 +174,45 @@ func TestDuplicatesCountOnce(t *testing.T) {
 		codex(301, "event_msg", line{"type": "token_count", "info": line{"last_token_usage": u2, "total_token_usage": th2}}),
 	)
 	feed(t, m, "codex", path, at(301))
-	if m.Len() != 2 || m.requests["r1"].Output != 300 || m.requests["r2"].Output != 200 || !m.requests["r2"].End.Equal(at(10)) {
-		t.Fatalf("requests: %d %+v %+v", m.Len(), m.requests["r1"], m.requests["r2"])
+	r1 := m.requests[requestKey{"codex", "r1", 0}]
+	r2 := m.requests[requestKey{"codex", "r2", 0}]
+	if m.Len() != 2 || r1 == nil || r2 == nil || r1.Output != 300 || r2.Output != 200 || !r2.End.Equal(at(10)) {
+		t.Fatalf("requests: %d %+v %+v", m.Len(), r1, r2)
 	}
 	// r1: 300 over [0,6], r2: 200 over [7,10].
 	wantRate(t, m, at(10), 50, 0, 0)
+}
+
+func TestCodexForkWithLateResponseID(t *testing.T) {
+	m := NewMeter()
+	total := line{"total_tokens": 800}
+	record := codex(10, "token_usage_record", line{"response_id": "shared", "turn_id": "t",
+		"thread_token_usage": total, "usage": line{"input_tokens": 500, "cached_input_tokens": 400,
+			"cache_write_input_tokens": 30, "output_tokens": 300, "total_tokens": 800}})
+	start := codex(0, "event_msg", line{"type": "task_started", "turn_id": "t"})
+	first := transcript(t, "first.jsonl", start, record)
+	feed(t, m, "codex", first, at(11))
+	// The fork sees a total-only snapshot first. The following response id
+	// must remove that temporary identity even though another file owns it.
+	snapshot := codex(9, "event_msg", line{"type": "token_count", "turn_id": "t",
+		"info": line{"last_token_usage": total, "total_token_usage": total}})
+	fork := transcript(t, "fork.jsonl", start, snapshot, record, snapshot,
+		codex(11, "event_msg", line{"type": "task_complete", "turn_id": "t", "time_to_first_token_ms": 2000}))
+	feed(t, m, "codex", fork, at(11))
+	key := requestKey{scope: "codex", id: "shared"}
+	if m.Len() != 1 || m.requests[key] == nil || m.requests[key].TTFTKnown {
+		t.Fatalf("owner changed or duplicate counted: %+v", m.requests)
+	}
+	m.Drop(first)
+	r := m.requests[key]
+	if m.Len() != 1 || r == nil || r.Source != fork || r.Input != 70 || r.Output != 300 ||
+		r.CacheRead != 400 || r.CacheWrite != 30 || !r.TTFTKnown || !r.Start.Equal(at(2)) {
+		t.Fatalf("surviving Codex call: %+v", r)
+	}
+	m.Prune(at(11).Add(Retention))
+	if m.Len() != 0 || len(m.sources[fork].totals) != 0 {
+		t.Fatalf("expired call retained: %+v, totals=%v", m.requests, m.sources[fork].totals)
+	}
 }
 
 // Old Codex rollouts have only token_count; the cumulative total keeps a
@@ -286,7 +326,7 @@ func TestAgentLinesUseAgentNames(t *testing.T) {
 		u, a := user(0), assistant(10, id, "claude-opus-5-5", out, 0)
 		u["cwd"], a["cwd"] = cwd, cwd
 		path := transcript(t, file, u, a)
-		m.Apply(path, "Claude Code", mustRead(t, path), at(10))
+		m.Apply(path, "claude", "Claude Code", mustRead(t, path), at(10))
 		return path
 	}
 	lead := call("lead.jsonl", "/work/ws", "a", 5000)
@@ -328,7 +368,7 @@ func TestMissingStartUsesModelSpeed(t *testing.T) {
 	m := NewMeter()
 	feed(t, m, "claude", transcript(t, "speed.jsonl", user(-100), assistant(-80, "s", "claude-haiku-5-5", 2500, 0)), at(0))
 	feed(t, m, "claude", transcript(t, "resumed.jsonl", user(-700), assistant(0, "r", "claude-haiku-5-5", 1250, 0)), at(0))
-	r := m.requests["r"]
+	r := m.requests[requestKey{"claude", "r", 0}]
 	if r == nil || !r.StartEstimated || !r.Start.Equal(at(-10)) {
 		t.Fatalf("estimated start: %+v", r)
 	}
@@ -336,7 +376,7 @@ func TestMissingStartUsesModelSpeed(t *testing.T) {
 	// is a point at its completion.
 	m = NewMeter()
 	feed(t, m, "claude", transcript(t, "bare.jsonl", assistant(5, "b", "claude-haiku-5-5", 700, 0)), at(5))
-	if r := m.requests["b"]; r == nil || !r.StartEstimated || !r.Start.Equal(r.End) {
+	if r := m.requests[requestKey{"claude", "b", 0}]; r == nil || !r.StartEstimated || !r.Start.Equal(r.End) {
 		t.Fatalf("no speed: %+v", r)
 	}
 	wantRate(t, m, at(5), 70, 0, 0)
@@ -349,10 +389,10 @@ func TestFutureAndMissingTimestamps(t *testing.T) {
 	noTime := assistant(0, "nt", "claude-opus-5-5", 999, 0)
 	delete(noTime, "timestamp")
 	feed(t, m, "claude", transcript(t, "a.jsonl", user(0), noTime, assistant(3600, "f", "claude-opus-5-5", 1000, 0)), at(10))
-	if m.requests["nt"] != nil {
+	if m.requests[requestKey{"claude", "nt", 0}] != nil {
 		t.Fatal("record without a time was counted")
 	}
-	if r := m.requests["f"]; r == nil || !r.End.Equal(at(10)) {
+	if r := m.requests[requestKey{"claude", "f", 0}]; r == nil || !r.End.Equal(at(10)) {
 		t.Fatalf("future record: %+v", r)
 	}
 	wantRate(t, m, at(10), 100, 0, 0)
@@ -387,8 +427,9 @@ func TestCodexTTFTMovesFirstCallStart(t *testing.T) {
 		codex(20, "token_usage_record", line{"response_id": "b", "turn_id": "t1", "usage": u(400, 2000), "thread_token_usage": u(400, 2000)}),
 		codex(21, "event_msg", line{"type": "task_complete", "turn_id": "t1", "time_to_first_token_ms": 2000}),
 	), at(30))
-	a, b := m.requests["a"], m.requests["b"]
-	if !a.Start.Equal(at(2)) || !a.TTFTKnown || !b.Start.Equal(at(12)) || b.TTFTKnown {
+	a := m.requests[requestKey{"codex", "a", 0}]
+	b := m.requests[requestKey{"codex", "b", 0}]
+	if a == nil || b == nil || !a.Start.Equal(at(2)) || !a.TTFTKnown || !b.Start.Equal(at(12)) || b.TTFTKnown {
 		t.Fatalf("a %+v b %+v", a, b)
 	}
 }
@@ -479,6 +520,25 @@ func TestPruneDropsOldCalls(t *testing.T) {
 	}
 }
 
+func TestPrunePromotesOnlySurvivingCopies(t *testing.T) {
+	m := NewMeter()
+	first := transcript(t, "a.jsonl", user(0), assistant(10, "shared", "A", 100, 0))
+	removed := transcript(t, "b.jsonl", user(0), assistant(12, "shared", "A", 120, 0))
+	last := transcript(t, "c.jsonl", user(0), assistant(13, "shared", "A", 130, 0))
+	for _, path := range []string{first, removed, last} {
+		feed(t, m, "claude", path, at(13))
+	}
+	m.Drop(removed)
+	m.Prune(at(11).Add(Retention))
+	if r := m.requests[requestKey{"claude", "shared", 0}]; m.Len() != 1 || r == nil || r.Source != last || r.Output != 130 {
+		t.Fatalf("survivor after owner's expiry: %+v", r)
+	}
+	m.Drop(last)
+	if m.Len() != 0 {
+		t.Fatalf("removed copy reappeared: %+v", m.requests)
+	}
+}
+
 // FT21-01: per transcript, the latest call's model and the measured speed;
 // calls outside the window are left out.
 func TestSourcesPerTranscript(t *testing.T) {
@@ -514,10 +574,10 @@ func TestSpeedZeroAllocAndParityWithModels(t *testing.T) {
 		user(30), assistant(35, "b1", "model-b", 1000, 0),
 	), at(40))
 	// Estimated request must be excluded from both speed and models.
-	m.requests["est"] = &Request{
-		Key: "est", Source: "est", CLI: "claude", Model: "model-a",
+	m.add(&Request{
+		key: requestKey{scope: "claude", id: "est"}, Source: "est", Model: "model-a",
 		Start: at(20), End: at(30), Output: 9999, StartEstimated: true,
-	}
+	})
 
 	now := at(40)
 	stats := m.models(now)
@@ -709,6 +769,48 @@ func TestHistoryFutureSinceAndNonPositiveStep(t *testing.T) {
 			}
 			if h.ByModel == nil {
 				t.Fatal("expected non-nil ByModel")
+			}
+		})
+	}
+}
+
+func TestCodexLateResponseWithoutTurnID(t *testing.T) {
+	m := NewMeter()
+	total := line{"total_tokens": 150}
+	usage := line{"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
+	path := transcript(t, "rollout.jsonl",
+		codex(0, "turn_context", line{"model": "A"}),
+		codex(0, "event_msg", line{"type": "task_started", "turn_id": "t"}),
+		codex(9, "event_msg", line{"type": "token_count", "turn_id": "t",
+			"info": line{"last_token_usage": usage, "total_token_usage": total}}),
+		codex(10, "event_msg", line{"type": "thread_settings_applied", "thread_settings": line{"model": "B"}}),
+		codex(10, "token_usage_record", line{"response_id": "r", "usage": usage, "thread_token_usage": total}),
+		codex(11, "event_msg", line{"type": "task_complete", "turn_id": "t", "time_to_first_token_ms": 2000}))
+	feed(t, m, "codex", path, at(11))
+	if r := m.requests[requestKey{"codex", "r", 0}]; m.Len() != 1 || r == nil || r.Model != "A" || !r.TTFTKnown || !r.Start.Equal(at(2)) || r.Output != 50 {
+		t.Fatalf("lost first-token time during response id assignment: %+v", r)
+	}
+}
+
+func TestCodexRepeatedSnapshotModel(t *testing.T) {
+	usage := line{"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
+	total := line{"total_tokens": 150}
+	for _, tc := range []struct{ name, info, want string }{
+		{"late_info", "A", "A"},
+		{"no_info", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMeter()
+			path := transcript(t, "rollout.jsonl",
+				codex(0, "event_msg", line{"type": "task_started", "turn_id": "t"}),
+				codex(5, "token_usage_record", line{"response_id": "r", "usage": usage, "thread_token_usage": total}),
+				codex(6, "event_msg", line{"type": "token_count", "info": line{"model": tc.info, "last_token_usage": usage, "total_token_usage": total}}),
+				codex(7, "event_msg", line{"type": "thread_settings_applied", "thread_settings": line{"model": "B"}}),
+				codex(8, "event_msg", line{"type": "task_started", "turn_id": "next"}),
+				codex(9, "event_msg", line{"type": "token_count", "info": line{"last_token_usage": usage, "total_token_usage": total}}))
+			feed(t, m, "codex", path, at(10))
+			if r := m.requests[requestKey{"codex", "r", 0}]; m.Len() != 1 || r == nil || r.Model != tc.want || !r.End.Equal(at(5)) || r.Output != 50 || m.Rate(at(10)).InFlight != 1 {
+				t.Fatalf("repeated snapshot, want model %q and original timing: %+v", tc.want, r)
 			}
 		})
 	}

@@ -9,7 +9,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 )
 
@@ -48,33 +50,10 @@ type Source struct {
 	Files  int    `json:"files"`
 }
 
-func defaultHome(engine string) (string, error) {
-	key, dir := "CLAUDE_CONFIG_DIR", ".claude"
-	if engine == "codex" {
-		key, dir = "CODEX_HOME", ".codex"
-	}
-	if path := os.Getenv(key); path != "" {
-		return normalizeHome(path)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return normalizeHome(filepath.Join(home, dir))
-}
+// Claude and Codex can share a native home. Their transcript roots differ.
+type homeKey struct{ engine, path string }
 
-func normalizeHome(path string) (string, error) {
-	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("native home 必须是绝对路径：%s", path)
-	}
-	path = filepath.Clean(path)
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		path = real
-	} else if !os.IsNotExist(err) {
-		return "", err
-	}
-	return path, nil
-}
+func (h Home) key() homeKey { return homeKey{h.Engine, h.Path} }
 
 func engineLabel(engine string) string {
 	if engine == "codex" {
@@ -83,97 +62,72 @@ func engineLabel(engine string) string {
 	return "Claude Code"
 }
 
-// discoverHomes derives the directories Argo may read from the installed
-// profiles. A standard claude/codex command uses the native default; a wrapper
-// without native_home is never guessed from its script, and is reported as
-// uncovered only when the script itself names a home override.
+// discoverHomes reads the configured profiles and the CLI detector's latest
+// snapshot. Usage polling never starts a CLI probe or executes a wrapper.
 func discoverHomes() ([]Home, []UncoveredProfile, []string) {
 	var warnings []string
-	wrappers := map[string][]Wrapper{}
-	labels := map[string]map[string]bool{}
-	engines := map[string]string{}
-	add := func(path, engine, label string) {
-		if path == "" {
+	labels := map[homeKey]map[string]bool{}
+	defaults := map[string]homeKey{}
+	add := func(key homeKey, label string) {
+		if key.path == "" {
 			return
 		}
-		norm, err := normalizeHome(path)
-		if err != nil {
-			warnings = append(warnings, err.Error())
-			return
-		}
-		if prev := engines[norm]; prev != "" && prev != engine {
-			warnings = append(warnings, fmt.Sprintf("native home %s 同时属于 %s 和 %s，已按 %s 统计", norm, prev, engine, prev))
-			return
-		}
-		engines[norm] = engine
-		if labels[norm] == nil {
-			labels[norm] = map[string]bool{}
+		if labels[key] == nil {
+			labels[key] = map[string]bool{}
 		}
 		if label != "" {
-			labels[norm][label] = true
+			labels[key][label] = true
 		}
 	}
-
+	resolve := func(p model.Profile) homeKey {
+		home, source := providers.EffectiveHome(p)
+		if source == providers.HomeSourceUnknown {
+			warnings = append(warnings, p.Engine+"："+providers.EffectiveHomeError(p).Error())
+		}
+		return homeKey{p.Engine, home}
+	}
 	for _, engine := range []string{"claude", "codex"} {
-		home, err := defaultHome(engine)
-		if err != nil {
-			warnings = append(warnings, err.Error())
-			continue
-		}
-		add(home, engine, "")
+		defaults[engine] = resolve(model.Profile{Engine: engine})
+		add(defaults[engine], "")
 	}
 
-	profiles, err := providers.Profiles()
+	profiles, err := providers.SnapshotProfiles()
 	if err != nil {
 		warnings = append(warnings, "读取 CLI profile 失败："+err.Error())
 	}
 	var uncovered []UncoveredProfile
-	shared := map[string][]Wrapper{} // engine → wrappers on its default home
+	shared := map[homeKey][]Wrapper{}
 	for _, p := range profiles {
 		if p.Engine != "claude" && p.Engine != "codex" {
 			continue
 		}
-		name := p.Name
-		if name == "" {
-			name = p.Command
-		}
+		name := providers.ProfileID(p)
 		if p.NativeHome != "" {
-			add(p.NativeHome, p.Engine, name)
+			add(resolve(p), name)
 			continue
 		}
+		key := defaults[p.Engine]
 		if filepath.Base(p.Command) == p.Engine {
-			home, err := defaultHome(p.Engine)
-			if err != nil {
-				warnings = append(warnings, err.Error())
-				continue
-			}
-			add(home, p.Engine, name)
+			add(key, name)
 			continue
 		}
 		kind, dir := providers.WrapperUsageHome(p)
 		switch kind {
 		case providers.WrapperOwnHome:
-			add(dir, p.Engine, name)
+			p.NativeHome = dir
+			add(resolve(p), name)
 		case providers.WrapperUnresolvedHome:
 			uncovered = append(uncovered, UncoveredProfile{
 				Name: name, Engine: p.Engine, Command: p.Command,
 				Reason: "包装脚本改写了 home，但 profile 未声明 native_home、脚本里的目录也无法确定；它写入其他目录的 transcript 未计入",
 			})
 		case providers.WrapperSharedHome:
-			shared[p.Engine] = append(shared[p.Engine], Wrapper{Name: name, Command: p.Command, Models: p.Models})
-		}
-	}
-	for engine, list := range shared {
-		if home, err := defaultHome(engine); err == nil {
-			if norm, err := normalizeHome(home); err == nil {
-				sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-				wrappers[norm] = list
-			}
+			shared[key] = append(shared[key], Wrapper{Name: name, Command: p.Command, Models: p.Models})
 		}
 	}
 
 	var homes []Home
-	for path, set := range labels {
+	for key, set := range labels {
 		var names []string
 		for name := range set {
 			names = append(names, name)
@@ -181,9 +135,11 @@ func discoverHomes() ([]Home, []UncoveredProfile, []string) {
 		sort.Strings(names)
 		label := strings.Join(names, " / ")
 		if label == "" {
-			label = engineLabel(engines[path])
+			label = engineLabel(key.engine)
 		}
-		homes = append(homes, Home{Path: path, Engine: engines[path], Label: label, Wrappers: wrappers[path]})
+		list := shared[key]
+		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+		homes = append(homes, Home{Path: key.path, Engine: key.engine, Label: label, Wrappers: list})
 	}
 	sort.Slice(homes, func(i, j int) bool {
 		if homes[i].Engine != homes[j].Engine {
@@ -200,7 +156,9 @@ func discoverHomes() ([]Home, []UncoveredProfile, []string) {
 // declarations from this set, so the next read attributes the same usage to
 // the newly claimed CLI. The next background scan still rebuilds all homes.
 func (s *Service) ProfilesChanged() error {
-	profiles, err := providers.Profiles()
+	s.profileMu.Lock()
+	defer s.profileMu.Unlock()
+	profiles, err := providers.SnapshotProfiles()
 	if err != nil {
 		return err
 	}
@@ -210,18 +168,25 @@ func (s *Service) ProfilesChanged() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := make(map[string]Home, len(s.homeSet))
-	for path, home := range s.homeSet {
-		home.Wrappers = slices.Clone(home.Wrappers)
-		for i := range home.Wrappers {
-			if models, ok := declared[home.Engine+"\x00"+home.Wrappers[i].Name]; ok {
-				home.Wrappers[i].Models = slices.Clone(models)
-			}
-		}
-		next[path] = home
+	next := make(map[homeKey]Home, len(s.homeSet))
+	for key, home := range s.homeSet {
+		next[key] = withDeclaredModels(home, declared)
 	}
 	s.homeSet = next
+	if s.scanRun != nil {
+		s.scanRun.declared = declared
+	}
 	return nil
+}
+
+func withDeclaredModels(home Home, declared map[string][]string) Home {
+	home.Wrappers = slices.Clone(home.Wrappers)
+	for i := range home.Wrappers {
+		if models, ok := declared[home.Engine+"\x00"+home.Wrappers[i].Name]; ok {
+			home.Wrappers[i].Models = models
+		}
+	}
+	return home
 }
 
 // DiscoverHomes is the set of native homes the usage statistics read, for
@@ -240,7 +205,7 @@ func TranscriptRoot(engine, home string) string {
 }
 
 // IsTranscript reports whether path, below root, is a transcript
-// listTranscripts would list: a .jsonl file with no hidden name on the way.
+// ListTranscripts would list: a .jsonl file with no hidden name on the way.
 func IsTranscript(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || !strings.HasSuffix(rel, ".jsonl") {
@@ -254,72 +219,145 @@ func IsTranscript(root, path string) bool {
 	return true
 }
 
-// TranscriptFile pairs a transcript path with any os.FileInfo already obtained
-// during directory enumeration (nil on symlinks, where callers os.Stat).
+// TranscriptFile pairs a transcript with the stat used to select it.
 type TranscriptFile struct {
 	Path string
 	Info os.FileInfo
+	link bool
 }
 
-// ListTranscriptFiles lists every native transcript below a home along with
-// any regular-file os.FileInfo already carried by os.DirEntry.
-func ListTranscriptFiles(engine, home string) []TranscriptFile {
-	entries, _ := listTranscriptEntries(nil, engine, home)
-	out := make([]TranscriptFile, len(entries))
-	for i, e := range entries {
-		out[i] = TranscriptFile{Path: e.path, Info: e.info}
+// transcriptID identifies a physical file within an engine. Multiple homes
+// may point at the same file. Two copies with identical counters are still
+// separate transcripts unless the records themselves carry a shared ID.
+type transcriptID struct {
+	engine string
+	file   fileIdentity
+}
+
+// fileIdentity is the device/inode pair used by os.SameFile on Unix.
+type fileIdentity [2]uint64
+
+func identityOf(info os.FileInfo) fileIdentity {
+	st := info.Sys().(*syscall.Stat_t)
+	return fileIdentity{uint64(st.Dev), uint64(st.Ino)}
+}
+
+func identifyTranscript(engine string, info os.FileInfo) transcriptID {
+	return transcriptID{engine, identityOf(info)}
+}
+
+func (f TranscriptFile) preferredTo(prev TranscriptFile, engine string) bool {
+	named := SessionOf(engine, f.Path) != ""
+	if named != (SessionOf(engine, prev.Path) != "") {
+		return named
 	}
-	return out
+	return prev.link && !f.link
+}
+
+// TranscriptTree contains one home's files and any discovery error.
+type TranscriptTree struct {
+	Home  Home
+	Files []TranscriptFile
+	Err   error
+}
+
+// ListHomeTranscripts chooses the same path for history and live rates.
+// Prefer a native session name over a nameless alias, then a regular name
+// over a symlink. Otherwise keep the first home in discovery order.
+func ListHomeTranscripts(ctx context.Context, homes []Home) []TranscriptTree {
+	trees := make([]TranscriptTree, len(homes))
+	owners := make(map[transcriptID]*TranscriptFile)
+	for i, home := range homes {
+		files, err := listTranscriptEntries(ctx, home.Engine, home.Path)
+		if ctx.Err() != nil {
+			return nil
+		}
+		trees[i] = TranscriptTree{Home: home, Files: files, Err: err}
+		for j := range files {
+			file := &files[j]
+			id := identifyTranscript(home.Engine, file.Info)
+			if prev := owners[id]; prev != nil {
+				if !file.preferredTo(*prev, home.Engine) {
+					file.Path = ""
+					continue
+				}
+				prev.Path = ""
+			}
+			owners[id] = file
+		}
+	}
+	for i := range trees {
+		trees[i].Files = slices.DeleteFunc(trees[i].Files, func(f TranscriptFile) bool { return f.Path == "" })
+	}
+	return trees
+}
+
+// ListTranscriptFiles lists readable directories' regular transcripts.
+func ListTranscriptFiles(engine, home string) []TranscriptFile {
+	files, _ := listTranscriptEntries(context.Background(), engine, home)
+	return files
 }
 
 // ListTranscripts lists every native transcript below a home.
 func ListTranscripts(engine, home string) []string {
-	entries, _ := listTranscriptEntries(nil, engine, home)
+	entries := ListTranscriptFiles(engine, home)
 	paths := make([]string, len(entries))
 	for i, e := range entries {
-		paths[i] = e.path
+		paths[i] = e.Path
 	}
 	return paths
 }
 
-type transcriptEntry struct {
-	path string
-	info os.FileInfo // populated directly when DirEntry is a regular file
-}
-
-// listTranscriptEntries lists every native transcript below a home, honouring
-// ctx cancellation and reusing DirEntry.Info() on regular files so the caller
-// avoids a second os.Stat syscall per file when DirEntry already carries it.
-func listTranscriptEntries(ctx context.Context, engine, home string) ([]transcriptEntry, error) {
+// A missing transcript root is normal for a CLI never used on this machine.
+// Keep other readable directories and report the first access error per home.
+func listTranscriptEntries(ctx context.Context, engine, home string) ([]TranscriptFile, error) {
 	root := TranscriptRoot(engine, home)
-	var files []transcriptEntry
-	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if ctx != nil && ctx.Err() != nil {
+	var files []TranscriptFile
+	var firstErr error
+	note := func(err error) {
+		if firstErr == nil && !os.IsNotExist(err) {
+			firstErr = fmt.Errorf("%s: %w", root, err)
+		}
+	}
+	// Follow a linked projects/ or sessions/ root. WalkDir skips directory
+	// symlinks within it, including links back to the root.
+	err := fs.WalkDir(os.DirFS(root), ".", func(rel string, d os.DirEntry, err error) error {
+		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
-			return nil // an unreadable directory is skipped, never fatal
+			note(err)
+			return nil
 		}
 		if d.IsDir() {
-			if strings.HasPrefix(d.Name(), ".") && path != root {
-				return filepath.SkipDir
+			if strings.HasPrefix(d.Name(), ".") && rel != "." {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasPrefix(d.Name(), ".") {
-			var info os.FileInfo
-			if d.Type()&fs.ModeSymlink == 0 {
-				info, _ = d.Info()
-			}
-			files = append(files, transcriptEntry{path: path, info: info})
+		if !strings.HasSuffix(d.Name(), ".jsonl") || strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		path := filepath.Join(root, rel)
+		var info os.FileInfo
+		link := d.Type()&fs.ModeSymlink != 0
+		if link {
+			info, err = os.Stat(path)
+		} else {
+			info, err = d.Info()
+		}
+		if err != nil {
+			note(err)
+		} else if info.Mode().IsRegular() {
+			files = append(files, TranscriptFile{Path: path, Info: info, link: link})
 		}
 		return nil
 	})
-	if walkErr != nil {
-		return nil, walkErr
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	return files, nil
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, firstErr
 }
 
 // SessionOf is the native session a transcript belongs to: a Claude

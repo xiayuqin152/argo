@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"sync"
 	"time"
@@ -43,16 +44,13 @@ type Options struct {
 	Tick time.Duration
 	// Gateway is the optional calibration source; nil means none.
 	Gateway *Gateway
-	// Agents lists the Argo Agents by native session (AgentKey) for the per
-	// Agent lines; nil names every line by CLI and directory.
-	Agents func() (map[string]AgentRef, error)
+	// Agents names the managed transcripts by path for the per-Agent lines.
+	// Without it every line is named by CLI and directory.
+	Agents func(files map[string]usagestats.Home) (map[string]AgentRef, error)
 }
 
 // AgentRef is an Argo Agent as the per Agent lines name it.
 type AgentRef struct{ Name, Run string }
-
-// AgentKey is the Agents map key of a native session.
-func AgentKey(engine, session string) string { return engine + "\x00" + session }
 
 // Service tails the recently written transcripts into a Meter while someone
 // subscribes, and answers history requests. With no subscriber it runs no
@@ -82,8 +80,9 @@ type Service struct {
 }
 
 type tailFile struct {
-	path, engine, cli string
-	scanner           *providers.RateScanner
+	path, engine, home, cli string
+	info                    os.FileInfo
+	scanner                 *providers.RateScanner
 }
 
 type subscriber struct{ send func(Frame) }
@@ -298,42 +297,83 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 		s.mu.Unlock()
 	}
 	var targets []*tailFile
-	if discover {
-		for _, h := range homes {
-			for _, tfEntry := range usagestats.ListTranscriptFiles(h.Engine, h.Path) {
-				path := tfEntry.Path
-				info := tfEntry.Info
-				if info == nil {
-					var err error
-					info, err = os.Stat(path)
-					if err != nil {
-						delete(s.files, path)
-						continue
+	var retired []string
+	if !discover {
+		for _, path := range paths {
+			h, ok := homeOf(homes, path)
+			if !ok {
+				continue
+			}
+			info, err := os.Stat(path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			tf := s.files[path]
+			regular := err == nil && info.Mode().IsRegular()
+			if tf != nil && (!regular || !os.SameFile(info, tf.info)) {
+				// The selected path went away. A previously skipped hard link
+				// can now be the only remaining path to this transcript.
+				discover = true
+				break
+			}
+			if !regular {
+				continue
+			}
+			if tf == nil {
+				// Only a new name needs an alias check. Ordinary appends
+				// continue to touch just the notified file.
+				for _, other := range s.files {
+					if other.engine == h.Engine && os.SameFile(info, other.info) {
+						tf = other
+						break
 					}
 				}
+			}
+			if tf == nil || tf.path == path {
+				tf = s.track(h, path, info, cutoff)
+			}
+			if tf != nil {
+				targets = append(targets, tf)
+			}
+		}
+	}
+	if discover {
+		targets = targets[:0]
+		unseen := maps.Clone(s.files)
+		for _, tree := range usagestats.ListHomeTranscripts(context.Background(), homes) {
+			for _, file := range tree.Files {
+				path, info := file.Path, file.Info
+				delete(unseen, path)
 				if info.ModTime().Before(cutoff) {
-					delete(s.files, path)
+					if s.files[path] != nil {
+						retired = append(retired, path)
+					}
 					continue
 				}
-				if tf := s.track(h, path, cutoff); tf != nil {
+				if tf := s.track(tree.Home, path, info, cutoff); tf != nil {
 					targets = append(targets, tf)
 				}
 			}
 		}
-	} else {
-		for _, path := range paths {
-			if h, ok := homeOf(homes, path); ok {
-				if tf := s.track(h, path, cutoff); tf != nil {
-					targets = append(targets, tf)
+		// A readable path excluded by discovery is an alias. Keep only
+		// temporarily inaccessible files of a still-configured home.
+		for path := range unseen {
+			if _, active := homeOf(homes, path); active {
+				if _, err := os.Stat(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					continue
 				}
 			}
+			retired = append(retired, path)
 		}
+	}
+	if len(retired) > 0 {
+		s.drop(retired...)
 	}
 	for _, tf := range targets {
 		s.read(tf, now, cutoff)
 	}
 	s.synced = now
-	if discover || len(targets) > 0 || s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= 15*time.Second || now.Before(s.lastPrune) {
+	if discover || len(targets) > 0 || len(retired) > 0 || s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= 15*time.Second || now.Before(s.lastPrune) {
 		s.lastPrune = now
 		s.mu.Lock()
 		s.meter.Prune(now)
@@ -352,18 +392,41 @@ func homeOf(homes []usagestats.Home, path string) (usagestats.Home, bool) {
 }
 
 // track returns the tail of path, starting a new one at its recent part.
-func (s *Service) track(h usagestats.Home, path string, cutoff time.Time) *tailFile {
+func (s *Service) track(h usagestats.Home, path string, info os.FileInfo, cutoff time.Time) *tailFile {
 	if tf := s.files[path]; tf != nil {
-		return tf
+		if info.Size() == tf.info.Size() && !info.ModTime().Equal(tf.info.ModTime()) {
+			// A same-length rewrite cannot be consumed as an append.
+			s.drop(path)
+		} else {
+			tf.info, tf.home = info, h.Path
+			if tf.cli != h.Label {
+				tf.cli = h.Label
+				s.mu.Lock()
+				if src := s.meter.sources[path]; src != nil {
+					src.cli = tf.cli
+				}
+				s.mu.Unlock()
+			}
+			return tf
+		}
 	}
 	offset, n, err := backfillOffset(path, h.Engine, cutoff)
 	s.addRead(n, false)
 	if err != nil {
 		return nil
 	}
-	tf := &tailFile{path: path, engine: h.Engine, cli: h.Label, scanner: providers.NewRateScanner(h.Engine, path, offset)}
+	tf := &tailFile{path: path, info: info, engine: h.Engine, home: h.Path, cli: h.Label, scanner: providers.NewRateScanner(h.Engine, path, offset)}
 	s.files[path] = tf
 	return tf
+}
+
+func (s *Service) drop(paths ...string) {
+	for _, path := range paths {
+		delete(s.files, path)
+	}
+	s.mu.Lock()
+	s.meter.Drop(paths...)
+	s.mu.Unlock()
 }
 
 func (s *Service) read(tf *tailFile, now, cutoff time.Time) {
@@ -387,7 +450,7 @@ func (s *Service) read(tf *tailFile, now, cutoff time.Time) {
 		events, err = tf.scanner.Read()
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		delete(s.files, tf.path)
+		s.drop(tf.path)
 		return
 	}
 	read := tf.scanner.Offset() - before
@@ -396,7 +459,7 @@ func (s *Service) read(tf *tailFile, now, cutoff time.Time) {
 		return
 	}
 	s.mu.Lock()
-	s.meter.Apply(tf.path, tf.cli, events, now)
+	s.meter.Apply(tf.path, tf.engine, tf.cli, events, now)
 	s.mu.Unlock()
 }
 
@@ -473,22 +536,18 @@ func (s *Service) agentLookup(dim Dimension) (AgentLookup, error) {
 	if dim != DimAgent || s.opts.Agents == nil {
 		return nil, nil
 	}
-	refs, err := s.opts.Agents()
+	s.ioMu.Lock()
+	files := make(map[string]usagestats.Home, len(s.files))
+	for path, tf := range s.files {
+		files[path] = usagestats.Home{Engine: tf.engine, Path: tf.home}
+	}
+	s.ioMu.Unlock()
+	refs, err := s.opts.Agents(files)
 	if err != nil {
 		return nil, err
 	}
-	s.ioMu.Lock()
-	engines := make(map[string]string, len(s.files))
-	for path, tf := range s.files {
-		engines[path] = tf.engine
-	}
-	s.ioMu.Unlock()
 	return func(path string) (string, string, bool) {
-		engine, ok := engines[path]
-		if !ok {
-			return "", "", false
-		}
-		ref, ok := refs[AgentKey(engine, usagestats.SessionOf(engine, path))]
+		ref, ok := refs[path]
 		return ref.Name, ref.Run, ok
 	}, nil
 }

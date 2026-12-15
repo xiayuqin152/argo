@@ -583,12 +583,22 @@ func usageRuns(ws *workspace.Store) ([]usagestats.Run, error) {
 			continue
 		}
 		binding := providers.BindExplicit(m)
+		// A move can preserve the session ID. Keep both recorded paths.
+		// Use the launch home only when the session has no recorded path.
+		if binding.SessionID == m.RootSessionID && binding.Transcript == "" {
+			binding.Transcript = m.Transcript
+		}
 		sessions := []string{binding.SessionID}
-		if m.RootSessionID != "" && m.RootSessionID != sessions[0] {
+		moved := m.Transcript != "" && m.Transcript != binding.Transcript
+		if m.RootSessionID != "" && (m.RootSessionID != binding.SessionID || moved) {
 			sessions = append(sessions, m.RootSessionID)
 		}
+		home := m.NativeHome
+		if home == "" {
+			home = m.Profile.NativeHome
+		}
 		out = append(out, usagestats.Run{ID: m.ID, Workspace: m.WorkspaceID, CLI: m.Profile.Name, Engine: m.Profile.Engine, Sessions: sessions,
-			Title: model.OneLine(m.Title), Transcript: binding.Transcript,
+			Title: model.OneLine(m.Title), Transcript: binding.Transcript, RootTranscript: m.Transcript, NativeHome: home,
 			Place: nametags.Place(rootsOf(m.WorkspaceID), m.CWD), Started: m.Created})
 	}
 	return out, nil
@@ -746,7 +756,7 @@ func (f *features) start(s *server.Server) error {
 	}
 	// Budget guard: the live token counters are priced by the usage service's
 	// configured table; a crossing also reaches the off-machine targets.
-	s.BudgetCost = f.usage.Cost
+	s.BudgetCost = f.usage.CostByModel
 	providers.SetUpstreamGate(func() (providers.UpstreamGate, error) {
 		gate, err := f.usage.Gate()
 		return gate.UpstreamGate, err
@@ -1076,19 +1086,23 @@ func (f *features) configSwitches() []server.ConfigSwitch {
 
 // tpsAgents names the Token speed's per Agent lines like the usage
 // statistics' 按 Agent rows (FT162-02): the same runs and title cache.
-func (f *features) tpsAgents() (map[string]tpsmeter.AgentRef, error) {
+func (f *features) tpsAgents(files map[string]usagestats.Home) (map[string]tpsmeter.AgentRef, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
 	runs, err := usageRuns(nil)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]tpsmeter.AgentRef{}
-	for _, r := range runs {
-		ref := tpsmeter.AgentRef{Name: f.usage.AgentName(r), Run: r.ID}
-		for _, sid := range r.Sessions {
-			if key := tpsmeter.AgentKey(r.Engine, sid); sid != "" && out[key].Run == "" {
-				out[key] = ref
-			}
+	byID := map[string]tpsmeter.AgentRef{}
+	for path, r := range usagestats.RunsForTranscripts(runs, files) {
+		ref, ok := byID[r.ID]
+		if !ok {
+			ref = tpsmeter.AgentRef{Name: f.usage.AgentName(r), Run: r.ID}
+			byID[r.ID] = ref
 		}
+		out[path] = ref
 	}
 	return out, nil
 }

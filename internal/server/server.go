@@ -260,7 +260,7 @@ type Server struct {
 	// BudgetCost prices a run's live telemetry with the user's price table
 	// (budget guard). nil, an empty model or an unpriced model leaves the
 	// cost threshold inert; the panel then shows tokens only.
-	BudgetCost func(model string, input, output, cacheRead, cacheWrite int64) (amount float64, currency string, ok bool)
+	BudgetCost func(parts model.UsageByModel) (amount float64, currency string, ok bool)
 	// OnAgentBudget reports a threshold crossing to the off-machine notifier
 	// (Feishu/Webhook). nil disables that channel; the page and the Mac shell
 	// read the same notice from the Agent card / /api/attention.

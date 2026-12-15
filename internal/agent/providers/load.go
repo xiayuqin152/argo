@@ -481,7 +481,9 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	if runtimeErr == nil {
 		settleBeforeLaunch(&s, runtime.Started)
 	}
-	state.loadTelemetry(m, &s)
+	if !state.loadTelemetry(m, &s) {
+		return model.Snapshot{}, nil, false
+	}
 	marked := state.markAutoInputs(m, &s)
 	// A team run records every real user turn as it is parsed, so the ledger
 	// is durable even when no team card is open. NativeID dedup makes this

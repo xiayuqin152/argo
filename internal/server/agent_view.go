@@ -52,6 +52,8 @@ type usageView struct {
 	Limits         []limitView           `json:"limits,omitempty"`
 	Model          string                `json:"model,omitempty"`   // the current native model; omitted when unknown
 	Recache        *model.Recache        `json:"recache,omitempty"` // the latest resume's re-cache (FT149-03)
+
+	byModel model.UsageByModel // used only for budget pricing
 }
 
 // busyView is the tool call an agent started and has not finished.
@@ -1025,7 +1027,7 @@ func codexContextUsedPercent(context, window int) int {
 }
 
 func usage(u model.Usage) usageView {
-	v := usageView{Context: u.Context, Window: u.Window, Percent: -1, Compactions: u.Compactions, CompactionNote: u.CompactionNote, Source: u.Source, Telemetry: u.Telemetry, Model: u.Model, Recache: u.Recache}
+	v := usageView{Context: u.Context, Window: u.Window, Percent: -1, Compactions: u.Compactions, CompactionNote: u.CompactionNote, Source: u.Source, Telemetry: u.Telemetry, Model: u.Model, Recache: u.Recache, byModel: u.ByModel}
 	if u.Cache != nil {
 		v.Cache = &cacheView{Warm: u.Cache.Warm, Observed: u.Cache.Observed, HitRatio: u.Cache.HitRatio, Requests: u.Cache.Requests, Misses: u.Cache.Misses, MissCause: u.Cache.MissCause, ExpiresAt: u.Cache.ExpiresAt}
 	}

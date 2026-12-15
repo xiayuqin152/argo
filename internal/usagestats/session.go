@@ -27,6 +27,7 @@ type SessionUsage struct {
 // offset, so a growing transcript costs only its new lines.
 type sessionFile struct {
 	mu       sync.Mutex
+	id       transcriptID
 	size     int64
 	mtime    time.Time
 	lastUsed int64
@@ -93,24 +94,28 @@ func (s *Service) UsageOfFiles(engine string, paths []string) (SessionUsage, err
 	acc := &accum{}
 	unpriced := map[string]bool{}
 	var errs []error
+	seen := make(map[transcriptID]bool, len(paths))
+	var messages map[uint64]bool
+	if engine == "claude" && len(paths) > 1 {
+		messages = make(map[uint64]bool)
+	}
 	for _, path := range paths {
-		models, err := s.sessions.read(engine, path)
+		models, err := s.sessions.read(engine, path, seen, messages)
 		if err != nil {
 			errs = append(errs, err)
 		}
 		for model, v := range models {
-			cost, priced := 0.0, false
-			if table.configured() {
-				cost, priced = table.cost(Event{Model: model, Input: v.input, Output: v.output, CacheRead: v.cacheRead, CacheWrite: v.cacheWrite})
-			}
-			if !priced {
+			b := aggregate{Model: model, Input: v.input, Output: v.output, CacheRead: v.cacheRead, CacheWrite: v.cacheWrite, Requests: v.requests}
+			cost := table.cost(b.tokens())
+			if cost.units == nil || cost.overflows() {
+				cost = charge{}
 				name := model
 				if name == "" {
 					name = "未知"
 				}
 				unpriced[name] = true
 			}
-			acc.add(v.input, v.output, v.cacheRead, v.cacheWrite, v.requests, cost, priced)
+			acc.add(b, cost)
 		}
 	}
 	out.Bucket = acc.result()
@@ -163,19 +168,29 @@ func (c *sessionCache) dropIfSame(path string, f *sessionFile) {
 // read brings one transcript up to date without holding c.mu across disk I/O.
 // A file that shrank or was replaced is read again from the start; a malformed
 // line is reported while the lines after it still count.
-func (c *sessionCache) read(engine, path string) (map[string]aggregateValue, error) {
+func (c *sessionCache) read(engine, path string, seen map[transcriptID]bool, messages map[uint64]bool) (map[string]aggregateValue, error) {
 	f := c.entry(path)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	info, err := os.Stat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		err = &os.PathError{Op: "read", Path: path, Err: os.ErrInvalid}
+	}
 	if err != nil {
+		f.id = transcriptID{}
 		f.scanner, f.models, f.size, f.mtime = nil, nil, -1, time.Time{}
 		c.dropIfSame(path, f)
 		return nil, err
 	}
-	if f.scanner == nil || info.Size() != f.size || !info.ModTime().Equal(f.mtime) {
-		if f.scanner == nil || info.Size() < f.size || info.Size() < f.scanner.Offset() {
+	id := identifyTranscript(engine, info)
+	if seen[id] {
+		return nil, nil
+	}
+	seen[id] = true
+	if f.id != id || info.Size() != f.size || !info.ModTime().Equal(f.mtime) {
+		if f.id != id || info.Size() <= f.size || info.Size() < f.scanner.Offset() {
+			f.id = id
 			f.scanner = providers.NewUsageScanner(engine, path, 0, "", "")
 			f.models = map[string]*aggregateValue{}
 		}
@@ -212,6 +227,27 @@ func (c *sessionCache) read(engine, path string) (map[string]aggregateValue, err
 	snap := make(map[string]aggregateValue, len(f.models))
 	for m, v := range f.models {
 		snap[m] = *v
+	}
+	// SessionTranscripts lists the main transcript first. Deduct later
+	// copies from this query only, leaving each file's cached totals intact.
+	if messages != nil {
+		for m := range f.scanner.ClaudeMessages {
+			if !messages[m.Hash] {
+				messages[m.Hash] = true
+				continue
+			}
+			v := snap[m.Model]
+			v.requests--
+			if v.requests == 0 {
+				delete(snap, m.Model)
+				continue
+			}
+			v.input -= m.Input
+			v.output -= m.Output
+			v.cacheRead -= m.CacheRead
+			v.cacheWrite -= m.CacheWrite
+			snap[m.Model] = v
+		}
 	}
 	return snap, err
 }

@@ -255,13 +255,23 @@ func codexTokensOf(v any) (codexTokens, bool) {
 	read, cached := u["cached_input_tokens"].(float64)
 	write, _ := u["cache_write_input_tokens"].(float64)
 	output, _ := u["output_tokens"].(float64)
-	return codexTokens{Input: int64(input), Read: int64(read), Write: int64(write), Output: int64(output), Cached: cached}, true
+	return codexTokens{Input: tokenCount(input), Read: tokenCount(read), Write: tokenCount(write), Output: tokenCount(output), Cached: cached}.normalized(), true
 }
+
+// Cache reads and writes are disjoint subsets of Codex input. Keep the
+// same split in live telemetry, manual tails, history and output rates.
+func (t codexTokens) normalized() codexTokens {
+	t.Read = min(t.Read, t.Input)
+	t.Write = min(t.Write, t.Input-t.Read)
+	return t
+}
+
+func (t codexTokens) uncached() int64 { return t.Input - t.Read - t.Write }
 
 // telemetry is a total_token_usage in the OTel accounting's shape, whose
 // input excludes cache reads and writes. requests is -1 when unknown.
 func (t codexTokens) telemetry(requests int64) *model.TelemetryUsage {
-	u := &model.TelemetryUsage{Requests: requests, InputTokens: max(0, t.Input-t.Read-t.Write), OutputTokens: t.Output, CacheReadTokens: t.Read, CacheCreationTokens: t.Write}
+	u := &model.TelemetryUsage{Requests: requests, InputTokens: t.uncached(), OutputTokens: t.Output, CacheReadTokens: t.Read, CacheCreationTokens: t.Write}
 	if t.Input > 0 {
 		u.CacheHitRate = float64(t.Read) / float64(t.Input)
 	}
@@ -292,9 +302,71 @@ func (t codexTokens) miss() bool {
 // token_count for the same call (about 1 in 10 in real rollouts), so a
 // record whose cumulative total did not change is not another request.
 type codexSpend struct {
+	current  string // full, explicitly selected price key, independent of the displayed label
 	total    codexTokens
 	requests int64
 	misses   int
+	// A last_token_usage without a total leaves this interval open.
+	pending      bool
+	pendingModel string
+}
+
+func (s *codexSpend) setModel(u *model.Usage, name string) {
+	if name != "" {
+		s.current = name
+		u.Model = model.Clip(model.OneLine(name), 120)
+	}
+}
+
+func (s *codexSpend) observe(u *model.Usage, total codexTokens, hasTotal bool, last codexTokens, lastTotal int, infoModel string) {
+	if !hasTotal && lastTotal == 0 && last.Input == 0 && last.Output == 0 {
+		return // no call to attribute, including an empty last_token_usage
+	}
+	if hasTotal && total.Input == s.total.Input && total.Output == s.total.Output &&
+		total.Read == s.total.Read && total.Write == s.total.Write {
+		// A replay can supply a previously omitted zero cache count.
+		// Enrich the cache observation without counting another request.
+		if total.Cached && !s.total.Cached && s.requests > 0 {
+			s.total.Cached = true
+			u.Cache = total.cache(int(s.requests), s.misses)
+		}
+		return
+	}
+	// info describes this call. It never becomes an explicit selection.
+	name := s.current
+	if name == "" {
+		name = infoModel
+		u.Model = model.Clip(model.OneLine(name), 120)
+	}
+	if s.pending && s.pendingModel != name {
+		name = "" // the next cumulative delta spans models
+	}
+	s.pending = !hasTotal
+	if !hasTotal {
+		s.pendingModel = name
+		return
+	}
+	// A picker change can precede the next call. Attribute only the
+	// increase since the last distinct cumulative snapshot.
+	d := model.ModelTokens{Model: name, Input: total.uncached() - s.total.uncached(), Output: total.Output - s.total.Output,
+		CacheRead: total.Read - s.total.Read, CacheWrite: total.Write - s.total.Write}
+	if d.Input < 0 || d.Output < 0 || d.CacheRead < 0 || d.CacheWrite < 0 {
+		// A correction spanning models does not identify whose tokens were removed.
+		if len(u.ByModel) != 1 || u.ByModel[0].Model != name {
+			name = ""
+		}
+		u.ByModel = nil
+		d = model.ModelTokens{Model: name, Input: total.uncached(), Output: total.Output, CacheRead: total.Read, CacheWrite: total.Write}
+	}
+	u.ByModel.Add(d)
+	s.total = total
+	s.requests++
+	if last.miss() {
+		s.misses++
+	}
+	// Fresh values each time: snapshots keep the pointers.
+	u.Telemetry = total.telemetry(s.requests)
+	u.Cache = total.cache(int(s.requests), s.misses)
 }
 
 // settle ends an agent's turn, completed or aborted: a question the user
@@ -483,21 +555,35 @@ func codexRecord(prefix []byte) bool {
 	return codexRecordTypes(t0, t1, t2)
 }
 
+// A model can appear in the session header, the turn or the picker.
+// token_count.info supplies a fallback when none of those named a model.
+type codexModelFields struct {
+	Model     string `json:"model"`
+	ModelName string `json:"model_name"`
+}
+
+func (m codexModelFields) name() string {
+	return firstNonEmpty(m.Model, m.ModelName)
+}
+
+func codexModelOf(o object) string {
+	return codexModelFields{str(o["model"]), str(o["model_name"])}.name()
+}
+
 // codexCurrentModel reads the CLI's structured model metadata. A turn_context
 // names the model at the start of a turn; thread_settings_applied reports a
 // picker change immediately, before another turn_context or token_count exists.
 func codexCurrentModel(o object) string {
 	p := obj(o["payload"])
-	var name string
 	switch str(o["type"]) {
 	case "turn_context":
-		name = str(p["model"])
+		return codexModelOf(p)
 	case "event_msg":
 		if str(p["type"]) == "thread_settings_applied" {
-			name = str(obj(p["thread_settings"])["model"])
+			return codexModelOf(obj(p["thread_settings"]))
 		}
 	}
-	return model.Clip(model.OneLine(name), 120)
+	return ""
 }
 
 func codexCurrentEffort(o object) string {
@@ -1581,18 +1667,18 @@ func (w *codexTokensWire) tokens() (codexTokens, bool) {
 	if w == nil || w.InputTokens == nil {
 		return codexTokens{}, false
 	}
-	t := codexTokens{Input: int64(*w.InputTokens)}
+	t := codexTokens{Input: tokenCount(*w.InputTokens)}
 	if w.CachedInputTokens != nil {
-		t.Read = int64(*w.CachedInputTokens)
+		t.Read = tokenCount(*w.CachedInputTokens)
 		t.Cached = true
 	}
 	if w.CacheWriteInputTokens != nil {
-		t.Write = int64(*w.CacheWriteInputTokens)
+		t.Write = tokenCount(*w.CacheWriteInputTokens)
 	}
 	if w.OutputTokens != nil {
-		t.Output = int64(*w.OutputTokens)
+		t.Output = tokenCount(*w.OutputTokens)
 	}
-	return t, true
+	return t.normalized(), true
 }
 
 type codexDurationWire struct {
@@ -1827,7 +1913,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 	case "turn_context":
 		if hasPayload {
 			var tc struct {
-				Model             string `json:"model"`
+				codexModelFields
 				Effort            string `json:"effort"`
 				ReasoningEffort   string `json:"reasoning_effort"`
 				CollaborationMode *struct {
@@ -1839,9 +1925,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			if err := json.Unmarshal(pb, &tc); err != nil {
 				return err
 			}
-			if name := model.Clip(model.OneLine(tc.Model), 120); name != "" {
-				a.Usage.Model = name
-			}
+			f.spend.setModel(&a.Usage, tc.name())
 			collabEffort := ""
 			if tc.CollaborationMode != nil && tc.CollaborationMode.Settings != nil {
 				collabEffort = tc.CollaborationMode.Settings.ReasoningEffort
@@ -1855,7 +1939,10 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		if f.metadataSeen {
 			return nil
 		}
-		var meta codexSessionMetaWire
+		var meta struct {
+			codexSessionMetaWire
+			codexModelFields
+		}
 		if hasPayload {
 			if err := json.Unmarshal(pb, &meta); err != nil {
 				return err
@@ -1868,6 +1955,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		if meta.ID != id {
 			return nil
 		}
+		f.spend.setModel(&a.Usage, meta.name())
 		parent := meta.ParentThreadID
 		if parent == "" {
 			parent = meta.Spawn.ParentThreadID
@@ -1904,7 +1992,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				}
 				if tsb, ok := codexTrimObject(ts.ThreadSettings); ok {
 					var settings struct {
-						Model             string `json:"model"`
+						codexModelFields
 						Effort            string `json:"effort"`
 						ReasoningEffort   string `json:"reasoning_effort"`
 						CollaborationMode *struct {
@@ -1916,9 +2004,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 					if err := json.Unmarshal(tsb, &settings); err != nil {
 						return err
 					}
-					if name := model.Clip(model.OneLine(settings.Model), 120); name != "" {
-						a.Usage.Model = name
-					}
+					f.spend.setModel(&a.Usage, settings.name())
 					collabEffort := ""
 					if settings.CollaborationMode != nil && settings.CollaborationMode.Settings != nil {
 						collabEffort = settings.CollaborationMode.Settings.ReasoningEffort
@@ -2294,11 +2380,13 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		}
 		var (
 			window     *float64
+			infoModel  codexModelFields
 			totalUsage *codexTokensWire
 			lastUsage  *codexTokensWire
 		)
 		if ib, ok := codexTrimObject(tc.Info); ok {
 			var info struct {
+				codexModelFields
 				ModelContextWindow *float64     `json:"model_context_window"`
 				TotalTokenUsage    codexRawJSON `json:"total_token_usage"`
 				LastTokenUsage     codexRawJSON `json:"last_token_usage"`
@@ -2306,7 +2394,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			if err := json.Unmarshal(ib, &info); err != nil {
 				return err
 			}
-			window = info.ModelContextWindow
+			window, infoModel = info.ModelContextWindow, info.codexModelFields
 			if tb, ok := codexTrimObject(info.TotalTokenUsage); ok {
 				var tw codexTokensWire
 				if err := json.Unmarshal(tb, &tw); err != nil {
@@ -2341,23 +2429,19 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				rateLimits = rlObj
 			}
 		}
+		var lastTotal int
 		if lastUsage != nil && lastUsage.TotalTokens != nil {
-			a.Usage.Context = int(*lastUsage.TotalTokens)
+			lastTotal = int(*lastUsage.TotalTokens)
+			a.Usage.Context = lastTotal
 			a.Usage.At = at
 			a.Usage.Source = "codex"
 		}
 		if window != nil {
 			a.Usage.Window = int(*window)
 		}
-		if total, ok := totalUsage.tokens(); ok && total != f.spend.total {
-			f.spend.total = total
-			f.spend.requests++
-			if last, _ := lastUsage.tokens(); last.miss() {
-				f.spend.misses++
-			}
-			a.Usage.Telemetry = total.telemetry(f.spend.requests)
-			a.Usage.Cache = total.cache(int(f.spend.requests), f.spend.misses)
-		}
+		total, ok := totalUsage.tokens()
+		last, _ := lastUsage.tokens()
+		f.spend.observe(&a.Usage, total, ok, last, lastTotal, infoModel.name())
 		if rateLimits != nil {
 			if limits := usage.CodexLimits(rateLimits, at); len(limits) > 0 {
 				a.Usage.Limits = limits
@@ -2661,9 +2745,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	if id == c.rootID && !at.IsZero() && (c.rootAfter.IsZero() || !at.Before(c.rootAfter)) && (f.created.IsZero() || at.Before(f.created)) {
 		f.created = at
 	}
-	if name := codexCurrentModel(o); name != "" {
-		a.Usage.Model = name
-	}
+	f.spend.setModel(&a.Usage, codexCurrentModel(o))
 	if effort := codexCurrentEffort(o); effort != "" {
 		a.Effort = effort
 	}
@@ -2680,6 +2762,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 		if str(p["id"]) != id {
 			return
 		}
+		f.spend.setModel(&a.Usage, codexModelOf(p))
 		parent := str(p["parent_thread_id"])
 		spawn := obj(nested(p["source"], "subagent", "thread_spawn"))
 		if parent == "" {
@@ -2942,24 +3025,18 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 		c.settle(id, a)
 	case "token_count":
 		info := obj(p["info"])
-		if total, ok := nested(info, "last_token_usage", "total_tokens").(float64); ok {
-			a.Usage.Context = int(total)
+		lastTotal, hasLastTotal := nested(info, "last_token_usage", "total_tokens").(float64)
+		if hasLastTotal {
+			a.Usage.Context = int(lastTotal)
 			a.Usage.At = at
 			a.Usage.Source = "codex"
 		}
 		if window, ok := info["model_context_window"].(float64); ok {
 			a.Usage.Window = int(window)
 		}
-		if total, ok := codexTokensOf(info["total_token_usage"]); ok && total != f.spend.total {
-			f.spend.total = total
-			f.spend.requests++
-			if last, _ := codexTokensOf(info["last_token_usage"]); last.miss() {
-				f.spend.misses++
-			}
-			// Fresh values each time: snapshots keep the pointers.
-			a.Usage.Telemetry = total.telemetry(f.spend.requests)
-			a.Usage.Cache = total.cache(int(f.spend.requests), f.spend.misses)
-		}
+		total, ok := codexTokensOf(info["total_token_usage"])
+		last, _ := codexTokensOf(info["last_token_usage"])
+		f.spend.observe(&a.Usage, total, ok, last, int(lastTotal), codexModelOf(info))
 		// Codex reports its account windows natively, no statusLine.
 		if limits := usage.CodexLimits(p["rate_limits"], at); len(limits) > 0 {
 			a.Usage.Limits = limits

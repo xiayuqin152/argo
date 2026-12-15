@@ -73,12 +73,12 @@ type UpstreamStatus struct {
 type upstreamAccum struct {
 	requests int64
 	errors   int
-	sessions map[string]bool
+	sessions map[runSource]bool
 }
 
 type upstreamBurstAccum struct {
 	burst    UpstreamBurst
-	sessions map[string]bool
+	sessions map[runSource]bool
 	latest   time.Time
 }
 
@@ -91,6 +91,14 @@ func upstreamErrorRate(errors int, requests int64) float64 {
 		return 0
 	}
 	return float64(errors) * 100 / (float64(requests) + float64(errors))
+}
+
+func upstreamSession(st *fileState, path string) runSource {
+	id := SessionOf(st.Engine, path)
+	if id == "" {
+		id = path
+	}
+	return runSource{st.Engine, id, st.Home}
 }
 
 // UpstreamStatus aggregates cached native errors without calling a model or
@@ -115,22 +123,10 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 	s.mu.RLock()
 	files, homeSet, scanning := s.files, s.homeSet, s.scanning
 	s.mu.RUnlock()
-	runs := map[string]Run{}
 	var warnings []string
-	if s.opts.Runs != nil {
-		list, err := s.opts.Runs()
-		if err != nil {
-			warnings = append(warnings, "读取 Agent 记录失败，上游错误按目录归属："+err.Error())
-		}
-		for _, r := range list {
-			for _, sid := range r.Sessions {
-				if sid != "" {
-					if _, seen := runs[r.Engine+"\x00"+sid]; !seen {
-						runs[r.Engine+"\x00"+sid] = r
-					}
-				}
-			}
-		}
+	runs, err := s.runsBySource(files)
+	if err != nil {
+		warnings = append(warnings, "读取 Agent 记录失败，上游错误按目录归属："+err.Error())
 	}
 
 	byCLI, byModel, byKind := map[string]*upstreamAccum{}, map[string]*upstreamAccum{}, map[string]*upstreamAccum{}
@@ -146,12 +142,9 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 		if st == nil {
 			continue
 		}
-		run, isRun := runs[st.Engine+"\x00"+SessionOf(st.Engine, path)]
-		home := homeSet[st.Home]
-		session := SessionOf(st.Engine, path)
-		if session == "" {
-			session = path
-		}
+		session := upstreamSession(st, path)
+		run, isRun := runs[session]
+		home := homeSet[homeKey{st.Engine, st.Home}]
 		for _, b := range st.Buckets {
 			if b.Day < firstDay || b.Day > todayDay {
 				continue
@@ -169,7 +162,7 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 			}{{byCLI, cli, b.Requests}, {byModel, model, b.Requests}} {
 				a := item.set[item.name]
 				if a == nil {
-					a = &upstreamAccum{sessions: map[string]bool{}}
+					a = &upstreamAccum{sessions: map[runSource]bool{}}
 					item.set[item.name] = a
 				}
 				a.requests += item.requests
@@ -191,7 +184,7 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 				}{{byCLI, cli}, {byModel, model}, {byKind, e.Kind}} {
 					a := item.set[item.name]
 					if a == nil {
-						a = &upstreamAccum{sessions: map[string]bool{}}
+						a = &upstreamAccum{sessions: map[runSource]bool{}}
 						item.set[item.name] = a
 					}
 					a.errors++
@@ -208,7 +201,7 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 			if !at.Before(now.Add(-burstWindow)) && !at.After(now) {
 				b := bursts[e.Kind]
 				if b == nil {
-					b = &upstreamBurstAccum{burst: UpstreamBurst{Kind: e.Kind, WindowSec: int(burstWindow / time.Second)}, sessions: map[string]bool{}}
+					b = &upstreamBurstAccum{burst: UpstreamBurst{Kind: e.Kind, WindowSec: int(burstWindow / time.Second)}, sessions: map[runSource]bool{}}
 					bursts[e.Kind] = b
 				}
 				b.burst.Errors++
@@ -247,10 +240,7 @@ func (s *Service) upstreamBurst(window time.Duration, minErrors, minSessions int
 		if st == nil || len(st.Errors) == 0 {
 			continue
 		}
-		session := SessionOf(st.Engine, path)
-		if session == "" {
-			session = path
-		}
+		session := upstreamSession(st, path)
 		for _, e := range st.Errors {
 			at := e.At
 			if at.Before(cutoff) || at.After(now) {
@@ -258,7 +248,7 @@ func (s *Service) upstreamBurst(window time.Duration, minErrors, minSessions int
 			}
 			b := bursts[e.Kind]
 			if b == nil {
-				b = &upstreamBurstAccum{burst: UpstreamBurst{Kind: e.Kind, WindowSec: int(window / time.Second)}, sessions: map[string]bool{}}
+				b = &upstreamBurstAccum{burst: UpstreamBurst{Kind: e.Kind, WindowSec: int(window / time.Second)}, sessions: map[runSource]bool{}}
 				bursts[e.Kind] = b
 			}
 			b.burst.Errors++

@@ -41,6 +41,9 @@ type RateEvent struct {
 	At    time.Time
 	Model string
 	CWD   string
+	// CallModel is reported on this call itself. A later transcript-wide
+	// model selection must not be applied to a replay of an earlier call.
+	CallModel string
 	// Key identifies one model call: Claude's message.id (then requestId,
 	// then uuid, the same order as the usage statistics), Codex's
 	// response_id. Codex token_count records have no identity; their Key is
@@ -109,39 +112,31 @@ func (s *RateScanner) Read() ([]RateEvent, error) {
 func rateRelevant(engine string, line []byte) bool {
 	switch engine {
 	case "claude":
-		if len(line) == 0 || line[len(line)-1] != '\n' {
-			topType, subtype, _ := claudeLeadingMeta(line)
-			switch string(topType) {
-			case "", "user", "assistant":
-				return true
-			case "system":
-				return len(subtype) == 0 || string(subtype) == "turn_duration" || string(subtype) == "stop_hook_summary"
-			default:
-				return false
+		partial := len(line) == 0 || line[len(line)-1] != '\n'
+		topType, subtype, _ := claudeLeadingMeta(line)
+		switch string(topType) {
+		case "user":
+			return true
+		case "assistant":
+			return partial || bytes.Contains(line, []byte(`"usage"`))
+		case "system":
+			if len(subtype) != 0 {
+				return string(subtype) == "turn_duration" || string(subtype) == "stop_hook_summary"
 			}
+		case "":
+			// Type can follow the message. Match values independently of
+			// whitespace, then let the typed decoder check the actual keys.
+			if bytes.Contains(line, []byte(`"user"`)) || bytes.Contains(line, []byte(`"usage"`)) && bytes.Contains(line, []byte(`"assistant"`)) {
+				return true
+			}
+		default:
+			return false
 		}
-		return bytes.Contains(line, []byte(`"type":"user"`)) ||
-			bytes.Contains(line, []byte(`"usage"`)) && bytes.Contains(line, []byte(`"assistant"`)) ||
-			bytes.Contains(line, []byte(`"subtype":"turn_duration"`)) ||
-			bytes.Contains(line, []byte(`"subtype":"stop_hook_summary"`))
+		return partial || bytes.Contains(line, []byte(`"turn_duration"`)) || bytes.Contains(line, []byte(`"stop_hook_summary"`))
 	case "codex":
-		head := line
-		if len(head) > 2048 {
-			head = head[:2048]
-		}
-		for _, marker := range codexRateMarkers {
-			if bytes.Contains(head, marker) {
-				return true
-			}
-		}
+		return codexMeterRecord(line, true)
 	}
 	return false
-}
-
-var codexRateMarkers = [][]byte{
-	[]byte(`"token_usage_record"`), []byte(`"token_count"`), []byte(`"turn_context"`),
-	[]byte(`"task_started"`), []byte(`"task_complete"`), []byte(`"turn_aborted"`),
-	[]byte(`"user_message"`), []byte(`_call_output"`),
 }
 
 type claudeRateLine struct {
@@ -193,7 +188,7 @@ func (s *RateScanner) claude(line []byte, out *[]RateEvent) error {
 			s.model = r.Message.Model
 		}
 		*out = append(*out, RateEvent{
-			Kind: RateUsage, At: at, Model: s.model, CWD: s.cwd,
+			Kind: RateUsage, At: at, Model: r.Message.Model, CWD: s.cwd, CallModel: r.Message.Model,
 			Quality:    UsageComponents,
 			Key:        firstString(r.Message.ID, r.RequestID, r.UUID),
 			Input:      numberCount(r.Message.Usage.Input),
@@ -212,34 +207,35 @@ type codexRateLine struct {
 }
 
 type codexRatePayload struct {
-	Type       string      `json:"type"`
-	Model      string      `json:"model"`
-	CWD        string      `json:"cwd"`
-	TurnID     string      `json:"turn_id"`
-	ResponseID string      `json:"response_id"`
-	TTFT       json.Number `json:"time_to_first_token_ms"`
-	Usage      *struct {
-		Input      json.Number `json:"input_tokens"`
-		Output     json.Number `json:"output_tokens"`
-		CacheRead  json.Number `json:"cached_input_tokens"`
-		CacheWrite json.Number `json:"cache_write_input_tokens"`
-		Total      json.Number `json:"total_tokens"`
-	} `json:"usage"`
-	Thread *struct {
+	codexModelContext
+	CWD        string             `json:"cwd"`
+	TurnID     string             `json:"turn_id"`
+	ResponseID string             `json:"response_id"`
+	TTFT       json.Number        `json:"time_to_first_token_ms"`
+	Usage      *codexUsageNumbers `json:"usage"`
+	Thread     *struct {
 		Total json.Number `json:"total_tokens"`
 	} `json:"thread_token_usage"`
 	Info *struct {
-		Last *struct {
-			Input      json.Number `json:"input_tokens"`
-			Output     json.Number `json:"output_tokens"`
-			CacheRead  json.Number `json:"cached_input_tokens"`
-			CacheWrite json.Number `json:"cache_write_input_tokens"`
-			Total      json.Number `json:"total_tokens"`
-		} `json:"last_token_usage"`
+		codexModelFields
+		Last  *codexUsageNumbers `json:"last_token_usage"`
 		Total *struct {
 			Total json.Number `json:"total_tokens"`
 		} `json:"total_token_usage"`
 	} `json:"info"`
+}
+
+// HasCodexModelContext identifies where a recent-tail read can start.
+// Ignore incidental model fields in tool payloads and effort-only pickers.
+func HasCodexModelContext(line []byte) bool {
+	if !bytes.Contains(line, []byte(`"model`)) {
+		return false
+	}
+	var r struct {
+		Type    string            `json:"type"`
+		Payload codexModelContext `json:"payload"`
+	}
+	return json.Unmarshal(line, &r) == nil && r.Payload.declaredModel(r.Type) != ""
 }
 
 func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
@@ -247,40 +243,33 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 	if err := json.Unmarshal(line, &r); err != nil {
 		return err
 	}
-	at := when(r.Timestamp)
-	if at.IsZero() {
-		return nil
-	}
 	var p codexRatePayload
 	if len(r.Payload) > 0 {
 		if err := json.Unmarshal(r.Payload, &p); err != nil {
 			return err
 		}
 	}
+	if name := p.declaredModel(r.Type); name != "" {
+		s.model = name
+	}
+	if (r.Type == "session_meta" || r.Type == "turn_context") && p.CWD != "" {
+		s.cwd = p.CWD
+	}
+	at := when(r.Timestamp)
+	if at.IsZero() {
+		return nil
+	}
 	ev := func(kind RateKind) RateEvent {
 		return RateEvent{Kind: kind, At: at, Model: s.model, CWD: s.cwd, Turn: p.TurnID}
 	}
 	switch r.Type {
-	case "session_meta":
-		if p.CWD != "" {
-			s.cwd = p.CWD
-		}
-	case "turn_context":
-		if p.CWD != "" {
-			s.cwd = p.CWD
-		}
-		if p.Model != "" {
-			s.model = p.Model
-		}
 	case "token_usage_record":
 		if p.Usage == nil {
 			return nil
 		}
 		e := ev(RateUsage)
 		e.Key = p.ResponseID
-		e.Input, e.Output = numberCount(p.Usage.Input), numberCount(p.Usage.Output)
-		e.CacheRead, e.CacheWrite = numberCount(p.Usage.CacheRead), numberCount(p.Usage.CacheWrite)
-		e.Input, e.CacheRead, e.CacheWrite, e.Quality = normalizeCodexInput(e.Input, e.Output, e.CacheRead, e.CacheWrite, numberCount(p.Usage.Total))
+		e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Quality = p.Usage.counters()
 		if p.Thread != nil {
 			e.Total = numberCount(p.Thread.Total)
 		}
@@ -300,9 +289,9 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 				return nil
 			}
 			e := ev(RateUsage)
-			e.Input, e.Output = numberCount(p.Info.Last.Input), numberCount(p.Info.Last.Output)
-			e.CacheRead, e.CacheWrite = numberCount(p.Info.Last.CacheRead), numberCount(p.Info.Last.CacheWrite)
-			e.Input, e.CacheRead, e.CacheWrite, e.Quality = normalizeCodexInput(e.Input, e.Output, e.CacheRead, e.CacheWrite, numberCount(p.Info.Last.Total))
+			e.CallModel = p.Info.name()
+			e.Model = firstString(e.Model, e.CallModel)
+			e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Quality = p.Info.Last.counters()
 			e.Total = numberCount(p.Info.Total.Total)
 			if e.Total == 0 {
 				return nil

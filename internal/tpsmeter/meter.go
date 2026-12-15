@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -46,11 +45,17 @@ const (
 	futureSlack = 5 * time.Second
 )
 
+// A native ID is scoped to its engine. A provisional Codex total is scoped
+// to its transcript until a response ID arrives.
+type requestKey struct {
+	scope, id string
+	total     int64
+}
+
 // Request is one model call.
 type Request struct {
-	Key    string
+	key    requestKey
 	Source string // transcript path
-	CLI    string
 	Model  string
 	CWD    string
 	Start  time.Time
@@ -71,43 +76,59 @@ type Request struct {
 	// TTFTKnown: Start was moved past the first token (Codex reports the
 	// turn's time to first token for its first call).
 	TTFTKnown bool
+
+	// Only the first transcript's request enters the aggregates. A fork
+	// keeps its own timings and counters in case that transcript goes away.
+	copies []*Request
+}
+
+func (r *Request) from(src string) *Request {
+	if r == nil || r.Source == src {
+		return r
+	}
+	for _, c := range r.copies {
+		if c.Source == src {
+			return c
+		}
+	}
+	return nil
 }
 
 type pending struct {
 	start      time.Time
 	model, cwd string
+	call       *Request // set once a line identifies this unfinished call
 }
 
 type source struct {
-	cli      string
-	dispatch time.Time // the latest point after which the CLI waits for the model
-	open     *pending  // the call being waited for, if any
-	// turns maps a Codex turn whose start was seen to its first call's key
-	// ("" until that call arrives). Only that call gets the turn's TTFT.
-	turns map[string]string
+	cli          string
+	dispatch     time.Time // the latest point after which the CLI waits for the model
+	dispatchCall *Request  // the usage that set dispatch, if any
+	open         *pending  // the call being waited for, if any
+	// The first call keeps its TTFT when a later event gives it a response id.
+	turns map[string]*Request
+	// Codex thread totals are meaningful only within this transcript.
+	totals map[int64]*Request
 }
 
 // Meter holds the model calls of the last Retention. It is not safe for
 // concurrent use; Service serializes access.
 type Meter struct {
-	requests map[string]*Request
-	// aliases maps a Codex call's thread total ("total:<source>:<n>") to its
-	// key, so token_usage_record and token_count count one call once.
-	aliases map[string]string
-	sources map[string]*source
+	requests map[requestKey]*Request
+	sources  map[string]*source
 }
 
 // NewMeter returns an empty meter.
 func NewMeter() *Meter {
-	return &Meter{requests: map[string]*Request{}, aliases: map[string]string{}, sources: map[string]*source{}}
+	return &Meter{requests: map[requestKey]*Request{}, sources: map[string]*source{}}
 }
 
 // Apply feeds one transcript's new events, in file order. now clamps record
 // times written by a clock ahead of this one.
-func (m *Meter) Apply(src, cli string, events []providers.RateEvent, now time.Time) {
+func (m *Meter) Apply(src, engine, cli string, events []providers.RateEvent, now time.Time) {
 	st := m.sources[src]
 	if st == nil {
-		st = &source{cli: cli, turns: map[string]string{}}
+		st = &source{cli: cli, turns: map[string]*Request{}}
 		m.sources[src] = st
 	}
 	for _, ev := range events {
@@ -117,17 +138,17 @@ func (m *Meter) Apply(src, cli string, events []providers.RateEvent, now time.Ti
 		}
 		switch ev.Kind {
 		case providers.RateDispatch:
-			st.dispatch = at
+			st.dispatch, st.dispatchCall = at, nil
 			st.open = &pending{start: at, model: ev.Model, cwd: ev.CWD}
 			if ev.Turn != "" {
-				st.turns[ev.Turn] = ""
+				st.turns[ev.Turn] = nil
 			}
 		case providers.RateTurnEnd:
-			st.open = nil
+			st.open, st.dispatchCall = nil, nil
 			if ev.Turn == "" {
 				continue
 			}
-			if r := m.requests[st.turns[ev.Turn]]; r != nil && ev.TTFT > 0 && r.Source == src {
+			if r := st.turns[ev.Turn]; r != nil && ev.TTFT > 0 {
 				// The native first-token time is a measurement of the call
 				// even when its start had to be estimated, so the usage
 				// series keeps it either way.
@@ -140,53 +161,60 @@ func (m *Meter) Apply(src, cli string, events []providers.RateEvent, now time.Ti
 			}
 			delete(st.turns, ev.Turn)
 		case providers.RateUsage:
-			m.usage(src, st, ev, at, now)
+			m.usage(src, engine, st, ev, at)
 		}
 	}
 }
 
-func (m *Meter) usage(src string, st *source, ev providers.RateEvent, at, now time.Time) {
-	key, alias := ev.Key, ""
+func (m *Meter) add(r *Request) {
+	if first := m.requests[r.key]; first != nil {
+		first.copies = append(first.copies, r)
+	} else {
+		m.requests[r.key] = r
+	}
+}
+
+func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at time.Time) {
+	key := requestKey{scope: engine, id: ev.Key}
+	assignedID := false
 	if ev.Total > 0 {
-		alias = "total:" + src + ":" + strconv.FormatInt(ev.Total, 10)
-	}
-	if known, ok := m.aliases[alias]; ok && alias != "" {
-		if key == "" {
-			// Repeated token_count snapshots add no call. A more detailed
-			// snapshot can still refine the existing call's accounting.
-			if r := m.requests[known]; r == nil || ev.Quality <= r.usageQuality {
-				return
-			}
-			key = known
-		}
-		if known != key {
-			// token_count arrived before its token_usage_record: the call
-			// keeps its record and takes the response id.
-			if r := m.requests[known]; r != nil && m.requests[key] == nil {
-				delete(m.requests, known)
-				r.Key = key
-				m.requests[key] = r
+		known := st.totals[ev.Total]
+		switch {
+		case ev.Key == "" && known != nil:
+			key = known.key
+		case ev.Key == "":
+			key = requestKey{scope: src, total: ev.Total}
+		case known != nil && known.key.id == "":
+			// A provisional call takes its response id even when another
+			// transcript owns that id. Turn and pending references stay valid.
+			delete(m.requests, known.key)
+			known.key, assignedID = key, true
+			if m.requests[key].from(src) == nil {
+				m.add(known)
 			}
 		}
 	}
-	if key == "" {
-		key = alias
-	}
-	if key == "" {
+	if key.id == "" && key.total == 0 {
 		return
 	}
-	if alias != "" {
-		m.aliases[alias] = key
-	}
-	r := m.requests[key]
-	switch {
-	case r != nil && r.Source != src:
-		// Another transcript owns this call (a fork or resume copied it):
-		// count it there, but this transcript is no longer waiting.
-	case r != nil:
-		if ev.Quality < r.usageQuality {
+	r := m.requests[key].from(src)
+	newCall := r == nil
+	if !newCall {
+		// A second record can identify the model without refining the
+		// counters. A repeated token_count must not move the end time
+		// or clear a later dispatch.
+		if r.Model == "" && ev.CallModel != "" {
+			r.Model = ev.CallModel
+			if st.open != nil && st.open.call == r {
+				st.open.model = r.Model
+			}
+		}
+		if ev.Quality < r.usageQuality || ev.Key == "" && ev.Quality == r.usageQuality {
 			return
 		}
+		// The first response can refine a provisional completion. A replay,
+		// especially after the next dispatch, cannot extend a finished call.
+		refinesTime := engine != "codex" || st.dispatchCall == r && (assignedID || ev.Quality > r.usageQuality || ev.Output > r.Output)
 		if ev.Quality > r.usageQuality {
 			// Replace estimated input with reported components; max would
 			// retain the estimate and add the newly known output/cache again.
@@ -201,17 +229,14 @@ func (m *Meter) usage(src string, st *source, ev providers.RateEvent, at, now ti
 			r.CacheRead = max(r.CacheRead, ev.CacheRead)
 			r.CacheWrite = max(r.CacheWrite, ev.CacheWrite)
 		}
-		if at.After(r.End) {
+		if refinesTime && at.After(r.End) {
 			r.End = at
 		}
-		if ev.Model != "" {
-			r.Model = ev.Model
-		}
-		if r.StartEstimated {
+		if r.StartEstimated && refinesTime {
 			r.Start = m.estimateStart(r)
 		}
-	default:
-		r = &Request{Key: key, Source: src, CLI: st.cli, Model: ev.Model, CWD: ev.CWD, End: at,
+	} else {
+		r = &Request{key: key, Source: src, Model: ev.Model, CWD: ev.CWD, End: at,
 			Output: ev.Output, Input: ev.Input, CacheRead: ev.CacheRead, CacheWrite: ev.CacheWrite,
 			usageQuality: ev.Quality}
 		if d := st.dispatch; d.IsZero() || d.After(at) || at.Sub(d) > maxGap {
@@ -220,19 +245,29 @@ func (m *Meter) usage(src string, st *source, ev providers.RateEvent, at, now ti
 		} else {
 			r.Start = d
 		}
-		m.requests[key] = r
-		if first, ok := st.turns[ev.Turn]; ok && ev.Turn != "" && first == "" {
-			st.turns[ev.Turn] = key
+		m.add(r)
+		if first, ok := st.turns[ev.Turn]; ok && first == nil {
+			st.turns[ev.Turn] = r
 		}
+	}
+	if ev.Total > 0 {
+		if st.totals == nil {
+			st.totals = make(map[int64]*Request)
+		}
+		st.totals[ev.Total] = r
+	}
+	// An older call can be refined without changing the current dispatch.
+	if !newCall && st.dispatchCall != r {
+		return
 	}
 	if r.Output > 0 {
 		st.open = nil
 	} else {
 		// Lines with no output yet: the call is still being generated.
-		st.open = &pending{start: r.Start, model: r.Model, cwd: r.CWD}
+		st.open = &pending{start: r.Start, model: r.Model, cwd: r.CWD, call: r}
 	}
 	// The next call of this transcript starts no earlier than this line.
-	st.dispatch = at
+	st.dispatch, st.dispatchCall = r.End, r
 }
 
 func (m *Meter) estimateStart(r *Request) time.Time {
@@ -364,39 +399,50 @@ func (st modelStats) cap(model string) time.Duration {
 	return estimateCap
 }
 
-// Drop forgets one transcript's calls and state (the file was truncated or
-// replaced and is read again).
-func (m *Meter) Drop(src string) {
+func (m *Meter) removeRequests(remove func(*Request) bool) {
 	for key, r := range m.requests {
-		if r.Source == src {
+		r.copies = slices.DeleteFunc(r.copies, remove)
+		if !remove(r) {
+			continue
+		}
+		if len(r.copies) == 0 {
 			delete(m.requests, key)
+		} else {
+			next := r.copies[0]
+			next.copies = slices.Delete(r.copies, 0, 1)
+			m.requests[key] = next
 		}
 	}
-	prefix := "total:" + src + ":"
-	for alias := range m.aliases {
-		if strings.HasPrefix(alias, prefix) {
-			delete(m.aliases, alias)
-		}
+}
+
+// Drop removes all retired transcripts in one pass, promoting surviving copies.
+func (m *Meter) Drop(sources ...string) {
+	for _, src := range sources {
+		delete(m.sources, src)
 	}
-	delete(m.sources, src)
+	m.removeRequests(func(r *Request) bool { return m.sources[r.Source] == nil })
 }
 
 // Prune forgets calls that completed before now − Retention.
 func (m *Meter) Prune(now time.Time) {
 	cutoff := now.Add(-Retention)
-	for key, r := range m.requests {
-		if r.End.Before(cutoff) {
-			delete(m.requests, key)
-		}
-	}
-	for alias, key := range m.aliases {
-		if m.requests[key] == nil {
-			delete(m.aliases, alias)
-		}
-	}
+	m.removeRequests(func(r *Request) bool { return r.End.Before(cutoff) })
 	for _, st := range m.sources {
+		for total, r := range st.totals {
+			if r.End.Before(cutoff) {
+				delete(st.totals, total)
+			}
+		}
+		for turn, r := range st.turns {
+			if r != nil && r.End.Before(cutoff) {
+				delete(st.turns, turn)
+			}
+		}
 		if st.open != nil && now.Sub(st.open.start) > stallMax {
 			st.open = nil
+		}
+		if st.dispatchCall != nil && st.dispatchCall.End.Before(cutoff) {
+			st.dispatchCall = nil
 		}
 	}
 }
@@ -495,10 +541,17 @@ type runningCall struct {
 	src, cli string
 }
 
+// A copied zero-output line is still pending on its source, but contributes
+// an estimate only while that source owns the request.
+func (m *Meter) active(p *pending, now time.Time) bool {
+	return p != nil && !p.start.After(now) && now.Sub(p.start) <= stallMax &&
+		(p.call == nil || m.requests[p.call.key] == p.call)
+}
+
 // hasOpen reports whether any transcript has an unfinished call within stallMax.
 func (m *Meter) hasOpen(now time.Time) bool {
 	for _, st := range m.sources {
-		if p := st.open; p != nil && !p.start.After(now) && now.Sub(p.start) <= stallMax {
+		if m.active(st.open, now) {
 			return true
 		}
 	}
@@ -511,7 +564,7 @@ func (m *Meter) runningWith(now time.Time, stats modelStats) []runningCall {
 	var out []runningCall
 	for src, st := range m.sources {
 		p := st.open
-		if p == nil || p.start.After(now) || now.Sub(p.start) > stallMax {
+		if !m.active(p, now) {
 			continue
 		}
 		if now.Sub(p.start) <= stats.cap(p.model) {
@@ -537,7 +590,7 @@ func (m *Meter) stalled(now time.Time, stats modelStats) (int, float64) {
 	n, after := 0, 0.0
 	for _, st := range m.sources {
 		p := st.open
-		if p == nil || p.start.After(now) || now.Sub(p.start) > stallMax {
+		if !m.active(p, now) {
 			continue
 		}
 		limit := stats.cap(p.model)
@@ -774,10 +827,11 @@ func (m *Meter) history(from, now time.Time, step time.Duration, dim Dimension, 
 	}
 
 	for _, r := range m.requests {
+		cli := m.sources[r.Source].cli
 		if !r.End.Before(start) && !r.Start.After(end) {
 			var line []float64
 			if dim != DimNone {
-				id := lineOf(dim, agents, r.Source, r.CLI, r.Model, r.CWD)
+				id := lineOf(dim, agents, r.Source, cli, r.Model, r.CWD)
 				if line = lines[id]; line == nil {
 					line = make([]float64, n)
 					lines[id] = line
@@ -804,7 +858,7 @@ func (m *Meter) history(from, now time.Time, step time.Duration, dim Dimension, 
 				model.add(i, r)
 			}
 			if !r.StartEstimated && r.Output > 0 && r.End.After(r.Start) {
-				k := [2]string{r.CLI, r.Model}
+				k := [2]string{cli, r.Model}
 				g := speedGroups[k]
 				if g == nil {
 					g = &speedGroup{allTTFT: true}

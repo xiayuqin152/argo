@@ -972,6 +972,8 @@ type Usage struct {
 	CompactionNote string
 	At             time.Time
 	Telemetry      *TelemetryUsage // session OTLP accounting, separate from context tokens
+	// ByModel is the matching billing breakdown, private to the server.
+	ByModel UsageByModel `json:"-"`
 	// Cache is the session's prompt-cache health from Claude Code's
 	// statusLine or Codex's token_count totals; nil without either.
 	Cache *PromptCache
@@ -1226,6 +1228,7 @@ func (a Agent) Clone() Agent {
 		}
 		a.Background = background
 	}
+	a.Usage.ByModel = slices.Clone(a.Usage.ByModel)
 	a.Entries = slices.Clone(a.Entries)
 	a.UserTurns = slices.Clone(a.UserTurns)
 	for i := range a.Entries {
