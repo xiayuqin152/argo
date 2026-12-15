@@ -1136,6 +1136,11 @@ func resumeHomeError(spec TaskSpec, currentHome, currentSource string) error {
 // StartTaskSpec records a task and starts its runner in the background,
 // detached from the caller's terminal and process group.
 func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
+	return startTaskSpec(spec, executable, nil)
+}
+
+// Only send/answer supplies an original execution for review-note delivery.
+func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, error) {
 	// Refuse a forbidden caller before creating worktrees or other launch
 	// resources. Recheck under the queue lock before recording the task.
 	callers, err := ListTasks()
@@ -1206,7 +1211,8 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 	if err := CheckTaskTeam(spec.Team); err != nil {
 		return TaskMeta{}, err
 	}
-	if strings.TrimSpace(spec.Prompt) == "" {
+	// A manual continuation can also carry the pending review as its prompt.
+	if send == nil && strings.TrimSpace(spec.Prompt) == "" {
 		return TaskMeta{}, errors.New("the task needs a prompt")
 	}
 	if len(spec.WithMeta) == 0 && len(spec.With) > 0 {
@@ -1343,6 +1349,22 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 	// clock: it is the host's, not this task's startup (StartTimeout).
 	scopeProbe()
 	now := time.Now().UTC()
+	var review *reviewDelivery
+	if send != nil {
+		// Reuse the caller snapshot. A newer round appearing before
+		// publication will be rejected by the successor check below.
+		review, err = pendingReviewNotes(*send, callers)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		if review != nil {
+			now = review.created
+			spec.Prompt = review.prefix + spec.Prompt
+		}
+		if strings.TrimSpace(spec.Prompt) == "" {
+			return TaskMeta{}, errors.New("the task needs a prompt")
+		}
+	}
 	t := TaskMeta{
 		Name:        model.Clip(model.OneLine(firstNonEmpty(spec.Name, promptTitle(spec.Prompt))), 40),
 		CLI:         p.Command,
@@ -1510,6 +1532,11 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 		// already be running.
 		if fresh, err := ReadTask(t.ID); err == nil {
 			t = fresh
+		}
+	}
+	if review != nil {
+		if err := review.markSent(t); err != nil {
+			return t, fmt.Errorf("已创建执行 %s，审查意见已附至 %s，写入审查记录失败：%w", t.ID, review.carrier, err)
 		}
 	}
 	return t, nil
@@ -1771,28 +1798,15 @@ func sendTaskNamed(id, text, question, roundName, executable string, force bool)
 	if _, err := recordedTaskProfile(orig); err != nil {
 		return TaskMeta{}, err
 	}
-	// Review notes given with `task review --notes` go with the next send,
-	// once (UT-09).
-	family := FamilyID(orig)
-	notes, review, err := pendingReviewNotes(family)
-	if err != nil {
-		return TaskMeta{}, err
-	}
-	t, err := StartTaskSpec(TaskSpec{
+	return startTaskSpec(TaskSpec{
 		CLI: orig.Profile, Role: orig.Role, Model: orig.Model, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
-		Prompt: notes + text, Run: orig.Run, Prev: orig.ID, SessionID: orig.SessionID, Resume: true, Origin: orig.Origin,
+		Prompt: text, Run: orig.Run, Prev: orig.ID, SessionID: orig.SessionID, Resume: true, Origin: orig.Origin,
 		TaskID: firstNonEmpty(orig.TaskID, orig.ID), NativeHome: orig.NativeHome, HomeSource: orig.HomeSource,
 		ReuseWorktree: orig.Worktree, InReplyTo: question, AddDirs: orig.AddDirs,
 		// A continuation the user or lead asks for renews the budget.
 		AutoLimit: orig.AutoLimit, AutoLeft: orig.AutoLimit, Team: orig.Team, Check: orig.CheckSpec, Priority: firstNonEmpty(orig.Priority, "normal"),
 		ForceShared: orig.ForceShared || force,
-	}, executable)
-	if err == nil && notes != "" {
-		if mark := markReviewNotesSent(family, review.Notes.SHA256, t.ID); mark != nil {
-			return t, fmt.Errorf("已发送（带审查意见），但记录「已附上」失败，下一次 send 会再附一次：%w", mark)
-		}
-	}
-	return t, err
+	}, executable, &orig)
 }
 
 // AgainTask dispatches an existing task's prompt once more, by default on

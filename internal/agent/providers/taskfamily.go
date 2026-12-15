@@ -46,6 +46,18 @@ func TaskFamilies(tasks []TaskMeta) map[string][]TaskMeta {
 	return out
 }
 
+// familyRounds projects just the requested family from an existing snapshot.
+func familyRounds(tasks []TaskMeta, family string) []TaskMeta {
+	var rounds []TaskMeta
+	for i := range tasks {
+		if FamilyID(tasks[i]) == family {
+			rounds = append(rounds, tasks[i])
+		}
+	}
+	sortRounds(rounds)
+	return rounds
+}
+
 // TaskRef names one execution: ID exactly, or the latest round of the family
 // Family, or of the family whose first or latest round is called Name among
 // the tasks of Run (empty Run: the tasks started without a leader run).
@@ -125,7 +137,7 @@ func ResolveTaskRef(ref TaskRef) (TaskMeta, error) {
 // latestRoundHint tells a sender that id is not the latest round of its
 // family, and which execution is.
 func latestRoundHint(tasks []TaskMeta, orig TaskMeta) string {
-	rounds := TaskFamilies(tasks)[FamilyID(orig)]
+	rounds := familyRounds(tasks, FamilyID(orig))
 	if len(rounds) == 0 {
 		return ""
 	}

@@ -17,7 +17,7 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	root := sessionRoot(t, e, "history")
 	ws := e.workspace(root)
 	outside := sessionRoot(t, e, "elsewhere")
@@ -32,6 +32,9 @@ func TestWorkspaceTaskHistory(t *testing.T) {
 	for i := 0; i < 51; i++ {
 		save(fmt.Sprintf("row-%02d", i), "", root, "正常", 3)
 	}
+	// A damaged family review must not hide an execution from history
+	// or count as unreadable task metadata.
+	write(t, filepath.Join(mustTasksDir(t), "row-00", "review.json"), "{")
 	bad := filepath.Join(mustTasksDir(t), "bad", "meta.json")
 	defer os.Remove(bad)
 	write(t, bad, `{"id":"other"}`)
