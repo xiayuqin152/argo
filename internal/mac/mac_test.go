@@ -757,6 +757,61 @@ func TestReadWriteFileInChunks(t *testing.T) {
 	}
 }
 
+func TestReadFileChunkConsistency(t *testing.T) {
+	chunk := func(data string, size int, version string) *Reply {
+		result := map[string]any{"data": base64.StdEncoding.EncodeToString([]byte(data)), "size": size}
+		if version != "" {
+			result["version"] = version
+		}
+		raw, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &Reply{Result: raw}
+	}
+	first := chunk("AA", 4, "v1")
+	legacy := chunk("AA", 4, "")
+	for _, tc := range []struct {
+		name        string
+		first, next *Reply
+		want        string
+	}{
+		{"stable", first, &Reply{Result: json.RawMessage(`{"data":"QkM=","size":4,"version":"v1","offset":2}`)}, "AABC"},
+		{"legacy", legacy, chunk("BC", 4, ""), "AABC"},
+		{"same-size replacement", first, chunk("BB", 4, "v2"), ""},
+		{"version lost", first, chunk("BB", 4, ""), ""},
+		{"version appeared", legacy, chunk("BB", 4, "v2"), ""},
+		{"shrank", legacy, chunk("B", 3, ""), ""},
+		{"grew", legacy, chunk("BC", 5, ""), ""},
+		{"no progress", first, chunk("", 4, "v1"), ""},
+		{"past end", first, chunk("BCD", 4, "v1"), ""},
+		{"repeated offset", first, &Reply{Result: json.RawMessage(`{"data":"QUE=","size":4,"version":"v1","offset":0}`)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := func(_ context.Context, op string, args map[string]any) (*Reply, error) {
+				if op != "fs.read" {
+					t.Fatalf("unexpected request: %s %v", op, args)
+				}
+				if args["offset"] == 0 && args["length"] == MaxChunk {
+					return tc.first, nil
+				}
+				if args["offset"] != 2 || args["length"] != 2 {
+					t.Fatalf("unexpected remaining range: %v", args)
+				}
+				return tc.next, nil
+			}
+			got, err := ReadFile(context.Background(), call, "~/file")
+			if tc.want == "" {
+				if got != nil || control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "重试") {
+					t.Fatalf("expected retry without data, got %q, %v", got, err)
+				}
+			} else if err != nil || string(got) != tc.want {
+				t.Fatalf("got %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestReadFileRefusesOversize(t *testing.T) {
 	e := newEnv(t)
 	e.host(func(r request) map[string]any {

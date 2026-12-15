@@ -43,6 +43,14 @@ type pendingCall struct {
 	replies  chan hostReply
 	overflow chan struct{}
 	once     sync.Once
+	// Only a run can be blocked in control.Emit while the host ends the call.
+	cancelOutput context.CancelFunc
+}
+
+func (p *pendingCall) interruptOutput() {
+	if p.cancelOutput != nil {
+		p.cancelOutput()
+	}
 }
 
 type hostReply struct {
@@ -176,6 +184,9 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		h.host = nil
 	}
 	close(hs.done)
+	for _, p := range hs.pending {
+		p.interruptOutput()
+	}
 	h.mu.Unlock()
 	conn.Close(websocket.StatusNormalClosure, "")
 	if current {
@@ -222,8 +233,12 @@ func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
 		if pending != nil {
 			select {
 			case pending.replies <- m.hostReply:
+				if !m.output && (m.Error != "" || m.Code != "") {
+					pending.interruptOutput()
+				}
 			default:
 				pending.once.Do(func() { close(pending.overflow) })
+				pending.interruptOutput()
 			}
 		}
 	case "channel-stats":
@@ -260,6 +275,8 @@ func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
 
 // call sends one request to the host and waits for its reply.
 func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller Caller, timeout time.Duration) (*Reply, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	h.mu.Lock()
 	hs := h.host
 	if hs == nil {
@@ -269,7 +286,10 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 	h.nextID++
 	id := h.nextID
 	pending := &pendingCall{replies: make(chan hostReply, 4), overflow: make(chan struct{})}
-	ch := pending.replies
+	outputCtx := ctx
+	if op == "run" {
+		outputCtx, pending.cancelOutput = context.WithCancel(ctx)
+	}
 	hs.pending[id] = pending
 	h.mu.Unlock()
 	defer func() {
@@ -278,8 +298,6 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 		h.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -293,13 +311,24 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 		case <-pending.overflow:
 			cancelHost()
 			return nil, failed("Mac 工具输出超过接收窗口，已取消")
-		case rep := <-ch:
+		case rep := <-pending.replies:
 			if rep.output || rep.Stream != "" {
+				// Discard queued chunks after interruption. Their sequence can
+				// no longer advance and must not mask the terminal error.
+				if outputCtx.Err() != nil {
+					continue
+				}
 				if op != "run" || rep.Seq != lastSeq+1 || len(rep.Data) > 16<<10 || (rep.Stream != "stdout" && rep.Stream != "stderr") {
 					cancelHost()
 					return nil, failed("Mac 工具输出块或序号无效")
 				}
-				if err := control.Emit(ctx, rep.Stream, rep.Data); err != nil {
+				err := control.Emit(outputCtx, rep.Stream, rep.Data)
+				if outputCtx.Err() != nil {
+					// Read the queued host error, disconnect or cancellation
+					// instead of replacing it with the interrupted ACK wait.
+					continue
+				}
+				if err != nil {
 					cancelHost()
 					return nil, err
 				}
@@ -344,7 +373,7 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 			return nil, &control.Error{Msg: "Mac 客户端在命令执行中断开了连接，请等待重连", Code: control.CodeDisconnected}
 		case <-ctx.Done():
 			// Tell the host to stop working on it (best effort).
-			go hs.send(context.Background(), map[string]any{"type": "cancel", "id": id})
+			cancelHost()
 			if ctx.Err() == context.DeadlineExceeded {
 				return nil, failed("Mac 命令 %s 超时（%s）", op, timeout)
 			}

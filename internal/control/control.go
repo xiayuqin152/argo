@@ -184,10 +184,10 @@ func (t *writeTracker) reset() {
 }
 
 func (t *writeTracker) Write(p []byte) (int, error) {
-	if len(p) > 0 {
+	n, err := t.w.Write(p)
+	if n > 0 {
 		t.written = true
 	}
-	n, err := t.w.Write(p)
 	if err != nil {
 		t.err = err
 	}
@@ -302,7 +302,7 @@ func checkPeerProcess(p peercred.Process) error {
 	return &Error{Msg: fmt.Sprintf("发起连接的进程已退出或无法核实（pid %d），请求被拒绝：请在发起连接的进程里发请求", p.PID), Code: CodeFailed}
 }
 
-func (s *Server) serve(conn *net.UnixConn, peer peercred.Process) {
+func (s *Server) serve(conn net.Conn, peer peercred.Process) {
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
@@ -369,6 +369,9 @@ func (s *Server) serve(conn *net.UnixConn, peer peercred.Process) {
 		emit := emitFunc(func(writeCtx context.Context, chunk Chunk) error {
 			emitMu.Lock()
 			defer emitMu.Unlock()
+			if err := writeCtx.Err(); err != nil {
+				return err
+			}
 			sequence++
 			chunk.Seq = sequence
 			deadline := time.Now().Add(30 * time.Second)
@@ -377,18 +380,29 @@ func (s *Server) serve(conn *net.UnixConn, peer peercred.Process) {
 			}
 			conn.SetWriteDeadline(deadline)
 			var stopWrite func() bool
+			var interrupted chan struct{}
 			if writeCtx.Done() != nil && writeCtx.Done() != ctx.Done() {
-				stopWrite = context.AfterFunc(writeCtx, func() { conn.SetWriteDeadline(time.Now()) })
+				interrupted = make(chan struct{})
+				stopWrite = context.AfterFunc(writeCtx, func() {
+					conn.SetWriteDeadline(time.Now())
+					close(interrupted)
+				})
 			}
 			chunkResp.ID = reqID
 			chunkResp.Chunk = &chunk
 			wt.reset()
 			err := enc.Encode(&chunkResp)
-			if stopWrite != nil {
-				stopWrite()
+			if stopWrite != nil && !stopWrite() {
+				// A late deadline from this chunk must not break the final reply.
+				<-interrupted
 			}
 			conn.SetWriteDeadline(time.Time{})
 			if err != nil {
+				// json.Encoder keeps the first write error. Only a clean
+				// frame boundary permits the host's final error to follow.
+				if !wt.written {
+					enc = json.NewEncoder(&wt)
+				}
 				return err
 			}
 			if ackTimer == nil {
@@ -531,9 +545,19 @@ func Call(ctx context.Context, method string, params, out any) error {
 	return CallStream(ctx, method, params, out, nil)
 }
 
-// CallStream delivers each bounded output chunk before reading the next one.
-// The consumer's speed therefore applies backpressure all the way to the Mac.
+// CallStream acknowledges each chunk only after the consumer returns successfully.
+// Consumers that wait on I/O should use CallStreamContext to observe cancellation.
 func CallStream(ctx context.Context, method string, params, out any, chunk func(Chunk) error) error {
+	if chunk == nil {
+		return CallStreamContext(ctx, method, params, out, nil)
+	}
+	return CallStreamContext(ctx, method, params, out, func(_ context.Context, c Chunk) error { return chunk(c) })
+}
+
+// CallStreamContext passes the consumer a context canceled when the call ends,
+// including when the server stops waiting for an ACK. A blocking consumer must
+// honor that context. The call waits for it to finish before returning.
+func CallStreamContext(ctx context.Context, method string, params, out any, chunk func(context.Context, Chunk) error) error {
 	path, err := SocketPath()
 	if err != nil {
 		return err
@@ -543,9 +567,33 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 	if err != nil {
 		return dialError(err)
 	}
-	defer conn.Close()
+	return callStream(ctx, conn, method, params, out, chunk)
+}
+
+func callStream(ctx context.Context, conn net.Conn, method string, params, out any, chunk func(context.Context, Chunk) error) error {
+	// The server waits for each ACK, but can still send a final error while
+	// output is blocked. Keep reading and let one consumer own all ACKs.
+	var chunks chan Chunk
+	if chunk != nil {
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		chunks = make(chan Chunk)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := consumeChunks(ctx, conn, chunks, chunk); err != nil {
+				cancel(err)
+			}
+		}()
+		defer func() {
+			cancel(nil)
+			close(chunks)
+			<-done
+		}()
+	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
+	defer conn.Close() // interrupt a pending ACK before joining the consumer
 	if deadline, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(deadline)
 	} else {
@@ -554,6 +602,7 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 	run := os.Getenv("LOOM_RUN_ID")
 	terminal := os.Getenv("LOOM_TERMINAL_ID")
 	task := os.Getenv("LOOM_TASK_ID")
+	var err error
 	if params != nil {
 		err = json.NewEncoder(conn).Encode(wireRequestWithParams{
 			ID:       1,
@@ -580,10 +629,9 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(*bufPtr, MaxLine)
 	var resp Response
-	var ackBuf []byte
 	for {
 		if !sc.Scan() {
-			if err := ctx.Err(); err != nil {
+			if err := context.Cause(ctx); err != nil {
 				return err
 			}
 			if err := sc.Err(); err != nil {
@@ -598,23 +646,16 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 		if resp.Chunk == nil {
 			break
 		}
-		if chunk == nil {
+		if chunks == nil {
 			return fmt.Errorf("该命令需要流式输出接收端")
 		}
 		if len(resp.Chunk.Data) > 16<<10 || (resp.Chunk.Stream != "stdout" && resp.Chunk.Stream != "stderr") {
 			return fmt.Errorf("Argo 返回的工具输出块无效")
 		}
-		if err := chunk(*resp.Chunk); err != nil {
-			return err
-		}
-		if ackBuf == nil {
-			ackBuf = make([]byte, 0, 40)
-		}
-		ackBuf = append(ackBuf[:0], `{"streamAck":`...)
-		ackBuf = strconv.AppendInt(ackBuf, resp.Chunk.Seq, 10)
-		ackBuf = append(ackBuf, '}', '\n')
-		if _, err := conn.Write(ackBuf); err != nil {
-			return err
+		select {
+		case chunks <- *resp.Chunk:
+		case <-ctx.Done():
+			return context.Cause(ctx)
 		}
 	}
 	if resp.Error != "" {
@@ -626,6 +667,25 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 	}
 	if out != nil && len(resp.Result) > 0 {
 		return json.Unmarshal(resp.Result, out)
+	}
+	return nil
+}
+
+func consumeChunks(ctx context.Context, conn net.Conn, chunks <-chan Chunk, consume func(context.Context, Chunk) error) error {
+	ackBuf := make([]byte, 0, 40)
+	for c := range chunks {
+		if err := consume(ctx, c); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ackBuf = append(ackBuf[:0], `{"streamAck":`...)
+		ackBuf = strconv.AppendInt(ackBuf, c.Seq, 10)
+		ackBuf = append(ackBuf, '}', '\n')
+		if _, err := conn.Write(ackBuf); err != nil {
+			return err
+		}
 	}
 	return nil
 }

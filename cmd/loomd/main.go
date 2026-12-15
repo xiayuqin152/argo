@@ -168,6 +168,14 @@ func printCLIError(name string, args []string, err error) {
 	if errors.As(err, &ce) && ce.Msg == "" {
 		return
 	}
+	macRun := len(args) >= 2 && args[0] == "mac" && args[1] == "run"
+	printLine := func(line string) {
+		if macRun {
+			printMacRunDiagnostic(line)
+			return
+		}
+		fmt.Fprintln(os.Stderr, line)
+	}
 	if jsonWanted(args) && errors.As(err, &ce) {
 		envelope := map[string]any{"error": ce.Msg, "code": ce.Code}
 		if len(ce.Details) > 0 {
@@ -177,11 +185,14 @@ func printCLIError(name string, args []string, err error) {
 			}
 		}
 		if b, mErr := json.Marshal(envelope); mErr == nil {
-			fmt.Fprintln(os.Stderr, string(b))
+			if macRun {
+				b = macRunErrorJSON(b, ce)
+			}
+			printLine(string(b))
 			return
 		}
 	}
-	fmt.Fprintln(os.Stderr, name+":", model.OneLine(err.Error()))
+	printLine(name + ": " + model.OneLine(err.Error()))
 }
 
 // jsonWanted reports whether the invocation asked for JSON output. It only
