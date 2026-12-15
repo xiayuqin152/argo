@@ -882,6 +882,8 @@ public struct AppUpdateInstallResult: Equatable, Sendable {
 }
 
 public enum AppUpdateInstaller {
+    private static let stagingPrefix = ".argo-update-"
+
     /// K-1: `replaceItemAt` deletes its backup on success unless this option
     /// is present. The backup is then moved to the Trash below.
     public static let replaceOptions: FileManager.ItemReplacementOptions = [
@@ -898,7 +900,7 @@ public enum AppUpdateInstaller {
             throw LoomError.message("Argo 正从 macOS 的临时目录运行，无法原地更新。请先把 Argo 拖进「应用程序」再更新。")
         }
         try ensureWritable(parent, fileManager: fileManager)
-        let staging = parent.appendingPathComponent(".argo-update-" + UUID().uuidString, isDirectory: true)
+        let staging = parent.appendingPathComponent(stagingPrefix + UUID().uuidString, isDirectory: true)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false,
                                         attributes: [.posixPermissions: 0o700])
         defer { try? fileManager.removeItem(at: staging) }
@@ -930,16 +932,21 @@ public enum AppUpdateInstaller {
         }
     }
 
-    /// Removes staging directories a killed update left next to the app. They
-    /// can never be the running bundle (`Bundle.main` is the real path), so
-    /// deleting them at launch is safe. Returns the paths that could not go.
+    /// Removes staging directories left by interrupted updates at launch.
+    /// A staging directory can be empty if the update stopped before copying.
+    /// Returns the paths that could not be removed.
     public static func removeResidualStaging(in directory: URL,
                                              fileManager: FileManager = .default) -> [String] {
         guard let entries = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
             return []
         }
         var failed: [String] = []
-        for entry in entries where entry.lastPathComponent.hasPrefix(".argo-update-") {
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix(stagingPrefix),
+                  UUID(uuidString: String(name.dropFirst(stagingPrefix.count))) != nil,
+                  let attributes = try? fileManager.attributesOfItem(atPath: entry.path),
+                  attributes[.type] as? FileAttributeType == .typeDirectory else { continue }
             do { try fileManager.removeItem(at: entry) }
             catch { failed.append(entry.path) }
         }

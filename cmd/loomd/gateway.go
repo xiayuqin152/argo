@@ -131,16 +131,26 @@ func pairCommand(args []string) error {
 	return pairWithControl(args, control.Call)
 }
 
+// Validate before setup installs anything or pair starts a daemon.
+func pairTransportFlag(f *flag.FlagSet) *string {
+	transport := "direct"
+	f.Func("transport", "gateway transport: direct or tailcat", func(value string) error {
+		if value != "direct" && value != "tailcat" {
+			return errors.New("transport must be direct or tailcat")
+		}
+		transport = value
+		return nil
+	})
+	return &transport
+}
+
 func pairWithControl(args []string, call controlCall) error {
 	f := flag.NewFlagSet("argo pair", flag.ContinueOnError)
 	host := f.String("host", "", "address the Mac should dial (default: this machine's address on its default route)")
-	transport := f.String("transport", "direct", "gateway transport: direct or tailcat")
+	transport := pairTransportFlag(f)
 	noQR := f.Bool("no-qr", false, "do not print the QR code")
 	if err := parseCommand(f, args); err != nil {
 		return err
-	}
-	if *transport != "direct" && *transport != "tailcat" {
-		return usageError(errors.New("transport must be direct or tailcat"))
 	}
 	if f.NArg() > 0 {
 		return usageError(errors.New("usage: argo pair [--transport direct|tailcat] [--host ADDR] [--no-qr]"))

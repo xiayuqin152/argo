@@ -10,8 +10,8 @@
 # Linux defaults:
 #   Apple Silicon arm64, Swift 6.2.4, macOS SDK 26.2
 #   rcodesign=$HOME/.local/share/argo-build/bin/rcodesign (pinned download)
-# The app carries both Linux argo daemons and one Darwin local argo (no
-# Tailcat). Local mode intentionally has no embedded VS Code (D39).
+# The app carries its own Darwin runtime. The remote Linux release is built
+# separately. Local mode intentionally has no embedded VS Code (D39).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -134,15 +134,18 @@ cleanup_build() {
 }
 trap cleanup_build EXIT
 
-setup_darwin_pem_keychain() {
-	pem="$1"
+validate_sign_pem() {
+	local pem="$1"
 	if [ ! -s "$pem" ]; then
 		echo "错误：LOOM_SIGN_PEM 文件不存在或为空：${pem}" >&2
 		exit 1
 	fi
 	grep -q 'BEGIN CERTIFICATE' "$pem" || { echo "错误：LOOM_SIGN_PEM 缺少证书：${pem}" >&2; exit 1; }
 	grep -q 'BEGIN.*PRIVATE KEY' "$pem" || { echo "错误：LOOM_SIGN_PEM 缺少私钥：${pem}" >&2; exit 1; }
+}
 
+setup_darwin_pem_keychain() {
+	local pem="$1"
 	ephemeral_keychain_dir="$(mktemp -d "${TMPDIR:-/tmp}/argo-sign.XXXXXXXX")"
 	chmod 700 "$ephemeral_keychain_dir"
 	ephemeral_keychain="$ephemeral_keychain_dir/build.keychain-db"
@@ -306,6 +309,10 @@ ensure_linux_identity() {
 	grep -q 'BEGIN PRIVATE KEY' "$linux_identity" || { echo "签名身份缺少私钥" >&2; exit 1; }
 }
 
+if [ "$signing" = local ] && [ -n "${LOOM_SIGN_PEM:-}" ]; then
+	validate_sign_pem "$LOOM_SIGN_PEM"
+fi
+
 if [ "$host_os" = Darwin ]; then
 	LOOM_HOST=darwin
 	tools=(swift codesign hdiutil ditto shasum file lipo plutil python3)
@@ -343,6 +350,9 @@ else
 	if [ "$signing" = adhoc ]; then
 		identity=""
 		signing_label="ad-hoc"
+	elif [ -n "${LOOM_SIGN_PEM:-}" ]; then
+		identity="$LOOM_SIGN_PEM"
+		signing_label="Loom Local Signing (PEM)"
 	else
 		ensure_linux_identity
 		identity="$linux_identity"
@@ -771,9 +781,6 @@ local_identity="$identity"
 [ -n "$local_identity" ] || local_identity="-"
 LOOM_VERSION="$version" LOOM_BUILD="$build_number" "$here/local.sh" "$app/Contents/Resources/local" "$arch" "$local_identity" ||
 	{ echo "错误：本地 argo 构建/签名失败" >&2; exit 1; }
-
-echo "==> 开发机组件"
-LOOM_VERSION="$version" LOOM_BUILD="$build_number" "$here/remote.sh" "$app/Contents/Resources/remote"
 
 icon_png="$here/Resources/AppIcon.png"
 if [ "$host_os" = Darwin ]; then

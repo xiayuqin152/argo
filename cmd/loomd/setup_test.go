@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -316,5 +317,25 @@ func TestSetupLeavesDownloadsToServe(t *testing.T) {
 		if st := health.Installations[name].State; st == "" || st == "idle" || st == "ready" {
 			t.Fatalf("%s installation is not serve's: %+v", name, health)
 		}
+	}
+}
+
+func TestSetupPairTransport(t *testing.T) {
+	for _, mode := range []string{"", "direct", "tailcat"} {
+		f := flag.NewFlagSet("setup", flag.ContinueOnError)
+		value := pairTransportFlag(f)
+		var args []string
+		expected := "direct"
+		if mode != "" {
+			args = []string{"--transport", mode}
+			expected = mode
+		}
+		if err := f.Parse(args); err != nil || *value != expected {
+			t.Fatalf("transport %q -> %q: %v", mode, *value, err)
+		}
+	}
+	var out bytes.Buffer
+	if err := setupCommand([]string{"--transport", "unknown"}, strings.NewReader(""), &out); err == nil || !strings.Contains(err.Error(), "direct or tailcat") {
+		t.Fatalf("setup should reject unsupported transport before installing: %v", err)
 	}
 }
