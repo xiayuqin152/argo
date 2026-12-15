@@ -55,7 +55,7 @@ func ReadHead(dir string) (GitHead, error) {
 }
 
 func readHeadFromGitDir(gd, dir string) (GitHead, error) {
-	b, err := os.ReadFile(filepath.Join(gd, "HEAD"))
+	b, err := gitx.ReadGitFileWithError(filepath.Join(gd, "HEAD"))
 	if err != nil {
 		return GitHead{}, err
 	}
@@ -92,17 +92,11 @@ func gitDir(dir string) (string, error) {
 // gitDirFromFile parses <dir>/.git as a "gitdir: <path>" file; a relative
 // path is relative to dir. The target must be an existing directory.
 func gitDirFromFile(dir string) (string, error) {
-	f, err := os.Open(filepath.Join(dir, ".git"))
+	raw, err := gitx.ReadGitFileWithError(filepath.Join(dir, ".git"))
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	buf := make([]byte, 4096) // a gitdir line is a single path
-	n, err := f.Read(buf)
-	if err != nil {
-		return "", err
-	}
-	target, ok := gitx.ParseGitFile(dir, buf[:n])
+	target, ok := gitx.ParseGitFile(dir, raw)
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrNotCheckout, dir)
 	}

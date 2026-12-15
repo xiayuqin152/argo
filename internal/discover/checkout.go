@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"loom/internal/gitx"
 )
 
 // ErrNotCheckout identifies an existing directory that has no usable Git metadata.
@@ -15,8 +16,8 @@ var ErrNotCheckout = errors.New("不是 Git 检出")
 // other working tree. Common is the real Git common directory, the identity
 // shared by linked worktrees; a submodule has its own Common.
 type Checkout struct {
-	Path, Common, Primary string
-	Linked, HasWorktrees  bool
+	Path, GitDir, Common, Primary string
+	Linked, HasWorktrees          bool
 }
 
 // Inspect recognises only a checkout's own .git entry. Directory names never
@@ -47,16 +48,13 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 	if err != nil {
 		return c, GitHead{}, err
 	}
-	c.Common = gd
+	c.GitDir, c.Common = gd, gd
 	c.Primary = path
-	b, err := os.ReadFile(filepath.Join(gd, "commondir"))
+	b, err := gitx.ReadGitFileWithError(filepath.Join(gd, "commondir"))
 	if err == nil {
-		common := strings.TrimRight(string(b), "\r\n")
-		if common == "" {
-			return c, GitHead{}, fmt.Errorf("空 commondir: %s", gd)
-		}
-		if !filepath.IsAbs(common) {
-			common = filepath.Join(gd, common)
+		common, _, ok := gitx.ParseGitPath(gd, b, "")
+		if !ok {
+			return c, GitHead{}, fmt.Errorf("无效的 commondir: %s", gd)
 		}
 		common, err = filepath.EvalSymlinks(common)
 		if err != nil {
@@ -64,13 +62,13 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 		}
 		// The backlink distinguishes a real linked worktree from an unrelated
 		// .git file (e.g. a submodule or --separate-git-dir checkout).
-		backlink, err := os.ReadFile(filepath.Join(gd, "gitdir"))
+		backlink, err := gitx.ReadGitFileWithError(filepath.Join(gd, "gitdir"))
 		if err != nil {
 			return c, GitHead{}, err
 		}
-		target := strings.TrimRight(string(backlink), "\r\n")
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(gd, target)
+		target, _, ok := gitx.ParseGitPath(gd, backlink, "")
+		if !ok {
+			return c, GitHead{}, fmt.Errorf("无效的 worktree gitdir: %s", gd)
 		}
 		real, err := filepath.EvalSymlinks(target)
 		if err != nil {

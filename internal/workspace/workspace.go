@@ -872,15 +872,10 @@ func (f file) views(records []Workspace, readOnly bool) ([]Workspace, error) {
 				return nil, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
 			}
 			p = cloneProject(f.Projects[idx])
-			if !readOnly {
-				refreshRootMetadata(p.Roots)
-			}
-			if f.linked != nil {
-				p.Roots = f.linked(p)
-			}
+			p.Roots = p.viewRoots(f.linked, p.checkRoots(readOnly))
 			projects[w.ProjectID] = p
 		}
-		out[i] = workspaceFromProject(w, p, f.taskOf[p.ID], nil)
+		out[i] = workspaceFromProject(w, p, f.taskOf[p.ID], append([]Root{}, p.Roots...))
 	}
 	return out, nil
 }
@@ -899,16 +894,7 @@ func (s *Store) get(id string, readOnly bool) (Workspace, error) {
 	if i < 0 {
 		return Workspace{}, ErrNotFound
 	}
-	w := f.Workspaces[i]
-	j := projectIndex(f.Projects, w.ProjectID)
-	if j < 0 {
-		return Workspace{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
-	}
-	p := cloneProject(f.Projects[j])
-	if !readOnly {
-		refreshRootMetadata(p.Roots)
-	}
-	return workspaceFromProject(w, p, f.taskOf[p.ID], f.linked), nil
+	return f.view(f.Workspaces[i], readOnly)
 }
 
 // ProjectName returns the trimmed explicit project name for wsID in a single
@@ -1054,15 +1040,10 @@ func makeRoot(path string) (Root, discover.Checkout, error) {
 	return Root{Path: path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}, c, nil
 }
 
-func workspaceFromProject(w Workspace, p Project, taskOf map[string]string, linked LinkedFunc) Workspace {
+func workspaceFromProject(w Workspace, p Project, taskOf map[string]string, roots []Root) Workspace {
 	w = cloneWorkspaceRecord(w)
 	w.Path = p.Path
-	if linked != nil {
-		p.Roots = p.Roots[:len(p.Roots):len(p.Roots)]
-		w.Roots = linked(p)
-	} else {
-		w.Roots = append([]Root{}, p.Roots...)
-	}
+	w.Roots = roots
 	w.HiddenTasks = append([]string{}, p.HiddenTasks...)
 	w.TaskRequirements = maps.Clone(p.TaskRequirements)
 	w.TaskOf = maps.Clone(taskOf)
@@ -1072,13 +1053,17 @@ func workspaceFromProject(w Workspace, p Project, taskOf map[string]string, link
 
 // workspace materializes a view from a single canonical project snapshot.
 func (f file) workspace(w Workspace) (Workspace, error) {
-	for _, p := range f.Projects {
-		if p.ID == w.ProjectID {
-			refreshRootMetadata(p.Roots)
-			return workspaceFromProject(w, p, f.taskOf[p.ID], f.linked), nil
-		}
+	return f.view(w, false)
+}
+
+func (f file) view(w Workspace, readOnly bool) (Workspace, error) {
+	i := projectIndex(f.Projects, w.ProjectID)
+	if i < 0 {
+		return Workspace{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
 	}
-	return Workspace{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
+	p := cloneProject(f.Projects[i])
+	unresolved := p.checkRoots(readOnly)
+	return workspaceFromProject(w, p, f.taskOf[p.ID], p.viewRoots(f.linked, unresolved)), nil
 }
 
 // Create adds only a session identity. It never inspects directories or Git.

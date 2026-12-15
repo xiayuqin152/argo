@@ -32,7 +32,19 @@ type Project struct {
 // withRootMetadata prepares a private project for display. Metadata from
 // disk must not leak into an unrelated edit of the saved records.
 func (p Project) withRootMetadata() Project {
-	refreshRootMetadata(p.Roots)
+	return p.withVerifiedRepos(labelRoots(p.Roots, nil))
+}
+
+// Both worktree management and linked sync use these roots as repository
+// sources. Without a matching Git registration, only the directory was selected.
+func (p Project) withVerifiedRepos(unresolved []int) Project {
+	admins := worktreeAdmins{}
+	for _, i := range unresolved {
+		r := p.Roots[i]
+		if !r.missing() || !admins.registeredMissing(r) {
+			p.Roots[i] = r.asFolder()
+		}
+	}
 	return p
 }
 
@@ -97,7 +109,7 @@ materialize:
 		return Project{}, ErrNotFound
 	}
 	if !readOnly {
-		refreshRootMetadata(pc.Roots)
+		pc = pc.withRootMetadata()
 	}
 	return pc, nil
 }
@@ -137,7 +149,7 @@ func (s *Store) Projects() ([]Project, error) {
 
 label:
 	for i := range out {
-		refreshRootMetadata(out[i].Roots)
+		out[i] = out[i].withRootMetadata()
 	}
 	return out, nil
 }
@@ -199,7 +211,7 @@ func (s *Store) CreateProjects(name string, paths []string, separate bool) ([]Cr
 		w := Workspace{ID: newID(), ProjectID: p.ID, Name: "default", Updated: time.Now().UTC()}
 		f.Projects = append(f.Projects, p)
 		f.Workspaces = append(f.Workspaces, w)
-		view := workspaceFromProject(w, p, nil, f.linked)
+		view := workspaceFromProject(w, p, nil, cloneProject(p).viewRoots(f.linked, nil))
 		created = append(created, CreatedProject{Project: p, Workspace: view})
 	}
 	if err := s.write(f); err != nil {

@@ -236,6 +236,7 @@ func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (
 			if p.ID != record.ProjectID {
 				continue
 			}
+			saved := len(p.Roots)
 			if err := change(p, &w); err != nil {
 				return Workspace{}, err
 			}
@@ -243,7 +244,12 @@ func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (
 			if err := s.write(f); err != nil {
 				return Workspace{}, err
 			}
-			return workspaceFromProject(*record, *p, f.taskOf[p.ID], f.linked), nil
+			// Only FinishTask can append roots. Metadata-only edits can
+			// reuse the checked workspace membership from this transaction.
+			if len(p.Roots) != saved {
+				return f.workspace(*record)
+			}
+			return workspaceFromProject(*record, *p, f.taskOf[p.ID], w.Roots), nil
 		}
 	}
 	return Workspace{}, ErrNotFound

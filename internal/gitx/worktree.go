@@ -12,7 +12,9 @@ import (
 
 const maxGitFileBytes = 4 << 10 // 4 KiB
 
-func readGitFile(path string) ([]byte, error) {
+// ReadGitFileWithError is ReadGitFile with I/O errors preserved for callers
+// that distinguish a missing metadata file from an unreadable one.
+func ReadGitFileWithError(path string) ([]byte, error) {
 	// A FIFO or a pointer swapped for one must never stall a workspace read.
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -34,7 +36,7 @@ func readGitFile(path string) ([]byte, error) {
 // ReadGitFile reads a regular git metadata file up to maxGitFileBytes without
 // blocking on non-regular files such as FIFOs or devices.
 func ReadGitFile(path string) ([]byte, bool) {
-	b, err := readGitFile(path)
+	b, err := ReadGitFileWithError(path)
 	return b, err == nil
 }
 

@@ -194,7 +194,7 @@ func worktreeGitDir(dir string) (string, error) {
 			if fi.IsDir() {
 				return dot, nil
 			}
-			b, err := readGitFile(dot)
+			b, err := ReadGitFileWithError(dot)
 			if err != nil {
 				return "", err
 			}

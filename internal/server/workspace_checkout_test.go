@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -238,6 +240,57 @@ func TestLinkedSyncFindsGitInitializedInSavedFolder(t *testing.T) {
 	if got := adminDir(linked); got != admin {
 		t.Fatalf("linked administrative directory = %q, want %q", got, admin)
 	}
+}
+
+func TestLinkedWorkspaceRecoversPrimaryAcrossStoreRestart(t *testing.T) {
+	base := gitx.RealPath(t.TempDir())
+	main, saved, peer := filepath.Join(base, "main"), filepath.Join(base, "selected"), filepath.Join(base, "peer")
+	git(t, base, "init", "-q", "-b", "main", main)
+	tree := git(t, main, "mktree")
+	head := git(t, main, "commit-tree", tree, "-m", "fixture")
+	git(t, main, "update-ref", "refs/heads/main", head)
+	for _, path := range []string{saved, peer} {
+		git(t, main, "worktree", "add", "-q", "--detach", path)
+	}
+	state := filepath.Join(base, "state", "workspaces.json")
+	store := workspace.OpenAt(state)
+	_, ws, err := store.CreateProject("project", saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := watch.NewHub()
+	t.Cleanup(func() { hub.Close() })
+	warm := newLinkedWorktrees(store, hub)
+	t.Cleanup(warm.close)
+	store.SetLinked(warm.roots)
+	warm.sync(t.Context())
+	assertPaths := func(store *workspace.Store, want ...string) workspace.Workspace {
+		t.Helper()
+		got, err := store.GetReadOnly(ws.ID)
+		if err != nil || !slices.Equal(got.Paths(), want) {
+			t.Fatalf("workspace roots = %v, want %v, error %v", got.Paths(), want, err)
+		}
+		return got
+	}
+	assertPaths(store, saved, main, peer)
+	if err := os.Rename(saved, filepath.Join(base, "offline")); err != nil {
+		t.Fatal(err)
+	}
+	assertPaths(store, saved, main, peer)
+	reopened := workspace.OpenAt(state)
+	cold := newLinkedWorktrees(reopened, hub)
+	t.Cleanup(cold.close)
+	reopened.SetLinked(cold.roots)
+	got := assertPaths(reopened, saved, main)
+	if repos, err := got.RepoRoots([]string{main}); err != nil || len(repos) != 1 || repos[0].Linked != saved {
+		t.Fatalf("recovered repository = %+v, %v", repos, err)
+	}
+	if _, err := got.Resolve(peer); !errors.Is(err, workspace.ErrForbidden) {
+		t.Fatalf("cold view resolved peer directory: %v", err)
+	}
+	git(t, main, "worktree", "prune", "--expire=now")
+	assertPaths(store, saved)
+	assertPaths(reopened, saved)
 }
 
 func TestWorkspaceGitOperationUsesTheExactGitDirectory(t *testing.T) {

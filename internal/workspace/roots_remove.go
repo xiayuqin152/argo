@@ -111,7 +111,8 @@ func projectRootAt(p Project, path string) (int, error) {
 // the selected directory. Scan roots and historical task metadata stay as they
 // are.
 func projectRootRemovalPlan(f file, p Project, index int) ProjectRootRemovalPlan {
-	refreshRootMetadata(p.Roots)
+	p = cloneProject(p)
+	unresolved := p.checkRoots(false)
 	selected := p.Roots[index]
 	kept := make([]Root, 0, len(p.Roots)-1)
 	kept = append(kept, p.Roots[:index]...)
@@ -155,7 +156,7 @@ func projectRootRemovalPlan(f file, p Project, index int) ProjectRootRemovalPlan
 	// Task membership is project-wide. Resolve paths once, independent of
 	// how many workspaces share the project, and keep their creation order.
 	if len(members) > 0 {
-		view := workspaceFromProject(Workspace{}, p, f.taskOf[p.ID], f.linked)
+		view := workspaceFromProject(Workspace{}, p, f.taskOf[p.ID], p.viewRoots(f.linked, unresolved))
 		base := pathutil.Canonical(selected.Path)
 		affected := map[string]bool{} // canonical task path -> retained by another registration
 		for _, root := range view.Roots {
@@ -203,7 +204,7 @@ func (s *Store) ProjectRootRemovalPlan(id, path string) (ProjectRootRemovalPlan,
 		if err != nil {
 			return ProjectRootRemovalPlan{}, err
 		}
-		return projectRootRemovalPlan(f, cloneProject(p), index), nil
+		return projectRootRemovalPlan(f, p, index), nil
 	}
 	return ProjectRootRemovalPlan{}, ErrNotFound
 }
@@ -279,7 +280,7 @@ func (s *Store) RemoveProjectRoot(id, path, revision string) (Project, error) {
 		kept = append(kept, p.Roots[index+1:]...)
 		p.Roots = kept
 		p.Path = plan.NextDefaultPath
-		refreshRootMetadata(p.Roots)
+		unresolved := labelRoots(p.Roots, nil)
 		for j := range f.Workspaces {
 			w := &f.Workspaces[j]
 			if w.ProjectID != p.ID || len(w.Focus) == 0 {
@@ -296,7 +297,7 @@ func (s *Store) RemoveProjectRoot(id, path, revision string) (Project, error) {
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withVerifiedRepos(unresolved), nil
 	}
 	return Project{}, ErrNotFound
 }

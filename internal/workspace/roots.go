@@ -85,11 +85,11 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 	if writeErr != nil {
 		return Project{}, nil, writeErr
 	}
-	labelRoots(p.Roots, added)
+	unresolved := labelRoots(p.Roots, added)
 	if err := s.write(f); err != nil {
 		return Project{}, nil, err
 	}
-	return *p, selected, nil
+	return p.withVerifiedRepos(unresolved), selected, nil
 }
 
 func (p *Project) selectRoots(paths []string) ([]string, map[string]discover.Checkout, error) {
@@ -182,30 +182,26 @@ func ManualRoots(paths []string, previous []Root) ([]Root, error) {
 // names. Paths are the context identity; unavailable existing roots stay intact.
 func LabelManualRoots(roots []Root) []Root {
 	out := dedupe(roots)
-	refreshRootMetadata(out)
+	labelRoots(out, nil)
 	return out
 }
 
-func refreshRootMetadata(roots []Root) {
-	labelRoots(roots, nil)
-}
-
-// labelRoots updates a private slice in place. Only paths explicitly checked
-// during this registration can skip the normal checkout cache lookup.
-func labelRoots(roots []Root, added map[string]discover.Checkout) {
+// labelRoots refreshes a private slice. Keep the saved identity of an
+// unavailable worktree so a registration edit cannot replace it with a label
+// from a different checkout. View callers can handle those indices separately.
+func labelRoots(roots []Root, added map[string]discover.Checkout) (unresolved []int) {
 	var checkouts []discover.Checkout
 	var indexes []int
 	for i, r := range roots {
 		c, ok := added[r.Path]
 		if !ok {
-			real, err := evalSymlinksForLabel(r.Path)
-			if err != nil {
-				continue
+			c, ok = r.currentCheckout()
+		}
+		if !ok {
+			if r.savedWorktree() {
+				unresolved = append(unresolved, i)
 			}
-			c, err = inspectCached(real)
-			if err != nil {
-				continue
-			}
+			continue
 		}
 		if c.Common != "" {
 			checkouts = append(checkouts, c)
@@ -229,6 +225,16 @@ func labelRoots(roots []Root, added map[string]discover.Checkout) {
 			roots[i].Name = r.Path
 		}
 	}
+	return unresolved
+}
+
+func (r Root) currentCheckout() (discover.Checkout, bool) {
+	real, err := evalSymlinksForLabel(r.Path)
+	if err != nil {
+		return discover.Checkout{}, false
+	}
+	c, err := inspectCached(real)
+	return c, err == nil && (!r.savedWorktree() || r.matchesWorktree(c))
 }
 
 // inspect reads a checkout's git metadata (a seam for the cache test).
@@ -250,8 +256,14 @@ type gitStampVal struct {
 
 type inspected struct {
 	stamp gitStampVal
+	admin *worktreeAdminFiles
 	c     discover.Checkout
 	err   error
+}
+
+type worktreeAdminFiles struct {
+	paths  [3]string
+	stamps [3]fileStatStamp
 }
 
 type labelRealEntry struct {
@@ -342,17 +354,52 @@ func inspectCached(real string) (discover.Checkout, error) {
 	inspectMu.RLock()
 	hit, ok := inspectCache[real]
 	inspectMu.RUnlock()
-	if ok && hit.stamp == stamp {
+	if ok && hit.stamp == stamp && (hit.admin == nil || hit.admin.unchanged()) {
 		return hit.c, hit.err
 	}
 	c, err := inspect(real)
+	var admin *worktreeAdminFiles
+	if err == nil && c.Linked {
+		// Changes to the registration don't rewrite the checkout's .git file.
+		// Capture the dependency stamps around the inspection we will cache.
+		admin = stampWorktreeAdmin(c.GitDir)
+		confirmed, checkErr := inspect(real)
+		if checkErr != nil {
+			return confirmed, checkErr
+		}
+		if c != confirmed || !admin.unchanged() {
+			return confirmed, discover.ErrNotCheckout
+		}
+	}
+	if err != nil && stamp.exists && stamp.mode.IsRegular() {
+		// A gitfile can start working again after its target is repaired.
+		return c, err
+	}
 	inspectMu.Lock()
 	if len(inspectCache) >= maxInspectCache {
 		inspectCache = map[string]inspected{}
 	}
-	inspectCache[real] = inspected{stamp: stamp, c: c, err: err}
+	inspectCache[real] = inspected{stamp: stamp, admin: admin, c: c, err: err}
 	inspectMu.Unlock()
 	return c, err
+}
+
+func stampWorktreeAdmin(dir string) *worktreeAdminFiles {
+	admin := &worktreeAdminFiles{}
+	for i, file := range [...]string{"HEAD", "commondir", "gitdir"} {
+		admin.paths[i] = filepath.Join(dir, file)
+		admin.stamps[i], _ = statFileStamp(admin.paths[i])
+	}
+	return admin
+}
+
+func (admin *worktreeAdminFiles) unchanged() bool {
+	for i, path := range admin.paths {
+		if stamp, err := statFileStamp(path); err != nil || stamp != admin.stamps[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // SameRepo compares real Git identities instead of possibly ambiguous names.
