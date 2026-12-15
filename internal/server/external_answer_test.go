@@ -15,6 +15,209 @@ import (
 	"loom/internal/sessions"
 )
 
+func TestCodexMixedUserBlocksDeliveryAndNativeAnswer(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ms := providers.ManualSession{ID: "mixed", Engine: "codex", Transcript: filepath.Join(t.TempDir(), "rollout.jsonl")}
+	const prompt = "Check layout\nand colors"
+	const before = `{"type":"session_meta","payload":{"id":"mixed"}}` + "\n" +
+		`{"type":"response_item","metadata":{"compaction_output":true},"payload":{"type":"message","id":"summary","role":"user","content":[{"type":"input_text","text":"Check layout\nand colors"}]}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<send_user_message_question_reply>blue</send_user_message_question_reply>"}]}}}` + "\n"
+	write(t, ms.Transcript, before)
+	mark := pastedMark{Engine: ms.Engine, Path: ms.Transcript}
+	seen, edited, next, err := scanCodexPasted(&mark, prompt, nil)
+	if err != nil || seen || edited || next != int64(len(before)) {
+		t.Fatalf("control records consumed the draft: seen=%v edited=%v offset=%d err=%v", seen, edited, next, err)
+	}
+	mark.Offset = next
+
+	const sent = `{"type":"response_item","payload":{"type":"message","id":"u","role":"user","content":[{"type":"input_text","text":"<environment_context>env</environment_context>"},{"type":"input_text","text":"Check layout"},{"type":"input_text","text":"<subagent_notification>ready</subagent_notification>"},{"type":"input_text","text":"and colors"}]}}` + "\n"
+	write(t, ms.Transcript, before+sent+
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"note","phase":"commentary","content":[{"type":"Text","text":"Checking colors"}]}}}`+"\n"+
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"q","phase":"final_answer","delivery":"async","content":[{"type":"Text","text":"Question echo"}]}}}`+"\n"+
+		`{"type":"event_msg","metadata":{"compaction_output":true},"payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"internal","phase":"final_answer","content":[{"type":"Text","text":"Private summary"}]}}}`+"\n"+
+		`{"type":"event_msg","timestamp":"2026-12-15T13:14:15Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a","phase":"final_answer","content":[{"type":"Text","text":"Checked"},{"type":"Text","text":"both."}]}}}`+"\n")
+	if seen, edited, next, err := scanCodexPasted(&mark, prompt, nil); err != nil || !seen || edited || next != int64(len(before+sent)) {
+		t.Fatalf("multi-block delivery: seen=%v edited=%v offset=%d err=%v", seen, edited, next, err)
+	}
+	s := Server{external: &externalWatch{}}
+	v, err := s.nativeAnswer(context.Background(), ms)
+	if err != nil || v.Prompt == nil || v.Prompt.NativeID != "u" || v.Prompt.Text != prompt || !v.Final || v.Text != "Checked\nboth." {
+		t.Errorf("native answer: prompt=%+v text=%q final=%v err=%v", v.Prompt, v.Text, v.Final, err)
+	}
+	if len(v.Process) != 1 || v.Process[0].Text != "Checking colors" {
+		t.Errorf("missing progress in process: %+v", v.Process)
+	}
+	row := sessions.External{Engine: ms.Engine, ID: ms.ID, Transcript: ms.Transcript, Live: true}
+	s.external.observeReply(context.Background(), &row)
+	if row.TurnState != "done" || row.Reply != "Checked both." || row.ReplyAt.IsZero() {
+		t.Errorf("live session state=%s reply=%q at=%v", row.TurnState, row.Reply, row.ReplyAt)
+	}
+}
+
+func TestCodexMixedUserBlocksQueueEchoes(t *testing.T) {
+	const prompt = "Check layout\nand colors"
+	const blocks = `[{"type":"input_text","text":"Check layout"},{"type":"input_text","text":"<environment_context>private</environment_context>"},{"type":"input_text","text":"and colors"}]`
+	records := func(turn string) string {
+		return `{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + turn + `"}}` + "\n" +
+			`{"type":"response_item","payload":{"type":"message","role":"user","id":"r-` + turn + `","content":` + blocks + `}}` + "\n" +
+			`{"type":"event_msg","payload":{"type":"item_completed","turn_id":"` + turn + `","item":{"type":"UserMessage","id":"p-` + turn + `","content":` + strings.ReplaceAll(blocks, "input_text", "text") + `}}}` + "\n"
+	}
+	done := func(turn string) string {
+		return `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"` + turn + `"}}` + "\n"
+	}
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	mark := pastedMark{Engine: "codex", Path: path}
+	previous := queueInput{Path: path, Key: queuePromptKey(prompt)}
+	current := queueInput{Path: path, Key: previous.Key, Previous: []int64{0}}
+	earlier := records("old") + done("old")
+	write(t, path, earlier)
+	if seen, edited, _, err := scanCodexPasted(&mark, prompt, []queueInput{previous}); err != nil || seen || edited || current.codexSubmitEnded() {
+		t.Fatalf("previous dual echo consumed a new draft: seen=%v edited=%v err=%v", seen, edited, err)
+	}
+	appendQueueTranscript(t, path, records("new")+done("other"))
+	if seen, edited, _, err := scanCodexPasted(&mark, prompt, []queueInput{previous}); err != nil || !seen || edited || current.codexSubmitEnded() {
+		t.Fatalf("own delivery or foreign completion misclassified: seen=%v edited=%v err=%v", seen, edited, err)
+	}
+	appendQueueTranscript(t, path, done("new"))
+	if !current.codexSubmitEnded() {
+		t.Fatal("matching native turn completion missing")
+	}
+}
+
+func TestCodexEventAnswerProgressOnly(t *testing.T) {
+	ms := providers.ManualSession{ID: "progress", Engine: "codex", Transcript: filepath.Join(t.TempDir(), "rollout.jsonl")}
+	write(t, ms.Transcript, `{"type":"session_meta","payload":{"id":"progress"}}
+{"type":"response_item","payload":{"type":"message","id":"u","role":"user","content":[{"type":"input_text","text":"Check colors"}]}}
+{"type":"response_item","payload":{"type":"message","id":"note","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Blue?"}]}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"note","phase":"commentary","content":[{"type":"Text","text":"Blue?"}]}}}
+{"type":"event_msg","timestamp":"2026-12-15T13:14:15Z","payload":{"type":"task_complete"}}
+`)
+	s := Server{external: &externalWatch{}}
+	ctx := context.Background()
+	v, err := s.nativeAnswer(ctx, ms)
+	if err != nil || v.Final || v.Text != "" || len(v.Process) != 1 || v.Process[0].Text != "Blue?" {
+		t.Errorf("progress-only turn: %+v err=%v", v, err)
+	}
+	row := sessions.External{Engine: ms.Engine, ID: ms.ID, Transcript: ms.Transcript, Live: true}
+	s.external.observeReply(ctx, &row)
+	if row.TurnState != "done" || row.Reply != "" || row.WaitingFor != "" {
+		t.Errorf("progress became a reply or pending question: state=%s reply=%q waiting=%q", row.TurnState, row.Reply, row.WaitingFor)
+	}
+}
+
+func TestCodexNativeAnswerRetainsLateCommentary(t *testing.T) {
+	const start = `{"type":"event_msg","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"task_started","turn_id":"turn"}}` + "\n"
+	const before = `{"type":"response_item","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"message","id":"u","role":"user","content":"Check colors"}}` + "\n" +
+		`{"type":"event_msg","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"p1","phase":"commentary","content":"Checking colors"}}}` + "\n" +
+		`{"type":"event_msg","timestamp":"2026-01-01T00:00:03Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a","phase":"final_answer","content":"Colors confirmed"}}}` + "\n"
+	const late = `{"type":"event_msg","timestamp":"2026-01-01T00:00:05Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"p2","phase":"commentary","content":"Late verification"}}}` + "\n"
+	const complete = `{"type":"event_msg","timestamp":"2026-01-01T00:00:04Z","payload":{"type":"task_complete"}}` + "\n"
+	const abort = `{"type":"event_msg","timestamp":"2026-01-01T00:00:04Z","payload":{"type":"turn_aborted"}}` + "\n"
+	for _, tc := range []struct {
+		name, start, tail string
+		progress          string
+		final             bool
+	}{
+		{"awaiting completion", start, "", "Checking colors", false},
+		{"late progress during turn", start, late, "Checking colors|Late verification", false},
+		{"late progress after completion", start, complete + late, "Checking colors|Late verification", true},
+		{"late progress after abort", start, abort + late, "Checking colors|Late verification", false},
+		{"legacy final with late progress", "", late, "Checking colors|Late verification", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := providers.ManualSession{ID: "progress", Engine: "codex", Transcript: filepath.Join(t.TempDir(), "rollout.jsonl")}
+			write(t, ms.Transcript, `{"type":"session_meta","payload":{"id":"progress"}}`+"\n"+tc.start+before+tc.tail)
+			s := Server{external: &externalWatch{}}
+			v, err := s.nativeAnswer(context.Background(), ms)
+			var progress []string
+			for _, part := range v.Process {
+				progress = append(progress, part.Text)
+			}
+			if err != nil || v.Text != "Colors confirmed" || v.Final != tc.final || strings.Join(progress, "|") != tc.progress {
+				t.Errorf("answer=%q final=%v process=%q err=%v", v.Text, v.Final, progress, err)
+			}
+		})
+	}
+}
+
+func TestCodexNativeAnswerMessageBoundaries(t *testing.T) {
+	const meta = `{"type":"session_meta","payload":{"id":"native","source":{"subagent":{"thread_spawn":{"agent_role":"worker"}}}}}` + "\n"
+	const prompt = `{"type":"response_item","payload":{"type":"message","role":"user","id":"p","content":"Again?"}}` + "\n"
+	const repeat = `{"type":"response_item","payload":{"type":"message","role":"user","content":"Again?"}}` + "\n"
+	const picture = `{"type":"response_item","payload":{"type":"message","role":"user","id":"pic","content":[{"type":"local_image","path":"sample.png"}]}}` + "\n"
+	const injected = `{"type":"response_item","payload":{"type":"message","role":"user","id":"ctx","content":"<environment_context>hidden</environment_context>"}}` + "\n"
+	const legacy = `{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":"Done"}}` + "\n"
+	const event = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a","phase":"final_answer","content":[{"type":"Text","text":"Done"}]}}}` + "\n"
+	const nextTurn = `{"type":"event_msg","payload":{"type":"task_started","turn_id":"two"}}` + "\n"
+	const old = `{"type":"response_item","payload":{"type":"message","turn_id":"one","role":"assistant","id":"old","content":"Earlier"}}` + "\n"
+	const named = `{"type":"response_item","payload":{"type":"message","id":"a","role":"assistant","content":"Done"}}` + "\n"
+	const second = `{"type":"event_msg","payload":{"type":"item_completed","turn_id":"two","item":{"type":"AgentMessage","phase":"final","content":"Done"}}}` + "\n"
+	long := strings.Repeat("原文", 7000)
+	for _, tc := range []struct{ name, records, want, status string }{
+		{"paired", legacy + event, "Done", "done"},
+		{"reverse pair", event + legacy, "Done", "done"},
+		{"phase from event", named + event, "Done", "done"},
+		{"turn from event", old + named + second, "Done", "done"},
+		{"turn from anonymous event", old + second + named, "Done", "done"},
+		{"missing ID between turns", old + strings.Replace(legacy, "Done", "Part", 1) + second, "Part\n\nDone", "done"},
+		{"no ID", strings.Replace(legacy, "Done", long, 1), long, "done"},
+		{"independent", legacy + strings.Replace(event, "Done", "More", 1), "Done\n\nMore", "done"},
+		{"same source", legacy + legacy, "Done\n\nDone", "done"},
+		{"different past clip", strings.Replace(legacy, "Done", long+"X", 1) + strings.Replace(event, "Done", long+"Y", 1), long + "X\n\n" + long + "Y", "done"},
+		{"different IDs", strings.Replace(legacy, `"content"`, `"id":"other","content"`, 1) + event, "Done\n\nDone", "done"},
+		{"different turns", strings.Replace(nextTurn, "two", "one", 1) + legacy + nextTurn + strings.Replace(event, "Done", "Next", 1), "Next", "active"},
+		{"replayed prompt", event + prompt, "Done", "done"},
+		{"new prompt without ID", event + repeat, "", "active"},
+		{"same answer to new prompt", legacy + repeat + event, "Done", "done"},
+		{"image-only prompt", legacy + picture + event, "Done", "done"},
+		{"repeated context", injected + legacy + injected + event, "Done", "done"},
+		{"replayed pair", legacy + event + repeat + prompt + legacy + event, "", "active"},
+		{"reverse replay", event + legacy + repeat + prompt + event + legacy, "", "active"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := providers.ManualSession{ID: "native", Engine: "codex", Transcript: filepath.Join(t.TempDir(), "rollout.jsonl")}
+			write(t, ms.Transcript, meta+prompt+tc.records)
+			s := Server{external: &externalWatch{}}
+			v, err := s.nativeAnswer(t.Context(), ms)
+			if err != nil || v.Text != tc.want {
+				t.Fatalf("answer = %.40q (%d bytes), want %d bytes, err=%v", v.Text, len(v.Text), len(tc.want), err)
+			}
+			a, err := s.external.turns.Snapshot(t.Context(), ms)
+			if err != nil || string(a.Status) != tc.status {
+				t.Fatalf("status = %v, want %s, err=%v", a.Status, tc.status, err)
+			}
+			if tc.want == "" {
+				if v.Prompt == nil || v.Prompt.NativeID != "" {
+					t.Fatalf("new prompt = %+v", v.Prompt)
+				}
+				if text, _, err := answerOfTurn(t.Context(), "codex", a, 0); err != nil || text != "Done" {
+					t.Errorf("earlier answer = %q, err=%v", text, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexNativeAnswerOutsideLiveWindow(t *testing.T) {
+	s, m, _ := openingQueueFixture(t)
+	long := strings.Repeat("原文", 7000)
+	appendQueueTranscript(t, m.Transcript, `{"type":"response_item","payload":{"type":"message","role":"user","id":"u:1","content":"First?"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","turn_id":"one","content":[{"type":"output_text","text":"First"},{"type":"text","text":"part"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":"`+long+`"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"one","item":{"type":"AgentMessage","id":"a:1","phase":"final","content":"`+long+`"}}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"u:2","content":"Second?"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","id":"a:1","content":"replayed ID"}}
+`+strings.Repeat(`{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"Later"}}
+`, 101))
+	for _, pick := range []turnPick{{N: 1}, {Prompt: "u:1"}} {
+		v, err := s.agents.answer(t.Context(), m.ID, pick)
+		if err != nil || v.Prompt == nil || v.Prompt.NativeID != "u:1" || !v.Final ||
+			v.Turn != 1 || v.Turns != 2 || v.Text != "First\npart\n\n"+long {
+			t.Fatalf("historical pick %+v: prompt=%+v turn=%d/%d final=%v text=%.40q (%d bytes), err=%v", pick, v.Prompt, v.Turn, v.Turns, v.Final, v.Text, len(v.Text), err)
+		}
+	}
+}
+
 func TestExternalReplyCompletionAndNativeAnswer(t *testing.T) {
 	if isolate(t) {
 		return

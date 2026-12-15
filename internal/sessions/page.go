@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -52,10 +51,14 @@ func hasEmbeddedImageMarker(b []byte) bool {
 	return bytes.Contains(b, chatImageMarker) || bytes.Contains(b, chatInputImageMarker) || bytes.Contains(b, chatDataImageMarker)
 }
 
-func chatRecordHasImage(items []providers.ChatItem) bool {
+func chatRecordHasEmbeddedImage(items []providers.ChatItem) bool {
 	for _, it := range items {
-		if len(it.Images) > 0 {
-			return true
+		for _, img := range it.Images {
+			// Only validated raster payloads have a MIME type. A local
+			// path does not account for a multi-megabyte record.
+			if img.Type != "" {
+				return true
+			}
 		}
 	}
 	return false
@@ -172,7 +175,7 @@ func (r *PageRecord) relayID() string {
 
 // Keep the first copy in transcript order, except when seeking to a specific
 // copy. A relay can share a native ID with a prompt without being that prompt.
-func (p *Page) dedupDeliveriesAt(preserveOffset int64) {
+func (p *Page) dedupDeliveriesAt(engine string, preserveOffset int64) {
 	if len(p.Records) < 2 {
 		return
 	}
@@ -185,7 +188,7 @@ func (p *Page) dedupDeliveriesAt(preserveOffset int64) {
 			}
 			targetRelay = rec.relayID()
 			for _, it := range rec.Chat {
-				if base := chatUserPromptBaseID(it); base != "" {
+				if base := chatUserPromptBaseID(engine, it); base != "" {
 					if targetIDs == nil {
 						targetIDs = map[string]bool{}
 					}
@@ -212,7 +215,7 @@ func (p *Page) dedupDeliveriesAt(preserveOffset int64) {
 		var recordIDs []string
 		kept := rec.Chat[:0]
 		for _, it := range rec.Chat {
-			if base := chatUserPromptBaseID(it); base != "" {
+			if base := chatUserPromptBaseID(engine, it); base != "" {
 				if seen[base] || (rec.Offset != preserveOffset && targetIDs[base]) {
 					continue
 				}
@@ -231,20 +234,19 @@ func (p *Page) dedupDeliveriesAt(preserveOffset int64) {
 	p.Records = out
 }
 
-func chatUserPromptBaseID(it providers.ChatItem) string {
-	if it.Type != "message" || it.Role != "user" || it.ID == "" || strings.HasPrefix(it.ID, "record:") {
+func chatUserPromptBaseID(engine string, it providers.ChatItem) string {
+	if it.Type != "message" || it.Role != "user" {
+		return ""
+	}
+	// Only Claude appends a block index. Codex IDs are opaque.
+	if engine == "codex" {
+		return it.ID
+	}
+	if strings.HasPrefix(it.ID, "record:") {
 		return ""
 	}
 	base, _, _ := strings.Cut(it.ID, ":")
 	return base
-}
-
-// Keep the native block suffix when a record has no ID of its own.
-func recordItemID(id string, offset int64) string {
-	if id == "" || strings.HasPrefix(id, ":") {
-		return fmt.Sprintf("record:%d:%s", offset, id)
-	}
-	return id
 }
 
 // ReadPage reads the page that ends at before (0: the end of the file),
@@ -263,7 +265,7 @@ func readPage(ctx context.Context, engine, path string, before int64, messages i
 	return readPageBudget(ctx, engine, path, before, messages, chat, pageScanBytes)
 }
 func readPageBudget(ctx context.Context, engine, path string, before int64, messages int, chat bool, budget int64) (Page, error) {
-	f, size, err := openTranscript(path)
+	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return Page{}, err
 	}
@@ -278,7 +280,7 @@ func readPageBudget(ctx context.Context, engine, path string, before int64, mess
 	if err := readBackward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}
-	p.dedupDeliveriesAt(-1)
+	p.dedupDeliveriesAt(engine, -1)
 	return p, nil
 }
 
@@ -293,7 +295,7 @@ func readPageAfter(ctx context.Context, engine, path string, after int64, messag
 	return readPageAfterBudget(ctx, engine, path, after, messages, chat, pageScanBytes)
 }
 func readPageAfterBudget(ctx context.Context, engine, path string, after int64, messages int, chat bool, budget int64) (Page, error) {
-	f, size, err := openTranscript(path)
+	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return Page{}, err
 	}
@@ -305,7 +307,7 @@ func readPageAfterBudget(ctx context.Context, engine, path string, after int64, 
 	if err := readForward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}
-	p.dedupDeliveriesAt(-1)
+	p.dedupDeliveriesAt(engine, -1)
 	return p, nil
 }
 
@@ -324,7 +326,7 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 	if offset == 0 {
 		return readPageAfter(ctx, engine, path, 0, PageMessages, chat)
 	}
-	f, size, err := openTranscript(path)
+	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return Page{}, err
 	}
@@ -337,7 +339,7 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 		return Page{}, err
 	}
 	if offset == before.Size {
-		before.dedupDeliveriesAt(-1)
+		before.dedupDeliveriesAt(engine, -1)
 		return before, nil
 	}
 	after := Page{Start: offset, End: offset, Size: size, chat: chat, scanLimit: pageScanBytes}
@@ -349,55 +351,62 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 	before.Size = after.Size
 	before.Skipped += after.Skipped
 	before.SkippedEnd = max(before.SkippedEnd, after.SkippedEnd)
-	before.dedupDeliveriesAt(offset)
+	before.dedupDeliveriesAt(engine, offset)
 	return before, nil
 }
 
-// openTranscript opens the file and returns the end of its last complete
-// record: a record the CLI is still writing is not part of any page.
 func openTranscript(path string) (*os.File, int64, error) {
+	f, _, size, err := openTranscriptContext(context.Background(), path)
+	return f, size, err
+}
+
+// Every page and navigation cursor ends at a complete line. Scan an
+// unfinished tail in cancellable chunks, using the opened file's stamp.
+func openTranscriptContext(ctx context.Context, path string) (*os.File, providers.TranscriptStamp, int64, error) {
+	var stamp providers.TranscriptStamp
+	if err := ctx.Err(); err != nil {
+		return nil, stamp, 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, stamp, 0, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, 0, err
+		return nil, stamp, 0, err
 	}
-	size := info.Size()
-	if size <= 0 {
-		return f, 0, nil
+	stamp = providers.StampTranscript(info)
+	size := stamp.Size
+	if size == 0 {
+		return f, stamp, 0, nil
 	}
-	var tail [1]byte
-	if _, err := f.ReadAt(tail[:], size-1); err != nil {
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
 		f.Close()
-		return nil, 0, err
+		return nil, stamp, 0, err
 	}
-	if tail[0] == '\n' {
-		return f, size, nil
+	if last[0] == '\n' {
+		return f, stamp, size, nil
 	}
-	rem := size - 1
-	if rem == 0 {
-		return f, 0, nil
-	}
-	buf := make([]byte, min(rem, pageChunk))
-	for rem > 0 {
-		n := int64(len(buf))
-		if n > rem {
-			n = rem
-		}
-		read, err := f.ReadAt(buf[:n], rem-n)
-		if err != nil {
+	buf := boundedChunkPool.Get().(*[]byte)
+	defer boundedChunkPool.Put(buf)
+	for pos := size - 1; pos > 0; {
+		if err := ctx.Err(); err != nil {
 			f.Close()
-			return nil, 0, err
+			return nil, stamp, 0, err
 		}
-		if i := bytes.LastIndexByte(buf[:read], '\n'); i >= 0 {
-			return f, rem - n + int64(i) + 1, nil
+		chunk := (*buf)[:min(pos, pageChunk)]
+		pos -= int64(len(chunk))
+		if _, err := f.ReadAt(chunk, pos); err != nil {
+			f.Close()
+			return nil, stamp, 0, err
 		}
-		rem -= n
+		if i := bytes.LastIndexByte(chunk, '\n'); i >= 0 {
+			return f, stamp, pos + int64(i) + 1, nil
+		}
 	}
-	return f, 0, nil
+	return f, stamp, 0, nil
 }
 
 // CheckCursor verifies that offset is a valid record boundary (or EOF) of path.
@@ -413,10 +422,7 @@ func CheckCursor(path string, offset int64) error {
 // ReadRecordAt verifies that offset is a valid record start boundary in path
 // and reads only that single JSONL line, bounded to maxBytes.
 func ReadRecordAt(ctx context.Context, path string, offset int64, maxBytes int64) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	f, size, err := openTranscript(path)
+	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -492,23 +498,36 @@ func recordWanted(engine string, p *Page, head []byte) bool {
 }
 
 func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRecord, bool, error) {
-	if p.nav {
+	if p.nav && len(line) <= maxRecord {
 		return decodeNavPageRecord(engine, p.navRole, start, line)
 	}
 	var o map[string]any
-	if json.Unmarshal(line, &o) != nil {
-		return PageRecord{}, false, nil
-	}
+	err := json.Unmarshal(line, &o)
 	if p.chat {
-		items := providers.ChatRecord(engine, o)
+		var items []providers.ChatItem
+		if err == nil {
+			items = providers.ChatRecord(engine, o)
+		}
+		// Oversized lines must carry a validated image. A marker in
+		// plain text is insufficient, including during navigation.
+		if len(line) > maxRecord && !chatRecordHasEmbeddedImage(items) {
+			p.skipRecord(start + int64(len(line)))
+			return PageRecord{}, false, nil
+		}
+		if p.nav {
+			items = filterNavMessages(items)
+		}
 		if len(items) == 0 {
 			return PageRecord{}, false, nil
 		}
 		for i := range items {
-			items[i].ID = recordItemID(items[i].ID, start)
+			items[i].ID = providers.ChatItemID(engine, items[i].ID, start)
 			items[i].Offset = start
 		}
 		return PageRecord{Offset: start, Chat: items}, true, nil
+	}
+	if err != nil {
+		return PageRecord{}, false, nil
 	}
 	entries, steps := providers.SessionRecord(engine, o)
 	if len(entries) == 0 && len(steps) == 0 {
@@ -517,10 +536,15 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 	for i := range entries {
 		entries[i].Images = nil // image data stays in the transcript
 		if entries[i].Role == providers.PersonaRelay {
-			entries[i].NativeID = recordItemID(entries[i].NativeID, start)
+			entries[i].NativeID = providers.ChatItemID(engine, entries[i].NativeID, start)
 		}
 	}
 	return PageRecord{Offset: start, Entries: entries, Steps: steps}, true, nil
+}
+
+func (p *Page) skipRecord(end int64) {
+	p.Skipped++
+	p.SkippedEnd = max(p.SkippedEnd, end)
 }
 
 // pageRecordBytes classifies and decodes one complete record already in memory.
@@ -536,22 +560,9 @@ func pageRecordBytes(engine string, start int64, line []byte, p *Page) (PageReco
 	if !recordWanted(engine, p, head) {
 		return PageRecord{}, false, nil
 	}
-	if n > maxRecord {
-		if !p.chat || p.nav || n > maxChatImageRecord || !hasEmbeddedImageMarker(line) {
-			p.Skipped++
-			p.SkippedEnd = max(p.SkippedEnd, start+n)
-			return PageRecord{}, false, nil
-		}
-		rec, ok, err := decodePageRecord(engine, start, line, p)
-		if err != nil {
-			return PageRecord{}, false, err
-		}
-		if !ok || !chatRecordHasImage(rec.Chat) {
-			p.Skipped++
-			p.SkippedEnd = max(p.SkippedEnd, start+n)
-			return PageRecord{}, false, nil
-		}
-		return rec, true, nil
+	if n > maxRecord && (!p.chat || n > maxChatImageRecord || !hasEmbeddedImageMarker(line)) {
+		p.skipRecord(start + n)
+		return PageRecord{}, false, nil
 	}
 	return decodePageRecord(engine, start, line, p)
 }
@@ -571,24 +582,11 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 	}
 	head = head[:read]
 	if int64(len(head)) == n {
-		if head[len(head)-1] != '\n' {
-			return PageRecord{}, false, io.ErrUnexpectedEOF
-		}
-		if !recordWanted(engine, p, head) {
-			return PageRecord{}, false, nil
-		}
-		if n > maxRecord {
-			p.Skipped++
-			p.SkippedEnd = max(p.SkippedEnd, end)
-			return PageRecord{}, false, nil
-		}
-		line := make([]byte, n)
-		copy(line, head)
-		return decodePageRecord(engine, start, line, p)
+		return pageRecordBytes(engine, start, head, p)
 	}
 	wanted := recordWanted(engine, p, head)
 	oversized := n > maxRecord
-	if wanted && oversized && p.chat && !p.nav && n <= maxChatImageRecord {
+	if wanted && oversized && p.chat && n <= maxChatImageRecord {
 		hasImg, err := fileHasEmbeddedImageMarker(f, start, end, head)
 		if err != nil {
 			return PageRecord{}, false, err
@@ -609,8 +607,7 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 		if !wanted {
 			return PageRecord{}, false, nil
 		}
-		p.Skipped++
-		p.SkippedEnd = max(p.SkippedEnd, end)
+		p.skipRecord(end)
 		return PageRecord{}, false, nil
 	}
 	line := make([]byte, n)
@@ -621,16 +618,7 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 	if line[len(line)-1] != '\n' {
 		return PageRecord{}, false, io.ErrUnexpectedEOF
 	}
-	rec, ok, err := decodePageRecord(engine, start, line, p)
-	if err != nil {
-		return PageRecord{}, false, err
-	}
-	if n > maxRecord && (!ok || !chatRecordHasImage(rec.Chat)) {
-		p.Skipped++
-		p.SkippedEnd = max(p.SkippedEnd, end)
-		return PageRecord{}, false, nil
-	}
-	return rec, ok, nil
+	return decodePageRecord(engine, start, line, p)
 }
 
 func (r *PageRecord) counts() (messages, steps int) {

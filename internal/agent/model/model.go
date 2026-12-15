@@ -435,15 +435,23 @@ type Entry struct {
 	Time time.Time
 	Role string
 	Text string
-	// Truncated records an actual text cut, independently of a natural ellipsis.
-	Truncated bool `json:"truncated,omitempty"`
 	// NativeID is the message's identity in its native transcript (Claude's
 	// record uuid, Codex's message/item id); empty when the record carries
 	// no identity.
 	NativeID string
-	Images   []Image `json:"images,omitempty"`
+	// Shared across snapshots. Only replace the pointer, never edit the record.
+	answerRecord *AnswerRecord
+	Images       []Image `json:"images,omitempty"`
 	// Auto is set on a user turn Argo typed itself (MarkAutoTurns).
 	Auto *AutoInput `json:"auto,omitempty"`
+	// Truncated records an actual text cut, independently of a natural ellipsis.
+	Truncated bool `json:"truncated,omitempty"`
+	// Commentary is an assistant progress update, kept in the turn's process.
+	Commentary bool `json:"-"`
+	// NativeFinalAnswer records an explicit final-answer phase from Codex.
+	NativeFinalAnswer bool `json:"-"`
+	// UnindexedPrompt starts a real turn that has no place on the user rail.
+	UnindexedPrompt bool `json:"-"`
 	// Failed marks a step whose latest call returned an error (FT7-03).
 	Failed bool `json:"failed,omitempty"`
 	// Ended marks a step whose latest call has a recorded result, so a step
@@ -451,6 +459,23 @@ type Entry struct {
 	// (FT17-01: 通过 needs a result).
 	Ended bool `json:"ended,omitempty"`
 }
+
+// AnswerRecord identifies the original Codex answer across replay.
+type AnswerRecord struct {
+	Start, End int64 // complete JSONL record, including its newline
+	TurnID     string
+	TextHash   string // SHA-256 bytes only when display text differs from the original
+}
+
+// AnswerRecord returns a copy. Its zero value denotes an entry without a range.
+func (e *Entry) AnswerRecord() AnswerRecord {
+	if e.answerRecord == nil {
+		return AnswerRecord{}
+	}
+	return *e.answerRecord
+}
+
+func (e *Entry) SetAnswerRecord(r AnswerRecord) { e.answerRecord = &r }
 
 type Image struct {
 	Type string `json:"type"`
@@ -541,9 +566,9 @@ type Agent struct {
 	CompactingAt time.Time
 	// Effort is the reasoning/effort level the CLI last reported (e.g. "low",
 	// "medium", "high", "xhigh", "max", "auto").
-	Effort string
-	Usage  Usage
-	Changes    []Change // one entry per file, latest first
+	Effort  string
+	Usage   Usage
+	Changes []Change // one entry per file, latest first
 	// HookAt is the latest hook event for this agent. Hooks arrive while the
 	// native transcript is still being written, so it is evidence of life
 	// even when Seen is old (v1.22 卡住检测).

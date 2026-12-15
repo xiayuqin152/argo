@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 )
 
 // TestFirstReplyCacheUpgradeRebuildsOldIndex pins the older-cache rebuild. A
 // released v5 cache has no first_reply; a v6 cache written by the earlier
-// head-only record check may hold an empty or wrong one. The first reply is
-// behind both caches' offsets, so reusing them would keep that value forever.
+// head-only record check may hold an empty or wrong one. A v11 cache could
+// miss an in-place edit with a restored mtime. Reusing these offsets would
+// keep a stale first reply even on subsequent appends.
 // The next ordinary scan rebuilds the state and persists the current version;
 // it does not start a separate reply-only scan.
 func TestFirstReplyCacheUpgradeRebuildsOldIndex(t *testing.T) {
@@ -27,6 +29,7 @@ func TestFirstReplyCacheUpgradeRebuildsOldIndex(t *testing.T) {
 	}{
 		{"released v5 without the field", 5, ""},
 		{"v6 with a head-only miss", 6, "API Error: 503 旧值"},
+		{"v11 before change-time tracking", 11, "改写前的回复"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ix, home, cache := newIndex(t)
@@ -48,6 +51,8 @@ func TestFirstReplyCacheUpgradeRebuildsOldIndex(t *testing.T) {
 			c.Version = tc.version
 			for _, st := range c.Files {
 				st.FirstReply = tc.wrong
+				// These releases persisted only size and mtime.
+				st.TranscriptStamp = providers.TranscriptStamp{Size: st.Size, ModTime: st.ModTime}
 			}
 			if b, err = json.Marshal(c); err != nil {
 				t.Fatal(err)
@@ -330,5 +335,30 @@ func TestV9CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
 	b, err = os.ReadFile(file)
 	if err != nil || json.Unmarshal(b, &saved) != nil || saved.Version != cacheVersion {
 		t.Fatalf("cache not saved at v%d: version=%d err=%v", cacheVersion, saved.Version, err)
+	}
+}
+
+func TestV11CacheWithoutIdentityRebuildsCodexMixedUserBlocks(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	path := filepath.Join(home, ".codex", "sessions", "2026", "12", "10", "rollout-mixed.jsonl")
+	data := `{"type":"session_meta","payload":{"id":"mixed","cwd":"/work"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd=/work</environment_context>"},{"type":"input_text","text":"first prompt"}]}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first reply"}]}}` + "\n"
+	writeFile(t, path, data)
+	// The old v11 reader advanced past both records without finding a prompt.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := json.Marshal(cacheFile{Version: 11, Files: map[string]*fileState{
+		path: {Engine: "codex", Path: path, ID: "mixed", Root: true, Offset: info.Size(), TranscriptStamp: providers.TranscriptStamp{Size: info.Size(), ModTime: info.ModTime()}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(cache, "index.json"), string(old))
+	list, err := ix.List(context.Background(), "")
+	if err != nil || len(list) != 1 || list[0].Messages != 1 || list[0].FirstPrompt != "first prompt" || list[0].FirstReply != "first reply" {
+		t.Fatalf("old v11 cache missed mixed prompt and reply: %+v err=%v", list, err)
 	}
 }

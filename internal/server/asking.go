@@ -32,7 +32,7 @@ func lastAssistantText(lead model.Agent) string {
 		case "user":
 			return ""
 		case "assistant":
-			if strings.TrimSpace(e.Text) != "" {
+			if !e.Commentary && strings.TrimSpace(e.Text) != "" {
 				return e.Text
 			}
 		}

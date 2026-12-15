@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,9 +14,9 @@ func TestCodexNativeTitleIndexDeleteRecreateInvalidatesCache(t *testing.T) {
 	codexHome := filepath.Join(home, ".codex")
 	id := "0199aaaa-0000-7000-8000-0000000000d1"
 	path := filepath.Join(codexHome, "sessions", "2026", "12", "12", "rollout-"+id+".jsonl")
-	writeFile(t, path, ""+
-		`{"type":"session_meta","timestamp":"2026-12-12T10:00:00Z","payload":{"id":"`+id+`","cwd":"/work","source":"cli"}}`+"\n"+
-		`{"type":"response_item","timestamp":"2026-12-12T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"首条提示"}]}}`+"\n")
+	rollout := `{"type":"session_meta","timestamp":"2026-12-12T10:00:00Z","payload":{"id":"` + id + `","cwd":"/work","source":"cli"}}` + "\n" +
+		`{"type":"response_item","timestamp":"2026-12-12T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"首条提示"}]}}` + "\n"
+	writeFile(t, path, rollout)
 	indexPath := filepath.Join(codexHome, "session_index.jsonl")
 	writeFile(t, indexPath, `{"id":"`+id+`","thread_name":"旧标题"}`+"\n")
 
@@ -57,4 +58,51 @@ func TestCodexNativeTitleIndexDeleteRecreateInvalidatesCache(t *testing.T) {
 		t.Fatalf("fixture must preserve size and mtime: old=%+v new=%+v", oldInfo, newInfo)
 	}
 	assertTitle("新标题", "新标题")
+
+	// An atomic replacement has no intervening scan that can notice a
+	// missing file. Both a live touch and the library must see the new title.
+	tmp := indexPath + ".tmp"
+	writeFile(t, tmp, `{"id":"`+id+`","thread_name":"再改名"}`+"\n")
+	if err := os.Chtimes(tmp, newInfo.ModTime(), newInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := ix.Touch(ctx, "codex", codexHome, path); err != nil || !ok || row.NativeTitle != "再改名" {
+		t.Errorf("atomic title replacement: native title = %q, ok=%v err=%v", row.NativeTitle, ok, err)
+	}
+	assertTitle("再改名", "再改名")
+
+	// A failed read is not a title removal. Retry the same index on the
+	// next observation without changing its size or modification time.
+	t.Run("unreadable replacement", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("needs ordinary file permission checks")
+		}
+		writeFile(t, tmp, `{"id":"`+id+`","thread_name":"权限恢复"}`+"\n")
+		if err := os.Chmod(tmp, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, indexPath); err != nil {
+			t.Fatal(err)
+		}
+		ix.SyncNativeTitle(ctx, "codex", codexHome, id, path)
+		writeFile(t, path, strings.Replace(rollout, "首条提示", "改写提示", 1))
+		if row, ok, err := ix.Touch(ctx, "codex", codexHome, path); err != nil || !ok || row.NativeTitle != "再改名" || row.FirstPrompt != "改写提示" {
+			t.Errorf("reindex with unreadable titles: title=%q prompt=%q ok=%v err=%v", row.NativeTitle, row.FirstPrompt, ok, err)
+		}
+		if err := os.Chmod(indexPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if row, ok, err := ix.Touch(ctx, "codex", codexHome, path); err != nil || !ok || row.NativeTitle != "权限恢复" {
+			t.Errorf("title read not retried: %q, ok=%v err=%v", row.NativeTitle, ok, err)
+		}
+	})
+
+	// Preserve the file reader's handling of malformed rows, long rows
+	// and an unterminated last override.
+	writeFile(t, indexPath, `{"id":"`+id+`","thread_name":"first"}`+"\ninvalid\n"+
+		`{"id":"`+id+`","extra":"`+strings.Repeat("x", 70<<10)+`","thread_name":"last"}`)
+	assertTitle("last", "last")
 }

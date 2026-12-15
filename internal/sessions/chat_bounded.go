@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +12,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
@@ -24,6 +27,18 @@ import (
 const BoundedChatBytes = 1 << 20
 
 const boundedChatStringBytes = 64 << 10
+
+// Only the last long, multi-block Claude record is shared across requests.
+// Its original line and its retained index are each limited to maxRecord.
+var boundedChatCache atomic.Pointer[boundedChatCachedRecord]
+
+type boundedChatCachedRecord struct {
+	snapshot   providers.TranscriptStamp
+	stable     bool
+	start, end int64
+	digest     [sha256.Size]byte
+	projection boundedChatRecord
+}
 
 var errChatIdentityTooLarge = errors.New("原生会话身份超出聊天响应字节上限")
 
@@ -110,57 +125,8 @@ func parseChatCursor(raw string) (chatCursor, error) {
 	return chatCursor{offset, block}, nil
 }
 
-// openBoundedTranscript keeps the legacy whole-record reader unchanged while
-// making an unfinished native tail cancellable one chunk at a time.
-func openBoundedTranscript(ctx context.Context, path string) (*os.File, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, 0, err
-	}
-	size := info.Size()
-	if size == 0 {
-		return f, 0, nil
-	}
-	if err := ctx.Err(); err != nil {
-		f.Close()
-		return nil, 0, err
-	}
-	var last [1]byte
-	if n, err := f.ReadAt(last[:], size-1); err != nil && !errors.Is(err, io.EOF) {
-		f.Close()
-		return nil, 0, err
-	} else if n == 1 && last[0] == '\n' {
-		return f, size, nil
-	}
-	bufPtr := boundedChunkPool.Get().(*[]byte)
-	defer boundedChunkPool.Put(bufPtr)
-	buf := *bufPtr
-	for size > 0 {
-		if err := ctx.Err(); err != nil {
-			f.Close()
-			return nil, 0, err
-		}
-		n := min(int64(len(buf)), size)
-		read, err := f.ReadAt(buf[:n], size-n)
-		if err != nil && !errors.Is(err, io.EOF) {
-			f.Close()
-			return nil, 0, err
-		}
-		if i := bytes.LastIndexByte(buf[:read], '\n'); i >= 0 {
-			return f, size - n + int64(i) + 1, nil
-		}
-		size -= n
-	}
-	return f, 0, nil
-}
-
-// ReadBoundedChatPage reads locally from a block cursor, retaining at most one
-// native record and one response page. direction is before, after, or around;
+// ReadBoundedChatPage reads locally from a block cursor, retaining one
+// native record and one response page per request. direction is before, after, or around;
 // an absent cursor opens the tail. around starts at the named block (EOF opens
 // the tail). The legacy readers and their size/whole-record contracts are intact.
 func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction string, identity model.TerminalAgentIdentity) (BoundedChatPage, error) {
@@ -171,10 +137,7 @@ func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction strin
 // populated before baseWire JSON sizing so the serialized response strictly
 // stays within BoundedChatBytes.
 func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, direction string, identity model.TerminalAgentIdentity, lc ChatLifecycle) (BoundedChatPage, error) {
-	if err := ctx.Err(); err != nil {
-		return BoundedChatPage{}, err
-	}
-	f, size, err := openBoundedTranscript(ctx, path)
+	f, info, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return BoundedChatPage{}, err
 	}
@@ -192,7 +155,10 @@ func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, di
 	if err := checkCursor(f, cursor.offset, size); err != nil {
 		return BoundedChatPage{}, err
 	}
-	reader := boundedChatReader{ctx: ctx, f: f, size: size, engine: engine, recordStart: -1}
+	reader := boundedChatReader{ctx: ctx, f: f, info: info, size: size, engine: engine, recordStart: -1}
+	if entry := boundedChatCache.Load(); engine == "claude" && entry != nil && entry.snapshot.Identity == info.Identity && entry.end <= size {
+		reader.cached = entry
+	}
 	defer reader.release()
 	if cursor.block > 0 {
 		if cursor.offset == size {
@@ -272,7 +238,7 @@ func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, di
 				i = hi - 1 - step
 			}
 			at := chatCursor{start, i}
-			rawItem, err := blocks.item(ctx, start, i)
+			rawItem, err := blocks.item(ctx, f, engine, start, i)
 			if err != nil {
 				return BoundedChatPage{}, err
 			}
@@ -454,12 +420,12 @@ func boundedChatItem(raw BoundedChatItem, at chatCursor, cap int) BoundedChatIte
 }
 
 // A single cached chunk finds adjacent JSONL boundaries in either direction.
-// Decoding the record slices directly from the cached chunk when it fits, or
-// falls back to ReadAt through a SectionReader so it doesn't disturb the
-// boundary scan or read any other history into memory.
+// A long Claude record can also reuse its boundaries and block index across requests.
 type boundedChatReader struct {
 	ctx                    context.Context
 	f                      *os.File
+	info                   providers.TranscriptStamp
+	cached                 *boundedChatCachedRecord
 	size                   int64
 	engine                 string
 	bufPtr                 *[]byte
@@ -485,7 +451,53 @@ func (r *boundedChatReader) release() {
 	}
 }
 
+// An append changes the file stamp. Check just this complete record once
+// before reusing both boundaries and its index. The preceding LF matters
+// too: an edit can join two records without changing the second one's bytes.
+func (r *boundedChatReader) reuseRecord(c *boundedChatCachedRecord) (bool, error) {
+	if c.stable && c.snapshot == r.info {
+		return true, nil
+	}
+	if checkCursor(r.f, c.start, r.size) != nil {
+		return false, nil
+	}
+	stable := r.info.Stable()
+	h := sha256.New()
+	section := io.NewSectionReader(r.f, c.start, c.end-c.start)
+	if _, err := io.Copy(h, chatContextReader{r.ctx, section}); err != nil {
+		return false, err
+	}
+	if !bytes.Equal(h.Sum(nil), c.digest[:]) {
+		return false, nil
+	}
+	updated := *c
+	updated.snapshot, updated.stable = r.info, stable
+	boundedChatCache.CompareAndSwap(c, &updated)
+	return true, nil
+}
+
 func (r *boundedChatReader) boundary(at int64, forward bool) (int64, error) {
+	if forward && at == r.recordStart {
+		return r.recordEnd, nil
+	}
+	if !forward && r.recordStart >= 0 && at == r.recordEnd {
+		return r.recordStart, nil
+	}
+	if c := r.cached; c != nil && (forward && at == c.start || !forward && at == c.end) {
+		ok, err := r.reuseRecord(c)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			projection := c.projection
+			r.recordStart, r.recordEnd, r.projection = c.start, c.end, &projection
+			if forward {
+				return c.end, nil
+			}
+			return c.start, nil
+		}
+		r.cached = nil
+	}
 	pos := at
 	if !forward {
 		pos-- // exclude this record's terminating newline
@@ -532,6 +544,21 @@ func (r *boundedChatReader) boundary(at int64, forward bool) (int64, error) {
 	return 0, nil
 }
 
+func readChatSpan(ctx context.Context, f *os.File, start, end int64) ([]byte, error) {
+	data := make([]byte, end-start)
+	for off := start; off < end; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		next := min(off+pageChunk, end)
+		if _, err := f.ReadAt(data[off-start:next-start], off); err != nil {
+			return nil, err
+		}
+		off = next
+	}
+	return data, nil
+}
+
 func (r *boundedChatReader) record(start, end int64) (*boundedChatRecord, error) {
 	if start == r.recordStart && end == r.recordEnd {
 		return r.projection, nil
@@ -559,11 +586,26 @@ func (r *boundedChatReader) record(start, end int64) (*boundedChatRecord, error)
 	// Unlike pageRecord, this opt-in reader does not discard records over
 	// maxRecord. It decodes one record, then bounds every outgoing field.
 	var object map[string]any
-	if r.used > 0 && start >= r.base && end <= r.base+int64(r.used) {
+	var line []byte
+	inChunk := r.used > 0 && start >= r.base && end <= r.base+int64(r.used)
+	cacheSized := r.engine == "claude" && end-start > pageChunk && end-start <= maxRecord
+	stable := cacheSized && r.info.Stable()
+	if inChunk {
+		line = r.buf[start-r.base : end-r.base]
+	} else if cacheSized {
+		// The boundary scan already established the exact length. Read into
+		// one allocation instead of growing a Decoder buffer geometrically.
+		var err error
+		line, err = readChatSpan(r.ctx, r.f, start, end)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if line != nil {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(r.buf[start-r.base:end-r.base], &object); err != nil {
+		if err := json.Unmarshal(line, &object); err != nil {
 			var syntax *json.SyntaxError
 			var valueType *json.UnmarshalTypeError
 			if !errors.As(err, &syntax) && !errors.As(err, &valueType) {
@@ -602,22 +644,144 @@ func (r *boundedChatReader) record(start, end int64) (*boundedChatRecord, error)
 	}
 	projection, err := newBoundedChatRecord(r.ctx, r.engine, object)
 	r.projection = projection
+	if err == nil && cacheSized && len(projection.indices) > 1 {
+		// The first request already owns the decoded tools. Later requests
+		// read only the tools they visit from the validated file snapshot.
+		cached := *projection
+		ok, err := cached.compactForCache(r.ctx, line)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			boundedChatCache.Store(&boundedChatCachedRecord{
+				snapshot: r.info, stable: stable, start: start, end: end, digest: sha256.Sum256(line), projection: cached,
+			})
+		}
+	}
 	return projection, err
 }
 
-// Claude arrays can share a very large uuid/cwd/timestamp. Keep native block
-// indices, not a vector of ChatItems with copied shared IDs. Only blocks visited
-// by the current page are projected; the native JSON decoding remains O(record).
+// Only index visible Claude blocks. Shared identifiers can be much larger
+// than a block and must not be expanded across the whole record.
 type boundedChatRecord struct {
-	single     []BoundedChatItem
-	record     map[string]any
-	message    map[string]any
-	attachment map[string]any
-	blocks     []any
-	indices    []int
-	shared     providers.ChatItem
-	cut        []string
-	prepared   bool
+	single   []BoundedChatItem
+	role     string
+	indices  []int              // native positions of visible blocks
+	raw      []any              // request-local decoded content
+	blocks   []boundedChatBlock // compact visible blocks for a cached record
+	shared   providers.ChatItem
+	cut      []string
+	prepared bool
+	// Reuse a single-block provider envelope within this request only.
+	record, textBlock map[string]any
+	content           []any
+}
+
+type boundedChatBlock struct {
+	text               string
+	encoded            []byte // a small tool's native JSON
+	image              *providers.ChatImage
+	toolStart, toolEnd uint32 // relative to the at-most-maxRecord line
+	thinking           bool
+}
+
+// Match the decoded map's exact keys and last occurrence, including escapes.
+func chatFieldStart(line []byte, object int, field string) int {
+	var start int
+	chatFields(line, object, func(key []byte, value int) {
+		if string(key) == field {
+			start = value
+		}
+	})
+	return start
+}
+
+// Keep scalar fields, validated image metadata and tool ranges. Neither the
+// raw line nor the decoded tool graph survives the request.
+func (r *boundedChatRecord) compactForCache(ctx context.Context, line []byte) (bool, error) {
+	size := int(reflect.TypeFor[boundedChatCachedRecord]().Size()) + len(r.role) + len(r.shared.ID) + len(r.shared.At) + len(r.shared.Cwd) +
+		cap(r.indices)*int(reflect.TypeFor[int]().Size()) + len(r.indices)*int(reflect.TypeFor[boundedChatBlock]().Size())
+	if size > maxRecord {
+		return false, nil
+	}
+	blocks := make([]boundedChatBlock, len(r.indices))
+	var next, pos, toolBytes int
+	for i, native := range r.indices {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		b := &blocks[i]
+		switch raw := r.raw[native].(type) {
+		case *providers.ChatImage:
+			b.image = raw
+			size += int(reflect.TypeFor[providers.ChatImage]().Size()) + len(raw.Type)
+		case map[string]any:
+			kind := str(raw["type"])
+			if kind == "text" || kind == "thinking" {
+				b.thinking, b.text = kind == "thinking", str(raw[kind])
+				size += len(b.text)
+			} else {
+				// Walk the native array only when a tool needs a range, including
+				// skipped blocks in the native position count.
+				if pos == 0 {
+					msg := chatFieldStart(line, navSkipSpace(line, 0), "message")
+					pos = chatFieldStart(line, msg, "content") + 1
+				}
+				for next < native {
+					pos = chatValueEnd(line, pos) + 1
+					next++
+				}
+				start := navSkipSpace(line, pos)
+				end := chatValueEnd(line, start)
+				b.toolStart, b.toolEnd = uint32(start), uint32(end)
+				if n := end - start; n <= pageChunk-toolBytes {
+					toolBytes += n
+				}
+				next, pos = native+1, end+1
+			}
+		}
+		if size > maxRecord {
+			return false, nil
+		}
+	}
+	packChatText(blocks)
+	// A single chunk of small tools avoids a ReadAt per item, only when
+	// it fits alongside the index and all scalar fields.
+	if toolBytes > 0 && toolBytes <= maxRecord-size {
+		tools := make([]byte, toolBytes)
+		for i := range blocks {
+			b := &blocks[i]
+			if n := int(b.toolEnd - b.toolStart); n > 0 && n <= len(tools) {
+				b.encoded, tools = tools[:n:n], tools[n:]
+				copy(b.encoded, line[b.toolStart:b.toolEnd])
+			}
+		}
+	}
+	r.blocks, r.raw = blocks, nil
+	return true, nil
+}
+
+// Pack short strings without retaining separate decoder allocations or
+// copying them on every page. One returned text pins at most one chunk of
+// neighbours. A larger string already owns its storage.
+func packChatText(blocks []boundedChatBlock) {
+	for len(blocks) > 0 {
+		n, size := 1, len(blocks[0].text)
+		for n < len(blocks) && size+len(blocks[n].text) <= pageChunk {
+			size += len(blocks[n].text)
+			n++
+		}
+		if n > 1 && size > 0 {
+			var texts strings.Builder
+			texts.Grow(size)
+			for i := range n {
+				start := texts.Len()
+				texts.WriteString(blocks[i].text)
+				blocks[i].text = texts.String()[start:]
+			}
+		}
+		blocks = blocks[n:]
+	}
 }
 
 func newBoundedChatRecord(ctx context.Context, engine string, object map[string]any) (*boundedChatRecord, error) {
@@ -627,7 +791,6 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 	if engine != "claude" || object["isMeta"] == true || providers.ClaudePeerOrigin(object) || providers.ClaudeAttachmentPeerOrigin(object) {
 		return &boundedChatRecord{single: boundedChatRecordItems(engine, object)}, ctx.Err()
 	}
-	str := func(v any) string { s, _ := v.(string); return s }
 	if str(object["type"]) == "attachment" {
 		att, _ := object["attachment"].(map[string]any)
 		blocks, array := att["prompt"].([]any)
@@ -642,15 +805,8 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 		if at == "" {
 			at = str(att["timestamp"])
 		}
-		r := &boundedChatRecord{record: maps.Clone(object), attachment: maps.Clone(att), blocks: blocks,
+		r := &boundedChatRecord{role: "attachment", raw: blocks,
 			shared: providers.ChatItem{ID: id, At: at, Cwd: str(object["cwd"])}}
-		r.record["uuid"], r.record["timestamp"], r.record["cwd"] = "", "", ""
-		r.attachment["source_uuid"], r.attachment["delivery_id"], r.attachment["timestamp"], r.attachment["prompt"] = "", "", "", "bounded envelope probe"
-		r.attachment["origin"] = map[string]any{"kind": "human"}
-		r.record["attachment"] = r.attachment
-		if len(providers.ChatRecord("claude", r.record)) == 0 {
-			return &boundedChatRecord{}, ctx.Err()
-		}
 		for i, raw := range blocks {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -663,7 +819,8 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 					r.indices = append(r.indices, i)
 				}
 			case "image":
-				if providers.ChatClaudeImageWanted(block) {
+				if image, ok := providers.ChatClaudeImage(block); ok {
+					blocks[i] = &image
 					r.indices = append(r.indices, i)
 				}
 			}
@@ -679,14 +836,13 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 	if id == "" {
 		id = str(message["id"])
 	}
-	r := &boundedChatRecord{record: maps.Clone(object), message: maps.Clone(message), blocks: blocks,
+	r := &boundedChatRecord{role: str(object["type"]), raw: blocks,
 		shared: providers.ChatItem{ID: id, At: str(object["timestamp"]), Cwd: str(object["cwd"])}}
-	// Shared metadata is never passed through the multi-block provider path.
-	// A small envelope probe reuses the provider's sidechain/meta/role filters.
-	r.record["uuid"], r.record["timestamp"], r.record["cwd"] = "", "", ""
-	r.message["id"], r.message["content"] = "", "bounded envelope probe"
-	r.record["message"] = r.message
-	if len(providers.ChatRecord("claude", r.record)) == 0 {
+	// Reuse the provider's envelope filters without expanding shared fields.
+	probe := maps.Clone(object)
+	probe["uuid"], probe["timestamp"], probe["cwd"] = "", "", ""
+	probe["message"] = map[string]any{"content": "bounded envelope probe"}
+	if len(providers.ChatRecord("claude", probe)) == 0 {
 		return &boundedChatRecord{}, ctx.Err()
 	}
 	for i, raw := range blocks {
@@ -697,22 +853,24 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 		switch str(block["type"]) {
 		case "text":
 			text := str(block["text"])
-			if text == "" {
-				continue
-			}
-			if str(object["type"]) == "user" && !providers.ChatUserTextWanted(text) && !providers.ChatClaudeLocalCommandWanted(text) {
+			if text == "" || r.role == "user" && !providers.ChatUserTextWanted(text) && !providers.ChatClaudeLocalCommandWanted(text) {
 				continue
 			}
 		case "image":
-			if str(object["type"]) != "user" || !providers.ChatClaudeImageWanted(block) {
+			if r.role != "user" {
 				continue
 			}
+			image, ok := providers.ChatClaudeImage(block)
+			if !ok {
+				continue
+			}
+			blocks[i] = &image
 		case "thinking":
 			if str(block["thinking"]) == "" {
 				continue
 			}
 		case "tool_use", "tool_result":
-			// Tool input is always JSON text; results retain even empty output.
+			// Tool input is JSON text. Results retain even empty output.
 		default:
 			continue
 		}
@@ -722,18 +880,18 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 }
 
 func (r *boundedChatRecord) count() int {
-	if r.record == nil {
+	if r.role == "" {
 		return len(r.single)
 	}
 	return len(r.indices)
 }
 
-func (r *boundedChatRecord) item(ctx context.Context, offset int64, index int) (BoundedChatItem, error) {
+func (r *boundedChatRecord) item(ctx context.Context, f *os.File, engine string, offset int64, index int) (BoundedChatItem, error) {
 	if err := ctx.Err(); err != nil {
 		return BoundedChatItem{}, err
 	}
 	var item BoundedChatItem
-	if r.record == nil {
+	if r.role == "" {
 		item = r.single[index]
 	} else {
 		if !r.prepared {
@@ -760,13 +918,57 @@ func (r *boundedChatRecord) item(ctx context.Context, offset int64, index int) (
 			r.prepared = true
 		}
 		native := r.indices[index]
-		if r.attachment != nil {
-			r.attachment["prompt"] = []any{r.blocks[native]}
+		var b boundedChatBlock
+		var block map[string]any
+		if r.raw != nil {
+			block, _ = r.raw[native].(map[string]any)
+			b.image, _ = r.raw[native].(*providers.ChatImage)
 		} else {
-			r.message["content"] = []any{r.blocks[native]}
+			b = r.blocks[index]
 		}
-		if projected := boundedChatRecordItems("claude", r.record); len(projected) > 0 {
-			item = projected[0]
+		if b.image != nil {
+			item.ChatItem = providers.ChatItem{Type: "message", Role: "user", Images: []providers.ChatImage{*b.image}}
+		} else {
+			if r.record == nil {
+				r.content = make([]any, 1)
+				r.record = map[string]any{"type": r.role}
+				if r.role == "attachment" {
+					r.record["attachment"] = map[string]any{
+						"type": "queued_command", "commandMode": "prompt",
+						"origin": map[string]any{"kind": "human"}, "prompt": r.content,
+					}
+				} else {
+					r.record["message"] = map[string]any{"content": r.content}
+				}
+			}
+			if b.toolEnd != 0 {
+				data := b.encoded
+				if data == nil {
+					var err error
+					data, err = readChatSpan(ctx, f, offset+int64(b.toolStart), offset+int64(b.toolEnd))
+					if err != nil {
+						return BoundedChatItem{}, err
+					}
+				}
+				if err := json.Unmarshal(data, &block); err != nil {
+					return BoundedChatItem{}, err
+				}
+			} else if block == nil {
+				if r.textBlock == nil {
+					r.textBlock = map[string]any{}
+				}
+				clear(r.textBlock)
+				kind := "text"
+				if b.thinking {
+					kind = "thinking"
+				}
+				r.textBlock["type"], r.textBlock[kind] = kind, b.text
+				block = r.textBlock
+			}
+			r.content[0] = block
+			if projected := boundedChatRecordItems("claude", r.record); len(projected) > 0 {
+				item = projected[0]
+			}
 		}
 		item.ID = fmt.Sprintf("%s:%d", r.shared.ID, native)
 		item.At = r.shared.At
@@ -780,7 +982,7 @@ func (r *boundedChatRecord) item(ctx context.Context, offset int64, index int) (
 			item.Cwd = r.shared.Cwd
 		}
 	}
-	item.ID = recordItemID(item.ID, offset)
+	item.ID = providers.ChatItemID(engine, item.ID, offset)
 	item.Offset = offset
 	return item, ctx.Err()
 }

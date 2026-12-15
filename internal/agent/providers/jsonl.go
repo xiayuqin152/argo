@@ -4,14 +4,61 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 	"time"
-
-	"encoding/json"
 )
+
+// TranscriptStamp binds cached native records to the file we opened. The
+// change time detects in-place edits even when the writer restores mtime.
+type TranscriptStamp struct {
+	Identity transcriptIdentity `json:"identity,omitzero"`
+	Size     int64              `json:"size,omitempty"`
+	ModTime  time.Time          `json:"mtime,omitzero"`
+	CTime    int64              `json:"ctime,omitempty"`
+}
+
+type transcriptIdentity struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+}
+
+// StampTranscript captures the file identity and version in one stat.
+func StampTranscript(info os.FileInfo) TranscriptStamp {
+	st := info.Sys().(*syscall.Stat_t)
+	return TranscriptStamp{
+		Identity: transcriptIdentity{Device: uint64(st.Dev), Inode: uint64(st.Ino)},
+		Size:     info.Size(),
+		ModTime:  info.ModTime().UTC(),
+		CTime:    taskMetaCtime(info).UnixNano(),
+	}
+}
+
+// OpenChangedTranscript returns a nil file on a cache hit. A missing stamp
+// goes straight to Open. A rename can replace the path after
+// Stat, so all read decisions use the descriptor's own metadata.
+func OpenChangedTranscript(path string, cached TranscriptStamp) (*os.File, os.FileInfo, error) {
+	if cached != (TranscriptStamp{}) {
+		info, err := os.Stat(path)
+		if err != nil || cached == StampTranscript(info) {
+			return nil, info, err
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || cached == StampTranscript(info) {
+		f.Close()
+		return nil, info, err
+	}
+	return f, info, nil
+}
 
 type object map[string]any
 
@@ -61,6 +108,7 @@ type jsonlFile struct {
 	trim           func([]byte) []byte
 	path           string
 	offset         int64
+	recordStart    int64 // start of the complete line currently being visited
 	bad, oversized int
 	identity       os.FileInfo // the file read so far; a replaced file is read again
 	// eof is independent of parse warnings: a completed scan can retain bad
@@ -112,33 +160,43 @@ func (f *jsonlFile) read(keep func([]byte) bool, visit func(object)) error {
 // counters instead of rounding them through map[string]any's float64 values.
 func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error) error {
 	f.eof = false
-	if f.ctx != nil {
-		if err := f.ctx.Err(); err != nil {
-			return err
-		}
+	ctx := f.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	limit := f.maxSize
 	if limit == 0 {
 		limit = maxRecord
 	}
-	// Most polls find nothing new: one stat answers that without opening.
+	// Only a fully consumed stamp can answer a poll without opening the
+	// file. A partial final record has to be visited again from its start.
+	var prev, cached TranscriptStamp
 	if f.identity != nil {
-		if info, err := os.Stat(f.path); err == nil && info.Size() == f.offset && os.SameFile(f.identity, info) {
-			f.eof = true
-			return f.err()
+		prev = StampTranscript(f.identity)
+		if prev.Size == f.offset {
+			cached = prev
 		}
 	}
-	file, err := os.Open(f.path)
+	file, info, err := OpenChangedTranscript(f.path, cached)
 	if err != nil {
 		return err
+	}
+	if file == nil {
+		f.eof = true
+		return f.err()
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() < f.offset || f.identity != nil && !os.SameFile(f.identity, info) {
+	stamp := StampTranscript(info)
+	if stamp.Size < f.offset || f.identity != nil && (stamp.Identity != prev.Identity || stamp.Size == prev.Size && stamp != prev) {
 		return errTruncated
+	}
+	if stamp.Size > 0 {
+		if err := stamp.WaitStable(ctx); err != nil {
+			return err
+		}
 	}
 	f.identity = info
 	if info.Size() == f.offset {
@@ -153,7 +211,7 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 	// ErrBufferFull path below at any buffer size).
 	var source io.Reader = file
 	if f.reader != nil {
-		source = f.reader(f.ctx, file)
+		source = f.reader(f.ctx, file) // background loads have no request context
 	}
 	r := bufio.NewReaderSize(source, int(min(max(info.Size()-f.offset, 4<<10), 256<<10)))
 	var long bytes.Buffer
@@ -163,14 +221,12 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 		limitOffset = f.offset + f.maxOffset
 	}
 	for {
-		if f.ctx != nil {
-			if err := f.ctx.Err(); err != nil {
-				return err
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		line, readErr := r.ReadSlice('\n')
-		if f.ctx != nil && f.ctx.Err() != nil {
-			return f.ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if readErr == io.EOF {
 			f.eof = true
@@ -199,14 +255,12 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 				if readErr != bufio.ErrBufferFull {
 					break
 				}
-				if f.ctx != nil {
-					if err := f.ctx.Err(); err != nil {
-						return err
-					}
+				if err := ctx.Err(); err != nil {
+					return err
 				}
 				line, readErr = r.ReadSlice('\n')
-				if f.ctx != nil && f.ctx.Err() != nil {
-					return f.ctx.Err()
+				if err := ctx.Err(); err != nil {
+					return err
 				}
 				size += int64(len(line))
 			}
@@ -233,6 +287,7 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 		case oversized:
 			f.oversized++
 		case len(bytes.TrimSpace(line)) > 0:
+			f.recordStart = f.offset - size
 			if err := visit(line); err != nil {
 				if errors.Is(err, errStopScan) {
 					f.offset -= size

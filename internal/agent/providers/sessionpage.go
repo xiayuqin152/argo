@@ -437,7 +437,8 @@ func (r *SessionReader) record(record map[string]any, exporting bool) (entries, 
 		if strings.TrimSpace(e.Text) == "" {
 			continue
 		}
-		if e.Role == "user" && !persona && isHarnessInjectedUserText(e.Text) {
+		// Codex already filtered the raw blocks before unwrapping pasted logs.
+		if r.engine == "claude" && e.Role == "user" && !persona && isHarnessInjectedUserText(e.Text) {
 			continue
 		}
 		entries = append(entries, e)
@@ -636,6 +637,8 @@ func (r *SessionReader) reset() {
 		cf.startOrdinal = 0
 		cf.metadataSeen = false
 		cf.turn = ""
+		cf.answerTurn = ""
+		cf.pendingAnswer = codexPendingAnswer{}
 		cf.turnEvents = false
 		cf.created = time.Time{}
 		cf.rules = nil

@@ -237,8 +237,10 @@ func ChatRecordCWD(engine string, record map[string]any) string {
 	return chatCWD(o)
 }
 
-func chatItemFullID(id string, offset int64) string {
-	if id == "" || strings.HasPrefix(id, ":") {
+// ChatItemID preserves native IDs. A leading colon denotes a block with
+// no record ID only for Claude, which appends ":<index>" to each block.
+func ChatItemID(engine, id string, offset int64) string {
+	if id == "" || engine == "claude" && strings.HasPrefix(id, ":") {
 		return fmt.Sprintf("record:%d:%s", offset, id)
 	}
 	return id
@@ -326,7 +328,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 			}
 			id := claudePromptID(o)
 			for i, raw := range arr(nested(o, "attachment", "prompt")) {
-				if chatItemFullID(fmt.Sprintf("%s:%d", id, i), offset) != itemID {
+				if ChatItemID(engine, fmt.Sprintf("%s:%d", id, i), offset) != itemID {
 					continue
 				}
 				if b64, ok := claudeBlockBase64(obj(raw)); ok {
@@ -348,7 +350,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 		m := obj(o["message"])
 		id := firstNonEmpty(str(o["uuid"]), str(m["id"]))
 		for i, raw := range arr(m["content"]) {
-			if chatItemFullID(fmt.Sprintf("%s:%d", id, i), offset) != itemID {
+			if ChatItemID(engine, fmt.Sprintf("%s:%d", id, i), offset) != itemID {
 				continue
 			}
 			b := obj(raw)
@@ -373,7 +375,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 			return "", nil, false
 		}
 		p := obj(o["payload"])
-		if chatItemFullID(str(p["id"]), offset) != itemID {
+		if ChatItemID(engine, str(p["id"]), offset) != itemID {
 			return "", nil, false
 		}
 		switch str(p["type"]) {
@@ -383,10 +385,8 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 				return "", nil, false
 			}
 			content := arr(p["content"])
-			if role == "user" {
-				if isHarnessInjectedUserText(strings.Join(codexMessageTexts(content, role), "\n")) {
-					return "", nil, false
-				}
+			if role == "user" && !CodexUserContent(content).hasImage {
+				return "", nil, false
 			}
 			return extractCodexChatImage(content, index, false)
 		case "function_call_output", "custom_tool_call_output":
@@ -592,27 +592,6 @@ func IsCodexImageFramingBlock(i, n int, blockType func(int) string, blockText fu
 	return false
 }
 
-// codexMessageTexts extracts text blocks from a Codex response_item message.
-// For user messages, it excludes Codex's synthetic <image ...> and </image>
-// input_text framing blocks immediately wrapping an input_image or local_image
-// block, while preserving standalone user text that has no sibling image block.
-func codexMessageTexts(content []any, role string) []string {
-	var texts []string
-	blockType := func(k int) string { return str(obj(content[k])["type"]) }
-	blockText := func(k int) string { return str(obj(content[k])["text"]) }
-	for i := 0; i < len(content); i++ {
-		t := blockType(i)
-		switch t {
-		case "input_text", "output_text":
-			if role == "user" && IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
-				continue
-			}
-			texts = append(texts, blockText(i))
-		}
-	}
-	return texts
-}
-
 func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int) []ChatItem {
 	o := obj(record)
 	recordCwd := chatCWD(o)
@@ -814,10 +793,18 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				if role != "user" && role != "assistant" {
 					return nil
 				}
-				content := arr(p["content"])
-				texts := codexMessageTexts(content, role)
+				var text string
+				if role == "user" {
+					m := CodexUserContent(p["content"])
+					if m.Text == "" && !m.hasImage {
+						return nil
+					}
+					text = m.Text
+				} else {
+					text = MessageText(p["content"])
+				}
 				var imgs []ChatImage
-				for _, c := range content {
+				for _, c := range arr(p["content"]) {
 					b := obj(c)
 					switch str(b["type"]) {
 					case "input_image", "local_image":
@@ -826,12 +813,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 						}
 					}
 				}
-				text := strings.Join(texts, "\n")
-				if role == "user" {
-					user(id, text, imgs)
-				} else {
-					add(id, "message", role, text, "", "", "", imgs)
-				}
+				add(id, "message", role, text, "", "", "", imgs)
 			case "reasoning":
 				var parts []string
 				for _, c := range arr(p["summary"]) {

@@ -34,6 +34,117 @@ func nativeTurnFixture(t *testing.T, engine string) (ManualSession, func(...map[
 	return s, appendRecords
 }
 
+func TestCodexMixedUserBlocksLive(t *testing.T) {
+	s, add := nativeTurnFixture(t, "codex")
+	var tails NativeTurns
+	snapshot := func() model.Agent {
+		t.Helper()
+		a, err := tails.Snapshot(context.Background(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	add(call("q", "request_user_input_async", object{"questions": []any{object{"title": "Which color?"}}}, 1),
+		native("event_msg", object{"type": "task_complete"}, 2),
+		ledgerTurnRecord("codex", "blank", " \n ", 3))
+	if a := snapshot(); a.Status != model.Done || a.Ask == nil {
+		t.Errorf("blank user block resumed a completed turn: status=%s ask=%+v", a.Status, a.Ask)
+	}
+
+	add(native("response_item", object{"type": "message", "role": "user", "id": "u", "content": []any{
+		object{"type": "input_text", "text": "<environment_context>cwd=/work</environment_context>"},
+		object{"type": "input_text", "text": "Use blue"},
+		object{"type": "input_text", "text": "<send_user_message_question_reply>blue</send_user_message_question_reply>"},
+		object{"type": "input_text", "text": "on the chart"},
+	}}, 4))
+	if a := snapshot(); a.Status != model.Active || a.Ask != nil || len(a.UserTurns) != 1 || a.UserTurns[0].NativeID != "u" || a.UserTurns[0].Text != "Use blue\non the chart" {
+		t.Fatalf("mixed async reply: status=%s ask=%+v turns=%+v", a.Status, a.Ask, a.UserTurns)
+	}
+	add(native("event_msg", object{"type": "item_completed", "item": object{
+		"type": "AgentMessage", "id": "a", "phase": "final_answer", "content": []any{object{"type": "Text", "text": "Updated"}},
+	}}, 5))
+	if a := snapshot(); a.Status != model.Done || len(a.Entries) == 0 || a.Entries[len(a.Entries)-1].Text != "Updated" {
+		t.Fatalf("event-only answer: status=%s entries=%+v", a.Status, a.Entries)
+	}
+	add(native("response_item", object{"type": "message", "role": "user", "id": "picture", "content": []any{
+		object{"type": "input_text", "text": "<image>"}, object{"type": "local_image", "path": "/work/a.png"}, object{"type": "input_text", "text": "</image>"},
+	}}, 6))
+	if a := snapshot(); a.Status != model.Active || len(a.UserTurns) != 1 {
+		t.Fatalf("image-only turn: status=%s turns=%+v", a.Status, a.UserTurns)
+	}
+}
+
+func TestCodexQuotedAsyncReplyAcrossBlocks(t *testing.T) {
+	const example = `<send_user_message_question_reply>[{"questionItemId":["request_user_input_async","second",0],"answer":"quoted example"}]</send_user_message_question_reply>`
+	user := func(id string, second int, texts ...string) object {
+		blocks := make([]any, 0, len(texts))
+		for _, text := range texts {
+			blocks = append(blocks, object{"type": "input_text", "text": text})
+		}
+		return native("response_item", object{"type": "message", "role": "user", "id": id, "content": blocks}, second)
+	}
+	for _, tc := range []struct {
+		name   string
+		blocks []string
+	}{
+		{"backticks", []string{"Log example:\n```text", example, "```\nExplain this."}},
+		{"tildes", []string{"Log example:\n~~~~text", "~~~", example, "~~~~"}},
+		{"blockquote", []string{"Log example:", "> " + example}},
+		{"indented code", []string{"Log example:\n", "    " + example}},
+		{"incomplete envelope", []string{strings.TrimSuffix(example, codexQuestionReplyClose)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms, add := nativeTurnFixture(t, "codex")
+			var tails NativeTurns
+			ctx := context.Background()
+			ask := func(id string, second int) object {
+				return call(id, "request_user_input_async", object{"questions": []any{object{"title": "Use blue?"}}}, second)
+			}
+			add(ask("first", 1), ask("second", 2), user("late-first", 3, strings.Replace(example, `"second"`, `"first"`, 1)))
+			add(user("literal", 4, tc.blocks...))
+			want := strings.Join(tc.blocks, "\n")
+			a, err := tails.Snapshot(ctx, ms)
+			if err != nil || a.Ask == nil || a.Ask.ID != "second" || len(a.UserTurns) != 1 || a.UserTurns[0].Text != want {
+				t.Errorf("quoted reply changed the live turn: ask=%+v turns=%+v err=%v", a.Ask, a.UserTurns, err)
+			}
+			if seen, edited, _, err := SawPromptOrAny("codex", ms.Transcript, 0, want); err != nil || !seen || edited {
+				t.Errorf("quoted reply lost from delivery: seen=%v edited=%v err=%v", seen, edited, err)
+			}
+			add(user("actual-reply", 5, example))
+			a, err = tails.Snapshot(ctx, ms)
+			if err != nil || a.Ask != nil || len(a.UserTurns) != 1 {
+				t.Errorf("native reply transition: ask=%+v turns=%+v err=%v", a.Ask, a.UserTurns, err)
+			}
+		})
+	}
+}
+
+func TestCodexEventAnswerSettlesUserReply(t *testing.T) {
+	for name, parse := range map[string]func(*codexCollector, string, string) error{"wire": (*codexCollector).parse, "object": codexParseReference} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			event := native("event_msg", object{"type": "item_completed", "item": object{
+				"type": "AgentMessage", "id": "a", "phase": "final", "content": "Updated",
+			}}, 4)
+			writeLines(t, path, codexMeta("root", "", ""),
+				native("event_msg", object{"type": "task_started", "turn_id": "t"}, 1),
+				call("q", "request_user_input_async", object{"questions": []any{object{"title": "Which color?"}}}, 2),
+				ledgerTurnRecord("codex", "u", "Use blue", 3), event)
+			c := newCodexCollector(model.Agent{ID: "root"})
+			if err := parse(c, path, "root"); err != nil {
+				t.Fatal(err)
+			}
+			if a := c.agents["root"]; a.Status != model.Active || a.Ask != nil {
+				t.Errorf("final event after user answer: status=%s ask=%+v", a.Status, a.Ask)
+			}
+			if entries := c.agents["root"].Entries; len(entries) == 0 || entries[len(entries)-1].Text != "Updated" {
+				t.Errorf("string event answer missing: %+v", entries)
+			}
+		})
+	}
+}
+
 func TestNativeTurnsBoundedIncrementalAndRotation(t *testing.T) {
 	for _, engine := range []string{"claude", "codex"} {
 		t.Run(engine, func(t *testing.T) {
@@ -134,6 +245,95 @@ func TestNativeTurnsBoundedIncrementalAndRotation(t *testing.T) {
 			lead, err = tails.Snapshot(context.Background(), s)
 			if err != nil || lead.Status != model.Active || len(lead.UserTurns) != 1 {
 				t.Fatal("replacement retained old turn", err)
+			}
+		})
+	}
+}
+
+func TestNativeTurnsRestoredMtime(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	// Exercise each reader independently so a slower first read in another
+	// reader cannot hide a rewrite in the same filesystem clock tick.
+	for _, reader := range []string{"native", "managed", "manual"} {
+		t.Run(reader, func(t *testing.T) {
+			s, _ := nativeTurnFixture(t, "codex")
+			mtime := time.Unix(1700000000, 0)
+			var tails NativeTurns
+			var loader Loader
+			var manual ManualTails
+			t.Cleanup(manual.Close)
+			for _, want := range []string{"old", "new"} {
+				writeLines(t, s.Transcript, codexMeta(s.ID, "", ""), native("response_item", object{
+					"type": "message", "role": "assistant", "id": "a", "phase": "final_answer",
+					"content": []any{object{"type": "output_text", "text": want}},
+				}, 1))
+				if err := os.Chtimes(s.Transcript, mtime, mtime); err != nil {
+					t.Fatal(err)
+				}
+				var agent model.Agent
+				switch reader {
+				case "native":
+					if _, ready := tails.Cached(s); ready {
+						t.Error("published cached reply after equal-size in-place rewrite")
+					}
+					var err error
+					agent, err = tails.Snapshot(t.Context(), s)
+					if err != nil {
+						t.Fatal(err)
+					}
+				case "managed":
+					m := model.Manifest{ID: "rewrite", NativeHome: filepath.Dir(s.Transcript), Profile: model.Profile{Engine: s.Engine}, RootSessionID: s.ID, Transcript: s.Transcript}
+					if want == "new" {
+						if _, ok := loader.Refresh(m); ok {
+							t.Error("managed refresh accepted rewritten transcript")
+						}
+					}
+					agent = loader.Load(m).Agents[0]
+				case "manual":
+					agent = waitManual(t, &manual, s).Agents[0]
+				}
+				if len(agent.Entries) != 1 || agent.Entries[0].Text != want {
+					t.Fatalf("snapshot, want %q: %+v", want, agent.Entries)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexNativeCachesFollowIdentity(t *testing.T) {
+	for name, write := range map[string]func(*testing.T, string, ...any){"rewrite": writeLines, "replace": replaceFile} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			s := ManualSession{Engine: "codex", ID: "one", Transcript: filepath.Join(home, "rollout.jsonl")}
+			index := filepath.Join(home, "session_index.jsonl")
+			mtime := time.Unix(1700000000, 0)
+			update := func(id, title string) {
+				t.Helper()
+				write(t, s.Transcript, codexMeta(id, "", ""))
+				write(t, index, object{"id": s.ID, "thread_name": title})
+				for _, path := range []string{s.Transcript, index} {
+					if err := os.Chtimes(path, mtime, mtime); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			update("one", "old")
+			var tails NativeTurns
+			if _, err := tails.Snapshot(t.Context(), s); err != nil {
+				t.Fatal(err)
+			}
+			if got := codexThreadTitle(home, s.ID); got != "old" {
+				t.Fatalf("initial title = %q", got)
+			}
+			update("two", "new")
+			if _, err := tails.Snapshot(t.Context(), s); err == nil {
+				t.Error("old session accepted a different thread")
+			}
+			if meta, ok := readCodexRoot(s.Transcript); !ok || meta.ID != "two" {
+				t.Errorf("stale root ID = %q", meta.ID)
+			}
+			if got := codexThreadTitle(home, s.ID); got != "new" {
+				t.Errorf("stale native title = %q", got)
 			}
 		})
 	}

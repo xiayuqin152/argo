@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,7 +76,7 @@ type codexCollector struct {
 	launchCalls map[string]taskCall
 	// ephemeralCalls are ephemeral-env CLI commands waiting for output.
 	ephemeralCalls map[string]ephemeralCall
-	launches []externalLaunch
+	launches       []externalLaunch
 	// FT94-02: code-mode scripts still running when their exec call
 	// returned ("Script running with cell ID N"), so `wait {cell_id}` can say
 	// which command it waits for. execActs keeps the latest exec calls'
@@ -166,11 +167,13 @@ func (c *codexCollector) cellWait(cell string) string {
 // codexFile is one thread transcript's read position and parse state, so a
 // later poll continues after the records already applied.
 type codexFile struct {
-	jsonl        jsonlFile
-	seen         map[string]bool
-	startOrdinal float64
-	metadataSeen bool
-	turn         string
+	jsonl         jsonlFile
+	seen          map[string]bool
+	startOrdinal  float64
+	metadataSeen  bool
+	turn          string
+	answerTurn    string
+	pendingAnswer codexPendingAnswer
 	// turnEvents is set once the thread wrote task_started: from then on
 	// only task_complete/turn_aborted end a turn. A final_answer message
 	// also closes an auto-compaction summary or an async question mid-turn.
@@ -443,12 +446,48 @@ func (s *codexSpend) observe(u *model.Usage, total codexTokens, hasTotal bool, l
 	u.Cache = total.cache(int(s.requests), s.misses)
 }
 
-// settle ends an agent's turn, completed or aborted: a question the user
-// answered by writing back during it no longer waits.
-func (c *codexCollector) settle(id string, a *model.Agent) {
-	if c.answered[id] {
+func (c *codexCollector) startTurn(f *codexFile, a *model.Agent, turn, parent string, at time.Time) {
+	c.flushAnswer(f, a)
+	f.script = codexScriptCall{}
+	f.turnEvents = true
+	f.turn, f.answerTurn = turn, turn
+	if turn != "" {
+		c.turns[a.ID] = append(c.turns[a.ID], codexTurn{ID: turn, Parent: parent, At: at})
+	}
+	model.SetAgentStatus(a, model.Active, at)
+}
+
+// A completion or abort for another turn must not close the current
+// question, clear the answer context or interrupt a pending message pair.
+func (c *codexCollector) endTurn(f *codexFile, a *model.Agent, kind, turn string, at time.Time, failure object) {
+	if !CodexCompatibleTurns(f.answerTurn, turn) {
+		return
+	}
+	c.flushAnswer(f, a)
+	f.answerTurn = ""
+	f.script = codexScriptCall{}
+	aborted := kind == "turn_aborted"
+	if !aborted && len(failure) > 0 {
+		// A failed turn also ends with task_complete. The error is on
+		// the payload, and last_agent_message is null (Codex 0.163).
+		message := strings.TrimSpace(str(failure["message"]))
+		if message == "" {
+			message = "Codex 回合出错"
+		}
+		model.SetAgentStatus(a, model.Failed, at)
+		if !at.Before(a.StatusAt) {
+			applyFailure(a, classifyCodexError(failure["codex_error_info"], message, at))
+		}
+		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: message})
+	} else {
+		model.SetAgentStatus(a, model.Done, at)
+		if aborted && !at.Before(a.StatusAt) {
+			a.Interrupted = true
+		}
+	}
+	if c.answered[a.ID] || aborted && a.Ask != nil && !a.Ask.At.After(at) {
 		a.Ask = nil
-		delete(c.answered, id)
+		delete(c.answered, a.ID)
 	}
 }
 
@@ -725,15 +764,8 @@ func codexHome(m model.Manifest) string {
 	return filepath.Join(h, ".codex")
 }
 
-// codexThreadTitle reads the CLI's own session index for a native thread
-// name. The file is small and changes rarely, so its parsed titles are kept
-// until its size or mtime changes.
-// codexTitleCache caches parsed session_index.jsonl tables per home path so
-// multiple Codex profiles never thrash a single cache slot, and reads/parses
-// outside the global lock.
 type codexTitleEntry struct {
-	size  int64
-	mod   time.Time
+	stamp TranscriptStamp
 	names map[string]string
 }
 
@@ -746,50 +778,85 @@ func codexThreadTitle(home, id string) string {
 	if id == "" {
 		return ""
 	}
+	return CodexThreadTitles(home)[id]
+}
+
+// CodexThreadTitles returns the immutable title index for this native home.
+// An absent file clears titles. A failed read returns nil so the session
+// library can keep the last good titles and retry on its next scan.
+func CodexThreadTitles(home string) map[string]string {
 	path := filepath.Join(home, "session_index.jsonl")
-	info, err := os.Stat(path)
-	if err != nil {
-		return ""
-	}
 	codexTitleCache.Lock()
-	if ent, ok := codexTitleCache.byPath[path]; ok && ent.size == info.Size() && ent.mod.Equal(info.ModTime()) {
-		title := ent.names[id]
-		codexTitleCache.Unlock()
-		return title
-	}
+	cached := codexTitleCache.byPath[path]
 	codexTitleCache.Unlock()
 
-	names := map[string]string{}
-	if b, err := os.ReadFile(path); err == nil {
-		var row struct {
-			ID         string `json:"id"`
-			ThreadName string `json:"thread_name"`
+	f, info, err := OpenChangedTranscript(path, cached.stamp)
+	if err != nil {
+		invalidateCodexTitleCache(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]string{}
 		}
-		for len(b) > 0 {
-			line := b
-			if i := bytes.IndexByte(b, '\n'); i >= 0 {
-				line, b = b[:i], b[i+1:]
-			} else {
-				b = nil
+		return nil
+	}
+	if f == nil {
+		return cached.names
+	}
+	defer f.Close()
+	stamp := StampTranscript(info)
+	stable := stamp.Stable()
+	names, err := codexThreadTitles(f)
+	if err != nil {
+		return nil
+	}
+	if stable {
+		codexTitleCache.Lock()
+		if len(codexTitleCache.byPath) >= 32 {
+			clear(codexTitleCache.byPath)
+		}
+		codexTitleCache.byPath[path] = codexTitleEntry{stamp: stamp, names: names}
+		codexTitleCache.Unlock()
+	}
+	return names
+}
+
+func codexThreadTitles(f *os.File) (map[string]string, error) {
+	out := map[string]string{}
+	type indexRow struct {
+		ID         string `json:"id"`
+		ThreadName string `json:"thread_name"`
+	}
+	// Keep just one line of the native index and accept a final row with
+	// no newline, as the whole-file reader did.
+	r := bufio.NewReader(f)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if len(line) == 0 {
+			return out, nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var row indexRow
+		if err := json.Unmarshal(line, &row); err != nil {
+			var te *json.UnmarshalTypeError
+			if errors.As(err, &te) {
+				var o map[string]any
+				if json.Unmarshal(line, &o) == nil {
+					if id := str(o["id"]); id != "" {
+						out[id] = model.TitleLine(str(o["thread_name"]))
+					}
+				}
 			}
-			line = bytes.TrimSpace(line)
-			if len(line) == 0 {
-				continue
-			}
-			row.ID, row.ThreadName = "", ""
-			if json.Unmarshal(line, &row) == nil && row.ID != "" {
-				names[row.ID] = model.TitleLine(row.ThreadName)
-			}
+			continue
+		}
+		if row.ID != "" {
+			out[row.ID] = model.TitleLine(row.ThreadName)
 		}
 	}
-	codexTitleCache.Lock()
-	if len(codexTitleCache.byPath) >= 32 {
-		clear(codexTitleCache.byPath)
-	}
-	codexTitleCache.byPath[path] = codexTitleEntry{size: info.Size(), mod: info.ModTime(), names: names}
-	title := names[id]
-	codexTitleCache.Unlock()
-	return title
 }
 
 func invalidateCodexTitleCache(paths ...string) {
@@ -840,14 +907,7 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 		s.Observed = c.observed
 		view := c.clone()
 		view.finalize()
-		s.Agents = nil
-		for _, id := range view.order {
-			a := view.agents[id].Clone()
-			if a.Name == "" {
-				a.Name = model.Clip(id, 12)
-			}
-			s.Agents = append(s.Agents, a)
-		}
+		s.Agents = view.snapshotAgents()
 		order := slices.Clone(view.taskOrder)
 		sort.SliceStable(order, func(i, j int) bool { return view.links[order[i]].Created.Before(view.links[order[j]].Created) })
 		for index, id := range order {
@@ -940,14 +1000,7 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 	s.Observed = observed
 	view := c.clone()
 	view.finalize()
-	s.Agents = nil
-	for _, id := range view.order {
-		a := view.agents[id].Clone()
-		if a.Name == "" {
-			a.Name = model.Clip(id, 12)
-		}
-		s.Agents = append(s.Agents, a)
-	}
+	s.Agents = view.snapshotAgents()
 	// Tasks are numbered by native creation time, independent of the order in
 	// which thread transcripts were read.
 	order := slices.Clone(view.taskOrder)
@@ -1164,9 +1217,8 @@ func codexSessionMetaFromObject(p object) codexSessionMetaWire {
 }
 
 type codexMetaCacheEntry struct {
-	size    int64
-	modNano int64
-	meta    codexSessionMetaWire
+	stamp TranscriptStamp
+	meta  codexSessionMetaWire
 }
 
 var (
@@ -1180,22 +1232,19 @@ var (
 )
 
 func readCodexMetaWire(path string) (codexSessionMetaWire, error) {
-	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
-		codexMetaCache.mu.Lock()
-		if codexMetaCache.entries != nil {
-			if ent, ok := codexMetaCache.entries[path]; ok && ent.size == st.Size() && ent.modNano == st.ModTime().UnixNano() {
-				codexMetaCache.mu.Unlock()
-				return ent.meta, nil
-			}
-		}
-		codexMetaCache.mu.Unlock()
-	}
-	f, err := os.Open(path)
+	codexMetaCache.mu.Lock()
+	cached := codexMetaCache.entries[path]
+	codexMetaCache.mu.Unlock()
+	f, info, err := OpenChangedTranscript(path, cached.stamp)
 	if err != nil {
 		return codexSessionMetaWire{}, err
 	}
+	if f == nil {
+		return cached.meta, nil
+	}
 	defer f.Close()
-	finfo, statErr := f.Stat()
+	stamp := StampTranscript(info)
+	stable := stamp.Stable()
 	r := codexMetaReaderPool.Get().(*bufio.Reader)
 	r.Reset(f)
 	line, err := r.ReadBytes('\n')
@@ -1205,7 +1254,7 @@ func readCodexMetaWire(path string) (codexSessionMetaWire, error) {
 		return codexSessionMetaWire{}, err
 	}
 	meta, parseErr := parseCodexMetaLine(line)
-	if parseErr == nil && statErr == nil && finfo.Size() > 0 {
+	if parseErr == nil && stable {
 		codexMetaCache.mu.Lock()
 		if codexMetaCache.entries == nil {
 			codexMetaCache.entries = map[string]codexMetaCacheEntry{}
@@ -1214,9 +1263,8 @@ func readCodexMetaWire(path string) (codexSessionMetaWire, error) {
 			clear(codexMetaCache.entries)
 		}
 		codexMetaCache.entries[path] = codexMetaCacheEntry{
-			size:    finfo.Size(),
-			modNano: finfo.ModTime().UnixNano(),
-			meta:    meta,
+			stamp: stamp,
+			meta:  meta,
 		}
 		codexMetaCache.mu.Unlock()
 	}
@@ -1617,70 +1665,320 @@ func (c *codexCollector) addTask(callID, name string, in object, parent, parentT
 	return id
 }
 
+type codexMetadata struct {
+	CompactionOutput bool `json:"compaction_output"`
+}
+
 type codexWireRecord struct {
-	Type      string       `json:"type"`
-	Timestamp string       `json:"timestamp"`
-	Ordinal   *float64     `json:"ordinal"`
-	Payload   codexRawJSON `json:"payload"`
-	Metadata  struct {
-		CompactionOutput bool `json:"compaction_output"`
-	} `json:"metadata"`
+	Type      string        `json:"type"`
+	Timestamp string        `json:"timestamp"`
+	Ordinal   *float64      `json:"ordinal"`
+	Payload   codexRawJSON  `json:"payload"`
+	Metadata  codexMetadata `json:"metadata"`
 }
 
-type codexContentChunk struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+// CodexUserMessage holds the user-authored blocks after separating
+// injected context, image framing and native replies to async questions.
+type CodexUserMessage struct {
+	Raw      string // filtered input before unwrapping pasted logs
+	Text     string // visible content, including quoted native markup
+	hasImage bool
+	replies  []codexQuestionReply
 }
 
-func codexDecodeChunks(raw codexRawJSON) ([]codexContentChunk, error) {
-	b := bytes.TrimSpace(raw)
-	if len(b) == 0 || b[0] != '[' {
-		return nil, nil
-	}
-	var chunks []codexContentChunk
-	if err := json.Unmarshal(b, &chunks); err != nil {
-		return nil, err
-	}
-	return chunks, nil
-}
-
-func codexContentText(chunks []codexContentChunk) string {
-	return codexContentTextFor(chunks, false)
-}
-
-func codexUserContentText(chunks []codexContentChunk) string {
-	return codexContentTextFor(chunks, true)
-}
-
-func codexContentTextFor(chunks []codexContentChunk, stripImageFraming bool) string {
-	var first string
-	var parts []string
-	blockType := func(k int) string { return chunks[k].Type }
-	blockText := func(k int) string { return chunks[k].Text }
-	for i, chunk := range chunks {
-		switch chunk.Type {
+func codexUserBlocks(n int, blockType, blockText func(int) string) CodexUserMessage {
+	var m CodexUserMessage
+	var hasImage, injected bool
+	var fence markdownFence
+	parts := make([]string, 0, 2)
+	for i := range n {
+		switch blockType(i) {
+		case "image", "input_image", "local_image":
+			hasImage = true
 		case "input_text", "output_text", "text", "Text":
-			if chunk.Text == "" {
+			text := blockText(i)
+			trimmed := strings.TrimSpace(text)
+			if trimmed == "" || IsCodexImageFramingBlock(i, n, blockType, blockText) {
 				continue
 			}
-			if stripImageFraming && IsCodexImageFramingBlock(i, len(chunks), blockType, blockText) {
-				continue
-			}
-			if parts == nil {
-				if first == "" {
-					first = chunk.Text
+			// Only native blocks outside Markdown code can affect the turn.
+			if fence.marker == 0 && !markdownIndentedCode(text) &&
+				(isHarnessInjectedUserText(trimmed) || strings.HasPrefix(trimmed, "<permissions instructions>")) {
+				if !strings.HasPrefix(trimmed, codexQuestionReplyOpen) || m.addQuestionReplies(trimmed) {
+					injected = true
 					continue
 				}
-				parts = []string{first, chunk.Text}
-			} else {
-				parts = append(parts, chunk.Text)
+			}
+			parts = append(parts, text)
+			if i+1 < n {
+				fence.scan(text)
 			}
 		}
 	}
-	if parts != nil {
-		return strings.Join(parts, "\n")
+	m.Raw = strings.Join(parts, "\n")
+	m.Text = UnwrapPastedContent(m.Raw)
+	// A standalone image is a prompt. Images accompanying only injected
+	// context stay hidden, including when a paste wrapper is empty.
+	m.hasImage = hasImage && (!injected || m.Text != "")
+	return m
+}
+
+// CodexUserChunks classifies the blocks of a typed user message.
+func CodexUserChunks(chunks []TextBlock) CodexUserMessage {
+	return codexUserBlocks(len(chunks),
+		func(i int) string { return chunks[i].Type },
+		func(i int) string { return chunks[i].Text })
+}
+
+// CodexUserContent handles decoded native arrays and legacy strings.
+func CodexUserContent(value any) CodexUserMessage {
+	if text, ok := value.(string); ok {
+		return CodexUserChunks([]TextBlock{{Type: "text", Text: text}})
 	}
-	return first
+	content := arr(value)
+	return codexUserBlocks(len(content),
+		func(i int) string { return str(obj(content[i])["type"]) },
+		func(i int) string { return str(obj(content[i])["text"]) })
+}
+
+func (c *codexCollector) applyUserMessage(f *codexFile, a *model.Agent, messageID string, at time.Time, m CodexUserMessage) {
+	prompt := m.Text != "" || m.hasImage
+	if !prompt && len(m.replies) == 0 {
+		return
+	}
+	if prompt {
+		c.flushAnswer(f, a)
+	}
+	if f.replayed(messageID) {
+		return
+	}
+	for _, reply := range m.replies {
+		if reply.matches(a.Ask, at) {
+			a.Ask = nil
+			delete(c.answered, a.ID)
+			break
+		}
+	}
+	if !prompt {
+		return
+	}
+	model.SetAgentStatus(a, model.Active, at)
+	entry := model.Entry{Time: at, Role: "user", Text: m.Text, NativeID: messageID}
+	a.UserTurns = model.AddUserTurn(a.UserTurns, entry)
+	// The text rail omits image-only prompts. Keep their real boundary in
+	// the live conversation without retaining image data or indexing a label.
+	entry.UnindexedPrompt = messageID == "" || m.Text == ""
+	if m.Text == "" && f.jsonl.offset > 0 {
+		entry.Text = "[图片]"
+	}
+	a.Entries = model.AddEntry(a.Entries, entry)
+	if a.ID == c.rootID && a.Task == "" {
+		a.Task = promptTitle(m.Raw)
+	}
+	if a.Ask != nil && !at.Before(a.Ask.At) {
+		// A message may steer the running turn rather than answer. Once
+		// the turn it joins ends, the question is behind the user.
+		c.answered[a.ID] = true
+	}
+}
+
+func (f *codexFile) replayed(id string) bool {
+	if id == "" {
+		return false
+	}
+	if f.seen[id] {
+		return true
+	}
+	f.seen[id] = true
+	return false
+}
+
+// CodexAnswer is one side of a possible response_item / AgentMessage
+// double write. Pair only adjacent candidates, never two distinct IDs or
+// two messages from the same source, even if the user repeated a question.
+type CodexAnswer struct {
+	Source, ID, TurnID, Text string
+	hash                     string
+}
+
+func (a CodexAnswer) PairsWith(b CodexAnswer) bool {
+	if a.Source == "" || b.Source == "" || a.Source == b.Source {
+		return false
+	}
+	if a.ID != "" && b.ID != "" && a.ID != b.ID {
+		return false
+	}
+	return (a.ID != "" || b.ID != "") && CodexCompatibleTurns(a.TurnID, b.TurnID) &&
+		matchesAnswerText(a.Text, a.hash, b.Text)
+}
+
+// CodexCompatibleTurns rejects conflicting native contexts. Older messages
+// may omit the turn ID on one or both records.
+func CodexCompatibleTurns(a, b string) bool {
+	return a == "" || b == "" || a == b
+}
+
+// Two long answers can have identical previews. Retain a digest only when
+// the displayed text differs from the original.
+func answerTextHash(text string) string {
+	hash := sha256.Sum256([]byte(text))
+	return string(hash[:])
+}
+
+func matchesAnswerText(display, hash, text string) bool {
+	if hash != "" {
+		return hash == answerTextHash(text)
+	}
+	return display == text
+}
+
+// CodexAnswerBoundary separates messages at tool and task transitions.
+func CodexAnswerBoundary(kind string) bool {
+	switch kind {
+	case "task_started", "task_complete", "turn_aborted", "function_call", "custom_tool_call", "CommandExecution", "FileChange", "ContextCompaction":
+		return true
+	}
+	return false
+}
+
+// CodexEventKind lets navigation recognize completed tool steps without
+// decoding their output. An unknown prefix needs the full record decoder.
+func CodexEventKind(prefix []byte) string {
+	_, kind, item := codexLeadingTypes(prefix)
+	if string(kind) == "item_completed" {
+		return string(item)
+	}
+	return string(kind)
+}
+
+func (c *codexCollector) answerBoundary(f *codexFile, a *model.Agent, kind string) {
+	if f.pendingAnswer.Source != "" && CodexAnswerBoundary(kind) {
+		c.flushAnswer(f, a)
+	}
+}
+
+// An anonymous record can be the first half of a replay. Keep it out of
+// the persistent entry window and completion state until the next boundary.
+// An observer at EOF still sees the complete standalone answer.
+type codexPendingAnswer struct {
+	CodexAnswer
+	anonymous     *model.Entry
+	final, replay bool
+}
+
+func (c *codexCollector) agentSnapshot(id string, f *codexFile) model.Agent {
+	a := c.agents[id].Clone()
+	if f != nil && f.pendingAnswer.anonymous != nil {
+		p := f.pendingAnswer
+		a.Entries = model.AddEntry(a.Entries, *p.anonymous)
+		if p.final {
+			c.showAnswerFinal(f, &a, p.anonymous.Time)
+		}
+	}
+	return a
+}
+
+func (c *codexCollector) snapshotAgents() []model.Agent {
+	agents := make([]model.Agent, 0, len(c.order))
+	for _, id := range c.order {
+		a := c.agentSnapshot(id, c.files[id])
+		if a.Name == "" {
+			a.Name = model.Clip(id, 12)
+		}
+		agents = append(agents, a)
+	}
+	return agents
+}
+
+func (c *codexCollector) flushAnswer(f *codexFile, a *model.Agent) {
+	prev := f.pendingAnswer
+	f.pendingAnswer = codexPendingAnswer{}
+	if prev.anonymous != nil {
+		a.Entries = model.AddEntry(a.Entries, *prev.anonymous)
+		if prev.final {
+			c.commitAnswerFinal(f, a, prev.anonymous.Time)
+		}
+	}
+}
+
+// With native turn events, only task_complete or turn_aborted ends a turn.
+func (c *codexCollector) showAnswerFinal(f *codexFile, a *model.Agent, at time.Time) {
+	if !f.turnEvents {
+		model.SetAgentStatus(a, model.Done, at)
+	}
+	if c.answered[a.ID] {
+		a.Ask = nil
+	}
+}
+
+func (c *codexCollector) commitAnswerFinal(f *codexFile, a *model.Agent, at time.Time) {
+	c.showAnswerFinal(f, a, at)
+	delete(c.answered, a.ID)
+}
+
+func (c *codexCollector) applyAgentMessage(f *codexFile, a *model.Agent, entry model.Entry, phase, turn, source string) {
+	// Encrypted or empty representations cannot own a replay ID or be
+	// promoted when a visible final arrives with the same ID.
+	if strings.TrimSpace(model.Clean(entry.Text)) == "" {
+		return
+	}
+	entry.Commentary = phase == "commentary"
+	final := entry.Role == "assistant" && (phase == "final_answer" || phase == "final")
+	replay := f.replayed(entry.NativeID)
+	turn = firstNonEmpty(turn, f.answerTurn)
+	var msg CodexAnswer
+	if f.jsonl.offset > 0 && entry.Role == "assistant" && (phase == "" || final) {
+		msg = CodexAnswer{Source: source, ID: entry.NativeID, TurnID: turn, Text: entry.Text}
+	}
+	if prev := f.pendingAnswer; prev.PairsWith(msg) {
+		// Use the named record's identity and replay decision. Either side
+		// may supply the final phase missing from a legacy message.
+		f.pendingAnswer = codexPendingAnswer{}
+		if prev.ID != "" {
+			if prev.replay {
+				return
+			}
+			last := &a.Entries[len(a.Entries)-1]
+			if prev.TurnID == "" && turn != "" {
+				record := last.AnswerRecord()
+				record.TurnID = turn
+				last.SetAnswerRecord(record)
+			}
+			if final && !prev.final {
+				last.NativeFinalAnswer = true
+				c.commitAnswerFinal(f, a, entry.Time)
+			}
+			return
+		}
+		turn = firstNonEmpty(turn, prev.TurnID)
+		final = final || prev.final
+	} else {
+		c.flushAnswer(f, a)
+		f.pendingAnswer = codexPendingAnswer{CodexAnswer: msg, final: final, replay: replay}
+	}
+	if replay {
+		return
+	}
+	entry.NativeFinalAnswer = final
+	var added *model.Entry
+	if entry.NativeID == "" && msg.Source != "" {
+		added = &model.AddEntry(nil, entry)[0]
+		f.pendingAnswer.anonymous = added
+	} else {
+		a.Entries = model.AddEntry(a.Entries, entry)
+		added = &a.Entries[len(a.Entries)-1]
+		if final {
+			c.commitAnswerFinal(f, a, entry.Time)
+		}
+	}
+	if entry.Role == "assistant" && !entry.Commentary && f.jsonl.offset > 0 {
+		r := model.AnswerRecord{Start: f.jsonl.recordStart, End: f.jsonl.offset, TurnID: turn}
+		if added.Text != entry.Text {
+			r.TextHash = answerTextHash(entry.Text)
+			f.pendingAnswer.Text, f.pendingAnswer.hash = "", r.TextHash
+		}
+		added.SetAnswerRecord(r)
+	}
 }
 
 func codexCallResultObject(output any) object {
@@ -1737,9 +2035,9 @@ func (o *codexLazyOutput) contentText() string {
 	o.txtDone = true
 	b := bytes.TrimSpace(o.raw)
 	if len(b) > 0 && b[0] == '[' {
-		var chunks []codexContentChunk
+		var chunks []TextBlock
 		if json.Unmarshal(b, &chunks) == nil {
-			o.txtVal = codexContentText(chunks)
+			o.txtVal = BlockText(chunks)
 		} else {
 			var raw any
 			if json.Unmarshal(b, &raw) == nil {
@@ -2028,6 +2326,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		if hasPayload {
 			var tc struct {
 				codexModelFields
+				TurnID            string `json:"turn_id"`
 				Effort            string `json:"effort"`
 				ReasoningEffort   string `json:"reasoning_effort"`
 				CollaborationMode *struct {
@@ -2038,6 +2337,9 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			}
 			if err := json.Unmarshal(pb, &tc); err != nil {
 				return err
+			}
+			if tc.TurnID != "" {
+				f.answerTurn = tc.TurnID
 			}
 			f.spend.setModel(&a.Usage, tc.name())
 			collabEffort := ""
@@ -2144,19 +2446,15 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 	if cut {
 		if env.Type == "response_item" && !env.Metadata.CompactionOutput && hasPayload && bytes.Contains(pb, codexAgentsHeaderBytes) {
 			var msg struct {
-				Type    string       `json:"type"`
-				Role    string       `json:"role"`
-				Content codexRawJSON `json:"content"`
+				Type    string      `json:"type"`
+				Role    string      `json:"role"`
+				Content []TextBlock `json:"content"`
 			}
 			if err := json.Unmarshal(pb, &msg); err != nil {
 				return err
 			}
 			if msg.Type == "message" && msg.Role == "user" {
-				chunks, err := codexDecodeChunks(msg.Content)
-				if err != nil {
-					return err
-				}
-				if r := codexRulesChunks(chunks, at); r != nil {
+				if r := codexRulesChunks(msg.Content, at); r != nil {
 					f.rules = r
 				}
 			}
@@ -2177,6 +2475,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		if err != nil {
 			return err
 		}
+		c.answerBoundary(f, a, pt)
 		switch pt {
 		case "custom_tool_call":
 			var tc struct {
@@ -2328,12 +2627,13 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			}
 		case "message", "agent_message":
 			var msg struct {
-				ID        string       `json:"id"`
-				Role      string       `json:"role"`
-				Author    string       `json:"author"`
-				Recipient string       `json:"recipient"`
-				Phase     string       `json:"phase"`
-				Content   codexRawJSON `json:"content"`
+				ID        string      `json:"id"`
+				TurnID    string      `json:"turn_id"`
+				Role      string      `json:"role"`
+				Author    string      `json:"author"`
+				Recipient string      `json:"recipient"`
+				Phase     string      `json:"phase"`
+				Content   []TextBlock `json:"content"`
 			}
 			if err := json.Unmarshal(pb, &msg); err != nil {
 				return err
@@ -2341,69 +2641,19 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			if pt == "message" && msg.Role != "user" && msg.Role != "assistant" {
 				return nil
 			}
-			if msg.ID != "" && f.seen[msg.ID] {
-				if pt == "message" && msg.Role == "user" && bytes.Contains(msg.Content, codexAgentsHeaderBytes) {
-					chunks, err := codexDecodeChunks(msg.Content)
-					if err != nil {
-						return err
-					}
-					if r := codexRulesChunks(chunks, at); r != nil {
-						f.rules = r
-					}
-				}
-				return nil
-			}
-			chunks, err := codexDecodeChunks(msg.Content)
-			if err != nil {
-				return err
-			}
 			if pt == "message" && msg.Role == "user" {
-				if r := codexRulesChunks(chunks, at); r != nil {
+				if r := codexRulesChunks(msg.Content, at); r != nil {
 					f.rules = r
 				}
-			}
-			if msg.ID != "" {
-				f.seen[msg.ID] = true
 			}
 			role := msg.Role
 			if role == "" {
 				role = msg.Author + " → " + msg.Recipient
 			}
-			var text string
 			if role == "user" {
-				text = codexUserContentText(chunks)
+				c.applyUserMessage(f, a, msg.ID, at, CodexUserChunks(msg.Content))
 			} else {
-				text = codexContentText(chunks)
-			}
-			entryText := text
-			if role == "user" && !isHarnessInjectedUserText(text) && text != "" {
-				entryText = UnwrapPastedContent(text)
-			}
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: entryText, NativeID: msg.ID})
-			if role == "user" {
-				trimmed := strings.TrimSpace(text)
-				switch {
-				case strings.HasPrefix(trimmed, codexQuestionReplyOpen):
-					if codexReplyMatchesAsk(a.Ask, trimmed, at) {
-						a.Ask = nil
-						delete(c.answered, id)
-					}
-				case !isHarnessInjectedUserText(text):
-					model.SetAgentStatus(a, model.Active, at)
-					addUserTurn(a, msg.ID, text, at, nil)
-					if id == c.rootID && a.Task == "" {
-						a.Task = promptTitle(text)
-					}
-					if a.Ask != nil && !at.Before(a.Ask.At) {
-						c.answered[id] = true
-					}
-				}
-			}
-			if role == "assistant" && (msg.Phase == "final_answer" || msg.Phase == "final") {
-				if !f.turnEvents {
-					model.SetAgentStatus(a, model.Done, at)
-				}
-				c.settle(id, a)
+				c.applyAgentMessage(f, a, model.Entry{Time: at, Role: role, Text: BlockText(msg.Content), NativeID: msg.ID}, msg.Phase, msg.TurnID, env.Type)
 			}
 		}
 		return nil
@@ -2435,55 +2685,16 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			}
 			parentTurn = attr.ParentTurnID
 		}
-		f.script = codexScriptCall{}
-		f.turnEvents = true
-		f.turn = ts.TurnID
-		if f.turn != "" {
-			c.turns[id] = append(c.turns[id], codexTurn{ID: f.turn, Parent: parentTurn, At: at})
+		c.startTurn(f, a, ts.TurnID, parentTurn, at)
+	case "task_complete", "turn_aborted":
+		var end struct {
+			TurnID string `json:"turn_id"`
+			Error  object `json:"error"`
 		}
-		model.SetAgentStatus(a, model.Active, at)
-	case "task_complete":
-		var tc struct {
-			Error codexRawJSON `json:"error"`
-		}
-		if err := json.Unmarshal(pb, &tc); err != nil {
+		if err := json.Unmarshal(pb, &end); err != nil {
 			return err
 		}
-		if eb, ok := codexNonEmptyObject(tc.Error); ok {
-			var errObj struct {
-				Message        string `json:"message"`
-				CodexErrorInfo any    `json:"codex_error_info"`
-			}
-			if err := json.Unmarshal(eb, &errObj); err != nil {
-				return err
-			}
-			f.script = codexScriptCall{}
-			message := strings.TrimSpace(errObj.Message)
-			if message == "" {
-				message = "Codex 回合出错"
-			}
-			model.SetAgentStatus(a, model.Failed, at)
-			if !at.Before(a.StatusAt) {
-				fail := classifyCodexError(errObj.CodexErrorInfo, message, at)
-				applyFailure(a, fail)
-			}
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: message})
-		} else {
-			f.script = codexScriptCall{}
-			model.SetAgentStatus(a, model.Done, at)
-		}
-		c.settle(id, a)
-	case "turn_aborted":
-		f.script = codexScriptCall{}
-		model.SetAgentStatus(a, model.Done, at)
-		if !at.Before(a.StatusAt) {
-			a.Interrupted = true
-		}
-		if a.Ask != nil && !a.Ask.At.After(at) {
-			a.Ask = nil
-			delete(c.answered, id)
-		}
-		c.settle(id, a)
+		c.endTurn(f, a, pt, end.TurnID, at, end.Error)
 	case "token_count":
 		var tc struct {
 			Info       codexRawJSON `json:"info"`
@@ -2561,7 +2772,8 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		}
 	case "item_completed":
 		var ic struct {
-			Item codexRawJSON `json:"item"`
+			Item   codexRawJSON `json:"item"`
+			TurnID string       `json:"turn_id"`
 		}
 		if err := json.Unmarshal(pb, &ic); err != nil {
 			return err
@@ -2574,6 +2786,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		if err != nil {
 			return err
 		}
+		c.answerBoundary(f, a, it)
 		switch it {
 		case "FileChange":
 			var fc struct {
@@ -2815,32 +3028,22 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				}
 			}
 		case "AgentMessage":
+			if env.Metadata.CompactionOutput {
+				return nil
+			}
 			var am struct {
-				ID       string       `json:"id"`
-				Delivery string       `json:"delivery"`
-				Phase    string       `json:"phase"`
-				Content  codexRawJSON `json:"content"`
+				ID       string      `json:"id"`
+				Delivery string      `json:"delivery"`
+				Phase    string      `json:"phase"`
+				Content  []TextBlock `json:"content"`
 			}
 			if err := json.Unmarshal(ib, &am); err != nil {
 				return err
 			}
-			if am.ID != "" && f.seen[am.ID] {
-				return nil
-			}
 			if am.Delivery == "async" {
 				return nil
 			}
-			chunks, err := codexDecodeChunks(am.Content)
-			if err != nil {
-				return err
-			}
-			if am.ID != "" {
-				f.seen[am.ID] = true
-			}
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "assistant", Text: codexContentText(chunks), NativeID: am.ID})
-			if !f.turnEvents && (am.Phase == "final_answer" || am.Phase == "final") {
-				model.SetAgentStatus(a, model.Done, at)
-			}
+			c.applyAgentMessage(f, a, model.Entry{Time: at, Role: "assistant", Text: BlockText(am.Content), NativeID: am.ID}, am.Phase, ic.TurnID, env.Type)
 		}
 	}
 	return nil
@@ -2850,7 +3053,6 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 // (sessions_ux S1) applies records one at a time from a window of the file.
 func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	a := c.agents[id]
-	seenMessages := f.seen
 	kind := str(o["type"])
 	p := obj(o["payload"])
 	at := when(o["timestamp"])
@@ -2863,6 +3065,9 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	}
 	// Model settings are metadata, not Agent activity. In particular, picking a
 	// model after task_complete must leave the session's done state untouched.
+	if kind == "turn_context" && str(p["turn_id"]) != "" {
+		f.answerTurn = str(p["turn_id"])
+	}
 	if kind == "turn_context" || kind == "event_msg" && str(p["type"]) == "thread_settings_applied" {
 		return
 	}
@@ -2919,6 +3124,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 		if isCodexCompactionOutput(o) {
 			return
 		}
+		c.answerBoundary(f, a, str(p["type"]))
 		switch str(p["type"]) {
 		case "custom_tool_call":
 			act := codexExecActivity(str(p["input"]))
@@ -3039,102 +3245,25 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				return
 			}
 			messageID := str(p["id"])
-			if messageID != "" && seenMessages[messageID] {
-				return
-			}
-			if messageID != "" {
-				seenMessages[messageID] = true
-			}
 			role := str(p["role"])
 			if role == "" {
 				role = str(p["author"]) + " → " + str(p["recipient"])
 			}
-			var text string
 			if role == "user" {
-				text = codexUserContentTextAny(p["content"])
+				c.applyUserMessage(f, a, messageID, at, CodexUserContent(p["content"]))
 			} else {
-				text = contentText(p["content"])
-			}
-			entryText := text
-			if role == "user" && !isHarnessInjectedUserText(text) && text != "" {
-				entryText = UnwrapPastedContent(text)
-			}
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: entryText, NativeID: messageID})
-			if role == "user" {
-				trimmed := strings.TrimSpace(text)
-				switch {
-				case strings.HasPrefix(trimmed, codexQuestionReplyOpen):
-					if codexReplyMatchesAsk(a.Ask, trimmed, at) {
-						a.Ask = nil
-						delete(c.answered, id)
-					}
-				case !isHarnessInjectedUserText(text):
-					model.SetAgentStatus(a, model.Active, at)
-					addUserTurn(a, messageID, text, at, nil)
-					if id == c.rootID && a.Task == "" {
-						a.Task = promptTitle(text)
-					}
-					if a.Ask != nil && !at.Before(a.Ask.At) {
-						// A message may steer the running turn rather than answer;
-						// once the turn it joins ends, the question is behind the user.
-						c.answered[id] = true
-					}
-				}
-			}
-			if role == "assistant" && (str(p["phase"]) == "final_answer" || str(p["phase"]) == "final") {
-				// With turn events only task_complete/turn_aborted end the
-				// turn; a final answer still puts a question the user wrote
-				// back to behind them.
-				if !f.turnEvents {
-					model.SetAgentStatus(a, model.Done, at)
-				}
-				c.settle(id, a)
+				c.applyAgentMessage(f, a, model.Entry{Time: at, Role: role, Text: MessageText(p["content"]), NativeID: messageID}, str(p["phase"]), str(p["turn_id"]), kind)
 			}
 		}
 	}
 	if kind != "event_msg" {
 		return
 	}
-	switch str(p["type"]) {
+	switch pt := str(p["type"]); pt {
 	case "task_started":
-		f.script = codexScriptCall{}
-		f.turnEvents = true
-		f.turn = str(p["turn_id"])
-		if f.turn != "" {
-			c.turns[id] = append(c.turns[id], codexTurn{ID: f.turn, Parent: str(nested(p["turn_attribution"], "parent_turn_id")), At: at})
-		}
-		model.SetAgentStatus(a, model.Active, at)
-	case "task_complete":
-		f.script = codexScriptCall{}
-		// A failed turn also ends with task_complete: the error is on the
-		// payload and last_agent_message is null (Codex 0.163). It is not a
-		// completed task and must not notify as one.
-		if e := obj(p["error"]); len(e) > 0 {
-			message := strings.TrimSpace(str(e["message"]))
-			if message == "" {
-				message = "Codex 回合出错"
-			}
-			model.SetAgentStatus(a, model.Failed, at)
-			if !at.Before(a.StatusAt) {
-				f := classifyCodexError(e["codex_error_info"], message, at)
-				applyFailure(a, f)
-			}
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: message})
-		} else {
-			model.SetAgentStatus(a, model.Done, at)
-		}
-		c.settle(id, a)
-	case "turn_aborted":
-		f.script = codexScriptCall{}
-		model.SetAgentStatus(a, model.Done, at)
-		if !at.Before(a.StatusAt) {
-			a.Interrupted = true
-		}
-		if a.Ask != nil && !a.Ask.At.After(at) {
-			a.Ask = nil
-			delete(c.answered, id)
-		}
-		c.settle(id, a)
+		c.startTurn(f, a, str(p["turn_id"]), str(nested(p["turn_attribution"], "parent_turn_id")), at)
+	case "task_complete", "turn_aborted":
+		c.endTurn(f, a, pt, str(p["turn_id"]), at, obj(p["error"]))
 	case "token_count":
 		info := obj(p["info"])
 		lastTotal, hasLastTotal := nested(info, "last_token_usage", "total_tokens").(float64)
@@ -3155,6 +3284,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 		}
 	case "item_completed":
 		item := obj(p["item"])
+		c.answerBoundary(f, a, str(item["type"]))
 		switch str(item["type"]) {
 		case "FileChange":
 			if status := str(item["status"]); status != "" && status != "completed" {
@@ -3268,22 +3398,13 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			}
 		case "AgentMessage":
 			messageID := str(item["id"])
-			if messageID != "" && seenMessages[messageID] {
-				return
-			}
 			// An async ask echoes its question as an AgentMessage (id = the
 			// call id, delivery "async", Codex 0.163); the question entry
 			// already holds it.
-			if str(item["delivery"]) == "async" {
+			if isCodexCompactionOutput(o) || str(item["delivery"]) == "async" {
 				return
 			}
-			if messageID != "" {
-				seenMessages[messageID] = true
-			}
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "assistant", Text: contentText(item["content"]), NativeID: messageID})
-			if phase := str(item["phase"]); !f.turnEvents && (phase == "final_answer" || phase == "final") {
-				model.SetAgentStatus(a, model.Done, at)
-			}
+			c.applyAgentMessage(f, a, model.Entry{Time: at, Role: "assistant", Text: MessageText(item["content"]), NativeID: messageID}, str(item["phase"]), str(p["turn_id"]), kind)
 		}
 	}
 }
@@ -3419,63 +3540,70 @@ func codexQuestionItemCallIDValue(raw json.RawMessage, allowRecurse bool) string
 	}
 }
 
-func codexReplyMatchesAsk(ask *model.Ask, text string, at time.Time) bool {
+type codexQuestionReply struct {
+	items []map[string]json.RawMessage
+	plain bool
+}
+
+func (m *CodexUserMessage) addQuestionReplies(text string) bool {
+	start := len(m.replies)
+	for {
+		body, ok := strings.CutPrefix(text, codexQuestionReplyOpen)
+		if !ok {
+			break
+		}
+		reply, tail, ok := decodeCodexQuestionReply(strings.TrimSpace(body))
+		if !ok {
+			break
+		}
+		m.replies = append(m.replies, reply)
+		text = strings.TrimSpace(tail)
+	}
+	return len(m.replies) > start
+}
+
+func decodeCodexQuestionReply(body string) (codexQuestionReply, string, bool) {
+	if body == "" {
+		return codexQuestionReply{}, "", false
+	}
+	if body[0] != '[' && body[0] != '{' {
+		answer, tail, closed := strings.Cut(body, codexQuestionReplyClose)
+		return codexQuestionReply{plain: strings.TrimSpace(answer) != ""}, tail, closed
+	}
+	var items []map[string]json.RawMessage
+	dec := json.NewDecoder(strings.NewReader(body))
+	var err error
+	if body[0] == '[' {
+		err = dec.Decode(&items)
+	} else {
+		var item map[string]json.RawMessage
+		err = dec.Decode(&item)
+		items = []map[string]json.RawMessage{item}
+	}
+	if err == nil {
+		// A closing tag inside a JSON answer is part of the answer text.
+		body = strings.TrimSpace(body[dec.InputOffset():])
+		if tail, closed := strings.CutPrefix(body, codexQuestionReplyClose); closed {
+			return codexQuestionReply{items: items}, tail, true
+		}
+		// Older transcripts can end an unscoped answer immediately after JSON.
+		if body == "" && len(items) == 1 && len(items[0]) == 1 && items[0]["answer"] != nil {
+			return codexQuestionReply{items: items}, "", true
+		}
+	}
+	// Keep a malformed envelope with a closing tag out of the user turns.
+	_, tail, closed := strings.Cut(body, codexQuestionReplyClose)
+	return codexQuestionReply{}, tail, closed
+}
+
+func (r codexQuestionReply) matches(ask *model.Ask, at time.Time) bool {
 	if ask == nil || !ask.Async {
 		return false
 	}
-	rest := strings.TrimSpace(text)
-	for strings.HasPrefix(rest, codexQuestionReplyOpen) {
-		afterOpen := strings.TrimSpace(strings.TrimPrefix(rest, codexQuestionReplyOpen))
-		if afterOpen == "" {
-			return false
-		}
-		var (
-			tail  string
-			found bool
-		)
-		if afterOpen[0] == '[' || afterOpen[0] == '{' {
-			var items []map[string]json.RawMessage
-			dec := json.NewDecoder(strings.NewReader(afterOpen))
-			var err error
-			if afterOpen[0] == '[' {
-				err = dec.Decode(&items)
-			} else {
-				var item map[string]json.RawMessage
-				err = dec.Decode(&item)
-				if err == nil && item != nil {
-					items = []map[string]json.RawMessage{item}
-				}
-			}
-			if err != nil {
-				_, tail, found = strings.Cut(afterOpen, codexQuestionReplyClose)
-			} else {
-				rem := strings.TrimSpace(afterOpen[dec.InputOffset():])
-				validClose := rem == ""
-				if !validClose {
-					tail, found = strings.CutPrefix(rem, codexQuestionReplyClose)
-					validClose = found
-				}
-				if validClose {
-					if codexReplyItemsMatchAsk(ask, items, at) {
-						return true
-					}
-				} else {
-					_, tail, found = strings.Cut(rem, codexQuestionReplyClose)
-				}
-			}
-		} else {
-			var body string
-			body, tail, found = strings.Cut(afterOpen, codexQuestionReplyClose)
-			if strings.TrimSpace(body) != "" && (at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)) {
-				return true
-			}
-		}
-		if !found {
-			return false
-		}
-		rest = strings.TrimSpace(tail)
+	if r.plain {
+		return at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)
 	}
-	return false
+	return codexReplyItemsMatchAsk(ask, r.items, at)
 }
 
 func codexReplyItemsMatchAsk(ask *model.Ask, items []map[string]json.RawMessage, at time.Time) bool {
@@ -3697,54 +3825,43 @@ const codexAgentsHeader = "# AGENTS.md instructions for "
 var codexAgentsHeaderBytes = []byte(codexAgentsHeader)
 
 func codexRules(content any, at time.Time) *model.CodexRules {
+	if text, ok := content.(string); ok {
+		return codexRuleText(text, at)
+	}
 	for _, chunk := range arr(content) {
-		text := str(obj(chunk)["text"])
-		rest, ok := strings.CutPrefix(text, codexAgentsHeader)
-		if !ok {
-			continue
+		if r := codexRuleText(str(obj(chunk)["text"]), at); r != nil {
+			return r
 		}
-		dir, body, _ := strings.Cut(rest, "\n")
-		body = strings.TrimSpace(body)
-		body = strings.TrimSuffix(strings.TrimPrefix(body, "<INSTRUCTIONS>"), "</INSTRUCTIONS>")
-		return &model.CodexRules{Dir: strings.TrimSpace(dir), Bytes: len(strings.TrimSpace(body)), Read: at}
 	}
 	return nil
 }
 
-func codexRulesChunks(chunks []codexContentChunk, at time.Time) *model.CodexRules {
+func codexRulesChunks(chunks []TextBlock, at time.Time) *model.CodexRules {
 	for _, chunk := range chunks {
-		rest, ok := strings.CutPrefix(chunk.Text, codexAgentsHeader)
-		if !ok {
-			continue
+		if r := codexRuleText(chunk.Text, at); r != nil {
+			return r
 		}
-		dir, body, _ := strings.Cut(rest, "\n")
-		body = strings.TrimSpace(body)
-		body = strings.TrimSuffix(strings.TrimPrefix(body, "<INSTRUCTIONS>"), "</INSTRUCTIONS>")
-		return &model.CodexRules{Dir: strings.TrimSpace(dir), Bytes: len(strings.TrimSpace(body)), Read: at}
 	}
 	return nil
+}
+
+func codexRuleText(text string, at time.Time) *model.CodexRules {
+	rest, ok := strings.CutPrefix(text, codexAgentsHeader)
+	if !ok {
+		return nil
+	}
+	dir, body, _ := strings.Cut(rest, "\n")
+	body = strings.TrimSpace(body)
+	body = strings.TrimSuffix(strings.TrimPrefix(body, "<INSTRUCTIONS>"), "</INSTRUCTIONS>")
+	return &model.CodexRules{Dir: strings.TrimSpace(dir), Bytes: len(strings.TrimSpace(body)), Read: at}
 }
 
 func contentText(v any) string {
-	return contentTextFor(v, false)
-}
-
-func codexUserContentTextAny(v any) string {
-	return contentTextFor(v, true)
-}
-
-func contentTextFor(v any, stripImageFraming bool) string {
-	chunks := arr(v)
 	var parts []string
-	blockType := func(k int) string { return str(obj(chunks[k])["type"]) }
-	blockText := func(k int) string { return str(obj(chunks[k])["text"]) }
-	for i, chunk := range chunks {
+	for _, chunk := range arr(v) {
 		c := obj(chunk)
 		switch str(c["type"]) {
 		case "input_text", "output_text", "text", "Text":
-			if stripImageFraming && IsCodexImageFramingBlock(i, len(chunks), blockType, blockText) {
-				continue
-			}
 			if t := str(c["text"]); t != "" {
 				parts = append(parts, t)
 			}

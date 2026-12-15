@@ -21,9 +21,8 @@ func ChatClaudeLocalCommandWanted(text string) bool {
 	return ok
 }
 
-// ChatClaudeImageWanted reports whether a Claude user/queued image block holds
-// a validated base64 raster payload that ChatRecord projects as a ChatItem.
-func ChatClaudeImageWanted(block map[string]any) bool {
-	_, ok := claudeBase64ChatImage(obj(block), 0)
-	return ok
+// ChatClaudeImage returns the metadata for a validated user or queued
+// image block. The block index can discard the original base64 payload.
+func ChatClaudeImage(block map[string]any) (ChatImage, bool) {
+	return claudeBase64ChatImage(obj(block), 0)
 }

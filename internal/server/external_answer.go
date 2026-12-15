@@ -5,8 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"loom/internal/agent/model"
@@ -167,28 +165,14 @@ func (s *Server) nativeAnswer(ctx context.Context, ms providers.ManualSession) (
 	if len(answer) == 0 {
 		return v, nil
 	}
-	var ids []string
-	for _, a := range answer {
-		if a.NativeID == "" {
-			return v, errAnswerGone
-		}
-		if !slices.Contains(ids, a.NativeID) {
-			ids = append(ids, a.NativeID)
-		}
-	}
-	texts, err := providers.AnswerTextsTail(ctx, ms.Engine, ms.Transcript, ids)
+	text, ok, err := providers.AnswerText(ctx, ms.Engine, ms.Transcript, answer, providers.NativeTurnBytes)
 	if err != nil {
 		return v, err
 	}
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		text, ok := texts[id]
-		if !ok {
-			return v, errAnswerGone
-		}
-		parts = append(parts, text)
+	if !ok {
+		return v, errAnswerGone
 	}
-	v.Text = strings.Join(parts, "\n\n")
+	v.Text = text
 	v.At = answer[0].Time
 	if len(v.Text) > maxAnswerBytes {
 		return answerView{}, errAnswerLarge

@@ -40,18 +40,178 @@ type ChatUserTurn struct {
 	Error    string `json:"error,omitempty"`
 }
 
+type turnAnswer struct {
+	offset           int64
+	text             string
+	fallback, queued int // nearest ordinary prompt and queue marker, indices plus one
+}
+
+type claudeTurnLine struct {
+	navClaudeLine
+	ParentUUID string `json:"parentUuid"`
+	Attachment struct {
+		SourceUUID string `json:"source_uuid"`
+	} `json:"attachment"`
+}
+
+func (r *claudeTurnLine) decode(line []byte, message bool) bool {
+	*r = claudeTurnLine{}
+	if message {
+		return json.Unmarshal(line, r) == nil
+	}
+	// System and progress rows can have a different message schema.
+	var link struct{ UUID, ParentUUID string }
+	if json.Unmarshal(line, &link) != nil {
+		return false
+	}
+	r.UUID, r.ParentUUID = link.UUID, link.ParentUUID
+	return true
+}
+
+// Each pending key is the next parent to look for while walking backwards.
+// The empty key holds the most recent answer without a native link.
+type claudeTurnAnswers struct {
+	pending map[string]turnAnswer
+	chosen  [maxChatUserTurns]turnAnswer
+}
+
+func (a *claudeTurnAnswers) assign(idx int, reply turnAnswer) {
+	if reply.offset > a.chosen[idx].offset {
+		a.chosen[idx] = reply
+	}
+}
+
+// Queue markers can claim replies through both the wrapper and source UUID.
+// A duplicate with an answer must leave any unlinked reply for the previous turn.
+func (a *claudeTurnAnswers) claim(idx int, row *claudeTurnLine, queued bool) {
+	answered := a.chosen[idx].text != ""
+	for _, id := range []string{row.UUID, row.Attachment.SourceUUID} {
+		if id != "" {
+			a.assign(idx, a.pending[id])
+			delete(a.pending, id)
+		}
+	}
+	if answered || queued && a.chosen[idx].text != "" {
+		return
+	}
+	if !queued {
+		a.assign(idx, a.pending[""])
+		delete(a.pending, "")
+	}
+	// A link may still resolve to an earlier, in-flight prompt. Remember
+	// the nearest marker before deduplication moves its display offset.
+	for parent, reply := range a.pending {
+		if reply.fallback != 0 {
+			continue
+		}
+		if !queued {
+			reply.fallback = idx + 1
+		} else if reply.queued == 0 {
+			reply.queued = idx + 1
+		}
+		a.pending[parent] = reply
+	}
+}
+
+// A skipped record can bridge a chain only if it has a parentUuid field.
+// Inspect the fragments already read by the reverse scan. A split or escaped
+// key remains a candidate for the normal JSON decoder.
+func mayHaveChatParent(fragment []byte) bool {
+	const key = `"parentUuid"`
+	for {
+		i := bytes.IndexByte(fragment, '"')
+		if i < 0 {
+			return false
+		}
+		fragment = fragment[i:]
+		n := min(len(fragment), len(key))
+		if bytes.EqualFold(fragment[:n], []byte(key[:n])) || bytes.IndexByte(fragment[:n], '\\') >= 0 {
+			return true
+		}
+		fragment = fragment[1:]
+	}
+}
+
+// Older assistant steps cannot change the latest ordinary answer when
+// the whole run belongs to that prompt. A branch or a queue needs the full
+// decoder instead. Nothing from these skipped bodies is projected.
+func (a *claudeTurnAnswers) claimOrdinary(idx int, prompt string, chunk []byte, starts []uint32) bool {
+	if prompt == "" || len(a.pending) != 1 || a.chosen[idx].text != "" {
+		return false
+	}
+	var parent []byte
+	var reply turnAnswer
+	for id, candidate := range a.pending {
+		if candidate.fallback != 0 {
+			return false
+		}
+		parent, reply = []byte(id), candidate
+	}
+	for i := len(starts) - 1; i > 0; i-- {
+		line := chunk[starts[i-1]:starts[i]]
+		var uuid, prev []byte
+		plain := true
+		ok := chatFields(line, navSkipSpace(line, 0), func(key []byte, value int) {
+			if !plain {
+				return
+			}
+			switch {
+			case bytes.EqualFold(key, []byte("uuid")):
+				uuid, _, plain = navPlainString(line, value)
+			case bytes.EqualFold(key, []byte("parentUuid")):
+				prev, _, plain = navPlainString(line, value)
+			}
+		})
+		if !ok || !plain {
+			return false
+		}
+		if len(parent) != 0 && bytes.Equal(uuid, parent) {
+			if len(prev) == 0 {
+				return false
+			}
+			parent = prev
+		} else if !bytes.Equal(prev, parent) {
+			return false
+		}
+	}
+	if len(parent) != 0 && string(parent) != prompt {
+		return false
+	}
+	a.assign(idx, reply)
+	clear(a.pending)
+	return true
+}
+
+func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssistant bool) {
+	// Follow tool results, calls and system records to the previous parent.
+	if reply, ok := a.pending[row.UUID]; row.UUID != "" && ok {
+		delete(a.pending, row.UUID)
+		if row.ParentUUID == "" && reply.fallback != 0 {
+			a.assign(reply.fallback-1, reply)
+		} else if prev, ok := a.pending[row.ParentUUID]; !ok || reply.offset > prev.offset {
+			a.pending[row.ParentUUID] = reply
+		}
+		return
+	}
+	if !wantAssistant || a.pending[row.ParentUUID].text != "" {
+		return
+	}
+	text := decodeAssistantAnswerClaude(&row.navClaudeLine)
+	if excerpt := chatAnswerExcerpt(text, maxChatAnswerRunes); excerpt != "" {
+		a.pending[row.ParentUUID] = turnAnswer{offset: start, text: excerpt}
+	}
+}
+
 // ReadChatUserTurns returns up to the latest 200 deduplicated real user turns
-// from path (oldest first), along with the complete-record transcript size.
+// from the latest 256 MiB of complete records (oldest first), along with the
+// complete-record transcript size.
 // Multi-block user records at the same offset are merged into one turn entry,
 // text is clipped at 12000 runes (never 160-rune navigation truncation),
 // image-only user records are retained with a placeholder label, and each turn
 // carries a plain-text excerpt of the turn's final assistant text reply when
 // present.
 func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn, int64, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
-	}
-	f, size, err := openTranscript(path)
+	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -62,75 +222,107 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 
 	var rev []ChatUserTurn
 	seenIdx := map[string]int{}
-	pendingAnswer := ""
+	var codex codexTurnAnswers
+	answers := claudeTurnAnswers{pending: make(map[string]turnAnswer)}
 	end := size
 	pos := size
+	scanStart := max(0, size-userTurnsScanBudget)
+	// Read one byte before the window to recognize a record starting at scanStart.
+	readStart := max(0, scanStart-1)
 	stopped := false
 
-	buf := make([]byte, min(pos, pageChunk))
+	chunk := boundedChunkPool.Get().(*[]byte)
+	defer boundedChunkPool.Put(chunk)
+	buf := *chunk
 	var chunkLo int64
 	var fullChunk []byte
+	var starts []uint32 // positions in the current chunk, followed by its end
+	var headBuf [pageHead]byte
+	var parentInTail bool
 
-	processRecord := func(start int64) error {
+	// Older steps cannot change the final reply of an ordinary prompt.
+	// Keep their span in the current chunk until a queue needs their parent
+	// links or the buffer is about to be reused.
+	var deferredEnd int
+	var row, deferredRow claudeTurnLine
+	flush := func(from int) error {
+		for deferredEnd > from {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			deferredEnd--
+			start := starts[deferredEnd]
+			line := fullChunk[start:starts[deferredEnd+1]]
+			if len(line) == 1 {
+				continue
+			}
+			assistant := navRecordWanted("claude", "assistant", line[:min(len(line), pageHead)])
+			if (!assistant || answers.pending[""].text != "") && !mayHaveChatParent(line) {
+				continue
+			}
+			if deferredRow.decode(line, assistant) {
+				answers.observe(chunkLo+int64(start), &deferredRow, assistant)
+			}
+		}
+		deferredEnd = 0
+		return nil
+	}
+
+	processRecord := func(i int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n := end - start
-		if n <= 0 {
-			end = start
+		start := chunkLo + int64(starts[i])
+		recordEnd := end
+		end = start
+		hasParent := parentInTail
+		parentInTail = false
+		n := recordEnd - start
+		if n <= 1 { // A bare LF has no prompt or parent link.
 			return nil
 		}
-		var line []byte
-		var wantUser, wantAssistant bool
-		if start >= chunkLo && end <= chunkLo+int64(len(fullChunk)) {
-			slice := fullChunk[start-chunkLo : end-chunkLo]
-			if slice[len(slice)-1] != '\n' {
-				return io.ErrUnexpectedEOF
-			}
-			head := slice[:min(len(slice), pageHead)]
-			wantUser = navRecordWanted(engine, "user", head)
-			wantAssistant = pendingAnswer == "" && navRecordWanted(engine, "assistant", head)
-			if !wantUser && !wantAssistant {
-				end = start
-				return nil
-			}
-			if n > maxRecord {
-				if !wantUser || n > maxChatImageRecord || !hasEmbeddedImageMarker(slice) {
-					end = start
-					return nil
-				}
-				wantAssistant = false
-			}
-			line = slice
+		var head, line []byte
+		if recordEnd <= chunkLo+int64(len(fullChunk)) {
+			line = fullChunk[starts[i]:starts[i+1]]
+			head = line[:min(len(line), pageHead)]
 		} else {
-			var headBuf [pageHead]byte
-			head := headBuf[:min(n, pageHead)]
-			read, err := f.ReadAt(head, start)
-			if err != nil {
+			head = headBuf[:min(n, pageHead)]
+			if _, err := f.ReadAt(head, start); err != nil {
 				return err
 			}
-			head = head[:read]
+		}
+		var wantUser, wantAssistant bool
+		if engine == "codex" {
+			wantUser, wantAssistant = codexNavRoles(head, &codex)
+		} else {
 			wantUser = navRecordWanted(engine, "user", head)
-			wantAssistant = pendingAnswer == "" && navRecordWanted(engine, "assistant", head)
-			if !wantUser && !wantAssistant {
-				end = start
+		}
+		if engine == "claude" && len(answers.pending) != 0 && !wantUser && line != nil {
+			deferredEnd = max(deferredEnd, i+1)
+			return nil
+		}
+		if engine == "claude" {
+			wantAssistant = navRecordWanted(engine, "assistant", head)
+		}
+		if !wantUser && (!wantAssistant || answers.pending[""].text != "") {
+			if engine != "claude" || len(answers.pending) == 0 {
 				return nil
 			}
-			if n > maxRecord {
-				if !wantUser || n > maxChatImageRecord {
-					end = start
-					return nil
-				}
-				hasImg, err := fileHasEmbeddedImageMarker(f, start, end, head)
-				if err != nil {
-					return err
-				}
-				if !hasImg {
-					end = start
-					return nil
-				}
-				wantAssistant = false
+			if !hasParent && !mayHaveChatParent(fullChunk[starts[i]:]) {
+				return nil
 			}
+		}
+		if n > maxRecord {
+			if !wantUser || n > maxChatImageRecord {
+				return nil
+			}
+			hasImg, err := fileHasEmbeddedImageMarker(f, start, recordEnd, head)
+			if err != nil || !hasImg {
+				return err
+			}
+			wantAssistant = false
+		}
+		if line == nil {
 			line = make([]byte, n)
 			copy(line, head)
 			if int64(len(head)) < n {
@@ -138,79 +330,80 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 					return err
 				}
 			}
-			if line[len(line)-1] != '\n' {
-				return io.ErrUnexpectedEOF
-			}
+		}
+		if line[len(line)-1] != '\n' {
+			return io.ErrUnexpectedEOF
 		}
 
-		end = start
+		if engine == "claude" && !row.decode(line, wantUser || wantAssistant) {
+			return flush(i + 1)
+		}
 		if wantUser {
 			var items []providers.ChatItem
 			switch engine {
 			case "claude":
-				items = decodeUserTurnClaude(line)
+				items = decodeUserTurnClaude(&row.navClaudeLine, line)
 				if len(items) == 1 && (items[0].PersonaStop || items[0].IsPersonaRelay()) {
-					// Neither an answer to a relay nor a Stop acknowledgement
-					// belongs to the preceding owner prompt.
-					pendingAnswer = ""
+					// A relay or Stop owns its acknowledgement. Resolve
+					// intervening links first so unrelated branches retain their replies.
+					if err := flush(i + 1); err != nil {
+						return err
+					}
+					delete(answers.pending, "")
+					delete(answers.pending, row.UUID)
+					delete(answers.pending, row.Attachment.SourceUUID)
 					return nil
 				}
 			case "codex":
-				items = decodeUserTurnCodex(line)
+				items = decodeNavCodex(&codex.wire, "user", line)
 			}
-			if turn, ok := decodeUserTurnRecord(items, start, line); ok {
-				base := ""
-				if !strings.HasPrefix(turn.ID, "record:") {
-					base = turn.NativeID
-				}
-				if base != "" {
-					if idx, dup := seenIdx[base]; dup {
-						// Earlier record wins on duplicate native ID (matches Page.dedupDeliveriesAt).
-						// Preserve the later duplicate's captured final answer; only consume
-						// pendingAnswer when the later duplicate had no reply after it.
-						if rev[idx].Answer != "" {
-							turn.Answer = rev[idx].Answer
-						} else if pendingAnswer != "" {
-							turn.Answer = pendingAnswer
-							pendingAnswer = ""
-						}
-						rev[idx] = turn
+			if turn, ok := decodeUserTurnRecord(engine, start, line, items); ok {
+				idx, dup := seenIdx[turn.NativeID]
+				if !dup {
+					if len(rev) >= maxChatUserTurns {
+						stopped = true
 						return nil
 					}
+					idx = len(rev)
+					seenIdx[turn.NativeID] = idx
+					rev = append(rev, turn)
 				}
-				if len(rev) >= maxChatUserTurns {
-					stopped = true
+				rev[idx] = turn // earliest occurrence supplies the display offset
+				if engine == "codex" {
+					codex.next = providers.CodexAnswer{}
 					return nil
 				}
-				turn.Answer = pendingAnswer
-				pendingAnswer = ""
-				if base != "" {
-					seenIdx[base] = len(rev)
+				queued := row.Type == "attachment" || row.QueueTranscriptOnly || row.IsVisibleInTranscriptOnly
+				if !queued && deferredEnd > i+1 &&
+					answers.claimOrdinary(idx, row.UUID, fullChunk, starts[i+1:deferredEnd+1]) {
+					deferredEnd = 0
+				} else {
+					if err := flush(i + 1); err != nil {
+						return err
+					}
+					answers.claim(idx, &row, queued)
 				}
-				rev = append(rev, turn)
 				return nil
 			}
 		}
-		if wantAssistant {
-			if ans, ok := decodeAssistantAnswerRecord(engine, line); ok {
-				pendingAnswer = ans
+		if engine == "codex" {
+			if wantAssistant {
+				codex.collect(start, line)
 			}
+			return nil
 		}
+		if err := flush(i + 1); err != nil {
+			return err
+		}
+		answers.observe(start, &row, wantAssistant)
 		return nil
 	}
 
-	for end > 0 && !stopped && size-end < userTurnsScanBudget {
+	for pos > readStart && !stopped {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		n := int64(len(buf))
-		if remaining := userTurnsScanBudget - (size - pos) + 1; remaining > 0 {
-			if pos == size {
-				remaining++
-			}
-			n = min(n, remaining)
-		}
-		lo := max(pos-n, 0)
+		lo := max(pos-int64(len(buf)), readStart)
 		fullChunk = buf[:pos-lo]
 		read, err := f.ReadAt(fullChunk, lo)
 		if err != nil {
@@ -223,29 +416,63 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 			search = search[:len(search)-1]
 		}
 		pos = lo
-		for !stopped && size-end < userTurnsScanBudget {
-			i := bytes.LastIndexByte(search, '\n')
+		// Locate each LF once. Reverse traversal and parent-chain resolution
+		// can then share the same boundaries without rescanning message text.
+		starts = starts[:0]
+		if lo == 0 && scanStart == 0 {
+			starts = append(starts, 0)
+		}
+		for off := 0; off < len(search); {
+			i := bytes.IndexByte(search[off:], '\n')
 			if i < 0 {
 				break
 			}
-			if err := processRecord(lo + int64(i) + 1); err != nil {
-				return nil, 0, err
-			}
-			search = search[:i]
+			off += i + 1
+			starts = append(starts, uint32(off))
 		}
-		if lo == 0 && !stopped && size-end < userTurnsScanBudget {
-			if err := processRecord(0); err != nil {
+		starts = append(starts, uint32(read))
+		for i := len(starts) - 2; i >= 0 && !stopped; i-- {
+			if err := processRecord(i); err != nil {
 				return nil, 0, err
 			}
+		}
+		if stopped {
+			break
+		}
+		if err := flush(0); err != nil {
+			return nil, 0, err
+		}
+		if engine == "claude" && len(answers.pending) > 0 && !parentInTail {
+			parentInTail = mayHaveChatParent(fullChunk[:starts[0]])
 		}
 	}
 
 	if len(rev) == 0 {
 		return []ChatUserTurn{}, size, nil
 	}
+	if engine == "claude" {
+		var last turnAnswer
+		for _, reply := range answers.pending {
+			if reply.fallback != 0 {
+				answers.assign(reply.fallback-1, reply)
+			} else if reply.queued != 0 && reply.offset > last.offset {
+				last = reply
+			}
+		}
+		// Only reaching the file start rules out an earlier in-flight owner.
+		if scanStart == 0 && !stopped && last.queued != 0 && answers.chosen[last.queued-1].text == "" {
+			answers.assign(last.queued-1, last)
+		}
+		for i := range rev {
+			rev[i].Answer = answers.chosen[i].text
+		}
+	}
 	slices.SortFunc(rev, func(a, b ChatUserTurn) int {
 		return cmp.Compare(a.Offset, b.Offset)
 	})
+	if engine == "codex" {
+		codex.assign(rev)
+	}
 	return rev, size, nil
 }
 
@@ -255,45 +482,30 @@ type navClaudeUserBlock struct {
 	Source json.RawMessage `json:"source"`
 }
 
-type navCodexUserLine struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
-	Metadata  struct {
-		CompactionOutput bool `json:"compaction_output"`
-	} `json:"metadata"`
-	Payload struct {
-		Type    string            `json:"type"`
-		ID      string            `json:"id"`
-		Role    string            `json:"role"`
-		CWD     string            `json:"cwd"`
-		Content []json.RawMessage `json:"content"`
-	} `json:"payload"`
-}
-
-func decodeUserTurnRecord(rawItems []providers.ChatItem, start int64, line []byte) (ChatUserTurn, bool) {
-	var items []providers.ChatItem
+func decodeUserTurnRecord(engine string, start int64, line []byte, rawItems []providers.ChatItem) (ChatUserTurn, bool) {
+	items := rawItems[:0]
 	for _, it := range rawItems {
 		if it.Type != "message" || it.Role != "user" {
 			continue
 		}
-		it.ID = recordItemID(it.ID, start)
+		it.ID = providers.ChatItemID(engine, it.ID, start)
 		it.Offset = start
 		items = append(items, it)
 	}
 	if len(items) == 0 {
 		return ChatUserTurn{}, false
 	}
-	if int64(len(line)) > maxRecord && !chatRecordHasImage(items) {
+	if len(line) > maxRecord && !chatRecordHasEmbeddedImage(items) {
 		return ChatUserTurn{}, false
 	}
 
 	var (
-		primary     providers.ChatItem
-		hasTextID   bool
-		hasImageID  bool
-		texts       []string
-		imageCount  int
-		at          string
+		primary    providers.ChatItem
+		hasTextID  bool
+		hasImageID bool
+		texts      = make([]string, 0, 1)
+		imageCount int
+		at         string
 	)
 	for _, it := range items {
 		if at == "" && it.At != "" {
@@ -325,7 +537,7 @@ func decodeUserTurnRecord(rawItems []providers.ChatItem, start int64, line []byt
 	default:
 		return ChatUserTurn{}, false
 	}
-	nativeID := chatUserPromptBaseID(primary)
+	nativeID := chatUserPromptBaseID(engine, primary)
 	if nativeID == "" {
 		nativeID = primary.ID
 	}
@@ -338,16 +550,12 @@ func decodeUserTurnRecord(rawItems []providers.ChatItem, start int64, line []byt
 	}, true
 }
 
-func decodeUserTurnClaude(line []byte) []providers.ChatItem {
-	var r navClaudeLine
-	if json.Unmarshal(line, &r) != nil {
-		return nil
-	}
+func decodeUserTurnClaude(r *navClaudeLine, line []byte) []providers.ChatItem {
 	if r.IsSidechain || r.IsCompactSummary {
 		return nil
 	}
 	if r.Type == "attachment" || r.Type == "user" && r.Origin.Kind == "peer" {
-		return claudeChatItems(line)
+		return nativeChatItems("claude", line)
 	}
 	if r.Type != "user" {
 		return nil
@@ -368,7 +576,7 @@ func decodeUserTurnClaude(line []byte) []providers.ChatItem {
 		if json.Unmarshal(raw, &s) != nil || s == "" {
 			return nil
 		}
-		return navClaudeUserItems(&r, s)
+		return navClaudeUserItems(r, s)
 	case '[':
 		if !bytes.Contains(raw, navTextNeedle) && !bytes.Contains(raw, navUnicodeTextNeedle) &&
 			!bytes.Contains(raw, navImageNeedle) && !bytes.Contains(raw, navUnicodeImageNeedle) {
@@ -402,7 +610,7 @@ func decodeUserTurnClaude(line []byte) []providers.ChatItem {
 		var textItems []providers.ChatItem
 		hasSurvivingText := false
 		if hasText {
-			textItems = navClaudeUserItems(&r, textSlice)
+			textItems = navClaudeUserItems(r, textSlice)
 			for _, it := range textItems {
 				if it.Type == "message" && it.Role == "user" && it.Text != "" {
 					hasSurvivingText = true
@@ -429,7 +637,7 @@ func decodeUserTurnClaude(line []byte) []providers.ChatItem {
 				}
 				imgSlice := make([]any, len(blocks))
 				imgSlice[i] = map[string]any{"type": "image", "source": src}
-				if imgItems := navClaudeUserItems(&r, imgSlice); chatRecordHasImage(imgItems) {
+				if imgItems := navClaudeUserItems(r, imgSlice); chatRecordHasEmbeddedImage(imgItems) {
 					return append(textItems, imgItems...)
 				}
 			}
@@ -449,75 +657,12 @@ func decodeUserTurnClaude(line []byte) []providers.ChatItem {
 				}
 			}
 		}
-		return navClaudeUserItems(&r, imgSlice)
+		return navClaudeUserItems(r, imgSlice)
 	}
 	return nil
 }
 
-func decodeUserTurnCodex(line []byte) []providers.ChatItem {
-	var r navCodexUserLine
-	if json.Unmarshal(line, &r) != nil {
-		return nil
-	}
-	if r.Type != "response_item" || r.Metadata.CompactionOutput || r.Payload.Type != "message" || r.Payload.Role != "user" {
-		return nil
-	}
-	if len(r.Payload.Content) == 0 {
-		return nil
-	}
-	content := make([]any, 0, len(r.Payload.Content))
-	for _, raw := range r.Payload.Content {
-		var blk map[string]any
-		if json.Unmarshal(raw, &blk) != nil {
-			continue
-		}
-		switch t, _ := blk["type"].(string); t {
-		case "input_text", "output_text", "input_image", "local_image":
-			content = append(content, blk)
-		}
-	}
-	if len(content) == 0 {
-		return nil
-	}
-	tiny := map[string]any{
-		"type":      "response_item",
-		"timestamp": r.Timestamp,
-		"payload": map[string]any{
-			"type":    "message",
-			"id":      r.Payload.ID,
-			"role":    "user",
-			"cwd":     r.Payload.CWD,
-			"content": content,
-		},
-	}
-	return filterNavMessages(providers.ChatRecord("codex", tiny))
-}
-
-func decodeAssistantAnswerRecord(engine string, line []byte) (string, bool) {
-	var raw string
-	switch engine {
-	case "claude":
-		raw = decodeAssistantAnswerClaude(line)
-	case "codex":
-		raw = decodeAssistantAnswerCodex(line)
-	default:
-		return "", false
-	}
-	if raw == "" {
-		return "", false
-	}
-	excerpt := chatAnswerExcerpt(raw, maxChatAnswerRunes)
-	if excerpt == "" {
-		return "", false
-	}
-	return excerpt, true
-}
-
-func decodeAssistantAnswerClaude(line []byte) string {
-	var r navClaudeLine
-	if json.Unmarshal(line, &r) != nil {
-		return ""
-	}
+func decodeAssistantAnswerClaude(r *navClaudeLine) string {
 	if r.IsSidechain || r.IsCompactSummary || r.IsMeta || r.Type != "assistant" {
 		return ""
 	}
@@ -536,7 +681,7 @@ func decodeAssistantAnswerClaude(line []byte) string {
 		if !bytes.Contains(raw, navTextNeedle) && !bytes.Contains(raw, navUnicodeTextNeedle) {
 			return ""
 		}
-		var blocks []navClaudeBlock
+		var blocks []providers.TextBlock
 		if json.Unmarshal(raw, &blocks) != nil || len(blocks) == 0 {
 			return ""
 		}
@@ -558,51 +703,189 @@ func decodeAssistantAnswerClaude(line []byte) string {
 	return ""
 }
 
-func navCodexToolName(name, namespace string) string {
-	if namespace != "" && !strings.Contains(name, ".") {
-		return namespace + "." + name
+func (r *navCodexLine[T]) notice() (string, bool) {
+	p := &r.Payload
+	name, args := p.Name, p.Arguments
+	if p.Namespace != "" && !strings.Contains(name, ".") {
+		name = p.Namespace + "." + name
 	}
-	return name
+	if args == "" {
+		args = p.Input
+	}
+	return providers.UserNoticeMessage(name, args)
 }
 
-func decodeAssistantAnswerCodex(line []byte) string {
-	var r navCodexLine
-	if json.Unmarshal(line, &r) != nil {
-		return ""
-	}
-	if r.Type != "response_item" || r.Metadata.CompactionOutput {
-		return ""
-	}
-	switch r.Payload.Type {
-	case "message":
-		if r.Payload.Role != "assistant" {
-			return ""
-		}
-		var texts []string
-		for _, c := range r.Payload.Content {
-			if (c.Type == "input_text" || c.Type == "output_text") && strings.TrimSpace(c.Text) != "" {
-				texts = append(texts, c.Text)
+type codexTurnAnswer struct {
+	offset           int64
+	id, text, turnID string
+	notice, pairNext bool
+}
+
+type codexTurnAnswers struct {
+	reversed []codexTurnAnswer
+	next     providers.CodexAnswer
+	bound    int // candidates already attributed to a turn_context or task
+	ends     []codexTurnEnd
+	wire     navCodexBlocks // reused for each candidate
+}
+
+type codexTurnEnd struct {
+	at int // number of newer candidates in the reverse scan
+	id string
+}
+
+// In the reverse scan the native context follows its messages. Explicit
+// per-message turn IDs take precedence. Resolve intervening completions
+// in transcript order, once we know which turn they could have ended.
+func (c *codexTurnAnswers) context(id string) {
+	for i := len(c.reversed); i >= c.bound; i-- {
+		for len(c.ends) > 0 && c.ends[len(c.ends)-1].at == i {
+			end := c.ends[len(c.ends)-1]
+			c.ends = c.ends[:len(c.ends)-1]
+			if !providers.CodexCompatibleTurns(id, end.id) {
+				continue
+			}
+			id = ""
+			if i == len(c.reversed) {
+				c.next = providers.CodexAnswer{}
+			} else {
+				c.reversed[i].pairNext = false
 			}
 		}
-		switch len(texts) {
-		case 0:
-			return ""
-		case 1:
-			return texts[0]
-		default:
-			return strings.Join(texts, "\n")
-		}
-	case "function_call", "custom_tool_call":
-		name := navCodexToolName(r.Payload.Name, r.Payload.Namespace)
-		args := r.Payload.Arguments
-		if args == "" {
-			args = r.Payload.Input
-		}
-		if msg, ok := providers.UserNoticeMessage(name, args); ok {
-			return msg
+		if i > c.bound && c.reversed[i-1].turnID == "" {
+			c.reversed[i-1].turnID = id
 		}
 	}
-	return ""
+	c.bound = len(c.reversed)
+}
+
+// Read the candidates in transcript order, after locating each prompt's
+// first occurrence. Replayed prompts never move the boundary, and a replay
+// of an older answer cannot replace the current turn's answer.
+func (c *codexTurnAnswers) assign(turns []ChatUserTurn) {
+	c.context("") // the oldest records may have no context in this window
+	type identity struct {
+		id     string
+		notice bool
+	}
+	seen := map[identity]bool{}
+	index, final := -1, false
+	for i := len(c.reversed) - 1; i >= 0; i-- {
+		answer := c.reversed[i]
+		// Take pairs in the same order as the collector. A named pair
+		// followed by a third, anonymous message leaves that message intact.
+		if answer.pairNext && providers.CodexCompatibleTurns(answer.turnID, c.reversed[i-1].turnID) {
+			i--
+			if answer.id == "" {
+				answer.id = c.reversed[i].id
+			}
+		}
+		if answer.id != "" {
+			key := identity{answer.id, answer.notice}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		for index+1 < len(turns) && turns[index+1].Offset < answer.offset {
+			index++
+			final = false
+		}
+		if index >= 0 && (!final || !answer.notice) {
+			turns[index].Answer = answer.text
+			final = !answer.notice
+		}
+	}
+}
+
+func (c *codexTurnAnswers) collect(start int64, line []byte) {
+	c.wire = navCodexBlocks{}
+	if err := json.Unmarshal(line, &c.wire); err == nil {
+		collectCodexAnswer(c, start, &c.wire, providers.BlockText)
+	} else if _, ok := err.(*json.UnmarshalTypeError); ok {
+		// Older transcripts store content as a string.
+		var raw navCodexLine[any]
+		if json.Unmarshal(line, &raw) == nil {
+			collectCodexAnswer(c, start, &raw, providers.MessageText)
+		}
+	}
+}
+
+func collectCodexAnswer[T any](c *codexTurnAnswers, start int64, r *navCodexLine[T], textOf func(T) string) {
+	if r.Metadata.CompactionOutput {
+		return
+	}
+	p := &r.Payload
+	id, content := p.ID, p.Content
+	var progress bool
+	switch r.Type {
+	case "turn_context":
+		if p.TurnID != "" {
+			c.context(p.TurnID)
+		}
+		return
+	case "event_msg":
+		switch p.Type {
+		case "task_started":
+			c.context(p.TurnID)
+			c.next = providers.CodexAnswer{}
+			return
+		case "task_complete", "turn_aborted":
+			c.ends = append(c.ends, codexTurnEnd{len(c.reversed), p.TurnID})
+			return
+		}
+		it := &p.Item
+		if p.Type != "item_completed" || it.Delivery == "async" {
+			return
+		}
+		if it.Type != "AgentMessage" {
+			if providers.CodexAnswerBoundary(it.Type) {
+				c.next = providers.CodexAnswer{}
+			}
+			return
+		}
+		progress = it.Phase != "final_answer" && it.Phase != "final"
+		id, content = it.ID, it.Content
+	case "response_item":
+		if p.Type == "function_call" || p.Type == "custom_tool_call" {
+			c.next = providers.CodexAnswer{}
+			if raw, ok := r.notice(); ok {
+				if text := chatAnswerExcerpt(raw, maxChatAnswerRunes); text != "" {
+					c.reversed = append(c.reversed, codexTurnAnswer{offset: start, id: p.CallID, text: text, notice: true})
+				}
+			}
+			return
+		}
+		// Older messages have no phase. Keep their existing excerpts.
+		if p.Type != "message" || p.Role != "assistant" {
+			return
+		}
+		progress = p.Phase == "commentary"
+	default:
+		return
+	}
+	// Compare full text while the adjacent record is available. Only the
+	// excerpt and the potential match need to survive the reverse scan.
+	msg := providers.CodexAnswer{Source: r.Type, ID: id, TurnID: p.TurnID, Text: textOf(content)}
+	pair := !progress && msg.PairsWith(c.next)
+	var text string
+	if pair {
+		text = c.reversed[len(c.reversed)-1].text
+	} else if !progress {
+		text = chatAnswerExcerpt(msg.Text, maxChatAnswerRunes)
+	}
+	if text == "" {
+		// Visible commentary separates answers. An encrypted or empty
+		// representation is ignored by the live collector as well.
+		if c.next.Source != "" && strings.TrimSpace(model.Clean(msg.Text)) != "" {
+			c.next = providers.CodexAnswer{}
+		}
+		return
+	}
+	c.reversed = append(c.reversed, codexTurnAnswer{
+		offset: start, id: id, text: text, turnID: p.TurnID, pairNext: pair,
+	})
+	c.next = msg
 }
 
 var (
@@ -690,7 +973,7 @@ func chatAnswerExcerpt(raw string, maxRunes int) string {
 	if strings.ContainsAny(out, "*`") {
 		out = mdInlineMarkReplacer.Replace(out)
 	}
-	out = strings.Join(strings.Fields(out), " ")
+	out = model.OneLine(out)
 	if out == "" {
 		return ""
 	}
@@ -786,10 +1069,7 @@ func ReadChatNavigation(ctx context.Context, engine, path string, at int64, forw
 }
 
 func readChatNavigation(ctx context.Context, engine, path string, at int64, forward bool, query, role string, budget int64) (Page, []providers.ChatItem, error) {
-	if err := ctx.Err(); err != nil {
-		return Page{}, nil, err
-	}
-	f, size, err := openTranscript(path)
+	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return Page{}, nil, err
 	}
@@ -833,7 +1113,7 @@ func readChatNavigation(ctx context.Context, engine, path string, at int64, forw
 		if err != nil {
 			return Page{}, nil, err
 		}
-		page.dedupDeliveriesAt(-1)
+		page.dedupDeliveriesAt(engine, -1)
 		span.Size = page.Size
 		span.Skipped += page.Skipped
 		span.SkippedEnd = max(span.SkippedEnd, page.SkippedEnd)
@@ -952,90 +1232,112 @@ func navRecordWanted(engine, role string, head []byte) bool {
 		}
 		return true
 	case "codex":
-		topType, payloadType, payloadRole, payloadName, payloadNS, complete := navCodexLeading(head)
-		if len(topType) > 0 && string(topType) != "response_item" {
-			return false
-		}
-		switch string(payloadType) {
-		case "":
-			return true
-		case "message":
-			if len(payloadRole) > 0 {
-				pr := string(payloadRole)
-				if pr != "user" && pr != "assistant" {
-					return false
-				}
-				if role != "" && pr != role {
-					return false
-				}
-			}
-			return true
-		case "function_call", "custom_tool_call":
-			if role == "user" {
-				return false
-			}
-			if len(payloadName) > 0 {
-				pn := string(payloadName)
-				if pn == "functions.send_message_to_user_async" {
-					return true
-				}
-				if pn == "send_message_to_user_async" {
-					pns := string(payloadNS)
-					return pns == "" || pns == "functions" || !complete
-				}
-				return false
-			}
-			return !complete
-		default:
-			return false
-		}
+		user, assistant := codexNavRoles(head, nil)
+		return user && role != "assistant" || assistant && role != "user"
 	}
 	return false
 }
 
-type navClaudeBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+// The prefix only selects records. A late metadata field can mark a tool
+// call as compaction output, so only a decoded record may break a pair.
+func codexNavRoles(head []byte, turns *codexTurnAnswers) (user, assistant bool) {
+	topType, payloadType, role, name, namespace, complete := navCodexLeading(head)
+	if turns != nil {
+		// In reverse order a context or completion can only affect newer
+		// messages still waiting for a turn ID or a second representation.
+		pending := turns.next.Source != "" || turns.bound < len(turns.reversed)
+		switch string(topType) {
+		case "":
+			return true, true
+		case "turn_context":
+			return false, pending
+		case "event_msg":
+			kind := string(payloadType)
+			if kind == "item_completed" {
+				kind = providers.CodexEventKind(head)
+			}
+			switch kind {
+			case "", "AgentMessage":
+				return false, true
+			case "task_started", "task_complete", "turn_aborted":
+				return false, pending
+			}
+			return false, turns.next.Source != "" && providers.CodexAnswerBoundary(kind)
+		}
+		if turns.next.Source != "" && providers.CodexAnswerBoundary(string(payloadType)) {
+			return false, true
+		}
+	}
+	if len(topType) > 0 && string(topType) != "response_item" {
+		return false, false
+	}
+	switch string(payloadType) {
+	case "":
+		return true, true
+	case "message":
+		return len(role) == 0 || string(role) == "user", len(role) == 0 || string(role) == "assistant"
+	case "function_call", "custom_tool_call":
+		switch string(name) {
+		case "functions.send_message_to_user_async":
+			return false, true
+		case "send_message_to_user_async":
+			return false, len(namespace) == 0 || string(namespace) == "functions" || !complete
+		case "":
+			return false, !complete
+		}
+	}
+	return false, false
 }
 
 type navClaudeLine struct {
-	Type             string          `json:"type"`
-	UUID             string          `json:"uuid"`
-	Timestamp        string          `json:"timestamp"`
-	CWD              string          `json:"cwd"`
-	PromptSource     string          `json:"promptSource"`
-	TurnOrigin       string          `json:"turnOrigin"`
-	IsSidechain      bool            `json:"isSidechain"`
-	IsCompactSummary bool            `json:"isCompactSummary"`
-	IsMeta           bool            `json:"isMeta"`
-	Origin           struct {
+	Type                      string `json:"type"`
+	UUID                      string `json:"uuid"`
+	Timestamp                 string `json:"timestamp"`
+	CWD                       string `json:"cwd"`
+	PromptSource              string `json:"promptSource"`
+	TurnOrigin                string `json:"turnOrigin"`
+	IsSidechain               bool   `json:"isSidechain"`
+	IsCompactSummary          bool   `json:"isCompactSummary"`
+	IsMeta                    bool   `json:"isMeta"`
+	QueueTranscriptOnly       bool   `json:"queueTranscriptOnly"`
+	IsVisibleInTranscriptOnly bool   `json:"isVisibleInTranscriptOnly"`
+	Origin                    struct {
 		Kind string `json:"kind"`
 	} `json:"origin"`
 	Message struct {
-		ID      string          `json:"id"`
-		Content json.RawMessage `json:"content"`
+		ID      string         `json:"id"`
+		Content sessionRawJSON `json:"content"`
 	} `json:"message"`
 }
 
-type navCodexLine struct {
+type navCodexBlocks = navCodexLine[[]providers.TextBlock]
+
+type navCodexLine[T any] struct {
 	Type      string `json:"type"`
 	Timestamp string `json:"timestamp"`
 	Metadata  struct {
 		CompactionOutput bool `json:"compaction_output"`
 	} `json:"metadata"`
 	Payload struct {
-		Type      string `json:"type"`
-		ID        string `json:"id"`
+		Type   string `json:"type"`
+		ID     string `json:"id"`
+		Phase  string `json:"phase"`
+		TurnID string `json:"turn_id"`
+		CallID string `json:"call_id"`
+		Item   struct {
+			Type     string `json:"type"`
+			ID       string `json:"id"`
+			Phase    string `json:"phase"`
+			Delivery string `json:"delivery"`
+			Content  T      `json:"content"`
+		} `json:"item"`
 		Role      string `json:"role"`
 		CWD       string `json:"cwd"`
 		Name      string `json:"name"`
 		Namespace string `json:"namespace"`
 		Arguments string `json:"arguments"`
 		Input     string `json:"input"`
-		Content   []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
+		Content   T      `json:"content"`
 	} `json:"payload"`
 }
 
@@ -1045,7 +1347,7 @@ func decodeNavPageRecord(engine, wantRole string, start int64, line []byte) (Pag
 	case "claude":
 		items = decodeNavClaude(wantRole, line)
 	case "codex":
-		items = decodeNavCodex(wantRole, line)
+		items = decodeNavCodex(new(navCodexBlocks), wantRole, line)
 	default:
 		return PageRecord{}, false, nil
 	}
@@ -1053,7 +1355,7 @@ func decodeNavPageRecord(engine, wantRole string, start int64, line []byte) (Pag
 		return PageRecord{}, false, nil
 	}
 	for i := range items {
-		items[i].ID = recordItemID(items[i].ID, start)
+		items[i].ID = providers.ChatItemID(engine, items[i].ID, start)
 		items[i].Offset = start
 	}
 	return PageRecord{Offset: start, Chat: items}, true, nil
@@ -1071,7 +1373,7 @@ func decodeNavClaude(wantRole string, line []byte) []providers.ChatItem {
 		if wantRole == "assistant" {
 			return nil
 		}
-		return filterNavMessages(claudeChatItems(line))
+		return filterNavMessages(nativeChatItems("claude", line))
 	}
 	if r.Type != "user" && r.Type != "assistant" {
 		return nil
@@ -1083,7 +1385,7 @@ func decodeNavClaude(wantRole string, line []byte) []providers.ChatItem {
 		return nil
 	}
 	if r.Type == "user" && r.Origin.Kind == "peer" {
-		return filterNavMessages(claudeChatItems(line))
+		return filterNavMessages(nativeChatItems("claude", line))
 	}
 	if r.IsMeta {
 		return nil
@@ -1114,10 +1416,13 @@ func decodeNavClaude(wantRole string, line []byte) []providers.ChatItem {
 		}
 		return navClaudeUserItems(&r, s)
 	case '[':
+		if r.Type == "user" && (bytes.Contains(raw, navImageNeedle) || bytes.Contains(raw, navUnicodeImageNeedle)) {
+			return filterNavMessages(nativeChatItems("claude", line))
+		}
 		if !bytes.Contains(raw, navTextNeedle) && !bytes.Contains(raw, navUnicodeTextNeedle) {
 			return nil
 		}
-		var blocks []navClaudeBlock
+		var blocks []providers.TextBlock
 		if json.Unmarshal(raw, &blocks) != nil || len(blocks) == 0 {
 			return nil
 		}
@@ -1174,9 +1479,15 @@ func navClaudeUserItems(r *navClaudeLine, content any) []providers.ChatItem {
 	return filterNavMessages(providers.ChatRecord("claude", tiny))
 }
 
-func decodeNavCodex(wantRole string, line []byte) []providers.ChatItem {
-	var r navCodexLine
-	if json.Unmarshal(line, &r) != nil {
+func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers.ChatItem {
+	*r = navCodexBlocks{}
+	if err := json.Unmarshal(line, r); err != nil {
+		if _, ok := err.(*json.UnmarshalTypeError); ok {
+			items := filterNavMessages(nativeChatItems("codex", line))
+			if len(items) > 0 && (wantRole == "" || items[0].Role == wantRole) {
+				return items
+			}
+		}
 		return nil
 	}
 	if r.Type != "response_item" || r.Metadata.CompactionOutput {
@@ -1186,12 +1497,7 @@ func decodeNavCodex(wantRole string, line []byte) []providers.ChatItem {
 		if wantRole == "user" {
 			return nil
 		}
-		name := navCodexToolName(r.Payload.Name, r.Payload.Namespace)
-		args := r.Payload.Arguments
-		if args == "" {
-			args = r.Payload.Input
-		}
-		msg, ok := providers.UserNoticeMessage(name, args)
+		msg, ok := r.notice()
 		if !ok {
 			return nil
 		}
@@ -1218,54 +1524,40 @@ func decodeNavCodex(wantRole string, line []byte) []providers.ChatItem {
 	if wantRole != "" && role != wantRole {
 		return nil
 	}
-	content := r.Payload.Content
-	blockType := func(k int) string { return content[k].Type }
-	blockText := func(k int) string { return content[k].Text }
-	var texts []string
-	for i, c := range content {
-		if c.Type == "input_text" || c.Type == "output_text" {
-			if role == "user" && providers.IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
-				continue
-			}
-			texts = append(texts, c.Text)
-		}
+	blocks := r.Payload.Content
+	var text string
+	// Use the full projection to validate images and remove paired framing.
+	if slices.ContainsFunc(blocks, func(b providers.TextBlock) bool {
+		return providers.IsCodexImageBlockType(b.Type)
+	}) {
+		return filterNavMessages(nativeChatItems("codex", line))
 	}
-	text := strings.Join(texts, "\n")
+	limit := 65536
+	if role == "user" {
+		text = providers.CodexUserChunks(blocks).Text
+		limit = 256 << 10
+	} else {
+		text = providers.BlockText(blocks)
+	}
 	if text == "" {
 		return nil
 	}
-	if role == "assistant" {
-		return []providers.ChatItem{{
-			ID:   r.Payload.ID,
-			Type: "message",
-			Role: "assistant",
-			Text: model.ClipMasked(model.Clean(text), 65536),
-			At:   r.Timestamp,
-			Cwd:  navCleanCWD(r.Payload.CWD),
-		}}
-	}
-	tiny := map[string]any{
-		"type":      "response_item",
-		"timestamp": r.Timestamp,
-		"payload": map[string]any{
-			"type": "message",
-			"id":   r.Payload.ID,
-			"role": "user",
-			"cwd":  r.Payload.CWD,
-			"content": []any{
-				map[string]any{"type": "input_text", "text": text},
-			},
-		},
-	}
-	return filterNavMessages(providers.ChatRecord("codex", tiny))
+	return []providers.ChatItem{{
+		ID:   r.Payload.ID,
+		Type: "message",
+		Role: role,
+		Text: model.ClipMasked(model.Clean(text), limit),
+		At:   r.Timestamp,
+		Cwd:  navCleanCWD(r.Payload.CWD),
+	}}
 }
 
-func claudeChatItems(line []byte) []providers.ChatItem {
+func nativeChatItems(engine string, line []byte) []providers.ChatItem {
 	var o map[string]any
 	if json.Unmarshal(line, &o) != nil {
 		return nil
 	}
-	return providers.ChatRecord("claude", o)
+	return providers.ChatRecord(engine, o)
 }
 
 func filterNavMessages(items []providers.ChatItem) []providers.ChatItem {
@@ -1312,16 +1604,82 @@ func navSkipJSONString(b []byte, i int) (int, bool) {
 	if i >= len(b) || b[i] != '"' {
 		return i, false
 	}
-	for j := i + 1; j < len(b); j++ {
-		if b[j] == '\\' {
-			j++
-			continue
+	// Jump across long tool strings. A quote ends the string after an
+	// even number of consecutive backslashes.
+	for i++; i < len(b); {
+		n := bytes.IndexByte(b[i:], '"')
+		if n < 0 {
+			break
 		}
-		if b[j] == '"' {
-			return j + 1, true
+		quote := i + n
+		start := quote
+		for start > i && b[start-1] == '\\' {
+			start--
 		}
+		if (quote-start)%2 == 0 {
+			return quote + 1, true
+		}
+		i = quote + 1
 	}
 	return len(b), false
+}
+
+// Skip a member or array element up to its delimiter. The cache walks
+// validated JSON; navigation can also encounter an incomplete object.
+func chatValueEnd(line []byte, i int) int {
+	depth := 0
+	for ; i < len(line); i++ {
+		switch line[i] {
+		case '"':
+			i, _ = navSkipJSONString(line, i)
+			i--
+		case '{', '[':
+			depth++
+		case '}', ']', ',':
+			if depth == 0 {
+				return i
+			}
+			if line[i] != ',' {
+				depth--
+			}
+		}
+	}
+	return len(line)
+}
+
+// Walk top-level object fields without materializing their values.
+func chatFields(line []byte, object int, visit func(key []byte, value int)) bool {
+	if object >= len(line) || line[object] != '{' {
+		return false
+	}
+	for i := navSkipSpace(line, object+1); i < len(line); {
+		if line[i] == '}' {
+			return true
+		}
+		end, ok := navSkipJSONString(line, i)
+		if !ok {
+			return false
+		}
+		colon := navSkipSpace(line, end)
+		if colon >= len(line) || line[colon] != ':' {
+			return false
+		}
+		value := navSkipSpace(line, colon+1)
+		key := line[i+1 : end-1]
+		if bytes.IndexByte(key, '\\') >= 0 {
+			var decoded string
+			if json.Unmarshal(line[i:end], &decoded) != nil {
+				return false
+			}
+			key = []byte(decoded)
+		}
+		visit(key, value)
+		i = chatValueEnd(line, value)
+		if i < len(line) && line[i] == ',' {
+			i = navSkipSpace(line, i+1)
+		}
+	}
+	return false
 }
 
 func navSkipPrimitive(b []byte, i int) (val []byte, next int, ok bool) {

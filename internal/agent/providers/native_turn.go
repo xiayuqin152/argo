@@ -47,8 +47,8 @@ type NativeTurns struct {
 
 type nativeTurn struct {
 	mu        sync.Mutex
-	info      os.FileInfo
-	ready     bool // the last read completed successfully for info
+	stamp     TranscriptStamp
+	ready     bool // the last read completed successfully for stamp
 	offset    int64
 	skipLine  bool // currently discarding the rest of an oversized line (>NativeTurnBytes)
 	used      time.Time
@@ -66,7 +66,7 @@ func newNativeTurn(s ManualSession) *nativeTurn {
 }
 
 func (t *nativeTurn) reset(s ManualSession) {
-	t.info = nil
+	t.stamp = TranscriptStamp{}
 	t.ready = false
 	t.offset = 0
 	t.skipLine = false
@@ -99,7 +99,7 @@ func (n *NativeTurns) Cached(s ManualSession) (model.Agent, bool) {
 		return model.Agent{}, false
 	}
 	info, err := os.Stat(s.Transcript)
-	if err != nil || !os.SameFile(t.info, info) || info.Size() != t.info.Size() || !info.ModTime().Equal(t.info.ModTime()) {
+	if err != nil || StampTranscript(info) != t.stamp {
 		return model.Agent{}, false
 	}
 	return t.agent(), true
@@ -147,22 +147,30 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 	if err != nil {
 		return model.Agent{}, err
 	}
-	if t.info == nil || !os.SameFile(t.info, info) || info.Size() < t.offset || (info.Size() == t.info.Size() && !info.ModTime().Equal(t.info.ModTime())) || info.Size()-t.offset > NativeTurnBytes {
+	stamp := StampTranscript(info)
+	reset := stamp.Identity != t.stamp.Identity || stamp.Size < t.offset ||
+		(stamp.Size == t.stamp.Size && stamp != t.stamp) || stamp.Size-t.offset > NativeTurnBytes
+	if info.Size() > 0 && (reset || info.Size() != t.offset) {
+		if err := stamp.WaitStable(ctx); err != nil {
+			return model.Agent{}, err
+		}
+	}
+	if reset {
 		if s.Engine == "codex" {
-			meta, err := readCodexMeta(s.Transcript)
+			meta, err := readCodexMetaWire(s.Transcript)
 			if err != nil {
 				return model.Agent{}, err
 			}
-			if str(meta["id"]) != s.ID {
+			if meta.ID != s.ID {
 				return model.Agent{}, fmt.Errorf("记录所属线程与会话不符")
 			}
 		}
 		t.reset(s)
-		t.info = info
+		t.stamp = stamp
 		t.used = time.Now()
 	}
 	if info.Size() == t.offset {
-		t.info, t.ready = info, true
+		t.stamp, t.ready = stamp, true
 		return t.agent(), nil
 	}
 	f, err := os.Open(s.Transcript)
@@ -219,7 +227,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		} else {
 			t.offset = info.Size()
 			t.skipLine = true
-			t.info, t.ready = info, true
+			t.stamp, t.ready = stamp, true
 			return t.agent(), nil
 		}
 	}
@@ -264,13 +272,14 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 				t.offset = start
 				continue
 			}
+			t.cfile.jsonl.recordStart, t.cfile.jsonl.offset = t.offset, start
 			if err := t.applyCodexLine(s.ID, trimmed); err != nil {
 				return model.Agent{}, fmt.Errorf("原生记录格式无效：%w", err)
 			}
 		}
 		t.offset = start
 	}
-	t.info, t.ready = info, true
+	t.stamp, t.ready = stamp, true
 	return t.agent(), nil
 }
 
@@ -380,7 +389,7 @@ func (t *nativeTurn) claudeCache(o object) {
 
 func (t *nativeTurn) agent() model.Agent {
 	if t.codex != nil {
-		return t.codex.agents[t.lead.ID].Clone()
+		return t.codex.agentSnapshot(t.lead.ID, t.cfile)
 	}
 	return t.lead.Clone()
 }

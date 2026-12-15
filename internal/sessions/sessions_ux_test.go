@@ -87,9 +87,8 @@ func TestSearchIncludeLimitsTheCandidates(t *testing.T) {
 	}
 }
 
-// S11: a scan neither reads nor hashes a file whose size and mtime did not
-// change (transcripts and Codex's session_index.jsonl); a new mtime does.
-func TestUnchangedFilesAreNotReadAgain(t *testing.T) {
+// S11: the first 4 KiB and file size stay the same across all three scans.
+func TestEqualSizeRewritesRefreshTranscriptAndTitle(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	ctx := context.Background()
 	cid := "5f0c6a7e-0000-4000-8000-000000000b01"
@@ -98,11 +97,16 @@ func TestUnchangedFilesAreNotReadAgain(t *testing.T) {
 	index := filepath.Join(home, ".codex", "session_index.jsonl")
 	writeFile(t, filepath.Join(home, ".codex", "sessions", "2026", "11", "06", "rollout-"+xid+".jsonl"),
 		`{"type":"session_meta","timestamp":"2026-11-06T10:00:00Z","payload":{"id":"`+xid+`","cwd":"/p"}}`+"\n")
-	write := func(prompt, thread string) {
-		writeFile(t, transcript, `{"type":"user","sessionId":"`+cid+`","cwd":"/p","message":{"content":"`+prompt+`"}}`+"\n")
+	prefix := strings.Repeat("{\"type\":\"progress\"}\n", 256)
+	check := func(prompt, thread string, mtime time.Time) {
+		t.Helper()
+		writeFile(t, transcript, prefix+`{"type":"user","sessionId":"`+cid+`","cwd":"/p","message":{"content":"`+prompt+`"}}`+"\n")
 		writeFile(t, index, `{"id":"`+xid+`","thread_name":"`+thread+`"}`+"\n")
-	}
-	seen := func() (string, string) {
+		for _, path := range []string{transcript, index} {
+			if err := os.Chtimes(path, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+		}
 		list, err := ix.List(ctx, "")
 		if err != nil {
 			t.Fatal(err)
@@ -111,34 +115,14 @@ func TestUnchangedFilesAreNotReadAgain(t *testing.T) {
 		for _, s := range list {
 			got[s.ID] = map[string]string{"claude": s.FirstPrompt, "codex": s.NativeTitle}[s.Engine]
 		}
-		return got[cid], got[xid]
-	}
-	write("旧提示", "旧线程名")
-	if p, n := seen(); p != "旧提示" || n != "旧线程名" {
-		t.Fatalf("first scan: %q %q", p, n)
-	}
-	stamps := map[string]os.FileInfo{}
-	for _, f := range []string{transcript, index} {
-		stamps[f], _ = os.Stat(f)
-	}
-	write("新提示", "新线程名") // same byte length
-	for f, info := range stamps {
-		if err := os.Chtimes(f, info.ModTime(), info.ModTime()); err != nil {
-			t.Fatal(err)
+		if got[cid] != prompt || got[xid] != thread {
+			t.Fatalf("got prompt=%q title=%q, want %q %q", got[cid], got[xid], prompt, thread)
 		}
 	}
-	if p, n := seen(); p != "旧提示" || n != "旧线程名" {
-		t.Fatalf("unchanged size and mtime must not be read again: %q %q", p, n)
-	}
-	later := time.Now().Add(time.Minute)
-	for f := range stamps {
-		if err := os.Chtimes(f, later, later); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if p, n := seen(); p != "新提示" || n != "新线程名" {
-		t.Fatalf("a new mtime is read: %q %q", p, n)
-	}
+	stamp := time.Unix(1700000000, 0)
+	check("旧提示", "旧线程名", stamp)
+	check("新提示", "新线程名", stamp)
+	check("再修改", "再次改名", stamp.Add(time.Minute))
 }
 
 func TestSearchTerms(t *testing.T) {

@@ -194,64 +194,45 @@ func stripLeadingImageChipsPrompt(s string) string {
 	}
 }
 
-type codexPromptBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
 type codexPromptWire struct {
-	Type    string `json:"type"`
-	Payload struct {
-		Type    string             `json:"type"`
-		Role    string             `json:"role"`
-		ID      string             `json:"id"`
-		TurnID  string             `json:"turn_id"`
-		Error   json.RawMessage    `json:"error"`
-		Content []codexPromptBlock `json:"content"`
+	Metadata codexMetadata `json:"metadata"`
+	Type     string        `json:"type"`
+	Payload  struct {
+		Type    string          `json:"type"`
+		Role    string          `json:"role"`
+		ID      string          `json:"id"`
+		TurnID  string          `json:"turn_id"`
+		Error   json.RawMessage `json:"error"`
+		Content []TextBlock     `json:"content"`
 		Item    struct {
-			Type    string             `json:"type"`
-			ID      string             `json:"id"`
-			Content []codexPromptBlock `json:"content"`
+			Type    string      `json:"type"`
+			ID      string      `json:"id"`
+			Content []TextBlock `json:"content"`
 		} `json:"item"`
 	} `json:"payload"`
 }
 
-func codexPromptText(content []codexPromptBlock, typed bool) (text string, image bool) {
-	blockType := func(k int) string { return content[k].Type }
-	blockText := func(k int) string { return content[k].Text }
-	var parts []string
-	var harness bool
-	for i, block := range content {
-		switch block.Type {
-		case "input_text":
-			if IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
-				continue
-			}
+func codexPromptText(content []TextBlock, typed bool) (text string, image bool) {
+	// Delivery accepts only the native input shapes for each source.
+	blockType := func(i int) string {
+		t := content[i].Type
+		switch t {
+		case "input_text", "image", "local_image", "input_image":
+			return t
 		case "text":
-			if !typed {
-				continue
+			if typed {
+				return t
 			}
-		case "image", "local_image", "input_image":
-			image = true
-			continue
-		default:
-			continue
 		}
-		if isHarnessInjectedUserText(block.Text) {
-			harness = true
-		} else if strings.TrimSpace(block.Text) != "" {
-			parts = append(parts, block.Text)
-		}
+		return ""
 	}
-	if len(parts) == 0 {
-		return "", image && !harness
-	}
-	return strings.TrimSpace(UnwrapPastedContent(strings.TrimSpace(strings.Join(parts, "\n")))), image
+	m := codexUserBlocks(len(content), blockType, func(i int) string { return content[i].Text })
+	return strings.TrimSpace(m.Text), m.hasImage
 }
 
 func codexTyped(line []byte, _ string) bool {
 	var o codexPromptWire
-	if json.Unmarshal(line, &o) != nil || o.Type != "event_msg" || o.Payload.Type != "item_completed" || o.Payload.Item.Type != "UserMessage" {
+	if json.Unmarshal(line, &o) != nil || o.Metadata.CompactionOutput || o.Type != "event_msg" || o.Payload.Type != "item_completed" || o.Payload.Item.Type != "UserMessage" {
 		return false
 	}
 	text, image := codexPromptText(o.Payload.Item.Content, true)
@@ -277,7 +258,7 @@ func codexSawPrompt(line []byte, want string) bool {
 		return false
 	}
 	var o codexPromptWire
-	if json.Unmarshal(line, &o) != nil || o.Type != "response_item" || o.Payload.Type != "message" || o.Payload.Role != "user" {
+	if json.Unmarshal(line, &o) != nil || o.Metadata.CompactionOutput || o.Type != "response_item" || o.Payload.Type != "message" || o.Payload.Role != "user" {
 		return false
 	}
 	text, _ := codexPromptText(o.Payload.Content, false)
@@ -339,7 +320,7 @@ type CodexQueueItems map[string]bool
 func (seen CodexQueueItems) Scan(path string, offset int64, visit func(CodexQueueEvent) bool) (int64, error) {
 	return scanPromptLines(path, offset, codexQueueRelevant, func(line []byte, pos int64) bool {
 		var o codexPromptWire
-		if json.Unmarshal(line, &o) != nil {
+		if json.Unmarshal(line, &o) != nil || o.Metadata.CompactionOutput {
 			return false
 		}
 		p := o.Payload

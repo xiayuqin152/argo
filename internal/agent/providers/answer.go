@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 	"strings"
+
+	"loom/internal/agent/model"
 )
 
 // Live entries are clipped to 12000 characters, and real answers are longer
 // (Codex up to 32 KB in local rollouts). Copying an answer (FT2-02) reads its
-// records again from the native transcript, newest first: an answer is near
-// the end, so a multi-gigabyte rollout costs a few chunks.
+// records again from the native transcript. Codex records have byte ranges.
+// ID-only lookups scan backwards because the latest answer is near the end.
 
 // answerChunk is the backward read size; tests shrink it to split records.
 var answerChunk = 256 << 10
@@ -47,6 +50,111 @@ func planRecordText(o object, id string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// AnswerText reads the selected messages in order. For Codex the record
+// position disambiguates replays and allows anonymous messages to be read.
+func AnswerText(ctx context.Context, engine, path string, entries []model.Entry, maxBytes int64) (string, bool, error) {
+	if len(entries) > 0 && entries[0].AnswerRecord().End != 0 {
+		return codexAnswerText(ctx, path, entries, maxBytes)
+	}
+	var ids []string
+	for _, e := range entries {
+		if e.NativeID == "" {
+			return "", false, nil
+		}
+		// External tails deduplicate the whole selection. The managed view
+		// joins only adjacent blocks from the same Claude record.
+		if maxBytes > 0 && slices.Contains(ids, e.NativeID) || len(ids) > 0 && ids[len(ids)-1] == e.NativeID {
+			continue
+		}
+		ids = append(ids, e.NativeID)
+	}
+	texts, err := readBackLimit(ctx, path, ids, func(o object, id string) (string, bool) { return answerRecordText(engine, o, id) }, maxBytes)
+	if err != nil {
+		return "", false, err
+	}
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		text, ok := texts[id]
+		if !ok {
+			return "", false, nil
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n\n"), true, nil
+}
+
+func codexAnswerText(ctx context.Context, path string, entries []model.Entry, maxBytes int64) (string, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	if maxBytes > 0 {
+		info, err := f.Stat()
+		if err != nil {
+			return "", false, err
+		}
+		start := entries[0].AnswerRecord().Start
+		if info.Size()-start > maxBytes {
+			end, err := recordsEndLimit(f, info.Size(), maxBytes)
+			if err != nil || end == 0 || end-start > maxBytes {
+				return "", false, err
+			}
+		}
+	}
+	parts := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		text, ok, err := readCodexAnswerRecord(f, e)
+		if err != nil || !ok {
+			return "", false, err
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n\n"), true, nil
+}
+
+func readCodexAnswerRecord(f *os.File, e model.Entry) (string, bool, error) {
+	r := e.AnswerRecord()
+	// Verify both boundaries. A rewrite can join or split records
+	// without changing the size or the JSON inside this byte range.
+	start := max(r.Start-1, 0)
+	line := make([]byte, r.End-start)
+	if _, err := f.ReadAt(line, start); err != nil {
+		if err == io.EOF {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if r.Start > 0 {
+		if line[0] != '\n' {
+			return "", false, nil
+		}
+		line = line[1:]
+	}
+	var o object
+	if bytes.IndexByte(line, '\n') != len(line)-1 || json.Unmarshal(line, &o) != nil {
+		return "", false, nil
+	}
+	p := obj(o["payload"])
+	if !CodexCompatibleTurns(str(p["turn_id"]), r.TurnID) {
+		return "", false, nil
+	}
+	if str(o["type"]) == "event_msg" {
+		p = obj(p["item"])
+	}
+	msg, ok := codexMessage(o)
+	if !ok || str(p["phase"]) == "commentary" || msg.Role != "assistant" || msg.ID != e.NativeID {
+		return "", false, nil
+	}
+	if !matchesAnswerText(e.Text, r.TextHash, msg.Text) {
+		return "", false, nil // rewritten after the snapshot
+	}
+	return msg.Text, true, nil
 }
 
 // readBack reads the transcript at path newest first until match has found
@@ -216,16 +324,8 @@ func answerRecordText(engine string, o object, id string) (string, bool) {
 		}
 		return strings.Join(parts, "\n\n"), len(parts) > 0
 	case "codex":
-		p := obj(o["payload"])
-		switch str(o["type"]) {
-		case "response_item":
-			if t := str(p["type"]); (t == "message" || t == "agent_message") && str(p["id"]) == id {
-				return contentText(p["content"]), true
-			}
-		case "event_msg":
-			if item := obj(p["item"]); str(p["type"]) == "item_completed" && str(item["type"]) == "AgentMessage" && str(item["id"]) == id {
-				return contentText(item["content"]), true
-			}
+		if msg, ok := codexMessage(o); ok && msg.Role == "assistant" && msg.ID == id {
+			return msg.Text, true
 		}
 	}
 	return "", false
