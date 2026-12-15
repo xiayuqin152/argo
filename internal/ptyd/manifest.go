@@ -30,6 +30,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -95,6 +96,10 @@ type persister struct {
 	stop  chan struct{}
 	done  chan struct{}
 
+	// Entries left unresolved at startup must survive subsequent writes by
+	// this daemon, including the final flush at detach.
+	unclaimed []ManifestEntry
+
 	// Single-goroutine fields owned exclusively by persistLoop.
 	lastEntries []byte
 	written     bool
@@ -123,6 +128,18 @@ func (s *Server) startPersist(socket string) {
 	}
 	if err != nil {
 		log.Printf("ptyd: restore list: %v", err)
+		if prev, readErr := readManifest(p.paths.Manifest); readErr == nil {
+			s.mu.Lock()
+			for _, entry := range prev.Terminals {
+				if s.terms[entry.ID] == nil {
+					p.unclaimed = append(p.unclaimed, entry)
+				}
+			}
+			s.mu.Unlock()
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			log.Printf("ptyd: cannot preserve previous terminal list, persistence disabled: %v", readErr)
+			return
+		}
 	} else if n > 0 {
 		log.Printf("ptyd: %d terminal(s) of the previous ptyd were left open; offered for restore", n)
 	}
@@ -216,6 +233,10 @@ func (s *Server) writeManifest(p *persister) error {
 	entries, ok := s.liveEntries()
 	if !ok {
 		return ErrUnavailable
+	}
+	if len(p.unclaimed) > 0 {
+		entries = slices.Concat(p.unclaimed, entries)
+		sortEntries(entries)
 	}
 	cur, err := json.Marshal(entries)
 	if err != nil {

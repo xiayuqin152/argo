@@ -2,6 +2,7 @@ package ptyd
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"math/rand"
@@ -223,7 +224,12 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	c, _ := startDaemon(t)
 	cwd := shortTemp(t)
 	marker := filepath.Join(cwd, "done")
-	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", "stty -echo; read go; head -c " + strconv.Itoa(ReplaySize*2) + " /dev/zero | tr '\\0' y; touch done; sleep 60"}})
+	// The first burst must fill the flow window and block the writer. Split
+	// the remaining output into bounded bursts so herdr-core does not replace
+	// a slow reader's backlog with a single screen redraw under -race.
+	flood := "stty -echo; read go; i=0; while [ $i -lt 8 ]; do head -c " +
+		strconv.Itoa(ReplaySize/4) + " /dev/zero | tr '\\0' y; i=$((i+1)); sleep 0.04; done; touch done; sleep 60"
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", flood}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,9 +239,11 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	}
 	defer s.Close()
 	tp := newTap(s, false)
-	time.Sleep(200 * time.Millisecond)
+	tp.wait(t, "initial snapshot", 5*time.Second, func() bool { return tp.count("snapshot") > 0 })
 	start := time.Now()
-	c.Input(info.ID, []byte("go\n"))
+	if err := c.Input(info.ID, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(2 * time.Second)
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("the program was not held back")
@@ -271,23 +279,16 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 		if err != nil {
 			t.Fatalf("observer attach: %v", err)
 		}
-		var off int64
-		for {
-			_, ev, rerr := obs.Next()
-			if rerr != nil {
-				break
-			}
-			if ev != nil && ev.Type == "snapshot" {
-				off = ev.Offset
-				break
-			}
-		}
+		_, snapshot, err := obs.Next()
 		obs.Close()
-		if off > n {
+		if err != nil || snapshot == nil || snapshot.Type != "snapshot" || snapshot.End == nil {
+			t.Fatalf("observer snapshot: %+v, %v", snapshot, err)
+		}
+		if snapshot.Offset > n {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("ptyd replay never wrapped past client cursor %d (offset=%d)", n, off)
+			t.Fatalf("ptyd replay never wrapped past client cursor %d (offset=%d end=%d)", n, snapshot.Offset, *snapshot.End)
 		}
 	}
 	// Acknowledging again: a gap and the tail, on the same connection.
@@ -1822,6 +1823,62 @@ func TestWriteClientSkipsCoalesceWhenEventsQueuedAndStillCoalescesPlainChunks(t 
 	if string(data) != "ab" {
 		t.Fatalf("event-free small chunks did not coalesce: got %q, want %q", data, "ab")
 	}
+}
+
+func TestWriteClientKeepsInFlightFrameAcrossReplayWrap(t *testing.T) {
+	term := &terminal{
+		replay:  newRing(frameMax),
+		vt:      newVT(),
+		clients: make(map[*client]struct{}),
+		meta:    Info{Alive: true},
+	}
+	slow := attachOutputEndClient(t, term, false, nil)
+	fast := attachOutputEndClient(t, term, false, nil)
+	produce := func(data []byte) {
+		term.mu.Lock()
+		term.replay.Write(data)
+		term.vt.Feed(data)
+		term.vt.Prune(term.replay.Start())
+		term.notifyAllLocked()
+		term.mu.Unlock()
+	}
+	checkFrame := func(c outputEndClient, want []byte) {
+		t.Helper()
+		if data, ev := c.next(t); ev != nil || !bytes.Equal(data, want) {
+			t.Fatalf("frame differs from expected output: bytes=%d want=%d event=%+v", len(data), len(want), ev)
+		}
+	}
+
+	first := bytes.Repeat([]byte("a"), frameMax)
+	produce(first)
+	// Read just the header, leaving the slow writer blocked in the frame write.
+	var header [frameHeaderSize]byte
+	if _, err := io.ReadFull(slow.stream.conn, header[:]); err != nil {
+		t.Fatal(err)
+	}
+	if header[0] != FrameData || binary.BigEndian.Uint32(header[1:]) != frameMax {
+		t.Fatalf("first frame header: %x", header)
+	}
+	checkFrame(fast, first)
+
+	// The original bytes have left the ring and the fast client can keep writing.
+	second := bytes.Repeat([]byte("b"), frameMax)
+	produce(second)
+	checkFrame(fast, second)
+	got := make([]byte, frameMax)
+	if _, err := io.ReadFull(slow.stream.conn, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, first) {
+		t.Fatal("the blocked write changed after replay wrapped")
+	}
+	checkFrame(slow, second)
+
+	// Both frames use the same buffer size class and the tail is one byte shorter.
+	tail := bytes.Repeat([]byte("c"), frameMax-1)
+	produce(tail)
+	checkFrame(fast, tail)
+	checkFrame(slow, tail)
 }
 
 func TestVTGeometryReplay(t *testing.T) {

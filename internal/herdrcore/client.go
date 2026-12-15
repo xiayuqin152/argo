@@ -1155,11 +1155,16 @@ func (c *Client) TerminalRun(ctx context.Context, params RunParams) (*Terminal, 
 
 // TerminalList calls terminal.list.
 func (c *Client) TerminalList(ctx context.Context, params ListParams) (*ListResult, error) {
-	var out ListResult
+	var out *ListResult
 	if err := c.Call(ctx, defaultListTimeout, "terminal.list", params, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	// Startup and shutdown use an empty list as evidence that nothing is
+	// alive. Missing/null RPC results provide no such evidence.
+	if out == nil {
+		return nil, errors.New("herdr-core terminal.list: missing result")
+	}
+	return out, nil
 }
 
 // TerminalGet calls terminal.get.

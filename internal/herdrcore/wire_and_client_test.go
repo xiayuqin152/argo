@@ -55,29 +55,14 @@ func readTestFrame(r io.Reader) (uint32, uint8, []byte, error) {
 //   - (d) WriteInput(user=true) sends DATA(0) and WriteInput(user=false) sends AUTOMATIC_INPUT(6).
 //   - (e) Resize(3), Focus(4), and server Close(2) exit JSON decode accurately.
 func TestFramedBufferedHelloBytesAndEarlyAttachFrames(t *testing.T) {
-	sockDir, err := os.MkdirTemp("/tmp", "hc-wire-unit-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "hc.sock")
-
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	client, conn := net.Pipe()
+	defer client.Close()
 
 	creditCh := make(chan uint32, 4)
 	clientFrames := make(chan rawFrame, 8)
 	serverErr := make(chan error, 1)
 
 	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			serverErr <- err
-			return
-		}
 		defer conn.Close()
 
 		br := bufio.NewReader(conn)
@@ -163,7 +148,10 @@ func TestFramedBufferedHelloBytesAndEarlyAttachFrames(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	fc, err := NewFramedClient(ClientOptions{Socket: sockPath, AutoStart: false})
+	fc, err := NewFramedClient(ClientOptions{
+		Socket:   "/tmp/hc-wire-unit.sock",
+		DialFunc: func(context.Context, string) (net.Conn, error) { return client, nil },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,32 +250,20 @@ func TestBusySocketNeverSpawnsDuplicateServer(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "busy.sock")
 
-	// Listener accepts connections and stalls without answering hello.
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				<-done
-				_ = conn.Close()
-			}(c)
-		}
-	}()
-
 	var startCalls atomic.Int32
 	client, err := NewClient(ClientOptions{
 		Socket:       sockPath,
 		AutoStart:    true,
 		HelloTimeout: 120 * time.Millisecond,
+		DialFunc: func(context.Context, string) (net.Conn, error) {
+			// Accept hello and stall until the probe closes the connection.
+			c, peer := net.Pipe()
+			go func() {
+				defer peer.Close()
+				_, _ = io.Copy(io.Discard, peer)
+			}()
+			return c, nil
+		},
 		StartFunc: func(ctx context.Context, bin, sock string, owned bool) error {
 			startCalls.Add(1)
 			return nil
@@ -315,6 +291,7 @@ func TestBusySocketNeverSpawnsDuplicateServer(t *testing.T) {
 	roClient, err := NewClient(ClientOptions{
 		Socket:    missingSock,
 		AutoStart: false,
+		DialFunc:  func(context.Context, string) (net.Conn, error) { return nil, os.ErrNotExist },
 		StartFunc: func(ctx context.Context, bin, sock string, owned bool) error {
 			startCalls.Add(1)
 			return nil
@@ -1381,6 +1358,128 @@ type discardConn struct{ net.Conn }
 func (discardConn) Write(p []byte) (int, error)      { return len(p), nil }
 func (discardConn) Close() error                     { return nil }
 func (discardConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestAttachmentCannotWriteToReusedChannel(t *testing.T) {
+	fc := &framedConn{conn: discardConn{}, done: make(chan struct{}), writeSlot: make(chan struct{}, 1)}
+	old := &Attachment{conn: fc, Result: AttachResult{Channel: 7}}
+	next := &Attachment{conn: fc, Result: AttachResult{Channel: 7}}
+	fc.channels = map[uint32]channelSink{7: next}
+	for _, err := range []error{old.WriteInput([]byte("x"), true), old.Credit(1), old.Resize(120, 40), old.Focus(true)} {
+		if !errors.Is(err, ErrDisconnected) {
+			t.Fatalf("stale attachment write: %v", err)
+		}
+	}
+	if err := next.WriteInput([]byte("ok"), true); err != nil {
+		t.Fatalf("replacement channel: %v", err)
+	}
+}
+
+type gatedFrameWriteReturn struct {
+	net.Conn
+	resume <-chan struct{}
+}
+
+func (c gatedFrameWriteReturn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err == nil {
+		<-c.resume
+	}
+	return n, err
+}
+
+func TestFramedAttachDrainsConfirmedTailOnDisconnect(t *testing.T) {
+	for _, name := range []string{"terminal-close", "transport-eof"} {
+		t.Run(name, func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			client, err := NewFramedClient(ClientOptions{
+				Socket: "/tmp/unused-confirmed-tail.sock",
+				DialFunc: func(context.Context, string) (net.Conn, error) {
+					return nil, errors.New("unexpected reconnect after confirmed attach")
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := newFramedConn(gatedFrameWriteReturn{local, resume}, bufio.NewReader(local), HelloResult{}, &client.base.seq, nil)
+			client.active = wire
+			defer client.Close()
+			deadline := time.Now().Add(3 * time.Second)
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			defer cancel()
+			if err := peer.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+
+			type opened struct {
+				att *Attachment
+				err error
+			}
+			result := make(chan opened, 1)
+			go func() {
+				a, err := client.Attach(ctx, AttachParams{Terminal: "fixture", ManualCredit: true})
+				result <- opened{a, err}
+			}()
+			ch, kind, payload, err := readTestFrame(peer)
+			var req rpcEnvelope
+			if err != nil || ch != 0 || kind != FrameData || json.Unmarshal(payload, &req) != nil || req.Method != "terminal.attach" {
+				t.Fatalf("attach request: channel=%d kind=%d payload=%q error=%v", ch, kind, payload, err)
+			}
+			const tail = "last output"
+			response := []byte("{\"jsonrpc\":\"2.0\",\"id\":" + string(req.ID) + ",\"result\":{\"channel\":7}}")
+			frames := [][]byte{
+				encodeTestFrame(7, FrameData, []byte(tail)),
+				encodeTestFrame(0, FrameData, response),
+			}
+			if name == "terminal-close" {
+				frames = append(frames, encodeTestFrame(7, FrameClose, []byte("{\"reason\":\"exited\",\"exit_code\":7}")))
+			}
+			if _, err := peer.Write(bytes.Join(frames, nil)); err != nil {
+				t.Fatal(err)
+			}
+			peer.Close()
+			// Both the attach reply and transport EOF reach the read loop
+			// before the request writer returns to select on them.
+			select {
+			case <-wire.done:
+			case <-ctx.Done():
+				t.Fatal("transport did not shut down")
+			}
+			release()
+			var a *Attachment
+			select {
+			case got := <-result:
+				if got.err != nil {
+					t.Fatal(got.err)
+				}
+				a = got.att
+			case <-ctx.Done():
+				t.Fatal("attach did not return")
+			}
+			defer a.Close()
+			ev, err := a.Next(ctx)
+			data := string(ev.Data)
+			ev.Release()
+			if err != nil || ev.Kind != FrameData || data != tail {
+				t.Fatalf("tail = %q, frame kind = %d, error = %v", data, ev.Kind, err)
+			}
+			if name == "terminal-close" {
+				ev, err := a.Next(ctx)
+				if err != nil || ev.Kind != FrameClose || ev.Close == nil || ev.Close.ExitCode == nil || *ev.Close.ExitCode != 7 {
+					t.Fatalf("final frame = %+v, error = %v, want exit code 7", ev, err)
+				}
+				if _, err := a.Next(ctx); !errors.Is(err, io.EOF) {
+					t.Fatalf("after CLOSE: %v, want EOF", err)
+				}
+			} else if _, err := a.Next(ctx); !errors.Is(err, ErrDisconnected) {
+				t.Fatalf("after tail: %v, want ErrDisconnected", err)
+			}
+		})
+	}
+}
 
 func TestWriteFrameLargeZeroAllocs(t *testing.T) {
 	fc := &framedConn{

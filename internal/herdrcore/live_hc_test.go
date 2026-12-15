@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -464,7 +465,13 @@ func readShellPIDMarker(t *testing.T, ctx context.Context, att *Attachment, pref
 }
 
 func ExampleClient_Probe() {
-	c, _ := NewClient(ClientOptions{Socket: "/tmp/nonexistent-example.sock", AutoStart: false})
+	// Model an absent socket without relying on a global /tmp name being
+	// unused or on permission to dial Unix sockets in the test environment.
+	c, _ := NewClient(ClientOptions{
+		Socket:    "/tmp/nonexistent-example.sock",
+		AutoStart: false,
+		DialFunc:  func(context.Context, string) (net.Conn, error) { return nil, os.ErrNotExist },
+	})
 	_, err := c.Probe(context.Background())
 	fmt.Println(errors.Is(err, ErrNoSocket))
 	// Output: true

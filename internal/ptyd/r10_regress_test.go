@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -315,10 +316,19 @@ func TestBurstFanoutFourClientsFlowAndRaw(t *testing.T) {
 }
 
 func BenchmarkBurstFanout256B(b *testing.B) {
+	for _, attachments := range []int{1, 4, 16} {
+		b.Run("attachments="+strconv.Itoa(attachments), func(b *testing.B) {
+			benchmarkBurstFanout256B(b, attachments)
+		})
+	}
+}
+
+func benchmarkBurstFanout256B(b *testing.B, attachments int) {
+	const total = 256 * 512 // 128 KiB of continuous PTY output per op
 	chunk := bytes.Repeat([]byte("x"), 256)
 	b.ReportAllocs()
-	for iter := 0; iter < b.N; iter++ {
-		const total = 256 * 512 // 128 KiB per op
+	b.SetBytes(int64(total * attachments))
+	for b.Loop() {
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			b.Fatal(err)
@@ -339,7 +349,7 @@ func BenchmarkBurstFanout256B(b *testing.B) {
 		s.terms["bench"] = term
 
 		var attachWG, clientWG sync.WaitGroup
-		for range 4 {
+		for range attachments {
 			srvConn, cliConn := net.Pipe()
 			attachWG.Add(1)
 			go func() {
@@ -349,11 +359,11 @@ func BenchmarkBurstFanout256B(b *testing.B) {
 			}()
 			var resp Response
 			if err := readJSON(cliConn, &resp); err != nil || !resp.OK {
-				b.Fatal(err)
+				b.Fatalf("attach response: %+v, %v", resp, err)
 			}
 			str := &Stream{conn: cliConn, br: bufio.NewReaderSize(cliConn, 64<<10)}
-			if _, _, err := str.Next(); err != nil {
-				b.Fatal(err)
+			if _, ev, err := str.Next(); err != nil || ev == nil || ev.Type != "snapshot" {
+				b.Fatalf("initial snapshot: %+v, %v", ev, err)
 			}
 			clientWG.Add(1)
 			go func() {
@@ -364,22 +374,36 @@ func BenchmarkBurstFanout256B(b *testing.B) {
 				for got < total {
 					data, ev, err := str.NextInto(buf)
 					if err != nil {
+						b.Errorf("stream ended after %d bytes: %v", got, err)
 						return
 					}
 					if ev != nil {
+						if ev.Type == "gap" || ev.Type == "output-error" {
+							b.Errorf("stream event after %d bytes: %+v", got, ev)
+							return
+						}
 						continue
 					}
 					got += len(data)
-					_ = str.Ack(len(data))
+					if err := str.Ack(len(data)); err != nil {
+						b.Errorf("acknowledge %d bytes: %v", got, err)
+						return
+					}
+				}
+				if got != total {
+					b.Errorf("got %d bytes, want %d", got, total)
 				}
 			}()
 		}
 		go term.readLoop()
 		go func() {
+			defer pw.Close()
 			for written := 0; written < total; written += len(chunk) {
-				_, _ = pw.Write(chunk)
+				if _, err := pw.Write(chunk); err != nil {
+					b.Errorf("produce output after %d bytes: %v", written, err)
+					return
+				}
 			}
-			_ = pw.Close()
 		}()
 		clientWG.Wait()
 		<-term.readDone
@@ -582,20 +606,11 @@ func TestHCSessionCreditBatchingAndSmallWindowFlush(t *testing.T) {
 	creditUpdated := make(chan struct{}, 16)
 	burstQueued := make(chan struct{})
 
-	sockPath := shortTemp(t) + "/hc-credit.sock"
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	cClient, cServer := net.Pipe()
+	defer cClient.Close()
 
 	serverErr := make(chan error, 1)
 	go func() {
-		cServer, err := ln.Accept()
-		if err != nil {
-			serverErr <- err
-			return
-		}
 		defer cServer.Close()
 		br := bufio.NewReader(cServer)
 		line, err := br.ReadBytes('\n')
@@ -644,7 +659,7 @@ func TestHCSessionCreditBatchingAndSmallWindowFlush(t *testing.T) {
 			}
 		}()
 
-		// Phase 1: send a burst of 64 x 512 B = 32 KiB frames into the Unix socket
+		// Phase 1: send a burst of 64 x 512 B = 32 KiB frames into the pipe
 		// before signaling the reader, simulating a real PTY output burst buffered in flight.
 		chunk512 := bytes.Repeat([]byte("a"), 512)
 		for range 64 {
@@ -690,7 +705,10 @@ func TestHCSessionCreditBatchingAndSmallWindowFlush(t *testing.T) {
 	}()
 
 	fc, err := herdrcore.NewFramedClient(herdrcore.ClientOptions{
-		Socket: sockPath,
+		Socket: shortTemp(t) + "/hc-credit.sock",
+		DialFunc: func(context.Context, string) (net.Conn, error) {
+			return cClient, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -706,8 +724,6 @@ func TestHCSessionCreditBatchingAndSmallWindowFlush(t *testing.T) {
 	defer att.Close()
 
 	<-burstQueued
-	// Give framedConn.readLoop a brief moment to queue the buffered burst into att.
-	time.Sleep(20 * time.Millisecond)
 
 	sCtx, sCancel := context.WithCancel(context.Background())
 	defer sCancel()

@@ -47,7 +47,7 @@ type Server struct {
 	attachMu  sync.Mutex
 	terms     map[string]*terminal
 	creating  map[string]chan struct{} // in-flight viewer creates; lookup(id) waits per-ID if FIFO gate falls back
-	subs      map[chan Event]struct{}
+	subs      map[chan Event]net.Conn
 	conns     map[net.Conn]struct{}
 	listener  net.Listener
 	closed    bool
@@ -72,6 +72,13 @@ func NewServer() *Server {
 	// (hostenv): a ptyd started from an Orca or Herdr pane must not hand that
 	// pane's session or HC_* coordinates to every terminal.
 	env := hostenv.StripHC(providers.ChildEnvironment(os.Environ()))
+	// ChildEnvironment augments existing PATH entries. A launcher with no
+	// PATH still needs the user's local tools for bare command names.
+	if _, ok := os.LookupEnv("PATH"); !ok {
+		if path := hostenv.ToolPath(""); path != "" {
+			env = append(env, "PATH="+path)
+		}
+	}
 	kept := env[:0]
 	for _, e := range env {
 		key, _, _ := strings.Cut(e, "=")
@@ -85,7 +92,7 @@ func NewServer() *Server {
 	s := &Server{
 		terms:     map[string]*terminal{},
 		creating:  map[string]chan struct{}{},
-		subs:      map[chan Event]struct{}{},
+		subs:      map[chan Event]net.Conn{},
 		conns:     map[net.Conn]struct{}{},
 		uid:       os.Getuid(),
 		baseEnv:   append(kept, "TERM_PROGRAM="+hostenv.Program),
@@ -1668,27 +1675,35 @@ func (s *Server) remove(t *terminal) {
 }
 
 func (s *Server) publish(ev Event) {
+	var overflowed []net.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if ev.Type != "command_failed" && ev.Type != "agent-released" && ev.Type != "agent-attached" {
 		s.changedLocked() // created, removed, title, exit
 	}
-	for ch := range s.subs {
+	for ch, conn := range s.subs {
 		select {
 		case ch <- ev:
 		default: // a subscriber that fell behind refetches the list
 			if ev.Type == "command_failed" {
 				delete(s.subs, ch)
+				if conn != nil {
+					overflowed = append(overflowed, conn)
+				}
 				close(ch) // a lost failure must surface as a broken subscription
 			}
 		}
+	}
+	s.mu.Unlock()
+	// The writer can be blocked on a partial frame and unable to see ch close.
+	for _, conn := range overflowed {
+		conn.Close()
 	}
 }
 
 func (s *Server) subscribe(conn net.Conn) {
 	ch := make(chan Event, 256)
 	s.mu.Lock()
-	s.subs[ch] = struct{}{}
+	s.subs[ch] = conn
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -2149,7 +2164,9 @@ func (t *terminal) waitLoop() {
 		close(t.exited)
 		return
 	}
-	if !t.meta.External {
+	// A failed stream can leave us waiting for the original PID to disappear.
+	// A new leader at that PID owns a different process group.
+	if !t.meta.External && procid.Start(t.meta.PID) == "" {
 		t.endGroup()
 	}
 	// Let the last output reach the buffer before announcing the exit;

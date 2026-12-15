@@ -255,8 +255,9 @@ func RemoveHerdrAppTerminals(ctx context.Context, client LayoutClient, terminalA
 // PruneDeadHerdrAppTerminals sweeps dead local terminals from herdr-app.
 // Inside each CAS attempt it calls DocGet FIRST and TerminalList(All: true)
 // SECOND so terminals created after DocGet can never be falsely pruned.
-// Remote addresses (containing "/") are never touched.
-func PruneDeadHerdrAppTerminals(ctx context.Context, client LayoutListClient) (int, error) {
+// Remote addresses (containing "/") are never touched. On a shared core,
+// mayPrune can protect listed terminals belonging to another client.
+func PruneDeadHerdrAppTerminals(ctx context.Context, client LayoutListClient, mayPrune func(Terminal) bool) (int, error) {
 	for retry := 0; ; retry++ {
 		doc, err := client.DocGet(ctx, HerdrAppDocName)
 		if err != nil {
@@ -277,7 +278,7 @@ func PruneDeadHerdrAppTerminals(ctx context.Context, client LayoutListClient) (i
 		}
 		keepSet := make(map[string]bool, len(listRes.Terminals))
 		for _, ht := range listRes.Terminals {
-			if ht.State == "live" || (ht.Keep && ht.State != "finished") {
+			if ht.State == "live" || (ht.Keep && ht.State != "finished") || (mayPrune != nil && !mayPrune(ht)) {
 				keepSet[ht.Address] = true
 			}
 		}

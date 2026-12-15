@@ -124,8 +124,6 @@ type hcBackend struct {
 	syncMu           sync.Mutex
 	lastExternalSync time.Time
 	probeClient      *herdrcore.Client
-	probeSock        string
-	probeOwned       bool
 }
 
 func newHCBackend(instanceID string) *hcBackend {
@@ -561,6 +559,42 @@ func buildHCLabels(instanceID string, spec sessionStartSpec) map[string]string {
 	return labels
 }
 
+// A shared core can also list other instances and remote machines. A list
+// filter alone is not authority to adopt, kill or remove a terminal.
+func ownedHCID(ht *herdrcore.Terminal, instanceID string) string {
+	if ht.Address == "" || ht.Remote() || ht.Labels["argo.owned"] != "1" || ht.Labels["argo.instance"] != instanceID {
+		return ""
+	}
+	return ht.Labels["argo.id"]
+}
+
+// A list and the subsequent cleanup use separate connections. Verify that
+// the address still names the same owned terminal before acting on it.
+func removeListedHC(ctx context.Context, cl *herdrcore.Client, listed *herdrcore.Terminal, instanceID string) bool {
+	id := ownedHCID(listed, instanceID)
+	if id == "" {
+		return false
+	}
+	got, err := cl.TerminalGet(ctx, listed.Address)
+	if err != nil || got.Address != listed.Address || ownedHCID(got, instanceID) != id || got.CreatedMs != listed.CreatedMs {
+		return false
+	}
+	switch got.State {
+	case "live":
+		if listed.State != "live" || listed.PID == nil || got.PID == nil || *got.PID != *listed.PID {
+			return false
+		}
+		if _, err := cl.TerminalKill(ctx, got.Address); err != nil {
+			return false
+		}
+	case "finished":
+	default:
+		return false
+	}
+	_, err = cl.TerminalRm(ctx, got.Address)
+	return err == nil
+}
+
 func mapHCStartError(err error, cwd, origArgv0 string) error {
 	if info, stErr := os.Stat(cwd); stErr != nil || !info.IsDir() {
 		return fmt.Errorf("cwd %s is not a directory", cwd)
@@ -639,6 +673,42 @@ func precheckSpawnCommand(spec sessionStartSpec) error {
 	return nil
 }
 
+func buildHCRunParams(instanceID string, spec sessionStartSpec, gate string) herdrcore.RunParams {
+	env := buildHCChildEnv(spec.Env)
+	env["PWD"] = spec.CWD
+
+	// terminal.run overlays env on the core's environment. An omitted key
+	// would inherit the core launcher's value (e.g. Persona's CODEX_HOME).
+	// Keep explicit empty values. NO_COLOR is always removed, as it is in
+	// providers.ColorEnvironment, even when it came from the shared core.
+	var setup string
+	if gate != "" {
+		setup = `{ IFS= read -r _ < "$1"; } 2>/dev/null || true; shift; `
+	}
+	unset := []string{"NO_COLOR"}
+	for _, key := range []string{"SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		if _, ok := env[key]; !ok {
+			unset = append(unset, key)
+		}
+	}
+	argv := []string{"/bin/sh", "-c", setup + "unset " + strings.Join(unset, " ") + `; exec "$@"`, "sh"}
+	if gate != "" {
+		argv = append(argv, gate)
+	}
+	return herdrcore.RunParams{
+		Argv:     append(argv, spec.Command...),
+		Cwd:      spec.CWD,
+		Env:      env,
+		Labels:   buildHCLabels(instanceID, spec),
+		NoParent: true,
+		NoNotify: true,
+		Size: &herdrcore.InitialSize{
+			Cols: uint16(spec.Cols),
+			Rows: uint16(spec.Rows),
+		},
+	}
+}
+
 func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 	if err := precheckSpawnCommand(spec); err != nil {
 		return nil, err
@@ -659,8 +729,7 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 	// Pre-opening with O_RDWR|O_NONBLOCK holds an open writer fd on the FIFO
 	// inode before TerminalRun, so /bin/sh can never block on fifo_open().
 	// `exec "$@"` preserves the exact PID, start token, PGID, SID, and TTY.
-	runArgv := spec.Command
-	var gateDir string
+	var gateDir, gatePath string
 	var gateFile *os.File
 	if d, gerr := os.MkdirTemp("", "ahc-gate-"); gerr == nil {
 		f := filepath.Join(d, "go")
@@ -668,11 +737,7 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 			if gf, oerr := os.OpenFile(f, syscall.O_RDWR|syscall.O_NONBLOCK, 0); oerr == nil {
 				gateDir = d
 				gateFile = gf
-				runArgv = append([]string{
-					"/bin/sh", "-c",
-					`f=$1; shift; { IFS= read -r _ < "$f"; } 2>/dev/null || true; exec "$@"`,
-					"sh", f,
-				}, spec.Command...)
+				gatePath = f
 			} else {
 				_ = os.RemoveAll(d)
 			}
@@ -708,22 +773,12 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 		}
 	}()
 
-	hcTerm, err := fc.TerminalRun(ctx, herdrcore.RunParams{
-		Argv:     runArgv,
-		Cwd:      spec.CWD,
-		Env:      buildHCChildEnv(spec.Env),
-		Labels:   buildHCLabels(instanceID, spec),
-		Keep:     false,
-		NoParent: true,
-		NoNotify: true,
-		Rm:       false,
-		Size: &herdrcore.InitialSize{
-			Cols: uint16(spec.Cols),
-			Rows: uint16(spec.Rows),
-		},
-	})
+	hcTerm, err := fc.TerminalRun(ctx, buildHCRunParams(instanceID, spec, gatePath))
 	if err != nil {
 		return nil, mapHCStartError(err, spec.CWD, spec.OrigArgv0)
+	}
+	if ownedHCID(hcTerm, instanceID) != spec.ID {
+		return nil, errTerminalIdentityChanged
 	}
 
 	sess, err := b.attachSession(ctx, fc, hcTerm, spec.Cols, spec.Rows, false)
@@ -774,11 +829,18 @@ func (b *hcBackend) attachSession(
 	if pid > 0 {
 		startToken = procid.Start(pid)
 	}
+	if resumed && (hcTerm.State != "live" || startToken == "") {
+		return nil, errors.New("cannot confirm live PID")
+	}
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	sess := &hcSession{
 		backend:    b,
 		fc:         fc,
 		addr:       hcTerm.Address,
+		createdMs:  hcTerm.CreatedMs,
+		external:   resumed && hcTerm.Labels["argo.owned"] == "",
+		instanceID: hcTerm.Labels["argo.instance"],
+		terminalID: hcTerm.Labels["argo.id"],
 		pid:        pid,
 		startToken: startToken,
 		cols:       cols,
@@ -802,40 +864,48 @@ func (b *hcBackend) attachSession(
 		ManualCredit:        true,
 	})
 	if err != nil {
+		if resumed {
+			sessCancel()
+			return nil, err
+		}
 		if herdrcore.IsKind(err, "finished") || herdrcore.IsKind(err, "not_found") {
 			// Fast-exit race: command finished before terminal.attach executed.
 			got, gerr := fc.TerminalGet(ctx, hcTerm.Address)
-			if gerr != nil || got == nil {
-				got = hcTerm
+			if gerr != nil {
+				sessCancel()
+				return nil, gerr
+			}
+			if !sess.matchesTerminal(got) {
+				sessCancel()
+				return nil, errTerminalIdentityChanged
+			}
+			if got.State != "finished" {
+				sessCancel()
+				return nil, err
 			}
 			if got.PID != nil && *got.PID > 0 && sess.pid == 0 {
 				sess.pid = *got.PID
 				sess.startToken = procid.Start(sess.pid)
 			}
-			var synth []byte
-			if got.Title != "" {
-				synth = append(synth, ("\x1b]0;" + got.Title + "\x07")...)
-			}
-			if readRes, rerr := fc.TerminalRead(ctx, hcTerm.Address, hcAttachHistoryLines); rerr == nil && readRes != nil && readRes.Text != "" {
-				text := strings.ReplaceAll(readRes.Text, "\n", "\r\n")
-				if !strings.HasSuffix(text, "\r\n") {
-					text += "\r\n"
-				}
-				synth = append(synth, text...)
-			}
-			sess.readBuf = synth
-			sess.sawOutput = len(synth) > 0
+			sess.loadFinalScreen(ctx, got)
 			sess.recordExitCode(exitCodeFromHCTerminal(got))
 			return sess, nil
 		}
 		sessCancel()
-		if !resumed {
-			_, _ = fc.TerminalKill(context.Background(), hcTerm.Address)
-			_, _ = fc.TerminalRm(context.Background(), hcTerm.Address)
-		}
+		sess.removeFromHC()
 		return nil, err
 	}
 
+	if !sess.matchesTerminal(&att.Result.Terminal) {
+		sessCancel()
+		_ = att.Close()
+		return nil, errTerminalIdentityChanged
+	}
+	if resumed && att.Result.Terminal.State == "finished" {
+		sessCancel()
+		_ = att.Close()
+		return nil, errTerminalExited
+	}
 	sess.att = att
 	if att.Result.Terminal.PID != nil && *att.Result.Terminal.PID > 0 && sess.pid == 0 {
 		sess.pid = *att.Result.Terminal.PID
@@ -847,13 +917,14 @@ func (b *hcBackend) attachSession(
 	return sess, nil
 }
 
-// pruneDeadLayoutReadOnly runs a bounded read-only (AutoStart: false) startup
-// sweep of dead local terminals in herdr-app without ever spawning herdr-core.
-func (b *hcBackend) pruneDeadLayoutReadOnly() {
+// pruneDeadLayout removes missing local addresses and our own finished tabs
+// from herdr-app without starting a core.
+func (b *hcBackend) pruneDeadLayout() {
 	b.mu.Lock()
 	resolved := b.resolved
 	sock := b.sockPath
 	owned := b.owned
+	instanceID := b.instanceID
 	b.mu.Unlock()
 	if !resolved {
 		var err error
@@ -864,32 +935,76 @@ func (b *hcBackend) pruneDeadLayoutReadOnly() {
 	} else if sock == "" {
 		return
 	}
-	ownedCopy := owned
-	probe, err := herdrcore.NewClient(herdrcore.ClientOptions{
-		Socket:       sock,
-		Owned:        &ownedCopy,
-		AutoStart:    false,
-		DialTimeout:  500 * time.Millisecond,
-		HelloTimeout: time.Second,
-	})
+	probe, err := b.probeForSocket(sock, owned)
 	if err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = herdrcore.PruneDeadHerdrAppTerminals(ctx, b.layoutListClient(probe))
+	_, _ = herdrcore.PruneDeadHerdrAppTerminals(ctx, b.layoutListClient(probe), func(ht herdrcore.Terminal) bool {
+		return ht.State == "finished" && ownedHCID(&ht, instanceID) != ""
+	})
+}
+
+// probeForSocket returns a client that never starts a core.
+func (b *hcBackend) probeForSocket(sock string, owned bool) (*herdrcore.Client, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c := b.probeClient; c != nil && c.Socket == sock && c.Owned == owned {
+		return c, nil
+	}
+	probe, err := herdrcore.NewClient(herdrcore.ClientOptions{
+		Socket:       sock,
+		Owned:        &owned,
+		AutoStart:    false,
+		DialTimeout:  500 * time.Millisecond,
+		HelloTimeout: time.Second,
+	})
+	if err != nil {
+		return nil, err
+	}
+	b.probeClient = probe
+	return probe, nil
+}
+
+func listForReadoption(probe *herdrcore.Client, instanceID string) ([]herdrcore.Terminal, error) {
+	params := herdrcore.ListParams{
+		All: true,
+		Labels: map[string]string{
+			"argo.owned":    "1",
+			"argo.instance": instanceID,
+		},
+	}
+	// Reserve time for a second probe within the startup budget. During a hot
+	// restart even the socket can disappear while the holders stay alive.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	first, cancelFirst := context.WithTimeout(ctx, 1500*time.Millisecond)
+	list, err := probe.TerminalList(first, params)
+	cancelFirst()
+	if err != nil {
+		firstErr := err
+		time.Sleep(400 * time.Millisecond) // Same handoff window as FramedClient.
+		list, err = probe.TerminalList(ctx, params)
+		if errors.Is(firstErr, herdrcore.ErrNoSocket) && errors.Is(err, herdrcore.ErrNoSocket) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list terminals for readoption: %w", err)
+		}
+	}
+	return list.Terminals, nil
 }
 
 // ClaimOrReadopt inspects ptyd-v1-terminals.json on Server.Listen without
 // auto-starting herdr-core: any entry still live in herdr-core with matching
 // instance, id, and live OS PID is readopted in place; dead entries move to
-// ptyd-v1-restore.json. Also sweeps dead local tabs from herdr-app read-only
+// ptyd-v1-restore.json. Also sweeps dead local tabs from herdr-app
 // even when ptyd-v1-terminals.json is absent.
 func (b *hcBackend) ClaimOrReadopt(s *Server, socket string, restorePaths RestorePaths) (int, error) {
-	defer b.pruneDeadLayoutReadOnly()
-
 	prev, err := readManifest(restorePaths.Manifest)
 	if errors.Is(err, os.ErrNotExist) {
+		b.pruneDeadLayout()
 		return 0, nil
 	}
 	if err != nil {
@@ -898,58 +1013,59 @@ func (b *hcBackend) ClaimOrReadopt(s *Server, socket string, restorePaths Restor
 	}
 
 	b.mu.Lock()
-	sock, owned, sockErr := b.resolveSocketLocked()
+	sock, owned, err := b.resolveSocketLocked()
 	instanceID := b.instanceID
 	b.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	probeClient, err := b.probeForSocket(sock, owned)
+	if err != nil {
+		return 0, err
+	}
+	terminals, err := listForReadoption(probeClient, instanceID)
+	if err != nil {
+		// An inconclusive probe must leave both lists intact for a later claim.
+		return 0, err
+	}
 
-	byID := map[string]herdrcore.Terminal{}
-	var probeClient *herdrcore.Client
-	if sockErr == nil && sock != "" {
-		ownedCopy := owned
-		probeClient, err = herdrcore.NewClient(herdrcore.ClientOptions{
-			Socket:    sock,
-			Owned:     &ownedCopy,
-			AutoStart: false,
-		})
-		if err == nil {
-			pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
-			listRes, lerr := probeClient.TerminalList(pctx, herdrcore.ListParams{
-				All: true,
-				Labels: map[string]string{
-					"argo.owned":    "1",
-					"argo.instance": instanceID,
-				},
-			})
-			pcancel()
-			if lerr == nil && listRes != nil {
-				for _, ht := range listRes.Terminals {
-					if ht.State == "finished" {
-						rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
-						_, _ = probeClient.TerminalRm(rctx, ht.Address)
-						rcancel()
-						continue
-					}
-					if id := ht.Labels["argo.id"]; id != "" {
-						byID[id] = ht
-					}
-				}
-			}
+	byID := map[string][]herdrcore.Terminal{}
+	for _, ht := range terminals {
+		id := ownedHCID(&ht, instanceID)
+		if id == "" {
+			continue
 		}
+		if ht.State == "finished" {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			removeListedHC(rctx, probeClient, &ht, instanceID)
+			rcancel()
+			continue
+		}
+		byID[id] = append(byID[id], ht)
 	}
 
 	var dead []ManifestEntry
+	var claimErr error
 	readoptedCount := 0
 	for _, entry := range prev.Terminals {
-		ht, ok := byID[entry.ID]
-		if ok && ht.State == "live" && ht.PID != nil && *ht.PID > 0 && procid.Start(*ht.PID) != "" {
-			if rerr := s.readoptHCTerminal(b, entry, ht); rerr == nil {
-				readoptedCount++
-				continue
-			} else {
-				log.Printf("ptyd: readopt terminal %s failed: %v", entry.ID, rerr)
-			}
+		matches := byID[entry.ID]
+		switch len(matches) {
+		case 0:
+			dead = append(dead, entry)
+			continue
+		case 1:
+			err = s.readoptHCTerminal(b, entry, matches[0])
+		default:
+			err = errors.New("multiple matching HC terminals")
 		}
-		dead = append(dead, entry)
+		if err != nil {
+			claimErr = errors.Join(claimErr, fmt.Errorf("readopt terminal %s: %w", entry.ID, err))
+			continue
+		}
+		readoptedCount++
+	}
+	if claimErr != nil {
+		return 0, claimErr
 	}
 
 	if len(dead) > 0 {
@@ -975,10 +1091,17 @@ func (b *hcBackend) ClaimOrReadopt(s *Server, socket string, restorePaths Restor
 			return len(dead), err
 		}
 	}
+	b.pruneDeadLayout()
 	return len(dead), nil
 }
 
 func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrcore.Terminal) error {
+	s.mu.Lock()
+	exists := s.terms[entry.ID] != nil
+	s.mu.Unlock()
+	if exists {
+		return errors.New("duplicate terminal ID")
+	}
 	fc, _, _, err := b.ensureFramedClient()
 	if err != nil {
 		return err
@@ -1058,7 +1181,7 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 			Creator:    entry.Creator,
 		},
 		wsName:          wsName,
-		shellStart:      procid.Start(sess.PID()),
+		shellStart:      sess.startToken,
 		autoTitle:       autoTitle,
 		prevAutoTitle:   prevAutoTitle,
 		agentOwnerPID:   ownerPID,
@@ -1164,22 +1287,10 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 			b.lastExternalSync = time.Now()
 			return
 		}
-		probe := b.probeClient
-		if probe == nil || b.probeSock != sock || b.probeOwned != owned {
-			ownedCopy := owned
-			var err error
-			probe, err = herdrcore.NewClient(herdrcore.ClientOptions{
-				Socket:       sock,
-				Owned:        &ownedCopy,
-				AutoStart:    false,
-				DialTimeout:  500 * time.Millisecond,
-				HelloTimeout: time.Second,
-			})
-			if err != nil {
-				b.lastExternalSync = time.Now()
-				return
-			}
-			b.probeClient, b.probeSock, b.probeOwned = probe, sock, owned
+		probe, err := b.probeForSocket(sock, owned)
+		if err != nil {
+			b.lastExternalSync = time.Now()
+			return
 		}
 		res, err := probe.TerminalList(ctx, herdrcore.ListParams{All: false})
 		if err != nil || res == nil {
@@ -1191,7 +1302,7 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 	b.lastExternalSync = time.Now()
 
 	for _, ht := range terminals {
-		if ht.Address == "" || strings.Contains(ht.Address, "/") || ht.State != "live" || ht.Labels["argo.owned"] != "" {
+		if ht.Address == "" || ht.Remote() || ht.State != "live" || ht.Labels["argo.owned"] != "" {
 			continue
 		}
 		if wantAddr != "" && ht.Address != wantAddr {
@@ -1201,66 +1312,29 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 			continue
 		}
 		id := externalTermIDPrefix + ht.Address
-		skip := false
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return
 		}
-		if existing := s.terms[id]; existing != nil {
-			if existing.removing {
-				skip = true
-			} else {
-				existing.mu.Lock()
-				alive := existing.meta.Alive
-				curPID := existing.meta.PID
-				existing.mu.Unlock()
-				if alive && curPID == *ht.PID {
-					skip = true
-				}
+		existing := s.terms[id]
+		if existing != nil {
+			existing.mu.Lock()
+			same := existing.meta.Alive && existing.meta.PID == *ht.PID &&
+				(ht.CreatedMs == 0 || existing.meta.Created.UnixMilli() == ht.CreatedMs)
+			skip := existing.removing || !existing.meta.External || (same && existing.outputError == "")
+			existing.mu.Unlock()
+			if skip {
+				s.mu.Unlock()
+				continue
 			}
 		}
 		s.mu.Unlock()
-		if skip {
-			continue
-		}
-		if procid.Start(*ht.PID) == "" {
-			continue
-		}
-		var stale *terminal
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			return
-		}
-		if existing := s.terms[id]; existing != nil {
-			if existing.removing {
-				skip = true
-			} else {
-				existing.mu.Lock()
-				alive := existing.meta.Alive
-				curPID := existing.meta.PID
-				existing.mu.Unlock()
-				if alive && curPID == *ht.PID {
-					skip = true
-				} else {
-					stale = existing
-					delete(s.terms, id)
-				}
-			}
-		}
-		s.mu.Unlock()
-		if skip {
-			continue
-		}
-		if stale != nil {
-			stale.close()
-		}
-		_ = s.adoptExternalHCTerminal(b, ht)
+		_ = s.adoptExternalHCTerminal(b, ht, existing)
 	}
 }
 
-func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal) error {
+func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, stale *terminal) error {
 	fc, _, _, err := b.ensureFramedClient()
 	if err != nil {
 		return err
@@ -1273,8 +1347,6 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal) er
 	if err != nil {
 		return err
 	}
-	sess.external = true
-
 	cmdArgv := append([]string(nil), ht.Argv...)
 	if len(cmdArgv) == 0 {
 		cmdArgv = append([]string(nil), s.loginArgv...)
@@ -1334,13 +1406,18 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal) er
 		_ = sess.Close()
 		return errors.New("ptyd is shutting down")
 	}
-	if _, exists := s.terms[id]; exists {
+	// The old session remains usable if the replacement attach failed.
+	if s.terms[id] != stale || (stale != nil && stale.removing) {
 		s.mu.Unlock()
 		_ = sess.Close()
 		return nil
 	}
 	s.terms[id] = t
 	s.mu.Unlock()
+	if stale != nil {
+		stale.detaching.Store(true)
+		stale.close()
+	}
 
 	go t.readLoop()
 	go t.waitLoop()
@@ -1438,14 +1515,7 @@ func (b *hcBackend) SyncWorkspaceName(s *Server, ws, wsName string, folders []st
 		} else if sock == "" {
 			return
 		}
-		ownedCopy := owned
-		probe, err := herdrcore.NewClient(herdrcore.ClientOptions{
-			Socket:       sock,
-			Owned:        &ownedCopy,
-			AutoStart:    false,
-			DialTimeout:  500 * time.Millisecond,
-			HelloTimeout: time.Second,
-		})
+		probe, err := b.probeForSocket(sock, owned)
 		if err != nil {
 			return
 		}
@@ -1553,11 +1623,7 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 		}); lerr == nil && listRes != nil {
 			addrs := make([]string, 0, len(listRes.Terminals))
 			for _, ht := range listRes.Terminals {
-				if ht.State == "live" {
-					_, _ = cleanClient.TerminalKill(cctx, ht.Address)
-				}
-				_, _ = cleanClient.TerminalRm(cctx, ht.Address)
-				if ht.Address != "" {
+				if removeListedHC(cctx, cleanClient, &ht, instanceID) {
 					addrs = append(addrs, ht.Address)
 				}
 			}
@@ -1585,6 +1651,9 @@ type hcSession struct {
 	backend       *hcBackend
 	fc            *herdrcore.FramedClient
 	addr          string
+	createdMs     int64
+	instanceID    string
+	terminalID    string
 	pid           int
 	startToken    string
 	external      bool
@@ -1592,26 +1661,27 @@ type hcSession struct {
 	placementDone <-chan struct{}
 	releaseGate   func()
 
-	reattachMu sync.Mutex
+	reattachMu writeLock
 
-	attMu sync.Mutex
-	att   *herdrcore.Attachment
-	cols  int
-	rows  int
-	term  *terminal
+	attMu    sync.Mutex
+	att      *herdrcore.Attachment
+	draining []*herdrcore.Attachment // already received frames on disconnected channels, in order
+	cols     int
+	rows     int
+	term     *terminal
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed atomic.Bool
 
 	// Read-loop owned state (never mutated outside Read()).
-	readBuf       []byte
-	readOff       int
-	pendingCredit int
-	fresh         bool
-	firstFrame    bool
-	sawOutput     bool
-	eofReached    bool
+	readBuf    []byte
+	readOff    int
+	readBufAtt *herdrcore.Attachment // credit for a split data frame belongs to its original channel
+	fresh      bool
+	firstFrame bool
+	sawOutput  bool
+	eofReached bool
 
 	exitOnce sync.Once
 	exitCode int
@@ -1629,6 +1699,36 @@ type hcSession struct {
 
 	agentLabelMu  sync.Mutex
 	agentLabelGen atomic.Uint64
+}
+
+// The address alone can be reused between a list/get and terminal.attach,
+// or across a restart. Check the returned identity before using the channel.
+func (s *hcSession) matchesTerminal(ht *herdrcore.Terminal) bool {
+	if ht.Address != s.addr || (s.createdMs != 0 && ht.CreatedMs != s.createdMs) {
+		return false
+	}
+	if s.external {
+		if ht.Labels["argo.owned"] != "" {
+			return false
+		}
+	} else if ownedHCID(ht, s.instanceID) != s.terminalID {
+		return false
+	}
+	switch ht.State {
+	case "finished":
+		return ht.PID == nil || *ht.PID == 0 || s.pid == 0 || *ht.PID == s.pid
+	case "live":
+		if s.pid == 0 {
+			return true // A fresh terminal.run can lack the PID until attach.
+		}
+		if ht.PID == nil || *ht.PID != s.pid {
+			return false
+		}
+		// The process can exit between the HC reply and this check.
+		current := procid.Start(s.pid)
+		return current == "" || s.startToken == "" || current == s.startToken
+	}
+	return false
 }
 
 func (s *hcSession) BindTerminal(t *terminal) {
@@ -1680,6 +1780,14 @@ func (s *hcSession) removeFromHerdrAppLayout() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
+		got, err := s.fc.TerminalGet(ctx, s.addr)
+		if err == nil {
+			if !s.matchesTerminal(got) || got.State != "finished" {
+				return
+			}
+		} else if !herdrcore.IsKind(err, "not_found") {
+			return
+		}
 		_ = herdrcore.RemoveHerdrAppTerminal(ctx, s.layoutClient(), s.addr)
 	})
 }
@@ -1691,29 +1799,27 @@ func (s *hcSession) currentAttachment() *herdrcore.Attachment {
 	return att
 }
 
+// A writer can reconnect before Read has drained the old channel. A
+// disconnected attachment no longer receives data, so retire it once empty.
+func (s *hcSession) readAttachment() *herdrcore.Attachment {
+	s.attMu.Lock()
+	defer s.attMu.Unlock()
+	for len(s.draining) != 0 {
+		att := s.draining[0]
+		if att.HasQueued() {
+			return att
+		}
+		s.draining[0] = nil
+		s.draining = s.draining[1:]
+	}
+	return s.att
+}
+
 func (s *hcSession) recordExitCode(code int) {
 	s.exitOnce.Do(func() {
 		s.exitCode = code
 		close(s.exitDone)
-		if !s.external && s.fc != nil && s.addr != "" {
-			go s.removeFromHerdrAppLayout()
-		}
 	})
-}
-
-func (s *hcSession) recordCloseInfo(info *herdrcore.CloseInfo) {
-	if code, ok := exitCodeFromCloseInfo(info); ok {
-		s.recordExitCode(code)
-		return
-	}
-	gctx, gcancel := context.WithTimeout(context.Background(), 2*time.Second)
-	got, err := s.fc.TerminalGet(gctx, s.addr)
-	gcancel()
-	if err == nil && got != nil {
-		s.recordExitCode(exitCodeFromHCTerminal(got))
-		return
-	}
-	s.recordExitCode(0)
 }
 
 func (s *hcSession) fetchFinalScreenIfEmpty() {
@@ -1722,11 +1828,19 @@ func (s *hcSession) fetchFinalScreenIfEmpty() {
 	}
 	rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer rcancel()
+	got, err := s.fc.TerminalGet(rctx, s.addr)
+	if err != nil || !s.matchesTerminal(got) {
+		return
+	}
+	s.loadFinalScreen(rctx, got)
+}
+
+func (s *hcSession) loadFinalScreen(ctx context.Context, got *herdrcore.Terminal) {
 	var synth []byte
-	if got, gerr := s.fc.TerminalGet(rctx, s.addr); gerr == nil && got != nil && got.Title != "" {
+	if got.Title != "" {
 		synth = append(synth, ("\x1b]0;" + got.Title + "\x07")...)
 	}
-	if readRes, rerr := s.fc.TerminalRead(rctx, s.addr, hcAttachHistoryLines); rerr == nil && readRes != nil && readRes.Text != "" {
+	if readRes, rerr := s.fc.TerminalRead(ctx, s.addr, hcAttachHistoryLines); rerr == nil && readRes.Text != "" {
 		text := strings.ReplaceAll(readRes.Text, "\n", "\r\n")
 		if !strings.HasSuffix(text, "\r\n") {
 			text += "\r\n"
@@ -1743,8 +1857,10 @@ func (s *hcSession) fetchFinalScreenIfEmpty() {
 	}
 }
 
-func (s *hcSession) reattachAfterDisconnect(failedAtt *herdrcore.Attachment) (bool, error) {
-	s.reattachMu.Lock()
+func (s *hcSession) reattachAfterDisconnect(ctx context.Context, failedAtt *herdrcore.Attachment) (bool, error) {
+	if err := s.reattachMu.LockContext(ctx, s.ctx.Done()); err != nil {
+		return false, err
+	}
 	defer s.reattachMu.Unlock()
 	if s.closed.Load() {
 		return false, os.ErrClosed
@@ -1752,20 +1868,23 @@ func (s *hcSession) reattachAfterDisconnect(failedAtt *herdrcore.Attachment) (bo
 	if cur := s.currentAttachment(); cur != failedAtt {
 		return cur != nil, nil
 	}
+	select {
+	case <-s.exitDone:
+		return false, nil
+	default:
+	}
 
-	rctx, rcancel := context.WithTimeout(s.ctx, 6*time.Second)
+	rctx, rcancel := context.WithTimeout(ctx, 6*time.Second)
 	defer rcancel()
+	stop := context.AfterFunc(s.ctx, rcancel)
+	defer stop()
 
 	got, err := s.fc.TerminalGet(rctx, s.addr)
 	if err != nil {
-		if s.closed.Load() {
-			return false, os.ErrClosed
-		}
-		if herdrcore.IsKind(err, "not_found") {
-			s.recordExitCode(0)
-			return false, nil
-		}
 		return false, err
+	}
+	if !s.matchesTerminal(got) {
+		return false, errTerminalIdentityChanged
 	}
 	if got.State == "finished" {
 		s.recordExitCode(exitCodeFromHCTerminal(got))
@@ -1781,41 +1900,44 @@ func (s *hcSession) reattachAfterDisconnect(failedAtt *herdrcore.Attachment) (bo
 		Cols:                uint16(cols),
 		Rows:                uint16(rows),
 		History:             hcAttachHistoryLines,
-		Observe:             false,
 		ResizeNotifications: true,
 		Resumed:             true,
 		ManualCredit:        true,
 	})
 	if err != nil {
 		if herdrcore.IsKind(err, "finished") || herdrcore.IsKind(err, "not_found") {
-			if fin, gerr := s.fc.TerminalGet(rctx, s.addr); gerr == nil && fin != nil {
+			if fin, gerr := s.fc.TerminalGet(rctx, s.addr); gerr == nil && s.matchesTerminal(fin) && fin.State == "finished" {
 				s.recordExitCode(exitCodeFromHCTerminal(fin))
-			} else {
-				s.recordExitCode(0)
+				return false, nil
 			}
-			return false, nil
-		}
-		if s.closed.Load() {
-			return false, os.ErrClosed
 		}
 		return false, err
 	}
+	if !s.matchesTerminal(&newAtt.Result.Terminal) {
+		_ = newAtt.Close()
+		return false, errTerminalIdentityChanged
+	}
+	if newAtt.Result.Terminal.State == "finished" {
+		_ = newAtt.Close()
+		s.recordExitCode(exitCodeFromHCTerminal(&newAtt.Result.Terminal))
+		return false, nil
+	}
 
+	s.pauseMu.Lock()
 	s.attMu.Lock()
 	if s.closed.Load() {
 		s.attMu.Unlock()
+		s.pauseMu.Unlock()
 		_ = newAtt.Close()
 		return false, os.ErrClosed
 	}
-	oldAtt := s.att
-	s.att = newAtt
-	s.attMu.Unlock()
-	s.pauseMu.Lock()
-	s.deferredCredit = 0
-	s.pauseMu.Unlock()
-	if oldAtt != nil && oldAtt != newAtt {
-		_ = oldAtt.Close()
+	if failedAtt.HasQueued() {
+		s.draining = append(s.draining, failedAtt)
 	}
+	s.att = newAtt
+	s.deferredCredit = 0
+	s.attMu.Unlock()
+	s.pauseMu.Unlock()
 	return true, nil
 }
 
@@ -1832,6 +1954,10 @@ func (s *hcSession) addCredit(att *herdrcore.Attachment, n uint32, forceFlush bo
 		return
 	}
 	s.pauseMu.Lock()
+	if s.currentAttachment() != att {
+		s.pauseMu.Unlock()
+		return
+	}
 	s.deferredCredit += n
 	if (s.outputPaused && !s.external) || s.deferredCredit == 0 {
 		s.pauseMu.Unlock()
@@ -1876,13 +2002,12 @@ func (s *hcSession) Read(p []byte) (int, error) {
 				}
 				s.readOff = 0
 			}
-			credit := 0
-			if s.pendingCredit > 0 {
-				credit = min(n, s.pendingCredit)
-				s.pendingCredit -= credit
-			}
-			if credit > 0 {
-				s.grantCredit(s.currentAttachment(), uint32(credit))
+			if s.readBufAtt != nil {
+				s.readBytes.Add(int64(n))
+				s.grantCredit(s.readBufAtt, uint32(n))
+				if len(s.readBuf) == 0 {
+					s.readBufAtt = nil
+				}
 			}
 			return n, nil
 		}
@@ -1890,7 +2015,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 
-		att := s.currentAttachment()
+		att := s.readAttachment()
 		if att == nil {
 			s.eofReached = true
 			return 0, io.EOF
@@ -1900,29 +2025,31 @@ func (s *hcSession) Read(p []byte) (int, error) {
 		}
 
 		ev, err := att.NextWithManualCredit(s.ctx)
+		if err == nil && ev.Kind == herdrcore.FrameClose {
+			if code, ok := exitCodeFromCloseInfo(ev.Close); ok {
+				s.fetchFinalScreenIfEmpty()
+				s.recordExitCode(code)
+				s.eofReached = true
+				continue
+			}
+			// Only the channel closed. Check the terminal before declaring
+			// process exit (which would also hang up its process group).
+			err = herdrcore.ErrDisconnected
+		}
 		if err != nil {
 			if s.closed.Load() {
 				return 0, os.ErrClosed
 			}
-			if errors.Is(err, io.EOF) {
-				if cur := s.currentAttachment(); cur != att && !s.closed.Load() {
+			if errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, io.EOF) {
+				var reconnected bool
+				reconnected, err = s.reattachAfterDisconnect(s.ctx, att)
+				if err == nil {
+					if !reconnected {
+						s.fetchFinalScreenIfEmpty()
+						s.eofReached = true
+					}
 					continue
 				}
-				s.eofReached = true
-				return 0, io.EOF
-			}
-			if errors.Is(err, herdrcore.ErrDisconnected) {
-				reconnected, rerr := s.reattachAfterDisconnect(att)
-				if rerr != nil {
-					s.ensureExitAfterReadFailure()
-					return 0, rerr
-				}
-				if !reconnected {
-					s.fetchFinalScreenIfEmpty()
-					s.eofReached = true
-					continue
-				}
-				continue
 			}
 			s.ensureExitAfterReadFailure()
 			return 0, err
@@ -1947,7 +2074,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 			if n < len(ev.Data) {
 				s.readBuf = append(s.readBuf[:0], ev.Data[n:]...)
 				s.readOff = 0
-				s.pendingCredit = len(ev.Data) - n
+				s.readBufAtt = att
 				ev.Release()
 			} else {
 				ev.Release()
@@ -1960,7 +2087,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 					if overflow != nil {
 						s.readBuf = overflow
 						s.readOff = 0
-						s.pendingCredit = len(overflow)
+						s.readBufAtt = att
 					}
 				}
 			}
@@ -1973,6 +2100,10 @@ func (s *hcSession) Read(p []byte) (int, error) {
 		case herdrcore.FrameResize:
 			if ev.Cols >= 2 && ev.Rows >= 1 {
 				s.attMu.Lock()
+				if att != s.att {
+					s.attMu.Unlock()
+					continue
+				}
 				s.cols, s.rows = int(ev.Cols), int(ev.Rows)
 				t := s.term
 				s.attMu.Unlock()
@@ -1980,15 +2111,6 @@ func (s *hcSession) Read(p []byte) (int, error) {
 					t.applyExternalResize(int(ev.Cols), int(ev.Rows))
 				}
 			}
-
-		case herdrcore.FrameClose:
-			s.fetchFinalScreenIfEmpty()
-			s.recordCloseInfo(ev.Close)
-			s.eofReached = true
-			if s.readOff < len(s.readBuf) {
-				continue
-			}
-			return 0, io.EOF
 		}
 	}
 }
@@ -2020,12 +2142,12 @@ func (s *hcSession) ensureExitAfterReadFailure() {
 	}()
 }
 
-func (s *hcSession) writeChunkNoReconnect(data []byte, user bool) (*herdrcore.Attachment, error) {
+func (s *hcSession) writeChunkNoReconnect(ctx context.Context, data []byte, user bool) (*herdrcore.Attachment, error) {
 	att := s.currentAttachment()
 	if att == nil {
 		return nil, errTerminalExited
 	}
-	err := att.WriteInput(data, user)
+	err := att.WriteInputContext(ctx, data, user)
 	if err == nil {
 		s.lastWriteNano.Store(time.Now().UnixNano())
 		return att, nil
@@ -2233,9 +2355,9 @@ func (s *hcSession) WriteInputContext(ctx context.Context, t *terminal, data []b
 		readBefore := s.readBytes.Load()
 		chunk := data[:min(len(data), chunkLimit)]
 		// Release t.mu around the herdr-core socket write (which takes the
-		// global fc.writeMu) while keeping t.inputMu held for handoff atomicity.
+		// shared write slot) while keeping t.inputMu held for handoff atomicity.
 		t.mu.Unlock()
-		att, err := s.writeChunkNoReconnect(chunk, user)
+		att, err := s.writeChunkNoReconnect(ctx, chunk, user)
 		if err != nil {
 			t.inputMu.Unlock()
 			if !reattachedForChunk && (errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, net.ErrClosed)) && !s.closed.Load() {
@@ -2245,10 +2367,15 @@ func (s *hcSession) WriteInputContext(ctx context.Context, t *terminal, data []b
 				if multiChunk && t.interruptSeq.Load() != startIntSeq {
 					return errInputInterrupted
 				}
-				if ok, _ := s.reattachAfterDisconnect(att); ok {
-					reattachedForChunk = true
-					continue
+				ok, rerr := s.reattachAfterDisconnect(ctx, att)
+				if rerr != nil {
+					return rerr
 				}
+				if !ok {
+					return exitedErr()
+				}
+				reattachedForChunk = true
+				continue
 			}
 			if errors.Is(err, errTerminalExited) {
 				return exitedErr()
@@ -2358,7 +2485,7 @@ func (s *hcSession) WriteStartup(t *terminal, stage int, data []byte, path, run 
 	// CRITICAL: user == false sends AUTOMATIC_INPUT (kind=6) so herdr-core
 	// never triggers its 60s human draft_wait hold. Fail fast without blocking
 	// reconnect while holding t.mu / t.inputMu / trust.mu.
-	if _, err := s.writeChunkNoReconnect(data, false); err != nil {
+	if _, err := s.writeChunkNoReconnect(s.ctx, data, false); err != nil {
 		return err
 	}
 	t.recordStartupStageLocked(stage, at)
@@ -2367,23 +2494,28 @@ func (s *hcSession) WriteStartup(t *terminal, stage int, data []byte, path, run 
 }
 
 func (s *hcSession) Resize(cols, rows int) error {
-	if s.closed.Load() {
+	att := s.currentAttachment()
+	if s.closed.Load() || att == nil {
 		return os.ErrClosed
+	}
+	err := att.Resize(uint16(cols), uint16(rows))
+	if errors.Is(err, herdrcore.ErrDisconnected) {
+		ok, rerr := s.reattachAfterDisconnect(s.ctx, att)
+		if rerr != nil {
+			return rerr
+		}
+		att = s.currentAttachment()
+		if !ok || att == nil {
+			return errTerminalExited
+		}
+		err = att.Resize(uint16(cols), uint16(rows))
+	}
+	if err != nil {
+		return err
 	}
 	s.attMu.Lock()
 	s.cols, s.rows = cols, rows
-	att := s.att
 	s.attMu.Unlock()
-	if att == nil {
-		return nil
-	}
-	if err := att.Resize(uint16(cols), uint16(rows)); err != nil && errors.Is(err, herdrcore.ErrDisconnected) {
-		if ok, _ := s.reattachAfterDisconnect(att); ok {
-			if att2 := s.currentAttachment(); att2 != nil {
-				return att2.Resize(uint16(cols), uint16(rows))
-			}
-		}
-	}
 	return nil
 }
 
@@ -2399,7 +2531,7 @@ func (s *hcSession) ForegroundPGRP() int {
 	}
 	gctx, gcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer gcancel()
-	if got, err := s.fc.TerminalGet(gctx, s.addr); err == nil && got != nil && got.Foreground != nil && got.Foreground.PID > 0 {
+	if got, err := s.fc.TerminalGet(gctx, s.addr); err == nil && s.matchesTerminal(got) && got.Foreground != nil && got.Foreground.PID > 0 {
 		return got.Foreground.PID
 	}
 	return 0
@@ -2472,59 +2604,66 @@ func (s *hcSession) SetOutputPaused(paused bool) {
 	if wasPaused {
 		setSlaveOutputPausedByPID(s.pid, s.startToken, false)
 	}
+	att := s.currentAttachment()
 	s.pauseMu.Unlock()
-	if credit > 0 {
-		if att := s.currentAttachment(); att != nil {
-			_ = att.Credit(credit)
-		}
+	if credit > 0 && att != nil {
+		_ = att.Credit(credit)
 	}
 }
 
 func (s *hcSession) Wait() int {
 	select {
 	case <-s.exitDone:
+		// Wait starts after Start has installed placementDone, including
+		// for commands that finished before the original attach.
+		if !s.external {
+			go s.removeFromHerdrAppLayout()
+		}
 		return s.exitCode
 	case <-s.ctx.Done():
 		return 0
 	}
 }
 
-func (s *hcSession) removeFromHC(forceKill bool) {
+func (s *hcSession) removeFromHC() {
 	s.rmOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if forceKill {
-			_, _ = s.fc.TerminalKill(ctx, s.addr)
-		} else if got, err := s.fc.TerminalGet(ctx, s.addr); err == nil && got != nil && got.State == "live" {
-			_, _ = s.fc.TerminalKill(ctx, s.addr)
+		got, err := s.fc.TerminalGet(ctx, s.addr)
+		if err != nil || !s.matchesTerminal(got) {
+			return
 		}
-		_, _ = s.fc.TerminalRm(ctx, s.addr)
-		s.removeFromHerdrAppLayout()
+		if got.State == "live" {
+			if _, err := s.fc.TerminalKill(ctx, s.addr); err != nil {
+				return
+			}
+		}
+		if _, err := s.fc.TerminalRm(ctx, s.addr); err == nil {
+			s.removeFromHerdrAppLayout()
+		}
 	})
 }
 
 func (s *hcSession) Hangup(pid int, exited <-chan struct{}, fgDone <-chan struct{}) <-chan struct{} {
 	s.SetOutputPaused(false)
 	done := make(chan struct{})
-	if pid > 0 && (s.startToken == "" || procid.Start(pid) == s.startToken) {
+	if pid > 0 && s.startToken != "" && procid.Start(pid) == s.startToken {
 		_ = syscall.Kill(-pid, syscall.SIGHUP)
 	}
 	go func() {
 		defer close(done)
-		forceKill := false
 		select {
 		case <-s.exitDone:
 		case <-exited:
 		case <-time.After(killGrace):
-			forceKill = true
-			if pid > 0 && (s.startToken == "" || procid.Start(pid) == s.startToken) {
+			if pid > 0 && s.startToken != "" && procid.Start(pid) == s.startToken {
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
 			}
 		}
 		if fgDone != nil {
 			<-fgDone
 		}
-		s.removeFromHC(forceKill)
+		s.removeFromHC()
 	}()
 	return done
 }
@@ -2621,7 +2760,12 @@ func (s *hcSession) Close() error {
 	s.attMu.Lock()
 	att := s.att
 	s.att = nil
+	draining := s.draining
+	s.draining = nil
 	s.attMu.Unlock()
+	for _, old := range draining {
+		_ = old.Close()
+	}
 	if att != nil {
 		_ = att.Close()
 	}
