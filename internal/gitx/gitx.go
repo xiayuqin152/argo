@@ -147,25 +147,15 @@ func WritePaths(dir string, env []string) []string {
 // linked worktree, the common one, read from .git without running git.
 func gitDirs(dir string) []string {
 	for d := dir; ; {
-		dotgit := filepath.Join(d, ".git")
-		if info, err := os.Stat(dotgit); err == nil {
-			if info.IsDir() {
-				return []string{dotgit}
-			}
-			b, err := os.ReadFile(dotgit)
-			gd, ok := ParseGitFile(d, b)
-			if err != nil || !ok {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			gd, common, ok := Dirs(d)
+			if !ok {
 				return nil
 			}
-			dirs := []string{gd}
-			if c, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {
-				common := strings.TrimRight(string(c), "\r\n")
-				if !filepath.IsAbs(common) {
-					common = filepath.Join(gd, common)
-				}
-				dirs = append(dirs, common)
+			if common == gd {
+				return []string{gd}
 			}
-			return dirs
+			return []string{gd, common}
 		}
 		parent := filepath.Dir(d)
 		if parent == d {

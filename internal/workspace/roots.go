@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,59 +50,83 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 	if len(paths) == 0 {
 		return Project{}, nil, fmt.Errorf("%w：没有选择目录", ErrInvalid)
 	}
-	f, unlock, err := s.beginUpdate()
+	f, unlock, writeErr := s.beginUpdate()
+	var p *Project
+	switch {
+	case writeErr == nil:
+		defer unlock()
+		for i := range f.Projects {
+			if f.Projects[i].ID == id {
+				p = &f.Projects[i]
+				break
+			}
+		}
+		if p == nil {
+			return Project{}, nil, ErrNotFound
+		}
+	case errors.Is(writeErr, os.ErrPermission), errors.Is(writeErr, syscall.EROFS):
+		// Re-selecting a saved directory (including an alias) is a read.
+		// Only resolve against a private snapshot when we cannot take the lock.
+		snapshot, err := s.GetProjectReadOnly(id)
+		if err != nil {
+			return Project{}, nil, err
+		}
+		p = &snapshot
+	default:
+		return Project{}, nil, writeErr
+	}
+	selected, added, err := p.selectRoots(paths)
 	if err != nil {
 		return Project{}, nil, err
 	}
-	defer unlock()
-	for i := range f.Projects {
-		p := &f.Projects[i]
-		if p.ID != id {
+	if len(added) == 0 {
+		return p.withRootMetadata(), selected, nil
+	}
+	if writeErr != nil {
+		return Project{}, nil, writeErr
+	}
+	labelRoots(p.Roots, added)
+	if err := s.write(f); err != nil {
+		return Project{}, nil, err
+	}
+	return *p, selected, nil
+}
+
+func (p *Project) selectRoots(paths []string) ([]string, map[string]discover.Checkout, error) {
+	// Resolve the existing roots once: a batch of hundreds must not
+	// re-resolve every saved root for every new path.
+	byReal := map[string]string{}
+	for _, previous := range p.Roots {
+		if existing, err := filepath.EvalSymlinks(previous.Path); err == nil {
+			if _, ok := byReal[existing]; !ok {
+				byReal[existing] = previous.Path
+			}
+		}
+	}
+	selected := make([]string, len(paths))
+	added := make(map[string]discover.Checkout, len(paths))
+	for j, path := range paths {
+		if !filepath.IsAbs(path) {
+			return nil, nil, fmt.Errorf("%w：目录必须是绝对路径：%s", ErrInvalid, path)
+		}
+		if saved, ok := savedRoot(p.Roots, path); ok {
+			selected[j] = saved
 			continue
 		}
-		// Resolve the existing roots once: a batch of hundreds must not
-		// re-resolve every saved root for every new path.
-		byReal := map[string]string{}
-		for _, previous := range p.Roots {
-			if existing, err := filepath.EvalSymlinks(previous.Path); err == nil {
-				if _, ok := byReal[existing]; !ok {
-					byReal[existing] = previous.Path
-				}
-			}
+		root, checkout, err := makeRoot(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w：%v", ErrInvalid, err)
 		}
-		selected := make([]string, len(paths))
-		added := make(map[string]discover.Checkout, len(paths))
-		for j, path := range paths {
-			if !filepath.IsAbs(path) {
-				return Project{}, nil, fmt.Errorf("%w：目录必须是绝对路径：%s", ErrInvalid, path)
-			}
-			if saved, ok := savedRoot(p.Roots, path); ok {
-				selected[j] = saved
-				continue
-			}
-			root, checkout, err := makeRoot(path)
-			if err != nil {
-				return Project{}, nil, fmt.Errorf("%w：%v", ErrInvalid, err)
-			}
-			if existing, ok := byReal[checkout.Path]; ok {
-				selected[j] = existing
-				continue
-			}
-			p.Roots = append(p.Roots, root)
-			byReal[checkout.Path] = root.Path
-			selected[j] = root.Path
-			added[root.Path] = checkout
+		if existing, ok := byReal[checkout.Path]; ok {
+			selected[j] = existing
+			continue
 		}
-		if len(added) == 0 {
-			return p.withRootMetadata(), selected, nil
-		}
-		labelRoots(p.Roots, added)
-		if err := s.write(f); err != nil {
-			return Project{}, nil, err
-		}
-		return *p, selected, nil
+		p.Roots = append(p.Roots, root)
+		byReal[checkout.Path] = root.Path
+		selected[j] = root.Path
+		added[root.Path] = checkout
 	}
-	return Project{}, nil, ErrNotFound
+	return selected, added, nil
 }
 
 // ManualRoots validates a full, explicitly selected membership list. Retained

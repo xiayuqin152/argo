@@ -234,7 +234,7 @@ func (s *Store) RemoveProjectRoot(id, path, revision string) (Project, error) {
 	if revision == "" {
 		return Project{}, fmt.Errorf("%w：解除登记前必须读取影响计划", ErrInvalid)
 	}
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginTaskUpdate()
 	if err != nil {
 		return Project{}, err
 	}
@@ -245,12 +245,6 @@ func (s *Store) RemoveProjectRoot(id, path, revision string) (Project, error) {
 			continue
 		}
 		index, err := projectRootAt(*p, path)
-		if err != nil {
-			return Project{}, err
-		}
-		// Compare against exactly the same task data as the preview. A
-		// failed read must not silently turn a task into an automatic group.
-		f.taskOf, err = s.loadTaskGroups(workspaceReadOnly)
 		if err != nil {
 			return Project{}, err
 		}

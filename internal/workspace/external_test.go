@@ -221,10 +221,10 @@ func TestConcurrentTaskGroupAssignments(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, b := t.TempDir(), t.TempDir()
-	linked := func(p Project) []Root {
-		return append(p.Roots, Root{Path: a, Kind: discover.KindWorktree}, Root{Path: b, Kind: discover.KindWorktree})
-	}
-	second.SetLinked(linked)
+	// The second Store hasn't discovered the first worktree yet.
+	second.SetLinked(func(p Project) []Root {
+		return append(p.Roots, Root{Path: b, Kind: discover.KindWorktree})
+	})
 	done := make(chan error, 1)
 	start := sync.OnceFunc(func() {
 		requireWorkspaceLock(t, path)
@@ -235,7 +235,7 @@ func TestConcurrentTaskGroupAssignments(t *testing.T) {
 	})
 	first.SetLinked(func(p Project) []Root {
 		start()
-		return linked(p)
+		return append(p.Roots, Root{Path: a, Kind: discover.KindWorktree}, Root{Path: b, Kind: discover.KindWorktree})
 	})
 	if _, err := first.SetTaskOf(w.ID, a, "first"); err != nil {
 		t.Fatal(err)

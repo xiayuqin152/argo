@@ -71,7 +71,7 @@ func outsideWorkTree(ctx context.Context, dir string) bool {
 	}
 	// Git can also select a work tree through its environment.
 	_, err := gitx.TopLevel(ctx, dir)
-	return errors.Is(err, gitx.ErrNotWorkTree) || errors.Is(err, exec.ErrNotFound)
+	return ctx.Err() == nil && (errors.Is(err, gitx.ErrNotWorkTree) || errors.Is(err, exec.ErrNotFound))
 }
 
 func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseFiles, error) {
@@ -228,6 +228,11 @@ func (s *Service) httpLooseDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, f := range list.Files {
 		if f.Name == req.Name {
+			// Attribution can take time after the repository check.
+			if err := r.Context().Err(); err != nil {
+				fail(w, err)
+				return
+			}
 			if err := os.Remove(filepath.Join(list.Dir, f.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				fail(w, err)
 				return

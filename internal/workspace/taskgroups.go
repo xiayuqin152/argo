@@ -88,6 +88,21 @@ func (s *Store) loadTaskGroups(mode workspaceLoadMode) (taskGroups, error) {
 	return f.Projects, nil
 }
 
+// Task edits and root removal depend on the exact assignments. Don't
+// substitute automatic groups or quarantine a failed read during an edit.
+func (s *Store) beginTaskUpdate() (file, func(), error) {
+	f, unlock, err := s.beginUpdate()
+	if err != nil || len(f.Projects) == 0 {
+		return f, unlock, err
+	}
+	f.taskOf, err = s.loadTaskGroups(workspaceReadOnly)
+	if err != nil {
+		unlock()
+		return file{}, nil, fmt.Errorf("读取任务手动归组失败，未修改：%w", err)
+	}
+	return f, unlock, nil
+}
+
 // SetTaskOf puts the worktree root path of the Workspace's Project into
 // task name (「归入任务」); an empty name returns it to the automatic
 // grouping. The root must be a worktree the Workspace shows, and a name must
@@ -98,14 +113,11 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 	if name != "" && (name != TaskDir(name) || strings.HasPrefix(name, ".") || len(name) > 200) {
 		return Workspace{}, fmt.Errorf("%w：任务名 %q 不能用作目录名", ErrInvalid, name)
 	}
-	f, unlock, err := s.beginViewUpdate()
+	f, unlock, err := s.beginTaskUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
 	defer unlock()
-	if f.taskOfErr != nil {
-		return Workspace{}, fmt.Errorf("读取任务手动归组失败，未修改：%w", f.taskOfErr)
-	}
 	for i := range f.Workspaces {
 		rec := &f.Workspaces[i]
 		if rec.ID != id {
@@ -115,11 +127,11 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 		if err != nil {
 			return Workspace{}, err
 		}
-		known, shown := false, map[string]bool{}
+		known := false
 		for _, r := range w.Roots {
-			shown[r.Path] = true
 			if r.Path == path && r.Kind == discover.KindWorktree {
 				known = true
+				break
 			}
 		}
 		if !known {
@@ -137,21 +149,17 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 		} else {
 			m[path] = name
 		}
-		for p := range m {
-			if !shown[p] { // a worktree that is gone
-				delete(m, p)
-			}
-		}
+		// A cold Store may not have discovered another Store's linked
+		// worktrees yet. Only the requested path can change here.
 		if len(m) == 0 {
 			delete(groups, w.ProjectID)
 		} else {
 			groups[w.ProjectID] = m
 		}
-		if err := taskGroupsKind.Write(s.taskGroupsPath(), taskGroupsFile{Version: taskGroupsKind.Current, Projects: groups}); err != nil {
+		if err := s.replace(taskGroupsKind, s.taskGroupsPath(), taskGroupsFile{Version: taskGroupsKind.Current, Projects: groups}); err != nil {
 			return Workspace{}, err
 		}
 		s.tgCache = tgFileCache{}
-		s.revision++
 		w.TaskOf = groups[w.ProjectID]
 		return w, nil
 	}

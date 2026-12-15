@@ -6,11 +6,36 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"loom/internal/discover"
 	"loom/internal/statefile/statefiletest"
 )
+
+func TestWorkspaceSnapshotDoesNotMixTwoStoreWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspaces.json")
+	wt := t.TempDir()
+	statefiletest.Write(t, path, []byte(fmt.Sprintf(`{"version":3,"projects":[{"id":"p","roots":[{"path":%q,"kind":"worktree","worktree":"topic"}]}],"workspaces":[{"id":"w","projectId":"p","name":"before"}]}`, wt)))
+	reader, writer := OpenAt(path), OpenAt(path)
+	// Pause the read-only decode between reading workspaces and task groups.
+	k := *stateKind
+	k.Steps = slices.Clone(k.Steps)
+	k.Steps[0].Up = func(raw []byte) ([]byte, error) {
+		if _, err := writer.Update("w", ptr("after"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.SetTaskOf("w", wt, "assigned"); err != nil {
+			t.Fatal(err)
+		}
+		return raw, nil
+	}
+	reader.kind = &k
+	got, err := reader.GetReadOnly("w")
+	if err != nil || got.Name != "after" || got.TaskOf[wt] != "assigned" {
+		t.Fatalf("snapshot: name = %q, assignments = %v, error = %v", got.Name, got.TaskOf, err)
+	}
+}
 
 func TestWorkspaceViewsShareOneLookupPerProject(t *testing.T) {
 	s, first, second, third := lineageFixture(t)
@@ -229,7 +254,7 @@ func TestTaskGroupFailurePreservesDataAndAllowsRetry(t *testing.T) {
 	s.SetLinked(func(p Project) []Root {
 		// Revoke access after the transaction has loaded the saved groups.
 		if denyWrite {
-			if err := os.Chmod(dir, 0500); err != nil {
+			if err := os.Chmod(dir, 0555); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -245,6 +270,9 @@ func TestTaskGroupFailurePreservesDataAndAllowsRetry(t *testing.T) {
 	}
 	if _, err := s.SetTaskOf(w.ID, wt, "assigned"); err == nil {
 		t.Fatal("assignment succeeded over an unreadable file")
+	}
+	if _, err := s.RetireTask(w.ID, "topic"); err == nil {
+		t.Fatal("retired an automatic group without knowing the saved assignment")
 	}
 	if s.Revision() != before {
 		t.Fatal("failed assignment advanced the revision")
@@ -286,6 +314,9 @@ func TestTaskGroupFailurePreservesDataAndAllowsRetry(t *testing.T) {
 	denyWrite = false
 	if !errors.Is(err, os.ErrPermission) || !bytes.Equal(statefiletest.Read(t, path), saved) {
 		t.Fatalf("failed assignment changed the file or returned %v", err)
+	}
+	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0555 {
+		t.Fatalf("assignment changed the directory mode: %v, %v", st, err)
 	}
 	if got, err := s.GetReadOnly(w.ID); err != nil || got.TaskOf[wt] != "assigned" || s.Revision() != rev {
 		t.Fatalf("view after failed write = %v, revision = %d, error = %v", got.TaskOf, s.Revision(), err)

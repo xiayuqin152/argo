@@ -252,6 +252,55 @@ func TestLooseFilesOfAWorkspaceRootAgent(t *testing.T) {
 	}
 }
 
+func TestCanceledLooseDeleteKeepsFileForRetry(t *testing.T) {
+	base := isolate(t)
+	dir := filepath.Join(base, "plain")
+	path := filepath.Join(dir, "scratch.tmp")
+	write(t, path, "scratch\n")
+	s := &Service{WS: workspace.OpenAt(filepath.Join(base, "config", "workspaces.json"))}
+	_, ws, err := s.WS.CreateProject("project", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	const id = "run-loose"
+	if err := store.Create(model.Manifest{Version: 1, ID: id, Created: now.Add(-time.Hour), CWD: dir}); err != nil {
+		t.Fatal(err)
+	}
+	fakeSnapshots(t, map[string]model.Snapshot{id: {Agents: []model.Agent{{
+		Status: model.Active, UserTurns: []model.Entry{{Time: now.Add(-10 * time.Minute)}}, Seen: now,
+	}}}})
+	t.Setenv("PATH", t.TempDir())
+	orig := birthOf
+	t.Cleanup(func() { birthOf = orig })
+	body := jsonOf(t, map[string]string{"ws": ws.ID, "run": id, "name": "scratch.tmp"})
+	remove := func(ctx context.Context) int {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/review/agent-loose/delete", strings.NewReader(body))
+		resp := httptest.NewRecorder()
+		s.httpLooseDelete(resp, req)
+		return resp.Code
+	}
+	for _, when := range []string{"before lookup", "during listing"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if when == "before lookup" {
+			cancel()
+		}
+		birthOf = func(string) (time.Time, bool) {
+			cancel()
+			return now.Add(-time.Minute), true
+		}
+		code := remove(ctx)
+		cancel()
+		if _, err := os.Stat(path); err != nil || code == http.StatusOK {
+			t.Fatalf("cancel %s: status = %d, file = %v", when, code, err)
+		}
+	}
+	code := remove(t.Context())
+	if _, err := os.Stat(path); !os.IsNotExist(err) || code != http.StatusOK {
+		t.Fatalf("retry: status = %d, file = %v", code, err)
+	}
+}
+
 func TestLooseFilesWithoutGit(t *testing.T) {
 	e := newRootEnv(t)
 	plain := filepath.Join(e.root, "plain")

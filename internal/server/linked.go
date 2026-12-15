@@ -38,6 +38,7 @@ type linkedWorktrees struct {
 	evalSymlinks  func(string) (string, error)
 	listFn        func(context.Context, string) (*linkedRepo, error)
 	activityDelay time.Duration
+	startOnce     sync.Once
 	kick          chan struct{}
 	onRefresh     func()
 	rev           atomic.Uint64 // lock-free generation bumped on linked/external root changes
@@ -75,6 +76,7 @@ type canonicalEntry struct {
 
 type inspectEntry struct {
 	root      workspace.Root
+	gitFile   fileStamp
 	ok        bool
 	checkedAt time.Time
 }
@@ -834,10 +836,11 @@ func (l *linkedWorktrees) list(ctx context.Context, common string) (*linkedRepo,
 	return repo, nil
 }
 
-// label returns the checkout's root from its own git metadata, once per path.
+// A different repository can reuse a worktree's path between two lists.
 func (l *linkedWorktrees) label(path string) (workspace.Root, bool) {
+	stamp := statStamp(filepath.Join(path, ".git"))
 	l.mu.Lock()
-	if ent, ok := l.inspect[path]; ok && ent.ok {
+	if ent, ok := l.inspect[path]; ok && ent.ok && ent.gitFile == stamp {
 		l.mu.Unlock()
 		return ent.root, true
 	}
@@ -848,7 +851,7 @@ func (l *linkedWorktrees) label(path string) (workspace.Root, bool) {
 	}
 	now := l.now()
 	l.mu.Lock()
-	l.inspect[path] = inspectEntry{root: r, ok: true, checkedAt: now}
+	l.inspect[path] = inspectEntry{root: r, gitFile: stamp, ok: true, checkedAt: now}
 	l.mu.Unlock()
 	return r, true
 }
@@ -1137,8 +1140,12 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 // linked worktrees (D65). Like StartAutoContinue it is wired by the daemon,
 // so plain HTTP unit tests do not run git in the background.
 func (s *Server) StartLinkedWorktrees() {
-	s.WS.SetLinked(s.linked.roots)
-	s.goBG(func() { s.linked.run(s.ctx) })
+	// A single loop owns full syncs. Two loops can publish an older
+	// project snapshot after a newer Kick has already been handled.
+	s.linked.startOnce.Do(func() {
+		s.WS.SetLinked(s.linked.roots)
+		s.goBG(func() { s.linked.run(s.ctx) })
+	})
 }
 
 // groupBranch is the branch that may link a worktree to the same task in other

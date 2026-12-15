@@ -4,12 +4,194 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
+	"loom/internal/discover"
 	"loom/internal/gitx"
 	"loom/internal/watch"
 	"loom/internal/workspace"
 )
+
+func TestRepeatedLinkedStartKeepsOneSyncLoop(t *testing.T) {
+	store := workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))
+	repo := t.TempDir()
+	git(t, repo, "init", "-q")
+	if _, _, err := store.CreateProject("project", repo); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	l := newLinkedWorktrees(store, nil)
+	s := &Server{WS: store, linked: l, ctx: ctx}
+	started := make(chan struct{}, 2)
+	l.listFn = func(ctx context.Context, _ string) (*linkedRepo, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s.StartLinkedWorktrees()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		cancel()
+		s.bg.Wait()
+		t.Fatal("initial linked sync did not start")
+	}
+	rev := store.Revision()
+	s.StartLinkedWorktrees()
+	cancel()
+	s.bg.Wait()
+	if store.Revision() != rev || len(started) != 0 {
+		t.Fatalf("duplicate linked start: revision %d -> %d, extra lists %d", rev, store.Revision(), len(started))
+	}
+}
+
+func TestWorkspaceRelativeGitPathsFollowPhysicalDirectories(t *testing.T) {
+	base := gitx.RealPath(t.TempDir())
+	common := filepath.Join(base, "main", ".git")
+	admin := filepath.Join(common, "worktrees", "linked")
+	wt := filepath.Join(base, "work", "linked")
+	git(t, base, "init", "-q", filepath.Dir(common))
+	write(t, filepath.Join(admin, "HEAD"), "ref: refs/heads/topic\n")
+	write(t, filepath.Join(admin, "gitdir"), filepath.Join(wt, ".git")+"\n")
+	write(t, filepath.Join(admin, "commondir"), "../..\n")
+	if err := os.Symlink(admin, filepath.Join(base, "admin")); err != nil {
+		t.Fatal(err)
+	}
+	for _, pointer := range []string{"../../admin", "../../admin/../linked", base + "/admin/../linked"} {
+		write(t, filepath.Join(wt, ".git"), "gitdir: "+pointer+"\n")
+		if got := git(t, wt, "rev-parse", "--absolute-git-dir"); got != admin {
+			t.Fatalf("git resolved %q to %q", pointer, got)
+		}
+		if c, err := discover.Inspect(wt); err != nil || c.Common != common {
+			t.Fatalf("checkout %q: %+v, %v", pointer, c, err)
+		}
+		if paths := gitx.WritePaths(wt, nil); len(paths) != 3 || paths[1] != common {
+			t.Fatalf("write paths for %q = %q", pointer, paths)
+		}
+		cache := newGitStatusCache()
+		before := cache.stampOf(wt)
+		if !before.known || !before.config.ok || before != stampOf(wt) {
+			t.Fatalf("cached and direct stamps disagree for %q", pointer)
+		}
+		ref := filepath.Join(common, "refs", "heads", "topic")
+		write(t, ref, "1234567890123456789012345678901234567890\n")
+		if after := cache.stampOf(wt); after == before || !after.branchRef.ok || after != stampOf(wt) {
+			t.Fatalf("missed a branch ref change for %q", pointer)
+		}
+		if err := os.Remove(ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Keep both pointer files intact while their physical parent changes.
+	link := filepath.Join(base, "admin")
+	write(t, filepath.Join(wt, ".git"), "gitdir: "+link+"\n")
+	cache := newGitStatusCache()
+	before := cache.stampOf(wt)
+	other := filepath.Join(base, "other", ".git")
+	moved := filepath.Join(other, "worktrees", "linked")
+	git(t, base, "init", "-q", filepath.Dir(other))
+	if err := os.MkdirAll(filepath.Dir(moved), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(admin, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, link+".new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(link+".new", link); err != nil {
+		t.Fatal(err)
+	}
+	if after := cache.stampOf(wt); !after.config.ok || after.config == before.config || after != stampOf(wt) {
+		t.Fatal("cached status kept the old common directory after moving commondir")
+	}
+}
+
+func TestCheckoutMoveAndReuseRefreshBothCaches(t *testing.T) {
+	first, second := gitx.RealPath(t.TempDir()), gitx.RealPath(t.TempDir())
+	for _, repo := range []string{first, second} {
+		admin := filepath.Join(repo, ".git", "worktrees", "one")
+		write(t, filepath.Join(admin, "HEAD"), "ref: refs/heads/topic\n")
+		write(t, filepath.Join(admin, "commondir"), "../..\n")
+		write(t, filepath.Join(admin, "gitdir"), filepath.Join(repo, "wt", ".git")+"\n")
+	}
+	old, moved := filepath.Join(first, "wt"), filepath.Join(second, "wt")
+	write(t, filepath.Join(old, ".git"), "gitdir: ../.git/worktrees/one\n")
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(old, alias); err != nil {
+		t.Fatal(err)
+	}
+	cache := newGitStatusCache()
+	before := cache.stampOf(alias)
+	l := newLinkedWorktrees(nil, nil)
+	defer l.close()
+	if r, ok := l.label(old); !ok || r.Repo != first || !before.known {
+		t.Fatalf("initial checkout = %+v, %v", r, ok)
+	}
+	// The .git file moves intact. Its relative target has changed.
+	if err := os.Rename(old, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, alias+".new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(alias+".new", alias); err != nil {
+		t.Fatal(err)
+	}
+	if after := cache.stampOf(alias); !after.known || after == before || after != stampOf(alias) {
+		t.Error("cached status kept the previous checkout's HEAD")
+	}
+	// The second repository also takes over the first path.
+	admin := filepath.Join(second, ".git", "worktrees", "two")
+	write(t, filepath.Join(admin, "HEAD"), "ref: refs/heads/other\n")
+	write(t, filepath.Join(admin, "commondir"), "../..\n")
+	write(t, filepath.Join(admin, "gitdir"), filepath.Join(old, ".git")+"\n")
+	write(t, filepath.Join(old, ".git"), "gitdir: "+admin+"\n")
+	if r, ok := l.label(old); !ok || r.Repo != second {
+		t.Fatalf("reused checkout = %+v, %v", r, ok)
+	}
+}
+
+func TestWorkspaceGitReadersSkipNamedPipes(t *testing.T) {
+	for _, name := range []string{".git", "admin/commondir"} {
+		root := t.TempDir()
+		if name != ".git" {
+			write(t, filepath.Join(root, ".git"), "gitdir: admin\n")
+			write(t, filepath.Join(root, "admin", "HEAD"), "ref: refs/heads/topic\n")
+		}
+		path := filepath.Join(root, name)
+		if err := syscall.Mkfifo(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		check := func(what string, rejected func() bool) {
+			t.Helper()
+			// Release a regressed reader so this test also finishes on failure.
+			hold, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Close()
+			timer := time.AfterFunc(2*time.Second, func() { hold.Close() })
+			ok := rejected()
+			if !timer.Stop() || !ok {
+				t.Fatalf("%s blocked on or accepted a FIFO at %s", what, name)
+			}
+		}
+		check("status", func() bool { return !newGitStatusCache().stampOf(root).known })
+		check("write paths", func() bool {
+			got := gitx.WritePaths(root, nil)
+			return len(got) == 1 && got[0] == root
+		})
+		if name == ".git" {
+			check("sparse checkout", func() bool {
+				_, err := gitx.SparseDirs(t.Context(), root)
+				return err != nil
+			})
+		}
+	}
+}
 
 func TestLinkedSyncFindsGitInitializedInSavedFolder(t *testing.T) {
 	base := gitx.RealPath(t.TempDir())

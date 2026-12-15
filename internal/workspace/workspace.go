@@ -179,9 +179,8 @@ type file struct {
 	PinnedProjects   []string `json:"pinnedProjects,omitempty"`
 	PinnedWorkspaces []string `json:"pinnedWorkspaces,omitempty"`
 
-	linked    LinkedFunc // the Store's, for views
-	taskOf    taskGroups // immutable task-groups.json snapshot (FT105-01)
-	taskOfErr error      // why task-groups.json could not be read
+	linked LinkedFunc // the Store's, for views
+	taskOf taskGroups // immutable task-groups.json snapshot (FT105-01)
 }
 
 // stateKind is workspaces.json (D68). Version 3 is the A2 format; version 4
@@ -369,15 +368,22 @@ func (s *Store) stateKind() *statefile.Kind {
 	return stateKind
 }
 
+// PrivateDir normalizes shared directories to 0700. Do not grant
+// ourselves write access to a read-only directory (e.g. 0555).
+func workspaceDirWritable(dir string) error {
+	if err := unix.Access(dir, unix.W_OK); err != nil {
+		return &os.PathError{Op: "access", Path: dir, Err: err}
+	}
+	return nil
+}
+
 // Take Store mutexes before this lock when both are needed. The lock file
 // stays in place because each atomic replacement gives workspaces.json a
 // new inode.
 func lockWorkspaceFile(path string) (*os.File, error) {
 	dir := filepath.Dir(path)
-	// PrivateDir normalizes shared directories to 0700. Do not grant
-	// ourselves write access to a read-only directory (e.g. 0555).
-	if err := unix.Access(dir, unix.W_OK); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, &os.PathError{Op: "access", Path: dir, Err: err}
+	if err := workspaceDirWritable(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	if err := paths.PrivateDir(dir); err != nil {
 		return nil, err
@@ -434,7 +440,8 @@ func (s *Store) beginUpdate() (file, func(), error) {
 func (s *Store) beginViewUpdate() (file, func(), error) {
 	f, unlock, err := s.beginUpdate()
 	if err == nil && len(f.Projects) > 0 {
-		f.taskOf, f.taskOfErr = s.loadTaskGroups(workspaceWriteLocked)
+		// As for ordinary queries, the returned view can use automatic groups.
+		f.taskOf, _ = s.loadTaskGroups(workspaceWriteLocked)
 	}
 	return f, unlock, err
 }
@@ -550,7 +557,6 @@ func cloneFileRaw(f file) file {
 	}
 	f.linked = nil
 	f.taskOf = nil
-	f.taskOfErr = nil
 	return f
 }
 
@@ -681,18 +687,39 @@ func (s *Store) snapshot(readOnly bool) (file, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mode := workspaceQueryMode(readOnly)
-	f, present, err := s.loadWorkspaces(mode)
-	if err != nil || !present {
+	// A different Store can replace both documents while we decode the
+	// first one. On a cache miss, bracket the grouping read with the
+	// workspace stamp so we never pair old roots with later assignments.
+	before, err := statFileStamp(s.path)
+	if err != nil {
 		return file{}, s.revision, err
 	}
-	// Ordinary views can show automatic groups on a read failure. Scoped
-	// previews must know the exact manual assignments.
-	f.linked = s.linked
-	f.taskOf, err = s.loadTaskGroups(mode)
-	if readOnly && err != nil {
-		return file{}, s.revision, err
+	for {
+		f, present, err := s.loadWorkspaces(mode)
+		if err != nil || !present {
+			return file{}, s.revision, err
+		}
+		f.linked = s.linked
+		if tg, ok := s.tgCacheHitRLocked(); ok {
+			// These assignments were current throughout the workspace read.
+			f.taskOf = tg
+			return f, s.revision, nil
+		}
+		// Ordinary views can show automatic groups on a read failure. Scoped
+		// previews must know the exact manual assignments.
+		f.taskOf, err = s.loadTaskGroups(mode)
+		if readOnly && err != nil {
+			return file{}, s.revision, err
+		}
+		after, err := statFileStamp(s.path)
+		if err != nil {
+			return file{}, s.revision, err
+		}
+		if before == after {
+			return f, s.revision, nil
+		}
+		before = after
 	}
-	return f, s.revision, nil
 }
 
 // isolate moves the records no view can be built from (no id, a duplicate
@@ -753,10 +780,22 @@ func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool, e
 func (s *Store) write(f file) error {
 	k := s.stateKind()
 	f.Version = k.Current
-	if err := k.Write(s.path, f); err != nil {
+	if err := s.replace(k, s.path, f); err != nil {
 		return err
 	}
 	s.wsCache = wsFileCache{}
+	return nil
+}
+
+func (s *Store) replace(k *statefile.Kind, path string, data any) error {
+	// Access can change during checkout lookup or the active-writer check.
+	// Recheck before the atomic writer calls PrivateDir again.
+	if err := workspaceDirWritable(filepath.Dir(path)); err != nil {
+		return err
+	}
+	if err := k.Write(path, data); err != nil {
+		return err
+	}
 	s.revision++
 	return nil
 }
