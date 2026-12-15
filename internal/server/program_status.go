@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"loom/internal/ptyd"
 )
 
 const (
@@ -43,9 +45,10 @@ const (
 // the CLI cleared it. ID is empty for the terminal's primary status and
 // non-empty for a per-job secondary status.
 type termStatus struct {
-	ID    string
-	State string // idle | working | blocked | done
-	At    time.Time
+	ID       string
+	State    string // idle | working | blocked | done
+	At       time.Time
+	Replayed bool // At is an estimate for buffered output, not the event time.
 }
 
 // termSignals is what a terminal's output says. ok is false when no reader
@@ -93,8 +96,9 @@ func (s *termSignals) clearSecondary() {
 }
 
 func (s *termSignals) applyStatus(st termStatus, at time.Time) {
+	st.At = at
 	if st.ID == "" {
-		s.status = termStatus{State: st.State, At: at}
+		s.status = st
 		if st.State == "" {
 			s.clearSecondary()
 		}
@@ -117,7 +121,7 @@ func (s *termSignals) applyStatus(st termStatus, at time.Time) {
 				delete(s.secondary, oldestID)
 			}
 		}
-		s.secondary[st.ID] = termStatus{ID: st.ID, State: st.State, At: at}
+		s.secondary[st.ID] = st
 		s.recomputeSecondary()
 	case "done", "idle", "":
 		delete(s.secondary, st.ID)
@@ -250,9 +254,10 @@ func (s *Server) terminalSignals(id, owner string, wait bool) termSignals {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if owner != "" && owner != w.owner {
-		w.owner, w.signals.status = owner, termStatus{}
-		w.signals.clearSecondary()
+	// During a gap the replacement snapshot still belongs to the previous
+	// owner. Check it once it is published, just like the initial replay.
+	if w.signals.ok && owner != "" && owner != w.owner {
+		w.owner, w.signals = owner, termSignals{ok: true}
 	}
 	return w.signals.snapshot()
 }
@@ -264,7 +269,7 @@ func (s *Server) dropSignals(id string, w *signalWatch) {
 	}
 	s.signalMu.Unlock()
 	w.mu.Lock()
-	w.signals.clearSecondary()
+	w.signals = termSignals{}
 	w.mu.Unlock()
 	w.markReady()
 }
@@ -275,143 +280,144 @@ func (s *Server) dropSignals(id string, w *signalWatch) {
 // notification by ptyd's notifyAt unless progress came after it.
 func (s *Server) readSignals(id string, w *signalWatch) {
 	defer s.dropSignals(id, w)
-	stream, info, err := s.PTY.Attach(id)
+	stream, info, err := s.PTY.AttachWithContext(s.ctx, id, ptyd.AttachOptions{})
 	if err != nil {
 		return
 	}
 	defer stream.Close()
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-s.ctx.Done():
-			stream.Close() // unblocks NextInto
-		case <-stop:
-		}
-	}()
-	var sc oscScanner
-	var pos, end int64
-	prefix := 0
-	replaying := false
-	var replaySignals termSignals
-	hasReplayStatus := false
-	var replaySeq int64
-	replayNotify := 0 // last notification-family OSC in the replay: 0 none, 1 notify, 2 progress
-	finishReplay := func() {
-		replaying = false
-		// The attach snapshot predates bytes the replay only now delivers:
-		// under load a reader can attach after the CLI already printed its
-		// question, so info.OutputAt/NotifyAt miss the signals found in the
-		// replay. Date those signals from the daemon's current times.
-		fresh, err := s.PTY.Get(id)
+	w.follow(stream.NextInto, func() ptyd.Info {
+		fresh, err := s.PTY.GetContext(s.ctx, id)
 		if err != nil {
-			fresh = info
+			return info
 		}
-		w.mu.Lock()
-		w.signals.ok = true
-		if hasReplayStatus {
-			w.signals.status = termStatus{State: replaySignals.status.State, At: fresh.OutputAt}
-		}
-		if len(replaySignals.secondary) > 0 {
-			for secID, st := range replaySignals.secondary {
-				st.At = fresh.OutputAt
-				replaySignals.secondary[secID] = st
-			}
-			w.signals.secondary = replaySignals.secondary
-			replaySignals.secondary = nil
-			w.signals.recomputeSecondary()
-		}
-		if replayNotify != 2 {
-			w.signals.notifyAt = fresh.NotifyAt
-		}
-		w.mu.Unlock()
-		w.markReady()
-	}
-	frameBuf := make([]byte, 0, 64<<10)
-	var chunkStatuses []termStatus
+		return fresh
+	})
+}
+
+func (w *signalWatch) follow(next func([]byte) ([]byte, *ptyd.Event, error), current func() ptyd.Info) {
+	var sc oscScanner
+	var prefix int
+	var end int64
+	var replay *termSignals
+	var progress bool // an older ptyd may date its last progress report as a notification
+	var outputAt, notifyAt time.Time
+	buf := make([]byte, 0, 64<<10)
+	var statuses []termStatus
 	for {
-		data, ev, err := stream.NextInto(frameBuf)
+		data, ev, err := next(buf)
 		if err != nil {
 			return
 		}
 		if ev != nil {
 			switch ev.Type {
-			case "snapshot":
-				// The first one starts the replay; a later one follows a gap
-				// and its bytes are read as live output.
-				sc.reset()
-				pos, prefix = ev.Offset, ev.Prefix
-				if !w.isReady() {
-					replaying = true
-					if ev.End != nil {
-						end = *ev.End
-					}
-					if pos >= end { // nothing buffered (or no boundary to wait for)
-						finishReplay()
-					}
-				} else if !ev.Resume {
-					w.mu.Lock()
-					w.signals.clearSecondary()
-					w.mu.Unlock()
-				}
 			case "exit":
 				return
+			case "snapshot":
+				sc.reset()
+				sc.pos, prefix, end = ev.Offset, ev.Prefix, ev.Offset
+				if ev.End != nil {
+					end = *ev.End
+				}
+				// A gap replaces even a partially read replay. A resume
+				// continues the existing jobs and primary status.
+				w.mu.Lock()
+				if !ev.Resume {
+					w.signals = termSignals{}
+				}
+				if !w.signals.ok {
+					replay, progress = &termSignals{ok: true}, false
+				}
+				w.mu.Unlock()
+				if replay == nil && end > sc.pos {
+					fresh := current()
+					outputAt, notifyAt = fresh.OutputAt, fresh.NotifyAt
+				}
+			default:
+				continue
 			}
-			continue
 		}
 		if prefix > 0 { // mode restore, not part of the stream offsets
 			n := min(prefix, len(data))
 			data, prefix = data[n:], prefix-n
 		}
-		chunkStatuses = chunkStatuses[:0]
-		chunkNotify := false
+		statuses = statuses[:0]
+		var note time.Time
+		var setNote bool
 		sc.feed(data, func(osc []byte) {
 			st, hasStatus, notify := parseSignal(osc)
-			if replaying {
+			// The refresh covers the entire frame, including live progress.
+			if replay != nil && notify != 0 {
+				progress = notify == 2
+			}
+			// A report that began in history can finish in a live frame.
+			st.Replayed = sc.start < end
+			if st.Replayed && replay != nil {
 				if hasStatus {
-					replaySeq++
-					if st.ID == "" {
-						hasReplayStatus = true
-					}
-					replaySignals.applyStatus(st, time.Unix(0, replaySeq))
-				}
-				if notify != 0 {
-					replayNotify = notify
+					// Preserve stream order for bounded job eviction until
+					// the daemon supplies the replay's display timestamp.
+					replay.applyStatus(st, time.Unix(0, sc.start))
 				}
 				return
 			}
 			if hasStatus {
-				chunkStatuses = append(chunkStatuses, st)
+				statuses = append(statuses, st)
 			}
 			if notify == 1 {
-				chunkNotify = true
+				setNote = true
+				if st.Replayed {
+					note = notifyAt
+				} else {
+					note = time.Now()
+				}
+			} else if notify == 2 && st.Replayed {
+				// Progress can finish one frame after the refresh that
+				// provisionally picked up an old ptyd's NotifyAt.
+				setNote, note = true, time.Time{}
 			}
 		})
-		if len(chunkStatuses) > 0 || chunkNotify {
-			now := time.Now()
-			w.mu.Lock()
-			for _, st := range chunkStatuses {
-				w.signals.applyStatus(st, now)
-			}
-			if chunkNotify {
-				w.signals.notifyAt = now
-			}
-			w.mu.Unlock()
-			clear(chunkStatuses)
+		finished := replay != nil && sc.pos >= end
+		if !finished && len(statuses) == 0 && !setNote {
+			continue
 		}
-		pos += int64(len(data))
-		if replaying && pos >= end {
-			finishReplay()
-		}
-	}
-}
 
-func (w *signalWatch) isReady() bool {
-	select {
-	case <-w.ready:
-		return true
-	default:
-		return false
+		now := time.Now()
+		if finished {
+			// Attach info may predate the buffered reports. Date history
+			// before applying any live reports from the same frame.
+			fresh := current()
+			outputAt, notifyAt = fresh.OutputAt, fresh.NotifyAt
+			if replay.status.Replayed {
+				replay.status.At = outputAt
+			}
+			for id, st := range replay.secondary {
+				st.At = outputAt
+				replay.secondary[id] = st
+			}
+			replay.recomputeSecondary()
+			if !progress {
+				replay.notifyAt = notifyAt
+			}
+		}
+		w.mu.Lock()
+		if finished {
+			w.signals = *replay
+			replay = nil
+		}
+		for _, st := range statuses {
+			at := now
+			if st.Replayed {
+				at = outputAt
+			}
+			w.signals.applyStatus(st, at)
+		}
+		if setNote {
+			w.signals.notifyAt = note
+		}
+		w.mu.Unlock()
+		clear(statuses)
+		if finished {
+			w.markReady()
+		}
 	}
 }
 
@@ -428,7 +434,11 @@ func parseSignal(osc []byte) (termStatus, bool, int) {
 	}
 	switch string(num) {
 	case "7501":
+		truncated := len(osc) > oscKeep
 		if len(text) > 0 && text[0] == '{' {
+			if truncated {
+				text = text[:oscKeep-len("7501;")]
+			}
 			var doc struct {
 				State string `json:"state"`
 				ID    string `json:"id"`
@@ -437,7 +447,7 @@ func parseSignal(osc []byte) (termStatus, bool, int) {
 				st, ok := mapProgramStatus(doc.ID, doc.State)
 				return st, ok, 0
 			}
-			if len(osc) >= oscKeep {
+			if truncated {
 				if st, ok := parseTruncatedJSONStatus(text); ok {
 					return st, true, 0
 				}
@@ -445,7 +455,6 @@ func parseSignal(osc []byte) (termStatus, bool, int) {
 			return termStatus{}, false, 0
 		}
 		var stateBytes, idBytes []byte
-		truncated := len(osc) >= oscKeep
 		rest := text
 		for {
 			var field []byte
@@ -454,14 +463,14 @@ func parseSignal(osc []byte) (termStatus, bool, int) {
 			} else {
 				field, rest = rest, nil
 			}
+			k, v, _ := bytes.Cut(field, []byte("="))
 			if truncated && rest == nil {
+				// As for JSON, never promote a job with a partial ID
+				// to the terminal's primary status.
+				if string(k) == "id" {
+					return termStatus{}, false, 0
+				}
 				break
-			}
-			var k, v []byte
-			if eq := bytes.IndexByte(field, '='); eq >= 0 {
-				k, v = field[:eq], field[eq+1:]
-			} else {
-				k = field
 			}
 			switch string(k) {
 			case "state":
@@ -473,26 +482,8 @@ func parseSignal(osc []byte) (termStatus, bool, int) {
 				break
 			}
 		}
-		var state string
-		switch string(stateBytes) {
-		case "idle":
-			state = "idle"
-		case "working":
-			state = "working"
-		case "blocked":
-			state = "blocked"
-		case "done":
-			state = "done"
-		case "clear":
-			state = ""
-		default:
-			return termStatus{}, false, 0
-		}
-		var id string
-		if len(idBytes) > 0 {
-			id = string(idBytes)
-		}
-		return termStatus{ID: id, State: state}, true, 0
+		st, ok := mapProgramStatus(string(idBytes), string(stateBytes))
+		return st, ok, 0
 	case "9":
 		if (len(text) == 1 && text[0] == '4') || (len(text) >= 2 && text[0] == '4' && text[1] == ';') {
 			return termStatus{}, false, 2
@@ -878,18 +869,21 @@ func skipJSONValue(b []byte, i, depth int) (int, jsonLexStatus) {
 }
 
 // oscScanner finds OSC sequences (ESC ] … BEL or ST) in output that may split
-// them anywhere. Only the first oscKeep bytes of a payload are kept.
+// them anywhere. Keep one byte past oscKeep to distinguish a full payload
+// from a truncated prefix.
 type oscScanner struct {
-	state byte // 0 ground, 1 after ESC, 2 in OSC, 3 ESC inside OSC
-	buf   []byte
+	pos, start int64 // next stream offset and the opening ESC of the current OSC
+	state      byte  // 0 ground, 1 after ESC, 2 in OSC, 3 ESC inside OSC
+	buf        []byte
 }
 
 func (sc *oscScanner) reset() {
-	sc.state = 0
-	sc.buf = sc.buf[:0]
+	*sc = oscScanner{buf: sc.buf[:0]}
 }
 
 func (sc *oscScanner) feed(p []byte, dispatch func([]byte)) {
+	base := sc.pos
+	sc.pos += int64(len(p))
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		switch sc.state {
@@ -902,6 +896,7 @@ func (sc *oscScanner) feed(p []byte, dispatch func([]byte)) {
 			sc.state = 1
 		case 1:
 			if c == ']' {
+				sc.start = base + int64(i) - 1
 				sc.state, sc.buf = 2, sc.buf[:0]
 			} else if c != 0x1b {
 				sc.state = 0
@@ -928,8 +923,8 @@ func (sc *oscScanner) feed(p []byte, dispatch func([]byte)) {
 				}
 			}
 		endOSC:
-			if n := i - start; n > 0 && len(sc.buf) < oscKeep {
-				if rem := oscKeep - len(sc.buf); n > rem {
+			if n := i - start; n > 0 && len(sc.buf) < oscKeep+1 {
+				if rem := oscKeep + 1 - len(sc.buf); n > rem {
 					n = rem
 				}
 				sc.buf = append(sc.buf, p[start:start+n]...)

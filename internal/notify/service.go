@@ -642,12 +642,9 @@ func (s *Service) AutoContinue(ws, run, status, body string) {
 
 // noteAgentState records a transition and reports whether it is a new event.
 // The same state is never sent twice, and a return to the same event state
-// within DedupWindow is merged into the first send. A run's first observation
-// carries the state's evidence time: if it predates this Service, it is the
-// snapshot the hub publishes for an already-existing Agent at startup, so it
-// only seeds the baseline (task notifications use the same s.started rule). A
-// state that happened after startup, including a brand-new Agent's error, is
-// sent normally.
+// within DedupWindow is merged into the first send. The hub can publish more
+// than one snapshot as a run's history loads. Evidence from before this
+// Service started only updates the baseline until a live state is observed.
 func (s *Service) noteAgentState(run, state string, at time.Time) bool {
 	now := s.now()
 	s.agentMu.Lock()
@@ -664,15 +661,20 @@ func (s *Service) noteAgentState(run, state string, at time.Time) bool {
 	if rt == nil {
 		rt = &agentRuntime{sent: map[string]time.Time{}}
 		s.agents[run] = rt
-		if at.IsZero() || at.Before(s.started) {
+	}
+	if at.IsZero() || at.Before(s.started) {
+		if rt.lastAt.Before(s.started) {
 			rt.lastState, rt.lastAt = state, at
-			return false
 		}
+		return false
 	}
 	// A turn shorter than the Agent poll arrives as done → done with a later
 	// state time: its working phase fell between two polls (EX1-09).
 	newTurn := state == "done" && rt.lastState == "done" && at.After(rt.lastAt)
 	if rt.lastState == state && !newTurn {
+		if at.After(rt.lastAt) {
+			rt.lastAt = at
+		}
 		return false
 	}
 	rt.lastState, rt.lastAt = state, at

@@ -3,6 +3,7 @@ package notify
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -445,6 +446,79 @@ func outboxOptions(dir string, client *http.Client) Options {
 	}
 }
 
+type agentNoticeTransport func(*http.Request) (*http.Response, error)
+
+func (f agentNoticeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAgentWaitingHistoryDoesNotNotifyAfterRestart(t *testing.T) {
+	var deliveries atomic.Int32
+	client := &http.Client{Transport: agentNoticeTransport(func(*http.Request) (*http.Response, error) {
+		deliveries.Add(1)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	first := newHarness(t, func(o *Options) { o.Client = client })
+	first.targets(t, "", target("http://127.0.0.1/hook", KindJSON, EventAgentQuestion))
+	q1 := first.now()
+	first.s.HandleAgentState("ws", "agent-a", "waiting", q1)
+	original := waitOutbox(t, first.s, 1, outboxSent)[0]
+	first.s.Close()
+
+	first.advance(time.Minute)
+	restarted, err := New(first.s.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	for _, tc := range []struct {
+		run string
+		at  time.Time
+	}{
+		{"agent-a", q1}, // already delivered before shutdown
+		{"agent-b", restarted.started.Add(-time.Second)}, // started during the outage
+	} {
+		restarted.HandleAgentState("ws", tc.run, "working", tc.at.Add(-time.Second))
+		restarted.HandleAgentState("ws", tc.run, "waiting", tc.at)
+	}
+	if got := restarted.History("", "", 0, time.Time{}); got.Total != 1 || got.Records[0].EventID != original.EventID {
+		t.Fatalf("historical waits created %d new outbox records, want 0", got.Total-1)
+	}
+
+	first.advance(time.Second)
+	activeAt := first.now()
+	for _, run := range []string{"agent-a", "agent-b"} {
+		restarted.HandleAgentState("ws", run, "working", restarted.started)
+		restarted.HandleAgentState("ws", run, "waiting", activeAt)
+		restarted.HandleAgentState("ws", run, "waiting", activeAt)
+	}
+	records := waitOutbox(t, restarted, 3, outboxSent)
+	counts := map[string]int{}
+	for _, r := range records {
+		counts[r.Payload.Run]++
+	}
+	if counts["agent-a"] != 2 || counts["agent-b"] != 1 || deliveries.Load() != 3 {
+		t.Fatalf("fresh waits did not deliver once per agent: records=%v deliveries=%d", counts, deliveries.Load())
+	}
+	// A late startup observation cannot rearm a duplicate after the time
+	// window. A real transition with current evidence still rearms it.
+	first.advance(restarted.opts.DedupWindow + time.Second)
+	restarted.HandleAgentState("ws", "agent-a", "working", q1)
+	restarted.HandleAgentState("ws", "agent-a", "waiting", activeAt)
+	// Observing a live timestamp in the baseline state also ends startup.
+	restarted.HandleAgentState("ws", "agent-c", "waiting", q1)
+	restarted.HandleAgentState("ws", "agent-c", "waiting", activeAt)
+	restarted.HandleAgentState("ws", "agent-c", "working", q1)
+	restarted.HandleAgentState("ws", "agent-c", "waiting", activeAt)
+	if got := restarted.History("", "", 0, time.Time{}); got.Total != 3 {
+		t.Fatalf("late startup snapshot created %d new outbox records, want 0", got.Total-3)
+	}
+	restarted.HandleAgentState("ws", "agent-a", "working", first.now())
+	restarted.HandleAgentState("ws", "agent-a", "waiting", first.now())
+	waitOutbox(t, restarted, 4, outboxSent)
+	if got := deliveries.Load(); got != 4 {
+		t.Fatalf("webhook received %d deliveries, want 4", got)
+	}
+}
+
 // TestOutboxPersistsBeforeSending is the core durability contract: the
 // decision reaches disk before the first HTTP attempt.
 func TestOutboxPersistsBeforeSending(t *testing.T) {
@@ -763,6 +837,7 @@ func TestOutboxEventIDIsStableHostScopedAndSecretFree(t *testing.T) {
 		Events: []string{EventAgentQuestion}, IncludeBody: &yes, OnlyWhenAway: ptr(false), Enabled: &yes}}); err != nil {
 		t.Fatal(err)
 	}
+	at = time.Now()
 	third.HandleAgentState("ws1", "run9", "working", at)
 	third.HandleAgentState("ws1", "run9", "waiting", at)
 	select {

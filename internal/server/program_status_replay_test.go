@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"path/filepath"
 	"sync"
@@ -12,15 +13,130 @@ import (
 	"loom/internal/ptyd"
 )
 
-// fakeSignalPTYD speaks the subset of the ptyd protocol readSignals needs:
-// hello, an attach whose replay already contains the CLI's question while the
-// attach Info still predates it (the load-induced ordering: the reader
-// attaches only after the question was printed), and a current get.
 type fakeStreamFrame struct {
 	event *ptyd.Event
 	data  []byte
 }
 
+// Drive the production stream reader synchronously, inspecting the last
+// published snapshot before readSignals detaches the watch.
+func readSignalFrames(info ptyd.Info, frames ...fakeStreamFrame) *Server {
+	w := &signalWatch{ready: make(chan struct{})}
+	w.follow(func(buf []byte) ([]byte, *ptyd.Event, error) {
+		if len(frames) == 0 {
+			return nil, nil, io.EOF
+		}
+		fr := frames[0]
+		frames = frames[1:]
+		return append(buf[:0], fr.data...), fr.event, nil
+	}, func() ptyd.Info { return info })
+	s := &Server{PTY: &ptyd.Client{}, signalWatch: map[string]*signalWatch{info.ID: w}}
+	s.agents = newAgentHub(s)
+	return s
+}
+
+func TestSignalWatchReplayReplacement(t *testing.T) {
+	base := time.Now().Add(-time.Minute)
+	info := ptyd.Info{ID: "term", Alive: true, OutputAt: base, NotifyAt: base.Add(-time.Second), InputAt: base}
+	const old = capWorking + "\x1b]7501;state=blocked:id=old\x07" + capProgress
+	const job = "\x1b]7501;state=working:id=new\x07"
+	snap := func(n int) fakeStreamFrame {
+		end := int64(n)
+		return fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end}}
+	}
+	for _, n := range []int{0, len(old), len(old) + 10} {
+		s := readSignalFrames(info, snap(n), fakeStreamFrame{data: []byte(old)},
+			fakeStreamFrame{event: &ptyd.Event{Type: "gap"}}, snap(len(job+capNotify)),
+			fakeStreamFrame{data: []byte(job + capNotify)})
+		got := s.terminalSignals(info.ID, "", false)
+		if !got.ok || got.status.State != "" || got.hasSecondaryBlock || !got.secondaryWorkAt.Equal(base) || !got.notifyAt.Equal(info.NotifyAt) {
+			t.Errorf("replacement after %d bytes of history inherited old signals or redated history: %+v", n, got)
+		}
+	}
+	s := readSignalFrames(info, snap(0), fakeStreamFrame{data: []byte(capDone)},
+		snap(len(capWorking)), fakeStreamFrame{data: []byte(capWorking + capNotify)})
+	got := s.terminalSignals(info.ID, "", false)
+	if !got.status.At.Equal(base) || !got.notifyAt.After(base) || !s.agents.permissionAnsweredAt(info.ID, time.Time{}, false).IsZero() {
+		t.Fatalf("expected historical working and live notification after gap: %+v", got)
+	}
+}
+
+func TestSignalWatchResumeAndLegacySnapshot(t *testing.T) {
+	info := ptyd.Info{ID: "term", OutputAt: time.Now().Add(-time.Minute)}
+	legacy := readSignalFrames(info, fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", Offset: 100}})
+	if !legacy.terminalSignals(info.ID, "", false).ok {
+		t.Fatal("snapshot without End waited for replay data")
+	}
+	const job = "\x1b]7501;state=blocked:id=job\x07"
+	end, resumedEnd := int64(len(job)), int64(len(job+capWorking))
+	for _, boundary := range []*int64{nil, &end, &resumedEnd} {
+		s := readSignalFrames(info,
+			fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end}},
+			fakeStreamFrame{data: []byte(job)},
+			fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", Offset: end, End: boundary, Resume: true}},
+			fakeStreamFrame{data: []byte(capWorking)})
+		got := s.terminalSignals(info.ID, "", false)
+		if got.status.State != "working" || !got.secondaryBlockAt.Equal(info.OutputAt) {
+			t.Fatalf("resume lost a primary or secondary report: %+v", got)
+		}
+		answered := s.agents.permissionAnsweredAt(info.ID, time.Time{}, false)
+		if boundary != nil && *boundary > end {
+			if !answered.IsZero() || !got.status.At.Equal(info.OutputAt) {
+				t.Fatalf("resumed history answered a permission: %+v", got)
+			}
+		} else if !answered.After(info.OutputAt) {
+			t.Fatalf("resume swallowed a live report: %+v", got)
+		}
+	}
+}
+
+func TestSignalWatchReplayNotificationTime(t *testing.T) {
+	old := time.Now().Add(-time.Minute)
+	info := ptyd.Info{ID: "term", NotifyAt: old, InputAt: old.Add(time.Second)}
+	for _, tc := range []struct {
+		buffered int
+		frames   []string
+		want     time.Time
+	}{
+		{len(capProgress + capNotify), []string{capProgress + capNotify}, old},
+		{len(capNotify + capProgress), []string{capNotify + capProgress}, time.Time{}},
+		{4, []string{capNotify}, old},
+		{len("history"), []string{"history" + capProgress}, time.Time{}},
+		// The daemon may have dated the OSC before we read its terminator.
+		{4, []string{capNotify[:4], capNotify[4:]}, old},
+		{len(capProgress) - 1, []string{capProgress[:len(capProgress)-1], "\x07"}, time.Time{}},
+	} {
+		end := int64(tc.buffered)
+		frames := []fakeStreamFrame{{event: &ptyd.Event{Type: "snapshot", End: &end}}}
+		for _, data := range tc.frames {
+			frames = append(frames, fakeStreamFrame{data: []byte(data)})
+		}
+		s := readSignalFrames(info, frames...)
+		got := s.terminalSignals(info.ID, "", false)
+		if !got.ok || !got.notifyAt.Equal(tc.want) {
+			t.Errorf("frames %q, end %d: notifyAt=%v, want %v", tc.frames, end, got.notifyAt, tc.want)
+		}
+	}
+}
+
+func TestSignalWatchCancelledBeforeAttach(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s := &Server{ctx: ctx, PTY: &ptyd.Client{Socket: filepath.Join(t.TempDir(), "absent.sock"), Spawn: func() error {
+		t.Error("cancelled signal reader tried to start ptyd")
+		return ptyd.ErrUnavailable
+	}}}
+	seen := s.terminalSignals("term", "", true)
+	s.bg.Wait()
+	if seen.ok || len(s.signalWatch) != 0 {
+		t.Fatalf("cancelled reader reported signals or leaked a watch: %+v, %d watches", seen, len(s.signalWatch))
+	}
+}
+
+// fakeSignalPTYD speaks the subset of the ptyd protocol readSignals needs:
+// hello, an attach whose replay already contains the CLI's question while the
+// attach Info still predates it (the load-induced ordering: the reader
+// attaches only after the question was printed), and a current get.
 type fakeSignalPTYD struct {
 	ln          net.Listener
 	attachInfo  ptyd.Info // stale snapshot returned together with attach

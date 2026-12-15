@@ -1542,18 +1542,19 @@ func answeredPermissions(s model.Snapshot, inputAt time.Time, open bool) model.S
 
 // permissionAnsweredAt returns the newest timestamp evidencing that a modal
 // permission dialog was answered: either Argo's PTY input time (info.InputAt)
-// or an OSC 7501 state=working report observed on the terminal stream (which
+// or a live OSC 7501 state=working report on the terminal stream (which
 // catches approvals sent directly through Persona / herdr-core terminal.keys).
+// A replay's timestamp can come from an unrelated redraw after the prompt.
 // Callers holding e.mu must pass wait=false so the mutex is never held across
 // signalReplayWait.
 func (h *agentHub) permissionAnsweredAt(terminal string, inputAt time.Time, wait bool) time.Time {
-	answeredAt := inputAt
 	if terminal != "" && h.s != nil && h.s.PTY != nil {
-		if seen := h.s.terminalSignals(terminal, "", wait); seen.ok && seen.status.State == "working" && seen.status.At.After(answeredAt) {
-			answeredAt = seen.status.At
+		seen := h.s.terminalSignals(terminal, "", wait)
+		if seen.ok && seen.status.State == "working" && !seen.status.Replayed {
+			return later(seen.status.At, inputAt)
 		}
 	}
-	return answeredAt
+	return inputAt
 }
 
 // dialogCheckAge bounds how old a cached screen check may be for a view.
