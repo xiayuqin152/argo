@@ -1527,8 +1527,7 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 		}
 	}
 	for path, st := range c.Files {
-		// A cumulative-only cursor cannot adjust the original charge.
-		if st == nil || st.Codex != nil && st.Codex.Quality == providers.UsageUnknown {
+		if st == nil {
 			delete(c.Files, path)
 			continue
 		}

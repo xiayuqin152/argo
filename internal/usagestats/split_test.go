@@ -88,7 +88,6 @@ func TestOldCacheRebuildsAllFiles(t *testing.T) {
 		codexMeta("2026-11-02T10:00:00+08:00", "/work/proj-b", "gpt-5-codex")+
 			codexTokens("2026-11-02T10:00:00+08:00", 1000, 200, 100))
 	state := filepath.Join(t.TempDir(), "state", "usage-stats.json")
-	// Version 2 cut days in the host zone and stored no zone.
 	opts := Options{
 		StateFile: state, Location: time.Local, Now: fixedNow,
 		Homes: []Home{{Path: claude, Engine: "claude", Label: "Claude Code"}, {Path: codex, Engine: "codex", Label: "Codex"}},
@@ -102,12 +101,13 @@ func TestOldCacheRebuildsAllFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Rewrite the index as the previous version would have left it: the Claude
-	// message at its first line, and a Codex bucket marked with a value no
-	// reread could produce. Both sentinels must be replaced.
+	// Version 6 skipped oversized Claude rows and had cumulative-only Codex
+	// cursors. Leave paths, timestamps and time zone intact so only the
+	// schema upgrade triggers a rebuild of both completed files.
 	c := readCacheFile(t, state)
 	day := dayNumber(fixedNow(), time.Local)
-	c.Version, c.TZ = cacheVersion-1, ""
+	c.Version = 6
+	c.Files[xf].Codex = &providers.CodexTotal{Total: 1100}
 	c.Files[cf].Claude = nil
 	c.Files[cf].Buckets = []aggregate{{Day: day, Model: "kiro/claude-opus-5-5", CWD: "/work/proj-a", Input: 10, CacheRead: 1000, Requests: 1}}
 	c.Files[xf].Buckets = []aggregate{{Day: day, Model: "gpt-5-codex", CWD: "/work/proj-b", Input: 777777, Requests: 1}}

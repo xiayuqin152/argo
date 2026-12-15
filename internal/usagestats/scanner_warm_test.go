@@ -471,31 +471,6 @@ func TestWarmScanReplacementAfterDiscovery(t *testing.T) {
 	}
 }
 
-func TestWarmScanRebuildsCumulativeOnlyCursor(t *testing.T) {
-	home := t.TempDir()
-	path := filepath.Join(home, "sessions", "rollout.jsonl")
-	stamp := fixedNow().Format(time.RFC3339)
-	writeFile(t, path, codexTokensCumulative(stamp, 10, 5, 7, 10, 5, 7))
-	svc := newTestService(t, t.TempDir(), home, "")
-	scan(t, svc)
-	svc.Close()
-	// The previous v6 index kept the balance but no per-call split.
-	old := readCacheFile(t, svc.statePath)
-	old.Files[path].Codex = &providers.CodexTotal{Total: 17}
-	old.Files[path].Buckets[0].Input += 17
-	old.Files[path].Buckets[0].Requests++
-	writeFile(t, svc.statePath, line(old))
-	resumed, err := New(svc.opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resumed.Close()
-	scan(t, resumed)
-	if got := resumed.Summary(1).Today; got.Input != 5 || got.Output != 7 || got.CacheRead != 5 || got.Requests != 1 {
-		t.Fatalf("stale charge reused without a per-call split: %+v", got)
-	}
-}
-
 func TestScanRetriesUnreadableSurvivingFork(t *testing.T) {
 	home := t.TempDir()
 	owner := filepath.Join(home, "projects", "-w", "a.jsonl")
