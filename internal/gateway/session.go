@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"loom/internal/apiproto"
 	"loom/internal/control"
 )
@@ -44,7 +46,7 @@ type session struct {
 	g         *Gateway
 	s         *stream
 	dev       Device
-	wmu       sync.Mutex
+	wmu       *semaphore.Weighted
 	done      chan struct{}
 	ctx       context.Context // cancelled when this control stream ends
 	info      ClientInfo      // guarded by g.mu
@@ -86,13 +88,17 @@ type controlMsg struct {
 	LastDisconnect json.RawMessage `json:"lastDisconnect,omitempty"`
 }
 
-func (ss *session) send(v any) error {
+func (ss *session) send(ctx context.Context, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	ss.wmu.Lock()
-	defer ss.wmu.Unlock()
+	// The caller can leave the queue. Once writing, only the shared
+	// transport deadline may interrupt a control frame.
+	if err := ss.wmu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer ss.wmu.Release(1)
 	ss.s.SetWriteDeadline(time.Now().Add(ss.g.o.Heartbeat * 3))
 	_, err = ss.s.Conn.Write(append(b, '\n'))
 	if err != nil {
@@ -107,7 +113,7 @@ var BaseCapabilities = []string{"http", "http-warm", "token", "connect", "contro
 func (g *Gateway) handleControl(s *stream, dev Device) {
 	ctx, cancel := context.WithCancel(g.ctx)
 	defer cancel()
-	ss := &session{g: g, s: s, dev: dev, done: make(chan struct{}), ctx: ctx,
+	ss := &session{g: g, s: s, dev: dev, wmu: semaphore.NewWeighted(1), done: make(chan struct{}), ctx: ctx,
 		info: ClientInfo{Device: dev.ID, Name: dev.Name, Since: g.o.Now()}}
 	defer s.Close()
 	caps := append(append([]string{}, BaseCapabilities...), g.o.Capabilities...)
@@ -123,7 +129,7 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 	// open a reverse channel as soon as it reads {"ok":true}, so OpenReverse
 	// must see this control session immediately while its open frame is
 	// strictly serialized after both handshake frames on the wire.
-	ss.wmu.Lock()
+	_ = ss.wmu.Acquire(context.Background(), 1)
 	g.mu.Lock()
 	g.controls = append(g.controls, ss)
 	g.mu.Unlock()
@@ -138,7 +144,7 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 		ss.closeControl("server_close", nil)
 	}()
 	writeHandshake := func() error {
-		defer ss.wmu.Unlock()
+		defer ss.wmu.Release(1)
 		if g.o.beforeControlAck != nil {
 			g.o.beforeControlAck()
 		}
@@ -181,7 +187,7 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 			case <-ss.done:
 				return
 			case <-t.C:
-				if err := ss.send(controlMsg{Type: "ping", T: g.o.Now().UnixMilli()}); err != nil {
+				if err := ss.send(ctx, controlMsg{Type: "ping", T: g.o.Now().UnixMilli()}); err != nil {
 					return
 				}
 			}
@@ -219,7 +225,7 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 				g.drops.add(ss.dev, &drop, g.o.Now(), 3*g.o.Heartbeat)
 			}
 		case "ping":
-			if err := ss.send(controlMsg{Type: "pong", T: m.T}); err != nil {
+			if err := ss.send(ctx, controlMsg{Type: "pong", T: m.T}); err != nil {
 				return
 			}
 		case "open-failed":
@@ -312,8 +318,11 @@ func (g *Gateway) OpenReverse(ctx context.Context, channel string) (net.Conn, er
 		g.mu.Unlock()
 		p.abandon()
 	}
-	if err := ss.send(openMsg{Type: "open", Stream: id, Channel: channel}); err != nil {
+	if err := ss.send(ctx, openMsg{Type: "open", Stream: id, Channel: channel}); err != nil {
 		cleanup()
+		if err == ctx.Err() {
+			return nil, err
+		}
 		return nil, control.Disconnected("反向通道")
 	}
 	select {

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"loom/internal/control"
 )
 
@@ -71,6 +73,69 @@ func (p *controlPipe) read(t *testing.T, want string) controlMsg {
 		t.Fatalf("expected %s, got %+v %v", want, msg, err)
 	}
 	return msg
+}
+
+func TestOpenReverseCanceledBehindHello(t *testing.T) {
+	g, dev := newControlGateway(t)
+	ctl := startControlPipe(t, g, dev) // don't read hello yet
+	open := func(ctx context.Context, channel string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := g.OpenReverse(ctx, channel)
+			done <- err
+		}()
+		return done
+	}
+	ctx, finish := context.WithTimeout(t.Context(), 5*time.Second)
+	defer finish()
+	queued, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dropped := open(queued, "drop")
+	live := open(ctx, "live")
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		g.mu.Lock()
+		n := len(g.pending)
+		g.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("opens did not queue behind hello")
+		}
+	}
+	cancel()
+	select {
+	case err := <-dropped:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled open: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled open still waiting for hello")
+	}
+
+	ctl.read(t, "hello")
+	var msg openMsg
+	if err := ctl.frames.Decode(&msg); err != nil || msg.Type != "open" || msg.Channel != "live" || msg.Stream == "" {
+		t.Fatalf("expected only the live open, got %+v %v", msg, err)
+	}
+	enc := json.NewEncoder(ctl)
+	if err := enc.Encode(controlMsg{Type: "open-failed", Stream: msg.Stream, Error: "declined"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-live; err == nil || !strings.Contains(err.Error(), "declined") {
+		t.Fatalf("live open: %v", err)
+	}
+	if err := enc.Encode(controlMsg{Type: "ping", T: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if ctl.read(t, "pong").T != 42 {
+		t.Fatal("wrong pong")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pending) != 0 {
+		t.Fatalf("pending opens: %d", len(g.pending))
+	}
 }
 
 func TestControlReconnectDoesNotRestoreSilentStream(t *testing.T) {
@@ -261,8 +326,8 @@ func TestControlWriteFailureRecordsFirstCauseOnce(t *testing.T) {
 	g := &Gateway{ctx: context.Background(), o: Options{Heartbeat: time.Second, Logf: log.Logf, Now: time.Now},
 		drops: loadDisconnects(t.TempDir(), log.Logf)}
 	s := &stream{Conn: conn, r: bufio.NewReader(conn), g: g}
-	ss := &session{g: g, s: s, dev: Device{ID: "test-device"}}
-	if err := ss.send(openMsg{Type: "open", Stream: "stream", Channel: "adb"}); err == nil {
+	ss := &session{g: g, s: s, dev: Device{ID: "test-device"}, wmu: semaphore.NewWeighted(1)}
+	if err := ss.send(t.Context(), openMsg{Type: "open", Stream: "stream", Channel: "adb"}); err == nil {
 		t.Fatal("expected closed-pipe write failure")
 	}
 	ss.closeControl("read_error", errors.New("later error must not replace the write error"))
