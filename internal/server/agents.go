@@ -39,12 +39,12 @@ type agentRun struct {
 	loader   *providers.Loader // replaced, under mu, when a rebuild finishes
 	// A private member read may advance beyond the first complete scan.
 	// Catch that scan up at handoff before serving its complete snapshot.
-	memberRead    bool
-	memberHandoff bool           // first scan finished: no new private readers
-	memberReads   sync.WaitGroup // Add under mu, only before memberHandoff
-	snap          model.Snapshot
-	metadata      map[string]providers.TaskMeta // paired with snap, including during a rebuild
-	loadedAt      time.Time
+	memberRead          bool
+	memberHandoff       bool           // first scan finished: no new private readers
+	memberReads         sync.WaitGroup // Add under mu, only before memberHandoff
+	snap                model.Snapshot
+	metadata            map[string]providers.TaskMeta // paired with snap, including during a rebuild
+	loadedAt            time.Time
 	view                teamView
 	viewRev             string
 	viewAt              time.Time
@@ -553,7 +553,27 @@ func (h *agentHub) refresh(e *agentRun) {
 		h.readAll(e)
 		return
 	}
+	h.installSnapshot(e, snap)
+}
+
+// installSnapshot runs under e.mu. The live loader sees new prompts before
+// the history index does. Expire its TTL once per turn, never per tool event.
+func (h *agentHub) installSnapshot(e *agentRun, snap model.Snapshot) {
+	if h.s.sessions != nil && newHistoryTurn(e.snap, snap) {
+		h.s.sessions.InvalidateVault()
+	}
 	e.snap, e.metadata = snap, e.loader.TaskMetadata()
+}
+
+func newHistoryTurn(prev, next model.Snapshot) bool {
+	if !next.Observed || len(next.Agents) == 0 || next.Agents[0].Source == "" {
+		return false
+	}
+	if !prev.Observed || len(prev.Agents) == 0 || prev.Agents[0].Source != next.Agents[0].Source {
+		return true
+	}
+	a, b := prev.Agents[0].UserTurns, next.Agents[0].UserTurns
+	return len(a) != len(b) || (len(b) > 0 && a[len(a)-1].NativeID != b[len(b)-1].NativeID)
 }
 
 // wholeLoad reads a run's whole native transcript with its Loader. Tests
@@ -605,7 +625,8 @@ func (h *agentHub) readAll(e *agentRun) {
 			loadedAt = time.Time{}
 			e.viewRev, e.viewAt = "", time.Time{}
 		}
-		e.loader, e.snap, e.metadata, e.loadedAt = l, snap, l.TaskMetadata(), loadedAt
+		e.loader, e.loadedAt = l, loadedAt
+		h.installSnapshot(e, snap)
 		if !e.loaded() {
 			if e.memberRead {
 				e.loadedAt = time.Time{}

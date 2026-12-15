@@ -533,3 +533,25 @@ func TestSessionVaultEndedDuplicateIDSourceTieBreak(t *testing.T) {
 		t.Fatalf("serveBodyHits missing key indexed filtered[0]: %+v", missing)
 	}
 }
+
+func TestNewHistoryTurn(t *testing.T) {
+	snap := func(path, id string) model.Snapshot {
+		return model.Snapshot{Observed: true, Agents: []model.Agent{{
+			Source: path, UserTurns: []model.Entry{{NativeID: id}},
+		}}}
+	}
+	var initial model.Snapshot
+	current := snap("/a", "one")
+	if newHistoryTurn(initial, initial) || newHistoryTurn(initial, snap("", "one")) {
+		t.Fatal("empty or waiting snapshots should reuse history")
+	}
+	if !newHistoryTurn(initial, current) || !newHistoryTurn(current, snap("/b", "one")) || !newHistoryTurn(current, snap("/a", "two")) {
+		t.Fatal("initial load, session change and a new prompt at the retention limit must refresh history")
+	}
+	tool := snap("/a", "one")
+	tool.Agents[0].Seen = time.Now()
+	tool.Agents[0].Activity = "tool output"
+	if newHistoryTurn(current, tool) {
+		t.Fatal("tool activity discarded the warm history snapshot")
+	}
+}

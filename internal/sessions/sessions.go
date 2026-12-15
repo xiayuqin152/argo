@@ -113,6 +113,7 @@ type Index struct {
 	vaultScan           *scanCompletion // the current scan, including synchronous callers
 	vaultRefresh        *scanCompletion // a queued refresh and all of its passes
 	vaultRescan         bool            // forced invalidation arriving during a background scan
+	vaultDirty          bool            // native changes since the last scan began
 	opts                Options
 	purged              uint64 // purges seen
 
@@ -671,6 +672,9 @@ func (ix *Index) Touch(ctx context.Context, engine, home, path string) (Session,
 		if prev != nil {
 			delete(ix.states, path)
 			ix.unsaved = true
+			if prev.Root {
+				ix.InvalidateVault()
+			}
 		}
 		return Session{}, false, nil
 	}
@@ -684,7 +688,12 @@ func (ix *Index) Touch(ctx context.Context, engine, home, path string) (Session,
 		}
 	}
 	ix.states[path] = st
-	ix.unsaved = ix.unsaved || changed || prev == nil
+	if changed || prev == nil {
+		ix.unsaved = true
+		if st.Root || (prev != nil && prev.Root) {
+			ix.InvalidateVault()
+		}
+	}
 	s, ok := sessionOf(st)
 	return s, ok, nil
 }

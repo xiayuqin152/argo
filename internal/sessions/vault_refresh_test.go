@@ -135,3 +135,58 @@ func TestVaultRefreshJoinsDirectScan(t *testing.T) {
 		t.Fatalf("refresh after cold failure: rows=%v err=%v generation=%d", rows, err, ix.SnapshotGeneration())
 	}
 }
+
+func TestLiveRecordExpiresWarmVaultOnNextRead(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := t.Context()
+	if err := ix.Warm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	native := filepath.Join(home, ".claude")
+	path := filepath.Join(native, "projects", "-work", "live.jsonl")
+	writeFile(t, path, `{"type":"user","sessionId":"live","cwd":"/work","message":{"role":"user","content":"live prompt"}}`+"\n")
+	for i := range 2 {
+		if _, ok, err := ix.Touch(ctx, "claude", native, path); err != nil || !ok {
+			t.Fatalf("touch: ok=%v err=%v", ok, err)
+		}
+		done := ix.Refresh(ctx, false)
+		if i == 1 {
+			if done != nil {
+				t.Fatal("unchanged touch discarded a healthy snapshot")
+			}
+			break
+		}
+		awaitVaultRefresh(t, done)
+		if rows, _ := ix.Snapshot(); len(rows) != 1 || rows[0].FirstPrompt != "live prompt" {
+			t.Fatalf("new live session within TTL: %+v", rows)
+		}
+	}
+}
+
+func TestNativeTurnDuringScanExpiresOnlyTheNextRead(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	path := filepath.Join(home, ".claude", "projects", "-work", "active.jsonl")
+	writeFile(t, path, `{"type":"user","sessionId":"active","cwd":"/work","message":{"role":"user","content":"active prompt"}}`+"\n")
+	entered, resume := pauseVaultRecord(t, path)
+	ctx := t.Context()
+	done := ix.Refresh(ctx, false)
+	defer func() {
+		resume()
+		awaitVaultRefresh(t, done)
+	}()
+	awaitVaultRefresh(t, entered)
+	ix.InvalidateVault()
+	ix.InvalidateVault()
+	if ix.Refresh(ctx, false) != done {
+		t.Fatal("a turn should not start a parallel scan")
+	}
+	resume()
+	awaitVaultRefresh(t, done)
+	if ix.SnapshotGeneration() != 2 {
+		t.Fatal("live activity started a second pass without a reader")
+	}
+	awaitVaultRefresh(t, ix.Refresh(ctx, false))
+	if ix.Refresh(ctx, false) != nil {
+		t.Fatal("coalesced invalidations expired more than one read")
+	}
+}

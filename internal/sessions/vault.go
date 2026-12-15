@@ -34,6 +34,14 @@ func (scan *scanCompletion) finish(err error) {
 	close(scan.done)
 }
 
+// InvalidateVault expires the history cache on the next read. Live agents
+// never start scans themselves, even when many turns arrive during a scan.
+func (ix *Index) InvalidateVault() {
+	ix.vaultMu.Lock()
+	ix.vaultDirty = true
+	ix.vaultMu.Unlock()
+}
+
 // Refresh coalesces background scans. Reopening a page within 30 seconds
 // reuses the published index; an explicit refresh checks for appended files.
 // When a scan is in progress, its channel closes after the last pass.
@@ -99,7 +107,7 @@ func (ix *Index) refresh(ctx context.Context, force bool) (*scanCompletion, bool
 		return scan, cold
 	}
 	if !force {
-		if !cold && time.Since(ix.vaultStatus.Updated) < 30*time.Second {
+		if !cold && !ix.vaultDirty && time.Since(ix.vaultStatus.Updated) < 30*time.Second {
 			return nil, false
 		}
 		if scan := ix.vaultScan; scan != nil {
@@ -156,6 +164,7 @@ func (ix *Index) SnapshotGeneration() uint64 {
 func (ix *Index) beginVaultScan() {
 	ix.vaultMu.Lock()
 	defer ix.vaultMu.Unlock()
+	ix.vaultDirty = false
 	ix.vaultScan = &scanCompletion{done: make(chan struct{})}
 	ix.vaultStatus.Scanning, ix.vaultStatus.Scanned, ix.vaultStatus.Total, ix.vaultStatus.Error = true, 0, 0, ""
 	ix.vaultStatus.SourceErrors = nil
@@ -167,6 +176,7 @@ func (ix *Index) endVaultScan(err error) {
 	// the gap between an invalidated pass and its coalesced follow-up.
 	ix.vaultStatus.Scanning = ix.vaultRefresh != nil
 	if err != nil {
+		ix.vaultDirty = true
 		ix.vaultStatus.Error = err.Error()
 	} else {
 		ix.vaultStatus.Updated = time.Now().UTC()
