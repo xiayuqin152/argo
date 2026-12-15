@@ -128,6 +128,8 @@ type pastedMark struct {
 	// the Enter covers it at paste time): another paste of as many lines gets
 	// another number (BG244-02).
 	Placeholder string `json:"placeholder,omitempty"`
+
+	codex *codexPaste // in-memory transcript progress
 }
 
 type queueDoc struct {
@@ -181,6 +183,10 @@ type queueDoc struct {
 type codexClear struct {
 	Session string `json:"session"`
 	Launch  string `json:"launch"`
+}
+
+func (c *codexClear) blocks(session, launch string) bool {
+	return c != nil && (session == "" || session == c.Session) && (launch == "" || launch == c.Launch)
 }
 
 const (
@@ -739,7 +745,7 @@ func (q *runQueue) codexClearing(run, session, launch string) (bool, error) {
 	if mark == nil {
 		return false, nil
 	}
-	if (session == "" || session == mark.Session) && (launch == "" || launch == mark.Launch) {
+	if mark.blocks(session, launch) {
 		return true, nil
 	}
 	q.doc.CodexClear = nil
@@ -1062,7 +1068,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 	if _, err := h.promoteDue(run, q, time.Now()); err != nil {
 		log.Printf("queue %s: scheduled messages: %v", run, err)
 	}
-	if parked, err := q.parkDetachedPaste(t); err != nil {
+	if parked, err := q.syncPastedOwner(&t); err != nil {
 		return 0, err
 	} else if parked {
 		notify = true

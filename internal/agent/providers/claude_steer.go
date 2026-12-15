@@ -295,14 +295,49 @@ type CodexQueueEvent struct {
 	Image  bool
 }
 
+// ItemKey distinguishes the two representations of an input even when
+// Codex gives both the same ID. Unidentified records rely on byte order.
+func (e CodexQueueEvent) ItemKey() string {
+	if e.Item == "" {
+		return ""
+	}
+	return e.Kind + "\x00" + e.Turn + "\x00" + e.Item
+}
+
+// Reject tool outputs by their leading types before searching their bodies.
+// An incomplete prefix or reordered fields can leave a type unknown.
+func codexQueueRelevant(line []byte) bool {
+	top, payload, item := codexLeadingTypes(line)
+	complete := len(line) > 0 && line[len(line)-1] == '\n'
+	switch string(top) {
+	case "":
+		return true
+	case "response_item":
+		return (len(payload) == 0 || string(payload) == "message") &&
+			(!complete || bytes.Contains(line, steerMarkerUser) && bytes.Contains(line, steerMarkerInputText))
+	case "event_msg":
+		switch string(payload) {
+		case "", "task_started", "task_complete", "turn_aborted":
+			return true
+		case "item_completed":
+			return string(item) == "UserMessage" ||
+				len(item) == 0 && (!complete || bytes.Contains(line, steerMarkerUserMessage))
+		}
+	}
+	return false
+}
+
 // ScanCodexQueueEvents reads complete delivery-related records in file order.
 func ScanCodexQueueEvents(path string, offset int64, visit func(CodexQueueEvent) bool) (int64, error) {
-	seen := map[string]bool{}
-	return scanPromptLines(path, offset, func(line []byte) bool {
-		top, payload, _ := codexLeadingTypes(line)
-		return len(top) == 0 || codexPromptOrAnyRelevant(line) || string(top) == "event_msg" &&
-			(len(payload) == 0 || string(payload) == "task_started" || string(payload) == "task_complete" || string(payload) == "turn_aborted")
-	}, func(line []byte, pos int64) bool {
+	return CodexQueueItems{}.Scan(path, offset, visit)
+}
+
+// CodexQueueItems retains item identities across consecutive reads of one
+// rollout. A response and a UserMessage can share an ID.
+type CodexQueueItems map[string]bool
+
+func (seen CodexQueueItems) Scan(path string, offset int64, visit func(CodexQueueEvent) bool) (int64, error) {
+	return scanPromptLines(path, offset, codexQueueRelevant, func(line []byte, pos int64) bool {
 		var o codexPromptWire
 		if json.Unmarshal(line, &o) != nil {
 			return false
@@ -329,8 +364,7 @@ func ScanCodexQueueEvents(path string, offset int64, visit func(CodexQueueEvent)
 		if (e.Kind == "prompt" || e.Kind == "response") && e.Text == "" && !e.Image {
 			return false
 		}
-		if e.Item != "" {
-			key := e.Kind + "\x00" + e.Turn + "\x00" + e.Item
+		if key := e.ItemKey(); key != "" {
 			if seen[key] {
 				return false
 			}

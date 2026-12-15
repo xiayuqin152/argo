@@ -89,9 +89,9 @@ func (q *runQueue) pastedHead() *queueItem {
 	return nil
 }
 
-// A draft whose composer has been replaced keeps its original payload and
-// cursor for inspection. It no longer owns the replacement composer.
-func (q *runQueue) parkDetachedPaste(t target) (bool, error) {
+// The cached team session can lag behind the binding. Refresh it before
+// observing the draft, and park a draft left in a replaced composer.
+func (q *runQueue) syncPastedOwner(t *target) (bool, error) {
 	it := q.pastedHead()
 	if it == nil || it.Native != nil || it.DeliveryUnknown != "" || t.hold != "" {
 		return false, nil
@@ -100,10 +100,13 @@ func (q *runQueue) parkDetachedPaste(t target) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	session := managedOrigin(m).Session
+	t.session = managedOrigin(m).Session
+	if _, err := q.codexClearing(t.run, t.session, m.LaunchID); err != nil {
+		return false, err
+	}
 	mark := it.Pasted
 	newLaunch := mark.Launch != "" && m.LaunchID != "" && mark.Launch != m.LaunchID
-	newSession := mark.Session != "" && session != "" && mark.Session != session
+	newSession := mark.Session != "" && t.session != "" && mark.Session != t.session
 	if !newLaunch && !newSession {
 		return false, nil
 	}
@@ -162,6 +165,15 @@ func (h *agentHub) refreshRev(run string) (rev string, loading bool) {
 	return rev, loading
 }
 
+// An unbound draft after /clear must wait for the new rollout.
+func (q *runQueue) observablePaste() *queueItem {
+	it := q.pastedHead()
+	if it == nil || it.DeliveryUnknown != "" || it.Native != nil || q.doc.CodexClear != nil {
+		return nil
+	}
+	return it
+}
+
 // pastedSent reports that the pasted head left the input box for the model.
 // An edited submission needs both a user prompt in the transcript and an
 // empty composer. changed says Path or Offset advanced.
@@ -171,8 +183,8 @@ func (h *agentHub) refreshRev(run string) (rev string, loading bool) {
 // refreshRev run outside q.mu so slow files never stall queue operations and
 // s.agents is never locked under q.mu.
 func (q *runQueue) pastedSent(t target) (sent, edited, changed bool, rev string, loading bool) {
-	it := q.pastedHead()
-	if it == nil || it.DeliveryUnknown != "" || it.Native != nil {
+	it := q.observablePaste()
+	if it == nil {
 		return false, false, false, "", false
 	}
 	itemID := it.ID
@@ -191,25 +203,20 @@ func (q *runQueue) pastedSent(t target) (sent, edited, changed bool, rev string,
 		log.Printf("queue %s: pasted message transcript: %v", t.run, err)
 		return false, false, false, "", false
 	}
-	cur := q.pastedHead()
-	if cur == nil || cur.ID != itemID || cur.Pasted == nil || cur.DeliveryUnknown != "" || cur.Native != nil {
+	cur := q.observablePaste()
+	if cur == nil || cur.ID != itemID || *cur.Pasted != mark {
 		return false, false, false, "", false
 	}
-	if cur.Pasted.Path != mark.Path || cur.Pasted.Offset != mark.Offset {
-		return false, false, false, "", false
-	}
-	if scanned.Path != "" && (cur.Pasted.Path != scanned.Path || cur.Pasted.Offset != scanned.Offset) {
-		cur.Pasted.Path, cur.Pasted.Offset, cur.Pasted.Engine = scanned.Path, scanned.Offset, scanned.Engine
-		changed = true
-	}
+	changed = mark.Path != scanned.Path || mark.Offset != scanned.Offset || mark.Session != scanned.Session
+	*cur.Pasted = scanned
 	return seen, anyEdited, changed, rev, loading
 }
 
 // pastedSentLocked performs the same check without releasing q.mu (used only
 // while holding lockSubmit, to preserve q.mu -> lockSubmit lock ordering).
 func (q *runQueue) pastedSentLocked(t target) (sent, edited bool) {
-	it := q.pastedHead()
-	if it == nil || it.DeliveryUnknown != "" || it.Native != nil {
+	it := q.observablePaste()
+	if it == nil {
 		return false, false
 	}
 	m := it.Pasted
@@ -236,11 +243,14 @@ func (q *runQueue) scanPasted(t target, mark pastedMark, text string, inputs []q
 	if mark.Path == "" || mark.Engine == "" {
 		return mark, false, false, nil
 	}
+	if mark.Launch != "" && mark.Session == "" {
+		mark.Session = t.session
+	}
 	var seen, edited bool
 	var next int64
 	var err error
 	if mark.Engine == "codex" {
-		seen, edited, next, err = scanCodexPasted(mark, text, inputs)
+		seen, edited, next, err = scanCodexPasted(&mark, text, inputs)
 	} else {
 		seen, edited, next, err = providers.SawPromptOrAny(mark.Engine, mark.Path, mark.Offset, text)
 	}
@@ -254,7 +264,12 @@ func (q *runQueue) scanPasted(t target, mark pastedMark, text string, inputs []q
 			return mark, false, false, nil
 		}
 	}
-	mark.Offset = next
+	// A pre-cursor native handoff uses the original paste boundary.
+	// Advancing it would give that handoff another echo on every poll.
+	// Codex keeps its incremental read position separately in mark.codex.
+	if mark.Engine != "codex" || len(inputs) == 0 && !seen {
+		mark.Offset = next
+	}
 	return mark, seen, edited, err
 }
 
@@ -791,7 +806,7 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 	var mark *pastedMark
 	if it.Submit {
 		mark = pastedMarkOf(t)
-		if clear := q.doc.CodexClear; clear != nil && clear.Launch == mark.Launch && clear.Session == mark.Session {
+		if q.doc.CodexClear.blocks(mark.Session, mark.Launch) {
 			// The first paste into the fresh composer has no transcript yet.
 			mark.Session, mark.Path, mark.Offset = "", "", 0
 		}
@@ -1039,6 +1054,11 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	var out, edited, loading bool
 	var freshRev string
 	if p := q.pastedHead(); p != nil && p.ID == it.ID {
+		if parked, err := q.syncPastedOwner(&t); err != nil {
+			return false, markNotSent(err)
+		} else if parked {
+			return false, markNotSent(errHeld{detachedQueueHold})
+		}
 		out, edited, _, freshRev, loading = q.pastedSent(t)
 	}
 	if q.interrupting {

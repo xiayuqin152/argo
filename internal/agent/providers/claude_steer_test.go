@@ -144,6 +144,30 @@ func TestCodexSawPrompt(t *testing.T) {
 	}
 }
 
+func TestCodexQueuePrefilterWithLateTypes(t *testing.T) {
+	// A nested field before type prevents leading-type classification. Keep
+	// the prefix until the complete line can rule out a user message.
+	for _, tc := range []struct{ prefix, other, user string }{
+		{
+			`{"type":"response_item","payload":{"content":[`,
+			`{"type":"output_text","text":"result"}],"type":"message","role":"assistant"}}`,
+			`{"type":"input_text","text":"ok"}],"type":"message","role":"user"}}`,
+		},
+		{
+			`{"type":"event_msg","payload":{"type":"item_completed","item":{"content":[`,
+			`],"type":"CommandExecution"}}}`,
+			`{"type":"text","text":"ok"}],"type":"UserMessage"}}}`,
+		},
+	} {
+		if !codexQueueRelevant([]byte(tc.prefix)) || !codexQueueRelevant([]byte(tc.prefix+tc.user+"\n")) {
+			t.Errorf("lost potential user message after %s", tc.prefix)
+		}
+		if codexQueueRelevant([]byte(tc.prefix + tc.other + "\n")) {
+			t.Errorf("unrelated record reached the JSON decoder after %s", tc.prefix)
+		}
+	}
+}
+
 func TestScanPromptBoundedMultiBlockAndSawPromptOrAny(t *testing.T) {
 	t.Parallel()
 	// Multi-block text content joins with "\n" rather than concatenating blocks.

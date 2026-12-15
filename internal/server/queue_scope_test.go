@@ -84,9 +84,27 @@ func TestQueueClearRetainsOwnershipAcrossReloads(t *testing.T) {
 			if err != nil || !res.Delivered || !slices.Equal(handoffs, []string{m.RootSessionID}) || len(writes) != 2 || <-writes != string(bracketedPaste(pending)) || <-writes != "\r" {
 				t.Fatalf("post-clear prompt used the retired thread: delivered=%t native targets=%v PTY writes=%d err=%v", res.Delivered, handoffs, len(writes), err)
 			}
+			appendQueueTranscript(t, m.Transcript, queuePromptRecords(pending, "retired", time.Time{})+queueTurnRecord("task_complete", "retired"))
+			var saved queueDoc
+			if err := store.Read(m.ID, queueFileName, &saved); err != nil {
+				t.Fatal(err)
+			}
+			old, err := s.queue.targetOf(m.ID, terms)
+			if err != nil || !justSubmitted(saved, old, time.Now()) {
+				t.Fatalf("retired thread released the post-clear submit: %v", err)
+			}
 
 			const replacement = "synthetic-replacement"
 			rebindQueueScope(t, s, m, replacement)
+			path := providers.RunTranscript(m)
+			appendQueueTranscript(t, path, queuePromptRecords(pending, "fresh", time.Time{})+queueTurnRecord("task_complete", "retired"))
+			if !justSubmitted(saved, old, time.Now()) {
+				t.Fatal("rebind and unrelated completion released the new submit")
+			}
+			appendQueueTranscript(t, path, queueTurnRecord("task_complete", "fresh"))
+			if justSubmitted(saved, old, time.Now()) {
+				t.Fatal("missed the first completion in the new rollout")
+			}
 			if s.codexSessionCleared(m.ID, replacement, m.LaunchID) {
 				t.Fatal("replacement thread inherited the old clear")
 			}
@@ -102,6 +120,65 @@ func TestQueueClearRetainsOwnershipAcrossReloads(t *testing.T) {
 			var recovered runQueue
 			if err := recovered.load(m.ID); err != nil || len(recovered.doc.Items) != 2 || !recovered.doc.Items[0].nativeAccepted() || recovered.doc.Items[0].Target.Session != m.RootSessionID || recovered.doc.Items[0].Text != "before clear" || !recovered.doc.Items[1].nativeAccepted() || recovered.doc.Items[1].Target.Session != replacement {
 				t.Fatalf("persisted handoffs changed owners: %+v, err=%v", recovered.doc.Items, err)
+			}
+		})
+	}
+}
+
+func TestQueueClearPasteWaitsForNewRollout(t *testing.T) {
+	for _, action := range []string{"poll", "enter", "switch-again"} {
+		t.Run(action, func(t *testing.T) {
+			s, m, terms, writes := queueScopeFixture(t)
+			if _, err := s.Deliver(m.ID, "/clear", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
+				t.Fatal(err)
+			}
+			q, err := s.queue.get(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.queue.release(m.ID, q)
+			draft := queueItem{ID: "fresh", Text: "same", Submit: true}
+			q.mu.Lock()
+			err = q.keepPasted(m.ID, draft, &pastedMark{Launch: m.LaunchID, Engine: "codex"})
+			q.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			appendQueueTranscript(t, m.Transcript, queuePromptRecords(draft.Text, "retired", time.Time{}))
+			if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil || q.doc.PastedOut != nil {
+				t.Fatalf("old rollout confirmed a new draft: n=%d err=%v", n, err)
+			}
+			stale, err := s.queue.targetOf(m.ID, terms)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rebindQueueScope(t, s, m, "new-thread")
+			if action == "switch-again" {
+				if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil {
+					t.Fatal(n, err)
+				}
+				rebindQueueScope(t, s, m, "later-thread")
+			}
+			appendQueueTranscript(t, providers.RunTranscript(m), queuePromptRecords(draft.Text, "fresh", time.Time{}))
+			if action == "enter" {
+				q.mu.Lock()
+				sent, err := s.queue.enterPasted(q, stale, q.doc.Items[0])
+				q.mu.Unlock()
+				if !sent || err != nil {
+					t.Fatalf("manual send missed the new receipt: sent=%v err=%v", sent, err)
+				}
+			} else if n, err := s.queue.deliverReady(m.ID, terms); err != nil || (n == 1) != (action == "poll") {
+				t.Fatalf("poll after rebind: n=%d err=%v", n, err)
+			}
+			if q.doc.CodexClear != nil || len(writes) != 2 {
+				t.Fatalf("stale clear or repeated input: clear=%v writes=%d", q.doc.CodexClear, len(writes))
+			}
+			if action == "switch-again" {
+				if len(q.doc.Items) != 1 || !q.doc.Items[0].Parked || q.doc.Items[0].Pasted.Session != "new-thread" || q.doc.PastedOut != nil {
+					t.Fatal("draft lost its owner after a second rebind")
+				}
+			} else if out := q.doc.PastedOut; out == nil || out.ID != draft.ID || out.Edited {
+				t.Fatalf("missing exact receipt: %+v", out)
 			}
 		})
 	}

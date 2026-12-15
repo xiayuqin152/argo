@@ -19,9 +19,11 @@ import (
 	"errors"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
@@ -46,6 +48,8 @@ type steerMark struct {
 	Path   string    `json:"path"`             // the transcript when it was written
 	Offset int64     `json:"offset"`           // where to read on
 	Seen   bool      `json:"seen,omitempty"`
+
+	ItemKey string `json:"item_key,omitempty"` // Codex record already claimed, including after reload
 }
 
 type steerView struct {
@@ -132,6 +136,19 @@ func (h *queueHub) waitSteerDraft(t target) string {
 	}
 }
 
+// A steer in a cleared composer has no rollout until Codex binds the
+// replacement. Apply the same rule at write time and on later polls.
+func steerTranscript(m model.Manifest, clear *codexClear) string {
+	if m.Profile.Engine != "codex" {
+		return providers.RunTranscript(m)
+	}
+	b := providers.BindExplicit(m)
+	if clear.blocks(b.SessionID, m.LaunchID) {
+		return ""
+	}
+	return b.Transcript
+}
+
 // steer writes it into t's working CLI and remembers where its transcript
 // ends, so a later look can tell when the model got the text; q is locked.
 func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (DeliverResult, error) {
@@ -139,7 +156,7 @@ func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (Deliv
 	if err != nil {
 		return DeliverResult{}, markNotSent(errNoAgent)
 	}
-	path := providers.RunTranscript(m)
+	path := steerTranscript(m, q.doc.CodexClear)
 	var offset int64
 	if st, err := os.Stat(path); err == nil {
 		offset = st.Size()
@@ -190,6 +207,59 @@ func (q *runQueue) steerPending(now time.Time) bool {
 	return false
 }
 
+// Each response belongs to the oldest eligible steer with that text. Codex
+// can also log a UserMessage for it, so keep using only the response for text
+// steers and only the typed UserMessage for an image-only steer.
+func scanCodexSteers(path string, marks []steerMark, pending []int) error {
+	st, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	start := st.Size()
+	for _, i := range pending {
+		if marks[i].Offset > st.Size() {
+			marks[i].Offset = 0
+		}
+		start = min(start, marks[i].Offset)
+	}
+	if start == st.Size() {
+		return nil
+	}
+	items := providers.CodexQueueItems{}
+	for _, m := range marks {
+		if m.Path == path && m.ItemKey != "" {
+			items[m.ItemKey] = true
+		}
+	}
+	left := len(pending)
+	next, err := items.Scan(path, start, func(e providers.CodexQueueEvent) bool {
+		text := e.Kind == "response" && e.Text != ""
+		imageOnly := e.Kind == "prompt" && e.Text == "" && e.Image
+		if !text && !imageOnly {
+			return false
+		}
+		for _, i := range pending {
+			m := &marks[i]
+			if !m.Seen && e.Offset >= m.Offset && strings.TrimSpace(m.Text) == e.Text {
+				m.Seen, m.ItemKey = true, e.ItemKey()
+				left--
+				break
+			}
+		}
+		return left == 0
+	})
+	if err != nil {
+		return err
+	}
+	for _, i := range pending {
+		marks[i].Offset = max(marks[i].Offset, next)
+	}
+	return nil
+}
+
 // seeSteers reads on in the transcripts of run's pending marks and tells the
 // pages when one reached the model.
 func (h *queueHub) seeSteers(run string, terms map[string]ptyd.Info) {
@@ -198,106 +268,84 @@ func (h *queueHub) seeSteers(run string, terms map[string]ptyd.Info) {
 		return
 	}
 	defer h.release(run, q)
-	type steerJob struct {
-		id, text, engine, path string
-		offset                 int64
-	}
 	now := time.Now()
 	q.mu.Lock()
-	var jobs []steerJob
-	for _, m := range q.doc.Steers {
+	before := slices.Clone(q.doc.Steers)
+	clear := q.doc.CodexClear
+	q.mu.Unlock()
+
+	var resolvedPath, resolvedEngine string
+	if slices.ContainsFunc(before, func(m steerMark) bool {
+		return !m.Seen && now.Sub(m.At) < steerWatch && (m.Path == "" || m.Engine != "codex")
+	}) {
+		if manifest, err := store.Manifest(run); err == nil {
+			resolvedPath = steerTranscript(manifest, clear)
+			resolvedEngine = manifest.Profile.Engine
+		}
+	}
+	marks := slices.Clone(before)
+	codex := map[string][]int{}
+	for i := range marks {
+		m := &marks[i]
 		if m.Seen || now.Sub(m.At) >= steerWatch {
 			continue
 		}
-		jobs = append(jobs, steerJob{id: m.ID, text: m.Text, engine: m.Engine, path: m.Path, offset: m.Offset})
-	}
-	q.mu.Unlock()
-	if len(jobs) == 0 {
-		return
-	}
-	var resolvedPath, resolvedEngine string
-	if manifest, err := store.Manifest(run); err == nil {
-		resolvedPath = providers.RunTranscript(manifest)
-		resolvedEngine = manifest.Profile.Engine
-	}
-	type steerOutcome struct {
-		id     string
-		oldP   string
-		oldOff int64
-		path   string
-		offset int64
-		seen   bool
-	}
-	outcomes := make([]steerOutcome, 0, len(jobs))
-	for _, job := range jobs {
-		engine := job.engine
+		engine := m.Engine
 		if engine == "" {
 			engine = resolvedEngine
 		}
 		if engine == "" {
 			engine = "claude"
 		}
-		path, offset := job.path, job.offset
-		if resolvedPath != "" && resolvedPath != path {
-			path = resolvedPath
-			offset = 0
+		// A Codex rollout belongs to one thread. Resolve a missing path
+		// lazily, but never claim a response from a replacement thread.
+		if resolvedPath != "" && m.Path != resolvedPath && (m.Path == "" || engine != "codex") {
+			m.Path, m.Offset = resolvedPath, 0
 		}
-		if path == "" {
+		if m.Path == "" {
 			continue
 		}
-		if offset > 0 {
-			if st, err := os.Stat(path); err == nil && st.Size() < offset {
-				offset = 0
-			}
+		if engine == "codex" {
+			codex[m.Path] = append(codex[m.Path], i)
+			continue
 		}
-		var seen bool
-		var next int64
-		var err error
-		if strings.TrimSpace(job.text) == "" {
-			seen, next, err = providers.SawAnyPrompt(engine, path, offset)
+		if strings.TrimSpace(m.Text) == "" {
+			m.Seen, m.Offset, err = providers.SawAnyPrompt(engine, m.Path, m.Offset)
 		} else {
-			seen, next, err = providers.SawPrompt(engine, path, offset, job.text)
+			m.Seen, m.Offset, err = providers.SawPrompt(engine, m.Path, m.Offset, m.Text)
 		}
 		if err != nil {
 			log.Printf("queue %s: steer transcript: %v", run, err)
-			continue
+			*m = before[i]
 		}
-		outcomes = append(outcomes, steerOutcome{
-			id: job.id, oldP: job.path, oldOff: job.offset,
-			path: path, offset: next, seen: seen,
-		})
 	}
-	if len(outcomes) == 0 {
+	for path, pending := range codex {
+		if err := scanCodexSteers(path, marks, pending); err != nil {
+			log.Printf("queue %s: steer transcript: %v", run, err)
+			for _, i := range pending {
+				marks[i] = before[i]
+			}
+		}
+	}
+	if slices.Equal(before, marks) {
 		return
 	}
 	q.mu.Lock()
-	changed, saw := false, false
-	for _, out := range outcomes {
-		for i := range q.doc.Steers {
-			m := &q.doc.Steers[i]
-			if m.ID != out.id || m.Seen {
-				continue
-			}
-			if m.Path != out.oldP || m.Offset != out.oldOff {
-				if out.seen {
-					m.Seen, changed, saw = true, true, true
-				}
-				break
-			}
-			if m.Path != out.path || m.Offset != out.offset || out.seen {
-				m.Path, m.Offset, m.Seen, changed = out.path, out.offset, out.seen, true
-				saw = saw || out.seen
-			}
-			break
-		}
+	// Each claim depends on the entire pending order. Retry a stale
+	// snapshot next poll rather than applying individual claims twice.
+	if q.doc.CodexClear != clear || !slices.Equal(q.doc.Steers, before) {
+		q.mu.Unlock()
+		return
 	}
-	if changed {
-		if err := q.save(run); err != nil {
-			log.Printf("queue %s: %v", run, err)
-		}
+	q.doc.Steers = marks
+	if err := q.save(run); err != nil {
+		log.Printf("queue %s: %v", run, err)
 	}
 	q.mu.Unlock()
-	if saw {
-		h.changed(run, terms)
+	for i, m := range marks {
+		if m.Seen && !before[i].Seen {
+			h.changed(run, terms)
+			break
+		}
 	}
 }
