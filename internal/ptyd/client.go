@@ -607,14 +607,23 @@ func NotFound(err error) bool {
 
 // List returns every terminal, oldest first.
 func (c *Client) List() ([]Info, error) {
-	terms, _, err := c.ListWithPID()
+	return c.ListContext(context.Background())
+}
+
+// ListContext bounds the whole listing, including the daemon handshake.
+func (c *Client) ListContext(ctx context.Context) ([]Info, error) {
+	terms, _, err := c.listWithPID(ctx)
 	return terms, err
 }
 
 // ListWithPID binds a terminal listing to the ptyd that answered it. A
 // separate Ping could race a restart and misattribute the old terminals.
 func (c *Client) ListWithPID() ([]Info, int, error) {
-	resp, err := c.observe(Request{Op: "list"})
+	return c.listWithPID(context.Background())
+}
+
+func (c *Client) listWithPID(ctx context.Context) ([]Info, int, error) {
+	resp, err := c.observeContext(ctx, Request{Op: "list"})
 	if err != nil {
 		return nil, 0, err
 	}
