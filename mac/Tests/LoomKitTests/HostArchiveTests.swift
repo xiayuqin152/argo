@@ -81,30 +81,104 @@ final class HostArchiveTests: XCTestCase {
         let again = fixture.load()
         XCTAssertEqual(again.hosts.filter(\.isLocal).count, 0, "the stand-in is not saved next to the kept original")
         XCTAssertEqual(again.unreadable.map(\.isLocal), [true])
-        // Once the user deletes the broken entry, the stand-in is saved under the same id.
-        var withStandIn = again.hosts
-        withStandIn.insert(try XCTUnwrap(again.localStandIn()), at: 0)
+        // Delete before the caller has requested a stand-in or saved anything.
         try again.removeUnreadable(at: 0)
-        try again.save(withStandIn)
-        XCTAssertEqual(fixture.load().hosts.filter(\.isLocal).map(\.id), [localID])
-        // A readable local host needs no stand-in.
-        XCTAssertNil(fixture.load().localStandIn())
+        let reloaded = fixture.load()
+        XCTAssertEqual(reloaded.hosts, hosts, "deletion must persist the stand-in without a later save")
+        XCTAssertEqual(reloaded.hosts.filter(\.isLocal).map(\.id), [localID])
+        XCTAssertTrue(reloaded.unreadable.isEmpty)
+        XCTAssertNil(reloaded.localStandIn())
+    }
+
+    func testDeletingLocalWithInvalidIDKeepsItsGeneratedStandIn() throws {
+        let fixture = try ArchiveFixture()
+        let broken = Data(#"[{"id":"bad","runtime":"local"},{"id":"bad","name":"other"}]"#.utf8)
+        fixture.defaults.set(broken, forKey: "loom.hosts")
+        let archive = fixture.load()
+        let local = try XCTUnwrap(archive.localStandIn())
+        try archive.removeUnreadable(at: 0)
+
+        let reloaded = fixture.load()
+        XCTAssertEqual(reloaded.hosts, [local])
+        XCTAssertEqual(reloaded.unreadable.map(\.name), ["other"])
+    }
+
+    func testDeletingUnreadableEntriesKeepsCurrentLocalPortAndSingleIdentity() throws {
+        let fixture = try ArchiveFixture()
+        let broken = Data(#"[{"id":"bad","name":"remote"},{"id":"bad","runtime":"local"}]"#.utf8)
+        fixture.defaults.set(broken, forKey: "loom.hosts")
+        let archive = fixture.load()
+        var local = try XCTUnwrap(archive.localStandIn())
+        local.localPort = 34567
+        try archive.save([local])
+
+        try archive.removeUnreadable(at: 0)
+        let kept = fixture.load()
+        XCTAssertTrue(kept.hosts.isEmpty, "the stand-in stays out of the list until the local entry is deleted")
+        XCTAssertEqual(kept.unreadable.map(\.isLocal), [true])
+        try archive.removeUnreadable(at: 0)
+        XCTAssertEqual(archive.hosts, [local])
+        XCTAssertEqual(fixture.load().hosts, [local])
+    }
+
+    func testResetKeepsRunningLocalAndItsWorkspace() throws {
+        let fixture = try ArchiveFixture()
+        let original = Data("[{".utf8)
+        fixture.defaults.set(original, forKey: "loom.hosts")
+        let archive = fixture.load()
+        var running = archive.hosts
+        let local = LocalHostIdentity.ensureLocal(in: &running).host
+        running[0].localPort = 34567
+        let layouts = HostLayoutStore(directory: fixture.root.appendingPathComponent("Layouts"))
+        let ui: [String: Any] = ["ctx": "root:/project", "contexts": [String: Any]()]
+        XCTAssertTrue(layouts.save(hostID: local.id, snapshot: [
+            "version": HostLayoutStore.version, "hostID": local.id.uuidString.lowercased(),
+            "savedAt": 1, "lastWs": "w1", "workspaces": ["w1": ["savedAt": 1, "ui": ui]],
+        ]))
+
+        let backup = try archive.backupAndReset(keepingLocalFrom: running)
+        XCTAssertEqual(try Data(contentsOf: backup), original)
+        XCTAssertFalse(archive.listUnreadable)
+        XCTAssertNil(archive.loadError)
+        var restored = archive.hosts
+        let current = LocalHostIdentity.ensureLocal(in: &restored)
+        XCTAssertEqual(current.host.id, local.id, "reset must reuse the running local UUID")
+        XCTAssertFalse(current.created)
+        XCTAssertEqual(restored, running)
+        XCTAssertEqual(fixture.load().hosts, running)
+        XCTAssertEqual(layouts.record(hostID: current.host.id)?["lastWs"] as? String, "w1")
     }
 
     /// A list written by a newer Argo (higher version) opens read-only and is never rewritten.
     func testNewerListVersionOpensReadOnly() throws {
         let fixture = try ArchiveFixture()
         let host = try JSONSerialization.jsonObject(with: JSONEncoder().encode(try remoteHost()))
-        let original = try JSONSerialization.data(withJSONObject: [host])
-        fixture.defaults.set(original, forKey: "loom.hosts")
         fixture.defaults.set(HostArchive.version + 1, forKey: "loom.hosts.version")
+        for (root, count) in [([host], 1), (["hosts": [host]], 0)] as [(Any, Int)] {
+            let original = try JSONSerialization.data(withJSONObject: root)
+            fixture.defaults.set(original, forKey: "loom.hosts")
+            let archive = fixture.load()
+            XCTAssertEqual(archive.hosts.count, count, "what this version understands is still usable")
+            let error = try XCTUnwrap(archive.loadError)
+            XCTAssertTrue(error.contains("更新版本的 Argo"), error)
+            XCTAssertFalse(archive.listUnreadable, "an unknown newer format must not offer reset")
+            XCTAssertThrowsError(try archive.save(archive.hosts))
+            XCTAssertThrowsError(try archive.backupAndReset(keepingLocalFrom: [.local()]))
+            XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), original)
+            XCTAssertEqual(fixture.defaults.integer(forKey: "loom.hosts.version"), HostArchive.version + 1)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.backupDirectory.path))
+    }
+
+    func testResetCannotReportABackupIfTheOriginalDisappeared() throws {
+        let fixture = try ArchiveFixture()
+        fixture.defaults.set(Data("[{".utf8), forKey: "loom.hosts")
         let archive = fixture.load()
-        XCTAssertEqual(archive.hosts.count, 1, "what this version understands is still usable")
-        let error = try XCTUnwrap(archive.loadError)
-        XCTAssertTrue(error.contains("更新版本的 Argo"), error)
-        XCTAssertThrowsError(try archive.save(archive.hosts))
-        XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), original)
-        XCTAssertEqual(fixture.defaults.integer(forKey: "loom.hosts.version"), HostArchive.version + 1)
+        fixture.defaults.removeObject(forKey: "loom.hosts")
+        XCTAssertThrowsError(try archive.backupAndReset(keepingLocalFrom: [.local()]))
+        XCTAssertTrue(archive.listUnreadable)
+        XCTAssertNotNil(archive.loadError)
+        XCTAssertNil(fixture.defaults.object(forKey: "loom.hosts"))
     }
 
     /// A record that is not a list at all: kept untouched and read-only until
@@ -176,9 +250,10 @@ final class HostArchiveTests: XCTestCase {
             let original = Data("[{".utf8)
             fixture.defaults.set(original, forKey: "loom.hosts")
             let archive = fixture.load()
-            XCTAssertThrowsError(try archive.backupAndReset()) {
+            XCTAssertThrowsError(try archive.backupAndReset(keepingLocalFrom: [.local()])) {
                 XCTAssertTrue($0.localizedDescription.contains(fixture.backupDirectory.path), $0.localizedDescription)
             }
+            XCTAssertTrue(archive.listUnreadable)
             XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), original)
             XCTAssertThrowsError(try archive.save([try remoteHost()]))
             XCTAssertEqual(fixture.defaults.data(forKey: "loom.hosts"), original)

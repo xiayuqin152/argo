@@ -212,6 +212,22 @@ public struct LoomdStatus: Decodable, Sendable, Equatable {
               let commit = serve.commit, !commit.isEmpty else { return false }
         return serve.bound == "127.0.0.1:\(port)"
     }
+
+    private var verifiedSupervisorIdentity: (pid: Int, start: String)? {
+        guard let supervisor, supervisor.running == true, supervisor.verified == true,
+              let pid = supervisor.pid, pid > 0,
+              let start = supervisor.start, !start.isEmpty else { return nil }
+        return (pid, start)
+    }
+
+    /// Called with a verified listener. Matching the requested port alone
+    /// does not establish that the original supervisor brought it back.
+    fileprivate func recoveredFrom(_ previous: LoomdStatus) -> Bool {
+        guard let gone = previous.serve, gone.reason == "process_gone", gone.mode == "local",
+              gone.port == serve?.port, let original = previous.verifiedSupervisorIdentity,
+              let current = verifiedSupervisorIdentity else { return false }
+        return current == original
+    }
 }
 
 public struct LocalRuntimeCommandResult: Sendable, Equatable {
@@ -448,78 +464,59 @@ public actor LocalRuntimeStarter {
         try paths.ensure(fileManager: .default)
         let env = paths.environment(base: baseEnvironment)
         progress?("正在检查本地运行组件…")
-        var status: LoomdStatus
-        if FileManager.default.fileExists(atPath: paths.link.path) {
-            async let installedVersion = self.linkVersionOptional(environment: env)
-            async let prefetchedStatus = self.readStatusResult(environment: env)
-            let (version, prefetched) = await (installedVersion, prefetchedStatus)
-            try Task.checkCancellation()
-            if let version, linkMatchesBundle(version) {
-                status = try prefetched.get()
-            } else {
-                try await installLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
-                status = try await readStatus(environment: env)
-            }
-        } else {
-            try await installLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
-            status = try await readStatus(environment: env)
-        }
-
-        if status.verifiedLocal {
+        let status = try await prepareLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
+        let wasRunning = status.verifiedLocal
+        if wasRunning {
             if versionMatches(status) {
-                return try await endpoint(status, environment: env)
+                return try await Self.endpoint(status, paths: paths, healthProbe: healthProbe)
             }
-            progress?("正在升级本地运行环境…")
-            let existingPort = status.serve?.port.flatMap { (1...65535).contains($0) ? $0 : nil }
-            let reservedExisting = existingPort.map { portReserver($0) } ?? false
-            try await stop(environment: env)
-            var port: Int
-            if reservedExisting, let existingPort {
-                port = existingPort
-            } else {
-                port = portChooser(existingPort ?? preferredPort)
-                if excludedPorts.contains(port) {
-                    port = Ports.pick(excluding: excludedPorts + ((existingPort ?? preferredPort).map { [$0] } ?? []))
-                }
-            }
-            guard (1...65535).contains(port) else {
-                throw LocalRuntimeError.path("没有可用的本地回环端口")
-            }
-            try await startDaemon(port: port, environment: env,
-                                  resolveStartEnvironment: resolveStartEnvironment,
-                                  progress: progress)
-            status = try await waitForStatus(port: port, environment: env)
-            return try await endpoint(status, environment: env)
+        } else if let refusal = Self.launchRefusal(status.serve) {
+            throw refusal
         }
 
-        guard let serve = status.serve else {
-            return try await startFresh(preferredPort: preferredPort, forcePort: false,
-                                        environment: env,
-                                        resolveStartEnvironment: resolveStartEnvironment,
-                                        progress: progress)
+        let preferred = status.serve?.port ?? preferredPort
+        let supervised = status.serve != nil && status.supervisor?.running == true
+        let existingPort = (wasRunning || supervised) ? preferred : nil
+        let reserved = existingPort.map(portReserver) ?? false
+
+        func stopForUpgrade() async throws -> Int {
+            progress?("正在升级本地运行环境…")
+            try await stop(environment: env)
+            return try choosePort(preferred: preferred, forced: reserved ? existingPort : nil)
         }
-        if serve.verified == true, serve.mode != "local" {
-            throw LocalRuntimeError.wrongMode("检测到非本地模式的 Argo（端口 \(serve.port.map(String.init) ?? "未知")）；拒绝把它当作 Argo 本地运行时，也不会发送访问口令。")
+
+        var port: Int
+        if wasRunning {
+            port = try await stopForUpgrade()
+        } else {
+            // A live supervisor keeps its port until stopped, even on a reservation conflict.
+            port = try choosePort(preferred: preferred, forced: existingPort)
         }
-        if serve.verified == false {
-            let reason = serve.reason ?? ""
-            if reason.isEmpty || reason == "process_gone" {
-                return try await startFresh(preferredPort: serve.port ?? preferredPort,
-                                            forcePort: status.supervisor?.running == true,
-                                            environment: env,
-                                            resolveStartEnvironment: resolveStartEnvironment,
-                                            progress: progress)
-            }
-            throw LocalRuntimeError.unknownOwner("本地 Argo 状态无法验证（\(reason)）；拒绝探测口令、结束未知进程或回退到远程。请检查后重试。")
+        let daemonEnv: [String: String]
+        if let resolveStartEnvironment {
+            daemonEnv = paths.environment(base: await resolveStartEnvironment())
+        } else {
+            daemonEnv = env
         }
-        if serve.running != true {
-            return try await startFresh(preferredPort: serve.port ?? preferredPort,
-                                        forcePort: status.supervisor?.running == true,
-                                        environment: env,
-                                        resolveStartEnvironment: resolveStartEnvironment,
-                                        progress: progress)
+        func launch(_ port: Int) async throws -> LoomdStatus {
+            try await startDaemon(port: port, environment: daemonEnv, progress: progress)
+            return try await waitForStatus(port: port, environment: env)
         }
-        throw LocalRuntimeError.unknownOwner("本地 Argo 状态不完整；拒绝复用未知监听者。")
+
+        var running = try await launch(port)
+        // --daemon can succeed by waiting for the old supervisor's binary.
+        // Give that recovered serve the same single upgrade as a live one.
+        if !wasRunning, running.recoveredFrom(status), !versionMatches(running) {
+            port = try await stopForUpgrade()
+            running = try await launch(port)
+        }
+        guard versionMatches(running) else {
+            let serve = running.serve
+            let actual = "\(serve?.version ?? "")（commit \(serve?.commit ?? "")，build \(serve?.build ?? 0)）"
+            let target = "\(bundle.version ?? "")（commit \(bundle.commit ?? "")，build \(bundle.buildNumber)）"
+            throw LocalRuntimeError.invalidStatus("本地 Argo 在端口 \(port) 运行 \(actual)，目标版本为 \(target)。")
+        }
+        return try await Self.endpoint(running, paths: paths, healthProbe: healthProbe)
     }
 
     /// Used only by the supported local upgrade/integration path. It never
@@ -615,21 +612,15 @@ public actor LocalRuntimeStarter {
             return .needsStart(likelyNeedsDaemonStart: true)
         }
         let env = paths.environment(base: baseEnvironment)
-        async let installedVersion = Self.linkVersionOptional(paths: paths, runner: runner, environment: env)
-        async let statusResult = Self.readStatusOptional(paths: paths, runner: runner, environment: env)
-        let (version, status) = await (installedVersion, statusResult)
-        guard !Task.isCancelled else {
-            return .needsStart(likelyNeedsDaemonStart: false)
-        }
-        let linkMatches = version.map { Self.linkMatchesBundle($0, bundle: bundle) } ?? false
-        guard let status else {
+        let installed = await inspectLink(paths: paths, bundle: bundle, runner: runner, environment: env)
+        guard !Task.isCancelled, let status = try? installed.status.get() else {
             return .needsStart(likelyNeedsDaemonStart: false)
         }
         if status.verifiedLocal {
             if !Self.versionMatches(status, bundle: bundle) {
                 return .needsStart(likelyNeedsDaemonStart: true)
             }
-            if !linkMatches {
+            if !installed.matches {
                 return .needsStart(likelyNeedsDaemonStart: false)
             }
             if let ep = try? await Self.endpoint(status, paths: paths, healthProbe: healthProbe) {
@@ -637,26 +628,38 @@ public actor LocalRuntimeStarter {
             }
             return .needsStart(likelyNeedsDaemonStart: false)
         }
-        guard let serve = status.serve else {
-            return .needsStart(likelyNeedsDaemonStart: true)
-        }
-        if serve.verified == true, serve.mode != "local" {
-            return .needsStart(likelyNeedsDaemonStart: false)
-        }
-        if serve.verified == false {
-            let reason = serve.reason ?? ""
-            if reason.isEmpty || reason == "process_gone" {
-                return .needsStart(likelyNeedsDaemonStart: true)
-            }
-            return .needsStart(likelyNeedsDaemonStart: false)
-        }
-        if serve.running != true {
-            return .needsStart(likelyNeedsDaemonStart: true)
-        }
-        return .needsStart(likelyNeedsDaemonStart: false)
+        return .needsStart(likelyNeedsDaemonStart: launchRefusal(status.serve) == nil)
     }
 
     // MARK: internals
+
+    /// Shared by startup and prewarm when there is no verified local listener.
+    private static func launchRefusal(_ serve: LoomdStatus.Serve?) -> LocalRuntimeError? {
+        guard let serve else { return nil }
+        if serve.verified == true, serve.mode != "local" {
+            return .wrongMode("检测到非本地模式的 Argo（端口 \(serve.port.map(String.init) ?? "未知")）；拒绝把它当作 Argo 本地运行时，也不会发送访问口令。")
+        }
+        if serve.verified == false {
+            if let reason = serve.reason, !reason.isEmpty, reason != "process_gone" {
+                return .unknownOwner("本地 Argo 状态无法验证（\(reason)）；拒绝探测口令、结束未知进程或回退到远程。请检查后重试。")
+            }
+        } else if serve.running == true {
+            return .unknownOwner("本地 Argo 状态不完整；拒绝复用未知监听者。")
+        }
+        return nil
+    }
+
+    private func prepareLink(environment: [String: String],
+                             confirmUpgrade: (@Sendable (String) async -> Bool)?,
+                             progress: (@Sendable (String) -> Void)?) async throws -> LoomdStatus {
+        if FileManager.default.fileExists(atPath: paths.link.path) {
+            let installed = await Self.inspectLink(paths: paths, bundle: bundle, runner: runner, environment: environment)
+            try Task.checkCancellation()
+            if installed.matches { return try installed.status.get() }
+        }
+        try await installLink(environment: environment, confirmUpgrade: confirmUpgrade, progress: progress)
+        return try await readStatus(environment: environment)
+    }
 
     private struct InstallPreflightReply: Decodable {
         let ok: Bool?
@@ -666,10 +669,6 @@ public actor LocalRuntimeStarter {
         let confirm: String?
     }
 
-    private func linkMatchesBundle(_ version: LoomdVersion) -> Bool {
-        Self.linkMatchesBundle(version, bundle: bundle)
-    }
-
     private static func linkMatchesBundle(_ version: LoomdVersion, bundle: LocalRuntimeBundle) -> Bool {
         version.version == bundle.version
             && version.commit == bundle.commit
@@ -677,28 +676,20 @@ public actor LocalRuntimeStarter {
             && version.buildNumber == bundle.buildNumber
     }
 
-    private func linkVersionOptional(environment: [String: String]) async -> LoomdVersion? {
-        await Self.linkVersionOptional(paths: paths, runner: runner, environment: environment)
-    }
-
-    private static func linkVersionOptional(paths: LocalRuntimePaths,
-                                            runner: any LocalRuntimeCommandRunning,
-                                            environment: [String: String]) async -> LoomdVersion? {
-        try? await linkVersion(paths: paths, runner: runner, environment: environment)
-    }
-
-    private func readStatusResult(environment: [String: String]) async -> Result<LoomdStatus, Error> {
+    /// Inspect both in parallel. A status error from the current link must
+    /// surface on start; after an install we read status from the new link.
+    private static func inspectLink(paths: LocalRuntimePaths, bundle: LocalRuntimeBundle,
+                                    runner: any LocalRuntimeCommandRunning, environment: [String: String])
+        async -> (matches: Bool, status: Result<LoomdStatus, Error>) {
+        async let version = try? linkVersion(paths: paths, runner: runner, environment: environment)
+        let status: Result<LoomdStatus, Error>
         do {
-            return .success(try await readStatus(environment: environment))
+            status = .success(try await readStatus(paths: paths, runner: runner, environment: environment))
         } catch {
-            return .failure(error)
+            status = .failure(error)
         }
-    }
-
-    private static func readStatusOptional(paths: LocalRuntimePaths,
-                                           runner: any LocalRuntimeCommandRunning,
-                                           environment: [String: String]) async -> LoomdStatus? {
-        try? await readStatus(paths: paths, runner: runner, environment: environment)
+        let matches = await version.map { linkMatchesBundle($0, bundle: bundle) } ?? false
+        return (matches, status)
     }
 
     private func installLink(environment: [String: String],
@@ -764,10 +755,6 @@ public actor LocalRuntimeStarter {
                                               stderr: lastErrorText ?? lastResult.stderr)
     }
 
-    private func linkVersion(environment: [String: String]) async throws -> LoomdVersion {
-        try await Self.linkVersion(paths: paths, runner: runner, environment: environment)
-    }
-
     private static func linkVersion(paths: LocalRuntimePaths,
                                     runner: any LocalRuntimeCommandRunning,
                                     environment: [String: String]) async throws -> LoomdVersion {
@@ -779,45 +766,29 @@ public actor LocalRuntimeStarter {
         return version
     }
 
-    private func startFresh(preferredPort: Int?, forcePort: Bool = false,
-                            environment: [String: String],
-                            resolveStartEnvironment: (@Sendable () async -> [String: String])?,
-                            progress: (@Sendable (String) -> Void)?) async throws -> LocalRuntimeEndpoint {
-        let forced = forcePort ? preferredPort : nil
+    private func choosePort(preferred: Int?, forced: Int?) throws -> Int {
         var port: Int
         if let forced {
-            _ = portReserver(forced)
             port = forced
         } else {
-            port = portChooser(preferredPort)
+            port = portChooser(preferred)
             if excludedPorts.contains(port) {
-                port = Ports.pick(excluding: excludedPorts + (preferredPort.map { [$0] } ?? []))
+                port = Ports.pick(excluding: excludedPorts + (preferred.map { [$0] } ?? []))
             }
         }
         guard (1...65535).contains(port) else {
             throw LocalRuntimeError.path("没有可用的本地回环端口")
         }
-        try await startDaemon(port: port, environment: environment,
-                              resolveStartEnvironment: resolveStartEnvironment,
-                              progress: progress)
-        let status = try await waitForStatus(port: port, environment: environment)
-        return try await endpoint(status, environment: environment)
+        return port
     }
 
     private func startDaemon(port: Int, environment: [String: String],
-                             resolveStartEnvironment: (@Sendable () async -> [String: String])?,
                              progress: (@Sendable (String) -> Void)?) async throws {
-        let daemonEnv: [String: String]
-        if let resolveStartEnvironment {
-            daemonEnv = paths.environment(base: await resolveStartEnvironment())
-        } else {
-            daemonEnv = environment
-        }
         progress?("正在启动本地运行环境（端口 \(port)）…")
         let result = try await run(paths.link,
                                    ["serve", "--local", "--daemon", "--port", String(port),
                                     "--link", paths.link.path],
-                                   daemonEnv, timeout: commandTimeout)
+                                   environment, timeout: commandTimeout)
         guard result.exitCode == 0 else {
             throw LocalRuntimeError.commandFailed(command: "argo serve --local --daemon",
                                                   status: result.exitCode, stderr: result.stderr)
@@ -875,10 +846,6 @@ public actor LocalRuntimeStarter {
             throw LocalRuntimeError.invalidStatus("argo status schema 不是 1")
         }
         return status
-    }
-
-    private func endpoint(_ status: LoomdStatus, environment: [String: String]) async throws -> LocalRuntimeEndpoint {
-        try await Self.endpoint(status, paths: paths, healthProbe: healthProbe)
     }
 
     private static func endpoint(_ status: LoomdStatus, paths: LocalRuntimePaths,

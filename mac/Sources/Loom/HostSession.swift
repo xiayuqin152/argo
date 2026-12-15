@@ -793,6 +793,9 @@ final class HostSession {
     }
 
     private func bindLocalDependents(_ endpoint: LocalRuntimeEndpoint) {
+        if let identity = localConnection.identity {
+            core.browserRecovery.bindVerifiedLocalRuntime(identity)
+        }
         FileTransferCenter.shared.connect(hostID, port: endpoint.port, token: endpoint.token,
                                           supported: endpoint.health.has("files.transfer"))
         MacCapCenter.shared.connect(host: host, port: endpoint.port, token: endpoint.token,

@@ -685,7 +685,7 @@ final class BrowserReconnectPolicyTests: XCTestCase {
         XCTAssertEqual(p.transportClosed(code: 4000), .stopped, "replacement is always terminal")
     }
 
-    func testOnlyStableLinkOrManualRetryResetsTheBudgets() {
+    func testStableLinkResetsFailuresAndManualRetryRevivesExhaustion() {
         let p = BrowserReconnectPolicy(queue: DispatchQueue(label: "browser-reset"))
         _ = p.transportClosed(code: nil)
         _ = p.transportClosed(code: nil)
@@ -697,7 +697,7 @@ final class BrowserReconnectPolicyTests: XCTestCase {
         XCTAssertTrue(p.isExhausted)
         p.stop()
         p.stableLink()
-        XCTAssertTrue(p.isExhausted, "replacing the transport or a stale ready timer cannot revive exhaustion")
+        XCTAssertTrue(p.isExhausted, "socket teardown and a stale ready timer cannot revive exhaustion")
         XCTAssertEqual(p.failureCount, 3)
         p.manualRetry()
         XCTAssertFalse(p.isExhausted)

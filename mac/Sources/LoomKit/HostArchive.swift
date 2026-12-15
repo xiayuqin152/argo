@@ -58,14 +58,18 @@ public final class HostArchive {
         }
         let entries: [Any]
         let stored = defaults.integer(forKey: key + ".version")
+        let newerVersionError = stored > Self.version
+            ? "远程列表由更新版本的 Argo 保存（版本 \(stored)），本版本只读打开；升级 Argo 后才能修改远程"
+            : nil
         do {
             guard let data = value as? Data else { throw LoomError.message("记录不是 Data 类型") }
             let root = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
             guard let list = root as? [Any] else { throw LoomError.message("不是远程列表") }
             entries = list
         } catch {
-            loadError = "远程列表记录读不懂（\(Self.decodeReason(error))），已原样保留，暂时不能保存远程；在「连接」里可以「备份并重置」"
-            listUnreadable = true
+            // A newer format may no longer be an array. It remains read-only.
+            loadError = newerVersionError ?? "远程列表记录读不懂（\(Self.decodeReason(error))），已原样保留，暂时不能保存远程；在「连接」里可以「备份并重置」"
+            listUnreadable = newerVersionError == nil
             recoveryNotice = nil
             return
         }
@@ -78,9 +82,7 @@ public final class HostArchive {
                 unreadable.append(Self.describe(entry, error))
             }
         }
-        loadError = stored > Self.version
-            ? "远程列表由更新版本的 Argo 保存（版本 \(stored)），本版本只读打开；升级 Argo 后才能修改远程"
-            : nil
+        loadError = newerVersionError
         recoveryNotice = unreadable.isEmpty ? nil
             : "\(unreadable.count) 台远程记录读不懂，已原样保留，其余远程照常可用（在「连接」里查看）"
     }
@@ -106,20 +108,30 @@ public final class HostArchive {
         try requireWritable()
         let keptLocal = unreadable.contains(where: \.isLocal)
         let written = hosts.filter { !(keptLocal && $0.isLocal && $0.id == standInID) }
-        let encoded = try written.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
-        let data = try JSONSerialization.data(withJSONObject: encoded + kept, options: [.sortedKeys])
+        try write(written, preserving: kept)
+        self.hosts = hosts
+    }
+
+    private func write(_ hosts: [LoomHost], preserving entries: [Any]) throws {
+        let encoded = try hosts.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
+        let data = try JSONSerialization.data(withJSONObject: encoded + entries, options: [.sortedKeys])
         defaults.set(data, forKey: key)
         defaults.set(Self.version, forKey: versionKey)
-        self.hosts = hosts
     }
 
     /// The user removes one unreadable entry from 「连接」.
     public func removeUnreadable(at index: Int) throws {
         try requireWritable()
         guard kept.indices.contains(index) else { return }
+        // Resolve the stand-in while the original id is still available.
+        // A previous save may already have recorded it with a new port.
+        var updated = hosts
+        if unreadable[index].isLocal, let standIn = localStandIn() {
+            updated.insert(standIn, at: 0)
+        }
         let entry = kept.remove(at: index)
         let note = unreadable.remove(at: index)
-        do { try save(hosts) } catch {
+        do { try save(updated) } catch {
             kept.insert(entry, at: index)
             unreadable.insert(note, at: index)
             throw error
@@ -127,17 +139,25 @@ public final class HostArchive {
     }
 
     /// 「备份并重置」 for a record that is not a list: the original goes to a
-    /// private backup file first; without a backup nothing is removed.
+    /// private backup file first. Keep the local host already running against
+    /// this read-only archive so its session and layout keep the same UUID.
     @discardableResult
-    public func backupAndReset() throws -> URL {
-        guard let value = defaults.object(forKey: key) else { return backupDirectory }
+    public func backupAndReset(keepingLocalFrom currentHosts: [LoomHost] = []) throws -> URL {
+        guard listUnreadable, let value = defaults.object(forKey: key) else {
+            throw LoomError.message("没有可备份并重置的损坏远程列表。")
+        }
         let url: URL
         do { url = try Self.backup(value, in: backupDirectory) } catch {
             throw LoomError.message("备份远程列表到 \(backupDirectory.path) 失败：\(error.localizedDescription)。原记录保持不变。")
         }
-        defaults.removeObject(forKey: key)
-        defaults.removeObject(forKey: versionKey)
-        hosts = []
+        if let local = LocalHostIdentity.local(in: currentHosts) {
+            try write([local], preserving: [])
+            hosts = [local]
+        } else {
+            defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: versionKey)
+            hosts = []
+        }
         kept = []
         unreadable = []
         loadError = nil
