@@ -9,8 +9,8 @@ import { Terminal } from '../../vendor/xterm/xterm.mjs';
 import { TermPool } from '../../js/termpool.js';
 
 const source = await fs.readFile(new URL('../../vendor/xterm/addon-webgl.mjs', import.meta.url), 'utf8');
-const { TextureAtlas, AtlasPage, GlyphRenderer, WebglRenderer, WebglModel, WorkCell, atlasCache, atlasConfig } = await import('data:text/javascript;base64,' +
-  Buffer.from(source + '\nexport {ae as TextureAtlas,ot as AtlasPage,Kt as GlyphRenderer,ui as WebglRenderer,Vt as WebglModel,at as WorkCell,le as atlasCache,On as atlasConfig};').toString('base64'));
+const { TextureAtlas, AtlasPage, GlyphRenderer, WebglRenderer, WebglModel, WorkCell, atlasCache, atlasConfig, releaseAtlas, acquireAtlas } = await import('data:text/javascript;base64,' +
+  Buffer.from(source + '\nexport {ae as TextureAtlas,ot as AtlasPage,Kt as GlyphRenderer,ui as WebglRenderer,Vt as WebglModel,at as WorkCell,le as atlasCache,On as atlasConfig,Ai as releaseAtlas,Nt as acquireAtlas};').toString('base64'));
 
 function fixture({ bind = true } = {}) {
   const document = { createElement: () => ({ width: 0, height: 0,
@@ -80,6 +80,44 @@ test('repeated atlas binding preserves uploads and still notices a changed page'
   atlas.pages[5].version++;
   glyph.setAtlas(atlas); render();
   assert.deepEqual(calls, [5], 'page contents remain independently versioned');
+});
+
+test('the shared glyph canvas cannot hold a closed terminal or disconnect a live owner', (t) => {
+  const first = { element: {} }, second = { element: {} }, third = { element: {} };
+  const canvas = { parentElement: second.element, remove() { this.parentElement = null; } };
+  let disposed = 0;
+  const atlas = { _tmpCanvas: canvas, dispose() { disposed++; } };
+  const entry = { atlas, ownedBy: [first, second, third] };
+  atlasCache.push(entry);
+  t.after(() => { if (atlasCache.includes(entry)) atlasCache.splice(atlasCache.indexOf(entry), 1); });
+  releaseAtlas(first);
+  assert.equal(canvas.parentElement, second.element);
+  releaseAtlas(second);
+  assert.equal(canvas.parentElement, null);
+  assert.deepEqual(entry.ownedBy, [third]);
+  assert.equal(disposed, 0);
+  releaseAtlas(third);
+  assert.equal(disposed, 1);
+  assert.ok(!atlasCache.includes(entry));
+});
+
+test('a terminal changing cell size releases its old atlas canvas', (t) => {
+  const term = new Terminal();
+  const owner = { element: {} }, peer = { element: {} };
+  const options = term._core.optionsService.rawOptions;
+  const colors = { foreground: { rgba: 0xffffffff }, background: { rgba: 0x000000ff },
+    ansi: Array.from({ length: 256 }, (_, rgba) => ({ rgba })) };
+  const entry = (width, ownedBy) => ({
+    config: atlasConfig(width, 16, width, 16, options, colors, 1, 4096), ownedBy,
+    atlas: { _tmpCanvas: { parentElement: owner.element, remove() { this.parentElement = null; } } },
+  });
+  const old = entry(8, [owner, peer]), next = entry(9, [peer]);
+  atlasCache.push(old, next);
+  t.after(() => { atlasCache.splice(atlasCache.indexOf(old), 2); term.dispose(); });
+  assert.equal(acquireAtlas(owner, options, colors, 9, 16, 9, 16, 1, 4096), next.atlas);
+  assert.equal(old.atlas._tmpCanvas.parentElement, null);
+  assert.deepEqual(old.ownedBy, [peer]);
+  assert.deepEqual(next.ownedBy, [peer, owner]);
 });
 
 test('clearing a shared atlas resets every owner and all page allocation metadata', t => {

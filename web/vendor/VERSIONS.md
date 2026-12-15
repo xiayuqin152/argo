@@ -59,6 +59,11 @@ existing full-refresh-on-reveal path. These cases and the same-cell-count grid
 resize are covered by `web/dev/test/xterm-atlas-texture.test.mjs` without a
 browser or GPU.
 
+When a terminal closes or switches to a different atlas, the cache detaches
+the scratch canvas if it still belongs to that terminal's DOM. The next glyph
+can reattach it to another owner. This keeps the shared atlas from retaining
+the previous terminal, its event handlers and its scrollback.
+
 `WebglRenderer`'s constructor also registers `_renderLayers`/`_canvas`/atlas
 disposal before appending `_canvas` and wraps `_initializeWebGLState()` in
 `try { ... } catch (h) { this.dispose(); throw h; }`, so a failed WebGL
