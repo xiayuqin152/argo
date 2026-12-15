@@ -429,7 +429,7 @@ func (r *SessionReader) record(record map[string]any, wantCommands bool) (entrie
 		if strings.TrimSpace(e.Text) == "" {
 			continue
 		}
-		if e.Role == "user" && !persona && (isHarnessInjectedUserText(e.Text) || strings.HasPrefix(strings.TrimSpace(e.Text), "# AGENTS.md")) {
+		if e.Role == "user" && !persona && isHarnessInjectedUserText(e.Text) {
 			continue
 		}
 		entries = append(entries, e)

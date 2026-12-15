@@ -204,6 +204,66 @@ func TestBoundedAndLegacyChatMatchForPersonaAndQueuedCommands(t *testing.T) {
 	}
 }
 
+func TestPersonaStopSeparatesAnswersWithoutAddingAPrompt(t *testing.T) {
+	const sid = "5f0c6a7e-0000-4000-8000-000000000c09"
+	const at = "2026-11-29T10:00:03Z"
+	const label = "在手机上点了停止"
+	for _, stop := range []string{
+		personaUserLine(t, "stop", sid, "/w", at, "", testPersonaStop, false),
+		personaQueuedNativeLine(t, "stop", sid, "/w", at, testPersonaZhHead, testPersonaStop),
+	} {
+		path := filepath.Join(t.TempDir(), sid+".jsonl")
+		writeFile(t, path,
+			personaUserLine(t, "first", sid, "/w", "2026-11-29T10:00:01Z", "", "# AGENTS.md 编辑指南", false)+
+				claudeJSONL(t, claudeRecord("assistant", "首答", "2026-11-29T10:00:02Z"))+stop+
+				claudeJSONL(t, claudeRecord("assistant", "停止回执", "2026-11-29T10:00:04Z"), claudeRecord("user", label, "2026-11-29T10:00:05Z")))
+		turns, _, err := ReadChatUserTurns(context.Background(), "claude", path)
+		if err != nil || len(turns) != 2 || turns[0].Text != "# AGENTS.md 编辑指南" || turns[0].Answer != "首答" || turns[1].Text != label {
+			t.Fatalf("prompt/answer boundary: %+v, err=%v", turns, err)
+		}
+	}
+}
+
+func TestClaudePromptsAfterFirstReply(t *testing.T) {
+	t.Parallel()
+	longPrompt := strings.Repeat("p", 4096)
+	marshaledLong, err := json.Marshal(map[string]any{
+		"type": "attachment",
+		"attachment": map[string]any{
+			"type":        "queued_command",
+			"commandMode": "prompt",
+			"origin":      map[string]any{"kind": "human"},
+			"prompt":      longPrompt,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		prefix string
+		want   bool
+	}{
+		{"native-order-queued", `{"parentUuid":"p","isSidechain":false,"attachment":{"type":"queued_command","prompt":"hi"},"type":"attachment"}`, true},
+		{"native-order-escaped-cwd", `{"parentUuid":"p","cwd":"C:\\work\\repo","attachment":{"type":"queued_command","prompt":"hi"},"type":"attachment"}`, true},
+		{"type-first-queued", `{"type":"attachment","uuid":"q","attachment":{"type":"queued_command","prompt":"hi"}}`, true},
+		{"marshaled-long-prompt", string(marshaledLong[:2048]), true},
+		{"rendered-array-before-attachment", `{"type":"attachment","rendered":[{"content":"x"}],"attachment":{"type":"queued_command","prompt":"hi"}}`, true},
+		{"native-order-instructions", `{"parentUuid":"p","isSidechain":false,"attachment":{"type":"instructions","files":[]},"type":"attachment"}`, false},
+		{"type-first-nested-memory", `{"type":"attachment","attachment":{"type":"nested_memory","content":{}}}`, false},
+		{"assistant-quoting-queued-command", `{"parentUuid":"p","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"\"attachment\":{\"type\":\"queued_command\"}"}]},"type":"assistant"}`, false},
+		{"queue-operation", `{"type":"queue-operation","operation":"enqueue","content":"hi"}`, false},
+		{"user-record", `{"type":"user","message":{"role":"user","content":"hi"}}`, true},
+		{"message-first", `{"message":{"role":"user","content":"hi"},"type":"user"}`, true},
+		{"origin-first", `{"origin":{"kind":"peer"},"message":{"role":"user","content":"hi"},"type":"user"}`, true},
+	}
+	for _, tc := range cases {
+		if got := relevant("claude", &fileState{FirstReply: "known"}, []byte(tc.prefix)); got != tc.want {
+			t.Errorf("%s: relevant = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestSessionsIndexAndSearchPersonaAndQueuedCommands(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	sid := "5f0c6a7e-0000-4000-8000-000000000c02"
@@ -213,6 +273,7 @@ func TestSessionsIndexAndSearchPersonaAndQueuedCommands(t *testing.T) {
 	body.WriteString(personaUserLine(t, "p1", sid, cwd, "2026-11-29T11:00:00Z", testPersonaZhHead, "IDLE_PERSONA_NEEDLE 排查手机端登录", false))
 	body.WriteString(`{"parentUuid":"p1","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"ASSISTANT_NEEDLE 正在检查"}]},"type":"assistant","sessionId":"` + sid + `","cwd":"` + cwd + `","timestamp":"2026-11-29T11:00:02Z"}` + "\n")
 	body.WriteString(`{"type":"queue-operation","operation":"enqueue","content":"MIDTURN_PERSONA_NEEDLE"}` + "\n")
+	body.WriteString(personaUserLine(t, "p-next", sid, cwd, "2026-11-29T11:00:02Z", testPersonaEnHead, "LATER_OWNER_NEEDLE "+strings.Repeat("长", 1000), true))
 	body.WriteString(personaQueuedNativeLine(t, "p2", sid, cwd, "2026-11-29T11:00:03Z", testPersonaEnHead, "MIDTURN_PERSONA_NEEDLE 顺便看下限流"))
 	body.WriteString(personaUserLine(t, "p-stop", sid, cwd, "2026-11-29T11:00:04Z", testPersonaZhHead, testPersonaStop, false))
 	body.WriteString(`{"type":"user","isMeta":true,"uuid":"other","origin":{"kind":"peer","name":"bot","body":"OTHER_PEER_NEEDLE"},"message":{"role":"user","content":"OTHER_PEER_NEEDLE"}}` + "\n")
@@ -226,11 +287,11 @@ func TestSessionsIndexAndSearchPersonaAndQueuedCommands(t *testing.T) {
 		t.Fatalf("List = %+v err=%v", list, err)
 	}
 	s := list[0]
-	if s.Messages != 3 || s.FirstPrompt != "IDLE_PERSONA_NEEDLE 排查手机端登录" || s.FirstReply != "ASSISTANT_NEEDLE 正在检查" || !strings.HasPrefix(s.RecentPrompt, "MIDTURN_HUMAN_NEEDLE ") {
+	if s.Messages != 4 || s.FirstPrompt != "IDLE_PERSONA_NEEDLE 排查手机端登录" || s.FirstReply != "ASSISTANT_NEEDLE 正在检查" || !strings.HasPrefix(s.RecentPrompt, "MIDTURN_HUMAN_NEEDLE ") {
 		t.Fatalf("indexed session = %+v", s)
 	}
 
-	for _, needle := range []string{"IDLE_PERSONA_NEEDLE", "MIDTURN_PERSONA_NEEDLE", "MIDTURN_HUMAN_NEEDLE"} {
+	for _, needle := range []string{"IDLE_PERSONA_NEEDLE", "LATER_OWNER_NEEDLE", "MIDTURN_PERSONA_NEEDLE", "MIDTURN_HUMAN_NEEDLE"} {
 		res := search(t, ix, needle, "claude", false, false)
 		if len(res.Sessions) != 1 || len(res.Sessions[0].Matches) != 1 || res.Sessions[0].Matches[0].Role != "user" {
 			t.Fatalf("search %s = %+v", needle, res.Sessions)

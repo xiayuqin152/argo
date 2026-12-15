@@ -2677,7 +2677,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				if s != nil && agent.Task == "" && p.text != "" {
 					agent.Task = promptTitle(p.text)
 				}
-				if text := str(att["prompt"]); text != "" && !isHarnessInjectedUserText(text) && !strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md") {
+				if text := str(att["prompt"]); text != "" && !isHarnessInjectedUserText(text) {
 					if unwrapped := UnwrapPastedContent(text); unwrapped != "" {
 						agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: unwrapped, NativeID: nativeID})
 					}
@@ -2686,7 +2686,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 					c := obj(chunk)
 					if str(c["type"]) == "text" {
 						t := str(c["text"])
-						if !isHarnessInjectedUserText(t) && !strings.HasPrefix(strings.TrimSpace(t), "# AGENTS.md") {
+						if !isHarnessInjectedUserText(t) {
 							if unwrapped := UnwrapPastedContent(t); unwrapped != "" {
 								agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: unwrapped, NativeID: nativeID})
 							}

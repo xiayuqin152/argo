@@ -145,7 +145,19 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 
 		end = start
 		if wantUser {
-			if turn, ok := decodeUserTurnRecord(engine, start, line); ok {
+			var items []providers.ChatItem
+			switch engine {
+			case "claude":
+				items = decodeUserTurnClaude(line)
+				if len(items) == 1 && items[0].PersonaStop {
+					// Keep the Stop acknowledgement separate from the preceding answer.
+					pendingAnswer = ""
+					return nil
+				}
+			case "codex":
+				items = decodeUserTurnCodex(line)
+			}
+			if turn, ok := decodeUserTurnRecord(items, start, line); ok {
 				base := ""
 				if !strings.HasPrefix(turn.ID, "record:") {
 					base = turn.NativeID
@@ -257,19 +269,7 @@ type navCodexUserLine struct {
 	} `json:"payload"`
 }
 
-func decodeUserTurnRecord(engine string, start int64, line []byte) (ChatUserTurn, bool) {
-	var rawItems []providers.ChatItem
-	switch engine {
-	case "claude":
-		rawItems = decodeUserTurnClaude(line)
-	case "codex":
-		rawItems = decodeUserTurnCodex(line)
-	default:
-		return ChatUserTurn{}, false
-	}
-	if len(rawItems) == 0 {
-		return ChatUserTurn{}, false
-	}
+func decodeUserTurnRecord(rawItems []providers.ChatItem, start int64, line []byte) (ChatUserTurn, bool) {
 	var items []providers.ChatItem
 	for _, it := range rawItems {
 		if it.Type != "message" || it.Role != "user" {

@@ -349,7 +349,7 @@ func searchCodexMessageFromFields(topType, timestamp, payloadType, role, payload
 		} else {
 			text = searchContentTextFromBlocksFor(payloadBlocks, role == "user")
 		}
-		if role == "user" && isCodexHarnessUserText(text) {
+		if role == "user" && isHarnessInjectedUserText(text) {
 			return SearchMessage{}, false
 		}
 		return searchMessage(role, text, payloadID, searchParseTime(timestamp))
@@ -727,7 +727,7 @@ func codexSearchMessage(o object) (SearchMessage, bool) {
 		} else {
 			text = searchContentText(p["content"])
 		}
-		if role == "user" && isCodexHarnessUserText(text) {
+		if role == "user" && isHarnessInjectedUserText(text) {
 			return SearchMessage{}, false
 		}
 		return searchMessage(role, text, str(p["id"]), when(o["timestamp"]))

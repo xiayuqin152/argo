@@ -276,7 +276,7 @@ func TestIndexInvalidationCreateDeleteRestore(t *testing.T) {
 	}
 }
 
-func TestV9ToV10CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
+func TestV9CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
 	ix, home, cache := newIndex(t)
 	ctx := context.Background()
 	sid := "6f0c6a7e-0000-4000-8000-000000000710"
@@ -317,10 +317,10 @@ func TestV9ToV10CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
 	fresh := New(Options{CacheDir: cache})
 	list, err := fresh.List(ctx, "")
 	if err != nil || len(list) != 1 || list[0].FirstPrompt != "第一轮粘贴内容" || list[0].FirstReply != "第一轮回复" {
-		t.Fatalf("v9->v10 rebuild failed: %+v err=%v", list, err)
+		t.Fatalf("v9 cache rebuild failed: %+v err=%v", list, err)
 	}
 	if opens != 1 {
-		t.Fatalf("v9->v10 upgrade opened transcript %d times, want 1", opens)
+		t.Fatalf("v9 cache upgrade opened transcript %d times, want 1", opens)
 	}
 	// Warm scan stays stat-only.
 	if _, err := fresh.List(ctx, ""); err != nil || opens != 1 {
@@ -328,7 +328,7 @@ func TestV9ToV10CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
 	}
 	var saved cacheFile
 	b, err = os.ReadFile(file)
-	if err != nil || json.Unmarshal(b, &saved) != nil || saved.Version != 10 {
-		t.Fatalf("cache not saved at v10: version=%d err=%v", saved.Version, err)
+	if err != nil || json.Unmarshal(b, &saved) != nil || saved.Version != cacheVersion {
+		t.Fatalf("cache not saved at v%d: version=%d err=%v", cacheVersion, saved.Version, err)
 	}
 }

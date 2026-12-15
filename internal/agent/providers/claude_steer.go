@@ -237,7 +237,7 @@ func codexPromptText(content []codexPromptBlock, typed bool) (text string, image
 		default:
 			continue
 		}
-		if isCodexHarnessUserText(block.Text) {
+		if isHarnessInjectedUserText(block.Text) {
 			harness = true
 		} else if strings.TrimSpace(block.Text) != "" {
 			parts = append(parts, block.Text)

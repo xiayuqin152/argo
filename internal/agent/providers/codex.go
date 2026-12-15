@@ -2262,7 +2262,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				text = codexContentText(chunks)
 			}
 			entryText := text
-			if role == "user" && !isCodexHarnessUserText(text) && text != "" {
+			if role == "user" && !isHarnessInjectedUserText(text) && text != "" {
 				entryText = UnwrapPastedContent(text)
 			}
 			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: entryText, NativeID: msg.ID})
@@ -2274,7 +2274,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 						a.Ask = nil
 						delete(c.answered, id)
 					}
-				case !isCodexHarnessUserText(text):
+				case !isHarnessInjectedUserText(text):
 					model.SetAgentStatus(a, model.Active, at)
 					addUserTurn(a, msg.ID, text, at, nil)
 					if id == c.rootID && a.Task == "" {
@@ -2944,7 +2944,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				text = contentText(p["content"])
 			}
 			entryText := text
-			if role == "user" && !isCodexHarnessUserText(text) && text != "" {
+			if role == "user" && !isHarnessInjectedUserText(text) && text != "" {
 				entryText = UnwrapPastedContent(text)
 			}
 			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: entryText, NativeID: messageID})
@@ -2956,7 +2956,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 						a.Ask = nil
 						delete(c.answered, id)
 					}
-				case !isCodexHarnessUserText(text):
+				case !isHarnessInjectedUserText(text):
 					model.SetAgentStatus(a, model.Active, at)
 					addUserTurn(a, messageID, text, at, nil)
 					if id == c.rootID && a.Task == "" {
@@ -3174,10 +3174,6 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			}
 		}
 	}
-}
-
-func isCodexHarnessUserText(text string) bool {
-	return isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
 }
 
 const (

@@ -47,6 +47,8 @@ type ChatItem struct {
 	Exit      *int        `json:"exit,omitempty"`
 	Completed bool        `json:"completed,omitempty"`
 	Images    []ChatImage `json:"images,omitempty"`
+	// PersonaStop distinguishes a displayed Stop from a user quoting its label.
+	PersonaStop bool `json:"-"`
 }
 
 func ChatRecordWanted(engine string, prefix []byte) bool {
@@ -238,10 +240,6 @@ func chatItemFullID(id string, offset int64) string {
 	return id
 }
 
-func isFilteredChatUserText(text string) bool {
-	return isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
-}
-
 // claudeLocalCommandOutputEvent extracts a cleaned non-empty stdout or stderr
 // body from a Claude <local-command-stdout> / <local-command-stderr> wrapper.
 // Any trailing tags outside the closing tag are excluded (matching localcommand.go).
@@ -382,7 +380,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 			}
 			content := arr(p["content"])
 			if role == "user" {
-				if isFilteredChatUserText(strings.Join(codexMessageTexts(content, role), "\n")) {
+				if isHarnessInjectedUserText(strings.Join(codexMessageTexts(content, role), "\n")) {
 					return "", nil, false
 				}
 			}
@@ -650,7 +648,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		items = append(items, item)
 	}
 	user := func(id, text string, imgs []ChatImage) {
-		if isFilteredChatUserText(text) {
+		if isHarnessInjectedUserText(text) {
 			return
 		}
 		if text != "" {
@@ -662,7 +660,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		add(id, "message", "user", text, "", "", "", imgs)
 	}
 	claudeUser := func(id, text string, imgs []ChatImage) {
-		if !isFilteredChatUserText(text) {
+		if !isHarnessInjectedUserText(text) {
 			if text != "" {
 				text = UnwrapPastedContent(text)
 			}
@@ -693,6 +691,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				add(id, "event", "system", d.text, "persona_relay", "", "", nil)
 			} else {
 				add(id, "message", "user", d.text, "", "", "", nil)
+				if d.stop {
+					items[0].PersonaStop = true
+				}
 			}
 			return items
 		}

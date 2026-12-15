@@ -35,14 +35,10 @@ import (
 )
 
 const (
-	// cacheVersion 10 keeps first prompts starting with <pasted_content> or
-	// <image> and aligns first_reply with the first kept user prompt. The index
-	// is cache state (D68): a cache older than minCacheVersion is dropped and
-	// rebuilt by the next normal scan.
-	cacheVersion = 10
-	// v9 and older dropped prompts beginning with '<' (including <pasted_content>
-	// and <image>), leaving first_prompt mismatched behind cached offsets.
-	minCacheVersion = 10
+	// v10 and older could miss user prompts after the first reply when
+	// message or origin preceded type. Rebuild from the native transcript.
+	cacheVersion    = 11
+	minCacheVersion = 11
 	// maxRecord bounds one decoded JSONL record. Longer records are skipped
 	// (their bytes still advance the offset); native attachments can be large.
 	maxRecord = 8 << 20
@@ -2033,8 +2029,8 @@ func parseCodexWire(st *fileState, line []byte) bool {
 // A record's type is not always a leading field: Claude writes an assistant
 // record's top-level type after message.content, so a long answer sits past
 // the head window. providers.SearchRecordRole reads only the leading fields
-// and answers "?" when they do not decide; such a record is decoded until the
-// first reply is known instead of being mistaken for tool traffic. The decoded
+// and answers "?" when they do not decide. After the first reply, the same
+// user-record filter as chat navigation can skip known assistant lines. The decoded
 // type then decides what it is, so text that merely contains a type spelling
 // can never classify a record.
 var (
@@ -2064,11 +2060,7 @@ func relevant(engine string, st *fileState, line []byte) bool {
 		case "assistant":
 			return st.FirstReply == ""
 		case "?":
-			// "?" is an assistant record whose type follows its content (the
-			// CLI's own order), or an attachment whose nested object precedes
-			// its top-level type. Decode assistant lines until the first reply
-			// is known, and always keep queued_command attachments.
-			return st.FirstReply == "" || providers.ClaudeQueuedAttachmentPrefix(head)
+			return st.FirstReply == "" || navRecordWanted("claude", "user", head)
 		}
 		// A title or system record: those write their type as a leading field.
 		return bytes.Contains(head, typeTagSystem) || bytes.Contains(head, typeTagCustomTitle) ||

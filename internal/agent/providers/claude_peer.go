@@ -1,10 +1,12 @@
 package providers
 
 import (
-	"loom/internal/agent/model"
+	"encoding/xml"
 	"regexp"
 	"strings"
 	"time"
+
+	"loom/internal/agent/model"
 )
 
 const (
@@ -40,8 +42,7 @@ var personaPeerHeads = []string{
 }
 
 var (
-	claudeCrossSessionOpenRe = regexp.MustCompile(`^\s*(?:(?:Another Claude|A peer) session sent a message(?: while you were working)?:\s*)?<cross-session-message\b([^>]*)>`)
-	claudeCrossSessionNameRe = regexp.MustCompile(`(?:^|\s)from-name="([^"]*)"`)
+	claudeCrossSessionOpenRe = regexp.MustCompile(`^\s*(?:(?:Another Claude|A peer) session sent a message(?: while you were working)?:\s*)?(<cross-session-message(?:\s|>))`)
 	claudeEscapedPeerCloseRe = regexp.MustCompile(`(?i)<\\(/cross-session-message)`)
 )
 
@@ -68,74 +69,6 @@ func ClaudePeerOrigin(record map[string]any) bool {
 // peer origin.
 func ClaudeAttachmentPeerOrigin(record map[string]any) bool {
 	return str(obj(record)["type"]) == "attachment" && str(nested(record, "attachment", "origin", "kind")) == "peer"
-}
-
-// ClaudeQueuedAttachmentPrefix reports from a record's leading JSON fields
-// whether it can be a Claude queued_command attachment, including Claude Code's
-// native field order where "attachment":{...} precedes the top-level "type".
-// Assistant records whose "message" precedes "type" stop at "message":{.
-func ClaudeQueuedAttachmentPrefix(b []byte) bool {
-	i := skipSpace(b, 0)
-	if i >= len(b) || b[i] != '{' {
-		return false
-	}
-	i++
-	topType := ""
-	for {
-		i = skipSpace(b, i)
-		if i < len(b) && b[i] == ',' {
-			i = skipSpace(b, i+1)
-		}
-		key, next, ok := plainString(b, i)
-		if !ok {
-			return topType == "attachment"
-		}
-		i = skipSpace(b, next)
-		if i >= len(b) || b[i] != ':' {
-			return topType == "attachment"
-		}
-		i = skipSpace(b, i+1)
-		if i >= len(b) {
-			return topType == "attachment"
-		}
-		switch b[i] {
-		case '"':
-			if string(key) == "type" {
-				val, next, ok := plainString(b, i)
-				if !ok {
-					return false
-				}
-				topType = string(val)
-				if topType != "attachment" {
-					return false
-				}
-				i = next
-			} else {
-				next, ok := skipJSONString(b, i)
-				if !ok {
-					return topType == "attachment"
-				}
-				i = next
-			}
-		case '{':
-			if string(key) != "attachment" {
-				return false
-			}
-			attType := leadingTypes(b[i:], func([]string) string { return "" })[0]
-			return attType == "" || attType == "queued_command"
-		case '[':
-			return topType == "attachment"
-		default:
-			j := i
-			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
-				j++
-			}
-			if j == i || j >= len(b) {
-				return topType == "attachment"
-			}
-			i = j
-		}
-	}
 }
 
 // ClaudeSessionPrompt extracts the user prompt text of a Claude user or
@@ -252,7 +185,7 @@ func (d personaDelivery) owner() (text string, stop, ok bool) {
 }
 
 func claudePersonaDelivery(o object) personaDelivery {
-	if o["isSidechain"] == true || o["isCompactSummary"] == true {
+	if o["isSidechain"] == true || o["isCompactSummary"] == true || str(o["parent_tool_use_id"]) != "" {
 		return personaDelivery{}
 	}
 	switch str(o["type"]) {
@@ -356,8 +289,25 @@ func claudeCrossSession(s string) (from, body string, hasFromName, ok bool) {
 	if loc == nil {
 		return "", "", false, false
 	}
-	attrs := s[loc[2]:loc[3]]
-	rest := s[loc[1]:]
+	// Decode just the opening tag. Its attribute values can quote other
+	// attributes, and the body is arbitrary user text, including literal XML.
+	tagged := s[loc[2]:]
+	d := xml.NewDecoder(strings.NewReader(tagged))
+	token, err := d.RawToken()
+	open, isStart := token.(xml.StartElement)
+	bodyStart := d.InputOffset()
+	if err != nil || !isStart || strings.HasSuffix(tagged[:bodyStart], "/>") {
+		return "", "", false, false
+	}
+	for _, attr := range open.Attr {
+		if attr.Name == (xml.Name{Local: "from-name"}) {
+			if hasFromName {
+				return "", "", false, false
+			}
+			from, hasFromName = attr.Value, true
+		}
+	}
+	rest := tagged[bodyStart:]
 	const closeTag = "</cross-session-message>"
 	end := strings.LastIndex(rest, closeTag)
 	if end < 0 {
@@ -366,10 +316,6 @@ func claudeCrossSession(s string) (from, body string, hasFromName, ok bool) {
 	tail := strings.TrimSpace(rest[end+len(closeTag):])
 	if tail != "" && !strings.HasPrefix(tail, "This came from ") {
 		return "", "", false, false
-	}
-	if n := claudeCrossSessionNameRe.FindStringSubmatch(attrs); n != nil {
-		from = n[1]
-		hasFromName = true
 	}
 	return from, rest[:end], hasFromName, true
 }
@@ -414,7 +360,7 @@ func personaPeerBody(raw string) personaDelivery {
 	if words == personaPeerStopPrompt {
 		return personaDelivery{text: personaStoppedFromPhone, stop: true}
 	}
-	if !wrapped && (isHarnessInjectedUserText(words) || strings.HasPrefix(words, "# AGENTS.md")) {
+	if !wrapped && isHarnessInjectedUserText(words) {
 		return personaDelivery{}
 	}
 	return personaDelivery{text: words}
