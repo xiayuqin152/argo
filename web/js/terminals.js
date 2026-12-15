@@ -4982,10 +4982,12 @@ function renderTabs() {
   const next = [];
   const sig = [t.active];
   const tags = workspaceTags();
-  t.tabs.forEach((tab, i) => {
+  // A forEach callback closes over prevByTab. Its nested event handlers then
+  // retain every earlier strip through that map, even after the tabs detach.
+  for (const [i, tab] of t.tabs.entries()) {
     // one attention order for sidebar, tabs and badge (v1.10)
     const state = tabState(tab);
-    if (!state) return;
+    if (!state) continue;
     const { keys, p, ps, st, stText } = state;
     const agentPane = ps.find((x) => x.agent);
     const agentCard = agentPane ? app.agents.get(agentPane.agent.run) : null;
@@ -5050,7 +5052,7 @@ function renderTabs() {
       && !existing.classList?.contains('drop-before') && !existing.classList?.contains('drop-after') && !existing.classList?.contains('rename-error')) {
       sig.push([label, rm?.short || '', st || '', link?.short || '', isUnread ? news || 1 : 0, bcast ? 1 : 0, keys.length].join(':'));
       next.push(existing);
-      return;
+      continue;
     }
     if (ren && (ren.focusPending || (focused && focused.id === p.id))) restore = { id: p.id, select: ren.focusPending, start: focused?.start, end: focused?.end };
     const stCls = st ? (typeof stClass === 'function' ? stClass(st) : st) : '';
@@ -5121,7 +5123,7 @@ function renderTabs() {
       node._treeRef = tab.tree;
     }
     next.push(node);
-  });
+  }
   for (const pending of pendingNewTabs.values()) {
     if (pending.ctx !== cur()) continue;
     next.push(h('div.tab', { role: 'tab', tabindex: '0', 'aria-selected': pending.selected ? 'true' : 'false',
@@ -5130,7 +5132,11 @@ function renderTabs() {
       icon('terminal'), h('span.label', basename(pending.cwd))));
     sig.push([pending.id, pending.selected ? 1 : 0].join(':'));
   }
-  if (liveTabs.size) morph(tabsEl, [...tabsEl.childNodes].map((old) => liveTabs.get(old) || old));
+  if (liveTabs.size) {
+    const children = [];
+    for (const old of tabsEl.childNodes) children.push(liveTabs.get(old) || old);
+    morph(tabsEl, children);
+  }
   patchChildren(tabsEl, next);
   if (restore) {
     const input = tabsEl.querySelector(`.tab-rename[data-rename-id="${CSS.escape(restore.id)}"]`);
