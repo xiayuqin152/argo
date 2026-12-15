@@ -42,8 +42,8 @@ type Request struct {
 	// TaskRun scopes workspace access using the peer's verified task owner,
 	// without impersonating the lead's interactive run.
 	TaskRun string `json:"-"`
-	// TaskUnowned is set by the gate only when TaskCallerOf(peer) returned
-	// (nil, nil), allowing downstream handlers to skip a redundant peer task scan.
+	// TaskUnowned lets handlers skip a second scan only after the gate
+	// checked both identity and permissions and found no task or claim.
 	TaskUnowned bool `json:"-"`
 	// Session and Agent are derived by the gate from the socket peer, never JSON.
 	Session string `json:"-"`

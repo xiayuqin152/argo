@@ -204,8 +204,6 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if peerTask.HasCaller {
 			req.Task, req.TaskRun, req.Agent = peerTask.CallerID, peerTask.CallerRun, true
 			ownedTask = true
-		} else {
-			req.TaskUnowned = true
 		}
 	}
 	if cli || terminalCreate || promote || reviewCall {
@@ -318,6 +316,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	if err != nil {
 		return err
 	}
+	if cli && !ownedTask && claimedTask != "" && level == "" {
+		return &control.Error{Msg: fmt.Sprintf("LOOM_TASK_ID=%q 未指向有效的后台任务，请核对任务执行 ID", claimedTask), Code: control.CodeUsage}
+	}
 	if level != "" || req.Task != "" {
 		// Full autonomy is still an Agent caller, never an anonymous user.
 		req.Agent = true
@@ -428,6 +429,9 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			return &control.Error{Msg: "仅允许在普通终端的用户交互 shell 中执行自动托管", Code: control.CodeFailed}
 		}
 	}
+	// Only a successful caller and capability check can authorize skipping
+	// the terminal creation check. A broken record can hide the owner.
+	req.TaskUnowned = needCaller && !ownedTask && req.Task == ""
 	return nil
 }
 

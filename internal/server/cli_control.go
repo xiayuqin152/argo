@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -275,16 +276,19 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		}
 	}
 	terminalCreate := route.Pattern == "POST /api/terminals"
-	if terminalCreate && caller.Task != "" {
-		return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
-	}
-	if terminalCreate && !caller.taskUnowned {
-		task, owned, err := providers.TaskExecutionFromPeer(caller.Peer)
-		if err != nil {
-			return argocli.Response{}, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)
+	if terminalCreate {
+		hasTask := caller.Task != ""
+		if !hasTask && !caller.taskUnowned {
+			// Without a gate result, use the same permission check as ControlGate.
+			// Display-only creator lookup can omit unreadable task records.
+			peer := providers.ResolveTaskPeer(caller.Peer, "", true)
+			if err := cmp.Or(peer.CallerErr, peer.CapErr); err != nil {
+				return argocli.Response{}, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)
+			}
+			hasTask = peer.HasCaller
 		}
-		if owned {
-			caller.Creator = &ptyd.TerminalCreator{Execution: task.ID, Name: task.Name}
+		if hasTask {
+			return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
 		}
 	}
 	if terminalCreate && caller.Agent {
