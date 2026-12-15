@@ -53,6 +53,9 @@ func TestUsageRunsCarryPlaceAndStart(t *testing.T) {
 	}
 	got := map[string]string{}
 	for _, r := range runs {
+		if len(r.Sessions) != 0 {
+			t.Fatalf("%s has no native session, got %q", r.ID, r.Sessions)
+		}
 		if r.NativeHome != home {
 			t.Fatalf("%s native home = %q, want %q", r.ID, r.NativeHome, home)
 		}
@@ -122,43 +125,31 @@ func TestUsageRunsBindingFallbackAndLiveUpdate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := agentstore.Write("run-empty-binding", "binding.json", providers.Binding{
-		SessionID:  "",
-		Transcript: "/tmp/ignored.jsonl",
-	}); err != nil {
+	if err := agentstore.Write("run-empty-binding", "binding.json", providers.Binding{Transcript: filepath.Join(base, "ignored.jsonl")}); err != nil {
 		t.Fatal(err)
 	}
 
-	byID := func(t *testing.T) map[string]struct {
-		sessions   []string
-		transcript string
-	} {
+	byID := func() map[string]usagestats.Run {
 		t.Helper()
 		runs, err := usageRuns(nil)
 		if err != nil {
 			t.Fatalf("usageRuns: %v", err)
 		}
-		out := map[string]struct {
-			sessions   []string
-			transcript string
-		}{}
+		out := make(map[string]usagestats.Run, len(runs))
 		for _, r := range runs {
-			out[r.ID] = struct {
-				sessions   []string
-				transcript string
-			}{sessions: r.Sessions, transcript: r.Transcript}
+			out[r.ID] = r
 		}
 		return out
 	}
 
-	got := byID(t)
-	if b := got["run-bound"]; !slices.Equal(b.sessions, []string{"bound-1", "root-1"}) || b.transcript != "/tmp/bound-1.jsonl" {
+	got := byID()
+	if b := got["run-bound"]; !slices.Equal(b.Sessions, []string{"bound-1", "root-1"}) || b.Transcript != "/tmp/bound-1.jsonl" {
 		t.Fatalf("run-bound = %+v", b)
 	}
-	if b := got["run-missing-binding"]; !slices.Equal(b.sessions, []string{"root-2"}) || b.transcript != "/tmp/root-2.jsonl" {
+	if b := got["run-missing-binding"]; !slices.Equal(b.Sessions, []string{"root-2"}) || b.Transcript != "/tmp/root-2.jsonl" {
 		t.Fatalf("run-missing-binding = %+v", b)
 	}
-	if b := got["run-empty-binding"]; !slices.Equal(b.sessions, []string{"root-3"}) || b.transcript != "/tmp/root-3.jsonl" {
+	if b := got["run-empty-binding"]; !slices.Equal(b.Sessions, []string{"root-3"}) || b.Transcript != "/tmp/root-3.jsonl" {
 		t.Fatalf("run-empty-binding = %+v", b)
 	}
 
@@ -172,12 +163,84 @@ func TestUsageRunsBindingFallbackAndLiveUpdate(t *testing.T) {
 	if err := agentstore.Write("run-missing-binding", "binding.json", providers.Binding{SessionID: "root-2"}); err != nil {
 		t.Fatal(err)
 	}
-	got2 := byID(t)
-	if b := got2["run-bound"]; !slices.Equal(b.sessions, []string{"bound-2", "root-1"}) || b.transcript != "/tmp/bound-2.jsonl" {
+	if err := agentstore.Write("run-empty-binding", "binding.json", providers.Binding{SessionID: "bound-3"}); err != nil {
+		t.Fatal(err)
+	}
+	got2 := byID()
+	if b := got2["run-bound"]; !slices.Equal(b.Sessions, []string{"bound-2", "root-1"}) || b.Transcript != "/tmp/bound-2.jsonl" {
 		t.Fatalf("run-bound after update = %+v", b)
 	}
-	if b := got2["run-missing-binding"]; !slices.Equal(b.sessions, []string{"root-2"}) || b.transcript != "/tmp/root-2.jsonl" {
+	if b := got2["run-missing-binding"]; !slices.Equal(b.Sessions, []string{"root-2"}) || b.Transcript != "/tmp/root-2.jsonl" {
 		t.Fatalf("ID-only binding lost the recorded launch path: %+v", b)
+	}
+	if b := got2["run-empty-binding"]; !slices.Equal(b.Sessions, []string{"bound-3", "root-3"}) || b.Transcript != "" || b.RootTranscript != "/tmp/root-3.jsonl" {
+		t.Fatalf("new session must leave the recorded path with the launch ID: %+v", b)
+	}
+}
+
+func TestUsageRunsCodexPathOnlyBinding(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base, err := filepath.EvalSymlinks(cliHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const root = "aaaaaaaa-0000-0000-0000-000000000001"
+	const current = "aaaaaaaa-0000-0000-0000-000000000002"
+	const archived = "aaaaaaaa-0000-0000-0000-000000000003"
+	const child = "aaaaaaaa-0000-0000-0000-000000000004"
+	home, other := filepath.Join(base, "native"), filepath.Join(base, "other")
+	files := map[string]usagestats.Home{}
+	rollout := func(dir, folder, id, extra string) string {
+		path := filepath.Join(dir, folder, "rollout-"+id+".jsonl")
+		writeFile(t, path, fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q%s}}`+"\n", id, extra), 0600)
+		files[path] = usagestats.Home{Engine: "codex", Path: dir}
+		return path
+	}
+	launch := rollout(home, "sessions", root, "")
+	live := rollout(home, "sessions", current, "")
+	archive := rollout(home, "archived_sessions", archived, "")
+	foreign := rollout(other, "sessions", root, "")
+	member := rollout(home, "sessions", child, `,"source":{"subagent":{"thread_spawn":{}}}`)
+	// The launch path is the only record of this run's home.
+	m := model.Manifest{Version: 1, ID: "codex-run", Profile: model.Profile{Engine: "codex"}, RootSessionID: root, Transcript: launch}
+	if err := agentstore.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path string
+		sessions   []string
+		transcript string
+		rejected   bool
+	}{
+		{"current", live, []string{current, root}, live, false},
+		{"archived", archive, []string{archived, root}, archive, false},
+		{"foreign copy", foreign, []string{root}, launch, true},
+		{"subagent", member, []string{root}, launch, true},
+		{"explicitly empty", "", []string{root}, launch, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := agentstore.Write(m.ID, "binding.json", providers.Binding{Transcript: tc.path}); err != nil {
+				t.Fatal(err)
+			}
+			runs, err := usageRuns(nil)
+			if err != nil || len(runs) != 1 {
+				t.Fatalf("usageRuns = %+v, %v", runs, err)
+			}
+			if r := runs[0]; !slices.Equal(r.Sessions, tc.sessions) || r.Transcript != tc.transcript || r.RootTranscript != launch {
+				t.Fatalf("usage binding = %+v", r)
+			}
+			owners := usagestats.RunsForTranscripts(runs, files)
+			if len(owners) != len(tc.sessions) || owners[launch].ID != m.ID || owners[tc.transcript].ID != m.ID {
+				t.Fatalf("transcript owners = %+v", owners)
+			}
+			if tc.rejected {
+				if b := providers.BindExplicit(m); b != (providers.Binding{}) {
+					t.Fatalf("rejected path acquired a native binding: %+v", b)
+				}
+			}
+		})
 	}
 }
 

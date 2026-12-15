@@ -583,12 +583,17 @@ func usageRuns(ws *workspace.Store) ([]usagestats.Run, error) {
 			continue
 		}
 		binding := providers.BindExplicit(m)
+		// A rejected Codex path leaves no current binding. We can still
+		// count the launch session, keeping its transcript with its ID.
+		if binding.SessionID == "" || (binding.SessionID == m.RootSessionID && binding.Transcript == "") {
+			binding = providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+		}
+		var sessions []string
+		if binding.SessionID != "" {
+			sessions = []string{binding.SessionID}
+		}
 		// A move can preserve the session ID. Keep both recorded paths.
 		// Use the launch home only when the session has no recorded path.
-		if binding.SessionID == m.RootSessionID && binding.Transcript == "" {
-			binding.Transcript = m.Transcript
-		}
-		sessions := []string{binding.SessionID}
 		moved := m.Transcript != "" && m.Transcript != binding.Transcript
 		if m.RootSessionID != "" && (m.RootSessionID != binding.SessionID || moved) {
 			sessions = append(sessions, m.RootSessionID)
