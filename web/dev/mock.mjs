@@ -2072,6 +2072,9 @@ async function api(req, res, url) {
   if (await phoneHttp(req, res, url, { readBody, sendJSON, fail })) return;
   // Settings groups that loomd always serves (docs/api.md v1.39, v1.45, v1.46): the
   // page reads them whenever the settings page opens. Empty defaults.
+  if (p === '/api/storage' && m === 'GET') return sendJSON(res, 200, {
+    items: [{ id: 'sessions', path: path.join(HOME, 'sessions'), files: 2, bytes: 15360 }],
+  });
   if (p === '/api/notify/targets' && m === 'GET') return sendJSON(res, 200, { publicUrl: '', targets: [] });
   if (p === '/api/notify/status' && m === 'GET') return sendJSON(res, 200, { present: false, away: false, targets: [] });
   // usertz (US-07): the page's reported zone is the effective one; the

@@ -366,7 +366,7 @@ function buildPage({ quiet = false } = {}) {
           sw('pasteGuard', '多行粘贴前确认', s)),
         h('p.settings-desc', columnSelectNote(isMac))),
       h('div.set-group', h('h3', '状态栏'),
-        h('div.set-row', h('div.lbl', '状态栏显示今日 Token', h('small', '读取本地 Claude/Codex 原生 transcript；关闭后仍可从「用量统计…」打开')),
+        h('div.set-row', h('div.lbl', '状态栏显示今日 Token', h('small', '从当前主机的 Claude 和 Codex 记录汇总。关闭后仍可在「用量统计」中查看。')),
           sw('usageIndicator', '状态栏显示今日 Token', s)),
         gatewayRow),
       h('div.set-group', h('h3', 'VS Code'),
@@ -380,25 +380,25 @@ function buildPage({ quiet = false } = {}) {
   const cliEnvGroup = cliEnvSettings();
   add('agent', 'Agent', { render: (box) => box.append(
     h('h2.settings-h', 'Agent'),
-    h('p.settings-desc', 'Agent 改文件的方式、团队角色和可用的 Agent CLI。'),
-    h('div.set-group',
-      h('div.set-row', h('div.lbl', '工作中按回车', h('small', '会话里追问时，插话会补充到当前轮次，排队会等这轮结束。有消息排队时仍按顺序送达。')),
+    h('p.settings-desc', '设置追问方式、终端托管、可用工具和团队角色。'),
+    h('div.set-group', h('h3', '会话操作'),
+      h('div.set-row', h('div.lbl', '工作中按回车', h('small', '插话会补充到当前轮次。排队会等这轮结束，已有排队消息时按顺序送达。')),
         seg('workingEnterMode', [['cli', '插话'], ['queue', '排队']], '工作中按回车', s)),
-      // BG169-01: no switch. Claude asks about an edit only when its own
-      // permission mode says so, and Argo never answers that for the user.
-      h('div.set-row.edit-confirm', h('div.lbl', 'Agent 改文件的确认', h('small', '由 Claude 自己的权限模式决定：Argo 默认的「完全自主」不问；profile 自带 --permission-mode default 等较低权限时在 Agent 终端里问，Argo 不在编辑器里替你接受。「跟随」开启时改动以预览打开'))),
-      h('div.set-row', h('div.lbl', '为 Agent 自动注册界面工具', h('small', 'Argo 启动的 Claude/Codex 可调用 ui_open、ui_diff、ui_preview，在右侧打开文件、改动或预览报告；不抢键盘焦点，只对该会话生效，新启动的 Agent 生效')),
-        sw('uiAgentTools', '为 Agent 自动注册界面工具', s)),
-      h('div.set-row', h('div.lbl', '选 CLI 时提示联网搜索不可用', h('small', '某个 CLI 最近几次 WebSearch 都没有真正搜索时，在 ＋ 菜单等选 CLI 的地方标出来；只提示，不拦启动')),
-        sw('webSearchHint', '选 CLI 时提示联网搜索不可用', s)),
-      h('div.set-row', h('div.lbl', '终端手敲 Claude / Codex 时自动托管', h('small', hostScopeNote() + '默认开。在普通终端交互式启动 Claude / Codex 时原地转为托管 Agent，保留原有终端环境和权限参数，退出后直接回到原 shell；管道、脚本和单次命令（如 -p / exec）自动直通，也可加 ARGO_NO_AUTO_MANAGE=1 或 \\claude 临时跳过'),
-        h('small.set-scope', '远程端执行，对已打开终端的下一次命令立即生效')),
-        sw('autoManageCLI', '终端手敲 Claude / Codex 时自动托管', s)),
-      h('div.set-row', h('div.lbl', '在普通终端里认出手敲的 Agent CLI 时，提示一次可以转托管', h('small', '认出 Claude / Codex 的原生会话时提示一次；也可随时点窗格头的「未托管」转为托管')),
-        sw('takeoverHint', '在普通终端里认出手敲的 Agent CLI 时，提示一次可以转托管', s)),
-      h('div.set-row', h('div.lbl', '侧栏点击跟随', h('small', '默认关：单击 Agent 只选中，双击或按 Enter 打开；开启后单击直接跳到该 Agent 的终端')),
+      h('div.set-row', h('div.lbl', '侧栏点击跟随', h('small', '开启后单击 Agent 就跳到对应终端。关闭时单击选中，双击或按 Enter 打开。')),
         sw('sidebarFollowOnPress', '侧栏点击跟随', s)),
+      h('div.set-row.edit-confirm', h('div.lbl', 'Agent 改文件的确认', h('small', 'Claude 按自身权限模式处理改动。默认「完全自主」无需确认。需要确认时，请在终端答复。编辑器中的预览只供查看。')))),
+    h('div.set-group', h('h3', '终端托管'),
+      h('div.set-row', h('div.lbl', '终端手敲 Claude / Codex 时自动托管', h('small', hostScopeNote() + '保留当前环境和权限，退出后回到原 shell。脚本、管道和单次命令直接运行。可用 ARGO_NO_AUTO_MANAGE=1 或 \\claude 临时跳过。'),
+        h('small.set-scope', '对已打开终端的下一条命令生效')),
+        sw('autoManageCLI', '终端手敲 Claude / Codex 时自动托管', s)),
+      h('div.set-row', h('div.lbl', '提示接管手动启动的会话', h('small', '识别到未托管的 Claude 或 Codex 时提醒一次。也可以点击窗格顶部的「未托管」。')),
+        sw('takeoverHint', '提示接管手动启动的会话', s)),
       keepAwakeRow()),
+    h('div.set-group', h('h3', '工具与搜索'),
+      h('div.set-row', h('div.lbl', '为 Agent 自动注册界面工具', h('small', '允许新启动的 Claude 和 Codex 在右侧打开文件、对比改动或预览报告。输入焦点留在当前会话。')),
+        sw('uiAgentTools', '为 Agent 自动注册界面工具', s)),
+      h('div.set-row', h('div.lbl', '选 CLI 时提示联网搜索不可用', h('small', '如果最近几次 WebSearch 都没有执行搜索，在 CLI 旁显示提示。仍可正常启动。')),
+        sw('webSearchHint', '选 CLI 时提示联网搜索不可用', s))),
     cliEnvGroup) });
 
   // WF-FF: what creating a task worktree may do to the repository's Git
@@ -409,7 +409,7 @@ function buildPage({ quiet = false } = {}) {
     h('p.settings-desc', '创建任务和给任务添加仓库时，对仓库的 Git 状态做什么。'),
     h('div.set-group', h('h3', '新建任务'),
       h('div.set-row', h('div.lbl', '创建时安全快进本地默认分支', h('small', '默认关。开启后，创建前获取 origin 的默认分支，只在本地分支与远端同名、主检出干净、没有本地独有提交、不在 rebase/合并/cherry-pick 中、没有活跃写入者时，把本地 main/master 快进到远端最新；任一条件不满足就跳过并说明原因，不影响创建。只在创建时执行，不做后台同步。'),
-        h('small.set-scope', '远程端执行')),
+        h('small.set-scope', '由工作区所在主机执行')),
         sw('fastForwardLocalMain', '创建时安全快进本地默认分支', s)))) });
 
   // IA-04: every way Argo carries on after an error or a stop, with where it
@@ -417,13 +417,13 @@ function buildPage({ quiet = false } = {}) {
   // and plan, FT154-01), so they also act with the window closed.
   add('resume', '出错与续跑', { render: (box) => box.append(
     h('h2.settings-h', '出错与续跑'),
-    h('p.settings-desc', 'Agent 出错或停下以后怎么接着做。两个自动续跑开关都由远程执行。'),
+    h('p.settings-desc', '设置 Agent 出错或停下后如何接着做。'),
     h('div.set-group', h('h3', '自动续跑'),
       h('div.set-row', h('div.lbl', '出错后自动续跑', h('small', '适用于托管和手动启动的 Claude / Codex。上游出错时由会话所在主机退避续跑，默认关闭。未托管会话连续最多 3 次，输入框有内容或有对话框就停止；主机休眠后恢复检查并错开投递'),
-        h('small.set-scope', '远程端执行，窗口关着也生效')),
+        h('small.set-scope', '由会话所在主机执行，关闭窗口后仍生效')),
         sw('autoResume', '出错后自动续跑', s)),
       h('div.set-row', h('div.lbl', '计划没做完时自动续跑', h('small', 'Agent 停下时计划还有未完成项，就发送续跑（写明还剩几步）；默认关闭，可在 Agent 自己的面板里单独开关'),
-        h('small.set-scope', '远程端执行，窗口关着也生效')),
+        h('small.set-scope', '由会话所在主机执行，关闭窗口后仍生效')),
         sw('continuePlan', '计划没做完时自动续跑', s)),
       h('div.set-row', h('div.lbl', '每个 Agent 最多自动续跑几次', h('small', '只用于「计划没做完时自动续跑」；计划没有进展时更早停止，有进展会重新计数，默认 3')),
         continueLimitInput(s)),
@@ -591,6 +591,12 @@ function buildPage({ quiet = false } = {}) {
   }
   for (const def of defs) content.append(def.panel);
 
+  const revealTab = () => {
+    const current = nav.querySelector('[aria-selected="true"]');
+    if (current && (nav.scrollWidth > nav.clientWidth || nav.scrollHeight > nav.clientHeight)) {
+      current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  };
   const show = (id) => {
     const def = defs.find((d) => d.id === id && !d.tab.hidden) || defs[0];
     if (activeCat !== def.id) {
@@ -607,6 +613,7 @@ function buildPage({ quiet = false } = {}) {
       d.tab.setAttribute('aria-selected', on ? 'true' : 'false');
       d.tab.tabIndex = on ? 0 : -1;
     }
+    if (open) revealTab();
     bus.emit('settings-category', activeCat);
   };
 
@@ -653,7 +660,10 @@ function buildPage({ quiet = false } = {}) {
   const cats = () => defs.map((d) => ({ id: d.id, label: d.label, box: d.box, tab: d.tab }));
 
   const narrow = !quiet && typeof matchMedia === 'function' ? matchMedia('(max-width: 720px)') : null;
-  const orient = () => nav.setAttribute('aria-orientation', narrow?.matches ? 'horizontal' : 'vertical');
+  const orient = () => {
+    nav.setAttribute('aria-orientation', narrow?.matches ? 'horizontal' : 'vertical');
+    if (open) revealTab();
+  };
   orient();
   narrow?.addEventListener('change', orient);
   nav.addEventListener('keydown', (e) => {

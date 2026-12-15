@@ -21,13 +21,14 @@ export function networkSettings(box) {
   const hostApi = apiFor(activeHostID());
   box.append(
     h('h2.settings-h', '连接与网络'),
-    h('p.settings-desc', '谁能连到这台远程（网关），以及远程访问外网用的代理。'));
-  if (inNativeShell()) box.append(h('p.hint', '配对、移除这台 Mac 连接的远程：Mac 菜单 Argo ›「管理远程…」。'));
+    h('p.settings-desc', '管理当前主机的网关连接与出网代理。'));
+  if (inNativeShell()) box.append(h('p.hint', '要配对或移除远程主机，请打开 Mac 菜单 Argo › 管理远程。'));
   const gateway = h('div.set-group.gw-group', { hidden: true });
   const body = h('div');
   box.append(gateway,
     h('h3.net-h', '出网代理'),
-    h('p.settings-desc', 'Argo 自己在远程上出网用的代理：依赖下载（VS Code、rg）和浏览器「经远程出网」。终端和 Agent 用的是 shell 自己的环境变量，不受这里影响；要让新开的终端和 Agent 也用这里的自定义代理，打开下面的开关。Mac 上关闭「浏览器经远程出网」后，浏览器走 Mac 自己的网络，这里不再作用于浏览器。'),
+    h('p.settings-desc', '用于下载 VS Code、rg 等依赖。终端和 Agent 默认沿用 shell 的网络设置。' +
+      (inNativeShell() ? '启用「浏览器经远程出网」后，浏览器也会使用此代理。' : '')),
     body);
   gatewaySection(gateway, hostApi);
   const load = () => {
@@ -54,7 +55,7 @@ export function networkSettings(box) {
     const err = h('div.error-text', { role: 'alert' });
     const envHint = h('small', cur.envNoProxy?.length
       ? `环境变量 NO_PROXY：${cur.envNoProxy.join('、')}`
-      : '远程没有设置 NO_PROXY 环境变量。');
+      : '当前主机没有设置 NO_PROXY 环境变量。');
     const sync = () => {
       proxyInput.disabled = mode !== 'custom';
       terminalsBox.disabled = mode !== 'custom';
@@ -80,9 +81,9 @@ export function networkSettings(box) {
     body.replaceChildren(
       h('div.set-group',
         h('div.form-row.mode-pick', { role: 'radiogroup', 'aria-label': '代理模式' },
-          radio('net-mode', 'env', '跟随远程环境', '读你登录 shell 里的 HTTPS_PROXY，再读 ALL_PROXY；都没有时直连。', mode === 'env'),
+          radio('net-mode', 'env', '跟随主机环境', '优先使用登录 shell 的 HTTPS_PROXY，其次使用 ALL_PROXY。都未设置时直连。', mode === 'env'),
           radio('net-mode', 'custom', '自定义代理', '支持 http://、https://、socks5://、socks5h://，可以带账号；密码不会显示。', mode === 'custom'),
-          radio('net-mode', 'off', '不使用代理', '下载和浏览器出网都直连；NO_PROXY 仍用于本地/内网地址。', mode === 'off')),
+          radio('net-mode', 'off', '不使用代理', '下载和浏览器出网都直连。NO_PROXY 仍用于本机和内网地址。', mode === 'off')),
         h('div.set-row', h('div.lbl', '代理地址', h('small', '只对「自定义代理」生效；保存后新的连接立即使用。')), proxyInput),
         h('div.set-row', h('label.lbl', terminalsBox, '新开的终端和 Agent 也用这个代理', terminalsNote, terminalsDirect)),
         h('p.settings-desc.net-current', `当前生效：${cur.effectiveProxy || '直连'}（来源：${effectiveSourceText(cur)}）`)),
@@ -127,7 +128,7 @@ export function networkSettings(box) {
           } }, '保存')),
         result,
         err,
-        h('p.hint', `配置文件：${cur.configPath || '~/.config/loom/config.json'}。密码只保存在远程本地，界面和日志只显示 ***。`)));
+        h('p.hint', `配置文件：${cur.configPath || '~/.config/loom/config.json'}。密码只保存在当前主机，界面和日志只显示 ***。`)));
     sync();
   };
   load();

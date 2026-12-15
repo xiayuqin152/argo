@@ -2488,7 +2488,7 @@ mark.set-hit { background: var(--data-match); color: inherit; border-radius: 2px
 .settings-panel .net-h { margin: 22px 0 4px; font-size: var(--fs-lg); font-weight: 600; }
 @media (max-width: 720px) {
   .settings-body { flex-direction: column; }
-  .settings-nav { width: auto; flex-direction: row; padding: 6px 12px; border-right: 0; border-bottom: 1px solid var(--seam); overflow-x: auto; }
+  .settings-nav { width: auto; flex-direction: row; padding: 6px 12px; border-right: 0; border-bottom: 1px solid var(--seam); overflow-x: auto; scroll-padding-inline: 12px; }
   .settings-nav-heading, .settings-sub { display: none; }
   .settings-search { flex: 1; margin-left: 0; }
 }

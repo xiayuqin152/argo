@@ -317,6 +317,7 @@ try {
   await until(settingsOpen, '设置页可见');
 
   console.log('5. 设置页搜索');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 570, height: 860, deviceScaleFactor: 1, mobile: false });
   await ev(`document.querySelector('#settings .settings-tab[data-cat=terminal]').click()`);
   ok(await ev(`window.loom.command('find')`), '⌘F（find）在设置页里被接住');
   ok(await ev(`document.activeElement?.classList.contains('settings-search')`), '焦点到设置搜索框');
@@ -324,6 +325,15 @@ try {
   // three switches share 「自动续跑」.
   await typeText('自动续跑');
   await until(`document.querySelector('#settings .settings-tab[aria-selected=true]')?.dataset.cat === 'resume'`, '当前类别没有命中，自动展开有命中的「出错与续跑」');
+  ok(await ev(`(() => {
+    const nav = document.querySelector('#settings .settings-nav');
+    const selected = nav.querySelector('[aria-selected=true]').getBoundingClientRect();
+    const bounds = nav.getBoundingClientRect();
+    return nav.getAttribute('aria-orientation') === 'horizontal' && selected.left >= bounds.left && selected.right <= bounds.right &&
+      document.activeElement.classList.contains('settings-search');
+  })()`), '窄窗搜索时选中的分类完整可见，输入焦点保留');
+  await shot('search-narrow');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
   const expect = ['出错后自动续跑', '计划没做完时自动续跑', '每个 Agent 最多自动续跑几次'];
   ok(JSON.stringify(await ev(shownRows)) === JSON.stringify(expect), '只留命中的三行');
   ok(await ev(`[...document.querySelectorAll('#settings .settings-panel:not([hidden]) mark.set-hit')].every((m) => m.textContent === '自动续跑') && document.querySelectorAll('#settings .settings-panel:not([hidden]) mark.set-hit').length >= 3`), '命中的关键词高亮');

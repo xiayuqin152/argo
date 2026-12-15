@@ -218,7 +218,7 @@ test('every settings category renders text without a literal null or undefined',
     // The conditional checkpoint-error row is still rendered when present.
     const agent = list.find((p) => (p.getAttribute('id') || '').includes('settings-panel-agent'));
     assert.ok(agent, 'agent settings panel exists');
-    assert.match(agent.textContent, /Agent 改文件的确认由 Claude 自己的权限模式决定/);
+    assert.match(agent.textContent, /Agent 改文件的确认Claude 按自身权限模式处理改动/);
     // The TPS gateway row sits with the status-bar Token switch (IA-03).
     const terminal = list.find((p) => (p.getAttribute('id') || '').includes('settings-panel-terminal'));
     assert.match(terminal.textContent, /Token 速度：网关校准/);
