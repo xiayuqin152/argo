@@ -556,11 +556,10 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 			if err != nil {
 				return gitStamp{}
 			}
-			target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
-			if !ok {
+			target, ok := gitx.ParseGitFile(raw)
+			if !ok || target == "" {
 				return gitStamp{}
 			}
-			target = strings.TrimSpace(target)
 			if !filepath.IsAbs(target) {
 				target = filepath.Join(root, target)
 			}
@@ -582,7 +581,7 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 			if err != nil {
 				commonCacheable = false
 			} else {
-				cd := strings.TrimSpace(string(raw))
+				cd := strings.TrimRight(string(raw), "\r\n")
 				if !filepath.IsAbs(cd) {
 					cd = filepath.Join(gitDir, cd)
 				}
@@ -903,11 +902,11 @@ func (s *Server) gitStatus(w http.ResponseWriter, r *http.Request) {
 func operationOf(ctx context.Context, root string) *gitx.Operation {
 	gitDir, _, ok := gitx.Dirs(root)
 	if !ok {
-		out, err := gitx.Run(ctx, root, nil, "rev-parse", "--absolute-git-dir")
+		var err error
+		gitDir, err = gitx.GitDirContext(ctx, root)
 		if err != nil {
 			return nil
 		}
-		gitDir = strings.TrimSpace(string(out))
 	}
 	return gitx.ReadOperation(gitDir)
 }
@@ -932,11 +931,10 @@ func (s *Server) abortTargetOf(ctx context.Context, wsID, root string) (abortTar
 	if err != nil {
 		return abortTarget{}, err
 	}
-	out, err := gitx.Run(ctx, top, nil, "rev-parse", "--absolute-git-dir")
+	gitDir, err := gitx.GitDirContext(ctx, top)
 	if err != nil {
 		return abortTarget{}, err
 	}
-	gitDir := strings.TrimSpace(string(out))
 	return abortTarget{top: top, gitDir: gitDir, op: gitx.ReadOperation(gitDir)}, nil
 }
 

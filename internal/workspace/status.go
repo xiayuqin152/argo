@@ -31,12 +31,11 @@ func (s *Store) SetStatus(id, status string) (Workspace, error) {
 	if !ValidStatus(status) {
 		return Workspace{}, fmt.Errorf("%w：人工状态必须是 todo、in-progress、in-review、completed 或空字符串", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]
 		if w.ID != id {

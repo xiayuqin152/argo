@@ -208,7 +208,7 @@ func projectRootRemovalPlan(f file, p Project, index int) (ProjectRootRemovalPla
 func (s *Store) ProjectRootRemovalPlan(id, path string) (ProjectRootRemovalPlan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.read(workspaceQuery)
 	if err != nil {
 		return ProjectRootRemovalPlan{}, err
 	}
@@ -251,12 +251,11 @@ func (s *Store) RemoveProjectRoot(id, path, revision string) (Project, error) {
 	if revision == "" {
 		return Project{}, fmt.Errorf("%w：解除登记前必须读取影响计划", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Project{}, err
 	}
+	defer unlock()
 	for i := range f.Projects {
 		p := &f.Projects[i]
 		if p.ID != id {
@@ -300,7 +299,7 @@ func (s *Store) RemoveProjectRoot(id, path, revision string) (Project, error) {
 		kept = append(kept, p.Roots[index+1:]...)
 		p.Roots = kept
 		p.Path = plan.NextDefaultPath
-		labelRootNames(p.Roots)
+		refreshRootMetadata(p.Roots)
 		for j := range f.Workspaces {
 			w := &f.Workspaces[j]
 			if w.ProjectID != p.ID || len(w.Focus) == 0 {

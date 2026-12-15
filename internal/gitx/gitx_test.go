@@ -543,3 +543,25 @@ func TestMergeTreeResolvesCommonWithoutRevParse(t *testing.T) {
 		t.Fatalf("expected 1 merge-tree call without rev-parse, got %v", got)
 	}
 }
+
+func TestMergeTreePreservesTrailingSpaceInCommonDir(t *testing.T) {
+	ctx := context.Background()
+	supported, _, err := MergeTreeSupported(ctx)
+	if err != nil || !supported {
+		t.Skip("merge-tree unsupported")
+	}
+
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	gitDir := filepath.Join(base, "gitdir ")
+	runTestGit(t, base, "init", "-q", "--separate-git-dir", gitDir, repo)
+	runTestGit(t, repo, "commit", "-q", "--allow-empty", "-m", "initial")
+	// Starting below the root makes MergeTree resolve the common directory through git.
+	sub := filepath.Join(repo, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if conflicts, err := MergeTree(ctx, sub, "HEAD", "HEAD"); err != nil || len(conflicts) != 0 {
+		t.Fatalf("MergeTree in subdirectory = (%v, %v), want a clean merge", conflicts, err)
+	}
+}

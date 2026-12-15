@@ -22,8 +22,9 @@ import (
 // repos/pack/main, repos/style/main with a worktree repos/style/worktrees/exp,
 // and repos/idle/main the Agent never touches.
 type rootEnv struct {
-	*testEnv
-	root, pack, style, exp, idle string
+	base, root, pack, style, exp, idle string
+	ws                                 workspace.Workspace
+	mux                                *http.ServeMux
 }
 
 func newRootEnv(t *testing.T) *rootEnv {
@@ -33,7 +34,7 @@ func newRootEnv(t *testing.T) *rootEnv {
 	old := time.Now().Add(-2 * time.Hour).Format(time.RFC3339)
 	t.Setenv("GIT_COMMITTER_DATE", old)
 	t.Setenv("GIT_AUTHOR_DATE", old)
-	e := &rootEnv{root: root,
+	e := &rootEnv{base: base, root: root,
 		pack: newRepo(t, filepath.Join(root, "repos/pack/main")), style: newRepo(t, filepath.Join(root, "repos/style/main")),
 		idle: newRepo(t, filepath.Join(root, "repos/idle/main"))}
 	e.exp = filepath.Join(root, "repos/style/worktrees/exp")
@@ -45,7 +46,7 @@ func newRootEnv(t *testing.T) *rootEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := workspacetest.Create(ws, "w", []workspace.Root{r})
+	e.ws, err = workspacetest.Create(ws, "w", []workspace.Root{r})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,12 +54,25 @@ func newRootEnv(t *testing.T) *rootEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	svc.Register(mux)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	e.testEnv = &testEnv{base: base, repo: e.pack, ws: w, svc: svc, srv: srv}
+	e.mux = http.NewServeMux()
+	svc.Register(e.mux)
 	return e
+}
+
+func (e *rootEnv) do(t *testing.T, method, path string, body, out any) int {
+	t.Helper()
+	var input string
+	if body != nil {
+		input = jsonOf(t, body)
+	}
+	resp := httptest.NewRecorder()
+	e.mux.ServeHTTP(resp, httptest.NewRequest(method, path, strings.NewReader(input)))
+	if out != nil {
+		if err := json.Unmarshal(resp.Body.Bytes(), out); err != nil {
+			t.Fatalf("%s %s returned %d: %v", method, path, resp.Code, err)
+		}
+	}
+	return resp.Code
 }
 
 // FT174-01: an Agent working at a workspace root that is no repository
@@ -235,6 +249,59 @@ func TestLooseFilesOfAWorkspaceRootAgent(t *testing.T) {
 	fakeSnapshots(t, map[string]model.Snapshot{"run-c": {Agents: []model.Agent{{Status: model.Active, UserTurns: []model.Entry{{Time: turn}}, Seen: now}}}})
 	if code := e.do(t, "GET", "/api/review/agent-loose?"+q("ws", e.ws.ID, "run", "run-c"), nil, &got); code != 200 || len(got.Files) != 0 {
 		t.Fatalf("repository cwd: %d %+v", code, got)
+	}
+}
+
+func TestLooseFilesWithoutGit(t *testing.T) {
+	e := newRootEnv(t)
+	plain := filepath.Join(e.root, "plain")
+	write(t, filepath.Join(plain, "scratch.tmp"), "scratch\n")
+
+	t.Setenv("PATH", t.TempDir())
+	now := time.Now()
+	savedBirthOf := birthOf
+	t.Cleanup(func() { birthOf = savedBirthOf })
+	birthOf = func(string) (time.Time, bool) { return now.Add(-time.Minute), true }
+	for _, tc := range []struct {
+		name, dir, file string
+		protected       bool
+	}{
+		{"repo", e.pack, "README.md", true},
+		{"linked-subdir", filepath.Join(e.exp, "src"), "app.go", true},
+		{"plain", plain, "scratch.tmp", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "run-" + tc.name
+			if err := store.Create(model.Manifest{Version: 1, ID: id, Created: now.Add(-time.Hour), CWD: tc.dir}); err != nil {
+				t.Fatal(err)
+			}
+			fakeSnapshots(t, map[string]model.Snapshot{id: {Agents: []model.Agent{{
+				Status: model.Active, UserTurns: []model.Entry{{Time: now.Add(-10 * time.Minute)}}, Seen: now,
+			}}}})
+
+			var got LooseFiles
+			if code := e.do(t, "GET", "/api/review/agent-loose?"+q("ws", e.ws.ID, "run", id), nil, &got); code != http.StatusOK {
+				t.Fatalf("list status = %d, want 200", code)
+			}
+			body := map[string]string{"ws": e.ws.ID, "run": id, "name": tc.file}
+			deleted := e.do(t, "POST", "/api/review/agent-loose/delete", body, nil)
+			_, statErr := os.Stat(filepath.Join(tc.dir, tc.file))
+			if tc.protected {
+				if got.Dir != "" || got.Files == nil || len(got.Files) != 0 {
+					t.Errorf("repository files listed: %+v", got)
+				}
+				if deleted != http.StatusConflict || statErr != nil {
+					t.Errorf("repository deletion: status = %d, stat = %v, want 409 and file retained", deleted, statErr)
+				}
+				return
+			}
+			if got.Dir != tc.dir || len(got.Files) != 1 || got.Files[0].Name != tc.file {
+				t.Errorf("plain directory list = %+v, want %s in %s", got, tc.file, tc.dir)
+			}
+			if deleted != http.StatusOK || !os.IsNotExist(statErr) {
+				t.Errorf("plain directory deletion: status = %d, stat = %v, want 200 and file removed", deleted, statErr)
+			}
+		})
 	}
 }
 

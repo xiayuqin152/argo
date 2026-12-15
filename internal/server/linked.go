@@ -855,19 +855,8 @@ func (l *linkedWorktrees) label(path string) (workspace.Root, bool) {
 
 // adminDir is a linked worktree's administrative directory, from its .git file.
 func adminDir(path string) string {
-	b, err := os.ReadFile(filepath.Join(path, ".git"))
-	if err != nil {
-		return ""
-	}
-	dir, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
-	if !ok {
-		return ""
-	}
-	dir = strings.TrimSpace(dir)
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(path, dir)
-	}
-	return filepath.Clean(dir)
+	dir, _, _ := gitx.Dirs(path)
+	return dir
 }
 
 // reflogTime is when HEAD's reflog was last written: every commit, checkout,

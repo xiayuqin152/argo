@@ -49,12 +49,11 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 	if len(paths) == 0 {
 		return Project{}, nil, fmt.Errorf("%w：没有选择目录", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Project{}, nil, err
 	}
+	defer unlock()
 	for i := range f.Projects {
 		p := &f.Projects[i]
 		if p.ID != id {
@@ -101,7 +100,7 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 		if !added {
 			return *p, selected, nil
 		}
-		labelRootNames(p.Roots)
+		refreshRootMetadata(p.Roots)
 		if err := s.write(f); err != nil {
 			return Project{}, nil, err
 		}
@@ -191,15 +190,20 @@ func LabelManualRoots(roots []Root) []Root {
 	return out
 }
 
-// labelRootNames refreshes display labels without changing saved identities or
-// directory kinds, including historical aliases that each own a context.
-func labelRootNames(roots []Root) {
-	names := map[string]string{}
-	for _, r := range LabelManualRoots(roots) {
-		names[r.Path] = r.Name
+// refreshRootMetadata applies current checkout metadata to the saved paths.
+// Historical aliases keep their own context identities.
+func refreshRootMetadata(roots []Root) {
+	labeled := LabelManualRoots(roots)
+	byPath := make(map[string]int, len(labeled))
+	for i, r := range labeled {
+		byPath[r.Path] = i
 	}
 	for i := range roots {
-		roots[i].Name = names[roots[i].Path]
+		r := labeled[byPath[roots[i].Path]]
+		roots[i].Name = r.Name
+		roots[i].Repo = r.Repo
+		roots[i].Kind = r.Kind
+		roots[i].Worktree = r.Worktree
 	}
 }
 

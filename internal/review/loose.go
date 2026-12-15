@@ -61,7 +61,8 @@ func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseF
 		return out, err
 	}
 	dir := r.Real
-	if gitx.Toplevel(dir) != "" {
+	// Protect on-disk work trees even when git cannot run or discover them.
+	if gitx.WorkTreeOf(dir) != "" || gitx.Toplevel(dir) != "" {
 		return out, nil
 	}
 	out.Dir = dir

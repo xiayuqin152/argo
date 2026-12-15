@@ -38,6 +38,12 @@ func ReadGitFile(path string) ([]byte, bool) {
 	return readSmallRegularFile(path, maxGitFileBytes)
 }
 
+// ParseGitFile returns the path in a .git pointer file, preserving spaces
+// in the path. A relative path is interpreted from the checkout directory.
+func ParseGitFile(raw []byte) (string, bool) {
+	return strings.CutPrefix(strings.TrimRight(string(raw), "\r\n"), "gitdir: ")
+}
+
 // Which work tree a path is in, without running git: the drawer asks this
 // for every changed file and every run on each refresh (FT84-01, FT87-01).
 
@@ -59,8 +65,7 @@ func Dirs(root string) (gitDir, commonDir string, ok bool) {
 		if !ok {
 			return "", "", false
 		}
-		line := strings.TrimRight(string(raw), "\r\n")
-		target, ok := strings.CutPrefix(line, "gitdir: ")
+		target, ok := ParseGitFile(raw)
 		if !ok || target == "" || strings.ContainsAny(target, "\r\n\x00") {
 			return "", "", false
 		}

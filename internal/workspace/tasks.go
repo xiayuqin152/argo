@@ -217,12 +217,11 @@ func (s *Store) UnretireTask(id, name string) (saved Workspace, missing []string
 }
 
 func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for j := range f.Workspaces {
 		record := &f.Workspaces[j]
 		if record.ID != id {

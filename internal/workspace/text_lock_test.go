@@ -1,7 +1,10 @@
 package workspace
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -12,6 +15,14 @@ func TestPurgeRewritesWorkspacesUnderTheStoreLocks(t *testing.T) {
 	path := filepath.Join(dir, "workspaces.json")
 	a, b, other := OpenAt(path), OpenAt(path), OpenAt(filepath.Join(dir, "other.json"))
 	if err := stateKind.WithTextLock(path, func() error {
+		lock, err := os.OpenFile(path+".lock", os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Errorf("file lock during rewrite = %v, want EWOULDBLOCK", err)
+		}
 		for _, s := range []*Store{a, b} {
 			if s.mu.TryLock() {
 				s.mu.Unlock()

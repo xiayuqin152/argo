@@ -5,9 +5,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
+	"loom/internal/discover"
 	pathutil "loom/internal/paths"
 )
 
@@ -125,6 +130,129 @@ func TestAddScanRootsValidatesAndDedupes(t *testing.T) {
 	// An unknown project is ErrNotFound.
 	if _, err := s.AddScanRoots("no-such-project", []string{root}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown project: %v", err)
+	}
+}
+
+func TestConcurrentScanRootAddAndWorkspaceRename(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspaces.json")
+	root, scanRoot := t.TempDir(), t.TempDir()
+	if err := stateKind.Write(path, file{
+		Version:    stateKind.Current,
+		Projects:   []Project{{ID: "p", Path: root, Roots: []Root{{Path: root, Kind: KindFolder}}}},
+		Workspaces: []Workspace{{ID: "w", ProjectID: "p", Name: "original"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first inspection happens after AddScanRoots has read its snapshot.
+	// Let the other Store attempt its rename before allowing the add to write.
+	inspecting, resume := make(chan struct{}), make(chan struct{})
+	var paused atomic.Bool
+	originalInspect := inspect
+	inspect = func(path string) (discover.Checkout, error) {
+		if paused.CompareAndSwap(false, true) {
+			close(inspecting)
+			<-resume
+		}
+		return originalInspect(path)
+	}
+	defer func() { inspect = originalInspect }()
+
+	addStore, renameStore := OpenAt(path), OpenAt(path)
+	for _, s := range []*Store{addStore, renameStore} {
+		if w, err := s.GetReadOnly("w"); err != nil || w.Name != "original" {
+			t.Fatalf("initial workspace = %q, %v", w.Name, err)
+		}
+	}
+	runOverlappingStoreUpdates(t, path, inspecting, resume, func() error {
+		_, err := addStore.AddScanRoots("p", []string{scanRoot})
+		return err
+	}, func() error {
+		_, err := renameStore.Update("w", ptr("renamed"), nil)
+		return err
+	})
+
+	saved := OpenAt(path)
+	project, projectErr := saved.GetProjectReadOnly("p")
+	workspace, workspaceErr := saved.GetReadOnly("w")
+	if projectErr != nil || workspaceErr != nil {
+		t.Fatalf("read project error = %v, workspace error = %v", projectErr, workspaceErr)
+	}
+	if workspace.Name != "renamed" || !slices.Equal(project.ScanRoots, []string{scanRoot}) {
+		t.Fatalf("lost concurrent workspace update: name = %q, scan roots = %v", workspace.Name, project.ScanRoots)
+	}
+}
+
+func TestConcurrentTaskGroupAssignments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspaces.json")
+	first, second := OpenAt(path), OpenAt(path)
+	_, w, err := first.CreateProject("project", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := t.TempDir(), t.TempDir()
+	linked := func(p Project) []Root {
+		return append(p.Roots, Root{Path: a, Kind: discover.KindWorktree}, Root{Path: b, Kind: discover.KindWorktree})
+	}
+	paused, resume := make(chan struct{}), make(chan struct{})
+	pause := sync.OnceFunc(func() {
+		close(paused)
+		<-resume
+	})
+	first.SetLinked(func(p Project) []Root {
+		pause()
+		return linked(p)
+	})
+	second.SetLinked(linked)
+	runOverlappingStoreUpdates(t, path, paused, resume, func() error {
+		_, err := first.SetTaskOf(w.ID, a, "first")
+		return err
+	}, func() error {
+		_, err := second.SetTaskOf(w.ID, b, "second")
+		return err
+	})
+	got, err := OpenAt(path).GetReadOnly(w.ID)
+	if err != nil || len(got.TaskOf) != 2 || got.TaskOf[a] != "first" || got.TaskOf[b] != "second" {
+		t.Fatalf("lost concurrent task group assignment: %v, %v", got.TaskOf, err)
+	}
+}
+
+func runOverlappingStoreUpdates(t *testing.T, path string, paused, resume chan struct{}, first, second func() error) {
+	t.Helper()
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- first() }()
+	select {
+	case <-paused:
+	case err := <-firstDone:
+		t.Fatalf("first update finished before pausing after its read: %v", err)
+	}
+	// Probe the lock from an independent descriptor. When the lock is absent
+	// or was taken too late, force the second update to save first.
+	probe, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		close(resume)
+		<-firstDone
+		t.Fatal(err)
+	}
+	err = syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	probe.Close()
+	var secondErr error
+	switch {
+	case err == nil:
+		secondErr = second()
+		close(resume)
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- second() }()
+		close(resume)
+		secondErr = <-secondDone
+	default:
+		close(resume)
+		<-firstDone
+		t.Fatal(err)
+	}
+	if firstErr := <-firstDone; firstErr != nil || secondErr != nil {
+		t.Fatalf("updates returned %v, %v", firstErr, secondErr)
 	}
 }
 

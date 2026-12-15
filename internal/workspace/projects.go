@@ -66,7 +66,7 @@ func (s *Store) getProject(id string, readOnly bool) (Project, error) {
 
 	s.mu.Lock()
 	{
-		f, present, err := s.loadWorkspaces(readOnly)
+		f, present, err := s.loadWorkspaces(workspaceQueryMode(readOnly))
 		if err != nil {
 			s.mu.Unlock()
 			return Project{}, err
@@ -76,7 +76,7 @@ func (s *Store) getProject(id string, readOnly bool) (Project, error) {
 			return Project{}, ErrNotFound
 		}
 		if readOnly {
-			if _, err := s.loadTaskGroups(true); err != nil {
+			if _, err := s.loadTaskGroups(workspaceReadOnly); err != nil {
 				s.mu.Unlock()
 				return Project{}, err
 			}
@@ -90,7 +90,7 @@ materialize:
 		return Project{}, ErrNotFound
 	}
 	if !readOnly {
-		labelRootNames(pc.Roots)
+		refreshRootMetadata(pc.Roots)
 	}
 	return pc, nil
 }
@@ -115,7 +115,7 @@ func (s *Store) Projects() ([]Project, error) {
 
 	s.mu.Lock()
 	{
-		f, present, err := s.loadWorkspaces(false)
+		f, present, err := s.loadWorkspaces(workspaceQuery)
 		if err != nil {
 			s.mu.Unlock()
 			return nil, err
@@ -130,7 +130,7 @@ func (s *Store) Projects() ([]Project, error) {
 
 label:
 	for i := range out {
-		labelRootNames(out[i].Roots)
+		refreshRootMetadata(out[i].Roots)
 	}
 	return out, nil
 }
@@ -167,12 +167,11 @@ func (s *Store) CreateProjects(name string, paths []string, separate bool) ([]Cr
 	if err != nil {
 		return nil, fmt.Errorf("%w：%v", ErrInvalid, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 	groups := [][]Root{roots}
 	if separate {
 		groups = nil
@@ -214,12 +213,11 @@ func (s *Store) UpdateProject(id string, name, path *string) (Project, error) {
 		name = &clean
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Project{}, err
 	}
+	defer unlock()
 	for i := range f.Projects {
 		p := &f.Projects[i]
 		if p.ID != id {
@@ -245,12 +243,11 @@ func (s *Store) UpdateProject(id string, name, path *string) (Project, error) {
 
 // DeleteProject only removes an empty group; its directories stay untouched.
 func (s *Store) DeleteProject(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	for i, p := range f.Projects {
 		if p.ID != id {
 			continue

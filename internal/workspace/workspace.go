@@ -172,10 +172,10 @@ type file struct {
 	Workspaces []Workspace `json:"workspaces"`
 	// Groups and PinnedWorkspaces are user-owned display choices. Version 5
 	// prevents a 1.0.11 writer from silently dropping them.
-	Groups           []ProjectGroup `json:"groups,omitempty"`
+	Groups []ProjectGroup `json:"groups,omitempty"`
 	// statefile:discard-safe workspaces: 旧版本丢弃此字段是安全的：只是侧栏项目置顶顺序，项目与工作区记录完整保留，用户在新版重新置顶即可。
-	PinnedProjects   []string       `json:"pinnedProjects,omitempty"`
-	PinnedWorkspaces []string       `json:"pinnedWorkspaces,omitempty"`
+	PinnedProjects   []string `json:"pinnedProjects,omitempty"`
+	PinnedWorkspaces []string `json:"pinnedWorkspaces,omitempty"`
 
 	linked    LinkedFunc // the Store's, for views
 	taskOf    taskGroups // task-groups.json, read with the file (FT105-01)
@@ -249,8 +249,9 @@ type tgFileCache struct {
 	groups taskGroups
 }
 
-// Store is workspaces.json in the config directory. All access goes through
-// one Store per process; writes replace the file atomically.
+// Store owns workspaces.json and its task groups. Its mutex protects the
+// local cache and view state. Writers also lock a sibling file across the
+// read, change and atomic replacement.
 type Store struct {
 	mu       sync.RWMutex
 	path     string
@@ -311,9 +312,8 @@ func OpenAt(path string) *Store {
 	return s
 }
 
-// open lists the stores of this process: the purge of internal data
-// rewrites workspaces.json holding the lock of every store on it, so none
-// of their read-modify-writes interleaves with it (BG212-02).
+// open lists the stores of this process so the text purge can invalidate
+// their caches while holding their mutexes (BG212-02).
 var open struct {
 	mu     sync.Mutex
 	stores []*Store
@@ -332,7 +332,12 @@ var _ = statefile.LockText(stateKind.Name, func(path string, fn func() error) er
 		s.mu.Lock()
 		defer s.mu.Unlock()
 	}
-	err := fn()
+	lock, err := lockWorkspaceFile(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	err = fn()
 	for _, s := range held {
 		s.invalidateCacheLocked()
 	}
@@ -355,6 +360,59 @@ func (s *Store) stateKind() *statefile.Kind {
 		return s.kind
 	}
 	return stateKind
+}
+
+// Take Store mutexes before this lock when both are needed. The lock file
+// stays in place because each atomic replacement gives workspaces.json a
+// new inode.
+func lockWorkspaceFile(path string) (*os.File, error) {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("锁定 %s：%w", lock.Name(), err)
+	}
+	return lock, nil
+}
+
+// Reads may use the in-memory view when the config directory is read-only.
+func (s *Store) lockWorkspaceRecovery() (*os.File, error) {
+	lock, err := lockWorkspaceFile(s.path)
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+		return nil, nil
+	}
+	return lock, err
+}
+
+func (s *Store) beginUpdate() (file, func(), error) {
+	s.mu.Lock()
+	if err := paths.PrivateDir(filepath.Dir(s.path)); err != nil {
+		s.mu.Unlock()
+		return file{}, nil, err
+	}
+	lock, err := lockWorkspaceFile(s.path)
+	if err != nil {
+		s.mu.Unlock()
+		return file{}, nil, err
+	}
+	unlock := func() {
+		lock.Close()
+		s.mu.Unlock()
+	}
+	f, err := s.read(workspaceWriteLocked)
+	if err != nil {
+		unlock()
+		return file{}, nil, err
+	}
+	return f, unlock, nil
 }
 
 func cloneProject(p Project) Project {
@@ -483,32 +541,51 @@ func cloneFileRaw(f file) file {
 	return f
 }
 
-// loadWorkspaces returns a raw, unlabeled, read-only snapshot of workspaces.json
-// under s.mu, plus present == true when a document was loaded. Callers must not
-// mutate slices or maps inside the returned file without cloning.
-func (s *Store) loadWorkspaces(readOnly bool) (file, bool, error) {
+type workspaceLoadMode uint8
+
+const (
+	workspaceReadOnly workspaceLoadMode = iota
+	workspaceQuery
+	workspaceWriteLocked
+)
+
+func workspaceQueryMode(readOnly bool) workspaceLoadMode {
+	if readOnly {
+		return workspaceReadOnly
+	}
+	return workspaceQuery
+}
+
+// loadWorkspaces returns a raw snapshot under s.mu. Callers clone it
+// before changing it. Queries only lock and reread when a load may migrate,
+// quarantine, or publish a statefile warning.
+func (s *Store) loadWorkspaces(mode workspaceLoadMode) (file, bool, error) {
 	stamp, statErr := statFileStamp(s.path)
 	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && s.wsCache.valid && s.wsCache.stamp == stamp {
 		return s.wsCache.file, true, nil
 	}
+	s.wsCache = wsFileCache{}
 	k := s.stateKind()
-	load := k.Load
-	if readOnly {
-		load = k.LoadReadOnly
+	load := k.LoadReadOnly
+	if mode == workspaceWriteLocked {
+		load = k.Load
 	}
 	doc, err := load(s.path)
+	if mode == workspaceQuery && (err != nil || doc.Warning != nil || (doc.Data != nil && doc.From != k.Current)) {
+		return s.reloadWorkspaceFile()
+	}
 	if err != nil {
-		s.wsCache = wsFileCache{}
 		return file{}, false, err
 	}
 	if doc.Data == nil {
-		s.wsCache = wsFileCache{}
 		return file{Version: k.Current, Projects: []Project{}, Workspaces: []Workspace{}}, false, nil
 	}
 	var f file
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		s.wsCache = wsFileCache{}
-		if readOnly {
+		if mode == workspaceQuery {
+			return s.reloadWorkspaceFile()
+		}
+		if mode == workspaceReadOnly {
 			return file{}, false, err
 		}
 		if _, err := k.Reject(s.path, doc, err); err != nil {
@@ -522,22 +599,34 @@ func (s *Store) loadWorkspaces(readOnly bool) (file, bool, error) {
 	if f.Projects == nil {
 		f.Projects = []Project{}
 	}
-	f, isolated := s.isolate(k, f, readOnly || doc.ReadOnly)
+	f, isolated := s.isolate(k, f, mode != workspaceWriteLocked || doc.ReadOnly)
+	if isolated && mode == workspaceQuery {
+		return s.reloadWorkspaceFile()
+	}
 	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && doc.From == k.Current && !doc.ReadOnly && doc.Warning == nil && !isolated {
 		if after, err := statFileStamp(s.path); err == nil && after == stamp {
 			s.wsCache = wsFileCache{valid: true, stamp: stamp, file: cloneFileRaw(f)}
-		} else {
-			s.wsCache = wsFileCache{}
 		}
-	} else {
-		s.wsCache = wsFileCache{}
 	}
 	return f, true, nil
 }
 
-func (s *Store) read() (file, error) {
+// reloadWorkspaceFile rechecks the file once the lock is held.
+func (s *Store) reloadWorkspaceFile() (file, bool, error) {
+	lock, err := s.lockWorkspaceRecovery()
+	if err != nil {
+		return file{}, false, err
+	}
+	if lock == nil {
+		return s.loadWorkspaces(workspaceReadOnly)
+	}
+	defer lock.Close()
+	return s.loadWorkspaces(workspaceWriteLocked)
+}
+
+func (s *Store) read(mode workspaceLoadMode) (file, error) {
 	k := s.stateKind()
-	raw, present, err := s.loadWorkspaces(false)
+	raw, present, err := s.loadWorkspaces(mode)
 	if err != nil {
 		return file{}, err
 	}
@@ -547,13 +636,12 @@ func (s *Store) read() (file, error) {
 	f := cloneFileRaw(raw)
 	// An unreadable task-groups.json only loses the manual grouping in
 	// views; SetTaskOf refuses to write over it (taskOfErr).
-	tg, tgErr := s.loadTaskGroups(false)
+	tg, tgErr := s.loadTaskGroups(mode)
 	f.taskOf = cloneTaskGroups(tg)
 	f.taskOfErr = tgErr
 	for i := range f.Projects {
-		// Display names follow today's checkout metadata, including worktrees
-		// created since registration. Saved paths remain the identities.
-		labelRootNames(f.Projects[i].Roots)
+		// Checkout metadata follows the filesystem. Saved paths remain the identities.
+		refreshRootMetadata(f.Projects[i].Roots)
 	}
 	f.linked = s.linked
 	return f, nil
@@ -617,6 +705,7 @@ func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool) {
 	return f, true
 }
 
+// write replaces the file while s.mu and the sibling file lock are held.
 func (s *Store) write(f file) error {
 	k := s.stateKind()
 	f.Version = k.Current
@@ -728,7 +817,7 @@ func (s *Store) listWithRevision(readOnly bool) ([]Workspace, uint64, error) {
 
 	s.mu.Lock()
 	{
-		f, present, loadErr := s.loadWorkspaces(readOnly)
+		f, present, loadErr := s.loadWorkspaces(workspaceQueryMode(readOnly))
 		if loadErr != nil {
 			s.mu.Unlock()
 			return nil, 0, loadErr
@@ -738,7 +827,7 @@ func (s *Store) listWithRevision(readOnly bool) ([]Workspace, uint64, error) {
 			s.mu.Unlock()
 			return []Workspace{}, rev, nil
 		}
-		tg, tgErr := s.loadTaskGroups(readOnly)
+		tg, tgErr := s.loadTaskGroups(workspaceQueryMode(readOnly))
 		if readOnly && tgErr != nil {
 			s.mu.Unlock()
 			return nil, 0, tgErr
@@ -754,11 +843,11 @@ materialize:
 	if !snap.present {
 		return []Workspace{}, snap.rev, nil
 	}
-	// Run labelRootNames and workspaceFromProject outside Store.mu so O(R)
+	// Materialize roots outside Store.mu so O(R)
 	// filesystem inspection never blocks concurrent Store readers or writers.
 	if !readOnly {
 		for pid, p := range snap.projects {
-			labelRootNames(p.Roots)
+			refreshRootMetadata(p.Roots)
 			snap.projects[pid] = p
 		}
 	}
@@ -812,7 +901,7 @@ func (s *Store) get(id string, readOnly bool) (Workspace, error) {
 
 	s.mu.Lock()
 	{
-		f, present, loadErr := s.loadWorkspaces(readOnly)
+		f, present, loadErr := s.loadWorkspaces(workspaceQueryMode(readOnly))
 		if loadErr != nil {
 			s.mu.Unlock()
 			return Workspace{}, loadErr
@@ -821,7 +910,7 @@ func (s *Store) get(id string, readOnly bool) (Workspace, error) {
 			s.mu.Unlock()
 			return Workspace{}, ErrNotFound
 		}
-		tg, tgErr := s.loadTaskGroups(readOnly)
+		tg, tgErr := s.loadTaskGroups(workspaceQueryMode(readOnly))
 		if readOnly && tgErr != nil {
 			s.mu.Unlock()
 			return Workspace{}, tgErr
@@ -835,7 +924,7 @@ materialize:
 		return Workspace{}, err
 	}
 	if !readOnly {
-		labelRootNames(pc.Roots)
+		refreshRootMetadata(pc.Roots)
 	}
 	return workspaceFromProject(w, pc, taskOf, linked), nil
 }
@@ -874,7 +963,7 @@ func (s *Store) ProjectName(wsID string) string {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, present, err := s.loadWorkspaces(false)
+	f, present, err := s.loadWorkspaces(workspaceQuery)
 	if err != nil || !present {
 		return ""
 	}
@@ -892,14 +981,14 @@ func (s *Store) GetReadOnly(id string) (Workspace, error) {
 // decoration. The caller holds the Store lock.
 func (s *Store) readOnly() (file, error) {
 	k := s.stateKind()
-	raw, present, err := s.loadWorkspaces(true)
+	raw, present, err := s.loadWorkspaces(workspaceReadOnly)
 	if err != nil {
 		return file{}, err
 	}
 	if !present {
 		return file{Version: k.Current, linked: s.linked}, nil
 	}
-	tg, err := s.loadTaskGroups(true)
+	tg, err := s.loadTaskGroups(workspaceReadOnly)
 	if err != nil {
 		return file{}, err
 	}
@@ -930,7 +1019,7 @@ func (s *Store) ExistsReadOnly(id string) (bool, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, present, err := s.loadWorkspaces(true)
+	f, present, err := s.loadWorkspaces(workspaceReadOnly)
 	if err != nil || !present {
 		return false, err
 	}
@@ -1032,12 +1121,11 @@ func (s *Store) Create(name, projectID string) (Workspace, error) {
 	if projectID == "" {
 		return Workspace{}, fmt.Errorf("%w：缺少 projectId", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	if f.nameTaken(projectID, "", name) {
 		return Workspace{}, fmt.Errorf("%w：已有同名工作区", ErrInvalid)
 	}
@@ -1068,12 +1156,11 @@ func (s *Store) Update(id string, name *string, focus *[]string) (Workspace, err
 		}
 		name = &clean
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]
 		if w.ID != id {
@@ -1107,12 +1194,11 @@ func (s *Store) Update(id string, name *string, focus *[]string) (Workspace, err
 // SetNotify stores the workspace's notification level. It is a preference,
 // not an edit of the workspace, so Updated does not change.
 func (s *Store) SetNotify(id, level string) (Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]
 		if w.ID != id {
@@ -1173,12 +1259,11 @@ func (f file) focus(w Workspace, paths []string) ([]string, error) {
 // paths the project no longer lists are dropped. The project must still
 // exist.
 func (s *Store) Restore(w Workspace) (Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for _, x := range f.Workspaces {
 		if x.ID == w.ID {
 			return Workspace{}, fmt.Errorf("%w：工作区已存在", ErrConflict)
@@ -1222,12 +1307,11 @@ func (s *Store) Restore(w Workspace) (Workspace, error) {
 // Delete forgets a workspace; its folders are untouched. Direct children stay
 // as independent records with no parent; their own descendants are unchanged.
 func (s *Store) Delete(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	for i, w := range f.Workspaces {
 		if w.ID == id {
 			f.Workspaces = append(f.Workspaces[:i], f.Workspaces[i+1:]...)

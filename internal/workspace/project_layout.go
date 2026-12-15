@@ -75,7 +75,7 @@ func layoutOf(f file) ProjectLayout {
 func (s *Store) ProjectLayout() (ProjectLayout, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, _, err := s.loadWorkspaces(false)
+	f, _, err := s.loadWorkspaces(workspaceQuery)
 	if err != nil {
 		return ProjectLayout{}, err
 	}
@@ -151,12 +151,11 @@ func (s *Store) CreateProjectGroup(name, projectID string) (ProjectLayout, error
 	if err != nil {
 		return ProjectLayout{}, fmt.Errorf("%w：%v", ErrInvalid, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if projectID != "" && projectIndex(f.Projects, projectID) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}
@@ -181,12 +180,11 @@ func (s *Store) UpdateProjectGroup(id string, name *string, collapsed *bool) (Pr
 		}
 		name = &clean
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	i := groupIndex(f.Groups, id)
 	if i < 0 {
 		return ProjectLayout{}, ErrNotFound
@@ -203,12 +201,11 @@ func (s *Store) UpdateProjectGroup(id string, name *string, collapsed *bool) (Pr
 // DeleteProjectGroup dissolves only the display relation. Its Projects remain
 // in f.Projects and consequently return to the ungrouped section.
 func (s *Store) DeleteProjectGroup(id string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	i := groupIndex(f.Groups, id)
 	if i < 0 {
 		return ProjectLayout{}, ErrNotFound
@@ -219,12 +216,11 @@ func (s *Store) DeleteProjectGroup(id string) (ProjectLayout, error) {
 
 // SetProjectGroup moves a Project to a group; an empty groupID ungroups it.
 func (s *Store) SetProjectGroup(projectID, groupID string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if projectIndex(f.Projects, projectID) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}
@@ -245,12 +241,11 @@ func (s *Store) SetProjectGroup(projectID, groupID string) (ProjectLayout, error
 // ReorderProjectGroups replaces the group order. ids must be exactly the
 // current IDs once each so a stale or partial request cannot delete a group.
 func (s *Store) ReorderProjectGroups(ids []string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if len(ids) != len(f.Groups) {
 		return ProjectLayout{}, fmt.Errorf("%w：项目组顺序必须包含全部项目组", ErrInvalid)
 	}
@@ -272,12 +267,11 @@ func (s *Store) ReorderProjectGroups(ids []string) (ProjectLayout, error) {
 // another pinned Workspace. Repeating a pin with beforeID reorders only the
 // Pinned section; the original Project membership and Workspace.Updated stay put.
 func (s *Store) SetWorkspacePinned(id string, pinned bool, beforeID string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if workspaceIndex(f.Workspaces, id) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}
@@ -325,12 +319,11 @@ func (s *Store) SetWorkspacePinned(id string, pinned bool, beforeID string) (Pro
 // inserts it before another pinned Project. Repeating a pin with beforeID reorders
 // only PinnedProjects; Project membership, roots and Workspaces stay untouched.
 func (s *Store) SetProjectPinned(id string, pinned bool, beforeID string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if projectIndex(f.Projects, id) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}

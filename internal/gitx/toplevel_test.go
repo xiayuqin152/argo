@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -27,6 +28,47 @@ func TestTopLevelDistinguishesNotARepoFromBrokenRepo(t *testing.T) {
 	f.Close()
 	if _, err := TopLevel(context.Background(), repo); err == nil || errors.Is(err, ErrNotWorkTree) {
 		t.Fatalf("broken repo must be a real error, got %v", err)
+	}
+}
+
+func TestGitPreservesSpacesInRepositoryPaths(t *testing.T) {
+	ctx := context.Background()
+	base := RealPath(t.TempDir())
+	spaces := [][2]string{{"", ""}, {"", " "}, {" ", " "}}
+	for _, s := range spaces {
+		repo := filepath.Join(base, s[0]+"repo"+s[1])
+		gitDir := filepath.Join(base, s[0]+"gitdir"+s[1])
+		runTestGit(t, base, "init", "-q", "--separate-git-dir", gitDir, repo)
+		if s[1] != "" {
+			runTestGit(t, repo, "sparse-checkout", "set", "src")
+		}
+		if err := os.Mkdir(filepath.Join(repo, "sub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range spaces {
+		repo := filepath.Join(base, s[0]+"repo"+s[1])
+		sub := filepath.Join(repo, "sub")
+		gitDir := filepath.Join(base, s[0]+"gitdir"+s[1])
+		if got, err := TopLevel(ctx, sub); err != nil || got != repo {
+			t.Errorf("TopLevel(%q) = (%q, %v), want (%q, nil)", sub, got, err, repo)
+		}
+		if got := Toplevel(sub); got != repo {
+			t.Errorf("Toplevel(%q) = %q, want %q", sub, got, repo)
+		}
+		if got, err := GitDir(sub); err != nil || got != gitDir {
+			t.Errorf("GitDir(%q) = (%q, %v), want (%q, nil)", sub, got, err, gitDir)
+		}
+		if got := WritePaths(sub, nil); !slices.Equal(got, []string{gitDir, sub}) {
+			t.Errorf("WritePaths(%q) = %q, want [%q %q]", sub, got, gitDir, sub)
+		}
+		var sparse []string
+		if s[1] != "" {
+			sparse = []string{"src"}
+		}
+		if got, err := SparseDirs(ctx, sub); err != nil || !slices.Equal(got, sparse) {
+			t.Errorf("SparseDirs(%q) = (%q, %v), want %q", sub, got, err, sparse)
+		}
 	}
 }
 

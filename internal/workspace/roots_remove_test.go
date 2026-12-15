@@ -222,13 +222,15 @@ func TestProjectRootRemovalPlanRetainsSeparatelyRegisteredNestedTask(t *testing.
 	if _, _, err := s.AddProjectRoot(p.ID, nested); err != nil {
 		t.Fatal(err)
 	}
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.Projects[0].Roots[2].Kind = "worktree"
 	f.Projects[0].Roots[2].Worktree = "nested"
-	if err := s.write(f); err != nil {
+	err = s.write(f)
+	unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	plan, err := s.ProjectRootRemovalPlan(p.ID, main)

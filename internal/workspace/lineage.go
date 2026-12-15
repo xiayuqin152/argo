@@ -39,12 +39,11 @@ func (f file) checkParent(id, parentID string) error {
 // SetParent changes only stacked-work metadata. It never rebases a branch,
 // creates an MR or changes the cross-repository Task grouping.
 func (s *Store) SetParent(id, parentID string) (Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]
 		if w.ID != id {
@@ -71,7 +70,7 @@ func (s *Store) SetParent(id, parentID string) (Workspace, error) {
 func (s *Store) Children(id string) ([]Workspace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.read(workspaceQuery)
 	if err != nil {
 		return nil, err
 	}

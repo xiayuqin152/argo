@@ -32,41 +32,51 @@ func (s *Store) taskGroupsPath() string {
 	return filepath.Join(filepath.Dir(s.path), "task-groups.json")
 }
 
-func (s *Store) loadTaskGroups(readOnly bool) (taskGroups, error) {
+func (s *Store) loadTaskGroups(mode workspaceLoadMode) (taskGroups, error) {
 	path := s.taskGroupsPath()
 	stamp, statErr := statFileStamp(path)
 	if statErr == nil && s.tgCache.valid && s.tgCache.stamp == stamp && (!stamp.exists || stamp.mode.IsRegular()) {
 		return s.tgCache.groups, nil
 	}
+	s.tgCache = tgFileCache{}
 	k := taskGroupsKind
-	load := k.Load
-	if readOnly {
-		load = k.LoadReadOnly
+	load := k.LoadReadOnly
+	if mode == workspaceWriteLocked {
+		load = k.Load
 	}
 	doc, err := load(path)
+	var f taskGroupsFile
+	var decodeErr error
+	if err == nil && doc.Data != nil {
+		decodeErr = json.Unmarshal(doc.Data, &f)
+	}
+	if mode == workspaceQuery && (err != nil || doc.Warning != nil || decodeErr != nil) {
+		lock, lockErr := s.lockWorkspaceRecovery()
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		if lock == nil {
+			return s.loadTaskGroups(workspaceReadOnly)
+		}
+		defer lock.Close()
+		return s.loadTaskGroups(workspaceWriteLocked)
+	}
 	if err != nil {
-		s.tgCache = tgFileCache{}
 		return taskGroups{}, err
 	}
 	if doc.Data == nil {
 		if statErr == nil && !stamp.exists && doc.Warning == nil {
 			if after, err := statFileStamp(path); err == nil && after == stamp {
 				s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: taskGroups{}}
-			} else {
-				s.tgCache = tgFileCache{}
 			}
-		} else {
-			s.tgCache = tgFileCache{}
 		}
 		return taskGroups{}, nil
 	}
-	var f taskGroupsFile
-	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		s.tgCache = tgFileCache{}
-		if readOnly {
-			return nil, err
+	if decodeErr != nil {
+		if mode == workspaceReadOnly {
+			return nil, decodeErr
 		}
-		if _, err := k.Reject(path, doc, err); err != nil {
+		if _, err := k.Reject(path, doc, decodeErr); err != nil {
 			return nil, err
 		}
 		return taskGroups{}, nil
@@ -77,11 +87,7 @@ func (s *Store) loadTaskGroups(readOnly bool) (taskGroups, error) {
 	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && doc.From == k.Current && !doc.ReadOnly && doc.Warning == nil {
 		if after, err := statFileStamp(path); err == nil && after == stamp {
 			s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: cloneTaskGroups(f.Projects)}
-		} else {
-			s.tgCache = tgFileCache{}
 		}
-	} else {
-		s.tgCache = tgFileCache{}
 	}
 	return f.Projects, nil
 }
@@ -96,12 +102,11 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 	if name != "" && (name != TaskDir(name) || strings.HasPrefix(name, ".") || len(name) > 200) {
 		return Workspace{}, fmt.Errorf("%w：任务名 %q 不能用作目录名", ErrInvalid, name)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	if f.taskOfErr != nil {
 		return Workspace{}, fmt.Errorf("读取任务手动归组失败，未修改：%w", f.taskOfErr)
 	}

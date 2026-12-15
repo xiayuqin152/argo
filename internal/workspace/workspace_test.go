@@ -93,9 +93,9 @@ func TestStoreWritesAtomically(t *testing.T) {
 	if err != nil || len(w.Roots) != 1 {
 		t.Fatalf("%+v %v", w, err)
 	}
-	entries, _ := os.ReadDir(filepath.Join(dir, "loom"))
-	if len(entries) != 1 {
-		t.Fatalf("leftovers: %v", entries)
+	entries, err := os.ReadDir(filepath.Join(dir, "loom"))
+	if err != nil || len(entries) != 2 || entries[0].Name() != "workspaces.json" || entries[1].Name() != "workspaces.json.lock" {
+		t.Fatalf("store directory = %v, %v", entries, err)
 	}
 	if got, err := s.Get(w.ID); err != nil || got.Name != "default" {
 		t.Fatalf("get: %+v %v", got, err)
@@ -129,7 +129,7 @@ func TestManualRootsKeepsHistoricalAliasContexts(t *testing.T) {
 		t.Fatalf("historical paths removed %+v %v", roots, err)
 	}
 	store := OpenAt(filepath.Join(base, "workspaces.json"))
-	if err := store.write(file{Projects: []Project{{ID: "p", Name: "p", Path: real, Roots: previous}}, Workspaces: []Workspace{{ID: "w", ProjectID: "p", Name: "old"}}}); err != nil {
+	if err := stateKind.Write(store.path, file{Version: stateKind.Current, Projects: []Project{{ID: "p", Name: "p", Path: real, Roots: previous}}, Workspaces: []Workspace{{ID: "w", ProjectID: "p", Name: "old"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.AddProjectRoot("p", extra); err != nil {

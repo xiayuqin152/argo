@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"loom/internal/gitx"
 )
 
 // GitHead is the HEAD state of one checkout.
@@ -100,9 +102,7 @@ func gitDirFromFile(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	line, _, _ := strings.Cut(string(buf[:n]), "\n")
-	target, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
-	target = strings.TrimSpace(target)
+	target, ok := gitx.ParseGitFile(buf[:n])
 	if !ok || target == "" {
 		return "", fmt.Errorf("%w: %s", ErrNotCheckout, dir)
 	}

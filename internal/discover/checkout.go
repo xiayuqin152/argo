@@ -51,7 +51,7 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 	c.Primary = path
 	b, err := os.ReadFile(filepath.Join(gd, "commondir"))
 	if err == nil {
-		common := strings.TrimSpace(string(b))
+		common := strings.TrimRight(string(b), "\r\n")
 		if common == "" {
 			return c, GitHead{}, fmt.Errorf("空 commondir: %s", gd)
 		}
@@ -68,7 +68,7 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 		if err != nil {
 			return c, GitHead{}, err
 		}
-		target := strings.TrimSpace(string(backlink))
+		target := strings.TrimRight(string(backlink), "\r\n")
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(gd, target)
 		}
