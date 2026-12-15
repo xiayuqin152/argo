@@ -16,6 +16,7 @@ import (
 
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/discover"
 	"loom/internal/procid"
 	"loom/internal/workspace"
 )
@@ -340,6 +341,32 @@ func TestResolveAgentUsesContextWhenCwdIsOmitted(t *testing.T) {
 				t.Errorf("agent launch cwd = %q, want %q", req.CWD, tc.want)
 			}
 		})
+	}
+}
+
+func TestLaunchInMultiRepoTaskUsesAnAvailableRoot(t *testing.T) {
+	s := &Server{WS: workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))}
+	_, ws, err := s.WS.CreateProject("launch", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing, available := filepath.Join(t.TempDir(), "missing"), t.TempDir()
+	s.WS.SetLinked(func(p workspace.Project) []workspace.Root {
+		return append(p.Roots,
+			workspace.Root{Path: missing, Name: "api", Kind: discover.KindWorktree, Worktree: "fix"},
+			workspace.Root{Path: available, Name: "app", Kind: discover.KindWorktree, Worktree: "fix"})
+	})
+	if got, err := s.terminalLaunchCWD(ws.ID, "", "task:fix"); err != nil || got != available {
+		t.Fatalf("task cwd = %q, %v", got, err)
+	}
+	if _, err := s.terminalLaunchCWD(ws.ID, missing, "task:fix"); err == nil {
+		t.Fatal("explicit missing cwd should fail")
+	}
+	if err := os.Remove(available); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.terminalLaunchCWD(ws.ID, "", "task:fix"); err == nil {
+		t.Fatal("must not launch an offline task in an unrelated repository")
 	}
 }
 

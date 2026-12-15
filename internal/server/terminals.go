@@ -1120,8 +1120,8 @@ func (s *Server) terminalLaunchCWD(wsID, cwd, contextKey string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if cwd == "" {
-		cwd, _ = contextRootPath(ws, contextKey)
+	if cwd == "" && (strings.HasPrefix(contextKey, "task:") || strings.HasPrefix(contextKey, "root:")) {
+		return sessionContextCWD(ws, contextKey, "")
 	}
 	return workspaceCWD(ws, cwd)
 }

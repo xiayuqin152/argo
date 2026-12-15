@@ -1957,43 +1957,33 @@ func validSessionContext(ws workspace.Workspace, key, cwd string) error {
 	return invalid("上下文 %q 不属于这个工作区", key)
 }
 
-// sessionContextCWD returns the directory a context-aware new-tab resume
-// starts in. The terminal cwd is kept when it already belongs to key;
-// otherwise the context's own root is used (a task's first repository root, or
-// the root itself), so the cwd and the context passed to validSessionContext
-// agree. A context this workspace does not have, or a root that no longer
-// resolves, is refused like any other bad cwd.
+// Retain an explicit directory within the selected context. An implicit
+// task root may be offline while another repository of the same task is live.
 func sessionContextCWD(ws workspace.Workspace, key, cwd string) (string, error) {
-	if validSessionContext(ws, key, cwd) == nil {
+	if cwd != "" && validSessionContext(ws, key, cwd) == nil {
 		return workspaceCWD(ws, cwd)
 	}
-	path, ok := contextRootPath(ws, key)
-	if !ok {
-		return "", invalid("上下文 %q 不属于这个工作区", key)
-	}
-	return workspaceCWD(ws, path)
-}
-
-// contextRootPath selects the saved root of root:path or the first workspace
-// root of task:name.
-func contextRootPath(ws workspace.Workspace, key string) (string, bool) {
-	switch {
-	case strings.HasPrefix(key, "root:"):
-		path := strings.TrimPrefix(key, "root:")
+	if path, ok := strings.CutPrefix(key, "root:"); ok {
 		for _, root := range ws.Roots {
 			if root.Path == path {
-				return root.Path, true
-			}
-		}
-	case strings.HasPrefix(key, "task:"):
-		name := strings.TrimPrefix(key, "task:")
-		for _, task := range ws.Tasks() {
-			if task.Name == name {
-				return task.Roots[0], true
+				return workspaceCWD(ws, path)
 			}
 		}
 	}
-	return "", false
+	if name, ok := strings.CutPrefix(key, "task:"); ok {
+		for _, task := range ws.Tasks() {
+			if task.Name != name {
+				continue
+			}
+			for _, path := range task.Roots {
+				if resolved, err := workspaceCWD(ws, path); err == nil {
+					return resolved, nil
+				}
+			}
+			return "", invalid("任务 %q 的工作目录都不可用", name)
+		}
+	}
+	return "", invalid("上下文 %q 不属于这个工作区", key)
 }
 
 // writeSessionBusy is the 409 of a resume whose native session another task
