@@ -119,7 +119,7 @@ type UsageScanner struct {
 func NewUsageScanner(engine, path string, offset int64, model, cwd string) *UsageScanner {
 	return &UsageScanner{
 		engine: engine,
-		file:   jsonlFile{path: path, offset: offset},
+		file:   newMeterFile(engine, path, offset),
 		seen:   map[uint64]*ClaudeMessage{},
 		model:  model,
 		cwd:    cwd,
@@ -260,7 +260,15 @@ func codexMeterRecord(line []byte, live bool) bool {
 	case "token_usage_record":
 		return live
 	case "response_item":
-		return live && (partial || bytes.Contains(line, []byte(`_call_output"`)))
+		if !live {
+			return false
+		}
+		// Most response items are messages, often with inline images.
+		// Only tool outputs mark a dispatch, even when the content is huge.
+		if _, payload, _ := codexLeadingTypes(line); len(payload) > 0 {
+			return bytes.HasSuffix(payload, []byte("_call_output"))
+		}
+		return partial || bytes.Contains(line, []byte(`_call_output"`))
 	}
 	return false
 }

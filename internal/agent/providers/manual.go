@@ -88,10 +88,8 @@ const (
 	manualTailBytes  = 2 << 20   // latest usage for one cache entry
 	manualHeadBytes  = 256 << 10 // identity records near the start
 	manualProbeBytes = 16 << 10  // initial small probe for transcript head/tail
-	// manualWideTailBytes is read once more when the first tail holds no
-	// accounting record: a Codex command's output is one record of several
-	// MiB, so the latest token_count can lie farther back (2 of 95 real
-	// rollouts checked), and the whole popover would otherwise show nothing.
+	// A single image or command output can push the latest accounting
+	// record outside the first tail.
 	manualWideTailBytes = 8 << 20
 )
 
@@ -1282,22 +1280,16 @@ var (
 	manualMarkerReasoningEffort    = []byte(`"reasoning_effort"`)
 )
 
-// manualScanLinesReverse visits non-empty trimmed lines in b from last to first.
-// Returning false stops the scan early.
-func manualScanLinesReverse(b []byte, visit func(line []byte) bool) {
+// manualScanLinesReverse visits non-empty trimmed lines from last to first.
+// Start is the original record boundary, before any whitespace.
+func manualScanLinesReverse(b []byte, visit func(line []byte, start int) bool) {
 	for len(b) > 0 {
-		var line []byte
-		if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
-			line, b = b[i+1:], b[:i]
-		} else {
-			line, b = b, nil
+		i := bytes.LastIndexByte(b, '\n')
+		line := bytes.TrimSpace(b[i+1:])
+		if len(line) > 0 && !visit(line, i+1) {
+			return
 		}
-		line = bytes.TrimSpace(line)
-		if len(line) > 0 {
-			if !visit(line) {
-				return
-			}
-		}
+		b = b[:max(0, i)]
 	}
 }
 
@@ -1380,7 +1372,7 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 	}
 	findTailCWD := func(b []byte) string {
 		var found string
-		manualScanLinesReverse(b, func(line []byte) bool {
+		manualScanLinesReverse(b, func(line []byte, _ int) bool {
 			if !bytes.Contains(line, manualMarkerCWD) {
 				return true
 			}
@@ -1494,6 +1486,26 @@ var manualCache = struct {
 	files map[string]*manualFileEntry
 }{files: map[string]*manualFileEntry{}}
 
+func (e *manualFileEntry) initScanner(engine, path string) {
+	if engine == "claude" {
+		e.titles = &manualTitleReader{file: jsonlFile{path: path, maxOffset: compactScanMaxBytes, deadline: compactScanDeadline}}
+	} else {
+		e.scanner = NewCompactionScanner(engine, path, 0)
+	}
+}
+
+// A same-inode truncate and rewrite can grow past the old offset. Check
+// the last complete line before reusing either accounting or metadata.
+func (e *manualFileEntry) isAppend(f *os.File, info os.FileInfo) bool {
+	if !os.SameFile(e.identity, info) || info.Size() <= e.size {
+		return false
+	}
+	var buf [64]byte
+	n := e.usageAnchorLen
+	_, err := f.ReadAt(buf[:n], e.usageOffset-int64(n))
+	return err == nil && bytes.Equal(buf[:n], e.usageAnchor[:n])
+}
+
 func manualAnalysis(engine, path string) manualFileEntry {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -1514,11 +1526,8 @@ func manualAnalysis(engine, path string) manualFileEntry {
 	}
 	// The scanner is created under the lock: two polls of one transcript
 	// must share it, or each would count the file from its start.
-	if engine != "claude" && cached.scanner == nil {
-		cached.scanner = NewCompactionScanner(engine, path, 0)
-	}
-	if engine == "claude" && cached.titles == nil {
-		cached.titles = &manualTitleReader{file: jsonlFile{path: path, maxOffset: compactScanMaxBytes, deadline: compactScanDeadline}}
+	if cached.scanner == nil && cached.titles == nil {
+		cached.initScanner(engine, path)
 	}
 	e := *cached
 	if len(manualCache.files) > 64 {
@@ -1531,92 +1540,56 @@ func manualAnalysis(engine, path string) manualFileEntry {
 	}
 	manualCache.Unlock()
 
-	// Fast-path 1: !scanComplete and file unchanged — reuse e.usage as-is and
-	// only advance the incremental title/compaction scanner.
-	// Fast-path 2: same inode grew within manualTailBytes and trailing 64-byte
-	// anchor at usageOffset matches — reverse-scan only the appended delta.
-	deltaOK := false
-	if !sameFile && e.identity != nil && e.usageAnchorLen > 0 && os.SameFile(e.identity, info) && info.Size() > e.size && info.Size() >= e.usageOffset && info.Size()-e.usageOffset <= manualTailBytes {
-		if f, err := os.Open(path); err == nil {
-			fi, statErr := f.Stat()
-			if statErr == nil && os.SameFile(e.identity, fi) && fi.Size() > e.size && fi.Size() >= e.usageOffset && fi.Size()-e.usageOffset <= manualTailBytes {
-				anchorLen := e.usageAnchorLen
-				readStart := e.usageOffset - int64(anchorLen)
-				want := fi.Size() - readStart
-				if buf, readErr := manualReadAtMost(f, readStart, want); readErr == nil && int64(len(buf)) == want && len(buf) >= anchorLen && bytes.Equal(buf[:anchorLen], e.usageAnchor[:anchorLen]) {
-					delta := buf[anchorLen:]
-					if len(delta) > 0 {
-						e.applyUsagePatch(manualUsagePatchFromRecords(engine, delta))
-						if lastNL := bytes.LastIndexByte(delta, '\n'); lastNL >= 0 {
-							end := anchorLen + lastNL + 1
-							e.usageOffset = readStart + int64(end)
-							aStart := end - len(e.usageAnchor)
-							if aStart < 0 {
-								aStart = 0
-							}
-							e.usageAnchorLen = copy(e.usageAnchor[:], buf[aStart:end])
-						}
-					}
-					e.identity = fi
-					e.size, e.mod = fi.Size(), fi.ModTime()
-					deltaOK = true
-				}
-			}
-			f.Close()
+	// A bounded first pass may have stopped before the final LF, with a
+	// pending image filling the entire tail. Revisit that tail once at EOF.
+	pending := sameFile && !e.hasUsage && e.usageOffset < e.size
+	var f *os.File
+	if !sameFile || pending {
+		f, err = os.Open(path)
+		if err != nil {
+			return manualFileEntry{}
 		}
-	}
-	if !sameFile && !deltaOK {
-		// Clear identity before reading so failed reads are never cached.
-		e.identity = nil
-		e.usageOffset = 0
-		e.usageAnchor = [64]byte{}
-		e.usageAnchorLen = 0
-		e.manualUsageState = manualUsageState{usage: model.Usage{Compactions: -1}}
-		e.size, e.mod = info.Size(), info.ModTime()
-		if snap, err := manualReadTailSnap(path, manualTailBytes); err == nil {
-			e.manualUsageState = usageAndEffortFromRecords(engine, snap.data)
-			e.identity = snap.identity
-			e.size, e.mod = snap.size, snap.mod
-			e.usageOffset = snap.offset
-			e.usageAnchor = snap.anchor
-			e.usageAnchorLen = snap.anchorLen
-			if !e.hasUsage && snap.size > manualTailBytes {
-				if wide, err := manualReadTailSnap(path, manualWideTailBytes); err == nil {
-					e.manualUsageState = usageAndEffortFromRecords(engine, wide.data)
-					e.identity = wide.identity
-					e.size, e.mod = wide.size, wide.mod
-					e.usageOffset = wide.offset
-					e.usageAnchor = wide.anchor
-					e.usageAnchorLen = wide.anchorLen
-				} else {
-					e.identity = nil
-				}
-			}
+		defer f.Close()
+		info, err = f.Stat()
+		if err != nil {
+			return manualFileEntry{}
 		}
+		if !sameFile && e.identity != nil && !e.isAppend(f, info) {
+			e = manualFileEntry{}
+			e.initScanner(engine, path)
+		}
+		e.identity, e.size, e.mod = info, info.Size(), info.ModTime()
 	}
-	if e.usageOffset < e.size {
-		e.usageAnchorLen = 0
-	}
+
 	// Claude titles and compactions share this metadata pass: keeping an early
 	// custom title adds no second scan of a long transcript. Both engines only
 	// read appended metadata after the first bounded scan reached EOF.
-	var count CompactionCount
+	var meta manualMetadata
 	var scanErr error
 	if e.titles != nil {
-		e.title, e.titleManual, count, scanErr = e.titles.read()
+		e.title, e.titleManual, meta, scanErr = e.titles.read()
 	} else {
-		count, scanErr = e.scanner.Read()
+		meta, scanErr = e.scanner.readMetadata()
 	}
-	e.scanComplete = count.Known
-	if count.Known && scanErr == nil {
-		e.usage.Compactions = count.Count
+	if pending && meta.Known {
+		e.usageAnchorLen = 0
+	}
+	if !sameFile || pending && meta.Known {
+		if err := e.readUsageTail(engine, f, meta); err != nil {
+			return manualFileEntry{} // don't cache failed or short reads
+		}
+	}
+	meta.fillUsage(engine, &e)
+	e.scanComplete = meta.Known
+	if meta.Known && scanErr == nil {
+		e.usage.Compactions = meta.Count
 		e.usage.CompactionNote = ""
 	} else {
 		e.usage.Compactions = -1
 		if e.scanComplete && scanErr != nil {
 			e.usage.CompactionNote = "原生记录读取警告：" + model.OneLine(scanErr.Error())
 		} else {
-			e.usage.CompactionNote = compactionPendingNote(count.Offset, e.size, errors.Is(scanErr, errTruncated))
+			e.usage.CompactionNote = compactionPendingNote(meta.Offset, e.size, errors.Is(scanErr, errTruncated))
 		}
 	}
 
@@ -1645,6 +1618,7 @@ type manualUsageState struct {
 	usage         model.Usage
 	hasUsage      bool
 	total         codexTokens
+	contextBytes  int64 // distance back to the latest accounting record
 	effort        string
 	modelDeclared bool // an explicit selection takes precedence over token_count.info
 }
@@ -1656,7 +1630,8 @@ type manualUsagePatch struct {
 	effort                  string
 	hasContext              bool
 	context                 int
-	at                      time.Time
+	contextBytes            int64
+	timestamp               string
 	source                  string
 	hasWindow               bool
 	window                  int
@@ -1680,20 +1655,27 @@ func (p *manualUsagePatch) includeTotal(older codexTokens) {
 }
 
 type manualClaudeUsageRecord struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype"`
-	Timestamp string `json:"timestamp"`
-	Effort    string `json:"effort"`
-	Content   any    `json:"content"`
+	Type      string        `json:"type"`
+	Subtype   string        `json:"subtype"`
+	Timestamp string        `json:"timestamp"`
+	Effort    string        `json:"effort"`
+	Content   claudeRawJSON `json:"content"`
 	Message   *struct {
-		Model   string `json:"model"`
-		Content any    `json:"content"`
-		Usage   *struct {
-			InputTokens              float64 `json:"input_tokens"`
-			CacheCreationInputTokens float64 `json:"cache_creation_input_tokens"`
-			CacheReadInputTokens     float64 `json:"cache_read_input_tokens"`
-		} `json:"usage"`
+		Model   string           `json:"model"`
+		Content claudeRawJSON    `json:"content"`
+		Usage   *claudeUsageWire `json:"usage"`
 	} `json:"message"`
+}
+
+type manualCodexSettings struct {
+	codexModelFields
+	Effort            string `json:"effort"`
+	ReasoningEffort   string `json:"reasoning_effort"`
+	CollaborationMode struct {
+		Settings struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		} `json:"settings"`
+	} `json:"collaboration_mode"`
 }
 
 type manualCodexUsageRecord struct {
@@ -1701,25 +1683,9 @@ type manualCodexUsageRecord struct {
 	Timestamp string `json:"timestamp"`
 	Payload   *struct {
 		Type string `json:"type"`
-		codexModelFields
-		Effort            string `json:"effort"`
-		ReasoningEffort   string `json:"reasoning_effort"`
-		CollaborationMode *struct {
-			Settings *struct {
-				ReasoningEffort string `json:"reasoning_effort"`
-			} `json:"settings"`
-		} `json:"collaboration_mode"`
-		ThreadSettings *struct {
-			codexModelFields
-			Effort            string `json:"effort"`
-			ReasoningEffort   string `json:"reasoning_effort"`
-			CollaborationMode *struct {
-				Settings *struct {
-					ReasoningEffort string `json:"reasoning_effort"`
-				} `json:"settings"`
-			} `json:"collaboration_mode"`
-		} `json:"thread_settings"`
-		Info *struct {
+		manualCodexSettings
+		ThreadSettings *manualCodexSettings `json:"thread_settings"`
+		Info           *struct {
 			codexModelFields
 			LastTokenUsage *struct {
 				TotalTokens *float64 `json:"total_tokens"`
@@ -1730,9 +1696,87 @@ type manualCodexUsageRecord struct {
 	} `json:"payload"`
 }
 
+func (r *manualCodexUsageRecord) selection() (string, string) {
+	var settings *manualCodexSettings
+	switch r.Type {
+	case "session_meta":
+		return r.Payload.name(), ""
+	case "turn_context":
+		settings = &r.Payload.manualCodexSettings
+	case "event_msg":
+		if r.Payload.Type == "thread_settings_applied" {
+			settings = r.Payload.ThreadSettings
+		}
+	}
+	if settings == nil {
+		return "", ""
+	}
+	effort := firstNonEmpty(settings.Effort, settings.ReasoningEffort, settings.CollaborationMode.Settings.ReasoningEffort)
+	return settings.name(), model.Clip(model.OneLine(effort), 40)
+}
+
+func manualCodexUsageRelevant(line []byte) bool {
+	return bytes.Contains(line, manualMarkerTokenCount) || bytes.Contains(line, manualMarkerTurnContext) ||
+		bytes.Contains(line, manualMarkerThreadSetting) || bytes.Contains(line, manualMarkerSessionMeta)
+}
+
+// The incremental scan overwrites fields in time order. A reverse scan
+// fills gaps only. Return whether this record supplied the current context.
+func (p *manualUsagePatch) readCodex(line []byte, forward bool) (contextUpdated bool) {
+	var rec manualCodexUsageRecord
+	if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
+		return false
+	}
+	if rec.Type != "event_msg" || rec.Payload.Type != "token_count" {
+		name, effort := rec.selection()
+		if name != "" && (forward || !p.hasModel) {
+			p.hasModel, p.model = true, name
+		}
+		if effort != "" && (forward || !p.hasEffort) {
+			p.hasEffort, p.effort = true, effort
+		}
+		return false
+	}
+	info := rec.Payload.Info
+	if info == nil {
+		return false
+	}
+	if (forward || !p.hasContext) && info.LastTokenUsage != nil && info.LastTokenUsage.TotalTokens != nil {
+		p.hasContext, p.context = true, int(*info.LastTokenUsage.TotalTokens)
+		p.timestamp, p.source = rec.Timestamp, "codex"
+		contextUpdated = true
+	}
+	if (forward || !p.hasWindow) && info.ModelContextWindow != nil {
+		p.hasWindow, p.window = true, int(*info.ModelContextWindow)
+	}
+	// info.model is only a fallback; a declaration wins in either direction.
+	if !p.hasModel && (forward || p.model == "") {
+		if name := info.name(); name != "" {
+			p.model = name
+		}
+	}
+	if forward || !p.totalComplete {
+		if ct, ok := info.TotalTokenUsage.tokens(); ok {
+			if forward {
+				// A sparse replay can only borrow the immediately preceding balance.
+				if ct.replayOf(p.total) {
+					ct = ct.withDetails(codexTokens{}, p.total, codexTokens{})
+				}
+				p.hasTotal, p.total = true, ct
+			} else {
+				p.includeTotal(ct)
+			}
+		}
+	}
+	return contextUpdated
+}
+
 func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 	var patch manualUsagePatch
-	manualScanLinesReverse(b, func(line []byte) bool {
+	manualScanLinesReverse(b, func(line []byte, start int) bool {
+		if !patch.hasContext {
+			patch.contextBytes = int64(len(b) - start)
+		}
 		switch engine {
 		case "claude":
 			needUsage := !(patch.hasModel && patch.hasContext)
@@ -1746,14 +1790,14 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 				return true
 			}
 			if !patch.hasEffort && hasLocalCmd {
-				var text string
+				var text claudeLazyString
 				switch {
 				case rec.Type == "user" && rec.Message != nil:
-					text, _ = rec.Message.Content.(string)
+					text.raw = rec.Message.Content
 				case rec.Type == "system" && rec.Subtype == "local_command":
-					text, _ = rec.Content.(string)
+					text.raw = rec.Content
 				}
-				if effort := claudeEffortFromLocalCommand(text); effort != "" {
+				if effort := claudeEffortFromLocalCommand(text.value()); effort != "" {
 					patch.effort = effort
 					patch.hasEffort = true
 				}
@@ -1779,7 +1823,7 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 					int(rec.Message.Usage.CacheReadInputTokens)
 				if total > 0 {
 					patch.context = total
-					patch.at, _ = time.Parse(time.RFC3339Nano, rec.Timestamp)
+					patch.timestamp = rec.Timestamp
 					patch.hasContext = true
 				}
 			}
@@ -1794,79 +1838,10 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 					(!bytes.Contains(line, manualMarkerEffort) && !bytes.Contains(line, manualMarkerReasoningEffort)) {
 					return true
 				}
-			} else if !bytes.Contains(line, manualMarkerTokenCount) && !bytes.Contains(line, manualMarkerTurnContext) &&
-				!bytes.Contains(line, manualMarkerThreadSetting) && !bytes.Contains(line, manualMarkerSessionMeta) {
+			} else if !manualCodexUsageRelevant(line) {
 				return true
 			}
-			var rec manualCodexUsageRecord
-			if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
-				return true
-			}
-			switch rec.Type {
-			case "turn_context", "session_meta":
-				if !patch.hasModel {
-					if name := rec.Payload.name(); name != "" {
-						patch.model = name
-						patch.hasModel = true
-					}
-				}
-				if rec.Type == "turn_context" && !patch.hasEffort {
-					collabEffort := ""
-					if rec.Payload.CollaborationMode != nil && rec.Payload.CollaborationMode.Settings != nil {
-						collabEffort = rec.Payload.CollaborationMode.Settings.ReasoningEffort
-					}
-					if effort := model.Clip(model.OneLine(firstNonEmpty(rec.Payload.Effort, rec.Payload.ReasoningEffort, collabEffort)), 40); effort != "" {
-						patch.effort = effort
-						patch.hasEffort = true
-					}
-				}
-			case "event_msg":
-				switch rec.Payload.Type {
-				case "thread_settings_applied":
-					if rec.Payload.ThreadSettings != nil {
-						if !patch.hasModel {
-							if name := rec.Payload.ThreadSettings.name(); name != "" {
-								patch.model = name
-								patch.hasModel = true
-							}
-						}
-						if !patch.hasEffort {
-							collabEffort := ""
-							if rec.Payload.ThreadSettings.CollaborationMode != nil && rec.Payload.ThreadSettings.CollaborationMode.Settings != nil {
-								collabEffort = rec.Payload.ThreadSettings.CollaborationMode.Settings.ReasoningEffort
-							}
-							if effort := model.Clip(model.OneLine(firstNonEmpty(rec.Payload.ThreadSettings.Effort, rec.Payload.ThreadSettings.ReasoningEffort, collabEffort)), 40); effort != "" {
-								patch.effort = effort
-								patch.hasEffort = true
-							}
-						}
-					}
-				case "token_count":
-					info := rec.Payload.Info
-					if info == nil {
-						return true
-					}
-					if !patch.hasContext && info.LastTokenUsage != nil && info.LastTokenUsage.TotalTokens != nil {
-						patch.context = int(*info.LastTokenUsage.TotalTokens)
-						patch.at, _ = time.Parse(time.RFC3339Nano, rec.Timestamp)
-						patch.source = "codex"
-						patch.hasContext = true
-					}
-					if !patch.hasWindow && info.ModelContextWindow != nil {
-						patch.window = int(*info.ModelContextWindow)
-						patch.hasWindow = true
-					}
-					if !patch.hasModel && patch.model == "" {
-						// Reverse scan: keep looking for a picker or turn.
-						patch.model = info.name()
-					}
-					if !patch.totalComplete {
-						if ct, ok := info.TotalTokenUsage.tokens(); ok {
-							patch.includeTotal(ct)
-						}
-					}
-				}
-			}
+			patch.readCodex(line, false)
 			return !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.totalComplete && patch.hasEffort)
 		}
 		return false
@@ -1885,7 +1860,8 @@ func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
 	}
 	if p.hasContext {
 		u.Context = p.context
-		u.At = p.at
+		s.contextBytes = p.contextBytes
+		u.At, _ = time.Parse(time.RFC3339Nano, p.timestamp)
 		if p.source != "" {
 			u.Source = p.source
 		}
@@ -1920,112 +1896,172 @@ func usageAndEffortFromRecords(engine string, b []byte) manualUsageState {
 	return s
 }
 
+// The Codex pass keeps the session's usage. The Claude title pass saves
+// usage only for validated image records too large for a reverse read.
+type manualMetadata struct {
+	CompactionCount
+	patch    manualUsagePatch
+	imageEnd int64
+}
+
+// Only the initial scan is budgeted. Once it reaches EOF, read all appended
+// metadata in the same poll, including any call following a large image.
+// EOF is independent of warnings about individual skipped records.
+func (m *manualMetadata) finishRead(f *jsonlFile) {
+	m.Known, m.Offset = f.eof, f.offset
+	if m.Known {
+		f.maxOffset, f.deadline = 0, 0
+	}
+}
+
+func (m manualMetadata) fillUsage(engine string, e *manualFileEntry) {
+	if !m.Known || m.Offset != e.usageOffset {
+		return
+	}
+	if engine == "codex" {
+		e.manualUsageState = manualUsageState{}
+	} else {
+		// Prefer newer calls and settings. An image is reachable while its
+		// final LF is in the wide tail, even if its payload is larger.
+		if m.imageEnd == 0 || e.hasUsage || m.imageEnd <= m.Offset-manualWideTailBytes {
+			return
+		}
+		m.patch.contextBytes = m.Offset - m.imageEnd + 1
+		if e.modelDeclared {
+			m.patch.hasModel, m.patch.model = false, ""
+		}
+		if e.effort != "" {
+			m.patch.hasEffort = false
+		}
+	}
+	e.applyUsagePatch(m.patch)
+}
+
 // manualTitleReader shares the managed title rules and the existing bounded
 // JSONL reader. Titles and compaction counts use one bounded metadata scan;
 // later reads continue from the held offset, never rescanning on append.
 type manualTitleReader struct {
 	sync.Mutex
-	file        jsonlFile
-	titles      claudeTitles
-	compactions int
+	file   jsonlFile
+	titles claudeTitles
+	meta   manualMetadata
 }
 
-func (r *manualTitleReader) read() (string, bool, CompactionCount, error) {
+func (r *manualTitleReader) read() (string, bool, manualMetadata, error) {
 	r.Lock()
 	defer r.Unlock()
 	read := func() error {
+		r.file.meterImage = func(line []byte, end int64) bool {
+			if !acceptMeterImage(line, end) {
+				return false
+			}
+			if p := manualUsagePatchFromRecords("claude", line); p.hasContext {
+				r.meta.patch, r.meta.imageEnd = p, end
+			}
+			return true
+		}
 		return r.file.read(func(line []byte) bool {
-			if bytes.Contains(line, []byte(`"custom-title"`)) ||
-				bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`)) || compactionRelevant(line) {
-				return true
-			}
 			if len(line) == 0 || line[len(line)-1] != '\n' {
-				t0, _, _ := codexLeadingTypes(line)
-				if len(t0) > 0 {
-					switch string(t0) {
-					case "custom-title", "ai-title", "summary":
-						return true
-					default:
-						return false
-					}
+				kind, _, _ := claudeLeadingMeta(line)
+				switch string(kind) {
+				case "", "system", "custom-title", "ai-title", "summary", "assistant":
+					return true
 				}
-				return true
+				return false
 			}
-			return false
+			return bytes.Contains(line, []byte(`"custom-title"`)) ||
+				bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`)) || claudeCompactionRelevant(line)
 		}, func(o object) {
 			r.titles.apply(o)
 			if str(o["type"]) == "system" && str(o["subtype"]) == "compact_boundary" {
-				r.compactions++
+				r.meta.Count++
 			}
 		})
 	}
 	err := read()
 	if errors.Is(err, errTruncated) {
-		r.file = jsonlFile{path: r.file.path, maxOffset: r.file.maxOffset, deadline: r.file.deadline}
+		r.file = jsonlFile{path: r.file.path, maxOffset: compactScanMaxBytes, deadline: compactScanDeadline}
 		r.titles = claudeTitles{}
-		r.compactions = 0
+		r.meta = manualMetadata{}
 		err = read()
 	}
-	// Completion controls caching; the separate warning still makes the
-	// caller present the count as unknown when records had to be skipped.
-	count := CompactionCount{Count: r.compactions, Known: r.file.eof, Offset: r.file.offset}
-	return r.titles.title(), r.titles.customTitle != "", count, err
+	r.meta.finishRead(&r.file)
+	return r.titles.title(), r.titles.customTitle != "", r.meta, err
 }
 
-type manualTailSnap struct {
-	data      []byte
-	identity  os.FileInfo
-	size      int64
-	mod       time.Time
-	offset    int64
-	anchor    [64]byte
-	anchorLen int
+// The parsed bytes and the append anchor must end at the same LF. On an
+// incremental read raw starts with the previous anchor, including that LF.
+func (e *manualFileEntry) completeUsageLines(raw []byte, start int64) []byte {
+	end := bytes.LastIndexByte(raw, '\n') + 1
+	if end == 0 {
+		e.usageOffset, e.usageAnchorLen = 0, 0
+		return nil
+	}
+	e.usageOffset = start + int64(end)
+	e.usageAnchorLen = copy(e.usageAnchor[:], raw[max(0, end-len(e.usageAnchor)):end])
+	return raw[:end]
 }
 
-func manualReadTailSnap(path string, max int64) (manualTailSnap, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return manualTailSnap{}, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return manualTailSnap{}, err
-	}
-	size := fi.Size()
-	start := size - max
-	if start < 0 {
-		start = 0
-	}
-	raw, err := manualReadAtMost(f, start, size-start)
-	if err != nil {
-		return manualTailSnap{}, err
-	}
-	snap := manualTailSnap{
-		identity: fi,
-		size:     size,
-		mod:      fi.ModTime(),
-	}
-	if lastNL := bytes.LastIndexByte(raw, '\n'); lastNL >= 0 {
-		end := lastNL + 1
-		snap.offset = start + int64(end)
-		aStart := end - len(snap.anchor)
-		if aStart < 0 {
-			aStart = 0
-		}
-		snap.anchorLen = copy(snap.anchor[:], raw[aStart:end])
-	}
-	data := raw
-	if start > 0 {
-		i := bytes.IndexByte(raw, '\n')
-		if i < 0 {
-			data = nil
-		} else {
-			data = raw[i+1:]
+func (e *manualFileEntry) readUsageTail(engine string, f *os.File, meta manualMetadata) error {
+	// Once the metadata scanner has reached EOF it already knows where
+	// the complete tail ends, even with a multi-MiB pending image.
+	end := e.size
+	if meta.Known {
+		end = min(end, meta.Offset)
+		if engine == "codex" && end == meta.Offset {
+			// The forward pass already has the accounting. Read only the
+			// append anchor, without pulling image bytes back into memory.
+			n := min(int64(len(e.usageAnchor)), end)
+			_, err := f.ReadAt(e.usageAnchor[:n], end-n)
+			e.usageOffset, e.usageAnchorLen = end, int(n)
+			return err
 		}
 	}
-	snap.data = data
-	return snap, nil
+	// Several small appends can move an old call outside the same 8 MiB
+	// window a cold read would use. Refresh the tail when it expires.
+	added := end - e.usageOffset
+	if n := e.usageAnchorLen; n > 0 && added >= 0 && added <= manualTailBytes && e.contextBytes+added <= manualWideTailBytes {
+		buf := make([]byte, int64(n)+added)
+		copy(buf, e.usageAnchor[:n])
+		if _, err := f.ReadAt(buf[n:], e.usageOffset); err != nil {
+			return err
+		}
+		delta := e.completeUsageLines(buf, e.usageOffset-int64(n))[n:]
+		if e.hasUsage {
+			e.contextBytes += int64(len(delta))
+		}
+		e.applyUsagePatch(manualUsagePatchFromRecords(engine, delta))
+		return nil
+	}
+
+	// The title pass already extracted a large assistant image's usage.
+	// Only its trailing anchor and the records after it are still needed.
+	var floor int64
+	if meta.Known && meta.Offset == end && meta.imageEnd > 0 {
+		floor = meta.imageEnd - int64(len(e.usageAnchor))
+	}
+	// When widening, reuse the bytes already read from this same snapshot.
+	var tail []byte
+	for _, limit := range []int64{manualTailBytes, manualWideTailBytes} {
+		start := max(floor, end-limit-1) // include the preceding LF at an exact boundary
+		buf := make([]byte, end-start)
+		n := len(buf) - len(tail)
+		if _, err := f.ReadAt(buf[:n], start); err != nil {
+			return err
+		}
+		copy(buf[n:], tail)
+		tail = buf
+		data := e.completeUsageLines(buf, start)
+		if start > 0 {
+			// Discard the leading fragment of a record.
+			data = data[bytes.IndexByte(data, '\n')+1:]
+		}
+		e.manualUsageState = usageAndEffortFromRecords(engine, data)
+		if start == floor || e.hasUsage && (meta.Known || engine != "codex" || e.modelDeclared) {
+			break
+		}
+	}
+	return nil
 }
 
 func manualReadAtMost(f *os.File, offset, max int64) ([]byte, error) {

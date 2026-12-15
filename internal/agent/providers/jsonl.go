@@ -53,6 +53,9 @@ type jsonlFile struct {
 	reader      func(context.Context, *os.File) io.Reader
 	maxSize     int               // zero uses maxRecord; Claude image records allow 32 MiB
 	acceptLarge func(object) bool // only validated image records exceed the generic cap
+	// meterImage enables streaming compaction for metadata readers. It
+	// accepts a projected record beyond maxRecord and its original end.
+	meterImage func(line []byte, end int64) bool
 	// trim, when set, may cut a kept record before it is decoded (a Codex
 	// command's output, FT48-02).
 	trim           func([]byte) []byte
@@ -181,14 +184,21 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 		oversized := false
 		if readErr == bufio.ErrBufferFull {
 			long.Reset()
-			if !skip {
-				if len(line) > limit {
-					oversized = true
-				} else {
-					long.Write(line)
+			var image meterImageData
+			for {
+				if !skip && !oversized {
+					switch {
+					case f.meterImage != nil:
+						oversized = size > maxImageRecord || !image.write(&long, line)
+					case long.Len()+len(line) > limit:
+						oversized = true
+					default:
+						long.Write(line)
+					}
 				}
-			}
-			for readErr == bufio.ErrBufferFull {
+				if readErr != bufio.ErrBufferFull {
+					break
+				}
 				if f.ctx != nil {
 					if err := f.ctx.Err(); err != nil {
 						return err
@@ -199,15 +209,6 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 					return f.ctx.Err()
 				}
 				size += int64(len(line))
-				if skip || oversized {
-					continue
-				}
-				if long.Len()+len(line) > limit {
-					oversized = true
-					long.Reset()
-					continue
-				}
-				long.Write(line)
 			}
 			if readErr == io.EOF {
 				f.eof = true
@@ -217,6 +218,9 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 				return readErr
 			}
 			line = long.Bytes()
+			if f.meterImage != nil && !skip && !oversized && size > maxRecord {
+				oversized = !f.meterImage(line, f.offset+size)
+			}
 			// Re-run keep on the complete assembled line so prefix-safe
 			// prefilters can drop long irrelevant records before visit/Unmarshal.
 			if !skip && !oversized && keep != nil && !keep(line) {

@@ -72,7 +72,7 @@ type RateScanner struct {
 
 // NewRateScanner starts at offset, which must be the start of a record.
 func NewRateScanner(engine, path string, offset int64) *RateScanner {
-	return &RateScanner{engine: engine, file: jsonlFile{path: path, offset: offset}}
+	return &RateScanner{engine: engine, file: newMeterFile(engine, path, offset)}
 }
 
 // Offset is the byte position after the last complete record read.
