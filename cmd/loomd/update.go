@@ -53,7 +53,7 @@ func updateCommand(args []string, stdout io.Writer) error {
 	var binary string
 	f.Func("binary", "trusted local Argo executable (offline)", func(path string) error {
 		if path == "" {
-			return errors.New("--binary 需要本机文件路径")
+			return errors.New("--binary 需要本地文件路径")
 		}
 		binary = path
 		return nil
@@ -203,7 +203,7 @@ func updateArgo(ctx context.Context, binary string, check bool) (updateResult, e
 
 func validateUpdateFile(path string) error {
 	if !filepath.IsAbs(path) {
-		return errors.New("更新请求必须使用本机文件的绝对路径")
+		return errors.New("更新请求必须使用本地文件的绝对路径")
 	}
 	info, err := os.Stat(path)
 	if err != nil {

@@ -655,7 +655,7 @@ func (g *Gateway) handle(raw net.Conn, ip, ipkey string, banned bool, release fu
 	case "attach":
 		g.handleAttach(s, h.Stream)
 	case "upgrade":
-		s.fail(CodeUnavailable, "网关不接收安装包，请在远程主机执行 argo update")
+		s.fail(CodeUnavailable, "网关不接收安装包，请在远程执行 argo update")
 		s.Close()
 	default:
 		s.fail(CodeBadRequest, fmt.Sprintf("未知操作 %q（Argo 版本可能不匹配）", h.Op))
