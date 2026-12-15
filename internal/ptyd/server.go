@@ -785,7 +785,7 @@ func (s *Server) terminalEnvironment(id, context string, extra []string) []strin
 // explicit command. argv remains the public Command recorded for restore.
 func (s *Server) integratedLogin(argv, env []string) ([]string, []string) {
 	command := append([]string(nil), argv...)
-	if dir, err := shellIntegration(); err != nil {
+	if dir, err := shellIntegration(true); err != nil {
 		log.Printf("ptyd: shell integration unavailable: %v", err)
 	} else {
 		command, env = integrateShell(dir, command, env)

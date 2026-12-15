@@ -1,7 +1,9 @@
 package ptyd
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,16 +23,22 @@ import (
 // line, see blocks.go). The user's files are
 // never changed; Loom's live in its private state directory.
 
-// shellIntegration makes sure the rc files are in place (they are checked
-// at every start, so a removed or edited file comes back) and returns their
-// directory, <state>/shell.
-func shellIntegration() (string, error) {
+// Only ptyd refreshes installed scripts. An older _agent handing off
+// to the first login shell can still supply missing files.
+func shellIntegration(refresh bool) (string, error) {
+	dir, err := shellDir()
+	if err != nil {
+		return "", err
+	}
+	return dir, writeShellFiles(dir, refresh)
+}
+
+func shellDir() (string, error) {
 	state, err := paths.StateDir()
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(state, "shell")
-	return dir, writeShellFiles(dir)
+	return filepath.Join(state, "shell"), nil
 }
 
 // Both hooks keep their existing bounded, control-free OSC E text. The
@@ -160,20 +168,32 @@ func shellFiles() map[string]string {
 	}
 }
 
-// writeShellFiles (re)writes the rc files into dir when they differ.
-func writeShellFiles(dir string) error {
+func writeShellFiles(dir string, refresh bool) error {
 	for _, d := range []string{filepath.Dir(dir), dir, filepath.Join(dir, "bash"), filepath.Join(dir, "zsh")} {
 		if err := paths.PrivateDir(d); err != nil {
 			return err
 		}
 	}
 	for name, content := range shellFiles() {
-		if err := writeShellFileAtomic(filepath.Join(dir, name), content); err != nil {
+		if err := writeShellFileAtomic(filepath.Join(dir, name), content, refresh); err != nil {
 			return err
 		}
 	}
-	profiles, _ := providers.SnapshotProfiles()
-	_ = writeAutoAliasesFile(dir, profiles)
+	aliases := filepath.Join(dir, "auto-aliases.sh")
+	if !refresh {
+		if err := existingShellFile(aliases); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	// Aliases are optional. A bad profile must not disable the prompt hooks
+	// or replace the last good aliases with an empty script.
+	profiles, err := providers.SnapshotProfiles()
+	if err == nil {
+		err = writeShellFileAtomic(aliases, autoAliasesContent(profiles), refresh)
+	}
+	if err != nil {
+		log.Printf("auto-manage: cannot install shell aliases: %v", err)
+	}
 	return nil
 }
 
@@ -181,22 +201,20 @@ func writeShellFiles(dir string) error {
 // the current profile catalog (called on daemon startup and after profile or
 // auto-manage setting edits).
 func RefreshAutoAliases() error {
-	state, err := paths.StateDir()
+	dir, err := shellDir()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(state, "shell")
-	for _, d := range []string{state, dir} {
+	for _, d := range []string{filepath.Dir(dir), dir} {
 		if err := paths.PrivateDir(d); err != nil {
 			return err
 		}
 	}
 	catalog, err := providers.Catalog()
-	var profiles []model.Profile
-	if err == nil {
-		profiles = providers.ProfilesFromCatalog(catalog)
+	if err != nil {
+		return err
 	}
-	return writeAutoAliasesFile(dir, profiles)
+	return writeShellFileAtomic(filepath.Join(dir, "auto-aliases.sh"), autoAliasesContent(providers.ProfilesFromCatalog(catalog)), true)
 }
 
 var validAutoAliasName = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
@@ -447,19 +465,30 @@ if [ -n "${ZSH_VERSION:-}${BASH_VERSION:-}" ]; then
 	return b.String()
 }
 
-func writeAutoAliasesFile(dir string, profiles []model.Profile) error {
+func autoAliasesContent(profiles []model.Profile) string {
 	exe, err := paths.Executable()
 	if err != nil {
 		exe = ""
 	} else {
 		exe = install.StablePath(exe)
 	}
-	content := renderAutoAliases(exe, profiles)
-	return writeShellFileAtomic(filepath.Join(dir, "auto-aliases.sh"), content)
+	return renderAutoAliases(exe, profiles)
 }
 
-func writeShellFileAtomic(path, content string) error {
-	if old, err := os.ReadFile(path); err == nil && string(old) == content {
+func existingShellFile(path string) error {
+	info, err := os.Lstat(path)
+	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0400 == 0) {
+		return fmt.Errorf("%s is not a readable shell file", path)
+	}
+	return err
+}
+
+func writeShellFileAtomic(path, content string, refresh bool) error {
+	if !refresh {
+		if err := existingShellFile(path); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if old, err := os.ReadFile(path); err == nil && string(old) == content {
 		return nil
 	}
 	dir := filepath.Dir(path)
@@ -468,25 +497,25 @@ func writeShellFileAtomic(path, content string) error {
 		return err
 	}
 	tmp := f.Name()
-	if _, err := f.WriteString(content); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	defer os.Remove(tmp)
+	if _, err = f.WriteString(content); err == nil {
+		err = f.Chmod(0600)
+	}
+	closeErr := f.Close()
+	if err != nil {
 		return err
 	}
-	if err := f.Chmod(0600); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	if closeErr != nil {
+		return closeErr
+	}
+	if refresh {
+		return os.Rename(tmp, path)
+	}
+	// Publish only if ptyd hasn't installed a newer file since the check.
+	if err := os.Link(tmp, path); !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return existingShellFile(path)
 }
 
 // integrateShell rewrites a login shell's argv and environment so it loads
@@ -552,8 +581,11 @@ func FallbackShellHandoff(terminalID, termContext string, baseEnv []string) ([]s
 		"LOOM_CONTEXT="+termContext,
 	)
 	env := hostenv.DropBlank(providers.ColorEnvironment(kept))
-	if dir, err := shellIntegration(); err == nil {
-		return integrateShell(dir, argv, env)
+	switch filepath.Base(argv[0]) {
+	case "bash", "zsh":
+		if dir, err := shellIntegration(false); err == nil {
+			return integrateShell(dir, argv, env)
+		}
 	}
 	return argv, env
 }

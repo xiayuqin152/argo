@@ -1633,7 +1633,7 @@ func TestZshIntegrationStartupFiles(t *testing.T) {
 		t.Skip("zsh is unavailable")
 	}
 	dir := filepath.Join(t.TempDir(), "shell")
-	if err := writeShellFiles(dir); err != nil {
+	if err := writeShellFiles(dir, true); err != nil {
 		t.Fatal(err)
 	}
 	// Use the real zsh autoloader with a private function that records both
@@ -2070,7 +2070,7 @@ func TestShellIntegrationKeepsToolDirs(t *testing.T) {
 	os.WriteFile(filepath.Join(local, "argo-tool"), []byte("#!/bin/sh\n"), 0700)
 	os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("PATH=/usr/bin:/bin\n"), 0600)
 	os.WriteFile(filepath.Join(home, ".zshrc"), []byte("PATH=/usr/bin:/bin\n"), 0600)
-	if err := writeShellFiles(dir); err != nil {
+	if err := writeShellFiles(dir, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, shell := range []string{"bash", "zsh"} {

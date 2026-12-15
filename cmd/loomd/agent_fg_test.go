@@ -46,6 +46,40 @@ func TestShellHandoffFallbackWithoutRunFiles(t *testing.T) {
 	}
 }
 
+func TestShellHandoffFallbackKeepsNewerScripts(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	// A newer ptyd refreshed these while the CLI was running. Leave some
+	// zsh files missing so repairing them must also preserve their siblings.
+	dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "shell")
+	files := []string{"bash/rc.bash", "zsh/.zshrc", "auto-aliases.sh"}
+	const newer = "# installed by a newer ptyd\n"
+	for _, file := range files {
+		writeFile(t, filepath.Join(dir, file), newer, 0600)
+	}
+	argv, env, err := releaseAgentShell("term-123")
+	if err != nil || len(argv) == 0 {
+		t.Fatalf("fallback shell: %q, %v", argv, err)
+	}
+	for _, file := range files {
+		if readTestFile(t, filepath.Join(dir, file)) != newer {
+			t.Errorf("fallback replaced %s", file)
+		}
+	}
+	switch filepath.Base(argv[0]) {
+	case "bash":
+		if !slices.Equal(argv[1:], []string{"--init-file", filepath.Join(dir, "bash", "rc.bash"), "-i"}) {
+			t.Errorf("fallback bash: %q", argv)
+		}
+	case "zsh":
+		if !slices.Contains(env, "ZDOTDIR="+filepath.Join(dir, "zsh")) {
+			t.Error("fallback zsh lost integration")
+		}
+	}
+}
+
 func TestShimPrepareForegroundReuseAndRewrite(t *testing.T) {
 	if isolate(t) {
 		return
