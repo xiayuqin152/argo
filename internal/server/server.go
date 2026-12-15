@@ -780,17 +780,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
-const (
-	conditionalJSONInitCap = 16 << 10 // 16 KiB initial buffer covers typical summary/list polls without regrowth
-	conditionalJSONMaxCap  = 1 << 20  // 1 MiB cap bounds retained pool memory
-)
-
-var conditionalJSONBufPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, conditionalJSONInitCap))
-	},
-}
-
 func formatStrongETag(sum [sha256.Size]byte) string {
 	var buf [2 + sha256.Size*2]byte
 	buf[0] = '"'
@@ -817,24 +806,31 @@ func writeConditionalJSONBytes(w http.ResponseWriter, r *http.Request, b []byte,
 // complete encoded body, sets private cache headers, and serves it with
 // conditional request handling (If-None-Match -> 304).
 func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
-	body := conditionalJSONBufPool.Get().(*bytes.Buffer)
-	body.Reset()
-	defer func() {
-		// net/http.ServeContent spawns an unsynchronized goroutine for
-		// multi-range requests (len(ranges) > 1) that can outlive ServeContent
-		// on early writer errors. Only recycle buffers when no Range header
-		// was sent so ServeContent is strictly synchronous.
-		if body.Cap() <= conditionalJSONMaxCap && r.Header.Get("Range") == "" {
-			body.Reset()
-			conditionalJSONBufPool.Put(body)
-		}
-	}()
-	if err := json.NewEncoder(body).Encode(v); err != nil {
+	if err := json.NewEncoder(&conditionalJSONResponse{w: w, r: r}).Encode(v); err != nil {
 		fail(w, err)
-		return
 	}
-	b := body.Bytes()
-	writeConditionalJSONBytes(w, r, b, formatStrongETag(sha256.Sum256(b)))
+}
+
+// json.Encoder terminates a compact value with a newline. Hash the complete
+// representation even on a 304, and use the bytes only while Write owns them.
+type conditionalJSONResponse struct {
+	w      http.ResponseWriter
+	r      *http.Request
+	prefix []byte // only needed if the encoder splits its write
+}
+
+func (dst *conditionalJSONResponse) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 || p[n-1] != '\n' {
+		dst.prefix = append(dst.prefix, p...)
+		return n, nil
+	}
+	// Multipart ranges may still be reading after ServeContent returns.
+	if dst.prefix != nil || dst.r.Header.Get("Range") != "" {
+		p = append(dst.prefix, p...)
+	}
+	writeConditionalJSONBytes(dst.w, dst.r, p, formatStrongETag(sha256.Sum256(p)))
+	return n, nil
 }
 
 const (

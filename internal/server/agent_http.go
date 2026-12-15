@@ -1,7 +1,6 @@
 package server
 
 import (
-	"cmp"
 	"errors"
 	"net/http"
 	"slices"
@@ -17,28 +16,52 @@ import (
 )
 
 func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	if ctx.Err() != nil {
+	if r.Context().Err() != nil {
 		return
 	}
-	ws := r.URL.Query().Get("ws")
 	terms, pid, err := s.activeAgentCardTerminalsWithPID()
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	out := []agentCard{}
-	var changesByWS map[string][][]fileView // workspace → its Agents' changed file slices
-	hasAsk := false
+	s.writeAgentList(w, r, terms, pid)
+}
+
+func (s *Server) writeAgentList(w http.ResponseWriter, r *http.Request, terms map[string]ptyd.Info, pid int) {
+	ctx := r.Context()
+	query := r.URL.Query()
+	ws := query.Get("ws")
+	// Sort the matching IDs before filling the much larger cards.
+	runs := make([]string, 0, len(terms))
+	for run, info := range terms {
+		if ws == "" || info.WS == ws {
+			runs = append(runs, run)
+		}
+	}
+	slices.Sort(runs)
+	var full []agentCard
+	var summaries []agentSummaryCard
+	if query.Get("members") == "summary" {
+		summaries = make([]agentSummaryCard, 0, len(runs))
+	} else {
+		full = make([]agentCard, 0, len(runs))
+	}
+	add := func(card agentCard) {
+		if summaries != nil {
+			summaries = append(summaries, summarizeMembers(card))
+		} else {
+			full = append(full, card)
+		}
+	}
+	changesByWS := make(map[string][][]fileView)
+	asksByWS := make(map[string][]*askView)
 	var historyTeams *providers.ReadOnlyTeams
 	wait := time.Now().Add(firstLoadWait)
-	for run, info := range terms {
+	for _, run := range slices.Backward(runs) {
 		if ctx.Err() != nil {
 			return
 		}
-		if ws != "" && info.WS != ws {
-			continue
-		}
+		info := terms[run]
 		if !s.agents.ensureLoadedBy(run, wait) {
 			continue // the first read is in flight; an event follows it
 		}
@@ -50,12 +73,12 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, errNoAgent) {
 				continue
 			}
-			out = append(out, unreadableAgentCard(run, info, err))
+			add(unreadableAgentCard(run, info, err))
 			continue
 		}
 		card := summarize(v)
 		card.Context = info.Context
-		card.Released = agentOf(info) == nil && endedAgentOf(info) != nil
+		card.Released = endedAgentOf(info) != nil && agentOf(info) == nil
 		var sched *wakeSummary
 		card.Queued, card.NativeHistory, card.NativeUnknown, sched, err = s.queue.cardSummaryContextChecked(ctx, run, true)
 		if ctx.Err() != nil {
@@ -89,51 +112,38 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if card.Ask != nil {
-			hasAsk = true
+			asksByWS[card.WS] = append(asksByWS[card.WS], card.Ask)
 		}
 		if len(v.Changes) > 0 {
-			if changesByWS == nil {
-				changesByWS = map[string][][]fileView{}
-			}
 			changesByWS[card.WS] = append(changesByWS[card.WS], v.Changes)
 		}
-		out = append(out, card)
+		add(card)
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	if hasAsk {
-		var resolver symlinkResolver
-		for i := range out {
-			if ask := out[i].Ask; ask != nil {
-				ask.ChangedSince = changedSinceSlices(ask.At, changesByWS[out[i].WS], &resolver)
-			}
+	var resolver symlinkResolver
+	for ws, asks := range asksByWS {
+		for _, ask := range asks {
+			ask.ChangedSince = changedSinceSlices(ask.At, changesByWS[ws], &resolver)
 		}
 	}
-	sortSummaries(out)
-	// Both representations validate the complete encoded body, like
-	// listTasks and writeAgentDetailJSON: a page refreshing the listing every
-	// 200 ms under a busy team gets a 304 and no re-encode while nothing
-	// changed, and a changed card (including its seen mark) changes the ETag.
-	if r.URL.Query().Get("members") == "summary" {
-		summaries := make([]agentSummaryCard, len(out))
-		for i, card := range out {
-			summaries[i] = summarizeMembers(card)
-		}
-		writeConditionalJSON(w, r, summaries)
-		return
+	var rows any = full
+	if summaries != nil {
+		rows = summaries
 	}
-	writeConditionalJSON(w, r, out)
+	writeConditionalJSON(w, r, rows)
 }
 
 // unreadableAgentCard keeps a run whose record cannot be read visible instead
 // of silently dropping it: the page shows the message and the user can repair
 // or delete the run directory.
 func unreadableAgentCard(run string, info ptyd.Info, err error) agentCard {
-	card := agentCard{Run: run, WS: info.WS, Context: info.Context, Terminal: info.ID, Title: info.Title, Released: agentOf(info) == nil && endedAgentOf(info) != nil}
+	card := agentCard{Run: run, WS: info.WS, Context: info.Context, Terminal: info.ID, Title: info.Title}
 	meta := agentOf(info)
 	if meta == nil {
 		meta = endedAgentOf(info)
+		card.Released = meta != nil
 	}
 	if meta != nil {
 		card.Profile, card.Engine = meta.Profile, meta.Engine
@@ -148,12 +158,6 @@ func unreadableAgentCard(run string, info ptyd.Info, err error) agentCard {
 	card.Created = info.Created
 	card.Updated = info.Created
 	return card
-}
-
-func sortSummaries(list []agentCard) {
-	slices.SortFunc(list, func(a, b agentCard) int {
-		return cmp.Compare(b.Run, a.Run)
-	})
 }
 
 // agentTerminal finds the live terminal of a run; runs without one are not

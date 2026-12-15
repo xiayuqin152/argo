@@ -572,6 +572,8 @@ type teamView struct {
 	evidenceAt    time.Time
 	observed      state.Result // before display debounce; used for PTY loss notices
 	processExited bool
+	// Only the immutable roster of this view can share its list projection.
+	summaryMembers func() []memberSummary
 }
 
 type fallbackView struct {
@@ -680,6 +682,7 @@ type agentCard struct {
 	Overlaps []overlapView    `json:"overlaps,omitempty"`
 	Checkout []checkoutNotice `json:"checkout,omitempty"`
 	state.View
+	summaryMembers func() []memberSummary
 }
 
 // agentSummaryCard is the opt-in members=summary representation. Embedding
@@ -761,7 +764,7 @@ const (
 	maxUnmanagedCompleted    = 20
 )
 
-func memberViewActivity(m memberView) string {
+func memberViewActivity(m *memberView) string {
 	if m.Status != model.Active && m.Status != model.Waiting && !m.Ask {
 		return ""
 	}
@@ -902,11 +905,19 @@ func countBackgroundCommands(snap model.Snapshot) int {
 }
 
 func summarizeMembers(card agentCard) agentSummaryCard {
-	out := agentSummaryCard{agentCard: card}
-	if card.Members != nil {
-		out.Members = make([]memberSummary, len(card.Members))
+	if card.summaryMembers != nil {
+		return agentSummaryCard{agentCard: card, Members: card.summaryMembers()}
 	}
-	for i, m := range card.Members {
+	return agentSummaryCard{agentCard: card, Members: summarizeMemberViews(card.Members)}
+}
+
+func summarizeMemberViews(members []memberView) []memberSummary {
+	if members == nil {
+		return nil
+	}
+	out := make([]memberSummary, len(members))
+	for i := range members {
+		m := &members[i]
 		member := memberSummary{ID: m.ID, Name: m.Name, ParentID: m.ParentID, Depth: m.Depth,
 			Status: m.Status, CLI: m.CLI, Model: m.Usage.Model, Started: m.Started, Ended: m.Ended, Ask: m.Ask,
 			Workflow: m.Workflow, Phase: m.Phase, Activity: memberViewActivity(m)}
@@ -933,7 +944,7 @@ func summarizeMembers(card agentCard) agentSummaryCard {
 			}
 			member.Task = task
 		}
-		out.Members[i] = member
+		out[i] = member
 	}
 	return out
 }
@@ -1131,7 +1142,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 	v := teamView{
 		Run: m.ID, Terminal: terminal, WS: m.WorkspaceID, CWD: cwd, Engine: engine, Profile: m.Profile.Name, CLI: profileCLI(m.Profile), Leader: m.Leader,
 		Notify: m.Notify, Autonomy: m.Autonomy, Session: providers.BindExplicit(m).SessionID,
-		Status: model.Unknown, Steps: []stepGroup{}, Members: []memberView{}, Tasks: make([]taskView, 0, len(snap.Tasks)), Changes: []fileView{},
+		Status: model.Unknown, Steps: []stepGroup{}, Members: make([]memberView, 0, max(0, len(snap.Agents)-1)), Tasks: make([]taskView, 0, len(snap.Tasks)), Changes: []fileView{},
 		Conflicts: []conflictView{}, Overlaps: []overlapView{}, Asks: []askView{}, Effects: []effectView{}, Warnings: []string{}, Revision: snap.Revision, Created: m.Created, Updated: m.Created,
 		ExitCode: snap.ExitCode, EndReason: snap.EndReason, EndMemory: hostres.View(snap.EndMemory), EarlyEnd: earlyEnd(m, snap), endedAt: snap.Ended,
 		HookFailure: newHookFailureView(snap.HookFailure), UserHookFailures: snap.UserHookFailures,
@@ -1582,6 +1593,7 @@ func changedSinceSlices(at time.Time, groups [][]fileView, r *symlinkResolver) i
 func summarize(v teamView) agentCard {
 	s := agentCard{Run: v.Run, WS: v.WS, Terminal: v.Terminal, Profile: v.Profile, Engine: v.Engine, CLI: v.CLI, Leader: v.Leader, Autonomy: v.Autonomy, Notify: v.Notify, Budget: v.Budget, Status: v.Status, Title: v.Title, LatestTitle: v.LatestTitle, Activity: v.Now, Tone: v.Tone, Reply: v.Reply, CWD: v.CWD, Members: v.Members, Tasks: len(v.Tasks), Done: v.Done, Created: v.Created, Updated: v.Updated, Fork: v.Fork, HandedTo: v.HandedTo, Error: v.Error, Upstream: v.Upstream, ResetsClock: v.ResetsClock, ResumeText: v.ResumeText, Plan: v.Plan, LastCheck: v.LastCheck, Lanes: v.Lanes, EphemeralEnvs: v.EphemeralEnvs, Continue: v.Continue, TrustNotice: v.TrustNotice, Cleared: v.Cleared, ExitCode: v.ExitCode, EndReason: v.EndReason, EndMemory: v.EndMemory, EarlyEnd: v.EarlyEnd, HookFailure: v.HookFailure, Said: v.Said, Workflows: v.Workflows, Overlaps: v.Overlaps, Checkout: v.Checkout, EndsAsking: v.EndsAsking, Wakeup: v.Wakeup, BackgroundNames: v.BackgroundNames, View: v.View}
 	s.Usage = v.Usage
+	s.summaryMembers = v.summaryMembers
 	s.ID = v.ID
 	s.ModelSelection = v.ModelSelection
 	s.Compacting = v.Compacting

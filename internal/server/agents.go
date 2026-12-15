@@ -823,6 +823,13 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 			// A failed incremental refresh keeps both the prior snapshot and its
 			// metadata until the replacement whole-transcript read is installed.
 			e.view = buildTeamView(e.manifest, terminal, e.snap, time.Now(), h.s.projectName(e.manifest.WorkspaceID), e.metadata, includeProcess)
+			// Only summary polls project members. Capture this view's slice so
+			// readers can share the result outside the lock, even during refresh.
+			if members := e.view.Members; len(members) > 0 {
+				e.view.summaryMembers = sync.OnceValue(func() []memberSummary {
+					return summarizeMemberViews(members)
+				})
+			}
 			if revChanged {
 				e.view.EnvNote = envNote(e.manifest)
 				h.searches.observe(e.manifest.Profile.Name, e.snap)
@@ -1165,6 +1172,7 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 			e.view.Fork = &cp
 		}
 		snap = e.snap
+		needPerm = terminal != "" && hasPermissionAsk(snap) // the lock was released
 		manifest = e.manifest
 	}
 
@@ -1188,7 +1196,7 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 	v.Budget = h.s.budgetProgress(manifest.Budget, v.Usage, time.Now())
 	v.Checkout = h.checkout.list(run)
 	v.Terminal = terminal
-	if terminal != "" && hasPermissionAsk(snap) && info != nil {
+	if needPerm && info != nil {
 		answeredAt := h.permissionAnsweredAt(terminal, info.InputAt, false) // under e.mu: never wait
 		open := false
 		if !answeredAt.IsZero() && manifest.Profile.Engine == "claude" {
@@ -1231,6 +1239,10 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 	v.Asks = currentAsks(v.Asks, snap, e.track.ResetAt)
 	v.Workflows = currentWorkflows(v.Workflows, snap, e.track.ResetAt)
 	v.Members = currentMembers(v.Members, snap, manifest.Profile.Engine, e.track.ResetAt, now)
+	// currentMembers clones on a permission, reset or expiry adjustment.
+	if len(v.Members) > 0 && &v.Members[0] != &e.view.Members[0] {
+		v.summaryMembers = nil
+	}
 	for i := range v.Asks {
 		ask := &v.Asks[i]
 		probe := &model.Ask{Multi: ask.Multi, Async: ask.async}
@@ -1392,7 +1404,8 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 }
 
 func hasPermissionAsk(s model.Snapshot) bool {
-	for _, a := range s.Agents {
+	for i := range s.Agents {
+		a := &s.Agents[i]
 		if a.Ask != nil && a.Ask.Kind == "permission" && !a.Status.Ended() {
 			return true
 		}
