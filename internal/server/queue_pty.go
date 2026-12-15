@@ -131,60 +131,43 @@ func (h *agentHub) refreshRev(run string) (rev string, loading bool) {
 	return rev, loading
 }
 
-// pastedSent reports that the pasted head left the input box for the model:
-// the user pressed Enter in the terminal, and the transcript shows the text —
-// or, edited there first (BG200-02), any message the user typed after the
-// paste: whatever went out took the box's content with it. edited says it
-// was not the text as queued, and changed says Path or Offset advanced.
+// pastedSent reports that the pasted head left the input box for the model.
+// An edited submission needs both a user prompt in the transcript and an
+// empty composer. changed says Path or Offset advanced.
 // When seen is true, rev and loading carry the refreshed agentHub revision so
 // callers can detect whether their pre-lock target is stale.
 // q.mu must be held on entry and is held on return; transcript I/O and
 // refreshRev run outside q.mu so slow files never stall queue operations and
 // s.agents is never locked under q.mu.
-func (q *runQueue) pastedSent(run string) (sent, edited, changed bool, rev string, loading bool) {
+func (q *runQueue) pastedSent(t target) (sent, edited, changed bool, rev string, loading bool) {
 	it := q.pastedHead()
 	if it == nil || it.DeliveryUnknown != "" || it.Native != nil {
 		return false, false, false, "", false
 	}
 	itemID := it.ID
 	itemText := it.Text
-	engine := it.Pasted.Engine
-	oldPath := it.Pasted.Path
-	oldOffset := it.Pasted.Offset
+	mark := *it.Pasted
 
 	q.mu.Unlock()
-	path, offset := resolveTranscriptCursor(run, oldPath, oldOffset, &engine)
-	var seen, anyEdited bool
-	var next int64
-	var err error
-	if path != "" && engine != "" {
-		seen, anyEdited, next, err = providers.SawPromptOrAny(engine, path, offset, itemText)
-	}
+	scanned, seen, anyEdited, err := q.scanPasted(t, mark, itemText)
 	if err == nil && seen && q.hub != nil && q.hub.s != nil && q.hub.s.agents != nil {
-		rev, loading = q.hub.s.agents.refreshRev(run)
+		rev, loading = q.hub.s.agents.refreshRev(t.run)
 	}
 	q.mu.Lock()
 
 	if err != nil {
-		log.Printf("queue %s: pasted message transcript: %v", run, err)
+		log.Printf("queue %s: pasted message transcript: %v", t.run, err)
 		return false, false, false, "", false
 	}
 	cur := q.pastedHead()
 	if cur == nil || cur.ID != itemID || cur.Pasted == nil || cur.DeliveryUnknown != "" || cur.Native != nil {
 		return false, false, false, "", false
 	}
-	if cur.Pasted.Path != oldPath || cur.Pasted.Offset != oldOffset {
-		if seen {
-			return true, anyEdited, false, rev, loading
-		}
+	if cur.Pasted.Path != mark.Path || cur.Pasted.Offset != mark.Offset {
 		return false, false, false, "", false
 	}
-	if path != "" && (cur.Pasted.Path != path || cur.Pasted.Offset != next) {
-		cur.Pasted.Path = path
-		cur.Pasted.Offset = next
-		if cur.Pasted.Engine == "" && engine != "" {
-			cur.Pasted.Engine = engine
-		}
+	if scanned.Path != "" && (cur.Pasted.Path != scanned.Path || cur.Pasted.Offset != scanned.Offset) {
+		cur.Pasted.Path, cur.Pasted.Offset, cur.Pasted.Engine = scanned.Path, scanned.Offset, scanned.Engine
 		changed = true
 	}
 	return seen, anyEdited, changed, rev, loading
@@ -192,41 +175,51 @@ func (q *runQueue) pastedSent(run string) (sent, edited, changed bool, rev strin
 
 // pastedSentLocked performs the same check without releasing q.mu (used only
 // while holding lockSubmit, to preserve q.mu -> lockSubmit lock ordering).
-func (q *runQueue) pastedSentLocked(run string) (sent, edited, changed bool) {
+func (q *runQueue) pastedSentLocked(t target) (sent, edited bool) {
 	it := q.pastedHead()
 	if it == nil || it.DeliveryUnknown != "" || it.Native != nil {
-		return false, false, false
+		return false, false
 	}
 	m := it.Pasted
-	engine := m.Engine
-	path, offset := resolveTranscriptCursor(run, m.Path, m.Offset, &engine)
-	if path == "" || engine == "" {
-		return false, false, false
-	}
-	seen, anyEdited, next, err := providers.SawPromptOrAny(engine, path, offset, it.Text)
+	scanned, seen, anyEdited, err := q.scanPasted(t, *m, it.Text)
 	if err != nil {
-		log.Printf("queue %s: pasted message transcript: %v", run, err)
-		return false, false, false
+		log.Printf("queue %s: pasted message transcript: %v", t.run, err)
+		return false, false
 	}
-	if m.Path != path || m.Offset != next {
-		m.Path = path
-		m.Offset = next
-		if m.Engine == "" {
-			m.Engine = engine
+	if scanned.Path != "" {
+		*m = scanned
+	}
+	return seen, anyEdited
+}
+
+func (q *runQueue) scanPasted(t target, mark pastedMark, text string) (pastedMark, bool, bool, error) {
+	mark.Path, mark.Offset = resolveTranscriptCursor(t.run, mark.Path, mark.Offset, &mark.Engine)
+	if mark.Path == "" || mark.Engine == "" {
+		return mark, false, false, nil
+	}
+	seen, edited, next, err := providers.SawPromptOrAny(mark.Engine, mark.Path, mark.Offset, text)
+	if err == nil && edited {
+		// A prompt can arrive from an earlier native handoff while this paste
+		// is still waiting. Keep the cursor so a redraw can settle the result.
+		screen, screenErr := resumeScreen(q.hub.s, t.info.ID)
+		empty := screenErr == nil &&
+			(mark.Engine == "claude" && providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows) ||
+				mark.Engine == "codex" && providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows))
+		if !empty {
+			return mark, false, false, nil
 		}
-		changed = true
 	}
-	return seen, anyEdited, changed
+	mark.Offset = next
+	return mark, seen, edited, err
 }
 
 // pastedOut records that the pasted head went out from the terminal, for
-// the queue view; q is locked. When markSubmitted is non-nil it also stamps
-// SubmittedAt/SubmittedRev atomically with the save so concurrent callers
-// holding a stale pre-Enter target wait for the new turn to settle.
-func (q *runQueue) pastedOut(run string, it queueItem, edited bool, markSubmitted *target) error {
+// the queue view; q is locked. A submission timestamp in the same save lets
+// callers with a stale pre-Enter target wait for the new turn to settle.
+func (q *runQueue) pastedOut(run string, it queueItem, edited, markSubmitted bool) error {
 	before := q.doc
-	if markSubmitted != nil {
-		q.submitted(*markSubmitted)
+	if markSubmitted {
+		q.submitted()
 	}
 	q.doc.PastedOut = &pastedOut{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Edited: edited}
 	if err := q.completePTY(run, it, true, ""); err != nil {
@@ -251,10 +244,11 @@ func pastedMarkOf(t target) *pastedMark {
 
 // target is where run's messages go right now.
 type target struct {
-	run  string
-	info ptyd.Info
-	view state.View
-	rev  string // the run's revision (changes with every native record)
+	run        string
+	info       ptyd.Info
+	view       state.View
+	rev        string    // the run's revision (changes with every native record)
+	evidenceAt time.Time // a complete turn can fall between two reads of the same displayed state
 	// engine is the run's CLI engine; it picks the paste-to-Enter wait.
 	engine string
 	// hold is why nothing may be written at all ("" when writing is safe).
@@ -354,6 +348,7 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 	}
 	t.manifest = m
 	t.view, t.rev, t.engine, t.session = v.View, v.Revision, v.Engine, v.Session
+	t.evidenceAt = v.evidenceAt
 	t.asyncAskOnly = t.engine == "codex" && len(v.Asks) > 0
 	for _, ask := range v.Asks {
 		if ask.Kind != "question" || !ask.async {
@@ -428,12 +423,13 @@ func autoHold(t target, doc queueDoc, now time.Time) string {
 	return ""
 }
 
-// justSubmitted reports that the last message with Enter has not been worked
-// on yet: no state change after it, and no native record either (a turn
-// shorter than the delivery loop's look goes done → done without a visible
-// working).
+// A transcript revision can change for unrelated tool events. Only a state
+// transition or fresh, settled turn completion acknowledges the last submit.
 func justSubmitted(doc queueDoc, t target, now time.Time) bool {
-	return !doc.SubmittedAt.IsZero() && !t.view.StateStartedAt.After(doc.SubmittedAt) && t.rev == doc.SubmittedRev && now.Sub(doc.SubmittedAt) < queueSettle
+	if doc.SubmittedAt.IsZero() || now.Sub(doc.SubmittedAt) >= queueSettle || t.view.StateStartedAt.After(doc.SubmittedAt) {
+		return false
+	}
+	return t.view.State != state.Done || t.view.Settling || !t.evidenceAt.After(doc.SubmittedAt)
 }
 
 // userFirst is why an automatic 「继续」 gives way to the user's own messages
@@ -592,8 +588,8 @@ func nativeHold(t target) string {
 
 // submitted records that a complete instruction went out, so a following
 // paste-only message waits until the Agent has worked on this one.
-func (q *runQueue) submitted(t target) {
-	q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+func (q *runQueue) submitted() {
+	q.doc.SubmittedAt = time.Now()
 	q.doc.Notice = ""
 }
 
@@ -857,9 +853,9 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 				q.codexClearedSession = session
 				q.codexClearedLaunch = t.manifest.LaunchID
 			}
-			q.doc.SubmittedAt, q.doc.SubmittedRev = time.Time{}, ""
+			q.doc.SubmittedAt = time.Time{}
 		} else {
-			q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+			q.submitted()
 		}
 	}
 	q.doc.Notice = ""
@@ -936,7 +932,7 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	var out, edited, loading bool
 	var freshRev string
 	if p := q.pastedHead(); p != nil && p.ID == it.ID {
-		out, edited, _, freshRev, loading = q.pastedSent(t.run)
+		out, edited, _, freshRev, loading = q.pastedSent(t)
 	}
 	if q.interrupting {
 		return false, markNotSent(errHeld{"「打断并发送」还在进行，稍后再试"})
@@ -971,10 +967,7 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		return false, markNotSent(errHeld{pastedHold})
 	}
 	if out {
-		var mark *target
-		if loading || (freshRev != "" && freshRev != t.rev) {
-			mark = &t
-		}
+		mark := loading || (freshRev != "" && freshRev != t.rev)
 		return true, q.pastedOut(t.run, cur, edited, mark)
 	}
 	it = cur
@@ -990,8 +983,8 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		return false, markNotSent(errHeld{why})
 	}
 	if p := q.pastedHead(); p != nil && p.ID == it.ID {
-		if out, edited, _ := q.pastedSentLocked(t.run); out {
-			return true, q.pastedOut(t.run, it, edited, &t)
+		if out, edited := q.pastedSentLocked(t); out {
+			return true, q.pastedOut(t.run, it, edited, true)
 		}
 	}
 	if perm, dialog := h.screenDialogBlock(t, true, true); perm || dialog {
@@ -1031,7 +1024,7 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		}
 		return false, markMaybeSent(err)
 	}
-	q.submitted(t)
+	q.submitted()
 	return false, nil
 }
 

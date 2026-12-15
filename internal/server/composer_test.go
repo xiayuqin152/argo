@@ -119,17 +119,23 @@ func TestPlanContinueGivesWayToQueuedMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.mu.Lock()
-	q.doc = queueDoc{Items: []queueItem{}, SubmittedAt: time.Now(), SubmittedRev: "rev-1"}
+	q.doc = queueDoc{Items: []queueItem{}, SubmittedAt: time.Now()}
 	q.mu.Unlock()
 	c.handleDone("ws1", "runq")
 	if len(*writes) != 0 {
 		t.Fatalf("「继续」 written after a just-delivered message: %q", *writes)
 	}
-	// Once the Agent worked on it (a new revision), the next stop continues.
-	// (The write itself checks again under the queue's lock:
-	// TestDeliverUserFirstGivesWayUnderTheQueueLock.)
+	// A revision without fresh completion evidence must not release the queue.
 	team.Revision = "rev-2"
 	continueTeamView = func(*Server, string, string) (teamView, error) { return team, nil }
+	c.handleDone("ws1", "runq")
+	if len(*writes) != 0 {
+		t.Fatal("unrelated revision triggered continuation")
+	}
+	// A completed turn can fall between polls, leaving StateStartedAt unchanged.
+	// (The write itself checks again under the queue's lock:
+	// TestDeliverUserFirstGivesWayUnderTheQueueLock.)
+	team.evidenceAt = time.Now().UTC()
 	c.handleDone("ws1", "runq")
 	e.s.queue.release("runq", q)
 	if len(*writes) != 1 || !strings.Contains((*writes)[0], notMyStop) {
@@ -172,7 +178,7 @@ func TestPlanContinueCannotInterleaveWithTheQueue(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 	q.doc.Items = []queueItem{}
-	q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), "rev-1"
+	q.doc.SubmittedAt = time.Now()
 	q.mu.Unlock()
 	<-done
 	if len(*writes) != 0 {
@@ -649,4 +655,3 @@ func TestComposerNotSentClassificationAndPreWriteRefusals(t *testing.T) {
 		t.Fatalf("writeError(maybeSent) unexpectedly set notSent: %s", rec2.Body.String())
 	}
 }
-

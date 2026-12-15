@@ -385,7 +385,11 @@ func TestCodexPastedDraftSurvivesAsyncQuestionReply(t *testing.T) {
 		return
 	}
 	c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
-	stubScreen(t, ptyd.Screen{Lines: []string{"› synthetic queued draft", "", "  ? for shortcuts"}, CursorX: 24, CursorY: 0}, nil)
+	var composer atomic.Pointer[ptyd.Screen]
+	composer.Store(&ptyd.Screen{Lines: []string{"› synthetic queued draft", "", "  ? for shortcuts"}, CursorX: 24})
+	oldScreen := resumeScreen
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return *composer.Load(), nil }
+	t.Cleanup(func() { resumeScreen = oldScreen })
 
 	fixturePath := filepath.Join("..", "agent", "providers", "testdata", "codex-async-ask.jsonl")
 	raw, err := os.ReadFile(fixturePath)
@@ -477,6 +481,7 @@ func TestCodexPastedDraftSurvivesAsyncQuestionReply(t *testing.T) {
 	}
 
 	// A subsequent real manual edit in the terminal clears the pasted draft.
+	composer.Store(&ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2})
 	manual := `{"timestamp":"2026-11-06T06:16:00.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"synthetic edited draft"}]}}}` + "\n"
 	f, err = os.OpenFile(c.transcript, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -498,5 +503,69 @@ func TestCodexPastedDraftSurvivesAsyncQuestionReply(t *testing.T) {
 	}
 	if len(v.Items) != 1 || v.Items[0].ID != second.Item.ID {
 		t.Fatalf("remaining queue after manual edit: %+v", v.Items)
+	}
+}
+
+func TestPastedQueueWaitsForEditedPromptToLeaveComposer(t *testing.T) {
+	s, m, info := openingQueueFixture(t)
+	terms := map[string]ptyd.Info{m.ID: info}
+	st, err := os.Stat(m.Transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.queue.get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.queue.release(m.ID, q)
+	q.mu.Lock()
+	q.doc.Items = []queueItem{
+		{ID: "pasted", Text: "draft waiting in the composer", Submit: true,
+			Pasted: &pastedMark{At: time.Now(), Engine: "codex", Path: m.Transcript, Offset: st.Size()}},
+		{ID: "follow-up", Text: "after the pasted draft", Submit: true},
+	}
+	err = q.save(m.ID)
+	q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendPrompt := func(text string) {
+		t.Helper()
+		f, err := os.OpenFile(m.Transcript, os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"` + text + `"}]}}}` + "\n")
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			t.Fatalf("write transcript: %v, close: %v", err, closeErr)
+		}
+	}
+	stubScreen(t, ptyd.Screen{Lines: []string{"› draft waiting in the composer", "", "  ? for shortcuts"}, CursorX: 30}, nil)
+	appendPrompt("another message reached the native session")
+	if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil {
+		t.Fatalf("an unrelated prompt confirmed the waiting draft: %d %v", n, err)
+	}
+	target, err := s.queue.targetOf(m.ID, terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	lockedSent, _ := q.pastedSentLocked(target)
+	q.mu.Unlock()
+	if lockedSent {
+		t.Fatal("the Enter-only path also saw an unrelated confirmation")
+	}
+	stubScreen(t, ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2}, nil)
+	appendPrompt("draft after the user edited it")
+	if n, err := s.queue.deliverReady(m.ID, terms); n != 1 || err != nil {
+		t.Fatalf("edited submission with an empty composer: %d %v", n, err)
+	}
+	var reloaded runQueue
+	if err := reloaded.load(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	got := reloaded.doc
+	if len(got.Items) != 1 || got.Items[0].ID != "follow-up" || got.PastedOut == nil || got.PastedOut.ID != "pasted" || !got.PastedOut.Edited {
+		t.Fatalf("incorrect pasted confirmation and tail: %+v", got)
 	}
 }

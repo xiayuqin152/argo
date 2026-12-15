@@ -79,6 +79,8 @@ func steerable(run string) error {
 // q is locked and t has no terminal hold.
 func steerHold(run string, q *runQueue, t target, now time.Time) string {
 	switch {
+	case q.starting:
+		return startingHold
 	case t.engine == "codex" && !dialogsVisible(run):
 		return "这个 Codex 会弹审批框（loom 看不到），插话会落在审批框上"
 	case t.view.State == state.Waiting:

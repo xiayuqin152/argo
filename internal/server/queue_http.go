@@ -51,7 +51,7 @@ func (s *Server) queueOf(run string) (*runQueue, target, map[string]ptyd.Info, e
 	if err != nil {
 		return nil, target{}, nil, err
 	}
-	terms, err := s.agentTerminals()
+	terms, err := queueAgentTerminals(s)
 	if err != nil {
 		s.queue.release(run, q)
 		return nil, target{}, nil, err
@@ -448,6 +448,12 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	q.mu.Lock()
+	s.queue.maybeClearTimedOutStarting(q, t)
+	if q.starting {
+		q.mu.Unlock()
+		writeError(w, http.StatusConflict, markNotSent(errHeld{startingHold}))
+		return
+	}
 	if q.interrupting {
 		q.mu.Unlock()
 		writeError(w, http.StatusConflict, markNotSent(errors.New("「打断并发送」还在进行，稍后再试")))
@@ -551,7 +557,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				continue
 			}
 			if handled {
-				q.submitted(t)
+				q.submitted()
 			} else {
 				preOffset, hasPreOffset = t.preWriteTranscriptEOF()
 				if err := s.queue.write(q, t, it); err != nil {

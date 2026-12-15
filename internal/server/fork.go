@@ -39,8 +39,7 @@ import (
 
 // Readiness of the new CLI, overridable by tests.
 var (
-	// forkReadyTimeout bounds the wait for the new CLI; the instruction is
-	// dropped (and logged) after it.
+	// forkReadyTimeout bounds the initial wait for the new CLI.
 	forkReadyTimeout = 90 * time.Second
 	// forkQuiet is how long the output must rest after the ready signal
 	// (Claude's SessionStart hook, Codex's prompt) before typing.
@@ -225,7 +224,7 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	if err := store.Create(m); err != nil {
 		return forkView{}, err
 	}
-	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, awaitViewer)
+	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, "", awaitViewer)
 	if err != nil {
 		return forkView{}, err
 	}
@@ -649,17 +648,10 @@ func (s *Server) terminalTail(id string) string {
 	return handoff.TerminalTail(r.raw, handoff.TerminalLines)
 }
 
-// deliverFirst types the first message into the new agent terminal once its
-// CLI is ready, through the one delivery path (Server.Deliver, v1.22 #6): one
-// bracketed paste, then Enter when submit; queued if the Agent already works.
-func (s *Server) deliverFirst(term string, m model.Manifest, text string, submit bool) {
-	s.deliverFirstFrom(term, "fork", m, text, submit)
-}
-
-// deliverFirstFrom is the shared first-message path of forks and v1.29 launch
-// presets. source labels the queue item.
+// deliverFirstFrom sends the first message of an unprotected fork. source
+// labels the queue item.
 func (s *Server) deliverFirstFrom(term, source string, m model.Manifest, text string, submit bool) {
-	if err := s.waitReady(s.ctx, term, m); err != nil {
+	if err := s.waitReady(s.ctx, term, m, false); err != nil {
 		log.Printf("%s %s: first message not sent: %v", source, m.ID, err)
 		return
 	}
@@ -670,10 +662,10 @@ func (s *Server) deliverFirstFrom(term, source string, m model.Manifest, text st
 
 // waitReady waits for the new CLI to take input: a Claude CLI reports
 // SessionStart through its observer hook, Codex shows its prompt; then the
-// output must rest for forkQuiet. Output that rests for forkIdle counts too
-// (other CLIs; a Claude CLI whose hook did not arrive within forkHookGrace).
-func (s *Server) waitReady(ctx context.Context, term string, m model.Manifest) (result error) {
-	stream, info, err := s.PTY.Attach(term)
+// output must rest for forkQuiet. The established idle fallback also watches
+// forkHookGrace for Claude; a queued opening prompt needs a stronger signal.
+func (s *Server) waitReady(ctx context.Context, term string, m model.Manifest, opening bool) (result error) {
+	stream, info, err := s.PTY.AttachWithContext(ctx, term, ptyd.AttachOptions{})
 	if err != nil {
 		return err
 	}
@@ -766,22 +758,27 @@ func (s *Server) waitReady(ctx context.Context, term string, m model.Manifest) (
 			continue
 		}
 		rest := time.Since(time.Unix(0, last))
-		switch m.Profile.Engine {
+		engine := m.Profile.Engine
+		switch engine {
 		case "claude":
 			if sessionStarted(m.ID) && rest >= forkQuiet {
 				return nil
 			}
-			if time.Since(clock.start) > forkHookGrace && rest >= forkIdle {
-				return nil
+			if time.Since(clock.start) <= forkHookGrace {
+				continue
 			}
 		case "codex":
-			if prompt.Load() && rest >= forkQuiet || rest >= forkIdle {
+			if prompt.Load() && rest >= forkQuiet {
 				return nil
 			}
-		default:
-			if rest >= forkIdle {
-				return nil
+		}
+		if rest >= forkIdle {
+			if opening && !clock.protected && !noHooks(engine) {
+				// Quiet startup output can be a banner or a login screen.
+				// The queue can recover once the live composer appears.
+				return errors.New("新 CLI 尚未显示输入框")
 			}
+			return nil
 		}
 	}
 }

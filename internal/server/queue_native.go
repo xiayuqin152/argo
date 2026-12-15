@@ -285,7 +285,7 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 	q.doc.Items[i] = accepted
 	q.pruneNativeAccepted(nativeAcceptedMax, it.ID)
 	q.doc.Native = nil
-	q.submitted(t)
+	q.submitted()
 	if err := q.save(run); err != nil {
 		// The pre-call unknown is durable. Keep the same conservative state
 		// in memory, so an unrelated later save cannot promote a failed ACK.

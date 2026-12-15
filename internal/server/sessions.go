@@ -1176,21 +1176,15 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 				return nil, refuseSession(http.StatusForbidden, "Agent 不能跨工作区恢复其他工作区的会话")
 			}
 		}
-		at.cwd, err = workspaceCWD(at.ws, "")
+		if body.Context == "" {
+			at.cwd, err = workspaceCWD(at.ws, "")
+		} else {
+			at.cwd, err = sessionContextCWD(at.ws, body.Context, at.ws.Path)
+		}
 		if err != nil {
 			return nil, &sessionRefusal{err: err}
 		}
 		at.context = newSessionScope(at.ws).context(at.cwd)
-		if body.Context != "" {
-			// A new tab dropped on another context's tab strip starts inside
-			// that context, so the cwd and the context agree before the shared
-			// validation below runs. The context still has to exist in this
-			// workspace and its root still resolves through the workspace.
-			at.cwd, err = s.sessionContextCWD(at.ws, body.Context, at.cwd)
-			if err != nil {
-				return nil, &sessionRefusal{err: err}
-			}
-		}
 	} else {
 		at, refused = s.sessionIn(ctx, body.WS, body.Engine, id, profile, body.Source, inputs)
 	}
@@ -1548,7 +1542,7 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 			}
 		}
 		var err error
-		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, p.awaitViewer)
+		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, "", p.awaitViewer)
 		return err
 	}
 	var err error
@@ -1811,7 +1805,7 @@ func (s *Server) adoptSameWorkspaceQueues(m model.Manifest, term, home, session 
 		return
 	}
 	s.goBG(func() {
-		if err := s.waitReady(s.ctx, term, m); err != nil {
+		if err := s.waitReady(s.ctx, term, m, false); err != nil {
 			if errors.Is(err, errViewerStart) {
 				log.Printf("queue %s: %v; queued messages retained", m.ID, err)
 				if q, qerr := s.queue.get(m.ID); qerr == nil {
@@ -1969,9 +1963,9 @@ func validSessionContext(ws workspace.Workspace, key, cwd string) error {
 // the root itself), so the cwd and the context passed to validSessionContext
 // agree. A context this workspace does not have, or a root that no longer
 // resolves, is refused like any other bad cwd.
-func (s *Server) sessionContextCWD(ws workspace.Workspace, key, cwd string) (string, error) {
+func sessionContextCWD(ws workspace.Workspace, key, cwd string) (string, error) {
 	if validSessionContext(ws, key, cwd) == nil {
-		return cwd, nil
+		return workspaceCWD(ws, cwd)
 	}
 	path, ok := contextRootPath(ws, key)
 	if !ok {
@@ -1980,8 +1974,8 @@ func (s *Server) sessionContextCWD(ws workspace.Workspace, key, cwd string) (str
 	return workspaceCWD(ws, path)
 }
 
-// contextRootPath names one existing directory of a context: the saved root of
-// root:path, or the first repository root of task:name.
+// contextRootPath selects the saved root of root:path or the first workspace
+// root of task:name.
 func contextRootPath(ws workspace.Workspace, key string) (string, bool) {
 	switch {
 	case strings.HasPrefix(key, "root:"):
@@ -1994,15 +1988,8 @@ func contextRootPath(ws workspace.Workspace, key string) (string, bool) {
 	case strings.HasPrefix(key, "task:"):
 		name := strings.TrimPrefix(key, "task:")
 		for _, task := range ws.Tasks() {
-			if task.Name != name {
-				continue
-			}
-			for _, path := range task.Roots {
-				for _, root := range ws.Roots {
-					if root.Path == path {
-						return root.Path, true
-					}
-				}
+			if task.Name == name {
+				return task.Roots[0], true
 			}
 		}
 	}

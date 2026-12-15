@@ -245,19 +245,14 @@ func TestChatModelSwitchRefusals(t *testing.T) {
 	}
 	q.doc.Items, q.later = nil, nil
 	q.mu.Unlock()
-	terms, _ := a.e.s.agentTerminals()
-	target, err := a.e.s.queue.targetOf(a.run, terms)
-	if err != nil {
-		t.Fatal(err)
-	}
 	q.mu.Lock()
-	q.submitted(target)
+	q.submitted()
 	q.mu.Unlock()
 	if code, _, body := a.restart(t, map[string]any{"model": "fixture-new", "target": origin}); code != http.StatusConflict || !strings.Contains(body, "刚送出") {
 		t.Fatalf("submitted message: %d %s", code, body)
 	}
 	q.mu.Lock()
-	q.doc.SubmittedAt, q.doc.SubmittedRev = time.Time{}, ""
+	q.doc.SubmittedAt = time.Time{}
 	q.mu.Unlock()
 	a.e.s.queue.release(a.run, q)
 	stubScreen(t, ptyd.Screen{Lines: []string{"", "❯ private native draft"}, CursorX: 22, CursorY: 1}, nil)

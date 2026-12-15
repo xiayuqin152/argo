@@ -23,7 +23,7 @@ package server
 //   - Server.Deliver's direct path (auto while idle, when=now): native first,
 //     then the PTY.
 //   - sendQueue (one item, or flush all): native first, then the PTY.
-//   - SubmittedAt/SubmittedRev are updated for native submits too, so a
+//   - SubmittedAt is updated for native submits too, so a
 //     following paste-only message still waits for this one to be worked.
 //   - Items with Submit=false are deliberately not native: they are meant to
 //     stay editable in the composer, and `codex queue` would send them.

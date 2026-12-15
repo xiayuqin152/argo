@@ -68,23 +68,23 @@ type terminalCreator struct {
 }
 
 type terminalView struct {
-	Scheduled *wakeSummary     `json:"scheduled,omitempty"`
-	ID        string           `json:"id"`
-	WS        string           `json:"ws"`
-	Title     string           `json:"title"`
-	CWD      string   `json:"cwd"`
-	CwdNow   string   `json:"cwdNow"`
-	Context  string   `json:"context"`
-	External bool     `json:"external,omitempty"`
-	Command  []string `json:"command"`
-	Cols      int              `json:"cols"`
-	Rows      int              `json:"rows"`
+	Scheduled      *wakeSummary     `json:"scheduled,omitempty"`
+	ID             string           `json:"id"`
+	WS             string           `json:"ws"`
+	Title          string           `json:"title"`
+	CWD            string           `json:"cwd"`
+	CwdNow         string           `json:"cwdNow"`
+	Context        string           `json:"context"`
+	External       bool             `json:"external,omitempty"`
+	Command        []string         `json:"command"`
+	Cols           int              `json:"cols"`
+	Rows           int              `json:"rows"`
 	Alive          bool             `json:"alive"`
 	AwaitingViewer bool             `json:"awaitingViewer,omitempty"`
 	ExitCode       *int             `json:"exitCode"`
-	Created   time.Time        `json:"created"`
-	Creator   *terminalCreator `json:"creator,omitempty"`
-	Agent     *terminalAgent   `json:"agent,omitempty"`
+	Created        time.Time        `json:"created"`
+	Creator        *terminalCreator `json:"creator,omitempty"`
+	Agent          *terminalAgent   `json:"agent,omitempty"`
 	// Pinned is true when Title is the user's own (create/rename) title. It is
 	// the authoritative signal for label priority; the text itself is never
 	// compared against program names.
@@ -1111,9 +1111,17 @@ func checkContext(c string) error {
 
 // terminalCWD checks that cwd is a directory inside the workspace.
 func (s *Server) terminalCWD(wsID, cwd string) (string, error) {
+	return s.terminalLaunchCWD(wsID, cwd, "")
+}
+
+// An omitted launch cwd starts at the context's saved root when one exists.
+func (s *Server) terminalLaunchCWD(wsID, cwd, contextKey string) (string, error) {
 	ws, err := s.workspaceOf(wsID)
 	if err != nil {
 		return "", err
+	}
+	if cwd == "" {
+		cwd, _ = contextRootPath(ws, contextKey)
 	}
 	return workspaceCWD(ws, cwd)
 }
@@ -1232,7 +1240,7 @@ func (s *Server) startTerminal(body terminalRequest, creator *ptyd.TerminalCreat
 			}
 		}
 	}
-	cwd, err := s.terminalCWD(body.WS, body.CWD)
+	cwd, err := s.terminalLaunchCWD(body.WS, body.CWD, body.Context)
 	if err != nil {
 		return ptyd.Info{}, err
 	}
@@ -1515,16 +1523,16 @@ func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {
 // foreground is an Agent CLI, whose messages go through the queue (deliver)
 // or a quick command, both checked against dialogs (D69, BG196-03).
 type terminalInput struct {
-	Target    *terminalAgentIdentity `json:"target,omitempty"`
-	Data      *string                `json:"data"`
-	Images    []string               `json:"images,omitempty"`
-	User      *bool                  `json:"user"`
-	Submit    bool                   `json:"submit"`
-	Guard     bool                   `json:"guard"`
-	Program   bool                   `json:"program"`
-	automatic bool
-	origin    terminalAgentIdentity
-	waitAfter time.Time
+	Target      *terminalAgentIdentity `json:"target,omitempty"`
+	Data        *string                `json:"data"`
+	Images      []string               `json:"images,omitempty"`
+	User        *bool                  `json:"user"`
+	Submit      bool                   `json:"submit"`
+	Guard       bool                   `json:"guard"`
+	Program     bool                   `json:"program"`
+	automatic   bool
+	origin      terminalAgentIdentity
+	waitAfter   time.Time
 	errorAt     time.Time // automatic upstream retry; zero for ordinary wakes
 	compact     bool      // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
 	modelSwitch bool      // in-place /model switch of a hand-started Claude (agent_model.go)

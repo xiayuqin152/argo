@@ -250,7 +250,7 @@ func (s *Server) adoptQueues(m model.Manifest, term, home, session string) {
 		return
 	}
 	s.goBG(func() {
-		if err := s.waitReady(s.ctx, term, m); err != nil {
+		if err := s.waitReady(s.ctx, term, m, false); err != nil {
 			if errors.Is(err, errViewerStart) {
 				log.Printf("queue %s: %v; queued messages retained", m.ID, err)
 				if q, qerr := s.queue.get(m.ID); qerr == nil {

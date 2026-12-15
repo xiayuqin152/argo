@@ -124,6 +124,29 @@ func TestSessionResumeSavedLaunchDefaults(t *testing.T) {
 	}
 }
 
+func TestSessionResumeNewTabUsesExplicitRootWithMissingDefault(t *testing.T) {
+	s, body, id, _, _ := savedLaunchFixture(t, "codex")
+	primary, selected := t.TempDir(), t.TempDir()
+	project, ws, err := s.WS.CreateProject("resume destination", primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.WS.AddProjectRoot(project.ID, selected); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(primary); err != nil {
+		t.Fatal(err)
+	}
+	body.NewTab, body.WS, body.Context = true, ws.ID, "root:"+selected
+	p, refused := s.prepareSession(context.Background(), body, id, false)
+	if refused != nil {
+		t.Fatalf("explicit resume destination refused: %v", refused.err)
+	}
+	if p.m.CWD != selected || p.context != body.Context {
+		t.Fatalf("new-tab resume cwd/context = %q/%q", p.m.CWD, p.context)
+	}
+}
+
 func TestSessionResumeLaunchChoicesAndForkIdentity(t *testing.T) {
 	s, body, id, previous, current := savedLaunchFixture(t, "codex")
 	explicit := body

@@ -442,6 +442,14 @@ func (q *runQueue) load(run string) error {
 			return err
 		}
 	}
+	// After a server restart, an unsent opening prompt still needs live CLI
+	// readiness. A pasted or claimed prompt already passed startup.
+	if i := indexOf(q.doc.Items, openingPromptID(run)); !q.starting && i >= 0 {
+		it := q.doc.Items[i]
+		if it.Pasted == nil && it.Native == nil && it.DeliveryUnknown == "" {
+			q.starting, q.startWaitDone = true, true
+		}
+	}
 	q.loaded = true
 	return nil
 }

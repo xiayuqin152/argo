@@ -1013,7 +1013,7 @@ func (c *continueEngine) sendContinue(run string, v teamView, text string) resum
 	}
 	q.mu.Lock()
 	stoppedNow := q.heldNow()
-	why := userFirst(q, target{info: info, view: v.View, rev: v.Revision}, time.Now())
+	why := userFirst(q, target{info: info, view: v.View, evidenceAt: v.evidenceAt}, time.Now())
 	q.mu.Unlock()
 	c.s.queue.release(run, q)
 	if stoppedNow {

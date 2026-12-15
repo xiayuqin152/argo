@@ -130,10 +130,8 @@ type pastedMark struct {
 
 type queueDoc struct {
 	Items []queueItem `json:"items"`
-	// SubmittedAt is when the last message with Enter went in, SubmittedRev
-	// the run's revision just before it.
-	SubmittedAt  time.Time `json:"submitted_at,omitzero"`
-	SubmittedRev string    `json:"submitted_rev,omitempty"`
+	// SubmittedAt is when the last submitted message went in.
+	SubmittedAt time.Time `json:"submitted_at,omitzero"`
 	// HeldAt is when 「打断」 (POST …/interrupt) stopped the Agent with
 	// messages queued: they, and automatic ones that join later (SCM/CI
 	// failure reports), wait until the user sends a message through Argo,
@@ -398,11 +396,9 @@ type runQueue struct {
 	// interrupting is set (under mu) while an 「打断并发送」 waits for the
 	// Agent to stop: nothing else may be written into that gap.
 	interrupting bool
-	// starting is set (in memory) while a resumed run that took over another
-	// run's messages waits for its CLI to come up (FT16-02). startWaitDone marks
-	// that the background waitReady goroutine already exited without clearing
-	// starting (e.g. waitReady timeout), allowing maybeClearTimedOutStarting to
-	// self-heal once live CLI readiness is positively proven or the run exits.
+	// starting holds automatic delivery while a new or resumed CLI comes up.
+	// startWaitDone marks a failed readiness wait so the delivery loop can
+	// recover the queue on live readiness or release it when the run exits.
 	starting      bool
 	startWaitDone bool
 	// switchingModel claims an idle restart without holding mu across restore,
@@ -894,8 +890,7 @@ func indexOf(items []queueItem, id string) int {
 	return -1
 }
 
-// queueAgentTerminals lists live agent terminals for deliverAll; replaceable
-// in tests to deterministically exercise concurrent launch/eviction races.
+// queueAgentTerminals is the live terminal listing used by queue operations.
 var queueAgentTerminals = func(s *Server) (map[string]ptyd.Info, error) {
 	return s.agentTerminals()
 }
@@ -980,26 +975,23 @@ func (h *queueHub) deliverAll() {
 	}
 }
 
-// maybeClearTimedOutStarting self-heals a q.starting flag whose background
-// waitReady goroutine already exited on error/timeout once either the run is
-// dead (so q can unpin from h.runs) or live CLI readiness is positively proven.
-// q.mu must be held.
+// maybeClearTimedOutStarting clears a failed startup wait when the run exits
+// or live readiness checks can take over. q.mu must be held.
 func (h *queueHub) maybeClearTimedOutStarting(q *runQueue, t target) bool {
 	if !q.starting || !q.startWaitDone {
 		return false
 	}
-	if !t.info.Alive {
+	if !t.info.Alive || t.exited() {
 		q.starting = false
 		q.startWaitDone = false
 		return true
 	}
-	if t.hold != "" || t.info.AwaitingViewer {
+	if t.info.AwaitingViewer {
 		return false
 	}
-	ready := !t.info.CLIStartedAt.IsZero() && (t.view.State == state.Working ||
-		t.view.State == state.Waiting ||
-		(t.view.State == state.Done && t.view.StateStartedAt.After(t.info.CLIStartedAt)) ||
-		t.info.InputAt.After(t.info.CLIStartedAt))
+	// For a CLI without hooks, the normal queue rules already require its
+	// recognised input box before typing and report why it is held otherwise.
+	ready := noHooks(t.engine) || !t.info.CLIStartedAt.IsZero() && t.view.State != state.Error && t.view.StateStartedAt.After(t.info.CLIStartedAt)
 	if !ready && t.info.ID != "" {
 		if screen, err := resumeScreen(h.s, t.info.ID); err == nil {
 			ready = providers.ComposerAtPrompt(t.engine, screen.Lines, screen.CursorY) ||
@@ -1090,7 +1082,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 		if it.Pasted != nil {
 			// Its text waits in the input box: nothing goes in behind it
 			// until the transcript shows the user sent it.
-			sent, edited, changed, freshRev, loading := q.pastedSent(run)
+			sent, edited, changed, freshRev, loading := q.pastedSent(t)
 			if q.interrupting || q.starting || q.switchingModel || !q.doc.HeldAt.IsZero() {
 				return n, nil
 			}
@@ -1106,10 +1098,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 				continue
 			}
 			if sent {
-				var mark *target
-				if loading || (freshRev != "" && freshRev != t.rev) {
-					mark = &t
-				}
+				mark := loading || (freshRev != "" && freshRev != t.rev)
 				if err := q.pastedOut(run, it, edited, mark); err != nil {
 					return n, err
 				}
@@ -1153,6 +1142,9 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 			q.doc.Native = nil // handed over, or certainly not: the failure is over
 		}
 		if handled {
+			if !q.doc.Items[indexOf(q.doc.Items, it.ID)].nativeAccepted() {
+				return n, nil // the durable unknown handoff owns the head
+			}
 			n++
 			continue // retained native records cannot be handed over again
 		}
@@ -1261,7 +1253,7 @@ func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 	later := append([]queueItem{}, q.later...)
 	slices.SortStableFunc(later, func(a, b queueItem) int { return a.NotBefore.Compare(b.NotBefore) })
 	v := queueView{Run: run, State: t.view.State, Items: items, Pending: pendingCount(items) + len(later), NativeHistory: nativeCount(items), Moved: q.doc.Moved, Later: later, LaterError: q.laterErr, Steers: steerViews(q.doc.Steers), PastedOut: q.doc.PastedOut, Notice: q.doc.Notice, Sent: slices.Clone(q.doc.Sent), SentOffsets: maps.Clone(q.doc.SentOffsets)}
-	v.Ended = t.info.ID == "" || !t.info.Alive
+	v.Ended = t.info.ID == "" || !t.info.Alive || t.exited()
 	switch {
 	case len(items) == 0 || pendingCount(items) == 0 && nextLive(items) < 0:
 	case nextLive(items) < 0:
@@ -1490,7 +1482,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			return DeliverResult{}, lookupErr
 		}
 		if found {
-			terms, termErr := s.agentTerminals()
+			terms, termErr := queueAgentTerminals(s)
 			if termErr != nil {
 				return DeliverResult{}, termErr
 			}
@@ -1513,7 +1505,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		}
 	}
 
-	terms, err := s.agentTerminals()
+	terms, err := queueAgentTerminals(s)
 	if err != nil {
 		return DeliverResult{}, markNotSent(err)
 	}
@@ -1641,6 +1633,9 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			if err := nowHoldErr(t); err != nil {
 				return DeliverResult{}, preWrite(err)
 			}
+			if q.starting {
+				return DeliverResult{}, preWrite(errHeld{startingHold})
+			}
 			if q.pastedHead() != nil {
 				return DeliverResult{}, preWrite(errHeld{pastedHold})
 			}
@@ -1683,13 +1678,8 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			if q.interrupting {
 				return DeliverResult{}, preWrite(errHeld{"「打断并发送」还在进行，稍后再试"})
 			}
-			if opt.RefuseWorking {
-				switch {
-				case q.starting:
-					return DeliverResult{}, preWrite(errHeld{"Agent 正在启动，稍后再切换模型"})
-				case t.view.State == state.Working || justSubmitted(q.doc, t, time.Now()):
-					return DeliverResult{}, preWrite(errHeld{"Agent 正在运行，等这一轮结束后再切换模型"})
-				}
+			if opt.RefuseWorking && (t.view.State == state.Working || justSubmitted(q.doc, t, time.Now())) {
+				return DeliverResult{}, preWrite(errHeld{"Agent 正在运行，等这一轮结束后再切换模型"})
 			}
 		}
 		note := ""
@@ -1718,8 +1708,8 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		// directly into an open input box holding a user draft (while dialogs
 		// and running turns still hold it via ComposerInputOpen).
 		now := time.Now()
-		pasteWhileWorking := opt.When == "auto" && !opt.Submit && !q.interrupting && t.hold == "" && t.view.State == state.Working && nextLive(q.doc.Items) < 0 && dialogsVisible(run)
-		pasteNoHookReady := opt.When == "auto" && !opt.Submit && !q.interrupting && noHooks(t.engine) && t.prompt != "" && t.hold == "" && q.doc.HeldAt.IsZero() && (t.view.State == state.Done || t.view.State == state.Working) && nextLive(q.doc.Items) < 0 && !justSubmitted(q.doc, t, now) && h.promptWaitFor(t, false, true) == ""
+		pasteWhileWorking := opt.When == "auto" && !opt.Submit && !q.starting && !q.interrupting && t.hold == "" && t.view.State == state.Working && nextLive(q.doc.Items) < 0 && dialogsVisible(run)
+		pasteNoHookReady := opt.When == "auto" && !opt.Submit && !q.starting && !q.interrupting && noHooks(t.engine) && t.prompt != "" && t.hold == "" && q.doc.HeldAt.IsZero() && (t.view.State == state.Done || t.view.State == state.Working) && nextLive(q.doc.Items) < 0 && !justSubmitted(q.doc, t, now) && h.promptWaitFor(t, false, true) == ""
 		pasteAttachment := false
 		if opt.When == "auto" && !opt.Submit && opt.User && (opt.Source == "paste-image" || opt.Source == "drop") && t.hold == "" && !q.starting && !q.interrupting && q.doc.HeldAt.IsZero() && q.pastedHead() == nil && q.nativeUnknownHold() == "" && !hasLivePaste(q.doc.Items) {
 			if noHooks(t.engine) {
@@ -1907,21 +1897,29 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 // enqueue appends it to run's queue; q is locked. note says why it was not
 // written now ("" for an ordinary queued message).
 func (h *queueHub) enqueue(run string, q *runQueue, t target, it queueItem, note string) (DeliverResult, error) {
+	if err := q.appendItem(run, it); err != nil {
+		return DeliverResult{}, err
+	}
+	return DeliverResult{Item: &it, Queue: h.view(run, q, t), Note: note}, nil
+}
+
+// appendItem persists the tail of a locked queue, including before a target exists.
+func (q *runQueue) appendItem(run string, it queueItem) error {
 	beforeItems := slices.Clone(q.doc.Items)
 	beforeHidden := slices.Clone(q.hidden)
 	q.makeRoomFromNativeAccepted(queueMaxItems - 1)
 	if len(q.doc.Items) >= queueMaxItems {
 		q.doc.Items = beforeItems
 		q.hidden = beforeHidden
-		return DeliverResult{}, markNotSent(invalid("排队消息已满（%d 条），先发送或撤回一些", queueMaxItems))
+		return markNotSent(invalid("排队消息已满（%d 条），先发送或撤回一些", queueMaxItems))
 	}
 	q.doc.Items = append(q.doc.Items, it)
 	if err := q.save(run); err != nil {
 		q.doc.Items = beforeItems
 		q.hidden = beforeHidden
-		return DeliverResult{}, err
+		return err
 	}
-	return DeliverResult{Item: &it, Queue: h.view(run, q, t), Note: note}, nil
+	return nil
 }
 
 // interruptWait bounds how long 「打断并发送」 waits for the CLI to stop.
@@ -1967,6 +1965,11 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 	if err := nowHoldErr(t); err != nil {
 		q.mu.Unlock()
 		return t, false, markNotSent(err)
+	}
+	h.maybeClearTimedOutStarting(q, t)
+	if q.starting {
+		q.mu.Unlock()
+		return t, false, markNotSent(errHeld{startingHold})
 	}
 	if q.interrupting {
 		q.mu.Unlock()

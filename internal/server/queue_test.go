@@ -732,20 +732,18 @@ func TestComplete(t *testing.T) {
 	}
 }
 
-// A submitted message is "being worked on" once the state moved after it or
-// the run has a native record after it: a turn shorter than the delivery
-// loop's look goes done → done without a visible working, and must not hold
-// the next message for queueSettle.
+// A native record alone can belong to another turn. A completed turn advances
+// the state time even when the delivery loop missed the working state.
 func TestAutoHoldAfterSubmit(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
-	doc := queueDoc{SubmittedAt: now.Add(-2 * time.Second), SubmittedRev: "r1"}
+	doc := queueDoc{SubmittedAt: now.Add(-2 * time.Second)}
 	before := state.View{State: state.Done, StateStartedAt: now.Add(-time.Minute)}
 	if h := autoHold(target{view: before, rev: "r1"}, doc, now); h == "" {
 		t.Fatal("nothing happened since the submit: must hold")
 	}
-	if h := autoHold(target{view: before, rev: "r2"}, doc, now); h != "" {
-		t.Fatalf("a native record after the submit: %q", h)
+	if h := autoHold(target{view: before, rev: "r2"}, doc, now); h == "" {
+		t.Fatal("an unrelated native record released the next message")
 	}
 	after := state.View{State: state.Done, StateStartedAt: now.Add(-time.Second)}
 	if h := autoHold(target{view: after, rev: "r1"}, doc, now); h != "" {
@@ -1078,10 +1076,16 @@ func TestQueueLazyTranscriptPathResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An empty queue is evicted on release. Persist the cleared timestamp
+	// so the direct delivery also sees it after reloading from disk.
 	q.mu.Lock()
 	q.doc.SubmittedAt = time.Time{}
+	err = q.save(m.ID)
 	q.mu.Unlock()
 	e.s.queue.release(m.ID, q)
+	if err != nil {
+		t.Fatal(err)
+	}
 	directRes, err := e.s.Deliver(m.ID, "direct-now", DeliverOptions{When: "auto", Submit: true, User: true})
 	if err != nil || !directRes.Delivered {
 		t.Fatalf("direct Deliver = %+v %v", directRes, err)

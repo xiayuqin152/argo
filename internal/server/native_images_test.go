@@ -309,6 +309,10 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 	}
 	want4 := want3 + pasteStart + imgErr + " " + pasteEnd + pasteStart + "重试看图" + pasteEnd + "\r"
 	waitNotificationInput(t, e, m.ID, want4)
+	// A real retry starts a fresh turn. A Stop without an intervening
+	// UserPromptSubmit still belongs to the earlier failed prompt.
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Working })
 
 	// 7. Scheduled notBefore with images persists in queue-session.json Later and promotes cleanly.
 	imgSched := "/tmp/sched.png"

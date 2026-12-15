@@ -56,7 +56,7 @@ func TestLaunchOtherEngineHasNoHooks(t *testing.T) {
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
 	}
-	info, err := e.s.launchAgent(m, "/bin/echo", ws, a, "root:"+a, 80, 24)
+	info, err := e.s.LaunchAgent(m, "/bin/echo", ws, a, "root:"+a, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestLaunchAgentReportsTheStart(t *testing.T) {
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.launchAgent(m, "/bin/echo", ws, a, "root:"+a, 80, 24); err != nil {
+	if _, err := e.s.LaunchAgent(m, "/bin/echo", ws, a, "root:"+a, 80, 24); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -234,7 +234,7 @@ func TestLaunchAgentReportsTheStart(t *testing.T) {
 	if err := store.Create(other); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.launchAgent(other, "/bin/echo", ws, a, "root:"+a, 80, 24); err != nil {
+	if _, err := e.s.LaunchAgent(other, "/bin/echo", ws, a, "root:"+a, 80, 24); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -284,7 +284,7 @@ func TestForkNamesItsSourceByItsTitle(t *testing.T) {
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.launchAgent(m, "/bin/cat", ws, a, "root:"+a, 80, 24); err != nil {
+	if _, err := e.s.LaunchAgent(m, "/bin/cat", ws, a, "root:"+a, 80, 24); err != nil {
 		t.Fatal(err)
 	}
 	source := func() string {
