@@ -749,14 +749,22 @@ func newSetupSummaryCache() *setupSummaryCache {
 }
 
 func (c *setupSummaryCache) forCwd(cwd string) *worktreeSetupSummary {
-	key := filepath.Clean(cwd)
+	if strings.TrimSpace(cwd) == "" {
+		return nil
+	}
+	// Use Resolve's absolute path semantics: Dir("..") is ".", but the
+	// current checkout can never be an ancestor of its parent.
+	key, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil
+	}
 	if c.byDir != nil {
 		if v, ok := c.cachedSetup(key); ok {
 			c.byDir[key] = v
 			return v
 		}
 	}
-	co, err := worktreesetup.Resolve(cwd)
+	co, err := worktreesetup.Resolve(key)
 	var v *worktreeSetupSummary
 	if err == nil && co.Worktree {
 		v = setupSummaryFor(c.reader.ForCheckout(co))

@@ -34,3 +34,34 @@ func TestTerminalSetupCacheStopsAtCheckoutBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalSetupCacheResolvesRelativeDirectories(t *testing.T) {
+	root := t.TempDir()
+	inner := filepath.Join(root, "inner")
+	if err := os.MkdirAll(filepath.Join(inner, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "sibling"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(inner)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, nested := &worktreeSetupSummary{Port: 20000}, &worktreeSetupSummary{Port: 20010}
+	cache := newSetupSummaryCache()
+	cache.byDir[cwd] = nested
+	cache.byDir[filepath.Dir(cwd)] = parent
+	for _, tt := range []struct {
+		path string
+		want *worktreeSetupSummary
+	}{
+		{"", nil}, {".", nested}, {"..", parent}, {"../sibling", parent},
+		{" ", nil}, {"../inner", nested}, {"", nil},
+	} {
+		if got := cache.forCwd(tt.path); got != tt.want {
+			t.Errorf("%q: got %+v, want %+v", tt.path, got, tt.want)
+		}
+	}
+}
