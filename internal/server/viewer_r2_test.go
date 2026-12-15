@@ -21,9 +21,15 @@ import (
 	"loom/internal/restore"
 )
 
-// Same in-process Unix frame fixture used by agent_input_test. No PTY,
-// daemon, wrapper or target command is started by this peer.
 func viewerR2Wire(t *testing.T, capable bool, answer func(ptyd.Request) ptyd.Response) *ptyd.Client {
+	t.Helper()
+	return viewerWirePeer(t, capable, func(conn net.Conn, req ptyd.Request) {
+		ptyd.WriteJSON(conn, answer(req))
+	})
+}
+
+// Accept real ptyd handshakes and allow the peer to keep streaming after attach.
+func viewerWirePeer(t *testing.T, capable bool, handle func(net.Conn, ptyd.Request)) *ptyd.Client {
 	t.Helper()
 	socket := fmt.Sprintf("@argo-viewer-r2-%d-%d", os.Getpid(), time.Now().UnixNano())
 	ln, err := net.Listen("unix", socket)
@@ -56,7 +62,7 @@ func viewerR2Wire(t *testing.T, capable bool, answer func(ptyd.Request) ptyd.Res
 				if json.Unmarshal(raw, &req) != nil {
 					return
 				}
-				ptyd.WriteJSON(conn, answer(req))
+				handle(conn, req)
 			}()
 		}
 	}()
@@ -142,6 +148,9 @@ func TestViewerR2PageResumeAndForkReachStrictCreate(t *testing.T) {
 				s.LoginEnv = func() ([]string, error) { return []string{"CODEX_HOME=/different-home"}, nil }
 			}
 			body := map[string]any{"ws": f.old.WorkspaceID, "engine": "codex", "profile": f.old.Profile.Name, "awaitViewer": protected}
+			if action == "new-agent" {
+				body["display"] = json.RawMessage(viewerDisplayJSON)
+			}
 			if action != "resume" {
 				body["prompt"] = "keep this fork instruction"
 				body["cwd"] = f.old.CWD
@@ -169,6 +178,13 @@ func TestViewerR2PageResumeAndForkReachStrictCreate(t *testing.T) {
 			}
 			if (req.Op == "create-await-viewer") != protected {
 				t.Fatalf("unprotected creation: %+v", req)
+			}
+			if action == "new-agent" {
+				if got, err := json.Marshal(req.Spec.Display); err != nil || string(got) != viewerDisplayJSON {
+					t.Fatalf("protected launch display = %s, err=%v", got, err)
+				}
+			} else if req.Spec.Display != nil {
+				t.Fatal("unexpected display on resume or fork")
 			}
 			if strings.Contains(strings.Join(req.Spec.Command, " "), "--await-viewer") != protected {
 				t.Fatal("wrapper intent lost", req.Spec.Command)

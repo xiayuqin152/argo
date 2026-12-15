@@ -119,7 +119,7 @@ import { stepTab, paneToward } from './panenav-model.js';
 import { createResizeGate } from './ptyresize.js';
 import { optionIsMetaFor, optionMetaOnKey } from './optionmeta.js';
 import { fontFamilyFor, clampFont, zoomStep, pinchSize, zoomHint } from './termfont.js';
-import { bindXtermTheme } from './term-scheme.js';
+import { bindXtermTheme, terminalDisplay } from './term-scheme.js';
 import { editorBootGate } from './editor-boot-gate.js';
 import { agentNotifyItems, registerAgentNotifyCommands, workspaceLevel } from './agentnotify.js';
 import { agentBudgetItems, launchBudgetSummary, openBudgetPanel } from './agentbudget.js';
@@ -1236,6 +1236,7 @@ class TerminalPane {
     if (!v || v.sent || document.hidden || this.released || this.syncing || !socket?.open || v.socket !== socket || v.generation !== socket.generation || !term) return;
     this.openTerm();
     if (this.term !== term || !term.element || !this.inputOriginSupported) { this.showBanner('终端颜色应答尚未就绪，Codex未启动。'); return; }
+    this.sendDisplay();
     this.inputQueue(true);
     v.sent = socket.sendJSON({ type: 'viewer-ready', viewer: v.proof });
   }
@@ -1641,6 +1642,8 @@ class TerminalPane {
       adopt,
       onOpen: () => {
         this.viewerLaunch = null;
+        this.displaySupported = false;
+        this.sentDisplay = null;
         this.syncing = true;
         this._hasSnapshot = false;
         this.showBanner(null);
@@ -1651,6 +1654,7 @@ class TerminalPane {
       onText: (m) => {
         termStat(this.id, this.hostID).msgs++;
         if (m.type === 'snapshot') {
+          this.displaySupported = !!m.displaySupported;
           this.viewerLaunch = m.viewer ? { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false } : null;
           this.syncing = true;
           if (!this.flow?.snapshot(m)) {
@@ -2684,6 +2688,7 @@ class TerminalPane {
       if (!this.opened || this.released || !this.term) return;
       if ((typeof document === 'undefined' || !document.hidden) && this.host?.offsetWidth > 0) {
         this.reattachWebgl({ resetRetries: false });
+        if (this.gl) this.refit();
       }
     }, delay);
   }
@@ -2716,6 +2721,7 @@ class TerminalPane {
       // The browser took the context: DOM renderer until the pane is shown again.
       gl.onContextLoss(handleLost);
       if (typeof webglPool !== 'undefined') webglPool.reserve?.(poolKey(this.key, this.hostID));
+      this._gridCache = null;
       this.term.loadAddon(gl);
       const canvas = gl._renderer?._canvas;
       if (canvas && typeof canvas.addEventListener === 'function') {
@@ -2753,6 +2759,12 @@ class TerminalPane {
       gl._renderer._contextRestorationTimeout = undefined;
     }
     try { gl?.dispose(); } catch { /* the terminal is being disposed */ }
+    // DOM measures fractional glyph widths. WebGL rounds to device pixels.
+    // Switching renderers doesn't fire ResizeObserver on a fixed-size host.
+    if (gl) {
+      this._gridCache = null;
+      if (this.sock && !this.released) this.refit();
+    }
   }
   // Shown again without a context: WebGL is attached right here, in the
   // reveal's frame, and draws the rows synchronously. Measured with a CDP
@@ -2819,6 +2831,14 @@ class TerminalPane {
   canClaimGeometry() {
     return document.visibilityState === 'visible' && (document.hasFocus() || nativeWindowKey === true);
   }
+  sendDisplay(reclaim = false) {
+    if (!this.displaySupported || !this.sock?.open || this.syncing || this.released || !this.opened || this.info.alive === false
+      || this.chat?.active || !this.canClaimGeometry() || !this.host.offsetWidth || !this.host.offsetHeight) return;
+    const display = terminalDisplay(this.term), prev = this.sentDisplay;
+    if (!reclaim && prev && display.fg === prev.fg && display.bg === prev.bg && display.cursor === prev.cursor
+      && display.cell?.[0] === prev.cell?.[0] && display.cell?.[1] === prev.cell?.[1]) return;
+    if (this.sock.sendJSON({ type: 'display', display })) this.sentDisplay = display;
+  }
   measuredGrid() {
     if (!this.term) return null;
     // When ResizeObserver is active and no resize/font/DPR change occurred,
@@ -2847,6 +2867,7 @@ class TerminalPane {
     const g = this.inputGeometry(), flow = this.flow, epoch = flow?.epoch, term = this.term;
     g.wanted = proposed;
     if (this.syncing) return false; // retain the new measurement without disturbing replay
+    this.sendDisplay();
     // Revealing a retained pane commonly measures the already-settled grid.
     // No buffer geometry changes here: an empty parser fence would only hold
     // subsequent input behind its background output. Still claim the PTY size
@@ -8448,11 +8469,16 @@ for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) document.
 // The view the user returns to re-claims the shared PTY size. Without this a
 // window that was refitted while another view owned the terminal would stay
 // at the other view's grid until its layout happened to change.
-window.addEventListener('focus', () => refitAll());
+function reclaimDisplay() {
+  // A different window may have reported its palette while this one was away.
+  for (const p of shownPanes()) p.sendDisplay(true);
+  refitAll();
+}
+window.addEventListener('focus', reclaimDisplay);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     for (const p of shownPanes()) p.reattachWebgl?.();
-    refitAll();
+    reclaimDisplay();
   } else switchTimings.hidden();
 });
 // The Mac shell reports whether its window is key (NativeBridge.windowFocus).
@@ -8464,7 +8490,7 @@ window.addEventListener('loom:native', (e) => {
   const key = e.detail.key === true;
   if (nativeWindowKey === key) return;
   nativeWindowKey = key;
-  if (key) refitAll();
+  if (key) reclaimDisplay();
 });
 // Force WebContent + xterm WebGL/DOM renderers to commit a fresh RemoteLayerTree
 // frame when a long-occluded macOS WKWebView becomes visible again (including
@@ -8662,6 +8688,7 @@ bus.on('git', () => {
 });
 bus.on('term-scheme', () => {
   for (const p of viewPanes()) { p.fit?.clearPaddingCache?.(); }
+  for (const p of shownPanes()) p.sendDisplay();
 });
 bus.on('terminal-renamed', (m) => { if (hostFocused(m.hostID)) applyTerminalTitle(m.hostID, m.terminal, m.title, m.pinned); });
 bus.on('file-dirty', () => renderTabs());

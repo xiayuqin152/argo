@@ -1135,17 +1135,18 @@ func (s *Server) searchWorkspaces(ctx context.Context, ids []string, opts ptyd.S
 }
 
 type terminalRequest struct {
-	WS             string   `json:"ws"`
-	CWD            string   `json:"cwd"`
-	SourceTerminal string   `json:"sourceTerminal,omitempty"`
-	SplitDirection string   `json:"splitDirection,omitempty"`
-	UI             bool     `json:"ui,omitempty"`
-	Focus          bool     `json:"focus,omitempty"`
-	Command        []string `json:"command"`
-	Cols           int      `json:"cols"`
-	Rows           int      `json:"rows"`
-	Title          string   `json:"title"`
-	Context        string   `json:"context"`
+	WS             string        `json:"ws"`
+	CWD            string        `json:"cwd"`
+	SourceTerminal string        `json:"sourceTerminal,omitempty"`
+	SplitDirection string        `json:"splitDirection,omitempty"`
+	UI             bool          `json:"ui,omitempty"`
+	Focus          bool          `json:"focus,omitempty"`
+	Command        []string      `json:"command"`
+	Cols           int           `json:"cols"`
+	Rows           int           `json:"rows"`
+	Title          string        `json:"title"`
+	Context        string        `json:"context"`
+	Display        *ptyd.Display `json:"display,omitempty"`
 }
 
 // maxContext bounds a terminal's UI context string.
@@ -1297,7 +1298,10 @@ func (s *Server) startTerminal(body terminalRequest, creator *ptyd.TerminalCreat
 	if len(body.Command) > 0 && body.Command[0] == "" {
 		return ptyd.Info{}, invalid("command 不能为空")
 	}
-	return s.PTY.Create(ptyd.CreateSpec{WS: body.WS, WSName: s.workspaceName(body.WS), CWD: cwd, Command: body.Command, Env: s.terminalEnvFor(cwd), Cols: body.Cols, Rows: body.Rows, Title: body.Title, Context: body.Context, Creator: creator})
+	return s.PTY.Create(ptyd.CreateSpec{
+		WS: body.WS, WSName: s.workspaceName(body.WS), CWD: cwd, Command: body.Command, Env: s.terminalEnvFor(cwd),
+		Cols: body.Cols, Rows: body.Rows, Display: body.Display, Title: body.Title, Context: body.Context, Creator: creator,
+	})
 }
 
 // createTerminalIO is POST /api/terminals and the new terminal's first io
@@ -1336,6 +1340,13 @@ func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
 				}
 				*f.dst = n
 			}
+		}
+		if q.Has("display") {
+			var display ptyd.Display
+			if err := json.Unmarshal([]byte(q.Get("display")), &display); err != nil {
+				return invalid("display 无效")
+			}
+			body.Display = &display
 		}
 		info, err = s.startTerminal(body, nil)
 		if err != nil {
@@ -2140,7 +2151,7 @@ const closeTerminalGone websocket.StatusCode = 4004
 // the page); ?since=N resumes a view that already shows the stream up to
 // offset N. The page gets {type:"snapshot"} (with "blocks"), {type:"gap"},
 // {type:"title"}, {type:"block"} (command blocks, ptyd/blocks.go) and
-// {type:"exit"}; it sends {type:"resize"} and {type:"ack"}.
+// {type:"exit"}. It sends {type:"resize"}, {type:"display"} and {type:"ack"}.
 func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	opts := ptyd.AttachOptions{Flow: q.Get("flow") == "1"}
@@ -2203,12 +2214,13 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 				continue
 			}
 			var msg struct {
-				Type   string            `json:"type"`
-				User   *bool             `json:"user"`
-				Cols   int               `json:"cols"`
-				Rows   int               `json:"rows"`
-				N      int               `json:"n"`
-				Viewer *ptyd.ViewerReady `json:"viewer"`
+				Type    string            `json:"type"`
+				User    *bool             `json:"user"`
+				Cols    int               `json:"cols"`
+				Rows    int               `json:"rows"`
+				N       int               `json:"n"`
+				Viewer  *ptyd.ViewerReady `json:"viewer"`
+				Display *ptyd.Display     `json:"display"`
 			}
 			if json.Unmarshal(data, &msg) != nil {
 				continue
@@ -2218,6 +2230,8 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 				inputUser = msg.User == nil || *msg.User
 			case msg.Type == "resize":
 				err = stream.Resize(msg.Cols, msg.Rows)
+			case msg.Type == "display":
+				err = stream.SetDisplay(msg.Display)
 			case msg.Type == "viewer-ready":
 				err = stream.ViewerReady(msg.Viewer)
 			case msg.Type == "ack" && msg.N > 0 && msg.N <= 1<<30:
@@ -2317,6 +2331,7 @@ type pageSnapshotEvent struct {
 	Blocks             []ptyd.Block      `json:"blocks"`
 	Viewer             *ptyd.ViewerReady `json:"viewer"`
 	OutputEndSupported bool              `json:"outputEndSupported"`
+	DisplaySupported   bool              `json:"displaySupported,omitempty"`
 }
 
 type pageResizeEvent struct {
@@ -2401,6 +2416,7 @@ func pageEvent(ev *ptyd.Event) any {
 			Blocks:             blocks,
 			Viewer:             ev.Viewer,
 			OutputEndSupported: ev.OutputEndSupported,
+			DisplaySupported:   ev.DisplaySupported,
 		}
 	case "resize":
 		return pageResizeEvent{Type: "resize", Cols: ev.Cols, Rows: ev.Rows}

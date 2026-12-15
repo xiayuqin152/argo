@@ -731,6 +731,7 @@ func buildHCRunParams(instanceID string, spec sessionStartSpec, gate string) her
 		Labels:   buildHCLabels(instanceID, spec),
 		NoParent: true,
 		NoNotify: true,
+		Display:  (*herdrcore.Display)(spec.Display),
 		Size: &herdrcore.InitialSize{
 			Cols: uint16(spec.Cols),
 			Rows: uint16(spec.Rows),
@@ -802,7 +803,8 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 		}
 	}()
 
-	hcTerm, err := fc.TerminalRun(ctx, buildHCRunParams(instanceID, spec, gatePath))
+	params := buildHCRunParams(instanceID, spec, gatePath)
+	hcTerm, err := fc.TerminalRun(ctx, params)
 	if err != nil {
 		return nil, mapHCStartError(err, spec.CWD, spec.OrigArgv0)
 	}
@@ -810,7 +812,7 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 		return nil, errTerminalIdentityChanged
 	}
 
-	sess, err := b.attachSession(ctx, fc, hcTerm, spec.Cols, spec.Rows, false)
+	sess, err := b.attachSession(ctx, fc, hcTerm, spec.Cols, spec.Rows, false, params.Display)
 	if err != nil {
 		return nil, err
 	}
@@ -849,6 +851,7 @@ func (b *hcBackend) attachSession(
 	hcTerm *herdrcore.Terminal,
 	cols, rows int,
 	resumed bool,
+	display *herdrcore.Display,
 ) (*hcSession, error) {
 	var pid int
 	if hcTerm.PID != nil {
@@ -874,6 +877,7 @@ func (b *hcBackend) attachSession(
 		startToken: startToken,
 		cols:       cols,
 		rows:       rows,
+		display:    display,
 		fresh:      !resumed,
 		firstFrame: true,
 		ctx:        sessCtx,
@@ -882,16 +886,7 @@ func (b *hcBackend) attachSession(
 		flushWake:  make(chan struct{}, 1),
 	}
 
-	att, err := fc.Attach(ctx, herdrcore.AttachParams{
-		Terminal:            hcTerm.Address,
-		Cols:                uint16(cols),
-		Rows:                uint16(rows),
-		History:             hcAttachHistoryLines,
-		Observe:             false,
-		ResizeNotifications: true,
-		Resumed:             resumed,
-		ManualCredit:        true,
-	})
+	att, err := fc.Attach(ctx, sess.attachParams(resumed))
 	if err != nil {
 		if resumed {
 			sessCancel()
@@ -1139,7 +1134,7 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, true)
+	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, true, nil)
 	if err != nil {
 		return err
 	}
@@ -1372,7 +1367,7 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 
-	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, true)
+	sess, err := b.attachSession(ctx, fc, &ht, cols, rows, true, nil)
 	if err != nil {
 		return err
 	}
@@ -1666,6 +1661,7 @@ type hcSession struct {
 	releaseGate   func()
 
 	reattachMu writeLock
+	display    *herdrcore.Display // guarded by reattachMu after the initial attach
 
 	attMu    sync.Mutex
 	att      *herdrcore.Attachment
@@ -1861,6 +1857,21 @@ func (s *hcSession) loadFinalScreen(ctx context.Context, got *herdrcore.Terminal
 	}
 }
 
+func (s *hcSession) attachParams(resumed bool) herdrcore.AttachParams {
+	s.attMu.Lock()
+	defer s.attMu.Unlock()
+	return herdrcore.AttachParams{
+		Terminal:            s.addr,
+		Cols:                uint16(s.cols),
+		Rows:                uint16(s.rows),
+		History:             hcAttachHistoryLines,
+		ResizeNotifications: true,
+		Resumed:             resumed,
+		ManualCredit:        true,
+		Display:             s.display,
+	}
+}
+
 func (s *hcSession) reattachAfterDisconnect(ctx context.Context, failedAtt *herdrcore.Attachment) (bool, error) {
 	if err := s.reattachMu.LockContext(ctx, s.ctx.Done()); err != nil {
 		return false, err
@@ -1895,19 +1906,7 @@ func (s *hcSession) reattachAfterDisconnect(ctx context.Context, failedAtt *herd
 		return false, nil
 	}
 
-	s.attMu.Lock()
-	cols, rows := s.cols, s.rows
-	s.attMu.Unlock()
-
-	newAtt, err := s.fc.Attach(rctx, herdrcore.AttachParams{
-		Terminal:            s.addr,
-		Cols:                uint16(cols),
-		Rows:                uint16(rows),
-		History:             hcAttachHistoryLines,
-		ResizeNotifications: true,
-		Resumed:             true,
-		ManualCredit:        true,
-	})
+	newAtt, err := s.fc.Attach(rctx, s.attachParams(true))
 	if err != nil {
 		if herdrcore.IsKind(err, "finished") || herdrcore.IsKind(err, "not_found") {
 			if fin, gerr := s.fc.TerminalGet(rctx, s.addr); gerr == nil && s.matchesTerminal(fin) && fin.State == "finished" {
@@ -2495,6 +2494,33 @@ func (s *hcSession) WriteStartup(t *terminal, stage int, data []byte, path, run 
 	t.recordStartupStageLocked(stage, at)
 	log.Printf("ptyd: native trust stage %d terminal=%s bytes=%d", stage, t.meta.ID, len(data))
 	return nil
+}
+
+func (s *hcSession) setDisplay(d Display) error {
+	// Serialize only with this terminal's other reports and reattaches. A
+	// concurrent reconnect either includes this update or gets it on its new
+	// channel. No terminal state lock is held during the framed write.
+	s.reattachMu.Lock()
+	att := s.currentAttachment()
+	if s.closed.Load() || att == nil {
+		s.reattachMu.Unlock()
+		return os.ErrClosed
+	}
+	facts := herdrcore.Display(d)
+	// Send only the reported fields. A replacement viewer needs the cell
+	// that HC would retain on this channel when an update omits it.
+	latest := facts
+	if latest.Cell == nil && s.display != nil {
+		latest.Cell = s.display.Cell
+	}
+	s.display = &latest
+	err := att.Facts(facts)
+	s.reattachMu.Unlock()
+	if errors.Is(err, herdrcore.ErrDisconnected) {
+		// The resumed attach carries the latest facts. Never replay the frame.
+		_, err = s.reattachAfterDisconnect(s.ctx, att)
+	}
+	return err
 }
 
 func (s *hcSession) Resize(cols, rows int) error {

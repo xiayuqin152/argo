@@ -939,6 +939,8 @@ type Stream struct {
 	wmu    sync.Mutex
 	ackBuf [frameHeaderSize + 48]byte
 	stop   func() bool
+
+	displaySupported bool
 }
 
 // AttachOptions are the optional parts of an attach.
@@ -987,7 +989,7 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	return &Stream{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), stop: stop}, *resp.Terminal, nil
+	return &Stream{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), stop: stop, displaySupported: resp.DisplaySupported}, *resp.Terminal, nil
 }
 
 // Next returns the next message: raw output (data) or an event.
@@ -1014,6 +1016,9 @@ func (s *Stream) NextInto(buf []byte) (data []byte, ev *Event, err error) {
 	if err := json.Unmarshal(payload, &e); err != nil {
 		return nil, nil, err
 	}
+	if e.Type == "snapshot" {
+		e.DisplaySupported = s.displaySupported
+	}
 	return nil, &e, nil
 }
 
@@ -1038,6 +1043,16 @@ func (s *Stream) Resize(cols, rows int) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	return WriteJSON(s.conn, Event{Type: "resize", Cols: cols, Rows: rows})
+}
+
+// SetDisplay only sends the control event on a stream that advertised it.
+func (s *Stream) SetDisplay(display *Display) error {
+	if !s.displaySupported || display == nil {
+		return nil
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return WriteJSON(s.conn, Event{Type: "display", Display: display})
 }
 
 // Ack acknowledges n bytes of output processed (flow control).

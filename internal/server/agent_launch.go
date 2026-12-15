@@ -141,13 +141,14 @@ func findProfileIn(profiles []model.Profile, name string) (model.Profile, error)
 // agentRequest is one Agent launch of POST /api/agents. A launch that waits
 // for its worktree's initialisation keeps it in its pending record (FT72-02).
 type agentRequest struct {
-	AwaitViewer bool   `json:"awaitViewer,omitempty"` // explicit page launch intent; pending setup keeps it
-	WS          string `json:"ws"`
-	CWD         string `json:"cwd"`
-	Profile     string `json:"profile"`
-	Cols        int    `json:"cols,omitempty"`
-	Rows        int    `json:"rows,omitempty"`
-	Context     string `json:"context"`
+	AwaitViewer bool          `json:"awaitViewer,omitempty"` // explicit page launch intent; pending setup keeps it
+	WS          string        `json:"ws"`
+	CWD         string        `json:"cwd"`
+	Profile     string        `json:"profile"`
+	Cols        int           `json:"cols,omitempty"`
+	Rows        int           `json:"rows,omitempty"`
+	Context     string        `json:"context"`
+	Display     *ptyd.Display `json:"display,omitempty"`
 	// Leader starts the team-orchestration mode. Ordinary agents are the
 	// default; the choice is stored on the run and kept by resume/fork.
 	Leader       bool                     `json:"leader,omitempty"`
@@ -309,7 +310,7 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 		return ptyd.Info{}, err
 	}
 	opening := queueItem{Text: req.Prompt, Submit: true, Source: "quick-command"}
-	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, opening, awaitViewer)
+	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, opening, awaitViewer, req.Display)
 }
 
 // profileExecutable resolves the file to start for a profile. An alias or
@@ -330,11 +331,11 @@ func profileExecutable(p model.Profile) (string, error) {
 // Agent run with the generic terminal state (cli_more 缺口 6): drawer, Agent
 // review, fork source and restore work as for the other runs.
 func (s *Server) LaunchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
-	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, queueItem{}, viewer...)
+	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, queueItem{}, len(viewer) > 0 && viewer[0], nil)
 }
 
-func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening queueItem, viewer ...bool) (info ptyd.Info, err error) {
-	awaitViewer := len(viewer) > 0 && viewer[0] && m.Profile.Engine == "codex"
+func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening queueItem, viewer bool, display *ptyd.Display) (info ptyd.Info, err error) {
+	awaitViewer := viewer && m.Profile.Engine == "codex"
 	if opening.Text != "" || awaitViewer {
 		q, queueErr := s.queue.get(m.ID)
 		if queueErr != nil {
@@ -441,7 +442,11 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	defer s.ends.lockRun(m.ID)()
 	// 终端 Title 是 ptyd 的用户固定名。AutoTitle 标识被包装的真实 CLI，
 	// 不阻止 OSC 回写；managed 名称仍使用 Agent 的 resolved title。
-	info, err = s.PTY.Create(ptyd.CreateSpec{AwaitViewer: awaitViewer, WS: ws, WSName: s.workspaceName(ws), CWD: cwd, Command: command, Env: env, ShellEnv: s.terminalEnvFor(cwd), Cols: cols, Rows: rows, AutoTitle: p.Name, Agent: meta, Context: context, Trust: trust})
+	info, err = s.PTY.Create(ptyd.CreateSpec{
+		AwaitViewer: awaitViewer, WS: ws, WSName: s.workspaceName(ws), CWD: cwd, Command: command, Env: env,
+		ShellEnv: s.terminalEnvFor(cwd), Cols: cols, Rows: rows, Display: display,
+		AutoTitle: p.Name, Agent: meta, Context: context, Trust: trust,
+	})
 	if err == nil && watch != nil {
 		s.goBG(func() { s.watchTrust(watch, info.ID) })
 	}

@@ -1404,7 +1404,7 @@ func TestAttachmentCannotWriteToReusedChannel(t *testing.T) {
 	old := &Attachment{conn: fc, Result: AttachResult{Channel: 7}}
 	next := &Attachment{conn: fc, Result: AttachResult{Channel: 7}}
 	fc.channels = map[uint32]channelSink{7: next}
-	for _, err := range []error{old.WriteInput([]byte("x"), true), old.Credit(1), old.Resize(120, 40), old.Focus(true)} {
+	for _, err := range []error{old.WriteInput([]byte("x"), true), old.Credit(1), old.Resize(120, 40), old.Focus(true), old.Facts(Display{})} {
 		if !errors.Is(err, ErrDisconnected) {
 			t.Fatalf("stale attachment write: %v", err)
 		}

@@ -115,3 +115,32 @@ test('adopt: a create socket that ended before the pane connected is not replaye
   assert.notEqual(FakeWS.all.at(-1), a);
   sa.close();
 });
+
+test('creation sends the selected palette to the local daemon and capable remote hosts only', async t => {
+  const { apiFor } = await import('../../js/api.js');
+  const { setHostDirectory, pageHostID } = await import('../../js/host-client.js');
+  const old = '00000000-0000-0000-0000-000000000001', current = '00000000-0000-0000-0000-000000000002';
+  setHostDirectory([{ id: old, kind: 'remote' }, { id: current, kind: 'remote', capabilities: ['terminal.display'] }]);
+  t.after(() => setHostDirectory([]));
+  const fg = '#234567', bg = '#eeffee', cursor = '#765432';
+  bus.emit('term-scheme', { foreground: fg, background: bg, cursor });
+  const posted = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    posted.push(JSON.parse(init.body));
+    return new Response('{}');
+  });
+  const body = Object.freeze({ ws: 'ws', cwd: '/repo' });
+  for (const host of [old, current, pageHostID()]) {
+    const client = apiFor(host);
+    const expected = host === old ? undefined : { fg, bg, cursor };
+    await client.createTerminal(body);
+    await client.createAgent(body);
+    assert.deepEqual(posted.shift().display, expected);
+    assert.deepEqual(posted.shift().display, expected);
+    const created = client.createTerminalIO(body);
+    const ws = FakeWS.all.at(-1);
+    assert.equal(new URL(ws.url).searchParams.get('display'), expected ? JSON.stringify(expected) : null);
+    ws.open(); ws.text({ type: 'created', terminal: { id: 't' } });
+    (await created).socket.close();
+  }
+});

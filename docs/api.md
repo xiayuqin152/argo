@@ -323,12 +323,18 @@ Terminals live in the daemon and survive the window closing (reattach).
   当前名、创建时名称快照和读取错误统一先经既有 `redact.Text` 脱敏，再单行化/截断；execution ID 原样保留。
   creator 的展示字段变化复用现有 tab 重绘，不新增轮询；旧记录没有 creator，界面显示「未记录」。task 与 terminal 的
   存活/退出状态分别展示，creator 不参与权限、删除、收拾预选或自动清理。
-- `POST /api/terminals` `{ws, cwd, command?: [argv], cols, rows, title?, sourceTerminal?, splitDirection?, ui?, focus?}` →
+- `POST /api/terminals` `{ws, cwd, command?: [argv], cols, rows, title?, sourceTerminal?, splitDirection?, ui?, focus?, display?}` →
   terminal. Default command is the user's login shell. `cwd` must be inside
   a root. `sourceTerminal` (a terminal of the same `ws`): start where that
   terminal is now (its `cwdNow`, read from ptyd in this request) if that is
   inside a root, else at its start `cwd`; an unknown or foreign id keeps `cwd`.
   The page sends it for 新建终端 (⌘T) from a focused terminal.
+  Hosts advertising `terminal.display` accept an optional `display` on
+  terminal and agent creation. It sets the initial herdr-core colors before
+  the program can issue its first query. For example,
+  `{"fg":"#f2f2f2","bg":"#181818","cursor":"#ffffff","cell":[16,32]}`.
+  Supply all three colors as `#rrggbb`. The optional `cell` gives the width
+  and height in device pixels, each an integer from 1 to 1024.
   `splitDirection: "right"|"down"` instead dispatches the existing page split
   action beside `sourceTerminal`; this mode requires a same-workspace source
   and returns its acknowledged UI result. The split consumer creates a new
@@ -458,8 +464,14 @@ Terminals live in the daemon and survive the window closing (reattach).
   `{type: "title", title}`. On connect the server first replays the last
   1 MiB of output so a reattached view shows the screen.
   With `?flow=1[&since=N]`, `{type:"snapshot", offset, end, cols, rows,
-  sizes:[{offset,cols,rows}], prefix, resume, modes, blocks, outputEndSupported}` describes the
-  replay. `end` is its exclusive byte cursor, captured with the snapshot;
+  sizes:[{offset,cols,rows}], prefix, resume, modes, blocks, outputEndSupported, displaySupported?}`
+  describes the replay. When `displaySupported` is true the visible viewer
+  in the focused window can send `{type:"display", display}` after replay,
+  on theme or cell changes and when regaining focus. These messages consume
+  no input origin or output credit. herdr-core uses the colors for OSC 10,
+  11 and 12. In 0.1.22, OSC 4 still reports the core's indexed palette.
+  The page draws ANSI colors using the selected theme.
+  `end` is its exclusive byte cursor, captured with the snapshot;
   short frames and idle time do not mark its end. `cols/rows` apply at the
   replay start; `sizes` records subsequent PTY size changes at byte offsets.
   Live `{type:"resize",cols,rows}` events preserve the same ordering. The
@@ -504,7 +516,8 @@ Terminals live in the daemon and survive the window closing (reattach).
 - WebSocket `/api/terminals/new/io?ws=&cwd=&sourceTerminal=&context=&title=&cols=&rows=&flow=1`
   (N8): `POST /api/terminals` and the new terminal's first io socket in one
   upgrade; the page's 新建终端 and 拆分 use it. The query takes the POST
-  fields (no `command`). The first text frame is `{type:"created",
+  fields (no `command`). Encode `display` as URL-escaped JSON.
+  The first text frame is `{type:"created",
   terminal}` (the POST reply); the stream that follows is the io socket's
   from offset 0. The page answers `{type:"created"}`: only then the terminal
   is kept, a socket that ends before it (the page went away while the PTY
@@ -663,8 +676,9 @@ Kimi, Crush, Goose, Aider, Droid, Kiro CLI, Antigravity), plus wrappers,
 login-shell aliases and commands learned from real use.
 
 - `GET  /api/agents/profiles` → `[{name, engine, command, available}]`
-- `POST /api/agents` `{ws, cwd, profile, leader?}` → terminal with `agent: {run}`;
-  the CLI gets observer hooks (providers.LaunchArgs). The lead/team prompt is
+- `POST /api/agents` `{ws, cwd, profile, leader?, display?}` → terminal with `agent: {run}`.
+  The optional `display` follows the terminal creation schema above.
+  The CLI gets observer hooks (providers.LaunchArgs). The lead/team prompt is
   injected only when `leader` is true (the ＋ menu's 「团队 Leader」 toggle,
   this launch only); omitted is an ordinary agent. The chosen mode is stored
   in the run manifest (restore keeps it), a native fork inherits it, and a

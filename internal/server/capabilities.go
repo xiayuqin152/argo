@@ -12,6 +12,7 @@ import (
 // older or newer than this loomd. Names are lowercase words joined by dots
 // and never change meaning.
 var Capabilities = []string{
+	"terminal.display",    // accept renderer colors and cell measurements at creation and on the IO socket
 	"agents.await-viewer", // page-originated protected new Codex launch
 	"agents.attention",    // Mac: native attention stream (with agents.replies)
 	"agents.replies",      // Mac: replies from a notification

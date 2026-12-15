@@ -7,7 +7,7 @@ import { keyHeaders, keyURL } from './page-key.js';
 import { bus, paintTimes } from './util.js';
 import { linkState, linkUnknown, waitLinkLive } from './link.js';
 import { MAX_RECONNECT_FAILURES, STABLE_CONNECTION_MS, ReconnectCycle, connectionSummary } from './reconnect-policy.js';
-import { ApiError, HostError, activeHostID, clientFor, pageHostID } from './host-client.js';
+import { ApiError, HostError, activeHostID, clientFor, hostDirectory, pageHostID } from './host-client.js';
 import { clearAuthFailed, reportUnauthorized } from './host-auth.js';
 import { isDiskCode } from './disk-banner-model.js';
 import { pageZone } from './tz.js';
@@ -383,6 +383,11 @@ async function repositoryStream(hostClient, method, path, body, { signal, onEven
   if (!res.ok) { const data = await res.json(); throw refusal(res.status, data, `${method} ${path}`); }
   return readRepoStream(res.body.getReader(), onEvent);
 }
+// A CLI can ask HC for colors before its first viewer opens. Subscribe to
+// the page palette without importing the settings store back into the client.
+let terminalPalette;
+bus.on('term-scheme', ({ foreground: fg, background: bg, cursor }) => { terminalPalette = { fg, bg, cursor }; });
+
 // One method table per host client. The body below keeps its original
 // indentation so the table itself reads as before.
 export function createApi(hostClient) {
@@ -399,6 +404,13 @@ export function createApi(hostClient) {
     if (value.notModified) return [];
     value.data = structuredClone(value.data || []);
     return value.data;
+  };
+  const withDisplay = body => {
+    // The local daemon serves the page. A separately updated remote daemon
+    // may still reject unknown fields in its launch requests.
+    if (!terminalPalette || body.display || (hostClient.hostID !== pageHostID()
+      && !hostDirectory().get(hostClient.hostID)?.capabilities.includes('terminal.display'))) return body;
+    return { ...body, display: terminalPalette };
   };
   const launchRequest = async (path, body, options) => {
     if (body?.awaitViewer) {
@@ -620,8 +632,8 @@ export function createApi(hostClient) {
   terminal: (id, options = {}) => waitingSeenRead(hostClient.hostID, () => req('GET', `/api/terminals/${enc(id)}`, undefined, { quiet: true, ...options })),
   searchTerminals: (ws, q, { regex = false, caseSensitive = false, limit, scope, id, signal } = {}) =>
     req('GET', `/api/terminals/search?${qs({ ws, q, regex: regex ? '1' : '0', caseSensitive: caseSensitive ? '1' : '0', limit, scope, id })}`, undefined, { signal }),
-  createTerminal: (body) => req('POST', '/api/terminals', body),
-  createTerminalIO: (body) => createTerminalIO(hostClient, body), // N8: create + first io socket; {info, socket}
+  createTerminal: (body) => req('POST', '/api/terminals', withDisplay(body)),
+  createTerminalIO: (body) => createTerminalIO(hostClient, withDisplay(body)), // N8: create + first io socket; {info, socket}
   deleteTerminal: (id, expected = null) => req('DELETE', `/api/terminals/${enc(id)}${expected ? '?' + qs({ kind: expected.kindKey || expected.kind, pid: expected.pid, start: expected.start, run: expected.run || undefined, orphan: expected.orphan ? 1 : undefined }) : ''}`),
   takeOverTerminal: (id, body) => pageLaunch(`/api/terminals/${enc(id)}/adopt`, body), // FT81-01
   renameTerminal: (id, title) => req('PUT', `/api/terminals/${enc(id)}`, { title }),
@@ -644,7 +656,7 @@ export function createApi(hostClient) {
   agents: (ws, opts) => waitingSeenRead(hostClient.hostID, async () => cloneEnvelope(await req('GET', `/api/agents?${qs({ ws: ws || undefined, members: 'summary' })}`, undefined, opts)), conditionalSeenData),
   // FT33-01/FT21-01: who works in each checkout, and per CLI load and model; read once per ＋ menu.
   launchHints: (ws) => req('GET', `/api/agents/launch-hints?ws=${enc(ws)}`, undefined, { quiet: true }),
-  createAgent: (body, options) => launchRequest('/api/agents', body, options),
+  createAgent: (body, options) => launchRequest('/api/agents', withDisplay(body), options),
   // FT72-02 pending launches (an Agent waiting for its worktree's initialisation).
   launches: (ws) => req('GET', `/api/launches?${qs({ ws })}`, undefined, { quiet: true }),
   cancelLaunch: (id) => req('POST', `/api/launches/${enc(id)}/cancel`),
@@ -1039,7 +1051,7 @@ function createTerminalIO(hostClient, body) {
   const detail = 'GET /api/terminals/new/io';
   return new Promise((resolve, reject) => {
     let ws;
-    try { ws = hostClient.openSocket(keyURL(`/api/terminals/new/io?${qs({ ...body, flow: 1 })}`)); }
+    try { ws = hostClient.openSocket(keyURL(`/api/terminals/new/io?${qs({ ...body, display: JSON.stringify(body.display), flow: 1 })}`)); }
     catch { reject(noted(new ApiError(0, '无法连接 Argo', null, detail))); return; }
     ws.binaryType = 'arraybuffer';
     let refused = null, settled = false;

@@ -1551,7 +1551,7 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 			}
 		}
 		var err error
-		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, p.opening, p.awaitViewer)
+		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, p.opening, p.awaitViewer, nil)
 		return err
 	}
 	var err error

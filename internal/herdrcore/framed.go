@@ -1426,6 +1426,15 @@ func (a *Attachment) Resize(cols, rows uint16) error {
 	return a.writeChannel(context.Background(), FrameResize, buf[:])
 }
 
+// Facts updates this viewer's display without taking size or focus ownership.
+func (a *Attachment) Facts(display Display) error {
+	payload, err := json.Marshal(display)
+	if err != nil {
+		return err
+	}
+	return a.writeChannel(context.Background(), FrameFacts, payload)
+}
+
 // Focus sends a FOCUS(kind=4, 1 byte) frame.
 func (a *Attachment) Focus(focused bool) error {
 	var b byte

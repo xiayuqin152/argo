@@ -242,7 +242,7 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	if err := store.Create(m); err != nil {
 		return forkView{}, err
 	}
-	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, opening, awaitViewer)
+	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, opening, awaitViewer, nil)
 	if err != nil {
 		return forkView{}, err
 	}

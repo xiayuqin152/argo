@@ -905,6 +905,7 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		Env:           env,
 		Cols:          cols,
 		Rows:          rows,
+		Display:       spec.Display,
 		Agent:         spec.Agent,
 		LoginShell:    isLoginShell,
 		HoldStartGate: viewer != nil,

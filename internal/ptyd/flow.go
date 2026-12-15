@@ -258,6 +258,7 @@ func (s *Server) attach(conn net.Conn, req Request) {
 		needPauseSync = t.outputPaused.Load()
 	}
 	info := t.infoLocked()
+	_, displaySupported := t.sess.(displaySession)
 	// A view that cannot resume replays the raw output buffer; a full-screen
 	// program that updates cells in place (vim, htop) has lost its first paint
 	// by then. Ask it to repaint once the client is registered: its output
@@ -273,7 +274,7 @@ func (s *Server) attach(conn net.Conn, req Request) {
 		}
 	}
 	defer t.detach(c)
-	if err := WriteJSON(conn, Response{OK: true, Terminal: &info}); err != nil {
+	if err := WriteJSON(conn, Response{OK: true, Terminal: &info, DisplaySupported: info.Alive && displaySupported}); err != nil {
 		return
 	}
 	if !c.awaitBoundary {
@@ -317,8 +318,7 @@ func parseFastAck(payload []byte) (int, bool) {
 	return n, true
 }
 
-// readClient takes input, resizes and acknowledgements until the client
-// goes away.
+// readClient takes input and control events until the client goes away.
 func (t *terminal) readClient(c *client) {
 	defer t.detach(c)
 	br := bufio.NewReaderSize(c.conn, 4<<10)
@@ -350,6 +350,10 @@ func (t *terminal) readClient(c *client) {
 				nextUser = ev.User == nil || *ev.User
 			case "resize":
 				t.resize(ev.Cols, ev.Rows)
+			case "display":
+				if ev.Display != nil {
+					t.updateDisplay(c, *ev.Display)
+				}
 			case "viewer-ready":
 				t.readyViewer(c, ev.Viewer)
 			case "ack":

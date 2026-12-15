@@ -33,7 +33,7 @@ func attachTestHC(t *testing.T, peer *hcPipeServer) (*hcSession, *terminal, net.
 	b.fc = fc
 	t.Cleanup(b.CloseDetach)
 	ht := liveTestHC()
-	s, err := b.attachSession(t.Context(), fc, &ht, 80, 24, true)
+	s, err := b.attachSession(t.Context(), fc, &ht, 80, 24, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,12 +454,28 @@ func TestHCReadDisconnectReportsFinishedOrFailed(t *testing.T) {
 
 func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 	t.Parallel()
-	var attaches, lookups, inputs, resizes atomic.Uint32
+	display := decodeDisplay(t, displayColors)
+	var attaches, lookups, inputs, resizes, displays atomic.Uint32
+	// A report racing recovery goes on the resumed attach or the new channel.
+	checkDisplay := func(ch uint32, raw []byte) {
+		if ch != 2 || string(raw) != displayColors {
+			t.Errorf("display on channel %d: %s", ch, raw)
+		}
+		displays.Add(1)
+	}
 	peer := &hcPipeServer{
-		reply: func(method string, _ json.RawMessage) any {
+		reply: func(method string, raw json.RawMessage) any {
 			switch method {
 			case "terminal.attach":
-				return herdrcore.AttachResult{Channel: attaches.Add(1), Terminal: liveTestHC()}
+				ch := attaches.Add(1)
+				var p struct{ Display json.RawMessage }
+				if err := json.Unmarshal(raw, &p); err != nil {
+					t.Error(err)
+				}
+				if p.Display != nil {
+					checkDisplay(ch, p.Display)
+				}
+				return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC()}
 			case "terminal.get":
 				lookups.Add(1)
 				return liveTestHC()
@@ -479,15 +495,18 @@ func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 					t.Errorf("resize on channel %d: %x", ch, data)
 				}
 				resizes.Add(1)
+			case herdrcore.FrameFacts:
+				checkDisplay(ch, data)
 			}
 		},
 	}
 	s, term, old := attachTestHC(t, peer)
 	_ = old.Close()
 	next := peer.nextPeer(t)
-	results := make(chan error, 3)
+	results := make(chan error, 4)
 	go func() { results <- term.input([]byte("x")) }()
 	go func() { results <- term.resize(120, 40) }()
+	go func() { results <- s.setDisplay(display) }()
 	go func() {
 		buf := make([]byte, 4)
 		_, err := io.ReadFull(s, buf)
@@ -496,14 +515,14 @@ func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 		}
 		results <- err
 	}()
-	for range 2 {
+	for range 3 {
 		select {
 		case err := <-results:
 			if err != nil {
 				t.Fatal(err)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("input or resize stuck during reconnect")
+			t.Fatal("input, resize or display stuck during reconnect")
 		}
 	}
 	sendTestHC(t, next, 2, herdrcore.FrameData, "tail")
@@ -511,6 +530,9 @@ func TestHCConcurrentReadInputAndResizeShareReattach(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForMockHCWrites(t, s)
+	if displays.Load() != 1 {
+		t.Fatalf("display delivered %d times", displays.Load())
+	}
 	if attaches.Load() != 2 || lookups.Load() != 2 || inputs.Load() != 1 || resizes.Load() != 1 {
 		t.Fatalf("attaches=%d lookups (including fence)=%d inputs=%d resizes=%d", attaches.Load(), lookups.Load(), inputs.Load(), resizes.Load())
 	}
@@ -616,7 +638,7 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 			return nil
 		}))
 		b := s.backend.(*hcBackend)
-		sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, false)
+		sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, false, nil)
 		if reuse {
 			if !errors.Is(err, errTerminalIdentityChanged) {
 				t.Fatalf("reused terminal: %v", err)
