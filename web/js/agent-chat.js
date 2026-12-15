@@ -1470,8 +1470,7 @@ export class AgentChat {
     if (this.terminalToken && this.terminalToken !== token) {
       this.terminalToken = this.terminalToken === `chat:unmanaged:${engine}` && this.p.agent?.run ? token : null;
     }
-    const session = typeof app !== 'undefined' && app.settings?.workspaceMode === 'session';
-    if (!this.active && (this.preferred || (session && token && this.terminalToken !== token))) this.setActive(true);
+    if (!this.active && (this.preferred || (this.sessionMode && token && this.terminalToken !== token))) this.setActive(true);
     if (this.active) {
       this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals();
       if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
@@ -1486,6 +1485,9 @@ export class AgentChat {
         }
       }
     }
+  }
+  get sessionMode() {
+    return typeof app !== 'undefined' && app.settings?.workspaceMode === 'session';
   }
   setActive(active, user = false) {
     const wasActive = !!this.active;

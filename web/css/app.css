@@ -903,7 +903,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   --argo-action: #bce0c4;
 }
 [data-workspace-mode="session"] :is(.agent-chat, .sv-list) { --message-user-bg: color-mix(in srgb, var(--argo-action) 18%, var(--session-canvas)); }
-[data-workspace-mode="session"] #center { --solo-title: clamp(160px, 19cqw, 222px); background: var(--session-canvas); container: workarea / inline-size; }
+[data-workspace-mode="session"] #center { --solo-title: clamp(128px, 16cqw, 192px); background: var(--session-canvas); container: workarea / inline-size; }
 [data-workspace-mode="session"] .tabbar { padding: 8px 10px; height: 48px; align-items: stretch; background: var(--session-canvas); border: none; gap: 5px; }
 [data-workspace-mode="session"] .tabs:empty + .tab-more[hidden] + .tab-new { display: none; }
 [data-workspace-mode="session"] .tab { border: 0; border-radius: 10px; background: none; }
@@ -916,9 +916,10 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .session-tools button svg { width: 15px; height: 15px; }
 @container workarea (max-width: 1080px) { .session-tools button svg { display: none; } .session-tools button { padding: 0 7px; } }
 @container workarea (max-width: 434px) { [data-workspace-mode="session"] .session-tools { display: none; } }
-/* A single chat can share a row with its tab. Retain both rows for
-   splits, narrow windows, and notices that need the full pane header. */
-@container workarea (min-width: 960px) {
+/* In a single conversation the tab already carries the title and status.
+   A narrow window still gets a separate line for the path and controls. */
+[data-workspace-mode="session"] .tabbar.solo-chat + .term-body .term-tabview.single > .chat-active > .pane-head > :is(.nm, .st) { display: none; }
+@container workarea (min-width: 760px) {
   .tabbar.solo-chat {
     position: absolute;
     inset: 0 0 auto;
@@ -931,7 +932,10 @@ button.agent-background-state { background: transparent; cursor: pointer; }
     & + .term-body .term-tabview.single > .chat-active > .pane-head {
       padding-inline: calc(var(--solo-title) + 62px) 248px;
       height: 48px;
-      & > :is(.nm, .st) { display: none; }
+      @container workarea (max-width: 1080px) {
+        padding-right: 190px;
+        gap: 5px;
+      }
     }
   }
 }

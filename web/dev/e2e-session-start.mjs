@@ -231,7 +231,11 @@ try {
     window.fetch = (url, init) => {
       const p = new URL(url, location.href);
       if (p.pathname.endsWith('/user-turns')) return Promise.resolve(Response.json({userTurns:page.items.filter(i => i.role === 'user')}));
-      if (p.pathname.endsWith('/chat/navigation')) return Promise.resolve(Response.json({...page,items:[]}));
+      if (p.pathname.endsWith('/chat/navigation')) {
+        const query = p.searchParams.get('q');
+        const items = page.items.filter(i => i.type === 'message' && (query ? i.text.includes(query) : i.role === p.searchParams.get('role')));
+        return Promise.resolve(Response.json({...page,items}));
+      }
       if (!p.pathname.endsWith('/chat')) return send(url, init);
       return Promise.resolve(Response.json(p.searchParams.has('after') ? {...page, items:[]} : page));
     };
@@ -241,7 +245,8 @@ try {
   await until(`document.querySelectorAll('.chat-turn').length === 2`, '渲染真实会话组件');
   ok(await ev(`document.querySelector('.chat-process-summary').textContent.includes('2 次读取') && !document.querySelector('.chat-process[open]')`), '相邻读取按实际次数计入过程，代码默认折叠');
   await ev(`document.querySelector('.pane.chat-active .chat-input').focus(); 0`);
-  await page.send('Input.insertText', { text: '再跑一遍离线模式下的恢复测试。' });
+  const draft = '再跑一遍离线模式下的恢复测试。';
+  await page.send('Input.insertText', { text: draft });
   await sleep(250);
   await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').dispatchEvent(new PointerEvent('pointerenter')); 0`);
   ok(await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').title.includes(${JSON.stringify(roots.api)})`), '图标悬停说明会话目录');
@@ -269,6 +274,18 @@ try {
   await ev(`${notice}.hidden = true`);
   ok(await ev(sharedTitle), '中断提示消失后恢复单行');
   await shot('session-tasks');
+  const find = `document.querySelector('.chat-active .chat-find-query')`;
+  await ev(`document.querySelector('.chat-active [aria-label="查找"]').click()`);
+  await until(`document.activeElement === ${find} && document.querySelectorAll('.chat-find-result').length === 2`, '搜索打开本人的提问目录');
+  ok(await ev(`!document.querySelector('.chat-active .chat-outline-toggle').checkVisibility()`), '会话标题仅保留一个查找入口');
+  await page.send('Input.insertText', { text: '冷启动' });
+  await until(`document.querySelector('.chat-find-result mark')?.textContent === '冷启动'`, '输入关键词切换到全文检索');
+  ok(!await ev(`document.querySelector('.chat-find-results').textContent.includes('**')`), '搜索结果保留命中高亮，省去 Markdown 标记');
+  await shot('find-in-chat');
+  await ev(`${find}.value = ''; ${find}.dispatchEvent(new Event('input')); 0`);
+  await until(`document.querySelectorAll('.chat-find-result').length === 2`, '清空恢复提问目录');
+  await ev(`document.querySelector('.chat-active [aria-label="查找"]').click()`);
+  ok(await ev(`document.querySelector('.chat-active .chat-input').value`) === draft, '查找和目录都不覆盖未发送消息');
   await theme('light');
   await shot('conversation-light');
   await size(875, 720);
@@ -363,10 +380,16 @@ try {
       && list.scrollWidth<=list.clientWidth;
   })()`;
   ok(await ev(checkSides), '多条连续消息和无空格长文本靠右，转发内容独立靠左');
+  await size(1080, 975);
+  ok(await ev(sharedTitle) && await ev(titleControls), '单个会话与浏览器活动并排时仍只有一行标题');
   await size(760, 680);
   await until(checkSides, '小屏换行不改变左右归属');
   await ev(`testPane.chat.list.lastElementChild.scrollIntoView({block:'end'}); 0`);
   await shot('followups');
+  await size(520, 720);
+  await until(titleControls, '窄窗里仍能点击浏览器状态、切换模式和会话操作');
+  ok(await ev(`!document.querySelector('.chat-active .pane-head .nm').checkVisibility()`), '窄窗只展示一次会话名');
+  await size(760, 680);
   await ev(`document.documentElement.style.setProperty('--fs-reading','21px'); testPane.chat.list.lastElementChild.scrollIntoView({block:'end'}); 0`);
   ok(await ev(checkSides), '大字号下本人消息仍靠右，转发留在左侧');
   ok(await ev(`(() => {
