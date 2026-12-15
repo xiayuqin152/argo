@@ -68,10 +68,12 @@ func autoContinueReason(t TaskMeta) string {
 		return ""
 	}
 	switch {
-	case t.Status == TaskDone && taskOutcome(t) == OutcomeUnreported:
+	case t.Status == TaskDone && t.Report == nil && taskOutcome(t) == OutcomeUnreported:
 		return autoUnreported
-	case t.Status == TaskFailed && t.Gateway && pendingTaskQuestion(t) == nil:
-		return autoGateway
+	case t.Status == TaskFailed && t.Gateway && taskProtocolStop(t) == "":
+		if t.Report == nil || t.Report.verifiedDone() {
+			return autoGateway
+		}
 	}
 	return ""
 }

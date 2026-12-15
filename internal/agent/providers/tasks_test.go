@@ -135,7 +135,7 @@ func taskTestEnvironment(t *testing.T) string {
 	// must not queue on whatever this machine is doing (FT20-02). A test
 	// that exercises the sample replaces readTaskUsage itself.
 	oldUsage := readTaskUsage
-	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
 	t.Cleanup(func() { readTaskUsage = oldUsage })
 	return dir
 }
@@ -545,7 +545,7 @@ func TestTaskRunnerProcess(t *testing.T) {
 	// is doing (FT20-02); a test of the sample sets LOOM_TASK_TEST_USAGE.
 	// Recheck quickly for every time-held queue reason (including QueueAfter)
 	// so test cleanup's awaitNoWaker never stalls on the 30 s production poll.
-	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
 	taskLoadRecheck = 50 * time.Millisecond
 	if file := os.Getenv("LOOM_TASK_TEST_LOAD"); file != "" {
 		// TestTaskQueueHoldsForLoad: runners and the queue waker read the
@@ -556,7 +556,7 @@ func TestTaskRunnerProcess(t *testing.T) {
 		// TestTaskQueueHoldsForUsage: the runners and the queue waker read
 		// the CPU/memory sample from the test's file, and the waker
 		// rechecks quickly.
-		readTaskUsage = func() (TaskUsage, error) { return readTestUsage(file) }
+		readTaskUsage = func(context.Context) (TaskUsage, error) { return readTestUsage(file) }
 	}
 	if v := os.Getenv("LOOM_TASK_TEST_AUTO_BACKOFF"); v != "" {
 		// TestAutoContinue*: the backoff before a continuation after an

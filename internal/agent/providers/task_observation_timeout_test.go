@@ -2,6 +2,7 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -163,6 +164,210 @@ func TestTaskObservationTimeoutSnapshots(t *testing.T) {
 	}
 	if _, err := EventsTask(live.ID, 3, time.Nanosecond); err == nil || !strings.Contains(err.Error(), "cursor is ahead") {
 		t.Fatalf("future cursor changed into a timeout: %v", err)
+	}
+}
+
+func TestTaskWaitDeadlineBeforeRunnerRelease(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "settling", Status: TaskDone, Report: successfulReport(),
+		Coordination: &TaskCoordination{NativeComplete: true}}, "fixture")
+	lock, err := taskRunnerLock("settling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Release after the observation deadline but before a full 100ms poll.
+	released := make(chan error, 1)
+	timer := time.AfterFunc(65*time.Millisecond, func() { released <- lock.Close() })
+	rows, err := WaitTaskExecutions([]string{"settling"}, 10*time.Millisecond, false, false)
+	if timer.Stop() {
+		released <- lock.Close()
+	}
+	if closeErr := <-released; closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !errors.Is(err, ErrWaitTimeout) || len(rows) != 1 || TaskExecutionReady(rows[0], false) {
+		t.Fatalf("wait accepted a runner release after its deadline: %v", err)
+	}
+}
+
+func TestTaskWaitEarlierPeerReadyDuringRefresh(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("generation-lock FD barrier requires Linux")
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "peer", Status: TaskRunning, PID: os.Getpid()}, "fixture")
+	dir := writeTaskFixture(t, TaskMeta{ID: "stale", Status: TaskStarting, Created: time.Now().Add(-2 * StartTimeout)}, "fixture")
+	release := holdTranscriptLock(t, "stale", syscall.LOCK_EX)
+	done := make(chan observationResult, 2)
+	var results []observationResult
+	defer func() {
+		release()
+		if !collectObservations(done, &results, 2, 2*time.Second) {
+			t.Error("observers did not join after lock release")
+		}
+	}()
+	for _, timeout := range []time.Duration{0, 500 * time.Millisecond} {
+		go func() {
+			rows, err := WaitAnyTask([]string{"peer", "stale"}, timeout, false)
+			done <- observationResult{name: timeout.String(), rows: rows, err: err}
+		}()
+	}
+	// The first record was already read when the second refresh blocked.
+	if !awaitObservationLock(t, filepath.Join(dir, "lock"), 3) {
+		t.Fatal("observers did not enter the second refresh")
+	}
+	_, err := updateTask("peer", func(m *TaskMeta) bool {
+		m.Status, m.Report, m.Coordination.NativeComplete = TaskDone, successfulReport(), true
+		return true
+	})
+	if !collectObservations(done, &results, 2, time.Second) {
+		t.Error("ready peer waited for another writer to release its lock")
+	}
+	for _, r := range results {
+		if err != nil || r.err != nil || len(r.rows) != 2 || r.rows[0].Outcome != OutcomeReportedDone || TaskReady(r.rows[1], false) {
+			t.Errorf("earlier ready peer lost: publish=%v wait=%v timeout=%s rows=%v", err, r.err, r.name, r.rows)
+		}
+	}
+}
+
+func TestTaskWaitQueueLockDeadline(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, lock := range []string{"queue", "queued-record", "dispatch"} {
+		t.Run(lock, func(t *testing.T) {
+			dir := taskTestEnvironment(t)
+			if lock != "dispatch" {
+				writeTaskConfig(t, `{"tasks":{"limit":1}}`)
+			}
+			writeTaskFixture(t, TaskMeta{ID: "busy", Status: TaskRunning, PID: os.Getpid()}, "fixture")
+			writeTaskFixture(t, TaskMeta{ID: "queued", Status: TaskQueued, Workdir: dir,
+				Autonomy: AutonomyReadonly, Executable: filepath.Join(dir, "never-run")}, "fixture")
+			var release func()
+			if lock == "queue" {
+				var err error
+				if release, err = lockQueue(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				release = holdTranscriptLock(t, "queued", syscall.LOCK_EX)
+			}
+			defer release()
+			done := make(chan observationResult, 1)
+			go func() {
+				rows, err := WaitTaskResults([]string{"busy", "queued"}, 30*time.Millisecond)
+				done <- observationResult{rows: rows, err: err}
+			}()
+			select {
+			case r := <-done:
+				if !errors.Is(r.err, ErrWaitTimeout) || len(r.rows) != 2 || r.rows[1].Status != TaskQueued {
+					t.Fatalf("queued observation: %v %v", r.rows, r.err)
+				}
+				if m := mustRead(t, "queued"); m.Status != TaskQueued || m.Dispatched != nil || m.RunnerPID != 0 {
+					t.Fatalf("timed-out observation dispatched or failed the task: %+v", m)
+				}
+			case <-time.After(500 * time.Millisecond):
+				release()
+				<-done
+				t.Fatal("queue drain held the observer past its deadline")
+			}
+		})
+	}
+}
+
+func TestTaskWaitQueueLockReleased(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "failed", Status: TaskFailed}, "fixture")
+	writeTaskFixture(t, TaskMeta{ID: "queued", Status: TaskQueued, After: []string{"failed"}}, "fixture")
+	release, err := lockQueue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A contended poll is not a completed drain. Once the lock clears,
+	// the observer must not defer all queue work for another two seconds.
+	released := make(chan struct{})
+	time.AfterFunc(160*time.Millisecond, func() {
+		release()
+		close(released)
+	})
+	rows, err := WaitTaskResults([]string{"queued"}, time.Second)
+	<-released
+	if err != nil || len(rows) != 1 || rows[0].Outcome != OutcomeBlocked {
+		t.Fatalf("did not recheck dependency after queue lock release: %v %v", err, rows)
+	}
+}
+
+func TestTaskWaitReadyPeerSettlesQueuedStop(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "peer", Status: TaskDone, Report: successfulReport(),
+		Coordination: &TaskCoordination{NativeComplete: true}}, "fixture")
+	writeTaskFixture(t, TaskMeta{ID: "queued", Status: TaskQueued, StopRequested: true}, "fixture")
+	rows, err := WaitAnyTask([]string{"peer", "queued"}, time.Second, false)
+	if err != nil || len(rows) != 2 || rows[0].Outcome != OutcomeReportedDone {
+		t.Fatalf("ready peer: %v %v", rows, err)
+	}
+	if got := mustRead(t, "queued"); got.Status != TaskCancelled || got.Dispatched != nil {
+		t.Fatalf("ready peer skipped queued cancellation: %s", got.Status)
+	}
+}
+
+func TestTaskWaitQueueCleanupDeadline(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux scope lifecycle")
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "evidence", Status: TaskRunning, StopRequested: true,
+		Scope: taskScopeUnit("evidence", "r0")}, "fixture")
+	writeTaskFixture(t, TaskMeta{ID: "dependent", Status: TaskQueued, After: []string{"evidence"}}, "fixture")
+	mockTaskCleanup(t, nil)
+	open := openTaskCleanupScope
+	interrupted := false
+	openTaskCleanupScope = func(ctx context.Context, unit string) (taskCleanupScope, error) {
+		select {
+		case <-ctx.Done():
+			interrupted = true
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+			return nil, errors.New("prerequisite cleanup ignored the wait deadline")
+		}
+	}
+	_, err := WaitTaskResults([]string{"dependent"}, 40*time.Millisecond)
+	got := mustRead(t, "evidence")
+	if !errors.Is(err, ErrWaitTimeout) || !interrupted || got.Status != TaskRunning || got.ErrorCode != "" {
+		t.Fatalf("interrupted cleanup: %v interrupted=%t status=%s code=%s", err, interrupted, got.Status, got.ErrorCode)
+	}
+
+	// Even with no overall timeout, don't hold a ready result while the
+	// next orphan is being checked. Its cleanup can resume on the next wait.
+	writeTaskFixture(t, TaskMeta{ID: "peer", Status: TaskDone, Report: successfulReport(),
+		Coordination: &TaskCoordination{NativeComplete: true}}, "fixture")
+	if err := writeTaskWithObservation(got, time.Now().Add(-taskMissingGrace)); err != nil {
+		t.Fatal(err)
+	}
+	interrupted = false
+	rows, err := WaitAnyTask([]string{"peer", "evidence"}, 0, false)
+	if err != nil || !interrupted || len(rows) != 2 || rows[0].Outcome != OutcomeReportedDone || rows[1].ErrorCode != "" {
+		t.Fatalf("ready peer during cleanup: %v interrupted=%t rows=%v", err, interrupted, rows)
+	}
+	openTaskCleanupScope = open
+	rows, err = WaitTaskResults([]string{"dependent"}, time.Second)
+	if err != nil || len(rows) != 1 || rows[0].Outcome != OutcomeBlocked || mustRead(t, "evidence").Status != TaskCancelled {
+		t.Fatalf("did not finish cancellation on the next wait: %v %v", rows, err)
 	}
 }
 

@@ -689,23 +689,42 @@ func withTaskFileLock(id string, mode int, action func() error) error {
 	return withTaskFileLockContext(context.Background(), id, mode, action)
 }
 
-// Cancellable callers poll flock on their own descriptor; no blocked goroutine
-// survives a cancelled request. Background callers retain the blocking lock.
 func withTaskFileLockContext(ctx context.Context, id string, mode int, action func() error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	path, err := TaskFile(id, "lock")
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := lockTaskFile(ctx, id, mode)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	operation := mode
-	if ctx.Done() != nil {
+	if err := action(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func lockTaskFile(ctx context.Context, id string, mode int) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, err := TaskFile(id, "lock")
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := flockTask(ctx, f, mode); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Cancellable callers poll flock on their own descriptor. A wait scan
+// shares one contention budget across all records, even without a timeout.
+func flockTask(ctx context.Context, f *os.File, operation int) error {
+	wait, polling := ctx.(taskWaitContext)
+	if polling || ctx.Done() != nil {
 		operation |= syscall.LOCK_NB
 	}
 	var timer *time.Timer
@@ -718,9 +737,9 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err = syscall.Flock(int(f.Fd()), operation)
+		err := syscall.Flock(int(f.Fd()), operation)
 		if err == nil {
-			break
+			return ctx.Err()
 		}
 		if errors.Is(err, syscall.EINTR) {
 			continue
@@ -728,10 +747,17 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			return err
 		}
+		delay := 10 * time.Millisecond
+		if polling {
+			delay = min(delay, time.Until(wait.nextPoll))
+			if delay <= 0 {
+				return errWaitPoll
+			}
+		}
 		if timer == nil {
-			timer = time.NewTimer(10 * time.Millisecond)
+			timer = time.NewTimer(delay)
 		} else {
-			timer.Reset(10 * time.Millisecond)
+			timer.Reset(delay)
 		}
 		select {
 		case <-ctx.Done():
@@ -739,13 +765,6 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 		case <-timer.C:
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := action(); err != nil {
-		return err
-	}
-	return ctx.Err()
 }
 
 func updateTask(id string, change func(*TaskMeta) bool) (TaskMeta, error) {
@@ -824,7 +843,7 @@ func ListTasksAfterDrain() (tasks []TaskMeta, drainErr, listErr error) {
 			if snapshot[i].Status == TaskQueued {
 				// Match ListTasks' input order for the scheduler's stable sort.
 				sortTasksNewest(snapshot)
-				held, _, err := drainTasksLocked(snapshot)
+				held, _, err := drainTasksLocked(context.Background(), snapshot)
 				return wakeQueueLocked(held, err)
 			}
 		}
@@ -1475,7 +1494,7 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, 
 		// error for the caller, not a failed task.
 		admit := admission{limits: limits}
 		if len(t.After) == 0 {
-			if t.QueueReason, t.QueueMessage, err = admit.hold(activeTasks(tasks, time.Now()), t); err != nil {
+			if t.QueueReason, t.QueueMessage, err = admit.hold(context.Background(), activeTasks(tasks, time.Now()), t); err != nil {
 				return err
 			}
 		}
@@ -1714,6 +1733,21 @@ func checkAddDirs(p model.Profile, dirs []string) ([]string, error) {
 // spawnTaskRunner starts `loomd task _run <id>` detached and publishes its
 // PID before the runner can acquire the task lock.
 func spawnTaskRunner(t TaskMeta) (TaskMeta, error) {
+	err := withTaskLock(t.ID, func() error {
+		cur, err := ReadTask(t.ID)
+		if err != nil {
+			return err
+		}
+		if cur.Ended() || cur.Status == TaskQueued {
+			return nil
+		}
+		t, err = spawnTaskRunnerLocked(cur)
+		return err
+	})
+	return t, err
+}
+
+func spawnTaskRunnerLocked(t TaskMeta) (TaskMeta, error) {
 	dir, err := taskDir(t.ID)
 	if err != nil {
 		return t, err
@@ -1735,32 +1769,19 @@ func spawnTaskRunner(t TaskMeta) (TaskMeta, error) {
 	runner.Dir = t.Workdir
 	runner.Stdout, runner.Stderr = log, log
 	runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	err = withTaskLock(t.ID, func() error {
-		cur, err := ReadTask(t.ID)
-		if err != nil {
-			return err
-		}
-		if cur.Ended() || cur.Status == TaskQueued {
-			return nil
-		}
-		if err := runner.Start(); err != nil {
-			return err
-		}
-		cur.RunnerPID = runner.Process.Pid
-		cur.RunnerStart = runnerStartToken(cur.RunnerPID)
-		if err := writeTask(cur); err != nil {
-			killErr := runner.Process.Kill()
-			return errors.Join(err, killErr, runner.Wait())
-		}
-		t = cur
-		// Wait in the background instead of Release: a daemon that started
-		// this runner must reap it, or the exited child stays a zombie until
-		// serve itself exits. A short-lived CLI exits first and the runner is
-		// adopted by init, which reaps it as before.
-		go func() { _ = runner.Wait() }()
-		return nil
-	})
-	return t, err
+	if err := runner.Start(); err != nil {
+		return t, err
+	}
+	t.RunnerPID = runner.Process.Pid
+	t.RunnerStart = runnerStartToken(t.RunnerPID)
+	if err := writeTask(t); err != nil {
+		killErr := runner.Process.Kill()
+		return t, errors.Join(err, killErr, runner.Wait())
+	}
+	// A long-lived parent must reap its detached runners. When the CLI
+	// exits first, init adopts the runner as before.
+	go func() { _ = runner.Wait() }()
+	return t, nil
 }
 
 // SendTask continues an ended task's native session with more instructions
@@ -2198,15 +2219,8 @@ func planTaskRetry(t *TaskMeta) bool {
 	if t.Autonomy != AutonomyReadonly || t.Attempts >= maxTaskRetries || !retryableTaskFailure(*t) {
 		return false
 	}
-	if pendingTaskQuestion(*t) != nil || t.Coordination != nil && t.Coordination.Error != "" {
+	if taskProtocolStop(*t) != "" {
 		return false
-	}
-	if t.Coordination != nil {
-		for _, m := range t.Coordination.Messages {
-			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
-				return false
-			}
-		}
 	}
 	if err := archiveTaskRound(*t); err != nil {
 		t.Error += "; " + err.Error()
@@ -2340,15 +2354,19 @@ func failTask(t TaskMeta, cause error) error {
 		if t.Ended() {
 			return false
 		}
-		finished := time.Now().UTC()
-		t.Status, t.Error, t.Finished, t.RetryAt = TaskFailed, cause.Error(), &finished, nil
-		if t.StopRequested {
-			t.Status = TaskCancelled
-			t.setError("", "", "")
-		}
+		t.recordFailure(cause)
 		return true
 	})
 	return errors.Join(cause, err)
+}
+
+func (t *TaskMeta) recordFailure(cause error) {
+	finished := time.Now().UTC()
+	t.Status, t.Error, t.Finished, t.RetryAt = TaskFailed, cause.Error(), &finished, nil
+	if t.StopRequested {
+		t.Status = TaskCancelled
+		t.setError("", "", "")
+	}
 }
 
 // StopTask requests cancellation; the runner ends the group and records stopped.
@@ -2748,6 +2766,21 @@ func RereadSettledCheck(t TaskMeta) (TaskMeta, error) {
 // ErrWaitTimeout is returned by WaitTasks when tasks are still running.
 var ErrWaitTimeout = errors.New("tasks still running")
 
+const taskWaitPoll = 100 * time.Millisecond
+
+// A waiter's observation deadline covers the whole call. Its earlier poll
+// time bounds only contended locks, so a full admission sample can finish.
+type taskWaitContext struct {
+	context.Context
+	nextPoll time.Time
+}
+
+var errWaitPoll = errors.New("task lock still held at next poll")
+
+func waitInterrupted(ctx context.Context, err error) bool {
+	return errors.Is(err, errWaitPoll) || ctx.Err() != nil && errors.Is(err, ctx.Err())
+}
+
 // WaitTasks blocks until every task ends, or until timeout passes (0 waits
 // forever) with ErrWaitTimeout. It returns the tasks in the order given.
 func WaitTasks(ids []string, timeout time.Duration) ([]TaskMeta, error) {
@@ -2784,8 +2817,8 @@ func TaskExecutionReady(t TaskMeta, processOnly bool) bool {
 }
 
 func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen bool) ([]TaskMeta, error) {
-	deadline := time.Now().Add(timeout)
 	ctx := context.Background()
+	deadline := time.Now().Add(timeout)
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline)
@@ -2798,63 +2831,72 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 	var drained time.Time
 	tasks := make([]TaskMeta, len(ids))
 	for {
-		ended, queued, attention, ready := true, false, false, false
+		// A peer may have finished while a later refresh or drain was
+		// blocked. At expiry take one last snapshot without queue work.
+		now := time.Now()
+		final := timeout > 0 && !now.Before(deadline)
+		scan := taskWaitContext{Context: ctx, nextPoll: now.Add(taskWaitPoll)}
+		pending, queued, wake := false, false, false
 		for i, id := range ids {
 			t, busy, err := read(id, processOnly)
-			if err == nil && !frozen && !busy && !t.Ended() {
+			if err == nil && !frozen && !final && !t.Ended() && t.Status != TaskQueued {
 				var missing time.Time
-				t, err = reconcileTaskContext(ctx, t, &missing)
-				// A writer may have finished or handed off the execution
-				// while we waited for the lock. Reapply the normal chain
-				// and runner checks on both success and deadline expiry.
-				expired := ctx.Err() == context.DeadlineExceeded && errors.Is(err, ctx.Err())
-				if expired || err == nil && t.Ended() {
+				t, err = reconcileTaskContext(scan, t, &missing)
+				// A writer may have handed off the execution or still be
+				// settling it. Reapply both checks after a lock wait.
+				if waitInterrupted(scan, err) || err == nil && t.Ended() {
 					t, busy, err = read(id, processOnly)
 				}
 			}
 			if err != nil {
 				return tasks, err
 			}
-			if busy {
-				t.waitBusy = true
-				tasks[i], ended = t, false
-				continue
-			}
-			if !frozen {
+			if !frozen && !busy {
 				if t, err = RereadSettledCheck(t); err != nil {
 					return tasks, err
 				}
 			}
+			t.waitBusy = busy
 			tasks[i] = t
-			if !frozen && autoWaiting(t) || !processOnly && (checkPending(t) || guardPending(t)) {
-				// Its runner is about to continue it, or still runs the
-				// Argo check whose result the waiter reads: still running.
-				ended = false
-				continue
-			}
-			ended = ended && t.Ended()
 			queued = queued || t.Status == TaskQueued
-			if !processOnly && t.Outcome != OutcomeRunning && t.Outcome != OutcomeReportedDone {
-				attention = true
+			if !isReady(t, processOnly) {
+				pending = true
+			} else if !wake && (any || !processOnly && t.Outcome != OutcomeRunning && t.Outcome != OutcomeReportedDone) {
+				wake = true
+				// Finish uncontended work, but don't hold a ready peer
+				// through another writer, slow cleanup or a cold sample.
+				if !frozen && !final {
+					var cancel context.CancelFunc
+					scan.Context, cancel = context.WithDeadline(ctx, scan.nextPoll)
+					defer cancel()
+					scan.nextPoll = now
+				}
 			}
-			ready = ready || isReady(t, processOnly)
 		}
-		if ended || attention || any && ready {
-			return tasks, nil
+		if !final && ctx.Err() != nil {
+			continue
 		}
-		if timeout > 0 && time.Now().After(deadline) {
-			return tasks, ErrWaitTimeout
-		}
-		if !frozen && queued && time.Since(drained) >= 2*time.Second {
-			didDrain, err := tryDrainQueue()
+		if !frozen && !final && queued && scan.Err() == nil && time.Since(drained) >= 2*time.Second {
+			didDrain, err := tryDrainQueue(scan)
 			if err != nil {
 				return tasks, err
 			}
-			if didDrain {
+			if didDrain && !wake {
 				drained = time.Now()
+				continue // observe dispatch, cancellation or a blocked dependency
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		if !pending || wake {
+			return tasks, nil
+		}
+		if final {
+			return tasks, ErrWaitTimeout
+		}
+		delay := time.Until(scan.nextPoll)
+		if timeout > 0 {
+			delay = min(delay, time.Until(deadline))
+		}
+		time.Sleep(delay)
 	}
 }
 

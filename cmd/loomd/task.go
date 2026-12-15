@@ -690,10 +690,11 @@ func parseTimeout(v string) (time.Duration, error) {
 	if v == "" || v == "0" {
 		return 0, nil
 	}
-	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-		return time.Duration(n) * time.Second, nil
+	duration := v
+	if _, err := strconv.ParseInt(v, 10, 64); err == nil {
+		duration += "s" // ParseDuration checks overflow when scaling seconds.
 	}
-	d, err := time.ParseDuration(v)
+	d, err := time.ParseDuration(duration)
 	if err != nil || d < 0 {
 		return 0, usageError(fmt.Errorf("invalid --timeout %q (seconds, or a duration like 10m)", v))
 	}
@@ -807,6 +808,12 @@ func taskWait(args []string) error {
 		}
 	}
 	tasks, err := wait(ids, timeout)
+	if errors.Is(err, os.ErrNotExist) {
+		// A selected record may have been cleaned up while we waited.
+		if missing := requireTasks(ids); missing != nil {
+			return missing
+		}
+	}
 	if err != nil && !errors.Is(err, providers.ErrWaitTimeout) {
 		return err
 	}

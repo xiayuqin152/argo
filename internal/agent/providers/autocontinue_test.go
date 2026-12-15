@@ -104,6 +104,38 @@ func TestAutoContinueReason(t *testing.T) {
 	}{
 		{"text only", base(func(*TaskMeta) {}), autoUnreported},
 		{"gateway", base(func(t *TaskMeta) { t.Status, t.Gateway = TaskFailed, true }), autoGateway},
+		{"gateway after blocked", base(func(t *TaskMeta) {
+			t.Status, t.Gateway = TaskFailed, true
+			t.Coordination.Messages = []TaskMessage{{TaskFrame: TaskFrame{Kind: "blocked", Blockers: []string{"permission"}}}}
+		}), ""},
+		{"gateway after earlier retry blocked", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Attempts = TaskFailed, true, 1
+			t.Coordination.Messages = []TaskMessage{{TaskFrame: TaskFrame{Kind: "blocked"}}}
+		}), autoGateway},
+		{"gateway after protocol error", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Coordination.Error = TaskFailed, true, "bad frame"
+		}), ""},
+		{"gateway after blocked report", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "blocked"}
+		}), ""},
+		{"gateway after partial report", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "partial"}
+		}), ""},
+		{"gateway after done with blockers", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "done", Verified: done.Verified, Blockers: []string{"permission"}}
+		}), ""},
+		{"gateway after done without verification", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "done"}
+		}), ""},
+		{"gateway after done with failed verification", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "done", Verified: []VerifiedStep{{Cmd: "x", OK: false}}}
+		}), ""},
+		{"gateway after verified done", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, done
+		}), autoGateway},
+		{"result without native completion", base(func(t *TaskMeta) {
+			t.Coordination.NativeComplete, t.Report = false, done
+		}), ""},
 		{"other failure", base(func(t *TaskMeta) { t.Status = TaskFailed }), ""},
 		{"reported_done", base(func(t *TaskMeta) { t.Report = done }), ""},
 		{"partial", base(func(t *TaskMeta) { t.Report = &TaskReport{Status: "partial"} }), ""},

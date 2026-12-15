@@ -37,6 +37,39 @@ func TestTaskWaitAndEventsRejectAMissingTask(t *testing.T) {
 	}
 }
 
+func TestTaskWaitActiveSelectedTaskRemoved(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	writeTeamTask(t, activeWaitFixture("gone", "team"))
+	path, err := providers.TaskFile("gone", "meta.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := capture(t, func() error {
+		done := make(chan error, 1)
+		go func() {
+			done <- taskWait([]string{"--active", "--run", "team", "--summary", "--timeout", "1s"})
+		}()
+		// Remove the selected execution only after the CLI enters the wait.
+		for observationDeadlineWaiters(t) == 0 {
+			select {
+			case err := <-done:
+				t.Fatal("wait ended before removal", err)
+			case <-time.After(time.Millisecond):
+			}
+		}
+		if err := os.Rename(path, path+".aside"); err != nil {
+			t.Error(err)
+		}
+		return <-done
+	})
+	if control.ExitCode(err) != control.CodeUsage || err.Error() != "任务不存在：gone" || out != "" {
+		t.Fatalf("selected record removed: exit=%d err=%v stdout=%q", control.ExitCode(err), err, out)
+	}
+}
+
 // Each short wait runs in a fresh process. Even an old task gets its full
 // missing-owner grace, but switching observers must not restart that grace.
 func TestTaskWaitShortInvocationsConvergeLostRunner(t *testing.T) {
@@ -93,8 +126,13 @@ func TestTaskUsageErrorsAreNotTheWaitTimeout(t *testing.T) {
 			}
 		}
 	}
-	if _, err := parseTimeout("soon"); control.ExitCode(err) != control.CodeUsage {
-		t.Fatalf("--timeout soon: %v", err)
+	for _, value := range []string{"soon", "9223372037", "18446744074", "9223372037s"} {
+		if d, err := parseTimeout(value); control.ExitCode(err) != control.CodeUsage {
+			t.Errorf("--timeout %s: got %s, %v", value, d, err)
+		}
+	}
+	if d, err := parseTimeout("9223372036"); err != nil || d != 9223372036*time.Second {
+		t.Errorf("largest whole seconds: %s %v", d, err)
 	}
 	if control.CodeWaitTimeout != 124 || control.CodeWaitTimeout == control.CodeUsage {
 		t.Fatalf("timeout code = %d", control.CodeWaitTimeout)

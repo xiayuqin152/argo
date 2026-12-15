@@ -237,6 +237,24 @@ func validateTaskReport(r *TaskReport) error {
 	return nil
 }
 
+// A process failure takes precedence in taskOutcome, but must not hide a
+// protocol error or a blocking message when deciding whether to run again.
+func taskProtocolStop(t TaskMeta) string {
+	c := t.Coordination
+	if c == nil {
+		return ""
+	}
+	if c.Error != "" {
+		return OutcomeProtocolError
+	}
+	for _, m := range c.Messages {
+		if m.Source.Retry == t.Attempts && (m.Kind == "question" || m.Kind == "blocked") {
+			return OutcomeBlocked
+		}
+	}
+	return ""
+}
+
 func taskOutcome(t TaskMeta) string {
 	if t.Status == TaskCancelled {
 		return OutcomeCancelled
@@ -251,38 +269,34 @@ func taskOutcome(t TaskMeta) string {
 	if t.BlockedReason != "" {
 		return OutcomeBlocked
 	}
-	c := t.Coordination
-	if c != nil && c.Error != "" {
-		return OutcomeProtocolError
-	}
-	if pendingTaskQuestion(t) != nil {
-		return OutcomeBlocked
-	}
-	if c != nil {
-		for _, m := range c.Messages {
-			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
-				return OutcomeBlocked
-			}
-		}
+	if stop := taskProtocolStop(t); stop != "" {
+		return stop
 	}
 	if !t.Ended() {
 		return OutcomeRunning
 	}
-	if c == nil || !c.NativeComplete || t.Report == nil {
+	if t.Coordination == nil || !t.Coordination.NativeComplete || t.Report == nil {
 		return OutcomeUnreported
 	}
 	if t.Report.Status == "blocked" {
 		return OutcomeBlocked
 	}
-	if t.Report.Status != "done" || len(t.Report.Blockers) > 0 || len(t.Report.Verified) == 0 {
+	if !t.Report.verifiedDone() {
 		return OutcomePartial
 	}
-	for _, v := range t.Report.Verified {
+	return OutcomeReportedDone
+}
+
+func (r *TaskReport) verifiedDone() bool {
+	if r.Status != "done" || len(r.Blockers) > 0 || len(r.Verified) == 0 {
+		return false
+	}
+	for _, v := range r.Verified {
 		if !v.OK {
-			return OutcomePartial
+			return false
 		}
 	}
-	return OutcomeReportedDone
+	return true
 }
 
 func pendingTaskQuestion(t TaskMeta) *TaskMessage {

@@ -86,6 +86,11 @@ func cleanupOrphanTaskContext(ctx context.Context, t TaskMeta) (TaskMeta, bool, 
 		complete, err := cleanup.advance(cur, time.Now, taskStopGrace)
 		if err == nil && complete && !taskOwnerAlive(*cur) {
 			err = cleanup.checkScopeEmpty(ctx, *cur)
+			// An interrupted observer has no cleanup result to publish.
+			// The lock helper returns ctx.Err() and the next refresh retries.
+			if ctx.Err() != nil {
+				return false
+			}
 		}
 		pending, sigErr = !complete, err
 		if err != nil {

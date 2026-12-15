@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -211,7 +212,7 @@ func TestTaskReviewNotesRemainPendingWhenRunnerCannotStart(t *testing.T) {
 	// The same launch failure can happen in the immediate queue drain.
 	// In this case StartTaskSpec returns the failed record without an error.
 	usage := readTaskUsage
-	readTaskUsage = func() (TaskUsage, error) {
+	readTaskUsage = func(context.Context) (TaskUsage, error) {
 		readTaskUsage = usage
 		return TaskUsage{CPU: 100}, nil
 	}
@@ -448,7 +449,7 @@ func TestTaskReviewNotesConcurrentChange(t *testing.T) {
 			ready, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			wait := sync.OnceFunc(func() { close(ready); <-resume })
 			usage := readTaskUsage
-			readTaskUsage = func() (TaskUsage, error) { wait(); return usage() }
+			readTaskUsage = func(ctx context.Context) (TaskUsage, error) { wait(); return usage(ctx) }
 			var next TaskMeta
 			var sendErr error
 			go func() {
