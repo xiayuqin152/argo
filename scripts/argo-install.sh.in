@@ -25,10 +25,13 @@ show_migration() {
         "从 $releases/tag/$version 下载对应架构的文件并核对 SHA256。" \
         "  argo-linux-amd64  $amd64_sha256" \
         "  argo-linux-arm64  $arm64_sha256" \
-        '核对后执行对应架构的命令。' \
-        '  chmod +x argo-linux-amd64 && ./argo-linux-amd64 install' \
-        '  chmod +x argo-linux-arm64 && ./argo-linux-arm64 install' \
-        'install 只切换版本链接。若旧服务仍在运行，请保留原启动参数，在远端重启对应服务，再运行 argo status 核对版本。' >&2
+        '先给新程序执行权限，记录原启动参数和链接路径。选择对应架构执行预检。' \
+        '  chmod +x argo-linux-amd64 && ./argo-linux-amd64 update --check --binary ./argo-linux-amd64' \
+        '  chmod +x argo-linux-arm64 && ./argo-linux-arm64 update --check --binary ./argo-linux-arm64' \
+        '预检通过后，按原管理方式停服并执行对应架构的安装命令。自定义入口请加 --link PATH。' \
+        '  ./argo-linux-amd64 install' \
+        '  ./argo-linux-arm64 install' \
+        '按原方式启动后用 argo status 核对版本。' >&2
     exit 1
 }
 
@@ -43,6 +46,57 @@ require_fresh_install() {
         show_migration
     fi
 }
+
+usage() {
+    printf '%s\n' \
+        '用法  sh argo-install.sh [--binary PATH] [--proxy URL] [--transport direct|tailcat]' \
+        '                       [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH]' \
+        '                       [--confirm-terminals CODE]' \
+        '仅用于 Linux 首次安装，启用自启动并生成配对码。已安装的主机请使用 argo update。' \
+        '--binary 指定同一版本的离线程序。--proxy 用于下载并保存为服务代理。'
+}
+
+# Keep each setup argument intact (including spaces and empty values).
+# Rotate the remaining options behind the originals, omitting --binary.
+remaining=$#
+offline=
+proxy=
+while [ "$remaining" -gt 0 ]; do
+    arg=$1
+    shift
+    remaining=$((remaining - 1))
+    name=${arg%%=*}
+    case "$name" in --*) name=${name#-} ;; esac
+    case "$name" in
+        -h|-help) usage; exit 0 ;;
+        -binary|-proxy|-transport|-host|-rg-tarball|-vscode-tarball|-confirm-terminals) ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    case "$arg" in
+        *=*) value=${arg#*=} ;;
+        *)
+            if [ "$remaining" -eq 0 ]; then
+                printf '%s 需要参数。\n' "$name" >&2
+                exit 2
+            fi
+            value=$1
+            shift
+            remaining=$((remaining - 1))
+            ;;
+    esac
+    case "$name" in
+        -binary)
+            if [ -n "$offline" ] || [ ! -f "$value" ]; then
+                printf '%s\n' '请用 --binary 指定一个已下载的 Linux 程序。' >&2
+                exit 2
+            fi
+            offline=$value
+            continue
+            ;;
+        -proxy) proxy=$value ;;
+    esac
+    set -- "$@" "-$name" "$value"
+done
 
 require_fresh_install
 os=$(uname -s)
@@ -65,16 +119,16 @@ trap 'exit 143' TERM
 
 asset=argo-linux-$arch
 binary=$tmp_dir/$asset
-if [ "${1:-}" = --binary ]; then
-    if [ "$#" -lt 2 ] || [ ! -f "$2" ]; then
-        printf '%s\n' '请在 --binary 后提供已下载的 Linux 可执行文件路径。' >&2
-        exit 2
-    fi
-    cp -- "$2" "$binary"
-    shift 2
+if [ -n "$offline" ]; then
+    cp -- "$offline" "$binary"
 else
-    curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-        --output "$binary" "$releases/download/$version/$asset"
+    (
+        if [ -n "$proxy" ]; then
+            export https_proxy="$proxy" HTTPS_PROXY="$proxy"
+        fi
+        curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$binary" "$releases/download/$version/$asset"
+    )
 fi
 
 actual=$(sha256sum < "$binary")
@@ -90,7 +144,7 @@ require_fresh_install
 "$binary" setup "$@" || {
     status=$?
     if [ -x "$bin_dir/argo" ]; then
-        printf '%s\n' 'Argo 已安装。修复上述错误后，请使用 ~/.local/bin/argo setup 重试。' >&2
+        printf '%s\n' 'Argo 已安装。修复上述错误后，请用 ~/.local/bin/argo setup 重试，沿用原参数并去掉 --binary 及其路径。' >&2
     fi
     exit "$status"
 }

@@ -24,6 +24,7 @@ cat > "$work/bin/curl" <<'EOF'
 #!/bin/sh
 set -eu
 [ "$1" = --disable ]
+printf '%s' "${https_proxy-}" > "$WORK/proxy"
 while [ "$#" -gt 1 ]; do
     case "$1" in
         --output) output=$2; shift 2 ;;
@@ -57,6 +58,7 @@ set -eu
 link=$HOME/.local/bin/argo
 case "$1" in
     setup)
+        [ -z "${https_proxy-}" ] || exit 97
         printf '%s\n' "$@" > "$WORK/install-args"
         [ "$(stat -c '%a' "$0")" = 700 ]
         [ "$INSTALL_STATUS" = 0 ] || exit "$INSTALL_STATUS"
@@ -128,6 +130,15 @@ assert_persistent() {
 }
 
 os=Linux machine=x86_64 download=ok install_status=0 setup_status=0
+run_installer 'offline help' 0 --help
+grep -Fq -- '--binary' "$work/stdout" || fail 'missing installer help'
+assert_no_download
+run_installer 'missing proxy' 2 --host example --proxy
+assert_no_download
+run_installer 'proxy for download and service' 0 --host 'one machine' --proxy=https://proxy.example:3128
+[ "$(cat "$work/proxy")" = https://proxy.example:3128 ] || fail 'proxy missing from initial download'
+[ "$(cat "$work/setup-args")" = "$(printf '<%s>\n' setup --host 'one machine' --proxy https://proxy.example:3128)" ] || fail 'proxy not forwarded'
+assert_persistent amd64
 run_installer 'amd64 setup with arguments' 0 --rg-tarball 'offline files/rg.tar.gz' --host '' --vscode-tarball "$work/*"
 url_base=https://github.com/xiayuqin152/argo/releases/download/v1.0.90
 [ "$(cat "$work/url")" = "$url_base/argo-linux-amd64" ] || fail 'incorrect amd64 release URL'
@@ -140,6 +151,12 @@ run_installer 'offline binary' 0 --binary "$work/offline binary" --transport tai
 [ ! -e "$work/url" ] || fail 'downloaded despite local asset'
 [ "$(cat "$work/setup-args")" = "$(printf '<%s>\n' setup --transport tailcat --host agent.local)" ] || fail 'offline setup arguments changed'
 assert_persistent amd64
+run_installer 'offline binary after other options' 0 --transport tailcat --binary="$work/offline binary" --host '' --rg-tarball 'offline dir/*'
+[ ! -e "$work/url" ] || fail 'downloaded despite reordered offline arguments'
+[ "$(cat "$work/setup-args")" = "$(printf '<%s>\n' setup --transport tailcat --host '' --rg-tarball 'offline dir/*')" ] || fail 'lost reordered setup arguments'
+assert_persistent amd64
+run_installer 'duplicate offline binary' 2 --binary "$work/offline binary" --binary "$work/offline binary"
+assert_no_download
 run_installer 'missing offline binary' 2 --binary
 assert_no_download
 run_installer 'wrong offline architecture' 1 --binary "$work/release/argo-linux-arm64"
@@ -203,8 +220,11 @@ assert_persistent arm64
 setup_status=0
 
 ln -s "$work/installed" "$work/bin/argo"
+run_installer 'installed help' 0 -h
+assert_no_download
 run_installer 'Argo on PATH' 1
 grep -Fq 'argo update' "$work/stderr" || fail 'missing update guidance'
+grep -Fq 'update --check --binary ./argo-linux-amd64' "$work/stderr" || fail 'missing migration preflight'
 grep -Fq './argo-linux-amd64 install' "$work/stderr" || fail 'missing migration fallback'
 assert_no_download
 rm "$work/bin/argo"
