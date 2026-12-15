@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"loom/internal/apiproto"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"loom/internal/apiproto"
 	"loom/internal/control"
 )
 
@@ -135,11 +136,8 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 	defer func() {
 		close(ss.done)
 		g.mu.Lock()
-		for i, c := range g.controls {
-			if c == ss {
-				g.controls = append(g.controls[:i], g.controls[i+1:]...)
-				break
-			}
+		if i := slices.Index(g.controls, ss); i >= 0 {
+			g.controls = slices.Delete(g.controls, i, i+1)
 		}
 		g.mu.Unlock()
 		ss.closeControl("server_close", nil)
@@ -164,6 +162,17 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 	if err := writeHandshake(); err != nil {
 		return
 	}
+	// A successful reconnect must not fall back to a half-open control.
+	// Handshakes can finish out of order, so retire only earlier registrations
+	// for this device. Their pending opens and attached streams keep their
+	// original session lifetime.
+	g.mu.Lock()
+	for i := slices.Index(g.controls, ss) - 1; i >= 0; i-- {
+		if g.controls[i].dev.ID == dev.ID {
+			g.controls = slices.Delete(g.controls, i, i+1)
+		}
+	}
+	g.mu.Unlock()
 	if err := g.devices.Touch(dev.ID, remoteIP(s.Conn), g.o.Now()); err != nil {
 		g.o.Logf("gateway: recording last seen of %s: %v", dev.ID, err)
 	}

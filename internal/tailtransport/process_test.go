@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -92,9 +93,58 @@ func TestChildOwnsOnlyItsProcessAndStdin(t *testing.T) {
 	default:
 	}
 }
+func TestManagerSendsGatewayListenerToHelper(t *testing.T) {
+	for _, tt := range []struct {
+		ip       string
+		wantFlag string
+	}{
+		{"::1", "true"},
+		{"127.0.0.1", ""},
+		{"::ffff:127.0.0.1", ""},
+		{"::", ""},
+		{"2001:db8::1", ""},
+	} {
+		t.Run(tt.ip, func(t *testing.T) {
+			dir := t.TempDir()
+			m := New(dir, &net.TCPAddr{IP: net.ParseIP(tt.ip), Port: 4321})
+			defer m.Close()
+			exe := fakeHelper(t, `IFS= read -r config
+printf '%s\n' "$config" > "${0%/*}/config.json"
+printf '%s\n' '{"address":"fixture-relay"}'
+while read line; do :; done
+`)
+			m.helper = func(string) (string, error) { return exe, nil }
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := m.start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(data, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(fields["ipv6Loopback"]); got != tt.wantFlag {
+				t.Fatalf("IPv6 loopback flag = %q, want %q", got, tt.wantFlag)
+			}
+			var cfg Config
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Mode != "serve" || cfg.Port != 4321 || cfg.KeyFile != filepath.Join(dir, "tailcat", "identity.json") {
+				t.Fatalf("unexpected serve config: %+v", cfg)
+			}
+		})
+	}
+}
+
 func TestManagerSavedIntentAndRedactedStatus(t *testing.T) {
 	dir := t.TempDir()
-	m := New(dir, 4321)
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}
+	m := New(dir, addr)
 	defer m.Close()
 	exe := fakeHelper(t, "read config\nprintf '%s\\n' '{\"address\":\"tcPRIVATE_PSK_must_not_leak\"}'\nwhile read line; do :; done\n")
 	m.helper = func(string) (string, error) { return exe, nil }
@@ -109,7 +159,7 @@ func TestManagerSavedIntentAndRedactedStatus(t *testing.T) {
 		t.Fatalf("status %s", data)
 	}
 	m.Close()
-	n := New(dir, 4321)
+	n := New(dir, addr)
 	n.helper = m.helper
 	defer n.Close()
 	n.StartSaved()

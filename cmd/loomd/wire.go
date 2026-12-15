@@ -619,9 +619,7 @@ func extBootEntries(in []extmgr.WebBootEntry) []server.ExtBootEntry {
 	return out
 }
 
-// start binds the control socket once the server exists, gives new
-// terminals the channels' environment (ADB_SERVER_SOCKET) and listens again
-// on the channels left open.
+// start wires the server and restores the channels left open.
 func (f *features) start(s *server.Server) error {
 	f.srv.Store(s)
 	if err := s.SetExtensionWeb(f.ext.ImportMapEntries(), extWebStyles(f.ext.WebStyles()), extBootEntries(f.ext.WebBootEntries())); err != nil {
@@ -857,14 +855,7 @@ func (f *features) start(s *server.Server) error {
 		}
 		return out
 	})
-	if err := f.channels.Start(); err != nil {
-		return err
-	}
-	path, err := control.SocketPath()
-	if err != nil {
-		return err
-	}
-	return f.control.Listen(path)
+	return f.channels.Start()
 }
 
 // startGateway starts the v1.14 TLS gateway in front of the API on port;

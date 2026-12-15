@@ -3,6 +3,7 @@ package tailtransport_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"net"
@@ -24,7 +25,8 @@ import (
 // wiring, separate from the transport-level TLS test. No live daemon involved.
 func TestTailcatBundledCLI(t *testing.T) {
 	exe, seed := os.Getenv("TAILCAT_LOOMD_BINARY"), os.Getenv("TAILCAT_TEST_IDENTITY")
-	if exe == "" || seed == "" {
+	helper := os.Getenv("TAILCAT_HELPER_BINARY")
+	if exe == "" || seed == "" || helper == "" {
 		t.Skip("scripts/test-tailcat.sh fixture")
 	}
 	root := t.TempDir()
@@ -42,7 +44,7 @@ func TestTailcatBundledCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(dir, "identity.json"), data, 0600)
-	if err = os.WriteFile(filepath.Join(root, "config", "loom", "config.json"), []byte(`{"gateway":{"listen":"127.0.0.1:0"}}`), 0600); err != nil {
+	if err = os.WriteFile(filepath.Join(root, "config", "loom", "config.json"), []byte(`{"gateway":{"listen":"[::1]:0"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// Use an available private API port (the gateway itself binds :0).
@@ -175,6 +177,21 @@ func TestTailcatBundledCLI(t *testing.T) {
 	pair, err := gateway.ParseCode(paired.Pair)
 	if err != nil || pair.Host != "dev.example" || pair.Port != code.Port || pair.Fingerprint != code.Fingerprint || paired.Address != code.Address {
 		t.Fatal("pair code mismatch")
+	}
+	// Reach the daemon's IPv6-only TLS gateway through the bundled server helper.
+	forward, ready, err := tailtransport.Start(ctx, helper, tailtransport.Config{Mode: "forward", Address: paired.Address, Port: pair.Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ready.Port)), &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true})
+	forward.Close()
+	if err != nil {
+		t.Fatalf("TLS through Tailcat to the IPv6 gateway: %v", err)
+	}
+	defer conn.Close()
+	if got := gateway.Fingerprint(conn.ConnectionState().PeerCertificates[0].Raw); got != pair.Fingerprint {
+		t.Fatalf("Tailcat reached gateway with unexpected fingerprint %q", got)
 	}
 	out, err = call("tailcat", "status")
 	if err != nil || strings.Contains(out, code.Address) || strings.Contains(out, "argotc1:") {

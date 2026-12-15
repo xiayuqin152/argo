@@ -21,6 +21,7 @@ import (
 	"loom"
 	"loom/internal/auth"
 	"loom/internal/binname"
+	"loom/internal/control"
 	"loom/internal/diag"
 	"loom/internal/install"
 	"loom/internal/logrotate"
@@ -326,12 +327,6 @@ func serve(o serveOptions, token string, supervisor int) error {
 	go feats.drift.Run(driftCtx, 10*time.Second)
 	address := ln.Addr().String()
 	feats.apiAddress.Store(&address)
-	if o.local {
-		if err := publishLocalStatus(o.port, ln.Addr().String(), supervisor); err != nil {
-			return err
-		}
-		defer removeOwnedLocalStatus(os.Getpid(), procid.Start(os.Getpid()))
-	}
 	upgraded := make(chan restartServe, 1)
 	if !o.local {
 		// The TLS gateway and Tailcat are a remote-mode feature. Local mode
@@ -350,6 +345,21 @@ func serve(o serveOptions, token string, supervisor int) error {
 			return err
 		}
 		defer gw.Close()
+	}
+	// Publish the control socket after the mode's handlers are registered, so
+	// a pairing call cannot reach a remote daemon before its gateway is ready.
+	path, err := control.SocketPath()
+	if err != nil {
+		return err
+	}
+	if err := feats.control.Listen(path); err != nil {
+		return err
+	}
+	if o.local {
+		if err := publishLocalStatus(o.port, address, supervisor); err != nil {
+			return err
+		}
+		defer removeOwnedLocalStatus(os.Getpid(), procid.Start(os.Getpid()))
 	}
 	s.WarmSessions()
 	s.StartDependencies()

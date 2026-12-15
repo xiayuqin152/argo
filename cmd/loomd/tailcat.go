@@ -17,25 +17,23 @@ func (f *features) startTailcat(g *gateway.Gateway) error {
 	if err != nil {
 		return err
 	}
-	f.tailcat = tailtransport.New(dir, g.Addr().(*net.TCPAddr).Port)
+	addr := g.Addr().(*net.TCPAddr)
+	f.tailcat = tailtransport.New(dir, addr)
 	f.tailcat.Register(f.control)
 	f.control.Handle("gateway.tailcat.info", func(ctx context.Context, r control.Request) (any, error) {
-		return tailtransport.Code{Host: "127.0.0.1", Port: g.Addr().(*net.TCPAddr).Port, Fingerprint: g.Fingerprint()}, nil
+		return tailtransport.Code{Host: "127.0.0.1", Port: addr.Port, Fingerprint: g.Fingerprint()}, nil
 	})
 	go f.tailcat.StartSaved()
 	return nil
 }
-func tailcatCall(ctx context.Context, action string, out any) error {
-	return control.Call(ctx, "gateway.tailcat", map[string]string{"action": action}, out)
+func tailcatCall(ctx context.Context, call controlCall, action string, out any) error {
+	return call(ctx, "gateway.tailcat", map[string]string{"action": action}, out)
 }
-func tailcatCode(ctx context.Context, info gateway.PairInfo) (string, error) {
-	if err := tailcatCall(ctx, "enable", nil); err != nil {
-		return "", err
-	}
+func tailcatCode(ctx context.Context, call controlCall, info gateway.PairInfo) (string, error) {
 	var a struct {
 		Address string `json:"address"`
 	}
-	if err := tailcatCall(ctx, "address", &a); err != nil {
+	if err := tailcatCall(ctx, call, "address", &a); err != nil {
 		return "", err
 	}
 	c := tailtransport.Code{Address: a.Address, Host: info.Host, Port: info.Port, Fingerprint: info.Fingerprint, Pair: info.Code}
@@ -61,7 +59,10 @@ func tailcatCommand(args []string) error {
 		if err := control.Call(ctx, "gateway.tailcat.info", nil, &info); err != nil {
 			return err
 		}
-		c, err := tailcatCode(ctx, gateway.PairInfo{Host: info.Host, Port: info.Port, Fingerprint: info.Fingerprint})
+		if err := tailcatCall(ctx, control.Call, "enable", nil); err != nil {
+			return err
+		}
+		c, err := tailcatCode(ctx, control.Call, gateway.PairInfo{Host: info.Host, Port: info.Port, Fingerprint: info.Fingerprint})
 		if err != nil {
 			return err
 		}
@@ -69,7 +70,7 @@ func tailcatCommand(args []string) error {
 		return nil
 	}
 	var s tailtransport.Status
-	if err := tailcatCall(ctx, action, &s); err != nil {
+	if err := tailcatCall(ctx, control.Call, action, &s); err != nil {
 		return err
 	}
 	fmt.Printf("Tailcat enabled=%t running=%t\n", s.Enabled, s.Running)

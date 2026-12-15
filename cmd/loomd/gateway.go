@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,7 +90,7 @@ func execServe(exe string, args []string) error {
 }
 
 // ensureServe starts `loomd serve --daemon` with the defaults when no serve
-// runs, so `loomd pair` works on a fresh machine.
+// holds the PID lock. An existing serve may still be starting.
 func ensureServe() error {
 	if serveRunning() {
 		return nil
@@ -105,7 +106,32 @@ func ensureServe() error {
 	return startDaemon(o, token)
 }
 
+type controlCall func(context.Context, string, any, any) error
+
+func waitForPairControl(ctx context.Context, call controlCall, method string, params, out any) error {
+	started := time.Now()
+	for {
+		err := call(ctx, method, params, out)
+		// The PID lock is held before the control socket is bound. A failed
+		// Unix dial can be retried without replaying a pairing request.
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "dial" || op.Net != "unix" ||
+			(!errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED)) || !serveRunning() {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("等待 argo serve 配对就绪：%w", ctx.Err())
+		case <-time.After(startupPollInterval(time.Since(started))):
+		}
+	}
+}
+
 func pairCommand(args []string) error {
+	return pairWithControl(args, control.Call)
+}
+
+func pairWithControl(args []string, call controlCall) error {
 	f := flag.NewFlagSet("argo pair", flag.ContinueOnError)
 	host := f.String("host", "", "address the Mac should dial (default: this machine's address on its default route)")
 	transport := f.String("transport", "direct", "gateway transport: direct or tailcat")
@@ -124,17 +150,20 @@ func pairCommand(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
+	wait := func(ctx context.Context, method string, params, out any) error {
+		return waitForPairControl(ctx, call, method, params, out)
+	}
 	if *transport == "tailcat" {
-		if err := tailcatCall(ctx, "enable", nil); err != nil {
+		if err := tailcatCall(ctx, wait, "enable", nil); err != nil {
 			return err
 		}
 	}
 	var info gateway.PairInfo
-	if err := control.Call(ctx, "gateway.pair", map[string]string{"host": *host}, &info); err != nil {
+	if err := wait(ctx, "gateway.pair", map[string]string{"host": *host}, &info); err != nil {
 		return err
 	}
 	if *transport == "tailcat" {
-		code, err := tailcatCode(ctx, info)
+		code, err := tailcatCode(ctx, call, info)
 		if err != nil {
 			return err
 		}

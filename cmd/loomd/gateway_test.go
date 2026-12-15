@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,13 +16,195 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"loom/internal/control"
 	"loom/internal/gateway"
+	"loom/internal/tailtransport"
 	"loom/internal/testisolate"
 )
+
+func lockPairTestServe(t *testing.T) *os.File {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	lock, err := lockPID(defaultPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	return lock
+}
+
+func pairTestDialError(msg string, cause syscall.Errno) error {
+	return &control.Error{Msg: msg, Code: control.CodeFailed, Err: &net.OpError{Op: "dial", Net: "unix", Err: cause}}
+}
+
+func TestPairWaitsForStartingServe(t *testing.T) {
+	lockPairTestServe(t)
+	var calls int
+	err := pairWithControl([]string{"--no-qr", "--host", "fixture.example"}, func(_ context.Context, method string, params, out any) error {
+		if method != "gateway.pair" || params.(map[string]string)["host"] != "fixture.example" {
+			t.Fatalf("pair request: %q %+v", method, params)
+		}
+		calls++
+		switch calls {
+		case 1:
+			return pairTestDialError("control socket missing", syscall.ENOENT)
+		case 2:
+			return pairTestDialError("control socket refused", syscall.ECONNREFUSED)
+		case 3:
+			*out.(*gateway.PairInfo) = gateway.PairInfo{Host: "fixture.example", Port: 6779, Code: "fixture-code"}
+			return nil
+		default:
+			t.Fatal("pair RPC retried after it succeeded")
+			return nil
+		}
+	})
+	if err != nil || calls != 3 {
+		t.Fatalf("pair with starting serve: calls=%d, err=%v", calls, err)
+	}
+}
+
+func TestPairWaitsBeforeEnablingTailcat(t *testing.T) {
+	lockPairTestServe(t)
+	var calls int
+	want := errors.New("tailcat enable failed")
+	err := pairWithControl([]string{"--transport", "tailcat"}, func(_ context.Context, method string, params, out any) error {
+		if method != "gateway.tailcat" || params.(map[string]string)["action"] != "enable" || out != nil {
+			t.Fatalf("tailcat enable request: %q %+v %v", method, params, out)
+		}
+		calls++
+		if calls == 1 {
+			return pairTestDialError("control socket missing", syscall.ENOENT)
+		}
+		if calls > 2 {
+			t.Fatal("tailcat handler error was retried")
+		}
+		return want
+	})
+	if err != want || calls != 2 {
+		t.Fatalf("tailcat enable with starting serve: calls=%d, err=%v", calls, err)
+	}
+}
+
+func TestPairTailcatEnablesOnceAndKeepsPairingAddress(t *testing.T) {
+	lockPairTestServe(t)
+	want := tailtransport.Code{Address: "fixture-relay", Host: "::1", Port: 4321, Fingerprint: "fixture-pin", Pair: "fixture-code"}
+	var calls []string
+	var err error
+	output := captureStdout(t, func() {
+		err = pairWithControl([]string{"--transport", "tailcat", "--no-qr", "--host", "::1"}, func(_ context.Context, method string, params, out any) error {
+			values := params.(map[string]string)
+			if method == "gateway.pair" {
+				calls = append(calls, method)
+				if values["host"] != want.Host {
+					return fmt.Errorf("requested pairing host %q", values["host"])
+				}
+				*out.(*gateway.PairInfo) = gateway.PairInfo{Host: want.Host, Port: want.Port, Fingerprint: want.Fingerprint, Code: want.Pair}
+				return nil
+			}
+			if method != "gateway.tailcat" {
+				return fmt.Errorf("unexpected method %q", method)
+			}
+			action := values["action"]
+			calls = append(calls, action)
+			switch action {
+			case "enable":
+				if len(calls) == 1 {
+					return pairTestDialError("control socket missing", syscall.ENOENT)
+				}
+				return nil
+			case "address":
+				return json.Unmarshal([]byte(`{"address":"fixture-relay"}`), out)
+			default:
+				return fmt.Errorf("unexpected Tailcat action %q", action)
+			}
+		})
+	})
+	if err != nil || !slices.Equal(calls, []string{"enable", "enable", "gateway.pair", "address"}) {
+		t.Fatalf("pairing RPCs: %v, %v", calls, err)
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if raw, ok := strings.CutPrefix(line, "argotc1:"); ok {
+			data, err := base64.RawURLEncoding.DecodeString(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got tailtransport.Code
+			if err := json.Unmarshal(data, &got); err != nil || got != want {
+				t.Fatalf("pairing code: %+v, %v", got, err)
+			}
+			return
+		}
+	}
+	t.Fatal("Tailcat pairing code was not printed")
+}
+
+func TestPairReturnsPermanentControlErrorsImmediately(t *testing.T) {
+	lockPairTestServe(t)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"permission", pairTestDialError("control permission denied", syscall.EACCES)},
+		{"lost reply", io.ErrUnexpectedEOF},
+		{"RPC error", &control.Error{Msg: "invalid pairing host", Code: control.CodeUsage}},
+		{"local serve", &control.Error{Msg: `未知方法 "gateway.pair"（Argo 版本可能不匹配）`, Code: control.CodeUsage}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			err := pairWithControl(nil, func(context.Context, string, any, any) error {
+				calls++
+				if calls > 1 {
+					t.Fatal("permanent error was retried")
+				}
+				return tc.err
+			})
+			if err != tc.err || calls != 1 {
+				t.Fatalf("pair with permanent error: calls=%d, err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestPairWaitEndsOnCancellation(t *testing.T) {
+	lockPairTestServe(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls int
+	err := waitForPairControl(ctx, func(context.Context, string, any, any) error {
+		calls++
+		if calls > 1 {
+			t.Fatal("control retried after cancellation")
+		}
+		cancel()
+		return pairTestDialError("control socket missing", syscall.ENOENT)
+	}, "gateway.pair", nil, nil)
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled pair: calls=%d, err=%v", calls, err)
+	}
+}
+
+func TestPairWaitEndsWhenServeExits(t *testing.T) {
+	lock := lockPairTestServe(t)
+	var calls int
+	want := pairTestDialError("control socket missing", syscall.ENOENT)
+	err := pairWithControl(nil, func(context.Context, string, any, any) error {
+		calls++
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return want
+	})
+	if err != want || calls != 1 {
+		t.Fatalf("pair after serve exited: calls=%d, err=%v", calls, err)
+	}
+}
 
 // macClient is a fake Mac for the real binary's gateway.
 type macClient struct {

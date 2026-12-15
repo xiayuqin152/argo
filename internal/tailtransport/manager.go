@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -37,7 +38,7 @@ type Status struct {
 type Manager struct {
 	mu        sync.Mutex
 	dir       string
-	port      int
+	config    Config
 	helper    func(string) (string, error)
 	child     *Child
 	address   string
@@ -45,8 +46,18 @@ type Manager struct {
 	closed    bool
 }
 
-func New(dir string, port int) *Manager {
-	return &Manager{dir: filepath.Join(dir, "tailcat"), port: port, helper: Helper}
+func New(dir string, gatewayAddr *net.TCPAddr) *Manager {
+	dir = filepath.Join(dir, "tailcat")
+	return &Manager{
+		dir: dir,
+		config: Config{
+			Mode:         "serve",
+			Port:         gatewayAddr.Port,
+			KeyFile:      filepath.Join(dir, "identity.json"),
+			IPv6Loopback: gatewayAddr.IP.Equal(net.IPv6loopback),
+		},
+		helper: Helper,
+	}
 }
 func (m *Manager) StartSaved() {
 	m.mu.Lock()
@@ -77,7 +88,7 @@ func (m *Manager) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	child, r, err := Start(ctx, exe, Config{Mode: "serve", Port: m.port, KeyFile: filepath.Join(m.dir, "identity.json")})
+	child, r, err := Start(ctx, exe, m.config)
 	if err != nil {
 		return err
 	}

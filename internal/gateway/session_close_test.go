@@ -3,13 +3,187 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"loom/internal/control"
 )
+
+func newControlGateway(t *testing.T) (*Gateway, Device) {
+	t.Helper()
+	g, err := New(Options{Dir: t.TempDir(), API: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { g.Close() })
+	dev, _, err := g.devices.Add("Mac", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g, dev
+}
+
+type controlPipe struct {
+	net.Conn
+	device string
+	frames *json.Decoder
+	done   chan struct{}
+}
+
+// net.Pipe blocks the hello write until the test reads it, so a reconnect
+// can fail or be overtaken after its ack without racing a timer.
+func startControlPipe(t *testing.T, g *Gateway, dev Device) *controlPipe {
+	t.Helper()
+	server, mac := net.Pipe()
+	p := &controlPipe{Conn: mac, device: dev.ID, frames: json.NewDecoder(mac), done: make(chan struct{})}
+	go func() {
+		defer close(p.done)
+		g.handleControl(&stream{Conn: server, g: g, device: dev.ID}, dev)
+	}()
+	t.Cleanup(p.disconnect)
+	mac.SetDeadline(time.Now().Add(5 * time.Second))
+	readPipeAck(t, p.frames)
+	return p
+}
+
+func readPipeAck(t *testing.T, frames *json.Decoder) {
+	t.Helper()
+	var ack struct{ OK bool }
+	if err := frames.Decode(&ack); err != nil || !ack.OK {
+		t.Fatalf("stream ack: %+v %v", ack, err)
+	}
+}
+
+func (p *controlPipe) disconnect() {
+	p.Close()
+	<-p.done
+}
+
+func (p *controlPipe) read(t *testing.T, want string) controlMsg {
+	t.Helper()
+	var msg controlMsg
+	if err := p.frames.Decode(&msg); err != nil || msg.Type != want {
+		t.Fatalf("expected %s, got %+v %v", want, msg, err)
+	}
+	return msg
+}
+
+func TestControlReconnectDoesNotRestoreSilentStream(t *testing.T) {
+	g, dev := newControlGateway(t)
+	old := startControlPipe(t, g, dev)
+	old.read(t, "hello")
+	go io.Copy(io.Discard, old) // writes still succeed, but the Mac never answers
+	next := startControlPipe(t, g, dev)
+	next.read(t, "hello")
+	next.disconnect()
+
+	if _, connected := g.Connected(); connected {
+		t.Error("Connected restored the silent control")
+	}
+	views, err := g.DeviceViews()
+	if err != nil || len(views) != 1 || views[0].Connected {
+		t.Errorf("DeviceViews: want one offline device, got %+v %v", views, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := g.OpenReverse(ctx, "adb"); control.ExitCode(err) != control.CodeDisconnected {
+		t.Errorf("OpenReverse: want disconnected, got %v", err)
+	}
+}
+
+func TestControlReconnectHandshakeOrder(t *testing.T) {
+	g, dev := newControlGateway(t)
+	first := startControlPipe(t, g, dev)
+	first.read(t, "hello")
+	startControlPipe(t, g, dev).disconnect() // ack succeeded but hello failed
+	if _, ok := g.Connected(); !ok {
+		t.Fatal("failed handshake displaced a working control")
+	}
+
+	slow := startControlPipe(t, g, dev)
+	last := startControlPipe(t, g, dev)
+	last.read(t, "hello")
+	if err := json.NewEncoder(last).Encode(controlMsg{Type: "ping", T: 1}); err != nil {
+		t.Fatal(err)
+	}
+	last.read(t, "pong") // the newer handshake has finished on the gateway
+	slow.read(t, "hello")
+	slow.disconnect()
+	first.disconnect()
+	if _, ok := g.Connected(); !ok {
+		t.Fatal("late handshake or cleanup displaced the newer control")
+	}
+}
+
+func TestControlReconnectKeepsParallelChannelsAndOtherDevice(t *testing.T) {
+	g, dev := newControlGateway(t)
+	other, _, err := g.devices.Add("Other Mac", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := startControlPipe(t, g, other)
+	backup.read(t, "hello")
+	old := startControlPipe(t, g, dev)
+	old.read(t, "hello")
+
+	type request struct {
+		device, id string
+		read       <-chan error
+	}
+	open := func(ctl *controlPipe) request {
+		t.Helper()
+		read := make(chan error, 1)
+		go func() {
+			c, err := g.OpenReverse(t.Context(), "adb")
+			if err == nil {
+				defer c.Close()
+				_, err = io.CopyN(io.Discard, c, 1)
+			}
+			read <- err
+		}()
+		return request{ctl.device, ctl.read(t, "open").Stream, read}
+	}
+	attach := func(r request) func() {
+		t.Helper()
+		server, mac := net.Pipe()
+		t.Cleanup(func() { mac.Close() })
+		mac.SetDeadline(time.Now().Add(5 * time.Second))
+		go g.handleAttach(&stream{Conn: server, device: r.device, g: g}, r.id)
+		readPipeAck(t, json.NewDecoder(mac))
+		return func() {
+			t.Helper()
+			if _, err := mac.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-r.read; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Two windows share the same channel. One is already attached, and the
+	// other opens before the reconnect but attaches afterwards.
+	checkOld := attach(open(old))
+	pending := open(old)
+	next := startControlPipe(t, g, dev)
+	next.read(t, "hello")
+	checkNew := attach(open(next))
+	checkPending := attach(pending)
+	checkNew()
+	next.disconnect()
+	if info, ok := g.Connected(); !ok || info.Device != other.ID {
+		t.Fatalf("expected the other Mac after disconnect, got %+v %v", info, ok)
+	}
+	checkOther := attach(open(backup))
+	checkOld()
+	checkPending()
+	checkOther()
+}
 
 func awaitControlClosed(t *testing.T, e *env, device, reason string) string {
 	t.Helper()
