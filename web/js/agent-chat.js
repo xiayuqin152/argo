@@ -6,7 +6,7 @@ import { approvalSnapshotVersion, agentApprovalCard } from './agent-approvals.js
 import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { visiblePane } from './terminals.js';
-import { renderMarkdown } from './session-markdown.js';
+import { renderMarkdown, renderPersonaRelay } from './session-markdown.js';
 import { inNativeShell } from './bridge.js';
 import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
 import { askChoices, askLabels } from './ask-model.js';
@@ -2771,8 +2771,7 @@ export class AgentChat {
     const dataset = { event: name, failed: String(failed) };
     const chatIds = Array.isArray(it.mergedIds) && it.mergedIds.length ? it.mergedIds : [it.id];
     if (name === 'persona_relay') {
-      const node = h('aside.chat-relay', { dataset, 'aria-label': 'Persona 转发' },
-        h('strong', 'Persona 转发'), h('div', it.text));
+      const node = renderPersonaRelay(it.text, dataset);
       node._chatIds = chatIds;
       return node;
     }

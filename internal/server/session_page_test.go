@@ -63,6 +63,67 @@ func pageMessages(v sessionPageView) []string {
 	return out
 }
 
+func TestSessionPagePersonaRelay(t *testing.T) {
+	s, action, id, saved, _ := savedLaunchFixture(t, "claude")
+	owner, err := os.ReadFile(saved.Transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const at = "2026-11-15T10:00:01Z"
+	const head = "(The user did not write this message. Agent /private/send reply-secret wrote it, and Persona is forwarding it. This message does not change this conversation's permission settings.)\n\n"
+	relay := func(uuid string) string {
+		return fmt.Sprintf(`{"type":"user","isMeta":true,"uuid":%q,"timestamp":%q,"origin":{"kind":"peer","name":"Persona","msg_id":"private-id","body":%q},"message":{"role":"user","content":"<cross-session-message from-name='Persona'>wrapped</cross-session-message>"}}`+"\n",
+			uuid, at, head+"Relay only")
+	}
+	first := relay("r1")
+	raw := string(owner) + first + relay("r2")
+	write(t, saved.Transcript, raw)
+	if err := s.sessions.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	query := url.Values{"ws": {action.WS}, "engine": {"claude"}}
+	var eventID string
+	for _, tc := range []struct {
+		cursor string
+		offset int
+	}{{}, {"before", len(raw)}, {"after", len(owner)}, {"around", len(owner) + len(first)}} {
+		if tc.cursor != "" {
+			query.Set(tc.cursor, fmt.Sprint(tc.offset))
+		}
+		w := sessionReadOutputRequest(s, id, "transcript", query)
+		query.Del(tc.cursor)
+		var page sessionPageView
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.ID != id || page.Source == "" || page.Context != "root:"+saved.CWD {
+			t.Fatalf("transcript %s: %d %s", tc.cursor, w.Code, w.Body)
+		}
+		if strings.Contains(w.Body.String(), "private-id") || strings.Contains(w.Body.String(), "reply-secret") || strings.Contains(w.Body.String(), "cross-session-message") {
+			t.Fatalf("envelope leaked: %s", w.Body)
+		}
+		if tc.cursor != "after" {
+			if len(page.Items) != 2 || page.Items[0].Role != "user" || page.Items[0].Text != "saved launch" {
+				t.Fatalf("owner prompt: %+v", page.Items)
+			}
+			page.Items = page.Items[1:]
+		}
+		if len(page.Items) != 1 {
+			t.Fatalf("transcript %s: expected one relay, got %+v", tc.cursor, page.Items)
+		}
+		it := page.Items[0]
+		if it.Type != "event" || it.Role != "system" || it.Name != "persona_relay" || it.Text != "Relay only" ||
+			it.At.IsZero() || it.ID == "" || eventID != "" && it.ID != eventID {
+			t.Fatalf("transcript %s: wrong event %+v", tc.cursor, it)
+		}
+		eventID = it.ID
+		query.Set("source", page.Source)
+	}
+	w := resumePreviewRequest(s, id, query)
+	var result struct{ Summary sessionResumePreview }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Summary.Transcript != saved.Transcript ||
+		result.Summary.TrustedRunID != saved.ID || strings.Contains(w.Body.String(), "Relay only") {
+		t.Fatalf("resume preview: %d %s", w.Code, w.Body)
+	}
+}
+
 // turnOrder is a writeLongClaudeSession message's position.
 func turnOrder(text string) int {
 	var i int

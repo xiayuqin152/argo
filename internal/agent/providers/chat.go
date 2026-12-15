@@ -51,6 +51,10 @@ type ChatItem struct {
 	PersonaStop bool `json:"-"`
 }
 
+func (it *ChatItem) IsPersonaRelay() bool {
+	return it.Type == "event" && it.Name == PersonaRelay
+}
+
 func ChatRecordWanted(engine string, prefix []byte) bool {
 	// The ordinary history reader deliberately omits tool output. Chat needs
 	// results, but retains its size and scan budgets before JSON decoding.
@@ -686,9 +690,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		role := str(o["type"])
 		if (role == "user" && ClaudePeerOrigin(o)) || ClaudeAttachmentPeerOrigin(o) {
 			d := claudePersonaDelivery(o)
-			id := firstNonEmpty(claudePromptID(o), str(nested(o, "message", "id")))
+			id := d.displayID(o)
 			if d.relay {
-				add(id, "event", "system", d.text, "persona_relay", "", "", nil)
+				add(id, "event", "system", d.text, PersonaRelay, "", "", nil)
 			} else {
 				add(id, "message", "user", d.text, "", "", "", nil)
 				if d.stop {

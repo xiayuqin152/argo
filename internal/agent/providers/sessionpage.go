@@ -340,7 +340,8 @@ var (
 	}
 )
 
-// SessionRecord returns the messages and tool steps one native record adds.
+// SessionRecord returns one native record's read-only history, including
+// PersonaRelay events which are never prompts or part of an export.
 // Harness-injected user text (reminders, slash-command envelopes, injected
 // AGENTS.md) is not a message the user wrote and is dropped.
 func SessionRecord(engine string, record map[string]any) (entries, steps []model.Entry) {
@@ -395,7 +396,7 @@ func (r *SessionReader) Record(record map[string]any) (entries, steps []model.En
 	return r.record(record, true)
 }
 
-func (r *SessionReader) record(record map[string]any, wantCommands bool) (entries, steps []model.Entry, results []model.ToolResult, commands map[string]string) {
+func (r *SessionReader) record(record map[string]any, exporting bool) (entries, steps []model.Entry, results []model.ToolResult, commands map[string]string) {
 	o := obj(record)
 	var a model.Agent
 	persona := false
@@ -404,7 +405,14 @@ func (r *SessionReader) record(record map[string]any, wantCommands bool) (entrie
 		side, _ := o["isSidechain"].(bool)
 		meta, _ := o["isMeta"].(bool)
 		summary, _ := o["isCompactSummary"].(bool)
-		_, _, persona = claudePersonaDelivery(o).owner()
+		d := claudePersonaDelivery(o)
+		if d.relay {
+			if !exporting {
+				entries = model.AddEntry(nil, model.Entry{Time: claudeRecordTime(o), Role: PersonaRelay, Text: d.text, NativeID: d.displayID(o)})
+			}
+			return entries, nil, nil, nil
+		}
+		_, _, persona = d.owner()
 		if side || summary || (meta && !persona) {
 			return nil, nil, nil, nil
 		}
@@ -434,7 +442,7 @@ func (r *SessionReader) record(record map[string]any, wantCommands bool) (entrie
 		}
 		entries = append(entries, e)
 	}
-	if wantCommands && len(a.Steps) > 0 {
+	if exporting && len(a.Steps) > 0 {
 		commands = r.recordCommands(o)
 	}
 	return entries, a.Steps, a.Results, commands

@@ -132,7 +132,8 @@ func (p Page) Entries() (entries, steps []model.Entry) {
 	for _, r := range p.Records {
 		var recordUserIDs []string
 		for _, e := range r.Entries {
-			if e.NativeID != "" {
+			// Relays were deduplicated by delivery, independent of body text.
+			if e.NativeID != "" && e.Role != providers.PersonaRelay {
 				if e.Role == "user" {
 					if seenUserRecord[e.NativeID] {
 						continue
@@ -155,20 +156,34 @@ func (p Page) Entries() (entries, steps []model.Entry) {
 	return entries, steps
 }
 
-func (p *Page) dedupChatUserPrompts() {
-	p.dedupChatUserPromptsAt(-1)
+func (r *PageRecord) historyRelay() bool {
+	return len(r.Entries) == 1 && r.Entries[0].Role == providers.PersonaRelay
 }
 
-func (p *Page) dedupChatUserPromptsAt(preserveOffset int64) {
-	if !p.chat || len(p.Records) < 2 {
+func (r *PageRecord) relayID() string {
+	if r.historyRelay() {
+		return r.Entries[0].NativeID
+	}
+	if len(r.Chat) == 1 && r.Chat[0].IsPersonaRelay() {
+		return r.Chat[0].ID
+	}
+	return ""
+}
+
+// Keep the first copy in transcript order, except when seeking to a specific
+// copy. A relay can share a native ID with a prompt without being that prompt.
+func (p *Page) dedupDeliveriesAt(preserveOffset int64) {
+	if len(p.Records) < 2 {
 		return
 	}
 	var targetIDs map[string]bool
+	var targetRelay string
 	if preserveOffset >= 0 {
 		for _, rec := range p.Records {
 			if rec.Offset != preserveOffset {
 				continue
 			}
+			targetRelay = rec.relayID()
 			for _, it := range rec.Chat {
 				if base := chatUserPromptBaseID(it); base != "" {
 					if targetIDs == nil {
@@ -181,8 +196,19 @@ func (p *Page) dedupChatUserPromptsAt(preserveOffset int64) {
 		}
 	}
 	seen := map[string]bool{}
+	relays := map[string]bool{}
 	out := p.Records[:0]
 	for _, rec := range p.Records {
+		if id := rec.relayID(); id != "" {
+			if relays[id] || id == targetRelay && rec.Offset != preserveOffset {
+				continue
+			}
+			relays[id] = true
+		}
+		if !p.chat {
+			out = append(out, rec)
+			continue
+		}
 		var recordIDs []string
 		kept := rec.Chat[:0]
 		for _, it := range rec.Chat {
@@ -211,6 +237,14 @@ func chatUserPromptBaseID(it providers.ChatItem) string {
 	}
 	base, _, _ := strings.Cut(it.ID, ":")
 	return base
+}
+
+// Keep the native block suffix when a record has no ID of its own.
+func recordItemID(id string, offset int64) string {
+	if id == "" || strings.HasPrefix(id, ":") {
+		return fmt.Sprintf("record:%d:%s", offset, id)
+	}
+	return id
 }
 
 // ReadPage reads the page that ends at before (0: the end of the file),
@@ -244,7 +278,7 @@ func readPageBudget(ctx context.Context, engine, path string, before int64, mess
 	if err := readBackward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}
-	p.dedupChatUserPrompts()
+	p.dedupDeliveriesAt(-1)
 	return p, nil
 }
 
@@ -271,7 +305,7 @@ func readPageAfterBudget(ctx context.Context, engine, path string, after int64, 
 	if err := readForward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}
-	p.dedupChatUserPrompts()
+	p.dedupDeliveriesAt(-1)
 	return p, nil
 }
 
@@ -303,7 +337,7 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 		return Page{}, err
 	}
 	if offset == before.Size {
-		before.dedupChatUserPrompts()
+		before.dedupDeliveriesAt(-1)
 		return before, nil
 	}
 	after := Page{Start: offset, End: offset, Size: size, chat: chat, scanLimit: pageScanBytes}
@@ -315,7 +349,7 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 	before.Size = after.Size
 	before.Skipped += after.Skipped
 	before.SkippedEnd = max(before.SkippedEnd, after.SkippedEnd)
-	before.dedupChatUserPromptsAt(offset)
+	before.dedupDeliveriesAt(offset)
 	return before, nil
 }
 
@@ -471,9 +505,7 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 			return PageRecord{}, false, nil
 		}
 		for i := range items {
-			if items[i].ID == "" || strings.HasPrefix(items[i].ID, ":") {
-				items[i].ID = fmt.Sprintf("record:%d:%s", start, items[i].ID)
-			}
+			items[i].ID = recordItemID(items[i].ID, start)
 			items[i].Offset = start
 		}
 		return PageRecord{Offset: start, Chat: items}, true, nil
@@ -484,6 +516,9 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 	}
 	for i := range entries {
 		entries[i].Images = nil // image data stays in the transcript
+		if entries[i].Role == providers.PersonaRelay {
+			entries[i].NativeID = recordItemID(entries[i].NativeID, start)
+		}
 	}
 	return PageRecord{Offset: start, Entries: entries, Steps: steps}, true, nil
 }
@@ -598,14 +633,21 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 	return rec, ok, nil
 }
 
-func chatMessageCount(items []providers.ChatItem) int {
-	n := 0
-	for _, it := range items {
-		if it.Type == "message" {
-			n++
+func (r *PageRecord) counts() (messages, steps int) {
+	if len(r.Chat) > 0 {
+		for _, it := range r.Chat {
+			if it.Type == "message" {
+				messages++
+			}
 		}
+		return messages, len(r.Chat)
 	}
-	return n
+	// An event consumes the auxiliary record budget, not a message slot.
+	// In particular it must not displace the first prompt in session details.
+	if r.historyRelay() {
+		return 0, 1
+	}
+	return len(r.Entries), len(r.Steps)
 }
 
 func pageFull(found, steps, messages int, scanned, budget int64) bool {
@@ -644,13 +686,9 @@ func readBackwardBuf(ctx context.Context, f *os.File, engine string, p *Page, me
 		}
 		if ok {
 			rev = append(rev, r)
-			if p.chat {
-				found += chatMessageCount(r.Chat)
-				steps += len(r.Chat)
-			} else {
-				found += len(r.Entries)
-				steps += len(r.Steps)
-			}
+			m, s := r.counts()
+			found += m
+			steps += s
 		}
 		end = start
 		return nil
@@ -783,13 +821,9 @@ func readForwardReader(ctx context.Context, f *os.File, engine string, p *Page, 
 		}
 		if ok {
 			p.Records = append(p.Records, rec)
-			if p.chat {
-				found += chatMessageCount(rec.Chat)
-				steps += len(rec.Chat)
-			} else {
-				found += len(rec.Entries)
-				steps += len(rec.Steps)
-			}
+			m, s := rec.counts()
+			found += m
+			steps += s
 		}
 		p.End += n
 	}

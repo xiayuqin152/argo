@@ -8,6 +8,12 @@ import { chatSourceFile } from './chat-source-links-model.js';
 import { viewImage } from './images.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 
+// Relay bodies are plain text, including any quoted Markdown or links.
+export function renderPersonaRelay(text, dataset) {
+  return h('aside.chat-relay', { dataset, 'aria-label': 'Persona 转发' },
+    h('strong', 'Persona 转发'), h('div', text));
+}
+
 const safeImgURL = (url) => typeof url === 'string' && (url.startsWith('/api/') || url.startsWith('blob:'));
 
 function markdownImageNode(n, options) {

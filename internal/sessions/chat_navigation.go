@@ -149,8 +149,9 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 			switch engine {
 			case "claude":
 				items = decodeUserTurnClaude(line)
-				if len(items) == 1 && items[0].PersonaStop {
-					// Keep the Stop acknowledgement separate from the preceding answer.
+				if len(items) == 1 && (items[0].PersonaStop || items[0].IsPersonaRelay()) {
+					// Neither an answer to a relay nor a Stop acknowledgement
+					// belongs to the preceding owner prompt.
 					pendingAnswer = ""
 					return nil
 				}
@@ -164,7 +165,7 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 				}
 				if base != "" {
 					if idx, dup := seenIdx[base]; dup {
-						// Earlier record wins on duplicate native ID (matches Page.dedupChatUserPrompts).
+						// Earlier record wins on duplicate native ID (matches Page.dedupDeliveriesAt).
 						// Preserve the later duplicate's captured final answer; only consume
 						// pendingAnswer when the later duplicate had no reply after it.
 						if rev[idx].Answer != "" {
@@ -275,9 +276,7 @@ func decodeUserTurnRecord(rawItems []providers.ChatItem, start int64, line []byt
 		if it.Type != "message" || it.Role != "user" {
 			continue
 		}
-		if it.ID == "" || strings.HasPrefix(it.ID, ":") {
-			it.ID = fmt.Sprintf("record:%d:%s", start, it.ID)
-		}
+		it.ID = recordItemID(it.ID, start)
 		it.Offset = start
 		items = append(items, it)
 	}
@@ -347,17 +346,14 @@ func decodeUserTurnClaude(line []byte) []providers.ChatItem {
 	if r.IsSidechain || r.IsCompactSummary {
 		return nil
 	}
-	if r.Type == "attachment" {
-		return navMessageItems("claude", line)
+	if r.Type == "attachment" || r.Type == "user" && r.Origin.Kind == "peer" {
+		return claudeChatItems(line)
 	}
 	if r.Type != "user" {
 		return nil
 	}
 	if r.Origin.Kind == "task-notification" && r.PromptSource == "system" && r.TurnOrigin == "task_notification" {
 		return nil
-	}
-	if r.Origin.Kind == "peer" {
-		return navMessageItems("claude", line)
 	}
 	if r.IsMeta {
 		return nil
@@ -837,7 +833,7 @@ func readChatNavigation(ctx context.Context, engine, path string, at int64, forw
 		if err != nil {
 			return Page{}, nil, err
 		}
-		page.dedupChatUserPrompts()
+		page.dedupDeliveriesAt(-1)
 		span.Size = page.Size
 		span.Skipped += page.Skipped
 		span.SkippedEnd = max(span.SkippedEnd, page.SkippedEnd)
@@ -1057,9 +1053,7 @@ func decodeNavPageRecord(engine, wantRole string, start int64, line []byte) (Pag
 		return PageRecord{}, false, nil
 	}
 	for i := range items {
-		if items[i].ID == "" || strings.HasPrefix(items[i].ID, ":") {
-			items[i].ID = fmt.Sprintf("record:%d:%s", start, items[i].ID)
-		}
+		items[i].ID = recordItemID(items[i].ID, start)
 		items[i].Offset = start
 	}
 	return PageRecord{Offset: start, Chat: items}, true, nil
@@ -1077,7 +1071,7 @@ func decodeNavClaude(wantRole string, line []byte) []providers.ChatItem {
 		if wantRole == "assistant" {
 			return nil
 		}
-		return navMessageItems("claude", line)
+		return filterNavMessages(claudeChatItems(line))
 	}
 	if r.Type != "user" && r.Type != "assistant" {
 		return nil
@@ -1089,7 +1083,7 @@ func decodeNavClaude(wantRole string, line []byte) []providers.ChatItem {
 		return nil
 	}
 	if r.Type == "user" && r.Origin.Kind == "peer" {
-		return navMessageItems("claude", line)
+		return filterNavMessages(claudeChatItems(line))
 	}
 	if r.IsMeta {
 		return nil
@@ -1266,12 +1260,12 @@ func decodeNavCodex(wantRole string, line []byte) []providers.ChatItem {
 	return filterNavMessages(providers.ChatRecord("codex", tiny))
 }
 
-func navMessageItems(engine string, line []byte) []providers.ChatItem {
+func claudeChatItems(line []byte) []providers.ChatItem {
 	var o map[string]any
 	if json.Unmarshal(line, &o) != nil {
 		return nil
 	}
-	return filterNavMessages(providers.ChatRecord(engine, o))
+	return providers.ChatRecord("claude", o)
 }
 
 func filterNavMessages(items []providers.ChatItem) []providers.ChatItem {

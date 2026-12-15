@@ -1618,10 +1618,11 @@ func summarize(v teamView) agentCard {
 	return s
 }
 
-// processItem is one block of a member's record: a message, or the actions
-// between two messages.
+// processItem is a message, a read-only event, or a block of actions.
 type processItem struct {
-	Type   string        `json:"type"` // "message" or "steps"
+	Type   string        `json:"type"` // "message", "event" or "steps"
+	Name   string        `json:"name,omitempty"`
+	ID     string        `json:"id,omitempty"`
 	At     time.Time     `json:"at,omitempty"`
 	Role   string        `json:"role,omitempty"`
 	Label  string        `json:"label,omitempty"`
@@ -1765,6 +1766,10 @@ func process(a model.Agent, dispatch string) []processItem {
 	}
 	for _, e := range a.Entries {
 		flush(&e.Time)
+		if e.Role == providers.PersonaRelay {
+			items = append(items, processItem{Type: "event", Name: e.Role, ID: e.NativeID, At: e.Time, Role: "system", Text: e.Text})
+			continue
+		}
 		if dispatch != "" {
 			entryLine := model.OneLine(e.Text)
 			if entryLine == dispatchLine || e.Role == "user" && strings.Contains(entryLine, dispatchLine) {

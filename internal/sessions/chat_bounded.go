@@ -359,7 +359,25 @@ func (p BoundedChatPage) finish(items []BoundedChatItem, forward bool, encodedBy
 	if !forward {
 		slices.Reverse(items)
 	}
-	p.Items = items
+	// Deduplicate in transcript order after sizing, leaving native block
+	// cursors and the scanned span intact in either direction.
+	relays := map[string]bool{}
+	n := 0
+	for i := range items {
+		item := &items[i]
+		if item.IsPersonaRelay() && !slices.Contains(item.TruncatedFields, "id") {
+			if relays[item.ID] {
+				continue
+			}
+			relays[item.ID] = true
+		}
+		if n != i {
+			items[n] = *item
+		}
+		n++
+	}
+	clear(items[n:])
+	p.Items = items[:n]
 	if encodedBytes > BoundedChatBytes {
 		return BoundedChatPage{}, errChatIdentityTooLarge
 	}
@@ -762,9 +780,7 @@ func (r *boundedChatRecord) item(ctx context.Context, offset int64, index int) (
 			item.Cwd = r.shared.Cwd
 		}
 	}
-	if item.ID == "" || strings.HasPrefix(item.ID, ":") {
-		item.ID = fmt.Sprintf("record:%d:%s", offset, item.ID)
-	}
+	item.ID = recordItemID(item.ID, offset)
 	item.Offset = offset
 	return item, ctx.Err()
 }

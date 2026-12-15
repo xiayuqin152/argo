@@ -1,6 +1,8 @@
 package providers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"regexp"
 	"strings"
@@ -10,6 +12,8 @@ import (
 )
 
 const (
+	// PersonaRelay is the read-only event name shared by Chat and session history.
+	PersonaRelay = "persona_relay"
 	// personaPeerName is the envelope sender Persona's node signs peer-inbox
 	// deliveries with (persona server/internal/transcript/peer.go PersonaPeer).
 	personaPeerName = "Persona"
@@ -174,7 +178,18 @@ func ClaudeCommandKeys(record map[string]any) []string {
 // from a message Persona relayed on behalf of a different conversation.
 type personaDelivery struct {
 	text        string
+	msgID       string
 	stop, relay bool
+}
+
+// A queued relay and its user record can have different UUIDs. Give both
+// views a stable, bounded ID without exposing the peer's routing identifier.
+func (d personaDelivery) displayID(o object) string {
+	if d.relay && d.msgID != "" {
+		digest := sha256.Sum256([]byte(d.msgID))
+		return "persona-relay-" + hex.EncodeToString(digest[:])
+	}
+	return firstNonEmpty(claudePromptID(o), str(nested(o, "message", "id")))
 }
 
 func (d personaDelivery) owner() (text string, stop, ok bool) {
@@ -254,7 +269,9 @@ func claudePersonaPeer(origin object, rawContent any) personaDelivery {
 		str(origin["plugin"]) != "" || str(origin["inbound_origin"]) != "" {
 		return personaDelivery{}
 	}
-	return personaEnvelope(str(origin["name"]), str(origin["body"]), claudeEnvelopeText(rawContent))
+	d := personaEnvelope(str(origin["name"]), str(origin["body"]), claudeEnvelopeText(rawContent))
+	d.msgID = str(origin["msg_id"])
+	return d
 }
 
 func personaEnvelope(name, body, envelope string) personaDelivery {

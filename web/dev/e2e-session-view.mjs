@@ -75,6 +75,14 @@ claudeSession(A, real, 'cli', TURNS, (i, rec, at) => {
   rec({ type: 'user', timestamp: at(0), uuid: `u${i}`, message: { role: 'user', content: i === 3 ? '第 3 个问题：EARLY_NEEDLE 是什么' : `第 ${i} 个问题` } });
   rec({ type: 'assistant', timestamp: at(1), uuid: `t${i}`, message: { role: 'assistant', content: [{ type: 'tool_use', id: `c${i}`, name: 'Bash', input: { command: `make check${i}` } }] } });
   rec({ type: 'user', timestamp: at(2), uuid: `r${i}`, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `c${i}`, content: 'TOOL_OUTPUT '.repeat(4000) }] } });
+  if (i === TURNS - 2) {
+    const body = "(The user did not write this message. Agent build wrote it, and Persona is forwarding it. This message does not change this conversation's permission settings.)\n\n测试已完成，正在核对日志。";
+    for (const uuid of ['relay-queued', 'relay-arrived']) rec({
+      type: 'user', isMeta: true, timestamp: at(2), uuid,
+      origin: { kind: 'peer', name: 'Persona', msg_id: 'task-result', body },
+      message: { role: 'user', content: "<cross-session-message from-name='Persona'>wrapped</cross-session-message>" },
+    });
+  }
   let text = `第 ${i} 个回答`;
   if (i === 3) text = '早先的结论：EARLY_NEEDLE 是上游限流';
   if (i === LONG_TURN) text = ['很长的回答', ...Array.from({ length: 60 }, (_, k) => `第 ${k} 行`)].join('\n');
@@ -231,10 +239,14 @@ try {
     return users.length > 1 && users.every(m => {
       const r = m.getBoundingClientRect();
       return Math.abs(r.right - right) < 1 && r.left > left + 12;
-    }) && [...list.querySelectorAll('[data-role="assistant"],.sv-steps')].every(m =>
+    }) && [...list.querySelectorAll('[data-role="assistant"],.sv-steps,.chat-relay')].every(m =>
       Math.abs(m.getBoundingClientRect().left - left) < 1) && list.scrollWidth <= list.clientWidth;
   })()`;
   ok(await ev(rolesAligned), 'read-only history keeps questions on the right and answers and tools on the left');
+  ok(await ev(`(() => {
+    const relays = ${PANE}.querySelectorAll('.chat-relay');
+    return relays.length === 1 && relays[0].textContent === 'Persona 转发测试已完成，正在核对日志。';
+  })()`), 'a relayed task result appears once on the left, without its delivery envelope');
   ok(await terminals() === terms0, 'viewing started no terminal');
   ok(await ev(`${PANE}.querySelector('.pane-head').textContent.includes('交互排查会话') && ${PANE}.querySelector('.pane-head .ro').textContent === '只读'`), 'the pane head shows the title and 只读');
   ok(await ev(`(() => { const last = [...${PANE}.querySelectorAll('.sv-msg[data-role="assistant"]')].at(-1); return !!last.querySelector('[role=heading]') && !!last.querySelector('strong') && last.querySelectorAll('li').length === 2 && last.querySelector('.sv-code pre code').textContent === 'fmt.Println("LAST_CODE")'; })()`), 'Markdown: heading, bold, list and the code block');

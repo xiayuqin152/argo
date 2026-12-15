@@ -8,7 +8,7 @@ import { api } from './api.js';
 import { app } from './state.js';
 import { toast, toastError, confirmDialog } from './ui.js';
 import { registerPaneType, addPane, revealPane, notePaneFocus, allPanes, closePane, visiblePane } from './terminals.js';
-import { renderMarkdown } from './session-markdown.js';
+import { renderMarkdown, renderPersonaRelay } from './session-markdown.js';
 export { renderMarkdown } from './session-markdown.js';
 import { createPaneCloseButton } from './pane-close.js';
 import { inNativeShell } from './bridge.js';
@@ -169,8 +169,8 @@ class SessionPane {
       const page = await api.sessionTranscript(this.sid, this.query(jump ? { around: jump.match.offset } : {}));
       if (this.disposed || seq !== this.seq) return;
       this.apply(page);
-      this.listEl.textContent = '';
-      this.listEl.append(...page.items.map((it) => this.itemNode(it)));
+      this.relayIds = new Set();
+      this.listEl.replaceChildren(...page.items.map((it) => this.itemNode(it)));
       this.edges();
       this.stEl.textContent = '';
       // Layout first: scrolling needs the rendered heights.
@@ -260,7 +260,10 @@ class SessionPane {
     try {
       const page = await api.sessionTranscript(this.sid, this.query(dir === 'before' ? { before: this.start } : { after: this.end }));
       if (this.disposed || seq !== this.seq) return;
-      const nodes = page.items.map((it) => this.itemNode(it));
+      // The CLI can write the queued copy and delivery in different pages.
+      // Only the relay's delivery ID is shared. Keep identical owner prompts.
+      const nodes = page.items.filter(it => !(it.type === 'event' && it.name === 'persona_relay' && this.relayIds.has(it.id)))
+        .map(it => this.itemNode(it));
       if (dir === 'before') {
         const from = this.body.scrollHeight - this.body.scrollTop;
         this.listEl.prepend(...nodes);
@@ -302,6 +305,10 @@ class SessionPane {
   }
 
   itemNode(it) {
+    if (it.type === 'event' && it.name === 'persona_relay') {
+      if (it.id) this.relayIds.add(it.id);
+      return renderPersonaRelay(it.text, { event: it.name });
+    }
     if (it.type === 'steps') {
       const steps = it.steps || [];
       return h('details.sv-steps',
