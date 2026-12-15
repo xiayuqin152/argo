@@ -1093,6 +1093,12 @@ func TestFirstObservationAfterStartIsNotResent(t *testing.T) {
 	h.s.HandleAgentState("ws1", "run1", "waiting", h.now().Add(-time.Hour))
 	// Same for a run that was already in error.
 	h.s.HandleAgentState("ws1", "run2", "error", h.now().Add(-time.Hour))
+	// Restore can replay the prompt first and the failed runtime a poll later.
+	h.s.HandleAgentState("ws1", "restored", "working", h.now().Add(-2*time.Hour))
+	h.s.HandleAgentState("ws1", "restored", "error", h.now().Add(-time.Hour))
+	if got := h.s.History("", "", 0, time.Time{}).Total; got != 0 {
+		t.Fatalf("startup snapshots queued %d notifications, want 0", got)
+	}
 	waitNone(t, f.ch, 150*time.Millisecond)
 	if got := f.count(); got != 0 {
 		t.Fatalf("startup snapshot resent %d notifications, want 0", got)
