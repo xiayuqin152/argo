@@ -305,6 +305,26 @@ export class ChatRail {
       if (!this.disposed && !this.preview.hidden) this.positionPreview();
     }, { passive: true });
     this.track.addEventListener('wheel', (e) => this.onTrackWheel(e), { passive: false });
+    // Ticks move as the history window advances. Resolve the current index
+    // from the track instead of installing four listeners on every button.
+    const tick = e => e.target.closest('.agent-rail-tick');
+    this.track.addEventListener('mousedown', e => { if (tick(e)) e.preventDefault(); });
+    this.track.addEventListener('pointerover', e => {
+      const button = tick(e);
+      if (button && !this.drag && !button.contains(e.relatedTarget)) this.hover(Number(button.dataset.turn));
+    });
+    this.track.addEventListener('focusin', e => {
+      const button = tick(e);
+      if (button) this.hover(Number(button.dataset.turn), true);
+    });
+    this.track.addEventListener('click', e => {
+      const button = tick(e);
+      if (!button) return;
+      e.preventDefault();
+      const skip = this.suppressClick && e.detail > 0;
+      this.suppressClick = false;
+      if (!skip) void this.activate(Number(button.dataset.turn));
+    });
     this.track.addEventListener('pointerdown', (e) => this.onTrackPointerDown(e));
     this.track.addEventListener('pointermove', (e) => this.onTrackPointerMove(e));
     this.track.addEventListener('pointerup', (e) => this.onTrackPointerUp(e));
@@ -807,15 +827,6 @@ export class ChatRail {
           type: 'button',
           tabindex: '-1',
           dataset: { turn: String(i), nativeId: turn.nativeId },
-          onmousedown: (e) => e.preventDefault(),
-          onpointerenter: () => { if (!this.drag) this.hover(Number(btn.dataset.turn), false); },
-          onfocus: () => this.hover(Number(btn.dataset.turn), true),
-          onclick: (e) => {
-            e.preventDefault();
-            if (this.suppressClick && e.detail > 0) { this.suppressClick = false; return; }
-            this.suppressClick = false;
-            void this.activate(Number(btn.dataset.turn));
-          },
         }, h('span.bar'));
       } else {
         existing.delete(turn.nativeId);

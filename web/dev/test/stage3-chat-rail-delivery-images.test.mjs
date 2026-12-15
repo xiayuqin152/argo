@@ -278,12 +278,14 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   // Argo auto-turn tick gets .argo class, .argo-tag preview, and off-page turn.answer excerpt.
   const ticks = rail.el.querySelectorAll('.agent-rail-tick');
   assert.equal(ticks[0].classList.contains('argo'), true);
-  rail.hover(0, false);
+  f.dispatch(ticks[0].querySelector('.bar'), 'pointerover', { relatedTarget: null });
+  assert.equal(rail.activeIndex, 0);
   assert.match(rail.preview.textContent, /Argo 自动续跑.*503/);
   assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'Off-page assistant reply excerpt.');
 
   // Preview Copy & Insert icon buttons (exact aria-labels) + live assistant answer excerpt.
-  rail.hover(1, false);
+  f.dispatch(ticks[1], 'focusin');
+  assert.equal(rail.focusIndex, 1);
   assert.equal(rail.preview.querySelector('.chat-rail-card-title')?.textContent, 'first prompt');
   assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'answer one');
   const btns = rail.preview.querySelectorAll('button.agent-rail-act');
@@ -297,7 +299,7 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   const beforeChatCalls = f.apiCalls.chat.length;
   let highlighted = null;
   f.chat.navigation.highlight = (node, q) => { highlighted = { id: node.dataset.id, q }; };
-  await rail.activate(1);
+  f.dispatch(ticks[1].querySelector('.bar'), 'click', { detail: 0 });
   assert.equal(f.apiCalls.chat.length, beforeChatCalls, 'in-DOM jump avoids network');
   assert.deepEqual(highlighted, { id: 'u1:1', q: '' });
 
