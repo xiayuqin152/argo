@@ -576,7 +576,7 @@ func TestSpeedZeroAllocAndParityWithModels(t *testing.T) {
 	// Estimated request must be excluded from both speed and models.
 	m.add(&Request{
 		key: requestKey{scope: "claude", id: "est"}, Source: "est", Model: "model-a",
-		Start: at(20), End: at(30), Output: 9999, StartEstimated: true,
+		Start: at(20), End: at(30), UsageCounters: providers.UsageCounters{Output: 9999}, StartEstimated: true,
 	})
 
 	now := at(40)
@@ -811,6 +811,50 @@ func TestCodexRepeatedSnapshotModel(t *testing.T) {
 			feed(t, m, "codex", path, at(10))
 			if r := m.requests[requestKey{"codex", "r", 0}]; m.Len() != 1 || r == nil || r.Model != tc.want || !r.End.Equal(at(5)) || r.Output != 50 || m.Rate(at(10)).InFlight != 1 {
 				t.Fatalf("repeated snapshot, want model %q and original timing: %+v", tc.want, r)
+			}
+		})
+	}
+}
+
+func TestCodexCachePair(t *testing.T) {
+	for _, first := range []string{"count", "response"} {
+		t.Run(first, func(t *testing.T) {
+			total := line{"total_tokens": 17}
+			// Each source knows a different subset of the same ten input tokens.
+			count := codex(5, "event_msg", line{"type": "token_count", "info": line{
+				"last_token_usage":  line{"input_tokens": 10, "output_tokens": 7, "cache_write_input_tokens": 2},
+				"total_token_usage": total}})
+			response := codex(5, "token_usage_record", line{"response_id": "r", "thread_token_usage": total,
+				"usage": line{"input_tokens": 10, "output_tokens": 7, "cached_input_tokens": 5}})
+			a, b := count, response
+			if first == "response" {
+				a, b = b, a
+			}
+			path := transcript(t, "rollout.jsonl", codex(0, "turn_context", line{"model": "A"}),
+				codex(1, "event_msg", line{"type": "task_started", "turn_id": "one"}), a)
+			m := NewMeter()
+			scan := providers.NewRateScanner("codex", path, 0)
+			poll := func() {
+				t.Helper()
+				events, err := scan.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.Apply(path, "codex", "codex", events, at(10))
+			}
+			poll()
+			write(t, path, codex(6, "turn_context", line{"model": "B"}),
+				codex(7, "event_msg", line{"type": "task_started", "turn_id": "two"}), b, a, b,
+				codex(5, "token_usage_record", line{"response_id": "r", "usage": line{"input_tokens": 10, "output_tokens": 7}}))
+			poll()
+			cold := NewMeter()
+			feed(t, cold, "codex", path, at(10))
+			for _, meter := range []*Meter{m, cold} {
+				r := meter.requests[requestKey{"codex", "r", 0}]
+				if r == nil || meter.Len() != 1 || r.Model != "A" || r.Input != 3 || r.Output != 7 || r.CacheRead != 5 ||
+					r.CacheWrite != 2 || !r.End.Equal(at(5)) || meter.Rate(at(10)).InFlight != 1 {
+					t.Fatalf("call=%+v rate=%+v", r, meter.Rate(at(10)))
+				}
 			}
 		})
 	}

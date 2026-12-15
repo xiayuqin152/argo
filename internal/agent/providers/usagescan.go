@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"os"
 	"slices"
 	"time"
 )
@@ -30,13 +31,9 @@ type NativeUsage struct {
 	// records have no identity, so Key is empty and CodexTotal carries the
 	// repeated-snapshot guard instead.
 	Key string
-	// Delta marks a later line of a Claude message already reported. Some
-	// gateways (kiro) write one reply as several lines with the same
-	// message.id whose counters grow, the first lines often with output 0.
-	// The counters are then the increase of each counter's maximum over
-	// what was already reported, and At, Model and CWD are the message's
-	// first line, so the increase lands in the same bucket and is not a new
-	// request.
+	// Delta adjusts an already counted call in its original bucket. Claude
+	// split messages add increases. Codex detail can also subtract estimated
+	// input as it identifies output and cache tokens.
 	Delta bool
 }
 
@@ -82,15 +79,14 @@ type ClaudeMessage struct {
 	CacheWrite int64     `json:"w,omitempty"`
 }
 
-// CodexTotal is one token_count's cumulative total_token_usage snapshot.
-// Codex can emit token_count more than once for the same call, so a snapshot
-// equal to the previous one describes no new tokens. The scanner keeps the
-// last snapshot per transcript and resumes it across incremental reads.
+// CodexTotal keeps the last call per transcript. Only Total is cumulative:
+// the other counters and attribution describe what was billed for this call.
 type CodexTotal struct {
-	Input     int64
-	CacheRead int64
-	Output    int64
-	Total     int64
+	Total int64     `json:"t"`
+	At    time.Time `json:"at"`
+	Model string    `json:"m,omitempty"`
+	CWD   string    `json:"c,omitempty"`
+	UsageCounters
 }
 
 // ErrNativeUsageReset means the transcript was truncated or replaced since the
@@ -111,9 +107,8 @@ type UsageScanner struct {
 	last  *ClaudeMessage
 	model string
 	cwd   string
-	// total and hasTotal are the last Codex cumulative snapshot, including one
-	// carried from the previous incremental read.
-	total    CodexTotal
+	// The latest Codex charge, including one resumed across incremental reads.
+	snapshot CodexTotal
 	hasTotal bool
 	upstream []NativeUpstreamError
 }
@@ -134,7 +129,7 @@ func NewUsageScanner(engine, path string, offset int64, model, cwd string) *Usag
 // ResumeCodexTotal carries the last cumulative snapshot seen before offset so
 // a duplicate token_count appended after a previous read is still recognised.
 func (s *UsageScanner) ResumeCodexTotal(total CodexTotal, ok bool) {
-	s.total, s.hasTotal = total, ok
+	s.snapshot, s.hasTotal = total, ok
 }
 
 // ResumeClaudeMessage carries the last message reported before offset so its
@@ -165,7 +160,7 @@ func (s *UsageScanner) ClaudeMessages(yield func(ClaudeMessage) bool) {
 
 // CodexTotal is the last cumulative snapshot this scanner saw (or resumed).
 // ok is false when the transcript carries no total_token_usage at all.
-func (s *UsageScanner) CodexTotal() (CodexTotal, bool) { return s.total, s.hasTotal }
+func (s *UsageScanner) CodexTotal() (CodexTotal, bool) { return s.snapshot, s.hasTotal }
 
 // UpstreamErrors returns only errors from the latest Read. Existing token
 // consumers can ignore them without changing their accounting behavior.
@@ -175,6 +170,9 @@ func (s *UsageScanner) UpstreamErrors() []NativeUpstreamError {
 
 // Offset is the byte position after the last complete record read.
 func (s *UsageScanner) Offset() int64 { return s.file.offset }
+
+// FileInfo is the stat of the open transcript used for this cursor.
+func (s *UsageScanner) FileInfo() os.FileInfo { return s.file.identity }
 
 // Model is the latest model named by the transcript (Codex turn_context).
 func (s *UsageScanner) Model() string { return s.model }
@@ -380,27 +378,83 @@ func (s *UsageScanner) recordUpstreamError(at time.Time, model, key, category st
 	s.upstream = append(s.upstream, NativeUpstreamError{At: at, Model: firstString(model, s.model), CWD: s.cwd, Kind: category, Key: key})
 }
 
-type codexUsageNumbers struct {
-	Input      json.Number `json:"input_tokens"`
-	CacheRead  json.Number `json:"cached_input_tokens"`
-	CacheWrite json.Number `json:"cache_write_input_tokens"`
-	Output     json.Number `json:"output_tokens"`
-	Total      json.Number `json:"total_tokens"`
+// Only the gross count identifies a call. The cumulative cache split is
+// optional and can differ between reports of that call.
+type codexUsageTotal struct {
+	Input  json.Number `json:"input_tokens"`
+	Output json.Number `json:"output_tokens"`
+	Total  json.Number `json:"total_tokens"`
 }
 
-// Both live rates and historical bills need disjoint counters. Codex
-// includes cache reads and writes in input_tokens.
-func (u *codexUsageNumbers) counters() (input, output, read, write int64, quality UsageQuality) {
+func (u *codexUsageTotal) cumulative() int64 {
+	if u == nil {
+		return 0
+	}
+	if n := numberCount(u.Total); n > 0 {
+		return n
+	}
+	return numberCount(u.Input) + numberCount(u.Output)
+}
+
+// Keep the per-call JSON fields flat. Embedding codexUsageTotal here
+// adds an allocation for each payload.info.last_token_usage decoded.
+type codexUsageNumbers struct {
+	Input      json.Number `json:"input_tokens"`
+	Output     json.Number `json:"output_tokens"`
+	Total      json.Number `json:"total_tokens"`
+	CacheRead  json.Number `json:"cached_input_tokens"`
+	CacheWrite json.Number `json:"cache_write_input_tokens"`
+}
+
+type codexCountInfo struct {
+	codexModelFields
+	Last  *codexUsageNumbers `json:"last_token_usage"`
+	Total *codexUsageTotal   `json:"total_token_usage"`
+}
+
+// UsageCounters holds disjoint per-call counts. Quality distinguishes
+// reported components from an estimate made from total_tokens alone.
+type UsageCounters struct {
+	Input      int64        `json:"i,omitempty"`
+	Output     int64        `json:"o,omitempty"`
+	CacheRead  int64        `json:"r,omitempty"`
+	CacheWrite int64        `json:"w,omitempty"`
+	Quality    UsageQuality `json:"q"`
+}
+
+func (u *codexUsageNumbers) counters() UsageCounters {
 	t := codexTokens{Input: numberCount(u.Input), Output: numberCount(u.Output),
 		Read: numberCount(u.CacheRead), Write: numberCount(u.CacheWrite)}
 	if t == (codexTokens{}) {
 		if total := numberCount(u.Total); total > 0 {
-			return total, 0, 0, 0, UsageTotalOnly
+			return UsageCounters{Input: total, Quality: UsageTotalOnly}
 		}
-		return 0, 0, 0, 0, UsageUnknown
+		return UsageCounters{}
 	}
-	t = t.normalized()
-	return t.uncached(), t.Output, t.Read, t.Write, UsageComponents
+	return t.normalized().counters()
+}
+
+func (t codexTokens) counters() UsageCounters {
+	return UsageCounters{Input: t.uncached(), Output: t.Output, CacheRead: t.Read, CacheWrite: t.Write, Quality: UsageComponents}
+}
+
+// MergeCodex combines reports of one call. Optional cache fields subdivide
+// the raw input, so taking the maximum of the *uncached* inputs double bills
+// tokens that are only identified as cache in the other report.
+func (u UsageCounters) MergeCodex(v UsageCounters) UsageCounters {
+	if v.Quality > u.Quality {
+		return v
+	}
+	if v.Quality < u.Quality || u.Quality != UsageComponents || u == v {
+		return u
+	}
+	raw := codexTokens{
+		Input:  max(u.Input+u.CacheRead+u.CacheWrite, v.Input+v.CacheRead+v.CacheWrite),
+		Output: max(u.Output, v.Output),
+		Read:   max(u.CacheRead, v.CacheRead),
+		Write:  max(u.CacheWrite, v.CacheWrite),
+	}
+	return raw.normalized().counters()
 }
 
 // A settings update can also change only the effort. Only a non-empty
@@ -428,15 +482,11 @@ type codexUsageLine struct {
 	Timestamp string `json:"timestamp"`
 	Payload   *struct {
 		codexModelContext
-		CWD    string       `json:"cwd"`
-		TurnID string       `json:"turn_id"`
-		ID     string       `json:"id"`
-		Error  codexRawJSON `json:"error"`
-		Info   *struct {
-			codexModelFields
-			LastTokenUsage  *codexUsageNumbers `json:"last_token_usage"`
-			TotalTokenUsage *codexUsageNumbers `json:"total_token_usage"`
-		} `json:"info"`
+		CWD    string          `json:"cwd"`
+		TurnID string          `json:"turn_id"`
+		ID     string          `json:"id"`
+		Error  codexRawJSON    `json:"error"`
+		Info   *codexCountInfo `json:"info"`
 	} `json:"payload"`
 }
 
@@ -476,32 +526,33 @@ func (s *UsageScanner) codex(line []byte, out *[]NativeUsage) error {
 		if p.CWD != "" {
 			s.cwd = p.CWD
 		}
-		if p.Info == nil || p.Info.LastTokenUsage == nil {
+		if p.Info == nil || p.Info.Last == nil {
 			return nil
 		}
-		input, output, read, write, quality := p.Info.LastTokenUsage.counters()
-		if quality == UsageUnknown {
+		counts := p.Info.Last.counters()
+		if counts.Quality == UsageUnknown {
 			return nil
 		}
-		// Codex can repeat the same token_count event for one call. Without a
-		// message id, an unchanged cumulative total_token_usage is the only
-		// identity available: it means no new tokens since the last event.
-		if c := p.Info.TotalTokenUsage; c != nil {
-			snapshot := CodexTotal{
-				Input:     numberCount(c.Input),
-				CacheRead: numberCount(c.CacheRead),
-				Output:    numberCount(c.Output),
-				Total:     numberCount(c.Total),
-			}
-			if s.hasTotal && snapshot == s.total {
+		total := p.Info.Total.cumulative()
+		if s.hasTotal && total == s.snapshot.Total {
+			prev := s.snapshot.UsageCounters
+			next := prev.MergeCodex(counts)
+			if next == prev {
 				return nil
 			}
-			s.total, s.hasTotal = snapshot, true
+			s.snapshot.UsageCounters = next
+			*out = append(*out, NativeUsage{At: s.snapshot.At, Model: s.snapshot.Model, CWD: s.snapshot.CWD, Delta: true,
+				Input: next.Input - prev.Input, Output: next.Output - prev.Output,
+				CacheRead: next.CacheRead - prev.CacheRead, CacheWrite: next.CacheWrite - prev.CacheWrite})
+			return nil
 		}
-		*out = append(*out, NativeUsage{
-			At: when(r.Timestamp), Model: firstString(s.model, p.Info.name()), CWD: s.cwd,
-			Input: input, Output: output, CacheRead: read, CacheWrite: write,
-		})
+		rec := NativeUsage{At: when(r.Timestamp), Model: firstString(s.model, p.Info.name()), CWD: s.cwd,
+			Input: counts.Input, Output: counts.Output, CacheRead: counts.CacheRead, CacheWrite: counts.CacheWrite}
+		if total > 0 {
+			s.snapshot = CodexTotal{Total: total, At: rec.At, Model: rec.Model, CWD: rec.CWD, UsageCounters: counts}
+			s.hasTotal = true
+		}
+		*out = append(*out, rec)
 	}
 	return nil
 }

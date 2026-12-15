@@ -315,3 +315,58 @@ func TestRangeWithinRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeInterleavedSplitAcrossScans(t *testing.T) {
+	home := t.TempDir()
+	main := filepath.Join(home, "projects", "-w", sid+".jsonl")
+	const first = "2026-11-01T23:59:59+08:00"
+	const later = "2026-11-02T00:00:01+08:00"
+	pad := line(map[string]string{"type": "user", "text": strings.Repeat("x", headBytes)})
+	a := claudeRecord("a", first, "/work/proj-a", "A", 3, 0, 5, 1)
+	b := claudeRecord("b", later, "/work/proj-b", "B", 4, 2, 6, 3)
+	writeFile(t, main, pad+a+b)
+	s := newTestService(t, home, t.TempDir(), "")
+	scan(t, s)
+	if u, err := s.SessionUsage("claude", home, "", sid); err != nil || u.Output != 2 || u.Requests != 2 {
+		t.Fatalf("initial session = %+v, %v", u, err)
+	}
+	check := func(s *Service, output int64) {
+		t.Helper()
+		scan(t, s)
+		sum := s.Summary(2)
+		yesterday := Bucket{Input: 3, Output: output, CacheRead: 5, CacheWrite: 2, Requests: 1, Total: 10 + output}
+		today := Bucket{Input: 4, Output: 2, CacheRead: 6, CacheWrite: 3, Requests: 1, Total: 15}
+		if sum.Daily[0].Bucket != yesterday || sum.Today != today || len(sum.Warnings) != 0 {
+			t.Fatalf("split attribution = %+v, warnings %v", sum.Daily, sum.Warnings)
+		}
+		st := s.files[main]
+		if len(st.IDs) != 2 || len(st.Buckets) != 2 || st.Buckets[0].Model != "A" || st.Buckets[0].CWD != "/work/proj-a" {
+			t.Fatalf("split moved buckets or duplicated an ID: %+v", st)
+		}
+		if u, err := s.SessionUsage("claude", home, "", sid); err != nil || u.Bucket != sum.Totals {
+			t.Fatalf("session = %+v, %v, history = %+v", u, err, sum.Totals)
+		}
+	}
+	// The scanner resumed b. Both new lines of a belong to its original bucket.
+	tail := claudeRecord("a", later, "/work/proj-b", "B", 1, 7, 3, 2)
+	appendFile(t, main, tail+a+b)
+	info, err := os.Stat(main)
+	if err != nil || classify(main, s.files[main], info, time.Time{}) != actionAppend {
+		t.Fatal("fixture must exercise an append")
+	}
+	check(s, 7)
+	s.Close()
+	if st := readCacheFile(t, s.statePath).Files[main]; st == nil || st.Offset != info.Size() {
+		t.Fatalf("split cursor not persisted: %+v", st)
+	}
+	// Recover b from disk and supplement a again. Replays do not add requests.
+	restarted, err := New(s.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	appendFile(t, main, tail+claudeRecord("a", later, "/work/proj-b", "B", 0, 9, 0, 0))
+	check(restarted, 9)
+	appendFile(t, main, tail)
+	check(restarted, 9)
+}

@@ -55,15 +55,8 @@ type RateEvent struct {
 	// the meter uses it to count one call once whichever arrives first.
 	Total int64
 	Turn  string // Codex turn_id
-	// Input, Output, CacheRead and CacheWrite are the call's native token
-	// counters (Claude message.usage, Codex usage / last_token_usage).
-	// Reasoning output is already inside Output; Input excludes both cache
-	// counters, as the transcripts report them.
-	Input, Output, CacheRead, CacheWrite int64
-	TTFT                                 time.Duration
-	// Quality distinguishes reported components from a total-only input
-	// estimate so a later event can replace the estimate.
-	Quality UsageQuality
+	UsageCounters
+	TTFT time.Duration
 }
 
 // RateScanner reads one native transcript incrementally for the live
@@ -189,21 +182,22 @@ func (s *RateScanner) claude(line []byte, out *[]RateEvent) error {
 		}
 		*out = append(*out, RateEvent{
 			Kind: RateUsage, At: at, Model: r.Message.Model, CWD: s.cwd, CallModel: r.Message.Model,
-			Quality:    UsageComponents,
-			Key:        firstString(r.Message.ID, r.RequestID, r.UUID),
-			Input:      numberCount(r.Message.Usage.Input),
-			Output:     numberCount(r.Message.Usage.Output),
-			CacheRead:  numberCount(r.Message.Usage.CacheRead),
-			CacheWrite: numberCount(r.Message.Usage.CacheWrite),
+			Key: firstString(r.Message.ID, r.RequestID, r.UUID),
+			UsageCounters: UsageCounters{
+				Quality: UsageComponents, Input: numberCount(r.Message.Usage.Input),
+				Output:     numberCount(r.Message.Usage.Output),
+				CacheRead:  numberCount(r.Message.Usage.CacheRead),
+				CacheWrite: numberCount(r.Message.Usage.CacheWrite),
+			},
 		})
 	}
 	return nil
 }
 
 type codexRateLine struct {
-	Timestamp string       `json:"timestamp"`
-	Type      string       `json:"type"`
-	Payload   codexRawJSON `json:"payload"`
+	Timestamp string           `json:"timestamp"`
+	Type      string           `json:"type"`
+	Payload   codexRatePayload `json:"payload"`
 }
 
 type codexRatePayload struct {
@@ -213,16 +207,8 @@ type codexRatePayload struct {
 	ResponseID string             `json:"response_id"`
 	TTFT       json.Number        `json:"time_to_first_token_ms"`
 	Usage      *codexUsageNumbers `json:"usage"`
-	Thread     *struct {
-		Total json.Number `json:"total_tokens"`
-	} `json:"thread_token_usage"`
-	Info *struct {
-		codexModelFields
-		Last  *codexUsageNumbers `json:"last_token_usage"`
-		Total *struct {
-			Total json.Number `json:"total_tokens"`
-		} `json:"total_token_usage"`
-	} `json:"info"`
+	Thread     *codexUsageTotal   `json:"thread_token_usage"`
+	Info       *codexCountInfo    `json:"info"`
 }
 
 // HasCodexModelContext identifies where a recent-tail read can start.
@@ -243,12 +229,7 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 	if err := json.Unmarshal(line, &r); err != nil {
 		return err
 	}
-	var p codexRatePayload
-	if len(r.Payload) > 0 {
-		if err := json.Unmarshal(r.Payload, &p); err != nil {
-			return err
-		}
-	}
+	p := &r.Payload
 	if name := p.declaredModel(r.Type); name != "" {
 		s.model = name
 	}
@@ -269,10 +250,8 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 		}
 		e := ev(RateUsage)
 		e.Key = p.ResponseID
-		e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Quality = p.Usage.counters()
-		if p.Thread != nil {
-			e.Total = numberCount(p.Thread.Total)
-		}
+		e.UsageCounters = p.Usage.counters()
+		e.Total = p.Thread.cumulative()
 		*out = append(*out, e)
 	case "event_msg":
 		switch p.Type {
@@ -285,14 +264,14 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 			}
 			*out = append(*out, e)
 		case "token_count":
-			if p.Info == nil || p.Info.Last == nil || p.Info.Total == nil {
+			if p.Info == nil || p.Info.Last == nil {
 				return nil
 			}
 			e := ev(RateUsage)
 			e.CallModel = p.Info.name()
 			e.Model = firstString(e.Model, e.CallModel)
-			e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Quality = p.Info.Last.counters()
-			e.Total = numberCount(p.Info.Total.Total)
+			e.UsageCounters = p.Info.Last.counters()
+			e.Total = p.Info.Total.cumulative()
 			if e.Total == 0 {
 				return nil
 			}

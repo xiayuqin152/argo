@@ -394,6 +394,103 @@ func TestCodexRepeatedSnapshotAcrossFilesAndDays(t *testing.T) {
 	}
 }
 
+func TestCodexLateDetailAcrossScans(t *testing.T) {
+	const before = "2026-11-01T23:59:59+08:00"
+	const after = "2026-11-02T00:00:01+08:00"
+	const compact = `{"total_tokens":17}`
+	const full = `{"input_tokens":10,"cached_input_tokens":5,"cache_write_input_tokens":2,"output_tokens":7,"total_tokens":17}`
+	const partial = `{"input_tokens":10,"cached_input_tokens":5,"output_tokens":7,"total_tokens":17}`
+	count := func(stamp, last, total string) string {
+		return `{"type":"event_msg","timestamp":"` + stamp + `","payload":{"type":"token_count","info":{"last_token_usage":` + last + `,"total_token_usage":` + total + `}}}` + "\n"
+	}
+	for _, tc := range []struct{ name, first, total string }{
+		{"compact", compact, compact}, {"expanded", compact, full}, {"cache_write", partial, full},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "sessions", "2026", "11", "02", "rollout-s1.jsonl")
+			pad := line(map[string]string{"type": "response_item", "data": strings.Repeat("x", headBytes)})
+			writeFile(t, path, pad+codexTurn(before, "/work/proj-a", "A")+count(before, tc.first, tc.first))
+			cfg := writePriceConfig(t, `{"usage":{"pricing":{"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":5000000},"B":{"input":11000000}}}}`)
+			warm := newTestService(t, t.TempDir(), home, cfg)
+			defer warm.Close()
+			scan(t, warm)
+			if initial, err := warm.SessionUsage("codex", home, "", "s1"); err != nil || initial.Total != 17 || initial.Requests != 1 {
+				t.Fatalf("initial session: %+v err=%v", initial, err)
+			}
+			// Persist a cursor after the model and cwd changed, inside an unfinished replay.
+			detail := count(after, full, tc.total)
+			appendFile(t, path, codexTurn(after, "/work/proj-b", "B")+detail[:20])
+			scan(t, warm)
+			if err := warm.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := New(warm.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resumed.Close()
+			scan(t, resumed)
+			if !resumed.lastCacheSave.IsZero() || resumed.files[path].Offset != warm.files[path].Offset {
+				t.Fatal("restart did not reuse the cursor before the partial line")
+			}
+			appendFile(t, path, detail[20:]+count(after, partial, compact)+detail)
+			info, err := os.Stat(path)
+			if err != nil || classify(path, warm.files[path], info, fixedNow().AddDate(0, 0, -30)) != actionAppend {
+				t.Fatalf("expected incremental read: %v", err)
+			}
+			cold := newTestService(t, t.TempDir(), home, cfg)
+			defer cold.Close()
+			for _, svc := range []*Service{warm, resumed, cold} {
+				scan(t, svc)
+				got := svc.Summary(2)
+				buckets := svc.files[path].Buckets
+				if len(buckets) != 1 || buckets[0].Model != "A" || buckets[0].CWD != "/work/proj-a" ||
+					got.Daily[0].Total != 17 || got.Today.Requests != 0 {
+					t.Fatalf("moved original charge: %+v days=%+v", buckets, got.Daily)
+				}
+				session, err := svc.SessionUsage("codex", home, "", "s1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, b := range []Bucket{got.Totals, session.Bucket} {
+					if b.Input != 3 || b.Output != 7 || b.CacheRead != 5 || b.CacheWrite != 2 ||
+						b.Total != 17 || b.Requests != 1 || b.Cost == nil || *b.Cost != 42 {
+						t.Fatalf("refined charge: %+v", b)
+					}
+				}
+			}
+			appendFile(t, path, codexTokensCumulative(after, 2, 0, 0, 12, 5, 7))
+			scan(t, resumed)
+			if got := resumed.Summary(2).Totals; got.Total != 19 || got.Requests != 2 || got.Cost == nil || *got.Cost != 64 {
+				t.Fatalf("next call at B's price: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCodexLateDetailWithoutTimestamp(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "2026", "11", "02", "rollout-s1.jsonl")
+	pad := line(map[string]string{"type": "response_item", "data": strings.Repeat("x", headBytes)})
+	writeFile(t, path, pad+codexTokensCumulative("", 10, 0, 7, 10, 0, 7))
+	s := newTestService(t, t.TempDir(), home, "")
+	defer s.Close()
+	scanAt := func(at time.Time) {
+		t.Helper()
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+		scan(t, s)
+	}
+	scanAt(fixedNow().AddDate(0, 0, -1))
+	appendFile(t, path, codexTokensCumulative("2026-11-02T03:04:05+08:00", 10, 5, 7, 10, 5, 7))
+	scanAt(fixedNow())
+	if d := s.Summary(2).Daily; d[0].Input != 5 || d[0].CacheRead != 5 || d[1].Input != 0 || d[1].CacheRead != 0 {
+		t.Fatalf("late detail split across days: %+v", d)
+	}
+}
+
 func TestCodexSnapshotSurvivesIncrementalCache(t *testing.T) {
 	base := t.TempDir()
 	codex := filepath.Join(base, "codex")

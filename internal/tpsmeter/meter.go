@@ -60,13 +60,8 @@ type Request struct {
 	CWD    string
 	Start  time.Time
 	End    time.Time
-	Output int64
-	// Input, CacheRead and CacheWrite are the call's other native token
-	// counters, kept for the usage series (input excludes both cache
-	// counters; reasoning output is inside Output). They never feed the
-	// output rate.
-	Input, CacheRead, CacheWrite int64
-	usageQuality                 providers.UsageQuality
+	// Only Output feeds the rate. The usage series retains all four counters.
+	providers.UsageCounters
 	// TTFT is Codex's native time to first token for the turn's first call;
 	// 0 when the transcript does not record one (Claude writes none).
 	TTFT time.Duration
@@ -209,21 +204,16 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 				st.open.model = r.Model
 			}
 		}
-		if ev.Quality < r.usageQuality || ev.Key == "" && ev.Quality == r.usageQuality {
-			return
-		}
-		// The first response can refine a provisional completion. A replay,
-		// especially after the next dispatch, cannot extend a finished call.
-		refinesTime := engine != "codex" || st.dispatchCall == r && (assignedID || ev.Quality > r.usageQuality || ev.Output > r.Output)
-		if ev.Quality > r.usageQuality {
-			// Replace estimated input with reported components; max would
-			// retain the estimate and add the newly known output/cache again.
-			r.Input, r.Output = ev.Input, ev.Output
-			r.CacheRead, r.CacheWrite = ev.CacheRead, ev.CacheWrite
-			r.usageQuality = ev.Quality
+		output := r.Output
+		refinesTime := true
+		if engine == "codex" {
+			// A late cache split can refine a charge without advancing
+			// completion or consuming a subsequent dispatch.
+			refinesTime = st.dispatchCall == r && ev.Quality >= r.Quality &&
+				(assignedID || ev.Quality > r.Quality || ev.Output > r.Output)
+			r.UsageCounters = r.MergeCodex(ev.UsageCounters)
 		} else {
-			// Same-quality lines keep the existing US-01 maximum rule
-			// (kiro writes one reply with growing counters).
+			// Claude split lines report independent counters.
 			r.Output = max(r.Output, ev.Output)
 			r.Input = max(r.Input, ev.Input)
 			r.CacheRead = max(r.CacheRead, ev.CacheRead)
@@ -232,13 +222,12 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 		if refinesTime && at.After(r.End) {
 			r.End = at
 		}
-		if r.StartEstimated && refinesTime {
+		if r.StartEstimated && (refinesTime || r.Output != output) {
 			r.Start = m.estimateStart(r)
 		}
 	} else {
 		r = &Request{key: key, Source: src, Model: ev.Model, CWD: ev.CWD, End: at,
-			Output: ev.Output, Input: ev.Input, CacheRead: ev.CacheRead, CacheWrite: ev.CacheWrite,
-			usageQuality: ev.Quality}
+			UsageCounters: ev.UsageCounters}
 		if d := st.dispatch; d.IsZero() || d.After(at) || at.Sub(d) > maxGap {
 			r.StartEstimated = true
 			r.Start = m.estimateStart(r)

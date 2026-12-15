@@ -31,41 +31,179 @@ func TestCodexTokenCountBudgetReplay(t *testing.T) {
 	}
 }
 
+func codexUsageReader(t *testing.T, mode string) (*model.Agent, func(object)) {
+	t.Helper()
+	c := newCodexCollector(model.Agent{ID: "root"})
+	f := &codexFile{}
+	return c.agents["root"], func(record object) {
+		t.Helper()
+		line := []byte(encoded(t, record))
+		if mode == "wire" {
+			if err := c.codexApplyWire(f, "root", line); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		var o object
+		if err := json.Unmarshal(line, &o); err != nil {
+			t.Fatal(err)
+		}
+		c.apply(f, "root", o)
+	}
+}
+
+func codexCount(last, total object) object {
+	return native("event_msg", object{"type": "token_count", "info": object{
+		"last_token_usage": last, "total_token_usage": total,
+	}}, 2)
+}
+
 func TestCodexTokenCountBudgetCorrection(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"wire", "generic"} {
 		t.Run(mode, func(t *testing.T) {
-			c := newCodexCollector(model.Agent{ID: "root"})
-			f := &codexFile{}
-			apply := func(record object) {
-				t.Helper()
-				line := []byte(encoded(t, record))
-				if mode == "wire" {
-					if err := c.codexApplyWire(f, "root", line); err != nil {
-						t.Fatal(err)
-					}
-					return
-				}
-				var o object
-				if err := json.Unmarshal(line, &o); err != nil {
-					t.Fatal(err)
-				}
-				c.apply(f, "root", o)
-			}
+			a, apply := codexUsageReader(t, mode)
 			apply(native("turn_context", object{"model": "A"}, 1))
 			apply(codexTokenEvent(2, 100, 0, 0, 100, 0, 0))
-			previous := c.agents["root"].Clone()
+			previous := a.Clone()
 			// A correction on just A can still be priced in full.
 			apply(codexTokenEvent(3, 80, 0, 0, 80, 0, 0))
-			if previous.Usage.ByModel[0].Input != 100 || !slices.Equal(c.agents["root"].Usage.ByModel, model.UsageByModel{{Model: "A", Input: 80}}) {
-				t.Fatalf("correction: previous=%+v current=%+v", previous.Usage.ByModel, c.agents["root"].Usage.ByModel)
+			if previous.Usage.ByModel[0].Input != 100 || !slices.Equal(a.Usage.ByModel, model.UsageByModel{{Model: "A", Input: 80}}) {
+				t.Fatalf("correction: previous=%+v current=%+v", previous.Usage.ByModel, a.Usage.ByModel)
 			}
 			// Empty last-usage objects do not imply an unmeasured call.
 			apply(native("event_msg", object{"type": "token_count", "info": object{"last_token_usage": object{}}}, 4))
 			apply(native("turn_context", object{"model": "B"}, 5))
 			apply(codexTokenEvent(6, 10, 0, 0, 90, 0, 0))
-			if got := c.agents["root"].Usage.ByModel; !slices.Equal(got, model.UsageByModel{{Model: "A", Input: 80}, {Model: "B", Input: 10}}) {
+			if got := a.Usage.ByModel; !slices.Equal(got, model.UsageByModel{{Model: "A", Input: 80}, {Model: "B", Input: 10}}) {
 				t.Fatalf("after empty snapshot: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCodexBudgetSparseReplay(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"wire", "generic"} {
+		t.Run(mode, func(t *testing.T) {
+			a, apply := codexUsageReader(t, mode)
+			apply(native("turn_context", object{"model": "A"}, 1))
+			call := func(last, total object) { apply(codexCount(last, total)) }
+			full := object{"input_tokens": 30000, "cached_input_tokens": 24000, "cache_write_input_tokens": 1000, "output_tokens": 10, "total_tokens": 30010}
+			sparse := object{"input_tokens": 30000, "output_tokens": 10, "total_tokens": 30010}
+			empty := object{"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+			call(empty, empty)
+			call(full, full)
+			first := a.Clone()
+			apply(native("event_msg", object{"type": "thread_settings_applied", "thread_settings": object{"model": "B"}}, 3))
+			for _, total := range []object{sparse, {"input_tokens": 30000, "total_tokens": 30010}, full, {"input_tokens": 30000, "cached_input_tokens": 24000, "output_tokens": 10},
+				{"total_tokens": 30010, "cached_input_tokens": 24000, "cache_write_input_tokens": 1000}, full} {
+				call(full, total)
+				u := a.Usage
+				if u.Model != "B" || u.Telemetry == nil || *u.Telemetry != *first.Usage.Telemetry ||
+					u.Cache == nil || u.Cache.Requests != 1 || u.Cache.Misses != 0 || !slices.Equal(u.ByModel, first.Usage.ByModel) {
+					t.Fatalf("replay: telemetry=%+v cache=%+v charges=%+v", u.Telemetry, u.Cache, u.ByModel)
+				}
+			}
+			// An explicit zero is a measured correction, including the miss.
+			zero := object{"input_tokens": 30000, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 10}
+			call(zero, zero)
+			call(object{"cached_input_tokens": 0, "total_tokens": 30010}, object{"total_tokens": 30010})
+			if u := a.Usage; u.Cache.Misses != 1 || u.Cache.Requests != 1 ||
+				!slices.Equal(u.ByModel, model.UsageByModel{{Model: "A", Input: 30000, Output: 10}}) {
+				t.Fatalf("zero correction: cache=%+v charges=%+v", u.Cache, u.ByModel)
+			}
+			call(full, full)
+			if u := a.Usage; u.Cache.Misses != 0 || !slices.Equal(u.ByModel, first.Usage.ByModel) {
+				t.Fatalf("restored split: cache=%+v charges=%+v", u.Cache, u.ByModel)
+			}
+			// A later real call can itself be refined after another picker change.
+			b := object{"input_tokens": 10, "output_tokens": 7, "total_tokens": 17}
+			sum := object{"input_tokens": 30010, "cached_input_tokens": 24000, "cache_write_input_tokens": 1000, "output_tokens": 17, "total_tokens": 30027}
+			call(b, sum)
+			previous := a.Clone()
+			apply(native("turn_context", object{"model": "C"}, 4))
+			b["cached_input_tokens"], b["cache_write_input_tokens"] = 5, 2
+			sum["cached_input_tokens"], sum["cache_write_input_tokens"] = 24005, 1002
+			call(b, sum)
+			want := model.UsageByModel{{Model: "A", Input: 5000, Output: 10, CacheRead: 24000, CacheWrite: 1000},
+				{Model: "B", Input: 3, Output: 7, CacheRead: 5, CacheWrite: 2}}
+			if u := a.Usage; u.Model != "C" || !slices.Equal(u.ByModel, want) || u.Telemetry.Requests != 2 ||
+				previous.Usage.ByModel[1].Input != 10 || previous.Usage.Telemetry.InputTokens != 5010 {
+				t.Fatalf("late breakdown: usage=%+v previous=%+v", u, previous.Usage)
+			}
+			call(object{"input_tokens": 10, "output_tokens": 7}, object{"input_tokens": 30010, "output_tokens": 17})
+			if u := a.Usage; !slices.Equal(u.ByModel, want) || u.Telemetry.Requests != 2 || u.Telemetry.CacheReadTokens != 24005 {
+				t.Fatalf("both cache splits omitted: %+v", u.ByModel)
+			}
+			// On growth, only this call's cache split is added to the old balance.
+			call(b, object{"input_tokens": 30020, "output_tokens": 24})
+			want = append(want, model.ModelTokens{Model: "C", Input: 3, Output: 7, CacheRead: 5, CacheWrite: 2})
+			if u := a.Usage; !slices.Equal(u.ByModel, want) || u.Telemetry.Requests != 3 {
+				t.Fatalf("growth with a sparse total: %+v", u.ByModel)
+			}
+		})
+	}
+}
+
+func TestManualUsageCodexSparseReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	full := object{"input_tokens": 10, "cached_input_tokens": 5, "cache_write_input_tokens": 2, "output_tokens": 7, "total_tokens": 17}
+	first := encoded(t, codexCount(full, full))
+	mustWrite(t, path, first)
+	if _, ok := manualUsage("codex", path); !ok {
+		t.Fatal("missing initial usage")
+	}
+	replay := encoded(t, codexCount(object{"total_tokens": 17}, object{"input_tokens": 10, "total_tokens": 17}))
+	appendRaw(t, path, replay)
+	warm, _ := manualUsage("codex", path)
+	cold, _ := usageFromRecords("codex", []byte(first+replay))
+	for _, u := range []model.Usage{warm, cold} {
+		v := u.Telemetry
+		if u.Cache == nil || u.Cache.Requests != -1 || v == nil || v.Requests != -1 || v.InputTokens != 3 ||
+			v.OutputTokens != 7 || v.CacheReadTokens != 5 || v.CacheCreationTokens != 2 {
+			t.Fatalf("lost split on replay: telemetry=%+v cache=%+v", v, u.Cache)
+		}
+	}
+	// A correction back to the earlier balance in one append is not a replay.
+	next := object{"input_tokens": 20, "output_tokens": 14, "total_tokens": 34}
+	corrected := object{"input_tokens": 10, "output_tokens": 7, "total_tokens": 17}
+	appendRaw(t, path, encoded(t, codexCount(full, next), codexCount(corrected, corrected)))
+	if u, _ := manualUsage("codex", path); u.Cache != nil || u.Telemetry == nil || u.Telemetry.InputTokens != 10 {
+		t.Fatalf("stale cache after balance correction: %+v", u)
+	}
+}
+
+func TestCodexTokenCountBudgetLateDetail(t *testing.T) {
+	t.Parallel()
+	compact := object{"total_tokens": 17}
+	padded := object{"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "total_tokens": 17}
+	full := object{"input_tokens": 10, "cached_input_tokens": 5, "cache_write_input_tokens": 2, "output_tokens": 7, "total_tokens": 17}
+	sparse := object{"input_tokens": 10, "output_tokens": 7, "total_tokens": 17}
+	for _, tc := range []struct {
+		name         string
+		first, total object
+	}{{"compact", compact, compact}, {"zero parts", padded, compact}, {"sparse", compact, sparse}, {"full", compact, full}} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []string{"wire", "generic"} {
+				a, apply := codexUsageReader(t, mode)
+				apply(native("turn_context", object{"model": "A"}, 1))
+				apply(codexCount(tc.first, tc.first))
+				if a.Usage.Telemetry != nil {
+					t.Fatal("no measured input or cache split yet")
+				}
+				apply(native("turn_context", object{"model": "B"}, 3))
+				apply(codexCount(full, tc.total))
+				apply(codexCount(tc.first, tc.first))
+				want := model.UsageByModel{{Model: "A", Input: 3, Output: 7, CacheRead: 5, CacheWrite: 2}}
+				if u := a.Usage; u.Model != "B" || !slices.Equal(u.ByModel, want) || u.Telemetry == nil || u.Telemetry.Requests != 1 {
+					t.Fatalf("%s late charge: %+v", mode, u)
+				}
+				apply(codexTokenEvent(4, 4, 0, 1, 14, 5, 8))
+				want = append(want, model.ModelTokens{Model: "B", Input: 4, Output: 1})
+				if u := a.Usage; !slices.Equal(u.ByModel, want) || u.Telemetry.Requests != 2 {
+					t.Fatalf("%s next call: %+v", mode, u)
+				}
 			}
 		})
 	}

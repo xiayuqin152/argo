@@ -206,13 +206,7 @@ func (c *sessionCache) read(engine, path string, seen map[transcriptID]bool, mes
 				v = &aggregateValue{}
 				f.models[r.Model] = v
 			}
-			v.input += r.Input
-			v.output += r.Output
-			v.cacheRead += r.CacheRead
-			v.cacheWrite += r.CacheWrite
-			if !r.Delta { // a later line of one reply is not another request
-				v.requests++
-			}
+			v.addUsage(r)
 		}
 		if readErr == nil {
 			f.size, f.mtime = info.Size(), info.ModTime()

@@ -823,6 +823,17 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 	// classification. A replacement discovered during a read can still change it.
 	checkForks := dedupe.owners == nil
 	merge := func(it scanItem, res scanReadResult) {
+		// Only the last split message fits in the cursor. If an older
+		// message owned by this file resumes, recover its original bucket
+		// and maxima by replaying this file alone.
+		if it.action == actionAppend && !res.reset && !res.interrupted && len(it.prev.IDs) != 0 &&
+			slices.ContainsFunc(res.records, func(r providers.NativeUsage) bool {
+				return !r.Delta && r.Key != "" && dedupe.getOwners()[r.KeyHash()] == it.path
+			}) {
+			it.action = actionReset
+			res = readItem(ctx, it)
+			res.reset = true
+		}
 		st, changed, err := mergeItem(it, res, &dedupe, cutoffDay, todayDay, loc)
 		if err != nil {
 			warnings = append(warnings, filepath.Base(it.path)+"："+err.Error())
@@ -1046,6 +1057,7 @@ func (d *scanDedupe) getOwners() map[uint64]string {
 }
 
 type scanReadResult struct {
+	info           os.FileInfo
 	records        []providers.NativeUsage
 	upstreamErrors []providers.NativeUpstreamError
 	offset         int64
@@ -1127,24 +1139,34 @@ func readItem(ctx context.Context, it scanItem) scanReadResult {
 		scanner.ResumeClaudeMessage(*claude)
 	}
 	records, readErr := scanner.ReadContext(ctx)
-	if errors.Is(readErr, providers.ErrNativeUsageReset) {
+	// A scanner restored from the index has no open-file identity yet.
+	// Do not use its old offset if the name changed after discovery.
+	opened := scanner.FileInfo()
+	if errors.Is(readErr, providers.ErrNativeUsageReset) || it.action == actionAppend && opened != nil && !os.SameFile(it.info, opened) {
 		reset = true
 		scanner = providers.NewUsageScanner(it.home.Engine, it.path, 0, "", "")
 		records, readErr = scanner.ReadContext(ctx)
 	}
 	var res scanReadResult
+	res.info = scanner.FileInfo()
 	res.records = records
 	res.upstreamErrors = scanner.UpstreamErrors()
 	res.offset = scanner.Offset()
 	res.model = scanner.Model()
 	res.cwd = scanner.CWD()
 	if total, ok := scanner.CodexTotal(); ok {
-		t := total
-		res.codex = &t
+		// Match mergeItem's fallback now. A later append changes the mtime
+		// and must not move a signed adjustment to a different day.
+		if total.At.IsZero() && res.info != nil {
+			total.At = res.info.ModTime()
+		}
+		res.codex = &total
 	}
 	if m, ok := scanner.ClaudeMessage(); ok {
-		cm := m
-		res.claude = &cm
+		if m.At.IsZero() && res.info != nil {
+			m.At = res.info.ModTime()
+		}
+		res.claude = &m
 	}
 	res.reset = reset
 	res.readErr = readErr
@@ -1163,6 +1185,9 @@ func readItem(ctx context.Context, it scanItem) scanReadResult {
 
 func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, todayDay uint32, loc *time.Location) (*fileState, bool, error) {
 	info := it.info
+	if res.info != nil {
+		info = res.info
+	}
 	if res.interrupted && it.prev != nil {
 		// No finished replacement yet. Keep both the old cursor and its
 		// ownership so an earlier-sorting fork cannot double-count it.
@@ -1265,20 +1290,18 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 			if day < cutoffDay || day > todayDay {
 				continue
 			}
-			if r.Delta {
-				// A later line of a message: only the transcript that counted
-				// the message adds the increase, to the message's bucket and
-				// without a new request.
-				owners := dedupe.getOwners()
-				if owners[r.KeyHash()] == it.path {
-					addIncrease(buckets, day, r.Model, r.CWD, r)
+			// Only Claude messages have cross-file owners. Codex adjustments
+			// belong to the same file as their cumulative snapshot.
+			if r.Key != "" {
+				if r.Delta {
+					if dedupe.getOwners()[r.KeyHash()] != it.path {
+						continue
+					}
+				} else if !claim(fileID{Day: day, Hash: r.KeyHash()}) {
+					continue
 				}
-				continue
 			}
-			if r.Key != "" && !claim(fileID{Day: day, Hash: r.KeyHash()}) {
-				continue
-			}
-			addBucket(buckets, day, r.Model, r.CWD, r)
+			addBucket(buckets, day, r)
 		}
 		st.Buckets = bucketSlice(buckets)
 	}
@@ -1360,27 +1383,21 @@ func bucketMap(list []aggregate) map[aggregateKey]aggregateValue {
 	return m
 }
 
-func addBucket(m map[aggregateKey]aggregateValue, day uint32, model, cwd string, r providers.NativeUsage) {
-	key := aggregateKey{day: day, model: model, cwd: cwd}
+func addBucket(m map[aggregateKey]aggregateValue, day uint32, r providers.NativeUsage) {
+	key := aggregateKey{day: day, model: r.Model, cwd: r.CWD}
 	v := m[key]
-	v.input += r.Input
-	v.output += r.Output
-	v.cacheRead += r.CacheRead
-	v.cacheWrite += r.CacheWrite
-	v.requests++
+	v.addUsage(r)
 	m[key] = v
 }
 
-// addIncrease adds a split message's later counters to its bucket; the
-// message's request was counted with its first line.
-func addIncrease(m map[aggregateKey]aggregateValue, day uint32, model, cwd string, r providers.NativeUsage) {
-	key := aggregateKey{day: day, model: model, cwd: cwd}
-	v := m[key]
+func (v *aggregateValue) addUsage(r providers.NativeUsage) {
 	v.input += r.Input
 	v.output += r.Output
 	v.cacheRead += r.CacheRead
 	v.cacheWrite += r.CacheWrite
-	m[key] = v
+	if !r.Delta {
+		v.requests++
+	}
 }
 
 func bucketSlice(m map[aggregateKey]aggregateValue) []aggregate {
@@ -1510,7 +1527,8 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 		}
 	}
 	for path, st := range c.Files {
-		if st == nil {
+		// A cumulative-only cursor cannot adjust the original charge.
+		if st == nil || st.Codex != nil && st.Codex.Quality == providers.UsageUnknown {
 			delete(c.Files, path)
 			continue
 		}

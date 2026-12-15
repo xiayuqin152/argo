@@ -116,9 +116,8 @@ type fileState struct {
 	// Duplicates are messages skipped because another transcript owns them.
 	Duplicates []fileID
 	Errors     []UpstreamError
-	// Codex is the last cumulative token_count snapshot, so a repeated event
-	// appended after an incremental read is still recognised as a duplicate.
-	// Nil means this transcript carries no total_token_usage.
+	// Codex carries the last cumulative identity and its per-call charge
+	// so appended detail can adjust the original bucket after a restart.
 	Codex *providers.CodexTotal
 	// Claude is the last keyed message read from this transcript. It carries
 	// the counters needed to process split lines after an incremental read.
@@ -367,54 +366,63 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 		}
 		dst = append(dst, ']')
 	}
-	if f.Codex != nil {
-		dst = append(dst, `,"ct":{"Input":`...)
-		dst = strconv.AppendInt(dst, f.Codex.Input, 10)
-		dst = append(dst, `,"CacheRead":`...)
-		dst = strconv.AppendInt(dst, f.Codex.CacheRead, 10)
-		dst = append(dst, `,"Output":`...)
-		dst = strconv.AppendInt(dst, f.Codex.Output, 10)
-		dst = append(dst, `,"Total":`...)
-		dst = strconv.AppendInt(dst, f.Codex.Total, 10)
-		dst = append(dst, '}')
-	}
-	if f.Claude != nil {
+	if c := f.Codex; c != nil {
+		dst = append(dst, `,"ct":{"t":`...)
+		dst = strconv.AppendInt(dst, c.Total, 10)
 		var err error
-		dst = append(dst, `,"cl":{"k":`...)
-		dst = strconv.AppendUint(dst, f.Claude.Hash, 10)
-		dst = append(dst, `,"at":`...)
-		dst, err = appendJSONTime(dst, f.Claude.At)
+		dst, err = appendCharge(dst, c.At, c.Model, c.CWD, c.Input, c.Output, c.CacheRead, c.CacheWrite)
 		if err != nil {
 			return dst, rawIDs, err
 		}
-		if f.Claude.Model != "" {
-			dst = append(dst, `,"m":`...)
-			dst = appendJSONString(dst, f.Claude.Model)
-		}
-		if f.Claude.CWD != "" {
-			dst = append(dst, `,"c":`...)
-			dst = appendJSONString(dst, f.Claude.CWD)
-		}
-		if f.Claude.Input != 0 {
-			dst = append(dst, `,"i":`...)
-			dst = strconv.AppendInt(dst, f.Claude.Input, 10)
-		}
-		if f.Claude.Output != 0 {
-			dst = append(dst, `,"o":`...)
-			dst = strconv.AppendInt(dst, f.Claude.Output, 10)
-		}
-		if f.Claude.CacheRead != 0 {
-			dst = append(dst, `,"r":`...)
-			dst = strconv.AppendInt(dst, f.Claude.CacheRead, 10)
-		}
-		if f.Claude.CacheWrite != 0 {
-			dst = append(dst, `,"w":`...)
-			dst = strconv.AppendInt(dst, f.Claude.CacheWrite, 10)
+		dst = append(dst, `,"q":`...)
+		dst = strconv.AppendUint(dst, uint64(c.Quality), 10)
+		dst = append(dst, '}')
+	}
+	if c := f.Claude; c != nil {
+		dst = append(dst, `,"cl":{"k":`...)
+		dst = strconv.AppendUint(dst, c.Hash, 10)
+		var err error
+		dst, err = appendCharge(dst, c.At, c.Model, c.CWD, c.Input, c.Output, c.CacheRead, c.CacheWrite)
+		if err != nil {
+			return dst, rawIDs, err
 		}
 		dst = append(dst, '}')
 	}
 	dst = append(dst, '}')
 	return dst, rawIDs, nil
+}
+
+func appendCharge(dst []byte, at time.Time, model, cwd string, input, output, read, write int64) ([]byte, error) {
+	dst = append(dst, `,"at":`...)
+	dst, err := appendJSONTime(dst, at)
+	if err != nil {
+		return dst, err
+	}
+	if model != "" {
+		dst = append(dst, `,"m":`...)
+		dst = appendJSONString(dst, model)
+	}
+	if cwd != "" {
+		dst = append(dst, `,"c":`...)
+		dst = appendJSONString(dst, cwd)
+	}
+	if input != 0 {
+		dst = append(dst, `,"i":`...)
+		dst = strconv.AppendInt(dst, input, 10)
+	}
+	if output != 0 {
+		dst = append(dst, `,"o":`...)
+		dst = strconv.AppendInt(dst, output, 10)
+	}
+	if read != 0 {
+		dst = append(dst, `,"r":`...)
+		dst = strconv.AppendInt(dst, read, 10)
+	}
+	if write != 0 {
+		dst = append(dst, `,"w":`...)
+		dst = strconv.AppendInt(dst, write, 10)
+	}
+	return dst, nil
 }
 
 // writeCacheFile streams the usage cache JSON directly through a bufio.Writer

@@ -1112,3 +1112,154 @@ func TestBackfillCodexModelWindow(t *testing.T) {
 	write(t, path, codex(-1, "turn_context", line{"model": "latest"}))
 	check(info.Size(), 64<<10)
 }
+
+func TestTailLinkedStorageRoot(t *testing.T) {
+	r := newRig(t, 20*time.Millisecond)
+	r.clock.set(at(10))
+	alias := usagestats.Home{Engine: "claude", Path: t.TempDir(), Label: "moved"}
+	root := usagestats.TranscriptRoot(alias.Engine, alias.Path)
+	if err := os.Symlink(usagestats.TranscriptRoot("claude", r.home), root); err != nil {
+		t.Fatal(err)
+	}
+	r.svc.opts.Homes = func() []usagestats.Home {
+		return []usagestats.Home{alias, {Engine: "claude", Path: r.home}}
+	}
+	watch := r.svc.opts.Watch
+	var watched []string
+	r.svc.opts.Watch = func(roots []string, changed func([]string)) (func(), error) {
+		watched = roots
+		return watch(roots, changed)
+	}
+	write(t, r.path("a.jsonl"), user(0))
+	var got frames
+	cancel := r.svc.Subscribe(got.send)
+	defer cancel()
+	got.waitFor(t, "initial dispatch", func(f Frame) bool { return f.InFlight == 1 })
+	if len(watched) != 1 || watched[0] != root {
+		t.Fatalf("watched roots = %v", watched)
+	}
+	write(t, r.path("a.jsonl"), assistant(10, "m1", "A", 100, 0))
+	got.waitFor(t, "append through storage root", func(f Frame) bool { return f.Rate == 10 })
+	if st := r.svc.Stats(); st.Files != 1 || st.Reads != 2 {
+		t.Fatalf("shared storage read more than once: %+v", st)
+	}
+	if sources := r.svc.Sources(time.Minute); len(sources) != 1 || sources[0].Source != filepath.Join(root, "-work-a", "a.jsonl") {
+		t.Fatalf("lost logical transcript path: %+v", sources)
+	}
+}
+
+func TestHistoryStorageRootsMerge(t *testing.T) {
+	homes := []usagestats.Home{{Path: t.TempDir(), Engine: "claude"}, {Path: t.TempDir(), Engine: "claude"}}
+	roots := []string{filepath.Join(homes[0].Path, "projects"), filepath.Join(homes[1].Path, "projects")}
+	for i, root := range roots {
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(root, "a.jsonl"), user(0), assistant(5, root, "A", int64(7+i), 0))
+	}
+	s := New(Options{Homes: func() []usagestats.Home { return homes }, Now: func() time.Time { return at(10) }})
+	defer s.Close()
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	if got := s.History(t.Context(), q); got.Stats.Output != 15 {
+		t.Fatalf("independent roots: %+v", got.Stats)
+	}
+	// A failed listing, unlike a merge, must preserve the known file.
+	if err := os.Chmod(roots[1], 0100); err != nil {
+		t.Fatal(err)
+	}
+	paused := s.History(t.Context(), q)
+	if err := os.Chmod(roots[1], 0700); err != nil {
+		t.Fatal(err)
+	}
+	if paused.Stats.Output != 15 || s.Stats().Files != 2 {
+		t.Fatalf("lost unreadable root: %+v, %+v", paused.Stats, s.Stats())
+	}
+	if err := os.Rename(roots[1], roots[1]+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(roots[0], roots[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.History(t.Context(), q); got.Stats.Output != 7 || s.Stats().Files != 1 {
+		t.Fatalf("stale contribution after roots merged: %+v, %+v", got.Stats, s.Stats())
+	}
+}
+
+func TestHiddenOwnerHasReadableHardlink(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	homes := []usagestats.Home{{Path: a, Engine: "codex"}, {Path: b, Engine: "codex"}}
+	root, other := filepath.Join(a, "sessions"), filepath.Join(b, "sessions")
+	for _, name := range []string{root, other} {
+		if err := os.Mkdir(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	main := filepath.Join(root, "a.jsonl")
+	write(t, main, codex(5, "event_msg", line{"type": "token_count", "info": line{
+		"last_token_usage": line{"output_tokens": 7}, "total_token_usage": line{"total_tokens": 7}}}))
+	if err := os.Link(main, filepath.Join(other, "b.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(Options{Homes: func() []usagestats.Home { return homes }, Now: func() time.Time { return at(10) }})
+	defer svc.Close()
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	if h := svc.History(t.Context(), q); h.Stats.Output != 7 {
+		t.Fatal(h.Stats)
+	}
+	if err := os.Chmod(root, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0700)
+	if h := svc.History(t.Context(), q); h.Stats.Output != 7 || svc.Stats().Files != 1 {
+		t.Fatalf("unreadable alias duplicate: %+v %+v", h.Stats, svc.Stats())
+	}
+}
+
+func TestNamedAliasTargetReplaced(t *testing.T) {
+	for _, mode := range []string{"discovery", "link first", "target first"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newRig(t, time.Second)
+			r.clock.set(at(10))
+			s := r.svc
+			if mode != "discovery" {
+				s.catchUp(s.opts.Homes(), true, nil)
+			}
+			// The session name wins even if the watcher reports the target first.
+			alias, target := r.path("aaaaaaaa-0000-0000-0000-000000000012.jsonl"), r.path("b.jsonl")
+			write(t, target, user(0), assistant(5, "old", "A", 7, 0))
+			if err := os.Symlink(target, alias); err != nil {
+				t.Fatal(err)
+			}
+			paths := []string{alias, target}
+			if mode == "target first" {
+				paths[0], paths[1] = target, alias
+			}
+			s.catchUp(s.opts.Homes(), mode == "discovery", paths)
+			check := func(want int64) {
+				t.Helper()
+				got := s.meter.History(at(0), at(10), time.Minute, DimNone, nil)
+				if got.Stats.Output != want || got.Stats.Requests != 1 || s.Stats().Files != 1 || s.files[alias] == nil {
+					t.Fatalf("expected one session with output %d: %+v stats=%+v", want, got.Stats, s.Stats())
+				}
+			}
+			check(7)
+			// A same-length rewrite without an inode change must also reach the owner.
+			if err := os.Truncate(target, 0); err != nil {
+				t.Fatal(err)
+			}
+			write(t, target, user(0), assistant(5, "mid", "A", 6, 0))
+			if err := os.Chtimes(target, at(8), at(8)); err != nil {
+				t.Fatal(err)
+			}
+			s.catchUp(s.opts.Homes(), false, []string{target})
+			check(6)
+			// Only the target is notified, although both names change identity.
+			write(t, target+".new", user(0), assistant(5, "new", "A", 5, 0))
+			if err := os.Rename(target+".new", target); err != nil {
+				t.Fatal(err)
+			}
+			s.catchUp(s.opts.Homes(), false, []string{target})
+			check(5)
+		})
+	}
+}

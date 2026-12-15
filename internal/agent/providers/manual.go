@@ -1644,24 +1644,39 @@ func ClaudeTailTitle(path string) string { return manualClaudeTitle(path) }
 type manualUsageState struct {
 	usage         model.Usage
 	hasUsage      bool
+	total         codexTokens
 	effort        string
 	modelDeclared bool // an explicit selection takes precedence over token_count.info
 }
 
 type manualUsagePatch struct {
-	hasModel   bool
-	model      string
-	hasEffort  bool
-	effort     string
-	hasContext bool
-	context    int
-	at         time.Time
-	source     string
-	hasWindow  bool
-	window     int
-	hasTotal   bool
-	telemetry  *model.TelemetryUsage
-	cache      *model.PromptCache
+	hasModel                bool
+	model                   string
+	hasEffort               bool
+	effort                  string
+	hasContext              bool
+	context                 int
+	at                      time.Time
+	source                  string
+	hasWindow               bool
+	window                  int
+	hasTotal, totalComplete bool
+	total                   codexTokens
+}
+
+// The tail is scanned newest first. Stop borrowing missing fields at
+// the first different balance, including across incremental reads.
+func (p *manualUsagePatch) includeTotal(older codexTokens) {
+	switch {
+	case !p.hasTotal:
+		p.total, p.hasTotal = older, true
+	case p.total.replayOf(older):
+		p.total = p.total.withDetails(codexTokens{}, older, codexTokens{})
+	default:
+		p.totalComplete = true
+		return
+	}
+	p.totalComplete = p.total.Cached && p.total.Written && p.total.hasOutput
 }
 
 type manualClaudeUsageRecord struct {
@@ -1770,7 +1785,7 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 			}
 			return !(patch.hasModel && patch.hasContext && patch.hasEffort)
 		case "codex":
-			needUsage := !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.hasTotal)
+			needUsage := !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.totalComplete)
 			if !needUsage {
 				if patch.hasEffort {
 					return false
@@ -1845,20 +1860,14 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 						// Reverse scan: keep looking for a picker or turn.
 						patch.model = info.name()
 					}
-					if !patch.hasTotal {
-						ct, ok := info.TotalTokenUsage.tokens()
-						if !ok {
-							return true
+					if !patch.totalComplete {
+						if ct, ok := info.TotalTokenUsage.tokens(); ok {
+							patch.includeTotal(ct)
 						}
-						// Single hasTotal flag keeps Telemetry and Cache atomic so a newer
-						// total_token_usage without cached_input_tokens clears Cache to nil.
-						patch.telemetry = ct.telemetry(-1)
-						patch.cache = ct.cache(-1, -1)
-						patch.hasTotal = true
 					}
 				}
 			}
-			return !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.hasTotal && patch.hasEffort)
+			return !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.totalComplete && patch.hasEffort)
 		}
 		return false
 	})
@@ -1886,8 +1895,13 @@ func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
 		u.Window = p.window
 	}
 	if p.hasTotal {
-		u.Telemetry = p.telemetry
-		u.Cache = p.cache
+		// A different balance replaces both values, including a missing cache.
+		if !p.totalComplete {
+			p.includeTotal(s.total)
+		}
+		s.total = p.total
+		u.Telemetry = s.total.telemetry(-1)
+		u.Cache = s.total.cache(-1, -1)
 	}
 }
 

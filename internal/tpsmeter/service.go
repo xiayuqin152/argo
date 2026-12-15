@@ -6,6 +6,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -81,6 +82,7 @@ type Service struct {
 
 type tailFile struct {
 	path, engine, home, cli string
+	aliases                 []string
 	info                    os.FileInfo
 	scanner                 *providers.RateScanner
 }
@@ -194,9 +196,14 @@ func (s *Service) run(stop, done, prevDone chan struct{}) {
 	}
 	homes := s.opts.Homes()
 	var roots []string
+	var watched []os.FileInfo
 	for _, h := range homes {
 		root := usagestats.TranscriptRoot(h.Engine, h.Path)
 		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			if slices.ContainsFunc(watched, func(prev os.FileInfo) bool { return os.SameFile(prev, info) }) {
+				continue
+			}
+			watched = append(watched, info)
 			roots = append(roots, root)
 		}
 	}
@@ -299,6 +306,7 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 	var targets []*tailFile
 	var retired []string
 	if !discover {
+	changes:
 		for _, path := range paths {
 			h, ok := homeOf(homes, path)
 			if !ok {
@@ -310,6 +318,25 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 			}
 			tf := s.files[path]
 			regular := err == nil && info.Mode().IsRegular()
+			if tf == nil {
+				// An atomic replacement can notify only the target of a
+				// preferred session symlink. Recheck its previous owner too.
+				for _, other := range s.files {
+					if other.engine != h.Engine {
+						continue
+					}
+					if slices.Contains(other.aliases, path) {
+						tf = other
+						break
+					}
+					if regular && os.SameFile(info, other.info) {
+						// A newly created alias can change which session
+						// owns the file, regardless of notification order.
+						discover = true
+						break changes
+					}
+				}
+			}
 			if tf != nil && (!regular || !os.SameFile(info, tf.info)) {
 				// The selected path went away. A previously skipped hard link
 				// can now be the only remaining path to this transcript.
@@ -319,20 +346,13 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 			if !regular {
 				continue
 			}
-			if tf == nil {
-				// Only a new name needs an alias check. Ordinary appends
-				// continue to touch just the notified file.
-				for _, other := range s.files {
-					if other.engine == h.Engine && os.SameFile(info, other.info) {
-						tf = other
-						break
-					}
-				}
+			if tf != nil && tf.path != path {
+				// Process a write through an alias against the chosen owner,
+				// including same-size rewrites and changes in the saved size.
+				path = tf.path
+				h = usagestats.Home{Engine: tf.engine, Path: tf.home, Label: tf.cli}
 			}
-			if tf == nil || tf.path == path {
-				tf = s.track(h, path, info, cutoff)
-			}
-			if tf != nil {
+			if tf := s.track(h, path, info, cutoff); tf != nil {
 				targets = append(targets, tf)
 			}
 		}
@@ -340,7 +360,11 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 	if discover {
 		targets = targets[:0]
 		unseen := maps.Clone(s.files)
+		var incomplete []usagestats.Home
 		for _, tree := range usagestats.ListHomeTranscripts(context.Background(), homes) {
+			if tree.Err != nil {
+				incomplete = append(incomplete, tree.Home)
+			}
 			for _, file := range tree.Files {
 				path, info := file.Path, file.Info
 				delete(unseen, path)
@@ -351,15 +375,21 @@ func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string
 					continue
 				}
 				if tf := s.track(tree.Home, path, info, cutoff); tf != nil {
+					tf.aliases = file.Aliases
 					targets = append(targets, tf)
 				}
 			}
 		}
-		// A readable path excluded by discovery is an alias. Keep only
-		// temporarily inaccessible files of a still-configured home.
-		for path := range unseen {
-			if _, active := homeOf(homes, path); active {
-				if _, err := os.Stat(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// A directory can be searchable but not listable. Preserve the
+		// previous file unless it disappeared or a readable alias took over.
+		for path, tf := range unseen {
+			if _, failed := homeOf(incomplete, path); failed {
+				info, err := os.Stat(path)
+				stillPresent := err == nil && info.Mode().IsRegular() && os.SameFile(tf.info, info)
+				unknown := err != nil && !errors.Is(err, os.ErrNotExist)
+				if (stillPresent || unknown) && !slices.ContainsFunc(targets, func(other *tailFile) bool {
+					return other.engine == tf.engine && os.SameFile(other.info, tf.info)
+				}) {
 					continue
 				}
 			}
@@ -393,9 +423,11 @@ func homeOf(homes []usagestats.Home, path string) (usagestats.Home, bool) {
 
 // track returns the tail of path, starting a new one at its recent part.
 func (s *Service) track(h usagestats.Home, path string, info os.FileInfo, cutoff time.Time) *tailFile {
+	var aliases []string
 	if tf := s.files[path]; tf != nil {
 		if info.Size() == tf.info.Size() && !info.ModTime().Equal(tf.info.ModTime()) {
 			// A same-length rewrite cannot be consumed as an append.
+			aliases = tf.aliases
 			s.drop(path)
 		} else {
 			tf.info, tf.home = info, h.Path
@@ -415,7 +447,7 @@ func (s *Service) track(h usagestats.Home, path string, info os.FileInfo, cutoff
 	if err != nil {
 		return nil
 	}
-	tf := &tailFile{path: path, info: info, engine: h.Engine, home: h.Path, cli: h.Label, scanner: providers.NewRateScanner(h.Engine, path, offset)}
+	tf := &tailFile{path: path, aliases: aliases, info: info, engine: h.Engine, home: h.Path, cli: h.Label, scanner: providers.NewRateScanner(h.Engine, path, offset)}
 	s.files[path] = tf
 	return tf
 }

@@ -221,9 +221,10 @@ func IsTranscript(root, path string) bool {
 
 // TranscriptFile pairs a transcript with the stat used to select it.
 type TranscriptFile struct {
-	Path string
-	Info os.FileInfo
-	link bool
+	Path    string
+	Info    os.FileInfo
+	Aliases []string // other names a watcher can report for this file
+	link    bool
 }
 
 // transcriptID identifies a physical file within an engine. Multiple homes
@@ -278,9 +279,11 @@ func ListHomeTranscripts(ctx context.Context, homes []Home) []TranscriptTree {
 			id := identifyTranscript(home.Engine, file.Info)
 			if prev := owners[id]; prev != nil {
 				if !file.preferredTo(*prev, home.Engine) {
+					prev.Aliases = append(prev.Aliases, file.Path)
 					file.Path = ""
 					continue
 				}
+				file.Aliases = append(prev.Aliases, prev.Path)
 				prev.Path = ""
 			}
 			owners[id] = file

@@ -39,6 +39,112 @@ func budgetTestServer(t *testing.T) *Server {
 	return s
 }
 
+func budgetRecordWriter(t *testing.T, path string) func(string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return func(record string) {
+		t.Helper()
+		if _, err := f.WriteString(record + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Exercise the native file, Hub polls and manifest notices with the same
+// two-model bill used by the history and session views.
+func TestBudgetProgressCodexSparseTotals(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := budgetTestServer(t)
+	home := t.TempDir()
+	dir := filepath.Join(home, "sessions", "2026", "11", "02")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-root.jsonl")
+	m := model.Manifest{ID: store.NewID(), RootSessionID: "root", CWD: home, NativeHome: home,
+		Transcript: path, Profile: model.Profile{Engine: "codex"}, Budget: &model.Budget{Cost: 29997, Tokens: 19985}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(home, "config.json")
+	write(t, config, `{"usage":{"pricing":{
+		"A":{"input":1000000,"output":2000000,"cache_read":250000,"cache_write":1500000},
+		"B":{"input":2000000,"output":4000000,"cache_read":500000,"cache_write":3000000}
+	}}}`)
+	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	stats, err := usagestats.New(usagestats.Options{ConfigFile: config, StateFile: filepath.Join(home, "stats.json"),
+		Homes: []usagestats.Home{{Engine: "codex", Path: home}}, Location: time.UTC, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stats.Close()
+	s.BudgetCost = stats.CostByModel
+	notices := 0
+	s.OnAgentBudget = func(string, string, string) { notices++ }
+	appendRecord := budgetRecordWriter(t, path)
+	count := func(last, total string) {
+		t.Helper()
+		appendRecord(`{"timestamp":"2026-11-02T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":` + last + `,"total_token_usage":` + total + `}}}`)
+	}
+	check := func(requests, fresh, gross int64, cost float64, wantNotices int) {
+		t.Helper()
+		v, err := s.agents.team(m.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.agents.evaluateBudget(m.ID, v, now)
+		b := v.Budget
+		if b == nil || !b.CostKnown || valueOf(b.CostUsed) != cost || !b.TokensKnown ||
+			b.TokensUsed != fresh || b.TokensTotal != gross || notices != wantNotices {
+			t.Fatalf("budget=%+v notices=%d, want %d/%d cost=%v notices=%d", b, notices, fresh, gross, cost, wantNotices)
+		}
+		if err := stats.Scan(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		session, err := stats.SessionUsage("codex", home, "", "root")
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary := stats.Summary(1)
+		for _, got := range []usagestats.Bucket{session.Bucket, summary.Today} {
+			if got.Requests != requests || got.Total != gross || got.Total-got.CacheRead != fresh || valueOf(got.Cost) != cost || got.CostPartial {
+				t.Fatalf("wrong session or history bill: %+v", got)
+			}
+		}
+	}
+	const a = `{"input_tokens":10000,"cached_input_tokens":12,"cache_write_input_tokens":4,"output_tokens":2,"total_tokens":10002}`
+	const b = `{"input_tokens":10000,"cached_input_tokens":8,"cache_write_input_tokens":4,"output_tokens":2,"total_tokens":10002}`
+	const sparse = `{"input_tokens":10000,"output_tokens":2}`
+	appendRecord(`{"type":"session_meta","payload":{"id":"root","model":"A"}}`)
+	count(a, a)
+	check(1, 9990, 10002, 9997, 0)
+	appendRecord(`{"type":"turn_context","payload":{"model":"B"}}`)
+	count(sparse, sparse)
+	check(1, 9990, 10002, 9997, 0)
+	// A costs 9984 + 4 + 3 + 6. B costs 19976 + 8 + 4 + 12.
+	// Its last usage exactly accounts for the cumulative increase.
+	count(b, `{"input_tokens":20000,"output_tokens":4,"total_tokens":20004}`)
+	check(2, 19984, 20004, 29997, 1)
+	count(sparse, `{"total_tokens":20004}`)
+	s.agents.forget(nil)
+	check(2, 19984, 20004, 29997, 1)
+	parts := stats.Summary(1).ByModel
+	if len(parts) != 2 || parts[0].Name != "A" || valueOf(parts[0].Cost) != 9997 ||
+		parts[1].Name != "B" || valueOf(parts[1].Cost) != 20000 {
+		t.Fatalf("model charges = %+v", parts)
+	}
+	saved, err := store.Manifest(m.ID)
+	if err != nil || saved.Budget == nil || saved.Budget.Notice == nil || saved.Budget.Notice.Kind != model.BudgetCost || saved.Budget.Notice.Value != 29997 {
+		t.Fatalf("persisted budget=%+v, err=%v", saved.Budget, err)
+	}
+}
+
 // Picking a new model changes the current model immediately. Only tokens
 // consumed after the switch should be billed at the new rate.
 func TestBudgetProgressModelSwitch(t *testing.T) {
@@ -81,17 +187,7 @@ func TestBudgetProgressModelSwitch(t *testing.T) {
 				}
 				path = filepath.Join(dir, "otel.jsonl")
 			}
-			f, err := os.Create(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			appendRecord := func(line string) {
-				t.Helper()
-				if _, err := f.WriteString(line + "\n"); err != nil {
-					t.Fatal(err)
-				}
-			}
+			appendRecord := budgetRecordWriter(t, path)
 			poll := func() *budgetView {
 				t.Helper()
 				v, err := s.agents.team(m.ID, "")

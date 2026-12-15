@@ -427,6 +427,75 @@ func TestWarmScanModelOnlyAppendAndIncompleteTail(t *testing.T) {
 	}
 }
 
+func TestWarmScanReplacementAfterDiscovery(t *testing.T) {
+	codex := t.TempDir()
+	path := filepath.Join(codex, "sessions", "rollout.jsonl")
+	stamp := fixedNow().Format(time.RFC3339)
+	pad := line(map[string]string{"type": "progress", "data": strings.Repeat("x", headBytes)})
+	writeFile(t, path, pad+codexTokens(stamp, 1, 0, 7))
+	svc := newTestService(t, t.TempDir(), codex, "")
+	defer svc.Close()
+	scan(t, svc)
+	appendFile(t, path, codexTokens(stamp, 1, 0, 3))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := scanItem{home: svc.opts.Homes[1], path: path, info: info, prev: svc.files[path]}
+	it.action = classify(path, it.prev, info, time.Time{})
+	if it.action != actionAppend {
+		t.Fatal("expected a normal append before replacement")
+	}
+	legacy := *it.prev
+	legacy.Identity = fileIdentity{}
+	if classify(path, &legacy, info, time.Time{}) != actionReset {
+		t.Fatal("resumed from an index without file identity")
+	}
+	// The directory entry changes after classification but before open.
+	writeFile(t, path+".new", pad+codexTokens(stamp, 1, 0, 2)+codexTokens(stamp, 1, 0, 3))
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	got := readItem(t.Context(), it)
+	if got.readErr != nil || !got.reset || len(got.records) != 2 || got.records[0].Output != 2 || got.records[1].Output != 3 {
+		t.Fatalf("used a cursor from another file: %+v", got)
+	}
+	day := dayNumber(fixedNow(), svc.loc)
+	st, _, err := mergeItem(it, got, &scanDedupe{}, day, day, svc.loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.Stat(path)
+	if err != nil || classify(path, st, current, time.Time{}) != actionKeep {
+		t.Fatalf("replacement cursor did not retain the opened file identity: %v", err)
+	}
+}
+
+func TestWarmScanRebuildsCumulativeOnlyCursor(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "rollout.jsonl")
+	stamp := fixedNow().Format(time.RFC3339)
+	writeFile(t, path, codexTokensCumulative(stamp, 10, 5, 7, 10, 5, 7))
+	svc := newTestService(t, t.TempDir(), home, "")
+	scan(t, svc)
+	svc.Close()
+	// The previous v6 index kept the balance but no per-call split.
+	old := readCacheFile(t, svc.statePath)
+	old.Files[path].Codex = &providers.CodexTotal{Total: 17}
+	old.Files[path].Buckets[0].Input += 17
+	old.Files[path].Buckets[0].Requests++
+	writeFile(t, svc.statePath, line(old))
+	resumed, err := New(svc.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	scan(t, resumed)
+	if got := resumed.Summary(1).Today; got.Input != 5 || got.Output != 7 || got.CacheRead != 5 || got.Requests != 1 {
+		t.Fatalf("stale charge reused without a per-call split: %+v", got)
+	}
+}
+
 func TestScanRetriesUnreadableSurvivingFork(t *testing.T) {
 	home := t.TempDir()
 	owner := filepath.Join(home, "projects", "-w", "a.jsonl")
