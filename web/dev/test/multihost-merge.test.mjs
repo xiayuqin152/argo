@@ -46,20 +46,15 @@ test('a browserHistory clear answer is handled before the host/workspace filter'
   assert.ok(ack > 0 && filter > 0 && ack < filter, 'the answer must not depend on the host on screen');
 });
 
-// The loomd version warning (D49 S-3) belongs to the host it is about.
-test('an argo mismatch warning is kept per host', async () => {
+test('legacy version notices cannot offer to replace a remote runtime', async () => {
   const { win } = shell();
-  win.loomNative.links = { [B]: { mismatch: '远程上的 Argo 较新', mismatchTitle: 'B 较新', mismatchDowngrade: true } };
+  win.loomNative.links = { [B]: { mismatch: 'old', mismatchDowngrade: true, connection: 'live' } };
   const link = await import(`../../js/link.js?${Date.now()}`);
   link.initLink();
-  assert.equal(link.linkMismatch(B)?.short, '远程上的 Argo 较新', 'bootstrap value of B');
-  assert.equal(link.linkMismatch(A), null, 'not shown for A');
-  assert.equal(link.linkMismatchDowngrade(B), true);
-  win.dispatch({ type: 'loomdMismatch', hostID: A, short: 'Argo 较新', title: 'A 较旧', downgrade: false });
-  assert.equal(link.linkMismatch(A)?.title, 'A 较旧');
-  win.dispatch({ type: 'loomdMismatch', hostID: B, short: null });
-  assert.equal(link.linkMismatch(B), null, 'B matches again');
-  assert.equal(link.linkMismatch(A)?.short, 'Argo 较新', 'A keeps its own warning');
+  win.dispatch({ type: 'loomdMismatch', hostID: A, short: 'old', downgrade: true });
+  assert.equal(link.linkDetail(B).state, 'live');
+  assert.equal('mismatch' in link.linkDetail(B), false);
+  assert.equal('mismatch' in link.linkDetail(A), false);
 });
 
 // T3 / S3: the closed-terminal record is removed from the list of the host and
@@ -118,7 +113,7 @@ test('the cached Agent catalog is kept per host', () => {
   assert.match(src, /export function cachedProfiles\(hostID = activeHostID\(\)\)/);
   assert.match(src, /memory\.get\(hostID\)/);
   assert.match(src, /storageSlot\(KEY, hostID\)/);
-  assert.match(src, /apiFor\(hostID\)\.profiles\(\)/);
+  assert.match(src, /apiFor\(hostID\)\.profiles\(\{ rescan \}\)/);
   assert.doesNotMatch(src, /app\.profiles\.length\) return app\.profiles/, 'the focused host\'s list is not every host\'s cache');
   const menu = read('terminals.js');
   assert.match(menu, /cachedProfiles\(menuHost\)/);

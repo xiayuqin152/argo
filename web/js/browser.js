@@ -640,8 +640,11 @@ class BrowserPane {
     this.netLoading = false;
     this.netSticky = false;
     this.downloadBar = h('div.bw-downloads', { hidden: true, 'aria-label': '网页下载' });
-    this.el = h('div.pane.bw-pane', { dataset: { pane: this.key, browser: this.id } }, this.head, this.bar, this.assistBar, this.agentBar, this.connectionState, this.netHint, this.downloadBar, this.view);
-    for (const type of ['pointerdown', 'keydown']) this.el.addEventListener(type, (event) => { if (event.isTrusted) this.retain(); }, true);
+    if (this.st.terminal) this.makePreview();
+    this.el = h('div.pane.bw-pane', { dataset: { pane: this.key, browser: this.id } }, this.head, this.bar, this.assistBar, this.agentBar, this.connectionState, this.netHint, this.downloadBar, this.previewBar, this.view);
+    for (const type of ['pointerdown', 'keydown']) this.el.addEventListener(type, (event) => {
+      if (event.isTrusted && !this.previewBar?.contains(event.target)) this.retain();
+    }, true);
     this.el.addEventListener('focusin', () => { notePaneFocus(this.key); this.sendFrame(true); });
     this.el.addEventListener('mousedown', () => { notePaneFocus(this.key); this.sendFrame(true); });
     this.ro = new ResizeObserver(() => { count('browser.resize'); scheduleFrames(); });
@@ -663,7 +666,57 @@ class BrowserPane {
   cur() { return tabById(this.st.tab); }
   group() { return groups.find((g) => g.id === this.st.group); }
   pageTabs() { return M.paneTabs(tabs, this.st.group); }
+  makePreview() {
+    this.previewSite = h('span.bw-preview-site');
+    this.previewAction = h('span.bw-preview-action');
+    const expand = h('button.bw-preview-open', { type: 'button', title: '展开浏览器', 'aria-label': '展开浏览器',
+      onclick: () => this.expandPreview() }, globe(), this.previewSite, this.previewAction);
+    const take = h('button.bw-preview-take', { type: 'button', hidden: !this.native, title: '展开网页，暂停 Agent 的写操作',
+      onclick: () => this.expandPreview(true) }, '接管');
+    this.previewBar = h('div.bw-preview-bar', expand, take,
+      h('button.icon-btn', { type: 'button', title: '展开浏览器', 'aria-label': '并排查看网页', onclick: () => this.expandPreview() }, icon('maximize')),
+      h('button.icon-btn', { type: 'button', title: '收起浏览器，网页在后台保持打开', 'aria-label': '收起浏览器', onclick: () => void this.hidePane() }, icon('chevronDown')));
+    this.previewToggle = h('button.icon-btn.bw-preview-toggle', { type: 'button', title: '缩至会话小窗', 'aria-label': '缩至会话小窗',
+      onclick: () => {
+        this.compact = true;
+        this.renderPreview(this.cur());
+        this.previewBar.querySelector('button').focus({ preventScroll: true });
+      } }, icon('restore'));
+    this.bar.append(this.previewToggle);
+    this.compact = !!this.st.autoBrowser;
+  }
+  expandPreview(take = false) {
+    const t = this.cur();
+    if (!t || this.disposed || this.ws !== app.wsId || this.hostID !== activeHostID()) return;
+    this.compact = false;
+    this.retain();
+    this.renderPreview(t);
+    if (take) nativeBrowser('takeover', { tab: t.id });
+    this.focus();
+  }
+  renderPreview(t) {
+    const enabled = !!t && this.connectionState.hidden && app.settings.browserPreview
+      && !t.takeover && !assistance.has(t.id) && t.owner !== 'user' && !loadErrors.has(t.id)
+      && !this.findUI.state.open && recording?.pane !== this.key && picking !== t.id && !this.st.detached;
+    if (this.previewToggle.hidden !== !enabled) this.previewToggle.hidden = !enabled;
+    this.el.classList.toggle('bw-previewing', enabled && this.compact);
+    if (!enabled || !this.compact) return;
+    // Only a host and a verb are needed here. Keep URLs, selectors and typed
+    // values out of the card and its accessible labels.
+    const act = activity.get(this.st.run || this.st.session || this.st.terminal);
+    const live = M.busyActivity(act) && act.tab === t.id;
+    const site = domainOf(t.url) || '浏览器';
+    const action = live ? M.actionText(act.op) : t.loading ? '加载中' : '已打开';
+    if (this.previewSite.textContent !== site) this.previewSite.textContent = site;
+    if (this.previewAction.textContent !== action) this.previewAction.textContent = action;
+    this.previewBar.classList.toggle('is-busy', live);
+  }
   retain() {
+    if (this.compact) {
+      this.compact = false;
+      this.el.classList.remove('bw-previewing');
+      scheduleFrames();
+    }
     if (!this.st.autoBrowser) return;
     delete this.st.autoBrowser;
     saveUiNow();
@@ -1011,7 +1064,10 @@ class BrowserPane {
     const visible = !this.disposed && this.ws === app.wsId && !!t && this.native && !document.hidden &&
       !loadErrors.has(t.id) &&
       this.view.isConnected && this.view.offsetParent !== null && b.width > 0 && b.height > 0;
-    return { tab: t ? t.id : null, rect: { x: b.left, y: b.top, width: b.width, height: b.height }, visible };
+    // A compact request may be a full pane after switching to terminal mode
+    // or zooming the split. Only shrink the native surface in a visible card.
+    const preview = visible && this.previewBar?.offsetHeight > 0;
+    return { tab: t ? t.id : null, rect: { x: b.left, y: b.top, width: b.width, height: b.height }, visible, preview };
   }
   applyToolbarForWidth(barWidth) {
     this.lastBarWidth = barWidth;
@@ -1045,10 +1101,10 @@ class BrowserPane {
   commitFrame(force = false) {
     const f = this.frame();
     if (recording?.pane === this.key && !f.visible && !overlayOpen() && !document.hidden) stopRecording();
-    const key = `${f.tab}|${f.visible}|${f.rect.x},${f.rect.y},${f.rect.width},${f.rect.height}`;
+    const key = `${f.tab}|${f.visible}|${!!f.preview}|${f.rect.x},${f.rect.y},${f.rect.width},${f.rect.height}`;
     if (!force && key === this.sentFrame) { count('browser.frameSkipped'); return f; }
     this.sentFrame = key;
-    nativeAction({ type: 'browserFrame', hostID: this.hostID, pane: this.key, ws: this.ws, tab: f.tab, rect: f.rect, visible: f.visible });
+    nativeAction({ type: 'browserFrame', hostID: this.hostID, pane: this.key, ws: this.ws, tab: f.tab, rect: f.rect, visible: f.visible, ...(f.preview && { preview: true }) });
     // B-01: which tab is on screen decides whether a browser ask-user is being read.
     const shown = `${f.tab}|${f.visible}`;
     if (shown !== this.shownKey) { this.shownKey = shown; bus.emit('browser-shown'); }
@@ -1330,6 +1386,7 @@ class BrowserPane {
     // 「允许 Agent」 control already says so, so the banner only reports problems.
     const hidden = !feedRetry && !feedStopped && this.native && host?.connected && host?.ready && !host?.stale;
     if (this.connectionState.hidden !== hidden) this.connectionState.hidden = hidden;
+    if (this.previewBar) this.renderPreview(this.cur());
     if (hidden) {
       if (this.connSig === 'hidden') return;
       this.connSig = 'hidden';
@@ -2510,7 +2567,7 @@ function showClaimed(a) {
   let p = findPane((x) => x.st.group === a.group);
   if (!p) { autoOpen(a); p = findPane((x) => x.st.group === a.group); }
   if (!p) return;
-  if (p.st.autoBrowser) p.retain();
+  if (p.st.autoBrowser || p.compact) p.retain();
   p.show(a.tab);
   revealPane(p.key, { focus: false });
 }
@@ -2566,7 +2623,7 @@ export function openAgentTab(run, { focus = true } = {}) {
   const session = groups.find((g) => g.id === group)?.session || `${workspace}/run/${run}`;
   undismiss({ run, group, session, terminal: tp?.id || ag?.terminal });
   const p = findPane((x) => group ? x.st.group === group : x.st.run === run);
-  if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
+  if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
   Object.assign(paneState(leaf.id), { tab, run, group: group || null, terminal: tp?.id || null });
   const np = addSessionBrowser(leaf, tp);
@@ -2582,7 +2639,7 @@ export function openTerminalTab(terminal, { focus = true } = {}) {
   const session = groups.find((g) => g.id === group)?.session || `${workspace}/terminal/${terminal}`;
   undismiss({ group: group || '', session, terminal });
   const p = findPane((x) => !x.disposed && (!x.ws || x.ws === workspace) && (group ? x.st.group === group : (x.agentTerminal?.() || x.st.terminal) === terminal));
-  if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
+  if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
   Object.assign(paneState(leaf.id), { tab, run: null, group: group || null, terminal, session });
   const np = addSessionBrowser(leaf, tp);
@@ -2667,27 +2724,27 @@ addAgentRowExtra((a) => {
   if (!a || (a.ws && a.ws !== workspace)) return null;
   if (a.run) {
     // B-01: waiting in ask-user is the Agent waiting for you, not using the browser.
-    const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentRun?.() || bp.st?.run) === a.run);
+    const open = findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentRun?.() || bp.st?.run) === a.run);
     const model = M.agentBadgeModel({
       ask: M.browserAsk(a),
       busy: M.busyActivity(activity.get(a.run)),
       tabCount: M.agentTabCount(tabs, a.run),
-      paneOpen: open,
+      paneOpen: !!open,
     });
-    if (!model) return null;
+    if (!model || (model.kind === 'busy' && open && visiblePane(open.key))) return null;
     if (model.kind === 'ask') return { node: Object.assign(askBadge(a.run, model.tab), { tabIndex: -1 }), label: '等你在浏览器里操作' };
     return { node: Object.assign(busyBadge(a.run, model.label, { kind: model.kind, title: model.title }), { tabIndex: -1 }), label: model.terminalLabel };
   }
   if (a.terminal) {
     const groupList = typeof groups !== 'undefined' ? groups : [];
-    const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentTerminal?.() || (!bp.agentRun?.() && !bp.st?.run && bp.st?.terminal)) === a.terminal);
+    const open = findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentTerminal?.() || (!bp.agentRun?.() && !bp.st?.run && bp.st?.terminal)) === a.terminal);
     const model = M.agentBadgeModel({
       ask: M.browserAsk(a),
       busy: M.busyActivity(activity.get(a.terminal)) || M.busyActivity(activity.get(`${workspace}/terminal/${a.terminal}`)),
       tabCount: typeof M.terminalTabCount === 'function' ? M.terminalTabCount(tabs, a.terminal, groupList) : 0,
-      paneOpen: open,
+      paneOpen: !!open,
     });
-    if (!model) return null;
+    if (!model || (model.kind === 'busy' && open && visiblePane(open.key))) return null;
     if (model.kind === 'ask') return { node: Object.assign(askBadge('', model.tab, undefined, { terminal: a.terminal }), { tabIndex: -1 }), label: '等你在浏览器里操作' };
     return { node: Object.assign(busyBadge('', model.label, { kind: model.kind, title: model.title, terminal: a.terminal }), { tabIndex: -1 }), label: model.terminalLabel };
   }
@@ -2722,7 +2779,7 @@ export async function showTab(tab, { run = null, terminal = null, focus = true, 
     || (run && findPane((x) => x.st.run === run))
     || (termId && findPane((x) => (group ? x.st.group === group : (x.agentTerminal?.() || x.st.terminal) === termId)))
     || findPane((x) => x.cur()?.id === tab);
-  if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; p.show(tab); revealPane(p.key, { focus, intent, valid: current }); if (typeof badges === 'function') badges(); return true; }
+  if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; p.show(tab); revealPane(p.key, { focus, intent, valid: current }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
   Object.assign(paneState(leaf.id), { tab, run: run || null, group, terminal: tp?.id || termId || null, ...(session ? { session } : {}) });
   const np = addSessionBrowser(leaf, tp);

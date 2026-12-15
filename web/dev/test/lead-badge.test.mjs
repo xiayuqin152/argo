@@ -78,7 +78,7 @@ function assertWorkers(rendered, count) {
 function terminalTeamEntry({ leader = true, members = [{}], usage = null, managed = true, editor = false } = {}) {
   const events = [], menus = [];
   const summary = { run: 'owner-run', ws: 'owner-ws', title: 'argo', leader, members, usage };
-  const app = { agentsByWs: new HostScopedMap(() => 'other-active-host') };
+  const app = { settings: { workspaceMode: 'terminal' }, agentsByWs: new HostScopedMap(() => 'other-active-host') };
   app.agentsByWs.bound('owner-host').set('owner-ws', [summary]);
   app.agentsByWs.set('owner-ws', [{ ...summary, run: 'unrelated-run', leader: false, members: [] }]);
   const node = () => Object.assign(h('span'), { dataset: {}, classList: { toggle: noop } });
@@ -172,7 +172,7 @@ function tabPage(initial, createPane = null) {
   const tab = { id: 'tab', focus: pane.key, tree: { k: pane.kind, id: pane.id } };
   const tabsEl = { children: [], querySelector: noop };
   const sandbox = {
-    app, activeHostID: () => host, leadBadge, tabsEl, paintTileJoin: noop, deferRender: () => false, count: noop,
+    app, activeHostID: () => host, leadBadge, tabsEl, paintTileJoin: noop, syncSessionTitle: noop, deferRender: () => false, count: noop,
     T: () => ({ active: tab.id, tabs: [tab] }), renaming: null, panes: new Map([[pane.key, pane]]),
     document: { activeElement: null }, workspaceTags: () => new Map(), overlapSummary: noop,
     pendingNewTab: null, pendingNewTabs: new Map(), broadcasts: new Set(), canRename: () => false,
@@ -522,7 +522,7 @@ test('workspace Agent disclosure keeps keyboard focus and native click semantics
   const build = (agentOpen) => {
     const calls = [];
     const toggle = vm.runInNewContext(source, { ...page.sandbox,
-      items: [{}], agentOpen, ws: { id: 'w' }, hostID: 'owner-host', multi: true,
+      sidebarStyle: 'persona', items: [{}], agentOpen, ws: { id: 'w' }, hostID: 'owner-host', multi: true,
       rid: (kind, id) => `${kind}:owner-host:${id}`, toggleWorkspace: () => calls.push(agentOpen), stamp: (node) => node,
     });
     return { toggle, calls };

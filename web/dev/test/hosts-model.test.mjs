@@ -108,13 +108,13 @@ test('the status bar summary counts remote hosts only and picks the worst state 
 });
 
 // D64: a host whose loomd is below the page protocol is shown as needing an
-// upgrade, is never online, and its one action is the shell's upgrade.
-test('a host that needs an Argo upgrade offers only the upgrade', () => {
+// upgrade, is never online, and its one action retries the handshake.
+test('an incompatible host can reconnect after a server-side update', () => {
   const views = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'needs-upgrade')]), router: [routed(DEV)], pageHost: LOCAL });
   const v = views.find((x) => x.id === DEV);
   assert.equal(v.state, 'needs-upgrade');
   assert.equal(v.online, false);
-  assert.deepEqual(v.action, { op: 'upgrade', label: '升级', interactive: true });
+  assert.deepEqual(v.action, { op: 'reconnect', label: '更新后重连', interactive: true });
   assert.equal(stateText(v), '需要升级');
   assert.equal(summarize(views).tone, 'warn');
 });

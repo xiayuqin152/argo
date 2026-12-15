@@ -229,9 +229,9 @@ test('row word: state text and suspected stuck only (OR-023, EX1-01)', () => {
 
 // The right-hand time column is Orca's formatShortTimeAgo: 「now」 under a
 // minute, then minutes, hours and days, each floored.
-test('shortAgo: now / Nm / Nh / Nd at their boundaries', () => {
+test('shortAgo: 刚刚 / Nm / Nh / Nd at their boundaries', () => {
   const M = 60e3, H = 60 * M, D = 24 * H;
-  for (const [ms, want] of [[-5e3, 'now'], [0, 'now'], [59e3, 'now'], [M, '1m'], [59 * M + 59e3, '59m'], [H, '1h'], [23 * H + 59 * M, '23h'], [D, '1d'], [9 * D + 5 * H, '9d'], [NaN, 'now']]) assert.equal(shortAgo(ms), want, String(ms));
+  for (const [ms, want] of [[-5e3, '刚刚'], [0, '刚刚'], [59e3, '刚刚'], [M, '1m'], [59 * M + 59e3, '59m'], [H, '1h'], [23 * H + 59 * M, '23h'], [D, '1d'], [9 * D + 5 * H, '9d'], [NaN, '刚刚']]) assert.equal(shortAgo(ms), want, String(ms));
 });
 
 test('rowAge: a managed row counts from its state, a hand-started one from its last signal; none without a time', () => {

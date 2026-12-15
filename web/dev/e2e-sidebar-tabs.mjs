@@ -247,7 +247,7 @@ async function runEngine(pw, engine) {
     const kept = await ev((run) => {
       const ws = __loom.app.wsId;
       const list = __loom.app.agentsByWs.get(ws);
-      __loom.app.agentsByWs.set(ws, list.map((a) => (a.run === run ? { ...a, updated: new Date(Date.now() + 5000).toISOString(), usage: { input: 99 } } : a)));
+      __loom.app.agentsByWs.set(ws, list.map((a) => (a.run === run ? { ...a, updated: new Date(Date.now() + 5000).toISOString(), usage: { ...a.usage, input: 99 } } : a)));
       __loom.sidebar.render();
       const now = document.querySelector(`.agent-row[data-id="${window.__row.dataset.id}"]`);
       const why = now === window.__row ? null : { sig: [window.__row._sig, now._sig], html: [window.__row.outerHTML, now.outerHTML] };
@@ -319,11 +319,13 @@ async function runEngine(pw, engine) {
     await until((run) => { const b = document.querySelector(`.agent-session-pane[data-run="${run}"] .agent-session-body`); const blk = b?.querySelector('.heal'); if (!blk) return false; const x = b.getBoundingClientRect(), y = blk.getBoundingClientRect(); return y.top >= x.top && y.top < x.bottom; }, 'WOW-06 点胶囊打开会话信息，出错块在视野里', C.run);
     ok(true, 'WOW-06 点胶囊打开会话信息的出错块');
     await ev(() => __loom.agents.closeDrawer());
+    await until(id => __loom.term.paneOf(id).isOnScreen(), 'WOW-06 关闭会话信息后回到原会话', C.terminal);
     await req(`/__mock/agents/${C.run}/state`, { state: 'done' });
     await until((sel) => !document.querySelector(sel)?.querySelector('.st.error'), 'WOW-03 C 恢复', rowSel(C));
     await req(`/api/agents/${C.run}/seen`, {});
     await req(`/api/agents/${A.run}/seen`, {});
     await until((sel) => !document.querySelector(sel)?.classList.contains('unread'), 'WOW-03 C 恢复后已看过', rowSel(C));
+    await until((sel) => document.querySelector(sel)?.hidden, 'WOW-06 恢复后胶囊消失', chipSel(C), 2000);
     const plain = await topicLook(C);
     ok(plain.color !== ETEXT && plain.color !== QTEXT && plain.weight < 600 && !(await chip(C)), 'WOW-03/06 恢复后行字和胶囊都回到平常', plain);
     if (focusedBefore) await ev((t) => __loom.term.focusTerminal(t), focusedBefore);
@@ -577,9 +579,9 @@ async function runEngine(pw, engine) {
       const r = p.getBoundingClientRect();
       return { pane: p.dataset.pane, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
     }));
+    const openTabMenu = (id) => page.locator(`#center .tab[data-tab=${JSON.stringify(id)}]`).click({ button: 'right' });
     const tabMenuItem = async (id, label) => {
-      const b = await tabBox(id);
-      await page.mouse.click(b.x + b.w / 2, b.y + b.h / 2, { button: 'right' });
+      await openTabMenu(id);
       await until(() => document.querySelector('.menu[role="menu"]'), `${label} 所在的标签菜单`);
       await ev((l) => [...document.querySelectorAll('.menu [role^="menuitem"]')].find((x) => x.textContent.trim() === l).click(), label);
     };
@@ -747,8 +749,7 @@ async function runEngine(pw, engine) {
 
     // ---------------- ST-06 ----------------
     const ids6 = await tabIds();
-    const b2 = await tabBox(ids6[2]);
-    await page.mouse.click(b2.x + b2.w / 2, b2.y + b2.h / 2, { button: 'right' });
+    await openTabMenu(ids6[2]);
     const tm = await until(() => {
       const m = document.querySelector('.menu[role="menu"]');
       return m && [...m.querySelectorAll('[role^="menuitem"]')].map((b) => ({ label: b.textContent.trim(), danger: b.classList.contains('danger'), disabled: b.getAttribute('aria-disabled') === 'true' }));
@@ -834,7 +835,7 @@ async function runEngine(pw, engine) {
     ok(!(await ev(() => !!document.querySelector('.dialog'))), 'ST-08 关闭过程没有确认框');
     ok(/重新打开/.test(await toastText()), 'ST-08 关闭后提示可重新打开', await toastText());
     // ST-04: the last tab is gone.
-    await until(() => document.activeElement?.matches('.ctx-empty .btn.primary'), 'ST-04 焦点落到「新终端」', undefined, 3000);
+    await until(() => document.activeElement?.matches('.ctx-empty .start-terminal.primary'), 'ST-04 焦点落到新建终端', undefined, 3000);
     ok(true, 'ST-04 关掉最后一个标签后焦点在「新终端」按钮');
     const reopenBtn = await ev(() => document.querySelector('.ctx-empty .reopen-closed')?.textContent || null);
     ok(reopenBtn && reopenBtn.includes('重新打开'), 'ST-04 空态有「重新打开」按钮', reopenBtn);
@@ -848,7 +849,7 @@ async function runEngine(pw, engine) {
     await closeX();
     await until(DIALOG, 'ST-08 没有命令块：关闭照旧确认');
     await ev(() => [...document.querySelectorAll('.dialog button')].find((b) => b.textContent.includes('结束并关闭')).click());
-    await until(() => document.activeElement?.matches('.ctx-empty .btn.primary'), 'ST-04 确认关闭后焦点落到「新终端」', undefined, 5000);
+    await until(() => document.activeElement?.matches('.ctx-empty .start-terminal.primary'), 'ST-04 确认关闭后焦点落到新建终端', undefined, 5000);
     ok(true, 'ST-04 经确认关闭最后一个标签后焦点同样在「新终端」');
     await page.keyboard.press('Enter');
     await until(() => document.querySelectorAll('#center .tab').length === 1, 'ST-04 回车即新建终端', undefined, 8000);

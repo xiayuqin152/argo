@@ -286,10 +286,10 @@ test('Team timeline CSS meets WCAG AA contrast in dark & light themes, footer us
     }
   }
 
-  // Sidebar footer uses distinct listTree & folderOpen icons while keeping titles/aria-labels intact.
+  // Less frequent workspace actions live together in the More menu.
   const sidebarJs = readWeb('js/sidebar.js');
-  assert.match(sidebarJs, /title: '浏览工作区文件'[^\n]*icon\('listTree'\)/);
-  assert.match(sidebarJs, /title: '选择工作目录'[^\n]*icon\('folderOpen'\)/);
+  assert.match(sidebarJs, /label: '浏览工作区文件', icon: 'listTree'/);
+  assert.match(sidebarJs, /label: '选择工作目录', icon: 'folderOpen'/);
 
   // Pane-head orders moreBtn after .acts (before closeBtn) and hides terminal-only .dq-toggle in chat mode.
   const terminalsJs = readWeb('js/terminals.js');

@@ -67,6 +67,7 @@ async function fixture(t) {
     './term-fit.js': { OverlayScrollbarFitAddon: class {} }, './termsrch.js': { closeTerminalSearch() {} },
     './termsrch-model.js': { HIGHLIGHT_LIMIT: 1000 }, './util.js': p.util, './api.js': { apiFor },
     './host-client.js': { activeHostID: () => p.app.hostID },
+    './profiles-cache.js': { refreshProfiles: async () => [], editProfile: async () => [] },
     './state.js': { app: p.app, focusRef: () => ({ hostID: p.app.hostID, wsID: p.app.wsId }),
       stillFocused: scope => scope.hostID === p.app.hostID && scope.wsID === p.app.wsId },
     './navigation.js': navigation.namespace, './term-scheme.js': { bindXtermTheme() {} }, './settings.js': { addSettingsSection() {} },

@@ -100,6 +100,7 @@ async function fixture() {
     './termsrch-model.js': { HIGHLIGHT_LIMIT: 1000 }, './navigation.js': { navigationIntent: () => () => true },
     './util.js': { h, put, bus, basename, icon: () => h('span'), cliLogo: () => h('span') },
     './api.js': { apiFor }, './host-client.js': { activeHostID: () => state.hostID, workspaceKey },
+    './profiles-cache.js': { refreshProfiles: async () => [], editProfile: async () => [] },
     './state.js': { app, focusRef: () => ({ hostID: state.hostID, wsID: app.wsId }), stillFocused: (scope) => scope.hostID === state.hostID && scope.wsID === app.wsId },
     './term-scheme.js': { bindXtermTheme() {}, transcriptTheme() {} }, './settings.js': { addSettingsSection() {} },
     './agents.js': { memberExtras: extras, memberOrder: [], teamHeaderExtras: [], contextOfRun: () => 'root:/repo', openChange() {} },

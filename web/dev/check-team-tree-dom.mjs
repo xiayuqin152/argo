@@ -245,7 +245,9 @@ function renderSidebar(history, tasksByWs = {}, { active = 'ws', open = true } =
   for (const node of out) if (node._sidebarChildren) node.replaceChildren(...node._sidebarChildren);
   tree.replaceChildren(...out);
   const rows = tree.querySelectorAll('.t-row');
-  assert.deepEqual(rows.map(r => r.dataset.id), ['project:p', 'ws:ws', 'agent:term', 'agent:plain', 'project:p2', 'ws:ws2']);
+  assert.deepEqual(rows.filter(r => r.dataset.kind !== 'task').map(r => r.dataset.id), ['project:p', 'ws:ws', 'agent:term', 'agent:plain', 'project:p2', 'ws:ws2']);
+  assert.deepEqual(rows.filter(r => r.dataset.kind === 'task').map(r => r.dataset.id),
+    Object.values(tasksByWs).flat().map(t => 'task:' + t.id));
   assert.equal(tree.querySelectorAll('.bgtasks-row, .bgtask-row, .bgteam-row, .bgtasks-more').length, 0);
   assert.doesNotMatch(tree.textContent, /没有 Lead 的后台任务|另有 \d+ 个任务未显示/);
   assert.equal(tree.querySelectorAll('.team-member-row').length, 0);

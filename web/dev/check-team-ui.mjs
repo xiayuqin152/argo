@@ -90,7 +90,7 @@ const deps = {
   './term-fit.js': { OverlayScrollbarFitAddon: class {} },
   './util.js': { h, put, bus, basename, icon: (s) => h('span', s), cliLogo: () => h('span') },
 
-  './host-client.js': { activeHostID: () => focusedHost, workspaceKey: (host, ws) => `${host}\0${ws}` },
+  './host-client.js': { SELF_HOST: 'self', activeHostID: () => focusedHost, workspaceKey: (host, ws) => `${host}\0${ws}` },
   './term-scheme.js': { bindXtermTheme: () => () => {} },
   './settings.js': { settingsSections: [] }, './agents.js': { memberExtras: extras, teamHeaderExtras: [], contextOfRun: () => 'root:/repo' },
   './api.js': { api: { taskTranscript: async (...args) => { calls.push(args); return responses.shift(); },
@@ -113,7 +113,7 @@ const deps = {
   './settings.js': { addSettingsSection: (cat, fn) => sections.push(fn) }, './agents.js': { memberExtras: extras, memberOrder: orders, teamHeaderExtras: teamHeaders, contextOfRun: () => 'root:/repo', openChange: (ch, ctx, terminal) => openedChanges.push([ch.path, ctx, terminal]) },
   './changes-model.js': await import('../js/changes-model.js'),
   './navigation.js': await import('../js/navigation.js'),
-  './state.js': { app: pageState,
+  './state.js': { app: pageState, hostFocused: host => host === focusedHost,
     focusRef: () => ({ hostID: focusedHost, wsID: pageState.wsId }),
     stillFocused: (ref) => !!ref && ref.hostID === focusedHost && ref.wsID === pageState.wsId },
   './terminals.js': { registerPaneType: (kind, api) => types.set(kind, api), addPane() {}, revealPane() {}, closePane() {}, notePaneFocus() {}, paneOf: (id) => railPanes[id], allPanes: () => [], focusTerminal: (id) => focused.push(id), openTerminal: (id) => focused.push(id), visiblePane: () => true },
@@ -138,6 +138,9 @@ deps['./api.js'].apiFor = (host) => {
   assert.ok(hostApis.has(host), 'unexpected host: ' + host);
   return hostApis.get(host);
 };
+const catalogModule = new SourceTextModule(await readFile(new URL('../js/profiles-cache.js', import.meta.url), 'utf8'), { context });
+await catalogModule.link((path) => synthetic(path === './host-storage.js' ? { storageSlot: key => key } : deps[path]));
+await catalogModule.evaluate();
 const memberSnapshots = new SourceTextModule(await readFile(new URL('../js/agent-members-model.js', import.meta.url), 'utf8'), { context });
 await memberSnapshots.link((path) => path === './team-model.js' ? synthetic(model) : assert.fail('unexpected dependency ' + path));
 await memberSnapshots.evaluate();
@@ -156,6 +159,7 @@ await comparison.link((path) => path === './util.js' ? util : synthetic(deps[pat
 await comparison.evaluate();
 const mod = new SourceTextModule(await readFile(new URL('../js/team.js', import.meta.url), 'utf8'), { context });
 await mod.link(async (path) => {
+  if (path === './profiles-cache.js') return catalogModule;
   if (path === './team-workspace.js') return workspace;
   if (path === './error-detail.js') return errors;
   if (path === './task-report-comparison.js') return comparison;

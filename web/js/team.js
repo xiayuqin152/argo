@@ -24,6 +24,7 @@ import { createPaneCloseButton } from './pane-close.js';
 import { toast, modal, confirmDialog, contextMenu, toastError } from './ui.js';
 import { sourceLabel, sessionHomeLabel, levelBlocked } from './clis.js';
 import { addCliDialog } from './add-cli.js';
+import { refreshProfiles, editProfile } from './profiles-cache.js';
 import { hasCap, CAP } from './caps.js';
 import { previewArtifact } from './images.js';
 import { queuedMessage } from './delivery-model.js';
@@ -47,7 +48,7 @@ import './model-tiers.js';
 // ---------- settings: roles ----------
 function rolesSection() {
   // The section reads and saves the host it was opened for (L1).
-  const hostApi = apiFor(activeHostID());
+  const host = activeHostID(), hostApi = apiFor(host);
   const box = h('div.set-group', { role: 'group', 'aria-labelledby': 'team-roles-h' }, h('h3#team-roles-h', '团队角色'),
     h('p.team-note', '角色定义职责与权限，Lead 另按任务难度从「模型档位」选 CLI 和模型，用 argo task start --role <角色> --tier <档位ID> 派发。派发时读当前表；实现与评审使用独立会话，优先不同 CLI。'));
   const body = h('div', h('div.team-msg', '正在读取…'));
@@ -59,7 +60,7 @@ function rolesSection() {
     ...roles.filter((r) => r.profile && profiles.some((p) => p.name === r.profile)).map((r) => r.cli)]);
   const load = async () => {
     try {
-      const [r, p] = await Promise.all([hostApi.roles(), hostApi.profiles()]);
+      const [r, p] = await Promise.all([hostApi.roles(), refreshProfiles(host)]);
       profiles = p || []; roles = T.editRoles(r.roles || []); custom = !!r.custom; isolation = r.isolation || '';
       msg = null;
     } catch (e) { msg = { text: '读取失败：' + errorLine(e), cls: 'err' }; }
@@ -216,9 +217,10 @@ function rolesSection() {
 
 // ---------- settings: CLI connectivity ----------
 function cliSection() {
-  const hostApi = apiFor(activeHostID()); // the host the section was opened for (L1)
+  const host = activeHostID();
+  const hostApi = apiFor(host);
   const box = h('div.set-group', { role: 'group', 'aria-labelledby': 'team-cli-h' }, h('h3#team-cli-h', 'Agent CLI'),
-    h('p.team-note', '全部发现项：PATH 上的公开 CLI、包装脚本、登录 shell 的 alias、实际用过的命令和手动配置。隐藏只影响 Argo 的 ＋ 菜单，不改远程。'),
+    h('p.team-note', '全部发现项：PATH 上的公开 CLI、包装脚本、登录 shell 的 alias、实际用过的命令和手动配置。隐藏后不在新会话和启动菜单里显示。'),
     h('p.team-note', '会话目录按声明的 native_home 优先，否则使用引擎默认目录。wrapper 改了 CLAUDE_CONFIG_DIR / CODEX_HOME 时要填写 native_home（例如 wrapper 把会话写到 ~/.my-claude，就填 ~/.my-claude）。'));
   const actions = h('div.cli-actions',
     h('button.btn.sm', { type: 'button', onclick: () => addManual() }, '手动添加…'));
@@ -227,17 +229,6 @@ function cliSection() {
   const results = new Map();
   const busy = new Set();
   let profiles = [];
-  let editTail = null;
-  // Every edit returns the whole catalog. Keep hide/show and fallback edits
-  // in request order, including the edits queued after a failed request.
-  const editProfile = (body) => {
-    const run = () => hostApi.editProfile(body);
-    const next = editTail ? editTail.then(run, run) : run();
-    editTail = next;
-    const done = () => { if (editTail === next) editTail = null; };
-    next.then(done, done);
-    return next;
-  };
   const render = (next) => {
     if (next) profiles = next;
     list.textContent = '';
@@ -261,12 +252,12 @@ function cliSection() {
           buttons: [{ label: '取消', value: null }, { label: '保存', primary: true, onClick: () => T.fallbackList(input.value) }],
         }).then(async (v) => {
           if (!v) return;
-          try { render(await editProfile({ action: 'fallback', command: p.command, fallbackModels: v })); toast(v.length ? '已设置备用模型' : '已清除备用模型'); }
+          try { render(await editProfile(host, { action: 'fallback', command: p.command, fallbackModels: v })); toast(v.length ? '已设置备用模型' : '已清除备用模型'); }
           catch (e) { toastError('未保存：', e); }
         });
       };
       const toggle = async () => {
-        try { render(await editProfile({ action: p.hidden ? 'show' : 'hide', command: p.command })); }
+        try { render(await editProfile(host, { action: p.hidden ? 'show' : 'hide', command: p.command })); }
         catch (e) { toastError((p.hidden ? '显示' : '隐藏') + '失败：', e); }
       };
       list.append(h('div.cli-row' + (p.hidden ? '.hidden' : ''), { role: 'listitem' },
@@ -280,8 +271,8 @@ function cliSection() {
         h('button.btn.sm', { type: 'button', 'aria-label': `${p.hidden ? '显示' : '隐藏'} ${p.name}`, onclick: toggle }, p.hidden ? '显示' : '隐藏')));
     }
   };
-  const addManual = () => { addCliDialog().then((list) => { if (list) render(list); }); };
-  hostApi.profiles().then(render, (e) => { list.textContent = ''; list.append(h('div.team-msg.err', errorView(e, '读取失败：'))); });
+  const addManual = () => { addCliDialog(host).then((list) => { if (list) render(list); }); };
+  refreshProfiles(host).then(render, (e) => { list.textContent = ''; list.append(h('div.team-msg.err', errorView(e, '读取失败：'))); });
   return box;
 }
 addSettingsSection('agent', rolesSection);
@@ -714,8 +705,12 @@ function historyToggle(m, a, refresh) {
 // UT-11: another CLI takes over the family in the same worktree, with a
 // handoff of the work so far (loomd task start --again <id> --handoff).
 async function handoffDialog(c) {
-  const hostApi = apiFor(activeHostID());
-  if (!app.profiles?.length) { try { app.profiles = await hostApi.profiles(); } catch (e) { toastError('读取 Agent 配置失败：', e); return; } }
+  const focus = focusRef();
+  const hostApi = apiFor(focus.hostID);
+  if (!app.profiles?.length) {
+    try { await refreshProfiles(focus.hostID); } catch (e) { toastError('读取 Agent 配置失败：', e); return; }
+    if (!stillFocused(focus)) return;
+  }
   const clis = (app.profiles || []).filter((p) => (p.engine === 'claude' || p.engine === 'codex') && p.available !== false && !p.hidden);
   if (!clis.length) { toast('没有可用的 Claude/Codex 系 CLI', 'warn'); return; }
   const sel = h('select.text', { id: 'handoff-cli', 'aria-label': '接手的 CLI' }, clis.map((p) => h('option', { value: p.name, selected: p.command === c.cli }, p.name)));

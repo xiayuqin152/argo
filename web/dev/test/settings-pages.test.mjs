@@ -242,7 +242,7 @@ test('settings categories follow the user-facing order', () => {
     const ids = panels(host).map((p) => p.getAttribute('id').replace('settings-panel-', ''));
     // schedule needs its capability; the integrations tab is always built and
     // hidden while it is empty.
-    assert.deepEqual(ids, ['appearance', 'terminal', 'quick', 'agent', 'workspace', 'resume', 'automation', 'notify', 'browser', 'network', 'integrations', 'privacy', 'about']);
+    assert.deepEqual(ids, ['appearance', 'notify', 'terminal', 'quick', 'workspace', 'browser', 'agent', 'resume', 'automation', 'network', 'integrations', 'privacy', 'about']);
   } finally {
     settings.closeSettings({ focus: false });
   }

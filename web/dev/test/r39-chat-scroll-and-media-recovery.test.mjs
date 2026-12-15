@@ -205,7 +205,7 @@ test('Part B (renderTab): closing/collapsing split browser pane preserves Chat b
   const leaves = (n) => (!n ? [] : n.k ? [n] : [...leaves(n.a), ...leaves(n.b)]);
   const leafKeys = (n) => leaves(n).map((x) => `${x.k}:${x.id}`);
   const browserPane = {
-    id: 'b1', key: 'browser:b1', kind: 'browser', released: false, mountGeneration: 1,
+    id: 'b1', key: 'browser:b1', kind: 'browser', st: { terminal: pane.id }, released: false, mountGeneration: 1,
     el: f.context.h('section.pane.browser-pane', { dataset: { pane: 'browser:b1' } }),
   };
   const panes = new Map([[pane.key, pane], [browserPane.key, browserPane]]);

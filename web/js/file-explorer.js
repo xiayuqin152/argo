@@ -9,7 +9,7 @@ import { hasCap, CAP } from './caps.js';
 import { fileApiErrorMessage } from './file-api-error.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 
-export const rightPanel = () => app.settings.rightPanel || 'files';
+export const rightPanel = () => app.settings.rightPanel || (app.settings.workspaceMode === 'session' ? 'none' : 'files');
 export function setRightPanel(mode) {
   app.settings.rightPanel = mode; saveSettings(); bus.emit('right-panel', mode);
 }

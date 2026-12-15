@@ -103,6 +103,7 @@ async function loadChipModules() {
       adoptTerminal: noop,
       endTerminal: async () => true,
     },
+    './profiles-cache.js': { refreshProfiles: async () => [], editProfile: async () => [] },
     './state.js': { app, loadProfiles: async () => [], focusRef: () => ({ hostID: 'h1', wsID: 'ws-1' }), stillFocused: () => true, hostIdentity: () => 'h1' },
     './host-client.js': { activeHostID: () => 'h1', HostScopedSet: class { bound() { return new Set(); } } },
     './host-storage.js': { storageSlot: (k) => k, activeSlot: (k) => k },

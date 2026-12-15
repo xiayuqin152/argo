@@ -91,7 +91,11 @@ function fixturePTY(socket) {
       const term = terms.get(req.id);
       if (!term) { reply({ ok: false, error: 'fixture terminal not found' }); continue; }
       if (req.op === 'get') reply({ ok: true, terminal: term });
-      else if (req.op === 'input') {
+      else if (req.op === 'input' || req.op === 'input-agent') {
+        if (req.op === 'input-agent') {
+          assert.equal(req.run, term.agent.run);
+          assert.equal(req.launch, term.agent.launch);
+        }
         const text = Buffer.from(req.data, 'base64').toString();
         inputs.push({ id: req.id, text, source: 'delivery', at: performance.now() }); reply({ ok: true });
         // Echo what a terminal would show: paste markers and lone keys such as
@@ -163,7 +167,7 @@ async function holdQueue() {
   await ev(`(() => { window.__plainFetch ??= window.fetch; window.__held = 0; let open; const gate = new Promise((r) => { open = r; });
     window.__openQueue = () => { open(); window.fetch = window.__plainFetch; return true; };
     window.fetch = async (input, init = {}) => { const res = await window.__plainFetch(input, init);
-      if (init.method === 'POST' && /\\/api\\/agents\\/[^/]+\\/queue$/.test(String(input))) { window.__held++; await gate; } return res; };
+      if (init.method === 'POST' && /\\/api\\/agents\\/[^/]+\\/queue$/.test(new URL(input, location.origin).pathname)) { window.__held++; await gate; } return res; };
     return true; })()`);
   return { held: () => ev('window.__held'), release: () => ev('window.__openQueue()') };
 }
@@ -211,7 +215,7 @@ try {
   const netLog = new Map();
   const replies = [], cancels = [];
   page.on('Network.requestWillBeSent', (p) => {
-    if (p.request.method === 'POST' && /\/api\/agents\/[^/]+\/queue$/.test(p.request.url)) netLog.set(p.requestId, { start: performance.now(), body: p.request.postData, attempt: p.request.headers['X-Loom-Attempt'] });
+    if (p.request.method === 'POST' && /\/api\/agents\/[^/]+\/queue$/.test(new URL(p.request.url).pathname)) netLog.set(p.requestId, { start: performance.now(), body: p.request.postData, attempt: p.request.headers['X-Loom-Attempt'] });
     if (p.request.method === 'POST' && /\/api\/agents\/[^/]+\/reply$/.test(p.request.url)) replies.push({ id: p.requestId, body: JSON.parse(p.request.postData || '{}') });
     if (p.request.method === 'POST' && /\/continue\/cancel$/.test(p.request.url)) cancels.push(p.request.url);
   });
@@ -259,6 +263,7 @@ try {
   await fill('第一行');
   await key('Enter', 'Enter', 13, '\r', 8); // Shift+Enter
   await ev(`document.execCommand('insertText', false, '第二行')`);
+  await untilDom(`${dom(a.id, '.dq-input')}.getBoundingClientRect().height > ${layout.inputHeight}`, 'multi-line input auto-resizes');
   const grown = await ev(`${dom(a.id, '.dq-input')}.getBoundingClientRect().height`);
   assert.ok(grown > layout.inputHeight, 'the single-line editor grows with its content');
   assert.equal(await ev(`${dom(a.id, '.dq-input')}.value`), '第一行\n第二行');
@@ -480,9 +485,9 @@ try {
   // ---- network failure keeps the draft ----
   await reset();
   let failNext = true;
-  await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/agents/*/queue', requestStage: 'Request' }] });
+  await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/agents/*/queue?bounded=1', requestStage: 'Request' }] });
   const onPaused = async (p) => {
-    if (failNext) { failNext = false; await page.send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: 503, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify({ error: 'fixture offline' })).toString('base64') }); }
+    if (failNext && p.request.method === 'POST') { failNext = false; await page.send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: 503, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify({ error: 'fixture offline', notSent: true })).toString('base64') }); }
     else await page.send('Fetch.continueRequest', { requestId: p.requestId });
   };
   page.on('Fetch.requestPaused', onPaused);
@@ -806,26 +811,25 @@ try {
     // The live link re-attaches the pane; the composer comes back with its text.
     await untilDom(`${dom(a.id, '.dq-input')}?.value === '取消这次' && document.querySelector('[data-term="${a.id}"]')?.isConnected`, 'composer back after the link');
     await pause(300);
-    // Lost answer: loomd typed it, the page saw a failure; 重试 sends the same
-    // attempt id and loomd does not type it again.
+    // A lost receipt is ambiguous. Never expose the same retry action as
+    // for a confirmed notSent result, even if the server once knew its id.
     await ev(`(() => { const real = window.fetch; window.__loseNext = true; window.fetch = async (u, i) => { const r = await real(u, i);
-      if (window.__loseNext && i?.method === 'POST' && String(u).endsWith('/queue')) { window.__loseNext = false; return new Response(JSON.stringify({ error: 'fixture lost the answer' }), { status: 503, headers: { 'Content-Type': 'application/json' } }); }
+      if (window.__loseNext && i?.method === 'POST' && new URL(u, location.origin).pathname.endsWith('/queue')) { window.__loseNext = false; return new Response(JSON.stringify({ error: 'fixture lost the answer' }), { status: 503, headers: { 'Content-Type': 'application/json' } }); }
       return r; }; })()`);
     await reset(); // a fresh turn: the earlier submit no longer holds the queue
     const typed2 = inputs.length, posts2 = netLog.size;
     await focusInput();
     await fill('只送一次');
     await key('Enter', 'Enter', 13, '\r');
-    await waitStatus('发送失败');
+    await waitStatus('接收结果未知');
     await until('first try typed', () => inputs.length === typed2 + 2, 5000);
-    await click(dom(a.id, '.dq-retry'));
-    await waitStatus('已送达');
-    const tries = [...netLog.values()].slice(posts2);
-    assert.equal(tries.length, 2, 'two requests');
-    assert.ok(tries[0].attempt && tries[0].attempt === tries[1].attempt, 'the retry carries the same attempt id');
+    assert.equal(await ev(`!!${dom(a.id, '.dq-retry')}?.getClientRects().length`), false, 'a lost receipt cannot offer a second send');
     await pause(200);
-    assert.equal(inputs.length, typed2 + 2, 'the retried message is typed once');
-    results.push('FT37-01: unknown link → 「等连接恢复后发送（最多 20 秒）」 with 取消, sent once the link is live; a lost answer\'s 重试 reuses the attempt id and argo types it once');
+    const tries = [...netLog.values()].slice(posts2);
+    assert.equal(tries.length, 1, 'one request after a lost receipt');
+    assert.ok(tries[0].attempt, 'the sent request carries its attempt id');
+    assert.equal(inputs.length, typed2 + 2, 'the message is typed once');
+    results.push('FT37-01: waits for link recovery, delivers once and offers no retry after an ambiguous receipt');
   }
 
   // FT22-01: pasted screenshots are chips (thumbnail, name, size, ×), not
@@ -982,7 +986,7 @@ try {
     await untilDom(`document.querySelectorAll('.dialog .dq-item').length === 2`, 'two queued');
     await click(`document.querySelector('.dialog .dq-item [aria-label="下移"]')`);
     await until('reordered', async () => (await api('/api/agents/' + a.agent.run + '/queue')).items.map((x) => x.text).join() === '二,一');
-    await untilDom(`document.querySelector('.dialog .dq-item .dq-text')?.textContent === '二'`, 'dialog shows the new order');
+    await untilDom(`document.querySelector('.dialog .dq-item summary.dq-text')?.textContent === '二'`, 'dialog shows the new order');
     await click(`[...document.querySelectorAll('.dialog footer .btn')].find((b) => b.textContent === '清空')`);
     await untilDom(`[...document.querySelectorAll('.dialog')].some((d) => d.textContent.includes('撤回这 2 条排队消息？它们不会送达。'))`, 'clear asks with the count');
     await api('/api/agents/' + a.agent.run + '/queue', 'POST', { text: '三（问完之后才排进来）', submit: true, when: 'queue' });
@@ -990,7 +994,7 @@ try {
     await until('confirmed clear', async () => (await api('/api/agents/' + a.agent.run + '/queue')).items.map((x) => x.text).join() === '三（问完之后才排进来）');
     // 清空 is done once the dialog shows what is left: Escape while its
     // click is still running only shakes the dialog (modal-draft).
-    await untilDom(`[...document.querySelectorAll('.dialog .dq-item .dq-text')].map((x) => x.textContent).join() === '三（问完之后才排进来）'`, 'dialog shows what clear left');
+    await untilDom(`[...document.querySelectorAll('.dialog .dq-item summary.dq-text')].map((x) => x.textContent).join() === '三（问完之后才排进来）'`, 'dialog shows what clear left');
     await new Promise((r) => setTimeout(r, 0));
     await key('Escape', 'Escape', 27);
     await untilDom(`!document.querySelector('.dialog')`, 'queue dialog closed');
@@ -1083,6 +1087,7 @@ try {
     await key('Enter', 'Enter', 13, '\r');
     await until('stale answer refused', () => replies.at(-1)?.status === 409, 5000);
     await waitStatus('文字留在输入框');
+    assert.equal(await ev(`${dom(a.id, '.dq-retry')}.hidden`), true, 'a stale answer must not turn into an ordinary message on retry');
     assert.equal(await ev(`${dom(a.id, '.dq-input')}.value`), '方案 B，顺便补测试');
     await pause(150);
     assert.equal(inputs.length, afterMac, 'nothing typed for the stale answer');
@@ -1133,8 +1138,18 @@ try {
   await ev(`(() => { const i=document.querySelector('.ask .ask-reply'); i.focus(); i.value='加上单元测试'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   // Agent events re-render the pane while the user types: the reply box
   // keeps its text and the keyboard.
-  await ev(`window.__oldReply = document.querySelector('.ask .ask-reply'); __loom.term.allPanes().filter((p) => p.kind === 'agent-session').forEach((p) => p.render())`);
-  await untilDom(`(() => { const i=document.querySelector('.ask .ask-reply'); return !!i && i !== window.__oldReply && document.activeElement === i && i.value === '加上单元测试'; })()`, 'reply box survives a re-render', 3000);
+  await ev(`(() => {
+    const i = window.__oldReply = document.querySelector('.ask .ask-reply');
+    i.setSelectionRange(1, 4);
+    document.querySelector('.ask .q').textContent = '正在刷新';
+    __loom.term.allPanes().find(p => p.kind === 'agent-session' && p.body.contains(i)).render();
+  })()`);
+  await untilDom(`(() => {
+    const i = document.querySelector('.ask .ask-reply');
+    return document.querySelector('.ask .q')?.textContent.includes('还有别的要求')
+      && i === window.__oldReply && document.activeElement === i
+      && i.value === '加上单元测试' && i.selectionStart === 1 && i.selectionEnd === 4;
+  })()`, 'reply box, focus and selection survive a re-render', 3000);
   await key('Enter', 'Enter', 13, '\r');
   await until('free-form reply posted', () => replies.at(-1)?.body.text === '加上单元测试' && replies.at(-1)?.status === 200, 5000);
   await until('free-form reply written', () => inputs.length > beforeFree, 5000);
@@ -1276,14 +1291,17 @@ try {
   await ev(`document.querySelectorAll('.toasts .toast').forEach((t) => t.remove())`);
   const sizeView = () => ev(`(() => { const s=${dom(a.id, '.dq-size')}, b=${dom(a.id, '.dq-as-file')}; return { size: s.hidden ? '' : s.textContent, warn: s.dataset.kind === 'warn', asFile: !b.hidden }; })()`);
   await focusInput(); await fill('行\n'.repeat(20));
+  await until('show draft size', async () => !!(await sizeView()).size);
   assert.deepEqual(await sizeView(), { size: '21 行 · 80 B', warn: false, asFile: false }, '21 lines show the size, no attachment offer');
   await fill('短消息');
+  await until('hide size for a short draft', async () => !(await sizeView()).size);
   assert.deepEqual(await sizeView(), { size: '', warn: false, asFile: false }, 'a short draft shows nothing');
   const logLine = (i) => `2026-11-06 10:00:${String(i % 60).padStart(2, '0')} INFO step ${i} 中文 ${'x'.repeat(70)}`;
   const bigText = Array.from({ length: 4000 }, (_, i) => logLine(i)).join('\n');
   const bigBytes = Buffer.byteLength(bigText);
   assert.ok(bigBytes > 256 << 10, 'fixture is over 256 KiB');
   await fill(bigText);
+  await until('offer attachment', async () => (await sizeView()).asFile);
   assert.deepEqual(await sizeView(), { size: `4000 行 · ${Math.round(bigBytes / 1024)} KiB`, warn: true, asFile: true }, 'over the limit: warn and offer the attachment');
   const beforeBig = inputs.length, postsBig = netLog.size;
   await key('Enter', 'Enter', 13, '\r');
@@ -1325,6 +1343,7 @@ try {
   assert.equal(inputs[beforeBig + 1].text, '\r', 'sent with Enter like any composer message');
   assert.equal(await ev('window.__up.n') - upsBefore, 1, 'one upload for one attachment send');
   await waitStatus('已送达');
+  await until('hide size for a short draft', async () => !(await sizeView()).size);
   assert.deepEqual(await sizeView(), { size: '', warn: false, asFile: false }, 'the cleared composer shows no size');
   results.push(`size label from 21 lines; a ${Math.round(bigBytes / 1024)} KiB draft is refused before sending, a failed upload keeps it and stores nothing, a mid-upload edit is kept, and 存为附件发送 delivers @path + one line with the file byte-identical`);
 

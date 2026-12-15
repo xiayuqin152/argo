@@ -1,0 +1,481 @@
+#!/usr/bin/env node
+// Run against an isolated mock server and a temporary home. --shots DIR saves
+// both themes, a compact pane, and the composer over an existing conversation.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { seed } from './seed.mjs';
+import { launchChrome, connectPage } from './cdp.mjs';
+import { createProjectFixture } from './project-fixture.mjs';
+
+const DIR = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+const opt = (k) => (argv.includes(k) ? argv[argv.indexOf(k) + 1] : null);
+const SHOTS = opt('--shots') || null;
+const KEEP = argv.includes('--keep');
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'argo-session-start-'));
+const roots = seed(home);
+
+const mock = spawn(process.execPath, [path.join(DIR, 'mock.mjs'), '--home', home, '--fast'], { stdio: ['ignore', 'pipe', 'inherit'] });
+const info = await new Promise((resolve, reject) => {
+  mock.stdout.on('data', (d) => { const m = d.toString().match(/LOOM_MOCK (.*)/); if (m) resolve(JSON.parse(m[1])); });
+  mock.on('exit', (c) => reject(new Error('mock exited ' + c)));
+});
+const BASE = `http://127.0.0.1:${info.port}`;
+const AUTH = { Authorization: 'Bearer ' + info.token, 'Content-Type': 'application/json' };
+const apiPost = async (p, body, method = 'POST') => (await fetch(BASE + p, { method, headers: AUTH, body: JSON.stringify(body || {}) })).json();
+
+const chrome = await launchChrome();
+const page = await connectPage(chrome.port);
+const errors = [];
+page.on('Runtime.exceptionThrown', (p) => errors.push('exception: ' + (p.exceptionDetails.exception?.description || p.exceptionDetails.text)));
+page.on('Runtime.consoleAPICalled', (p) => { if (p.type === 'error' || p.type === 'assert') errors.push('console.' + p.type + ': ' + p.args.map((a) => a.value ?? a.description).join(' ')); });
+page.on('Log.entryAdded', (p) => { if (p.entry.level === 'error') errors.push('log: ' + p.entry.text + ' ' + (p.entry.url || '')); });
+await page.send('Runtime.enable');
+await page.send('Log.enable');
+await page.send('Page.enable');
+await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ev = (js) => page.evaluate(js);
+const results = [];
+const ok = (cond, msg) => { if (!cond) throw new Error('断言失败：' + msg); results.push(msg); console.log('  ✓', msg); };
+async function until(js, msg, timeout = 15000) {
+  const t0 = Date.now();
+  let last;
+  while (Date.now() - t0 < timeout) {
+    try { last = await ev(js); if (last) return last; } catch (e) { last = e.message; }
+    await sleep(50);
+  }
+  throw new Error(`等待超时：${msg}（最后结果：${JSON.stringify(last)}）`);
+}
+let step = 0;
+async function shot(name) {
+  if (!SHOTS) return;
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const r = await page.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(SHOTS, `${String(++step).padStart(2, '0')}-${name}.png`), Buffer.from(r.data, 'base64'));
+}
+const size = (width, height) => page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+const theme = (value) => ev(`(async () => { __loom.app.settings.uiAppearance = '${value}'; (await import('/js/appearance.js')).applyAppearance(false); })()`);
+const input = `document.querySelector('.ctx-space:not([hidden]) .start-input')`;
+const start = `document.querySelector('.ctx-space:not([hidden]) .start-submit')`;
+const goal = '检查最近的构建记录，找出启动变慢的原因。';
+let failed = null;
+try {
+  const a = await createProjectFixture(apiPost, 'Atlas', [roots.api, roots.web], { focus: [roots.api, roots.web] });
+  await apiPost('/api/workspaces/' + a.id, { name: 'default' }, 'PUT');
+  const b = await createProjectFixture(apiPost, 'Argo', [roots.tools], { focus: [roots.tools] });
+  await apiPost('/api/workspaces/' + b.id, { name: '发布准备' }, 'PUT');
+  await page.send('Page.navigate', { url: `${BASE}/?t=${encodeURIComponent(info.token)}` });
+  await until(`document.documentElement.dataset.ready === '1' && __loom.app.wsId === ${JSON.stringify(a.id)} && __loom.term.workspaceStatus() === 'ready'`, '进入 Atlas');
+  ok(await ev(`__loom.app.settings.workspaceMode === 'terminal' && document.querySelector('.start-shell') != null`), '原有终端工作流默认保留');
+  await ev(`document.querySelector('.sb-mode[data-mode=session]').click()`);
+  await until(`!!${input} && document.querySelector('.start-cli option[value="codex"]') != null`, '直接显示输入框');
+  await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').click()`);
+  await until(`document.activeElement === ${input}`, '工作区入口聚焦当前目录');
+  ok(await ev(`!document.querySelector('.sb-compose').checkVisibility() && document.querySelector('.ws-card[data-active=true] .ws-compose').checkVisibility()`), '新会话只在所属工作区显示');
+  ok(await ev(`document.activeElement === ${input} && ${start}.disabled`), '新会话聚焦输入框，空消息不可提交');
+  ok(await ev(`!!document.querySelector('.ws-card[data-active=true] .ws-compose[aria-label$="新会话"] svg') && document.querySelector('.ws-card[data-active=true] .ws-compose').innerText === ''`), '入口只显示图标，保留无障碍名称');
+  await ev(`const picker = document.querySelector('.start-cli'); picker.value = 'codex'; picker.dispatchEvent(new Event('change')); ${input}.focus()`);
+  await page.send('Input.insertText', { text: goal });
+  await ev(`__loom.term.showContext(__loom.app.ui.ctx); 0`);
+  ok(await ev(`document.activeElement === ${input} && ${input}.value === ${JSON.stringify(goal)}`), '同一上下文重绘保留输入和焦点');
+  await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
+  ok(await ev(`document.querySelector('.start-terminal.primary')?.checkVisibility() && !${input} && __loom.app.settings.workspaceMode === 'terminal'`), '终端模式保留一键启动终端');
+  await shot('terminal-mode');
+  await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
+  ok(await ev(`${input}.value === ${JSON.stringify(goal)} && document.querySelector('.start-cli').value === 'codex'`), '模式切换保留会话草稿和 CLI');
+  await ev(`${input}.focus()`);
+  await theme('dark');
+  await ev(`document.fonts.ready.then(() => true)`);
+  await shot('start-dark');
+  await theme('light');
+  await shot('start-light');
+  await size(880, 630);
+  await shot('start-compact');
+  ok(await ev(`[...document.querySelectorAll('.session-start,.start-bar')].every(e => e.scrollWidth <= e.clientWidth)`), '窄窗不横向溢出');
+  await size(1440, 900);
+  await theme('dark');
+  await ev(`window.sent = []; const req = window.fetch; window.fetch = (path, init) => {
+    if (String(path).endsWith('/api/redact/spans')) return Promise.resolve(Response.json({ spans:JSON.parse(init.body).lines.map(() => []) }));
+    if (String(path).endsWith('/api/agents') && init?.method === 'POST') sent.push(JSON.parse(init.body));
+    return req(path, init);
+  }; 0`);
+  await ev(`${input}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, isComposing: true })); 0`);
+  ok(await ev(`!sent.length && !${start}.disabled`), '中文输入法确认候选词不发送');
+  await ev(`${input}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })); ${start}?.click(); 0`);
+  await until(`sent.length && document.querySelector('.pane.chat-active') != null`, '通过快捷键启动 Codex 并进入聊天');
+  ok(await ev(`sent.length === 1 && sent[0].cwd === ${JSON.stringify(roots.api)} && sent[0].profile === 'codex' && sent[0].prompt === ${JSON.stringify(goal)}`), '只发送一次，自动使用工作区活动目录');
+  await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
+  await until(`!document.querySelector('.pane.chat-active') && __loom.app.terms.size === 1`, '切到现有终端');
+  const patch = ['• Edited internal/start.go (+1 -1)', '    21  func start() {', '    22 -    index(root)', '    22 +    go index(root)', '    23  }'];
+  await ev(`window.testPane = __loom.term.paneOf([...__loom.app.terms.values()][0].id); 0`);
+  await until(`testPane.term?.element && !testPane.syncing`, '原生终端已连接');
+  await ev(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))`);
+  const output = '\x1b[2J\x1b[H' + ['• 在恢复工作区后启动索引。', '', ...patch, '', '• 测试通过', '', '› '].join('\r\n');
+  await ev(`new Promise(resolve => testPane.term.write(${JSON.stringify(output)}, () => resolve(true)))`);
+  await until(`document.querySelector('.term-edits button')?.innerText.includes('internal/start.go')`, '原生 CLI 折叠改动');
+  const rawRows = `Array.from({length:5}, (_,i)=>testPane.term.buffer.active.getLine(testPane.term.buffer.active.baseY + i + 2).translateToString(true))`;
+  ok(await ev(`JSON.stringify(${rawRows}) === ${JSON.stringify(JSON.stringify(patch))} && !document.querySelector('.term-edits').innerText.includes('index(root)')`), '折叠只影响显示，底层 xterm 原文完整');
+  ok(await ev(`document.querySelector('.term-edits').getBoundingClientRect().bottom <= document.querySelector('.xterm-screen').getBoundingClientRect().top + testPane.term.buffer.active.cursorY * testPane.term._core._renderService.dimensions.css.cell.height`), '折叠不覆盖输入光标');
+  ok(await ev(`Math.abs(document.querySelector('.term-edits').getBoundingClientRect().bottom - document.querySelector('.xterm-screen').getBoundingClientRect().top - 7 * testPane.term._core._renderService.dimensions.css.cell.height) < 1`), '折叠条完整覆盖最后一行改动');
+  await shot('cli-fold');
+  await until(`!!document.querySelector('.term-edits button')`, '截屏调整布局后折叠条仍可用');
+  await ev(`document.querySelector('.term-edits button').click(); 0`);
+  ok(await ev(`document.querySelector('.term-edits.is-expanded')?.checkVisibility() && testPane.term.buffer.active.cursorY === 10`), '可以展开且保留原光标行');
+  await ev(`document.querySelector('.term-edits button').click(); testPane.term.select(0, testPane.term.buffer.active.baseY + 5, 28); 0`);
+  await until(`!document.querySelector('.term-edits') && testPane.term.getSelection().includes('go index(root)')`, '选择或搜索时保留原始改动');
+  await ev(`testPane.term.clearSelection(); 0`);
+  await until(`document.querySelector('.term-edits') != null`, '取消选区后恢复折叠');
+  await ev(`window.loomNative = { ...window.loomNative, presentation: true }; window.dispatchEvent(new CustomEvent('loom:native',{detail:{type:'presentation'}})); 0`);
+  ok(await ev(`!document.querySelector('.term-edits')`), '演示模式立即撤下紧凑显示，交给终端遮罩');
+  await ev(`window.loomNative.presentation = false; window.dispatchEvent(new CustomEvent('loom:native',{detail:{type:'presentation'}})); 0`);
+  const writeTerminal = lines => ev(`new Promise(resolve => testPane.term.write(${JSON.stringify('\x1b[2J\x1b[H' + lines.join('\r\n'))}, () => resolve(true)))`);
+  const folder = `document.querySelector('.term-edits')`;
+  const foldedFile = name => `[...document.querySelectorAll('.term-edits button')].find(b => b.title === ${JSON.stringify(name)})`;
+  await writeTerminal([
+    '\x1b[1;32m• 编译通过\x1b[0m',
+    '  \x1b]8;;https://example.org/report\x07构建报告\x1b]8;;\x07',
+    '  https://example.org/status',
+    '• Edited 2 files (+2 -1)',
+    '  └ start.go (+1 -1)', '    1 -index(root)', '    1 +go index(root)', '',
+    '  └ config.go (+1 -0)', '    3 +const enabled = true', '', '› ',
+  ]);
+  await until(`!!${foldedFile('config.go')} && !!${foldedFile('start.go')}`, '显示每个文件的折叠行');
+  await ev(`${foldedFile('start.go')}.click(); 0`);
+  ok(await ev(`${folder}.innerText.includes('go index(root)') && !${folder}.innerText.includes('const enabled') && ${foldedFile('start.go')}.ariaExpanded === 'true'`), '多文件只展开选择的改动');
+  await ev(`${foldedFile('start.go')}.click(); 0`);
+  ok(await ev(`(() => {
+    const rows = [...${folder}.querySelectorAll('[data-history-row]')];
+    const heading = rows.find(n => n.textContent.includes('编译通过'));
+    const styled = heading.firstElementChild;
+    const link = (text, x) => {
+      const el = rows.find(n => n.textContent.includes(text));
+      const rect = el.getBoundingClientRect();
+      return testPane.urlAtEvent({ target:el, clientX:rect.left + testPane.term._core._renderService.dimensions.css.cell.width * x, clientY:rect.top + 5 });
+    };
+    return getComputedStyle(styled).color !== getComputedStyle(heading).color && Number(getComputedStyle(styled).fontWeight) >= 600
+      && link('构建报告', 3) === 'https://example.org/report' && link('example.org/status', 6) === 'https://example.org/status';
+  })()`), '折叠前的终端颜色和两种链接保持可用');
+  await shot('cli-multi');
+  await ev(`(async () => { window.termSearch = await import('/js/termsrch.js'); termSearch.openTerminalSearch(testPane); })()`);
+  await until(`!${folder} && testPane.searchUI?.el.isConnected`, '终端搜索时显示完整原文');
+  await ev(`termSearch.closeTerminalSearch(testPane); 0`);
+  await until(`!!${folder}`, '退出搜索后恢复折叠');
+  await ev(`window.foldEdits = async enabled => { __loom.app.settings.termFoldEdits = enabled; (await import('/js/util.js')).bus.emit('settings', __loom.app.settings); }; foldEdits(false)`);
+  ok(await ev(`!${folder} && !__loom.app.settings.termFoldEdits`), '可关闭 CLI 折叠');
+  await ev(`foldEdits(true)`);
+  await until(`!!${folder}`, '再次启用立即折叠');
+  await writeTerminal(['• Edited \x1b[8mprivate-path\x1b[0m (+1 -0)', '    1 +secret', '', '› ']);
+  await until(`${folder}?.innerText.includes('••••')`, '隐形文件名不进入折叠摘要');
+  ok(await ev(`!${folder}.outerHTML.includes('private-path')`), '标题和读屏标签也未包含隐藏的文件名');
+  const large = Array.from({ length: 260 }, (_,i) => '    ' + String(i+1).padStart(3) + ' +changed=' + i);
+  await writeTerminal(['• Added long.go (+260 -0)', ...large, '', '› ']);
+  await until(`!!${foldedFile('long.go')}`, '跨多屏改动默认折叠');
+  await ev(`${foldedFile('long.go')}.click(); 0`);
+  await until(`!${folder} && testPane.term.buffer.active.viewportY < testPane.term.buffer.active.baseY`, '长改动从原文首行开始阅读');
+  await ev(`testPane.term.scrollToBottom(); 0`);
+  await until(`!!${foldedFile('long.go')}`, '滚回输入处恢复摘要');
+  await writeTerminal(['plain terminal output', '› ']);
+  await until(`!${folder}`, '改动被清屏后无旧摘要遮挡新内容');
+
+  await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
+  await until(`document.querySelector('.pane.chat-active') && __loom.app.terms.size === 1`, '保留进程返回聊天');
+  await ev(`(async () => {
+    const run = [...__loom.app.terms.values()][0].agent.run;
+    const row = (id, name, opts) => ({ id, taskID: id, run, name, cli: 'Codex', autonomy: 'readonly', state: 'running', created: new Date().toISOString(), ...opts });
+    window.fixtureRows = [
+      row('notes', '整理发布说明'), row('pkg', '核对安装包签名'),
+      row('layout', '检查多窗口恢复'), row('arm', '验证 arm64 构建'),
+      row('build', '比较两次构建的耗时', { state:'done', outcome:'blocked', ask:'采用哪次构建？' }),
+      row('test', '补齐回归测试', { state:'done', outcome:'reported_done' }),
+      row('index', '重建本地索引', { run: '', state: 'queued' }),
+    ];
+    const send = window.fetch;
+    window.fetch = (url, init) => String(url).includes('/api/tasks?ws=') ? Promise.resolve(Response.json({ tasks: fixtureRows })) : send(url, init);
+    await (await import('/js/bgtasks.js')).refreshBgTasks();
+  })()`);
+  await until(`document.querySelectorAll('.session-task').length === 5`, '会话展示前三个任务、展开入口和一条独立任务');
+  ok(await ev(`document.querySelector('.session-task').dataset.id === 'task:build' && !document.querySelector('[data-id="task:test"]')`), '等回答优先，成功任务不挤占侧栏');
+  await ev(`document.querySelector('.task-more').click()`);
+  await until(`document.querySelectorAll('.session-task').length === 7`, '展开其余任务');
+  // A synthetic transcript uses the same HTTP shape as a managed run.
+  // Exercise the real projection, including adjacent reads and folded edits.
+  const messages = [
+    { role: 'user', text: goal },
+    { name: 'read_file', args: { path: 'build.log' } },
+    { name: 'read_file', args: { path: 'startup.go' } },
+    { name: 'exec_command', args: { cmd: 'go test -bench BenchmarkStart ./...' } },
+    { role: 'assistant', text: '**冷启动多了 1.8 秒。** 新版每次启动都在遍历整个仓库，等索引完成后才显示第一个窗口。\n\n可以先恢复上次打开的工作区，再在后台补齐索引。' },
+    { role: 'user', text: '按这个思路改，顺便看下切换工作区会不会丢状态。' },
+    { name: 'read_file', args: { path: 'workspace.go' } },
+    { name: 'apply_patch', args: { input: '*** Begin Patch\n*** Update File: startup.go\n@@\n- index(root)\n+ restore(root)\n+ go index(root)\n*** End Patch' } },
+    { name: 'exec_command', args: { cmd: 'go test -race ./...' } },
+    { name: 'exec_command', args: { cmd: 'go test -bench BenchmarkStart ./...' } },
+    { role: 'assistant', text: '首个窗口现在 **0.7 秒** 就能打开，原来需要 **2.5 秒**。\n\n在 `startup.go` 里把索引移到了后台。切换工作区时，旧索引会取消，回来后能继续之前的会话。\n\n已跑过冷启动基准和工作区切换测试，竞态检查通过。' },
+  ].map(({ role, text, name, args }, i) => ({
+    id: 'sample-' + i, offset: i * 10, at: new Date(1763200000000 + i * 11000).toISOString(),
+    ...role ? { type: 'message', role, text } : { type: 'tool', name, call: 'c' + i, text: JSON.stringify(args), completed: true, output: 'ok' },
+  }));
+  await ev(`(async () => {
+    const pane = __loom.term.paneOf([...__loom.app.terms.values()][0].id);
+    const run = pane.agent.run, page = { engine:'codex', run, identity: { run, engine:'codex', session:'sample' },
+      source:'sample', alive:true, start:0, end:110, items:${JSON.stringify(messages)} };
+    window.samplePage = page;
+    const send = window.fetch;
+    window.fetch = (url, init) => {
+      const p = new URL(url, location.href);
+      if (p.pathname.endsWith('/user-turns')) return Promise.resolve(Response.json({userTurns:page.items.filter(i => i.role === 'user')}));
+      if (p.pathname.endsWith('/chat/navigation')) return Promise.resolve(Response.json({...page,items:[]}));
+      if (!p.pathname.endsWith('/chat')) return send(url, init);
+      return Promise.resolve(Response.json(p.searchParams.has('after') ? {...page, items:[]} : page));
+    };
+    [...document.querySelectorAll('button')].find(el => el.textContent === '知道了' && el.checkVisibility())?.click();
+    await pane.chat.load('latest');
+  })()`);
+  await until(`document.querySelectorAll('.chat-turn').length === 2`, '渲染真实会话组件');
+  ok(await ev(`document.querySelector('.chat-process-summary').textContent.includes('2 次读取') && !document.querySelector('.chat-process[open]')`), '相邻读取按实际次数计入过程，代码默认折叠');
+  await ev(`document.querySelector('.pane.chat-active .chat-input').focus(); 0`);
+  await page.send('Input.insertText', { text: '再跑一遍离线模式下的恢复测试。' });
+  await sleep(250);
+  await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').dispatchEvent(new PointerEvent('pointerenter')); 0`);
+  ok(await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').title.includes(${JSON.stringify(roots.api)})`), '图标悬停说明会话目录');
+  const rolesAligned = `[...document.querySelectorAll('.chat-list > [data-role=user]')].every(el => {
+    const column = el.parentNode.getBoundingClientRect(), msg = el.getBoundingClientRect();
+    const reply = el.nextElementSibling.querySelector('.chat-message[data-role="assistant"]').getBoundingClientRect();
+    return Math.abs(msg.right - column.right) < 1 && msg.left > reply.left + 12 && Math.abs(reply.left - column.left) < 1;
+  }) && document.querySelectorAll('.chat-list > [data-role=user]').length === 2`;
+  ok(await ev(rolesAligned), '用户消息靠右，Agent 回复在左');
+  const sharedTitle = `(() => {
+    const q = s => document.querySelector(s), bounds = s => q(s).getBoundingClientRect();
+    const tab = bounds('.tabbar'), pane = bounds('.chat-active .pane-head');
+    return Math.abs(pane.top - tab.top) < 1 && Math.abs(pane.bottom - tab.bottom) < 1;
+  })()`;
+  const titleControls = `[...document.querySelectorAll('.tabbar button, .chat-active .pane-head button')].every(btn => {
+    const r = btn.getBoundingClientRect();
+    if (!r.width || !r.height || btn.disabled) return true;
+    return btn.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+  })`;
+  ok(await ev(sharedTitle), '单会话宽窗只用一行标题');
+  ok(await ev(titleControls), '单行标题的每个操作都可以点击');
+  const notice = `document.querySelector('.chat-active .pane-head .pane-interrupted')`;
+  await ev(`${notice}.hidden = false`);
+  ok(!await ev(sharedTitle) && await ev(titleControls), '出现中断提示时留足整行且所有操作可点击');
+  await ev(`${notice}.hidden = true`);
+  ok(await ev(sharedTitle), '中断提示消失后恢复单行');
+  await shot('session-tasks');
+  await theme('light');
+  await shot('conversation-light');
+  await size(875, 720);
+  ok(await ev(rolesAligned), '窄窗仍按角色左右区分');
+  ok(!await ev(sharedTitle), '窄窗自动拆开标题，给工作目录留出空间');
+  ok(await ev(titleControls), '窄窗标题操作不互相遮挡');
+  await shot('conversation-compact');
+  ok(await ev(`[...document.querySelectorAll('.chat-scroll,.chat-dock,.chat-compose-actions')].every(el => el.scrollWidth <= el.clientWidth)`), '紧凑会话没有横向溢出');
+  await size(1440, 900);
+  await theme('dark');
+  await ev(`document.querySelectorAll('.chat-process > summary')[1].click(); 0`);
+  await until(`document.querySelector('.chat-process[open]')?.innerText.includes('startup.go')`, '展开过程可定位文件');
+  await shot('conversation-expanded');
+  await ev(`document.querySelectorAll('.chat-process > summary')[1].click(); 0`);
+  // Feed a synthetic native catalog through the production frame bridge. Only
+  // the Mac client owns the remote page. Verify the frame, focus and ownership.
+  await ev(`(() => {
+    window.browserMessages = [];
+    window.loomNative.hostID = testPane.hostID;
+    localStorage.setItem('loom.layout.owner', testPane.hostID);
+    window.webkit = { messageHandlers: { loom: { postMessage: msg => browserMessages.push(msg) } } };
+    window.browserEvents = __loom.browser._debug;
+    const ws = __loom.app.wsId, run = testPane.agent.run, terminal = testPane.id;
+    const group = 'group-a', session = ws + '/run/' + run;
+    const tab = { id: 'page-a', group, ws, title: 'Startup', owner:'agent:' + run, url:'https://build.example.org/start?token=sample-secret' };
+    window.sampleActivity = { type: 'browserActivity', op:'snapshot', ws, run, terminal, session, group, tab: tab.id };
+    testPane.chat.input.focus();
+    window.setLocalHost = (connected) => browserEvents.onEvent({ type:'host', ws, host:{connected,ready:connected,available:connected} });
+    setLocalHost(true);
+    browserEvents.onEvent({ type:'tabs', ws, groups: [{ id:group, ws, terminal, session, current:tab.id }], tabs:[tab] });
+    browserEvents.onEvent(sampleActivity);
+    browserEvents.onEvent(sampleActivity);
+    window.browserPane = [...browserEvents.panes.values()][0];
+  })()`);
+  await until(`browserPane?.previewBar?.checkVisibility() && browserPane.frame().visible`, 'Agent 使用浏览器时出现小窗');
+  ok(await ev(`document.activeElement === testPane.chat.input && browserEvents.panes.size === 1`), '小窗复用同一页且保留输入焦点');
+  ok(await ev(`browserPane.previewBar.innerText.includes('build.example.org') && browserPane.previewBar.innerText.includes('读取页面') && !browserPane.previewBar.outerHTML.includes('sample-secret')`), '小窗只展示站点和动作，隐藏网址参数');
+  const separate = `(() => {
+    const a = testPane.chat.composer.getBoundingClientRect(), b = browserPane.el.getBoundingClientRect();
+    return a.right <= b.left || a.bottom <= b.top || b.bottom <= a.top;
+  })()`;
+  ok(await ev(separate), '网页不会遮挡输入框');
+  await until(`browserMessages.some(m => m.type === 'browserFrame' && m.visible && m.preview && m.tab === 'page-a' && m.rect.width < 400)`, '复用原有浏览器的原生画面');
+  ok(await ev(`browserMessages.some(m => m.type === 'layoutSave') && !document.querySelector('.toast')`), '小窗和主会话一起保存布局');
+  await shot('web-preview');
+  await ev(`browserEvents.onEvent({...sampleActivity,op:'click'}); 0`);
+  await until(`browserPane.previewBar.innerText.includes('点击')`, '活动变化更新当前小窗');
+  await ev(`setLocalHost(false); 0`);
+  await until(`!browserPane.previewBar.checkVisibility() && browserPane.connectionState.checkVisibility() && browserPane.connectionState.innerText.includes('未连接')`, '断连提示不会被小窗遮挡');
+  await ev(`setLocalHost(true); 0`);
+  await until(`browserPane.previewBar.checkVisibility()`, '连接恢复后回到小窗');
+  await ev(`window.previews = async enabled => { __loom.app.settings.browserPreview = enabled; (await import('/js/util.js')).bus.emit('settings', __loom.app.settings); }; previews(false)`);
+  await until(`!browserPane.previewBar.checkVisibility() && browserPane.frame().rect.width > 400`, '关闭设置改为并排');
+  await ev(`previews(true)`);
+  await until(`browserPane.previewBar.checkVisibility()`, '重新开启小窗即时生效');
+  await size(890, 650);
+  await until(`browserPane.previewBar.checkVisibility() && !browserPane.frame().visible`, '窄窗收成一行动作栏');
+  ok(await ev(separate), '缩小时仍能输入和展开');
+  await shot('web-strip');
+  await size(1440, 900);
+  await ev(`browserPane.previewBar.querySelector('.bw-preview-open').click(); 0`);
+  await until(`!browserPane.previewBar.checkVisibility() && browserPane.frame().rect.width > 400`, '就地展开同一网页');
+  await until(`browserMessages.some(m => m.type === 'browserFrame' && m.visible && m.tab === 'page-a' && m.rect.width > 400 && !m.preview)`, '展开后恢复普通原生画面');
+  ok(await ev(`browserEvents.panes.size === 1 && browserPane.cur().id === 'page-a' && browserPane.previewToggle.checkVisibility()`), '展开后保持页面、提供缩至小窗入口');
+  await ev(`browserPane.previewToggle.click(); __loom.browser.openAgentTab(testPane.agent.run,{focus:false})`);
+  await until(`!browserPane.previewBar.checkVisibility() && browserPane.frame().rect.width > 400`, '显式打开手动缩小的页面回到并排');
+  await ev(`browserPane.previewToggle.click(); browserPane.previewBar.querySelector('.bw-preview-take').click(); 0`);
+  ok(await ev(`browserMessages.some(m => m.type === 'browser' && m.op === 'takeover' && m.tab === 'page-a')`), '接管只针对当前小窗');
+  await ev(`browserPane.previewToggle.click(); browserPane.previewBar.querySelector('[aria-label="收起浏览器"]').click(); 0`);
+  await until(`browserEvents.panes.size === 0`, '收起小窗');
+  await ev(`browserEvents.onEvent(sampleActivity); 0`);
+  ok(await ev(`browserEvents.panes.size === 0 && browserEvents.tabs.some(t => t.id === 'page-a') && !browserMessages.some(m => m.op === 'close')`), '收起不关页，同一会话接下来的操作也不会弹回');
+  await ev(`delete window.webkit; delete window.loomNative.hostID; localStorage.removeItem('loom.layout.owner'); testPane.chat.input.focus(); 0`);
+  await ev(`(async () => {
+    const extra = [
+      {type:'message',role:'user',text:'再查一下休眠恢复。'},
+      {type:'message',role:'user',text:'重点看这几种情况。关闭窗口后重新打开、离线期间输入、网络恢复后继续之前的会话，都要保留我已经写好的草稿。\\n\\n' + 'workspace/changes/'.repeat(13)},
+      {type:'event',role:'system',name:'persona_relay',text:'已完成离线场景的验证，仍在检查休眠后的草稿恢复。'},
+      {type:'message',role:'assistant',text:'休眠恢复后草稿还在，离线重连的用例也通过了。'},
+    ];
+    samplePage.items.push(...extra.map((v,i)=>({...v,id:'next-'+i,offset:120+i*10})));
+    samplePage.end = 160;
+    await testPane.chat.load('latest');
+  })()`);
+  await until(`document.querySelectorAll('.chat-list > [data-role=user]').length===4 && document.querySelector('.chat-relay')`, '追问和 Persona 转发分别显示');
+  const checkSides = `(() => {
+    const list = testPane.chat.list, col = list.getBoundingClientRect();
+    return [...list.querySelectorAll('[data-role=user]')].every(n => {
+      const b=n.getBoundingClientRect();
+      return Math.abs(col.right-b.right)<1 && b.left>col.left+12;
+    }) && [...list.querySelectorAll('[data-role=assistant],.chat-relay')].every(n=>Math.abs(n.getBoundingClientRect().left-col.left)<1)
+      && list.scrollWidth<=list.clientWidth;
+  })()`;
+  ok(await ev(checkSides), '多条连续消息和无空格长文本靠右，转发内容独立靠左');
+  await size(760, 680);
+  await until(checkSides, '小屏换行不改变左右归属');
+  await ev(`testPane.chat.list.lastElementChild.scrollIntoView({block:'end'}); 0`);
+  await shot('followups');
+  await ev(`document.documentElement.style.setProperty('--fs-reading','21px'); testPane.chat.list.lastElementChild.scrollIntoView({block:'end'}); 0`);
+  ok(await ev(checkSides), '大字号下本人消息仍靠右，转发留在左侧');
+  ok(await ev(`(() => {
+    const first = document.querySelector('.chat-list > [data-role=user]:has(+ [data-role=user])');
+    const next = first.nextElementSibling;
+    const tools = first.querySelector('.chat-message-actions').getBoundingClientRect();
+    const a = first.getBoundingClientRect(), b = next.getBoundingClientRect();
+    return tools.right <= a.left + 1 && b.top - a.bottom < 12 && tools.left >= first.parentElement.getBoundingClientRect().left;
+  })()`), '连续追问保持紧凑间距，引用和复制按钮不盖住原文');
+  await ev(`document.documentElement.style.removeProperty('--fs-reading'); 0`);
+  await size(1440, 900);
+  await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').click()`);
+  await until(`document.activeElement?.matches('.start-dialog .start-input')`, '已有会话时显示同一编辑器');
+  await page.send('Input.insertText', { text: '列出这周还没有处理的回归问题' });
+  await shot('start-over-chat');
+  await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-active=true] .ws-compose').click(); 0`);
+  await until(`document.activeElement?.matches('.start-dialog .start-input')`, '返回当前工作区草稿');
+  ok(await ev(`document.activeElement?.value === '列出这周还没有处理的回归问题'`), '关闭再打开会保留草稿');
+  await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-ws-card="${b.id}"] .ws-compose').click(); 0`);
+  await until(`__loom.app.wsId === '${b.id}' && document.activeElement === ${input}`, '在另一个工作区新建');
+  ok(await ev(`${input}.value === '' && ${input}.closest('.session-start').querySelector('.start-location').title === ${JSON.stringify(roots.tools)}`), '跨工作区自动定位目录，草稿不串用');
+  await ev(`document.querySelector('.ws-card[data-ws-card="${a.id}"] .ws-compose').click(); 0`);
+  await until(`__loom.app.wsId === '${a.id}' && document.activeElement?.matches('.start-dialog .start-input')`, '切回上个工作区');
+  ok(await ev(`document.activeElement.value === '列出这周还没有处理的回归问题'`), '切回原工作目录保留未发的消息');
+  await ev(`document.querySelector('.start-dialog .dlg-close').click();
+    window.queries = [];
+    window.failPage = true;
+    const sendTasks = window.fetch;
+    const latest = { ...fixtureRows[0], name: '整理发布说明', model: 'gpt-6.2-sol', summary: '已整理安装方式及版本变化，等待核对。', round: 3, rounds: 3 };
+    const old = { ...latest, id: 'earlier', summary: '目前只完成了初稿', state: 'done', outcome: 'partial', round: 2 };
+    window.fetch = (url, init) => {
+      const p = new URL(url, location.href);
+      if (p.pathname.includes('/api/tasks/earlier/')) return Promise.resolve(Response.json({ lines: [], offset: 0, ended: true, state: 'done' }));
+      if (!p.searchParams.has('history')) return sendTasks(url, init);
+      const q = Object.fromEntries(p.searchParams);
+      queries.push(q);
+      if (q.before && failPage) { window.failPage = false; return Promise.reject(new Error('读取下一页失败')); }
+      const rows = q.family ? [latest, old] : q.q ? [old] : q.before ? [{ ...latest, id: 'next' }] : [latest, ...fixtureRows.slice(1)];
+      return Promise.resolve(Response.json({ rows, total: rows.length, next: q.q || q.family || q.before ? '' : 'index' }));
+    };
+    document.querySelector('.sb-nav-item[title="后台任务"]').click(); 0`);
+  await until(`!!document.querySelector('.history-rounds')`, '任务历史已打开');
+  ok(await ev(`queries.length === 1 && queries[0].ws === '${a.id}' && document.querySelector('.history-more').checkVisibility()`), '历史只查询当前工作区，按需翻页');
+  await shot('task-history');
+  await ev(`document.querySelector('.history-more').click()`);
+  await until(`document.querySelector('.history-more').checkVisibility() && document.querySelector('.history-info').textContent.includes('无法连接')`, '翻页失败可重试');
+  ok(await ev(`document.activeElement.matches('.history-more') && !!document.querySelector('.history-rounds')`), '翻页失败保留记录、光标和重试入口');
+  await ev(`document.querySelector('.history-more').click()`);
+  await until(`!!document.querySelector('[data-execution=next]')`, '第二页');
+  await ev(`document.querySelector('.history-rounds').click()`);
+  await until(`!!document.querySelector('[data-execution=earlier]')`, '看往期轮次');
+  ok(await ev(`queries.at(-1).family === 'notes' && document.querySelector('[data-execution=earlier]').innerText.includes('第 2 轮')`), '查看全部轮次及每轮状态');
+  await ev(`document.querySelector('.history-back').click(); 0`);
+  ok(await ev(`!!document.querySelector('[data-execution=next]') && document.activeElement.matches('.history-rounds')`), '返回后保留已加载页面与焦点');
+  await ev(`const search = document.querySelector('.history-search input'); search.focus(); search.value='初稿'; search.dispatchEvent(new InputEvent('input', {bubbles:true})); 0`);
+  await until(`!!document.querySelector('[data-execution=earlier]')`, '搜索历史');
+  await ev(`document.querySelector('.history-open').click(); 0`);
+  await until(`!!document.querySelector('.tr-pane[data-pane="transcript:earlier"]')`, '定位历史轮次');
+  ok(await ev(`queries.at(-1).q === '初稿' && !document.querySelector('.task-history-dialog')`), '命中上一轮时直接打开对应执行');
+  const pick = id => ev(`document.querySelector('.ws-card[data-ws-card="${id}"] .ws-compose').click(); 0`);
+  const dialog = `document.querySelector('.start-dialog .start-input')`;
+  await pick(a.id);
+  await until(`${dialog}?.value === '列出这周还没有处理的回归问题'`, '提交已有草稿');
+  await ev(`(() => {
+    const send = window.fetch;
+    window.calls = 0;
+    window.fetch = (url, init) => {
+      if (new URL(url, location.href).pathname !== '/api/agents' || init?.method !== 'POST') return send(url, init);
+      calls++;
+      return new Promise(resolve => { window.finishPost = answer => {
+        window.finishPost = null;
+        resolve(answer ? send(url, init) : Response.json({ error: '合成启动失败' }, { status: 409 }));
+      }; });
+    };
+    document.querySelector('.start-dialog .start-submit').click();
+  })()`);
+  await until(`!!window.finishPost`, '等待模拟慢响应');
+  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  await pick(a.id);
+  await until(`${dialog}?.readOnly`, '等待中重开保留只读状态');
+  await ev(`document.querySelector('.start-dialog .start-submit').click(); window.finishPost(false); 0`);
+  await until(`!document.querySelector('.start-dialog .start-submit').disabled`, '失败后新表单解锁');
+  ok(await ev(`calls === 1 && ${dialog}.value === '列出这周还没有处理的回归问题'`), '慢启动重开不会重复投递，失败后可用原文重试');
+  await ev(`document.querySelector('.start-dialog .start-submit').click(); 0`);
+  await until(`!!window.finishPost && calls === 2`, '明确重试');
+  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  await pick(b.id);
+  await until(`__loom.app.wsId === '${b.id}' && document.activeElement === ${input}`, '慢回执期间切到另一个工作区');
+  await page.send('Input.insertText', { text: '另一个工作区的草稿' });
+  await ev(`window.finishPost(true); 0`);
+  await until(`sent.length === 2`, '收到了原始工作区的请求');
+  await until(`import("/js/api.js").then(({api})=>api.agents("${a.id}")).then(list=>list.length>1)`, '服务已接收两个会话');
+  ok(await ev(`__loom.app.wsId === '${b.id}' && ${input}.value === '另一个工作区的草稿' && document.activeElement === ${input}`), '迟到的回执不抢走其他工作区的输入焦点');
+  await pick(a.id);
+  await until(`__loom.app.wsId === '${a.id}' && ${dialog} && !${dialog}.readOnly`, '返回提交成功的会话');
+  ok(await ev(`!${dialog}.value && calls === 2`), '跨工作区成功回执清空已消费的草稿');
+} catch (e) {
+  failed = e;
+  console.error('✗', e.message);
+  try { await shot('failure'); } catch { /* ignore */ }
+} finally {
+  const realErrors = errors;
+  if (realErrors.length) console.error('页面错误：\n' + realErrors.join('\n'));
+  else console.log('  ✓ Argo 页面控制台无异常、无 console.error');
+  page.close();
+  mock.kill('SIGTERM');
+  try { await chrome.close(); } catch (e) { console.error('清理浏览器失败：' + e.message); }
+  await new Promise((r) => (mock.exitCode !== null ? r() : mock.once('exit', r)));
+  if (!KEEP) fs.rmSync(home, { recursive: true, force: true });
+  console.log(failed || realErrors.length ? 'E2E（session-start）失败' : `E2E（session-start）通过（${results.length} 项断言）`);
+  process.exit(failed || realErrors.length ? 1 : 0);
+}

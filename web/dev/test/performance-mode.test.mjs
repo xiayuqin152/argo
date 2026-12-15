@@ -278,7 +278,7 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     if (sel === 'small') return n.tagName === 'SMALL';
     if (sel === '[data-key]') return !!n.dataset.key;
     if (sel === '[data-key]:not(.set-reset)') return !!n.dataset.key && !n.classList.contains('set-reset');
-    if (sel.includes('.set-changed')) return ['.set-changed', '.set-reset', '.set-reset-slot', '.set-read-err'].some((c) => n.classList.contains(c.slice(1)));
+    if (sel.includes('.set-changed')) return ['.set-changed', '.set-reset',  '.set-read-err'].some((c) => n.classList.contains(c.slice(1)));
     return false;
   };
   El.prototype.querySelectorAll = function (sel) { return all(this).filter((n) => n !== this && match(n, sel)); };
@@ -289,7 +289,7 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     assert.equal(app.settings.performanceMode, 'high');
     assert.equal(control(host, 'performanceMode:high').getAttribute('aria-pressed'), 'true');
     assert.equal(control(host, 'performanceMode:eco').getAttribute('aria-pressed'), 'false');
-    assert.match(host.textContent, /当前模式下普通终端缓存最多 128 个/);
+    assert.match(host.textContent, /当前最多缓存 128 个终端/);
     assert.match(host.textContent, /最多保留 32 个编辑器标签（同时运行最多 24 个窗口）/);
 
     // Switch to eco -> persists and updates copy + shows reset button with default label
@@ -297,7 +297,7 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     assert.equal(app.settings.performanceMode, 'eco');
     assert.equal(saved().performanceMode, 'eco');
     assert.equal(control(host, 'performanceMode:eco').getAttribute('aria-pressed'), 'true');
-    assert.match(host.textContent, /当前模式下普通终端缓存最多 40 个/);
+    assert.match(host.textContent, /当前最多缓存 40 个终端/);
     assert.match(host.textContent, /最多保留 12 个编辑器标签（同时运行最多 12 个窗口）/);
     const resetBtn = control(host, 'reset:performanceMode');
     assert.match(resetBtn.getAttribute('title'), /高性能（默认）/);
@@ -314,7 +314,7 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     try {
       settings.openSettings('appearance');
       await settle();
-      assert.match(host.textContent, /与侧栏「项目」栏切换按钮实时同步/);
+      assert.match(host.textContent, /Persona 提供状态筛选和批量已读/);
       assert.doesNotMatch(host.textContent, /侧栏底部切换按钮/);
       assert.equal(control(host, 'sidebarStyle:persona').getAttribute('aria-pressed'), 'true');
       control(host, 'sidebarStyle:classic').click();

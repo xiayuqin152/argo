@@ -48,7 +48,7 @@ export class ChatNavigation {
       type: 'button', disabled: true, 'aria-pressed': 'false', 'aria-label': '提问目录',
       title: '浏览本会话提问目录',
       onclick: () => (!this.panel.hidden && this.mode === 'questions' ? this.close(true) : this.open('questions')),
-    }, icon('recents'));
+    }, icon('outline'));
     const wide = readWide();
     this.wide = wide;
     this.wideIcon = icon(wide ? 'restore' : 'maximize');

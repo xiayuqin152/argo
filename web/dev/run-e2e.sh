@@ -262,6 +262,7 @@ MOCK_SCRIPTS=(
   e2e-browser-overlay-scroll.mjs
   e2e-freezewatch.mjs
   e2e-settings-nav.mjs
+  e2e-session-start.mjs
   e2e-shell-boot-event.mjs
   e2e-palette-ia.mjs
   e2e-recent-terminals.mjs

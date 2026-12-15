@@ -30,6 +30,7 @@ const { api, apiFor, LiveSocket } = await import('../../js/api.js');
 const { takePageKey, ensureMediaKey } = await import('../../js/page-key.js');
 const { BrowserConnection } = await import('../../js/browser-client.js');
 const state = await import('../../js/state.js');
+const { cachedProfiles, refreshProfiles, rememberProfiles, editProfile } = await import('../../js/profiles-cache.js');
 
 const A = '00000000-0000-0000-0000-00000000000a';
 const B = '00000000-0000-0000-0000-00000000000b';
@@ -391,12 +392,12 @@ test('an answer for the still-focused host is applied and every row carries its 
   assert.deepEqual(state.app.workspaces.map((w) => w.hostID), [SELF_HOST]);
 });
 
-test('loadProfiles does not store another host\'s answer', async (t) => {
+test('refreshProfiles does not store another host\'s answer', async (t) => {
   reset();
   state.app.profiles = [];
   const slow = deferred();
   t.mock.method(globalThis, 'fetch', async () => slow.promise);
-  const pending = state.loadProfiles();
+  const pending = refreshProfiles();
   setActiveHost(B);
   slow.resolve(json([{ name: 'claude' }]));
   assert.deepEqual((await pending).map((p) => p.name), ['claude'], 'the caller still gets the list it asked for');
@@ -563,4 +564,70 @@ test('Bug #09: HostClient injects X-Loom-Session on fetch/fetchRouted/editor/dis
     `/api/review/events?ws=w1&mk=${M}`,
     `/api/hosts/${A}/ext/example/purge/events?mk=${M}`,
   ]);
+});
+
+test('CLI catalog joins fresh scans and never repaints a completed edit with an older reply', async (t) => {
+  reset();
+  const scans = [deferred(), deferred(), deferred()];
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url.endsWith('?rescan=1'), calls === 1);
+    return scans[calls++].promise;
+  });
+  const first = refreshProfiles();
+  assert.equal(refreshProfiles(), first);
+  const rescan = refreshProfiles(SELF_HOST, { rescan: true });
+  assert.equal(refreshProfiles(), rescan);
+  assert.equal(refreshProfiles(SELF_HOST, { rescan: true }), rescan);
+  scans[0].resolve(json([{ name: 'older' }]));
+  scans[1].resolve(json([{ name: 'new' }]));
+  assert.deepEqual(await first, [{ name: 'new' }]);
+  assert.equal(await rescan, cachedProfiles());
+  const stale = refreshProfiles();
+  rememberProfiles([], SELF_HOST);
+  scans[2].resolve(json([{ name: 'before edit' }]));
+  assert.deepEqual(await stale, []);
+  assert.deepEqual(cachedProfiles(), []);
+  assert.deepEqual(state.app.profiles, []);
+  assert.equal(calls, 3);
+});
+
+test('a delayed failed read cannot replace a completed rescan or the next host', async (t) => {
+  reset();
+  const old = deferred();
+  t.mock.method(globalThis, 'fetch', async (url) =>
+    url.endsWith('rescan=1') ? json([{ name: 'current' }]) : old.promise);
+  const pending = refreshProfiles();
+  await refreshProfiles(SELF_HOST, { rescan: true });
+  setActiveHost(B);
+  rememberProfiles([{ name: 'private' }], B);
+  old.resolve(json({ error: 'old list' }, 400));
+  assert.deepEqual(await pending, [{ name: 'current' }]);
+  assert.deepEqual(state.app.profiles, [{ name: 'private' }]);
+  assert.deepEqual(cachedProfiles(SELF_HOST), [{ name: 'current' }]);
+  assert.deepEqual(cachedProfiles(), [{ name: 'private' }]);
+  assert.equal(JSON.parse(storage.get(storageSlot('loom.agent.profiles', B)))[0].name, 'private');
+});
+
+
+test('CLI edits serialize per host and dropping a host cancels queued writes and its cache', async t => {
+  reset();
+  const { bus } = await import('../../js/util.js');
+  const first = deferred(), writes = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    writes.push([url, JSON.parse(opts.body).action]);
+    return writes.length === 1 ? first.promise : json([{ name: 'other' }]);
+  });
+  const add = editProfile(A, { action: 'add', name: 'stale' });
+  const hide = editProfile(A, { action: 'hide', command: 'stale' });
+  await editProfile(B, { action: 'add', name: 'other' });
+  assert.equal(writes.length, 2);
+  assert.match(writes[1][0], new RegExp(B));
+  bus.emit('hosts-removed', [A]);
+  first.resolve(json([{ name: 'stale' }]));
+  await add;
+  await assert.rejects(hide, /主机已移除/);
+  assert.equal(writes.length, 2);
+  assert.equal(cachedProfiles(A), null);
+  assert.deepEqual(cachedProfiles(B), [{ name: 'other' }]);
 });

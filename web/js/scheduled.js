@@ -658,7 +658,7 @@ export function scheduleDemoReplay(ws, demo, refuse = (msg) => toast(msg, 'warn'
   return openSettings('schedule');
 }
 
-settingsCategories.push({ id: 'schedule', label: '定时任务', icon: 'clock', after: 'automation', render: scheduledSection });
+settingsCategories.push({ id: 'schedule', label: '定时任务', after: 'automation', render: scheduledSection });
 
 // ---------- command palette ----------
 register('scheduledTasks', {

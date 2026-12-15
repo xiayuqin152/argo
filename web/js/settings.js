@@ -69,12 +69,12 @@ export const addSettingsSection = (cat, fn) => { sections.push({ cat, fn }); };
 addSettingsSection('notify', notifyOutSettings);
 addSettingsSection('terminal', herdrCoreSettings);
 // Feature modules may also add their own top-level category:
-// {id, label, icon, render(box), after?, enabled?}; `after` is the category id it follows.
+// {id, label, render(box), after?, enabled?}; `after` is the category id it follows.
 export const settingsCategories = [];
 // 「在 Mac 上打开」: which apps this Mac has and the user's custom ones. Only
 // a Mac shell announcing `open.in.apps` offers the category; elsewhere the
 // whole feature is absent.
-settingsCategories.push({ id: 'openapps', label: '外部 App', icon: 'code', enabled: canOpenInApp,
+settingsCategories.push({ id: 'openapps', label: '外部 App', enabled: canOpenInApp,
   render: (box) => { box.append(openInAppSettings()); } });
 // Optional integrations add their own groups to 「内部集成」: fn({rerender}) →
 // node | null (docs/api.md v1.16). The category is hidden while all are null.
@@ -111,7 +111,7 @@ bus.on('appearance', (mode) => {
 // External choices such as scrollback, performanceMode or an appearance with unchanged colors
 // need a settings paint even when no appearance event fires.
 bus.on('settings-external', ({ keys }) => {
-  if (open && keys.some((key) => ['uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
+  if (open && keys.some((key) => ['workspaceMode', 'uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
 });
 bus.on('performance-mode', () => { if (open) page?.render(); });
 bus.on('sidebar-style', () => { if (open) page?.render(); });
@@ -199,6 +199,7 @@ const SHELL_ONLY = () => (inNativeShell() ? '' : '只有 Mac 版 Argo 有这一�
 const agentNotifyWhy = () => (!inNativeShell() ? 'Agent 通知由 Mac 版 Argo 发出' : !shellHas(SHELL_CAP.agentNotify) ? '把这台 Mac 上的 Argo 升级到新版本才能收到 Agent 通知' : '');
 const agentNotifySoundWhy = () => agentNotifyWhy() || (!shellHas(SHELL_CAP.agentNotifySound) ? '把这台 Mac 上的 Argo 升级到新版本才能设置通知声音和发送测试通知' : '');
 export const SETTINGS_INDEX = [
+  { cat: 'appearance', sel: '[data-key="workspaceMode"]', label: '工作模式', k: '界面 切换 会话 聊天 终端 工作模式 chat terminal' },
   { cat: 'appearance', sel: '[data-key="uiAppearance"]', label: '界面外观', k: '暗色 亮色 浅色 深色 跟随系统 主题 外观 appearance theme dark light system' },
   { cat: 'appearance', sel: '[data-key="sidebarStyle"]', label: '侧栏风格', k: '侧栏 侧边栏 sidebar persona 经典 风格 样式' },
   { cat: 'appearance', sel: '[data-key="termThemeDark"]', label: '暗色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme dracula nord solarized gruvbox tokyo catppuccin' },
@@ -206,6 +207,7 @@ export const SETTINGS_INDEX = [
   { cat: 'appearance', sel: '[data-key="chatThemeDark"]', label: '暗色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
   { cat: 'appearance', sel: '[data-key="chatThemeLight"]', label: '亮色外观时的聊天配色', k: '聊天 chat ui markdown 配色 主题 颜色 加粗 蓝色 红色 代码 链接 引用 codex catppuccin rose pine tokyo night' },
   { cat: 'terminal', sel: '[data-key="performanceMode"]', label: '性能模式', k: '性能 高性能 省内存 内存 回收 卸载 缓存 performance eco memory' },
+  { cat: 'terminal', sel: '[data-key="termFoldEdits"]', label: '折叠终端代码改动', k: '终端 CLI Codex Claude 文件 编辑 差异 修改 补丁 diff 展开 折叠' },
   { cat: 'terminal', sel: '[data-key="termFont"]', label: '终端字号', k: '字体 字号 文字大小 font size' },
   { cat: 'terminal', sel: '[data-key="termLineHeight"]', label: '终端行距', k: '行高 line height' },
   { cat: 'terminal', sel: '[data-key="usageIndicator"]', label: '状态栏显示今日 Token', k: 'token 用量 额度 费用 成本 状态栏' },
@@ -213,6 +215,7 @@ export const SETTINGS_INDEX = [
   { cat: 'terminal', sel: '#herdr-core-h', label: '终端运行时（herdr-core）', k: 'herdr-core herdr persona 终端 后端 运行时 版本 热重启 更新 socket holder' },
   { cat: 'quick', sel: '.qc-toolbar .btn', label: '常用命令', k: '快捷命令 预设 启动预设 quick command' },
   { cat: 'agent', sel: '.edit-confirm', label: 'Agent 改文件的确认', k: '确认 审批 权限 改动 编辑 diff' },
+  { cat: 'agent', sel: '[data-key="workingEnterMode"]', label: '工作中按回车', k: '会话 聊天 输入 追问 排队 插话 enter queue steer' },
   { cat: 'agent', sel: '[data-key="autoManageCLI"]', label: '终端手敲 Claude / Codex 时自动托管', k: '自动托管 手敲 终端 原地 claude codex cli auto manage' },
   { cat: 'agent', sel: '#team-roles-h', label: '团队角色', k: 'team role leader lead 分工 团队' },
   { cat: 'agent', sel: '#model-tiers-h', label: '模型档位', k: 'model tier 模型 能力 额度 不限量 速度 lead ld 自动调度 worker' },
@@ -237,6 +240,7 @@ export const SETTINGS_INDEX = [
   { cat: 'browser', sel: '[data-key="browserAutoOpen"]', label: 'Agent 使用浏览器时在它的终端旁自动打开', k: '浏览器 browser 自动打开 窗格' },
   { cat: 'browser', sel: '[data-key="browserAgentTools"]', label: '为 Agent 自动注册浏览器工具', k: '浏览器 browser 工具 mcp tools' },
   { cat: 'browser', sel: '[data-key="browserAgentTabLimit"]', label: '每个 Agent 最多开几个标签', k: '浏览器 browser 标签 数量 上限 limit tab agent 少开' },
+  { cat: 'browser', sel: '[data-key="browserPreview"]', label: '会话模式使用浏览器小窗', k: '浏览器 小窗 预览 并排 分栏 browser preview' },
   { cat: 'browser', sel: '[data-key="browserLinkSwap"]', label: '终端链接打开方式对调', k: '链接 link 点击 系统浏览器' },
   { cat: 'browser', sel: '[data-key="browserDarkMode"]', label: '网页暗色', k: '浏览器 browser 网页 暗色 深色 夜间 dark mode darkreader', why: SHELL_ONLY },
   { cat: 'browser', sel: '[data-key="browserHistory"]', label: '清除这台远程在本地的浏览历史', k: '浏览器 清除 历史 history 地址栏 补全', why: SHELL_ONLY },
@@ -264,7 +268,7 @@ function buildPage({ quiet = false } = {}) {
 
   // `own` is re-rendered on every render(); `secs` holds the feature sections
   // built once per open; `optional` hides the tab while both are empty.
-  const add = (id, label, iconName, { keep = false, optional = false, localOnly = false, render } = {}) => {
+  const add = (id, label, { keep = false, optional = false, localOnly = false, render } = {}) => {
     const tabId = 'settings-tab-' + id, panelId = 'settings-panel-' + id;
     const own = h('div.settings-own');
     const secs = h('div.settings-ext-sections');
@@ -272,11 +276,9 @@ function buildPage({ quiet = false } = {}) {
     const panel = h('section.settings-panel', { role: 'tabpanel', id: panelId, 'aria-labelledby': tabId }, box);
     panel.hidden = true;
     const tab = h('button.settings-tab', { type: 'button', role: 'tab', id: tabId, 'aria-controls': panelId, 'aria-selected': 'false', tabindex: '-1',
-      dataset: { cat: id }, onclick: () => show(id) }, icon(iconName), h('span', label), quiet ? null : newDot('set:' + id));
+      dataset: { cat: id }, onclick: () => show(id) }, h('span', label), quiet ? null : newDot('set:' + id));
     const def = { id, label, keep, optional, localOnly, own, secs, box, panel, tab, render };
     defs.push(def);
-    nav.append(tab);
-    content.append(panel);
     for (const { cat, fn } of sections) {
       if (cat !== id) continue;
       let node = null;
@@ -290,7 +292,7 @@ function buildPage({ quiet = false } = {}) {
       if (cat.after !== after || (cat.enabled && !cat.enabled())) continue;
       // Feature categories own their async loads, forms and refresh events.
       // An unrelated host-setting response must preserve their current draft.
-      add(cat.id, cat.label, cat.icon, { keep: true, render: cat.render });
+      add(cat.id, cat.label, { keep: true, render: cat.render });
     }
   };
 
@@ -301,7 +303,7 @@ function buildPage({ quiet = false } = {}) {
   // a pick; closing and reopening 设置 starts clean.
   const schemeUi = { dark: { query: '', scroll: 0 }, light: { query: '', scroll: 0 } };
   const chatSchemeUi = { dark: { query: '', scroll: 0 }, light: { query: '', scroll: 0 } };
-  add('appearance', '外观', 'eye', { localOnly: true, render: (box) => {
+  add('appearance', '外观', { localOnly: true, render: (box) => {
     const choose = () => { saveSettings(); page?.render(); };
     const mode = effectiveAppearance();
     labels.termThemeDark = '暗色外观时的终端配色';
@@ -310,11 +312,13 @@ function buildPage({ quiet = false } = {}) {
     labels.chatThemeLight = '亮色外观时的聊天配色';
     box.append(
       h('h2.settings-h', '外观'),
-      h('p.settings-desc', '只影响这台电脑上 Argo 的显示，保存在本地，切换后立即生效，不用刷新页面。'),
+      h('p.settings-desc', '为亮色和暗色外观分别设置聊天与终端配色。'),
       h('div.set-group', h('h3', '界面'),
-        h('div.set-row', h('div.lbl', '界面外观', h('small', '暗色、亮色，或跟随系统：macOS 的外观改变时 Argo 立刻跟着变。Mac 版 Argo 会同步窗口外观（标题栏、菜单和系统控件）')),
+        h('div.set-row', h('div.lbl', '工作模式', h('small', '会话适合跟进任务和阅读结果。终端适合直接操作命令行。切换时保留进程和分栏。')),
+          seg('workspaceMode', [['session', '会话'], ['terminal', '终端']], '工作模式', s)),
+        h('div.set-row', h('div.lbl', '界面外观', h('small', '选择跟随系统时，窗口和页面一起切换。')),
           seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s)),
-        h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona（默认）：四态状态图标、快速筛选与一键全部已读；经典：传统紧凑列表。与侧栏「项目」栏切换按钮实时同步')),
+        h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona 提供状态筛选和批量已读。经典布局显示 CLI 标志与模型。')),
           sidebarStyleSeg())),
       h('div.set-group', h('h3', '聊天配色'),
         h('p.settings-desc', '独立于终端配色，专门调整聊天视图里加粗文字、行内代码、链接与引用块的颜色。悬停或按 ↑↓ 先在旁边预览，点选或按回车立即生效，Esc 取消。'),
@@ -329,33 +333,36 @@ function buildPage({ quiet = false } = {}) {
   // This form owns its draft, save promise and error until the page is reopened.
   // Unrelated host-setting paints must not replace it with a fresh read.
   const gatewayRow = tpsGatewayRow();
-  add('terminal', '终端与显示', 'terminal', { render: (box) => {
+  add('terminal', '终端与显示', { render: (box) => {
     const poolCap = termPoolMax(s.performanceMode);
     const edLimits = editorLimits(s.performanceMode);
     box.append(
       h('h2.settings-h', '终端与显示'),
-      h('p.settings-desc', '只影响这台电脑上 Argo 的显示与资源策略，保存在本地，不改 CLI 或远程上的配置。'),
+      h('p.settings-desc', '调整终端的文字、输入和资源使用。更改会立即应用到这台电脑。'),
       h('div.set-group', h('h3', '性能'),
-        h('div.set-row', h('div.lbl', '性能模式', h('small', '高性能（默认）：优先驻留终端、编辑器、主窗与缓存，减少冷重载；省内存：启用 10 分钟空闲卸载编辑器/主窗、收紧终端池并在内存偏紧时主动回收。切换后立即生效，Mac 版 Argo 同步更新原生回收策略')),
+        h('div.set-row', h('div.lbl', '性能模式', h('small', '高性能会保留更多窗口和终端，便于快速切换。省内存会回收空闲 10 分钟的窗口和编辑器，并限制终端缓存。')),
           seg('performanceMode', [['high', PERFORMANCE_MODE_LABELS.high], ['eco', PERFORMANCE_MODE_LABELS.eco]], '性能模式', s))),
-      h('div.set-group', h('h3', '终端'),
+      h('div.set-group', h('h3', '文字与回看'),
         h('div.set-row', h('div.lbl', '字号', h('small', '终端文字大小，默认 14')),
           num('termFont', 10, 24, '终端字号', s)),
-        h('div.set-row', h('div.lbl', '字体', h('small', 'CSS 字体名，多个用逗号分隔，留空用默认；改后已打开的终端立即生效。powerlevel10k、starship 的提示符图标要装 Nerd Font（如 MesloLGS NF）；默认列表末尾已带 Symbols Nerd Font Mono，装了它不用改这里')),
+        h('div.set-row', h('div.lbl', '字体', h('small', '多个字体名用逗号隔开，留空使用默认字体。提示符图标需要 Nerd Font。')),
           fontFamilyInput(s)),
-        h('div.set-row', h('div.lbl', '终端行距', h('small', '行高倍数，默认 1，可调 0.8–3（macOS SF Mono 行高偏松，调到 0.85–0.95 更接近 Orca/Ghostty 紧凑观感）；CLI 自己输出的空行由原程序决定。')),
+        h('div.set-row', h('div.lbl', '终端行距', h('small', '行高倍数为 0.8–3，默认 1。SF Mono 可试试 0.9。')),
           num('termLineHeight', 0.8, 3, '终端行距（行高倍数）', s, 0.05)),
-        h('div.set-row', h('div.lbl', '回看行数', h('small', `普通终端和任务过程窗格的历史按屏幕行计算（不含当前视口），软换行每一行也计入，默认 5000。改后所有存活实例立即生效，包括其他工作区和主机保留的普通终端。每个实例约占 列数×（历史行数＋视口行数）×12 字节：120 列时 5000 行约 7 MB、1 万行约 14 MB、2 万行约 29 MB；当前模式下普通终端缓存最多 ${poolCap} 个，任务过程窗格离开工作区后释放，不计入此上限。页面刷新后，普通终端仅回放最近输出；更早内容可在「在全部终端中搜索」里查找，任务过程窗格另按任务记录读取。`)),
+        h('div.set-row', h('div.lbl', '折叠终端代码改动', h('small', 'Codex 和 Claude 的代码改动只显示文件名和增删统计。点击展开，向上滚动或搜索时查看原文。')),
+          sw('termFoldEdits', '折叠终端代码改动', s)),
+        h('div.set-row', h('div.lbl', '回看行数', h('small', `每个终端保留的历史行数，包含自动换行。120 列时，5000 行约占 7 MB。当前最多缓存 ${poolCap} 个终端。`)),
           seg('termScrollback', [[5000, '5000'], [10000, '1 万'], [20000, '2 万']], '回看行数', s)),
         isMac ? h('div.set-row', h('div.lbl', 'Option 作为 Meta 键', h('small', '开启后 ⌥B、⌥F、⌥D 等发送 Meta 键（shell 里按词移动、删除）；选「左 Option」时右 Option 仍输入 ™、£ 等特殊字符')),
           seg('termOptionMeta', [['off', '关'], ['left', '左 Option'], ['both', '两侧']], 'Option 作为 Meta 键', s)) : null,
         h('div.set-row', h('div.lbl', '自动提亮看不清的文字', h('small', '文字和底色对比低于 4.5:1 时提亮文字（例如黑色字在深色底上）；关闭后完全按程序给的颜色显示')),
-          sw('termMinContrast', '自动提亮看不清的文字', s)),
-        h('div.set-row', h('div.lbl', '选中后自动复制', h('small', '在终端里用鼠标选中文字、松开时自动复制到剪贴板，不用再按 ⌘C；Agent 终端多行选区和 ⌘C 一样去掉 TUI 的缩进和标记')),
+          sw('termMinContrast', '自动提亮看不清的文字', s))),
+      h('div.set-group', h('h3', '选择与粘贴'),
+        h('div.set-row', h('div.lbl', '选中后自动复制', h('small', '松开鼠标时复制所选文字。Agent 多行选区会去除界面缩进和标记。')),
           sw('termCopyOnSelect', '选中后自动复制', s)),
-        h('div.set-row', h('div.lbl', '读屏模式', h('small', '给读屏（VoiceOver 等）一份可以逐行朗读的终端文字；默认关，因为 Agent 界面转圈、刷新时读屏会一直念')),
+        h('div.set-row', h('div.lbl', '读屏模式', h('small', '让 VoiceOver 等读屏工具逐行朗读终端内容，包括持续刷新的进度。')),
           sw('termScreenReader', '读屏模式', s)),
-        h('div.set-row', h('div.lbl', '多行粘贴前确认', h('small', '程序没开启括号粘贴时多行文本会逐行执行，粘贴前先确认；只有末尾一个换行时去掉它。Agent 终端不受影响。超过 1 MiB 的粘贴总是先确认')),
+        h('div.set-row', h('div.lbl', '多行粘贴前确认', h('small', '普通终端未启用括号粘贴时，先确认再执行多行文本。超过 1 MiB 总会确认。')),
           sw('pasteGuard', '多行粘贴前确认', s)),
         h('p.settings-desc', columnSelectNote(isMac))),
       h('div.set-group', h('h3', '状态栏'),
@@ -367,14 +374,16 @@ function buildPage({ quiet = false } = {}) {
   } });
 
   // v1.30: shell lines and Agent launch presets, global or per Project.
-  add('quick', '常用命令', 'terminal', { keep: true, render: (box) => quickCommandSettings(box) });
+  add('quick', '常用命令', { keep: true, render: (box) => quickCommandSettings(box) });
 
   // Team roles and Agent CLI are added by team.js.
   const cliEnvGroup = cliEnvSettings();
-  add('agent', 'Agent', 'agents', { render: (box) => box.append(
+  add('agent', 'Agent', { render: (box) => box.append(
     h('h2.settings-h', 'Agent'),
     h('p.settings-desc', 'Agent 改文件的方式、团队角色和可用的 Agent CLI。'),
     h('div.set-group',
+      h('div.set-row', h('div.lbl', '工作中按回车', h('small', '会话里追问时，插话会补充到当前轮次，排队会等这轮结束。有消息排队时仍按顺序送达。')),
+        seg('workingEnterMode', [['cli', '插话'], ['queue', '排队']], '工作中按回车', s)),
       // BG169-01: no switch. Claude asks about an edit only when its own
       // permission mode says so, and Argo never answers that for the user.
       h('div.set-row.edit-confirm', h('div.lbl', 'Agent 改文件的确认', h('small', '由 Claude 自己的权限模式决定：Argo 默认的「完全自主」不问；profile 自带 --permission-mode default 等较低权限时在 Agent 终端里问，Argo 不在编辑器里替你接受。「跟随」开启时改动以预览打开'))),
@@ -395,7 +404,7 @@ function buildPage({ quiet = false } = {}) {
   // WF-FF: what creating a task worktree may do to the repository's Git
   // state. Off by default: a fast-forward moves the user's branch and working
   // tree, which must be their explicit choice.
-  add('workspace', '工作区与 Git', 'branch', { render: (box) => box.append(
+  add('workspace', '工作区与 Git', { render: (box) => box.append(
     h('h2.settings-h', '工作区与 Git'),
     h('p.settings-desc', '创建任务和给任务添加仓库时，对仓库的 Git 状态做什么。'),
     h('div.set-group', h('h3', '新建任务'),
@@ -406,7 +415,7 @@ function buildPage({ quiet = false } = {}) {
   // IA-04: every way Argo carries on after an error or a stop, with where it
   // runs. Both switches are loomd's (/api/agents/continue/settings: errors
   // and plan, FT154-01), so they also act with the window closed.
-  add('resume', '出错与续跑', 'warn', { render: (box) => box.append(
+  add('resume', '出错与续跑', { render: (box) => box.append(
     h('h2.settings-h', '出错与续跑'),
     h('p.settings-desc', 'Agent 出错或停下以后怎么接着做。两个自动续跑开关都由远程执行。'),
     h('div.set-group', h('h3', '自动续跑'),
@@ -424,7 +433,7 @@ function buildPage({ quiet = false } = {}) {
         h('button.btn.sm', { type: 'button', dataset: { key: 'healRules' }, onclick: () => editHealRulesDialog() }, '编辑规则…')))) });
 
   // Cross review and failure feedback are added by automation.js.
-  add('automation', '自动化', 'restore', { render: (box) => box.append(
+  add('automation', '自动化', { render: (box) => box.append(
     h('h2.settings-h', '自动化'),
     h('p.settings-desc', 'Argo 在后台替你做的事，由远程执行，窗口关着也生效。'),
     h('div.set-group', h('h3', '检查点'),
@@ -438,7 +447,7 @@ function buildPage({ quiet = false } = {}) {
       ...(s.checkpointAutoError ? [h('p.ck-auto-error', { role: 'status' }, '上次自动创建检查点失败：' + s.checkpointAutoError)] : []))) });
   featureCats('automation');
 
-  add('notify', '通知', 'bell', { render: (box) => {
+  add('notify', '通知', { render: (box) => {
     box.append(h('h2.settings-h', '通知'));
     // D57/N-10: outside the Mac shell there is no system notification, and
     // the page never asks for the browser permission.
@@ -480,12 +489,14 @@ function buildPage({ quiet = false } = {}) {
   const phoneDrift = toolDriftRow('argo_phone', { fetch: false });
   const phoneChannel = phoneChannelRow();
   const deviceTools = deviceToolsGroup();
-  add('browser', '浏览器与手机', 'open', { render: (box) => box.append(
+  add('browser', '浏览器与手机', { render: (box) => box.append(
     h('h2.settings-h', '浏览器与手机'),
     h('p.settings-desc', 'Agent 使用浏览器和手机时的窗格与工具，以及终端链接的打开方式。'),
     h('div.set-group', h('h3', '浏览器'),
-      h('div.set-row', h('div.lbl', 'Agent 使用浏览器时在它的终端旁自动打开', h('small', '在该 Agent 终端所在的标签里拆出浏览器窗格；已有就复用，不抢键盘焦点')),
+      h('div.set-row', h('div.lbl', 'Agent 使用浏览器时在它的终端旁自动打开', h('small', '复用当前会话的网页，保留输入焦点。关闭后仍可从会话标题栏打开。')),
         sw('browserAutoOpen', 'Agent 使用浏览器时在它的终端旁自动打开', s)),
+      h('div.set-row', h('div.lbl', '会话模式使用浏览器小窗', h('small', '在输入框旁查看网页和最近操作，需要时再展开或接管。关闭后直接并排显示。')),
+        sw('browserPreview', '会话模式使用浏览器小窗', s)),
       h('div.set-row', h('div.lbl', '为 Agent 自动注册浏览器工具', h('small', hostScopeNote() + 'Argo 启动的 Claude/Codex 可直接调用 browser_click 等工具；只对该会话生效，不改你的 Claude/Codex 配置；新启动的 Agent 生效，已在运行的列在下方，可重启并接原会话')),
         sw('browserAgentTools', '为 Agent 自动注册浏览器工具', s)),
       browserDrift,
@@ -533,10 +544,10 @@ function buildPage({ quiet = false } = {}) {
   // The network section loads its own state from loomd and holds an unsaved
   // draft, so it renders once per page; a re-render (an async settings sync
   // landing after open) must not reset it to 「正在读取…」.
-  add('network', '连接与网络', 'link', { keep: true, render: (box) => networkSettings(box) });
+  add('network', '连接与网络', { keep: true, render: (box) => networkSettings(box) });
 
   // Integration groups (extendSettings) are rebuilt on every render.
-  const extDef = add('integrations', '内部集成', 'more', { optional: true, render: (box) => {
+  const extDef = add('integrations', '内部集成', { optional: true, render: (box) => {
     const nodes = [];
     for (const fn of groups) {
       let node = null;
@@ -547,17 +558,45 @@ function buildPage({ quiet = false } = {}) {
   } });
 
   // FT14-02: storage inventory, read when the panel first shows.
-  add('privacy', '数据与隐私', 'folder', { keep: true, render: dataPrivacySettings });
+  add('privacy', '数据与隐私', { keep: true, render: dataPrivacySettings });
 
   // Feature-owned categories without a place of their own.
   featureCats(undefined);
 
   // About (version, docs) stays last.
-  add('about', '关于', 'question', { keep: true, render: (box) => aboutSettings(box) });
+  add('about', '关于', { keep: true, render: (box) => aboutSettings(box) });
+
+  // One order for keyboard navigation, search results and the visible list.
+  const sectionsByUse = [
+    ['偏好设置', ['appearance', 'notify', 'shortcuts']],
+    ['开发环境', ['terminal', 'quick', 'workspace', 'browser', 'openapps']],
+    ['Agent 与任务', ['agent', 'resume', 'automation', 'schedule']],
+    ['连接与数据', ['hosts', 'network', 'integrations', 'privacy']],
+  ];
+  const byID = new Map(defs.map((def) => [def.id, def]));
+  defs.length = 0;
+  for (const [heading, ids] of sectionsByUse) {
+    const group = ids.map((id) => byID.get(id)).filter(Boolean);
+    if (!group.length) continue;
+    nav.append(h('div.settings-nav-heading', { 'aria-hidden': 'true' }, heading));
+    for (const def of group) {
+      defs.push(def);
+      byID.delete(def.id);
+      nav.append(def.tab);
+    }
+  }
+  for (const def of byID.values()) {
+    defs.push(def);
+    nav.append(def.tab);
+  }
+  for (const def of defs) content.append(def.panel);
 
   const show = (id) => {
     const def = defs.find((d) => d.id === id && !d.tab.hidden) || defs[0];
-    if (activeCat !== def.id) page?.resetFocus?.cancel();
+    if (activeCat !== def.id) {
+      page?.resetFocus?.cancel();
+      content.parentElement.scrollTop = 0;
+    }
     activeCat = def.id;
     // IA-06: a category the user opened is no longer new.
     newMarks.used('set:' + def.id);
@@ -613,13 +652,17 @@ function buildPage({ quiet = false } = {}) {
   let flash = null;
   const cats = () => defs.map((d) => ({ id: d.id, label: d.label, box: d.box, tab: d.tab }));
 
+  const narrow = !quiet && typeof matchMedia === 'function' ? matchMedia('(max-width: 720px)') : null;
+  const orient = () => nav.setAttribute('aria-orientation', narrow?.matches ? 'horizontal' : 'vertical');
+  orient();
+  narrow?.addEventListener('change', orient);
   nav.addEventListener('keydown', (e) => {
     const tabs = visibleTabs();
     const i = tabs.indexOf(document.activeElement);
     if (i < 0) return;
     let next = null;
-    if (e.key === 'ArrowDown') next = tabs[(i + 1) % tabs.length];
-    else if (e.key === 'ArrowUp') next = tabs[(i - 1 + tabs.length) % tabs.length];
+    if (e.key === (narrow?.matches ? 'ArrowRight' : 'ArrowDown')) next = tabs[(i + 1) % tabs.length];
+    else if (e.key === (narrow?.matches ? 'ArrowLeft' : 'ArrowUp')) next = tabs[(i - 1 + tabs.length) % tabs.length];
     else if (e.key === 'Home') next = tabs[0];
     else if (e.key === 'End') next = tabs[tabs.length - 1];
     else return;
@@ -634,23 +677,33 @@ function buildPage({ quiet = false } = {}) {
     title: `搜索设置 (${isMac ? '⌘F' : 'Ctrl+Shift+F'})` });
   const status = h('p.set-search-status', { role: 'status' });
   const search = createSettingsSearch({ content, cats, show, active: () => activeCat }, status);
-  const runSearch = debounce(() => search.set(query.value), 60);
+  const changed = h('button.settings-changed', {
+    type: 'button', 'aria-pressed': 'false', title: '只看修改过的设置',
+    onclick: () => {
+      const words = query.value.trim().split(/\s+/).filter(Boolean);
+      query.value = (words.includes('已改') ? words.filter((w) => w !== '已改') : [...words, '已改']).join(' ');
+      flushSearch();
+    },
+  }, '已改');
+  const applySearch = () => {
+    changed.setAttribute('aria-pressed', String(query.value.split(/\s+/).includes('已改')));
+    search.set(query.value);
+  };
+  const runSearch = debounce(applySearch, 60);
   const cancelSearch = () => runSearch.cancel();
-  const flushSearch = () => { runSearch.cancel(); search.set(query.value); };
+  const flushSearch = () => { runSearch.cancel(); applySearch(); };
   query.addEventListener('input', (e) => {
     if (e.isComposing) return;
-    if (!query.value) { cancelSearch(); search.set(''); return; }
+    if (!query.value) { flushSearch(); return; }
     runSearch();
   });
-  query.addEventListener('compositionend', () => { cancelSearch(); search.set(query.value); });
+  query.addEventListener('compositionend', flushSearch);
   query.addEventListener('keydown', (e) => {
     if (isImeOwned(e)) return;
     if (e.key === 'Escape' && query.value) {
       // The first Esc clears the query; the next one leaves the page.
       e.preventDefault();
-      cancelSearch();
-      query.value = '';
-      search.set('');
+      clearSearch();
     } else if (e.key === 'Enter' && query.value.trim()) {
       e.preventDefault();
       flushSearch();
@@ -658,7 +711,7 @@ function buildPage({ quiet = false } = {}) {
       if (c) { c.scrollIntoView({ block: 'nearest' }); c.focus(); }
     }
   });
-  const clearSearch = () => { cancelSearch(); if (query.value) { query.value = ''; search.set(''); } };
+  const clearSearch = () => { query.value = ''; flushSearch(); };
   const reveal = (key) => {
     const it = settingItems(cats()).find((x) => x.key === key);
     if (!it) return false;
@@ -672,14 +725,15 @@ function buildPage({ quiet = false } = {}) {
     firstControl(it.el)?.focus({ preventScroll: true });
     return true;
   };
-  const head = h('header.settings-head', back, h('h1.settings-title', '设置'), query,
-    h('span.settings-sub', 'Argo 设置 · 客户端与远程偏好'));
+  const head = h('header.settings-head', back, h('h1.settings-title', '设置'), query, changed,
+    h('span.settings-sub', hostView(activeHostID())?.name || '当前主机'));
   const shell = h('div.settings-page', { role: 'region', 'aria-label': '设置' }, head,
     h('div.settings-body', nav, h('div.settings-content-wrap', status, content, configTransferFooter())));
   shell.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || dialogOpen()) return;
     e.preventDefault();
-    closeSettings();
+    if (query.value) { clearSearch(); query.focus(); }
+    else closeSettings();
   });
   hostEl.append(shell);
 
@@ -699,6 +753,7 @@ function buildPage({ quiet = false } = {}) {
   });
   const dispose = () => {
     mo.disconnect();
+    narrow?.removeEventListener('change', orient);
     search.dispose();
     if (relist) { cancelAnimationFrame(relist); relist = 0; }
     cancelSearch();
@@ -884,7 +939,7 @@ bus.on('host', () => {
 const labels = {}; // key -> the label of its control
 const onOff = (v) => (v ? '开' : '关');
 // How a default reads in the 「已改」 mark: a switch as 开/关, a choice by its label.
-const CHOICE_TEXT = { uiAppearance: (v) => APPEARANCE_LABELS[v], performanceMode: (v) => PERFORMANCE_MODE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name, chatThemeDark: (v) => chatThemeById(v)?.name, chatThemeLight: (v) => chatThemeById(v)?.name };
+const CHOICE_TEXT = { workingEnterMode: (v) => v === 'queue' ? '排队' : '插话', workspaceMode: (v) => v === 'terminal' ? '终端' : '会话', uiAppearance: (v) => APPEARANCE_LABELS[v], performanceMode: (v) => PERFORMANCE_MODE_LABELS[v], browserDarkMode: (v) => BROWSER_DARK_LABELS[v], termThemeDark: (v) => themeById(v)?.name, termThemeLight: (v) => themeById(v)?.name, chatThemeDark: (v) => chatThemeById(v)?.name, chatThemeLight: (v) => chatThemeById(v)?.name };
 const valueText = (v, key) => (typeof v === 'boolean' ? onOff(v) : CHOICE_TEXT[key]?.(v) ?? String(v));
 const defaultOf = (key) => (sourceOf(key) ? hostState().defaults[key] : DEFAULT_SETTINGS[key]);
 
@@ -897,10 +952,9 @@ function decorate(root) {
     const control = row.querySelector('[data-key]:not(.set-reset)');
     const key = control?.dataset.key;
     if (!key || !(key in labels)) continue;
-    for (const old of row.querySelectorAll('.set-changed, .set-reset, .set-reset-slot, .set-read-err')) old.remove();
+    for (const old of row.querySelectorAll('.set-changed, .set-reset, .set-read-err')) old.remove();
     const words = (row.dataset.keywords || '').split(' ').filter((w) => w && w !== '已改');
     const lbl = row.querySelector('.lbl');
-    let hasReset = false;
     if (hostState().errors[key]) {
       const id = 'set-read-err-' + key;
       lbl.append(h('small.set-read-err', { id }, `未能读取，显示的是缓存值：${hostState().errors[key]}`));
@@ -913,12 +967,8 @@ function decorate(root) {
         lbl.insertBefore(h('span.set-changed', { role: 'img', 'aria-label': `已改，默认：${text}`, title: `默认：${text}` }), lbl.querySelector('small'));
         row.append(h('button.btn.sm.set-reset', { type: 'button', dataset: { key: 'reset:' + key }, title: `恢复为默认：${text}`, 'aria-label': `恢复默认：${labels[key]}`,
           onclick: () => resetSetting(key) }, '恢复默认'));
-        hasReset = true;
         words.push('已改');
       }
-    }
-    if (!hasReset && !row.classList.contains('scheme-row')) {
-      row.append(h('span.btn.sm.set-reset-slot', { 'aria-hidden': 'true' }));
     }
     if (words.length) row.dataset.keywords = words.join(' ');
     else delete row.dataset.keywords;

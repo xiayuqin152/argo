@@ -3,6 +3,7 @@
 // the right, the agent team drawer on top. Wires commands, shortcuts, the
 // VS Code bridge, workspace and context switching.
 import { setPageErrorContext } from './pageerrors.js'; // first: catches errors in every module below (FT27-02)
+import './profile-switch.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
 import { collapseEditorWhenNarrow, codeColumnVisible, sidebarDrag, sidebarWidth, SIDEBAR_WIDTH } from './layout-model.js';
 import { h, bus, store, isMac, soon, debounce, icon, highlight, asset } from './util.js';
@@ -153,6 +154,9 @@ initTermScheme();
 initChatScheme();
 const titlebar = h('div#titlebar', { 'aria-hidden': 'true' });
 setToastWhere(() => (app.ws ? titlebar.textContent : ''));
+// Keep the terminal workspace intact when switching perspectives. Panels
+// opened explicitly continue to follow the user's saved choice.
+document.documentElement.dataset.workspaceMode = app.settings.workspaceMode;
 const sideEl = h('aside#sidebar', { 'aria-label': '工作区与上下文' });
 const sashLeft = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整侧栏宽度（双击复位）',
   'aria-valuemin': String(SIDEBAR_WIDTH.min), 'aria-valuemax': String(SIDEBAR_WIDTH.max), title: '拖动调整侧栏宽度，双击复位' });
@@ -1117,7 +1121,13 @@ bus.on('restore-done', async () => {
   const my = ++wsSeq;
   await loadWorkspaceTerminals(app.wsId, my, { resetCycle: true, keep: true });
 });
-bus.on('settings', (s) => { term.setFontSize(s.termFont); });
+bus.on('settings', (s) => {
+  term.setFontSize(s.termFont);
+  if (document.documentElement.dataset.workspaceMode !== s.workspaceMode) {
+    document.documentElement.dataset.workspaceMode = s.workspaceMode;
+    bus.emit('right-panel', files.rightPanel());
+  }
+});
 // Another window of this origin changed the shared settings record: redraw the
 // layout it feeds (sidebar and files widths) now, not on the next switch.
 bus.on('settings-external', () => { applyLayout(); });
@@ -1447,6 +1457,13 @@ C('previousContext', '回到上一个上下文', () => { const t = previousTarge
 C('nextContext', '本工作区的下一个上下文', () => cycleContext(1), undefined, { hidden: true });
 C('prevContext', '本工作区的上一个上下文', () => cycleContext(-1), undefined, { hidden: true });
 C('toggleCode', '显示/隐藏编辑器', () => toggleCode(), 'Mod+B', { icon: 'sidebarRight', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
+C('taskHistory', '后台任务', () => {
+  const ws = app.wsId, host = app.hostId;
+  import('./task-history.js').then(({ openTaskHistory }) => {
+    if (app.wsId === ws && app.hostId === host) openTaskHistory();
+  }).catch((e) => toastError('打开后台任务失败：', e));
+  return true;
+}, undefined, { icon: 'task', category: 'Agent', enabled: needWs, keywords: '任务历史 搜索 续跑 轮次 汇报 worker task history' });
 C('workspaceFiles', '显示/隐藏文件面板', () => { files.setRightPanel(files.rightPanel() === 'files' ? 'none' : 'files'); return true; }, undefined, { icon: 'files', category: '视图', enabled: needWs });
 C('findWorkspaceFile', '查找工作区文件…', () => { files.focusFileSearch(); return true; }, undefined, { icon: 'search', category: '视图', enabled: needCtx });
 C('quickOpen', '快速打开文件…', () => {
@@ -1469,6 +1486,11 @@ for (const [id, title, key] of [['gitPanel', '源代码管理', 'Mod+Shift+G'],
   } });
 }
 C('toggleSidebar', '显示/隐藏侧栏', () => { if (app.ui.codeFocused) setCodeFocus(false); app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
+C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
+  app.settings.workspaceMode = app.settings.workspaceMode === 'terminal' ? 'session' : 'terminal';
+  saveSettings();
+  return true;
+}, undefined, { category: '视图', keywords: '聊天 界面 会话 终端 chat terminal' });
 C('toggleSidebarStyle', '切换侧边栏风格（Persona / 经典）', () => {
   const next = sidebar.toggleSidebarStyle();
   toast(`侧边栏已切换为「${next === 'persona' ? 'Persona' : '经典'}」风格`);
@@ -1516,7 +1538,8 @@ C('focusStatusbar', '聚焦状态栏', () => regionHooks.focus('statusbar'), und
 C('focusNextRegion', '聚焦下一个区域（侧栏、标签栏、窗格、状态栏）', () => cycleRegion(1), 'F6', { icon: 'chevron', category: '视图' });
 C('focusPrevRegion', '聚焦上一个区域', () => cycleRegion(-1), 'Shift+F6', { icon: 'back', category: '视图' });
 C('newTerminal', '新建终端', () => { term.newTerminalFromFocused(); return true; }, ['Mod+T', 'Mod+Ctrl+T'], { icon: 'terminal', category: '终端', enabled: needCtx });
-C('newAgent', '新建 Agent…', () => term.openAddMenu(undefined, { agentsOnly: true }), ['Mod+N', 'Mod+Shift+N'], { icon: 'agents', category: 'Agent', enabled: needCtx });
+C('newSession', '新会话', () => { closeSettingsForNavigation(); overview.closeOverview(); return term.openSession(); }, 'Mod+N', { icon: 'edit', category: 'Agent', enabled: needCtx, keywords: '新建 对话 提问 Agent chat' });
+C('newAgent', '新建 Agent…', () => term.openAddMenu(undefined, { agentsOnly: true }), 'Mod+Shift+N', { icon: 'agents', category: 'Agent', enabled: needCtx });
 C('newLeader', '新建团队 Leader…', () => term.openAddMenu(undefined, { agentsOnly: true, leader: true }), undefined, { icon: 'agents', category: 'Agent', enabled: needCtx });
 C('splitTerminal', '向右拆分终端', () => { term.splitFocused('h'); return true; }, 'Mod+D', { icon: 'splitH', category: '终端', enabled: needCtx });
 C('splitTerminalDown', '向下拆分终端', () => { term.splitFocused('v'); return true; }, 'Mod+Shift+D', { icon: 'splitV', category: '终端', enabled: needCtx });
@@ -1688,6 +1711,7 @@ addContextProvider(({ q, checkTarget }) => {
   }).slice(0, 40);
 });
 sidebar.initSidebar(sideEl, {
+  sessionDirectory: term.sessionDirectory,
   pick: (wsId, ctx, hostID, opts) => openWorkspace(wsId, ctx, typeof hostID === 'string' ? hostID : activeHostID(), typeof hostID === 'object' ? hostID : opts),
   prefetch: (t) => prefetch.hover(t),
   prefetchLeave: () => prefetch.leave(),
@@ -2602,13 +2626,15 @@ bus.on('in-workspace', async ({ ws, then } = {}) => {
 // FT134-01/FT135-01: a toast's 「打开任务」/「切过去并启动」 for a task made
 // in the background: switch there, then (if that worked) run `then`.
 bus.on('open-in-workspace', async ({ hostID, ws, ctx = null, then } = {}) => {
+  const intent = beginNavigation();
   if (hostID && hostID !== activeHostID()) {
-    await focusHost(hostID, { ws });
-    if (activeHostID() !== hostID) return;
+    await focusHost(hostID, { ws, intent });
+    if (!intent() || activeHostID() !== hostID) return;
   }
   if (!app.workspaces.some((w) => w.id === ws)) { toast('这个工作区已经不存在了', 'warn'); return; }
-  await switchWorkspace(ws, ctx, { focus: true });
-  if (app.wsId === ws) await then?.();
+  const target = { hostID: hostID || activeHostID(), wsID: ws };
+  await switchWorkspace(ws, ctx, { focus: true, intent });
+  if (intent() && stillFocused(target)) await then?.();
 });
 bus.on('session-launch', async ({ hostID, session: s, mode, profile = '', autoProfile = '', newTab = false, ws = s?.ws, drop = null } = {}) => {
   if (!s?.id || !ws) return;

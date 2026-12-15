@@ -219,7 +219,7 @@ test('菜单上显示的快捷键就是页面为同一命令绑定的键', () =>
     assert.ok(keys.includes(c), `菜单 ${item.id} 显示 ${c}，页面绑定的是 ${keys.join('、') || '（无）'}`);
   }
   for (const [id, key] of [['nextTab', 'mod+shift+]'], ['nextTab', 'ctrl+tab'], ['prevTab', 'ctrl+shift+tab'],
-    ['focusPaneLeft', 'mod+alt+arrowleft'], ['focusPaneDown', 'mod+alt+arrowdown'], ['newAgent', 'mod+n'], ['newAgent', 'mod+shift+n']]) {
+    ['focusPaneLeft', 'mod+alt+arrowleft'], ['focusPaneDown', 'mod+alt+arrowdown'], ['newSession', 'mod+n'], ['newAgent', 'mod+shift+n']]) {
     assert.ok(menu.some((m) => m.id === id && canon([...m.mods, m.spec].join('+')) === key), `菜单缺少 ${id} 的 ${key}`);
   }
   const native = nativeItems();

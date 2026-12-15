@@ -38,6 +38,24 @@ export function prepareAgentMembers(list, previous = []) {
 export const nativeMembers = (a) => snapshots.get(a?.members)?.native || (a?.members || []).filter(m => !m?.task);
 export const memberSnapshotKey = (members) => snapshots.get(members)?.key || { value: members };
 
+// The sidebar and the team count share the same latest execution per family.
+// Keep only the compact task fields needed by navigation in the snapshot.
+export function memberTasks(agent) {
+  if (!agent?.members?.length) return [];
+  const snapshot = snapshots.get(agent.members);
+  if (snapshot?.tasks) return snapshot.tasks;
+  const tasks = [];
+  for (const member of agent.members) {
+    const t = member.task;
+    if (!t || t.latest && t.latest !== t.id) continue;
+    tasks.push({ id: t.id, taskID: t.taskID, name: member.name, run: agent.run, cli: t.cli,
+      state: t.state, outcome: t.outcome, autoNext: t.autoNext, autoPending: t.autoPending,
+      created: member.started, finished: member.ended, ask: t.question?.text, summary: t.report?.summary });
+  }
+  if (snapshot) snapshot.tasks = tasks;
+  return tasks;
+}
+
 export function workerCounts(agent) {
   if (!Array.isArray(agent?.members)) return null;
   const snapshot = snapshots.get(agent.members);

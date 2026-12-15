@@ -13,7 +13,8 @@ import { h, icon, cliLabel, cliLogo, highlight, asset, ensureStylesheet, store, 
 import { apiFor, api, writesPaused } from './api.js';
 import { activeHostID, HostScopedMap } from './host-client.js';
 import { hostView } from './hosts.js';
-import { app, hostIdentity, loadProfiles, focusRef, stillFocused } from './state.js';
+import { app, hostIdentity, focusRef, stillFocused } from './state.js';
+import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { register } from './commands.js';
 import { modal, toast, confirmDialog, pickFolder, keyboardFocusIn, registerDialog } from './ui.js';

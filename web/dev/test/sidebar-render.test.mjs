@@ -1,3 +1,4 @@
+import * as taskModel from '../../js/bgtasks-model.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -107,7 +108,7 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = 
     hasDetails, detailsText, workspaceStatusMark: ws => (ws.status ? dom.document.createElement('span') : null),
     workspaceStatusLabel: st => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop,
@@ -138,7 +139,7 @@ test('one session update builds only its workspace, preserving unrelated rows an
   const costs = [];
   for (const workspaces of [4, 32]) {
     const p = page({ workspaces });
-    const unrelated = p.row('term-1-2'), logo = unrelated.querySelector('.logo');
+    const unrelated = p.row('term-1-2'), indicator = unrelated.querySelector('.st');
     unrelated.focus();
     const listeners = unrelated.listeners.get('click').length;
     p.reset();
@@ -147,9 +148,9 @@ test('one session update builds only its workspace, preserving unrelated rows an
     costs.push({ created: p.created, detached: p.removed.length, swapped: p.counts['patch.swapped'] || 0, moved: p.counts['patch.moved'] || 0 });
     assert.equal(p.row('term-1-2'), unrelated);
     assert.equal(p.document.activeElement, unrelated);
-    assert.equal(unrelated.querySelector('.logo'), logo);
+    assert.equal(unrelated.querySelector('.st'), indicator);
     assert.equal(unrelated.listeners.get('click').length, listeners);
-    assert.equal(logo.dataset.cli, 'codex');
+    assert.match(unrelated.getAttribute('aria-label'), /codex/i);
     assert.match(p.row('term-0-0').getAttribute('aria-label'), /等你回答/);
   }
   console.log('sidebar one-session element allocations:', JSON.stringify(costs));
@@ -200,7 +201,7 @@ test('same-titled session replacement retains exact run, terminal, workspace and
   const replaced = p.row('term-0-0');
   assert.notEqual(replaced, first);
   assert.equal(p.row('term-1-0'), unrelated);
-  assert.equal(replaced.querySelector('.logo').dataset.cli, 'claude');
+  assert.match(replaced.getAttribute('aria-label'), /claude/i);
   assert.equal(p.document.activeElement, replaced);
   assert.equal(replaced.dataset.ws, 'w0');
   assert.deepEqual(JSON.parse(replaced._sig), [['w0', 'term-0-0', '', 'replacement']]);
@@ -248,7 +249,7 @@ test('new sessions, workspace details and sparse metadata invalidate only their 
   assert.equal(p.row('term-1-0'), stable);
 });
 
-test('manual CLI observations preserve exact terminal identity and update their logo', async () => {
+test('manual CLI observations preserve exact terminal identity and update their accessible CLI name', async () => {
   const p = page({ workspaces: 2, sessions: 0 });
   await Promise.resolve(); // finish the initial terminal-list observation
   const rows = [0, 1].map(w => ({ id: `manual-${w}`, ws: `w${w}`, alive: true, title: 'Same title',
@@ -259,7 +260,7 @@ test('manual CLI observations preserve exact terminal identity and update their 
   p.terminals(rows); p.render();
   const changed = p.row('manual-0');
   assert.equal(p.row('manual-1'), sibling);
-  assert.equal(changed.querySelector('.logo').dataset.cli, 'claude');
+  assert.match(changed.getAttribute('aria-label'), /claude/i);
   assert.match(changed.getAttribute('aria-label'), /手动启动/);
   changed.click();
   await new Promise(resolve => setImmediate(resolve));

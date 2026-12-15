@@ -267,7 +267,7 @@ try {
   for (let prev = null; JSON.stringify(prev) !== JSON.stringify(early); ) { prev = early; await sleep(300); early = await ev(pal); }
   ok(early.length >= 2 && !early.includes('设置：目标地址'), '读取完成前「设置」已有多项（' + early.length + '）');
   const lastEarly = early[early.length - 1];
-  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(lastEarly)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true }))`);
+  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(lastEarly)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 129, clientY: 180 }))`);
   // Select the target, then move through the keyboard path without depending
   // on hundreds of key round trips while unrelated sections are loading.
   await key('ArrowUp', 'ArrowUp', 38);
@@ -281,7 +281,7 @@ try {
   ok(await ev(selected) === picked, '补列之后选中的仍是「' + picked + '」（当前：' + await ev(selected) + '）');
   // Typing is a new query: it still starts from the top.
   const long = '设置：每个 Agent 最多自动续跑几次';
-  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(long)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true }))`);
+  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(long)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 73, clientY: 105 }))`);
   ok(await ev(selected) === long, '鼠标移到「' + long + '」');
   await typeText('续');
   await until(`document.querySelector('.palette input').value === '>设置续'`, '再输入一个字');

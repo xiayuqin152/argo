@@ -1,3 +1,4 @@
+import * as taskModel from '../../js/bgtasks-model.js';
 // Regression tests for R38 Slice W2 bugs:
 // #28 VS Code iframe retirement on host removal / workspace deletion + visibilitychange online guard
 // #47 Team task search / report search morph input keying + toolbar { hold: 'none' }
@@ -729,7 +730,7 @@ test('#48: pressSelect invalidates W8 groups cache for remote host rows and cros
     opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (s) => s,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop, unseenIn: () => [], markSeen: async () => 0,
@@ -860,7 +861,7 @@ test('R14: unpress() invalidates row/card/group W8 caches and reconciles via ren
     opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (s) => s,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop, unseenIn: () => [], markSeen: async () => 0,

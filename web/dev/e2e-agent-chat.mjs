@@ -116,6 +116,11 @@ while True:
     elif cmd.get('type')=='draft':buf=cmd['text'];draw(buf)
     elif cmd.get('type')=='draw':draw(cmd.get('text',''))
     elif cmd.get('type')=='terminal':sys.stdout.write('\r\nBACKGROUND-OUTPUT\r\n'+mark+' ');sys.stdout.flush()
+    elif cmd.get('type')=='done' and busy:
+     busy=False
+     if engine=='claude':record({'type':'user','uuid':'busy-result','message':{'content':[{'type':'tool_result','tool_use_id':'busy-call','content':'ok'}]}})
+     else:record({'type':'response_item','payload':{'type':'function_call_output','call_id':'busy-call','output':'Process exited with code 0\nok'}})
+     assistant('Test complete');draw()
     elif cmd.get('type')=='busy':
      busy=True;user('请运行测试')
      if engine=='claude':record({'type':'assistant','uuid':'busy-call','message':{'content':[{'type':'tool_use','id':'busy-call','name':'Bash','input':{'command':'go test ./busy'}}]}})
@@ -462,10 +467,23 @@ try {
    await setProcess(pane, false);
    await pane.locator('.chat-message[data-role="user"]').filter({ hasText: `native welcome ${t.label}` }).scrollIntoViewIfNeeded();
    for (const theme of ['light', 'dark']) {
-    await page.emulateMedia({ colorScheme: theme }); await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
+    await page.emulateMedia({ colorScheme: theme }); await page.evaluate(async (v) => {
+     __loom.app.settings.uiAppearance = v;
+     (await import('/js/appearance.js')).applyAppearance(false);
+    }, theme);
     await setProcess(pane, true);
     const contrast = await pane.locator('.agent-chat').evaluate((root) => {
-     const rgb = (s) => s.match(/[\d.]+/g)?.map(Number);
+     // Resolve color(srgb ...) and rgb(...) in the same 8-bit color space.
+     const canvas = document.createElement('canvas');
+     canvas.width = canvas.height = 1;
+     const ctx = canvas.getContext('2d', { willReadFrequently: true });
+     const rgb = (s) => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = s;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      return [r, g, b, a / 255];
+     };
      const lum = (v) => v.slice(0, 3).map((x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((s, x, i) => s + x * [.2126, .7152, .0722][i], 0);
      return ['.chat-turn-head', '.chat-process > summary', '.chat-process-failure', '.chat-user-notice', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-keyboard-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
       const el = root.querySelector(selector); if (!el || !el.getClientRects().length || !el.textContent) return [];
@@ -476,6 +494,7 @@ try {
      });
     });
     contrasts.push({ pane: t.label, theme, values: contrast });
+    if (contrast.some((v) => v.ratio < 4.5)) console.error('Low contrast', contrast);
     ok(['.chat-process > summary', '.chat-process-failure', '.chat-user-notice'].every((selector) => contrast.some((v) => v.selector === selector)) && contrast.every((v) => v.ratio >= 4.5), `${t.label}: ${theme} chat text contrast >= 4.5:1`);
     await setProcess(pane, false);
     await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-${theme}.png`) });
@@ -514,6 +533,7 @@ try {
   await input.fill('短消息');
   const shortHeight = await input.evaluate((el) => el.clientHeight);
   await input.fill(Array.from({ length: 18 }, (_, i) => `第 ${i + 1} 行，检查输入框自动增高`).join('\n'));
+  await until(() => input.evaluate((el, h) => el.clientHeight > h, shortHeight), 'composer layout after multiline input');
   const tall = await input.evaluate((el) => ({ height: el.clientHeight, scroll: el.scrollHeight, resize: getComputedStyle(el).resize }));
   ok(tall.height > shortHeight && tall.height <= 216 && tall.scroll > tall.height && tall.resize === 'none', `${t.label}: composer grows to a bounded scrollable height`);
   await input.fill('');
@@ -700,7 +720,7 @@ try {
  const queuedPane = page.locator(`.pane[data-term="${queuedTarget.id}"]`);
  await until(() => queuedPane.locator('.chat-run').isVisible(), 'queued target working before send');
  await queuedPane.locator('.chat-input').fill('other-queued');
- await queuedPane.locator('.chat-send').click();
+ await queuedPane.locator('.chat-interject[data-when=queue]').click();
  await until(() => queuedPane.locator('.chat-queue').isVisible() && queuedPane.locator('.chat-queue-row').innerText().then((s) => s.includes('other-queued')), 'queued send appears in inline .chat-queue strip');
  await queuedPane.locator('.agent-chat-toggle button').nth(1).evaluate((el) => el.click());
  await api('POST', `/api/terminals/${queuedTarget.id}/input`, { data: 'other-queued\n' });
@@ -741,8 +761,11 @@ try {
  await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('native welcome claude-managed')), 'long-session page restored after reload');
  const scroll = pane.locator('.chat-scroll');
  await until(() => scroll.evaluate((el) => el.scrollHeight > el.clientHeight + 150), 'long-session viewport has scrollable history');
- await scroll.evaluate((el) => { el.scrollTop = 80; });
- await sleep(150);
+ await page.waitForFunction(id => !__loom.term.paneOf(id).chat.pinningLayout, target.id);
+ const viewport = await scroll.boundingBox();
+ await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + viewport.height / 2);
+ await page.mouse.wheel(0, -400);
+ await page.waitForFunction(id => !__loom.term.paneOf(id).chat.stuck, target.id);
  const before = await scroll.evaluate((el) => el.scrollTop);
  command(label, [{ type: 'assistant', text: 'STREAM UPDATE while reading history' }]);
  await until(() => pane.locator('.chat-jump').isVisible(), 'incremental update indicator while reading');
@@ -846,7 +869,10 @@ try {
  await until(() => pane.locator('.chat-pending').isHidden(), 'echoed message during approval auto-clears receipt');
  for (const theme of ['light', 'dark']) {
   await page.emulateMedia({ colorScheme: theme });
-  await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
+  await page.evaluate(async (v) => {
+     __loom.app.settings.uiAppearance = v;
+     (await import('/js/appearance.js')).applyAppearance(false);
+    }, theme);
   await page.screenshot({ path: path.join(shots, `${engine}-${theme}.png`) });
  }
  // A second REAL daemon owns the remote transcript and receives the input.
@@ -892,7 +918,10 @@ try {
  ok(requests.some(r => r.method === 'GET' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/chat/navigation`), 'remote conversation search carries the owning host prefix');
  await remotePane.locator('.chat-find-result').filter({ hasText: 'remote-only chat message' }).first().click();
  await until(() => remotePane.locator('.chat-location').count(), 'remote search locates its own message');
- await remotePane.getByRole('button', { name: '关闭会话导航', exact: true }).click(); await remotePane.locator('.chat-jump').click();
+ await remotePane.getByRole('button', { name: '关闭会话导航', exact: true }).click();
+ // A short transcript can already be at the latest turn after closing search.
+ if (await remotePane.locator('.chat-jump').isVisible()) await remotePane.locator('.chat-jump').click();
+ await until(() => remotePane.locator('.chat-scroll').evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 4), 'remote conversation returns to the latest turn');
  ok(requests.some((r) => r.method === 'GET' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/chat`), 'remote chat reads carry the owning host prefix');
  ok(requests.some((r) => r.method === 'POST' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/input`), 'remote chat sends carry the owning host prefix');
  await pasteImage(remotePane); await dropFile(remotePane);

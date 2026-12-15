@@ -351,7 +351,7 @@ try {
   await api('PUT', '/api/worktree-setup', { repo: repos.a, copy: ['.env'], init: 'echo step-1; while [ ! -f go ]; do sleep 0.05; done; echo init-done', timeoutSeconds: 120 });
   const task3 = await api('POST', `/api/workspaces/${wsId}/tasks`, { name: 't3', repos: [repos.a] });
   const waitWt = task3.repos[0].path;
-  await until(`fetch('/api/worktree-setup/status?path=' + encodeURIComponent(${JSON.stringify(waitWt)})).then((r) => r.json()).then((s) => s.state === 'running' && (s.logTail || '').includes('step-1'))`, '初始化在跑', 15000);
+  await until(`import('/js/api.js').then(m => m.api.worktreeSetupStatus(${JSON.stringify(waitWt)})).then((s) => s.state === 'running' && (s.logTail || '').includes('step-1'))`, '初始化在跑', 15000);
   const termsBefore = (await api('GET', '/api/terminals')).length;
   const askAgent = () => ev(`void import('/js/terminals.js').then((m) => m.newAgent('Fake Sleep', ${JSON.stringify(waitWt)}))`);
   const tabLabels = () => ev(`[...document.querySelectorAll('#tabs .tab .label, .tabs .tab .label')].map((e) => e.textContent)`);
@@ -400,7 +400,7 @@ try {
   console.log('页面不在时启动：回来后 Agent 在占位标签的位置');
   const task4 = await api('POST', `/api/workspaces/${wsId}/tasks`, { name: 't4', repos: [repos.a] });
   const awayWt = task4.repos[0].path;
-  await until(`fetch('/api/worktree-setup/status?path=' + encodeURIComponent(${JSON.stringify(awayWt)})).then((r) => r.json()).then((s) => s.state === 'running')`, '第二个工作树初始化在跑', 15000);
+  await until(`import('/js/api.js').then(m => m.api.worktreeSetupStatus(${JSON.stringify(awayWt)})).then((s) => s.state === 'running')`, '第二个工作树初始化在跑', 15000);
   await ev(`void import('/js/terminals.js').then((m) => m.newAgent('Fake Sleep', ${JSON.stringify(awayWt)}))`);
   const awayId = await until(`(() => { const p = [...document.querySelectorAll('.launch-pane')].find((x) => x.dataset.launch !== ${JSON.stringify(launchId)}); return p ? p.dataset.launch : ''; })()`, '第二个占位标签', 5000);
   await until(`!!document.querySelector('.tab[data-tab="tab-launch-${awayId}"]')`, '第二个占位标签进了标签条');

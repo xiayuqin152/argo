@@ -3,7 +3,8 @@
 // palette, the pane banner and the pending-launch placeholder (launches.js).
 // No new sidebar or permanent panel.
 import { h, basename, asset, ensureStylesheet } from './util.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { register } from './commands.js';
 import { modal, toast, toastError } from './ui.js';
@@ -27,7 +28,7 @@ export function statusLabel(st) {
 // when the caller's signal aborts or the page disappears.
 // `hostApi` is the host the worktree lives on; a wait of minutes must keep
 // asking that host even when the page shows another one meanwhile (S9).
-export async function waitForSetup(path, { signal, onUpdate, interval = 700, hostApi = api } = {}) {
+export async function waitForSetup(path, { signal, onUpdate, interval = 700, hostApi = apiFor(activeHostID()) } = {}) {
   for (;;) {
     if (signal?.aborted) return null;
     let st;
@@ -57,8 +58,10 @@ function timeoutValue(secs) {
 export async function openWorktreeSetup(repoPath, { worktree, hint } = {}) {
   if (!repoPath) { toast('先选择一个仓库', 'warn'); return false; }
   let view;
-  try { view = await api.worktreeSetup(repoPath); }
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  try { view = await hostApi.worktreeSetup(repoPath); }
   catch (e) { toastError('读取工作树初始化配置失败：', e); return false; }
+  if (hostID !== activeHostID()) return false;
   if (view.supported === false) { toast(view.message || '这个目录不是 Git 仓库，无需工作树初始化设置。'); return false; }
   ensureStylesheet('worktrees', asset('/css/worktrees.css'));
   const cfg = view.config || {};
@@ -155,7 +158,7 @@ export async function openWorktreeSetup(repoPath, { worktree, hint } = {}) {
       log.hidden = false;
       log.textContent = '正在初始化…';
       try {
-        await api.runWorktreeSetup(trial);
+        await hostApi.runWorktreeSetup(trial);
         const st = await waitForSetup(trial, { onUpdate: (s) => { log.textContent = s.logTail || statusLabel(s); } });
         log.textContent = (st.logTail || '') + `\n\n${statusLabel(st)}${st.error ? '：' + st.error : ''}`;
         toast(st.state === 'succeeded' ? '初始化完成' : st.state === 'unknown' ? st.error || statusLabel(st) : '初始化失败：' + (st.error || '见日志'), st.state === 'succeeded' ? '' : 'err');
@@ -196,7 +199,7 @@ export async function openWorktreeSetup(repoPath, { worktree, hint } = {}) {
     const presets = collectPresets();
     if (presets.error) { err.textContent = presets.error; return false; }
     try {
-      await api.saveWorktreeSetup({
+      await hostApi.saveWorktreeSetup({
         repo: view.repo, copy: paths, copyModes: modes, sharedConfirmed: sharedConfirm.checked ? shared : [],
         init: init.value, archive: archive.value, check: check.value,
         timeoutSeconds: Math.round(minutes * 60), portBase: base,
@@ -224,15 +227,18 @@ export const HINT_MS = 30000;
 // repository has no settings, and offers 「设置」 (pre-filled dialog) or
 // 「不再提示」. Either answer turns the hint off for that repository; closing
 // or letting it time out does not. A failed read shows nothing.
-export async function hintWorktreeSetup(created) {
+export async function hintWorktreeSetup(created, hostID = activeHostID()) {
+  if (hostID !== activeHostID()) return;
+  const hostApi = apiFor(hostID);
   await Promise.all((created || []).filter((x) => x?.path).map(async (x) => {
     let hint;
-    try { hint = await api.worktreeSetupHint(x.path); } catch { return; }
+    try { hint = await hostApi.worktreeSetupHint(x.path); } catch { return; }
+    if (hostID !== activeHostID()) return;
     const text = setupHintText(hint, x.name || basename(hint?.repo || x.path));
     if (!text) return;
-    const off = () => api.worktreeSetupHintOff(x.path).catch((e) => toastError('记住「不再提示」失败：', e));
+    const off = () => hostApi.worktreeSetupHintOff(x.path).catch((e) => toastError('记住「不再提示」失败：', e));
     toast(text, '', { ms: HINT_MS, action: [
-      { label: '设置', run: () => { off(); openWorktreeSetup(hint.repo, { worktree: x.path, hint }); } },
+      { label: '设置', run: () => { if (hostID !== activeHostID()) return; off(); openWorktreeSetup(hint.repo, { worktree: x.path, hint }); } },
       { label: '不再提示', run: off },
     ] });
   }));

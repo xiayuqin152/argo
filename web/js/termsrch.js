@@ -102,6 +102,7 @@ class TerminalSearchBar {
 
   open() {
     this.pane.el.append(this.el);
+    this.pane.edits?.clear();
     this.state.setOption('regex', !!this.pane.searchBarOpts?.regex);
     this.state.setOption('caseSensitive', !!this.pane.searchBarOpts?.caseSensitive);
     const value = selectionQuery(this.pane, this.state.regex) || this.pane.searchBarLast || '';
@@ -135,6 +136,7 @@ class TerminalSearchBar {
     this.pane.searchAddon?.clearDecorations?.();
     this.el.remove();
     if (this.pane.searchUI === this) this.pane.searchUI = null;
+    this.pane.edits?.schedule();
     if (bar === this) bar = null;
     if (restore && this.pane.term) {
       this.pane.focus();

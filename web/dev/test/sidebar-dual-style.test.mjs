@@ -1,3 +1,4 @@
+import * as taskModel from '../../js/bgtasks-model.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -136,7 +137,7 @@ function createSidebarPage({ initialStyle = null, agentsByWs = null, pinnedWorks
     focusPaths: (w) => w.roots.map((r) => r.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (st) => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop,
@@ -288,14 +289,14 @@ test('personaTrailingMeta distinguishes unread-done, interrupted, background, se
 test('dual-style sidebar defaults to persona, toggles cleanly to classic, persists to localStorage, and preserves DOM contracts', () => {
   const p = createSidebarPage();
   const root = p.getRoot();
-  const toggleBtn = root.querySelector('.sb-style-toggle');
-  assert.ok(toggleBtn, 'header contains style toggle button');
+  assert.deepEqual(root.querySelectorAll('.sb-nav .sb-nav-item').map((item) => item.textContent), ['历史会话', '后台任务', '']);
+  assert.equal(root.querySelector('.sb-more').getAttribute('aria-label'), '更多工具');
+  assert.equal(root.querySelector('.sb-style-toggle'), null);
+  assert.equal(p.row('t-work').querySelector('.logo'), null);
   assert.equal(p.getSidebarStyle(), 'persona');
   assert.equal(root.dataset.sidebarStyle, 'persona');
   assert.equal(root.dataset.multiHost, 'false');
-  assert.equal(toggleBtn.querySelector('.sb-style-label').textContent, 'Persona');
-  assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
-  assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2 个 Agent');
+  assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2');
 
   // Snapshot underlying treeitem DOM contracts in Persona mode.
   const treeContract = () => p.getTree().querySelectorAll('[role="treeitem"]').map((n) => ({
@@ -308,13 +309,10 @@ test('dual-style sidebar defaults to persona, toggles cleanly to classic, persis
   }));
   const personaContract = treeContract();
 
-  // Click toggle -> Classic mode.
-  toggleBtn.click();
+  p.toggleSidebarStyle();
   assert.equal(p.getSidebarStyle(), 'classic');
   assert.equal(root.dataset.sidebarStyle, 'classic');
   assert.equal(p.storage.getItem(model.SIDEBAR_STYLE_KEY), 'classic');
-  assert.equal(toggleBtn.querySelector('.sb-style-label').textContent, '经典');
-  assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
   assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2 agents');
   assert.deepEqual(p.styleEvents, ['classic']);
 
@@ -487,12 +485,12 @@ test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserv
   wsPage.render();
   assert.ok(wsPage.card('w0').querySelector('.ws-row').querySelector(':scope > .st.seen'), 'ws-row drops unread-done when only background-command done agent remains unread');
 
-  // CSS rules: Persona uses obsidian --persona-sidebar surface, bare mint seen checks (hiding outer circle, keeping idle hidden via opacity: 0), crisp non-grey titles/logos, opaque matching .ws-row hover/selected surfaces, lifted interrupted glyph, .is-unread-done highlight (including selected + Lead badge), and unseen/interrupted pills.
+  // Keep distinct states visible without stacking icons and coloured panels.
   const css = read('css/app.css');
   const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
   const lightSheet = read('css/theme-light.css');
-  assert.match(css, /--persona-sidebar:\s*var\(--card\);/);
-  assert.match(lightSheet, /--persona-sidebar:\s*var\(--worktree-sidebar\);/);
+  assert.match(css, /--persona-sidebar:\s*#[a-f\d]{6};/);
+  assert.match(lightSheet, /--persona-sidebar:\s*#[a-f\d]{6};/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\]\s*\{[^}]*background:\s*var\(--persona-sidebar\);[^}]*--sidebar-row-surface:\s*var\(--persona-sidebar\);/);
   assert.match(css, /\.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 22%, var\(--muted-foreground\)\);/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row > \.st\.seen,\s*\n#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 56%, var\(--muted-foreground\)\);\s*\}/);
@@ -502,11 +500,7 @@ test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserv
   assert.doesNotMatch(cssNoComments, /\.st\.seen[^{]*\{[^}]*opacity:\s*0(?:\.0+)?\s*[;}]/, '.st.seen must stay visible (bare mint check, never opacity: 0)');
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card \.ws-row\[aria-selected="true"\]\s*\{[^}]*--sidebar-row-surface:\s*color-mix\(in srgb, var\(--foreground\) 9%, var\(--persona-sidebar\)\);[^}]*background:\s*var\(--sidebar-row-surface\);/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row\[aria-selected="true"\] \.nm\s*\{\s*color:\s*var\(--foreground\);\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.logo\s*\{\s*color:\s*color-mix\(in srgb, var\(--foreground\) 84%, transparent\);\s*\}/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.interrupted\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done\s*\{[^}]*box-shadow:\s*inset 2\.5px 0 0 var\(--agent-done\)/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done \.agent-team-entry:not\(:hover\):not\(:focus-visible\)\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card > \.t-row\.agent-row\.is-unread-done\[aria-selected="true"\][\s\S]*?box-shadow:\s*inset 2\.5px 0 0 var\(--agent-done\)/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="unseen"\]\s*\{[^}]*color:\s*var\(--agent-done\)/);
   assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="interrupted"\]\s*\{[^}]*color:\s*var\(--sidebar-current-muted\)/);
 });
@@ -1011,11 +1005,11 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
   const sshDropsTw = rule(`${P} .ws-card > .t-row.ssh-drops-row > .tw`);
   const agentSublist = rule(`${P} .ws-card > .agent-sublist`);
 
-  // Structural invariants: .ws-card uses border: 0 + inset box-shadow so cardOrigin stays 12px; .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
+  // A borderless workspace keeps the card origin at 12px; .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
   assert.equal(prop(wsCard, 'border'), '0');
   assert.doesNotMatch(wsCardActive, /(?:^|;)\s*border(?:-(?:left|inline(?:-start)?))?(?:-(?:width|style))?\s*:/);
-  assert.match(prop(wsCard, 'box-shadow'), /^inset 0 0 0 1px\b/);
-  assert.match(prop(wsCardActive, 'box-shadow'), /^inset 0 0 0 1px\b/);
+  assert.equal(prop(wsCard, 'box-shadow'), 'none');
+  assert.equal(prop(wsCardActive, 'box-shadow'), 'none');
   assert.equal(prop(wsTw, 'position'), 'absolute');
   assert.equal(prop(wsNoChildrenTw, 'display'), 'none');
   assert.equal(prop(sshDropsTw, 'display'), 'none');

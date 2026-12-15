@@ -349,7 +349,7 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
       }
       setQueued(run, counts.pending, counts.history, v.nativeSourcesError || '');
     }
-    const pending = !source && v.items.some(it => !M.queuedActions(it).readonly);
+    const pending = !source && v.items.some(it => M.queuedActions(it).send);
     if (me.flush) { me.flush.disabled = !!blocked || !pending; me.flush.title = blocked || '按顺序立即发送全部排队消息'; }
     const acceptedIds = !source ? (v.items || []).filter(it => it.native?.state === 'accepted').map(it => it.id) : [];
     if (me.clearNative) { me.clearNative.hidden = !acceptedIds.length; me.clearNative.disabled = !acceptedIds.length; me.clearNative.title = '隐藏所有 Codex 已接收的只读记录；不会撤回已发送给 Codex 的消息'; }
@@ -497,15 +497,14 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
     const actionable = () => actionRowCurrent(li, it, write) && !M.queuedActions(it).readonly;
     let li;
     const text = fullText(it, () => li, rev);
-    // BG68-01: queued before 「打断」 for a conversation cleared since (/clear).
     const a = M.queuedActions(it);
     const auto = M.automationOrigin(it);
     const src = auto
       ? h(auto.jump ? 'button.dq-src.dq-origin' : 'span.dq-src.dq-origin', { type: auto.jump ? 'button' : undefined, title: auto.title, onclick: auto.jump ? () => openOrigin(auto.jump) : undefined }, auto.text)
       : it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null;
-    const meta = h('div.dq-meta', it.parked ? h('span.dq-parked', { title: '这条在打断前排队，会话随后被清空（/clear）：不会自动送进新会话，要送就点「立即发送」，不要就撤回' }, '会话已清空，不会自动送出') : null, a.mark ? h('span.dq-pasted', a.mark) : null, it.images?.length ? h('span.dq-src.dq-img-count', `附图 ${it.images.length} 张`) : null, src, it.submit ? h('span.dq-enter', { title: '送达后按回车提交' }, '发送后回车') : h('span', '只粘贴，不回车'));
-    const sendBtn = h('button.btn.sm.dq-send-now', { type: 'button', disabled: !!blocked, title: blocked || a.sendTitle, onclick: () => { if (actionable() && !blocked) return act(() => hostApi.sendQueued(run, it.id), '已发送'); } }, a.send);
-    (me._sendButtons ||= []).push({ btn: sendBtn, sendTitle: a.sendTitle });
+    const meta = h('div.dq-meta', it.parked && !a.detached ? h('span.dq-parked', { title: '这条在打断前排队，会话随后被清空（/clear）：不会自动送进新会话，要送就点「立即发送」，不要就撤回' }, '会话已清空，不会自动送出') : null, a.mark ? h('span.dq-pasted', a.mark) : null, it.images?.length ? h('span.dq-src.dq-img-count', `附图 ${it.images.length} 张`) : null, src, a.detached ? null : it.submit ? h('span.dq-enter', { title: '送达后按回车提交' }, '发送后回车') : h('span', '只粘贴，不回车'));
+    const sendBtn = a.send ? h('button.btn.sm.dq-send-now', { type: 'button', disabled: !!blocked, title: blocked || a.sendTitle, onclick: () => { if (actionable() && !blocked) return act(() => hostApi.sendQueued(run, it.id), '已发送'); } }, a.send) : null;
+    if (sendBtn) me._sendButtons.push({ btn: sendBtn, sendTitle: a.sendTitle });
     li = h('li.dq-item', text, meta,
       h('div.dq-acts',
         sendBtn,
@@ -596,7 +595,7 @@ export async function openQueue(run, { source = null, hostID = activeHostID() } 
         }
         return false;
       } },
-      { label: '全部立即发送', onClick: async () => { if (writing || blocked || !me.view?.items.some(it => !M.queuedActions(it).readonly)) return false; await act(() => hostApi.flushQueue(run), '已发送'); return false; } }]),
+      { label: '全部立即发送', onClick: async () => { if (writing || blocked || !me.view?.items.some(it => M.queuedActions(it).send)) return false; await act(() => hostApi.flushQueue(run), '已发送'); return false; } }]),
       { label: '关闭', primary: true, value: null },
     ],
   });
@@ -1337,7 +1336,9 @@ function composer(p, compact) {
     // retry says who it goes to (FT102-02).
     lastQueue.hidden = !['queued', 'native', 'unknown'].includes(lastView.kind) || !!lastView.multi || lastView.queueRun === null;
     lastWithdraw.hidden = lastView.kind !== 'queued' || !state.attempt?.item;
-    lastRetry.hidden = lastView.kind !== 'failed';
+    // A question can be answered elsewhere while the reply is in flight.
+    // Its draft must never be replayed as a new prompt or a different answer.
+    lastRetry.hidden = lastView.kind !== 'failed' || !!lastView.questionID;
     lastRetry.textContent = lastView.retry || '重试';
     lastRetry.setAttribute('aria-label', lastView.retry || '重试发送这条消息');
     lastCancel.hidden = lastView.kind !== 'waiting';
@@ -1577,7 +1578,7 @@ function composer(p, compact) {
       if (current?.ta === ta && !ta.value) hideList();
       showLast({ kind: 'delivered', state: '已回答' });
     } catch (e) {
-      if (e.notSent || !dispatched) failed(e.message);
+      if (e.notSent || !dispatched) showLast({ kind: 'failed', state: '回答未发送，文字留在输入框', title: e.message });
       else {
         const current = settleOwnedDraft(draftOwner, text);
         if (current?.ta === ta && !ta.value) hideList();
@@ -1586,7 +1587,7 @@ function composer(p, compact) {
     } finally { setBusy(false); }
   }
   function retry() {
-    if (!currentSendOwner() || p.agent?.run !== run || state.sending || state.lastView?.kind !== 'failed') return;
+    if (!currentSendOwner() || p.agent?.run !== run || state.sending || state.lastView?.kind !== 'failed' || state.lastView.questionID) return;
     // A failed prepare left no composed payload: re-run the normal send with
     // the draft and reference the user can still see.
     if (state.attempt) { setBusy(true); perform(state.attempt).finally(() => { setBusy(false); }); }

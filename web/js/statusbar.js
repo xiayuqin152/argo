@@ -7,8 +7,7 @@ import { hostViews, hostView, hostAction, readRouter, routerProblem } from './ho
 import { authFailed } from './host-auth.js';
 import { stateText, summarize, statusLine } from './hosts-model.js';
 import { connection, connectionDetail, api } from './api.js';
-import { post } from './bridge.js';
-import { linkRtt, linkUnknown, linkExhausted, linkDetail, linkMismatch, linkMismatchDowngrade, linkMismatchReplace, rttValues } from './link.js';
+import { linkRtt, linkUnknown, linkExhausted, linkDetail, rttValues } from './link.js';
 import { rttStats, rttSummary } from './rtt-model.js';
 import { broadcastSummary } from './terminals.js';
 import { hostAgentCards, agentSummary } from './statusbar-agents-model.js';
@@ -23,7 +22,6 @@ import { portsItem } from './ports.js';
 import { deferRender } from './press.js';
 import { count } from './perf.js';
 import { usageIndicator } from './usagestats.js';
-import { profileSwitchItem } from './profile-switch.js';
 import { healthWarnings, warningMenuItems, retryWarning, retriesInFlight } from './health-warnings.js';
 import { digestHintItem } from './digest.js';
 import { contextMenu, toast, backgroundJobs } from './ui.js';
@@ -52,8 +50,8 @@ let summaryDirty = true, cachedCards = null, announceDirty = true;
 // patchChildren's O(N) identity fast-path without bucket collisions.
 const SLOT_ORDER = [
   'presentation', 'keepAwake', 'context', 'branch', 'gitOp', 'conn', 'leave',
-  'rtt', 'mismatch', 'downgrade', 'replace', 'cap', 'hostmon', 'broadcast',
-  'health', 'digest', 'background', 'fill', 'profileSwitch', 'usage',
+  'rtt', 'cap', 'hostmon', 'broadcast',
+  'health', 'digest', 'background', 'fill', 'usage',
   'watchIssue', 'indexWarning', 'index', 'hosts', 'ports', 'bgtasks',
 ];
 const EVENT_SLOTS = {
@@ -66,15 +64,13 @@ const EVENT_SLOTS = {
   git: ['branch', 'gitOp'],
   workspace: ['context', 'branch', 'gitOp', 'cap', 'broadcast', 'ports', 'bgtasks'],
   context: ['context', 'branch', 'gitOp', 'broadcast', 'ports'],
-  link: ['conn', 'rtt', 'mismatch', 'downgrade', 'replace'],
+  link: ['conn', 'rtt'],
   rtt: ['rtt'],
   hostres: ['hostmon'],
   'terminals-changed': ['broadcast'],
   'broadcast-changed': ['broadcast'],
   usage: ['usage'],
   tps: ['usage'],
-  profiles: ['profileSwitch'],
-  'recent-clis': ['profileSwitch'],
   settings: 'all',
   'health-warnings': ['health'],
   'digest-hint': ['digest'],
@@ -111,7 +107,7 @@ export function initStatusbar(node) {
   const announceSoon = soon(() => flushAnnounce());
   const summaryEvents = new Set(['agents', 'agent-terminals', 'terminals-changed', 'host', 'settings']);
   const announceEvents = new Set(['conn', 'link', 'agents', 'agent-terminals', 'terminals-changed', 'host', 'hosts']);
-  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'profiles', 'recent-clis', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
+  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
     bus.on(ev, () => {
       if (summaryEvents.has(ev)) summaryDirty = true;
       if (announceEvents.has(ev)) { announceDirty = true; announceSoon(); }
@@ -332,29 +328,6 @@ function renderSlot(key, shared) {
       slotCache.set(key, { sig: `${cls}\0${text}\0${title}`, node: rttBtn });
       return rttBtn;
     }
-    case 'mismatch': {
-      const mm = linkMismatch();
-      const sig = mm ? `${mm.short}\0${mm.title}` : '';
-      return updateSlot(key, sig, () => (mm
-        ? h('span.sb-item.warn', { title: mm.title, 'aria-label': mm.title }, mm.short)
-        : null));
-    }
-    case 'downgrade': {
-      const on = !!linkMismatchDowngrade();
-      return updateSlot(key, on ? '1' : '', () => (on ? h('button.sb-item', {
-        type: 'button', dataset: { key: 'downgrade' },
-        title: '重新打开降级确认（会先重新连接远程）',
-        onclick: () => post({ type: 'allowDowngrade', hostID: activeHostID() }),
-      }, '降级…') : null));
-    }
-    case 'replace': {
-      const on = !!linkMismatchReplace();
-      return updateSlot(key, on ? '1' : '', () => (on ? h('button.sb-item', {
-        type: 'button', dataset: { key: 'replace' },
-        title: '重新打开替换确认（会先重新连接远程）',
-        onclick: () => post({ type: 'allowDowngrade' }),
-      }, '替换…') : null));
-    }
     case 'cap': {
       const cap = capacityText(bgCapacity());
       if (!cap) {
@@ -432,12 +405,6 @@ function renderSlot(key, shared) {
       if (!fillNode) fillNode = stamp(h('span.sb-fill'), 'sb:fill');
       slotCache.set(key, { sig: '1', node: fillNode });
       return fillNode;
-    }
-    case 'profileSwitch': {
-      const node = profileSwitchItem();
-      if (node) stamp(node, 'sb:' + key);
-      slotCache.set(key, { sig: null, node: node || null });
-      return node || null;
     }
     case 'usage': {
       const node = usageIndicator();

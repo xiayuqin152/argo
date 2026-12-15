@@ -1,3 +1,4 @@
+import * as taskModel from '../../js/bgtasks-model.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -310,7 +311,7 @@ function sidebarFixture({ managed = [], terminals = [] } = {}) {
     focusPaths: (w) => w.roots.map((r) => r.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => terminals }),
     openFocusPicker: noop, toastError: (msg, e) => { throw new Error(`${msg} ${e}`); },

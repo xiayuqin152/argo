@@ -192,3 +192,54 @@
 .bw-demo-var { width:9em; flex:none; }
 .bw-demo-review { max-height:min(52vh, 420px); overflow:auto; margin:8px 0; }
 .bw-demo-hint { color:var(--muted-foreground); font-size:var(--fs-sm); }
+
+/* A live preview is the same native web view and layout leaf as the expanded
+   browser. The browser owns a reserved corner of the composer, never the text
+   scroller. Zooming, rearranging the split or switching mode restores the pane. */
+.bw-preview-bar, .bw-bar .bw-preview-toggle { display: none; }
+[data-workspace-mode="session"] .term-tabview:not(.zoomed) .browser-pair:has(> .split-child:first-child > .chat-active) {
+  container: browser-pair / size;
+  position: relative;
+}
+@container browser-pair (width > 0px) {
+  .bw-bar .bw-preview-toggle:not([hidden]) { display: inline-flex; }
+  .browser-pair:has(> .split-child > .bw-previewing) > .pane-divider,
+  .browser-pair:has(> .split-child > .bw-previewing) .pane-term .bw-busy:not(.ask) { display: none; }
+  .browser-pair:has(> .split-child > .bw-previewing) > .split-child:first-child { flex: 1 1 auto !important; }
+  .browser-pair > .split-child:has(> .bw-previewing) {
+    position: absolute; z-index: 6; right: max(22px, calc((100% - 960px) / 2)); bottom: 12px;
+    width: clamp(255px, 30%, 320px); height: 164px;
+  }
+  .browser-pair:has(> .split-child > .bw-previewing) .chat-dock {
+    min-height: 176px;
+    padding-inline: max(28px, calc((100% - 960px) / 2)) calc(max(22px, (100% - 960px) / 2) + clamp(255px, 30%, 320px) + 14px);
+  }
+  .browser-pair:has(> .split-child > .bw-previewing) .chat-composer { min-height: 164px; display: flex; flex-direction: column; }
+  .browser-pair:has(> .split-child > .bw-previewing) .chat-compose-actions { margin-top: auto; flex-wrap: wrap; }
+  .browser-pair:has(> .split-child > .bw-previewing) .chat-keyboard-hint { display: none; }
+  .bw-previewing {
+    border-radius: 16px; background: var(--session-entry); box-shadow: var(--shadow-entry);
+    border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent);
+  }
+  .bw-previewing > :not(.bw-preview-bar, .bw-view) { display: none; }
+  .bw-previewing .bw-preview-bar { display: flex; align-items: center; flex: none; gap: 3px; height: 38px; padding: 0 6px 0 9px; }
+  .bw-previewing > .bw-view { margin: 0 6px 7px; }
+}
+.bw-preview-bar button { border: 0; color: var(--muted-foreground); background: none; font-size: var(--fs-sm); border-radius: 6px; height: 26px; }
+.bw-preview-bar button:hover { background: var(--secondary); color: var(--foreground); }
+.bw-preview-bar .icon-btn { flex: none; width: 24px; padding: 0; }
+.bw-preview-bar svg.i { width: 14px; height: 14px; flex: none; }
+.bw-preview-open { display: flex; align-items: center; min-width: 0; flex: 1; padding: 0 2px; gap: 6px; text-align: left; }
+.bw-preview-site { font-weight: 550; color: var(--foreground); }
+.bw-preview-open span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bw-preview-action { flex: none; font-size: var(--fs-xs); }
+.bw-preview-bar.is-busy .bw-preview-open :is(svg, .bw-preview-action) { color: var(--argo-action); }
+.bw-preview-bar .bw-preview-take { color: var(--argo-action); flex: none; padding-inline: 5px; }
+@container browser-pair (width < 760px) or (height < 490px) {
+  .browser-pair > .split-child:has(> .bw-previewing) { bottom: 0; right: 14px; left: 14px; width: auto; height: 38px; }
+  .browser-pair:has(> .split-child > .bw-previewing) .chat-dock { padding: 0 14px 42px; min-height: 0; }
+  .browser-pair:has(> .split-child > .bw-previewing) .chat-composer { min-height: 0; }
+  .bw-previewing { background: var(--session-canvas); border: 0; border-radius: 0; box-shadow: none; }
+  .bw-previewing > .bw-view { display: none; }
+  .bw-previewing .bw-preview-bar { padding: 0; }
+}

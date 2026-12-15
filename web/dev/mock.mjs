@@ -1411,6 +1411,7 @@ async function api(req, res, url) {
   if (await misc.api(req, res, url)) return;
   const q = (k) => url.searchParams.get(k);
   let mm;
+  if (p === '/api/runtime/herdr-core' && m === 'GET') return sendJSON(res, 200, { running: true, version: '0.1.22', owned: true });
   if (p === '/api/health' && m === 'GET') return sendJSON(res, 200, { version: 'mock-1.5', uptime: Math.round((Date.now() - STARTED) / 1000), rg: true, user: os.userInfo().username, host: 'mock-devbox', home: HOME, vscode: !NO_EDITOR, capabilities: [...(NO_EDITOR ? [] : ['editor']), 'agents.await-viewer', ...ext.capabilities()] });
   if (p === '/api/agent-approvals' && m === 'GET') return sendJSON(res, 200, { items: [] });
   // 设置 › Agent 的 CLI 环境变量体检（cmd/loomd/doctor_cli_env.go）：mock 主机的设置文件没有问题。
@@ -1482,7 +1483,7 @@ async function api(req, res, url) {
     const b = await readBody(req);
     const selected = resolveDirectory(b.path, '项目目录');
     const project = {id: id(8), name: cleanName(b.name), path: selected, roots: [storedRoot(selected)]};
-    const workspace = {id: id(8), projectId: project.id, name: '默认', updated: nowIso()};
+    const workspace = {id: id(8), projectId: project.id, name: 'default', updated: nowIso()};
     saveWorkspaces([...workspaces, workspace], [...projects, project]);
     return sendJSON(res, 200, {project, workspace: viewWorkspace(workspace)});
   }
@@ -1821,6 +1822,13 @@ async function api(req, res, url) {
     return sendJSON(res, 200, [...terminals.values()].filter((t) => (!wsId || t.ws === wsId) && (ctx === null || t.context === ctx)).map(viewTerminal));
   }
   if (p === '/api/terminals' && m === 'POST') return sendJSON(res, 200, viewTerminal(startTerminal(await readBody(req))));
+  if ((mm = p.match(/^\/api\/terminals\/([\w-]+)\/(chat|user-turns)$/)) && m === 'GET') {
+    const t = terminals.get(mm[1]);
+    if (!t) fail(404, '终端不存在');
+    const waiting = '正在等待会话记录';
+    if (mm[2] === 'user-turns') return sendJSON(res, 200, { waiting, userTurns: [] });
+    return sendJSON(res, 200, { waiting, items: [], alive: t.alive, run: t.agent?.run });
+  }
   if ((mm = p.match(/^\/api\/terminals\/([\w-]+)$/))) {
     const t = terminals.get(mm[1]);
     if (!t) fail(404, '终端不存在');

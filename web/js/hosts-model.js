@@ -48,8 +48,8 @@ const ACTIONS = Object.freeze({
   offline: { op: 'reconnect', label: '重连', interactive: false },
   stopped: { op: 'reconnect', label: '重连', interactive: false },
   'needs-pairing': { op: 'pair', label: '重新配对', interactive: true },
-  // The shell pushes this Argo's loomd to the host, then connects it (D64).
-  'needs-upgrade': { op: 'upgrade', label: '升级', interactive: true },
+  // A remote runtime is updated on that machine. Only recheck it here.
+  'needs-upgrade': { op: 'reconnect', label: '更新后重连', interactive: true },
 });
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;

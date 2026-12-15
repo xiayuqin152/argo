@@ -21,6 +21,10 @@ if (process.argv.includes('--running')) { p.openMember('task:fixture-0'); await 
 let appCSS = await readFile(resolve(baseWeb, 'css/app.css'), 'utf8');
 const font = await readFile(resolve(baseWeb, 'vendor/fonts/Geist-Variable.woff2'));
 appCSS = appCSS.replaceAll("url('/vendor/fonts/Geist-Variable.woff2')", `url('data:font/woff2;base64,${font.toString('base64')}')`);
+if (appCSS.includes('/css/argo-horizon.svg')) {
+  const sail = await readFile(resolve(baseWeb, 'css/argo-horizon.svg'));
+  appCSS = appCSS.replaceAll('/css/argo-horizon.svg', `data:image/svg+xml;base64,${sail.toString('base64')}`);
+}
 const teamCSS = await readFile(resolve(root, 'web/css/team.css'), 'utf8');
 for (const img of p.el.querySelectorAll('img')) {
   const src = img.getAttribute('src');

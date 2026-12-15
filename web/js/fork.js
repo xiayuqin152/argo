@@ -11,7 +11,7 @@ import { beginNavigation } from './navigation.js';
 // started itself (`loomd agent fork`) are put next to their source here.
 import { h, icon, bus, store, cliLogo, cliLabel, isMac, modKey, asset, ensureStylesheet, debounce } from './util.js';
 import { apiFor, api } from './api.js';
-import { app, loadProfiles, focusRef, stillFocused } from './state.js';
+import { app, focusRef, stillFocused } from './state.js';
 import { HostScopedSet } from './host-client.js';
 import { storageSlot } from './host-storage.js';
 import { formatTokens } from './usage.js';

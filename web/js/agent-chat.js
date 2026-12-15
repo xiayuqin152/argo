@@ -74,13 +74,6 @@ function resolveLocalImagePath(src, cwd = '', home = '') {
   }
   return '/' + out.join('/');
 }
-function queueItemActions(it) {
-  if (typeof queuedActions === 'function') return queuedActions(it);
-  if (it?.native || it?.deliveryUnknown) return { readonly: true, withdrawn: '已移除 Argo 记录' };
-  return it?.pasted
-    ? { readonly: false, mark: '待确认：已在输入框，未回车', send: '发送（回车）', sendTitle: '在终端按一次回车发出', withdrawn: '已撤回' }
-    : { readonly: false, send: '立即发送', sendTitle: '不等 Agent 做完，现在就写进终端', withdrawn: '已撤回' };
-}
 function isQueueItemUnknown(it) {
   return !!(it?.deliveryUnknown || (it?.native && it.native.state !== 'accepted'));
 }
@@ -173,15 +166,26 @@ function validProcessTime(at) {
 }
 function processState(items) {
   let failed = false, running = false;
+  let reads = 0, searches = 0, edits = 0, commands = 0, other = 0;
   for (const child of items) {
     const rows = child.kind === 'reads' ? child.children : [child];
     for (const row of rows) {
       if (row.type !== 'tool') continue;
       if (row.failed) failed = true;
       if (!row.done) running = true;
+      switch (row.kind) {
+        case 'read': case 'list': reads++; break;
+        case 'web': case 'search': searches++; break;
+        case 'edit': edits++; break;
+        case 'command': commands++; break;
+        default: other++; break;
+      }
     }
   }
-  return { failed, running };
+  const summary = [reads && `${reads} 次读取`, searches && `${searches} 次检索`,
+    commands && `${commands} 条命令`, edits && `${edits} 次编辑`, other && `${other} 次工具调用`]
+    .filter(Boolean).join('  ·  ');
+  return { failed, running, summary };
 }
 // Null retains pending native tools as the fallback for waiting/unknown states.
 // Only explicit done/error settles the turn; working/compacting is active.
@@ -529,7 +533,7 @@ export class AgentChat {
       if (files.length) this.addFiles(files);
       this.focus();
     } });
-    this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('plus'), '添加附件');
+    this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('plus'), h('span', '添加附件'));
     this.modelLabel = h('span.chat-model-label', '模型：读取中…');
     this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLabel, icon('chevronDown'));
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
@@ -538,7 +542,7 @@ export class AgentChat {
       if (this.interjectBtn.dataset?.when === 'queue') this.send('queue');
       else this.sendImmediate();
     } }, '插话');
-    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, '发送', icon('send'));
+    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('send'));
     this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
       h('div.chat-compose-actions', this.attachBtn, this.modelBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
@@ -894,6 +898,7 @@ export class AgentChat {
     return engine === 'claude' || engine === 'codex' ? `chat:unmanaged:${engine}` : '';
   }
   clearPreference() {
+    this.terminalToken = null;
     this.preferred = false;
     this.storedPref = null;
     if (!this.scope) return;
@@ -1137,7 +1142,7 @@ export class AgentChat {
         text,
         hasAttachments,
         isSlash,
-        workingEnterMode: 'cli',
+        workingEnterMode: typeof app !== 'undefined' ? app.settings?.workingEnterMode : undefined,
         answeredQuestion: settledQuestion,
         isMac: mac,
       });
@@ -1460,7 +1465,13 @@ export class AgentChat {
       this.preferred = true;
     }
     if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
-    if (this.preferred && !this.active) this.setActive(true);
+    // A pane can temporarily stay on the raw CLI while the other splits
+    // follow session mode. A new run in that pane gets the workspace default.
+    if (this.terminalToken && this.terminalToken !== token) {
+      this.terminalToken = this.terminalToken === `chat:unmanaged:${engine}` && this.p.agent?.run ? token : null;
+    }
+    const session = typeof app !== 'undefined' && app.settings?.workspaceMode === 'session';
+    if (!this.active && (this.preferred || (session && token && this.terminalToken !== token))) this.setActive(true);
     if (this.active) {
       this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals();
       if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
@@ -1482,6 +1493,7 @@ export class AgentChat {
     this.lastScrollerHeight = undefined;
     if (user) {
       const token = this.preferenceToken();
+      this.terminalToken = active ? null : token;
       this.preferred = active && !!token;
       this.storedPref = active && token ? token : null;
       try {
@@ -1497,7 +1509,7 @@ export class AgentChat {
     this.terminalBtn.setAttribute('aria-pressed', String(!active));
     this.chatBtn.setAttribute('aria-pressed', String(active));
     if (active) {
-      if (user || this.p.released) this.p.ensureOpen?.({ refit: false });
+      if (user || (this.visible && this.p.released)) this.p.ensureOpen?.({ refit: false });
       this.applyLifecycle(null);
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       if (user) this.p.markSeen?.();
@@ -1529,7 +1541,10 @@ export class AgentChat {
         }
       }
       this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
-      this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
+      if (user || this.visible) {
+        this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit();
+        if (user) this.p.focus();
+      }
     }
   }
   focus() { this.p.markSeen(); this.input.focus({ preventScroll: true }); this.restoreDraftCaret(); }
@@ -2089,7 +2104,7 @@ export class AgentChat {
       if (it.kind === 'user') return this.itemNode(it, previous);
       if (it.kind === 'event') return this.eventNode(it, previous);
       const turnBody = h('div.chat-turn-body');
-      const turn = h('section.chat-turn', h('div.chat-turn-head', icon('agents'), this.agentLabel), turnBody);
+      const turn = h('section.chat-turn', h('div.chat-turn-head', this.agentLabel), turnBody);
       turn._turnBody = turnBody;
       return turn;
     }, (node, it) => {
@@ -2364,12 +2379,14 @@ export class AgentChat {
   makeProcessNode() {
     const dot = h('span.chat-process-dot', { 'aria-hidden': 'true' });
     const label = h('span.chat-process-label');
+    const activity = h('span.chat-process-summary');
     const elapsed = h('span.chat-process-elapsed');
     const failure = h('span.chat-process-failure');
     const procBody = h('div.chat-process-body');
     const proc = h('details.chat-process',
-      h('summary', { tabindex: '0' }, dot, label, elapsed, failure, icon('chevron')),
+      h('summary', { tabindex: '0' }, dot, activity, label, elapsed, failure, icon('chevron')),
       procBody);
+    proc._procSummary = activity;
     proc._procLabel = label;
     proc._procElapsed = elapsed;
     proc._procFailure = failure;
@@ -2405,6 +2422,7 @@ export class AgentChat {
     const procBody = node._procBody || node.querySelector?.('.chat-process-body');
     if (!procBody) return false;
     const state = processState(it.children);
+    if (node._procSummary.textContent !== state.summary) node._procSummary.textContent = state.summary;
     node._procToolRunning = state.running;
     node._procLive = !!it.live;
     node._procIsLast = !!it.isLast;
@@ -2421,7 +2439,7 @@ export class AgentChat {
           if (value !== '计时中') elapsed = value;
         } else if (validProcessTime(it.endedAt)) {
           const start = Date.parse(it.startedAt), end = Date.parse(it.endedAt);
-          if (end >= start) elapsed = chatElapsed(it.startedAt, end);
+          if (end - start >= 1000) elapsed = chatElapsed(it.startedAt, end);
         }
       }
       const text = node._procRunning ? '进行中' : elapsed ? `已工作 ${elapsed}` : '工作过程';
@@ -2694,7 +2712,7 @@ export class AgentChat {
         type: 'button', title: '复制消息', 'aria-label': '复制消息',
         onclick: () => Promise.resolve(copyText(article._msgText ?? it.text, '已复制消息')).then((ok) => { if (ok !== false) flashCopyButton(copyBtn); }),
       }, icon('copy', 'copy-glyph'), icon('check', 'copied-glyph'));
-      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
+      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, icon('quote'));
       const actions = h('div.chat-message-actions', copyBtn, quote);
       const parts = isUser
         ? [...(imagesBar ? [imagesBar] : []), content, actions]
@@ -2737,6 +2755,12 @@ export class AgentChat {
     const failed = !!it.failed;
     const dataset = { event: name, failed: String(failed) };
     const chatIds = Array.isArray(it.mergedIds) && it.mergedIds.length ? it.mergedIds : [it.id];
+    if (name === 'persona_relay') {
+      const node = h('aside.chat-relay', { dataset, 'aria-label': 'Persona 转发' },
+        h('strong', 'Persona 转发'), h('div', it.text));
+      node._chatIds = chatIds;
+      return node;
+    }
     if (name === 'compact') {
       const label = it.text || '已压缩上下文';
       const summaryText = typeof it.summary === 'string' ? it.summary.trim() : '';
@@ -3627,7 +3651,7 @@ export class AgentChat {
       return this.send(when);
     }
     const hasLiveQueueOrHeld = (card?.queued || 0) > 0
-      || !!(this.queueView && ((this.queueView.items || []).some((it) => !queueItemActions(it).readonly) || this.queueView.hold));
+      || !!(this.queueView && ((this.queueView.items || []).some((it) => !queuedActions(it).readonly) || this.queueView.hold));
     if (state === 'error' || hasLiveQueueOrHeld) return this.send('now');
     return this.send('auto');
   }
@@ -4281,8 +4305,9 @@ export class AgentChat {
     const run = this.p?.agent?.run || '';
     const items = Array.isArray(v?.items) ? v.items : [];
     const later = Array.isArray(v?.later) ? v.later : [];
-    const pendingItems = items.filter((it) => !queueItemActions(it).readonly);
-    const unknownItems = items.filter((it) => isQueueItemUnknown(it));
+    const pendingItems = items.filter((it) => !queuedActions(it).readonly);
+    const sendable = pendingItems.filter((it) => !queuedActions(it).detached).length;
+    const unknownItems = items.filter(isQueueItemUnknown);
     if (!run || !v || (!pendingItems.length && !later.length && !unknownItems.length)) {
       if (!this.queuePanel.hidden) this.queuePanel.hidden = true;
       if (this.queueRenderKey !== '') {
@@ -4296,22 +4321,24 @@ export class AgentChat {
       : (v.state === 'waiting' ? 'Agent 正在等你回答，请先回答或改为排队' : '');
     const unknownBlocked = unknownItems.length ? '有接收结果未知的记录，请查看原会话；不会再次发送' : '';
     const blocked = waitingBlocked || unknownBlocked;
-    const totalPending = pendingItems.length + later.length;
-    const reason = v.hold || v.notice || (pendingItems.length ? '待本轮完成后按顺序送达' : '');
+    const totalPending = sendable + later.length;
+    const saved = pendingItems.length - sendable;
+    const reason = v.hold || v.notice || (sendable ? '待本轮完成后按顺序送达' : '');
     const key = JSON.stringify({
       run, state: v.state || '', ended: !!v.ended, hold: v.hold || '', notice: v.notice || '',
       blocked, acting: !!this.queueActing, expanded: !!this.queueExpanded,
       hasDetail: typeof chatQueueActions?.openQueue === 'function',
       canResume: typeof chatQueueActions?.resumeRun === 'function',
-      pending: pendingItems.map((it) => [it.id, it.text, it.images?.length || 0, it.source, !!it.parked, !!it.pasted]),
+      pending: pendingItems.map((it) => [it.id, it.text, it.images?.length || 0, it.source, !!it.parked, !!it.pasted, !!it.target]),
       later: later.map((it) => [it.id, it.text, it.images?.length || 0, it.not_before, it.source]),
       unknown: unknownItems.map((it) => [it.id, it.text, it.images?.length || 0, !!it.native, it.native?.state || '', it.deliveryUnknown || '']),
     });
     if (key === this.queueRenderKey && !this.queuePanel.hidden) return;
     this.queueRenderKey = key;
-    const summaryText = totalPending > 0 ? `排队 ${totalPending} 条` : `接收状态未知 ${unknownItems.length} 条`;
+    const summaryText = [totalPending && `排队 ${totalPending} 条`, saved && `原会话 ${saved} 条`,
+      unknownItems.length && `接收状态未知 ${unknownItems.length} 条`].filter(Boolean).join(' · ');
     const headActs = h('div.chat-queue-head-acts',
-      v.ended && (pendingItems.length > 0 || later.length > 0) ? h('button.btn.sm.primary.chat-queue-resume', {
+      v.ended && totalPending > 0 ? h('button.btn.sm.primary.chat-queue-resume', {
         type: 'button',
         onclick: () => this.resumeOrRestart(),
       }, '续接并送达') : null,
@@ -4319,7 +4346,7 @@ export class AgentChat {
         type: 'button',
         onclick: () => this.setActive(false, true),
       }, '去终端查看') : null,
-      pendingItems.length > 1 && !v.ended ? h('button.btn.sm.chat-queue-flush', {
+      sendable > 1 && !v.ended ? h('button.btn.sm.chat-queue-flush', {
         type: 'button',
         disabled: !!blocked || !!this.queueActing,
         title: blocked || '按顺序立即发送全部排队消息',
@@ -4348,10 +4375,10 @@ export class AgentChat {
     const shownModels = folded ? rowModels.slice(0, 3) : rowModels;
     const rows = shownModels.map(({ kind, it }) => {
       if (kind === 'pending') {
-        const act = queueItemActions(it);
+        const act = queuedActions(it);
         const badges = [];
-        if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', '会话已清空'));
-        if (it.pasted) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
+        if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', act.detached ? act.mark : '会话已清空'));
+        if (it.pasted && !act.detached) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
         if (it.images?.length) badges.push(h('span.chat-queue-badge', `附图 ${it.images.length} 张`));
         const src = it.source ? srcOf(it.source) : '';
         if (src) badges.push(h('span.chat-queue-src', src));
@@ -4360,7 +4387,7 @@ export class AgentChat {
             h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
             badges.length ? h('div.chat-queue-meta', ...badges) : null),
           h('div.chat-queue-row-acts',
-            h('button.btn.sm.chat-queue-send-now', {
+            act.detached ? null : h('button.btn.sm.chat-queue-send-now', {
               type: 'button',
               disabled: !!blocked || !!v.ended || !!this.queueActing,
               title: blocked || (v.ended ? 'Agent 已退出' : act.sendTitle),

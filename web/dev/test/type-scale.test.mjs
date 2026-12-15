@@ -16,13 +16,13 @@ const app = strip(fs.readFileSync(path.join(CSS, 'app.css'), 'utf8'));
 // the monitor's KPI values (U164).
 const DISPLAY = new Set(['.us-big', '.hm-kpi-value', '.hm-kpi.unsupported .hm-kpi-value', '.rs-total b']);
 
-test('the tokens are 10/11/12/13 px plus the 14 px title tier', () => {
+test('type scale for chrome, standard titles, sessions and page headings', () => {
   const tokens = Object.fromEntries([...app.matchAll(/(--fs-[a-z]+):\s*([\d.]+px)/g)].map((m) => [m[1], m[2]]));
-  assert.deepEqual(tokens, { '--fs-xs': '10px', '--fs-sm': '11px', '--fs-md': '12px', '--fs-lg': '13px', '--fs-xl': '14px' });
+  assert.deepEqual(tokens, { '--fs-xs': '10px', '--fs-sm': '11px', '--fs-md': '12px', '--fs-lg': '13px', '--fs-xl': '14px', '--fs-reading': '15px', '--fs-brand': '19px', '--fs-title': '20px' });
 });
 
 // 14 px for page, dialog and project titles; the page body stays at 13 px.
-const TITLES = ['.dialog header h2', '.settings-h', '.asp-title', '.ctx-empty h3', '.no-project h3', '.ov-empty h3', '.bw-start h3', '.consult-form h2, .consult-record h2', '.t-row.project-row', '.team-detail-heading h2'];
+const TITLES = ['.dialog header h2', '.asp-title', '.ctx-empty h3', '.no-project h3', '.ov-empty h3', '.bw-start h3', '.consult-form h2, .consult-record h2', '.t-row.project-row', '.team-detail-heading h2'];
 // Chat transcript reading uses the same 14 px tier.
 // Page/dialog body copy below retains the independent 13 px requirement.
 const CHAT_READING = ['.agent-chat', '.chat-empty h3'];

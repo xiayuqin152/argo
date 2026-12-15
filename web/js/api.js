@@ -772,6 +772,7 @@ export function createApi(hostClient) {
   pingCli: (cli) => req('POST', '/api/agents/ping', { cli }),
   // Passing {etag} opts into {data, etag, notModified}; no option keeps the
   // original JSON result. The caller owns the matching local representation.
+  taskHistory: (ws, filters, signal) => req('GET', `/api/tasks?${qs({ ws, history: 1, ...filters })}`, undefined, { signal, quiet: true }),
   tasks: (ws, conditional = null) => req('GET', `/api/tasks?${qs({ ws })}`, undefined, { quiet: true, conditional }), // UT-01, read-only
   stopTask: (id, expected) => req('POST', `/api/tasks/${enc(id)}/stop`, { pid: expected.pid, start: expected.start }),
   taskCapacity: () => req('GET', '/api/tasks/capacity'), // FT89-01
