@@ -859,3 +859,44 @@ func TestCodexCachePair(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexCacheReplayKeepsCall(t *testing.T) {
+	total := line{"total_tokens": 17}
+	count := func(sec float64, usage line) line {
+		return codex(sec, "event_msg", line{"type": "token_count", "info": line{
+			"last_token_usage": usage, "total_token_usage": total}})
+	}
+	path := transcript(t, "rollout.jsonl", codex(0, "turn_context", line{"model": "A", "cwd": "/a"}),
+		codex(1, "event_msg", line{"type": "task_started"}), count(5, total),
+		codex(6, "turn_context", line{"model": "B", "cwd": "/b"}))
+	m := NewMeter()
+	scan := providers.NewRateScanner("codex", path, 0)
+	check := func(want [4]int64, quality providers.UsageQuality) {
+		t.Helper()
+		events, err := scan.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Apply(path, "codex", "codex", events, at(14))
+		r := m.sources[path].totals[17]
+		if r == nil || m.Len() != 1 || r.Model != "A" || r.CWD != "/a" || !r.Start.Equal(at(1)) || !r.End.Equal(at(5)) ||
+			r.Quality != quality || [4]int64{r.Input, r.Output, r.CacheRead, r.CacheWrite} != want {
+			t.Fatalf("request=%+v want=%v quality=%d", r, want, quality)
+		}
+	}
+	write(t, path, count(7, line{"total_tokens": 17, "cached_input_tokens": 5, "cache_write_input_tokens": 2}))
+	check([4]int64{17}, providers.UsageTotalOnly)
+	// Response detail links the same call after another dispatch.
+	sparse := line{"input_tokens": 10, "output_tokens": 7}
+	write(t, path, codex(8, "event_msg", line{"type": "task_started"}),
+		codex(9, "token_usage_record", line{"response_id": "r", "thread_token_usage": total, "usage": sparse}))
+	check([4]int64{3, 7, 5, 2}, providers.UsageComponents)
+	write(t, path, count(10, line{"cached_input_tokens": 0}), count(11, sparse))
+	check([4]int64{8, 7, 0, 2}, providers.UsageComponents)
+	write(t, path, codex(12, "token_usage_record", line{"response_id": "r", "usage": line{
+		"input_tokens": 10, "output_tokens": 7, "cached_input_tokens": 0, "cache_write_input_tokens": 0}}), count(13, total))
+	check([4]int64{10, 7, 0, 0}, providers.UsageComponents)
+	if p := m.sources[path].open; p == nil || p.model != "B" || !p.start.Equal(at(8)) {
+		t.Fatalf("replay replaced the later dispatch: %+v", p)
+	}
+}

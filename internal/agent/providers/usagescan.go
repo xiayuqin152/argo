@@ -420,6 +420,17 @@ type codexCountInfo struct {
 	Total *codexUsageTotal   `json:"total_token_usage"`
 }
 
+func (u *codexUsageNumbers) tokens() codexTokens {
+	if u == nil {
+		return codexTokens{}
+	}
+	return codexTokens{
+		Input: numberCount(u.Input), Output: numberCount(u.Output), Gross: numberCount(u.Total),
+		Read: numberCount(u.CacheRead), Write: numberCount(u.CacheWrite),
+		hasInput: u.Input != "", hasOutput: u.Output != "", Cached: u.CacheRead != "", Written: u.CacheWrite != "",
+	}.measured()
+}
+
 // UsageCounters holds disjoint per-call counts. Quality distinguishes
 // reported components from an estimate made from total_tokens alone.
 type UsageCounters struct {
@@ -428,41 +439,72 @@ type UsageCounters struct {
 	CacheRead  int64        `json:"r,omitempty"`
 	CacheWrite int64        `json:"w,omitempty"`
 	Quality    UsageQuality `json:"q"`
+	// Only an incoming report needs to distinguish zero from omission.
+	zeroRead, zeroWrite bool
+	cacheOnlyTotal      int64
+
+	// A cache split without input is carried across scans, not billed.
+	PendingRead  int64 `json:"pr,omitempty"`
+	PendingWrite int64 `json:"pw,omitempty"`
 }
 
 func (u *codexUsageNumbers) counters() UsageCounters {
-	t := codexTokens{Input: numberCount(u.Input), Output: numberCount(u.Output),
-		Read: numberCount(u.CacheRead), Write: numberCount(u.CacheWrite)}
-	if t == (codexTokens{}) {
-		if total := numberCount(u.Total); total > 0 {
-			return UsageCounters{Input: total, Quality: UsageTotalOnly}
+	t := u.tokens()
+	c := UsageCounters{Quality: UsageComponents, Output: t.Output,
+		zeroRead: t.Cached && t.Read == 0, zeroWrite: t.Written && t.Write == 0}
+	if t.hasInput {
+		c.Input, c.CacheRead, c.CacheWrite = t.uncached(), t.Read, t.Write
+	} else {
+		c.PendingRead, c.PendingWrite = t.Read, t.Write
+	}
+	if t.Input == 0 && t.Output == 0 {
+		switch {
+		case !t.hasInput && (t.Cached || t.Written):
+			// A supplied split can also correct the previous call to zero.
+			c.cacheOnlyTotal = t.Gross
+		case t.Gross > 0:
+			c.Input, c.Quality = t.Gross, UsageTotalOnly
+		default:
+			c.Quality = UsageUnknown
 		}
-		return UsageCounters{}
 	}
-	return t.normalized().counters()
+	return c
 }
 
-func (t codexTokens) counters() UsageCounters {
-	return UsageCounters{Input: t.uncached(), Output: t.Output, CacheRead: t.Read, CacheWrite: t.Write, Quality: UsageComponents}
+func (u UsageCounters) measuredInput() int64 {
+	if u.Quality != UsageComponents {
+		return 0
+	}
+	return u.Input + u.CacheRead + u.CacheWrite
 }
 
-// MergeCodex combines reports of one call. Optional cache fields subdivide
-// the raw input, so taking the maximum of the *uncached* inputs double bills
-// tokens that are only identified as cache in the other report.
+// MergeCodex combines reports of one call. Cache fields subdivide raw input,
+// so maximizing the uncached input would double bill a late split. Measured
+// input or output replaces a total-only estimate even when it is smaller.
 func (u UsageCounters) MergeCodex(v UsageCounters) UsageCounters {
-	if v.Quality > u.Quality {
-		return v
-	}
-	if v.Quality < u.Quality || u.Quality != UsageComponents || u == v {
+	if v.Quality == UsageUnknown {
 		return u
 	}
-	raw := codexTokens{
-		Input:  max(u.Input+u.CacheRead+u.CacheWrite, v.Input+v.CacheRead+v.CacheWrite),
-		Output: max(u.Output, v.Output),
-		Read:   max(u.CacheRead, v.CacheRead),
-		Write:  max(u.CacheWrite, v.CacheWrite),
+	t := codexTokens{Input: max(u.measuredInput(), v.measuredInput()), Output: max(u.Output, v.Output),
+		Read: v.CacheRead + v.PendingRead, Write: v.CacheWrite + v.PendingWrite}
+	t.Cached, t.Written = t.Read > 0 || v.zeroRead, t.Write > 0 || v.zeroWrite
+	t = t.withCache(codexTokens{Read: u.CacheRead + u.PendingRead, Write: u.CacheWrite + u.PendingWrite})
+	if t.Input > 0 {
+		t = t.normalized()
+		return UsageCounters{Quality: UsageComponents, Input: t.uncached(), Output: t.Output, CacheRead: t.Read, CacheWrite: t.Write}
 	}
-	return raw.normalized().counters()
+	c := UsageCounters{PendingRead: t.Read, PendingWrite: t.Write}
+	switch {
+	case t.Output > 0:
+		c.Output, c.Quality = t.Output, UsageComponents
+	case u.Quality == UsageTotalOnly:
+		c.Input, c.Quality = u.Input, UsageTotalOnly
+	case v.Quality == UsageTotalOnly:
+		c.Input, c.Quality = v.Input, UsageTotalOnly
+	case v.cacheOnlyTotal > 0:
+		c.Input, c.Quality = v.cacheOnlyTotal, UsageTotalOnly
+	}
+	return c
 }
 
 // A settings update can also change only the effort. Only a non-empty
@@ -537,21 +579,22 @@ func (s *UsageScanner) codex(line []byte, out *[]NativeUsage) error {
 		if p.Info == nil || p.Info.Last == nil {
 			return nil
 		}
-		counts := p.Info.Last.counters()
-		if counts.Quality == UsageUnknown {
-			return nil
-		}
+		last := p.Info.Last.counters()
 		total := p.Info.Total.cumulative()
 		if s.hasTotal && total == s.snapshot.Total {
 			prev := s.snapshot.UsageCounters
-			next := prev.MergeCodex(counts)
-			if next == prev {
+			next := prev.MergeCodex(last)
+			s.snapshot.UsageCounters = next
+			if next.Input == prev.Input && next.Output == prev.Output && next.CacheRead == prev.CacheRead && next.CacheWrite == prev.CacheWrite {
 				return nil
 			}
-			s.snapshot.UsageCounters = next
 			*out = append(*out, NativeUsage{At: s.snapshot.At, Model: s.snapshot.Model, CWD: s.snapshot.CWD, Delta: true,
 				Input: next.Input - prev.Input, Output: next.Output - prev.Output,
 				CacheRead: next.CacheRead - prev.CacheRead, CacheWrite: next.CacheWrite - prev.CacheWrite})
+			return nil
+		}
+		counts := UsageCounters{}.MergeCodex(last)
+		if counts.Quality == UsageUnknown {
 			return nil
 		}
 		rec := NativeUsage{At: when(r.Timestamp), Model: firstString(s.model, p.Info.name()), CWD: s.cwd,

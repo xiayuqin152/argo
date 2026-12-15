@@ -246,33 +246,33 @@ func codexRunsCommands(name string) bool {
 // cache-write tokens inside input_tokens. Presence distinguishes a missing
 // cache split from an explicit correction to zero.
 type codexTokens struct {
-	Input, Read, Write, Output, Gross int64
-	Cached, Written, hasOutput        bool
+	Input, Read, Write, Output, Gross    int64
+	Cached, Written, hasInput, hasOutput bool
 }
 
-func codexTokensOf(v any) (codexTokens, bool) {
+func codexTokensOf(v any) codexTokens {
 	u := obj(v)
 	input, ok := u["input_tokens"].(float64)
 	read, cached := u["cached_input_tokens"].(float64)
 	write, written := u["cache_write_input_tokens"].(float64)
 	output, hasOutput := u["output_tokens"].(float64)
 	return codexTokens{Input: tokenCount(input), Read: tokenCount(read), Write: tokenCount(write), Output: tokenCount(output),
-		Gross: tokenCount(u["total_tokens"]), Cached: cached, Written: written, hasOutput: hasOutput}.measured(ok)
+		Gross: tokenCount(u["total_tokens"]), Cached: cached, Written: written, hasInput: ok, hasOutput: hasOutput}.measured()
 }
 
-func (t codexTokens) measured(hasInput bool) (codexTokens, bool) {
-	if !hasInput {
+func (t codexTokens) measured() codexTokens {
+	if !t.hasInput {
 		// Wait for the matching input before bounding the cache split.
-		return t, false
+		return t
 	}
 	if t.Gross > 0 && t.Input == 0 && t.Output == 0 {
 		// Older records can pad a total-only observation with zero parts.
-		return codexTokens{Gross: t.Gross}, false
+		return codexTokens{Gross: t.Gross}
 	}
 	if t.Gross == 0 {
 		t.Gross = t.Input + t.Output
 	}
-	return t.normalized(), true
+	return t.normalized()
 }
 
 // Cache reads and writes are disjoint subsets of Codex input. Keep the
@@ -330,7 +330,7 @@ type codexSpend struct {
 	// A last_token_usage without a measured total leaves this interval open.
 	pending      bool
 	pendingModel string
-	pendingTotal int64
+	pendingTotal codexTokens
 }
 
 func (s *codexSpend) setModel(u *model.Usage, name string) {
@@ -340,10 +340,7 @@ func (s *codexSpend) setModel(u *model.Usage, name string) {
 	}
 }
 
-func (s *codexSpend) chargeModel(u *model.Usage, gross int64, infoModel string) string {
-	if s.pending && gross > 0 && gross == s.pendingTotal {
-		return s.pendingModel // detail for a compact total seen before a picker change
-	}
+func (s *codexSpend) chargeModel(u *model.Usage, infoModel string) string {
 	name := s.current
 	if name == "" {
 		// info describes this call. It never becomes an explicit selection.
@@ -360,31 +357,55 @@ func (t codexTokens) replayOf(prev codexTokens) bool {
 	return t.Gross > 0 && t.Gross == prev.Gross
 }
 
-// Missing fields do not revoke measured tokens. The last call can fill
-// a cumulative split only if it accounts for the entire measured increase.
-func (t codexTokens) withDetails(base, known, last codexTokens) codexTokens {
-	if t.replayOf(known) && !t.hasOutput {
-		t.Output, t.hasOutput = known.Output, known.hasOutput
-	}
-	if t.Gross < known.Gross || t.Cached && t.Written {
-		return t.normalized()
-	}
-	if t.Input-base.Input != last.Input || t.Output-base.Output != last.Output {
-		last = codexTokens{}
-	}
+func (t codexTokens) withCache(older codexTokens) codexTokens {
 	if !t.Cached {
-		t.Read = max(known.Read, base.Read+last.Read)
-		t.Cached = known.Cached || last.Cached
+		t.Read, t.Cached = older.Read, older.Cached
 	}
 	if !t.Written {
-		t.Write = max(known.Write, base.Write+last.Write)
-		t.Written = known.Written || last.Written
+		t.Write, t.Written = older.Write, older.Written
 	}
-	return t.normalized()
+	return t
 }
 
-func (s *codexSpend) observe(u *model.Usage, total codexTokens, hasTotal bool, last codexTokens, infoModel string) {
-	if total.Gross == 0 && last.Gross == 0 && (!hasTotal || s.total.Gross == 0) {
+func (t codexTokens) withAmounts(older codexTokens) codexTokens {
+	if !t.hasInput {
+		t.Input, t.hasInput = older.Input, older.hasInput
+	}
+	if !t.hasOutput {
+		t.Output, t.hasOutput = older.Output, older.hasOutput
+	}
+	return t
+}
+
+// Fill only missing fields. The input can arrive after the cache split.
+func (t codexTokens) withReplay(older codexTokens) codexTokens {
+	return t.withAmounts(older).withCache(older).measured()
+}
+
+// Only a call accounting for the entire increase can fill missing fields
+// on the cumulative report. A cache-only split must wait for its input.
+func (t codexTokens) withLast(base, last codexTokens) codexTokens {
+	gain := t.Gross - base.Gross
+	if gain <= 0 || gain != last.Gross && gain != last.Input+last.Output {
+		return t
+	}
+	if t.hasInput && last.hasInput && t.Input-base.Input != last.Input ||
+		t.hasOutput && last.hasOutput && t.Output-base.Output != last.Output {
+		return t
+	}
+	if !last.hasInput && t.hasInput {
+		last.Input = max(0, t.Input-base.Input)
+		last = last.normalized()
+	}
+	last.Input += base.Input
+	last.Output += base.Output
+	last.Read += base.Read
+	last.Write += base.Write
+	return t.withReplay(last)
+}
+
+func (s *codexSpend) observe(u *model.Usage, total, last codexTokens, infoModel string) {
+	if total.Gross == 0 && last.Gross == 0 && (!total.hasInput || s.total.Gross == 0) {
 		return // no call to attribute, including an empty last_token_usage
 	}
 	replay := total.replayOf(s.total)
@@ -392,29 +413,30 @@ func (s *codexSpend) observe(u *model.Usage, total codexTokens, hasTotal bool, l
 	miss := last.miss()
 	if replay {
 		base = s.base
-		if !hasTotal {
-			total.Input, total.Output = s.total.Input, s.total.Output
-		}
+		total = total.withAmounts(s.total)
 		if !last.Cached || last.Input == 0 {
 			// A partial replay has no new per-call hit ratio.
 			miss = s.lastMiss
 		}
-	} else {
-		name = s.chargeModel(u, total.Gross, infoModel)
-		if !hasTotal && total.Gross > 0 && total.Gross-base.Gross == last.Input+last.Output {
-			// A compact total can be split only if the reported call
-			// accounts for the entire measured increase.
-			total.Input, total.Output = base.Input+last.Input, base.Output+last.Output
-			total.hasOutput = last.hasOutput
-			hasTotal = true
+	}
+	total = total.withLast(base, last)
+	if !replay {
+		if s.pending && total.replayOf(s.pendingTotal) {
+			name = s.pendingModel // detail can arrive after a picker change
+			total = total.withReplay(s.pendingTotal)
+		} else {
+			name = s.chargeModel(u, infoModel)
 		}
-		s.pending = !hasTotal
+		s.pending = !total.hasInput
 		if s.pending {
-			s.pendingModel, s.pendingTotal = name, total.Gross
+			s.pendingModel, s.pendingTotal = name, total
 			return
 		}
 	}
-	total = total.withDetails(base, s.total, last)
+	if total.Gross >= s.total.Gross {
+		total = total.withCache(s.total)
+	}
+	total = total.normalized()
 	if total == s.total && miss == s.lastMiss {
 		return
 	}
@@ -2059,40 +2081,6 @@ func (o *codexLazyOutput) commandResult() (bool, string) {
 	return codexCommandResult(o.combined())
 }
 
-type codexTokensWire struct {
-	InputTokens           *float64 `json:"input_tokens"`
-	CachedInputTokens     *float64 `json:"cached_input_tokens"`
-	CacheWriteInputTokens *float64 `json:"cache_write_input_tokens"`
-	OutputTokens          *float64 `json:"output_tokens"`
-	TotalTokens           *float64 `json:"total_tokens"`
-}
-
-func (w *codexTokensWire) tokens() (codexTokens, bool) {
-	if w == nil {
-		return codexTokens{}, false
-	}
-	var t codexTokens
-	if w.InputTokens != nil {
-		t.Input = tokenCount(*w.InputTokens)
-	}
-	if w.TotalTokens != nil {
-		t.Gross = tokenCount(*w.TotalTokens)
-	}
-	if w.CachedInputTokens != nil {
-		t.Read = tokenCount(*w.CachedInputTokens)
-		t.Cached = true
-	}
-	if w.CacheWriteInputTokens != nil {
-		t.Write = tokenCount(*w.CacheWriteInputTokens)
-		t.Written = true
-	}
-	if w.OutputTokens != nil {
-		t.Output = tokenCount(*w.OutputTokens)
-		t.hasOutput = true
-	}
-	return t.measured(w.InputTokens != nil)
-}
-
 type codexDurationWire struct {
 	Secs  *float64 `json:"secs"`
 	Nanos *float64 `json:"nanos"`
@@ -2706,8 +2694,8 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		var (
 			window     *float64
 			infoModel  codexModelFields
-			totalUsage *codexTokensWire
-			lastUsage  *codexTokensWire
+			totalUsage *codexUsageNumbers
+			lastUsage  *codexUsageNumbers
 		)
 		if ib, ok := codexTrimObject(tc.Info); ok {
 			var info struct {
@@ -2721,14 +2709,14 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			}
 			window, infoModel = info.ModelContextWindow, info.codexModelFields
 			if tb, ok := codexTrimObject(info.TotalTokenUsage); ok {
-				var tw codexTokensWire
+				var tw codexUsageNumbers
 				if err := json.Unmarshal(tb, &tw); err != nil {
 					return err
 				}
 				totalUsage = &tw
 			}
 			if lb, ok := codexTrimObject(info.LastTokenUsage); ok {
-				var lw codexTokensWire
+				var lw codexUsageNumbers
 				if err := json.Unmarshal(lb, &lw); err != nil {
 					return err
 				}
@@ -2754,17 +2742,15 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				rateLimits = rlObj
 			}
 		}
-		if lastUsage != nil && lastUsage.TotalTokens != nil {
-			a.Usage.Context = int(*lastUsage.TotalTokens)
+		if lastUsage != nil && lastUsage.Total != "" {
+			a.Usage.Context = int(numberCount(lastUsage.Total))
 			a.Usage.At = at
 			a.Usage.Source = "codex"
 		}
 		if window != nil {
 			a.Usage.Window = int(*window)
 		}
-		total, ok := totalUsage.tokens()
-		last, _ := lastUsage.tokens()
-		f.spend.observe(&a.Usage, total, ok, last, infoModel.name())
+		f.spend.observe(&a.Usage, totalUsage.tokens(), lastUsage.tokens(), infoModel.name())
 		if rateLimits != nil {
 			if limits := usage.CodexLimits(rateLimits, at); len(limits) > 0 {
 				a.Usage.Limits = limits
@@ -3275,9 +3261,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 		if window, ok := info["model_context_window"].(float64); ok {
 			a.Usage.Window = int(window)
 		}
-		total, ok := codexTokensOf(info["total_token_usage"])
-		last, _ := codexTokensOf(info["last_token_usage"])
-		f.spend.observe(&a.Usage, total, ok, last, codexModelOf(info))
+		f.spend.observe(&a.Usage, codexTokensOf(info["total_token_usage"]), codexTokensOf(info["last_token_usage"]), codexModelOf(info))
 		// Codex reports its account windows natively, no statusLine.
 		if limits := usage.CodexLimits(p["rate_limits"], at); len(limits) > 0 {
 			a.Usage.Limits = limits

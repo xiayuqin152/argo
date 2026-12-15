@@ -174,6 +174,80 @@ func TestManualUsageCodexSparseReplay(t *testing.T) {
 	}
 }
 
+func TestCodexCacheFieldsAcrossReplays(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	start := native("session_meta", object{"id": "root", "model": "A"}, 0)
+	writeLines(t, path, start)
+	wire, applyWire := codexUsageReader(t, "wire")
+	generic, applyGeneric := codexUsageReader(t, "generic")
+	apply := func(event object) {
+		applyWire(event)
+		applyGeneric(event)
+	}
+	apply(start)
+	compact := object{"total_tokens": 17}
+	sparse := object{"input_tokens": 10, "output_tokens": 7, "total_tokens": 17}
+	read := object{"total_tokens": 17, "cached_input_tokens": 5}
+	write := object{"total_tokens": 17, "cache_write_input_tokens": 2}
+	zero := object{"input_tokens": 10, "output_tokens": 7, "cached_input_tokens": 0, "cache_write_input_tokens": 0}
+	padded := object{"total_tokens": 17, "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
+	for i, step := range []struct {
+		last, total object
+		read, write int64
+	}{
+		{compact, compact, -1, -1},
+		{read, compact, -1, -1},
+		{object{"total_tokens": 17, "output_tokens": 7, "cache_write_input_tokens": 2}, write, -1, -1},
+		{object{"input_tokens": 10, "total_tokens": 17}, compact, 5, 2},
+		{padded, padded, 5, 2},
+		{object{"total_tokens": 17, "cached_input_tokens": 0}, compact, 0, 2},
+		{sparse, sparse, 0, 2},
+		{zero, zero, 0, 0},
+		{object{"total_tokens": 17, "cached_input_tokens": 20}, compact, 10, 0},
+		{read, read, 5, 0},
+		{write, write, 5, 2},
+		{compact, compact, 5, 2},
+		{zero, sparse, 0, 0},
+	} {
+		if i == 1 {
+			picker := native("turn_context", object{"model": "B"}, 1)
+			appendRaw(t, path, encoded(t, picker))
+			apply(picker)
+		}
+		event := codexCount(step.last, step.total)
+		appendRaw(t, path, encoded(t, event))
+		apply(event)
+		warm, ok := manualUsage("codex", path)
+		data, err := os.ReadFile(path)
+		if err != nil || !ok {
+			t.Fatalf("step %d: manual usage=%v, read=%v", i, ok, err)
+		}
+		cold, _ := usageFromRecords("codex", data)
+		for source, u := range map[string]model.Usage{"wire": wire.Usage, "generic": generic.Usage, "forward": warm, "reverse": cold} {
+			if step.read < 0 {
+				if u.Telemetry != nil || u.Cache != nil || len(u.ByModel) != 0 {
+					t.Fatalf("%s step %d: unmeasured input billed: %+v", source, i, u)
+				}
+				continue
+			}
+			requests := int64(-1)
+			input := 10 - step.read - step.write
+			if source == "wire" || source == "generic" {
+				requests = 1
+				want := model.UsageByModel{{Model: "A", Input: input, Output: 7, CacheRead: step.read, CacheWrite: step.write}}
+				if !slices.Equal(u.ByModel, want) {
+					t.Errorf("%s step %d: charges=%+v, want %+v", source, i, u.ByModel, want)
+				}
+			}
+			v := u.Telemetry
+			if u.Model != "B" || v == nil || v.Requests != requests || v.InputTokens != input || v.OutputTokens != 7 ||
+				v.CacheReadTokens != step.read || v.CacheCreationTokens != step.write || u.Cache == nil || u.Cache.HitRatio != float64(step.read)/10 {
+				t.Errorf("%s step %d: model=%q telemetry=%+v cache=%+v", source, i, u.Model, v, u.Cache)
+			}
+		}
+	}
+}
+
 func TestCodexTokenCountBudgetLateDetail(t *testing.T) {
 	t.Parallel()
 	compact := object{"total_tokens": 17}

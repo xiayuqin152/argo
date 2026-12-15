@@ -194,6 +194,14 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 	}
 	r := m.requests[key].from(src)
 	newCall := r == nil
+	counts := ev.UsageCounters
+	if engine == "codex" {
+		var prev providers.UsageCounters
+		if !newCall {
+			prev = r.UsageCounters
+		}
+		counts = prev.MergeCodex(ev.UsageCounters)
+	}
 	if !newCall {
 		// A second record can identify the model without refining the
 		// counters. A repeated token_count must not move the end time
@@ -210,8 +218,8 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 			// A late cache split can refine a charge without advancing
 			// completion or consuming a subsequent dispatch.
 			refinesTime = st.dispatchCall == r && ev.Quality >= r.Quality &&
-				(assignedID || ev.Quality > r.Quality || ev.Output > r.Output)
-			r.UsageCounters = r.MergeCodex(ev.UsageCounters)
+				(assignedID || counts.Quality > r.Quality || counts.Output > r.Output)
+			r.UsageCounters = counts
 		} else {
 			// Claude split lines report independent counters.
 			r.Output = max(r.Output, ev.Output)
@@ -227,7 +235,7 @@ func (m *Meter) usage(src, engine string, st *source, ev providers.RateEvent, at
 		}
 	} else {
 		r = &Request{key: key, Source: src, Model: ev.Model, CWD: ev.CWD, End: at,
-			UsageCounters: ev.UsageCounters}
+			UsageCounters: counts}
 		if d := st.dispatch; d.IsZero() || d.After(at) || at.Sub(d) > maxGap {
 			r.StartEstimated = true
 			r.Start = m.estimateStart(r)

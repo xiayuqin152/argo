@@ -1637,6 +1637,24 @@ type manualUsagePatch struct {
 	window                  int
 	hasTotal, totalComplete bool
 	total                   codexTokens
+	pending                 codexTokens
+}
+
+// The forward scan keeps the last measured balance while a new one is
+// incomplete. Only consecutive observations of the same total can merge.
+func (p *manualUsagePatch) advanceTotal(next codexTokens) {
+	prev := p.total
+	if p.pending.Gross > 0 {
+		prev = p.pending
+	}
+	if next.replayOf(prev) {
+		next = next.withReplay(prev)
+	}
+	if !next.hasInput {
+		p.pending = next
+		return
+	}
+	p.total, p.hasTotal, p.pending = next, true, codexTokens{}
 }
 
 // The tail is scanned newest first. Stop borrowing missing fields at
@@ -1644,9 +1662,19 @@ type manualUsagePatch struct {
 func (p *manualUsagePatch) includeTotal(older codexTokens) {
 	switch {
 	case !p.hasTotal:
+		if p.pending.replayOf(older) {
+			older = p.pending.withReplay(older)
+			p.pending = codexTokens{}
+		}
+		if !older.hasInput {
+			if p.pending.Gross == 0 {
+				p.pending = older
+			}
+			return
+		}
 		p.total, p.hasTotal = older, true
 	case p.total.replayOf(older):
-		p.total = p.total.withDetails(codexTokens{}, older, codexTokens{})
+		p.total = p.total.withReplay(older)
 	default:
 		p.totalComplete = true
 		return
@@ -1687,11 +1715,9 @@ type manualCodexUsageRecord struct {
 		ThreadSettings *manualCodexSettings `json:"thread_settings"`
 		Info           *struct {
 			codexModelFields
-			LastTokenUsage *struct {
-				TotalTokens *float64 `json:"total_tokens"`
-			} `json:"last_token_usage"`
-			ModelContextWindow *float64         `json:"model_context_window"`
-			TotalTokenUsage    *codexTokensWire `json:"total_token_usage"`
+			LastTokenUsage     *codexUsageNumbers `json:"last_token_usage"`
+			ModelContextWindow *float64           `json:"model_context_window"`
+			TotalTokenUsage    *codexUsageNumbers `json:"total_token_usage"`
 		} `json:"info"`
 	} `json:"payload"`
 }
@@ -1741,8 +1767,8 @@ func (p *manualUsagePatch) readCodex(line []byte, forward bool) (contextUpdated 
 	if info == nil {
 		return false
 	}
-	if (forward || !p.hasContext) && info.LastTokenUsage != nil && info.LastTokenUsage.TotalTokens != nil {
-		p.hasContext, p.context = true, int(*info.LastTokenUsage.TotalTokens)
+	if (forward || !p.hasContext) && info.LastTokenUsage != nil && info.LastTokenUsage.Total != "" {
+		p.hasContext, p.context = true, int(numberCount(info.LastTokenUsage.Total))
 		p.timestamp, p.source = rec.Timestamp, "codex"
 		contextUpdated = true
 	}
@@ -1755,18 +1781,19 @@ func (p *manualUsagePatch) readCodex(line []byte, forward bool) (contextUpdated 
 			p.model = name
 		}
 	}
-	if forward || !p.totalComplete {
-		if ct, ok := info.TotalTokenUsage.tokens(); ok {
-			if forward {
-				// A sparse replay can only borrow the immediately preceding balance.
-				if ct.replayOf(p.total) {
-					ct = ct.withDetails(codexTokens{}, p.total, codexTokens{})
-				}
-				p.hasTotal, p.total = true, ct
-			} else {
-				p.includeTotal(ct)
-			}
-		}
+	if !forward && p.totalComplete {
+		return contextUpdated
+	}
+	// A tail has no preceding balance, so the last call can fill in
+	// missing fields only when it accounts for the entire total.
+	ct := info.TotalTokenUsage.tokens().withLast(codexTokens{}, info.LastTokenUsage.tokens())
+	if !ct.hasInput && ct.Gross == 0 {
+		return contextUpdated
+	}
+	if forward {
+		p.advanceTotal(ct)
+	} else {
+		p.includeTotal(ct)
 	}
 	return contextUpdated
 }
@@ -1870,14 +1897,16 @@ func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
 	if p.hasWindow {
 		u.Window = p.window
 	}
+	if !p.totalComplete && (p.hasTotal || p.pending.Gross > 0) && s.total.Gross > 0 {
+		p.includeTotal(s.total)
+	}
 	if p.hasTotal {
-		// A different balance replaces both values, including a missing cache.
-		if !p.totalComplete {
-			p.includeTotal(s.total)
-		}
 		s.total = p.total
 		u.Telemetry = s.total.telemetry(-1)
 		u.Cache = s.total.cache(-1, -1)
+	}
+	if p.pending.Gross > 0 {
+		s.total = p.pending
 	}
 }
 

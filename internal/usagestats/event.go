@@ -376,6 +376,14 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 		}
 		dst = append(dst, `,"q":`...)
 		dst = strconv.AppendUint(dst, uint64(c.Quality), 10)
+		if c.PendingRead != 0 {
+			dst = append(dst, `,"pr":`...)
+			dst = strconv.AppendInt(dst, c.PendingRead, 10)
+		}
+		if c.PendingWrite != 0 {
+			dst = append(dst, `,"pw":`...)
+			dst = strconv.AppendInt(dst, c.PendingWrite, 10)
+		}
 		dst = append(dst, '}')
 	}
 	if c := f.Claude; c != nil {

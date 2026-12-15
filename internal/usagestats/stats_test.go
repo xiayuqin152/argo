@@ -491,6 +491,54 @@ func TestCodexLateDetailWithoutTimestamp(t *testing.T) {
 	}
 }
 
+func TestCodexCacheReplayAcrossRestarts(t *testing.T) {
+	const before = "2026-11-01T23:59:59+08:00"
+	const after = "2026-11-02T00:00:01+08:00"
+	count := func(stamp, usage string) string {
+		return `{"type":"event_msg","timestamp":"` + stamp + `","payload":{"type":"token_count","info":{"last_token_usage":` + usage + `,"total_token_usage":{"total_tokens":17}}}}` + "\n"
+	}
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "2026", "11", "02", "rollout-root.jsonl")
+	pad := line(map[string]string{"type": "response_item", "data": strings.Repeat("x", headBytes)})
+	writeFile(t, path, pad+codexTurn(before, "/a", "A")+count(before, `{"total_tokens":17}`)+codexTurn(after, "/b", "B"))
+	svc := newTestService(t, t.TempDir(), home, "")
+	scan(t, svc)
+	svc.Close()
+	for _, step := range []struct {
+		usage string
+		want  [4]int64
+	}{
+		{`{"total_tokens":17,"cached_input_tokens":5,"cache_write_input_tokens":2}`, [4]int64{17}},
+		{`{"input_tokens":10,"output_tokens":7}`, [4]int64{3, 7, 5, 2}},
+		{`{"total_tokens":17,"input_tokens":0,"output_tokens":0,"cached_input_tokens":0}`, [4]int64{3, 7, 5, 2}},
+		{`{"input_tokens":10,"output_tokens":7,"cached_input_tokens":0}`, [4]int64{8, 7, 0, 2}},
+		{`{"cache_write_input_tokens":0}`, [4]int64{10, 7, 0, 0}},
+	} {
+		saved := readCacheFile(t, svc.statePath).Files[path]
+		appendFile(t, path, count(after, step.usage))
+		info, err := os.Stat(path)
+		if err != nil || saved == nil || classify(path, saved, info, fixedNow().AddDate(0, 0, -30)) != actionAppend {
+			t.Fatalf("expected incremental read after restart, err=%v", err)
+		}
+		resumed, err := New(svc.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scan(t, resumed)
+		got := resumed.Summary(2)
+		session, err := resumed.SessionUsage("codex", home, "", "root")
+		resumed.Close()
+		if err != nil || !session.Found || got.Today.Requests != 0 || len(got.ByModel) != 1 || got.ByModel[0].Name != "A" {
+			t.Fatalf("wrong attribution: %+v err=%v", got, err)
+		}
+		for _, b := range []Bucket{got.Totals, session.Bucket} {
+			if b.Total != 17 || b.Requests != 1 || [4]int64{b.Input, b.Output, b.CacheRead, b.CacheWrite} != step.want {
+				t.Fatalf("%s: %+v want=%v", step.usage, b, step.want)
+			}
+		}
+	}
+}
+
 func TestCodexSnapshotSurvivesIncrementalCache(t *testing.T) {
 	base := t.TempDir()
 	codex := filepath.Join(base, "codex")
