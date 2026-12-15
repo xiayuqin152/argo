@@ -423,7 +423,67 @@ func (x *taskIndex) locations(ws workspace.Workspace) taskLocations {
 }
 
 func (l *taskLocations) includes(t *providers.TaskMeta) bool {
-	return l.contains(t.Workdir) || t.Worktree != nil && l.contains(t.Worktree.Repo)
+	inside, _ := matchTaskWorkspace(t, func(path string) (bool, error) {
+		return l.contains(path), nil
+	})
+	return inside
+}
+
+func matchTaskWorkspace(t *providers.TaskMeta, contains func(string) (bool, error)) (bool, error) {
+	w := t.Worktree
+	if w == nil {
+		return contains(t.Workdir)
+	}
+	// The source retains the task's history after its checkout is removed.
+	inside, err := contains(w.Repo)
+	if inside || err != nil || w.RemovedAt != nil {
+		return inside, err
+	}
+	inside, err = contains(w.Path)
+	if !inside || err != nil {
+		return false, err
+	}
+	checkout, err := filepath.EvalSymlinks(filepath.Clean(w.Path))
+	if err != nil {
+		return false, nil
+	}
+	if checkout != w.Path {
+		inside, err = contains(checkout)
+	}
+	return inside && err == nil && taskCheckoutMatches(w, checkout), err
+}
+
+// A reused path only places the task if it still holds its recorded checkout.
+func taskCheckoutMatches(w *providers.TaskWorktree, checkout string) bool {
+	if !filepath.IsAbs(w.Repo) || w.Branch == "" {
+		return false
+	}
+	admin, common, ok := gitx.Dirs(checkout)
+	if !ok || admin == common || !gitx.IsGitDir(admin, common) {
+		return false
+	}
+	head, ok := gitx.ReadGitFile(filepath.Join(admin, "HEAD"))
+	ref, symbolic := strings.CutPrefix(string(head), "ref:")
+	if !ok || !symbolic || strings.TrimSpace(ref) != "refs/heads/"+w.Branch {
+		return false
+	}
+	// A copied .git file can point to the right branch from an unrelated directory.
+	backlink, ok := gitx.ReadGitFile(filepath.Join(admin, "gitdir"))
+	if !ok {
+		return false
+	}
+	target, _, ok := gitx.ParseGitPath(admin, backlink, "")
+	if !ok {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(target); err != nil || real != filepath.Join(checkout, ".git") {
+		return false
+	}
+	_, repoCommon, ok := gitx.Dirs(w.Repo)
+	if !ok {
+		repoCommon = w.Repo // bare primary
+	}
+	return sameGitDir(common, repoCommon)
 }
 
 func (l *taskLocations) contains(cwd string) bool {
@@ -526,18 +586,9 @@ func (x *taskIndex) rememberLocation(path string, stamp fileStamp) {
 // maxTaskRows bounds GET /api/tasks.
 const maxTaskRows = 200
 
-// taskInWorkspace reports whether a task's directory, or the repository its
-// Argo-managed worktree was made from, is inside one of ws's roots.
 func taskInWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
-	if path, _, _ := backgroundLocation(ws, t.Workdir); path != "" {
-		return true
-	}
-	if t.Worktree != nil {
-		if path, _, _ := backgroundLocation(ws, t.Worktree.Repo); path != "" {
-			return true
-		}
-	}
-	return false
+	inside, _ := taskInWorkspaceContext(context.Background(), ws, t)
+	return inside
 }
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {

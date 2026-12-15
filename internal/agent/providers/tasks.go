@@ -2839,17 +2839,20 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 			}
 			ready = ready || isReady(t, processOnly)
 		}
-		if !frozen && queued && ctx.Err() == nil && time.Since(drained) >= 2*time.Second {
-			drained = time.Now()
-			if err := DrainQueue(); err != nil {
-				return tasks, err
-			}
-		}
 		if ended || attention || any && ready {
 			return tasks, nil
 		}
 		if timeout > 0 && time.Now().After(deadline) {
 			return tasks, ErrWaitTimeout
+		}
+		if !frozen && queued && time.Since(drained) >= 2*time.Second {
+			didDrain, err := tryDrainQueue()
+			if err != nil {
+				return tasks, err
+			}
+			if didDrain {
+				drained = time.Now()
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

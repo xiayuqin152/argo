@@ -631,6 +631,10 @@ func parseTaskLimits(path string, raw json.RawMessage) (TaskLimits, error) {
 // lock in the tasks directory and returns its release. Closing the file drops
 // the flock; the caller must keep it only for the critical section.
 func lockQueue() (release func(), err error) {
+	return flockQueue(syscall.LOCK_EX)
+}
+
+func flockQueue(mode int) (release func(), err error) {
 	dir, err := TasksDir()
 	if err != nil {
 		return nil, err
@@ -643,7 +647,7 @@ func lockQueue() (release func(), err error) {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		err = syscall.Flock(int(f.Fd()), mode)
 		if !errors.Is(err, syscall.EINTR) {
 			break
 		}
@@ -693,10 +697,25 @@ func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
 // When the load, a CPU/memory sample or a backoff holds a task back it makes
 // sure a queue waker is running.
 func DrainQueue() error {
-	return withQueueLock(func() error {
-		held, _, err := drainQueueLocked()
-		return wakeQueueLocked(held, err)
-	})
+	return withQueueLock(drainQueueAndWakeLocked)
+}
+
+// A waiter can still observe results while another process owns the queue.
+func tryDrainQueue() (bool, error) {
+	release, err := flockQueue(syscall.LOCK_EX | syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return true, drainQueueAndWakeLocked()
+}
+
+func drainQueueAndWakeLocked() error {
+	held, _, err := drainQueueLocked()
+	return wakeQueueLocked(held, err)
 }
 
 func wakeQueueLocked(held *TaskMeta, err error) error {
