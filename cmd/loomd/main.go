@@ -529,13 +529,6 @@ func agentCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Pre-write <runDir>/shell-handoff.json before starting CLI so if ptyd is
-	// temporarily down when the CLI exits, _agent can still exec the login shell.
-	// In-place runs return straight to their already-running parent shell.
-	if !m.InPlace {
-		writeShellHandoffFallback(run, terminalID)
-	}
-
 	signals := make(chan os.Signal, 4)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGPIPE)
 	defer signal.Stop(signals)
@@ -683,21 +676,9 @@ func agentCommand(args []string) error {
 		os.Exit(code)
 		return nil
 	}
-	var handoffErr error
 	if !hungUp && terminalID != "" && (!viewerLaunch || nativeStarted) {
 		clearDone := startClearHCTerminalAgentLabels()
-		var shellArgv, shellEnv []string
-		socket, sockErr := ptyd.SocketPath()
-		if sockErr == nil {
-			shellArgv, shellEnv, handoffErr = (&ptyd.Client{Socket: socket}).ReleaseAgent(terminalID)
-		} else {
-			handoffErr = sockErr
-		}
-		if handoffErr != nil && (errors.Is(handoffErr, ptyd.ErrUnavailable) || errors.Is(handoffErr, ptyd.ErrNoAnswer)) {
-			if fbArgv, fbEnv, ok := readShellHandoffFallback(run); ok {
-				shellArgv, shellEnv, handoffErr = fbArgv, fbEnv, nil
-			}
-		}
+		shellArgv, shellEnv, handoffErr := releaseAgentShell(terminalID)
 		if clearDone != nil {
 			<-clearDone
 		}

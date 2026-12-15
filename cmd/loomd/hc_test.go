@@ -296,10 +296,15 @@ claude
 		t.Fatalf("expected promoted vendor codex PID != _agent PID (%d)", *cxHC.PID)
 	}
 
-	// Verify pre-written <runDir>/shell-handoff.json exists!
-	handoffPath := filepath.Join(e.base, "state", "loom", "sessions", ccTerm.Agent.Run, shellHandoffFile)
-	if _, err := os.Stat(handoffPath); err != nil {
-		t.Fatalf("missing pre-written shell-handoff.json: %v", err)
+	// The fallback shell's environment must stay off disk even while the CLI runs.
+	for _, run := range []string{ccTerm.Agent.Run, cxTerm.Agent.Run} {
+		dir := filepath.Join(e.base, "state", "loom", "sessions", run)
+		if _, err := os.Stat(filepath.Join(dir, "runtime.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "shell-handoff.json")); !os.IsNotExist(err) {
+			t.Fatalf("run %s: expected no shell-handoff.json during launch, got %v", run, err)
+		}
 	}
 
 	// Send Ctrl-D (EOF, 0x04) to `cat` ("claude") so it exits 0 cleanly and hands off to login shell!

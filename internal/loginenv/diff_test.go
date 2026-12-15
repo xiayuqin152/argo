@@ -6,6 +6,17 @@ import (
 	"testing"
 )
 
+func TestDigestOmitsIgnoredHashesButKeepsLauncherNames(t *testing.T) {
+	d := DigestOf([]string{"LOOM_RUN_ID=run", "ARGO_CLI_COMMAND=cli", "OTEL_EXPORTER_OTLP_HEADERS=token",
+		"PWD=/tmp", "TERM_PROGRAM=Other", "EDITOR=vim"})
+	if len(d.Hash) != 1 || d.Hash["EDITOR"] == "" {
+		t.Fatalf("unexpected comparison hashes: %v", d.Hash)
+	}
+	if got := strings.Join(d.Inherited, ","); got != "TERM_PROGRAM" {
+		t.Fatalf("inherited = %q", got)
+	}
+}
+
 // FT64-04: what the session info and loomd doctor say about an environment
 // against a fresh login shell.
 func TestCompareWithTheLoginShell(t *testing.T) {

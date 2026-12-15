@@ -382,8 +382,11 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	} else {
 		env = append(env, memEnv...)
 	}
-	if err := store.WriteCache(m.ID, launchEnvFile, launchEnvNote{Launch: m.LaunchID, Note: envNote}); err != nil {
-		log.Printf("agent %s: launch environment note: %v", m.ID, err)
+	// Missing notes and those from a previous launch already read as empty.
+	if envNote != "" {
+		if err := store.WriteCache(m.ID, launchEnvFile, launchEnvNote{Launch: m.LaunchID, Note: envNote}); err != nil {
+			log.Printf("agent %s: launch environment note: %v", m.ID, err)
+		}
 	}
 	env = append(env, "LOOM_RUN_ID="+m.ID, "LOOM_RUN_DIR="+dir, "LOOM_LAUNCH_ID="+m.LaunchID)
 	if p.Engine == "claude" {

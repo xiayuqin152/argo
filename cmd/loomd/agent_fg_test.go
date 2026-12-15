@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -15,38 +16,33 @@ import (
 	"loom/internal/agent/store"
 )
 
-func TestShellHandoffFallbackNoSyncAndPerms(t *testing.T) {
+func TestShellHandoffFallbackWithoutRunFiles(t *testing.T) {
 	if isolate(t) {
 		return
 	}
 	setupTestHome(t)
-	run := "run-handoff-nosync"
-	runDir, err := store.Dir(run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(runDir, 0700); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("LOOM_CONTEXT", "root:fixture")
+	t.Setenv("LOOM_RUN_ID", "run-1")
+	t.Setenv("LOOM_OTEL_RUN", "run-1")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "session-header")
+	t.Setenv("FIXTURE_CREDENTIAL", "kept-in-memory")
 
-	before := store.Syncs()
-	writeShellHandoffFallback(run, "term-123")
-	if delta := store.Syncs() - before; delta != 0 {
-		t.Fatalf("writeShellHandoffFallback synced %d times, want 0", delta)
+	// No ptyd socket and no run directory. The wrapper still has its own env.
+	argv, env, err := releaseAgentShell("term-123")
+	if err != nil || len(argv) == 0 || argv[0] == "" {
+		t.Fatalf("fallback shell: %q, %v", argv, err)
 	}
-
-	path := filepath.Join(runDir, shellHandoffFile)
-	st, err := os.Lstat(path)
-	if err != nil {
-		t.Fatalf("lstat handoff file: %v", err)
+	for _, want := range []string{"LOOM_TERMINAL_ID=term-123", "LOOM_CONTEXT=root:fixture", "FIXTURE_CREDENTIAL=kept-in-memory"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("fallback shell missing %q", want)
+		}
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
-		t.Fatalf("handoff file mode = %v, want regular 0600", st.Mode())
-	}
-
-	cmd, env, ok := readShellHandoffFallback(run)
-	if !ok || len(cmd) == 0 || len(env) == 0 {
-		t.Fatalf("readShellHandoffFallback = (%v, len=%d, %v), want non-empty ok", cmd, len(env), ok)
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "LOOM_RUN_ID", "LOOM_OTEL_RUN", "OTEL_EXPORTER_OTLP_HEADERS":
+			t.Errorf("fallback shell inherited %s", key)
+		}
 	}
 }
 

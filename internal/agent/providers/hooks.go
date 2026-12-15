@@ -350,7 +350,7 @@ func writeClaudeObserverPlugin(runID, executable string) (string, error) {
 	for _, name := range observedHooks {
 		hooks[name] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}
 	}
-	b, err := json.MarshalIndent(map[string]any{"hooks": hooks}, "", "  ")
+	b, err := json.Marshal(map[string]any{"hooks": hooks})
 	if err != nil {
 		return "", err
 	}

@@ -530,9 +530,8 @@ func lookupEnv(env []string, key string) string {
 	return ""
 }
 
-// FallbackShellHandoff computes the integrated login-shell argv and environment
-// pre-written by `argo _agent` into <runDir>/shell-handoff.json so an exiting
-// CLI still hands its terminal back to a shell even if ptyd is temporarily down.
+// FallbackShellHandoff builds the integrated login shell from the wrapper's
+// environment when ptyd is unavailable at CLI exit.
 func FallbackShellHandoff(terminalID, termContext string, baseEnv []string) ([]string, []string) {
 	argv := []string{LoginShell(), "-l"}
 	cleaned := hostenv.StripHC(providers.ChildEnvironment(baseEnv))

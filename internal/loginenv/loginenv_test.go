@@ -169,6 +169,7 @@ func TestChangedFollowsTheStartupFilesOnly(t *testing.T) {
 // and the next call tries again (nothing cached from the failure).
 func TestSnapshotTimeoutLeavesNothing(t *testing.T) {
 	s, home := snapshot(t, "sleep 30 & echo $! > \"$HOME/bg.pid\"\nsleep 30\n")
+	normalTimeout := s.Timeout
 	s.Timeout = 500 * time.Millisecond
 	start := time.Now()
 	if _, err := s.Get(); err == nil || !strings.Contains(err.Error(), "没有结束") {
@@ -185,6 +186,9 @@ func TestSnapshotTimeoutLeavesNothing(t *testing.T) {
 		}
 	}
 	os.WriteFile(filepath.Join(home, ".profile"), []byte("export FT64_VAR=ok\n"), 0600)
+	// The successful _env helper is the test binary. Under -race it
+	// spends a second in the race runtime at exit.
+	s.Timeout = normalTimeout
 	env, err := s.Get()
 	if err != nil || !slices.Contains(env, "FT64_VAR=ok") {
 		t.Fatalf("retry: %v %v", env, err)
@@ -317,11 +321,11 @@ func TestLastRefreshesInTheBackground(t *testing.T) {
 // good one; Get reports the failure.
 func TestLastKeepsTheLastGoodSnapshot(t *testing.T) {
 	s, home := snapshot(t, "export FT64_VAR=one\n")
-	s.Timeout = 400 * time.Millisecond
 	if _, err := s.Get(); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(home, ".profile"), []byte("sleep 30\n"), 0600)
+	s.Timeout = 400 * time.Millisecond
 	if _, err := s.Get(); err == nil {
 		t.Fatal("hanging rc gave an environment")
 	}

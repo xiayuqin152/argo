@@ -28,7 +28,6 @@ const (
 	fgBinSubdir         = "fg-bin"
 	fgClaimedFile       = "fg.claimed"
 	fgSessionFile       = "fg.sid"
-	shellHandoffFile    = "shell-handoff.json"
 	fgOrigAgyRealBinEnv = "ARGO_FG_AGY_REAL_BIN"
 )
 
@@ -53,28 +52,19 @@ func isKnownFGAgentName(name string) bool {
 	return false
 }
 
-type shellHandoffRecord struct {
-	Command []string `json:"command"`
-	Env     []string `json:"env"`
-}
-
-func writeShellHandoffFallback(run string, terminalID string) {
-	if terminalID == "" {
-		return
+// Only the live wrapper needs a fallback. Its own environment predates the
+// CLI's PATH shims and can contain credentials, so keep it out of the run files.
+func releaseAgentShell(terminalID string) ([]string, []string, error) {
+	socket, err := ptyd.SocketPath()
+	if err != nil {
+		return nil, nil, err
 	}
-	cmd, env := ptyd.FallbackShellHandoff(terminalID, os.Getenv("LOOM_CONTEXT"), os.Environ())
-	if len(cmd) == 0 {
-		return
+	argv, env, err := (&ptyd.Client{Socket: socket}).ReleaseAgent(terminalID)
+	if errors.Is(err, ptyd.ErrUnavailable) || errors.Is(err, ptyd.ErrNoAnswer) {
+		argv, env = ptyd.FallbackShellHandoff(terminalID, os.Getenv("LOOM_CONTEXT"), os.Environ())
+		return argv, env, nil
 	}
-	_ = store.WriteCache(run, shellHandoffFile, shellHandoffRecord{Command: cmd, Env: env})
-}
-
-func readShellHandoffFallback(run string) ([]string, []string, bool) {
-	var rec shellHandoffRecord
-	if err := store.Read(run, shellHandoffFile, &rec); err != nil || len(rec.Command) == 0 {
-		return nil, nil, false
-	}
-	return rec.Command, rec.Env, true
+	return argv, env, err
 }
 
 func preserveHCIntoEnv(env []string) []string {
