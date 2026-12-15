@@ -84,8 +84,23 @@ const autoStale = "runner 已退出，没有自动续跑"
 // pending while its runner can continue it or its persisted successor waits;
 // an error when the runner died without leaving a successor.
 func AutoState(t TaskMeta) (pending bool, autoErr string) {
+	return autoState(t, nil)
+}
+
+// AutoStateLookup shares the fallback scan between rows of a single task list.
+// Its zero value is ready to use.
+type AutoStateLookup struct {
+	byPrev map[string][]TaskMeta
+	err    error
+}
+
+func (lookup *AutoStateLookup) State(t TaskMeta) (pending bool, autoErr string) {
+	return autoState(t, lookup)
+}
+
+func autoState(t TaskMeta, lookup *AutoStateLookup) (pending bool, autoErr string) {
 	if t.AutoPending && t.Ended() && t.AutoError == "" {
-		next, err := automaticSuccessor(t)
+		next, err := findAutomaticSuccessor(t, lookup)
 		if err != nil {
 			return false, "读取自动续跑失败：" + err.Error()
 		}
@@ -131,11 +146,15 @@ func isAutomaticSuccessor(orig, next TaskMeta) bool {
 		continuationIdentity(orig, next) && next.Team == orig.Team && paths.SameDir(next.Workdir, orig.Workdir)
 }
 
+func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
+	return findAutomaticSuccessor(t, nil)
+}
+
 // AutoNext is an index. The successor's persisted Prev and AutoReason remain
 // authoritative when its creator exits before publishing that index. No lock
 // is acquired here: callers holding the queue lock may read metadata, but must
 // never wait for the queue while holding an execution's metadata lock.
-func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
+func findAutomaticSuccessor(t TaskMeta, lookup *AutoStateLookup) (TaskMeta, error) {
 	if t.ID == "" || t.SessionID == "" || t.AutoNext == "" && t.AutoContinue <= 0 {
 		return TaskMeta{}, nil
 	}
@@ -148,7 +167,7 @@ func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
 			return TaskMeta{}, err
 		}
 	}
-	tasks, err := ListTasks()
+	tasks, err := lookup.candidates(t.ID)
 	if err != nil {
 		return TaskMeta{}, err
 	}
@@ -162,6 +181,27 @@ func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
 		}
 	}
 	return found, nil
+}
+
+func (lookup *AutoStateLookup) candidates(prev string) ([]TaskMeta, error) {
+	if lookup == nil {
+		return ListTasks()
+	}
+	if lookup.byPrev == nil && lookup.err == nil {
+		// A successor can be outside the list's recent window. Keep the full
+		// strict read, but group candidates once instead of sorting the table.
+		tasks, _, err := scanTaskRecords(false, taskScanStrict)
+		lookup.err = err
+		if err == nil {
+			lookup.byPrev = make(map[string][]TaskMeta)
+			for _, next := range tasks {
+				if next.Prev != "" && next.Resume && next.AutoReason != "" {
+					lookup.byPrev[next.Prev] = append(lookup.byPrev[next.Prev], next)
+				}
+			}
+		}
+	}
+	return lookup.byPrev[prev], lookup.err
 }
 
 func autoContinuePrompt(t TaskMeta, reason string) string {

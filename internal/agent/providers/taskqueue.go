@@ -695,19 +695,23 @@ func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
 func DrainQueue() error {
 	return withQueueLock(func() error {
 		held, _, err := drainQueueLocked()
-		if err != nil {
-			// A failed drain still leaves a waker for a task that only time
-			// releases; it retries the drain (TA-1).
-			if recorded := timeHeldRecorded(); recorded != nil {
-				return errors.Join(err, ensureQueueWaker(*recorded))
-			}
-			return err
-		}
-		if held == nil {
-			return nil
-		}
-		return ensureQueueWaker(*held)
+		return wakeQueueLocked(held, err)
 	})
+}
+
+func wakeQueueLocked(held *TaskMeta, err error) error {
+	if err != nil {
+		// A failed drain still leaves a waker for a task that only time
+		// releases; it retries the drain (TA-1).
+		if recorded := timeHeldRecorded(); recorded != nil {
+			return errors.Join(err, ensureQueueWaker(*recorded))
+		}
+		return err
+	}
+	if held == nil {
+		return nil
+	}
+	return ensureQueueWaker(*held)
 }
 
 // A stop writer may exit before reaching the direct parent. Follow only
@@ -734,6 +738,10 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	return drainTasksLocked(tasks)
+}
+
+func drainTasksLocked(tasks []TaskMeta) (*TaskMeta, time.Time, error) {
 	var queued []TaskMeta
 	prerequisites := map[string]bool{}
 	for _, t := range tasks {

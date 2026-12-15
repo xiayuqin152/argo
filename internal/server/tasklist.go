@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/control"
+	"loom/internal/gitx"
 	"loom/internal/workspace"
 )
 
@@ -73,8 +75,7 @@ type taskRowCheck struct {
 // taskIndex keeps parsed task records between requests; a record is read
 // again only when its meta.json changed (inode, size, mtime). Old records
 // keep only file stamps. Confirmable checks are probed on each list, while
-// the rest of old history is probed periodically. Workspace membership is
-// cached per directory (BG1-19).
+// the rest of old history is probed periodically.
 type taskIndex struct {
 	mu           sync.Mutex
 	dir          string
@@ -85,8 +86,8 @@ type taskIndex struct {
 	oldIDs       map[string]taskMetaStamp // ended tasks older than recentTasks (full TaskMeta evicted)
 	oldCheckIDs  map[string]taskMetaStamp // oldIDs whose default check can be confirmed or retried
 	oldRefreshAt time.Time
-	pendingIDs   map[string]struct{}   // mid-creation or broken task IDs to re-stat even without ReadDir
-	where        map[taskWhereKey]bool // workspace roots + task directories → inside
+	pendingIDs   map[string]struct{}  // mid-creation or broken task IDs to re-stat even without ReadDir
+	where        map[string]fileStamp // non-symlink entries keyed by real path and validated by parent
 }
 
 type taskDirStamp struct {
@@ -100,12 +101,6 @@ type taskMetaStamp struct {
 	ino  uint64
 	size int64
 	mod  int64
-}
-
-type taskWhereKey struct {
-	wsKey   string
-	workdir string
-	repo    string
 }
 
 type taskEntry struct {
@@ -387,37 +382,6 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 	return out, broken, nil
 }
 
-func workspaceLocationKey(ws workspace.Workspace) string {
-	return strings.Join(ws.Paths(), "\x00")
-}
-
-// inWorkspace is taskInWorkspace, cached by the workspace's roots and the
-// task's directories.
-func (x *taskIndex) inWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
-	return x.inWorkspaceWithKey(ws, workspaceLocationKey(ws), t)
-}
-
-func (x *taskIndex) inWorkspaceWithKey(ws workspace.Workspace, wsKey string, t providers.TaskMeta) bool {
-	key := taskWhereKey{wsKey: wsKey, workdir: t.Workdir}
-	if t.Worktree != nil {
-		key.repo = t.Worktree.Repo
-	}
-	x.mu.Lock()
-	in, ok := x.where[key]
-	x.mu.Unlock()
-	if ok {
-		return in
-	}
-	in = taskInWorkspace(ws, t)
-	x.mu.Lock()
-	if x.where == nil || len(x.where) > 8192 {
-		x.where = map[taskWhereKey]bool{}
-	}
-	x.where[key] = in
-	x.mu.Unlock()
-	return in
-}
-
 // statTaskMeta is os.Stat of a task's meta.json; a variable so a test can
 // count the reads.
 var statTaskMeta = os.Stat
@@ -426,9 +390,138 @@ var statTaskMeta = os.Stat
 // unchanged directories skip ReadDir.
 var readTaskDir = os.ReadDir
 
-// taskLocation resolves a task directory against a workspace's roots; a
-// variable so a test can count the resolutions.
-var taskLocation = backgroundLocation
+// taskLocation is os.Lstat of a task directory entry; a variable so a test
+// can count the checks that miss the cache.
+var taskLocation = os.Lstat
+
+const maxTaskLocations = 8192
+
+// A list resolves the workspace roots and each shared parent once. Only
+// ordinary entries in settled parents survive the request. Symlinks and
+// missing entries are checked afresh.
+type taskLocations struct {
+	index     *taskIndex
+	now       time.Time
+	roots     []resolvedRoot
+	parents   map[string]taskLocationParent
+	seen      map[string]bool
+	last      string
+	lastMatch bool
+}
+
+type taskLocationParent struct {
+	real   string
+	stamp  fileStamp
+	inside bool
+}
+
+func (x *taskIndex) locations(ws workspace.Workspace) taskLocations {
+	return taskLocations{
+		index: x, now: time.Now(), roots: resolveWorkspaceRoots(ws, nil),
+		parents: make(map[string]taskLocationParent),
+	}
+}
+
+func (l *taskLocations) includes(t *providers.TaskMeta) bool {
+	return l.contains(t.Workdir) || t.Worktree != nil && l.contains(t.Worktree.Repo)
+}
+
+func (l *taskLocations) contains(cwd string) bool {
+	if len(l.roots) == 0 || !filepath.IsAbs(cwd) {
+		return false
+	}
+	if cwd == l.last {
+		return l.lastMatch
+	}
+	if in, ok := l.seen[cwd]; ok {
+		return in
+	}
+	in, settled := l.match(filepath.Clean(cwd))
+	l.last, l.lastMatch = cwd, in
+	if !settled && len(l.seen) < maxTaskLocations {
+		if l.seen == nil {
+			l.seen = make(map[string]bool)
+		}
+		l.seen[cwd] = in
+	}
+	return in
+}
+
+func (l *taskLocations) inRoots(real string) bool {
+	if real == "" {
+		return false
+	}
+	for _, root := range l.roots {
+		if root.real == string(filepath.Separator) || workspace.Within(real, root.real) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *taskLocations) match(cwd string) (inside, settled bool) {
+	dir := filepath.Dir(cwd)
+	parent, ok := l.parents[dir]
+	if !ok {
+		if real, ok := resolveBackgroundCWD(context.Background(), dir); ok {
+			parent.real = real
+			parent.inside = l.inRoots(real)
+			stamp := statAnyStamp(real)
+			// A directory can become a symlink within the same parent
+			// timestamp tick. Save entries only after that tick has passed.
+			if l.now.Sub(time.Unix(0, stamp.mod)) >= taskListDirMtimeGuard &&
+				l.now.Sub(time.Unix(stamp.ctimeSec, stamp.ctimeNsec)) >= taskListDirMtimeGuard {
+				parent.stamp = stamp
+			}
+		}
+		if len(l.parents) < maxTaskLocations {
+			l.parents[dir] = parent
+		}
+	}
+	if parent.real == "" {
+		return false, false
+	}
+	real := cwd
+	if parent.real != dir {
+		real = filepath.Join(parent.real, filepath.Base(cwd))
+	}
+	settled = parent.stamp.ino != 0
+	if settled {
+		l.index.mu.Lock()
+		stamp, cached := l.index.where[real]
+		l.index.mu.Unlock()
+		if cached && stamp == parent.stamp {
+			return parent.inside || l.inRoots(real), true
+		}
+	}
+	info, err := taskLocation(real)
+	if err != nil {
+		return false, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		real, _ = resolveBackgroundCWD(context.Background(), cwd)
+		return l.inRoots(real), false
+	}
+	if settled {
+		l.index.rememberLocation(real, parent.stamp)
+	}
+	return parent.inside || l.inRoots(real), settled
+}
+
+func (x *taskIndex) rememberLocation(path string, stamp fileStamp) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.where == nil {
+		x.where = make(map[string]fileStamp)
+	}
+	if _, exists := x.where[path]; !exists && len(x.where) >= maxTaskLocations {
+		for key := range x.where {
+			delete(x.where, key)
+			break
+		}
+	}
+	x.where[path] = stamp
+}
 
 // maxTaskRows bounds GET /api/tasks.
 const maxTaskRows = 200
@@ -436,11 +529,11 @@ const maxTaskRows = 200
 // taskInWorkspace reports whether a task's directory, or the repository its
 // Argo-managed worktree was made from, is inside one of ws's roots.
 func taskInWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
-	if path, _, _ := taskLocation(ws, t.Workdir); path != "" {
+	if path, _, _ := backgroundLocation(ws, t.Workdir); path != "" {
 		return true
 	}
 	if t.Worktree != nil {
-		if path, _, _ := taskLocation(ws, t.Worktree.Repo); path != "" {
+		if path, _, _ := backgroundLocation(ws, t.Worktree.Repo); path != "" {
 			return true
 		}
 	}
@@ -470,11 +563,11 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		task *providers.TaskMeta
 		keep bool
 	}
-	wsKey := workspaceLocationKey(ws)
+	locations := s.tasks.locations(ws)
 	candidates := make([]candidate, 0, len(tasks))
 	for i := range tasks {
 		t := &tasks[i]
-		if s.tasks.inWorkspaceWithKey(ws, wsKey, *t) {
+		if locations.includes(t) {
 			candidates = append(candidates, candidate{t, !t.Ended() || providers.TaskWaitsOnUser(*t)})
 		}
 	}
@@ -493,9 +586,11 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	n := min(maxTaskRows, len(candidates))
 	more := len(candidates) - n
 	rows := make([]taskRow, 0, n)
+	var distances gitx.BaseDistances
+	var auto providers.AutoStateLookup
 	for _, selected := range candidates[:n] {
 		t := *selected.task
-		pending, autoErr := providers.AutoState(t)
+		pending, autoErr := auto.State(t)
 		row := taskRow{
 			ID: t.ID, TaskID: t.TaskID, Name: t.Name, Team: t.Team, Priority: t.Priority, Run: t.Run, CLI: t.CLI, Role: t.Role, Autonomy: t.Autonomy,
 			ParentTaskID: t.ParentTaskID, Depth: t.Level,
@@ -508,7 +603,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 			row.Summary = model.Clean(t.Report.Summary)
 		}
 		row.Ask = providers.TaskAsk(t)
-		row.Worktree = taskWorktreeOf(t.Worktree)
+		row.Worktree = taskWorktreeOf(r.Context(), &distances, t.Worktree)
 		if c := providers.TaskCheckView(t); c.State != "none" {
 			row.Check = &taskRowCheck{State: c.State, ExitCode: c.ExitCode}
 		}

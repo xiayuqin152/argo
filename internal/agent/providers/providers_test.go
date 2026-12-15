@@ -1697,6 +1697,14 @@ func TestLoadReadOnlyTeamsForFiltersWorkspaceEngineAndResolvesSymlinkLeaves(t *t
 	if _, exists := ro.Manifest("r-other-eng"); exists {
 		t.Fatal("other engine manifest leaked into filtered ReadOnlyTeams")
 	}
+	before := teamBindingReads.Load()
+	runs, unreadable, err = TeamRunsWithDiagnostics(m2.ID)
+	if err != nil || unreadable || !runs["r1"] || !runs["r2"] || len(runs) != 2 {
+		t.Fatalf("run filter team = %v unreadable=%v err=%v, want {r1, r2}", runs, unreadable, err)
+	}
+	if reads := teamBindingReads.Load() - before; reads != 2 {
+		t.Fatalf("run filter read %d bindings, want 2", reads)
+	}
 }
 
 func codexMustJSON(t *testing.T, v any) string {

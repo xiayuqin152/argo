@@ -84,13 +84,13 @@ func (s *Server) taskHistory(w http.ResponseWriter, r *http.Request, ws workspac
 		fail(w, err)
 		return
 	}
-	key := workspaceLocationKey(ws)
+	locations := s.tasks.locations(ws)
 	var ordered []*providers.TaskMeta
 	counts := make(map[string]int)
 	for i := range tasks {
 		t := &tasks[i]
 		id := providers.FamilyID(*t)
-		if run != "" && t.Run != run || family != "" && family != id || !s.tasks.inWorkspaceWithKey(ws, key, *t) {
+		if run != "" && t.Run != run || family != "" && family != id || !locations.includes(t) {
 			continue
 		}
 		ordered = append(ordered, t)

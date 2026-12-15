@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -429,6 +430,9 @@ func TeamRunsWithDiagnostics(run string) (map[string]bool, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	// Other workspaces and engines cannot provide a team root or a session
+	// predecessor. Resolve bindings and native homes for the entire matching scope.
+	listed = filterTeamManifests(listed, m.WorkspaceID, m.Profile.Engine)
 	team, err := teamsFrom(context.Background(), m, listed, nil)
 	if err != nil {
 		return nil, false, err
@@ -460,9 +464,14 @@ func LoadReadOnlyTeams(ctx context.Context) (*ReadOnlyTeams, error) {
 	return LoadReadOnlyTeamsFor(ctx, "", "")
 }
 
+func filterTeamManifests(listed []model.Manifest, workspace, engine string) []model.Manifest {
+	return slices.DeleteFunc(listed, func(m model.Manifest) bool {
+		return (workspace != "" && m.WorkspaceID != workspace) || (engine != "" && m.Profile.Engine != engine)
+	})
+}
+
 // LoadReadOnlyTeamsFor reads recorded manifests read-only and computes team
-// relations once, restricting the scan to runs matching non-empty workspace
-// and engine filters.
+// relations for runs matching the non-empty workspace and engine filters.
 func LoadReadOnlyTeamsFor(ctx context.Context, workspace, engine string) (*ReadOnlyTeams, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -475,17 +484,7 @@ func LoadReadOnlyTeamsFor(ctx context.Context, workspace, engine string) (*ReadO
 		return nil, err
 	}
 	if workspace != "" || engine != "" {
-		filtered := make([]model.Manifest, 0, len(listed))
-		for _, m := range listed {
-			if workspace != "" && m.WorkspaceID != workspace {
-				continue
-			}
-			if engine != "" && m.Profile.Engine != engine {
-				continue
-			}
-			filtered = append(filtered, m)
-		}
-		listed = filtered
+		listed = filterTeamManifests(listed, workspace, engine)
 	}
 	teams, err := teamsFrom(ctx, model.Manifest{}, listed, nil)
 	if err != nil {

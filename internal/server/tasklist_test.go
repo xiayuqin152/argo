@@ -167,7 +167,7 @@ func mustTasksDir(t *testing.T) string {
 
 // BG1-19: the list is bounded: ended tasks older than a day are left out
 // before any path is resolved, at most maxTaskRows rows come back (the rest is
-// a count), and a second request resolves no unchanged directory again.
+// a count), and a second request checks at most one entry per recent task.
 func TestListTasksIsBounded(t *testing.T) {
 	if isolate(t) {
 		return
@@ -183,7 +183,7 @@ func TestListTasksIsBounded(t *testing.T) {
 	old, oldStat := taskLocation, statTaskMeta
 	t.Cleanup(func() { taskLocation, statTaskMeta = old, oldStat })
 	statTaskMeta = func(p string) (os.FileInfo, error) { stats++; return oldStat(p) }
-	taskLocation = func(w workspace.Workspace, dir string) (string, string, int) { resolved++; return old(w, dir) }
+	taskLocation = func(dir string) (os.FileInfo, error) { resolved++; return old(dir) }
 	now := time.Now().UTC()
 	longAgo := now.Add(-48 * time.Hour)
 	// Each task has its own directory, so the count is per task.
@@ -219,9 +219,56 @@ func TestListTasksIsBounded(t *testing.T) {
 	}
 	resolved, stats = 0, 0
 	e.api(http.MethodGet, "/api/tasks?ws="+ws.ID, nil, &got)
-	if resolved != 0 || stats != maxTaskRows+5 {
-		t.Fatalf("an unchanged list resolved %d directories and read %d records again, want 0 and only the %d recent ones", resolved, stats, maxTaskRows+5)
+	if resolved > maxTaskRows+5 || stats != maxTaskRows+5 {
+		t.Fatalf("an unchanged list checked %d locations and read %d records, want at most %d location checks and exactly %d records", resolved, stats, maxTaskRows+5, maxTaskRows+5)
 	}
+}
+
+func TestTaskLocationsObserveLinkChanges(t *testing.T) {
+	dir := t.TempDir()
+	root, outside := filepath.Join(dir, "root"), filepath.Join(dir, "outside")
+	leaf := filepath.Join(root, "leaf")
+	foreign := filepath.Join(outside, "leaf")
+	for _, path := range []string{leaf, foreign} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(path, target string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootAlias, ancestor := filepath.Join(dir, "workspace"), filepath.Join(dir, "ancestor")
+	link(rootAlias, root)
+	link(ancestor, root)
+	ws := workspace.Workspace{Roots: []workspace.Root{{Path: rootAlias}}}
+	var index taskIndex
+	expect := func(workdir string, want bool) {
+		t.Helper()
+		locations := index.locations(ws)
+		if got := locations.includes(&providers.TaskMeta{Workdir: workdir}); got != want {
+			t.Fatalf("includes(%q) = %v, want %v", workdir, got, want)
+		}
+	}
+	expect(leaf, true)
+	expect(filepath.Join(ancestor, "leaf"), true)
+	link(ancestor, outside)
+	expect(filepath.Join(ancestor, "leaf"), false)
+	link(leaf, foreign)
+	expect(leaf, false)
+	link(leaf, filepath.Join(dir, "missing"))
+	expect(leaf, false)
+	link(rootAlias, outside)
+	expect(foreign, true)
+	link(rootAlias, root)
+	expect(foreign, false)
+	link(leaf, ".")
+	expect(leaf, true)
 }
 
 // BG1-18: an ended execution whose runner died before continuing it is not

@@ -805,20 +805,30 @@ func ListTasksLenient() ([]TaskMeta, error) {
 	return listTasksLenient(false)
 }
 
-// ListTasksAfterDrain shares the queue check's snapshot with the listing
-// when the queue is empty. A drain with queued work can change metadata, so
-// it uses the normal scheduler and the listing reads its resulting state.
-// Report queue failures separately from errors in the lenient listing.
+// ListTasksAfterDrain reuses the locked scan for scheduling. Only an empty
+// queue leaves the snapshot safe to return. Otherwise read the resulting
+// state after unlocking, keeping drain and listing errors separate.
 func ListTasksAfterDrain() (tasks []TaskMeta, drainErr, listErr error) {
-	release, drainErr := lockQueue()
-	if drainErr == nil {
-		snapshot, _, err := scanTaskRecords(false, taskScanUntilQueued)
-		release()
-		if err == nil {
-			sortTasksNewest(snapshot)
-			return snapshot, nil, nil
+	var queueEmpty bool
+	drainErr = withQueueLock(func() error {
+		snapshot, _, err := scanTaskRecords(false, taskScanStrict)
+		if err != nil {
+			return wakeQueueLocked(nil, err)
 		}
-		drainErr = DrainQueue()
+		for i := range snapshot {
+			if snapshot[i].Status == TaskQueued {
+				// Match ListTasks' input order for the scheduler's stable sort.
+				sortTasksNewest(snapshot)
+				held, _, err := drainTasksLocked(snapshot)
+				return wakeQueueLocked(held, err)
+			}
+		}
+		tasks, queueEmpty = snapshot, true
+		return nil
+	})
+	if queueEmpty {
+		sortTasksNewest(tasks)
+		return tasks, nil, nil
 	}
 	tasks, listErr = ListTasksLenient()
 	return tasks, drainErr, listErr
@@ -871,10 +881,7 @@ type taskScanMode uint8
 const (
 	taskScanLenient taskScanMode = iota
 	taskScanStrict
-	taskScanUntilQueued
 )
-
-var errTaskScanQueued = errors.New("task queue needs draining")
 
 func scanTaskRecords(readOnly bool, mode taskScanMode) ([]TaskMeta, []taskReadProblem, error) {
 	dir, err := TasksDir()
@@ -907,9 +914,6 @@ func scanTaskRecords(readOnly bool, mode taskScanMode) ([]TaskMeta, []taskReadPr
 			}
 			problems = append(problems, taskReadProblem{e.Name(), fmt.Errorf("任务 %s（%s）：%w", e.Name(), path, err)})
 			continue
-		}
-		if mode == taskScanUntilQueued && t.Status == TaskQueued {
-			return nil, nil, errTaskScanQueued
 		}
 		if tasks == nil {
 			tasks = make([]TaskMeta, 0, len(entries))

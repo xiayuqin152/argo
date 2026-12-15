@@ -75,6 +75,51 @@ func TestLoadTaskLimits(t *testing.T) {
 	}
 }
 
+func TestListTasksAfterDrainDependencyOrder(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	// Directory order is the reverse of admission order. The first block
+	// must reach the next task in this drain, before any CLI refresh.
+	now := time.Now()
+	writeTaskFixture(t, TaskMeta{ID: "z-failed", Status: TaskFailed, Created: now.Add(-2 * time.Second)}, "")
+	writeTaskFixture(t, TaskMeta{ID: "b-parent", Status: TaskQueued, After: []string{"z-failed"}, Created: now.Add(-time.Second)}, "")
+	writeTaskFixture(t, TaskMeta{ID: "a-child", Status: TaskQueued, After: []string{"b-parent"}, Created: now}, "")
+
+	tasks, drainErr, listErr := ListTasksAfterDrain()
+	if drainErr != nil || listErr != nil || len(tasks) != 3 || tasks[2].ID != "z-failed" {
+		t.Fatalf("list after drain: %+v, %v, %v", tasks, drainErr, listErr)
+	}
+	for i, id := range []string{"a-child", "b-parent"} {
+		m := tasks[i]
+		if m.ID != id || m.Status != TaskQueued || m.Outcome != OutcomeBlocked || !strings.Contains(m.BlockedReason, tasks[i+1].ID) {
+			t.Fatalf("expected %s blocked by %s, got %+v", id, tasks[i+1].ID, m)
+		}
+	}
+}
+
+func TestListTasksAfterDrainRejectsIncompleteQueue(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "a", Status: TaskQueued, StopRequested: true}, "")
+	dir := writeTaskFixture(t, TaskMeta{ID: "z-broken", Status: TaskDone}, "")
+	path := filepath.Join(dir, "meta.json")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks, drainErr, listErr := ListTasksAfterDrain()
+	if drainErr == nil || !strings.Contains(drainErr.Error(), "z-broken") || listErr == nil || !strings.Contains(listErr.Error(), path) {
+		t.Fatalf("drain error %v, list error %v", drainErr, listErr)
+	}
+	if len(tasks) != 1 || tasks[0].ID != "a" || tasks[0].Status != TaskQueued || mustRead(t, "a").Status != TaskQueued {
+		t.Fatalf("partial scan changed or hid the queued task: %+v", tasks)
+	}
+}
+
 func TestTaskQueueStartsWhenASlotFrees(t *testing.T) {
 	if isolate(t) {
 		return
