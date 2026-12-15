@@ -370,6 +370,14 @@ func TestUpdateBeforeSwitch(t *testing.T) {
 	}); !errors.Is(err, lost) || !sameFile(first.Link, first.Path) {
 		t.Fatalf("lost ACK: %v", err)
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, err := r.install(ctx, func(string) error {
+		cancel()
+		return nil
+	}); !errors.Is(err, context.Canceled) || !sameFile(first.Link, first.Path) {
+		t.Fatalf("canceled at ACK: %v", err)
+	}
 	if _, err := r.install(t.Context(), func(string) error {
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		return nil
@@ -382,12 +390,71 @@ func TestUpdateBeforeSwitch(t *testing.T) {
 	b, _ := json.Marshal(changed)
 	upgraded := make(chan struct{}, 1)
 	guard := new(atomic.Bool)
-	if _, err := updateHandler(123, guard, upgraded)(t.Context(), control.Request{Params: b}); err == nil || guard.Load() || len(upgraded) != 0 {
+	if _, err := updateHandler(supervisorInfo{pid: 123}, guard, upgraded)(t.Context(), control.Request{Params: b}); err == nil || guard.Load() || len(upgraded) != 0 {
 		t.Fatalf("foreign request accepted: %v", err)
 	}
 	newer := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.3", 3, "three")))
 	if _, err := r.install(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "降级") || !sameFile(first.Link, newer.Path) {
 		t.Fatalf("stale request replaced new installation: %v", err)
+	}
+}
+
+func TestUpdateMatchesPinnedState(t *testing.T) {
+	home := setupTestHome(t)
+	alias := filepath.Join(home, "state-alias")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Join(alias, "s"))
+	request, err := inspectUpdateInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinStateHome(); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := inspectUpdateInstance()
+	if err != nil || pinned.Dirs.State == request.Dirs.State || !pinned.matches(request) {
+		t.Fatalf("same state via alias: %+v, %+v, %v", request, pinned, err)
+	}
+	stale := request
+	stale.Start = "stale"
+	if pinned.matches(stale) {
+		t.Fatal("alias hid a changed start token")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(request.Dirs.State, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if pinned.matches(request) {
+		t.Fatal("accepted a different state root at the old path")
+	}
+}
+
+func TestUpdatePublicationFollowsSupervisor(t *testing.T) {
+	for _, tc := range []struct {
+		name, parent, stage string
+		want                supervisorInfo
+	}{
+		{"foreground", "", "", supervisorInfo{}},
+		{"old argo supervisor", "123", "", supervisorInfo{pid: 123}},
+		{"inherited marker", "123", "122", supervisorInfo{pid: 123}},
+		{"staging supervisor", "123", "123", supervisorInfo{pid: 123, stageUpdates: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(supervise.EnvSupervised, tc.parent)
+			t.Setenv(supervise.EnvStageUpdate, tc.stage)
+			if got := supervisedBy(); got != tc.want {
+				t.Fatalf("supervisor = %+v, want %+v", got, tc.want)
+			}
+			for _, key := range []string{supervise.EnvSupervised, supervise.EnvStageUpdate} {
+				if _, ok := os.LookupEnv(key); ok {
+					t.Fatalf("child environment retained %s", key)
+				}
+			}
+		})
 	}
 }
 
@@ -460,6 +527,19 @@ func TestUpdateDoesNotAssumeRestart(t *testing.T) {
 	if err := r.waitUpgrade(ctx, now, exe); err == nil || !strings.Contains(err.Error(), "实例或安装链接") {
 		t.Fatalf("reported success with no verified replacement process: %v", err)
 	}
+	const failure = "回滚失败，旧版本已被清理"
+	for _, e := range []supervise.Event{
+		{Kind: supervise.KindUpgrade, Exe: exe, Time: now, PID: i.PID},
+		{Kind: supervise.KindCrash, Exe: exe, Time: now, Message: failure},
+	} {
+		if err := json.NewEncoder(&records).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	statefiletest.Write(t, supervise.EventsFile(i.superviseDir()), records.Bytes())
+	if err := r.waitUpgrade(ctx, now, exe); err == nil || err.Error() != failure {
+		t.Fatalf("lost the supervisor's startup failure: %v", err)
+	}
 }
 
 func TestUpdateCLIUsageAndTaskCap(t *testing.T) {
@@ -493,14 +573,28 @@ func TestUpdateCLIUsageAndTaskCap(t *testing.T) {
 }
 
 // Run the real supervisor and its child-exit protocol without a listener.
-// Health follows a marker owned by the synthetic old child. The new Argo
-// passes version --json and either fails during handover or exits on serve.
+// Both children publish readiness by file. Only a healthy handover may
+// keep the staged link when the supervisor shuts down.
 func TestUpdateSupervisorRollback(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	for _, refuse := range []bool{false, true} {
-		t.Run(fmt.Sprintf("refuse=%v", refuse), func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exit int
+		want string
+	}{
+		{"healthy", supervise.ExitUpgrade, ""},
+		{"startup failure", supervise.ExitUpgrade, "已回滚"},
+		{"plain rollback", supervise.ExitUpgrade, "已回滚"},
+		{"modified copy", supervise.ExitUpgrade, "sha256 不符"},
+		{"preflight refusal", supervise.ExitUpgrade, "读不了这台机器上现有的状态"},
+		{"ordinary exit", 1, "交接前退出"},
+		{"clean exit", 0, "交接前退出"},
+		{"concurrent install", supervise.ExitUpgrade, "安装已改变"},
+		{"cancel before ready", supervise.ExitUpgrade, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			home := setupTestHome(t)
 			ready := filepath.Join(home, "ready")
 			trigger := filepath.Join(home, "upgrade")
@@ -512,7 +606,7 @@ if [ "$1" = serve ]; then
   rm %q %q
   exit %d
 fi
-`, ready, trigger, trigger, ready, supervise.ExitUpgrade)
+`, ready, trigger, trigger, ready, tc.exit)
 			if err := os.WriteFile(previous, append([]byte(script), statefiletest.Read(t, previous)...), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -520,6 +614,17 @@ fi
 			i, err := inspectUpdateInstance()
 			if err != nil {
 				t.Fatal(err)
+			}
+			rollbackPath := old.Path
+			if tc.name == "plain rollback" {
+				if err := os.Remove(old.Link); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(old.Link, statefiletest.Read(t, previous), 0700); err != nil {
+					t.Fatal(err)
+				}
+				old.Path = old.Link
+				rollbackPath = filepath.Join(i.Layout.Base, "previous-"+old.SHA256[:8], "argo")
 			}
 			log, err := logrotate.Open(filepath.Join(home, "supervise.log"), logrotate.Options{})
 			if err != nil {
@@ -530,17 +635,22 @@ fi
 			done := make(chan error, 1)
 			reports := make(chan supervise.Status, 3)
 			started := time.Now()
+			stopDuringStart := tc.name == "cancel before ready"
 			go func() {
+				defer close(done)
 				done <- supervise.Run(ctx, supervise.Options{
 					Exe: old.Path, Args: []string{"serve"}, StateDir: i.superviseDir(), Link: old.Link, Log: log,
-					Health: func(context.Context, int) error { _, err := os.Stat(ready); return err },
-					Preflight: func(exe, confirm string) error {
-						if refuse {
-							return errors.New("changed state")
+					BackoffMin: 20 * time.Millisecond,
+					Health: func(context.Context, int) error {
+						if stopDuringStart && !sameFile(old.Link, old.Path) {
+							cancel()
 						}
-						return handoverPreflight(exe, confirm)
+						_, err := os.Stat(ready)
+						return err
 					},
-					Report: func(_ context.Context, st supervise.Status) error { reports <- st; return nil },
+					Preflight:      handoverPreflight,
+					BeforeRollback: rollbackPutBack,
+					Report:         func(_ context.Context, st supervise.Status) error { reports <- st; return nil },
 				})
 			}()
 			defer func() {
@@ -560,37 +670,94 @@ fi
 				}
 			}
 			initial := report()
-			target := updateBuild("1.0.2", 2, "bad")
+			target := updateBuild("1.0.2", 2, "candidate")
 			path := updateFile(t, target)
+			if stopDuringStart || tc.name == "healthy" {
+				var mark string
+				if !stopDuringStart {
+					mark = fmt.Sprintf("touch %q; ", ready)
+				}
+				script := "#!/bin/sh\nif [ \"$1\" = serve ]; then " + mark + "exec sleep 30; fi\n"
+				if err := os.WriteFile(path, append([]byte(script), updateScript(t, target)...), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			sha, err := install.FileSHA(path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			req := updateRequest{Instance: i, Binary: path, Target: versionOf(target), SHA256: sha}
-			exe, err := req.install(ctx, nil)
+			req.Instance.PID, req.Instance.Exe = initial.Serve, old.Path
+			wantLink := old.Path
+			exe, err := req.stage(ctx, func(exe string) error {
+				if tc.name == "concurrent install" {
+					// Simulate a link change while waiting for the ACK.
+					wantLink = updateFile(t, updateBuild("1.0.3", 3, "other"))
+					_, err := i.Layout.Switch(wantLink)
+					return err
+				}
+				return handoverPreflight(exe, "")
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := supervise.WriteUpgrade(i.superviseDir(), supervise.Upgrade{Exe: exe, Previous: old.Path, At: time.Now()}); err != nil {
-				t.Fatal(err)
+			if !sameFile(old.Link, wantLink) {
+				t.Fatal("published the candidate before ExitUpgrade")
+			}
+			switch tc.name {
+			case "modified copy":
+				if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "preflight refusal":
+				// A write during drain invalidates the earlier preflight.
+				ws := filepath.Join(i.Dirs.Config, "workspaces.json")
+				newer := statefiletest.WithVersion(t, statefiletest.A2(t, "config/workspaces.json"), 9)
+				statefiletest.Write(t, ws, newer)
+				defer func() {
+					if !bytes.Equal(statefiletest.Read(t, ws), newer) {
+						t.Error("handover refusal changed the newer state")
+					}
+				}()
 			}
 			statefiletest.Write(t, trigger, nil)
-			st := report()
-			if st.Exe != old.Path || st.Serve == initial.Serve || !sameFile(old.Link, old.Path) {
-				t.Fatalf("old service was not restored: %+v", st)
-			}
-			req.Instance.PID = initial.Serve
-			want := "已回滚"
-			if refuse {
-				want = "changed state"
-			}
-			if err := req.waitUpgrade(ctx, started, exe); err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("handover result: %v, want %q", err, want)
-			}
-			if !refuse {
-				if err := i.rejectRolledBack(sha); err == nil {
-					t.Fatal("failed SHA was not blocked")
+			switch tc.name {
+			case "healthy":
+				st := report()
+				if st.Exe != exe || st.Serve == initial.Serve || len(st.Events) != 2 ||
+					st.Events[0].Kind != supervise.KindUpgrade || st.Events[0].PID != initial.Serve ||
+					st.Events[1].Kind != supervise.KindUpgraded || st.Events[1].PID != st.Serve {
+					t.Fatalf("wrong handover: %+v", st)
 				}
+				wantLink = exe
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			case "cancel before ready":
+				if err := <-done; err != nil || ctx.Err() != context.Canceled {
+					t.Fatalf("canceling supervisor: %v, %v", err, ctx.Err())
+				}
+			default:
+				st := report()
+				if tc.name == "plain rollback" {
+					wantLink = rollbackPath
+				}
+				if st.Exe != rollbackPath || st.Serve == initial.Serve {
+					t.Fatalf("old service was not restored: %+v", st)
+				}
+				if err := req.waitUpgrade(ctx, started, exe); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("handover result: %v, want %q", err, tc.want)
+				}
+			}
+			if !sameFile(old.Link, wantLink) || !sameFile(filepath.Join(filepath.Dir(old.Link), "argo-cli"), wantLink) {
+				t.Fatalf("installation no longer resolves to %s", wantLink)
+			}
+			if _, err := os.Stat(supervise.UpgradeFile(i.superviseDir())); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unconsumed handover: %v", err)
+			}
+			if blocked := i.rejectRolledBack(sha) != nil; blocked != (tc.want == "已回滚") {
+				t.Fatalf("candidate SHA blocked=%v", blocked)
 			}
 		})
 	}

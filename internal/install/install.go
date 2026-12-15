@@ -121,8 +121,44 @@ func (l Layout) Install(src, version string) (string, error) {
 // InstallChecked pins the copy to sha. A self-update checks the verified
 // executable and the current installation under the same lock as Switch.
 // savedPlain is the rollback path of a plain-file install, if any.
+// keep names executables a supervisor may need after its child exited.
 // Refusal leaves Link, its aliases and all previous versions untouched.
-func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPlain string) error) (string, error) {
+func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPlain string) error, keep ...string) (string, error) {
+	return l.withVersion(src, version, sha, func(bin string, created bool) error {
+		prev, err := l.switchChecked(bin, created, check)
+		if err != nil {
+			return err
+		}
+		if err := l.EnsureCLI(); err != nil {
+			fmt.Fprintf(os.Stderr, "Argo: argo-cli 链接未安装：%v；可用 %s cli 调用\n", err, l.Link)
+		}
+		if err := l.prune(prev, filepath.Dir(bin), keep...); err != nil {
+			fmt.Fprintf(os.Stderr, "argo: skipping version pruning: %v\n", err)
+		}
+		return nil
+	})
+}
+
+// StageChecked leaves a verified copy for the supervisor without switching
+// links or pruning. Only a directory we created can acquire an ownership
+// reference. publish will fill in its predecessor at the actual switch.
+func (l Layout) StageChecked(src, version, sha string, check func(exe string) error) (string, error) {
+	return l.withVersion(src, version, sha, func(bin string, created bool) error {
+		if !created {
+			return check(bin)
+		}
+		ref := filepath.Join(filepath.Dir(bin), l.rollbackName())
+		if err := os.Symlink(".", ref); err != nil {
+			return err
+		}
+		if err := check(bin); err != nil {
+			return errors.Join(err, os.Remove(ref))
+		}
+		return nil
+	})
+}
+
+func (l Layout) withVersion(src, version, sha string, use func(string, bool) error) (string, error) {
 	name, err := DirName(version, sha)
 	if err != nil {
 		return "", err
@@ -144,29 +180,81 @@ func (l Layout) InstallChecked(src, version, sha string, check func(exe, savedPl
 	if err == nil && !exists {
 		err = copyAtomic(src, bin, sha)
 	}
+	if err == nil {
+		err = use(bin, created)
+		if err != nil && !exists {
+			err = errors.Join(err, os.Remove(bin))
+		}
+	}
 	if err != nil {
 		if created {
-			_ = os.Remove(dir)
+			err = errors.Join(err, os.Remove(dir))
 		}
 		return "", err
-	}
-	prev, err := l.switchChecked(bin, created, check)
-	if err != nil {
-		if !exists {
-			_ = os.Remove(bin)
-		}
-		if created {
-			_ = os.Remove(dir)
-		}
-		return "", err
-	}
-	if err := l.EnsureCLI(); err != nil {
-		fmt.Fprintf(os.Stderr, "Argo: argo-cli 链接未安装：%v；可用 %s cli 调用\n", err, l.Link)
-	}
-	if err := l.prune(prev, dir); err != nil {
-		fmt.Fprintf(os.Stderr, "argo: skipping version pruning: %v\n", err)
 	}
 	return dir, nil
+}
+
+// LinkState identifies the installation checked by serve while it waits
+// for the caller's acknowledgement and drains in-flight requests.
+type LinkState struct {
+	ID     string `json:"id,omitempty"`
+	Target string `json:"target,omitempty"`
+}
+
+func (l Layout) LinkIdentity() (LinkState, error) {
+	info, err := os.Lstat(l.Link)
+	if errors.Is(err, os.ErrNotExist) {
+		return LinkState{}, nil
+	}
+	if err != nil {
+		return LinkState{}, err
+	}
+	id := func(info os.FileInfo) string {
+		st := info.Sys().(*syscall.Stat_t)
+		return fmt.Sprintf("%d:%d:%d:%d", st.Dev, st.Ino, info.Size(), info.ModTime().UnixNano())
+	}
+	state := LinkState{ID: id(info)}
+	if info.Mode()&os.ModeSymlink != 0 {
+		state.Target, err = filepath.EvalSymlinks(l.Link)
+		if err != nil {
+			return LinkState{}, err
+		}
+		target, err := os.Stat(state.Target)
+		if err != nil {
+			return LinkState{}, err
+		}
+		state.ID += "/" + id(target)
+	}
+	return state, nil
+}
+
+// RestoreLink undoes our switch only if a later install has not superseded it.
+// The comparison and rename share the store lock with InstallChecked.
+func (l Layout) RestoreLink(failed, previous string) (bool, error) {
+	unlock, err := l.lockStore()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	target, err := os.Readlink(l.Link)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EINVAL) {
+		return false, nil
+	}
+	if err != nil || target != failed {
+		return false, err
+	}
+	// All rollback targets are resolved images, never the installation link
+	// itself or a redirect that appeared after the switch.
+	info, err := os.Lstat(previous)
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("回滚目标 %s 不是普通文件", previous)
+	}
+	err = symlinkAtomic(previous, l.Link)
+	return err == nil, err
 }
 
 func ensureVersionDir(dir string) (created bool, err error) {

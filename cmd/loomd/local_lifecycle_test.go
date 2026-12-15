@@ -57,7 +57,25 @@ func fakeLoomdBinary(t *testing.T) string {
 
 func startFakeLoomd(t *testing.T, bin string, args ...string) *exec.Cmd {
 	t.Helper()
+	// Hand the lifetime lock to the sleeping process. Only the fixture
+	// child retains the descriptor when this function returns.
+	var lock *os.File
+	var err error
+	if args[0] == "_supervise" {
+		dir, e := paths.State("supervise")
+		if e != nil {
+			t.Fatal(e)
+		}
+		lock, err = supervise.LockIdle(dir)
+	} else {
+		lock, err = lockServePID(syscall.LOCK_EX)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
 	cmd := exec.Command(bin, args...)
+	cmd.ExtraFiles = []*os.File{lock}
 	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -241,6 +259,85 @@ func TestStopGoneLocalAfterReplacement(t *testing.T) {
 	}
 	if got, err := readLocalStatus(); err != nil || got != next {
 		t.Fatalf("stop changed the replacement record: %+v %v", got, err)
+	}
+}
+
+func TestIdleLocksDoNotPublishOldPIDs(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	serve, err := lockPID(fakeLocalPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve.Close()
+	dir, err := superviseDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup, err := supervise.Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.Close()
+
+	unlock, err := lockIdleServe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid, _ := readPID(); pid != 0 || serveRunning() || supervise.Running(dir) != 0 {
+		t.Error("cold start made an expired identity live")
+	}
+	unlock()
+	// An exclusive owner that has yet to publish is different from idle.
+	sup, err = supervise.LockIdle(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sup.Close()
+	if pid := supervise.Running(dir); pid != 0 {
+		t.Fatalf("supervisor still published stale pid %d", pid)
+	}
+	if err := stopCommand(); err == nil {
+		t.Fatal("stop overlooked an unpublished supervisor")
+	}
+}
+
+func TestStopGoneLocalRefusesRedirectedLocks(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	old := exitedLocalStatus(t)
+	for _, name := range []string{"supervise", "supervise/supervisor.pid", "loomd.pid", "loomd.launch.lock"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			if err := writeLocalStatus(old); err != nil {
+				t.Fatal(err)
+			}
+			link, err := paths.State(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			outside := t.TempDir()
+			target := outside
+			if name != "supervise" {
+				target = filepath.Join(outside, "lock")
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			if err := stopCommand(); err == nil {
+				t.Fatal("stop accepted a redirected lock")
+			}
+			if got, err := readLocalStatus(); err != nil || got != old {
+				t.Fatalf("lost the record for retry: %+v %v", got, err)
+			}
+			if files, err := os.ReadDir(outside); err != nil || len(files) != 0 {
+				t.Fatalf("wrote outside state: %v %v", files, err)
+			}
+		})
 	}
 }
 
@@ -476,6 +573,7 @@ func TestLocalRecordUsesRealFlagSemantics(t *testing.T) {
 		t.Fatal("accepted --local=false as local mode")
 	}
 
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	lastWins := startFakeLoomd(t, bin, "serve", "--local", "--port", "1", "--port", strconv.Itoa(port), "--token-file", tokenPath)
 	s = fakeLocalStatus(lastWins, nil, port)
 	if err := verifyLocalServe(s); err != nil {
@@ -488,6 +586,7 @@ func TestLocalRecordUsesRealFlagSemantics(t *testing.T) {
 		t.Fatal("accepted a port other than the parsed last value")
 	}
 
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	afterDash := startFakeLoomd(t, bin, "serve", "--local", "--port", strconv.Itoa(port), "--", "--port", "1")
 	s = fakeLocalStatus(afterDash, nil, port)
 	if err := verifyLocalServe(s); err == nil {

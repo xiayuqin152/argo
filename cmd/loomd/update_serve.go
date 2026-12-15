@@ -5,20 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"loom/internal/binname"
 	"loom/internal/control"
 	"loom/internal/install"
-	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
@@ -41,86 +37,67 @@ func (i updateInstance) superviseDir() string {
 	return filepath.Join(i.Dirs.State, "supervise")
 }
 
-// The usual serveRunning creates loomd.pid. A check must leave even an empty
-// HOME alone, and an unreadable or locked-but-incomplete record is not "off".
-func lockedFields(path string) ([]string, error) {
-	f, err := paths.OpenRegular(path, os.O_RDONLY, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
-	if err == nil {
-		return nil, nil
-	}
-	if !errors.Is(err, syscall.EWOULDBLOCK) {
-		return nil, err
-	}
-	b, err := io.ReadAll(f)
-	if err != nil {
-		return nil, err
-	}
-	fields := strings.Fields(string(b))
-	if len(fields) == 0 {
-		return nil, fmt.Errorf("无法核验已锁定的 %s", path)
-	}
-	return fields, nil
+// Serve pins XDG_STATE_HOME at startup. The CLI may still name that
+// directory through the original alias. Compare every other field exactly.
+func (i updateInstance) matches(request updateInstance) bool {
+	state := request.Dirs.State
+	request.Dirs.State = i.Dirs.State
+	return request == i && (state == i.Dirs.State || sameFile(state, i.Dirs.State))
 }
 
 func inspectUpdateInstance() (updateInstance, error) {
+	return readUpdateInstance(false)
+}
+
+// A read-only check can compare a foreground serve. A switch also needs
+// its live supervisor and a path the supervisor can roll back to.
+func readUpdateInstance(check bool) (updateInstance, error) {
 	var i updateInstance
 	var err error
 	i.Dirs, err = statefile.DefaultDirs()
 	if err != nil {
 		return i, err
 	}
-	serve, err := lockedFields(filepath.Join(i.Dirs.State, "loomd.pid"))
+	rec, err := lockedServe()
 	if err != nil {
 		return i, err
 	}
 	sdir := i.superviseDir()
-	supervisor, err := lockedFields(supervise.PIDFile(sdir))
+	i.Supervisor, err = supervise.RunningPID(sdir)
 	if err != nil {
 		return i, err
 	}
-	if serve == nil && supervisor == nil {
+	if rec.pid == 0 && i.Supervisor == 0 {
 		i.Layout, err = stoppedUpdateLayout()
 		return i, err
 	}
-	if len(serve) != 3 || len(supervisor) != 1 {
+	if rec.pid == 0 || i.Supervisor == 0 && !check {
 		return i, errors.New("argo serve 未受看护或正在重启，拒绝切换版本；请在服务停止后或看护进程就绪后重试")
 	}
-	i.PID, _ = strconv.Atoi(serve[0])
-	port, _ := strconv.Atoi(serve[1])
-	i.Start = serve[2]
-	i.Supervisor, _ = strconv.Atoi(supervisor[0])
-	info, ok := procid.StatMeta(i.PID)
-	if !ok || info.Start != i.Start || i.Supervisor <= 1 || info.PPID != i.Supervisor || port <= 0 || port > 65535 {
-		return i, errors.New("无法核验 argo serve 与看护进程的身份")
-	}
-	rec, err := verifyRecordedLoomdProcess(i.PID, i.Start, readPIDExec(), "serve", port, false)
-	if err != nil {
-		return i, err
+	i.PID, i.Start = rec.pid, rec.start
+	if i.Supervisor != 0 {
+		info, ok := procid.StatMeta(i.PID)
+		if !ok || info.Start != i.Start || i.Supervisor <= 1 || info.PPID != i.Supervisor {
+			return i, errors.New("无法核验 argo serve 与看护进程的身份")
+		}
+		i.SupervisorStart = procid.Start(i.Supervisor)
+		if err := verifySupervisorPID(i.Supervisor, sdir); err != nil {
+			// A 1.0.9 supervisor lacks the separate identity files. It must
+			// still be this serve's live parent and hold the supervisor lock.
+			if !errors.Is(err, errSupervisorUnrecorded) || !legacySupervised(rec.link) || i.SupervisorStart == "" ||
+				!isLoomdSubcommand(i.Supervisor, "_supervise") || !ownsPIDLock(i.Supervisor, i.SupervisorStart, "_supervise") {
+				return i, err
+			}
+		}
 	}
 	i.Exe = procid.ImagePath(i.PID)
-	if !sameFile(i.Exe, fmt.Sprintf("/proc/%d/exe", i.PID)) {
+	if !check && !sameFile(i.Exe, serveImage(i.PID)) {
 		return i, errors.New("运行中的 Argo 可执行文件已被替换，无法安全回滚")
-	}
-	i.SupervisorStart = procid.Start(i.Supervisor)
-	if err := verifySupervisorPID(i.Supervisor, sdir); err != nil {
-		// A 1.0.9 supervisor lacks the separate identity files. It must
-		// still be this serve's live parent and hold the supervisor lock.
-		if !errors.Is(err, errSupervisorUnrecorded) || !legacySupervised(rec.link) || i.SupervisorStart == "" || !isLoomdSubcommand(i.Supervisor, "_supervise") {
-			return i, err
-		}
 	}
 	if rec.link != "" && !filepath.IsAbs(rec.link) {
 		cwd := procid.Cwd(i.PID)
 		if cwd == "" || procid.Start(i.PID) != i.Start {
-			return i, errors.New("无法解析看护进程的 --link")
+			return i, errors.New("无法解析 argo serve 的 --link")
 		}
 		rec.link = filepath.Join(cwd, rec.link)
 	}
@@ -172,7 +149,7 @@ const updateMethod = "supervise.update"
 
 // Registered only on the same-uid control socket. ControlGate applies the
 // same caller and task restrictions as for other privileged local methods.
-func updateHandler(supervisor int, updating *atomic.Bool, upgraded chan<- struct{}) control.Handler {
+func updateHandler(parent supervisorInfo, updating *atomic.Bool, upgraded chan<- struct{}) control.Handler {
 	return func(ctx context.Context, req control.Request) (any, error) {
 		var r updateRequest
 		if err := json.Unmarshal(req.Params, &r); err != nil {
@@ -182,12 +159,14 @@ func updateHandler(supervisor int, updating *atomic.Bool, upgraded chan<- struct
 		if err != nil {
 			return nil, err
 		}
-		if i != r.Instance || i.PID != os.Getpid() || i.Supervisor != supervisor || supervisor != os.Getppid() {
+		if !i.matches(r.Instance) || i.PID != os.Getpid() || i.Supervisor != parent.pid || parent.pid != os.Getppid() {
 			return nil, errors.New("更新请求与当前受看护的 Argo 实例不符")
 		}
 		if !updating.CompareAndSwap(false, true) {
 			return nil, errors.New("另一个升级正在进行")
 		}
+		r.Instance = i // write the handover under serve's pinned root
+		r.stageUpdates = parent.stageUpdates
 		_, err = r.install(ctx, func(exe string) error {
 			// Emit waits for CallStream to acknowledge the selected path.
 			// A disconnected caller cannot leave a switched link behind.
@@ -247,7 +226,13 @@ func (r updateRequest) waitUpgrade(ctx context.Context, started time.Time, exe s
 		var handed bool
 		var healthy int
 		for _, e := range events {
-			if e.Time.Before(started) || e.Exe != exe {
+			if e.Time.Before(started) {
+				continue
+			}
+			if e.Kind == supervise.KindCrash && e.PID == r.Instance.PID {
+				return fmt.Errorf("原 Argo 服务在完成升级交接前退出：%s", e.Message)
+			}
+			if e.Exe != exe {
 				continue
 			}
 			switch e.Kind {
@@ -260,6 +245,12 @@ func (r updateRequest) waitUpgrade(ctx context.Context, started time.Time, exe s
 				}
 			case supervise.KindRollback:
 				if handed {
+					return errors.New(e.Message)
+				}
+			case supervise.KindCrash:
+				// If rollback was impossible the supervisor retries the
+				// candidate as a normal restart, with no upgraded event.
+				if handed && healthy == 0 {
 					return errors.New(e.Message)
 				}
 			case supervise.KindUpgraded:

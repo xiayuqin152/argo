@@ -129,7 +129,7 @@ func (l Layout) publish(target, previous string, created bool) error {
 
 // prune is only called while Install holds the store lock. previous is captured
 // BEFORE switching the link; the new link alone cannot authorise deletion.
-func (l Layout) prune(previous, current string) error {
+func (l Layout) prune(previous, current string, keep ...string) error {
 	if previous == "" {
 		return errors.New("previous Link did not point to an existing version in Base")
 	}
@@ -142,6 +142,9 @@ func (l Layout) prune(previous, current string) error {
 		return err
 	}
 	protected := map[string]bool{previous: true, filepath.Join(base, filepath.Base(current)): true}
+	for _, exe := range keep {
+		protected[l.versionDir(exe)] = true
+	}
 	// These known names may predate the store's per-link references.
 	links := []string{def.Link, def.LegacyLink(), def.macRuntimeLink(), filepath.Join(filepath.Dir(l.Link), "argo-cli")}
 	if mac {

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"loom/internal/auth"
 	"loom/internal/binname"
@@ -245,10 +247,11 @@ const (
 	legacyUnitName   = binname.Legacy + ".service"
 	cronMarker       = "# argo-autostart"
 	legacyCronMarker = "# loom-autostart"
-	safePathPat      = `^[A-Za-z0-9/._+ -]+$`
 )
 
-var safePath = regexp.MustCompile(safePathPat)
+// Limit ASCII to characters literal in both ExecStart and cron. Even a
+// quoted '%' has special meaning. Allow non-ASCII beyond the C1 controls.
+var autostartPath = regexp.MustCompile(`^/([-\w/.+ ]|[^\x00-\x9f])+$`)
 
 func autostartExe() (string, error) {
 	home, err := os.UserHomeDir()
@@ -261,8 +264,8 @@ func autostartExe() (string, error) {
 			return "", err
 		}
 	}
-	if !safePath.MatchString(exe) {
-		return "", fmt.Errorf("argo 路径 %q 含有不支持的字符，无法写入自启动配置", exe)
+	if !utf8.ValidString(exe) || !autostartPath.MatchString(exe) {
+		return "", fmt.Errorf("argo 路径 %q 不是绝对路径或含有不支持的字符，无法写入自启动配置", exe)
 	}
 	return exe, nil
 }
@@ -354,10 +357,9 @@ func autostartEnable(out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// The path allowlist excludes characters that need escaping in either
-	// systemd's ExecStart syntax or the shell that cron uses.
-	if strings.Contains(exe, " ") {
-		exe = strconv.Quote(exe)
+	// Preserve the path bytes. The shell would take Go's Unicode escapes literally.
+	if strings.ContainsFunc(exe, unicode.IsSpace) {
+		exe = `"` + exe + `"`
 	}
 	if systemdUsable() {
 		path, err := unitPath()
@@ -410,11 +412,9 @@ WantedBy=default.target
 	return retireLegacyAutostart(out)
 }
 
-// removeUnit stops, disables and deletes one user unit; false when there was
-// no such file. Stopping is safe for this unit (KillMode=process, see above);
-// without it systemctl would keep listing the deleted unit as active until
-// the next login.
-func removeUnit(name string) (bool, error) {
+// removeUnit disables and deletes one user unit. Only an explicit disable
+// stops it. Migrating a legacy unit must leave a foreground serve running.
+func removeUnit(name string, stop bool) (bool, error) {
 	path, err := unitFile(name)
 	if err != nil {
 		return false, err
@@ -424,7 +424,9 @@ func removeUnit(name string) (bool, error) {
 	}
 	_, haveSystemctl := exec.LookPath("systemctl")
 	if haveSystemctl == nil {
-		runQuiet("systemctl", "--user", "stop", name)
+		if stop {
+			runQuiet("systemctl", "--user", "stop", name)
+		}
 		runQuiet("systemctl", "--user", "disable", name)
 	}
 	if err := os.Remove(path); err != nil {
@@ -474,10 +476,10 @@ func dropCrontabLines(markers ...string) (bool, error) {
 // argo entry is in place, so a failure here never leaves the machine without
 // autostart.
 func retireLegacyAutostart(out io.Writer) error {
-	if removed, err := removeUnit(legacyUnitName); err != nil {
+	if removed, err := removeUnit(legacyUnitName, false); err != nil {
 		return err
 	} else if removed {
-		fmt.Fprintf(out, "已移除旧的自启动服务 %s\n", legacyUnitName)
+		fmt.Fprintf(out, "已移除旧的自启动配置 %s\n", legacyUnitName)
 	}
 	if dropped, err := dropCrontabLines(legacyCronMarker); err != nil {
 		return err
@@ -490,7 +492,7 @@ func retireLegacyAutostart(out io.Writer) error {
 func autostartDisable(out io.Writer) error {
 	removed := false
 	for _, name := range []string{unitName, legacyUnitName} {
-		gone, err := removeUnit(name)
+		gone, err := removeUnit(name, true)
 		if err != nil {
 			return err
 		}

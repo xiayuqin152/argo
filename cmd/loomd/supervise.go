@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
-	"time"
 
 	"loom/internal/auth"
 	"loom/internal/binname"
@@ -27,21 +26,24 @@ import (
 // superviseDir is the supervisor's state: supervisor.pid, upgrade.json,
 // events.jsonl.
 func superviseDir() (string, error) {
-	dir, err := paths.StateDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "supervise"), nil
+	return identityPath("supervise")
 }
 
-// supervisedBy is the pid of the supervisor that started this serve, read
-// from (and removed from) the environment at serve's start, so ptyd and the
-// terminals do not inherit it.
-func supervisedBy() int {
+type supervisorInfo struct {
+	pid          int
+	stageUpdates bool
+}
+
+// Consume the parent's handover protocol before starting ptyd or terminals.
+// Older supervisors, including those already using the argo link, expect
+// serve to publish the new installation itself.
+func supervisedBy() supervisorInfo {
 	v := os.Getenv(supervise.EnvSupervised)
+	stage := os.Getenv(supervise.EnvStageUpdate)
 	os.Unsetenv(supervise.EnvSupervised)
+	os.Unsetenv(supervise.EnvStageUpdate)
 	pid, _ := strconv.Atoi(v)
-	return pid
+	return supervisorInfo{pid: pid, stageUpdates: pid > 0 && stage == v}
 }
 
 // loomdLog is loomd.log's rotation (10 MiB × 3); serve and its supervisor
@@ -61,6 +63,9 @@ func superviseCommand(args []string) error {
 	}
 	if v.tokenFile == "" {
 		return usageError(errors.New("usage: argo _supervise --port N --token-file FILE [--local] [--link PATH] [--upgrade-grace 30s]"))
+	}
+	if err := pinStateHome(); err != nil {
+		return err
 	}
 	token, err := auth.LoadToken(v.tokenFile)
 	if err != nil {
@@ -168,20 +173,6 @@ func supervisorHealth(v superviseFlagValues, token string) func(context.Context,
 		}
 		return nil
 	}
-}
-
-func prepareUpgrade(exe, prev string) error {
-	dir, err := superviseDir()
-	if err != nil {
-		return err
-	}
-	if prev != "" && filepath.Clean(prev) == filepath.Clean(exe) {
-		prev = ""
-	}
-	if err := supervise.WriteUpgrade(dir, supervise.Upgrade{Exe: exe, Previous: prev, At: time.Now().UTC()}); err != nil {
-		return fmt.Errorf("记录升级失败：%w", err)
-	}
-	return nil
 }
 
 const logsHelp = `usage: argo logs [-f] [-n 200] [--component argo|ptyd|vscode|supervise]

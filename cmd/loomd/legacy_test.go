@@ -274,10 +274,10 @@ func TestFinishInstallRemovesTheOldLinkAndMovesSystemdAutostart(t *testing.T) {
 		t.Fatalf("argo.service: %v\n%s", err, unit)
 	}
 	calls := m.systemctlCalls()
-	for _, want := range []string{"systemctl --user enable argo.service", "systemctl --user stop loomd.service", "systemctl --user disable loomd.service"} {
-		if !strings.Contains(calls, want) {
-			t.Fatalf("systemctl calls lack %q:\n%s", want, calls)
-		}
+	enable := strings.Index(calls, "systemctl --user enable argo.service")
+	disable := strings.Index(calls, "systemctl --user disable loomd.service")
+	if enable < 0 || disable < enable || strings.Contains(calls, "systemctl --user stop ") {
+		t.Fatalf("want new autostart before retiring the old one, without stopping it:\n%s", calls)
 	}
 	if !strings.Contains(out.String(), "已移除旧的 "+m.layout.LegacyLink()) {
 		t.Fatalf("output: %s", out.String())
@@ -674,6 +674,9 @@ func TestAutostartDisableRemovesBothNames(t *testing.T) {
 	}
 	if exists(m.unit) || exists(m.argoUnit) {
 		t.Fatal("a unit survived disable")
+	}
+	if calls := m.systemctlCalls(); !strings.Contains(calls, "stop argo.service") || !strings.Contains(calls, "stop loomd.service") {
+		t.Fatalf("explicit disable did not stop both units:\n%s", calls)
 	}
 	if tab := m.crontab(); tab != "0 3 * * * backup.sh\n" {
 		t.Fatalf("crontab after disable: %q", tab)

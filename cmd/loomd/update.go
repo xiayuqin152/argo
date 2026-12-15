@@ -96,7 +96,7 @@ func updateArgo(ctx context.Context, binary string, check bool) (updateResult, e
 			return result, err
 		}
 	}
-	instance, err := inspectUpdateInstance()
+	instance, err := readUpdateInstance(check)
 	if err != nil {
 		return result, err
 	}
@@ -286,14 +286,23 @@ func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
 		}
 		current = installed
 	}
-	if i.PID != 0 && !sameFile(link, i.Exe) {
-		running, err := installedVersion(i.Exe)
-		if err != nil {
-			return current, err
-		}
-		return running, running.allow(next)
+	if i.PID == 0 {
+		return current, nil
 	}
-	return current, nil
+	// Fetching the manifest can outlive serve. Check its start token before
+	// using the PID again. Exe is the rollback path, which may now differ.
+	if processGone(i.PID, i.Start) {
+		return current, errors.New("Argo 服务实例已改变，请重新检查")
+	}
+	image := serveImage(i.PID)
+	if sameFile(link, image) {
+		return current, nil
+	}
+	running, err := installedVersion(image)
+	if err != nil {
+		return current, err
+	}
+	return running, running.allow(next)
 }
 
 func installedVersion(path string) (updateVersion, error) {
@@ -315,6 +324,8 @@ type updateRequest struct {
 	Binary   string
 	Target   updateVersion
 	SHA256   string
+
+	stageUpdates bool // set by serve from its parent, never by the requesting CLI
 }
 
 // Recheck the actual copy and the version floor under the store lock. A
@@ -323,9 +334,9 @@ func (r updateRequest) install(ctx context.Context, acknowledge func(string) err
 	if err := validateUpdateFile(r.Binary); err != nil {
 		return "", err
 	}
-	prepared := false
-	dir, err := r.Instance.Layout.InstallChecked(r.Binary, r.Target.Version, r.SHA256, func(exe, savedPlain string) error {
-		if err := r.Instance.rejectRolledBack(r.SHA256); err != nil {
+	i := r.Instance
+	check := func(exe string) error {
+		if err := i.rejectRolledBack(r.SHA256); err != nil {
 			return err
 		}
 		t, err := probeUpdate(exe)
@@ -335,7 +346,7 @@ func (r updateRequest) install(ctx context.Context, acknowledge func(string) err
 		if versionOf(t) != r.Target {
 			return errors.New("安装文件与预检的 Argo 版本、build 或 commit 不符")
 		}
-		current, err := r.Instance.compare(r.Target)
+		current, err := i.compare(r.Target)
 		if err != nil {
 			return err
 		}
@@ -354,17 +365,25 @@ func (r updateRequest) install(ctx context.Context, acknowledge func(string) err
 		if err != nil {
 			return err
 		}
-		if instance != r.Instance {
+		if instance != i {
 			return errors.New("Argo 服务实例已改变，未切换版本")
 		}
-		if err := ctx.Err(); err != nil || instance.PID == 0 {
+		return ctx.Err()
+	}
+	// Only a parent that understands PendingUpdate can publish on ExitUpgrade.
+	if r.stageUpdates {
+		return r.stage(ctx, check)
+	}
+	prepared := false
+	dir, err := i.Layout.InstallChecked(r.Binary, r.Target.Version, r.SHA256, func(exe, savedPlain string) error {
+		if err := check(exe); err != nil || i.PID == 0 {
 			return err
 		}
-		prev := instance.Exe
-		if savedPlain != "" && sameFile(prev, instance.Layout.Link) {
+		prev := i.Exe
+		if savedPlain != "" && sameFile(prev, i.Layout.Link) {
 			prev = savedPlain
 		}
-		if err := prepareUpgrade(exe, prev); err != nil {
+		if err := i.prepareUpgrade(exe, prev, nil); err != nil {
 			return err
 		}
 		prepared = true
@@ -372,9 +391,46 @@ func (r updateRequest) install(ctx context.Context, acknowledge func(string) err
 	})
 	if err != nil {
 		if prepared {
-			err = errors.Join(err, os.Remove(supervise.UpgradeFile(r.Instance.superviseDir())))
+			err = errors.Join(err, os.Remove(supervise.UpgradeFile(i.superviseDir())))
 		}
 		return "", err
 	}
 	return filepath.Join(dir, binname.Name), nil
+}
+
+func (r updateRequest) stage(ctx context.Context, check func(string) error) (string, error) {
+	i := r.Instance
+	dir, err := i.Layout.StageChecked(r.Binary, r.Target.Version, r.SHA256, func(exe string) error {
+		// Remember the installation we check, before waiting for the CLI's ACK.
+		link, err := i.Layout.LinkIdentity()
+		if err != nil {
+			return err
+		}
+		if err := check(exe); err != nil {
+			return err
+		}
+		p := &supervise.PendingUpdate{PID: i.PID, Version: r.Target.Version, SHA256: r.SHA256, Link: link}
+		if err := i.prepareUpgrade(exe, i.Exe, p); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, os.Remove(supervise.UpgradeFile(i.superviseDir())))
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, binname.Name), nil
+}
+
+func (i updateInstance) prepareUpgrade(exe, prev string, pending *supervise.PendingUpdate) error {
+	if prev != "" && filepath.Clean(prev) == filepath.Clean(exe) {
+		prev = ""
+	}
+	u := supervise.Upgrade{Exe: exe, Previous: prev, At: time.Now().UTC(), Pending: pending}
+	if err := supervise.WriteUpgrade(i.superviseDir(), u); err != nil {
+		return fmt.Errorf("记录升级失败：%w", err)
+	}
+	return nil
 }

@@ -24,6 +24,7 @@ import (
 	"loom/internal/binname"
 	"loom/internal/control"
 	"loom/internal/diag"
+	"loom/internal/hostenv"
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/paths"
@@ -50,6 +51,22 @@ type serveOptions struct {
 	link string
 }
 
+// Resolve the state home once, before choosing the token and starting any
+// children. Restarts and deferred cleanup must stay with the PID lock even
+// if an XDG or HOME symlink is retargeted.
+func pinStateHome() error {
+	dir, err := paths.State("")
+	if err != nil {
+		return err
+	}
+	base := filepath.Dir(dir)
+	real, err := filepath.EvalSymlinks(base)
+	if err != nil || real == base {
+		return err
+	}
+	return os.Setenv("XDG_STATE_HOME", real)
+}
+
 func parseServe(args []string) (serveOptions, error) {
 	v, err := parseServeFlags("argo serve", args)
 	if err != nil {
@@ -61,6 +78,9 @@ func parseServe(args []string) (serveOptions, error) {
 	o := serveOptions{port: v.port, daemon: v.daemon, tokenFile: v.tokenFile, local: v.local, link: v.link}
 	if o.port < 1 || o.port > 65535 {
 		return o, usageError(fmt.Errorf("invalid port %d", o.port))
+	}
+	if err := pinStateHome(); err != nil {
+		return o, err
 	}
 	if o.tokenFile == "" {
 		path, err := defaultTokenPath()
@@ -87,9 +107,6 @@ func serveCommand(args []string) error {
 		}
 		return err
 	}
-	if _, err := paths.State(""); err != nil {
-		return err
-	}
 	token, err := auth.LoadToken(o.tokenFile)
 	if err != nil {
 		return err
@@ -107,37 +124,41 @@ func serveCommand(args []string) error {
 
 // pidFile is held (flock) by the running serve for its whole life and names
 // its pid, port and kernel start token.
-func pidFile() (string, error) { return paths.State("loomd.pid") }
+func pidFile() (string, error) { return identityPath("loomd.pid") }
 
-func lockServeFile(path string, flags int) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+// Identity reads do not create state. Writers create and check the private
+// directory on the same descriptor they use to open the file.
+func identityPath(name string) (string, error) {
+	dir, err := paths.StateDir()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if err := syscall.Flock(int(f.Fd()), flags); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return filepath.Join(dir, name), nil
 }
 
 func lockLaunch() (*os.File, error) {
-	path, err := paths.State("loomd.launch.lock")
+	// Stop may wait here while a launcher still owns the original root.
+	if err := pinStateHome(); err != nil {
+		return nil, err
+	}
+	path, err := identityPath("loomd.launch.lock")
 	if err != nil {
 		return nil, err
 	}
-	return lockServeFile(path, syscall.LOCK_EX)
+	return paths.LockFile(path, syscall.LOCK_EX)
 }
 
-// lockServePID takes the pid lock without waiting or changing the record.
-func lockServePID() (*os.File, error) {
+func lockServePID(how int) (*os.File, error) {
 	path, err := pidFile()
 	if err != nil {
 		return nil, err
 	}
-	f, err := lockServeFile(path, syscall.LOCK_EX|syscall.LOCK_NB)
+	f, err := paths.LockFile(path, how|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		pid, p := readPID()
+		if pid == 0 {
+			return nil, errors.New("argo serve 状态正在变更，请稍后重试")
+		}
 		return nil, fmt.Errorf("argo serve 已在运行（pid %d，端口 %d）", pid, p)
 	}
 	return f, err
@@ -145,36 +166,34 @@ func lockServePID() (*os.File, error) {
 
 // lockPID publishes this serve's identity while holding the pid lock.
 func lockPID(port int) (*os.File, error) {
-	f, err := lockServePID()
+	f, err := lockServePID(syscall.LOCK_EX)
 	if err != nil {
 		return nil, err
 	}
-	if err := f.Truncate(0); err != nil {
+	// The executable can contain spaces. Keep it separate and publish
+	// the PID only after its executable record is ready.
+	pid := os.Getpid()
+	start, exe := procid.Start(pid), procid.Executable(pid)
+	if start == "" || exe == "" {
+		f.Close()
+		return nil, errors.New("无法读取 serve 进程身份")
+	}
+	if err = f.Truncate(0); err == nil {
+		err = paths.WriteIdentity(filepath.Join(filepath.Dir(f.Name()), "loomd.exec"), []byte(exe+"\n"))
+	}
+	if err == nil {
+		_, err = fmt.Fprintln(f, pid, port, start)
+	}
+	if err != nil {
 		f.Close()
 		return nil, err
-	}
-	if _, err := f.WriteAt([]byte(fmt.Sprintf("%d %d %s\n", os.Getpid(), port, procid.Start(os.Getpid()))), 0); err != nil {
-		f.Close()
-		return nil, err
-	}
-	// The executable path is a separate file so paths containing spaces do
-	// not have to be tokenized out of the pid line.
-	if exec := procid.Executable(os.Getpid()); exec != "" {
-		if p, err := paths.State("loomd.exec"); err == nil {
-			_ = os.WriteFile(p, []byte(exec+"\n"), 0600)
-		}
 	}
 	return f, nil
 }
 
 // readPID returns the pid and port recorded in the pid file.
 func readPID() (int, int) {
-	fields := readPIDFields()
-	if len(fields) != 3 {
-		return 0, 0
-	}
-	pid, _ := strconv.Atoi(fields[0])
-	port, _ := strconv.Atoi(fields[1])
+	pid, port, _, _ := readServeRecord()
 	return pid, port
 }
 
@@ -182,36 +201,40 @@ func readPID() (int, int) {
 // files have only pid and port; "" means the record is incomplete and the
 // caller must fail closed.
 func readPIDStart() string {
-	fields := readPIDFields()
-	if len(fields) < 3 {
-		return ""
-	}
-	return fields[2]
+	_, _, start, _ := readServeRecord()
+	return start
 }
 
 // readPIDExec returns the kernel executable path recorded by a current serve.
 func readPIDExec() string {
-	dir, err := paths.StateDir()
+	path, err := identityPath("loomd.exec")
 	if err != nil {
 		return ""
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "loomd.exec"))
+	b, err := paths.ReadIdentity(path)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
 }
 
-func readPIDFields() []string {
+func readServeRecord() (int, int, string, error) {
 	path, err := pidFile()
 	if err != nil {
-		return nil
+		return 0, 0, "", err
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil
+	fields, err := paths.LockedFields(path)
+	if err != nil || fields == nil {
+		return 0, 0, "", err
 	}
-	return strings.Fields(string(b))
+	if len(fields) == 3 {
+		pid, pErr := strconv.Atoi(fields[0])
+		port, portErr := strconv.Atoi(fields[1])
+		if pErr == nil && portErr == nil && pid > 0 && port > 0 && port <= 65535 {
+			return pid, port, fields[2], nil
+		}
+	}
+	return 0, 0, "", errors.New("serve 身份记录不完整，无法核验 argo serve 与看护进程的身份")
 }
 
 // serveRunning reports whether a serve holds the pid lock.
@@ -220,16 +243,12 @@ func serveRunning() bool {
 	if err != nil {
 		return false
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
-	if err != nil {
+	f, err := paths.OpenLocked(path)
+	if err != nil || f == nil {
 		return false
 	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return true
-	}
-	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return false
+	f.Close()
+	return true
 }
 
 func ptydClient(exe string) (*ptyd.Client, error) {
@@ -244,7 +263,8 @@ func ptydClient(exe string) (*ptyd.Client, error) {
 	return &ptyd.Client{Socket: socket, Spawn: func() error { return ptyd.SpawnDaemon(exe, logPath) }}, nil
 }
 
-func serve(o serveOptions, token string, supervisor int) error {
+func serve(o serveOptions, token string, parent supervisorInfo) error {
+	supervisor := parent.pid
 	if supervisor != 0 {
 		// Started by the supervisor with loomd.log as stdout/stderr: keep
 		// writing it with rotation, panics included.
@@ -322,6 +342,11 @@ func serve(o serveOptions, token string, supervisor int) error {
 			return err
 		}
 	}
+	// Only the process holding the PID lock and the listener owns the
+	// opener. Extensions can start in newFeatures and inherit BROWSER.
+	if err := setBrowser(callExe); err != nil {
+		fmt.Fprintln(os.Stderr, "argo: BROWSER 未设置：", err)
+	}
 	feats, err := newFeatures(store, token, callExe, supervise.NewService(sdir, supervisor))
 	if err != nil {
 		return err
@@ -369,7 +394,7 @@ func serve(o serveOptions, token string, supervisor int) error {
 		defer gw.Close()
 	}
 	if runtime.GOOS == "linux" && supervisor != 0 {
-		feats.control.Handle(updateMethod, updateHandler(supervisor, &feats.updating, upgraded))
+		feats.control.Handle(updateMethod, updateHandler(parent, &feats.updating, upgraded))
 	}
 	// Publish the control socket after the mode's handlers are registered, so
 	// a pairing call cannot reach a remote daemon before its gateway is ready.
@@ -405,9 +430,21 @@ func serve(o serveOptions, token string, supervisor int) error {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
-	return runHTTPServer(srv, ln, 2*time.Second, feats.ext.WaitReady, func() {
+	return runHTTPServer(srv, ln, supervise.ServeDrainGrace, feats.ext.WaitReady, func() {
 		fmt.Printf("%s argo %s pid %d on http://127.0.0.1:%d (token in %s)\n", time.Now().Format(time.RFC3339), server.Version, os.Getpid(), o.port, o.tokenFile)
 	}, signals, upgraded)
+}
+
+func setBrowser(callExe string) error {
+	dir, err := paths.StateDir()
+	if err != nil {
+		return err
+	}
+	path, err := hostenv.WriteBrowser(filepath.Join(dir, "bin"), callExe)
+	if err != nil {
+		return err
+	}
+	return os.Setenv("BROWSER", path)
 }
 
 var errRestartServe = errors.New("hand over to supervisor")
@@ -496,6 +533,15 @@ func probeContext(ctx context.Context, port int, token string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+// A listener on the requested port may belong to a different installation.
+func probeServe(port int, token string) int {
+	live, err := lockedServe()
+	if err == nil && live.pid != 0 && !live.local && live.port == port && probe(port, token) {
+		return live.pid
+	}
+	return 0
+}
+
 // startDaemon starts serve's supervisor detached (setsid, output to
 // loomd.log) and waits until serve answers, so `ssh host loomd serve
 // --daemon` returns promptly and the daemon outlives the SSH session. The
@@ -505,7 +551,7 @@ func startDaemon(o serveOptions, token string) error {
 	if o.local {
 		return startLocalDaemon(o, token)
 	}
-	if probe(o.port, token) {
+	if probeServe(o.port, token) > 0 {
 		return nil
 	}
 	lf, err := lockLaunch()
@@ -513,20 +559,17 @@ func startDaemon(o serveOptions, token string) error {
 		return err
 	}
 	defer lf.Close()
-	if probe(o.port, token) {
+	if probeServe(o.port, token) > 0 {
 		return nil // another launcher won the race
 	}
-	if serveRunning() {
-		pid, port := readPID()
-		return fmt.Errorf("argo serve 已在运行（pid %d，端口 %d）但端口 %d 没有响应；先 argo stop", pid, port, o.port)
-	}
-	sdir, err := superviseDir()
-	if err != nil {
+	if _, err := prepareLocalStart(o.port, nil); err != nil {
 		return err
 	}
-	if pid := supervise.Running(sdir); pid > 0 {
-		return fmt.Errorf("Argo 看护进程（pid %d）在运行但 serve 没有在端口 %d 响应；查看 argo logs，或先 argo stop", pid, o.port)
-	}
+	return spawnSupervisor(o, token)
+}
+
+// Both modes keep the launch lock through the first verified health check.
+func spawnSupervisor(o serveOptions, token string) error {
 	exe, err := paths.Executable()
 	if err != nil {
 		return err
@@ -546,6 +589,11 @@ func startDaemon(o serveOptions, token string) error {
 	}
 	defer devnull.Close()
 	superviseArgs := []string{"_supervise", "--port", strconv.Itoa(o.port), "--token-file", o.tokenFile}
+	name := "argo serve"
+	if o.local {
+		superviseArgs = append(superviseArgs, "--local")
+		name = "本地 Argo"
+	}
 	if o.link != "" {
 		superviseArgs = append(superviseArgs, "--link", o.link)
 	}
@@ -569,16 +617,26 @@ func startDaemon(o serveOptions, token string) error {
 	for {
 		select {
 		case err := <-exited:
-			return fmt.Errorf("argo serve 启动失败（%v）：%s", err, logTail(logPath))
+			return fmt.Errorf("%s 启动失败（%v）：%s", name, err, logTail(logPath))
 		case <-timer.C:
 		}
 		select {
 		case err := <-exited:
-			return fmt.Errorf("argo serve 启动失败（%v）：%s", err, logTail(logPath))
+			return fmt.Errorf("%s 启动失败（%v）：%s", name, err, logTail(logPath))
 		default:
 		}
-		if probe(o.port, token) {
-			pid, _ := readPID()
+		if o.local {
+			if s, err := readLocalStatus(); err == nil {
+				if verr := verifyLocalForStart(s, o.port); verr == nil {
+					if probe(o.port, token) {
+						fmt.Printf("argo serve 已在后台运行（本地模式，pid %d，端口 %d，看护进程 pid %d）\n", s.PID, s.Port, s.Supervisor)
+						return nil
+					}
+				} else if !goneForLocalStart(verr) {
+					return fmt.Errorf("本地 Argo 已启动但状态身份无法验证：%w", verr)
+				}
+			}
+		} else if pid := probeServe(o.port, token); pid > 0 {
 			fmt.Printf("argo serve 已在后台运行（pid %d，端口 %d，看护进程 pid %d）\n", pid, o.port, cmd.Process.Pid)
 			return nil
 		}
@@ -591,6 +649,9 @@ func startDaemon(o serveOptions, token string) error {
 			wait = rem
 		}
 		timer.Reset(wait)
+	}
+	if o.local {
+		return fmt.Errorf("本地 Argo（看护进程 pid %d）20 秒内没有通过验证；查看 argo logs", cmd.Process.Pid)
 	}
 	return fmt.Errorf("argo serve（看护进程 pid %d）20 秒内没有响应；查看 argo logs", cmd.Process.Pid)
 }
@@ -660,16 +721,40 @@ func supervisorNextStep(pid int, err error) string {
 		"（serve 随之退出，终端在 ptyd 里继续运行），再执行 argo serve --daemon 由新版接管；详见 README「旧版看护进程」", pid, pid, pid)
 }
 
-// verifyServePID is the equivalent check for a directly started serve.
-func verifyServePID(pid, port int) error {
-	start, exec := readPIDStart(), readPIDExec()
-	if start == "" || exec == "" {
-		return errors.New("serve 身份记录不完整")
+type liveServe struct {
+	pid   int
+	start string
+	recordedFlags
+}
+
+// Read the locked record once. Status, restart and update must agree on
+// the process that owns this state directory before using its port or image.
+func lockedServe() (liveServe, error) {
+	pid, port, start, err := readServeRecord()
+	if err != nil || pid == 0 {
+		return liveServe{}, err
 	}
-	return verifyLoomdProcess(pid, start, exec, "serve", port, false)
+	rec, err := verifyRecordedLoomdProcess(pid, start, readPIDExec(), "serve", port, false)
+	if err != nil {
+		return liveServe{}, err
+	}
+	return liveServe{pid: pid, start: start, recordedFlags: rec}, nil
+}
+
+// On Linux the kernel still names the running inode after a link switch.
+func serveImage(pid int) string {
+	if runtime.GOOS == "linux" {
+		return fmt.Sprintf("/proc/%d/exe", pid)
+	}
+	return procid.ImagePath(pid)
 }
 
 func stopCommand() error {
+	launch, err := lockLaunch()
+	if err != nil {
+		return err
+	}
+	defer launch.Close()
 	if s, err := readLocalStatus(); err == nil {
 		return stopLocal(s)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -679,15 +764,19 @@ func stopCommand() error {
 	if err != nil {
 		return err
 	}
-	if sup := supervise.Running(sdir); sup > 0 {
+	sup, err := supervise.RunningPID(sdir)
+	if err != nil {
+		return fmt.Errorf("拒绝停止：%w", err)
+	}
+	if sup > 0 {
 		// The supervisor stops serve and does not start it again.
 		if err := verifySupervisorPID(sup, sdir); err != nil {
 			return fmt.Errorf("拒绝停止：看护进程身份无法验证：%w%s", err, supervisorNextStep(sup, err))
 		}
+		pid, _ := readPID()
 		if err := syscall.Kill(sup, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return err
 		}
-		pid, _ := readPID()
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 			if supervise.Running(sdir) == 0 && !serveRunning() {
 				fmt.Printf("已停止 argo serve（pid %d）与看护进程（pid %d）；终端仍在 ptyd 中运行\n", pid, sup)
@@ -696,13 +785,14 @@ func stopCommand() error {
 		}
 		return fmt.Errorf("Argo 看护进程（pid %d）10 秒内没有退出", sup)
 	}
-	if !serveRunning() {
+	live, err := lockedServe()
+	if err != nil {
+		return fmt.Errorf("拒绝停止：serve 身份无法验证：%w", err)
+	}
+	pid := live.pid
+	if pid == 0 {
 		fmt.Println("argo serve 未在运行")
 		return nil
-	}
-	pid, port := readPID()
-	if err := verifyServePID(pid, port); err != nil {
-		return fmt.Errorf("拒绝停止：serve 身份无法验证：%w", err)
 	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
 		return err
@@ -728,16 +818,21 @@ func statusCommand(args []string) error {
 	if *asJSON {
 		return statusJSON()
 	}
-	if s, err := readLocalStatus(); err == nil {
-		if verr := verifyLocalForStart(s, s.Port); verr == nil {
-			fmt.Printf("argo serve: 运行中（本地模式，pid %d，端口 %d）\n", s.PID, s.Port)
-		} else {
-			fmt.Printf("argo serve: 本地状态未验证（pid %d：%s）\n", s.PID, reason(verr))
-		}
-	} else if serveRunning() {
-		pid, port := readPID()
-		fmt.Printf("argo serve: 运行中（pid %d，端口 %d）\n", pid, port)
-	} else {
+	s := buildServeStatus()
+	switch {
+	case s.Reason == serveStarting:
+		fmt.Printf("argo serve: 启动中（本地模式，pid %d，端口 %d）\n", s.PID, s.Port)
+	case s.Verified && s.Mode == "local":
+		fmt.Printf("argo serve: 运行中（本地模式，pid %d，端口 %d）\n", s.PID, s.Port)
+	case s.Verified && s.Version != "":
+		fmt.Printf("argo serve: 运行中（pid %d，端口 %d，版本 %s，build %d）\n", s.PID, s.Port, s.Version, s.Build)
+	case s.Verified:
+		fmt.Printf("argo serve: 运行中（pid %d，端口 %d，版本未知）\n", s.PID, s.Port)
+	case s.Mode == "local":
+		fmt.Printf("argo serve: 本地状态未验证（pid %d：%s）\n", s.PID, s.Reason)
+	case s.Reason != "" && s.Reason != "process_gone":
+		fmt.Printf("argo serve: 状态未验证（%s）\n", s.Reason)
+	default:
 		fmt.Println("argo serve: 未运行")
 	}
 	if sdir, err := superviseDir(); err == nil {

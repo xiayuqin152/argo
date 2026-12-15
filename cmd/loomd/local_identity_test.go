@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"loom/internal/procid"
+	"loom/internal/statefile/statefiletest"
 )
 
 // A non-loomd executable that forges argv `.../loomd serve` must never be
@@ -174,6 +175,10 @@ func TestLocalStagingStatusAndStop(t *testing.T) {
 	if err := stopCommand(); !errors.Is(err, errLocalIdentity) || processGone(restarting.Supervisor, restarting.SupervisorStart) {
 		t.Fatalf("stop with a reused supervisor PID: %v", err)
 	}
+	if err := ownSup.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitGoneForTest(t, restarting.Supervisor, restarting.SupervisorStart)
 	s := fakeLocalStatus(own, nil, fakeLocalPort)
 	if err := writeLocalStatus(s); err != nil {
 		t.Fatal(err)
@@ -186,6 +191,13 @@ func TestLocalStagingStatusAndStop(t *testing.T) {
 		t.Fatalf("verified staging reuse: %v probes=%d", err, probes())
 	}
 	// A new serve takes over after the Mac read status, before it calls stop.
+	pidPath, err := pidFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(pidPath, pidPath+".old"); err != nil {
+		t.Fatal(err)
+	}
 	next := fakeLocalStatus(startFakeLoomd(t, bin, args...), nil, fakeLocalPort)
 	if err := writeLocalStatus(next); err != nil {
 		t.Fatal(err)
@@ -201,6 +213,9 @@ func TestLocalStagingStatusAndStop(t *testing.T) {
 	mustLocalLoomd(t, e, "stop", "--if-local", strconv.Itoa(next.Port), strconv.Itoa(next.PID), next.Start)
 	if !processGone(next.PID, next.Start) || processGone(s.PID, s.Start) {
 		t.Fatal("conditional stop must terminate only the matching serve")
+	}
+	if err := os.Rename(pidPath+".old", pidPath); err != nil {
+		t.Fatal(err)
 	}
 	if err := writeLocalStatus(s); err != nil {
 		t.Fatal(err)
@@ -234,6 +249,67 @@ func TestLocalStateAcceptsDefaultAndAlias(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(alias, ".local", "state"))
 	if err := verifyLocalServe(s); err != nil {
 		t.Fatalf("refused the same state directory via a symlink: %v", err)
+	}
+}
+
+func TestStateRetargetedAlias(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	bin := fakeLoomdBinary(t)
+	for _, mode := range []string{"--local", "--local=false"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b, alias := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "current")
+			if err := os.Symlink(a, alias); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("XDG_STATE_HOME", alias)
+			args := []string{mode, "--port", strconv.Itoa(fakeLocalPort)}
+			child := startFakeLoomd(t, bin, append([]string{"serve"}, args...)...)
+			s := fakeLocalStatus(child, nil, fakeLocalPort)
+			o, err := parseServe(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(a, "loom")
+			if o.local {
+				if err := writeLocalStatus(s); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				statefiletest.Write(t, filepath.Join(root, "loomd.pid"), []byte(fmt.Sprintln(s.PID, s.Port, s.Start)))
+				statefiletest.Write(t, filepath.Join(root, "loomd.exec"), []byte(s.Exec))
+			}
+			if err := os.CopyFS(filepath.Join(b, "loom"), os.DirFS(root)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(b, alias+".next"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(alias+".next", alias); err != nil {
+				t.Fatal(err)
+			}
+
+			stubLocalPort(t, false)
+			probes := recordLocalProbes(t)
+			if err := startDaemon(o, "fixture"); err != nil || probes() != 1 {
+				t.Fatalf("lost the original: %v probes=%d", err, probes())
+			}
+			// A fresh invocation follows the retargeted alias. A different
+			// process holding the copied lock cannot confer ownership.
+			t.Setenv("XDG_STATE_HOME", alias)
+			copyLock, err := lockServePID(syscall.LOCK_EX)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer copyLock.Close()
+			if err := startDaemon(o, "fixture"); err == nil || probes() != 1 {
+				t.Fatalf("probed the copy: %v probes=%d", err, probes())
+			}
+			if err := stopCommand(); err == nil || processGone(s.PID, s.Start) {
+				t.Fatalf("stopped the original via its copy: %v", err)
+			}
+		})
 	}
 }
 

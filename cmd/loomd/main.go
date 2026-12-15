@@ -27,7 +27,6 @@ import (
 	"loom/internal/extmgr"
 	"loom/internal/hostenv"
 	"loom/internal/hostres"
-	"loom/internal/install"
 	"loom/internal/loginenv"
 	"loom/internal/logrotate"
 	"loom/internal/paths"
@@ -227,13 +226,6 @@ func run(args []string) error {
 		// starts (a systemd or launchd start has PATH=/usr/bin:/bin).
 		if args[0] != "ptyd" {
 			hostenv.EnsureToolPath()
-		}
-		if args[0] == "serve" {
-			// Links opened by what serve starts go to the Argo window
-			// (FT64-02); the stable link outlives this version's directory.
-			if err := setBrowser(); err != nil {
-				fmt.Fprintln(os.Stderr, "argo: BROWSER 未设置：", err)
-			}
 		}
 	}
 	switch args[0] {
@@ -727,22 +719,4 @@ func agentCommand(args []string) error {
 	fmt.Printf("\r\n\x1b[38;2;130;144;163mAgent 已退出（代码 %d）。关闭这个终端标签即可结束。\x1b[0m\r\n", code)
 	os.Exit(code)
 	return nil
-}
-
-// setBrowser points BROWSER at Argo's own opener (hostenv.WriteBrowser),
-// which calls back through the stable link.
-func setBrowser() error {
-	exe, err := paths.Executable()
-	if err != nil {
-		return err
-	}
-	dir, err := paths.StateDir()
-	if err != nil {
-		return err
-	}
-	path, err := hostenv.WriteBrowser(filepath.Join(dir, "bin"), install.StablePath(exe))
-	if err != nil {
-		return err
-	}
-	return os.Setenv("BROWSER", path)
 }

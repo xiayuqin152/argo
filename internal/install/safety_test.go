@@ -29,6 +29,89 @@ func requireVersion(t *testing.T, dir string) {
 	}
 }
 
+func TestStagedInstallPreservesOwnershipAndRollback(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		name := "new"
+		if existing {
+			name = "unowned"
+		}
+		t.Run(name, func(t *testing.T) {
+			l := layout(t)
+			running := installVersion(t, l, "1")
+			current := installVersion(t, l, "2")
+			src := binary(t, "3")
+			sha, err := FileSHA(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(l.Base, "3-"+sha[:8])
+			bin := filepath.Join(dir, "argo")
+			if existing {
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			refusal := errors.New("ack failed")
+			check := func(exe string) error {
+				if exe != bin || target(t, l) != filepath.Join(current, "argo") {
+					t.Fatalf("premature switch or wrong copy: %s", exe)
+				}
+				return refusal
+			}
+			if _, err := l.StageChecked(src, "3", sha, check); !errors.Is(err, refusal) {
+				t.Fatalf("refusal: %v", err)
+			}
+			if _, err := os.Stat(bin); !os.IsNotExist(err) {
+				t.Fatalf("left a refused copy: %v", err)
+			}
+			refusal = nil
+			if _, err := l.StageChecked(src, "3", sha, check); err != nil {
+				t.Fatal(err)
+			}
+			requireVersion(t, running)
+			if _, err := l.InstallChecked(bin, "3", sha, nil, filepath.Join(running, "argo")); err != nil {
+				t.Fatal(err)
+			}
+			requireVersion(t, running)
+			ref := l.rollbackName()
+			if existing {
+				ref = ".shared" + ref
+			}
+			if prev, err := os.Readlink(filepath.Join(dir, ref)); err != nil || prev != filepath.Join("..", filepath.Base(current)) {
+				t.Fatalf("wrong rollback reference %q: %v", prev, err)
+			}
+			installVersion(t, l, "4")
+			installVersion(t, l, "5")
+			if existing {
+				requireVersion(t, dir)
+			} else if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatalf("obsolete owned stage survived pruning: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestoreLinkRejectsReplacedTarget(t *testing.T) {
+	l := layout(t)
+	previous := filepath.Join(installVersion(t, l, "old"), "argo")
+	failed := filepath.Join(installVersion(t, l, "failed"), "argo")
+	if err := os.Rename(previous, previous+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(l.Link, previous); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := l.RestoreLink(failed, previous); err == nil || changed || target(t, l) != failed {
+		t.Fatalf("rollback would create a link cycle: changed=%v err=%v", changed, err)
+	}
+	if err := os.Rename(previous+".saved", previous); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := l.RestoreLink(failed, previous); err != nil || !changed || target(t, l) != previous {
+		t.Fatalf("restore: changed=%v err=%v", changed, err)
+	}
+}
+
 func TestPrivateLinkCannotPruneAnotherHomeStore(t *testing.T) {
 	l := layout(t)
 	a := installVersion(t, l, "live-version")

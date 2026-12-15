@@ -24,7 +24,8 @@ import (
 // FAKE_PLAN lists what each start does (by start number, the last entry
 // repeats): ok (answer health until SIGTERM), panic (answer health, then
 // panic), late (answer health, panic after 1.5 s), upgrade (answer
-// health, then hand over FAKE_UPGRADE_EXE), killed / term (answer health,
+// health, then hand over FAKE_UPGRADE_EXE), drain / drain-upgrade (withdraw
+// health before exiting cleanly or handing over), killed / term (answer health,
 // then SIGKILL / SIGTERM itself), silent (never answer), fail (exit 1 at
 // once). Each start appends the path it was run as to FAKE_DIR/exes. A
 // panic with FAKE_WRITE set first writes state there as a new loomd would.
@@ -46,7 +47,7 @@ func TestHelperServe(t *testing.T) {
 	steps := strings.Split(plan, ",")
 	step := steps[min(n, len(steps))-1]
 	fmt.Printf("fake serve %d start %d: %s\n", os.Getpid(), n, step)
-	if os.Getenv(EnvSupervised) == "" {
+	if os.Getenv(EnvSupervised) == "" || os.Getenv(EnvStageUpdate) != os.Getenv(EnvSupervised) {
 		fmt.Println("not supervised")
 		os.Exit(9)
 	}
@@ -64,7 +65,7 @@ func TestHelperServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	switch step {
-	case "panic", "late", "upgrade", "killed", "term":
+	case "panic", "late", "upgrade", "drain", "drain-upgrade", "killed", "term":
 		for {
 			if _, err := os.Stat(ready + ".checked"); err == nil {
 				break
@@ -95,8 +96,16 @@ func TestHelperServe(t *testing.T) {
 	case "late":
 		time.Sleep(1500 * time.Millisecond)
 		panic("fake serve late boom")
+	case "drain", "drain-upgrade":
+		if err := os.Remove(ready); err != nil {
+			t.Fatal(err)
+		}
+		fallthrough
 	case "upgrade":
 		time.Sleep(300 * time.Millisecond)
+		if step == "drain" {
+			os.Exit(0)
+		}
 		if err := WriteUpgrade(os.Getenv("FAKE_STATE"), Upgrade{Exe: os.Getenv("FAKE_UPGRADE_EXE"), Confirm: os.Getenv("FAKE_UPGRADE_CONFIRM")}); err != nil {
 			fmt.Println(err)
 			os.Exit(1)
@@ -495,6 +504,38 @@ func TestUpgradeToSilentBinaryRollsBackAfterGrace(t *testing.T) {
 	testUpgradeRollback(t, `exec sleep 60`, 2*time.Second)
 }
 
+// The final Wait can still deliver a valid handover after TERM.
+func TestUpgradeExitWhileStopping(t *testing.T) {
+	candidate := filepath.Join(t.TempDir(), "candidate")
+	writeScript(t, candidate, `trap 'exit 75' TERM
+printf '{"exe":"%s"}' "$NEXT" > "$FAKE_STATE/upgrade.json"
+sleep 1
+exit 1`)
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+candidate, "NEXT="+os.Args[0])
+	f.o.UpgradeGrace = 400 * time.Millisecond
+	f.start()
+	f.waitFor("handover on TERM", 5*time.Second, func() bool { return f.up(2) })
+	if got := strings.Join(kinds(f.events(t)), ","); got != "upgrade,upgrade,upgraded" || len(mustReadRollbacks(t, f.state)) != 0 {
+		t.Fatalf("handover lost during stop: %s", got)
+	}
+}
+
+func TestStopInBackoffDiscardsAbandonedUpgrade(t *testing.T) {
+	f := newFixture(t, "fail")
+	f.o.Exe = filepath.Join(f.dir, "serve")
+	writeScript(t, f.o.Exe, `echo '{}' > "$FAKE_STATE/upgrade.json"; exit 1`)
+	f.o.BackoffMin = time.Minute
+	f.start()
+	f.waitFor("backoff", 5*time.Second, func() bool {
+		ev := f.events(t)
+		return len(ev) == 1 && ev[0].Kind == KindCrash
+	})
+	f.stop()
+	if _, err := os.Stat(UpgradeFile(f.state)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned handover survived stop: %v", err)
+	}
+}
+
 // A new binary that passes its health check but keeps crashing inside
 // UpgradeWatch is rolled back too (BG6-01); ptyd is never touched.
 func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
@@ -510,6 +551,8 @@ func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
 		{"one crash", "upgrade,panic,ok", 0, "old,new,new", "upgrade,upgraded,crash", ""},
 		{"crashes after the watch", "upgrade,late,late,ok", 500 * time.Millisecond, "old,new,new,new", "upgrade,upgraded,crash,crash", ""},
 		{"upgrade again", "upgrade,upgrade,ok", 0, "old,new,new", "upgrade,upgraded,upgrade,upgraded", ""},
+		{"draining upgrade", "upgrade,drain-upgrade,ok", 0, "old,new,new", "upgrade,upgraded,upgrade,upgraded", ""},
+		{"draining stop", "upgrade,drain,ok", 0, "old,new,new", "upgrade,upgraded,crash", ""},
 		// The OOM killer, pkill or a stop: not the new binary's fault.
 		{"external kills", "upgrade,killed,term,ok", 0, "old,new,new,new", "upgrade,upgraded,crash,crash", ""},
 		// After an outside kill, a restart that is slow to answer counts once
@@ -590,6 +633,25 @@ func (f *fixture) startProbeUpgrade() {
 	f.waitFor("healthy candidate", 10*time.Second, func() bool { return f.up(2) })
 }
 
+func TestUpgradeWatchBackoffOutlivesWatch(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.o.Env = append(f.o.Env, "FAKE_PLAN=upgrade,panic,silent,silent,ok")
+	f.o.UpgradeWatch = 750 * time.Millisecond
+	f.o.BackoffMin, f.o.BackoffMax = 800*time.Millisecond, 800*time.Millisecond
+	f.o.UpgradeGrace = 400 * time.Millisecond
+	f.start()
+	f.waitFor("healthy restart after two silent attempts", 8*time.Second, func() bool { return f.up(5) })
+	ev := f.events(t)
+	if got := strings.Join(kinds(ev), ","); got != "upgrade,upgraded,crash,crash,crash" || !strings.Contains(ev[2].Message, "第 1 次退出") {
+		t.Fatalf("expected one crash inside the watch and two timeouts outside it: %+v", ev)
+	}
+	for _, e := range ev[3:] {
+		if e.Exe != ev[1].Exe || !strings.Contains(e.Message, "没有在时限内通过健康检查") || e.Uptime < f.o.UpgradeGrace.Seconds() {
+			t.Fatalf("restart lost its startup grace: %+v", e)
+		}
+	}
+}
+
 func TestUpgradeWatchRollsBackHealthLoss(t *testing.T) {
 	f := newUpgradeProbeFixture(t)
 	f.startProbeUpgrade()
@@ -611,8 +673,12 @@ func TestUpgradeWatchRollsBackHealthLoss(t *testing.T) {
 	if got := strings.Join(kinds(events), ","); got != "upgrade,upgraded,rollback" {
 		t.Fatalf("events %s", got)
 	}
-	if last := events[len(events)-1]; last.PID != pid || !strings.Contains(last.Message, "连续 2 次健康检查失败") || alive(pid) {
+	last := events[len(events)-1]
+	if last.PID != pid || !strings.Contains(last.Message, "连续 2 次健康检查失败") || alive(pid) {
 		t.Fatalf("rollback event %+v, candidate alive %v", last, alive(pid))
+	}
+	if last.Signal == "" && last.ExitCode == nil {
+		t.Fatal("rollback lost the child's exit status")
 	}
 }
 
@@ -688,6 +754,28 @@ func TestUpgradeWatchEndCancelsInFlightCheck(t *testing.T) {
 				t.Fatalf("cancellation triggered rollback: %s", got)
 			}
 		})
+	}
+}
+
+func TestUpgradeWatchIgnoresFailureAtDeadline(t *testing.T) {
+	s := supervisor{o: Options{HealthEvery: 5 * time.Millisecond, UpgradeWatch: 150 * time.Millisecond}}
+	checks := 0
+	s.o.Health = func(ctx context.Context, _ int) error {
+		checks++
+		switch checks {
+		case 1:
+			return nil
+		case 3:
+			// Finish at the deadline without waiting for the context timer.
+			until, _ := ctx.Deadline()
+			time.Sleep(time.Until(until))
+		}
+		return errors.New("health failed")
+	}
+	lost := make(chan time.Time, 1)
+	s.probeChild(t.Context(), 0, modeUpgrade, time.Time{}, make(chan time.Time, 1), lost)
+	if checks != 3 || len(lost) != 0 {
+		t.Fatalf("want readiness and two checks without rollback, got %d probes, %d losses", checks, len(lost))
 	}
 }
 
@@ -805,6 +893,96 @@ func TestRollbackKeepsAMovedLink(t *testing.T) {
 	}
 }
 
+// A later install has switched the link to C and removed A while B is
+// under observation. Restart B without restoring state for A or starting C.
+func TestRollbackMissingPreviousRestartsCurrent(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	old := filepath.Join(f.dir, "old")
+	writeScript(t, old, `exec "$FAKE_TEST_EXE" "$@"`)
+	f.o.Exe = old
+	f.o.Env = append(f.o.Env, "FAKE_TEST_EXE="+os.Args[0])
+	f.o.BeforeRollback = func(string, os.FileInfo) (string, error) {
+		t.Error("attempted to restore state for a missing binary")
+		return "", nil
+	}
+	f.startProbeUpgrade()
+	later := filepath.Join(f.dir, "later")
+	writeScript(t, later, "exit 1")
+	if err := os.Symlink(later, f.o.Link+".next"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.o.Link+".next", f.o.Link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(probeReadyFile(f.dir, f.starts()[1])); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("current version restarted", 5*time.Second, func() bool { return f.up(3) })
+	if exes := f.exes(); exes[2] != exes[1] {
+		t.Fatalf("starts: %v", exes)
+	}
+	if target, err := os.Readlink(f.o.Link); err != nil || target != later {
+		t.Fatalf("link → %q, %v", target, err)
+	}
+	events := f.events(t)
+	if strings.Join(kinds(events), ",") != "upgrade,upgraded,crash" || !strings.Contains(events[2].Message, old) ||
+		!strings.Contains(events[2].Message, "回滚失败") || len(mustReadRollbacks(t, f.state)) != 0 {
+		t.Fatalf("failed rollback: %+v", events)
+	}
+}
+
+func TestRollbackUsesRelocatedOriginalOnly(t *testing.T) {
+	dir := t.TempDir()
+	old, saved, newExe := filepath.Join(dir, "argo"), filepath.Join(dir, "previous"), filepath.Join(dir, "new")
+	writeScript(t, old, "exit 0")
+	writeScript(t, newExe, "exit 1")
+	image, err := os.Stat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(old, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(newExe, old); err != nil {
+		t.Fatal(err)
+	}
+	prev := previousBinary{exe: old, saved: saved, image: image}
+	if got, err := prev.executable(newExe); err != nil || got != saved {
+		t.Fatalf("relocated binary: %q %v", got, err)
+	}
+	if err := os.Rename(saved, saved+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	writeScript(t, saved, "exit 0")
+	if got, err := prev.executable(newExe); err == nil {
+		t.Fatalf("accepted replacement %q", got)
+	}
+}
+
+func TestRollbackProbeErrorKeepsCandidate(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.o.Env = append(f.o.Env, "FAKE_PLAN=upgrade,fail,ok")
+	f.o.BeforeRollback = func(string, os.FileInfo) (string, error) {
+		return "", errors.New("version --json failed")
+	}
+	f.start()
+	f.waitFor("retry after failed rollback", 5*time.Second, func() bool { return f.up(3) })
+	exes := f.exes()
+	if target, err := os.Readlink(f.o.Link); err != nil || target != exes[1] || exes[2] != target {
+		t.Fatalf("starts %v, link → %q, %v", exes, target, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.reports[len(f.reports)-1]
+	if st.Rollbacks != 0 || len(mustReadRollbacks(t, f.state)) != 0 || strings.Join(kinds(st.Events), ",") != "upgrade,crash" ||
+		!strings.Contains(st.Events[1].Message, "version --json failed") {
+		t.Fatalf("failed rollback: %+v", st)
+	}
+}
+
 // upgrade.json must name an absolute executable; anything else is a plain
 // crash and serve restarts on the same binary.
 func TestUpgradeFileIsValidated(t *testing.T) {
@@ -898,6 +1076,16 @@ func TestHandoverPreflightRefusalKeepsTheCurrentBinary(t *testing.T) {
 	bad := filepath.Join(dir, "bin", "9.9-new", "argo")
 	writeScript(t, bad, `echo "must not start" >&2; exit 1`)
 	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad, "FAKE_UPGRADE_CONFIRM=abc123")
+	// An older child already moved the link. Never remove an unrelated
+	// file at the deterministic temporary name formerly used for rollback.
+	f.o.Link = filepath.Join(dir, "argo")
+	if err := os.Symlink(bad, f.o.Link); err != nil {
+		t.Fatal(err)
+	}
+	other := fmt.Sprintf("%s.rollback-%d", f.o.Link, os.Getpid())
+	if err := os.WriteFile(other, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var got []string
 	var mu sync.Mutex
 	f.o.Preflight = func(exe, confirm string) error {
@@ -908,6 +1096,12 @@ func TestHandoverPreflightRefusalKeepsTheCurrentBinary(t *testing.T) {
 	}
 	f.start()
 	f.waitFor("current binary back", 10*time.Second, func() bool { return f.up(2) })
+	if target, err := os.Readlink(f.o.Link); err != nil || target != f.o.Exe {
+		t.Fatalf("refused upgrade link → %s, %v", target, err)
+	}
+	if body, err := os.ReadFile(other); err != nil || string(body) != "keep" {
+		t.Fatalf("rollback changed an unrelated file: %q %v", body, err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(got) != 2 || got[0] != bad || got[1] != "abc123" {
@@ -931,12 +1125,12 @@ func TestRollbackPreparesTheStateBeforeThePreviousBinaryStarts(t *testing.T) {
 	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
 	var calls []string
 	var startsAtCall int
-	f.o.BeforeRollback = func(prev string) string {
+	f.o.BeforeRollback = func(prev string, _ os.FileInfo) (string, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		calls = append(calls, prev)
 		startsAtCall = len(f.starts())
-		return "；换回 1 个文件"
+		return "；换回 1 个文件", nil
 	}
 	f.start()
 	f.waitFor("rollback", 10*time.Second, func() bool { return f.up(2) })

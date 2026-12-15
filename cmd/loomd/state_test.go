@@ -21,6 +21,7 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/statefile"
 	"loom/internal/statefile/statefiletest"
+	"loom/internal/supervise"
 )
 
 func privateDirs(t *testing.T) statefile.Dirs {
@@ -125,6 +126,45 @@ func TestStateRestoreRefusesWhileServeRuns(t *testing.T) {
 	if err := stateCommand([]string{"restore", "workspaces"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "argo stop") {
 		t.Fatalf("restore under a running serve: %v", err)
 	}
+}
+
+func TestStateRestoreRequiresIdleSupervisor(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	d := privateDirs(t)
+	ws := filepath.Join(d.Config, "workspaces.json")
+	statefiletest.Install(t, "config/workspaces.json", ws)
+	if _, err := statefile.TakeSnapshot(d, statefile.ReasonManual, "before", false); err != nil {
+		t.Fatal(err)
+	}
+	current := []byte(`{"version":3,"projects":[],"workspaces":[]}`)
+	statefiletest.Write(t, ws, current)
+	refuse := func() {
+		t.Helper()
+		err := stateCommand([]string{"restore", "workspaces"}, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "拒绝恢复") || !bytes.Equal(statefiletest.Read(t, ws), current) {
+			t.Fatalf("restore with an unavailable supervisor lock: %v", err)
+		}
+	}
+	dir := filepath.Join(d.State, "supervise")
+	lock, err := supervise.Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	refuse() // no serve during restart backoff
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := supervise.PIDFile(dir)
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+".old", path); err != nil {
+		t.Fatal(err)
+	}
+	refuse()
 }
 
 func TestVersionDeclaresStateAndPTYD(t *testing.T) {
@@ -260,6 +300,19 @@ func TestHourlySnapshotsWhileServeRuns(t *testing.T) {
 	}
 }
 
+func rollbackScript(t *testing.T, body string) (string, os.FileInfo) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "argo")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, image
+}
+
 // BG53-01: the supervisor's rollback hook asks the previous binary what it
 // reads (a build without a declaration: each kind's Legacy) and puts back
 // the files it cannot read; one that reads them is left alone.
@@ -272,17 +325,66 @@ func TestRollbackPutBackAsksThePreviousBinary(t *testing.T) {
 	v1 := `{"version":1,"commands":[]}`
 	statefiletest.Write(t, qc, []byte(`{"version":2,"commands":[]}`))
 	statefiletest.Write(t, qc+".pre-v2-20261105T000000Z-1", []byte(v1)) // the original the upgrade kept
-	bin := t.TempDir()
-	declaring := filepath.Join(bin, "declaring")
-	os.WriteFile(declaring, []byte("#!/bin/sh\necho '{\"version\":\"9\",\"commit\":\"x\",\"state\":{\"quick-commands\":{\"min\":1,\"current\":2}}}'\n"), 0755)
-	if note := rollbackPutBack(declaring); note != "" || string(statefiletest.Read(t, qc)) != `{"version":2,"commands":[]}` {
-		t.Fatalf("a build that reads v2: %q %s", note, statefiletest.Read(t, qc))
+	declaring, image := rollbackScript(t, `echo '{"version":"9","commit":"x","state":{"quick-commands":{"min":1,"current":2}}}'`)
+	if note, err := rollbackPutBack(declaring, image); err != nil || note != "" || string(statefiletest.Read(t, qc)) != `{"version":2,"commands":[]}` {
+		t.Fatalf("a build that reads v2: %q %v %s", note, err, statefiletest.Read(t, qc))
 	}
-	undeclared := filepath.Join(bin, "a2")
-	os.WriteFile(undeclared, []byte("#!/bin/sh\necho '{\"version\":\"0.1.0\",\"commit\":\"a2\"}'\n"), 0755)
-	note := rollbackPutBack(undeclared)
-	if string(statefiletest.Read(t, qc)) != v1 || !strings.Contains(note, "1 个状态文件已换回") || !strings.Contains(note, qc) {
-		t.Fatalf("a build without a declaration: %q %s", note, statefiletest.Read(t, qc))
+	undeclared, image := rollbackScript(t, `echo '{"version":"0.1.0","commit":"a2"}'`)
+	note, err := rollbackPutBack(undeclared, image)
+	if err != nil || string(statefiletest.Read(t, qc)) != v1 || !strings.Contains(note, "1 个状态文件已换回") || !strings.Contains(note, qc) {
+		t.Fatalf("a build without a declaration: %q %v %s", note, err, statefiletest.Read(t, qc))
+	}
+}
+
+func TestRollbackPutBackKeepsCompletedTaskOnProbeFailure(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	d := privateDirs(t)
+	path := filepath.Join(d.State, "tasks", "synthetic", "meta.json")
+	statefiletest.Write(t, path, []byte(`{"version":1,"id":"synthetic","status":"queued"}`))
+	if _, err := statefile.TakeSnapshot(d, statefile.ReasonHourly, "older", false); err != nil {
+		t.Fatal(err)
+	}
+	done := []byte(`{"version":2,"id":"synthetic","status":"done"}`)
+	statefiletest.Write(t, path, done)
+	if _, err := statefile.TakeSnapshot(d, statefile.ReasonPreUpgrade, "previous", false); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = `echo '{"version":"old"}'`
+	for _, tc := range []struct{ name, script string }{
+		{"missing", legacy},
+		{"replaced before probe", legacy},
+		{"not executable", legacy},
+		{"probe failed", legacy + "; exit 7"},
+		{"invalid json", "echo broken"},
+		{"missing version", "echo '{}'"},
+		{"removed during probe", `rm "$0" && ` + legacy},
+		{"replaced during probe", `mv "$0" "$0.orig" && cp "$0.orig" "$0" && ` + legacy},
+		{"no longer executable", `chmod 0600 "$0" && ` + legacy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev, image := rollbackScript(t, tc.script)
+			var err error
+			switch tc.name {
+			case "missing":
+				err = os.Remove(prev)
+			case "replaced before probe":
+				other, _ := rollbackScript(t, legacy)
+				err = os.Rename(other, prev)
+			case "not executable":
+				err = os.Chmod(prev, 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if note, err := rollbackPutBack(prev, image); err == nil || !strings.Contains(err.Error(), prev) || note != "" {
+				t.Fatalf("rollback to %s: %q %v", prev, note, err)
+			}
+			if got := statefiletest.Read(t, path); !bytes.Equal(got, done) {
+				t.Fatalf("completed task changed to %s", got)
+			}
+		})
 	}
 }
 

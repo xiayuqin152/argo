@@ -530,6 +530,36 @@ func TestAutostartCrontabFromEmpty(t *testing.T) {
 	}
 }
 
+func installAutostartExe(t *testing.T, home string) string {
+	t.Helper()
+	t.Setenv("HOME", home)
+	exe := filepath.Join(home, ".local", "bin", "argo")
+	if err := os.MkdirAll(filepath.Dir(exe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
+func TestAutostartRejectsUnsafeExecutable(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := fakeTools(t, true, true)
+	t.Chdir(dir)
+	for _, home := range []string{"relative", dir + "/用户%h", dir + "/$HOME", dir + "/字\"符", dir + "/换\n行"} {
+		installAutostartExe(t, home)
+		if err := autostartEnable(io.Discard); err == nil {
+			t.Errorf("accepted HOME %q", home)
+		}
+	}
+	if exists(filepath.Join(dir, "calls")) {
+		t.Fatal("unsafe paths reached the autostart tools")
+	}
+}
+
 func TestAutostartQuotesExecutableWithSpaces(t *testing.T) {
 	if isolate(t) {
 		return
@@ -537,23 +567,16 @@ func TestAutostartQuotesExecutableWithSpaces(t *testing.T) {
 	for _, backend := range []string{"systemd", "crontab"} {
 		t.Run(backend, func(t *testing.T) {
 			dir := fakeTools(t, backend == "systemd", true)
-			home := filepath.Join(dir, "home with spaces")
-			t.Setenv("HOME", home)
-			exe := filepath.Join(home, ".local", "bin", "argo")
-			if err := os.MkdirAll(filepath.Dir(exe), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-				t.Fatal(err)
-			}
+			exe := installAutostartExe(t, filepath.Join(dir, "临时 Home\u3000👩\u200d💻"))
 			if err := autostartCommand([]string{"enable"}); err != nil {
 				t.Fatal(err)
 			}
 			path := filepath.Join(dir, "crontab")
-			want := fmt.Sprintf("@reboot %q serve --daemon >/dev/null 2>&1 %s\n", exe, cronMarker)
+			command := `"` + exe + `" serve --daemon`
+			want := "@reboot " + command + " >/dev/null 2>&1 " + cronMarker + "\n"
 			if backend == "systemd" {
 				path = filepath.Join(dir, "config", "systemd", "user", unitName)
-				want = fmt.Sprintf("ExecStart=%q serve --daemon\n", exe)
+				want = "ExecStart=" + command + "\n"
 			}
 			data, err := os.ReadFile(path)
 			if err != nil || !strings.Contains(string(data), want) {
