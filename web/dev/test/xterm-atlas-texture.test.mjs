@@ -377,19 +377,27 @@ test('attachWebgl disposes failed addons without leaking _addons and pre-evicts 
   failActivate = false;
   const p1 = makePane('p1'), p2 = makePane('p2'), p3 = makePane('p3');
   events.length = 0;
+  p1._gridCache = { cols: 101, rows: 50 };
   p1.attachWebgl();
+  assert.equal(p1._gridCache, null, 'WebGL remeasures the former DOM grid');
+  p1._gridCache = { cols: 106, rows: 50 };
+  p1.sock = { open: true };
+  let refits = 0;
+  p1.refit = () => { refits++; };
   p2.attachWebgl();
   assert.equal(activeContexts, 2);
   events.length = 0;
   p3.attachWebgl();
   assert.equal(p1.gl, null, 'oldest pane p1 evicted');
+  assert.equal(p1._gridCache, null, 'DOM remeasures the former WebGL grid');
+  assert.equal(refits, 1);
   assert.equal(p3.webgl, true);
   assert.equal(maxConcurrentContexts, 2, 'concurrent WebGL contexts never exceed webglPool.max');
   assert.ok(events.indexOf('evict:terminal:p1') >= 0 && events.indexOf('evict:terminal:p1') < events.indexOf('activate:p3'),
     `expected pre-eviction before activate:p3, got ${JSON.stringify(events)}`);
 });
 
-test('WebglRenderer constructor cleans up canvases, blink interval, ResizeObserver, and listeners if _initializeWebGLState throws', () => {
+test('WebglRenderer constructor cleans up canvases, blink interval and listeners if _initializeWebGLState throws', () => {
   const children = [];
   let peakChildren = 0;
   const screenElement = {
@@ -431,13 +439,7 @@ test('WebglRenderer constructor cleans up canvases, blink interval, ResizeObserv
     return c;
   };
   let liveTimers = 0, peakTimers = 0;
-  let roObserved = 0, roDisconnected = 0;
-  class FakeResizeObserver {
-    observe() { roObserved++; }
-    disconnect() { roDisconnected++; }
-  }
   const fakeWindow = {
-    ResizeObserver: FakeResizeObserver,
     setInterval() { liveTimers++; peakTimers = Math.max(peakTimers, liveTimers); return liveTimers; },
     clearInterval() { liveTimers--; },
     setTimeout() { liveTimers++; peakTimers = Math.max(peakTimers, liveTimers); return liveTimers; },
@@ -487,8 +489,6 @@ test('WebglRenderer constructor cleans up canvases, blink interval, ResizeObserv
   assert.equal(children.length, 0, 'both link-layer canvas and webgl canvas are removed from screenElement');
   assert.equal(peakTimers, 1, 'cursor blink timer was started before failure');
   assert.equal(liveTimers, 0, 'cursor blink timer is cleared');
-  assert.equal(roObserved, 1);
-  assert.equal(roDisconnected, 1, 'ResizeObserver is disconnected');
   assert.equal(liveCanvasListeners, 0, 'webglcontextlost/restored canvas listeners are removed');
   assert.equal(liveServiceListeners, 0, 'service listeners are disposed');
 });

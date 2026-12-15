@@ -1219,7 +1219,9 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 @container pane (max-width: 190px) {
   .chat-active .pane-head .nm { display: none; }
 }
-.xterm-host { flex: 1; min-height: 0; overflow: hidden; position: relative; contain: strict; }
+/* Only xterm scrolls. During a split its focused textarea may briefly
+   exceed the new grid and WebKit would scroll a hidden-overflow host. */
+.xterm-host { flex: 1; min-height: 0; overflow: clip; position: relative; contain: strict; }
 /* TM-08: 「新输出」 while reading scrollback; left of xterm's scrollbar, over the last rows. */
 .term-newout { position: absolute; right: 22px; bottom: 10px; z-index: 9; display: inline-flex; align-items: center; gap: 3px;
   height: 22px; padding: 0 8px 0 5px; border: 1px solid var(--border); border-radius: var(--radius-md);
