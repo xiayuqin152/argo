@@ -26,18 +26,21 @@ type ScanStatus struct {
 
 // Refresh coalesces background scans. Reopening a page within 30 seconds
 // reuses the published index; an explicit refresh checks for appended files.
-func (ix *Index) Refresh(ctx context.Context, force bool) {
+// When a refresh is in progress, its channel closes after the last pass.
+// A fresh snapshot needs no work and returns nil.
+func (ix *Index) Refresh(ctx context.Context, force bool) <-chan struct{} {
 	ix.vaultMu.Lock()
-	if ix.vaultQueued {
+	if done := ix.vaultRefresh; done != nil {
 		ix.vaultRescan = ix.vaultRescan || force
 		ix.vaultMu.Unlock()
-		return
+		return done
 	}
 	if !force && (ix.vaultStatus.Scanning || !ix.vaultStatus.Updated.IsZero() && time.Since(ix.vaultStatus.Updated) < 30*time.Second) {
 		ix.vaultMu.Unlock()
-		return
+		return nil
 	}
-	ix.vaultQueued = true
+	done := make(chan struct{})
+	ix.vaultRefresh = done
 	ix.vaultStatus.Scanning = true
 	ix.vaultMu.Unlock()
 	go func() {
@@ -53,7 +56,8 @@ func (ix *Index) Refresh(ctx context.Context, force bool) {
 				ix.vaultMu.Unlock()
 				continue
 			}
-			ix.vaultQueued = false
+			ix.vaultRefresh = nil
+			close(done)
 			ix.vaultStatus.Scanning = false
 			if err != nil {
 				ix.vaultStatus.Error = err.Error()
@@ -62,6 +66,7 @@ func (ix *Index) Refresh(ctx context.Context, force bool) {
 			return
 		}
 	}()
+	return done
 }
 
 func (ix *Index) Snapshot() ([]Session, ScanStatus) {
@@ -93,7 +98,7 @@ func (ix *Index) endVaultScan(err error) {
 	defer ix.vaultMu.Unlock()
 	// Refresh owns a queued pass until its goroutine releases it, including
 	// the gap between an invalidated pass and its coalesced follow-up.
-	ix.vaultStatus.Scanning = ix.vaultQueued
+	ix.vaultStatus.Scanning = ix.vaultRefresh != nil
 	if err != nil {
 		ix.vaultStatus.Error = err.Error()
 	} else {
@@ -128,6 +133,7 @@ func (ix *Index) vaultScannedFrom(prevStates, next map[string]*fileState) {
 		ix.publishVault(merged)
 	}
 }
+
 type publishedStateStamp struct {
 	ptr         *fileState
 	offset      int64

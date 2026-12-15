@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -481,22 +482,23 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 	}()
 	var list []sessions.Session
 	var err error
-	if !includeEnd {
-		snap, status := s.sessions.Snapshot()
-		if status.Generation > 0 {
-			if s.ctx != nil {
-				s.sessions.Refresh(s.ctx, false)
-			}
-			list = make([]sessions.Session, 0, len(snap))
-			for _, sess := range snap {
-				if sess.Empty && sess.NativeTitle == "" {
-					continue
+	if !includeEnd && s.sessions.SnapshotGeneration() > 0 {
+		// @ completion should see newly indexed sessions on the first
+		// keystroke. Join a due refresh without waiting on a long scan.
+		if s.ctx != nil {
+			if done := s.sessions.Refresh(s.ctx, false); done != nil {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				case <-time.After(firstLoadWait):
 				}
-				list = append(list, sess)
 			}
-		} else {
-			list, err = s.sessions.List(ctx, "")
 		}
+		snap, _ := s.sessions.Snapshot()
+		list = slices.DeleteFunc(snap, func(v sessions.Session) bool {
+			return v.Empty && v.NativeTitle == ""
+		})
 	} else {
 		list, err = s.sessions.List(ctx, "")
 	}

@@ -114,7 +114,7 @@ type Index struct {
 	lastPublishedStates map[string]publishedStateStamp
 	vaultGen            uint64 // bumped on every published snapshot; a vault body-search cache key
 	vaultStatus   ScanStatus
-	vaultQueued   bool
+	vaultRefresh  chan struct{}
 	vaultRescan   bool // forced invalidation arriving during a background scan
 	opts          Options
 	purged        uint64 // purges seen
@@ -712,7 +712,7 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 			ix.Refresh(ctx, true)
 		} else {
 			ix.vaultMu.Lock()
-			if ix.vaultQueued {
+			if ix.vaultRefresh != nil {
 				ix.vaultRescan = true
 			}
 			ix.vaultMu.Unlock()
