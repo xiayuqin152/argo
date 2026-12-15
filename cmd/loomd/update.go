@@ -210,7 +210,7 @@ func validateUpdateFile(path string) error {
 		return err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return errors.New("--binary 必须是本机可执行的普通文件")
+		return errors.New("--binary 必须是这台机器上可执行的普通文件")
 	}
 	return nil
 }
