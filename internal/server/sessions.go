@@ -1093,10 +1093,7 @@ type sessionPlan struct {
 	carryLedger string // the earlier run whose ledger and conclusions the resumed run continues
 	fork        bool
 	cols, rows  int
-	// A fork's first message (handoff text and/or instruction), typed in
-	// once the new CLI is ready.
-	message string
-	submit  bool
+	opening     queueItem // a fork's handoff text and/or instruction
 
 	profileOrigin  string
 	trustedRunID   string
@@ -1337,7 +1334,10 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 		p.m.TeamID = team
 	}
 	if fork {
-		p.message, p.submit = handoff.Compose(text, body.Prompt, body.Readonly)
+		p.opening, err = forkOpening(text, body.Prompt, body.Readonly)
+		if err != nil {
+			return nil, &sessionRefusal{err: err}
+		}
 	}
 	return p, nil
 }
@@ -1542,7 +1542,7 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 			}
 		}
 		var err error
-		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, "", p.awaitViewer)
+		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, p.opening, p.awaitViewer)
 		return err
 	}
 	var err error
@@ -1556,9 +1556,6 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 			log.Printf("session resume: %v", err)
 			return ptyd.Info{}, &sessionRefusal{err: err, busyTerminal: running, busy: true}
 		}
-		return ptyd.Info{}, &sessionRefusal{err: err}
-	}
-	if err := s.launchFirst(info.ID, "fork", p.m, p.message, p.submit, p.awaitViewer); err != nil {
 		return ptyd.Info{}, &sessionRefusal{err: err}
 	}
 	if !p.fork {

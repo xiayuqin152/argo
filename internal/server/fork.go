@@ -178,11 +178,26 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	var m model.Manifest
 	var text string
 	if native {
+		// In-place Codex can have a shell-specific CODEX_HOME. Reusing
+		// that CLI also reuses its home unless it declares its own.
+		if target.Engine == "codex" && req.CLI == "" && target.NativeHome == "" {
+			target.NativeHome = source.NativeHome
+		}
 		if err := providers.CheckForkHome(source, target); err != nil {
 			return forkView{}, invalid("%s", err.Error())
 		}
+		// A live terminal can precede its wrapper's runtime record on restart.
+		// Do not treat the previous launch's binding as an ended source.
+		if meta := agentOf(src); target.Engine == "codex" && !source.Demo && src.Alive && meta != nil {
+			if _, err := store.ReadLaunchRuntime(source); err != nil || meta.Launch != source.LaunchID {
+				return forkView{}, invalid("暂时无法确认源 Codex 进程，请稍后重试分叉")
+			}
+		}
 		if m, err = providers.ForkManifest(source); err != nil {
 			return forkView{}, invalid("%s", err.Error())
+		}
+		if target.Engine == "codex" && s.codexSessionCleared(run, m.ForkSourceID, source.LaunchID) {
+			return forkView{}, invalid("Codex 正在切换会话，请在新会话保存后重试分叉")
 		}
 		m.Profile = target
 		if target.Engine == "claude" {
@@ -220,22 +235,22 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 		return forkView{}, err
 	}
 	m.LaunchID = store.UUID()
-	message, submit := handoff.Compose(text, req.Prompt, req.Readonly)
-	if err := store.Create(m); err != nil {
-		return forkView{}, err
-	}
-	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, "", awaitViewer)
+	opening, err := forkOpening(text, req.Prompt, req.Readonly)
 	if err != nil {
 		return forkView{}, err
 	}
-	if err := s.launchFirst(info.ID, "fork", m, message, submit, awaitViewer); err != nil {
+	if err := store.Create(m); err != nil {
+		return forkView{}, err
+	}
+	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, opening, awaitViewer)
+	if err != nil {
 		return forkView{}, err
 	}
 	mode := "handoff"
 	if native {
 		mode = "native"
 	}
-	fi := forkInfo{Source: run, SourceTerminal: src.ID, Mode: mode, Placement: req.Placement, Message: message != ""}
+	fi := forkInfo{Source: run, SourceTerminal: src.ID, Mode: mode, Placement: req.Placement, Message: opening.Text != ""}
 	// The fork runs either way; a mark that cannot be written is reported
 	// and the source stays as it was (the user may mark it again).
 	if req.HandOff && !native && !req.Readonly {
@@ -648,16 +663,15 @@ func (s *Server) terminalTail(id string) string {
 	return handoff.TerminalTail(r.raw, handoff.TerminalLines)
 }
 
-// deliverFirstFrom sends the first message of an unprotected fork. source
-// labels the queue item.
-func (s *Server) deliverFirstFrom(term, source string, m model.Manifest, text string, submit bool) {
-	if err := s.waitReady(s.ctx, term, m, false); err != nil {
-		log.Printf("%s %s: first message not sent: %v", source, m.ID, err)
-		return
+// Both fork entry points queue the complete instruction. A native fork with
+// only the read-only prefix leaves it in the composer without pressing Enter.
+func forkOpening(handoffText, prompt string, readonly bool) (queueItem, error) {
+	text, submit := handoff.Compose(handoffText, prompt, readonly)
+	if text == "" {
+		return queueItem{}, nil
 	}
-	if _, err := s.Deliver(m.ID, text, DeliverOptions{Submit: submit, Source: source}); err != nil {
-		log.Printf("%s %s: %v", source, m.ID, err)
-	}
+	text, err := checkQueueText(text)
+	return queueItem{Text: text, Submit: submit, Source: "fork"}, err
 }
 
 // waitReady waits for the new CLI to take input: a Claude CLI reports

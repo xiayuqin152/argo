@@ -26,15 +26,16 @@ var sessionQueueState = statefile.Register(statefile.Kind{
 })
 
 type sessionQueueItem struct {
-	Position   int                   `json:"position"`
-	Item       queueItem             `json:"item"`
-	NativeHome string                `json:"native_home,omitempty"`
-	Terminal   string                `json:"terminal,omitempty"`
-	HiddenAt   time.Time             `json:"hidden_at,omitzero"`
-	Attempt    *queueAttemptMetadata `json:"attempt,omitempty"`
-	Delivered  bool                  `json:"delivered,omitempty"`
-	Steered    bool                  `json:"steered,omitempty"`
-	Note       string                `json:"note,omitempty"`
+	Position    int                   `json:"position"`
+	Item        queueItem             `json:"item"`
+	NativeHome  string                `json:"native_home,omitempty"`
+	NativeInput *queueInput           `json:"native_input,omitempty"`
+	Terminal    string                `json:"terminal,omitempty"`
+	HiddenAt    time.Time             `json:"hidden_at,omitzero"`
+	Attempt     *queueAttemptMetadata `json:"attempt,omitempty"`
+	Delivered   bool                  `json:"delivered,omitempty"`
+	Steered     bool                  `json:"steered,omitempty"`
+	Note        string                `json:"note,omitempty"`
 }
 type sessionQueueDoc struct {
 	Version int                `json:"version"`

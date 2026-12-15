@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/handoff"
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
@@ -93,6 +94,39 @@ func TestCreateAgentStopsWhenOpeningPromptCannotBeSaved(t *testing.T) {
 	}
 }
 
+func TestSessionForkPasteCanBeWithdrawnBeforeReadiness(t *testing.T) {
+	f := newResumeOriginFixture(t, "codex")
+	s := viewerR2Server(t, f, nil)
+	f.request.Readonly = true
+	p := f.prepare(t, true)
+	stop := errors.New("fixture stopped before terminal creation")
+	s.AgentEnv = func(model.Manifest) ([]string, error) { return nil, stop }
+	if _, refused := s.launchPlan(p); refused == nil || !errors.Is(refused.err, stop) {
+		t.Fatalf("launch did not reach fixture stop: %+v", refused)
+	}
+	var saved runQueue
+	if err := saved.load(p.m.ID); err != nil || !saved.starting || len(saved.doc.Items) != 1 {
+		t.Fatalf("missing fork opening before terminal creation: %+v (%v)", saved.doc, err)
+	}
+	it := saved.doc.Items[0]
+	if it.Source != "fork" || it.Text != handoff.ReadonlyPrefix || it.Submit {
+		t.Fatalf("expected a paste without Enter: %+v", it)
+	}
+
+	old := queueAgentTerminals
+	queueAgentTerminals = func(*Server) (map[string]ptyd.Info, error) { return nil, nil }
+	t.Cleanup(func() { queueAgentTerminals = old })
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodDelete, "/queue/"+it.ID, nil)
+	r.SetPathValue("run", p.m.ID)
+	r.SetPathValue("id", it.ID)
+	s.deleteQueueItem(w, r)
+	var reloaded runQueue
+	if err := reloaded.load(p.m.ID); w.Code != http.StatusOK || err != nil || len(reloaded.doc.Items) != 0 || len(reloaded.doc.Sent) != 0 {
+		t.Fatalf("withdrawal after failed launch: %d %s, %+v (%v)", w.Code, w.Body, reloaded.doc, err)
+	}
+}
+
 func TestOpeningPromptQueueRecoversAfterReadinessFailure(t *testing.T) {
 	t.Run("ordinary", func(t *testing.T) { checkOpeningPromptQueueRecovery(t, false) })
 	t.Run("viewer", func(t *testing.T) { checkOpeningPromptQueueRecovery(t, true) })
@@ -131,7 +165,7 @@ func checkOpeningPromptQueueRecovery(t *testing.T, awaitViewer bool) {
 		t.Fatal(err)
 	}
 	defer s.queue.release(m.ID, q)
-	if err := q.beginStart(m.ID, "first prompt"); err != nil {
+	if err := q.beginStart(m.ID, queueItem{Text: "first prompt", Submit: true, Source: "quick-command"}); err != nil {
 		t.Fatal(err)
 	}
 	var delivered []string
@@ -208,7 +242,7 @@ func TestOpeningPromptSurvivesAgentExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.queue.release(m.ID, q)
-	if err := q.beginStart(m.ID, "first prompt"); err != nil {
+	if err := q.beginStart(m.ID, queueItem{Text: "first prompt", Submit: true, Source: "quick-command"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Deliver(m.ID, "second prompt", DeliverOptions{Submit: true, User: true}); err != nil {
@@ -253,7 +287,7 @@ func TestOpeningPromptUnknownNativeHandoffKeepsTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.queue.release(m.ID, q)
-	if err := q.beginStart(m.ID, "first prompt"); err != nil {
+	if err := q.beginStart(m.ID, queueItem{Text: "first prompt", Submit: true, Source: "quick-command"}); err != nil {
 		t.Fatal(err)
 	}
 	q.mu.Lock()

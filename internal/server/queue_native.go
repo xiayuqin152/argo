@@ -20,6 +20,7 @@ type nativeHandoff struct {
 	State          string `json:"state"`
 	Note           string `json:"note"`
 	home, terminal string // persisted by sessionQueueItem, never in the wire view
+	input          *queueInput
 }
 
 const (
@@ -195,6 +196,9 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 	if err != nil {
 		return false, false, markNotSent(err)
 	}
+	if queueLaunchChanged(t.info, m) {
+		return false, false, markNotSent(errQueueLaunchChanged)
+	}
 	if m.Profile.Engine != t.engine {
 		return false, false, markNotSent(errWakeOrigin)
 	}
@@ -228,7 +232,7 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 	beforeHidden := slices.Clone(q.hidden)
 	prepared := it
 	prepared.Target = &origin
-	prepared.Native = &nativeHandoff{State: nativeUnknown, Note: nativePreparingNote, home: providers.NativeHome(m), terminal: t.info.ID}
+	prepared.Native = &nativeHandoff{State: nativeUnknown, Note: nativePreparingNote, home: providers.NativeHome(m), terminal: t.info.ID, input: queueInputOf(m, it.Text)}
 	prepared.DeliveryUnknown = nativePreparingNote
 	i := indexOf(q.doc.Items, it.ID)
 	if i < 0 {
@@ -249,8 +253,24 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 		return false, false, markNotSent(errors.Join(err, q.save(run)))
 	}
 
-	handled, callErr := h.s.Native.DeliverNative(context.Background(), NativeMessage{Run: run, Text: it.Text, Submit: true, Target: prepared.Target, Home: prepared.Native.home})
-	if !handled && callErr == nil || errors.Is(callErr, errWakeOrigin) {
+	// Keep manifest replacement ordered with the native request. The PTY
+	// submit lock only covers the terminal that was selected earlier.
+	unlockLaunch := h.s.agents.lockRun(run)
+	current, launchErr := store.Manifest(run)
+	var submittedAt time.Time
+	var input *queueInput
+	var handled bool
+	var callErr error
+	if launchErr == nil && current.LaunchID != m.LaunchID {
+		launchErr = errQueueLaunchChanged
+	}
+	if launchErr == nil {
+		input = q.submissionInput(m, it)
+		submittedAt = time.Now()
+		handled, callErr = h.s.Native.DeliverNative(context.Background(), NativeMessage{Run: run, Text: it.Text, Submit: true, Target: prepared.Target, Home: prepared.Native.home})
+	}
+	unlockLaunch()
+	if launchErr != nil || !handled && callErr == nil || errors.Is(callErr, errWakeOrigin) {
 		// Unsupported or definitely unstarted: persist removal of the marker
 		// before the old PTY path can receive any input.
 		unknown := q.doc
@@ -265,7 +285,7 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 		if errors.Is(callErr, errWakeOrigin) {
 			return false, false, markNotSent(callErr)
 		}
-		return false, false, nil
+		return false, false, markNotSent(launchErr)
 	}
 	i = indexOf(q.doc.Items, it.ID)
 	if callErr != nil {
@@ -281,11 +301,16 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 	beforeAcceptHidden := slices.Clone(q.hidden)
 	accepted := prepared
 	accepted.Native = &nativeHandoff{State: nativeAccepted, Note: nativeAcceptedNote, home: prepared.Native.home, terminal: prepared.Native.terminal}
+	if input != nil {
+		boundary := *input
+		boundary.Previous = nil
+		accepted.Native.input = &boundary
+	}
 	accepted.DeliveryUnknown = ""
 	q.doc.Items[i] = accepted
 	q.pruneNativeAccepted(nativeAcceptedMax, it.ID)
 	q.doc.Native = nil
-	q.submitted()
+	q.submitted(submittedAt, input)
 	if err := q.save(run); err != nil {
 		// The pre-call unknown is durable. Keep the same conservative state
 		// in memory, so an unrelated later save cannot promote a failed ACK.

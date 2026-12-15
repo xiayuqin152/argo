@@ -82,7 +82,7 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			close(ready)
 			now := time.Now()
 			s.agents.runs[run] = &agentRun{
-				manifest: model.Manifest{ID: run, Profile: model.Profile{Engine: "claude"}},
+				manifest: model.Manifest{ID: run, LaunchID: "fixture-launch", Profile: model.Profile{Engine: "claude"}},
 				ready:    ready, loadedAt: now, viewAt: now, viewRev: "fixture",
 				snap:         model.Snapshot{Revision: "fixture", Agents: []model.Agent{{ID: "lead", Status: model.Done, StatusAt: now}}},
 				view:         teamView{Engine: "claude", Revision: "fixture"},
@@ -97,7 +97,7 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			h := &queueHub{s: s, runs: map[string]*runQueue{run: q}}
 			responses <- ptyd.Response{Error: refusal}
 			n, err := h.deliverReady(run, terms)
-			if n != 0 || err == nil || errors.Is(err, ptyd.ErrAgentInputUnsupported) != legacy {
+			if n != 0 || err == nil || errors.Is(err, ptyd.ErrAgentInputUnsupported) != legacy || len(requests) != 1 {
 				t.Fatalf("refusal result: delivered=%d err=%v", n, err)
 			}
 			if req := <-requests; req.Op != "input-agent" || req.Run != run || req.Launch != "fixture-launch" {

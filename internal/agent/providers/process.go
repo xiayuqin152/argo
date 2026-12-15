@@ -219,20 +219,11 @@ func discoverCodexProcess(m model.Manifest) (Binding, error) {
 // bound one, that thread is the run's session. Several open roots, or the
 // bound thread among them, keep the binding: nothing says which one is live.
 func rebindCodexProcess(m model.Manifest, bound Binding) (Binding, bool) {
-	roots, _, err := codexRootsOfProcess(m, false)
-	if err != nil || len(roots) != 1 {
+	next, confirmed := liveCodexThread(m, bound)
+	if !confirmed || next.SessionID == bound.SessionID {
 		return bound, false
 	}
-	for id, b := range roots {
-		if id == bound.SessionID {
-			return bound, false
-		}
-		if err := store.Write(m.ID, "binding.json", b); err != nil {
-			return bound, false
-		}
-		return b, true
-	}
-	return bound, false
+	return next, true
 }
 
 // LiveCodexThread is the thread a message for the run's Codex must go to,
@@ -245,15 +236,28 @@ func LiveCodexThread(m model.Manifest) string {
 	if bound.SessionID == "" {
 		return ""
 	}
-	roots, _, err := codexRootsOfProcess(m, false)
-	if err != nil || len(roots) == 0 {
-		return bound.SessionID
+	b, _ := liveCodexThread(m, bound)
+	return b.SessionID
+}
+
+// liveCodexThread reports separately whether exactly one open root confirms
+// the result. A native fork cannot use the delivery fallback while /new runs.
+func liveCodexThread(m model.Manifest, bound Binding) (Binding, bool) {
+	// Before the first binding, a fork must prove its parent. A second
+	// root filtered by that check still makes the current thread ambiguous.
+	roots, mismatched, err := codexRootsOfProcess(m, bound.SessionID == "" && bound.Transcript == "")
+	if err != nil || mismatched || len(roots) == 0 {
+		return bound, false
 	}
-	if _, ok := roots[bound.SessionID]; ok {
-		return bound.SessionID
+	if b, ok := roots[bound.SessionID]; ok {
+		return b, len(roots) == 1
 	}
-	if next, ok := rebindCodexProcess(m, bound); ok {
-		return next.SessionID
+	if len(roots) == 1 {
+		for _, b := range roots {
+			if err := store.Write(m.ID, "binding.json", b); err == nil {
+				return b, true
+			}
+		}
 	}
-	return ""
+	return Binding{}, false
 }

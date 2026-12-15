@@ -308,7 +308,8 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	if err := create(m); err != nil {
 		return ptyd.Info{}, err
 	}
-	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, req.Prompt, awaitViewer)
+	opening := queueItem{Text: req.Prompt, Submit: true, Source: "quick-command"}
+	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, opening, awaitViewer)
 }
 
 // profileExecutable resolves the file to start for a profile. An alias or
@@ -329,12 +330,12 @@ func profileExecutable(p model.Profile) (string, error) {
 // Agent run with the generic terminal state (cli_more 缺口 6): drawer, Agent
 // review, fork source and restore work as for the other runs.
 func (s *Server) LaunchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
-	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, "", viewer...)
+	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, queueItem{}, viewer...)
 }
 
-func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening string, viewer ...bool) (info ptyd.Info, err error) {
+func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening queueItem, viewer ...bool) (info ptyd.Info, err error) {
 	awaitViewer := len(viewer) > 0 && viewer[0] && m.Profile.Engine == "codex"
-	if opening != "" || awaitViewer {
+	if opening.Text != "" || awaitViewer {
 		q, queueErr := s.queue.get(m.ID)
 		if queueErr != nil {
 			return ptyd.Info{}, queueErr
@@ -349,11 +350,16 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 				q.finishStart(false)
 				return
 			}
-			s.watchQueueStart(info.ID, m, q, opening != "")
+			s.watchQueueStart(info.ID, m, q, opening.Text != "")
 		}()
 	}
 	p := m.Profile
 	env, envNote := s.agentEnv(cwd)
+	if p.Engine == "codex" && m.ForkSourceID != "" {
+		// codex fork addresses a thread by ID within CODEX_HOME. A login
+		// shell may point to a different copy of the selected conversation.
+		env = providers.TaskProfileEnvironment(env, model.Profile{Engine: p.Engine, NativeHome: m.NativeHome})
+	}
 	// The wrapper and the Agent outlive this serve and its version directory;
 	// pruning after an upgrade must not delete the binary they call back into.
 	exe := install.StablePath(s.Exe)

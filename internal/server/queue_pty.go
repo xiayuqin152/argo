@@ -147,9 +147,10 @@ func (q *runQueue) pastedSent(t target) (sent, edited, changed bool, rev string,
 	itemID := it.ID
 	itemText := it.Text
 	mark := *it.Pasted
+	inputs := q.nativeInputs(t, mark)
 
 	q.mu.Unlock()
-	scanned, seen, anyEdited, err := q.scanPasted(t, mark, itemText)
+	scanned, seen, anyEdited, err := q.scanPasted(t, mark, itemText, inputs)
 	if err == nil && seen && q.hub != nil && q.hub.s != nil && q.hub.s.agents != nil {
 		rev, loading = q.hub.s.agents.refreshRev(t.run)
 	}
@@ -181,7 +182,7 @@ func (q *runQueue) pastedSentLocked(t target) (sent, edited bool) {
 		return false, false
 	}
 	m := it.Pasted
-	scanned, seen, anyEdited, err := q.scanPasted(t, *m, it.Text)
+	scanned, seen, anyEdited, err := q.scanPasted(t, *m, it.Text, q.nativeInputs(t, *m))
 	if err != nil {
 		log.Printf("queue %s: pasted message transcript: %v", t.run, err)
 		return false, false
@@ -192,15 +193,28 @@ func (q *runQueue) pastedSentLocked(t target) (sent, edited bool) {
 	return seen, anyEdited
 }
 
-func (q *runQueue) scanPasted(t target, mark pastedMark, text string) (pastedMark, bool, bool, error) {
+func (q *runQueue) scanPasted(t target, mark pastedMark, text string, inputs []queueInput) (pastedMark, bool, bool, error) {
+	if mark.Launch != "" && mark.Launch != t.manifest.LaunchID || mark.Session != "" && mark.Session != t.session {
+		return mark, false, false, nil
+	}
+	previous := mark
 	mark.Path, mark.Offset = resolveTranscriptCursor(t.run, mark.Path, mark.Offset, &mark.Engine)
+	if previous.Launch != "" && previous.Path != "" && (previous.Path != mark.Path || mark.Offset < previous.Offset) {
+		return previous, false, false, nil
+	}
 	if mark.Path == "" || mark.Engine == "" {
 		return mark, false, false, nil
 	}
-	seen, edited, next, err := providers.SawPromptOrAny(mark.Engine, mark.Path, mark.Offset, text)
-	if err == nil && edited {
-		// A prompt can arrive from an earlier native handoff while this paste
-		// is still waiting. Keep the cursor so a redraw can settle the result.
+	var seen, edited bool
+	var next int64
+	var err error
+	if mark.Engine == "codex" {
+		seen, edited, next, err = scanCodexPasted(mark, text, inputs)
+	} else {
+		seen, edited, next, err = providers.SawPromptOrAny(mark.Engine, mark.Path, mark.Offset, text)
+	}
+	if err == nil && seen && (edited || mark.Engine == "codex") {
+		// Keep a candidate through a pending redraw while the draft is present.
 		screen, screenErr := resumeScreen(q.hub.s, t.info.ID)
 		empty := screenErr == nil &&
 			(mark.Engine == "claude" && providers.ClaudeInputBoxEmptyWithDim(screen.Lines, screen.DimRows) ||
@@ -219,7 +233,7 @@ func (q *runQueue) scanPasted(t target, mark pastedMark, text string) (pastedMar
 func (q *runQueue) pastedOut(run string, it queueItem, edited, markSubmitted bool) error {
 	before := q.doc
 	if markSubmitted {
-		q.submitted()
+		q.submitted(time.Now(), nil)
 	}
 	q.doc.PastedOut = &pastedOut{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Edited: edited}
 	if err := q.completePTY(run, it, true, ""); err != nil {
@@ -232,7 +246,7 @@ func (q *runQueue) pastedOut(run string, it queueItem, edited, markSubmitted boo
 // pastedMarkOf is where t's transcript ends now, for a message about to be
 // pasted.
 func pastedMarkOf(t target) *pastedMark {
-	mark := &pastedMark{At: time.Now().UTC(), Engine: t.engine}
+	mark := &pastedMark{At: time.Now().UTC(), Engine: t.engine, Launch: t.manifest.LaunchID, Session: t.session}
 	if m, err := store.Manifest(t.run); err == nil {
 		mark.Path = providers.RunTranscript(m)
 		if st, err := os.Stat(mark.Path); err == nil {
@@ -325,6 +339,13 @@ func (h *queueHub) promptWaitFor(t target, settle, allowDraft bool) string {
 	return h.s.noHookWaitFor(t.prompt, t.name, t.info.ID, settle, allowDraft)
 }
 
+var errQueueLaunchChanged = errHeld{"Agent 已再次启动，等当前终端就绪后再发送"}
+
+func queueLaunchChanged(info ptyd.Info, m model.Manifest) bool {
+	meta := agentOf(info)
+	return meta != nil && meta.Launch != "" && meta.Launch != m.LaunchID
+}
+
 // targetOf finds run's live terminal and its state; terms is the
 // agentTerminals listing.
 func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, error) {
@@ -345,6 +366,9 @@ func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, err
 	v, m, err := h.s.agents.teamWithManifest(run, info.ID, false)
 	if err != nil {
 		return t, err
+	}
+	if queueLaunchChanged(info, m) {
+		return t, errQueueLaunchChanged
 	}
 	t.manifest = m
 	t.view, t.rev, t.engine, t.session = v.View, v.Revision, v.Engine, v.Session
@@ -426,7 +450,13 @@ func autoHold(t target, doc queueDoc, now time.Time) string {
 // A transcript revision can change for unrelated tool events. Only a state
 // transition or fresh, settled turn completion acknowledges the last submit.
 func justSubmitted(doc queueDoc, t target, now time.Time) bool {
-	if doc.SubmittedAt.IsZero() || now.Sub(doc.SubmittedAt) >= queueSettle || t.view.StateStartedAt.After(doc.SubmittedAt) {
+	if doc.SubmittedAt.IsZero() || now.Sub(doc.SubmittedAt) >= queueSettle {
+		return false
+	}
+	if holding, known := submittedCodexHold(doc, t); known {
+		return holding
+	}
+	if t.view.StateStartedAt.After(doc.SubmittedAt) {
 		return false
 	}
 	return t.view.State != state.Done || t.view.Settling || !t.evidenceAt.After(doc.SubmittedAt)
@@ -584,13 +614,6 @@ func nativeHold(t target) string {
 		return "Agent 出错停下了，点「立即发送」或「续跑」"
 	}
 	return ""
-}
-
-// submitted records that a complete instruction went out, so a following
-// paste-only message waits until the Agent has worked on this one.
-func (q *runQueue) submitted() {
-	q.doc.SubmittedAt = time.Now()
-	q.doc.Notice = ""
 }
 
 // errDialog refuses a write while Claude shows a permission dialog
@@ -841,6 +864,8 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 				return markMaybeSent(err)
 			}
 		}
+		input := q.submissionInput(t.manifest, it)
+		submittedAt := time.Now()
 		if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
 			return markMaybeSent(err)
 		}
@@ -854,8 +879,9 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 				q.codexClearedLaunch = t.manifest.LaunchID
 			}
 			q.doc.SubmittedAt = time.Time{}
+			q.doc.SubmittedInput = nil
 		} else {
-			q.submitted()
+			q.submitted(submittedAt, input)
 		}
 	}
 	q.doc.Notice = ""
@@ -971,6 +997,9 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		return true, q.pastedOut(t.run, cur, edited, mark)
 	}
 	it = cur
+	if it.Pasted.Launch != "" && it.Pasted.Launch != t.manifest.LaunchID || it.Pasted.Session != "" && it.Pasted.Session != t.session {
+		return false, markNotSent(errHeld{"这条消息粘在先前的会话；请撤回后重新发送"})
+	}
 	if t.info.ID != "" {
 		defer h.s.lockSubmit(t.info.ID)()
 	}
@@ -1018,13 +1047,15 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 			return false, markNotSent(err)
 		}
 	}
+	input := q.submissionInput(t.manifest, it)
+	submittedAt := time.Now()
 	if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
 		if !errors.Is(err, errAgentInputUnknown) {
 			err = errors.Join(err, q.refusePTY(t.run, it, queued))
 		}
 		return false, markMaybeSent(err)
 	}
-	q.submitted()
+	q.submitted(submittedAt, input)
 	return false, nil
 }
 

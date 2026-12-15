@@ -117,10 +117,12 @@ type QueueOrigin struct {
 // pastedMark is where a pasted message's transcript ended when it went in,
 // so a look can tell that the user sent it in the terminal.
 type pastedMark struct {
-	At     time.Time `json:"at"`
-	Engine string    `json:"engine,omitempty"`
-	Path   string    `json:"path,omitempty"`
-	Offset int64     `json:"offset,omitempty"`
+	At      time.Time `json:"at"`
+	Engine  string    `json:"engine,omitempty"`
+	Path    string    `json:"path,omitempty"`
+	Offset  int64     `json:"offset,omitempty"`
+	Launch  string    `json:"launch,omitempty"`
+	Session string    `json:"session,omitempty"`
 	// Placeholder is the "[Pasted text #N +M lines]" Claude Code folded this
 	// paste into, read the first time the box showed it (the dialog that held
 	// the Enter covers it at paste time): another paste of as many lines gets
@@ -130,8 +132,9 @@ type pastedMark struct {
 
 type queueDoc struct {
 	Items []queueItem `json:"items"`
-	// SubmittedAt is when the last submitted message went in.
-	SubmittedAt time.Time `json:"submitted_at,omitzero"`
+	// SubmittedAt is the start of the last successful submit, before its ACK.
+	SubmittedAt    time.Time   `json:"submitted_at,omitzero"`
+	SubmittedInput *queueInput `json:"submitted_input,omitempty"`
 	// HeldAt is when 「打断」 (POST …/interrupt) stopped the Agent with
 	// messages queued: they, and automatic ones that join later (SCM/CI
 	// failure reports), wait until the user sends a message through Argo,
@@ -1128,6 +1131,9 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 		}
 		if errors.Is(err, errWakeOrigin) {
 			return n, h.discardSession(run, q, it, err)
+		}
+		if errors.Is(err, errQueueLaunchChanged) {
+			return n, nil
 		}
 		if err != nil {
 			if i := indexOf(q.doc.Items, it.ID); i < 0 || q.doc.Items[i].Native == nil {

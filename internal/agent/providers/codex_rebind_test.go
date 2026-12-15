@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -59,6 +60,109 @@ func TestCodexNewThreadRebindsTheRun(t *testing.T) {
 	want, _ := filepath.EvalSymlinks(newPath)
 	if b := BindExplicit(m); b.SessionID != "new" || b.Transcript != want {
 		t.Fatalf("binding = %+v", b)
+	}
+}
+
+func TestForkManifestFollowsCodexNewBeforeObserver(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m, home := codexRebindRun(t, "fork-new")
+	old, holdOld := codexRollout(t, home, "old")
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "old", Transcript: old}); err != nil {
+		t.Fatal(err)
+	}
+	// No root in this home yet. A copy in another home is not the source.
+	_, other := codexRollout(t, t.TempDir(), "old")
+	other()
+	if f, err := ForkManifest(m); err == nil {
+		t.Errorf("no current root: forked %q", f.ForkSourceID)
+	}
+	_, holdNew := codexRollout(t, home, "new")
+	holdNew()
+	f, err := ForkManifest(m) // before Load or LiveCodexThread can refresh the binding
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.ForkSourceID != "new" || f.NativeHome != home || f.RootSessionID != "" || f.Transcript != "" {
+		t.Errorf("fork after /new: source=%q home=%q", f.ForkSourceID, f.NativeHome)
+	}
+	if err := store.Create(f); err != nil {
+		t.Fatal(err)
+	}
+	args, err := LaunchArgs(f, "/example/argo")
+	if tail := args[max(0, len(args)-2):]; err != nil || !slices.Equal(tail, []string{"fork", "new"}) {
+		t.Errorf("fork argv after /new: %q %v", tail, err)
+	}
+	holdOld()
+	if f, err := ForkManifest(m); err == nil {
+		t.Errorf("two open roots: forked %q", f.ForkSourceID)
+	}
+	if b := BindExplicit(m); b.SessionID != "new" {
+		t.Errorf("binding after /new: %+v", b)
+	}
+}
+
+func TestForkManifestChecksSavedCodexRoot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m, home := codexRebindRun(t, "fork-ended")
+	now := time.Now()
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{Exited: &now}); err != nil {
+		t.Fatal(err)
+	}
+	m.RootSessionID = "launch"
+	m.Transcript, _ = codexRollout(t, home, "launch")
+	m.NativeHome = "" // the original rollout still establishes the home
+	saved, _ := codexRollout(t, home, "saved")
+	other, _ := codexRollout(t, t.TempDir(), "saved")
+	manual := model.Manifest{Profile: m.Profile, Transcript: saved}
+	if f, err := ForkManifest(manual); err != nil || f.ForkSourceID != "saved" || f.NativeHome != home {
+		t.Errorf("manual source: forked %q in %q, err=%v", f.ForkSourceID, f.NativeHome, err)
+	}
+	child, _ := codexRollout(t, home, "child")
+	writeLines(t, child, codexMeta("child", "saved", "/root/member"))
+	option, _ := codexRollout(t, home, "--last")
+	for _, tc := range []struct{ id, path, want string }{
+		{"saved", saved, "saved"},
+		{"saved", other, ""},
+		{"wrong", saved, ""},
+		{"child", child, ""},
+		{"--last", option, ""},
+		{"missing", saved + ".missing", ""},
+	} {
+		if err := store.Write(m.ID, "binding.json", Binding{SessionID: tc.id, Transcript: tc.path}); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := ForkManifest(m); (err == nil) != (tc.want != "") || f.ForkSourceID != tc.want {
+			t.Errorf("saved root %q at %q: forked %q, err=%v", tc.id, tc.path, f.ForkSourceID, err)
+		}
+	}
+	if err := store.WriteFile(m.ID, "binding.json", []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := ForkManifest(m); err == nil {
+		t.Errorf("unreadable binding: forked %q", f.ForkSourceID)
+	}
+}
+
+func TestForkManifestBeforeFirstCodexBinding(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m, home := codexRebindRun(t, "unbound-fork")
+	m.ForkSourceID = "parent"
+	_, holdNew := codexRollout(t, home, "new")
+	holdNew()
+	if _, err := ForkManifest(m); err == nil {
+		t.Error("unrelated root accepted before the original fork bound")
+	}
+	old, holdOld := codexRollout(t, home, "old")
+	writeLines(t, old, native("session_meta", object{"id": "old", "forked_from_id": "parent"}, 0))
+	holdOld()
+	if _, err := ForkManifest(m); err == nil || BindExplicit(m).SessionID != "" {
+		t.Error("parent match resolved two open roots")
 	}
 }
 

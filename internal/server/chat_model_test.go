@@ -246,7 +246,7 @@ func TestChatModelSwitchRefusals(t *testing.T) {
 	q.doc.Items, q.later = nil, nil
 	q.mu.Unlock()
 	q.mu.Lock()
-	q.submitted()
+	q.submitted(time.Now(), nil)
 	q.mu.Unlock()
 	if code, _, body := a.restart(t, map[string]any{"model": "fixture-new", "target": origin}); code != http.StatusConflict || !strings.Contains(body, "刚送出") {
 		t.Fatalf("submitted message: %d %s", code, body)

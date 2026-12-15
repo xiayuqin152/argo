@@ -41,6 +41,16 @@ func TestCheckForkHome(t *testing.T) {
 	if err := CheckForkHome(unknown, unknown.Profile); err == nil || !strings.Contains(err.Error(), "引擎「other」无法确定默认会话目录") {
 		t.Fatalf("same-profile native fork with no engine default: %v", err)
 	}
+	codex := model.Manifest{NativeHome: a, Profile: model.Profile{Name: "Codex", Engine: "codex", NativeHome: a}}
+	target := codex.Profile
+	target.NativeHome = b
+	if err := CheckForkHome(codex, target); err == nil {
+		t.Error("same profile name accepted a different Codex home")
+	}
+	target.NativeHome = alias
+	if err := CheckForkHome(codex, target); err != nil {
+		t.Errorf("same Codex home through an alias: %v", err)
+	}
 }
 
 // The history library's resume/fork uses the same comparison on a session's

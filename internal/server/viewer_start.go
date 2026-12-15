@@ -37,14 +37,14 @@ func (c *cliReadyClock) started(at time.Time) {
 func openingPromptID(run string) string { return "opening-" + run }
 
 // beginStart holds the queue and saves any opening prompt before ptyd publishes the terminal.
-func (q *runQueue) beginStart(run, text string) error {
+func (q *runQueue) beginStart(run string, opening queueItem) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	// Pending worktree launches keep their run ID when a failed launch is retried.
 	id := openingPromptID(run)
-	if text != "" && indexOf(q.doc.Items, id) < 0 && !slices.Contains(q.doc.Sent, id) {
-		it := queueItem{ID: id, Text: text, Submit: true, Source: "quick-command", Created: time.Now().UTC()}
-		if err := q.appendItem(run, it); err != nil {
+	if opening.Text != "" && indexOf(q.doc.Items, id) < 0 && !slices.Contains(q.doc.Sent, id) {
+		opening.ID, opening.Created = id, time.Now().UTC()
+		if err := q.appendItem(run, opening); err != nil {
 			return err
 		}
 	}
@@ -83,18 +83,4 @@ func (s *Server) viewerIntent(engine string, requested bool) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// Protected launches hold the existing queue before the terminal is published.
-// First instructions (including paste-only forks) persist before readiness.
-func (s *Server) launchFirst(term, source string, m model.Manifest, text string, submit, protected bool) error {
-	if text == "" {
-		return nil
-	}
-	if protected {
-		_, err := s.Deliver(m.ID, text, DeliverOptions{Submit: submit, Source: source, When: "queue"})
-		return err
-	}
-	s.goBG(func() { s.deliverFirstFrom(term, source, m, text, submit) })
-	return nil
 }

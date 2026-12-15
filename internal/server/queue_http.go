@@ -556,9 +556,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				}
 				continue
 			}
-			if handled {
-				q.submitted()
-			} else {
+			if !handled {
 				preOffset, hasPreOffset = t.preWriteTranscriptEOF()
 				if err := s.queue.write(q, t, it); err != nil {
 					if errors.Is(err, errWakeOrigin) {

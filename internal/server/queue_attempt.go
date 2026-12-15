@@ -188,6 +188,7 @@ func queueSessionItem(it queueItem) sessionQueueItem {
 	row := sessionQueueItem{Item: it, Attempt: it.attempt}
 	if it.Native != nil {
 		row.NativeHome, row.Terminal = it.Native.home, it.Native.terminal
+		row.NativeInput = it.Native.input
 	}
 	return row
 }
@@ -198,6 +199,7 @@ func (row sessionQueueItem) restoreItem() queueItem {
 	it.attempt = row.Attempt
 	if it.Native != nil {
 		it.Native.home, it.Native.terminal = row.NativeHome, row.Terminal
+		it.Native.input = row.NativeInput
 	}
 	return it
 }

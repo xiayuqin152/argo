@@ -55,7 +55,7 @@ func TestViewerFailedStartKeepsQueueHeld(t *testing.T) {
 	s := &Server{ctx: context.Background(), PTY: &ptyd.Client{Socket: "/missing-viewer-test-socket"}}
 	q := &runQueue{loaded: true, doc: queueDoc{Items: []queueItem{{ID: "opening", Text: "keep this opening message", Submit: true}}}}
 	s.queue = &queueHub{s: s, runs: map[string]*runQueue{m.ID: q}, kickCh: make(chan string, 1)}
-	if err := q.beginStart(m.ID, ""); err != nil {
+	if err := q.beginStart(m.ID, queueItem{}); err != nil {
 		t.Fatal(err)
 	}
 	s.watchQueueStart("term", m, q, false)
@@ -146,7 +146,7 @@ func viewerBoundaryQueue(t *testing.T, client *ptyd.Client, ctx context.Context)
 	q := &runQueue{loaded: true, doc: queueDoc{Items: []queueItem{{ID: "opening", Text: "keep this first message", Submit: true}}}}
 	s := &Server{ctx: ctx, PTY: client}
 	s.queue = &queueHub{s: s, runs: map[string]*runQueue{m.ID: q}, kickCh: make(chan string, 4)}
-	if err := q.beginStart(m.ID, ""); err != nil {
+	if err := q.beginStart(m.ID, queueItem{}); err != nil {
 		t.Fatal(err)
 	}
 	return s, q, m
