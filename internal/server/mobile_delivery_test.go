@@ -91,8 +91,23 @@ func TestMobileQueuedMessageResumeRejectsChangedSession(t *testing.T) {
 		t.Fatalf("replacement session received input: %q, %v", input, err)
 	}
 	e.s.queue.deliverAll()
-	if q := getQueue(t, e, m.ID); len(q.Items) != 0 || q.Notice == "" {
-		t.Fatalf("obsolete message not withdrawn: %+v", q)
+	// A human draft is recoverable, unlike obsolete automatic feedback.
+	view := getQueue(t, e, m.ID)
+	if len(view.Items) != 1 || !view.Items[0].detached() || view.Items[0].Text != "old conversation only" || view.Hold != detachedQueueHold {
+		t.Fatalf("original phone draft lost or left sendable: %+v", view)
+	}
+	url := "/api/agents/" + m.ID + "/queue"
+	var flushed DeliverResult
+	e.api(http.MethodPost, url+"/flush", nil, &flushed)
+	if flushed.Delivered || len(flushed.Queue.Items) != 1 || !flushed.Queue.Items[0].detached() {
+		t.Fatalf("flush consumed a draft from another session: %+v", flushed)
+	}
+	if input, err := os.ReadFile(filepath.Join(e.home, "input-"+m.ID)); err != nil || len(input) != 0 {
+		t.Fatalf("flush sent input to a replacement: %q, %v", input, err)
+	}
+	e.api(http.MethodDelete, url+"/"+view.Items[0].ID, nil, nil)
+	if after := getQueue(t, e, m.ID); len(after.Items) != 0 || after.Hold != "" || after.Notice == detachedQueueHold {
+		t.Fatalf("explicit withdrawal did not remove the original draft: %+v", after)
 	}
 }
 
@@ -281,4 +296,3 @@ func TestMobileDeliveryPasteAttachmentDirectInErrorAndBehindQueuedSubmit(t *test
 	}
 	waitNotificationInput(t, e, m.ID, ps+img1+pe+ps+img2+pe)
 }
-

@@ -277,7 +277,7 @@ func onlySession(items []queueItem) []queueItem {
 // checkIdentity is called while the terminal submit lock is held, at each
 // side effect. Debate bootstrap has its own explicit first-task permission;
 // once bound it returns the same identity used by the native reader.
-func (h *queueHub) checkIdentity(t target, it queueItem) error {
+func (h *queueHub) checkIdentity(q *runQueue, t target, it queueItem) error {
 	if it.Source == debateSource {
 		_, err := h.s.debate().queueIdentity(t.run, it.ID, true)
 		return err
@@ -292,22 +292,55 @@ func (h *queueHub) checkIdentity(t target, it queueItem) error {
 	if err != nil {
 		return err
 	}
-	if !it.Target.Matches(managedOrigin(man)) {
+	origin := managedOrigin(man)
+	if man.Profile.Engine == "codex" {
+		clearing, err := q.codexClearing(t.run, origin.Session, man.LaunchID)
+		if err != nil {
+			return err
+		}
+		if clearing {
+			return errWakeOrigin
+		}
+	}
+	if !it.Target.Matches(origin) {
 		return errWakeOrigin
 	}
 	return nil
 }
 
-// discardSession withdraws obsolete automatic input and keeps its reason in
-// the queue and approval audit. Approval execution/decision remains intact.
+func (it queueItem) sessionFeedback() bool {
+	switch it.Source {
+	case "approval", "automation", "wake", debateSource, conditionSource, terminalContinueSource:
+		return true
+	}
+	return false
+}
+
+// Hold messages bound to an old conversation with their full body. Obsolete
+// automatic feedback still uses its withdrawal and approval audit.
 func (h *queueHub) discardSession(run string, q *runQueue, it queueItem, reason error) error {
-	q.retainQueueAttempt(it, false, "原 Agent 会话已变化或无法确认，没有发送")
-	q.doc.Items = slices.DeleteFunc(slices.Clone(q.doc.Items), func(x queueItem) bool { return x.ID == it.ID })
-	q.doc.Notice = "原 Agent 会话已变化或无法确认，结果不自动回传：" + reason.Error()
+	i := indexOf(q.doc.Items, it.ID)
+	feedback := it.sessionFeedback()
+	if i < 0 || (q.doc.Items[i].Parked && !feedback) {
+		return nil
+	}
+	before, hidden := q.doc, q.hidden
+	q.doc.Items = slices.Clone(before.Items)
+	if feedback {
+		q.retainQueueAttempt(it, false, "原 Agent 会话已变化或无法确认，没有发送")
+		q.doc.Items = slices.Delete(q.doc.Items, i, i+1)
+		q.doc.Notice = "原 Agent 会话已变化或无法确认，结果不自动回传：" + reason.Error()
+	} else {
+		q.doc.Items[i].Parked = true
+	}
+	if err := q.save(run); err != nil {
+		q.doc, q.hidden = before, hidden
+		return err
+	}
 	if it.Origin != nil && it.Origin.Kind == "approval" {
 		h.s.approvals.stopFeedback(it.Origin.Ref, reason)
 	}
-	return q.save(run)
+	return nil
 }
 
 // Text purging takes the very same lock as every queue writer and invalidates

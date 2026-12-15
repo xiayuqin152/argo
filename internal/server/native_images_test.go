@@ -351,10 +351,9 @@ func TestNativeImagesManagedCodexBypassNativeDeliver(t *testing.T) {
 	if !strings.Contains(string(beforeQueueLog), "native text only") {
 		t.Fatalf("expected text-only in codex queueLog: %q", beforeQueueLog)
 	}
-	// Advance Codex turn revision so the next message delivers immediately rather than waiting on justSubmitted.
-	c.record("event_msg", map[string]any{"type": "task_started"})
+	c.startPrompt("native text only")
 	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Working })
-	c.record("event_msg", map[string]any{"type": "task_complete"})
+	c.record("event_msg", map[string]any{"type": "task_complete", "turn_id": "t1"})
 	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Done })
 
 	// Image + text MUST bypass `codex queue` and write directly to PTY!

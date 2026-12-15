@@ -72,7 +72,10 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			t.Cleanup(func() { close(responses); listener.Close(); <-done })
 
 			run := "queue-" + name
-			testRun(t, run)
+			manifest := model.Manifest{ID: run, LaunchID: "fixture-launch", Profile: model.Profile{Engine: "claude"}}
+			if err := store.Create(manifest); err != nil {
+				t.Fatal(err)
+			}
 			s := &Server{PTY: &ptyd.Client{Socket: socket}}
 			s.loadEvery.Store(int64(time.Hour))
 			s.agents = newAgentHub(s)
@@ -82,7 +85,7 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			close(ready)
 			now := time.Now()
 			s.agents.runs[run] = &agentRun{
-				manifest: model.Manifest{ID: run, LaunchID: "fixture-launch", Profile: model.Profile{Engine: "claude"}},
+				manifest: manifest,
 				ready:    ready, loadedAt: now, viewAt: now, viewRev: "fixture",
 				snap:         model.Snapshot{Revision: "fixture", Agents: []model.Agent{{ID: "lead", Status: model.Done, StatusAt: now}}},
 				view:         teamView{Engine: "claude", Revision: "fixture"},

@@ -18,6 +18,8 @@ import (
 
 var errPTYInFlight = errors.New("终端输入可能已开始，尚未保存完成回执")
 
+var queueWriteAgentInput = (*Server).writeAgentInput
+
 // claimPTY commits the no-replay state before any bytes may reach the PTY.
 // The existing session queue keeps it away from legacy queue.json readers.
 // Only a definite no-input refusal may restore the original queued item.
@@ -85,6 +87,35 @@ func (q *runQueue) pastedHead() *queueItem {
 		return &q.doc.Items[i]
 	}
 	return nil
+}
+
+// A draft whose composer has been replaced keeps its original payload and
+// cursor for inspection. It no longer owns the replacement composer.
+func (q *runQueue) parkDetachedPaste(t target) (bool, error) {
+	it := q.pastedHead()
+	if it == nil || it.Native != nil || it.DeliveryUnknown != "" || t.hold != "" {
+		return false, nil
+	}
+	m, err := store.Manifest(t.run)
+	if err != nil {
+		return false, err
+	}
+	session := managedOrigin(m).Session
+	mark := it.Pasted
+	newLaunch := mark.Launch != "" && m.LaunchID != "" && mark.Launch != m.LaunchID
+	newSession := mark.Session != "" && session != "" && mark.Session != session
+	if !newLaunch && !newSession {
+		return false, nil
+	}
+	before := q.doc
+	i := indexOf(before.Items, it.ID)
+	q.doc.Items = slices.Clone(before.Items)
+	q.doc.Items[i].Parked = true
+	if err := q.save(t.run); err != nil {
+		q.doc = before
+		return false, err
+	}
+	return true, nil
 }
 
 // resolveTranscriptCursor lazily resolves the run's current transcript path
@@ -248,12 +279,28 @@ func (q *runQueue) pastedOut(run string, it queueItem, edited, markSubmitted boo
 func pastedMarkOf(t target) *pastedMark {
 	mark := &pastedMark{At: time.Now().UTC(), Engine: t.engine, Launch: t.manifest.LaunchID, Session: t.session}
 	if m, err := store.Manifest(t.run); err == nil {
+		mark.Session = managedOrigin(m).Session
 		mark.Path = providers.RunTranscript(m)
 		if st, err := os.Stat(mark.Path); err == nil {
 			mark.Offset = st.Size()
 		}
 	}
 	return mark
+}
+
+func (mark *pastedMark) checkCurrent(run string) error {
+	if mark == nil || (mark.Launch == "" && mark.Session == "") {
+		return nil
+	}
+	m, err := store.Manifest(run)
+	if err != nil {
+		return err
+	}
+	if (mark.Launch != "" && mark.Launch != m.LaunchID) ||
+		(mark.Session != "" && mark.Session != managedOrigin(m).Session) {
+		return errWakeOrigin
+	}
+	return nil
 }
 
 // target is where run's messages go right now.
@@ -704,7 +751,7 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 		defer h.s.lockSubmit(termID)() // one writer from paste to Enter
 	}
 	if it.Target != nil {
-		if err := h.checkIdentity(t, it); err != nil {
+		if err := h.checkIdentity(q, t, it); err != nil {
 			return markNotSent(err)
 		}
 	}
@@ -744,6 +791,16 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 	var mark *pastedMark
 	if it.Submit {
 		mark = pastedMarkOf(t)
+		if clear := q.doc.CodexClear; clear != nil && clear.Launch == mark.Launch && clear.Session == mark.Session {
+			// The first paste into the fresh composer has no transcript yet.
+			mark.Session, mark.Path, mark.Offset = "", "", 0
+		}
+	}
+	checkPastedOrigin := func() error {
+		if it.Target != nil {
+			return h.checkIdentity(q, t, it)
+		}
+		return mark.checkCurrent(t.run)
 	}
 	pasted := false
 	if persist {
@@ -763,6 +820,10 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 					} else {
 						err = markNotSent(err)
 					}
+				} else if !it.sessionFeedback() {
+					err = fmt.Errorf("%w: 正文已粘贴，会话变化后没有按回车：%v", errAgentInputUnknown, err)
+					q.markUnknown(it, err)
+					err = markMaybeSent(err)
 				} else {
 					err = markMaybeSent(err)
 				}
@@ -782,7 +843,7 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 		}()
 	}
 	if it.Target != nil {
-		if err := h.checkIdentity(t, it); err != nil {
+		if err := h.checkIdentity(q, t, it); err != nil {
 			return markNotSent(err)
 		}
 	}
@@ -795,13 +856,12 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 	recheckAfterPaste := func() error {
 		// Mid-paste (more images or text remain): any dialog aborts without
 		// falsely marking the incomplete paste as errPasted (ready for Enter).
-		if perm, dialog := h.screenDialogBlock(t, hooked, false); perm || dialog {
-			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
+		perm, dialog := h.screenDialogBlock(t, hooked, false)
+		if err := checkPastedOrigin(); err != nil {
+			return markMaybeSent(err)
 		}
-		if it.Target != nil {
-			if err := h.checkIdentity(t, it); err != nil {
-				return markMaybeSent(err)
-			}
+		if perm || dialog {
+			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
 		}
 		return nil
 	}
@@ -811,7 +871,7 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 				return err
 			}
 		}
-		if err = h.s.writeAgentInput(t.info, bracketedPaste(img+" "), true); err != nil {
+		if err = queueWriteAgentInput(h.s, t.info, bracketedPaste(img+" "), true); err != nil {
 			if pasted {
 				return markMaybeSent(err)
 			}
@@ -831,7 +891,7 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 				return err
 			}
 		}
-		if err = h.s.writeAgentInput(t.info, bracketedPaste(it.Text), true); err != nil {
+		if err = queueWriteAgentInput(h.s, t.info, bracketedPaste(it.Text), true); err != nil {
 			if pasted {
 				return markMaybeSent(err)
 			}
@@ -851,7 +911,11 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 				return markMaybeSent(errNoEnter{msg: wait + "；在终端里处理后自己按回车"})
 			}
 		}
-		if perm, dialog := h.screenDialogBlock(t, hooked, false); perm {
+		perm, dialog := h.screenDialogBlock(t, hooked, false)
+		if err := checkPastedOrigin(); err != nil {
+			return markMaybeSent(err)
+		}
+		if perm {
 			if err := q.keepPasted(t.run, it, mark); err != nil {
 				return markMaybeSent(err)
 			}
@@ -859,32 +923,49 @@ func (h *queueHub) writePTYWith(q *runQueue, t target, it queueItem, persist, ch
 		} else if dialog {
 			return markMaybeSent(errNoEnter{msg: dialogNoEnter, dialog: true})
 		}
-		if it.Target != nil {
-			if err := h.checkIdentity(t, it); err != nil {
-				return markMaybeSent(err)
-			}
-		}
-		input := q.submissionInput(t.manifest, it)
-		submittedAt := time.Now()
-		if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
+		if err := h.submitPTY(q, t, it); err != nil {
 			return markMaybeSent(err)
-		}
-		if t.engine == "codex" && len(it.Images) == 0 && isCodexClearCommand(it.Text) {
-			session := t.session
-			if session == "" && t.manifest.ID != "" {
-				session = providers.LiveCodexThread(t.manifest)
-			}
-			if session != "" {
-				q.codexClearedSession = session
-				q.codexClearedLaunch = t.manifest.LaunchID
-			}
-			q.doc.SubmittedAt = time.Time{}
-			q.doc.SubmittedInput = nil
-		} else {
-			q.submitted(submittedAt, input)
 		}
 	}
 	q.doc.Notice = ""
+	return nil
+}
+
+// A clear can take effect even if loomd dies before the Enter acknowledgement.
+// Save its fence at the existing queue checkpoint before writing the key.
+func (h *queueHub) submitPTY(q *runQueue, t target, it queueItem) error {
+	if t.engine != "codex" || !it.clearsSession(t.engine) {
+		input := q.submissionInput(t.manifest, it)
+		at := time.Now()
+		if err := queueWriteAgentInput(h.s, t.info, []byte("\r"), true); err != nil {
+			return err
+		}
+		q.submitted(at, input)
+		return nil
+	}
+
+	before := q.doc
+	// The cached team target can still name a previous conversation.
+	if session := providers.LiveCodexThread(t.manifest); session != "" {
+		q.doc.CodexClear = &codexClear{Session: session, Launch: t.manifest.LaunchID}
+		q.submitted(time.Time{}, nil)
+		if err := q.writeOrdinaryDoc(t.run); err != nil {
+			q.doc = before
+			return fmt.Errorf("保存会话切换状态失败，没有按回车：%w", err)
+		}
+	}
+	if err := queueWriteAgentInput(h.s, t.info, []byte("\r"), true); err != nil {
+		if q.doc.CodexClear != before.CodexClear && !errors.Is(err, errAgentInputUnknown) {
+			fenced := q.doc
+			q.doc = before
+			if saveErr := q.writeOrdinaryDoc(t.run); saveErr != nil {
+				q.doc = fenced
+				return errors.Join(err, saveErr)
+			}
+		}
+		return err
+	}
+	q.submitted(time.Time{}, nil)
 	return nil
 }
 
@@ -946,7 +1027,7 @@ func (h *queueHub) notePlaceholder(t target, it *queueItem) {
 // q is locked. sent says the user sent it in the terminal meanwhile.
 func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, err error) {
 	if it.Target != nil {
-		if err := h.checkIdentity(t, it); err != nil {
+		if err := h.checkIdentity(q, t, it); err != nil {
 			return false, markNotSent(err)
 		}
 	}
@@ -997,16 +1078,26 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 		return true, q.pastedOut(t.run, cur, edited, mark)
 	}
 	it = cur
-	if it.Pasted.Launch != "" && it.Pasted.Launch != t.manifest.LaunchID || it.Pasted.Session != "" && it.Pasted.Session != t.session {
-		return false, markNotSent(errHeld{"这条消息粘在先前的会话；请撤回后重新发送"})
+	if it.Parked {
+		return false, markNotSent(errHeld{detachedQueueHold})
 	}
 	if t.info.ID != "" {
 		defer h.s.lockSubmit(t.info.ID)()
 	}
-	if it.Target != nil {
-		if err := h.checkIdentity(t, it); err != nil {
-			return false, markNotSent(err)
+	checkDraftOwner := func() error {
+		if err := it.Pasted.checkCurrent(t.run); err != nil {
+			if errors.Is(err, errWakeOrigin) {
+				return errHeld{detachedQueueHold}
+			}
+			return err
 		}
+		if it.Target != nil {
+			return h.checkIdentity(q, t, it)
+		}
+		return nil
+	}
+	if err := checkDraftOwner(); err != nil {
+		return false, markNotSent(err)
 	}
 	if why := h.debateHold(t, it); why != "" {
 		return false, markNotSent(errHeld{why})
@@ -1039,23 +1130,18 @@ func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, 
 	if err != nil {
 		return false, markNotSent(err)
 	}
-	if it.Target != nil {
-		if err := h.checkIdentity(t, it); err != nil {
-			if rerr := q.refusePTY(t.run, it, queued); rerr != nil {
-				return false, markMaybeSent(errors.Join(err, rerr))
-			}
-			return false, markNotSent(err)
+	if err := checkDraftOwner(); err != nil {
+		if rerr := q.refusePTY(t.run, it, queued); rerr != nil {
+			return false, markMaybeSent(errors.Join(err, rerr))
 		}
+		return false, markNotSent(err)
 	}
-	input := q.submissionInput(t.manifest, it)
-	submittedAt := time.Now()
-	if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
+	if err := h.submitPTY(q, t, it); err != nil {
 		if !errors.Is(err, errAgentInputUnknown) {
 			err = errors.Join(err, q.refusePTY(t.run, it, queued))
 		}
 		return false, markMaybeSent(err)
 	}
-	q.submitted(submittedAt, input)
 	return false, nil
 }
 
@@ -1094,8 +1180,7 @@ func (h *queueHub) automaticPageHold(t target, it queueItem) string {
 	if it.Source == debateSource {
 		return ""
 	}
-	switch it.Source {
-	case "automation", "approval", "wake", conditionSource, terminalContinueSource:
+	if it.sessionFeedback() {
 		return h.s.pageDraftHold(t.info.ID)
 	}
 	if it.Target == nil || !it.Submit {
@@ -1114,6 +1199,8 @@ func (h *queueHub) automaticPageHold(t target, it queueItem) string {
 const parkedContinue = "打断前排队的消息在等你决定（会话已清空），没有自动续跑"
 
 const parkedHold = "会话已清空（/clear）：打断前排队的消息不会自动送进新会话，点「立即发送」确认送出，或撤回"
+
+const detachedQueueHold = "消息仍归属原会话，可查看全文或撤回"
 
 // errUserFirst is a UserFirst delivery that gave way to the user's messages.
 type errUserFirst struct{ msg string }

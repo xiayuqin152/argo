@@ -93,7 +93,6 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeOrigin), "session_changed"))
 		return
 	}
-	since := time.Now().Add(-time.Millisecond) // the transcript stamps milliseconds
 	deliverRes, err := s.Deliver(run, "/model "+id, DeliverOptions{
 		Submit:        true,
 		Source:        "model",
@@ -120,8 +119,14 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 	if info, terr := s.agentViewTerminal(run); terr == nil && info.Alive {
 		termID = info.ID
 	}
+	// Claude stamps local command output to the millisecond. The result can
+	// be written before the terminal acknowledges the Enter.
+	since := deliverRes.submittedAt.Truncate(time.Millisecond).Add(-time.Nanosecond)
+	var recorded bool
 	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
-		return providers.ClaudeLocalCommandAfter(m, since)
+		text, found := providers.ClaudeLocalCommandAfter(m, since)
+		recorded = found
+		return text, found
 	}, func(allowConfirm bool) (string, bool) {
 		return s.confirmClaudeModelSwitch(termID, run, target, allowConfirm)
 	})
@@ -135,6 +140,11 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		}
 		writeJSON(w, http.StatusOK, modelSwitch{Message: msg})
 		return
+	}
+	if recorded {
+		if err := s.queue.ackCommand(run, deliverRes.submittedAt); err != nil {
+			log.Printf("agent %s: save /model receipt: %v", run, err)
+		}
 	}
 	if !strings.HasPrefix(out, "Set model to") {
 		writeJSON(w, http.StatusOK, modelSwitch{Message: out})
@@ -165,6 +175,29 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, modelSwitch{Switched: true, Model: id, Message: out, Resume: &res})
+}
+
+// A local command finishes without an assistant turn. Leave newer input
+// alone when a slow command's output arrives after another submission.
+func (h *queueHub) ackCommand(run string, at time.Time) error {
+	q, err := h.get(run)
+	if err != nil {
+		return err
+	}
+	defer h.release(run, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.doc.SubmittedAt.Equal(at) {
+		return nil
+	}
+	before := q.doc
+	q.doc.SubmittedAt, q.doc.SubmittedInput = time.Time{}, nil
+	if err := q.writeOrdinaryDoc(run); err != nil {
+		q.doc = before
+		return err
+	}
+	q.invalidateSummary(run)
+	return nil
 }
 
 // terminalModel handles POST /api/terminals/{id}/model: unified in-place Claude

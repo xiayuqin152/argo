@@ -344,8 +344,8 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 		t.Fatalf("steady deliverReady spuriously rewrote queue.json: before=%v after=%v", stBefore.ModTime(), stAfter.ModTime())
 	}
 
-	// Clearing Pasted.Path (simulating a pasted item before transcript binding)
-	// and switching to a new bound session transcript must lazily resolve Path
+	// A paste made before binding has neither a path nor a session. Binding
+	// the first transcript must lazily resolve the path
 	// and detect the sent prompt.
 	q, err := e.s.queue.get(run)
 	if err != nil {
@@ -354,6 +354,7 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 	defer e.s.queue.release(run, q)
 	q.mu.Lock()
 	q.doc.Items[0].Pasted.Path = ""
+	q.doc.Items[0].Pasted.Session = ""
 	q.doc.Items[0].Pasted.Offset = 9999
 	q.mu.Unlock()
 

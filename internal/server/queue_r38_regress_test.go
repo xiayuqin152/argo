@@ -104,7 +104,7 @@ func TestDeliverHonorsInterruptingOnNowAndDirectAuto(t *testing.T) {
 }
 
 // Bug #15: queueHub.deliverAll must not evict newly created or concurrently
-// touched runQueue entries (e.g. q.starting=true or q.codexClearedSession)
+// touched runQueue entries (e.g. a startup hold or a pending Codex clear)
 // against a stale agentTerminals() snapshot, while genuinely removed runs are
 // still evicted on a subsequent pass without leaking h.runs.
 func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
@@ -138,7 +138,7 @@ func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	qr.mu.Lock()
-	qr.codexClearedSession = "old-thread"
+	qr.doc.CodexClear = &codexClear{Session: "old-thread"}
 	qr.mu.Unlock()
 	h.release(reusedRun, qr)
 
@@ -182,7 +182,7 @@ func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	qr2.mu.Lock()
-	qr2.codexClearedSession = "reused-thread"
+	qr2.doc.CodexClear = &codexClear{Session: "reused-thread"}
 	qr2.mu.Unlock()
 	h.release(reusedRun, qr2)
 
@@ -201,8 +201,8 @@ func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
 	if gotNew == nil || !gotNew.starting {
 		t.Fatalf("newRun evicted or wiped starting guard during stale deliverAll: %+v", gotNew)
 	}
-	if gotReused == nil || gotReused.codexClearedSession != "reused-thread" {
-		t.Fatalf("reusedRun evicted or wiped codexClearedSession during stale deliverAll: %+v", gotReused)
+	if gotReused == nil || gotReused.doc.CodexClear == nil || gotReused.doc.CodexClear.Session != "reused-thread" {
+		t.Fatalf("reusedRun evicted or wiped its Codex clear during stale deliverAll: %+v", gotReused)
 	}
 
 	// Next deliverAll pass with newRun/reusedRun still absent and untouched must

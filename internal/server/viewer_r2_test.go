@@ -204,7 +204,7 @@ func TestViewerR2PageResumeAndForkReachStrictCreate(t *testing.T) {
 			}
 			if action == "agent-fork" {
 				// /new was submitted, but the old rollout is still the only open file.
-				s.queue.runs[f.old.ID] = &runQueue{codexClearedSession: f.old.RootSessionID}
+				s.queue.runs[f.old.ID] = &runQueue{loaded: true, doc: queueDoc{CodexClear: &codexClear{Session: f.old.RootSessionID, Launch: f.old.LaunchID}}}
 				if _, err := s.fork(f.old.ID, forkRequest{}); err == nil || len(creates) != 0 {
 					t.Fatal("fork started on the cleared thread")
 				}

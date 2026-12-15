@@ -83,9 +83,9 @@ type queueItem struct {
 	Source  string    `json:"source,omitempty"` // reference | note | drop | fork | composer | …
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated,omitzero"`
-	// Parked: queued before 「打断」 for a conversation that has been
-	// cleared since (/clear): it is never sent on its own, only by 「立即发送」
-	// (BG68-01).
+	// Parked messages never send automatically. An unbound message held
+	// across /clear needs explicit submission. A bound draft stays with its
+	// original conversation and is excluded from bulk submission.
 	Parked bool `json:"parked,omitempty"`
 	// NotBefore is when a scheduled message (queue_later.go) may go.
 	NotBefore time.Time `json:"not_before,omitzero"`
@@ -135,6 +135,9 @@ type queueDoc struct {
 	// SubmittedAt is the start of the last successful submit, before its ACK.
 	SubmittedAt    time.Time   `json:"submitted_at,omitzero"`
 	SubmittedInput *queueInput `json:"submitted_input,omitempty"`
+	// CodexClear fences the old native thread after a PTY /new or /clear.
+	// loomd can restart while the same CLI still has the old rollout open.
+	CodexClear *codexClear `json:"codex_clear,omitempty"`
 	// HeldAt is when 「打断」 (POST …/interrupt) stopped the Agent with
 	// messages queued: they, and automatic ones that join later (SCM/CI
 	// failure reports), wait until the user sends a message through Argo,
@@ -173,6 +176,11 @@ type queueDoc struct {
 	// Bounded separately from Sent so ordinary send turnover cannot resurrect
 	// a stale queue-later.json copy.
 	RetiredLater []string `json:"retired_later,omitempty"`
+}
+
+type codexClear struct {
+	Session string `json:"session"`
+	Launch  string `json:"launch"`
 }
 
 const (
@@ -407,15 +415,6 @@ type runQueue struct {
 	// switchingModel claims an idle restart without holding mu across restore,
 	// which itself initializes this queue for protected viewer startup.
 	switchingModel bool
-	// codexClearedSession holds the Codex thread ID that was active when /new
-	// or /clear was written to this run's PTY (scoped to codexClearedLaunch so
-	// restarting the run clears any stale mark). While LiveCodexThread(m) still
-	// reports that pre-clear thread (before Codex opens a new rollout fd),
-	// native `codex queue` delivery is bypassed and /chat returns a fresh
-	// cleared page; it auto-clears once LiveCodexThread moves to a new session
-	// or the run relaunches.
-	codexClearedSession string
-	codexClearedLaunch  string
 	// later are the scheduled messages (queue_later.go); laterErr is set when
 	// their file cannot be used. laterDirty tracks a failed queue-later.json
 	// rewrite after durable retirement so subsequent ticks retry saveLater.
@@ -685,7 +684,7 @@ func (h *queueHub) release(run string, q *runQueue) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	q.users--
-	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.codexClearedSession == "" && !q.laterDirty {
+	if q.users == 0 && len(q.doc.Items) == 0 && len(q.later) == 0 && q.doc.SubmittedAt.IsZero() && !q.starting && q.doc.CodexClear == nil && !q.laterDirty {
 		delete(h.runs, run)
 		return
 	}
@@ -693,8 +692,11 @@ func (h *queueHub) release(run string, q *runQueue) {
 	q.gen = h.gen
 }
 
-func isCodexClearCommand(text string) bool {
-	cmd := providers.SlashCommandOf("codex", text)
+func (it queueItem) clearsSession(engine string) bool {
+	if !it.Submit || len(it.Images) != 0 {
+		return false
+	}
+	cmd := providers.SlashCommandOf(engine, it.Text)
 	return cmd != nil && (cmd.Name == "new" || cmd.Name == "clear")
 }
 
@@ -709,27 +711,43 @@ func (s *Server) codexSessionCleared(run, session, launch string) bool {
 }
 
 func (h *queueHub) isCodexCleared(run, session, launch string) bool {
-	h.mu.Lock()
-	q := h.runs[run]
-	if q != nil {
-		q.users++
-	}
-	h.mu.Unlock()
-	if q == nil {
+	q, err := h.get(run)
+	if err != nil {
 		return false
 	}
 	defer h.release(run, q)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.codexClearedSession == "" {
+	if q.doc.CodexClear == nil {
 		return false
 	}
-	if q.codexClearedSession != session || (q.codexClearedLaunch != "" && launch != "" && q.codexClearedLaunch != launch) {
-		q.codexClearedSession = ""
-		q.codexClearedLaunch = ""
+	m, err := store.Manifest(run)
+	if err != nil {
 		return false
 	}
-	return true
+	cleared, err := q.codexClearing(run, providers.LiveCodexThread(m), m.LaunchID)
+	if err != nil {
+		log.Printf("queue %s: save Codex rebind: %v", run, err)
+	}
+	return cleared && session == q.doc.CodexClear.Session && (launch == "" || launch == m.LaunchID)
+}
+
+// Keep the fence during an unbound rollout gap. A confirmed session or CLI
+// launch change consumes it durably, including when the old thread is resumed.
+func (q *runQueue) codexClearing(run, session, launch string) (bool, error) {
+	mark := q.doc.CodexClear
+	if mark == nil {
+		return false, nil
+	}
+	if (session == "" || session == mark.Session) && (launch == "" || launch == mark.Launch) {
+		return true, nil
+	}
+	q.doc.CodexClear = nil
+	if err := q.writeOrdinaryDoc(run); err != nil {
+		q.doc.CodexClear = mark
+		return false, err
+	}
+	return false, nil
 }
 
 // count is the number of queued and scheduled messages of run (0 when it
@@ -1034,24 +1052,30 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 	if h.maybeClearTimedOutStarting(q, t) {
 		notify = true
 	}
-	for _, it := range slices.Clone(q.doc.Items) {
-		if it.Native == nil && it.DeliveryUnknown == "" && it.Target != nil && it.Source != debateSource {
-			if err := h.checkIdentity(t, it); errors.Is(err, errWakeOrigin) {
-				if err := h.discardSession(run, q, it, err); err != nil {
-					return 0, err
-				}
-			}
-		}
-	}
 	if !q.doc.HeldAt.IsZero() && t.userAt.After(q.doc.HeldAt) {
 		// The user carried on in the terminal: a prompt reached the CLI.
-		q.releaseHold(t)
+		q.releaseHold(t, false)
 		if err := q.save(run); err != nil {
 			return 0, err
 		}
 	}
 	if _, err := h.promoteDue(run, q, time.Now()); err != nil {
 		log.Printf("queue %s: scheduled messages: %v", run, err)
+	}
+	if parked, err := q.parkDetachedPaste(t); err != nil {
+		return 0, err
+	} else if parked {
+		notify = true
+	}
+	for _, it := range slices.Clone(q.doc.Items) {
+		if it.Native == nil && it.DeliveryUnknown == "" && it.Target != nil && it.Source != debateSource && (!it.Parked || it.sessionFeedback()) {
+			if err := h.checkIdentity(q, t, it); errors.Is(err, errWakeOrigin) {
+				if err := h.discardSession(run, q, it, err); err != nil {
+					return 0, err
+				}
+				notify = true
+			}
+		}
 	}
 	n := 0
 	for !q.interrupting && !q.starting && !q.switchingModel {
@@ -1253,6 +1277,10 @@ func (h *queueHub) changed(run string, terms map[string]ptyd.Info) {
 	}
 }
 
+func (it queueItem) detached() bool {
+	return it.Parked && (it.Target != nil || it.Pasted != nil)
+}
+
 // view is the queue of run for the API; q is locked.
 func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 	items := append([]queueItem{}, q.doc.Items...)
@@ -1264,6 +1292,9 @@ func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 	case len(items) == 0 || pendingCount(items) == 0 && nextLive(items) < 0:
 	case nextLive(items) < 0:
 		v.Hold = parkedHold
+		if slices.ContainsFunc(items, queueItem.detached) {
+			v.Hold = detachedQueueHold
+		}
 	default:
 		v.Hold = autoHold(t, q.doc, time.Now())
 		if q.switchingModel {
@@ -1318,11 +1349,11 @@ func nextLive(items []queueItem) int {
 // conversation has changed since (/clear, another session resumed in the
 // CLI), the messages held then are parked: they were meant for the old one
 // (BG68-01). q is locked.
-func (q *runQueue) releaseHold(t target) {
+func (q *runQueue) releaseHold(t target, clearing bool) {
 	if q.doc.HeldAt.IsZero() {
 		return
 	}
-	if q.doc.HeldSession != "" && t.session != "" && t.session != q.doc.HeldSession {
+	if clearing || (q.doc.HeldSession != "" && t.session != "" && t.session != q.doc.HeldSession) {
 		items := slices.Clone(q.doc.Items)
 		for i := range items {
 			if items[i].Native == nil && !items[i].Created.After(q.doc.HeldAt) {
@@ -1387,9 +1418,10 @@ type DeliverOptions struct {
 
 // DeliverResult says what Deliver did.
 type DeliverResult struct {
-	Delivered bool       `json:"delivered"`
-	Item      *queueItem `json:"item,omitempty"`
-	Queue     queueView  `json:"queue"`
+	submittedAt time.Time  // PTY Enter receipt for a synchronous CLI command
+	Delivered   bool       `json:"delivered"`
+	Item        *queueItem `json:"item,omitempty"`
+	Queue       queueView  `json:"queue"`
 	// Steered: a 「插话」 went into the working CLI; Note says why one was
 	// queued instead. Pasted: the text is in the CLI's input box without its
 	// Enter (a permission dialog came up, errPasted).
@@ -1604,7 +1636,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	// held messages go first, in order, under the usual rules.
 	held := q.doc
 	if opt.User && !opt.KeepHold {
-		q.releaseHold(t)
+		q.releaseHold(t, it.clearsSession(t.engine))
 	}
 	if interrupted {
 		q.interrupting = false
@@ -1838,7 +1870,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 					return DeliverResult{}, markMaybeSent(err)
 				}
 			}
-			return DeliverResult{Delivered: true, Queue: h.view(run, q, t)}, nil
+			return DeliverResult{Delivered: true, submittedAt: q.doc.SubmittedAt, Queue: h.view(run, q, t)}, nil
 		}
 		if note == "" && opt.When == "auto" && t.awaitingViewer && t.info.Alive {
 			note = t.hold

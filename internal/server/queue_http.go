@@ -468,7 +468,8 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 	n, err := func() (int, error) {
 		if !q.doc.HeldAt.IsZero() {
 			// 「立即发送」 is the user's go-ahead after 「打断」.
-			q.releaseHold(t)
+			i := indexOf(q.doc.Items, id)
+			q.releaseHold(t, id != "" && i >= 0 && q.doc.Items[i].clearsSession(t.engine))
 			if err := q.save(run); err != nil {
 				return 0, err
 			}
@@ -481,7 +482,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 					return n, markNotSent(errNoItem)
 				}
 			} else {
-				i = slices.IndexFunc(q.doc.Items, func(it queueItem) bool { return !it.nativeAccepted() })
+				i = slices.IndexFunc(q.doc.Items, func(it queueItem) bool { return !it.nativeAccepted() && !it.detached() })
 				if i < 0 {
 					return n, nil
 				}
@@ -497,7 +498,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				return n, markNotSent(errHeld{unknownDeliveryHold(it)})
 			}
 			if it.Target != nil {
-				if err := s.queue.checkIdentity(t, it); errors.Is(err, errWakeOrigin) {
+				if err := s.queue.checkIdentity(q, t, it); errors.Is(err, errWakeOrigin) {
 					if err := s.queue.discardSession(run, q, it, err); err != nil {
 						return n, err
 					}

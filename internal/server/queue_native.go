@@ -186,7 +186,7 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 		return false, false, err
 	}
 	defer h.s.lockSubmit(t.info.ID)()
-	if err := h.checkIdentity(t, it); err != nil {
+	if err := h.checkIdentity(q, t, it); err != nil {
 		return false, false, markNotSent(err)
 	}
 	if why := h.debateHold(t, it); why != "" {
@@ -203,14 +203,8 @@ func (h *queueHub) nativeDeliverMode(run string, q *runQueue, t target, it queue
 		return false, false, markNotSent(errWakeOrigin)
 	}
 	origin := managedOrigin(m)
-	if q.codexClearedSession != "" {
-		relaunch := q.codexClearedLaunch != "" && m.LaunchID != "" && q.codexClearedLaunch != m.LaunchID
-		if relaunch || (origin.Session != "" && origin.Session != q.codexClearedSession) {
-			q.codexClearedSession = ""
-			q.codexClearedLaunch = ""
-		} else {
-			return false, false, nil
-		}
+	if clearing, err := q.codexClearing(run, origin.Session, m.LaunchID); err != nil || clearing {
+		return false, false, markNotSent(err)
 	}
 	if !origin.Valid() {
 		return false, false, nil

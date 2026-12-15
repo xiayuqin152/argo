@@ -225,9 +225,9 @@ func TestWaitClaudeModelOutputFailsFastOnPostConfirmHookOrConsent(t *testing.T) 
 	t.Cleanup(func() { modelSwitchWait = oldWait })
 
 	cases := []struct {
-		name      string
-		afterMsg  string
-		wantSub   string
+		name     string
+		afterMsg string
+		wantSub  string
 	}{
 		{"hook-ask", "PreModelSwitch hook 需要确认，请在终端中完成模型切换", "PreModelSwitch"},
 		{"billing-consent", "目标模型需要确认计费或额度授权，请在终端中完成确认", "计费"},
@@ -616,5 +616,36 @@ done
 	e.api(http.MethodPost, "/api/agents/"+run+"/model", map[string]any{"model": "claude-opus-4-6", "resume": false}, &sw2)
 	if !sw2.Switched || sw2.Model != "claude-opus-4-6" {
 		t.Fatalf("back-to-back second /model = %+v, want Switched=true", sw2)
+	}
+}
+
+func TestModelCommandAckMatchesSubmissionAcrossReload(t *testing.T) {
+	s, m, _ := openingQueueFixture(t)
+	now := time.Now().UTC()
+	q, err := s.queue.get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.SubmittedAt = now
+	q.doc.SubmittedInput = &queueInput{}
+	q.doc.Notice = "unrelated"
+	err = q.writeOrdinaryDoc(m.ID)
+	q.mu.Unlock()
+	s.queue.release(m.ID, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{now.Add(-time.Second), now} {
+		if err := s.queue.ackCommand(m.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		var doc queueDoc
+		if err := store.Read(m.ID, queueFileName, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Notice != "unrelated" || doc.SubmittedAt.IsZero() != at.Equal(now) || (doc.SubmittedInput == nil) != at.Equal(now) {
+			t.Fatalf("receipt %v changed the wrong queue state: %+v", at, doc)
+		}
 	}
 }

@@ -269,12 +269,11 @@ func TestQueueLegacyCodexCompletion(t *testing.T) {
 		{"repeat", mine + end + mine + end, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, m, _ := openingQueueFixture(t)
-			in := queueInputOf(m, "查看附件")
+			in := queueInput{Path: t.TempDir() + "/events.jsonl", Key: queuePromptKey("查看附件")}
 			if tc.previous {
 				in.Previous = []int64{in.Offset}
 			}
-			appendQueueTranscript(t, m.Transcript, tc.records)
+			write(t, in.Path, tc.records)
 			if got := in.codexSubmitEnded(); got != tc.want {
 				t.Fatalf("settled=%v, want %v", got, tc.want)
 			}
