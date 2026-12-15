@@ -206,19 +206,6 @@ final class HostSessionTests: XCTestCase {
         XCTAssertEqual(unpaired.transportBudget.failureCount, 0)
     }
 
-    func testBackgroundPassThatSkippedTheUpgradeReconnectsOnceWhenAWindowOpens() async {
-        let session = core(remoteID)
-        session.beginConnect(manual: false)
-        session.transportOnline(port: 51002, token: tokenB, capabilities: [])
-        XCTAssertEqual(session.attachAction(), .loadPage)
-
-        session.deferUpgrade()
-        XCTAssertEqual(session.attachAction(), .connect, "the window's pass is the one that may upgrade")
-        session.beginConnect(manual: false)
-        session.transportOnline(port: 51002, token: tokenB, capabilities: [])
-        XCTAssertEqual(session.attachAction(), .loadPage, "and only once")
-        XCTAssertEqual(session.transportBudget.failureCount, 0, "it is not a failure")
-    }
 
     func testFeatureRecoveriesArePerHost() async {
         let a = core(remoteID)

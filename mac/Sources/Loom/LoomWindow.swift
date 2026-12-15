@@ -575,7 +575,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         // A background pass that met an older loomd waited for a window to ask
         // about the upgrade. The window is here now.
-        if session.isOnline, session.core.upgradeDeferred { session.startIfNeeded() }
         scheduleHostsPush()
     }
 
@@ -607,13 +606,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         session.onEvaluate = { [weak self] js in self?.evaluate(js) }
         session.onRTT = { [weak self] ms in self?.pushRTT(ms, hostID: id) }
         session.onBrowserFailure = { [weak self] in self?.showBrowserHostFailure(id) }
-        session.onNotes = { [weak self] notes in self?.showNotes(notes, host: id) }
         session.confirmUpgrade = { [weak self] live in await self?.confirmPtydUpgrade(live, host: id) ?? false }
-        session.confirmDowngrade = { [weak self] skew in await self?.confirmDowngrade(skew, host: id) ?? false }
-        session.onBackgroundStatus = { [weak self] text in
-            guard let self, !self.closed, self.pageLoaded else { return }
-            if let text { self.showStatus(text, busy: true, retry: false, hostID: id) } else { self.clearPageStatus(hostID: id) }
-        }
         guard isPage else { return }
         session.onStatus = { [weak self] text, busy, retry in
             guard let self, !self.closed else { return }
@@ -763,57 +756,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private func hostName(_ id: UUID) -> String { bound[id]?.displayName ?? "远程" }
 
-    private func showNotes(_ notes: [String], host id: UUID) {
-        guard let window, !closed, !notes.isEmpty else { return }
-        let alert = NSAlert()
-        alert.messageText = "「\(hostName(id))」部分组件没有全部装好"
-        alert.informativeText = notes.joined(separator: "\n\n")
-        alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
-    }
-
-    /// Asks before pushing a bundled loomd; the session can outlive the window,
-    /// in which case no upgrade prompt is shown and the existing daemon is used.
     private func confirmPtydUpgrade(_ text: String, host id: UUID) async -> Bool {
         guard window != nil, !closed else { return false }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "升级会结束「\(hostName(id))」上的终端"
+        alert.messageText = "升级后将无法重新接入部分本地终端"
         // UD-02 / D68: name the terminals and Agents the upgrade leaves behind.
         alert.informativeText = text
         // K-3/U154: Return must not perform the destructive action.
         alert.addButton(withTitle: "暂不升级")
         alert.addButton(withTitle: "升级")
-        return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
-    }
-
-    /// S-1: the dev machine already runs a newer loomd. Pushing this Mac's
-    /// copy takes features away from it, and the next Mac that connects will
-    /// push the newer one back.
-    /// IN-05: the same build from another commit gets the same guarded
-    /// dialog with its own wording.
-    private func confirmDowngrade(_ skew: LoomdSkew, host id: UUID) async -> Bool {
-        guard window != nil, !closed else { return false }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        let action: String
-        if skew.isSameBuildConflict {
-            alert.messageText = "替换「\(hostName(id))」上的 Argo？"
-            alert.informativeText = "远程上的 Argo 和这台 Mac 自带的 build 号相同（build \(skew.runningBuild)），"
-                + "但来自不同的提交（\(LoomdSkew.short(skew.runningCommit)) → \(LoomdSkew.short(skew.bundledCommit))），多半是另一台 Mac 推送的。"
-                + "替换后，那台 Mac 连上时会再询问是否换回，不会自动覆盖。确实要换成这台 Mac 自带的版本时再选「确定替换」。"
-            action = "确定替换"
-        } else {
-            alert.messageText = "降级「\(hostName(id))」上的 Argo？"
-            alert.informativeText = "远程上的 Argo 比这台 Mac 自带的新（build \(skew.runningBuild) > \(skew.bundledBuild)）。"
-                + "降级会让远程少掉新功能，其他 Mac 连上时还会再升回去。建议先把这台 Mac 上的 Argo 升级到新版本；确实要降级时再选「确定降级」。"
-            action = "确定降级"
-        }
-        // K-3/U154: Return must not perform the destructive action.
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: action)
-        alert.buttons[0].keyEquivalent = "\r"
-        alert.buttons[1].keyEquivalent = ""
         return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
     }
 
@@ -2231,11 +2183,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case "presentation":
             // FT124-02: the page's palette command; the state comes back to every window.
             if let on = body["on"] as? Bool { PresentationMode.shared.set(on) }
-        case "allowDowngrade":
-            // K-3: the status bar's 「降级…」 (or IN-05 「替换…」) entry forgets
-            // a remembered decline and runs one new connection cycle, which
-            // asks again.
-            routed?.allowDowngradeNow()
         case "configExport":
             // FT28-01: the saved host list (no credentials) and every other
             // connected host's export; the page reads its own host itself.

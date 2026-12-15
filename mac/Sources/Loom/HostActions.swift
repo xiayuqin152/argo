@@ -31,9 +31,8 @@ final class HostActions {
             if let session, case .stopped = session.core.state { session.manualReconnect() }
             else { session?.startIfNeeded() }
         case "reconnect", "upgrade":
-            // A new recovery cycle with a fresh U049 budget. For a host whose
-            // loomd is below the minimum protocol (D64) it pushes the bundled
-            // loomd first, whatever the automatic-upgrade switch says.
+            // Older pages may still call reconnect "upgrade". Both actions
+            // start a connection cycle against the service already installed.
             session?.manualReconnect()
         case "add":
             pair(existing: nil, window: window)

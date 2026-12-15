@@ -15,7 +15,7 @@ import (
 // is pinned here. Each assertion names the line that makes the corresponding
 // review item true; deleting or bypassing that line turns this test red.
 //
-// Mutation: remove `applyReady(ready.connected(` from runRemote → red.
+// Mutation: remove `activateHostServices()` from runRemote → red.
 
 func readMacSource(t *testing.T, rel string) string {
 	t.Helper()
@@ -84,22 +84,15 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 		layoutStore = "LoomKit/HostLayoutStore.swift"
 	)
 
-	// F1: the successful remote pass runs the page-dependent work itself, and a
-	// new pass starts from a clean delivery state.
+	// Host services must start whether the connection or the page finishes first.
 	hs := readMacSource(t, hostSession)
 	remote := sectionFrom(t, hostSession, hs, "private func runRemote(seq: Int) async {", 150)
-	requireContains(t, hostSession, remote, "applyReady(ready.connected(")
-	connect := sectionFrom(t, hostSession, hs, "private func connect(manual: Bool) {", 30)
-	requireContains(t, hostSession, connect, "ready.beginConnect()")
-
-	// F1/F7: binding an already-loaded page marks the session loaded, and an
-	// online host whose upgrade was deferred gets its retry pass.
+	requireContains(t, hostSession, remote, "activateHostServices()")
+	page := sectionFrom(t, hostSession, hs, "func pageDidLoad() {", 6)
+	requireContains(t, hostSession, page, "activateHostServices()")
 	lw := readMacSource(t, window)
 	bind := sectionFrom(t, window, lw, "func bind(_ session: HostSession) {", 30)
 	requireContains(t, window, bind, "session.pageDidLoad()")
-	requireContains(t, window, bind, "upgradeDeferred")
-	requireContains(t, window, bind, "startIfNeeded()")
-
 	// F2: page-driven focus changes and host removal all go through the one
 	// place that yields the other hosts' native browser views.
 	setTitle := sectionFrom(t, window, lw, `case "setTitle":`, 5)
@@ -410,11 +403,10 @@ func TestForwardedSystemOpenWiring(t *testing.T) {
 // history removal from HostStore.delete → red.
 func TestMultiHostMergeWiring(t *testing.T) {
 	const (
-		window  = "Loom/LoomWindow.swift"
-		app     = "Loom/AppDelegate.swift"
-		tabs    = "Loom/BrowserTabs.swift"
-		purge   = "Loom/DomainCleanup/Purge.swift"
-		session = "Loom/HostSession.swift"
+		window = "Loom/LoomWindow.swift"
+		app    = "Loom/AppDelegate.swift"
+		tabs   = "Loom/BrowserTabs.swift"
+		purge  = "Loom/DomainCleanup/Purge.swift"
 	)
 	lw := readMacSource(t, window)
 	// S1: the shared page committing a new document or losing its renderer
@@ -430,10 +422,6 @@ func TestMultiHostMergeWiring(t *testing.T) {
 	requireContains(t, window, save, "layoutWriter.save(hostID: id, snapshot: snapshot, merge:")
 	flush := sectionFrom(t, window, lw, `case "layoutFlush":`, 10)
 	requireContains(t, window, flush, "layoutWriter.barrier")
-	// K-3: 「降级…」 reaches the host the page names.
-	requireContains(t, window, lw, "routed?.allowDowngradeNow()")
-	requireContains(t, window, lw, "session.confirmDowngrade = { [weak self] skew in await self?.confirmDowngrade(skew, host: id)")
-
 	// D46: an install in progress refuses quit before the one window's layout flush.
 	ad := readMacSource(t, app)
 	term := sectionFrom(t, app, ad, "func applicationShouldTerminate(", 20)
@@ -473,9 +461,6 @@ func TestMultiHostMergeWiring(t *testing.T) {
 	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "explicitlyRequested: id == requestedHost")
 	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "guard offer.allowsDownload(providerEnabled: session.host.offersAppUpdates) else {")
 
-	// The loomd version warning is one per host.
-	hs := readMacSource(t, session)
-	requireContains(t, session, hs, "NativeBridge.loomdMismatch(loomdNotice, hostID: hostID)")
 }
 
 // U159: a loopback URL opens on the machine of the project it was opened in.
@@ -592,7 +577,5 @@ func TestLoomdAPIGateWiring(t *testing.T) {
 		t.Errorf("%s: the protocol gate must run before the token read, route registration and page", hs)
 	}
 	requireContains(t, hs, run, "core.needsUpgrade(reason: refusal)")
-	requireContains(t, hs, run, "autoInstall: host.autoInstall || forceUpgrade)")
-	requireContains(t, hs, sectionFrom(t, hs, h, "func manualReconnect() {", 6), "if case .needsUpgrade = core.state { forceUpgrade = true }")
 	requireContains(t, actions, readMacSource(t, actions), `case "reconnect", "upgrade":`)
 }

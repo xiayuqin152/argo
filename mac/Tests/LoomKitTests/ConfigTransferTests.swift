@@ -29,7 +29,7 @@ final class ConfigTransferTests: XCTestCase {
 
     func testTheEventCarriesHostsAndMachinesAsJSON() throws {
         let host = ConfigTransfer.PortableHost(name: "名字\"\u{2028}", address: "a", gatewayPort: 1, localPort: 0, socksPort: 0,
-                                               browserViaDevMachine: true, autoInstall: true, target: "", fingerprint: "f", transport: .direct)
+                                               browserViaDevMachine: true, target: "", fingerprint: "f", transport: .direct)
         let script = ConfigTransfer.script(id: 7, currentName: "SG", hosts: [host], machines: [
             .init(name: "BOE", config: Data("{\"host\":\"boe\",\"sections\":{}}".utf8), error: nil),
             .init(name: "旧机", config: nil, error: "这台主机的 Argo 版本较旧，没有导出接口"),

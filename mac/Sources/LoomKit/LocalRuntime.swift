@@ -748,7 +748,7 @@ public actor LocalRuntimeStarter {
                 let labels = (reply.terminals ?? []).map(\.label)
                 let body = labels.isEmpty
                     ? (replyError ?? "升级本地 Argo 会切换终端守护进程协议，当前运行中的本地终端将无法接回。")
-                    : PtydUpgradeNotice.informativeText(stranded: labels, isLocal: true)
+                    : PtydUpgradeNotice.informativeText(stranded: labels)
                 guard await confirmUpgrade(body) else {
                     throw LocalRuntimeError.cancelled("已取消本地 Argo 升级，现有本地终端保持不变。")
                 }

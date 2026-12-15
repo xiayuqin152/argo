@@ -638,16 +638,6 @@ public final class AttentionClient: @unchecked Sendable {
         try await read(request(path: "/api/attention"), as: AttentionSnapshot.self)
     }
 
-    /// The running loomd's live terminals, for the ptyd-protocol upgrade
-    /// confirmation (UD-02).
-    public func liveTerminals() async throws -> LiveTerminals {
-        let (data, response) = try await session.data(for: request(path: "/api/terminals"))
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw LoomError.message("远程未能列出终端")
-        }
-        return try LiveTerminals.parse(data)
-    }
-
     public func send(_ question: AttentionQuestion, text: String) async throws -> AgentDeliveryReceipt {
         try await read(replyRequest(question, text: text), as: AgentDeliveryReceipt.self)
     }

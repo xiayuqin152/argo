@@ -258,7 +258,6 @@ public final class HostSessionCore {
     /// A background connection met a different loomd on the dev machine and did
     /// not push the bundled one: nobody had opened this host. The first window
     /// reconnects once, with the upgrade question in front of the user.
-    public private(set) var upgradeDeferred = false
     /// The registration this host currently wants, or nil while offline.
     public private(set) var registration: DesktopHostRegistration?
 
@@ -327,7 +326,7 @@ public final class HostSessionCore {
     public func attachAction() -> HostSessionAttach {
         switch state {
         case .idle, .stopped, .failed, .needsPairing, .needsUpgrade, .deferred: return .connect
-        case .online: return upgradeDeferred ? .connect : .loadPage
+        case .online: return .loadPage
         case .connecting, .reconnecting: return .follow
         case .reconnectStopped: return .unavailable
         }
@@ -402,11 +401,6 @@ public final class HostSessionCore {
         }
     }
 
-    /// The background pass left the loomd upgrade for the first window.
-    public func deferUpgrade() {
-        upgradeDeferred = true
-    }
-
     /// Starts a connection pass. Manual reconnect resets every budget; a wake
     /// or network round resets only the transport budget first and then calls
     /// this with `manual: false`. Reopening a window or reloading the page
@@ -420,7 +414,6 @@ public final class HostSessionCore {
         }
         link = .unknown
         token = nil
-        upgradeDeferred = false
         failedRetryable = false
         let budget = self.budget
         state = .connecting(attempt: Swift.max(1, budget.failures + 1), max: budget.max)

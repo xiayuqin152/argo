@@ -23,13 +23,12 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
     /// SHA-256 of the certificate that signed the package (BG97-02); nil for
     /// ad-hoc, unsigned, or a loomd that predates the field.
     public let signer: String?
-    /// The loomd the package pushes to dev machines (FT138-01); nil when the
-    /// publishing loomd predates the field.
-    public let remoteLoomd: LoomdVersion?
+    /// The Darwin runtime bundled for this Mac; absent in older manifests.
+    public let localLoomd: LoomdVersion?
 
     public init(arch: String, build: String, version: String, commit: String? = nil,
                 size: Int64, sha256: String, publishedAt: String, file: String, notes: String? = nil,
-                signer: String? = nil, remoteLoomd: LoomdVersion? = nil) {
+                signer: String? = nil, localLoomd: LoomdVersion? = nil) {
         self.arch = arch
         self.build = build
         self.version = version
@@ -40,7 +39,7 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
         self.file = file
         self.notes = notes
         self.signer = signer
-        self.remoteLoomd = remoteLoomd
+        self.localLoomd = localLoomd
     }
 
     /// The architecture this build runs as. Rosetta reports x86_64, which is
@@ -75,7 +74,7 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
         }
         if let notes, let reason = AppUpdateNotes.invalid(notes) { return reason }
         if let signer, !AppUpdateSigner.valid(signer) { return "更新包的签名者无效" }
-        if let remoteLoomd, (remoteLoomd.ptyd ?? 0) < 1 || remoteLoomd.buildNumber < 0 { return "更新包记录的 Argo 无效" }
+        if let localLoomd, (localLoomd.ptyd ?? 0) < 1 || localLoomd.buildNumber < 0 { return "更新包记录的 Argo 无效" }
         return nil
     }
 
@@ -91,6 +90,11 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
 /// one to three period-separated integers; a non-numeric string is rejected
 /// rather than compared lexicographically.
 public enum AppUpdateVersion {
+    public static func shortCommit(_ commit: String?) -> String {
+        guard let commit, !commit.isEmpty else { return "未知" }
+        return String(commit.prefix(7))
+    }
+
     public static func components(_ value: String) -> [Int]? {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard (1...3).contains(parts.count) else { return nil }
@@ -501,7 +505,7 @@ public enum AppUpdatePick {
 public enum AppUpdateConflict {
     public static func message(_ offers: [AppUpdateOffer]) -> String {
         let lines = offers.map { offer in
-            "\(offer.hostName)：build \(offer.manifest.build)，提交 \(LoomdSkew.short(offer.manifest.commit))"
+            "\(offer.hostName)：build \(offer.manifest.build)，提交 \(AppUpdateVersion.shortCommit(offer.manifest.commit))"
         }
         return (["这几台远程发布了同一个 build 但提交不同，请在其中一台重新发布后再更新。", ""] + lines)
             .joined(separator: "\n")
@@ -515,7 +519,7 @@ public enum AppUpdateRejection {
     public static func message(_ offers: [AppUpdateOffer]) -> String {
         let build = offers.first?.manifest.build ?? "?"
         let lines = offers.map { offer in
-            "\(offer.hostName)：build \(offer.manifest.build)，提交 \(LoomdSkew.short(offer.manifest.commit))"
+            "\(offer.hostName)：build \(offer.manifest.build)，提交 \(AppUpdateVersion.shortCommit(offer.manifest.commit))"
         }
         let head = "这几台远程提供的 build \(build) 都不是由当前 Argo 的签名者签名的，请在签名一致的远程上重新发布。"
         return ([head, ""] + lines).joined(separator: "\n")
