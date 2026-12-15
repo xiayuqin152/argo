@@ -37,12 +37,24 @@ cat "$REC/coder-events"
 
 const xrReviewer = `#!/bin/sh
 REC=__REC__
-case " $* " in *" --print "*) ;; *) exec cat >> "$REC/lead-input";; esac
+sid=""; prev=""
+for a in "$@"; do case "$prev" in --session-id|--resume) sid="$a";; esac; prev="$a"; done
+case " $* " in
+  *" --print "*) ;;
+  *)
+    # A real lead reports a turn for each pasted review. Echo alone leaves
+    # the next review correctly waiting for the first turn to finish.
+    hook() { printf '{"hook_event_name":"%s","session_id":"%s","cwd":"%s"}' "$1" "$sid" "$PWD" | "$LOOMD" hook; }
+    while IFS= read -r line; do
+      printf '%s\n' "$line" >> "$REC/lead-input"
+      case "$line" in *'[201~'*) hook UserPromptSubmit; hook Stop;; esac
+    done
+    exit 0
+    ;;
+esac
 n=$(ls "$REC" | grep -c '^claude-args-')
 printf '%s\n' "$@" > "$REC/claude-args-$n"
 cat > "$REC/claude-stdin-$n"
-sid=""; prev=""
-for a in "$@"; do case "$prev" in --session-id|--resume) sid="$a";; esac; prev="$a"; done
 sed "s/__SID__/$sid/g" "$REC/reviewer-events"
 `
 
@@ -64,7 +76,7 @@ func TestE2ECrossReviewWritesFindingsAndCapsTaskChains(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for name, body := range map[string]string{"codex": xrCoder, "claude": xrReviewer} {
+	for name, body := range map[string]string{"codex": xrCoder, "claude": e.fakeCLI(xrReviewer)} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(strings.ReplaceAll(body, "__REC__", rec)), 0700); err != nil {
 			t.Fatal(err)
 		}
