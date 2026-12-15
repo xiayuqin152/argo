@@ -316,7 +316,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 		}
 		role := str(o["type"])
 		if role == "attachment" {
-			if _, _, ok := claudePersonaQueued(o); ok || !claudeHumanQueued(o) {
+			if !claudeHumanQueued(o) {
 				return "", nil, false
 			}
 			if index != 0 {
@@ -686,12 +686,18 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			return nil
 		}
 		role := str(o["type"])
+		if (role == "user" && ClaudePeerOrigin(o)) || ClaudeAttachmentPeerOrigin(o) {
+			d := claudePersonaDelivery(o)
+			id := firstNonEmpty(claudePromptID(o), str(nested(o, "message", "id")))
+			if d.relay {
+				add(id, "event", "system", d.text, "persona_relay", "", "", nil)
+			} else {
+				add(id, "message", "user", d.text, "", "", "", nil)
+			}
+			return items
+		}
 		if role == "attachment" {
 			id := claudePromptID(o)
-			if text, _, ok := claudePersonaQueued(o); ok {
-				add(id, "message", "user", text, "", "", "", nil)
-				return items
-			}
 			if !claudeHumanQueued(o) {
 				return nil
 			}
@@ -748,13 +754,6 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		}
 		if role == "user" && claudeTaskNotification(o) {
 			return nil
-		}
-		if role == "user" && str(nested(o["origin"], "kind")) == "peer" {
-			if text, _, ok := claudePersonaPeerUser(o); ok {
-				id := firstNonEmpty(str(o["uuid"]), str(nested(o, "message", "id")))
-				add(id, "message", "user", text, "", "", "", nil)
-			}
-			return items
 		}
 		if o["isMeta"] == true {
 			return nil

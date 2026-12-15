@@ -685,7 +685,7 @@ func claudeSearchMessage(o object) (SearchMessage, bool) {
 			return SearchMessage{}, false
 		}
 		if str(nested(o["origin"], "kind")) == "peer" {
-			text, stop, ok := claudePersonaPeerUser(o)
+			text, stop, ok := claudePersonaDelivery(o).owner()
 			if !ok || stop {
 				return SearchMessage{}, false
 			}

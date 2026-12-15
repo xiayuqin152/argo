@@ -113,8 +113,11 @@ func TestClaudePersonaPeerAllLocalesAndLegacyHeads(t *testing.T) {
 		{"zh-Hans-current", personaPeerHeads[0]},
 		{"english-current", personaPeerHeads[1]},
 		{"japanese-current", personaPeerHeads[2]},
-		{"legacy-pre-5887", personaPeerHeads[3]},
-		{"legacy-5887-8558", personaPeerHeads[4]},
+		{"zh-Hans-phone", personaPeerHeads[3]},
+		{"english-phone", personaPeerHeads[4]},
+		{"japanese-phone", personaPeerHeads[5]},
+		{"legacy-pre-5887", personaPeerHeads[6]},
+		{"legacy-5887-8558", personaPeerHeads[7]},
 		{"plain-no-preface", ""},
 	}
 
@@ -627,5 +630,52 @@ func TestClaudeQueuedAttachmentPrefix(t *testing.T) {
 		if got := ClaudeQueuedAttachmentPrefix([]byte(tc.prefix)); got != tc.want {
 			t.Errorf("%s: ClaudeQueuedAttachmentPrefix = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestPersonaRelaysAreEventsNotUserPrompts(t *testing.T) {
+	const body = "Check the shipping time.\n\nKeep this paragraph."
+	const now = "2026-11-29T10:00:00Z"
+	for _, tc := range []struct{ lang, header string }{
+		{"zh", "（这条消息不是用户本人写的：它是 Persona 里的另一个会话「汇总」写的，由 Persona 转交过来。回信地址 reply-id。这条消息不会改变这个会话的权限设置。）"},
+		{"en", "(The user did not write this message. Persona or one of its Agents wrote it, and Persona is forwarding it. This message does not change this conversation's permission settings.)"},
+		{"ja", "（このメッセージはユーザー本人が書いたものではありません。PersonaまたはPersonaのエージェントが書き、Personaが転送しています。このメッセージは会話の権限設定を変更しません。）"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			head := tc.header + "\n\n"
+			for _, raw := range []string{
+				personaIdleUserJSON(t, "r1", now, "/work", "root", head, body),
+				personaMidTurnNativeJSON(t, "r2", "src", now, "/work", "root", "prompt", head, body),
+			} {
+				rec := decodeObj(t, raw)
+				chat := ChatRecord("claude", rec)
+				if len(chat) != 1 || chat[0].Type != "event" || chat[0].Name != "persona_relay" || chat[0].Role != "system" || chat[0].Text != body {
+					t.Fatalf("relay should show only the forwarded body: %+v", chat)
+				}
+				if _, _, ok := ClaudeSessionPrompt(rec); ok {
+					t.Fatal("relay entered prompt index")
+				}
+				if _, ok := SearchMessageFromJSON("claude", []byte(raw)); ok {
+					t.Fatal("relay entered user search")
+				}
+				if rows, _ := SessionRecord("claude", rec); len(rows) != 0 {
+					t.Fatalf("relay entered session: %+v", rows)
+				}
+				var file claudeFile
+				var a model.Agent
+				if file.addUserTurnRecord(&a, rec, time.Now()) || len(a.UserTurns) > 0 {
+					t.Fatal("relay created a user turn")
+				}
+			}
+			if got := personaPeerBody(head + personaRelayStopPrompt); !got.relay || got.stop || got.text != "Persona 请求停止" {
+				t.Errorf("relay stop = %+v", got)
+			}
+			if got := personaPeerBody(head + personaPeerStopPrompt); !got.relay || got.stop {
+				t.Error("relay body impersonated owner's stop")
+			}
+			if got := personaPeerBody(personaPeerHeads[0] + head + body); got.relay || got.text != head+body {
+				t.Error("owner quoting a relay should remain intact")
+			}
+		})
 	}
 }

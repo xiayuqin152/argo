@@ -404,7 +404,7 @@ func (r *SessionReader) record(record map[string]any, wantCommands bool) (entrie
 		side, _ := o["isSidechain"].(bool)
 		meta, _ := o["isMeta"].(bool)
 		summary, _ := o["isCompactSummary"].(bool)
-		persona = isClaudePersonaRecord(o)
+		_, _, persona = claudePersonaDelivery(o).owner()
 		if side || summary || (meta && !persona) {
 			return nil, nil, nil, nil
 		}

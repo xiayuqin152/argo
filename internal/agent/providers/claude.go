@@ -1289,27 +1289,7 @@ func claudePersonaPeerWire(origin *claudeOriginWire, hasOrigin bool, contentStr 
 		}
 		envelope = strings.Join(parts, "\n")
 	}
-	envFrom, tagged, hasFromName, hasTag := claudeCrossSession(envelope)
-	if !hasTag {
-		return "", false, false
-	}
-	if hasFromName && envFrom != personaPeerName {
-		return "", false, false
-	}
-	from := envFrom
-	if origin.Name != "" {
-		if origin.Name != personaPeerName {
-			return "", false, false
-		}
-		from = origin.Name
-	}
-	if from != personaPeerName {
-		return "", false, false
-	}
-	if strings.TrimSpace(origin.Body) != "" {
-		tagged = origin.Body
-	}
-	return personaPeerBody(tagged)
+	return personaEnvelope(origin.Name, origin.Body, envelope).owner()
 }
 
 func (f *claudeFile) noteRuleRereadWire(tur *claudeToolUseResultWire, at time.Time) {
@@ -2777,7 +2757,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		return
 	}
 	if role == "user" && str(nested(o["origin"], "kind")) == "peer" {
-		text, stop, ok := claudePersonaPeerUser(o)
+		text, stop, ok := claudePersonaDelivery(o).owner()
 		if !ok || !f.noteCommand(o) {
 			return
 		}
