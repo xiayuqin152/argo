@@ -265,6 +265,9 @@ func (s *Server) attach(conn net.Conn, req Request) {
 	// lands after the snapshot's end, so it follows the replay.
 	repaint := !c.awaitBoundary && c.flow && !snap.Resume && t.vt.modes&altModes != 0 && t.meta.Alive
 	t.mu.Unlock()
+	if sess, ok := t.sess.(*hcSession); ok && info.Alive {
+		sess.signalReadRetry()
+	}
 	if needPauseSync {
 		t.syncOutputPaused()
 	}

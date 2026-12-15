@@ -883,6 +883,7 @@ func (b *hcBackend) attachSession(
 		ctx:        sessCtx,
 		cancel:     sessCancel,
 		exitDone:   make(chan struct{}),
+		readRetry:  make(chan struct{}, 1),
 		flushWake:  make(chan struct{}, 1),
 	}
 
@@ -1689,6 +1690,7 @@ type hcSession struct {
 
 	rmOnce           sync.Once
 	layoutRemoveOnce sync.Once
+	readRetry        chan struct{} // a client attached or a writer replaced the HC channel
 	flushWake        chan struct{}
 	lastWriteNano    atomic.Int64
 	readBytes        atomic.Int64
@@ -1939,9 +1941,23 @@ func (s *hcSession) reattachAfterDisconnect(ctx context.Context, failedAtt *herd
 	}
 	s.att = newAtt
 	s.deferredCredit = 0
+	s.signalReadRetry()
 	s.attMu.Unlock()
 	s.pauseMu.Unlock()
 	return true, nil
+}
+
+func retryableHCReattach(err error) bool {
+	return herdrcore.IsKind(err, "unavailable") || errors.Is(err, herdrcore.ErrDisconnected) ||
+		errors.Is(err, herdrcore.ErrBusy) || errors.Is(err, herdrcore.ErrNoSocket) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+func (s *hcSession) signalReadRetry() {
+	select {
+	case s.readRetry <- struct{}{}:
+	default:
+	}
 }
 
 func (s *hcSession) grantCredit(att *herdrcore.Attachment, n uint32) {
@@ -2044,6 +2060,12 @@ func (s *hcSession) Read(p []byte) (int, error) {
 				return 0, os.ErrClosed
 			}
 			if errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, io.EOF) {
+				// This attempt covers earlier events. Keep any that arrive
+				// during the RPC, including a refresh racing its last reply.
+				select {
+				case <-s.readRetry:
+				default:
+				}
 				var reconnected bool
 				reconnected, err = s.reattachAfterDisconnect(s.ctx, att)
 				if err == nil {
@@ -2053,8 +2075,14 @@ func (s *hcSession) Read(p []byte) (int, error) {
 					}
 					continue
 				}
+				if retryableHCReattach(err) {
+					if s.waitAfterReadFailure(s.readRetry) {
+						continue
+					}
+					return 0, err
+				}
 			}
-			s.ensureExitAfterReadFailure()
+			go s.waitAfterReadFailure(nil)
 			return 0, err
 		}
 
@@ -2118,31 +2146,27 @@ func (s *hcSession) Read(p []byte) (int, error) {
 	}
 }
 
-func (s *hcSession) ensureExitAfterReadFailure() {
-	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.exitDone:
-				return
-			case <-s.ctx.Done():
-				return
-			default:
-			}
+// Watch the original PID, never poll HC. For a transient failure the single
+// reader can resume on demand or collect a confirmed exit from a writer.
+// A permanent read error leaves only the exit watch running (retry == nil).
+func (s *hcSession) waitAfterReadFailure(retry <-chan struct{}) bool {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.exitDone:
+			return true
+		case <-s.ctx.Done():
+			return false
+		case <-retry:
+			return true
+		case <-ticker.C:
 			if s.pid <= 0 || s.startToken == "" || procid.Start(s.pid) != s.startToken {
 				s.recordExitCode(128 + int(syscall.SIGHUP))
-				return
-			}
-			select {
-			case <-s.exitDone:
-				return
-			case <-s.ctx.Done():
-				return
-			case <-ticker.C:
+				return false
 			}
 		}
-	}()
+	}
 }
 
 func (s *hcSession) writeChunkNoReconnect(ctx context.Context, data []byte, user bool) (*herdrcore.Attachment, error) {

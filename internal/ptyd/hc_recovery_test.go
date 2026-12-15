@@ -38,7 +38,8 @@ func attachTestHC(t *testing.T, peer *hcPipeServer) (*hcSession, *terminal, net.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	term := &terminal{meta: Info{Alive: true, ID: "hc-t1", External: true, Cols: 80, Rows: 24}, sess: s, vt: newVT(), replay: newRing(1024)}
+	term := newTestTerminal(nil, Info{Alive: true, ID: "hc-t1", External: true, Cols: 80, Rows: 24}, 1024)
+	term.sess = s
 	s.BindTerminal(term)
 	return s, term, <-peer.peers
 }
@@ -268,6 +269,123 @@ func TestHCReadRecoversWhileProcessLives(t *testing.T) {
 				}
 			case <-until:
 				t.Fatal("reader did not finish")
+			}
+		})
+	}
+}
+
+func TestHCReadLoopResumesAfterUnavailable(t *testing.T) {
+	for _, tc := range []struct{ fail, trigger string }{
+		{"terminal.get", "refresh"},
+		{"terminal.attach", "resize"},
+		{"terminal.get", "close"},
+	} {
+		t.Run(tc.trigger, func(t *testing.T) {
+			t.Parallel()
+			var opens, attempts atomic.Uint32
+			exhausted, resumed := make(chan struct{}), make(chan struct{})
+			peer := &hcPipeServer{reply: func(method string, _ json.RawMessage) any {
+				if opens.Load() != 0 && method == tc.fail {
+					if n := attempts.Add(1); n <= 2 {
+						if n == 2 {
+							close(exhausted)
+						}
+						return &herdrcore.Error{Kind: "unavailable", Message: "restarting"}
+					}
+				}
+				switch method {
+				case "terminal.get":
+					return liveTestHC()
+				case "terminal.attach":
+					ch := opens.Add(1)
+					if ch == 2 {
+						close(resumed)
+					}
+					return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC()}
+				}
+				t.Errorf("unexpected RPC %q", method)
+				return nil
+			}}
+			s, term, old := attachTestHC(t, peer)
+			term.server = &Server{}
+			term.readDone, term.exited = make(chan struct{}), make(chan struct{})
+			go term.readLoop()
+			go term.waitLoop()
+			t.Cleanup(func() {
+				term.close()
+				waitOutputEndReader(t, term)
+				select {
+				case <-term.exited:
+				case <-time.After(2 * time.Second):
+					t.Error("waitLoop did not exit")
+				}
+			})
+			page := attachOutputEndClient(t, term, true, nil)
+			expect := func(want string) {
+				t.Helper()
+				if b, ev := page.next(t); string(b) != want || ev != nil {
+					t.Fatalf("want %q, got %q event=%+v", want, b, ev)
+				}
+			}
+			sendTestHC(t, old, 1, herdrcore.FrameData, "head")
+			expect("head")
+			_ = old.Close()
+			next := peer.nextPeer(t)
+			select {
+			case <-exhausted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("missing second " + tc.fail)
+			}
+			// The original client predates this outage. Only a new event
+			// may start another round after the framed client's two tries.
+			select {
+			case <-term.readDone:
+				t.Fatalf("reader ended during handoff: %q", term.outputError)
+			case <-resumed:
+				t.Fatal("retried without a new event")
+			case <-time.After(75 * time.Millisecond):
+			}
+			switch tc.trigger {
+			case "refresh":
+				_ = page.stream.Close()
+				off := int64(len("head"))
+				page = attachOutputEndClient(t, term, true, &off)
+				if !page.snap.Resume || page.snap.Offset != off || page.snap.End == nil || *page.snap.End != off {
+					t.Fatalf("resume: %+v", page.snap)
+				}
+			case "resize":
+				if err := page.stream.Resize(100, 30); err != nil {
+					t.Fatal(err)
+				}
+				page.event(t, "resize")
+			case "close":
+				term.close()
+				waitOutputEndReader(t, term)
+				if term.outputError != "aborted" || opens.Load() != 1 {
+					t.Fatalf("close: error=%q opens=%d", term.outputError, opens.Load())
+				}
+				return
+			}
+			select {
+			case <-resumed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("missing resumed attach")
+			}
+			for _, part := range []string{"tail", "more"} {
+				sendTestHC(t, next, 2, herdrcore.FrameData, part)
+				expect(part)
+			}
+			sendTestHC(t, next, 2, herdrcore.FrameClose, `{"exit_code":7}`)
+			if exit := page.event(t, "exit"); exit.Code == nil || *exit.Code != 7 {
+				t.Fatalf("exit: %+v", exit)
+			}
+			end := page.event(t, "output-end")
+			const want = "headtailmore"
+			if got := string(term.replay.Bytes()); got != want || end.End == nil || *end.End != int64(len(want)) {
+				t.Fatalf("end=%+v replay=%q", end, got)
+			}
+			if opens.Load() != 2 || attempts.Load() != 3 || s.currentAttachment().HasQueued() {
+				t.Fatalf("opens=%d attempts=%d queued=%v", opens.Load(), attempts.Load(), s.currentAttachment().HasQueued())
 			}
 		})
 	}
