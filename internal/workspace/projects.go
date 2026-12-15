@@ -29,6 +29,13 @@ type Project struct {
 	ExternalWorktrees []ExternalWorktree `json:"externalWorktrees,omitempty"`
 }
 
+// withRootMetadata prepares a private project for display. Metadata from
+// disk must not leak into an unrelated edit of the saved records.
+func (p Project) withRootMetadata() Project {
+	refreshRootMetadata(p.Roots)
+	return p
+}
+
 func (s *Store) GetProject(id string) (Project, error) {
 	return s.getProject(id, false)
 }
@@ -192,10 +199,7 @@ func (s *Store) CreateProjects(name string, paths []string, separate bool) ([]Cr
 		w := Workspace{ID: newID(), ProjectID: p.ID, Name: "default", Updated: time.Now().UTC()}
 		f.Projects = append(f.Projects, p)
 		f.Workspaces = append(f.Workspaces, w)
-		view, err := f.workspace(w)
-		if err != nil {
-			return nil, err
-		}
+		view := workspaceFromProject(w, p, nil, f.linked)
 		created = append(created, CreatedProject{Project: p, Workspace: view})
 	}
 	if err := s.write(f); err != nil {
@@ -236,7 +240,7 @@ func (s *Store) UpdateProject(id string, name, path *string) (Project, error) {
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }

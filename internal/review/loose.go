@@ -3,11 +3,14 @@ package review
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/agent/model"
@@ -47,6 +50,30 @@ type LooseFiles struct {
 
 var errNotListed = errors.New("这个文件已不在列表里（之后改动过，或不是这个 Agent 留下的），没有删除")
 
+// git can report "not a repository" for an unreadable .git. Deletion needs
+// stronger evidence: walk the resolved ancestors, protecting pointer files
+// and inaccessible metadata. An empty stray .git directory is harmless.
+func outsideWorkTree(ctx context.Context, dir string) bool {
+	for d := dir; ; d = filepath.Dir(d) {
+		f, err := os.OpenFile(filepath.Join(d, ".git"), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err == nil {
+			_, err = f.Readdirnames(1)
+			f.Close()
+			if err != io.EOF {
+				return false
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	// Git can also select a work tree through its environment.
+	_, err := gitx.TopLevel(ctx, dir)
+	return errors.Is(err, gitx.ErrNotWorkTree) || errors.Is(err, exec.ErrNotFound)
+}
+
 func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseFiles, error) {
 	out := LooseFiles{Files: []LooseFile{}}
 	m, err := store.Manifest(run) // validates the id
@@ -61,8 +88,7 @@ func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseF
 		return out, err
 	}
 	dir := r.Real
-	// Protect on-disk work trees even when git cannot run or discover them.
-	if gitx.WorkTreeOf(dir) != "" || gitx.Toplevel(dir) != "" {
+	if !outsideWorkTree(ctx, dir) {
 		return out, nil
 	}
 	out.Dir = dir

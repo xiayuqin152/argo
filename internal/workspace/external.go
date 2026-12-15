@@ -101,12 +101,12 @@ func (s *Store) AddScanRoots(id string, paths []string) (Project, error) {
 			added = true
 		}
 		if !added {
-			return *p, nil
+			return p.withRootMetadata(), nil
 		}
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }
@@ -139,13 +139,13 @@ func (s *Store) RemoveScanRoot(id, path string) (Project, error) {
 			kept = append(kept, root)
 		}
 		if !removed {
-			return *p, nil
+			return p.withRootMetadata(), nil
 		}
 		p.ScanRoots = kept
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }
@@ -199,13 +199,13 @@ func (s *Store) SetExternalWorktree(id, path, state string) (Project, error) {
 			dirty = true
 		}
 		if !dirty {
-			return *p, nil
+			return p.withRootMetadata(), nil
 		}
 		p.ExternalWorktrees = kept
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }

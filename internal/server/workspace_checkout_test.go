@@ -87,3 +87,25 @@ func TestWorkspaceGitOperationUsesTheExactGitDirectory(t *testing.T) {
 		t.Fatalf("workspace operation target = %+v, %v", target, err)
 	}
 }
+
+func BenchmarkLinkedAdminDirectory(b *testing.B) {
+	base := b.TempDir()
+	path := filepath.Join(base, "linked")
+	admin := filepath.Join(base, "main", ".git", "worktrees", "linked")
+	for _, dir := range []string{path, admin} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(path, ".git"), []byte("gitdir: "+admin+"\n"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(admin, "commondir"), []byte("../..\n"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if got := adminDir(path); got != admin {
+			b.Fatalf("adminDir = %q, want %q", got, admin)
+		}
+	}
+}

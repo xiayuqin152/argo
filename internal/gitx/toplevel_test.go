@@ -72,6 +72,25 @@ func TestGitPreservesSpacesInRepositoryPaths(t *testing.T) {
 	}
 }
 
+func TestGitRelativePointerFromSymlinkedRoot(t *testing.T) {
+	base := RealPath(t.TempDir())
+	repo, admin := filepath.Join(base, "repo"), filepath.Join(base, " metadata ")
+	runTestGit(t, base, "init", "-q", "--separate-git-dir", admin, repo)
+	if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: ../ metadata \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(repo, alias); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := GitDir(alias); err != nil || got != admin {
+		t.Fatalf("git resolved %q, %v, want %q", got, err, admin)
+	}
+	if got := WritePaths(alias, nil); !slices.Equal(got, []string{admin, alias}) {
+		t.Fatalf("WritePaths = %q, want [%q %q]", got, admin, alias)
+	}
+}
+
 func TestWithDeadlineMarksTimeouts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 	defer cancel()

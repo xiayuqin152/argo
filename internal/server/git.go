@@ -556,14 +556,11 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 			if err != nil {
 				return gitStamp{}
 			}
-			target, ok := gitx.ParseGitFile(raw)
-			if !ok || target == "" {
+			target, ok := gitx.ParseGitFile(root, raw)
+			if !ok {
 				return gitStamp{}
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(root, target)
-			}
-			gitDir = filepath.Clean(target)
+			gitDir = target
 			dirsCacheable = readStamp == dotGitStamp
 		}
 	}

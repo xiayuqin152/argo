@@ -1,19 +1,23 @@
 package workspace
 
 import (
+	"bufio"
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"loom/internal/discover"
 	pathutil "loom/internal/paths"
+	"loom/internal/statefile/statefiletest"
 )
 
 func runGit(t *testing.T, dir string, args ...string) {
@@ -133,53 +137,79 @@ func TestAddScanRootsValidatesAndDedupes(t *testing.T) {
 	}
 }
 
-func TestConcurrentScanRootAddAndWorkspaceRename(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "workspaces.json")
-	root, scanRoot := t.TempDir(), t.TempDir()
-	if err := stateKind.Write(path, file{
-		Version:    stateKind.Current,
-		Projects:   []Project{{ID: "p", Path: root, Roots: []Root{{Path: root, Kind: KindFolder}}}},
-		Workspaces: []Workspace{{ID: "w", ProjectID: "p", Name: "original"}},
-	}); err != nil {
+func requireWorkspaceLock(t *testing.T, path string) {
+	t.Helper()
+	probe, err := os.OpenFile(path+".lock", os.O_RDWR, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	// The first inspection happens after AddScanRoots has read its snapshot.
-	// Let the other Store attempt its rename before allowing the add to write.
-	inspecting, resume := make(chan struct{}), make(chan struct{})
-	var paused atomic.Bool
-	originalInspect := inspect
-	inspect = func(path string) (discover.Checkout, error) {
-		if paused.CompareAndSwap(false, true) {
-			close(inspecting)
-			<-resume
-		}
-		return originalInspect(path)
+	defer probe.Close()
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("expected an exclusive workspace lock, got %v", err)
 	}
-	defer func() { inspect = originalInspect }()
+}
 
-	addStore, renameStore := OpenAt(path), OpenAt(path)
-	for _, s := range []*Store{addStore, renameStore} {
+func TestConcurrentScanRootAddAndWorkspaceRename(t *testing.T) {
+	const childPath = "LOOM_TEST_WORKSPACE_RENAME"
+	if path := os.Getenv(childPath); path != "" {
+		// The other process holds the lock and has read the v3 file. Preview
+		// must still work, and the rename must wait for the new snapshot.
+		s := OpenAt(path)
 		if w, err := s.GetReadOnly("w"); err != nil || w.Name != "original" {
-			t.Fatalf("initial workspace = %q, %v", w.Name, err)
+			t.Fatalf("preview = %q, %v", w.Name, err)
 		}
+		requireWorkspaceLock(t, path)
+		fmt.Println("ready")
+		if _, err := s.Update("w", ptr("renamed"), nil); err != nil {
+			t.Fatal(err)
+		}
+		return
 	}
-	runOverlappingStoreUpdates(t, path, inspecting, resume, func() error {
-		_, err := addStore.AddScanRoots("p", []string{scanRoot})
-		return err
-	}, func() error {
-		_, err := renameStore.Update("w", ptr("renamed"), nil)
-		return err
-	})
 
+	path := filepath.Join(t.TempDir(), "workspaces.json")
+	statefiletest.Write(t, path, []byte(`{"version":3,"projects":[{"id":"p"}],"workspaces":[{"id":"w","projectId":"p","name":"original"}]}`))
+	scanRoot := t.TempDir()
+	s := OpenAt(path)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), childPath+"="+path)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := bufio.NewScanner(stdout)
+	// Start the second process during migration, before AddScanRoots can
+	// publish either replacement. No timing assumptions about lock waiters.
+	k := *stateKind
+	k.Steps = slices.Clone(k.Steps)
+	k.Steps[0].Up = func(raw []byte) ([]byte, error) {
+		if err := cmd.Start(); err != nil {
+			t.Error(err)
+			return raw, nil
+		}
+		if !output.Scan() || output.Text() != "ready" {
+			t.Errorf("rename process did not reach the lock: %q, %v", output.Text(), output.Err())
+		}
+		return raw, nil
+	}
+	s.kind = &k
+	_, addErr := s.AddScanRoots("p", []string{scanRoot})
+	if cmd.Process == nil {
+		t.Fatalf("scan-root update did not run migration: %v", addErr)
+	}
+	for output.Scan() {
+		t.Log(output.Text())
+	}
+	if err := cmd.Wait(); err != nil || addErr != nil {
+		t.Fatalf("scan-root update = %v, child rename = %v", addErr, err)
+	}
 	saved := OpenAt(path)
 	project, projectErr := saved.GetProjectReadOnly("p")
 	workspace, workspaceErr := saved.GetReadOnly("w")
-	if projectErr != nil || workspaceErr != nil {
-		t.Fatalf("read project error = %v, workspace error = %v", projectErr, workspaceErr)
-	}
-	if workspace.Name != "renamed" || !slices.Equal(project.ScanRoots, []string{scanRoot}) {
-		t.Fatalf("lost concurrent workspace update: name = %q, scan roots = %v", workspace.Name, project.ScanRoots)
+	if projectErr != nil || workspaceErr != nil || workspace.Name != "renamed" || !slices.Equal(project.ScanRoots, []string{scanRoot}) {
+		t.Fatalf("saved name = %q, scan roots = %v, errors = %v, %v", workspace.Name, project.ScanRoots, projectErr, workspaceErr)
 	}
 }
 
@@ -194,65 +224,28 @@ func TestConcurrentTaskGroupAssignments(t *testing.T) {
 	linked := func(p Project) []Root {
 		return append(p.Roots, Root{Path: a, Kind: discover.KindWorktree}, Root{Path: b, Kind: discover.KindWorktree})
 	}
-	paused, resume := make(chan struct{}), make(chan struct{})
-	pause := sync.OnceFunc(func() {
-		close(paused)
-		<-resume
+	second.SetLinked(linked)
+	done := make(chan error, 1)
+	start := sync.OnceFunc(func() {
+		requireWorkspaceLock(t, path)
+		go func() {
+			_, err := second.SetTaskOf(w.ID, b, "second")
+			done <- err
+		}()
 	})
 	first.SetLinked(func(p Project) []Root {
-		pause()
+		start()
 		return linked(p)
 	})
-	second.SetLinked(linked)
-	runOverlappingStoreUpdates(t, path, paused, resume, func() error {
-		_, err := first.SetTaskOf(w.ID, a, "first")
-		return err
-	}, func() error {
-		_, err := second.SetTaskOf(w.ID, b, "second")
-		return err
-	})
+	if _, err := first.SetTaskOf(w.ID, a, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 	got, err := OpenAt(path).GetReadOnly(w.ID)
 	if err != nil || len(got.TaskOf) != 2 || got.TaskOf[a] != "first" || got.TaskOf[b] != "second" {
 		t.Fatalf("lost concurrent task group assignment: %v, %v", got.TaskOf, err)
-	}
-}
-
-func runOverlappingStoreUpdates(t *testing.T, path string, paused, resume chan struct{}, first, second func() error) {
-	t.Helper()
-	firstDone := make(chan error, 1)
-	go func() { firstDone <- first() }()
-	select {
-	case <-paused:
-	case err := <-firstDone:
-		t.Fatalf("first update finished before pausing after its read: %v", err)
-	}
-	// Probe the lock from an independent descriptor. When the lock is absent
-	// or was taken too late, force the second update to save first.
-	probe, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		close(resume)
-		<-firstDone
-		t.Fatal(err)
-	}
-	err = syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	probe.Close()
-	var secondErr error
-	switch {
-	case err == nil:
-		secondErr = second()
-		close(resume)
-	case errors.Is(err, syscall.EWOULDBLOCK):
-		secondDone := make(chan error, 1)
-		go func() { secondDone <- second() }()
-		close(resume)
-		secondErr = <-secondDone
-	default:
-		close(resume)
-		<-firstDone
-		t.Fatal(err)
-	}
-	if firstErr := <-firstDone; firstErr != nil || secondErr != nil {
-		t.Fatalf("updates returned %v, %v", firstErr, secondErr)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/apierr"
 	"loom/internal/discover"
 	"loom/internal/procid"
 	"loom/internal/workspace"
@@ -383,15 +384,31 @@ func TestTerminalLaunchCwdFromContext(t *testing.T) {
 	if err := os.Remove(defaultRoot); err != nil {
 		t.Fatal(err)
 	}
-	// An empty command stops creation after cwd resolution and before the PTY.
-	body, err := json.Marshal(map[string]any{"ws": ws.ID, "context": "root:" + otherRoot, "command": []string{""}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	s.createTerminal(w, httptest.NewRequest(http.MethodPost, "/api/terminals", strings.NewReader(string(body))))
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "command 不能为空") {
-		t.Fatalf("POST /api/terminals should resolve the context root before checking the command: %d %s", w.Code, w.Body)
+	for _, tc := range []struct {
+		name, context string
+		status        int
+		code, message string
+	}{
+		{"default", "", http.StatusNotFound, "not_found", "文件不存在"},
+		{"missing context root", "root:" + defaultRoot, http.StatusNotFound, "not_found", "文件不存在"},
+		{"available context root", "root:" + otherRoot, http.StatusBadRequest, "", "command 不能为空"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// An empty command stops creation after cwd resolution and before the PTY.
+			body, err := json.Marshal(terminalRequest{WS: ws.ID, Context: tc.context, Command: []string{""}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			s.createTerminal(w, httptest.NewRequest(http.MethodPost, "/api/terminals", strings.NewReader(string(body))))
+			var response apierr.Body
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != tc.status || response.Code != tc.code || !strings.Contains(response.Error, tc.message) {
+				t.Fatalf("POST /api/terminals: got %d %s, want %d %q %q", w.Code, w.Body, tc.status, tc.code, tc.message)
+			}
+		})
 	}
 }
 

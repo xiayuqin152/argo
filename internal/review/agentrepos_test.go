@@ -256,6 +256,10 @@ func TestLooseFilesWithoutGit(t *testing.T) {
 	e := newRootEnv(t)
 	plain := filepath.Join(e.root, "plain")
 	write(t, filepath.Join(plain, "scratch.tmp"), "scratch\n")
+	// A stray empty .git above the ordinary folder is not a checkout.
+	if err := os.Mkdir(filepath.Join(e.root, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
 
 	t.Setenv("PATH", t.TempDir())
 	now := time.Now()
@@ -268,9 +272,17 @@ func TestLooseFilesWithoutGit(t *testing.T) {
 	}{
 		{"repo", e.pack, "README.md", true},
 		{"linked-subdir", filepath.Join(e.exp, "src"), "app.go", true},
+		{"unreadable", filepath.Join(e.idle, "src"), "app.go", true},
 		{"plain", plain, "scratch.tmp", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "unreadable" {
+				dotGit := filepath.Join(e.idle, ".git")
+				if err := os.Chmod(dotGit, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(dotGit, 0700) })
+			}
 			id := "run-" + tc.name
 			if err := store.Create(model.Manifest{Version: 1, ID: id, Created: now.Add(-time.Hour), CWD: tc.dir}); err != nil {
 				t.Fatal(err)

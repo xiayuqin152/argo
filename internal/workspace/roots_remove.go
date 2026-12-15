@@ -105,17 +105,13 @@ func projectRootAt(p Project, path string) (int, error) {
 	return -1, fmt.Errorf("%w：目录未登记在项目中：%s", ErrInvalid, path)
 }
 
-func rootRemovalPathWithin(path, root string) bool {
-	path, root = pathutil.Canonical(path), pathutil.Canonical(root)
-	return path == root || root == string(filepath.Separator) || strings.HasPrefix(path, root+string(filepath.Separator))
-}
-
 // projectRootRemovalPlan computes from one Store snapshot. Only the selected
 // saved root and linked worktrees derived from it are unregistered. A nested
 // root registered separately stays, but is listed as retained when it is inside
 // the selected directory. Scan roots and historical task metadata stay as they
 // are.
-func projectRootRemovalPlan(f file, p Project, index int) (ProjectRootRemovalPlan, error) {
+func projectRootRemovalPlan(f file, p Project, index int) ProjectRootRemovalPlan {
+	refreshRootMetadata(p.Roots)
 	selected := p.Roots[index]
 	kept := make([]Root, 0, len(p.Roots)-1)
 	kept = append(kept, p.Roots[:index]...)
@@ -134,11 +130,14 @@ func projectRootRemovalPlan(f file, p Project, index int) (ProjectRootRemovalPla
 		}
 	}
 
-	tasks := map[string]int{}
+	registration := projectRootRevision{Name: p.Name, Path: p.Path, Roots: p.Roots}
+	var members []ProjectRootTaskRef
 	for _, saved := range f.Workspaces {
 		if saved.ProjectID != p.ID {
 			continue
 		}
+		members = append(members, ProjectRootTaskRef{ID: saved.ID, Name: saved.Name})
+		registration.Workspaces = append(registration.Workspaces, projectRootFocusRevision{ID: saved.ID, Name: saved.Name, Focus: saved.Focus})
 		focus := make([]string, 0, len(saved.Focus))
 		removed := false
 		for _, focused := range saved.Focus {
@@ -151,64 +150,48 @@ func projectRootRemovalPlan(f file, p Project, index int) (ProjectRootRemovalPla
 		if removed {
 			plan.Workspaces = append(plan.Workspaces, ProjectRootWorkspacePlan{ID: saved.ID, Name: saved.Name, Focus: focus})
 		}
+	}
 
-		view, err := f.workspace(saved)
-		if err != nil {
-			return ProjectRootRemovalPlan{}, err
-		}
+	// Task membership is project-wide. Resolve paths once, independent of
+	// how many workspaces share the project, and keep their creation order.
+	if len(members) > 0 {
+		view := workspaceFromProject(Workspace{}, p, f.taskOf[p.ID], f.linked)
+		base := pathutil.Canonical(selected.Path)
 		affected := map[string]bool{} // canonical task path -> retained by another registration
 		for _, root := range view.Roots {
-			derived := pathutil.SameDir(root.Path, selected.Path) || root.Linked != "" && pathutil.SameDir(root.Linked, selected.Path)
-			contained := rootRemovalPathWithin(root.Path, selected.Path)
-			if !derived && !contained {
-				continue
-			}
 			key := pathutil.Canonical(root.Path)
-			if derived {
+			if key == base || root.Linked != "" && pathutil.Canonical(root.Linked) == base {
 				affected[key] = false
-			} else if _, ok := affected[key]; !ok {
+			} else if _, ok := affected[key]; !ok && within(key, base) {
 				affected[key] = true
 			}
 		}
+		seen := map[string]bool{}
 		for _, task := range view.Tasks() {
 			for _, path := range task.Roots {
-				retained, ok := affected[pathutil.Canonical(path)]
-				if !ok {
+				real := pathutil.Canonical(path)
+				retained, ok := affected[real]
+				key := task.Name + "\x00" + real
+				if !ok || seen[key] {
 					continue
 				}
-				key := task.Name + "\x00" + pathutil.Canonical(path)
-				i, ok := tasks[key]
-				if !ok {
-					i = len(plan.Tasks)
-					tasks[key] = i
-					plan.Tasks = append(plan.Tasks, ProjectRootTaskPlan{Name: task.Name, Path: path, Context: "task:" + task.Name, Retained: retained, Workspaces: []ProjectRootTaskRef{}})
-				} else if !retained {
-					plan.Tasks[i].Retained = false
-				}
-				plan.Tasks[i].Workspaces = append(plan.Tasks[i].Workspaces, ProjectRootTaskRef{ID: saved.ID, Name: saved.Name})
+				seen[key] = true
+				plan.Tasks = append(plan.Tasks, ProjectRootTaskPlan{Name: task.Name, Path: path, Context: "task:" + task.Name, Retained: retained, Workspaces: slices.Clone(members)})
 			}
 		}
 	}
-	// Membership, default, every focus selection, tasks and display names are
-	// part of the confirmation: a concurrent edit requires a fresh review.
-	registration := projectRootRevision{Name: p.Name, Path: p.Path, Roots: p.Roots, Plan: plan}
-	for _, saved := range f.Workspaces {
-		if saved.ProjectID == p.ID {
-			registration.Workspaces = append(registration.Workspaces, projectRootFocusRevision{ID: saved.ID, Name: saved.Name, Focus: saved.Focus})
-		}
-	}
+	// Include every focus selection, even when unaffected by this removal.
+	registration.Plan = plan
 	b, _ := json.Marshal(registration)
 	sum := sha256.Sum256(b)
 	plan.Revision = hex.EncodeToString(sum[:])
-	return plan, nil
+	return plan
 }
 
 // ProjectRootRemovalPlan returns the registration impact of removing path from
 // a Project on this host. It neither writes the Store nor touches the directory.
 func (s *Store) ProjectRootRemovalPlan(id, path string) (ProjectRootRemovalPlan, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read(workspaceQuery)
+	f, _, err := s.snapshot(true)
 	if err != nil {
 		return ProjectRootRemovalPlan{}, err
 	}
@@ -220,7 +203,7 @@ func (s *Store) ProjectRootRemovalPlan(id, path string) (ProjectRootRemovalPlan,
 		if err != nil {
 			return ProjectRootRemovalPlan{}, err
 		}
-		return projectRootRemovalPlan(f, p, index)
+		return projectRootRemovalPlan(f, cloneProject(p), index), nil
 	}
 	return ProjectRootRemovalPlan{}, ErrNotFound
 }
@@ -265,10 +248,13 @@ func (s *Store) RemoveProjectRoot(id, path, revision string) (Project, error) {
 		if err != nil {
 			return Project{}, err
 		}
-		plan, err := projectRootRemovalPlan(f, *p, index)
+		// Compare against exactly the same task data as the preview. A
+		// failed read must not silently turn a task into an automatic group.
+		f.taskOf, err = s.loadTaskGroups(workspaceReadOnly)
 		if err != nil {
 			return Project{}, err
 		}
+		plan := projectRootRemovalPlan(f, *p, index)
 		if plan.Revision != revision {
 			return Project{}, fmt.Errorf("%w：项目目录、默认目录、关注集合或任务 worktree 在确认后发生变化，请重新读取影响计划", ErrConflict)
 		}

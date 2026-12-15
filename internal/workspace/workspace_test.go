@@ -17,6 +17,9 @@ func TestResolveFollowsSymlinksBeforeTheRootCheck(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "in"), []byte("in"), 0644)
 	os.Symlink(out, filepath.Join(root, "link"))
 	os.Symlink(filepath.Join(root, "sub"), filepath.Join(root, "inner-link"))
+	if err := os.Symlink(filepath.Join(out, "missing"), filepath.Join(root, "dangling")); err != nil {
+		t.Fatal(err)
+	}
 	// The root itself may be reached through a symlink.
 	alias := filepath.Join(base, "alias")
 	os.Symlink(root, alias)
@@ -27,7 +30,7 @@ func TestResolveFollowsSymlinksBeforeTheRootCheck(t *testing.T) {
 			t.Errorf("%s: %v", p, err)
 		}
 	}
-	for _, p := range []string{alias + "/link/x", alias + "/link", alias + "/../out/x", out + "/x", "/", base} {
+	for _, p := range []string{alias + "/link/x", alias + "/link", alias + "/dangling", alias + "/../out/x", out + "/x", "/", base} {
 		if _, err := w.Resolve(p); !errors.Is(err, ErrForbidden) {
 			t.Errorf("%s: %v, want forbidden", p, err)
 		}

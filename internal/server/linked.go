@@ -855,7 +855,11 @@ func (l *linkedWorktrees) label(path string) (workspace.Root, bool) {
 
 // adminDir is a linked worktree's administrative directory, from its .git file.
 func adminDir(path string) string {
-	dir, _, _ := gitx.Dirs(path)
+	raw, ok := gitx.ReadGitFile(filepath.Join(path, ".git"))
+	if !ok {
+		return ""
+	}
+	dir, _ := gitx.ParseGitFile(path, raw)
 	return dir
 }
 

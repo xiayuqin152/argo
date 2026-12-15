@@ -102,12 +102,9 @@ func gitDirFromFile(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	target, ok := gitx.ParseGitFile(buf[:n])
-	if !ok || target == "" {
+	target, ok := gitx.ParseGitFile(dir, buf[:n])
+	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrNotCheckout, dir)
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(dir, target)
 	}
 	fi, err := os.Stat(target)
 	if err != nil {

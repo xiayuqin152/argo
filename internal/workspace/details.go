@@ -138,7 +138,7 @@ func cleanHTTPURL(raw, what string, maxBytes int) (string, error) {
 // revision; DetailsForce explicitly overwrites the latest details. An empty
 // text clears the note.
 func (s *Store) SetNotes(id, text, revision string) (Workspace, error) {
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -164,7 +164,7 @@ func (s *Store) SetNotes(id, text, revision string) (Workspace, error) {
 // AddLink appends one validated link (CleanLink) under a fresh id if the
 // details still match revision.
 func (s *Store) AddLink(id string, l Link, revision string) (Workspace, error) {
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -193,7 +193,7 @@ func (s *Store) AddLink(id string, l Link, revision string) (Workspace, error) {
 
 // RemoveLink drops one link by id if the details still match revision.
 func (s *Store) RemoveLink(id, linkID, revision string) (Workspace, error) {
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}

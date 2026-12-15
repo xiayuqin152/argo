@@ -73,6 +73,9 @@ func TestStoreDiscoversGitInitializedInSavedFolder(t *testing.T) {
 			if err != nil || len(p.Roots) != 1 || p.Roots[0].Kind != KindFolder {
 				t.Fatalf("saved folder roots = %+v, err = %v", p.Roots, err)
 			}
+			if _, err := s.Get(w.ID); err != nil {
+				t.Fatal(err)
+			}
 			before, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

@@ -198,12 +198,9 @@ func worktreeGitDir(dir string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			gitDir, ok := ParseGitFile(b)
-			if !ok || gitDir == "" {
+			gitDir, ok := ParseGitFile(cur, b)
+			if !ok {
 				return "", fmt.Errorf("%s 不是 git 工作树", dir)
-			}
-			if !filepath.IsAbs(gitDir) {
-				gitDir = filepath.Join(cur, gitDir)
 			}
 			return gitDir, nil
 		} else if !errors.Is(err, fs.ErrNotExist) {

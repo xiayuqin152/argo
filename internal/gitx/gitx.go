@@ -153,12 +153,9 @@ func gitDirs(dir string) []string {
 				return []string{dotgit}
 			}
 			b, err := os.ReadFile(dotgit)
-			gd, ok := ParseGitFile(b)
-			if err != nil || !ok || gd == "" {
+			gd, ok := ParseGitFile(d, b)
+			if err != nil || !ok {
 				return nil
-			}
-			if !filepath.IsAbs(gd) {
-				gd = filepath.Join(d, gd)
 			}
 			dirs := []string{gd}
 			if c, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {

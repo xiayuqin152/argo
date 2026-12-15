@@ -70,7 +70,7 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 			}
 		}
 		selected := make([]string, len(paths))
-		added := false
+		added := make(map[string]discover.Checkout, len(paths))
 		for j, path := range paths {
 			if !filepath.IsAbs(path) {
 				return Project{}, nil, fmt.Errorf("%w：目录必须是绝对路径：%s", ErrInvalid, path)
@@ -79,28 +79,23 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 				selected[j] = saved
 				continue
 			}
-			path = filepath.Clean(path)
-			root, err := MakeRoot(path)
+			root, checkout, err := makeRoot(path)
 			if err != nil {
 				return Project{}, nil, fmt.Errorf("%w：%v", ErrInvalid, err)
 			}
-			real, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return Project{}, nil, fmt.Errorf("%w：%v", ErrInvalid, err)
-			}
-			if existing, ok := byReal[real]; ok {
+			if existing, ok := byReal[checkout.Path]; ok {
 				selected[j] = existing
 				continue
 			}
 			p.Roots = append(p.Roots, root)
-			byReal[real] = root.Path
+			byReal[checkout.Path] = root.Path
 			selected[j] = root.Path
-			added = true
+			added[root.Path] = checkout
 		}
-		if !added {
-			return *p, selected, nil
+		if len(added) == 0 {
+			return p.withRootMetadata(), selected, nil
 		}
-		refreshRootMetadata(p.Roots)
+		labelRoots(p.Roots, added)
 		if err := s.write(f); err != nil {
 			return Project{}, nil, err
 		}
@@ -124,86 +119,90 @@ func ManualRoots(paths []string, previous []Root) ([]Root, error) {
 	}
 	roots := make([]Root, 0, len(paths))
 	seenReal := map[string]bool{}
+	added := make(map[string]discover.Checkout, len(paths))
 	for _, p := range paths {
 		if !filepath.IsAbs(p) {
 			return nil, fmt.Errorf("目录必须是绝对路径：%s", p)
 		}
 		p = filepath.Clean(p)
-		real, resolveErr := filepath.EvalSymlinks(p)
 		if prev, ok := byPath[p]; ok {
 			// Historical aliases may each own a context. Keep each existing path.
 			roots = append(roots, prev)
-			if resolveErr == nil {
-				seenReal[real] = true
-			}
 			continue
 		}
-		if resolveErr == nil {
-			if prev, ok := byReal[real]; ok {
-				roots = append(roots, prev)
-				seenReal[real] = true
-				continue
+		if len(byReal) != 0 {
+			if real, err := filepath.EvalSymlinks(p); err == nil {
+				if prev, ok := byReal[real]; ok {
+					roots = append(roots, prev)
+					continue
+				}
 			}
 		}
-		root, err := MakeRoot(p)
+		root, checkout, err := makeRoot(p)
 		if err != nil {
 			return nil, err
 		}
-		if !seenReal[real] {
+		if !seenReal[checkout.Path] {
 			roots = append(roots, root)
-			seenReal[real] = true
+			seenReal[checkout.Path] = true
+			added[p] = checkout
 		}
 	}
-
-	return LabelManualRoots(roots), nil
+	roots = dedupe(roots)
+	labelRoots(roots, added)
+	return roots, nil
 }
 
 // LabelManualRoots refreshes available Git metadata and distinguishes display
 // names. Paths are the context identity; unavailable existing roots stay intact.
 func LabelManualRoots(roots []Root) []Root {
 	out := dedupe(roots)
+	refreshRootMetadata(out)
+	return out
+}
+
+func refreshRootMetadata(roots []Root) {
+	labelRoots(roots, nil)
+}
+
+// labelRoots updates a private slice in place. Only paths explicitly checked
+// during this registration can skip the normal checkout cache lookup.
+func labelRoots(roots []Root, added map[string]discover.Checkout) {
 	var checkouts []discover.Checkout
 	var indexes []int
-	for i, r := range out {
-		real, err := evalSymlinksForLabel(r.Path)
-		if err != nil {
-			continue
+	for i, r := range roots {
+		c, ok := added[r.Path]
+		if !ok {
+			real, err := evalSymlinksForLabel(r.Path)
+			if err != nil {
+				continue
+			}
+			c, err = inspectCached(real)
+			if err != nil {
+				continue
+			}
 		}
-		if c, err := inspectCached(real); err == nil {
+		if c.Common != "" {
 			checkouts = append(checkouts, c)
 			indexes = append(indexes, i)
 		}
 	}
 	for j, r := range discover.LabelRoots(checkouts) {
-		i := indexes[j]
-		out[i] = Root{Path: out[i].Path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}
+		root := &roots[indexes[j]]
+		root.Name, root.Repo, root.Kind, root.Worktree = r.Name, r.Repo, r.Kind, r.Worktree
 	}
-	counts := map[string]int{}
-	for _, r := range out {
-		counts[r.Name]++
-	}
-	for i, r := range out {
-		if counts[r.Name] > 1 {
-			out[i].Name = r.Path
+	names := make(map[string]string, len(roots))
+	for _, r := range roots {
+		if path, known := names[r.Name]; known && path != r.Path {
+			names[r.Name] = ""
+		} else {
+			names[r.Name] = r.Path
 		}
 	}
-	return out
-}
-
-// refreshRootMetadata applies current checkout metadata to the saved paths.
-// Historical aliases keep their own context identities.
-func refreshRootMetadata(roots []Root) {
-	labeled := LabelManualRoots(roots)
-	byPath := make(map[string]int, len(labeled))
-	for i, r := range labeled {
-		byPath[r.Path] = i
-	}
-	for i := range roots {
-		r := labeled[byPath[roots[i].Path]]
-		roots[i].Name = r.Name
-		roots[i].Repo = r.Repo
-		roots[i].Kind = r.Kind
-		roots[i].Worktree = r.Worktree
+	for i, r := range roots {
+		if names[r.Name] == "" {
+			roots[i].Name = r.Path
+		}
 	}
 }
 

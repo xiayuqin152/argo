@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"loom/internal/discover"
 	"loom/internal/paths"
 	"loom/internal/statefile"
@@ -178,7 +180,7 @@ type file struct {
 	PinnedWorkspaces []string `json:"pinnedWorkspaces,omitempty"`
 
 	linked    LinkedFunc // the Store's, for views
-	taskOf    taskGroups // task-groups.json, read with the file (FT105-01)
+	taskOf    taskGroups // immutable task-groups.json snapshot (FT105-01)
 	taskOfErr error      // why task-groups.json could not be read
 }
 
@@ -320,6 +322,11 @@ var open struct {
 }
 
 var _ = statefile.LockText(stateKind.Name, func(path string, fn func() error) error {
+	// Migration and quarantine copies belong to the same transaction. A
+	// separate <copy>.lock would itself match the next purge's copy glob.
+	if name := filepath.Base(path); name != stateKind.Glob && statefile.KindOf(stateKind.Root, name) == stateKind {
+		path = filepath.Join(filepath.Dir(path), stateKind.Glob)
+	}
 	open.mu.Lock()
 	var held []*Store
 	for _, s := range open.stores {
@@ -366,7 +373,16 @@ func (s *Store) stateKind() *statefile.Kind {
 // stays in place because each atomic replacement gives workspaces.json a
 // new inode.
 func lockWorkspaceFile(path string) (*os.File, error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	dir := filepath.Dir(path)
+	// PrivateDir normalizes shared directories to 0700. Do not grant
+	// ourselves write access to a read-only directory (e.g. 0555).
+	if err := unix.Access(dir, unix.W_OK); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, &os.PathError{Op: "access", Path: dir, Err: err}
+	}
+	if err := paths.PrivateDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := paths.OpenRegular(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -394,10 +410,6 @@ func (s *Store) lockWorkspaceRecovery() (*os.File, error) {
 
 func (s *Store) beginUpdate() (file, func(), error) {
 	s.mu.Lock()
-	if err := paths.PrivateDir(filepath.Dir(s.path)); err != nil {
-		s.mu.Unlock()
-		return file{}, nil, err
-	}
 	lock, err := lockWorkspaceFile(s.path)
 	if err != nil {
 		s.mu.Unlock()
@@ -407,12 +419,24 @@ func (s *Store) beginUpdate() (file, func(), error) {
 		lock.Close()
 		s.mu.Unlock()
 	}
-	f, err := s.read(workspaceWriteLocked)
+	raw, _, err := s.loadWorkspaces(workspaceWriteLocked)
 	if err != nil {
 		unlock()
 		return file{}, nil, err
 	}
+	f := cloneFileRaw(raw)
+	f.linked = s.linked
 	return f, unlock, nil
+}
+
+// Only updates that materialize a workspace view need task-groups.json.
+// Layout and project edits must not recover unrelated grouping data.
+func (s *Store) beginViewUpdate() (file, func(), error) {
+	f, unlock, err := s.beginUpdate()
+	if err == nil && len(f.Projects) > 0 {
+		f.taskOf, f.taskOfErr = s.loadTaskGroups(workspaceWriteLocked)
+	}
+	return f, unlock, err
 }
 
 func cloneProject(p Project) Project {
@@ -487,17 +511,6 @@ func cloneWorkspaceRecord(w Workspace) Workspace {
 	return w
 }
 
-func cloneTaskGroups(tg taskGroups) taskGroups {
-	if tg == nil {
-		return nil
-	}
-	out := make(taskGroups, len(tg))
-	for k, v := range tg {
-		out[k] = maps.Clone(v)
-	}
-	return out
-}
-
 func cloneFileRaw(f file) file {
 	if f.Projects != nil {
 		projects := make([]Project, len(f.Projects))
@@ -556,22 +569,40 @@ func workspaceQueryMode(readOnly bool) workspaceLoadMode {
 	return workspaceQuery
 }
 
+func (mode workspaceLoadMode) load(k *statefile.Kind, path string) (statefile.Doc, error) {
+	if mode == workspaceWriteLocked {
+		return k.Load(path)
+	}
+	doc, err := k.LoadReadOnly(path)
+	// Unsupported schema versions stay read-only. Report the diagnostic
+	// for ordinary queries without taking a file lock or rewriting anything.
+	if mode == workspaceQuery && doc.ReadOnly && doc.Warning != nil && statefile.Report(*doc.Warning) {
+		log.Print(doc.Warning.Message)
+	}
+	return doc, err
+}
+
+func (mode workspaceLoadMode) canRecover(doc statefile.Doc, err error) bool {
+	// Load never quarantines an I/O failure.
+	var pathErr *os.PathError
+	return mode == workspaceQuery && !doc.ReadOnly && !errors.As(err, &pathErr)
+}
+
 // loadWorkspaces returns a raw snapshot under s.mu. Callers clone it
-// before changing it. Queries only lock and reread when a load may migrate,
-// quarantine, or publish a statefile warning.
+// before changing it. Queries only lock and reread to migrate or quarantine.
 func (s *Store) loadWorkspaces(mode workspaceLoadMode) (file, bool, error) {
 	stamp, statErr := statFileStamp(s.path)
 	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && s.wsCache.valid && s.wsCache.stamp == stamp {
 		return s.wsCache.file, true, nil
 	}
 	s.wsCache = wsFileCache{}
-	k := s.stateKind()
-	load := k.LoadReadOnly
-	if mode == workspaceWriteLocked {
-		load = k.Load
+	if statErr == nil && !stamp.exists {
+		return file{}, false, nil
 	}
-	doc, err := load(s.path)
-	if mode == workspaceQuery && (err != nil || doc.Warning != nil || (doc.Data != nil && doc.From != k.Current)) {
+	k := s.stateKind()
+	doc, err := mode.load(k, s.path)
+	recoverable := mode.canRecover(doc, err)
+	if recoverable && (err != nil || doc.Data != nil && doc.From != k.Current) {
 		return s.reloadWorkspaceFile()
 	}
 	if err != nil {
@@ -582,7 +613,7 @@ func (s *Store) loadWorkspaces(mode workspaceLoadMode) (file, bool, error) {
 	}
 	var f file
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		if mode == workspaceQuery {
+		if recoverable {
 			return s.reloadWorkspaceFile()
 		}
 		if mode == workspaceReadOnly {
@@ -599,13 +630,16 @@ func (s *Store) loadWorkspaces(mode workspaceLoadMode) (file, bool, error) {
 	if f.Projects == nil {
 		f.Projects = []Project{}
 	}
-	f, isolated := s.isolate(k, f, mode != workspaceWriteLocked || doc.ReadOnly)
-	if isolated && mode == workspaceQuery {
+	f, isolated, err := s.isolate(k, f, mode != workspaceWriteLocked || doc.ReadOnly)
+	if err != nil {
+		return file{}, false, err
+	}
+	if isolated && recoverable {
 		return s.reloadWorkspaceFile()
 	}
 	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && doc.From == k.Current && !doc.ReadOnly && doc.Warning == nil && !isolated {
 		if after, err := statFileStamp(s.path); err == nil && after == stamp {
-			s.wsCache = wsFileCache{valid: true, stamp: stamp, file: cloneFileRaw(f)}
+			s.wsCache = wsFileCache{valid: true, stamp: stamp, file: f}
 		}
 	}
 	return f, true, nil
@@ -621,37 +655,51 @@ func (s *Store) reloadWorkspaceFile() (file, bool, error) {
 		return s.loadWorkspaces(workspaceReadOnly)
 	}
 	defer lock.Close()
-	return s.loadWorkspaces(workspaceWriteLocked)
+	f, present, err := s.loadWorkspaces(workspaceWriteLocked)
+	// A lock left by an earlier writer can still be writable after the
+	// directory becomes read-only. Filter bad records without dropping them.
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+		return s.loadWorkspaces(workspaceReadOnly)
+	}
+	return f, present, err
 }
 
-func (s *Store) read(mode workspaceLoadMode) (file, error) {
-	k := s.stateKind()
-	raw, present, err := s.loadWorkspaces(mode)
-	if err != nil {
-		return file{}, err
+// snapshot borrows immutable records and their revision together. Writers
+// clone before editing, so views can be built after releasing the Store lock.
+func (s *Store) snapshot(readOnly bool) (file, uint64, error) {
+	s.mu.RLock()
+	if f, ok := s.wsCacheHitRLocked(); ok {
+		if tg, ok := s.tgCacheHitRLocked(); ok {
+			f.linked, f.taskOf = s.linked, tg
+			rev := s.revision
+			s.mu.RUnlock()
+			return f, rev, nil
+		}
 	}
-	if !present {
-		return file{Version: k.Current, Projects: []Project{}, Workspaces: []Workspace{}, linked: s.linked}, nil
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mode := workspaceQueryMode(readOnly)
+	f, present, err := s.loadWorkspaces(mode)
+	if err != nil || !present {
+		return file{}, s.revision, err
 	}
-	f := cloneFileRaw(raw)
-	// An unreadable task-groups.json only loses the manual grouping in
-	// views; SetTaskOf refuses to write over it (taskOfErr).
-	tg, tgErr := s.loadTaskGroups(mode)
-	f.taskOf = cloneTaskGroups(tg)
-	f.taskOfErr = tgErr
-	for i := range f.Projects {
-		// Checkout metadata follows the filesystem. Saved paths remain the identities.
-		refreshRootMetadata(f.Projects[i].Roots)
-	}
+	// Ordinary views can show automatic groups on a read failure. Scoped
+	// previews must know the exact manual assignments.
 	f.linked = s.linked
-	return f, nil
+	f.taskOf, err = s.loadTaskGroups(mode)
+	if readOnly && err != nil {
+		return file{}, s.revision, err
+	}
+	return f, s.revision, nil
 }
 
 // isolate moves the records no view can be built from (no id, a duplicate
 // id, a workspace of a project that is gone) out of the file, so one bad
 // record never makes every workspace unreadable. A read-only file is only
 // filtered in memory.
-func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool) {
+func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool, error) {
 	var bad []json.RawMessage
 	var reasons []string
 	keep := func(v any, reason string) {
@@ -659,8 +707,9 @@ func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool) {
 		bad = append(bad, b)
 		reasons = append(reasons, reason)
 	}
-	projects := f.Projects[:0:0]
-	seen := map[string]bool{}
+	// The decoded slices are private until loadWorkspaces publishes them.
+	projects := f.Projects[:0]
+	seen := make(map[string]bool, len(f.Projects))
 	for _, p := range f.Projects {
 		switch {
 		case p.ID == "":
@@ -672,8 +721,8 @@ func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool) {
 			projects = append(projects, p)
 		}
 	}
-	workspaces := f.Workspaces[:0:0]
-	ids := map[string]bool{}
+	workspaces := f.Workspaces[:0]
+	ids := make(map[string]bool, len(f.Workspaces))
 	for _, w := range f.Workspaces {
 		switch {
 		case w.ID == "":
@@ -688,21 +737,16 @@ func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool) {
 		}
 	}
 	if len(bad) == 0 {
-		return f, false
-	}
-	if readOnly {
-		f.Projects, f.Workspaces = projects, workspaces
-		return f, true
-	}
-	if _, err := k.QuarantineItems(s.path, bad, strings.Join(reasons, "；")); err != nil {
-		log.Print(err)
-		return f, true
+		return f, false, nil
 	}
 	f.Projects, f.Workspaces = projects, workspaces
-	if err := s.write(f); err != nil {
-		log.Printf("写回隔离后的 %s：%v", s.path, err)
+	if readOnly {
+		return f, true, nil
 	}
-	return f, true
+	if _, err := k.QuarantineItems(s.path, bad, strings.Join(reasons, "；")); err != nil {
+		return file{}, true, err
+	}
+	return f, true, s.write(f)
 }
 
 // write replaces the file while s.mu and the sibling file lock are held.
@@ -764,99 +808,42 @@ func (s *Store) tgCacheHitRLocked() (taskGroups, bool) {
 }
 
 func (s *Store) listWithRevision(readOnly bool) ([]Workspace, uint64, error) {
-	type listSnap struct {
-		present    bool
-		workspaces []Workspace
-		projects   map[string]Project
-		tg         taskGroups
-		linked     LinkedFunc
-		rev        uint64
-	}
-	buildSnap := func(f file, present bool, tg taskGroups, linked LinkedFunc, rev uint64) (listSnap, error) {
-		if !present {
-			return listSnap{present: false, rev: rev}, nil
-		}
-		projIdx := make(map[string]int, len(f.Projects))
-		for i := range f.Projects {
-			projIdx[f.Projects[i].ID] = i
-		}
-		projects := make(map[string]Project, len(f.Projects))
-		workspaces := make([]Workspace, len(f.Workspaces))
-		for i, w := range f.Workspaces {
-			if _, ok := projects[w.ProjectID]; !ok {
-				idx, exists := projIdx[w.ProjectID]
-				if !exists {
-					return listSnap{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
-				}
-				p := cloneProject(f.Projects[idx])
-				p.Roots = p.Roots[:len(p.Roots):len(p.Roots)]
-				projects[w.ProjectID] = p
-			}
-			workspaces[i] = cloneWorkspaceRecord(w)
-		}
-		tgClone := make(taskGroups, len(projects))
-		for pid := range projects {
-			if m := tg[pid]; m != nil {
-				tgClone[pid] = maps.Clone(m)
-			}
-		}
-		return listSnap{present: true, workspaces: workspaces, projects: projects, tg: tgClone, linked: linked, rev: rev}, nil
-	}
-
-	var snap listSnap
-	var err error
-	s.mu.RLock()
-	if f, ok := s.wsCacheHitRLocked(); ok {
-		if tg, tgOK := s.tgCacheHitRLocked(); tgOK {
-			snap, err = buildSnap(f, true, tg, s.linked, s.revision)
-			s.mu.RUnlock()
-			goto materialize
-		}
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	{
-		f, present, loadErr := s.loadWorkspaces(workspaceQueryMode(readOnly))
-		if loadErr != nil {
-			s.mu.Unlock()
-			return nil, 0, loadErr
-		}
-		if !present {
-			rev := s.revision
-			s.mu.Unlock()
-			return []Workspace{}, rev, nil
-		}
-		tg, tgErr := s.loadTaskGroups(workspaceQueryMode(readOnly))
-		if readOnly && tgErr != nil {
-			s.mu.Unlock()
-			return nil, 0, tgErr
-		}
-		snap, err = buildSnap(f, true, tg, s.linked, s.revision)
-	}
-	s.mu.Unlock()
-
-materialize:
+	f, rev, err := s.snapshot(readOnly)
 	if err != nil {
 		return nil, 0, err
 	}
-	if !snap.present {
-		return []Workspace{}, snap.rev, nil
+	out, err := f.views(f.Workspaces, readOnly)
+	return out, rev, err
+}
+
+// All workspaces in a project see the same checkouts. Resolve them once
+// outside Store.mu, then give each workspace its own copy.
+func (f file) views(records []Workspace, readOnly bool) ([]Workspace, error) {
+	byID := make(map[string]int, len(f.Projects))
+	for i := range f.Projects {
+		byID[f.Projects[i].ID] = i
 	}
-	// Materialize roots outside Store.mu so O(R)
-	// filesystem inspection never blocks concurrent Store readers or writers.
-	if !readOnly {
-		for pid, p := range snap.projects {
-			refreshRootMetadata(p.Roots)
-			snap.projects[pid] = p
+	projects := make(map[string]Project, len(f.Projects))
+	out := make([]Workspace, len(records))
+	for i, w := range records {
+		p, ok := projects[w.ProjectID]
+		if !ok {
+			idx, exists := byID[w.ProjectID]
+			if !exists {
+				return nil, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
+			}
+			p = cloneProject(f.Projects[idx])
+			if !readOnly {
+				refreshRootMetadata(p.Roots)
+			}
+			if f.linked != nil {
+				p.Roots = f.linked(p)
+			}
+			projects[w.ProjectID] = p
 		}
+		out[i] = workspaceFromProject(w, p, f.taskOf[p.ID], nil)
 	}
-	out := make([]Workspace, len(snap.workspaces))
-	for i, w := range snap.workspaces {
-		p := snap.projects[w.ProjectID]
-		out[i] = workspaceFromProject(w, p, snap.tg[p.ID], snap.linked)
-	}
-	return out, snap.rev, nil
+	return out, nil
 }
 
 // Get returns one workspace.
@@ -865,68 +852,24 @@ func (s *Store) Get(id string) (Workspace, error) {
 }
 
 func (s *Store) get(id string, readOnly bool) (Workspace, error) {
-	extract := func(f file, tg taskGroups, linked LinkedFunc) (Workspace, Project, map[string]string, LinkedFunc, error) {
-		for _, w := range f.Workspaces {
-			if w.ID != id {
-				continue
-			}
-			for _, p := range f.Projects {
-				if p.ID == w.ProjectID {
-					pc := cloneProject(p)
-					pc.Roots = pc.Roots[:len(pc.Roots):len(pc.Roots)]
-					return cloneWorkspaceRecord(w), pc, maps.Clone(tg[pc.ID]), linked, nil
-				}
-			}
-			return Workspace{}, Project{}, nil, nil, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
-		}
-		return Workspace{}, Project{}, nil, nil, ErrNotFound
-	}
-
-	var (
-		w      Workspace
-		pc     Project
-		taskOf map[string]string
-		linked LinkedFunc
-		err    error
-	)
-	s.mu.RLock()
-	if f, ok := s.wsCacheHitRLocked(); ok {
-		if tg, tgOK := s.tgCacheHitRLocked(); tgOK {
-			w, pc, taskOf, linked, err = extract(f, tg, s.linked)
-			s.mu.RUnlock()
-			goto materialize
-		}
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	{
-		f, present, loadErr := s.loadWorkspaces(workspaceQueryMode(readOnly))
-		if loadErr != nil {
-			s.mu.Unlock()
-			return Workspace{}, loadErr
-		}
-		if !present {
-			s.mu.Unlock()
-			return Workspace{}, ErrNotFound
-		}
-		tg, tgErr := s.loadTaskGroups(workspaceQueryMode(readOnly))
-		if readOnly && tgErr != nil {
-			s.mu.Unlock()
-			return Workspace{}, tgErr
-		}
-		w, pc, taskOf, linked, err = extract(f, tg, s.linked)
-	}
-	s.mu.Unlock()
-
-materialize:
+	f, _, err := s.snapshot(readOnly)
 	if err != nil {
 		return Workspace{}, err
 	}
-	if !readOnly {
-		refreshRootMetadata(pc.Roots)
+	i := workspaceIndex(f.Workspaces, id)
+	if i < 0 {
+		return Workspace{}, ErrNotFound
 	}
-	return workspaceFromProject(w, pc, taskOf, linked), nil
+	w := f.Workspaces[i]
+	j := projectIndex(f.Projects, w.ProjectID)
+	if j < 0 {
+		return Workspace{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
+	}
+	p := cloneProject(f.Projects[j])
+	if !readOnly {
+		refreshRootMetadata(p.Roots)
+	}
+	return workspaceFromProject(w, p, f.taskOf[p.ID], f.linked), nil
 }
 
 // ProjectName returns the trimmed explicit project name for wsID in a single
@@ -975,27 +918,6 @@ func (s *Store) ProjectName(wsID string) string {
 // file; unreadable task grouping refuses a scoped preview.
 func (s *Store) GetReadOnly(id string) (Workspace, error) {
 	return s.get(id, true)
-}
-
-// readOnly shares GetReadOnly's in-memory decoding with list and project
-// decoration. The caller holds the Store lock.
-func (s *Store) readOnly() (file, error) {
-	k := s.stateKind()
-	raw, present, err := s.loadWorkspaces(workspaceReadOnly)
-	if err != nil {
-		return file{}, err
-	}
-	if !present {
-		return file{Version: k.Current, linked: s.linked}, nil
-	}
-	tg, err := s.loadTaskGroups(workspaceReadOnly)
-	if err != nil {
-		return file{}, err
-	}
-	f := cloneFileRaw(raw)
-	f.taskOf = cloneTaskGroups(tg)
-	f.linked = s.linked
-	return f, nil
 }
 
 // ExistsReadOnly checks a diagnostic's scope without migrating or quarantining
@@ -1050,40 +972,47 @@ func CleanName(kind, name string) (string, error) {
 // MakeRoot validates an explicitly selected folder. Keep its path spelling
 // for existing terminal/context bindings; identity comes from Git metadata.
 func MakeRoot(path string) (Root, error) {
+	r, _, err := makeRoot(path)
+	return r, err
+}
+
+// Return the resolved checkout too, so a batch can deduplicate aliases and
+// label the selection without inspecting each new path again.
+func makeRoot(path string) (Root, discover.Checkout, error) {
 	if !filepath.IsAbs(path) {
-		return Root{}, fmt.Errorf("目录必须是绝对路径：%s", path)
+		return Root{}, discover.Checkout{}, fmt.Errorf("目录必须是绝对路径：%s", path)
 	}
 	path = filepath.Clean(path)
 	info, err := os.Stat(path)
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			return Root{}, fmt.Errorf("目录不存在：%s", path)
+			return Root{}, discover.Checkout{}, fmt.Errorf("目录不存在：%s", path)
 		case errors.Is(err, os.ErrPermission):
-			return Root{}, fmt.Errorf("无权限访问：%s", path)
+			return Root{}, discover.Checkout{}, fmt.Errorf("无权限访问：%s", path)
 		}
 		var pe *os.PathError
 		if errors.As(err, &pe) {
 			err = pe.Err
 		}
-		return Root{}, fmt.Errorf("目录不可用：%s（%v）", path, err)
+		return Root{}, discover.Checkout{}, fmt.Errorf("目录不可用：%s（%v）", path, err)
 	}
 	if !info.IsDir() {
-		return Root{}, fmt.Errorf("不是文件夹：%s", path)
+		return Root{}, discover.Checkout{}, fmt.Errorf("不是文件夹：%s", path)
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return Root{}, err
+		return Root{}, discover.Checkout{}, err
 	}
-	c, err := discover.Inspect(real)
+	c, err := inspect(real)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, discover.ErrNotCheckout) {
-			return Root{}, err
+			return Root{}, discover.Checkout{}, err
 		}
-		return Root{Path: path, Name: filepath.Base(path), Kind: KindFolder}, nil
+		return Root{Path: path, Name: filepath.Base(path), Kind: KindFolder}, discover.Checkout{Path: real}, nil
 	}
 	r := c.Root()
-	return Root{Path: path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}, nil
+	return Root{Path: path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}, c, nil
 }
 
 func workspaceFromProject(w Workspace, p Project, taskOf map[string]string, linked LinkedFunc) Workspace {
@@ -1106,6 +1035,7 @@ func workspaceFromProject(w Workspace, p Project, taskOf map[string]string, link
 func (f file) workspace(w Workspace) (Workspace, error) {
 	for _, p := range f.Projects {
 		if p.ID == w.ProjectID {
+			refreshRootMetadata(p.Roots)
 			return workspaceFromProject(w, p, f.taskOf[p.ID], f.linked), nil
 		}
 	}
@@ -1121,7 +1051,7 @@ func (s *Store) Create(name, projectID string) (Workspace, error) {
 	if projectID == "" {
 		return Workspace{}, fmt.Errorf("%w：缺少 projectId", ErrInvalid)
 	}
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -1156,7 +1086,7 @@ func (s *Store) Update(id string, name *string, focus *[]string) (Workspace, err
 		}
 		name = &clean
 	}
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -1194,7 +1124,7 @@ func (s *Store) Update(id string, name *string, focus *[]string) (Workspace, err
 // SetNotify stores the workspace's notification level. It is a preference,
 // not an edit of the workspace, so Updated does not change.
 func (s *Store) SetNotify(id, level string) (Workspace, error) {
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -1259,7 +1189,7 @@ func (f file) focus(w Workspace, paths []string) ([]string, error) {
 // paths the project no longer lists are dropped. The project must still
 // exist.
 func (s *Store) Restore(w Workspace) (Workspace, error) {
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -1504,8 +1434,8 @@ func (w Workspace) ResolveContext(ctx context.Context, path string) (Resolved, e
 	return Resolved{}, ErrForbidden
 }
 
-// missing explains a path that failed to resolve: not-found only when its
-// nearest existing ancestor lies inside a root, so outside paths stay 403.
+// missing reports not-found for a registered root itself or when the missing
+// component's resolved parent lies inside an available root.
 func (w Workspace) missing(ctx context.Context, path string, err error) error {
 	if canceled := ctx.Err(); canceled != nil {
 		return canceled
@@ -1513,29 +1443,23 @@ func (w Workspace) missing(ctx context.Context, path string, err error) error {
 	if errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EINVAL) {
 		return err
 	}
-	if !errors.Is(err, os.ErrNotExist) {
+	var missing *os.PathError
+	if !errors.Is(err, os.ErrNotExist) || !errors.As(err, &missing) {
 		return ErrForbidden
 	}
-	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
-		real, err := paths.EvalSymlinksContext(ctx, p)
-		if err == nil {
-			_, ok, err := w.matchingRoot(ctx, real)
-			if err != nil {
-				return err
-			}
-			if ok {
-				return os.ErrNotExist
-			}
-			return ErrForbidden
-		}
-		if canceled := ctx.Err(); canceled != nil {
-			return canceled
-		}
-		if errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EINVAL) {
-			return err
-		}
-		if !errors.Is(err, os.ErrNotExist) || p == "/" {
-			return ErrForbidden
+	for _, root := range w.Roots {
+		if path == filepath.Clean(root.Path) {
+			return os.ErrNotExist
 		}
 	}
+	// EvalSymlinksContext returns the first missing component after following
+	// symlinks. Its parent preserves the boundary for dangling links.
+	_, ok, err := w.matchingRoot(ctx, filepath.Dir(missing.Path))
+	if err != nil {
+		return err
+	}
+	if ok {
+		return os.ErrNotExist
+	}
+	return ErrForbidden
 }

@@ -3,6 +3,7 @@ package workspace
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strings"
 
@@ -39,18 +40,18 @@ func (s *Store) loadTaskGroups(mode workspaceLoadMode) (taskGroups, error) {
 		return s.tgCache.groups, nil
 	}
 	s.tgCache = tgFileCache{}
-	k := taskGroupsKind
-	load := k.LoadReadOnly
-	if mode == workspaceWriteLocked {
-		load = k.Load
+	if statErr == nil && !stamp.exists {
+		s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: taskGroups{}}
+		return s.tgCache.groups, nil
 	}
-	doc, err := load(path)
+	k := taskGroupsKind
+	doc, err := mode.load(k, path)
 	var f taskGroupsFile
 	var decodeErr error
 	if err == nil && doc.Data != nil {
 		decodeErr = json.Unmarshal(doc.Data, &f)
 	}
-	if mode == workspaceQuery && (err != nil || doc.Warning != nil || decodeErr != nil) {
+	if (err != nil || decodeErr != nil) && mode.canRecover(doc, err) {
 		lock, lockErr := s.lockWorkspaceRecovery()
 		if lockErr != nil {
 			return nil, lockErr
@@ -65,11 +66,6 @@ func (s *Store) loadTaskGroups(mode workspaceLoadMode) (taskGroups, error) {
 		return taskGroups{}, err
 	}
 	if doc.Data == nil {
-		if statErr == nil && !stamp.exists && doc.Warning == nil {
-			if after, err := statFileStamp(path); err == nil && after == stamp {
-				s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: taskGroups{}}
-			}
-		}
 		return taskGroups{}, nil
 	}
 	if decodeErr != nil {
@@ -86,7 +82,7 @@ func (s *Store) loadTaskGroups(mode workspaceLoadMode) (taskGroups, error) {
 	}
 	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && doc.From == k.Current && !doc.ReadOnly && doc.Warning == nil {
 		if after, err := statFileStamp(path); err == nil && after == stamp {
-			s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: cloneTaskGroups(f.Projects)}
+			s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: f.Projects}
 		}
 	}
 	return f.Projects, nil
@@ -102,7 +98,7 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 	if name != "" && (name != TaskDir(name) || strings.HasPrefix(name, ".") || len(name) > 200) {
 		return Workspace{}, fmt.Errorf("%w：任务名 %q 不能用作目录名", ErrInvalid, name)
 	}
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -129,11 +125,10 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 		if !known {
 			return Workspace{}, fmt.Errorf("%w：%s 不是这个工作区的 worktree", ErrForbidden, path)
 		}
-		groups := f.taskOf
-		if groups == nil {
-			groups = taskGroups{}
-		}
-		m := groups[w.ProjectID]
+		// The view already owns a copy of this project's assignments. Other
+		// projects remain unchanged and can share their cached maps.
+		groups := maps.Clone(f.taskOf)
+		m := w.TaskOf
 		if m == nil {
 			m = map[string]string{}
 		}
@@ -156,8 +151,9 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 			return Workspace{}, err
 		}
 		s.tgCache = tgFileCache{}
-		f.taskOf = groups
-		return f.workspace(*rec)
+		s.revision++
+		w.TaskOf = groups[w.ProjectID]
+		return w, nil
 	}
 	return Workspace{}, ErrNotFound
 }

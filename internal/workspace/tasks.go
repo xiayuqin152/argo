@@ -217,7 +217,7 @@ func (s *Store) UnretireTask(id, name string) (saved Workspace, missing []string
 }
 
 func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (Workspace, error) {
-	f, unlock, err := s.beginUpdate()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -243,7 +243,7 @@ func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (
 			if err := s.write(f); err != nil {
 				return Workspace{}, err
 			}
-			return f.workspace(*record)
+			return workspaceFromProject(*record, *p, f.taskOf[p.ID], f.linked), nil
 		}
 	}
 	return Workspace{}, ErrNotFound

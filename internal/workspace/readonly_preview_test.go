@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -97,5 +98,52 @@ func TestGetCanReadLegacyWorkspaceWhenLockCannotBeCreated(t *testing.T) {
 	}
 	if backups := statefiletest.Siblings(t, path, ".pre-v5-"); len(backups) != 1 || string(statefiletest.Read(t, backups[0])) != string(raw) {
 		t.Fatalf("original backup after retry = %v", backups)
+	}
+}
+
+func TestWorkspaceReadOnlyIsolationWithExistingLock(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires directory write permissions to be enforced")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workspaces.json")
+	raw := []byte(`{"version":5,"projects":[{"id":"p"}],"workspaces":[{"id":"w","projectId":"p"},{"id":"orphan","projectId":"gone"}]}`)
+	statefiletest.Write(t, path, raw)
+	s := OpenAt(path)
+	t.Cleanup(func() { os.Chmod(dir, 0700) })
+	// Simulate losing permission after the lock was acquired. Recovery
+	// must report the backup failure before any update can use the file.
+	err := stateKind.WithTextLock(path, func() error {
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := s.loadWorkspaces(workspaceWriteLocked)
+		return err
+	})
+	if !errors.Is(err, os.ErrPermission) {
+		t.Errorf("isolation without backup = %v, want permission error", err)
+	}
+	if !bytes.Equal(statefiletest.Read(t, path), raw) {
+		t.Fatal("failed backup changed the document")
+	}
+	got, err := s.List()
+	if err != nil || len(got) != 1 || got[0].ID != "w" {
+		t.Fatalf("read-only list = %+v, %v", got, err)
+	}
+	if _, err := s.Update("w", ptr("changed"), nil); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("read-only update = %v", err)
+	}
+	if !bytes.Equal(statefiletest.Read(t, path), raw) {
+		t.Fatal("read-only isolation wrote the document")
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update("w", ptr("changed"), nil); err != nil {
+		t.Fatal(err)
+	}
+	backups := statefiletest.Siblings(t, path, ".invalid-items-")
+	if len(backups) != 1 || !bytes.Contains(statefiletest.Read(t, backups[0]), []byte("orphan")) {
+		t.Fatalf("retry did not preserve the orphan: %v", backups)
 	}
 }
