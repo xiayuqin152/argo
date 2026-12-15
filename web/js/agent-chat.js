@@ -1789,6 +1789,15 @@ export class AgentChat {
       this.unboundWritable = null;
       if (identityChanged) {
         const prevIdentity = this.identity;
+        // A manual CLI can briefly lose its identity while rewriting an empty
+        // file. Compare complete read cursors once the same session returns.
+        // A different session or an earlier page says nothing about delivery.
+        const prior = this.interruptedRead;
+        this.interruptedRead = null;
+        if (prior && !page.cleared && !page.newer && page.end < prior.end && JSON.stringify(prior.identity) === identityKey) {
+          this.invalidateReceipts(prior.identity, 'cursor');
+          this.renderPending();
+        }
         const carryUnboundDraft = !prevIdentity && wasUnboundWritable && (!!this.input?.value || !!this.attachments?.length);
         const prevDraftID = carryUnboundDraft ? this.draftID : '';
         const prevStoreKey = carryUnboundDraft ? this.draftStoreKey : '';
@@ -1983,19 +1992,15 @@ export class AgentChat {
     this.start = this.end = 0; this.mode = 'latest'; this.stuck = true;
     this.earlier.hidden = this.next.hidden = true;
   }
-  invalidateSession() {
-    const reason = arguments[0] ?? 'cursor';
+  invalidateSession(reason = 'cursor') {
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
     this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
     const prevIdentity = this.identity;
     if (prevIdentity) {
       if (reason === 'session') this.clearDeliveredSlashReceipts?.(prevIdentity);
-      for (const it of this.pending) {
-        if (it.context?.identity !== prevIdentity) continue;
-        const inFlight = !!this.sending?.has(it) && !it.failed && !it.status;
-        const unconfirmed = reason !== 'session' && !it.failed && !it.confirmed && !it.unknown && !it.notSent;
-        if (inFlight || unconfirmed) it.failed = '会话或记录已变化，请检查终端中的送达情况';
-      }
+      this.interruptedRead = reason === 'session' && this.pending.length
+        ? { identity: prevIdentity, end: this.tailEnd ?? this.end } : null;
+      this.invalidateReceipts(prevIdentity, reason);
     }
     this.claimedEchoRows?.clear?.();
     this.pruneAttachmentPreviews(true);
@@ -2005,6 +2010,14 @@ export class AgentChat {
     this.resetSessionActions(); this.clearUploadState();
     this.resetWindow(); this.renderItems(true); this.input.disabled = true; this.updateComposer();
     this.schedulePoll();
+  }
+  invalidateReceipts(prevIdentity, reason) {
+    for (const it of this.pending) {
+      if (it.context?.identity !== prevIdentity) continue;
+      const inFlight = !!this.sending?.has(it) && !it.failed && !it.status;
+      const unconfirmed = reason !== 'session' && !it.failed && !it.confirmed && !it.unknown && !it.notSent;
+      if (inFlight || unconfirmed) it.failed = '会话或记录已变化，请检查终端中的送达情况';
+    }
   }
   async locateMessage(item, query = '', opts = null) {
     await this.load('around', {

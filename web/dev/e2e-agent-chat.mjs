@@ -766,9 +766,21 @@ try {
  await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + viewport.height / 2);
  await page.mouse.wheel(0, -400);
  await page.waitForFunction(id => !__loom.term.paneOf(id).chat.stuck, target.id);
- const before = await scroll.evaluate((el) => el.scrollTop);
+ // WebKit dispatches a wheel in steps. Capture after the last movement.
+ let before;
+ await until(async () => {
+  const top = await scroll.evaluate(el => el.scrollTop);
+  const stable = top === before;
+  before = top;
+  return stable;
+ }, 'history scroll settled');
  command(label, [{ type: 'assistant', text: 'STREAM UPDATE while reading history' }]);
- await until(() => pane.locator('.chat-jump').isVisible(), 'incremental update indicator while reading');
+ // Scrolling alone reveals the jump button. Wait for the actual new row.
+ await page.waitForFunction(id => {
+  const chat = __loom.term.paneOf(id).chat;
+  return chat.tailEnd > chat.end;
+ }, target.id);
+ ok(await pane.locator('.chat-jump').isVisible(), 'incremental update indicator while reading');
  ok(Math.abs(await scroll.evaluate((el) => el.scrollTop) - before) < 2, 'new messages preserve an upward-scrolled viewport');
  await pane.locator('.chat-jump').click();
  await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('STREAM UPDATE')), 'incremental append after jump');

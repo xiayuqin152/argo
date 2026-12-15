@@ -8,7 +8,7 @@ import { ChatWindow } from '../../js/agent-chat-window.js';
 const source = fs.readFileSync(new URL('../../js/agent-chat.js', import.meta.url), 'utf8');
 const from = source.indexOf('  renderItems(replace) {'), to = source.indexOf('  renderTurn(', from);
 const runFrom = source.indexOf('  renderRun(card) {'), runTo = source.indexOf('  async interrupt()', runFrom);
-const resetFrom = source.indexOf('  resetWindow() {'), resetTo = source.indexOf('  invalidateSession()', resetFrom);
+const resetFrom = source.indexOf('  resetWindow() {'), resetTo = source.indexOf('  invalidateSession(', resetFrom);
 const turnStateFrom = source.indexOf('function processTurnRunning(card) {'), turnStateTo = source.indexOf('function foldTurnProcessRows', turnStateFrom);
 assert.ok(from >= 0 && to > from && runFrom >= 0 && runTo > runFrom);
 assert.ok(turnStateFrom >= 0 && turnStateTo > turnStateFrom);

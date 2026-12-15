@@ -888,6 +888,30 @@ test('UX-07: preference scoping prevents hijacks across plain shell / engine / r
   assert.equal(values.has(c.scope), false);
 });
 
+test('a temporary loss of identity cannot hide a truncated native transcript', async () => {
+  for (const scenario of ['rewritten', 'unchanged', 'different session', 'paged', 'cleared']) {
+    const { c } = fixture();
+    const identity = c.identity;
+    c.end = 100;
+    const sent = { id: 'sent', kind: 'delivered', text: 'again', boundaryOffset: 120, status: '已投递', context: { identity } };
+    const confirmed = { ...sent, id: 'confirmed', kind: 'native-accepted', confirmed: true };
+    c.pending = [sent, confirmed];
+    c.api.terminalChat = async () => { throw Object.assign(new Error('unbound'), { status: 409, code: 'session_changed' }); };
+    await c.load('tail');
+    assert.equal(sent.failed, undefined);
+    c.api.terminalChat = async () => ({
+      identity: { ...identity, ...(scenario === 'different session' ? { session: 'next' } : {}) },
+      start: 0, end: scenario === 'unchanged' ? 100 : 80, items: [],
+      newer: scenario === 'paged', cleared: scenario === 'cleared',
+    });
+    await c.load('latest');
+    if (scenario === 'rewritten') assert.match(sent.failed, /记录已变化/);
+    else assert.equal(sent.failed, undefined, scenario);
+    assert.equal(confirmed.failed, undefined, scenario);
+    assert.equal(c.interruptedRead, null);
+  }
+});
+
 test('UX-07: session_changed / page.waiting / session invalidation never turn settled receipts red; bad_cursor marks only unconfirmed; recovery buttons follow canRetry/canCopyDraft', async () => {
   const { c, context } = fixture();
   const copied = [];
