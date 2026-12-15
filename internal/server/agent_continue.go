@@ -757,6 +757,10 @@ func (c *continueEngine) handleDoneView(run string, info ptyd.Info, v teamView) 
 	if !info.Alive || v.State != state.Done || v.Interrupted {
 		return
 	}
+	if v.autoContinueHeld {
+		c.cancelRetry(run)
+		return
+	}
 	settings, st, enabled, settingsErr, stateErr := c.planCheck(run)
 	if settingsErr != nil {
 		log.Printf("auto-continue settings: %v", settingsErr)
@@ -1036,7 +1040,11 @@ func (c *continueEngine) sendContinue(run string, v teamView, text string) resum
 	// The same writer as 「续跑」 (claimResume): Deliver needs mu.
 	e.resuming = true
 	e.mu.Unlock()
-	err = c.s.autoContinue(run, model.AutoInput{At: now.UTC(), Text: text, Reason: model.AutoPlanContinue}, func() error { return continueInput(c.s, run, text) })
+	if c.s.agents.stoppedDuringResume(e) {
+		err = errInterruptHeld{}
+	} else {
+		err = c.s.autoContinue(run, model.AutoInput{At: now.UTC(), Text: text, Reason: model.AutoPlanContinue}, func() error { return continueInput(c.s, run, text) })
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.resuming = false
@@ -1047,8 +1055,7 @@ func (c *continueEngine) sendContinue(run string, v teamView, text string) resum
 	case err != nil && (terminalGone(err) || errors.Is(err, errNoAgent)):
 		return resumeResult{Reason: "exited", Message: "终端已退出"}
 	case errors.As(err, &stopped):
-		// 「打断」 landed after the check above (BG411-01): Deliver saw it
-		// under the queue lock and wrote nothing.
+		// Persona Stop or 「打断」 landed during the checks. Nothing was typed.
 		return resumeResult{Reason: "held", Message: heldContinue}
 	case errors.As(err, &first):
 		return resumeResult{Reason: "queued", Message: first.msg}

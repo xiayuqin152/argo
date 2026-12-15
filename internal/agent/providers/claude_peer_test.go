@@ -11,6 +11,7 @@ import (
 
 	"loom/internal/agent/ledger"
 	"loom/internal/agent/model"
+	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 )
 
@@ -299,6 +300,13 @@ func TestClaudePersonaPeerEnvelopeFallbacksEscapesAndSpecialText(t *testing.T) {
 
 func TestClaudePersonaPeerStopSignal(t *testing.T) {
 	t.Parallel()
+	// Quoting the protocol or its display text is an ordinary desktop turn.
+	for _, text := range []string{personaPeerStopPrompt, personaStoppedFromPhone} {
+		a, _ := claudeStateOf(t, claudePrompt(at(1), text), claudeAssistant(at(2), "end_turn"))
+		if a.AutoContinueHeld || a.Status != model.Done || len(a.UserTurns) != 1 {
+			t.Fatalf("quoted Stop: held=%v status=%s turns=%+v", a.AutoContinueHeld, a.Status, a.UserTurns)
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		raw  string
@@ -332,13 +340,210 @@ func TestClaudePersonaPeerStopSignal(t *testing.T) {
 			if err := parseClaude(path, &a, &s, map[string]string{}); err != nil {
 				t.Fatal(err)
 			}
-			if a.Ask != nil || a.Wakeup != nil || a.Status != model.Active || a.Task != "" || len(a.UserTurns) != 0 {
-				t.Fatalf("Stop state: ask=%+v wakeup=%+v status=%s task=%q turns=%+v", a.Ask, a.Wakeup, a.Status, a.Task, a.UserTurns)
+			if !a.AutoContinueHeld || a.Ask != nil || a.Wakeup != nil || a.Status != model.Active || a.Task != "" || len(a.UserTurns) != 0 {
+				t.Fatalf("Stop state: held=%v ask=%+v wakeup=%+v status=%s task=%q turns=%+v", a.AutoContinueHeld, a.Ask, a.Wakeup, a.Status, a.Task, a.UserTurns)
 			}
 			if len(a.Entries) != 1 || a.Entries[0].Text != personaStoppedFromPhone {
 				t.Fatalf("Stop entries = %+v", a.Entries)
 			}
 		})
+	}
+}
+
+func TestClaudePersonaStopUntilNextInstruction(t *testing.T) {
+	t.Parallel()
+	var stop object = decodeObj(t, personaIdleUserJSON(t, "stop", at(2), "/w", "root", "", personaPeerStopPrompt))
+	phone := decodeObj(t, personaIdleUserJSON(t, "next", at(6), "/w", "root", personaPeerHeads[0], "continue"))
+	queued := decodeObj(t, personaMidTurnNativeJSON(t, "q", "src", at(6), "/w", "root", "prompt", "", "continue"))
+	preview := decodeObj(t, personaIdleUserJSON(t, "preview", at(6), "/w", "root", "", "continue"))
+	preview["isVisibleInTranscriptOnly"] = true
+	handback := decodeObj(t, personaIdleUserJSON(t, "handback", at(6), "/w", "root", "", "continue"))
+	obj(handback["origin"])["handback"] = true
+	image := object{"type": "image", "source": object{"type": "base64", "data": testTinyPNGBase64(t)}}
+	injected := []any{object{"type": "text", "text": "<system-reminder>notice</system-reminder>"}, image}
+	human := object{"type": "attachment", "uuid": "q-human", "timestamp": at(6), "attachment": object{
+		"type": "queued_command", "commandMode": "prompt", "origin": object{"kind": "human"}, "prompt": "continue",
+	}}
+	scheduled := object{"type": "attachment", "uuid": "q-timer", "timestamp": at(6), "turnOrigin": "scheduled", "attachment": object{
+		"type": "queued_command", "commandMode": "prompt", "prompt": "timer",
+	}}
+	for _, tc := range []struct {
+		name   string
+		record object
+		held   bool
+	}{
+		{"desktop", claudePrompt(at(6), "continue"), false},
+		{"desktop-image", claudeRec("user", at(6), object{"content": []any{image}}, nil), false},
+		{"harness-image", claudeRec("user", at(6), object{"content": injected}, nil), true},
+		{"queued-harness-image", object{"type": "attachment", "uuid": "q-img", "timestamp": at(6), "attachment": object{
+			"type": "queued_command", "commandMode": "prompt", "origin": object{"kind": "human"}, "prompt": injected,
+		}}, true},
+		{"phone", phone, false},
+		{"phone-preview", preview, true},
+		{"handback", handback, true},
+		{"queued-phone", queued, false},
+		{"queued-human", human, false},
+		{"duplicate", claudeRec("user", at(6), object{"content": "start"}, object{"uuid": at(1)}), true},
+		{"old", claudeRec("user", at(1), object{"content": "old prompt"}, object{"uuid": "old"}), true},
+		{"queued-scheduled", scheduled, true},
+		{"scheduled", claudeRec("user", at(6), object{"content": "timer"}, object{"turnOrigin": "scheduled"}), true},
+		{"system", claudeRec("user", at(6), object{"content": "reminder"}, object{"promptSource": "system"}), true},
+		{"compact", claudeRec("user", at(6), object{"content": "summary"}, object{"isCompactSummary": true}), true},
+		{"tool", claudeRec("user", at(6), object{"content": []any{object{"type": "tool_result", "content": "ok"}}}, nil), true},
+		{"peer", claudeRec("user", at(6), object{"content": "continue"}, object{"origin": object{"kind": "peer", "name": "other"}}), true},
+		{"transcript-only", claudeRec("user", at(6), object{"content": "preview"}, object{"queueTranscriptOnly": true}), true},
+		{"preview", claudeRec("user", at(6), object{"content": "preview"}, object{"isVisibleInTranscriptOnly": true}), true},
+		{"sidechain", claudeRec("user", at(6), object{"content": "continue"}, object{"isSidechain": true}), true},
+		{"child", claudeRec("user", at(6), object{"content": "continue"}, object{"parent_tool_use_id": "child"}), true},
+		{"task-notification", claudeRec("user", at(6), object{"content": "done"}, object{"origin": object{"kind": "task-notification"}, "turnOrigin": "task_notification", "promptSource": "system"}), true},
+		{"interrupt", claudeText(at(6)), true},
+		{"blank", claudePrompt(at(6), "   "), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := []any{
+				claudePrompt(at(1), "start"), stop, claudeAssistant(at(3), "end_turn"),
+				tc.record, claudeRec("system", at(7), nil, object{"subtype": "turn_duration"}),
+			}
+			wire, _ := claudeStateOf(t, records...)
+			var fallback model.Agent
+			f := newClaudeFile("")
+			for _, r := range records {
+				f.applyRecord(r.(object), &fallback, nil, nil, time.Time{})
+			}
+			if wire.AutoContinueHeld != tc.held || fallback.AutoContinueHeld != tc.held {
+				t.Fatalf("hold after %s: wire=%v fallback=%v, want %v", tc.name, wire.AutoContinueHeld, fallback.AutoContinueHeld, tc.held)
+			}
+		})
+	}
+}
+
+func TestClaudePersonaStopAcrossHooksAndAutoInput(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "phone-stop")
+	m.NativeHome = t.TempDir()
+	m.Transcript = filepath.Join(m.NativeHome, "root.jsonl")
+	stop := personaMidTurnNativeJSON(t, "s", "s1", at(2), "/w", "root", "prompt", "", personaPeerStopPrompt)
+	writeLines(t, m.Transcript, todoWrite(1, [2]string{"verify", "pending"}), decodeObj(t, stop))
+	var l Loader
+	if a := l.Load(m).Agents[0]; a.Status != model.Active || !a.AutoContinueHeld {
+		t.Fatalf("phone Stop: status=%s held=%v", a.Status, a.AutoContinueHeld)
+	}
+	appendRaw(t, m.Transcript, encoded(t, claudeAssistant(at(3), "end_turn")))
+	writeHookEvents(t, m, HookEvent{Event: "Stop", SessionID: "root", Received: when(at(4))})
+	if a := l.Load(m).Agents[0]; a.Status != model.Done || !a.StatusAt.Equal(when(at(4))) || !a.AutoContinueHeld {
+		t.Fatalf("acknowledgement: status=%s at=%v held=%v", a.Status, a.StatusAt, a.AutoContinueHeld)
+	}
+	if err := store.AppendAutoInput(m.ID, model.AutoInput{At: when(at(5)), Text: "continue", Reason: model.AutoPlanContinue}); err != nil {
+		t.Fatal(err)
+	}
+	appendRaw(t, m.Transcript, encoded(t, claudePrompt(at(6), "continue")))
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendRaw(t, filepath.Join(dir, "events.jsonl"), encoded(t, HookEvent{Event: "StopFailure", SessionID: "root", Error: "overloaded", Received: when(at(7))}))
+	if a := l.Load(m).Agents[0]; a.Status != model.Failed || !a.Upstream || len(a.UserTurns) != 1 || a.UserTurns[0].Auto == nil || !a.AutoContinueHeld {
+		t.Fatalf("automatic input: status=%s upstream=%v held=%v turns=%+v", a.Status, a.Upstream, a.AutoContinueHeld, a.UserTurns)
+	}
+	appendRaw(t, m.Transcript, encoded(t, claudePrompt(at(8), "continue"), claudeAssistant(at(9), "end_turn")))
+	if a := l.Load(m).Agents[0]; a.Status != model.Done || a.AutoContinueHeld || len(a.UserTurns) != 2 || a.UserTurns[1].Auto != nil {
+		t.Fatalf("manual follow-up: status=%s held=%v turns=%+v", a.Status, a.AutoContinueHeld, a.UserTurns)
+	}
+}
+
+func TestClaudePersonaStopAfterAutoInputRepair(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "repair")
+	m.NativeHome = t.TempDir()
+	m.Transcript = filepath.Join(m.NativeHome, "root.jsonl")
+	writeLines(t, m.Transcript,
+		decodeObj(t, personaIdleUserJSON(t, "stop", at(1), "/w", "root", "", personaPeerStopPrompt)),
+		claudePrompt(at(2), "new work"), claudeAssistant(at(3), "end_turn"))
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auto := filepath.Join(dir, store.AutoInputsFile)
+	if err := os.WriteFile(auto, []byte("invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var l Loader
+	if s := l.Load(m); len(s.Warnings) == 0 || !s.Agents[0].AutoContinueHeld {
+		t.Fatalf("unreadable auto inputs: warnings=%v held=%v", s.Warnings, s.Agents[0].AutoContinueHeld)
+	}
+	if err := os.WriteFile(auto, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := l.Refresh(m); !ok || len(s.Warnings) != 0 || s.Agents[0].AutoContinueHeld {
+		t.Fatalf("manual prompt remained held after repair: refresh=%v warnings=%v", ok, s.Warnings)
+	}
+}
+
+func TestClaudePersonaStopWithPermission(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "permission")
+	m.NativeHome = t.TempDir()
+	m.Transcript = filepath.Join(m.NativeHome, "root.jsonl")
+	writeLines(t, m.Transcript,
+		decodeObj(t, personaIdleUserJSON(t, "stop", at(1), "/w", "root", "", personaPeerStopPrompt)),
+		claudeToolUse(at(2), "cmd"))
+	writeHookEvents(t, m, HookEvent{Event: "PermissionRequest", Tool: "Bash", ToolUseID: "cmd", Received: when(at(3))})
+	var l Loader
+	s := l.Load(m)
+	if r := state.Of(s, time.Time{}, when(at(4))); r.State != state.Waiting || s.Agents[0].Ask.Kind != "permission" || !s.Agents[0].AutoContinueHeld {
+		t.Fatalf("permission during Stop: state=%+v ask=%+v held=%v", r, s.Agents[0].Ask, s.Agents[0].AutoContinueHeld)
+	}
+	appendRaw(t, m.Transcript, encoded(t,
+		claudeRec("user", at(5), object{"content": []any{object{"type": "tool_result", "tool_use_id": "cmd", "content": "ok"}}}, nil),
+		claudeAssistant(at(6), "end_turn")))
+	s = l.Load(m)
+	if r := state.Of(s, time.Time{}, when(at(7))); r.State != state.Done || s.Agents[0].Ask != nil || !s.Agents[0].AutoContinueHeld {
+		t.Fatalf("permission result resumed work: state=%+v ask=%+v held=%v", r, s.Agents[0].Ask, s.Agents[0].AutoContinueHeld)
+	}
+}
+
+func TestClaudePersonaStopStaysWithItsSession(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "takeover")
+	m.NativeHome, m.Resume, m.Created = t.TempDir(), true, when(at(5))
+	m.Transcript = filepath.Join(m.NativeHome, "root.jsonl")
+	stop := decodeObj(t, personaMidTurnNativeJSON(t, "stop", "src", at(2), "/w", "root", "prompt", "", personaPeerStopPrompt))
+	writeLines(t, m.Transcript, claudePrompt(at(1), "work"), stop, claudeAssistant(at(3), "end_turn"))
+	var tails ManualTails
+	t.Cleanup(tails.Close)
+	manual := ManualSession{Engine: "claude", ID: "root", Transcript: m.Transcript}
+	if a := waitManual(t, &tails, manual).Agents[0]; a.Status != model.Done || !a.AutoContinueHeld {
+		t.Fatalf("before takeover: status=%s held=%v", a.Status, a.AutoContinueHeld)
+	}
+	launchedAt(t, m, m.Created)
+	// A detached task's own instruction cannot resume its lead. A nested
+	// task's Stop cannot stop its parent or a later turn on the lead.
+	parent := TaskMeta{ID: "parent", Run: m.ID, CLI: "claude", Engine: "claude", Status: TaskDone, Created: m.Created, Autonomy: AutonomyReadonly}
+	child := parent
+	child.ID, child.ParentTaskID = "child", &parent.ID
+	writeLines(t, filepath.Join(writeTaskFixture(t, parent, "check"), "events.jsonl"), claudePrompt(at(6), "continue"))
+	writeLines(t, filepath.Join(writeTaskFixture(t, child, "review"), "events.jsonl"),
+		decodeObj(t, personaIdleUserJSON(t, "child-stop", at(7), "/w", "child", "", personaPeerStopPrompt)))
+	var l Loader
+	s := l.Load(m)
+	if len(s.Warnings) != 0 || len(s.Agents) != 3 || !s.Agents[0].AutoContinueHeld || state.Of(s, time.Time{}, when(at(8))).State != state.Done {
+		t.Fatalf("takeover: held=%v members=%d warnings=%v", s.Agents[0].AutoContinueHeld, len(s.Agents), s.Warnings)
+	}
+	appendRaw(t, m.Transcript, encoded(t, claudePrompt(at(9), "continue"), claudeAssistant(at(10), "end_turn")))
+	s = l.Load(m)
+	for _, a := range s.Agents {
+		isChild := a.ID == TaskMemberID(child.ID)
+		if a.AutoContinueHeld != isChild || isChild && a.ParentID != TaskMemberID(parent.ID) {
+			t.Fatalf("id=%s parent=%s held=%v", a.ID, a.ParentID, a.AutoContinueHeld)
+		}
 	}
 }
 

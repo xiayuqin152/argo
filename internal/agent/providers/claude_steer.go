@@ -138,6 +138,17 @@ type claudePromptRecord struct {
 	} `json:"message"`
 }
 
+func claudeHumanSource(kind, source, turn string) bool {
+	if kind != "" && kind != "human" || source == "system" {
+		return false
+	}
+	switch turn {
+	case "scheduled", "peer", "task_notification":
+		return false
+	}
+	return true
+}
+
 func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
 	var o claudePromptRecord
 	if json.Unmarshal(line, &o) != nil || o.IsMeta || o.IsCompactSummary || o.IsSidechain || o.IsVisibleInTranscriptOnly || o.QueueTranscriptOnly {
@@ -160,17 +171,9 @@ func claudeMatchPrompt(line []byte, want string) (exact, anyUser bool) {
 			return match(a.Prompt)
 		}
 	case o.Type == "user" && o.Message.Role == "user":
-		if o.Origin.Kind != "" && o.Origin.Kind != "human" {
-			return false, false
+		if claudeHumanSource(o.Origin.Kind, o.PromptSource, o.TurnOrigin) {
+			return match(o.Message.Content)
 		}
-		if o.PromptSource == "system" {
-			return false, false
-		}
-		switch o.TurnOrigin {
-		case "scheduled", "peer", "task_notification":
-			return false, false
-		}
-		return match(o.Message.Content)
 	}
 	return false, false
 }

@@ -343,6 +343,9 @@ type claudeFile struct {
 	launchedBackground map[string]bool
 	// seenCommands deduplicates user prompts across uuid/source_uuid/delivery_id.
 	seenCommands map[string]bool
+	// Managed leads defer desktop prompts after Stop until markAutoInputs
+	// identifies which ones Argo typed. Other transcripts have no such log.
+	resumePrompts map[string]bool
 	// before stops scanning at the first record with timestamp > before (UX-09).
 	before     time.Time
 	pastCutoff bool
@@ -575,14 +578,19 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	if m.ForkSourceID != "" {
 		after = m.Created
 	}
+	newSession := func() *claudeSession {
+		c := newClaudeSession(path, s.Agents[0], m.Created)
+		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
+		c.main.resumePrompts = make(map[string]bool)
+		return c
+	}
 	c := state.claude
 	if c == nil || c.path != path {
 		if c != nil && state.keep {
 			state.rebuild = true // rebound: the new session is read from its start elsewhere
 			return
 		}
-		c = newClaudeSession(path, s.Agents[0], m.Created)
-		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
+		c = newSession()
 	}
 	c.before = state.exitCutoff
 	c.main.before = c.before
@@ -597,10 +605,9 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 			state.rebuild = true
 			return
 		}
-		c = newClaudeSession(path, s.Agents[0], m.Created)
+		c = newSession()
 		c.before = state.exitCutoff
 		c.main.before = c.before
-		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
 		err = c.main.parseContext(ctx, &c.root, &c.base, c.links, after)
 	}
 	state.claude = c
@@ -1152,6 +1159,7 @@ type claudeWireRecord struct {
 	IsMeta              bool               `json:"isMeta"`
 	IsCompactSummary    bool               `json:"isCompactSummary"`
 	QueueTranscriptOnly bool               `json:"queueTranscriptOnly"`
+	TranscriptOnly      bool               `json:"isVisibleInTranscriptOnly"`
 	IsSidechain         bool               `json:"isSidechain"`
 	ParentToolUseID     string             `json:"parent_tool_use_id"`
 	IsAPIErrorMessage   bool               `json:"isApiErrorMessage"`
@@ -1290,6 +1298,49 @@ func claudePersonaPeerWire(origin *claudeOriginWire, hasOrigin bool, contentStr 
 		envelope = strings.Join(parts, "\n")
 	}
 	return personaEnvelope(origin.Name, origin.Body, envelope).owner()
+}
+
+// A phone Stop starts Claude's acknowledgement turn. Only a later user
+// instruction can resume the work, irrespective of how that turn ends.
+func (f *claudeFile) personaPrompt(a *model.Agent, s *model.Snapshot, id, text string, stamp time.Time, stop bool) {
+	a.Wakeup = nil
+	e := model.Entry{Time: stamp, Role: "user", Text: text, NativeID: id}
+	if stop {
+		f.clearAsk(a, stamp)
+	} else {
+		a.UserTurns = model.AddUserTurn(a.UserTurns, e)
+		if s != nil && a.Task == "" {
+			a.Task = promptTitle(text)
+		}
+	}
+	a.Entries = model.AddEntry(a.Entries, e)
+	if !stamp.Before(a.StatusAt) {
+		clear(f.resumePrompts)
+		a.AutoContinueHeld = stop
+	}
+	model.SetAgentStatus(a, model.Active, stamp)
+	f.replied = false
+}
+
+// As in claudeMatchPrompt, an image alone is input. An image accompanying
+// only filtered harness text is part of that injected message.
+func (f *claudeFile) resumeOnPrompt(a *model.Agent, id, text string, imageOnly bool, stamp time.Time) {
+	if stamp.Before(a.StatusAt) || !imageOnly && strings.TrimSpace(UnwrapPastedContent(text)) == "" {
+		return
+	}
+	if f.resumePrompts != nil && id != "" {
+		f.resumePrompts[id] = true
+		return
+	}
+	a.AutoContinueHeld = false
+}
+
+func claudeTranscriptOnly(o object) bool {
+	return o["queueTranscriptOnly"] == true || o["isVisibleInTranscriptOnly"] == true
+}
+
+func claudeHumanRecord(o object) bool {
+	return !claudeTranscriptOnly(o) && claudeHumanSource(str(nested(o["origin"], "kind")), str(o["promptSource"]), str(o["turnOrigin"]))
 }
 
 func (f *claudeFile) noteRuleRereadWire(tur *claudeToolUseResultWire, at time.Time) {
@@ -1742,21 +1793,10 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	}
 	if w.Type == "user" && hasOrigin && origin.Kind == "peer" {
 		text, stop, ok := claudePersonaPeerWire(origin, hasOrigin, contentStr, blocks)
-		if !ok || !f.noteCommandKeys(w.UUID, "", "", origin.MsgID, "") {
+		if !ok || w.IsCompactSummary || w.QueueTranscriptOnly || w.TranscriptOnly || !f.noteCommandKeys(w.UUID, "", "", origin.MsgID, "") {
 			return
 		}
-		agent.Wakeup = nil
-		if !stop {
-			agent.UserTurns = model.AddUserTurn(agent.UserTurns, model.Entry{Time: stamp, Text: text, NativeID: nativeID})
-			if s != nil && agent.Task == "" && text != "" {
-				agent.Task = promptTitle(text)
-			}
-		} else {
-			f.clearAsk(agent, stamp)
-		}
-		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: text, NativeID: nativeID})
-		model.SetAgentStatus(agent, model.Active, stamp)
-		f.replied = false
+		f.personaPrompt(agent, s, nativeID, text, stamp, stop)
 		return
 	}
 	entryImages := collectClaudeImagesWire(blocks, true)
@@ -1773,6 +1813,10 @@ func (f *claudeFile) applyUserOrAssistantWire(
 			}
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
 			trimUserTurnImages(agent)
+			if agent.AutoContinueHeld && !w.QueueTranscriptOnly && !w.TranscriptOnly && claudeHumanSource(origin.Kind, w.PromptSource, w.TurnOrigin) {
+				imageOnly := len(uImages) > 0 && strings.TrimSpace(claudeContentTextBlocks(blocks)) == ""
+				f.resumeOnPrompt(agent, nativeID, uText, imageOnly, stamp)
+			}
 			prompted = true
 		}
 	}
@@ -2615,25 +2659,20 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
 				return
 			}
-			if !f.noteCommand(o) {
+			if (p.persona && claudeTranscriptOnly(o)) || !f.noteCommand(o) {
 				return
 			}
 			agent.Note(stamp)
 			nativeID := claudePromptID(o)
 			if p.persona {
-				agent.Wakeup = nil
-				if !p.stop {
-					agent.UserTurns = model.AddUserTurn(agent.UserTurns, model.Entry{Time: stamp, Text: p.text, NativeID: nativeID})
-					if s != nil && agent.Task == "" && p.text != "" {
-						agent.Task = promptTitle(p.text)
-					}
-				} else {
-					f.clearAsk(agent, stamp)
-				}
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: p.text, NativeID: nativeID})
+				f.personaPrompt(agent, s, nativeID, p.text, stamp, p.stop)
 			} else {
 				addClaudeImages(agent, att["prompt"], model.Entry{Time: stamp, Role: "user", NativeID: nativeID})
 				addUserTurn(agent, nativeID, p.text, stamp, p.images)
+				if agent.AutoContinueHeld && claudeHumanRecord(o) {
+					imageOnly := len(p.images) > 0 && claudeLeadingPromptText(att["prompt"]) == ""
+					f.resumeOnPrompt(agent, nativeID, p.text, imageOnly, stamp)
+				}
 				agent.Wakeup = nil
 				if s != nil && agent.Task == "" && p.text != "" {
 					agent.Task = promptTitle(p.text)
@@ -2654,9 +2693,9 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 						}
 					}
 				}
+				model.SetAgentStatus(agent, model.Active, stamp)
+				f.replied = false
 			}
-			model.SetAgentStatus(agent, model.Active, stamp)
-			f.replied = false
 		}
 		return
 	}
@@ -2758,21 +2797,10 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	}
 	if role == "user" && str(nested(o["origin"], "kind")) == "peer" {
 		text, stop, ok := claudePersonaDelivery(o).owner()
-		if !ok || !f.noteCommand(o) {
+		if !ok || claudeTranscriptOnly(o) || !f.noteCommand(o) {
 			return
 		}
-		agent.Wakeup = nil
-		if !stop {
-			agent.UserTurns = model.AddUserTurn(agent.UserTurns, model.Entry{Time: stamp, Text: text, NativeID: nativeID})
-			if s != nil && agent.Task == "" && text != "" {
-				agent.Task = promptTitle(text)
-			}
-		} else {
-			f.clearAsk(agent, stamp)
-		}
-		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: text, NativeID: nativeID})
-		model.SetAgentStatus(agent, model.Active, stamp)
-		f.replied = false
+		f.personaPrompt(agent, s, nativeID, text, stamp, stop)
 		return
 	}
 	meta, _ := o["isMeta"].(bool)
@@ -2786,6 +2814,10 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				return
 			}
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
+			if agent.AutoContinueHeld && claudeHumanRecord(o) {
+				imageOnly := len(uImages) > 0 && claudeLeadingPromptText(content) == ""
+				f.resumeOnPrompt(agent, nativeID, uText, imageOnly, stamp)
+			}
 			prompted = true
 		}
 	}

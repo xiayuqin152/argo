@@ -668,7 +668,18 @@ func (st *runState) markAutoInputs(m model.Manifest, s *model.Snapshot) bool {
 	}
 	s.AutoInputs = inputs
 	if len(s.Agents) > 0 {
-		s.Agents[0].UserTurns = model.MarkAutoTurns(s.Agents[0].UserTurns, inputs)
+		lead := &s.Agents[0]
+		lead.UserTurns = model.MarkAutoTurns(lead.UserTurns, inputs)
+		if c := st.claude; c != nil && len(c.main.resumePrompts) > 0 {
+			for _, turn := range lead.UserTurns {
+				if turn.Auto == nil && c.main.resumePrompts[turn.NativeID] {
+					// Commit the release to the incremental parser as well.
+					lead.AutoContinueHeld, c.root.AutoContinueHeld = false, false
+					break
+				}
+			}
+			clear(c.main.resumePrompts)
+		}
 	}
 	return true
 }

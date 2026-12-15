@@ -506,6 +506,9 @@ type Agent struct {
 	// Interrupted marks a Done or Stopped turn that ended without the agent
 	// finishing it (aborted, PTY exited, foreground went back to the shell).
 	Interrupted bool
+	// AutoContinueHeld records an explicit user stop across turns. A reply
+	// acknowledging it can finish or fail without lifting the hold.
+	AutoContinueHeld bool `json:"-"`
 	// PTYInterrupted marks an unfinished turn settled only by loom:interrupted
 	// (PTY exit / shell handoff) so exit finalization keeps it Stopped rather
 	// than promoting it to Complete.

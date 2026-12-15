@@ -200,20 +200,17 @@ func TestAdoptHandStartedClaude(t *testing.T) {
 // Its own records say a turn runs or it waits on the user: no key, whatever
 // the screen shows (the busy screen above covers a draft or a dialog).
 func TestAdoptBusyFollowsTheCLIRecords(t *testing.T) {
-	e := newEnv(t)
-	idle := ptyd.Screen{Lines: []string{"ready", "❯ "}, CursorX: 2, CursorY: 1}
-	old := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idle, nil }
-	t.Cleanup(func() { resumeScreen = old })
+	s := &Server{}
+	stubScreen(t, idleScreen, nil)
 	u := func(st state.State) *terminalUnmanaged {
 		return &terminalUnmanaged{Engine: "claude", State: string(st), Session: &unmanagedSession{Engine: "claude", ID: "s"}}
 	}
 	for _, st := range []state.State{state.Working, state.Waiting} {
-		if e.s.adoptBusy(ptyd.Info{}, u(st)) == "" {
+		if s.adoptBusy(ptyd.Info{}, u(st)) == "" {
 			t.Errorf("%s: not busy", st)
 		}
 	}
-	if why := e.s.adoptBusy(ptyd.Info{}, u(state.Done)); why != "" {
+	if why := s.adoptBusy(ptyd.Info{}, u(state.Done)); why != "" {
 		t.Errorf("done at its prompt: %s", why)
 	}
 }

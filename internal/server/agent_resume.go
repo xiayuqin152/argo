@@ -110,7 +110,8 @@ const managedAutomaticInputUnavailable = "输入框里有内容或不在空闲�
 // heldContinue is why an automatic 「继续」 was not typed (BG79-01).
 const heldContinue = "Agent 被打断后在等你，没有自动续跑"
 
-// resumeScreen is the terminal's screen, replaceable in tests.
+// The terminal lookup and screen are replaceable in tests.
+var resumeTerminal = (*Server).agentViewTerminal
 var resumeScreen = func(s *Server, id string) (ptyd.Screen, error) { return s.PTY.Screen(id) }
 
 // repaintTerminal sends a non-destructive same-size SIGWINCH to a live terminal,
@@ -268,6 +269,18 @@ var resumeDeliver = func(s *Server, run, text string, auto bool) (DeliverResult,
 // writing it (a failed native Codex call): not delivered, not consumed.
 var errResumeQueued = errors.New("续跑没有写入，已留在排队消息里")
 
+// A phone Stop can land while the terminal is being checked. Read the
+// appended records before an automatic claim drains the queue or types.
+func (h *agentHub) stoppedDuringResume(e *agentRun) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.manifest.Profile.Engine != "claude" {
+		return false
+	}
+	h.refreshFreshLocked(e)
+	return e.snap.Agents[0].AutoContinueHeld
+}
+
 // autoContinue types one automatic prompt (FT50-01) with write. The record
 // goes first, so the CLI's user turn for it can never be read without it and
 // is not shown as the user's own words; a failed write removes it again.
@@ -309,7 +322,7 @@ func (s *Server) agentResume(w http.ResponseWriter, r *http.Request) {
 // Both live in the run's attention.json. A write that did not happen is not
 // consumed, so it can be retried after the cooldown.
 func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error) {
-	info, err := s.agentViewTerminal(run)
+	info, err := resumeTerminal(s, run)
 	if err != nil {
 		return resumeResult{}, err
 	}
@@ -352,6 +365,10 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 		e.mu.Unlock()
 		return resumeResult{Reason: "duplicate", Error: id}, nil
 	}
+	if body.Auto && e.snap.Agents[0].AutoContinueHeld {
+		e.mu.Unlock()
+		return resumeResult{Reason: "held", Error: id, Message: heldContinue}, nil
+	}
 	if d := decideResume(e.marks.Resume, result.Upstream, result.Quota, result.ResetsAt, e.marks.AutoResumeCount, e.marks.AutoResumeAt, id, now, body.Auto); !d.send {
 		e.mu.Unlock()
 		msg := ""
@@ -391,15 +408,18 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 	if body.Auto {
 		// Before reading the screen: a run 「打断」 stopped is not continued (BG79-01).
 		held, err := s.queue.held(run)
-		if err != nil || held {
-			if err != nil {
-				return resumeResult{Reason: "failed", Error: id, Message: heldUnknown(err)}, nil
-			}
+		if err != nil {
+			return resumeResult{Reason: "failed", Error: id, Message: heldUnknown(err)}, nil
+		}
+		if held {
 			return resumeResult{Reason: "held", Error: id, Message: heldContinue}, nil
 		}
-	}
-	if body.Auto && (s.pageDraftHold(info.ID) != "" || !s.composerIdle(info.ID, profile)) {
-		return resumeResult{Reason: "needs-you", Error: id, Message: managedAutomaticInputUnavailable}, nil
+		if s.pageDraftHold(info.ID) != "" || !s.composerIdle(info.ID, profile) {
+			return resumeResult{Reason: "needs-you", Error: id, Message: managedAutomaticInputUnavailable}, nil
+		}
+		if s.agents.stoppedDuringResume(e) {
+			return resumeResult{Reason: "held", Error: id, Message: heldContinue}, nil
+		}
 	}
 	if body.daemon {
 		// The terminal, transcript and screen reads above may have waited

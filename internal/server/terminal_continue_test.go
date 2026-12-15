@@ -51,7 +51,7 @@ func TestTerminalContinueObserve(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnvWith(t, Timing{QueueEvery: time.Hour, PollEvery: time.Hour})
+	s := newContinueServer(t)
 	now := time.Now().UTC()
 	origin := storedWakeOrigin()
 	u := &terminalUnmanaged{identity: origin, Engine: "codex", State: "error"}
@@ -59,7 +59,7 @@ func TestTerminalContinueObserve(t *testing.T) {
 	info := ptyd.Info{ID: "observed", Alive: true}
 	observe := func() {
 		t.Helper()
-		if err := e.s.wakes.observeContinue(info, u, native, now); err != nil {
+		if err := s.wakes.observeContinue(info, u, native, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -77,7 +77,7 @@ func TestTerminalContinueObserve(t *testing.T) {
 				u.identity = terminalAgentIdentity{}
 			}
 			observe()
-			if len(e.s.wakes.list(info.ID)) != 0 {
+			if len(s.wakes.list(info.ID)) != 0 {
 				t.Fatal("scheduled without both Error and bound native upstream evidence")
 			}
 			*u, native.Snap.Agents[0] = oldU, oldA
@@ -85,23 +85,23 @@ func TestTerminalContinueObserve(t *testing.T) {
 	}
 	observe()
 	observe()
-	items := e.s.wakes.list(info.ID)
+	items := s.wakes.list(info.ID)
 	if len(items) != 1 || items[0].Retry.AutoRound != 1 || items[0].Retry.AutoLimit != autoResumeLimit || items[0].Source != terminalContinueSource || !items[0].NotBefore.Equal(now.Add(30*time.Second)) {
 		t.Fatalf("initial schedule / dedupe: %+v", items)
 	}
 	// A cancellation is a durable claim for this error, never rearmed by a poll.
-	if err := e.s.wakes.cancel(info.ID, items[0].ID); err != nil {
+	if err := s.wakes.cancel(info.ID, items[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	e.s.wakes.reload()
+	s.wakes.reload()
 	observe()
-	if len(e.s.wakes.list(info.ID)) != 1 || e.s.wakes.list(info.ID)[0].Status != "cancelled" {
+	if len(s.wakes.list(info.ID)) != 1 || s.wakes.list(info.ID)[0].Status != "cancelled" {
 		t.Fatal("restart rearmed cancelled error")
 	}
 	for round := 2; round <= 5; round++ {
 		native.Snap.Agents[0].StatusAt = native.Snap.Agents[0].StatusAt.Add(time.Second)
 		observe()
-		items = e.s.wakes.list(info.ID)
+		items = s.wakes.list(info.ID)
 		latest := items[len(items)-1]
 		if round <= autoResumeLimit && (latest.Status != "pending" || latest.Retry.AutoRound != round) {
 			t.Fatalf("round %d: %+v", round, latest)
@@ -115,14 +115,14 @@ func TestTerminalContinueObserve(t *testing.T) {
 	native.Snap.Agents[0].Status = model.Complete
 	u.State = "done"
 	observe()
-	if e.s.wakes.continueView(info.ID, origin) != nil {
+	if s.wakes.continueView(info.ID, origin) != nil {
 		t.Fatal("completed turn kept old retry warning")
 	}
 	native.Snap.Agents[0].StatusAt = native.Snap.Agents[0].StatusAt.Add(time.Second)
 	native.Snap.Agents[0].Status = model.Failed
 	u.State = "error"
 	observe()
-	items = e.s.wakes.list(info.ID)
+	items = s.wakes.list(info.ID)
 	if items[len(items)-1].Retry.AutoRound != 1 {
 		t.Fatal("new episode did not reset budget")
 	}
@@ -130,8 +130,8 @@ func TestTerminalContinueObserve(t *testing.T) {
 	u.identity.Session = "replacement"
 	native.Snap.Agents[0].ID = "replacement"
 	observe()
-	items = e.s.wakes.list(info.ID)
-	if items[len(items)-2].Status != "discarded" || items[len(items)-1].Retry.AutoRound != 1 || e.s.wakes.continueView(info.ID, origin).Status != "discarded" {
+	items = s.wakes.list(info.ID)
+	if items[len(items)-2].Status != "discarded" || items[len(items)-1].Retry.AutoRound != 1 || s.wakes.continueView(info.ID, origin).Status != "discarded" {
 		t.Fatalf("session change: %+v", items)
 	}
 }

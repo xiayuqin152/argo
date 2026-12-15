@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/argocli"
 	"loom/internal/procid"
+	"loom/internal/ptyd"
+	"loom/internal/sessions"
 	"loom/internal/testisolate"
 )
 
@@ -294,6 +298,96 @@ func TestHostedWakeAndCompactShareDestination(t *testing.T) {
 	f.e.s.wakes.reload()
 	if got := f.e.s.wakes.list(it.Terminal); len(got) != 2 || got[0].Destination != d {
 		t.Fatalf("lost destination: %+v", got)
+	}
+}
+
+func TestHostedPersonaStop(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := newContinueServer(t)
+	s.external = &externalWatch{}
+	if _, err := s.continues.updateSettings(nil, nil, boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+	// CurrentStatus binds the registry to this fixture's process and HOME.
+	home := t.TempDir()
+	proc := exec.Command("cat")
+	proc.Env = []string{"HOME=" + home}
+	in, err := proc.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := proc.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	origin := storedWakeOrigin()
+	origin.Engine, origin.PID = "claude", proc.Process.Pid
+	origin.Start = procid.Start(origin.PID)
+	session := sessions.Session{ID: origin.Session, Engine: origin.Engine, CWD: home, Transcript: filepath.Join(home, "session.jsonl")}
+	f := hostedFixture{pid: origin.PID, root: home, registry: filepath.Join(home, ".claude", "sessions", strconv.Itoa(origin.PID)+".json")}
+	f.register(t, session.ID, "idle")
+	info := ptyd.Info{ID: externalRun(session.Engine, session.ID), Alive: true}
+	u := &terminalUnmanaged{identity: origin, Engine: session.Engine}
+	observe := func(records ...string) time.Time {
+		t.Helper()
+		writeNativeTranscript(t, session.Transcript, records...)
+		a, err := s.external.turns.Snapshot(t.Context(), providers.ManualSession{ID: session.ID, Engine: session.Engine, Transcript: session.Transcript})
+		if err != nil || a.Status != model.Failed || !a.Upstream {
+			t.Fatalf("expected upstream error: status=%s upstream=%v err=%v", a.Status, a.Upstream, err)
+		}
+		u.State = string(externalTurnState(a, "idle", time.Time{}, time.Now()).State)
+		native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{a}}}
+		if err := s.wakes.observeContinueAt(info, u, native, time.Now(), deliveryDestination{Kind: "tmux"}); err != nil {
+			t.Fatal(err)
+		}
+		return a.StatusAt
+	}
+	previous := strings.Replace(personaFailure, "10:00:04", "10:00:00", 1)
+	at := observe(previous)
+	body := terminalInput{automatic: true, errorAt: at}
+	if err := s.hostedReady(session, origin, body); err != nil || len(s.wakes.list(info.ID)) != 1 {
+		t.Fatalf("ordinary retry not ready: %v", err)
+	}
+	body.errorAt = observe(previous, personaStopRecord, personaFailure)
+	var held errHeld
+	if err := s.hostedReady(session, origin, body); !errors.As(err, &held) {
+		t.Fatalf("failed Stop acknowledgement allowed hosted retry: %v", err)
+	}
+	if items := s.wakes.list(info.ID); len(items) != 1 {
+		t.Fatalf("retry count after Stop = %d, want 1", len(items))
+	} else if items[0].Status != "discarded" || !items[0].Retry.Settled {
+		t.Errorf("Stop left old retry pending: status=%s retry=%+v", items[0].Status, items[0].Retry)
+	}
+	const prompt = `{"type":"user","timestamp":"2026-11-01T10:00:05Z","uuid":"next","message":{"role":"user","content":"continue"}}`
+	body.errorAt = observe(previous, personaStopRecord, personaFailure, prompt, strings.Replace(personaFailure, "10:00:04", "10:00:06", 1))
+	if items := s.wakes.list(info.ID); len(items) != 2 {
+		t.Fatalf("retry count after new prompt = %d, want 2", len(items))
+	} else if items[1].Status != "pending" || items[1].Retry.AutoRound != 1 {
+		t.Fatalf("new user turn inherited retry budget: status=%s retry=%+v", items[1].Status, items[1].Retry)
+	}
+	if err := s.hostedReady(session, origin, body); err != nil {
+		t.Fatal(err)
+	}
+	f.register(t, session.ID, "waiting")
+	if status, _, err := sessions.CurrentStatus(session, origin.PID, origin.Start); err != nil || status != "waiting" {
+		t.Fatalf("fixture registry: status=%q err=%v", status, err)
+	}
+	if err := s.hostedReady(session, origin, body); !errors.As(err, &held) {
+		t.Fatalf("registry wait allowed hosted retry: %v", err)
+	}
+	f.register(t, session.ID, "idle")
+	if _, err := s.continues.updateSettings(nil, nil, boolPtr(false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.hostedReady(session, origin, body); !errors.As(err, &held) {
+		t.Fatalf("disabled retry allowed hosted write: %v", err)
 	}
 }
 

@@ -119,6 +119,23 @@ func maxTime(a, b time.Time) time.Time {
 	return a
 }
 
+// Local and hosted terminals use the same native evidence at scheduling
+// and delivery. A failed acknowledgement does not lift a user's Stop.
+func terminalRetryable(a *model.Agent) bool {
+	return a.Status == model.Failed && a.Upstream && !a.Quota && !a.AutoContinueHeld
+}
+
+// A phone Stop ends the previous retry sequence even when its acknowledgement
+// is itself an upstream error.
+func terminalRetrySettled(prev *terminalWake, u *terminalUnmanaged, snap *model.Snapshot) bool {
+	if prev.Retry.Settled {
+		return false
+	}
+	a := &snap.Agents[0]
+	return a.AutoContinueHeld || a.StatusAt.After(prev.Retry.ErrorAt) &&
+		(u.State == string(state.Done) || u.State == string(state.Waiting) || madeProgressSince(*snap, state.State(u.State), prev.CreatedAt))
+}
+
 // observeContinue is called by the daemon, independently of page reads. A
 // native upstream failure and the terminal's reconciled Error must agree.
 func (h *terminalWakes) observeContinue(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, now time.Time) error {
@@ -149,13 +166,12 @@ func (h *terminalWakes) needsContinueObserve(info ptyd.Info, u *terminalUnmanage
 		prevIdx = idx
 	}
 	if u != nil && u.identity.Valid() && native != nil && native.Snap != nil && len(native.Snap.Agents) > 0 {
-		a := native.Snap.Agents[0]
-		if u.State == string(state.Error) && a.Status == model.Failed && a.Upstream && !a.Quota && !a.StatusAt.IsZero() {
+		a := &native.Snap.Agents[0]
+		if u.State == string(state.Error) && terminalRetryable(a) && !a.StatusAt.IsZero() {
 			if prevIdx < 0 || !h.items[prevIdx].Retry.ErrorAt.Equal(a.StatusAt) {
 				return true, nil
 			}
-		} else if prevIdx >= 0 && !h.items[prevIdx].Retry.Settled && a.StatusAt.After(h.items[prevIdx].Retry.ErrorAt) &&
-			(u.State == string(state.Done) || u.State == string(state.Waiting) || madeProgressSince(*native.Snap, state.State(u.State), h.items[prevIdx].CreatedAt)) {
+		} else if prevIdx >= 0 && terminalRetrySettled(&h.items[prevIdx], u, native.Snap) {
 			return true, nil
 		}
 	}
@@ -189,8 +205,8 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 		prev = i
 	}
 	if u != nil && u.identity.Valid() && native != nil && native.Snap != nil && len(native.Snap.Agents) > 0 {
-		a := native.Snap.Agents[0]
-		if u.State == string(state.Error) && a.Status == model.Failed && a.Upstream && !a.Quota && !a.StatusAt.IsZero() {
+		a := &native.Snap.Agents[0]
+		if u.State == string(state.Error) && terminalRetryable(a) && !a.StatusAt.IsZero() {
 			if prev < 0 || !items[prev].Retry.ErrorAt.Equal(a.StatusAt) {
 				round, limit := 1, autoResumeLimit
 				if prev >= 0 && !items[prev].Retry.Settled {
@@ -200,7 +216,7 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 				if prev >= 0 && items[prev].Status == "pending" {
 					items[prev].Status, items[prev].FinishedAt, items[prev].Reason = "discarded", now.UTC(), "已有新的回合状态，已停止旧续跑"
 				}
-				kind := terminalRetryKind(a)
+				kind := terminalRetryKind(*a)
 				it := terminalWake{ID: queueID(), Terminal: info.ID, Origin: u.identity, Destination: destination, Source: terminalContinueSource,
 					Text:      fmt.Sprintf("[Argo 自动续跑] 上一轮因上游错误中断（第 %d/%d 次）。先检查已完成的操作和当前状态，再继续原任务；需要用户决定时请提问。", min(round, limit), limit),
 					CreatedAt: now.UTC(), Status: "pending", Retry: terminalRetry{ErrorAt: a.StatusAt.UTC(), AutoRound: min(round, limit), AutoLimit: limit, Kind: kind}}
@@ -211,8 +227,7 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 				}
 				items, dirty = append(items, it), true
 			}
-		} else if prev >= 0 && !items[prev].Retry.Settled && a.StatusAt.After(items[prev].Retry.ErrorAt) &&
-			(u.State == string(state.Done) || u.State == string(state.Waiting) || madeProgressSince(*native.Snap, state.State(u.State), items[prev].CreatedAt)) {
+		} else if prev >= 0 && terminalRetrySettled(&items[prev], u, native.Snap) {
 			it := &items[prev]
 			it.Retry.Settled, dirty = true, true
 			if it.Status == "pending" {
@@ -316,7 +331,7 @@ func (h *terminalWakes) cancelContinues() error {
 // error retry never waits behind a draft/dialog or follows a newer turn.
 func terminalContinueCurrent(u *terminalUnmanaged, native *unmanagedNative, errorAt time.Time) bool {
 	return u != nil && u.State == string(state.Error) && u.Ask == nil && native != nil && native.Snap != nil && len(native.Snap.Agents) > 0 &&
-		native.Snap.Agents[0].Status == model.Failed && native.Snap.Agents[0].Upstream && !native.Snap.Agents[0].Quota && native.Snap.Agents[0].StatusAt.Equal(errorAt)
+		terminalRetryable(&native.Snap.Agents[0]) && native.Snap.Agents[0].StatusAt.Equal(errorAt)
 }
 
 func (h *terminalWakes) writeWakeInput(it terminalWake, waitAfter time.Time) error {

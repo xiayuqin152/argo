@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"time"
 
-	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/procid"
@@ -198,7 +197,7 @@ func (s *Server) hostedReady(sess sessions.Session, origin terminalAgentIdentity
 		if !settings.Errors {
 			return errHeld{"已关闭出错后自动续跑"}
 		}
-		if st.State != state.Error || lead.Status != model.Failed || !lead.Upstream || lead.Quota || !lead.StatusAt.Equal(body.errorAt) {
+		if st.State != state.Error || !terminalRetryable(&lead) || !lead.StatusAt.Equal(body.errorAt) {
 			return errHeld{"原上游错误已不再等待续跑"}
 		}
 	} else if st.State != state.Done || st.Interrupted || lead.Wakeup != nil || endsAsking(lead) != "" {

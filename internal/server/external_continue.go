@@ -67,7 +67,7 @@ func (c *continueEngine) observeHostedErrors(now time.Time) {
 			log.Printf("external auto-continue %s: %v", row.ID, err)
 			continue
 		}
-		if !previous[externalRun(row.Engine, row.ID)] && (lead.Status != model.Failed || !lead.Upstream || lead.Quota) {
+		if !previous[externalRun(row.Engine, row.ID)] && !terminalRetryable(&lead) {
 			continue
 		}
 		for _, ws := range workspaces {

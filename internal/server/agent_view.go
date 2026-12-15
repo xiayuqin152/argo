@@ -566,6 +566,7 @@ type teamView struct {
 	seenAt    time.Time // when the user last looked at the run
 	resetAt   time.Time // the card's last 「重置状态」
 	state.View
+	autoContinueHeld bool // explicit user stop, independent of the displayed turn state
 	// evidenceAt is when the undebounced state's evidence happened: a turn
 	// shorter than a poll leaves the shown state and its start time unchanged.
 	evidenceAt    time.Time
@@ -1196,6 +1197,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			v.Fallback = &fallbackView{From: f.From, To: f.To, Trigger: f.Trigger, At: f.At}
 		}
 		v.Plan = lead.Plan
+		v.autoContinueHeld = lead.AutoContinueHeld
 		v.LastCheck = lastCheck(lead)
 		v.EphemeralEnvs = runEphemeralEnvs(snap.Agents)
 		v.Usage = usage(lead.Usage)
