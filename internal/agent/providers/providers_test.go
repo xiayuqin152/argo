@@ -614,7 +614,7 @@ func TestForkManifestAndNativeArgumentsKeepProviderSettings(t *testing.T) {
 	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	source := model.Manifest{ID: "source-run", CWD: "/example", Profile: model.Profile{Engine: "codex", Command: "codex", Args: []string{"--no-alt-screen"}}, RootSessionID: "root", Transcript: filepath.Join(t.TempDir(), "root.jsonl"), Notify: model.NotifyNeeds, LeadPromptHash: "0123456789abcdef"}
+	source := model.Manifest{ID: "source-run", CWD: "/example", Profile: model.Profile{Engine: "codex", Command: "codex", Args: []string{"--no-alt-screen"}}, RootSessionID: "root", Transcript: filepath.Join(t.TempDir(), "sessions", "rollout-root.jsonl"), Notify: model.NotifyNeeds, LeadPromptHash: "0123456789abcdef"}
 	source.Leader, source.LeadPrompt = true, &model.LeadPromptSnapshot{Text: "saved fork LD template", Source: LeadCustom}
 	if err := store.Create(source); err != nil {
 		t.Fatal(err)

@@ -178,10 +178,13 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	var m model.Manifest
 	var text string
 	if native {
-		// In-place Codex can have a shell-specific CODEX_HOME. Reusing
-		// that CLI also reuses its home unless it declares its own.
-		if target.Engine == "codex" && req.CLI == "" && target.NativeHome == "" {
-			target.NativeHome = source.NativeHome
+		if target.Engine == "codex" {
+			// Compare and launch with the same home, including when an
+			// older run recorded it only in a rollout path.
+			source.NativeHome = providers.CodexHome(source)
+			if req.CLI == "" && target.NativeHome == "" {
+				target.NativeHome = source.NativeHome
+			}
 		}
 		if err := providers.CheckForkHome(source, target); err != nil {
 			return forkView{}, invalid("%s", err.Error())
@@ -193,11 +196,8 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 				return forkView{}, invalid("暂时无法确认源 Codex 进程，请稍后重试分叉")
 			}
 		}
-		if m, err = providers.ForkManifest(source); err != nil {
+		if m, err = s.nativeForkManifest(source); err != nil {
 			return forkView{}, invalid("%s", err.Error())
-		}
-		if target.Engine == "codex" && s.codexSessionCleared(run, m.ForkSourceID, source.LaunchID) {
-			return forkView{}, invalid("Codex 正在切换会话，请在新会话保存后重试分叉")
 		}
 		m.Profile = target
 		if target.Engine == "claude" {
@@ -262,6 +262,34 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 		}
 	}
 	return forkView{terminalView: s.terminalView(info), Fork: fi}, nil
+}
+
+// Select the source under the same lock as the clear command. Checking a
+// second observation could retire the fence for a replacement rollout while
+// leaving the old thread in the already prepared fork.
+func (s *Server) nativeForkManifest(source model.Manifest) (model.Manifest, error) {
+	if source.Profile.Engine != "codex" || source.Demo {
+		return providers.ForkManifest(source)
+	}
+	q, err := s.queue.get(source.ID)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	defer s.queue.release(source.ID, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	m, err := providers.ForkManifest(source)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	clearing, err := q.codexClearing(source.ID, m.ForkSourceID, source.LaunchID)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	if clearing {
+		return model.Manifest{}, errors.New("Codex 正在切换会话，请在新会话保存后重试分叉")
+	}
+	return m, nil
 }
 
 // handedView: a run handed to a fork (FT34-04) has no finished turn waiting

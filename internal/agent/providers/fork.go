@@ -35,7 +35,7 @@ func CheckNativeHome(home string, target model.Profile) error {
 // and the history library's resume/fork share the rule.
 func CheckForkHome(source model.Manifest, target model.Profile) error {
 	if source.Profile.Engine == "codex" {
-		return CheckNativeHome(codexForkHome(source), target)
+		return CheckNativeHome(codexHome(source), target)
 	}
 	if target.Name == source.Profile.Name {
 		if _, source := EffectiveHome(target); source == HomeSourceUnknown {
@@ -44,15 +44,6 @@ func CheckForkHome(source model.Manifest, target model.Profile) error {
 		return nil
 	}
 	return CheckNativeHome(claudeHome(source), target)
-}
-
-func codexForkHome(m model.Manifest) string {
-	// An older launch can record its home only in the original rollout.
-	// A later binding can change the thread, never that home.
-	if home := firstNonEmpty(m.NativeHome, m.Profile.NativeHome, manualCodexHome(m.Transcript)); home != "" {
-		return home
-	}
-	return RunSessionHome(m)
 }
 
 func codexForkSource(m model.Manifest) (Binding, error) {
@@ -81,15 +72,10 @@ func codexForkSource(m model.Manifest) (Binding, error) {
 		return Binding{}, errors.New("暂时无法确定 Codex 当前的根会话，请稍后重试分叉")
 	}
 
-	// A manual record or ended run must identify a root in this same home.
-	b.Transcript = paths.Canonical(b.Transcript)
-	if b.SessionID == "" {
-		b.SessionID = codexMetaID(b.Transcript)
+	if root := savedCodexRoot(m.NativeHome, b); root.SessionID != "" {
+		return root, nil
 	}
-	if !paths.SameDir(m.NativeHome, RunSessionHomeFor(m, b)) || !codexRoot(b.Transcript, b.SessionID) {
-		return Binding{}, errors.New("无法核实源 Codex 会话记录，请在历史会话中确认分叉来源")
-	}
-	return b, nil
+	return Binding{}, errors.New("无法核实源 Codex 会话记录，请在历史会话中确认分叉来源")
 }
 
 // ForkManifest prepares a distinct native chat. Its transcript is deliberately
@@ -122,14 +108,11 @@ func ForkManifest(source model.Manifest) (model.Manifest, error) {
 			return m, errors.New("源 Agent 还没有可复制的原生记录：先让它完成一条消息再分叉")
 		}
 	case "codex":
-		source.NativeHome = codexForkHome(source)
+		source.NativeHome = codexHome(source)
 		m.NativeHome = source.NativeHome
 		var err error
 		if b, err = codexForkSource(source); err != nil {
 			return m, err
-		}
-		if b.SessionID != "" && !manualSessionID(b.SessionID) {
-			return m, errors.New("源 Codex 会话 ID 无效，无法分叉")
 		}
 	default:
 		return m, errors.New("此入口暂不支持原生上下文分叉")

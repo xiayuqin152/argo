@@ -774,6 +774,34 @@ func TestDetectManualCodexSessionFromProcessFD(t *testing.T) {
 	}
 }
 
+func TestManualCodexSameIDInDifferentHomes(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	cwd := t.TempDir()
+	a := filepath.Join(t.TempDir(), "sessions", "rollout-same.jsonl")
+	b := filepath.Join(t.TempDir(), "sessions", "rollout-same.jsonl")
+	for _, path := range []string{a, b} {
+		writeLines(t, path, object{"type": "session_meta", "payload": object{"id": "same", "cwd": cwd}})
+	}
+	alias := filepath.Join(t.TempDir(), "alias.jsonl")
+	if err := os.Symlink(a, alias); err != nil {
+		t.Fatal(err)
+	}
+	prev := observeProcessFDs
+	t.Cleanup(func() { observeProcessFDs = prev })
+	procs := []ForegroundProcess{{PID: 42, Name: "codex", Start: "fixture"}}
+	for _, files := range [][]string{{a, b}, {b, a}, {a, a}, {alias, a}, {a, alias}} {
+		observeProcessFDs = func(int) (string, string, []string, bool, bool) {
+			return "fixture", cwd, files, true, true
+		}
+		s, ok := BindManualSession("codex", procs)
+		if ok != sameFile(files[0], files[1]) || ok && s.Transcript != paths.Canonical(a) {
+			t.Fatalf("files %q: bound %q, ok=%v", files, s.Transcript, ok)
+		}
+	}
+}
+
 func TestDetectManualSessionRejectsChangedStartIdentity(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()

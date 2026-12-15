@@ -9,6 +9,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 	"loom/internal/procid"
 )
 
@@ -129,9 +130,9 @@ func ForegroundProcessesInTree(pid int, tree procid.TreeSnapshot) []ForegroundPr
 }
 
 // codexRootsOfProcess lists the Codex root rollout files the run's agent
-// process tree holds open, by thread id. mismatchedFork reports a root that
-// is not the fork this run was started for; forkOnly applies that filter.
-func codexRootsOfProcess(m model.Manifest, forkOnly bool) (roots map[string]Binding, mismatchedFork bool, err error) {
+// process tree holds open, by thread ID. A previous wrapper can still own
+// a session, but it cannot supply a binding for the current launch.
+func codexRootsOfProcess(m model.Manifest, currentLaunch bool) (roots map[string]Binding, mismatchedFork bool, err error) {
 	if !procid.Supported() {
 		return nil, false, fmt.Errorf("Codex process binding requires Linux or Darwin; provide --transcript explicitly on this platform")
 	}
@@ -139,7 +140,7 @@ func codexRootsOfProcess(m model.Manifest, forkOnly bool) (roots map[string]Bind
 	if err != nil {
 		return nil, false, nil
 	}
-	if runtime.Exited != nil || runtime.PID < 1 {
+	if runtime.Exited != nil || runtime.PID < 1 || currentLaunch && (runtime.LaunchID != m.LaunchID || runtime.EndedAt != nil) {
 		return nil, false, nil
 	}
 	if !wrapperProcessAlive(runtime) {
@@ -170,20 +171,16 @@ func codexRootsOfProcess(m model.Manifest, forkOnly bool) (roots map[string]Bind
 			if !strings.HasPrefix(path, prefix) {
 				continue
 			}
-			meta, err := readCodexMeta(path)
-			if err != nil {
+			meta, ok := readCodexRoot(path)
+			if !ok {
 				continue
 			}
-			if str(meta["parent_thread_id"]) != "" || str(nested(meta["source"], "subagent", "thread_spawn", "parent_thread_id")) != "" {
-				continue
-			}
-			id := str(meta["id"])
-			if id == "" {
-				continue
-			}
-			if forkOnly && m.ForkSourceID != "" && (id == m.ForkSourceID || str(meta["forked_from_id"]) != m.ForkSourceID) {
+			id := meta.ID
+			if m.ForkSourceID != "" && (id == m.ForkSourceID || meta.ForkedFromID != m.ForkSourceID) {
 				mismatchedFork = true
-				continue
+			}
+			if _, duplicate := roots[id]; duplicate {
+				return nil, false, fmt.Errorf("同一 Codex 会话 ID 对应多个打开的根会话记录")
 			}
 			roots[id] = Binding{SessionID: id, Transcript: path}
 		}
@@ -202,7 +199,7 @@ func discoverCodexProcess(m model.Manifest) (Binding, error) {
 	if len(candidates) > 1 {
 		return Binding{}, fmt.Errorf("进程中有多个根会话，请用 --transcript 指定其一")
 	}
-	if len(candidates) == 0 && mismatchedFork {
+	if mismatchedFork {
 		return Binding{}, fmt.Errorf("原生新会话的分叉来源尚未确认，请查看对应聊天窗口")
 	}
 	for _, b := range candidates {
@@ -220,7 +217,7 @@ func discoverCodexProcess(m model.Manifest) (Binding, error) {
 // bound thread among them, keep the binding: nothing says which one is live.
 func rebindCodexProcess(m model.Manifest, bound Binding) (Binding, bool) {
 	next, confirmed := liveCodexThread(m, bound)
-	if !confirmed || next.SessionID == bound.SessionID {
+	if !confirmed || next == bound {
 		return bound, false
 	}
 	return next, true
@@ -229,34 +226,42 @@ func rebindCodexProcess(m model.Manifest, bound Binding) (Binding, bool) {
 // LiveCodexThread is the thread a message for the run's Codex must go to,
 // checked against the process now. It follows a /new (rebinding the run) and
 // returns "" when the process holds roots but not the bound one, so the caller
-// falls back to the terminal rather than queue into another conversation. With
-// no process evidence at all the bound thread stands.
+// falls back to the terminal. Without a live confirmation a saved binding
+// still stands unless its rollout belongs to a different home.
 func LiveCodexThread(m model.Manifest) string {
-	bound := BindExplicit(m)
-	if bound.SessionID == "" {
-		return ""
+	b, confirmed := liveCodexThread(m, BindExplicit(m))
+	if !confirmed && b.Transcript != "" {
+		home := manualCodexHome(paths.Canonical(b.Transcript))
+		if home != "" && !paths.SameDir(home, codexHome(m)) {
+			return ""
+		}
 	}
-	b, _ := liveCodexThread(m, bound)
 	return b.SessionID
 }
 
 // liveCodexThread reports separately whether exactly one open root confirms
 // the result. A native fork cannot use the delivery fallback while /new runs.
 func liveCodexThread(m model.Manifest, bound Binding) (Binding, bool) {
-	// Before the first binding, a fork must prove its parent. A second
-	// root filtered by that check still makes the current thread ambiguous.
-	roots, mismatched, err := codexRootsOfProcess(m, bound.SessionID == "" && bound.Transcript == "")
-	if err != nil || mismatched || len(roots) == 0 {
+	// Only the first binding must prove the fork parent. A later /new
+	// belongs to this run even though it has a different lineage.
+	roots, mismatched, err := codexRootsOfProcess(m, true)
+	if err != nil || mismatched && bound == (Binding{}) {
+		return Binding{}, false
+	}
+	if len(roots) == 0 {
 		return bound, false
 	}
-	if b, ok := roots[bound.SessionID]; ok {
-		return b, len(roots) == 1
+	if len(roots) > 1 {
+		if _, ok := roots[bound.SessionID]; ok {
+			return bound, false
+		}
+		return Binding{}, false
 	}
-	if len(roots) == 1 {
-		for _, b := range roots {
-			if err := store.Write(m.ID, "binding.json", b); err == nil {
-				return b, true
-			}
+	for _, b := range roots {
+		// A copied session can have the same ID in another home. Keep the
+		// confirmed path for observers and for forks after the CLI exits.
+		if b == bound || store.Write(m.ID, "binding.json", b) == nil {
+			return b, true
 		}
 	}
 	return Binding{}, false

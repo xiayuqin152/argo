@@ -64,10 +64,7 @@ func (s ManualSession) NativeHome() string {
 		}
 		return claudeHome(model.Manifest{})
 	case "codex":
-		if s.Transcript != "" {
-			return codexHomeFor(s.Transcript)
-		}
-		return codexHome(model.Manifest{})
+		return codexHome(model.Manifest{Transcript: s.Transcript})
 	default:
 		return ""
 	}

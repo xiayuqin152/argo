@@ -18,7 +18,107 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
+	"loom/internal/ptyd"
 )
+
+func TestCodexForkAcrossClearEnter(t *testing.T) {
+	refused := errors.New("Enter refused")
+	for _, tc := range []struct {
+		name, command string
+		enterErr      error
+		switchOnEnter bool
+		wantSource    string
+	}{
+		{"instant", "/new", nil, true, "replacement"},
+		{"delayed", "/clear", nil, false, ""},
+		{"refused", "/clear", refused, false, "before-enter"},
+		{"lost-ack", "/new", errAgentInputUnknown, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, terms, _ := queueScopeFixture(t)
+			dst, err := s.queue.targetOf(m.ID, terms)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The cached target predates the conversation in the composer.
+			rebindQueueScope(t, s, m, "before-enter")
+			var writes []string
+			queueWriteAgentInput = func(_ *Server, _ ptyd.Info, data []byte, _ bool) error {
+				writes = append(writes, string(data))
+				if string(data) == "\r" {
+					var doc queueDoc
+					if err := store.Read(m.ID, queueFileName, &doc); err != nil || doc.CodexClear == nil || doc.CodexClear.Session != "before-enter" || doc.CodexClear.Launch != m.LaunchID {
+						t.Errorf("clear at Enter = %+v, err=%v", doc.CodexClear, err)
+					}
+					if tc.switchOnEnter {
+						rebindQueueScope(t, s, m, "replacement")
+					}
+					return tc.enterErr
+				}
+				return nil
+			}
+			q, err := s.queue.get(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.mu.Lock()
+			err = s.queue.write(q, dst, queueItem{ID: "command", Text: tc.command, Submit: true})
+			q.mu.Unlock()
+			s.queue.release(m.ID, q)
+			if !errors.Is(err, tc.enterErr) || !slices.Equal(writes, []string{string(bracketedPaste(tc.command)), "\r"}) {
+				t.Fatalf("writes = %q, err=%v", writes, err)
+			}
+			s.queue.untext()
+			s.queue = newQueueHub(s)
+			t.Cleanup(s.queue.untext)
+			f, err := s.nativeForkManifest(m)
+			if tc.wantSource == "" {
+				if err == nil || !strings.Contains(err.Error(), "正在切换会话") {
+					t.Fatalf("fork of cleared thread = %q, err=%v", f.ForkSourceID, err)
+				}
+				rebindQueueScope(t, s, m, "replacement")
+				f, err = s.nativeForkManifest(m)
+				tc.wantSource = "replacement"
+			}
+			if err != nil || f.ForkSourceID != tc.wantSource || f.NativeHome != m.NativeHome {
+				t.Fatalf("fork = %q in %q, err=%v", f.ForkSourceID, f.NativeHome, err)
+			}
+		})
+	}
+}
+
+func TestCodexForkAfterPathOnlyClear(t *testing.T) {
+	s, m, _, writes := queueScopeFixture(t)
+	rebindQueueScope(t, s, m, "current")
+	b := providers.BindExplicit(m)
+	b.SessionID = ""
+	if err := store.Write(m.ID, "binding.json", b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Deliver(m.ID, "/clear", DeliverOptions{When: "now", Submit: true, User: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 2 || <-writes != string(bracketedPaste("/clear")) || <-writes != "\r" {
+		t.Fatal("clear command did not reach Enter")
+	}
+	var doc queueDoc
+	if err := store.Read(m.ID, queueFileName, &doc); err != nil || doc.CodexClear == nil || doc.CodexClear.Session != "current" {
+		t.Errorf("path-only clear recorded %+v, err=%v", doc.CodexClear, err)
+	}
+	if f, err := s.nativeForkManifest(m); err == nil || !strings.Contains(err.Error(), "正在切换会话") {
+		t.Fatalf("path-only clear allowed fork of %q, err=%v", f.ForkSourceID, err)
+	}
+}
+
+func TestCodexForkRefusesUnreadableClearState(t *testing.T) {
+	s, m, _ := openingQueueFixture(t)
+	if err := store.WriteFile(m.ID, queueFileName, []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := s.nativeForkManifest(m); err == nil || f.ForkSourceID != "" {
+		t.Fatalf("unreadable clear state allowed a fork of %q", f.ForkSourceID)
+	}
+}
 
 func TestHandoffPreviewMatchesFirstMessage(t *testing.T) {
 	const secret = "SyntheticAa1234567890Zz0987654321"

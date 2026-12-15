@@ -1102,8 +1102,8 @@ func codexRoot(path, id string) bool {
 	// SessionStart may arrive before the first transcript record is flushed.
 	// A child has parent metadata when its record is available. The first root
 	// hook owns binding.json via O_EXCL; descendants cannot replace it.
-	p, err := readCodexMeta(path)
-	return err == nil && str(p["id"]) == id && str(p["parent_thread_id"]) == "" && str(nested(p["source"], "subagent", "thread_spawn", "parent_thread_id")) == ""
+	meta, ok := readCodexRoot(path)
+	return ok && meta.ID == id
 }
 
 // hookActiveMarker is an in-memory compacted replay event representing a folded
@@ -2613,10 +2613,14 @@ func bindingReadForTeam(id, name string, value any) error {
 // binding wins over the launch manifest: it moves with /clear, /resume and
 // /new, while the manifest keeps the session the run started with.
 func BindExplicit(m model.Manifest) Binding {
-	fallback := Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
-	observed, err := bindingReadCached(m.ID)
-	if err != nil || observed.SessionID == "" {
-		return fallback
+	b, err := bindingReadCached(m.ID)
+	if err == nil && b.SessionID != "" {
+		return b
 	}
-	return observed
+	// A path-only Codex binding can already be on another thread. Reusing
+	// the launch ID here would fence the wrong session on /clear.
+	if err == nil && m.Profile.Engine == "codex" && b.Transcript != "" {
+		return savedCodexRoot(codexHome(m), b)
+	}
+	return Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
 }

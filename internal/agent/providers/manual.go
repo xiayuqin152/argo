@@ -601,7 +601,7 @@ func packageEntrypointEngine(tok string) string {
 }
 
 // DetectManualSession binds an engine to the native conversation its
-// foreground processes prove. Multiple different native ids are ambiguous
+// foreground processes prove. Multiple different sources are ambiguous
 // and yield no binding. managedSessions are already owned by managed runs:
 // they are excluded from the new-transcript discovery used for /clear.
 func DetectManualSession(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool) {
@@ -642,7 +642,7 @@ func EnrichManualSession(s ManualSession, wantUsage bool) ManualSession {
 	switch s.Engine {
 	case "codex":
 		if s.Transcript != "" {
-			s.Title = codexThreadTitle(codexHomeFor(s.Transcript), s.ID)
+			s.Title = codexThreadTitle(s.NativeHome(), s.ID)
 			if wantUsage {
 				metadata := manualAnalysis("codex", s.Transcript)
 				s.Usage, s.HasUsage, s.Effort = metadata.usage, metadata.hasUsage, metadata.effort
@@ -742,15 +742,30 @@ func sessionFacts(p ForegroundProcess) (cwd string, fds []string, fdsOK bool) {
 }
 
 type manualSessionKey struct {
-	ID  string
-	PID int
+	source string // Claude session ID or canonical Codex rollout path
+	pid    int
 }
 
 func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessionKey]ManualSession, bool) {
 	found := map[manualSessionKey]ManualSession{}
 	degraded := false
-	add := func(p ForegroundProcess, id, cwd, path, binding string) {
-		s := ManualSession{Engine: "codex", ID: id, PID: p.PID, ProcessStart: p.Start, CWD: cwd, Transcript: path, Binding: binding}
+	add := func(p ForegroundProcess, cwd, path, resumeID string) bool {
+		if cwd == "" || !strings.HasSuffix(path, ".jsonl") {
+			return false
+		}
+		meta, ok := readCodexRoot(path)
+		if !ok || !paths.SameDir(meta.CWD, cwd) {
+			return false
+		}
+		binding := "process-fd"
+		if resumeID != "" {
+			if meta.ID != resumeID {
+				return false
+			}
+			binding = "argv-session"
+		}
+		path = paths.Canonical(path)
+		s := ManualSession{Engine: "codex", ID: meta.ID, PID: p.PID, ProcessStart: p.Start, CWD: cwd, Transcript: path, Binding: binding}
 		if p.Start != "" {
 			s.Started, _ = procid.StartedAtToken(p.Start)
 		} else {
@@ -759,54 +774,21 @@ func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessi
 		if enrich {
 			s = EnrichManualSession(s, true)
 		}
-		found[manualSessionKey{id, p.PID}] = s
+		found[manualSessionKey{path, p.PID}] = s
+		return true
 	}
 	for _, p := range procs {
 		cwd, fds, fdsOK := sessionFacts(p)
 		bound := false
 		for _, path := range fds {
-			if !strings.HasSuffix(path, ".jsonl") {
-				continue
+			if add(p, cwd, path, "") {
+				bound = true
 			}
-			meta, err := readCodexMeta(path)
-			if err != nil {
-				continue
-			}
-			// Subagent rollouts belong to their parent thread's conversation.
-			if str(meta["parent_thread_id"]) != "" ||
-				str(nested(meta["source"], "subagent", "thread_spawn", "parent_thread_id")) != "" {
-				continue
-			}
-			id, metaCWD := str(meta["id"]), str(meta["cwd"])
-			if id == "" || metaCWD == "" || cwd == "" || !paths.SameDir(metaCWD, cwd) {
-				continue
-			}
-			add(p, id, cwd, path, "process-fd")
-			bound = true
 		}
 		if !bound && cwd != "" {
-			if ids := codexResumeArgs(p.Argv); len(ids) > 0 {
-				if home := CodexProcessHome(p, cwd); home != "" {
-					for _, id := range ids {
-						path := codexFindTranscriptFallback(home, id)
-						if path == "" {
-							continue
-						}
-						meta, err := readCodexMeta(path)
-						if err != nil {
-							continue
-						}
-						if str(meta["parent_thread_id"]) != "" ||
-							str(nested(meta["source"], "subagent", "thread_spawn", "parent_thread_id")) != "" {
-							continue
-						}
-						metaID, metaCWD := str(meta["id"]), str(meta["cwd"])
-						if metaID != id || metaCWD == "" || !paths.SameDir(metaCWD, cwd) {
-							continue
-						}
-						add(p, id, cwd, path, "argv-session")
-						bound = true
-					}
+			for _, id := range codexResumeArgs(p.Argv) {
+				if home := CodexProcessHome(p, cwd); home != "" && add(p, cwd, codexFindTranscriptFallback(home, id), id) {
+					bound = true
 				}
 			}
 		}
@@ -1185,17 +1167,15 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string)
 	return id, path
 }
 
-// A helper can inherit the CLI's argv and transcript fd. Among processes
-// proving the same native id, only their proven ancestor owns the binding;
-// scan order must not let a transient child replace its PID. Independent
-// processes or different native ids remain ambiguous.
+// A helper can inherit the CLI's argv and transcript fd. Only their proven
+// ancestor owns the binding, and only if all candidates agree on the source.
 func singleManualSession(found map[manualSessionKey]ManualSession, procs []ForegroundProcess) (ManualSession, bool) {
-	id := ""
-	for _, s := range found {
-		if id != "" && s.ID != id {
+	var source string
+	for key := range found {
+		if source != "" && key.source != source {
 			return ManualSession{}, false
 		}
-		id = s.ID
+		source = key.source
 	}
 	parents := make(map[int]int, len(procs))
 	for _, p := range procs {
@@ -1488,28 +1468,6 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 	}
 	claudeTranscriptCWDCache.mu.Unlock()
 	return id, headCWD, tailCWD, resOK
-}
-
-func codexHomeFor(transcript string) string {
-	dir := filepath.Dir(transcript)
-	for {
-		if filepath.Base(dir) == "sessions" {
-			return filepath.Dir(dir)
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	if home := os.Getenv("CODEX_HOME"); home != "" {
-		return home
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".codex")
 }
 
 // --- transcript tail reading (metadata only) ---

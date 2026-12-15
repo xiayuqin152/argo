@@ -17,7 +17,9 @@ func RunSessionHomeFor(m model.Manifest, b Binding) string {
 				return filepath.Dir(projects)
 			}
 		case "codex":
-			return codexHomeFor(transcript)
+			if home := manualCodexHome(transcript); home != "" {
+				return home
+			}
 		}
 	}
 	return NativeHome(m)

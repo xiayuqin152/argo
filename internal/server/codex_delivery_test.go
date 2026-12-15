@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,19 @@ func fixtureDeliverer(t *testing.T, script string) *CodexDeliverer {
 	return &CodexDeliverer{Queue: codexqueue.NewWith(codexqueue.Options{
 		LookPath: func(string) (string, error) { return script, nil },
 	})}
+}
+
+func TestCodexQueueUsesDeclaredHomeBeforeBinding(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home, other := t.TempDir(), t.TempDir()
+	t.Setenv("CODEX_HOME", other)
+	m := model.Manifest{Profile: model.Profile{Engine: "codex", NativeHome: home}}
+	env := codexEnvironment(m)
+	if !slices.Contains(env, "CODEX_HOME="+home) || slices.Contains(env, "CODEX_HOME="+other) {
+		t.Fatal("queue command did not use the declared Codex home")
+	}
 }
 
 func TestCodexDelivererUsesNativeQueue(t *testing.T) {

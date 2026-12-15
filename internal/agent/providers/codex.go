@@ -23,6 +23,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/usage"
+	"loom/internal/paths"
 )
 
 type codexCall struct {
@@ -629,8 +630,20 @@ func codexDescend(types []string) string {
 }
 
 func codexHome(m model.Manifest) string {
-	if m.NativeHome != "" {
-		return m.NativeHome
+	// A /new or /resume can change the binding, never the launch home.
+	// Older runs may have recorded it only in a rollout path.
+	if home := firstNonEmpty(m.NativeHome, m.Profile.NativeHome); home != "" {
+		return home
+	}
+	home := manualCodexHome(m.Transcript)
+	if home == "" && m.ID != "" {
+		// The rollout itself may be the only record of the session ID.
+		if b, err := bindingReadCached(m.ID); err == nil {
+			home = manualCodexHome(b.Transcript)
+		}
+	}
+	if home != "" {
+		return home
 	}
 	if h := os.Getenv("CODEX_HOME"); h != "" {
 		return h
@@ -1194,6 +1207,26 @@ func codexMetaID(path string) string {
 		return ""
 	}
 	return meta.ID
+}
+
+// A thread_spawn is a child even when its parent ID was omitted. Use the
+// same evidence for a live descriptor, a resumed CLI and a saved fork.
+func readCodexRoot(path string) (codexSessionMetaWire, bool) {
+	meta, err := readCodexMetaWire(path)
+	return meta, err == nil && manualSessionID(meta.ID) && meta.ParentThreadID == "" && !meta.HasSpawn
+}
+
+// A saved rollout proves its own ID only inside the same native home.
+func savedCodexRoot(home string, b Binding) Binding {
+	path := paths.Canonical(b.Transcript)
+	if !paths.SameDir(home, manualCodexHome(path)) {
+		return Binding{}
+	}
+	meta, ok := readCodexRoot(path)
+	if !ok || b.SessionID != "" && b.SessionID != meta.ID {
+		return Binding{}
+	}
+	return Binding{SessionID: meta.ID, Transcript: path}
 }
 
 func readCodexMeta(path string) (object, error) {

@@ -456,13 +456,16 @@ func (t *manualTail) readCodex(ctx context.Context, path string, reader func(con
 	return true, reset, errTruncated
 }
 
-// manualCodexHome derives codexHome from a root rollout path
-// (.../sessions/YYYY/MM/DD/rollout-*.jsonl -> 4 levels up). Returns "" when
-// the rollout does not live under a sessions/ directory.
+// manualCodexHome recovers only the home recorded in a rollout path.
+// The current process's CODEX_HOME says nothing about a saved file.
 func manualCodexHome(rootPath string) string {
+	if !strings.HasSuffix(rootPath, ".jsonl") {
+		return ""
+	}
 	dir := filepath.Dir(rootPath)
 	for {
-		if filepath.Base(dir) == "sessions" {
+		switch filepath.Base(dir) {
+		case "sessions", "archived_sessions":
 			return filepath.Dir(dir)
 		}
 		parent := filepath.Dir(dir)
