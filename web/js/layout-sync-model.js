@@ -215,7 +215,7 @@ export function applySyncLayout(ui, layout, live) {
 export function createLayoutPublisher({ put, delayMs = 2000, retryMs = 15000, now = Date.now, schedule = setTimeout, cancel = clearTimeout }) {
   const all = new Map();
   const state = (id) => {
-    if (!all.has(id)) all.set(id, { base: null, pending: null, timer: 0, busy: false, stopped: false, rebase: false, generation: 0 });
+    if (!all.has(id)) all.set(id, { base: null, lastAt: 0, pending: null, timer: 0, busy: false, stopped: false, rebase: false, generation: 0 });
     return all.get(id);
   };
   const arm = (s, id, ms) => { cancel(s.timer); s.timer = schedule(() => { s.timer = 0; void send(id); }, ms); };
@@ -226,7 +226,10 @@ export function createLayoutPublisher({ put, delayMs = 2000, retryMs = 15000, no
     const generation = s.generation;
     s.busy = true;
     try {
-      await put(id, p.savedAt, p.layout);
+      const reply = await put(id, p.savedAt, p.layout);
+      // A different window can have saved a newer snapshot. Never promote a
+      // delayed PUT over it. Use the acknowledged time for the next real edit.
+      if (Number.isSafeInteger(reply?.savedAt)) s.lastAt = Math.max(s.lastAt, reply.savedAt);
       if (s.pending === p) s.pending = null;
       // Undo establishes a new baseline even while this PUT is in flight.
       // Its old reply must not make the next unchanged save publish the undo.
@@ -237,12 +240,17 @@ export function createLayoutPublisher({ put, delayMs = 2000, retryMs = 15000, no
     if (s.pending && s.pending !== p) arm(s, id, delayMs);
   }
   return {
-    baseline(id, layout) { const s = state(id); s.base = syncFingerprint(layout); },
+    baseline(id, layout, savedAt = 0) {
+      const s = state(id);
+      s.base = syncFingerprint(layout);
+      s.lastAt = Math.max(s.lastAt, savedAt);
+    },
     // An open check found no copy of this Mac: send the current one as of
     // its last local save.
     seed(id, layout, savedAt) {
       const s = state(id);
       if (s.stopped || !(savedAt > 0)) return;
+      s.lastAt = Math.max(s.lastAt, savedAt);
       s.pending = { layout, fp: syncFingerprint(layout), savedAt };
       void send(id);
     },
@@ -255,7 +263,9 @@ export function createLayoutPublisher({ put, delayMs = 2000, retryMs = 15000, no
       // A send in flight can still replace base; keep the return move queued
       // until that send settles. Only an unsent change can be cancelled here.
       if (fp === s.base && !s.busy) { s.pending = null; cancel(s.timer); s.timer = 0; return false; }
-      s.pending = { layout, fp, savedAt: now() };
+      // Only new edits advance time. Retries carry the original timestamp.
+      s.lastAt = Math.max(now(), s.lastAt + 1);
+      s.pending = { layout, fp, savedAt: s.lastAt };
       arm(s, id, delayMs);
       return true;
     },

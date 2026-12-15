@@ -322,6 +322,9 @@ export function persistUi(hostID, wsId, ui, at = Date.now()) {
     bus.emit('layout-save-error', { hostID, wsId, message: '浏览器拒绝保存布局（存储空间不足或被禁用），上次保存仍然保留' });
     return false;
   }
+  // Keep actual edits newer than the native mirror even if the clock moved
+  // backwards. The stale-tab check above still protects unchanged layouts.
+  at = Math.max(at, storedAt + 1);
   store.set(storageSlot(LAYOUT_SAVED_AT, hostID, wsId), at);
   layoutWriteState.set(key, { fingerprint, at });
   // The Mac shell gets the same host-scoped mirror; outside the shell this is a no-op.

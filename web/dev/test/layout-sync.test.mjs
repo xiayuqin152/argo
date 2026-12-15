@@ -225,6 +225,39 @@ test('this Mac\'s copy: nothing before the open check, then changed arrangements
   assert.equal(p.saved('w1', L('1', '2', '3')), false);
 });
 
+test('a clock rollback and two edits in one tick preserve device-local order', async () => {
+  const { p, calls, fire, tick } = harness();
+  p.baseline('a', L('1'), 8000);
+  p.baseline('b', L('1'));
+  p.saved('a', L('1', '2'));
+  p.saved('b', L('1', '2'));
+  await fire();
+  tick(-200);
+  p.saved('a', L('3'));
+  await fire();
+  p.saved('a', L('4'));
+  await fire();
+  assert.deepEqual(calls.map(c => [c.ws, c.savedAt]), [['a', 8001], ['b', 1000], ['a', 8002], ['a', 8003]]);
+});
+
+test('a stale PUT stays rejected, the next user edit can save after the server timestamp', async () => {
+  const sent = [];
+  const p = createLayoutPublisher({
+    now: () => 130,
+    put: async (id, at) => { sent.push(at); return { stored: false, savedAt: 520 }; },
+  });
+  p.baseline('a', L('a'));
+  p.saved('a', L('b'));
+  p.flush();
+  await settled();
+  assert.equal(p.pending('a'), null);
+  assert.equal(p.saved('a', L('b')), false);
+  p.saved('a', L('c'));
+  p.flush();
+  await settled();
+  assert.deepEqual(sent, [130, 521]);
+});
+
 test('a failed send is retried with the same time and leaves nothing pending; a refusal stops it', async () => {
   const { p, calls, fire, setFail, tick } = harness();
   p.baseline('w1', L('1'));
