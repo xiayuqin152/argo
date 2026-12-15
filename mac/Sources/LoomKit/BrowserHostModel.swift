@@ -629,13 +629,15 @@ public struct BrowserPane: Equatable, Sendable {
     public var rect: CGRect
     public var visible: Bool
     public var order: Int
+    public var preview: Bool
 
-    public init(ws: String, tab: String, rect: CGRect, visible: Bool, order: Int) {
+    public init(ws: String, tab: String, rect: CGRect, visible: Bool, order: Int, preview: Bool = false) {
         self.ws = ws
         self.tab = tab
         self.rect = rect
         self.visible = visible
         self.order = order
+        self.preview = preview
     }
 }
 
@@ -682,12 +684,13 @@ public struct BrowserPaneModel: Equatable, Sendable {
         let rect = CGRect(x: number("x"), y: number("y"),
                           width: max(0, number("width")), height: max(0, number("height")))
         let shown = rect.width > 1 && rect.height > 1
+        let preview = frame["preview"] as? Bool ?? false
         if !workspaceMoved, let old = panes[pane], old.order == sequence,
-           old.ws == ws, old.tab == tab, old.rect == rect, old.visible == shown {
+           old.ws == ws, old.tab == tab, old.rect == rect, old.visible == shown, old.preview == preview {
             return .unchanged
         }
         sequence += 1
-        panes[pane] = BrowserPane(ws: ws, tab: tab, rect: rect, visible: shown, order: sequence)
+        panes[pane] = BrowserPane(ws: ws, tab: tab, rect: rect, visible: shown, order: sequence, preview: preview)
         return .changed
     }
 

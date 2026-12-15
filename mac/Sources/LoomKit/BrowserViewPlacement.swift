@@ -11,6 +11,14 @@ public enum BrowserViewPlacement {
         wasParked || current != target
     }
 
+    /// Scale the complete viewport without changing CSS or input coordinates.
+    public static func previewFrame(for viewport: CGSize, in area: CGRect) -> CGRect {
+        let scale = min(area.width / viewport.width, area.height / viewport.height)
+        let width = viewport.width * scale
+        let height = viewport.height * scale
+        return CGRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height)
+    }
+
     /// `index` is the view's place among its superview's `count` subviews, nil
     /// when it is not one. Only a view that is not already last has to be raised.
     public static func needsRaise(index: Int?, count: Int) -> Bool {

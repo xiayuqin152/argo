@@ -849,6 +849,18 @@ final class BrowserPaneModelTests: XCTestCase {
          "rect": ["x": x, "y": y, "width": width, "height": height]]
     }
 
+    func testPreviewModeChangesEvenWhenTheFrameHasNotMoved() {
+        var model = BrowserPaneModel()
+        var body = frame()
+        XCTAssertEqual(model.apply(body), .changed)
+        body["preview"] = true
+        XCTAssertEqual(model.apply(body), .changed)
+        XCTAssertEqual(model.apply(body), .unchanged)
+        XCTAssertEqual(model.shownPane(for: "t1", ws: "w1")?.preview, true)
+        XCTAssertEqual(model.apply(frame()), .changed)
+        XCTAssertEqual(model.shownPane(for: "t1", ws: "w1")?.preview, false)
+    }
+
     func testWebFrameParsesAndSideBySideFocusStaysVisible() {
         var model = BrowserPaneModel()
         var body = frame()

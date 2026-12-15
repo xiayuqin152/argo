@@ -13,6 +13,16 @@ final class BrowserViewPlacementTests: XCTestCase {
         XCTAssertTrue(BrowserViewPlacement.needsFrame(current: r, target: r, wasParked: true), "a parked view is brought back even to the same frame")
     }
 
+    func testPreviewFitsBothWideAndTallWebViews() {
+        let area = CGRect(x: 20, y: 50, width: 300, height: 150)
+        let tall = CGSize(width: 640, height: 960)
+        XCTAssertEqual(BrowserViewPlacement.previewFrame(for: tall, in: area),
+                       CGRect(x: 120, y: 50, width: 100, height: 150))
+        let wide = CGSize(width: 1200, height: 400)
+        XCTAssertEqual(BrowserViewPlacement.previewFrame(for: wide, in: area),
+                       CGRect(x: 20, y: 75, width: 300, height: 100))
+    }
+
     func testBannerOnTopIsNotRaisedAgain() {
         XCTAssertFalse(BrowserViewPlacement.needsRaise(index: 4, count: 5))
         XCTAssertTrue(BrowserViewPlacement.needsRaise(index: 3, count: 5), "a browser view was added above it")

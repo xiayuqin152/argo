@@ -122,12 +122,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func visibleBrowserSurfaces() -> [VisibleBrowserSurface] {
         guard !closed, let container else { return [] }
         var out: [VisibleBrowserSurface] = []
-        for (id, view) in views where !view.parked && !view.isHidden && view.superview === container && view.frame.width > 1 && view.frame.height > 1 {
+        for (id, view) in views where !view.parked && !view.isHidden && view.isDescendant(of: container) {
+            let frame = view.convert(view.bounds, to: container)
+            guard frame.width > 1, frame.height > 1 else { continue }
+            let scale = frame.width / view.bounds.width
+            let holes = view.overlayHoles.map { $0.applying(CGAffineTransform(scaleX: scale, y: scale)) }
             out.append(VisibleBrowserSurface(
                 view: view,
-                frameInContainer: view.frame,
-                overlayHolesInView: view.overlayHoles,
-                viewHeight: view.bounds.height,
+                frameInContainer: frame,
+                overlayHolesInView: holes,
+                viewHeight: frame.height,
                 viewFlipped: view.isFlipped,
                 sleepCoverImage: sleepCovers[id]?.image
             ))
@@ -1215,6 +1219,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         view.stopLoading()
         view.navigationDelegate = nil
         view.uiDelegate = nil
+        view.previewSurface?.removeFromSuperview()
         view.removeFromSuperview()
     }
 
@@ -1799,22 +1804,45 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 let css = NSRect(x: pane.rect.origin.x, y: pane.rect.origin.y,
                                  width: pane.rect.width, height: pane.rect.height)
                 if let rect = containerRect(css), rect.width > 1, rect.height > 1 {
-                    let placed = rect.integral
+                    let area = rect.integral
+                    let viewport = view.lastShownSize ?? parkedFrame().size
+                    let placed = pane.preview ? BrowserViewPlacement.previewFrame(for: viewport, in: area) : area
                     let covered = BrowserOverlayCoverage.holes(in: placed, overlays: overlayInContainer)
                     sleepBook.shown(id)
                     defer { placeSleepCover(id, over: view, frame: placed, holes: covered, container: container) }
                     // Keep the same WebView at the same frame for menus and tab
                     // activation. Reparent only when bringing back a hidden tab.
-                    if view.superview !== container || view.parked {
-                        container.addSubview(view, positioned: .above, relativeTo: page)
-                    }
-                    if BrowserViewPlacement.needsFrame(current: view.frame, target: placed, wasParked: view.parked) {
-                        view.frame = placed
+                    if pane.preview {
+                        // Scale the parent. WebKit retains its desktop layout,
+                        // input coordinates and the user's page zoom.
+                        let surface: BrowserPreviewSurface
+                        if let current = view.previewSurface {
+                            surface = current
+                        } else {
+                            yieldKeyboard(of: view, pageFocus: true)
+                            surface = BrowserPreviewSurface(frame: placed)
+                            container.addSubview(surface, positioned: .above, relativeTo: page)
+                            surface.addSubview(view)
+                        }
+                        let bounds = NSRect(origin: .zero, size: viewport)
+                        if surface.frame != placed { surface.frame = placed }
+                        if surface.bounds != bounds { surface.bounds = bounds }
+                        if view.frame != bounds { view.frame = bounds }
+                        view.keyboardPending = false
+                        view.keyboardYielded = false
+                    } else {
+                        if view.superview !== container || view.parked {
+                            view.previewSurface?.removeFromSuperview()
+                            container.addSubview(view, positioned: .above, relativeTo: page)
+                        }
+                        if BrowserViewPlacement.needsFrame(current: view.frame, target: placed, wasParked: view.parked) {
+                            view.frame = placed
+                        }
                     }
                     view.parked = false
                     if view.crashPending { reloadAfterCrash(view, tellAgent: false) }
                     if view.isHidden { view.isHidden = false }
-                    view.lastShownSize = placed.size
+                    view.lastShownSize = view.frame.size
                     if !covered.isEmpty {
                         cover(view, id: id, frame: placed, holes: covered, container: container)
                         for step in BrowserOverlayKeyboard.coverSteps(focus: overlayFocus, yielded: view.keyboardYielded) {
@@ -1840,7 +1868,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                         }
                         // The page is fitted to the width the pane gives it: again once a drag
                         // stops, or when a tab that loaded while hidden is shown.
-                        if abs(placed.width - view.fitWidth) > 0.5 {
+                        if !pane.preview, abs(placed.width - view.fitWidth) > 0.5 {
                             view.fitWidth = placed.width
                             scheduleFit(view, delays: [Self.fitDebounce])
                         }
@@ -1879,7 +1907,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let cover = sleepCovers[id] else { return }
         // Added once per show: a view re-added above the page lands below it.
         if cover.superview !== container {
-            container.addSubview(cover, positioned: .above, relativeTo: view)
+            container.addSubview(cover, positioned: .above, relativeTo: (view.previewSurface as NSView?) ?? view)
         }
         if cover.frame != frame { cover.frame = frame }
         cover.holes = BrowserOverlayCoverage.disjoint(holes).map { hole in
@@ -1897,6 +1925,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if pick?.tab == view.tabID { stopPick() }
         view.overlayHoles = []
         view.parked = true
+        view.previewSurface?.removeFromSuperview()
         container.addSubview(view, positioned: .below, relativeTo: page)
         view.frame = NSRect(origin: .zero, size: view.lastShownSize ?? parkedFrame().size)
         // A parked page is hidden so WebKit throttles it like any background
@@ -1922,7 +1951,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     /// The popup that covered the view is gone and the page's focus is on the view's placeholder.
     private func reclaimKeyboard(for view: LoomBrowserView) {
-        guard let window = view.window, !view.parked, view.overlayHoles.isEmpty,
+        guard let window = view.window, !view.parked, view.previewSurface == nil, view.overlayHoles.isEmpty,
               (window.firstResponder as? NSView).map({ $0 === page || $0.isDescendant(of: page) }) ?? true else { return }
         window.makeFirstResponder(view)
     }
@@ -4047,6 +4076,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 }
 
 final class LoomBrowserView: WKWebView {
+    fileprivate var previewSurface: BrowserPreviewSurface? { superview as? BrowserPreviewSurface }
     var tabID = ""
     /// Opener tab ID while this view is still a freshly opened popup (`window.open`).
     var openerTabID: String?
@@ -4417,4 +4447,10 @@ private final class OffscreenCaptureDelegate: NSObject, WKNavigationDelegate, WK
                  initiatedByFrame frame: WKFrameInfo) async -> [URL]? {
         nil
     }
+}
+
+/// Pointer events go to Argo's preview controls, never to a scaled-down
+/// website. Expansion and takeover move the same WebView back in place.
+private final class BrowserPreviewSurface: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
