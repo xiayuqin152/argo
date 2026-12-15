@@ -184,6 +184,7 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 	}
 	s.mu.Unlock()
 
+	sortTerminals(list)
 	infos := make([]Info, 0, len(list))
 	for _, t := range list {
 		// Search only needs static/in-memory terminal metadata (ID, WS, Title,
@@ -192,7 +193,6 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 		infos = append(infos, t.infoLocked())
 		t.mu.Unlock()
 	}
-	sortInfos(infos)
 	byID := make(map[string]*terminal, len(list))
 	for _, t := range list {
 		byID[t.meta.ID] = t

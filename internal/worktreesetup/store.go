@@ -719,17 +719,47 @@ func StatusForPath(path string) (Status, bool) {
 		return nil
 	})
 	if readErr != nil {
-		return Status{Worktree: keys[0], State: StateUnknown, Error: "工作树初始化状态未知：" + readErr.Error()}, true
+		return unknownStatus(keys[0], readErr), true
 	}
 	if !found {
 		return Status{Worktree: keys[0], State: StateNone}, false
 	}
-	if matchedAlloc.State == StatePending || matchedAlloc.State == StateRunning {
-		if _, changed := reconcile(matchedAlloc, time.Now(), activeRun(matchedKey)); changed {
-			return statusOf(matchedKey), true
+	return snapshotSummary(matchedKey, matchedAlloc).withLog(), true
+}
+
+// SummaryReader serves one terminal listing from a single shared-lock read.
+// Its zero value is ready to use. Only linked worktrees need the state file.
+type SummaryReader struct {
+	allocations map[string]Allocation
+	err         error
+}
+
+// ForCheckout returns a linked checkout's status without opening its run log.
+func (r *SummaryReader) ForCheckout(c Checkout) Status {
+	if r.allocations == nil && r.err == nil {
+		r.err = withRead(func(f *file) error {
+			r.allocations = f.Allocations
+			return nil
+		})
+	}
+	if r.err != nil {
+		return unknownStatus(c.Path, r.err)
+	}
+	return snapshotSummary(c.Path, r.allocations[c.Path])
+}
+
+// Recheck a suspected orphan under the write lock before repairing it.
+func snapshotSummary(worktree string, a Allocation) Status {
+	if a.State == StatePending || a.State == StateRunning {
+		if _, changed := reconcile(a, time.Now(), activeRun(worktree)); changed {
+			return summaryOf(worktree)
 		}
 	}
-	return statusFrom(matchedKey, matchedAlloc), true
+	return summaryFrom(worktree, a)
+}
+
+func unknownStatus(worktree string, err error) Status {
+	return Status{Worktree: worktree, State: StateUnknown, Error: "工作树初始化状态未知：" + err.Error()}
 }
 
 // Busy reports whether the worktree's initialisation is pending or running.
@@ -756,6 +786,10 @@ func StatusForDir(dir string) (Status, bool) {
 }
 
 func statusOf(worktree string) Status {
+	return summaryOf(worktree).withLog()
+}
+
+func summaryOf(worktree string) Status {
 	var a Allocation
 	var ok bool
 	// Read, decide and write under the same exclusive lock. The runner's
@@ -782,12 +816,12 @@ func statusOf(worktree string) Status {
 	if err != nil {
 		// Unreadable is not "no record" (BG88-01): the worktree may be
 		// initialising right now, so callers must not treat it as ready.
-		return Status{Worktree: worktree, State: StateUnknown, Error: "工作树初始化状态未知：" + err.Error()}
+		return unknownStatus(worktree, err)
 	}
 	if !ok {
 		return Status{Worktree: worktree, State: StateNone}
 	}
-	return statusFrom(worktree, a)
+	return summaryFrom(worktree, a)
 }
 
 // activeRun reports whether this process currently executes a run for the
@@ -843,6 +877,10 @@ func ownerIdentity() (int, string) {
 }
 
 func statusFrom(worktree string, a Allocation) Status {
+	return summaryFrom(worktree, a).withLog()
+}
+
+func summaryFrom(worktree string, a Allocation) Status {
 	s := Status{
 		Worktree: worktree, Repo: a.Repo, State: a.State, Port: a.Port,
 		Command: a.Command, ExitCode: a.ExitCode, Error: a.Error, LogPath: a.Log,
@@ -851,11 +889,15 @@ func statusFrom(worktree string, a Allocation) Status {
 	if a.Port > 0 {
 		s.PortRange = a.PortRange()
 	}
-	if a.Log != "" {
-		s.LogTail = tail(a.Log, 40, 8<<10)
-	}
 	if s.State == "" {
 		s.State = StateNone
+	}
+	return s
+}
+
+func (s Status) withLog() Status {
+	if s.LogPath != "" {
+		s.LogTail = tail(s.LogPath, 40, 8<<10)
 	}
 	return s
 }

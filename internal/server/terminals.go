@@ -118,9 +118,8 @@ type worktreeSetupSummary struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func setupSummaryFor(cwd string) *worktreeSetupSummary {
-	st, ok := worktreesetup.StatusForDir(cwd)
-	if !ok || st.State == worktreesetup.StateNone {
+func setupSummaryFor(st worktreesetup.Status) *worktreeSetupSummary {
+	if st.State == worktreesetup.StateNone {
 		return nil
 	}
 	return &worktreeSetupSummary{
@@ -224,10 +223,27 @@ func unmanagedDisplayName(process string) string {
 }
 
 type manualRunTitles struct {
-	loaded    bool
-	byKey     map[string]model.Manifest
-	treeTaken bool
-	tree      procid.TreeSnapshot
+	loaded          bool
+	byKey           map[string]model.Manifest
+	treeTaken       bool
+	tree            procid.TreeSnapshot
+	classifierReady bool
+	classifier      providers.ProcessClassifier
+}
+
+// All foreground jobs in one listing use the same CLI catalog. The first
+// matching process also supplies the owner, so no second scan is needed.
+func (c *manualRunTitles) foregroundAgent(procs []providers.ForegroundProcess) (string, string, providers.ForegroundProcess) {
+	if !c.classifierReady && len(procs) > 0 {
+		c.classifier = providers.NewProcessClassifier()
+		c.classifierReady = true
+	}
+	for _, p := range procs {
+		if engine, process := c.classifier.Engine(p); engine != "" {
+			return engine, process, p
+		}
+	}
+	return "", "", providers.ForegroundProcess{}
 }
 
 func (c *manualRunTitles) foregroundReader() func(int) []providers.ForegroundProcess {
@@ -387,14 +403,14 @@ func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundP
 }
 
 func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.ForegroundProcess, opts unmanagedReadOpts, runTitles *manualRunTitles) (*terminalUnmanaged, *unmanagedNative) {
-	engine, process := providers.UnmanagedProcessEngine(procs)
+	if runTitles == nil {
+		runTitles = &manualRunTitles{}
+	}
+	engine, process, p := runTitles.foregroundAgent(procs)
 	if engine == "" {
 		return nil, nil
 	}
-	u := &terminalUnmanaged{Engine: engine, Process: process, Name: unmanagedDisplayName(process)}
-	if len(procs) > 0 {
-		u.CWD = procs[0].CWD
-	}
+	u := &terminalUnmanaged{Engine: engine, Process: process, Name: unmanagedDisplayName(process), CWD: procs[0].CWD}
 	// Learn the command the user typed from the shell's own OSC 133;E line.
 	// ptyd records nothing when the shell did not report it; this never guesses.
 	if !opts.pollOnly {
@@ -404,23 +420,11 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 	}
 	// A Darwin foreground process has no cwd until it is a confirmed
 	// candidate; read it lazily after binding only if binding did not supply it.
-	owner := ""
-	ownerPID := 0
-	ownerStart := ""
-	ownerAlive := false
-	for _, p := range procs {
-		if e, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); e == engine {
-			owner = signalOwner(p.PID, p.Start)
-			ownerPID, ownerStart = p.PID, p.Start
-			if p.Start != "" && providers.ProcessStart(p.PID) != p.Start {
-				break
-			}
-			ownerAlive = true
-			if u.CWD == "" {
-				u.CWD = p.CWD
-			}
-			break
-		}
+	ownerPID, ownerStart := p.PID, p.Start
+	owner := signalOwner(ownerPID, ownerStart)
+	ownerAlive := ownerStart == "" || providers.ProcessStart(ownerPID) == ownerStart
+	if ownerAlive && u.CWD == "" {
+		u.CWD = p.CWD
 	}
 	u.ownerPID, u.ownerStart = ownerPID, ownerStart
 	var native *model.Snapshot
@@ -527,10 +531,6 @@ func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.Foregr
 				}
 			}
 		} else {
-			if runTitles == nil {
-				var localTitles manualRunTitles
-				runTitles = &localTitles
-			}
 			// Precedence: (1) live /rename (ms.TitleManual or native.TitleManual),
 			// (2) prior Argo manifest.Title via newestRunsBySession, (3) automatic
 			// native title, (4) first-prompt fallback.
@@ -656,6 +656,16 @@ type externalWorkspaceMatcher struct {
 	entries []externalWorkspaceEntry
 }
 
+// Only unbound external terminals need a view of every workspace.
+func (s *Server) terminalListMatcher(list []ptyd.Info) externalWorkspaceMatcher {
+	for i := range list {
+		if list[i].External && list[i].WS == "" {
+			return s.newExternalWorkspaceMatcher()
+		}
+	}
+	return externalWorkspaceMatcher{}
+}
+
 func (s *Server) newExternalWorkspaceMatcher() externalWorkspaceMatcher {
 	if s == nil || s.WS == nil {
 		return externalWorkspaceMatcher{}
@@ -726,37 +736,62 @@ func (s *Server) resolveExternalTerminal(info ptyd.Info, preferredWS string) pty
 	return s.newExternalWorkspaceMatcher().resolve(info, preferredWS)
 }
 
-// setupSummaryCache resolves at most one Argo worktree per listing. Terminals
-// often share a worktree but have different cwds (subdirectories), so a plain
-// cwd cache would still resolve once per terminal.
+// setupSummaryCache shares setup and process metadata within one listing.
 type setupSummaryCache struct {
-	byDir      map[string]*worktreeSetupSummary
-	byWorktree map[string]*worktreeSetupSummary
-	creators   map[string]*terminalCreator
-	runTitles  manualRunTitles
+	reader    worktreesetup.SummaryReader
+	byDir     map[string]*worktreeSetupSummary
+	creators  map[string]*terminalCreator
+	runTitles manualRunTitles
 }
 
 func newSetupSummaryCache() *setupSummaryCache {
-	return &setupSummaryCache{byDir: map[string]*worktreeSetupSummary{}, byWorktree: map[string]*worktreeSetupSummary{}, creators: map[string]*terminalCreator{}}
+	return &setupSummaryCache{byDir: map[string]*worktreeSetupSummary{}, creators: map[string]*terminalCreator{}}
 }
 
 func (c *setupSummaryCache) forCwd(cwd string) *worktreeSetupSummary {
 	key := filepath.Clean(cwd)
-	if v, ok := c.byDir[key]; ok {
-		return v
-	}
-	for wt, v := range c.byWorktree {
-		if key == wt || strings.HasPrefix(key, wt+string(filepath.Separator)) {
+	if c.byDir != nil {
+		if v, ok := c.cachedSetup(key); ok {
 			c.byDir[key] = v
 			return v
 		}
 	}
-	v := setupSummaryFor(cwd)
-	c.byDir[key] = v
-	if v != nil && v.Worktree != "" {
-		c.byWorktree[v.Worktree] = v
+	co, err := worktreesetup.Resolve(cwd)
+	var v *worktreeSetupSummary
+	if err == nil && co.Worktree {
+		v = setupSummaryFor(c.reader.ForCheckout(co))
+	}
+	if c.byDir != nil {
+		c.byDir[key] = v
+		if err == nil {
+			c.byDir[co.Path] = v
+		}
 	}
 	return v
+}
+
+// A known ancestor covers a new cwd only across real subdirectories with
+// no nearer checkout. A symlink or nested .git requires full resolution.
+func (c *setupSummaryCache) cachedSetup(dir string) (*worktreeSetupSummary, bool) {
+	for root := dir; ; {
+		if v, ok := c.byDir[root]; ok {
+			for dir != root {
+				if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+					return nil, false
+				}
+				if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
+					return nil, false
+				}
+				dir = filepath.Dir(dir)
+			}
+			return v, true
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
+			return nil, false
+		}
+		root = parent
+	}
 }
 
 var readTerminalTask = providers.ReadTaskReadOnly
@@ -810,6 +845,17 @@ func (s *Server) terminalViewCached(info ptyd.Info, cache *setupSummaryCache, wa
 }
 
 func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setupSummaryCache, wait time.Time) terminalView {
+	v := s.terminalViewBase(info, pid, cache, wait)
+	if cache == nil {
+		cache = &setupSummaryCache{}
+	}
+	v.Setup = cache.forCwd(v.CwdNow)
+	return v
+}
+
+// terminal.list uses the same foreground state and titles as the HTTP view
+// without resolving worktree setup, which isn't part of its response.
+func (s *Server) terminalViewBase(info ptyd.Info, pid int, cache *setupSummaryCache, wait time.Time) terminalView {
 	if info.External && info.WS == "" {
 		info = s.resolveExternalTerminal(info, "")
 	}
@@ -879,15 +925,6 @@ func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setup
 			v.RemoteEnded = s.remotes.observe(info.ID, r, proc, time.Now())
 		}
 	}
-	cwd := v.CwdNow
-	if cwd == "" {
-		cwd = v.CWD
-	}
-	if cache != nil {
-		v.Setup = cache.forCwd(cwd)
-	} else {
-		v.Setup = setupSummaryFor(cwd)
-	}
 	return v
 }
 
@@ -896,24 +933,27 @@ func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setup
 func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ws, ctxName := q.Get("ws"), q.Get("context")
-	list, pid, err := s.PTY.ListWithPID()
+	list, pid, err := s.PTY.ListWithPIDContext(r.Context())
 	if err != nil {
-		fail(w, err)
+		if r.Context().Err() == nil {
+			fail(w, err)
+		}
 		return
 	}
 	out := []terminalView{}
+	if ws == "" && !q.Has("context") {
+		out = make([]terminalView, 0, len(list))
+	}
 	setupCache := newSetupSummaryCache()
-	var matcher externalWorkspaceMatcher
-	matcherReady := false
 	wait := time.Now().Add(listLoadWait) // one wait for the whole listing
+	matcher := s.terminalListMatcher(list)
 	alive := make(map[string]bool, len(list))
 	for _, info := range list {
+		if r.Context().Err() != nil {
+			return
+		}
 		alive[info.ID] = info.Alive
 		if info.External && info.WS == "" {
-			if !matcherReady {
-				matcher = s.newExternalWorkspaceMatcher()
-				matcherReady = true
-			}
 			info = matcher.resolve(info, ws)
 			if info.WS == "" {
 				continue
@@ -929,9 +969,11 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getTerminal(w http.ResponseWriter, r *http.Request) {
-	info, err := s.PTY.Get(r.PathValue("id"))
+	info, err := s.PTY.GetContext(r.Context(), r.PathValue("id"))
 	if err != nil {
-		fail(w, err)
+		if r.Context().Err() == nil {
+			fail(w, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, s.terminalView(info))

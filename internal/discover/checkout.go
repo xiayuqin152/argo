@@ -117,22 +117,3 @@ func (c Checkout) Root() Root {
 	}
 	return Root{Path: c.Path, Name: name, Repo: c.Primary, Kind: kind, Worktree: wt}
 }
-
-// LabelRoots uses an explicitly selected primary checkout for linked labels
-// when Git metadata lives elsewhere (separate Git directory or submodule).
-func LabelRoots(checkouts []Checkout) []Root {
-	primary := map[string]string{}
-	for _, c := range checkouts {
-		if !c.Linked {
-			primary[c.Common] = c.Path
-		}
-	}
-	roots := make([]Root, len(checkouts))
-	for i, c := range checkouts {
-		if p, ok := primary[c.Common]; ok && c.Linked {
-			c.Primary = p
-		}
-		roots[i] = c.Root()
-	}
-	return roots
-}

@@ -6,8 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"loom/internal/discover"
 )
@@ -64,7 +65,7 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 		if p == nil {
 			return Project{}, nil, ErrNotFound
 		}
-	case errors.Is(writeErr, os.ErrPermission), errors.Is(writeErr, syscall.EROFS):
+	case errors.Is(writeErr, os.ErrPermission), errors.Is(writeErr, unix.EROFS):
 		// Re-selecting a saved directory (including an alias) is a read.
 		// Only resolve against a private snapshot when we cannot take the lock.
 		snapshot, err := s.GetProjectReadOnly(id)
@@ -190,8 +191,19 @@ func LabelManualRoots(roots []Root) []Root {
 // unavailable worktree so a registration edit cannot replace it with a label
 // from a different checkout. View callers can handle those indices separately.
 func labelRoots(roots []Root, added map[string]discover.Checkout) (unresolved []int) {
-	var checkouts []discover.Checkout
-	var indexes []int
+	// Only linked checkouts need a second pass: a later selected primary
+	// can supply their label when the Git directory lives elsewhere.
+	type linkedRoot struct {
+		index    int
+		checkout discover.Checkout
+	}
+	var linked []linkedRoot
+	primary := make(map[string]string)
+	label := func(i int, c discover.Checkout) {
+		r := c.Root()
+		root := &roots[i]
+		root.Name, root.Repo, root.Kind, root.Worktree = r.Name, r.Repo, r.Kind, r.Worktree
+	}
 	for i, r := range roots {
 		c, ok := added[r.Path]
 		if !ok {
@@ -203,14 +215,25 @@ func labelRoots(roots []Root, added map[string]discover.Checkout) (unresolved []
 			}
 			continue
 		}
-		if c.Common != "" {
-			checkouts = append(checkouts, c)
-			indexes = append(indexes, i)
+		if c.Common == "" {
+			continue
+		}
+		if c.Linked {
+			linked = append(linked, linkedRoot{i, c})
+		} else {
+			primary[c.Common] = c.Path
+			label(i, c)
 		}
 	}
-	for j, r := range discover.LabelRoots(checkouts) {
-		root := &roots[indexes[j]]
-		root.Name, root.Repo, root.Kind, root.Worktree = r.Name, r.Repo, r.Kind, r.Worktree
+	for _, l := range linked {
+		c := l.checkout
+		if p, ok := primary[c.Common]; ok {
+			c.Primary = p
+		}
+		label(l.index, c)
+	}
+	if len(roots) < 2 {
+		return unresolved
 	}
 	names := make(map[string]string, len(roots))
 	for _, r := range roots {
@@ -250,7 +273,7 @@ type gitStampVal struct {
 	ino    uint64
 	mod    int64
 	size   int64
-	mode   os.FileMode
+	mode   uint32
 	exists bool
 }
 
@@ -285,19 +308,19 @@ const (
 )
 
 func lstatStamp(p string) (gitStampVal, error) {
-	info, err := os.Lstat(p)
+	var st unix.Stat_t
+	err := unix.Lstat(p, &st)
+	for err == unix.EINTR {
+		err = unix.Lstat(p, &st)
+	}
 	if err != nil {
 		return gitStampVal{}, err
 	}
-	var ino uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-		ino = st.Ino
-	}
 	return gitStampVal{
-		ino:    ino,
-		mod:    info.ModTime().UnixNano(),
-		size:   info.Size(),
-		mode:   info.Mode(),
+		ino:    uint64(st.Ino),
+		mod:    st.Mtim.Nano(),
+		size:   st.Size,
+		mode:   uint32(st.Mode),
 		exists: true,
 	}, nil
 }
@@ -371,7 +394,7 @@ func inspectCached(real string) (discover.Checkout, error) {
 			return confirmed, discover.ErrNotCheckout
 		}
 	}
-	if err != nil && stamp.exists && stamp.mode.IsRegular() {
+	if err != nil && stamp.exists && stamp.mode&unix.S_IFMT == unix.S_IFREG {
 		// A gitfile can start working again after its target is repaired.
 		return c, err
 	}

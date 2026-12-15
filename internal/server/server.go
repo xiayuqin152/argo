@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,7 +54,6 @@ import (
 	"loom/internal/statefile"
 	"loom/internal/tpsmeter"
 	"loom/internal/usagestats"
-	"loom/internal/vscode"
 	"loom/internal/watch"
 	"loom/internal/workspace"
 	"loom/internal/worktrees"
@@ -573,7 +573,10 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 			Message: "生成代码目录没有纳入索引：" + includeErr.Error()})
 	}
 	s.dependencies = make(map[string]DependencyInstallation)
-	static.boot = s.pageBootBase
+	static.boot = func() map[string]any {
+		boot, _ := s.pageBootBase()
+		return boot
+	}
 	// The page refreshes on demand; a two-second cache keeps the status bar's
 	// 4 s/10 s ticks from turning into continuous /proc scanning.
 	s.loadEvery.Store(int64(timing.LoadEvery))
@@ -1182,27 +1185,32 @@ func (s *Server) SetExtensionWeb(imports map[string]string, styles []ExtWebStyle
 // pageBootBase is the part of GET /api/health the page needs before its first
 // paint, excluding extension boot entries (which staticFiles pairs atomically
 // with the /index.html template in pageFile). Every value is local and cheap:
-// no ptyd ping, no network.
-func (s *Server) pageBootBase() map[string]any {
+// no ptyd ping, no network. Only health uses the live rg probe separately.
+func (s *Server) pageBootBase() (map[string]any, bool) {
 	host, _ := os.Hostname()
-	vs, vsErr := vscode.DefaultLayout()
+	rg, rgReady := s.dependencyStatus("rg")
+	installations := map[string]DependencyInstallation{"rg": rg}
+	var vsReady bool
+	if runtime.GOOS != "darwin" {
+		installations["vscode"], vsReady = s.dependencyStatus("vscode")
+	}
 	return map[string]any{
 		"version":       Version,
 		"commit":        Commit,
 		"build":         Build,
 		"host":          host,
-		"vscode":        vsErr == nil && vs.Ready(),
-		"installations": s.dependencyStatuses(),
+		"vscode":        vsReady,
+		"installations": installations,
 		// v1.10: clients switch features on capabilities, never on versions.
 		"capabilities": s.healthCapabilities(),
 		"warnings":     s.warnings(),
-	}
+	}, rgReady
 }
 
-// pageBoot is pageBootBase plus the active extension boot entries, used by
-// GET /api/health.
+// pageBoot adds the rg flag and active extension boot entries for GET /api/health.
 func (s *Server) pageBoot() map[string]any {
-	boot := s.pageBootBase()
+	boot, rgReady := s.pageBootBase()
+	boot["rg"] = rgReady
 	if s.static != nil {
 		if entries := s.static.extensionBoot(); len(entries) > 0 {
 			boot["extensions"] = entries
@@ -1228,11 +1236,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if u, err := user.Current(); err == nil {
 		name = u.Username
 	}
-	_, pingErr := s.PTY.PingWithin(healthPTYDWait, healthPTYDWait)
+	_, pingErr := s.PTY.PingWithinContext(r.Context(), healthPTYDWait, healthPTYDWait)
+	if r.Context().Err() != nil {
+		return
+	}
 	out := s.pageBoot()
 	out["api"] = apiproto.Version
 	out["uptime"] = int64(time.Since(s.Started).Seconds())
-	out["rg"] = s.RG() != ""
 	out["ptyd"] = pingErr == nil
 	out["user"] = name
 	out["components"] = s.components()

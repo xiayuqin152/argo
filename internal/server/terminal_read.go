@@ -158,20 +158,23 @@ func (s *Server) terminalReadList(ctx context.Context, req control.Request) (Ter
 	if err != nil {
 		return TerminalReadList{}, err
 	}
-	list, err := s.PTY.List()
+	list, err := s.PTY.ListContext(ctx)
 	if err != nil {
 		return TerminalReadList{}, err
 	}
 	out := TerminalReadList{WS: ws, Terminals: []TerminalReadRow{}}
 	cache := newSetupSummaryCache()
-	matcher := s.newExternalWorkspaceMatcher()
+	matcher := s.terminalListMatcher(list)
 	wait := time.Now().Add(listLoadWait)
 	for _, info := range list {
+		if err := ctx.Err(); err != nil {
+			return TerminalReadList{}, err
+		}
 		info = matcher.resolve(info, ws)
 		if info.WS != ws {
 			continue
 		}
-		v := s.terminalViewCached(info, cache, wait)
+		v := s.terminalViewBase(info, 0, cache, wait)
 		state, _, _ := terminalIdle(v)
 		row := TerminalReadRow{ID: v.ID, Title: redact.Text(v.Title), Status: state, CWD: v.CwdNow, Alive: v.Alive, ExitCode: v.ExitCode, Creator: v.Creator, Self: v.ID == req.Terminal}
 		switch {

@@ -219,7 +219,12 @@ func (c *Client) Ping() (int, error) {
 // swamped) is reported after `hello`, not after the default five seconds:
 // callers that sit in a request path (GET /api/health) cannot wait that long.
 func (c *Client) PingWithin(dial, hello time.Duration) (int, error) {
-	conn, reply, err := c.dialWithin(dial, hello)
+	return c.PingWithinContext(context.Background(), dial, hello)
+}
+
+// PingWithinContext also stops the handshake when the request ends.
+func (c *Client) PingWithinContext(ctx context.Context, dial, hello time.Duration) (int, error) {
+	conn, reply, err := c.dialWithinContext(ctx, dial, hello)
 	if err != nil {
 		return 0, err
 	}
@@ -612,17 +617,18 @@ func (c *Client) List() ([]Info, error) {
 
 // ListContext bounds the whole listing, including the daemon handshake.
 func (c *Client) ListContext(ctx context.Context) ([]Info, error) {
-	terms, _, err := c.listWithPID(ctx)
+	terms, _, err := c.ListWithPIDContext(ctx)
 	return terms, err
 }
 
 // ListWithPID binds a terminal listing to the ptyd that answered it. A
 // separate Ping could race a restart and misattribute the old terminals.
 func (c *Client) ListWithPID() ([]Info, int, error) {
-	return c.listWithPID(context.Background())
+	return c.ListWithPIDContext(context.Background())
 }
 
-func (c *Client) listWithPID(ctx context.Context) ([]Info, int, error) {
+// ListWithPIDContext bounds both queued and in-flight observation IO by ctx.
+func (c *Client) ListWithPIDContext(ctx context.Context) ([]Info, int, error) {
 	resp, err := c.observeContext(ctx, Request{Op: "list"})
 	if err != nil {
 		return nil, 0, err

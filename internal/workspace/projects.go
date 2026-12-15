@@ -57,99 +57,53 @@ func (s *Store) GetProjectReadOnly(id string) (Project, error) {
 	return s.getProject(id, true)
 }
 
-func (s *Store) getProject(id string, readOnly bool) (Project, error) {
-	find := func(f file) (Project, bool) {
-		for _, p := range f.Projects {
-			if p.ID == id {
-				return cloneProject(p), true
-			}
-		}
-		return Project{}, false
-	}
-
-	var pc Project
-	var found bool
+// projectSnapshot borrows the immutable workspace file without loading task
+// groups. Writers clone the file before changing it, so readers can copy and
+// label their results after releasing the store lock.
+func (s *Store) projectSnapshot() (file, error) {
 	s.mu.RLock()
-	if f, ok := s.wsCacheHitRLocked(); ok {
-		tgOK := !readOnly
-		if readOnly {
-			_, tgOK = s.tgCacheHitRLocked()
-		}
-		if tgOK {
-			pc, found = find(f)
-			s.mu.RUnlock()
-			goto materialize
-		}
-	}
+	f, ok := s.wsCacheHitRLocked()
 	s.mu.RUnlock()
-
-	s.mu.Lock()
-	{
-		f, present, err := s.loadWorkspaces(workspaceQueryMode(readOnly))
-		if err != nil {
-			s.mu.Unlock()
-			return Project{}, err
-		}
-		if !present {
-			s.mu.Unlock()
-			return Project{}, ErrNotFound
-		}
-		if readOnly {
-			if _, err := s.loadTaskGroups(workspaceReadOnly); err != nil {
-				s.mu.Unlock()
-				return Project{}, err
-			}
-		}
-		pc, found = find(f)
+	if ok {
+		return f, nil
 	}
-	s.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, _, err := s.loadWorkspaces(workspaceQuery)
+	return f, err
+}
 
-materialize:
-	if !found {
+func (s *Store) getProject(id string, readOnly bool) (Project, error) {
+	var f file
+	var err error
+	if readOnly {
+		// Scoped previews also require readable manual task assignments.
+		f, _, err = s.snapshot(true)
+	} else {
+		f, err = s.projectSnapshot()
+	}
+	if err != nil {
+		return Project{}, err
+	}
+	i := projectIndex(f.Projects, id)
+	if i < 0 {
 		return Project{}, ErrNotFound
 	}
+	p := cloneProject(f.Projects[i])
 	if !readOnly {
-		pc = pc.withRootMetadata()
+		p = p.withRootMetadata()
 	}
-	return pc, nil
+	return p, nil
 }
 
 func (s *Store) Projects() ([]Project, error) {
-	cloneAll := func(f file) []Project {
-		out := make([]Project, len(f.Projects))
-		for i, p := range f.Projects {
-			out[i] = cloneProject(p)
-		}
-		return out
+	f, err := s.projectSnapshot()
+	if err != nil {
+		return nil, err
 	}
-
-	var out []Project
-	s.mu.RLock()
-	if f, ok := s.wsCacheHitRLocked(); ok {
-		out = cloneAll(f)
-		s.mu.RUnlock()
-		goto label
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	{
-		f, present, err := s.loadWorkspaces(workspaceQuery)
-		if err != nil {
-			s.mu.Unlock()
-			return nil, err
-		}
-		if !present {
-			s.mu.Unlock()
-			return []Project{}, nil
-		}
-		out = cloneAll(f)
-	}
-	s.mu.Unlock()
-
-label:
-	for i := range out {
-		out[i] = out[i].withRootMetadata()
+	out := make([]Project, len(f.Projects))
+	for i, p := range f.Projects {
+		out[i] = cloneProject(p).withRootMetadata()
 	}
 	return out, nil
 }

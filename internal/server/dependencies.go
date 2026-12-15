@@ -44,7 +44,9 @@ func (s *Server) dependencyReady(name string) bool {
 	return err == nil && l.Ready()
 }
 
-func (s *Server) dependencyStatus(name string) DependencyInstallation {
+// The last installation result can still say "ready" after a binary has
+// disappeared. Return the live probe separately for the health flags.
+func (s *Server) dependencyStatus(name string) (DependencyInstallation, bool) {
 	s.dependencyMu.Lock()
 	status := s.dependencies[name]
 	s.dependencyMu.Unlock()
@@ -52,18 +54,11 @@ func (s *Server) dependencyStatus(name string) DependencyInstallation {
 	if status.State == "" {
 		status.State = "idle"
 	}
-	if s.dependencyReady(name) {
+	ready := s.dependencyReady(name)
+	if ready {
 		status.State, status.Error = "ready", ""
 	}
-	return status
-}
-
-func (s *Server) dependencyStatuses() map[string]DependencyInstallation {
-	out := map[string]DependencyInstallation{"rg": s.dependencyStatus("rg")}
-	if runtime.GOOS != "darwin" {
-		out["vscode"] = s.dependencyStatus("vscode")
-	}
-	return out
+	return status, ready
 }
 
 func (s *Server) startDependency(name string) error {
@@ -142,7 +137,8 @@ func (s *Server) retryDependency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, s.dependencyStatus(name))
+	status, _ := s.dependencyStatus(name)
+	writeJSON(w, http.StatusAccepted, status)
 }
 
 // dependencyError keeps the download failure and points at the current proxy
@@ -158,8 +154,9 @@ func dependencyError(err error) string {
 }
 
 func (s *Server) dependencyUnavailable(w http.ResponseWriter, name string) {
+	status, _ := s.dependencyStatus(name)
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 		"error": "所需工具尚未就绪，正在读取安装状态", "dependency": name,
-		"installation": s.dependencyStatus(name),
+		"installation": status,
 	})
 }

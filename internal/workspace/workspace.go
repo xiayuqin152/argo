@@ -897,6 +897,20 @@ func (s *Store) get(id string, readOnly bool) (Workspace, error) {
 	return f.view(f.Workspaces[i], readOnly)
 }
 
+// WorkspaceName reads the saved name without resolving project roots or
+// loading task groups for a full workspace view.
+func (s *Store) WorkspaceName(id string) (string, error) {
+	f, err := s.projectSnapshot()
+	if err != nil {
+		return "", err
+	}
+	i := workspaceIndex(f.Workspaces, id)
+	if i < 0 {
+		return "", ErrNotFound
+	}
+	return f.Workspaces[i].Name, nil
+}
+
 // ProjectName returns the trimmed explicit project name for wsID in a single
 // store read, or "" when the workspace or project is absent.
 func (s *Store) ProjectName(wsID string) string {

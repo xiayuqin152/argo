@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -619,6 +620,7 @@ func (s *Server) request(req Request) Response {
 			}
 		}
 		s.mu.Unlock()
+		sortTerminals(terms)
 		list := make([]Info, len(terms))
 		if len(terms) == 1 {
 			list[0] = terms[0].info()
@@ -647,7 +649,6 @@ func (s *Server) request(req Request) Response {
 		}
 		// Close freezes the live manifest before hanging up children. A list
 		// racing that shutdown must not expose those hangups as CLI failures.
-		sortInfos(list)
 		return s.observationResponse(Response{OK: true, Terminals: list})
 	case "get":
 		t, err := s.lookup(req.ID)
@@ -743,12 +744,12 @@ func (s *Server) request(req Request) Response {
 	return errResponse(fmt.Errorf("unknown op %q", req.Op))
 }
 
-func sortInfos(list []Info) {
-	for i := 1; i < len(list); i++ {
-		for j := i; j > 0 && list[j].Created.Before(list[j-1].Created); j-- {
-			list[j], list[j-1] = list[j-1], list[j]
-		}
-	}
+// Created is immutable after publication. Sort the pointers before taking
+// snapshots so ordering never moves the much larger Info values.
+func sortTerminals(list []*terminal) {
+	slices.SortStableFunc(list, func(a, b *terminal) int {
+		return a.meta.Created.Compare(b.meta.Created)
+	})
 }
 
 func newTerminalID() string {
