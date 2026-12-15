@@ -26,6 +26,8 @@
 // 3000 transcripts are written before loomd starts (--sessions) to time the
 // history list, the full-text search and the startup warm-up.
 //
+// --session-mode opens a managed conversation and rolls a full page of
+// synthetic history forward. It includes the Chromium checks from --chrome.
 // --smoke is the 3-minute CI profile (8 terminals, 3 agents, 20 rounds, 64 MiB,
 // 300 transcripts, 5 s samples). Any option still overrides it.
 //
@@ -39,11 +41,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { CHAT_WINDOW } from '../js/agent-chat-model.js';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
 import { RawWebSocket } from './raw-ws.mjs';
 import { fakeCLI } from './e2e-args.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
-import { analyze, growing, table } from './soak-trend.mjs';
+import { analyze, growing, measureState, table } from './soak-trend.mjs';
 import { provideRipgrep, safePath } from './safe-path.mjs';
 
 const argv = process.argv.slice(2);
@@ -74,10 +77,12 @@ const cfg = {
   sessions: int('--sessions', SMOKE ? 300 : 3000),
   sample: int('--sample', SMOKE ? 5 : 30),
   viewers: int('--viewers', SMOKE ? 3 : 8),
-  chrome: has('--chrome'),
+  chrome: has('--chrome') || has('--session-mode'),
+  sessionMode: has('--session-mode'),
   keep: has('--keep'),
 };
 if (!cfg.bin) { console.error('需要 --bin <Argo 可执行文件>（先 go build -o /tmp/argo ./cmd/loomd；不要覆盖仓库根目录被跟踪的 Argo）'); process.exit(2); }
+if (cfg.sessionMode && cfg.agents === 0) throw new Error('--session-mode 至少需要一个 Agent');
 if (cfg.sample < 1 || cfg.duration < 1) throw new Error('sample 和 duration 必须大于 0');
 cfg.bin = fs.realpathSync(cfg.bin);
 if (cfg.chrome && !process.env.LOOM_CHROME) { console.error('--chrome 需要 LOOM_CHROME=<chrome-headless-shell>'); process.exit(2); }
@@ -131,17 +136,24 @@ echo "soak agent ready"
 ${loop}
 exec sleep 100000
 `);
-const steadyLoop = `i=0
+// Start with a full window in chat mode, so the baseline already includes
+// the live DOM. Nonpositive turns seed the same records without hooks.
+const steadyLoop = `i=${cfg.sessionMode ? -Math.ceil(CHAT_WINDOW / 3) : 0}
 while :; do
   i=$((i+1))
   rec user '{"role":"user","content":"turn '$i' please run the checks"}'
-  hook UserPromptSubmit ',"prompt":"turn '$i'"'
-  printf '\\033[36msoak agent turn %s: working\\033[0m\\n' "$i"
-  hook PreToolUse ',"tool_name":"Bash","tool_use_id":"tu'$i'","tool_input":{"command":"echo '$i'"}'
+  if [ "$i" -gt 0 ]; then
+    hook UserPromptSubmit ',"prompt":"turn '$i'"'
+    printf '\\033[36msoak agent turn %s: working\\033[0m\\n' "$i"
+    hook PreToolUse ',"tool_name":"Bash","tool_use_id":"tu'$i'","tool_input":{"command":"echo '$i'"}'
+  fi
   rec assistant '{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu'$i'","name":"Bash","input":{"command":"echo '$i'"}}]}'
-  sleep 1
-  hook PostToolUse ',"tool_name":"Bash","tool_use_id":"tu'$i'","tool_response":{"stdout":"'$i'"}'
+  if [ "$i" -gt 0 ]; then
+    sleep 1
+    hook PostToolUse ',"tool_name":"Bash","tool_use_id":"tu'$i'","tool_response":{"stdout":"'$i'"}'
+  fi
   rec assistant '{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"turn '$i' done"}]}'
+  [ "$i" -gt 0 ] || continue
   hook Stop ''
   sleep \${SOAK_PERIOD:-2}
 done`;
@@ -237,22 +249,21 @@ const rssKb = (pid) => {
   return m ? Number(m[1]) : NaN;
 };
 const fdCount = (pid) => { try { return fs.readdirSync(`/proc/${pid}/fd`).length; } catch { return NaN; } };
-function dirBytes(dir) {
-  let total = 0;
+function* fileSizes(dir) {
   const stack = [dir];
   while (stack.length) {
     const d = stack.pop();
     let entries;
-    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); }
+    catch (e) { if (e.code === 'ENOENT') continue; throw e; }
     for (const e of entries) {
       const p = path.join(d, e.name);
       try {
         if (e.isDirectory()) stack.push(p);
-        else if (e.isFile()) total += fs.statSync(p).size;
-      } catch { /* removed meanwhile */ }
+        else if (e.isFile()) yield [p.slice(dir.length + 1), fs.statSync(p).size];
+      } catch (e) { if (e.code !== 'ENOENT') throw e; }
     }
   }
-  return total;
 }
 function debugGet(sock, p) {
   return new Promise((resolve, reject) => {
@@ -378,7 +389,7 @@ class Viewer {
 
 // ---------------------------------------------------------------- sampling
 
-const COLUMNS = ['t', 'phase', 'loomd_rss_kb', 'ptyd_rss_kb', 'loomd_goroutines', 'ptyd_goroutines', 'loomd_fds', 'ptyd_fds', 'loomd_heap_inuse', 'ptyd_heap_inuse', 'loomd_gc', 'ptyd_gc', 'state_bytes', 'data_bytes', 'procs', 'terminals', 'agents', 'workspaces', 'js_heap', 'dom_nodes', 'js_listeners', 'viewer_bytes'];
+const COLUMNS = ['t', 'phase', 'loomd_rss_kb', 'ptyd_rss_kb', 'loomd_goroutines', 'ptyd_goroutines', 'loomd_fds', 'ptyd_fds', 'loomd_heap_inuse', 'ptyd_heap_inuse', 'loomd_gc', 'ptyd_gc', 'state_bytes', 'run_count', 'run_bytes', 'event_bytes', 'index_bytes', 'state_other_bytes', 'data_bytes', 'procs', 'terminals', 'agents', 'workspaces', 'js_heap', 'dom_nodes', 'js_listeners', 'viewer_bytes', 'page_streams', 'page_buffer_lines'];
 const rows = [];
 let phase = 'warm';
 let runStart = 0;
@@ -386,6 +397,22 @@ let wsId = null;
 let csvStarted = false;
 const csvPath = path.join(cfg.out, 'samples.csv');
 const num = (v) => (v == null || Number.isNaN(v) ? '' : v);
+
+const pageTerminals = () => page.evaluate(`(() => {
+  const pool = __loom.term.termPool;
+  let streams = 0, lines = 0;
+  for (const id of pool.live()) {
+    const p = pool.get(id);
+    if (p.sock?.open && !p.syncing) streams++;
+    if (p.term) lines += p.term.buffer.normal.length;
+  }
+  return { page_streams: streams, page_buffer_lines: lines };
+})()`);
+
+const chatWindow = id => page.evaluate(`(() => {
+  const chat = __loom.term.paneOf(${JSON.stringify(id)}).chat;
+  return chat?.active && { visible: chat.windowPage.visible.length, end: chat.windowPage.end };
+})()`);
 
 async function sample() {
   const row = { t: Math.round((now() - runStart) / 100) / 10, phase };
@@ -400,8 +427,9 @@ async function sample() {
       row[`${who}_rss_kb`] = rssKb(pids[who]);
     } catch (e) { problem(`${who} 诊断 socket 读取失败：${e.message}`); }
   }
-  row.state_bytes = dirBytes(stateDir);
-  row.data_bytes = dirBytes(path.join(DATA, 'loom'));
+  Object.assign(row, measureState(fileSizes(stateDir), launchedRuns, row.t, cfg.sessions));
+  row.data_bytes = 0;
+  for (const [, bytes] of fileSizes(path.join(DATA, 'loom'))) row.data_bytes += bytes;
   row.procs = runProcesses().length;
   try {
     const terms = await api('GET', '/api/terminals');
@@ -411,6 +439,7 @@ async function sample() {
   } catch (e) { problem(`计数请求失败：${e.message}`); }
   if (page) {
     try {
+      Object.assign(row, await pageTerminals());
       await page.send('HeapProfiler.collectGarbage');
       const m = Object.fromEntries((await page.send('Performance.getMetrics')).metrics.map((x) => [x.name, x.value]));
       row.js_heap = m.JSHeapUsedSize; row.dom_nodes = m.Nodes; row.js_listeners = m.JSEventListeners;
@@ -447,12 +476,23 @@ async function saveProfiles(tag) {
 const proj = repoA;
 const CTX = `root:${proj}`;
 let projectId = null;
+// Start the output terminals with a full default scrollback. Each live
+// xterm line retains a typed array. Comparing an empty grid with a full one
+// would count the configured scrollback as leaked panes after churn.
+const primeOutput = cfg.chrome ? `awk 'BEGIN {for(i=1;i<=5000;i++) print "scrollback", i}'; ` : '';
 const termScripts = [
   // chatty: ~10 colored lines/s, OSC title every 50 lines
   `i=0; while :; do i=$((i+1)); printf '\\033[3%dm soak chatty %d line of output for the scrollback buffer\\033[0m\\n' $((i%7)) $i; [ $((i%50)) = 0 ] && printf '\\033]0;soak chatty %d\\007' $i; sleep 0.1; done`,
   // slow: one line per second
   `i=0; while :; do i=$((i+1)); echo "soak slow $i $(date +%T)"; sleep 1; done`,
 ];
+
+const launchedRuns = new Map();
+async function startAgent(ws, profile) {
+  const a = await api('POST', '/api/agents', { ws, cwd: proj, profile, context: CTX, cols: profile === 'SoakAgent' ? 120 : 100, rows: 30 });
+  launchedRuns.set(a.agent.run, profile === 'SoakAgent');
+  return a;
+}
 
 async function startBaseLoad() {
   const ws = await createProjectFixture((p, b, m) => api(m, p, b), 'soak', [repoA, repoB]);
@@ -462,11 +502,11 @@ async function startBaseLoad() {
   for (let i = 0; i < cfg.terminals; i++) {
     const kind = i % 3;
     const body = { ws: wsId, cwd: proj, cols: 120, rows: 30, context: CTX, title: `soak-${kind}-${i}` };
-    if (kind < 2) body.command = ['sh', '-c', termScripts[kind]];
+    if (kind < 2) body.command = ['sh', '-c', primeOutput + termScripts[kind]];
     made.push(await api('POST', '/api/terminals', body));
   }
   const agents = [];
-  for (let i = 0; i < cfg.agents; i++) agents.push(await api('POST', '/api/agents', { ws: wsId, cwd: proj, profile: 'SoakAgent', context: CTX, cols: 120, rows: 30 }));
+  for (let i = 0; i < cfg.agents; i++) agents.push(await startAgent(wsId, 'SoakAgent'));
   const echo = await api('POST', '/api/terminals', { ws: wsId, cwd: proj, command: ['cat'], cols: 120, rows: 30, context: CTX, title: 'soak-echo' });
   log(`基础负载：${made.length} 个输出终端，${agents.length} 个 fake Agent，1 个回显终端`);
   // Viewers like the page: output terminals and the first agents, acknowledging.
@@ -506,7 +546,7 @@ async function churnTerminal(i) {
   await until(gone(t.id), `终端 ${t.id} 消失`, 15000);
 }
 async function churnAgent(i) {
-  const a = await api('POST', '/api/agents', { ws: wsId, cwd: proj, profile: 'SoakChurn', context: CTX, cols: 100, rows: 30 });
+  const a = await startAgent(wsId, 'SoakChurn');
   await until(async () => (await api('GET', `/api/agents/${a.agent.run}`)).run === a.agent.run, `Agent ${a.agent.run} 团队视图`, 15000);
   await api('GET', `/api/terminals/${a.id}`);
   if (i % 5 === 0) { const v = new Viewer(a.id); await v.opened; await sleep(150); v.close(); }
@@ -515,9 +555,8 @@ async function churnAgent(i) {
 }
 async function churnWorkspace(i) {
   const w = await api('POST', '/api/workspaces', { projectId, name: `churn-${i}` });
-  const ctx = `root:${proj}`;
-  const t = await api('POST', '/api/terminals', { ws: w.id, cwd: proj, command: ['sh', '-c', 'echo churn-workspace; exec sleep 600'], cols: 100, rows: 30, context: ctx });
-  const a = await api('POST', '/api/agents', { ws: w.id, cwd: proj, profile: 'SoakChurn', context: ctx, cols: 100, rows: 30 });
+  const t = await api('POST', '/api/terminals', { ws: w.id, cwd: proj, command: ['sh', '-c', 'echo churn-workspace; exec sleep 600'], cols: 100, rows: 30, context: CTX });
+  const a = await startAgent(w.id, 'SoakChurn');
   await api('GET', `/api/agents?ws=${w.id}`);
   await api('GET', `/api/terminals?ws=${w.id}`);
   if (i % 4 === 0) {
@@ -826,6 +865,15 @@ try {
     await until(() => page.evaluate(`document.documentElement.dataset.ready === '1'`), '页面就绪', 30000);
     await page.evaluate(`__loom.switchWorkspace(${JSON.stringify(wsId)})`);
     await until(() => page.evaluate(`__loom.app.wsId === ${JSON.stringify(wsId)}`), '切到压测工作区');
+    if (cfg.sessionMode) {
+      const key = JSON.stringify('terminal:' + load.agents[0].id);
+      await page.evaluate(`__loom.bus.emit('run', 'toggleWorkspaceMode')`);
+      await until(() => page.evaluate(`__loom.term.revealPane(${key}, {focus:true})`), '打开 Agent 会话');
+      perf.sessions.startup.chat = await until(async () => {
+        const window = await chatWindow(load.agents[0].id);
+        return window.visible === CHAT_WINDOW && window;
+      }, '会话模式载入整页记录', 30000);
+    }
     log('Chromium 页面已就绪');
   }
 
@@ -833,8 +881,22 @@ try {
     await pageLifecycle();
   } else {
   const D = cfg.duration * 1000;
-  const warmEnd = runStart + Math.max(cfg.sample * 4000, 0.08 * D);
-  const churnEnd = runStart + 0.6 * D;
+  // Visible output intentionally delays background connections. Compare two
+  // fully attached pools and keep the cost of filling the pool observable.
+  if (page) {
+    phase = 'startup';
+    await sample();
+    const limit = await page.evaluate('__loom.term.termPool.max');
+    const target = Math.min(limit, load.made.length + load.agents.length + 1);
+    await until(async () => (await pageTerminals()).page_streams === target, `等待 ${target} 路输出就绪`, 30000 + 2500 * target);
+    perf.sessions.startup.pageStreams = target;
+    perf.sessions.startup.streamsReadyMs = now() - runStart;
+    log(`页面 ${target} 路输出就绪，启动耗时 ${perf.sessions.startup.streamsReadyMs} ms`);
+    phase = 'warm';
+  }
+  const baselineAt = now();
+  const warmEnd = baselineAt + Math.max(cfg.sample * 4000, 0.08 * D);
+  const churnEnd = baselineAt + 0.6 * D;
   const sampler = sampleLoop();
 
   await measureSessions('warm');
@@ -854,7 +916,7 @@ try {
   if (cfg.floodMiB > 0) await flood(load.echo);
 
   phase = 'settle';
-  const settleEnd = Math.max(runStart + D, now() + 0.25 * D);
+  const settleEnd = Math.max(baselineAt + D, now() + 0.25 * D);
   log(`进入 settle，持续到 +${Math.round((settleEnd - now()) / 1000)} 秒`);
   // The history timing (rg children, a burst of allocations) runs at the middle
   // of the window so it cannot fall into the last third that is averaged.
@@ -864,6 +926,13 @@ try {
   if (page) {
     const long = await page.evaluate('window.__soakLong || []');
     perf.page = { longTasks: summarize(long), count: long.length };
+    if (cfg.sessionMode) {
+      const current = await chatWindow(load.agents[0].id);
+      perf.page.chat = current;
+      if (current.visible !== CHAT_WINDOW || current.end <= perf.sessions.startup.chat.end) {
+        problem(`会话未保持整页滚动更新：${JSON.stringify(current)}`);
+      }
+    }
     log(`页面长任务：${JSON.stringify(perf.page)}`);
     for (const width of [1280, 900]) {
       await page.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -874,6 +943,9 @@ try {
   sampling = false;
   await sampler;
   await sample();
+  if (page && rows.at(-1).page_streams !== perf.sessions.startup.pageStreams) {
+    problem(`稳态页面输出连接数变化：${perf.sessions.startup.pageStreams} → ${rows.at(-1).page_streams}`);
+  }
   await saveProfiles('end');
   }
 } catch (e) {
@@ -925,6 +997,10 @@ const summary = [
   '## 趋势判断（warm 基线 vs 稳态窗口）',
   '',
   table(results),
+  '',
+  '磁盘计入每个已启动会话的有限元数据、模拟 CLI 的事件以及用量索引。其余文件与超额部分接受增长检查。',
+  ...['warm', 'settle'].map(p => rows.findLast(r => r.phase === p)).filter(Boolean).map(r =>
+    `- ${r.phase} 末次采样共 ${r.state_bytes} B，${r.run_count} 个会话元数据 ${r.run_bytes} B，事件 ${r.event_bytes} B，索引 ${r.index_bytes} B，其他 ${r.state_other_bytes} B。`),
   '',
   grew.length ? `**增长的指标：${grew.map((r) => r.label).join('、')}**` : '没有指标在稳态窗口内增长。',
   '',
