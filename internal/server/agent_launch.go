@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -300,10 +301,15 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	if err := providers.CaptureLeadPrompt(&m); err != nil {
 		return ptyd.Info{}, err
 	}
+	// Pick the home and check inherited grants against the same environment
+	// that starts the CLI, before creating a run or promoting a pending one.
 	env, note := s.agentEnv(req.CWD)
 	m.NativeHome, _ = providers.EffectiveHome(p, env)
 	if (p.Engine == "claude" || p.Engine == "codex") && m.NativeHome == "" {
 		return ptyd.Info{}, providers.EffectiveHomeError(p, env)
+	}
+	if err := providers.CheckReadonlyLaunch(m, env); err != nil {
+		return ptyd.Info{}, fmt.Errorf("%w：%w", errInvalid, err)
 	}
 	if p.Engine == "claude" {
 		m.RootSessionID = store.UUID()

@@ -168,6 +168,8 @@ func TestRoleTable(t *testing.T) {
 	}
 }
 
+const wantReadonlyDenied = "Agent,Task,Edit,MultiEdit,Write,NotebookEdit"
+
 func TestAutonomyArgs(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -189,7 +191,7 @@ func TestAutonomyArgs(t *testing.T) {
 	}
 	got, err := AutonomyArgs("claude", AutonomyReadonly, false)
 	// BG78-01: readonly has no sub-agents either, so any task may start one.
-	if err != nil || len(got) != 6 || got[4] != "--disallowedTools" || got[5] != "Agent,Task,Edit,MultiEdit,Write,NotebookEdit" {
+	if err != nil || len(got) != 6 || got[4] != "--disallowedTools" || got[5] != wantReadonlyDenied {
 		t.Fatalf("claude readonly denied tools: %q %v", got, err)
 	}
 	if got[1] != "dontAsk" || got[2] != "--allowedTools" || !strings.Contains(got[3], "Read,") || !strings.Contains(got[3], "Bash(git diff:*)") || slices.ContainsFunc(strings.Split(got[3], ","), func(tool string) bool {
@@ -312,7 +314,7 @@ func TestRoleTaskOnClaudeReportsAndResumes(t *testing.T) {
 	}
 	for round := range 2 {
 		got := argList(t, rec, round)
-		if i := slices.Index(got, "--disallowedTools"); i < 0 || i+1 == len(got) || got[i+1] != "Agent,Task,Edit,MultiEdit,Write,NotebookEdit" {
+		if i := slices.Index(got, "--disallowedTools"); i < 0 || i+1 == len(got) || got[i+1] != wantReadonlyDenied {
 			t.Errorf("readonly round %d missing explicit write and delegation denies: %q", round, got)
 		}
 	}
@@ -328,6 +330,44 @@ func TestRoleTaskOnClaudeReportsAndResumes(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(mustTaskDir(t, again.ID), "prompt.md")); string(b) != "审一下 /tmp/export.diff" {
 		t.Fatalf("again prompt: %q", b)
+	}
+}
+
+func TestReadonlyRoleRefusesInheritedWriteTools(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	rec := filepath.Join(dir, "rec")
+	fakeCLI(t, filepath.Join(dir, "claude"), rec, jsonLines(t, claudeStream(reportBlock, false)...), "", "", 0)
+	writeRoles(t, []Role{{Name: "reviewer", CLI: "Claude Code", Autonomy: AutonomyReadonly}})
+	runner := testRunner(t, dir)
+	spec := TaskSpec{Role: "reviewer", Workdir: t.TempDir(), Prompt: "review"}
+	done := tasker{t}.await(StartTaskSpec(spec, runner))
+	if done.Status != TaskDone {
+		t.Fatalf("clean role: %+v", done)
+	}
+	// A runner still injects the selected home after its own environment
+	// changes. Check that home even if today's default is clean.
+	if err := os.MkdirAll(done.NativeHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(done.NativeHome, "settings.json"), []byte(`{"permissions":{"allow":["NotebookEdit"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	if _, err := recordedTaskProfile(done); !errors.Is(err, ErrNotReadonly) {
+		t.Fatalf("runner missed recorded home: %v", err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", done.NativeHome)
+	if _, err := SendTask(done.ID, "review again", runner); !errors.Is(err, ErrNotReadonly) {
+		t.Fatalf("resume with inherited writes: %v", err)
+	}
+	if _, err := StartTaskSpec(spec, runner); !errors.Is(err, ErrNotReadonly) {
+		t.Fatalf("start with inherited writes: %v", err)
+	}
+	if tasks, err := ListTasks(); err != nil || len(tasks) != 1 || tasks[0].ID != done.ID {
+		t.Fatalf("unexpected tasks after refusal: %+v, %v", tasks, err)
 	}
 }
 

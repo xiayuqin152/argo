@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -130,15 +131,16 @@ func TestLaunchArgsRecordedAutonomy(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	readonlyArgs := []string{"--permission-mode", "dontAsk", "--allowedTools", strings.Join(claudeReadonlyTools, ","), "--disallowedTools", "Agent,Task,Edit,MultiEdit,Write,NotebookEdit"}
+	readonly := []string{"--permission-mode", "dontAsk", "--allowedTools", strings.Join(claudeReadonlyTools, ","), "--disallowedTools", wantReadonlyDenied}
 	cases := []struct {
 		name   string
 		m      model.Manifest
 		want   []string
 		reject string
 	}{
-		{"claude-readonly", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly}, readonlyArgs, ""},
-		{"claude-readonly-resume", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly, Resume: true}, readonlyArgs, ""},
+		{"claude-readonly", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly}, readonly, ""},
+		{"claude-readonly-resume", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly, Resume: true}, readonly, ""},
+		{"claude-readonly-in-place-resume", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyReadonly, Resume: true, InPlace: true}, readonly, ""},
 		{"claude-shell-resume", model.Manifest{Profile: model.Profile{Engine: "claude", Command: "claude"}, Autonomy: AutonomyShell, Resume: true}, []string{"--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Write,Edit,Glob,Grep", "--disallowedTools", "Agent,Task"}, ""},
 		{"codex-workspace-resume", model.Manifest{Profile: model.Profile{Engine: "codex", Command: "codex"}, Autonomy: AutonomyWorkspace, Resume: true, RootSessionID: "s"}, []string{"-c", `sandbox_mode="workspace-write"`}, ""},
 		// The profile gained its own switches after the run was recorded.
@@ -155,14 +157,6 @@ func TestLaunchArgsRecordedAutonomy(t *testing.T) {
 			settingsDir := filepath.Join(c.m.CWD, ".claude")
 			settingsPath := filepath.Join(settingsDir, "settings.json")
 			const projectSettings = `{"permissions":{"allow":["Edit","Write(/fixture.txt)","MultiEdit","NotebookEdit","Agent","Task"]}}`
-			if claudeReadonly {
-				if err := os.Mkdir(settingsDir, 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(settingsPath, []byte(projectSettings), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
 			if err := store.Create(c.m); err != nil {
 				t.Fatal(err)
 			}
@@ -184,13 +178,27 @@ func TestLaunchArgsRecordedAutonomy(t *testing.T) {
 				t.Fatalf("lower level kept the bypass: %q", args)
 			}
 			if claudeReadonly {
-				perm := launchPermission(c.m)
+				launched := c.m
+				launched.InPlace = false // LaunchArgs builds a new launch, even for an adopted run.
+				perm := launchPermission(launched)
 				if perm.Level != PermissionReadonly || perm.From != "launch" || !slices.Equal(perm.Allowed, claudeReadonlyTools) {
 					t.Fatalf("permission = %+v, want readonly launch with the readonly tools", perm)
+				}
+				if err := os.Mkdir(settingsDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(settingsPath, []byte(projectSettings), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := LaunchArgs(c.m, "/example/argo"); !errors.Is(err, ErrNotReadonly) {
+					t.Fatalf("project grants accepted: %v", err)
 				}
 				b, err := os.ReadFile(settingsPath)
 				if err != nil || string(b) != projectSettings {
 					t.Fatalf("project settings = %q err=%v, want original settings", b, err)
+				}
+				if err := os.Remove(settingsPath); err != nil {
+					t.Fatal(err)
 				}
 			}
 			dir, _ := store.Dir(c.m.ID)
@@ -198,6 +206,18 @@ func TestLaunchArgsRecordedAutonomy(t *testing.T) {
 				b, err := os.ReadFile(filepath.Join(dir, "statusline-settings.json"))
 				if err != nil || strings.Contains(string(b), "skipDangerous") {
 					t.Fatalf("Argo settings without the bypass disclaimer skip: %s err=%v", b, err)
+				}
+			}
+			if c.m.Profile.Engine == "claude" && c.m.Autonomy == AutonomyReadonly {
+				// A previous permission display cannot authorize a later launch.
+				if v := LaunchPermission(c.m); v.Level != PermissionReadonly {
+					t.Fatalf("clean launch: %+v", v)
+				}
+				if err := os.WriteFile(filepath.Join(c.m.NativeHome, "settings.json"), []byte(`{"permissions":{"allow":["Edit"]}}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := LaunchArgs(c.m, "/example/argo"); !errors.Is(err, ErrNotReadonly) {
+					t.Fatalf("inherited writes accepted: %v", err)
 				}
 			}
 		})

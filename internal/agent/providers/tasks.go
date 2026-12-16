@@ -1172,7 +1172,10 @@ func checkTaskProfile(p model.Profile, cwd, autonomy string) error {
 	if err := ValidateWrapperAutonomy(p, cwd, autonomy, nil); err != nil {
 		return err
 	}
-	return validateTaskProfile(p, autonomy)
+	if err := validateTaskProfile(p, autonomy); err != nil {
+		return err
+	}
+	return CheckReadonlyLaunch(model.Manifest{Profile: p, CWD: cwd, Autonomy: autonomy})
 }
 
 // StartTaskSpec records a task and starts its runner in the background,

@@ -1161,7 +1161,11 @@ func recordedTaskProfile(t TaskMeta) (model.Profile, error) {
 	if err != nil {
 		return p, err
 	}
-	return p, checkTaskProfile(p, t.Workdir, t.Autonomy)
+	// Validate the recorded home used by the queued runner, even if the
+	// profile has since been configured to use another one.
+	launch := p
+	launch.NativeHome = taskInjectedHome(t)
+	return p, checkTaskProfile(launch, t.Workdir, t.Autonomy)
 }
 
 // Reject permission overrides rather than relying on native flag order. Model
