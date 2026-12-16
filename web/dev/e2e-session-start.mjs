@@ -85,7 +85,9 @@ try {
   await page.send('Input.insertText', { text: goal });
   await ev(`__loom.term.showContext(__loom.app.ui.ctx); 0`);
   ok(await ev(`document.activeElement === ${input} && ${input}.value === ${JSON.stringify(goal)}`), '同一上下文重绘保留输入和焦点');
-  await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
+  await ev(`localStorage.setItem('loom.agent.recent.' + __loom.activeHostID(), JSON.stringify(['unavailable', 'codex']));
+    document.querySelector('.sb-mode[aria-pressed=false]').click()`);
+  ok(await ev(`document.querySelector('.start-again')?.innerText.includes('Codex') && document.querySelector('.start-again').title.includes(${JSON.stringify(roots.api)})`), '只提供本机最近可用的 CLI，沿用当前目录');
   ok(await ev(`document.querySelector('.start-terminal.primary')?.checkVisibility() && !${input} && __loom.app.settings.workspaceMode === 'terminal'`), '终端模式保留一键启动终端');
   await shot('terminal-mode');
   await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
@@ -564,8 +566,17 @@ try {
   ok(await ev(`!${dialog}.value && !document.querySelector('.start-dialog .start-image') && calls === 2 && pastes === 2 && sent[1].images.length === 1`), '重试复用上传，跨工作区成功回执清空已消费的图文草稿');
   await ev(`screenshot(${dialog}); 0`);
   ok(await ev(`!document.querySelector('.start-dialog .start-submit').disabled && !${dialog}.value`), '纯图片也可以开始会话');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click();
-    __loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
+  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  await pick(b.id);
+  await until(`__loom.app.wsId === '${b.id}' && !!${input}`, '切回未启动的工作区');
+  await ev(`document.querySelector('.sb-mode[data-mode=terminal]').click(); 0`);
+  await until(`document.querySelector('.ctx-space:not([hidden]) .start-again')?.innerText.includes('Codex')`, '当前主机保留最近启动的 CLI');
+  await ev(`const again = document.querySelector('.ctx-space:not([hidden]) .start-again'); again.click(); again.click(); 0`);
+  await until(`!!window.finishPost && calls === 3`, '快速启动时拦截测试请求');
+  await ev(`window.finishPost(true); 0`);
+  await until(`sent.length === 3 && !!document.querySelector('.ctx-space:not([hidden]) .pane:not(.chat-active)')`, '从终端模式启动直接进入 CLI');
+  ok(await ev(`calls === 3 && sent[2].profile === 'codex' && sent[2].cwd === ${JSON.stringify(roots.tools)} && sent[2].ws === '${b.id}' && !sent[2].prompt && !sent[2].images`), '快速启动不携带聊天草稿，连点只投递一次');
+  await ev(`__loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
   ok(await ev(`(() => {
     const dialogs = [...document.querySelectorAll('.dialog')].filter(d => d.querySelector('h2')?.textContent === '需要访问口令');
     const body = dialogs[0]?.innerText;

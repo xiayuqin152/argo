@@ -4519,6 +4519,9 @@ export function initTerminals(area) {
     }
     if (changed && cur() && workspaceState === 'ready' && !T().tabs.length) renderEmpty(cur());
   });
+  bus.on('profiles', () => {
+    if (mode === 'terminal' && cur() && workspaceState === 'ready' && !T().tabs.length) renderEmpty(cur());
+  });
   tabsEl = h('div.tabs', { role: 'tablist', 'aria-label': '终端标签' });
   let fadeFrame = 0;
   tabsEl.addEventListener('scroll', () => {
@@ -5790,7 +5793,7 @@ function startForm(ctx, dialog = null) {
     },
   });
   const { name, sub } = contextLabel(app.ws, ctx);
-  const project = app.projects.find((p) => p.id === app.ws.projectId)?.name;
+  const project = startProjectName();
   const root = dirs.filter((p) => within(cwd, p)).sort((a, b) => b.length - a.length)[0];
   const directory = root ? basename(root) + cwd.slice(root.length) : cwd;
   const trail = [...new Set([project, app.ws.name, name, sub, directory].filter(Boolean))];
@@ -5816,24 +5819,57 @@ export function openSession() {
   return true;
 }
 
+function startProjectName() {
+  return app.projects.find(p => p.id === app.ws.projectId)?.name;
+}
+
+function terminalStart(ctx, cwd, profile) {
+  const focus = focusRef();
+  const { name, sub } = contextLabel(app.ws, ctx);
+  const context = [...new Set([startProjectName(), app.ws.name, sub].filter(part => part && part !== name))];
+  const primary = h('button.btn.primary.start-terminal', { type: 'button', title: `在 ${cwd} 新建终端`, onclick: () => newTerminal(cwd) },
+    icon('terminal'), '新建终端', h('kbd', shortcutOf('newTerminal')));
+  const launch = h('div.start-launch', primary);
+  if (profile) {
+    const label = cliLabel(profile.name);
+    const button = h('button.btn.start-again', {
+      type: 'button', title: `在 ${cwd} 启动 ${label} · ${levelOf('full').label}`,
+      onclick: async () => {
+        button.disabled = true;
+        const valid = () => button.isConnected && stillFocused(focus) && ctx === cur() && cwd === defaultRoot(ctx);
+        try {
+          await newAgent(profile.name, cwd, { ctx, valid, prompt: briefPrompt(taskBrief(app.ws, cwd)) });
+        } finally {
+          button.disabled = false;
+        }
+      },
+    }, cliLogo(profile.name, profile.engine), h('span', `打开 ${label}`));
+    launch.append(button);
+  }
+  return h('section.session-start.start-shell',
+    h('div.start-location', { title: cwd }, context.map(part => h('span', part))),
+    h('h2', { title: cwd }, name), launch);
+}
+
 function renderEmpty(ctx) {
   const s = space(ctx);
   const prev = s.el.querySelector(':scope > .ctx-empty');
   if (ctxUi(ctx).tabs.length || ctx !== cur()) { prev?.remove(); return; }
   const [closed] = groupClosed(readClosed());
   const terminalMode = app.settings.workspaceMode === 'terminal';
-  const signature = JSON.stringify([terminalMode, app.wsId, app.ws.name, ctx, defaultRoot(ctx), recentCLIs(), focusPaths(app.ws).length, closed?.id]);
+  const cwd = defaultRoot(ctx);
+  const recent = recentCLIs();
+  const profile = terminalMode && cwd && recent.length ? lastCLI(cachedProfiles() || [], recent) : null;
+  const signature = JSON.stringify([
+    terminalMode, activeHostID(), app.wsId, startProjectName(), app.ws.name, ctx, contextLabel(app.ws, ctx), cwd,
+    recent, profile?.name, profile?.engine, focusPaths(app.ws).length, closed?.id,
+  ]);
   if (prev?.dataset.signature === signature) return;
   const keepFocus = prev?.contains(document.activeElement);
   prev?.remove();
   const open = (title, run, command, cls = '') => h('button.btn.start-link' + cls, { type: 'button', title, onclick: run },
     title, command ? h('kbd', shortcutOf(command)) : null);
-  const form = terminalMode
-    ? h('section.session-start.start-shell', h('div.start-location', { title: defaultRoot(ctx) }, app.ws.name),
-      h('h2', contextLabel(app.ws, ctx).name),
-      h('button.btn.primary.start-terminal', { type: 'button', title: '新建终端', onclick: () => newTerminal() },
-        icon('terminal'), '新建终端', h('kbd', shortcutOf('newTerminal'))))
-    : startForm(ctx);
+  const form = terminalMode ? terminalStart(ctx, cwd, profile) : startForm(ctx);
   form.append(h('div.start-actions',
     terminalMode ? open('新会话', openSession, 'newSession') : open('新建终端', () => newTerminal(), 'newTerminal', '.start-terminal'),
     open('高级启动', (e) => openAddMenu(e.currentTarget, { agentsOnly: true }), 'newAgent'),

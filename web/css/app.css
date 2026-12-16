@@ -1405,11 +1405,21 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .session-start { width: min(100%, 702px); min-width: 0; text-align: left; container: start / inline-size; }
 .start-home .session-start { position: relative; margin: 12px 0 clamp(18px, 10vh, 116px); }
 .start-sail { position: absolute; right: 0; top: -72px; width: min(57%, 400px); height: 154px; background: url('/css/argo-horizon.svg') no-repeat center bottom / contain; pointer-events: none; }
-.start-shell { width: min(100%, 440px); text-align: center; }
-.start-shell .start-location, .start-shell .start-actions { justify-content: center; }
+.start-shell { width: min(100%, 510px); }
+.start-shell .start-location:empty { display: none; }
 .start-shell h2 { overflow-wrap: anywhere; }
-.start-shell .start-terminal { padding: 0 20px; min-height: 42px; border-radius: 14px; }
-.start-shell .start-terminal kbd { background: transparent; color: inherit; border: 0; box-shadow: none; }
+.start-shell h2::before { content: '›'; font-family: var(--font-mono); line-height: 1; margin-right: .42em; color: var(--argo-action); }
+.start-launch { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.start-launch .btn { padding: 0 18px; height: 42px; max-width: 100%; border-radius: 14px; font-size: var(--fs-lg); gap: 9px; }
+.start-launch .btn.primary { background: var(--argo-action); color: var(--argo-on-action); }
+.start-launch .btn.primary:hover { filter: brightness(1.07); }
+.start-launch .btn span { overflow: hidden; text-overflow: ellipsis; }
+.start-launch .logo, .start-launch .i { width: 17px; height: 17px; }
+.start-launch kbd { background: transparent; padding: 0; color: inherit; border: 0; box-shadow: none; opacity: .78; }
+@container start (max-width: 355px) {
+  .start-launch .btn { height: 38px; padding: 0 12px; gap: 7px; }
+  .start-launch kbd { display: none; }
+}
 .start-location { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-md); margin-bottom: 12px; }
 .start-location span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .start-location span + span::before { content: '/'; opacity: .6; padding-right: 10px; }
