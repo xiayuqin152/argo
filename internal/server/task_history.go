@@ -19,23 +19,25 @@ import (
 // History is an explicit, paged metadata read. Never load transcripts, compute
 // worktree distances or reschedule old tasks just to browse previous rounds.
 type taskHistoryRow struct {
-	ID           string    `json:"id"`
-	TaskID       string    `json:"taskID"`
-	Name         string    `json:"name"`
-	Team         string    `json:"team,omitempty"`
-	Run          string    `json:"run,omitempty"`
-	ParentTaskID *string   `json:"parentTaskId"`
-	Depth        *int      `json:"depth"`
-	CLI          string    `json:"cli"`
-	Model        string    `json:"model,omitempty"`
-	State        string    `json:"state"`
-	Outcome      string    `json:"outcome,omitempty"`
-	Created      time.Time `json:"created"`
-	Round        int       `json:"round"`
-	Rounds       int       `json:"rounds"`
-	Summary      string    `json:"summary,omitempty"`
-	AutoPending  bool      `json:"autoPending,omitempty"`
-	AutoNext     string    `json:"autoNext,omitempty"`
+	ID           string     `json:"id"`
+	TaskID       string     `json:"taskID"`
+	Name         string     `json:"name"`
+	Team         string     `json:"team,omitempty"`
+	Run          string     `json:"run,omitempty"`
+	ParentTaskID *string    `json:"parentTaskId"`
+	Depth        *int       `json:"depth"`
+	CLI          string     `json:"cli"`
+	Model        string     `json:"model,omitempty"`
+	State        string     `json:"state"`
+	Outcome      string     `json:"outcome,omitempty"`
+	Created      time.Time  `json:"created"`
+	Started      *time.Time `json:"started,omitempty"`
+	Finished     *time.Time `json:"finished,omitempty"`
+	Round        int        `json:"round"`
+	Rounds       int        `json:"rounds"`
+	Summary      string     `json:"summary,omitempty"`
+	AutoPending  bool       `json:"autoPending,omitempty"`
+	AutoNext     string     `json:"autoNext,omitempty"`
 }
 
 type taskHistoryPage struct {
@@ -43,6 +45,7 @@ type taskHistoryPage struct {
 	Total           int              `json:"total"`
 	Next            string           `json:"next,omitempty"`
 	Unreadable      int              `json:"unreadable"`
+	ScopeRun        string           `json:"scopeRun,omitempty"`
 	ScopeIncomplete bool             `json:"scopeIncomplete,omitempty"`
 }
 
@@ -130,7 +133,7 @@ func taskHistory(ctx context.Context, w http.ResponseWriter, params url.Values, 
 	slices.SortFunc(ordered, func(a, b *providers.TaskMeta) int {
 		return providers.CompareTaskRounds(b.Created, b.ID, a.Created, a.ID)
 	})
-	page := taskHistoryPage{Rows: []taskHistoryRow{}, Unreadable: unreadable, ScopeIncomplete: locations.scopeIncomplete}
+	page := taskHistoryPage{Rows: []taskHistoryRow{}, Unreadable: unreadable, ScopeRun: params.Get("teamRun"), ScopeIncomplete: locations.scopeIncomplete}
 	seen := make(map[string]int)
 	// Copied workspaces can share task IDs across servers.
 	query := url.Values{
@@ -196,7 +199,7 @@ func taskHistory(ctx context.Context, w http.ResponseWriter, params url.Values, 
 		}
 		page.Rows = append(page.Rows, taskHistoryRow{
 			ID: t.ID, TaskID: id, Name: t.Name, Team: t.Team, Run: t.Run, CLI: t.CLI, Model: t.Model, State: t.Status, Outcome: t.Outcome, Created: t.Created,
-			ParentTaskID: t.ParentTaskID, Depth: t.Level,
+			ParentTaskID: t.ParentTaskID, Depth: t.Level, Started: t.Started, Finished: t.Finished,
 			Round: round, Rounds: counts[id], Summary: model.OneLine(reportSearchSnippet(summary, at)), AutoNext: t.AutoNext, AutoPending: t.AutoPending,
 		})
 		next = len(remaining)

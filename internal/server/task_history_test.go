@@ -26,6 +26,7 @@ func checkTaskLists(t *testing.T, s *Server, query string, want ...string) {
 		var page struct {
 			Tasks, Rows []taskRow
 			Total, More int
+			ScopeRun    string
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &page); w.Code != 200 || err != nil {
 			t.Fatalf("query %s: %d %s", query+suffix, w.Code, w.Body)
@@ -33,6 +34,10 @@ func checkTaskLists(t *testing.T, s *Server, query string, want ...string) {
 		rows := page.Tasks
 		if suffix != "" {
 			rows = page.Rows
+			params, err := url.ParseQuery("ws=" + query)
+			if err != nil || page.ScopeRun != params.Get("teamRun") {
+				t.Fatalf("history team scope %q for %q, error: %v", page.ScopeRun, query, err)
+			}
 		}
 		var ids []string
 		for _, row := range rows {
