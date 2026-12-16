@@ -5120,7 +5120,10 @@ export class AgentChat {
       if (!wanted(e.dataTransfer)) return;
       e.preventDefault(); e.stopPropagation(); this.composer.classList.remove('drop-target');
       if (this.refuseModelAttachment()) return;
-      if (isRemoteDrag(e.dataTransfer.types) || readRemoteDrag((k) => e.dataTransfer.getData(k))) { this.notice.textContent = '聊天暂不支持跨主机路径拖拽；请上传本地文件，或先传到当前主机'; return; }
+      // The Mac shell also attaches a transfer offer to a same-host drag.
+      // Keep a local path as a draft reference without copying the file.
+      const offer = readRemoteDrag(k => e.dataTransfer.getData(k));
+      if ((offer || isRemoteDrag(e.dataTransfer.types)) && offer?.host !== this.p.hostID) { this.notice.textContent = '聊天暂不支持跨主机路径拖拽；请上传本地文件，或先传到当前主机'; return; }
       if (e.dataTransfer.files.length) this.addFiles([...e.dataTransfer.files]);
       else {
         const paths = vscodePaths((k) => e.dataTransfer.getData(k), e.dataTransfer.types).filter(safeForTerminal);

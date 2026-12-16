@@ -26,6 +26,9 @@ export function h(sel, attrs, ...kids) {
     for (const k in attrs) {
       if (!Object.hasOwn(attrs, k)) continue;
       const v = attrs[k];
+      // draggable is enumerated. An empty attribute uses the default
+      // (off for file rows and on for images), reversing both intentions.
+      if (k === 'draggable' && typeof v === 'boolean') { el.draggable = v; continue; }
       if (v === undefined || v === null || v === false) continue;
       if (k === 'key') el._key = String(v);
       else if (k.startsWith('on') && typeof v === 'function') listen(el, k.slice(2).toLowerCase(), v);

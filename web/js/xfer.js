@@ -15,9 +15,9 @@ const downloads = new Map(); // fileDownload id → resolve
 export function decorateDrag(e) {
   if (!e.isTrusted || !e.dataTransfer) return;
   const dt = e.dataTransfer;
-  const el = e.target?.closest?.('[data-loom-path]');
+  const el = e.target?.closest?.('[data-loom-path], .files-row[data-path], .files-hit[data-path]');
   const term = e.target?.closest?.('[data-loom-terminal], .pane[data-term]');
-  let paths = el ? [el.dataset.loomPath] : vscodePaths((k) => dt.getData(k), dt.types);
+  let paths = el ? [el.dataset.loomPath || el.dataset.path] : vscodePaths((k) => dt.getData(k), dt.types);
   // A selected absolute path in terminal output can be dragged too. The
   // daemon, not the selected text, decides whether a temp path is authorized.
   if (!paths.length && term) {
@@ -119,7 +119,7 @@ const ask = (msg) => new Promise((resolve) => {
 export const pastedPathInfo = (path, hostID = activeHostID()) => ask({ type: 'pastedPath', hostID, path });
 export const uploadPastedPath = (path, hostID = activeHostID()) => ask({ type: 'pastedPathUpload', hostID, path });
 
-// Called by the shell's all-frame dragstart script for embedded VS Code.
+// Native windows use the same offer as a drag inside the file panel.
 window.loomFileTransfer = { decorateDrag, receive };
 document.addEventListener('dragstart', decorateDrag, true);
 window.addEventListener('beforeunload', () => {
