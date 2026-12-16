@@ -696,14 +696,30 @@ func TestAgentEventsDoNotRepeatAnUnchangedRevision(t *testing.T) {
 	if first.Run != term.Agent.Run || first.Revision == "" {
 		t.Fatalf("initial event: %+v", first)
 	}
-	// The snapshot already carried this exact state; publishing it again is
-	// the duplicate the poll produced under load.
+	// The wire does not carry the launch. A poll for the same launch
+	// must not repeat the snapshot, even if it races with subscription.
+	m, err := e.s.agents.manifest(first.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.launch = launchOf(m)
 	e.s.agents.publish(first)
 	changed := agentEvent{Run: first.Run, WS: first.WS, Revision: "next-revision", State: "working"}
+	changed.launch = first.launch
 	e.s.agents.publish(changed)
+	changed.launch = agentLaunch{} // expected wire value
 	var got agentEvent
 	readJSON(t, events, &got)
 	if got != changed {
 		t.Fatalf("next event repeated the unchanged revision: %+v (first %+v)", got, first)
+	}
+	// The new process may start with the same visible revision.
+	relaunched := changed
+	relaunched.launch = agentLaunch{id: "another-launch", engine: first.launch.engine}
+	e.s.agents.publish(relaunched)
+	var next agentEvent
+	readJSON(t, events, &next)
+	if next != changed {
+		t.Fatalf("relaunch lost its first event: %+v", next)
 	}
 }
