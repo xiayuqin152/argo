@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -31,9 +30,9 @@ type ProfileInfo struct {
 // Catalog is the detected agent CLIs with ~/.config/loom/config.json applied
 // on top (api.md v1.21). A configured profile whose command is a detected CLI
 // (same name or same file) renames, re-engines, hides or adds arguments to
-// it; any other configured profile is added. Configured profiles come first,
-// in their order, then the remaining detected ones. Source says how it was
-// found: path, wrapper, alias, usage or config.
+// it. Unmatched hide overrides wait for discovery. Configured profiles come
+// first, in their order, then the remaining detected ones. Source says how
+// it was found: path, wrapper, alias, usage or config.
 func Catalog() ([]ProfileInfo, error) {
 	return catalog(DetectedCLIs)
 }
@@ -81,6 +80,11 @@ func catalog(detect func() []CLI) ([]ProfileInfo, error) {
 			continue
 		}
 		if p.Name == "" || p.Engine == "" {
+			// A hide override has no CLI of its own. Leave it on disk until
+			// discovery finishes or the command is installed again.
+			if p.Hidden {
+				continue
+			}
 			return nil, fmt.Errorf("profile %q is not a detected CLI, so it requires name and engine", p.Command)
 		}
 		info := ProfileInfo{Profile: p, Source: "config"}
@@ -181,9 +185,9 @@ func configuredProfiles() ([]model.Profile, error) {
 		profileClearConfiguredCache(path)
 		return nil, nil
 	}
-	now := time.Now()
-	if statErr == nil && profileConfigStable(info, now) {
-		stamp := taskFileStamp(info)
+	var stamp string
+	if statErr == nil && profileConfigStable(info, time.Now()) {
+		stamp = taskFileStamp(info)
 		configuredProfilesCache.RLock()
 		if configuredProfilesCache.path == path && configuredProfilesCache.stamp == stamp {
 			cloned := cloneProfiles(configuredProfilesCache.profiles)
@@ -191,31 +195,18 @@ func configuredProfiles() ([]model.Profile, error) {
 			return cloned, nil
 		}
 		configuredProfilesCache.RUnlock()
-	} else {
-		profileClearConfiguredCache(path)
 	}
 
-	f, err := os.Open(path)
-	if os.IsNotExist(err) {
-		profileClearConfiguredCache(path)
-		return nil, nil
-	}
-	if err != nil {
+	// Use config.json's empty-file and version rules without migrating on read.
+	doc, err := configfile.Kind.LoadReadOnly(path)
+	if err != nil || doc.Data == nil {
 		profileClearConfiguredCache(path)
 		return nil, err
-	}
-	fdInfo, fdStatErr := f.Stat()
-	fdNow := time.Now()
-	b, readErr := io.ReadAll(f)
-	f.Close()
-	if readErr != nil {
-		profileClearConfiguredCache(path)
-		return nil, readErr
 	}
 	var cfg struct {
 		Profiles []model.Profile `json:"profiles"`
 	}
-	if err := json.Unmarshal(b, &cfg); err != nil {
+	if err := json.Unmarshal(doc.Data, &cfg); err != nil {
 		profileClearConfiguredCache(path)
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -223,8 +214,12 @@ func configuredProfiles() ([]model.Profile, error) {
 		profileClearConfiguredCache(path)
 		return nil, err
 	}
-	if fdStatErr == nil && profileConfigStable(fdInfo, fdNow) {
-		stamp := taskFileStamp(fdInfo)
+	// LoadReadOnly opens by name. Only cache a file stable across that read.
+	if stamp == "" {
+		profileClearConfiguredCache(path)
+		return cfg.Profiles, nil
+	}
+	if current, err := os.Stat(path); err == nil && taskFileStamp(current) == stamp {
 		configuredProfilesCache.Lock()
 		configuredProfilesCache.path = path
 		configuredProfilesCache.stamp = stamp
@@ -471,34 +466,21 @@ func invalidProfile(format string, args ...any) error {
 // The file is rewritten atomically under the shared config.json lock.
 func EditProfile(action, command string, patch ProfileEdit) error {
 	command = strings.TrimSpace(command)
-	if command == "" {
-		return invalidProfile("profile requires a command")
+	if err := validateProfiles([]model.Profile{{Command: command}}); err != nil {
+		return invalidProfile("%v", err)
 	}
-	return editProfiles(func(list []model.Profile, index int) ([]model.Profile, error) {
-		switch action {
-		case "hide":
-			if index < 0 {
-				list = append(list, model.Profile{Command: command, Hidden: true})
-			} else {
-				list[index].Hidden = true
-			}
-		case "show":
-			if index < 0 {
-				return nil, configfile.ErrNoChange
-			}
-			list[index].Hidden = false
-			if emptyEntry(list[index]) {
-				list = append(list[:index], list[index+1:]...)
-			}
-		case "add", "set":
+	switch action {
+	case "hide", "show":
+		return setProfileHidden(command, action == "hide")
+	case "add", "set":
+		return editProfiles(func(list []model.Profile, index int) ([]model.Profile, error) {
 			if action == "add" && (patch.Name == nil || *patch.Name == "" || patch.Engine == nil || *patch.Engine == "") {
 				return nil, invalidProfile("手动添加需要 name 和 engine")
 			}
 			if action == "set" && patch.Name == nil && patch.Engine == nil && patch.Args == nil {
 				return nil, invalidProfile("set 需要 name、engine 或 args")
 			}
-			detected := DetectedCLIs()
-			isDetected := matchCLI(detected, make([]bool, len(detected)), command) >= 0
+			isDetected := matchCLI(DetectedCLIs(), nil, command) >= 0
 			if action == "set" && index < 0 && !isDetected {
 				return nil, invalidProfile("没有命令为 %q 的 Agent CLI；用 worker add 添加", command)
 			}
@@ -518,17 +500,110 @@ func EditProfile(action, command string, patch ProfileEdit) error {
 			if !isDetected && (list[index].Name == "" || list[index].Engine == "") {
 				return nil, invalidProfile("未检测到的 CLI 需要 name 和 engine")
 			}
-		default:
-			return nil, invalidProfile("未知操作 %q", action)
+			return list, nil
+		}, command)
+	default:
+		return invalidProfile("未知操作 %q", action)
+	}
+}
+
+// setProfileHidden only changes hidden. Keep extension fields on this entry
+// and every other profile, including fields this version does not understand.
+func setProfileHidden(command string, hidden bool) error {
+	// The first detector read may be empty. Finish any pending pass outside
+	// the config lock before deciding that the command is unknown.
+	detected := DetectedCLIs()
+	target := matchCLI(detected, nil, command)
+	if target < 0 {
+		WaitDetectedCLIs()
+		detected = cachedDetectedCLIs()
+		target = matchCLI(detected, nil, command)
+	}
+	return updateProfileJSON(command, func(list []model.Profile, index int, raw json.RawMessage) (json.RawMessage, error) {
+		if err := validateProfiles(list); err != nil {
+			return nil, err
 		}
-		return list, nil
-	}, command)
+		// Catalog returns the detected command even when the override uses
+		// its absolute path or another symlink to the same executable.
+		if index < 0 && target >= 0 {
+			index = slices.IndexFunc(list, func(p model.Profile) bool {
+				return matchCLI(detected, nil, p.Command) == target
+			})
+		}
+		wasHidden := index >= 0 && list[index].Hidden
+		if wasHidden == hidden {
+			return nil, configfile.ErrNoChange
+		}
+		if index < 0 && target < 0 {
+			return nil, invalidProfile("没有命令为 %q 的 Agent CLI；请重新检测或用 worker add 添加", command)
+		}
+		var entries []map[string]json.RawMessage
+		if raw != nil {
+			if err := json.Unmarshal(raw, &entries); err != nil {
+				return nil, err
+			}
+		}
+		if index < 0 {
+			name, err := json.Marshal(command)
+			if err != nil {
+				return nil, err
+			}
+			index = len(entries)
+			entries = append(entries, map[string]json.RawMessage{"command": name})
+		}
+		entry := entries[index]
+		for key := range entry {
+			if strings.EqualFold(key, "hidden") {
+				delete(entry, key)
+			}
+		}
+		if hidden {
+			entry["hidden"] = json.RawMessage("true")
+		} else {
+			p := list[index]
+			p.Hidden = false
+			if emptyEntry(p) && !hasProfileExtensions(entry) {
+				entries = slices.Delete(entries, index, index+1)
+			} else if (p.Name == "" || p.Engine == "") && target < 0 {
+				return nil, invalidProfile("未检测到 %q；请重新检测或补全 name 和 engine 后再显示", command)
+			}
+		}
+		return json.Marshal(entries)
+	})
+}
+
+// Old hide-only entries can include zero values. A field unknown to this
+// version is still user data, even when every known field is empty.
+func hasProfileExtensions(entry map[string]json.RawMessage) bool {
+	for key := range entry {
+		switch strings.ToLower(key) {
+		case "command", "name", "engine", "args", "models", "fallback_models", "alias", "native_home", "path":
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // editProfiles rewrites the profiles array of config.json atomically under
 // the shared lock: edit gets the list and the index of command's entry (-1
 // without one) and returns the new list.
 func editProfiles(edit func(list []model.Profile, index int) ([]model.Profile, error), command string) error {
+	return updateProfileJSON(command, func(list []model.Profile, index int, _ json.RawMessage) (json.RawMessage, error) {
+		list, err := edit(list, index)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateProfiles(list); err != nil {
+			return nil, invalidProfile("%v", err)
+		}
+		return json.Marshal(list)
+	})
+}
+
+// updateProfileJSON supplies the current profiles and the command's index
+// under the shared config lock. Visibility edits also need the original JSON.
+func updateProfileJSON(command string, edit func([]model.Profile, int, json.RawMessage) (json.RawMessage, error)) error {
 	if command == "" {
 		return fmt.Errorf("profile requires a command")
 	}
@@ -550,14 +625,7 @@ func editProfiles(edit func(list []model.Profile, index int) ([]model.Profile, e
 				break
 			}
 		}
-		list, err := edit(list, index)
-		if err != nil {
-			return err
-		}
-		if err := validateProfiles(list); err != nil {
-			return invalidProfile("%v", err)
-		}
-		raw, err := json.Marshal(list)
+		raw, err := edit(list, index, cfg["profiles"])
 		if err != nil {
 			return err
 		}
@@ -629,12 +697,13 @@ func profileIndex(list []model.Profile, p model.Profile) int {
 }
 
 // matchCLI finds the unused detected CLI a configured command names: its
-// file name, its path, or a path resolving to the same file.
+// file name, its path, or a path resolving to the same file. A nil used
+// slice searches all entries.
 func matchCLI(detected []CLI, used []bool, command string) int {
 	direct := -1
 	hasEarlierReal := false
 	for i, d := range detected {
-		if used[i] {
+		if used != nil && used[i] {
 			continue
 		}
 		if d.Command == command || d.Path == command {
@@ -658,7 +727,7 @@ func matchCLI(detected []CLI, used []bool, command string) int {
 	if path, err := resolveCommand(command); err == nil {
 		if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
 			for i := 0; i < limit; i++ {
-				if !used[i] && detected[i].real == real {
+				if (used == nil || !used[i]) && detected[i].real == real {
 					return i
 				}
 			}
