@@ -48,9 +48,12 @@ func emptyTreeOID(ctx context.Context, repo string) (string, error) {
 	return gitLine(ctx, repo, "hash-object", "-t", "tree", "--stdin")
 }
 
-func isEmptyTree(ctx context.Context, repo, ref string) bool {
-	oid, err := emptyTreeOID(ctx, repo)
-	return err == nil && oid == ref
+// A shallow boundary can also hide the parent from git log. In the raw
+// commit only a root has an author line immediately after the tree line.
+func isRootCommit(ctx context.Context, repo, sha string) bool {
+	header, err := gitLimited(ctx, repo, 128, "cat-file", "commit", sha)
+	_, rest, _ := bytes.Cut(header, []byte{'\n'})
+	return err == nil && bytes.HasPrefix(rest, []byte("author "))
 }
 
 // literalPaths makes every pathspec a literal path: Agent-changed file names

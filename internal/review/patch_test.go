@@ -204,6 +204,40 @@ func TestPreviewComparedVersions(t *testing.T) {
 	}
 }
 
+func TestPreviewCommitNotice(t *testing.T) {
+	e := newRootEnv(t)
+	empty := run(t, e.pack, "hash-object", "-t", "tree", "--stdin")
+	root := run(t, e.pack, "rev-parse", "HEAD")
+	write(t, filepath.Join(e.pack, "src/app.go"), "package changed\n")
+	run(t, e.pack, "commit", "-qam", "second")
+	child := run(t, e.pack, "rev-parse", "HEAD")
+
+	// Commit notices use the same <sha>^ → <sha> request even for the first commit.
+	for _, tc := range []struct{ sha, base, files, patch string }{
+		{root, empty, "A README.md,A src/app.go", "@@ -0,0 +1,3 @@\n+package app\n"},
+		{root[:8], empty, "A README.md,A src/app.go", "+func A() {}\n"},
+		{child, root, "M src/app.go", "+package changed\n"},
+	} {
+		params := []string{"kind", KindRefs, "base", tc.sha + "^", "head", tc.sha}
+		query := q(append([]string{"ws", e.ws.ID, "repo", e.pack}, params...)...)
+		var got filesResponse
+		code := e.do(t, "GET", "/api/review/files?"+query, nil, &got)
+		if code != 200 || got.Compare.Base != tc.base || strings.Join(statusList(got.Files), ",") != tc.files {
+			t.Fatalf("commit notice %s: HTTP %d, base %q, files %v", tc.sha, code, got.Compare.Base, got.Files)
+		}
+		f := got.Files[len(got.Files)-1]
+		if got := e.preview(t, f.Path, f.Status, params...); !strings.Contains(got.Patch, tc.patch) {
+			t.Errorf("commit notice %s: %q", tc.sha, got.Patch)
+		}
+	}
+	// A shallow boundary has a parent even though Git cannot resolve <sha>^.
+	write(t, filepath.Join(e.pack, ".git/shallow"), child+"\n")
+	query := q("ws", e.ws.ID, "repo", e.pack, "kind", KindRefs, "base", child+"^", "head", child)
+	if code := e.do(t, "GET", "/api/review/files?"+query, nil, nil); code != 400 {
+		t.Errorf("shallow commit returned HTTP %d", code)
+	}
+}
+
 func TestPreviewLimit(t *testing.T) {
 	e := newRootEnv(t)
 	long := strings.Repeat("文", maxPatchBytes/3+1)

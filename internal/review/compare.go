@@ -189,17 +189,24 @@ func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktre
 		if s.Base == "" || s.Head == "" {
 			return c, invalid("需要 base 和 head")
 		}
-		baseSha, err := commitOf(ctx, repo, s.Base)
-		// FT80-01: 「审阅这个提交」 of a root commit compares it with the empty
-		// tree, which has no merge base with anything.
-		rootBase := err != nil && c.Kind == KindRefs && isEmptyTree(ctx, repo, s.Base)
-		if rootBase {
-			baseSha, err = s.Base, nil
-		}
+		headSha, err := commitOf(ctx, repo, s.Head)
 		if err != nil {
 			return c, err
 		}
-		headSha, err := commitOf(ctx, repo, s.Head)
+		baseSha, err := commitOf(ctx, repo, s.Base)
+		rootBase := false
+		if err != nil && c.Kind == KindRefs {
+			// Commit links supply the empty tree for a root commit. Commit
+			// notices always request <sha>^, even for the first commit.
+			empty, treeErr := emptyTreeOID(ctx, repo)
+			if treeErr != nil {
+				return c, treeErr
+			}
+			notice := s.Base == s.Head+"^" && len(s.Head) >= 7 && strings.HasPrefix(headSha, s.Head)
+			if s.Base == empty || notice && isRootCommit(ctx, repo, headSha) {
+				baseSha, rootBase, err = empty, true, nil
+			}
+		}
 		if err != nil {
 			return c, err
 		}
