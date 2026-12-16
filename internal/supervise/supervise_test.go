@@ -19,6 +19,8 @@ import (
 
 	"loom/internal/install"
 	"loom/internal/logrotate"
+	"loom/internal/statefile"
+	"loom/internal/statefile/statefiletest"
 )
 
 // TestHelperServe is the fake serve: the supervisor runs this test binary.
@@ -520,6 +522,11 @@ func TestUpgradeToCrashingBinaryRollsBack(t *testing.T) {
 	testUpgradeRollback(t, `echo "new argo: bad config" >&2; exit 1`, 0)
 }
 
+// A clean exit before the first health check still fails startup.
+func TestUpgradeCleanExitBeforeHealthRollsBack(t *testing.T) {
+	testUpgradeRollback(t, "exit 0", 0)
+}
+
 // Stage C while A is healthy. The helper exits 75 once the handover is ready.
 func (f *fixture) stageUpgrade(l install.Layout, body string) string {
 	t := f.t
@@ -646,25 +653,89 @@ func TestStagedRollback(t *testing.T) {
 	}
 }
 
+var rollbackConfig = statefile.Register(statefile.Kind{
+	Name: "rollback-test", Label: "test config", Class: "test", Root: statefile.ConfigRoot,
+	Glob: "config.json", Current: 9, Legacy: 3, Text: statefile.NoText,
+})
+
+// C migrates the config immediately and saves one more file on TERM. A
+// stop before readiness must leave the installation B usable, without a
+// restart of A or a failure record for C.
 func TestCancelStagedRollback(t *testing.T) {
-	for _, name := range []string{"intact", "chmod"} {
+	const original, migrated = `{"version":3}`, `{"version":9}`
+	for _, name := range []string{"intact", "chmod", "probe failed", "superseded", "healthy"} {
 		t.Run(name, func(t *testing.T) {
 			f, l, b := newStagedFixture(t, false)
-			c := f.stageUpgrade(l, "#!/bin/sh\n: > \"$FAKE_DIR/starting\"\nexec sleep 30\n")
+			d := statefile.Dirs{Config: filepath.Join(f.dir, "config"), State: filepath.Dir(f.state)}
+			config := filepath.Join(d.Config, rollbackConfig.Glob)
+			statefiletest.Write(t, config, []byte(original))
+			statefiletest.Write(t, filepath.Join(d.Config, "untouched"), []byte("old"))
+			if _, err := statefile.TakeSnapshot(d, statefile.ReasonPreUpgrade, "A", false); err != nil {
+				t.Fatal(err)
+			}
+			f.o.Backup = map[string]string{"config": d.Config}
+			prepare := name == "intact" || name == "probe failed"
+			f.o.BeforeRollback = func(prev string, image os.FileInfo) (string, error) {
+				if !prepare {
+					t.Errorf("unexpected state restore for %s", prev)
+				}
+				if prev != b || CheckRollbackBinary(prev, image) != nil {
+					return "", fmt.Errorf("preparing %s, want %s", prev, b)
+				}
+				if name == "probe failed" {
+					return "", errors.New("probe failed")
+				}
+				_, failed, err := statefile.PutBack(d, nil)
+				if len(failed) != 0 {
+					t.Errorf("put back: %v", failed)
+				}
+				return "", err
+			}
+			marker := "starting"
+			if name == "healthy" {
+				marker = "health-$$"
+			}
+			// Both writes retain the original mtime.
+			c := f.stageUpgrade(l, `#!/bin/sh
+set -e
+cd "$FAKE_DIR/config"
+touch -r config.json ../stamp
+printf '%s' '`+migrated+`' > config.json
+touch -r ../stamp config.json
+trap 'cp -p config.json new; exit 0' TERM
+: > "../`+marker+`"
+while :; do sleep 0.02; done
+`)
 			f.waitFor("C started", 5*time.Second, func() bool {
+				if name == "healthy" {
+					return len(f.events(t)) == 2
+				}
 				_, err := os.Stat(filepath.Join(f.dir, "starting"))
 				return err == nil
 			})
-			want := b
-			if name == "chmod" {
+			want, wantState, reason := b, migrated, ""
+			switch name {
+			case "intact":
+				wantState = original
+			case "chmod":
 				if err := os.Chmod(b, 0600); err != nil {
 					t.Fatal(err)
 				}
+				want, reason = c, "不可执行"
+			case "probe failed":
+				want, reason = c, "probe failed"
+			case "superseded":
+				want = filepath.Join(f.dir, "later")
+				writeScript(t, want, "exit 0")
+				if _, err := l.Switch(want); err != nil {
+					t.Fatal(err)
+				}
+			case "healthy":
 				want = c
 			}
 			err := f.stop()
-			if want == c {
-				if err == nil || !strings.Contains(err.Error(), "取消升级时恢复链接失败") || !strings.Contains(err.Error(), "不可执行") {
+			if reason != "" {
+				if err == nil || !strings.Contains(err.Error(), "取消升级时恢复链接失败") || !strings.Contains(err.Error(), reason) {
 					t.Errorf("cancel: %v", err)
 				}
 			} else if err != nil {
@@ -672,6 +743,27 @@ func TestCancelStagedRollback(t *testing.T) {
 			}
 			if target, err := os.Readlink(l.Link); err != nil || target != want {
 				t.Errorf("link after cancel: got %q, want %q, err=%v", target, want, err)
+			}
+			if got := string(statefiletest.Read(t, config)); got != wantState {
+				t.Errorf("config = %s, want %s", got, wantState)
+			}
+			if len(mustReadRollbacks(t, f.state)) != 0 || len(f.starts()) != 1 {
+				t.Error("stop counted as a failed upgrade or restarted A")
+			}
+			files, err := filepath.Glob(filepath.Join(f.state, "rollback-backups", "*", "config", "*"))
+			if !prepare {
+				if err != nil || len(files) != 0 {
+					t.Errorf("unexpected rollback backup: %v, %v", files, err)
+				}
+				return
+			}
+			if err != nil || len(files) != 2 || filepath.Base(files[0]) != rollbackConfig.Glob || filepath.Base(files[1]) != "new" {
+				t.Fatalf("unexpected rollback backup: %v, %v", files, err)
+			}
+			for _, file := range files {
+				if got := string(statefiletest.Read(t, file)); got != migrated {
+					t.Errorf("backup %s = %s, want %s", file, got, migrated)
+				}
 			}
 		})
 	}

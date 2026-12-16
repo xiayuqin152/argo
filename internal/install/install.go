@@ -279,8 +279,9 @@ func (t RollbackTarget) Check() error {
 }
 
 // RestoreLink undoes our switch only if a later install has not superseded it.
-// The comparison and rename share the store lock with InstallChecked.
-func (l Layout) RestoreLink(failed string, previous RollbackTarget) (bool, error) {
+// The optional state restore runs between the ownership check and rename,
+// under the same store lock as InstallChecked. It must not start an install.
+func (l Layout) RestoreLink(failed string, previous RollbackTarget, prepare func() error) (bool, error) {
 	unlock, err := l.lockStore()
 	if err != nil {
 		return false, err
@@ -295,6 +296,15 @@ func (l Layout) RestoreLink(failed string, previous RollbackTarget) (bool, error
 	}
 	if err := previous.Check(); err != nil {
 		return false, err
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return false, err
+		}
+		// Probing and restoring state can outlive the previous executable.
+		if err := previous.Check(); err != nil {
+			return false, err
+		}
 	}
 	err = symlinkAtomic(previous.Path, l.Link)
 	return err == nil, err

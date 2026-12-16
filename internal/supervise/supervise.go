@@ -14,23 +14,28 @@ package supervise
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"loom/internal/install"
 	"loom/internal/logrotate"
+	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/statefile"
 )
@@ -119,7 +124,7 @@ type Options struct {
 	Args     []string // serve's arguments, e.g. serve --port N --token-file F
 	Env      []string // serve's environment (default os.Environ())
 	Dir      string
-	StateDir string // upgrade.json and events.jsonl
+	StateDir string // <state>/supervise, containing upgrade.json and events.jsonl
 	// Link is the loomd link an upgrade switched (~/.local/bin/loomd); a
 	// rollback points it back at the previous binary.
 	Link string
@@ -140,9 +145,9 @@ type Options struct {
 	// Preflight admits the binary of an upgrade handover (D68) with the
 	// confirmation code serve recorded; an error keeps the current binary.
 	Preflight func(exe, confirm string) error
-	// BeforeRollback makes the state readable by prev before a rollback
-	// starts it again (BG53-01), after the new binary's files were copied
-	// aside. An error aborts rollback before publishing the link.
+	// BeforeRollback makes the state readable by the next executable after
+	// the candidate's writes are backed up. On cancellation this is the old
+	// installation. An error aborts rollback before publishing the link.
 	BeforeRollback func(prev string, image os.FileInfo) (string, error)
 	// Report gives serve the status; Notify shows an alert on the Mac.
 	// Both run only while serve is healthy and may fail (no page open).
@@ -272,7 +277,9 @@ func ReadEvents(stateDir string, n int) ([]Event, error) {
 type supervisor struct {
 	o Options
 
-	upgradeAt time.Time        // when the running upgrade switched binaries (Run only)
+	upgradeAt    time.Time              // cut-off for pre-upgrade snapshots
+	upgradeFiles map[string]backupStamp // retained through the upgrade watch
+
 	procStart func(int) string // optional test hook; defaults to procid.Start
 	procAlive func(int) bool   // optional test hook; defaults to defaultProcAlive
 
@@ -286,9 +293,9 @@ type supervisor struct {
 	flushCtx context.Context
 }
 
-// Run supervises serve until ctx ends (then it stops serve and returns
-// nil). Startup fails after StartAttempts unanswered starts. A refused
-// handover also stops supervision if the original executable is gone.
+// Run supervises serve until ctx ends, then stops serve and undoes any
+// unconfirmed staged switch. Startup fails after StartAttempts unanswered
+// starts. A refused handover also stops supervision if the original is gone.
 func Run(ctx context.Context, o Options) error {
 	if o.Exe == "" || len(o.Args) == 0 || o.StateDir == "" || o.Log == nil || o.Health == nil {
 		return errors.New("supervise: Exe, Args, StateDir, Log and Health are required")
@@ -340,6 +347,10 @@ func Run(ctx context.Context, o Options) error {
 		// and backoff. Keep its startup limit until a child answers, even
 		// if the original watch has expired by then.
 		inWatch := r.at.Before(watchUntil)
+		if m == modeWatch && !inWatch && !r.healthLost {
+			// Restarts can keep missing readiness past the watch deadline.
+			s.upgradeFiles = nil
+		}
 		if r.healthy {
 			everHealthy = true
 			m = modeNormal
@@ -381,7 +392,7 @@ func Run(ctx context.Context, o Options) error {
 				}
 				s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("升级到 %s，%s 内健康检查不通过、或通过后 %s 内退出 %d 次或连续 %d 次健康检查失败将回滚", u.Exe, o.UpgradeGrace, o.UpgradeWatch, UpgradeCrashes, upgradeHealthFailures), Exe: u.Exe, PID: r.pid})
 				exe, prev, m, backoff, watchUntil = u.Exe, previous, modeUpgrade, o.BackoffMin, time.Time{}
-				s.upgradeAt = time.Now()
+				s.beginUpgrade()
 				continue
 			}
 		}
@@ -400,6 +411,7 @@ func Run(ctx context.Context, o Options) error {
 		if rollback {
 			watchUntil = time.Time{}
 			old, err := s.rollback(exe, prev, r)
+			s.upgradeFiles = nil
 			if err == nil {
 				exe, m, backoff = old, modeNormal, o.BackoffMin
 				if !everHealthy {
@@ -427,7 +439,7 @@ func Run(ctx context.Context, o Options) error {
 		backoff = min(backoff*2, o.BackoffMax)
 	}
 	if m == modeUpgrade && prev.link.Path != "" {
-		if _, err := s.restoreLink(exe, prev.link); err != nil {
+		if err := s.cancelUpgrade(exe, prev.link); err != nil {
 			return fmt.Errorf("取消升级时恢复链接失败：%w", err)
 		}
 	}
@@ -685,7 +697,13 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode, watchUnti
 			r.timeout = !r.healthy
 			s.logf("serve %d %s，结束它", pid, r.describe())
 			return finish(at, s.stop(cmd, done))
-		case since := <-healthLost:
+		case since, ok := <-healthLost:
+			healthLost = nil
+			if !ok {
+				// A healthy child may outlive the watch indefinitely.
+				s.upgradeFiles = nil
+				continue
+			}
 			// Both a handover and a clean shutdown close the listener first.
 			// Charge time spent probing since the first failure to the drain.
 			cancelChild()
@@ -738,6 +756,7 @@ func (s *supervisor) probeChild(ctx context.Context, pid int, m mode, until time
 			}
 			select {
 			case healthy <- until:
+				defer close(lost) // the watch ends only after readiness
 			case <-ctx.Done():
 				return
 			}
@@ -796,8 +815,7 @@ type previousBinary struct {
 	link       install.RollbackTarget // the installation may differ from the running image
 }
 
-// CheckRollbackBinary verifies that path still names the executable we
-// started. An installation link may now point to a different build.
+// CheckRollbackBinary verifies that path still names the captured executable.
 func CheckRollbackBinary(path string, image os.FileInfo) error {
 	return (install.RollbackTarget{Path: path, Image: image}).Check()
 }
@@ -824,12 +842,9 @@ func (p previousBinary) executable(failed string) (install.RollbackTarget, error
 	return old, nil
 }
 
-// Check the target and prepare its state before publishing a rollback.
-func (s *supervisor) rollback(failed string, previous previousBinary, r result) (string, error) {
-	prev, err := previous.executable(failed)
-	if err != nil {
-		return "", err
-	}
+// The candidate has stopped. Preserve its writes before restoring files
+// the next executable cannot read.
+func (s *supervisor) prepareRollback(prev install.RollbackTarget) (string, error) {
 	note := s.backupNewState()
 	if s.o.BeforeRollback != nil {
 		state, err := s.o.BeforeRollback(prev.Path, prev.Image)
@@ -837,6 +852,35 @@ func (s *supervisor) rollback(failed string, previous previousBinary, r result) 
 			return "", fmt.Errorf("%w%s", err, note)
 		}
 		note += state
+	}
+	return note, nil
+}
+
+// A stop before readiness restores the installation without restarting
+// serve or recording a failed build. A later install owns its own state.
+func (s *supervisor) cancelUpgrade(failed string, prev install.RollbackTarget) error {
+	layout, err := s.installLayout()
+	if err != nil {
+		return err
+	}
+	_, err = layout.RestoreLink(failed, prev, func() error {
+		note, err := s.prepareRollback(prev)
+		if note != "" {
+			s.logf("取消升级%s", note)
+		}
+		return err
+	})
+	return err
+}
+
+func (s *supervisor) rollback(failed string, previous previousBinary, r result) (string, error) {
+	prev, err := previous.executable(failed)
+	if err != nil {
+		return "", err
+	}
+	note, err := s.prepareRollback(prev)
+	if err != nil {
+		return "", err
 	}
 	if err := recordRolledBack(s.o.StateDir, failed, r.describe()); err != nil {
 		s.logf("记录已回滚的版本失败：%v", err)
@@ -850,21 +894,17 @@ func (s *supervisor) rollback(failed string, previous previousBinary, r result) 
 	return prev.Path, nil
 }
 
-func (s *supervisor) restoreLink(failed string, prev install.RollbackTarget) (bool, error) {
-	layout, err := s.installLayout()
-	if err != nil {
-		return false, err
-	}
-	return layout.RestoreLink(failed, prev)
-}
-
 // A newer install or the user may already have moved the link.
 func (s *supervisor) restoreLinkNote(failed string, prev install.RollbackTarget) string {
 	link := s.o.Link
 	if link == "" {
 		return ""
 	}
-	changed, err := s.restoreLink(failed, prev)
+	layout, err := s.installLayout()
+	var changed bool
+	if err == nil {
+		changed, err = layout.RestoreLink(failed, prev, nil)
+	}
 	if err != nil {
 		return fmt.Sprintf("；切回 %s 失败：%v", link, err)
 	}
@@ -874,18 +914,29 @@ func (s *supervisor) restoreLinkNote(failed string, prev install.RollbackTarget)
 	return ""
 }
 
-// backupNewState copies the files under o.Backup that changed since the
-// upgrade switched binaries (what the new one wrote) to
-// StateDir/rollback-backups/<time>/<root>/, before the previous binary
-// rewrites them without the fields it does not know, and keeps the newest
-// BackupKeep sets. A file that cannot be copied is named, not fatal: the
-// rollback goes on. It returns the note for the rollback message.
-func (s *supervisor) backupNewState() string {
-	if len(s.o.Backup) == 0 || s.upgradeAt.IsZero() {
-		return ""
+// A new file can have an mtime earlier than the switch. Compare files
+// across the handover instead of comparing filesystem and wall clocks.
+type backupStamp struct {
+	dev, ino           uint64
+	size, mtime, ctime int64
+}
+
+func (s *supervisor) beginUpgrade() {
+	if len(s.o.Backup) == 0 {
+		return
 	}
-	base := filepath.Join(s.o.StateDir, "rollback-backups")
-	dest := filepath.Join(base, time.Now().UTC().Format("20060102T150405.000000000Z"))
+	s.upgradeAt = time.Now()
+	s.upgradeFiles = make(map[string]backupStamp)
+	errs := s.walkBackupFiles(func(_, rel string, stamp backupStamp) error {
+		s.upgradeFiles[rel] = stamp
+		return nil
+	})
+	if len(errs) > 0 {
+		s.logf("升级前未能检查的文件将在回滚时一并备份：%s", strings.Join(errs, "；"))
+	}
+}
+
+func (s *supervisor) walkBackupFiles(visit func(path, rel string, stamp backupStamp) error) []string {
 	own, _ := filepath.EvalSymlinks(s.o.StateDir)
 	skip := map[string]bool{}
 	for _, dir := range s.o.Skip {
@@ -899,14 +950,8 @@ func (s *supervisor) backupNewState() string {
 			logs[real] = true
 		}
 	}
-	n := 0
 	var errs []string
-	names := make([]string, 0, len(s.o.Backup))
-	for name := range s.o.Backup {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(s.o.Backup)) {
 		root, err := filepath.EvalSymlinks(s.o.Backup[name])
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -924,23 +969,82 @@ func (s *supervisor) backupNewState() string {
 			case !d.Type().IsRegular() || logs[p]:
 				return nil
 			}
-			info, err := d.Info()
-			if err != nil {
-				errs = append(errs, err.Error())
+			var st unix.Stat_t
+			if err := unix.Lstat(p, &st); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", p, err))
 				return nil
 			}
-			if info.ModTime().Before(s.upgradeAt) || info.Mode().Perm()&0111 != 0 {
+			if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0111 != 0 {
 				return nil
 			}
+			stamp := backupStamp{uint64(st.Dev), uint64(st.Ino), st.Size, st.Mtim.Nano(), st.Ctim.Nano()}
 			rel, _ := filepath.Rel(root, p)
-			if err := copyFile(p, filepath.Join(dest, name, rel)); err != nil {
+			if err := visit(p, filepath.Join(name, rel), stamp); err != nil {
 				errs = append(errs, err.Error())
-				return nil
 			}
-			n++
 			return nil
 		})
 	}
+	return errs
+}
+
+// An in-place migration can preserve every timestamp and the size. For
+// registered state use the digest already captured by upgrade preflight.
+func (s *supervisor) preUpgradeHashes() map[string]string {
+	root := cmp.Or(s.o.Backup["state"], filepath.Dir(s.o.StateDir))
+	snaps, err := statefile.Snapshots(statefile.Dirs{State: root})
+	if err != nil {
+		s.logf("读取升级前快照失败：%v", err)
+		return nil
+	}
+	for _, snap := range snaps {
+		if snap.Reason == statefile.ReasonPreUpgrade && !snap.Created.After(s.upgradeAt) {
+			hashes := make(map[string]string, len(snap.Files))
+			for _, f := range snap.Files {
+				hashes[filepath.Join(string(f.Root), f.Rel)] = f.SHA256
+			}
+			return hashes
+		}
+	}
+	return nil
+}
+
+// Keep the newest BackupKeep sets. Report individual copy failures in
+// the rollback note and continue with the other files.
+func (s *supervisor) backupNewState() string {
+	if s.upgradeFiles == nil {
+		return ""
+	}
+	base := filepath.Join(s.o.StateDir, "rollback-backups")
+	dest := filepath.Join(base, time.Now().UTC().Format("20060102T150405.000000000Z"))
+	hashes := s.preUpgradeHashes()
+	n := 0
+	errs := s.walkBackupFiles(func(path, rel string, stamp backupStamp) error {
+		old, existed := s.upgradeFiles[rel]
+		sameStamp := existed && old == stamp
+		if sameStamp && hashes[rel] == "" {
+			return nil
+		}
+		in, err := paths.OpenRegular(path, os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		if sameStamp {
+			h := sha256.New()
+			if _, err := io.Copy(h, io.NewSectionReader(in, 0, stamp.size)); err != nil {
+				return err
+			}
+			if fmt.Sprintf("%x", h.Sum(nil)) == hashes[rel] {
+				return nil
+			}
+		}
+		if err := copyFile(in, filepath.Join(dest, rel)); err != nil {
+			return err
+		}
+		n++
+		return nil
+	})
 	if entries, err := os.ReadDir(base); err == nil {
 		for _, e := range entries[:max(len(entries)-BackupKeep, 0)] {
 			os.RemoveAll(filepath.Join(base, e.Name()))
@@ -956,12 +1060,7 @@ func (s *supervisor) backupNewState() string {
 	return note
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
+func copyFile(in *os.File, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}
