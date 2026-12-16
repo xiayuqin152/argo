@@ -23,6 +23,29 @@ func downloadURL(ws, path, terminal string) string {
 	return "/api/download?" + url.Values{"ws": {ws}, "path": {path}, "terminal": {terminal}}.Encode()
 }
 
+func TestDownloadReplacedInSameSecond(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "报告 + 结果.html")
+	const current = "<p>new</p>"
+	write(t, path, current)
+	stamp := time.Unix(1700000000, 500000000).UTC()
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	// A previous version from the same second had this HTTP date.
+	for _, header := range []string{"If-Modified-Since", "If-Range"} {
+		w := e.do("GET", downloadURL(ws, path, ""), nil, bearer, func(r *http.Request) {
+			r.Header.Set(header, stamp.Format(http.TimeFormat))
+			if header == "If-Range" {
+				r.Header.Set("Range", "bytes=4-")
+			}
+		})
+		if w.Code != http.StatusOK || w.Body.String() != current {
+			t.Errorf("%s: got %d %q, want the full replacement", header, w.Code, w.Body)
+		}
+	}
+}
+
 func TestDownloadBinaryAttachmentsAndHTTPBoundary(t *testing.T) {
 	if isolate(t) {
 		return
