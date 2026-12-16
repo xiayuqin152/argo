@@ -510,9 +510,17 @@ try {
   await shot('batch-progress');
   await size(760, 720);
   await theme('light');
-  await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+  // WPE supports keyboard input; only Chromium can switch pointer type at runtime.
+  const keyboard = process.env.LOOM_E2E_ENGINE === 'webkit';
+  if (!keyboard) await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
   await ev(`document.documentElement.style.setProperty('--fs-reading','21px');0`);
-  const touchSummary = async () => {
+  const toggleSummary = async () => {
+    if (keyboard) {
+      await ev(`${inlineTeam}.querySelector(':scope > summary').focus()`);
+      ok(await ev(`document.activeElement === ${inlineTeam}.querySelector(':scope > summary')`), '键盘可选中协作进度');
+      for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, code: 'Space', key: ' ', windowsVirtualKeyCode: 32 });
+      return;
+    }
     const hit = await ev(`(() => {
       const summary = ${inlineTeam}.querySelector(':scope > summary');
       summary.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -523,15 +531,15 @@ try {
     await page.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: hit.x, y: hit.y }] });
     await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   };
-  await until(`matchMedia('(pointer: coarse)').matches && ${inlineTeam}.checkVisibility()`, '启用触摸模拟');
-  await touchSummary();
-  await until(`!${inlineTeam}.open`, '触摸收起进度');
+  if (!keyboard) await until(`matchMedia('(pointer: coarse)').matches && ${inlineTeam}.checkVisibility()`, '启用触摸模拟');
+  await toggleSummary();
+  await until(`!${inlineTeam}.open`, '收起进度');
   ok(await ev(`${inlineTeam}.scrollWidth <= ${inlineTeam}.clientWidth && ${inlineTeam}.innerText.includes('2/8 完成')`), '窄窗大字号仍能阅读任务进度');
   await sleep(270);
-  await shot('batch-touch');
-  await touchSummary();
-  await until(`${inlineTeam}.open && ${inlineTeam}.querySelector('.delegate-extra').checkVisibility()`, '触摸展开任务');
-  await page.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await shot(keyboard ? 'batch-keyboard' : 'batch-touch');
+  await toggleSummary();
+  await until(`${inlineTeam}.open && ${inlineTeam}.querySelector('.delegate-extra').checkVisibility()`, '展开任务');
+  if (!keyboard) await page.send('Emulation.setTouchEmulationEnabled', { enabled: false });
   await ev(`document.documentElement.style.removeProperty('--fs-reading');0`);
   await size(1440, 900);
   await theme('dark');

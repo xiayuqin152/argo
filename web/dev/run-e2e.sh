@@ -715,6 +715,7 @@ run_script() {
   log="$LOGDIR/${name%.mjs}-${index}.log"
   start=$(date +%s%N)
   (
+    export LOOM_E2E_ENGINE="$ENGINE"
     [[ "$ENGINE" == webkit ]] && export LOOM_CHROME="$run_home/bin/webkit-e2e"
     export HOME="$run_home"
     export XDG_CONFIG_HOME="$run_home/.config"

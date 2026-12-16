@@ -162,7 +162,7 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
     './ui.js': { dialogOpen: () => false, consumeDialogShortcut: () => false },
     './util.js': null,
   };
-  const real = new Set(['team.js', 'polling.js', 'termsrch.js', 'termsrch-model.js', 'termsrch-addon.js', 'termsrch-client.js', 'termsrch-reader.js', 'ime.js', 'commands.js', 'keylabel.js', 'shortcuts-model.js', 'terminal-themes.js', 'terminal-theme-data.js'].map(file => root + file));
+  const real = new Set(['team.js', 'polling.js', 'termsrch.js', 'termsrch-model.js', 'dependency-error.js', 'termsrch-addon.js', 'termsrch-client.js', 'termsrch-reader.js', 'ime.js', 'commands.js', 'keylabel.js', 'shortcuts-model.js', 'terminal-themes.js', 'terminal-theme-data.js'].map(file => root + file));
   for (const file of ['addon-search.mjs', 'deferred-reflow.mjs']) real.add(fileURLToPath(new URL('../../vendor/xterm/' + file, import.meta.url)));
   const modules = new Map();
   const texts = [source, ...await Promise.all(['termsrch.js', 'commands.js'].map(f => fs.readFile(root + f, 'utf8')))];
