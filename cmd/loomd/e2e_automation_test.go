@@ -206,16 +206,19 @@ func TestE2ECrossReviewWritesFindingsAndCapsTaskChains(t *testing.T) {
 		t.Helper()
 		hand := "/api/automation/notices/" + n.ID + "/handoff"
 		if !reviewNoticeDOM(t, e, step) { // no browser here: the same POST the page sends
-			if c := e.api(http.MethodPost, hand, nil, nil); c != http.StatusOK {
-				t.Fatalf("handoff: %d", c)
+			var handed automation.Notice
+			if c := e.api(http.MethodPost, hand, nil, &handed); c != http.StatusOK || handed.ID != n.ID || handed.Review == nil || handed.Review.HandedAt == nil {
+				t.Fatalf("round %d first handoff: %d %+v", n.Review.Round, c, handed)
 			}
 		}
+		t.Logf("round %d duplicate handoff for %s, expecting 409", n.Review.Round, n.ID)
 		if c := e.api(http.MethodPost, hand, nil, nil); c != http.StatusConflict {
-			t.Fatalf("second handoff: %d", c)
+			t.Fatalf("round %d duplicate handoff: %d", n.Review.Round, c)
 		}
+		send := "argo task send " + strings.TrimPrefix(n.Review.Member, "task:") + " -t"
 		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 			typed, _ := os.ReadFile(filepath.Join(rec, "lead-input"))
-			if strings.Contains(string(typed), want) && strings.Contains(string(typed), "argo task send ") && strings.Contains(string(typed), "[P1] calc.go:3") {
+			if strings.Contains(string(typed), want) && strings.Contains(string(typed), send) && strings.Contains(string(typed), "[P1] calc.go:3") {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -246,6 +249,9 @@ func TestE2ECrossReviewWritesFindingsAndCapsTaskChains(t *testing.T) {
 			if round.Level == "error" || time.Now().After(deadline) {
 				t.Fatalf("round 2 record: %+v", state.Notices)
 			}
+		}
+		if r := round.Review; i == 0 && (r.Chain != "task:"+coder || r.Member != "task:"+next || r.HandedAt != nil) {
+			t.Fatalf("round 2 before handoff: %+v", r)
 		}
 	}
 	time.Sleep(2 * time.Second)
