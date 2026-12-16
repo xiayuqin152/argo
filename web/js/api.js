@@ -626,10 +626,9 @@ export function createApi(hostClient) {
   saveMarkdownContent: (ws, path, text, revision) => req('PUT', `/api/files/content?${qs({ ws, path })}`, { text }, { headers: { 'If-Match': revision } }),
   fileTree: (ws, path, signal) => req('GET', `/api/files/tree?${qs({ ws, path })}`, undefined, { signal }),
   fileSearch: (ws, path, q, mode, signal) => req('GET', `/api/files/search?${qs({ ws, path, q, mode })}`, undefined, { signal }),
-  // ⌘P: the bounded file list of one root, ranked in the page. refresh skips
-  // loomd's 30 s list cache (an Agent may have created files since).
-  fileQuickList: (ws, path, { refresh = false, signal } = {}) =>
-    req('GET', `/api/files/search?${qs({ ws, path, mode: 'quick', refresh: refresh ? 1 : undefined })}`, undefined, { signal, ...SLOW_READ }),
+  // Refresh bypasses the directory cache. An unchanged listing still costs no response body.
+  fileQuickList: (ws, path, { refresh = false, signal, conditional } = {}) =>
+    req('GET', `/api/files/search?${qs({ ws, path, mode: 'quick', refresh: refresh ? 1 : undefined })}`, undefined, { signal, conditional, ...SLOW_READ }),
   // TM-14: several paths in one request → {items: [{path, dir, size, mtime} | null]} in order
   // FT124-03: which parts of terminal lines internal/redact masks (UTF-16 ranges per line).
   redactSpans: (lines) => req('POST', '/api/redact/spans', { lines }, { quiet: true }),

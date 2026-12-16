@@ -342,3 +342,21 @@ test('the file tree remembers each task’s checkout without changing its launch
   f.explorer.renderFiles();
   assert.equal(select.value, b);
 });
+
+test('multi-repository file scopes stay distinct and do not change the terminal launch root', async () => {
+  const f = await fixture();
+  const paths = ['/src/one/worktrees/fix', '/src/two/worktrees/fix', '/a/copy', '/b/copy'];
+  f.app.ws.roots = paths.map((path, i) => ({ path, worktree: i < 2 ? 'fix' : '', name: ['one · fix', 'two · fix', 'copy', 'copy'][i] }));
+  f.app.ws.tasks = [{ name: 'fix', roots: paths }];
+  f.app.ui.ctx = 'task:fix';
+  const saved = f.app.ui.contexts['task:fix'] = { lastRoot: paths[1] };
+  f.explorer.renderFiles();
+  const select = f.root.querySelector('.files-root');
+  assert.deepEqual(Array.from(select.querySelectorAll('option'), option => option.textContent), ['one', 'two', 'a/copy', 'b/copy']);
+  assert.equal(select.value, paths[1]);
+  select.value = paths[2];
+  select.fire('change');
+  f.explorer.renderFiles();
+  assert.equal(select.value, paths[2]);
+  assert.deepEqual(saved, { lastRoot: paths[1], filesRoot: paths[2] });
+});

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -192,12 +194,19 @@ func (s *Server) fileSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-	var out explorerResult
 	if mode == "quick" {
-		out, err = s.quickFileList(ctx, ws, root, st, q.Get("refresh") == "1")
-	} else {
-		out, err = searchWorkspaceFiles(ctx, ws, root, query, mode)
+		list, err := s.quickFileList(ctx, ws, root, st, q.Get("refresh") == "1")
+		if r.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeConditionalJSONBytes(w, r, list.body, list.etag)
+		return
 	}
+	out, err := searchWorkspaceFiles(ctx, ws, root, query, mode)
 	if r.Context().Err() != nil {
 		return
 	}
@@ -262,37 +271,44 @@ type quickListCache struct {
 
 type quickListEntry struct {
 	root    os.FileInfo
-	result  explorerResult
+	body    []byte // retain only the encoded list, not the entry graph
+	etag    string
 	started time.Time
 	at      time.Time // TTL starts when the list is ready
 }
 
-func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, info os.FileInfo, refresh bool) (explorerResult, error) {
+func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, info os.FileInfo, refresh bool) (quickListEntry, error) {
 	key := ws.ID + "\x00" + root.Path + "\x00" + root.Real
 	if !refresh {
 		s.quickFiles.mu.Lock()
 		// A different checkout can replace a directory at the same resolved path.
 		if e, ok := s.quickFiles.entries[key]; ok && os.SameFile(e.root, info) && time.Since(e.at) < effectiveQuickCacheTTL() {
-			// Cached items are immutable; callers only JSON-serialize them.
 			s.quickFiles.mu.Unlock()
-			return e.result, nil
+			return e, nil
 		}
 		s.quickFiles.mu.Unlock()
 	}
 	started := time.Now()
 	out, err := searchWorkspaceFilesMode(ctx, ws, root, "", "quick")
 	if err != nil {
-		return explorerResult{Items: []explorerEntry{}}, err
+		return quickListEntry{}, err
 	}
-	// A walk cut by its own deadline is not a list to reuse for quickCacheTTL: the next
-	// open tries again.
+	if ctx.Err() == context.Canceled {
+		return quickListEntry{}, ctx.Err()
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return quickListEntry{}, err
+	}
+	list := quickListEntry{root: info, started: started, body: body, etag: formatStrongETag(sha256.Sum256(body))}
+	// A walk cut by its own deadline should be retried on the next open.
 	if ctx.Err() != nil {
-		return out, nil
+		return list, nil
 	}
-	return s.quickFiles.store(key, quickListEntry{root: info, started: started, result: out}), nil
+	return s.quickFiles.store(key, list), nil
 }
 
-func (c *quickListCache) store(key string, next quickListEntry) explorerResult {
+func (c *quickListCache) store(key string, next quickListEntry) quickListEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -301,7 +317,7 @@ func (c *quickListCache) store(key string, next quickListEntry) explorerResult {
 	if e, exists := c.entries[key]; exists {
 		// A slow walk can finish after a later refresh of the same root.
 		if e.started.After(next.started) {
-			return e.result
+			return e
 		}
 	} else if len(c.entries) >= effectiveQuickCacheRoots() {
 		// Keep the most recently started walks, including this candidate.
@@ -313,13 +329,13 @@ func (c *quickListCache) store(key string, next quickListEntry) explorerResult {
 			}
 		}
 		if oldestKey == key {
-			return next.result
+			return next
 		}
 		delete(c.entries, oldestKey)
 	}
 	next.at = time.Now()
 	c.entries[key] = next
-	return next.result
+	return next
 }
 
 // budgetReader charges every byte actually read from a file to the shared

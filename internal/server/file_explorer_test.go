@@ -615,7 +615,11 @@ func TestQuickFileListCacheAndRefresh(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := s.quickFileList(t.Context(), ws, root, info, refresh)
+		list, err := s.quickFileList(t.Context(), ws, root, info, refresh)
+		var out explorerResult
+		if err == nil {
+			err = json.Unmarshal(list.body, &out)
+		}
 		if err != nil || out.Truncated || len(out.Items) != want {
 			t.Fatalf("quick list (refresh=%t): %+v %v, want %d files", refresh, out, err, want)
 		}
@@ -660,12 +664,12 @@ func TestQuickFileListLateWalkKeepsRefresh(t *testing.T) {
 	var cache quickListCache
 	now := time.Now()
 	late := quickListEntry{started: now.Add(-2 * time.Second)}
-	fresh := explorerResult{Items: []explorerEntry{{Name: "new.go"}}}
-	cache.store("root", quickListEntry{started: now.Add(-time.Second), result: fresh})
+	fresh := []byte("new.go")
+	cache.store("root", quickListEntry{started: now.Add(-time.Second), body: fresh})
 	// The earlier walk saw an empty directory and finished last.
 	got := cache.store("root", late)
-	cached := cache.entries["root"].result
-	if len(got.Items) != 1 || len(cached.Items) != 1 {
+	cached := cache.entries["root"]
+	if string(got.body) != "new.go" || string(cached.body) != "new.go" {
 		t.Fatalf("late walk lost the new file: returned %+v, cached %+v", got, cached)
 	}
 	// Switching roots can evict the refresh while another old walk is still running.
@@ -675,6 +679,29 @@ func TestQuickFileListLateWalkKeepsRefresh(t *testing.T) {
 	cache.store("root", late)
 	if _, ok := cache.entries["root"]; ok {
 		t.Fatal("late walk repopulated the cache after the refresh was evicted")
+	}
+}
+
+func TestQuickFileListConditionalRefresh(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := "/api/files/search?mode=quick&ws=" + ws
+	write(t, filepath.Join(root, "first.txt"), "one")
+	first := e.do("GET", path, nil, bearer)
+	tag := first.Header().Get("ETag")
+	if first.Code != 200 || tag == "" || !strings.Contains(first.Body.String(), "first.txt") {
+		t.Fatalf("first list: %d %q %s", first.Code, tag, first.Body)
+	}
+	check := func(r *http.Request) { r.Header.Set("If-None-Match", tag) }
+	for _, suffix := range []string{"", "&refresh=1"} {
+		r := e.do("GET", path+suffix, nil, bearer, check)
+		if r.Code != 304 || r.Body.Len() != 0 || r.Header().Get("ETag") != tag {
+			t.Fatalf("unchanged %q: %d %v", suffix, r.Code, r.Header())
+		}
+	}
+	write(t, filepath.Join(root, "second.txt"), "two")
+	next := e.do("GET", path+"&refresh=1", nil, bearer, check)
+	if next.Code != 200 || next.Header().Get("ETag") == tag || !strings.Contains(next.Body.String(), "second.txt") {
+		t.Fatalf("refresh: %d %v %s", next.Code, next.Header(), next.Body)
 	}
 }
 
@@ -795,7 +822,11 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := s.quickFileList(t.Context(), ws, scope, info, refresh)
+		list, err := s.quickFileList(t.Context(), ws, scope, info, refresh)
+		var out explorerResult
+		if err == nil {
+			err = json.Unmarshal(list.body, &out)
+		}
 		if err != nil || out.Truncated || len(out.Items) != len(want) {
 			t.Fatalf("quick list: %+v, %v, want %v", out, err, want)
 		}

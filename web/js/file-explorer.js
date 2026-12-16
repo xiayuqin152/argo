@@ -1,4 +1,4 @@
-import { h, icon, bus, basename, debounce, morph, memoChildren } from './util.js';
+import { h, icon, bus, fileRootLabels, debounce, morph, memoChildren } from './util.js';
 import { app, ctxUi, saveSettings, saveUi } from './state.js';
 import { activeHostID } from './host-client.js';
 import { apiFor } from './api.js';
@@ -173,13 +173,8 @@ export function renderFiles() {
   const rootsKey = roots.join('\0');
   if (rootsKey !== lastRootsKey) {
     lastRootsKey = rootsKey;
-    const names = new Map();
-    for (const path of roots) names.set(basename(path), (names.get(basename(path)) || 0) + 1);
-    rootSelect.replaceChildren(...roots.map(path => {
-      const name = basename(path);
-      const label = names.get(name) > 1 ? app.ws.roots.find(r => r.path === path)?.name || path : name;
-      return h('option', { value: path, title: path }, label);
-    }));
+    const names = fileRootLabels(roots, app.ws.roots);
+    rootSelect.replaceChildren(...roots.map(path => h('option', { value: path, title: path }, names.get(path))));
   }
   if (rootSelect.value !== root) rootSelect.value = root;
   if (rootSelect.title !== root) rootSelect.title = root;

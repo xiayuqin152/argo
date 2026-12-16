@@ -923,6 +923,30 @@ export function ensureStylesheet(id, href) {
 
 // ---------- paths ----------
 export const basename = (p) => p.replace(/\/+$/, '').split('/').pop();
+
+// Two worktrees for the same task often share a final directory name.
+// Prefer the repository label and qualify collisions with just enough path.
+export function fileRootLabels(paths, roots = []) {
+  const byPath = new Map(roots.map(r => [r.path, r]));
+  const labels = new Map();
+  for (const path of paths) {
+    const root = byPath.get(path);
+    const suffix = root?.worktree && ' · ' + root.worktree;
+    const name = suffix && root.name?.endsWith(suffix) ? root.name.slice(0, -suffix.length) : '';
+    labels.set(path, name || basename(path) || path);
+  }
+  for (let depth = 2;; depth++) {
+    const seen = new Set(), clashes = new Set();
+    for (const name of labels.values()) {
+      if (seen.has(name)) clashes.add(name);
+      seen.add(name);
+    }
+    if (!clashes.size) return labels;
+    for (const [path, name] of labels) {
+      if (clashes.has(name)) labels.set(path, path.split('/').slice(-depth).join('/'));
+    }
+  }
+}
 export const dirname = (p) => { const s = p.replace(/\/+$/, ''); const i = s.lastIndexOf('/'); return i <= 0 ? '/' : s.slice(0, i); };
 export const within = (p, root) => p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
 export function relPath(p, base) {
