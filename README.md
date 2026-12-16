@@ -119,9 +119,27 @@ argo-cli settings get limits
 argo-cli skills get argo-cli references/browser.md
 ```
 
-也可用 `argo cli …` 调用相同命令。CLI 与界面共用配置存储、校验和后台任务权限；浏览器使用 Argo 已连接的 Mac，Agent 操作默认显示在其终端右侧。文件树、文件搜索与 `ui open` 在 Argo 标签中打开文件。
+也可用 `argo cli …` 调用相同命令。CLI 与界面共用配置存储、校验和后台任务权限；浏览器使用 Argo 已连接的 Mac，Agent 操作默认显示在其终端右侧。文件树、搜索结果和 `ui open` 共用当前上下文的代码区。
 
-## 代码导航的范围
+## 代码区
+
+在当前工作区直接打开文件或搜索仓库。代码区首次打开源码时加载随应用提供的 CodeMirror，不需要额外安装编辑器。单击文件复用预览，双击或开始编辑即可保留。文件有独立的标签行，会话顺序保持不变。
+
+点击「代码」回到上个会话，再点一次返回文件。旁边的关闭按钮可以一次关闭整个代码区，有多份草稿时可以全部保存。关闭页面前请先保存草稿。
+
+| 操作 | macOS | Linux / Windows |
+| --- | --- | --- |
+| 文件树、快速打开 | ⇧⌘E、⌘P | Ctrl+Shift+E、Ctrl+P |
+| 搜索仓库、查找当前文件 | ⇧⌘F、⌘F | Ctrl+Shift+F、Ctrl+F |
+| 文件大纲、仓库符号 | ⇧⌘O、⌘T | Ctrl+Shift+O、Ctrl+T |
+| 转到定义、查找引用 | F12、⇧F12 | F12、Shift+F12 |
+| 跳行、后退、前进 | ⌃G、⌃-、⌃⇧- | Ctrl+G、Alt+←、Alt+→ |
+| 引用到会话、查看改动 | ⌘L、⇧⌘G | Ctrl+L、Ctrl+Shift+G |
+| 保存、关闭当前文件 | ⌘S、⌘W | Ctrl+S、Ctrl+W |
+
+以上按键在代码区内使用。快速打开支持 `文件名:行:列`。查找引用按完整标识符匹配，也会列出注释里的同名词。连接暂不支持符号导航的旧服务端时，可以继续使用文件树、正文搜索和编辑保存。
+
+### 索引范围
 
 Argo 自带工作区代码索引。用 `argo index def <name>` 按名称查找定义，用 `argo index symbols <query>` 模糊搜索符号。
 
@@ -179,7 +197,9 @@ LOOM_ARCH=amd64 mac/build.sh     # Linux 上交叉构建 amd64
 
 正式签名发布由 `.github/workflows/release.yml` 在 push 到 `master`/`main`、`v*` tag 或手动触发时自动构建、签名并原子发布到 GitHub Releases；`.github/workflows/mac.yml` 仅支持手动触发，用于双架构 ad-hoc 验证构建。
 
-Linux 服务端在独立的目录中构建。`scripts/build-linux-release.sh OUTPUT_DIR VERSION BUILD COMMIT` 生成两个架构的二进制、校验清单和版本固定的安装脚本。`VERSION` 使用 `vX.Y.Z`，`BUILD` 使用正整数，`COMMIT` 使用 40 位提交号。开发时也可以在 Linux 上运行 `make install` 后执行 `~/.local/bin/argo setup`。主模块需要 Go 1.24.2 或更高版本，Tailcat 构建使用 Go 1.27.1，可通过 `TAILCAT_GO` 指定工具链。\n\n协议与详细功能见 [docs/api.md](docs/api.md)。
+Linux 服务端在独立的目录中构建。`scripts/build-linux-release.sh OUTPUT_DIR VERSION BUILD COMMIT` 生成两个架构的二进制、校验清单和版本固定的安装脚本。`VERSION` 使用 `vX.Y.Z`，`BUILD` 使用正整数，`COMMIT` 使用 40 位提交号。开发时也可以在 Linux 上运行 `make install` 后执行 `~/.local/bin/argo setup`。主模块需要 Go 1.24.2 或更高版本，Tailcat 构建使用 Go 1.27.1，可通过 `TAILCAT_GO` 指定工具链。
+
+协议与详细功能见 [docs/api.md](docs/api.md)。
 
 ## 项目与工作区
 

@@ -1,26 +1,12 @@
 # Argo 联调测试方案
 
-契约以 `docs/api.md`（v1 ~ v1.9）为准，验收流程见本文件第 0 节。本文件只描述「测什么、怎么测、过线标准」，不改契约。
+接口约定见 [API 文档](api.md)。第 0 节说明隔离方式和工具，第 3 节覆盖代码区、索引与审阅。
 
 ## 0. 说明与约定
 
-### 0.1 起草时核实的事实（2026-10-31，只读检查）
+### 0.1 验证范围
 
-| 事实 | 来源 |
-|-|-|
-| master 在 `d094a31`，仍是 v1.4 时期代码（含自研编辑器的 files/search 包），`mac/` 为空 | `git log`、`ls mac` |
-| v1.2/v1.3/v1.5 守护进程改动在 `worktrees/core`（`78184e8`，另有未提交改动）| `git -C ../worktrees/core log master..core` |
-| openvscode-server 与 loom-bridge 在 `worktrees/vscode`（`ca0dd28`），含 `internal/vscode/*_test.go`、`TestE2ERealVSCode` | 同上 |
-| Mac 壳在 `worktrees/mac`（`0825736` + 未提交的 `LoomKit/`、`Tests/LoomKitTests/{Deploy,Ports,SSH}Tests.swift`）| `git status` |
-| 去 Monaco 后的网页在 `worktrees/web2`（未提交；新增 `contexts.js`、`vscode.js`、`vsbridge.js`、`lru.js`，`web/dev/test/contexts.test.mjs`）| `git status` |
-| `worktrees/browser` 与 master 无差异：v1.8 浏览器（Mac 端 WKWebView、`/api/browser/host`、`argo browser`）尚无代码 | `git diff master...browser` 为空 |
-| Argo 的状态/配置/缓存/数据目录分别取 `XDG_STATE_HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME`；Agent 侧认 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` | `worktrees/core/internal/paths/paths.go`；`grep Getenv` |
-| 现有测试钩子：`LOOM_PTYD_TEST_SOCKET`、`LOOM_TASK_TEST_RUNNER`、`LOOM_TEST_RG`、`LOOM_INDEX_REAL`、`LOOM_INDEX_QUERIES`、`LOOM_REAL_DIRTY`、`LOOM_VSCODE_TARBALL`、`LOOM_VSCODE_CHROME`、`LOOM_VSCODE_SHOTS` | 同上 |
-| 网页 e2e 驱动：`web/dev/e2e.mjs`（对 mock 或真 VS Code 跑 CDP），`web/dev/cdp.mjs` 默认浏览器 `~/.cache/ms-playwright/chromium_headless_shell-1248/...` | `worktrees/web2/web/dev/` |
-| 本机：Node v22.16.0；Go 在 `/usr/local/go/bin`（不在默认 PATH）；`rg`、`codex` 和若干 Claude 包装脚本在 `~/.local/bin`，`claude` 在 `/usr/bin`；64 核；`fs.inotify.max_user_instances=128` | `which`、`ls ~/.local/bin`、`/proc/sys/fs/inotify/max_user_instances` |
-| 真实目录 git 检出数（`find -L repos -maxdepth 4 -name .git`）：demo_workspace 254、style_demand 232、sp-iteration 23 | 本机 `find` |
-
-推断（未核实）项在用例里以「推断」标出。各节用例的「现有测试」列只写已在仓库里 grep 到的测试名；没有写的就是缺口，需要补。
+以当前提交构建的 `argo`、内置页面和 Mac 应用为对象。记录提交、版本、平台、引擎和实际运行的用例。旧版服务端和旧布局只在升级场景中使用。手动验证、模拟数据及跳过项单独标注。
 
 ### 0.2 用例格式
 
@@ -35,18 +21,16 @@
   `HOME=$T/home XDG_CONFIG_HOME=$T/home/.config XDG_STATE_HOME=$T/home/.local/state XDG_CACHE_HOME=$T/home/.cache XDG_DATA_HOME=$T/home/.local/share`。
 - 端口一律随机（`web/dev/cdp.mjs` 的 `freePort()`，或 `argo serve --port 0` 若支持；推断：当前 serve 需显式端口）。不用 3430，不用 3427。
 - headless chromium 启动前 `env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY`，参数 `--no-proxy-server --no-sandbox --disable-gpu --remote-debugging-port=<随机>` 且 `--user-data-dir=$T/chrome`。
-- 真实 Agent 用例（第 8 节）例外：保留真实 `HOME`（CLI 凭据在那里），只把四个 `XDG_*` 指到 `$T`，从而 Argo 的 token、ptyd socket、workspaces.json、索引缓存、VS Code 数据都在 `$T`。
-- 公网访问只走 `curl -x http://127.0.0.1:7890`（openvscode tarball、ripgrep 发行包）。
-- 结束：`argo stop`、按 `$T` 下 pid 文件杀 ptyd/vscode 守护进程、`pkill -f "$T"` 兜底、`rm -rf $T`。
+- 本地测试用例在私有目录启动服务和终端。使用测试替身模拟 Agent，勿沿用实际登录配置或主机连接。
+- 结束时交给套件回收本次运行的子进程和临时目录。保留失败日志和截图。
 
 ### 0.4 本地 web/dev e2e 套件
 
 - `web/dev/run-e2e.sh` 运行 CDP 脚本，每个脚本使用独立临时 `HOME`/`XDG_*`、独立的一份 `argo` 副本（文件名必须是 `argo`，`argo stop` 会核对看护进程）和脚本自己取的空闲回环端口；结束时按套件顺序打印 script / result / seconds 表。默认跑 mock/本地 fixture 套件，`--real` 跑真实 Argo 套件，`--all` 两者都跑；`-j <N>` 并发（缺省 `nproc/4`，至少 1），可传脚本名只跑指定脚本，`E2E_TIMEOUT` 调整单个脚本超时。
 - 脚本参数统一为 `[--loomd <path>] [--shots <dir>] [--keep]`：Chromium 一律读 `LOOM_CHROME`（默认 Playwright headless shell 路径）；`--loomd` 缺省时由脚本在本 worktree 构建，`run-e2e.sh` 每次运行只构建一次再复制给每个脚本；`--shots` 是截图/证据目录。需要外部资源的脚本（如 `LOOM_VSCODE_TARBALL` 不在位）由 `run-e2e.sh` 记为 SKIP 而不判失败。
-- 进程清理按 `/proc/<pid>/environ` 里的本脚本私有 `XDG_STATE_HOME` 标记匹配并按精确 PID 终止，绝不按 argv[0]/进程名；`argo stop` 之后仍存活的 ptyd 和终端 shell 也会被停掉。`e2e-code-context.mjs` / `e2e-file-links.mjs` 在私有 XDG data 目录里用 `argo vscode install --tarball` 安装编辑器（语言包优先复用本机已校验的 VSIX 缓存），因此真实套件不需要用户已安装 VS Code。
+- 进程清理按 `/proc/<pid>/environ` 里的本脚本私有 `XDG_STATE_HOME` 标记匹配并按精确 PID 终止，绝不按 argv[0]/进程名；`argo stop` 之后仍存活的 ptyd 和终端 shell 也会被停掉。
 - 会起后台任务、定时任务、复核或同题对比的私有夹具，用 `e2e-args.mjs` 的 `taskFixtureConfig()` 写出配置，将 `tasks.maxCPU`/`maxMem` 从默认 75%/50% 提到 100%，避免共享主机负载令功能测试排队。Argo 配置不接受 0；测准入的脚本保留自己显式设置的阈值，`web/dev/test/e2e-task-admission-guard.test.mjs` 检查夹具接线。
 - 浮动终端的拖动性能预算在主机 CPU 占用 < 50% 且已用内存 ≤ 50% 时执行（`hostCounters()`/`hostBusy()`）；繁忙时打印「不与预算比较」、主机负载和实测值，保留样本与防卡死检查。主机负载未知时执行原严格预算。`E2E_CPU_THROTTLE=<n>` 可让 CDP 页面主线程慢 n 倍，用来复现页面等待问题。
-- `e2e-drop.mjs` 还需要 `/tmp/ovs/openvscode-server-v1.109.5-linux-x64.tar.gz`（真实 VS Code 资源管理器）；没有该文件时脚本无法完成拖拽用例。
 - 纯函数测试仍用 `node --test web/dev/test/*.test.mjs`。
 
 ### 0.5 测试不准碰真实 CLI
@@ -64,7 +48,7 @@
 |-|-|-|-|-|-|
 | X-01 | 无 | 开始前记录 `tmux -L agentdesk-1001 ls`、`ss -ltnp \| grep -E ':3427\|:3430'`、`stat -c %Y ~/.local/state/agentdesk/*`；结束后再记一次 | 会话列表、监听进程 pid、mtime 完全一致 | sh | 否 |
 | X-02 | 无 | 前后记录 `pgrep -af -i orca`、`find ~/.config/orca ~/.local/share/orca-repo-ide -newer $T/start -print` | Orca 进程集合不变；没有比开始时间新的 Orca 文件 | sh | 否 |
-| X-03 | 测试中 | 对 Argo、ptyd、vscode 守护进程 `ls -l /proc/<pid>/fd` 与 `cat /proc/<pid>/environ` | 打开的路径只在 `$T`、被测仓库和 `/tmp` 下；环境变量 XDG_* 指向 `$T` | sh | 否 |
+| X-03 | 隔离运行中 | 检查 Argo 和 ptyd 的文件及进程归属 | 状态、索引、临时文件和套接字只归本次运行 | 测试套件清理检查 | 否 |
 | X-04 | 测试中 | `ss -ltnp` 过滤测试进程 | 只有 127.0.0.1:<随机端口>；没有 0.0.0.0/::；没有任何 Chromium/CDP 调试 TCP 端口属于 Argo 子进程 | sh | 否 |
 | X-05 | 结束后 | `pgrep -af "$T"`、`ls $T` | 无残留进程；`$T` 已删 | sh | 否 |
 | X-06 | 真实目录用例前后 | 对 demo_workspace/style_demand/sp-iteration 跑 `git -C <每个检出> status --porcelain=v2 \| sha256sum` 与 `find <容器> -newer $T/start -not -path '*/.git/*'` | 摘要前后一致；无新文件（只读） | sh | 否 |
@@ -83,12 +67,12 @@
 | D-AUTH-05 | 同上 | Host 头分别为 `127.0.0.1:P`、`localhost:P`、`[::1]:P`、`evil.com`、`127.0.0.1.evil.com`、`localhost.evil.com`、空 | 前三个通过，其余 403/421 | go `TestLocalHost` | 否 |
 | D-AUTH-06 | 同上 | POST/PUT/DELETE 只带 `?t=` | 拒绝（401/403） | go `TestStateChangingRequestsNeedHeaderOrCookieAndSameOrigin` | 否 |
 | D-AUTH-07 | 同上 | POST 带正确 cookie，Origin 分别为缺省、`http://127.0.0.1:P`、`http://127.0.0.1:Q`、`http://localhost:P`（Host=127.0.0.1:P）、`null`、`https://127.0.0.1:P` | 缺省和完全相同的通过，其余 403 | go 同上 | 否 |
-| D-AUTH-08 | 同上 | 每个 WebSocket 端点（terminals io、agents/events、watch、bridge、browser/host、vscode 代理）分别：无凭据、`?t=` 正确、cookie 正确、Origin 不同 | 无凭据 401；Origin 不同 403；Origin 缺省的 cookie 升级被拒（WS 必须 Origin 相等，v1.5） | go `TestWebSocketAuth`、`TestEveryWebSocketUpgradeNeedsThisOrigin` | 否 |
+| D-AUTH-08 | 同上 | 每个 WebSocket 端点（terminals io、agents/events、watch、bridge、browser/host）分别：无凭据、`?t=` 正确、cookie 正确、Origin 不同 | 无凭据 401；Origin 不同 403；Origin 缺省的 cookie 升级被拒（WS 必须 Origin 相等，v1.5） | go `TestWebSocketAuth`、`TestEveryWebSocketUpgradeNeedsThisOrigin` | 否 |
 | D-AUTH-09 | 两个 serve：P1、P2，token 不同 | 同一浏览器 profile 先后打开 `/?t=` 两台 | 两个 cookie `loom_P1`、`loom_P2` 共存；P1 页面只认 `loom_P1`；拿 `loom_P2` 访问 P1 401 | go `TestCookieNameFollowsTheHostPort` + cdp | 否 |
 | D-AUTH-10 | Host 无端口 | `Host: localhost` 访问 | cookie 名为 `loom` | go 同上 | 否 |
-| D-AUTH-11 | serve 在跑 | 检查响应头：主页面 CSP（含 `frame-src 'self'`，无外部源）、`X-Content-Type-Options`、`/vscode/**` 不带 Argo 的 CSP | 符合 v1.5 | go `TestStaticFilesAndHeaders`、`TestExtrasMountBehindTheGuardAndVSCodeKeepsItsHeaders`、`TestEmbeddedPrefixesMayBeFramedBySameOrigin` | 否 |
+| D-AUTH-11 | 服务已启动 | 检查主页面 CSP 和静态资源响应头 | `frame-src 'self' blob:`、`frame-ancestors 'none'` | go `TestStaticFilesAndHeaders` | 否 |
 | D-AUTH-12 | serve 在跑 | `argo token` | 打印同一 token，退出 0；token 文件不存在时报错不创建（推断，需对照实现） | sh | 否 |
-| D-AUTH-13 | serve 在跑 | `GET /api/health` 带凭据 | `{version, uptime, rg, vscode, installations, user, host}`，布尔反映实际可用性，installations 表示各依赖安装阶段 | go `TestHealth` | 否 |
+| D-AUTH-13 | serve 在跑 | `GET /api/health` 带凭据 | `{version, uptime, rg, capabilities, installations, user, host}`，布尔反映实际可用性，installations 表示各依赖安装阶段 | go `TestHealth` | 否 |
 
 ### 2.2 路径校验（api.md「Paths in the API」、v1.1 `/api/stat`、v1.2 作用域）
 
@@ -100,7 +84,7 @@
 | D-PATH-04 | A 本身是 symlink | 建工作区、访问 A 下文件 | 通过；根目录按 realpath 存储 | go `TestDiscoverResolvesSymlinkedContainer` | 否 |
 | D-PATH-05 | 文件不存在 | stat | 404；越界不存在的仍是 403 | go `TestStat` | 否 |
 | D-PATH-06 | 工作区 W1、W2 | 用 W1 的 id 访问 W2 的根目录 | 403 | go（补） | 否 |
-| D-PATH-07 | 作用域参数 | `/api/git/status`、`watch` 订阅、`/api/index/status`、`/api/vscode/url` 的 `roots=` 带一个非本工作区根目录、或一个根目录的子目录 | 403 | go `TestParseRoots`、`TestURLRefusesForeignRoots`、`TestGitStatusWithRootsScope` | 否 |
+| D-PATH-07 | 作用域参数 | `/api/git/status`、`watch` 订阅、`/api/index/status` 的 `roots=` 带一个非本工作区根目录、或一个根目录的子目录 | 403 | go `TestParseRoots`、`TestGitStatusWithRootsScope` | 否 |
 | D-PATH-08 | `/api/browse` | path 为 `$HOME` 外（`/etc`、`/`、`$HOME/../other`）、`$HOME` 下 symlink 指外 | 403；只列目录，隐藏目录在最后 | go `TestBrowseListsFoldersHiddenLast`（补越界项） | 否 |
 | D-PATH-09 | 终端 | `POST /api/terminals` cwd 在根目录外；用 cwdNow（已 cd 到 /tmp）作为新终端 cwd | 403；cwdNow 本身仍返回 | go `TestTerminalContextAndCwdNow`（补越界新建） | 否 |
 | D-PATH-10 | 删除旧接口 | `/api/tree`、`/api/file*`、`/api/find`、`/api/search`、`/api/git/show` | 404 | go `TestEditorEndpointsAreGone` | 否 |
@@ -224,90 +208,29 @@
 | D-VER-03 | 旧版已停止 | 使用新二进制 `install --link PATH` 并启动 | 切换现有安装链接，保留自定义路径与原有数据 | go `TestUpdateStoppedLegacyInstall`、`TestUpdateFromCustomInstallWhenStopped` | 否 |
 | D-VER-04 | 开发机需要 ripgrep | 通过 HTTPS 代理执行 `argo rg install` | 核对内置摘要后安装，校验失败不保留半成品 | go | 否 |
 | D-VER-05 | 同上，`config.json` 的 `network` | 不设环境变量只设 config | 走 config 代理 | go（补） | 否 |
-| D-VER-06 | `argo vscode install`（无 `--tarball`） | 下载 openvscode v1.109.5 | 见 V-INS | go + sh | 否 |
 | D-VER-07 | 临时目录内安装的服务 | 分别使用 `argo update --check` 和 `argo update --binary PATH` | 检查不重启。离线切换只替换目标实例，拒绝跨实例操作 | go `TestE2EUpdateWrongInstance`、`TestE2EUpdateKeepsTerminalAndPrivateLink` | 否 |
 
-## 3. VS Code（V，api.md v1.5、v1.9）
+## 3. 代码区、索引与审阅
 
-真实 VS Code 用例用 `LOOM_VSCODE_TARBALL=<tarball>`（经 7890 代理下载一次，放 `$T` 外的 `/tmp/loom-cache/` 复用，按 sha256 校验）跑 `worktrees/vscode/internal/vscode/e2e_test.go` 的 `TestE2ERealVSCode` 与新增 CDP 脚本。
+通过 `web/dev/run-e2e.sh --loomd /absolute/path/to/argo --engine chromium e2e-code-reader.mjs` 运行单项。把引擎改为 `webkit` 复测。下表中的脚本均位于 `web/dev/`。浏览器使用本地打包资源，文件、差异和终端请求发往套件启动的服务。
 
-### 3.1 安装
-
-| 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
-|-|-|-|-|-|-|
-| V-INS-01 | 正确 tarball | `argo vscode install --tarball` | 校验 sha256 → 临时目录解压 → 原子改名到 `$XDG_DATA_HOME/loom/vscode/openvscode-server-v1.109.5-linux-x64/` | go `TestInstallIsAtomic` | 否 |
-| V-INS-02 | sha 不符 / arch 不符（arm64 包装到 x64） | install | 拒绝，目标目录不出现，临时目录清理 | go `TestInstallVerifiesHashAndArch` | 否 |
-| V-INS-03 | tarball 里没有 server 可执行文件 | install | 拒绝 | go `TestInstallRejectsTarballWithoutServer` | 否 |
-| V-INS-04 | 恶意 tarball：`../x`、绝对路径、symlink 指外后再写同名文件、硬链接 | install | 全部拒绝，`$T` 外无文件写出；保留可执行位与包内相对链接 | go `TestExtractRefusesEscapes`、`TestExtractWritesNothingThroughSymlink`、`TestExtractKeepsModesAndInnerLinks` | 否 |
-| V-INS-05 | 不带 `--tarball`，`HTTPS_PROXY` | install | 从固定 URL 下载并校验 | sh（真实一次） | 否 |
-| V-INS-06 | 已安装 | `argo vscode status`；`argo vscode stop` | 打印安装与运行状态；stop 后进程退出、socket 删除 | go + sh | 否 |
-| V-INS-07 | loom-bridge | 启动 VS Code 前 | 扩展装进 Argo 自己的 extensions 目录并登记；版本变化覆盖；`package.json` 声明的命令、快捷键、菜单与 api 一致 | go `TestInstallExtensionRegistersAndUpgrades`、`TestEmbeddedExtensionManifest` | 否 |
-| V-INS-08 | 默认设置 | 首次启动；用户改了设置后再启动 | 首次写 `Machine/settings.json`（v1.9 版本：`Default Dark+`、blame 四项、telemetry off 等）；第二次不覆盖 | go `TestMachineSettingsWrittenOnce`（补 v1.9 键） | 否 |
-| V-INS-09 | 第三方扩展 | 列 extensions 目录与 `extensions.json` | 只有 loom-bridge；无推荐清单 | go（补） | 否 |
-
-### 3.2 守护
-
-| 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
-|-|-|-|-|-|-|
-| V-SUP-01 | 已安装未运行 | 首个 `/vscode/` 请求 | 拉起 openvscode-server，参数与 api.md 完全一致（`--socket-path`、`--without-connection-token`、`--server-base-path /vscode`、三个 data/ext 目录、`--telemetry-level off`）；env 有 `LOOM_BRIDGE_SOCKET` | go `TestServerEnv`、`TestSupervisorStartsReusesAndRestarts` | 否 |
-| V-SUP-02 | 在跑 | 重启 Argo | 复用，pid 不变（setsid、pid 文件 + flock） | go 同上 | 否 |
-| V-SUP-03 | 在跑 | kill -9 server | 按退避重启；1 分钟内崩 3 次后停止并报错（推断，对照 Swift 侧 `testStopsAfterThreeCrashesInAMinute` 的同类策略，以实现为准） | go 同上 | 否 |
-| V-SUP-04 | 两个 supervise 同时启动 | 竞争 | 只有一个实例 | go `TestSupervisorSingleInstance` | 否 |
-| V-SUP-05 | socket 目录 | 权限 | 目录 0700；`ss -xlp` 显示 server socket 不在可共享路径 | go + sh | 否 |
-| V-SUP-06 | 未安装 | `/vscode/` | 中文提示未安装（非 502 空白） | go `TestProxyNotInstalled` | 否 |
-
-### 3.3 代理与 URL
-
-| 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
-|-|-|-|-|-|-|
-| V-PRX-01 | 在跑 | HTTP 经 `/vscode/**` | 路径、查询、头保留；VS Code 自己的 CSP 保留；鉴权同其他接口（无凭据 401） | go `TestProxyForwardsKeepingPathAndHeaders` | 否 |
-| V-PRX-02 | 在跑 | WebSocket 经代理 | 双向转发；Origin 不等 403 | go `TestProxyWebSocket` | 否 |
-| V-PRX-03 | 在跑 | 大文件（20 MB）经代理下载、WS 长连 30 分钟 | 不截断、不超时断开 | sh | 否 |
-| V-URL-01 | 单根真实 iframe | `/api/vscode/url?ws=W&context=C&roots=A&frame=T` | 返回 `{url,scope,folders}`；私有 `?workspace=`，native folders 与实际文档一致 | go `TestURLSingleAndMultiRoot` + e2e-editor-tabs | 否 |
-| V-URL-02 | 多根/特殊路径 | `roots=encodedA&roots=encodedB`；逗号、Unicode、尾空格、legacy `/a/./` | 重复查询不拆逗号；exact已存身份优先，逻辑 roots/context 保留拼写；native folders 采用生成文档，初始排队 open 正确到达 | go roots_query/roots_scope + node roots-query + native-picker | 否 |
-| V-URL-03 | 非法 | roots 外部、ws id 含 `../` | 403/400 | go `TestURLRefusesForeignRoots`、`TestURLRefusesUnsafeWorkspaceID` | 否 |
-
-### 3.4 bridge 全部消息
-
-| 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
-|-|-|-|-|-|-|
-| V-BR-01 | bridge socket | 同 uid / 不同 uid 连接；未 hello 先发 send | 不同 uid 拒；未 hello 的消息被拒并断开 | go `TestBridgeSocketIsPrivate`、`TestBridgeNeedsHelloFirst` | 否 |
-| V-BR-02 | 扩展 hello `{workspaceFile, folders}` | 页面订阅 `bridge` 订阅（窗口事件连接） | 收到 `{type:"windows"}`，context 由 Argo 反查；窗口下线再推一次 | go `TestBridgeWindowsAndEvents` | 否 |
-| V-BR-03 | 扩展 send（选区 / 只有 path） | 页面 | 收到 `{type:"send", context, path, startLine, endLine, text, language}` | go 同上 | 否 |
-| V-BR-04 | 扩展 selection | 连续快速变化 | 扩展端 150 ms 防抖；>64 KiB 或空选区不报；页面收到最后一次 | go + cdp（真 VS Code） | 否 |
-| V-BR-05 | 扩展 command | `switchContext`、`newTerminal`、`toggleCode`、`focusTerminal` | 页面收到 `{type:"command", context, id}`；未知 id 丢弃 | go（补未知 id） | 否 |
-| V-BR-06 | 页面 open/diff/reveal | 有窗口 / 无窗口 | 有窗口转发到对应窗口（按 workspaceFile 或单根 folder）；无窗口回 `{type:"error", error:"该上下文的 VS Code 还没打开"}` | go `TestBridgeOpenRoutesToWindow` | 否 |
-| V-BR-07 | 页面 open path 越界 | 发 open `/etc/passwd` | 拒绝，不转发 | go `TestBridgeRefusesPathsOutsideRoots` | 否 |
-| V-BR-08 | `/api/events` Origin 不等 | 升级 | 403 | go `TestBridgePageNeedsSameOrigin`、`TestAuthAndOriginGuardTheEndpoint` | 否 |
-| V-BR-09 | Argo 重启 | 扩展自动重连 + 重新 hello | windows 恢复，页面绑定不丢 | go `TestBridgeBindingsSurviveRestart` | 否 |
-| V-BR-10 | 真 VS Code | 从页面发 open(line,column,preview)、diff、reveal | 编辑器打开到行列；预览标签斜体；diff 用 `toGitUri` 显示 HEAD↔工作区；资源管理器定位 | cdp（真 VS Code，iframe 内 DOM 断言） | 否 |
-
-### 3.5 扩展的 symbol / definition / outline
-
-| 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
-|-|-|-|-|-|-|
-| V-IDX-01 | 扩展请求 `{id, type:"symbols", q}` | 发送 | `{id, result}`，roots 取窗口 folders；不越出 | go `TestBridgeIndexRequests` | 否 |
-| V-IDX-02 | definition 带未保存 content | 发送 | 结果与 `index.Definition` 一致 | go 同上 | 否 |
-| V-IDX-03 | outline 带 content | 发送 | 与 `index.Outline` 一致 | go 同上 | 否 |
-| V-IDX-04 | 真 VS Code，13 种语言各一个样例文件 | Cmd+T 搜符号、F12 跳定义、Cmd+Shift+O 大纲、面包屑 | 每种语言都有结果；多候选时 peek 列表 | cdp（真 VS Code） | 否 |
-| V-IDX-05 | 真 VS Code | Shift+F12 查找引用 | 用 VS Code 内置搜索（无 Argo 接口），结果正确 | cdp | 否 |
-| V-IDX-06 | 错误请求 | 无 id、未知 type、超大 content（>5 MiB） | `{id, error}` 或丢弃；不崩 | go（补） | 否 |
-
-### 3.6 v1.9 分支对比审阅（扩展原生视图）
-
-| 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
-|-|-|-|-|-|-|
-| V-REV-01 | 仓库有 feature 分支 | 源代码管理「分支对比」视图 | 顶部总计、正式/测试拆分、「不含未提交改动」标注 | cdp（待实现） | 否 |
-| V-REV-02 | 同上 | 树形/平铺切换、目录折叠默认、过滤、显示未改动 | 行为符合 v1.9 | cdp | 否 |
-| V-REV-03 | 同上 | 「全部打开」 | 调 `vscode.changes` 打开多文件 diff | cdp | 否 |
-| V-REV-04 | head 非当前检出 | 「在 head 中搜索」 | 走 D-GIT-05，QuickPick 打开 `git:` URI 定位到行 | cdp | 否 |
-| V-REV-05 | `argo review --repo` | Mac 未连接（无页面） | 退出码 3、中文提示 | go | 否 |
-| V-REV-06 | 审阅全程 | 前后对比 `git status`、`.git/index` mtime、`git reflog` | 无变化（只读） | sh | 否 |
+| 编号 | 操作 | 预期 | 用例 |
+| --- | --- | --- | --- |
+| V-01 | 全新启动、恢复旧编辑器布局、延迟健康检查及终端连接 | 先显示工作区与终端。旧布局恢复文件面板。打开源码前不加载编辑器 | `e2e-boot-parallel.mjs` |
+| V-02 | 连续预览、双击、编辑、返回会话、关闭代码区 | 单帧预览只读最后一份正文。会话标签不增加。关闭时统一处理未保存文件，保存失败停在冲突文件 | `e2e-code-reader.mjs` |
+| V-03 | 打开三个文件后刷新，在终端中收到后台跟随 | 只读取当前文件。后台跟随不移动焦点，不覆盖手动预览 | `e2e-code-reader.mjs`、`e2e-misc-real.mjs` |
+| V-04 | 快速打开、查找、大纲、符号、定义、引用和历史跳转 | 中文、空格及 emoji 路径正确，命中列按 UTF-16 计算，同一行重复命中分别定位 | `e2e-code-reader.mjs`、Go 索引与搜索用例 |
+| V-05 | 本地、远程同名文件轮流读写 | 当前主机准确，切换后隔离草稿和磁盘。设置 `ARGO_E2E_PREVIOUS_SERVER` 指向旧版发行文件，检查旧服务的能力提示 | `e2e-code-hosts.mjs` |
+| V-06 | 编辑带 BOM 和 CRLF 的源码，切换 HTML 源文和预览，外部覆盖文件 | 保留原编码与换行，预览显示当前草稿。写冲突不覆盖磁盘，超过上限只读 | `e2e-code-reader.mjs` |
+| V-07 | 审阅重命名、二进制文件、历史提交、检查点、嵌套仓库及已读状态 | 保持 Git 索引原始字节。行号与内容一致，同名文件不串仓。补丁变化时保留批注草稿 | `e2e-file-changes.mjs`、`e2e-checkpoint-compare.mjs` |
+| V-08 | 从命令行打开比较，向当前会话投递批注或新建只读解答 | 只打开一个窗口。切换工作区后旧投递无效。模拟 MR 的补丁只含两端提交 | `e2e-file-changes.mjs`、`e2e-review-handoff.mjs` |
+| V-09 | 480、720、940 像素及宽窗往返 | 窄窗面板临时打开，恢复宽窗后保持原有宽度。选中文件及关闭按钮可见 | `e2e-code-reader.mjs` |
+| V-10 | 未保存文件所在的工作树进入清理，确认前再次编辑 | 草稿受保护，过期清理请求失效 | `e2e-cleanup-protection.mjs` |
 
 ## 4. 网页（W，api.md v1.1、v1.3、v1.5、v1.7、v1.8 界面部分）
 
 `node` 用例指 `web/dev/test/*.test.mjs` 的纯函数测试（现有 `contexts`、`linkage`、`contrast`、`mock-security`）。`cdp` 用例分两档：
-`cdp-mock` 打 `web/dev/mock.mjs`（快、可伪造 Agent 状态）；`cdp-real` 打真实 Argo（`$T` 隔离 + 种子仓库 + 可选真 VS Code）。联调阶段每条 `cdp` 用例至少在 `cdp-real` 跑一次。页面任何 console error / 未捕获异常判失败（e2e.mjs 已有此规则，iframe 内错误单列）。
+`cdp-mock` 使用 `web/dev/mock.mjs` 模拟页面事件，`cdp-real` 使用隔离的真实服务和测试仓库。记录未捕获异常和控制台错误。
 
 ### 4.1 上下文树（v1.3）
 
@@ -317,7 +240,7 @@
 | W-CTX-02 | 30 个仓库，勾选 3 个 | 刷新 | 已选在前，其余在「更多仓库」折叠；选择存 localStorage | node `many repos: …` + cdp | 否 |
 | W-CTX-03 | 一个 Agent 等你回答 | 观察 | 该上下文排最前，显示「等你回答」；任务聚合子项状态 | node `agents waiting for you sort first…` + cdp-mock | 否 |
 | W-CTX-04 | 树过滤 | 输入仓库名/分支名 | 匹配项保留；任务保留匹配子项 | node `filter by name / branch…` | 否 |
-| W-CTX-05 | 选择终端上下文 A→B→A | 观察 | 终端标签/拆分原样恢复；右侧活动编辑器标签、iframe/token、未保存缓冲保持 | e2e.mjs + e2e-editor-tabs | 否 |
+| W-CTX-05 | 两个上下文 | A → B → A | 各自恢复终端、拆分和代码区，草稿内容保持 | `e2e-code-reader.mjs`、`e2e-code-hosts.mjs` | 否 |
 | W-CTX-06 | 侧栏 git 刷新 | 在仓库里 commit / 切分支 | 侧栏分支与 dirty 在 1 s 内更新，无轮询（Network 面板无周期请求） | cdp-real | 否 |
 
 ### 4.2 终端标签、拆分、cwdNow
@@ -333,7 +256,7 @@
 | W-TERM-07 | 终端标签 | 双击重命名、关闭（确认后 DELETE） | PUT title 生效；关闭结束进程 | cdp-real | 否 |
 | W-TERM-08 | 刷新页面 | 观察 | 标签与拆分恢复；画面回放；回放用一次 `write` | cdp-real（e2e `restored`） | 否 |
 | W-TERM-09 | 断开 socket（kill argo serve 后重启） | 观察 | 窗格显示重连中，恢复后继续输入，不重载页面 | cdp-real | 否 |
-| W-TERM-10 | 资源管理器右键「在终端打开」（VS Code 内 → bridge） | 执行 | 在该目录所属上下文新建终端并切过去 | cdp-real（真 VS Code） | 否 |
+| W-TERM-10 | 终端输出路径 | 点击带行列号的文件链接 | 在当前上下文代码区定位 | `e2e-file-links.mjs` | 否 |
 | W-TERM-11 | 子进程退出 | 观察 | 标签显示退出码，画面保留 | cdp-real | 否 |
 | W-TERM-12 | 中文/emoji/宽字符、256 色、真彩、鼠标模式应用（`htop`、`vim`） | 交互 | 渲染正确；WebGL 渲染器启用（`term.webgl === true`）；WebGL 上下文丢失（`WEBGL_lose_context`）后退回 DOM 仍可用 | cdp-real | 部分（WKWebView 的 WebGL2 在 Mac 测） |
 | W-TERM-13 | 终端链接 | 输出 `a/b.go:12:3`、`./x.ts:5`、不存在路径、裸 http(s) URL、中文标签/换行 OSC 8、`javascript:`/`data:` | 存在的路径加下划线（`/api/stat` 确认）；Cmd/Ctrl+点击发 bridge open 到行列；不存在的无下划线；URL 普通主键点击只弹紧凑菜单（复制/Argo/系统），Cmd/Ctrl 与 Shift+Cmd/Ctrl 按对调设置直达，菜单系统项始终 `openExternal` 原始 URL；普通 Web 仅新标签；Shift-only/Alt/TUI/拖选不触发 | `terminal-links.test.mjs`、`e2e-terminal-links.mjs`、`terminal path tokens` + cdp | 部分（WK 系统浏览器仅模拟桥录制，未真实拉起） |
@@ -343,32 +266,16 @@
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
 | W-KEY-01 | 焦点在终端区 | Cmd+K（浏览器中 Ctrl+K） | 打开切换器；按仓库名/任务名/分支模糊搜索；Enter 切换；Esc 关闭 | node `switcher search…` + cdp（e2e `switcher`） | 否 |
-| W-KEY-02 | 焦点在 VS Code iframe | Cmd+K | 交给 VS Code（组合键前缀），页面不拦；Ctrl+Cmd+K 经扩展转发打开切换器 | cdp-real（真 VS Code） | 部分 |
+| W-KEY-02 | 焦点在源码区 | 按 `Ctrl+G`、F12、Shift+F12 | 分别跳行、查看定义、查看引用 | `e2e-code-reader.mjs` | 否 |
 | W-KEY-03 | 多上下文 | Ctrl+Cmd+] / [ | 工作区内上下文间循环 | cdp | 否 |
-| W-KEY-04 | 每个命令 id | `window.loom.command(id)` 对 api 列出的全部 id：`sendToAgent`、`nextWorkspace`、`prevWorkspace`、`agentsPanel`、`switchContext`、`newTerminal`、`toggleCode`、`focusTerminal`、`splitTerminal`、`closeTab`、`newAgent`、`focusTab1..9`、`commandPalette` 等（以 `web/js/commands.js` 实际表为准，逐条对照 api 找出缺失/多余） | 已实现的返回 true 并生效；不认识的返回 false；`save`/`quickOpen`/`search`/`gitPanel`/`togglePanel`/`splitEditor` 编辑器 iframe 有焦点时由 VS Code 自己的快捷键处理，焦点不在编辑器时页面弹提示并返回 true（K-04）；`toggleLayout` 已从菜单删除；`shortcut-conflicts.test.mjs` 校验菜单每个 id 都在页面注册表或编辑器转发白名单里 | cdp（遍历脚本）+ node `shortcut-conflicts.test.mjs` | 否 |
+| W-KEY-04 | 命令面板 | 从面板和 Mac 菜单执行已注册的命令 | 同一命令效果一致，缺少所需上下文时显示原因 | cdp 和手动 | 部分 |
 | W-KEY-05 | 每个 Argo 快捷键 | 在终端、侧栏、抽屉、浏览器窗格四种焦点下派发 keydown | 处理了的 `defaultPrevented === true`；未处理的 `false`；终端焦点下普通按键（Ctrl+C、Ctrl+R、Cmd+V）不被页面吞 | cdp（CDP `Input.dispatchKeyEvent` + 页面监听 defaultPrevented） | 部分 |
 | W-KEY-06 | 浏览器窗格焦点 | 普通键、Ctrl+Cmd 组合 | 普通键给远端页面；Ctrl+Cmd 组合给 Argo | cdp + 手工 Mac | 是 |
-| W-KEY-07 | Cmd+B / `toggleCode` | 焦点在 VS Code 外 | 收起/展开右侧，尺寸记住 | cdp | 否 |
+| W-KEY-07 | 焦点在源码区 | ⇧⌘E、⇧⌘F | 聚焦文件树、切换到仓库内容搜索 | `e2e-code-reader.mjs` | 否 |
 
-### 4.4 联动（v1.1 + v1.5 修订）
+### 4.4 代码引用
 
-| 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
-|-|-|-|-|-|-|
-| W-LNK-01 | 自动代码引用 | 多行选区、单行、cwd外、空格/Unicode路径 | 自动草稿显示与actual payload均为 `@path#N-M` / `@path#N`；特殊路径可解析，无fenced code；仅打开/聚焦文件（无真实非空选区）不自动出现整文件引用或引用栏 | node code-context + real HTTP e2e-code-context + native-picker | 否 |
-| W-LNK-02 | 无选区显式发送 | Cmd+L/Explorer发送文件 | 显式发送形成一份整文件 `@path` 草稿；无选区下拉切换、无额外引用按钮，无自动投递；被动打开/聚焦不产生草稿 | e2e-code-context | 否 |
-| W-LNK-03 | 自动draft与显式问题 | 选择后等待，再在输入区输入问题并发送 | 选择阶段0 PTY/queue写入且不抢焦点；明确发送后只投递一次问题+compact引用；busy沿现有queue | e2e-code-context + native-picker | 否 |
-| W-LNK-04 | 可见目标选择 | 可见managed Agent；只有shell；Agent隐藏tab/context；同signature焦点变化 | 新引用选择最近聚焦且可见managed Agent；shell-only不建立隐藏pending并明确提示；已有引用固定原target | node code-context + e2e-code-context | 否 |
-| W-LNK-05 | 复制即引用 | VS Code 选区上报后，剪贴板 = 选区（首尾空白/CRLF 不同）→ 粘贴到 Agent 终端 | 转成引用 | node `paste matches the latest selection…`、`paste decision…` + cdp-real | 部分（真实剪贴板与手势在 Mac） |
-| W-LNK-06 | 同上 | 粘贴到普通 shell 终端；剪贴板与选区不同 | 原样粘贴 | node 同上 + cdp | 否 |
-| W-LNK-07 | source与target独立 | B编辑器选区关联可见A Agent并发送；切source或hidden A时改选区 | 从真实B window读取snapshot，actual用精确跨cwd路径；新source失效旧pending；无隐藏target和shell输入 | e2e-code-context + native-picker | 否 |
-| W-LNK-08 | Explorer发送文件/拖文件 | 执行 | Explorer形成一份compact整文件draft；拖文件沿既有附件路径，原生shell规则保留 | e2e-code-context + drop tests | 部分 |
-| W-LNK-09 | Agent 改动文件 | 抽屉里点改动 | bridge diff，右侧打开 HEAD 对比 | cdp-real | 否 |
-| W-LNK-10 | 被动跟随 | Agent改文件，匹配编辑器标签已打开/未打开 | 只更新已有匹配标签的 preview:true；不创建/激活标签，不切左context，不抢焦点；关闭跟随后不再打开 | e2e.mjs + bridge-scope | 否 |
-| W-LNK-11 | VS Code 未打开时联动 | 终端链接 Cmd+点击 | 收到 error 后先打开/激活 iframe，windows 更新后重发，最终打开 | cdp-real | 否 |
-
-| W-LNK-12 | 未保存buffer | 选区/整文件/空buffer发送，缓冲超64KiB | 原始位置与snapshot引用均compact；受控文件字节精确等于完整buffer，行号保持，源文件零写入；超限错误与draft保留，无旧盘fallback | e2e-code-context | 否 |
-| W-LNK-13 | 异步与重复 | held snapshot/adoption/upload时clear、切tab或重建；重复source；投递失败重试 | 过期结果拒绝；草稿保留；引用只有一份、相同signature不重绑；失败释放busy可明确重试 | code-context + e2e-code-context | 否 |
-| W-LNK-14 | 紧凑输入 | 230px窗格、长路径、键盘clear、编辑器focus | 行号/范围/clear可达，完整来源tooltip；composer小于100px且不覆盖xterm；无自动focus/原生TUI擦写 | e2e-code-context + native-picker截图 | 否 |
+在 `e2e-chat-source.mjs` 中分别对 Claude、Codex 验证自动与手动引用。选择代码本身不写入终端。显式发送时校验原文件版本，未保存的内容使用快照，提交一次。检查清空、切换上下文、冲突、失败重试和已有草稿保留。终端链接另用 `e2e-file-links.mjs` 复测。
 
 ### 4.5 Agent 抽屉与通知
 
@@ -399,7 +306,7 @@
 | W-LAY-01 | 调整左右分隔、收起右侧、每上下文拆分 | 刷新 | `loom.ws.<id>` 恢复全部；不同工作区互不影响 | cdp | 否 |
 | W-LAY-02 | localStorage 被写坏（非 JSON、旧版本结构） | 刷新 | 忽略坏数据回默认，不白屏 | cdp | 否 |
 | W-LAY-03 | 设置 | 终端在下方、链接打开方式、自动Agent浏览器 | 生效并持久化；无iframe LRU保留数设置 | e2e.mjs | 否 |
-| W-LAY-04 | Workspace编辑器标签生命周期 | 多标签/Workspace往返、重命名、关闭/刷新；到12上限 | hidden全部保留原iframe与dirty；超限明确拒绝；关闭/重载用原生Save/Cancel/Don’t Save，仅closed:true+dirty:0移除，失败保留 | session-layout + e2e-editor-tabs（复用native dirty矩阵） | 否 |
+| W-LAY-04 | 保存一个多文件布局 | 恢复、切换、关闭、取消 | 布局只保留标识，关闭单文件和关闭整组的范围一致可辨 | `e2e-code-reader.mjs` | 否 |
 | W-LAY-05 | 切工作区 | 切到另一个工作区再回来 | 上一工作区 xterm 实例被释放（`term.dispose` 计数），回来时回放；同工作区上下文切换不重建 | cdp-real | 否 |
 
 ### 4.8 无障碍
@@ -497,7 +404,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 
 | 编号 | 前置 | 步骤 | 预期 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| M-BLD-01 | 开发机 | `bash -n mac/build.sh`；`grep -n 'rg\|openvscode' mac/build.sh` | 语法通过；不再下载 rg 和 openvscode（v1.8） | sh | 否 |
+| M-BLD-01 | 开发机 | 检查构建脚本与包内容 | 客户端与 Linux 服务端独立构建，源码编辑资源在应用内 | sh | 否 |
 | M-BLD-02 | 具备签名与构建环境 | `mac/build.sh` 并检查 ZIP、DMG 和应用目录 | 只携带对应架构的 Darwin 服务与 Tailcat。验证签名和架构，无 Linux 二进制或远程安装清单 | `scripts/verify-mac-bundle.py`，另做实机安装 | 是 |
 | M-BLD-03 | Mac | `swift test` | 全部通过 | swift | 是 |
 | M-CON-01 | 远程服务已经运行 | `argo pair` 后添加配对，退出并再次连接 | 重用原凭据，不重新配对，不写远程安装目录 | Swift、手工 | 是 |
@@ -518,14 +425,14 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | M-DEP-05 | 不兼容的状态格式、不可接管终端或新版本启动失败 | 分别执行预检和更新 | 拒绝不兼容的切换，失败切换回退并记录原因 | `TestUpdateRefusalsKeepLink`、`TestUpdateSupervisorRollback` | 否 |
 | M-DEP-06 | 旧服务使用自定义链接 | 执行迁移命令 | 沿用原路径，不生成并行安装 | `TestUpdateFromCustomInstallWhenStopped`、手工 | 否 |
 | M-DEP-07 | 不支持的 Linux 架构 | 执行安装脚本 | 说明该架构不受支持，既有安装不变 | sh | 否 |
-| M-DEP-08 | Linux 开发机缺 rg / VS Code，下载暂停或失败 | Mac 连接/浏览器直接访问 | serve 后台单次安装；主界面、普通终端立即可用；不发送 gateway control install；编辑器/历史搜索显示进度，失败后认证 POST 重试，完成自动加载，不显示手动命令；D39 本机 Mac 不安装编辑器，不显示编辑器入口 | Go `TestBackgroundDependencies` / `TestDependencyRetrySingleFlight`，Swift `testWorkspaceReadinessDoesNotWaitForOptionalDependencies`，Chromium `e2e-dependencies.mjs` + 手工 Mac | 是 |
-| M-D39-01 | 本机 Mac 无编辑器能力 | 私有 mock `--no-editor` + Chromium | `#code` 收起、无 VS Code iframe、⌘B/编辑器按钮/审阅命令不可执行、文件链接走 `openExternal` 绝对路径；开发机 mock 含 `editor` 时右侧 iframe 照常打开 | `web/dev/e2e-editor-capability.mjs`（两条断言均做变异验证） | 是 |
+| M-DEP-08 | Linux 缺少 rg | 配对，模拟安装失败并重试 | 终端和代码区可立即打开，rg 在后台单次安装，保留失败原因 | go + cdp | 否 |
+| M-D39-01 | 本机 Mac 离线 | 浏览目录、查找源码、保存并重开 | 无需连接开发机或安装编辑服务 | 手动 | 是 |
 | M-DEP-09 | 有网络限制的主机 | 传入同版本的离线文件和依赖包 | 本地校验后完成安装，已有服务使用原配置 | sh、Go | 否 |
 | M-DEP-10 | 下载中关闭编辑器/历史搜索或切换工作区 | 等待/重开 | 页面轮询停止，后台下载继续；重开读取真实状态；不重建其他已加载编辑器；未变化的失败状态保留重试按钮键盘焦点 | Chromium `e2e-dependencies.mjs` + 手工 Mac | 是 |
 | M-DEP-11 | 并发重试/恶意参数/未认证/服务退出 | POST 固定依赖 retry/停止私有 serve | 单飞只下载一次；body/query/任意目标拒绝；关闭取消并回收下载；不删除完整安装 | Go `TestDependencyRetrySingleFlight` / `TestDependencyDownloadStopsWhenServerCloses` | 否 |
 | M-WIN-01 | 两台主机 | 各开一个窗口；同主机开两个窗口 | 互不影响；cookie 不互相覆盖（D-AUTH-09）；同主机两个窗口时浏览器宿主后连接的接替 | 手工 Mac | 是 |
 | M-WIN-02 | 窗口位置 | 移动、缩放、退出重开 | 位置恢复；标题栏透明 | 手工 Mac | 是 |
-| M-MENU-01 | 原生菜单 | 在终端、VS Code、侧栏输入框里用 Cmd+C/V/X/Z/A | 均生效 | 手工 Mac | 是 |
+| M-MENU-01 | 原生菜单 | 在终端、代码区、侧栏输入框里用 Cmd+C/V/X/Z/A | 均生效 | 手工 Mac | 是 |
 | M-MENU-02 | 快捷键转发 | 菜单项快捷键 → `window.loom.command`；返回 false 时 | 不吞系统默认行为 | 手工 Mac | 是 |
 | M-NTF-01 | Agent 等你回答 | app 在后台 | 系统通知出现，点击回到对应上下文；Dock 角标 = 等待数，清零后消失 | 手工 Mac | 是 |
 | M-NTF-02 | 原生桥 | `openExternal` http/https；`openExternal` 传 `file:`/自定义 scheme | 前者用系统浏览器；后者拒绝（推断：应只放行 http/https） | 手工 Mac | 是 |
@@ -545,7 +452,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 
 | 编号 | 指标 | 测量方法 | 阈值 | 自动化 | Mac |
 |-|-|-|-|-|-|
-| P-01 | 空闲 CPU | 6 个空闲终端 + 1 个 VS Code iframe，静置 30 s；CDP `Performance.getMetrics` 取 `TaskDuration` 差值 / 30 s | 开发机 < 2%；Mac WebContent 进程 < 1%（活动监视器 30 s 平均） | cdp + 手工 Mac | 部分 |
+| P-01 | 空闲 CPU | 6 个空闲终端 + 1 个源码文档，静置 30 s；CDP `Performance.getMetrics` 取 `TaskDuration` 差值 / 30 s | 开发机 < 2%；Mac WebContent 进程 < 1%（活动监视器 30 s 平均） | cdp + 手工 Mac | 部分 |
 | P-02 | 空闲无轮询 | 同上，CDP `Network` 记录 30 s | 0 个周期性 HTTP 请求（WebSocket 心跳除外） | cdp | 否 |
 | P-03 | 空闲无定时器 | 页面内 hook `setInterval/setTimeout`（> 1 次/秒的重复回调计数） | 0（xterm 光标闪烁除外，且只在焦点终端） | cdp | 否 |
 | P-04 | 洪泛最长任务 | 终端 `cat` 50 MB 随机可打印文件；PerformanceObserver longtask | 最长任务 < 100 ms；期间点击另一个终端标签 < 200 ms 响应 | cdp-real | 部分 |
@@ -554,7 +461,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | P-07 | 合帧 | io socket 抓帧 | 帧大小 ≤ 64 KiB，相邻帧间隔 ≥ 帧时长约束（≤ 8 ms 合一帧） | go / sh | 否 |
 | P-08 | 同工作区上下文切换 | 10 个上下文间来回切 50 次，测点击到终端区与 iframe 可见（`performance.mark` + rAF） | p95 < 100 ms；无 xterm 新建、无 iframe reload（计数） | cdp-real | 部分 |
 | P-09 | 跨工作区切换 | 切走再切回 | 上一工作区 xterm 释放；回放一次 `write`（hook 计数 = 每终端 1） | cdp-real | 否 |
-| P-10 | VS Code iframe 堆 | 每个 iframe 的 JS 堆（CDP `Target.attachToTarget` 每个 iframe target 后 `Runtime.getHeapUsage`） | 记录数字（用户已接受「吃就吃」），淘汰后堆随 iframe 释放 | cdp-real | 部分 |
+| P-10 | 文件预览 | 连续单击文件，检查活跃文档节点和请求数 | 只有一个预览，未读后台文件不构建编辑器 | `e2e-code-reader.mjs` | 否 |
 | P-11 | Agent 事件防抖 | mock 1 s 推 100 次 | 快照拉取 ≤ 6 次（200 ms 防抖） | cdp-mock | 否 |
 | P-12 | 终端输入延迟 | 按键到回显（CDP 派发 key → `onWriteParsed`）100 次；空闲与 D-IDX-12 索引期间各测 | 空闲 p95 < 30 ms（本机回环）；索引期间增量 < 20 ms | cdp-real | 部分 |
 | P-13 | 首屏 | 冷启动页面到上下文树可交互 | < 1.5 s（开发机回环）；250 仓库工作区 < 3 s | cdp-real | 部分 |
@@ -574,9 +481,8 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-02 | 监听地址 | `ss -ltnp` | 只有 127.0.0.1；`--port` 传 `0.0.0.0:P` 之类被拒（推断：flag 只接受端口） | sh | 否 |
 | S-03 | DNS rebinding | Host=`attacker.test:P` 指向 127.0.0.1 | 403 | go `TestLocalHost` | 否 |
 | S-04 | CSRF | 外部来源页（另一端口的本地 http 服务）用 `fetch` POST、`<form>` POST、WS 连接 Argo | cookie SameSite=Strict 不发送；即便带上也因 Origin 403 | cdp-real | 否 |
-| S-05 | 点击劫持 | 外部来源 iframe 嵌入 `/` 和 `/vscode/` | 主页面 `frame-ancestors 'self'`（或 X-Frame-Options SAMEORIGIN）阻止；`/vscode/` 只允许同源嵌入 | go `TestEmbeddedPrefixesMayBeFramedBySameOrigin` + cdp | 否 |
-| S-06 | token 泄漏 | `/?t=` 后地址栏、`Referer`、loomd.log、ptyd 环境、Agent 环境、VS Code 进程环境 | 303 后 URL 不含 token；日志不打印 token；子进程 env 无 token | sh（grep $T 下所有日志和 `/proc/*/environ`） | 否 |
-| S-07 | VS Code 无 connection token | 绕过 Argo 直连 `server.sock` | 只有同 uid 能连（目录 0700）；对外接口全部经 Argo 鉴权 | sh | 否 |
+| S-05 | 页面隔离 | 读取主页面响应头 | `frame-ancestors 'none'` | go `TestStaticFilesAndHeaders` | 否 |
+| S-06 | token 泄漏 | `/?t=` 后地址栏、`Referer`、loomd.log、ptyd 环境、Agent 环境 | 303 后 URL 不含 token；日志不打印 token；子进程 env 无 token | sh（grep $T 下所有日志和 `/proc/*/environ`） | 否 |
 | S-08 | 终端注入 | Agent 原生记录、终端标题、git 分支名含 ESC、`<script>`、`"onerror=` | UI 中按文本渲染（无 innerHTML 执行）；不控制终端 | go `TestCleanNativeHistoryCannotControlTerminal` + cdp（种子仓库用恶意分支名） | 否 |
 | S-09 | 引用粘贴注入 | 选区文本含 `ESC[201~` 后跟命令 | bracketed paste 内容中的 `ESC[201~` 被剥离/转义，不提前结束粘贴 | node（补） | 否 |
 | S-10 | `POST /api/terminals/{id}/input` | 跨工作区终端 id、不存在 id | 404/403；规则同其他 POST（Origin、无 `?t=`） | go（补） | 否 |
@@ -613,8 +519,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | S-MUT-17 | `/api/events` 不查 Origin | `TestBridgePageNeedsSameOrigin`、`TestAuthAndOriginGuardTheEndpoint` |
 | S-MUT-18 | tar 解压不拒 `../` / 跟随 symlink 写 | `TestExtractRefusesEscapes`、`TestExtractWritesNothingThroughSymlink` |
 | S-MUT-19 | sha256 校验跳过 | `TestInstallVerifiesHashAndArch` |
-| S-MUT-20 | `/vscode/` 挂在鉴权外层之外 | `TestExtrasMountBehindTheGuardAndVSCodeKeepsItsHeaders` |
-| S-MUT-21 | VS Code URL 的 ws id 不过滤 | `TestURLRefusesUnsafeWorkspaceID` |
+| S-MUT-20 | 扩展路由未经过主程序校验 | `TestExtrasMountBehindTheGuard` |
 | S-MUT-22 | 原生记录不清洗 ESC | `TestCleanNativeHistoryCannotControlTerminal` |
 | S-MUT-23 | task id 不校验 | `TestTaskIDsCannotEscapeTheTasksDirectory` |
 | S-MUT-24 | run/member id 不校验 | `TestPrivateRunAndPathIsolation` |
@@ -669,7 +574,7 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 | R-15 | 同上 | 升级：`make install` 新版本（同 ptyd 协议），重启 serve | 同 R-13；`version --json` 显示新版本 | sh | 否 |
 | R-16 | 同上 | 关掉页面/浏览器 10 分钟后重开 | 终端画面回放，Agent 继续 | cdp-real | 否 |
 | R-17 | 测试结束 | DELETE 本次创建的全部终端；检查真实 HOME 下 Agent 会话记录 | 只新增本次 Agent 的会话文件（正常使用痕迹），无 Argo 自身文件写到 `$T` 以外 | sh | 否 |
-| R-18 | 真实 VS Code | 用 demo_workspace 的一个 C++ 仓库和一个 Go 仓库开多根 VS Code | 打开、跳转、Cmd+P、搜索可用；`.code-workspace` 只写在 `$T` | cdp-real（真 VS Code） | 否 |
+| R-18 | 多仓库阅读 | 从终端、会话及文件面板打开同名文件 | 正确选择仓库和行号，已有编辑保持 | 手动 | 部分 |
 
 ## 10. 只能在用户 Mac 上验证的清单（照着点）
 
@@ -687,9 +592,9 @@ Linux 可运行 `mac/Tests/LoomKitTests`、跨平台构建与签名校验。AppK
 终端与联动
 5. 点侧栏一个仓库 → 标签栏 ＋ → 新终端，敲 `htop` 再 `q`；切到另一个仓库再切回来，感受是否 < 0.1 s、不闪。（W-TERM-12、P-08）
 6. 在终端 `cat` 一个大文件（`seq 1 20000000`），期间点别的标签、拖分隔条，看是否卡。（P-04）
-7. 在右侧 VS Code 选中几行，Cmd+C，点左边 Agent 终端，Cmd+V：应该粘成「路径:行号 + 代码块」。（W-LNK-05）
-8. 在终端、VS Code、侧栏搜索框里各试一次 Cmd+C / Cmd+V / Cmd+Z / Cmd+A。（M-MENU-01）
-9. 焦点在 VS Code 时按 Cmd+K（应是 VS Code 的组合键），再按 Ctrl+Cmd+K（应打开 Argo 上下文切换器）。（W-KEY-02、W-KEY-05）
+7. 在代码区选中几行，按 ⌘L。核对目标会话、路径和行号，发送前可以取消。
+8. 在终端、代码区、侧栏搜索框里各试一次 Cmd+C / Cmd+V / Cmd+Z / Cmd+A。（M-MENU-01）
+9. 在代码区按 ⌘P 输入文件名和行号，确认定位后用 ⌃- 后退，再点「代码」回到上个会话。
 
 断线与常驻
 10. 关闭 Wi-Fi 30 秒再打开：页面不刷新，终端恢复。（M-TUN-01、R-14）
@@ -722,14 +627,14 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 29. 远程滚动不卡（OR-8）：在终端 `less /usr/share/dict/words`（或在 Claude Code 里翻历史），两指快速上下滑：跟手、不发涩；Web Inspector「网络」→ 该终端的 WebSocket 帧：一次快速滑动发出的帧数不多于这段时间的动画帧数（明显少于滚轮格数）。状态栏应显示 RTT（v1.10；目前未实现，见第 12 节缺陷）。
 30. 断线只显示「状态未知」（OR-11）：第 10 步关 Wi-Fi 时，每个终端窗格底部显示「连接中断，终端状态未知（没有结束），正在重新连接…」，没有任何窗格或标签显示「已退出」；恢复后所有终端和 Agent 都在，标签和拆分布局不变。
 31. 多主机互不覆盖（OR-12）：两台开发机都建一个同路径的工作区（如都是 `~/workspaces/demo_workspace`），两边各开不同的标签、拆分、浏览器标签并各自登录一次：来回切换窗口、退出重开 Argo 后，两边的标签、布局、登录 cookie、浏览器登录态都是各自的，没有互相覆盖。
-32. 跟随不抢焦点（OR-14）：Agent 抽屉里打开「跟随」，让 Agent 持续改一个文件（例如每秒追加一行），同时你在 VS Code 的另一个文件里连续打字 10 秒：编辑器不被切走，打的字都在你的文件里；停手 2 秒后，Agent 改的文件才以预览打开。
+32. 跟随不抢焦点（OR-14）。打开跟随后持续修改测试仓库的文件，再手动阅读另一份文件并输入。核对选区、输入和预览都保持在当前文件。
 33. 第三方 Cookie（U142，M-CK-01~05）：
     1. 打开 设置 › 浏览器：「允许第三方 Cookie」默认是开，说明写着「和 Chrome 一致」；窗口里有多台宿主（本机 + 开发机）时每台一行，标着宿主名，各自一份选择。
     2. 在 Argo 浏览器打开 `https://cloud.corp.example/message-queue/topics`（已打开的标签先刷新）：页面中间不再出现「第三方 Cookie 被阻止」。
     3. 在该页上用 Safari 开发菜单打开 Web Inspector，控制台连续执行两次 `fetch('https://check-3pcookie.byteintl.net',{mode:'cors',credentials:'include'}).then(r=>r.text()).then(console.log)`：开着时第一次访问先 `none` 再 `include`（Cookie 已经存在时两次都是 `include`）；关着时两次都是 `none`。
     4. 打开 `https://www.whatismybrowser.com/detect/are-third-party-cookies-enabled`：开着时显示第三方 Cookie 已启用（该站点是第三方对照页，文案以它实际显示为准）。
     5. 把开关关掉，刷新用户站点：「第三方 Cookie 被阻止」回来（证明开关真的起作用）；再打开、刷新：消失。
-    6. 退出 Argo 重开：开关保持上次的选择；Argo 主页面、终端、VS Code 编辑器登录态和使用都正常。
+    6. 退出 Argo 重开：开关保持上次的选择；Argo 主页面、终端、代码区登录态和使用都正常。
     7. 若某个 macOS 版本里开关显示为关且禁用，并提示「没有提供放开的开关」或「没有生效」，这就是降级路径：把 macOS 版本号和 `log show --last 5m --predicate 'eventMessage CONTAINS "Argo: 浏览器无法放开第三方 Cookie"'` 的输出带回来。macOS 15 上 selector 存在，这条路径靠单测覆盖，真机一般看不到。
     8. 多台宿主（本机 + 一台开发机）：在开发机的行把开关关掉，刷新该开发机工作区里的用户站点：「第三方 Cookie 被阻止」回来；切到本机的工作区，本机行仍是开，同一个站点在本机的浏览器里仍然不提示（两台宿主的浏览器数据存储各按自己的开关）。再把开发机行打开，本机行不变。
 
@@ -737,7 +642,7 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 
 1. 合并前：在各 worktree 内 `go test ./...`、`node --test web/dev/test/`，记录基线（含已知失败）。
 2. 合并后：`make check` + `GOTOOLCHAIN=local go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 ./...` + `go test -race ./...`。
-3. 第 1 节 X 守卫（开始）→ 第 2、3、8.1 节 go 用例 → 第 4 节 node 与 cdp-mock → cdp-real（含真 VS Code）→ 第 7 节开发机性能 → 8.2 变异验证 → 第 9 节真实环境 → X 守卫（结束）。
+3. 第 1 节 X 守卫（开始）→ 第 2、3、8.1 节 go 用例 → 第 4 节 node 与 cdp-mock → cdp-real→ 第 7 节开发机性能 → 8.2 变异验证 → 第 9 节真实环境 → X 守卫（结束）。
 4. 第 10 节交给用户。
 5. 报告：每条用例一行（编号、结果、证据路径：日志/截图 `/tmp/loom-*`、数字），失败项附复现命令；未执行项写明原因（待实现 / 只能在 Mac）。
 
@@ -759,8 +664,8 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 | OR-10 | 在普通终端手敲一个自定义名字的 Claude 系 CLI（profiles 里新增）：侧栏识别为 Agent | go test + CDP |
 | OR-11 | 断开连接 / 让 ptyd 停顿 10 秒：界面显示「状态未知」，恢复后所有终端仍在；期间不起第二个 ptyd | go test + CDP |
 | OR-12 | 两台主机配置同一路径工作区：标签、布局、cookie、浏览器数据互不覆盖 | 手工 Mac + 单测 |
-| OR-13 | 让 git 读取失败（损坏对象、权限）：分支对比显示错误而不是空 | node e2e（VS Code） |
-| OR-14 | Agent 每 300 ms 写同一文件、开启「跟随」、用户在另一个编辑器里打字：焦点不被抢 | VS Code e2e |
+| OR-13 | 让 git 读取失败（损坏对象、权限）：分支对比显示错误而不是空 | node e2e |
+| OR-14 | Agent 每 300 ms 写同一文件、开启「跟随」、用户在另一个编辑器里打字：焦点不被抢 | 代码区 e2e |
 | OR-15 | Argo 注入的 statusLine 单次执行 < 10 ms，且不启动 jq/node/shell 子进程（v1.25 #1） | go test |
 
 自动化实现与运行（变异验证同 8.2 节：回退对应保护后测试必须变红）
@@ -779,8 +684,8 @@ Orca / herdr 回归（第 12 节里开发机上测不到的部分）
 | OR-10 | `internal/agent/providers` `TestRegressOR10ConfiguredProfilesAreRecognised`（界面显示未托管 Agent 尚未接通，见缺陷） | `go test ./internal/agent/providers -run Regress` |
 | OR-11 | `internal/ptyd` `TestRegressOR11StalledDaemonIsNotRespawned`；`cmd/loomd` `TestRegressOR11StalledPtydIsNeverReplaced`；`e2e-regress.mjs` OR-11；Mac 第 30 步 | 同上 |
 | OR-12 | `internal/auth` `TestRegressOR12TwoHostsKeepTheirOwnSession`；Mac 第 31 步 | `go test ./internal/auth -run Regress` |
-| OR-13 | `internal/review` `TestRegressOR13ReadFailuresAreErrorsNotEmptyDiffs`（开发机侧接口；VS Code 侧分支对比视图尚未实现） | `go test ./internal/review -run Regress` |
-| OR-14 | `internal/vscode` `TestRegressOR14FollowNeverStealsTheEditor`（真 openvscode-server + Chromium）；Mac 第 32 步 | `LOOM_VSCODE_E2E=1 LOOM_VSCODE_TARBALL=… LOOM_VSCODE_CHROME=… go test ./internal/vscode -run RegressOR14` |
+| OR-13 | `internal/review` 的 `TestRegressOR13ReadFailuresAreErrorsNotEmptyDiffs` |
+| OR-14 | `e2e-code-reader.mjs` 和 `e2e-misc-real.mjs` |
 | OR-15 | `internal/agent/usage` `TestRegressOR15StatusLineForksNothingAndIsFast`、`TestStatusLineStartsNoChildProcess` | `go test ./internal/agent/usage -run 'RegressOR15|StatusLineStartsNoChild'` |
 
 
