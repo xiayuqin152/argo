@@ -300,6 +300,12 @@ test('PERF-03: renderFiles caches rootSelect options and handles empty roots on 
   assert.equal(rebuilds, 2, 'changed roots rebuild rootSelect options once');
   assert.equal(select.querySelectorAll('option').length, 2);
 
+  // During host handoff there is no workspace between the two catalogs.
+  f.app.wsId = null;
+  f.app.ui.ctx = null;
+  f.explorer.renderFiles();
+  assert.equal(select.querySelectorAll('option').length, 0);
+
   // Empty roots on a fresh explorer still clears rootSelect (lastRootsKey initialized to null).
   const fEmpty = await fixture();
   const emptySelect = fEmpty.root.querySelector('.files-root');

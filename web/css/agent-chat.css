@@ -10,7 +10,7 @@
 .pane-term.chat-active .pane-head .acts:not(:has(> :not([hidden]):not(.dq-toggle))) { display: none; }
 .pane-head .acts:has(~ .pane-more:not([hidden])) { opacity: 1; }
 .pane-head .agent-chat-toggle:not([hidden]) + .acts:not(:empty) { padding-left: 5px; margin-left: 1px; border-left: 1px solid var(--border); }
-.agent-chat { --chat-width: clamp(920px, 86cqw, 1360px); --chat-gutter: 24px; --chat-rail-gutter: 48px; display: flex; flex: 1; min-height: 0; min-width: 0; flex-direction: column; overflow: hidden; container-type: inline-size; background: var(--chat-surface); color: var(--foreground); font-size: var(--fs-xl); }
+.agent-chat { --chat-step-size: max(var(--fs-md), calc(var(--fs-reading) * .87)); --chat-width: clamp(920px, 86cqw, 1360px); --chat-gutter: 24px; --chat-rail-gutter: 48px; display: flex; flex: 1; min-height: 0; min-width: 0; flex-direction: column; overflow: hidden; container-type: inline-size; background: var(--chat-surface); color: var(--foreground); font-size: var(--fs-xl); }
 .agent-chat.chat-wide { --chat-width: 100%; }
 .chat-stage { position: relative; flex: 1; min-height: 48px; min-width: 0; display: flex; flex-direction: column; }
 .chat-stage > .agent-rail.chat-rail { position: absolute; inset: 0 auto 0 10px; top: 0; bottom: 0; left: 10px; transform: none; width: 36px; padding: 16px 0; box-sizing: border-box; z-index: 6; display: flex; flex-direction: column; justify-content: center; align-items: stretch; pointer-events: none; outline: none; }
@@ -892,7 +892,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 [data-workspace-mode="session"] .chat-process {
   margin: 0;
-  font-size: max(var(--fs-md), calc(var(--fs-reading) - 2px));
+  font-size: var(--chat-step-size);
   & > summary { width: 100%; padding: 4px 0; gap: 8px; color: var(--session-meta); min-height: 28px; }
   & > summary:hover, &[open] > summary { color: var(--foreground); }
   & > summary > .i { margin-inline-start: auto; width: 14px; height: 14px; }
@@ -1087,7 +1087,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   --delegate-meta: max(var(--fs-sm), calc(var(--fs-reading) * .8));
   min-width: 0;
   color: var(--muted-foreground);
-  font-size: max(var(--fs-md), calc(var(--fs-reading) - 2px));
+  font-size: var(--chat-step-size);
   font-variant-numeric: tabular-nums;
 }
 .delegate-group > summary, .delegate-jump {

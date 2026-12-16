@@ -173,7 +173,7 @@ export function renderFiles() {
   const rootsKey = roots.join('\0');
   if (rootsKey !== lastRootsKey) {
     lastRootsKey = rootsKey;
-    const names = fileRootLabels(roots, app.ws.roots);
+    const names = fileRootLabels(roots, app.ws?.roots);
     rootSelect.replaceChildren(...roots.map(path => h('option', { value: path, title: path }, names.get(path))));
   }
   if (rootSelect.value !== root) rootSelect.value = root;

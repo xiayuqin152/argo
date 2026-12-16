@@ -927,6 +927,7 @@ export const basename = (p) => p.replace(/\/+$/, '').split('/').pop();
 // Two worktrees for the same task often share a final directory name.
 // Prefer the repository label and qualify collisions with just enough path.
 export function fileRootLabels(paths, roots = []) {
+  if (paths.length < 2) return new Map(paths.map(path => [path, basename(path) || path]));
   const byPath = new Map(roots.map(r => [r.path, r]));
   const labels = new Map();
   for (const path of paths) {
