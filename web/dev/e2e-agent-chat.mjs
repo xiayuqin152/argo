@@ -764,16 +764,27 @@ try {
  await page.waitForFunction(id => !__loom.term.paneOf(id).chat.pinningLayout, target.id);
  const viewport = await scroll.boundingBox();
  await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + viewport.height / 2);
+ // Register before the gesture: WebKit can pause between wheel steps.
+ await scroll.evaluate(el => {
+  el.historyScrollDone = false;
+  if ('onscrollend' in el) el.addEventListener('scrollend', () => { el.historyScrollDone = true; }, { once: true });
+  else {
+   const moved = () => {
+    clearTimeout(el.historyScrollTimer);
+    el.historyScrollTimer = setTimeout(() => {
+     el.removeEventListener('scroll', moved);
+     el.historyScrollDone = true;
+    }, 150);
+   };
+   el.addEventListener('scroll', moved);
+  }
+ });
  await page.mouse.wheel(0, -400);
- await page.waitForFunction(id => !__loom.term.paneOf(id).chat.stuck, target.id);
- // WebKit dispatches a wheel in steps. Capture after the last movement.
- let before;
- await until(async () => {
-  const top = await scroll.evaluate(el => el.scrollTop);
-  const stable = top === before;
-  before = top;
-  return stable;
- }, 'history scroll settled');
+ await page.waitForFunction(id => {
+  const chat = __loom.term.paneOf(id).chat;
+  return !chat.stuck && chat.scroller.historyScrollDone;
+ }, target.id);
+ const before = await scroll.evaluate(el => el.scrollTop);
  command(label, [{ type: 'assistant', text: 'STREAM UPDATE while reading history' }]);
  // Scrolling alone reveals the jump button. Wait for the actual new row.
  await page.waitForFunction(id => {
