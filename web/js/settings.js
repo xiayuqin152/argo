@@ -613,7 +613,10 @@ function buildPage({ quiet = false } = {}) {
       d.tab.setAttribute('aria-selected', on ? 'true' : 'false');
       d.tab.tabIndex = on ? 0 : -1;
     }
-    if (open) revealTab();
+    if (open) {
+      if (nav.contains(document.activeElement) && def.tab !== document.activeElement) def.tab.focus({ preventScroll: true });
+      revealTab();
+    }
     bus.emit('settings-category', activeCat);
   };
 

@@ -318,7 +318,9 @@ try {
 
   console.log('5. 设置页搜索');
   await page.send('Emulation.setDeviceMetricsOverride', { width: 570, height: 860, deviceScaleFactor: 1, mobile: false });
-  await ev(`document.querySelector('#settings .settings-tab[data-cat=terminal]').click()`);
+  await ev(`document.querySelector('#settings .settings-tab[aria-selected=true]').focus();
+    document.querySelector('#settings .settings-tab[data-cat=terminal]').click()`);
+  ok(await ev(`document.activeElement === document.querySelector('#settings .settings-tab[data-cat=terminal][aria-selected=true]')`), '选择新分类后焦点同步到选中项');
   ok(await ev(`window.loom.command('find')`), '⌘F（find）在设置页里被接住');
   ok(await ev(`document.activeElement?.classList.contains('settings-search')`), '焦点到设置搜索框');
   // 「续跑」 alone also hits the team roles' permission notes (Agent); the
