@@ -1,7 +1,7 @@
 // Context tree (sidebar) and the VS Code iframe LRU. node --test web/dev/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { needsYou, repoHintFolders, repoHintText, directoryRows, buildTree, visibleOrder, allContexts, searchContexts, contextRoots, contextOf, rootKey, taskKey, parseKey, sortItems, topStatus, agentCwd, agentContext, contextKind, editorRoots, editorOpensByDefault, editorDefaultRoot, contextDetail, editorTabForPath } from '../../js/contexts.js';
+import { needsYou, repoHintFolders, repoHintText, directoryRows, buildTree, visibleOrder, allContexts, searchContexts, contextRoots, launchRoot, contextOf, rootKey, taskKey, parseKey, sortItems, topStatus, agentCwd, agentContext, contextKind, editorRoots, editorOpensByDefault, editorDefaultRoot, contextDetail, editorTabForPath } from '../../js/contexts.js';
 import { LRU } from '../../js/lru.js';
 
 const C = '/h/ws/demo';
@@ -17,6 +17,15 @@ const ws = {
   ],
   tasks: [{ name: 'feat-x', roots: [C + '/repos/api/worktrees/feat-x', C + '/repos/web/worktrees/feat-x'] }],
 };
+test('task launches retain the preferred repository until it goes offline', () => {
+  const key = taskKey('feat-x'), [first, second] = ws.tasks[0].roots;
+  assert.equal(launchRoot(ws, key, second), second);
+  const offline = { ...ws, roots: ws.roots.map(r => ({ ...r, missing: r.path === first })) };
+  assert.equal(launchRoot(offline, key, first), second);
+  assert.equal(launchRoot(offline, rootKey(first), second), first);
+  assert.equal(launchRoot(offline, taskKey('gone'), second), undefined);
+});
+
 // The server contract always returns an explicit focus array; a full-tree
 // fixture passes every root explicitly instead of relying on a fallback.
 const allFocus = (w = ws) => new Set((w.roots || []).map((r) => r.path));

@@ -393,8 +393,9 @@ public struct BrowserHandshake: Equatable, Sendable {
     }
 }
 
-/// Connection retry policy. `ReconnectCycle` owns the three-failure budget;
-/// only a validated link that has stayed up long enough starts a new cycle.
+/// Connection retry policy. `ReconnectCycle` owns the three-failure budget.
+/// A stable browser link, a manual retry, or a different verified local
+/// runtime starts a new cycle.
 /// Close code 4000 is a server replacement and is permanently terminal even if
 /// the preceding `replaced` JSON frame was lost.
 public final class BrowserReconnectPolicy {
@@ -406,6 +407,7 @@ public final class BrowserReconnectPolicy {
     }
 
     private let cycle: ReconnectCycle
+    private var localProcess: (pid: Int, start: String)?
 
     public init(maxFailures: Int = 3, queue: DispatchQueue = .main) {
         cycle = ReconnectCycle(maxFailures: maxFailures, queue: queue)
@@ -413,6 +415,16 @@ public final class BrowserReconnectPolicy {
 
     public var failureCount: Int { cycle.failureCount }
     public var isExhausted: Bool { cycle.isExhausted }
+
+    /// A failed probe clears the active connection. Keep just the process
+    /// identity so rebinding to the same daemon cannot replenish its budget.
+    public func bindVerifiedLocalRuntime(_ identity: LocalRuntimeConnectionIdentity) {
+        let process = (identity.pid, identity.start)
+        if let previous = localProcess, previous != process {
+            cycle.resetForManualReconnect()
+        }
+        localProcess = process
+    }
 
     /// The URLSession close-code path and the JSON `replaced` path share this
     /// exact predicate; code 4000 is terminal even if JSON was lost.
@@ -617,13 +629,15 @@ public struct BrowserPane: Equatable, Sendable {
     public var rect: CGRect
     public var visible: Bool
     public var order: Int
+    public var preview: Bool
 
-    public init(ws: String, tab: String, rect: CGRect, visible: Bool, order: Int) {
+    public init(ws: String, tab: String, rect: CGRect, visible: Bool, order: Int, preview: Bool = false) {
         self.ws = ws
         self.tab = tab
         self.rect = rect
         self.visible = visible
         self.order = order
+        self.preview = preview
     }
 }
 
@@ -670,12 +684,13 @@ public struct BrowserPaneModel: Equatable, Sendable {
         let rect = CGRect(x: number("x"), y: number("y"),
                           width: max(0, number("width")), height: max(0, number("height")))
         let shown = rect.width > 1 && rect.height > 1
+        let preview = frame["preview"] as? Bool ?? false
         if !workspaceMoved, let old = panes[pane], old.order == sequence,
-           old.ws == ws, old.tab == tab, old.rect == rect, old.visible == shown {
+           old.ws == ws, old.tab == tab, old.rect == rect, old.visible == shown, old.preview == preview {
             return .unchanged
         }
         sequence += 1
-        panes[pane] = BrowserPane(ws: ws, tab: tab, rect: rect, visible: shown, order: sequence)
+        panes[pane] = BrowserPane(ws: ws, tab: tab, rect: rect, visible: shown, order: sequence, preview: preview)
         return .changed
     }
 

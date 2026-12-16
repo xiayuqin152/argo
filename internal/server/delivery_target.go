@@ -18,15 +18,29 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/procid"
 	"loom/internal/ptyd"
+	"loom/internal/sessions"
 )
 
 type deliveryDestination struct {
-	Kind   string `json:"kind,omitempty"` // empty: Argo PTY; tmux: local pane
-	WS     string `json:"ws,omitempty"`
-	Host   string `json:"host,omitempty"`
-	Socket string `json:"socket,omitempty"`
-	Pane   string `json:"pane,omitempty"`
-	Native string `json:"native,omitempty"` // server-observed native record identity
+	Kind          string `json:"kind,omitempty"` // empty: Argo PTY; tmux: local pane
+	WS            string `json:"ws,omitempty"`
+	Host          string `json:"host,omitempty"`
+	Socket        string `json:"socket,omitempty"`
+	Pane          string `json:"pane,omitempty"`
+	Native        string `json:"native,omitempty"`        // server-observed native record identity
+	SessionSource string `json:"sessionSource,omitempty"` // indexed source for revalidation
+}
+
+// A hosted terminal ID is shared by copies of a native session. Older
+// receipts predate SessionSource and identify the record by device/inode.
+func (d deliveryDestination) sameSource(other deliveryDestination) bool {
+	if d.Kind == "" || other.Kind == "" {
+		return d.Kind == other.Kind // local PTYs are already keyed by terminal
+	}
+	if d.SessionSource != "" && other.SessionSource != "" {
+		return d.SessionSource == other.SessionSource
+	}
+	return d.Native != "" && d.Native == other.Native
 }
 
 type inputDeliveryTarget interface {
@@ -53,6 +67,28 @@ type hostedDeliveryTarget struct {
 	s           *Server
 	destination deliveryDestination
 	origin      terminalAgentIdentity
+}
+
+// Re-resolve the selected record and verify the process, file and pane
+// together for both screen reads and writes. A legacy empty source still
+// requires a unique indexed record and the original native file identity.
+func (t hostedDeliveryTarget) rebind() (sessions.Session, error) {
+	want := t.destination
+	row, d, err := t.s.hostedRecord(want.WS, t.origin.Engine, t.origin.Session, sessions.Selection{Source: want.SessionSource})
+	if err != nil {
+		return row, err
+	}
+	if d.Native == "" || d.Native != want.Native {
+		return row, errWakeOrigin
+	}
+	origin, d, err := t.s.resolveHostedSession(row, d)
+	if err != nil {
+		return row, err
+	}
+	if !origin.Matches(t.origin) || d.Socket != want.Socket || d.Pane != want.Pane {
+		return row, errWakeOrigin
+	}
+	return row, nil
 }
 
 // Every command names the captured local socket. No default socket, shell,
@@ -93,10 +129,10 @@ func (t hostedDeliveryTarget) verify() (ptyd.Screen, error) {
 	if t.destination.Kind != "tmux" {
 		return ptyd.Screen{}, errHeld{"screen 暂时无法可靠读取当前输入框，请在原终端里发送"}
 	}
-	_, origin, d, err := t.s.hostedSession(t.destination.WS, t.origin.Engine, t.origin.Session)
-	if err != nil || !origin.Matches(t.origin) || d.Native == "" || d.Native != t.destination.Native || d.Socket != t.destination.Socket || d.Pane != t.destination.Pane {
+	if _, err := t.rebind(); err != nil {
 		return ptyd.Screen{}, errWakeOrigin
 	}
+	origin, d := t.origin, t.destination
 	const format = "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_in_mode}\t#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{pane_height}"
 	// tmux executes this command list in one server turn, keeping the
 	// captured text and cursor coherent across CLI redraws.
@@ -144,11 +180,11 @@ func (t hostedDeliveryTarget) verify() (ptyd.Screen, error) {
 // Re-resolve immediately before every paste command and Enter. A fresh row
 // must still be this same process, native source, socket and pane.
 func (t hostedDeliveryTarget) ready(body terminalInput) error {
-	row, origin, d, err := t.s.hostedSession(t.destination.WS, t.origin.Engine, t.origin.Session)
-	if err != nil || !origin.Matches(t.origin) || d != t.destination {
+	row, err := t.rebind()
+	if err != nil {
 		return errWakeOrigin
 	}
-	return t.s.hostedReady(row, origin, body)
+	return t.s.hostedReady(row, t.origin, body)
 }
 
 func (t hostedDeliveryTarget) writeInput(body terminalInput) (err error) {

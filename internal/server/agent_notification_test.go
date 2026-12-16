@@ -1,0 +1,535 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+	"loom/internal/notify"
+	"loom/internal/ptyd"
+)
+
+type agentNotificationTransport struct{}
+
+func (agentNotificationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Body.Close()
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+type agentNotificationFixture struct {
+	s       *Server
+	notices *notify.Service
+	at      time.Time
+	elapsed atomic.Int64
+	current atomic.Pointer[teamView]
+	entered chan struct{}
+	release chan struct{}
+	drained chan struct{}
+	barrier int
+}
+
+func newAgentNotificationFixture(t *testing.T, event string) *agentNotificationFixture {
+	t.Helper()
+	dir := t.TempDir()
+	s := agentEventStreamFixture(t)
+	f := &agentNotificationFixture{s: s, at: time.Now().UTC(),
+		entered: make(chan struct{}), release: make(chan struct{}), drained: make(chan struct{}, 1)}
+	var err error
+	f.notices, err = notify.New(notify.Options{
+		ConfigFile: filepath.Join(dir, "notify.json"),
+		Now:        func() time.Time { return f.at.Add(time.Duration(f.elapsed.Load())) },
+		Client:     &http.Client{Transport: agentNotificationTransport{}},
+		AgentInfo: func(run string) (notify.AgentInfo, bool) {
+			switch run {
+			case "gate":
+				close(f.entered)
+				select {
+				case <-f.release:
+				case <-s.ctx.Done():
+				}
+			case "run":
+				v := f.current.Load()
+				info := notify.AgentInfo{Reply: v.Reply, Interrupted: v.State == state.Done && v.Interrupted, Reset: v.doneFromReset()}
+				if len(v.Asks) > 0 {
+					info.Question = v.Asks[0].Text
+				}
+				return info, true
+			default:
+				f.drained <- struct{}{}
+			}
+			return notify.AgentInfo{}, false
+		},
+		Tasks: func() ([]providers.TaskMeta, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.notices.Close(); s.bg.Wait() })
+	if _, err := f.notices.SetTargets(nil, []notify.TargetRequest{{
+		Name: "test", Kind: notify.KindJSON, URL: "https://notify.invalid/", Events: []string{event},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.notices.Start(s, nil)
+	return f
+}
+
+func (f *agentNotificationFixture) publish(v teamView) {
+	f.current.Store(&v)
+	f.s.agents.publish(newAgentEvent("run", "ws", v))
+}
+
+func (f *agentNotificationFixture) holdDelivery(t *testing.T) {
+	t.Helper()
+	f.s.agents.publish(agentEvent{Run: "gate", WS: "ws", State: "error", at: f.at})
+	select {
+	case <-f.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("notification subscriber did not reach the gate")
+	}
+}
+
+func (f *agentNotificationFixture) records(t *testing.T) []notify.OutboxRecord {
+	t.Helper()
+	f.barrier++
+	f.s.agents.publish(agentEvent{Run: "drain-" + strconv.Itoa(f.barrier), WS: "ws", State: "error", at: f.at})
+	select {
+	case <-f.drained:
+		return f.notices.History("", "", 0, time.Time{}).Records
+	case <-time.After(5 * time.Second):
+		t.Fatal("notification subscriber did not drain the observations")
+		return nil
+	}
+}
+
+func TestAgentNotificationReplacesWaitingQuestion(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentQuestion)
+	ask := func(id, text string, at time.Time) teamView {
+		return teamView{Revision: "same-revision", Asks: []askView{{QuestionID: id, Text: text, At: f.at}},
+			View: state.View{State: state.Waiting, StateStartedAt: at}}
+	}
+	q1, q2 := ask("q1", "First question", f.at), ask("q2", "Replacement question", f.at)
+	first, next := newAgentEvent("run", "ws", q1), newAgentEvent("run", "ws", q2)
+	if first.sameObservation(next) || !first.sameAs(next) {
+		t.Fatal("question replacement must reach the notifier even if the socket snapshot is unchanged")
+	}
+	f.publish(q1)
+	if got := f.records(t); len(got) != 1 || got[0].Payload.Body != "First question" {
+		t.Fatalf("first question notifications = %+v", got)
+	}
+	f.publish(q2) // still waiting, with the same evidence time
+	q2.Revision = "q2-updated"
+	f.publish(q2)
+	if got := f.records(t); len(got) != 2 || got[0].Payload.Body != "Replacement question" || got[1].Payload.Body != "First question" {
+		t.Fatalf("waiting replacement notifications = %+v, want exactly Q1 and Q2", got)
+	}
+	f.elapsed.Store(int64(time.Minute)) // beyond the ordinary state dedup window
+	f.publish(teamView{View: state.View{State: state.Working, StateStartedAt: f.at.Add(time.Minute)}})
+	f.publish(q2)
+	f.publish(q1)
+	if got := f.records(t); len(got) != 2 || got[0].Payload.Body != "Replacement question" || got[1].Payload.Body != "First question" {
+		t.Fatalf("replayed question notifications = %+v, want each question once", got)
+	}
+}
+
+func TestAgentNotificationReplaysNativeQuestions(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	f := newAgentNotificationFixture(t, notify.EventAgentQuestion)
+	s := f.s
+	s.continues, s.ends, s.trust = newContinueEngine(s), newEndRecorder(s), newTrustNotices()
+	home := t.TempDir()
+	path := filepath.Join(home, "questions.jsonl")
+	m := model.Manifest{ID: "run", WorkspaceID: "ws", LaunchID: store.NewID(), CWD: home,
+		RootSessionID: "root", NativeHome: home, Transcript: path, Profile: model.Profile{Engine: "claude"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"questions": []any{map[string]any{"question": "Continue?", "options": []any{map[string]any{"label": "yes"}}}}}
+	notificationHook(t, m, "PreToolUse", map[string]any{"tool_use_id": "call-1", "tool_name": "AskUserQuestion", "tool_input": args})
+	observe := func() teamView {
+		t.Helper()
+		v, err := s.agents.team(m.ID, "")
+		if err != nil || v.State != state.Waiting || len(v.WaitingIDs) != 1 {
+			t.Fatalf("expected one waiting question, got %v %v %v", v.State, v.WaitingIDs, err)
+		}
+		f.publish(v)
+		return v
+	}
+	hook := observe()
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	record := func(id string) {
+		t.Helper()
+		err := json.NewEncoder(file).Encode(map[string]any{"type": "assistant", "timestamp": hook.StateStartedAt,
+			"message": map[string]any{"content": []any{map[string]any{"type": "tool_use", "name": "AskUserQuestion", "input": args, "id": id}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	record("call-1")
+	native := observe()
+	record("call-2")
+	next := observe()
+	if hook.WaitingIDs[0] != native.WaitingIDs[0] || native.WaitingIDs[0] == next.WaitingIDs[0] {
+		t.Fatalf("question identities: hook=%q native=%q replacement=%q", hook.WaitingIDs, native.WaitingIDs, next.WaitingIDs)
+	}
+	f.publish(hook)
+	if got := f.records(t); len(got) != 2 {
+		t.Fatalf("expected one notification per native call, got %+v", got)
+	}
+}
+
+func TestAgentNotificationUsesPublishedDoneTurn(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentDone)
+	// Hold the subscriber through an interruption and a card reset. A lookup
+	// by run after they are queued only sees the next working turn.
+	f.holdDelivery(t)
+	f.publish(teamView{View: state.View{State: state.Working, StateStartedAt: f.at}})
+	f.publish(teamView{Reply: "Interrupted reply", View: state.View{State: state.Done, Interrupted: true, StateStartedAt: f.at.Add(time.Second)}})
+	reset := f.at.Add(2 * time.Second)
+	f.publish(teamView{resetAt: reset, View: state.View{State: state.Done, StateStartedAt: reset}})
+	f.publish(teamView{View: state.View{State: state.Working, StateStartedAt: f.at.Add(3 * time.Second)}})
+	close(f.release)
+	interrupted := f.records(t)
+
+	f.publish(teamView{Reply: "Finished reply", View: state.View{State: state.Done, StateStartedAt: f.at.Add(4 * time.Second)}})
+	got := f.records(t)
+	if len(interrupted) != 0 || len(got) != 1 || got[0].Payload.Body != "Finished reply" {
+		t.Fatalf("done turn notifications: after interruption = %+v, after completion = %+v, want only the finished reply", interrupted, got)
+	}
+}
+
+func TestAgentNotificationCompletedBeforeReset(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentDone)
+	f.holdDelivery(t)
+	done := teamView{Revision: "same", Reply: "Completed before reset", View: state.View{State: state.Done, StateStartedAt: f.at}}
+	resetAt := f.at.Add(time.Second)
+	reset := teamView{Revision: "same", resetAt: resetAt, View: state.View{State: state.Done, StateStartedAt: resetAt}}
+	f.publish(done)
+	f.publish(reset)
+	close(f.release)
+	if got := f.records(t); len(got) != 1 || got[0].Payload.Body != done.Reply {
+		t.Fatalf("completion lost or replaced by later reset: %+v", got)
+	}
+	// The next turn can finish between polls without a working event.
+	f.elapsed.Store(int64(time.Minute))
+	done.StateStartedAt = f.at.Add(time.Minute)
+	done.Reply = "New result"
+	prev, next := newAgentEvent("run", "ws", reset), newAgentEvent("run", "ws", done)
+	if prev.sameObservation(next) || !prev.sameAs(next) {
+		t.Fatal("short completed turn was dropped or forced an unchanged socket refresh")
+	}
+	f.publish(done)
+	if got := f.records(t); len(got) != 2 || got[0].Payload.Body != done.Reply {
+		t.Fatalf("notifications after short turn: %+v", got)
+	}
+}
+
+func TestAgentNotificationBaselineAndDelayedQuestions(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentQuestion)
+	f.holdDelivery(t)
+	ask := func(id string, at time.Time) teamView {
+		return teamView{Asks: []askView{{QuestionID: id, Text: id}}, View: state.View{State: state.Waiting, StateStartedAt: at}}
+	}
+	old := ask("historical", f.at.Add(-time.Hour))
+	f.publish(old)
+	f.publish(ask("first", f.at))
+	f.publish(ask("second", f.at))
+	f.publish(old)
+	close(f.release)
+	if got := f.records(t); len(got) != 2 || got[0].Payload.Body != "second" || got[1].Payload.Body != "first" {
+		t.Fatalf("queued questions replaced or historical question replayed: %+v", got)
+	}
+}
+
+func TestAgentNotificationLateHistoryKeepsLiveState(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentError)
+	f.publish(teamView{Error: "failure", View: state.View{State: state.Error, StateStartedAt: f.at}})
+	f.elapsed.Store(int64(time.Minute))
+	old := f.at.Add(-time.Hour)
+	f.publish(teamView{Asks: []askView{{QuestionID: "old", At: old}}, View: state.View{State: state.Waiting, StateStartedAt: old}})
+	f.publish(teamView{Error: "same failure", View: state.View{State: state.Error, StateStartedAt: f.at.Add(time.Minute)}})
+	got := f.records(t)
+	var failures []string
+	for _, r := range got {
+		if r.Payload.Run == "run" {
+			failures = append(failures, r.Payload.Body)
+		}
+	}
+	if len(failures) != 1 || failures[0] != "failure" {
+		t.Fatalf("historical question rearmed a live error: %v", failures)
+	}
+}
+
+func TestAgentNotificationRearmsAfterOverflow(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentQuestion)
+	wait := func(at time.Time) teamView {
+		return teamView{View: state.View{State: state.Waiting, StateStartedAt: at}}
+	}
+	f.publish(wait(f.at))
+	f.holdDelivery(t)
+	f.elapsed.Store(int64(time.Minute))
+	// A CLI without question IDs relies on the intervening working state.
+	h := f.s.agents
+	late := agentEvent{Run: "run", WS: "ws", State: "working", at: f.at.Add(-time.Hour), order: h.eventOrder.Add(1)}
+	for range 70 {
+		f.publish(teamView{View: state.View{State: state.Working, StateStartedAt: f.at.Add(time.Second)}})
+	}
+	h.publish(late) // an older read finishes after the live recovery
+	f.publish(wait(f.at.Add(time.Minute)))
+	close(f.release)
+	if got := f.records(t); len(got) != 2 {
+		t.Fatalf("lost new wait after recovery during overflow: got %d notifications", len(got))
+	}
+}
+
+func TestAgentNotificationMemberQuestions(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentQuestion)
+	ask := func(text string, at time.Time) *model.Ask {
+		return &model.Ask{ID: "same-call", Kind: "question", Text: text, At: at}
+	}
+	old := f.at.Add(-time.Minute)
+	snap := model.Snapshot{Agents: []model.Agent{
+		{ID: "lead", Status: model.Active, Ask: ask("lead", f.at)},
+		{ID: "a", ParentID: "lead", Status: model.Active, Ask: ask("old", old)},
+		{ID: "b", ParentID: "lead", Status: model.Active, Ask: ask("member", f.at)},
+		{ID: "c", ParentID: "lead", Status: model.Active, Kind: "external:cli", Ask: ask("detached", f.at)},
+	}}
+	v := buildTeamView(model.Manifest{ID: "run", CWD: t.TempDir()}, "", snap, f.at, "", nil, false)
+	var tracker state.Tracker
+	v.View = tracker.Update(state.Of(snap, time.Time{}, f.at), f.at)
+	f.holdDelivery(t)
+	f.publish(v)
+	v.Asks = v.Asks[1:] // The old question becomes first, the other new one stays.
+	f.publish(v)
+	v.Asks = []askView{{QuestionID: "late", Text: "late history", At: old}}
+	v.StateStartedAt = f.at
+	f.publish(v)
+	close(f.release)
+	if got := f.records(t); len(got) != 2 || got[0].Payload.Body != "member" || got[1].Payload.Body != "lead" {
+		t.Fatalf("want one notice per new native question, got %+v", got)
+	}
+}
+
+func TestAgentNotificationNonLeadingQuestionChange(t *testing.T) {
+	v := teamView{Revision: "same", View: state.View{State: state.Waiting},
+		Asks: []askView{{QuestionID: "lead"}, {QuestionID: "private-id", Text: "private-text"}}}
+	first := newAgentEvent("run", "ws", v)
+	v.Asks[1].QuestionID = "replacement"
+	next := newAgentEvent("run", "ws", v)
+	if first.sameObservation(next) || !first.sameAs(next) || !next.sameObservation(newAgentEvent("run", "ws", v)) {
+		t.Fatal("a replacement must change only the notification identity, once")
+	}
+	if data, err := first.marshalBytes(); err != nil || bytes.Contains(data, []byte("private")) {
+		t.Fatalf("unexpected socket event: %s, %v", data, err)
+	}
+}
+
+func TestAgentNotificationDelayedDone(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentDone)
+	first := teamView{Reply: "first", View: state.View{State: state.Done, StateStartedAt: f.at}}
+	second := teamView{Reply: "second", View: state.View{State: state.Done, StateStartedAt: f.at.Add(time.Minute)}}
+	working := teamView{View: state.View{State: state.Working, StateStartedAt: f.at.Add(time.Second)}}
+	f.holdDelivery(t)
+	f.publish(first)
+	f.publish(working)
+	f.elapsed.Store(int64(time.Minute))
+	f.publish(second)
+	close(f.release)
+	if got := f.records(t); len(got) != 2 || got[0].Payload.Body != "second" || got[1].Payload.Body != "first" {
+		t.Fatalf("delayed completions = %+v", got)
+	}
+	f.elapsed.Store(int64(2 * time.Minute))
+	f.publish(working)
+	f.publish(second)
+	if got := f.records(t); len(got) != 2 {
+		t.Fatalf("replayed completion = %+v", got)
+	}
+}
+
+func TestAgentNotificationSurvivesProgressOverflow(t *testing.T) {
+	for _, tc := range []struct{ event, body string }{
+		{notify.EventAgentQuestion, "before"}, {notify.EventAgentQuestion, "问题内容见终端"},
+		{notify.EventAgentDone, "before"}, {notify.EventAgentError, "before"},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			f := newAgentNotificationFixture(t, tc.event)
+			f.holdDelivery(t)
+			first := teamView{View: state.View{StateStartedAt: f.at}}
+			switch tc.event {
+			case notify.EventAgentQuestion:
+				first.State = state.Waiting
+				if tc.body == "before" {
+					first.Asks = []askView{{QuestionID: "q", Text: "before"}}
+				}
+			case notify.EventAgentDone:
+				first.State, first.Reply = state.Done, "before"
+			case notify.EventAgentError:
+				first.State, first.Error = state.Error, "before"
+			}
+			f.publish(first)
+			for range 64 {
+				f.s.agents.publish(agentEvent{Run: "noise", State: "working", Revision: "progress"})
+			}
+			f.publish(teamView{View: state.View{State: state.Working, StateStartedAt: f.at.Add(time.Second)}})
+			close(f.release)
+			var got []string
+			for _, rec := range f.records(t) {
+				if rec.Payload.Run == "run" {
+					got = append(got, rec.Payload.Body)
+				}
+			}
+			if len(got) != 1 || got[0] != tc.body {
+				t.Fatalf("notification after overflow = %q", got)
+			}
+		})
+	}
+}
+
+func TestAgentWatcherKeepsStuckEdgeDuringOverflow(t *testing.T) {
+	s := agentEventStreamFixture(t)
+	h := s.agents
+	since := time.Now()
+	var got []time.Time
+	drained := make(chan struct{})
+	lists := 0
+	h.list = func(context.Context) ([]ptyd.Info, int, error) {
+		lists++
+		if lists == 2 {
+			close(drained) // resync follows delivery of the pending signals
+		}
+		return nil, 1, nil
+	}
+	stop := s.OnAgentStuck(func(_, run string, at time.Time) {
+		if run == "gate" {
+			// The callback is the sole consumer. The run recovers before
+			// it can observe the transient stuck state through a fresh List.
+			for range 65 {
+				h.publish(agentEvent{Run: "noise", State: "working"})
+			}
+			for range 2 {
+				h.publish(agentEvent{Run: "run", State: "working", Stuck: true, stuckAt: since})
+			}
+			h.publish(agentEvent{Run: "run", State: "working"})
+			// Both the recovery and a new run's baseline can be in the
+			// same overflow batch as the next stuck transition.
+			h.publish(agentEvent{Run: "new", State: "working"})
+			h.publish(agentEvent{Run: "new", State: "working", Stuck: true, stuckAt: since.Add(time.Minute)})
+			h.publish(agentEvent{Run: "run", State: "working", Stuck: true, stuckAt: since.Add(2 * time.Minute)})
+			return
+		}
+		got = append(got, at)
+	})
+	h.publish(agentEvent{Run: "run", State: "working"})
+	h.publish(agentEvent{Run: "gate", State: "working"})
+	h.publish(agentEvent{Run: "gate", State: "working", Stuck: true})
+	defer func() { stop(); s.bg.Wait() }()
+	select {
+	case <-drained:
+		if len(got) != 3 || !got[0].Equal(since) || !got[1].Equal(since.Add(time.Minute)) || !got[2].Equal(since.Add(2*time.Minute)) {
+			t.Fatalf("stuck times = %v, want three rising edges starting at %v", got, since)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lost stuck transition during overflow")
+	}
+}
+
+func TestAgentNotificationDoneBehindWaitingClock(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentDone)
+	var tracker state.Tracker
+	// The member's wait can keep the displayed clock ahead of the lead's completion.
+	tracker.Update(state.Result{State: state.Waiting, At: f.at}, f.at)
+	done := func(at time.Time, reply string) teamView {
+		raw := state.Result{State: state.Done, At: at}
+		return teamView{Reply: reply, View: tracker.Update(raw, f.at), observed: raw, evidenceAt: at}
+	}
+	old, fresh := done(f.at.Add(-time.Minute), "old"), done(f.at, "fresh")
+	f.publish(old)
+	f.publish(fresh)
+	if got := f.records(t); len(got) != 1 || got[0].Payload.Body != "fresh" {
+		t.Fatalf("completion behind waiting clock = %+v", got)
+	}
+	first, next := newAgentEvent("run", "ws", old), newAgentEvent("run", "ws", fresh)
+	if first.sameObservation(next) || !first.sameAs(next) {
+		t.Fatal("the notifier lost a turn with the same displayed time")
+	}
+}
+
+func TestAgentNotificationErrorBehindWaitingClock(t *testing.T) {
+	f := newAgentNotificationFixture(t, notify.EventAgentError)
+	var tracker state.Tracker
+	f.publish(teamView{View: tracker.Update(state.Result{State: state.Waiting, At: f.at}, f.at)})
+	failure := func(at time.Time, text string) teamView {
+		v := tracker.Update(state.Result{State: state.Error, At: at}, f.at)
+		v.ErrorAt = at
+		return teamView{View: v, Error: text, Revision: "same"}
+	}
+	old, live := failure(f.at.Add(-time.Hour), "history"), failure(f.at, "live")
+	a, b := newAgentEvent("run", "ws", old), newAgentEvent("run", "ws", live)
+	if !a.at.Equal(b.at) || !a.sameAs(b) || a.sameObservation(b) {
+		t.Fatal("the native failure changed behind an unchanged display clock")
+	}
+	f.publish(old)
+	f.publish(live)
+	var bodies []string
+	for _, r := range f.records(t) {
+		if r.Payload.Run == "run" {
+			bodies = append(bodies, r.Payload.Body)
+		}
+	}
+	if len(bodies) != 1 || bodies[0] != "live" {
+		t.Fatalf("failure notifications = %q, want only the live error", bodies)
+	}
+}
+
+func TestAgentNotificationCoalescesOneWaitingInterval(t *testing.T) {
+	h := agentEventStreamFixture(t).agents
+	sub, stop := h.subscribeFor("", agentWatchState)
+	defer stop()
+	at := time.Now()
+	v := teamView{View: state.View{State: state.Waiting, StateStartedAt: at},
+		Asks: []askView{{QuestionID: "q", At: at}}}
+	for i := range agentsQueue + 1 {
+		v.Revision = strconv.Itoa(i)
+		h.publish(newAgentEvent("waiter", "ws", v))
+	}
+	v.Asks[0].QuestionID = "replacement"
+	h.publish(newAgentEvent("waiter", "ws", v))
+	h.publish(agentEvent{Run: "other", WS: "ws", ptyRestarted: true, at: at})
+	h.publish(agentEvent{Run: "other", WS: "ws", Removed: true})
+	got := h.takeSignals(sub, "", true)
+	if sub.overflowed || len(got) != 4 || got[0].notice.Questions[0].ID != "q" ||
+		got[1].notice.Questions[0].ID != "replacement" || !got[2].ptyRestarted || !got[3].Removed {
+		t.Fatalf("expected two questions, restart and removal, got %d signals (overflow=%v)", len(got), sub.overflowed)
+	}
+}
+
+func TestAgentNotificationEvidenceStaysOffSocket(t *testing.T) {
+	for _, v := range []teamView{
+		{Asks: []askView{{QuestionID: "private-id", Text: "private-question"}}, WaitingIDs: []string{"private-id"}, View: state.View{State: state.Waiting}},
+		{Reply: "private-reply", View: state.View{State: state.Done}},
+		{Error: "private-error", View: state.View{State: state.Error, Text: "private-label"}},
+	} {
+		data, err := newAgentEvent("run", "ws", v).marshalBytes()
+		if err != nil || bytes.Contains(data, []byte("private")) {
+			t.Fatalf("unexpected socket event: %s, %v", data, err)
+		}
+	}
+}

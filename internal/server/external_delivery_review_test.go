@@ -1,22 +1,30 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/control"
 	"loom/internal/procid"
+	"loom/internal/ptyd"
 	"loom/internal/sessions"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
 )
 
 func hostedExpected(t *testing.T, engine, sid, file string, pid int) map[string]any {
@@ -37,6 +45,179 @@ func hostedExpected(t *testing.T, engine, sid, file string, pid int) map[string]
 func (f *hostedFixture) sendBody(t *testing.T, text, source string) map[string]any {
 	t.Helper()
 	return map[string]any{"text": text, "source": source, "expected": hostedExpected(t, f.engine, f.sid, f.transcript, f.pid)}
+}
+
+// Use the actual index, receipt store and HTTP handlers without a listener
+// or a process scan. All invalid destinations fail at record selection.
+func TestHostedWakesBySource(t *testing.T) {
+	s, home := newVaultBodyCacheServer(t)
+	f := hostedFixture{engine: "codex", sid: "11111111-2222-4333-8444-" + queueID(), root: t.TempDir()}
+	ws, err := workspacetest.Create(s.WS, "hosted", []workspace.Root{{Path: f.root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ws = ws.ID
+	s.external = &externalWatch{s: s}
+	s.agents = &agentHub{}
+	s.wakes, err = openTerminalWakes(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.wakes.untext)
+	now := time.Now().UTC()
+	key := externalRun(f.engine, f.sid)
+	var rows []sessions.External
+	makeCopy := func(dir string, pid int) (terminalAgentIdentity, deliveryDestination) {
+		t.Helper()
+		f.transcript = filepath.Join(dir, "sessions", "rollout-"+f.sid+".jsonl")
+		f.recordDone(t)
+		s.sessions.AddHome(f.engine, dir)
+		row := sessions.External{Engine: f.engine, ID: f.sid, Home: dir, Transcript: f.transcript, CWD: f.root}
+		rows = append(rows, row)
+		record, _ := row.RecordCandidate()
+		origin := terminalAgentIdentity{Engine: f.engine, Session: f.sid, PID: pid, Started: now, Start: "fixture"}
+		return origin, deliveryDestination{Kind: "tmux", WS: ws.ID, Native: nativeSource(f.transcript), SessionSource: sessions.SessionSource(record)}
+	}
+	a, destA := makeCopy(filepath.Join(home, ".codex"), 101)
+	b, destB := makeCopy(filepath.Join(home, "other", ".codex"), 102)
+	add := func(origin terminalAgentIdentity, dest deliveryDestination, message string) terminalWake {
+		t.Helper()
+		it, err := s.wakes.addDestination(key, origin, message, "wake", now.Add(time.Hour), dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it
+	}
+	legacy := destA
+	legacy.SessionSource = ""
+	add(a, legacy, "legacy A")
+	for i := 1; i < agentPendingMax; i++ {
+		add(a, destA, "private A")
+	}
+	if _, err := s.wakes.addDestination(key, a, "full", "wake", now.Add(time.Hour), destA); err == nil {
+		t.Fatal("same source exceeded its pending limit")
+	}
+	wake := add(b, destB, "private B")
+	s.wakes.reload()
+	stored := s.wakes.list(key)
+	if len(stored) != agentPendingMax+1 || stored[agentPendingMax].Destination != destB {
+		t.Fatalf("wrong destinations after reload: %+v", stored)
+	}
+	target := s.deliveryTarget(stored[agentPendingMax]).(hostedDeliveryTarget)
+	if _, err := s.deliveryTarget(stored[0]).(hostedDeliveryTarget).rebind(); !errors.As(err, new(*sessions.AmbiguousError)) {
+		t.Fatalf("legacy receipt with two sources: %v", err)
+	}
+	stale := target
+	stale.destination.SessionSource = "stale"
+	if _, err := stale.rebind(); !errors.Is(err, sessions.ErrSourceChanged) {
+		t.Fatalf("stale source selected a replacement: %v", err)
+	}
+	view := s.externalView(sessions.ExternalReport{Sessions: rows}, ws, "")
+	for i, count := range []int{agentPendingMax, 1} {
+		if v := view.Sessions[i].Scheduled; v == nil || v.Count != count {
+			t.Fatalf("scheduled count for row %d: %+v", i, v)
+		}
+	}
+	request := func(method, source string, peer *hostedCaller) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, f.endpoint("wakes")+"&source="+source, nil)
+		req.SetPathValue("id", f.sid)
+		if peer != nil {
+			req = req.WithContext(context.WithValue(req.Context(), cliCallerKey{}, cliCaller{Agent: true, External: peer}))
+		}
+		w := httptest.NewRecorder()
+		if method == "DELETE" {
+			req.SetPathValue("wake", wake.ID)
+			s.cancelHostedWake(w, req)
+		} else {
+			s.hostedWakes(w, req)
+		}
+		return w
+	}
+	peer := &hostedCaller{Engine: b.Engine, Session: f.sid, Workspace: f.ws, Source: destB.SessionSource}
+	for _, tc := range []struct {
+		source       string
+		caller       *hostedCaller
+		status       int
+		want, absent string
+	}{
+		{"", nil, 409, "session_ambiguous", "private"},
+		{destA.SessionSource, nil, 200, "legacy A", "private B"},
+		{destB.SessionSource, nil, 200, "private B", "private A"},
+		{"", peer, 200, "private B", "private A"},
+		{destA.SessionSource, peer, 409, "调用进程", "private A"},
+	} {
+		w := request("GET", tc.source, tc.caller)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) || strings.Contains(w.Body.String(), tc.absent) {
+			t.Fatalf("list wakes: %d %s", w.Code, w.Body)
+		}
+	}
+	if w := request("DELETE", destA.SessionSource, nil); w.Code != 404 {
+		t.Fatalf("cross-home cancel: %d %s", w.Code, w.Body)
+	}
+	local := httptest.NewRequest("GET", "/api/terminals/other/wakes", nil)
+	local.SetPathValue("id", key)
+	w := httptest.NewRecorder()
+	s.getTerminalWakes(w, local)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"items":[]`) {
+		t.Fatalf("local terminal returned hosted receipts: %d %s", w.Code, w.Body)
+	}
+	if w := request("DELETE", destB.SessionSource, nil); w.Code != 200 {
+		t.Fatalf("cancel after process exit: %d %s", w.Code, w.Body)
+	}
+
+	// A failed turn in B must not discard A's retry, or vice versa.
+	lead := model.Agent{Status: model.Failed, StatusAt: now, Upstream: true}
+	native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{lead}}}
+	for _, it := range []terminalWake{{Origin: a, Destination: destA}, {Origin: b, Destination: destB}, {Origin: a, Destination: destA}} {
+		u := &terminalUnmanaged{identity: it.Origin, State: "error"}
+		if err := s.wakes.observeContinueAt(ptyd.Info{ID: key, Alive: true}, u, native, now, it.Destination); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retries := s.wakes.list(key)[len(stored):]
+	if len(retries) != 2 || retries[0].Destination != destA || retries[1].Destination != destB || retries[0].Status != "pending" || retries[1].Status != "pending" {
+		t.Fatalf("retries crossed sources: %+v", retries)
+	}
+
+	bound := providers.ManualSession{Engine: f.engine, ID: f.sid, Transcript: rows[1].Transcript}
+	if !destB.binds(bound) {
+		t.Fatal("selected CLI record was rejected")
+	}
+	if err := os.Rename(bound.Transcript, bound.Transcript+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(rows[0].Transcript, bound.Transcript); err != nil {
+		t.Fatal(err)
+	}
+	if destA.binds(bound) || destB.binds(bound) {
+		t.Fatal("a hard link is neither the selected home A nor the original file B")
+	}
+	if row, err := target.rebind(); row.Transcript != bound.Transcript || !errors.Is(err, errWakeOrigin) {
+		t.Fatalf("rebind of replaced record: got %q, err=%v", row.Transcript, err)
+	}
+}
+
+func TestHostedRetryRetentionBySource(t *testing.T) {
+	now := time.Now().UTC()
+	key := externalRun("codex", "same-id")
+	var items []terminalWake
+	for _, dest := range []deliveryDestination{
+		{Kind: "tmux", Native: "1:10"}, // legacy receipt
+		{Kind: "tmux", Native: "1:11", SessionSource: "other"},
+	} {
+		items = append(items,
+			terminalWake{Terminal: key, Destination: dest, Source: terminalContinueSource, Status: "cancelled", FinishedAt: now.Add(-time.Hour)},
+			terminalWake{Terminal: key, Destination: dest, Source: "wake", Status: "delivered", FinishedAt: now.Add(-queueSettle / 2)},
+		)
+	}
+	for i := 0; i < terminalWakeHistoryMax; i++ {
+		items = append(items, terminalWake{Source: "wake", Status: "cancelled", FinishedAt: now})
+	}
+	got := retainTerminalWakes(items, now)
+	if len(got) != terminalWakeHistoryMax || !slices.Equal(got[:4], items[:4]) {
+		t.Fatal("history pressure erased one home's retry budget or submit cooldown")
+	}
 }
 
 func TestHostedDeliveryBindsClickedSource(t *testing.T) {
@@ -68,24 +249,6 @@ func TestHostedDeliveryBindsClickedSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Restart A after B, so the real sidebar's PID ordering selects B.
-	pidfile := filepath.Join(f.e.home, "cli.pid")
-	if err := os.Remove(pidfile); err != nil {
-		t.Fatal(err)
-	}
-	command = "exec " + shellQuote([]string{cli, "codex", f.sid, f.transcript, f.control, f.log, pidfile})
-	if b, err := f.tmux("-S", f.socket, "respawn-pane", "-k", "-t", f.pane, command).CombinedOutput(); err != nil {
-		t.Fatalf("private replacement A: %s %v", b, err)
-	}
-	waitFile(t, pidfile)
-	b, err = os.ReadFile(pidfile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.pid, err = strconv.Atoi(string(b))
-	if err != nil || copyPID >= f.pid {
-		t.Fatalf("fixture needs older B and newer A: B=%d A=%d err=%v", copyPID, f.pid, err)
-	}
 	var lastList externalList
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -101,18 +264,22 @@ func TestHostedDeliveryBindsClickedSource(t *testing.T) {
 			}
 		}
 	})
-	eventually(t, "both native copies live and sidebar chooses foreign B", func() bool {
+	eventually(t, "sidebar exposes each live copy with its own identity", func() bool {
 		var listed externalList
 		f.e.api("GET", "/api/sessions/external?ws="+f.ws, nil, &listed)
 		lastList = listed
+		found := map[int]bool{}
 		for _, row := range listed.Sessions {
-			if row.ID == f.sid && row.Engine == f.engine {
-				return row.PID == copyPID && row.Delivery == "tmux" && row.Expected != nil && row.Expected.Origin.PID == copyPID && row.Expected.Origin.Start == procid.Start(copyPID) && row.Expected.Native == nativeSource(otherFile) && procid.Start(f.pid) != ""
+			if row.ID == f.sid && row.Engine == f.engine && row.Live {
+				file := map[int]string{f.pid: f.transcript, copyPID: otherFile}[row.PID]
+				found[row.PID] = file != "" && row.Delivery == "tmux" && row.Expected != nil &&
+					row.Expected.Origin.PID == row.PID && row.Expected.Origin.Start == procid.Start(row.PID) &&
+					row.Expected.Native == nativeSource(file) && row.Source == sessionSourceOf(f.engine, providers.Binding{SessionID: f.sid, Transcript: file})
 			}
 		}
-		return false
+		return found[copyPID] && found[f.pid]
 	})
-	eventually(t, "index prefers A and A is ready to receive", func() bool {
+	eventually(t, "indexed A is ready to receive", func() bool {
 		sess, origin, d, err := f.e.s.hostedSession(f.ws, f.engine, f.sid)
 		if err != nil || sess.Transcript != f.transcript || origin.PID != f.pid {
 			return false
@@ -133,8 +300,37 @@ func TestHostedDeliveryBindsClickedSource(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "身份") && !strings.Contains(w.Body.String(), "来源") {
 		t.Fatalf("source mismatch needs an explicit explanation: %s", w.Body.String())
 	}
-	// Both homes can also be configured. The automatic observer must not
-	// exchange B's error/native source for the index's preferred A either.
+	f.e.s.sessions.AddHome(f.engine, filepath.Join(otherHome, ".codex"))
+	sourceB := sessions.SessionSource(sessions.Session{Engine: f.engine, ID: f.sid, Home: filepath.Join(otherHome, ".codex"), Transcript: otherFile})
+	expectedB := hostedExpected(t, f.engine, f.sid, otherFile, copyPID)
+	t.Run("explicit-source", func(t *testing.T) {
+		const text = "只发送给 B"
+		w := f.e.do("POST", f.endpoint("send")+"&source="+sourceB, map[string]any{"text": text, "expected": expectedB}, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("selected source send: %d %s", w.Code, w.Body.String())
+		}
+		waitWakeText(t, otherLog, pasteStart+text+pasteEnd+"\r")
+		assertWakeAbsent(t, f.log, text)
+	})
+	t.Run("bound-peer", func(t *testing.T) {
+		caller := f.e.s.externalPeer(copyPID)
+		if caller == nil || caller.Expected.Origin.PID != copyPID || caller.Expected.Native != nativeSource(otherFile) {
+			t.Fatalf("same-ID peer bound to wrong source: %+v", caller)
+		}
+	})
+	t.Run("scheduled-source-after-reload", func(t *testing.T) {
+		const text = "定时发送给 B"
+		at := time.Now().Add(time.Hour)
+		w := f.e.do("POST", f.endpoint("wakes")+"&source="+sourceB, map[string]any{"text": text, "notBefore": at, "expected": expectedB}, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("selected source schedule: %d %s", w.Code, w.Body.String())
+		}
+		f.e.s.wakes.reload()
+		f.e.s.wakes.deliverDue(at)
+		waitWakeText(t, otherLog, pasteStart+"[Argo 定时] "+text+pasteEnd+"\r")
+		assertWakeAbsent(t, f.log, text)
+	})
+	// The automatic observer must also keep B's error tied to B's source.
 	at := time.Now().UTC()
 	failure, _ := json.Marshal(map[string]any{"type": "event_msg", "timestamp": at, "payload": map[string]any{"type": "task_complete", "error": map[string]any{"message": "503 upstream failed"}}})
 	for _, file := range []string{otherFile, f.transcript} {
@@ -151,7 +347,6 @@ func TestHostedDeliveryBindsClickedSource(t *testing.T) {
 	if err := os.Chtimes(f.transcript, at.Add(2*time.Second), at.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	f.e.s.sessions.AddHome(f.engine, filepath.Join(otherHome, ".codex"))
 	live := sessions.NewLiveInHomes(f.e.s.sessions)
 	rep, err := live.External(f.e.s.ctx, nil, time.Now())
 	if err != nil {
@@ -159,14 +354,14 @@ func TestHostedDeliveryBindsClickedSource(t *testing.T) {
 	}
 	boundB := false
 	for _, row := range rep.Sessions {
-		if row.ID == f.sid && row.Engine == f.engine {
-			boundB = row.PID == copyPID && row.Transcript == otherFile
+		if row.ID == f.sid && row.Engine == f.engine && row.PID == copyPID {
+			boundB = row.Transcript == otherFile
 		}
 	}
 	sourceA := sessions.SessionSource(sessions.Session{Engine: f.engine, ID: f.sid, Home: filepath.Join(f.e.home, ".codex"), Transcript: f.transcript})
 	sess, origin, _, err := f.e.s.hostedSession(f.ws, f.engine, f.sid, sessions.Selection{Source: sourceA})
 	if !boundB || err != nil || origin.PID != f.pid || sess.Transcript != f.transcript {
-		t.Fatalf("automatic fixture needs B observation and indexed A: B=%v origin=%+v file=%s err=%v", boundB, origin, sess.Transcript, err)
+		t.Fatalf("automatic fixture needs B observation and selected A: B=%v origin=%+v file=%s err=%v", boundB, origin, sess.Transcript, err)
 	}
 	f.e.s.continues.hostedLive = live
 	on := true
@@ -174,10 +369,22 @@ func TestHostedDeliveryBindsClickedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.e.s.continues.observeTerminalErrors(nil)
+	expected := map[int]struct{ native, source string }{
+		f.pid:   {nativeSource(f.transcript), sourceA},
+		copyPID: {nativeSource(otherFile), sourceB},
+	}
 	for _, item := range f.e.s.wakes.list(externalRun(f.engine, f.sid)) {
-		if item.Source == terminalContinueSource && (item.Origin.PID != copyPID || item.Destination.Native != nativeSource(otherFile)) {
-			t.Fatalf("automatic observation of B retargeted indexed A: %+v", item)
+		if item.Source != terminalContinueSource {
+			continue
 		}
+		want, ok := expected[item.Origin.PID]
+		if !ok || item.Destination.Native != want.native || item.Destination.SessionSource != want.source || item.Status != "pending" {
+			t.Fatalf("automatic retry lost its destination: %+v", item)
+		}
+		delete(expected, item.Origin.PID)
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing retries for %v", expected)
 	}
 }
 

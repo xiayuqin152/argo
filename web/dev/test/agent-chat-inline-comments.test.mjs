@@ -296,6 +296,17 @@ test('clampSelectionBarPosition handles below, above flip, clamped, rail avoidan
   assert.equal(below.top, 220 - 50 + 8);
   assert.equal(below.left, Math.round((300 - 100) + 60 - 140));
 
+  const lastLine = {
+    endRect: { left: 300, right: 420, top: 200, bottom: 220 },
+    actionsRect: { top: 223, bottom: 259 },
+    stageRect, barWidth: 280, barHeight: 44,
+  };
+  const afterButtons = clampSelectionBarPosition(lastLine);
+  assert.equal(afterButtons.top, 259 - stageRect.top + 8);
+  const beforeText = clampSelectionBarPosition({ ...lastLine, stageRect: { ...stageRect, height: 245 } });
+  assert.equal(beforeText.placement, 'above');
+  assert.equal(beforeText.top, 200 - stageRect.top - 8 - 44);
+
   // Near bottom -> flips above fullRect
   const above = clampSelectionBarPosition({
     endRect: { left: 300, right: 420, top: 510, bottom: 530 },

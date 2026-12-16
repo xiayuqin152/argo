@@ -257,7 +257,7 @@ func (f *feedConn) Close(code websocket.StatusCode, reason string) error {
 	return f.c.Conn.Close(code, reason)
 }
 
-func git(t *testing.T, dir string, args ...string) string {
+func git(t testing.TB, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "init.defaultBranch=master"}, args...)...)
 	cmd.Dir = dir
@@ -266,6 +266,15 @@ func git(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v %s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func createTestProject(t testing.TB, store *workspace.Store, name string, roots ...string) (workspace.Project, workspace.Workspace) {
+	t.Helper()
+	projects, err := store.CreateProjects(name, roots, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return projects[0].Project, projects[0].Workspace
 }
 
 func write(t *testing.T, path, content string) {

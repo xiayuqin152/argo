@@ -1,12 +1,28 @@
 package providers
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestUsageScannerCancellationAndParseWarning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, path, kiroLine("m", 1, 10, 20, 0, 0))
+	appendRaw(t, path, "{\"type\":\"assistant\",\"usage\":broken}\n")
+	s := NewUsageScanner("claude", path, 0, "", "")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.ReadContext(ctx); !errors.Is(err, context.Canceled) || s.Complete() || s.Offset() != 0 {
+		t.Fatalf("cancelled: err=%v complete=%v offset=%d", err, s.Complete(), s.Offset())
+	}
+	if got, err := s.Read(); err == nil || !s.Complete() || len(got) != 1 || got[0].Input != 10 {
+		t.Fatalf("parse warning: %+v, err=%v complete=%v", got, err, s.Complete())
+	}
+}
 
 func TestUsageScannerClaudeDedupAndIncremental(t *testing.T) {
 	t.Parallel()
@@ -62,6 +78,30 @@ func TestUsageScannerCodexCachedAndModelState(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Input != 1500 || got[0].CacheRead != 500 || got[0].Output != 300 || got[0].Model != "gpt-5-codex" || got[0].CWD != "/work/b" {
 		t.Fatalf("codex event: %+v", got)
+	}
+}
+
+func TestUsageScannerCodexCacheWrite(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	// The same cache-writing call as in TestCodexTokenCountShapes.
+	usage := object{
+		"input_tokens": 4921, "cached_input_tokens": 0, "cache_write_input_tokens": 4918,
+		"output_tokens": 5, "total_tokens": 4926,
+	}
+	writeLines(t, path,
+		native("turn_context", object{"model": "A"}, 0),
+		native("event_msg", object{"type": "thread_settings_applied", "thread_settings": object{"model": "B"}}, 1),
+		native("event_msg", object{"type": "token_count", "info": object{
+			"last_token_usage": usage, "total_token_usage": usage,
+		}}, 2))
+	got, err := NewUsageScanner("codex", path, 0, "", "").Read()
+	if err != nil || len(got) != 1 || got[0].Model != "B" || got[0].Input != 3 || got[0].CacheRead != 0 || got[0].CacheWrite != 4918 || got[0].Output != 5 {
+		t.Errorf("cache-writing call: %+v %v", got, err)
+	}
+	live, err := NewRateScanner("codex", path, 0).Read()
+	if err != nil || len(live) != 1 || live[0].Model != "B" || live[0].Input != 3 || live[0].CacheWrite != 4918 || live[0].Output != 5 {
+		t.Errorf("live accounting: %+v %v", live, err)
 	}
 }
 
@@ -186,6 +226,25 @@ func kiroLine(id string, second int, input, output, read, write int64) object {
 	}
 }
 
+func TestUsageScannerClaudeMissingModel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	first := kiroLine("first", 1, 10, 0, 0, 0)
+	split := kiroLine("first", 2, 10, 20, 0, 0)
+	second := kiroLine("second", 3, 30, 40, 0, 0)
+	delete(obj(split["message"]), "model")
+	delete(obj(second["message"]), "model")
+	writeLines(t, path, first, split, second)
+	history, err := NewUsageScanner("claude", path, 0, "", "").Read()
+	if err != nil || len(history) != 3 || history[0].Model == "" || !history[1].Delta ||
+		history[1].Model != history[0].Model || history[2].Model != "" {
+		t.Errorf("history assigned a previous call's model: %+v, %v", history, err)
+	}
+	rates, err := NewRateScanner("claude", path, 0).Read()
+	if err != nil || len(rates) != 3 || rates[2].Model != "" {
+		t.Errorf("rate assigned a previous call's model: %+v, %v", rates, err)
+	}
+}
+
 func TestUsageScannerClaudeSplitMessageCountsEachMaximum(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "s.jsonl")
@@ -261,5 +320,44 @@ func TestUsageScannerClaudeOver256KiBAndLargeUserImages(t *testing.T) {
 	up := scanner.UpstreamErrors()
 	if len(up) != 1 || up[0].Kind == "" {
 		t.Fatalf("upstream errors from >256 KiB API error = %+v, want 1", up)
+	}
+}
+
+// The position of type varies with CLI version and serialized field order.
+// Neither the leading search window nor a JSONL reader chunk is a record limit.
+func TestUsageScannerLateRecordTypes(t *testing.T) {
+	const stamp = `"timestamp":"2026-11-02T10:00:00Z"`
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	pad := strings.Repeat("x", 300<<10)
+	session := `{"payload":{"id":"s","model":"A","instructions":"` + pad + `"},` + stamp + `,"type":"session_meta"}`
+	picker := `{"type":"event_msg",` + stamp + `,"payload":{"thread_settings":{"model":"B","extra":"` + pad + `"},"type":"thread_settings_applied"}}`
+	count := `{"type":"event_msg",` + stamp + `,"payload":{"info":{"last_token_usage":{"input_tokens":7},"total_token_usage":{"total_tokens":7},"extra":"` + pad + `"},"type":"token_count"}}`
+	if err := os.WriteFile(path, []byte(session+"\n"+picker+"\n"+count+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	history, err := NewUsageScanner("codex", path, 0, "", "").Read()
+	if err != nil || len(history) != 1 || history[0].Input != 7 || history[0].Model != "B" {
+		t.Errorf("late Codex history fields: %+v err=%v", history, err)
+	}
+	rate, err := NewRateScanner("codex", path, 0).Read()
+	if err != nil || len(rate) != 1 || rate[0].Input != 7 || rate[0].Model != "B" {
+		t.Errorf("late Codex rate fields: %+v err=%v", rate, err)
+	}
+
+	path = filepath.Join(t.TempDir(), "claude.jsonl")
+	assistant := `{"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 503 no eligible upstream account"}]},"isApiErrorMessage": true, "type": "assistant",` + stamp + `}`
+	dispatch := `{"message":{"role":"user"},"type": "user",` + stamp + `}`
+	end := `{"type":"system","subtype": "turn_duration",` + stamp + `}`
+	progress := `{"type":"progress","message":"user",` + stamp + `}`
+	if err := os.WriteFile(path, []byte(dispatch+"\n"+assistant+"\n"+end+"\n"+progress+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewUsageScanner("claude", path, 0, "", "")
+	if _, err := s.Read(); err != nil || len(s.UpstreamErrors()) != 1 || s.UpstreamErrors()[0].Kind != UpstreamNoEligible {
+		t.Errorf("spaced Claude error: %+v err=%v", s.UpstreamErrors(), err)
+	}
+	rate, err = NewRateScanner("claude", path, 0).Read()
+	if err != nil || len(rate) != 2 || rate[0].Kind != RateDispatch || rate[1].Kind != RateTurnEnd {
+		t.Errorf("spaced Claude dispatch and end: %+v err=%v", rate, err)
 	}
 }

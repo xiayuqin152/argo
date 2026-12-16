@@ -110,7 +110,7 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 	if err != nil {
 		return TaskMergeResult{}, err
 	}
-	rounds := TaskFamilies(tasks)[family]
+	rounds := familyRounds(tasks, family)
 	last := rounds[len(rounds)-1]
 	if !last.Ended() {
 		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 还在 %s，结束后再合并", family, last.ID, last.Status)
@@ -156,15 +156,15 @@ func MergeTask(id, into string) (TaskMergeResult, error) {
 	}
 	out := TaskMergeResult{Family: family, Branch: w.Branch, Into: top, Target: target, Commit: commit}
 	err = withTaskLock(family, func() error {
-		r, err := ReadTaskReview(family)
+		r, err := readTaskReview(family, true)
 		if err != nil {
 			return err
 		}
 		if r == nil {
-			r = &TaskReview{}
+			r = &taskReviewFile{}
 		}
 		r.State, r.Head, r.Merge, r.Into, r.At = ReviewMerged, head, commit, top, time.Now().UTC()
-		return writeTaskReview(family, *r)
+		return r.write(family, nil)
 	})
 	if err != nil {
 		return out, fmt.Errorf("已把 %s 合并到 %s（%s），但写入审查记录失败：%w", w.Branch, top, commit, err)

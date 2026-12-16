@@ -101,6 +101,7 @@ func taskTestEnvironment(t *testing.T) string {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("HOME", dir)
+	testisolate.CreateNativeHomes(t, dir)
 	// Only the test's own fakes and the system tools: a CLI the developer
 	// has installed (~/.local/bin/dscc, claude) must not stand in for a fake
 	// a test forgot to write.
@@ -135,7 +136,7 @@ func taskTestEnvironment(t *testing.T) string {
 	// must not queue on whatever this machine is doing (FT20-02). A test
 	// that exercises the sample replaces readTaskUsage itself.
 	oldUsage := readTaskUsage
-	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
 	t.Cleanup(func() { readTaskUsage = oldUsage })
 	return dir
 }
@@ -545,7 +546,7 @@ func TestTaskRunnerProcess(t *testing.T) {
 	// is doing (FT20-02); a test of the sample sets LOOM_TASK_TEST_USAGE.
 	// Recheck quickly for every time-held queue reason (including QueueAfter)
 	// so test cleanup's awaitNoWaker never stalls on the 30 s production poll.
-	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
 	taskLoadRecheck = 50 * time.Millisecond
 	if file := os.Getenv("LOOM_TASK_TEST_LOAD"); file != "" {
 		// TestTaskQueueHoldsForLoad: runners and the queue waker read the
@@ -556,7 +557,7 @@ func TestTaskRunnerProcess(t *testing.T) {
 		// TestTaskQueueHoldsForUsage: the runners and the queue waker read
 		// the CPU/memory sample from the test's file, and the waker
 		// rechecks quickly.
-		readTaskUsage = func() (TaskUsage, error) { return readTestUsage(file) }
+		readTaskUsage = func(context.Context) (TaskUsage, error) { return readTestUsage(file) }
 	}
 	if v := os.Getenv("LOOM_TASK_TEST_AUTO_BACKOFF"); v != "" {
 		// TestAutoContinue*: the backoff before a continuation after an
@@ -944,6 +945,30 @@ func TestWaitTasksSingleTask(t *testing.T) {
 	}
 }
 
+func TestTaskWaitLostRunnerDuringRetry(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	retry := time.Now().Add(time.Minute)
+	meta := TaskMeta{ID: "lost-retry", Status: TaskStarting, Attempts: 1, RetryAt: &retry,
+		RunnerPID: exitedTaskPID(t), StopRequested: true, Created: time.Now()}
+	writeTaskFixture(t, meta, "prompt")
+	ids := []string{meta.ID}
+	if _, err := WaitTaskResults(ids, 200*time.Millisecond); !errors.Is(err, ErrWaitTimeout) {
+		t.Fatalf("initial wait skipped grace: %v", err)
+	}
+	// --active may span the entire grace without converging a record.
+	rows, err := WaitTaskExecutions(ids, taskMissingGrace, true, false)
+	if !errors.Is(err, ErrWaitTimeout) || len(rows) != 1 || rows[0].Status != TaskStarting || mustRead(t, meta.ID).Ended() {
+		t.Fatalf("frozen wait changed the retry: %+v %v", rows, err)
+	}
+	rows, err = WaitAnyTask(ids, time.Second, true)
+	if err != nil || len(rows) != 1 || rows[0].Status != TaskCancelled || rows[0].RetryAt != nil || rows[0].ErrorCode != "" {
+		t.Fatalf("process-only wait missed cancellation after grace: %+v %v", rows, err)
+	}
+}
+
 func TestReconcileTask(t *testing.T) {
 	if isolate(t) {
 		return
@@ -969,12 +994,42 @@ func TestReconcileTask(t *testing.T) {
 			t.Fatalf("reconciliation ignored latest metadata: %+v %v", got, err)
 		}
 	}
+	// A retry can have started and exited between the liveness probe and
+	// the locked reread. Its owner still gets its own final-write grace.
+	current := meta
+	current.Attempts++
+	current.PID = exitedTaskPID(t)
+	if err := writeTask(current); err != nil {
+		t.Fatal(err)
+	}
+	missing := time.Now().Add(-taskMissingGrace)
+	got, err := reconcileTask(meta, &missing)
+	if err != nil || got.Status != TaskRunning || got.Attempts != current.Attempts || !missing.IsZero() {
+		t.Fatalf("retry inherited previous absence: status=%s attempts=%d err=%v", got.Status, got.Attempts, err)
+	}
 }
 
 func TestTaskMemberRefresh(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	t.Run("replacementOwnerGetsFreshGrace", func(t *testing.T) {
+		taskTestEnvironment(t)
+		meta := TaskMeta{ID: "replace", Status: TaskRunning, RunnerPID: exitedTaskPID(t), RunnerStart: "first"}
+		writeTaskFixture(t, meta, "prompt")
+		member := &taskMember{}
+		if err := member.refresh(meta.ID, "root"); err != nil {
+			t.Fatal(err)
+		}
+		member.missingSince = time.Now().Add(-taskMissingGrace)
+		meta.RunnerStart = "replacement"
+		if err := writeTask(meta); err != nil {
+			t.Fatal(err)
+		}
+		if err := member.refresh(meta.ID, "root"); err != nil || member.meta.Status != TaskRunning || member.missingSince.IsZero() {
+			t.Fatalf("new owner inherited the prior grace: %s %v", member.meta.Status, err)
+		}
+	})
 	t.Run("replacementWithSameSizeAndTime", func(t *testing.T) {
 		taskTestEnvironment(t)
 		meta := TaskMeta{ID: "replace", Status: "running", RunnerPID: os.Getpid()}
@@ -1342,6 +1397,9 @@ func TestStartingTaskWithoutRunnerWaitsForStartTimeout(t *testing.T) {
 	}
 	if got.Status != TaskStarting {
 		t.Fatalf("task without a recorded runner = %s %q, want starting until StartTimeout", got.Status, got.Error)
+	}
+	if got, err := waitTask("norunner", taskMissingGrace+200*time.Millisecond); !errors.Is(err, ErrWaitTimeout) || got.Status != TaskStarting {
+		t.Fatalf("wait mistook an unpublished runner for a lost one: %s %v", got.Status, err)
 	}
 }
 

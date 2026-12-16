@@ -92,7 +92,7 @@ function fixture() {
     chooseScope(label) { find(root, node => node.selector === 'button.ahp-scope-btn' && node.textContent === label).onclick(); },
     chooseWorkspace(id) { app.wsId = id; app.ws = { projectId: app.workspaces.find(w => w.id === id).projectId }; bus.emit('workspace'); },
     search(query) { const input = find(root, 'input.text.ahp-search'); input.value = query; input.oninput(); },
-    close() { find(root, node => node['aria-label'] === '收起会话历史').onclick(); },
+    close() { context.setRightPanel('none'); },
     refresh() { find(root, node => node['aria-label'] === '刷新会话历史').onclick(); },
     more() { find(root, 'button.btn.sm.ahp-more').onclick(); },
     rows: () => findAll(root, 'div.ahp-row'),

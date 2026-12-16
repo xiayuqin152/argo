@@ -228,6 +228,82 @@ func TestNativeTitleSyncManagedClaudeAfterClear(t *testing.T) {
 	}
 }
 
+func TestNativeTitleSyncManagedReboundHome(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, _, sid, m, _ := savedLaunchFixture(t, engine)
+			s.ctx = t.Context()
+			s.nativeTitles = newNativeTitleSyncer(s)
+			read := func(path string) string {
+				t.Helper()
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			newHome := t.TempDir()
+			rel, err := filepath.Rel(m.NativeHome, m.Transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newTranscript := filepath.Join(newHome, rel)
+			write(t, newTranscript, read(m.Transcript))
+			if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: sid, Transcript: newTranscript}); err != nil {
+				t.Fatal(err)
+			}
+			oldTitleFile, newTitleFile := m.Transcript, newTranscript
+			idKey, titleKey := "sessionId", "customTitle"
+			if engine == "codex" {
+				oldTitleFile = filepath.Join(m.NativeHome, "session_index.jsonl")
+				if target, ok := resolveManagedNativeTitleTarget(m, ""); ok {
+					t.Fatalf("a foreign rollout alone authorized a rename: %+v", target)
+				}
+				m.NativeHome = newHome
+				newTitleFile = filepath.Join(newHome, "session_index.jsonl")
+				idKey, titleKey = "id", "thread_name"
+				for _, file := range []string{oldTitleFile, newTitleFile} {
+					write(t, file, `{"id":"`+sid+`","thread_name":"same old title"}`+"\n")
+				}
+			}
+			original := read(oldTitleFile)
+			const renamed = "New title in bound home"
+			m.Title = renamed
+			if err := store.Write(m.ID, "manifest.json", m); err != nil {
+				t.Fatal(err)
+			}
+			s.syncManagedNativeTitle(m, "", renamed, 0)
+			if got := lastJSONLine(t, newTitleFile); got[idKey] != sid || got[titleKey] != renamed {
+				t.Fatalf("new native source did not receive the rename: %+v", got)
+			}
+			if got := read(oldTitleFile); got != original {
+				t.Fatalf("rename changed the original native source: %q", got)
+			}
+			m.Title = ""
+			if err := store.Write(m.ID, "manifest.json", m); err != nil {
+				t.Fatal(err)
+			}
+			s.syncManagedNativeTitle(m, renamed, "", 0)
+			if engine == "claude" {
+				if got := lastJSONLine(t, newTitleFile); got[idKey] != sid || got[titleKey] != "" {
+					t.Fatalf("new Claude source did not receive a clear: %+v", got)
+				}
+			} else if got := read(newTitleFile); strings.Contains(got, sid) {
+				t.Fatalf("new Codex source still holds the cleared title: %q", got)
+			}
+			if got := read(oldTitleFile); got != original {
+				t.Fatalf("clear changed the original native source: %q", got)
+			}
+			if err := store.WriteFile(m.ID, "binding.json", []byte(`{"session_id":`)); err != nil {
+				t.Fatal(err)
+			}
+			if target, ok := resolveManagedNativeTitleTarget(m, ""); ok {
+				t.Fatalf("unreadable binding resolved a native write target: %+v", target)
+			}
+		})
+	}
+}
+
 func TestNativeTitleSyncDelayedWatcher(t *testing.T) {
 	if isolate(t) {
 		return

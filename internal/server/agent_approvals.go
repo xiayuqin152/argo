@@ -341,7 +341,7 @@ func (a *agentApprovals) saveLocked() error {
 	return approvalState.Write(a.path, approvalFile{Version: approvalState.Current, Items: a.items})
 }
 
-func (a *agentApprovals) create(p argocli.Request, route argocli.Route, caller cliCaller) (agentApproval, error) {
+func (a *agentApprovals) create(ctx context.Context, p argocli.Request, route argocli.Route, caller cliCaller) (agentApproval, error) {
 	var origin terminalAgentIdentity
 	feedbackError := ""
 	var bindErr error
@@ -364,6 +364,9 @@ func (a *agentApprovals) create(p argocli.Request, route argocli.Route, caller c
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	item := &agentApproval{ID: id, Run: caller.Run, Terminal: caller.Terminal, Origin: origin, Creator: caller.Creator, FeedbackError: feedbackError, Workspace: caller.Workspace, Method: p.Method, Path: p.Path, Pattern: route.Pattern, Capability: route.Capability, Summary: summary, Status: approvalPending, Body: body, IfMatch: p.IfMatch, CreatedAt: a.now().UTC(), detailsCache: &approvalDetailsCache{ready: true, val: details}}
+	if err := ctx.Err(); err != nil {
+		return agentApproval{}, err
+	}
 	a.items = append(a.items, item)
 	if err := a.saveLocked(); err != nil {
 		a.items = a.items[:len(a.items)-1]

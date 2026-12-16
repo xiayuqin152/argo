@@ -35,18 +35,14 @@ import (
 )
 
 const (
-	// cacheVersion 10 keeps first prompts starting with <pasted_content> or
-	// <image> and aligns first_reply with the first kept user prompt. The index
-	// is cache state (D68): a cache older than minCacheVersion is dropped and
-	// rebuilt by the next normal scan.
-	cacheVersion = 10
-	// v9 and older dropped prompts beginning with '<' (including <pasted_content>
-	// and <image>), leaving first_prompt mismatched behind cached offsets.
-	minCacheVersion = 10
+	// v12 fixed Persona controls. v13 reindexes Claude at the launch cwd
+	// while retaining v12 Codex offsets.
+	cacheVersion    = 13
+	minCacheVersion = 12
 	// maxRecord bounds one decoded JSONL record. Longer records are skipped
 	// (their bytes still advance the offset); native attachments can be large.
 	maxRecord = 8 << 20
-	// headBytes identifies a file across replacements without hashing it all.
+	// headBytes bounds the prefix checked for in-place changes.
 	headBytes = 4096
 	// firstPromptLimit keeps a pasted message from being stored verbatim at
 	// an unbounded size in the private cache and API response.
@@ -86,11 +82,15 @@ type Session struct {
 	// Home and Transcript are for the daemon only: resume/fork launches need
 	// the native config directory and record path, which must never come from
 	// an HTTP client.
-	Home          string `json:"-"`
-	Transcript    string `json:"-"`
-	recordSize    int64
-	recordModTime time.Time
-	recordHead    string
+	Home       string `json:"-"`
+	Transcript string `json:"-"`
+	record     recordVersion
+}
+
+// Keep the index's file identity with the record through live and ended views.
+type recordVersion struct {
+	stamp providers.TranscriptStamp
+	head  string
 }
 
 // Options overrides the detected native homes and cache location; all empty
@@ -113,11 +113,13 @@ type Index struct {
 	vaultSnapshot       []Session
 	lastPublishedStates map[string]publishedStateStamp
 	vaultGen            uint64 // bumped on every published snapshot; a vault body-search cache key
-	vaultStatus   ScanStatus
-	vaultQueued   bool
-	vaultRescan   bool // forced invalidation arriving during a background scan
-	opts          Options
-	purged        uint64 // purges seen
+	vaultStatus         ScanStatus
+	vaultScan           *scanCompletion // the current scan, including synchronous callers
+	vaultRefresh        *scanCompletion // a queued refresh and all of its passes
+	vaultRescan         bool            // forced invalidation arriving during a background scan
+	vaultDirty          bool            // native changes since the last scan began
+	opts                Options
+	purged              uint64 // purges seen
 
 	favoritesMu       sync.Mutex
 	favoritesLoaded   bool
@@ -132,8 +134,7 @@ type Index struct {
 	extraClaude []string // profile-native_home directories, from AddHome
 	extraCodex  []string
 	// unsaved marks states Touch advanced; the next scan persists them.
-	unsaved    bool
-	titleCache map[string]titleCache // session_index.jsonl by path; under mu
+	unsaved bool
 
 	// scanGate serializes scans without making a caller wait past its
 	// context. A first scan can take minutes; list/lookup requests (and the
@@ -200,10 +201,7 @@ type fileState struct {
 	Origin     string    `json:"origin,omitempty"`
 	// Interactive: some record was written by a person at the CLI (BG120-01).
 	Interactive bool `json:"interactive,omitempty"`
-	// Size and ModTime are the file's stat at the last scan: an unchanged
-	// file is neither read nor hashed again (sessions_ux S11).
-	Size    int64     `json:"size,omitempty"`
-	ModTime time.Time `json:"mtime,omitzero"`
+	providers.TranscriptStamp
 
 	seenPrompts *promptSet `json:"-"`
 }
@@ -468,7 +466,7 @@ func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string,
 			ix.recordSourceReadErrorFrom("codex", home, err, prevStates, next)
 		}
 		ix.vaultTotal(len(files))
-		titles := ix.threadTitles(home)
+		titles := providers.CodexThreadTitles(home)
 		if err := ix.scanHomeFiles(ctx, "codex", home, files, titles, prevStates, next, &dirty); err != nil {
 			return nil, false, err
 		}
@@ -678,18 +676,28 @@ func (ix *Index) Touch(ctx context.Context, engine, home, path string) (Session,
 		if prev != nil {
 			delete(ix.states, path)
 			ix.unsaved = true
+			if prev.Root {
+				ix.InvalidateVault()
+			}
 		}
 		return Session{}, false, nil
 	}
 	if engine == "codex" && st.ID != "" {
 		// A native rename need not append to the rollout. Reuse the same
-		// size/mtime-keyed title index as a full library scan.
-		title := ix.threadTitles(home)[st.ID]
-		changed = changed || st.CustomTitle != title
-		st.CustomTitle = title
+		// title index as a full library scan. A failed read keeps the last title.
+		if titles := providers.CodexThreadTitles(home); titles != nil {
+			title := titles[st.ID]
+			changed = changed || st.CustomTitle != title
+			st.CustomTitle = title
+		}
 	}
 	ix.states[path] = st
-	ix.unsaved = ix.unsaved || changed || prev == nil
+	if changed || prev == nil {
+		ix.unsaved = true
+		if st.Root || (prev != nil && prev.Root) {
+			ix.InvalidateVault()
+		}
+	}
 	s, ok := sessionOf(st)
 	return s, ok, nil
 }
@@ -712,7 +720,7 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 			ix.Refresh(ctx, true)
 		} else {
 			ix.vaultMu.Lock()
-			if ix.vaultQueued {
+			if ix.vaultRefresh != nil {
 				ix.vaultRescan = true
 			}
 			ix.vaultMu.Unlock()
@@ -726,12 +734,6 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 	changed := false
 	switch engine {
 	case "codex":
-		if ix.titleCache != nil && home != "" {
-			delete(ix.titleCache, filepath.Join(home, "session_index.jsonl"))
-			if canon := paths.Canonical(home); canon != "" && canon != home {
-				delete(ix.titleCache, filepath.Join(canon, "session_index.jsonl"))
-			}
-		}
 		if len(ix.states) > 0 && sessionID != "" {
 			var titlesByHome map[string]map[string]string
 			for path, st := range ix.states {
@@ -746,13 +748,10 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 				}
 				titles, ok := titlesByHome[st.Home]
 				if !ok {
-					if ix.titleCache != nil {
-						delete(ix.titleCache, filepath.Join(st.Home, "session_index.jsonl"))
-					}
-					titles = ix.threadTitles(st.Home)
+					titles = providers.CodexThreadTitles(st.Home)
 					titlesByHome[st.Home] = titles
 				}
-				if title := titles[st.ID]; st.CustomTitle != title {
+				if title := titles[st.ID]; titles != nil && st.CustomTitle != title {
 					cp := *st
 					cp.CustomTitle = title
 					ix.states[path] = &cp
@@ -870,9 +869,10 @@ func (ix *Index) Homes() (claude, codex []string) {
 func (ix *Index) homes() (claude, codex []string) {
 	claude = append([]string(nil), ix.opts.ClaudeHomes...)
 	codex = append([]string(nil), ix.opts.CodexHomes...)
+	// Leave link/.. intact until dedupe resolves the directory on disk.
 	if len(claude) == 0 {
 		if h, err := os.UserHomeDir(); err == nil {
-			claude = append(claude, filepath.Join(h, ".claude"))
+			claude = append(claude, h+"/.claude")
 		}
 		if h := os.Getenv("CLAUDE_CONFIG_DIR"); h != "" {
 			claude = append(claude, h)
@@ -880,7 +880,7 @@ func (ix *Index) homes() (claude, codex []string) {
 	}
 	if len(codex) == 0 {
 		if h, err := os.UserHomeDir(); err == nil {
-			codex = append(codex, filepath.Join(h, ".codex"))
+			codex = append(codex, h+"/.codex")
 		}
 		if h := os.Getenv("CODEX_HOME"); h != "" {
 			codex = append(codex, h)
@@ -895,13 +895,13 @@ func (ix *Index) homes() (claude, codex []string) {
 // commonly reached through a symlink alias (/home -> /real/home, a macOS
 // /tmp), and the same directory must not be indexed twice: the list would
 // collapse the duplicate rows, but Delete would then find two records for one
-// session and refuse. Canonical also resolves the nearest existing ancestor
+// session and refuse. SessionDir also resolves the nearest existing ancestor
 // for a home that does not exist yet.
 func dedupe(homes []string) []string {
 	seen := map[string]bool{}
 	out := make([]string, 0, len(homes))
 	for _, home := range homes {
-		home = paths.Canonical(home)
+		home = providers.SessionDir(home)
 		if home == "" || seen[home] {
 			continue
 		}
@@ -956,6 +956,11 @@ func readSessionDir(ctx context.Context, dir string, visit func(os.DirEntry) err
 	}
 }
 
+// Only native files are sources. A symlink would index its target twice.
+func transcriptEntry(e os.DirEntry) bool {
+	return e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".jsonl") && !strings.HasPrefix(e.Name(), ".")
+}
+
 // claudeFiles lists main session transcripts. Subagent records below a
 // session's subagents/ directory are part of another conversation's team,
 // not entries of the history library.
@@ -969,10 +974,9 @@ func claudeFiles(ctx context.Context, home string) ([]string, error) {
 		}
 		dir := filepath.Join(projects, d.Name())
 		err := readSessionDir(ctx, dir, func(e os.DirEntry) error {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") || strings.HasPrefix(e.Name(), ".") {
-				return nil
+			if transcriptEntry(e) {
+				files = append(files, filepath.Join(dir, e.Name()))
 			}
-			files = append(files, filepath.Join(dir, e.Name()))
 			return nil
 		})
 		if err != nil {
@@ -1034,7 +1038,7 @@ func codexFiles(ctx context.Context, home string) ([]string, error) {
 				}
 				return nil
 			}
-			if strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasPrefix(d.Name(), ".") {
+			if transcriptEntry(d) {
 				files = append(files, path)
 			}
 			return nil
@@ -1057,122 +1061,98 @@ func codexFiles(ctx context.Context, home string) ([]string, error) {
 	return files, errors.Join(failures...)
 }
 
+// appendHead returns the new prefix hash only for growth on the same file
+// with an intact old prefix. Equal-size edits can change any record behind
+// the offset, so a matching prefix cannot justify resuming in that case.
+func (st *fileState) appendHead(f *os.File, stamp providers.TranscriptStamp) (string, error) {
+	if st == nil || stamp.Size < st.Offset || st.Offset < min(st.Size, headBytes) {
+		return "", nil
+	}
+	return appendedHead(f, st.TranscriptStamp, st.Head, stamp)
+}
+
+func appendedHead(f *os.File, previous providers.TranscriptStamp, head string, stamp providers.TranscriptStamp) (string, error) {
+	old := min(previous.Size, headBytes)
+	if old == 0 || previous.Identity != stamp.Identity || stamp.Size <= previous.Size {
+		return "", nil
+	}
+	var b [headBytes]byte
+	n, err := f.ReadAt(b[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if int64(n) < old || hashBytes(b[:old]) != head {
+		return "", nil
+	}
+	if int64(n) == old {
+		return head, nil
+	}
+	return hashBytes(b[:n]), nil
+}
+
 // update returns path's state after reading what was appended since prev.
 // It parses into a copy: prev is the published state (ix.states), and a read
 // that fails midway (a cancelled scan, an I/O error) must not leave records
 // counted under an offset that did not advance (BG488-01). On such a failure
-// prev is kept unchanged, and its old size makes the next scan retry.
+// prev is kept unchanged, and its old stamp makes the next scan retry.
 func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fileState) (*fileState, bool, error) {
-	info, err := os.Stat(path)
+	var cached providers.TranscriptStamp
+	if prev != nil {
+		cached = prev.TranscriptStamp
+	}
+	f, info, err := providers.OpenChangedTranscript(path, cached)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, prev != nil, nil
 		}
 		return prev, false, err
 	}
+	if f == nil {
+		return prev, false, nil
+	}
+	defer f.Close()
 	if info.IsDir() {
 		return nil, prev != nil, nil
 	}
-	if prev != nil && !prev.ModTime.IsZero() && info.Size() == prev.Size && info.ModTime().Equal(prev.ModTime) {
-		// Unchanged since the last scan. A rewrite to the same length that
-		// also restores the exact mtime is not noticed; the CLIs only append.
-		return prev, false, nil
-	}
-	var f *os.File
-	defer func() {
-		if f != nil {
-			_ = f.Close()
-		}
-	}()
-	var computedHead string
-	good := prev
-	if prev != nil {
-		reset := info.Size() < prev.Offset
-		if !reset && prev.Offset < headBytes && info.Size() != prev.Offset {
-			if prev.Offset > 0 && prev.Size == prev.Offset && info.Size() > prev.Offset && prev.Head != "" {
-				f, err = os.Open(path)
-				if err != nil {
-					return good, false, readFailure(path, err)
-				}
-				var b [headBytes]byte
-				n, rerr := f.ReadAt(b[:], 0)
-				if rerr != nil && !errors.Is(rerr, io.EOF) {
-					return good, false, readFailure(path, rerr)
-				}
-				if int64(n) < prev.Size {
-					reset = true
-				} else {
-					sumOld := sha256.Sum256(b[:prev.Size])
-					var hexOld [sha256.Size * 2]byte
-					hex.Encode(hexOld[:], sumOld[:])
-					if string(hexOld[:]) != prev.Head {
-						reset = true
-					} else {
-						sumNew := sha256.Sum256(b[:n])
-						var hexNew [sha256.Size * 2]byte
-						hex.Encode(hexNew[:], sumNew[:])
-						computedHead = string(hexNew[:])
-					}
-				}
-			} else {
-				reset = true
-			}
-		} else if !reset && prev.Head != "" && (info.Size() == prev.Offset || prev.Offset >= headBytes) {
-			// A replaced file can keep its length; the head hash tells it
-			// apart from an unchanged one. An append leaves the head alone.
-			f, err = os.Open(path)
-			if err != nil {
-				return good, false, readFailure(path, err)
-			}
-			computedHead, err = headHashFile(f)
-			if err != nil {
-				return good, false, readFailure(path, err)
-			}
-			if computedHead != prev.Head {
-				reset = true
-			}
-		}
-		if reset {
-			prev = nil
-			computedHead = ""
+	stamp := providers.StampTranscript(info)
+	if stamp.Size > 0 {
+		if err := stamp.WaitStable(ctx); err != nil {
+			return prev, false, readFailure(path, err)
 		}
 	}
-	if prev == nil {
-		prev = &fileState{Path: path, Engine: engine, Home: home, Root: engine == "claude"}
+	head, err := prev.appendHead(f, stamp)
+	if err != nil {
+		return prev, false, readFailure(path, err)
+	}
+	var st *fileState
+	if head == "" {
+		st = &fileState{Path: path, Engine: engine, Home: home, Root: engine == "claude"}
 	} else {
 		cp := *prev
 		cp.seenPrompts = prev.seenPrompts.clone()
-		prev = &cp
+		cp.Head = head
+		st = &cp
 	}
-	hadUpdated := !prev.Updated.IsZero()
-	startOffset := prev.Offset
+	hadUpdated := !st.Updated.IsZero()
+	startOffset := st.Offset
 	sawTitle := false
 	sawNonTitle := false
 	lastType := ""
-	changed := false
-	if info.Size() > prev.Offset {
-		if f == nil {
-			f, err = os.Open(path)
-			if err != nil {
-				return good, false, readFailure(path, err)
-			}
-		}
-		if computedHead != "" {
-			prev.Head = computedHead
-		}
+	if stamp.Size > st.Offset {
 		var hr *headHashReader
-		if prev.Head == "" {
-			if prev.Offset == 0 {
-				hr = &headHashReader{}
-			} else {
-				prev.Head, err = headHashFile(f)
-				if err != nil {
-					return good, false, readFailure(path, err)
-				}
-			}
+		if st.Offset == 0 {
+			hr = &headHashReader{}
 		}
-		offset, err := consumeFileHead(ctx, f, prev.Offset, hr, func(line []byte) {
-			recType := parseLine(engine, prev, line)
+		// Prompt IDs are absent after a restart or a scan too large to
+		// cache. Rebuild them only when another prompt can change the count.
+		needIDs := engine == "codex" && st.Messages > 0 && st.seenPrompts == nil
+		var replayErr error
+		offset, err := consumeFileHead(ctx, f, st.Offset, hr, func(line []byte) {
+			if needIDs && navRecordWanted("codex", "user", line) {
+				st.seenPrompts, replayErr = priorCodexPrompts(ctx, f, startOffset)
+				needIDs = false
+			}
+			recType := parseLine(engine, st, line)
 			lastType = recType
 			if engine == "claude" && isClaudeTitleType(recType) {
 				sawTitle = true
@@ -1184,33 +1164,48 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 			lastType = ""
 		})
 		if err != nil {
-			return good, false, readFailure(path, err)
+			return prev, false, readFailure(path, err)
+		}
+		if replayErr != nil {
+			return prev, false, readFailure(path, replayErr)
+		}
+		if engine == "codex" && st.seenPrompts != nil && len(st.seenPrompts.seen) > maxSeenPrompts {
+			st.seenPrompts = nil
 		}
 		if hr != nil {
-			prev.Head = hr.hash()
+			st.Head = hashBytes(hr.buf[:hr.n])
 		}
-		if offset != prev.Offset {
-			prev.Offset = offset
-			changed = true
-		}
+		st.Offset = offset
 	}
-	if prev.ID == "" {
+	if st.ID == "" {
 		if engine == "claude" {
-			prev.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
-		} else if id := codexMetaID(path); id != "" {
-			prev.ID = id
+			st.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		} else {
+			st.ID = codexMetaIDFile(f)
 		}
 	}
-	titleOnlyAppend := hadUpdated && prev.Offset > startOffset && sawTitle && !sawNonTitle
-	coldTrailingCustomTitle := !hadUpdated && engine == "claude" && !prev.Updated.IsZero() && lastType == "custom-title"
-	if !titleOnlyAppend && !coldTrailingCustomTitle && (prev.Updated.IsZero() || info.ModTime().After(prev.Updated)) {
-		prev.Updated = info.ModTime()
+	titleOnlyAppend := hadUpdated && st.Offset > startOffset && sawTitle && !sawNonTitle
+	coldTrailingCustomTitle := !hadUpdated && engine == "claude" && !st.Updated.IsZero() && lastType == "custom-title"
+	if !titleOnlyAppend && !coldTrailingCustomTitle && (st.Updated.IsZero() || info.ModTime().After(st.Updated)) {
+		st.Updated = info.ModTime()
 	}
-	if prev.Size != info.Size() || !prev.ModTime.Equal(info.ModTime()) {
-		prev.Size, prev.ModTime = info.Size(), info.ModTime()
-		changed = true
+	// Codex titles come from a different file. Keep the last good title
+	// for this thread if that index fails to load during a rebuild.
+	if engine == "codex" && prev != nil && st.ID == prev.ID {
+		st.CustomTitle = prev.CustomTitle
 	}
-	return prev, changed, nil
+	st.TranscriptStamp = stamp
+	return st, true, nil
+}
+
+func priorCodexPrompts(ctx context.Context, f *os.File, end int64) (*promptSet, error) {
+	var prior fileState
+	want := func(line []byte) bool { return navRecordWanted("codex", "user", line) }
+	err := walkReplay(ctx, f, max(0, end-maxRecord), end, maxRecord, want, func(_, _ int64, line []byte) (bool, error) {
+		parseLine("codex", &prior, line)
+		return true, nil
+	})
+	return prior.seenPrompts, err
 }
 
 func defaultRecordReader(f *os.File) io.Reader { return f }
@@ -1236,8 +1231,8 @@ func (h *headHashReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (h *headHashReader) hash() string {
-	sum := sha256.Sum256(h.buf[:h.n])
+func hashBytes(b []byte) string {
+	sum := sha256.Sum256(b)
 	var hexBuf [sha256.Size * 2]byte
 	hex.Encode(hexBuf[:], sum[:])
 	return string(hexBuf[:])
@@ -1356,10 +1351,7 @@ func headHashFile(f *os.File) (string, error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	sum := sha256.Sum256(b[:n])
-	var hexBuf [sha256.Size * 2]byte
-	hex.Encode(hexBuf[:], sum[:])
-	return string(hexBuf[:]), nil
+	return hashBytes(b[:n]), nil
 }
 
 type sourceKey struct {
@@ -1430,7 +1422,7 @@ func projectSession(st *fileState, native string) Session {
 		Engine: st.Engine, ID: st.ID, NativeTitle: native, FirstPrompt: st.FirstPrompt, RecentPrompt: st.RecentPrompt, FirstReply: st.FirstReply, Empty: st.Messages == 0 && st.FirstPrompt == "",
 		CWD: st.CWD, Created: st.Created, Updated: st.Updated, Messages: st.Messages,
 		Origin: st.Origin, Kind: KindOf(st.Engine, st.Origin), Home: st.Home, Transcript: st.Path,
-		recordSize: st.Size, recordModTime: st.ModTime, recordHead: st.Head,
+		record: recordVersion{st.TranscriptStamp, st.Head},
 	}
 	if st.Interactive {
 		s.Kind = KindInteractive
@@ -1485,11 +1477,6 @@ func (r *sessionRawJSON) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-type indexTextBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
 type claudeIndexWire struct {
 	Type              string         `json:"type"`
 	Timestamp         string         `json:"timestamp"`
@@ -1519,7 +1506,7 @@ type codexIndexWire struct {
 	} `json:"metadata"`
 }
 
-func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks []indexTextBlock, fallback bool) {
+func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks []providers.TextBlock, fallback bool) {
 	b := bytes.TrimSpace(raw)
 	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
 		return false, "", nil, false
@@ -1541,7 +1528,7 @@ func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks [
 	return false, "", nil, false
 }
 
-func replyPreviewWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+func replyPreviewWire(isStr bool, strVal string, blocks []providers.TextBlock) string {
 	oneLine := func(raw string) string {
 		return model.OneLineBounded(redact.Text(raw), firstReplyLimit)
 	}
@@ -1559,57 +1546,11 @@ func replyPreviewWire(isStr bool, strVal string, blocks []indexTextBlock) string
 	return ""
 }
 
-func codexUserContentTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+func codexUserMessageWire(isStr bool, strVal string, blocks []providers.TextBlock) providers.CodexUserMessage {
 	if isStr {
-		return strVal
+		blocks = []providers.TextBlock{{Type: "text", Text: strVal}}
 	}
-	var parts []string
-	blockType := func(k int) string { return blocks[k].Type }
-	blockText := func(k int) string { return blocks[k].Text }
-	for i := range blocks {
-		switch blocks[i].Type {
-		case "text", "input_text", "output_text":
-			if providers.IsCodexImageFramingBlock(i, len(blocks), blockType, blockText) {
-				continue
-			}
-			if blocks[i].Text != "" {
-				parts = append(parts, blocks[i].Text)
-			}
-		}
-	}
-	return strings.Join(parts, "\n")
-}
-
-func claudeUserPromptTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
-	if isStr {
-		if strVal == "" || providers.IsHarnessInjectedUserText(strVal) {
-			return ""
-		}
-		return strVal
-	}
-	var first string
-	var parts []string
-	for i := range blocks {
-		if blocks[i].Type != "text" {
-			continue
-		}
-		t := blocks[i].Text
-		if strings.TrimSpace(t) == "" || providers.IsHarnessInjectedUserText(t) {
-			continue
-		}
-		if first == "" && parts == nil {
-			first = t
-		} else {
-			if parts == nil {
-				parts = []string{first}
-			}
-			parts = append(parts, t)
-		}
-	}
-	if parts != nil {
-		return strings.Join(parts, "\n")
-	}
-	return first
+	return providers.CodexUserChunks(blocks)
 }
 
 func noteClaudeSessionPromptKeys(st *fileState, uuid, originMsgID string) bool {
@@ -1712,7 +1653,7 @@ func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 	}
 	var isStr bool
 	var strVal string
-	var blocks []indexTextBlock
+	var blocks []providers.TextBlock
 	needContent := (w.Type == "user" && !w.IsSidechain && !w.IsCompactSummary && !w.IsMeta && !(origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification")) ||
 		(w.Type == "assistant" && st.FirstReply == "" && st.FirstPrompt != "" && !w.IsSidechain && !w.IsAPIErrorMessage)
 	if needContent {
@@ -1745,7 +1686,8 @@ func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 	if w.SessionID != "" {
 		st.ID = w.SessionID
 	}
-	if w.CWD != "" {
+	// A virtual cd changes later records, not the session's launch directory.
+	if st.CWD == "" && w.CWD != "" {
 		st.CWD = w.CWD
 	}
 	noteOrigin(st, "claude", w.Entrypoint)
@@ -1770,7 +1712,7 @@ func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 		if !needContent {
 			return w.Type, true
 		}
-		raw := claudeUserPromptTextWire(isStr, strVal, blocks)
+		raw := providers.ClaudeUserText(strVal, blocks)
 		if strings.TrimSpace(raw) == "" {
 			return w.Type, true
 		}
@@ -1799,6 +1741,16 @@ func parseCodexWire(st *fileState, line []byte) bool {
 	pb := bytes.TrimSpace(w.Payload)
 	isObj := len(pb) > 0 && pb[0] == '{'
 
+	if w.Metadata.CompactionOutput && (w.Type == "response_item" || w.Type == "event_msg") {
+		stamp := parseTimestamp(w.Timestamp)
+		if stamp.After(st.Updated) {
+			st.Updated = stamp
+		}
+		if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+			st.Created = stamp
+		}
+		return true
+	}
 	switch w.Type {
 	case "session_meta":
 		var p struct {
@@ -1861,18 +1813,9 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		return true
 
 	case "response_item":
-		if w.Metadata.CompactionOutput {
-			stamp := parseTimestamp(w.Timestamp)
-			if stamp.After(st.Updated) {
-				st.Updated = stamp
-			}
-			if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
-				st.Created = stamp
-			}
-			return true
-		}
 		var p struct {
 			Type    string         `json:"type"`
+			ID      string         `json:"id"`
 			Role    string         `json:"role"`
 			Content sessionRawJSON `json:"content"`
 		}
@@ -1886,7 +1829,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		}
 		var isStr bool
 		var strVal string
-		var blocks []indexTextBlock
+		var blocks []providers.TextBlock
 		if p.Type == "message" && (p.Role == "user" || (p.Role == "assistant" && st.FirstReply == "" && st.FirstPrompt != "")) {
 			var fb bool
 			isStr, strVal, blocks, fb = decodeIndexContent(p.Content)
@@ -1913,15 +1856,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		if p.Role != "user" {
 			return true
 		}
-		text, ok := promptText(codexUserContentTextWire(isStr, strVal, blocks))
-		if !ok {
-			return true
-		}
-		st.Messages++
-		st.RecentPrompt = text
-		if st.FirstPrompt == "" {
-			st.FirstPrompt = text
-		}
+		noteCodexPrompt(st, p.ID, codexUserMessageWire(isStr, strVal, blocks))
 		return true
 
 	case "event_msg":
@@ -1940,10 +1875,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			}
 		}
 		var turnTrigger string
-		var itemType string
-		var isStr bool
-		var strVal string
-		var blocks []indexTextBlock
+		var reply string
 		switch p.Type {
 		case "task_started":
 			if tb := bytes.TrimSpace(p.TurnAttribution); len(tb) > 0 && tb[0] == '{' {
@@ -1962,8 +1894,9 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			if st.FirstReply == "" && st.FirstPrompt != "" {
 				if ib := bytes.TrimSpace(p.Item); len(ib) > 0 && ib[0] == '{' {
 					var item struct {
-						Type    string         `json:"type"`
-						Content sessionRawJSON `json:"content"`
+						Type     string         `json:"type"`
+						Delivery string         `json:"delivery"`
+						Content  sessionRawJSON `json:"content"`
 					}
 					if err := json.Unmarshal(ib, &item); err != nil {
 						var te *json.UnmarshalTypeError
@@ -1971,13 +1904,12 @@ func parseCodexWire(st *fileState, line []byte) bool {
 							return false
 						}
 					}
-					itemType = item.Type
-					if itemType == "AgentMessage" {
-						var fb bool
-						isStr, strVal, blocks, fb = decodeIndexContent(item.Content)
+					if item.Type == "AgentMessage" && item.Delivery != "async" {
+						isStr, strVal, blocks, fb := decodeIndexContent(item.Content)
 						if fb {
 							return false
 						}
+						reply = replyPreviewWire(isStr, strVal, blocks)
 					}
 				}
 			}
@@ -1999,8 +1931,8 @@ func parseCodexWire(st *fileState, line []byte) bool {
 				st.FirstReply = replyPreviewWire(true, p.Message, nil)
 			}
 		case "item_completed":
-			if st.FirstReply == "" && st.FirstPrompt != "" && itemType == "AgentMessage" {
-				st.FirstReply = replyPreviewWire(isStr, strVal, blocks)
+			if reply != "" {
+				st.FirstReply = reply
 			}
 		case "user_message":
 			if text, ok := promptText(p.Message); ok {
@@ -2032,8 +1964,8 @@ func parseCodexWire(st *fileState, line []byte) bool {
 // A record's type is not always a leading field: Claude writes an assistant
 // record's top-level type after message.content, so a long answer sits past
 // the head window. providers.SearchRecordRole reads only the leading fields
-// and answers "?" when they do not decide; such a record is decoded until the
-// first reply is known instead of being mistaken for tool traffic. The decoded
+// and answers "?" when they do not decide. After the first reply, the same
+// user-record filter as chat navigation can skip known assistant lines. The decoded
 // type then decides what it is, so text that merely contains a type spelling
 // can never classify a record.
 var (
@@ -2042,12 +1974,10 @@ var (
 	typeTagAITitle      = []byte(`"type":"ai-title"`)
 	typeTagSummary      = []byte(`"type":"summary"`)
 	typeTagSessionMeta  = []byte(`"type":"session_meta"`)
-	typeTagMessage      = []byte(`"type":"message"`)
 	typeTagEventMsg     = []byte(`"type":"event_msg"`)
 	typeTagUserMessage  = []byte(`"type":"user_message"`)
 	typeTagTaskStarted  = []byte(`"type":"task_started"`)
 	typeTagAgentMessage = []byte(`"type":"agent_message"`)
-	typeTagAgentMsgCap  = []byte(`"type":"AgentMessage"`)
 )
 
 func relevant(engine string, st *fileState, line []byte) bool {
@@ -2063,11 +1993,7 @@ func relevant(engine string, st *fileState, line []byte) bool {
 		case "assistant":
 			return st.FirstReply == ""
 		case "?":
-			// "?" is an assistant record whose type follows its content (the
-			// CLI's own order), or an attachment whose nested object precedes
-			// its top-level type. Decode assistant lines until the first reply
-			// is known, and always keep queued_command attachments.
-			return st.FirstReply == "" || providers.ClaudeQueuedAttachmentPrefix(head)
+			return st.FirstReply == "" || navRecordWanted("claude", "user", head)
 		}
 		// A title or system record: those write their type as a leading field.
 		return bytes.Contains(head, typeTagSystem) || bytes.Contains(head, typeTagCustomTitle) ||
@@ -2082,13 +2008,13 @@ func relevant(engine string, st *fileState, line []byte) bool {
 		case "assistant":
 			return st.FirstReply == ""
 		case "?":
-			// A message-shaped record whose role is missing; tool traffic and
-			// inter-agent messages stay out of the decode path.
-			return bytes.Contains(head, typeTagMessage)
+			// Content can precede both type and role. A payload with an
+			// undecided prefix can still hold a new prompt after the first reply.
+			return bytes.Contains(line, []byte(`"payload"`))
 		}
 		if bytes.Contains(head, typeTagEventMsg) {
 			return bytes.Contains(head, typeTagUserMessage) || bytes.Contains(head, typeTagTaskStarted) ||
-				st.FirstReply == "" && (bytes.Contains(head, typeTagAgentMessage) || bytes.Contains(head, typeTagAgentMsgCap))
+				st.FirstReply == "" && bytes.Contains(head, typeTagAgentMessage)
 		}
 	}
 	return false
@@ -2098,7 +2024,7 @@ func parseClaude(st *fileState, o map[string]any) {
 	if id := str(o["sessionId"]); id != "" {
 		st.ID = id
 	}
-	if cwd := str(o["cwd"]); cwd != "" {
+	if cwd := str(o["cwd"]); st.CWD == "" && cwd != "" {
 		st.CWD = cwd
 	}
 	noteOrigin(st, "claude", str(o["entrypoint"]))
@@ -2174,9 +2100,41 @@ func noteClaudeSessionPrompt(st *fileState, o map[string]any) bool {
 	return true
 }
 
+func noteCodexPrompt(st *fileState, id string, m providers.CodexUserMessage) {
+	// Native blocks were classified before joining. Reapplying the generic
+	// harness filter would hide quoted or incomplete question envelopes.
+	if strings.HasPrefix(strings.TrimSpace(m.Raw), "Caveat:") {
+		return
+	}
+	text := model.OneLineBounded(stripLeadingPastedTags(m.Text), firstPromptLimit)
+	if text == "" {
+		return
+	}
+	// Keep all IDs during this scan. The published index retains at most
+	// maxSeenPrompts, and never stores these IDs on disk.
+	if id != "" {
+		if st.seenPrompts == nil {
+			st.seenPrompts = &promptSet{seen: map[string]bool{}}
+		}
+		if st.seenPrompts.seen[id] {
+			return
+		}
+		st.seenPrompts.seen[id] = true
+	}
+	st.Messages++
+	st.RecentPrompt = text
+	if st.FirstPrompt == "" {
+		st.FirstPrompt = text
+	}
+}
+
 func parseCodex(st *fileState, o map[string]any) {
 	p := obj(o["payload"])
-	switch str(o["type"]) {
+	kind := str(o["type"])
+	if (kind == "response_item" || kind == "event_msg") && obj(o["metadata"])["compaction_output"] == true {
+		return
+	}
+	switch kind {
 	case "session_meta":
 		if id := str(p["id"]); id != "" {
 			st.ID = id
@@ -2191,9 +2149,6 @@ func parseCodex(st *fileState, o map[string]any) {
 		}
 		st.Root = parent == ""
 	case "response_item":
-		if obj(o["metadata"])["compaction_output"] == true {
-			return
-		}
 		if str(p["type"]) != "message" {
 			return
 		}
@@ -2210,15 +2165,7 @@ func parseCodex(st *fileState, o map[string]any) {
 		if str(p["role"]) != "user" {
 			return
 		}
-		text, ok := promptText(codexUserContentText(p["content"]))
-		if !ok {
-			return
-		}
-		st.Messages++
-		st.RecentPrompt = text
-		if st.FirstPrompt == "" {
-			st.FirstPrompt = text
-		}
+		noteCodexPrompt(st, str(p["id"]), providers.CodexUserContent(p["content"]))
 	case "event_msg":
 		if str(p["type"]) == "task_started" {
 			// A TUI turn: codex resume writes no new session_meta, only
@@ -2385,38 +2332,17 @@ func replyPreview(v any) string {
 	return ""
 }
 
-func codexUserContentText(v any) string {
-	switch value := v.(type) {
-	case string:
-		return value
-	case []any:
-		var parts []string
-		blockType := func(k int) string { return str(obj(value[k])["type"]) }
-		blockText := func(k int) string { return str(obj(value[k])["text"]) }
-		for i, chunk := range value {
-			c := obj(chunk)
-			switch str(c["type"]) {
-			case "text", "input_text", "output_text":
-				if providers.IsCodexImageFramingBlock(i, len(value), blockType, blockText) {
-					continue
-				}
-				if t := str(c["text"]); t != "" {
-					parts = append(parts, t)
-				}
-			}
-		}
-		return strings.Join(parts, "\n")
-	}
-	return ""
-}
-
 func codexMetaID(path string) string {
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(io.LimitReader(f, maxRecord+1), 64*1024)
+	return codexMetaIDFile(f)
+}
+
+func codexMetaIDFile(f *os.File) string {
+	r := bufio.NewReaderSize(io.NewSectionReader(f, 0, maxRecord+1), 64*1024)
 	line, err := r.ReadString('\n')
 	if len(line) > maxRecord || err != nil && line == "" {
 		return ""
@@ -2441,85 +2367,6 @@ func codexMetaID(path string) string {
 		return ""
 	}
 	return meta.Payload.ID
-}
-
-// threadTitles is codexThreadTitles, read again only when session_index.jsonl
-// changed size or mtime (S11: it was read on every scan).
-func (ix *Index) threadTitles(home string) map[string]string {
-	path := filepath.Join(home, "session_index.jsonl")
-	info, err := os.Stat(path)
-	if err != nil {
-		// An observed removal must also invalidate a later same-size/mtime
-		// recreation. A missing index means no native titles; other failures
-		// retain the last good ones until the next successful read.
-		delete(ix.titleCache, path)
-		if errors.Is(err, os.ErrNotExist) {
-			return map[string]string{}
-		}
-		return nil
-	}
-	if c, ok := ix.titleCache[path]; ok && c.size == info.Size() && c.mtime.Equal(info.ModTime()) {
-		return c.titles
-	}
-	titles := codexThreadTitles(home)
-	if ix.titleCache == nil {
-		ix.titleCache = map[string]titleCache{}
-	}
-	ix.titleCache[path] = titleCache{size: info.Size(), mtime: info.ModTime(), titles: titles}
-	return titles
-}
-
-type titleCache struct {
-	size   int64
-	mtime  time.Time
-	titles map[string]string
-}
-
-// codexThreadTitles reads the CLI's own session index, where a Codex thread
-// may have a native name. Failure is silent: titles then fall back to the
-// first prompt.
-func codexThreadTitles(home string) map[string]string {
-	path := filepath.Join(home, "session_index.jsonl")
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	out := map[string]string{}
-	type indexRow struct {
-		ID         string `json:"id"`
-		ThreadName string `json:"thread_name"`
-	}
-	for len(b) > 0 {
-		var line []byte
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			line = b[:i]
-			b = b[i+1:]
-		} else {
-			line = b
-			b = nil
-		}
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var row indexRow
-		if err := json.Unmarshal(line, &row); err != nil {
-			var te *json.UnmarshalTypeError
-			if errors.As(err, &te) {
-				var o map[string]any
-				if json.Unmarshal(line, &o) == nil {
-					if id := str(o["id"]); id != "" {
-						out[id] = model.TitleLine(str(o["thread_name"]))
-					}
-				}
-			}
-			continue
-		}
-		if row.ID != "" {
-			out[row.ID] = model.TitleLine(row.ThreadName)
-		}
-	}
-	return out
 }
 
 func str(v any) string { s, _ := v.(string); return s }
@@ -2563,14 +2410,20 @@ func (ix *Index) cacheLocation() (string, error) {
 }
 
 // loadCache reads a reusable index. needsPersist is true for a cache written
-// by an older compatible version: its states are valid as-is but must be
-// rewritten to the current version on the next scan save. A cache below
-// minCacheVersion, or an unreadable one, yields an empty index.
+// by an older compatible version. The next scan saves retained states at
+// the new version. Unreadable and incompatible caches yield an empty index.
 func loadCache(path string) (files map[string]*fileState, needsPersist bool) {
 	var c cacheFile
 	b, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(b, &c) != nil || c.Files == nil || c.Version < minCacheVersion || c.Version > cacheVersion {
 		return map[string]*fileState{}, false
+	}
+	if c.Version == 12 {
+		for path, st := range c.Files {
+			if st == nil || st.Engine == "claude" {
+				delete(c.Files, path)
+			}
+		}
 	}
 	return c.Files, c.Version != cacheVersion
 }

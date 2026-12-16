@@ -12,8 +12,11 @@ import (
 )
 
 const (
-	maxRetainedImageBytes = 20 << 20
-	maxImageBase64Len     = ((maxRetainedImageBytes + 2) / 3) * 4
+	maxImageRecord            = 32 << 20
+	rasterHeaderBytes         = 4 << 10
+	rasterExtendedHeaderBytes = 1 << 20
+	maxRetainedImageBytes     = 20 << 20
+	maxImageBase64Len         = ((maxRetainedImageBytes + 2) / 3) * 4
 )
 
 var stdBase64Alpha [256]bool
@@ -169,14 +172,14 @@ func inspectRasterBase64(data string) (kind string, width, height, decodedBytes 
 	if !ok {
 		return "", 0, 0, 0, false
 	}
-	var prefix [4 << 10]byte
+	var prefix [rasterHeaderBytes]byte
 	nHead, ok := decodeBase64Prefix(prefix[:], data)
 	if !ok || nHead == 0 {
 		return "", 0, 0, 0, false
 	}
 	kind, w, h, err := imageinfo.HeaderConfig(prefix[:nHead])
 	if mayNeedExtendedHeader(prefix[:nHead], decodedBytes, len(prefix), err) {
-		headBuf := make([]byte, min(decodedBytes, 1<<20))
+		headBuf := make([]byte, min(decodedBytes, rasterExtendedHeaderBytes))
 		nFull, ok := decodeBase64Prefix(headBuf, data)
 		if !ok || nFull == 0 {
 			return "", 0, 0, 0, false
@@ -196,7 +199,7 @@ func decodeRasterBase64(data string) (string, []byte, bool) {
 	if !ok {
 		return "", nil, false
 	}
-	var prefix [4 << 10]byte
+	var prefix [rasterHeaderBytes]byte
 	nHead, ok := decodeBase64Prefix(prefix[:], data)
 	if !ok || nHead == 0 {
 		return "", nil, false
@@ -232,7 +235,7 @@ func decodeRasterBase64(data string) (string, []byte, bool) {
 		return "", nil, false
 	}
 	if needFullHeader {
-		head := decoded[:min(len(decoded), 1<<20)]
+		head := decoded[:min(len(decoded), rasterExtendedHeaderBytes)]
 		kind, err = imageinfo.Header(head)
 		if err != nil || kind == "" || kind == "image/svg+xml" {
 			return "", nil, false

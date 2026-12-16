@@ -11,7 +11,7 @@ import { normalizeFontFamily } from './termfont.js';
 import { isNotifySound, isNotifyVolume } from './notify-bridge-model.js';
 import { validateSpec } from './shortcuts-model.js';
 import { BROWSER_DARK_MODES, browserDarkMigrate, validBrowserDarkExceptions } from './browser-dark-model.js';
-import { validAppearance } from './appearance-model.js';
+import { CHAT_WIDTHS, CHAT_SIZES, validAppearance } from './appearance-model.js';
 import { validPerformanceMode } from './performance-model.js';
 import { validTermTheme } from './terminal-themes.js';
 import { validChatTheme } from './chat-themes.js';
@@ -27,7 +27,13 @@ export const MAX_FILE_BYTES = 8 << 20;
 export const PAGE_SETTINGS = Object.freeze({
   termFont: { label: '终端字号', ok: (v) => Number.isFinite(v) && v >= 10 && v <= 24 },
   termLineHeight: { label: '终端行距', ok: (v) => Number.isFinite(v) && v >= 0.8 && v <= 3 },
+  termFoldEdits: { label: '折叠终端代码改动', ok: (v) => typeof v === 'boolean' },
+  chatWidth: { label: '会话行宽', ok: v => CHAT_WIDTHS.some(([w]) => v === w) },
+  chatTextSize: { label: '会话字号', ok: v => CHAT_SIZES.some(([s]) => v === s) },
+  chatFoldPrompts: { label: '折叠长提问', ok: v => typeof v === 'boolean' },
   termMinContrast: { label: '自动提亮看不清的文字', ok: (v) => typeof v === 'boolean' },
+  workingEnterMode: { label: '工作中按回车', ok: (v) => v === 'cli' || v === 'queue' },
+  workspaceMode: { label: '工作模式', ok: (v) => v === 'session' || v === 'terminal' },
   uiAppearance: { label: '界面外观', ok: validAppearance },
   performanceMode: { label: '性能模式', ok: validPerformanceMode },
   termThemeDark: { label: '暗色时的终端配色', ok: (v) => validTermTheme(v, 'dark') },
@@ -49,6 +55,7 @@ export const PAGE_SETTINGS = Object.freeze({
   notifyDoneSound: { label: '完成时的提示音', ok: isNotifySound },
   notifyDoneVolume: { label: '完成时的音量', ok: isNotifyVolume },
   browserAutoOpen: { label: 'Agent 使用浏览器时自动打开', ok: (v) => typeof v === 'boolean' },
+  browserPreview: { label: '会话模式使用浏览器小窗', ok: (v) => typeof v === 'boolean' },
   browserLinkSwap: { label: '终端链接打开方式对调', ok: (v) => typeof v === 'boolean' },
   // 旧版导出文件里的 `force` 是现在的「跟随 Argo 外观」(browser-dark-model.js)。
   browserDarkMode: { label: '网页暗色', ok: (v) => BROWSER_DARK_MODES.includes(browserDarkMigrate(v)), migrate: browserDarkMigrate },

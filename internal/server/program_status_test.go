@@ -186,6 +186,19 @@ func TestOscScannerEdges(t *testing.T) {
 	}
 }
 
+func TestProgramStatusExactLimitPreservesJobID(t *testing.T) {
+	const head, tail = "7501;state=working:msg=", ":id=job"
+	body := head + strings.Repeat("a", oscKeep-len(head)-len(tail)) + tail
+	for _, suffix := range []string{"\x07", ":title=more\x07"} {
+		if got := scanAll("\x1b]"+body, suffix); len(got) != 1 || got[0].status == nil || got[0].status.ID != "job" {
+			t.Fatalf("complete job at oscKeep lost its ID before %q: %+v", suffix, got)
+		}
+	}
+	if got := scanAll("\x1b]"+body, "-continued\x07"); len(got) != 0 {
+		t.Fatalf("truncated job ID became a report: %+v", got)
+	}
+}
+
 func TestProgramStatusParseEdgesAndOwnership(t *testing.T) {
 	t.Parallel()
 	// Bare state token clears prior state.
@@ -324,6 +337,8 @@ func TestProgramStatusSnapshotAndSecondaryCache(t *testing.T) {
 	close(ch)
 	w := &signalWatch{ready: ch, owner: "100/start"}
 	w.signals.ok = true
+	w.signals.notifyAt = base
+	w.signals.applyStatus(termStatus{State: "working"}, base)
 	w.signals.applyStatus(termStatus{ID: "bg", State: "working"}, base)
 	w.signals.applyStatus(termStatus{ID: "bg-blk", State: "blocked"}, base.Add(time.Second))
 	s := &Server{signalWatch: map[string]*signalWatch{"t1": w}}
@@ -334,6 +349,9 @@ func TestProgramStatusSnapshotAndSecondaryCache(t *testing.T) {
 		t.Fatal("expected blocked secondary before owner change")
 	}
 	afterOwner := s.terminalSignals("t1", "200/new", false)
+	if !afterOwner.ok || !afterOwner.notifyAt.IsZero() || afterOwner.status != (termStatus{}) {
+		t.Fatalf("owner change kept a prior status or notification: %+v", afterOwner)
+	}
 	if _, ok := afterOwner.secondaryWorking(); ok {
 		t.Fatal("owner change must clear cached secondary working state")
 	}
@@ -344,6 +362,14 @@ func TestProgramStatusSnapshotAndSecondaryCache(t *testing.T) {
 
 func TestProgramStatusJSONAndTruncation(t *testing.T) {
 	t.Parallel()
+
+	// At the exact limit the scanner saw the whole payload. A malformed
+	// report must not gain a working state from truncated-prefix recovery.
+	const prefix = `7501;{"state":"working","msg":"`
+	atLimit := prefix + strings.Repeat("X", oscKeep-len(prefix))
+	if got := scanAll("\x1b]"+atLimit, "\x07"); len(got) != 0 {
+		t.Fatalf("malformed full JSON counted as a report: %+v", got)
+	}
 
 	// >256B JSON OSC 7501 payloads (up to 8 KiB) parse intact via json.Unmarshal.
 	midJSON := fmt.Sprintf("\x1b]7501;{\"state\":\"blocked\",\"id\":\"wf-big\",\"msg\":\"%s\"}\x1b\\", strings.Repeat("A", 4096))

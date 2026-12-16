@@ -127,13 +127,13 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 		unmanagedBindManualSession, unmanagedEnrichManualSession, resumeScreen = origBind, origEnrich, origScreen
 	})
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, nil }
-	unmanagedBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+	unmanagedBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
 		return providers.ManualSession{
 			Engine:     "claude",
 			ID:         sid,
 			Transcript: transcript,
 			CWD:        dir,
-		}, true
+		}, true, false
 	}
 	unmanagedEnrichManualSession = func(ms providers.ManualSession, _ bool) providers.ManualSession {
 		return ms
@@ -152,7 +152,7 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 	var u *terminalUnmanaged
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		u, _ = s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+		u, _ = s.unmanagedReadWithCache(context.Background(), info, procs, unmanagedReadOpts{pollOnly: true}, nil)
 		if u != nil && u.hasNative {
 			break
 		}
@@ -192,6 +192,22 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 		t.Fatal("backgroundNames change must alter unmanaged fingerprint")
 	}
 
+	// A second complete reply can have the same timestamp, no UUID and
+	// leave both state and background commands unchanged.
+	appendQueueTranscript(t, transcript, strings.Replace(lines[4], "Running in background.", "Still running.", 1)+"\n")
+	read := func() *terminalUnmanaged {
+		next, _ := s.unmanagedReadWithCache(t.Context(), info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+		return next
+	}
+	replied := read()
+	if replied.State != u.State || fingerprintUnmanaged("ws1", replied) == fingerprintUnmanaged("ws1", u) {
+		t.Fatal("new reply did not invalidate the unchanged terminal state")
+	}
+	appendQueueTranscript(t, transcript, `{"type":"progress","timestamp":"2026-12-09T10:00:05Z"}`+"\n")
+	if fingerprintUnmanaged("ws1", read()) != fingerprintUnmanaged("ws1", replied) {
+		t.Fatal("progress without a message invalidated the terminal")
+	}
+
 	// Once both background tasks complete, count drops to 0 and backgroundNames is omitted from JSON.
 	doneLines := []string{
 		`{"type":"user","timestamp":"2026-12-09T10:00:10Z","message":{"role":"user","content":"<task-notification>\n<task-id>bg-1</task-id>\n<tool-use-id>c1</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>"},"origin":{"kind":"task-notification"},"promptSource":"system","turnOrigin":"task_notification"}`,
@@ -207,7 +223,7 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 	}
 	f.Close()
 
-	uDone, _ := s.unmanagedReadWithCache(info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+	uDone, _ := s.unmanagedReadWithCache(context.Background(), info, procs, unmanagedReadOpts{pollOnly: true}, nil)
 	if uDone.BackgroundCommands != 0 || len(uDone.BackgroundNames) != 0 {
 		t.Fatalf("after completion: BackgroundCommands=%d BackgroundNames=%#v, want 0/empty", uDone.BackgroundCommands, uDone.BackgroundNames)
 	}

@@ -104,7 +104,7 @@ func TestDeliverHonorsInterruptingOnNowAndDirectAuto(t *testing.T) {
 }
 
 // Bug #15: queueHub.deliverAll must not evict newly created or concurrently
-// touched runQueue entries (e.g. q.starting=true or q.codexClearedSession)
+// touched runQueue entries (e.g. a startup hold or a pending Codex clear)
 // against a stale agentTerminals() snapshot, while genuinely removed runs are
 // still evicted on a subsequent pass without leaking h.runs.
 func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
@@ -138,7 +138,7 @@ func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	qr.mu.Lock()
-	qr.codexClearedSession = "old-thread"
+	qr.doc.CodexClear = &codexClear{Session: "old-thread"}
 	qr.mu.Unlock()
 	h.release(reusedRun, qr)
 
@@ -182,7 +182,7 @@ func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	qr2.mu.Lock()
-	qr2.codexClearedSession = "reused-thread"
+	qr2.doc.CodexClear = &codexClear{Session: "reused-thread"}
 	qr2.mu.Unlock()
 	h.release(reusedRun, qr2)
 
@@ -201,8 +201,8 @@ func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
 	if gotNew == nil || !gotNew.starting {
 		t.Fatalf("newRun evicted or wiped starting guard during stale deliverAll: %+v", gotNew)
 	}
-	if gotReused == nil || gotReused.codexClearedSession != "reused-thread" {
-		t.Fatalf("reusedRun evicted or wiped codexClearedSession during stale deliverAll: %+v", gotReused)
+	if gotReused == nil || gotReused.doc.CodexClear == nil || gotReused.doc.CodexClear.Session != "reused-thread" {
+		t.Fatalf("reusedRun evicted or wiped its Codex clear during stale deliverAll: %+v", gotReused)
 	}
 
 	// Next deliverAll pass with newRun/reusedRun still absent and untouched must
@@ -218,7 +218,7 @@ func TestDeliverAllDoesNotEvictConcurrentNewOrTouchedRun(t *testing.T) {
 
 // Bug #18: when pastedSent detects that the user pressed Enter in the terminal,
 // deliverReady must break out instead of continuing with the stale pre-Enter
-// target, refresh agentHub's revision, and stamp SubmittedAt/SubmittedRev so
+// target, refresh agentHub's revision, and stamp SubmittedAt so
 // queued message M2 never fires on top of the user's just-started turn.
 func TestDeliverReadyPastedOutBreaksAndMarksSubmittedAgainstStaleTarget(t *testing.T) {
 	if isolate(t) {
@@ -323,7 +323,7 @@ func TestDeliverReadyPastedOutBreaksAndMarksSubmittedAgainstStaleTarget(t *testi
 		t.Fatalf("deliverReady wrote M2 into user's just-started turn: %q", b)
 	}
 
-	// Verify queue state: M1 cleared with PastedOut, M2 still queued, SubmittedAt/Rev set against staleTarget.rev.
+	// M1 cleared with PastedOut, M2 still queued, and the stale target needs a submit hold.
 	q, err = e.s.queue.get(run)
 	if err != nil {
 		t.Fatal(err)
@@ -332,7 +332,6 @@ func TestDeliverReadyPastedOutBreaksAndMarksSubmittedAgainstStaleTarget(t *testi
 	items := append([]queueItem(nil), q.doc.Items...)
 	pastedOutRec := q.doc.PastedOut
 	subAt := q.doc.SubmittedAt
-	subRev := q.doc.SubmittedRev
 	q.mu.Unlock()
 	e.s.queue.release(run, q)
 
@@ -342,8 +341,8 @@ func TestDeliverReadyPastedOutBreaksAndMarksSubmittedAgainstStaleTarget(t *testi
 	if len(items) != 1 || items[0].ID != "m2" {
 		t.Fatalf("remaining items = %+v, want [m2]", items)
 	}
-	if subAt.IsZero() || subRev != staleTarget.rev {
-		t.Fatalf("SubmittedAt=%v SubmittedRev=%q, want non-zero and %q", subAt, subRev, staleTarget.rev)
+	if subAt.IsZero() {
+		t.Fatal("expected a submission timestamp for the stale target")
 	}
 
 	// A second deliverReady call must also hold M2 because refreshRev already updated e.snap to Working.
@@ -406,7 +405,7 @@ func TestInterruptSerializesWithLockSubmit(t *testing.T) {
 		done := make(chan interruptResult, 1)
 		errCh := make(chan error, 1)
 		go func() {
-			res, err := e.s.interruptAgent(run)
+			res, err := e.s.interruptAgent(t.Context(), run)
 			if err != nil {
 				errCh <- err
 				return

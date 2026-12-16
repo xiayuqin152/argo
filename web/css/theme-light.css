@@ -26,7 +26,11 @@
   --editor-surface: #ffffff;
   --pane: #ffffff;
   --chat-surface: var(--pane);
-  --persona-sidebar: var(--worktree-sidebar);
+  --persona-sidebar: #f0f3f1;
+  --argo-action: #335740;
+  --shadow-entry: 0 5px 18px #00000009;
+  --shadow-mode: 0 1px 4px #0001;
+  --argo-on-action: #ffffff;
   --secondary: #eaebf0;
   --message-user-bg: #d8e1ee;
   --accent: #e2e3e9;
@@ -116,3 +120,17 @@
   --mark-run-wash: rgba(183, 121, 31, .12);
   --mark-fail-wash: rgba(200, 40, 41, .14);
 }
+
+:root[data-theme='light'][data-workspace-mode='session'] {
+  --session-running: #ed9b12;
+  --session-meta: #676e7d;
+  --session-hint: #757b88;
+  --session-meter: #159bd7;
+  --session-canvas: #fff;
+  --session-user: #e5eefc;
+  --session-entry: #fff;
+  --persona-sidebar: #eff2f0;
+  --argo-action: #285b48;
+}
+:root[data-theme='light'] .sb-mode[aria-pressed="true"] { background: #fff; }
+:root[data-theme='light'] .start-sail { filter: saturate(1.1) brightness(.94); }

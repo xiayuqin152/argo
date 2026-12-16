@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -20,7 +21,8 @@ import (
 // the argo name happens in three places:
 //
 //   - `argo install` / `argo setup` on the machine: install under the argo
-//     name, then take the old link and autostart entries away (finishInstall);
+//     name, then migrate generated autostart entries and retire the old link
+//     unless a custom launch still needs it (finishInstall);
 //   - the Mac pushes the new version to a machine whose daemon still runs
 //     under a supervisor of 1.0.9. That supervisor knows one link, loomd: it
 //     is passed to serve as --link, an upgrade switches it, and a rollback
@@ -86,43 +88,33 @@ func commandUsesPath(argv []string, path string) bool {
 	return false
 }
 
-// legacyAutostartPresent is whether the machine still has an autostart entry
-// under the old name.
-func legacyAutostartPresent() bool {
-	if path, err := unitFile(legacyUnitName); err == nil {
-		if _, err := os.Stat(path); err == nil {
-			return true
+// finishInstall reports whether the sweep should retry. A preserved launch
+// may still call the old binary, so migrate before touching its link. The
+// new install is already in place and remains successful either way.
+func finishInstall(l install.Layout, w io.Writer) bool {
+	// An alias of the default bin directory also owns its autostart. Use
+	// the default spelling to recognise generated entries and live hooks.
+	if def, err := install.DefaultLayout(); err == nil && install.SameLink(def.Link, l.Link) {
+		l.Link = def.Link
+		if err := configureAutostart(l, w, true); err != nil {
+			fmt.Fprintf(w, "自启动没有迁移到 argo：%v。旧链接 %s（如有）保持不变\n", err, l.LegacyLink())
+			return !errors.Is(err, errManualAutostart)
 		}
 	}
-	tab, err := readCrontabIfAny()
-	return err == nil && strings.Contains(tab, legacyCronMarker)
-}
-
-// finishInstall completes an install under the argo name: the loomd link of
-// an older Argo goes (or stays, pointing at the new binary, while a running
-// Agent still calls through it) and autostart entries of the old name are
-// replaced. The new install is already in place, so problems here are
-// reported and never fail the install.
-func finishInstall(l install.Layout, w io.Writer) {
 	legacy := l.LegacyLink()
 	switch res, err := l.RetireLegacy(func() bool { return legacyLinkInUse(legacy) }); {
 	case err != nil:
 		fmt.Fprintf(w, "旧的 %s 链接没有处理：%v\n", legacy, err)
+		return true
 	case res == install.LegacyRemoved:
 		fmt.Fprintf(w, "已移除旧的 %s 链接；命令现在是 %s\n", legacy, filepath.Base(l.Link))
 	case res == install.LegacyKept:
 		fmt.Fprintf(w, "旧的 %s 链接暂时保留（已指向新版）：升级前启动的 Agent 的钩子还通过它回调，它们结束后会自动清理\n", legacy)
+		return true
 	case res == install.LegacyForeign:
 		fmt.Fprintf(w, "%s 不是 Argo 安装的链接，已保留；命令现在是 %s\n", legacy, filepath.Base(l.Link))
 	}
-	// Autostart belongs to the machine's default install; a custom --link
-	// (the Mac app's private runtime) never has any.
-	if def, err := install.DefaultLayout(); err != nil || def.Link != l.Link || !legacyAutostartPresent() {
-		return
-	}
-	if err := autostartEnable(w); err != nil {
-		fmt.Fprintf(w, "自启动没有迁移到 argo：%v\n", err)
-	}
+	return false
 }
 
 // legacySupervised is whether the supervisor that started this serve is the
@@ -131,15 +123,14 @@ func legacySupervised(link string) bool {
 	return link != "" && filepath.Base(link) == binname.Legacy
 }
 
-// serveLayout is the layout upgrades install through. Under a 1.0.9
-// supervisor its link is the one that supervisor rolls back (see the list
-// above); otherwise the default one.
+// serveLayout follows the link the supervisor actually rolls back, including
+// custom links and the loomd link of a 1.0.9 supervisor.
 func serveLayout(link string) (install.Layout, error) {
 	l, err := install.DefaultLayout()
 	if err != nil {
 		return l, err
 	}
-	if legacySupervised(link) {
+	if link != "" {
 		l.Link = link
 	}
 	return l, nil
@@ -162,43 +153,22 @@ func settleLinks(exe, link string) {
 		}
 		return
 	}
-	if info, err := os.Lstat(l.Link); err == nil {
-		if target, err := os.Readlink(l.Link); err != nil || info.Mode()&os.ModeSymlink == 0 || target != binname.Legacy {
-			return
-		}
+	if _, err := os.Lstat(l.Link); !os.IsNotExist(err) && !install.DirectAlias(l.Link, l.LegacyLink()) {
+		return
 	}
 	if err := l.Adopt(exe); err != nil {
 		log.Printf("migrate to argo: %v", err)
 	}
 }
 
-// legacyLeftovers is whether the link or autostart of the old name is there.
-func legacyLeftovers(l install.Layout) bool {
-	if legacy := l.LegacyLink(); legacy != "" {
-		if _, err := os.Lstat(legacy); err == nil {
-			return true
-		}
-	}
-	return legacyAutostartPresent()
-}
-
-// sweepLegacy takes the old names away from a machine whose serve runs under
-// a new supervisor: at once, then every legacySweepEvery for what had to stay
-// (a link that live Agents still call through, a step that failed). It ends
-// when nothing of the old names is left, and with the serve.
+// sweepLegacy retries transient failures and links used by live Agents.
+// A custom launch needs manual migration, so report it once and stop.
 func sweepLegacy(stop <-chan struct{}) {
 	l, err := install.DefaultLayout()
 	if err != nil || l.LegacyLink() == "" {
 		return
 	}
-	for {
-		if !legacyLeftovers(l) {
-			return
-		}
-		finishInstall(l, log.Writer())
-		if !legacyLeftovers(l) {
-			return
-		}
+	for finishInstall(l, log.Writer()) {
 		select {
 		case <-stop:
 			return

@@ -37,7 +37,6 @@ func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/storage/{id}/clean", s.cleanStorage) // the module's own expiry sweep
 	mux.HandleFunc("GET /api/app/latest", s.appLatest)
 	mux.HandleFunc("GET /api/app/download", s.appDownload)
-	mux.HandleFunc("POST /api/app/publish", s.appPublish)
 
 	s.registerQuickCommands(mux)  // v1.29
 	s.registerConfigTransfer(mux) // FT28-01 导出配置 / 导入配置
@@ -115,8 +114,12 @@ func (s *Server) registerFileAndGitRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/redact/spans", s.redactSpans)
 	mux.HandleFunc("GET /api/files/writer", s.FileWriter) // FT85-01
 	mux.HandleFunc("GET /api/files/tree", s.fileTree)
-	mux.HandleFunc("GET /api/files/content", s.markdownContent)
-	mux.HandleFunc("PUT /api/files/content", s.saveMarkdownContent)
+	markdown := fileEditor{server: s, markdownOnly: true}
+	text := fileEditor{server: s}
+	mux.HandleFunc("GET /api/files/content", markdown.content)
+	mux.HandleFunc("PUT /api/files/content", markdown.save)
+	mux.HandleFunc("GET /api/files/text", text.content)
+	mux.HandleFunc("PUT /api/files/text", text.save)
 	mux.HandleFunc("GET /api/files/mermaid.js", s.markdownMermaid)
 	mux.HandleFunc("GET /api/files/search", s.fileSearch)
 	mux.HandleFunc("GET /api/git/status", s.gitStatus)
@@ -148,7 +151,7 @@ func (s *Server) registerTerminalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/terminals/{id}/chat/navigation", s.terminalChatNavigation)
 	mux.HandleFunc("GET /api/terminals/{id}/chat/image", s.terminalChatImage)
 	mux.HandleFunc("GET /api/terminals/{id}/chat/models", s.terminalChatModels)
-	mux.HandleFunc("POST /api/terminals/{id}/model", s.terminalModel)
+	mux.HandleFunc("POST /api/terminals/{id}/model", s.idempotent(s.terminalModel))
 	mux.HandleFunc("POST /api/terminals/{id}/cancel-dialog", s.cancelTerminalDialog)
 	mux.HandleFunc("GET /api/terminals/{id}/user-turns", s.terminalUserTurns)
 	mux.HandleFunc("POST /api/terminals/{id}/interrupt", s.interruptTerminal)

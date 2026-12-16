@@ -17,6 +17,9 @@ func TestResolveFollowsSymlinksBeforeTheRootCheck(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "in"), []byte("in"), 0644)
 	os.Symlink(out, filepath.Join(root, "link"))
 	os.Symlink(filepath.Join(root, "sub"), filepath.Join(root, "inner-link"))
+	if err := os.Symlink(filepath.Join(out, "missing"), filepath.Join(root, "dangling")); err != nil {
+		t.Fatal(err)
+	}
 	// The root itself may be reached through a symlink.
 	alias := filepath.Join(base, "alias")
 	os.Symlink(root, alias)
@@ -27,7 +30,7 @@ func TestResolveFollowsSymlinksBeforeTheRootCheck(t *testing.T) {
 			t.Errorf("%s: %v", p, err)
 		}
 	}
-	for _, p := range []string{alias + "/link/x", alias + "/link", alias + "/../out/x", out + "/x", "/", base} {
+	for _, p := range []string{alias + "/link/x", alias + "/link", alias + "/dangling", alias + "/../out/x", out + "/x", "/", base} {
 		if _, err := w.Resolve(p); !errors.Is(err, ErrForbidden) {
 			t.Errorf("%s: %v, want forbidden", p, err)
 		}
@@ -93,11 +96,11 @@ func TestStoreWritesAtomically(t *testing.T) {
 	if err != nil || len(w.Roots) != 1 {
 		t.Fatalf("%+v %v", w, err)
 	}
-	entries, _ := os.ReadDir(filepath.Join(dir, "loom"))
-	if len(entries) != 1 {
-		t.Fatalf("leftovers: %v", entries)
+	entries, err := os.ReadDir(filepath.Join(dir, "loom"))
+	if err != nil || len(entries) != 2 || entries[0].Name() != "workspaces.json" || entries[1].Name() != "workspaces.json.lock" {
+		t.Fatalf("store directory = %v, %v", entries, err)
 	}
-	if got, err := s.Get(w.ID); err != nil || got.Name != "默认" {
+	if got, err := s.Get(w.ID); err != nil || got.Name != "default" {
 		t.Fatalf("get: %+v %v", got, err)
 	}
 	if _, err := s.Get("nope"); !errors.Is(err, ErrNotFound) {
@@ -129,7 +132,7 @@ func TestManualRootsKeepsHistoricalAliasContexts(t *testing.T) {
 		t.Fatalf("historical paths removed %+v %v", roots, err)
 	}
 	store := OpenAt(filepath.Join(base, "workspaces.json"))
-	if err := store.write(file{Projects: []Project{{ID: "p", Name: "p", Path: real, Roots: previous}}, Workspaces: []Workspace{{ID: "w", ProjectID: "p", Name: "old"}}}); err != nil {
+	if err := stateKind.Write(store.path, file{Version: stateKind.Current, Projects: []Project{{ID: "p", Name: "p", Path: real, Roots: previous}}, Workspaces: []Workspace{{ID: "w", ProjectID: "p", Name: "old"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.AddProjectRoot("p", extra); err != nil {

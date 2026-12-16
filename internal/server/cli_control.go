@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -209,6 +210,9 @@ func callerRestrictedAutonomy(caller cliCaller) (string, error) {
 type repoCloneCLIKey struct{}
 
 func (s *Server) prepareCLIRequest(ctx context.Context, mux *http.ServeMux, p argocli.Request) (*http.Request, http.Handler, argocli.Route, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, argocli.Route{}, err
+	}
 	bad := func(msg string) (*http.Request, http.Handler, argocli.Route, error) {
 		return nil, nil, argocli.Route{}, &control.Error{Msg: msg, Code: control.CodeUsage}
 	}
@@ -275,16 +279,19 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		}
 	}
 	terminalCreate := route.Pattern == "POST /api/terminals"
-	if terminalCreate && caller.Task != "" {
-		return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
-	}
-	if terminalCreate && !caller.taskUnowned {
-		task, owned, err := providers.TaskExecutionFromPeer(caller.Peer)
-		if err != nil {
-			return argocli.Response{}, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)
+	if terminalCreate {
+		hasTask := caller.Task != ""
+		if !hasTask && !caller.taskUnowned {
+			// Without a gate result, use the same permission check as ControlGate.
+			// Display-only creator lookup can omit unreadable task records.
+			peer := providers.ResolveTaskPeer(caller.Peer, "", true)
+			if err := cmp.Or(peer.CallerErr, peer.CapErr); err != nil {
+				return argocli.Response{}, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)
+			}
+			hasTask = peer.HasCaller
 		}
-		if owned {
-			caller.Creator = &ptyd.TerminalCreator{Execution: task.ID, Name: task.Name}
+		if hasTask {
+			return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
 		}
 	}
 	if terminalCreate && caller.Agent {
@@ -295,14 +302,13 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		if err == nil {
 			var input terminalRequest
 			if err = json.Unmarshal(p.Body, &input); err == nil {
-				if input.SplitDirection != "" {
-					_, err = s.splitTerminalSource(input)
-				} else if input.UI {
-					_, err = s.terminalCWD(input.WS, input.CWD)
-				}
+				err = s.prepareTerminalAction(r.Context(), &input)
 			}
 		}
 		if err != nil {
+			if canceled := r.Context().Err(); canceled != nil {
+				return argocli.Response{}, canceled
+			}
 			body, marshalErr := json.Marshal(map[string]string{"error": err.Error()})
 			return argocli.Response{Status: http.StatusForbidden, Body: body}, marshalErr
 		}
@@ -335,10 +341,13 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		}
 	}
 	if needsApproval {
+		if err := r.Context().Err(); err != nil {
+			return argocli.Response{}, err
+		}
 		if s.approvals == nil {
 			return argocli.Response{}, errors.New("Agent 审批存储不可用")
 		}
-		approval, err := s.approvals.create(p, route, caller)
+		approval, err := s.approvals.create(r.Context(), p, route, caller)
 		if err != nil {
 			return argocli.Response{}, err
 		}
@@ -428,14 +437,18 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 				return
 			}
 		}
-		handler.ServeHTTP(w, routed)
+		if routed.Context().Err() == nil {
+			handler.ServeHTTP(w, routed)
+		}
 	}))
 	ctx := context.WithValue(r.Context(), cliCallerKey{}, caller)
 	auth.New(s.Token, s.BrowserSessions).Embed(Embedded).Wrap(mux).ServeHTTP(w, r.WithContext(ctx))
 	if w.err != nil {
 		return argocli.Response{}, w.err
 	}
-	if err := r.Context().Err(); err != nil {
+	// A successful mutation has a receipt even if the caller canceled while
+	// it was committing. Never turn an unwritten response into an implicit 200.
+	if err := r.Context().Err(); err != nil && (route.Capability == argocli.Read || w.status/100 != 2) {
 		return argocli.Response{}, err
 	}
 	if w.status == 0 {

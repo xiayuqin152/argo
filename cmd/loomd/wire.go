@@ -113,6 +113,7 @@ type features struct {
 	// gateway (v1.14) is set by startGateway, after the channels already
 	// listen; they reach it through gatewayReverse.
 	gateway    atomic.Pointer[gateway.Gateway]
+	updating   atomic.Bool // held through handover, including in local mode
 	apiAddress atomic.Pointer[string]
 	tailcat    *tailtransport.Manager
 	// drift (UD-03) is the component version board; serve sets it before
@@ -582,12 +583,27 @@ func usageRuns(ws *workspace.Store) ([]usagestats.Run, error) {
 			continue
 		}
 		binding := providers.BindExplicit(m)
-		sessions := []string{binding.SessionID}
-		if m.RootSessionID != "" && m.RootSessionID != sessions[0] {
+		// A rejected Codex path leaves no current binding. We can still
+		// count the launch session, keeping its transcript with its ID.
+		if binding.SessionID == "" || (binding.SessionID == m.RootSessionID && binding.Transcript == "") {
+			binding = providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+		}
+		var sessions []string
+		if binding.SessionID != "" {
+			sessions = []string{binding.SessionID}
+		}
+		// A move can preserve the session ID. Keep both recorded paths.
+		// Use the launch home only when the session has no recorded path.
+		moved := m.Transcript != "" && m.Transcript != binding.Transcript
+		if m.RootSessionID != "" && (m.RootSessionID != binding.SessionID || moved) {
 			sessions = append(sessions, m.RootSessionID)
 		}
+		home := m.NativeHome
+		if home == "" {
+			home = m.Profile.NativeHome
+		}
 		out = append(out, usagestats.Run{ID: m.ID, Workspace: m.WorkspaceID, CLI: m.Profile.Name, Engine: m.Profile.Engine, Sessions: sessions,
-			Title: model.OneLine(m.Title), Transcript: binding.Transcript,
+			Title: model.OneLine(m.Title), Transcript: binding.Transcript, RootTranscript: m.Transcript, NativeHome: home,
 			Place: nametags.Place(rootsOf(m.WorkspaceID), m.CWD), Started: m.Created})
 	}
 	return out, nil
@@ -619,9 +635,7 @@ func extBootEntries(in []extmgr.WebBootEntry) []server.ExtBootEntry {
 	return out
 }
 
-// start binds the control socket once the server exists, gives new
-// terminals the channels' environment (ADB_SERVER_SOCKET) and listens again
-// on the channels left open.
+// start wires the server and restores the channels left open.
 func (f *features) start(s *server.Server) error {
 	f.srv.Store(s)
 	if err := s.SetExtensionWeb(f.ext.ImportMapEntries(), extWebStyles(f.ext.WebStyles()), extBootEntries(f.ext.WebBootEntries())); err != nil {
@@ -747,7 +761,7 @@ func (f *features) start(s *server.Server) error {
 	}
 	// Budget guard: the live token counters are priced by the usage service's
 	// configured table; a crossing also reaches the off-machine targets.
-	s.BudgetCost = f.usage.Cost
+	s.BudgetCost = f.usage.CostByModel
 	providers.SetUpstreamGate(func() (providers.UpstreamGate, error) {
 		gate, err := f.usage.Gate()
 		return gate.UpstreamGate, err
@@ -857,19 +871,9 @@ func (f *features) start(s *server.Server) error {
 		}
 		return out
 	})
-	if err := f.channels.Start(); err != nil {
-		return err
-	}
-	path, err := control.SocketPath()
-	if err != nil {
-		return err
-	}
-	return f.control.Listen(path)
+	return f.channels.Start()
 }
 
-// startGateway starts the v1.14 TLS gateway in front of the API on port;
-// its control methods go on the one control socket. restart gets the new
-// binary after an upgrade and must not block.
 // startNotificationThenScheduler encodes the one ordering that keeps the
 // scheduler's restart-reconciliation notices: subscribe first, then let the
 // scheduler publish. The regression test drives this function directly.
@@ -882,8 +886,8 @@ func startNotificationThenScheduler(startNotify, startScheduler func()) {
 	}
 }
 
-func (f *features) startGateway(port int, token string, layout install.Layout, restart func(exe, confirm string)) (*gateway.Gateway, error) {
-	g, err := startGateway(f.control, port, token, layout, restart)
+func (f *features) startGateway(port int, token string) (*gateway.Gateway, error) {
+	g, err := startGateway(f.control, port, token)
 	if err != nil {
 		return nil, err
 	}
@@ -1087,19 +1091,23 @@ func (f *features) configSwitches() []server.ConfigSwitch {
 
 // tpsAgents names the Token speed's per Agent lines like the usage
 // statistics' 按 Agent rows (FT162-02): the same runs and title cache.
-func (f *features) tpsAgents() (map[string]tpsmeter.AgentRef, error) {
+func (f *features) tpsAgents(files map[string]usagestats.Home) (map[string]tpsmeter.AgentRef, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
 	runs, err := usageRuns(nil)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]tpsmeter.AgentRef{}
-	for _, r := range runs {
-		ref := tpsmeter.AgentRef{Name: f.usage.AgentName(r), Run: r.ID}
-		for _, sid := range r.Sessions {
-			if key := tpsmeter.AgentKey(r.Engine, sid); sid != "" && out[key].Run == "" {
-				out[key] = ref
-			}
+	byID := map[string]tpsmeter.AgentRef{}
+	for path, r := range usagestats.RunsForTranscripts(runs, files) {
+		ref, ok := byID[r.ID]
+		if !ok {
+			ref = tpsmeter.AgentRef{Name: f.usage.AgentName(r), Run: r.ID}
+			byID[r.ID] = ref
 		}
+		out[path] = ref
 	}
 	return out, nil
 }

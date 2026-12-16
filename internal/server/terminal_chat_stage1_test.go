@@ -555,7 +555,7 @@ func TestUnmanagedFingerprintTracksUserTurnChanges(t *testing.T) {
 	info := ptyd.Info{ID: "term-u", WS: "ws1", Alive: true, PID: 1234, CwdNow: "/repo"}
 
 	u1 := *base
-	tr.observeWith(h, []ptyd.Info{info}, t0, map[string]*terminalUnmanaged{"term-u": &u1}, nil)
+	tr.observeWith(t.Context(), h, []ptyd.Info{info}, t0, map[string]*terminalUnmanaged{"term-u": &u1}, nil)
 	select {
 	case ev := <-sub.C:
 		t.Fatalf("initial seed should not emit event: %+v", ev)
@@ -565,7 +565,7 @@ func TestUnmanagedFingerprintTracksUserTurnChanges(t *testing.T) {
 	u2 := *base
 	u2.userTurns = 2
 	u2.lastUserTurnID = "u2"
-	tr.observeWith(h, []ptyd.Info{info}, t0.Add(time.Second), map[string]*terminalUnmanaged{"term-u": &u2}, nil)
+	tr.observeWith(t.Context(), h, []ptyd.Info{info}, t0.Add(time.Second), map[string]*terminalUnmanaged{"term-u": &u2}, nil)
 	select {
 	case ev := <-sub.C:
 		if ev.WS != "ws1" || ev.Terminal != "term-u" || !ev.TerminalState {

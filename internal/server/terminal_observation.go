@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"time"
@@ -15,7 +16,19 @@ import (
 type terminalObservations struct {
 	mu             sync.Mutex
 	terms          map[string]*terminalObservation
-	exitedSessions map[string]providers.ManualSession
+	exitedSessions map[string]manualHistory
+}
+
+type manualHistory struct {
+	providers.ManualSession
+	after *agentMeta // managed release already visible when this CLI was observed
+}
+
+func (h manualHistory) follows(release *agentMeta) bool {
+	if h.after == nil || release == nil {
+		return h.after == release
+	}
+	return h.after.Run == release.Run && sameChatLaunch(h.after.Launch, release.Launch)
 }
 
 type terminalObservation struct {
@@ -114,40 +127,58 @@ func (c *terminalObservations) noteManualSession(info ptyd.Info, engine string, 
 }
 
 func (c *terminalObservations) noteManualSessionAt(info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession, at time.Time) {
-	o := c.entry(info.ID)
-	o.mu.Lock()
-	noted := false
-	if !o.sessionChecked.After(at) {
-		o.sessionPID, o.sessionEngine = info.PID, engine
-		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
-		o.sessionInput = info.InputAt
-		o.sessionChecked = time.Now()
-		o.session, o.sessionOK = ms, true
-		noted = true
-	}
-	o.mu.Unlock()
-	if noted {
-		c.noteExitedSession(info.ID, ms)
-	}
+	c.recordManualSession(c.entry(info.ID), info, engine, ownerPID, ownerStart, ms, true, at)
 }
 
-func (c *terminalObservations) noteExitedSession(id string, ms providers.ManualSession) {
-	if id == "" || ms.ProcessStart == "" || !ms.Identity().Valid() {
+func (c *terminalObservations) recordManualSession(o *terminalObservation, info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession, ok bool, at time.Time) {
+	if len(info.Agent) != 0 {
+		return // an unmanaged request can arrive after an in-place attach
+	}
+	keepHistory := ok && info.ID != "" && ms.Identity().Valid()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.sessionChecked.After(at) {
 		return
 	}
-	c.mu.Lock()
-	if c.exitedSessions == nil {
-		c.exitedSessions = map[string]providers.ManualSession{}
+	o.sessionPID, o.sessionEngine = info.PID, engine
+	o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
+	o.sessionInput = info.InputAt
+	o.sessionChecked = time.Now()
+	o.session, o.sessionOK = ms, ok
+
+	if !keepHistory {
+		return
 	}
-	c.exitedSessions[id] = ms
+	history := manualHistory{ms, endedAgentOf(info)}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.terms[info.ID] != o {
+		return // removed during the probe
+	}
+	if c.exitedSessions == nil {
+		c.exitedSessions = map[string]manualHistory{}
+	}
+	c.exitedSessions[info.ID] = history
+}
+
+// A successful in-place attach supersedes the last manual CLI. Invalidate
+// probes started before the handoff as well as the cached live binding.
+func (c *terminalObservations) startManagedSession(id string) {
+	o := c.entry(id)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.session, o.sessionOK = providers.ManualSession{}, false
+	o.sessionChecked = time.Now()
+	c.mu.Lock()
+	delete(c.exitedSessions, id)
 	c.mu.Unlock()
 }
 
 // lastManualSession returns the last proven manual session bound to terminal id,
 // preserved across PTY exit until the terminal itself is removed from ptyd.
-func (c *terminalObservations) lastManualSession(id string) (providers.ManualSession, bool) {
+func (c *terminalObservations) lastManualSession(id string) (manualHistory, bool) {
 	if id == "" {
-		return providers.ManualSession{}, false
+		return manualHistory{}, false
 	}
 	c.mu.Lock()
 	ms, ok := c.exitedSessions[id]
@@ -207,6 +238,10 @@ func (c *terminalObservations) peekManualSession(id, engine string, ownerPID int
 // probeDegraded, a previously proven binding for the exact same live process
 // incarnation is preserved instead of being clobbered.
 func (c *terminalObservations) manualSessionProbe(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
+	return c.manualSessionProbeContext(context.Background(), info, engine, ownerPID, ownerStart, load)
+}
+
+func (c *terminalObservations) manualSessionProbeContext(ctx context.Context, info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool, bool)) (providers.ManualSession, bool) {
 	o := c.entry(info.ID)
 	now := time.Now()
 	o.mu.Lock()
@@ -226,34 +261,15 @@ func (c *terminalObservations) manualSessionProbe(info ptyd.Info, engine string,
 		}
 	}
 	ms, ok, degraded := load()
+	if ctx.Err() != nil {
+		return providers.ManualSession{}, false
+	}
 	if !ok && degraded {
 		if preserved, pok := c.peekManualSession(info.ID, engine, ownerPID, ownerStart); pok {
-			o.mu.Lock()
-			if !o.sessionChecked.After(now) {
-				o.sessionPID, o.sessionEngine = info.PID, engine
-				o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
-				o.sessionInput = info.InputAt
-				o.sessionChecked = time.Now()
-				o.session, o.sessionOK = preserved, true
-			}
-			o.mu.Unlock()
-			return preserved, true
+			ms, ok = preserved, true
 		}
 	}
-	o.mu.Lock()
-	noted := false
-	if !o.sessionChecked.After(now) {
-		o.sessionPID, o.sessionEngine = info.PID, engine
-		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
-		o.sessionInput = info.InputAt
-		o.sessionChecked = time.Now()
-		o.session, o.sessionOK = ms, ok
-		noted = ok
-	}
-	o.mu.Unlock()
-	if noted {
-		c.noteExitedSession(info.ID, ms)
-	}
+	c.recordManualSession(o, info, engine, ownerPID, ownerStart, ms, ok, now)
 	return ms, ok
 }
 
@@ -324,20 +340,51 @@ func (s *Server) peekManualScreen(info ptyd.Info) (ptyd.Screen, bool) {
 	return ptyd.Screen{}, false
 }
 
+// Tests can supply a synthetic screen for both requests and background reads.
+var resumeScreen func(*Server, string) (ptyd.Screen, error)
+
+func (s *Server) screen(id string) (ptyd.Screen, error) {
+	return s.screenContext(context.Background(), id)
+}
+
+func (s *Server) screenContext(ctx context.Context, id string) (ptyd.Screen, error) {
+	if resumeScreen != nil {
+		return resumeScreen(s, id)
+	}
+	return s.PTY.ScreenContext(ctx, id)
+}
+
 func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
+	return s.manualScreenContext(context.Background(), info)
+}
+
+func (s *Server) manualScreenContext(ctx context.Context, info ptyd.Info) (ptyd.Screen, error) {
 	o := s.terminalObservations.entry(info.ID)
 	key := terminalScreenKey{PID: info.PID, Cols: info.Cols, Rows: info.Rows, Input: info.InputAt.UTC(), Output: info.OutputAt.UTC()}
-	o.mu.Lock()
-	if !info.OutputAt.IsZero() && o.screen != nil && o.screenKey == key {
-		sc := *o.screen
-		o.mu.Unlock()
-		return sc, nil
-	}
-	if o.screenFlight != nil && o.screenFlight.key == key {
+	for {
+		if err := ctx.Err(); err != nil {
+			return ptyd.Screen{}, err
+		}
+		o.mu.Lock()
+		if !info.OutputAt.IsZero() && o.screen != nil && o.screenKey == key {
+			sc := *o.screen
+			o.mu.Unlock()
+			return sc, nil
+		}
 		flight := o.screenFlight
+		if flight == nil || flight.key != key {
+			break
+		}
 		o.mu.Unlock()
-		<-flight.done
-		return flight.res, flight.err
+		select {
+		case <-ctx.Done():
+			return ptyd.Screen{}, ctx.Err()
+		case <-flight.done:
+			// The previous reader's cancellation belongs to that caller.
+			if flight.err != context.Canceled && flight.err != context.DeadlineExceeded {
+				return flight.res, flight.err
+			}
+		}
 	}
 	flight := &screenFlight{done: make(chan struct{}), key: key}
 	if o.screenFlight == nil || compareScreenKey(key, o.screenFlight.key) >= 0 {
@@ -345,7 +392,10 @@ func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
 	}
 	o.mu.Unlock()
 
-	screen, err := resumeScreen(s, info.ID)
+	screen, err := s.screenContext(ctx, info.ID)
+	if ctx.Err() != nil {
+		screen, err = ptyd.Screen{}, ctx.Err()
+	}
 	flight.res, flight.err = screen, err
 
 	o.mu.Lock()

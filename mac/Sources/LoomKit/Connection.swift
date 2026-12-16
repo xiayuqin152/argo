@@ -337,24 +337,6 @@ public enum NativeBridge {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Persistent status-bar warning that the dev machine's loomd is not the
-    /// one this app carries (S-3/K-10). `nil` clears it. `short` is the bar
-    /// text, `title` the full direction/action sentence, `downgrade` enables
-    /// the page's 「降级…」 entry (K-3). `text` keeps the old A2 page readable.
-    /// One window shows every host, so the warning names the host it is about
-    /// and the page keeps one per host (`links[hostID].mismatch`).
-    public static func loomdMismatch(_ notice: LoomdMismatchNotice?, hostID: UUID) -> String {
-        var fields: [String: Any] = [
-            "type": "loomdMismatch", "hostID": hostID.uuidString.lowercased(),
-            "text": NSNull(), "short": NSNull(), "title": NSNull(), "downgrade": false, "replace": false,
-        ]
-        if let notice {
-            fields["text"] = notice.short; fields["short"] = notice.short
-            fields["title"] = notice.title; fields["downgrade"] = notice.isDowngrade; fields["replace"] = notice.isReplace
-        }
-        return script(object(fields))
-    }
-
     /// FT45-03: the 「等 Agent 都空闲时提醒我」 reminder fired; the page shows
     /// `message` once as a toast.
     public static func appUpdateIdle(_ message: String) -> String {
@@ -479,8 +461,6 @@ public enum NativeBridge {
         if(m.type==="connection"){var l=n.links=n.links||{};var c=l[m.hostID]=l[m.hostID]||{};\
         c.connection=m.state;c.attempt=m.attempt;c.max=m.max;c.exhausted=m.exhausted;c.message=m.message;}\
         if(m.type==="rtt"){var k=n.links=n.links||{};var r=k[m.hostID]=k[m.hostID]||{};r.rtt=m.ms;}\
-        if(m.type==="loomdMismatch"){var q=n.links=n.links||{};var d=q[m.hostID]=q[m.hostID]||{};\
-        d.mismatch=m.short;d.mismatchTitle=m.title;d.mismatchDowngrade=!!m.downgrade;d.mismatchReplace=!!m.replace;}\
         if(m.type==="hosts")n.hosts=m.hosts;\
         if(m.type==="hostResources"){n.hostResources=m.hosts;n.localResources=m.local;}\
         if(m.type==="browserCookies"){var b=n.browserCookies=n.browserCookies||{};b[m.hostID]={allowThirdParty:m.allowThirdParty,status:m.status};}\

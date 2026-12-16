@@ -70,7 +70,7 @@ export function harness({ terminalFactory, source = paneSource, globals = {} } =
     linkState: () => null, linkUnknown: () => false, updateConn: noop, transportUp: noop,
     setTimeout: setTimer, clearTimeout: clearTimer, queueMicrotask,
     requestAnimationFrame: requestFrame, cancelAnimationFrame: id => frames.delete(id),
-    document: doc, nativeWindowKey: false, resizeGate: gate, termBatch: batch,
+    document: doc, nativeWindowKey: false, terminalFocus: null, windowFocus: 0, resizeGate: gate, termBatch: batch,
     switchTimings, activeHostID: () => 'host-A', app: { wsId: 'ws' },
     TermFlow, orderedInput, splitInput, INPUT_CHUNK, INPUT_MAX, INPUT_HTTP_TIMEOUT_MS,
     AbortController, TextEncoder, TextDecoder, Uint8Array, enc: new TextEncoder(),
@@ -97,6 +97,7 @@ export function harness({ terminalFactory, source = paneSource, globals = {} } =
   Object.assign(sandbox, vm.runInNewContext(inputSource.replace(/^export /gm, '') + '\n({orderedInput, splitInput})', sandbox));
   const { TerminalPane, initFlow, initResize } = vm.runInNewContext(`${socketClass}\n${paneClass}\n({TerminalPane, initFlow: function() { const term = this.term, scrolledUp = () => false; ${flowInit} }, initResize: function() { ${resizeInit} }})`, sandbox);
   const h = {
+    focus() { sandbox.windowFocus++; },
     wire, made, liveSockets, server, gate, batch, parsers, warnings, doc, timers, frames, switchTimings,
     inputs: () => wire.filter(x => x.kind.endsWith('-input')),
     setDragging: value => { dragging = value; },

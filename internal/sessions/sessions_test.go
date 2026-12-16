@@ -154,6 +154,91 @@ func TestReplacedRecordIsReadFromTheStart(t *testing.T) {
 	}
 }
 
+func TestAtomicTranscriptReplacementReindexes(t *testing.T) {
+	for _, entry := range []string{"touch", "rescan", "reload"} {
+		t.Run(entry, func(t *testing.T) {
+			ix, _, cache := newIndex(t)
+			claudeHomes, _ := ix.Homes()
+			nativeHome := claudeHomes[0]
+			path := filepath.Join(nativeHome, "projects", "-p", "replaced.jsonl")
+			ctx := context.Background()
+			prefix := strings.Repeat("{\"type\":\"progress\"}\n", 256)
+			prompt := func(content string) string {
+				return `{"type":"user","sessionId":"replaced","message":{"content":"` + content + `"}}` + "\n"
+			}
+			writeFile(t, path, prefix+prompt("old prompt"))
+			list := func(index *Index) Session {
+				t.Helper()
+				rows, err := index.List(ctx, "")
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("sessions = %+v, err = %v", rows, err)
+				}
+				return rows[0]
+			}
+			if got := list(ix); got.FirstPrompt != "old prompt" || got.Messages != 1 {
+				t.Fatalf("initial session = %+v", got)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := path + ".tmp"
+			writeFile(t, replacement, prefix+prompt("new prompt"))
+			if err := os.Chtimes(replacement, before.ModTime(), before.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(replacement, path); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(prefix) < headBytes || os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("fixture must replace the inode while preserving size, mtime, and the first 4 KiB")
+			}
+
+			var offsets []int64
+			orig := recordReader
+			recordReader = func(f *os.File) io.Reader {
+				offset, err := f.Seek(0, io.SeekCurrent)
+				if err != nil {
+					t.Error(err)
+				}
+				offsets = append(offsets, offset)
+				return orig(f)
+			}
+			t.Cleanup(func() { recordReader = orig })
+			checkReplacement := func(got Session) {
+				t.Helper()
+				if got.FirstPrompt != "new prompt" || got.Messages != 1 {
+					t.Fatalf("replacement was not reindexed: prompt=%q messages=%d", got.FirstPrompt, got.Messages)
+				}
+			}
+			if entry == "touch" {
+				got, ok, err := ix.Touch(ctx, "claude", nativeHome, path)
+				if err != nil || !ok {
+					t.Fatalf("Touch: ok=%v err=%v", ok, err)
+				}
+				checkReplacement(got)
+			}
+			if entry == "reload" {
+				ix = New(Options{CacheDir: cache})
+			}
+			checkReplacement(list(ix))
+			reopened := New(Options{CacheDir: cache})
+			checkReplacement(list(reopened))
+			if len(offsets) != 1 || offsets[0] != 0 {
+				t.Fatalf("replacement read offsets = %v, want one read from zero", offsets)
+			}
+			appendFile(t, path, prompt("appended prompt"))
+			if got := list(reopened); got.FirstPrompt != "new prompt" || got.Messages != 2 || len(offsets) != 2 || offsets[1] != after.Size() {
+				t.Fatalf("append after replacement: prompt=%q messages=%d offsets=%v", got.FirstPrompt, got.Messages, offsets)
+			}
+		})
+	}
+}
+
 func TestCodexRootSessionsAndNativeTitle(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	cwd := "/work/loom"

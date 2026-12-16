@@ -345,6 +345,37 @@ function searchCount(info, args) {
   if (count) info.label += `（${count[1]} ${/files/i.test(count[0]) ? '个文件' : '处'}）`;
   else if ((args.output_mode === 'content' || args.output_mode === 'files_with_matches') && info.output.trim()) info.label += `（${info.output.trim().split('\n').length} 项）`;
 }
+const scalarText = (value) => typeof value === 'string' ? value.trim() : '';
+
+// A launch receipt is not the worker's reply. Only join a live member by its
+// native identifier, never by a display name or a nearby timestamp.
+function nativeDispatch(info, args, result, key) {
+  const claude = key === 'agent' || key === 'task';
+  const follow = key === 'followup_task';
+  if (!claude && !follow && key !== 'spawn_agent') return null;
+  const prompt = scalarText(claude ? args.prompt : args.message);
+  if (!prompt || !/^(?:(?:functions|collaboration)\.)?(?:agent|task|followup_task|spawn_agent)$/i.test(info.name)) return null;
+  const receipt = claude ? {} : toolArgs(info.output);
+  const id = claude ? result?.childID || info.childID
+    : scalarText(receipt.agent_id) || scalarText(receipt.id) || (follow && scalarText(args.target));
+  const title = scalarText(args.description) || scalarText(args.task_name) || scalarText(receipt.nickname)
+    || scalarText(args.subagent_type) || scalarText(args.agent_type) || compact(prompt, 72);
+  const status = result?.childStatus || info.childStatus;
+  const launched = !claude || status === 'active' || args.run_in_background === true && !status;
+  const failed = info.failed || status === 'error' || !!receipt.error;
+  const reply = failed ? scalarText(receipt.error?.message) || scalarText(receipt.error) || (claude ? info.output : '未能派发任务')
+    : launched ? '' : info.output.replace(/\n?agentId:\s*\S+\s+\(for resuming [^\n]+\)\s*$/i, '').trim();
+  return { id: failed ? '' : id || '', title, prompt, model: scalarText(args.model), reply,
+    tone: failed ? 'error' : !info.done ? 'starting' : status === 'stopped' ? 'stopped' : launched ? 'sent' : 'done' };
+}
+
+function taskDispatch(info) {
+  if (info.failed || !/^\s*argo(?:-cli)?\s+task\s+(?:start|send)(?=\s)/.test(info.command)) return null;
+  const receipt = /^(t\d{4}-\d{6}-[a-f0-9]{8})\r?\n(已在后台启动|已排队|已在 )([^\r\n]*)/.exec(info.output);
+  if (!receipt || !receipt[3].includes(`argo task wait ${receipt[1]}`)) return null;
+  return { id: `task:${receipt[1]}`, task: receipt[1], title: /「([^」]+)」/.exec(receipt[3])?.[1] || '后台任务', tone: 'sent' };
+}
+
 export function toolPresentation(it, result) {
   let a = toolArgs(it.text);
   const name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
@@ -356,6 +387,8 @@ export function toolPresentation(it, result) {
     if (message.trim()) a = { message };
   }
   const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.completed === true || it.output !== undefined || it.exit !== undefined };
+  const dispatch = nativeDispatch(info, a, result, key);
+  if (dispatch) info.delegate = dispatch;
   const resultImages = tagItemImages(result?.images, result?.id, result?.offset);
   if (resultImages) info.images = resultImages;
   const invalid = () => ({ ...info, kind: 'other', label: `${name} · 参数格式无法识别`, readonly: false });
@@ -388,6 +421,8 @@ export function toolPresentation(it, result) {
     if (typeof info.command !== 'string') return invalid();
     info.label = `运行 ${compact(info.command, 180)}`;
     info.detail = info.command;
+    const task = taskDispatch(info);
+    if (task) info.delegate = task;
     const read = readonlyCommand(info.command);
     if (read) { Object.assign(info, read); searchCount(info, a); }
   } else if (key === 'exec') {

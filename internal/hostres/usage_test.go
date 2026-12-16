@@ -1,9 +1,34 @@
 package hostres
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 )
+
+func TestReadUsageDeadlineWhileBusy(t *testing.T) {
+	// Stand in for another caller taking a full sample, without reading the host.
+	if err := usageLock.Acquire(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	defer usageLock.Release(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadUsageContext(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("busy sampler: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed-out reader waited for the other sample")
+	}
+}
 
 // Task admission's CPU number is a busy share over a span of the same
 // counters the monitor reads: iowait is not CPU work, and the memory number

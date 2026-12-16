@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strconv"
@@ -47,13 +48,17 @@ func errMovedOn(index int) terminalOnly {
 }
 
 // askScreen is the terminal's screen, replaceable in tests.
-var askScreen = func(s *Server, id string) (ptyd.Screen, error) { return s.PTY.Screen(id) }
+var askScreen = (*ptyd.Client).ScreenContext
 
 // dialogPosition reads where a several-question dialog stands on the
 // terminal's screen (BG158-01): the screen, not Argo's count of answers, is
 // where a key lands. An unreadable screen is an unknown position.
 func (s *Server) dialogPosition(terminal, engine string, items []model.AskItem) (providers.DialogPosition, bool) {
-	screen, err := askScreen(s, terminal)
+	return s.dialogPositionContext(context.Background(), terminal, engine, items)
+}
+
+func (s *Server) dialogPositionContext(ctx context.Context, terminal, engine string, items []model.AskItem) (providers.DialogPosition, bool) {
+	screen, err := askScreen(s.PTY, ctx, terminal)
 	if err != nil {
 		return providers.DialogPosition{}, false
 	}

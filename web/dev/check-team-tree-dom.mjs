@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createContext, runInContext, SourceTextModule, SyntheticModule } from 'node:vm';
 
-class Node { contains(node) { for (let p = node; p; p = p.parentNode) if (p === this) return true; return false; } }
+class Node { remove() { Element.prototype.remove.call(this); } contains(node) { for (let p = node; p; p = p.parentNode) if (p === this) return true; return false; } }
 class Text extends Node {
   constructor(text) { super(); this.nodeType = 3; this.nodeName = '#text'; this.nodeValue = String(text); this.parentElement = null; this.parentNode = null; }
   get textContent() { return this.nodeValue; }
@@ -217,7 +217,7 @@ export function mountFixtureTree(tree) {
 }
 `);
 context.fixturePick = (...args) => pick(...args);
-util.bus.on('agent-session-view', event => entryEvents.push(event));
+util.bus.on('show-delegates', event => entryEvents.push(event));
 const tree = new Element('div');
 sidebar.namespace.mountFixtureTree(tree);
 tree.addEventListener('keydown', sidebar.namespace.onTreeKey);
@@ -241,11 +241,13 @@ function renderSidebar(history, tasksByWs = {}, { active = 'ws', open = true } =
   sidebarApp.agentsByWs.set('ws', [agent, { ...agent, run: 'ordinary', terminal: 'plain', title: '预览', leader: false, members: [], created: new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString() }]);
   const out = [], drawnItems = [];
   sidebar.namespace.renderProjects({ view: { id: 'self', kind: 'local', name: '本地' }, focused: true, projects, workspaces },
-    { multi: false, needle: '', tagged: new Set(), out, currentAgent: 'term', nextGroups: new Map(), drawnItems, cards: new Map() });
+    { multi: false, needle: '', activeFilter: 'all', out, currentAgent: 'term', nextGroups: new Map(), drawnItems, cards: new Map() });
   for (const node of out) if (node._sidebarChildren) node.replaceChildren(...node._sidebarChildren);
   tree.replaceChildren(...out);
   const rows = tree.querySelectorAll('.t-row');
-  assert.deepEqual(rows.map(r => r.dataset.id), ['project:p', 'ws:ws', 'agent:term', 'agent:plain', 'project:p2', 'ws:ws2']);
+  assert.deepEqual(rows.filter(r => r.dataset.kind !== 'task').map(r => r.dataset.id), ['project:p', 'ws:ws', 'agent:term', 'agent:plain', 'project:p2', 'ws:ws2']);
+  assert.deepEqual(rows.filter(r => r.dataset.kind === 'task').map(r => r.dataset.id),
+    Object.values(tasksByWs).flat().map(t => 'task:' + t.id));
   assert.equal(tree.querySelectorAll('.bgtasks-row, .bgtask-row, .bgteam-row, .bgtasks-more').length, 0);
   assert.doesNotMatch(tree.textContent, /没有 Lead 的后台任务|另有 \d+ 个任务未显示/);
   assert.equal(tree.querySelectorAll('.team-member-row').length, 0);
@@ -272,7 +274,7 @@ sidebarApp.wsId = 'ws';
 background.byWs = { ws: [standalone] };
 const emptyOut = [], emptyDrawn = [];
 sidebar.namespace.renderProjects({ view: { id: 'self', kind: 'local', name: '本地' }, focused: true, projects, workspaces: [] },
-  { multi: false, needle: '', tagged: new Set(), out: emptyOut, currentAgent: 'term', nextGroups: new Map(), drawnItems: emptyDrawn, cards: new Map() });
+  { multi: false, needle: '', activeFilter: 'all', out: emptyOut, currentAgent: 'term', nextGroups: new Map(), drawnItems: emptyDrawn, cards: new Map() });
 for (const node of emptyOut) if (node._sidebarChildren) node.replaceChildren(...node._sidebarChildren);
 tree.replaceChildren(...emptyOut);
 assert.equal(tree.querySelectorAll('.bgtasks-row, .bgtask-row, .bgteam-row, .bgtasks-more, .ws-card').length, 0);
@@ -282,14 +284,14 @@ console.log('sidebar DOM:', JSON.stringify(metrics));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const leadRow = renderSidebar(140);
 const teamButton = leadRow.querySelector('.agent-team-entry');
-assert.equal(teamButton.getAttribute('aria-label'), '查看团队：argo，主 Agent（Lead），主数字仅统计运行中成员，不含启动中、排队或待回复；运行中12个，启动中0个，排队0个，待回复0个，运行中，状态已持续 1d');
+assert.equal(teamButton.getAttribute('aria-label'), '查看子代理：argo，主 Agent（Lead），主数字仅统计运行中成员，不含启动中、排队或待回复；运行中12个，启动中0个，排队0个，待回复0个，运行中，状态已持续 1d');
 assert.equal(teamButton.getAttribute('type'), 'button');
 assert.equal(teamButton.getAttribute('tabindex'), '-1', 'one row-level Tab stop; ArrowRight reaches the team action');
 teamButton.click();
 await flush();
 assert.deepEqual(picks, [['ws', 'root:/repo', 'self']]);
 assert.equal(terminalOpens.length, 0, 'team click does not open a terminal');
-assert.deepEqual(entryEvents.map(({ run, view, member }) => ({ run, view, member })), [{ run: 'lead', view: 'team', member: null }]);
+assert.deepEqual(entryEvents.map(({ run, terminal }) => ({ run, terminal })), [{ run: 'lead', terminal: 'term' }]);
 assert.equal(typeof entryEvents[0].intent, 'function');
 assert.equal(entryEvents[0].intent(), true, 'the team entry carries its live navigation intent');
 function key(target, name) {
@@ -320,42 +322,11 @@ key(leadRow, 'End');
 assert.equal(context.document.activeElement.dataset.id, 'ws:ws2', 'history never hides later project navigation');
 console.log('sidebar entry: production click, ArrowRight, button Enter/Space default activation, ArrowLeft/Escape, row Enter/Space and End passed');
 
-const selected = [];
-const existing = {
-  kind: 'agent-session', key: 'agent-session:lead@team', run: 'lead', selected: null,
-  openMember(id) { this.selected = id; selected.push(id); },
-  back() { this.selected = null; selected.push(null); },
-};
-let added = 0;
-const revealed = [];
-const app = {
-  agents: new Map([['lead', { run: 'lead', title: 'Lead' }]]), agentsByWs: new Map(),
-  settings: {}, ui: { ctx: 'root:/repo', follow: {} },
-};
+const app = { agents: new Map(), agentsByWs: new Map(), settings: {}, ui: { follow: {} } };
 const agentsModule = await load('../js/agents.js', {
   './state.js': { app },
-  './terminals.js': {
-    allPanes: () => [existing], revealPane: (key) => revealed.push(key), addPane: () => { added++; return null; },
-  },
   './usage.js': { usagePercent: () => null, usageMetrics: () => ({}) },
-}, `
-export { renderTeamView };
-`);
-assert.equal(agentsModule.namespace.openAgentSession('lead', { member: 'task:t1' }), true);
-assert.equal(agentsModule.namespace.openAgentSession('lead', { member: 'task:t2' }), true);
-util.bus.emit('agent-session-view', { run: 'lead', member: 'task:t3' });
-assert.deepEqual(selected, ['task:t1', 'task:t2', 'task:t3']);
-assert.equal(added, 0, 'every member reuses the same existing team pane');
-assert.deepEqual(revealed, Array(3).fill('agent-session:lead@team'));
-for (const legacyOptions of ['team', null]) {
-  assert.equal(agentsModule.namespace.openAgentSession('lead', legacyOptions), true);
-  assert.equal(selected.length, 3, 'legacy view/null payloads do not clear or invent a member');
-}
-
-util.bus.emit('agent-session-view', { run: 'lead', view: 'team', member: null });
-assert.equal(existing.selected, 'task:t3', 'team entry preserves the selected member in its workspace');
-assert.equal(selected.at(-1), 'task:t3');
-assert.equal(added, 0, 'team workspace entry reuses the existing pane');
+}, `export { renderSessionView };`);
 
 // Ordinary session detail keeps native depth unknown instead of presenting it as level
 // zero/one. treeDepth, when present, is display state and never rewrites depth.
@@ -365,7 +336,7 @@ const detailRecords = [
   { id: 'missing-depth', name: '缺省层级', status: 'active' },
 ];
 const detailBody = new Element('div');
-agentsModule.namespace.renderTeamView({
+agentsModule.namespace.renderSessionView({
   agent: null, detail: { id: 'root', leader: false, members: detailRecords }, selected: null, openMember: noop,
 }, detailBody);
 const detailRow = (id) => walk(detailBody).find((el) => el.dataset?.key === 'member:' + id);
@@ -383,29 +354,11 @@ assert.equal(detailRow('missing-depth').style.paddingLeft, '8px', 'display fallb
 assert.equal(detailRecords[1].depth, null);
 assert.equal(Object.hasOwn(detailRecords[2], 'depth'), false);
 
-const created = {
-  kind: 'agent-session', key: 'agent-session:lead@team', run: 'lead',
-  openMember(id) { selected.push(id); },
-  back() { selected.push(null); },
-};
-const newPaneModule = await load('../js/agents.js', {
-  './state.js': { app },
-  './terminals.js': {
-    allPanes: () => [], revealPane: (key) => revealed.push(key), addPane: () => { added++; return created; },
-  },
-});
-assert.equal(newPaneModule.namespace.openAgentSession('lead', { member: 'task:new' }), true);
-assert.equal(added, 1, 'only the first open creates the team pane');
-assert.equal(selected.at(-1), 'task:new', 'a new team pane also lands on the requested member');
-
-assert.equal(newPaneModule.namespace.openAgentSession('lead', { member: null }), true);
-assert.equal(selected.at(-1), 'task:new', 'team entry leaves initial selection to the new pane');
-
 // A team refresh retains keyed members without retaining their old data or
 // handlers. The one-second clock skips hidden panes and unchanged labels, but
 // still writes every active label when its minute advances.
 {
-  const livePanes = [], roleClicks = [], planClicks = [], openCalls = [], intervals = new Map();
+  const roleClicks = [], planClicks = [], openCalls = [], intervals = new Map();
   let nextInterval = 1, now = Date.now();
   context.setInterval = (fn, ms) => { const id = nextInterval++; intervals.set(id, { fn, ms }); return id; };
   context.clearInterval = (id) => intervals.delete(id);
@@ -417,7 +370,6 @@ assert.equal(selected.at(-1), 'task:new', 'team entry leaves initial selection t
   const session = await load('../js/agents.js', {
     './state.js': { app: sessionApp },
     './terminals.js': {
-      allPanes: () => livePanes,
       openTerminal: (id, options) => openCalls.push([id, options]),
       statusEl: (status, { label } = {}) => h('span.status', { dataset: { status } }, label || status),
     },
@@ -425,7 +377,7 @@ assert.equal(selected.at(-1), 'task:new', 'team entry leaves initial selection t
     './agent-insight-model.js': await import('../js/agent-insight-model.js'),
     './agentplan.js': { planChip: (plan) => plan ? h('button.plan', { type: 'button', dataset: { plan: plan.id }, onclick: () => planClicks.push(plan.id) }, plan.label) : null },
     './usage.js': { usagePercent: () => null, usageMetrics: () => ({}), usageText: () => '', isStuck: () => false },
-  }, `export { AgentSessionPane };`);
+  }, `export { SessionInfo, startClock }; export const show = p => { inspector = p; };`);
   session.namespace.memberExtras.push((m, a, { detail }) => !detail && m.task
     ? h('button.member-role', { key: 'role:' + m.id, type: 'button', dataset: { roleFor: m.id }, onclick: () => roleClicks.push(m.task.role) }, m.task.role)
     : null);
@@ -437,14 +389,14 @@ assert.equal(selected.at(-1), 'task:new', 'team entry leaves initial selection t
     ...(i === 0 ? { task: { role: 'implementer' }, plan: { id: 'plan-old', label: '旧计划' } } : {}),
   });
   for (let i = 0; i < 200; i++) members.push({ id: `done-${i}`, name: `结束 ${i}`, status: 'complete', started: iso(now - 1200000), ended: iso(now - 600000) });
-  const pane = Object.create(session.namespace.AgentSessionPane.prototype);
+  const pane = Object.create(session.namespace.SessionInfo.prototype);
   Object.assign(pane, {
-    kind: 'agent-session', key: 'agent-session:lead@team', run: 'lead', agent: { run: 'lead', profile: 'claude', state: 'working', terminal: 'term-old', hostID: 'self', ws: 'ws' },
+    close: noop, run: 'lead', agent: { run: 'lead', profile: 'claude', state: 'working', terminal: 'term-old', hostID: 'self', ws: 'ws' },
     detail: { id: 'root', leader: false, title: 'Agent', members }, selected: null,
-    disposed: false, body: new Element('div'), el: new Element('div'), updateHeader: noop,
+    disposed: false, body: new Element('div'), updateHeader: noop,
     memberNavigation: null, openMember: noop,
   });
-  pane.el.append(pane.body); livePanes.push(pane);
+  session.namespace.show(pane);
   const memberRows = () => new Map(walk(pane.body).filter((el) => el.dataset?.key?.startsWith('member:')).map((el) => [el.dataset.key.slice(7), el]));
   pane.render();
   const beforeRows = memberRows(), beforeRole = walk(pane.body).find((el) => el.dataset?.roleFor === 'active-0');
@@ -492,23 +444,23 @@ assert.equal(selected.at(-1), 'task:new', 'team entry leaves initial selection t
   const firstTick = walk(active).find((el) => el.dataset?.since);
   const secondTick = walk(afterRows.get('active-1')).find((el) => el.dataset?.since);
   let queries = 0, writes = 0;
-  const query = pane.el.querySelectorAll.bind(pane.el);
-  pane.el.querySelectorAll = (selector) => { queries++; return query(selector); };
+  const query = pane.body.querySelectorAll.bind(pane.body);
+  pane.body.querySelectorAll = (selector) => { queries++; return query(selector); };
   for (const node of ticks) {
     let value = node.textContent;
     Object.defineProperty(node, 'textContent', { configurable: true, get: () => value, set(next) { writes++; value = String(next); } });
   }
   const fire = () => { assert.equal(intervals.size, 1); const id = intervals.keys().next().value; intervals.get(id).fn(); };
   const sample = () => { queries = writes = 0; fire(); return { queries, writes }; };
-  pane.el.offsetParent = null;
+  pane.body.isConnected = false;
   assert.deepEqual(sample(), { queries: 0, writes: 0 }, 'hidden pane does no DOM work');
-  pane.el.offsetParent = {};
-  pane.refit();
+  pane.body.isConnected = true;
+  session.namespace.startClock();
   assert.deepEqual(sample(), { queries: 1, writes: 0 }, 'unchanged labels are not rewritten');
   context.document.hidden = true;
   assert.deepEqual(sample(), { queries: 0, writes: 0 }, 'hidden page does no DOM work');
   context.document.hidden = false;
-  pane.refit();
+  session.namespace.startClock();
   now += 60000; runInContext(`Date.now = () => ${now};`, context);
   assert.deepEqual(sample(), { queries: 1, writes: 20 }, 'all active labels advance');
   assert.equal(firstTick.textContent, '已 21 分钟', 'retained node uses the refreshed timestamp');

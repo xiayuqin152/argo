@@ -256,3 +256,58 @@ func TestTaskWaitDeadlineReread(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskWaitSettlingReportExitCode(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	for _, outcome := range []string{providers.OutcomePartial, providers.OutcomeUnreported} {
+		t.Run(outcome, func(t *testing.T) {
+			task := summaryTestMeta("settling-" + outcome)
+			if outcome == providers.OutcomePartial {
+				task.Report.Status = "partial"
+			} else {
+				task.Report = nil
+			}
+			writeTeamTask(t, task)
+			path, err := providers.TaskFile(task.ID, "runner.lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			for _, phase := range []struct {
+				name        string
+				strictCode  int
+				processCode int
+			}{
+				{"runner locked", 124, 124},
+				{"runner released", 4, 0},
+			} {
+				if phase.name == "runner released" {
+					if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, mode := range [][]string{nil, {"--any"}, {"--process-only"}, {"--any", "--process-only"}} {
+					want := phase.strictCode
+					if len(mode) > 0 && mode[len(mode)-1] == "--process-only" {
+						want = phase.processCode
+					}
+					args := append([]string{task.ID, "--json", "--timeout", "1ms"}, mode...)
+					out, err := capture(t, func() error { return taskWait(args) })
+					if got := control.ExitCode(err); got != want {
+						t.Errorf("%s %s %v: exit=%d want=%d; output=%s", phase.name, outcome, mode, got, want, out)
+					}
+				}
+			}
+		})
+	}
+}

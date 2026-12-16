@@ -5,12 +5,117 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 )
+
+func TestResumeQueuesUseFinalBindingInOriginalWorkspace(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			_, _, id, old, _ := savedLaunchFixture(t, engine)
+			next := model.Manifest{ID: store.NewID(), Profile: old.Profile, WorkspaceID: old.WorkspaceID}
+			check := func(home, session string, want ...string) {
+				t.Helper()
+				got, err := runsOfSession(next, home, session)
+				if err != nil || !slices.Equal(got, want) {
+					t.Errorf("queue runs in %s for %s = %v, %v, want %v", home, session, got, err, want)
+				}
+			}
+			// The fixture also has a newer copy in another workspace.
+			check(old.NativeHome, id, old.ID)
+			next.Transcript = old.Transcript
+			if engine == "claude" {
+				// A worktree hook can name a nonexistent project file even
+				// though Claude is still appending to the original transcript.
+				synthetic := filepath.Join(old.NativeHome, "projects", "worktree", id+".jsonl")
+				if err := store.Write(old.ID, "binding.json", providers.Binding{SessionID: id, Transcript: synthetic}); err != nil {
+					t.Fatal(err)
+				}
+				check(old.NativeHome, id, old.ID)
+			}
+			dir, err := store.Dir(old.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(dir, "binding.json"), "{")
+			check(old.NativeHome, id)
+			home, current := t.TempDir(), store.UUID()
+			path := filepath.Join(home, "sessions", "rollout-"+current+".jsonl")
+			if engine == "claude" {
+				path = providers.ClaudeTranscriptPath(home, old.CWD, current)
+			}
+			write(t, path, "{}\n")
+			if err := store.Write(old.ID, "binding.json", providers.Binding{SessionID: current, Transcript: path}); err != nil {
+				t.Fatal(err)
+			}
+			// Launch aliases still guard ownership. Pending user input follows
+			// the last bound conversation only.
+			if ok, err := providers.MatchesNativeSession(old, engine, old.NativeHome, id); err != nil || !ok {
+				t.Fatalf("lost launch ownership: %v %v", ok, err)
+			}
+			check(old.NativeHome, id)
+			check(old.NativeHome, current)
+			check(home, current)
+			next.Transcript = path
+			check(home, current, old.ID)
+		})
+	}
+}
+
+func TestResumeKeepsReboundPasteWithOriginalRun(t *testing.T) {
+	s, old, terms, _ := queueScopeFixture(t)
+	tgt, err := s.queue.targetOf(old.ID, terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark := pastedMarkOf(tgt)
+	q, err := s.queue.get(old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.queue.release(old.ID, q)
+	q.mu.Lock()
+	q.doc.Items = []queueItem{{ID: "pending", Text: "pending"}}
+	err = q.keepPasted(old.ID, queueItem{ID: "draft", Text: "old input", Submit: true}, mark)
+	q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.ID, next.NativeHome, next.Resume = store.NewID(), t.TempDir(), true
+	next.Transcript = filepath.Join(next.NativeHome, "sessions", filepath.Base(old.Transcript))
+	write(t, next.Transcript, "{}\n")
+	if err := store.Create(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(old.ID, "binding.json", providers.Binding{SessionID: next.RootSessionID, Transcript: next.Transcript}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mark.checkCurrent(old.ID); err != errWakeOrigin {
+		t.Errorf("another home's composer accepted the old draft: %v", err)
+	}
+	// The terminal can close before a delivery poll has parked the paste.
+	if n, err := s.queue.adopt(next.ID, []string{old.ID}); err != nil || n != 1 {
+		t.Errorf("adopted %d items, want the pending item only: %v", n, err)
+	}
+	var src, dst runQueue
+	if err := src.load(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.load(next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(src.doc.Items) != 1 || !src.doc.Items[0].detached() || src.doc.Items[0].Text != "old input" || src.doc.Items[0].Pasted.Path != old.Transcript ||
+		len(dst.doc.Items) != 1 || dst.doc.Items[0].ID != "pending" {
+		t.Fatalf("old composer moved after reload: src=%+v dst=%+v", src.doc.Items, dst.doc.Items)
+	}
+}
 
 // FT16-02: resuming a closed Agent's session starts a new run. The user's
 // messages still queued for the old run move to the new one (automation

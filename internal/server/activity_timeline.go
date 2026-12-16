@@ -601,7 +601,7 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 		events = append(events, collectHostedDeliveryEvents(items)...)
 	}
 	if wantRun {
-		terms, pid, err := s.agentCardTerminalsWithPID()
+		terms, pid, err := s.agentCardTerminalsWithPID(r.Context())
 		if err != nil {
 			fail(w, err)
 			return

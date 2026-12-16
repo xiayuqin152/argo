@@ -64,12 +64,9 @@ func (h *Hub) refreshGitWatches(r *root) {
 func (h *Hub) refreshGitWatchesOnce(r *root, dir string) bool {
 	want := map[string]bool{dir: true}
 	common := dir
-	if b, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
-		if c := strings.TrimSpace(string(b)); c != "" {
-			if !filepath.IsAbs(c) {
-				c = filepath.Join(dir, c)
-			}
-			common = filepath.Clean(c)
+	if b, ok := gitx.ReadGitFile(filepath.Join(dir, "commondir")); ok {
+		if c, _, ok := gitx.ParseGitPath(dir, b, ""); ok {
+			common = gitx.RealPath(c)
 			want[common] = true // packed-refs
 		}
 	}
@@ -85,8 +82,16 @@ func (h *Hub) refreshGitWatchesOnce(r *root, dir string) bool {
 		}
 		m[child] = true
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "HEAD")); err == nil {
-		if ref, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "ref: "); ok {
+	// info/exclude is shared by all checkouts. Watch the parent too so
+	// creating or replacing info installs a watch on the new directory.
+	info := filepath.Join(common, "info")
+	addTarget(common, "info")
+	if st, err := os.Lstat(info); err == nil && st.IsDir() {
+		want[info] = true
+		addTarget(info, "exclude")
+	}
+	if b, ok := gitx.ReadGitFile(filepath.Join(dir, "HEAD")); ok {
+		if ref, ok := strings.CutPrefix(string(b), "ref:"); ok {
 			ref = strings.TrimSpace(ref)
 			refs := []string{ref}
 			// WF-18: a push of this branch to origin moves (or creates) its

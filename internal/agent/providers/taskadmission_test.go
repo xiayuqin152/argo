@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -173,15 +174,15 @@ func TestQueueReasonText(t *testing.T) {
 	t.Cleanup(func() { readTaskLoad = old })
 	readTaskLoad = func() (TaskLoad, error) { reads++; return TaskLoad{}, errors.New("读取负载失败：boom") }
 	off := admission{limits: TaskLimits{Total: 10}}
-	if r, _, err := off.hold(nil, dscc); r != "" || err != nil || reads != 0 {
+	if r, _, err := off.hold(context.Background(), nil, dscc); r != "" || err != nil || reads != 0 {
 		t.Fatalf("maxLoad off: %q %v reads=%d", r, err, reads)
 	}
 	full := admission{limits: TaskLimits{Total: 1, MaxLoad: 0.5}}
-	if r, _, err := full.hold([]TaskMeta{dscc}, dscc); r != QueueLimitTotal || err != nil || reads != 0 {
+	if r, _, err := full.hold(context.Background(), []TaskMeta{dscc}, dscc); r != QueueLimitTotal || err != nil || reads != 0 {
 		t.Fatalf("limit first: %q %v reads=%d", r, err, reads)
 	}
 	on := admission{limits: TaskLimits{Total: 10, MaxLoad: 0.5}}
-	if _, _, err := on.hold(nil, dscc); err == nil || !strings.Contains(err.Error(), "tasks.maxLoad 已开启，但读取负载失败：boom") {
+	if _, _, err := on.hold(context.Background(), nil, dscc); err == nil || !strings.Contains(err.Error(), "tasks.maxLoad 已开启，但读取负载失败：boom") {
 		t.Fatalf("read error: %v", err)
 	}
 }
@@ -209,32 +210,32 @@ func TestUsageHold(t *testing.T) {
 	reads := 0
 	old := readTaskUsage
 	t.Cleanup(func() { readTaskUsage = old })
-	readTaskUsage = func() (TaskUsage, error) { reads++; return TaskUsage{CPU: 10, Mem: 10}, nil }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { reads++; return TaskUsage{CPU: 10, Mem: 10}, nil }
 	a := admission{limits: limits}
-	if r, _, _ := a.gate(); r != "" || reads != 1 {
+	if r, _, _ := a.gate(context.Background()); r != "" || reads != 1 {
 		t.Fatalf("first gate: %q reads=%d", r, reads)
 	}
-	if r, _, _ := a.gate(); r != "" || reads != 1 {
+	if r, _, _ := a.gate(context.Background()); r != "" || reads != 1 {
 		t.Fatalf("gate sampled again: %q reads=%d", r, reads)
 	}
 	// A failed sample queues with the error and is retried, not passed.
-	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{}, errors.New("读取 CPU 失败：boom") }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return TaskUsage{}, errors.New("读取 CPU 失败：boom") }
 	failed := admission{limits: limits}
-	r, w, err := failed.gate()
+	r, w, err := failed.gate(context.Background())
 	if err != nil || r != QueueSample || !strings.Contains(w, "无法采样 CPU/内存占用，暂不放行：读取 CPU 失败：boom") {
 		t.Fatalf("sample failure: %q %q %v", r, w, err)
 	}
-	second, secondW, _ := failed.gate()
+	second, secondW, _ := failed.gate(context.Background())
 	if second != QueueSample || secondW != w {
 		t.Fatalf("a second task in the same decision: %q %q", second, secondW)
 	}
-	if _, _, err := failed.hold(nil, task); err != nil {
+	if _, _, err := failed.hold(context.Background(), nil, task); err != nil {
 		t.Fatalf("sample failure must queue, not error: %v", err)
 	}
 	// Zero-value limits (tests that do not care) read nothing.
 	zero := 0
-	readTaskUsage = func() (TaskUsage, error) { zero++; return TaskUsage{CPU: 100, Mem: 100}, nil }
-	if r, _, _ := (&admission{limits: TaskLimits{Total: 10}}).gate(); r != "" || zero != 0 {
+	readTaskUsage = func(context.Context) (TaskUsage, error) { zero++; return TaskUsage{CPU: 100, Mem: 100}, nil }
+	if r, _, _ := (&admission{limits: TaskLimits{Total: 10}}).gate(context.Background()); r != "" || zero != 0 {
 		t.Fatalf("zero limits sampled: %q reads=%d", r, zero)
 	}
 }
@@ -248,14 +249,14 @@ func TestAdmissionResamplesAfterAdmission(t *testing.T) {
 	reads := 0
 	old := readTaskUsage
 	t.Cleanup(func() { readTaskUsage = old })
-	readTaskUsage = func() (TaskUsage, error) { reads++; return current, nil }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { reads++; return current, nil }
 	a := admission{limits: TaskLimits{Total: 10, MaxCPU: 0.75, MaxMem: 0.50}}
-	if r, _, err := a.hold(nil, task); err != nil || r != "" || reads != 1 {
+	if r, _, err := a.hold(context.Background(), nil, task); err != nil || r != "" || reads != 1 {
 		t.Fatalf("first admission: %q reads=%d %v", r, reads, err)
 	}
 	a.admitted()
 	current = TaskUsage{CPU: 95, Mem: 80}
-	reason, message, err := a.hold([]TaskMeta{task}, task)
+	reason, message, err := a.hold(context.Background(), []TaskMeta{task}, task)
 	if err != nil || reason != QueueCPU || !strings.Contains(message, "CPU 占用 95.0% 超过派活上限 75%") || reads != 2 {
 		t.Fatalf("after an admission: %q %q reads=%d %v", reason, message, reads, err)
 	}
@@ -270,11 +271,11 @@ func TestAdmissionGapStaysOffWithoutMaxLoad(t *testing.T) {
 	}
 	taskTestEnvironment(t)
 	a := admission{limits: TaskLimits{Total: 10, MaxCPU: 0.75, MaxMem: 0.50, AdmitGap: 20 * time.Second}}
-	if r, _, err := a.gate(); err != nil || r != "" {
+	if r, _, err := a.gate(context.Background()); err != nil || r != "" {
 		t.Fatalf("first admission: %q %v", r, err)
 	}
 	a.admitted()
-	if r, message, err := a.gate(); err != nil || r != "" {
+	if r, message, err := a.gate(context.Background()); err != nil || r != "" {
 		t.Fatalf("maxLoad off must not space CPU/memory admissions: %q %q %v", r, message, err)
 	}
 }
@@ -285,16 +286,45 @@ func TestAdmissionReusesFailedSampleUntilAdmission(t *testing.T) {
 	reads := 0
 	old := readTaskUsage
 	t.Cleanup(func() { readTaskUsage = old })
-	readTaskUsage = func() (TaskUsage, error) { reads++; return TaskUsage{}, errors.New("读取 CPU 失败：boom") }
+	readTaskUsage = func(context.Context) (TaskUsage, error) {
+		reads++
+		return TaskUsage{}, errors.New("读取 CPU 失败：boom")
+	}
 	a := admission{limits: TaskLimits{Total: 10, MaxCPU: 0.75, MaxMem: 0.50}}
 	for i := 0; i < 2; i++ {
-		if r, _, _ := a.gate(); r != QueueSample || reads != 1 {
+		if r, _, _ := a.gate(context.Background()); r != QueueSample || reads != 1 {
 			t.Fatalf("gate %d: %q reads=%d", i, r, reads)
 		}
 	}
 	a.admitted()
-	if r, _, _ := a.gate(); r != QueueSample || reads != 2 {
+	if r, _, _ := a.gate(context.Background()); r != QueueSample || reads != 2 {
 		t.Fatalf("after an admission: %q reads=%d", r, reads)
+	}
+}
+
+// A wait deadline interrupts sampling without turning the cancellation
+// into either a failed launch or a persistent sample error.
+func TestTaskWaitQueueSampleDeadline(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "queued", Status: TaskQueued, Workdir: dir,
+		Autonomy: AutonomyReadonly, Executable: filepath.Join(dir, "never-run")}, "fixture")
+	cancelled := false
+	readTaskUsage = func(ctx context.Context) (TaskUsage, error) {
+		select {
+		case <-ctx.Done():
+			cancelled = true
+			return TaskUsage{}, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+			return TaskUsage{CPU: 1, Mem: 1}, nil
+		}
+	}
+	_, err := WaitTaskResults([]string{"queued"}, 40*time.Millisecond)
+	cur := mustRead(t, "queued")
+	if !errors.Is(err, ErrWaitTimeout) || !cancelled || cur.Status != TaskQueued || cur.QueueReason != "" || cur.Dispatched != nil {
+		t.Fatalf("deadline during sample: wait=%v cancelled=%v status=%s reason=%s dispatched=%v", err, cancelled, cur.Status, cur.QueueReason, cur.Dispatched)
 	}
 }
 
@@ -312,7 +342,7 @@ func TestQueueDrainResamplesAfterEachAdmission(t *testing.T) {
 		reads := 0
 		old := readTaskUsage
 		t.Cleanup(func() { readTaskUsage = old })
-		readTaskUsage = func() (TaskUsage, error) {
+		readTaskUsage = func(context.Context) (TaskUsage, error) {
 			reads++
 			if reads == 1 {
 				return TaskUsage{CPU: 10, Mem: 20}, nil
@@ -396,7 +426,7 @@ func TestTaskQueueHoldsForUsage(t *testing.T) {
 	t.Setenv("LOOM_TASK_TEST_USAGE", usage)
 	old := readTaskUsage
 	t.Cleanup(func() { readTaskUsage = old })
-	readTaskUsage = func() (TaskUsage, error) { return readTestUsage(usage) }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return readTestUsage(usage) }
 
 	release := testisolate.NewGate(t)
 	taskTestScript(t, filepath.Join(dir, "claude"), `input=$(cat)
@@ -520,7 +550,7 @@ func TestCheckHoldsForUsage(t *testing.T) {
 	writeTestUsage(t, usage, 80, 20)
 	oldUsage := readTaskUsage
 	t.Cleanup(func() { readTaskUsage = oldUsage })
-	readTaskUsage = func() (TaskUsage, error) { return readTestUsage(usage) }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return readTestUsage(usage) }
 	oldPoll := checkQueuePoll
 	checkQueuePoll = 20 * time.Millisecond
 	t.Cleanup(func() { checkQueuePoll = oldPoll })
@@ -557,7 +587,7 @@ func TestTaskLimitsEditDispatchLimitsAdmitNow(t *testing.T) {
 	t.Setenv("LOOM_TASK_TEST_USAGE", usage)
 	old := readTaskUsage
 	t.Cleanup(func() { readTaskUsage = old })
-	readTaskUsage = func() (TaskUsage, error) { return readTestUsage(usage) }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return readTestUsage(usage) }
 
 	taskTestScript(t, filepath.Join(dir, "claude"), `cat`)
 	binary, err := os.Executable()
@@ -703,7 +733,7 @@ printf "%s\n" "$input"`)
 		return task
 	}
 	wakerRunning := func() bool {
-		f, ok, err := tryDrainLock()
+		f, ok, err := tryQueueFile(".drain.lock")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1011,7 +1041,7 @@ func TestFailedDrainStillStartsAWaker(t *testing.T) {
 		t.Fatal("the broken record was not reported")
 	}
 	awaitTaskCondition(t, func() bool {
-		f, ok, err := tryDrainLock()
+		f, ok, err := tryQueueFile(".drain.lock")
 		if ok {
 			f.Close()
 		}

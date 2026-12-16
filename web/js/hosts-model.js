@@ -48,8 +48,8 @@ const ACTIONS = Object.freeze({
   offline: { op: 'reconnect', label: '重连', interactive: false },
   stopped: { op: 'reconnect', label: '重连', interactive: false },
   'needs-pairing': { op: 'pair', label: '重新配对', interactive: true },
-  // The shell pushes this Argo's loomd to the host, then connects it (D64).
-  'needs-upgrade': { op: 'upgrade', label: '升级', interactive: true },
+  // A remote runtime is updated on that machine. Only recheck it here.
+  'needs-upgrade': { op: 'reconnect', label: '更新后重连', interactive: true },
 });
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -195,22 +195,6 @@ export function summarize(views) {
   const tone = online === total ? 'ok' : connecting ? 'busy' : needs.length ? 'warn' : 'down';
   const label = online === total ? `${total} 台远程` : `远程 ${online}/${total}`;
   return { total, online, tone, label };
-}
-
-// Project names that exist on more than one host. Those rows say whose they
-// are in words; any other row is told apart by the host mark alone.
-export function ambiguousProjectNames(byHost) {
-  const seen = new Map();
-  for (const [hostID, projects] of byHost) {
-    for (const p of projects || []) {
-      const key = String(p?.name || '').trim().toLocaleLowerCase();
-      if (!key) continue;
-      let hosts = seen.get(key);
-      if (!hosts) { hosts = new Set(); seen.set(key, hosts); }
-      hosts.add(hostID);
-    }
-  }
-  return new Set([...seen].filter(([, hosts]) => hosts.size > 1).map(([name]) => name));
 }
 
 // ---------- catalog snapshots ----------

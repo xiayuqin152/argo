@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -113,7 +112,7 @@ type framedConn struct {
 	closed atomic.Bool
 	done   chan struct{}
 
-	writeMu     sync.Mutex
+	writeSlot   chan struct{}
 	writeInline [FrameHeaderSize + 256]byte
 	writeBufs   [2][]byte
 	writeVec    net.Buffers
@@ -138,6 +137,7 @@ func newFramedConn(conn net.Conn, br *bufio.Reader, hello HelloResult, seq *atom
 		hello:        hello,
 		seq:          seq,
 		done:         make(chan struct{}),
+		writeSlot:    make(chan struct{}, 1),
 		pending:      map[string]*pendingRPC{},
 		stashed:      map[uint32][]rawFrame{},
 		channels:     map[uint32]channelSink{},
@@ -148,6 +148,10 @@ func newFramedConn(conn net.Conn, br *bufio.Reader, hello HelloResult, seq *atom
 }
 
 func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) error {
+	return fc.writeFrameContext(context.Background(), channel, kind, payload, nil)
+}
+
+func (fc *framedConn) writeFrameContext(ctx context.Context, channel uint32, kind uint8, payload []byte, expected *Attachment) error {
 	if len(payload) > MaxFrameSize {
 		return fmt.Errorf("herdr-core frame payload %d exceeds max %d", len(payload), MaxFrameSize)
 	}
@@ -155,36 +159,82 @@ func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) err
 		return fc.errOrDisconnected()
 	}
 
-	fc.writeMu.Lock()
-	if fc.closed.Load() {
-		fc.writeMu.Unlock()
+	select {
+	case fc.writeSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-fc.done:
 		return fc.errOrDisconnected()
 	}
+	defer func() { <-fc.writeSlot }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fc.closed.Load() {
+		return fc.errOrDisconnected()
+	}
+
+	// CLOSE may have arrived while this writer waited for the shared slot.
+	// Never forward an old attachment's input or credit to a reused channel.
+	if expected != nil {
+		fc.mu.Lock()
+		current := fc.channels[channel] == expected
+		fc.mu.Unlock()
+		if !current {
+			return ErrDisconnected
+		}
+	}
+
+	// Bound the shared write slot even for channel frames and long-running RPCs.
+	// Each writer replaces this deadline under the slot, leaving reads alone.
+	if err := fc.conn.SetWriteDeadline(time.Now().Add(defaultCallTimeout)); err != nil {
+		fc.shutdown(fmt.Errorf("%w: set frame write deadline: %w", ErrDisconnected, err))
+		return fc.errOrDisconnected()
+	}
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = fc.conn.SetWriteDeadline(time.Unix(1, 0))
+			close(done)
+		})
+		defer func() {
+			// A running callback must finish before the next writer sets its deadline.
+			if !stop() {
+				<-done
+			}
+		}()
+	}
+
 	binary.LittleEndian.PutUint32(fc.writeInline[0:4], channel)
 	fc.writeInline[4] = kind
 	binary.LittleEndian.PutUint32(fc.writeInline[5:9], uint32(len(payload)))
 
+	var written int64
 	var err error
 	const inlinePayloadMax = 256
-	if len(payload) == 0 {
-		_, err = fc.conn.Write(fc.writeInline[:FrameHeaderSize])
-	} else if len(payload) <= inlinePayloadMax {
+	if len(payload) <= inlinePayloadMax {
 		// Pack header + small payload (CREDIT, RESIZE, FOCUS, keystrokes, short RPC)
 		// into the embedded inline buffer to halve write syscalls with zero allocs.
 		copy(fc.writeInline[FrameHeaderSize:], payload)
-		_, err = fc.conn.Write(fc.writeInline[:FrameHeaderSize+len(payload)])
+		n, writeErr := fc.conn.Write(fc.writeInline[:FrameHeaderSize+len(payload)])
+		written, err = int64(n), writeErr
 	} else {
 		fc.writeBufs[0] = fc.writeInline[:FrameHeaderSize]
 		fc.writeBufs[1] = payload
 		fc.writeVec = fc.writeBufs[:]
-		_, err = fc.writeVec.WriteTo(fc.conn)
+		written, err = fc.writeVec.WriteTo(fc.conn)
 		fc.writeBufs[0] = nil
 		fc.writeBufs[1] = nil
 		fc.writeVec = nil
 	}
-	fc.writeMu.Unlock()
 	if err != nil {
-		fc.shutdown(wrapDisconnectErr(err))
+		// A failed write may have put part of the frame on the wire.
+		fc.shutdown(fmt.Errorf("%w: write frame: %w", ErrDisconnected, err))
+		if channel != 0 && (kind == FrameData || kind == FrameAutomaticInput) && written == int64(FrameHeaderSize+len(payload)) {
+			// The peer can execute a complete frame. Only this sender has
+			// an ambiguous result; other waiters can reconnect as usual.
+			return fmt.Errorf("%w: %v", ErrInputUncertain, err)
+		}
 		return fc.errOrDisconnected()
 	}
 	return nil
@@ -204,7 +254,7 @@ func (fc *framedConn) readLoop() {
 	for {
 		var hdr [FrameHeaderSize]byte
 		if _, err := io.ReadFull(fc.br, hdr[:]); err != nil {
-			fc.shutdown(wrapDisconnectErr(err))
+			fc.shutdown(fmt.Errorf("%w: read frame header: %v", ErrDisconnected, err))
 			return
 		}
 		channel := binary.LittleEndian.Uint32(hdr[0:4])
@@ -224,7 +274,7 @@ func (fc *framedConn) readLoop() {
 			}
 			if _, err := io.ReadFull(fc.br, payload); err != nil {
 				putFrameDataBuf(poolBuf)
-				fc.shutdown(wrapDisconnectErr(err))
+				fc.shutdown(fmt.Errorf("%w: read frame payload: %v", ErrDisconnected, err))
 				return
 			}
 		}
@@ -344,7 +394,11 @@ func (fc *framedConn) shutdown(err error) {
 		sinks = append(sinks, s)
 		delete(fc.channels, ch)
 	}
-	fc.clearStashedLocked()
+	// A confirmed open can still be installing. Its caller owns the early
+	// frames until it installs the channel or the last pending open returns.
+	if fc.pendingOpens == 0 {
+		fc.clearStashedLocked()
+	}
 	fc.mu.Unlock()
 
 	fc.pendingMu.Lock()
@@ -453,65 +507,32 @@ func (fc *framedConn) callOpeningChannel(
 		}
 	}
 
-	err = fc.writeFrame(0, FrameData, req)
+	err = fc.writeFrameContext(cctx, 0, FrameData, req, nil)
 	putReqEncoder(enc)
 	if err != nil {
 		cleanupPending(false)
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("herdr-core %s: %w", method, ctxErr)
+		}
 		return nil, err
 	}
 
+	var env rpcEnvelope
 	select {
-	case env := <-waiter.ch:
-		if err := env.decode(out); err != nil {
-			if install != nil {
-				fc.mu.Lock()
-				fc.pendingOpens--
-				if fc.pendingOpens == 0 {
-					fc.clearStashedLocked()
-				}
-				fc.mu.Unlock()
-			}
-			return nil, err
-		}
-		if install == nil {
-			return nil, nil
-		}
-		chID, builder := install()
-		fc.mu.Lock()
-		early := fc.stashed[chID]
-		for _, ef := range early {
-			fc.stashedBytes -= len(ef.payload) + 64
-		}
-		delete(fc.stashed, chID)
-		fc.pendingOpens--
-		if fc.pendingOpens == 0 {
-			fc.clearStashedLocked()
-		} else if len(fc.stashed) == 0 {
-			fc.stashedBytes = 0
-		}
-		sink := builder(early)
-		// If early frames already ended with FrameClose, do not leave channel registered.
-		closedInEarly := false
-		for _, ef := range early {
-			if ef.kind == FrameClose {
-				closedInEarly = true
-				break
-			}
-		}
-		if !closedInEarly && !fc.closed.Load() {
-			fc.channels[chID] = sink
-		}
-		closedNow := fc.closed.Load()
-		closeErr := fc.closeErr
-		fc.mu.Unlock()
-		if closedNow && !closedInEarly {
-			sink.disconnect(closeErr)
-		}
-		return sink, nil
-
+	case env = <-waiter.ch:
 	case <-fc.done:
-		cleanupPending(false)
-		return nil, fc.errOrDisconnected()
+		if install == nil {
+			cleanupPending(false)
+			return nil, fc.errOrDisconnected()
+		}
+		// Shutdown clears pending RPCs before closing done. A reply already
+		// in the waiter can still identify a channel with buffered output.
+		select {
+		case env = <-waiter.ch:
+		default:
+			cleanupPending(false)
+			return nil, fc.errOrDisconnected()
+		}
 
 	case <-cctx.Done():
 		cleanupPending(true)
@@ -524,6 +545,44 @@ func (fc *framedConn) callOpeningChannel(
 		}
 		return nil, fmt.Errorf("herdr-core %s: %w", method, cctx.Err())
 	}
+	if err := env.decode(out); err != nil {
+		cleanupPending(false)
+		return nil, err
+	}
+	if install == nil {
+		return nil, nil
+	}
+
+	chID, builder := install()
+	fc.mu.Lock()
+	early := fc.stashed[chID]
+	for _, ef := range early {
+		fc.stashedBytes -= len(ef.payload) + 64
+	}
+	delete(fc.stashed, chID)
+	fc.pendingOpens--
+	if fc.pendingOpens == 0 {
+		fc.clearStashedLocked()
+	}
+	sink := builder(early)
+	// If early frames already ended with FrameClose, do not leave channel registered.
+	closedInEarly := false
+	for _, ef := range early {
+		if ef.kind == FrameClose {
+			closedInEarly = true
+			break
+		}
+	}
+	closedNow := fc.closed.Load()
+	if !closedInEarly && !closedNow {
+		fc.channels[chID] = sink
+	}
+	closeErr := fc.closeErr
+	fc.mu.Unlock()
+	if closedNow && !closedInEarly {
+		sink.disconnect(closeErr)
+	}
+	return sink, nil
 }
 
 func (fc *framedConn) unregisterChannel(ch uint32, expected channelSink) {
@@ -532,25 +591,6 @@ func (fc *framedConn) unregisterChannel(ch uint32, expected channelSink) {
 		delete(fc.channels, ch)
 	}
 	fc.mu.Unlock()
-}
-
-func wrapDisconnectErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	if isTransientDisconnect(err) {
-		return fmt.Errorf("%w: %v", ErrDisconnected, err)
-	}
-	return err
-}
-
-func isTransientDisconnect(err error) bool {
-	return errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED)
 }
 
 type connectAttempt struct {
@@ -736,17 +776,15 @@ func (fc *FramedClient) dialFramedWithResilience(ctx context.Context, wasConnect
 		if err == nil {
 			return newFramedConn(rawConn, br, *helloRes, &fc.base.seq, fc.onConnDisconnect), nil
 		}
-		if !fc.base.AutoStart || !errors.Is(err, ErrDisconnected) {
+		// A stopping core can drop or reject the initial hello. No command has
+		// been sent yet, so the same bounded reconnect loop is safe here.
+		if !fc.base.AutoStart || !retryFramedRequest(ctx, err) {
 			return nil, err
 		}
-		// Fall through to the bounded reconnect/auto-start loop when the daemon
-		// was mid-shutdown or mid-restart right as our initial dial connected.
 	}
 
-	// Hot-restart resilience (rule h): we were previously connected and the
-	// connection dropped (e.g. during hc update or server.restart). Poll with
-	// fast backoff 25ms..250ms up to 5s before giving up; never spawn a duplicate
-	// server while busy, and let the replacement core come up cleanly.
+	// Poll with fast backoff 25ms..250ms up to 5s to let a replacement core
+	// come up cleanly. Never spawn a duplicate server while busy.
 	deadline := time.Now().Add(reconnectWindow)
 	backoff := reconnectMinBackoff
 	startedFallback := false
@@ -806,6 +844,26 @@ func isIdempotentRPC(method string) bool {
 	}
 }
 
+// A core in handoff can reject a request as unavailable on an otherwise
+// healthy connection. Retry only hello, reads and channel opens.
+func retryFramedRequest(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, ErrDisconnected) {
+		return true
+	}
+	if !IsKind(err, "unavailable") {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(reconnectMinBackoff):
+		return true
+	}
+}
+
 // Call executes one JSON-RPC 2.0 request over channel 0 of the framed connection.
 func (fc *FramedClient) Call(ctx context.Context, timeout time.Duration, method string, params, out any) error {
 	conn, err := fc.ensureConn(ctx)
@@ -813,7 +871,7 @@ func (fc *FramedClient) Call(ctx context.Context, timeout time.Duration, method 
 		return err
 	}
 	err = conn.call(ctx, timeout, method, params, out)
-	if err != nil && errors.Is(err, ErrDisconnected) && isIdempotentRPC(method) && ctx.Err() == nil {
+	if err != nil && isIdempotentRPC(method) && retryFramedRequest(ctx, err) {
 		conn2, rerr := fc.ensureConn(ctx)
 		if rerr != nil {
 			return rerr
@@ -1032,7 +1090,7 @@ func (fc *FramedClient) Attach(ctx context.Context, params AttachParams) (*Attac
 			}
 		})
 		if err != nil {
-			if attempt == 0 && errors.Is(err, ErrDisconnected) && ctx.Err() == nil {
+			if attempt == 0 && retryFramedRequest(ctx, err) {
 				continue
 			}
 			return nil, err
@@ -1315,8 +1373,12 @@ func (a *Attachment) Credit(n uint32) error {
 	}
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], n)
-	return a.conn.writeFrame(a.Result.Channel, FrameCredit, buf[:])
+	return a.writeChannel(context.Background(), FrameCredit, buf[:])
 }
+
+// ErrInputUncertain means the full input frame was written with an error.
+// Replaying it on a new attachment could execute the same command twice.
+var ErrInputUncertain = errors.New("herdr-core input delivery uncertain")
 
 // WriteInput writes terminal input bytes:
 //   - user == true (human keystrokes/paste): sends DATA(kind=0).
@@ -1324,6 +1386,11 @@ func (a *Attachment) Credit(n uint32) error {
 //     when AttachResult.AutomaticInput is true so herdr-core's 60s human draft_wait
 //     is never triggered; falls back to DATA(kind=0) otherwise.
 func (a *Attachment) WriteInput(data []byte, user bool) error {
+	return a.WriteInputContext(context.Background(), data, user)
+}
+
+// WriteInputContext also interrupts a queued or stalled frame on cancellation.
+func (a *Attachment) WriteInputContext(ctx context.Context, data []byte, user bool) error {
 	if len(data) == 0 {
 		return nil
 	}
@@ -1336,7 +1403,10 @@ func (a *Attachment) WriteInput(data []byte, user bool) error {
 		if len(chunk) > maxInputChunk {
 			chunk = data[:maxInputChunk]
 		}
-		if err := a.conn.writeFrame(a.Result.Channel, kind, chunk); err != nil {
+		if err := a.writeChannel(ctx, kind, chunk); err != nil {
+			if ctx.Err() != nil && !errors.Is(err, ErrInputUncertain) {
+				return ctx.Err()
+			}
 			return err
 		}
 		data = data[len(chunk):]
@@ -1344,12 +1414,25 @@ func (a *Attachment) WriteInput(data []byte, user bool) error {
 	return nil
 }
 
+func (a *Attachment) writeChannel(ctx context.Context, kind byte, data []byte) error {
+	return a.conn.writeFrameContext(ctx, a.Result.Channel, kind, data, a)
+}
+
 // Resize sends a RESIZE(kind=3, cols uint16 LE, rows uint16 LE) frame.
 func (a *Attachment) Resize(cols, rows uint16) error {
 	var buf [4]byte
 	binary.LittleEndian.PutUint16(buf[0:2], cols)
 	binary.LittleEndian.PutUint16(buf[2:4], rows)
-	return a.conn.writeFrame(a.Result.Channel, FrameResize, buf[:])
+	return a.writeChannel(context.Background(), FrameResize, buf[:])
+}
+
+// Facts updates this viewer's display without taking size or focus ownership.
+func (a *Attachment) Facts(display Display) error {
+	payload, err := json.Marshal(display)
+	if err != nil {
+		return err
+	}
+	return a.writeChannel(context.Background(), FrameFacts, payload)
 }
 
 // Focus sends a FOCUS(kind=4, 1 byte) frame.
@@ -1358,7 +1441,7 @@ func (a *Attachment) Focus(focused bool) error {
 	if focused {
 		b = 1
 	}
-	return a.conn.writeFrame(a.Result.Channel, FrameFocus, []byte{b})
+	return a.writeChannel(context.Background(), FrameFocus, []byte{b})
 }
 
 // Close detaches this channel by sending CLOSE(kind=2) once.
@@ -1459,7 +1542,7 @@ func (fc *FramedClient) Subscribe(ctx context.Context, params SubscribeParams) (
 			}
 		})
 		if err != nil {
-			if attempt == 0 && errors.Is(err, ErrDisconnected) && ctx.Err() == nil {
+			if attempt == 0 && retryFramedRequest(ctx, err) {
 				continue
 			}
 			return nil, err

@@ -11,6 +11,7 @@ async function checkOldHostStopsPolling() {
   const file = new URL('../../js/tps-live.js', import.meta.url).pathname;
   const pollingFile = new URL('../../js/polling.js', import.meta.url).pathname;
   const document = { hidden: false, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  const settings = {};
   const timers = new Map();
   let nextTimer = 1;
   let requests = 0;
@@ -35,7 +36,7 @@ async function checkOldHostStopsPolling() {
     if (specifier === './polling.js') return new vm.SourceTextModule(await fs.readFile(pollingFile, 'utf8'), { context, identifier: pollingFile });
     switch (specifier) {
       case './util.js': return stub(specifier, { h: noop, store: { get: (_k, fallback) => fallback, set: noop }, bus });
-      case './state.js': return stub(specifier, { app: { settings: {} }, hostFocused: () => true });
+      case './state.js': return stub(specifier, { app: { settings }, hostFocused: () => true });
       case './api.js': return stub(specifier, {
         apiFor: () => ({ tpsHistory: (query) => { queries.push(query); requests++; return status === 200 ? Promise.resolve({ total: [], rate: { rate: 3 } }) : Promise.reject(Object.assign(new Error('not found'), { status })); } }),
       });
@@ -84,6 +85,25 @@ async function checkOldHostStopsPolling() {
   timers.delete(id); timer.fn(); await flush(); await flush();
   assert.equal(requests, 5);
   assert.equal(queries.at(-1).models, false, 'the next status-only read returns to the original payload');
+
+  settings.workspaceMode = 'session';
+  handlers.get('settings')();
+  assert.equal(timers.size, 0, 'no host-wide scan runs behind per-session telemetry');
+  assert.equal(module.namespace.liveRate(), null);
+  handlers.get('host')();
+  await flush();
+  assert.equal(requests, 5, 'switching hosts does not wake a hidden indicator');
+  module.namespace.setLivePanelOpen(true);
+  await flush(); await flush();
+  assert.equal(requests, 6, 'opening the chart starts exactly one read');
+  assert.equal(queries.at(-1).models, true);
+  module.namespace.setLivePanelOpen(false);
+  assert.equal(timers.size, 0);
+  settings.workspaceMode = 'terminal';
+  handlers.get('settings')();
+  await flush(); await flush();
+  assert.equal(requests, 7, 'returning to the terminal refreshes its status');
+  assert.equal(queries.at(-1).models, false);
 }
 
 await checkOldHostStopsPolling();

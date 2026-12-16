@@ -2,6 +2,7 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -199,8 +200,37 @@ func TestTaskCancelReadonlyBackoffAndArchive(t *testing.T) {
 	}
 	meta, _ = ReadTask("retry")
 	b, _ := os.ReadFile(counter)
-	if meta.Status != TaskCancelled || meta.Attempts != 1 || len(strings.Fields(string(b))) != 1 {
+	if meta.Status != TaskCancelled || meta.Attempts != 1 || meta.RetryAt != nil || meta.Error != "" || len(strings.Fields(string(b))) != 1 {
 		t.Fatalf("cancelled retry restarted: %+v %s", meta, b)
+	}
+}
+
+func TestTaskFailureBeforeRetryLaunch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	taskTestScript(t, filepath.Join(dir, "dscc"), "exit 1")
+	for _, code := range []string{"runner_lost", "task_cleanup_failed"} {
+		at := time.Now().UTC()
+		meta := TaskMeta{ID: code, CLI: "dscc", Engine: "claude", Workdir: dir, Autonomy: AutonomyReadonly,
+			Status: TaskStarting, Attempts: 1, RetryAt: &at, Created: at}
+		writeTaskFixture(t, meta, "retry")
+		if code == "runner_lost" {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cancel(errTaskRunnerLost)
+			if _, err := runTaskAttempt(ctx, mustRead(t, meta.ID)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := failTaskCleanup(meta.ID, errTaskRunnerLost); err == nil {
+				t.Fatal("lost cleanup error")
+			}
+		}
+		got := mustRead(t, meta.ID)
+		if !got.Ended() || got.PID != 0 || got.ErrorCode != code || got.RetryAt != nil {
+			t.Errorf("%s: status=%s code=%s pid=%d retry=%v", code, got.Status, got.ErrorCode, got.PID, got.RetryAt)
+		}
 	}
 }
 

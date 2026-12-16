@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 「切换默认 CLI」 (status-bar account switch) against a real loomd + ptyd and
+// 「切换默认 CLI」 (new Agent menu) against a real loomd + ptyd and
 // real browsers, private HOME/XDG and a private daemon on a random port.
 //
 // Six Agents run on fake Claude Code CLIs (they log each launch, answer Esc
@@ -7,9 +7,7 @@
 // working / waiting by real `loomd hook` calls): two idle ones sharing one
 // split on "Swap A", a working and a waiting one on "Swap A", one that has
 // no native session yet, and one on "Swap Far" whose session lies in another
-// home. Checked in the page: one short 「新建默认」 status-bar entry names
-// the default per switchable engine in its tooltip (not the lone Codex); its
-// menu lists the CLIs with
+// home. The ＋ menu and command palette share the switcher with
 // the default checked and how many Agents run on each; choosing "Swap B"
 // switches the default (the ＋ menu order, reload) and lists the Agents still
 // on the old CLI — the idle one ticked, the busy ones not, the ones that
@@ -218,7 +216,9 @@ async function scenario(engine) {
     }, { a: idle.term, b: split.term, rest: [working.term, waiting.term, fresh.term, far.term] });
     await until(() => page.evaluate((id) => !!__loom.term.paneOf(id)?.opened, idle.term), 'split pane opened');
     await until(() => page.evaluate((runs) => runs.every((r) => __loom.app.agents.has(r)), Object.values(agents).map((a) => a.run)), 'cards of all five Agents');
-    const bar = page.locator('.sb-item.profile-switch');
+    const add = page.locator('.tab-new');
+    const switchItem = page.locator('.menu [data-item-key="switchProfile"]');
+    const openSwitcher = async () => { await add.click(); await switchItem.click(); };
     const menu = page.locator('.menu[aria-label="默认 CLI"]');
     const row = (key) => menu.locator(`[data-item-key="${key}"]`);
     const shot = (name) => page.screenshot({ path: path.join(shots, `${prefix}${name}.png`) });
@@ -227,33 +227,26 @@ async function scenario(engine) {
     const terms = async () => (await api('/api/terminals')).filter((t) => t.agent);
     const termOf = async (a) => (await terms()).find((t) => t.agent.run === a.run);
     const sameBefore = {};
-    const noDialog = async () => assert.equal(await page.locator('.dialog, .modal, [role="dialog"]:not(.ports-pop)').count(), 0, 'no dialog opens');
+    const noDialog = async () => assert.equal(await page.locator('.dialog:visible, .modal:visible, [role="dialog"]:not(.ports-pop):visible').count(), 0, 'no dialog opens');
 
-    // 1 · the status bar item
-    await bar.waitFor({ state: 'visible' });
-    const barText = (await bar.textContent()).trim();
-    assert.equal(barText, '新建默认', 'one short entry instead of the current profile names');
-    assert.match(await bar.getAttribute('title'), /新建 Agent 默认用的 CLI（点击切换）\nClaude 系：Swap A/);
-    assert.equal(await bar.getAttribute('aria-label'), '新建 Agent 的默认 CLI，点击管理');
-    assert.equal(await bar.getAttribute('aria-haspopup'), 'menu');
-    assert.equal(await bar.locator('svg').count() > 0, true, 'the existing Agent icon');
+    await add.waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.sb-item.profile-switch').count(), 0);
+    assert.equal(await page.getByText('新建默认', { exact: true }).count(), 0);
     await shot('01-status-bar');
 
     // 2 · the menu: default checked, running counts
-    await bar.click();
+    await openSwitcher();
     await menu.waitFor({ state: 'visible' });
     assert.equal(await menu.getAttribute('role'), 'menu');
     // (a Claude Code the machine itself has on PATH may be listed after them)
     assert.deepEqual((await menu.locator('[role="menuitemradio"]').evaluateAll((els) => els.map((e) => [e.dataset.itemKey, e.getAttribute('aria-checked'), e.querySelector('.sub')?.textContent || '']))).filter(([k]) => k.startsWith('cli:Swap')), [
       ['cli:Swap A', 'true', '5 个在跑'], ['cli:Swap B', 'false', ''], ['cli:Swap Far', 'false', '1 个在跑'], ['cli:Swap Blind', 'false', ''],
     ]);
-    // The menu grows upwards from the item: its bottom edge sits a few px above it (a menu that lost its
-    // anchor jumps to the top-left corner, which is also "above" the bar, so the gap is what is checked).
-    const gapAboveBar = async () => (await bar.boundingBox()).y - ((b) => b.y + b.height)(await menu.boundingBox());
+    const gapBelowAdd = async () => (await menu.boundingBox()).y - ((b) => b.y + b.height)(await add.boundingBox());
     const inGap = (g) => g >= 0 && g <= 16;
     // ...and keeps a few px from the window's right edge whatever its width (the confirm view is the widest).
     const clearOfEdge = async () => { const b = await menu.boundingBox(); return (await page.evaluate(() => innerWidth)) - (b.x + b.width) >= 4; };
-    assert.ok(inGap(await gapAboveBar()), `the menu opens right above the status bar item (gap ${await gapAboveBar()}px)`);
+    assert.ok(inGap(await gapBelowAdd()), `the menu opens right below the ＋ button (gap ${await gapBelowAdd()}px)`);
     assert.equal(await page.evaluate(() => document.activeElement?.dataset?.itemKey), 'cli:Swap A', 'focus lands on the checked row');
     await noDialog();
     await shot('02-menu');
@@ -262,11 +255,8 @@ async function scenario(engine) {
     await row('cli:Swap B').click();
     await until(async () => (await menu.locator('[data-item-key="run:' + idle.run + '"]').count()) === 1, 'the affected list');
     assert.deepEqual((await recent()).slice(0, 1), ['Swap B'], 'the ＋ menu\'s recent list leads with the new default');
-    assert.equal((await bar.textContent()).trim(), '新建默认', 'the short status-bar label stays unchanged');
-    assert.match(await bar.getAttribute('title'), /Claude 系：Swap B/, 'the tooltip follows the new default');
     assert.equal(await menu.locator('.mh').first().textContent(), '默认已切到 Swap B；6 个 Agent 还在用别的 CLI');
-    // Switching the default rebuilds the status bar's button (the one clicked is gone): the menu stays on the new one.
-    assert.ok(inGap(await gapAboveBar()), `the menu still sits right above the status bar item after the switch (gap ${await gapAboveBar()}px)`);
+    assert.ok(inGap(await gapBelowAdd()), `the menu still sits right below the ＋ button after the switch (gap ${await gapBelowAdd()}px)`);
     const rows = await menu.locator('[role="menuitemcheckbox"]').evaluateAll((els) => els.map((e) => ({ key: e.dataset.itemKey, checked: e.getAttribute('aria-checked'), disabled: e.getAttribute('aria-disabled'), sub: e.querySelector('.sub')?.textContent, title: e.title })));
     const by = (a) => rows.find((r) => r.key === 'run:' + a.run);
     assert.equal(rows.length, 6, 'the six Agents on the old CLIs');
@@ -292,7 +282,7 @@ async function scenario(engine) {
     assert.equal((await row('confirm').textContent()).replace(/\s+/g, ''), '仍然重启4个');
     assert.equal(await row('confirm').evaluate((e) => e.classList.contains('danger')), true, 'the confirm is the danger row');
     assert.ok(await clearOfEdge(), 'the confirm view keeps clear of the window\'s right edge');
-    assert.ok(inGap(await gapAboveBar()), 'the confirm view still sits right above the status bar item');
+    assert.ok(inGap(await gapBelowAdd()), 'the confirm view still sits right below the ＋ button');
     await shot('04-confirm');
     assert.equal((await terms()).length, 6, 'nothing restarted yet');
     assert.equal((await launchLog()).filter((l) => !l.esc).length, 6, 'no CLI was started by asking: ' + JSON.stringify(await launchLog()));
@@ -328,7 +318,7 @@ async function scenario(engine) {
     await shot('05-restarted');
 
     // 6 · the busy ones, after the confirmation: Esc first for the running turn, forced for the waiting one
-    await bar.click();
+    await openSwitcher();
     await menu.waitFor({ state: 'visible' });
     assert.equal(await row('cli:Swap B').getAttribute('aria-checked'), 'true');
     assert.equal(await row('cli:Swap B').locator('.sub').textContent(), '1 个在跑');
@@ -361,12 +351,11 @@ async function scenario(engine) {
     await shot('06-busy-restarted');
 
     // 7 · targets that cannot continue the session restart nothing
-    await bar.click();
+    await openSwitcher();
     await menu.waitFor({ state: 'visible' });
     await row('cli:Swap Far').click();
     await until(async () => (await menu.locator('[role="menuitemcheckbox"]').count()) > 0, 'list for Swap Far');
-    assert.equal((await bar.textContent()).trim(), '新建默认');
-    assert.match(await bar.getAttribute('title'), /Claude 系：Swap Far/);
+    assert.equal((await recent())[0], 'Swap Far');
     assert.equal(await menu.locator('[role="menuitemcheckbox"]:not([aria-disabled="true"])').count(), 0, 'nobody can move to another session home');
     assert.equal(await row('restart').getAttribute('aria-disabled'), 'true');
     assert.equal((await row('restart').textContent()).trim(), '重启所选');
@@ -375,7 +364,7 @@ async function scenario(engine) {
     await shot('07-far-refused');
     await row('later').click();
     await menu.waitFor({ state: 'hidden' });
-    await bar.click();
+    await openSwitcher();
     await menu.waitFor({ state: 'visible' });
     // An undeclared wrapper uses the engine default and remains switchable.
     await row('cli:Swap Blind').click();
@@ -390,16 +379,15 @@ async function scenario(engine) {
     await row('later').click();
 
     // 8 · back to Swap B: nothing left to move that can move; the default is remembered across a reload
-    await bar.click();
+    await openSwitcher();
     await menu.waitFor({ state: 'visible' });
     await row('cli:Swap B').click();
     await until(async () => (await menu.locator('[data-item-key="run:' + split.run + '"]').count()) === 1, 'list for Swap B');
     await menu.locator('[data-item-key="later"]').click();
     await page.reload();
     await waitForWorkspace();
-    await until(() => page.evaluate(() => !!window.__loom && !!document.querySelector('.sb-item.profile-switch')), 'status item after reload');
-    assert.equal((await bar.textContent()).trim(), '新建默认', 'the short label survives a reload');
-    assert.match(await bar.getAttribute('title'), /Claude 系：Swap B/, 'the remembered default stays in the tooltip');
+    await add.waitFor({ state: 'visible' });
+    assert.equal((await recent())[0], 'Swap B');
 
     // 9 · keyboard: palette command opens the same menu; Esc closes it and returns focus
     await page.keyboard.press('Control+Shift+P');
@@ -409,22 +397,24 @@ async function scenario(engine) {
     assert.equal(await menu.locator('[aria-checked="true"]').first().getAttribute('data-item-key'), 'cli:Swap B');
     await page.keyboard.press('Escape');
     await menu.waitFor({ state: 'hidden' });
-    await bar.focus();
+    await add.focus();
+    await page.keyboard.press('Enter');
+    await switchItem.focus();
     await page.keyboard.press('Enter');
     await menu.waitFor({ state: 'visible' });
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Escape');
     await menu.waitFor({ state: 'hidden' });
-    assert.equal(await page.evaluate(() => document.querySelector('.sb-item.profile-switch') === document.activeElement), true, 'Esc gives the keyboard back to the status bar item');
-    // narrow window: the item stays inside the bar
+    assert.equal(await page.evaluate(() => document.querySelector('.tab-new') === document.activeElement), true, 'Esc gives the keyboard back to the ＋ button');
+    // narrow window: the ＋ button is still reachable
     await page.setViewportSize({ width: 900, height: 700 });
-    await bar.waitFor({ state: 'visible' });
+    await add.waitFor({ state: 'visible' });
     const narrow = await until(async () => {
-      const box = await bar.boundingBox();
+      const box = await add.boundingBox();
       return box && box.x >= 0 && box.x + box.width <= 900 ? box : null;
-    }, 'the visible profile item fits a 900 px window');
+    }, 'the ＋ button fits a 900 px window');
     assert.ok(narrow.x >= 0 && narrow.x + narrow.width <= 900, 'the item fits a 900 px window');
-    await bar.click();
+    await openSwitcher();
     await menu.waitFor({ state: 'visible' });
     await shot('08-narrow-menu');
     await page.keyboard.press('Escape');

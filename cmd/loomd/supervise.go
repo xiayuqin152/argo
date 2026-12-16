@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
-	"time"
 
 	"loom/internal/auth"
 	"loom/internal/binname"
@@ -27,21 +26,24 @@ import (
 // superviseDir is the supervisor's state: supervisor.pid, upgrade.json,
 // events.jsonl.
 func superviseDir() (string, error) {
-	dir, err := paths.StateDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "supervise"), nil
+	return identityPath("supervise")
 }
 
-// supervisedBy is the pid of the supervisor that started this serve, read
-// from (and removed from) the environment at serve's start, so ptyd and the
-// terminals do not inherit it.
-func supervisedBy() int {
+type supervisorInfo struct {
+	pid          int
+	stageUpdates bool
+}
+
+// Consume the parent's handover protocol before starting ptyd or terminals.
+// Older supervisors, including those already using the argo link, expect
+// serve to publish the new installation itself.
+func supervisedBy() supervisorInfo {
 	v := os.Getenv(supervise.EnvSupervised)
+	stage := os.Getenv(supervise.EnvStageUpdate)
 	os.Unsetenv(supervise.EnvSupervised)
+	os.Unsetenv(supervise.EnvStageUpdate)
 	pid, _ := strconv.Atoi(v)
-	return pid
+	return supervisorInfo{pid: pid, stageUpdates: pid > 0 && stage == v}
 }
 
 // loomdLog is loomd.log's rotation (10 MiB × 3); serve and its supervisor
@@ -61,6 +63,9 @@ func superviseCommand(args []string) error {
 	}
 	if v.tokenFile == "" {
 		return usageError(errors.New("usage: argo _supervise --port N --token-file FILE [--local] [--link PATH] [--upgrade-grace 30s]"))
+	}
+	if err := pinStateHome(); err != nil {
+		return err
 	}
 	token, err := auth.LoadToken(v.tokenFile)
 	if err != nil {
@@ -104,21 +109,14 @@ func superviseCommand(args []string) error {
 		return err
 	}
 	home, _ := os.UserHomeDir()
-	link := canonicalLink(v.link)
-	if link == "" && home != "" {
-		link = filepath.Join(home, ".local", "bin", binname.Name)
+	v.link = canonicalLink(v.link)
+	if v.link == "" && home != "" {
+		v.link = filepath.Join(home, ".local", "bin", binname.Name)
 	}
 	procsig.Absorb(syscall.SIGHUP, syscall.SIGPIPE)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	pty := &ptyd.Client{Socket: socket}
-	serveArgs := []string{"serve", "--port", strconv.Itoa(v.port), "--token-file", v.tokenFile}
-	if v.local {
-		serveArgs = append(serveArgs, "--local")
-	}
-	if link != "" {
-		serveArgs = append(serveArgs, "--link", link)
-	}
 	stateRoot, err := paths.StateDir()
 	if err != nil {
 		return err
@@ -128,21 +126,16 @@ func superviseCommand(args []string) error {
 		return err
 	}
 	return supervise.Run(ctx, supervise.Options{
-		Backup:     map[string]string{"state": stateRoot, "config": configRoot},
-		Skip:       rollbackSkipDirs(),
-		Exe:        exe,
-		Args:       serveArgs,
-		Dir:        home,
-		StateDir:   dir,
-		Link:       link,
-		Log:        log,
-		LogOptions: loomdLog,
-		Health: func(ctx context.Context) error {
-			if !probeContext(ctx, v.port, token) {
-				return errors.New("health check failed")
-			}
-			return nil
-		},
+		Backup:         map[string]string{"state": stateRoot, "config": configRoot},
+		Skip:           rollbackSkipDirs(),
+		Exe:            exe,
+		Args:           append([]string{"serve"}, v.serveFlags()...),
+		Dir:            home,
+		StateDir:       dir,
+		Link:           v.link,
+		Log:            log,
+		LogOptions:     loomdLog,
+		Health:         supervisorHealth(v.serveOptions, token),
 		PTYDPing:       pty.Ping,
 		Preflight:      handoverPreflight,
 		BeforeRollback: rollbackPutBack,
@@ -152,26 +145,27 @@ func superviseCommand(args []string) error {
 	})
 }
 
-// upgradeExit hands an upgrade to the supervisor: serve records the new
-// binary and exits with ExitUpgrade instead of exec'ing it itself, so a
-// binary that does not come up is rolled back.
-func upgradeExit(exe, confirm string) error {
-	dir, err := superviseDir()
-	if err != nil {
-		return err
+func supervisorHealth(v serveOptions, token string) func(context.Context, int) error {
+	return func(ctx context.Context, pid int) error {
+		if v.local {
+			// The child publishes only after binding the port. Until then
+			// an unrelated listener could receive the token.
+			s, err := readLocalStatus()
+			if err != nil {
+				return err
+			}
+			if s.PID != pid {
+				return fmt.Errorf("%w: expected child %d, recorded %d", errLocalIdentity, pid, s.PID)
+			}
+			if err := verifyLocalForStart(s, v.port); err != nil {
+				return err
+			}
+		}
+		if !probeContext(ctx, v.port, token) {
+			return errors.New("health check failed")
+		}
+		return nil
 	}
-	prev := procid.ImagePath(os.Getpid())
-	if prev == "" {
-		prev, _ = paths.Executable()
-	}
-	if prev != "" && filepath.Clean(prev) == filepath.Clean(exe) {
-		prev = ""
-	}
-	if err := supervise.WriteUpgrade(dir, supervise.Upgrade{Exe: exe, Previous: prev, At: time.Now().UTC(), Confirm: confirm}); err != nil {
-		return fmt.Errorf("记录升级失败：%w", err)
-	}
-	os.Exit(supervise.ExitUpgrade)
-	return nil
 }
 
 const logsHelp = `usage: argo logs [-f] [-n 200] [--component argo|ptyd|vscode|supervise]

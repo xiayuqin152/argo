@@ -14,7 +14,7 @@ public struct DoctorGatewayResult: Sendable {
 
 public enum DoctorGateway {
     /// Independent, read-only connections from this Mac to the real gateway
-    /// address. No control stream, upgrade, pairing or local port is started.
+    /// address. No control stream, pairing or local port is started.
     public static func inspect(host: LoomHost, token: String) async -> DoctorGatewayResult {
         let queue = DispatchQueue(label: "loom.doctor.gateway")
         var checks: [DoctorCheck] = []

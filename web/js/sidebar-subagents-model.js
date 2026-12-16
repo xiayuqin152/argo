@@ -11,9 +11,9 @@ export const MAX_EXPANDED_DONE = 8;
 const MIN = 60e3, HOUR = 3600e3, DAY = 86400e3;
 const ZERO = (t) => !t || Number.isNaN(Date.parse(t)) || Date.parse(t) < Date.UTC(2000, 0, 1);
 
-// Orca's formatShortTimeAgo: 「now」 under a minute, then 「5m」「3h」「2d」.
+// A compact duration for the narrow sidebar.
 export function shortAgo(ms) {
-  if (!(ms >= MIN)) return 'now';
+  if (!(ms >= MIN)) return '刚刚';
   if (ms < HOUR) return `${Math.floor(ms / MIN)}m`;
   if (ms < DAY) return `${Math.floor(ms / HOUR)}h`;
   return `${Math.floor(ms / DAY)}d`;

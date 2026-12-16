@@ -3,6 +3,8 @@ package usagestats
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +43,12 @@ func TestAttentionDoesNotMarkPresentOrCallRuns(t *testing.T) {
 	scan(t, svc)
 	if svc.interested() {
 		t.Fatal("initial scan should not mark service present")
+	}
+
+	_ = svc.Summary(1)
+	_ = svc.UpstreamStatus(1)
+	if runsCalls.Load() != 0 {
+		t.Fatalf("empty usage loaded the manifest list %d times", runsCalls.Load())
 	}
 
 	// Polling Attention while fresh must neither mark present nor call Runs.
@@ -178,6 +186,14 @@ func TestMaybeSaveAsyncBackgroundAndFlushCloseDeterministic(t *testing.T) {
 }
 
 func TestWriteCacheFileParityAndRoundTrip(t *testing.T) {
+	encodeIDs := func(ids []fileID) string {
+		t.Helper()
+		raw, err := binary.Append(nil, binary.LittleEndian, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.RawStdEncoding.EncodeToString(raw)
+	}
 	loc := fixedNow().Location()
 	special := "model:vendor/a+b &=?%#\"'\\<>\t\r\n\x00\x1f /中文\u2028\u2029" + string([]byte{0xff, 0xfe})
 	ts1 := time.Date(2026, 11, 2, 10, 11, 12, 123456789, loc)
@@ -185,14 +201,15 @@ func TestWriteCacheFileParityAndRoundTrip(t *testing.T) {
 
 	files := map[string]*fileState{
 		"/work/claude/full.jsonl": {
-			Engine: "claude",
-			Label:  "Claude \"Code\" <中文>",
-			Offset: 12345,
-			Size:   67890,
-			MTime:  ts1,
-			Head:   "deadbeef01234567",
-			Model:  special,
-			CWD:    "/work/dir with \"quotes\" & <tags>/中文",
+			Engine:   "claude",
+			Label:    "Claude \"Code\" <中文>",
+			Identity: fileIdentity{123, 456},
+			Offset:   12345,
+			Size:     67890,
+			MTime:    ts1,
+			Head:     "deadbeef01234567",
+			Model:    special,
+			CWD:      "/work/dir with \"quotes\" & <tags>/中文",
 			Buckets: []aggregate{
 				{Day: 20759, Model: special, CWD: "/work/proj-a", Input: 100, Output: 200, CacheRead: 300, CacheWrite: 400, Requests: 5},
 				{Day: 20758, Model: "", CWD: "", Input: 0, Output: 0, CacheRead: 0, CacheWrite: 0, Requests: 1},
@@ -201,12 +218,13 @@ func TestWriteCacheFileParityAndRoundTrip(t *testing.T) {
 				{Day: 20759, Hash: 0x0123456789abcdef},
 				{Day: 20758, Hash: 0xfedcba9876543210},
 			},
+			Duplicates: []fileID{{Day: 20759, Hash: 0x1122334455667788}},
 			Errors: []UpstreamError{
-				{At: ts1, Kind: providers.UpstreamNoEligible, Model: special, Key: "claude\x00msg-1"},
+				{At: ts1, Kind: providers.UpstreamNoEligible, Model: special},
 				{At: ts2, Kind: providers.UpstreamQuota},
 			},
 			Claude: &providers.ClaudeMessage{
-				Key:        "k-1",
+				Hash:       0x1234567890abcdef,
 				At:         ts1,
 				Model:      special,
 				CWD:        "/work/proj-a",
@@ -217,11 +235,17 @@ func TestWriteCacheFileParityAndRoundTrip(t *testing.T) {
 			},
 		},
 		"/work/codex/rollout.jsonl": {
-			Engine: "codex",
-			Offset: 4096,
-			Size:   4096,
-			MTime:  ts2,
-			Codex:  &providers.CodexTotal{Input: 1000, CacheRead: 200, Output: 300, Total: 1300},
+			Engine:   "codex",
+			Identity: fileIdentity{1<<53 + 1, 1<<63 + 1},
+			Offset:   4096,
+			Size:     4096,
+			MTime:    ts2,
+			Codex: &providers.CodexTotal{
+				CodexCall: providers.CodexCall{Total: 1800, BaseTotal: 1300, BaseInput: 1000, BaseRead: 200, BaseWrite: 100, At: ts2, Model: "B", CWD: "/work/b",
+					UsageCounters: providers.UsageCounters{PendingRead: 30, PendingWrite: 10}},
+				Charged: &providers.CodexCall{Total: 1300, At: ts2, Model: "A", CWD: "/work/a",
+					UsageCounters: providers.UsageCounters{Input: 700, CacheRead: 200, CacheWrite: 100, Output: 300, Quality: providers.UsageComponents}},
+			},
 		},
 		"/work/expired/zero.jsonl": {
 			Engine: "claude",
@@ -236,9 +260,10 @@ func TestWriteCacheFileParityAndRoundTrip(t *testing.T) {
 			continue
 		}
 		wantWire := fileStateWire{
-			Engine: st.Engine, Label: st.Label, Offset: st.Offset, Size: st.Size,
+			Engine: st.Engine, Label: st.Label, Identity: st.Identity, Offset: st.Offset, Size: st.Size,
 			MTimeNS: st.MTime.UnixNano(), Head: st.Head, Model: st.Model, CWD: st.CWD,
-			Buckets: st.Buckets, IDs: encodeIDs(st.IDs), Errors: st.Errors, Codex: st.Codex, Claude: st.Claude,
+			Buckets: st.Buckets, IDs: encodeIDs(st.IDs), Duplicates: encodeIDs(st.Duplicates),
+			Errors: st.Errors, Codex: st.Codex, Claude: st.Claude,
 		}
 		wantBytes, err := json.Marshal(wantWire)
 		if err != nil {

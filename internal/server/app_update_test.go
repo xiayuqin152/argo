@@ -16,7 +16,21 @@ import (
 	"testing"
 
 	"loom/internal/appupdate"
+	"loom/internal/workspace"
 )
+
+func newAppUpdateEnv(t *testing.T) *env {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	store := workspace.OpenAt(filepath.Join(dir, "workspaces.json"))
+	s, err := New(testToken, store, nil, nil, "/bin/false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return &env{t: t, s: s, host: "127.0.0.1"}
+}
 
 // appZip writes a minimal Argo bundle zip for the publish path.
 func appZip(t *testing.T, build string) string {
@@ -52,6 +66,13 @@ func appZip(t *testing.T, build string) string {
 	if _, err := w.Write(hdr); err != nil {
 		t.Fatal(err)
 	}
+	w, err = zw.Create("Argo.app/Contents/Resources/local/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(`{"loomd":{"version":"0.1.0","commit":"abc123","ptyd":2,"build":` + build + `}}`)); err != nil {
+		t.Fatal(err)
+	}
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +86,7 @@ func TestAppUpdateEndpointsRequireTokenAndPublish(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newAppUpdateEnv(t)
 	if w := e.do("GET", "/api/app/latest?arch=arm64", nil); w.Code != http.StatusUnauthorized {
 		t.Fatalf("without token: %d", w.Code)
 	}
@@ -82,6 +103,10 @@ func TestAppUpdateEndpointsRequireTokenAndPublish(t *testing.T) {
 		if w := e.do("GET", target, nil, bearer); w.Code != http.StatusNotFound {
 			t.Errorf("%s before publish: %d %s", target, w.Code, w.Body)
 		}
+	}
+	dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "app-updates")
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("GET created the update directory: %v", err)
 	}
 
 	zipPath := appZip(t, "1234")
@@ -100,6 +125,9 @@ func TestAppUpdateEndpointsRequireTokenAndPublish(t *testing.T) {
 	if got != m {
 		t.Fatalf("latest = %+v, want %+v", got, m)
 	}
+	if !bytes.Contains(w.Body.Bytes(), []byte(`"localLoomd"`)) || got.LocalLoomd.PTYD != 2 || got.Commit != "abc123" {
+		t.Fatalf("latest runtime metadata: %s", w.Body)
+	}
 	if w.Header().Get("Cache-Control") != "private, no-store" {
 		t.Errorf("latest cache: %q", w.Header().Get("Cache-Control"))
 	}
@@ -109,7 +137,7 @@ func TestAppDownloadStreamsZipWithRangeAndETag(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newAppUpdateEnv(t)
 	zipPath := appZip(t, "42")
 	m, err := appupdate.Publish(zipPath, "", "", "", false)
 	if err != nil {
@@ -164,7 +192,7 @@ func TestAppLatestMissingPackageIsAnErrorNotNoRelease(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newAppUpdateEnv(t)
 	zipPath := appZip(t, "7")
 	m, err := appupdate.Publish(zipPath, "", "", "", false)
 	if err != nil {
@@ -184,7 +212,7 @@ func TestAppDownloadHonoursIfMatch(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newAppUpdateEnv(t)
 	zipPath := appZip(t, "8")
 	m, err := appupdate.Publish(zipPath, "", "", "", false)
 	if err != nil {
@@ -204,80 +232,30 @@ func TestAppDownloadHonoursIfMatch(t *testing.T) {
 	}
 }
 
-// IN-04: a Mac uploads its own package; the next check from another Mac on
-// this dev machine sees it. Only a newer build is accepted, the bytes go
-// through the same zip checks as `loomd app publish`, and the token guard
-// applies.
-func TestAppPublishUploadMakesTheMacsPackageTheLatest(t *testing.T) {
+func TestAppPublishRejectsLegacyUpload(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
-	upload := func(arch string, body []byte, opts ...reqOpt) *httptest.ResponseRecorder {
-		t.Helper()
-		r := httptest.NewRequest(http.MethodPost, "/api/app/publish?arch="+arch, bytes.NewReader(body))
-		r.Host = e.host
-		for _, o := range opts {
-			o(r)
-		}
-		w := httptest.NewRecorder()
-		e.s.Handler().ServeHTTP(w, r)
-		return w
-	}
-	zip1234, err := os.ReadFile(appZip(t, "1234"))
+	e := newAppUpdateEnv(t)
+	m, err := appupdate.Publish(appZip(t, "1234"), "", "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := upload("arm64", zip1234); w.Code != http.StatusUnauthorized {
-		t.Fatalf("without token: %d", w.Code)
-	}
-	if w := upload("mips", zip1234, bearer); w.Code != http.StatusBadRequest {
-		t.Fatalf("bad arch: %d %s", w.Code, w.Body)
-	}
-	// The executable is arm64: publishing it as amd64 is refused.
-	if w := upload("amd64", zip1234, bearer); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "不一致") {
-		t.Fatalf("wrong arch: %d %s", w.Code, w.Body)
-	}
-	if w := upload("arm64", []byte("not a zip"), bearer); w.Code != http.StatusBadRequest {
-		t.Fatalf("garbage: %d %s", w.Code, w.Body)
-	}
-	w := upload("arm64", zip1234, bearer)
-	if w.Code != http.StatusOK {
-		t.Fatalf("publish: %d %s", w.Code, w.Body)
-	}
-	var m appupdate.Manifest
-	if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+	body, err := os.ReadFile(appZip(t, "1235"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(zip1234)
-	if m.Build != "1234" || m.SHA256 != hex.EncodeToString(sum[:]) || m.Size != int64(len(zip1234)) {
-		t.Fatalf("manifest = %+v", m)
+	r := httptest.NewRequest(http.MethodPost, "/api/app/publish?arch=arm64", bytes.NewReader(body))
+	r.Host = e.host
+	bearer(r)
+	w := httptest.NewRecorder()
+	e.s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("legacy publish: %d %s", w.Code, w.Body)
 	}
 	var latest appupdate.Manifest
 	e.api("GET", "/api/app/latest?arch=arm64", nil, &latest)
 	if latest != m {
 		t.Fatalf("latest = %+v, want %+v", latest, m)
-	}
-	// Same build again: never forced, so a Mac cannot move it sideways.
-	if w := upload("arm64", zip1234, bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "不大于已发布的 build 1234") {
-		t.Fatalf("same build: %d %s", w.Code, w.Body)
-	}
-	zip1235, _ := os.ReadFile(appZip(t, "1235"))
-	if w := upload("arm64", zip1235, bearer); w.Code != http.StatusOK {
-		t.Fatalf("newer: %d %s", w.Code, w.Body)
-	}
-	// BG97-02: the published package came from another certificate (the LD's);
-	// this unsigned upload is newer but is refused with the reason.
-	var current appupdate.Manifest
-	e.api("GET", "/api/app/latest?arch=arm64", nil, &current)
-	current.Signer = strings.Repeat("ab", 32)
-	dir, _ := appupdate.Dir()
-	body, _ := json.Marshal(current)
-	if err := os.WriteFile(filepath.Join(dir, "Argo-macos-arm64.json"), body, 0600); err != nil {
-		t.Fatal(err)
-	}
-	zip1300, _ := os.ReadFile(appZip(t, "1300"))
-	if w := upload("arm64", zip1300, bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "签名不同") {
-		t.Fatalf("other signer: %d %s", w.Code, w.Body)
 	}
 }

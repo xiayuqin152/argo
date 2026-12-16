@@ -1,31 +1,27 @@
 # Tailcat gateway transport
 
-Tailcat is optional. It transports the existing TLS gateway to a Mac loopback
-port; the gateway's certificate pin, device token, HTTP, control, PTY and
-reverse attach protocol remain unchanged. Web pages rendered by the server
-browser use the development machine's default network directly; they do not use
-a Mac SOCKS egress. There is no network-route, DNS, system-proxy or browser-egress
-fallback change. This feature does not change cloud pages or diagnose the cloud
-blank-page issue.
+Tailcat is an optional transport for the paired TLS gateway. Argo keeps
+the certificate pin, device identity and workspace layout when switching
+between a direct connection and Tailcat. Browser tabs retain their existing
+network setting.
 
 ## Connect
 
-Use an Argo/argo build that includes the helper (see below).
+Run the command on the Linux host. Both commands below start the service if
+needed, enable Tailcat and save that preference. Use `argo tailcat status`
+to inspect the current state without enabling it.
 
-* New Mac pairing: on the development machine run
-  `argo pair --transport tailcat` (optional `--host dev.example` keeps the
-  usual address for a later direct connection). Paste the `argotc1:` code into
-  Argo's **添加开发机**. The existing 10-minute, single-use pairing still applies.
-* Existing paired host: run `argo tailcat code`. In Argo, edit that host, choose
-  **Tailcat**, paste the code and save, then reconnect the existing window.
-  The code must match its saved certificate pin and gateway port. The host ID,
-  device token, HTTP/SOCKS ports, workspace layout and development-machine PTYs
-  are retained. Choose **直连网关** and reconnect to use the original address.
-* `argo tailcat status` shows enabled/running/error only. `enable` explicitly
-  starts or retries the helper and persists intent; `disable` stops Tailcat
-  without stopping argo or its PTYs. A normal argo update restarts the helper
-  with the same saved identity. An unexpected helper exit is reported by status;
-  the server does not enter an unbounded restart loop.
+* To pair a new Mac, run `argo pair --transport tailcat`. Add `--host dev.example`
+  to set the address for a later direct connection. Paste the `argotc1:` code
+  into **添加远程**. The single-use code expires after ten minutes.
+* For an existing pairing, run `argo tailcat code`. Edit the host, select
+  **Tailcat**, paste the code, save and reconnect. The code must match the
+  saved certificate pin and gateway port. Choose **直连网关** and reconnect
+  to use the original address.
+* `argo tailcat enable` starts or retries the helper. `argo tailcat disable`
+  stops it and leaves Argo and its terminals running. An Argo update restarts
+  an enabled helper with its saved identity. If it exits unexpectedly,
+  `argo tailcat status` reports the error.
 
 **The entire Tailcat address/code is a credential containing a PSK.** Deliver it
 only to your own Argo, as with a pairing code. It is intentionally printed only
@@ -83,17 +79,17 @@ it does not implement a new network stack or gateway protocol.
   therefore carries its helper, with no system installation or PATH lookup.
   An ordinary `go build ./cmd/loomd` remains useful for development/tests, and
   explicitly rejects Tailcat enable because it has no bundled helper.
-* `mac/build.sh`: builds, signs and bundles **both** darwin-arm64 and
-  darwin-amd64 helpers in Resources/tailcat; generates SHA-256/size manifest
-  after signing, verified before every Mac launch. No brew or user-installed
+* `mac/build.sh` bundles the signed helper for the selected Mac architecture
+  in Resources/tailcat. A manifest records its SHA-256 and size after signing.
+  The client verifies the manifest before each launch. No brew or user-installed
   tailcat is required. Bundles license/notice files of every linked module;
   `scripts/tailcat-notices.py OUTPUT` collects them from the locked graph.
   It copies only license/notice documents (source files such as
   `license_test.go` are excluded) and rebuilds OUTPUT on every run, so a built
   tree stays valid for `go list ./...` and `go vet ./...`.
   The app's signature covers helpers, manifest and notices.
-* `mac/remote.sh` / `make remote`: both Linux argo architectures include their
-  helper. The `make` build also writes `bin/tailcat-licenses`; keep these notices when
+* `scripts/build-linux-release.sh` builds both Linux architectures independently.
+  Each service includes its matching helper. The `make` build also writes `bin/tailcat-licenses`; keep these notices when
   redistributing Linux binaries (`scripts/tailcat-notices.py OUTPUT` can produce
   another copy).
 

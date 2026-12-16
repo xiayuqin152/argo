@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +14,61 @@ import (
 	"loom/internal/worktrees/protection"
 	"loom/internal/worktreesetup"
 )
+
+func TestWorktreeSetupSetAtomic(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	git := filepath.Join(repo, ".git")
+	if err := os.Mkdir(git, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(git, "HEAD"), []byte("ref: refs/heads/main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worktreesetup.SaveConfig(repo, worktreesetup.Config{
+		Copy:      []string{"fixture"},
+		CopyModes: map[string]worktreesetup.CopyMode{"fixture": worktreesetup.CopyModeClone},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	set := func(flags ...string) error {
+		return worktreeSetupCommand(append([]string{"set", repo}, flags...), io.Discard)
+	}
+	show := func() worktreesetup.View {
+		t.Helper()
+		var out strings.Builder
+		var view worktreesetup.View
+		if err := worktreeSetupCommand([]string{"show", repo, "--json"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(out.String()), &view); err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	if err := set("--port-base", "21000", "--timeout", "60"); err != nil {
+		t.Fatal(err)
+	}
+	if err := set("--port-base", "22000", "--copy", "other"); err == nil || !strings.Contains(err.Error(), "路径不在复制列表里") {
+		t.Fatalf("invalid copy configuration: %v", err)
+	}
+	if got := show(); got.PortBase != 21000 || got.Config.TimeoutSeconds != 60 || !slices.Equal(got.Config.Copy, []string{"fixture"}) {
+		t.Fatalf("rejected save changed settings: %+v", got)
+	}
+
+	results := make(chan error, 2)
+	go func() { results <- set("--port-base", "23000", "--init", "setup") }()
+	go func() { results <- set("--port-base", "0", "--archive", "archive") }()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := show(); got.PortBase != 23000 || got.Config.Init != "setup" || got.Config.Archive != "archive" ||
+		got.Config.CopyModes["fixture"] != worktreesetup.CopyModeClone {
+		t.Fatalf("concurrent edits lost settings: %+v", got)
+	}
+}
 
 // BG80-01 CLI entry: without paths `worktree prune` lists and clears
 // nothing; with a path it clears only that record.

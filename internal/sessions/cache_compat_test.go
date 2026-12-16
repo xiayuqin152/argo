@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 )
 
 // TestFirstReplyCacheUpgradeRebuildsOldIndex pins the older-cache rebuild. A
 // released v5 cache has no first_reply; a v6 cache written by the earlier
-// head-only record check may hold an empty or wrong one. The first reply is
-// behind both caches' offsets, so reusing them would keep that value forever.
+// head-only record check may hold an empty or wrong one. A v11 cache could
+// miss an in-place edit with a restored mtime. Reusing these offsets would
+// keep a stale first reply even on subsequent appends.
 // The next ordinary scan rebuilds the state and persists the current version;
 // it does not start a separate reply-only scan.
 func TestFirstReplyCacheUpgradeRebuildsOldIndex(t *testing.T) {
@@ -27,6 +29,7 @@ func TestFirstReplyCacheUpgradeRebuildsOldIndex(t *testing.T) {
 	}{
 		{"released v5 without the field", 5, ""},
 		{"v6 with a head-only miss", 6, "API Error: 503 旧值"},
+		{"v11 before change-time tracking", 11, "改写前的回复"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ix, home, cache := newIndex(t)
@@ -48,6 +51,8 @@ func TestFirstReplyCacheUpgradeRebuildsOldIndex(t *testing.T) {
 			c.Version = tc.version
 			for _, st := range c.Files {
 				st.FirstReply = tc.wrong
+				// These releases persisted only size and mtime.
+				st.TranscriptStamp = providers.TranscriptStamp{Size: st.Size, ModTime: st.ModTime}
 			}
 			if b, err = json.Marshal(c); err != nil {
 				t.Fatal(err)
@@ -276,7 +281,7 @@ func TestIndexInvalidationCreateDeleteRestore(t *testing.T) {
 	}
 }
 
-func TestV9ToV10CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
+func TestV9CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
 	ix, home, cache := newIndex(t)
 	ctx := context.Background()
 	sid := "6f0c6a7e-0000-4000-8000-000000000710"
@@ -317,10 +322,10 @@ func TestV9ToV10CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
 	fresh := New(Options{CacheDir: cache})
 	list, err := fresh.List(ctx, "")
 	if err != nil || len(list) != 1 || list[0].FirstPrompt != "第一轮粘贴内容" || list[0].FirstReply != "第一轮回复" {
-		t.Fatalf("v9->v10 rebuild failed: %+v err=%v", list, err)
+		t.Fatalf("v9 cache rebuild failed: %+v err=%v", list, err)
 	}
 	if opens != 1 {
-		t.Fatalf("v9->v10 upgrade opened transcript %d times, want 1", opens)
+		t.Fatalf("v9 cache upgrade opened transcript %d times, want 1", opens)
 	}
 	// Warm scan stays stat-only.
 	if _, err := fresh.List(ctx, ""); err != nil || opens != 1 {
@@ -328,7 +333,79 @@ func TestV9ToV10CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
 	}
 	var saved cacheFile
 	b, err = os.ReadFile(file)
-	if err != nil || json.Unmarshal(b, &saved) != nil || saved.Version != 10 {
-		t.Fatalf("cache not saved at v10: version=%d err=%v", saved.Version, err)
+	if err != nil || json.Unmarshal(b, &saved) != nil || saved.Version != cacheVersion {
+		t.Fatalf("cache not saved at v%d: version=%d err=%v", cacheVersion, saved.Version, err)
+	}
+}
+
+func TestV11CacheWithoutIdentityRebuildsCodexMixedUserBlocks(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	path := filepath.Join(home, ".codex", "sessions", "2026", "12", "10", "rollout-mixed.jsonl")
+	data := `{"type":"session_meta","payload":{"id":"mixed","cwd":"/work"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd=/work</environment_context>"},{"type":"input_text","text":"first prompt"}]}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first reply"}]}}` + "\n"
+	writeFile(t, path, data)
+	// The old v11 reader advanced past both records without finding a prompt.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := json.Marshal(cacheFile{Version: 11, Files: map[string]*fileState{
+		path: {Engine: "codex", Path: path, ID: "mixed", Root: true, Offset: info.Size(), TranscriptStamp: providers.TranscriptStamp{Size: info.Size(), ModTime: info.ModTime()}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(cache, "index.json"), string(old))
+	list, err := ix.List(context.Background(), "")
+	if err != nil || len(list) != 1 || list[0].Messages != 1 || list[0].FirstPrompt != "first prompt" || list[0].FirstReply != "first reply" {
+		t.Fatalf("old v11 cache missed mixed prompt and reply: %+v err=%v", list, err)
+	}
+}
+
+func TestV12CacheRebuildsClaudeLaunchCWDOnly(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	claude := filepath.Join(home, ".claude", "projects", "-start", "one.jsonl")
+	codex := filepath.Join(home, ".codex", "sessions", "2026", "12", "10", "rollout-two.jsonl")
+	writeFile(t, claude, `{"type":"user","sessionId":"one","cwd":"/start","message":{"content":"first"}}
+{"type":"assistant","sessionId":"one","cwd":"/after","message":{"content":"reply"}}
+`)
+	writeFile(t, codex, `{"type":"session_meta","payload":{"id":"two","cwd":"/start"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}}
+`)
+	if err := ix.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(cache, "index.json")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old cacheFile
+	if err := json.Unmarshal(data, &old); err != nil || old.Files[claude] == nil || old.Files[codex] == nil {
+		t.Fatalf("missing indexed files: %v", err)
+	}
+	old.Version, old.Files[claude].CWD = 12, "/after"
+	data, err = json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, file, string(data))
+	orig := recordReader
+	var reads []string
+	recordReader = func(f *os.File) io.Reader {
+		reads = append(reads, f.Name())
+		return orig(f)
+	}
+	t.Cleanup(func() { recordReader = orig })
+	for range 2 {
+		fresh := New(Options{CacheDir: cache})
+		list, err := fresh.List(t.Context(), "")
+		if err != nil || len(list) != 2 || list[0].CWD != "/start" || list[1].CWD != "/start" {
+			t.Fatalf("launch directories = %+v, %v", list, err)
+		}
+		if len(reads) != 1 || reads[0] != claude {
+			t.Fatalf("upgrade reads %v, want one Claude rebuild", reads)
+		}
 	}
 }

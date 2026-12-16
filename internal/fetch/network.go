@@ -222,6 +222,10 @@ func LoadNetworkSettings() (NetworkSettings, error) {
 	if err != nil {
 		return NetworkSettings{}, err
 	}
+	return networkSettings(m)
+}
+
+func networkSettings(m map[string]json.RawMessage) (NetworkSettings, error) {
 	if raw, ok := m["network"]; ok {
 		var s NetworkSettings
 		if err := json.Unmarshal(raw, &s); err != nil {
@@ -236,6 +240,15 @@ func LoadNetworkSettings() (NetworkSettings, error) {
 	return defaultNetworkSettings(), nil
 }
 
+func (s NetworkSettings) store(m map[string]json.RawMessage) error {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	m["network"] = raw
+	return nil
+}
+
 // SaveNetworkSettings validates and atomically replaces the network object,
 // preserving every other config.json field. It shares the read-modify-write
 // lock with agent profiles, ext switches and the loomd CLI.
@@ -244,17 +257,38 @@ func SaveNetworkSettings(s NetworkSettings) (NetworkSettings, error) {
 	if err != nil {
 		return NetworkSettings{}, err
 	}
-	if err := configfile.Update(func(m map[string]json.RawMessage) error {
-		raw, err := json.Marshal(s)
-		if err != nil {
-			return err
-		}
-		m["network"] = raw
-		return nil
-	}); err != nil {
+	if err := configfile.Update(s.store); err != nil {
 		return NetworkSettings{}, err
 	}
 	return s, nil
+}
+
+// UpdateNetworkSettings applies a partial edit to the latest settings under
+// the config lock. The edit returns the validated settings or an error.
+func UpdateNetworkSettings(ctx context.Context, edit func(NetworkSettings) (NetworkSettings, error)) (NetworkSettings, error) {
+	if err := ctx.Err(); err != nil {
+		return NetworkSettings{}, err
+	}
+	var saved NetworkSettings
+	err := configfile.Update(func(m map[string]json.RawMessage) error {
+		cur, err := networkSettings(m)
+		if err != nil {
+			return err
+		}
+		saved, err = edit(cur)
+		if err != nil {
+			return err
+		}
+		if err := saved.store(m); err != nil {
+			return err
+		}
+		// A cancellation while waiting for the lock must abort the write.
+		return ctx.Err()
+	})
+	if err != nil {
+		return NetworkSettings{}, err
+	}
+	return saved, nil
 }
 
 func configPathName() string {

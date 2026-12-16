@@ -537,6 +537,7 @@ test('PtydCommandSource reconciles dead terminals after subscribe disconnect/res
   const socketPath = path.join(dir, 'ptyd.sock');
   const sockets = new Set();
   let subSocket = null;
+  let survivorReattached = false;
   let phase = 1; // 1: both live with errors, 2: t-gone exited & t-alive has empty replay, 3: all gone
   let listCount = 0;
 
@@ -565,8 +566,10 @@ test('PtydCommandSource reconciles dead terminals after subscribe disconnect/res
             socket.write(frame({ type: 'snapshot', offset: 0, blocks: [{ seq: 1, state: 'done', start: 0, end: out.length, cwd: root, command: 'go test' }] }));
             socket.write(frame(out, 'D'));
           } else {
-            // Surviving terminal after readopt/reconnect has an empty replay window.
-            socket.write(frame({ type: 'snapshot', offset: 0, blocks: [] }));
+            // The next restart must wait through the empty replay, not just
+            // the list response. Otherwise it can cut off the hello write.
+            assert.equal(req.id, 't-alive');
+            socket.write(frame({ type: 'snapshot', offset: 0, blocks: [] }), () => { survivorReattached = true; });
           }
         }
       }
@@ -587,7 +590,7 @@ test('PtydCommandSource reconciles dead terminals after subscribe disconnect/res
   phase = 2;
   const listsBeforeDrop = listCount;
   subSocket.destroy();
-  await waitUntil(() => listCount > listsBeforeDrop && !vscode.entries.has(goneFile));
+  await waitUntil(() => listCount > listsBeforeDrop && survivorReattached && !vscode.entries.has(goneFile));
   assert.equal(vscode.entries.has(goneFile), false, 'dead terminal diagnostics must be removed after reconnect');
   assert.equal(diagnostics.results.has('t-gone'), false);
   assert.equal(diagnostics.origins.has('t-gone'), false);

@@ -36,7 +36,8 @@ public struct WebCommandSpec: Equatable, Sendable {
 public enum CommandMenu {
     public static let file: [WebCommandSpec] = [
         WebCommandSpec(id: "newTerminal", title: "新建终端", key: "t", modifiers: [.command]),
-        WebCommandSpec(id: "newAgent", title: "新建 Agent…", key: "n", modifiers: [.command]),
+        WebCommandSpec(id: "newSession", title: "新会话", key: "n", modifiers: [.command]),
+        WebCommandSpec(id: "newAgent", title: "新建 Agent…", key: "n", modifiers: [.command, .shift]),
         WebCommandSpec(id: "reopenClosedTerminal", title: "重新打开关闭的终端", key: "t", modifiers: [.command, .shift]),
         WebCommandSpec(id: "openFolder", title: "用文件夹新建项目…", key: "o", modifiers: [.command]),
         WebCommandSpec(id: "save", title: "保存", key: "s", modifiers: [.command]),
@@ -143,11 +144,10 @@ public enum CommandMenu {
     /// Second shortcuts of a command above. A menu item has one key
     /// equivalent, so these become hidden items that still answer their key
     /// (a native browser view holds the keyboard and the page never sees
-    /// it). ⌘⇧N is the old 「新建 Agent…」 key, kept after ⌘N took it (MAC-13).
+    /// it).
     public static let aliases: [WebCommandSpec] = [
         WebCommandSpec(id: "nextTab", title: "下一个标签", key: "\t", modifiers: [.control]),
         WebCommandSpec(id: "prevTab", title: "上一个标签", key: "\t", modifiers: [.control, .shift]),
-        WebCommandSpec(id: "newAgent", title: "新建 Agent…", key: "n", modifiers: [.command, .shift]),
     ]
 
     public static let closeTab = WebCommandSpec(id: "closeTab", title: "关闭窗格", key: "w", modifiers: [.command])

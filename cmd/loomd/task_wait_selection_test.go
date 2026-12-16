@@ -66,6 +66,95 @@ func TestTaskWaitActiveParserAndEmpty(t *testing.T) {
 	}
 }
 
+func TestTaskWaitNamedTeamWithBusyQueue(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	partial := summaryTestMeta("partial")
+	partial.Report.Status = "partial"
+	failed := summaryTestMeta("failed")
+	failed.Status = providers.TaskFailed
+	queued := summaryTestMeta("queued")
+	queued.Status, queued.After = providers.TaskQueued, []string{partial.ID}
+	for _, task := range []providers.TaskMeta{queued, partial, failed} {
+		task.TaskID, task.Name, task.Team = task.ID, task.ID, "review"
+		writeTeamTask(t, task)
+	}
+	dir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, ".queue.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	// Release the fixture lock on regression so the test can report the stall.
+	watchdog := time.AfterFunc(2*time.Second, func() { lock.Close() })
+	defer watchdog.Stop()
+
+	for _, tc := range []struct {
+		extra   []string
+		code    int
+		ids     []string
+		pending []string
+	}{
+		{nil, 4, []string{queued.ID, partial.ID}, nil},
+		{[]string{"--name", failed.ID}, 1, []string{queued.ID, partial.ID, failed.ID}, nil},
+		{[]string{"--process-only", "--any"}, 0, []string{partial.ID}, []string{queued.ID}},
+		{[]string{"--process-only"}, 124, []string{queued.ID, partial.ID}, nil},
+	} {
+		args := []string{"--team", "review", "--name", queued.ID, "--name", partial.ID, "--summary", "--timeout", "200ms"}
+		out, waitErr := capture(t, func() error { return taskWait(append(args, tc.extra...)) })
+		if _, err := lock.Stat(); err != nil {
+			t.Fatalf("task wait %v stalled while the queue was locked", tc.extra)
+		}
+		if code := control.ExitCode(waitErr); code != tc.code {
+			t.Fatalf("task wait %v: exit=%d, want %d; %s", tc.extra, code, tc.code, out)
+		}
+		var view struct {
+			Ready   []taskSummary `json:"ready"`
+			Pending []string      `json:"pending"`
+		}
+		if tc.pending == nil {
+			err = json.Unmarshal([]byte(out), &view.Ready)
+		} else {
+			err = json.Unmarshal([]byte(out), &view)
+		}
+		if err != nil || len(view.Ready) != len(tc.ids) || !slices.Equal(view.Pending, tc.pending) {
+			t.Fatalf("task wait %v: unexpected snapshots: %s (%v)", tc.extra, out, err)
+		}
+		for i, row := range view.Ready {
+			if row.ID != tc.ids[i] {
+				t.Fatalf("task wait %v: got execution %s, want %s", tc.extra, row.ID, tc.ids[i])
+			}
+		}
+	}
+}
+
+func TestTaskWaitReportsNewlyBlockedDependency(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	partial := summaryTestMeta("partial")
+	partial.Report.Status = "partial"
+	writeTeamTask(t, partial)
+	writeTeamTask(t, providers.TaskMeta{ID: "dependent", ProtocolVersion: 1, Status: providers.TaskQueued, After: []string{partial.ID}})
+	out, err := capture(t, func() error {
+		return taskWait([]string{partial.ID, "dependent", "--summary", "--timeout", "1s"})
+	})
+	var rows []taskSummary
+	if control.ExitCode(err) != 3 || json.Unmarshal([]byte(out), &rows) != nil || len(rows) != 2 ||
+		rows[0].Outcome != providers.OutcomePartial || rows[1].Outcome != providers.OutcomeBlocked || rows[1].BlockedReason == "" {
+		t.Fatalf("blocked dependency must outrank partial: exit=%d, %s", control.ExitCode(err), out)
+	}
+}
+
 func TestTaskWaitActiveTeamSelectionAndReadOnly(t *testing.T) {
 	if isolate(t) {
 		return

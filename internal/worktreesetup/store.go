@@ -369,17 +369,28 @@ func PortBase() (int, error) {
 }
 
 func portBaseOf(f file) int {
-	if f.PortBase >= 1 && f.PortBase+SegmentSize-1 <= 65535 {
+	if validPortBase(f.PortBase) {
 		return f.PortBase
 	}
 	return DefaultPortBase
 }
 
+func validPortBase(base int) bool {
+	return base >= 1 && base <= 65535-SegmentSize+1
+}
+
+func validatePortBase(base int) error {
+	if !validPortBase(base) {
+		return fmt.Errorf("%w：端口起点不合法 %d", ErrInvalid, base)
+	}
+	return nil
+}
+
 // SetPortBase changes the first candidate port. Existing allocations keep
 // their segments.
 func SetPortBase(base int) error {
-	if base < 1 || base+SegmentSize-1 > 65535 {
-		return fmt.Errorf("端口起点不合法 %d", base)
+	if err := validatePortBase(base); err != nil {
+		return err
 	}
 	return withLock(func(f *file) error {
 		f.PortBase = base
@@ -389,16 +400,28 @@ func SetPortBase(base int) error {
 
 // LoadConfig returns the configuration for the repository path belongs to.
 func LoadConfig(path string) (Config, Checkout, error) {
+	view, c, err := loadConfigView(path)
+	return view.Config, c, err
+}
+
+// LoadConfigView reads the repository configuration and global port base from
+// one snapshot of the settings file.
+func LoadConfigView(path string) (View, error) {
+	view, _, err := loadConfigView(path)
+	return view, err
+}
+
+func loadConfigView(path string) (View, Checkout, error) {
 	c, err := Resolve(path)
 	if err != nil {
-		return Config{}, Checkout{}, err
+		return View{}, Checkout{}, err
 	}
-	var cfg Config
+	var view View
 	err = withRead(func(f *file) error {
-		cfg = f.Repos[c.Repo]
+		view = configView(c, portBaseOf(*f), f.Repos[c.Repo])
 		return nil
 	})
-	return cfg, c, err
+	return view, c, err
 }
 
 // Configs is every repository's settings and the port base when one was
@@ -421,36 +444,51 @@ func Configs() (portBase int, repos map[string]Config, err error) {
 func StatePath() (string, error) { return stateFile() }
 
 // SaveConfig stores cfg for the repository path belongs to. An empty
-// configuration removes the entry. Sparse presets are validated against the
-// repository here, so every writer (the page, the config import, the CLI)
-// stores the same kind of directory set.
+// configuration removes the entry.
 func SaveConfig(path string, cfg Config) (View, error) {
+	return UpdateConfig(path, nil, func(current *Config) { *current = cfg })
+}
+
+// UpdateConfig edits the latest repository settings under the state lock and
+// saves them together with the optional global port base. The edit must only
+// change the supplied configuration.
+func UpdateConfig(path string, portBase *int, edit func(*Config)) (View, error) {
+	if portBase != nil {
+		if err := validatePortBase(*portBase); err != nil {
+			return View{}, err
+		}
+	}
 	c, err := Resolve(path)
 	if err != nil {
 		return View{}, err
 	}
-	cfg, err = normalizeConfig(c.Repo, cfg)
-	if err != nil {
-		return View{}, err
-	}
-	if err := validateConfig(cfg); err != nil {
-		return View{}, err
-	}
-	cfg.SharedConfirmed = sharedConfirmations(cfg)
-	var base int
+	var view View
 	err = withLock(func(f *file) error {
+		cfg := f.Repos[c.Repo]
+		edit(&cfg)
+		cfg, err := normalizeConfig(c.Repo, cfg)
+		if err != nil {
+			return err
+		}
+		if err := validateConfig(cfg); err != nil {
+			return err
+		}
+		cfg.SharedConfirmed = sharedConfirmations(cfg)
+		if portBase != nil {
+			f.PortBase = *portBase
+		}
 		if cfg.Empty() {
 			delete(f.Repos, c.Repo)
 		} else {
 			f.Repos[c.Repo] = cfg
 		}
-		base = portBaseOf(*f)
+		view = configView(c, portBaseOf(*f), cfg)
 		return nil
 	})
 	if err != nil {
 		return View{}, err
 	}
-	return View{Repo: c.Repo, Worktree: worktreeOf(c), PortBase: base, Config: cfg, Supported: true}, nil
+	return view, nil
 }
 
 const (
@@ -655,11 +693,12 @@ func (c Config) copyMode(pattern string) CopyMode {
 	return CopyModeCopy
 }
 
-func worktreeOf(c Checkout) string {
+func configView(c Checkout, base int, cfg Config) View {
+	view := View{Repo: c.Repo, PortBase: base, Config: cfg, Supported: true}
 	if c.Worktree {
-		return c.Path
+		view.Worktree = c.Path
 	}
-	return ""
+	return view
 }
 
 // StatusForPath is StatusForDir plus an exact-path fallback for a worktree
@@ -719,17 +758,47 @@ func StatusForPath(path string) (Status, bool) {
 		return nil
 	})
 	if readErr != nil {
-		return Status{Worktree: keys[0], State: StateUnknown, Error: "工作树初始化状态未知：" + readErr.Error()}, true
+		return unknownStatus(keys[0], readErr), true
 	}
 	if !found {
 		return Status{Worktree: keys[0], State: StateNone}, false
 	}
-	if matchedAlloc.State == StatePending || matchedAlloc.State == StateRunning {
-		if _, changed := reconcile(matchedAlloc, time.Now(), activeRun(matchedKey)); changed {
-			return statusOf(matchedKey), true
+	return snapshotSummary(matchedKey, matchedAlloc).withLog(), true
+}
+
+// SummaryReader serves one terminal listing from a single shared-lock read.
+// Its zero value is ready to use. Only linked worktrees need the state file.
+type SummaryReader struct {
+	allocations map[string]Allocation
+	err         error
+}
+
+// ForCheckout returns a linked checkout's status without opening its run log.
+func (r *SummaryReader) ForCheckout(c Checkout) Status {
+	if r.allocations == nil && r.err == nil {
+		r.err = withRead(func(f *file) error {
+			r.allocations = f.Allocations
+			return nil
+		})
+	}
+	if r.err != nil {
+		return unknownStatus(c.Path, r.err)
+	}
+	return snapshotSummary(c.Path, r.allocations[c.Path])
+}
+
+// Recheck a suspected orphan under the write lock before repairing it.
+func snapshotSummary(worktree string, a Allocation) Status {
+	if a.State == StatePending || a.State == StateRunning {
+		if _, changed := reconcile(a, time.Now(), activeRun(worktree)); changed {
+			return summaryOf(worktree)
 		}
 	}
-	return statusFrom(matchedKey, matchedAlloc), true
+	return summaryFrom(worktree, a)
+}
+
+func unknownStatus(worktree string, err error) Status {
+	return Status{Worktree: worktree, State: StateUnknown, Error: "工作树初始化状态未知：" + err.Error()}
 }
 
 // Busy reports whether the worktree's initialisation is pending or running.
@@ -756,6 +825,10 @@ func StatusForDir(dir string) (Status, bool) {
 }
 
 func statusOf(worktree string) Status {
+	return summaryOf(worktree).withLog()
+}
+
+func summaryOf(worktree string) Status {
 	var a Allocation
 	var ok bool
 	// Read, decide and write under the same exclusive lock. The runner's
@@ -782,12 +855,12 @@ func statusOf(worktree string) Status {
 	if err != nil {
 		// Unreadable is not "no record" (BG88-01): the worktree may be
 		// initialising right now, so callers must not treat it as ready.
-		return Status{Worktree: worktree, State: StateUnknown, Error: "工作树初始化状态未知：" + err.Error()}
+		return unknownStatus(worktree, err)
 	}
 	if !ok {
 		return Status{Worktree: worktree, State: StateNone}
 	}
-	return statusFrom(worktree, a)
+	return summaryFrom(worktree, a)
 }
 
 // activeRun reports whether this process currently executes a run for the
@@ -843,6 +916,10 @@ func ownerIdentity() (int, string) {
 }
 
 func statusFrom(worktree string, a Allocation) Status {
+	return summaryFrom(worktree, a).withLog()
+}
+
+func summaryFrom(worktree string, a Allocation) Status {
 	s := Status{
 		Worktree: worktree, Repo: a.Repo, State: a.State, Port: a.Port,
 		Command: a.Command, ExitCode: a.ExitCode, Error: a.Error, LogPath: a.Log,
@@ -851,11 +928,15 @@ func statusFrom(worktree string, a Allocation) Status {
 	if a.Port > 0 {
 		s.PortRange = a.PortRange()
 	}
-	if a.Log != "" {
-		s.LogTail = tail(a.Log, 40, 8<<10)
-	}
 	if s.State == "" {
 		s.State = StateNone
+	}
+	return s
+}
+
+func (s Status) withLog() Status {
+	if s.LogPath != "" {
+		s.LogTail = tail(s.LogPath, 40, 8<<10)
 	}
 	return s
 }

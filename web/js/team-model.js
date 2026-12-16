@@ -6,6 +6,29 @@ import { redactText } from './redact.js';
 
 import { AUTONOMY_FIELD, validAutonomy } from './autonomy.js';
 
+// Prioritize whole branches. Only roots compete with one another, so a
+// descendant never leaves its real parent when two entries share a race.
+export function teamOutlineComponents(rows, lifeById) {
+  const priority = { waiting: 0, running: 1, starting: 2, queued: 3 };
+  const components = [], races = new Map();
+  let branch;
+  for (const m of rows) {
+    if (m.treeDepth === 1 || !branch) {
+      const race = m.task?.race?.id;
+      branch = race && races.get(race);
+      if (!branch) {
+        branch = { race, members: [], roots: 0, prio: 4 };
+        if (race) races.set(race, branch);
+        components.push(branch);
+      }
+      branch.roots++;
+    }
+    branch.members.push(m);
+    branch.prio = Math.min(branch.prio, priority[lifeById.get(m.id)] ?? 4);
+  }
+  return components.sort((a, b) => a.prio - b.prio);
+}
+
 // UT-02: the automatic-continuation line of a task card, or ''.
 export function autoLine(c) {
   if (c?.autoPending) return '本轮未完成，即将在同一会话自动续跑';

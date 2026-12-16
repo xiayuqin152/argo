@@ -194,18 +194,13 @@ func worktreeGitDir(dir string) (string, error) {
 			if fi.IsDir() {
 				return dot, nil
 			}
-			b, err := os.ReadFile(dot)
+			b, err := ReadGitFileWithError(dot)
 			if err != nil {
 				return "", err
 			}
-			line := strings.TrimSpace(string(b))
-			rest, ok := strings.CutPrefix(line, "gitdir:")
+			gitDir, ok := ParseGitFile(cur, b)
 			if !ok {
 				return "", fmt.Errorf("%s 不是 git 工作树", dir)
-			}
-			gitDir := strings.TrimSpace(rest)
-			if !filepath.IsAbs(gitDir) {
-				gitDir = filepath.Join(cur, gitDir)
 			}
 			return gitDir, nil
 		} else if !errors.Is(err, fs.ErrNotExist) {

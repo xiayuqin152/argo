@@ -29,6 +29,25 @@ type Project struct {
 	ExternalWorktrees []ExternalWorktree `json:"externalWorktrees,omitempty"`
 }
 
+// withRootMetadata prepares a private project for display. Metadata from
+// disk must not leak into an unrelated edit of the saved records.
+func (p Project) withRootMetadata() Project {
+	return p.withVerifiedRepos(labelRoots(p.Roots, nil))
+}
+
+// Both worktree management and linked sync use these roots as repository
+// sources. Without a matching Git registration, only the directory was selected.
+func (p Project) withVerifiedRepos(unresolved []int) Project {
+	admins := worktreeAdmins{}
+	for _, i := range unresolved {
+		r := p.Roots[i]
+		if !r.missing() || !admins.registeredMissing(r) {
+			p.Roots[i] = r.asFolder()
+		}
+	}
+	return p
+}
+
 func (s *Store) GetProject(id string) (Project, error) {
 	return s.getProject(id, false)
 }
@@ -38,99 +57,53 @@ func (s *Store) GetProjectReadOnly(id string) (Project, error) {
 	return s.getProject(id, true)
 }
 
-func (s *Store) getProject(id string, readOnly bool) (Project, error) {
-	find := func(f file) (Project, bool) {
-		for _, p := range f.Projects {
-			if p.ID == id {
-				return cloneProject(p), true
-			}
-		}
-		return Project{}, false
-	}
-
-	var pc Project
-	var found bool
+// projectSnapshot borrows the immutable workspace file without loading task
+// groups. Writers clone the file before changing it, so readers can copy and
+// label their results after releasing the store lock.
+func (s *Store) projectSnapshot() (file, error) {
 	s.mu.RLock()
-	if f, ok := s.wsCacheHitRLocked(); ok {
-		tgOK := !readOnly
-		if readOnly {
-			_, tgOK = s.tgCacheHitRLocked()
-		}
-		if tgOK {
-			pc, found = find(f)
-			s.mu.RUnlock()
-			goto materialize
-		}
-	}
+	f, ok := s.wsCacheHitRLocked()
 	s.mu.RUnlock()
-
-	s.mu.Lock()
-	{
-		f, present, err := s.loadWorkspaces(readOnly)
-		if err != nil {
-			s.mu.Unlock()
-			return Project{}, err
-		}
-		if !present {
-			s.mu.Unlock()
-			return Project{}, ErrNotFound
-		}
-		if readOnly {
-			if _, err := s.loadTaskGroups(true); err != nil {
-				s.mu.Unlock()
-				return Project{}, err
-			}
-		}
-		pc, found = find(f)
+	if ok {
+		return f, nil
 	}
-	s.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, _, err := s.loadWorkspaces(workspaceQuery)
+	return f, err
+}
 
-materialize:
-	if !found {
+func (s *Store) getProject(id string, readOnly bool) (Project, error) {
+	var f file
+	var err error
+	if readOnly {
+		// Scoped previews also require readable manual task assignments.
+		f, _, err = s.snapshot(true)
+	} else {
+		f, err = s.projectSnapshot()
+	}
+	if err != nil {
+		return Project{}, err
+	}
+	i := projectIndex(f.Projects, id)
+	if i < 0 {
 		return Project{}, ErrNotFound
 	}
+	p := cloneProject(f.Projects[i])
 	if !readOnly {
-		labelRootNames(pc.Roots)
+		p = p.withRootMetadata()
 	}
-	return pc, nil
+	return p, nil
 }
 
 func (s *Store) Projects() ([]Project, error) {
-	cloneAll := func(f file) []Project {
-		out := make([]Project, len(f.Projects))
-		for i, p := range f.Projects {
-			out[i] = cloneProject(p)
-		}
-		return out
+	f, err := s.projectSnapshot()
+	if err != nil {
+		return nil, err
 	}
-
-	var out []Project
-	s.mu.RLock()
-	if f, ok := s.wsCacheHitRLocked(); ok {
-		out = cloneAll(f)
-		s.mu.RUnlock()
-		goto label
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	{
-		f, present, err := s.loadWorkspaces(false)
-		if err != nil {
-			s.mu.Unlock()
-			return nil, err
-		}
-		if !present {
-			s.mu.Unlock()
-			return []Project{}, nil
-		}
-		out = cloneAll(f)
-	}
-	s.mu.Unlock()
-
-label:
-	for i := range out {
-		labelRootNames(out[i].Roots)
+	out := make([]Project, len(f.Projects))
+	for i, p := range f.Projects {
+		out[i] = cloneProject(p).withRootMetadata()
 	}
 	return out, nil
 }
@@ -167,12 +140,11 @@ func (s *Store) CreateProjects(name string, paths []string, separate bool) ([]Cr
 	if err != nil {
 		return nil, fmt.Errorf("%w：%v", ErrInvalid, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 	groups := [][]Root{roots}
 	if separate {
 		groups = nil
@@ -190,13 +162,10 @@ func (s *Store) CreateProjects(name string, paths []string, separate bool) ([]Cr
 			}
 		}
 		p := Project{ID: newID(), Name: projectName, Path: group[0].Path, Roots: group}
-		w := Workspace{ID: newID(), ProjectID: p.ID, Name: "默认", Updated: time.Now().UTC()}
+		w := Workspace{ID: newID(), ProjectID: p.ID, Name: "default", Updated: time.Now().UTC()}
 		f.Projects = append(f.Projects, p)
 		f.Workspaces = append(f.Workspaces, w)
-		view, err := f.workspace(w)
-		if err != nil {
-			return nil, err
-		}
+		view := workspaceFromProject(w, p, nil, cloneProject(p).viewRoots(f.linked, nil))
 		created = append(created, CreatedProject{Project: p, Workspace: view})
 	}
 	if err := s.write(f); err != nil {
@@ -214,12 +183,11 @@ func (s *Store) UpdateProject(id string, name, path *string) (Project, error) {
 		name = &clean
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Project{}, err
 	}
+	defer unlock()
 	for i := range f.Projects {
 		p := &f.Projects[i]
 		if p.ID != id {
@@ -238,19 +206,18 @@ func (s *Store) UpdateProject(id string, name, path *string) (Project, error) {
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }
 
 // DeleteProject only removes an empty group; its directories stay untouched.
 func (s *Store) DeleteProject(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	for i, p := range f.Projects {
 		if p.ID != id {
 			continue

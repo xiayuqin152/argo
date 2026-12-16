@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -45,7 +46,7 @@ func TestSetupProxyPersistsExplicitURL(t *testing.T) {
 	setupTestHome(t)
 	path, _ := fetch.ConfigPath()
 	os.MkdirAll(filepath.Dir(path), 0700)
-	before := []byte(`{"gateway":{"listen":"127.0.0.1:0"},"profiles":[{"name":"keep"}],"custom":1234567890123456789}`)
+	before := []byte(`{"gateway":{"listen":"127.0.0.1:0"},"profiles":[{"name":"keep"}],"custom":1234567890123456789,"network":{"terminals":true,"noProxy":["local.test"]}}`)
 	os.WriteFile(path, before, 0600)
 	var out bytes.Buffer
 	if err := setupProxy(&out, "http://user:secret@proxy.example:8080"); err != nil {
@@ -65,7 +66,7 @@ func TestSetupProxyPersistsExplicitURL(t *testing.T) {
 		t.Fatalf("unrelated config changed: %s", after)
 	}
 	cur, _ := fetch.LoadNetworkSettings()
-	if cur.Mode != fetch.NetworkModeCustom || cur.Proxy != "http://user:secret@proxy.example:8080" {
+	if cur.Mode != fetch.NetworkModeCustom || cur.Proxy != "http://user:secret@proxy.example:8080" || !cur.Terminals || len(cur.NoProxy) != 1 || cur.NoProxy[0] != "local.test" {
 		t.Fatalf("saved settings: %+v", cur)
 	}
 	if strings.Contains(out.String(), "secret") {
@@ -316,5 +317,25 @@ func TestSetupLeavesDownloadsToServe(t *testing.T) {
 		if st := health.Installations[name].State; st == "" || st == "idle" || st == "ready" {
 			t.Fatalf("%s installation is not serve's: %+v", name, health)
 		}
+	}
+}
+
+func TestSetupPairTransport(t *testing.T) {
+	for _, mode := range []string{"", "direct", "tailcat"} {
+		f := flag.NewFlagSet("setup", flag.ContinueOnError)
+		value := pairTransportFlag(f)
+		var args []string
+		expected := "direct"
+		if mode != "" {
+			args = []string{"--transport", mode}
+			expected = mode
+		}
+		if err := f.Parse(args); err != nil || *value != expected {
+			t.Fatalf("transport %q -> %q: %v", mode, *value, err)
+		}
+	}
+	var out bytes.Buffer
+	if err := setupCommand([]string{"--transport", "unknown"}, strings.NewReader(""), &out); err == nil || !strings.Contains(err.Error(), "direct or tailcat") {
+		t.Fatalf("setup should reject unsupported transport before installing: %v", err)
 	}
 }

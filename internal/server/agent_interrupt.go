@@ -18,12 +18,12 @@ package server
 // /clear they are parked rather than sent into the new conversation.
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"time"
 
 	"loom/internal/agent/state"
-	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 )
 
@@ -45,15 +45,15 @@ type interruptResult struct {
 }
 
 // interruptInput is the PTY write, replaceable in tests to inject a failure.
-var interruptInput = func(s *Server, info ptyd.Info, data []byte) error {
+var interruptInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte) error {
 	if agentOf(info) != nil {
-		return s.writeAgentInput(info, data, true)
+		return s.writeAgentInputContext(ctx, info, data, true)
 	}
-	return s.PTY.Input(info.ID, data)
+	return s.writeOriginInput(ctx, info.ID, data, true)
 }
 
 func (s *Server) agentInterrupt(w http.ResponseWriter, r *http.Request) {
-	res, err := s.interruptAgent(r.PathValue("run"))
+	res, err := s.interruptAgent(r.Context(), r.PathValue("run"))
 	if err != nil {
 		queueFail(w, err)
 		return
@@ -66,18 +66,18 @@ func (s *Server) agentInterrupt(w http.ResponseWriter, r *http.Request) {
 // neither queued writes nor direct submit-lock writers (quick commands,
 // question replies, dialog cancels, model confirmations) can race between the
 // screen check and the Esc key, and two clicks write one key.
-func (s *Server) interruptAgent(run string) (interruptResult, error) {
+func (s *Server) interruptAgent(ctx context.Context, run string) (interruptResult, error) {
 	h := s.queue
-	q, err := h.get(run)
+	q, err := h.getContext(ctx, run)
 	if err != nil {
 		return interruptResult{}, err
 	}
-	defer h.release(run, q)
-	terms, err := s.agentTerminals()
+	defer h.releaseContext(ctx, run, q)
+	terms, err := s.agentTerminalsContext(ctx)
 	if err != nil {
 		return interruptResult{}, err
 	}
-	t, err := h.targetOf(run, terms)
+	t, err := h.targetOfContext(ctx, run, terms)
 	if err != nil {
 		return interruptResult{}, err
 	}
@@ -88,12 +88,10 @@ func (s *Server) interruptAgent(run string) (interruptResult, error) {
 	if key == "" {
 		return interruptResult{}, errHeld{"这个 CLI 的打断键还没有核对过，请在它的终端里打断"}
 	}
-	m, err := store.Manifest(run)
-	if err != nil {
-		return interruptResult{}, errNoAgent
-	}
 	res := interruptResult{Run: run, WS: t.info.WS, State: t.view.State, Interrupted: t.view.Interrupted}
-	q.mu.Lock()
+	if err := q.mu.LockContext(ctx); err != nil {
+		return interruptResult{}, err
+	}
 	if q.interrupting {
 		q.mu.Unlock()
 		return interruptResult{}, errHeld{"正在打断这个 Agent，稍候"}
@@ -105,15 +103,19 @@ func (s *Server) interruptAgent(run string) (interruptResult, error) {
 	}
 	unlockSubmit := func() {}
 	if t.info.ID != "" {
-		unlockSubmit = s.lockSubmit(t.info.ID)
+		unlockSubmit, err = s.lockSubmitContext(ctx, t.info.ID)
+		if err != nil {
+			q.mu.Unlock()
+			return interruptResult{}, err
+		}
 	}
-	if s.composerIdle(t.info.ID, m.Profile) {
+	if s.composerIdleContext(ctx, t.info.ID, t.manifest.Profile) {
 		unlockSubmit()
 		q.mu.Unlock()
 		res.Reason = "idle"
 		return res, nil
 	}
-	if err := interruptInput(s, t.info, []byte(key)); err != nil {
+	if err := interruptInput(s, ctx, t.info, []byte(key)); err != nil {
 		unlockSubmit()
 		q.mu.Unlock()
 		return interruptResult{}, err
@@ -140,7 +142,7 @@ func (s *Server) interruptAgent(run string) (interruptResult, error) {
 	deadline := time.Now().Add(interruptWait)
 	for {
 		fresh, err := h.targetOf(run, terms)
-		if err == nil && (fresh.hold != "" || fresh.view.State != state.Working || s.composerIdle(fresh.info.ID, m.Profile)) {
+		if err == nil && (fresh.hold != "" || fresh.view.State != state.Working || s.composerIdle(fresh.info.ID, t.manifest.Profile)) {
 			res.Stopped, res.State, res.Interrupted = true, fresh.view.State, fresh.view.Interrupted
 			return res, nil
 		}

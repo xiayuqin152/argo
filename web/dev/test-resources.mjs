@@ -268,13 +268,6 @@ function ensureLifecycle() {
   const registry = inheritedRegistry || root;
   process.env.ARGO_E2E_REGISTRY = registry;
   process.env.HC_LAUNCHD_DIRECT = '1';
-  if (!process.env.ARGO_HERDR_CORE_SEED) {
-    const seeded = stageHerdrCoreSeed(path.join(root, 'seed'));
-    if (seeded) {
-      process.env.ARGO_HERDR_CORE_SEED = seeded;
-      if (process.env.LOOM_TEST_HERDR_CORE === undefined) process.env.LOOM_TEST_HERDR_CORE = seeded;
-    }
-  }
   const initialPaths = [toolDir()];
   const initialSockets = [];
   const inheritedHCSocket = process.env.ARGO_HC_SOCKET || null;
@@ -314,6 +307,14 @@ function ensureLifecycle() {
     state.record = path.join(registry, 'watchers', `${owner.pid}-${owner.start}.json`);
     writeRecord(state.record, { owner, watcher: watcherIdentity, complete: false });
     awaitWatcherReady(root, watcherIdentity);
+    // Extracting a seed may spawn tar. Register ownership before starting any child.
+    if (!process.env.ARGO_HERDR_CORE_SEED) {
+      const seeded = stageHerdrCoreSeed(path.join(root, 'seed'));
+      if (seeded) {
+        process.env.ARGO_HERDR_CORE_SEED = seeded;
+        if (process.env.LOOM_TEST_HERDR_CORE === undefined) process.env.LOOM_TEST_HERDR_CORE = seeded;
+      }
+    }
   } catch (error) {
     state.watcher.stdin.end();
     signalIdentity(watcherIdentity, 'SIGKILL');

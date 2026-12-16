@@ -82,6 +82,41 @@ func walkBounded(t *testing.T, engine, path string, forward bool) ([]BoundedChat
 	return nil, 0
 }
 
+func TestClaudeChildReceiptRequiresOneResult(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native.jsonl")
+	const receipt = `{"agentId":"child-1","status":"async_launched"}`
+	const result = `{"type":"tool_result","tool_use_id":"call-1","content":"started"}`
+	for _, tc := range []struct {
+		blocks, wantID string
+		wantStatus     model.Status
+	}{
+		{result, "child-1", model.Active},
+		{result + "," + strings.Replace(result, "call-1", "call-2", 1), "", ""},
+		{`{"type":"text","text":"child-1"}`, "", ""},
+	} {
+		line := fmt.Sprintf(`{"type":"user","message":{"content":[%s]},"toolUseResult":%s}`, tc.blocks, receipt)
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(line+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		direct := providers.ChatRecord("claude", record)
+		items, _ := walkBounded(t, "claude", path, true)
+		if len(items) == 0 || len(direct) != len(items) {
+			t.Fatalf("rows %d vs %d", len(direct), len(items))
+		}
+		for i, item := range items {
+			for _, it := range []providers.ChatItem{direct[i], item.ChatItem} {
+				if it.ChildID != tc.wantID || it.ChildStatus != tc.wantStatus {
+					t.Fatalf("incorrect dispatch receipt for %s: %+v", tc.blocks, it)
+				}
+			}
+		}
+	}
+}
+
 func TestBoundedChatLargeUserHistoryAndTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "native.jsonl")
 	f, err := os.Create(path)

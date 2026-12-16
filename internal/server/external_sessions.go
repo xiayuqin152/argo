@@ -213,7 +213,7 @@ func (b *externalWatch) publishLive(rep sessions.ExternalReport) {
 	for i := range rep.Sessions {
 		row := &rep.Sessions[i]
 		for _, known := range b.report.Sessions {
-			if row.Engine != known.Engine || row.ID != known.ID || row.PID != known.PID || row.ProcessStart != known.ProcessStart || row.Home != known.Home || row.Transcript == "" || row.Transcript != known.Transcript {
+			if row.Transcript == "" || row.Transcript != known.Transcript || !row.SameProcessSource(known) {
 				continue
 			}
 			if lead, ready := b.turns.Cached(providers.ManualSession{Engine: row.Engine, ID: row.ID, Transcript: row.Transcript}); ready {
@@ -225,14 +225,21 @@ func (b *externalWatch) publishLive(rep sessions.ExternalReport) {
 	b.publishLocked(rep, "")
 }
 
+// A cold observer can finish after a newer round. Keep the newest
+// process evidence and take only matching metadata from the other one.
+func (b *externalWatch) mergeLocked(rep sessions.ExternalReport) sessions.ExternalReport {
+	if rep.Observation < b.report.Observation {
+		return b.report.EnrichFrom(rep)
+	}
+	return rep.EnrichFrom(b.report)
+}
+
 // publishLocked publishes one immutable observation. The caller holds b.mu.
 func (b *externalWatch) publishLocked(rep sessions.ExternalReport, message string) {
 	if rep.Observation < b.report.Observation {
-		rep = b.report.EnrichFrom(rep)
 		message = b.err
-	} else {
-		rep = rep.EnrichFrom(b.report)
 	}
+	rep = b.mergeLocked(rep)
 	// Missing status timestamps keep the waiting episode's first observed
 	// time, even if the transcript's mtime moves while it waits.
 	for i := range rep.Sessions {
@@ -242,7 +249,7 @@ func (b *externalWatch) publishLocked(rep sessions.ExternalReport, message strin
 		}
 		r.StatusAt = time.Now()
 		for _, old := range b.report.Sessions {
-			if old.Engine == r.Engine && old.ID == r.ID && old.Status == "waiting" && old.WaitingFor == r.WaitingFor {
+			if r.SameProcessSource(old) && old.Status == "waiting" && old.WaitingFor == r.WaitingFor && !old.StatusAt.IsZero() {
 				r.StatusAt = old.StatusAt
 				break
 			}
@@ -328,6 +335,7 @@ func (b *externalWatch) loop(ctx context.Context) {
 
 type externalSessionView struct {
 	sessions.External
+	Source         string                `json:"source,omitempty"`
 	Context        string                `json:"context"`
 	Delivery       string                `json:"delivery,omitempty"`
 	DeliveryReason string                `json:"deliveryReason,omitempty"`
@@ -354,13 +362,35 @@ func (s *Server) externalView(rep sessions.ExternalReport, ws workspace.Workspac
 			row.CWD = filepath.Join(filepath.Base(filepath.Dir(row.CWD)), filepath.Base(row.CWD))
 		}
 		v := externalSessionView{External: row, Context: context, Expected: hostedRowExpectation(row)}
+		if record, bound := row.RecordCandidate(); bound {
+			v.Source = sessions.SessionSource(record)
+		}
 		key := externalRun(row.Engine, row.ID)
-		v.Scheduled = s.wakes.summary(key)
-		for _, it := range s.wakes.list(key) {
-			if it.Source == terminalContinueSource && !it.Retry.Settled && it.Origin.PID == row.PID {
-				v.Continue = retryView(it)
+		dest := deliveryDestination{Kind: "tmux", SessionSource: v.Source}
+		if v.Expected != nil {
+			dest.Native = v.Expected.Native
+		}
+		var latest *terminalWake
+		items := s.wakes.list(key)
+		for i := range items {
+			it := &items[i]
+			if it.Destination.SessionSource == "" && dest.Native == "" {
+				dest.Native = nativeSource(row.Transcript)
+			}
+			if !it.Destination.sameSource(dest) {
+				continue
+			}
+			if it.Source == "wake" && conditionPending(*it) {
+				if v.Scheduled == nil {
+					v.Scheduled = &wakeSummary{}
+				}
+				v.Scheduled.add(it.NotBefore)
+			}
+			if it.Source == terminalContinueSource && v.Expected != nil && v.Expected.matches(it.Origin, it.Destination) {
+				latest = it
 			}
 		}
+		v.Continue = retryView(latest)
 		if row.Live && strings.HasPrefix(row.Host, "tmux:") {
 			if context != "" {
 				v.Delivery = "tmux"
@@ -392,6 +422,17 @@ func (s *Server) externalSessions(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	// A one-shot list also gives transcript requests a published source. It
+	// does not start a feed or expose rows to attention without a subscriber.
+	b := s.external
+	b.mu.Lock()
+	if len(b.subs) != 0 {
+		b.publishLocked(rep, "")
+	} else {
+		b.report = b.mergeLocked(rep)
+	}
+	rep = b.report
+	b.mu.Unlock()
 	writeJSON(w, http.StatusOK, s.externalView(rep, ws, ""))
 }
 

@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
-	"slices"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -20,10 +19,9 @@ import (
 
 const (
 	// cacheVersion invalidates an index written by an incompatible scanner.
-	// Version 5 rebuilds v4's upstream categories with the shared user-error
-	// and quota classifier. Native offsets must be discarded too: unchanged
-	// and appended files otherwise retain misclassified historical events.
-	cacheVersion = 5
+	// Versions 7 and 8 missed Codex cache corrections. Their Claude
+	// entries remain valid.
+	cacheVersion = 9
 	// headBytes bounds the prefix hash used to detect a replaced transcript
 	// without hashing a growing file on every scan.
 	headBytes = 4096
@@ -37,22 +35,6 @@ const (
 	// idRecordSize is one (day uint32, hash uint64) message identity.
 	idRecordSize = 12
 )
-
-// Event is one model call's native token accounting. It is used while a line
-// is parsed; the cache stores aggregates, not events.
-type Event struct {
-	At         time.Time
-	Model      string
-	CWD        string
-	Input      int64
-	Output     int64
-	CacheRead  int64
-	CacheWrite int64
-	Key        string
-}
-
-// Total is the sum of the four token counters.
-func (e Event) Total() int64 { return e.Input + e.Output + e.CacheRead + e.CacheWrite }
 
 // aggregate is one file's contribution for a local day, model and cwd. CWD is
 // kept unresolved so a later Project change does not require rereading the
@@ -80,26 +62,15 @@ func (a *aggregate) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
-	if len(raw) != 8 {
+	fields := [...]any{&a.Day, &a.Model, &a.CWD, &a.Input, &a.Output, &a.CacheRead, &a.CacheWrite, &a.Requests}
+	if len(raw) != len(fields) {
 		return errInvalidAggregate
 	}
-	var dayF, inF, outF, crF, cwF, reqF float64
-	if json.Unmarshal(raw[0], &dayF) != nil ||
-		json.Unmarshal(raw[3], &inF) != nil ||
-		json.Unmarshal(raw[4], &outF) != nil ||
-		json.Unmarshal(raw[5], &crF) != nil ||
-		json.Unmarshal(raw[6], &cwF) != nil ||
-		json.Unmarshal(raw[7], &reqF) != nil {
-		return errInvalidAggregate
+	for i, field := range fields {
+		if string(raw[i]) == "null" || json.Unmarshal(raw[i], field) != nil {
+			return errInvalidAggregate
+		}
 	}
-	_ = json.Unmarshal(raw[1], &a.Model)
-	_ = json.Unmarshal(raw[2], &a.CWD)
-	a.Day = uint32(dayF)
-	a.Input = int64(inF)
-	a.Output = int64(outF)
-	a.CacheRead = int64(crF)
-	a.CacheWrite = int64(cwF)
-	a.Requests = int64(reqF)
 	return nil
 }
 
@@ -109,7 +80,7 @@ func (e aggregateError) Error() string { return string(e) }
 
 const errInvalidAggregate = aggregateError("invalid usage aggregate")
 
-// fileID is one Claude message identity inside the retention window. Day is
+// fileID is a message or upstream error in the retention window. Day is
 // the local calendar day so ids can be dropped with the same window as the
 // aggregates.
 type fileID struct {
@@ -123,49 +94,51 @@ type UpstreamError struct {
 	At    time.Time `json:"at"`
 	Kind  string    `json:"kind"`
 	Model string    `json:"model,omitempty"`
-	Key   string    `json:"key,omitempty"`
 }
 
 // fileState is one transcript's incremental read position and aggregated
 // contribution. Buckets and ids are replaced as a unit when a file is
 // truncated or rotated.
 type fileState struct {
-	Path    string // map key, not persisted
-	Engine  string
-	Home    string // set from the current scan, not persisted
-	Label   string
-	Offset  int64
-	Size    int64
-	MTime   time.Time
-	Head    string
-	Model   string
-	CWD     string
-	Buckets []aggregate
-	IDs     []fileID
-	Errors  []UpstreamError
-	// Codex is the last cumulative token_count snapshot, so a repeated event
-	// appended after an incremental read is still recognised as a duplicate.
-	// Nil means this transcript carries no total_token_usage.
+	Path     string // map key, not persisted
+	Engine   string
+	Home     string // set from the current scan, not persisted
+	Label    string
+	Identity fileIdentity
+	Offset   int64
+	Size     int64
+	MTime    time.Time
+	Head     string
+	Model    string
+	CWD      string
+	Buckets  []aggregate
+	IDs      []fileID
+	// Duplicates are messages skipped because another transcript owns them.
+	Duplicates []fileID
+	Errors     []UpstreamError
+	// Codex carries the last charge even while the next split is pending.
 	Codex *providers.CodexTotal
-	// Claude is the last message counted from this transcript, so its later
-	// split lines appended after an incremental read add their increase.
+	// Claude is the last keyed message read from this transcript. It carries
+	// the counters needed to process split lines after an incremental read.
 	Claude *providers.ClaudeMessage
 }
 
 type fileStateWire struct {
-	Engine  string                   `json:"e"`
-	Label   string                   `json:"l,omitempty"`
-	Offset  int64                    `json:"o,omitempty"`
-	Size    int64                    `json:"s,omitempty"`
-	MTimeNS int64                    `json:"t,omitempty"`
-	Head    string                   `json:"h,omitempty"`
-	Model   string                   `json:"md,omitempty"`
-	CWD     string                   `json:"cw,omitempty"`
-	Buckets []aggregate              `json:"b,omitempty"`
-	IDs     string                   `json:"ids,omitempty"`
-	Errors  []UpstreamError          `json:"up,omitempty"`
-	Codex   *providers.CodexTotal    `json:"ct,omitempty"`
-	Claude  *providers.ClaudeMessage `json:"cl,omitempty"`
+	Engine     string                   `json:"e"`
+	Label      string                   `json:"l,omitempty"`
+	Identity   fileIdentity             `json:"fs,omitzero"`
+	Offset     int64                    `json:"o,omitempty"`
+	Size       int64                    `json:"s,omitempty"`
+	MTimeNS    int64                    `json:"t,omitempty"`
+	Head       string                   `json:"h,omitempty"`
+	Model      string                   `json:"md,omitempty"`
+	CWD        string                   `json:"cw,omitempty"`
+	Buckets    []aggregate              `json:"b,omitempty"`
+	IDs        string                   `json:"ids,omitempty"`
+	Duplicates string                   `json:"dup,omitempty"`
+	Errors     []UpstreamError          `json:"up,omitempty"`
+	Codex      *providers.CodexTotal    `json:"ct,omitempty"`
+	Claude     *providers.ClaudeMessage `json:"cl,omitempty"`
 }
 
 func (f *fileState) MarshalJSON() ([]byte, error) {
@@ -182,11 +155,18 @@ func (f *fileState) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	f.Engine, f.Label, f.Offset, f.Size = w.Engine, w.Label, w.Offset, w.Size
+	f.Identity = w.Identity
 	if w.MTimeNS != 0 {
 		f.MTime = time.Unix(0, w.MTimeNS)
 	}
 	f.Head, f.Model, f.CWD, f.Buckets = w.Head, w.Model, w.CWD, w.Buckets
-	f.IDs = decodeIDs(w.IDs)
+	var err error
+	if f.IDs, err = decodeIDs(w.IDs); err != nil {
+		return err
+	}
+	if f.Duplicates, err = decodeIDs(w.Duplicates); err != nil {
+		return err
+	}
 	f.Errors = w.Errors
 	f.Codex, f.Claude = w.Codex, w.Claude
 	return nil
@@ -314,6 +294,13 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 		dst = append(dst, `,"l":`...)
 		dst = appendJSONString(dst, f.Label)
 	}
+	if f.Identity != (fileIdentity{}) {
+		dst = append(dst, `,"fs":[`...)
+		dst = strconv.AppendUint(dst, f.Identity[0], 10)
+		dst = append(dst, ',')
+		dst = strconv.AppendUint(dst, f.Identity[1], 10)
+		dst = append(dst, ']')
+	}
 	if f.Offset != 0 {
 		dst = append(dst, `,"o":`...)
 		dst = strconv.AppendInt(dst, f.Offset, 10)
@@ -349,24 +336,12 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 		dst = append(dst, ']')
 	}
 	if len(f.IDs) > 0 {
-		rawLen := len(f.IDs) * idRecordSize
-		if cap(rawIDs) < rawLen {
-			rawIDs = make([]byte, rawLen)
-		} else {
-			rawIDs = rawIDs[:rawLen]
-		}
-		for i, id := range f.IDs {
-			off := i * idRecordSize
-			binary.LittleEndian.PutUint32(rawIDs[off:], id.Day)
-			binary.LittleEndian.PutUint64(rawIDs[off+4:], id.Hash)
-		}
-		encLen := base64.RawStdEncoding.EncodedLen(rawLen)
 		dst = append(dst, `,"ids":"`...)
-		start := len(dst)
-		dst = slices.Grow(dst, encLen+1)
-		dst = dst[:start+encLen]
-		base64.RawStdEncoding.Encode(dst[start:], rawIDs)
-		dst = append(dst, '"')
+		dst, rawIDs = appendFileIDs(dst, rawIDs, f.IDs)
+	}
+	if len(f.Duplicates) > 0 {
+		dst = append(dst, `,"dup":"`...)
+		dst, rawIDs = appendFileIDs(dst, rawIDs, f.Duplicates)
 	}
 	if len(f.Errors) > 0 {
 		dst = append(dst, `,"up":[`...)
@@ -386,62 +361,85 @@ func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, e
 				dst = append(dst, `,"model":`...)
 				dst = appendJSONString(dst, e.Model)
 			}
-			if e.Key != "" {
-				dst = append(dst, `,"key":`...)
-				dst = appendJSONString(dst, e.Key)
-			}
 			dst = append(dst, '}')
 		}
 		dst = append(dst, ']')
 	}
-	if f.Codex != nil {
-		dst = append(dst, `,"ct":{"Input":`...)
-		dst = strconv.AppendInt(dst, f.Codex.Input, 10)
-		dst = append(dst, `,"CacheRead":`...)
-		dst = strconv.AppendInt(dst, f.Codex.CacheRead, 10)
-		dst = append(dst, `,"Output":`...)
-		dst = strconv.AppendInt(dst, f.Codex.Output, 10)
-		dst = append(dst, `,"Total":`...)
-		dst = strconv.AppendInt(dst, f.Codex.Total, 10)
-		dst = append(dst, '}')
-	}
-	if f.Claude != nil {
+	if c := f.Codex; c != nil {
+		dst = append(dst, `,"ct":{"last":`...)
 		var err error
-		dst = append(dst, `,"cl":{"k":`...)
-		dst = appendJSONString(dst, f.Claude.Key)
-		dst = append(dst, `,"at":`...)
-		dst, err = appendJSONTime(dst, f.Claude.At)
+		dst, err = appendCodexCall(dst, &c.CodexCall)
 		if err != nil {
 			return dst, rawIDs, err
 		}
-		if f.Claude.Model != "" {
-			dst = append(dst, `,"m":`...)
-			dst = appendJSONString(dst, f.Claude.Model)
+		if c.Charged != nil {
+			dst = append(dst, `,"b":`...)
+			dst, err = appendCodexCall(dst, c.Charged)
+			if err != nil {
+				return dst, rawIDs, err
+			}
 		}
-		if f.Claude.CWD != "" {
-			dst = append(dst, `,"c":`...)
-			dst = appendJSONString(dst, f.Claude.CWD)
-		}
-		if f.Claude.Input != 0 {
-			dst = append(dst, `,"i":`...)
-			dst = strconv.AppendInt(dst, f.Claude.Input, 10)
-		}
-		if f.Claude.Output != 0 {
-			dst = append(dst, `,"o":`...)
-			dst = strconv.AppendInt(dst, f.Claude.Output, 10)
-		}
-		if f.Claude.CacheRead != 0 {
-			dst = append(dst, `,"r":`...)
-			dst = strconv.AppendInt(dst, f.Claude.CacheRead, 10)
-		}
-		if f.Claude.CacheWrite != 0 {
-			dst = append(dst, `,"w":`...)
-			dst = strconv.AppendInt(dst, f.Claude.CacheWrite, 10)
+		dst = append(dst, '}')
+	}
+	if c := f.Claude; c != nil {
+		dst = append(dst, `,"cl":{"k":`...)
+		dst = strconv.AppendUint(dst, c.Hash, 10)
+		var err error
+		dst, err = appendCharge(dst, c.At, c.Model, c.CWD, c.Input, c.Output, c.CacheRead, c.CacheWrite)
+		if err != nil {
+			return dst, rawIDs, err
 		}
 		dst = append(dst, '}')
 	}
 	dst = append(dst, '}')
 	return dst, rawIDs, nil
+}
+
+func appendCounter(dst []byte, key string, value int64) []byte {
+	if value == 0 {
+		return dst
+	}
+	return strconv.AppendInt(append(dst, key...), value, 10)
+}
+
+func appendCodexCall(dst []byte, c *providers.CodexCall) ([]byte, error) {
+	dst = append(dst, `{"t":`...)
+	dst = strconv.AppendInt(dst, c.Total, 10)
+	var err error
+	dst, err = appendCharge(dst, c.At, c.Model, c.CWD, c.Input, c.Output, c.CacheRead, c.CacheWrite)
+	if err != nil {
+		return dst, err
+	}
+	dst = append(dst, `,"q":`...)
+	dst = strconv.AppendUint(dst, uint64(c.Quality), 10)
+	dst = appendCounter(dst, `,"pr":`, c.PendingRead)
+	dst = appendCounter(dst, `,"pw":`, c.PendingWrite)
+	dst = appendCounter(dst, `,"bt":`, c.BaseTotal)
+	dst = appendCounter(dst, `,"bi":`, c.BaseInput)
+	dst = appendCounter(dst, `,"br":`, c.BaseRead)
+	dst = appendCounter(dst, `,"bw":`, c.BaseWrite)
+	return append(dst, '}'), nil
+}
+
+func appendCharge(dst []byte, at time.Time, model, cwd string, input, output, read, write int64) ([]byte, error) {
+	dst = append(dst, `,"at":`...)
+	dst, err := appendJSONTime(dst, at)
+	if err != nil {
+		return dst, err
+	}
+	if model != "" {
+		dst = append(dst, `,"m":`...)
+		dst = appendJSONString(dst, model)
+	}
+	if cwd != "" {
+		dst = append(dst, `,"c":`...)
+		dst = appendJSONString(dst, cwd)
+	}
+	dst = appendCounter(dst, `,"i":`, input)
+	dst = appendCounter(dst, `,"o":`, output)
+	dst = appendCounter(dst, `,"r":`, read)
+	dst = appendCounter(dst, `,"w":`, write)
+	return dst, nil
 }
 
 // writeCacheFile streams the usage cache JSON directly through a bufio.Writer
@@ -490,33 +488,36 @@ func writeCacheFile(w io.Writer, tz string, files map[string]*fileState) error {
 	return bw.Flush()
 }
 
-func encodeIDs(ids []fileID) string {
-	if len(ids) == 0 {
-		return ""
+func appendFileIDs(dst, raw []byte, ids []fileID) ([]byte, []byte) {
+	n := len(ids) * idRecordSize
+	if cap(raw) < n {
+		raw = make([]byte, n)
+	} else {
+		raw = raw[:n]
 	}
-	b := make([]byte, len(ids)*idRecordSize)
 	for i, id := range ids {
 		off := i * idRecordSize
-		binary.LittleEndian.PutUint32(b[off:], id.Day)
-		binary.LittleEndian.PutUint64(b[off+4:], id.Hash)
+		binary.LittleEndian.PutUint32(raw[off:], id.Day)
+		binary.LittleEndian.PutUint64(raw[off+4:], id.Hash)
 	}
-	return base64.RawStdEncoding.EncodeToString(b)
+	dst = base64.RawStdEncoding.AppendEncode(dst, raw)
+	return append(dst, '"'), raw
 }
 
-func decodeIDs(s string) []fileID {
+func decodeIDs(s string) ([]fileID, error) {
 	if s == "" {
-		return nil
+		return nil, nil
 	}
 	b, err := base64.RawStdEncoding.DecodeString(s)
 	if err != nil || len(b)%idRecordSize != 0 {
-		return nil
+		return nil, aggregateError("invalid usage identities")
 	}
 	out := make([]fileID, len(b)/idRecordSize)
 	for i := range out {
 		off := i * idRecordSize
 		out[i] = fileID{Day: binary.LittleEndian.Uint32(b[off:]), Hash: binary.LittleEndian.Uint64(b[off+4:])}
 	}
-	return out
+	return out, nil
 }
 
 // dayNumber maps an instant to its local calendar day as days since the Unix
@@ -528,17 +529,4 @@ func dayNumber(t time.Time, loc *time.Location) uint32 {
 
 func dayString(day uint32) string {
 	return time.Unix(int64(day)*86400, 0).UTC().Format("2006-01-02")
-}
-
-// messageHash is FNV-1a (64-bit) over the native message id. Cross-file
-// dedupe only needs equality, not a cryptographic digest.
-func messageHash(key string) uint64 {
-	const offset64 = 14695981039346656037
-	const prime64 = 1099511628211
-	h := uint64(offset64)
-	for i := 0; i < len(key); i++ {
-		h ^= uint64(key[i])
-		h *= prime64
-	}
-	return h
 }

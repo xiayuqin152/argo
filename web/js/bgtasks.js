@@ -1,18 +1,14 @@
-// Background tasks of the current workspace for the sidebar's 「后台任务」
-// group (UT-01): GET /api/tasks?ws= (read-only) while the page is visible,
-// every 10 s and on a workspace switch. Opening a task shows its transcript
-// in the read-only pane team.js registers; nothing here starts or stops a
-// task.
+// Cache the workspace task list for the sidebar, task history and status bar.
+// Refresh while visible, or when the workspace changes. Open tasks read-only.
 import { apiFor } from './api.js';
 import { app } from './state.js';
-import { bus, store } from './util.js';
+import { bus } from './util.js';
 import { addPane, revealPane, allPanes } from './terminals.js';
 import { toast, toastError } from './ui.js';
 
 const REFRESH_MS = 10000;
-// Workspaces whose group the user opened; the default is collapsed (U157).
-const EXPANDED_KEY = 'loom.sidebar.tasks.expanded';
-const expanded = new Set(store.get(EXPANDED_KEY, []));
+// Expanded rows are local to the view. Never write run IDs to settings.
+const expanded = new Set();
 
 // One in-memory representation, scoped to the bound host and the complete
 // tasks query (currently only ws). Switching scope discards its validator too.
@@ -24,10 +20,9 @@ export const bgTasks = (wsId) => (matches(wsId) ? current.data.tasks : []);
 // FT89-01: the machine-wide task limits that came with the list.
 export const bgCapacity = () => matches(app.wsId) ? current.data.capacity || null : null;
 export const bgTasksMore = (wsId) => (matches(wsId) ? Number(current.data.more) || 0 : 0);
-export const bgTasksOpen = (wsId) => expanded.has(wsId);
-export function toggleBgTasks(wsId) {
-  if (expanded.has(wsId)) expanded.delete(wsId); else expanded.add(wsId);
-  store.set(EXPANDED_KEY, [...expanded]);
+export const bgTasksOpen = (key) => expanded.has(key);
+export function toggleBgTasks(key) {
+  if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
   bus.emit('bgtasks');
 }
 
@@ -70,8 +65,8 @@ export function openBgTask(id) {
 }
 
 export function initBgTasks() {
-  bus.on('workspace', () => { ++seq; current = null; refresh(); });
-  bus.on('host', () => { ++seq; current = null; });
+  bus.on('workspace', () => { ++seq; expanded.clear(); current = null; refresh(); });
+  bus.on('host', () => { ++seq; expanded.clear(); current = null; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   setInterval(refresh, REFRESH_MS);
   refresh();

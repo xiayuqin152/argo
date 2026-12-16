@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
@@ -53,6 +54,158 @@ func doneView(at time.Time, p *model.Plan) teamView {
 	v.evidenceAt = at
 	v.StateStartedAt = at
 	return v
+}
+
+// These tests stub the terminal and writer. No ptyd or HTTP listener is needed.
+func newContinueServer(t *testing.T) *Server {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &Server{ctx: t.Context(), PTY: &ptyd.Client{Socket: filepath.Join(t.TempDir(), "absent.sock")}}
+	s.agents, s.queue, s.continues = newAgentHub(s), newQueueHub(s), newContinueEngine(s)
+	s.wakes = &terminalWakes{s: s, path: filepath.Join(t.TempDir(), "terminal-wakes.json")}
+	t.Cleanup(s.agents.close)
+	t.Cleanup(s.queue.close)
+	t.Cleanup(s.continues.Close)
+	return s
+}
+
+const (
+	personaStopRecord = `{"type":"user","timestamp":"2026-11-01T10:00:01Z","uuid":"s","isMeta":true,"origin":{"kind":"peer","name":"Persona"},"message":{"role":"user","content":"<cross-session-message from-name=\"Persona\">The user pressed Stop on the phone. Stop what you were doing: do not go on with it, and do not start anything else. In one sentence, in the language of this conversation, say where you stopped, then wait for the user's next message.</cross-session-message>"}}`
+	personaFailure    = `{"type":"assistant","timestamp":"2026-11-01T10:00:04Z","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 503 overloaded"}]}}`
+)
+
+func TestPersonaStopAutoContinue(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := newContinueServer(t)
+	c := s.continues
+	if _, err := c.updateSettings(boolPtr(true), nil, boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+	info := ptyd.Info{ID: "term", WS: "ws", Alive: true}
+	writes := stubContinue(t, info, nil, teamView{}, nil)
+	oldTerm, old := resumeTerminal, resumeDeliver
+	resumeTerminal = func(*Server, string) (ptyd.Info, error) { return info, nil }
+	resumeDeliver = func(_ *Server, _, text string, _ bool) (DeliverResult, error) {
+		*writes = append(*writes, text)
+		return DeliverResult{Delivered: true}, nil
+	}
+	t.Cleanup(func() { resumeTerminal, resumeDeliver = oldTerm, old })
+
+	const start = `{"type":"assistant","timestamp":"2026-11-01T10:00:00Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"todo","name":"TodoWrite","input":{"todos":[{"content":"verify","status":"pending"}]}}]}}` + "\n" + personaStopRecord + "\n"
+	const next = `{"type":"assistant","timestamp":"2026-11-01T10:00:02Z","message":{"role":"assistant","stop_reason":"end_turn","content":"Stopped."}}
+{"type":"user","timestamp":"2026-11-01T10:00:03Z","uuid":"next","message":{"role":"user","content":"go ahead"}}
+`
+	const done = `{"type":"assistant","timestamp":"2026-11-01T10:00:04Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Stopped."}]}}`
+	for _, tc := range []struct {
+		name     string
+		end      string
+		want     state.State
+		send     bool
+		lateStop bool
+		queued   bool
+	}{
+		{name: "done", end: done, want: state.Done},
+		{name: "error", end: personaFailure, want: state.Error},
+		{name: "next-done", end: next + done, want: state.Done, send: true},
+		{name: "next-error", end: next + personaFailure, want: state.Error, send: true},
+		{name: "late-done", end: next + done, want: state.Done, lateStop: true},
+		{name: "late-error", end: next + personaFailure, want: state.Error, lateStop: true},
+		{name: "late-queued", end: next + personaFailure, want: state.Error, lateStop: true, queued: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := model.Manifest{ID: "phone-" + tc.name, Resume: true, Created: time.Now(), Profile: model.Profile{Engine: "claude"}, RootSessionID: "root", NativeHome: t.TempDir()}
+			m.CWD = t.TempDir()
+			m.Transcript = providers.ClaudeTranscriptPath(m.NativeHome, m.CWD, m.RootSessionID)
+			if err := os.MkdirAll(filepath.Dir(m.Transcript), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			// Taking over an existing session replays the pre-launch transcript.
+			if err := store.Write(m.ID, "runtime.json", model.Runtime{Started: m.Created}); err != nil {
+				t.Fatal(err)
+			}
+			writeNativeTranscript(t, m.Transcript, start+tc.end)
+			snap := providers.Load(m)
+			now := time.Now()
+			lead := snap.Agents[0]
+			if len(snap.Warnings) != 0 || len(lead.Entries) == 0 || lead.Entries[0].NativeID != "s" {
+				t.Fatalf("missing Persona Stop: entries=%+v warnings=%v", lead.Entries, snap.Warnings)
+			}
+			raw := state.Of(snap, time.Time{}, now)
+			if raw.State != tc.want || raw.Interrupted || raw.State == state.Error && !raw.Upstream || !planUnfinished(lead.Plan) {
+				t.Fatalf("fixture: state=%+v plan=%+v warnings=%v", raw, lead.Plan, snap.Warnings)
+			}
+			if raw.State == state.Error {
+				ms := providers.ManualSession{Engine: m.Profile.Engine, ID: m.RootSessionID, Transcript: m.Transcript,
+					PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid())}
+				u := &terminalUnmanaged{identity: ms.Identity(), Engine: ms.Engine, State: string(raw.State),
+					Session: &unmanagedSession{Engine: ms.Engine, ID: ms.ID, Source: manualSessionSource(ms)}}
+				native := &unmanagedNative{Session: ms, Snap: &snap}
+				need, err := s.wakes.needsContinueObserve(info, u, native, localRetryDestination(u, native))
+				current := terminalContinueCurrent(u, native, raw.At)
+				want := tc.send || tc.lateStop
+				if err != nil || need != want || current != want {
+					t.Errorf("unmanaged retry: schedule=%v current=%v want=%v err=%v", need, current, want, err)
+				}
+			}
+			var stopped bool
+			if tc.lateStop {
+				// The phone can stop Claude while the idle screen is being read.
+				oldScreen := resumeScreen
+				t.Cleanup(func() { resumeScreen = oldScreen })
+				resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+					stop := strings.NewReplacer("10:00:01", "10:00:05", `"uuid":"s"`, `"uuid":"late"`).Replace(personaStopRecord)
+					writeNativeTranscript(t, m.Transcript, start+tc.end, stop)
+					stopped = true
+					return idleScreen, nil
+				}
+			}
+			if tc.queued {
+				// An automatic error claim can also try the user's queued
+				// messages. A paste awaiting permission must stay untouched.
+				q, err := s.queue.get(m.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.queue.release(m.ID, q)
+				q.mu.Lock()
+				q.doc.Items = []queueItem{{ID: "draft", Text: "old message", Submit: true, Pasted: &pastedMark{At: now}}}
+				q.mu.Unlock()
+			}
+			v := buildTeam(m, info.ID, snap, now, "")
+			v.View = new(state.Tracker).Update(raw, now)
+			v.evidenceAt = raw.At
+			*writes = nil
+			c.scheduleRetry(m.ID, time.Hour)
+			c.evaluateView(info, m.ID, v)
+			if tc.lateStop && !stopped {
+				t.Fatal("automatic continuation did not inspect the screen")
+			}
+			wantWrites := 0
+			if tc.send {
+				wantWrites = 1
+			}
+			inputs, err := store.ReadAutoInputs(m.ID)
+			if err != nil || len(*writes) != wantWrites || len(inputs) != wantWrites || c.retries[m.ID] != nil {
+				t.Fatalf("send=%v: writes=%q auto=%+v retry=%v err=%v", tc.send, *writes, inputs, c.retries[m.ID] != nil, err)
+			}
+			if tc.want == state.Done {
+				st, err := c.stateFor(m.ID)
+				if err != nil || st.Plan.Sent != wantWrites || !tc.send && !tc.lateStop && !st.Plan.LastDoneAt.IsZero() {
+					t.Fatalf("plan accounting after Stop: %+v err=%v", st.Plan, err)
+				}
+			}
+			if !tc.send && !tc.lateStop && tc.want == state.Error {
+				if res, err := s.claimResume(m.ID, resumeClaim{}); err != nil || !res.Sent || len(*writes) != 1 {
+					t.Fatalf("manual resume after Stop: %+v err=%v", res, err)
+				}
+			}
+		})
+	}
 }
 
 func TestDecidePlanContinuation(t *testing.T) {
@@ -98,8 +251,8 @@ func TestPlanContinueCountsProgressAndStops(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
-	c := e.s.continues
+	s := newContinueServer(t)
+	c := s.continues
 	if _, err := c.updateSettings(boolPtr(true), nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +262,7 @@ func TestPlanContinueCountsProgressAndStops(t *testing.T) {
 	writes := stubContinue(t, ptyd.Info{ID: "term1", Alive: true}, nil, doneView(t0, plan), nil)
 
 	c.handleDone("ws1", "run1")
-	if len(*writes) != 1 || (*writes)[0] != "上一轮在 "+e.s.userClock(t0, time.Now())+" 停下时计划还有 1 步没做完（不是我让你停的），请接着做计划里剩下的步骤" {
+	if len(*writes) != 1 || (*writes)[0] != "上一轮在 "+s.userClock(t0, time.Now())+" 停下时计划还有 1 步没做完（不是我让你停的），请接着做计划里剩下的步骤" {
 		t.Fatalf("first stopped turn wrote %q", *writes)
 	}
 	st, _ := c.stateFor("run1")
@@ -123,7 +276,7 @@ func TestPlanContinueCountsProgressAndStops(t *testing.T) {
 	}
 	// The run cooldown is shared with the v1.22 error resume; a test moves the
 	// clock rather than waiting 60 seconds.
-	advanceAutoResume(t, e.s.agents, "run1", time.Now().Add(-2*time.Minute))
+	advanceAutoResume(t, s.agents, "run1", time.Now().Add(-2*time.Minute))
 	// No plan change: the second turn sends, the third stops without writing.
 	team := doneView(t0.Add(time.Minute), plan)
 	continueTeamView = func(*Server, string, string) (teamView, error) { return team, nil }
@@ -131,7 +284,7 @@ func TestPlanContinueCountsProgressAndStops(t *testing.T) {
 	if len(*writes) != 2 {
 		t.Fatalf("second turn writes = %d", len(*writes))
 	}
-	advanceAutoResume(t, e.s.agents, "run1", time.Now().Add(-2*time.Minute))
+	advanceAutoResume(t, s.agents, "run1", time.Now().Add(-2*time.Minute))
 	team = doneView(t0.Add(2*time.Minute), plan)
 	continueTeamView = func(*Server, string, string) (teamView, error) { return team, nil }
 	c.handleDone("ws1", "run1")
@@ -148,8 +301,7 @@ func TestPlanContinueNeedsYouDoesNotConsume(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
-	c := e.s.continues
+	c := newContinueServer(t).continues
 	_, _ = c.updateSettings(boolPtr(true), nil, nil)
 	testRun(t, "run2")
 	plan := &model.Plan{Items: []model.PlanItem{{Text: "a", Status: model.PlanPending}}, Done: 0, Total: 1}
@@ -168,7 +320,7 @@ func TestPlanContinueNeedsYouDoesNotConsume(t *testing.T) {
 	continueTeamView = func(*Server, string, string) (teamView, error) {
 		return doneView(t0.Add(time.Minute), plan), nil
 	}
-	advanceAutoResume(t, e.s.agents, "run2", time.Now().Add(-2*time.Minute))
+	advanceAutoResume(t, c.s.agents, "run2", time.Now().Add(-2*time.Minute))
 	c.handleDone("ws1", "run2")
 	st, _ = c.stateFor("run2")
 	if len(*writes) != 1 || st.Plan.Sent != 1 || st.Plan.NoProgress != 0 {
@@ -608,8 +760,7 @@ func TestAutoContinueRecordsBeforeTyping(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
-	c := e.s.continues
+	c := newContinueServer(t).continues
 	testRun(t, "run1")
 	stubContinue(t, ptyd.Info{ID: "term1", Alive: true}, nil, teamView{}, nil)
 	const sentence = "上一轮在 12:00 停下时计划还有 1 步没做完（不是我让你停的），请接着做计划里剩下的步骤"
@@ -647,7 +798,7 @@ func TestAutoContinueRecordsBeforeTyping(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, store.AutoInputsFile), []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	advanceAutoResume(t, e.s.agents, "run1", time.Now().Add(-2*time.Minute))
+	advanceAutoResume(t, c.s.agents, "run1", time.Now().Add(-2*time.Minute))
 	if r := c.sendContinue("run1", teamView{}, sentence); r.Sent || r.Reason != "failed" || !strings.Contains(r.Message, "续跑记录未能写入") {
 		t.Fatalf("unwritable record: %+v", r)
 	}
@@ -660,8 +811,8 @@ func TestAgentContinueFastPathSkipsIPCAndPreservesErrorRetry(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
-	c := e.s.continues
+	s := newContinueServer(t)
+	c := s.continues
 	testRun(t, "run-fast")
 	plan := &model.Plan{Items: []model.PlanItem{{Text: "a", Status: model.PlanPending}}, Done: 0, Total: 1}
 	t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)

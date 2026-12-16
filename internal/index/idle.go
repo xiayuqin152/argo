@@ -62,16 +62,26 @@ func (m *Manager) release(root string, before time.Time) error {
 	return err
 }
 
-// Invalidate refreshes a resident index after a background git event. It
-// neither reloads an idle root nor counts the notification as user activity.
-func (m *Manager) Invalidate(root string) error {
-	r, err := m.runner(root, false)
-	if err != nil || r == nil {
+// Invalidate rechecks changed paths in a resident index, or the whole root
+// for a git event without paths. Background notifications neither reload an
+// idle root nor count as user activity.
+func (m *Manager) Invalidate(root string, paths ...string) error {
+	if err := checkRoot(root); err != nil {
 		return err
 	}
-	r.mu.Lock()
-	r.refresh = true
-	r.mu.Unlock()
-	r.signal()
+	// A retiring runner has stopped consuming events. Its replacement
+	// will list the whole tree, so never hold a watcher up on a disk save.
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errClosed
+	}
+	r := m.roots[root]
+	if r == nil || r.retired != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+	r.enqueue(paths)
 	return nil
 }

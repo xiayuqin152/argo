@@ -56,7 +56,7 @@ final class CommandMenuTests: XCTestCase {
     }
 
     func testExistingMenusKeepTheirCommands() {
-        XCTAssertEqual(CommandMenu.file.map(\.id), ["newTerminal", "newAgent", "reopenClosedTerminal", "openFolder", "save"])
+        XCTAssertEqual(CommandMenu.file.map(\.id), ["newTerminal", "newSession", "newAgent", "reopenClosedTerminal", "openFolder", "save"])
         XCTAssertEqual(CommandMenu.go.first?.id, "switchContext")
         XCTAssertEqual(CommandMenu.tabs.count, 9)
         XCTAssertEqual(CommandMenu.closeTab.id, "closeTab")
@@ -64,7 +64,7 @@ final class CommandMenuTests: XCTestCase {
         let go = CommandMenu.go.map(\.id)
         XCTAssertEqual(go.firstIndex(of: "nextAttention"), go.firstIndex(of: "overview").map { $0 + 1 })
         // FT42-02: 「编辑」 gains 「引用给 Agent」 (⇧⌘L) for the native browser view.
-        XCTAssertEqual(CommandMenu.all.count, 5 + 6 + 16 + 15 + 1 + 9 + 6 + 2)
+        XCTAssertEqual(CommandMenu.all.count, 6 + 6 + 16 + 15 + 1 + 9 + 6 + 2)
     }
 
     // UX-C03: 「前往」 has 「回到上一个终端」 on the page's ⌃⌘\ (Mod+Ctrl+\), a
@@ -102,7 +102,8 @@ final class CommandMenuTests: XCTestCase {
 
     func testNativeShortcutsMatchTheWorkspaceCommands() throws {
         for (id, key, modifiers): (String, String, WebCommandSpec.Modifiers) in [
-            ("newAgent", "n", [.command]),
+            ("newSession", "n", [.command]),
+            ("newAgent", "n", [.command, .shift]),
             ("reviewAgent", "r", [.command, .shift]),
             ("agentComposer", "m", [.command, .shift]),
             ("terminalHints", "u", [.command, .shift]),
@@ -150,8 +151,7 @@ final class CommandMenuTests: XCTestCase {
             XCTAssertTrue(ids.contains(alias.id), alias.id)
             XCTAssertTrue(seen.insert("\(alias.key.lowercased()):\(alias.modifiers.rawValue)").inserted, "别名快捷键冲突：\(alias.id)")
         }
-        XCTAssertEqual(CommandMenu.aliases.map(\.id), ["nextTab", "prevTab", "newAgent"])
-        XCTAssertEqual(CommandMenu.aliases.last?.modifiers, [.command, .shift], "⌘⇧N 仍是新建 Agent（MAC-13）")
+        XCTAssertEqual(CommandMenu.aliases.map(\.id), ["nextTab", "prevTab"])
     }
 
     func testCommandScriptRespectsNativeBrowserAndEditorFocus() throws {

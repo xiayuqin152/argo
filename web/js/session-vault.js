@@ -42,7 +42,7 @@ function createSessionVault(leaf, ctx) {
   const key = `session-vault:${leaf.id}`;
   const at = { ...focusRef(), wsID: leaf.id }, hostApi = apiFor(at.hostID);
   const filters = { engine: '', project: '', ws: '', who: '', hideEmpty: true, favorites: false, q: '', body: false, task: '', older: 0 };
-  let stopped = false, generation = 0, detailGeneration = 0, restoreGeneration = 0, timer, searchTimer, request, detailRequest, restoreRequest, cleanupRequest;
+  let stopped = false, generation = 0, detailGeneration = 0, restoreGeneration = 0, timer, request, detailRequest, restoreRequest, cleanupRequest;
   let restoreLoaded = false;
   let rows = [], nextOffset = 0, currentOffset = 0, profiles = cachedProfiles() || [], selected = '', selectedSource = '', detail = null, deleteArmed = false;
   let installView = null;
@@ -392,7 +392,12 @@ function createSessionVault(leaf, ctx) {
     }
     finally { if (request === ctl) request = null; }
   }
-  input.addEventListener('input', () => { generation++; request?.abort(); clearTimeout(timer); clearTimeout(searchTimer); searchTimer = setTimeout(() => load({ skipRestore: true }), 200); });
+  // Pagination, filter changes and a new query supersede the same pending read.
+  input.addEventListener('input', () => {
+    generation++; request?.abort(); clearTimeout(timer);
+    currentOffset = 0;
+    timer = setTimeout(() => load({ skipRestore: true }), 200);
+  });
   const visibility = () => { clearTimeout(timer); timer = null; if (visible()) load({ offset: currentOffset }); };
   const el = h('div.pane.session-vault-pane', { dataset: { pane: key } }, h('div.session-vault',
     h('div.vault-toolbar', input, mode, refresh, trash, cleanup, createPaneCloseButton(() => closePane(key))), h('div.vault-filters', engine, project, older, workspace, who, taskFilter, h('label', favorites, '仅看收藏'), h('label', hideEmpty, '隐藏空会话')), resumeBar, status,
@@ -430,10 +435,14 @@ function createSessionVault(leaf, ctx) {
       if (focus) { filters.body = true; mode.value = 'body'; input.focus({ preventScroll: true }); }
       if (focus || query !== undefined || changedTask) load();
     },
-    ensureOpen() { if (visible() && !request) { load({ offset: currentOffset }); if (detail) loadDetail(detail); } },
+    ensureOpen() {
+      if (!visible() || request || (timer != null && input.value !== filters.q)) return;
+      load({ offset: currentOffset });
+      if (detail) loadDetail(detail);
+    },
     dispose() {
       installView?.stop();
-      stopped = true; generation++; detailGeneration++; restoreGeneration++; clearTimeout(timer); clearTimeout(searchTimer); request?.abort(); detailRequest?.abort(); restoreRequest?.abort(); cleanupRequest?.abort();
+      stopped = true; generation++; detailGeneration++; restoreGeneration++; clearTimeout(timer); request?.abort(); detailRequest?.abort(); restoreRequest?.abort(); cleanupRequest?.abort();
       offFavorite(); offFavoritePending(); offWorkspace(); offHost();
       document.removeEventListener('visibilitychange', visibility);
     },

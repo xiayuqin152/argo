@@ -144,6 +144,64 @@ func TestCodexSawPrompt(t *testing.T) {
 	}
 }
 
+func TestCodexQueuePrefilterWithLateTypes(t *testing.T) {
+	// A nested field before type prevents leading-type classification. Keep
+	// the prefix until the complete line can rule out a user message.
+	for _, tc := range []struct{ prefix, other, user string }{
+		{
+			`{"type":"response_item","payload":{"content":[`,
+			`{"type":"output_text","text":"result"}],"type":"message","role":"assistant"}}`,
+			`{"type":"input_text","text":"ok"}],"type":"message","role":"user"}}`,
+		},
+		{
+			`{"type":"event_msg","payload":{"type":"item_completed","item":{"content":[`,
+			`],"type":"CommandExecution"}}}`,
+			`{"type":"text","text":"ok"}],"type":"UserMessage"}}}`,
+		},
+	} {
+		if !codexQueueRelevant([]byte(tc.prefix)) || !codexQueueRelevant([]byte(tc.prefix+tc.user+"\n")) {
+			t.Errorf("lost potential user message after %s", tc.prefix)
+		}
+		if codexQueueRelevant([]byte(tc.prefix + tc.other + "\n")) {
+			t.Errorf("unrelated record reached the JSON decoder after %s", tc.prefix)
+		}
+	}
+}
+
+func TestCodexMixedUserBlocksDelivery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	const controls = `{"type":"response_item","metadata":{"compaction_output":true},"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"part one"},{"type":"input_text","text":"part two"}]}}` + "\n" +
+		`{"type":"event_msg","metadata":{"compaction_output":true},"payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"part one"}]}}}` + "\n"
+	const want = "part one\npart two"
+	if err := os.WriteFile(path, []byte(controls), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if seen, edited, next, err := SawPromptOrAny("codex", path, 0, want); err != nil || seen || edited || next != int64(len(controls)) {
+		t.Errorf("compaction confirmed delivery: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+	if seen, _, err := SawAnyPrompt("codex", path, 0); err != nil || seen {
+		t.Errorf("compaction confirmed a manual edit: seen=%v err=%v", seen, err)
+	}
+	const empty = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<environment_context>x</environment_context>"},{"type":"text","text":"<pasted_content> </pasted_content>"},{"type":"image"}]}}}` + "\n"
+	appendRaw(t, path, empty)
+	if seen, _, err := SawAnyPrompt("codex", path, int64(len(controls))); err != nil || seen {
+		t.Errorf("empty pasted block made a control image count as an edit: seen=%v err=%v", seen, err)
+	}
+	const typed = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<environment_context>x</environment_context>"},{"type":"text","text":"edited"}]}}}` + "\n"
+	const exact = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"part one"},{"type":"input_text","text":"<subagent_notification>done</subagent_notification>"},{"type":"input_text","text":"part two"}]}}` + "\n"
+	appendRaw(t, path, typed)
+	if seen, edited, next, err := SawPromptOrAny("codex", path, int64(len(controls)), want); err != nil || !seen || !edited || next != int64(len(controls+empty+typed)) {
+		t.Errorf("manual edit after controls: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+	appendRaw(t, path, exact)
+	if seen, edited, next, err := SawPromptOrAny("codex", path, int64(len(controls)), want); err != nil || !seen || edited || next != int64(len(controls+empty+typed+exact)) {
+		t.Errorf("exact prompt after edit: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+	if seen, _, err := SawPrompt("codex", path, int64(len(controls)), "part one"); err != nil || seen {
+		t.Errorf("partial prompt confirmed delivery: seen=%v err=%v", seen, err)
+	}
+}
+
 func TestScanPromptBoundedMultiBlockAndSawPromptOrAny(t *testing.T) {
 	t.Parallel()
 	// Multi-block text content joins with "\n" rather than concatenating blocks.

@@ -55,10 +55,7 @@ for (const leader of [false, true]) {
     f.state.member = () => fresh.promise;
     f.card.members = [{ ...member, name: '摘要中的新名称', task: { ...member.task, progress: '摘要中的新动作' } }];
     p.onAgents(new Set(['lead'])); clearTimeout(p.reloadTimer); check();
-    if (leader) {
-      assert.match(selection(p).querySelector('.team-detail-heading').textContent, /摘要中的新名称/);
-      assert.match(p.body.querySelector('.team-outline').textContent, /摘要中的新名称/);
-    }
+    assert.equal(p.selected, member.id, 'a summary change does not replace the selected detail');
     const loading = p.load();
     full.resolve({ ...f.detail(), leader }); await loading; await settle(); check();
     artifacts.resolve([{ path: 'fixture-artifact.md' }]); await settle(); check();
@@ -103,50 +100,6 @@ for (const leader of [false, true]) {
   });
 }
 
-test('team: outline search and filters keep member content and do not refetch it', async (t) => {
-  const f = await loaded(t, true), { p } = f, check = retainedState(f);
-  const memberReads = f.calls.filter((c) => c[0] === 'member').length;
-  const search = p.body.querySelector('.team-search');
-  search.value = 'no matching member'; f.dispatch(search, 'input'); check();
-  assert.equal(p.body.querySelectorAll('.team-task').length, 1, 'only Lead remains in filtered outline');
-  const waiting = p.body.querySelector('.team-state-filter');
-  waiting.value = 'waiting'; f.dispatch(waiting, 'change'); check();
-  assert.equal(p.teamStateFilter, 'waiting');
-  assert.equal(f.calls.filter((c) => c[0] === 'member').length, memberReads);
-});
-
-test('team: feed progress, question, hierarchy and rounds update while full member content stays mounted', async (t) => {
-  const f = await loaded(t, true), { p, member } = f, check = retainedState(f);
-  const recent = () => p.body.querySelectorAll('.team-detail-section')
-    .find((section) => section.querySelector('h3')?.textContent === '最近动作').textContent;
-  const feed = (members) => { f.card.members = members; p.onAgents(new Set(['lead'])); clearTimeout(p.reloadTimer); };
-  // `.team-detail-note` is a shared typographic class: the process and goal
-  // disclosures below also carry it. Scope the assertion to the hierarchy note
-  // by its data-key instead of matching unrelated member-content disclosures.
-  const hierarchyNote = () => [...p.body.querySelectorAll('.team-detail-note')]
-    .find((el) => el.dataset.key?.startsWith('hierarchy:')) ?? null;
-  const progress = { ...member, task: { ...member.task, progress: '即时进度摘要' } };
-  feed([progress]); assert.match(recent(), /即时进度摘要/); check();
-  const waiting = { ...progress, parentId: null, task: { ...progress.task,
-    question: { id: 'fixture-new-question', question: { text: '即时问题摘要' } } } };
-  feed([waiting]); assert.match(recent(), /即时问题摘要/); check();
-  assert.ok(hierarchyNote(), 'newly unknown hierarchy is published immediately');
-  const failed = deferred(); f.state.member = () => failed.promise;
-  const read = p.loadMember(member.id); failed.reject(new Error('fixture member 503')); await read;
-  assert.match(recent(), /即时问题摘要/); assert.match(p.body.textContent, /fixture member 503/); check();
-  const next = { ...member, id: 'task:fixture-next', task: { ...member.task, id: 'fixture-next', round: 2, rounds: 2, latest: 'fixture-next' } };
-  feed([{ ...waiting, parentId: 'root' }, next]); check();
-  assert.equal(hierarchyNote(), null, 'known hierarchy replaces the old summary note');
-  assert.match(p.body.querySelector('.team-round-history').textContent, /第 2 轮/);
-  assert.equal(f.calls.filter((c) => c[0] === 'member').length, 2, 'feed summaries do not refetch full content');
-  f.state.member = async () => record(next, '第二轮完整内容');
-  f.dispatch(p.body.querySelector('.team-round-history').querySelector('button'), 'click'); await settle();
-  assert.equal(p.selected, next.id); assert.match(taskCard(p).textContent, /第二轮完整内容/);
-});
-
-// Load production press.js into the existing inert adapter, as in the
-// independent review probe. Keep the shared fixture and all product bytes
-// untouched; relative imports keep the fixture's base URL.
 async function pressFixture() {
   const url = new URL('../team-workspace-fixture.mjs', import.meta.url);
   let source = await readFile(url, 'utf8');

@@ -3,11 +3,13 @@ package providers
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/install"
 	"loom/internal/testisolate"
 )
 
@@ -70,6 +72,70 @@ func TestLoadTaskLimits(t *testing.T) {
 		if _, err := LoadTaskLimits(); err == nil {
 			t.Errorf("accepted broken config %s", bad)
 		}
+	}
+}
+
+func TestListTasksAfterDrainDependencyOrder(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	// Directory order is the reverse of admission order. The first block
+	// must reach the next task in this drain, before any CLI refresh.
+	now := time.Now()
+	writeTaskFixture(t, TaskMeta{ID: "z-failed", Status: TaskFailed, Created: now.Add(-2 * time.Second)}, "")
+	writeTaskFixture(t, TaskMeta{ID: "b-parent", Status: TaskQueued, After: []string{"z-failed"}, Created: now.Add(-time.Second)}, "")
+	writeTaskFixture(t, TaskMeta{ID: "a-child", Status: TaskQueued, After: []string{"b-parent"}, Created: now}, "")
+
+	tasks, drainErr, listErr := ListTasksAfterDrain()
+	if drainErr != nil || listErr != nil || len(tasks) != 3 || tasks[2].ID != "z-failed" {
+		t.Fatalf("list after drain: %+v, %v, %v", tasks, drainErr, listErr)
+	}
+	for i, id := range []string{"a-child", "b-parent"} {
+		m := tasks[i]
+		if m.ID != id || m.Status != TaskQueued || m.Outcome != OutcomeBlocked || !strings.Contains(m.BlockedReason, tasks[i+1].ID) {
+			t.Fatalf("expected %s blocked by %s, got %+v", id, tasks[i+1].ID, m)
+		}
+	}
+}
+
+func TestTaskWaitForCancelledPrerequisite(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "parent", Status: TaskQueued, StopRequested: true}, "")
+	writeTaskFixture(t, TaskMeta{ID: "child", Status: TaskQueued, After: []string{"parent"}, Created: time.Now()}, "")
+	// Observe the waiter's own drain, without a second pass by a queue waker.
+	lock, ok, err := tryQueueFile(".drain.lock")
+	if err != nil || !ok {
+		t.Fatalf("drain lock: %v %v", ok, err)
+	}
+	defer lock.Close()
+	rows, err := WaitTaskResults([]string{"parent", "child"}, time.Second)
+	if err != nil || len(rows) != 2 || rows[0].Outcome != OutcomeCancelled || rows[1].Outcome != OutcomeBlocked {
+		t.Fatalf("wait after queued cancellation: %v, parent=%s child=%s", err, mustRead(t, "parent").Outcome, mustRead(t, "child").Outcome)
+	}
+}
+
+func TestListTasksAfterDrainRejectsIncompleteQueue(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskFixture(t, TaskMeta{ID: "a", Status: TaskQueued, StopRequested: true}, "")
+	dir := writeTaskFixture(t, TaskMeta{ID: "z-broken", Status: TaskDone}, "")
+	path := filepath.Join(dir, "meta.json")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks, drainErr, listErr := ListTasksAfterDrain()
+	if drainErr == nil || !strings.Contains(drainErr.Error(), "z-broken") || listErr == nil || !strings.Contains(listErr.Error(), path) {
+		t.Fatalf("drain error %v, list error %v", drainErr, listErr)
+	}
+	if len(tasks) != 1 || tasks[0].ID != "a" || tasks[0].Status != TaskQueued || mustRead(t, "a").Status != TaskQueued {
+		t.Fatalf("partial scan changed or hid the queued task: %+v", tasks)
 	}
 }
 
@@ -146,6 +212,99 @@ printf "%s\n" "$input"`)
 	if err != nil || done.Status != TaskDone || done.PID <= 0 {
 		log, _ := os.ReadFile(filepath.Join(mustTaskDir(t, second.ID), "runner.log"))
 		t.Fatalf("queued task was not started: %+v %v\n%s", done, err, log)
+	}
+}
+
+func TestTaskQueueSurvivesMacRuntimeUpgrade(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := taskTestEnvironment(t)
+	runtime := filepath.Join(home, "Library", "Application Support", "Argo", "runtime")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(runtime, "data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(runtime, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(runtime, "config"))
+	writeTaskConfig(t, `{"tasks":{"limit":1}}`)
+	rec := filepath.Join(home, "rec")
+	report := protocolFrame(t, TaskFrame{Kind: "result", Report: successfulReport()})
+	fakeCLI(t, filepath.Join(home, "claude"), rec, jsonLines(t, claudeStream(report, false)...), "", "", 0)
+	runner := testRunner(t, home)
+	layout, err := install.DefaultLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicLink := layout.Link
+	layout.Link = filepath.Join(runtime, "bin", "argo")
+	v1, err := layout.Install(runner, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldExe := filepath.Join(v1, "argo")
+	// Released builds recorded either the versioned executable or the public
+	// link when it existed, even in the private task store.
+	queued := []struct{ id, executable string }{
+		{"queued-with-version", oldExe},
+		{"queued-with-public-link", publicLink},
+	}
+	for _, saved := range queued {
+		writeTaskFixture(t, TaskMeta{
+			ID: saved.id, CLI: "claude", Engine: "claude", Workdir: home, Autonomy: AutonomyReadonly,
+			SessionID: "native-" + saved.id, Resume: true,
+			Status: TaskQueued, Created: time.Now(), Executable: saved.executable,
+		}, "queued on v1")
+	}
+	for _, version := range []string{"v2", "v3"} {
+		if _, err := layout.Install(runner, version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(oldExe); !os.IsNotExist(err) {
+		t.Fatalf("old runner was not pruned: %v", err)
+	}
+	drain := exec.Command(layout.Link, "task", "_drain", "--once")
+	if out, err := drain.CombinedOutput(); err != nil {
+		t.Fatalf("drain after upgrading: %v\n%s", err, out)
+	}
+	for i, saved := range queued {
+		done, err := waitTask(saved.id, 10*time.Second)
+		if err != nil || done.Status != TaskDone || done.Outcome != OutcomeReportedDone {
+			log, _ := os.ReadFile(filepath.Join(mustTaskDir(t, saved.id), "runner.log"))
+			t.Errorf("%s ended as %q: %s (outcome: %s, wait: %v)\n%s", saved.id, done.Status, done.Error, done.Outcome, err, log)
+			continue
+		}
+		args := recorded(t, rec, "args", i)
+		if !done.Resume || done.Autonomy != AutonomyReadonly || done.SessionID != "native-"+saved.id || !strings.Contains(args, "--resume\n"+done.SessionID+"\n") {
+			t.Errorf("lost continuation of %s: session=%s args=%q", saved.id, done.SessionID, args)
+		}
+	}
+
+	// An old public path, or a recent private one, must never send _run to
+	// another installation when the private link has been replaced.
+	if err := os.MkdirAll(filepath.Dir(publicLink), 0700); err != nil {
+		t.Fatal(err)
+	}
+	taskTestScript(t, publicLink, `touch "$HOME/foreign-runner"; exit 99`)
+	if err := os.Remove(layout.Link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(publicLink, layout.Link); err != nil {
+		t.Fatal(err)
+	}
+	for id, path := range map[string]string{"old-public": publicLink, "new-private": layout.Link} {
+		writeTaskFixture(t, TaskMeta{
+			ID: id, CLI: "claude", Engine: "claude", Workdir: home, Autonomy: AutonomyReadonly,
+			Status: TaskQueued, Created: time.Now(), Executable: path,
+		}, "must not run")
+		if err := DrainQueue(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadTask(id)
+		if err != nil || got.Status != TaskFailed || got.RunnerPID != 0 || !strings.Contains(got.Error, path) {
+			t.Errorf("foreign task runner selected for %q: status=%q pid=%d error=%q (%v)", path, got.Status, got.RunnerPID, got.Error, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, "foreign-runner")); !os.IsNotExist(err) {
+		t.Fatalf("foreign runner was invoked: %v", err)
 	}
 }
 
@@ -399,7 +558,13 @@ func TestQueueDispatchAndRetryPreserveTaskLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta := TaskMeta{ID: "resume-retry", Engine: "claude", Resume: true, SessionID: "native-session", Autonomy: AutonomyReadonly}
+	meta.Report = successfulReport()
+	meta.Crosscheck = []VerifiedCrosscheck{{Cmd: meta.Report.Verified[0].Cmd, Found: CrossOK}}
+	meta.EmptySearches = 1
 	if !planTaskRetry(&meta) || meta.SessionID != "native-session" || !meta.Resume || meta.Autonomy != AutonomyReadonly {
 		t.Fatalf("retry lost continuation: %+v", meta)
+	}
+	if meta.Report != nil || len(meta.Crosscheck) != 0 || meta.EmptySearches != 0 {
+		t.Fatalf("retry retained archived results: crosscheck=%v empty_searches=%d", meta.Crosscheck, meta.EmptySearches)
 	}
 }

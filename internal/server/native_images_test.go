@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -275,7 +276,7 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 	imgInt := "/tmp/interrupt.png"
 	oldInterrupt := interruptInput
 	t.Cleanup(func() { interruptInput = oldInterrupt })
-	interruptInput = func(s *Server, info ptyd.Info, data []byte) error {
+	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte) error {
 		notificationHook(t, m, "Stop", nil)
 		return nil
 	}
@@ -309,6 +310,10 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 	}
 	want4 := want3 + pasteStart + imgErr + " " + pasteEnd + pasteStart + "重试看图" + pasteEnd + "\r"
 	waitNotificationInput(t, e, m.ID, want4)
+	// A real retry starts a fresh turn. A Stop without an intervening
+	// UserPromptSubmit still belongs to the earlier failed prompt.
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Working })
 
 	// 7. Scheduled notBefore with images persists in queue-session.json Later and promotes cleanly.
 	imgSched := "/tmp/sched.png"
@@ -347,10 +352,9 @@ func TestNativeImagesManagedCodexBypassNativeDeliver(t *testing.T) {
 	if !strings.Contains(string(beforeQueueLog), "native text only") {
 		t.Fatalf("expected text-only in codex queueLog: %q", beforeQueueLog)
 	}
-	// Advance Codex turn revision so the next message delivers immediately rather than waiting on justSubmitted.
-	c.record("event_msg", map[string]any{"type": "task_started"})
+	c.startPrompt("native text only")
 	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Working })
-	c.record("event_msg", map[string]any{"type": "task_complete"})
+	c.record("event_msg", map[string]any{"type": "task_complete", "turn_id": "t1"})
 	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Done })
 
 	// Image + text MUST bypass `codex queue` and write directly to PTY!

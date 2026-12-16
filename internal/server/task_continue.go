@@ -52,12 +52,52 @@ func (s *Server) continueTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New(why))
 		return
 	}
+	profile, err := t.ResolveProfile()
+	if err != nil {
+		fail(w, invalid("%s", err))
+		return
+	}
 	plan, refused := s.prepareSession(r.Context(), sessionAction{
-		AwaitViewer: body.AwaitViewer, WS: body.WS, Engine: t.Engine, Profile: t.Profile, Mode: "native", Cols: body.Cols, Rows: body.Rows,
+		AwaitViewer: body.AwaitViewer, WS: body.WS, Engine: t.Engine, Profile: profile.Name, Mode: "native", Cols: body.Cols, Rows: body.Rows,
 	}, t.SessionID, true)
 	if refused != nil {
 		refused.write(w)
 		return
+	}
+	// A profile can be edited between a task and this fork. In particular a
+	// different home can contain another conversation with the same ID.
+	if !t.MatchesProfile(plan.m.Profile) {
+		fail(w, invalid("任务记录的 CLI 配置已变化，不能接着问"))
+		return
+	}
+	if t.NativeHome != "" && !providers.SameSessionDir(t.NativeHome, plan.sess.Home) {
+		fail(w, invalid("原生会话目录与任务记录不同，不能接着问"))
+		return
+	}
+	if t.Workdir != "" && !t.MatchesWorkdir(plan.m.CWD) {
+		fail(w, invalid("会话工作目录与任务记录不同，不能接着问"))
+		return
+	}
+	// Removal and recreation can finish while preparing the session. Read
+	// the removal marker under the same repo lock as send, through launch.
+	if t.Worktree != nil {
+		unlock, err := providers.LockWorktreeMutation(plan.m.CWD)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		defer unlock()
+		current, err := providers.ReadTask(t.ID)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		wt := current.Worktree
+		dir := providers.SessionDir(plan.m.CWD)
+		if wt == nil || wt.RemovedAt != nil || dir == "" || dir != providers.SessionDir(wt.Path) || !taskCheckoutMatches(wt, dir) {
+			fail(w, invalid("任务工作树已删除或已变化，不能接着问"))
+			return
+		}
 	}
 	// The task's level, never wider than a later run of the session left it
 	// (prepareSession's FT8-03 carry; "" there is full).
@@ -65,7 +105,7 @@ func (s *Server) continueTask(w http.ResponseWriter, r *http.Request) {
 	if plan.m.Autonomy != "" {
 		level = providers.StricterAutonomy(level, plan.m.Autonomy)
 	}
-	if plan.m.Autonomy, err = s.launchAutonomy(plan.m.Profile, plan.m.CWD, level); err != nil {
+	if plan.m.Autonomy, err = providers.LaunchAutonomy(plan.m.Profile, plan.m.CWD, level, plan.env); err != nil {
 		fail(w, invalid("%s", err.Error()))
 		return
 	}

@@ -26,6 +26,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"loom/internal/paths"
 )
 
 // Program is the TERM_PROGRAM of Argo's terminals. Claude Code and Codex only
@@ -149,21 +151,32 @@ const browserName = "argo-browser"
 // with spaces only when it carries %s. The file is rewritten only when its
 // content changes.
 func WriteBrowser(dir, loomd string) (string, error) {
+	if err := paths.PrivateDir(dir); err != nil {
+		return "", err
+	}
 	path := filepath.Join(dir, browserName)
 	quoted := "'" + strings.ReplaceAll(loomd, "'", `'\''`) + "'"
 	body := "#!/bin/sh\n# Argo: open a link in the Argo window (FT64-02). Written by argo serve.\nexec " + quoted + " ui url \"$@\"\n"
-	if old, err := os.ReadFile(path); err == nil && string(old) == body {
+	if old, err := paths.ReadIdentity(path); err == nil && string(old) == body {
 		return path, nil
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+browserName+".tmp-*")
+	if err != nil {
 		return "", err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body), 0700); err != nil {
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0700); err != nil {
+		tmp.Close()
 		return "", err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	if _, err := tmp.WriteString(body); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return "", err
 	}
 	return path, nil

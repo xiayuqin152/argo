@@ -209,6 +209,53 @@ func TestBrowser(t *testing.T) {
 	}
 }
 
+func TestBrowserUsesPrivateBinAndUniqueTemp(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	bin := filepath.Join(root, "bin")
+	marker := filepath.Join(other, browserName)
+	if err := os.WriteFile(marker, []byte("original"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, bin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteBrowser(bin, "/fixture/argo"); err == nil {
+		t.Fatal("accepted a symlinked bin directory")
+	}
+	if err := os.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(marker, filepath.Join(bin, browserName+".tmp")); err != nil {
+		t.Fatal(err)
+	}
+	path, err := WriteBrowser(bin, "/fixture/argo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "original" {
+		t.Fatalf("redirected file changed: %q, %v", b, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("opener permissions: %v, %v", info, err)
+	}
+	// A redirected opener is unsafe to reuse even when the bytes match.
+	if err := os.Rename(path, marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(marker, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteBrowser(bin, "/fixture/argo"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("retained a redirected opener: %v, %v", info, err)
+	}
+}
+
 // BG495-01: LD_LIBRARY_PATH is launcher state only where it points into the
 // launcher (an AppImage's mount, an extracted squashfs-root, $APPDIR); the
 // user's own library directories stay, also beside the launcher's.

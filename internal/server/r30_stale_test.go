@@ -371,7 +371,7 @@ func TestR30ChatLifecycleWireContractAndBoundedBudget(t *testing.T) {
 	}
 
 	// 4. terminalView exposes awaitingViewer when Info.AwaitingViewer is true.
-	vAwait := e.s.terminalViewCachedWithPID(awaitInfo, 0, nil, time.Now())
+	vAwait := e.s.terminalViewCachedWithPID(context.Background(), awaitInfo, 0, nil, time.Now())
 	if !vAwait.AwaitingViewer {
 		t.Fatal("terminalView.AwaitingViewer was false when info.AwaitingViewer was true")
 	}

@@ -42,8 +42,17 @@ func TestArgoSessionsActiveOwners(t *testing.T) {
 	run("run-alive", time.Now().Add(-time.Hour), &self)
 	run("run-starting", time.Now(), nil)
 	run("run-dead", time.Now().Add(-time.Hour), &dead)
+	launchHome, boundHome := t.TempDir(), t.TempDir()
+	m := model.Manifest{Version: 1, ID: store.NewID(), Created: time.Now(), CWD: dir, RootSessionID: "launch",
+		Profile: model.Profile{Engine: "codex", Command: "codex"}, NativeHome: launchHome}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "bound", Transcript: filepath.Join(boundHome, "sessions", "rollout-bound.jsonl")}); err != nil {
+		t.Fatal(err)
+	}
 	writeTaskFixture(t, TaskMeta{ID: "working", Engine: "codex", CLI: "codex", Autonomy: AutonomyFull, SessionID: "task-working", Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: self.ProcessStart, Created: time.Now()}, "p")
-	writeTaskFixture(t, TaskMeta{ID: "stale", Engine: "codex", CLI: "codex", Autonomy: AutonomyFull, SessionID: "task-stale", Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: "another-incarnation", Created: time.Now()}, "p")
+	writeTaskFixture(t, TaskMeta{ID: "stale", Engine: "codex", CLI: "codex-wrapper", NativeHome: filepath.Join(dir, ".codex"), HomeSource: "native-default", Autonomy: AutonomyFull, SessionID: "task-stale", Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: "another-incarnation", Created: time.Now()}, "p")
 	writeTaskFixture(t, TaskMeta{ID: "queued", Engine: "codex", CLI: "codex", Autonomy: AutonomyFull, SessionID: "task-queued", Workdir: dir, Status: TaskQueued, Created: time.Now()}, "p")
 	writeTaskFixture(t, TaskMeta{ID: "nosession", Engine: "codex", CLI: "codex", Autonomy: AutonomyFull, Workdir: dir, Status: TaskRunning, RunnerPID: os.Getpid(), RunnerStart: self.ProcessStart, Created: time.Now()}, "p")
 	before, _ := os.ReadFile(filepath.Join(dir, "state", "loom", "tasks", "stale", "meta.json"))
@@ -53,8 +62,14 @@ func TestArgoSessionsActiveOwners(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []ArgoSession{
-		{"claude", "run-alive", true}, {"claude", "run-starting", true}, {"claude", "run-dead", false},
-		{"codex", "task-working", true}, {"codex", "task-stale", false}, {"codex", "task-queued", false},
+		{Engine: "claude", ID: "run-alive", Active: true},
+		{Engine: "claude", ID: "run-starting", Active: true},
+		{Engine: "claude", ID: "run-dead"},
+		{Engine: "codex", ID: "launch", Active: true, Home: launchHome},
+		{Engine: "codex", ID: "bound", Active: true, Home: boundHome},
+		{Engine: "codex", ID: "task-working", Active: true, Home: filepath.Join(dir, ".codex")},
+		{Engine: "codex", ID: "task-stale"},
+		{Engine: "codex", ID: "task-queued", Home: filepath.Join(dir, ".codex")},
 	}
 	for _, w := range want {
 		if !slices.Contains(got, w) {
@@ -132,7 +147,7 @@ func TestBindManualSessionSkipsTitleAndUsage(t *testing.T) {
 	if !ok || s.ID != id || s.Transcript != path || s.Binding != "process-fd" || s.Title != "" || s.HasUsage {
 		t.Fatalf("bind = %+v %v", s, ok)
 	}
-	sw, ok := BindManualSessionWithManaged("codex", procs, "other-managed-session")
+	sw, ok := BindManualSessionWithManaged("codex", procs, ArgoSession{Engine: "claude", ID: "other-managed-session"})
 	if !ok || sw.ID != id || sw.Transcript != path || sw.Binding != "process-fd" || sw.Title != "" || sw.HasUsage {
 		t.Fatalf("bind with managed = %+v %v", sw, ok)
 	}

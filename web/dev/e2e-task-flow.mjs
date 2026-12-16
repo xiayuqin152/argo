@@ -180,6 +180,10 @@ const terminalList = () => api('GET', `/api/terminals?ws=${wsId}`);
 // Count the page's own requests by path.
 const countRequests = `(() => { if (window.__tfReq) return; window.__tfReq = []; const f = window.fetch; window.fetch = (u, o) => { window.__tfReq.push([(o?.method || 'GET').toUpperCase(), new URL(typeof u === 'string' ? u : u.url, location.href).pathname]); return f(u, o); }; })()`;
 const requests = (re) => ev(`(window.__tfReq || []).filter(([m, p]) => ${re}.test(m + ' ' + p)).length`);
+const openDirs = async () => {
+  await click(q('.sb-nav .sb-more'));
+  await click(byText('.menu [role=menuitem]', '选择工作目录'));
+};
 const dirRow = (k) => `document.querySelector('.dialog .directory-option[data-ctx=' + CSS.escape(${JSON.stringify(k)}) + ']')`;
 
 let wsId;
@@ -281,7 +285,7 @@ try {
   }
   ok(git(wt('d', 'wf-a'), 'rev-parse', 'HEAD') === newer.d, 'd 的 worktree 也基于 fetch 后的 origin/master');
   ok(await ev(`__loom.app.ws.focus.includes(${JSON.stringify(wt('d', 'wf-a'))})`), '新加的仓库进入当前工作区的关注列表');
-  await click(q('[aria-label="选择工作目录"]'));
+  await openDirs();
   await until(q('.dialog .directory-option[data-ctx]'), '工作目录选择器');
   ok(await ev(`!!${dirRow('root:' + wt('d', 'wf-a'))}`), '不用手动关注，侧栏/目录选择器里立刻有 d · wf-a');
   // FT39-01: hover and menu show the requirement; the link opens through the
@@ -309,7 +313,7 @@ try {
   await ev(`__loom.switchContext('root:' + ${JSON.stringify(wt('d', 'wf-a'))})`);
   ok(await ev(`__loom.app.ui.ctx !== 'task:wf-a'`), 'FT156-02 夹具：当前不在任务上下文');
   const tileTab = () => ev(`(() => { const c = __loom.app.ui.contexts['task:wf-a']; const t = c?.tabs.find((x) => x.tile); return t ? { id: t.id, n: JSON.stringify(t.tree).match(/"k":"terminal"/g).length, active: c.active === t.id, ctx: __loom.app.ui.ctx } : null; })()`);
-  await click(q('[aria-label="选择工作目录"]'));
+  await openDirs();
   await until(q('.dialog .directory-option[data-ctx]'), '工作目录选择器（平铺）');
   await ev(`${dirRow('task:wf-a')}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 200 }))`);
   await until(byText('.menu [role=menuitem]', '平铺这个任务的 Agent'), '任务右键有「平铺这个任务的 Agent」');
@@ -703,7 +707,7 @@ try {
   // row (W-04) keyed by the task.
   const rowMenu = async (key, item) => {
     while (await ev(`!!document.querySelector('.dialog .dlg-close')`)) { await ev(`document.querySelector('.dialog .dlg-close').click()`); await sleep(100); }
-    await click(q('[aria-label="选择工作目录"]'));
+    await openDirs();
     await until(dirRow(key), '目录选择器里有 ' + key);
     await ev(`${dirRow(key)}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 200 }))`);
     await until(byText('.menu [role=menuitem]', item), `${key} 右键有「${item}」`);

@@ -9,7 +9,6 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/control"
-	"loom/internal/paths"
 )
 
 // Automatic continuation (UT-02). A task started with --auto-continue N
@@ -68,10 +67,12 @@ func autoContinueReason(t TaskMeta) string {
 		return ""
 	}
 	switch {
-	case t.Status == TaskDone && taskOutcome(t) == OutcomeUnreported:
+	case t.Status == TaskDone && t.Report == nil && taskOutcome(t) == OutcomeUnreported:
 		return autoUnreported
-	case t.Status == TaskFailed && t.Gateway && pendingTaskQuestion(t) == nil:
-		return autoGateway
+	case t.Status == TaskFailed && t.Gateway && taskProtocolStop(t) == "":
+		if t.Report == nil || t.Report.verifiedDone() {
+			return autoGateway
+		}
 	}
 	return ""
 }
@@ -84,8 +85,23 @@ const autoStale = "runner 已退出，没有自动续跑"
 // pending while its runner can continue it or its persisted successor waits;
 // an error when the runner died without leaving a successor.
 func AutoState(t TaskMeta) (pending bool, autoErr string) {
+	return autoState(t, nil)
+}
+
+// AutoStateLookup shares the fallback scan between rows of a single task list.
+// Its zero value is ready to use.
+type AutoStateLookup struct {
+	byPrev map[string][]TaskMeta
+	err    error
+}
+
+func (lookup *AutoStateLookup) State(t TaskMeta) (pending bool, autoErr string) {
+	return autoState(t, lookup)
+}
+
+func autoState(t TaskMeta, lookup *AutoStateLookup) (pending bool, autoErr string) {
 	if t.AutoPending && t.Ended() && t.AutoError == "" {
-		next, err := automaticSuccessor(t)
+		next, err := findAutomaticSuccessor(t, lookup)
 		if err != nil {
 			return false, "读取自动续跑失败：" + err.Error()
 		}
@@ -121,21 +137,25 @@ func followAutoContinue(id string) (TaskMeta, error) {
 
 // continuationIdentity is the identity StartTaskSpec requires for any resume.
 func continuationIdentity(orig, next TaskMeta) bool {
-	return next.Profile == orig.Profile && next.CLI == orig.CLI && next.Engine == orig.Engine &&
-		next.SessionID == orig.SessionID && next.Autonomy == orig.Autonomy && paths.SameDir(next.NativeHome, orig.NativeHome) &&
+	return orig.sameProfile(next.Profile, next.CLI, next.Engine, next.ProfileAlias, next.NamedAlias) &&
+		next.SessionID == orig.SessionID && next.Autonomy == orig.Autonomy && SameSessionDir(next.NativeHome, orig.NativeHome) &&
 		next.Run == orig.Run && next.Role == orig.Role && slices.Equal(next.AddDirs, orig.AddDirs)
 }
 
 func isAutomaticSuccessor(orig, next TaskMeta) bool {
 	return orig.SessionID != "" && next.Prev == orig.ID && next.AutoReason != "" && next.Resume &&
-		continuationIdentity(orig, next) && next.Team == orig.Team && paths.SameDir(next.Workdir, orig.Workdir)
+		continuationIdentity(orig, next) && next.Team == orig.Team && SameSessionDir(next.Workdir, orig.Workdir)
+}
+
+func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
+	return findAutomaticSuccessor(t, nil)
 }
 
 // AutoNext is an index. The successor's persisted Prev and AutoReason remain
 // authoritative when its creator exits before publishing that index. No lock
 // is acquired here: callers holding the queue lock may read metadata, but must
 // never wait for the queue while holding an execution's metadata lock.
-func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
+func findAutomaticSuccessor(t TaskMeta, lookup *AutoStateLookup) (TaskMeta, error) {
 	if t.ID == "" || t.SessionID == "" || t.AutoNext == "" && t.AutoContinue <= 0 {
 		return TaskMeta{}, nil
 	}
@@ -148,7 +168,7 @@ func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
 			return TaskMeta{}, err
 		}
 	}
-	tasks, err := ListTasks()
+	tasks, err := lookup.candidates(t.ID)
 	if err != nil {
 		return TaskMeta{}, err
 	}
@@ -162,6 +182,27 @@ func automaticSuccessor(t TaskMeta) (TaskMeta, error) {
 		}
 	}
 	return found, nil
+}
+
+func (lookup *AutoStateLookup) candidates(prev string) ([]TaskMeta, error) {
+	if lookup == nil {
+		return ListTasks()
+	}
+	if lookup.byPrev == nil && lookup.err == nil {
+		// A successor can be outside the list's recent window. Keep the full
+		// strict read, but group candidates once instead of sorting the table.
+		tasks, _, err := scanTaskRecords(false, taskScanStrict)
+		lookup.err = err
+		if err == nil {
+			lookup.byPrev = make(map[string][]TaskMeta)
+			for _, next := range tasks {
+				if next.Prev != "" && next.Resume && next.AutoReason != "" {
+					lookup.byPrev[next.Prev] = append(lookup.byPrev[next.Prev], next)
+				}
+			}
+		}
+	}
+	return lookup.byPrev[prev], lookup.err
 }
 
 func autoContinuePrompt(t TaskMeta, reason string) string {
@@ -225,11 +266,12 @@ func startAutoContinue(t TaskMeta, reason string) (TaskMeta, error) {
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	if _, err := recordedTaskProfile(t); err != nil {
+	p, err := t.ResolveProfile()
+	if err != nil {
 		return TaskMeta{}, err
 	}
 	spec := TaskSpec{
-		CLI: t.Profile, Role: t.Role, Model: t.Model, Autonomy: t.Autonomy, Name: t.Name, Workdir: t.Workdir,
+		CLI: p.Name, Role: t.Role, Model: t.Model, Autonomy: t.Autonomy, Name: t.Name, Workdir: t.Workdir,
 		Prompt: autoContinuePrompt(t, reason), Run: t.Run, Prev: t.ID, SessionID: t.SessionID, Resume: true, Origin: t.Origin,
 		TaskID: firstNonEmpty(t.TaskID, t.ID), NativeHome: t.NativeHome, HomeSource: t.HomeSource,
 		ReuseWorktree: t.Worktree, AddDirs: t.AddDirs, Team: t.Team, Priority: firstNonEmpty(t.Priority, "normal"), Check: t.CheckSpec, ForceShared: t.ForceShared,

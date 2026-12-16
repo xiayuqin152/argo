@@ -168,6 +168,8 @@ func TestRoleTable(t *testing.T) {
 	}
 }
 
+const wantReadonlyDenied = "Agent,Task,Edit,MultiEdit,Write,NotebookEdit"
+
 func TestAutonomyArgs(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -189,8 +191,8 @@ func TestAutonomyArgs(t *testing.T) {
 	}
 	got, err := AutonomyArgs("claude", AutonomyReadonly, false)
 	// BG78-01: readonly has no sub-agents either, so any task may start one.
-	if err != nil || len(got) != 6 || got[4] != "--disallowedTools" || got[5] != "Agent,Task" {
-		t.Fatalf("claude readonly sub-agents: %q %v", got, err)
+	if err != nil || len(got) != 6 || got[4] != "--disallowedTools" || got[5] != wantReadonlyDenied {
+		t.Fatalf("claude readonly denied tools: %q %v", got, err)
 	}
 	if got[1] != "dontAsk" || got[2] != "--allowedTools" || !strings.Contains(got[3], "Read,") || !strings.Contains(got[3], "Bash(git diff:*)") || slices.ContainsFunc(strings.Split(got[3], ","), func(tool string) bool {
 		return tool == "Edit" || tool == "Write" || tool == "Bash" || tool == "MultiEdit"
@@ -310,6 +312,12 @@ func TestRoleTaskOnClaudeReportsAndResumes(t *testing.T) {
 	if i := slices.Index(args, "--resume"); i < 0 || args[i+1] != done.SessionID || slices.Contains(args, "--session-id") || !slices.Contains(args, "dontAsk") {
 		t.Fatalf("send args: %q", args)
 	}
+	for round := range 2 {
+		got := argList(t, rec, round)
+		if i := slices.Index(got, "--disallowedTools"); i < 0 || i+1 == len(got) || got[i+1] != wantReadonlyDenied {
+			t.Errorf("readonly round %d missing explicit write and delegation denies: %q", round, got)
+		}
+	}
 	if stdin := recorded(t, rec, "stdin", 1); !strings.Contains(stdin, "追加指令") || !strings.Contains(stdin, "修一下 go vet 的问题") || strings.Contains(stdin, "审一下") || !strings.Contains(stdin, "完成要求") {
 		t.Fatalf("send stdin: %s", stdin)
 	}
@@ -325,11 +333,58 @@ func TestRoleTaskOnClaudeReportsAndResumes(t *testing.T) {
 	}
 }
 
+func TestReadonlyRoleRefusesInheritedWriteTools(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	rec := filepath.Join(dir, "rec")
+	fakeCLI(t, filepath.Join(dir, "claude"), rec, jsonLines(t, claudeStream(reportBlock, false)...), "", "", 0)
+	writeRoles(t, []Role{{Name: "reviewer", CLI: "Claude Code", Autonomy: AutonomyReadonly}})
+	runner := testRunner(t, dir)
+	spec := TaskSpec{Role: "reviewer", Workdir: t.TempDir(), Prompt: "review"}
+	done := tasker{t}.await(StartTaskSpec(spec, runner))
+	if done.Status != TaskDone {
+		t.Fatalf("clean role: %+v", done)
+	}
+	// A runner still injects the selected home after its own environment
+	// changes. Check that home even if today's default is clean.
+	if err := os.MkdirAll(done.NativeHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(done.NativeHome, "settings.json"), []byte(`{"permissions":{"allow":["NotebookEdit"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	if _, err := recordedTaskProfile(done); !errors.Is(err, ErrNotReadonly) {
+		t.Fatalf("runner missed recorded home: %v", err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", done.NativeHome)
+	if _, err := SendTask(done.ID, "review again", runner); !errors.Is(err, ErrNotReadonly) {
+		t.Fatalf("resume with inherited writes: %v", err)
+	}
+	if _, err := StartTaskSpec(spec, runner); !errors.Is(err, ErrNotReadonly) {
+		t.Fatalf("start with inherited writes: %v", err)
+	}
+	if tasks, err := ListTasks(); err != nil || len(tasks) != 1 || tasks[0].ID != done.ID {
+		t.Fatalf("unexpected tasks after refusal: %+v, %v", tasks, err)
+	}
+}
+
 func TestCodexTaskResumesItsThread(t *testing.T) {
 	if isolate(t) {
 		return
 	}
 	dir := taskTestEnvironment(t)
+	state, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateLink := filepath.Join(dir, "linked-state")
+	if err := os.Symlink(state, stateLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", stateLink)
 	rec := filepath.Join(dir, "rec")
 	fakeCLI(t, filepath.Join(dir, "codex"), rec, jsonLines(t,
 		object{"type": "thread.started", "thread_id": "th-42"},
@@ -356,8 +411,16 @@ func TestCodexTaskResumesItsThread(t *testing.T) {
 	}
 	sent := tasker{t}.await(SendTask(done.ID, "再补个测试", runner))
 	args = argList(t, rec, 1)
-	if sent.SessionID != "th-42" || !slices.Equal(args[:2], []string{"exec", "resume"}) || !slices.Contains(args, `sandbox_mode="workspace-write"`) || slices.Contains(args, "--sandbox") || slices.Contains(args, "-C") || args[len(args)-2] != "th-42" || args[len(args)-1] != "-" {
+	if sent.Status != TaskDone || sent.SessionID != "th-42" || !slices.Equal(args[:2], []string{"exec", "resume"}) || !slices.Contains(args, `sandbox_mode="workspace-write"`) || slices.Contains(args, "--sandbox") || slices.Contains(args, "-C") || args[len(args)-2] != "th-42" || args[len(args)-1] != "-" {
 		t.Fatalf("codex resume: %+v %q", sent, args)
+	}
+	for i, task := range []TaskMeta{done, sent} {
+		args := argList(t, rec, i)
+		o := slices.Index(args, "-o")
+		want := filepath.Join(state, "loom", "tasks", task.ID, "output.md")
+		if o < 0 || o+1 >= len(args) || args[o+1] != want {
+			t.Errorf("codex round %d: want -o %q, got %q", i+1, want, args)
+		}
 	}
 }
 

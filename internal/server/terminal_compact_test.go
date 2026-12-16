@@ -249,7 +249,7 @@ func TestTerminalCompactRechecksBeforePaste(t *testing.T) {
 				defer func() { resumeScreen = saved }()
 				first := true
 				resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
-					sc, err := saved(s, id)
+					sc, err := s.PTY.Screen(id)
 					if first {
 						first = false
 						if mode == "working" {
@@ -392,7 +392,7 @@ func TestTerminalCompactGuardWording(t *testing.T) {
 	// Both empty-composer checks pass, then a dialog opens immediately before
 	// the paste (the screen the shared guard reads last).
 	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
-		sc, err := saved(s, id)
+		sc, err := s.PTY.Screen(id)
 		first++
 		if first <= 2 {
 			return sc, err

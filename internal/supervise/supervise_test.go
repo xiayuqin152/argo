@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,14 +17,19 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/install"
 	"loom/internal/logrotate"
+	"loom/internal/statefile"
+	"loom/internal/statefile/statefiletest"
 )
 
 // TestHelperServe is the fake serve: the supervisor runs this test binary.
 // FAKE_PLAN lists what each start does (by start number, the last entry
 // repeats): ok (answer health until SIGTERM), panic (answer health, then
 // panic), late (answer health, panic after 1.5 s), upgrade (answer
-// health, then hand over FAKE_UPGRADE_EXE), killed / term (answer health,
+// health, then hand over FAKE_UPGRADE_EXE), staged (wait for the test to
+// publish upgrade.json), drain / drain-upgrade (withdraw
+// health before exiting cleanly or handing over), killed / term (answer health,
 // then SIGKILL / SIGTERM itself), silent (never answer), fail (exit 1 at
 // once). Each start appends the path it was run as to FAKE_DIR/exes. A
 // panic with FAKE_WRITE set first writes state there as a new loomd would.
@@ -48,7 +51,7 @@ func TestHelperServe(t *testing.T) {
 	steps := strings.Split(plan, ",")
 	step := steps[min(n, len(steps))-1]
 	fmt.Printf("fake serve %d start %d: %s\n", os.Getpid(), n, step)
-	if os.Getenv(EnvSupervised) == "" {
+	if os.Getenv(EnvSupervised) == "" || os.Getenv(EnvStageUpdate) != os.Getenv(EnvSupervised) {
 		fmt.Println("not supervised")
 		os.Exit(9)
 	}
@@ -59,23 +62,30 @@ func TestHelperServe(t *testing.T) {
 	case "silent":
 		select {}
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("FAKE_PORT"))
-	if err != nil {
-		fmt.Println("listen:", err)
-		os.Exit(1)
-	}
-	// panic and upgrade happen only after a health check was answered.
-	hit := make(chan struct{})
-	var once sync.Once
-	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, os.Getpid())
-		once.Do(func() { close(hit) })
-	}))
-	switch step {
-	case "panic", "late", "upgrade", "killed", "term":
-		<-hit
+	// Options.Health and this process exchange per-PID files so a test can
+	// withdraw readiness while leaving the very same child running.
+	ready := probeReadyFile(dir, os.Getpid())
+	if err := os.WriteFile(ready, nil, 0600); err != nil {
+		t.Fatal(err)
 	}
 	switch step {
+	case "panic", "late", "upgrade", "staged", "drain", "drain-upgrade", "killed", "term":
+		wait := ready + ".checked"
+		if step == "staged" {
+			wait = UpgradeFile(os.Getenv("FAKE_STATE"))
+		}
+		for {
+			if _, err := os.Stat(wait); err == nil {
+				break
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	switch step {
+	case "staged":
+		os.Exit(ExitUpgrade)
 	case "panic":
 		if w := os.Getenv("FAKE_WRITE"); w != "" {
 			os.MkdirAll(filepath.Join(w, "new"), 0700)
@@ -96,9 +106,16 @@ func TestHelperServe(t *testing.T) {
 	case "late":
 		time.Sleep(1500 * time.Millisecond)
 		panic("fake serve late boom")
+	case "drain", "drain-upgrade":
+		if err := os.Remove(ready); err != nil {
+			t.Fatal(err)
+		}
+		fallthrough
 	case "upgrade":
 		time.Sleep(300 * time.Millisecond)
-		ln.Close()
+		if step == "drain" {
+			os.Exit(0)
+		}
 		if err := WriteUpgrade(os.Getenv("FAKE_STATE"), Upgrade{Exe: os.Getenv("FAKE_UPGRADE_EXE"), Confirm: os.Getenv("FAKE_UPGRADE_CONFIRM")}); err != nil {
 			fmt.Println(err)
 			os.Exit(1)
@@ -112,8 +129,6 @@ type fixture struct {
 	t      *testing.T
 	dir    string
 	state  string
-	port   int
-	log    *logrotate.Writer
 	o      Options
 	cancel context.CancelFunc
 	done   chan error
@@ -123,114 +138,46 @@ type fixture struct {
 	reports  []Status
 }
 
-const (
-	testPortLow  = 2000
-	testPortHigh = 9900
-	testPortStep = 200
-)
-
-var (
-	testPortDir  = filepath.Join(os.TempDir(), "loom-test-ports-"+strconv.Itoa(os.Getuid()))
-	testPortOnce sync.Once
-	testPortLo   int
-	testPortNext atomic.Int32
-	testPortErr  string
-	testPortFile *os.File // holds this process's chunk flock for its lifetime
-)
-
-// reserveTestPorts takes one disjoint port chunk for this process, using the
-// same files as cmd/loomd's helper so the packages never share a chunk.
-func reserveTestPorts() {
-	if err := os.MkdirAll(testPortDir, 0700); err != nil {
-		testPortErr = err.Error()
-		return
-	}
-	for lo := testPortLow; lo+testPortStep <= testPortHigh; lo += testPortStep {
-		file, err := os.OpenFile(filepath.Join(testPortDir, "chunk-"+strconv.Itoa(lo)), os.O_CREATE|os.O_RDWR, 0600)
-		if err != nil {
-			testPortErr = err.Error()
-			return
-		}
-		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			file.Close()
-			continue
-		}
-		testPortFile = file
-		testPortLo = lo
-		return
-	}
-	testPortErr = "没有可用的测试端口段"
+func probeReadyFile(dir string, pid int) string {
+	return filepath.Join(dir, "health-"+strconv.Itoa(pid))
 }
 
-// freePort is a port from this process's reserved chunk, not a kernel :0 port.
-// A :0 port is in the ephemeral range, so another test process can be handed
-// the same port between this call and the fake serve's later bind; the chunk
-// is below that range, where :0 never allocates.
-func freePort(t *testing.T) int {
+func openTestLog(t *testing.T, dir string) *logrotate.Writer {
 	t.Helper()
-	testPortOnce.Do(reserveTestPorts)
-	if testPortErr != "" {
-		t.Fatal(testPortErr)
-	}
-	for i := 0; i < testPortStep; i++ {
-		port := testPortLo + int(testPortNext.Add(1))%testPortStep
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		return port
-	}
-	t.Fatalf("没有可用的测试端口（%d-%d）", testPortLo, testPortLo+testPortStep)
-	return 0
-}
-
-// The fake serve binds its port only after the supervisor has started it, so
-// the port must never come from the kernel's ephemeral allocator.
-func TestFreePortIsOutsideTheEphemeralRange(t *testing.T) {
-	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
-	if err != nil {
-		t.Skipf("no kernel port range: %v", err)
-	}
-	fields := strings.Fields(string(b))
-	if len(fields) != 2 {
-		t.Skipf("unexpected port range %q", b)
-	}
-	lo, err1 := strconv.Atoi(fields[0])
-	hi, err2 := strconv.Atoi(fields[1])
-	if err1 != nil || err2 != nil {
-		t.Skipf("unexpected port range %q", b)
-	}
-	port := freePort(t)
-	if port >= lo && port <= hi {
-		t.Fatalf("fixture port %d is in the kernel ephemeral range %d-%d; another listener can take it before the fake serve binds", port, lo, hi)
-	}
-}
-
-func newFixture(t *testing.T, plan string, extra ...string) *fixture {
-	dir := t.TempDir()
-	f := &fixture{t: t, dir: dir, state: filepath.Join(dir, "state"), port: freePort(t)}
 	log, err := logrotate.Open(filepath.Join(dir, "loomd.log"), logrotate.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { log.Close() })
-	f.log = log
-	env := append(os.Environ(), "FAKE_PLAN="+plan, "FAKE_DIR="+dir, "FAKE_PORT="+strconv.Itoa(f.port), "FAKE_STATE="+f.state)
+	return log
+}
+
+func newRecordingSupervisor(t *testing.T) *supervisor {
+	t.Helper()
+	dir := t.TempDir()
+	return &supervisor{o: Options{StateDir: dir, Log: openTestLog(t, dir)}}
+}
+
+func newFixture(t *testing.T, plan string, extra ...string) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	f := &fixture{t: t, dir: dir, state: filepath.Join(dir, "state")}
+	env := append(os.Environ(), "FAKE_PLAN="+plan, "FAKE_DIR="+dir, "FAKE_STATE="+f.state)
 	f.o = Options{
 		Exe:      os.Args[0],
 		Args:     []string{"-test.run=^TestHelperServe$"},
 		Env:      append(env, extra...),
 		StateDir: f.state,
-		Log:      log,
-		Health: func(ctx context.Context) error {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", f.port), nil)
-			resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
-			if err != nil {
+		Log:      openTestLog(t, dir),
+		Health: func(_ context.Context, pid int) error {
+			if !alive(pid) {
+				return errors.New("fake serve is not running")
+			}
+			ready := probeReadyFile(dir, pid)
+			if _, err := os.Stat(ready); err != nil {
 				return err
 			}
-			resp.Body.Close()
-			return nil
+			return os.WriteFile(ready+".checked", nil, 0600)
 		},
 		Report: func(_ context.Context, s Status) error {
 			f.mu.Lock()
@@ -262,20 +209,21 @@ func (f *fixture) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel, f.done = cancel, make(chan error, 1)
 	go func() { f.done <- Run(ctx, f.o) }()
-	f.t.Cleanup(f.stop)
+	f.t.Cleanup(func() { f.stop() })
 }
 
-func (f *fixture) stop() {
+func (f *fixture) stop() (err error) {
 	if f.cancel == nil {
-		return
+		return nil
 	}
 	f.cancel()
 	select {
-	case <-f.done:
+	case err = <-f.done:
 	case <-time.After(10 * time.Second):
 		f.t.Error("supervisor did not stop")
 	}
 	f.cancel = nil
+	return err
 }
 
 func (f *fixture) starts() []int {
@@ -338,27 +286,31 @@ func alive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
 
 // sleeper stands in for ptyd: a separate process the supervisor must
 // never stop.
-func sleeper(t *testing.T) *exec.Cmd {
+func sleeper(t *testing.T) (*os.Process, <-chan struct{}) {
+	t.Helper()
 	cmd := exec.Command("sleep", "60")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	return cmd
+	exited := make(chan struct{})
+	go func() {
+		cmd.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() { cmd.Process.Kill(); <-exited })
+	return cmd.Process, exited
 }
 
 func TestPanicRestartsAndPTYDIsLeftAlone(t *testing.T) {
 	f := newFixture(t, "panic,ok")
-	ptyd := sleeper(t)
-	exited := make(chan struct{})
-	go func() { ptyd.Process.Wait(); close(exited) }()
+	ptyd, exited := sleeper(t)
 	f.o.PTYDPing = func() (int, error) {
 		select {
 		case <-exited:
 			return 0, errors.New("no ptyd")
 		default:
-			return ptyd.Process.Pid, nil
+			return ptyd.Pid, nil
 		}
 	}
 	f.start()
@@ -370,7 +322,7 @@ func TestPanicRestartsAndPTYDIsLeftAlone(t *testing.T) {
 		t.Fatalf("crash record: %+v", ev)
 	}
 	// ptyd ran through the crash and the restart; no alert for it.
-	if !alive(ptyd.Process.Pid) {
+	if !alive(ptyd.Pid) {
 		t.Fatal("ptyd stand-in died")
 	}
 	// The crash reaches the Mac once serve answers again.
@@ -380,7 +332,7 @@ func TestPanicRestartsAndPTYDIsLeftAlone(t *testing.T) {
 		return len(f.notified) == 1 && f.notified[0].Kind == KindCrash && len(f.reports) > 0
 	})
 	// ptyd going away is its own alert; serve keeps running.
-	ptyd.Process.Kill()
+	ptyd.Kill()
 	f.waitFor("ptyd alert", 5*time.Second, func() bool {
 		k := kinds(f.events(t))
 		return len(k) == 2 && k[1] == KindPTYDExit
@@ -488,9 +440,43 @@ func testUpgradeRollback(t *testing.T, script string, within time.Duration) {
 	// IN-06: the failed binary is remembered by content, with the reason.
 	body, _ := os.ReadFile(bad)
 	sum := sha256.Sum256(body)
-	rb := ReadRolledBack(f.state)
+	rb := mustReadRollbacks(t, f.state)
 	if len(rb) != 1 || rb[0].SHA256 != hex.EncodeToString(sum[:]) || rb[0].Exe != bad || rb[0].Reason == "" {
 		t.Fatalf("rolled-back record %+v", rb)
+	}
+}
+
+func TestUpgradeRecordsLeaveExistingTempNamesAlone(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "argo")
+	if err := os.WriteFile(exe, []byte("previous"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{UpgradeFile(dir), RolledBackFile(dir)} {
+		if err := os.Symlink(exe, path+".tmp"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := WriteUpgrade(dir, Upgrade{Exe: exe}); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := takeUpgrade(dir); err != nil || u.Exe != exe {
+		t.Fatalf("handover: %+v, %v", u, err)
+	}
+	if err := recordRolledBack(dir, exe, "failed"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(exe); err != nil || string(b) != "previous" {
+		t.Fatalf("record write changed the binary: %q, %v", b, err)
+	}
+	if err := os.Mkdir(UpgradeFile(dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteUpgrade(dir, Upgrade{Exe: exe}); err == nil {
+		t.Fatal("upgrade record failure ignored")
+	}
+	if leftovers, err := filepath.Glob(filepath.Join(dir, ".upgrade.json.tmp-*")); err != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary files after write failure: %v, %v", leftovers, err)
 	}
 }
 
@@ -510,21 +496,21 @@ func TestRolledBackRecordIsBoundedAndClearable(t *testing.T) {
 	if err := recordRolledBack(state, first, "没有在时限内通过健康检查"); err != nil {
 		t.Fatal(err)
 	}
-	if rb := ReadRolledBack(state); len(rb) != 1 || rb[0].Reason != "没有在时限内通过健康检查" {
+	if rb := mustReadRollbacks(t, state); len(rb) != 1 || rb[0].Reason != "没有在时限内通过健康检查" {
 		t.Fatalf("same sha twice: %+v", rb)
 	}
 	for i := 1; i <= MaxRolledBack; i++ {
 		recordRolledBack(state, write(i), "退出")
 	}
-	rb := ReadRolledBack(state)
+	rb := mustReadRollbacks(t, state)
 	if len(rb) != MaxRolledBack || rb[0].Exe != filepath.Join(dir, "Argo-1") {
 		t.Fatalf("bounded list: %d, oldest %s", len(rb), rb[0].Exe)
 	}
 	if info, err := os.Stat(RolledBackFile(state)); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("mode %v %v", info, err)
 	}
-	if err := ClearRolledBack(state); err != nil || ReadRolledBack(state) != nil {
-		t.Fatalf("clear: %v %+v", err, ReadRolledBack(state))
+	if err := ClearRolledBack(state); err != nil || mustReadRollbacks(t, state) != nil {
+		t.Fatalf("clear: %v %+v", err, mustReadRollbacks(t, state))
 	}
 	if err := ClearRolledBack(state); err != nil {
 		t.Fatalf("clear twice: %v", err)
@@ -536,10 +522,289 @@ func TestUpgradeToCrashingBinaryRollsBack(t *testing.T) {
 	testUpgradeRollback(t, `echo "new argo: bad config" >&2; exit 1`, 0)
 }
 
+// A clean exit before the first health check still fails startup.
+func TestUpgradeCleanExitBeforeHealthRollsBack(t *testing.T) {
+	testUpgradeRollback(t, "exit 0", 0)
+}
+
+// Stage C while A is healthy. The helper exits 75 once the handover is ready.
+func (f *fixture) stageUpgrade(l install.Layout, body string) string {
+	t := f.t
+	t.Helper()
+	f.o.Link = l.Link
+	f.start()
+	f.waitFor("A ready", 5*time.Second, func() bool { return f.up(1) })
+	src := filepath.Join(f.dir, "C")
+	if err := os.WriteFile(src, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	p := &PendingUpdate{PID: f.starts()[0], Version: "C", SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(body)))}
+	dir, err := l.StageChecked(src, p.Version, p.SHA256, func(string) error {
+		var err error
+		p.Link, err = l.LinkIdentity()
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := filepath.Join(dir, "argo")
+	if err := WriteUpgrade(f.state, Upgrade{Exe: c, Previous: f.o.Exe, Pending: p}); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// A is running while the installation names B. A plain B moves at publication.
+func newStagedFixture(t *testing.T, plain bool) (*fixture, install.Layout, string) {
+	t.Helper()
+	f := newFixture(t, "staged,ok")
+	t.Setenv("XDG_DATA_HOME", f.dir)
+	l, err := install.DefaultLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Link = filepath.Join(f.dir, "argo")
+	if plain {
+		writeScript(t, l.Link, "exit 0")
+		sha, err := install.FileSHA(l.Link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, l, filepath.Join(l.Base, "previous-"+sha[:8], "argo")
+	}
+	b := filepath.Join(f.dir, "B")
+	writeScript(t, b, "exit 0")
+	if err := os.Symlink(b, l.Link); err != nil {
+		t.Fatal(err)
+	}
+	return f, l, b
+}
+
+// If C cannot even exec, restart A. Only the original, usable B can be relinked.
+func TestStagedRollback(t *testing.T) {
+	chmod := func(path string) error { return os.Chmod(path, 0600) }
+	replace := func(path string) error {
+		// Preserve the bytes, size and mtime to isolate the inode check.
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		tmp := path + ".new"
+		if err := os.WriteFile(tmp, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			return err
+		}
+		if err := os.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after func(string) error
+		plain         bool
+		reason        string
+	}{
+		{name: "intact"},
+		{name: "plain", plain: true},
+		{name: "chmod before", before: chmod, reason: "不可执行"},
+		{name: "replace before", before: replace, reason: "安装已改变"},
+		{name: "chmod after", after: chmod, reason: "不可执行"},
+		{name: "replace after", after: replace, reason: "已不是升级前的程序"},
+		{name: "replace plain", after: replace, plain: true, reason: "已不是升级前的程序"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, l, b := newStagedFixture(t, tc.plain)
+			if tc.before != nil {
+				f.o.Preflight = func(string, string) error { return tc.before(b) }
+			}
+			f.o.BeforeRollback = func(prev string, _ os.FileInfo) (string, error) {
+				if prev != f.o.Exe {
+					return "", fmt.Errorf("state rollback used %s instead of A", prev)
+				}
+				if tc.after != nil {
+					return "", tc.after(b)
+				}
+				return "", nil
+			}
+			c := f.stageUpgrade(l, "bad executable format")
+			f.waitFor("A restarted", 5*time.Second, func() bool { return f.up(2) })
+			ev := f.events(t)
+			want, wantEvents := b, "upgrade,rollback"
+			if tc.before != nil {
+				wantEvents = KindUpgradeRefused
+			} else if tc.after != nil {
+				want = c
+			}
+			if got := strings.Join(kinds(ev), ","); got != wantEvents {
+				t.Fatalf("events %s, want %s: %+v", got, wantEvents, ev)
+			}
+			msg := ev[len(ev)-1].Message
+			if !strings.Contains(msg, tc.reason) {
+				t.Errorf("missing %q in %q", tc.reason, msg)
+			}
+			if tc.before == nil && (!strings.Contains(msg, "无法启动") || !strings.Contains(msg, "已回滚到 "+f.o.Exe) ||
+				strings.Contains(msg, "切回 "+l.Link+" 失败") != (tc.after != nil)) {
+				t.Errorf("wrong rollback event: %s", msg)
+			}
+			if target, err := os.Readlink(l.Link); err != nil || target != want {
+				t.Errorf("unsafe rollback link: got %q, want %q, err=%v", target, want, err)
+			}
+		})
+	}
+}
+
+var rollbackConfig = statefile.Register(statefile.Kind{
+	Name: "rollback-test", Label: "test config", Class: "test", Root: statefile.ConfigRoot,
+	Glob: "config.json", Current: 9, Legacy: 3, Text: statefile.NoText,
+})
+
+// C migrates the config immediately and saves one more file on TERM. A
+// stop before readiness must leave the installation B usable, without a
+// restart of A or a failure record for C.
+func TestCancelStagedRollback(t *testing.T) {
+	const original, migrated = `{"version":3}`, `{"version":9}`
+	for _, name := range []string{"intact", "chmod", "probe failed", "superseded", "healthy"} {
+		t.Run(name, func(t *testing.T) {
+			f, l, b := newStagedFixture(t, false)
+			d := statefile.Dirs{Config: filepath.Join(f.dir, "config"), State: filepath.Dir(f.state)}
+			config := filepath.Join(d.Config, rollbackConfig.Glob)
+			statefiletest.Write(t, config, []byte(original))
+			statefiletest.Write(t, filepath.Join(d.Config, "untouched"), []byte("old"))
+			if _, err := statefile.TakeSnapshot(d, statefile.ReasonPreUpgrade, "A", false); err != nil {
+				t.Fatal(err)
+			}
+			f.o.Backup = map[string]string{"config": d.Config}
+			prepare := name == "intact" || name == "probe failed"
+			f.o.BeforeRollback = func(prev string, image os.FileInfo) (string, error) {
+				if !prepare {
+					t.Errorf("unexpected state restore for %s", prev)
+				}
+				if prev != b || CheckRollbackBinary(prev, image) != nil {
+					return "", fmt.Errorf("preparing %s, want %s", prev, b)
+				}
+				if name == "probe failed" {
+					return "", errors.New("probe failed")
+				}
+				_, failed, err := statefile.PutBack(d, nil)
+				if len(failed) != 0 {
+					t.Errorf("put back: %v", failed)
+				}
+				return "", err
+			}
+			marker := "starting"
+			if name == "healthy" {
+				marker = "health-$$"
+			}
+			// Both writes retain the original mtime.
+			c := f.stageUpgrade(l, `#!/bin/sh
+set -e
+cd "$FAKE_DIR/config"
+touch -r config.json ../stamp
+printf '%s' '`+migrated+`' > config.json
+touch -r ../stamp config.json
+trap 'cp -p config.json new; exit 0' TERM
+: > "../`+marker+`"
+while :; do sleep 0.02; done
+`)
+			f.waitFor("C started", 5*time.Second, func() bool {
+				if name == "healthy" {
+					return len(f.events(t)) == 2
+				}
+				_, err := os.Stat(filepath.Join(f.dir, "starting"))
+				return err == nil
+			})
+			want, wantState, reason := b, migrated, ""
+			switch name {
+			case "intact":
+				wantState = original
+			case "chmod":
+				if err := os.Chmod(b, 0600); err != nil {
+					t.Fatal(err)
+				}
+				want, reason = c, "不可执行"
+			case "probe failed":
+				want, reason = c, "probe failed"
+			case "superseded":
+				want = filepath.Join(f.dir, "later")
+				writeScript(t, want, "exit 0")
+				if _, err := l.Switch(want); err != nil {
+					t.Fatal(err)
+				}
+			case "healthy":
+				want = c
+			}
+			err := f.stop()
+			if reason != "" {
+				if err == nil || !strings.Contains(err.Error(), "取消升级时恢复链接失败") || !strings.Contains(err.Error(), reason) {
+					t.Errorf("cancel: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if target, err := os.Readlink(l.Link); err != nil || target != want {
+				t.Errorf("link after cancel: got %q, want %q, err=%v", target, want, err)
+			}
+			if got := string(statefiletest.Read(t, config)); got != wantState {
+				t.Errorf("config = %s, want %s", got, wantState)
+			}
+			if len(mustReadRollbacks(t, f.state)) != 0 || len(f.starts()) != 1 {
+				t.Error("stop counted as a failed upgrade or restarted A")
+			}
+			files, err := filepath.Glob(filepath.Join(f.state, "rollback-backups", "*", "config", "*"))
+			if !prepare {
+				if err != nil || len(files) != 0 {
+					t.Errorf("unexpected rollback backup: %v, %v", files, err)
+				}
+				return
+			}
+			if err != nil || len(files) != 2 || filepath.Base(files[0]) != rollbackConfig.Glob || filepath.Base(files[1]) != "new" {
+				t.Fatalf("unexpected rollback backup: %v, %v", files, err)
+			}
+			for _, file := range files {
+				if got := string(statefiletest.Read(t, file)); got != migrated {
+					t.Errorf("backup %s = %s, want %s", file, got, migrated)
+				}
+			}
+		})
+	}
+}
+
 // A new binary that runs but never answers is rolled back after
 // UpgradeGrace (30 s in loomd; 2 s here).
 func TestUpgradeToSilentBinaryRollsBackAfterGrace(t *testing.T) {
 	testUpgradeRollback(t, `exec sleep 60`, 2*time.Second)
+}
+
+// The final Wait can still deliver a valid handover after TERM.
+func TestUpgradeExitWhileStopping(t *testing.T) {
+	candidate := filepath.Join(t.TempDir(), "candidate")
+	writeScript(t, candidate, `trap 'exit 75' TERM
+printf '{"exe":"%s"}' "$NEXT" > "$FAKE_STATE/upgrade.json"
+sleep 1
+exit 1`)
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+candidate, "NEXT="+os.Args[0])
+	f.o.UpgradeGrace = 400 * time.Millisecond
+	f.start()
+	f.waitFor("handover on TERM", 5*time.Second, func() bool { return f.up(2) })
+	if got := strings.Join(kinds(f.events(t)), ","); got != "upgrade,upgrade,upgraded" || len(mustReadRollbacks(t, f.state)) != 0 {
+		t.Fatalf("handover lost during stop: %s", got)
+	}
+}
+
+func TestStopInBackoffDiscardsAbandonedUpgrade(t *testing.T) {
+	f := newFixture(t, "fail")
+	f.o.Exe = filepath.Join(f.dir, "serve")
+	writeScript(t, f.o.Exe, `echo '{}' > "$FAKE_STATE/upgrade.json"; exit 1`)
+	f.o.BackoffMin = time.Minute
+	f.start()
+	f.waitFor("backoff", 5*time.Second, func() bool {
+		ev := f.events(t)
+		return len(ev) == 1 && ev[0].Kind == KindCrash
+	})
+	f.stop()
+	if _, err := os.Stat(UpgradeFile(f.state)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned handover survived stop: %v", err)
+	}
 }
 
 // A new binary that passes its health check but keeps crashing inside
@@ -557,6 +822,8 @@ func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
 		{"one crash", "upgrade,panic,ok", 0, "old,new,new", "upgrade,upgraded,crash", ""},
 		{"crashes after the watch", "upgrade,late,late,ok", 500 * time.Millisecond, "old,new,new,new", "upgrade,upgraded,crash,crash", ""},
 		{"upgrade again", "upgrade,upgrade,ok", 0, "old,new,new", "upgrade,upgraded,upgrade,upgraded", ""},
+		{"draining upgrade", "upgrade,drain-upgrade,ok", 0, "old,new,new", "upgrade,upgraded,upgrade,upgraded", ""},
+		{"draining stop", "upgrade,drain,ok", 0, "old,new,new", "upgrade,upgraded,crash", ""},
 		// The OOM killer, pkill or a stop: not the new binary's fault.
 		{"external kills", "upgrade,killed,term,ok", 0, "old,new,new,new", "upgrade,upgraded,crash,crash", ""},
 		// After an outside kill, a restart that is slow to answer counts once
@@ -579,8 +846,8 @@ func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
 			if c.watch > 0 {
 				f.o.UpgradeWatch = c.watch
 			}
-			ptyd := sleeper(t)
-			f.o.PTYDPing = func() (int, error) { return ptyd.Process.Pid, nil }
+			ptyd, _ := sleeper(t)
+			f.o.PTYDPing = func() (int, error) { return ptyd.Pid, nil }
 			want := strings.Split(c.exes, ",")
 			f.start()
 			f.waitFor("the last start up", 20*time.Second, func() bool { return f.up(len(want)) })
@@ -609,10 +876,207 @@ func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
 			if target, _ := os.Readlink(link); target != wantLink {
 				t.Fatalf("link → %s, want %s", target, wantLink)
 			}
-			if left, _ := filepath.Glob(link + ".rollback-*"); len(left) > 0 || !alive(ptyd.Process.Pid) {
-				t.Fatalf("left behind %v, ptyd alive %v", left, alive(ptyd.Process.Pid))
+			if left, _ := filepath.Glob(link + ".rollback-*"); len(left) > 0 || !alive(ptyd.Pid) {
+				t.Fatalf("left behind %v, ptyd alive %v", left, alive(ptyd.Pid))
 			}
 		})
+	}
+}
+
+func newUpgradeProbeFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t, "upgrade,ok")
+	newExe := filepath.Join(f.dir, "candidate")
+	if err := os.Symlink(os.Args[0], newExe); err != nil {
+		t.Fatal(err)
+	}
+	f.o.Env = append(f.o.Env, "FAKE_UPGRADE_EXE="+newExe)
+	f.o.Link = filepath.Join(f.dir, "argo")
+	if err := os.Symlink(newExe, f.o.Link); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *fixture) startProbeUpgrade() {
+	f.t.Helper()
+	f.start()
+	f.waitFor("healthy candidate", 10*time.Second, func() bool { return f.up(2) })
+}
+
+func TestUpgradeWatchBackoffOutlivesWatch(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.o.Env = append(f.o.Env, "FAKE_PLAN=upgrade,panic,silent,silent,ok")
+	f.o.UpgradeWatch = 750 * time.Millisecond
+	f.o.BackoffMin, f.o.BackoffMax = 800*time.Millisecond, 800*time.Millisecond
+	f.o.UpgradeGrace = 400 * time.Millisecond
+	f.start()
+	f.waitFor("healthy restart after two silent attempts", 8*time.Second, func() bool { return f.up(5) })
+	ev := f.events(t)
+	if got := strings.Join(kinds(ev), ","); got != "upgrade,upgraded,crash,crash,crash" || !strings.Contains(ev[2].Message, "第 1 次退出") {
+		t.Fatalf("expected one crash inside the watch and two timeouts outside it: %+v", ev)
+	}
+	for _, e := range ev[3:] {
+		if e.Exe != ev[1].Exe || !strings.Contains(e.Message, "没有在时限内通过健康检查") || e.Uptime < f.o.UpgradeGrace.Seconds() {
+			t.Fatalf("restart lost its startup grace: %+v", e)
+		}
+	}
+}
+
+func TestUpgradeWatchRollsBackHealthLoss(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.startProbeUpgrade()
+	pid := f.starts()[1]
+	if !alive(pid) {
+		t.Fatalf("candidate %d exited before its health was withdrawn", pid)
+	}
+	if err := os.Remove(probeReadyFile(f.dir, pid)); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("rollback after health loss", 4*time.Second, func() bool { return f.up(3) })
+	if exes := f.exes(); len(exes) != 3 || exes[2] != os.Args[0] {
+		t.Fatalf("starts ran %v, want the previous binary after rollback", exes)
+	}
+	if target, err := os.Readlink(f.o.Link); err != nil || target != os.Args[0] {
+		t.Fatalf("link → %q (%v), want %s", target, err, os.Args[0])
+	}
+	events := f.events(t)
+	if got := strings.Join(kinds(events), ","); got != "upgrade,upgraded,rollback" {
+		t.Fatalf("events %s", got)
+	}
+	last := events[len(events)-1]
+	if last.PID != pid || !strings.Contains(last.Message, "连续 2 次健康检查失败") || alive(pid) {
+		t.Fatalf("rollback event %+v, candidate alive %v", last, alive(pid))
+	}
+	if last.Signal == "" && last.ExitCode == nil {
+		t.Fatal("rollback lost the child's exit status")
+	}
+}
+
+func TestUpgradeWatchContinuesAfterExternalRestart(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.startProbeUpgrade()
+	if err := syscall.Kill(f.starts()[1], syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("restarted candidate", 5*time.Second, func() bool { return f.up(3) })
+	if err := os.Remove(probeReadyFile(f.dir, f.starts()[2])); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("rollback after restart", 5*time.Second, func() bool { return f.up(4) })
+	if got := strings.Join(kinds(f.events(t)), ","); got != "upgrade,upgraded,crash,rollback" {
+		t.Fatalf("events %s", got)
+	}
+	if exes := f.exes(); len(exes) != 4 || exes[1] != exes[2] || exes[3] != os.Args[0] {
+		t.Fatalf("unexpected start sequence: %v", exes)
+	}
+}
+
+func TestUpgradeWatchEndCancelsInFlightCheck(t *testing.T) {
+	for _, end := range []string{"expiry", "stop"} {
+		t.Run(end, func(t *testing.T) {
+			f := newUpgradeProbeFixture(t)
+			f.o.UpgradeWatch = time.Second
+			health := f.o.Health
+			var watching atomic.Bool
+			var checks atomic.Int32
+			inFlight := make(chan struct{})
+			ended := make(chan error, 1)
+			f.o.Health = func(ctx context.Context, pid int) error {
+				if !watching.Load() {
+					return health(ctx, pid)
+				}
+				switch checks.Add(1) {
+				case 1:
+					return errors.New("transient health failure")
+				case 2:
+					close(inFlight)
+					<-ctx.Done()
+					ended <- ctx.Err()
+					return ctx.Err()
+				}
+				return health(ctx, pid)
+			}
+			f.startProbeUpgrade()
+			watching.Store(true)
+			select {
+			case <-inFlight:
+			case <-time.After(f.o.UpgradeWatch):
+				t.Fatal("second health check did not start")
+			}
+			want := context.DeadlineExceeded
+			if end == "stop" {
+				f.stop()
+				want = context.Canceled
+			}
+			select {
+			case err := <-ended:
+				if !errors.Is(err, want) {
+					t.Fatalf("health check returned %v, want %v", err, want)
+				}
+			case <-time.After(1500 * time.Millisecond):
+				t.Fatal("in-flight check outlived the watch")
+			}
+			time.Sleep(2 * f.o.HealthEvery)
+			if checks.Load() != 2 || len(f.starts()) != 2 || alive(f.starts()[1]) != (end == "expiry") {
+				t.Fatalf("unexpected child lifetime: checks=%d starts=%v", checks.Load(), f.starts())
+			}
+			if got := strings.Join(kinds(f.events(t)), ","); got != "upgrade,upgraded" {
+				t.Fatalf("cancellation triggered rollback: %s", got)
+			}
+		})
+	}
+}
+
+func TestUpgradeWatchIgnoresFailureAtDeadline(t *testing.T) {
+	s := supervisor{o: Options{HealthEvery: 5 * time.Millisecond, UpgradeWatch: 150 * time.Millisecond}}
+	checks := 0
+	s.o.Health = func(ctx context.Context, _ int) error {
+		checks++
+		switch checks {
+		case 1:
+			return nil
+		case 3:
+			// Finish at the deadline without waiting for the context timer.
+			until, _ := ctx.Deadline()
+			time.Sleep(time.Until(until))
+		}
+		return errors.New("health failed")
+	}
+	lost := make(chan time.Time, 1)
+	s.probeChild(t.Context(), 0, modeUpgrade, time.Time{}, make(chan time.Time, 1), lost)
+	if checks != 3 || len(lost) != 0 {
+		t.Fatalf("want readiness and two checks without rollback, got %d probes, %d losses", checks, len(lost))
+	}
+}
+
+func TestUpgradeWatchToleratesIntermittentHealthFailures(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.o.UpgradeWatch = time.Second
+	var watching atomic.Bool
+	var checks atomic.Int32
+	health := f.o.Health
+	f.o.Health = func(ctx context.Context, pid int) error {
+		if watching.Load() {
+			switch checks.Add(1) {
+			case 1, 3:
+				return errors.New("transient health failure")
+			}
+		}
+		return health(ctx, pid)
+	}
+	f.startProbeUpgrade()
+	watching.Store(true)
+	f.waitFor("four health checks during the watch", f.o.UpgradeWatch, func() bool { return checks.Load() >= 4 })
+	events := f.events(t)
+	if got := strings.Join(kinds(events), ","); got != "upgrade,upgraded" {
+		t.Fatalf("events %s", got)
+	}
+	time.Sleep(time.Until(events[1].Time.Add(f.o.UpgradeWatch + 2*f.o.HealthEvery)))
+	atEnd := checks.Load()
+	time.Sleep(3 * f.o.HealthEvery)
+	if n := checks.Load(); n != atEnd || !f.up(2) || !alive(f.starts()[1]) {
+		t.Fatalf("after the watch: checks %d → %d, starts %v", atEnd, n, f.starts())
 	}
 }
 
@@ -700,6 +1164,96 @@ func TestRollbackKeepsAMovedLink(t *testing.T) {
 	}
 }
 
+// A later install has switched the link to C and removed A while B is
+// under observation. Restart B without restoring state for A or starting C.
+func TestRollbackMissingPreviousRestartsCurrent(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	old := filepath.Join(f.dir, "old")
+	writeScript(t, old, `exec "$FAKE_TEST_EXE" "$@"`)
+	f.o.Exe = old
+	f.o.Env = append(f.o.Env, "FAKE_TEST_EXE="+os.Args[0])
+	f.o.BeforeRollback = func(string, os.FileInfo) (string, error) {
+		t.Error("attempted to restore state for a missing binary")
+		return "", nil
+	}
+	f.startProbeUpgrade()
+	later := filepath.Join(f.dir, "later")
+	writeScript(t, later, "exit 1")
+	if err := os.Symlink(later, f.o.Link+".next"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.o.Link+".next", f.o.Link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(probeReadyFile(f.dir, f.starts()[1])); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("current version restarted", 5*time.Second, func() bool { return f.up(3) })
+	if exes := f.exes(); exes[2] != exes[1] {
+		t.Fatalf("starts: %v", exes)
+	}
+	if target, err := os.Readlink(f.o.Link); err != nil || target != later {
+		t.Fatalf("link → %q, %v", target, err)
+	}
+	events := f.events(t)
+	if strings.Join(kinds(events), ",") != "upgrade,upgraded,crash" || !strings.Contains(events[2].Message, old) ||
+		!strings.Contains(events[2].Message, "回滚失败") || len(mustReadRollbacks(t, f.state)) != 0 {
+		t.Fatalf("failed rollback: %+v", events)
+	}
+}
+
+func TestRollbackUsesRelocatedOriginalOnly(t *testing.T) {
+	dir := t.TempDir()
+	old, saved, newExe := filepath.Join(dir, "argo"), filepath.Join(dir, "previous"), filepath.Join(dir, "new")
+	writeScript(t, old, "exit 0")
+	writeScript(t, newExe, "exit 1")
+	image, err := os.Stat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(old, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(newExe, old); err != nil {
+		t.Fatal(err)
+	}
+	prev := previousBinary{exe: old, saved: saved, image: image}
+	if got, err := prev.executable(newExe); err != nil || got.Path != saved || !os.SameFile(got.Image, image) {
+		t.Fatalf("relocated binary: %q %v", got.Path, err)
+	}
+	if err := os.Rename(saved, saved+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	writeScript(t, saved, "exit 0")
+	if got, err := prev.executable(newExe); err == nil {
+		t.Fatalf("accepted replacement %q", got.Path)
+	}
+}
+
+func TestRollbackProbeErrorKeepsCandidate(t *testing.T) {
+	f := newUpgradeProbeFixture(t)
+	f.o.Env = append(f.o.Env, "FAKE_PLAN=upgrade,fail,ok")
+	f.o.BeforeRollback = func(string, os.FileInfo) (string, error) {
+		return "", errors.New("version --json failed")
+	}
+	f.start()
+	f.waitFor("retry after failed rollback", 5*time.Second, func() bool { return f.up(3) })
+	exes := f.exes()
+	if target, err := os.Readlink(f.o.Link); err != nil || target != exes[1] || exes[2] != target {
+		t.Fatalf("starts %v, link → %q, %v", exes, target, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.reports[len(f.reports)-1]
+	if st.Rollbacks != 0 || len(mustReadRollbacks(t, f.state)) != 0 || strings.Join(kinds(st.Events), ",") != "upgrade,crash" ||
+		!strings.Contains(st.Events[1].Message, "version --json failed") {
+		t.Fatalf("failed rollback: %+v", st)
+	}
+}
+
 // upgrade.json must name an absolute executable; anything else is a plain
 // crash and serve restarts on the same binary.
 func TestUpgradeFileIsValidated(t *testing.T) {
@@ -738,13 +1292,10 @@ func TestEventWriteNoSpaceIsReported(t *testing.T) {
 	if _, err := os.Stat("/dev/full"); err != nil {
 		t.Skip("no /dev/full")
 	}
-	f := newFixture(t, "ok")
-	os.MkdirAll(f.state, 0700)
-	if err := os.Symlink("/dev/full", EventsFile(f.state)); err != nil {
+	s := newRecordingSupervisor(t)
+	if err := os.Symlink("/dev/full", EventsFile(s.o.StateDir)); err != nil {
 		t.Fatal(err)
 	}
-	s := &supervisor{o: f.o}
-	s.o.defaults()
 	s.record(Event{Kind: KindCrash, Message: "x"})
 	k := kinds(s.status.Events)
 	if strings.Join(k, ",") != "crash,log_error" || !strings.Contains(s.status.Events[1].Message, "ENOSPC") {
@@ -793,6 +1344,16 @@ func TestHandoverPreflightRefusalKeepsTheCurrentBinary(t *testing.T) {
 	bad := filepath.Join(dir, "bin", "9.9-new", "argo")
 	writeScript(t, bad, `echo "must not start" >&2; exit 1`)
 	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad, "FAKE_UPGRADE_CONFIRM=abc123")
+	// An older child already moved the link. Never remove an unrelated
+	// file at the deterministic temporary name formerly used for rollback.
+	f.o.Link = filepath.Join(dir, "argo")
+	if err := os.Symlink(bad, f.o.Link); err != nil {
+		t.Fatal(err)
+	}
+	other := fmt.Sprintf("%s.rollback-%d", f.o.Link, os.Getpid())
+	if err := os.WriteFile(other, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var got []string
 	var mu sync.Mutex
 	f.o.Preflight = func(exe, confirm string) error {
@@ -803,6 +1364,12 @@ func TestHandoverPreflightRefusalKeepsTheCurrentBinary(t *testing.T) {
 	}
 	f.start()
 	f.waitFor("current binary back", 10*time.Second, func() bool { return f.up(2) })
+	if target, err := os.Readlink(f.o.Link); err != nil || target != f.o.Exe {
+		t.Fatalf("refused upgrade link → %s, %v", target, err)
+	}
+	if body, err := os.ReadFile(other); err != nil || string(body) != "keep" {
+		t.Fatalf("rollback changed an unrelated file: %q %v", body, err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(got) != 2 || got[0] != bad || got[1] != "abc123" {
@@ -826,12 +1393,12 @@ func TestRollbackPreparesTheStateBeforeThePreviousBinaryStarts(t *testing.T) {
 	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
 	var calls []string
 	var startsAtCall int
-	f.o.BeforeRollback = func(prev string) string {
+	f.o.BeforeRollback = func(prev string, _ os.FileInfo) (string, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		calls = append(calls, prev)
 		startsAtCall = len(f.starts())
-		return "；换回 1 个文件"
+		return "；换回 1 个文件", nil
 	}
 	f.start()
 	f.waitFor("rollback", 10*time.Second, func() bool { return f.up(2) })
@@ -848,37 +1415,23 @@ func TestRollbackPreparesTheStateBeforeThePreviousBinaryStarts(t *testing.T) {
 }
 
 func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
-	ptyd := sleeper(t)
-	exited := make(chan struct{})
-	go func() { ptyd.Process.Wait(); close(exited) }()
-
-	dir := t.TempDir()
-	logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer logFile.Close()
+	ptyd, exited := sleeper(t)
 
 	var timedOut atomic.Bool
 	var pings atomic.Int32
-	s := &supervisor{
-		o: Options{
-			StateDir:  dir,
-			Log:       logFile,
-			PTYDEvery: 5 * time.Millisecond,
-			PTYDPing: func() (int, error) {
-				pings.Add(1)
-				if timedOut.Load() {
-					return 0, errors.New("i/o timeout")
-				}
-				select {
-				case <-exited:
-					return 0, errors.New("connection refused")
-				default:
-					return ptyd.Process.Pid, nil
-				}
-			},
-		},
+	s := newRecordingSupervisor(t)
+	s.o.PTYDEvery = 5 * time.Millisecond
+	s.o.PTYDPing = func() (int, error) {
+		pings.Add(1)
+		if timedOut.Load() {
+			return 0, errors.New("i/o timeout")
+		}
+		select {
+		case <-exited:
+			return 0, errors.New("connection refused")
+		default:
+			return ptyd.Pid, nil
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -907,7 +1460,7 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 	waitUntil("initial ptyd pid", func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.status.PTYD == ptyd.Process.Pid
+		return s.status.PTYD == ptyd.Pid
 	})
 
 	// Simulate several transient health-check timeouts while ptyd stays alive.
@@ -916,7 +1469,7 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 	waitUntil("multiple timeout ticks", func() bool { return pings.Load() >= before+5 })
 
 	s.mu.Lock()
-	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Process.Pid {
+	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Pid {
 		s.mu.Unlock()
 		t.Fatalf("transient timeout fired alert or cleared PTYD: pid=%d events=%+v", s.status.PTYD, s.status.Events)
 	}
@@ -927,14 +1480,14 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 	before = pings.Load()
 	waitUntil("recovery ticks", func() bool { return pings.Load() >= before+3 })
 	s.mu.Lock()
-	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Process.Pid {
+	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Pid {
 		s.mu.Unlock()
 		t.Fatalf("recovery fired alert or changed PTYD: pid=%d events=%+v", s.status.PTYD, s.status.Events)
 	}
 	s.mu.Unlock()
 
 	// Real exit: emits exactly 1 KindPTYDExit and clears Status.PTYD.
-	ptyd.Process.Kill()
+	ptyd.Kill()
 	waitUntil("real ptyd exit alert", func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -943,66 +1496,42 @@ func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
 }
 
 func TestWatchPTYDEdgeCases(t *testing.T) {
-	runSteps := func(t *testing.T, steps []struct {
-		pid   int
-		err   error
-		start map[int]string
-	}) []Event {
+	type ping struct {
+		pid      int
+		err      error
+		start    map[int]string
+		alivePID int
+	}
+	timeout := errors.New("timeout")
+	runSteps := func(t *testing.T, steps []ping) []Event {
 		t.Helper()
-		dir := t.TempDir()
-		logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
-		if err != nil {
-			t.Fatal(err)
+		s := newRecordingSupervisor(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var current ping
+		next := 0
+		s.o.PTYDEvery = time.Millisecond
+		s.o.PTYDPing = func() (int, error) {
+			if next == len(steps) {
+				// The final failed ping sees the last process snapshot.
+				cancel()
+				return 0, timeout
+			}
+			current = steps[next]
+			next++
+			return current.pid, current.err
 		}
-		defer logFile.Close()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		var idx atomic.Int32
-		var mu sync.Mutex
-		curStart := map[int]string{}
-		s := &supervisor{
-			o: Options{
-				StateDir:  dir,
-				Log:       logFile,
-				PTYDEvery: time.Millisecond,
-				PTYDPing: func() (int, error) {
-					i := int(idx.Add(1)) - 1
-					if i >= len(steps) {
-						cancel()
-						return 0, errors.New("done")
-					}
-					mu.Lock()
-					curStart = steps[i].start
-					mu.Unlock()
-					return steps[i].pid, steps[i].err
-				},
-			},
-			procStart: func(pid int) string {
-				mu.Lock()
-				defer mu.Unlock()
-				return curStart[pid]
-			},
-		}
-		done := make(chan struct{})
-		go func() {
-			s.watchPTYD(ctx)
-			close(done)
-		}()
-		<-done
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return append([]Event(nil), s.status.Events...)
+		s.procStart = func(pid int) string { return current.start[pid] }
+		s.procAlive = func(pid int) bool { return pid == current.alivePID }
+		s.watchPTYD(ctx)
+		return s.status.Events
 	}
 
 	t.Run("timeout then replacement fires one alert", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{100: "s1"}},
-			{0, errors.New("timeout"), map[int]string{100: "s1"}},
-			{200, nil, map[int]string{200: "s2"}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{err: timeout, start: map[int]string{100: "s1"}},
+			{pid: 200, start: map[int]string{200: "s2"}},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 || !strings.Contains(ev[0].Message, "新的 ptyd 200") {
 			t.Fatalf("timeout+replacement events: %+v", ev)
@@ -1010,27 +1539,16 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("empty procStart still alerts on timeout", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{}},
-			{0, errors.New("timeout"), map[int]string{}},
-		})
+		ev := runSteps(t, []ping{{pid: 100}, {err: timeout}})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
 			t.Fatalf("empty procStart suppressed alert: %+v", ev)
 		}
 	})
 
 	t.Run("same PID reused with different start token alerts", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{100: "s1"}},
-			{100, nil, map[int]string{100: "s2"}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{pid: 100, start: map[int]string{100: "s2"}},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 || !strings.Contains(ev[0].Message, "新的 ptyd 100") {
 			t.Fatalf("same-PID reuse events: %+v", ev)
@@ -1038,90 +1556,22 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("empty start does not wipe existing start and late start populates", func(t *testing.T) {
-		ev := runSteps(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-		}{
-			{100, nil, map[int]string{}},
-			{100, nil, map[int]string{100: "s1"}},
-			{100, nil, map[int]string{}},
-			{0, errors.New("timeout"), map[int]string{100: "s1"}},
+		ev := runSteps(t, []ping{
+			{pid: 100},
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{pid: 100},
+			{err: timeout, start: map[int]string{100: "s1"}},
 		})
 		if len(ev) != 0 {
 			t.Fatalf("unexpected alert after late start population: %+v", ev)
 		}
 	})
 
-	runStepsWithAlive := func(t *testing.T, steps []struct {
-		pid   int
-		err   error
-		start map[int]string
-		alive map[int]bool
-	}) []Event {
-		t.Helper()
-		dir := t.TempDir()
-		logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer logFile.Close()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		var idx atomic.Int32
-		var mu sync.Mutex
-		curStart := map[int]string{}
-		curAlive := map[int]bool{}
-		s := &supervisor{
-			o: Options{
-				StateDir:  dir,
-				Log:       logFile,
-				PTYDEvery: time.Millisecond,
-				PTYDPing: func() (int, error) {
-					i := int(idx.Add(1)) - 1
-					if i >= len(steps) {
-						cancel()
-						return 0, errors.New("done")
-					}
-					mu.Lock()
-					curStart = steps[i].start
-					curAlive = steps[i].alive
-					mu.Unlock()
-					return steps[i].pid, steps[i].err
-				},
-			},
-			procStart: func(pid int) string {
-				mu.Lock()
-				defer mu.Unlock()
-				return curStart[pid]
-			},
-			procAlive: func(pid int) bool {
-				mu.Lock()
-				defer mu.Unlock()
-				return curAlive[pid]
-			},
-		}
-		done := make(chan struct{})
-		go func() {
-			s.watchPTYD(ctx)
-			close(done)
-		}()
-		<-done
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return append([]Event(nil), s.status.Events...)
-	}
-
 	t.Run("transient empty procStart while PID still alive does not alert", func(t *testing.T) {
-		ev := runStepsWithAlive(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-			alive map[int]bool
-		}{
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
-			{0, errors.New("timeout"), map[int]string{}, map[int]bool{100: true}},
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout, alivePID: 100},
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
 		})
 		if len(ev) != 0 {
 			t.Fatalf("transient /proc read error emitted false alert: %+v", ev)
@@ -1129,14 +1579,9 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("empty procStart with dead PID alerts", func(t *testing.T) {
-		ev := runStepsWithAlive(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-			alive map[int]bool
-		}{
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
-			{0, errors.New("timeout"), map[int]string{}, map[int]bool{100: false}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
 			t.Fatalf("dead PID did not emit KindPTYDExit: %+v", ev)
@@ -1144,14 +1589,9 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 	})
 
 	t.Run("reused PID start mismatch during timeout alerts even if PID alive", func(t *testing.T) {
-		ev := runStepsWithAlive(t, []struct {
-			pid   int
-			err   error
-			start map[int]string
-			alive map[int]bool
-		}{
-			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
-			{0, errors.New("timeout"), map[int]string{100: "s2"}, map[int]bool{100: true}},
+		ev := runSteps(t, []ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout, start: map[int]string{100: "s2"}, alivePID: 100},
 		})
 		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
 			t.Fatalf("PID reuse during timeout did not alert: %+v", ev)
@@ -1239,12 +1679,7 @@ func TestRunChildDoesNotBlockExitBehindSlowFlushAndSingleFlight(t *testing.T) {
 }
 
 func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
-	f := newFixture(t, "ok")
-	if err := os.MkdirAll(f.state, 0700); err != nil {
-		t.Fatal(err)
-	}
-	s := &supervisor{o: f.o}
-	s.o.defaults()
+	s := newRecordingSupervisor(t)
 
 	// Record more alerts than MaxEvents: s.pending must stay bounded to
 	// retained events only.
@@ -1253,13 +1688,10 @@ func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
 		s.record(Event{Kind: KindCrash, Message: fmt.Sprintf("crash-%d", i)})
 	}
 
-	s.mu.Lock()
 	if len(s.status.Events) != MaxEvents {
-		s.mu.Unlock()
 		t.Fatalf("len(Events) = %d, want %d", len(s.status.Events), MaxEvents)
 	}
 	if len(s.pending) != MaxEvents {
-		s.mu.Unlock()
 		t.Fatalf("len(pending) = %d, want %d (evicted alert IDs leaked)", len(s.pending), MaxEvents)
 	}
 	retained := make(map[string]bool, len(s.status.Events))
@@ -1268,20 +1700,39 @@ func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
 	}
 	for _, id := range s.pending {
 		if !retained[id] {
-			s.mu.Unlock()
 			t.Fatalf("pending retained evicted alert ID %q", id)
 		}
 	}
-	s.mu.Unlock()
 
 	// Now push MaxEvents non-alert events so every prior alert is evicted:
 	// s.pending must drain to 0.
 	for i := 0; i < MaxEvents; i++ {
 		s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("upgrade-%d", i)})
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(s.pending) != 0 {
 		t.Fatalf("len(pending) after evicting all alerts = %d, want 0 (%v)", len(s.pending), s.pending)
+	}
+}
+
+func mustReadRollbacks(t *testing.T, dir string) []RolledBack {
+	t.Helper()
+	list, err := LoadRolledBack(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+func TestRecordRolledBackPreservesUnreadableHistory(t *testing.T) {
+	dir := t.TempDir()
+	file := RolledBackFile(dir)
+	if err := os.WriteFile(file, []byte("truncated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordRolledBack(dir, os.Args[0], "failed"); err == nil {
+		t.Fatal("discarded unreadable history")
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "truncated" {
+		t.Fatalf("history changed: %q, %v", got, err)
 	}
 }

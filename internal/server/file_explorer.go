@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"loom/internal/gitx"
 	"loom/internal/perfmode"
 	"loom/internal/workspace"
 )
@@ -61,8 +62,9 @@ func (s *Server) fileTree(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	out := explorerResult{Items: []explorerEntry{}, Truncated: len(entries) > 2000}
-	for _, e := range entries[:min(len(entries), 2000)] {
+	count := min(len(entries), 2000)
+	out := explorerResult{Items: make([]explorerEntry, 0, count), Truncated: len(entries) > count}
+	for _, e := range entries[:count] {
 		p := filepath.Join(res.Path, e.Name())
 		info, err := e.Info()
 		if err != nil {
@@ -93,23 +95,23 @@ func (s *Server) fileTree(w http.ResponseWriter, r *http.Request) {
 }
 
 func lessFoldStrings(a, b string) bool {
-	if isASCIIString(a) && isASCIIString(b) {
-		n := min(len(a), len(b))
-		for i := 0; i < n; i++ {
-			ca, cb := a[i], b[i]
-			if ca >= 'A' && ca <= 'Z' {
-				ca |= 0x20
-			}
-			if cb >= 'A' && cb <= 'Z' {
-				cb |= 0x20
-			}
-			if ca != cb {
-				return ca < cb
-			}
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= utf8.RuneSelf || cb >= utf8.RuneSelf {
+			return strings.ToLower(a[i:]) < strings.ToLower(b[i:])
 		}
-		return len(a) < len(b)
+		if ca >= 'A' && ca <= 'Z' {
+			ca |= 0x20
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb |= 0x20
+		}
+		if ca != cb {
+			return ca < cb
+		}
 	}
-	return strings.ToLower(a) < strings.ToLower(b)
+	return len(a) < len(b)
 }
 
 // Bounded literal search works without a code index or VS Code. It never
@@ -298,7 +300,7 @@ type searchState struct {
 	reader       *bufio.Reader
 	scanBuf      []byte
 	lowerScratch []byte
-	resolvedDirs map[string]string // dir under root.Real -> resolved real dir
+	resolvedDirs map[string]string // workspace path -> resolved directory
 }
 
 func containsFoldASCIIString(haystack, lowerNeedle string) bool {
@@ -451,7 +453,7 @@ func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, roo
 		maxVisited:  maxVisited,
 		out:         explorerResult{Items: []explorerEntry{}},
 	}
-	err := st.walk(root.Real)
+	err := st.walk()
 	if err != nil {
 		return st.out, err
 	}
@@ -499,7 +501,8 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 	if err != nil {
 		return explorerResult{}, false
 	}
-	rawTop := strings.TrimSpace(string(topOut))
+	// Only the record terminator belongs to Git. Spaces belong to the path.
+	rawTop := strings.TrimSuffix(string(topOut), "\n")
 	if rawTop == "" {
 		return explorerResult{}, false
 	}
@@ -526,24 +529,7 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 		}
 	}
 
-	checkedDirs := map[string]bool{".": true}
-	var validAncestorDir func(dir string) bool
-	validAncestorDir = func(dir string) bool {
-		if dir == "" || dir == "." {
-			return true
-		}
-		if ok, seen := checkedDirs[dir]; seen {
-			return ok
-		}
-		if !validAncestorDir(path.Dir(dir)) {
-			checkedDirs[dir] = false
-			return false
-		}
-		info, err := os.Lstat(filepath.Join(root.Real, filepath.FromSlash(dir)))
-		ok := err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
-		checkedDirs[dir] = ok
-		return ok
-	}
+	validAncestorDir := gitx.NewWorktreeDirCheck(root.Real)
 
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -578,21 +564,22 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 		if tag == 'S' {
 			continue // skip-worktree: not on disk
 		}
-		var rel string
-		if tag == '?' {
-			rel = string(rec[2:])
-		} else {
-			header, p, ok := strings.Cut(string(rec[2:]), "\t")
-			if !ok || p == "" {
+		file := rec[2:]
+		if tag != '?' {
+			header, p, ok := bytes.Cut(file, []byte{'\t'})
+			if !ok {
 				continue
 			}
-			mode, _, _ := strings.Cut(header, " ")
-			if mode == "120000" || mode == "160000" || (mode != "100644" && mode != "100755") {
+			mode, _, _ := bytes.Cut(header, []byte{' '})
+			if string(mode) != "100644" && string(mode) != "100755" {
 				continue
 			}
-			rel = p
+			file = p
 		}
-		if rel == "" || rel == "." || !fs.ValidPath(rel) || (os.PathSeparator != '/' && strings.ContainsRune(rel, os.PathSeparator)) {
+		rel := string(file)
+		// Localize validates the slash path and guarantees a local Join operand.
+		local, err := filepath.Localize(rel)
+		if err != nil || local == "." {
 			continue
 		}
 		if _, dup := seen[rel]; dup {
@@ -601,13 +588,13 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 		if !validAncestorDir(path.Dir(rel)) {
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(root.Real, filepath.FromSlash(rel)))
+		fullPath := filepath.Join(root.Real, local)
+		info, err := os.Lstat(fullPath)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		fullPath := filepath.Join(root.Path, filepath.FromSlash(rel))
-		if !workspace.Within(fullPath, root.Path) || fullPath == filepath.Clean(root.Path) {
-			continue
+		if root.Path != root.Real {
+			fullPath = filepath.Join(root.Path, local)
 		}
 		seen[rel] = struct{}{}
 		if len(out.Items) >= maxItems {
@@ -638,16 +625,16 @@ func quickGitFiles(ctx context.Context, root workspace.Resolved, maxItems int) (
 // reads and sorts a whole directory before its first callback, so a huge or
 // slow directory could overrun the entry, byte and context limits; here every
 // batch boundary and every entry is a checkpoint.
-func (st *searchState) walk(root string) error {
-	pending := []string{root}
+func (st *searchState) walk() error {
+	pending := []string{""}
 	for len(pending) > 0 {
 		if st.stop() {
 			st.out.Truncated = true
 			return nil
 		}
-		dir := pending[len(pending)-1]
+		relDir := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if err := st.walkDir(root, dir, &pending); err != nil {
+		if err := st.walkDir(relDir, &pending); err != nil {
 			return err
 		}
 	}
@@ -659,16 +646,17 @@ func (st *searchState) walk(root string) error {
 // order and the stop checks. Directory symlinks are not entries with IsDir
 // set, so they are never followed, matching the previous filepath.WalkDir
 // behaviour; file contents are still opened through the no-follow path.
-func (st *searchState) walkDir(root, dir string, pending *[]string) error {
-	f, err := os.Open(dir)
+func (st *searchState) walkDir(relDir string, pending *[]string) error {
+	f, err := os.Open(filepath.Join(st.root.Real, relDir))
 	if err != nil {
-		if dir == root {
+		if relDir == "" {
 			return err
 		}
 		st.out.Truncated = true
 		return nil
 	}
 	defer f.Close()
+	dir := filepath.Join(st.root.Path, relDir)
 	for {
 		if st.stop() {
 			st.out.Truncated = true
@@ -681,28 +669,25 @@ func (st *searchState) walkDir(root, dir string, pending *[]string) error {
 				return nil
 			}
 			st.visited++
-			p := filepath.Join(dir, d.Name())
 			if d.IsDir() {
 				switch d.Name() {
 				case ".git", "node_modules", ".build", ".cache",
 					"target", "dist", "build", "vendor", ".venv", "venv", "__pycache__":
 					continue
 				}
-				*pending = append(*pending, p)
+				*pending = append(*pending, filepath.Join(relDir, d.Name()))
 				continue
 			}
 			if !d.Type().IsRegular() {
 				continue
 			}
-			if err := st.searchFile(root, p, d); err != nil {
-				return err
-			}
+			st.searchFile(relDir, dir, d)
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				return nil
 			}
-			if dir == root {
+			if relDir == "" {
 				return readErr
 			}
 			st.out.Truncated = true
@@ -711,14 +696,11 @@ func (st *searchState) walkDir(root, dir string, pending *[]string) error {
 	}
 }
 
-func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
-	rel, err := filepath.Rel(root, p)
-	if err != nil {
-		return err
-	}
+func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 	if st.mode == "name" || st.mode == "quick" {
 		matched := st.mode == "quick"
 		if !matched {
+			rel := filepath.Join(relDir, d.Name())
 			if isASCIIString(rel) {
 				matched = st.asciiNeedle && containsFoldASCIIString(rel, st.needle)
 			} else {
@@ -726,30 +708,24 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 			}
 		}
 		if matched {
-			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: filepath.Join(st.root.Path, rel)})
+			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: filepath.Join(dir, d.Name())})
 		}
-		return nil
+		return
 	}
 	info, err := d.Info()
 	if err != nil {
 		st.out.Truncated = true
-		return nil
+		return
 	}
 	if info.Size() > searchMaxFileSize {
-		return nil
+		return
 	}
-	dir := filepath.Dir(p)
 	if st.resolvedDirs == nil {
-		st.resolvedDirs = map[string]string{root: st.root.Real}
+		st.resolvedDirs = map[string]string{st.root.Path: st.root.Real}
 	}
 	realDir, cachedDir := st.resolvedDirs[dir]
 	if !cachedDir {
-		relDir, rerr := filepath.Rel(root, dir)
-		if rerr != nil {
-			st.out.Truncated = true
-			return nil
-		}
-		resolvedDir, rerr := st.ws.Resolve(filepath.Join(st.root.Path, relDir))
+		resolvedDir, rerr := st.ws.Resolve(dir)
 		if rerr == nil {
 			realDir = resolvedDir.Real
 		}
@@ -757,13 +733,13 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	}
 	if realDir == "" {
 		st.out.Truncated = true
-		return nil
+		return
 	}
-	path := filepath.Join(st.root.Path, rel)
+	path := filepath.Join(dir, d.Name())
 	f, err := openDownload(filepath.Join(realDir, d.Name()), true)
 	if err != nil {
 		st.out.Truncated = true
-		return nil
+		return
 	}
 	defer f.Close()
 	limit := int64(searchMaxFileSize) + 1
@@ -784,7 +760,7 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 		if st.bytesRead >= searchMaxBytes {
 			st.out.Truncated = true
 		}
-		return nil
+		return
 	}
 	scan := bufio.NewScanner(reader)
 	// One byte beyond the per-file limit leaves the scanner room to observe
@@ -799,7 +775,7 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	for scan.Scan() {
 		if st.ctx.Err() != nil {
 			st.out.Truncated = true
-			return nil
+			return
 		}
 		line++
 		raw := scan.Bytes()
@@ -847,5 +823,4 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	if st.ctx.Err() != nil || st.bytesRead >= searchMaxBytes {
 		st.out.Truncated = true
 	}
-	return nil
 }

@@ -24,8 +24,8 @@ import (
 // cache (Store.SetLinked), which is refreshed when
 //   - the Projects' repositories change (loomd start, new project, added
 //     directories: Kick),
-//   - a repository's <common>/worktrees changes (the watch hub's one
-//     non-recursive watch per repository, GitDebounce),
+//   - a repository's <common>/worktrees or a checkout's registration
+//     changes (non-recursive watches, GitDebounce),
 //   - git metadata of a watched root changes (activity, debounced),
 //
 // and every change is pushed as {type:"worktrees"} on the "watch" feed so pages
@@ -38,6 +38,7 @@ type linkedWorktrees struct {
 	evalSymlinks  func(string) (string, error)
 	listFn        func(context.Context, string) (*linkedRepo, error)
 	activityDelay time.Duration
+	startOnce     sync.Once
 	kick          chan struct{}
 	onRefresh     func()
 	rev           atomic.Uint64 // lock-free generation bumped on linked/external root changes
@@ -47,15 +48,15 @@ type linkedWorktrees struct {
 
 	mu        sync.Mutex
 	closed    bool
+	nextRead  uint64
 	repos     map[string]*linkedRepo     // by git common directory
 	projects  map[string][]linkedSource  // Project ID → its repositories
 	saved     map[string]map[string]bool // Project ID → canonical saved root paths
 	external  map[string]map[string]bool // Project ID → canonical external worktree paths
 	byPath    map[string]string          // checkout path (canonical and saved spelling) → common
 	canonical map[string]canonicalEntry  // raw path → canonical path resolution cache
-	// fullSeq tracks non-file-only worktree refreshes per common directory so
-	// watchFeed can tag working-tree-only notifications with scope="files"
-	// without ever downgrading a real worktree list or git metadata refresh.
+	// A full (checkout or git metadata) signal takes precedence over files
+	// when a page needs to catch up after the hub queue filled.
 	fullSeq map[string]uint64
 	// activity is one debounced timer per repository: relist asks for a
 	// re-read of the linked checkout list (a commit, checkout or reset), and
@@ -75,6 +76,7 @@ type canonicalEntry struct {
 
 type inspectEntry struct {
 	root      workspace.Root
+	gitFile   fileStamp
 	ok        bool
 	checkedAt time.Time
 }
@@ -94,7 +96,10 @@ type linkedSource struct {
 }
 
 type linkedRepo struct {
-	checkouts []linkedCheckout // `git worktree list` order, main first
+	read        uint64           // latest list requested for this registration, guarded by l.mu
+	pendingFull bool             // a metadata change must be signalled by the winning read
+	checkouts   []linkedCheckout // `git worktree list` order, main first
+	incomplete  map[string]bool  // linked entries whose metadata isn't usable yet
 }
 
 type linkedCheckout struct {
@@ -147,11 +152,8 @@ func (l *linkedWorktrees) close() {
 	}
 	l.mu.Lock()
 	l.closed = true
-	for common, p := range l.activity {
-		delete(l.activity, common)
-		if p.timer != nil && p.timer.Stop() {
-			l.wg.Done()
-		}
+	for common := range l.activity {
+		l.stopActivityLocked(common)
 	}
 	cancel := l.cancel
 	l.mu.Unlock()
@@ -172,35 +174,33 @@ func (l *linkedWorktrees) Revision() uint64 {
 	return l.rev.Load()
 }
 
-func (l *linkedWorktrees) snapshotFullSeq() map[string]uint64 {
-	if l == nil {
-		return nil
-	}
+func (l *linkedWorktrees) projectSignals(projectID string) map[string]uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := make(map[string]uint64, len(l.fullSeq))
-	for k, v := range l.fullSeq {
-		out[k] = v
+	out := make(map[string]uint64, len(l.projects[projectID]))
+	for _, src := range l.projects[projectID] {
+		out[src.common] = l.fullSeq[src.common]
 	}
 	return out
 }
 
-func (l *linkedWorktrees) fullSignalSeq(common string) uint64 {
-	if l == nil || common == "" {
-		return 0
-	}
+// The empty key represents scan roots and external checkout visibility.
+// Only a named repository is subject to the project filter.
+func (l *linkedWorktrees) projectSignal(projectID, common string) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.fullSeq[common]
+	if common == "" {
+		return 0, true
+	}
+	for _, src := range l.projects[projectID] {
+		if src.common == common {
+			return l.fullSeq[common], true
+		}
+	}
+	return 0, false
 }
 
 func (l *linkedWorktrees) markFullSignalLocked(common string) {
-	if common == "" {
-		return
-	}
-	if l.fullSeq == nil {
-		l.fullSeq = map[string]uint64{}
-	}
 	l.fullSeq[common]++
 }
 
@@ -245,8 +245,12 @@ func (l *linkedWorktrees) inspectRoot(path string) (workspace.Root, bool) {
 	if err != nil {
 		return workspace.Root{}, false
 	}
+	return rootFromCheckout(c), true
+}
+
+func rootFromCheckout(c discover.Checkout) workspace.Root {
 	d := c.Root()
-	return workspace.Root{Path: path, Name: d.Name, Repo: d.Repo, Kind: d.Kind, Worktree: d.Worktree}, true
+	return workspace.Root{Path: d.Path, Name: d.Name, Repo: d.Repo, Kind: d.Kind, Worktree: d.Worktree}
 }
 
 func (l *linkedWorktrees) hasCanonicalLocked(raw string, now time.Time) (canonicalEntry, bool) {
@@ -398,6 +402,52 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 		r, ok := l.inspectRoot(path)
 		extInspected[path] = inspectEntry{root: r, ok: ok, checkedAt: l.now()}
 	}
+	// Register each common before installing the watch. A callback can then
+	// refresh even a brand new repository while its first list is in flight.
+	l.mu.Lock()
+	if l.closed || syncCtx.Err() != nil {
+		l.mu.Unlock()
+		return
+	}
+	l.nextRead++
+	read := l.nextRead
+	watched := make([]string, 0, len(commons))
+	for c := range l.repos {
+		if !commons[c] {
+			l.stopActivityLocked(c)
+			delete(l.repos, c)
+		}
+	}
+	for c := range commons {
+		if l.repos[c] == nil {
+			l.repos[c] = &linkedRepo{}
+		}
+		l.repos[c].read = read
+		watched = append(watched, c)
+	}
+	l.projects = byProject
+	l.saved = saved
+	l.external = external
+	for k, ent := range l.canonical {
+		if _, keep := canonical[k]; !keep && ent.checkedAt.Before(syncStart) {
+			delete(l.canonical, k)
+		}
+	}
+	for k, ent := range canonical {
+		l.canonical[k] = ent
+	}
+	for path, ent := range extInspected {
+		l.inspect[path] = ent
+	}
+	l.reindexLocked()
+	l.rev.Add(1)
+	l.mu.Unlock()
+	if l.hub != nil {
+		if err := l.hub.WatchWorktrees(watched); err != nil {
+			log.Printf("linked worktrees: %v", err)
+		}
+	}
+
 	// A few repositories at a time: each is three or four short git processes.
 	listed := map[string]*linkedRepo{}
 	var listMu sync.Mutex
@@ -432,95 +482,114 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 		l.mu.Unlock()
 		return
 	}
-	changed := map[string]bool{}
+	var changed []string
+	published := false
 	for c, repo := range listed {
-		if !sameCheckouts(l.repos[c], repo, l.now()) {
-			changed[c] = true
+		prev := l.repos[c]
+		if prev == nil || prev.read != read {
+			continue
 		}
-	}
-	for c := range l.repos {
-		if listed[c] == nil {
-			changed[c] = true
+		if l.publishLocked(c, repo) {
+			changed = append(changed, c)
 		}
+		published = true
 	}
-	l.repos = listed
-	l.projects = byProject
-	l.saved = saved
-	l.external = external
-	for k, ent := range l.canonical {
-		if _, keep := canonical[k]; !keep && ent.checkedAt.Before(syncStart) {
-			delete(l.canonical, k)
-		}
-	}
-	for k, ent := range canonical {
-		l.canonical[k] = ent
-	}
-	for path, ent := range extInspected {
-		l.inspect[path] = ent
-	}
-	l.reindexLocked()
-	l.rev.Add(1)
-	for c := range changed {
-		l.markFullSignalLocked(c)
-	}
-	watched := make([]string, 0, len(listed))
-	for c := range listed {
-		watched = append(watched, c)
+	if published {
+		l.reindexLocked()
+		l.rev.Add(1)
 	}
 	l.mu.Unlock()
-	if l.onRefresh != nil {
+	// A registration-only sync can remove roots. A batch of entirely
+	// superseded reads, however, must leave the newer view alone.
+	if l.onRefresh != nil && (published || len(listed) == 0) {
 		l.onRefresh()
 	}
-	if err := l.hub.WatchWorktrees(watched); err != nil {
-		log.Printf("linked worktrees: %v", err)
+	for _, c := range changed {
+		if l.finishFullSignal(c, read) && l.hub != nil {
+			l.hub.NotifyWorktrees(c)
+		}
 	}
-	for c := range changed {
-		l.hub.NotifyWorktrees(c)
+}
+
+// publishLocked installs a successful list. The checkout's .git file can
+// appear after the last write under worktrees/<id>. Recheck a newly
+// incomplete list once, without polling permanently prunable entries.
+func (l *linkedWorktrees) publishLocked(common string, repo *linkedRepo) bool {
+	prev := l.repos[common]
+	for path := range repo.incomplete {
+		if !prev.incomplete[path] {
+			l.scheduleLocked(common, true, false)
+			break
+		}
 	}
+	l.evictDroppedCheckoutsLocked(prev, repo)
+	repo.read = prev.read
+	repo.pendingFull = prev.pendingFull || !sameCheckouts(prev, repo, l.now())
+	l.repos[common] = repo
+	return repo.pendingFull
+}
+
+// Queue recovery can observe a signal even before the hub broadcasts it.
+// Expose it only after onRefresh has invalidated the cached HEADs. If another
+// read took over in the meantime it inherits the pending full notification.
+func (l *linkedWorktrees) finishFullSignal(common string, read uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	repo := l.repos[common]
+	if l.closed || repo == nil || repo.read != read {
+		return false
+	}
+	repo.pendingFull = false
+	l.markFullSignalLocked(common)
+	return true
 }
 
 // refresh is the hub's OnWorktrees: re-list one repository. The hub pushes
 // the frame itself afterwards.
 func (l *linkedWorktrees) refresh(common string) {
+	l.relist(common, true)
+}
+
+// Global sync, worktree events and git activity can all list the same
+// repository. Only the newest request may publish or advance the full signal.
+func (l *linkedWorktrees) relist(common string, signal bool) bool {
 	if l == nil {
-		return
+		return false
 	}
 	l.mu.Lock()
-	if l.closed || l.repos[common] == nil {
+	prev := l.repos[common]
+	if l.closed || prev == nil {
 		l.mu.Unlock()
-		return
+		return false
 	}
+	l.nextRead++
+	read := l.nextRead
+	prev.read = read
+	prev.pendingFull = prev.pendingFull || signal
 	l.wg.Add(1)
-	ctx := l.ctx
 	l.mu.Unlock()
 	defer l.wg.Done()
 
-	if ctx.Err() != nil {
-		return
-	}
-	repo, err := l.list(ctx, common)
-	if err != nil || ctx.Err() != nil {
-		if err != nil && ctx.Err() == nil {
+	repo, err := l.list(l.ctx, common)
+	if err != nil {
+		if l.ctx.Err() == nil {
 			log.Printf("linked worktrees: %s: %v", common, err)
 		}
-		return
+		return false
 	}
 	l.mu.Lock()
-	refreshed := false
-	if !l.closed {
-		if prev := l.repos[common]; prev != nil {
-			l.evictDroppedCheckoutsLocked(prev, repo)
-			l.repos[common] = repo
-			l.reindexLocked()
-			l.rev.Add(1)
-			l.markFullSignalLocked(common)
-			refreshed = true
-		}
+	if l.closed || l.repos[common] != prev || prev.read != read {
+		l.mu.Unlock()
+		return false
 	}
+	notify := l.publishLocked(common, repo)
+	l.reindexLocked()
+	l.rev.Add(1)
 	l.mu.Unlock()
-	if refreshed && l.onRefresh != nil {
+	if l.onRefresh != nil {
 		l.onRefresh()
 	}
+	return notify && l.finishFullSignal(common, read)
 }
 
 // removed is told that this server just removed the checkout at path (the
@@ -582,8 +651,7 @@ func (l *linkedWorktrees) removed(path string) {
 		}
 		return
 	}
-	l.refresh(common)
-	if l.known(common) {
+	if l.relist(common, true) {
 		l.hub.NotifyWorktrees(common)
 	}
 }
@@ -594,25 +662,41 @@ func (l *linkedWorktrees) removed(path string) {
 // checkout list itself changed: the merge precheck answer also moves on a
 // commit.
 func (l *linkedWorktrees) touch(root string) {
-	if l == nil {
+	if l == nil || l.ctx.Err() != nil {
 		return
 	}
 	common := l.commonOf(root)
 	if common == "" {
-		return
+		// A broken HEAD removes the checkout from byPath. Its active Git
+		// watch still delivers the repair, so recover the registration from
+		// the checkout. scheduleLocked only refreshes known repositories.
+		c, err := l.inspectFn(root)
+		if err != nil || !c.Linked {
+			return
+		}
+		common = c.Common
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.scheduleLocked(common, true, true)
 }
 
+func (l *linkedWorktrees) stopActivityLocked(common string) {
+	if p := l.activity[common]; p != nil {
+		delete(l.activity, common)
+		if p.timer.Stop() {
+			l.wg.Done()
+		}
+	}
+}
+
 // scheduleLocked merges one more request into the repository's pending
 // activity, (re)arming its single timer. relist re-reads the linked checkout
-// list; signal pushes a {type:"worktrees"} frame afterwards. The frame is
+// list; signal pushes a frame even if the list is unchanged. The frame is
 // always sent after the re-read, so the owner's state is current before any
 // page is told to read it.
 func (l *linkedWorktrees) scheduleLocked(common string, relist, signal bool) {
-	if l.closed {
+	if l.closed || l.repos[common] == nil {
 		return
 	}
 	p := l.activity[common]
@@ -629,64 +713,27 @@ func (l *linkedWorktrees) scheduleLocked(common string, relist, signal bool) {
 	if delay <= 0 {
 		delay = activityDelay
 	}
+	if !signal {
+		delay = watch.GitDebounce
+	}
 	l.wg.Add(1)
 	p.timer = time.AfterFunc(delay, func() {
 		defer l.wg.Done()
 		l.mu.Lock()
-		if l.closed {
+		if l.activity[common] != p {
 			l.mu.Unlock()
 			return
 		}
-		if l.activity[common] == p {
-			delete(l.activity, common)
-		}
-		pending := *p
+		delete(l.activity, common)
 		l.mu.Unlock()
-		if pending.relist {
-			l.relist(common)
-			l.mu.Lock()
-			if !l.closed && l.repos[common] != nil {
-				l.markFullSignalLocked(common)
-			}
-			l.mu.Unlock()
+		notify := p.signal
+		if p.relist {
+			notify = l.relist(common, p.signal)
 		}
-		if pending.signal && l.known(common) {
+		if notify && l.hub != nil && l.known(common) {
 			l.hub.NotifyWorktrees(common)
 		}
 	})
-}
-
-// relist re-reads one repository and keeps the result only when nothing else
-// superseded it meanwhile.
-func (l *linkedWorktrees) relist(common string) {
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return
-	}
-	before := l.repos[common]
-	ctx := l.ctx
-	l.mu.Unlock()
-	if before == nil || ctx.Err() != nil {
-		return
-	}
-	repo, err := l.list(ctx, common)
-	if err != nil || ctx.Err() != nil {
-		return
-	}
-	l.mu.Lock()
-	if l.closed || l.repos[common] != before {
-		l.mu.Unlock()
-		return
-	}
-	l.evictDroppedCheckoutsLocked(before, repo)
-	l.repos[common] = repo
-	l.reindexLocked()
-	l.rev.Add(1)
-	l.mu.Unlock()
-	if l.onRefresh != nil {
-		l.onRefresh()
-	}
 }
 
 func (l *linkedWorktrees) known(common string) bool {
@@ -773,18 +820,6 @@ func (l *linkedWorktrees) reindexLocked() {
 	}
 }
 
-// inProject reports whether common is one of the Project's repositories.
-func (l *linkedWorktrees) inProject(common, projectID string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, src := range l.projects[projectID] {
-		if src.common == common {
-			return true
-		}
-	}
-	return false
-}
-
 // list reads one repository: `git worktree list`, the base and the branches
 // merged into it (three or four git processes in the common directory, which
 // works even when the checkout that named the repository is gone), and each
@@ -792,6 +827,9 @@ func (l *linkedWorktrees) inProject(common, projectID string) bool {
 func (l *linkedWorktrees) list(ctx context.Context, common string) (*linkedRepo, error) {
 	if l.listFn != nil {
 		return l.listFn(ctx, common)
+	}
+	if l.hub != nil {
+		l.hub.WatchWorktreeMetadata(common)
 	}
 	ctx, cancel := context.WithTimeout(ctx, gitListTimeout)
 	defer cancel()
@@ -810,19 +848,41 @@ func (l *linkedWorktrees) list(ctx context.Context, common string) (*linkedRepo,
 			}
 		}
 	}
-	repo := &linkedRepo{}
+	repo := &linkedRepo{checkouts: make([]linkedCheckout, 0, len(raws))}
+	admins := filepath.Join(common, "worktrees")
+	incomplete := func(path string) {
+		if repo.incomplete == nil {
+			repo.incomplete = make(map[string]bool)
+		}
+		repo.incomplete[path] = true
+	}
 	for _, raw := range raws {
-		if raw.Bare || raw.Prunable {
+		if raw.Bare {
+			continue
+		}
+		if raw.Prunable {
+			incomplete(raw.Path)
 			continue
 		}
 		path, _ := l.resolveCanonical(raw.Path)
-		root, ok := l.label(path)
-		if !ok {
-			continue
-		}
 		admin := common
-		if !raw.Main {
-			admin = adminDir(path)
+		var root workspace.Root
+		if raw.Main {
+			var ok bool
+			root, ok = l.label(path)
+			if !ok {
+				continue
+			}
+		} else {
+			// The workspace cache checks HEAD, commondir and the backlink
+			// even when the checkout's own .git file has not changed.
+			c, err := workspace.InspectCheckout(path)
+			if err != nil || !c.Linked || c.Common != common || filepath.Dir(c.GitDir) != admins {
+				incomplete(raw.Path)
+				continue
+			}
+			admin = c.GitDir
+			root = rootFromCheckout(c)
 			root.Branch = groupBranch(raw, baseName)
 		}
 		repo.checkouts = append(repo.checkouts, linkedCheckout{
@@ -834,10 +894,11 @@ func (l *linkedWorktrees) list(ctx context.Context, common string) (*linkedRepo,
 	return repo, nil
 }
 
-// label returns the checkout's root from its own git metadata, once per path.
+// A different repository can reuse a worktree's path between two lists.
 func (l *linkedWorktrees) label(path string) (workspace.Root, bool) {
+	stamp := statAnyStamp(filepath.Join(path, ".git"))
 	l.mu.Lock()
-	if ent, ok := l.inspect[path]; ok && ent.ok {
+	if ent, ok := l.inspect[path]; ok && ent.ok && ent.gitFile == stamp {
 		l.mu.Unlock()
 		return ent.root, true
 	}
@@ -848,26 +909,9 @@ func (l *linkedWorktrees) label(path string) (workspace.Root, bool) {
 	}
 	now := l.now()
 	l.mu.Lock()
-	l.inspect[path] = inspectEntry{root: r, ok: true, checkedAt: now}
+	l.inspect[path] = inspectEntry{root: r, gitFile: stamp, ok: true, checkedAt: now}
 	l.mu.Unlock()
 	return r, true
-}
-
-// adminDir is a linked worktree's administrative directory, from its .git file.
-func adminDir(path string) string {
-	b, err := os.ReadFile(filepath.Join(path, ".git"))
-	if err != nil {
-		return ""
-	}
-	dir, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
-	if !ok {
-		return ""
-	}
-	dir = strings.TrimSpace(dir)
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(path, dir)
-	}
-	return filepath.Clean(dir)
 }
 
 // reflogTime is when HEAD's reflog was last written: every commit, checkout,
@@ -1144,8 +1188,12 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 // linked worktrees (D65). Like StartAutoContinue it is wired by the daemon,
 // so plain HTTP unit tests do not run git in the background.
 func (s *Server) StartLinkedWorktrees() {
-	s.WS.SetLinked(s.linked.roots)
-	s.goBG(func() { s.linked.run(s.ctx) })
+	// A single loop owns full syncs. Two loops can publish an older
+	// project snapshot after a newer Kick has already been handled.
+	s.linked.startOnce.Do(func() {
+		s.WS.SetLinked(s.linked.roots)
+		s.goBG(func() { s.linked.run(s.ctx) })
+	})
 }
 
 // groupBranch is the branch that may link a worktree to the same task in other

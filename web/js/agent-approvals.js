@@ -123,12 +123,23 @@ function show(client, item, live = false, snapshot = 0) {
   if (item.status === 'pending') state.items.set(item.id, item); else state.items.delete(item.id);
   if (!snapshot) bus.emit('agent-approval', { hostID, item, live });
   if (activeClient().hostID !== hostID) return;
-  if (cards.get(key)?.isConnected) { cards.get(key)._approvalBody.updateApproval(item); return; }
+  const shown = cards.get(key);
+  if (shown?.isConnected) {
+    const old = shown._approvalBody.dataset.status;
+    shown._approvalBody.updateApproval(item);
+    // Successful decisions stay in the conversation. A notification can
+    // retire once the user has finished reading it. Keep errors actionable.
+    if (item.feedbackError) shown._restart(60 * 60 * 1000);
+    else if (item.status !== old && (item.status === 'executed' || item.status === 'rejected')) shown._restart(5000);
+    return;
+  }
   cards.delete(key);
   if (item.status !== 'pending') return;
   let card;
   const body = agentApprovalCard(hostID, item, () => activeClient().hostID === hostID && card?.isConnected && cards.get(key) === card);
-  card = toast(body, 'warn', { ms: 60 * 60 * 1000 });
+  card = toast(body, 'warn', { ms: 60 * 60 * 1000, onClose: () => {
+    if (cards.get(key) === card) cards.delete(key);
+  } });
   card.classList.add('agent-approval');
   card.dataset.approval = item.id;
   card._approvalBody = body;

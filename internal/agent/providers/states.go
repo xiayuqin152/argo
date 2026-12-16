@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"slices"
@@ -17,7 +18,12 @@ import (
 // shell — so the lead and every unfinished member become done(interrupted).
 // Records with a later timestamp still win.
 func MarkInterrupted(run string, at time.Time) error {
-	return store.WithRunLock(run, func() error { return markInterrupted(run, at) })
+	return MarkInterruptedContext(context.Background(), run, at)
+}
+
+// MarkInterruptedContext lets a retiring watcher leave the hook lock wait.
+func MarkInterruptedContext(ctx context.Context, run string, at time.Time) error {
+	return store.WithRunLockContext(ctx, run, func() error { return markInterrupted(run, at) })
 }
 
 func markInterrupted(run string, at time.Time) error {

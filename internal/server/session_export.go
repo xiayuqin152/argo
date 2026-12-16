@@ -129,22 +129,31 @@ func (s *Server) agentExport(w http.ResponseWriter, r *http.Request) {
 		agentFail(w, err)
 		return
 	}
-	e, err := s.agents.load(run)
+	v, source, err := s.agents.exportSource(run)
 	if err != nil {
 		agentFail(w, err)
 		return
 	}
-	m := e.manifest
-	var source string
-	if len(e.snap.Agents) > 0 {
-		source = e.snap.Agents[0].Source
-	}
-	e.mu.Unlock()
 	if source == "" {
 		writeError(w, http.StatusNotFound, errors.New("这个 Agent 还没有原生会话记录"))
 		return
 	}
-	s.writeExport(w, r, exportView{Engine: m.Profile.Engine, ID: providers.BindExplicit(m).SessionID, CWD: m.CWD, Run: m.ID}, source)
+	s.writeExport(w, r, v, source)
+}
+
+// A released run can keep its last snapshot while a new binding is on disk.
+// Always take the session ID and the file from the same observed lead.
+func (h *agentHub) exportSource(run string) (exportView, string, error) {
+	e, err := h.load(run)
+	if err != nil {
+		return exportView{}, "", err
+	}
+	defer e.mu.Unlock()
+	if len(e.snap.Agents) == 0 {
+		return exportView{}, "", nil
+	}
+	m, lead := e.manifest, e.snap.Agents[0]
+	return exportView{Engine: m.Profile.Engine, ID: lead.ID, CWD: m.CWD, Run: m.ID}, lead.Source, nil
 }
 
 func (s *Server) writeExport(w http.ResponseWriter, r *http.Request, v exportView, path string) {

@@ -685,7 +685,7 @@ final class BrowserReconnectPolicyTests: XCTestCase {
         XCTAssertEqual(p.transportClosed(code: 4000), .stopped, "replacement is always terminal")
     }
 
-    func testOnlyStableLinkOrManualRetryResetsTheBudgets() {
+    func testStableLinkResetsFailuresAndManualRetryRevivesExhaustion() {
         let p = BrowserReconnectPolicy(queue: DispatchQueue(label: "browser-reset"))
         _ = p.transportClosed(code: nil)
         _ = p.transportClosed(code: nil)
@@ -697,7 +697,7 @@ final class BrowserReconnectPolicyTests: XCTestCase {
         XCTAssertTrue(p.isExhausted)
         p.stop()
         p.stableLink()
-        XCTAssertTrue(p.isExhausted, "replacing the transport or a stale ready timer cannot revive exhaustion")
+        XCTAssertTrue(p.isExhausted, "socket teardown and a stale ready timer cannot revive exhaustion")
         XCTAssertEqual(p.failureCount, 3)
         p.manualRetry()
         XCTAssertFalse(p.isExhausted)
@@ -847,6 +847,18 @@ final class BrowserPaneModelTests: XCTestCase {
                        width: Double = 900, height: Double = 700) -> [String: Any] {
         ["type": "browserFrame", "pane": pane, "ws": ws, "tab": tab, "visible": visible,
          "rect": ["x": x, "y": y, "width": width, "height": height]]
+    }
+
+    func testPreviewModeChangesEvenWhenTheFrameHasNotMoved() {
+        var model = BrowserPaneModel()
+        var body = frame()
+        XCTAssertEqual(model.apply(body), .changed)
+        body["preview"] = true
+        XCTAssertEqual(model.apply(body), .changed)
+        XCTAssertEqual(model.apply(body), .unchanged)
+        XCTAssertEqual(model.shownPane(for: "t1", ws: "w1")?.preview, true)
+        XCTAssertEqual(model.apply(frame()), .changed)
+        XCTAssertEqual(model.shownPane(for: "t1", ws: "w1")?.preview, false)
     }
 
     func testWebFrameParsesAndSideBySideFocusStaysVisible() {

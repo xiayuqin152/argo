@@ -160,32 +160,18 @@ func answerOfTurn(ctx context.Context, engine string, lead model.Agent, k int) (
 		}
 		lead = cut
 	}
-	_, _, answer, final := latestTurn(lead)
+	_, _, answer, final := splitTurn(lead, true)
 	if len(answer) == 0 {
 		return "", false, nil
 	}
-	var ids []string
-	for _, a := range answer {
-		if a.NativeID == "" {
-			return "", false, errAnswerGone
-		}
-		if len(ids) == 0 || ids[len(ids)-1] != a.NativeID {
-			ids = append(ids, a.NativeID)
-		}
-	}
-	texts, err := providers.AnswerTexts(ctx, engine, lead.Source, ids)
+	text, ok, err := providers.AnswerText(ctx, engine, lead.Source, answer, 0)
 	if err != nil {
 		return "", false, err
 	}
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		text, ok := texts[id]
-		if !ok {
-			return "", false, errAnswerGone
-		}
-		parts = append(parts, text)
+	if !ok {
+		return "", false, errAnswerGone
 	}
-	text := strings.TrimSpace(strings.Join(parts, "\n\n"))
+	text = strings.TrimSpace(text)
 	if len(text) > maxAnswerBytes {
 		return "", false, errAnswerLarge
 	}
@@ -436,7 +422,7 @@ func (h *debateHub) deliverTerminal(side debate.Side, o debate.Out) (bool, strin
 	}
 	// The user's own words in the input box are never sent together with a
 	// message (CMP-Q): hold until they are sent or cleared.
-	if screen, err := resumeScreen(s, snap.Info.ID); err == nil && providers.ComposerDraft(snap.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
+	if screen, err := s.screen(snap.Info.ID); err == nil && providers.ComposerDraft(snap.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
 		return false, who + "的输入框里有你还没发出的内容；发出或清空后再送达", nil
 	}
 	data, user := string(bracketedPaste(o.Text)), false

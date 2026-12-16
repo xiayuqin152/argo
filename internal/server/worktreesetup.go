@@ -18,7 +18,7 @@ func (s *Server) worktreeSetupGet(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("repo 必须是绝对路径"))
 		return
 	}
-	cfg, c, err := worktreesetup.LoadConfig(repo)
+	view, err := worktreesetup.LoadConfigView(repo)
 	if err != nil {
 		if errors.Is(err, worktreesetup.ErrNotRepository) {
 			writeJSON(w, http.StatusOK, map[string]any{"repo": repo, "supported": false,
@@ -28,15 +28,10 @@ func (s *Server) worktreeSetupGet(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	base, err := worktreesetup.PortBase()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	out := map[string]any{"repo": c.Repo, "portBase": base, "config": cfg, "supported": true}
-	if c.Worktree {
-		out["worktree"] = c.Path
-		st, _ := worktreesetup.StatusForDir(c.Path)
+	out := map[string]any{"repo": view.Repo, "portBase": view.PortBase, "config": view.Config, "supported": true}
+	if view.Worktree != "" {
+		out["worktree"] = view.Worktree
+		st, _ := worktreesetup.StatusForDir(view.Worktree)
 		out["status"] = st
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -44,16 +39,9 @@ func (s *Server) worktreeSetupGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) worktreeSetupPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Repo            string                            `json:"repo"`
-		Copy            []string                          `json:"copy"`
-		CopyModes       map[string]worktreesetup.CopyMode `json:"copyModes"`
-		SharedConfirmed []string                          `json:"sharedConfirmed"`
-		Init            string                            `json:"init"`
-		Archive         string                            `json:"archive"`
-		TimeoutSeconds  int                               `json:"timeoutSeconds"`
-		Check           string                            `json:"check"`
-		PortBase        *int                              `json:"portBase"`
-		SparsePresets   []worktreesetup.SparsePreset      `json:"sparsePresets"`
+		Repo     string `json:"repo"`
+		PortBase *int   `json:"portBase"`
+		worktreesetup.Config
 	}
 	if err := decode(r, 1<<20, &body); err != nil {
 		fail(w, err)
@@ -63,16 +51,8 @@ func (s *Server) worktreeSetupPut(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("repo 必须是绝对路径"))
 		return
 	}
-	if body.PortBase != nil {
-		if err := worktreesetup.SetPortBase(*body.PortBase); err != nil {
-			fail(w, invalid("%v", err))
-			return
-		}
-	}
-	view, err := worktreesetup.SaveConfig(body.Repo, worktreesetup.Config{
-		Copy: body.Copy, CopyModes: body.CopyModes, SharedConfirmed: body.SharedConfirmed,
-		Init: body.Init, Archive: body.Archive, TimeoutSeconds: body.TimeoutSeconds, Check: body.Check,
-		SparsePresets: body.SparsePresets,
+	view, err := worktreesetup.UpdateConfig(body.Repo, body.PortBase, func(cfg *worktreesetup.Config) {
+		*cfg = body.Config
 	})
 	if err != nil {
 		fail(w, err)

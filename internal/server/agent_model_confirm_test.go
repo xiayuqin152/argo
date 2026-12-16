@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -92,13 +93,30 @@ func TestWaitClaudeModelOutputRespectsContextCancel(t *testing.T) {
 	}
 }
 
+func TestWaitClaudeModelOutputCancelDuringPollSkipsConfirmation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/agents/run-1/model", nil)
+	_, ok, cancelled := waitClaudeModelOutput(req, func() (string, bool) {
+		cancel()
+		return "", false
+	}, func(bool) (string, bool) {
+		t.Fatal("cancelled model request attempted confirmation")
+		return "", false
+	})
+	if !cancelled || ok {
+		t.Fatalf("waitClaudeModelOutput returned ok=%v cancelled=%v", ok, cancelled)
+	}
+}
+
 func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 	oldScreen := modelSwitchScreen
 	t.Cleanup(func() { modelSwitchScreen = oldScreen })
 
 	// 1. PreModelSwitch hook screen fails fast without touching PTY.
 	s := &Server{PTY: &ptyd.Client{}}
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{
 			"Switch model?",
 			"A PreModelSwitch hook asked you to confirm",
@@ -106,31 +124,82 @@ func TestConfirmClaudeModelSwitchGuardsScreenAndSendsSingleEnter(t *testing.T) {
 			"  2. No, go back",
 		}}, nil
 	}
-	msg, confirmed := s.confirmClaudeModelSwitch("term-1", "run-1", nil, true)
+	msg, confirmed := s.confirmClaudeModelSwitch(t.Context(), "term-1", modelSwitchTarget{}, true)
 	if confirmed || !strings.Contains(msg, "PreModelSwitch") {
 		t.Fatalf("hook screen = (%q, %v), want hook notice and confirmed=false", msg, confirmed)
 	}
 
 	// 2. Usage credits consent fails fast without touching PTY.
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{
 			"Opus now runs on usage credits. Switch models?",
 			"❯ 1. Continue with usage credits",
 			"  2. Stay on Sonnet",
 		}}, nil
 	}
-	msg, confirmed = s.confirmClaudeModelSwitch("term-1", "run-1", nil, true)
+	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", modelSwitchTarget{}, true)
 	if confirmed || !strings.Contains(msg, "计费") {
 		t.Fatalf("credits screen = (%q, %v), want billing notice and confirmed=false", msg, confirmed)
 	}
 
 	// 3. Normal idle screen returns empty/false.
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"❯ "}}, nil
 	}
-	msg, confirmed = s.confirmClaudeModelSwitch("term-1", "run-1", nil, true)
+	msg, confirmed = s.confirmClaudeModelSwitch(t.Context(), "term-1", modelSwitchTarget{}, true)
 	if msg != "" || confirmed {
 		t.Fatalf("idle screen = (%q, %v), want empty/false", msg, confirmed)
+	}
+}
+
+func TestModelConfirmationRechecksPromptAfterHello(t *testing.T) {
+	for _, mode := range []string{"managed", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			s, m, term := managedInputFixture(t)
+			s.submitLocks = map[string]*submitLock{term.ID: {}}
+			command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, providers.RunTranscript(m))
+			want := "计费"
+			lines := []string{"Opus now runs on usage credits. Switch models?", "❯ 1. Continue with usage credits", "  2. Stay on Sonnet"}
+			var gotTerminal, hello atomic.Bool
+			var checked, scanned bool
+			if mode == "manual" {
+				origin := stubManualModel(t)
+				term.Agent, term.PID = nil, origin.PID
+				_, _, _, _, path := chatLiveUnmanagedIdentity(s, term)
+				command = newModelSwitchTarget(origin, "", path)
+				// The foreground lookup itself can outlive the cache prompt.
+				foreground := chatForegroundProcesses
+				chatForegroundProcesses = func(pid int) []providers.ForegroundProcess {
+					scanned = checked
+					return foreground(pid)
+				}
+				want = "PreModelSwitch"
+				lines = []string{"Switch model?", "A PreModelSwitch hook asked you to confirm", "❯ 1. Yes, switch to Opus", "  2. No, go back"}
+			}
+			stubModelCachePrompt(t)
+			cache := modelSwitchScreen
+			modelSwitchScreen = func(c *ptyd.Client, ctx context.Context, id string) (ptyd.Screen, error) {
+				checked = hello.Load()
+				if checked && (mode == "managed" || scanned) {
+					return ptyd.Screen{Lines: lines}, nil
+				}
+				return cache(c, ctx, id)
+			}
+			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+				hello.Store(gotTerminal.Load())
+				return &ptyd.Response{OK: true, Version: ptyd.Version}
+			}, func(req ptyd.Request) ptyd.Response {
+				if req.Op != "get" {
+					t.Errorf("unexpected %s %q", req.Op, req.Data)
+				}
+				gotTerminal.Store(true)
+				return ptyd.Response{OK: true, Terminal: &term}
+			})
+			msg, confirmed := s.confirmClaudeModelSwitch(t.Context(), term.ID, command, true)
+			if confirmed || !strings.Contains(msg, want) {
+				t.Fatalf("confirmation = (%q, %v), want %s notice", msg, confirmed, want)
+			}
+		})
 	}
 }
 
@@ -171,7 +240,7 @@ done
 `
 	writeExec(t, filepath.Join(bin, "fakecc"), fakeCC)
 
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		if _, err := os.Stat(dialogFlag); err == nil {
 			return ptyd.Screen{Lines: []string{
 				"Switch model?",
@@ -214,6 +283,67 @@ done
 	if err != nil || strings.TrimSpace(string(confirmedRaw)) != "confirmed" {
 		t.Fatalf("expected single Enter confirmation written to PTY, got %q (err=%v)", confirmedRaw, err)
 	}
+
+	// A late hook rebinds this same run and ID during the final screen
+	// read. Neither the cache confirmation nor the new record's output
+	// belongs to the command we just sent.
+	screen := modelSwitchScreen
+	other := providers.ClaudeTranscriptPath(t.TempDir(), root, m.RootSessionID)
+	reads := 0
+	modelSwitchScreen = func(cl *ptyd.Client, ctx context.Context, term string) (ptyd.Screen, error) {
+		sc, err := screen(cl, ctx, term)
+		if providers.ClaudeModelSwitchPrompt(sc.Lines) == providers.ModelSwitchPromptConfirmCache {
+			reads++
+			if reads == 2 {
+				write(t, other, `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to another model</local-command-stdout>","timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`"}`+"\n")
+				if err := store.Write(run, "binding.json", providers.Binding{SessionID: origin.Session, Transcript: other}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return sc, err
+	}
+	modelSwitchWait = 2 * time.Second
+	var changed modelSwitch
+	e.api(http.MethodPost, "/api/agents/"+run+"/model", map[string]any{"model": "claude-opus-4-6", "target": origin}, &changed)
+	current, err := store.Manifest(run)
+	if err != nil || reads < 2 || changed.Switched || changed.Resume != nil || providers.ProfileModel(current.Profile) != res.Model {
+		t.Errorf("model followed a different home: reads=%d result=%+v model=%q err=%v", reads, changed, providers.ProfileModel(current.Profile), err)
+	}
+	stayLog(t, confirmLog, "confirmed\n", 100*time.Millisecond)
+}
+
+func TestTerminalModelRejectsReplacedRecordBeforeEnter(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	timing := fastTiming()
+	timing.KnownEnterDelay = 500 * time.Millisecond
+	r := newHandRig(t, timing)
+	term, log := r.start(" --session-id " + r.id)
+	origin, err := r.e.s.captureTerminalOrigin(term, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := providers.ClaudeTranscriptPath(filepath.Join(r.e.home, ".claude"), r.root, r.id)
+	write(t, path+".new", readFile(t, path))
+	oldWait := modelSwitchWait
+	modelSwitchWait = 200 * time.Millisecond
+	t.Cleanup(func() { modelSwitchWait = oldWait })
+	const id = "claude-opus-4-6"
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- r.e.do(http.MethodPost, "/api/terminals/"+term+"/model", map[string]any{"model": id, "target": origin}, bearer)
+	}()
+	paste := string(bracketedPaste("/model " + id))
+	waitLog(t, log, paste)
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	w := <-done
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "session_changed") || strings.Contains(w.Body.String(), "notSent") || r.read(log) != paste {
+		t.Fatalf("model submitted to a replaced record: %d %s keys=%q", w.Code, w.Body, r.read(log))
+	}
 }
 
 // Bug #19 (defect 4): after auto-confirming the cache dialog once, a subsequent
@@ -225,9 +355,9 @@ func TestWaitClaudeModelOutputFailsFastOnPostConfirmHookOrConsent(t *testing.T) 
 	t.Cleanup(func() { modelSwitchWait = oldWait })
 
 	cases := []struct {
-		name      string
-		afterMsg  string
-		wantSub   string
+		name     string
+		afterMsg string
+		wantSub  string
 	}{
 		{"hook-ask", "PreModelSwitch hook 需要确认，请在终端中完成模型切换", "PreModelSwitch"},
 		{"billing-consent", "目标模型需要确认计费或额度授权，请在终端中完成确认", "计费"},
@@ -293,7 +423,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 	staleTarget := managedOrigin(m)
 	staleTarget.Session = "stale-session-id"
 
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{
 			"Switch model?",
 			"This conversation is cached for the current model. Switching to claude-sonnet-4-6 means the full history gets re-read.",
@@ -302,7 +432,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 		}}, nil
 	}
 
-	msg, confirmed := e.s.confirmClaudeModelSwitch(info.ID, run, &staleTarget, true)
+	msg, confirmed := e.s.confirmClaudeModelSwitch(t.Context(), info.ID, newModelSwitchTarget(staleTarget, m.LaunchID, providers.RunTranscript(m)), true)
 	if msg != "" || confirmed {
 		t.Fatalf("stale managed target confirmed = (%q, %v), want (\"\", false)", msg, confirmed)
 	}
@@ -312,7 +442,7 @@ func TestConfirmClaudeModelSwitchChecksManagedTargetIdentity(t *testing.T) {
 
 	// allowConfirm=false on cache dialog must not write Enter either.
 	validTarget := managedOrigin(m)
-	msg, confirmed = e.s.confirmClaudeModelSwitch(info.ID, run, &validTarget, false)
+	msg, confirmed = e.s.confirmClaudeModelSwitch(t.Context(), info.ID, newModelSwitchTarget(validTarget, m.LaunchID, providers.RunTranscript(m)), false)
 	if msg != "" || confirmed {
 		t.Fatalf("allowConfirm=false confirmed = (%q, %v), want (\"\", false)", msg, confirmed)
 	}
@@ -359,7 +489,7 @@ done
 	idle := idleScreen
 	currentScreen.Store(&idle)
 	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
 
 	root, _ := e.repos()
 	ws := e.workspace(root)
@@ -487,7 +617,7 @@ done
 	idle := idleScreen
 	currentScreen.Store(&idle)
 	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
-	modelSwitchScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) { return *currentScreen.Load(), nil }
 
 	root, _ := e.repos()
 	ws := e.workspace(root)
@@ -616,5 +746,57 @@ done
 	e.api(http.MethodPost, "/api/agents/"+run+"/model", map[string]any{"model": "claude-opus-4-6", "resume": false}, &sw2)
 	if !sw2.Switched || sw2.Model != "claude-opus-4-6" {
 		t.Fatalf("back-to-back second /model = %+v, want Switched=true", sw2)
+	}
+}
+
+func TestModelCommandAckMatchesSubmissionAcrossReload(t *testing.T) {
+	s, m, _ := managedInputFixture(t)
+	path := providers.RunTranscript(m)
+	command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, path)
+	write(t, path, "")
+	if !command.matchesRecord(path) {
+		t.Fatal("first transcript rejected")
+	}
+	appendQueueTranscript(t, path, "{}\n")
+	if !command.matchesRecord(path) {
+		t.Fatal("normal append changed transcript identity")
+	}
+	now := time.Now().UTC()
+	q, err := s.queue.get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.SubmittedAt = now
+	q.doc.SubmittedInput = &queueInput{}
+	q.doc.Notice = "unrelated"
+	err = q.writeOrdinaryDoc(m.ID)
+	q.mu.Unlock()
+	s.queue.release(m.ID, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadQueueHub(t, s)
+	write(t, path+".new", "{}\n")
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	command.submittedAt = now
+	if err := s.queue.ackCommand(command); !errors.Is(err, errWakeOrigin) {
+		t.Fatalf("replacement transcript acknowledged submission: %v", err)
+	}
+	command = newModelSwitchTarget(managedOrigin(m), m.LaunchID, path)
+	for _, at := range []time.Time{now.Add(-time.Second), now} {
+		command.submittedAt = at
+		if err := s.queue.ackCommand(command); err != nil {
+			t.Fatal(err)
+		}
+		var doc queueDoc
+		if err := store.Read(m.ID, queueFileName, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Notice != "unrelated" || doc.SubmittedAt.IsZero() != at.Equal(now) || (doc.SubmittedInput == nil) != at.Equal(now) {
+			t.Fatalf("receipt %v changed the wrong queue state: %+v", at, doc)
+		}
 	}
 }

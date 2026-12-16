@@ -53,11 +53,11 @@ non-UTF-8/NUL text are rejected. Reports are text, without an extension restrict
 Missing declarations, unsafe paths and unreadable files are errors, never a
 fallback to `task diff` or a transcript search. Plain `task read` is unchanged.
 
-Argo is a Mac app for working on a remote dev machine: a multi-repo explorer,
-editor, global search, split terminals and the agent team, in one window.
-`argo` runs on the dev machine; the Mac app (or a browser) talks to it over
-an SSH tunnel. This file is the contract between the daemon, the web UI and
-the Mac shell. Change it here first.
+Argo brings local and remote workspaces, terminals, code and conversations
+into one window. The Mac app runs its own local service and connects to remote
+services through a paired TLS gateway, directly or over Tailcat. Each Linux
+host installs and updates its own runtime. This document describes the API
+shared by the daemon, web UI and Mac app.
 
 ## Table of Contents
 
@@ -135,7 +135,9 @@ only an explicitly plain ptyd terminal is treated as a user call.
 
 ## Transport and auth
 
-- `argo serve [--port 3430] [--token-file PATH]` listens on 127.0.0.1 only.
+- `argo serve [--port 3430] [--token-file PATH] [--local]` binds HTTP to
+  127.0.0.1. The default mode also starts the TLS gateway on `gateway.listen`
+  (default `0.0.0.0:6779`). Local mode skips the gateway and Tailcat.
 - Token: 64 hex chars in `~/.local/state/loom/token` (0600, created on first
   start; refuse to start if the file is group/world readable). Every request
   needs `Authorization: Bearer <token>`, or the `loom_<port>` cookie set by
@@ -190,7 +192,7 @@ only an explicitly plain ptyd terminal is treated as a user call.
   back a table the other changed. WebSockets a session opened are closed
   within a second of the session ending (revoked, expired, evicted); Bearer
   WebSockets are not affected.
-- `argo token` prints the token (the Mac shell reads it over SSH).
+- `argo token` prints the local token. The Mac app uses the paired gateway for remote access.
   `argo token --revoke-sessions` ends every browser session; a running serve
   sees the rewritten file on its next request and closes those sessions'
   WebSockets.
@@ -323,12 +325,18 @@ Terminals live in the daemon and survive the window closing (reattach).
   当前名、创建时名称快照和读取错误统一先经既有 `redact.Text` 脱敏，再单行化/截断；execution ID 原样保留。
   creator 的展示字段变化复用现有 tab 重绘，不新增轮询；旧记录没有 creator，界面显示「未记录」。task 与 terminal 的
   存活/退出状态分别展示，creator 不参与权限、删除、收拾预选或自动清理。
-- `POST /api/terminals` `{ws, cwd, command?: [argv], cols, rows, title?, sourceTerminal?, splitDirection?, ui?, focus?}` →
+- `POST /api/terminals` `{ws, cwd, command?: [argv], cols, rows, title?, sourceTerminal?, splitDirection?, ui?, focus?, display?}` →
   terminal. Default command is the user's login shell. `cwd` must be inside
   a root. `sourceTerminal` (a terminal of the same `ws`): start where that
   terminal is now (its `cwdNow`, read from ptyd in this request) if that is
   inside a root, else at its start `cwd`; an unknown or foreign id keeps `cwd`.
   The page sends it for 新建终端 (⌘T) from a focused terminal.
+  Hosts advertising `terminal.display` accept an optional `display` on
+  terminal and agent creation. It sets the initial herdr-core colors before
+  the program can issue its first query. For example,
+  `{"fg":"#f2f2f2","bg":"#181818","cursor":"#ffffff","cell":[16,32]}`.
+  Supply all three colors as `#rrggbb`. The optional `cell` gives the width
+  and height in device pixels, each an integer from 1 to 1024.
   `splitDirection: "right"|"down"` instead dispatches the existing page split
   action beside `sourceTerminal`; this mode requires a same-workspace source
   and returns its acknowledged UI result. The split consumer creates a new
@@ -458,8 +466,21 @@ Terminals live in the daemon and survive the window closing (reattach).
   `{type: "title", title}`. On connect the server first replays the last
   1 MiB of output so a reattached view shows the screen.
   With `?flow=1[&since=N]`, `{type:"snapshot", offset, end, cols, rows,
-  sizes:[{offset,cols,rows}], prefix, resume, modes, blocks, outputEndSupported}` describes the
-  replay. `end` is its exclusive byte cursor, captured with the snapshot;
+  sizes:[{offset,cols,rows}], prefix, resume, modes, blocks, outputEndSupported, displaySupported?}`
+  describes the replay. When `displaySupported` is true the visible viewer
+  in the focused window can send `{type:"display", display}` after replay,
+  on theme or cell changes and when regaining focus. These messages consume
+  no input origin or output credit. herdr-core uses the colors for OSC 10,
+  11 and 12. In 0.1.22, OSC 4 still reports the core's indexed palette.
+  The page draws ANSI colors using the selected theme.
+  Windows sharing a focus counter can attach with `focusGroup=G` (an opaque
+  ID of up to 64 bytes) on both the new and existing terminal IO endpoints.
+  They include the same positive, safe-integer `focusSeq` in `resize` and
+  `display` until another window takes focus or the connection changes.
+  A new claim advances the counter. For each terminal, older claims in
+  that group are ignored while any of its connections remain. Ungrouped
+  viewers retain arrival order.
+  `end` is its exclusive byte cursor, captured with the snapshot;
   short frames and idle time do not mark its end. `cols/rows` apply at the
   replay start; `sizes` records subsequent PTY size changes at byte offsets.
   Live `{type:"resize",cols,rows}` events preserve the same ordering. The
@@ -504,7 +525,8 @@ Terminals live in the daemon and survive the window closing (reattach).
 - WebSocket `/api/terminals/new/io?ws=&cwd=&sourceTerminal=&context=&title=&cols=&rows=&flow=1`
   (N8): `POST /api/terminals` and the new terminal's first io socket in one
   upgrade; the page's 新建终端 and 拆分 use it. The query takes the POST
-  fields (no `command`). The first text frame is `{type:"created",
+  fields (no `command`). Encode `display` as URL-escaped JSON.
+  The first text frame is `{type:"created",
   terminal}` (the POST reply); the stream that follows is the io socket's
   from offset 0. The page answers `{type:"created"}`: only then the terminal
   is kept, a socket that ends before it (the page went away while the PTY
@@ -663,8 +685,14 @@ Kimi, Crush, Goose, Aider, Droid, Kiro CLI, Antigravity), plus wrappers,
 login-shell aliases and commands learned from real use.
 
 - `GET  /api/agents/profiles` → `[{name, engine, command, available}]`
-- `POST /api/agents` `{ws, cwd, profile, leader?}` → terminal with `agent: {run}`;
-  the CLI gets observer hooks (providers.LaunchArgs). The lead/team prompt is
+- `POST /api/agents` `{ws, cwd, profile, leader?, display?, prompt?, images?}` → terminal with `agent: {run}`.
+  The optional `display` follows the terminal creation schema above.
+  Hosts advertising `agents.opening-images` accept `images` as an array of
+  host paths returned by `POST /api/paste-image`. The images and optional
+  prompt form one opening message. A launch waiting for worktree setup
+  retains the same message through retries. Check the host capability
+  before uploading or launching with images.
+  The CLI gets observer hooks (providers.LaunchArgs). The lead/team prompt is
   injected only when `leader` is true (the ＋ menu's 「团队 Leader」 toggle,
   this launch only); omitted is an ordinary agent. The chosen mode is stored
   in the run manifest (restore keeps it), a native fork inherits it, and a
@@ -1010,7 +1038,7 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
 ## Health
 
 - `GET /api/health` → `{version, uptime, rg: bool, user, host}`; requires auth
-  - D64：还带 `api`（整数，页面↔Argo 协议版本，`internal/apiproto.Version`，只在不兼容变更时加 1）。Mac 版 Argo 的单窗口直接调用每台开发机的 Argo；协议低于 Argo 的最低值（`LoomdAPI.minimum`，缺字段按 0）的主机不接入：不读口令、不登记桌面路由、不加载页面，主机行状态为 `needs-upgrade`（「需要升级」），唯一的操作「升级」（`hostAction` op `upgrade`）推送 Argo 自带的 Argo，自动升级关掉时也推送。不恢复逐项能力门控（cap_gates B1）。
+  - D64 还带 `api`（整数，`internal/apiproto.Version`，仅在不兼容变更时递增）。低于 `LoomdAPI.minimum`（缺字段按 0）的主机进入 `needs-upgrade`，不读口令、不登记桌面路由、不加载页面。用户在该主机更新服务后重新连接。
 - `warnings` 为启动时恢复可选界面状态的警告数组（正常为 `[]`），每项为
   `{component, reason, backup, message}`。`backup` 是 0600 的原字节备份路径，
   `message` 为可直接展示的中文提示。警告保留至该服务进程退出；不代表核心数据被重置。
@@ -1058,7 +1086,7 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
 用户追加：以 herdr 为主体（终端在左），右边是 VS Code（文件树 + 编辑器）；
 引入 Orca 的工作区概念（一个需求一个工作区，可给每个仓库开 worktree）；
 左右要联动（Trae 那种：编辑器里复制或选中代码，Agent 窗口里直接得到带文件和行号的引用）；
-必须支持远程；对齐 Orca：关掉 app、断开 SSH、重启或升级 Argo 都不影响正在跑的终端和 Agent。
+关闭客户端、网关断开或重启页面服务时，ptyd 继续持有终端和 Agent。
 以下条目与上文冲突时以本节为准。
 
 ## 布局（网页）
@@ -1119,15 +1147,14 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
 
 - `argo serve --daemon`：已在跑（端口上 `/api/health` 能用口令访问）就直接退出 0；否则
   `setsid` 脱离会话、标准输入输出改到 `~/.local/state/loom/loomd.log`、写 `loomd.pid` 并 flock，
-  父进程等到健康检查通过后退出。这样从 `ssh host argo serve --daemon` 启动时 ssh 能立即返回，
-  SSH 断开不影响 Argo。
+  父进程等到健康检查通过后退出，关闭启动它的终端也能继续运行。
 - 对齐 Orca：终端由一个独立、长期运行的终端守护进程 `argo ptyd` 持有（Orca 的
   `daemon-entry.js --socket` 同款做法），`argo serve` 只是它的客户端。ptyd 用 setsid 脱离，
   持有全部 PTY、子进程和每个终端 1 MiB 回放缓冲，在 `~/.local/state/loom/ptyd-v1.sock`
   （目录 0700，socket 0600，只接受同 uid，检查 SO_PEERCRED）上服务，
   `argo serve` 启动时连接已有的 ptyd，没有就拉起；socket 名带协议版本，升级 Argo
   时只要协议版本不变就复用正在跑的 ptyd，终端不受影响（协议版本变化属于破坏性升级，要在发布说明里写明）。
-  因此关闭 Mac app、断开 SSH、重启或升级 `argo serve` 都不会结束终端和 Agent；只有
+  因此关闭 Mac app、网关断开、重启或升级 `argo serve` 都不会结束终端和 Agent；只有
   `DELETE /api/terminals/{id}`（关闭该终端标签）或进程自己退出才结束。普通终端的子进程退出后，ptyd
   保留退出码和最后画面，直到终端被删除。托管 Agent 的 CLI 自行退出（正常或非零）时，`_agent`
   先照常写入 runtime 的退出码和结束原因，再通过独立的 `release-agent-safe` 操作由 ptyd 核实 wrapper 身份，
@@ -1146,8 +1173,7 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
   `argo status --json` 的 `ptyd` 对象除 `running`、`verified`、`pid` 外，还通过 `terminals`、`alive`
   分别给出终端总数和存活数；两个计数与 PID 来自同一次列表握手。ptyd 未运行或不可达时计数为 0，
   不影响其它状态输出。
-- 远程：Mac 壳通过 SSH 隧道连接任意已保存主机；浏览器访问时用户自己 `ssh -L 3430:127.0.0.1:3430 host`
-  后打开 `http://127.0.0.1:3430/?t=<token>`。
+- Mac 通过已配对的 TLS 网关访问远程主机。主机本地的浏览器可以使用 `http://127.0.0.1:3430/`。
 
 ## 网页命令 id 增补
 
@@ -1318,29 +1344,16 @@ agentdesk 时期的 `AGENTDESK_RUN_ID` 改为 `LOOM_RUN_ID`；观察插件名 `l
 
 ---
 
-# v1.4 增补（2026-10-31）：远程 server 自动部署
+# 远程服务的安装与更新
 
-远程那一端的 server 就是 Argo。和 VS Code Remote、Orca 一样，Mac app 连接时自动把它装到开发机上，
-用户不需要手动部署。
+Linux 服务由主机用户自行管理。Mac 通过配对后的网关连接，版本协商不改写远程文件。命令示例及旧版迁移请看 [连接远程](../README.md#连接远程)。
 
-- `argo version --json` → `{"version": "...", "commit": "...", "ptyd": 1, "build": 0}`。`build` 是编译时由 `LOOM_BUILD` 注入的单调递增整数（`mac/build.sh` 把 Mac 包的 `CFBundleVersion` 同时传给自带 Argo）；没有注入的开发构建和测试为 0。旧版 binary 没有这个字段，读取方按 0 处理。
-- Mac app 自带 `Argo.app/Contents/Resources/remote/linux-{amd64,arm64}/{argo,rg}` 和 `remote/manifest.json`
-  （每个文件的 sha256、Argo 版本、commit、ptyd 协议和 `build`；`mac/remote.sh` 把同一个 `LOOM_BUILD` 写进两个 linux Argo 的 ldflags 和 manifest）。
-- 连接流程（一次 ssh 往返探测）：`uname -m`、`<argo> version --json`、`sha256sum <argo>`、
-  `command -v rg || test -x ~/.local/bin/rg`。
-  - Argo 不存在或 sha256 与自带的不同 → 通过 ssh 标准输入上传到 `~/.local/bin/.Argo.<随机>`，
-    校验 sha256、`chmod 755`、`mv -f` 原子替换（正在运行的旧进程不受影响）。
-  - 旧版 `argo serve` 正在运行且版本不同 → `argo stop` 后再 `serve --daemon`。ptyd 协议版本相同则保持运行，
-    终端和 Agent 不受影响；协议版本不同时提示用户「升级会结束开发机上的终端」，确认后才继续。
-  - 开发机没有 rg → 同样上传自带的 rg 到 `~/.local/bin/rg`。
-  - 架构不是 x86_64/aarch64，或 app 里没带对应文件 → 提示手动部署，不阻止已安装的 Argo 继续使用。
-- 主机配置增加「自动安装和升级 Argo」开关（默认开）；关掉时只用已有的 Argo。自定义 Argo 路径同样适用。
-- 构建：开发机上 `make remote` 交叉编译 `bin/linux-amd64/argo`、`bin/linux-arm64/argo`（CGO_ENABLED=0）；
-  `mac/build.sh` 在 Mac 上有 Go 时自己交叉编译，否则从 `LOOM_REMOTE_BINS=<目录>` 取（可以先
-  `scp -r devbox:<repo>/bin/linux-* <目录>`）；rg 下载固定版本 ripgrep 15.2.0 musl 发行包并校验 sha256：
-  - x86_64-unknown-linux-musl：`33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c`
-  - aarch64-unknown-linux-musl：`800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915`
-- 手动部署仍可用：开发机上 `make install`（到 `~/.local/bin/argo`），或 `make deploy HOST=<ssh 主机>`。
+- 首次安装使用同一条 Release 的 `argo-install.sh` 和 `argo-linux-amd64` 或 `argo-linux-arm64`。脚本接受 `--proxy URL` 用于首次下载。它核对内置 SHA-256，再由 `setup` 安装、保存显式代理、设置自启动并打印配对码。离线时使用 `sh argo-install.sh --binary PATH`。已有安装使用 `argo pair`。
+- `argo version --json` 输出当前可执行文件的版本、提交、build 和 ptyd 协议等信息。服务的运行状态以 `argo status` 为准。
+- `argo update [--check] [--binary PATH] [--link PATH] [--json]` 在 Linux 服务所在主机运行。在线检查读取 `argo-linux.json`，按架构选择摘要。安装时核验程序的摘要、版本、build 与提交。`--check` 不安装或重启。离线模式会运行给定的程序，必须先核实来源与摘要。
+- `--link PATH` 指向原安装入口。运行时须与服务看护进程的回滚链接一致，停服后可用它选择自定义安装。相对路径按调用命令的工作目录解析。请勿选择 `argo-cli` 别名或版本库内的二进制。
+- JSON 结果含 `status`、`current`、`target`、`sha256`、`link`、`available` 和 `restarted`。安装后的路径见可选字段 `path`。更新前须通过实例、版本、状态格式和终端接管检查。看护进程继续监测启动失败并按需回退。
+- 旧版缺少更新命令时，先用新二进制预检，记录原服务启动参数和链接路径，再由原管理器停启服务并在停机时执行 `install --link PATH`。自定义路径沿用原值，避免启动第二套服务。
 
 ---
 
@@ -1533,7 +1546,7 @@ Argo 也要嵌入浏览器；大部分 Agent 跑在开发机上，需要 compute
 - **终端渲染**：xterm 用 WebGL 渲染器（@xterm/addon-webgl，WKWebView 支持 WebGL2；上下文丢失时退回 DOM 渲染器）；
   不可见的终端不渲染（容器 display:none，xterm 自己的 IntersectionObserver 会暂停）；scrollback 默认 5000 行。
 - **输出洪泛**：ptyd/argo 把 PTY 输出按 ≤8 ms 或 ≤64 KiB 合帧再发；页面用 xterm `write(data, callback)` 做水位控制
-  （未处理字节 > 1 MiB 时暂停读这个终端的 socket，降到 256 KiB 再恢复），让背压沿 WebSocket/SSH 传回 ptyd，
+  （未处理字节 > 1 MiB 时暂停读这个终端的 socket，降到 256 KiB 再恢复），让背压沿 WebSocket 与网关传回 ptyd，
   ptyd 的 1 MiB 环形缓冲兜底。`cat` 一个 50 MB 文件时界面仍可操作（主线程单次长任务 < 100 ms）。
 - **切换上下文**：当前工作区所有终端的 xterm 实例和 socket 保持；切到别的工作区时释放上一个工作区的 xterm（回来时回放）。
   同工作区内切换上下文 < 100 ms（不重建终端，不重载 VS Code）。避免 Orca 那种「切回去重放上千行卡顿」：回放只发生在
@@ -1543,7 +1556,7 @@ Argo 也要嵌入浏览器；大部分 Agent 跑在开发机上，需要 compute
   尊重 prefers-reduced-motion。
 - **Agent 事件**：events 推送后 200 ms 防抖再拉快照，只重绘变化的卡片/行。
 - **浏览器窗格**（方案定后适用）：帧确认后再发下一帧；解码用 `createImageBitmap`；窗格不可见时停止 screencast。
-- **Mac 壳**：不在主线程做同步 IO（ssh、文件、端口探测都在后台队列）；隧道断开重连期间不重载页面。
+- Mac 壳在后台队列处理网关连接、文件和端口探测。网关重连期间保留页面。
 - 测量：e2e 里用 CDP `Performance.getMetrics` 和长任务（PerformanceObserver longtask）记录：空闲 30 秒 CPU、洪泛期间最长任务、
   上下文切换耗时、每个 VS Code iframe 的 JS 堆。交付说明里列出数字；Mac 上 WKWebView 的真实数字由用户在 Mac 上测一次。
 
@@ -1599,22 +1612,15 @@ Argo 也要嵌入浏览器；大部分 Agent 跑在开发机上，需要 compute
 - Argo 侧接口：`/api/browser/host`（壳专用 WebSocket）、`GET /api/browser/tabs`（给网页之外的调试用）；browserd/CDP
   方案取消，开发机上不跑 Chromium。
 
-## 大文件不打包（替代 v1.4、v1.5 的打包和上传部分）
+## 运行时和可选依赖
 
-- Mac app 只带 `remote/linux-{amd64,arm64}/argo`、本地 Darwin `argo` 和对应 manifest（D39 不再带本地编辑器）。
-- ripgrep、openvscode-server 由开发机 Linux serve 在后台自动下载；CLI 也可用 `argo rg install`、`argo vscode install`（`--tarball` 只用于离线包；默认从固定 URL 下载，
-  校验 v1.4/v1.5 里写的 sha256；遵循 `HTTPS_PROXY`/`https_proxy`、`~/.config/loom/config.json` 的 `network` 和 SOCKS `ALL_PROXY`，同一套选择也用于浏览器 `connect` 出网；需要持久化时用「设置 › 连接与网络」或 `argo setup --proxy <url>`（见第 7 轮增补）；`NO_PROXY` 语义见文末第 6 轮增补）。
-  `--tarball <path>` 仍可用于离线安装。Mac 连接不等待可选依赖；网页显示后台进度与失败重试。
-- `mac/build.sh` 不再下载 rg 和 openvscode tarball。
+- Mac 包只含匹配本机架构的 Darwin 运行时和 Tailcat。Linux 程序独立发布。
+- 在 Linux 上，Argo 可在后台下载 ripgrep 和 openvscode-server，使用固定版本与摘要校验。代理由 Linux 主机配置。离线安装可给 `setup` 指定 `--rg-tarball PATH` 和 `--vscode-tarball PATH`。可选资源的下载不阻塞连接。
 
-## v1.8 补充（Orca 实现调研后）
+## 浏览器标签和开发机网络
 
-已从 Orca 源码确认（stablyai/orca 1bd67185，安装包 v1.4.240）：Orca 远程模式下浏览器也在 Mac 上渲染（Electron 的 Chromium），
-cookie 存在 Mac；但**出网走开发机**（session 设 SOCKS5 → Mac 本机 SOCKS → SSH 通道 → 开发机，DNS 在开发机解析，localhost 指开发机）；
-开发机上的 Agent 通过命令级 RPC（43 个白名单方法，不开放 cookie/header/原始 CDP）让 Mac 执行。Argo 照此修正：
-
-- **出网经开发机**（主机设置「浏览器经开发机出网」，默认开）：隧道 ssh 增加 `-D 127.0.0.1:<socks 端口>` 动态转发
-  （socks 端口和本地端口一样按主机固定），浏览器标签的 `WKWebsiteDataStore` 设置
+Mac 上的浏览器标签由 WKWebView 渲染。开启「浏览器经开发机出网」时，本机 SOCKS5 监听器通过配对网关的 `connect` 流转发连接。
+SOCKS 端口按主机固定。浏览器标签的 `WKWebsiteDataStore` 设置
   `proxyConfigurations = [ProxyConfiguration(socksv5Proxy: 127.0.0.1:<socks 端口>)]`。这样 Agent 给的 `http://localhost:8080`
   打开的是开发机上的服务，内网域名在开发机解析。需要 **macOS 14+**（proxyConfigurations），Mac 壳最低版本因此改为 macOS 14。
   每台主机一个独立的数据存储（`WKWebsiteDataStore(forIdentifier: host.id)`，macOS 14+），登录态按主机隔离、互不覆盖；
@@ -1624,8 +1630,6 @@ cookie 存在 Mac；但**出网走开发机**（session 设 SOCKS5 → Mac 本�
   （BG117-01）删除主机时，关掉它的窗口后删除这两个数据存储（Cookie、localStorage、缓存）和第三方 Cookie 偏好；确认框写明会清除登录状态。
   WebKit 在存储仍被占用时会拒绝删除：待删的存储记在 `loom.dataStores.pendingRemoval`，WebKit 确认后才移出，下次启动再删一次；失败写日志并发通知。
   从未创建过的存储直接视为已删除（按 id 查询会新建，所以先列出已有的标识）。
-  - 待 Mac 上实测：WebKit 对 localhost/127.0.0.1 是否也走代理；SOCKS 是否远端解析域名。localhost 不走代理时，
-    壳对 `localhost`/`127.0.0.1` 的地址改用按需 `-L` 端口转发映射（只对用户或 Agent 实际打开的端口）。
   - 关掉这个开关时，浏览器直接走 Mac 自己的网络。
 - **Agent 接口只开放命令级白名单**（v1.6 的命令集），不开放 cookie、请求头、原始调试协议、Mac 文件、剪贴板。
 - **Orca 白屏的真实原因**（修正 v1.6）：Electron 43 本身没拦请求，是页面用 `navigator.permissions.query({name:'local-network'…})`
@@ -1724,7 +1728,7 @@ Conductor、Paradev、VS Code、xterm.js 等）。与前文冲突时以本节为
   **连接节奏（web_perf_a）**：一个终端在一次页面加载里只连一次 io；切走工作区时它停放在 pool 里继续收输出，切回不重连，只有页面重载或被 LRU 释放才再连。
   切到一个工作区时先连可见 tab 的终端，同一时刻连上紧跟其后那个 tab 的终端（最可能的下一次切换；浏览器对同一主机的 WebSocket 握手按创建顺序逐个进行，
   晚创建的会排在切换同时打开的 watcher 等连接后面）；其余隐藏终端要等可见终端进入 live（收完首屏回放）之后才在后台逐个连上，
-  同时最多 2 个（含上面那个），可见终端正在连接或回放、用户 500 ms 内有过按键、可见终端 150 ms 内有输出时暂停（持续有输出的终端最多拖 2 s 放行一个）。
+  同时最多 2 个（含上面那个），可见终端正在连接或回放、用户 500 ms 内有过按键、可见终端 150 ms 内有输出时暂停。持续有输出时，下一条连接最多等 2 秒除以排队数，间隔下限 150 ms。
   用户点开一个还没轮到的隐藏 tab 时它立刻连接（插队），队列从这个 tab 之后接着走。
 - **cwd 追踪用 shell 集成**：ptyd 为 bash/zsh 注入一个最小 rcfile（先 source 用户原有的 rc），只发 OSC 7（cwd）、OSC 133 A/C/D
   （提示符与命令边界）；`cwdNow` 取 OSC 7 最新值，没有时才读 `/proc`。终端里的相对路径链接按 `cwdNow` 解析。不改用户的任何 rc 文件。
@@ -2101,10 +2105,9 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
 
 ---
 
-# v1.14 增补（2026-10-31，用户选定）：不走 SSH，像 Orca 一样直连配对
+# 远程连接与设备配对
 
-用户：「不要用 22 这个 ssh」，选定「像 Orca 一样直连配对」（用户当前的 Orca 就是开发机上 `orca-ide serve --port 6768 --pairing-address` 的配对模式）。
-**替代** v1.4、v1.8、v1.10、v1.13 里所有基于 SSH 的部分（`ssh -L/-D/-R` 隧道、`ssh host Argo …` 启动与部署、ControlMaster）。Mac 壳不再调用 ssh。
+安装与更新由 Linux 主机上的用户执行。Mac 只需要已配对的网关和双方协商的能力。
 
 ## 网关 argo gateway
 
@@ -2123,40 +2126,34 @@ v1.11 的 MR 只是可选的附加来源。与前文冲突时以本节为准。
 - **连接**：每条逻辑流一条 TLS 连接（TLS 1.3 会话复用，开销小，无队头阻塞）。握手后客户端先发一行 JSON 头：
   `{"v":1, "device":"<id>", "token":"<device token>", "op": ...}`，网关校验后按 op 处理：
   - `http`：转发到 127.0.0.1:3430（Mac 壳在本机 127.0.0.1:<本地端口> 开监听，每个 TCP 连接对应一条 `http` 流；WKWebView 和 URLSession 照旧访问本地端口）。
-  - `token`：返回 Argo 的 HTTP 口令（替代 `ssh host argo token`）。
-  - `connect {host, port}`：由开发机发起 TCP 连接并双向转发——Mac 壳本地 SOCKS5 服务把浏览器标签的出网请求转成 `connect` 流（替代 `ssh -D`，v1.8 出网经开发机）。开发机按文末第 6 轮增补的代理选择出网；代理失败立即返回错误。
+  - `token`：返回 Argo 的 HTTP 口令。
+  - `connect {host, port}`：由开发机发起 TCP 连接并双向转发——Mac 壳本地 SOCKS5 服务把浏览器标签的出网请求转成 `connect` 流。开发机按文末第 6 轮增补的代理选择出网；代理失败立即返回错误。
   - `control`：长连接，承载心跳（15 秒）、反向通道开流通知、版本与能力协商。服务端 hello 为
-    `{"type":"hello","proto":1,"api":N,"version","commit","build","ptyd","arch","heartbeat":15,"capabilities":[…],"rolledBack":[{"sha256","reason"}]}`（`api` 见 D64；`rolledBack` 见下文「已回滚的版本」，没有记录时是空数组，旧 Argo 不发）；
-    `build` 就是 `argo version --json` 里的单调 build（旧 Argo 没有该字段，Mac 按 0 处理），
-    Mac 在推送自带 Argo 之前先用 `hello.build` 与自己的 build 比较，降级时直接弹确认，不必先上传约 30 MB 再被拒绝。
-    旧 Mac 忽略未知字段。
+    `{"type":"hello","proto":1,"api":N,"version","commit","build","ptyd","arch","heartbeat":15,"capabilities":[…]}`。
+    `build` 与 `argo version --json` 一致。`api` 用于连接兼容性检查，双方忽略未知字段。
     Mac 的 hello 为 `{"type":"hello","version","capabilities":[…],"lastDisconnect":{…}}`；`lastDisconnect`（UD-08）只在有上次断线要报时出现，见下文「Mac 断线记录」。
   - `attach {stream}`：反向通道——开发机上的 unix socket 有新连接时，网关经 control 通知 `{type:"open", stream, channel}`，Mac 新开一条 `attach` 流，
     再连到 Mac 本地目标（例如 adb 的 127.0.0.1:5037）。
-  - `upgrade {sha256, size, force?, allowDowngrade?, replaceCommit?}`：TLS 就绪后发头，紧接着上传恰好 `size` 字节的新版 Argo，收完整份文件并校验安装后才回**唯一一行** `{"ok":true,"version","commit","ptyd","build","path"}`，没有上传前的确认行。头校验失败或已有升级进行中可立即回错误并关闭；客户端边上传边读回复，优先显示服务端拒绝原因。连接限时 10 秒，上传与安装共用 `max(120 秒, size/50000 秒)` 总期限。按 v1.10 的版本目录 + 软链安装后 `serve` 用新二进制重新 exec（相同 ptyd 协议下终端、Agent 不受影响）；`force:true` 仅在用户明确确认 ptyd 协议冲突后发送。
-    - **拒绝降级**：服务端先运行新二进制的 `version --json` 取得 `build`（旧二进制没有该字段，按 0 处理）。新 build **严格小于**当前运行的 build 且请求没有 `allowDowngrade:true` 时，用 `CodeFailed`（`failed`）拒绝，不安装、不重启，文案为「拒绝降级：开发机上运行的是较新的 Argo（build N），这台 Mac 上的 Argo 自带的是 build M。请把这台 Mac 上的 Argo 升级到新版本；确实要回退时，在新版 Argo 里确认降级，或者按 README「回退到旧版本」手动操作。」build 相等、更大或 `allowDowngrade:true` 时按原有逻辑安装。旧壳（例如 A）会把这段 `CodeFailed` 作为非致命错误显示在连接提示里，用户能看懂要升级 Mac 上的 Argo。
-    - `allowDowngrade` 只由新版 Mac 在用户确认回退后发送；默认 false。
-    - **拒绝替换（IN-05）**：新旧 build 号相等且大于 0、但 `commit` 不同（两台 Mac 从不同分支在同一深度构建，`rev-list --count` 相同）时，请求里的 `replaceCommit` 不等于开发机上正在运行的 commit（或为空）就用 `CodeFailed` 拒绝，文案以「拒绝替换：」开头并给出两个提交。新版 Mac 不会自动推送这种版本：状态栏显示「Argo 来自另一个提交」和「替换…」入口，用户在确认框里选「确定替换」后才带 `replaceCommit:<确认时看到的运行中 commit>`；确认之后另一台 Mac 先推了别的版本时，这个 commit 已经不是运行中的那个，网关照样拒绝，不会覆盖对方刚推的版本；拒绝过的（主机、build、两个提交）组合不再重复询问。build 0（`make install`、旧包）没有编号，按普通升级处理。`allowDowngrade` 不能代替 `replaceCommit`。
-    - **已回滚的版本（IN-06）**：supervisor 回滚一个升级时，把失败二进制的 sha256 和原因（「没有在时限内通过健康检查」「退出（代码 N）」等）写进 `~/.local/state/loom/supervise/rolledback.json`（0600，同一 sha 只留一条，最多 16 条），serve 和 supervisor 重启后仍然有效。网关在 hello 的 `rolledBack` 里列出这些 sha，并在收到 `upgrade` 头时就拒绝同一个 sha（`CodeFailed`，不读上传内容、不重启），文案说明「已回滚」、原因和 `argo rollbacks clear`。新版 Mac 发现自带的 Argo 在列表里就不推送，状态栏显示「这个版本已回滚」，悬停是原因与下一步。`argo rollbacks` 列出记录，`argo rollbacks clear` 清除后下次连接会重新推送并健康检查。
-- **回复顺序**：`pair` / `token` 只回一行结果；`http` / `connect` 先回接受行再双向传字节；`control` 先回接受行再发 hello/心跳；`attach` 先回接受行再交付反向字节。`upgrade` 按上述收完文件再回结果，客户端不能复用“先等接受行”的开流流程。
+  - 保留对旧客户端 `upgrade` 头的明确拒绝。网关回复 `unavailable` 并关闭流，提示在远程执行 `argo update`，不接受二进制正文。
+- **回复顺序**  `pair` 和 `token` 只回一行结果。`http`、`connect` 先回接受行再双向传字节。`control` 先回接受行再发 hello 和心跳。`attach` 先回接受行再交付反向字节。
 - **安全**：所有 op 都要设备凭据（`pair` 除外，需一次性密钥）；凭据比较用常量时间；同一来源 IP 每分钟失败超过 20 次封禁 10 分钟；TLS 私钥、设备表 0600；
   网关日志不记 token。证书指纹变化时 Mac 拒绝连接并提示「开发机证书变了，可能是重装或中间人，请重新配对」。
   control 关闭只记录首次终止原因：`client_close`（客户端 EOF）、`read_error` / `write_error`（带传输错误）、`heartbeat_timeout`、`server_close`（服务关闭或撤销设备）。不记录控制消息内容或口令；客户端 EOF 不能单独判定用户是否退出 App。
 - **常驻**：`argo autostart enable` 让开发机重启后自动起来（有 `systemctl --user` 就写 user unit，否则 crontab `@reboot`）；`disable` 撤销。
 - **卸载**：`argo uninstall [--dry-run] [--delete-worktrees]` 先列出要停止的 serve/看护进程/ptyd（及仍在运行的终端）、要关闭的自启动、要删除的 Argo 自有路径（`~/.local/share/loom`、`~/.local/state/loom`、`~/.config/loom`、`~/.cache/loom`、`$XDG_RUNTIME_DIR/loom`、指向数据目录的 `~/.local/bin/argo`、指向这些目录的 `/tmp/loom-<uid>-*` socket 别名）及要删除的大小，和保留项（`~/.local/bin/rg`、Argo 目录以外的仓库、CLI 自己的数据）。这些目录里的 git 工作树和独立仓库（目录里有 `.git`，不跟随符号链接；未配置 `tasks.worktreeRoot` 时任务/同题比较的工作树在 `<DataDir>/worktrees`）逐个列出分支、未提交改动数（含未跟踪文件）、被 .gitignore 忽略的文件或目录数（按目录计）、独立仓库不在任何远程上的提交数（分支、标签和当前 HEAD 上的，含分离 HEAD；还没有提交的空仓库按 0 计）、分离 HEAD 的 linked 工作树不在任何分支/标签/远程上的提交数，会丢东西的在终端里标红；默认保留（删除时绕开它们和通往它们的目录），`--delete-worktrees` 时在 `yes` 之后还要输入 `delete-worktrees`，删除后对各主仓库 `git worktree prune`。根目录是符号链接时只删链接，清单如实写明。`--dry-run` 到此为止。顺序：先查当前 shell 的祖先进程和其它不会被停止的进程有没有在运行这些目录里的程序（有就拒绝，什么都不停）→ stop → 结束经核验的 ptyd → 再查一次进程 → 再扫一次工作树（保留模式保留此刻存在的全部；删除模式与确认时不同就停下）→ 关闭自启动 → 删除；任一步失败都不删文件，部分删除失败时工作树不动，可重新执行。在 ptyd 托管的终端里执行时拒绝（结束 ptyd 会结束执行它的 shell）。
-- **磁盘满**：网关 `upgrade` 收到头后先检查 InstallRoot 所在分区至少有 2×size 可用，否则 `failed`「开发机磁盘空间不足：<目录> 所在分区只剩 N MB，需要 M MB。清理空间后重试」，不读请求体；上传或安装途中 ENOSPC/EDQUOT 用同一句（带实际目录）。VS Code/rg 后台安装的 `error` 在磁盘满时也是这句，不再追加代理提示（IN-07/IN-08）。
+- **磁盘满**  在主机上检查安装路径与下载缓存所在分区。VS Code 和 rg 后台安装遇到 ENOSPC 或 EDQUOT 时报告空间不足和目录，不追加代理提示。
 - **旧看护进程**：`argo stop` 遇到持锁但没有 `supervisor.start`/`supervisor.exec` 的 `argo _supervise`（升级前的旧版）仍然拒绝发信号，错误里给出 PID 和下一步（`ps` 确认 → `kill <pid>` → `argo serve --daemon`，见 README「旧版看护进程」）（IN-09）。
   首次使用时由用户在开发机上执行一次 `argo pair`（之后 Mac 只用网关，不需要再登录开发机）。
 
 ## Mac 壳侧改动
 
-- 「添加开发机」改为粘贴配对码（或扫开发机终端里的二维码图片），不再填 SSH 主机。主机记录：名称、地址、端口、证书指纹、设备 id（token 在钥匙串）、固定本地端口与 SOCKS 端口。
+- 在「添加远程」中粘贴配对码或读取剪贴板中的二维码。主机记录保存名称、地址、端口、证书指纹和设备 ID 等连接信息。设备 token 存在钥匙串。
 - 用 Network.framework 的 `NWConnection` + TLS（`sec_protocol_options_set_verify_block` 做指纹校验），本地监听用 `NWListener`（只绑 127.0.0.1）。
 - 重连、睡眠唤醒、网络切换的规则沿用 v1.10/v1.13，并按 U049 修订：control 心跳失败即判定「状态未知」，失败后退避 1 秒、2 秒，连续 3 次失败停止并显示「重新连接」；合盖唤醒或 `NWPathMonitor` 从不满足变为满足时开始新一轮（每轮仍 3 次，两轮至少间隔 30 秒，每个事件最多一轮）。唤醒时若 path 尚未 satisfied，这一轮先不开，等 path 恢复事件再开；被 30 秒门限挡住的事件会记下，门限到期后兑现一次，不会丢失。30 秒门限使用包含睡眠时间的连续单调时钟（`ContinuousClock`），合盖前刚跑过的一轮不会在唤醒后仍被算作 30 秒以内。path 一直 satisfied 的更新（切 Wi-Fi/VPN）只做 3 秒探活，不开新一轮；窗口回到前台同样只探活、不重置预算。外部事件到达时若 control 看起来还活着（或 attempt 在途），事件先不占门限；如果随后的探活 / attempt 失败，这次失败会认领该事件：门限放行就清零预算、给完整 3 次，被拒就登记 owed 到期兑现。hello 或 pong 证明连接健康后清除这个待认领标记。连接在 hello 之后（token/健康检查/升级阶段）失败为可重试的 `.failed` 时，之后的外部事件/owed 也会开始新一轮；配对、凭据、本地端口、本机运行时等需要用户处理的失败不会自动重连。连接稳定超过 30 秒后再断开可开始新一轮预算。Mac 每 15 秒心跳，35 秒无任何消息才判失活；服务端读写期限为 3 个心跳（45 秒）。
   同一 `version/commit` 重连保留页面与终端布局；hello 中任一值变化则绕过本地缓存重新加载主页面，使用保存的布局，避免旧网页调用新版 API。加载期间再次升级也会在当前导航完成后再加载。打开的反向通道自动恢复；浏览器宿主重新连接并同步服务端目录，Agent 浏览器操作须用户重新允许。
 - 重连时的页面（MAC-04 / N11，2026-11-05）：页面加载过之后，壳的任何重连（隧道自身的 1/3…3/3、唤醒或网络恢复开的新一轮、手动重连）都不再用整窗遮罩盖住页面。壳把原先写在遮罩上的那句话发给页面：`loom:native` `{type:"shellStatus", text, busy, retry}`（`text:null` 清除），页面在 Mac 标题栏那一行显示状态条，颜色与状态栏链路项一致（重连中 `--status-warn`，停止 `--status-bad`）；`retry` 时右端有「重新连接」（发 `reconnectHost`）。重连中的单步 2 秒后才显示，一秒内恢复的抖动不显示；`link live` 时页面自行清除。这段时间旧内容可看、可选中复制，侧栏可切换，读请求照常；壳报告链路不是 live 时，页面的所有非 GET 请求（终端输入、发给 Agent、各类操作）立即失败并提示，不会排在断掉的隧道后面、恢复后才补发。这一轮结束时端口、口令和服务端代码都没变，就保留页面（页面 socket 随 `link live` 重连）；任一变化才重新载入，只有这时才显示整窗遮罩。
 - App Nap（MAC-03）：只要有一台开发机的链路是 live，或正在连接 / 自动重连，Mac 持有 `ProcessInfo.beginActivity(.userInitiatedAllowingIdleSystemSleep)`，隐藏窗口时隧道心跳、通知流的 ping、重连退避和健康检查不被合并推迟；不阻止系统睡眠。所有主机都停止重连（3/3、失败、待配对）或退出时释放。隧道每次心跳记录实际间隔（含睡眠的时钟和不含睡眠的时钟各一个），超过 20 秒写一行 `Argo 心跳[...]` 日志并区分「醒着时定时器被推迟」和「期间系统睡眠」，另每 40 次写一行汇总。
-- 自动升级：连接时比较 manifest 与 `control` 协商得到的版本，不同就用 `upgrade` 推送 Mac 自带的 Argo。A2 起还要比较 build：开发机上的 build 更新时默认拒绝这次推送（见上文「拒绝降级」），只有用户在 Mac 上明确确认回退才带 `allowDowngrade:true` 重试。
+- Mac 客户端和 Linux 服务独立更新。兼容版本可直接连接，服务 API 太旧时展示更新说明。
 - 端口通道（v1.13）：开发机侧一律 unix socket（`~/.local/state/loom/channels/<名字>.sock`，0600），Mac 侧目标是本机 `host:port`；
   手机 adb 通道在终端环境里设 `ADB_SERVER_SOCKET=localfilesystem:<socket 路径>`。
 
@@ -2525,8 +2522,7 @@ ptyd 解析终端输出里的 OSC 9、OSC 99、OSC 777 `notify` 和 BEL（序列
 `outputAt`、`inputAt`、`titleAt`、`notifyAt`、`bellAt`、`lastCommand`。`OSC 9;4;…` 是进度条（ConEmu 形式，Claude Code 在
 Ghostty ≥1.2 / iTerm2 ≥3.6.6 下每轮开始和结束都发），不是通知（UX-C01）。Argo 据此给出基本状态：
 
-- **CLI 自报状态优先（UX-C01，OSC 7501 Program Status Protocol）**：页面回应 CLI 启动时的 `OSC 7501 ; ?` 探测
-  （回 `OSC 7501 ; ? ST`，只回实时输出里的探测，回放里的不回；托管的 claude/codex 不回）。之后 CLI 发
+- **CLI 自报状态优先（UX-C01，OSC 7501 Program Status Protocol）**  herdr-core 可直接回答 `OSC 7501 ; ?`，应答含所支持的状态列表。探测透传到页面时，页面只回应实时输出里的探测（`OSC 7501 ; ? ST`），忽略回放与托管的 Claude / Codex。之后 CLI 发
   `OSC 7501 ; state=<idle|working|blocked|done|clear>:app=…[:kind=…]…`；带 `id=` 的是 CLI 的子任务状态，不代表终端。
   Argo 对识别为手动 Agent 的终端（以及 engine=other 的 Agent）只读 attach 一路终端输出流来读这些报告，不经过 ptyd 的字段，
   所以升级 Argo 即生效（ptyd 常驻，D56）；同一路流也把 9;4 进度从通知里剔除，旧 ptyd 记进 `notifyAt` 的进度不再算「等你回答」。
@@ -2977,7 +2973,7 @@ watch 上限 10 万，超限时 `addTree` 静默 SkipAll。
 
 Project 持久化 `{id,name,path,roots,hiddenTasks?}`，是目录成员的唯一来源；`path` 引用 roots 中的默认 cwd。Workspace 仅持久化 `{id,projectId,name,updated,focus?}`；`focus` 是本工作区显式选择的需求/编辑器视图子集，缺省或 `[]` 表示尚未选择，不自动导入全部 Project 目录；它不限制终端/Agent 使用 Project 共享目录，空关注仍以 Project.path（不在 roots 时取第一个 root）作为首个上下文。Store Get/List 在同一快照中派生 `path/roots/tasks`，不复制或同步保存第二份目录。相同目录可属于不同 Project；Workspace 由 wsID 区分，Agent/terminal/editor tab/layout/state 均按 wsID 隔离；`focus` 只影响需求导航，不影响 roots 授权、已有 PTY/Agent/editor。
 
-- `POST /api/projects {name,path}` 返回 **200** `{project,workspace}`，原子保存 Project 和名为「默认」的首个 Workspace；失败不保存任一记录。普通 folder 可用，只登记选中目录本身。空 Project 可保留并再次添加 Workspace。
+- `POST /api/projects {name,path}` 返回 **200** `{project,workspace}`，原子保存 Project 和名为「default」的首个 Workspace；失败不保存任一记录。普通 folder 可用，只登记选中目录本身。空 Project 可保留并再次添加 Workspace。
 - `POST /api/workspaces {projectId,name}` 返回 **200** 完整派生 Workspace view，只创建新需求身份，不执行 Git 创建或枚举子目录。`PUT /api/workspaces/{id} {name?,focus?}` 只改工作区身份或关注子集，`focus` 必须来自 Project 已登记 roots（去重并保留存储拼写），其他 Workspace 的选择不变。创建/更新的请求体按严格模式解码，旧 `roots/container/worktree` 等任何未知字段（含 null）返回 **400** `不支持的字段 <name>`，先于 projectId 查找；未知 projectId 返回 **404**，都不会创建 worktree/branch。
 - `PUT /api/projects/{id} {name?,path?}` 返回 **200** Project。path 必须已登记，匹配保存身份或其 clean 别名；未登记返回 **400**。修改默认保留所有目录授权和旧会话，不改变既有 PTY cwd、root:/task: context、终端/editor tab/layout 身份。新会话默认 cwd 仍使用 Project.path；首次上下文在关注集合非空时优先 Project.path，否则用关注集合第一项；关注集合为空时仍使用 Project.path（不在 roots 时取第一个 root），终端/Agent 可直接在共享目录启动，同时在侧栏选中工作区和空终端状态提供「添加仓库」入口。
 - `POST /api/projects/{id}/roots {"path":"/absolute/user-selected-directory"}` 在 Store 锁内原子追加一个目录，不扫描 children、不改默认路径。成功/幂等均为 **200 OK**，直接返回 **Project view + selectedRoot**，没有 data wrapper：
@@ -3310,6 +3306,9 @@ Project 持久化 `{id,name,path,roots,hiddenTasks?}`，是目录成员的唯一
 - Lead 内置提示词要求：声称完成前必须 `argo ledger list --open` 并逐条处理；上下文压缩后先读台账。自定义 `~/.config/loom/lead.md` 会替换内置提示，维护者必须同步这一要求以及 v1.23 的严格 wait、events/ack/answer 语义；`task wait` 的退出码也要同步：观察超时是 124（不再是 2），2 是用法错误（如任务 id 写错），不要重试同一命令。
 
 ## 任务工作树（task worktree）
+
+- `argo task du [--run RUN] [--json]` 手动查看当前用户的任务记录和独立工作树，分别按大小降序列出，并按进行中、已结束汇总普通文件的逻辑字节。`--run` 精确匹配记录中的 run。只统计已登记且未标记移除的工作树（含接管项），识别 HOME 和 XDG 状态目录的别名，跳过普通工作目录和目录内的符号链接。同一路径只计一次，列出关联执行 ID，所选执行里有任一未结束就归入进行中。
+- 无法统计的目录显示 `—`（JSON 中 `bytes: null`），不计入合计。元数据不可读或超过 1 MiB 的记录归属未知，单独计数并在输出其余结果后退出 1。该命令不刷新任务、不删除文件。回收已结束任务的工作树仍须通过 `argo task worktree remove` 的检查。
 
 - `argo task start … --worktree <branch> [--base <ref>] [-w <repo>]` 为任务创建独立 checkout 和新分支。`-w` 是仓库（默认当前目录）；`--base` 默认是仓库当前分支。分支名先经 `git check-ref-format --branch` 校验。
 - 位置（FT111-01）：未配置 `tasks.worktreeRoot` 时用页面「新建任务」同一条规则（`workspace.WorktreeDest`）：主检出是 `repos/<repo>/main` 时放 `repos/<repo>/worktrees/<目录名>`，其他仓库放 `<仓库>-worktrees/<目录名>`；目录名是分支名把 `/` 换成 `-`（`feat/x` → `feat-x`，race 成员 `race/<N>/<成员>` → `race-<N>-<成员>`）。所以在 WorkspaceKit 工作区里 worker 位于工作区之内，向上能读到工作区的 CLAUDE.md/AGENTS.md；侧栏按目录名把它和页面为同名分支建的检出归为同一个任务。配置了 `tasks.worktreeRoot`（config.json，必须是绝对路径）时仍按配置：`<root>/<repo>-<仓库真实路径 sha256 前 8 位>/<目录名>`，两个同名仓库（例如都叫 `main`）不会撞到同一目录。目录已存在或分支已存在都显式报错，绝不覆盖。按 U082 不做旧路径迁移：已有任务 meta 里的绝对 `path`（包括早先建在 `$XDG_DATA_HOME/loom/worktrees` 下的）原样保留，`send`/`--again`/`task worktree remove` 都按记录的路径处理；只有新建工作树使用新布局。
@@ -5211,7 +5210,7 @@ Chromium 同一主机一次只允许一个 WebSocket 处于 CONNECTING，于是�
 - **Mac 预热池（WarmPool）**：control hello 声明 `http-warm` 后在后台保持 8 条空闲预热流（同时最多 4 条在开），本地连接进来先取最新的空闲流，没有就按原来的方式自己开（miss 不是错误）。
   空闲超过 60 秒的流替换掉；control 断开、重连或隧道停止时整池关闭；连续 3 次后台开流失败则暂停，直到一次普通开流成功或 control 重新连上。证书变化或凭据被拒仍按 v1.14 停止整个隧道。
 - **Mac 开流上限（OpenGate）**：为本地连接同时开的流最多 11 条，其余排队（页面 HTTP/WS 优先）；其中 SOCKS/转发/通道同时最多 7 条，始终给页面留 4 个槽位。
-  与池的 4 条后台开流合计 15 条，最后 1 条留给 control、`token`、`upgrade` 和 `pair`，都在网关每地址 16 条未认证连接之内。
+  与池的 4 条后台开流合计 15 条，最后 1 条留给 control、`token` 和 `pair`，都在网关每地址 16 条未认证连接之内。
   排队期间浏览器已放弃的连接不再开流。
 - **control 重建后的旧流**：control 掉线时把此刻存在的 splice 标记为 suspect；新 control 第一次 hello 只关闭 suspect 里自掉线后没有任何流量的流。
   掉线后才建立的流不属于旧路径，不关闭；suspect 里只要还收到或发出过数据（下载或上传）也保留。空闲 keep-alive 被关闭后由 WKWebView 透明重建。
@@ -5337,18 +5336,16 @@ manifest（`GET /api/app/latest` 的响应体，也是磁盘上的 JSON）：
   "publishedAt": "2026-11-04T12:00:00Z",
   "file": "Argo-macos-arm64-0123456789abcdef.zip",
   "notes": "修好：切回 Agent 窗格不再卡顿\n新增：⌃⌘J 跳到下一个等你回答的 Agent",
-  "remoteLoomd": {"version": "0.2.0", "commit": "abc1234", "ptyd": 2, "build": 130},
+  "localLoomd": {"version": "0.2.0", "commit": "557ac640", "ptyd": 2, "build": 130},
   "signer": "<64 位小写十六进制>"
 }
 ```
 
 `signer`（BG97-02）：主程序代码签名里 CMS SignerInfo 指向的证书（按 issuer+serial 或 subject key id 找）的 DER 的 SHA-256；ad-hoc 或未签名时省略，旧 manifest 也没有。Argo 只读不验签，验签仍由 Mac 安装前做。同一签名者的包之间才比 build：Mac 上传（`POST /api/app/publish`）遇到已发布包的 signer 与自己不同时 409「拒绝发布：签名不同：…由证书 xxxx 签名…」，不替换；`argo app publish`（LD）遇到不同签名者的已发布包时不比 build，直接替换。Mac 检查更新时 signer 与自己不同的包不作为更新提供（检查结果里说明哪台开发机的哪个 build 签名不同），「发布到开发机」也不提供给这样的开发机；signer 缺失的 manifest 照旧，由安装前的签名校验把关。Mac 端（读自己的证书、过滤）待 Mac 真机确认。
 
-`notes` 可省略（旧包、没写说明、Mac 自己发布的包）。Mac 按同样的上限再校验一次，不合格按 manifest 无效处理。确认框在版本信息上方列前 8 行，多出的显示「还有 N 条，点「查看全部」」并多一个「查看全部」按钮；应用内更新装好后，这一版的说明记在壳的 UserDefaults（`loom.appUpdate.installedNotes`，按 build），「关于 Argo」只在运行的正是这个 build 时显示。没有 notes 时两处都只有版本信息。
+`notes` 可省略（旧包、没写说明）。Mac 按同样的上限再校验一次，不合格按 manifest 无效处理。确认框在版本信息上方列前 8 行，多出的显示「还有 N 条，点「查看全部」」并多一个「查看全部」按钮；应用内更新装好后，这一版的说明记在壳的 UserDefaults（`loom.appUpdate.installedNotes`，按 build），「关于 Argo」只在运行的正是这个 build 时显示。没有 notes 时两处都只有版本信息。
 
-`remoteLoomd`（FT138-01）：包里 `Argo.app/Contents/Resources/remote/manifest.json` 的 `argo` 段（新 Mac 重连时推给开发机的 Argo 的版本、commit、ptyd 协议、build），publish 时从 zip 里读出；包里没有这个文件时省略（旧 manifest 也没有），文件无法解析或缺 ptyd 协议号时 publish 失败。Mac 按 ptyd ≥ 1 再校验一次。
-确认框（FT45-03/FT138-01）逐台写明这次更新对 Argo 和 Agent 的影响，按已连接开发机的 hello 与 `remoteLoomd` 比较（规则同重连时的 `UpgradePlan`）：ptyd 协议不同排在第一行，写明重连升级时会断开该开发机的全部终端、有几个 Agent 要在「全部续接」里接回；只是 build 不同写「重连后会把「X」的 Argo 从 build A 换成 B（几秒，终端和 Agent 留在 ptyd 里）」；开发机 Argo 更新（不降级）、关了自动升级、或 manifest 没有 `remoteLoomd`/开发机未连接时各写一句如实的状态，未连接的开发机不计入 Agent 数。会换 Argo 时确认框多一个复选框「这次不升级「X」的 Argo」：勾选后把这些开发机的「自动升级 Argo」关掉（持久，之后在「管理开发机…」里打开），重连时不再推送也不再弹框。
-「等 Agent 都空闲时提醒我」（FT146-02）：只等这次更新会打断的主机（ptyd 协议要换的开发机，本机自带 Argo 的 ptyd 要换时也算本机）上正在工作的 Agent；`/api/attention` 的 `agents[].stuckSince`（疑似卡住或原地打转开始的时间，未疑似时省略）超过 10 分钟的不算工作中。没有要等的 Agent 时不提供这个按钮。等待中菜单栏一行「等 Agent 空闲后更新（还剩 N 个：A、B…）」，点它列出剩下的 Agent（未连接的主机写「未连接」），可「现在更新」「取消提醒」或继续等；全部空闲（或主机不再会被打断）时提醒一次。
+`localLoomd` 描述 Mac 包内 Darwin 运行时的版本、提交、ptyd 协议与 build。确认框按本机运行中的终端与 Agent 显示影响。可用时「等 Agent 都空闲时提醒我」只等待本次更新涉及的本机 Agent。远程主机由各自的管理员更新。
 
 `build` 保留 `CFBundleVersion` 原文；Mac 按点分段做数值比较，只接受比当前 `CFBundleVersion` 大的 build。
 **build 必须单调递增**：`mac/build.sh` 默认取 `git rev-list --count HEAD`，CI 的 `mac` workflow 也用同一个
@@ -5357,15 +5354,9 @@ manifest（`GET /api/app/latest` 的响应体，也是磁盘上的 JSON）：
 换分支、rebase 或 squash 后提交数可能变小或相同；LD 每次发布时仍应确认新 build 更大，需要重发或回退时用 `--force`。
 `commit` 可省略。`file` 只能是文件名，不能带路径。
 
-## `POST /api/app/publish?arch=arm64|amd64`（能力 `app.publish`，IN-04）
+## 客户端更新包的分发
 
-Mac 把自己（正在运行的 Argo.app）发布到开发机，让同一台开发机上的其它 Mac 能应用内更新，不需要有人执行 `argo app publish`。
-
-- 只在手动「检查更新…」发现开发机没有发布包、或发布的 build 比当前旧，且开发机 health 含 `app.publish` 时提示；用户点「发布到开发机」才上传。ad-hoc 的 Argo 在检查前就被拒绝（见下），不会提示。
-- Mac 用 `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent` 打包当前 bundle（与 `mac/build.sh` 的 zip 同形，不带 AppleDouble 条目），请求体就是 zip，必须带 `Content-Length`（1 字节到 1 GiB）。
-- Argo 先检查 `<StateDir>/app-updates` 所在分区放得下，再把请求体写进私有临时文件，之后与 `argo app publish` 走同一套检查（zip 条目、Info.plist、主程序架构须等于 `arch`、build 必须**大于**已发布的），**没有 force**。
-- 200 返回新的 manifest（同 `GET /api/app/latest`）；build 不大于已发布 → 409（「拒绝发布：新包的 build … 不大于已发布的 build …」）；arch 无效、大小无效或包不合格 → 400；空间不足 → 507（「开发机磁盘空间不足：… 只剩 N MB，需要 M MB」）。
-- 与其它 `/api/*` 同样走 token 鉴权。持 token 者能发布任意包，但收包的 Mac 仍只安装满足它自己 designated requirement（同一签名者）的包，签名不同会被拒绝。
+Mac 从 GitHub Releases 或提供更新能力的已配对主机读取发布清单。管理员可以在分发主机上运行 `argo app publish` 发布已签名的 Mac 安装包，并用 `argo app verify` 校验。HTTP 接口只提供查询和下载，不支持从 Mac 上传自身。
 
 ## `GET /api/app/latest?arch=arm64|amd64`
 
@@ -5389,7 +5380,7 @@ Mac 把自己（正在运行的 Argo.app）发布到开发机，让同一台开�
 
 ## Mac 侧信任边界
 
-- 只查询已配对、当前在线的开发机（经现有隧道和 argo token）；本机 runtime 和未配对地址不参与。
+- 并行查询 GitHub Releases 及有更新能力的已配对在线开发机。远程查询使用现有隧道和凭据，本机运行时与未配对地址不参与。
 - 从不自动安装：自动检查只在菜单栏显示「有新版本 build N · 更新并重启」。点击后进入 `.confirming`，
   确认框（`AppUpdateOffer.confirmationText`）写明版本、build、提交 sha、来源开发机、包大小；
   只有进入 `.confirmed` 后下载才合法，取消回到 `.available` 且没有任何文件操作。
@@ -5707,7 +5698,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 - 忽略只处理仍在列表里的项（BG263-02）：`POST /api/restore {ids, dismiss:true}` 与 `POST /api/restore/ended {runs, dismiss:true}` 都返回 `{dismissed, gone}`，`dismissed` 是本次忽略的个数，`gone` 是请求里已不在列表（另一窗口已恢复/忽略/续接、过了 72 小时可续接窗口、或属于别的工作区）的 id/run，按字典序；全部都不在时返回 200、`dismissed: 0`。页面无论成败都重读列表。恢复带了不在列表的 id 仍整个请求 404；续接见 FT149-03（只有全部不在时才 404）。
 - 忽略必须列出横幅显示过的项（BG231-01）：`POST /api/restore {dismiss:true}` 要求非空 `ids`，`POST /api/restore/ended {dismiss:true}` 要求非空 `runs`，缺少或为空时 400，什么都不忽略；横幅画出之后才进入列表的终端/Agent 不会被一并忽略。恢复和续接仍可不带列表，表示全部。
 - 主页面恢复条（FT166-01/02）：`/api/restore` 为空时再读 `/api/restore/ended`，有结果就显示「N 个 Agent 因 ptyd 重启结束 · 忽略 · 全部续接」；两者都有时只显示一条，「恢复」先恢复清单再续接。「选择…」列出清单里的每一项（名字、Agent/终端、目录末段、CLI 与是否续接原会话），「恢复所选」「忽略所选」只带所选 `ids`，其余留在清单里。命令面板有「恢复上次的终端/Agent…」「全部续接被 ptyd 重启打断的 Agent」「编辑自愈规则…」（FT167-01）。
-- Mac 壳推送 ptyd 协议不同的 Argo 前的确认框，先经隧道读运行中 Argo 的 `GET /api/terminals`，列出将接不回来的 Agent 名字（最多 5 个）和终端数；读不到时写明没能读到列表。
+- 在 Linux 主机更新服务时，预检会列出无法重新接入的终端。Mac 客户端更新仅检查本机运行时的影响。
 
 # 分叉没开始就结束（UD-09）与被系统强杀（FT47-04，2026-11-06）
 
@@ -5838,7 +5829,7 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 - 滚动备份：`<state>/backups/<时间>-<reason>/`，reason 为 hourly（内容没变不拍）、pre-upgrade、pre-restore、manual、pre-limits（团队头部保存名额前，FT176-01；内容没变沿用上一份），各留 5 份。`argo state list | backup | restore <类别> [--at 时间|备份 id] [--only <相对路径>] [--include-deleted]`；serve 运行时拒绝恢复；恢复前先拍 pre-restore。`--only` 只换回这一个文件，不带 `--at` 时取最新一份读得出、校验相符的副本（损坏之后拍的小时备份里是坏副本，跳过；一份都没有就报错），撤销提示同样带 `--only`；显式 `--at` 或整类恢复照用户选的备份写回，其中本身就读不出的副本会在输出里单独列出（BG103-05）（多条记录的类别里，单条记录坏了的提示直接给出带 `--at` 与 `--only` 的完整命令）；整类恢复默认跳过快照之后已被删除的记录（文件和隔离副本都不在）并列出，`--include-deleted` 才一并恢复；单文件类别的缺失照常恢复（BG54-03）。
 - 回滚（BG53-01）：supervisor 回滚到上一个二进制前，先把新版本写过的文件拷到 `rollback-backups/`（上传目录和浏览器下载目录是用户自己的文件，不拷，BG213-01），再问上一个二进制 `version --json`（没有声明的旧构建按各类的 Legacy），它读不了的状态文件从最新一份它能读的快照副本、否则从 `<文件>.pre-v*` 原件换回，回滚事件里列出换回和换不回的文件。D68 之前的 supervisor 没有这一步，所以登记为 Legacy 0 的 `channels/channels.json` 保持 A2 的裸列表（版本 0），不再包成对象。
 - 新版本写的条目（BG54-02）：通道记录里本版本不认识的通道类型、超过本版本上限的条目不恢复、不隔离，文件原样保留，保存时原样写回，名称不可复用；通知目标里不认识的类型同样处理（不发送、id 不可复用），已知目标里不认识的事件名和成员、文件顶层不认识的成员保存时原样写回，页面送回的这些事件名不报 400。都在 `warnings` 里列出。只有结构错误（缺 id、URL 非法、重复）才隔离单项。
-- 升级预检：`argo install`/`setup`、gateway `upgrade`、supervisor 交接都检查目标构建能否读现有状态（不能就拒绝，没有开关），以及会不会让活终端失联：会时列出终端并给确认码，`--confirm-terminals <码>` / 头部 `confirmTerminals` 只放行这一批终端；`force` 不算确认。gateway hello 能力 `upgrade-preflight`。拒绝回复 `{code:"ptyd_mismatch", terminals:[{id,title,cwd}], confirm}`，状态不兼容为 `state_incompatible`。
+- 升级预检在主机上执行。检查目标构建能否读现有状态，并检查现有终端能否继续接入。数据格式不兼容时拒绝。遇到不兼容的活终端时先处理提示，支持 `--confirm-terminals` 的命令只接受对应这一批终端的确认码。`--force` 不能代替终端确认。
 
 # 组件版本漂移（UD-03，2026-11-06）
 
@@ -6553,7 +6544,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 - 命令覆盖 project/repo、workspace、terminal、agent、session、files、profile/worker、settings、automation，并复用 browser/ui/task/worktree/index/review/mac/phone/channel/device 等已有模块。`api --help` 列出 JSON 直调入口。`cli.context` 返回经 control gate 核实的 run/terminal/task/workspace；`cli.request` 复用 HTTP handler，令牌留在 daemon，限制请求 1 MiB、响应 8 MiB，不允许任意 URL。受限后台任务不能调用这两个新增控制方法。
 - LD 的 `get/set/reset` 共用 lead.md 的 revision 检查；空 revision 表示尚未创建文件。CLI 默认先读取 revision；显式 revision（含空字符串）按原值提交，冲突返回 409。运行中的 LD 保留启动提示词。并发设置先读取 capacity 构造 `{base,next}`，只合并提供的顶层字段；`limits` 是完整每 CLI 表。
 - `GET /api/files/tree?ws=&path=` 返回一层目录，目录在前，包含隐藏文件；最多 2000 项。`GET /api/files/search?ws=&path=&mode=name|content|quick&q=` 返回 `{items:[{name,path,dir?,size?,line?,text?}],truncated}`。内容至少两个字符、每文件最多 2 MiB/5 处匹配；全局 4 秒、50000 条目、64 MiB 读取、200 结果上限。跳过 `.git/node_modules/.build/.cache`，不跟随目录软链接，路径沿用 workspace 授权与 descriptor-relative no-follow 打开。`mode=quick` 不带搜索词，返回最多 20000 个文件路径（最多访问 100000 条目、8 秒），由页面做模糊排序；同一 workspace 根的文件表缓存 30 秒，`refresh=1` 跳过缓存。
-- `file` pane 只在布局保存来源路径与 workspace，不保存正文；同文件重复打开聚焦已有 tab。源码有行号、跳行和文件内查找，Markdown/HTML 可切换源文；Markdown 预览支持 frontmatter、标题锚点、表格、代码高亮、相对路径图片与相对文档链接（文档链接在 Argo 里打开，`#锚点` 留在当前文档）；HTML 使用无脚本 sandbox，PDF/HTML blob 在关闭时回收。文本最多 1 MiB/10000 行，截断明确提示。普通文件链接和 `ui open` 使用文件 tab，diff/changed 与显式 VS Code 按钮继续进入编辑器。终端路径与 Agent 回复里的文档默认打开文件 tab；VS Code 只作为文件菜单里的显式选项。可见的文件 tab 每 2.5 秒检查一次大小/mtime，Agent 改动后自动重读并提示「文件已更新」。
+- `file` pane 只在布局保存来源路径与 workspace，不保存正文；同文件重复打开聚焦已有 tab。源码有行号、跳行和文件内查找，Markdown/HTML 可切换源文；Markdown 预览支持 frontmatter、标题锚点、表格、代码高亮、相对路径图片与相对文档链接（文档链接在 Argo 里打开，`#锚点` 留在当前文档）；HTML 在无脚本 sandbox 内完整预览，上限 20 MiB（含内嵌图片），超过时提示下载或查看源文。HTML 使用隔离的 srcdoc 文档，PDF 的 blob 在关闭时回收。源码预览最多 1 MiB/10000 行，截断明确提示。普通文件链接和 `ui open` 使用文件 tab，diff/changed 与显式 VS Code 按钮继续进入编辑器。终端路径与 Agent 回复里的文档默认打开文件 tab；VS Code 只作为文件菜单里的显式选项。可见的文件 tab 每 2.5 秒检查一次大小/mtime，Agent 改动后自动重读并提示「文件已更新」。
 - 工作区内的 UTF-8 `.md/.markdown` 文件默认进入可编辑源文，可切换所见即所得或预览，Cmd/Ctrl+S 保存。富文本使用本地 ProseMirror/mdast bundle；工具栏和 slash 菜单提供标题、嵌套列表/任务、3×3 表格与增删行列、代码/Mermaid、数学、图片、链接，查找替换区分大小写。未改动的源文复用原字节，列表符号、对齐行、围栏、BOM/换行不统一格式化；HTML/front matter/引用语法与不支持的复杂块显示为保留原文的源文块。Markdown HTML 不执行脚本。图片复用文件预览路径授权；Mermaid 使用 loom-bridge 的同一本地库，数学使用本地 KaTeX MathML。
 - `GET /api/files/content?ws=&path=` 返回 `{text,revision}`，只读工作区内、不超过 1 MiB 的普通 UTF-8 Markdown；`PUT` 同路由 `{text}`，必须使用读取版本的 `If-Match`，缺失或 `*` 返回 428。版本落后返回 409 `{error,code:"file_changed",current:{text,revision}}`，不写磁盘。单链接文件使用同目录临时文件、原子交换并核验实际被替换的版本、inode、链接数和元数据；不符则回滚，回滚再遇并发更新时保留恢复文件并在 409 返回 recovery 路径。保留 UID/GID、普通及特殊权限位，无法保持所有者时在替换前失败；只读文件返回 403。工作区内软链沿用路径授权并保存到真实目标，软链本身保持不变；逃逸及 no-follow 边界置换拒绝。
 - 硬链接（nlink > 1）保存到原 inode，所有别名都看到新内容。同进程保存互斥，原 inode 另用非阻塞 flock，锁被占用时返回 409。写前校验版本/身份/元数据，先将草稿和原文各自同步到同目录 0600 恢复文件并同步目录，再写入、截断、恢复特殊位并 fsync，最后回读核对版本和身份。中途 I/O 失败或写后冲突保留两份恢复文件，错误消息给出路径；写后冲突的 recovery 指向保存草稿，不自动覆盖已变化的磁盘内容。原地写期间读者可能看到中间状态；不遵守 flock 的外部写者与原地写之间没有原子 CAS，写前/写后复核检测观测到的变化。单链接仍使用原子交换。
@@ -6743,12 +6734,12 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 # 后台程序改名为 argo（2026-11-10）
 
 - 后台程序、安装链接、进程名和自启动项从 loomd 改名为 argo：`~/.local/bin/argo`、`~/.local/share/loom/bin/<版本>-<sha8>/argo`、`argo.service`（crontab 行标记 `# argo-autostart`）、systemd 作用域 `argo-term-*` / `argo-task-*` / `argo-runner-*`。`argo-cli` 仍是 `argo` 的别名；`serve`、`ptyd`、`_supervise` 子命令不变。
-- 不改名（别的版本和已有数据还在读）：状态目录 `~/.local/state/loom`、数据目录 `~/.local/share/loom`、`LOOM_*` 环境变量、`X-Loom-*` 请求头、状态文件 `loomd.log` / `loomd.pid` / `loomd.exec` / `loomd.launch.lock`、发布 manifest 的 `loomd` 键、host-resources 的进程 kind `loomd`、Mac 的 `Application Support/Loom/…` 数据目录、Mac 包标识与「Loom Local Signing」签名身份、Go 包目录 `cmd/loomd`。
+- 不改名（别的版本和已有数据还在读）：状态目录 `~/.local/state/loom`、数据目录 `~/.local/share/loom`、`LOOM_*` 环境变量、`X-Loom-*` 请求头、状态文件 `loomd.log` / `loomd.pid` / `loomd.exec` / `loomd.launch.lock`、host-resources 的进程 kind `loomd`、Mac 的 `Application Support/Loom/…` 数据目录、Mac 包标识与「Loom Local Signing」签名身份、Go 包目录 `cmd/loomd`。
 - 配对码前缀 `loom1:` → `argo1:`。解析同时接受两者（`internal/gateway/pairing.go` 的 `ParseCode`、Mac 的 `PairingCode`，只此两处）；新版本一律打印 `argo1:`。
 - 在机器上装新版（`argo install`、`argo setup`）：装完立刻处理旧名。`~/.local/bin/loomd` 只在它是指向 Argo 版本目录的链接时才动，用户自己的文件原样保留并提示；存活的终端的命令行、或 Claude 插件目录里的 `hooks/hooks.json` 还含这个路径时（Agent 的钩子、MCP 和状态栏写死了它），旧链接改指向新二进制保留，serve 每 10 分钟查一次，这些终端都结束后移除。`loomd.service` 和 `# loom-autostart` 行换成 argo 的（只在这台机器本来就启用了自启动时）。`argo uninstall` 同时清理新旧两套名字。
-- Mac 向旧开发机推送升级：旧 serve 把新文件装成 `<版本>/loomd` 并切换 loomd 链接，1.0.9 的看护进程启动它。这个看护进程只认 loomd 这一条链接：它把链接作为 `--link` 传给 serve，升级切换的是它，回滚也只把它指回上一个二进制（只在它仍指向失败的版本时）。所以只要 1.0.9 的看护进程还在管这个守护进程（serve 的 `--link` 参数名是 loomd），loomd 链接继续是升级安装切换的链接，`argo` 和 `argo-cli` 是指向它的相对别名（`argo → loomd`、`argo-cli → loomd`）：回滚时三个名字一起回到上一个二进制，哪怕它是不认识 argo 的 1.0.9；之后的升级同样只切换 loomd 链接。守护进程换到新看护进程之下（重启机器、`argo stop` 后 `argo serve --daemon`、接管）后，serve 启动时把 `argo` 变成指向版本目录的独立链接、`argo-cli` 跟着它，再移除旧 loomd 链接并迁移自启动（有存活 Agent 还在用旧链接时按上一条处理）；`argo` 别名没转成独立链接之前，旧链接不会被删。新看护进程自己的回滚切换的就是 argo 链接。
+- 旧服务迁移在原主机上完成。沿用旧状态目录、环境与链接路径，先确认实际管理进程和参数，再按 [旧版迁移说明](../README.md#从-1089-等旧服务迁移) 操作。
 - ptyd 与终端不受影响（serve 替换不碰 ptyd）。升级前启动的 ptyd 进程名保持 loomd，直到它的最后一个终端结束；`argo status`、`argo stop` 和 `argo doctor` 按两种名字认进程。
-- 新 Mac 连旧开发机：用 `loom1:` 码配对，`hello` 里的版本低于自带版本时推送升级（推送的文件是 `linux-<arch>/argo`，manifest 键仍是 `loomd`），重连后按新版运行。界面里要用户在远程输入命令的提示同时写出 `argo …` 和旧版的 `loomd …`（`RemoteHint.command`）。
+- 新 Mac 可以解析 `loom1:` 码。配对后按 `hello.api` 判断能否接入。低于最低版本时在主机上完成迁移后重连。
 - 用户可见的 loomd / Loom 按字符串字面量统一改为 argo / Argo（帮助、错误信息、Agent 提示词、argo-cli 参考、网页、Mac 界面、文档）。`web/dev/test/guide.test.mjs` 的 brand 用例（`support/brand-scan.mjs`）在用户可见处再出现旧名时失败；必须保留的旧名逐条列在它的白名单里，写明理由。
 
 # Argo 自己的进程也使用登录 shell 的 PATH（feat/login-path，2026-11-11；版本号待 LD 分配）

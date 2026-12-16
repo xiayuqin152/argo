@@ -34,6 +34,9 @@ test('page import writes new items, and different ones only when overwriting', (
 // Merge of a11y-more with TM-09/TM-10/FT18-02: the terminal values travel as the page stores them.
 test('terminal page values: what the settings page offers is carried, anything else skipped', () => {
   for (const [key, ok, bad] of [
+    ['chatWidth', 'full', 'narrow'],
+    ['chatTextSize', 'large', 100],
+    ['chatFoldPrompts', false, 'no'],
     ['termOptionMeta', 'left', true],
     ['termScrollback', 20000, 1234],
     ['termFontFamily', '"MesloLGS NF"', 'Menlo; color: red'],

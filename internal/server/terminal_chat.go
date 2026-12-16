@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -46,7 +47,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			fail(w, invalid("仅聊天接口支持 identity=1"))
 			return
 		}
-		origin, path, lc, cleared, err := s.chatOriginWithLifecycle(r.PathValue("id"))
+		origin, path, lc, cleared, err := s.chatOriginWithLifecycle(r.PathValue("id"), query.Get("session"))
 		if err != nil {
 			fail(w, err)
 			return
@@ -236,6 +237,11 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 	}
 	source := sessionSourceOf(origin.Engine, providers.Binding{SessionID: origin.Session, Transcript: path})
 	resp := map[string]any{"identity": origin, "source": source, "items": items, "start": page.Start, "end": page.End, "size": page.Size, "older": page.Start > 0, "newer": page.End < page.Size, "skipped": page.Skipped}
+	if s.TPS != nil && !navigation && !query.Has("before") && !hasAround {
+		if p, ok := s.TPS.Performance(origin.Engine, path, page.Stamp); ok {
+			resp["performance"] = p
+		}
+	}
 	lc.applyMap(resp)
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -360,8 +366,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 
 var (
 	chatForegroundProcesses   = providers.ForegroundProcesses
-	chatBindManualSession     = providers.BindManualSessionWithManaged
-	chatBindManualSessionProbe = providers.BindManualSessionProbe
+	chatBindManualSession     = (*Server).probeManualSession
 	chatLiveUnmanagedIdentity = (*Server).unmanagedIdentity
 	chatReadUserTurns         = sessions.ReadChatUserTurns
 )
@@ -415,37 +420,50 @@ func (lc chatLifecycle) waitingMessage() string {
 	return "正在等待当前 CLI 的原生会话记录"
 }
 
-func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycle {
-	copyExit := func(p *int) *int {
-		if p == nil {
-			return nil
-		}
-		v := *p
-		return &v
+// Older terminals may lack a launch ID. Only a known mismatch rules out
+// their read-only history. This comparison must never authorize input.
+func sameChatLaunch(a, b string) bool {
+	return a == "" || b == "" || a == b
+}
+
+func copyExitCode(p *int) *int {
+	if p == nil {
+		return nil
 	}
-	readRunRuntime := func(run string) (rt model.Runtime, sameLaunch bool, ok bool) {
-		if run == "" {
-			return model.Runtime{}, false, false
+	v := *p
+	return &v
+}
+
+// A released shell names one launch. Reject a replacement manifest before
+// consulting either its binding or its runtime, even for legacy runtimes
+// without a launch ID. The shell's own exit code is independent of the run.
+func releasedChatLaunch(ea *agentMeta, shellCode *int) (model.Manifest, chatLifecycle) {
+	lc := chatLifecycle{Exited: true, Released: true, ExitCode: copyExitCode(shellCode)}
+	m, err := store.ManifestReadOnly(ea.Run)
+	if err != nil || !sameChatLaunch(ea.Launch, m.LaunchID) {
+		return model.Manifest{}, lc
+	}
+	if shellCode == nil {
+		if rt, err := store.ReadWrapperProcess(ea.Run); err == nil && sameChatLaunch(rt.LaunchID, m.LaunchID) && sameChatLaunch(rt.LaunchID, ea.Launch) {
+			lc.ExitCode = rt.ExitCode
 		}
-		if err := store.Read(run, "runtime.json", &rt); err != nil {
-			return model.Runtime{}, false, false
-		}
-		sameLaunch = true
-		if s != nil && s.agents != nil {
-			if m, err := s.agents.manifest(run); err == nil {
-				sameLaunch = rt.LaunchID == "" || m.LaunchID == "" || rt.LaunchID == m.LaunchID
+	}
+	return m, lc
+}
+
+func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycle {
+	if a := agentOf(info); a != nil {
+		var rt model.Runtime
+		current := store.Read(a.Run, "runtime.json", &rt) == nil
+		if current && s != nil && s.agents != nil {
+			if m, err := s.agents.manifest(a.Run); err == nil {
+				current = sameChatLaunch(rt.LaunchID, m.LaunchID)
 			}
 		}
-		return rt, sameLaunch, true
-	}
-
-	if a := agentOf(info); a != nil {
-		rt, sameLaunch, hasRT := readRunRuntime(a.Run)
-		rtExited := hasRT && sameLaunch && rt.Exited != nil
-		if !info.Alive || rtExited {
-			code := copyExit(info.ExitCode)
-			if code == nil && hasRT && sameLaunch {
-				code = copyExit(rt.ExitCode)
+		if !info.Alive || current && rt.Exited != nil {
+			code := copyExitCode(info.ExitCode)
+			if code == nil && current {
+				code = rt.ExitCode
 			}
 			return chatLifecycle{
 				Alive:    false,
@@ -463,18 +481,8 @@ func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycl
 		if info.Alive && liveEngine != "" {
 			return chatLifecycle{Alive: true}
 		}
-		code := copyExit(info.ExitCode)
-		if code == nil {
-			if rt, sameLaunch, hasRT := readRunRuntime(ea.Run); hasRT && sameLaunch {
-				code = copyExit(rt.ExitCode)
-			}
-		}
-		return chatLifecycle{
-			Alive:    false,
-			Exited:   true,
-			Released: true,
-			ExitCode: code,
-		}
+		_, lc := releasedChatLaunch(ea, info.ExitCode)
+		return lc
 	}
 
 	if info.Alive {
@@ -483,21 +491,21 @@ func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycl
 	return chatLifecycle{
 		Alive:    false,
 		Exited:   true,
-		ExitCode: copyExit(info.ExitCode),
+		ExitCode: copyExitCode(info.ExitCode),
 	}
 }
 
 func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
-	origin, _, _, _, err := s.chatOriginWithLifecycle(id)
+	origin, _, _, _, err := s.chatOriginWithLifecycle(id, "")
 	return origin, err
 }
 
 func (s *Server) chatOriginWithPath(id string) (terminalAgentIdentity, string, error) {
-	origin, path, _, _, err := s.chatOriginWithLifecycle(id)
+	origin, path, _, _, err := s.chatOriginWithLifecycle(id, "")
 	return origin, path, err
 }
 
-func (s *Server) chatOriginWithLifecycle(id string) (terminalAgentIdentity, string, chatLifecycle, bool, error) {
+func (s *Server) chatOriginWithLifecycle(id, expectedSession string) (terminalAgentIdentity, string, chatLifecycle, bool, error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
 		return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
@@ -507,95 +515,101 @@ func (s *Server) chatOriginWithLifecycle(id string) (terminalAgentIdentity, stri
 		if err != nil {
 			return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
 		}
-		origin := managedOrigin(m)
+		origin, path := managedChatSource(m)
 		cleared := false
 		if origin.Engine == "codex" && origin.Session != "" {
 			cleared = s.codexSessionCleared(a.Run, origin.Session, m.LaunchID)
 		}
-		return origin, managedChatTranscriptPath(m, origin), s.chatLifecycleOf(info, m.Profile.Engine), cleared, nil
+		return origin, path, s.chatLifecycleOf(info, m.Profile.Engine), cleared, nil
 	}
 	liveEngine, _, _, origin, path := chatLiveUnmanagedIdentity(s, info)
 	if liveEngine == "" {
-		if ea := endedAgentOf(info); ea != nil {
-			if m, merr := s.agents.manifest(ea.Run); merr == nil {
-				origin = managedOrigin(m)
-				path = managedChatTranscriptPath(m, origin)
-			}
-		} else if !info.Alive {
-			if ms, ok := s.terminalObservations.lastManualSession(info.ID); ok {
-				origin = ms.Identity()
-				path = ms.Transcript
-			}
-		}
+		origin, path, lc, _ := s.previousChatSource(info, expectedSession)
+		return origin, path, lc, false, nil
 	}
 	return origin, path, s.chatLifecycleOf(info, liveEngine), false, nil
 }
 
-func managedChatTranscriptPath(m model.Manifest, origin terminalAgentIdentity) string {
-	path := ""
-	b := providers.BindExplicit(m)
-	if b.SessionID == origin.Session {
-		if origin.Engine == "claude" {
-			path = providers.ClaudeRunTranscript(m)
-		} else {
-			path = b.Transcript
-		}
+// Read-only history when no CLI is in the foreground. An interactive
+// shell can outlive its manual CLI. Only show that CLI as exited once
+// its recorded process has gone, and never use this fallback for input.
+func (s *Server) previousChatSource(info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, run string) {
+	// Attaching a managed CLI retires prior manual observations. A subsequent
+	// manual CLI owns the shell's history, including during a foreground gap.
+	ea := endedAgentOf(info)
+	// A live, unbound shell has no current model or source. A reader
+	// following its last session explicitly can still finish the history.
+	if info.Alive && ea == nil && expectedSession == "" {
+		return origin, "", chatLifecycle{Alive: true}, ""
 	}
-	if path == "" {
-		home := providers.NativeHome(m)
-		files := usagestats.SessionTranscripts(origin.Engine, home, m.CWD, origin.Session)
-		if len(files) > 0 {
-			if origin.Engine == "codex" {
-				path = pickNewestCodexTranscript(home, files)
-			} else {
-				path = files[0]
+	if ms, ok := s.terminalObservations.lastManualSession(info.ID); ok && ms.follows(ea) {
+		info.EndedAgent = nil // never inherit the earlier managed exit code
+		lc = s.chatLifecycleOf(info, "")
+		if info.Alive {
+			if providers.ProcessStart(ms.PID) == ms.ProcessStart {
+				return
 			}
+			lc = chatLifecycle{Exited: true, Released: true}
 		}
+		return ms.Identity(), ms.Transcript, lc, ""
 	}
-	return path
+	if ea == nil {
+		lc = s.chatLifecycleOf(info, "")
+		return
+	}
+	// Pin this launch while reading its final binding. Never run live
+	// process discovery or rebind a released CLI from its old shell.
+	defer s.agents.lockRun(ea.Run)()
+	m, lc := releasedChatLaunch(ea, info.ExitCode)
+	if m.ID != "" {
+		run = m.ID
+		b := providers.BindExplicit(m)
+		origin = terminalAgentIdentity{Run: run, Engine: m.Profile.Engine, Session: b.SessionID}
+		path = managedChatTranscriptPath(m, b)
+	}
+	return
 }
 
-// pickNewestCodexTranscript chooses the newest Codex rollout from candidates
-// returned by usagestats.SessionTranscripts: active sessions/ always beat
-// archived_sessions/, then highest mtime wins, breaking ties by the later
-// sorted path (typically the newer timestamped rollout filename).
-func pickNewestCodexTranscript(home string, files []string) string {
-	best := ""
-	bestActive := false
-	bestHasStat := false
+// Resolve the ID and file from a single observation. Re-reading the saved
+// binding after live validation can bring back a rejected or replaced file.
+func managedChatSource(m model.Manifest) (terminalAgentIdentity, string) {
+	origin, b := managedBinding(m)
+	return origin, managedChatTranscriptPath(m, b)
+}
+
+func managedChatTranscriptPath(m model.Manifest, b providers.Binding) string {
+	if b.SessionID == "" {
+		return ""
+	}
+	if path := providers.RunTranscriptFor(m, b); path != "" {
+		return path
+	}
+	home := providers.RunSessionHomeFor(m, b)
+	files := usagestats.SessionTranscripts(m.Profile.Engine, home, m.CWD, b.SessionID)
+	if m.Profile.Engine != "codex" {
+		if len(files) == 0 {
+			return ""
+		}
+		return files[0]
+	}
+	// A rollout filename is only a hint. Rank matching roots by active
+	// directory, modification time and finally the timestamped path.
+	var best string
+	var bestActive bool
 	var bestMtime time.Time
 	for _, p := range files {
-		active := isActiveCodexTranscript(home, p)
+		b.Transcript = p
+		if providers.CodexRootBinding(home, m.CWD, b).SessionID == "" {
+			continue
+		}
 		info, err := os.Stat(p)
-		hasStat := err == nil
-		var mtime time.Time
-		if hasStat {
-			mtime = info.ModTime()
-		}
-		if best == "" {
-			best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
+		if err != nil {
 			continue
 		}
-		if active != bestActive {
-			if active {
-				best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
-			}
-			continue
-		}
-		if hasStat != bestHasStat {
-			if hasStat {
-				best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
-			}
-			continue
-		}
-		if hasStat && !mtime.Equal(bestMtime) {
-			if mtime.After(bestMtime) {
-				best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
-			}
-			continue
-		}
-		if p > best {
-			best, bestActive, bestHasStat, bestMtime = p, active, hasStat, mtime
+		active, mtime := isActiveCodexTranscript(home, p), info.ModTime()
+		if best == "" || active && !bestActive ||
+			active == bestActive && (mtime.After(bestMtime) || mtime.Equal(bestMtime) && p > best) {
+			best, bestActive, bestMtime = p, active, mtime
 		}
 	}
 	return best
@@ -626,8 +640,7 @@ func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgen
 			return origin, "", s.chatLifecycleOf(info, ""), "", runID, false, err
 		}
 		liveEngine = m.Profile.Engine
-		origin = managedOrigin(m)
-		path = managedChatTranscriptPath(m, origin)
+		origin, path = managedChatSource(m)
 		if origin.Engine == "codex" && origin.Session != "" {
 			cleared = s.codexSessionCleared(a.Run, origin.Session, m.LaunchID)
 		}
@@ -635,18 +648,8 @@ func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgen
 	}
 	origin, path, liveEngine = s.unmanagedChatSource(info, expectedSession)
 	if liveEngine == "" {
-		if ea := endedAgentOf(info); ea != nil {
-			runID = ea.Run
-			if m, merr := s.agents.manifest(ea.Run); merr == nil {
-				origin = managedOrigin(m)
-				path = managedChatTranscriptPath(m, origin)
-			}
-		} else if !info.Alive {
-			if ms, ok := s.terminalObservations.lastManualSession(info.ID); ok {
-				origin = ms.Identity()
-				path = ms.Transcript
-			}
-		}
+		origin, path, lc, runID = s.previousChatSource(info, expectedSession)
+		return origin, path, lc, "", runID, false, nil
 	}
 	return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, false, nil
 }
@@ -669,11 +672,7 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 			}
 		}
 		if ms, ok := s.terminalObservations.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
-			var managed []string
-			if engine == "claude" {
-				managed = s.managedNativeSessions(info.CwdNow)
-			}
-			return bindManualSessionFor(chatBindManualSession, chatBindManualSessionProbe, engine, procs, managed...)
+			return chatBindManualSession(s, context.Background(), engine, procs, info.CwdNow)
 		}); ok {
 			path = ms.Transcript
 			if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
@@ -702,7 +701,11 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 
 // verifyChatTarget runs under the existing submit lock before each PTY write.
 func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) error {
-	info, err := s.PTY.Get(id)
+	return s.verifyChatTargetContext(context.Background(), id, expected)
+}
+
+func (s *Server) verifyChatTargetContext(ctx context.Context, id string, expected terminalAgentIdentity) error {
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -710,7 +713,7 @@ func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) err
 		return errWakeClosed
 	}
 	if a := agentOf(info); a != nil {
-		m, err := s.agents.manifest(a.Run)
+		m, err := s.agents.manifestContext(ctx, a.Run)
 		if err != nil {
 			return err
 		}
@@ -737,6 +740,10 @@ func chatTargetRefusal(stage error, err error) refusal {
 // input. It never clears a draft or guesses that displayed text is disposable.
 // A real user draft stays untouched and returns the same explicit refusal.
 func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error {
+	return s.waitChatDraftContext(context.Background(), id, expected)
+}
+
+func (s *Server) waitChatDraftContext(ctx context.Context, id string, expected terminalAgentIdentity) error {
 	deadline := time.Now().Add(time.Second)
 	repainted := false
 	eval := func(screen ptyd.Screen) (dialog, hasDraft bool) {
@@ -750,17 +757,17 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 		return false, draft
 	}
 	for {
-		if err := s.verifyChatTarget(id, expected); err != nil {
+		if err := s.verifyChatTargetContext(ctx, id, expected); err != nil {
 			return chatTargetRefusal(errAgentWaiting, err)
 		}
-		screen, err := resumeScreen(s, id)
+		screen, err := s.screenContext(ctx, id)
 		if err != nil {
 			return guardRefusal(errAgentWaiting, "读不到终端画面（"+err.Error()+"）")
 		}
 		dialog, hasDraft := eval(screen)
 		if !repainted && ((dialog && screenNeedsRepaint(expected.Engine, screen)) || (hasDraft && (screenNeedsRepaint(expected.Engine, screen) || screen.CursorHidden))) {
 			repainted = true
-			if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+			if fresh, ok := s.repaintAndRescreenContext(ctx, id, screen); ok {
 				dialog, hasDraft = eval(fresh)
 			}
 		}
@@ -773,7 +780,10 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 		if !time.Now().Before(deadline) {
 			return guardRefusal(errAgentWaiting, "终端输入框里有你还没发出的内容，请先发出或清空")
 		}
-		if !s.sleep(25 * time.Millisecond) {
+		if err := s.sleepContext(ctx, 25*time.Millisecond); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return guardRefusal(errAgentWaiting, "Argo 正在退出，消息未发送")
 		}
 	}
@@ -785,6 +795,7 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Target terminalAgentIdentity `json:"target"`
+		Source string                `json:"source,omitempty"` // source returned alongside the chat identity
 	}
 	if err := decode(r, 4096, &body); err != nil {
 		fail(w, err)
@@ -795,7 +806,12 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	defer s.lockSubmit(id)()
+	ctx := r.Context()
+	unlock, err := s.lockSubmitContext(ctx, id)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	writeTargetConflict := func(err error) {
 		if errors.Is(err, errWakeClosed) {
 			writeError(w, http.StatusConflict, withCode(markNotSent(err), "terminal_exited"))
@@ -807,11 +823,17 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusConflict, err)
 	}
-	if err := s.verifyChatTarget(id, body.Target); err != nil {
+	ms, err := s.manualInputSession(ctx, id, body.Target)
+	if err != nil {
 		writeTargetConflict(err)
 		return
 	}
-	screen, err := resumeScreen(s, id)
+	destination := localInputDestination(manualSessionSource(ms), ms.Transcript)
+	if destination.Native == "" || body.Source != "" && body.Source != destination.SessionSource {
+		writeTargetConflict(errWakeOrigin)
+		return
+	}
+	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
@@ -820,12 +842,15 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"sent": false, "reason": "not_working"})
 		return
 	}
-	// Reading a screen can race a process exit or /resume too.
-	if err := s.verifyChatTarget(id, body.Target); err != nil {
+	// /resume can change the transcript while keeping the entire identity.
+	if _, err := s.verifyManualInput(ctx, id, body.Target, destination); err != nil {
 		writeTargetConflict(err)
 		return
 	}
-	if err := interruptInput(s, ptyd.Info{ID: id}, []byte(interruptKey(body.Target.Engine))); err != nil {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := interruptInput(s, ctx, ptyd.Info{ID: id}, []byte(interruptKey(body.Target.Engine))); err != nil {
 		fail(w, err)
 		return
 	}
@@ -834,7 +859,7 @@ func (s *Server) interruptTerminal(w http.ResponseWriter, r *http.Request) {
 	stopped := false
 	deadline := time.Now().Add(interruptWait)
 	for {
-		fresh, err := resumeScreen(s, id)
+		fresh, err := s.screen(id)
 		if err != nil {
 			break // the key was already sent; its acknowledgement is unknown
 		}
@@ -913,14 +938,19 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	defer s.lockSubmit(id)()
-	info, err := s.PTY.Get(id)
+	ctx := r.Context()
+	unlock, err := s.lockSubmitContext(ctx, id)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	if body.Target != nil {
-		if err := s.verifyChatTarget(id, *body.Target); err != nil {
+		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
@@ -937,7 +967,7 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	} else if info.PID > 0 {
 		engine, _ = providers.UnmanagedProcessEngine(providers.ForegroundProcesses(info.PID))
 	}
-	screen, err := resumeScreen(s, id)
+	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
@@ -947,26 +977,22 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Target != nil {
-		if err := s.verifyChatTarget(id, *body.Target); err != nil {
+		if err := s.verifyChatTargetContext(ctx, id, *body.Target); err != nil {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
 	}
-	if agentOf(info) != nil {
-		if err := s.writeAgentInput(info, []byte("\x1b"), true); err != nil {
-			var held errHeld
-			if errors.As(err, &held) {
-				writeError(w, http.StatusConflict, err)
-				return
-			}
-			fail(w, err)
+	if ctx.Err() != nil {
+		return
+	}
+	if err := interruptInput(s, ctx, info, []byte("\x1b")); err != nil {
+		var held errHeld
+		if errors.As(err, &held) {
+			writeError(w, http.StatusConflict, err)
 			return
 		}
-	} else {
-		if err := s.PTY.InputOrigin(id, []byte("\x1b"), true); err != nil {
-			fail(w, err)
-			return
-		}
+		fail(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true})
 }

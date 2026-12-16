@@ -88,7 +88,9 @@ func (s *Server) indexQuery(ctx context.Context, req control.Request, def bool) 
 	if err != nil {
 		return nil, err
 	}
-	s.settleIndex(ctx, roots)
+	if err := s.settleIndex(ctx, roots); err != nil {
+		return nil, err
+	}
 	var out indexReply
 	if def {
 		out.Matches, out.Total, err = s.index.Lookup(ctx, q, kinds, roots)
@@ -157,17 +159,22 @@ func (s *Server) workspaceOfDir(dir string) (string, error) {
 // settleIndex starts every root and gives roots without a complete index a
 // short while (Timing.IndexSettle) to load their cache or finish a small
 // build, so the first query after loomd starts is not needlessly partial.
-func (s *Server) settleIndex(ctx context.Context, roots []string) {
+func (s *Server) settleIndex(ctx context.Context, roots []string) error {
 	for _, root := range roots {
-		_ = s.index.Ensure(root) // a bad root fails the query itself
+		if err := s.index.EnsureContext(ctx, root); err != nil {
+			return err
+		}
 	}
 	building, _ := indexReadiness(s.index.Status(roots))
 	if building == nil {
-		return
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timing.IndexSettle)
+	wait, cancel := context.WithTimeout(ctx, s.timing.IndexSettle)
 	defer cancel()
-	_ = s.index.Wait(ctx, building.Roots...) // running out of time is the 「还在建」 answer
+	if err := s.index.Wait(wait, building.Roots...); err != nil && wait.Err() == nil {
+		return err
+	}
+	return ctx.Err() // only the settle timeout gives the 「还在建」 answer
 }
 
 // indexReadiness splits statuses into roots without a complete index (never

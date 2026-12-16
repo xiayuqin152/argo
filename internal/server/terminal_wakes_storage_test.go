@@ -301,7 +301,7 @@ func TestDeferredOriginNewerStateBoot(t *testing.T) {
 						t.Fatal("future pending data was interpreted for delivery")
 					}
 				} else {
-					_, err := e.s.approvals.create(argocli.Request{Method: "POST", Path: "/api/workspaces", Body: json.RawMessage(`{}`)}, argocli.Route{Pattern: "POST /api/workspaces", Capability: argocli.WriteGlobal}, cliCaller{Run: "fixture-run", Agent: true})
+					_, err := e.s.approvals.create(t.Context(), argocli.Request{Method: "POST", Path: "/api/workspaces", Body: json.RawMessage(`{}`)}, argocli.Route{Pattern: "POST /api/workspaces", Capability: argocli.WriteGlobal}, cliCaller{Run: "fixture-run", Agent: true})
 					if !errors.As(err, &ro) {
 						t.Fatalf("future approval store accepted a write: %v", err)
 					}
@@ -441,11 +441,7 @@ func TestTerminalWakesIdleFastPath(t *testing.T) {
 }
 
 func TestTerminalWakesIndexParity(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnvWith(t, Timing{QueueEvery: time.Hour})
-	h := e.s.wakes
+	h := newContinueServer(t).wakes
 	now := time.Now().UTC()
 	originA := storedWakeOrigin()
 	originB := terminalAgentIdentity{Engine: "claude", PID: 99, Start: "other", Started: time.Unix(2000, 0).UTC(), Session: "sess-b"}
@@ -457,7 +453,7 @@ func TestTerminalWakesIndexParity(t *testing.T) {
 	if got := h.summary("t1"); got != nil {
 		t.Fatalf("empty summary must be nil: %+v", got)
 	}
-	if got := h.continueView("t1", originA); got != nil {
+	if got := h.continueView("t1", originA, deliveryDestination{}); got != nil {
 		t.Fatalf("empty continueView must be nil: %+v", got)
 	}
 
@@ -490,11 +486,11 @@ func TestTerminalWakesIndexParity(t *testing.T) {
 		t.Fatalf("summary(absent) must be nil: %+v", got)
 	}
 
-	cvA := h.continueView("t1", originA)
+	cvA := h.continueView("t1", originA, deliveryDestination{})
 	if cvA == nil || cvA.ID != "r2" || cvA.AutoRound != 2 || !cvA.WakeAt.Equal(now.Add(30*time.Minute)) {
 		t.Fatalf("continueView(t1, originA) mismatch: %+v", cvA)
 	}
-	if cvB := h.continueView("t1", originB); cvB != nil {
+	if cvB := h.continueView("t1", originB, deliveryDestination{}); cvB != nil {
 		t.Fatalf("settled continueView(t1, originB) must be nil: %+v", cvB)
 	}
 
@@ -508,7 +504,7 @@ func TestTerminalWakesIndexParity(t *testing.T) {
 	if got := h.summary("t1"); got != nil {
 		t.Fatalf("cleared h.items summary must be nil: %+v", got)
 	}
-	if got := h.continueView("t1", originA); got != nil {
+	if got := h.continueView("t1", originA, deliveryDestination{}); got != nil {
 		t.Fatalf("cleared h.items continueView must be nil: %+v", got)
 	}
 }

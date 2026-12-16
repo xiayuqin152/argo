@@ -70,6 +70,7 @@ export function clampSelectionBarPosition({
   stageRect,
   barWidth,
   barHeight,
+  actionsRect,
   railRight = 12,
   padX = 12,
   padY = 8,
@@ -97,7 +98,12 @@ export function clampSelectionBarPosition({
   const endBottom = (Number(end.bottom) || 0) - stageTop;
   const bw = Math.max(0, Number(barWidth) || 0);
   const bh = Math.max(0, Number(barHeight) || 0);
-  const belowTop = endBottom + gap;
+  // A selection ending on the last line has its own copy/quote controls
+  // directly below. Keep both click targets reachable without scrolling.
+  let belowTop = endBottom + gap;
+  if (actionsRect && belowTop + bh > actionsRect.top - stageTop && belowTop < actionsRect.bottom - stageTop) {
+    belowTop = actionsRect.bottom - stageTop + gap;
+  }
   let top;
   let placement;
   if (belowTop + bh <= stageHeight - padY) {
@@ -486,6 +492,7 @@ export class ChatSelectionBar {
       stageRect,
       barWidth,
       barHeight,
+      actionsRect: this.pendingTarget?.article?._msgActions?.getBoundingClientRect(),
       railRight: this.railRight(),
     });
     if (!pos.visible) {

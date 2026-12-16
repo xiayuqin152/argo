@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/debate"
@@ -470,12 +469,10 @@ func (s *Server) startReviewer(ctx context.Context, d debate.Debate) (debate.Sid
 	if err != nil {
 		return debate.Side{}, err
 	}
-	env, _ := s.agentEnv(cwd)
-	permission := providers.LaunchPermission(model.Manifest{Profile: p, CWD: cwd, Autonomy: req.Autonomy}, env)
-	if permission.Level != providers.PermissionReadonly {
-		return debate.Side{}, debateConflict("%s 的有效权限不是只读（项目或 CLI 配置含可写工具）；请使用严格只读的 CLI 配置", p.Name)
-	}
 	started, err := s.startAgent(store.NewID(), false, req, p, cli)
+	if errors.Is(err, providers.ErrNotReadonly) {
+		return debate.Side{}, debateConflict("%s 的有效权限不是只读，请检查项目和 CLI 配置是否可读、是否含可写工具", p.Name)
+	}
 	if err != nil {
 		return debate.Side{}, err
 	}

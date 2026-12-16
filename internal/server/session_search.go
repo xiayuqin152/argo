@@ -116,6 +116,7 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 		if inScope != nil && !inScope(sess) {
 			return false
 		}
+		liveIdx.homes.get(sess.Home)
 		if o, ok := liveIdx.owner(sess); ok {
 			owners[sessions.SessionSource(sess)] = o
 		}
@@ -131,7 +132,7 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 		CaseSensitive: r.URL.Query().Get("case") == "1", RG: rg,
 	}
 	if running {
-		opts.Candidates = s.liveSearchCandidates(live, liveIdx, wsID, engine, snap, owners)
+		opts.Candidates = s.liveSearchCandidates(liveIdx, wsID, engine, snap, owners)
 	} else {
 		opts.Include = include
 		if !status.Updated.IsZero() || len(snap) > 0 {
@@ -156,7 +157,7 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	markAutoMatches(&result)
+	markAutoMatches(&result, &liveIdx.homes)
 	s.markLiveMatches(&result, owners)
 	writeJSON(w, http.StatusOK, result)
 }
@@ -172,8 +173,8 @@ type liveOwner struct {
 type liveRuns []liveRun
 
 type liveRun struct {
-	m                           model.Manifest
-	ws, terminal, source, title string
+	m                                     model.Manifest
+	ws, terminal, source, sourceID, title string
 }
 
 func (s *Server) liveSessions() (liveRuns, error) {
@@ -196,7 +197,7 @@ func (s *Server) liveSessions() (liveRuns, error) {
 		e.mu.Lock()
 		r := liveRun{m: e.manifest, ws: info.WS, terminal: info.ID, title: e.snap.Title}
 		if len(e.snap.Agents) > 0 {
-			r.source = e.snap.Agents[0].Source
+			r.source, r.sourceID = e.snap.Agents[0].Source, e.snap.Agents[0].ID
 		}
 		e.mu.Unlock()
 		out = append(out, r)
@@ -204,14 +205,25 @@ func (s *Server) liveSessions() (liveRuns, error) {
 	return out, nil
 }
 
-// liveSearchCandidates builds the direct candidate list for running=1 without
-// scanning historical transcripts on disk. Already-indexed sessions reuse their
-// warm snapshot metadata; newly-resumed or cold live runs resolve their
-// transcript path directly via r.source, providers.RunTranscript and
-// usagestats.SessionTranscripts.
-func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID, engine string, snap []sessions.Session, owners map[string]liveOwner) []sessions.Session {
-	candidates := make([]sessions.Session, 0, len(live))
-	seenPaths := make(map[string]bool, len(live))
+// bindings keeps the current ID and path from the same observation. A
+// snapshot can fill a missing path, but can lag a newer hook after /resume.
+func (r liveRun) bindings() []providers.Binding {
+	bindings := providers.RunSessionBindings(r.m)
+	if len(bindings) == 0 {
+		return []providers.Binding{{SessionID: r.sourceID, Transcript: r.source}}
+	}
+	current := &bindings[len(bindings)-1]
+	if current.Transcript == "" && (r.sourceID == "" || r.sourceID == current.SessionID) {
+		current.Transcript = r.source
+	}
+	return bindings
+}
+
+// liveSearchCandidates reuses warm metadata and resolves cold records from
+// the same bindings used for ownership, without scanning historical sessions.
+func (s *Server) liveSearchCandidates(liveIdx *liveRunIndex, wsID, engine string, snap []sessions.Session, owners map[string]liveOwner) []sessions.Session {
+	candidates := make([]sessions.Session, 0, len(liveIdx.runs))
+	seenPaths := make(map[string]bool, len(liveIdx.runs))
 
 	for _, sess := range snap {
 		if engine != "" && sess.Engine != engine {
@@ -224,8 +236,8 @@ func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID
 		if !ok || (wsID != "" && o.ws != wsID) {
 			continue
 		}
-		key := paths.Canonical(sess.Transcript)
-		if seenPaths[key] {
+		key := providers.SessionDir(sess.Transcript)
+		if key == "" || seenPaths[key] {
 			continue
 		}
 		seenPaths[key] = true
@@ -234,12 +246,11 @@ func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID
 	}
 
 	addPath := func(r liveRun, p, sid, home string) bool {
-		if p == "" {
+		cp := providers.SessionDir(p)
+		if cp == "" {
 			return false
 		}
-		cp := filepath.Clean(p)
-		key := paths.Canonical(cp)
-		if seenPaths[key] {
+		if seenPaths[cp] {
 			return true
 		}
 		fi, err := os.Stat(cp)
@@ -249,12 +260,6 @@ func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID
 		eng := r.m.Profile.Engine
 		if sid == "" && eng == "claude" {
 			sid = strings.TrimSuffix(filepath.Base(cp), ".jsonl")
-		}
-		if home == "" {
-			home = manualSessionHome(providers.ManualSession{Engine: eng, Transcript: cp})
-		}
-		if home == "" {
-			home = providers.NativeHome(r.m)
 		}
 		title := r.m.Title
 		if title == "" {
@@ -270,7 +275,7 @@ func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID
 			Updated:    fi.ModTime(),
 			Kind:       sessions.KindInteractive,
 		}
-		seenPaths[key] = true
+		seenPaths[cp] = true
 		owners[sessions.SessionSource(sess)] = liveOwner{
 			run:        r.m.ID,
 			ws:         r.ws,
@@ -281,7 +286,7 @@ func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID
 		return true
 	}
 
-	for _, r := range live {
+	for _, r := range liveIdx.runs {
 		if wsID != "" && r.ws != wsID {
 			continue
 		}
@@ -289,59 +294,44 @@ func (s *Server) liveSearchCandidates(live liveRuns, liveIdx *liveRunIndex, wsID
 		if engine != "" && eng != engine {
 			continue
 		}
-		b := providers.BindExplicit(r.m)
-		curID := b.SessionID
-		if curID == "" {
-			curID = r.m.RootSessionID
-		}
-		curHome := providers.RunSessionHomeFor(r.m, b)
-		foundCur := false
-		if r.source != "" {
-			foundCur = addPath(r, r.source, curID, curHome)
-		}
-		if !foundCur {
-			if p := providers.RunTranscript(r.m); p != "" {
-				foundCur = addPath(r, p, curID, curHome)
+		for _, b := range r.bindings {
+			home := liveIdx.homes.get(providers.RunSessionHomeFor(r.m, b))
+			if addPath(r.liveRun, b.Transcript, b.SessionID, home) {
+				continue
 			}
-		}
-		if !foundCur && curID == r.m.RootSessionID && r.m.Transcript != "" {
-			foundCur = addPath(r, r.m.Transcript, curID, curHome)
-		}
-		if !foundCur && curID != "" && curHome != "" && (eng == "claude" || eng == "codex") {
-			for i, p := range usagestats.SessionTranscripts(eng, curHome, r.m.CWD, curID) {
+			for i, p := range usagestats.SessionTranscripts(eng, home, r.m.CWD, b.SessionID) {
 				if eng == "claude" && i > 0 {
 					break // index 0 is the main transcript; skip subagents
 				}
-				if addPath(r, p, curID, curHome) {
-					foundCur = true
-				}
-			}
-		}
-		if r.m.RootSessionID != "" && r.m.RootSessionID != curID {
-			rootHome := providers.NativeHome(r.m)
-			foundRoot := false
-			if r.m.Transcript != "" {
-				foundRoot = addPath(r, r.m.Transcript, r.m.RootSessionID, rootHome)
-			}
-			if !foundRoot && rootHome != "" && (eng == "claude" || eng == "codex") {
-				for i, p := range usagestats.SessionTranscripts(eng, rootHome, r.m.CWD, r.m.RootSessionID) {
-					if eng == "claude" && i > 0 {
-						break
-					}
-					addPath(r, p, r.m.RootSessionID, rootHome)
-				}
+				addPath(r.liveRun, p, b.SessionID, home)
 			}
 		}
 	}
 	return candidates
 }
 
+// Live records and hook bindings may still use a parent of a symlink.
+// Preserve ordinary path aliases and keep the index lookup free of file
+// system calls for every already-clean transcript in the history.
+func liveTranscriptPath(path string) string {
+	clean, _ := paths.CleanParentPath(context.Background(), path)
+	return clean
+}
+
 // matches shares the exact transcript binding with the resume exclusion rule.
 func (r liveRun) matches(sess sessions.Session) (bool, error) {
-	if r.m.Profile.Engine == sess.Engine && r.source != "" && filepath.Clean(r.source) == filepath.Clean(sess.Transcript) {
-		return true, nil
+	if r.m.Profile.Engine != sess.Engine {
+		return false, nil
 	}
-	return providers.MatchesNativeSession(r.m, sess.Engine, sess.Home, sess.ID)
+	for _, b := range r.bindings() {
+		if path := liveTranscriptPath(b.Transcript); path != "" && path == liveTranscriptPath(sess.Transcript) {
+			return true, nil
+		}
+		if b.SessionID != "" && b.SessionID == sess.ID {
+			return b.MatchesHome(r.m, sess.Home)
+		}
+	}
+	return false, nil
 }
 
 type engineSessionKey struct {
@@ -355,16 +345,22 @@ type engineSourceKey struct {
 }
 
 type liveRunEntry struct {
-	run       liveRun
-	canonHome string // empty when NativeHome/EffectiveHome is unresolved
+	index     int
+	canonHome string // home of this particular binding
 }
 
-// liveRunIndex is an immutable O(L) lookup table over liveRuns built once per
+type indexedLiveRun struct {
+	liveRun
+	bindings []providers.Binding
+}
+
+// liveRunIndex is an O(L) lookup table over liveRuns built once per
 // search request so session filtering does not re-stat binding.json O(S*L) times.
 type liveRunIndex struct {
-	entries   []liveRunEntry
+	homes     canonicalHomes
+	runs      []indexedLiveRun
 	bySource  map[engineSourceKey]int
-	bySession map[engineSessionKey][]int
+	bySession map[engineSessionKey][]liveRunEntry
 }
 
 func (l liveRuns) index() *liveRunIndex {
@@ -372,45 +368,25 @@ func (l liveRuns) index() *liveRunIndex {
 		return &liveRunIndex{}
 	}
 	ix := &liveRunIndex{
-		entries:   make([]liveRunEntry, len(l)),
+		runs:      make([]indexedLiveRun, len(l)),
 		bySource:  make(map[engineSourceKey]int, len(l)),
-		bySession: make(map[engineSessionKey][]int, len(l)),
-	}
-	canon := make(map[string]string, len(l))
-	canonical := func(p string) string {
-		if p == "" {
-			return ""
-		}
-		if c, ok := canon[p]; ok {
-			return c
-		}
-		c := paths.Canonical(p)
-		canon[p] = c
-		return c
+		bySession: make(map[engineSessionKey][]liveRunEntry, len(l)),
 	}
 	for i, r := range l {
-		ownerHome := r.m.NativeHome
-		if ownerHome == "" {
-			if h, src := providers.EffectiveHome(r.m.Profile); src != providers.HomeSourceUnknown {
-				ownerHome = h
+		ix.runs[i] = indexedLiveRun{liveRun: r, bindings: r.bindings()}
+		for _, binding := range ix.runs[i].bindings {
+			if path := liveTranscriptPath(binding.Transcript); path != "" {
+				sk := engineSourceKey{engine: r.m.Profile.Engine, source: path}
+				if _, exists := ix.bySource[sk]; !exists {
+					ix.bySource[sk] = i
+				}
 			}
-		}
-		ix.entries[i] = liveRunEntry{
-			run:       r,
-			canonHome: canonical(ownerHome),
-		}
-		if r.source != "" {
-			sk := engineSourceKey{engine: r.m.Profile.Engine, source: filepath.Clean(r.source)}
-			if _, exists := ix.bySource[sk]; !exists {
-				ix.bySource[sk] = i
+			if binding.SessionID == "" {
+				continue
 			}
-		}
-		rootID := r.m.RootSessionID
-		k := engineSessionKey{engine: r.m.Profile.Engine, id: rootID}
-		ix.bySession[k] = append(ix.bySession[k], i)
-		if curID := providers.BindExplicit(r.m).SessionID; curID != rootID {
-			ck := engineSessionKey{engine: r.m.Profile.Engine, id: curID}
-			ix.bySession[ck] = append(ix.bySession[ck], i)
+			k := engineSessionKey{engine: r.m.Profile.Engine, id: binding.SessionID}
+			entry := liveRunEntry{index: i, canonHome: ix.homes.get(providers.RunSessionHomeFor(r.m, binding))}
+			ix.bySession[k] = append(ix.bySession[k], entry)
 		}
 	}
 	return ix
@@ -419,25 +395,23 @@ func (l liveRuns) index() *liveRunIndex {
 // owner finds the earliest live run matching sess with the same tie-breaking
 // and error-logging semantics as liveRuns.owner.
 func (ix *liveRunIndex) owner(sess sessions.Session) (liveOwner, bool) {
-	if ix == nil || len(ix.entries) == 0 {
+	if ix == nil || len(ix.runs) == 0 {
 		return liveOwner{}, false
 	}
 	best := -1
-	if idx, ok := ix.bySource[engineSourceKey{engine: sess.Engine, source: filepath.Clean(sess.Transcript)}]; ok {
+	if idx, ok := ix.bySource[engineSourceKey{engine: sess.Engine, source: liveTranscriptPath(sess.Transcript)}]; ok {
 		best = idx
 	}
 	if candidates := ix.bySession[engineSessionKey{engine: sess.Engine, id: sess.ID}]; len(candidates) > 0 {
-		var sessCanon string
-		var sessCanonDone bool
-		for _, i := range candidates {
+		for _, entry := range candidates {
+			i := entry.index
 			if best >= 0 && i >= best {
 				break
 			}
-			entry := ix.entries[i]
 			if entry.canonHome == "" || sess.Home == "" {
-				ok, err := providers.MatchesNativeSession(entry.run.m, sess.Engine, sess.Home, sess.ID)
+				ok, err := providers.MatchesNativeSession(ix.runs[i].m, sess.Engine, sess.Home, sess.ID)
 				if err != nil {
-					log.Printf("session search live owner %s: %v", entry.run.m.ID, err)
+					log.Printf("session search live owner %s: %v", ix.runs[i].m.ID, err)
 					continue
 				}
 				if ok {
@@ -446,11 +420,7 @@ func (ix *liveRunIndex) owner(sess sessions.Session) (liveOwner, bool) {
 				}
 				continue
 			}
-			if !sessCanonDone {
-				sessCanon = paths.Canonical(sess.Home)
-				sessCanonDone = true
-			}
-			if entry.canonHome == sessCanon {
+			if entry.canonHome == ix.homes.get(sess.Home) {
 				best = i
 				break
 			}
@@ -459,7 +429,7 @@ func (ix *liveRunIndex) owner(sess sessions.Session) (liveOwner, bool) {
 	if best < 0 {
 		return liveOwner{}, false
 	}
-	r := ix.entries[best].run
+	r := ix.runs[best]
 	return liveOwner{run: r.m.ID, ws: r.ws, terminal: r.terminal, transcript: sess.Transcript}, true
 }
 
@@ -481,9 +451,8 @@ func (l liveRuns) owner(sess sessions.Session) (liveOwner, bool) {
 }
 
 // markLiveMatches names the live run of each session and, when the run
-// reads that very transcript, the user turn each match belongs to: the
-// latest prompt not after the message. A match older than the run's turn
-// list (100 turns) keeps no prompt; the page opens the session page there.
+// reads that very transcript, uses the same ownership as /answer. Matches
+// without a rail target keep their original transcript offset.
 func (s *Server) markLiveMatches(result *sessions.SearchResult, owners map[string]liveOwner) {
 	for i := range result.Sessions {
 		ss := &result.Sessions[i]
@@ -496,21 +465,13 @@ func (s *Server) markLiveMatches(result *sessions.SearchResult, owners map[strin
 		if err != nil {
 			continue
 		}
-		var turns []model.Entry
-		if len(e.snap.Agents) > 0 && sameFile(e.snap.Agents[0].Source, o.transcript) {
-			turns = slices.Clone(e.snap.Agents[0].UserTurns)
-		}
+		loader := e.loader
+		bound := len(e.snap.Agents) > 0 && sameFile(e.snap.Agents[0].Source, o.transcript)
 		e.mu.Unlock()
-		for j := range ss.Matches {
-			m := &ss.Matches[j]
-			if m.At.IsZero() {
-				continue
-			}
-			for k := len(turns) - 1; k >= 0; k-- {
-				if !turns[k].Time.After(m.At) {
-					m.Prompt = turns[k].NativeID
-					break
-				}
+		if bound && loader != nil {
+			for j := range ss.Matches {
+				m := &ss.Matches[j]
+				m.Prompt = loader.PromptAt(m.Offset)
 			}
 		}
 	}
@@ -536,7 +497,7 @@ var readAutoInputs = store.ReadAutoInputs
 // (model.MarkAutoTurns): the record decides, whatever the text was
 // (BG373-01). A session's records are cached between searches
 // (sessionAutoInputs), so a session with user matches costs a stat per run.
-func markAutoMatches(result *sessions.SearchResult) {
+func markAutoMatches(result *sessions.SearchResult, homes *canonicalHomes) {
 	var hits []int
 	for i, ss := range result.Sessions {
 		for _, m := range ss.Matches {
@@ -549,18 +510,6 @@ func markAutoMatches(result *sessions.SearchResult) {
 	if len(hits) == 0 {
 		return
 	}
-	canon := make(map[string]string, len(hits))
-	canonical := func(home string) string {
-		if home == "" {
-			return ""
-		}
-		if c, ok := canon[home]; ok {
-			return c
-		}
-		c := paths.Canonical(home)
-		canon[home] = c
-		return c
-	}
 	type hitTarget struct {
 		pos       int
 		canonHome string
@@ -570,7 +519,7 @@ func markAutoMatches(result *sessions.SearchResult) {
 	targets := make(map[engineSessionKey][]hitTarget, len(hits))
 	for pos, i := range hits {
 		ss := &result.Sessions[i]
-		ch := canonical(ss.Home)
+		ch := homes.get(ss.Home)
 		if ch == "" {
 			continue
 		}
@@ -602,28 +551,16 @@ func markAutoMatches(result *sessions.SearchResult) {
 		if stOK && st.size == -1 {
 			continue
 		}
-		b := providers.BindExplicit(m)
-		rootHits := targets[engineSessionKey{engine: m.Profile.Engine, id: m.RootSessionID}]
-		var curHits []hitTarget
-		if b.SessionID != m.RootSessionID {
-			curHits = targets[engineSessionKey{engine: m.Profile.Engine, id: b.SessionID}]
-		}
-		if len(rootHits) == 0 && len(curHits) == 0 {
-			continue
-		}
-		runHome := canonical(providers.RunSessionHomeFor(m, b))
-		if runHome == "" {
-			continue
-		}
-		mr := matchedRun{id: m.ID, stamp: st, stampOK: stOK}
-		for _, ht := range rootHits {
-			if ht.canonHome == runHome {
-				idsByHit[ht.pos] = append(idsByHit[ht.pos], mr)
+		for _, binding := range providers.RunSessionBindings(m) {
+			matches := targets[engineSessionKey{engine: m.Profile.Engine, id: binding.SessionID}]
+			if len(matches) == 0 {
+				continue
 			}
-		}
-		for _, ht := range curHits {
-			if ht.canonHome == runHome {
-				idsByHit[ht.pos] = append(idsByHit[ht.pos], mr)
+			runHome := homes.get(providers.RunSessionHomeFor(m, binding))
+			for _, ht := range matches {
+				if ht.canonHome == runHome {
+					idsByHit[ht.pos] = append(idsByHit[ht.pos], matchedRun{id: m.ID, stamp: st, stampOK: stOK})
+				}
 			}
 		}
 	}

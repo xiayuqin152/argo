@@ -1,14 +1,23 @@
 package workspace
 
 import (
+	"bufio"
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
+	"loom/internal/discover"
 	pathutil "loom/internal/paths"
+	"loom/internal/statefile/statefiletest"
 )
 
 func runGit(t *testing.T, dir string, args ...string) {
@@ -125,6 +134,118 @@ func TestAddScanRootsValidatesAndDedupes(t *testing.T) {
 	// An unknown project is ErrNotFound.
 	if _, err := s.AddScanRoots("no-such-project", []string{root}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown project: %v", err)
+	}
+}
+
+func requireWorkspaceLock(t *testing.T, path string) {
+	t.Helper()
+	probe, err := os.OpenFile(path+".lock", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("expected an exclusive workspace lock, got %v", err)
+	}
+}
+
+func TestConcurrentScanRootAddAndWorkspaceRename(t *testing.T) {
+	const childPath = "LOOM_TEST_WORKSPACE_RENAME"
+	if path := os.Getenv(childPath); path != "" {
+		// The other process holds the lock and has read the v3 file. Preview
+		// must still work, and the rename must wait for the new snapshot.
+		s := OpenAt(path)
+		if w, err := s.GetReadOnly("w"); err != nil || w.Name != "original" {
+			t.Fatalf("preview = %q, %v", w.Name, err)
+		}
+		requireWorkspaceLock(t, path)
+		fmt.Println("ready")
+		if _, err := s.Update("w", ptr("renamed"), nil); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "workspaces.json")
+	statefiletest.Write(t, path, []byte(`{"version":3,"projects":[{"id":"p"}],"workspaces":[{"id":"w","projectId":"p","name":"original"}]}`))
+	scanRoot := t.TempDir()
+	s := OpenAt(path)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), childPath+"="+path)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := bufio.NewScanner(stdout)
+	// Start the second process during migration, before AddScanRoots can
+	// publish either replacement. No timing assumptions about lock waiters.
+	k := *stateKind
+	k.Steps = slices.Clone(k.Steps)
+	k.Steps[0].Up = func(raw []byte) ([]byte, error) {
+		if err := cmd.Start(); err != nil {
+			t.Error(err)
+			return raw, nil
+		}
+		if !output.Scan() || output.Text() != "ready" {
+			t.Errorf("rename process did not reach the lock: %q, %v", output.Text(), output.Err())
+		}
+		return raw, nil
+	}
+	s.kind = &k
+	_, addErr := s.AddScanRoots("p", []string{scanRoot})
+	if cmd.Process == nil {
+		t.Fatalf("scan-root update did not run migration: %v", addErr)
+	}
+	for output.Scan() {
+		t.Log(output.Text())
+	}
+	if err := cmd.Wait(); err != nil || addErr != nil {
+		t.Fatalf("scan-root update = %v, child rename = %v", addErr, err)
+	}
+	saved := OpenAt(path)
+	project, projectErr := saved.GetProjectReadOnly("p")
+	workspace, workspaceErr := saved.GetReadOnly("w")
+	if projectErr != nil || workspaceErr != nil || workspace.Name != "renamed" || !slices.Equal(project.ScanRoots, []string{scanRoot}) {
+		t.Fatalf("saved name = %q, scan roots = %v, errors = %v, %v", workspace.Name, project.ScanRoots, projectErr, workspaceErr)
+	}
+}
+
+func TestConcurrentTaskGroupAssignments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspaces.json")
+	first, second := OpenAt(path), OpenAt(path)
+	_, w, err := first.CreateProject("project", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := t.TempDir(), t.TempDir()
+	// The second Store hasn't discovered the first worktree yet.
+	second.SetLinked(func(p Project) []Root {
+		return append(p.Roots, Root{Path: b, Kind: discover.KindWorktree})
+	})
+	done := make(chan error, 1)
+	start := sync.OnceFunc(func() {
+		requireWorkspaceLock(t, path)
+		go func() {
+			_, err := second.SetTaskOf(w.ID, b, "second")
+			done <- err
+		}()
+	})
+	first.SetLinked(func(p Project) []Root {
+		start()
+		return append(p.Roots, Root{Path: a, Kind: discover.KindWorktree}, Root{Path: b, Kind: discover.KindWorktree})
+	})
+	if _, err := first.SetTaskOf(w.ID, a, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err := OpenAt(path).GetReadOnly(w.ID)
+	if err != nil || len(got.TaskOf) != 2 || got.TaskOf[a] != "first" || got.TaskOf[b] != "second" {
+		t.Fatalf("lost concurrent task group assignment: %v, %v", got.TaskOf, err)
 	}
 }
 

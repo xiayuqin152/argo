@@ -79,7 +79,6 @@ cleanup_suite() {
 }
 trap cleanup_suite EXIT
 "$NODE" "$HERE/test-resources.mjs" --ready "$ARGO_E2E_SUITE_ROOT" "$SUITE_WATCHER" || exit 1
-scenario_jobs() { jobs -rp | awk -v watcher="$SUITE_WATCHER" '$0 != watcher'; }
 TIMEOUT="${E2E_TIMEOUT:-900}"
 # E2E_LOGDIR is a caller-owned parent; each suite retains unique artifacts.
 if [[ -n "${E2E_LOGDIR:-}" ]]; then
@@ -262,6 +261,7 @@ MOCK_SCRIPTS=(
   e2e-browser-overlay-scroll.mjs
   e2e-freezewatch.mjs
   e2e-settings-nav.mjs
+  e2e-session-start.mjs
   e2e-shell-boot-event.mjs
   e2e-palette-ia.mjs
   e2e-recent-terminals.mjs
@@ -794,9 +794,15 @@ scenario_pids=()
 for index in "${!SCRIPTS[@]}"; do
   script="${SCRIPTS[$index]}"
   [[ "$script" == /* ]] || script="$HERE/$script"
-  while (( $(scenario_jobs | wc -l) >= JOBS )); do
-    active_scenarios="$(scenario_jobs)"
-    [[ -z "$active_scenarios" ]] || wait -n $active_scenarios || true
+  # Read the parent shell's job table directly. A nested pipeline runs
+  # the function in a subshell with an empty job table.
+  while :; do
+    active_scenarios=()
+    for pid in $(jobs -rp); do
+      [[ "$pid" == "$SUITE_WATCHER" ]] || active_scenarios+=("$pid")
+    done
+    (( ${#active_scenarios[@]} < JOBS )) && break
+    wait -n "${active_scenarios[@]}" || true
   done
   # A script starts only while the worker's host has headroom. Existing tests
   # finish normally while the next admission waits.

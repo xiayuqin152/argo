@@ -17,7 +17,7 @@ const domSource = between(util, 'export function h(', '// put(').replace('export
 const chatMethods = between(chatSource, '  sessionContext()', '  resetSessionActions()')
   + between(chatSource, '  holdControlFocus(', '  cancelRead()')
   + between(chatSource, '  canRender()', '  schedulePoll()');
-const navigationSource = read('agent-chat-navigation').replace(/^import .*;\n/gm, '').replace('export class', 'class');
+const navigationSource = read('agent-chat-navigation').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 const flush = () => new Promise(setImmediate);
 const page = (identity, items = [], start = 0, end = 100, newer = false) => ({ identity, items, start, end, newer });
 const message = (id, offset = 0) => ({ id, offset, text: id, role: 'user', type: 'message' });
@@ -67,6 +67,32 @@ function fixture(t) {
   return { ...dom, n, chat, calls, locations, focused, timers, retry, fail, succeed, openFailure, pollCalls: () => pollCalls,
     runTimer: () => { assert.equal(timers.size, 1); const [id, fn] = [...timers][0]; timers.delete(id); fn(); } };
 }
+
+test('session search shows my recent questions on open and after clearing a search', async t => {
+  const f = fixture(t), { chat, n, calls, document } = f;
+  chat.sessionMode = true;
+  chat.input.focus();
+  n.open();
+  assert.deepEqual(calls[0].q, { session: 'native-one', role: 'user' });
+  assert.equal(document.activeElement, n.query);
+  n.query.value = ' startup ';
+  f.dispatch(n.query, 'input');
+  assert.ok(calls[0].signal.aborted);
+  f.runTimer();
+  assert.deepEqual(calls[1].q, { session: 'native-one', q: 'startup' });
+  await f.succeed(1, page(chat.identity, [message('startup')]));
+  await f.succeed(0, page(chat.identity, [message('old')]));
+  assert.equal(n.rows.children[0].dataset.id, 'startup');
+  n.query.value = '';
+  f.dispatch(n.query, 'input');
+  f.runTimer();
+  assert.deepEqual(calls[2].q, calls[0].q);
+  await f.succeed(2);
+  assert.match(n.status.textContent, /提问目录/);
+  n.close(true);
+  assert.equal(document.activeElement, chat.input);
+  assert.equal(chat.input.value, 'unsent composer draft');
+});
 
 test('first search failure has a visible retry; click succeeds with exact parameters and preserved input', async t => {
   const f = fixture(t), button = await f.openFailure(), { n, chat, calls } = f;

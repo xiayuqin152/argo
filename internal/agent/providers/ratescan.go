@@ -2,7 +2,10 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +44,9 @@ type RateEvent struct {
 	At    time.Time
 	Model string
 	CWD   string
+	// CallModel is reported on this call itself. A later transcript-wide
+	// model selection must not be applied to a replay of an earlier call.
+	CallModel string
 	// Key identifies one model call: Claude's message.id (then requestId,
 	// then uuid, the same order as the usage statistics), Codex's
 	// response_id. Codex token_count records have no identity; their Key is
@@ -52,15 +58,11 @@ type RateEvent struct {
 	// the meter uses it to count one call once whichever arrives first.
 	Total int64
 	Turn  string // Codex turn_id
-	// Input, Output, CacheRead and CacheWrite are the call's native token
-	// counters (Claude message.usage, Codex usage / last_token_usage).
-	// Reasoning output is already inside Output; Input excludes both cache
-	// counters, as the transcripts report them.
-	Input, Output, CacheRead, CacheWrite int64
-	TTFT                                 time.Duration
-	// Quality distinguishes reported components from a total-only input
-	// estimate so a later event can replace the estimate.
-	Quality UsageQuality
+	// A Codex snapshot can outlive the meter's retention window.
+	RepeatedTotal  bool // this thread total was already accounted for
+	ReportedOutput bool // positive output on the response itself
+	UsageCounters
+	TTFT time.Duration
 }
 
 // RateScanner reads one native transcript incrementally for the live
@@ -68,25 +70,75 @@ type RateEvent struct {
 // live parsers, decodes only the few fields it needs, and never writes or
 // repairs a native file.
 type RateScanner struct {
-	engine string
-	file   jsonlFile
-	model  string
-	cwd    string
+	meterAttribution
+	engine     string
+	file       jsonlFile
+	read       int64
+	codexTotal CodexTotal
 }
 
 // NewRateScanner starts at offset, which must be the start of a record.
 func NewRateScanner(engine, path string, offset int64) *RateScanner {
-	return &RateScanner{engine: engine, file: jsonlFile{path: path, offset: offset}}
+	s := &RateScanner{
+		engine:           engine,
+		file:             newMeterFile(engine, path, offset),
+		meterAttribution: newMeterAttribution(engine, path, offset, "", ""),
+	}
+	if engine == "codex" && offset > 0 {
+		s.codexTotal.BaseTotal = -1
+	}
+	s.file.reader = func(_ context.Context, f *os.File) io.Reader {
+		return rateReader{f, &s.read}
+	}
+	return s
+}
+
+type rateReader struct {
+	*os.File
+	n *int64
+}
+
+func (r rateReader) Read(p []byte) (int, error) {
+	n, err := r.File.Read(p)
+	*r.n += int64(n)
+	return n, err
+}
+
+// BytesRead includes buffered and unterminated bytes from the last read.
+func (s *RateScanner) BytesRead() int64 { return s.read }
+
+// CaughtUp also covers an unchanged, unterminated last record. A cancelled
+// scan must resume even when no more bytes have arrived.
+func (s *RateScanner) CaughtUp(info os.FileInfo) bool {
+	return s.Stamp() == StampTranscript(info)
 }
 
 // Offset is the byte position after the last complete record read.
 func (s *RateScanner) Offset() int64 { return s.file.offset }
+
+// Stamp identifies the descriptor read through EOF. An interrupted read or
+// one that consumed records appended after opening has no complete snapshot.
+func (s *RateScanner) Stamp() TranscriptStamp {
+	if !s.file.eof || s.file.offset > s.file.identity.Size() {
+		return TranscriptStamp{}
+	}
+	return StampTranscript(s.file.identity)
+}
 
 // Read returns the events appended since the previous read. Malformed lines
 // are skipped and reported through the error while the later records are
 // still returned; ErrNativeUsageReset means the file was truncated or
 // replaced and the caller must start it again.
 func (s *RateScanner) Read() ([]RateEvent, error) {
+	return s.ReadContext(context.Background())
+}
+
+// ReadContext uses the same cancellable, image-aware reader as UsageScanner.
+// Even on cancellation the returned events cover all records through Offset.
+func (s *RateScanner) ReadContext(ctx context.Context) ([]RateEvent, error) {
+	s.read = 0
+	s.file.ctx = ctx
+	defer func() { s.file.ctx = nil }()
 	var out []RateEvent
 	err := s.file.readRecords(func(line []byte) bool { return rateRelevant(s.engine, line) }, func(line []byte) error {
 		switch s.engine {
@@ -109,39 +161,31 @@ func (s *RateScanner) Read() ([]RateEvent, error) {
 func rateRelevant(engine string, line []byte) bool {
 	switch engine {
 	case "claude":
-		if len(line) == 0 || line[len(line)-1] != '\n' {
-			topType, subtype, _ := claudeLeadingMeta(line)
-			switch string(topType) {
-			case "", "user", "assistant":
-				return true
-			case "system":
-				return len(subtype) == 0 || string(subtype) == "turn_duration" || string(subtype) == "stop_hook_summary"
-			default:
-				return false
+		partial := len(line) == 0 || line[len(line)-1] != '\n'
+		topType, subtype, _ := claudeLeadingMeta(line)
+		switch string(topType) {
+		case "user":
+			return true
+		case "assistant":
+			return partial || bytes.Contains(line, []byte(`"usage"`))
+		case "system":
+			if len(subtype) != 0 {
+				return string(subtype) == "turn_duration" || string(subtype) == "stop_hook_summary"
 			}
+		case "":
+			// Type can follow the message. Match values independently of
+			// whitespace, then let the typed decoder check the actual keys.
+			if bytes.Contains(line, []byte(`"user"`)) || bytes.Contains(line, []byte(`"usage"`)) && bytes.Contains(line, []byte(`"assistant"`)) {
+				return true
+			}
+		default:
+			return false
 		}
-		return bytes.Contains(line, []byte(`"type":"user"`)) ||
-			bytes.Contains(line, []byte(`"usage"`)) && bytes.Contains(line, []byte(`"assistant"`)) ||
-			bytes.Contains(line, []byte(`"subtype":"turn_duration"`)) ||
-			bytes.Contains(line, []byte(`"subtype":"stop_hook_summary"`))
+		return partial || bytes.Contains(line, []byte(`"turn_duration"`)) || bytes.Contains(line, []byte(`"stop_hook_summary"`))
 	case "codex":
-		head := line
-		if len(head) > 2048 {
-			head = head[:2048]
-		}
-		for _, marker := range codexRateMarkers {
-			if bytes.Contains(head, marker) {
-				return true
-			}
-		}
+		return codexMeterRecord(line, true)
 	}
 	return false
-}
-
-var codexRateMarkers = [][]byte{
-	[]byte(`"token_usage_record"`), []byte(`"token_count"`), []byte(`"turn_context"`),
-	[]byte(`"task_started"`), []byte(`"task_complete"`), []byte(`"turn_aborted"`),
-	[]byte(`"user_message"`), []byte(`_call_output"`),
 }
 
 type claudeRateLine struct {
@@ -193,53 +237,53 @@ func (s *RateScanner) claude(line []byte, out *[]RateEvent) error {
 			s.model = r.Message.Model
 		}
 		*out = append(*out, RateEvent{
-			Kind: RateUsage, At: at, Model: s.model, CWD: s.cwd,
-			Quality:    UsageComponents,
-			Key:        firstString(r.Message.ID, r.RequestID, r.UUID),
-			Input:      numberCount(r.Message.Usage.Input),
-			Output:     numberCount(r.Message.Usage.Output),
-			CacheRead:  numberCount(r.Message.Usage.CacheRead),
-			CacheWrite: numberCount(r.Message.Usage.CacheWrite),
+			Kind: RateUsage, At: at, Model: r.Message.Model, CWD: s.cwd, CallModel: r.Message.Model,
+			Key: firstString(r.Message.ID, r.RequestID, r.UUID),
+			UsageCounters: UsageCounters{
+				Quality: UsageComponents, Input: numberCount(r.Message.Usage.Input),
+				Output:     numberCount(r.Message.Usage.Output),
+				CacheRead:  numberCount(r.Message.Usage.CacheRead),
+				CacheWrite: numberCount(r.Message.Usage.CacheWrite),
+			},
 		})
 	}
 	return nil
 }
 
 type codexRateLine struct {
-	Timestamp string       `json:"timestamp"`
-	Type      string       `json:"type"`
-	Payload   codexRawJSON `json:"payload"`
+	Timestamp string           `json:"timestamp"`
+	Type      string           `json:"type"`
+	Ordinal   float64          `json:"ordinal"`
+	Payload   codexRatePayload `json:"payload"`
 }
 
 type codexRatePayload struct {
-	Type       string      `json:"type"`
-	Model      string      `json:"model"`
-	CWD        string      `json:"cwd"`
-	TurnID     string      `json:"turn_id"`
-	ResponseID string      `json:"response_id"`
-	TTFT       json.Number `json:"time_to_first_token_ms"`
-	Usage      *struct {
-		Input      json.Number `json:"input_tokens"`
-		Output     json.Number `json:"output_tokens"`
-		CacheRead  json.Number `json:"cached_input_tokens"`
-		CacheWrite json.Number `json:"cache_write_input_tokens"`
-		Total      json.Number `json:"total_tokens"`
-	} `json:"usage"`
-	Thread *struct {
-		Total json.Number `json:"total_tokens"`
-	} `json:"thread_token_usage"`
-	Info *struct {
-		Last *struct {
-			Input      json.Number `json:"input_tokens"`
-			Output     json.Number `json:"output_tokens"`
-			CacheRead  json.Number `json:"cached_input_tokens"`
-			CacheWrite json.Number `json:"cache_write_input_tokens"`
-			Total      json.Number `json:"total_tokens"`
-		} `json:"last_token_usage"`
-		Total *struct {
-			Total json.Number `json:"total_tokens"`
-		} `json:"total_token_usage"`
-	} `json:"info"`
+	codexModelContext
+	TurnID     string             `json:"turn_id"`
+	ResponseID string             `json:"response_id"`
+	TTFT       json.Number        `json:"time_to_first_token_ms"`
+	Usage      *codexUsageNumbers `json:"usage"`
+	Thread     *codexUsageNumbers `json:"thread_token_usage"`
+	Info       *codexCountInfo    `json:"info"`
+}
+
+// HasCodexModelContext identifies where a recent-tail read can start.
+// Ignore incidental model fields in tool payloads and effort-only pickers.
+func HasCodexModelContext(line []byte) bool {
+	if !bytes.Contains(line, []byte(`"model`)) {
+		return false
+	}
+	var r struct {
+		Type    string            `json:"type"`
+		Payload codexModelContext `json:"payload"`
+	}
+	return json.Unmarshal(line, &r) == nil && r.Payload.declaredModel(r.Type) != ""
+}
+
+func (s *RateScanner) codexUsage(e *RateEvent, last, total *codexUsageNumbers) {
+	call, incoming, before := s.codexTotal.report(last, total, e.At, e.Model, e.CWD)
+	e.Total, e.UsageCounters = call.Total, incoming
+	e.RepeatedTotal = before.Quality != UsageUnknown
 }
 
 func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
@@ -247,43 +291,27 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 	if err := json.Unmarshal(line, &r); err != nil {
 		return err
 	}
+	p := &r.Payload
+	if !s.acceptCodex(s.file.recordStart, r.Type, r.Ordinal, &p.codexModelContext) {
+		return nil
+	}
 	at := when(r.Timestamp)
 	if at.IsZero() {
 		return nil
-	}
-	var p codexRatePayload
-	if len(r.Payload) > 0 {
-		if err := json.Unmarshal(r.Payload, &p); err != nil {
-			return err
-		}
 	}
 	ev := func(kind RateKind) RateEvent {
 		return RateEvent{Kind: kind, At: at, Model: s.model, CWD: s.cwd, Turn: p.TurnID}
 	}
 	switch r.Type {
-	case "session_meta":
-		if p.CWD != "" {
-			s.cwd = p.CWD
-		}
-	case "turn_context":
-		if p.CWD != "" {
-			s.cwd = p.CWD
-		}
-		if p.Model != "" {
-			s.model = p.Model
-		}
 	case "token_usage_record":
 		if p.Usage == nil {
 			return nil
 		}
 		e := ev(RateUsage)
 		e.Key = p.ResponseID
-		e.Input, e.Output = numberCount(p.Usage.Input), numberCount(p.Usage.Output)
-		e.CacheRead, e.CacheWrite = numberCount(p.Usage.CacheRead), numberCount(p.Usage.CacheWrite)
-		e.Input, e.CacheRead, e.CacheWrite, e.Quality = normalizeCodexInput(e.Input, e.Output, e.CacheRead, e.CacheWrite, numberCount(p.Usage.Total))
-		if p.Thread != nil {
-			e.Total = numberCount(p.Thread.Total)
-		}
+		// A cache correction can also carry output inferred from the thread total.
+		e.ReportedOutput = numberCount(p.Usage.Output) > 0
+		s.codexUsage(&e, p.Usage, p.Thread)
 		*out = append(*out, e)
 	case "event_msg":
 		switch p.Type {
@@ -296,14 +324,13 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 			}
 			*out = append(*out, e)
 		case "token_count":
-			if p.Info == nil || p.Info.Last == nil || p.Info.Total == nil {
+			if p.Info == nil || p.Info.Last == nil {
 				return nil
 			}
 			e := ev(RateUsage)
-			e.Input, e.Output = numberCount(p.Info.Last.Input), numberCount(p.Info.Last.Output)
-			e.CacheRead, e.CacheWrite = numberCount(p.Info.Last.CacheRead), numberCount(p.Info.Last.CacheWrite)
-			e.Input, e.CacheRead, e.CacheWrite, e.Quality = normalizeCodexInput(e.Input, e.Output, e.CacheRead, e.CacheWrite, numberCount(p.Info.Last.Total))
-			e.Total = numberCount(p.Info.Total.Total)
+			e.CallModel = p.Info.name()
+			e.Model = firstString(e.Model, e.CallModel)
+			s.codexUsage(&e, p.Info.Last, p.Info.Total)
 			if e.Total == 0 {
 				return nil
 			}

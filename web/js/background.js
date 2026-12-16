@@ -4,7 +4,8 @@
 import { api, apiFor, LiveSocket } from './api.js';
 import { activeClient, activeHostID } from './host-client.js';
 import { beginNavigation } from './navigation.js';
-import { app, hostFocused, loadProfiles, focusRef, stillFocused } from './state.js';
+import { app, hostFocused, focusRef, stillFocused } from './state.js';
+import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { bus, h, cliLogo, icon } from './util.js';
 import { subscribeFeed, unsubscribeFeed } from './events.js';
 import { adoptTerminal, defaultSize, focusTerminal } from './terminals.js';

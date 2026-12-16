@@ -8,7 +8,7 @@ import { ChatWindow } from '../../js/agent-chat-window.js';
 const source = fs.readFileSync(new URL('../../js/agent-chat.js', import.meta.url), 'utf8');
 const from = source.indexOf('  renderItems(replace) {'), to = source.indexOf('  renderTurn(', from);
 const runFrom = source.indexOf('  renderRun(card) {'), runTo = source.indexOf('  async interrupt()', runFrom);
-const resetFrom = source.indexOf('  resetWindow() {'), resetTo = source.indexOf('  invalidateSession()', resetFrom);
+const resetFrom = source.indexOf('  resetWindow() {'), resetTo = source.indexOf('  invalidateSession(', resetFrom);
 const turnStateFrom = source.indexOf('function processTurnRunning(card) {'), turnStateTo = source.indexOf('function foldTurnProcessRows', turnStateFrom);
 assert.ok(from >= 0 && to > from && runFrom >= 0 && runTo > runFrom);
 assert.ok(turnStateFrom >= 0 && turnStateTo > turnStateFrom);
@@ -18,7 +18,7 @@ function harness(project = projectChat) {
     projectChat: (rows, previous) => { projections++; return project(rows, previous); }, chatElapsed: () => '1 秒',
   });
   const chat = new Chat();
-  Object.assign(chat, { items: new Map(), windowPage: { clear() {} }, list: { replaceChildren: () => { clears++; } }, empty: {}, emptyTitle: {}, emptyText: {}, earlier: {}, next: {}, agentLabel: 'Claude', runStatus: {}, sendBtn: {}, runText: {}, syncNodes: () => { renders++; } });
+  Object.assign(chat, { items: new Map(), windowPage: { clear() {} }, list: { replaceChildren: () => { clears++; } }, empty: {}, emptyTitle: {}, emptyText: {}, earlier: {}, next: {}, agentLabel: 'Claude', syncStopControl() {}, renderPerformance() {}, runStatus: {}, sendBtn: {}, runText: {}, syncNodes: () => { renders++; } });
   return { chat, stats: () => ({ projections, renders, clears }) };
 }
 const message = (id, text, role = 'assistant') => ({ id, type: 'message', role, text });

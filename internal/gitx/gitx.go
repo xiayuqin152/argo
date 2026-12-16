@@ -77,7 +77,7 @@ func TopLevel(ctx context.Context, dir string) (string, error) {
 		}
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
 // Error is a failed git command.
@@ -147,28 +147,15 @@ func WritePaths(dir string, env []string) []string {
 // linked worktree, the common one, read from .git without running git.
 func gitDirs(dir string) []string {
 	for d := dir; ; {
-		dotgit := filepath.Join(d, ".git")
-		if info, err := os.Stat(dotgit); err == nil {
-			if info.IsDir() {
-				return []string{dotgit}
-			}
-			b, err := os.ReadFile(dotgit)
-			gd, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
-			if err != nil || !ok {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			gd, common, ok := Dirs(d)
+			if !ok {
 				return nil
 			}
-			if !filepath.IsAbs(gd) {
-				gd = filepath.Join(d, gd)
+			if common == gd {
+				return []string{gd}
 			}
-			dirs := []string{gd}
-			if c, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {
-				common := strings.TrimSpace(string(c))
-				if !filepath.IsAbs(common) {
-					common = filepath.Join(gd, common)
-				}
-				dirs = append(dirs, common)
-			}
-			return dirs
+			return []string{gd, common}
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -215,21 +202,23 @@ func ExitCode(err error) int {
 
 // Toplevel is the work tree root containing dir, "" when dir is not in one.
 func Toplevel(dir string) string {
-	out, err := Run(context.Background(), dir, nil, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
+	top, _ := TopLevel(context.Background(), dir)
+	return top
 }
 
 // GitDir is the absolute git directory of the work tree at dir (for a
 // linked worktree, its own directory under the main repository).
 func GitDir(dir string) (string, error) {
-	out, err := Run(context.Background(), dir, nil, "rev-parse", "--absolute-git-dir")
+	return GitDirContext(context.Background(), dir)
+}
+
+// GitDirContext resolves the work tree's absolute git directory using ctx.
+func GitDirContext(ctx context.Context, dir string) (string, error) {
+	out, err := Run(ctx, dir, nil, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
 // RootGitDir validates real's own .git entry and asks git to confirm its

@@ -9,16 +9,37 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"loom/internal/workspace"
 )
 
-// layoutEnv is a server with workspaces "w1" and "w2" and the path of w1's
-// layout cache file.
+// Layout requests run through the authenticated handler in process. Only
+// workspace deletion needs the terminal daemon started by newEnv.
 func layoutEnv(t *testing.T) (*env, string) {
 	t.Helper()
-	e := newEnv(t)
-	write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom/workspaces.json"), fmt.Sprintf(
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	ws, err := workspace.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(testToken, ws, nil, nil, "/bin/false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	e := &env{t: t, home: base, s: s, host: "127.0.0.1"}
+	return e, seedLayoutWorkspaces(e)
+}
+
+// seedLayoutWorkspaces sets up w1 and w2 and returns w1's layout cache path.
+func seedLayoutWorkspaces(e *env) string {
+	e.t.Helper()
+	write(e.t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom/workspaces.json"), fmt.Sprintf(
 		`{"version":3,"projects":[{"id":"p1","name":"p","path":%q,"roots":[{"path":%q,"name":"home","kind":"folder"}]}],"workspaces":[{"id":"w1","projectId":"p1","name":"p"},{"id":"w2","projectId":"p1","name":"q"}]}`, e.home, e.home))
-	return e, filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "layouts", "w1.json")
+	return filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "layouts", "w1.json")
 }
 
 type layoutList struct {
@@ -47,35 +68,57 @@ func putLayoutIn(e *env, ws, device string, at int64, layout string) *http.Respo
 	return w.Result()
 }
 
-// Each device keeps its latest snapshot; a delayed older save of the same
-// device never replaces a later one; the list is newest first.
+// A clock rollback and a delayed request look the same for one device.
+// Both must return the stored time without replacing the snapshot. Another
+// device can save the very same edit on its own, slower clock.
 func TestLayoutsKeepLatestPerDevice(t *testing.T) {
 	e, _ := layoutEnv(t)
+	now := time.Now().UnixMilli()
+	ahead := now + (7 * 24 * time.Hour).Milliseconds()
+	const edit = `{"n":"later edit"}`
 	for _, c := range []struct {
 		device string
 		at     int64
 		layout string
 		stored bool
+		wantAt int64
 	}{
-		{"mac-a", 100, `{"n":1}`, true},
-		{"mac-b", 200, `{"n":2}`, true},
-		{"mac-a", 300, `{"n":3}`, true},
-		{"mac-a", 250, `{"n":"late"}`, false}, // arrived after the 300 save
-		{"mac-a", 300, `{"n":"same"}`, false},
+		{"mac-a", now - 2, `{"n":1}`, true, now - 2},
+		{"mac-b", now - 1, `{"n":2}`, true, now - 1},
+		{"mac-a", ahead, `{"n":3}`, true, ahead},
+		{"mac-a", ahead - 1, `{"n":"late"}`, false, ahead},
+		{"mac-a", ahead, `{"n":"same"}`, false, ahead},
+		{"mac-a", now, edit, false, ahead},
+		{"mac-b", now, edit, true, now},
 	} {
 		res := putLayout(e, c.device, c.at, c.layout)
 		var out struct {
-			Stored bool `json:"stored"`
+			Stored  *bool `json:"stored"`
+			SavedAt int64 `json:"savedAt"`
 		}
-		json.NewDecoder(res.Body).Decode(&out)
-		if res.StatusCode != http.StatusOK || out.Stored != c.stored {
-			t.Fatalf("PUT %s@%d: %d stored=%v, want stored=%v", c.device, c.at, res.StatusCode, out.Stored, c.stored)
+		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+			t.Fatalf("PUT %s@%d: %s: %v", c.device, c.at, res.Status, err)
+		}
+		if out.Stored == nil {
+			t.Fatalf("PUT %s@%d: %s: missing stored flag", c.device, c.at, res.Status)
+		}
+		if res.StatusCode != http.StatusOK || *out.Stored != c.stored || out.SavedAt != c.wantAt {
+			t.Fatalf("PUT %s@%d: %s stored=%v savedAt=%d, want %v %d", c.device, c.at, res.Status, *out.Stored, out.SavedAt, c.stored, c.wantAt)
 		}
 	}
 	got := e.layouts()
-	if len(got.Devices) != 2 || got.Devices[0].Device != "mac-a" || got.Devices[0].SavedAt != 300 || string(got.Devices[0].Layout) != `{"n":3}` ||
-		got.Devices[1].Device != "mac-b" || got.Devices[1].SavedAt != 200 {
+	if len(got.Devices) != 2 || got.Devices[0].Device != "mac-a" || got.Devices[0].SavedAt != ahead || string(got.Devices[0].Layout) != `{"n":3}` ||
+		got.Devices[1].Device != "mac-b" || got.Devices[1].SavedAt != now || string(got.Devices[1].Layout) != edit {
 		t.Fatalf("layouts = %+v", got)
+	}
+
+	// A genuinely newer edit still succeeds after the refusals.
+	if res := putLayout(e, "mac-a", ahead+1, `{"n":4}`); res.StatusCode != http.StatusOK {
+		t.Fatal(res.Status)
+	}
+	got = e.layouts()
+	if len(got.Devices) != 2 || got.Devices[0].Device != "mac-a" || got.Devices[0].SavedAt != ahead+1 || string(got.Devices[0].Layout) != `{"n":4}` {
+		t.Fatalf("after newer edit: %+v", got)
 	}
 }
 
@@ -213,7 +256,8 @@ func names(t *testing.T, dir string) []string {
 // framework left beside them (a set-aside copy, a temp file of a cut write);
 // another workspace's file stays.
 func TestDeletingWorkspaceRemovesItsLayouts(t *testing.T) {
-	e, path := layoutEnv(t)
+	e := newEnv(t)
+	path := seedLayoutWorkspaces(e)
 	putLayoutIn(e, "w1", "mac-a", 1, `{}`)
 	putLayoutIn(e, "w2", "mac-a", 1, `{}`)
 	dir := filepath.Dir(path)
@@ -234,7 +278,8 @@ func TestLayoutRemovalFailureIsSweptAtStart(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
-	e, path := layoutEnv(t)
+	e := newEnv(t)
+	path := seedLayoutWorkspaces(e)
 	putLayoutIn(e, "w1", "mac-a", 1, `{}`)
 	putLayoutIn(e, "w2", "mac-a", 1, `{}`)
 	dir := filepath.Dir(path)
@@ -274,7 +319,8 @@ func TestLayoutRemovalFailureIsSweptAtStart(t *testing.T) {
 // A save that passed the workspace check while the workspace is being
 // deleted cannot leave a file behind: the removal waits for the write.
 func TestLayoutSaveDuringWorkspaceDeleteLeavesNothing(t *testing.T) {
-	e, path := layoutEnv(t)
+	e := newEnv(t)
+	path := seedLayoutWorkspaces(e)
 	done := make(chan struct{})
 	layoutBeforeWrite = func() {
 		layoutBeforeWrite = nil

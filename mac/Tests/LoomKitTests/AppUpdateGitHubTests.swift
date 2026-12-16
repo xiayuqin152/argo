@@ -378,7 +378,7 @@ final class AppUpdateGitHubTests: XCTestCase {
         let check = try LoomSource.slice(source, from: "func check(manual:", to: "private func runCheck(")
         XCTAssertFalse(check.contains("guard !sessions.isEmpty else"),
                        "manual check must run even with 0 connected remote hosts")
-        let runCheck = try LoomSource.slice(source, from: "private func runCheck(", to: "// MARK: Publish")
+        let runCheck = try LoomSource.slice(source, from: "private func runCheck(", to: "// MARK: Install")
         XCTAssertTrue(runCheck.contains("withTaskGroup"), "GitHub and remote hosts must be probed concurrently")
         XCTAssertTrue(runCheck.contains("AppUpdateGitHub.latestOffer(arch: arch)"))
         let runInstall = try LoomSource.slice(source, from: "private func runInstall(", to: "private func cancelInstall()")

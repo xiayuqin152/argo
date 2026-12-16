@@ -40,37 +40,6 @@ final class NativeBridgeTests: XCTestCase {
         XCTAssertTrue(NativeBridge.windowFocus(true).contains(#"{"type":"windowFocus","key":true}"#))
         XCTAssertTrue(NativeBridge.windowFocus(false).contains(#"{"type":"windowFocus","key":false}"#))
 
-        // S-3/K-10: the bar gets the short direction; the full sentence is the
-        // tooltip. K-3 also tells the page whether a 「降级…」 entry applies.
-        let mismatch = NativeBridge.loomdMismatch(LoomdMismatchNotice(
-            short: "开发机上的 Argo 较新",
-            title: "开发机上的 Argo（build 1300）比这台 Argo 自带的（build 1264）新，请把这台 Mac 上的 Argo 升级到新版本",
-            isDowngrade: true), hostID: alpha)
-        XCTAssertTrue(mismatch.contains(#""type":"loomdMismatch""#), mismatch)
-        XCTAssertTrue(mismatch.contains(#""hostID":"\#(id)""#), mismatch)
-        XCTAssertTrue(mismatch.contains(#""short":"开发机上的 Argo 较新""#), mismatch)
-        XCTAssertTrue(mismatch.contains(#""downgrade":true"#), mismatch)
-        XCTAssertTrue(mismatch.contains(#"d.mismatch=m.short"#), mismatch)
-        XCTAssertTrue(mismatch.contains(#"d.mismatchDowngrade=!!m.downgrade"#), mismatch)
-        XCTAssertTrue(NativeBridge.loomdMismatch(nil, hostID: alpha).contains(#""text":null"#))
-        XCTAssertTrue(mismatch.contains(#""replace":false"#), mismatch)
-        // IN-05: the same build from another commit enables 「替换…」.
-        let replace = NativeBridge.loomdMismatch(LoomdMismatchNotice(
-            short: "Argo 来自另一个提交", title: "t", isDowngrade: false, isReplace: true), hostID: alpha)
-        XCTAssertTrue(replace.contains(#""replace":true"#) && replace.contains(#""downgrade":false"#), replace)
-        XCTAssertTrue(replace.contains(#"d.mismatchReplace=!!m.replace"#), replace)
-
-        let snapshot = NativeBridge.perfSnapshot(
-            id: 7, window: CGSize(width: 1512, height: 944), content: CGSize(width: 1512, height: 916),
-            webView: CGSize(width: 1440.4, height: 900), scale: 2, screen: CGSize(width: 1512, height: 982),
-            key: true, occluded: false)
-        XCTAssertTrue(snapshot.contains(#"{"content":{"h":916,"w":1512},"id":7,"key":true,"occluded":false,"scale":2,"screen":{"h":982,"w":1512},"type":"perfSnapshot","webView":{"h":900,"w":1440},"window":{"h":944,"w":1512}}"#), snapshot)
-        let diagnosed = NativeBridge.perfSnapshot(
-            id: 8, window: .zero, content: .zero, webView: .zero, scale: 1, screen: nil,
-            key: false, occluded: true, diagnostics: ["本机偏好 x 解码失败，原值已备份到 x.corrupt"])
-        XCTAssertTrue(diagnosed.contains(#""diagnostics":[""#), diagnosed)
-        XCTAssertFalse(NativeBridge.perfSnapshot(id: 1, window: .zero, content: .zero, webView: .zero,
-                                                 scale: 1, screen: nil, key: false, occluded: true).contains("screen"))
     }
 
     func testHostsFocusAndSettingsMessages() {

@@ -614,7 +614,7 @@ func TestForkManifestAndNativeArgumentsKeepProviderSettings(t *testing.T) {
 	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	source := model.Manifest{ID: "source-run", CWD: "/example", Profile: model.Profile{Engine: "codex", Command: "codex", Args: []string{"--no-alt-screen"}}, RootSessionID: "root", Transcript: filepath.Join(t.TempDir(), "root.jsonl"), Notify: model.NotifyNeeds, LeadPromptHash: "0123456789abcdef"}
+	source := model.Manifest{ID: "source-run", CWD: "/example", Profile: model.Profile{Engine: "codex", Command: "codex", Args: []string{"--no-alt-screen"}}, RootSessionID: "root", Transcript: filepath.Join(t.TempDir(), "sessions", "rollout-root.jsonl"), Notify: model.NotifyNeeds, LeadPromptHash: "0123456789abcdef"}
 	source.Leader, source.LeadPrompt = true, &model.LeadPromptSnapshot{Text: "saved fork LD template", Source: LeadCustom}
 	if err := store.Create(source); err != nil {
 		t.Fatal(err)
@@ -1146,8 +1146,6 @@ func TestClaudeTypedWireDecodeEdgeCases(t *testing.T) {
 	}
 
 	f := newClaudeFile(path)
-	marks := 0
-	f.jsonl.mark = func() { marks++ }
 	var agent model.Agent
 	snap := model.Snapshot{Agents: []model.Agent{{ID: "root"}}}
 	if err := f.parse(&agent, &snap, map[string]string{}, time.Time{}); err != nil {
@@ -1155,9 +1153,6 @@ func TestClaudeTypedWireDecodeEdgeCases(t *testing.T) {
 	}
 	if f.jsonl.bad != 0 || f.jsonl.oversized != 0 {
 		t.Fatalf("bad=%d oversized=%d, want 0/0", f.jsonl.bad, f.jsonl.oversized)
-	}
-	if marks != len(lines) {
-		t.Fatalf("mark calls = %d, want %d", marks, len(lines))
 	}
 	if agent.Usage.Model != "claude-opus-4" {
 		t.Fatalf("empty usage object did not preserve model: %q", agent.Usage.Model)
@@ -1192,12 +1187,10 @@ func TestClaudeTypedWireDecodeEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	bf := newClaudeFile(bigPath)
-	bigMarks := 0
-	bf.jsonl.mark = func() { bigMarks++ }
 	var ba model.Agent
 	_ = bf.parse(&ba, nil, map[string]string{}, time.Time{})
-	if bf.jsonl.oversized != 1 || bf.jsonl.bad != 1 || bigMarks != 0 {
-		t.Fatalf("oversized=%d bad=%d marks=%d, want 1/1/0", bf.jsonl.oversized, bf.jsonl.bad, bigMarks)
+	if bf.jsonl.oversized != 1 || bf.jsonl.bad != 1 || len(ba.Entries) != 0 {
+		t.Fatalf("oversized=%d bad=%d entries=%d, want 1/1/0", bf.jsonl.oversized, bf.jsonl.bad, len(ba.Entries))
 	}
 }
 
@@ -1433,9 +1426,6 @@ func codexParseReference(c *codexCollector, path, id string) error {
 		if err != nil {
 			return err
 		}
-		if id == c.rootID {
-			f.jsonl.mark = c.mark
-		}
 		c.files[id] = f
 	}
 	keep := func(prefix []byte) bool {
@@ -1524,7 +1514,7 @@ func TestCodexTypedWireParity(t *testing.T) {
 		`{"type":"event_msg","timestamp":"` + ts(44) + `","payload":{"type":"task_complete","error":{}}}`,
 		`{"type":"event_msg","timestamp":"` + ts(45) + `","payload":{"type":"task_complete","error":{"message":"rate limited","codex_error_info":{"rate_limit_exceeded":{"http_status_code":429}}}}}`,
 		`{"type":"event_msg","timestamp":"` + ts(46) + `","payload":{"type":"turn_aborted"}}`,
-		// Type-mismatch record: triggers fallback to c.apply cleanly and still calls mark().
+		// Type-mismatch record: triggers fallback to c.apply cleanly.
 		`{"type":"event_msg","timestamp":"` + ts(47) + `","payload":{"type":"task_started","turn_id":12345}}`,
 	}
 	if err := os.WriteFile(rootPath, []byte(strings.Join(rootLines, "\n")+"\n"), 0o600); err != nil {
@@ -1545,13 +1535,10 @@ func TestCodexTypedWireParity(t *testing.T) {
 	}
 
 	cutAt := time.Date(2026, 2, 1, 10, 0, 8, 0, time.UTC)
-	wireMarks, refMarks := 0, 0
 	wire := newCodexCollector(model.Agent{ID: "root", Name: "Lead"})
 	wire.rootAfter = cutAt
-	wire.mark = func() { wireMarks++ }
 	ref := newCodexCollector(model.Agent{ID: "root", Name: "Lead"})
 	ref.rootAfter = cutAt
-	ref.mark = func() { refMarks++ }
 
 	if err := wire.parse(rootPath, "root"); err != nil {
 		t.Fatalf("wire root: %v", err)
@@ -1568,9 +1555,6 @@ func TestCodexTypedWireParity(t *testing.T) {
 	wire.finalize()
 	ref.finalize()
 
-	if wireMarks != refMarks || wireMarks == 0 {
-		t.Fatalf("mark counts differ: wire=%d ref=%d", wireMarks, refMarks)
-	}
 	if !reflect.DeepEqual(wire.order, ref.order) {
 		t.Fatalf("order differs: wire=%v ref=%v", wire.order, ref.order)
 	}
@@ -1696,6 +1680,14 @@ func TestLoadReadOnlyTeamsForFiltersWorkspaceEngineAndResolvesSymlinkLeaves(t *t
 	}
 	if _, exists := ro.Manifest("r-other-eng"); exists {
 		t.Fatal("other engine manifest leaked into filtered ReadOnlyTeams")
+	}
+	before := teamBindingReads.Load()
+	runs, unreadable, err = TeamRunsWithDiagnostics(m2.ID)
+	if err != nil || unreadable || !runs["r1"] || !runs["r2"] || len(runs) != 2 {
+		t.Fatalf("run filter team = %v unreadable=%v err=%v, want {r1, r2}", runs, unreadable, err)
+	}
+	if reads := teamBindingReads.Load() - before; reads != 2 {
+		t.Fatalf("run filter read %d bindings, want 2", reads)
 	}
 }
 

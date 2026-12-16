@@ -23,6 +23,7 @@ package server
 // terminal and its host are the one the request reached.
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -109,7 +110,9 @@ func (s *Server) noteCompactWrite(id string, p *compactPending, stage error, err
 	}
 	if err != nil {
 		var refused refusal
-		if stage == errAgentWaiting && errors.As(err, &refused) {
+		// A canceled guard or failed handshake precedes the first input.
+		// An uncertain write or an already pasted command keeps its receipt.
+		if stage == errAgentWaiting && (errors.As(err, &refused) || isNotSent(err) || err == context.Canceled || err == context.DeadlineExceeded) {
 			l.compact = nil
 		}
 		return
@@ -147,7 +150,7 @@ func compactHold(u *terminalUnmanaged) string {
 // compactTerminal is POST /api/terminals/{id}/compact (write-own-ws).
 func (s *Server) compactTerminal(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	info, err := s.PTY.Get(id)
+	info, err := s.PTY.GetContext(r.Context(), id)
 	if err != nil {
 		fail(w, err)
 		return
@@ -166,7 +169,7 @@ func (s *Server) compactTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text := pasteStart + compactText + pasteEnd
-	err = s.writeTerminalInput(id, terminalInput{Data: &text, Submit: true, Guard: true, automatic: true, compact: true, origin: u.identity})
+	err = s.writeTerminalInputContext(r.Context(), id, terminalInput{Data: &text, Submit: true, Guard: true, automatic: true, compact: true, origin: u.identity})
 	var refused refusal
 	var held errHeld
 	switch {

@@ -3,8 +3,12 @@ package ptyd
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -12,6 +16,394 @@ import (
 
 	"loom/internal/herdrcore"
 )
+
+func newHCPipeBackend(t *testing.T, dial func(context.Context, string) (net.Conn, error)) (*hcBackend, herdrcore.ClientOptions) {
+	t.Helper()
+	b := newHCBackend("inst")
+	b.sockPath, b.resolved = filepath.Join(shortTemp(t), "hc.sock"), true
+	opts := herdrcore.ClientOptions{Socket: b.sockPath, Owned: &b.owned, DialFunc: dial}
+	fc, err := herdrcore.NewFramedClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.fc = fc
+	return b, opts
+}
+
+func newHCReadoptServer(t *testing.T, dial func(context.Context, string) (net.Conn, error)) (*Server, string) {
+	t.Helper()
+	b, opts := newHCPipeBackend(t, dial)
+	probe, err := herdrcore.NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.probeClient = probe
+	s := &Server{backend: b, terms: make(map[string]*terminal), loginArgv: []string{"/bin/sh", "-l"}}
+	b.BindServer(s)
+	t.Cleanup(s.CloseDetach)
+	return s, filepath.Join(filepath.Dir(b.sockPath), SocketName)
+}
+
+func seedHCManifest(t *testing.T, socket string, entries ...ManifestEntry) RestorePaths {
+	t.Helper()
+	paths := PathsFor(socket)
+	if err := writeAtomic(paths.Manifest, manifestFile{Version: 1, Terminals: entries}); err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
+func checkHCManifestIDs(t *testing.T, paths RestorePaths, want string) {
+	t.Helper()
+	live, err := readManifest(paths.Manifest)
+	if got := ids(live.Terminals); err != nil || got != want {
+		t.Errorf("live manifest = %q, want %q (err=%v)", got, want, err)
+	}
+}
+
+func TestHCReadoptMissingSocketOffersRestore(t *testing.T) {
+	t.Parallel()
+	s, socket := newHCReadoptServer(t, func(context.Context, string) (net.Conn, error) {
+		return nil, syscall.ENOENT
+	})
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "gone"})
+	if n, err := s.backend.ClaimOrReadopt(s, socket, paths); n != 1 || err != nil {
+		t.Fatalf("missing core offered %d terminals, err=%v", n, err)
+	}
+	if pending, err := Restorable(paths); err != nil || ids(pending) != "gone" {
+		t.Fatalf("restore list = %q, err=%v", ids(pending), err)
+	}
+	if _, err := os.Stat(paths.Manifest); !os.IsNotExist(err) {
+		t.Fatalf("claimed manifest still present: %v", err)
+	}
+}
+
+func TestHCReadoptUnconfirmedKeepsManifest(t *testing.T) {
+	t.Parallel()
+	s, socket := newHCReadoptServer(t, func(context.Context, string) (net.Conn, error) {
+		return nil, syscall.ENOTDIR
+	})
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "a"}, ManifestEntry{ID: "b"})
+	if err := writeAtomic(paths.Restore, manifestFile{Version: 1, Terminals: []ManifestEntry{{ID: "old"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.backend.ClaimOrReadopt(s, socket, paths); n != 0 || !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unconfirmed probe offered %d terminals, err=%v", n, err)
+	}
+	// Listen continues serving new terminals after a failed claim. Its next
+	// flush (including a detach shutdown) must not erase the unresolved ones.
+	s.startPersist(socket)
+	s.mu.Lock()
+	s.terms["new"] = &terminal{meta: Info{ID: "new", Alive: true}}
+	s.mu.Unlock()
+	s.CloseDetach()
+	checkHCManifestIDs(t, paths, "a,b,new")
+	if pending, err := Restorable(paths); err != nil || ids(pending) != "old" {
+		t.Errorf("restore list after failed probe = %q, err=%v", ids(pending), err)
+	}
+}
+
+func TestHCReadoptRetriesDisconnectedList(t *testing.T) {
+	t.Parallel()
+	pid := os.Getpid()
+	live := herdrcore.Terminal{
+		Address: "t1", PID: &pid, State: "live",
+		Labels: map[string]string{"argo.owned": "1", "argo.instance": "inst", "argo.id": "keep"},
+	}
+	calls := 0
+	peer := hcRPCScript{
+		"terminal.list": func(raw json.RawMessage) any {
+			var params herdrcore.ListParams
+			if err := json.Unmarshal(raw, &params); err != nil || !params.All ||
+				params.Labels["argo.owned"] != "1" || params.Labels["argo.instance"] != "inst" {
+				t.Errorf("terminal.list = %s, err=%v", raw, err)
+			}
+			calls++
+			if calls <= 3 {
+				return nil // Drop both first-start probes, then the next startup's first probe.
+			}
+			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}
+		},
+		"terminal.attach": hcReply(herdrcore.AttachResult{Terminal: live, Channel: 11}),
+		"terminal.get":    hcReply(live),
+		"doc.get":         hcReply(herdrcore.DocGetResult{}),
+	}.peer(t)
+	s, socket := newHCReadoptServer(t, peer.dial(t))
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "keep", WS: "ws"}, ManifestEntry{ID: "gone"})
+	if n, err := s.backend.ClaimOrReadopt(s, socket, paths); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("disconnected core offered %d terminals, err=%v", n, err)
+	}
+	s.startPersist(socket)
+	term, err := s.lookup("keep")
+	if err != nil || calls != 4 {
+		t.Fatalf("readoption after %d probes: %v", calls, err)
+	}
+	if info := term.info(); !info.Alive || info.PID != pid || info.HCAddr != live.Address || info.WS != "ws" {
+		t.Fatalf("readopted terminal = %+v", info)
+	}
+	checkHCManifestIDs(t, paths, "keep")
+	if pending, err := Restorable(paths); err != nil || ids(pending) != "gone" {
+		t.Fatalf("restore list = %q, err=%v", ids(pending), err)
+	}
+}
+
+func TestHCReadoptFailedAttachKeepsEntry(t *testing.T) {
+	t.Parallel()
+	for _, cause := range []string{"attach refused", "address reused", "PID changed", "finished on attach", "duplicate HC ID"} {
+		t.Run(cause, func(t *testing.T) {
+			pid := os.Getpid()
+			live := herdrcore.Terminal{Address: "t1", PID: &pid, State: "live", Labels: buildHCLabels("inst", sessionStartSpec{ID: "a"})}
+			s, socket := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
+				switch method {
+				case "terminal.list":
+					if cause == "duplicate HC ID" {
+						second := live
+						second.Address = "t2"
+						return herdrcore.ListResult{Terminals: []herdrcore.Terminal{live, second}}
+					}
+					return herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}
+				case "terminal.attach":
+					reused := live
+					switch cause {
+					case "duplicate HC ID":
+						t.Error("attached despite ambiguous HC ID")
+					case "attach refused":
+						return &herdrcore.Error{Kind: "denied", Message: "not allowed"}
+					case "address reused":
+						reused.Labels = nil
+					case "PID changed":
+						other := pid + 1
+						reused.PID = &other
+					case "finished on attach":
+						reused.State, reused.PID = "finished", nil
+					}
+					return herdrcore.AttachResult{Channel: 1, Terminal: reused}
+				case "doc.get":
+					return herdrcore.DocGetResult{}
+				}
+				t.Errorf("unexpected HC RPC %q", method)
+				return nil
+			}))
+			paths := seedHCManifest(t, socket, ManifestEntry{ID: "a"})
+			if n, err := s.backend.ClaimOrReadopt(s, socket, paths); n != 0 || err == nil {
+				t.Errorf("failed attach offered %d entries, err=%v", n, err)
+			}
+			if _, err := s.lookup("a"); err == nil {
+				t.Error("attached to a different terminal")
+			}
+			checkHCManifestIDs(t, paths, "a")
+			if pending, err := Restorable(paths); err != nil || len(pending) != 0 {
+				t.Errorf("unexpected restore entries: %q, %v", ids(pending), err)
+			}
+		})
+	}
+}
+
+func TestHCReadoptContinuesPastUnconfirmedEntries(t *testing.T) {
+	t.Parallel()
+	live := liveTestHC()
+	live.Labels = buildHCLabels("inst", sessionStartSpec{ID: "ready"})
+	pending := herdrcore.Terminal{Address: "t2", State: "live", Labels: buildHCLabels("inst", sessionStartSpec{ID: "pending"})}
+	peer := hcRPCScript{
+		"terminal.list":   hcReply(herdrcore.ListResult{Terminals: []herdrcore.Terminal{pending, live}}),
+		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: live}),
+		"terminal.get":    hcReply(live),
+	}.peer(t)
+	s, socket := newHCReadoptServer(t, peer.dial(t))
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "pending"}, ManifestEntry{ID: "ready"})
+	s.startPersist(socket)
+	term, err := s.lookup("ready")
+	if err != nil || term.info().HCAddr != live.Address {
+		t.Fatalf("healthy terminal skipped after incomplete PID: %v", err)
+	}
+	s.CloseDetach()
+	checkHCManifestIDs(t, paths, "pending,ready")
+}
+
+func TestHCReadoptNullListKeepsManifest(t *testing.T) {
+	t.Parallel()
+	peer := hcRPCScript{"terminal.list": hcReply(json.RawMessage("null"))}.peer(t)
+	s, socket := newHCReadoptServer(t, peer.dial(t))
+	paths := seedHCManifest(t, socket, ManifestEntry{ID: "saved"})
+	if n, err := s.backend.ClaimOrReadopt(s, socket, paths); err == nil || n != 0 {
+		t.Errorf("null list offered %d entries, err=%v", n, err)
+	}
+	checkHCManifestIDs(t, paths, "saved")
+}
+
+func TestHCSharedSweepKeepsForeignTabs(t *testing.T) {
+	t.Parallel()
+	doc := json.RawMessage(`{"spaces":[{"id":"s","tabs":[
+		{"id":"a","name":"Persona","root":{"type":"block","content":{"terminal":"t1"}}},
+		{"id":"b","name":"Other","root":{"type":"block","content":{"terminal":"t2"}}},
+		{"id":"c","name":"Owned","root":{"type":"block","content":{"terminal":"t3"}}},
+		{"id":"d","name":"Gone","root":{"type":"block","content":{"terminal":"t4"}}},
+		{"id":"e","name":"Remote","root":{"type":"block","content":{"terminal":"mac/t1"}}}
+	]}]}`)
+	var titles map[string]string
+	s, socket := newHCReadoptServer(t, hcPipe(t, func(method string, raw json.RawMessage) any {
+		switch method {
+		case "doc.get":
+			return herdrcore.DocGetResult{Value: doc, Version: 11}
+		case "terminal.list":
+			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{
+				{Address: "t1", State: "finished"},
+				{Address: "t2", State: "finished", Labels: buildHCLabels("other", sessionStartSpec{ID: "b"})},
+				{Address: "t3", State: "finished", Labels: buildHCLabels("inst", sessionStartSpec{ID: "c"})},
+			}}
+		case "doc.set":
+			var update herdrcore.DocGetResult
+			if err := json.Unmarshal(raw, &update); err != nil || update.Version != 11 {
+				t.Errorf("layout update: %s, err=%v", raw, err)
+			}
+			titles = herdrcore.ExtractHerdrAppTabTitles(update.Value)
+			return herdrcore.DocSetResult{Version: 12}
+		}
+		t.Errorf("unexpected RPC %q", method)
+		return nil
+	}))
+	if _, err := s.backend.ClaimOrReadopt(s, socket, PathsFor(socket)); err != nil {
+		t.Fatal(err)
+	}
+	if len(titles) != 3 || titles["t1"] != "Persona" || titles["t2"] != "Other" || titles["mac/t1"] != "Remote" {
+		t.Fatalf("startup sweep kept tabs %v", titles)
+	}
+}
+
+func TestHCSharedDiscoveryPreservesOwnedID(t *testing.T) {
+	t.Parallel()
+	live := liveTestHC()
+	peer := hcRPCScript{
+		"terminal.list":   hcReply(herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}),
+		"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: live}),
+	}.peer(t)
+	s, _ := newHCReadoptServer(t, peer.dial(t))
+	owned := &terminal{meta: Info{ID: "hc-t1", Alive: true, HCAddr: "t2"}}
+	s.terms[owned.meta.ID] = owned
+	s.backend.SyncExternal(s, owned.meta.ID)
+	if got, err := s.lookup(owned.meta.ID); err != nil || got != owned || owned.closing.Load() {
+		t.Fatalf("external discovery displaced a non-external terminal, err=%v", err)
+	}
+}
+
+func TestHCSharedExternalReplacementAndDetach(t *testing.T) {
+	t.Parallel()
+	ht := liveTestHC()
+	ht.Labels = map[string]string{"owner": "persona"}
+	var attempts uint32
+	s, _ := newHCReadoptServer(t, hcPipe(t, func(method string, _ json.RawMessage) any {
+		switch method {
+		case "terminal.list":
+			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{ht}}
+		case "terminal.attach":
+			attempts++
+			if attempts == 2 {
+				return &herdrcore.Error{Kind: "denied", Message: "no attach"}
+			}
+			return herdrcore.AttachResult{Channel: attempts, Terminal: ht}
+		}
+		t.Errorf("automatic external cleanup RPC %s", method)
+		return nil
+	}))
+	const id = "hc-t1"
+	discover := func() *terminal {
+		t.Helper()
+		s.backend.SyncExternal(s, id)
+		term, err := s.lookup(id)
+		if err != nil || !term.meta.External || !term.sess.(*hcSession).external {
+			t.Fatalf("external adoption: %v", err)
+		}
+		return term
+	}
+	first := discover()
+	if discover() != first || attempts != 1 {
+		t.Fatal("attached twice to the same external terminal")
+	}
+	ht.CreatedMs++
+	if discover() != first || attempts != 2 || first.closing.Load() {
+		t.Fatal("failed replacement discarded the previous attachment")
+	}
+	replacement := discover()
+	if replacement == first || !first.closing.Load() || attempts != 3 {
+		t.Fatal("new terminal at the same address did not replace the stale attachment")
+	}
+	if entries, ok := s.liveEntries(); !ok || len(entries) != 0 {
+		t.Fatalf("external entries persisted: %v", entries)
+	}
+	s.CloseDetach()
+	if !replacement.closing.Load() {
+		t.Fatal("detach left the external session open")
+	}
+}
+
+func TestHCSharedFiltersOwnershipBeforeClaimAndCleanup(t *testing.T) {
+	t.Parallel()
+	pid := os.Getpid()
+	owned := buildHCLabels("inst", sessionStartSpec{ID: "saved"})
+	other := buildHCLabels("other", sessionStartSpec{ID: "saved"})
+	list := []herdrcore.Terminal{
+		{Address: "owned", State: "live", PID: &pid, Labels: owned},
+		{Address: "finished", State: "finished", Labels: buildHCLabels("inst", sessionStartSpec{ID: "closed"})},
+		{Address: "external", State: "finished", Labels: map[string]string{"owner": "persona"}},
+		{Address: "other", State: "live", PID: &pid, Labels: other},
+		{Address: "other-closed", State: "finished", Labels: other},
+		{Address: "machine/t1", State: "finished", Labels: owned},
+		{Address: "machine/t2", State: "live", PID: &pid, Labels: owned},
+		{Address: "reused", State: "finished", Labels: buildHCLabels("inst", sessionStartSpec{ID: "old"})},
+	}
+	var calls []string
+	dial := hcPipe(t, func(method string, raw json.RawMessage) any {
+		var params struct{ Terminal string }
+		if err := json.Unmarshal(raw, &params); err != nil {
+			t.Error(err)
+		}
+		switch method {
+		case "terminal.list":
+			// A shared endpoint can also list remote terminals. Enforce the
+			// ownership labels locally before any destructive operation.
+			return herdrcore.ListResult{Terminals: list}
+		case "terminal.get":
+			if params.Terminal == "reused" {
+				return herdrcore.Terminal{Address: "reused", State: "finished", Labels: other}
+			}
+			for _, item := range list {
+				if item.Address == params.Terminal {
+					return item
+				}
+			}
+		case "terminal.attach", "terminal.kill", "terminal.rm":
+			calls = append(calls, method+" "+params.Terminal)
+			if method == "terminal.attach" {
+				return herdrcore.AttachResult{Channel: 1, Terminal: list[0]}
+			}
+			return struct{}{}
+		case "doc.get":
+			return herdrcore.DocGetResult{}
+		}
+		t.Errorf("unexpected HC RPC %q", method)
+		return nil
+	})
+	s, socket := newHCReadoptServer(t, dial)
+	p := seedHCManifest(t, socket, ManifestEntry{ID: "saved"})
+	if n, err := s.backend.ClaimOrReadopt(s, socket, p); n != 0 || err != nil {
+		t.Fatalf("offered %d, err=%v", n, err)
+	}
+	want := []string{"terminal.rm finished", "terminal.attach owned"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("startup RPCs = %v, want %v", calls, want)
+	}
+	calls = nil
+	b := newHCBackend("inst")
+	b.sockPath, b.resolved = filepath.Join(shortTemp(t), "hc.sock"), true
+	b.close(func(opts herdrcore.ClientOptions) (*herdrcore.Client, error) {
+		opts.DialFunc = dial
+		return herdrcore.NewClient(opts)
+	})
+	want = []string{"terminal.kill owned", "terminal.rm owned", "terminal.rm finished"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("shutdown RPCs = %v, want %v", calls, want)
+	}
+}
 
 func TestHCBackendLabelsEnvCrashReadoptionAndHotRestart(t *testing.T) {
 	t.Parallel()
@@ -182,6 +574,125 @@ func TestSharedHCSocketCloseLeavesForeignTerminalsAndServerRunning(t *testing.T)
 	if err != nil || gotForeign.State != "live" {
 		t.Fatalf("foreign terminal did not survive ptyd Close(): %+v err=%v", gotForeign, err)
 	}
+}
+
+func TestHCBackendCloseIdleSocketOwnership(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		owned bool
+		calls []string
+	}{
+		{name: "shared HC_SOCKET", calls: []string{"terminal.list"}},
+		{name: "isolated ARGO_HC_SOCKET", owned: true, calls: []string{"terminal.list", "terminal.list", "server.stop"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hcSock := filepath.Join(shortTemp(t), "hc.sock")
+			t.Setenv("ARGO_HC_SOCKET", "")
+			t.Setenv("HC_SOCKET", hcSock)
+			if tt.owned {
+				t.Setenv("ARGO_HC_SOCKET", hcSock)
+			}
+
+			b := newHCBackend("idle-close")
+			b.mu.Lock()
+			_, _, err := b.resolveSocketLocked()
+			b.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var calls []string
+			b.close(func(opts herdrcore.ClientOptions) (*herdrcore.Client, error) {
+				if opts.Socket != hcSock || opts.Owned == nil || *opts.Owned != tt.owned || opts.AutoStart {
+					t.Errorf("cleanup client options = %+v", opts)
+				}
+				opts.DialFunc = hcPipe(t, func(method string, _ json.RawMessage) any {
+					calls = append(calls, method)
+					switch method {
+					case "terminal.list":
+						return herdrcore.ListResult{Terminals: []herdrcore.Terminal{}}
+					case "server.stop":
+						return herdrcore.StopResult{}
+					}
+					t.Errorf("unexpected shutdown RPC %q", method)
+					return nil
+				})
+				return herdrcore.NewClient(opts)
+			})
+			if !slices.Equal(calls, tt.calls) {
+				t.Fatalf("idle hc shutdown RPCs = %v, want %v", calls, tt.calls)
+			}
+		})
+	}
+}
+
+func TestHCBackendCloseDuringNewAttach(t *testing.T) {
+	dir := shortTemp(t)
+	t.Setenv("ARGO_HC_SOCKET", filepath.Join(dir, "hc.sock"))
+	old, next := newHCBackend("old"), newHCBackend("next")
+	if _, _, err := old.resolveSocketLocked(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(next.CloseDetach)
+
+	// The old backend has an empty live list in flight when the new one
+	// starts a terminal. Delay the attach reply until the old close finishes.
+	listing, attaching, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	spec := sessionStartSpec{ID: "new", CWD: dir, Command: []string{"/bin/true"}, Cols: 80, Rows: 24}
+	live := herdrcore.Terminal{Address: "t1", State: "live", Labels: buildHCLabels("next", spec)}
+	dial := hcPipe(t, func(method string, raw json.RawMessage) any {
+		switch method {
+		case "terminal.list":
+			var params herdrcore.ListParams
+			if err := json.Unmarshal(raw, &params); err != nil {
+				t.Error(err)
+			}
+			if !params.All {
+				close(listing)
+				select {
+				case <-attaching:
+				case <-t.Context().Done():
+					return nil
+				}
+			}
+			return herdrcore.ListResult{}
+		case "terminal.run":
+			return live
+		case "terminal.attach":
+			close(attaching)
+			<-closed
+			return herdrcore.AttachResult{Terminal: live, Channel: 1}
+		case "doc.get":
+			return &herdrcore.Error{Kind: "denied", Message: "private layout"}
+		}
+		t.Errorf("unexpected RPC during attach: %s", method)
+		return nil
+	})
+	var err error
+	next.fc, err = herdrcore.NewFramedClient(herdrcore.ClientOptions{DialFunc: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(closed)
+		old.close(func(opts herdrcore.ClientOptions) (*herdrcore.Client, error) {
+			opts.DialFunc = dial
+			return herdrcore.NewClient(opts)
+		})
+	}()
+	select {
+	case <-listing:
+	case <-closed:
+		t.Fatal("old backend closed without checking for live terminals")
+	case <-time.After(3 * time.Second):
+		t.Fatal("old backend did not start its live terminal check")
+	}
+	sess, err := next.Start(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	awaitHC(t, sess.(*hcSession).placementDone, "terminal placement attempt to finish")
 }
 
 func TestUnownedLocalHCTerminalAdoptedSurvivesServerCloseAndKillsOnlyOnExplicitKill(t *testing.T) {
@@ -523,4 +1034,3 @@ func TestHCBackendStartupSweepPrunesDeadTabsWithoutManifest(t *testing.T) {
 		t.Fatalf("startup sweep unexpectedly pruned remote tab mac/t1: %+v", titles)
 	}
 }
-

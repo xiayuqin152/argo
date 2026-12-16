@@ -17,6 +17,7 @@ package server
 // first (manualTerminalState below).
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"time"
@@ -231,7 +232,7 @@ func settleStaleManualWorkflows(snap model.Snapshot, session providers.ManualSes
 // settleManualWorkflows gathers live screen and child-process evidence only
 // when snap actually contains a candidate stale WorkflowRunning workflow, then
 // delegates to settleStaleManualWorkflows.
-func (s *Server) settleManualWorkflows(snap model.Snapshot, session providers.ManualSession, info ptyd.Info, seen termSignals, now time.Time) model.Snapshot {
+func (s *Server) settleManualWorkflows(ctx context.Context, snap model.Snapshot, session providers.ManualSession, info ptyd.Info, seen termSignals, now time.Time) model.Snapshot {
 	if s == nil || len(snap.Agents) == 0 || len(snap.Workflows) == 0 {
 		return snap
 	}
@@ -281,7 +282,7 @@ func (s *Server) settleManualWorkflows(snap model.Snapshot, session providers.Ma
 	if !hasCandidate {
 		return snap
 	}
-	screen, err := s.manualScreen(info)
+	screen, err := s.manualScreenContext(ctx, info)
 	if err != nil {
 		return snap
 	}
@@ -437,7 +438,7 @@ func manualLoop(lead model.Agent, now time.Time) (*stuckView, *patrolView) {
 // replaced. Input alone is not an answer: navigating or pasting into a
 // permission dialog must keep waiting. Use the same read-only screen and
 // prompt recognisers as delivery, at the shared source of every manual view.
-func (s *Server) manualInputState(engine string, info ptyd.Info, current terminalState, ask *unmanagedAsk, recorded bool) (terminalState, *unmanagedAsk) {
+func (s *Server) manualInputState(ctx context.Context, engine string, info ptyd.Info, current terminalState, ask *unmanagedAsk, recorded bool) (terminalState, *unmanagedAsk) {
 	if engine != "claude" && engine != "codex" {
 		return current, ask
 	}
@@ -451,7 +452,7 @@ func (s *Server) manualInputState(engine string, info ptyd.Info, current termina
 	if current.State != state.Waiting && current.State != state.Done && !info.InputAt.After(current.StateAt) {
 		return current, ask
 	}
-	screen, err := s.manualScreen(info)
+	screen, err := s.manualScreenContext(ctx, info)
 	if err != nil {
 		return current, ask
 	}
@@ -525,17 +526,13 @@ func silentOtherFromScreen(kind string, gs terminalState, screen ptyd.Screen) te
 // the box to empty: the CLI clears it only when it has drawn the previous
 // message's Enter, which may lag the write (two sends in a row). A dialog
 // refuses at once.
-func (s *Server) noHookWait(kind, name, id string, settle bool) string {
-	return s.noHookWaitFor(kind, name, id, settle, false)
-}
-
-func (s *Server) noHookWaitFor(kind, name, id string, settle, allowDraft bool) string {
+func (s *Server) noHookWait(ctx context.Context, kind, name, id string, settle, allowDraft bool) string {
 	if kind == "" {
 		return fmt.Sprintf("Argo 认不出 %s 的输入框，不替它输入（它没有 hook，可能停在审批框上）；请在终端里直接输入", name)
 	}
 	deadline := time.Now().Add(noHookDraftWait)
 	for {
-		screen, err := resumeScreen(s, id)
+		screen, err := s.screenContext(ctx, id)
 		if err != nil {
 			return "读不到终端屏幕，没有写入"
 		}
@@ -547,7 +544,7 @@ func (s *Server) noHookWaitFor(kind, name, id string, settle, allowDraft bool) s
 		} else if providers.ComposerIdle(kind, screen.Lines, screen.CursorX, screen.CursorY) {
 			return ""
 		}
-		if !settle || providers.ComposerBlocked(kind, screen.Lines) || time.Now().After(deadline) || !s.sleep(50*time.Millisecond) {
+		if !settle || providers.ComposerBlocked(kind, screen.Lines) || time.Now().After(deadline) || s.sleepContext(ctx, 50*time.Millisecond) != nil {
 			if allowDraft {
 				return fmt.Sprintf("%s 没停在输入框上（可能在等你批准），回到输入框后再送达", name)
 			}
@@ -565,18 +562,18 @@ const noHookDraftWait = time.Second
 // without hooks in terminal id ("" once draft shows in its input box). A
 // dialog on screen refuses at once; a draft that does not show within
 // noHookDraftWait refuses too.
-func (s *Server) noHookEnterWait(kind, name, id, draft string) string {
+func (s *Server) noHookEnterWait(ctx context.Context, kind, name, id, draft string) string {
 	refused := fmt.Sprintf("已粘贴到 %s，但它的输入框不在了（可能弹出了审批框），没有按回车", name)
 	deadline := time.Now().Add(noHookDraftWait)
 	for {
-		screen, err := resumeScreen(s, id)
+		screen, err := s.screenContext(ctx, id)
 		if err != nil || providers.ComposerBlocked(kind, screen.Lines) {
 			return refused
 		}
 		if providers.ComposerOpen(kind, screen.Lines, screen.CursorY, draft) {
 			return ""
 		}
-		if time.Now().After(deadline) || !s.sleep(50*time.Millisecond) {
+		if time.Now().After(deadline) || s.sleepContext(ctx, 50*time.Millisecond) != nil {
 			return refused
 		}
 	}

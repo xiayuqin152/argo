@@ -3,7 +3,6 @@
 //   B26: file-view.js FilePane.save() clean guard + 409 conflict reload DOM sync
 //   B27: browser.js demo recording host switch, cross-host stop routing, liveSteps cleanup
 //   B28: review.js async bridge handlers & compareDialog onLate/fetchRefs host/workspace guards
-//   B29: team-timeline-model.js real Go active/done Lead payloads & waiting worker open spans
 //   B30: browser.js HostScopedSet preservation on sleeping event
 //   B31: browser.js host+workspace-scoped hiddenDownloads
 //   B32: review.js pane-head commit notice without false repo-not-in-context toast
@@ -15,7 +14,6 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { parseRichMarkdown, richSchema } from '../../js/rich-markdown-model.js';
 import { EditorState, Fragment, setBlockType } from '../../vendor/rich-markdown/rich-markdown.mjs';
-import { buildTeamTimeline } from '../../js/team-timeline-model.js';
 import { HostScopedMap, HostScopedSet, setHostDirectory, setActiveHost, activeHostID } from '../../js/host-client.js';
 import * as browserModel from '../../js/browser-model.js';
 import * as reviewFormat from '../../js/review-format.js';
@@ -792,34 +790,4 @@ test('B32: pane-head commit notice click opens commit review without spurious re
   await settle();
   assert.equal(h.sentCode.length, 3);
   assert.equal(h.sentCode[2].head, 'abc1234');
-});
-
-// ---------------- B29: team-timeline-model.js (cross-check in unified suite) ----------------
-
-test('B29: real Go active/done Lead and waiting worker bars project accurate spans without freezing or 3% collapse', () => {
-  const base = Date.UTC(2026, 11, 10, 10, 0, 0);
-  const iso = (sec) => new Date(base + sec * 1000).toISOString();
-  const now = base + 200_000;
-
-  const tl = buildTeamTimeline({
-    run: 'lead-1',
-    name: 'Lead',
-    detail: { status: 'done', started: iso(0), ended: iso(20) },
-    rows: [
-      { id: 'w-run', name: 'runner', status: 'active', started: iso(20), ended: '0001-01-01T00:00:00Z' },
-      { id: 'w-wait', name: 'waiter', status: 'active', started: iso(40), ended: '0001-01-01T00:00:00Z', ask: true },
-    ],
-    lifeById: new Map([['w-run', 'running'], ['w-wait', 'waiting']]),
-    stateOf: (m) => (m.id === 'w-run' ? { text: '运行中', tone: 'running' } : { text: '待回复', tone: 'waiting' }),
-    now,
-  });
-
-  assert.equal(tl.leadBar.live, true);
-  assert.equal(tl.leadBar.stateText, '编排中');
-  assert.equal(tl.leadBar.widthPct, 100);
-  const waiter = tl.groups[0].items.find((it) => it.id === 'w-wait');
-  assert.equal(waiter.barState, 'waiting');
-  assert.equal(waiter.openSpan, true);
-  assert.equal(waiter.widthPct, 80);
-  assert.equal(waiter.durationText, '2m 40s');
 });

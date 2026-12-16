@@ -1,11 +1,14 @@
 package server
 
 import (
-	"loom/internal/agent/model"
-	"loom/internal/agent/state"
-	"loom/internal/ptyd"
+	"errors"
 	"testing"
 	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
 )
 
 func TestPermissionInputClearsOnlyPermission(t *testing.T) {
@@ -62,5 +65,109 @@ func TestPermissionAnsweredAtNoWaitDoesNotBlockOnUnreadySignals(t *testing.T) {
 	}
 	if got := h.permissionAnsweredAt("t-ready", now, false); !got.Equal(workingAt) {
 		t.Fatalf("ready wait=false returned %v, want %v", got, workingAt)
+	}
+}
+
+func TestPermissionWorkingReplayAndLive(t *testing.T) {
+	askAt := time.Now().Add(-time.Minute)
+	info := ptyd.Info{ID: "term", Alive: true, InputAt: askAt.Add(-time.Second), OutputAt: askAt.Add(time.Second)}
+	snap := model.Snapshot{Agents: []model.Agent{{
+		Status: model.Active, StatusAt: askAt, Ask: &model.Ask{Kind: "permission", At: askAt},
+	}}}
+	const job = "\x1b]7501;state=working:id=job\x07"
+	for _, tc := range []struct {
+		name          string
+		history, live string
+		wantLive      bool
+	}{
+		{"redraw after ask", capWorking + "redraw", "", false},
+		{"ends at boundary", capWorking, "redraw", false},
+		{"only terminator live", capWorking[:len(capWorking)-1], "\x07", false},
+		{"split ST", "\x1b]7501;{\"state\":\"working\"}\x1b", "\\", false},
+		{"only ESC replayed", "\x1b", capWorking[1:], false},
+		{"secondary working", capWorking, job, false},
+		{"starts at boundary", "history", capWorking, true},
+		{"new primary after split one", capWorking[:4], capWorking[4:] + capWorking, true},
+		{"cancelled sequence before live report", capWorking[:4], "\x18" + capWorking, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := int64(100 + len(tc.history))
+			snapshot := fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", Offset: 100, End: &end, Prefix: 3}}
+			for _, frames := range [][]fakeStreamFrame{
+				{snapshot, {data: []byte("pre" + tc.history + tc.live)}},
+				{snapshot, {data: []byte("p")}, {data: []byte("re" + tc.history)}, {data: []byte(tc.live)}},
+			} {
+				s := readSignalFrames(info, frames...)
+				seen := s.terminalSignals(info.ID, "", false)
+				if !seen.ok || seen.status.State != "working" {
+					t.Fatalf("missing working status: %+v", seen)
+				}
+				h := s.agents
+				at := h.permissionAnsweredAt(info.ID, info.InputAt, false)
+				if tc.wantLive {
+					if !at.After(info.OutputAt) || !at.Equal(seen.status.At) {
+						t.Fatalf("live report: answer=%v status=%+v", at, seen.status)
+					}
+				} else if !at.Equal(info.InputAt) || !seen.status.At.Equal(info.OutputAt) {
+					t.Fatalf("replayed working: answer=%v want input=%v, status=%+v want output=%v", at, info.InputAt, seen.status, info.OutputAt)
+				}
+				if got := answeredPermissions(snap, at, false); (got.Agents[0].Ask == nil) != tc.wantLive {
+					t.Fatalf("ask after working = %+v, live=%v", got.Agents[0].Ask, tc.wantLive)
+				}
+				input := askAt.Add(time.Millisecond)
+				if tc.wantLive {
+					input = seen.status.At.Add(time.Second)
+				}
+				at = h.permissionAnsweredAt(info.ID, input, false)
+				if got := answeredPermissions(snap, at, false); !at.Equal(input) || got.Agents[0].Ask != nil {
+					t.Fatalf("new input %v did not answer permission: at=%v", input, at)
+				}
+			}
+		})
+	}
+}
+
+// A redraw after PermissionRequest dates the replayed working after the
+// question. Even a clean screen must not make that redraw an answer.
+func TestPermissionWorkingReplayKeepsNotificationAndBlocksWrite(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := model.Manifest{ID: store.NewID(), LaunchID: "launch", RootSessionID: "root", Profile: model.Profile{Engine: "claude"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	input := time.Now().Add(-time.Minute)
+	notificationHook(t, m, "PermissionRequest", map[string]any{"tool_name": "Read", "tool_input": map[string]any{"file_path": "README.md"}})
+	info := ptyd.Info{ID: "term", Alive: true, InputAt: input, OutputAt: time.Now()}
+	history := []byte(capWorking + "redraw")
+	end := int64(len(history))
+	s := readSignalFrames(info, fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", End: &end}}, fakeStreamFrame{data: history})
+	s.continues, s.trust = newContinueEngine(s), newTrustNotices()
+	showScreen(t, promptScreen)
+	view, _, err := s.agents.teamWithInfo(m.ID, info.ID, &info, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := newAgentEvent(m.ID, "ws", view)
+	if len(view.Asks) != 1 || view.Asks[0].Kind != "permission" || ev.State != "waiting" || !ev.at.Equal(view.Asks[0].At) {
+		t.Fatalf("lost permission notification: asks=%+v event=%+v", view.Asks, ev)
+	}
+	writes := 0
+	write := func() error { writes++; return nil }
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, input, errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
+		t.Fatalf("replay allowed a write: err=%v writes=%d", err, writes)
+	}
+	showScreen(t, permissionScreen)
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, time.Now(), errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
+		t.Fatalf("key on an open dialog allowed a write: err=%v writes=%d", err, writes)
+	}
+	stubScreen(t, ptyd.Screen{}, ptyd.ErrNoAnswer)
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, time.Now(), errAgentWaiting, write); !errors.Is(err, errAgentWaiting) || writes != 0 {
+		t.Fatalf("unreadable dialog allowed a write: err=%v writes=%d", err, writes)
+	}
+	showScreen(t, promptScreen)
+	if err := s.writeUnlessWaiting(t.Context(), m.ID, info.ID, time.Now(), errAgentWaiting, write); err != nil || writes != 1 {
+		t.Fatalf("fresh input did not release the write: err=%v writes=%d", err, writes)
 	}
 }

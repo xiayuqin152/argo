@@ -22,7 +22,8 @@ import (
 
 func init() {
 	featureHelp = append(featureHelp, func() string {
-		return "  argo setup [--proxy URL] [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH]\n" +
+		return "  argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR]\n" +
+			"             [--rg-tarball PATH] [--vscode-tarball PATH] [--confirm-terminals CODE]\n" +
 			"                       install Argo, autostart and print a pairing QR; serve installs rg and VS Code in the background\n"
 	})
 }
@@ -33,13 +34,14 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	proxy := f.String("proxy", "", "save this proxy for downloads and the browser (http://, https://, socks5:// or socks5h://)")
 	rgTarball := f.String("rg-tarball", "", "offline pinned ripgrep tarball")
 	vsTarball := f.String("vscode-tarball", "", "offline pinned openvscode-server tarball")
+	transport := pairTransportFlag(f)
 	host := f.String("host", "", "gateway address printed in the pairing code")
 	confirm := f.String("confirm-terminals", "", "confirmation code from a refused setup: strand exactly the terminals it listed")
 	if err := parseCommand(f, args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
-		return usageError(errors.New("usage: argo setup [--proxy URL] [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH]"))
+		return usageError(errors.New("usage: argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH] [--confirm-terminals CODE]"))
 	}
 	if err := admitUpgrade(localTarget(), *confirm); err != nil {
 		return err
@@ -68,7 +70,7 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	// Run the installed binary, even when ~/.local/bin is not on PATH yet.
 	// Reuse the existing autostart and pair commands, including their errors.
-	for _, argv := range [][]string{{"autostart", "enable"}, {"pair", "--host", *host}} {
+	for _, argv := range [][]string{{"autostart", "enable"}, {"pair", "--transport", *transport, "--host", *host}} {
 		cmd := exec.CommandContext(ctx, l.Link, argv...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stdout
 		if err := cmd.Run(); err != nil {
@@ -79,10 +81,6 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 	return nil
 }
 
-// setupProxy persists an explicitly given proxy and then reports the one that
-// downloads and the browser will actually use. Proxies from the environment
-// are only reported, never written: they may carry credentials, and autostart
-// runs serve without the installing shell's environment.
 // setupDependencies installs only what the user handed over as a tarball
 // (offline machines). Everything else is serve's background installation
 // (D37, IN-02): a slow or failing download must not keep setup from printing
@@ -134,6 +132,10 @@ func setupDependencies(ctx context.Context, stdout io.Writer, rgTarball, vsTarba
 	return nil
 }
 
+// setupProxy persists an explicitly given proxy and then reports the one that
+// downloads and the browser will actually use. Proxies from the environment
+// are only reported, never written: they may carry credentials, and autostart
+// runs serve without the installing shell's environment.
 func setupProxy(stdout io.Writer, proxy string) error {
 	if proxy != "" {
 		saved, err := saveSetupProxy(proxy)
@@ -155,10 +157,8 @@ func setupProxy(stdout io.Writer, proxy string) error {
 }
 
 func saveSetupProxy(proxy string) (fetch.NetworkSettings, error) {
-	cur, err := fetch.LoadNetworkSettings()
-	if err != nil {
-		return fetch.NetworkSettings{}, err
-	}
-	cur.Mode, cur.Proxy = fetch.NetworkModeCustom, strings.TrimSpace(proxy)
-	return fetch.SaveNetworkSettings(cur)
+	return fetch.UpdateNetworkSettings(context.Background(), func(cur fetch.NetworkSettings) (fetch.NetworkSettings, error) {
+		cur.Mode, cur.Proxy = fetch.NetworkModeCustom, proxy
+		return fetch.NormalizeNetworkSettings(cur)
+	})
 }

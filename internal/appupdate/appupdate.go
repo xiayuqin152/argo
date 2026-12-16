@@ -44,19 +44,12 @@ const (
 	maxSymlinkBytes = 4096
 )
 
-// MaxZip is the largest package a publish accepts.
-const MaxZip = maxZipBytes
-
 // ErrNoRelease means no package has been published for the requested arch.
 var ErrNoRelease = errors.New("没有为该架构发布更新包")
 
 // ErrNotNewer refuses a package whose build is not greater than the
 // published one (without force).
 var ErrNotNewer = errors.New("拒绝发布")
-
-// ErrOtherSigner refuses a Mac's upload over a package signed by another
-// certificate: the other Macs could not install it (BG97-02).
-var ErrOtherSigner = errors.New("拒绝发布：签名不同")
 
 var (
 	archPattern  = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(arm64|amd64|aarch64|x86_64)(?:[^A-Za-z0-9]|$)`)
@@ -86,16 +79,13 @@ type Manifest struct {
 	// executable (BG97-02); empty for an ad-hoc or unsigned package and for
 	// a manifest written before the field existed.
 	Signer string `json:"signer,omitempty"`
-	// RemoteLoomd is the loomd this package pushes to dev machines
-	// (Contents/Resources/remote/manifest.json, FT138-01): the Mac compares
-	// it with each host's hello before the update to say whether the
-	// reconnect replaces that host's loomd or its ptyd protocol. Zero when
-	// the package carries none or the manifest predates the field.
-	RemoteLoomd LoomdInfo `json:"remoteLoomd,omitzero"`
+	// LocalLoomd describes the Darwin runtime bundled with the app. It is
+	// zero when the package carries none or the manifest predates the field.
+	LocalLoomd LoomdInfo `json:"localLoomd,omitzero"`
 }
 
-// LoomdInfo is the `loomd` object of a package's remote manifest. Build is 0
-// for a package built before build numbers.
+// LoomdInfo is the loomd object in Contents/Resources/local/manifest.json.
+// Build is 0 for a package built before build numbers.
 type LoomdInfo struct {
 	Version string `json:"version"`
 	Commit  string `json:"commit,omitempty"`
@@ -109,11 +99,11 @@ func (l LoomdInfo) validate() error {
 	}
 	switch {
 	case l.PTYD < 1:
-		return errors.New("包内 remote/manifest.json 的 loomd 没有 ptyd 协议号")
+		return errors.New("包内 local/manifest.json 的 loomd 没有 ptyd 协议号")
 	case l.Build < 0, strings.TrimSpace(l.Version) == "", len(l.Version) > 128:
-		return errors.New("包内 remote/manifest.json 的 loomd 版本或 build 无效")
+		return errors.New("包内 local/manifest.json 的 loomd 版本或 build 无效")
 	case l.Commit != "" && !commitOK.MatchString(l.Commit):
-		return fmt.Errorf("包内 remote/manifest.json 的 loomd 提交标识无效：%q", l.Commit)
+		return fmt.Errorf("包内 local/manifest.json 的 loomd 提交标识无效：%q", l.Commit)
 	}
 	return nil
 }
@@ -192,7 +182,7 @@ func (m Manifest) Validate() error {
 	if filepath.Base(m.File) != m.File || !strings.HasSuffix(m.File, ".zip") || len(m.File) > 200 {
 		return fmt.Errorf("包文件名无效：%q", m.File)
 	}
-	if err := m.RemoteLoomd.validate(); err != nil {
+	if err := m.LocalLoomd.validate(); err != nil {
 		return err
 	}
 	if m.Signer != "" && !shaPattern.MatchString(m.Signer) {
@@ -206,13 +196,20 @@ func (m Manifest) Validate() error {
 	return nil
 }
 
-// Dir is the private package directory, created on demand.
-func Dir() (string, error) {
+func updateDir() (string, error) {
 	state, err := paths.StateDir()
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(state, dirName)
+	return filepath.Join(state, dirName), nil
+}
+
+// Dir is the private package directory, created on demand.
+func Dir() (string, error) {
+	dir, err := updateDir()
+	if err != nil {
+		return "", err
+	}
 	if err := paths.PrivateDir(dir); err != nil {
 		return "", err
 	}
@@ -250,9 +247,6 @@ func Publish(zipPath, archOverride, commitOverride, notes string, force bool) (M
 	if arch == "" {
 		arch = normalizeArch(detectArch(filepath.Base(zipPath)))
 	}
-	if arch == "" && !ValidArch(normalizeArch(archOverride)) {
-		return Manifest{}, errors.New("无法确定架构：文件名里没有 arm64/amd64，请用 --arch 指定")
-	}
 	if !ValidArch(arch) {
 		return Manifest{}, errors.New("无法确定架构：文件名里没有 arm64/amd64，请用 --arch 指定")
 	}
@@ -261,25 +255,7 @@ func Publish(zipPath, archOverride, commitOverride, notes string, force bool) (M
 		return Manifest{}, err
 	}
 	defer in.Close()
-	return publish(in, arch, commitOverride, notes, force, false)
-}
 
-// PublishUpload publishes a package the Mac app uploads of itself
-// (POST /api/app/publish, IN-04). The same checks as `loomd app publish`
-// apply to the bytes that land on disk; there is no force, so an upload can
-// only move the published build forward. It carries no notes: only the LD
-// writes them (FT45-01).
-func PublishUpload(r io.Reader, arch string) (Manifest, error) {
-	if !ValidArch(arch) {
-		return Manifest{}, ErrInvalidArch
-	}
-	return publish(r, arch, "", "", false, true)
-}
-
-// upload is a Mac's own package (PublishUpload): it never replaces a package
-// from another signer. The CLI is the LD and may: a package from another
-// signer is a separate build sequence, so its build number does not block.
-func publish(in io.Reader, arch, commitOverride, notes string, force, upload bool) (Manifest, error) {
 	dir, err := Dir()
 	if err != nil {
 		return Manifest{}, err
@@ -301,8 +277,8 @@ func publish(in io.Reader, arch, commitOverride, notes string, force, upload boo
 	if app.arch != arch {
 		return Manifest{}, fmt.Errorf("包内主程序架构是 %s，与发布架构 %s 不一致", app.arch, arch)
 	}
-	// Uploads and CLI publishes share this lock. Re-read latest only after
-	// acquiring it, so an older concurrent publisher cannot roll it back.
+	// Re-read latest under the publish lock so an older concurrent publisher
+	// cannot roll it back.
 	lock, err := os.OpenFile(filepath.Join(dir, ".publish-"+arch+".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("打开发布锁失败：%w", err)
@@ -325,24 +301,19 @@ func publish(in io.Reader, arch, commitOverride, notes string, force, upload boo
 			// First package for this architecture.
 		case err != nil:
 			return Manifest{}, err
-		case old.Signer != "" && old.Signer != app.signer && upload:
-			return Manifest{}, fmt.Errorf("%w：远程上已发布的 build %s 由%s签名，这台 Mac 的 Argo（build %s）由%s签名。其它 Mac 装不了签名不同的包，所以不替换；要换成这个包，在远程上用 argo app publish 发布",
-				ErrOtherSigner, old.Build, signerLabel(old.Signer), app.build, signerLabel(app.signer))
 		case old.Signer != "" && old.Signer != app.signer:
-			// The LD replaces another signer's package whatever its build.
+			// A different signer uses a separate build sequence.
 		case compareBuilds(app.build, old.Build) <= 0:
 			return Manifest{}, fmt.Errorf("%w：新包的 build %s 不大于已发布的 build %s；确认要重发或回退时加 --force", ErrNotNewer, app.build, old.Build)
 		}
 	}
 	commit := commitOverride
-	if commit != "" && app.commit != "" && commit != app.commit {
-		return Manifest{}, fmt.Errorf("--commit %s 与包内 loomd.commit %s 不一致", commit, app.commit)
+	embeddedCommit := app.localLoomd.Commit
+	if commit != "" && embeddedCommit != "" && commit != embeddedCommit {
+		return Manifest{}, fmt.Errorf("--commit %s 与包内 loomd.commit %s 不一致", commit, embeddedCommit)
 	}
 	if commit == "" {
-		commit = app.commit
-	}
-	if commit != "" && !commitOK.MatchString(commit) {
-		return Manifest{}, fmt.Errorf("提交标识无效：%q", commit)
+		commit = embeddedCommit
 	}
 	name := fmt.Sprintf("Argo-macos-%s-build%s-%s.zip", arch, app.build, sum[:16])
 	m := Manifest{
@@ -356,7 +327,7 @@ func publish(in io.Reader, arch, commitOverride, notes string, force, upload boo
 		File:        name,
 		Notes:       notes,
 		Signer:      app.signer,
-		RemoteLoomd: app.remoteLoomd,
+		LocalLoomd:  app.localLoomd,
 	}
 	if err := m.Validate(); err != nil {
 		return Manifest{}, err
@@ -432,38 +403,49 @@ func NextVersion(arch string) (string, error) {
 	return strings.Join(parts, "."), nil
 }
 
-// Latest reads the manifest of one architecture. The reply is validated
-// again, so a hand-edited or truncated state directory cannot steer the Mac.
+// Latest reads and validates the manifest and package size for one
+// architecture without changing the state directory.
 func Latest(arch string) (Manifest, error) {
+	m, _, err := latest(arch)
+	return m, err
+}
+
+func latest(arch string) (Manifest, string, error) {
 	if !ValidArch(arch) {
-		return Manifest{}, ErrInvalidArch
+		return Manifest{}, "", ErrInvalidArch
 	}
-	dir, err := Dir()
+	dir, err := updateDir()
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, "", err
+	}
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return Manifest{}, "", fmt.Errorf("%w：%s", ErrNoRelease, arch)
+	}
+	if err != nil {
+		return Manifest{}, "", err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		return Manifest{}, "", fmt.Errorf("更新包目录不是当前用户的私有目录：%s", dir)
 	}
 	m, err := readManifest(dir, arch)
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, "", err
 	}
 	st, err := os.Lstat(filepath.Join(dir, m.File))
 	if err != nil {
-		return Manifest{}, fmt.Errorf("更新包不存在：%w", err)
+		return Manifest{}, "", fmt.Errorf("更新包不存在：%w", err)
 	}
 	if !st.Mode().IsRegular() || st.Size() != m.Size {
-		return Manifest{}, errors.New("更新包与 manifest 不一致")
+		return Manifest{}, "", errors.New("更新包与 manifest 不一致")
 	}
-	return m, nil
+	return m, dir, nil
 }
 
 // Open opens the package of one architecture for streaming. The caller closes
 // the file. O_NOFOLLOW stops a swapped symlink from naming another file.
 func Open(arch string) (Manifest, *os.File, error) {
-	m, err := Latest(arch)
-	if err != nil {
-		return Manifest{}, nil, err
-	}
-	dir, err := Dir()
+	m, dir, err := latest(arch)
 	if err != nil {
 		return Manifest{}, nil, err
 	}
@@ -650,14 +632,12 @@ func compareBuilds(a, b string) int {
 
 // bundleInfo is the subset of the app bundle that publish and the Mac need.
 type bundleInfo struct {
-	build   string
-	version string
-	commit  string
-	arch    string
-	signer  string
-	exe     []byte
-	// remoteLoomd is zero when the package has no remote manifest.
-	remoteLoomd LoomdInfo
+	build      string
+	version    string
+	arch       string
+	signer     string
+	exe        []byte
+	localLoomd LoomdInfo
 }
 
 // inspectZip validates the bundle layout and reads Info.plist, the embedded
@@ -731,9 +711,9 @@ func inspectZip(name string) (bundleInfo, error) {
 		return bundleInfo{}, err
 	}
 	info := bundleInfo{build: build, version: version, arch: arch, signer: signer, exe: data}
-	remotePath := path.Join(appDir, "Contents/Resources/remote/manifest.json")
+	localPath := path.Join(appDir, "Contents/Resources/local/manifest.json")
 	for _, f := range zr.File {
-		if path.Clean(f.Name) != remotePath {
+		if path.Clean(f.Name) != localPath {
 			continue
 		}
 		data, err := readEntry(f, maxInfoPlistBytes)
@@ -744,20 +724,11 @@ func inspectZip(name string) (bundleInfo, error) {
 			err = json.Unmarshal(data, &doc)
 		}
 		if err != nil {
-			return bundleInfo{}, fmt.Errorf("包内 remote/manifest.json 无法解析：%w", err)
+			return bundleInfo{}, fmt.Errorf("包内 local/manifest.json 无法解析：%w", err)
 		}
-		if err := doc.Loomd.validate(); err != nil {
-			return bundleInfo{}, err
-		}
-		info.remoteLoomd = doc.Loomd
+		doc.Loomd.Commit = strings.TrimSpace(doc.Loomd.Commit)
+		info.localLoomd = doc.Loomd
 		break
-	}
-	localPath := path.Join(appDir, "Contents/Resources/local/manifest.json")
-	for _, f := range zr.File {
-		if path.Clean(f.Name) == localPath {
-			info.commit = readCommit(f)
-			break
-		}
 	}
 	return info, nil
 }
@@ -932,26 +903,6 @@ func readEntry(f *zip.File, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s 超过 %d 字节", f.Name, limit)
 	}
 	return data, nil
-}
-
-func readCommit(f *zip.File) string {
-	data, err := readEntry(f, maxInfoPlistBytes)
-	if err != nil {
-		return ""
-	}
-	var doc struct {
-		Loomd struct {
-			Commit string `json:"commit"`
-		} `json:"loomd"`
-	}
-	if json.Unmarshal(data, &doc) != nil {
-		return ""
-	}
-	commit := strings.TrimSpace(doc.Loomd.Commit)
-	if !commitOK.MatchString(commit) {
-		return ""
-	}
-	return commit
 }
 
 // readPlist returns the top-level string values of an XML Info.plist. Only

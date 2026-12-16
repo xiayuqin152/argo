@@ -27,6 +27,10 @@ const OLD_NAME = /(?<![\w.-])(?:loomd|Loom)(?![\w-])/g;
 // match is allowed, and nothing else in the literal is); why: required.
 export const ALLOWED = [
   {
+    files: /^cmd\/loomd\/gateway\.go$/, re: /Description=Loom daemon/g,
+    why: 'Only an exact match to the old generated systemd unit may be migrated. Custom units must be preserved.',
+  },
+  {
     files: /./, re: /\bloomd\.(?:log|pid|exec|launch\.lock)\b/g,
     why: 'state files: the 1.0.9 serve, supervisor and the Mac app read and write them under these names (~/.local/state/loom is kept by decision); renaming would orphan the logs and break takeover of a running old serve',
   },
@@ -55,8 +59,8 @@ export const ALLOWED = [
     why: 'the section that documents the rename and its migration has to name the old program, link, unit and pairing prefix',
   },
   {
-    files: /^README\.md$/, re: /^## 后台程序改名为 argo[\s\S]*?(?=\n## |$(?![\s\S]))/gm,
-    why: 'the upgrade note for users of Argo 1.0.9 names what they had (loomd, ~/.local/bin/loomd, loomd.service) and what the commands were',
+    files: /^README\.md$/, re: /旧的 `loomd` 安装沿用原状态目录/g,
+    why: 'the Linux migration note identifies the former binary name for existing installations',
   },
   {
     files: /^internal\/binname\/binname\.go$/, re: /^loomd$/g,

@@ -44,11 +44,8 @@ func TestReportOnlyFromOwnSupervisor(t *testing.T) {
 
 // Without a report the view falls back to the recorded events.
 func TestViewReadsRecordedEvents(t *testing.T) {
-	dir := t.TempDir()
-	f := newFixture(t, "ok")
-	f.o.StateDir = dir
-	sup := &supervisor{o: f.o}
-	sup.o.defaults()
+	sup := newRecordingSupervisor(t)
+	dir := sup.o.StateDir
 	sup.record(Event{Kind: KindRollback, Message: "rolled back"})
 	rec := httptest.NewRecorder()
 	mux := http.NewServeMux()
@@ -69,11 +66,14 @@ func TestLockIsExclusive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if Running(dir) != os.Getpid() {
-		t.Fatalf("Running = %d", Running(dir))
+	if pid, err := RunningPID(dir); err != nil || pid != os.Getpid() {
+		t.Fatalf("RunningPID = %d, %v", pid, err)
 	}
-	if Start(dir) == "" || Exec(dir) == "" {
-		t.Fatalf("supervisor identity files missing: start=%q exec=%q", Start(dir), Exec(dir))
+	if start, err := Start(dir); err != nil || start == "" {
+		t.Fatalf("Start = %q, %v", start, err)
+	}
+	if exe, err := Exec(dir); err != nil || exe == "" {
+		t.Fatalf("Exec = %q, %v", exe, err)
 	}
 	// flock is per open file: a second Lock in this process conflicts too.
 	if g, err := Lock(dir); err == nil {
@@ -81,7 +81,7 @@ func TestLockIsExclusive(t *testing.T) {
 		t.Fatal("second lock taken")
 	}
 	f.Close()
-	if Running(dir) != 0 {
-		t.Fatal("still running after unlock")
+	if pid, err := RunningPID(dir); err != nil || pid != 0 {
+		t.Fatalf("after unlock: pid=%d, %v", pid, err)
 	}
 }

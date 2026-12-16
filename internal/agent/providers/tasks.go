@@ -77,6 +77,12 @@ type TaskMeta struct {
 	Coordination    *TaskCoordination `json:"coordination,omitempty"`
 	InReplyTo       string            `json:"in_reply_to,omitempty"`
 	Profile         string            `json:"profile,omitempty"`
+	// An alias and an executable can share a command and profile name.
+	// Older records did not capture which launch path was selected.
+	ProfileAlias *bool `json:"profile_alias,omitempty"`
+	// A hand-written alias name stays fixed even when it looks like the
+	// detector's default name or its collision suffix.
+	NamedAlias bool `json:"named_alias,omitempty"`
 	// NativeHome is the EffectiveHome used for ownership and resume checks. It
 	// does not prove which directory an undeclared wrapper actually selects.
 	// HomeSource records whether the value was declared; only a declaration or
@@ -228,7 +234,8 @@ type TaskMeta struct {
 	Dispatched *time.Time `json:"dispatched,omitempty"`
 	// waitBusy retains an observer's runner/chain settling decision through
 	// CLI readiness classification. It is local to the snapshot, never persisted.
-	waitBusy bool
+	waitBusy     bool
+	missingSince time.Time
 }
 
 // Ended reports whether the task's runner finished.
@@ -321,7 +328,8 @@ func upgradeTask0(b []byte) ([]byte, error) {
 
 // taskFile is the on-disk form; TaskMeta (the API shape) has no version.
 type taskFile struct {
-	Version int `json:"version"`
+	Version      int       `json:"version"`
+	MissingSince time.Time `json:"missing_since,omitzero"`
 	TaskMeta
 }
 
@@ -359,8 +367,9 @@ func readTask(id string, readOnly bool, limit int64) (TaskMeta, int64, error) {
 	return t, n, err
 }
 
+var errTaskIDMismatch = errors.New("任务 ID 与保存目录不一致")
+
 func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.Doc, int64, error) {
-	var t TaskMeta
 	var doc statefile.Doc
 	var n int64
 	var err error
@@ -372,16 +381,33 @@ func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.
 		doc, err = taskKind.Load(path)
 	}
 	if err != nil {
-		return t, doc, n, err
+		return TaskMeta{}, doc, n, err
 	}
+	t, err := decodeTaskMeta(path, doc, readOnly)
+	return t, doc, n, err
+}
+
+func decodeTaskMeta(path string, doc statefile.Doc, readOnly bool) (TaskMeta, error) {
 	if doc.Data == nil {
-		return t, doc, n, os.ErrNotExist
+		return TaskMeta{}, os.ErrNotExist
 	}
-	if err := json.Unmarshal(doc.Data, &t); err != nil {
-		return t, doc, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
+	var record taskFile
+	err := json.Unmarshal(doc.Data, &record)
+	t := record.TaskMeta
+	t.missingSince = record.MissingSince
+	if err == nil && t.ID != filepath.Base(filepath.Dir(path)) {
+		err = errTaskIDMismatch
+	}
+	if err == nil && t.Coordination != nil && slices.ContainsFunc(t.Coordination.Messages, func(m TaskMessage) bool {
+		return m.Kind == "question" && m.Question == nil
+	}) {
+		err = errors.New("任务提问缺少问题内容")
+	}
+	if err != nil {
+		return TaskMeta{}, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
 	}
 	t.Outcome = taskOutcome(t)
-	return t, doc, n, nil
+	return t, nil
 }
 
 type taskMetaCacheEntry struct {
@@ -542,6 +568,10 @@ func taskCloneMeta(t TaskMeta) TaskMeta {
 		}
 		t.Coordination = &c
 	}
+	if t.ProfileAlias != nil {
+		alias := *t.ProfileAlias
+		t.ProfileAlias = &alias
+	}
 	t.ParentTaskID = taskCloneStringPtr(t.ParentTaskID)
 	t.Level = taskCloneIntPtr(t.Level)
 	if t.Worktree != nil {
@@ -618,6 +648,10 @@ func taskCloneMeta(t TaskMeta) TaskMeta {
 }
 
 func writeTask(t TaskMeta) error {
+	return writeTaskWithObservation(t, time.Time{})
+}
+
+func writeTaskWithObservation(t TaskMeta, missingSince time.Time) error {
 	t.Outcome = taskOutcome(t)
 	path, err := TaskFile(t.ID, "meta.json")
 	if err != nil {
@@ -629,7 +663,7 @@ func writeTask(t TaskMeta) error {
 	if _, err := os.Stat(filepath.Dir(path)); err != nil {
 		return err
 	}
-	if err := taskKind.Write(path, taskFile{Version: taskKind.Current, TaskMeta: t}); err != nil {
+	if err := taskKind.Write(path, taskFile{Version: taskKind.Current, TaskMeta: t, MissingSince: missingSince}); err != nil {
 		return err
 	}
 	tasksDir := filepath.Dir(filepath.Dir(path))
@@ -669,23 +703,42 @@ func withTaskFileLock(id string, mode int, action func() error) error {
 	return withTaskFileLockContext(context.Background(), id, mode, action)
 }
 
-// Cancellable callers poll flock on their own descriptor; no blocked goroutine
-// survives a cancelled request. Background callers retain the blocking lock.
 func withTaskFileLockContext(ctx context.Context, id string, mode int, action func() error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	path, err := TaskFile(id, "lock")
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := lockTaskFile(ctx, id, mode)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	operation := mode
-	if ctx.Done() != nil {
+	if err := action(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func lockTaskFile(ctx context.Context, id string, mode int) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, err := TaskFile(id, "lock")
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := flockTask(ctx, f, mode); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Cancellable callers poll flock on their own descriptor. A wait scan
+// shares one contention budget across all records, even without a timeout.
+func flockTask(ctx context.Context, f *os.File, operation int) error {
+	wait, polling := ctx.(taskWaitContext)
+	if polling || ctx.Done() != nil {
 		operation |= syscall.LOCK_NB
 	}
 	var timer *time.Timer
@@ -698,9 +751,9 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err = syscall.Flock(int(f.Fd()), operation)
+		err := syscall.Flock(int(f.Fd()), operation)
 		if err == nil {
-			break
+			return ctx.Err()
 		}
 		if errors.Is(err, syscall.EINTR) {
 			continue
@@ -708,10 +761,17 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			return err
 		}
+		delay := 10 * time.Millisecond
+		if polling {
+			delay = min(delay, time.Until(wait.nextPoll))
+			if delay <= 0 {
+				return errWaitPoll
+			}
+		}
 		if timer == nil {
-			timer = time.NewTimer(10 * time.Millisecond)
+			timer = time.NewTimer(delay)
 		} else {
-			timer.Reset(10 * time.Millisecond)
+			timer.Reset(delay)
 		}
 		select {
 		case <-ctx.Done():
@@ -719,13 +779,6 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 		case <-timer.C:
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := action(); err != nil {
-		return err
-	}
-	return ctx.Err()
 }
 
 func updateTask(id string, change func(*TaskMeta) bool) (TaskMeta, error) {
@@ -777,37 +830,9 @@ func createTaskDir(nextID func() string) (string, string, error) {
 
 // ListTasks returns every task, newest first.
 func ListTasks() ([]TaskMeta, error) {
-	dir, err := TasksDir()
-	if err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		taskListedCache.forget(nil)
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[string]bool, len(entries))
-	var tasks []TaskMeta
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		path := filepath.Join(dir, e.Name(), "meta.json")
-		t, err := taskCachedMeta(path, false, seen)
-		if errors.Is(err, os.ErrNotExist) {
-			continue // directory prepared before atomic metadata publication
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read task %s: %w", e.Name(), err)
-		}
-		tasks = append(tasks, t)
-	}
-	taskListedCache.forget(seen)
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
-	return tasks, nil
+	tasks, _, err := scanTaskRecords(false, taskScanStrict)
+	sortTasksNewest(tasks)
+	return tasks, err
 }
 
 // ListTasksLenient is ListTasks for consumers that must keep working when one
@@ -818,8 +843,46 @@ func ListTasksLenient() ([]TaskMeta, error) {
 	return listTasksLenient(false)
 }
 
+// ListTasksAfterDrain reuses the locked scan for scheduling. Only an empty
+// queue leaves the snapshot safe to return. Otherwise read the resulting
+// state after unlocking, keeping drain and listing errors separate.
+func ListTasksAfterDrain() (tasks []TaskMeta, drainErr, listErr error) {
+	var queueEmpty bool
+	drainErr = withQueueLock(func() error {
+		snapshot, _, err := scanTaskRecords(false, taskScanStrict)
+		if err != nil {
+			return wakeQueueLocked(nil, err)
+		}
+		for i := range snapshot {
+			if snapshot[i].Status == TaskQueued {
+				// Match ListTasks' input order for the scheduler's stable sort.
+				sortTasksNewest(snapshot)
+				held, _, err := drainTasksLocked(context.Background(), snapshot)
+				return wakeQueueLocked(held, err)
+			}
+		}
+		tasks, queueEmpty = snapshot, true
+		return nil
+	})
+	if queueEmpty {
+		sortTasksNewest(tasks)
+		return tasks, nil, nil
+	}
+	tasks, listErr = ListTasksLenient()
+	return tasks, drainErr, listErr
+}
+
+// ListTasksReadOnlyUnordered is the saved metadata view for aggregations
+// whose result is independent of the order of execution rows.
+func ListTasksReadOnlyUnordered() ([]TaskMeta, error) {
+	return joinTaskReadProblems(scanTaskRecords(true, taskScanLenient))
+}
+
 func listTasksLenient(readOnly bool) ([]TaskMeta, error) {
-	tasks, broken, err := listTaskRecords(readOnly)
+	return joinTaskReadProblems(listTaskRecords(readOnly))
+}
+
+func joinTaskReadProblems(tasks []TaskMeta, broken []taskReadProblem, err error) ([]TaskMeta, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -842,6 +905,23 @@ func listTasksChecked() ([]TaskMeta, []taskReadProblem, error) {
 }
 
 func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
+	tasks, problems, err := scanTaskRecords(readOnly, taskScanLenient)
+	sortTasksNewest(tasks)
+	return tasks, problems, err
+}
+
+func sortTasksNewest(tasks []TaskMeta) {
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
+}
+
+type taskScanMode uint8
+
+const (
+	taskScanLenient taskScanMode = iota
+	taskScanStrict
+)
+
+func scanTaskRecords(readOnly bool, mode taskScanMode) ([]TaskMeta, []taskReadProblem, error) {
 	dir, err := TasksDir()
 	if err != nil {
 		return nil, nil, err
@@ -864,16 +944,21 @@ func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
 		path := filepath.Join(dir, e.Name(), "meta.json")
 		t, err := taskCachedMeta(path, readOnly, seen)
 		if errors.Is(err, os.ErrNotExist) {
-			continue
+			continue // directory prepared before atomic metadata publication
 		}
 		if err != nil {
+			if mode != taskScanLenient {
+				return nil, nil, fmt.Errorf("read task %s: %w", e.Name(), err)
+			}
 			problems = append(problems, taskReadProblem{e.Name(), fmt.Errorf("任务 %s（%s）：%w", e.Name(), path, err)})
 			continue
+		}
+		if tasks == nil {
+			tasks = make([]TaskMeta, 0, len(entries))
 		}
 		tasks = append(tasks, t)
 	}
 	taskListedCache.forget(seen)
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
 	return tasks, problems, nil
 }
 
@@ -882,7 +967,8 @@ func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
 var errNoProfile = errors.New("no such profile")
 
 // matchProfile matches cli to a profile by exact name, a unique
-// case-insensitive name, or a unique command. It never runs detection.
+// case-insensitive name, or a unique command. Bare commands prefer files
+// when a login-shell alias also exists. It never runs detection.
 func matchProfile(cli string, profiles []model.Profile) (model.Profile, error) {
 	for _, p := range profiles {
 		if p.Name == cli {
@@ -901,11 +987,18 @@ func matchProfile(cli string, profiles []model.Profile) (model.Profile, error) {
 	if len(named) > 1 {
 		return model.Profile{}, fmt.Errorf("ambiguous profile %q; use its exact case-sensitive name", cli)
 	}
-	var matches []model.Profile
+	var matches, aliases []model.Profile
 	for _, p := range profiles {
-		if strings.EqualFold(p.Command, cli) {
-			matches = append(matches, p)
+		if strings.EqualFold(p.Command, cli) || slices.ContainsFunc(p.Links, func(link string) bool { return strings.EqualFold(link, cli) }) {
+			if p.Alias {
+				aliases = append(aliases, p)
+			} else {
+				matches = append(matches, p)
+			}
 		}
+	}
+	if len(matches) == 0 {
+		matches = aliases
 	}
 	if len(matches) == 1 {
 		return matches[0], nil
@@ -938,21 +1031,42 @@ func MatchProfile(cli string, profiles []model.Profile) (model.Profile, bool) {
 	return p, err == nil
 }
 
-// TaskProfile finds the profile a task runs on by its name or command. A
-// name not found waits for one detection pass: a task runner or a first
-// `loomd task start` may have no detection result yet. Request paths must use
-// LookupProfile instead.
+// A stale shell cache drops aliases while the detector refreshes them.
+// Wait for that pass before interpreting a legacy bare name, a recorded
+// alias, or an override that needs discovery to supply its missing fields.
+func taskProfiles(waitForShell bool) ([]model.Profile, error) {
+	configured, err := configuredProfiles()
+	if err != nil {
+		return nil, err
+	}
+	detected := detectCLIs(false, configured)
+	if !waitForShell {
+		if list, err := catalog(configured, detected); err == nil {
+			return ProfilesFromCatalog(list), nil
+		}
+	}
+	WaitDetectedCLIs()
+	list, err := catalog(configured, cachedDetectedCLIs(configured))
+	if err != nil {
+		return nil, err
+	}
+	return ProfilesFromCatalog(list), nil
+}
+
+// TaskProfile finds a launch profile by name or command. A missing name
+// or unconfirmed shell entry waits for one detection pass. Request paths
+// that just render a list use LookupProfile instead.
 func TaskProfile(cli string) (model.Profile, error) {
-	profiles, err := Profiles()
+	profiles, err := taskProfiles(false)
 	if err != nil {
 		return model.Profile{}, err
 	}
 	for pass := 0; pass < 2; pass++ {
 		p, err := matchProfile(cli, profiles)
-		if err == nil {
+		if err == nil && (pass != 0 || !p.Alias || Available(p)) {
 			return p, nil
 		}
-		if !errors.Is(err, errNoProfile) {
+		if err != nil && !errors.Is(err, errNoProfile) {
 			return model.Profile{}, err
 		}
 		if pass == 0 {
@@ -1062,33 +1176,44 @@ func checkTaskProfile(p model.Profile, cwd, autonomy string) error {
 	if err := ValidateWrapperAutonomy(p, cwd, autonomy, nil); err != nil {
 		return err
 	}
-	return validateTaskProfile(p, autonomy)
-}
-
-// resumeHomeError keeps the home refusal while separating an unavailable
-// recorded directory from a changed effective home. Only paths and their
-// resolution sources are reported, never the native environment or credentials.
-func resumeHomeError(spec TaskSpec, currentHome, currentSource string) error {
-	recordedSource := spec.HomeSource
-	if recordedSource == "" {
-		recordedSource = "not recorded"
+	if err := validateTaskProfile(p, autonomy); err != nil {
+		return err
 	}
-	values := fmt.Sprintf("recorded=%q (home_source=%s), current=%q (home_source=%s)", spec.NativeHome, recordedSource, currentHome, currentSource)
-	info, err := os.Stat(spec.NativeHome)
-	if err == nil && !info.IsDir() {
-		err = errors.New("recorded path is not a directory")
-	}
-	if err != nil {
-		return apierr.Wrap(fmt.Errorf("native_home unavailable: %s; recorded home check: %w; restore the recorded home and its original profile or environment before resuming, or start a new task", values, err),
-			"native_home_unavailable", "任务记录的会话目录不可用，不能续跑；请按详情恢复该目录和原 home 配置，或新开任务")
-	}
-	return apierr.Wrap(fmt.Errorf("native_home changed: %s; recorded directory exists; restore the recorded home through the original profile or environment before resuming, or start a new task", values),
-		"native_home_changed", "当前有效 home 与任务记录不同，不能续跑；请按详情恢复记录的 home，或新开任务")
+	return CheckReadonlyLaunch(model.Manifest{Profile: p, CWD: cwd, Autonomy: autonomy})
 }
 
 // StartTaskSpec records a task and starts its runner in the background,
 // detached from the caller's terminal and process group.
 func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
+	return startTaskSpec(spec, executable, nil)
+}
+
+// Abs and Join clean away "link/.." before following the link. Resolve the
+// directory the worker would enter, including for a relative -w.
+func resolveTaskWorkdir(dir string) (string, error) {
+	if !filepath.IsAbs(dir) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		dir = cwd + string(filepath.Separator) + dir
+	}
+	return filepath.EvalSymlinks(dir)
+}
+
+// MatchesWorkdir checks a launch against the recorded directory. An ordinary
+// -w stores a physical path, so resolving both sides would follow a replacement
+// symlink. A managed worktree may have an alias in its configured root.
+func (t TaskMeta) MatchesWorkdir(dir string) bool {
+	if t.Worktree != nil {
+		return SameSessionDir(t.Workdir, dir)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	return err == nil && real == cleanCLIPath(t.Workdir)
+}
+
+// Only send/answer supplies an original execution for review-note delivery.
+func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (TaskMeta, error) {
 	// Refuse a forbidden caller before creating worktrees or other launch
 	// resources. Recheck under the queue lock before recording the task.
 	callers, err := ListTasks()
@@ -1159,7 +1284,8 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 	if err := CheckTaskTeam(spec.Team); err != nil {
 		return TaskMeta{}, err
 	}
-	if strings.TrimSpace(spec.Prompt) == "" {
+	// A manual continuation can also carry the pending review as its prompt.
+	if send == nil && strings.TrimSpace(spec.Prompt) == "" {
 		return TaskMeta{}, errors.New("the task needs a prompt")
 	}
 	if len(spec.WithMeta) == 0 && len(spec.With) > 0 {
@@ -1168,13 +1294,19 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 			return TaskMeta{}, err
 		}
 	}
-	workdir, err := filepath.Abs(spec.Workdir)
-	if err != nil {
-		return TaskMeta{}, err
-	}
-	workdir, err = filepath.EvalSymlinks(workdir)
+	workdir, err := resolveTaskWorkdir(spec.Workdir)
 	if err != nil {
 		return TaskMeta{}, fmt.Errorf("task workdir: %w", err)
+	}
+	// Ordinary tasks store a physical -w. Reject a new symlink there on
+	// continuation, while allowing --again to select a different -w.
+	if spec.ReuseWorktree == nil && workdir != spec.Workdir {
+		from := firstNonEmpty(spec.Prev, spec.Again)
+		if from != "" && slices.ContainsFunc(callers, func(t TaskMeta) bool {
+			return t.ID == from && t.Workdir == spec.Workdir
+		}) {
+			return TaskMeta{}, fmt.Errorf("任务的工作目录已变化：%s", spec.Workdir)
+		}
 	}
 	if spec.Worktree != "" && spec.ReuseWorktree != nil {
 		return TaskMeta{}, errors.New("--worktree 不能和复用已有工作树同时使用")
@@ -1258,7 +1390,7 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 			return TaskMeta{}, err
 		}
 	}
-	nativeHome, homeSource, err := taskHome(p)
+	nativeHome, homeSource, err := taskLaunchHome(p, spec.Resume, spec.NativeHome, spec.HomeSource)
 	if err != nil {
 		return TaskMeta{}, err
 	}
@@ -1277,17 +1409,6 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 			return TaskMeta{}, err
 		}
 	}
-	if spec.Resume {
-		if spec.NativeHome == "" {
-			return TaskMeta{}, errors.New("native_home was not recorded for this wrapper; declare profile.native_home before starting a new task; original files are retained")
-		}
-		if nativeHome == "" {
-			return TaskMeta{}, EffectiveHomeError(p)
-		}
-		if !paths.SameDir(spec.NativeHome, nativeHome) {
-			return TaskMeta{}, resumeHomeError(spec, nativeHome, homeSource)
-		}
-	}
 	limits, err := LoadTaskLimits()
 	if err != nil {
 		return TaskMeta{}, err
@@ -1296,6 +1417,22 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 	// clock: it is the host's, not this task's startup (StartTimeout).
 	scopeProbe()
 	now := time.Now().UTC()
+	var review *reviewDelivery
+	if send != nil {
+		// Reuse the caller snapshot. A newer round appearing before
+		// publication will be rejected by the successor check below.
+		review, err = pendingReviewNotes(*send, callers)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		if review != nil {
+			now = review.created
+			spec.Prompt = review.prefix + spec.Prompt
+		}
+		if strings.TrimSpace(spec.Prompt) == "" {
+			return TaskMeta{}, errors.New("the task needs a prompt")
+		}
+	}
 	t := TaskMeta{
 		Name:        model.Clip(model.OneLine(firstNonEmpty(spec.Name, promptTitle(spec.Prompt))), 40),
 		CLI:         p.Command,
@@ -1323,7 +1460,8 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 		Status:     TaskStarting,
 		Created:    now,
 		Executable: executable,
-		Profile:    p.Name, NativeHome: nativeHome, HomeSource: homeSource, WriteRoot: writeRoot, TaskID: spec.TaskID,
+		Profile:    p.Name, ProfileAlias: &p.Alias, NamedAlias: p.NamedAlias,
+		NativeHome: nativeHome, HomeSource: homeSource, WriteRoot: writeRoot, TaskID: spec.TaskID,
 		ProtocolVersion: TaskProtocolVersion, Coordination: &TaskCoordination{Messages: []TaskMessage{}}, InReplyTo: spec.InReplyTo,
 	}
 	t.ForceShared = spec.ForceShared
@@ -1401,7 +1539,7 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 		// error for the caller, not a failed task.
 		admit := admission{limits: limits}
 		if len(t.After) == 0 {
-			if t.QueueReason, t.QueueMessage, err = admit.hold(activeTasks(tasks, time.Now()), t); err != nil {
+			if t.QueueReason, t.QueueMessage, err = admit.hold(context.Background(), activeTasks(tasks, time.Now()), t); err != nil {
 				return err
 			}
 		}
@@ -1463,6 +1601,11 @@ func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
 		// already be running.
 		if fresh, err := ReadTask(t.ID); err == nil {
 			t = fresh
+		}
+	}
+	if review != nil {
+		if err := review.markSent(t); err != nil {
+			return t, fmt.Errorf("已创建执行 %s，审查意见已附至 %s，写入审查记录失败：%w", t.ID, review.carrier, err)
 		}
 	}
 	return t, nil
@@ -1540,6 +1683,10 @@ func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) err
 				return err
 			}
 		}
+		// Removal can finish while a continuation waits for the repo lock.
+		if orig.Worktree != nil && orig.Worktree.RemovedAt != nil {
+			return fmt.Errorf("任务的工作树已删除：%s", orig.Worktree.Path)
+		}
 		next.ParentTaskID, next.Level = orig.ParentTaskID, orig.Level
 		next.Run, next.Team = orig.Run, orig.Team
 		return nil
@@ -1574,17 +1721,15 @@ func runnerStartToken(pid int) string {
 // taskExecutable is the loomd binary that runs t's runner (and the queue
 // waker): the one that recorded it, through the install link.
 func taskExecutable(t TaskMeta) (string, error) {
-	executable := install.StablePath(t.Executable)
-	if executable == "" {
-		var err error
-		if executable, err = paths.Executable(); err != nil {
-			return "", err
-		}
-		// A record written before the executable was stored, or by a build
-		// that has since been replaced: the runner must survive pruning.
-		executable = install.StablePath(executable)
+	if t.Executable != "" {
+		return install.ResolveRecordedPath(t.Executable)
 	}
-	return executable, nil
+	// Records from before the executable was stored use the current build.
+	executable, err := paths.Executable()
+	if err != nil {
+		return "", err
+	}
+	return install.StablePath(executable), nil
 }
 
 // CheckTaskTeam validates a --team name: one line, 1–40 characters, no
@@ -1637,6 +1782,21 @@ func checkAddDirs(p model.Profile, dirs []string) ([]string, error) {
 // spawnTaskRunner starts `loomd task _run <id>` detached and publishes its
 // PID before the runner can acquire the task lock.
 func spawnTaskRunner(t TaskMeta) (TaskMeta, error) {
+	err := withTaskLock(t.ID, func() error {
+		cur, err := ReadTask(t.ID)
+		if err != nil {
+			return err
+		}
+		if cur.Ended() || cur.Status == TaskQueued {
+			return nil
+		}
+		t, err = spawnTaskRunnerLocked(cur)
+		return err
+	})
+	return t, err
+}
+
+func spawnTaskRunnerLocked(t TaskMeta) (TaskMeta, error) {
 	dir, err := taskDir(t.ID)
 	if err != nil {
 		return t, err
@@ -1658,32 +1818,19 @@ func spawnTaskRunner(t TaskMeta) (TaskMeta, error) {
 	runner.Dir = t.Workdir
 	runner.Stdout, runner.Stderr = log, log
 	runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	err = withTaskLock(t.ID, func() error {
-		cur, err := ReadTask(t.ID)
-		if err != nil {
-			return err
-		}
-		if cur.Ended() || cur.Status == TaskQueued {
-			return nil
-		}
-		if err := runner.Start(); err != nil {
-			return err
-		}
-		cur.RunnerPID = runner.Process.Pid
-		cur.RunnerStart = runnerStartToken(cur.RunnerPID)
-		if err := writeTask(cur); err != nil {
-			killErr := runner.Process.Kill()
-			return errors.Join(err, killErr, runner.Wait())
-		}
-		t = cur
-		// Wait in the background instead of Release: a daemon that started
-		// this runner must reap it, or the exited child stays a zombie until
-		// serve itself exits. A short-lived CLI exits first and the runner is
-		// adopted by init, which reaps it as before.
-		go func() { _ = runner.Wait() }()
-		return nil
-	})
-	return t, err
+	if err := runner.Start(); err != nil {
+		return t, err
+	}
+	t.RunnerPID = runner.Process.Pid
+	t.RunnerStart = runnerStartToken(t.RunnerPID)
+	if err := writeTask(t); err != nil {
+		killErr := runner.Process.Kill()
+		return t, errors.Join(err, killErr, runner.Wait())
+	}
+	// A long-lived parent must reap its detached runners. When the CLI
+	// exits first, init adopts the runner as before.
+	go func() { _ = runner.Wait() }()
+	return t, nil
 }
 
 // SendTask continues an ended task's native session with more instructions
@@ -1720,34 +1867,19 @@ func sendTaskNamed(id, text, question, roundName, executable string, force bool)
 	if orig.SessionID == "" {
 		return TaskMeta{}, fmt.Errorf("task %s has no native session to resume (it never started one); use --again", id)
 	}
-	if orig.Profile == "" {
-		return TaskMeta{}, errors.New("task has no recorded profile; this historical record cannot be resumed")
-	}
-	if _, err := recordedTaskProfile(orig); err != nil {
-		return TaskMeta{}, err
-	}
-	// Review notes given with `task review --notes` go with the next send,
-	// once (UT-09).
-	family := FamilyID(orig)
-	notes, review, err := pendingReviewNotes(family)
+	p, err := orig.ResolveProfile()
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	t, err := StartTaskSpec(TaskSpec{
-		CLI: orig.Profile, Role: orig.Role, Model: orig.Model, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
-		Prompt: notes + text, Run: orig.Run, Prev: orig.ID, SessionID: orig.SessionID, Resume: true, Origin: orig.Origin,
+	return startTaskSpec(TaskSpec{
+		CLI: p.Name, Role: orig.Role, Model: orig.Model, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
+		Prompt: text, Run: orig.Run, Prev: orig.ID, SessionID: orig.SessionID, Resume: true, Origin: orig.Origin,
 		TaskID: firstNonEmpty(orig.TaskID, orig.ID), NativeHome: orig.NativeHome, HomeSource: orig.HomeSource,
 		ReuseWorktree: orig.Worktree, InReplyTo: question, AddDirs: orig.AddDirs,
 		// A continuation the user or lead asks for renews the budget.
 		AutoLimit: orig.AutoLimit, AutoLeft: orig.AutoLimit, Team: orig.Team, Check: orig.CheckSpec, Priority: firstNonEmpty(orig.Priority, "normal"),
 		ForceShared: orig.ForceShared || force,
-	}, executable)
-	if err == nil && notes != "" {
-		if mark := markReviewNotesSent(family, review.Notes.SHA256, t.ID); mark != nil {
-			return t, fmt.Errorf("已发送（带审查意见），但记录「已附上」失败，下一次 send 会再附一次：%w", mark)
-		}
-	}
-	return t, err
+	}, executable, &orig)
 }
 
 // AgainTask dispatches an existing task's prompt once more, by default on
@@ -1757,16 +1889,26 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	prompt, err := TaskFile(id, "prompt.md")
-	if err != nil {
-		return TaskMeta{}, err
-	}
-	b, err := os.ReadFile(prompt)
-	if err != nil {
-		return TaskMeta{}, err
+	if !spec.Handoff {
+		prompt, err := TaskFile(id, "prompt.md")
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		b, err := os.ReadFile(prompt)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		spec.Prompt = string(b)
 	}
 	if spec.Role == "" && spec.CLI == "" && spec.Tier == "" {
-		spec.Role, spec.CLI = orig.Role, firstNonEmpty(orig.Profile, orig.CLI)
+		spec.Role, spec.CLI = orig.Role, orig.CLI
+		if orig.Profile != "" {
+			p, err := orig.ResolveProfile()
+			if err != nil {
+				return TaskMeta{}, err
+			}
+			spec.CLI = p.Name
+		}
 		if spec.Model == "" {
 			spec.Model = orig.Model
 		}
@@ -1817,15 +1959,25 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 		}
 		spec.Worktree, spec.ReuseWorktree, spec.Workdir = "", orig.Worktree, orig.Worktree.Path
 	}
-	spec.Prompt, spec.Run, spec.Again = string(b), firstNonEmpty(spec.Run, orig.Run), orig.ID
+	spec.Run, spec.Again = firstNonEmpty(spec.Run, orig.Run), orig.ID
 	if spec.Handoff {
-		if spec.Prompt, err = handoffPrompt(orig, prompt); err != nil {
+		if spec.Prompt, err = handoffPrompt(orig); err != nil {
 			return TaskMeta{}, err
 		}
 	}
 	spec.Origin = orig.Origin
 	spec.ForceShared = spec.ForceShared || orig.ForceShared
 	return StartTaskSpec(spec, executable)
+}
+
+// Codex can reject symlinked output directories. Resolve the existing parent
+// and keep the filename that Codex will create.
+func codexLastMessagePath(output string) (string, error) {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(output))
+	if err != nil {
+		return "", fmt.Errorf("resolve Codex output directory: %w", err)
+	}
+	return filepath.Join(dir, filepath.Base(output)), nil
 }
 
 // taskArgs are the CLI arguments of a headless task run.
@@ -1912,8 +2064,7 @@ func RunTask(id string) error {
 		t.RunnerPID = os.Getpid()
 		t.RunnerStart = ProcessStart(t.RunnerPID)
 		if t.StopRequested {
-			finished := time.Now().UTC()
-			t.Status, t.Finished = TaskCancelled, &finished
+			t.cancelBeforeLaunch()
 		}
 		return true
 	})
@@ -1953,6 +2104,16 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	if err != nil {
 		return t, failTask(t, err)
 	}
+	// The current profile also supplies the launch kind for older records.
+	t.ProfileAlias, t.NamedAlias = &p.Alias, p.NamedAlias
+	// Only a declaration or native command needs a home before building
+	// the environment. Other wrappers resolve it once, at launch below.
+	if !taskPinsNativeHome(t) && (p.NativeHome != "" || IsNativeCommand(p)) {
+		t.NativeHome, t.HomeSource, err = taskLaunchHome(p, t.Resume, t.NativeHome, t.HomeSource)
+		if err != nil {
+			return t, failTask(t, err)
+		}
+	}
 	promptPath, err := TaskFile(t.ID, "prompt.md")
 	if err != nil {
 		return t, failTask(t, err)
@@ -1985,6 +2146,12 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	if err := os.Remove(output); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return t, failTask(t, err)
 	}
+	if p.Engine == "codex" {
+		output, err = codexLastMessagePath(output)
+		if err != nil {
+			return t, failTask(t, err)
+		}
+	}
 	events, _ := TaskFile(t.ID, "events.jsonl")
 	args, err := taskArgs(p, t, output)
 	if err != nil {
@@ -2003,15 +2170,16 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 		return t, failTask(t, err)
 	}
 	defer errFile.Close()
-	command, err := Executable(p)
-	if err != nil && !p.Alias {
-		return t, failTask(t, err)
-	}
 	var cmd *exec.Cmd
 	if p.Alias {
-		argv := LoginShellCommand(append([]string{p.Command}, args...))
+		argv := LoginShellCommand(append([]string{p.Command}, args...), taskRecordedHomeEnvironment(nil, t)...)
+		argv = headlessAliasCommand(argv, t.Workdir, usageHomeEnv(p.Engine))
 		cmd = exec.Command(argv[0], argv[1:]...)
 	} else {
+		command, err := Executable(p)
+		if err != nil {
+			return t, failTask(t, err)
+		}
 		cmd = exec.Command(command, args...)
 	}
 	cmd.Dir = t.Workdir
@@ -2027,6 +2195,8 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	if env := worktreesetup.EnvForDir(t.Workdir); len(env) > 0 {
 		cmd.Env = append(cmd.Env, env...)
 	}
+	// RC files may select the alias by home. LoginShellCommand also
+	// reapplies the declaration after any changes those files make.
 	cmd.Env = taskRecordedHomeEnvironment(cmd.Env, t)
 	cmd.Env = hostenv.StripTaskHC(cmd.Env, t.Autonomy == AutonomyFull)
 	// Its own process group, so stopping the task also ends what a wrapper
@@ -2035,11 +2205,13 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	// Its own systemd scope, which identifies the task to loomd even after
 	// a process of it was adopted (D75).
 	scope, scopeErr := inScope(cmd, taskScopeUnit(t.ID, fmt.Sprintf("r%d", t.Attempts)))
-	err = withTaskLock(t.ID, func() error {
+	launch := func(env []string) error {
 		cur, err := ReadTask(t.ID)
 		if err != nil {
 			return err
 		}
+		cur.NativeHome, cur.HomeSource, cur.ProfileAlias = t.NativeHome, t.HomeSource, t.ProfileAlias
+		cur.NamedAlias = t.NamedAlias
 		t = cur
 		if t.Ended() {
 			return nil
@@ -2053,38 +2225,76 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 			return writeTask(t)
 		}
 		if t.StopRequested {
-			finished := time.Now().UTC()
-			t.Status, t.Finished = TaskCancelled, &finished
+			t.cancelBeforeLaunch()
 			return writeTask(t)
 		}
-		if err := cmd.Start(); err != nil {
+		// A queue delay or retry backoff can outlive the checkout validated
+		// at submission. Check again before each worker gets the directory.
+		if err := checkReusableWorktree(t.Worktree); err != nil {
 			return err
+		}
+		if !t.MatchesWorkdir(cmd.Dir) {
+			return fmt.Errorf("任务的工作目录已变化：%s", t.Workdir)
+		}
+		// A directory can disappear or an inherited link can move while
+		// preparing the attempt. Resolve the worker's actual environment
+		// here. An alias supplies it only on the second call, after login.
+		pinned := taskPinsNativeHome(t)
+		if !pinned && env != nil {
+			home, source, err := taskLaunchHome(p, t.Resume, t.NativeHome, t.HomeSource, env)
+			if err != nil {
+				return err
+			}
+			t.NativeHome, t.HomeSource = home, source
+		} else if pinned && t.Resume {
+			if err := checkTaskResumeHome(t.NativeHome, t.HomeSource, t.NativeHome, t.HomeSource); err != nil {
+				return err
+			}
+		}
+		if cmd.Process == nil {
+			// An alias starts just the login shell first.
+			// startTaskAlias waits outside the lock, then comes back to
+			// publish the launch after it has checked the actual home.
+			if err := cmd.Start(); err != nil || p.Alias {
+				return err
+			}
 		}
 		started := time.Now().UTC()
 		if t.Started == nil {
 			t.Started = &started
 		}
 		t.Status, t.PID, t.RetryAt = TaskRunning, cmd.Process.Pid, nil
+		t.setError("", "", "")
 		t.Scope, t.ScopeError = scope, scopeErr
 		t.ProcessStart = ProcessStart(t.PID)
-		if err := writeTask(t); err != nil {
+		return writeTask(t)
+	}
+	if p.Alias {
+		err = startTaskAlias(ctx, cmd, &t, launch)
+	} else {
+		err = withTaskLock(t.ID, func() error { return launch(cmd.Env) })
+	}
+	if err != nil || t.Status != TaskRunning {
+		if cmd.Process != nil {
 			// No Wait has started: this owned child's PID itself reserves the
 			// original group number until this signal returns. This proof is
 			// local to launch and cannot be reconstructed from task metadata.
 			killErr := signalTaskGroup(cmd.Process.Pid, syscall.SIGKILL)
-			done := startTaskProcessWait(cmd)
-			waitErr := waitTaskCleanup(done)
-			return errors.Join(err, killErr, waitErr, (&taskCleanup{}).checkScopeEmpty(context.Background(), t))
+			waitErr := waitTaskCleanup(startTaskProcessWait(cmd))
+			var exit *exec.ExitError
+			if p.Alias && errors.As(waitErr, &exit) {
+				// A rejected login has no CLI exit status to report.
+				waitErr = nil
+			}
+			t.Scope = scope
+			cleanupErr := errors.Join(killErr, waitErr, (&taskCleanup{}).checkScopeEmpty(context.Background(), t))
+			if cleanupErr != nil || !p.Alias {
+				return t, failTaskCleanup(t.ID, errors.Join(err, cleanupErr))
+			}
 		}
-		return nil
-	})
-	if err != nil {
-		if cmd.Process != nil {
-			return t, failTaskCleanup(t.ID, err)
+		if err != nil {
+			return t, failTask(t, err)
 		}
-		return t, failTask(t, err)
-	}
-	if t.Ended() || t.Status != TaskRunning {
 		return t, nil
 	}
 	if err := waitTaskProcessContext(ctx, t, cmd, taskStopGrace, planTaskRetry); err != nil {
@@ -2110,15 +2320,8 @@ func planTaskRetry(t *TaskMeta) bool {
 	if t.Autonomy != AutonomyReadonly || t.Attempts >= maxTaskRetries || !retryableTaskFailure(*t) {
 		return false
 	}
-	if pendingTaskQuestion(*t) != nil || t.Coordination != nil && t.Coordination.Error != "" {
+	if taskProtocolStop(*t) != "" {
 		return false
-	}
-	if t.Coordination != nil {
-		for _, m := range t.Coordination.Messages {
-			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
-				return false
-			}
-		}
 	}
 	if err := archiveTaskRound(*t); err != nil {
 		t.Error += "; " + err.Error()
@@ -2136,6 +2339,7 @@ func planTaskRetry(t *TaskMeta) bool {
 	t.Scope, t.ScopeError, t.ProcessStart, t.StopSignaled = "", "", "", nil
 	t.StopKilled = nil
 	t.Report, t.ReportError, t.Gateway = nil, "", false
+	t.Crosscheck, t.EmptySearches = nil, 0
 	if t.Coordination != nil {
 		t.Coordination.Progress = nil
 		t.Coordination.NativeComplete = false
@@ -2213,6 +2417,14 @@ func readTaskTail(path string, max int64) []byte {
 	return b[:n]
 }
 
+// A stop before the next launch also retires the previous attempt's
+// backoff message and deadline.
+func (t *TaskMeta) cancelBeforeLaunch() {
+	finished := time.Now().UTC()
+	t.Status, t.Finished, t.RetryAt = TaskCancelled, &finished, nil
+	t.setError("", "", "")
+}
+
 // waitTaskRetry sleeps through the backoff, honoring a stop request.
 func waitTaskRetry(id string, delay time.Duration) error {
 	if delay <= 0 {
@@ -2234,8 +2446,7 @@ func waitTaskRetry(id string, delay time.Duration) error {
 				if cur.Ended() {
 					return false
 				}
-				finished := time.Now().UTC()
-				cur.Status, cur.Finished, cur.RetryAt = TaskCancelled, &finished, nil
+				cur.cancelBeforeLaunch()
 				return true
 			})
 			return err
@@ -2252,15 +2463,25 @@ func failTask(t TaskMeta, cause error) error {
 		if t.Ended() {
 			return false
 		}
-		finished := time.Now().UTC()
-		t.Status, t.Error, t.Finished = TaskFailed, cause.Error(), &finished
-		if t.StopRequested {
-			t.Status = TaskCancelled
-			t.setError("", "", "")
-		}
+		t.recordFailure(cause)
 		return true
 	})
 	return errors.Join(cause, err)
+}
+
+func (t *TaskMeta) recordFailure(cause error) {
+	if t.StopRequested {
+		t.cancelBeforeLaunch()
+		return
+	}
+	finished := time.Now().UTC()
+	t.Status, t.Finished, t.RetryAt = TaskFailed, &finished, nil
+	var public apierr.Public
+	if errors.As(cause, &public) {
+		t.setError(cause.Error(), public.Summary(), public.Code())
+	} else {
+		t.setError(cause.Error(), "", "")
+	}
 }
 
 // StopTask requests cancellation; the runner ends the group and records stopped.
@@ -2515,11 +2736,38 @@ func taskProcessAlive(pid int) bool {
 	return !processExited(pid)
 }
 
-func taskStartupAge(t TaskMeta) time.Duration {
+func taskStartupTime(t TaskMeta) time.Time {
 	if t.Dispatched != nil {
-		return time.Since(*t.Dispatched)
+		return *t.Dispatched
 	}
-	return time.Since(t.Created)
+	return t.Created
+}
+
+// Each attempt has its own grace period. PIDs alone can be reused.
+func sameTaskOwner(a, b *TaskMeta) bool {
+	return a.Attempts == b.Attempts &&
+		a.RunnerPID == b.RunnerPID && a.RunnerStart == b.RunnerStart &&
+		a.ProcessOwnerPID == b.ProcessOwnerPID && a.ProcessOwnerStart == b.ProcessOwnerStart &&
+		a.PID == b.PID && a.ProcessStart == b.ProcessStart
+}
+
+// Share the first observation between short waits. The observation lives
+// only in the on-disk record and expires on the next ordinary task write.
+func taskMissingSince(ctx context.Context, observed TaskMeta) (time.Time, error) {
+	var since time.Time
+	err := withTaskLockContext(ctx, observed.ID, func() error {
+		current, err := ReadTaskReadOnly(observed.ID)
+		if err != nil || current.Ended() || !sameTaskOwner(&observed, &current) || taskOwnerAlive(current) {
+			return err
+		}
+		if !current.missingSince.IsZero() {
+			since = current.missingSince
+			return nil
+		}
+		since = time.Now().UTC()
+		return writeTaskWithObservation(current, since)
+	})
+	return since, err
 }
 
 // Recheck under the lock before converging a lost runner, leaving a short
@@ -2538,9 +2786,9 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 		*missingSince = time.Time{}
 		return t, nil
 	}
-	if t.Status == TaskStarting && t.RetryAt == nil && taskStartupAge(t) > StartTimeout {
+	if t.Status == TaskStarting && t.RetryAt == nil && time.Since(taskStartupTime(t)) > StartTimeout {
 		return updateTaskContext(ctx, t.ID, func(t *TaskMeta) bool {
-			if t.Status != TaskStarting || t.RetryAt != nil || taskStartupAge(*t) <= StartTimeout {
+			if t.Status != TaskStarting || t.RetryAt != nil || time.Since(taskStartupTime(*t)) <= StartTimeout {
 				return false
 			}
 			finished := time.Now().UTC()
@@ -2548,6 +2796,12 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 			t.setError(fmt.Sprintf("CLI 在 %d 秒内没有启动", int(StartTimeout.Seconds())), "", "cli_start_timeout")
 			return true
 		})
+	}
+	// A creator writes starting before it publishes the runner. Only the
+	// startup deadline above can conclude that it never launched.
+	if t.Status == TaskStarting && t.RunnerPID <= 0 && t.RetryAt == nil {
+		*missingSince = time.Time{}
+		return t, nil
 	}
 	if taskOwnerAlive(t) {
 		*missingSince = time.Time{}
@@ -2557,19 +2811,27 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 		return t, nil
 	}
 	if missingSince.IsZero() {
-		*missingSince = time.Now()
+		*missingSince = t.missingSince
+		if missingSince.IsZero() {
+			since, err := taskMissingSince(ctx, t)
+			if err != nil || since.IsZero() {
+				return t, err
+			}
+			*missingSince = since
+		}
 	}
 	if time.Since(*missingSince) < taskMissingGrace {
 		return t, nil
 	}
 	// Detached members may outlive both original PIDs. Observe and report them
 	// before publishing a terminal state; birth scope alone cannot authorize a kill.
+	observed := t
 	t, pending, err := cleanupOrphanTaskContext(ctx, t)
 	if err != nil || pending {
 		return t, err
 	}
 	return updateTaskContext(ctx, t.ID, func(t *TaskMeta) bool {
-		if t.Ended() || taskOwnerAlive(*t) {
+		if t.Ended() || !sameTaskOwner(t, &observed) || taskOwnerAlive(*t) {
 			*missingSince = time.Time{}
 			return false
 		}
@@ -2584,7 +2846,7 @@ func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Ti
 		if t.StopRequested {
 			status, message, summary, code = TaskCancelled, "", "", "" // the stop did what was asked
 		}
-		t.Status, t.Finished = status, &finished
+		t.Status, t.Finished, t.RetryAt = status, &finished, nil
 		t.setError(message, summary, code)
 		return true
 	})
@@ -2618,6 +2880,21 @@ func RereadSettledCheck(t TaskMeta) (TaskMeta, error) {
 
 // ErrWaitTimeout is returned by WaitTasks when tasks are still running.
 var ErrWaitTimeout = errors.New("tasks still running")
+
+const taskWaitPoll = 100 * time.Millisecond
+
+// A waiter's observation deadline covers the whole call. Its earlier poll
+// time bounds only contended locks, so a full admission sample can finish.
+type taskWaitContext struct {
+	context.Context
+	nextPoll time.Time
+}
+
+var errWaitPoll = errors.New("task lock still held at next poll")
+
+func waitInterrupted(ctx context.Context, err error) bool {
+	return errors.Is(err, errWaitPoll) || ctx.Err() != nil && errors.Is(err, ctx.Err())
+}
 
 // WaitTasks blocks until every task ends, or until timeout passes (0 waits
 // forever) with ErrWaitTimeout. It returns the tasks in the order given.
@@ -2655,8 +2932,8 @@ func TaskExecutionReady(t TaskMeta, processOnly bool) bool {
 }
 
 func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen bool) ([]TaskMeta, error) {
-	deadline := time.Now().Add(timeout)
 	ctx := context.Background()
+	deadline := time.Now().Add(timeout)
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline)
@@ -2667,70 +2944,82 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		read, isReady = readExecutionForWait, TaskExecutionReady
 	}
 	var drained time.Time
-	missing := make([]time.Time, len(ids))
+	var rereadOnly bool
 	tasks := make([]TaskMeta, len(ids))
 	for {
-		ended, queued, attention, ready := true, false, false, false
+		// A peer may have finished while a later refresh or drain was
+		// blocked. At expiry take one last snapshot without queue work.
+		now := time.Now()
+		final := timeout > 0 && !now.Before(deadline)
+		refresh := !frozen && !final && !rereadOnly
+		rereadOnly = false
+		scan := taskWaitContext{Context: ctx, nextPoll: now.Add(taskWaitPoll)}
+		pending, queued, wake := false, false, false
 		for i, id := range ids {
 			t, busy, err := read(id, processOnly)
+			if err == nil && refresh && !t.Ended() && t.Status != TaskQueued {
+				var missing time.Time
+				t, err = reconcileTaskContext(scan, t, &missing)
+				// A writer may have handed off the execution or still be
+				// settling it. Reapply both checks after a lock wait.
+				if waitInterrupted(scan, err) || err == nil && t.Ended() {
+					t, busy, err = read(id, processOnly)
+				}
+			}
 			if err != nil {
 				return tasks, err
 			}
-			if busy {
-				t.waitBusy = true
-				tasks[i], ended = t, false
-				continue
-			}
-			if !frozen {
-				// A writer must not hold an observer past its deadline. On
-				// expiry, reread what it published before classifying readiness.
-				next, err := reconcileTaskContext(ctx, t, &missing[i])
-				if err == nil {
-					t = next
-				} else if ctx.Err() != context.DeadlineExceeded || !errors.Is(err, ctx.Err()) {
-					return tasks, err
-				} else {
-					t, busy, err = read(id, processOnly)
-					if err != nil {
-						return tasks, err
-					}
-					if busy {
-						t.waitBusy = true
-						tasks[i], ended = t, false
-						continue
-					}
-				}
+			if !frozen && !busy {
 				if t, err = RereadSettledCheck(t); err != nil {
 					return tasks, err
 				}
 			}
+			t.waitBusy = busy
 			tasks[i] = t
-			if !frozen && autoWaiting(t) || !processOnly && (checkPending(t) || guardPending(t)) {
-				// Its runner is about to continue it, or still runs the
-				// Argo check whose result the waiter reads: still running.
-				ended = false
-				continue
-			}
-			ended = ended && t.Ended()
 			queued = queued || t.Status == TaskQueued
-			if !processOnly && t.Outcome != OutcomeRunning && t.Outcome != OutcomeReportedDone {
-				attention = true
+			if !isReady(t, processOnly) {
+				pending = true
+			} else if !wake && (any || !processOnly && t.Outcome != OutcomeRunning && t.Outcome != OutcomeReportedDone) {
+				wake = true
+				// Finish uncontended work, but don't hold a ready peer
+				// through another writer, slow cleanup or a cold sample.
+				if refresh {
+					var cancel context.CancelFunc
+					scan.Context, cancel = context.WithDeadline(ctx, scan.nextPoll)
+					defer cancel()
+					scan.nextPoll = now
+				}
 			}
-			ready = ready || isReady(t, processOnly)
 		}
-		if !frozen && queued && ctx.Err() == nil && time.Since(drained) >= 2*time.Second {
-			drained = time.Now()
-			if err := DrainQueue(); err != nil {
+		if !final && ctx.Err() != nil {
+			continue
+		}
+		if refresh && queued && scan.Err() == nil && time.Since(drained) >= 2*time.Second {
+			didDrain, err := tryDrainQueue(scan)
+			if err != nil {
 				return tasks, err
 			}
+			if didDrain {
+				drained = time.Now()
+			}
+			if didDrain || wake {
+				// Even a partial drain can publish a cancellation or block
+				// that outranks a ready peer. Recheck without more lock waits.
+				rereadOnly = wake
+				continue
+			}
 		}
-		if ended || attention || any && ready {
+		if !pending || wake {
 			return tasks, nil
 		}
-		if timeout > 0 && time.Now().After(deadline) {
+		if final {
 			return tasks, ErrWaitTimeout
 		}
-		time.Sleep(100 * time.Millisecond)
+		delay := time.Until(scan.nextPoll)
+		if timeout > 0 {
+			delay = min(delay, time.Until(deadline))
+		}
+		time.Sleep(delay)
 	}
 }
 
@@ -2741,13 +3030,18 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 // process-only waiter does not wait for a running check.
 func readForWait(id string, processOnly bool) (TaskMeta, bool, error) {
 	t, err := followAutoContinue(id)
-	if err != nil || !t.Ended() {
-		return t, false, err
+	for err == nil && t.Ended() {
+		if runnerSettling(t, processOnly) || t.ID != id && chainRunnerBusy(id, t.ID) {
+			return t, true, nil
+		}
+		// The releasing runner may have published a successor between
+		// our first read and the probe. Its runner has its own lock.
+		checked := t.ID
+		t, err = followAutoContinue(id)
+		if t.ID == checked {
+			break
+		}
 	}
-	if runnerSettling(t, processOnly) || t.ID != id && chainRunnerBusy(id, t.ID) {
-		return t, true, nil
-	}
-	t, err = followAutoContinue(id)
 	return t, false, err
 }
 
@@ -2799,22 +3093,11 @@ func RefreshTaskContext(ctx context.Context, id string) (t TaskMeta, err error) 
 	if err != nil {
 		return t, err
 	}
-	since := time.Now().Add(-time.Hour)
-	if t.Status == TaskStarting && t.RetryAt == nil && taskStartupAge(t) <= StartTimeout {
-		// No runner recorded yet: the creator writes the task before it
-		// publishes the runner, so only StartTimeout can say it never started.
-		if t.RunnerPID <= 0 || taskOwnerAlive(t) {
-			return t, nil
-		}
-		// A recorded runner that already exited cannot start the CLI. Apply
-		// the same missing grace as the wait loops instead of waiting for
-		// StartTimeout; a task dispatched less than the grace ago is still
-		// allowed to settle. After the grace, reconcileTask marks it crashed
-		// (or cancelled when a stop was requested).
-		if taskStartupAge(t) < taskMissingGrace {
-			return t, nil
-		}
-		since = time.Now().Add(-taskMissingGrace)
+	// A one-shot refresh converges a lost worker immediately. During
+	// startup it allows the recorded runner its grace from dispatch.
+	since := time.Now().Add(-taskMissingGrace)
+	if t.Status == TaskStarting && t.RetryAt == nil {
+		since = taskStartupTime(t)
 	}
 	return reconcileTaskContext(ctx, t, &since)
 }
@@ -2822,12 +3105,14 @@ func RefreshTaskContext(ctx context.Context, id string) (t TaskMeta, err error) 
 // resolveCommand finds a CLI on PATH, then in ~/.local/bin, where the
 // wrappers live but which agents' non-login shells often leave off PATH.
 func resolveCommand(name string) (string, error) {
-	if path, err := exec.LookPath(name); err == nil {
+	if strings.Contains(name, "/") {
+		return exec.LookPath(name)
+	}
+	if path := ExecutableInPath(name, os.Getenv("PATH"), ""); path != "" {
 		return path, nil
 	}
-	if home, err := os.UserHomeDir(); err == nil && !strings.Contains(name, "/") {
-		path := filepath.Join(home, ".local", "bin", name)
-		if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
+	if home, err := os.UserHomeDir(); err == nil {
+		if path, err := exec.LookPath(home + "/.local/bin/" + name); err == nil {
 			return path, nil
 		}
 	}

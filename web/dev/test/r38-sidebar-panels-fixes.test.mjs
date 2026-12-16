@@ -1,3 +1,4 @@
+import * as taskModel from '../../js/bgtasks-model.js';
 // Regression tests for R38 Slice W2 bugs:
 // #28 VS Code iframe retirement on host removal / workspace deletion + visibilitychange online guard
 // #47 Team task search / report search morph input keying + toolbar { hold: 'none' }
@@ -412,237 +413,6 @@ test('R13: hasLiveRemoteFrame stops renew() and visibilitychange from re-arming 
 
 // ---------- Bug #47: Team search input keying & toolbar { hold: 'none' } ----------
 
-test('#47: toggling Team task search and report search unmounts dirty input immediately even during active pointer press', async () => {
-  // Minimal browser-faithful DOM with HTML input dirty-value-flag semantics and pointerdown press tracking.
-  class DirtyNode {
-    contains(n) { for (let p = n; p; p = p.parentNode) if (p === this) return true; return false; }
-    remove() {
-      if (!this.parentNode) return;
-      const i = this.parentNode.childNodes.indexOf(this);
-      if (i >= 0) this.parentNode.childNodes.splice(i, 1);
-      this.parentNode = this.parentElement = null;
-    }
-  }
-  class DirtyText extends DirtyNode {
-    constructor(v) { super(); this.nodeType = 3; this.nodeName = '#text'; this.nodeValue = String(v); this.parentNode = this.parentElement = null; }
-    get textContent() { return this.nodeValue; }
-    set textContent(v) { this.nodeValue = String(v); }
-  }
-  const dataAttr = (k) => 'data-' + k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
-  const dataKey = (a) => a.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-  class DirtyEl extends DirtyNode {
-    constructor(tag) {
-      super();
-      this.nodeType = 1;
-      this.tagName = this.nodeName = tag.toUpperCase();
-      this.attrs = {};
-      this.childNodes = [];
-      this.events = {};
-      this.parentNode = this.parentElement = null;
-      this.isConnected = true;
-      this.scrollTop = 0;
-      this.scrollLeft = 0;
-      this.style = { setProperty(k, v) { this[k] = v; } };
-      this._dirtyValue = false;
-      this._value = '';
-      this.data = {};
-      this.dataset = new Proxy(this.data, {
-        set: (o, k, v) => { o[k] = String(v); this.attrs[dataAttr(k)] = String(v); return true; },
-        deleteProperty: (o, k) => { delete o[k]; delete this.attrs[dataAttr(k)]; return true; },
-      });
-      this.className = '';
-      this.classList = {
-        values: new Set(),
-        add: (...ns) => { for (const n of ns) this.classList.values.add(n); this.className = [...this.classList.values].join(' '); this.attrs.class = this.className; },
-        contains: (n) => this.classList.values.has(n),
-        toggle: (n, f) => { if (f ?? !this.classList.values.has(n)) this.classList.values.add(n); else this.classList.values.delete(n); this.className = [...this.classList.values].join(' '); this.attrs.class = this.className; },
-      };
-    }
-    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
-    get value() { return this._value; }
-    set value(v) { this._dirtyValue = true; this._value = String(v); }
-    get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, localName: name, namespaceURI: null, value })); }
-    setAttribute(k, v) {
-      this.attrs[k] = String(v);
-      // Real HTML spec: setting the `value` content attribute does NOT update `.value` once dirty!
-      if (k === 'value' && this.tagName === 'INPUT' && !this._dirtyValue) this._value = String(v);
-      if (k.startsWith('data-')) this.data[dataKey(k)] = String(v);
-      if (k === 'class') { this.className = String(v); this.classList.values = new Set(this.className.split(/\s+/).filter(Boolean)); }
-    }
-    setAttributeNS(_ns, k, v) { this.setAttribute(k, v); }
-    getAttribute(k) { return this.attrs[k] ?? null; }
-    getAttributeNS(_ns, k) { return this.getAttribute(k); }
-    hasAttributeNS(_ns, k) { return this.getAttribute(k) !== null; }
-    removeAttribute(k) { delete this.attrs[k]; if (k.startsWith('data-')) delete this.data[dataKey(k)]; }
-    removeAttributeNS(_ns, k) { this.removeAttribute(k); }
-    append(...kids) { for (const k of kids) this.insertBefore(k instanceof DirtyNode ? k : new DirtyText(k), null); }
-    replaceChildren(...kids) { for (const c of this.childNodes) c.parentNode = c.parentElement = null; this.childNodes = []; this.append(...kids); }
-    insertBefore(node, ref) {
-      if (node.parentNode) node.remove();
-      node.parentNode = node.parentElement = this;
-      const i = ref ? this.childNodes.indexOf(ref) : -1;
-      if (i < 0) this.childNodes.push(node); else this.childNodes.splice(i, 0, node);
-      return node;
-    }
-    addEventListener(t, fn) { (this.events[t] ||= []).push(fn); }
-    matches(sel) {
-      return sel.split(',').some((s) => {
-        s = s.trim();
-        if (s.startsWith('.')) return this.classList.contains(s.slice(1));
-        const dm = s.match(/^\[data-([a-z-]+)="([^"]*)"\]$/);
-        if (dm) return this.dataset[dataKey('data-' + dm[1])] === dm[2];
-        return this.tagName === s.toUpperCase();
-      });
-    }
-    querySelectorAll(sel) {
-      const walk = (n) => [n, ...(n.childNodes || []).flatMap(walk)];
-      return walk(this).slice(1).filter((n) => n instanceof DirtyEl && n.matches(sel));
-    }
-    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-    focus() { doc.activeElement = this; }
-    scrollIntoView() {}
-    click() {
-      for (const fn of docEvents.get('click') || []) fn({ target: this, button: 0 });
-      for (const fn of this.events.click || []) fn({ target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} });
-    }
-    set innerHTML(v) { this._raw = v; this.replaceChildren(); }
-    set textContent(v) { this.replaceChildren(new DirtyText(v)); }
-    get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
-  }
-  const docEvents = new Map();
-  const doc = {
-    activeElement: null,
-    createElement: (tag) => new DirtyEl(tag),
-    createElementNS: (_ns, tag) => new DirtyEl(tag),
-    createTextNode: (t) => new DirtyText(t),
-    addEventListener: (t, fn) => {
-      let list = docEvents.get(t);
-      if (!list) { list = []; docEvents.set(t, list); }
-      list.push(fn);
-    },
-  };
-  const ctx = vm.createContext({
-    document: doc,
-    window: { addEventListener() {} },
-    navigator: { platform: 'Linux' },
-    Node: DirtyNode,
-    Element: DirtyEl,
-    CSS: { escape: (s) => s },
-    console, setTimeout, clearTimeout, AbortController,
-    performance: { now: () => 0 },
-  });
-  const base = fileURLToPath(new URL('../../js', import.meta.url));
-  const cache = new Map();
-  const synth = (spec, exports) => new vm.SyntheticModule(Object.keys(exports), function () {
-    for (const [k, v] of Object.entries(exports)) this.setExport(k, v);
-  }, { context: ctx, identifier: spec });
-  const stubs = {
-    './api.js': { apiFor: () => ({ teamReportSearch: async () => ({ workspace: 'w1', run: 'lead', query: '', history: false, rows: [], total: 0 }) }) },
-    './host-client.js': { activeHostID: () => 'host-a', workspaceKey: (h, w) => `${h}:${w}`, hostOf: () => 'host-a', isHostID: () => true },
-    './page-state.js': { hydratePageState: noop, mirrorWrite: noop },
-    './clipboard.js': { copyText: async () => {} },
-    './state.js': { app: { wsId: 'w1', ws: { id: 'w1', roots: [] }, ui: { ctx: 'root:/r' } } },
-    './images.js': { previewArtifact: async () => {} },
-    './ui.js': { toastError: noop, toast: noop },
-    './perf.js': { count: noop },
-    './caps.js': { hasCap: () => false, CAP: { editor: 'editor' } },
-  };
-  const resolveMod = (spec, ref) => {
-    if (stubs[spec]) {
-      if (!cache.has(spec)) cache.set(spec, synth(spec, stubs[spec]));
-      return cache.get(spec);
-    }
-    const file = resolve(ref ? resolve(new URL(ref).pathname, '..') : base, spec);
-    const id = pathToFileURL(file).href;
-    if (cache.has(id)) return cache.get(id);
-    const mod = new vm.SourceTextModule(fs.readFileSync(file, 'utf8'), { context: ctx, identifier: id });
-    cache.set(id, mod);
-    return mod;
-  };
-  const load = async (spec) => {
-    const mod = resolveMod(spec, null);
-    if (mod.status === 'unlinked') await mod.link((s, r) => resolveMod(s, r.identifier));
-    if (mod.status === 'linked') await mod.evaluate();
-    return mod.namespace;
-  };
-
-  const wsMod = await load('./team-workspace.js');
-  const rsMod = await load('./team-report-search.js');
-
-  const pane = {
-    run: 'lead',
-    disposed: false,
-    teamQuery: '',
-    teamStateFilter: 'all',
-    teamViewMode: 'tree',
-    teamLayout: 'list',
-    teamCollapsed: new Set(),
-    teamModelCollapsed: new Set(),
-    teamHistoryOpen: false,
-    teamReportSearch: null,
-    teamSearchComposing: false,
-    selected: null,
-    body: doc.createElement('div'),
-    agent: { run: 'lead', title: 'Lead', state: 'working', context: 'root:/r' },
-    back() {},
-    openMember() {},
-    renderSummary() {
-      const wrap = doc.createElement('div');
-      wsMod.renderTeamWorkspace(pane, wrap, {
-        name: 'Lead',
-        renderLead: () => doc.createElement('div'),
-        renderMember: () => doc.createElement('div'),
-        fileContext: () => 'root:/r',
-        createReportSearch: () => new rsMod.TeamReportSearch(pane),
-      });
-      const next = wrap.children[0];
-      if (!pane.body.children.length) {
-        pane.body.append(next);
-      } else {
-        wsMod.reconcileTeamWorkspace(pane.body.children[0], next);
-      }
-    },
-  };
-  pane.renderSummary();
-
-  // 1. User types "auth" into task search (sets dirty value flag on <input>).
-  const taskInput = pane.body.querySelector('[data-key="team-search"]');
-  assert.equal(taskInput._key, 'team-search');
-  taskInput.value = 'auth';
-  for (const fn of taskInput.events.input || []) fn({ currentTarget: taskInput });
-  assert.equal(pane.teamQuery, 'auth');
-  // Re-rendering in the same mode keeps the exact same <input> DOM element (IME/focus safe).
-  pane.renderSummary();
-  assert.equal(pane.body.querySelector('[data-key="team-search"]'), taskInput, 'same-mode render preserves input node');
-
-  // 2. User mouse-clicks 「汇报与文件」 (pointerdown sets util.js `press` before click runs).
-  const toggleBtn = pane.body.querySelector('[data-key="team-report-mode"]');
-  for (const fn of docEvents.get('pointerdown') || []) fn({ button: 0, target: toggleBtn });
-  toggleBtn.click();
-
-  const reportInput = pane.body.querySelector('[data-key="team-report-query"]');
-  assert.ok(reportInput, 'report search input mounted immediately during mouse click (not deferred by press hold)');
-  assert.notEqual(reportInput, taskInput, 'dirty task input unmounted instead of reused');
-  assert.equal(reportInput._key, 'team-report-query');
-  assert.equal(reportInput.getAttribute('inert'), null, 'no transient inert shell');
-  assert.equal(reportInput.value, '', 'report search input starts clean, not stuck with "auth"');
-  assert.equal(doc.activeElement, reportInput, 'report search input receives focus immediately');
-
-  // 3. User types "foo" in report search and presses Escape -> returns to task search with "auth", never "foo".
-  reportInput.value = 'foo';
-  for (const fn of reportInput.events.input || []) fn({ currentTarget: reportInput });
-  assert.equal(pane.teamReportSearch.query, 'foo');
-  for (const fn of reportInput.events.keydown || []) fn({ key: 'Escape', preventDefault() {} });
-
-  const restoredTaskInput = pane.body.querySelector('[data-key="team-search"]');
-  assert.ok(restoredTaskInput);
-  assert.notEqual(restoredTaskInput, reportInput);
-  assert.equal(restoredTaskInput.value, 'auth', 'task search shows p.teamQuery, never leaked report query "foo"');
-  assert.equal(doc.activeElement, restoredTaskInput);
-});
-
-// ---------- Bug #48: W8 sidebar groups cache invalidation on pressSelect ----------
-
 test('#48: pressSelect invalidates W8 groups cache for remote host rows and cross-project child workspaces', () => {
   const dom = createDOM();
   const counts = {};
@@ -713,7 +483,6 @@ test('#48: pressSelect invalidates W8 groups cache for remote host rows and cros
     ],
     catalogOf: (id) => (id === 'host-remote' ? remoteCatalog : null),
     catalogIssue: () => null, authFailed: () => false, stateText: () => '', ageText: () => '',
-    ambiguousProjectNames: () => new Set(),
     workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
     askText, unmanagedAgents, captureFocusTarget, findFocusTarget, createImeGuard, bindImeGuard,
@@ -729,7 +498,7 @@ test('#48: pressSelect invalidates W8 groups cache for remote host rows and cros
     opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (s) => s,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop, unseenIn: () => [], markSeen: async () => 0,
@@ -842,7 +611,7 @@ test('R14: unpress() invalidates row/card/group W8 caches and reconciles via ren
     stampHost: (r) => r,
     hostViews: () => [{ id: 'host-local', name: 'Local', kind: 'local', online: true }],
     catalogOf: () => null, catalogIssue: () => null, authFailed: () => false,
-    stateText: () => '', ageText: () => '', ambiguousProjectNames: () => new Set(),
+    stateText: () => '', ageText: () => '',
     workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
     askText, unmanagedAgents, captureFocusTarget, findFocusTarget, createImeGuard, bindImeGuard,
@@ -860,7 +629,7 @@ test('R14: unpress() invalidates row/card/group W8 caches and reconciles via ren
     opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
     hasDetails, detailsText, workspaceStatusMark: noop, workspaceStatusLabel: (s) => s,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], bgTasksOpen: () => false, ...taskModel, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
     apiFor: () => ({ allTerminals: async () => [] }),
     openFocusPicker: noop, unseenIn: () => [], markSeen: async () => 0,
@@ -1179,17 +948,18 @@ test('#51 / R09: setCodeFocus preserves/restores rightPanel, clears codeFocused 
       show: () => codeFixture.code.show(),
       focus: () => { codeFocusCalls++; return true; },
     },
-    mainEl: el(),
+    mainEl: Object.assign(el(), { dataset: {} }),
     sideEl: el(),
     codeEl: el(),
     fileEl: el(),
+    openEditor: el(),
     filesPane: el(),
     historyPane: el(),
     sashFiles: el(),
     sashLeft: el(),
     sashCode: el(),
-    fileTab: el(),
-    historyTab: el(),
+    delegatesPane: el(),
+    panelTabs: ['files', 'history', 'delegates'].map(panel => Object.assign(el(), { dataset: { panel } })),
     document: { body: el(), activeElement: null },
     requestAnimationFrame: (fn) => { fn(); return 1; },
     setTimeout: (fn) => { fn(); return 1; },

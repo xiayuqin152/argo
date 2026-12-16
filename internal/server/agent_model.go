@@ -1,15 +1,17 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
-	"loom/internal/apierr"
 	"loom/internal/ptyd"
 )
 
@@ -20,12 +22,7 @@ var modelSwitchWait = 30 * time.Second
 
 // modelSwitchScreen reads the terminal's live screen while waiting for a Claude
 // Code `/model <id>` switch to complete; replaceable in tests.
-var modelSwitchScreen = func(s *Server, id string) (ptyd.Screen, error) {
-	if s == nil || s.PTY == nil {
-		return ptyd.Screen{}, errors.New("no pty")
-	}
-	return s.PTY.Screen(id)
-}
+var modelSwitchScreen = (*ptyd.Client).ScreenContext
 
 // modelSwitch is the answer of POST /api/agents/{run}/model and
 // POST /api/terminals/{id}/model.
@@ -35,6 +32,88 @@ type modelSwitch struct {
 	Message  string        `json:"message,omitempty"` // Claude Code's own output, or why nothing happened
 	Resume   *resumeResult `json:"resume,omitempty"`
 }
+
+// A /model command can span several screen reads and a slow API call.
+// The same CLI can select another copy of the ID in the meantime. A new
+// Claude session may create its first transcript while running the command.
+type modelSwitchTarget struct {
+	origin       terminalAgentIdentity
+	launch, path string
+	record       *fileStamp
+	submittedAt  time.Time
+}
+
+func newModelSwitchTarget(origin terminalAgentIdentity, launch, path string) modelSwitchTarget {
+	path = providers.SessionDir(path)
+	st := statStamp(path)
+	return modelSwitchTarget{origin: origin, launch: launch, path: path, record: &st}
+}
+
+func (t modelSwitchTarget) matchesRecord(path string) bool {
+	if t.path == "" || t.path != providers.SessionDir(path) {
+		return false
+	}
+	st := statStamp(path)
+	if !t.record.ok {
+		if !st.ok {
+			_, err := os.Stat(path)
+			return errors.Is(err, os.ErrNotExist)
+		}
+		// All phases share the first file observed, even if it was empty.
+		*t.record = st
+	}
+	return st.ok && st.mode.IsRegular() && t.record.transcriptID() == st.transcriptID()
+}
+
+func (t modelSwitchTarget) matchesRun(m model.Manifest) bool {
+	origin, binding := managedBinding(m)
+	return m.LaunchID == t.launch && t.origin.Matches(origin) && t.matchesRecord(providers.RunTranscriptFor(m, binding))
+}
+
+func (t modelSwitchTarget) matchesCurrentRun() bool {
+	m, err := store.Manifest(t.origin.Run)
+	return err == nil && t.matchesRun(m)
+}
+
+// For writes, check the screen after the input handshake and rebind in
+// case the session changed during that read. Receipts need no screen.
+func (s *Server) verifyModelSource(ctx context.Context, info ptyd.Info, t modelSwitchTarget, checkScreen func() error) error {
+	if !info.Alive {
+		return errWakeClosed
+	}
+	if checkScreen != nil {
+		if err := checkScreen(); err != nil {
+			return err
+		}
+	}
+	a := agentOf(info)
+	if run := t.origin.Run; run != "" {
+		if a == nil || a.Run != run || a.Launch != t.launch || !t.matchesCurrentRun() {
+			return errWakeOrigin
+		}
+		return nil
+	}
+	if a != nil {
+		return errWakeOrigin
+	}
+	_, _, _, ms, ok := s.bindUnmanagedSessionContext(ctx, info, false)
+	if !ok || !t.origin.Matches(ms.Identity()) {
+		return errWakeOrigin
+	}
+	// A manual foreground scan can outlast the prompt. Finish all process
+	// discovery before the last screen read, then check the PID and file.
+	if checkScreen != nil {
+		if err := checkScreen(); err != nil {
+			return err
+		}
+	}
+	if providers.ProcessStart(ms.PID) != ms.ProcessStart || !t.matchesRecord(ms.Transcript) {
+		return errWakeOrigin
+	}
+	return nil
+}
+
+const modelSwitchMoved = "原聊天会话已变化，请在终端确认模型切换结果"
 
 func validateSwitchModelID(raw string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -77,24 +156,27 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		fail(w, invalid("无效的会话身份"))
 		return
 	}
-	e, err := s.agents.entry(run)
+	ctx := r.Context()
+	m, err := s.agents.manifestContext(ctx, run)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		agentFail(w, err)
 		return
 	}
-	e.mu.Lock()
-	m := e.manifest
-	e.mu.Unlock()
 	if m.Profile.Engine != "claude" {
 		fail(w, invalid("这个 CLI 的 /model 不带模型名，请用「打开 /model」在终端里选"))
 		return
 	}
-	if target != nil && (target.Run != run || !target.Matches(managedOrigin(m))) {
+	origin, binding := managedBinding(m)
+	if target != nil && (target.Run != run || !target.Matches(origin)) {
 		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeOrigin), "session_changed"))
 		return
 	}
-	since := time.Now().Add(-time.Millisecond) // the transcript stamps milliseconds
-	deliverRes, err := s.Deliver(run, "/model "+id, DeliverOptions{
+	command := newModelSwitchTarget(origin, m.LaunchID, providers.RunTranscriptFor(m, binding))
+	deliverRes, err := s.deliverContext(ctx, run, "/model "+id, DeliverOptions{
+		modelSwitch:   &command,
 		Submit:        true,
 		Source:        "model",
 		When:          "now",
@@ -104,6 +186,14 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		CheckDraft:    true,
 		KeepHold:      true,
 	})
+	if ctx.Err() != nil {
+		if deliverRes.Pasted {
+			writeError(w, http.StatusConflict, errors.New("请求已取消，/model 已粘贴，没有按回车。请在终端核对后手动发送，或清空输入框后撤回排队记录"))
+		} else if deliverRes.Item != nil && deliverRes.Item.DeliveryUnknown != "" {
+			writeError(w, http.StatusConflict, errors.New(deliverRes.Note))
+		}
+		return
+	}
 	if err != nil {
 		queueFail(w, err)
 		return
@@ -116,15 +206,8 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, modelSwitch{Message: msg})
 		return
 	}
-	var termID string
-	if info, terr := s.agentViewTerminal(run); terr == nil && info.Alive {
-		termID = info.ID
-	}
-	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
-		return providers.ClaudeLocalCommandAfter(m, since)
-	}, func(allowConfirm bool) (string, bool) {
-		return s.confirmClaudeModelSwitch(termID, run, target, allowConfirm)
-	})
+	command.submittedAt = deliverRes.submittedAt
+	out, ok, cancelled := s.waitModelSwitch(r, deliverRes.terminalID, command)
 	if cancelled {
 		return
 	}
@@ -145,6 +228,9 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
+		if !command.matchesRun(cur) {
+			return errWakeOrigin
+		}
 		updated, err := providers.WithModel(cur.Profile, id)
 		if err != nil {
 			return err
@@ -152,11 +238,18 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		cur.Profile = updated
 		return store.Write(run, "manifest.json", cur)
 	}); err != nil {
+		if errors.Is(err, errWakeOrigin) {
+			writeJSON(w, http.StatusOK, modelSwitch{Message: modelSwitchMoved})
+			return
+		}
 		log.Printf("agent %s: sync model selection: %v", run, err)
 	}
 	s.agents.publish(agentEvent{Run: run, WS: m.WorkspaceID})
 	if !wantResume {
 		writeJSON(w, http.StatusOK, modelSwitch{Switched: true, Model: id, Message: out})
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	res, err := s.claimResume(run, resumeClaim{})
@@ -165,6 +258,34 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, modelSwitch{Switched: true, Model: id, Message: out, Resume: &res})
+}
+
+// A local command finishes without an assistant turn. Leave newer input
+// alone when a slow command's output arrives after another submission.
+func (h *queueHub) ackCommand(command modelSwitchTarget) error {
+	run := command.origin.Run
+	q, err := h.get(run)
+	if err != nil {
+		return err
+	}
+	defer h.release(run, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.doc.SubmittedAt.Equal(command.submittedAt) {
+		return nil
+	}
+	// The binding can change while waiting for the queue writer.
+	if !command.matchesCurrentRun() {
+		return errWakeOrigin
+	}
+	before := q.doc
+	q.doc.SubmittedAt, q.doc.SubmittedInput = time.Time{}, nil
+	if err := q.writeOrdinaryDoc(run); err != nil {
+		q.doc = before
+		return err
+	}
+	q.invalidateSummary(run)
+	return nil
 }
 
 // terminalModel handles POST /api/terminals/{id}/model: unified in-place Claude
@@ -190,7 +311,7 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	termID := r.PathValue("id")
-	info, err := s.PTY.Get(termID)
+	info, err := s.PTY.GetContext(r.Context(), termID)
 	if err != nil {
 		fail(w, err)
 		return
@@ -217,27 +338,25 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, withCode(markNotSent(errWakeOrigin), "session_changed"))
 		return
 	}
-	since := time.Now().Add(-time.Millisecond)
+	command := newModelSwitchTarget(liveOrigin, "", transcriptPath)
 	pasted := string(bracketedPaste("/model " + id))
-	err = s.writeTerminalInput(termID, terminalInput{
+	err = s.writeTerminalInputContext(r.Context(), termID, terminalInput{
 		Data:        &pasted,
 		Submit:      true,
 		Guard:       true,
 		automatic:   true,
-		modelSwitch: true,
+		modelSwitch: &command,
 		origin:      *body.Target,
 		Target:      body.Target,
 	})
 	if err != nil {
-		writeTerminalModelInputErr(w, err)
+		writeTerminalInputErr(w, r, err)
 		return
 	}
-	out, ok, cancelled := waitClaudeModelOutput(r, func() (string, bool) {
-		return providers.ClaudeLocalCommandAfterPath(transcriptPath, since)
-	}, func(allowConfirm bool) (string, bool) {
-		return s.confirmClaudeModelSwitch(termID, "", body.Target, allowConfirm)
-	})
+	out, ok, cancelled := s.waitModelSwitch(r, termID, command)
 	if cancelled {
+		keepAttempt(w)
+		writeError(w, http.StatusConflict, errors.New("/model 已提交，切换结果尚未确认，请在终端核对"))
 		return
 	}
 	if !ok {
@@ -256,55 +375,40 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, modelSwitch{Switched: true, Model: id, Message: out})
 }
 
-func writeTerminalModelInputErr(w http.ResponseWriter, err error) {
-	var refused refusal
-	if errors.As(err, &refused) {
-		code := "guard"
-		if refused.code != "" {
-			code = refused.code
+func (s *Server) waitModelSwitch(r *http.Request, termID string, command modelSwitchTarget) (out string, ok, cancelled bool) {
+	// Claude timestamps output to the millisecond and can write it before
+	// the terminal acknowledges Enter.
+	since := command.submittedAt.Truncate(time.Millisecond).Add(-time.Nanosecond)
+	ctx := r.Context()
+	var recorded bool
+	out, ok, cancelled = waitClaudeModelOutput(r, func() (string, bool) {
+		if !command.matchesRecord(command.path) {
+			return modelSwitchMoved, true
 		}
-		if refused.dialog {
-			code = "dialog"
-			if refused.stage == errAgentWaitingEnter {
-				code = "dialog_enter"
+		text, found := providers.ClaudeLocalCommandAfterPath(command.path, since)
+		if !found {
+			return "", false
+		}
+		// Both success and rejection are receipts. A replacement file or
+		// a different foreground session cannot acknowledge this command.
+		info, err := s.PTY.GetContext(ctx, termID)
+		if err != nil || s.verifyModelSource(ctx, info, command, nil) != nil {
+			return modelSwitchMoved, true
+		}
+		recorded = true
+		return text, true
+	}, func(allowConfirm bool) (string, bool) {
+		return s.confirmClaudeModelSwitch(ctx, termID, command, allowConfirm)
+	})
+	if run := command.origin.Run; run != "" && recorded && !cancelled {
+		if err := s.queue.ackCommand(command); err != nil {
+			if errors.Is(err, errWakeOrigin) {
+				return modelSwitchMoved, true, false
 			}
+			log.Printf("agent %s: save /model receipt: %v", run, err)
 		}
-		resp := map[string]any{"error": refused.Error(), "code": code}
-		if refused.stage == errAgentWaiting {
-			resp["notSent"] = true
-		}
-		writeJSON(w, http.StatusConflict, resp)
-		return
 	}
-	var held errHeld
-	var postPaste postPasteErr
-	if errors.As(err, &held) {
-		if errors.As(err, &postPaste) {
-			writeError(w, http.StatusConflict, err)
-			return
-		}
-		apierr.WriteBody(w, http.StatusConflict, apierr.BodyOf(err), map[string]any{"notSent": true})
-		return
-	}
-	if errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) {
-		code := "session_changed"
-		if errors.Is(err, errWakeClosed) {
-			code = "terminal_exited"
-		}
-		coded := withCode(err, code)
-		if errors.As(err, &postPaste) {
-			writeError(w, http.StatusConflict, coded)
-			return
-		}
-		apierr.WriteBody(w, http.StatusConflict, apierr.BodyOf(coded), map[string]any{"notSent": true})
-		return
-	}
-	var remote *ptyd.RemoteError
-	if errors.As(err, &remote) && remote.Code() == "terminal_exited" {
-		writeError(w, http.StatusConflict, err)
-		return
-	}
-	fail(w, err)
+	return out, ok, cancelled
 }
 
 // confirmClaudeModelSwitch checks whether Claude Code opened its mid-session
@@ -313,73 +417,52 @@ func writeTerminalModelInputErr(w http.ResponseWriter, err error) {
 // under lockSubmit when allowConfirm is true. PreModelSwitch hook asks and
 // billing consent prompts are never auto-confirmed; instead they fail fast
 // with a clear message both before and after cache confirmation.
-func (s *Server) confirmClaudeModelSwitch(termID, run string, target *terminalAgentIdentity, allowConfirm bool) (blockedMsg string, confirmed bool) {
+func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, command modelSwitchTarget, allowConfirm bool) (blockedMsg string, confirmed bool) {
 	if s == nil || s.PTY == nil || termID == "" {
 		return "", false
 	}
-	sc, err := modelSwitchScreen(s, termID)
+	checkPrompt := func() error {
+		sc, err := modelSwitchScreen(s.PTY, ctx, termID)
+		if err != nil {
+			return err
+		}
+		switch providers.ClaudeModelSwitchPrompt(sc.Lines) {
+		case providers.ModelSwitchPromptHookAsk:
+			blockedMsg = "PreModelSwitch hook 需要确认，请在终端中完成模型切换"
+		case providers.ModelSwitchPromptConsent:
+			blockedMsg = "目标模型需要确认计费或额度授权，请在终端中完成确认"
+		case providers.ModelSwitchPromptConfirmCache:
+			return nil
+		}
+		return errAgentWaiting
+	}
+	if checkPrompt() != nil || !allowConfirm {
+		return blockedMsg, false
+	}
+	unlock, err := s.lockSubmitContext(ctx, termID)
 	if err != nil {
 		return "", false
 	}
-	switch providers.ClaudeModelSwitchPrompt(sc.Lines) {
-	case providers.ModelSwitchPromptHookAsk:
-		return "PreModelSwitch hook 需要确认，请在终端中完成模型切换", false
-	case providers.ModelSwitchPromptConsent:
-		return "目标模型需要确认计费或额度授权，请在终端中完成确认", false
-	case providers.ModelSwitchPromptConfirmCache:
-		if !allowConfirm {
-			return "", false
-		}
-	default:
-		return "", false
-	}
-	unlock := s.lockSubmit(termID)
 	defer unlock()
-	info, err := s.PTY.Get(termID)
+	info, err := s.PTY.GetContext(ctx, termID)
 	if err != nil || !info.Alive {
 		return "", false
 	}
-	if run != "" {
-		if a := agentOf(info); a == nil || a.Run != run {
-			return "", false
-		}
-		if target != nil {
-			cur, merr := store.Manifest(run)
-			if merr != nil || !target.Matches(managedOrigin(cur)) {
-				return "", false
-			}
-		}
-	} else if target != nil {
-		uEngine, _, _, liveOrigin, _ := chatLiveUnmanagedIdentity(s, info)
-		if uEngine != "claude" || !liveOrigin.Valid() || !target.Matches(liveOrigin) {
-			return "", false
-		}
+	check := func() error {
+		return s.verifyModelSource(ctx, info, command, checkPrompt)
 	}
-	sc, err = modelSwitchScreen(s, termID)
-	if err != nil {
-		return "", false
-	}
-	switch providers.ClaudeModelSwitchPrompt(sc.Lines) {
-	case providers.ModelSwitchPromptHookAsk:
-		return "PreModelSwitch hook 需要确认，请在终端中完成模型切换", false
-	case providers.ModelSwitchPromptConsent:
-		return "目标模型需要确认计费或额度授权，请在终端中完成确认", false
-	case providers.ModelSwitchPromptConfirmCache:
-	default:
-		return "", false
-	}
-	var writeErr error
-	if run != "" {
-		a := agentOf(info)
-		if a == nil || a.Run != run {
-			return "", false
-		}
-		writeErr = s.PTY.InputAgent(info.ID, a.Run, a.Launch, []byte("\r"), true)
+	if command.origin.Run != "" {
+		err = s.writeAgentChecked(ctx, info, []byte("\r"), true, check)
 	} else {
-		writeErr = s.PTY.InputOrigin(termID, []byte("\r"), true)
+		err = s.writeOriginChecked(ctx, termID, []byte("\r"), true, check)
 	}
-	if writeErr != nil {
-		return "", false
+	if err != nil {
+		// The dialog may be gone by the next poll. Never press Enter
+		// again if the first one could already have reached the CLI.
+		if uncertainInput(err) {
+			return "模型切换确认结果未知，请在终端核对", false
+		}
+		return blockedMsg, false
 	}
 	return "", true
 }
@@ -394,7 +477,11 @@ func waitClaudeModelOutput(r *http.Request, poll func() (string, bool), confirm 
 	}()
 	confirmed := false
 	for {
-		if out, ok := poll(); ok {
+		out, ok = poll()
+		if r.Context().Err() != nil {
+			return "", false, true
+		}
+		if ok {
 			return out, true, false
 		}
 		if confirm != nil {

@@ -281,7 +281,11 @@ func TestLaunchPermissionIsPerLaunch(t *testing.T) {
 // bypassPermissions starts in bypass mode). Codex's config.toml sandbox
 // applies when no --sandbox is passed.
 func TestLaunchPermissionReadsSettingsLayers(t *testing.T) {
-	t.Parallel()
+	if isolate(t) {
+		return
+	}
+	policy := managedClaudeSettings
+	t.Cleanup(func() { managedClaudeSettings = policy })
 	readonly, _ := AutonomyArgs("claude", AutonomyReadonly, false)
 	write := func(path, body string) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -295,16 +299,29 @@ func TestLaunchPermissionReadsSettingsLayers(t *testing.T) {
 		name   string
 		engine string
 		args   []string
-		files  map[string]string // relative to "home/" or "cwd/"
+		files  map[string]string // relative to the fixture root
 		want   string
 	}{
 		{"settings allow", "claude", []string{"--permission-mode", "dontAsk", "--settings", "s.json"}, map[string]string{"cwd/s.json": `{"permissions":{"defaultMode":"dontAsk","allow":["Edit","Write","Bash"]}}`}, "limited Edit,Write,Bash"},
 		{"bash prefixes", "claude", []string{"--permission-mode", "dontAsk", "--allowedTools", "Bash(git:*),Bash(rm:*)"}, nil, "limited Bash(git:*),Bash(rm:*)"},
 		{"user allow", "claude", []string{"--permission-mode", "dontAsk"}, map[string]string{"home/settings.json": `{"permissions":{"allow":["Bash"]}}`}, "limited Bash"},
 		{"project local allow", "claude", []string{"--permission-mode", "dontAsk"}, map[string]string{"cwd/.claude/settings.local.json": `{"permissions":{"allow":["mcp__x__write"]}}`}, "limited mcp__x__write"},
+		{"managed mode overrides readonly", "claude", readonly, map[string]string{"managed.json": `{"permissions":{"defaultMode":"bypassPermissions"}}`}, "full"},
+		{"malformed layer", "claude", readonly, map[string]string{"cwd/.claude/settings.local.json": `{"permissions":{"allow":["Edit",2]}}`}, ""},
+		{"merged grants", "claude", []string{"--permission-mode", "dontAsk"}, map[string]string{
+			"managed.json":                    `{"permissions":{"allow":["Write"]}}`,
+			"cwd/.claude/settings.local.json": `{"permissions":{"allow":["Read"]}}`,
+			"cwd/.claude/settings.json":       `{"permissions":{"allow":["MultiEdit"]}}`,
+			"home/settings.json":              `{"permissions":{"allow":["Bash"]}}`,
+		}, "limited Write,Read,MultiEdit,Bash"},
 		{"readonly level", "claude", readonly, nil, "readonly"},
 		{"space separated tools", "claude", []string{"--permission-mode", "dontAsk", "--allowedTools", "Read Bash(git log:*)"}, nil, "readonly"},
-		{"readonly level, project allows Edit", "claude", readonly, map[string]string{"cwd/.claude/settings.json": `{"permissions":{"allow":["Edit"]}}`}, "limited " + strings.Join(append(append([]string{}, claudeReadonlyTools...), "Edit"), ",")},
+		{"separate allow arguments", "claude", []string{"--permission-mode", "dontAsk", "--allowedTools", "Read", "Bash", "--model", "small"}, nil, "limited Read,Bash"},
+		{"separate deny arguments", "claude", []string{"--disallowed-tools", "Write", "Edit", "--permission-mode", "dontAsk"}, map[string]string{"home/settings.json": `{"permissions":{"allow":["Write","Edit(/dir)"]}}`}, "readonly"},
+		{"readonly switches, project allows Edit", "claude", readonly, map[string]string{"cwd/.claude/settings.json": `{"permissions":{"allow":["Edit"]}}`}, "readonly"},
+		{"legacy switches without an Edit deny", "claude", []string{"--permission-mode", "dontAsk", "--allowedTools", "Read", "--disallowedTools", "Agent,Task"}, map[string]string{"cwd/.claude/settings.json": `{"permissions":{"allow":["Edit"]}}`}, "limited Read,Edit"},
+		{"tool deny leaves other grants visible", "claude", []string{"--permission-mode", "dontAsk", "--disallowed-tools=Write,Edit"}, map[string]string{"home/settings.json": `{"permissions":{"allow":["Write(/x)","Edit","Bash","mcp__x__write"]}}`}, "limited Bash,mcp__x__write"},
+		{"a scoped deny does not forbid the entire tool", "claude", []string{"--permission-mode", "dontAsk", "--disallowedTools", "Write(/x)"}, map[string]string{"home/settings.json": `{"permissions":{"allow":["Write"]}}`}, "limited Write"},
 		{"plan with Bash allowed", "claude", []string{"--permission-mode", "plan"}, map[string]string{"home/settings.json": `{"permissions":{"allow":["Bash"]}}`}, "limited Bash"},
 		{"user bypass", "claude", []string{"--allowedTools", "Read"}, map[string]string{"home/settings.json": `{"permissions":{"defaultMode":"bypassPermissions"}}`}, "full"},
 		{"project plan over user bypass", "claude", []string{"--allowedTools", "Read"}, map[string]string{"home/settings.json": `{"permissions":{"defaultMode":"bypassPermissions"}}`, "cwd/.claude/settings.json": `{"permissions":{"defaultMode":"plan"}}`}, "readonly"},
@@ -317,6 +334,7 @@ func TestLaunchPermissionReadsSettingsLayers(t *testing.T) {
 		{"codex profile unknown", "codex", []string{"-p", "r"}, map[string]string{"home/config.toml": "sandbox_mode = \"read-only\"\n"}, "edits"},
 	} {
 		base := t.TempDir()
+		managedClaudeSettings = filepath.Join(base, "managed.json")
 		for rel, body := range c.files {
 			write(filepath.Join(base, rel), body)
 		}
@@ -331,6 +349,72 @@ func TestLaunchPermissionReadsSettingsLayers(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: %q (%+v), want %q", c.name, got, p, c.want)
 		}
+	}
+}
+
+func TestReadonlyPermissionUsesLaunchHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	clean, writable := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(writable, "settings.json"), []byte(`{"permissions":{"allow":["Write(/fixture)"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	native := filepath.Join(clean, "claude")
+	if err := os.WriteFile(native, []byte("\x7fELF native"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", writable)
+	cwd := t.TempDir()
+	child := filepath.Join(writable, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(clean, "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{Profile: model.Profile{Engine: "claude", NativeHome: clean}}
+	if got := NativeHome(m); got != clean {
+		t.Errorf("declared home = %q, want %q", got, clean)
+	}
+	m.NativeHome = writable
+	if got := NativeHome(m); got != writable {
+		t.Errorf("recorded home = %q, want %q", got, writable)
+	}
+	for _, tc := range []struct {
+		name, recorded, declared string
+		env                      []string
+		want                     string
+	}{
+		{"process", "", "", nil, PermissionLimited},
+		{"last override", "", "", []string{"CLAUDE_CONFIG_DIR=" + writable, "CLAUDE_CONFIG_DIR=" + clean}, PermissionReadonly},
+		{"cleared override", "", "", []string{"CLAUDE_CONFIG_DIR=", "HOME=" + clean}, PermissionReadonly},
+		{"no home", "", "", []string{"CLAUDE_CONFIG_DIR=", "HOME="}, ""},
+		{"profile", "", writable, []string{"CLAUDE_CONFIG_DIR=" + clean}, PermissionLimited},
+		{"clean profile", "", clean, nil, PermissionReadonly},
+		{"recorded", clean, writable, nil, PermissionReadonly},
+		{"recorded writable", writable, clean, nil, PermissionLimited},
+		{"symlink parent", "", link + "/..", nil, PermissionLimited},
+		{"missing parent", "", clean + "/missing/../.claude", nil, ""},
+		{"unresolved", "", "relative", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := model.Manifest{CWD: cwd, NativeHome: tc.recorded, Autonomy: AutonomyReadonly,
+				Profile: model.Profile{Engine: "claude", Command: "claude", Path: native, NativeHome: tc.declared}}
+			for _, resume := range []bool{false, true} {
+				m.Resume = resume
+				p := LaunchPermission(m, tc.env)
+				if p.Level != tc.want || (tc.want == PermissionLimited) != slices.Contains(p.Allowed, "Write(/fixture)") {
+					t.Errorf("resume=%t: %+v, want %s", m.Resume, p, tc.want)
+				}
+			}
+		})
+	}
+	p := model.Profile{Engine: "claude"}
+	home, _ := EffectiveHome(p, []string{"CLAUDE_CONFIG_DIR=", "HOME=" + link + "/.."})
+	if want := filepath.Join(writable, ".claude"); home != want {
+		t.Fatalf("new home = %q, want %q", home, want)
 	}
 }
 

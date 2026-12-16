@@ -1093,6 +1093,12 @@ func TestFirstObservationAfterStartIsNotResent(t *testing.T) {
 	h.s.HandleAgentState("ws1", "run1", "waiting", h.now().Add(-time.Hour))
 	// Same for a run that was already in error.
 	h.s.HandleAgentState("ws1", "run2", "error", h.now().Add(-time.Hour))
+	// Restore can replay the prompt first and the failed runtime a poll later.
+	h.s.HandleAgentState("ws1", "restored", "working", h.now().Add(-2*time.Hour))
+	h.s.HandleAgentState("ws1", "restored", "error", h.now().Add(-time.Hour))
+	if got := h.s.History("", "", 0, time.Time{}).Total; got != 0 {
+		t.Fatalf("startup snapshots queued %d notifications, want 0", got)
+	}
 	waitNone(t, f.ch, 150*time.Millisecond)
 	if got := f.count(); got != 0 {
 		t.Fatalf("startup snapshot resent %d notifications, want 0", got)
@@ -1350,15 +1356,15 @@ func TestOneCorruptTaskDoesNotStopNotifications(t *testing.T) {
 	}
 }
 
-// fakeAgentSource stands in for server.OnAgentState: it keeps the handler the
+// fakeAgentSource stands in for server.OnAgentNotification: it keeps the handler the
 // Service subscribes with, so a test can deliver the hub's snapshot.
 type fakeAgentSource struct {
 	mu      sync.Mutex
-	handler func(ws, run, state string, at time.Time)
+	handler func(ws, run, state string, at time.Time, evidence AgentStateEvidence)
 	subs    int
 }
 
-func (f *fakeAgentSource) OnAgentState(fn func(ws, run, state string, at time.Time)) func() {
+func (f *fakeAgentSource) OnAgentNotification(fn func(ws, run, state string, at time.Time, evidence AgentStateEvidence)) func() {
 	f.mu.Lock()
 	f.handler = fn
 	f.subs++
@@ -1370,7 +1376,7 @@ func (f *fakeAgentSource) deliver(ws, run, state string, at time.Time) {
 	f.mu.Lock()
 	fn := f.handler
 	f.mu.Unlock()
-	fn(ws, run, state, at)
+	fn(ws, run, state, at, AgentStateEvidence{})
 }
 
 // The Agent stream is only subscribed once a target exists. A daemon that ran

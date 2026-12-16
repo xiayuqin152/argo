@@ -431,7 +431,7 @@ func TestPruneDeadHerdrAppTerminalsOrderAndFiltering(t *testing.T) {
 		},
 	}
 
-	pruned, err := PruneDeadHerdrAppTerminals(ctx, store)
+	pruned, err := PruneDeadHerdrAppTerminals(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("PruneDeadHerdrAppTerminals: %v", err)
 	}

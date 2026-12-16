@@ -6,177 +6,328 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/testisolate"
 )
 
-func TestShellHandoffFallbackNoSyncAndPerms(t *testing.T) {
+func TestShellHandoffFallbackWithoutRunFiles(t *testing.T) {
 	if isolate(t) {
 		return
 	}
 	setupTestHome(t)
-	run := "run-handoff-nosync"
-	runDir, err := store.Dir(run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(runDir, 0700); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("LOOM_CONTEXT", "root:fixture")
+	t.Setenv("LOOM_RUN_ID", "run-1")
+	t.Setenv("LOOM_OTEL_RUN", "run-1")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "session-header")
+	t.Setenv("FIXTURE_CREDENTIAL", "kept-in-memory")
 
-	before := store.Syncs()
-	writeShellHandoffFallback(run, "term-123")
-	if delta := store.Syncs() - before; delta != 0 {
-		t.Fatalf("writeShellHandoffFallback synced %d times, want 0", delta)
+	// No ptyd socket and no run directory. The wrapper still has its own env.
+	argv, env, err := releaseAgentShell("term-123")
+	if err != nil || len(argv) == 0 || argv[0] == "" {
+		t.Fatalf("fallback shell: %q, %v", argv, err)
 	}
-
-	path := filepath.Join(runDir, shellHandoffFile)
-	st, err := os.Lstat(path)
-	if err != nil {
-		t.Fatalf("lstat handoff file: %v", err)
+	for _, want := range []string{"LOOM_TERMINAL_ID=term-123", "LOOM_CONTEXT=root:fixture", "FIXTURE_CREDENTIAL=kept-in-memory"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("fallback shell missing %q", want)
+		}
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
-		t.Fatalf("handoff file mode = %v, want regular 0600", st.Mode())
-	}
-
-	cmd, env, ok := readShellHandoffFallback(run)
-	if !ok || len(cmd) == 0 || len(env) == 0 {
-		t.Fatalf("readShellHandoffFallback = (%v, len=%d, %v), want non-empty ok", cmd, len(env), ok)
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "LOOM_RUN_ID", "LOOM_OTEL_RUN", "OTEL_EXPORTER_OTLP_HEADERS":
+			t.Errorf("fallback shell inherited %s", key)
+		}
 	}
 }
 
-func TestShimPrepareForegroundReuseAndRewrite(t *testing.T) {
+func TestShellHandoffFallbackKeepsNewerScripts(t *testing.T) {
 	if isolate(t) {
 		return
 	}
 	setupTestHome(t)
-	run := "run-shim-reuse"
-	runDir, err := store.Dir(run)
+	// A newer ptyd refreshed these while the CLI was running. Leave some
+	// zsh files missing so repairing them must also preserve their siblings.
+	dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "loom", "shell")
+	files := []string{"bash/rc.bash", "zsh/.zshrc", "auto-aliases.sh"}
+	const newer = "# installed by a newer ptyd\n"
+	for _, file := range files {
+		writeFile(t, filepath.Join(dir, file), newer, 0600)
+	}
+	argv, env, err := releaseAgentShell("term-123")
+	if err != nil || len(argv) == 0 {
+		t.Fatalf("fallback shell: %q, %v", argv, err)
+	}
+	for _, file := range files {
+		if readTestFile(t, filepath.Join(dir, file)) != newer {
+			t.Errorf("fallback replaced %s", file)
+		}
+	}
+	switch filepath.Base(argv[0]) {
+	case "bash":
+		if !slices.Equal(argv[1:], []string{"--init-file", filepath.Join(dir, "bash", "rc.bash"), "-i"}) {
+			t.Errorf("fallback bash: %q", argv)
+		}
+	case "zsh":
+		if !slices.Contains(env, "ZDOTDIR="+filepath.Join(dir, "zsh")) {
+			t.Error("fallback zsh lost integration")
+		}
+	}
+}
+
+func prepareTestForeground(t *testing.T, engine string) *foregroundShim {
+	t.Helper()
+	const run = "run-shim"
+	dir, err := store.Dir(run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(runDir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	fg := &foregroundShim{}
+	t.Cleanup(fg.close)
+	env, err := fg.prepare(run, engine, []string{"PATH=/tools"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(fg.dir.Name()) != dir || env[0] != "PATH="+filepath.Join(fg.dir.Name(), fgBinSubdir)+":/tools" {
+		t.Fatalf("foreground path for %s: %v", dir, env)
+	}
+	return fg
+}
 
-	inodeOf := func(t *testing.T, p string) uint64 {
-		t.Helper()
-		st, err := os.Lstat(p)
+func TestForegroundShimIsolatesLaunches(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	setupTestHome(t)
+	first := prepareTestForeground(t, "claude")
+	// An old wrapper writes its claim and shims at the run root.
+	run := filepath.Dir(first.dir.Name())
+	if !claimForeground(run, 42) {
+		t.Fatal("legacy claim failed")
+	}
+	other := t.TempDir()
+	if err := os.Symlink(other, filepath.Join(run, fgBinSubdir)); err != nil {
+		t.Fatal(err)
+	}
+	keep := []string{filepath.Join(other, "claude"), filepath.Join(run, fgSessionFile)}
+	for _, path := range keep {
+		writeFile(t, path, "original", 0600)
+	}
+
+	next := prepareTestForeground(t, "other")
+	if first.dir.Name() == next.dir.Name() || !claimForeground(next.dir.Name(), 123) || readClaimedFGPGID(first.dir.Name()) != 0 {
+		t.Fatal("foreground claim not isolated")
+	}
+	if err := first.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(first.dir.Name()); !os.IsNotExist(err) {
+		t.Fatalf("unclaimed launch directory still present: %v", err)
+	}
+	if readClaimedFGPGID(next.dir.Name()) != 123 || readClaimedFGPGID(run) != 42 {
+		t.Fatal("earlier cleanup changed a live claim")
+	}
+	bin := filepath.Join(next.dir.Name(), fgBinSubdir)
+	for _, name := range append([]string{"node"}, knownFGAgentNames...) {
+		st, err := os.Lstat(filepath.Join(bin, name))
 		if err != nil {
-			t.Fatalf("lstat %s: %v", p, err)
+			t.Fatal(err)
 		}
-		sys, ok := st.Sys().(*syscall.Stat_t)
-		if !ok {
-			t.Fatalf("unexpected stat sys type for %s", p)
+		if !st.Mode().IsRegular() || st.Mode().Perm() != 0700 {
+			t.Fatalf("%s mode: %v", name, st.Mode())
 		}
-		return sys.Ino
+	}
+	// Claims from other launches are not accepted via links.
+	unclaimed := prepareTestForeground(t, "claude")
+	if err := os.Link(filepath.Join(next.dir.Name(), fgClaimedFile), filepath.Join(unclaimed.dir.Name(), fgClaimedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if got := foregroundClaimPID(unclaimed.dir); got != 0 {
+		t.Fatalf("signal forwarding followed another launch's hard link: %d", got)
+	}
+	if err := os.Remove(filepath.Join(unclaimed.dir.Name(), fgClaimedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(unclaimed.dir.Name(), unclaimed.dir.Name()+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(run, unclaimed.dir.Name()); err != nil {
+		t.Fatal(err)
+	}
+	if got := foregroundClaimPID(unclaimed.dir); got != 0 {
+		t.Fatalf("signal forwarding followed a replaced launch directory: %d", got)
 	}
 
-	// First call creates fg-bin and shim.
-	outEnv, gotDir, err := prepareForegroundShim(run, "claude", "", []string{"PATH=/usr/bin"})
-	if err != nil {
-		t.Fatalf("first prepareForegroundShim: %v", err)
+	extra := filepath.Join(bin, "user-file")
+	writeFile(t, extra, "original", 0600)
+	if err := next.cleanup(); err == nil {
+		t.Fatal("expected a nonempty foreground directory")
 	}
-	if gotDir != runDir {
-		t.Fatalf("runDir = %q, want %q", gotDir, runDir)
+	for _, path := range append(keep, extra) {
+		if readTestFile(t, path) != "original" {
+			t.Fatalf("changed %s", path)
+		}
 	}
-	shimPath := filepath.Join(runDir, fgBinSubdir, "claude")
-	if !strings.HasPrefix(outEnv[0], "PATH="+filepath.Join(runDir, fgBinSubdir)+string(os.PathListSeparator)) {
-		t.Fatalf("PATH not prepended: %v", outEnv)
-	}
-	wantBody, err := os.ReadFile(shimPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st1, err := os.Lstat(shimPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !st1.Mode().IsRegular() || st1.Mode().Perm() != 0700 {
-		t.Fatalf("initial shim mode = %v, want regular 0700", st1.Mode())
-	}
-	ino1 := inodeOf(t, shimPath)
+}
 
-	// Second call with identical inputs must skip rewrite and keep the same inode.
-	if _, _, err := prepareForegroundShim(run, "claude", "", []string{"PATH=/usr/bin"}); err != nil {
-		t.Fatalf("second prepareForegroundShim: %v", err)
+func TestForegroundShimKeepsReplacements(t *testing.T) {
+	if isolate(t) {
+		return
 	}
-	if ino2 := inodeOf(t, shimPath); ino2 != ino1 {
-		t.Fatalf("unchanged shim was rewritten: inode %d -> %d", ino1, ino2)
+	setupTestHome(t)
+	for _, tt := range []struct{ name, child string }{
+		{".", filepath.Join(fgBinSubdir, "node")},
+		{fgBinSubdir, "node"},
+		{filepath.Join(fgBinSubdir, "node"), ""},
+		{fgClaimedFile, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fg := prepareTestForeground(t, "codex")
+			path := filepath.Join(fg.dir.Name(), tt.name)
+			var target, keep string
+			if tt.child != "" {
+				target = path + ".moved"
+				if err := os.Rename(path, target); err != nil {
+					t.Fatal(err)
+				}
+				keep = filepath.Join(target, tt.child)
+			} else {
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				target = filepath.Join(t.TempDir(), "unrelated")
+				writeFile(t, target, "untouched", 0600)
+				keep = target
+			}
+			before := readTestFile(t, keep)
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+			if err := fg.cleanup(); err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatalf("cleanup accepted replaced path %s: %v", path, err)
+			}
+			if got, err := os.Readlink(path); err != nil || got != target {
+				t.Fatalf("changed replacement %s: %q, %v", path, got, err)
+			}
+			if readTestFile(t, keep) != before {
+				t.Fatalf("changed %s through replacement", keep)
+			}
+		})
 	}
+}
 
-	// Same-size altered content must trigger rewrite.
-	altered := append([]byte(nil), wantBody...)
-	altered[len(altered)-2] ^= 0x01
-	if err := os.WriteFile(shimPath, altered, 0700); err != nil {
-		t.Fatal(err)
+func TestForegroundShimSingleClaim(t *testing.T) {
+	if isolate(t) {
+		return
 	}
-	inoBeforeContent := inodeOf(t, shimPath)
-	if _, _, err := prepareForegroundShim(run, "claude", "", []string{"PATH=/usr/bin"}); err != nil {
-		t.Fatalf("rewrite after content change: %v", err)
+	setupTestHome(t)
+	fg := prepareTestForeground(t, "claude")
+	start := make(chan struct{})
+	results := make(chan int, 16)
+	for pid := 1; pid <= cap(results); pid++ {
+		go func() {
+			<-start
+			if claimForeground(fg.dir.Name(), pid) {
+				results <- pid
+			} else {
+				results <- 0
+			}
+		}()
 	}
-	gotBody, err := os.ReadFile(shimPath)
-	if err != nil {
-		t.Fatal(err)
+	close(start)
+	var winners []int
+	for range cap(results) {
+		if pid := <-results; pid != 0 {
+			winners = append(winners, pid)
+		}
 	}
-	if !bytes.Equal(gotBody, wantBody) {
-		t.Fatalf("shim content not restored: got %q, want %q", gotBody, wantBody)
+	if got := readClaimedFGPGID(fg.dir.Name()); len(winners) != 1 || got != winners[0] {
+		t.Fatalf("claimed %d, winners %v", got, winners)
 	}
-	if inoAfterContent := inodeOf(t, shimPath); inoAfterContent == inoBeforeContent {
-		t.Fatalf("content change should replace shim via atomic rename (same inode %d)", inoAfterContent)
-	}
+}
 
-	// Mode change (wrong perms despite matching content/size) must trigger rewrite back to 0700.
-	if err := os.Chmod(shimPath, 0755); err != nil {
+func TestAgentForegroundExit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the binary")
+	}
+	if isolate(t) {
+		return
+	}
+	bin := sharedLoomd(t)
+	home := setupTestHome(t)
+	m := model.Manifest{ID: "run-exit"}
+	if err := store.Create(m); err != nil {
 		t.Fatal(err)
 	}
-	inoBeforeMode := inodeOf(t, shimPath)
-	if _, _, err := prepareForegroundShim(run, "claude", "", []string{"PATH=/usr/bin"}); err != nil {
-		t.Fatalf("rewrite after mode change: %v", err)
+	runDir, _ := store.Dir(m.ID)
+	// Reach the real _fg through PATH and check its claim before exiting.
+	const fake = `#!/bin/sh
+dir=${1%/*}
+read -r pid < "$dir/fg.claimed" && [ "$pid" = "$$" ] && [ -s "$dir/fg.sid" ] || exit 97
+[ "${0##*/}" = "$3" ] || exit 98
+echo "$dir"
+exit "$2"
+`
+	launch := func(id, engine, name string, code int) string {
+		t.Helper()
+		writeFile(t, filepath.Join(home, name), fake, 0700)
+		m.LaunchID, m.Profile.Engine = id, engine
+		if err := store.Write(m.ID, "manifest.json", m); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "_agent", m.ID, "--", "/bin/sh", "-c",
+			`exec "$1" "${PATH%%:*}" "$2" "$1"`, "wrapper", name, strconv.Itoa(code))
+		cmd.Env = append(os.Environ(), "PATH="+testisolate.Path(home), "LOOM_TERMINAL_ID=", "HC_TERMINAL_ID=")
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != code {
+			t.Fatalf("%s: %v, %s", id, err, out)
+		}
+		rt, err := store.ReadLaunchRuntime(m)
+		if err != nil || rt.Exited == nil || rt.ExitCode == nil || *rt.ExitCode != code || rt.EndReason != model.EndExit {
+			t.Fatalf("%s: runtime %+v, %v", id, rt, err)
+		}
+		dir, _, _ := strings.Cut(string(out), "\n")
+		if filepath.Dir(dir) != runDir {
+			t.Fatalf("%s: unexpected foreground directory: %s", id, out)
+		}
+		if code == 0 {
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Fatalf("%s: foreground directory %q: %v", id, dir, err)
+			}
+		}
+		return dir
 	}
-	stMode, err := os.Lstat(shimPath)
+	launch("clean", "claude", "claude", 0)
+	lock := filepath.Join(runDir, "events.lock")
+	writeFile(t, lock, "", 0600)
+	before, err := os.Stat(lock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !stMode.Mode().IsRegular() || stMode.Mode().Perm() != 0700 {
-		t.Fatalf("shim mode after chmod fix = %v, want regular 0700", stMode.Mode())
+	launch("normal", "codex", "codex", 0)
+	failed := launch("err", "claude", "claude", 9)
+	claim := readClaimedFGPGID(failed)
+	m.InPlace = true
+	launch("restart", "other", "traex", 0)
+	if after, err := os.Stat(lock); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("run lock changed: %v", err)
 	}
-	if inoAfterMode := inodeOf(t, shimPath); inoAfterMode == inoBeforeMode {
-		t.Fatalf("mode change should replace shim via atomic rename (same inode %d)", inoAfterMode)
+	if claim == 0 || readClaimedFGPGID(failed) != claim {
+		t.Fatal("lost failed launch's foreground claim")
 	}
-
-	// Symlink pointing to a regular 0700 file with identical body must be rejected (Lstat) and replaced.
-	target := filepath.Join(t.TempDir(), "external-target")
-	if err := os.WriteFile(target, wantBody, 0700); err != nil {
+	if _, err := os.Stat(filepath.Join(failed, fgBinSubdir, "claude")); err != nil {
 		t.Fatal(err)
-	}
-	if err := os.Remove(shimPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, shimPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := prepareForegroundShim(run, "claude", "", []string{"PATH=/usr/bin"}); err != nil {
-		t.Fatalf("rewrite over symlink: %v", err)
-	}
-	stLink, err := os.Lstat(shimPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stLink.Mode()&os.ModeSymlink != 0 || !stLink.Mode().IsRegular() || stLink.Mode().Perm() != 0700 {
-		t.Fatalf("symlink was not replaced with regular 0700 file: mode=%v", stLink.Mode())
-	}
-	gotBody, err = os.ReadFile(shimPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(gotBody, wantBody) {
-		t.Fatalf("shim content after symlink replacement mismatch")
 	}
 }
 

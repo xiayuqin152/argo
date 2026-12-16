@@ -3,9 +3,102 @@ package gitx
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestBaseDistancesReuseAndInvalidate(t *testing.T) {
+	ctx, repo := context.Background(), t.TempDir()
+	git := func(input string, args ...string) string {
+		t.Helper()
+		out, err := Run(ctx, repo, []byte(input), args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("", "init", "-q", "-b", "main")
+	tree := git("", "hash-object", "-w", "-t", "tree", "--stdin")
+	object := func(parent string) string {
+		return git("tree "+tree+"\n"+parent+"author Test <test@invalid> 1700000000 +0000\ncommitter Test <test@invalid> 1700000000 +0000\n\nfixture\n",
+			"hash-object", "-w", "-t", "commit", "--stdin")
+	}
+	first := object("")
+	next := object("parent " + first + "\n")
+	const base = "refs/heads/main"
+	git("", "update-ref", base, first)
+	git("", "update-ref", "refs/heads/one", first)
+	git("", "update-ref", "refs/heads/two", first)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, log := t.TempDir(), filepath.Join(repo, "calls")
+	shim := `#!/bin/sh
+if [ "${2-}" = rev-list ]; then
+    printf '%s\n' rev-list >> "$ARGO_DIST_TEST_LOG"
+    if [ "${ARGO_DIST_TEST_DENY-}" = 1 ]; then
+        printf '%s\n' 'fatal: Permission denied' >&2
+        exit 128
+    fi
+fi
+exec "$ARGO_DIST_TEST_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(shim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ARGO_DIST_TEST_GIT", realGit)
+	t.Setenv("ARGO_DIST_TEST_LOG", log)
+	check := func(batch *BaseDistances, branch string, want int, fail bool) {
+		t.Helper()
+		d, err := batch.Compare(ctx, repo, base, branch)
+		if (err != nil) != fail || d.Behind != want || d.Ahead != 0 {
+			t.Fatalf("%s: distance %+v, err %v, want behind=%d error=%v", branch, d, err, want, fail)
+		}
+	}
+	calls := func(want int) {
+		t.Helper()
+		raw, err := os.ReadFile(log)
+		if err != nil || strings.Count(string(raw), "\n") != want {
+			t.Fatalf("rev-list calls = %q (%v), want %d", raw, err, want)
+		}
+	}
+	var initial BaseDistances
+	check(&initial, "one", 0, false)
+	check(&initial, "two", 0, false)
+	calls(1)
+	stamp := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(repo, ".git", filepath.FromSlash(base)), stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	check(&BaseDistances{}, "one", 0, false)
+	calls(1)
+	git("", "update-ref", base, next)
+	var changed BaseDistances
+	check(&changed, "one", 1, false)
+	check(&changed, "two", 1, false)
+	calls(2)
+	check(&changed, "missing", 0, true)
+	check(&changed, "missing", 0, true)
+	check(&BaseDistances{}, "missing", 0, true)
+	calls(3)
+	git("", "update-ref", "refs/heads/missing", first)
+	check(&BaseDistances{}, "missing", 1, false)
+	calls(4)
+	t.Setenv("ARGO_DIST_TEST_DENY", "1")
+	check(&BaseDistances{}, "denied", 0, true)
+	t.Setenv("ARGO_DIST_TEST_DENY", "")
+	check(&BaseDistances{}, "denied", 0, true)
+	calls(6)
+	git("", "update-ref", "refs/tags/refs/heads/denied", first)
+	git("", "pack-refs", "--all")
+	check(&BaseDistances{}, "denied", 1, false)
+	calls(7)
+}
 
 func TestBaseDistanceInvalidatesWorktreeHeadSymrefsAndRevExpressions(t *testing.T) {
 	ctx := context.Background()

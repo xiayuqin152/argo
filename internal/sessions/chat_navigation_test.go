@@ -1,13 +1,76 @@
 package sessions
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func BenchmarkChatNavigationLongSession(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "long.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { f.Close() })
+	w := bufio.NewWriter(f)
+	const count = 12000
+	reply := strings.Repeat("ordinary reply text ", 100)
+	for i := range count {
+		if _, err := fmt.Fprintf(w, `{"type":"user","uuid":"u-%d","message":{"content":"prompt %d"}}`+"\n"+
+			`{"type":"assistant","uuid":"a-%d","message":{"content":"%s%d"}}`+"\n", i, i, i, reply, i); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.Run("user-turns", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			turns, _, err := ReadChatUserTurns(ctx, "claude", path)
+			if err != nil || len(turns) != maxChatUserTurns || turns[len(turns)-1].ID != "u-11999" {
+				b.Fatalf("turns=%d err=%v", len(turns), err)
+			}
+		}
+	})
+	b.Run("message-search", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, items, err := ReadChatNavigation(ctx, "claude", path, 0, false, "reply text 9000", "assistant")
+			if err != nil || len(items) != 1 || items[0].ID != "a-9000" {
+				b.Fatalf("items=%+v err=%v", items, err)
+			}
+		}
+	})
+}
+
+func BenchmarkChatUserTurnsOversizedLine(b *testing.B) {
+	const latest = `{"type":"user","uuid":"latest","message":{"content":"Most recent prompt"}}` + "\n"
+	path := filepath.Join(b.TempDir(), "oversized-line.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { f.Close() })
+	if _, err := f.WriteAt([]byte("\n"+latest), 3*userTurnsScanBudget-1); err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		turns, _, err := ReadChatUserTurns(ctx, "claude", path)
+		if err != nil || len(turns) != 1 || turns[0].ID != "latest" {
+			b.Fatalf("turns=%+v err=%v", turns, err)
+		}
+	}
+}
 
 func TestChatNavigationScansEmptyPagesToFirstMatch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.jsonl")
@@ -36,9 +99,15 @@ func TestChatNavigationScansEmptyPagesToFirstMatch(t *testing.T) {
 func TestChatNavigationSmallBudgetProgressAndContinuation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.jsonl")
 	first := claudeJSONL(t, claudeRecord("user", "needle", ""))
-	line := claudeJSONL(t, claudeRecord("assistant", "padding", ""))
-	writeFile(t, path, first+strings.Repeat(line, 80))
-	budget := int64(len(line) * 9)
+	var padding strings.Builder
+	for i := range 80 {
+		r := claudeRecord("assistant", "padding", "")
+		r["uuid"] = fmt.Sprintf("answer-%02d", i)
+		padding.WriteString(claudeJSONL(t, r))
+	}
+	writeFile(t, path, first+padding.String())
+	lineBytes := int64(padding.Len() / 80)
+	budget := lineBytes * 9
 	// A small budget must read a useful batch of short records, rather than
 	// taking one record and repeatedly reading the same 256 KiB chunk.
 	p, err := readPageBudget(context.Background(), "claude", path, 0, PageMessages, true, budget)
@@ -57,7 +126,7 @@ func TestChatNavigationSmallBudgetProgressAndContinuation(t *testing.T) {
 			}
 			return
 		}
-		if span.Start == 0 || at != 0 && span.End != at || span.End-span.Start < budget || span.End-span.Start > budget+int64(len(line)) {
+		if span.Start == 0 || at != 0 && span.End != at || span.End-span.Start < budget || span.End-span.Start > budget+lineBytes {
 			t.Fatalf("budget cursor: previous=%d span=%+v", at, span)
 		}
 		at = span.Start
@@ -92,6 +161,17 @@ func TestChatNavigationCancellation(t *testing.T) {
 	cancel()
 	if _, _, err := ReadChatNavigation(ctx, "claude", path, 0, false, "hello", ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled scan: %v", err)
+	}
+	// The unfinished tail can span many chunks before the first full row.
+	writeFile(t, path, strings.Repeat("x", 4*pageChunk))
+	partial := func() context.Context {
+		return &boundedCancelSequenceContext{Context: context.Background(), remaining: 3}
+	}
+	if _, _, err := ReadChatUserTurns(partial(), "claude", path); !errors.Is(err, context.Canceled) {
+		t.Errorf("directory ignored cancellation in unfinished tail: %v", err)
+	}
+	if _, _, err := ReadChatNavigation(partial(), "claude", path, 0, false, "", ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("navigation ignored cancellation in unfinished tail: %v", err)
 	}
 }
 
@@ -330,6 +410,206 @@ func TestChatNavigationCodexUserNoticeSearch(t *testing.T) {
 	}
 }
 
+func TestReadChatUserTurnsClaudeBranches(t *testing.T) {
+	const at = "2026-11-29T10:00:03Z"
+	const prompt = `{"type":"user","uuid":"a","message":{"content":"First"}}` + "\n"
+	const follow = `{"type":"user","uuid":"b","message":{"content":"Second"}}` + "\n"
+	const bridge = `{"data":{},"type":"system","message":"step","uuid":"link","parentUuid":"a"}` + "\n"
+	const linked = `{"type":"assistant","parentUuid":"link","message":{"content":"First reply"}}` + "\n"
+	const orphan = `{"type":"assistant","parentUuid":"missing","message":{"content":"Receipt"}}` + "\n"
+	const first = `{"type":"assistant","message":{"content":"First reply"}}` + "\n"
+	const second = `{"type":"assistant","message":{"content":"Second reply"}}` + "\n"
+	queue := humanQueuedNativeLine(t, "b", "s", "/w", at, "Second")
+	stop := personaUserLine(t, "stop", "s", "/w", at, "", testPersonaStop, false)
+	relay := personaQueuedNativeLine(t, "relay", "s", "/w", at, testRelayHead, "Forwarded")
+	for _, tc := range []struct{ name, body, wantSecond string }{
+		{"late via system bridge", prompt + follow + stop + bridge + linked, ""},
+		{"orphan after relay", prompt + queue + first + relay + orphan, ""},
+		{"broken link", prompt + queue + first + orphan, ""},
+		{"queue only", humanQueuedNativeLine(t, "a", "s", "/w", at, "First") + first + queue + second, "Second reply"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "chat.jsonl")
+			writeFile(t, path, tc.body)
+			got, _, err := ReadChatUserTurns(t.Context(), "claude", path)
+			if err != nil || len(got) != 2 || got[0].Answer != "First reply" || got[1].Answer != tc.wantSecond {
+				t.Fatalf("turns=%+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestReadChatUserTurnsClaudeParentOutsideWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	var body strings.Builder
+	for i := range maxChatUserTurns + 1 {
+		fmt.Fprintf(&body, `{"type":"user","uuid":"u%d","message":{"content":"Ask"}}`+"\n", i)
+	}
+	body.WriteString(`{"type":"assistant","parentUuid":"u0","message":{"content":"Late"}}` + "\n")
+	writeFile(t, path, body.String())
+	got, _, err := ReadChatUserTurns(t.Context(), "claude", path)
+	if err != nil || len(got) != maxChatUserTurns || got[0].NativeID != "u1" {
+		t.Fatalf("turns=%d err=%v", len(got), err)
+	}
+	for _, turn := range got {
+		if turn.Answer != "" {
+			t.Errorf("late reply assigned to %s", turn.NativeID)
+		}
+	}
+}
+
+func TestReadChatUserTurnsCodexLateAnswer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	writeFile(t, path, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"a","content":"First"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":"First reply"}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"b","content":"Follow-up"}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"one"}}
+{"type":"turn_context","payload":{"turn_id":"two"}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"c","content":"Second"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"two","item":{"type":"AgentMessage","content":"Old **format**"}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"one","item":{"type":"AgentMessage","phase":"final_answer","content":"Late"}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"two"}}
+`)
+	got, _, err := ReadChatUserTurns(t.Context(), "codex", path)
+	if err != nil || len(got) != 3 || got[0].Answer != "First reply" || got[1].Answer != "Late" || got[2].Answer != "Old format" {
+		t.Fatalf("turns=%+v err=%v", got, err)
+	}
+}
+
+func TestReadChatUserTurnsCodexFinalAgentMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "codex-answers.jsonl")
+	writeFile(t, path, strings.Join([]string{
+		`{"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"Run checks"}]}}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"send_message_to_user_async","arguments":"{\"message\":\"Checking now\"}"}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":"**Checks**"},{"type":"reasoning","text":"hidden"},{"type":"Text","text":"passed"}]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"u2","role":"user","content":[{"type":"input_text","text":"Run again"}]}}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"send_message_to_user_async","arguments":"{\"message\":\"Retrying\"}"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Looking into it"}]}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"commentary","content":[{"type":"Text","text":"Still running"}]}}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","delivery":"async","content":[{"type":"Text","text":"Async echo"}]}}}`,
+		`{"type":"event_msg","metadata":{"compaction_output":true},"payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":"Internal summary"}]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"u3","role":"user","content":[{"type":"input_text","text":"Status?"}]}}`,
+		// Exercise the cross-chunk read with the item beyond the record head.
+		`{"type":"event_msg","payload":{"type":"item_completed",` + strings.Repeat(" ", pageChunk) + `"item":{"type":"AgentMessage","phase":"final","content":[{"type":"output_text","text":"Done"}]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"u4","role":"user","content":[{"type":"input_text","text":"Ship?"}]}}`,
+		`{"payload":{"item":{"type":"AgentMessage","phase":"final_answer","content":"Ready"},"type":"item_completed"},"type":"event_msg"}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"send_message_to_user_async","arguments":"{\"message\":\"Late notice\"}"}}`,
+	}, "\n")+"\n")
+
+	turns, _, err := ReadChatUserTurns(context.Background(), "codex", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 4 {
+		t.Fatalf("got %d turns, want 4", len(turns))
+	}
+	if got := turns[0].Answer; got != "Checks passed" {
+		t.Errorf("final answer = %q, want %q", got, "Checks passed")
+	}
+	if got := turns[1].Answer; got != "Retrying" {
+		t.Errorf("notice-only answer = %q, want %q", got, "Retrying")
+	}
+	if got := turns[2].Answer; got != "Done" {
+		t.Errorf("cross-chunk answer = %q, want %q", got, "Done")
+	}
+	if got := turns[3].Answer; got != "Ready" {
+		t.Errorf("late notice hid final answer: %q", got)
+	}
+	_, hits, err := ReadChatNavigation(context.Background(), "codex", path, 0, false, "passed", "assistant")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("event leaked into navigation: hits=%+v err=%v", hits, err)
+	}
+}
+
+func TestCodexLegacyStringMessages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.jsonl")
+	writeFile(t, path, `{"type":"response_item","payload":{"type":"message","role":"user","content":"<environment_context>ignored</environment_context>"}}
+{"type":"response_item","payload":{"type":"message","role":"user","id":"u","content":"Check status"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","id":"a","content":"All clear"}}
+`)
+	ctx := context.Background()
+	turns, _, err := ReadChatUserTurns(ctx, "codex", path)
+	if err != nil || len(turns) != 1 || turns[0].NativeID != "u" || turns[0].Text != "Check status" || turns[0].Answer != "All clear" {
+		t.Errorf("legacy turns = %+v, err=%v", turns, err)
+	}
+	_, items, err := ReadChatNavigation(ctx, "codex", path, 0, true, "", "")
+	if err != nil || len(items) != 2 || items[0].Text != "Check status" || items[1].Text != "All clear" {
+		t.Errorf("legacy navigation = %+v, err=%v", items, err)
+	}
+}
+
+func TestCodexReplayKeepsAnswerWithOriginalPrompt(t *testing.T) {
+	const user = `{"type":"response_item","payload":{"type":"message","role":"user","id":"%s","content":"Again?"}}` + "\n"
+	const first = `{"type":"response_item","payload":{"type":"message","role":"assistant","id":"a1","content":"First"}}` + "\n"
+	const second = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","id":"a2","content":"Second"}}}` + "\n"
+	const notice = `{"type":"response_item","payload":{"type":"function_call","name":"send_message_to_user_async","call_id":"n","arguments":"{\"message\":\"Update\"}"}}` + "\n"
+	const turn = `{"type":"turn_context","payload":{"turn_id":"current"}}` + "\n"
+	const done = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"current"}}` + "\n"
+	progress := strings.Replace(second, "final_answer", "commentary", 1)
+	foreign := strings.Replace(done, "current", "other", 1)
+	anonymous := strings.Replace(first, `"id":"a1",`, "", 1)
+	replay := strings.NewReplacer("a2", "a1", "Second", "First").Replace(second)
+	path := filepath.Join(t.TempDir(), "replay.jsonl")
+	ctx := context.Background()
+	for _, tc := range []struct{ name, next, want string }{
+		{"notice after replay", second + fmt.Sprintf(user, "u2") + notice, "Second"},
+		{"replayed answer", second + first, "Second"},
+		{"unanswered repeat", first, ""},
+		{"replayed prompt before answer", fmt.Sprintf(user, "u1") + second, "Second"},
+		{"notice only", notice + fmt.Sprintf(user, "u2"), "Update"},
+		{"replayed notice", fmt.Sprintf(user, "u1") + first + strings.Replace(notice, `"n"`, `"old"`, 1), ""},
+		{"paired replay", replay + anonymous, ""},
+		{"encrypted representation", anonymous + strings.Replace(first, `"First"`, `[{"type":"encrypted_content"}]`, 1) + replay, ""},
+		{"invisible representation", replay + strings.Replace(first, `"First"`, `"\u001b[31m"`, 1) + anonymous, ""},
+		{"empty progress", anonymous + strings.Replace(progress, "Second", "", 1) + replay, ""},
+		{"visible progress", anonymous + progress + replay, "First"},
+		{"new answer after replay", first + replay + anonymous, "First"},
+		{"same context", turn + anonymous + turn + replay, ""},
+		{"foreign ending reordered", turn + anonymous + `{"payload":{"type":"task_complete","turn_id":"other"},"type":"event_msg"}` + "\n" + replay, ""},
+		{"tool call", turn + anonymous + `{"type":"response_item","payload":{"type":"function_call","name":"exec_command"}}` + "\n" + replay, "First"},
+		{"tool completion", turn + anonymous + `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution"}}}` + "\n" + replay, "First"},
+		{"compaction call", turn + anonymous + `{"type":"response_item","payload":{"type":"function_call","name":"exec_command"},"metadata":{"compaction_output":true}}` + "\n" + replay, ""},
+		{"foreign completion", turn + anonymous + foreign + replay, ""},
+		{"foreign abort", turn + anonymous + strings.Replace(foreign, "task_complete", "turn_aborted", 1) + replay, ""},
+		{"foreign end between contexts", turn + anonymous + foreign + turn + replay, ""},
+		{"own end between contexts", turn + anonymous + done + turn + replay, "First"},
+		{"multiple completions", turn + anonymous + foreign + done + replay, "First"},
+		{"unknown context", anonymous + foreign + replay, "First"},
+		{"own completion", turn + anonymous + done + replay, "First"},
+		{"legacy completion", turn + anonymous + strings.Replace(done, "current", "", 1) + replay, "First"},
+		{"different context", turn + anonymous + strings.Replace(turn, "current", "next", 1) + replay, "First"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := fmt.Sprintf(user, "u1") + strings.Replace(notice, `"n"`, `"old"`, 1) + first
+			writeFile(t, path, before+fmt.Sprintf(user, "u2")+tc.next)
+			turns, _, err := ReadChatUserTurns(ctx, "codex", path)
+			if err != nil || len(turns) != 2 || turns[0].NativeID != "u1" || turns[0].Offset != 0 || turns[0].Answer != "First" ||
+				turns[1].NativeID != "u2" || turns[1].Offset != int64(len(before)) || turns[1].Answer != tc.want {
+				t.Fatalf("turns = %+v, err=%v", turns, err)
+			}
+		})
+	}
+}
+
+func TestCodexNavigationUsesWholeMessageID(t *testing.T) {
+	const question = `{"type":"response_item","payload":{"type":"message","role":"user","id":"p:1","content":"Again?"}}` + "\n"
+	path := filepath.Join(t.TempDir(), "ids.jsonl")
+	third := strings.Replace(question, "p:1", ":p:3", 1)
+	writeFile(t, path, question+strings.Replace(question, "p:1", "p:2", 1)+third+question+third)
+	ctx := context.Background()
+	turns, _, err := ReadChatUserTurns(ctx, "codex", path)
+	if err != nil || len(turns) != 3 || turns[0].NativeID != "p:1" || turns[1].NativeID != "p:2" || turns[2].NativeID != ":p:3" {
+		t.Errorf("turns = %+v, err=%v", turns, err)
+	}
+	for _, forward := range []bool{false, true} {
+		_, hits, err := ReadChatNavigation(ctx, "codex", path, 0, forward, "Again?", "user")
+		if err != nil || len(hits) != 3 || hits[0].Offset != 0 || hits[1].ID != "p:2" || hits[1].Offset != int64(len(question)) || hits[2].ID != ":p:3" {
+			t.Errorf("forward=%v hits=%+v err=%v", forward, hits, err)
+		}
+	}
+}
+
 func TestChatNavigationExcludesCodexCompactionOutput(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "codex-compaction-nav.jsonl")
@@ -364,5 +644,28 @@ func TestChatNavigationExcludesCodexCompactionOutput(t *testing.T) {
 	}
 	if len(turns) != 2 || turns[0].Answer != "Real turn answer." || !strings.Contains(turns[1].Answer, "HANDOFF_NAV_VISIBLE") {
 		t.Fatalf("ReadChatUserTurns answers = %+v", turns)
+	}
+}
+
+func TestCodexNavigationMixedAssistantBlocks(t *testing.T) {
+	const prefix = `{"type":"response_item","payload":{"type":"message","id":"q","role":"user","content":"Check"}}` + "\n"
+	const answer = `{"type":"response_item","payload":{"type":"message","id":":a:1","role":"assistant","content":[{"type":"output_text","text":"One"},{"type":"text","text":"Two"},{"type":"reasoning","text":"private"},{"type":"Text","text":"Three"},{"type":"output_text","text":""}]}}` + "\n"
+	const want = "One\nTwo\nThree"
+	path := filepath.Join(t.TempDir(), "answers.jsonl")
+	writeFile(t, path, prefix+answer)
+	ctx := t.Context()
+	p := boundedPage(t, "codex", path, "", "before")
+	if len(p.Items) != 2 || p.Items[1].ID != ":a:1" || p.Items[1].Text != want {
+		t.Errorf("bounded dropped assistant blocks: %+v", p.Items)
+	}
+	for _, forward := range []bool{false, true} {
+		_, hits, err := ReadChatNavigation(ctx, "codex", path, 0, forward, "Two", "assistant")
+		if err != nil || len(hits) != 1 || hits[0].Text != want || hits[0].ID != ":a:1" || hits[0].Offset != int64(len(prefix)) {
+			t.Errorf("navigation dropped assistant blocks: forward=%v hits=%+v err=%v", forward, hits, err)
+		}
+	}
+	around, err := ReadChatPageAround(ctx, "codex", path, int64(len(prefix)))
+	if err != nil || len(around.Records) != 2 || len(around.Records[1].Chat) != 1 || around.Records[1].Chat[0].Text != want {
+		t.Errorf("around dropped assistant blocks: %+v err=%v", around.Records, err)
 	}
 }

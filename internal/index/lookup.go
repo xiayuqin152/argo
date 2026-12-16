@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -38,7 +39,7 @@ func (m *Manager) Lookup(ctx context.Context, name string, kinds []Kind, roots [
 	if name == "" {
 		return nil, 0, nil
 	}
-	snaps, err := m.snapshots(roots)
+	snaps, err := m.snapshots(ctx, roots)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -60,7 +61,7 @@ func (m *Manager) Lookup(ctx context.Context, name string, kinds []Kind, roots [
 			if len(want) > 0 && !want[e.kind] {
 				return true
 			}
-			if qual != "" && !qualifies(e.container, qual, f) {
+			if qual != "" && !qualifies(e.container, qual, rs.root, f) {
 				return true
 			}
 			all = append(all, found{ri, f, e})
@@ -99,7 +100,7 @@ func (m *Manager) LookupBatch(ctx context.Context, names []string, roots []strin
 	if len(names) == 0 || perNameLimit <= 0 {
 		return out, nil
 	}
-	snaps, err := m.snapshots(roots)
+	snaps, err := m.snapshots(ctx, roots)
 	if err != nil {
 		return nil, err
 	}
@@ -160,9 +161,16 @@ func (m *Manager) LookupBatch(ctx context.Context, names []string, roots []strin
 
 // qualifies reports whether a symbol's container (or, for Go, its package
 // directory) matches the qualifier of "Q.name" / "Q::name".
-func qualifies(container, qual string, f *fileData) bool {
+func qualifies(container, qual, root string, f *fileData) bool {
 	if container == qual || strings.HasSuffix(container, "::"+qual) || strings.HasSuffix(container, "."+qual) {
 		return true
 	}
-	return f.lang == LangGo && path.Base(path.Dir(f.path)) == qual
+	if f.lang != LangGo {
+		return false
+	}
+	dir := path.Dir(f.path)
+	if dir == "." {
+		return filepath.Base(root) == qual
+	}
+	return path.Base(dir) == qual
 }

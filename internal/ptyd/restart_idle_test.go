@@ -138,7 +138,7 @@ func TestObservationRejectsTheClosedDaemon(t *testing.T) {
 			}
 			d.cur.Close()
 			resp, err := c.observe(Request{Op: op, ID: term.ID})
-			if !errors.Is(err, ErrUnavailable) || resp.OK || resp.PID != 0 {
+			if !errors.Is(err, ErrNoAnswer) || resp.OK || resp.PID != 0 {
 				t.Fatalf("closed daemon %s remained authoritative: %+v %v", op, resp, err)
 			}
 		})

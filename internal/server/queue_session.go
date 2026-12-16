@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/statefile"
 )
@@ -26,15 +27,16 @@ var sessionQueueState = statefile.Register(statefile.Kind{
 })
 
 type sessionQueueItem struct {
-	Position   int                   `json:"position"`
-	Item       queueItem             `json:"item"`
-	NativeHome string                `json:"native_home,omitempty"`
-	Terminal   string                `json:"terminal,omitempty"`
-	HiddenAt   time.Time             `json:"hidden_at,omitzero"`
-	Attempt    *queueAttemptMetadata `json:"attempt,omitempty"`
-	Delivered  bool                  `json:"delivered,omitempty"`
-	Steered    bool                  `json:"steered,omitempty"`
-	Note       string                `json:"note,omitempty"`
+	Position    int                   `json:"position"`
+	Item        queueItem             `json:"item"`
+	NativeHome  string                `json:"native_home,omitempty"`
+	NativeInput *queueInput           `json:"native_input,omitempty"`
+	Terminal    string                `json:"terminal,omitempty"`
+	HiddenAt    time.Time             `json:"hidden_at,omitzero"`
+	Attempt     *queueAttemptMetadata `json:"attempt,omitempty"`
+	Delivered   bool                  `json:"delivered,omitempty"`
+	Steered     bool                  `json:"steered,omitempty"`
+	Note        string                `json:"note,omitempty"`
 }
 type sessionQueueDoc struct {
 	Version int                `json:"version"`
@@ -273,10 +275,16 @@ func onlySession(items []queueItem) []queueItem {
 	return slices.DeleteFunc(slices.Clone(items), func(it queueItem) bool { return !isSessionItem(it) })
 }
 
+// Old session queues stored just the managed identity. New drafts also
+// pin the native home, since two profiles can contain the same session ID.
+func (it queueItem) matchesTarget(origin terminalAgentIdentity, home string) bool {
+	return it.Target.Matches(origin) && (it.targetHome == "" || providers.SameSessionDir(it.targetHome, home))
+}
+
 // checkIdentity is called while the terminal submit lock is held, at each
 // side effect. Debate bootstrap has its own explicit first-task permission;
 // once bound it returns the same identity used by the native reader.
-func (h *queueHub) checkIdentity(t target, it queueItem) error {
+func (h *queueHub) checkIdentity(q *runQueue, t target, it queueItem) error {
 	if it.Source == debateSource {
 		_, err := h.s.debate().queueIdentity(t.run, it.ID, true)
 		return err
@@ -285,28 +293,61 @@ func (h *queueHub) checkIdentity(t target, it queueItem) error {
 		return nil
 	}
 	// Read the persisted manifest without acquiring the agent run mutex
-	// inside the queue/submit critical section. managedOrigin resolves the
+	// inside the queue/submit critical section. managedBinding resolves the
 	// current native binding at each write.
 	man, err := store.Manifest(t.run)
 	if err != nil {
 		return err
 	}
-	if !it.Target.Matches(managedOrigin(man)) {
+	origin, binding := managedBinding(man)
+	if man.Profile.Engine == "codex" {
+		clearing, err := q.codexClearing(man, binding)
+		if err != nil {
+			return err
+		}
+		if clearing {
+			return errWakeOrigin
+		}
+	}
+	if !it.matchesTarget(origin, providers.RunSessionHomeFor(man, binding)) {
 		return errWakeOrigin
 	}
 	return nil
 }
 
-// discardSession withdraws obsolete automatic input and keeps its reason in
-// the queue and approval audit. Approval execution/decision remains intact.
+func (it queueItem) sessionFeedback() bool {
+	switch it.Source {
+	case "approval", "automation", "wake", debateSource, conditionSource, terminalContinueSource:
+		return true
+	}
+	return false
+}
+
+// Hold messages bound to an old conversation with their full body. Obsolete
+// automatic feedback still uses its withdrawal and approval audit.
 func (h *queueHub) discardSession(run string, q *runQueue, it queueItem, reason error) error {
-	q.retainQueueAttempt(it, false, "原 Agent 会话已变化或无法确认，没有发送")
-	q.doc.Items = slices.DeleteFunc(slices.Clone(q.doc.Items), func(x queueItem) bool { return x.ID == it.ID })
-	q.doc.Notice = "原 Agent 会话已变化或无法确认，结果不自动回传：" + reason.Error()
+	i := indexOf(q.doc.Items, it.ID)
+	feedback := it.sessionFeedback()
+	if i < 0 || (q.doc.Items[i].Parked && !feedback) {
+		return nil
+	}
+	before, hidden := q.doc, q.hidden
+	q.doc.Items = slices.Clone(before.Items)
+	if feedback {
+		q.retainQueueAttempt(it, false, "原 Agent 会话已变化或无法确认，没有发送")
+		q.doc.Items = slices.Delete(q.doc.Items, i, i+1)
+		q.doc.Notice = "原 Agent 会话已变化或无法确认，结果不自动回传：" + reason.Error()
+	} else {
+		q.doc.Items[i].Parked = true
+	}
+	if err := q.save(run); err != nil {
+		q.doc, q.hidden = before, hidden
+		return err
+	}
 	if it.Origin != nil && it.Origin.Kind == "approval" {
 		h.s.approvals.stopFeedback(it.Origin.Ref, reason)
 	}
-	return q.save(run)
+	return nil
 }
 
 // Text purging takes the very same lock as every queue writer and invalidates
@@ -440,6 +481,14 @@ func (q *runQueue) load(run string) error {
 		q.doc.Notice = "旧版自动消息缺少原会话身份，结果不自动回传"
 		if err := q.save(run); err != nil {
 			return err
+		}
+	}
+	// After a server restart, an unsent opening prompt still needs live CLI
+	// readiness. A pasted or claimed prompt already passed startup.
+	if i := indexOf(q.doc.Items, openingPromptID(run)); !q.starting && i >= 0 {
+		it := q.doc.Items[i]
+		if it.Pasted == nil && it.Native == nil && it.DeliveryUnknown == "" {
+			q.starting, q.startWaitDone = true, true
 		}
 	}
 	q.loaded = true

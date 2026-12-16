@@ -246,7 +246,7 @@ async function detachedNodes() {
     // The queried objects include the prototype itself and cross-realm
     // wrappers whose Node getters throw "Illegal invocation"; skip those.
     functionDeclaration: `function(){
-      let all = 0, detached = 0; const tally = new Map(); const panes = [];
+      let all = 0, detached = 0, tabs = 0; const tally = new Map(); const panes = [];
       for (const n of this) {
         try {
           if (!(n instanceof Node)) continue;
@@ -257,12 +257,13 @@ async function detachedNodes() {
           if (n.nodeType === 1) {
             const cls = String(n.className || '').split(/\\s+/).filter(Boolean).slice(0, 3).join('.');
             k = n.tagName.toLowerCase() + (cls ? '.' + cls : '');
+            if (n.classList.contains('tab') && n.hasAttribute('data-tab')) tabs++;
             if (n.classList.contains('pane')) panes.push(n.dataset.pane || ('kind:' + n.dataset.term));
           }
           tally.set(k, (tally.get(k) || 0) + 1);
         } catch {}
       }
-      return { all, detached, top: [...tally].sort((a, b) => b[1] - a[1]).slice(0, 10), panes: panes.slice(0, 30) };
+      return { all, detached, tabs, top: [...tally].sort((a, b) => b[1] - a[1]).slice(0, 10), panes: panes.slice(0, 30) };
     }`,
     returnByValue: true,
   });
@@ -376,7 +377,7 @@ async function sample(round, phase, { record = true, ensureIdle = true } = {}) {
 // would run to its cap. Condition, not a fixed pre-judgement sleep.
 const quiet = (ms = 200) => page.evaluate(`new Promise((resolve) => {
   let timer = 0;
-  const done = () => { clearTimeout(timer); mo.disconnect(); resolve(true); };
+  const done = () => { clearTimeout(timer); clearTimeout(limit); mo.disconnect(); resolve(true); };
   const isTerminal = (n) => {
     const el = n && n.nodeType === 1 ? n : n && n.parentElement;
     return !!el && el.closest && !!el.closest('.xterm, .xterm-host');
@@ -387,7 +388,7 @@ const quiet = (ms = 200) => page.evaluate(`new Promise((resolve) => {
   });
   mo.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
   timer = setTimeout(done, ${ms});
-  setTimeout(done, 5000);
+  const limit = setTimeout(done, 5000);
 })`);
 
 // Let two animation frames run, so requestAnimationFrame-deferred renders
@@ -451,6 +452,26 @@ async function switchTo(ws, ctx) {
   // The page loads terminals/agents per workspace; wait until its lists settle.
   await until(() => page.evaluate(`!!__loom.term.workspaceStatus && __loom.term.workspaceStatus() === 'ready'`), '工作区终端列表就绪');
   await sleep(50);
+}
+// Switching workspaces clears the strip and can hide a reference chain between
+// consecutive renders. Keep one tab visible through a burst of title events.
+async function checkTabRetention(id) {
+  const before = await detachedNodes();
+  await page.evaluate(`(() => {
+    const id = ${JSON.stringify(id)};
+    const { title, pinned } = __loom.app.terms.get(id);
+    const host = __loom.activeHostID();
+    for (let i = 0; i < 60; i++) __loom.term.applyTerminalTitle(host, id, 'title-update-' + i, true);
+    if (!document.querySelector('.tabs [data-tab] .label')?.textContent.includes('title-update-59')) {
+      throw new Error('标签标题未更新');
+    }
+    __loom.term.applyTerminalTitle(host, id, title, !!pinned);
+  })()`);
+  await twoFrames();
+  await page.send('HeapProfiler.collectGarbage');
+  const after = await detachedNodes();
+  log(`同一标签更新 60 次，已移除的标签仍被引用 ${before.tabs} → ${after.tabs}`);
+  if (after.tabs > before.tabs + 1) problem('标签标题更新持续保留已移除的标签');
 }
 async function openCloseTerminal(cwd) {
   const info = await page.evaluate(`__loom.term.newTerminal(${JSON.stringify(cwd)})`);
@@ -518,7 +539,7 @@ async function disconnectReconnect() {
     throw e;
   }
   await until(() => page.evaluate(`__loom.term.workspaceStatus() === 'ready'`), '重连后终端列表就绪', 30000);
-  await until(() => page.evaluate(`fetch('/api/health', { cache: 'no-store' }).then((r) => r.ok, () => false)`), '重连后页面 HTTP 可用', 20000);
+  await until(() => page.evaluate(`__loom.hostApi(__loom.activeHostID()).health({ quiet: true }).then(() => true, () => false)`), '重连后页面 HTTP 可用', 20000);
 }
 async function agentEvent(ws, cwd, ctx) {
   const a = await api('POST', '/api/agents', { ws, cwd, profile: 'SoakAgent', context: ctx, cols: 100, rows: 30 });
@@ -627,6 +648,9 @@ try {
   await until(() => page.evaluate(`document.documentElement.dataset.ready === '1' && !!window.__loom`), '页面就绪', 60000);
   log('Chromium 页面已就绪');
 
+  await switchTo(projects[0].ws.id, projects[0].ctx[0]);
+  await checkTabRetention(terminals[0].id);
+
   // Warm every workspace and context so all six terminals have live xterms,
   // every workspace has its sockets, and palette/settings/terminal catalogs
   // have built their one-time DOM and listeners. Two full cycles plus margin:
@@ -674,17 +698,23 @@ try {
   // rebuild can add a lazily registered section after the first rounds; taking
   // the baseline there would turn that one-time step into a false growth.
   const BASELINE_ROUND = Math.min(cfg.rounds, Math.max(3, Math.ceil(cfg.rounds / 10)));
+  // Contexts mount lazily. The last round may have visited one or both
+  // directories. Measure the same two mounted terminals at both endpoints.
+  const settledWorkspace = async (phase) => {
+    const p = projects[0];
+    for (const ctx of p.ctx) await switchTo(p.ws.id, ctx);
+    return settledMin(phase);
+  };
   let baseline = null;
   for (let round = 1; round <= cfg.rounds; round++) {
     await runRound(WARM_ROUNDS + round);
     if (round % cfg.sampleEvery === 0 || round === 1 || round === cfg.rounds) await sample(round, 'churn');
-    if (round === BASELINE_ROUND) baseline = await settledMin('baseline');
+    if (round === BASELINE_ROUND) baseline = await settledWorkspace('baseline');
     if (round % 10 === 0) log(`第 ${round}/${cfg.rounds} 轮完成`);
   }
-  baseline ||= await settledMin('baseline');
   // Final value: let the page settle, then take the minimum of several
   // samples. A panel/menu/toast/card from the last round cannot be counted.
-  const last = await settledMin('final');
+  const last = await settledWorkspace('final');
   const attachedDelta = {};
   for (const key of ['total', 'titlebar', 'sidebar', 'center', 'code', 'settings', 'statusbar', 'overlays']) {
     attachedDelta[key] = last.attached[key] - baseline.attached[key];

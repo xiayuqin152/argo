@@ -9,13 +9,17 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"loom/internal/gitx"
 )
 
 // State is the lifecycle state of one root's index.
@@ -267,7 +271,10 @@ type rootIndex struct {
 
 	saveMu   sync.Mutex
 	opMu     sync.Mutex
+	dir      directoryID          // physical root of the current snapshot, guarded by opMu
 	files    map[string]*fileData // guarded by opMu
+	plain    bool                 // last full listing used the plain directory walk
+	genFiles map[string]bool      // subset admitted by Include, guarded by opMu
 	dirty    bool                 // guarded by opMu: changes not yet saved
 	dirtyGen uint64               // guarded by opMu: bumped on every dirty mutation
 
@@ -280,21 +287,29 @@ type rootIndex struct {
 	err       error
 	updated   time.Time
 	ms        int64
-	truncated bool
-	generated int  // files listed from cfg.include at the last full sync
-	genTrunc  bool // more generated files existed
+	generated int
+	listingLimits
+}
+
+// Remember the first omitted path from each listing to recognize its removal.
+type listingLimits struct {
+	overflow    string
+	genOverflow string
 }
 
 func newRootIndex(root string, cfg *config) *rootIndex {
 	x := &rootIndex{root: root, cfg: cfg, files: map[string]*fileData{}, state: StateIdle}
+	if len(cfg.include) > 0 {
+		x.genFiles = make(map[string]bool)
+	}
 	x.snap.Store(&snapshot{})
 	return x
 }
 
 func (x *rootIndex) status() Status {
-	s := x.snap.Load()
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	s := x.snap.Load()
 	st := Status{
 		Root:               x.root,
 		State:              x.state,
@@ -304,9 +319,9 @@ func (x *rootIndex) status() Status {
 		Total:              x.total.Load(),
 		Updated:            x.updated,
 		Ms:                 x.ms,
-		Truncated:          x.truncated,
+		Truncated:          x.overflow != "",
 		Generated:          x.generated,
-		GeneratedTruncated: x.genTrunc,
+		GeneratedTruncated: x.genOverflow != "",
 	}
 	if x.err != nil {
 		st.Error = x.err.Error()
@@ -472,9 +487,9 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	x.done.Store(0)
 	x.total.Store(0)
 
-	jobs, removed, truncated, gen, err := x.plan(ctx, paths)
+	jobs, removed, limits, err := x.plan(ctx, paths)
 	if err != nil {
-		x.finish(start, err)
+		x.finish(ctx, start, limits, err)
 		return err
 	}
 	x.total.Store(int64(len(jobs)))
@@ -482,12 +497,6 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 		shareSymbols(jobs, x.cfg.reuse(x.root))
 	}
 	changed, err := x.run(ctx, jobs)
-	if gen.full {
-		x.mu.Lock()
-		x.truncated = truncated
-		x.generated, x.genTrunc = gen.files, gen.truncated
-		x.mu.Unlock()
-	}
 	if len(removed) > 0 {
 		changed = append(changed, removed...)
 	}
@@ -498,19 +507,20 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 			x.publish()
 		}
 	}
-	x.finish(start, err)
+	x.finish(ctx, start, limits, err)
 	return err
 }
 
-func (x *rootIndex) finish(start time.Time, err error) {
+func (x *rootIndex) finish(ctx context.Context, start time.Time, limits listingLimits, err error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	switch {
 	case err == nil:
+		x.listingLimits, x.generated = limits, len(x.genFiles)
 		x.state, x.err = StateReady, nil
 		x.updated = time.Now()
 		x.ms = time.Since(start).Milliseconds()
-	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+	case ctx.Err() != nil:
 		// Interrupted (Close or Release): keep whatever state reads best.
 		if x.updated.IsZero() {
 			x.state = StateIdle
@@ -523,134 +533,200 @@ func (x *rootIndex) finish(start time.Time, err error) {
 	}
 }
 
-// generatedCount is what a full listing found under cfg.include.
-type generatedCount struct {
-	full      bool // the plan re-listed the whole root
-	files     int
-	truncated bool
-}
-
 // plan computes the files to examine. Caller holds opMu.
-func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []string, bool, generatedCount, error) {
-	var gen generatedCount
-	if paths == nil {
-		gen.full = true
+func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []string, listingLimits, error) {
+	limits := x.listingLimits
+	dir, err := directoryOf(x.root)
+	if err != nil {
+		return nil, nil, limits, err
+	}
+	// Replacing a directory (or retargeting its alias) can preserve every
+	// relative path, size and mtime. Only reuse files from the same root.
+	if paths == nil || dir != x.dir {
 		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, nil)
 		if err != nil {
-			return nil, nil, false, gen, err
+			return nil, nil, limits, err
 		}
-		if len(x.cfg.include) > 0 && l.usedGit {
-			g, err := listGenerated(ctx, x.root, x.cfg.include, min(x.cfg.maxGen, x.cfg.maxFiles-len(l.paths)))
+		var g listing
+		if len(x.cfg.include) > 0 && l.gitDir != "" && l.overflow == "" {
+			g, err = listGenerated(ctx, x.root, l.gitDir, x.cfg.include, min(x.cfg.maxGen, x.cfg.maxFiles-len(l.paths)), nil)
 			if err != nil {
-				return nil, nil, false, gen, err
+				return nil, nil, limits, err
 			}
 			l.paths = append(l.paths, g.paths...)
-			gen.files, gen.truncated = len(g.paths), g.truncated
+		}
+		x.plain = l.gitDir == ""
+		clear(x.genFiles)
+		for _, p := range g.paths {
+			x.genFiles[p] = true
 		}
 		listed := make(map[string]bool, len(l.paths))
-		jobs := make([]syncJob, 0, len(l.paths))
 		for _, p := range l.paths {
 			listed[p] = true
-			jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: l.blobs[p]})
 		}
 		var removed []string
 		for p := range x.files {
-			if !listed[p] {
+			if dir != x.dir || !listed[p] {
 				delete(x.files, p)
 				x.dirty = true
 				x.dirtyGen++
 				removed = append(removed, p)
 			}
 		}
-		return jobs, removed, l.truncated, gen, nil
+		x.dir = dir
+		jobs := make([]syncJob, 0, len(l.paths))
+		for _, p := range l.paths {
+			jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: l.blobs[p]})
+		}
+		return jobs, removed, listingLimits{overflow: l.overflow, genOverflow: g.overflow}, nil
 	}
-	rels := make([]string, 0, len(paths))
+	rels := make(map[string]bool, len(paths))
 	for _, p := range paths {
-		if r, ok := x.rel(p); ok {
-			rels = append(rels, r)
-		}
-	}
-	if len(rels) == 0 {
-		return nil, nil, false, gen, nil
-	}
-	want := map[string]bool{}
-	blobs := map[string]string{}
-	whole := false
-	for _, r := range rels {
-		if r == "" {
-			whole = true
-		}
-	}
-	if whole {
-		return x.plan(ctx, nil)
-	}
-	// Known files at or below each path: catches deletions, renames, and
-	// dir-replaced-by-file. Exact hits resolve in O(1); directory prefixes use
-	// binary search on the already-sorted snapshot.files in O(log N + K).
-	var prefixes []string
-	for _, r := range rels {
-		if _, ok := x.files[r]; ok {
-			want[r] = true
+		r, ok := x.rel(p)
+		if !ok {
 			continue
 		}
-		prefixes = append(prefixes, r+"/")
+		// An ignore rule can change eligibility even for files with no event.
+		if r == "" || path.Base(r) == ".gitignore" && isGitRoot(x.root) {
+			return x.plan(ctx, nil)
+		}
+		rels[r] = true
 	}
-	if len(prefixes) > 0 {
-		prevSnap := x.snap.Load()
-		if prevSnap != nil && len(prevSnap.files) == len(x.files) {
-			snapFiles := prevSnap.files
-			cmpPath := func(f *fileData, target string) int { return strings.Compare(f.path, target) }
-			for _, pref := range prefixes {
-				start, _ := slices.BinarySearchFunc(snapFiles, pref, cmpPath)
-				for i := start; i < len(snapFiles) && strings.HasPrefix(snapFiles[i].path, pref); i++ {
-					want[snapFiles[i].path] = true
-				}
+	// Reconcile just the affected subtrees. Drop missing files only after
+	// listing succeeds, and reuse their slots for additions in this batch.
+	want, stale := map[string]bool{}, map[string]bool{}
+	var toList, dirs []string
+	files := x.snap.Load().files
+	validDir := gitx.NewWorktreeDirCheck(x.root)
+nextPath:
+	for r := range rels {
+		if underPath(rels, path.Dir(r)) {
+			continue // the parent event covers this subtree
+		}
+		var info os.FileInfo
+		if validDir(path.Dir(r)) {
+			info, _ = os.Lstat(filepath.Join(x.root, filepath.FromSlash(r)))
+		}
+		// An edit to an omitted file doesn't free a slot. Losing that
+		// file (or its parent) can clear the corresponding truncation.
+		for _, omitted := range [...]string{x.overflow, x.genOverflow} {
+			if r == omitted && info != nil && info.Mode().IsRegular() {
+				continue nextPath
 			}
+			if omitted != "" && (r == omitted || strings.HasPrefix(omitted, r+"/")) {
+				return x.plan(ctx, nil)
+			}
+		}
+		if x.files[r] != nil {
+			if info != nil && info.Mode().IsRegular() {
+				if (x.plain || x.genFiles[r]) && inNestedCheckout(x.root, r) {
+					// The boundary changed before its directory event. Recheck
+					// siblings in the same checkout as well as this edit.
+					return x.plan(ctx, nil)
+				}
+				want[r] = true // known edits need no listing
+				continue
+			}
+			stale[r] = true
 		} else {
-			for p := range x.files {
-				for _, pref := range prefixes {
-					if strings.HasPrefix(p, pref) {
-						want[p] = true
-						break
-					}
-				}
+			// A deleted or replaced directory may have no child events.
+			prefix := r + "/"
+			i := sort.Search(len(files), func(i int) bool { return files[i].path >= prefix })
+			for ; i < len(files) && strings.HasPrefix(files[i].path, prefix); i++ {
+				stale[files[i].path] = true
 			}
 		}
-	}
-	// New files the listing accepts (git ignore rules, skip rules). When every
-	// updated path is already a known regular file in x.files (e.g. saving an
-	// open file in VS Code), skip spawning `git ls-files`.
-	needListing := len(prefixes) > 0
-	if !needListing {
-		for _, r := range rels {
-			base := filepath.Base(r)
-			if base == ".gitignore" || base == ".ignore" {
-				needListing = true
-				break
+		if info != nil && (info.IsDir() || info.Mode().IsRegular() && LangOf(r) != "") {
+			if info.IsDir() && len(x.cfg.include) > 0 {
+				dirs = append(dirs, r)
 			}
-			if info, statErr := os.Lstat(filepath.Join(x.root, filepath.FromSlash(r))); statErr == nil && info.IsDir() {
-				needListing = true
-				break
-			}
+			toList = append(toList, r)
 		}
 	}
-	room := x.cfg.maxFiles - len(x.files)
-	if needListing && room > 0 {
-		l, err := listFiles(ctx, x.root, len(rels)+room, rels)
+	var l listing
+	room := x.cfg.maxFiles - len(x.files) + len(stale)
+	if len(toList) > 0 && (room > 0 || x.overflow == "") {
+		var err error
+		l, err = listFiles(ctx, x.root, room, toList)
+		if errors.Is(err, syscall.E2BIG) {
+			// Long pathspecs or a large environment can still exceed ARG_MAX.
+			return x.plan(ctx, nil)
+		}
 		if err != nil {
-			return nil, nil, false, gen, err
+			return nil, nil, limits, err
+		}
+		if l.overflow != "" {
+			if len(x.genFiles) > 0 {
+				return x.plan(ctx, nil) // ordinary files take priority over generated files
+			}
+			limits = listingLimits{overflow: l.overflow}
 		}
 		for _, p := range l.paths {
 			want[p] = true
-			blobs[p] = l.blobs[p]
+			delete(stale, p)
 		}
+	}
+	if len(stale) > 0 && x.overflow != "" {
+		return x.plan(ctx, nil) // fill vacated slots from the truncated listing
+	}
+	// A generated slot can be reused within this batch. Reconcile against
+	// all candidates only when a limit affects which files should win.
+	generatedRoom := x.cfg.maxGen - len(x.genFiles)
+	if len(x.genFiles) > 0 {
+		for p := range stale {
+			if x.genFiles[p] {
+				generatedRoom++
+			}
+		}
+	}
+	generatedRoom = min(generatedRoom, room-len(l.paths))
+	if x.genOverflow != "" && generatedRoom > 0 {
+		return x.plan(ctx, nil)
+	}
+	if len(x.cfg.include) > 0 && l.gitDir != "" && limits.overflow == "" {
+		scope, err := generatedScope(ctx, x.root, x.cfg.include, toList, dirs, want)
+		if err != nil {
+			return nil, nil, limits, err
+		}
+		if generatedRoom == 0 && x.genOverflow != "" {
+			// No slot opened. Only earlier candidates could displace a
+			// generated file, and ordinary files have already been listed.
+			for p := range scope {
+				if len(x.genFiles) == 0 || afterGeneratedLimit(p, x.genOverflow) {
+					delete(scope, p)
+				}
+			}
+		}
+		g, err := listGenerated(ctx, x.root, l.gitDir, x.cfg.include, generatedRoom, scope)
+		if errors.Is(err, syscall.E2BIG) || g.overflow != "" {
+			return x.plan(ctx, nil)
+		}
+		if err != nil {
+			return nil, nil, limits, err
+		}
+		for _, p := range l.paths {
+			delete(x.genFiles, p)
+		}
+		for _, p := range g.paths {
+			x.genFiles[p] = true
+			want[p] = true
+			delete(stale, p)
+		}
+	}
+	var removed []string
+	for p := range stale {
+		delete(x.genFiles, p)
+		delete(x.files, p)
+		x.dirty = true
+		x.dirtyGen++
+		removed = append(removed, p)
 	}
 	jobs := make([]syncJob, 0, len(want))
 	for p := range want {
-		jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: blobs[p]})
+		jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: l.blobs[p]})
 	}
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i].path < jobs[j].path })
-	return jobs, nil, false, gen, nil
+	return jobs, removed, limits, nil
 }
 
 // rel converts an absolute or root-relative path to the root-relative slash
@@ -714,6 +790,10 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 	var changed []string
 	for r := range resCh {
 		x.done.Add(1)
+		if r.fd == nil {
+			// A newly listed file can disappear before its first read.
+			delete(x.genFiles, r.path)
+		}
 		if !r.changed {
 			continue
 		}
@@ -749,7 +829,7 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 	}
 	mtime, size := info.ModTime().UnixNano(), info.Size()
 	if j.old != nil && j.old.mtime == mtime && j.old.size == size && (j.blob == "" || j.old.blob == j.blob) {
-		return syncResult{path: j.path}
+		return syncResult{path: j.path, fd: j.old}
 	}
 	fd := &fileData{path: j.path, lang: lang, mtime: mtime, size: size}
 	if size > x.cfg.maxFileSize {

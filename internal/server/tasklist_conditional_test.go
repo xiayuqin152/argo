@@ -90,6 +90,70 @@ func TestListTasksConditionalRead(t *testing.T) {
 	}
 }
 
+func TestListTasksAutoSuccessorFallback(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, parent := conditionalTasksEnv(t)
+	parent.Created = time.Now().Add(-2 * recentTasks)
+	parent.Status, parent.AutoPending, parent.AutoContinue = providers.TaskDone, true, 1
+	parent.SessionID, parent.NativeHome, parent.Run = "synthetic-session", parent.Workdir, "synthetic-run"
+	parent.AutoNext = "missing-index"
+	protocolTaskFixture(t, parent, "")
+
+	successor := func(orig providers.TaskMeta, id string) providers.TaskMeta {
+		next := orig
+		next.ID, next.Prev, next.Resume, next.AutoReason = id, orig.ID, true, "unreported"
+		next.AutoPending, next.AutoNext, next.AutoContinue = false, "", 0
+		next.Created, next.Status = orig.Created.Add(time.Second), providers.TaskQueued
+		return next
+	}
+	foreign := successor(parent, "foreign")
+	foreign.Run = "foreign-run"
+	protocolTaskFixture(t, foreign, "")
+	elevated := successor(parent, "elevated")
+	elevated.Autonomy = providers.AutonomyFull
+	protocolTaskFixture(t, elevated, "")
+
+	indexed := parent
+	indexed.ID, indexed.AutoNext = "auto-indexed", "exact-successor"
+	protocolTaskFixture(t, indexed, "")
+	protocolTaskFixture(t, successor(indexed, indexed.AutoNext), "")
+
+	check := func(wantError string) {
+		t.Helper()
+		var out struct{ Tasks []taskRow }
+		w := conditionalTasksRead(t, s, ws.ID, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &out); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("list status=%d decode=%v body=%s", w.Code, err, w.Body)
+		}
+		rows := make(map[string]taskRow)
+		for _, row := range out.Tasks {
+			rows[row.ID] = row
+		}
+		row := rows[parent.ID]
+		if row.ID == "" || row.AutoPending || (wantError == "" && row.AutoError != "") || !strings.Contains(row.AutoError, wantError) {
+			t.Fatalf("fallback row: pending=%v error=%q, want error containing %q", row.AutoPending, row.AutoError, wantError)
+		}
+		if row := rows[indexed.ID]; !row.AutoPending || row.AutoError != "" {
+			t.Fatalf("indexed row: pending=%v error=%q", row.AutoPending, row.AutoError)
+		}
+		if _, visible := rows["old-successor"]; visible {
+			t.Fatal("old successor should only be visible to the fallback scan")
+		}
+	}
+
+	check("没有自动续跑")
+	old := successor(parent, "old-successor")
+	old.Status = providers.TaskDone
+	protocolTaskFixture(t, old, "")
+	check("")
+	protocolTaskFixture(t, successor(parent, "duplicate"), "")
+	check("multiple automatic successors")
+	write(t, filepath.Join(mustTasksDir(t), "broken", "meta.json"), "{broken")
+	check("read task broken")
+}
+
 func TestListTasksConditionalChanges(t *testing.T) {
 	if isolate(t) {
 		return

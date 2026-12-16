@@ -7,7 +7,8 @@
 import { h, icon, store, basename, cliLogo, asset, ensureStylesheet, debounce, morph } from './util.js';
 import { apiFor, api } from './api.js';
 import { activeHostID } from './host-client.js';
-import { app, loadProfiles, focusRef, stillFocused } from './state.js';
+import { app, focusRef, stillFocused } from './state.js';
+import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { activeSlot } from './host-storage.js';
 import { webSearchHint } from './websearch-model.js';
 import { register } from './commands.js';

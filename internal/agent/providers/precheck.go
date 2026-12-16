@@ -12,8 +12,5 @@ func CheckTaskProfile(profile model.Profile, cwd, autonomy string) error {
 // read-only status probe, matching the home its task would use. No wrapper
 // script is inspected and no credentials are returned.
 func TaskProfileEnvironment(env []string, profile model.Profile) []string {
-	if profile.NativeHome == "" {
-		return env
-	}
-	return taskHomeEnvironment(env, profile.Engine, profile.NativeHome)
+	return nativeHomeEnvironment(env, profile.Engine, profile.NativeHome)
 }

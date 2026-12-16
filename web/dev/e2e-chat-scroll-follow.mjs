@@ -53,6 +53,9 @@ async function state() { return page.evaluate(id => { const c = __loom.term.pane
 async function frames() { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 async function poll(count = 1) { await page.evaluate(async ({ id, count }) => { const c = __loom.term.paneOf(id).chat; for (let i = 0; i < count; i++) await c.poll(); }, { id: agent.id, count }); }
 async function anchor(at) {
+  // An initial reveal deliberately pins two layout frames to the latest
+  // record. Move the reader only after it has finished placing the page.
+  await page.waitForFunction(id => !__loom.term.paneOf(id).chat.pinningLayout, agent.id);
   await page.evaluate(({ id, at }) => {
     const c = __loom.term.paneOf(id).chat, rows = [...c.list.querySelectorAll('.chat-message')], node = at === 'last' ? rows.at(-1) : rows[at];
     if (at !== 'last') c.scroller.scrollTop += node.getBoundingClientRect().top - c.scroller.getBoundingClientRect().top - 24;

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,8 @@ type Server struct {
 	attachMu  sync.Mutex
 	terms     map[string]*terminal
 	creating  map[string]chan struct{} // in-flight viewer creates; lookup(id) waits per-ID if FIFO gate falls back
-	subs      map[chan Event]struct{}
+	subs      map[chan Event]net.Conn
+	conns     map[net.Conn]struct{}
 	listener  net.Listener
 	closed    bool
 	closeOnce sync.Once
@@ -71,6 +73,13 @@ func NewServer() *Server {
 	// (hostenv): a ptyd started from an Orca or Herdr pane must not hand that
 	// pane's session or HC_* coordinates to every terminal.
 	env := hostenv.StripHC(providers.ChildEnvironment(os.Environ()))
+	// ChildEnvironment augments existing PATH entries. A launcher with no
+	// PATH still needs the user's local tools for bare command names.
+	if _, ok := os.LookupEnv("PATH"); !ok {
+		if path := hostenv.ToolPath(""); path != "" {
+			env = append(env, "PATH="+path)
+		}
+	}
 	kept := env[:0]
 	for _, e := range env {
 		key, _, _ := strings.Cut(e, "=")
@@ -84,7 +93,8 @@ func NewServer() *Server {
 	s := &Server{
 		terms:     map[string]*terminal{},
 		creating:  map[string]chan struct{}{},
-		subs:      map[chan Event]struct{}{},
+		subs:      map[chan Event]net.Conn{},
+		conns:     map[net.Conn]struct{}{},
 		uid:       os.Getuid(),
 		baseEnv:   append(kept, "TERM_PROGRAM="+hostenv.Program),
 		loginArgv: []string{LoginShell(), "-l"},
@@ -263,9 +273,22 @@ func (s *Server) Serve() error {
 			continue
 		}
 		peer := peercred.PeerProcess(uc)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			conn.Close()
+			continue
+		}
+		s.conns[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
-			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+				s.wg.Done()
+			}()
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("ptyd: recovered panic handling client pid=%d: %v\n%s", peer.PID, r, debug.Stack())
@@ -292,6 +315,7 @@ func (s *Server) Close() {
 		if ln != nil {
 			ln.Close()
 		}
+		s.disconnectClients()
 		for _, t := range terms {
 			if !t.meta.External {
 				t.hangup()
@@ -310,6 +334,7 @@ func (s *Server) Close() {
 		if backend != nil {
 			backend.Close()
 		}
+		s.wg.Wait()
 		if s.socket != "" {
 			os.Remove(s.socket)
 		}
@@ -338,6 +363,7 @@ func (s *Server) CloseDetach() {
 		if ln != nil {
 			ln.Close()
 		}
+		s.disconnectClients()
 		for _, t := range terms {
 			t.detaching.Store(true)
 			t.close()
@@ -345,6 +371,7 @@ func (s *Server) CloseDetach() {
 		if backend != nil {
 			backend.CloseDetach()
 		}
+		s.wg.Wait()
 		if s.socket != "" {
 			os.Remove(s.socket)
 		}
@@ -352,6 +379,21 @@ func (s *Server) CloseDetach() {
 			s.lockFile.Close()
 		}
 	})
+}
+
+// disconnectClients interrupts handshakes, control requests and subscriptions.
+// Both shutdown paths set closed before calling it, so Serve cannot add a new
+// handler while the owner joins the existing ones.
+func (s *Server) disconnectClients() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+	}
+	s.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 // checkPeer requires the connecting process to be the same user. The
@@ -578,6 +620,7 @@ func (s *Server) request(req Request) Response {
 			}
 		}
 		s.mu.Unlock()
+		sortTerminals(terms)
 		list := make([]Info, len(terms))
 		if len(terms) == 1 {
 			list[0] = terms[0].info()
@@ -606,7 +649,6 @@ func (s *Server) request(req Request) Response {
 		}
 		// Close freezes the live manifest before hanging up children. A list
 		// racing that shutdown must not expose those hangups as CLI failures.
-		sortInfos(list)
 		return s.observationResponse(Response{OK: true, Terminals: list})
 	case "get":
 		t, err := s.lookup(req.ID)
@@ -702,12 +744,12 @@ func (s *Server) request(req Request) Response {
 	return errResponse(fmt.Errorf("unknown op %q", req.Op))
 }
 
-func sortInfos(list []Info) {
-	for i := 1; i < len(list); i++ {
-		for j := i; j > 0 && list[j].Created.Before(list[j-1].Created); j-- {
-			list[j], list[j-1] = list[j-1], list[j]
-		}
-	}
+// Created is immutable after publication. Sort the pointers before taking
+// snapshots so ordering never moves the much larger Info values.
+func sortTerminals(list []*terminal) {
+	slices.SortStableFunc(list, func(a, b *terminal) int {
+		return a.meta.Created.Compare(b.meta.Created)
+	})
 }
 
 func newTerminalID() string {
@@ -743,7 +785,7 @@ func (s *Server) terminalEnvironment(id, context string, extra []string) []strin
 // explicit command. argv remains the public Command recorded for restore.
 func (s *Server) integratedLogin(argv, env []string) ([]string, []string) {
 	command := append([]string(nil), argv...)
-	if dir, err := shellIntegration(); err != nil {
+	if dir, err := shellIntegration(true); err != nil {
 		log.Printf("ptyd: shell integration unavailable: %v", err)
 	} else {
 		command, env = integrateShell(dir, command, env)
@@ -863,6 +905,7 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		Env:           env,
 		Cols:          cols,
 		Rows:          rows,
+		Display:       spec.Display,
 		Agent:         spec.Agent,
 		LoginShell:    isLoginShell,
 		HoldStartGate: viewer != nil,
@@ -1634,27 +1677,35 @@ func (s *Server) remove(t *terminal) {
 }
 
 func (s *Server) publish(ev Event) {
+	var overflowed []net.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if ev.Type != "command_failed" && ev.Type != "agent-released" && ev.Type != "agent-attached" {
 		s.changedLocked() // created, removed, title, exit
 	}
-	for ch := range s.subs {
+	for ch, conn := range s.subs {
 		select {
 		case ch <- ev:
 		default: // a subscriber that fell behind refetches the list
 			if ev.Type == "command_failed" {
 				delete(s.subs, ch)
+				if conn != nil {
+					overflowed = append(overflowed, conn)
+				}
 				close(ch) // a lost failure must surface as a broken subscription
 			}
 		}
+	}
+	s.mu.Unlock()
+	// The writer can be blocked on a partial frame and unable to see ch close.
+	for _, conn := range overflowed {
+		conn.Close()
 	}
 }
 
 func (s *Server) subscribe(conn net.Conn) {
 	ch := make(chan Event, 256)
 	s.mu.Lock()
-	s.subs[ch] = struct{}{}
+	s.subs[ch] = conn
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -1710,6 +1761,7 @@ type terminal struct {
 	oscCwd        string   // the shell's latest OSC 7 directory
 	blocks        blockLog // command blocks (blocks.go)
 	clients       map[*client]struct{}
+	viewMu        sync.Mutex // orders focused resize/display through the backend write
 	closedClients bool
 	closing       atomic.Bool
 	detaching     atomic.Bool
@@ -1821,6 +1873,7 @@ type ctxInputSession interface {
 
 var (
 	errTerminalExited    = errors.New("terminal has exited")
+	errInvalidSize       = errors.New("invalid size")
 	errInputAlreadyStart = errors.New("terminal input already started")
 	errStartupStage      = errors.New("startup trust stage mismatch")
 	errSnapshotStale     = errors.New("startup trust snapshot changed")
@@ -2115,7 +2168,9 @@ func (t *terminal) waitLoop() {
 		close(t.exited)
 		return
 	}
-	if !t.meta.External {
+	// A failed stream can leave us waiting for the original PID to disappear.
+	// A new leader at that PID owns a different process group.
+	if !t.meta.External && procid.Start(t.meta.PID) == "" {
 		t.endGroup()
 	}
 	// Let the last output reach the buffer before announcing the exit;
@@ -2572,7 +2627,7 @@ func (t *terminal) startupInput(stage int, data []byte, path, run string, output
 
 func (t *terminal) resize(cols, rows int) error {
 	if cols < 2 || cols > 1000 || rows < 1 || rows > 1000 {
-		return errors.New("invalid size")
+		return errInvalidSize
 	}
 	t.mu.Lock()
 	if !t.meta.Alive {

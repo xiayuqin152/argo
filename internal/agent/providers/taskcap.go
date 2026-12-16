@@ -1096,6 +1096,26 @@ func TaskExecutionFromPeer(peer int) (TaskMeta, bool, error) {
 	return nearest.entry.toOwnerMeta(), true, nil
 }
 
+// A task without a lead still has a verified caller identity. Only an
+// unaffiliated terminal can select arbitrary teams.
+func verifiedTaskRun(peer int) (string, bool, error) {
+	owners, err := verifiedTaskCapOwners(peer)
+	if err != nil {
+		return "", false, err
+	}
+	if len(owners) == 0 {
+		run, err := AgentRunFromPeerReadOnly(peer)
+		return run, run != "", err
+	}
+	run := owners[0].entry.run
+	for _, owner := range owners[1:] {
+		if err := taskRunMatches(TaskMeta{ID: owner.entry.id, Run: owner.entry.run}, run); err != nil {
+			return "", false, fmt.Errorf("ambiguous task caller identity: %w", err)
+		}
+	}
+	return run, true, nil
+}
+
 // TaskRunIdentity checks message callers before interpreting the requested
 // team. An unaffiliated user may explicitly select a run; an environment
 // claim alone is never evidence of membership.
@@ -1103,24 +1123,9 @@ func TaskRunIdentity(peer int, explicit, claimed string) (string, error) {
 	if explicit != "" && claimed != "" && explicit != claimed {
 		return "", fmt.Errorf("--run cannot override the current LOOM_RUN_ID")
 	}
-	owners, err := verifiedTaskCapOwners(peer)
+	run, known, err := verifiedTaskRun(peer)
 	if err != nil {
 		return "", err
-	}
-	run, known := "", len(owners) != 0
-	if known {
-		run = owners[0].entry.run
-		for _, owner := range owners[1:] {
-			if err := taskRunMatches(TaskMeta{ID: owner.entry.id, Run: owner.entry.run}, run); err != nil {
-				return "", fmt.Errorf("ambiguous task caller identity: %w", err)
-			}
-		}
-	} else {
-		run, err = agentRunFromPeer(peer, true)
-		if err != nil {
-			return "", err
-		}
-		known = run != ""
 	}
 	selected := firstNonEmpty(explicit, claimed)
 	if known {

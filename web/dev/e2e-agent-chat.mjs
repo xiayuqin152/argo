@@ -116,6 +116,11 @@ while True:
     elif cmd.get('type')=='draft':buf=cmd['text'];draw(buf)
     elif cmd.get('type')=='draw':draw(cmd.get('text',''))
     elif cmd.get('type')=='terminal':sys.stdout.write('\r\nBACKGROUND-OUTPUT\r\n'+mark+' ');sys.stdout.flush()
+    elif cmd.get('type')=='done' and busy:
+     busy=False
+     if engine=='claude':record({'type':'user','uuid':'busy-result','message':{'content':[{'type':'tool_result','tool_use_id':'busy-call','content':'ok'}]}})
+     else:record({'type':'response_item','payload':{'type':'function_call_output','call_id':'busy-call','output':'Process exited with code 0\nok'}})
+     assistant('Test complete');draw()
     elif cmd.get('type')=='busy':
      busy=True;user('请运行测试')
      if engine=='claude':record({'type':'assistant','uuid':'busy-call','message':{'content':[{'type':'tool_use','id':'busy-call','name':'Bash','input':{'command':'go test ./busy'}}]}})
@@ -222,13 +227,39 @@ async function followLatest(pane) {
  }), 'tool result test follows the latest page');
 }
 async function pasteImage(pane) {
- await pane.locator('.chat-input').evaluate((el) => {
+ await pane.locator('.chat-input, .start-input').evaluate((el) => {
   const dt = new DataTransfer();
   const data = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/2ioAAAAASUVORK5CYII='), (c) => c.charCodeAt(0));
   dt.items.add(new File([data], 'sample.png', { type: 'image/png' }));
   const e = new Event('paste', { bubbles: true, cancelable: true }); Object.defineProperty(e, 'clipboardData', { value: dt }); el.dispatchEvent(e);
  });
- await until(() => pane.locator('.chat-attachment').count().then((n) => n > 0), 'pasted image chip');
+ await until(() => pane.locator('.chat-attachment, .start-image').count().then((n) => n > 0), 'pasted image chip');
+}
+async function checkOpeningImages(page, ws) {
+ await page.locator('.sb-mode[data-mode=session]').click();
+ for (const [driver, profile, text] of [['codex', 'FakeCodex', '图里哪一步耗时最长？'], ['claude', 'FakeClaude', '']]) {
+  const log = path.join(env.HOME, driver + '-managed-input');
+  const before = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').length : 0;
+  await page.locator('.ws-card[data-active=true] .ws-compose').click();
+  const box = page.locator('.start-box:visible').last();
+  await box.locator('.start-cli').selectOption(profile);
+  if (text) await box.locator('.start-input').fill(text);
+  await pasteImage(box);
+  const posted = page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/agents');
+  await box.locator('.start-submit').click();
+  const response = await posted;
+  ok(response.ok(), driver + ' launch accepted ' + response.status());
+  const req = response.request().postDataJSON();
+  const created = await response.json();
+  ok(req.images?.length === 1 && (req.prompt || '') === text && req.cwd === root && req.ws === ws.id, driver + ' opening message uses the current workspace');
+  const host = page.locator(`.pane[data-term="${created.id}"]`);
+  const logged = () => fs.readFileSync(log, 'utf8').slice(before).trim().split('\n').map(line => JSON.parse(line));
+  const own = host.locator('.chat-message[data-role=user]:has(.chat-message-images img)').last();
+  await until(() => own.locator('img').first().evaluate(img => img.complete && img.naturalWidth > 0), driver + ' native chat echoes the opening image');
+  ok(await own.evaluate(node => Math.abs(node.getBoundingClientRect().right - node.closest('.chat-list').getBoundingClientRect().right) < 1), driver + ' actual image is on the right');
+  assert.deepEqual(logged(), [{ images: req.images, text }]);
+  ok(true, driver + ' CLI received one complete opening, including the picture');
+ }
 }
 async function dropFile(pane) {
  await pane.locator('.chat-composer').evaluate((el) => {
@@ -462,10 +493,23 @@ try {
    await setProcess(pane, false);
    await pane.locator('.chat-message[data-role="user"]').filter({ hasText: `native welcome ${t.label}` }).scrollIntoViewIfNeeded();
    for (const theme of ['light', 'dark']) {
-    await page.emulateMedia({ colorScheme: theme }); await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
+    await page.emulateMedia({ colorScheme: theme }); await page.evaluate(async (v) => {
+     __loom.app.settings.uiAppearance = v;
+     (await import('/js/appearance.js')).applyAppearance(false);
+    }, theme);
     await setProcess(pane, true);
     const contrast = await pane.locator('.agent-chat').evaluate((root) => {
-     const rgb = (s) => s.match(/[\d.]+/g)?.map(Number);
+     // Resolve color(srgb ...) and rgb(...) in the same 8-bit color space.
+     const canvas = document.createElement('canvas');
+     canvas.width = canvas.height = 1;
+     const ctx = canvas.getContext('2d', { willReadFrequently: true });
+     const rgb = (s) => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = s;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      return [r, g, b, a / 255];
+     };
      const lum = (v) => v.slice(0, 3).map((x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((s, x, i) => s + x * [.2126, .7152, .0722][i], 0);
      return ['.chat-turn-head', '.chat-process > summary', '.chat-process-failure', '.chat-user-notice', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-keyboard-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
       const el = root.querySelector(selector); if (!el || !el.getClientRects().length || !el.textContent) return [];
@@ -476,6 +520,7 @@ try {
      });
     });
     contrasts.push({ pane: t.label, theme, values: contrast });
+    if (contrast.some((v) => v.ratio < 4.5)) console.error('Low contrast', contrast);
     ok(['.chat-process > summary', '.chat-process-failure', '.chat-user-notice'].every((selector) => contrast.some((v) => v.selector === selector)) && contrast.every((v) => v.ratio >= 4.5), `${t.label}: ${theme} chat text contrast >= 4.5:1`);
     await setProcess(pane, false);
     await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-${theme}.png`) });
@@ -514,6 +559,7 @@ try {
   await input.fill('短消息');
   const shortHeight = await input.evaluate((el) => el.clientHeight);
   await input.fill(Array.from({ length: 18 }, (_, i) => `第 ${i + 1} 行，检查输入框自动增高`).join('\n'));
+  await until(() => input.evaluate((el, h) => el.clientHeight > h, shortHeight), 'composer layout after multiline input');
   const tall = await input.evaluate((el) => ({ height: el.clientHeight, scroll: el.scrollHeight, resize: getComputedStyle(el).resize }));
   ok(tall.height > shortHeight && tall.height <= 216 && tall.scroll > tall.height && tall.resize === 'none', `${t.label}: composer grows to a bounded scrollable height`);
   await input.fill('');
@@ -585,7 +631,7 @@ try {
   await followLatest(pane);
   command(t.label, [{ type: 'busy' }]);
   await until(() => pane.locator('.chat-run').isVisible(), `${t.label} live run footer`);
-  await until(() => pane.locator('.chat-run').innerText().then((s) => s.includes('go test ./busy') && s.includes('已用时')), `${t.label} active tool and elapsed time`);
+  await until(() => pane.locator('.chat-run').evaluate(el => el.querySelector('.chat-run-text').innerText.includes('go test ./busy') && /\d+ 秒/.test(el.querySelector('time').innerText)), `${t.label} active tool and elapsed time`);
   if (t.label.endsWith('-managed')) {
    await pane.locator('.chat-input').fill('working steer check');
    ok(await pane.locator('.chat-interject').isVisible() && await pane.locator('.chat-interject').isEnabled(), `${t.label}: managed working Chat exposes enabled 插话 button`);
@@ -600,7 +646,7 @@ try {
   await runningProcess.evaluate((el) => { window.__runningProcess = el; });
   await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-running.png`) });
   await followLatest(pane);
-  await pane.locator('.chat-run').getByRole('button', { name: '打断', exact: true }).click();
+  await pane.getByRole('button', { name: '打断当前回复', exact: true }).click();
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('"interrupt"'), `${t.label} CLI interrupt key`);
   ok(true, `${t.label}: running footer interrupts the owning managed or manual CLI`);
   await until(() => pane.locator('.chat-run').isHidden(), `${t.label} footer stops`);
@@ -700,7 +746,7 @@ try {
  const queuedPane = page.locator(`.pane[data-term="${queuedTarget.id}"]`);
  await until(() => queuedPane.locator('.chat-run').isVisible(), 'queued target working before send');
  await queuedPane.locator('.chat-input').fill('other-queued');
- await queuedPane.locator('.chat-send').click();
+ await queuedPane.locator('.chat-interject[data-when=queue]').click();
  await until(() => queuedPane.locator('.chat-queue').isVisible() && queuedPane.locator('.chat-queue-row').innerText().then((s) => s.includes('other-queued')), 'queued send appears in inline .chat-queue strip');
  await queuedPane.locator('.agent-chat-toggle button').nth(1).evaluate((el) => el.click());
  await api('POST', `/api/terminals/${queuedTarget.id}/input`, { data: 'other-queued\n' });
@@ -741,11 +787,37 @@ try {
  await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('native welcome claude-managed')), 'long-session page restored after reload');
  const scroll = pane.locator('.chat-scroll');
  await until(() => scroll.evaluate((el) => el.scrollHeight > el.clientHeight + 150), 'long-session viewport has scrollable history');
- await scroll.evaluate((el) => { el.scrollTop = 80; });
- await sleep(150);
- const before = await scroll.evaluate((el) => el.scrollTop);
+ await page.waitForFunction(id => !__loom.term.paneOf(id).chat.pinningLayout, target.id);
+ const viewport = await scroll.boundingBox();
+ await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + viewport.height / 2);
+ // Register before the gesture: WebKit can pause between wheel steps.
+ await scroll.evaluate(el => {
+  el.historyScrollDone = false;
+  if ('onscrollend' in el) el.addEventListener('scrollend', () => { el.historyScrollDone = true; }, { once: true });
+  else {
+   const moved = () => {
+    clearTimeout(el.historyScrollTimer);
+    el.historyScrollTimer = setTimeout(() => {
+     el.removeEventListener('scroll', moved);
+     el.historyScrollDone = true;
+    }, 150);
+   };
+   el.addEventListener('scroll', moved);
+  }
+ });
+ await page.mouse.wheel(0, -400);
+ await page.waitForFunction(id => {
+  const chat = __loom.term.paneOf(id).chat;
+  return !chat.stuck && chat.scroller.historyScrollDone;
+ }, target.id);
+ const before = await scroll.evaluate(el => el.scrollTop);
  command(label, [{ type: 'assistant', text: 'STREAM UPDATE while reading history' }]);
- await until(() => pane.locator('.chat-jump').isVisible(), 'incremental update indicator while reading');
+ // Scrolling alone reveals the jump button. Wait for the actual new row.
+ await page.waitForFunction(id => {
+  const chat = __loom.term.paneOf(id).chat;
+  return chat.tailEnd > chat.end;
+ }, target.id);
+ ok(await pane.locator('.chat-jump').isVisible(), 'incremental update indicator while reading');
  ok(Math.abs(await scroll.evaluate((el) => el.scrollTop) - before) < 2, 'new messages preserve an upward-scrolled viewport');
  await pane.locator('.chat-jump').click();
  await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('STREAM UPDATE')), 'incremental append after jump');
@@ -846,7 +918,10 @@ try {
  await until(() => pane.locator('.chat-pending').isHidden(), 'echoed message during approval auto-clears receipt');
  for (const theme of ['light', 'dark']) {
   await page.emulateMedia({ colorScheme: theme });
-  await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
+  await page.evaluate(async (v) => {
+     __loom.app.settings.uiAppearance = v;
+     (await import('/js/appearance.js')).applyAppearance(false);
+    }, theme);
   await page.screenshot({ path: path.join(shots, `${engine}-${theme}.png`) });
  }
  // A second REAL daemon owns the remote transcript and receives the input.
@@ -892,7 +967,10 @@ try {
  ok(requests.some(r => r.method === 'GET' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/chat/navigation`), 'remote conversation search carries the owning host prefix');
  await remotePane.locator('.chat-find-result').filter({ hasText: 'remote-only chat message' }).first().click();
  await until(() => remotePane.locator('.chat-location').count(), 'remote search locates its own message');
- await remotePane.getByRole('button', { name: '关闭会话导航', exact: true }).click(); await remotePane.locator('.chat-jump').click();
+ await remotePane.getByRole('button', { name: '关闭会话导航', exact: true }).click();
+ // A short transcript can already be at the latest turn after closing search.
+ if (await remotePane.locator('.chat-jump').isVisible()) await remotePane.locator('.chat-jump').click();
+ await until(() => remotePane.locator('.chat-scroll').evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 4), 'remote conversation returns to the latest turn');
  ok(requests.some((r) => r.method === 'GET' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/chat`), 'remote chat reads carry the owning host prefix');
  ok(requests.some((r) => r.method === 'POST' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/input`), 'remote chat sends carry the owning host prefix');
  await pasteImage(remotePane); await dropFile(remotePane);
@@ -1056,6 +1134,9 @@ try {
  }
  await page.evaluate((id) => __loom.focusHost(id), remoteID);
  await page.screenshot({ path: path.join(shots, `${engine}-remote.png`) });
+ await page.evaluate(id => __loom.focusHost(id), localHostID);
+ await page.evaluate(id => __loom.switchWorkspace(id), ws.id);
+ await checkOpeningImages(page, ws);
  }
  ok(errors.length === 0, `no page errors: ${errors.join('; ')}`);
  fs.writeFileSync(`${shots}/${engine}-result.json`, JSON.stringify({ engine, base, checks, errors, diagnostics, contrasts, queuedWrites }, null, 2));

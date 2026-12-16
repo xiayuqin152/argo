@@ -3,7 +3,7 @@ import LoomKit
 import SwiftUI
 import Vision
 
-/// 「添加远程」 (api.md v1.14): paste the code `loomd pair` printed, or copy
+/// 「添加远程」 (api.md v1.14): paste the code `argo pair` printed, or copy
 /// its terminal QR code as an image and read it from the clipboard.
 struct PairingSheet: View {
     /// The host being paired again; nil to add one (or to re-pair the
@@ -17,35 +17,47 @@ struct PairingSheet: View {
     @State private var error: String?
     @State private var busy = false
     @State private var pairingTask: Task<Void, Never>?
-    @State private var sshHost = ""
-    @State private var copiedInstall = false
+    @State private var tailcat = false
+    @State private var copied = false
+
+    private var pairCommand: String { tailcat ? "argo pair --transport tailcat" : "argo pair" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(existing == nil ? "添加远程" : "重新配对「\(existing?.displayName ?? "")」").font(.headline)
-            Text("在远程终端执行 \(RemoteHint.command("pair"))；使用 Tailcat 则加上 --transport tailcat（Argo 没在运行会自动启动），把打印的配对码粘贴到下面；"
-                 + "也可以把终端里的二维码截图拷贝到剪贴板，再点「从剪贴板读取」。配对码 10 分钟内有效，只能用一次。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            // IN-01: a new dev machine gets the loomd this package carries;
-            // no Go, source build or GitHub access. Setup prints the code.
-            Text("远程还没装 Argo：填它的 SSH 地址，复制安装命令到 Mac 的终端执行。命令把这个 Argo 自带的 Argo 拷到远程并运行 argo setup，最后打印配对码。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             HStack {
-                TextField("SSH 地址", text: $sshHost, prompt: Text("例如 me@devbox"))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.body.monospaced())
-                    .accessibilityLabel("远程 SSH 地址")
-                    .onChange(of: sshHost) { _, _ in copiedInstall = false }
-                Button(copiedInstall ? "已复制" : "复制安装命令") { copyInstallCommand() }
-                    .disabled(installCommand == nil)
-                    .help(installCommandHelp)
+                Text("在远程终端执行").font(.subheadline.weight(.medium))
+                Spacer()
+                Picker("连接方式", selection: $tailcat) {
+                    Text("直连").tag(false)
+                    Text("Tailcat").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .onChange(of: tailcat) { _, _ in copied = false }
             }
-            Link("安装指引", destination: URL(string: "https://github.com/xiayuqin152/loom#连接远程")!)
-                .font(.caption)
+            HStack {
+                Text(pairCommand).font(.body.monospaced()).textSelection(.enabled)
+                Spacer()
+                Button(copied ? "已复制" : "复制命令") {
+                    NSPasteboard.general.clearContents()
+                    copied = NSPasteboard.general.setString(pairCommand, forType: .string)
+                }
+            }
+            .padding(10)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+            HStack {
+                Text(tailcat ? "两台设备无法直连时使用中继。" : "适用于 Mac 可直接访问的主机。")
+                Spacer()
+                Link("首次安装 Linux 服务", destination: URL(string: "https://github.com/xiayuqin152/argo#连接远程")!)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            Divider()
+            Text("粘贴一次性配对码，或从剪贴板读取二维码截图。配对码在 10 分钟内有效。")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
             Form {
                 TextField("名称", text: $name, prompt: Text("例如：主远程（可不填）"))
                 SecureField("配对码", text: $code, prompt: Text("argo1:… 或 argotc1:…"))
@@ -77,24 +89,6 @@ struct PairingSheet: View {
         .frame(width: 480)
         .onAppear { if let existing { name = existing.name } }
         .onDisappear { pairingTask?.cancel() }
-    }
-
-    private var installCommand: String? {
-        guard let bundle = RemoteBundle.main else { return nil }
-        return InstallCommand.make(remote: bundle.root, host: sshHost)
-    }
-
-    private var installCommandHelp: String {
-        if RemoteBundle.main == nil { return "这个 Argo 安装包没有自带远程的 Argo" }
-        if installCommand == nil { return "填写 SSH 地址，例如 me@devbox 或 ~/.ssh/config 里的别名" }
-        return "命令不含任何密钥；配对码由远程上的 argo setup 打印"
-    }
-
-    private func copyInstallCommand() {
-        guard let command = installCommand else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(command, forType: .string)
-        copiedInstall = true
     }
 
     private func readClipboard() {

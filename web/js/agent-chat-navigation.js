@@ -1,31 +1,37 @@
 import { h, icon } from './util.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { ChatWindow } from './agent-chat-window.js';
+import { plainMarkdownExcerpt } from './agent-chat-rail.js';
 
-const WIDE_STORAGE_KEY = 'argo.chat.wide';
+import { app, saveSettings } from './state.js';
+
 const liveNavs = new Set();
-function wideStorage() {
-  try {
-    if (typeof window !== 'undefined' && typeof window?.localStorage?.getItem === 'function') return window.localStorage;
-    if (typeof localStorage !== 'undefined' && typeof localStorage?.getItem === 'function') return localStorage;
-  } catch { /* storage blocked */ }
-  return null;
-}
-function readWide() {
-  try { return wideStorage()?.getItem(WIDE_STORAGE_KEY) === '1'; } catch { return false; }
-}
-function writeWide(wide) {
-  try {
-    const s = wideStorage();
-    if (!s) return;
-    if (wide) s.setItem?.(WIDE_STORAGE_KEY, '1');
-    else if (typeof s.removeItem === 'function') s.removeItem(WIDE_STORAGE_KEY);
-    else s.setItem?.(WIDE_STORAGE_KEY, '');
-  } catch { /* storage blocked */ }
+export function applyReadingSettings(settings) {
+  const root = document.documentElement.dataset;
+  const fold = String(settings.chatFoldPrompts);
+  if (root.chatWidth === settings.chatWidth && root.chatTextSize === settings.chatTextSize && root.chatFoldPrompts === fold) return;
+  // Read every pane's location before changing any widths. The user may be
+  // reading an expanded step in a long answer, well away from the tail.
+  const anchors = Array.from(liveNavs, nav => [nav, nav.chat.captureScrollState()]);
+  root.chatWidth = settings.chatWidth;
+  root.chatTextSize = settings.chatTextSize;
+  root.chatFoldPrompts = fold;
+  const full = settings.chatWidth === 'full';
+  for (const nav of liveNavs) {
+    if (nav.wide !== full) nav.applyWide(full);
+    nav.chat.scheduleResizeInput();
+  }
+  for (const [nav, anchor] of anchors) nav.chat.restoreScrollState(anchor);
 }
 
 const sameItem = (a, b) => a?.id === b?.id && a?.offset === b?.offset;
-function markedText(text, query) {
+function markedText(text, query, role) {
+  if (role === 'assistant' && query) {
+    // Keep the original when a link URL, formatting or literal code was
+    // the match. The text used for navigation is never changed.
+    const preview = plainMarkdownExcerpt(text);
+    if (preview.toLowerCase().includes(query.toLowerCase())) text = preview;
+  }
   if (!query) return [text];
   const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
   const nodes = []; let at = 0;
@@ -44,20 +50,20 @@ export class ChatNavigation {
       title: `查找本会话消息 · ${mac ? '⌘F' : 'Ctrl+F'}`,
       onclick: () => (!this.panel.hidden && this.mode === 'search' ? this.close(true) : this.open('search')),
     }, icon('search'));
-    this.outlineBtn = h('button.btn.sm', {
+    this.outlineBtn = h('button.btn.sm.chat-outline-toggle', {
       type: 'button', disabled: true, 'aria-pressed': 'false', 'aria-label': '提问目录',
       title: '浏览本会话提问目录',
       onclick: () => (!this.panel.hidden && this.mode === 'questions' ? this.close(true) : this.open('questions')),
-    }, icon('recents'));
-    const wide = readWide();
+    }, icon('outline'));
+    const wide = document.documentElement?.dataset?.chatWidth === 'full';
     this.wide = wide;
     this.wideIcon = icon(wide ? 'restore' : 'maximize');
     const wideTitle = wide ? '恢复自适应适中页宽' : '铺满当前窗格宽度';
     this.wideBtn = h('button.btn.sm.chat-wide-toggle', { type: 'button', 'aria-pressed': String(wide), 'aria-label': '铺满', title: wideTitle, onclick: () => this.toggleWide() }, this.wideIcon);
     this.wideBtn.title = wideTitle;
     this.query = h('input.text.chat-find-query', { type: 'search', 'aria-label': '查找本会话消息', placeholder: '查找本会话消息…', autocomplete: 'off' });
-    this.prev = h('button.btn.sm', { type: 'button', onclick: () => this.step(-1) }, '上一条');
-    this.next = h('button.btn.sm', { type: 'button', onclick: () => this.step(1) }, '下一条');
+    this.prev = h('button.icon-btn.chat-find-prev', { type: 'button', 'aria-label': '上一条', onclick: () => this.step(-1) }, icon('chevronDown'));
+    this.next = h('button.icon-btn', { type: 'button', 'aria-label': '下一条', onclick: () => this.step(1) }, icon('chevronDown'));
     this.status = h('span.chat-find-status', { role: 'status' });
     this.retry = h('div.chat-find-retry', { hidden: true });
     this.rows = h('div.chat-find-results', { role: 'group', 'aria-label': '会话导航结果' });
@@ -124,9 +130,8 @@ export class ChatNavigation {
   }
   updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
   toggleWide() {
-    const next = !this.wide;
-    writeWide(next);
-    for (const nav of liveNavs) nav.applyWide(next);
+    app.settings.chatWidth = this.wide ? 'comfortable' : 'full';
+    saveSettings();
   }
   applyWide(wide) {
     const next = !!wide;
@@ -146,11 +151,15 @@ export class ChatNavigation {
         this.wideBtn.replaceChildren(nextIcon);
       }
     }
-    this.chat?.scheduleResizeInput?.();
   }
   rememberFocus() {
     const el = document.activeElement;
     this.returnFocus = el ? { el, start: el.selectionStart, end: el.selectionEnd } : null;
+  }
+  // In the reading view an empty search opens the recent questions.
+  // The terminal's separate outline can retain an unrelated search draft.
+  get showingQuestions() {
+    return this.mode === 'questions' || (this.chat.sessionMode && !this.query.value.trim());
   }
   open(mode = 'search') {
     if (!this.chat.identity || this.chat.waiting) return;
@@ -158,6 +167,7 @@ export class ChatNavigation {
     this.cancel(); this.mode = mode; this.selected = null; this.hasPage = false; this.window.clear();
     if (this.el) this.el.hidden = false;
     this.panel.hidden = false; this.query.hidden = mode !== 'search';
+    this.query.placeholder = this.chat.sessionMode ? '查找会话消息，留空浏览提问' : '查找本会话消息…';
     this.searchBtn.setAttribute('aria-pressed', String(mode === 'search'));
     this.outlineBtn.setAttribute('aria-pressed', String(mode === 'questions'));
     this.paint();
@@ -213,14 +223,14 @@ export class ChatNavigation {
   async load(dir, pick = false, keepSelection = false) {
     if (this.loading || this.panel.hidden || !this.chat.identity) return;
     const query = this.mode === 'search' ? this.query.value.trim() : '';
-    if (this.mode === 'search' && !query) { this.paint(); return; }
+    if (!this.showingQuestions && !query) { this.paint(); return; }
     this.cancel();
     if (this.window.move(dir)) { this.paint(); if (pick) this.select(dir === 'before' ? this.window.visible.at(-1) : this.window.visible[0]); return; }
     const seq = this.seq, identity = this.chat.identity;
     const ctl = new AbortController(); this.controller = ctl; this.loading = true;
     const reading = this.reading = { dir, pick, keepSelection, context: this.chat.sessionContext(), mode: this.mode, query };
     this.paint();
-    const q = { session: identity.session, ...(this.mode === 'questions' ? { role: 'user' } : { q: query }) };
+    const q = { session: identity.session, ...(this.showingQuestions ? { role: 'user' } : { q: query }) };
     if (dir === 'before') q.before = this.window.start;
     if (dir === 'after') q.after = this.window.end;
     try {
@@ -241,11 +251,11 @@ export class ChatNavigation {
     } finally { if (seq === this.seq) { this.loading = false; this.reading = null; this.paint(); } }
   }
   paint() {
-    const items = this.window.visible, questions = this.mode === 'questions';
+    const items = this.window.visible, questions = this.showingQuestions;
     const before = this.window.older, after = this.window.later;
     const idle = !questions && !this.query.value.trim();
     this.status.textContent = this.error || (idle ? '输入文字查找本会话的用户与助手消息' : this.paused ? '读取已暂停，返回后继续' : this.loading ? '正在读取本会话…' : !this.hasPage ? '' :
-      [`本段 ${items.length} 条${questions ? '提问' : '匹配消息'}`, before ? '更早还有结果或未读取内容' : '已到会话开头', after ? '后面还有内容' : '已到当前末尾', this.skipped ? `略过 ${this.skipped} 条超大记录` : ''].filter(Boolean).join(' · '));
+      [`${questions ? '提问目录' : '匹配消息'} · ${items.length} 条`, before ? '更早还有内容' : '', after ? '后面还有内容' : '', this.skipped ? `略过 ${this.skipped} 条超大记录` : ''].filter(Boolean).join(' · '));
     this.status.title = this.status.textContent;
     this.status.dataset.error = String(!!this.error);
     const failed = this.failedRead;
@@ -263,7 +273,7 @@ export class ChatNavigation {
     if (key !== this.rowsKey) {
       this.rowsKey = key;
       this.rows.replaceChildren(...[...items].reverse().map(it => h('button.chat-find-result', { type: 'button', dataset: { id: it.id, offset: String(it.offset) }, onclick: () => this.select(it) },
-        h('span.chat-find-role', it.role === 'user' ? '你' : this.chat.agentLabel), h('span', ...markedText(it.text, questions ? '' : qText)))));
+        questions ? null : h('span.chat-find-role', it.role === 'user' ? '你' : this.chat.agentLabel), h('span', ...markedText(it.text, qText, it.role)))));
     }
     for (const row of this.rows.children) row.setAttribute('aria-current', String(sameItem({ id: row.dataset.id, offset: Number(row.dataset.offset) }, this.selected)));
   }

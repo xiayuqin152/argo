@@ -194,6 +194,13 @@ func TestSubmitLockRemovedByPTYKill(t *testing.T) {
 
 func fakePTYForSubmitTest(t *testing.T, handle func(req ptyd.Request) ptyd.Response) *ptyd.Client {
 	t.Helper()
+	return fakePTYWithHello(t, func() *ptyd.Response {
+		return &ptyd.Response{OK: true, Version: ptyd.Version}
+	}, handle)
+}
+
+func fakePTYWithHello(t *testing.T, hello func() *ptyd.Response, handle func(ptyd.Request) ptyd.Response) *ptyd.Client {
+	t.Helper()
 	// t.TempDir includes the full subtest name, which can exceed the Unix
 	// socket path limit. Match newEnv's short socket root and clean it after
 	// the listener and all connection goroutines have stopped.
@@ -228,7 +235,10 @@ func fakePTYForSubmitTest(t *testing.T, handle func(req ptyd.Request) ptyd.Respo
 				if _, _, err := ptyd.ReadFrame(c); err != nil {
 					return
 				}
-				_ = ptyd.WriteJSON(c, ptyd.Response{OK: true, Version: ptyd.Version})
+				reply := hello()
+				if reply == nil || ptyd.WriteJSON(c, reply) != nil || !reply.OK {
+					return
+				}
 				_, data, err := ptyd.ReadFrame(c)
 				if err != nil {
 					return

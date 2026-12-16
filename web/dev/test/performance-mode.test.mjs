@@ -13,7 +13,6 @@ import { planUnload, nextUnloadAt, EDITOR_UNLOAD, editorUnloadPolicy } from '../
 import { TermPool, DEFAULT_MAX, termPoolMax, pressureBudget, webglPressureBudget } from '../../js/termpool.js';
 import { MAX_EDITOR_TABS, MAX_EDITOR_FRAMES, editorLimits } from '../../js/layout-model.js';
 import * as transfer from '../../js/config-transfer-model.js';
-import { SIDEBAR_STYLE_KEY } from '../../js/sidebar-model.js';
 import {
   El, all, app, bus, settings, control, openPage, closePage, saved, settle, records,
 } from './support/settings-fixture.mjs';
@@ -270,7 +269,7 @@ test('quick-open cache prunes stale (>30s) and excess (>32) entries immediately 
   assert.equal(ctx.api.cache.has('fresh-39'), true, 'newest entries kept');
 });
 
-test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descriptions, and syncs browser-sleep copy', async () => {
+test('settings expose both work modes, performance presets and contextual browser-sleep copy', async () => {
   const origQuery = El.prototype.querySelector, origQueries = El.prototype.querySelectorAll;
   const match = (n, sel) => {
     if (sel === '.set-row') return n.classList.contains('set-row');
@@ -278,7 +277,7 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     if (sel === 'small') return n.tagName === 'SMALL';
     if (sel === '[data-key]') return !!n.dataset.key;
     if (sel === '[data-key]:not(.set-reset)') return !!n.dataset.key && !n.classList.contains('set-reset');
-    if (sel.includes('.set-changed')) return ['.set-changed', '.set-reset', '.set-reset-slot', '.set-read-err'].some((c) => n.classList.contains(c.slice(1)));
+    if (sel.includes('.set-changed')) return ['.set-changed', '.set-reset',  '.set-read-err'].some((c) => n.classList.contains(c.slice(1)));
     return false;
   };
   El.prototype.querySelectorAll = function (sel) { return all(this).filter((n) => n !== this && match(n, sel)); };
@@ -289,7 +288,7 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     assert.equal(app.settings.performanceMode, 'high');
     assert.equal(control(host, 'performanceMode:high').getAttribute('aria-pressed'), 'true');
     assert.equal(control(host, 'performanceMode:eco').getAttribute('aria-pressed'), 'false');
-    assert.match(host.textContent, /当前模式下普通终端缓存最多 128 个/);
+    assert.match(host.textContent, /当前最多缓存 128 个终端/);
     assert.match(host.textContent, /最多保留 32 个编辑器标签（同时运行最多 24 个窗口）/);
 
     // Switch to eco -> persists and updates copy + shows reset button with default label
@@ -297,7 +296,7 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     assert.equal(app.settings.performanceMode, 'eco');
     assert.equal(saved().performanceMode, 'eco');
     assert.equal(control(host, 'performanceMode:eco').getAttribute('aria-pressed'), 'true');
-    assert.match(host.textContent, /当前模式下普通终端缓存最多 40 个/);
+    assert.match(host.textContent, /当前最多缓存 40 个终端/);
     assert.match(host.textContent, /最多保留 12 个编辑器标签（同时运行最多 12 个窗口）/);
     const resetBtn = control(host, 'reset:performanceMode');
     assert.match(resetBtn.getAttribute('title'), /高性能（默认）/);
@@ -308,29 +307,14 @@ test('settings UI exposes 性能模式 and 侧栏风格, updates dynamic descrip
     assert.equal(saved().performanceMode, 'high');
     assert.equal(control(host, 'performanceMode:high').getAttribute('aria-pressed'), 'true');
 
-    // Appearance tab exposes 侧栏风格 synced with argo.sidebar.style
-    const requested = [];
-    const offReq = bus.on('sidebar-style-request', (s) => requested.push(s));
-    try {
-      settings.openSettings('appearance');
-      await settle();
-      assert.match(host.textContent, /与侧栏「项目」栏切换按钮实时同步/);
-      assert.doesNotMatch(host.textContent, /侧栏底部切换按钮/);
-      assert.equal(control(host, 'sidebarStyle:persona').getAttribute('aria-pressed'), 'true');
-      control(host, 'sidebarStyle:classic').click();
-      assert.equal(localStorage.getItem(SIDEBAR_STYLE_KEY), 'classic');
-      assert.deepEqual(requested, ['classic']);
-      assert.equal(control(host, 'sidebarStyle:classic').getAttribute('aria-pressed'), 'true');
-      control(host, 'sidebarStyle:persona').click();
-      assert.equal(localStorage.getItem(SIDEBAR_STYLE_KEY), 'persona');
-      assert.deepEqual(requested, ['classic', 'persona']);
-    } finally {
-      offReq();
-    }
-
+    settings.openSettings('appearance');
+    await settle();
+    assert.ok(control(host, 'workspaceMode:terminal'));
+    assert.ok(control(host, 'workspaceMode:session'));
+    assert.doesNotMatch(host.textContent, /侧栏风格/);
+    assert.ok(settings.SETTINGS_INDEX.some(e => e.sel === '[data-key="workspaceMode"]' && e.cat === 'appearance'));
     // SETTINGS_INDEX registers both controls
     assert.ok(settings.SETTINGS_INDEX.some((e) => e.sel === '[data-key="performanceMode"]' && e.cat === 'terminal'));
-    assert.ok(settings.SETTINGS_INDEX.some((e) => e.sel === '[data-key="sidebarStyle"]' && e.cat === 'appearance'));
 
     // browser-sleep row copy follows performanceMode
     const prevNative = window.loomNative;

@@ -1006,7 +1006,10 @@ func doctorPTYD(socket, proc, self string) doctorCheck {
 func doctorSupervise(dir string, now time.Time) doctorCheck {
 	c := doctorCheck{ID: "supervise", Label: "看护与重启", Status: "ok"}
 	running := "看护进程未运行（serve 不是以 --daemon 启动时没有看护）"
-	if pid := supervise.Running(dir); pid > 0 {
+	if pid, err := supervise.RunningPID(dir); err != nil {
+		c.Status, c.Detail = "unknown", "无法读取看护进程状态："+err.Error()
+		return c
+	} else if pid > 0 {
 		running = fmt.Sprintf("看护进程 pid %d", pid)
 	}
 	events, err := supervise.ReadEvents(dir, 1000)

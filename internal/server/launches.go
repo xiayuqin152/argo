@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"loom/internal/agent/model"
@@ -30,9 +32,10 @@ import (
 const (
 	pendingLaunchFile    = "launch-pending.json"
 	pendingLaunchVersion = 1
-	// Only protected pending launches use v2. Old serve leaves them untouched
-	// instead of silently dropping awaitViewer and starting without a viewer.
+	// Older servers leave unsupported records untouched instead of silently
+	// dropping the viewer requirement (v2) or opening images (v3).
 	pendingViewerVersion = 2
+	pendingImagesVersion = 3
 
 	launchWaiting   = "waiting"   // the initialisation is still running
 	launchBlocked   = "blocked"   // it failed, or the launch itself failed (Error)
@@ -92,7 +95,7 @@ type launchHub struct {
 	s        *Server
 	loadOnce sync.Once
 	mu       sync.Mutex
-	recs     map[string]*pendingLaunch
+	recs     map[string]*pendingLaunch // immutable snapshots, replaced under mu
 	started  map[string]startedLaunch
 	// byTerminal names the launch an Agent terminal replaced; the terminal
 	// view carries it so a page reload puts the terminal in that slot.
@@ -161,7 +164,7 @@ func (h *launchHub) load() {
 		if err != nil {
 			continue
 		}
-		if err := json.Unmarshal(b, &rec); err != nil || (rec.Version != pendingLaunchVersion && rec.Version != pendingViewerVersion) || rec.ID != e.Name() {
+		if err := json.Unmarshal(b, &rec); err != nil || rec.Version < pendingLaunchVersion || rec.Version > pendingImagesVersion || rec.ID != e.Name() {
 			// Kept on disk untouched: a newer loomd may know it (D68).
 			log.Printf("pending launch %s: unreadable record left in place: %v", e.Name(), err)
 			continue
@@ -174,11 +177,15 @@ func (h *launchHub) load() {
 				h.finish(&rec, t.view, false)
 				continue
 			}
-			rec.State, rec.Error = launchBlocked, "上次启动没有完成（Argo 重启了），可以重试"
-			_ = writePending(&rec)
 		}
 		h.mu.Lock()
-		h.recs[rec.ID] = &rec
+		if rec.State == launchLaunching {
+			if err := h.setStateLocked(&rec, launchBlocked, "上次启动没有完成（Argo 重启了），可以重试"); err != nil {
+				log.Printf("pending launch %s: %v", rec.ID, err)
+			}
+		} else {
+			h.recs[rec.ID] = &rec
+		}
 		h.mu.Unlock()
 	}
 }
@@ -201,8 +208,28 @@ func writePending(rec *pendingLaunch) error {
 	return store.Write(rec.ID, pendingLaunchFile, rec)
 }
 
-// removePending deletes the record and, when no run was ever created there,
-// its directory.
+// setStateLocked saves the transition before publishing it. After a claimed
+// attempt ends, a write failure leaves launching on disk and a blocked record
+// in memory. Restart reconciles launching, and the user can still cancel or retry.
+func (h *launchHub) setStateLocked(rec *pendingLaunch, state, reason string) error {
+	next := *rec
+	next.State, next.Error = state, reason
+	err := writePending(&next)
+	if err != nil {
+		err = fmt.Errorf("保存待启动记录失败：%w", err)
+		if rec.State != launchLaunching {
+			return err
+		}
+		if state != launchBlocked {
+			next.State, next.Error = launchBlocked, err.Error()
+		}
+	}
+	h.recs[rec.ID] = &next
+	return err
+}
+
+// removePending commits deletion of the record before cleaning up an empty
+// directory. A failed directory cleanup leaves the deletion committed.
 func removePending(id string) error {
 	dir, err := store.Dir(id)
 	if err != nil {
@@ -211,8 +238,8 @@ func removePending(id string) error {
 	if err := os.Remove(filepath.Join(dir, pendingLaunchFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); errors.Is(err, os.ErrNotExist) {
-		return os.RemoveAll(dir)
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+		log.Printf("pending launch %s: remove empty run directory: %v", id, err)
 	}
 	return nil
 }
@@ -230,7 +257,9 @@ func (h *launchHub) add(w http.ResponseWriter, req agentRequest, p model.Profile
 		}
 	}
 	rec := &pendingLaunch{Version: pendingLaunchVersion, ID: store.NewID(), Created: time.Now().UTC(), Worktree: st.Worktree, Request: req, Engine: p.Engine, Command: p.Command, State: launchWaiting}
-	if req.AwaitViewer && p.Engine == "codex" {
+	if len(req.Images) > 0 {
+		rec.Version = pendingImagesVersion
+	} else if req.AwaitViewer && p.Engine == "codex" {
 		rec.Version = pendingViewerVersion
 	}
 	if st.State == worktreesetup.StateFailed || st.State == worktreesetup.StateUnknown {
@@ -289,48 +318,35 @@ func (h *launchHub) step() bool {
 	still := false
 	for _, r := range waiting {
 		st, _ := worktreesetup.StatusForDir(r.Request.CWD)
+		next := launchLaunching
 		switch st.State {
 		case worktreesetup.StatePending, worktreesetup.StateRunning:
 			still = true
+			continue
 		case worktreesetup.StateFailed, worktreesetup.StateUnknown:
 			// Unknown (unreadable state file, BG88-01) holds the launch like
 			// a failure: the initialisation may still be running.
-			h.mu.Lock()
-			moved := h.recs[r.ID] == r && r.State == launchWaiting
-			if moved {
-				r.State, r.Error = launchBlocked, ""
-				_ = writePending(r)
-			}
+			next = launchBlocked
+		}
+		h.mu.Lock()
+		// An action may have replaced the record while we read setup status.
+		if h.recs[r.ID] != r {
 			h.mu.Unlock()
-			if moved {
-				h.changed(r.Request.WS)
-			}
-		default: // succeeded, or no longer an Argo worktree
-			if h.claim(r.ID, launchWaiting) {
-				_, _ = h.launch(r)
-			}
+			continue
+		}
+		err := h.setStateLocked(r, next, "")
+		current := h.recs[r.ID]
+		h.mu.Unlock()
+		if err != nil {
+			log.Printf("pending launch %s: %v", r.ID, err)
+			still = true
+		} else if next == launchBlocked {
+			h.changed(r.Request.WS)
+		} else {
+			_, _ = h.launch(current)
 		}
 	}
 	return still
-}
-
-// claim moves a record from one of states to launching; false when it is
-// gone or in another state (the user acted first).
-func (h *launchHub) claim(id string, states ...string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	r := h.recs[id]
-	if r == nil {
-		return false
-	}
-	for _, s := range states {
-		if r.State == s {
-			r.State, r.Error = launchLaunching, ""
-			_ = writePending(r)
-			return true
-		}
-	}
-	return false
 }
 
 // launch starts a claimed record's Agent. A failure keeps the record (and
@@ -347,10 +363,13 @@ func (h *launchHub) launch(r *pendingLaunch) (terminalView, error) {
 	}
 	if err != nil {
 		h.mu.Lock()
-		r.State, r.Error = launchBlocked, "启动 Agent 失败："+err.Error()
-		_ = writePending(r)
+		saveErr := h.setStateLocked(r, launchBlocked, "启动 Agent 失败："+err.Error())
 		h.mu.Unlock()
 		h.changed(req.WS)
+		if saveErr != nil {
+			log.Printf("pending launch %s: %v", r.ID, saveErr)
+			err = errors.Join(err, saveErr)
+		}
 		return terminalView{}, err
 	}
 	h.finish(r, view, true)
@@ -405,8 +424,7 @@ func (s *Server) listLaunches(w http.ResponseWriter, r *http.Request) {
 	var recs []*pendingLaunch
 	for _, rec := range h.recs {
 		if ws == "" || rec.Request.WS == ws {
-			copy := *rec
-			recs = append(recs, &copy)
+			recs = append(recs, rec)
 		}
 	}
 	out := []launchView{}
@@ -424,19 +442,23 @@ func (s *Server) listLaunches(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) launchRecord(w http.ResponseWriter, r *http.Request) (*pendingLaunch, bool) {
-	h := s.launches
+// lockAction returns an actionable record with h.mu held, or replies and
+// releases the lock when the record is gone or already launching.
+func (h *launchHub) lockAction(w http.ResponseWriter, r *http.Request) *pendingLaunch {
 	h.ensureLoaded()
 	h.mu.Lock()
 	rec := h.recs[r.PathValue("id")]
-	h.mu.Unlock()
 	if rec == nil {
+		h.mu.Unlock()
 		launchGone(w)
-		return nil, false
+		return nil
 	}
-	// Each action re-checks the state under h.mu: loomd may claim the
-	// record for its own launch between this read and the action.
-	return rec, true
+	if rec.State == launchLaunching {
+		h.mu.Unlock()
+		launchingConflict(w)
+		return nil
+	}
+	return rec
 }
 
 func launchGone(w http.ResponseWriter) {
@@ -450,28 +472,18 @@ func launchingConflict(w http.ResponseWriter) {
 // POST /api/launches/{id}/cancel: the Agent is not started; the
 // initialisation itself keeps running (it belongs to the worktree).
 func (s *Server) cancelLaunch(w http.ResponseWriter, r *http.Request) {
-	rec, ok := s.launchRecord(w, r)
-	if !ok {
-		return
-	}
 	h := s.launches
-	h.mu.Lock()
-	if h.recs[rec.ID] != rec {
-		h.mu.Unlock()
-		launchGone(w)
+	rec := h.lockAction(w, r)
+	if rec == nil {
 		return
 	}
-	if rec.State == launchLaunching {
+	if err := removePending(rec.ID); err != nil {
 		h.mu.Unlock()
-		launchingConflict(w)
+		fail(w, err)
 		return
 	}
 	delete(h.recs, rec.ID)
-	err := removePending(rec.ID)
 	h.mu.Unlock()
-	if err != nil {
-		log.Printf("pending launch %s: remove record: %v", rec.ID, err)
-	}
 	h.changed(rec.Request.WS)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -479,15 +491,23 @@ func (s *Server) cancelLaunch(w http.ResponseWriter, r *http.Request) {
 // POST /api/launches/{id}/skip: start now. A running initialisation
 // is stopped first, so the Agent never runs beside it (v1.43 rule).
 func (s *Server) skipLaunch(w http.ResponseWriter, r *http.Request) {
-	rec, ok := s.launchRecord(w, r)
-	if !ok {
+	h := s.launches
+	prev := h.lockAction(w, r)
+	if prev == nil {
 		return
 	}
-	h := s.launches
-	if !h.claim(rec.ID, launchWaiting, launchBlocked) {
+	if prev.State != launchWaiting && prev.State != launchBlocked {
+		h.mu.Unlock()
 		launchingConflict(w)
 		return
 	}
+	if err := h.setStateLocked(prev, launchLaunching, ""); err != nil {
+		h.mu.Unlock()
+		fail(w, err)
+		return
+	}
+	rec := h.recs[prev.ID]
+	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	st, err := worktreesetup.Cancel(ctx, rec.Request.CWD)
 	cancel()
@@ -496,11 +516,13 @@ func (s *Server) skipLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		h.mu.Lock()
-		rec.State = launchWaiting
-		_ = writePending(rec)
+		saveErr := h.setStateLocked(rec, prev.State, prev.Error)
 		h.mu.Unlock()
+		if saveErr != nil {
+			h.changed(rec.Request.WS)
+		}
 		h.wake()
-		fail(w, err)
+		fail(w, errors.Join(err, saveErr))
 		return
 	}
 	view, err := h.launch(rec)
@@ -516,34 +538,44 @@ func (s *Server) skipLaunch(w http.ResponseWriter, r *http.Request) {
 // check and the rerun happen under h.mu, so a skip that claimed the record
 // meanwhile never has an initialisation started beside its Agent.
 func (s *Server) retryLaunch(w http.ResponseWriter, r *http.Request) {
-	rec, ok := s.launchRecord(w, r)
-	if !ok {
-		return
-	}
 	h := s.launches
-	h.mu.Lock()
-	if h.recs[rec.ID] != rec {
-		h.mu.Unlock()
-		launchGone(w)
-		return
-	}
-	if rec.State == launchLaunching {
-		h.mu.Unlock()
-		launchingConflict(w)
+	rec := h.lockAction(w, r)
+	if rec == nil {
 		return
 	}
 	if st, _ := worktreesetup.StatusForDir(rec.Request.CWD); st.State == worktreesetup.StateFailed {
-		if _, err := worktreesetup.Retry(rec.Request.CWD); err != nil && !errors.Is(err, worktreesetup.ErrConflict) {
+		// Claim on disk before starting another setup. If the daemon stops
+		// before it can save waiting, recovery leaves the launch blocked.
+		if err := h.setStateLocked(rec, launchLaunching, ""); err != nil {
 			h.mu.Unlock()
 			fail(w, err)
 			return
 		}
+		claimed := h.recs[rec.ID]
+		if _, err := worktreesetup.Retry(rec.Request.CWD); err != nil && !errors.Is(err, worktreesetup.ErrConflict) {
+			saveErr := h.setStateLocked(claimed, rec.State, rec.Error)
+			h.mu.Unlock()
+			if saveErr != nil {
+				h.changed(rec.Request.WS)
+			} else if rec.State == launchWaiting {
+				h.wake()
+			}
+			fail(w, errors.Join(err, saveErr))
+			return
+		}
+		rec = claimed
 	}
-	rec.State, rec.Error = launchWaiting, ""
-	_ = writePending(rec)
-	view := *rec
+	if err := h.setStateLocked(rec, launchWaiting, ""); err != nil {
+		h.mu.Unlock()
+		if rec.State == launchLaunching {
+			h.changed(rec.Request.WS)
+		}
+		fail(w, err)
+		return
+	}
+	view := h.recs[rec.ID]
 	h.mu.Unlock()
 	h.changed(rec.Request.WS)
 	h.wake()
-	writeJSON(w, http.StatusAccepted, h.viewOf(&view, nil))
+	writeJSON(w, http.StatusAccepted, h.viewOf(view, nil))
 }

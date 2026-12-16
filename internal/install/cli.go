@@ -49,7 +49,9 @@ func (l Layout) ensureAlias(alias string) error {
 	if old == target || old == l.Link {
 		return nil
 	}
-	if l.madeByArgo(old) {
+	// A custom installation can provide a missing CLI, but it does not
+	// own the existing alias of a separate installation in this directory.
+	if binname.IsPath(l.Link) && l.madeByArgo(old) {
 		return symlinkAtomic(target, alias)
 	}
 	return fmt.Errorf("%s 已存在，保留原文件", alias)

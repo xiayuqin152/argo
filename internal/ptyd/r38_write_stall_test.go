@@ -100,6 +100,17 @@ func newMockHCSessionForWriteTest(t *testing.T) (*hcSession, *[]byte, *sync.Mute
 	return sess, &written, &writtenMu, cleanup
 }
 
+func waitForMockHCWrites(t *testing.T, sess *hcSession) {
+	t.Helper()
+	// net.Pipe can finish a write before the mock records it. The mock
+	// records earlier DATA frames before replying to terminal.get.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := sess.fc.TerminalGet(ctx, sess.addr); err != nil {
+		t.Fatalf("wait for mock to record input: %v", err)
+	}
+}
+
 // Bug #13: multi-chunk Agent paste stalled in unreadSlaveInput >= limit must
 // back off exponentially, abort after hcInputStallTimeout with no progress, and
 // release writeMu so subsequent input is not deadlocked.
@@ -223,6 +234,7 @@ func TestHCWriteInputInterruptWakesStalledPaste(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stalled paste goroutine did not exit after interrupt")
 	}
+	waitForMockHCWrites(t, sess)
 	writtenMu.Lock()
 	got := append([]byte(nil), (*written)...)
 	writtenMu.Unlock()
@@ -664,6 +676,7 @@ func TestHCWriteInputWaitingOnWriteMuAbortsOnPriorInterrupt(t *testing.T) {
 	if err := <-p2Err; !errors.Is(err, errInputInterrupted) {
 		t.Fatalf("Paste2 err = %v, want errInputInterrupted", err)
 	}
+	waitForMockHCWrites(t, sess)
 	writtenMu.Lock()
 	got := append([]byte(nil), (*written)...)
 	writtenMu.Unlock()
@@ -733,6 +746,7 @@ func TestHCWriteInputInterChunkInterruptAndCancel(t *testing.T) {
 		if !errors.Is(err, errInputInterrupted) {
 			t.Fatalf("echoing agent paste after chunk 1 err = %v, want errInputInterrupted", err)
 		}
+		waitForMockHCWrites(t, sess)
 		writtenMu.Lock()
 		n = len(*written)
 		writtenMu.Unlock()
@@ -752,45 +766,42 @@ func TestHCWriteInputInterChunkInterruptAndCancel(t *testing.T) {
 			sess:   sess,
 			exited: make(chan struct{}),
 		}
-		waitWritten := func(want int) int {
-			deadline := time.Now().Add(time.Second)
-			for time.Now().Before(deadline) {
-				writtenMu.Lock()
-				n := len(*written)
-				writtenMu.Unlock()
-				if n >= want {
-					return n
-				}
-				time.Sleep(time.Millisecond)
-			}
+		writtenBytes := func() int {
+			waitForMockHCWrites(t, sess)
 			writtenMu.Lock()
 			defer writtenMu.Unlock()
 			return len(*written)
 		}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		var checkCalls atomic.Int32
-		err := sess.WriteInputContext(ctx, term, bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), true, 0, term.interruptSeq.Load(), func() error {
-			if checkCalls.Add(1) == 1 {
-				// Cancel during chunk 1 so chunk 2 sees ctx.Err() at loop top.
-				cancel()
+		// check runs before a chunk reaches the socket. Cancellation there
+		// must suppress that chunk, even when the write slot is free.
+		for _, cancelBefore := range []int{1, 2} {
+			ctx, cancel := context.WithCancel(t.Context())
+			checks := 0
+			err := sess.WriteInputContext(ctx, term, bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), true, 0, term.interruptSeq.Load(), func() error {
+				checks++
+				if checks == cancelBefore {
+					cancel()
+				}
+				return nil
+			})
+			cancel()
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("non-agent cancel err = %v, want context.Canceled", err)
 			}
-			return nil
-		})
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("non-agent cancel err = %v, want context.Canceled", err)
-		}
-		if n := waitWritten(hcPlainInputChunkBytes); n != hcPlainInputChunkBytes {
-			t.Fatalf("non-agent wrote %d bytes after chunk-1 cancel, want 1 chunk (%d)", n, hcPlainInputChunkBytes)
+			if n, want := writtenBytes(), (cancelBefore-1)*hcPlainInputChunkBytes; n != want {
+				t.Fatalf("cancel before chunk %d wrote %d bytes, want %d", cancelBefore, n, want)
+			}
 		}
 
 		// Interrupt between non-agent chunks must also stop before chunk 2.
 		writtenMu.Lock()
 		*written = nil
 		writtenMu.Unlock()
-		checkCalls.Store(0)
-		err = sess.WriteInputContext(context.Background(), term, bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), true, 0, term.interruptSeq.Load(), func() error {
-			if checkCalls.Add(1) == 2 {
+		checks := 0
+		err := sess.WriteInputContext(context.Background(), term, bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), true, 0, term.interruptSeq.Load(), func() error {
+			checks++
+			if checks == 2 {
 				term.signalInterrupt()
 			}
 			return nil
@@ -798,7 +809,7 @@ func TestHCWriteInputInterChunkInterruptAndCancel(t *testing.T) {
 		if !errors.Is(err, errInputInterrupted) {
 			t.Fatalf("non-agent interrupt err = %v, want errInputInterrupted", err)
 		}
-		if n := waitWritten(hcPlainInputChunkBytes); n != hcPlainInputChunkBytes {
+		if n := writtenBytes(); n != hcPlainInputChunkBytes {
 			t.Fatalf("non-agent wrote %d bytes after chunk-1 interrupt, want 1 chunk (%d)", n, hcPlainInputChunkBytes)
 		}
 	})

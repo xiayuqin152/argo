@@ -124,6 +124,26 @@ func TestClaudeResumedInWorktreeResolvesOriginalProjectTranscript(t *testing.T) 
 	}
 }
 
+func TestClaudeWorktreeFallbackStaysInBoundHome(t *testing.T) {
+	t.Parallel()
+	a, b := t.TempDir(), t.TempDir()
+	id := "c668592e-6f57-4c3b-8b8d-71daadd499f3"
+	path := func(home, project string) string {
+		return filepath.Join(home, "projects", project, id+".jsonl")
+	}
+	m := model.Manifest{CWD: "/worktree", Profile: model.Profile{Engine: "claude"}, RootSessionID: id, NativeHome: a, Transcript: path(a, "orig")}
+	writeLines(t, m.Transcript, claudePrompt("2026-11-01T10:00:00Z", "other copy"))
+	hook := Binding{SessionID: id, Transcript: path(b, ClaudeProjectPath(m.CWD))}
+	if got := claudeTranscript(m, hook); got != hook.Transcript {
+		t.Errorf("unwritten hook in B read another home: %q", got)
+	}
+	real := path(b, "orig")
+	writeLines(t, real, claudePrompt("2026-11-01T10:00:00Z", "right copy"))
+	if got := claudeTranscript(m, hook); got != real {
+		t.Errorf("worktree lookup left bound home: %q, want %q", got, real)
+	}
+}
+
 func TestClaudeTranscriptPathResolvesSymlinkedCWDDirectly(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()

@@ -54,12 +54,11 @@ final class HostStore: ObservableObject {
     /// 「备份并重置」: only after the original is in a backup file.
     func backupAndReset() {
         do {
-            let backup = try archive.backupAndReset()
+            let backup = try archive.backupAndReset(keepingLocalFrom: hosts)
             storageError = nil
-            hosts = []
+            hosts = archive.hosts
             unreadable = []
             recoveryNotice = "原远程列表已备份为 \(backup.path)，列表已重置，需要重新配对"
-            _ = ensureLocalHost()
         } catch { storageError = error.localizedDescription }
     }
 
@@ -78,7 +77,7 @@ final class HostStore: ObservableObject {
         hosts.first { $0.address.caseInsensitiveCompare(address) == .orderedSame && $0.gatewayPort == port }
     }
 
-    /// Saves edits to a paired host (name, auto upgrade). A new host gets its
+    /// Saves edits to a paired host. A new host gets its
     /// local ports on first connect (port probing stays off the main thread).
     func save(_ host: LoomHost) throws {
         var host = host

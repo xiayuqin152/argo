@@ -175,7 +175,7 @@ func TestConditionalWakeLifecycle(t *testing.T) {
 			if mode == "draft" {
 				saved := resumeScreen
 				resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
-					sc, err := saved(s, id)
+					sc, err := s.PTY.Screen(id)
 					if id == source.ID {
 						sc.Lines[sc.CursorY] += "user draft"
 						sc.CursorX += 10

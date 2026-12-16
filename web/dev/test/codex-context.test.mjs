@@ -6,10 +6,11 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { overlayPage } from './support/overlay-page.mjs';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
+import { canSwitchGroup } from '../../js/profile-switch-model.js';
 import { beginNavigation } from '../../js/navigation.js';
 import { restartBlock, busyNow, batchText } from '../../js/restart-model.js';
 import { interruptBlock } from '../../js/interrupt-model.js';
-import { taskLaunches, taskAgentPrompt } from '../../js/taskflow-model.js';
+import { taskLaunches, taskAgentPrompt, claimPending, startedPaths } from '../../js/taskflow-model.js';
 import { failureContext } from '../../js/failure-diagnostics-model.js';
 
 const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
@@ -56,7 +57,7 @@ async function fixture() {
   }]));
   Object.assign(p.context, {
     h: p.util.h, modal: p.ui.modal, createImeGuard, bindImeGuard, app: p.app, focusRef, stillFocused, apiFor, failureContext, beginNavigation,
-    cachedProfiles: () => null,
+    cachedProfiles: () => null, refreshProfiles: host => apiFor(host).profiles(),
     bus: { emit: noop, on: noop }, toast: (...args) => errors.push(args), toastError: (...args) => errors.push(args),
     cur: () => 'root:/repo', defaultRoot: () => '/repo', useCLI: noop, size: () => ({ cols: 80, rows: 24 }),
     addTab: info => { adopted.push(info); return info; }, addTabColumn: info => info, addPaneColumn: noop,
@@ -265,13 +266,105 @@ test('the worktree task launch forwards the chosen session options to interactiv
   assert.equal(request.context, 'task:new-task'); assert.equal(request.leader, true);
 });
 
+async function taskLaunchPage() {
+  const p = await fixture();
+  const messages = [], events = new Map(), sent = [];
+  const repos = ['first', 'middle', 'last'].map(name => ({ name, path: '/work/' + name, root: '/' + name }));
+  const task = { name: 'batch', nonce: 'original', roots: repos.map(x => x.path) };
+  const ws = { id: 'shared', tasks: [task], roots: repos.map(x => ({ path: x.path, repo: x.root })) };
+  p.app.wsId = ws.id;
+  p.app.hostID = 'local';
+  const launch = { profiles: Object.fromEntries(repos.map(x => [x.root, 'Codex fixture'])) };
+  const backend = p.backend;
+  const saved = new Map();
+  Object.assign(backend, {
+    workspaces: async () => [ws], launches: async () => [], terminals: async () => [],
+    createAgent: async body => { sent.push(body.cwd); return { id: 't'+sent.length, ws: body.ws }; },
+  });
+  Object.assign(p.context, {
+    taskLaunches, taskAgentPrompt, startedPaths, claimPending, taskKey: name => 'task:' + name,
+    activeHostID: () => p.app.hostID, hostFocused: host => host === p.app.hostID,
+    basename: path => path.split('/').at(-1), AGENT_STAGGER_MS: 0,
+    toast: (...args) => messages.push(args), refreshProjectViews: noop, hintWorktreeSetup: noop,
+    bus: {
+      on(name, listener) { events.set(name, listener); return () => events.delete(name); },
+      emit(name, data) { return events.get(name)?.(data); },
+    },
+    sessionStorage: {
+      getItem: k => saved.get(k), setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k),
+    },
+  });
+  vm.runInContext(section(read('tasks.js'), 'export async function launchTaskAgents(', '\n// WF-01: 「添加仓库'), p.context);
+  const load = rows => {
+    saved.set('loom.task.pendingCreates', JSON.stringify(rows));
+    vm.runInContext(section(read('tasks.js'), 'async function applied(', 'function freshen('), p.context);
+  };
+  return { ...p, repos, ws, task, launch, saved, load, sent, messages, events };
+}
+
+test('a host switch after the first accepted launch pauses the batch, then skips running and pending worktrees', async () => {
+  const p = await taskLaunchPage();
+  const create = p.backend.createAgent;
+  p.backend.createAgent = async body => {
+    const reply = await create(body);
+    p.app.hostID = 'other';
+    return reply;
+  };
+  await p.context.launchTaskAgents('batch', p.repos, p.launch, { nonce: 'original' });
+  assert.deepEqual(p.sent, ['/work/first']);
+  assert.match(p.messages.at(-1)[0], /还有 2 个/);
+  p.backend.createAgent = create;
+  p.backend.launches = async () => [{ cwd: '/work/middle' }];
+  p.events.set('open-in-workspace', async ({ hostID, ws, then }) => {
+    assert.equal(hostID, 'local');
+    assert.equal(ws, 'shared');
+    p.app.hostID = hostID;
+    await then();
+  });
+  await p.messages.at(-1)[2].action.run();
+  assert.deepEqual(p.sent, ['/work/first', '/work/last']);
+  assert.equal(p.calls.every(c => c.host === 'local'), true);
+});
+
+test('clicking a held launch cannot start agents in a same-named replacement task', async () => {
+  const p = await taskLaunchPage();
+  p.task.nonce = 'replacement';
+  await p.context.launchTaskAgents('batch', p.repos, p.launch, { nonce: 'original', recheck: true });
+  assert.deepEqual(p.sent, []);
+  assert.match(p.messages.at(-1)[0], /工作树已变化/);
+});
+
+test('a reload recovers only recent tasks on the host that created them and checks the live workspace before launching', async () => {
+  const p = await taskLaunchPage();
+  const entry = { name: 'batch', nonce: 'original', ws: 'shared', hostID: 'local', launch: p.launch, at: Date.now() };
+  p.app.hostID = 'other';
+  p.app.workspaces = [];
+  let resolve;
+  p.backend.workspaces = () => new Promise(r => { resolve = r; });
+  p.load([entry, { ...entry, nonce: 'expired', at: Date.now() - 121000 }]);
+  assert.deepEqual(JSON.parse(p.saved.get('loom.task.pendingCreates')), [entry]);
+  p.events.get('workspace')();
+  assert.equal(p.calls.length, 0);
+  p.app.hostID = 'local';
+  p.events.get('workspace')();
+  assert.equal(p.calls[0].name, 'workspaces');
+  p.app.hostID = 'other';
+  resolve([p.ws]);
+  await flush();
+  assert.deepEqual(p.sent, []);
+  assert.equal(p.calls.every(c => c.host === 'local'), true);
+  assert.match(p.messages.at(-1)[0], /还有 3 个/);
+  assert.equal(p.events.has('workspace'), false);
+  assert.equal(p.saved.has('loom.task.pendingCreates'), false);
+});
+
 test('actual add menu preserves this launch selection across the form and forwards it to Codex LD only', async () => {
   const p = await fixture();
   const profiles = [{ name: 'Codex fixture', engine: 'codex', available: true }, { name: 'Claude fixture', engine: 'claude', available: true }];
   Object.assign(p.context, {
     activeHostID: () => p.app.hostID, hostFocused: h => h === p.app.hostID,
     cachedProfiles: () => profiles, refreshProfiles: async () => profiles,
-    groupProfiles: items => [{ header: 'CLIs', items }], RECENT_CLIS: () => 'recent',
+    canSwitchGroup, groupProfiles: items => [{ header: 'CLIs', items }], RECENT_CLIS: () => 'recent',
     contextRoots: () => ['/repo'], taskRepos: () => [], taskBrief: () => null, briefPrompt: () => '',
     codexRulesOf: new Map(), checkCodexRules: noop, contextMenu: p.ui.contextMenu, closeMenu: p.ui.closeMenu,
     AUTONOMY: [], levelOf: () => ({ label: '完全自主', short: '' }), levelBlocked: () => '',

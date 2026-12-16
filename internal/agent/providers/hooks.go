@@ -350,7 +350,7 @@ func writeClaudeObserverPlugin(runID, executable string) (string, error) {
 	for _, name := range observedHooks {
 		hooks[name] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}
 	}
-	b, err := json.MarshalIndent(map[string]any{"hooks": hooks}, "", "  ")
+	b, err := json.Marshal(map[string]any{"hooks": hooks})
 	if err != nil {
 		return "", err
 	}
@@ -1102,8 +1102,8 @@ func codexRoot(path, id string) bool {
 	// SessionStart may arrive before the first transcript record is flushed.
 	// A child has parent metadata when its record is available. The first root
 	// hook owns binding.json via O_EXCL; descendants cannot replace it.
-	p, err := readCodexMeta(path)
-	return err == nil && str(p["id"]) == id && str(p["parent_thread_id"]) == "" && str(nested(p["source"], "subagent", "thread_spawn", "parent_thread_id")) == ""
+	meta, ok := readCodexRoot(path)
+	return ok && meta.ID == id
 }
 
 // hookActiveMarker is an in-memory compacted replay event representing a folded
@@ -2554,7 +2554,9 @@ var explicitBindingCache = struct {
 	byPath map[string]cachedBinding
 }{byPath: map[string]cachedBinding{}}
 
-func bindingReadCached(run string) (Binding, error) {
+// ReadBinding reads the observed binding, reusing an unchanged record. Unlike
+// BindExplicit it distinguishes a missing file from an unreadable one.
+func ReadBinding(run string) (Binding, error) {
 	dir, err := store.Dir(run)
 	if err != nil {
 		return Binding{}, err
@@ -2598,7 +2600,7 @@ func bindingReadCached(run string) (Binding, error) {
 func bindingReadForTeam(id, name string, value any) error {
 	if name == "binding.json" {
 		if dst, ok := value.(*Binding); ok {
-			b, err := bindingReadCached(id)
+			b, err := ReadBinding(id)
 			if err != nil {
 				return err
 			}
@@ -2613,10 +2615,14 @@ func bindingReadForTeam(id, name string, value any) error {
 // binding wins over the launch manifest: it moves with /clear, /resume and
 // /new, while the manifest keeps the session the run started with.
 func BindExplicit(m model.Manifest) Binding {
-	fallback := Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
-	observed, err := bindingReadCached(m.ID)
-	if err != nil || observed.SessionID == "" {
-		return fallback
+	b, err := ReadBinding(m.ID)
+	if err == nil && b.SessionID != "" {
+		return b
 	}
-	return observed
+	// A path-only Codex binding can already be on another thread. Reusing
+	// the launch ID here would fence the wrong session on /clear.
+	if err == nil && m.Profile.Engine == "codex" && b.Transcript != "" {
+		return CodexRootBinding(codexHome(m), "", b)
+	}
+	return Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
 }

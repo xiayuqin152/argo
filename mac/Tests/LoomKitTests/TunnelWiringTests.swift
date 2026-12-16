@@ -294,17 +294,12 @@ extension TunnelWiringTests {
         XCTAssertTrue(channels.contains("let hadSplice = flow.splice != nil"))
     }
 
-    func testControlQueueQoSUpgradeOffloadMonotonicHeartbeatViabilityAndSocksTimeoutCleanup() throws {
+    func testControlQueueQoSMonotonicHeartbeatViabilityAndSocksTimeoutCleanup() throws {
         let hostSession = read("HostSession.swift")
         XCTAssertTrue(hostSession.contains("DispatchQueue(label: \"loom.host-session.\\(hostID.uuidString.lowercased())\", qos: .userInitiated)"))
         XCTAssertTrue(source.contains("DispatchQueue(label: \"loom.tunnel\", qos: .userInitiated)"))
 
-        let upgrade = try LoomSource.slice(source, from: "public func upgrade(", to: "// MARK: Lifecycle")
-        XCTAssertTrue(upgrade.contains("queue: dataQueue, progress: progress"), "50 MB upgrade I/O must run on dataQueue")
-        XCTAssertTrue(upgrade.contains("self.dataQueue.async {"))
-        XCTAssertTrue(upgrade.contains("self.queue.async { self.halt(error) }"), "fatal halt must hop back to control queue")
-        XCTAssertTrue(upgrade.contains("self.dataQueue.async { request.cancel() }"))
-
+        XCTAssertFalse(source.contains("public func upgrade("))
         XCTAssertTrue(source.contains("private var upSince: TimeInterval?"))
         XCTAssertTrue(source.contains("private var lastInbound: TimeInterval = MonotonicClock.now()"))
         let beat = try LoomSource.slice(source, from: "private func beat(_ g: Int)", to: "/// Closes the control stream")

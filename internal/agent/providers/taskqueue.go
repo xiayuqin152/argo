@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,8 +148,8 @@ type TaskUsage struct {
 }
 
 // readTaskUsage is replaced by tests.
-var readTaskUsage = func() (TaskUsage, error) {
-	u, err := hostres.ReadUsage()
+var readTaskUsage = func(ctx context.Context) (TaskUsage, error) {
+	u, err := hostres.ReadUsageContext(ctx)
 	if err != nil {
 		return TaskUsage{}, err
 	}
@@ -291,7 +292,7 @@ func (a *admission) upstreamStatus() (UpstreamGate, error) {
 	return *a.upstream, nil
 }
 
-func (a *admission) hold(active []TaskMeta, t TaskMeta) (reason, message string, err error) {
+func (a *admission) hold(ctx context.Context, active []TaskMeta, t TaskMeta) (reason, message string, err error) {
 	if t.NotBefore != nil && time.Now().Before(*t.NotBefore) {
 		return QueueBackoff, fmt.Sprintf("上游中断，%s 后自动续跑（第 %d/%d 次）", t.NotBefore.Local().Format("15:04:05"), t.AutoRound, t.AutoLimit), nil
 	}
@@ -305,14 +306,14 @@ func (a *admission) hold(active []TaskMeta, t TaskMeta) (reason, message string,
 	if gate.Mode == UpstreamRecovery && len(active) >= gate.Limit {
 		return QueueUpstream, gate.Reason, nil
 	}
-	return a.gate()
+	return a.gate(ctx)
 }
 
 // gate is the machine-wide part of admission, shared by tasks and checks:
 // the load (when tasks.maxLoad is on), then the sampled CPU and memory, then
 // the spacing after the last admission (a load that is still low may not
 // show it yet).
-func (a *admission) gate() (reason, message string, err error) {
+func (a *admission) gate(ctx context.Context) (reason, message string, err error) {
 	upstream, err := a.upstreamStatus()
 	if err != nil {
 		return "", "", err
@@ -334,8 +335,11 @@ func (a *admission) gate() (reason, message string, err error) {
 	}
 	if a.limits.MaxCPU > 0 || a.limits.MaxMem > 0 {
 		if !a.usageRead {
+			usage, uerr := readTaskUsage(ctx)
+			if err := ctx.Err(); err != nil {
+				return "", "", err
+			}
 			a.usageRead = true
-			usage, uerr := readTaskUsage()
 			if uerr != nil {
 				a.usageErr = uerr
 			} else {
@@ -631,6 +635,14 @@ func parseTaskLimits(path string, raw json.RawMessage) (TaskLimits, error) {
 // lock in the tasks directory and returns its release. Closing the file drops
 // the flock; the caller must keep it only for the critical section.
 func lockQueue() (release func(), err error) {
+	f, err := flockQueue(".queue.lock", syscall.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+func flockQueue(name string, mode int) (*os.File, error) {
 	dir, err := TasksDir()
 	if err != nil {
 		return nil, err
@@ -638,12 +650,12 @@ func lockQueue() (release func(), err error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, ".queue.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		err = syscall.Flock(int(f.Fd()), mode)
 		if !errors.Is(err, syscall.EINTR) {
 			break
 		}
@@ -652,7 +664,7 @@ func lockQueue() (release func(), err error) {
 		f.Close()
 		return nil, err
 	}
-	return func() { f.Close() }, nil
+	return f, nil
 }
 
 // withQueueLock runs fn under lockQueue.
@@ -694,20 +706,40 @@ func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
 // sure a queue waker is running.
 func DrainQueue() error {
 	return withQueueLock(func() error {
-		held, _, err := drainQueueLocked()
-		if err != nil {
-			// A failed drain still leaves a waker for a task that only time
-			// releases; it retries the drain (TA-1).
-			if recorded := timeHeldRecorded(); recorded != nil {
-				return errors.Join(err, ensureQueueWaker(*recorded))
-			}
-			return err
-		}
-		if held == nil {
-			return nil
-		}
-		return ensureQueueWaker(*held)
+		held, _, err := drainQueueLocked(context.Background())
+		return wakeQueueLocked(held, err)
 	})
+}
+
+// A waiter can still observe results while another process owns the queue.
+func tryDrainQueue(ctx context.Context) (bool, error) {
+	f, ok, err := tryQueueFile(".queue.lock")
+	if err != nil || !ok {
+		return false, err
+	}
+	defer f.Close()
+	held, _, err := drainQueueLocked(ctx)
+	if waitInterrupted(ctx, err) {
+		// A partial drain may already have queued work for a timed retry.
+		// A failure starting its waker is distinct from the interruption.
+		return false, wakeQueueLocked(timeHeldRecorded(), nil)
+	}
+	return true, wakeQueueLocked(held, err)
+}
+
+func wakeQueueLocked(held *TaskMeta, err error) error {
+	if err != nil {
+		// A failed drain still leaves a waker for a task that only time
+		// releases; it retries the drain (TA-1).
+		if recorded := timeHeldRecorded(); recorded != nil {
+			return errors.Join(err, ensureQueueWaker(*recorded))
+		}
+		return err
+	}
+	if held == nil {
+		return nil
+	}
+	return ensureQueueWaker(*held)
 }
 
 // A stop writer may exit before reaching the direct parent. Follow only
@@ -729,11 +761,15 @@ func automaticAncestorCancelled(t TaskMeta, byID map[string]TaskMeta) bool {
 // drainQueueLocked returns a task that only time can release (the load, a
 // CPU/memory sample or an automatic continuation's backoff), if any, and
 // when to look again.
-func drainQueueLocked() (*TaskMeta, time.Time, error) {
+func drainQueueLocked(ctx context.Context) (*TaskMeta, time.Time, error) {
 	tasks, err := ListTasks()
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	return drainTasksLocked(ctx, tasks)
+}
+
+func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Time, error) {
 	var queued []TaskMeta
 	prerequisites := map[string]bool{}
 	for _, t := range tasks {
@@ -754,7 +790,7 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		if !prerequisites[t.ID] || t.Ended() || t.Status == TaskQueued {
 			continue
 		}
-		fresh, err := RefreshTask(t.ID)
+		fresh, err := RefreshTaskContext(ctx, t.ID)
 		if err != nil {
 			var incomplete taskCleanupIncompleteError
 			if !errors.As(err, &incomplete) || fresh.Ended() {
@@ -787,8 +823,11 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		return ri < rj || ri == rj && queued[i].Created.Before(queued[j].Created)
 	})
 	for _, t := range queued {
+		if err := ctx.Err(); err != nil {
+			return nil, time.Time{}, err
+		}
 		if t.StopRequested || automaticAncestorCancelled(t, byID) {
-			if _, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+			updated, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
 				if cur.Ended() {
 					return false
 				}
@@ -797,9 +836,11 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 				cur.Status, cur.Finished, cur.PID, cur.RunnerPID = TaskCancelled, &finished, 0, 0
 				cur.QueueReason, cur.QueueMessage = "", ""
 				return true
-			}); err != nil {
+			})
+			if err != nil {
 				return nil, time.Time{}, err
 			}
+			byID[updated.ID] = updated
 			continue
 		}
 		// Dependencies gate a queued task. A terminal prerequisite that is not
@@ -812,7 +853,7 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		if len(t.After) > 0 {
 			ready, blocked := afterState(t, byID)
 			if blocked != "" {
-				updated, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+				updated, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
 					if cur.Ended() || cur.Status != TaskQueued || cur.BlockedReason != "" {
 						return false
 					}
@@ -839,7 +880,7 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		// reached, so each one records why it waits. A per-CLI limit may
 		// still let a later task of another CLI start.
 		if reason == "" {
-			if reason, message, err = admit.hold(active, t); err != nil {
+			if reason, message, err = admit.hold(ctx, active, t); err != nil {
 				return nil, time.Time{}, err
 			}
 		}
@@ -852,20 +893,19 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 					wake = at
 				}
 			}
-			if err := noteQueueReason(t, reason, message); err != nil {
+			if err := noteQueueReason(ctx, t, reason, message); err != nil {
 				return nil, time.Time{}, err
 			}
 			continue
 		}
-		started, err := claimAndSpawn(t)
+		started, err := claimAndSpawn(ctx, t)
 		if err != nil {
-			// Record the failure and continue with the next queued task;
-			// one broken launch must not wedge the whole queue.
-			_ = failTask(t, err)
-			continue
+			return nil, time.Time{}, err
 		}
-		active = append(active, started)
-		admit.admitted()
+		if started.Status == TaskStarting {
+			active = append(active, started)
+			admit.admitted()
+		}
 	}
 	return held, wake, nil
 }
@@ -903,11 +943,11 @@ func pendingAfter(t TaskMeta, byID map[string]TaskMeta) []string {
 
 // noteQueueReason records why a queued task still waits; it writes only
 // when the reason changed.
-func noteQueueReason(t TaskMeta, reason, message string) error {
+func noteQueueReason(ctx context.Context, t TaskMeta, reason, message string) error {
 	if t.QueueReason == reason && t.QueueMessage == message {
 		return nil
 	}
-	_, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+	_, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
 		if cur.Ended() || cur.Status != TaskQueued || cur.QueueReason == reason && cur.QueueMessage == message {
 			return false
 		}
@@ -917,35 +957,13 @@ func noteQueueReason(t TaskMeta, reason, message string) error {
 	return err
 }
 
-// tryDrainLock takes the queue waker's lock without waiting; ok is false
-// when another waker holds it.
-func tryDrainLock() (f *os.File, ok bool, err error) {
-	dir, err := TasksDir()
-	if err != nil {
-		return nil, false, err
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, false, err
-	}
-	f, err = os.OpenFile(filepath.Join(dir, ".drain.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, false, err
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
+// tryQueueFile returns ok=false on contention without waiting.
+func tryQueueFile(name string) (*os.File, bool, error) {
+	f, err := flockQueue(name, syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		f.Close()
 		return nil, false, nil
 	}
-	if err != nil {
-		f.Close()
-		return nil, false, err
-	}
-	return f, true, nil
+	return f, err == nil, err
 }
 
 // ensureQueueWaker starts `loomd task _drain` (RunQueueWaker) unless one is
@@ -954,7 +972,7 @@ func tryDrainLock() (f *os.File, ok bool, err error) {
 // will see it. Two wakers started back to back settle on one: the second
 // cannot take the lock and exits.
 func ensureQueueWaker(t TaskMeta) error {
-	f, ok, err := tryDrainLock()
+	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
 	}
@@ -992,7 +1010,7 @@ func ensureQueueWaker(t TaskMeta) error {
 // while a task is still recorded as waiting for time (TA-1). Only one runs
 // per tasks directory.
 func RunQueueWaker() error {
-	f, ok, err := tryDrainLock()
+	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
 	}
@@ -1010,7 +1028,7 @@ func RunQueueWaker() error {
 		done := false
 		wake := time.Now().Add(taskLoadRecheck)
 		err := withQueueLock(func() error {
-			held, at, err := drainQueueLocked()
+			held, at, err := drainQueueLocked(context.Background())
 			if err != nil {
 				held = timeHeldRecorded()
 			} else {
@@ -1048,30 +1066,42 @@ func timeHeldRecorded() *TaskMeta {
 
 // claimAndSpawn marks a queued task pending and starts its runner. It runs
 // under the queue lock, so two processes cannot claim the same task.
-func claimAndSpawn(t TaskMeta) (TaskMeta, error) {
+func claimAndSpawn(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	// Interactive writers may have arrived while this task was queued.
+	var launchErr error
 	if !t.ForceShared && t.Origin != TaskOriginSchedule {
-		if err := checkInteractiveWriters(t); err != nil {
-			return t, err
-		}
+		launchErr = checkInteractiveWriters(t)
 	}
-	scopeProbe() // before Dispatched starts the StartTimeout clock, as in StartTaskSpec
-	t, err := updateTask(t.ID, func(cur *TaskMeta) bool {
-		if cur.Ended() || cur.Status != TaskQueued {
-			return false
-		}
-		now := time.Now().UTC()
-		cur.Status, cur.Dispatched = TaskStarting, &now
-		cur.QueueReason, cur.QueueMessage = "", ""
-		return true
-	})
+	if launchErr == nil {
+		scopeProbe() // before Dispatched starts the StartTimeout clock, as in StartTaskSpec
+	}
+	// A waiter may abandon lock acquisition. Once claimed, publish the
+	// dispatch with its runner PID or its failure under the same lock.
+	lock, err := lockTaskFile(ctx, t.ID, syscall.LOCK_EX)
 	if err != nil {
 		return t, err
 	}
-	if t.Status != TaskStarting {
-		return t, nil
+	defer lock.Close()
+	cur, err := ReadTask(t.ID)
+	if err != nil || cur.Status != TaskQueued {
+		return cur, err
 	}
-	return spawnTaskRunner(t)
+	if err := ctx.Err(); err != nil {
+		return cur, err
+	}
+	if launchErr == nil {
+		now := time.Now().UTC()
+		cur.Status, cur.Dispatched = TaskStarting, &now
+		cur.QueueReason, cur.QueueMessage = "", ""
+		started, err := spawnTaskRunnerLocked(cur)
+		if err == nil {
+			return started, nil
+		}
+		launchErr = err
+	}
+	// A failed launch does not occupy a slot or wedge later queue items.
+	cur.recordFailure(launchErr)
+	return cur, writeTask(cur)
 }
 
 // afterState decides whether a dependent task may run. reported_done is the

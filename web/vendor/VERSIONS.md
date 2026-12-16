@@ -59,12 +59,25 @@ existing full-refresh-on-reveal path. These cases and the same-cell-count grid
 resize are covered by `web/dev/test/xterm-atlas-texture.test.mjs` without a
 browser or GPU.
 
+When a terminal closes or switches to a different atlas, the cache detaches
+the scratch canvas if it still belongs to that terminal's DOM. The next glyph
+can reattach it to another owner. This keeps the shared atlas from retaining
+the previous terminal, its event handlers and its scrollback.
+
 `WebglRenderer`'s constructor also registers `_renderLayers`/`_canvas`/atlas
 disposal before appending `_canvas` and wraps `_initializeWebGLState()` in
 `try { ... } catch (h) { this.dispose(); throw h; }`, so a failed WebGL
 initialization (for example, shader compilation or context loss during startup)
-never leaks orphan canvases, the 600 ms cursor blink timer, the ResizeObserver,
-or event listeners. Covered by `web/dev/test/xterm-atlas-texture.test.mjs`.
+never leaks orphan canvases, the 600 ms cursor blink timer, or event listeners.
+Covered by `web/dev/test/xterm-atlas-texture.test.mjs`.
+
+`WebglRenderer.handleResize` owns both the framebuffer and the WebGL viewport.
+The extra canvas `ResizeObserver` could replace the framebuffer with dimensions
+from a rounded CSS box after the viewport had been set in grid pixels. On a
+2× Chromium viewport this clipped the top and right of a resized terminal.
+Grid, font, window and DPR changes still run through xterm's render service.
+Check the first and last cells in `web/dev/e2e-terminal-theme-fit.mjs --dpr 2`
+and the atlas pixel tests above when upgrading.
 
 `xterm/xterm.mjs` has a local patch to xterm 6.0.0's
 `RenderService.handleSelectionChanged`: scroll events with no previous or new

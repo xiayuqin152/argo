@@ -1,0 +1,150 @@
+#!/bin/sh
+# Release packaging substitutes the version and both asset checksums.
+set -eu
+
+version='@VERSION@'
+amd64_sha256='@AMD64_SHA256@'
+arm64_sha256='@ARM64_SHA256@'
+releases=https://github.com/xiayuqin152/argo/releases
+bin_dir=$HOME/.local/bin
+store=${XDG_DATA_HOME:-$HOME/.local/share}/loom/bin
+
+has_install() {
+    command -v "$1" >/dev/null 2>&1 && return 0
+    # The public link can be missing while a managed version still exists.
+    for path in "$bin_dir/$1" "$store"/*/"$1"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+show_migration() {
+    printf '%s\n' \
+        "从 $releases/tag/$version 下载对应架构的文件并核对 SHA256。" \
+        "  argo-linux-amd64  $amd64_sha256" \
+        "  argo-linux-arm64  $arm64_sha256" \
+        '先给新程序执行权限，记录原启动参数和链接路径。选择对应架构执行预检。' \
+        '  chmod +x argo-linux-amd64 && ./argo-linux-amd64 update --check --binary ./argo-linux-amd64' \
+        '  chmod +x argo-linux-arm64 && ./argo-linux-arm64 update --check --binary ./argo-linux-arm64' \
+        '预检通过后，按原管理方式停服并执行对应架构的安装命令。自定义入口请加 --link PATH。' \
+        '  ./argo-linux-amd64 install' \
+        '  ./argo-linux-arm64 install' \
+        '按原方式启动后用 argo status 核对版本。' >&2
+    exit 1
+}
+
+require_fresh_install() {
+    if has_install argo; then
+        printf '%s\n' '已安装 Argo。支持更新的版本可运行 argo update（默认路径为 ~/.local/bin/argo）。' \
+            '当前版本如果没有 update 命令，请按以下步骤手动迁移。' >&2
+        show_migration
+    fi
+    if has_install loomd; then
+        printf '%s\n' '检测到旧版 loomd，请按以下步骤手动迁移到 Argo。' >&2
+        show_migration
+    fi
+}
+
+usage() {
+    printf '%s\n' \
+        '用法  sh argo-install.sh [--binary PATH] [--proxy URL] [--transport direct|tailcat]' \
+        '                       [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH]' \
+        '                       [--confirm-terminals CODE]' \
+        '仅用于 Linux 首次安装，启用自启动并生成配对码。已安装的主机请使用 argo update。' \
+        '--binary 指定同一版本的离线程序。--proxy 用于下载并保存为服务代理。'
+}
+
+# Keep each setup argument intact (including spaces and empty values).
+# Rotate the remaining options behind the originals, omitting --binary.
+remaining=$#
+offline=
+proxy=
+while [ "$remaining" -gt 0 ]; do
+    arg=$1
+    shift
+    remaining=$((remaining - 1))
+    name=${arg%%=*}
+    case "$name" in --*) name=${name#-} ;; esac
+    case "$name" in
+        -h|-help) usage; exit 0 ;;
+        -binary|-proxy|-transport|-host|-rg-tarball|-vscode-tarball|-confirm-terminals) ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    case "$arg" in
+        *=*) value=${arg#*=} ;;
+        *)
+            if [ "$remaining" -eq 0 ]; then
+                printf '%s 需要参数。\n' "$name" >&2
+                exit 2
+            fi
+            value=$1
+            shift
+            remaining=$((remaining - 1))
+            ;;
+    esac
+    case "$name" in
+        -binary)
+            if [ -n "$offline" ] || [ ! -f "$value" ]; then
+                printf '%s\n' '请用 --binary 指定一个已下载的 Linux 程序。' >&2
+                exit 2
+            fi
+            offline=$value
+            continue
+            ;;
+        -proxy) proxy=$value ;;
+    esac
+    set -- "$@" "-$name" "$value"
+done
+
+require_fresh_install
+os=$(uname -s)
+if [ "$os" != Linux ]; then
+    printf '此安装脚本适用于 Linux，当前系统为 %s。\n' "$os" >&2
+    exit 1
+fi
+machine=$(uname -m)
+case "$machine" in
+    x86_64|amd64) arch=amd64; sha256=$amd64_sha256 ;;
+    aarch64|arm64) arch=arm64; sha256=$arm64_sha256 ;;
+    *) printf '暂不支持 Linux %s。\n' "$machine" >&2; exit 1 ;;
+esac
+
+tmp_dir=$(mktemp -d -- "${TMPDIR:-/tmp}/argo-install.XXXXXXXX")
+trap 'rm -rf -- "$tmp_dir"' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+asset=argo-linux-$arch
+binary=$tmp_dir/$asset
+if [ -n "$offline" ]; then
+    cp -- "$offline" "$binary"
+else
+    (
+        if [ -n "$proxy" ]; then
+            export https_proxy="$proxy" HTTPS_PROXY="$proxy"
+        fi
+        curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$binary" "$releases/download/$version/$asset"
+    )
+fi
+
+actual=$(sha256sum < "$binary")
+expected=$(printf '%s' "$sha256" | tr 'ABCDEF' 'abcdef')
+if [ "${actual%% *}" != "$expected" ]; then
+    printf '%s 的 SHA256 校验失败。\n' "$asset" >&2
+    exit 1
+fi
+
+chmod 700 "$binary"
+# setup installs once and runs autostart and pairing from the stable link.
+require_fresh_install
+"$binary" setup "$@" || {
+    status=$?
+    if [ -x "$bin_dir/argo" ]; then
+        printf '%s\n' 'Argo 已安装。修复上述错误后，请用 ~/.local/bin/argo setup 重试，沿用原参数并去掉 --binary 及其路径。' >&2
+    fi
+    exit "$status"
+}

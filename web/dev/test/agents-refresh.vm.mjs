@@ -57,9 +57,6 @@ const special = {
     // envelope with its own validator, so publication runs each window.
     apiFor: (hostID) => ({ agents: (wsID) => { reads.push({ hostID, wsID, at: now }); return Promise.resolve({ notModified: false, etag: `etag-${hostID}-${wsID}-${now}`, data: [{ run: `summary-${hostID}-${wsID}` }] }); } }),
   },
-  './terminals.js': {
-    allPanes: () => [{ kind: 'agent-session', onAgents: (runs) => paneRuns.push([...runs]) }],
-  },
   './notify-bridge-model.js': {
     createVisibleReporter: () => noop,
     createNotifySettingsSync: () => ({ start: noop, changed: noop, reply: noop }),
@@ -89,7 +86,7 @@ async function load(specifier) {
   if (modules.has(specifier)) return modules.get(specifier);
   let module;
   if (specifier === './agents.js') {
-    module = new vm.SourceTextModule(agentsSource, { context, identifier: agentsFile });
+    module = new vm.SourceTextModule(agentsSource + "\nexport const observeInspector = p => { inspector = p; };", { context, identifier: agentsFile });
   } else if (specifier === './util.js') {
     module = new vm.SourceTextModule(utilSource, { context, identifier: utilFile });
   } else if (specifier === './host-client.js') {
@@ -110,6 +107,7 @@ async function load(specifier) {
 }
 const agents = await load('./agents.js');
 await agents.evaluate();
+agents.namespace.observeInspector({ onAgents: runs => paneRuns.push([...runs]) });
 const host = modules.get('./host-client.js').namespace;
 host.setHostDirectory([{ id: A }, { id: B }]);
 const app = context.__app;

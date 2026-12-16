@@ -1,9 +1,13 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +17,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/control"
+	"loom/internal/gitx"
 	"loom/internal/workspace"
 )
 
@@ -68,20 +73,21 @@ type taskRowCheck struct {
 }
 
 // taskIndex keeps parsed task records between requests; a record is read
-// again only when its meta.json changed (inode, size, mtime). Once a record
-// satisfies old(meta, now), its full TaskMeta is evicted into oldIDs so old
-// history neither consumes permanent heap nor gets stat'ed again, and whether
-// a task belongs to a workspace is cached per directory (BG1-19).
+// again only when its meta.json changed (inode, size, mtime). Old records
+// keep only file stamps. Confirmable checks are probed on each list, while
+// the rest of old history is probed periodically.
 type taskIndex struct {
-	mu         sync.Mutex
-	dir        string
-	dirStamp   taskDirStamp
-	dirValid   bool
-	dirGen     uint64
-	known      map[string]taskEntry  // active / recent (!old) readable tasks
-	oldIDs     map[string]struct{}   // ended tasks older than recentTasks (full TaskMeta evicted)
-	pendingIDs map[string]struct{}   // mid-creation or broken task IDs to re-stat even without ReadDir
-	where      map[taskWhereKey]bool // workspace roots + task directories → inside
+	mu           sync.Mutex
+	dir          string
+	dirStamp     taskDirStamp
+	dirValid     bool
+	dirGen       uint64
+	known        map[string]*taskEntry    // active / recent (!old) readable tasks
+	oldIDs       map[string]taskMetaStamp // ended tasks older than recentTasks (full TaskMeta evicted)
+	oldCheckIDs  map[string]taskMetaStamp // oldIDs whose default check can be confirmed or retried
+	oldRefreshAt time.Time
+	pendingIDs   map[string]struct{}  // mid-creation or broken task IDs to re-stat even without ReadDir
+	where        map[string]fileStamp // non-symlink entries keyed by real path and validated by parent
 }
 
 type taskDirStamp struct {
@@ -97,12 +103,6 @@ type taskMetaStamp struct {
 	mod  int64
 }
 
-type taskWhereKey struct {
-	wsKey   string
-	workdir string
-	repo    string
-}
-
 type taskEntry struct {
 	stamp taskMetaStamp
 	meta  providers.TaskMeta
@@ -115,6 +115,10 @@ const recentTasks = 24 * time.Hour
 // taskListDirMtimeGuard prevents skipping os.ReadDir while TasksDir's mtime
 // could still sit inside the same filesystem timestamp granularity tick.
 const taskListDirMtimeGuard = 2 * time.Second
+
+// Metadata can change without changing TasksDir's stamp. Revisit settled
+// history less often than regular polls to pick up those changes as well.
+const taskListOldRefreshInterval = 30 * time.Second
 
 // old reports a task that ended longer than recentTasks ago.
 func old(t providers.TaskMeta, now time.Time) bool {
@@ -138,8 +142,8 @@ func taskDirStampOf(info os.FileInfo) taskDirStamp {
 	return st
 }
 
-// list returns the readable task records that are running or ended within
-// recentTasks, and the ones that could not be read.
+// list returns the readable task records that are active, recent or waiting
+// on the user, and the ones that could not be read.
 func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 	dir, err := providers.TasksDir()
 	if err != nil {
@@ -151,6 +155,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		if x.dir == dir {
 			clear(x.known)
 			clear(x.oldIDs)
+			clear(x.oldCheckIDs)
 			clear(x.pendingIDs)
 			x.dirValid = false
 			x.dirGen++
@@ -172,24 +177,30 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		x.dirGen++
 		clear(x.known)
 		clear(x.oldIDs)
+		clear(x.oldCheckIDs)
 		clear(x.pendingIDs)
 	}
 	startGen := x.dirGen
 	needReadDir := !x.dirValid || x.dirStamp != curDirStamp || !outsideGranularity
-	snapshot := make(map[string]taskEntry, len(x.known))
-	for id, entry := range x.known {
-		snapshot[id] = entry
-	}
+	snapshot := maps.Clone(x.known)
 	pendingSnap := make([]string, 0, len(x.pendingIDs))
 	for id := range x.pendingIDs {
 		pendingSnap = append(pendingSnap, id)
 	}
-	var oldSnap map[string]struct{}
+	var oldSnap map[string]taskMetaStamp
 	if needReadDir {
-		oldSnap = make(map[string]struct{}, len(x.oldIDs))
-		for id := range x.oldIDs {
-			oldSnap[id] = struct{}{}
+		oldSnap = maps.Clone(x.oldIDs)
+	}
+	var probeOld map[string]taskMetaStamp
+	if !now.Before(x.oldRefreshAt) {
+		x.oldRefreshAt = now.Add(taskListOldRefreshInterval)
+		if needReadDir {
+			probeOld = oldSnap
+		} else {
+			probeOld = maps.Clone(x.oldIDs)
 		}
+	} else {
+		probeOld = maps.Clone(x.oldCheckIDs)
 	}
 	x.mu.Unlock()
 
@@ -202,6 +213,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			if x.dir == dir {
 				clear(x.known)
 				clear(x.oldIDs)
+				clear(x.oldCheckIDs)
 				clear(x.pendingIDs)
 				x.dirValid = false
 				x.dirGen++
@@ -221,12 +233,14 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			id := e.Name()
 			allPresent[id] = struct{}{}
 			if _, isOld := oldSnap[id]; isOld {
-				continue // finished long ago: full TaskMeta already evicted, not stat'ed
+				if _, probe := probeOld[id]; !probe {
+					continue
+				}
 			}
 			toCheck = append(toCheck, id)
 		}
 	} else {
-		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap))
+		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap)+len(probeOld))
 		for id := range snapshot {
 			toCheck = append(toCheck, id)
 		}
@@ -235,26 +249,23 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 				toCheck = append(toCheck, id)
 			}
 		}
+		for id := range probeOld {
+			toCheck = append(toCheck, id)
+		}
 	}
 
-	var updated map[string]taskEntry
-	var newlyOld map[string]struct{}
+	type oldEntry struct {
+		stamp       taskMetaStamp
+		confirmable bool
+	}
+	var updated map[string]*taskEntry
+	var newlyOld map[string]oldEntry
 	var stillPending map[string]struct{}
-	var resolvedPending map[string]struct{}
-	var out []providers.TaskMeta
+	out := make([]providers.TaskMeta, 0, len(snapshot))
 	var broken []string
 	for _, id := range toCheck {
-		if entry, ok := snapshot[id]; ok && old(entry.meta, now) {
-			if newlyOld == nil {
-				newlyOld = map[string]struct{}{}
-			}
-			newlyOld[id] = struct{}{}
-			continue
-		}
-		path, err := providers.TaskFile(id, "meta.json")
-		if err != nil {
-			continue
-		}
+		// IDs come from directory entries in this exact TasksDir, not a request.
+		path := filepath.Join(dir, id, "meta.json")
 		info, err := statTaskMeta(path)
 		if err != nil {
 			if stillPending == nil {
@@ -267,9 +278,13 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
 			stamp.ino = uint64(sys.Ino)
 		}
+		if prev, ok := probeOld[id]; ok && prev == stamp {
+			continue
+		}
 		entry, ok := snapshot[id]
-		if !ok || entry.stamp != stamp {
-			meta, err := providers.ReadTask(id)
+		changed := !ok || entry.stamp != stamp
+		if changed {
+			meta, err := providers.ReadTaskReadOnly(id)
 			if err != nil {
 				broken = append(broken, id)
 				if stillPending == nil {
@@ -278,39 +293,35 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 				stillPending[id] = struct{}{}
 				continue
 			}
-			entry = taskEntry{stamp: stamp, meta: meta}
-			if old(entry.meta, now) {
-				if newlyOld == nil {
-					newlyOld = map[string]struct{}{}
-				}
-				newlyOld[id] = struct{}{}
-				continue
-			}
-			if updated == nil {
-				updated = map[string]taskEntry{}
-			}
-			updated[id] = entry
-		} else if old(entry.meta, now) {
+			entry = &taskEntry{stamp: stamp, meta: meta}
+		}
+		// Confirming a check starts a runner with the task's original end time.
+		if old(entry.meta, now) && !providers.CheckInProgress(entry.meta) {
 			if newlyOld == nil {
-				newlyOld = map[string]struct{}{}
+				newlyOld = map[string]oldEntry{}
 			}
-			newlyOld[id] = struct{}{}
+			newlyOld[id] = oldEntry{
+				stamp:       stamp,
+				confirmable: entry.meta.Outcome == providers.OutcomeReportedDone && providers.CheckAwaitsConfirm(entry.meta),
+			}
 			continue
 		}
-		if resolvedPending == nil {
-			resolvedPending = map[string]struct{}{}
+		if changed {
+			if updated == nil {
+				updated = map[string]*taskEntry{}
+			}
+			updated[id] = entry
 		}
-		resolvedPending[id] = struct{}{}
 		out = append(out, entry.meta)
 	}
 
 	x.mu.Lock()
 	if x.dir == dir {
 		if x.known == nil && len(updated) > 0 {
-			x.known = make(map[string]taskEntry, len(updated))
+			x.known = make(map[string]*taskEntry, len(updated))
 		}
 		if x.oldIDs == nil && len(newlyOld) > 0 {
-			x.oldIDs = make(map[string]struct{}, len(newlyOld))
+			x.oldIDs = make(map[string]taskMetaStamp, len(newlyOld))
 		}
 		if x.pendingIDs == nil && len(stillPending) > 0 {
 			x.pendingIDs = make(map[string]struct{}, len(stillPending))
@@ -318,19 +329,27 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		for id, entry := range updated {
 			x.known[id] = entry
 			delete(x.oldIDs, id)
+			delete(x.oldCheckIDs, id)
 			delete(x.pendingIDs, id)
 		}
-		for id := range newlyOld {
-			x.oldIDs[id] = struct{}{}
+		for id, entry := range newlyOld {
+			x.oldIDs[id] = entry.stamp
+			if entry.confirmable {
+				if x.oldCheckIDs == nil {
+					x.oldCheckIDs = make(map[string]taskMetaStamp)
+				}
+				x.oldCheckIDs[id] = entry.stamp
+			} else {
+				delete(x.oldCheckIDs, id)
+			}
 			delete(x.known, id)
 			delete(x.pendingIDs, id)
 		}
 		for id := range stillPending {
 			x.pendingIDs[id] = struct{}{}
 			delete(x.known, id)
-		}
-		for id := range resolvedPending {
-			delete(x.pendingIDs, id)
+			delete(x.oldIDs, id)
+			delete(x.oldCheckIDs, id)
 		}
 		if needReadDir && x.dirGen == startGen {
 			for id := range x.known {
@@ -341,6 +360,7 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			for id := range x.oldIDs {
 				if _, ok := allPresent[id]; !ok {
 					delete(x.oldIDs, id)
+					delete(x.oldCheckIDs, id)
 				}
 			}
 			for id := range x.pendingIDs {
@@ -362,37 +382,6 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 	return out, broken, nil
 }
 
-func workspaceLocationKey(ws workspace.Workspace) string {
-	return strings.Join(ws.Paths(), "\x00")
-}
-
-// inWorkspace is taskInWorkspace, cached by the workspace's roots and the
-// task's directories.
-func (x *taskIndex) inWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
-	return x.inWorkspaceWithKey(ws, workspaceLocationKey(ws), t)
-}
-
-func (x *taskIndex) inWorkspaceWithKey(ws workspace.Workspace, wsKey string, t providers.TaskMeta) bool {
-	key := taskWhereKey{wsKey: wsKey, workdir: t.Workdir}
-	if t.Worktree != nil {
-		key.repo = t.Worktree.Repo
-	}
-	x.mu.Lock()
-	in, ok := x.where[key]
-	x.mu.Unlock()
-	if ok {
-		return in
-	}
-	in = taskInWorkspace(ws, t)
-	x.mu.Lock()
-	if x.where == nil || len(x.where) > 8192 {
-		x.where = map[taskWhereKey]bool{}
-	}
-	x.where[key] = in
-	x.mu.Unlock()
-	return in
-}
-
 // statTaskMeta is os.Stat of a task's meta.json; a variable so a test can
 // count the reads.
 var statTaskMeta = os.Stat
@@ -401,31 +390,215 @@ var statTaskMeta = os.Stat
 // unchanged directories skip ReadDir.
 var readTaskDir = os.ReadDir
 
-// taskLocation resolves a task directory against a workspace's roots; a
-// variable so a test can count the resolutions.
-var taskLocation = backgroundLocation
+// taskLocation is os.Lstat of a task directory entry; a variable so a test
+// can count the checks that miss the cache.
+var taskLocation = os.Lstat
 
-// maxTaskRows bounds GET /api/tasks.
-const maxTaskRows = 200
+const maxTaskLocations = 8192
 
-// taskInWorkspace reports whether a task's directory, or the repository its
-// Argo-managed worktree was made from, is inside one of ws's roots.
-func taskInWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
-	if path, _, _ := taskLocation(ws, t.Workdir); path != "" {
-		return true
+// A list resolves the workspace roots and each shared parent once. Only
+// ordinary entries in settled parents survive the request. Symlinks and
+// missing entries are checked afresh.
+type taskLocations struct {
+	index     *taskIndex
+	now       time.Time
+	roots     []resolvedRoot
+	parents   map[string]taskLocationParent
+	seen      map[string]bool
+	last      string
+	lastMatch bool
+}
+
+type taskLocationParent struct {
+	real   string
+	stamp  fileStamp
+	inside bool
+}
+
+func (x *taskIndex) locations(ws workspace.Workspace) taskLocations {
+	return taskLocations{
+		index: x, now: time.Now(), roots: resolveWorkspaceRoots(ws, nil),
+		parents: make(map[string]taskLocationParent),
 	}
-	if t.Worktree != nil {
-		if path, _, _ := taskLocation(ws, t.Worktree.Repo); path != "" {
+}
+
+func (l *taskLocations) includes(t *providers.TaskMeta) bool {
+	inside, _ := matchTaskWorkspace(t, func(path string) (bool, error) {
+		return l.contains(path), nil
+	})
+	return inside
+}
+
+func matchTaskWorkspace(t *providers.TaskMeta, contains func(string) (bool, error)) (bool, error) {
+	w := t.Worktree
+	if w == nil {
+		return contains(t.Workdir)
+	}
+	// The source retains the task's history after its checkout is removed.
+	inside, err := contains(w.Repo)
+	if inside || err != nil || w.RemovedAt != nil {
+		return inside, err
+	}
+	inside, err = contains(w.Path)
+	if !inside || err != nil {
+		return false, err
+	}
+	checkout, err := filepath.EvalSymlinks(filepath.Clean(w.Path))
+	if err != nil {
+		return false, nil
+	}
+	if checkout != w.Path {
+		inside, err = contains(checkout)
+	}
+	return inside && err == nil && taskCheckoutMatches(w, checkout), err
+}
+
+// A reused path only places the task if it still holds its recorded checkout.
+func taskCheckoutMatches(w *providers.TaskWorktree, checkout string) bool {
+	if !filepath.IsAbs(w.Repo) || w.Branch == "" {
+		return false
+	}
+	admin, common, ok := gitx.Dirs(checkout)
+	if !ok || admin == common || !gitx.IsGitDir(admin, common) {
+		return false
+	}
+	head, ok := gitx.ReadGitFile(filepath.Join(admin, "HEAD"))
+	ref, symbolic := strings.CutPrefix(string(head), "ref:")
+	if !ok || !symbolic || strings.TrimSpace(ref) != "refs/heads/"+w.Branch {
+		return false
+	}
+	// A copied .git file can point to the right branch from an unrelated directory.
+	backlink, ok := gitx.ReadGitFile(filepath.Join(admin, "gitdir"))
+	if !ok {
+		return false
+	}
+	target, _, ok := gitx.ParseGitPath(admin, backlink, "")
+	if !ok {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(target); err != nil || real != filepath.Join(checkout, ".git") {
+		return false
+	}
+	_, repoCommon, ok := gitx.Dirs(w.Repo)
+	if !ok {
+		repoCommon = w.Repo // bare primary
+	}
+	return sameGitDir(common, repoCommon)
+}
+
+func (l *taskLocations) contains(cwd string) bool {
+	if len(l.roots) == 0 || !filepath.IsAbs(cwd) {
+		return false
+	}
+	if cwd == l.last {
+		return l.lastMatch
+	}
+	if in, ok := l.seen[cwd]; ok {
+		return in
+	}
+	in, settled := l.match(filepath.Clean(cwd))
+	l.last, l.lastMatch = cwd, in
+	if !settled && len(l.seen) < maxTaskLocations {
+		if l.seen == nil {
+			l.seen = make(map[string]bool)
+		}
+		l.seen[cwd] = in
+	}
+	return in
+}
+
+func (l *taskLocations) inRoots(real string) bool {
+	if real == "" {
+		return false
+	}
+	for _, root := range l.roots {
+		if root.real == string(filepath.Separator) || workspace.Within(real, root.real) {
 			return true
 		}
 	}
 	return false
 }
 
+func (l *taskLocations) match(cwd string) (inside, settled bool) {
+	dir := filepath.Dir(cwd)
+	parent, ok := l.parents[dir]
+	if !ok {
+		if real, ok := resolveBackgroundCWD(context.Background(), dir); ok {
+			parent.real = real
+			parent.inside = l.inRoots(real)
+			stamp := statAnyStamp(real)
+			// A directory can become a symlink within the same parent
+			// timestamp tick. Save entries only after that tick has passed.
+			if l.now.Sub(time.Unix(0, stamp.mod)) >= taskListDirMtimeGuard &&
+				l.now.Sub(time.Unix(stamp.ctimeSec, stamp.ctimeNsec)) >= taskListDirMtimeGuard {
+				parent.stamp = stamp
+			}
+		}
+		if len(l.parents) < maxTaskLocations {
+			l.parents[dir] = parent
+		}
+	}
+	if parent.real == "" {
+		return false, false
+	}
+	real := cwd
+	if parent.real != dir {
+		real = filepath.Join(parent.real, filepath.Base(cwd))
+	}
+	settled = parent.stamp.ino != 0
+	if settled {
+		l.index.mu.Lock()
+		stamp, cached := l.index.where[real]
+		l.index.mu.Unlock()
+		if cached && stamp == parent.stamp {
+			return parent.inside || l.inRoots(real), true
+		}
+	}
+	info, err := taskLocation(real)
+	if err != nil {
+		return false, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		real, _ = resolveBackgroundCWD(context.Background(), cwd)
+		return l.inRoots(real), false
+	}
+	if settled {
+		l.index.rememberLocation(real, parent.stamp)
+	}
+	return parent.inside || l.inRoots(real), settled
+}
+
+func (x *taskIndex) rememberLocation(path string, stamp fileStamp) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.where == nil {
+		x.where = make(map[string]fileStamp)
+	}
+	if _, exists := x.where[path]; !exists && len(x.where) >= maxTaskLocations {
+		for key := range x.where {
+			delete(x.where, key)
+			break
+		}
+	}
+	x.where[path] = stamp
+}
+
+// maxTaskRows bounds GET /api/tasks.
+const maxTaskRows = 200
+
+func taskInWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
+	inside, _ := taskInWorkspaceContext(context.Background(), ws, t)
+	return inside
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
 	if err != nil {
 		fail(w, err)
+		return
+	}
+	if r.URL.Query().Get("history") == "1" {
+		s.taskHistory(w, r, ws)
 		return
 	}
 	tasks, broken, err := s.tasks.list()
@@ -435,24 +608,40 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	// The cap keeps unfinished tasks and those waiting on the user before
 	// ended ones (BG64-01); rows are then newest first.
-	keep := func(t providers.TaskMeta) bool { return !t.Ended() || providers.TaskWaitsOnUser(t) }
-	sort.SliceStable(tasks, func(i, j int) bool {
-		if a, b := keep(tasks[i]), keep(tasks[j]); a != b {
-			return a
+	// Filter before ordering. A task can hold thousands of bytes of protocol
+	// state. Sort pointers, and compute the priority just once per record.
+	type candidate struct {
+		task *providers.TaskMeta
+		keep bool
+	}
+	locations := s.tasks.locations(ws)
+	candidates := make([]candidate, 0, len(tasks))
+	for i := range tasks {
+		t := &tasks[i]
+		if locations.includes(t) {
+			candidates = append(candidates, candidate{t, !t.Ended() || providers.TaskWaitsOnUser(*t)})
 		}
-		return tasks[i].Created.After(tasks[j].Created)
+	}
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if a.keep != b.keep {
+			if a.keep {
+				return -1
+			}
+			return 1
+		}
+		if c := b.task.Created.Compare(a.task.Created); c != 0 {
+			return c
+		}
+		return strings.Compare(b.task.ID, a.task.ID)
 	})
-	rows, more := []taskRow{}, 0
-	wsKey := workspaceLocationKey(ws)
-	for _, t := range tasks {
-		if !s.tasks.inWorkspaceWithKey(ws, wsKey, t) {
-			continue
-		}
-		if len(rows) == maxTaskRows {
-			more++
-			continue
-		}
-		pending, autoErr := providers.AutoState(t)
+	n := min(maxTaskRows, len(candidates))
+	more := len(candidates) - n
+	rows := make([]taskRow, 0, n)
+	var distances gitx.BaseDistances
+	var auto providers.AutoStateLookup
+	for _, selected := range candidates[:n] {
+		t := *selected.task
+		pending, autoErr := auto.State(t)
 		row := taskRow{
 			ID: t.ID, TaskID: t.TaskID, Name: t.Name, Team: t.Team, Priority: t.Priority, Run: t.Run, CLI: t.CLI, Role: t.Role, Autonomy: t.Autonomy,
 			ParentTaskID: t.ParentTaskID, Depth: t.Level,
@@ -465,13 +654,19 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 			row.Summary = model.Clean(t.Report.Summary)
 		}
 		row.Ask = providers.TaskAsk(t)
-		row.Worktree = taskWorktreeOf(t.Worktree)
+		row.Worktree = taskWorktreeOf(r.Context(), &distances, t.Worktree)
 		if c := providers.TaskCheckView(t); c.State != "none" {
 			row.Check = &taskRowCheck{State: c.State, ExitCode: c.ExitCode}
 		}
 		rows = append(rows, row)
 	}
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Created.After(rows[j].Created) })
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Created.Equal(rows[j].Created) {
+			return rows[i].ID > rows[j].ID
+		}
+		return rows[i].Created.After(rows[j].Created)
+	})
+	sort.Strings(broken)
 	if broken == nil {
 		broken = []string{}
 	}

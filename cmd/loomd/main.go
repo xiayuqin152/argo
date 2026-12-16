@@ -27,7 +27,6 @@ import (
 	"loom/internal/extmgr"
 	"loom/internal/hostenv"
 	"loom/internal/hostres"
-	"loom/internal/install"
 	"loom/internal/loginenv"
 	"loom/internal/logrotate"
 	"loom/internal/paths"
@@ -40,13 +39,13 @@ const help = `argo — Argo's daemon on the dev machine
 Usage:
   argo serve [--port 3430] [--daemon] [--local] [--token-file PATH]
               [--link PATH]
-                       serve the API and web UI on 127.0.0.1; --daemon runs it
-                       in the background and returns once it answers (or at
-                       once when it already runs); --local skips the TLS
-                       gateway/pairing/Tailcat for standalone Mac use;
-                       --link sets the stable argo link used for upgrade
-                       rollback (default ~/.local/bin/argo)
-  argo stop           stop argo serve and its supervisor (terminals keep running in ptyd)
+                       Serve the API and web UI on loopback, with a TLS gateway
+                       for remote access. --local skips the gateway, pairing and
+                       Tailcat. --daemon starts in the background and returns
+                       when ready. --link sets the supervisor's rollback symlink.
+  ` + stopUsage + `
+                       stop serve and its supervisor (terminals keep running in ptyd)
+                       --if-local requires the same verified local processes as status --json
   argo logs [-f] [-n 200] [--component argo|ptyd|vscode|supervise]
                        print (and follow) a log across its rotated files
   argo status [--json]
@@ -58,11 +57,13 @@ Usage:
   argo pair [--transport direct|tailcat] [--host ADDR] [--no-qr]
                        print a one-time code (and QR) for the Mac to pair
                        with the TLS gateway; starts serve when needed
-  tailcat enable|disable|status|code   Optional Tailcat gateway transport
-  argo devices list | revoke <id>
+  ` + tailcatUsage + `
+                       Manage the optional Tailcat relay. The code action enables
+                       the relay and prints a connection code for an existing remote.
+  ` + devicesUsage + `
                        paired Macs
-  argo autostart enable|disable
-                       start argo after a reboot (systemd user unit or crontab)
+  ` + autostartUsage + `
+                       manage startup at reboot (systemd with lingering or crontab)
   argo task …         background tasks on other CLIs (argo task --help)
   argo upstream status [--days 1|7|30] [--json] | gate [--wait 10m] [--json]
                        passive upstream health and the script admission gate (no model calls)
@@ -95,16 +96,20 @@ Usage:
   argo version [--json]
                        print the version; --json prints {"version","commit","ptyd","build"}
                        plus the state versions and ptyd protocols this build reads
+  argo update [--check] [--binary PATH] [--link PATH] [--json]
+                       Update Argo on Linux from GitHub or a trusted local executable.
+                       --link selects a stopped install or verifies the running service's rollback link.
+                       Use --check to check availability. Supervised updates keep terminals running.
   argo rg install [--tarball PATH] [--progress] | argo rg status
                        install the pinned ripgrep to ~/.local/bin/rg
   argo uninstall [--dry-run]
                        stop argo and delete Argo's own directories after
                        listing them and asking for "yes" (argo uninstall --help)
-  argo install [--link PATH] [--confirm-terminals CODE]
-                       install this binary to ~/.local/share/loom/bin/<version>-<sha8>/
-                       and switch ~/.local/bin/argo to it (keeps the previous one);
-                       refused when it cannot read the state here, and when it would
-                       strand live terminals until CODE confirms exactly those
+  argo install [--link PATH] [--confirm-terminals CODE] [--json]
+                       Install this binary in the version store and switch the
+                       selected link (default ~/.local/bin/argo). A default install
+                       can replace legacy autostart entries with argo serve --daemon.
+                       --confirm-terminals accepts the refusal code for the listed terminals.
 
 State: ~/.local/state/loom (XDG_STATE_HOME)  Config: ~/.config/loom (XDG_CONFIG_HOME)
 `
@@ -163,6 +168,14 @@ func printCLIError(name string, args []string, err error) {
 	if errors.As(err, &ce) && ce.Msg == "" {
 		return
 	}
+	macRun := len(args) >= 2 && args[0] == "mac" && args[1] == "run"
+	printLine := func(line string) {
+		if macRun {
+			printMacRunDiagnostic(line)
+			return
+		}
+		fmt.Fprintln(os.Stderr, line)
+	}
 	if jsonWanted(args) && errors.As(err, &ce) {
 		envelope := map[string]any{"error": ce.Msg, "code": ce.Code}
 		if len(ce.Details) > 0 {
@@ -172,11 +185,14 @@ func printCLIError(name string, args []string, err error) {
 			}
 		}
 		if b, mErr := json.Marshal(envelope); mErr == nil {
-			fmt.Fprintln(os.Stderr, string(b))
+			if macRun {
+				b = macRunErrorJSON(b, ce)
+			}
+			printLine(string(b))
 			return
 		}
 	}
-	fmt.Fprintln(os.Stderr, name+":", model.OneLine(err.Error()))
+	printLine(name + ": " + model.OneLine(err.Error()))
 }
 
 // jsonWanted reports whether the invocation asked for JSON output. It only
@@ -197,30 +213,6 @@ func run(args []string) error {
 		return nil
 	}
 	switch args[0] {
-	case "serve", "ptyd", "_agent":
-		// The daemons outlive whatever started them (an Orca pane, a Claude
-		// or Codex tool call): serve and ptyd drop that launcher's state and
-		// any inherited HC_* coordinates before children inherit them. _agent
-		// scrubs classic launcher state while preserving HC_TERMINAL_ID,
-		// HC_TERMINAL_SOCKET, and HC_SCOPE injected by herdr-core for this pane.
-		hostenv.Scrub()
-		if args[0] == "serve" || args[0] == "ptyd" {
-			hostenv.ScrubDaemonHC()
-		}
-		// U175: the user's tool directories for this process and all it
-		// starts (a systemd or launchd start has PATH=/usr/bin:/bin).
-		if args[0] != "ptyd" {
-			hostenv.EnsureToolPath()
-		}
-		if args[0] == "serve" {
-			// Links opened by what serve starts go to the Argo window
-			// (FT64-02); the stable link outlives this version's directory.
-			if err := setBrowser(); err != nil {
-				fmt.Fprintln(os.Stderr, "argo: BROWSER 未设置：", err)
-			}
-		}
-	}
-	switch args[0] {
 	case "cli":
 		return argoCLI(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	case "-h", "--help", "help":
@@ -228,6 +220,8 @@ func run(args []string) error {
 		return nil
 	case "version", "--version":
 		return versionCommand(args[1:], os.Stdout)
+	case "update":
+		return updateCommand(args[1:], os.Stdout)
 	case "rg":
 		return rgCommand(args[1:], os.Stdout)
 	case "hc":
@@ -243,10 +237,7 @@ func run(args []string) error {
 	case "serve":
 		return serveCommand(args[1:])
 	case "stop":
-		if len(args) != 1 {
-			return usageError(errors.New("usage: argo stop"))
-		}
-		return stopCommand()
+		return stopCLI(args[1:])
 	case "status":
 		return statusCommand(args[1:])
 	case "token":
@@ -276,6 +267,8 @@ func run(args []string) error {
 		}
 		return usage.Receive(os.Stdin, os.Stdout)
 	case "ptyd":
+		hostenv.Scrub()
+		hostenv.ScrubDaemonHC()
 		return ptydCLICommand(args[1:], os.Stdout)
 	case "_supervise":
 		return superviseCommand(args[1:])
@@ -284,6 +277,9 @@ func run(args []string) error {
 	case "rollbacks":
 		return rollbacksCommand(args[1:], os.Stdout)
 	case "_agent":
+		// Keep the pane coordinates injected by herdr-core.
+		hostenv.Scrub()
+		hostenv.EnsureToolPath()
 		return agentCommand(args[1:])
 	case "_auto":
 		return autoManageCommand(args[1:])
@@ -505,6 +501,7 @@ func agentCommand(args []string) error {
 	// HC_SCOPE for this interactive terminal while dropping stray HC_* vars.
 	cmd.Env = hostenv.PreserveAgentHC(providers.ColorEnvironment(os.Environ()))
 	if m.Profile.Engine == "claude" || m.Profile.Engine == "codex" {
+		cmd.Env = providers.AgentHomeEnvironment(cmd.Env, m)
 		cmd.Env, err = providers.RunCLIEnvironment(cmd.Env, run)
 		if err != nil {
 			return err
@@ -514,18 +511,12 @@ func agentCommand(args []string) error {
 	// the session info's environment line (FT64-04). Recorded before prepending
 	// the ephemeral fg-bin shim directory so no spurious PATH diff is reported.
 	_ = store.WriteCache(run, loginenv.AgentFile, loginenv.AgentRecord{Launch: m.LaunchID, Digest: loginenv.DigestOf(cmd.Env)})
-	var runDir string
-	cmd.Env, runDir, err = prepareForegroundShim(run, m.Profile.Engine, argv[0], cmd.Env)
+	var fg foregroundShim
+	defer fg.close()
+	cmd.Env, err = fg.prepare(run, m.Profile.Engine, cmd.Env)
 	if err != nil {
 		return err
 	}
-	// Pre-write <runDir>/shell-handoff.json before starting CLI so if ptyd is
-	// temporarily down when the CLI exits, _agent can still exec the login shell.
-	// In-place runs return straight to their already-running parent shell.
-	if !m.InPlace {
-		writeShellHandoffFallback(run, terminalID)
-	}
-
 	signals := make(chan os.Signal, 4)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGPIPE)
 	defer signal.Stop(signals)
@@ -545,18 +536,14 @@ func agentCommand(args []string) error {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGCONT)
 			}
 		}
-		execPath := cmd.Path
-		if execPath == "" {
-			execPath = argv[0]
-		}
-		maybePreclaimDirectNativeCLI(runDir, m.Profile.Engine, execPath, cmd.Process.Pid)
+		preclaimDirectNativeCLI(fg.dir.Name(), cmd.Path, cmd.Process.Pid)
 		return nil
 	}
 	signalAgentGroups := func(sig syscall.Signal) {
 		if cmd.Process != nil && cmd.Process.Pid > 0 {
 			_ = syscall.Kill(-cmd.Process.Pid, sig)
 		}
-		if fgPGID := readClaimedFGPGID(runDir); fgPGID > 0 && fgPGID != syscall.Getpgrp() && (cmd.Process == nil || fgPGID != cmd.Process.Pid) {
+		if fgPGID := foregroundClaimPID(fg.dir); fgPGID > 0 && fgPGID != syscall.Getpgrp() && (cmd.Process == nil || fgPGID != cmd.Process.Pid) {
 			_ = syscall.Kill(-fgPGID, sig)
 		}
 	}
@@ -645,6 +632,13 @@ func agentCommand(args []string) error {
 	if err := store.Write(run, "runtime.json", rt); err != nil {
 		return err
 	}
+	// A CLI can exit zero in response to a hangup. Keep that launch's
+	// evidence too. Neither os.Exit nor the shell exec runs defers.
+	if code == 0 && rt.EndReason == model.EndExit {
+		if err := fg.cleanup(); err != nil {
+			fmt.Fprintf(os.Stderr, "\nargo: 清理前台临时文件失败：%v\n", err)
+		}
+	}
 	if hungUp && syscall.Getpgrp() == os.Getpid() {
 		signalAgentGroups(syscall.SIGKILL)
 		syscall.Kill(-syscall.Getpgrp(), syscall.SIGKILL)
@@ -673,21 +667,9 @@ func agentCommand(args []string) error {
 		os.Exit(code)
 		return nil
 	}
-	var handoffErr error
 	if !hungUp && terminalID != "" && (!viewerLaunch || nativeStarted) {
 		clearDone := startClearHCTerminalAgentLabels()
-		var shellArgv, shellEnv []string
-		socket, sockErr := ptyd.SocketPath()
-		if sockErr == nil {
-			shellArgv, shellEnv, handoffErr = (&ptyd.Client{Socket: socket}).ReleaseAgent(terminalID)
-		} else {
-			handoffErr = sockErr
-		}
-		if handoffErr != nil && (errors.Is(handoffErr, ptyd.ErrUnavailable) || errors.Is(handoffErr, ptyd.ErrNoAnswer)) {
-			if fbArgv, fbEnv, ok := readShellHandoffFallback(run); ok {
-				shellArgv, shellEnv, handoffErr = fbArgv, fbEnv, nil
-			}
-		}
+		shellArgv, shellEnv, handoffErr := releaseAgentShell(terminalID)
 		if clearDone != nil {
 			<-clearDone
 		}
@@ -709,22 +691,4 @@ func agentCommand(args []string) error {
 	fmt.Printf("\r\n\x1b[38;2;130;144;163mAgent 已退出（代码 %d）。关闭这个终端标签即可结束。\x1b[0m\r\n", code)
 	os.Exit(code)
 	return nil
-}
-
-// setBrowser points BROWSER at Argo's own opener (hostenv.WriteBrowser),
-// which calls back through the stable link.
-func setBrowser() error {
-	exe, err := paths.Executable()
-	if err != nil {
-		return err
-	}
-	dir, err := paths.StateDir()
-	if err != nil {
-		return err
-	}
-	path, err := hostenv.WriteBrowser(filepath.Join(dir, "bin"), install.StablePath(exe))
-	if err != nil {
-		return err
-	}
-	return os.Setenv("BROWSER", path)
 }

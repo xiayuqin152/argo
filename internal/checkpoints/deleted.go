@@ -234,7 +234,7 @@ func (s *Service) RestoreData(wsID, dir string) error {
 		return err
 	}
 	if man.State {
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err == nil {
+		if err = os.MkdirAll(filepath.Dir(path), 0700); err == nil {
 			err = os.Rename(filepath.Join(dir, backupStateName), path)
 		}
 		if err != nil {

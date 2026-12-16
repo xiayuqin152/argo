@@ -56,7 +56,7 @@ func newE2E(t *testing.T, buildFlags ...string) *e2e {
 	e := &e2e{t: t, base: base, bin: filepath.Join(base, "bin", "argo")}
 	t.Cleanup(e.cleanup)
 	home := filepath.Join(base, "home")
-	os.MkdirAll(home, 0700)
+	testisolate.CreateNativeHomes(t, home)
 	// serve merges its login shell's PATH in front of its own (loginpath.go),
 	// and that shell reads HOME's startup files. A private rc keeps the test
 	// daemon independent of the developer's real rc and keeps this test's bin
@@ -298,9 +298,49 @@ func ensureSharedBuild() error {
 	return sharedBinErr
 }
 
+// Share the second build used by real supervised update tests. Never
+// write to an inherited test binary's directory.
+var buildNext = sync.OnceValues(func() (string, error) {
+	dir, err := os.MkdirTemp("", "argo-e2e-update-")
+	if err != nil {
+		return "", err
+	}
+	nextBuildDir = dir
+	next := filepath.Join(dir, "argo-linux")
+	build := exec.Command("go", "build", "-ldflags", "-X loom/internal/server.Version=1.0.90 -X loom/internal/server.Commit=0123456789ab -X loom/internal/server.buildText=90", "-o", next, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build update: %s, %w", out, err)
+	}
+	return next, nil
+})
+
+var nextBuildDir string
+
+func nextLoomd(t *testing.T) string {
+	t.Helper()
+	path, err := buildNext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func (e *e2e) update() string {
+	e.t.Helper()
+	out, err := e.loomd("update", "--binary", nextLoomd(e.t), "--json")
+	var result updateResult
+	if err != nil || json.Unmarshal([]byte(out), &result) != nil || !result.Restarted || result.Path == "" {
+		e.t.Fatalf("update: %v %s", err, out)
+	}
+	return result.Path
+}
+
 // removeSharedBuild discards the binary after the test process ends. A child
 // that inherited its parent's build leaves that binary alone.
 func removeSharedBuild() {
+	if nextBuildDir != "" {
+		os.RemoveAll(nextBuildDir)
+	}
 	if sharedBinOwned && sharedBinDir != "" {
 		os.RemoveAll(sharedBinDir)
 	}

@@ -123,6 +123,13 @@ async function runEngine(pw, engine) {
   fs.writeFileSync(path.join(project, 'src/app.js'), Array.from({ length: 20 }, (_, i) => `// line ${i + 1}`).join('\n') + '\n');
   fs.writeFileSync(path.join(project, 'evil.html'), '<!doctype html><p id="x">evil</p><script>parent.__pwned = (parent.__pwned || 0) + 1; try { parent.fetch("/api/svg-probe") } catch {}</script>\n');
 
+  // A generated report may put its entire body, including images, on one line.
+  fs.writeFileSync(path.join(project, 'docs/report.css'), 'footer {color: #13579b}');
+  const logo = fs.readFileSync(path.join(project, 'docs/images/logo.png')).toString('base64');
+  fs.writeFileSync(path.join(project, 'report.html'),
+    '<!doctype html>\n<style>body { margin: 0 }</STYLE><link rel="stylesheet" href="docs/report.css">' +
+    '<main><h1>Run history</h1><!--' + 'x'.repeat(1 << 20) + '-->' +
+    `<img src="data:image/png;base64,${logo}"><img src="docs/images/logo.png"><footer>All done</footer></main>`);
   const port = await freePort();
   const bin = loomdBinary(argv, root);
   const log = fs.openSync(path.join(root, 'server.log'), 'w');
@@ -266,15 +273,33 @@ async function runEngine(pw, engine) {
     await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog')`), 'quick open for html');
     await page.keyboard.type('evil.html');
     await page.keyboard.press('Enter');
-    const sandbox = await until(() => page.evaluate(`(() => {
-      const f = [...document.querySelectorAll('.file-view-pane iframe.file-html')].at(-1);
-      return f && { sandbox: f.getAttribute('sandbox'), blob: /^blob:/.test(f.getAttribute('src') || '') };
-    })()`), 'HTML preview frame');
-    ok(sandbox.sandbox === '', 'HTML preview keeps sandbox=""');
-    ok(sandbox.blob, 'HTML preview is an isolated blob frame, not a same-origin document');
+    const previewFrame = page.locator('.file-view-pane:visible iframe.file-html');
+    const htmlFrame = page.frameLocator('.file-view-pane:visible iframe.file-html');
+    await htmlFrame.locator('#x').waitFor({ state: 'visible' });
+    ok(await previewFrame.getAttribute('sandbox') === '', 'HTML preview keeps sandbox=""');
+    ok(await htmlFrame.locator('#x').evaluate(() => window.origin) === 'null', 'HTML preview runs in an opaque sandbox');
+    ok(await htmlFrame.locator('#x').innerText() === 'evil', 'sandboxed HTML actually paints in the file tab');
     await sleep(400);
     ok(await page.evaluate('window.__pwned === undefined'), 'HTML preview did not run its script');
     ok(!requests.some((u) => u.includes('/api/svg-probe')), 'HTML preview made no API request');
+
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press('Control+p');
+    await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog')`), 'quick open a long HTML report');
+    await page.keyboard.type('report.html');
+    await page.keyboard.press('Enter');
+    await htmlFrame.locator('footer').waitFor({ state: 'visible' });
+    ok(await htmlFrame.locator('footer').innerText() === 'All done', 'long final line renders to its end');
+    await until(() => htmlFrame.locator('img').evaluateAll(list =>
+      list.length === 2 && list.every(img => img.complete && img.naturalWidth === 160)), 'decoded embedded and relative report images');
+    ok(await htmlFrame.locator('footer').evaluate(el => getComputedStyle(el).color) === 'rgb(19, 87, 155)', 'relative stylesheet applies');
+    const report = page.locator('.file-view-pane:visible');
+    await report.getByText('查看源文', { exact: true }).click();
+    await report.locator('.file-code').waitFor({ state: 'visible' });
+    ok((await report.locator('.file-status').innerText()).includes('开头部分'), 'large source stays bounded');
+    await report.getByText('预览 HTML', { exact: true }).click();
+    await htmlFrame.locator('footer').waitFor({ state: 'visible' });
+    ok(!(await report.locator('.file-status').innerText()).includes('开头部分'), 'toggling back restores the complete report');
 
     // ---- A file changed on disk refreshes the open preview ----
     await page.evaluate(() => document.activeElement?.blur());

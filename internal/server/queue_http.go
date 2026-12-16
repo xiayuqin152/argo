@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -47,38 +48,62 @@ func queueFail(w http.ResponseWriter, err error) {
 
 // queueOf loads run's queue and its current target for a handler.
 func (s *Server) queueOf(run string) (*runQueue, target, map[string]ptyd.Info, error) {
-	q, err := s.queue.get(run)
+	return s.queueOfContext(context.Background(), run)
+}
+
+func (s *Server) queueOfContext(ctx context.Context, run string) (*runQueue, target, map[string]ptyd.Info, error) {
+	q, err := s.queue.getContext(ctx, run)
 	if err != nil {
 		return nil, target{}, nil, err
 	}
-	terms, err := s.agentTerminals()
+	terms, err := s.queueTerminals(ctx)
 	if err != nil {
-		s.queue.release(run, q)
+		s.queue.releaseContext(ctx, run, q)
 		return nil, target{}, nil, err
 	}
-	t, err := s.queue.targetOf(run, terms)
+	t, err := s.queue.targetOfContext(ctx, run, terms)
 	if err != nil && !errors.Is(err, errNoAgent) {
-		s.queue.release(run, q)
+		s.queue.releaseContext(ctx, run, q)
 		return nil, target{}, nil, err
 	}
 	return q, t, terms, nil
 }
 
-func (s *Server) getQueue(w http.ResponseWriter, r *http.Request) {
-	run := r.PathValue("run")
-	q, t, _, err := s.queueOf(run)
+// lockRequestQueue pins the queue and acquires its writer lock. The caller
+// unlocks before publishing changes and releases the pin when it returns.
+func (s *Server) lockRequestQueue(w http.ResponseWriter, r *http.Request) (*runQueue, target, map[string]ptyd.Info) {
+	ctx, run := r.Context(), r.PathValue("run")
+	q, t, terms, err := s.queueOfContext(ctx, run)
 	if err != nil {
-		queueFail(w, err)
+		if ctx.Err() == nil {
+			if r.Method != http.MethodGet {
+				err = markNotSent(err)
+			}
+			queueFail(w, err)
+		}
+		return nil, target{}, nil
+	}
+	if q.mu.LockContext(ctx) != nil {
+		s.queue.releaseContext(ctx, run, q)
+		return nil, target{}, nil
+	}
+	return q, t, terms
+}
+
+func (s *Server) getQueue(w http.ResponseWriter, r *http.Request) {
+	ctx, run := r.Context(), r.PathValue("run")
+	q, t, _ := s.lockRequestQueue(w, r)
+	if q == nil {
 		return
 	}
-	defer s.queue.release(run, q)
-	q.mu.Lock()
-	v := s.queue.view(run, q, t)
+	defer s.queue.releaseContext(ctx, run, q)
+	v := s.queue.viewContext(ctx, run, q, t)
 	q.mu.Unlock()
 	s.writeQueueResponse(w, r, run, v)
 }
 
 func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
+	ctx, run := r.Context(), r.PathValue("run")
 	req := queueRequest(r)
 	body := req.Body
 	// A waiter in the short cache may arrive here after the first request
@@ -87,7 +112,7 @@ func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	caller := cliCallerFrom(r.Context())
+	caller := cliCallerFrom(ctx)
 	limit := 0
 	if caller.Agent {
 		limit = agentPendingMax
@@ -97,51 +122,31 @@ func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
 		requestID = req.Metadata.ItemID
 	}
 
-	var target *terminalAgentIdentity
-	if body.Target != nil {
-		m, err := s.agents.manifest(r.PathValue("run"))
-		if err != nil {
-			queueFail(w, markNotSent(err))
-			return
-		}
-		if !body.Target.Matches(managedOrigin(m)) {
-			queueFail(w, markNotSent(errWakeOrigin))
-			return
-		}
-		origin := managedOrigin(m)
-		target = &origin
+	res, err := s.deliverContext(ctx, run, *body.Text, DeliverOptions{
+		ID: requestID, attempt: req.Metadata, legacyAttemptID: req.LegacyID,
+		Images: body.Images, Submit: body.Submit, Source: body.Source, When: body.When,
+		NotBefore: body.NotBefore, Readonly: body.Readonly, User: !caller.Agent, MaxPending: limit,
+		Target: body.Target, bindCurrent: body.Target != nil || caller.Agent && !body.NotBefore.IsZero(),
+	})
+	if ctx.Err() != nil {
+		return
 	}
-	if caller.Agent && !body.NotBefore.IsZero() {
-		// Enqueue is allowed for an ended run, including one whose native
-		// session is not known. Preserve that missing identity as a constraint;
-		// delivery must reject it, never bind it to a later conversation.
-		man, err := s.agents.manifest(r.PathValue("run"))
-		if err != nil {
-			queueFail(w, markNotSent(err))
-			return
-		}
-		origin := managedOrigin(man)
-		target = &origin
-	}
-	res, err := s.Deliver(r.PathValue("run"), *body.Text, DeliverOptions{ID: requestID, attempt: req.Metadata, legacyAttemptID: req.LegacyID, Images: body.Images, Submit: body.Submit, Source: body.Source, When: body.When, NotBefore: body.NotBefore, Readonly: body.Readonly, User: !caller.Agent, MaxPending: limit, Target: target})
 	if err != nil {
 		queueFail(w, err)
 		return
 	}
-	s.writeQueueResponse(w, r, r.PathValue("run"), res)
+	s.writeQueueResponse(w, r, run, res)
 }
 
 // editQueue runs change on run's locked queue, saves it and answers with the
 // queue view; change returns a client error to refuse.
 func (s *Server) editQueue(w http.ResponseWriter, r *http.Request, change func(q *runQueue) error) {
-	run := r.PathValue("run")
-	q, t, terms, err := s.queueOf(run)
-	if err != nil {
-		queueFail(w, markNotSent(err))
+	ctx, run := r.Context(), r.PathValue("run")
+	q, t, terms := s.lockRequestQueue(w, r)
+	if q == nil {
 		return
 	}
-	defer s.queue.release(run, q)
-	q.mu.Lock()
+	defer s.queue.releaseContext(ctx, run, q)
 	beforeDoc := q.doc
 	beforeDoc.Items = append([]queueItem{}, q.doc.Items...)
 	beforeDoc.RetiredLater = slices.Clone(q.doc.RetiredLater)
@@ -231,7 +236,7 @@ func (s *Server) editQueue(w http.ResponseWriter, r *http.Request, change func(q
 			}
 		}
 	}
-	v := s.queue.view(run, q, t)
+	v := s.queue.viewContext(ctx, run, q, t)
 	q.mu.Unlock()
 	s.queue.changed(run, terms)
 	s.writeQueueResponse(w, r, run, v)
@@ -436,18 +441,27 @@ func (s *Server) reorderQueue(w http.ResponseWriter, r *http.Request) {
 // the Agent works or is idle — but never into a terminal that no longer runs
 // it, nor into a question waiting on the user (nowHold).
 func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
-	run := r.PathValue("run")
-	q, t, terms, err := s.queueOf(run)
-	if err != nil {
-		queueFail(w, markNotSent(err))
+	ctx, run := r.Context(), r.PathValue("run")
+	q, t, terms := s.lockRequestQueue(w, r)
+	if q == nil {
 		return
 	}
-	defer s.queue.release(run, q)
+	defer s.queue.releaseContext(ctx, run, q)
 	if err := nowHoldErr(t); err != nil {
+		q.mu.Unlock()
 		writeError(w, http.StatusConflict, markNotSent(err))
 		return
 	}
-	q.mu.Lock()
+	s.queue.maybeClearTimedOutStartingContext(ctx, q, t)
+	if ctx.Err() != nil {
+		q.mu.Unlock()
+		return
+	}
+	if q.starting {
+		q.mu.Unlock()
+		writeError(w, http.StatusConflict, markNotSent(errHeld{startingHold}))
+		return
+	}
 	if q.interrupting {
 		q.mu.Unlock()
 		writeError(w, http.StatusConflict, markNotSent(errors.New("「打断并发送」还在进行，稍后再试")))
@@ -458,24 +472,28 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, http.StatusConflict, markNotSent(errors.New(modelSwitchHold)))
 		return
 	}
-	handedOff := false
+	handedOff, locked := false, true
 	n, err := func() (int, error) {
 		if !q.doc.HeldAt.IsZero() {
 			// 「立即发送」 is the user's go-ahead after 「打断」.
-			q.releaseHold(t)
+			i := indexOf(q.doc.Items, id)
+			q.releaseHold(t, id != "" && i >= 0 && q.doc.Items[i].clearsSession(t.engine))
 			if err := q.save(run); err != nil {
 				return 0, err
 			}
 		}
 		n := 0
 		for {
+			if err := ctx.Err(); err != nil {
+				return n, markNotSent(err)
+			}
 			i := 0
 			if id != "" {
 				if i = indexOf(q.doc.Items, id); i < 0 {
 					return n, markNotSent(errNoItem)
 				}
 			} else {
-				i = slices.IndexFunc(q.doc.Items, func(it queueItem) bool { return !it.nativeAccepted() })
+				i = slices.IndexFunc(q.doc.Items, func(it queueItem) bool { return !it.nativeAccepted() && !it.detached() })
 				if i < 0 {
 					return n, nil
 				}
@@ -491,7 +509,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				return n, markNotSent(errHeld{unknownDeliveryHold(it)})
 			}
 			if it.Target != nil {
-				if err := s.queue.checkIdentity(t, it); errors.Is(err, errWakeOrigin) {
+				if err := s.queue.checkIdentity(q, t, it); errors.Is(err, errWakeOrigin) {
 					if err := s.queue.discardSession(run, q, it, err); err != nil {
 						return n, err
 					}
@@ -509,7 +527,9 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			var hasPreOffset bool
 			if it.Pasted != nil {
 				preOffset, hasPreOffset = it.Pasted.Offset, true
-				out, err := s.queue.enterPasted(q, t, it)
+				var out bool
+				var err error
+				out, locked, err = s.queue.enterPasted(ctx, q, t, it)
 				if err != nil {
 					if errors.Is(err, errAgentInputUnknown) {
 						q.markUnknown(it, err)
@@ -526,7 +546,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				}
 				handled = true
 			} else if f := q.doc.Native; f == nil || f.Item != it.ID {
-				handled, changed, nativeErr = s.queue.nativeDeliver(run, q, t, it)
+				handled, changed, nativeErr = s.queue.nativeDeliverMode(ctx, run, q, t, it, false)
 				if changed {
 					handedOff = true
 				}
@@ -550,11 +570,9 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				}
 				continue
 			}
-			if handled {
-				q.submitted(t)
-			} else {
+			if !handled {
 				preOffset, hasPreOffset = t.preWriteTranscriptEOF()
-				if err := s.queue.write(q, t, it); err != nil {
+				if err := s.queue.writePTYWith(ctx, q, t, it, true, false, DeliverOptions{}); err != nil {
 					if errors.Is(err, errWakeOrigin) {
 						if serr := s.queue.discardSession(run, q, it, err); serr != nil {
 							return n, markMaybeSent(serr)
@@ -597,7 +615,11 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			}
 		}
 	}()
-	v := s.queue.view(run, q, t)
+	if !locked {
+		s.queue.changed(run, terms)
+		return
+	}
+	v := s.queue.viewContext(ctx, run, q, t)
 	var item *queueItem
 	if i := indexOf(q.doc.Items, id); id != "" && i >= 0 && q.doc.Items[i].Native != nil {
 		row := cloneQueueItem(q.doc.Items[i])
@@ -605,6 +627,9 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	q.mu.Unlock()
 	s.queue.changed(run, terms)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		if n > 0 || handedOff {
 			err = markMaybeSent(err)

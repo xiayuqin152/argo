@@ -1241,7 +1241,7 @@ func TestActivityTimelineTypePruningColdLoadAndCursorParity(t *testing.T) {
 		manifest: m,
 		ready:    coldReady,
 	}
-	e.s.agents.runs[m.ID].loading.Store(true)
+	e.s.agents.runs[m.ID].loading.Store(&agentRead{done: coldReady})
 	e.s.agents.mu.Unlock()
 	t.Cleanup(func() { close(coldReady) })
 

@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -16,7 +18,50 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/procid"
+	"loom/internal/ptyd"
 )
+
+func TestTerminalLearnsOnlyForegroundLeader(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := t.TempDir()
+	for _, key := range []string{"HOME", "PATH", "LOOM_CLI_PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+		t.Setenv(key, dir)
+	}
+	t.Setenv("SHELL", "/bin/false")
+	leader, child := filepath.Join(dir, "launcher"), filepath.Join(dir, "persona")
+	writeExec(t, leader, "#!/bin/sh\nexit 1\n")
+	writeExec(t, child, "#!/bin/sh\nexit 1\n")
+	procs := []providers.ForegroundProcess{
+		{PID: 100, Name: "sh", CWD: dir, Argv: []string{"/bin/sh", leader}},
+		{PID: 101, Name: "codex", CWD: dir, Argv: []string{"/bin/sh", child}},
+	}
+	old := unmanagedBindManualSession
+	t.Cleanup(func() { unmanagedBindManualSession = old })
+	unmanagedBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
+		return providers.ManualSession{}, false, false
+	}
+	ready := make(chan struct{})
+	close(ready)
+	s := &Server{ctx: t.Context(), signalWatch: map[string]*signalWatch{"term": {ready: ready}}}
+	var titles manualRunTitles
+	for _, tc := range []struct {
+		word string
+		poll bool
+		want int
+	}{{"launcher", true, 0}, {"persona", false, 0}, {"launcher", false, 1}} {
+		info := ptyd.Info{ID: "term", Alive: true, CwdNow: dir, LastCommand: tc.word}
+		u, _ := s.unmanagedReadWithCache(t.Context(), info, procs, unmanagedReadOpts{pollOnly: tc.poll}, &titles)
+		if u == nil || u.Engine != "codex" || u.ownerPID != procs[1].PID {
+			t.Fatalf("lost CLI ownership behind the wrapper: %+v", u)
+		}
+		list, err := providers.CachedCatalog()
+		if err != nil || len(list) != tc.want || tc.want == 1 && (list[0].Command != "launcher" || list[0].Engine != "codex") {
+			t.Fatalf("learned from %q (poll=%v): %+v, %v", tc.word, tc.poll, list, err)
+		}
+	}
+}
 
 // writeExec writes an executable fixture script.
 func writeExec(t *testing.T, path, content string) {
@@ -40,7 +85,7 @@ func waitUnmanaged(t *testing.T, e *env, id string, want func(*terminalUnmanaged
 		if time.Now().After(deadline) {
 			if infos, err := e.s.PTY.List(); err == nil {
 				for _, i := range infos {
-						t.Logf("terminal pid=%d cmd=%v input=%s output=%s notify=%s foreground=%+v", i.PID, i.Command, i.InputAt, i.OutputAt, i.NotifyAt, providers.ForegroundProcesses(i.PID))
+					t.Logf("terminal pid=%d cmd=%v input=%s output=%s notify=%s foreground=%+v", i.PID, i.Command, i.InputAt, i.OutputAt, i.NotifyAt, providers.ForegroundProcesses(i.PID))
 				}
 			}
 			t.Fatalf("terminal %s unmanaged: %+v", id, v.Unmanaged)
@@ -172,6 +217,65 @@ func TestTerminalUnmanagedCodexModelWithoutAccounting(t *testing.T) {
 	if unknown.Usage != nil {
 		t.Fatalf("unknown model/accounting produced usage: %+v", unknown.Usage)
 	}
+}
+
+func TestManualClearExcludesOnlyManagedHome(t *testing.T) {
+	s, _, launchID, m, _ := savedLaunchFixture(t, "claude")
+	s.ctx = t.Context()
+	s.agents = newAgentHub(s)
+	t.Cleanup(s.agents.close)
+	if _, err := s.agents.manifest(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	home, alias := t.TempDir(), filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	record := func(id string) string {
+		path := providers.ClaudeTranscriptPath(home, m.CWD, id)
+		write(t, path, fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":%q,"message":{"content":"manual"}}`+"\n", id, m.CWD))
+		return path
+	}
+	old := store.UUID()
+	record(old)
+	cmd := exec.Command("sleep", "60")
+	cmd.Dir, cmd.Env = m.CWD, []string{"CLAUDE_CONFIG_DIR=" + alias}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid := cmd.Process.Pid
+	fg := []providers.ForegroundProcess{{PID: pid, Start: procid.Start(pid), Name: "claude", Argv: []string{"claude", "--resume", old}}}
+	check := func(wantID, binding string) {
+		t.Helper()
+		got, ok := providers.BindManualSessionWithManaged("claude", fg, s.managedNativeSessions(m.CWD)...)
+		if !ok || got.ID != wantID || got.Binding != binding {
+			t.Fatalf("got %+v, want %q by %s", got, wantID, binding)
+		}
+	}
+	check(old, "argv-session")
+	time.Sleep(50 * time.Millisecond) // separate file birth from the process start tick
+	// The managed launch ID exists in A. Its copy in B belongs to the manual CLI.
+	path := record(launchID)
+	check(launchID, "new-transcript")
+	// For an unchanged ID the observed transcript determines the managed home.
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: launchID, Transcript: path}); err != nil {
+		t.Fatal(err)
+	}
+	check(old, "argv-session")
+	// The managed run moves to another ID in B. Its transcript must be
+	// excluded even though the CLI reaches B through a symlink.
+	observed := store.UUID()
+	path = record(observed)
+	newer := time.Now().Add(time.Second)
+	if err := os.Chtimes(path, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	check(observed, "new-transcript")
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: observed, Transcript: path}); err != nil {
+		t.Fatal(err)
+	}
+	check(launchID, "new-transcript")
 }
 
 // DSCC passes --session-id on the command line. Only that id, verified against
@@ -566,9 +670,9 @@ func TestTerminalUnmanagedSteadyPollCachingAndRefresh(t *testing.T) {
 		unmanagedBindManualSession, unmanagedEnrichManualSession = origBind, origEnrich
 	})
 	var bindCalls, enrichUsageTrue, enrichUsageFalse atomic.Int32
-	unmanagedBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+	unmanagedBindManualSession = func(s *Server, ctx context.Context, engine string, procs []providers.ForegroundProcess, cwd string) (providers.ManualSession, bool, bool) {
 		bindCalls.Add(1)
-		return origBind(engine, procs, managed...)
+		return origBind(s, ctx, engine, procs, cwd)
 	}
 	unmanagedEnrichManualSession = func(s providers.ManualSession, wantUsage bool) providers.ManualSession {
 		if wantUsage {

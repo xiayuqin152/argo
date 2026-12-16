@@ -52,7 +52,8 @@ func TestSessionUsageReadsOneSessionWithTheSamePricing(t *testing.T) {
 		claudeLine("m1", 100, 20, 1000, 50), // the same reply, output grew: +10
 		`{"type":"user","message":{"content":"hi"}}`,
 	)
-	writeLines(t, filepath.Join(home, "projects", "-w", sid, "subagents", "agent-a.jsonl"), claudeLine("s1", 5, 5, 0, 0))
+	sub := filepath.Join(home, "projects", "-w", sid, "subagents", "agent-a.jsonl")
+	writeLines(t, sub, claudeLine("m1", 100, 10, 1000, 50), claudeLine("s1", 5, 5, 0, 0))
 	writeLines(t, filepath.Join(home, "projects", "-w", "other.jsonl"), claudeLine("x", 9999, 9999, 0, 0)) // another session
 	cfg := writePriceConfig(t, `{"usage":{"currency":"USD","pricing":{"claude-sonnet-4-5":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}}}}`)
 	svc, err := New(Options{StateFile: filepath.Join(t.TempDir(), "s.json"), ConfigFile: cfg, Homes: []Home{}})
@@ -79,6 +80,10 @@ func TestSessionUsageReadsOneSessionWithTheSamePricing(t *testing.T) {
 	}
 	if got.Input != 108 || got.Requests != 4 || got.Cost == nil || !got.CostPartial || len(got.Unpriced) != 1 || got.Unpriced[0] != "kimi-k2" {
 		t.Fatalf("after the transcript grew: %+v", got)
+	}
+	// Reading the copy alone must still include the shared message.
+	if got, err := svc.UsageOfFiles("claude", []string{sub}); err != nil || got.Input != 105 || got.Output != 15 || got.Requests != 2 {
+		t.Fatalf("standalone copy: %+v, %v", got, err)
 	}
 
 	codexHome := t.TempDir()

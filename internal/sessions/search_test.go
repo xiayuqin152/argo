@@ -206,6 +206,64 @@ func TestSearchCodexUsesOnlyUserAndAgentMessages(t *testing.T) {
 	}
 }
 
+func TestSearchCodexAsyncNotices(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	const id = "0199aaaa-0000-7000-8000-000000000104"
+	const message = "First paragraph.\n\nLater reference."
+	const notice = "send_message_to_user_async"
+	path := filepath.Join(home, ".codex", "sessions", "2026", "10", "31", "rollout-"+id+".jsonl")
+	marshal := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	args := marshal(map[string]string{"message": message, "private": "argument-only"})
+	call := func(name, ns, callID, arguments string) string {
+		return fmt.Sprintf(`{"type":"response_item","payload":{"type":"function_call","name":%q,"call_id":%q,"namespace":%q,"arguments":%s}}`,
+			name, callID, ns, marshal(arguments))
+	}
+	echo := func(callID, text string) string {
+		return fmt.Sprintf(`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":%q,"delivery":"async","content":[{"type":"Text","text":%s}]}}}`,
+			callID, marshal(text))
+	}
+	lines := []string{
+		`{"type":"session_meta","payload":{"id":"` + id + `","cwd":"/work/proj"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","id":"u","content":"Wait for notice"}}`,
+		call(notice, "functions", "one", args),
+		echo("one", message),
+		call(notice, "functions", "one", args), // replay of the same call
+		fmt.Sprintf(`{"type":"response_item","payload":{"input":%s,"call_id":"two","name":"functions.%s","type":"custom_tool_call"}}`, marshal(args), notice),
+		echo("two", message),
+		call("request_user_input_async", "functions", "ask", args),
+		echo("ask", message+" question-echo-only"),
+		call(notice, "other", "other-namespace", args),
+		call("shell", "functions", "shell", marshal(map[string]string{"message": message, "name": notice})),
+		call(notice, "functions", "bad-args", marshal(map[string]any{"message": []string{message}})),
+	}
+	writeFile(t, path, strings.Join(lines, "\n")+"\n")
+	result := search(t, ix, "Later reference", "codex", false, false)
+	if len(result.Sessions) != 1 || len(result.Sessions[0].Matches) != 2 {
+		t.Fatalf("want two distinct notices despite identical text and replay: %+v", result.Sessions)
+	}
+	matches := result.Sessions[0].Matches
+	if matches[0].Offset == matches[1].Offset {
+		t.Errorf("notices resolved to the same record: %+v", matches)
+	}
+	for _, m := range matches {
+		if m.Role != "assistant" || !strings.Contains(m.Snippet, "Later reference") || !strings.Contains(m.Snippet, "First paragraph") {
+			t.Errorf("want visible multiline assistant prose: %+v", m)
+		}
+	}
+	for _, query := range []string{"question-echo-only", "argument-only"} {
+		if got := search(t, ix, query, "codex", false, false); len(got.Sessions) != 0 {
+			t.Errorf("internal text %q became searchable: %+v", query, got.Sessions)
+		}
+	}
+}
+
 func TestSearchSkipsOversizedLines(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	huge := strings.Repeat("x", maxSearchLine) + "OVERSIZE"

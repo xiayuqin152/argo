@@ -14,13 +14,13 @@ import { editorRoots, editorDefaultRoot, editorOpensByDefault, editorUsesAllRoot
 import { normalizeFontFamily } from './termfont.js';
 import { applyExternalSettings, changedFields, mergeSettings } from './settings-sync.js';
 import { DEFAULT_BROWSER_DARK_MODE, browserDarkMode, validBrowserDarkExceptions } from './browser-dark-model.js';
-import { DEFAULT_APPEARANCE, validAppearance } from './appearance-model.js';
+import { CHAT_WIDTHS, CHAT_SIZES, DEFAULT_APPEARANCE, validAppearance } from './appearance-model.js';
 import { DEFAULT_PERFORMANCE_MODE, validPerformanceMode } from './performance-model.js';
 import { TERM_THEME_DEFAULTS, validTermTheme } from './terminal-themes.js';
 import { CHAT_THEME_DEFAULTS, validChatTheme } from './chat-themes.js';
 import { boot } from './caps.js';
 
-export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, uiAppearance: DEFAULT_APPEARANCE, performanceMode: DEFAULT_PERFORMANCE_MODE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, chatThemeDark: CHAT_THEME_DEFAULTS.dark, chatThemeLight: CHAT_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, autoManageCLI: true, takeoverHint: true, webSearchHint: true, customShortcuts: {} }; // Orca: terminal 14px
+export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, termFoldEdits: true, chatFoldPrompts: true, chatTextSize: 'standard', chatWidth: 'comfortable', uiAppearance: DEFAULT_APPEARANCE, workspaceMode: 'terminal', workingEnterMode: 'cli', performanceMode: DEFAULT_PERFORMANCE_MODE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, chatThemeDark: CHAT_THEME_DEFAULTS.dark, chatThemeLight: CHAT_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserPreview: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, autoManageCLI: true, takeoverHint: true, webSearchHint: true, customShortcuts: {} };
 
 // U082: the old single `notify` switch was both halves' initial value. The
 // value migrates once; there is no remaining `notify` branch.
@@ -32,6 +32,8 @@ const savedSettings = storedSettings && typeof storedSettings === 'object' && !A
 // compared with the page's first values to decide what boot itself changed
 // (web/js/settings-sync.js).
 const storedSnapshot = { ...savedSettings };
+// Older versions stored the full-width toggle outside the shared settings.
+if (!('chatWidth' in savedSettings) && store.peek('argo.chat.wide', 0) === 1) savedSettings.chatWidth = 'full';
 if (!('notifyNeedsYou' in savedSettings) && !('notifyDone' in savedSettings)) {
   const legacy = savedSettings.notify !== false;
   savedSettings.notifyNeedsYou = legacy;
@@ -122,15 +124,6 @@ export const isFocusedWs = (ws) => !!ws && ws.id === app.wsId && (!ws.hostID || 
 // menus, drafts) still says whose it is.
 export const stampHost = (rows, hostID) => rows.map((row) => ({ ...row, hostID }));
 
-// The focused host's CLI profiles. A reply that arrives after the page moved to
-// another host is not stored.
-export async function loadProfiles() {
-  const hostID = activeHostID();
-  const list = await apiFor(hostID).profiles();
-  if (hostFocused(hostID)) app.profiles = list;
-  return list;
-}
-
 // Explicit Project mutations reload authoritative derived views. Session/UI
 // state and editor instances are never recreated to propagate directory changes.
 export async function refreshProjectViews() {
@@ -199,6 +192,10 @@ function sanitizeStoredSettings(target, { onlyPresent = false } = {}) {
   if (!onlyPresent || 'browserDarkMode' in target) {
     target.browserDarkMode = browserDarkMode(target.browserDarkMode);
   }
+  if ((!onlyPresent || 'workingEnterMode' in target) && target.workingEnterMode !== 'queue') target.workingEnterMode = DEFAULT_SETTINGS.workingEnterMode;
+  if ((!onlyPresent || 'chatTextSize' in target) && !CHAT_SIZES.some(([size]) => size === target.chatTextSize)) target.chatTextSize = DEFAULT_SETTINGS.chatTextSize;
+  if ((!onlyPresent || 'chatWidth' in target) && !CHAT_WIDTHS.some(([width]) => width === target.chatWidth)) target.chatWidth = DEFAULT_SETTINGS.chatWidth;
+  if ((!onlyPresent || 'workspaceMode' in target) && target.workspaceMode !== 'session') target.workspaceMode = DEFAULT_SETTINGS.workspaceMode;
   if (!onlyPresent || 'uiAppearance' in target) {
     if (!validAppearance(target.uiAppearance)) target.uiAppearance = DEFAULT_SETTINGS.uiAppearance;
   }
@@ -322,6 +319,9 @@ export function persistUi(hostID, wsId, ui, at = Date.now()) {
     bus.emit('layout-save-error', { hostID, wsId, message: '浏览器拒绝保存布局（存储空间不足或被禁用），上次保存仍然保留' });
     return false;
   }
+  // Keep actual edits newer than the native mirror even if the clock moved
+  // backwards. The stale-tab check above still protects unchanged layouts.
+  at = Math.max(at, storedAt + 1);
   store.set(storageSlot(LAYOUT_SAVED_AT, hostID, wsId), at);
   layoutWriteState.set(key, { fingerprint, at });
   // The Mac shell gets the same host-scoped mirror; outside the shell this is a no-op.

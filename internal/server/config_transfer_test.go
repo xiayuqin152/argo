@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/configfile"
 	"loom/internal/configxfer"
@@ -656,6 +657,96 @@ func TestConfigImportOfContinueSettingsIsAllOrNothing(t *testing.T) {
 	}
 	if st, _ := f.e.s.continues.settingsSnapshot(); !st.Plan || st.PlanLimit != 5 || !st.Errors {
 		t.Errorf("retry: %+v", st)
+	}
+}
+
+func TestConfigTransferLegacyAlias(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, err := providers.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, `{"profiles":[{"command":"persona","args":["file"]}]}`)
+	p := model.Profile{Command: "persona", NativeHome: t.TempDir(), Alias: true, Hidden: true}
+	old, err := entryOf(p.Command, p.Command, p, p.NativeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{}
+	plan := func(entries ...configxfer.Entry) configPlan {
+		t.Helper()
+		m := configxfer.Machine{Sections: map[string][]configxfer.Entry{"profiles": entries}}
+		plans, _, err := s.planConfig(m, nil, true)
+		if err != nil || len(plans) != 1 || len(plans[0].Items) != len(entries) {
+			t.Fatalf("plan: %+v, %v", plans, err)
+		}
+		return plans[0]
+	}
+	current := old
+	current.Key = providers.ProfileID(p)
+	for _, pair := range [][]configxfer.Entry{{old, current}, {current, old}} {
+		for i, item := range plan(pair...).Items {
+			if item.Key != pair[i].Key || item.Key == old.Key && item.Status != configxfer.StatusSkipped ||
+				item.Key == current.Key && item.Status != configxfer.StatusNew {
+				t.Errorf("colliding keys: %+v", item)
+			}
+		}
+	}
+	wrongKey, missingPath := old, old
+	wrongKey.Key, missingPath.Paths = "unrelated", nil
+	for _, entry := range []configxfer.Entry{wrongKey, missingPath} {
+		if item := plan(entry).Items[0]; item.Status != configxfer.StatusSkipped {
+			t.Errorf("accepted invalid legacy alias: %+v", item)
+		}
+	}
+	preview := plan(old)
+	if item := preview.Items[0]; item.Key != current.Key || item.Status != configxfer.StatusNew {
+		t.Fatalf("alias would overwrite file: %+v", item)
+	}
+	if err := s.profilesSection().apply(preview.entries); err != nil {
+		t.Fatal(err)
+	}
+	list, err := providers.ConfiguredProfiles()
+	if err != nil || len(list) != 2 || list[0].Alias || strings.Join(list[0].Args, " ") != "file" ||
+		!list[1].Alias || !list[1].Hidden || list[1].NativeHome != p.NativeHome {
+		t.Fatalf("legacy import: %+v, %v", list, err)
+	}
+}
+
+func TestConfigTransferKeepsAliasAndFileOverrides(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, err := providers.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, `{"profiles":[{"command":"persona","alias":true,"hidden":true},{"command":"persona","args":["--model","file"]}]}`)
+	sec := (&Server{}).profilesSection()
+	entries, _, err := sec.export()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("export: %+v, %v", entries, err)
+	}
+	m := configxfer.Machine{Sections: map[string][]configxfer.Entry{"profiles": entries}}
+	if err := m.Validate(); err != nil {
+		t.Errorf("alias and file export keys collided: %v", err)
+	}
+	for _, entry := range entries {
+		if reason := sec.skip(entry); reason != "" {
+			t.Errorf("exported profile rejected on import: %s", reason)
+		}
+	}
+	write(t, path, `{"profiles":[]}`)
+	if err := sec.apply(entries); err != nil {
+		t.Fatal(err)
+	}
+	list, err := providers.ConfiguredProfiles()
+	if err != nil || len(list) != 2 || !list[0].Alias || !list[0].Hidden || list[1].Alias || strings.Join(list[1].Args, " ") != "--model file" {
+		t.Errorf("import merged alias and file overrides: %+v, %v", list, err)
 	}
 }
 

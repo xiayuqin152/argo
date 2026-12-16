@@ -307,8 +307,10 @@ type gitRootMeta struct {
 	valid          bool
 	dotGitDir      bool      // true when <root>/.git is a directory
 	dotGitStamp    fileStamp // when !dotGitDir: stamp of <root>/.git file
+	gitLookup      string    // original lookup path before resolving ".."
 	gitDir         string
 	commonDirStamp fileStamp // stamp of <gitDir>/commondir (ok=false when absent)
+	commonLookup   string
 	common         string
 
 	headValid bool
@@ -514,6 +516,20 @@ func (c *gitStatusCache) upstreamRef(common string, configStamp fileStamp, branc
 	}
 }
 
+// A relative pointer can move intact to a different physical parent.
+// Ask the filesystem before reusing a path that was simplified on read.
+func sameGitDir(lookup, resolved string) bool {
+	if lookup == resolved {
+		return true
+	}
+	a, err := os.Stat(lookup)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(resolved)
+	return err == nil && os.SameFile(a, b)
+}
+
 // stampOf reads the fingerprint of the work tree at root using stat-validated
 // per-root metadata and a shared, bounded <common>/config cache. All filesystem
 // I/O runs outside c.mu, and non-git roots never insert entries into c.roots.
@@ -534,7 +550,7 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 		return gitStamp{}
 	}
 
-	var gitDir string
+	var gitDir, gitLookup, commonLookup string
 	var dotGitDir bool
 	var dotGitStamp fileStamp
 	var dirsCacheable bool
@@ -545,26 +561,22 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 		dirsCacheable = true
 	} else {
 		dotGitStamp = stampFromInfo(dotGitInfo)
-		if !dotGitStamp.ok {
+		if !dotGitStamp.mode.IsRegular() {
 			return gitStamp{}
 		}
-		if meta.valid && !meta.dotGitDir && meta.dotGitStamp == dotGitStamp && meta.gitDir != "" {
-			gitDir = meta.gitDir
+		if meta.valid && !meta.dotGitDir && meta.dotGitStamp == dotGitStamp && sameGitDir(meta.gitLookup, meta.gitDir) {
+			gitDir, gitLookup = meta.gitDir, meta.gitLookup
 			dirsCacheable = true
 		} else {
 			raw, readStamp, err := readFileStamped(dotGitPath)
 			if err != nil {
 				return gitStamp{}
 			}
-			target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
+			var ok bool
+			gitDir, gitLookup, ok = gitx.ParseGitPath(root, raw, "gitdir: ")
 			if !ok {
 				return gitStamp{}
 			}
-			target = strings.TrimSpace(target)
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(root, target)
-			}
-			gitDir = filepath.Clean(target)
 			dirsCacheable = readStamp == dotGitStamp
 		}
 	}
@@ -574,19 +586,22 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 	common := gitDir
 	commonCacheable := dirsCacheable
 	if commonDirStamp.ok {
+		if !commonDirStamp.mode.IsRegular() {
+			return gitStamp{}
+		}
 		if meta.valid && meta.dotGitDir == dotGitDir && (dotGitDir || meta.dotGitStamp == dotGitStamp) &&
-			meta.gitDir == gitDir && meta.commonDirStamp == commonDirStamp && meta.common != "" {
-			common = meta.common
+			meta.gitDir == gitDir && meta.commonDirStamp == commonDirStamp && sameGitDir(meta.commonLookup, meta.common) {
+			common, commonLookup = meta.common, meta.commonLookup
 		} else {
 			raw, readStamp, err := readFileStamped(commonDirPath)
 			if err != nil {
 				commonCacheable = false
 			} else {
-				cd := strings.TrimSpace(string(raw))
-				if !filepath.IsAbs(cd) {
-					cd = filepath.Join(gitDir, cd)
+				var ok bool
+				common, commonLookup, ok = gitx.ParseGitPath(gitDir, raw, "")
+				if !ok {
+					return gitStamp{}
 				}
-				common = filepath.Clean(cd)
 				if readStamp != commonDirStamp {
 					commonCacheable = false
 				}
@@ -649,8 +664,10 @@ func (c *gitStatusCache) stampOf(root string) gitStamp {
 		nextMeta.valid = true
 		nextMeta.dotGitDir = dotGitDir
 		nextMeta.dotGitStamp = dotGitStamp
+		nextMeta.gitLookup = gitLookup
 		nextMeta.gitDir = gitDir
 		nextMeta.commonDirStamp = commonDirStamp
+		nextMeta.commonLookup = commonLookup
 		nextMeta.common = common
 		if headCacheable {
 			nextMeta.headValid = true
@@ -801,14 +818,14 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 }
 
 // gitStatusCacheable reports whether a cached answer for this root can be
-// proven current between watch events. A repository with submodules has
-// changes inside nested checkouts the hub does not watch, and a root the hub
-// is not watching has no event stream at all.
+// proven current between watch events. The hub needs both Git metadata and
+// full working-tree coverage. Repositories with submodules can change inside
+// nested checkouts the hub does not watch.
 func (s *Server) gitStatusCacheable(root string) bool {
 	if _, err := os.Stat(filepath.Join(root, ".gitmodules")); err == nil {
 		return false
 	}
-	return s.watches.Watching(root)
+	return s.watches.CoversGitStatus(root)
 }
 
 // gitStatus reports the selected repeated roots values (omitted means all) in a
@@ -903,11 +920,11 @@ func (s *Server) gitStatus(w http.ResponseWriter, r *http.Request) {
 func operationOf(ctx context.Context, root string) *gitx.Operation {
 	gitDir, _, ok := gitx.Dirs(root)
 	if !ok {
-		out, err := gitx.Run(ctx, root, nil, "rev-parse", "--absolute-git-dir")
+		var err error
+		gitDir, err = gitx.GitDirContext(ctx, root)
 		if err != nil {
 			return nil
 		}
-		gitDir = strings.TrimSpace(string(out))
 	}
 	return gitx.ReadOperation(gitDir)
 }
@@ -932,11 +949,10 @@ func (s *Server) abortTargetOf(ctx context.Context, wsID, root string) (abortTar
 	if err != nil {
 		return abortTarget{}, err
 	}
-	out, err := gitx.Run(ctx, top, nil, "rev-parse", "--absolute-git-dir")
+	gitDir, err := gitx.GitDirContext(ctx, top)
 	if err != nil {
 		return abortTarget{}, err
 	}
-	gitDir := strings.TrimSpace(string(out))
 	return abortTarget{top: top, gitDir: gitDir, op: gitx.ReadOperation(gitDir)}, nil
 }
 

@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -232,7 +233,7 @@ func admitCheckLocked(id string) (started time.Time, message string, wake time.T
 	}
 	admit := admission{limits: limits}
 	if len(why) == 0 {
-		reason, msg, err := admit.gate()
+		reason, msg, err := admit.gate(context.Background())
 		if err != nil {
 			return time.Time{}, "", time.Time{}, err
 		}

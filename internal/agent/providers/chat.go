@@ -32,21 +32,31 @@ type ChatImage struct {
 // Cwd is present only with a reliable absolute cwd in that native record;
 // the live terminal cwd is never substituted. No raw image bytes are exposed.
 type ChatItem struct {
-	ID        string      `json:"id"`
-	Offset    int64       `json:"offset"`
-	Type      string      `json:"type"`
-	Role      string      `json:"role,omitempty"`
-	Text      string      `json:"text"`
-	Name      string      `json:"name,omitempty"`
-	Call      string      `json:"call,omitempty"`
-	Diff      string      `json:"diff,omitempty"`
-	At        string      `json:"at,omitempty"`
-	Cwd       string      `json:"cwd,omitempty"`
-	Output    string      `json:"output,omitempty"`
-	Failed    bool        `json:"failed,omitempty"`
-	Exit      *int        `json:"exit,omitempty"`
-	Completed bool        `json:"completed,omitempty"`
-	Images    []ChatImage `json:"images,omitempty"`
+	ID          string       `json:"id"`
+	Offset      int64        `json:"offset"`
+	Type        string       `json:"type"`
+	Role        string       `json:"role,omitempty"`
+	Phase       string       `json:"phase,omitempty"`
+	Text        string       `json:"text"`
+	Name        string       `json:"name,omitempty"`
+	Call        string       `json:"call,omitempty"`
+	ChildID     string       `json:"childID,omitempty"`
+	ChildStatus model.Status `json:"childStatus,omitempty"`
+	Diff        string       `json:"diff,omitempty"`
+	At          string       `json:"at,omitempty"`
+	Cwd         string       `json:"cwd,omitempty"`
+	Output      string       `json:"output,omitempty"`
+	Failed      bool         `json:"failed,omitempty"`
+	Exit        *int         `json:"exit,omitempty"`
+	Completed   bool         `json:"completed,omitempty"`
+	Images      []ChatImage  `json:"images,omitempty"`
+	// PersonaStop distinguishes a displayed Stop from a user quoting its label.
+	PersonaStop  bool   `json:"-"`
+	PeerDelivery string `json:"-"`
+}
+
+func (it *ChatItem) IsPersonaRelay() bool {
+	return it.Type == "event" && it.Name == PersonaRelay
 }
 
 func ChatRecordWanted(engine string, prefix []byte) bool {
@@ -206,6 +216,24 @@ func clipUserNoticeJSON(name, raw string, limit int) (string, bool) {
 	}
 }
 
+// ClaudeChatChild reads the record-level dispatch receipt. Never assign it
+// across multiple blocks. The paged reader calls this before splitting them.
+func ClaudeChatChild(record map[string]any, blocks []any) (string, model.Status) {
+	if len(blocks) != 1 || record["type"] != "user" || record["toolUseResult"] == nil {
+		return "", ""
+	}
+	block := obj(blocks[0])
+	if block["type"] != "tool_result" || str(block["tool_use_id"]) == "" {
+		return "", ""
+	}
+	result := obj(record["toolUseResult"])
+	id := firstNonEmpty(str(result["agentId"]), str(result["agent_id"]))
+	if id == "" || len(id) > 256 {
+		return "", ""
+	}
+	return id, claudeSubagentResultStatus(str(result["status"]), block["is_error"] == true)
+}
+
 // ChatRecord keeps the full Markdown up to the explicit display limit. It
 // shares native envelope filtering and text cleaning with the live collector.
 func ChatRecord(engine string, record map[string]any) []ChatItem {
@@ -231,15 +259,13 @@ func ChatRecordCWD(engine string, record map[string]any) string {
 	return chatCWD(o)
 }
 
-func chatItemFullID(id string, offset int64) string {
-	if id == "" || strings.HasPrefix(id, ":") {
+// ChatItemID preserves native IDs. A leading colon denotes a block with
+// no record ID only for Claude, which appends ":<index>" to each block.
+func ChatItemID(engine, id string, offset int64) string {
+	if id == "" || engine == "claude" && strings.HasPrefix(id, ":") {
 		return fmt.Sprintf("record:%d:%s", offset, id)
 	}
 	return id
-}
-
-func isFilteredChatUserText(text string) bool {
-	return isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
 }
 
 // claudeLocalCommandOutputEvent extracts a cleaned non-empty stdout or stderr
@@ -316,7 +342,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 		}
 		role := str(o["type"])
 		if role == "attachment" {
-			if _, _, ok := claudePersonaQueued(o); ok || !claudeHumanQueued(o) {
+			if !claudeHumanQueued(o) {
 				return "", nil, false
 			}
 			if index != 0 {
@@ -324,7 +350,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 			}
 			id := claudePromptID(o)
 			for i, raw := range arr(nested(o, "attachment", "prompt")) {
-				if chatItemFullID(fmt.Sprintf("%s:%d", id, i), offset) != itemID {
+				if ChatItemID(engine, fmt.Sprintf("%s:%d", id, i), offset) != itemID {
 					continue
 				}
 				if b64, ok := claudeBlockBase64(obj(raw)); ok {
@@ -346,7 +372,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 		m := obj(o["message"])
 		id := firstNonEmpty(str(o["uuid"]), str(m["id"]))
 		for i, raw := range arr(m["content"]) {
-			if chatItemFullID(fmt.Sprintf("%s:%d", id, i), offset) != itemID {
+			if ChatItemID(engine, fmt.Sprintf("%s:%d", id, i), offset) != itemID {
 				continue
 			}
 			b := obj(raw)
@@ -371,7 +397,7 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 			return "", nil, false
 		}
 		p := obj(o["payload"])
-		if chatItemFullID(str(p["id"]), offset) != itemID {
+		if ChatItemID(engine, str(p["id"]), offset) != itemID {
 			return "", nil, false
 		}
 		switch str(p["type"]) {
@@ -381,10 +407,8 @@ func ExtractChatImage(engine string, record map[string]any, offset int64, itemID
 				return "", nil, false
 			}
 			content := arr(p["content"])
-			if role == "user" {
-				if isFilteredChatUserText(strings.Join(codexMessageTexts(content, role), "\n")) {
-					return "", nil, false
-				}
+			if role == "user" && !CodexUserContent(content).hasImage {
+				return "", nil, false
 			}
 			return extractCodexChatImage(content, index, false)
 		case "function_call_output", "custom_tool_call_output":
@@ -590,27 +614,6 @@ func IsCodexImageFramingBlock(i, n int, blockType func(int) string, blockText fu
 	return false
 }
 
-// codexMessageTexts extracts text blocks from a Codex response_item message.
-// For user messages, it excludes Codex's synthetic <image ...> and </image>
-// input_text framing blocks immediately wrapping an input_image or local_image
-// block, while preserving standalone user text that has no sibling image block.
-func codexMessageTexts(content []any, role string) []string {
-	var texts []string
-	blockType := func(k int) string { return str(obj(content[k])["type"]) }
-	blockText := func(k int) string { return str(obj(content[k])["text"]) }
-	for i := 0; i < len(content); i++ {
-		t := blockType(i)
-		switch t {
-		case "input_text", "output_text":
-			if role == "user" && IsCodexImageFramingBlock(i, len(content), blockType, blockText) {
-				continue
-			}
-			texts = append(texts, blockText(i))
-		}
-	}
-	return texts
-}
-
 func chatRecord(engine string, record map[string]any, source func(int, string) [][2]int) []ChatItem {
 	o := obj(record)
 	recordCwd := chatCWD(o)
@@ -650,7 +653,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		items = append(items, item)
 	}
 	user := func(id, text string, imgs []ChatImage) {
-		if isFilteredChatUserText(text) {
+		if isHarnessInjectedUserText(text) {
 			return
 		}
 		if text != "" {
@@ -662,7 +665,7 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		add(id, "message", "user", text, "", "", "", imgs)
 	}
 	claudeUser := func(id, text string, imgs []ChatImage) {
-		if !isFilteredChatUserText(text) {
+		if !isHarnessInjectedUserText(text) {
 			if text != "" {
 				text = UnwrapPastedContent(text)
 			}
@@ -686,12 +689,20 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			return nil
 		}
 		role := str(o["type"])
+		if (role == "user" && ClaudePeerOrigin(o)) || ClaudeAttachmentPeerOrigin(o) {
+			d := claudePersonaDelivery(o)
+			id := d.displayID(o)
+			if d.relay {
+				add(id, "event", "system", d.text, PersonaRelay, "", "", nil)
+			} else if d.text != "" {
+				add(id, "message", "user", d.text, "", "", "", nil)
+				items[0].PersonaStop = d.stop
+				items[0].PeerDelivery = peerDeliveryID(d.msgID)
+			}
+			return items
+		}
 		if role == "attachment" {
 			id := claudePromptID(o)
-			if text, _, ok := claudePersonaQueued(o); ok {
-				add(id, "message", "user", text, "", "", "", nil)
-				return items
-			}
 			if !claudeHumanQueued(o) {
 				return nil
 			}
@@ -749,13 +760,6 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 		if role == "user" && claudeTaskNotification(o) {
 			return nil
 		}
-		if role == "user" && str(nested(o["origin"], "kind")) == "peer" {
-			if text, _, ok := claudePersonaPeerUser(o); ok {
-				id := firstNonEmpty(str(o["uuid"]), str(nested(o, "message", "id")))
-				add(id, "message", "user", text, "", "", "", nil)
-			}
-			return items
-		}
 		if o["isMeta"] == true {
 			return nil
 		}
@@ -793,7 +797,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			case "tool_result":
 				imgs := claudeToolResultChatImages(b["content"])
 				add(bid, "result", "tool", resultText(b["content"]), "工具结果", str(b["tool_use_id"]), "", imgs)
-				items[len(items)-1].Failed = b["is_error"] == true
+				last := &items[len(items)-1]
+				last.Failed = b["is_error"] == true
+				last.ChildID, last.ChildStatus = ClaudeChatChild(o, arr(m["content"]))
 			}
 		}
 	case "codex":
@@ -810,10 +816,18 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 				if role != "user" && role != "assistant" {
 					return nil
 				}
-				content := arr(p["content"])
-				texts := codexMessageTexts(content, role)
+				var text string
+				if role == "user" {
+					m := CodexUserContent(p["content"])
+					if m.Text == "" && !m.hasImage {
+						return nil
+					}
+					text = m.Text
+				} else {
+					text = MessageText(p["content"])
+				}
 				var imgs []ChatImage
-				for _, c := range content {
+				for _, c := range arr(p["content"]) {
 					b := obj(c)
 					switch str(b["type"]) {
 					case "input_image", "local_image":
@@ -822,11 +836,12 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 						}
 					}
 				}
-				text := strings.Join(texts, "\n")
-				if role == "user" {
-					user(id, text, imgs)
-				} else {
-					add(id, "message", role, text, "", "", "", imgs)
+				if role == "assistant" && len(imgs) == 0 && !visibleCodexText(text) {
+					return nil
+				}
+				add(id, "message", role, text, "", "", "", imgs)
+				if phase := str(p["phase"]); role == "assistant" && len(items) != 0 && (phase == "commentary" || phase == "final_answer") {
+					items[0].Phase = phase
 				}
 			case "reasoning":
 				var parts []string

@@ -86,6 +86,15 @@ export function contextRoots(ws, key) {
   const rootSet = new Set(roots.map((r) => r?.path).filter(Boolean));
   return taskRoots.filter((p) => rootSet.has(p));
 }
+// Prefer a live checkout of the same task when the last one went offline.
+// Keep an unavailable path when all are missing so the launch reports it.
+export function launchRoot(ws, key, preferred) {
+  const roots = contextRoots(ws, key);
+  if (roots.length < 2) return roots[0];
+  const missing = new Set(ws.roots.filter(r => r.missing).map(r => r.path));
+  if (roots.includes(preferred) && !missing.has(preferred)) return preferred;
+  return roots.find(path => !missing.has(path)) || roots[0];
+}
 export const contextExists = (ws, key) => contextRoots(ws, key).length > 0;
 
 // The editor tab an explicit file link opens in (WF-11). An existing tab that

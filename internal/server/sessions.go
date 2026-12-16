@@ -5,13 +5,19 @@
 package server
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +35,7 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/sessions"
 	"loom/internal/workspace"
+	"loom/internal/worktreesetup"
 )
 
 // WarmSessions brings the history index up to date in the background, so
@@ -37,7 +44,7 @@ import (
 func (s *Server) WarmSessions() {
 	s.goBG(func() {
 		s.addProfileHomes()
-		if err := s.sessions.Scan(s.ctx); err != nil && s.ctx.Err() == nil {
+		if err := s.sessions.Warm(s.ctx); err != nil && s.ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "argo: session index: %v\n", err)
 		}
 	})
@@ -95,23 +102,14 @@ type sessionWorker struct{ name, worktree string }
 // damaged task record only loses its own label (lenient read).
 func sessionWorkers() map[string]sessionWorker {
 	tasks, _ := providers.ListTasksReadOnly()
-	return sessionWorkersFrom(tasks)
+	return sessionWorkersFrom(tasks, &canonicalHomes{})
 }
 
-func sessionWorkersFrom(tasks []providers.TaskMeta) map[string]sessionWorker {
+func sessionWorkersFrom(tasks []providers.TaskMeta, homes *canonicalHomes) map[string]sessionWorker {
 	out := map[string]sessionWorker{}
 	defaultHomes := map[string]string{}
-	canon := map[string]string{}
-	canonical := func(home string) string {
-		if c, ok := canon[home]; ok {
-			return c
-		}
-		c := paths.Canonical(home)
-		canon[home] = c
-		return c
-	}
 	for _, t := range tasks { // newest first
-		if t.SessionID == "" || t.Name == "" {
+		if t.SessionID == "" {
 			continue
 		}
 		home := t.NativeHome
@@ -122,7 +120,11 @@ func sessionWorkersFrom(tasks []providers.TaskMeta) map[string]sessionWorker {
 				defaultHomes[t.Engine] = home
 			}
 		}
-		key := sessionTitleKey(t.Engine, t.SessionID) + "\x00" + canonical(home)
+		// An unnamed task still participates in live-session matching.
+		key := homes.key(t.Engine, t.SessionID, home)
+		if t.Name == "" {
+			continue
+		}
 		if _, seen := out[key]; !seen {
 			w := sessionWorker{name: t.Name}
 			if t.Worktree != nil {
@@ -201,19 +203,50 @@ func readSessionRuns(includeEnd bool) sessionRuns {
 // with the first workspace (in list order) that contains its cwd; sessions
 // in no workspace stay out.
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	q := r.URL.Query()
+	ws, err := s.workspaceOf(q.Get("ws"))
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	allWorkspaces := r.URL.Query().Get("all") == "1"
-	scopes := []workspace.Workspace{ws}
-	out, err := s.sessionViewsWithAll(r.Context(), ws, scopes, allWorkspaces, r.URL.Query().Get("q"), true)
+	rows, _, err := s.sessionViewRows(r.Context(), ws, []workspace.Workspace{ws}, q.Get("all") == "1", q.Get("q"), true)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if err := writeSessionViews(w, rows); err != nil {
+		log.Printf("write response: %v", err)
+	}
+}
+
+// The legacy list is unpaged. Encode one row at a time and batch writes so
+// neither the projected rows nor the JSON buffer grow with the whole list.
+func writeSessionViews(w io.Writer, rows iter.Seq[sessionView]) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	buf.WriteByte('[')
+	first := true
+	var row sessionView
+	for row = range rows {
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		if err := enc.Encode(&row); err != nil {
+			return err
+		}
+		buf.Truncate(buf.Len() - 1) // Keep the encoder's newline only after the array.
+		if buf.Len() >= 32<<10 {
+			if _, err := buf.WriteTo(w); err != nil {
+				return err
+			}
+		}
+	}
+	buf.WriteString("]\n")
+	_, err := buf.WriteTo(w)
+	return err
 }
 
 // liveSessionSet indexes native sessions that are actively running right now
@@ -224,22 +257,7 @@ type liveSessionSet struct {
 	byHome   map[string]struct{}
 	anyHome  map[string]struct{}
 	wildcard map[string]struct{}
-	canon    map[string]string
-}
-
-func (l *liveSessionSet) canonical(home string) string {
-	if home == "" {
-		return ""
-	}
-	if l.canon == nil {
-		l.canon = map[string]string{}
-	}
-	if c, ok := l.canon[home]; ok {
-		return c
-	}
-	c := paths.Canonical(home)
-	l.canon[home] = c
-	return c
+	canon    canonicalHomes
 }
 
 func (l *liveSessionSet) add(engine, id, home string) {
@@ -260,7 +278,7 @@ func (l *liveSessionSet) add(engine, id, home string) {
 	if l.anyHome == nil {
 		l.anyHome = map[string]struct{}{}
 	}
-	l.byHome[base+"\x00"+l.canonical(home)] = struct{}{}
+	l.byHome[base+"\x00"+l.canon.get(home)] = struct{}{}
 	l.anyHome[base] = struct{}{}
 }
 
@@ -279,30 +297,8 @@ func (l *liveSessionSet) has(sess sessions.Session) bool {
 	if len(l.byHome) == 0 {
 		return false
 	}
-	_, ok := l.byHome[base+"\x00"+l.canonical(sess.Home)]
+	_, ok := l.byHome[base+"\x00"+l.canon.get(sess.Home)]
 	return ok
-}
-
-func manualSessionHome(ms providers.ManualSession) string {
-	if ms.Transcript == "" {
-		return ""
-	}
-	switch ms.Engine {
-	case "claude":
-		// <home>/projects/<dir>/<id>.jsonl
-		projectsDir := filepath.Dir(filepath.Dir(ms.Transcript))
-		if filepath.Base(projectsDir) == "projects" {
-			return filepath.Dir(projectsDir)
-		}
-	case "codex":
-		// <home>/sessions/.../<file>.jsonl
-		for dir := filepath.Dir(ms.Transcript); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-			if filepath.Base(dir) == "sessions" {
-				return filepath.Dir(dir)
-			}
-		}
-	}
-	return ""
 }
 
 // liveSessionSet gathers all live native sessions from process evidence, active
@@ -311,11 +307,11 @@ func manualSessionHome(ms providers.ManualSession) string {
 // persisted state.
 func (s *Server) liveSessionSet() *liveSessionSet {
 	tasks, _ := providers.ListTasksReadOnly()
-	return s.liveSessionSetWithTasks(tasks)
+	return s.liveSessionSetWithTasks(tasks, canonicalHomes{})
 }
 
-func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta) *liveSessionSet {
-	set := &liveSessionSet{}
+func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta, homes canonicalHomes) *liveSessionSet {
+	set := &liveSessionSet{canon: homes}
 
 	// 1. Live CLI processes (Claude registries + /proc agent trees).
 	if s.sessions != nil {
@@ -375,12 +371,8 @@ func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta) *liveSessio
 						}
 					}
 					if found && m.Profile.Engine != "" {
-						b := providers.BindExplicit(m)
-						if b.SessionID != "" {
+						for _, b := range providers.RunSessionBindings(m) {
 							set.add(m.Profile.Engine, b.SessionID, providers.RunSessionHomeFor(m, b))
-						}
-						if m.RootSessionID != "" && m.RootSessionID != b.SessionID {
-							set.add(m.Profile.Engine, m.RootSessionID, providers.NativeHome(m))
 						}
 					}
 					continue
@@ -401,7 +393,7 @@ func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta) *liveSessio
 				if ms.ProcessStart != "" && ms.PID > 0 && providers.ProcessStart(ms.PID) != ms.ProcessStart {
 					continue
 				}
-				set.add(ms.Engine, ms.ID, manualSessionHome(ms))
+				set.add(ms.Engine, ms.ID, providers.TranscriptHome(ms.Engine, ms.Transcript))
 			}
 		}
 	}
@@ -413,19 +405,24 @@ func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta) *liveSessio
 // one of scopes (ws first), matching q in the displayed title or the first
 // prompt; used by the composer's @ sessions (FT177-01) without end metadata.
 func (s *Server) sessionViews(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, q string) ([]sessionView, error) {
-	return s.sessionViewsWith(ctx, ws, scopes, q, false)
-}
-
-func (s *Server) sessionViewsWith(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, q string, includeEnd bool) ([]sessionView, error) {
-	return s.sessionViewsWithAll(ctx, ws, scopes, false, q, includeEnd)
-}
-
-func (s *Server) sessionViewsWithAll(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, error) {
-	out, _, err := s.sessionViewsWithList(ctx, ws, scopes, allWorkspaces, q, includeEnd)
+	out, _, err := s.sessionViewsWithList(ctx, ws, scopes, false, q, false)
 	return out, err
 }
 
 func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, []sessions.Session, error) {
+	rows, list, err := s.sessionViewRows(ctx, ws, scopes, allWorkspaces, q, includeEnd)
+	if err != nil {
+		return nil, nil, err
+	}
+	return slices.AppendSeq([]sessionView{}, rows), list, nil
+}
+
+// Resolve the index, runs and profiles before sending a successful response.
+// Completion callers also need the unscoped list for source disambiguation.
+func (s *Server) sessionViewRows(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) (iter.Seq[sessionView], []sessions.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var vaultIdx *vaultIndex
 	var wsSharedRoots map[string]string
 	if allWorkspaces {
@@ -451,133 +448,154 @@ func (s *Server) sessionViewsWithList(ctx context.Context, ws workspace.Workspac
 			}
 		}
 	}
-	projects := map[string]string{}
-	project := func(w workspace.Workspace) string {
+	localNames := map[string]vaultNames{}
+	namesFor := func(w workspace.Workspace) vaultNames {
 		if vaultIdx != nil {
-			if name, ok := vaultIdx.projectName[w.ID]; ok {
-				return name
+			if names, ok := vaultIdx.names[w.ID]; ok {
+				return names
 			}
 		}
-		if name, ok := projects[w.ID]; ok {
-			return name
+		if names, ok := localNames[w.ID]; ok {
+			return names
 		}
-		projects[w.ID] = s.projectNameForWorkspace(w)
-		return projects[w.ID]
+		names := s.vaultNames(w)
+		localNames[w.ID] = names
+		return names
 	}
 	s.addProfileHomes()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	// The Loom runs (manual titles, and how each session last ended when
 	// includeEnd is set) are read while the native index answers, so they add
 	// no time to the listing.
 	type workersResult struct {
 		workers map[string]sessionWorker
 		tasks   []providers.TaskMeta
+		homes   canonicalHomes
 	}
 	runsDone := make(chan sessionRuns, 1)
 	go func() { runsDone <- readSessionRuns(includeEnd) }()
 	workersDone := make(chan workersResult, 1)
 	go func() {
 		tasks, _ := providers.ListTasksReadOnly()
-		workersDone <- workersResult{workers: sessionWorkersFrom(tasks), tasks: tasks}
+		result := workersResult{tasks: tasks}
+		result.workers = sessionWorkersFrom(tasks, &result.homes)
+		workersDone <- result
 	}()
 	var list []sessions.Session
 	var err error
-	if !includeEnd {
-		snap, status := s.sessions.Snapshot()
-		if status.Generation > 0 {
-			if s.ctx != nil {
-				s.sessions.Refresh(s.ctx, false)
-			}
-			list = make([]sessions.Session, 0, len(snap))
-			for _, sess := range snap {
-				if sess.Empty && sess.NativeTitle == "" {
-					continue
-				}
-				list = append(list, sess)
-			}
-		} else {
-			list, err = s.sessions.List(ctx, "")
-		}
-	} else {
+	if includeEnd {
 		list, err = s.sessions.List(ctx, "")
-	}
-	runs := <-runsDone
-	wt := <-workersDone
-	workers := wt.workers
-	if err == nil {
-		err = runs.err
+	} else {
+		list, err = s.sessions.SnapshotAfterRefresh(ctx, s.ctx, firstLoadWait)
+		list = slices.DeleteFunc(list, func(v sessions.Session) bool {
+			return v.Empty && v.NativeTitle == ""
+		})
 	}
 	if err != nil {
 		return nil, nil, err
 	}
+	var runs sessionRuns
+	select {
+	case runs = <-runsDone:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	if runs.err != nil {
+		return nil, nil, runs.err
+	}
+	var wt workersResult
+	select {
+	case wt = <-workersDone:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	workers := wt.workers
 	q = strings.ToLower(strings.TrimSpace(q))
-	out := []sessionView{}
 	newest := runs.newest
 	profiles, err := providers.Profiles()
 	if err != nil {
 		return nil, nil, err
 	}
-	var homes canonicalHomes
+	homes := wt.homes
 	originMatcher := newOriginProfileMatcher(profiles, &homes)
-	// Roots match in their saved and their symlink-resolved spelling
-	// (sessionScope, sessions_ux S3).
 	var spelled []vaultScope
 	if vaultIdx == nil {
 		spelled = vaultScopes(scopes)
 	}
-	var live *liveSessionSet
-	for _, sess := range list {
-		var owner workspace.Workspace
-		var context string
-		if vaultIdx != nil {
-			var matchedDir string
-			owner, context, matchedDir = vaultIdx.ownerMatchedDir(sess.CWD)
-			if context == "" {
-				continue
-			}
-			if wsSharedRoots != nil && owner.ID != ws.ID {
-				if wsCtx, ok := wsSharedRoots[matchedDir]; ok {
-					owner, context = ws, wsCtx
-				}
-			}
-		} else {
-			owner, context = vaultOwner(sess.CWD, spelled)
-			if context == "" {
-				continue
-			}
+	ownerOf := cachedVaultOwner(func(cwd string) (workspace.Workspace, string) {
+		if vaultIdx == nil {
+			return vaultOwner(cwd, spelled)
 		}
-		homeKey := homes.key(sess.Engine, sess.ID, sess.Home)
-		run, hasRun := newest[homeKey]
-		// A background task on the session only names it: whether a person
-		// typed into it is the transcript's to say (BG120-01).
-		worker := workers[homeKey]
-		sess.Title = displaySessionTitle(sess, run, hasRun, worker, project(owner))
-		// Search the displayed title (including a manual name) and the first
-		// prompt, not only the native source title.
-		if q != "" && !strings.Contains(strings.ToLower(sess.Title), q) && !strings.Contains(strings.ToLower(sess.FirstPrompt), q) {
-			continue
+		owner, context, matchedDir := vaultIdx.ownerMatchedDir(cwd)
+		if wsCtx, shared := wsSharedRoots[matchedDir]; shared {
+			return ws, wsCtx
 		}
-		v := sessionView{Session: sess, Source: sessions.SessionSource(sess), Context: context, WS: owner.ID, Worker: worker.name}
-		if owner.ID != ws.ID {
-			v.WSName = workspaceLabel(project(owner), owner.Name)
-		}
-		if includeEnd {
-			if end, ok := runs.ended[run.ID]; hasRun && ok {
-				suppress := false
-				if end.reason != model.EndPTYDLost {
-					if live == nil {
-						live = s.liveSessionSetWithTasks(wt.tasks)
-					}
-					suppress = live.has(sess)
-				}
-				if !suppress {
-					v.Run, v.EndReason, v.ExitCode, v.EndMemory, v.Ended = run.ID, end.reason, end.code, hostres.View(end.memory), end.at
-				}
+		return owner, context
+	})
+	// A slow reader may outlive a change of home or cwd symlink. Pin
+	// both before the first write without materializing the response.
+	if includeEnd {
+		for i := range list {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
 			}
+			homes.get(list[i].Home)
+			ownerOf(list[i].CWD)
 		}
-		v.Profile, v.ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
-		out = append(out, v)
 	}
-	return out, list, nil
+	return func(yield func(sessionView) bool) {
+		var live *liveSessionSet
+		for _, sess := range list {
+			owner, context := ownerOf(sess.CWD)
+			if context == "" {
+				continue
+			}
+			// A background task on the session only names it: whether a person
+			// typed into it is the transcript's to say (BG120-01).
+			var run model.Manifest
+			var hasRun bool
+			var worker sessionWorker
+			if len(newest) != 0 || len(workers) != 0 {
+				homeKey := homes.key(sess.Engine, sess.ID, sess.Home)
+				run, hasRun = newest[homeKey]
+				worker = workers[homeKey]
+			}
+			names := namesFor(owner)
+			sess.Title = displaySessionTitle(sess, run, hasRun, worker, names.project)
+			// Search the displayed title (including a manual name) and the first
+			// prompt, not only the native source title.
+			if q != "" && !strings.Contains(strings.ToLower(sess.Title), q) && !strings.Contains(strings.ToLower(sess.FirstPrompt), q) {
+				continue
+			}
+			v := sessionView{Session: sess, Source: sessions.SessionSource(sess), Context: context, WS: owner.ID, Worker: worker.name}
+			if owner.ID != ws.ID {
+				v.WSName = names.workspace
+			}
+			if includeEnd {
+				if end, ok := runs.ended[run.ID]; hasRun && ok {
+					suppress := false
+					if end.reason != model.EndPTYDLost {
+						if live == nil {
+							live = s.liveSessionSetWithTasks(wt.tasks, homes)
+						}
+						suppress = live.has(sess)
+					}
+					if !suppress {
+						v.Run, v.EndReason, v.ExitCode, v.EndMemory, v.Ended = run.ID, end.reason, end.code, hostres.View(end.memory), end.at
+					}
+				}
+			}
+			v.Profile, v.ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
+			if !yield(v) {
+				return
+			}
+		}
+	}, list, nil
 }
 
 // sessionTitleNeedsWorker reports whether displaySessionTitle consults worker
@@ -633,9 +651,9 @@ func previousRunOfSession(sess sessions.Session) (model.Manifest, bool, error) {
 
 // canonicalHomeFn resolves native home symlinks; replaceable in tests to assert
 // O(distinct homes) memoization across large session listings.
-var canonicalHomeFn = paths.Canonical
+var canonicalHomeFn = providers.SessionDir
 
-// canonicalHomes memoizes paths.Canonical(home) for the lifetime of a single
+// canonicalHomes memoizes the physical directory for the lifetime of a single
 // HTTP request so O(N) session loops run EvalSymlinks once per distinct home.
 type canonicalHomes struct {
 	m map[string]string
@@ -698,21 +716,19 @@ func (m originProfileMatcher) match(engine, home string, run model.Manifest, has
 		}
 		return "", run.Profile.Name
 	}
-	ch := ""
-	if home != "" {
-		ch = m.homes.get(home)
-	}
-	var byHome []string
-	for _, p := range entries {
-		if ch != "" && p.canonHome != "" && p.canonHome == ch {
-			byHome = append(byHome, p.name)
-		}
-	}
-	if len(byHome) == 1 {
-		return byHome[0], ""
-	}
 	if len(entries) == 1 {
 		return entries[0].name, ""
+	}
+	ch := m.homes.get(home)
+	matches := 0
+	for _, p := range entries {
+		if ch != "" && p.canonHome == ch {
+			name = p.name
+			matches++
+		}
+	}
+	if matches == 1 {
+		return name, ""
 	}
 	return "", ""
 }
@@ -813,31 +829,7 @@ func newestRunsBySessionFrom(runs []model.Manifest) map[string]model.Manifest {
 // user instead of guessing. missing names a recorded profile that is no
 // longer configured.
 func originProfile(profiles []model.Profile, engine, home string, run model.Manifest, hasRun bool) (name, missing string) {
-	if hasRun && run.Profile.Engine == engine {
-		for _, p := range profiles {
-			if p.Engine == engine && p.Name == run.Profile.Name {
-				return p.Name, ""
-			}
-		}
-		return "", run.Profile.Name
-	}
-	var byHome, all []string
-	for _, p := range profiles {
-		if p.Engine != engine {
-			continue
-		}
-		all = append(all, p.Name)
-		if home != "" && p.NativeHome != "" && paths.SameDir(p.NativeHome, home) {
-			byHome = append(byHome, p.Name)
-		}
-	}
-	if len(byHome) == 1 {
-		return byHome[0], ""
-	}
-	if len(all) == 1 {
-		return all[0], ""
-	}
-	return "", ""
+	return newOriginProfileMatcher(profiles, nil).match(engine, home, run, hasRun)
 }
 
 // workspaceLabel names a workspace the way the sidebar does: project /
@@ -1086,6 +1078,8 @@ func (s *Server) startSession(ctx context.Context, body sessionAction, id string
 // and its CLI, the earlier run it continues.
 type sessionPlan struct {
 	awaitViewer bool
+	env         []string
+	envNote     string
 	sess        sessions.Session
 	m           model.Manifest
 	cli         string
@@ -1093,10 +1087,8 @@ type sessionPlan struct {
 	carryLedger string // the earlier run whose ledger and conclusions the resumed run continues
 	fork        bool
 	cols, rows  int
-	// A fork's first message (handoff text and/or instruction), typed in
-	// once the new CLI is ready.
-	message string
-	submit  bool
+	opening     queueItem      // a fork's handoff text and/or instruction
+	adoptRecord takeoverRecord // original CLI's record, only for a takeover
 
 	profileOrigin  string
 	trustedRunID   string
@@ -1110,11 +1102,22 @@ type sessionPlan struct {
 // refusal it can give comes before anything is created or typed (BG133-01:
 // a takeover sends the CLI its exit command only after this passed).
 func (s *Server) prepareSession(ctx context.Context, body sessionAction, id string, fork bool) (*sessionPlan, *sessionRefusal) {
-	return s.prepareSessionWith(ctx, body, id, fork, sessionPreparation{
-		lookup: s.lookupSession, profiles: providers.Profiles,
-		autonomy: s.launchAutonomy, checkSource: s.checkNativeSessionSource,
-		workspace: s.workspaceOf, resume: providers.ResolveResume, runs: newestRunsBySession,
-	})
+	return s.prepareSessionWith(ctx, body, id, fork, s.sessionLaunchInputs())
+}
+
+func (s *Server) sessionLaunchInputs() sessionPreparation {
+	env, note := s.agentBaseEnv()
+	return sessionPreparation{
+		env: env, envNote: note, profiles: providers.Profiles,
+		lookup: func(ctx context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
+			return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env)
+		},
+		autonomy: func(p model.Profile, cwd, level string) (string, error) {
+			return providers.LaunchAutonomy(p, cwd, level, env)
+		},
+		checkSource: s.checkNativeSessionSource,
+		workspace:   s.workspaceOf, resume: providers.ResolveResume, runs: newestRunsBySession,
+	}
 }
 
 type sessionLookup func(context.Context, string, string, string, string) (sessions.Session, bool, error)
@@ -1123,6 +1126,8 @@ type sessionProfiles func() ([]model.Profile, error)
 // Preview supplies readers of existing snapshots; launches retain their live
 // readers. Source, trust, profile and permission decisions remain shared.
 type sessionPreparation struct {
+	envNote     string
+	env         []string
 	lookup      sessionLookup
 	profiles    sessionProfiles
 	autonomy    func(model.Profile, string, string) (string, error)
@@ -1176,21 +1181,15 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 				return nil, refuseSession(http.StatusForbidden, "Agent 不能跨工作区恢复其他工作区的会话")
 			}
 		}
-		at.cwd, err = workspaceCWD(at.ws, "")
+		if body.Context == "" {
+			at.cwd, err = workspaceCWD(at.ws, "")
+		} else {
+			at.cwd, err = sessionContextCWD(at.ws, body.Context, at.ws.Path)
+		}
 		if err != nil {
 			return nil, &sessionRefusal{err: err}
 		}
 		at.context = newSessionScope(at.ws).context(at.cwd)
-		if body.Context != "" {
-			// A new tab dropped on another context's tab strip starts inside
-			// that context, so the cwd and the context agree before the shared
-			// validation below runs. The context still has to exist in this
-			// workspace and its root still resolves through the workspace.
-			at.cwd, err = s.sessionContextCWD(at.ws, body.Context, at.cwd)
-			if err != nil {
-				return nil, &sessionRefusal{err: err}
-			}
-		}
 	} else {
 		at, refused = s.sessionIn(ctx, body.WS, body.Engine, id, profile, body.Source, inputs)
 	}
@@ -1235,6 +1234,16 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 		return nil, &sessionRefusal{err: err}
 	}
 	if !handoffFork {
+		env := inputs.env
+		if !fork && body.Profile == "" && prev.ID != "" && providers.IsNativeCommand(target) && target.NativeHome == "" {
+			// A trusted saved native command can use its original home even
+			// after a login environment change. Wrappers still inherit it.
+			source.Profile = target
+			env = providers.AgentHomeEnvironment(env, source)
+		}
+		if err := checkSessionHome(sess, target, env); err != nil {
+			return nil, &sessionRefusal{err: err}
+		}
 		if err := inputs.checkSource(sess); err != nil {
 			return nil, &sessionRefusal{err: err}
 		}
@@ -1247,7 +1256,7 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 	if err != nil {
 		return nil, &sessionRefusal{err: err}
 	}
-	p := &sessionPlan{awaitViewer: awaitViewer, sess: sess, cli: cli, context: context, fork: fork, cols: body.Cols, rows: body.Rows, crossWorkspace: hist.hasForeignWS}
+	p := &sessionPlan{env: inputs.env, envNote: inputs.envNote, awaitViewer: awaitViewer, sess: sess, cli: cli, context: context, fork: fork, cols: body.Cols, rows: body.Rows, crossWorkspace: hist.hasForeignWS}
 	if !fork {
 		p.explicitSource = body.Source != ""
 		p.trustedRunID = prev.ID
@@ -1267,11 +1276,14 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 	if handoffFork {
 		// FT34-01: another CLI (or mode handoff) starts a new session of its
 		// own with a handoff text made from the source transcript.
-		if p.m, err = handoffManifest(target, cwd, body.WS, body.Leader); err != nil {
+		if p.m, err = handoffManifest(target, cwd, body.WS, body.Leader, inputs.env); err != nil {
 			return nil, &sessionRefusal{err: err}
 		}
 		p.m.LaunchID = store.UUID()
-		source := s.sessionHandoff(sess, cwd, ws)
+		source, err := s.sessionHandoff(ctx, sess, cwd, ws)
+		if err != nil {
+			return nil, &sessionRefusal{err: err}
+		}
 		if err := body.Handoff.CheckSource(source); err != nil {
 			return nil, &sessionRefusal{err: invalid("%s", err.Error())}
 		}
@@ -1329,6 +1341,9 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 			return nil, &sessionRefusal{err: invalid("%s", err.Error())}
 		}
 	}
+	if err := providers.CheckResumePermission(prev, p.m, inputs.env); err != nil {
+		return nil, &sessionRefusal{err: invalid("%s", err)}
+	}
 	// A handoff fork is a new session of its own (handoffManifest): it
 	// neither forks nor resumes the source (BG39-01).
 	if fork && !handoffFork {
@@ -1343,7 +1358,10 @@ func (s *Server) prepareSessionWith(ctx context.Context, body sessionAction, id 
 		p.m.TeamID = team
 	}
 	if fork {
-		p.message, p.submit = handoff.Compose(text, body.Prompt, body.Readonly)
+		p.opening, err = forkOpening(text, body.Prompt, body.Readonly)
+		if err != nil {
+			return nil, &sessionRefusal{err: err}
+		}
 	}
 	return p, nil
 }
@@ -1372,10 +1390,11 @@ func (s *Server) sessionIn(ctx context.Context, wsID, engine, id, profile, sourc
 	if !ok {
 		return at, refuseSession(http.StatusNotFound, "没有这个会话")
 	}
-	if at.context = newSessionScope(at.ws).context(at.sess.CWD); at.context == "" {
+	at.context, at.cwd = newSessionScope(at.ws).resolve(at.sess.CWD)
+	if at.context == "" {
 		return at, refuseSession(http.StatusNotFound, sessionOutsideWorkspace)
 	}
-	if at.cwd, err = workspaceCWD(at.ws, at.sess.CWD); err != nil {
+	if at.cwd, err = workspaceCWD(at.ws, at.cwd); err != nil {
 		return at, &sessionRefusal{err: err}
 	}
 	return at, nil
@@ -1396,7 +1415,11 @@ func (s *Server) sessionHandoffPreview(w http.ResponseWriter, r *http.Request) {
 		refused.write(w)
 		return
 	}
-	source := s.sessionHandoff(at.sess, at.cwd, at.ws)
+	source, err := s.sessionHandoff(r.Context(), at.sess, at.cwd, at.ws)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	if err := o.CheckSource(source); err != nil {
 		fail(w, invalid("%s", err.Error()))
 		return
@@ -1417,31 +1440,21 @@ func (s *Server) sessionTarget(body sessionAction, sess sessions.Session, fork b
 			// The same session keeps its recorded model and launch arguments,
 			// even if the global profile has since changed. An explicit profile
 			// selection below uses the current configuration instead.
-			return previous.Profile, false, checkSessionHome(sess, previous.Profile)
+			return previous.Profile, false, nil
 		}
 		name := body.Profile
 		if name == "" {
 			name = body.AutoProfile
 		}
 		p, err := s.sessionProfile(name, sess, inputs)
-		if err != nil {
-			return model.Profile{}, false, err
-		}
-		return p, false, checkSessionHome(sess, p)
+		return p, false, err
 	}
 	if err := checkForkMode(body.Mode); err != nil {
 		return model.Profile{}, false, err
 	}
 	if body.Mode == "native" || body.Profile == "" {
 		p, err := s.sessionProfile(body.Profile, sess, inputs)
-		if err != nil {
-			return model.Profile{}, false, err
-		}
-		handoff := body.Mode == "handoff"
-		if !handoff {
-			err = checkSessionHome(sess, p)
-		}
-		return p, handoff, err
+		return p, body.Mode == "handoff", err
 	}
 	list, err := inputs.profiles()
 	if err != nil {
@@ -1451,54 +1464,36 @@ func (s *Server) sessionTarget(body sessionAction, sess sessions.Session, fork b
 	if err != nil {
 		return model.Profile{}, false, err
 	}
-	handoff := body.Mode == "handoff" || p.Engine != sess.Engine
-	if !handoff {
-		// A native fork reads and resumes the session like a resume does; the
-		// online Agent fork applies the same home rule (providers.CheckForkHome).
-		if err := checkSessionHome(sess, p); err != nil {
-			return model.Profile{}, false, err
-		}
-	}
-	return p, handoff, nil
+	return p, body.Mode == "handoff" || p.Engine != sess.Engine, nil
 }
 
 // checkSessionHome refuses a same-engine native resume or fork into a CLI
 // whose records live elsewhere than the session's. The copied resume command
 // sets the session's own CLAUDE_CONFIG_DIR/CODEX_HOME, so it runs exactly the
 // CLI the check accepts; the online Agent fork uses CheckForkHome.
-func checkSessionHome(sess sessions.Session, p model.Profile) error {
-	if err := providers.CheckNativeHome(sess.Home, p); err != nil {
+func checkSessionHome(sess sessions.Session, p model.Profile, env []string) error {
+	if err := providers.CheckNativeHome(sess.Home, p, env); err != nil {
 		return invalid("%s", err.Error())
 	}
 	return nil
 }
 
-// sessionHome is one native home, keyed by engine, for memoizing
-// sessionHomeProfiles across the rows of a page.
-type sessionHome struct {
-	engine, home string
-}
-
-// sessionHomeProfiles lists the engine's CLIs a native resume or fork of the
-// session would find. The history page marks the others 「会话目录不同」: the
-// server refuses them anyway (checkSessionHome).
-func sessionHomeProfiles(profiles []model.Profile, engine, home string) []string {
-	out := []string{}
-	for _, p := range profiles {
-		if p.Engine == engine && providers.CheckNativeHome(home, p) == nil {
-			out = append(out, p.Name)
-		}
-	}
-	return out
-}
-
 // sessionHandoff gathers the handoff text of a history session from its
 // native transcript, read the way a run's is (nothing is written: the
 // manifest has no Argo run or team). It has no terminal.
-func (s *Server) sessionHandoff(sess sessions.Session, cwd string, ws workspace.Workspace) handoff.Source {
+func (s *Server) sessionHandoff(ctx context.Context, sess sessions.Session, cwd string, ws workspace.Workspace) (handoff.Source, error) {
 	m := model.Manifest{Version: 1, CWD: sess.CWD, Profile: model.Profile{Name: sess.Engine, Engine: sess.Engine},
 		NativeHome: sess.Home, RootSessionID: sess.ID, Transcript: sess.Transcript, Resume: true}
-	snap := providers.Load(m)
+	snap, info := providers.LoadTranscript(ctx, m)
+	if err := ctx.Err(); err != nil {
+		return handoff.Source{}, err
+	}
+	if info == nil {
+		return handoff.Source{}, sessions.ErrSourceChanged
+	}
+	if err := sess.CheckRecord(nil, info); err != nil {
+		return handoff.Source{}, err
+	}
 	out := handoff.Source{CWD: cwd, Closed: true, Workspace: handoffWorkspace(cwd)}
 	// This transcript has no Argo task roster. Even task-shaped native IDs
 	// must not cause buildTeam's unpaired metadata fallback to read a task.
@@ -1506,7 +1501,7 @@ func (s *Server) sessionHandoff(sess sessions.Session, cwd string, ws workspace.
 	if len(snap.Agents) > 0 {
 		handoffConversation(&out, snap.Agents[0])
 	}
-	return out
+	return out, nil
 }
 
 // heldByArgo reports a session that another Argo Agent or task runner
@@ -1535,6 +1530,11 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 			if running, err = s.sessionHolder(p.sess); err != nil {
 				return err
 			}
+			// The CLI exit and the holder lookup can both take time. Check
+			// the original record under the launch lock before persisting.
+			if p.adoptRecord.path != "" && takeoverRecordAt(p.m.Transcript) != p.adoptRecord {
+				return sessions.ErrSourceChanged
+			}
 		}
 		if err := store.Create(p.m); err != nil {
 			return err
@@ -1548,7 +1548,8 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 			}
 		}
 		var err error
-		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, p.awaitViewer)
+		env := append(p.env, worktreesetup.EnvForDir(p.m.CWD)...)
+		info, err = s.launchAgent(p.m, p.cli, p.m.WorkspaceID, p.m.CWD, p.context, p.cols, p.rows, p.opening, env, p.envNote, p.awaitViewer, nil)
 		return err
 	}
 	var err error
@@ -1564,21 +1565,12 @@ func (s *Server) launchPlan(p *sessionPlan) (ptyd.Info, *sessionRefusal) {
 		}
 		return ptyd.Info{}, &sessionRefusal{err: err}
 	}
-	if err := s.launchFirst(info.ID, "fork", p.m, p.message, p.submit, p.awaitViewer); err != nil {
-		return ptyd.Info{}, &sessionRefusal{err: err}
-	}
 	if !p.fork {
 		if p.titleExplicit {
 			s.syncManagedNativeTitle(p.m, p.prevTitle, p.m.Title, 0)
 		}
-		// FT16-02: the user's queued messages move to the new run; when the
-		// session has runs in another workspace, scope adoption to p.m's
-		// workspace so cross-workspace newTab resumes cannot steal foreign queues.
-		if p.crossWorkspace {
-			s.adoptSameWorkspaceQueues(p.m, info.ID, p.sess.Home, p.sess.ID)
-		} else {
-			s.adoptQueues(p.m, info.ID, p.sess.Home, p.sess.ID)
-		}
+		// Recheck queue ownership at transfer time, including the workspace.
+		s.adoptQueues(p.m, info.ID, p.sess.Home, p.sess.ID)
 	}
 	return info, nil
 }
@@ -1597,8 +1589,7 @@ func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS 
 	if sess.Engine == "" || sess.ID == "" || !filepath.IsAbs(sess.Home) {
 		return sessionHistoryMeta{}, nil
 	}
-	cleanHome := filepath.Clean(sess.Home)
-	if paths.ValidatePath(cleanHome) != nil {
+	if paths.ValidatePath(sess.Home) != nil {
 		return sessionHistoryMeta{}, nil
 	}
 	canonCache := map[string]string{}
@@ -1612,14 +1603,18 @@ func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS 
 		if got, ok := canonCache[p]; ok {
 			return got, nil
 		}
-		got, err := paths.CanonicalContext(ctx, p)
+		clean, err := paths.CleanParentPath(ctx, p)
+		if err != nil {
+			return "", err
+		}
+		got, err := paths.CanonicalContext(ctx, clean)
 		if err != nil {
 			return "", err
 		}
 		canonCache[p] = got
 		return got, nil
 	}
-	wantHome, err := canonical(cleanHome)
+	wantHome, err := canonical(sess.Home)
 	if err != nil {
 		if ctx.Err() != nil {
 			return sessionHistoryMeta{}, err
@@ -1627,14 +1622,10 @@ func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS 
 		return sessionHistoryMeta{}, nil
 	}
 	wantTranscript := ""
-	if filepath.IsAbs(sess.Transcript) {
-		cleanTr := filepath.Clean(sess.Transcript)
-		if paths.ValidatePath(cleanTr) == nil {
-			if tr, err := canonical(cleanTr); err == nil {
-				wantTranscript = tr
-			} else if ctx.Err() != nil {
-				return sessionHistoryMeta{}, err
-			}
+	if filepath.IsAbs(sess.Transcript) && paths.ValidatePath(sess.Transcript) == nil {
+		wantTranscript, err = canonical(sess.Transcript)
+		if err != nil {
+			return sessionHistoryMeta{}, err
 		}
 	}
 	runs, _, err := store.ListReadOnly()
@@ -1645,24 +1636,32 @@ func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS 
 		if wantTranscript == "" || cand == "" {
 			return true
 		}
-		if !filepath.IsAbs(cand) {
+		if !filepath.IsAbs(cand) || paths.ValidatePath(cand) != nil {
 			return false
 		}
-		cleanCand := filepath.Clean(cand)
-		if paths.ValidatePath(cleanCand) != nil {
-			return false
-		}
-		tr, err := canonical(cleanCand)
+		tr, err := canonical(cand)
 		return err == nil && tr == wantTranscript
 	}
 	var out sessionHistoryMeta
 	for _, m := range runs { // newest first
+		if err := ctx.Err(); err != nil {
+			return sessionHistoryMeta{}, err
+		}
 		if m.Profile.Engine != sess.Engine {
+			continue
+		}
+		// A wrapper can bind another home's copy of the very same ID. Read
+		// that evidence before filtering by the original launch directory.
+		observed, bindErr := providers.ReadBinding(m.ID)
+		restricted := m.Autonomy != "" && m.Autonomy != providers.AutonomyFull
+		unreadable := restricted && bindErr != nil && !errors.Is(bindErr, os.ErrNotExist)
+		current := bindErr == nil && observed.SessionID == sess.ID
+		if !current && m.RootSessionID != sess.ID && !unreadable {
 			continue
 		}
 		invalidPath := false
 		for _, p := range []string{m.NativeHome, m.Profile.NativeHome, m.Transcript, m.CWD} {
-			if p != "" && paths.ValidatePath(filepath.Clean(p)) != nil {
+			if p != "" && paths.ValidatePath(p) != nil {
 				invalidPath = true
 				break
 			}
@@ -1670,65 +1669,34 @@ func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS 
 		if invalidPath {
 			continue
 		}
-		rawHome := m.NativeHome
-		if rawHome == "" {
-			rawHome = m.Profile.NativeHome
-		}
-		var runHome string
-		if filepath.IsAbs(rawHome) {
-			runHome, err = canonical(filepath.Clean(rawHome))
+		var recordedHome string
+		if raw := cmp.Or(m.NativeHome, m.Profile.NativeHome); filepath.IsAbs(raw) {
+			recordedHome, err = canonical(raw)
 			if err != nil {
-				if ctx.Err() != nil {
-					return sessionHistoryMeta{}, err
-				}
-				continue
-			}
-			if runHome != wantHome {
 				continue
 			}
 		}
-		var observed providers.Binding
-		bindErr := store.Read(m.ID, "binding.json", &observed)
-		hasBinding := bindErr == nil
-		bindUnreadable := bindErr != nil && !errors.Is(bindErr, os.ErrNotExist)
-		if runHome == "" {
-			if m.Transcript != "" {
-				runHome = sessionTranscriptHome(ctx, m.Profile.Engine, m.Transcript, canonical)
-			}
-			if runHome == "" && hasBinding && observed.Transcript != "" {
-				runHome = sessionTranscriptHome(ctx, m.Profile.Engine, observed.Transcript, canonical)
-			}
-			if runHome != wantHome {
-				continue
-			}
-		}
-		restricted := m.Autonomy != "" && m.Autonomy != providers.AutonomyFull
-		if bindUnreadable && restricted {
+		launchHome := providers.RecordedTranscriptHome(ctx, sess.Engine, m.Transcript, canonical)
+		if unreadable && (recordedHome == wantHome || launchHome == wantHome) {
 			return sessionHistoryMeta{}, invalid("无法确认会话权限：已有受限 run %s 的绑定记录不可读", m.ID)
 		}
-		matched := false
-		if !bindUnreadable {
-			b := providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
-			if hasBinding {
-				b = observed
-			}
-			if b.SessionID == sess.ID && transcriptMatches(b.Transcript) {
-				matched = true
-			}
+		var boundHome string
+		if bindErr == nil {
+			boundHome = providers.RecordedTranscriptHome(ctx, sess.Engine, observed.Transcript, canonical)
 		}
-		if !matched && m.RootSessionID == sess.ID {
-			launchTr := m.Transcript
-			if launchTr == "" && m.Profile.Engine == "claude" && filepath.IsAbs(m.CWD) {
-				cand := providers.ClaudeTranscriptPath(wantHome, m.CWD, m.RootSessionID)
-				project := filepath.Join(wantHome, "projects", providers.ClaudeProjectPath(m.CWD))
-				parent, pErr := canonical(filepath.Dir(cand))
-				canonProj, projErr := canonical(project)
-				if pErr == nil && projErr == nil && parent == canonProj {
-					launchTr = cand
-				}
-			}
-			if transcriptMatches(launchTr) {
-				matched = true
+		// A Claude worktree hook can name a missing project path. Resolve
+		// the same record that a reopen would use within this home.
+		if current && sess.Engine == "claude" && boundHome == wantHome {
+			observed.Transcript = providers.RunTranscriptFor(m, observed)
+		}
+		// Each transcript identifies its own home. Older runs may record
+		// only one directory, including just the binding after /clear.
+		matched := current && cmp.Or(boundHome, recordedHome, launchHome) == wantHome && transcriptMatches(observed.Transcript)
+		if !matched && m.RootSessionID == sess.ID && cmp.Or(launchHome, recordedHome, boundHome) == wantHome {
+			if m.Transcript == "" && sess.Engine == "claude" && filepath.IsAbs(m.CWD) {
+				matched = slices.ContainsFunc(providers.ClaudeLaunchTranscripts(ctx, wantHome, m.CWD, sess.ID), transcriptMatches)
+			} else {
+				matched = transcriptMatches(m.Transcript)
 			}
 		}
 		if !matched {
@@ -1748,93 +1716,7 @@ func inspectSessionHistory(ctx context.Context, sess sessions.Session, targetWS 
 			}
 		}
 	}
-	return out, nil
-}
-
-func sessionTranscriptHome(ctx context.Context, engine, transcript string, canonical func(string) (string, error)) string {
-	if !filepath.IsAbs(transcript) || !strings.HasSuffix(transcript, ".jsonl") || strings.HasPrefix(filepath.Base(transcript), ".") {
-		return ""
-	}
-	clean := filepath.Clean(transcript)
-	if ctx.Err() != nil || paths.ValidatePath(clean) != nil {
-		return ""
-	}
-	if engine == "claude" {
-		projects := filepath.Dir(filepath.Dir(clean))
-		if filepath.Base(projects) == "projects" {
-			home, _ := canonical(filepath.Dir(projects))
-			return home
-		}
-	}
-	if engine == "codex" {
-		for dir := filepath.Dir(clean); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-			if ctx.Err() != nil {
-				return ""
-			}
-			if filepath.Base(dir) == "sessions" {
-				home, _ := canonical(filepath.Dir(dir))
-				return home
-			}
-			if strings.HasPrefix(filepath.Base(dir), ".") {
-				break
-			}
-		}
-	}
-	return ""
-}
-
-func (s *Server) adoptSameWorkspaceQueues(m model.Manifest, term, home, session string) {
-	all, err := runsOfSession(m, home, session)
-	if err != nil {
-		log.Printf("queue %s: %v", m.ID, err)
-		return
-	}
-	var from []string
-	for _, runID := range all {
-		rm, err := store.ManifestReadOnly(runID)
-		if err != nil {
-			continue
-		}
-		if m.WorkspaceID != "" && rm.WorkspaceID != "" && rm.WorkspaceID != m.WorkspaceID {
-			continue
-		}
-		from = append(from, runID)
-	}
-	if len(from) == 0 {
-		return
-	}
-	n, err := s.queue.adopt(m.ID, from)
-	if err != nil {
-		log.Printf("queue %s: moving the queued messages of the resumed session: %v", m.ID, err)
-	}
-	if n == 0 {
-		return
-	}
-	s.goBG(func() {
-		if err := s.waitReady(s.ctx, term, m); err != nil {
-			if errors.Is(err, errViewerStart) {
-				log.Printf("queue %s: %v; queued messages retained", m.ID, err)
-				if q, qerr := s.queue.get(m.ID); qerr == nil {
-					q.mu.Lock()
-					if q.starting {
-						q.startWaitDone = true
-					}
-					q.mu.Unlock()
-					s.queue.release(m.ID, q)
-				}
-				return
-			}
-			log.Printf("queue %s: %v; delivering by the normal rules", m.ID, err)
-		}
-		if q, err := s.queue.get(m.ID); err == nil {
-			q.mu.Lock()
-			q.starting = false
-			q.startWaitDone = false
-			q.mu.Unlock()
-			s.queue.release(m.ID, q)
-		}
-		s.queue.kick(m.ID)
-	})
+	return out, ctx.Err()
 }
 
 const sessionOutsideWorkspace = "这个会话的工作目录不在当前工作区"
@@ -1963,50 +1845,33 @@ func validSessionContext(ws workspace.Workspace, key, cwd string) error {
 	return invalid("上下文 %q 不属于这个工作区", key)
 }
 
-// sessionContextCWD returns the directory a context-aware new-tab resume
-// starts in. The terminal cwd is kept when it already belongs to key;
-// otherwise the context's own root is used (a task's first repository root, or
-// the root itself), so the cwd and the context passed to validSessionContext
-// agree. A context this workspace does not have, or a root that no longer
-// resolves, is refused like any other bad cwd.
-func (s *Server) sessionContextCWD(ws workspace.Workspace, key, cwd string) (string, error) {
-	if validSessionContext(ws, key, cwd) == nil {
-		return cwd, nil
+// Retain an explicit directory within the selected context. An implicit
+// task root may be offline while another repository of the same task is live.
+func sessionContextCWD(ws workspace.Workspace, key, cwd string) (string, error) {
+	if cwd != "" && validSessionContext(ws, key, cwd) == nil {
+		return workspaceCWD(ws, cwd)
 	}
-	path, ok := contextRootPath(ws, key)
-	if !ok {
-		return "", invalid("上下文 %q 不属于这个工作区", key)
-	}
-	return workspaceCWD(ws, path)
-}
-
-// contextRootPath names one existing directory of a context: the saved root of
-// root:path, or the first repository root of task:name.
-func contextRootPath(ws workspace.Workspace, key string) (string, bool) {
-	switch {
-	case strings.HasPrefix(key, "root:"):
-		path := strings.TrimPrefix(key, "root:")
+	if path, ok := strings.CutPrefix(key, "root:"); ok {
 		for _, root := range ws.Roots {
 			if root.Path == path {
-				return root.Path, true
+				return workspaceCWD(ws, path)
 			}
 		}
-	case strings.HasPrefix(key, "task:"):
-		name := strings.TrimPrefix(key, "task:")
+	}
+	if name, ok := strings.CutPrefix(key, "task:"); ok {
 		for _, task := range ws.Tasks() {
 			if task.Name != name {
 				continue
 			}
 			for _, path := range task.Roots {
-				for _, root := range ws.Roots {
-					if root.Path == path {
-						return root.Path, true
-					}
+				if resolved, err := workspaceCWD(ws, path); err == nil {
+					return resolved, nil
 				}
 			}
+			return "", invalid("任务 %q 的工作目录都不可用", name)
 		}
 	}
-	return "", false
+	return "", invalid("上下文 %q 不属于这个工作区", key)
 }
 
 // writeSessionBusy is the 409 of a resume whose native session another task

@@ -32,6 +32,7 @@ function chat(read, render = false) {
   const c = Object.create(context.AgentChat.prototype);
   Object.assign(c, { p: { id: 'fixture' }, items: new Map(), pending: [], seq: 0, stuck: true, start: 0, end: 0, mode: 'latest',
     scroller: { scrollTop: 17, getBoundingClientRect: () => ({ top: 0 }) }, list: { querySelectorAll: () => [] }, navigation: { reset() {} }, earlier: {}, next: {}, jump: {}, notice: { textContent: '' }, sendBtn: {}, modelBtn: { setAttribute() {} }, stopBtn: {}, input: {}, approvalItems: new Map(), approvals: { replaceChildren() {} },
+    speedLabel: {}, firstTokenLabel: {}, speed: {}, firstToken: {},
     calls: [], bottoms: 0, renders: [], api: { async terminalChat(id, q = {}) { c.calls.push(q); return read(q, c.calls.length); } } });
   c.windowPage = new ChatWindow();
   for (const method of ['saveDraft', 'restoreDraft', 'renderPending', 'renderQuestion', 'renderApprovals', 'updateComposer']) c[method] = () => {};
@@ -62,6 +63,27 @@ test('301 blocks at byte zero: Block0 remains reachable with a bounded DOM', asy
   await c.load('after');
   assert.deepEqual(ids(c), blocks(301).slice(1).map(x => x.id));
   assert.equal(c.mode, 'latest');
+});
+
+test('measured speed belongs to the latest page and is cleared on reset or absent telemetry', async () => {
+  let performance = { outputPerSecond: 128.2, ttftMs: 88 };
+  const c = chat(() => ({...page(blocks(301)), performance}));
+  await c.load('latest');
+  assert.equal(c.speedLabel.textContent, '128 tok/s');
+  assert.equal(c.firstTokenLabel.textContent, 'TTFT 88 ms');
+  await c.load('before');
+  assert.ok(c.speed.hidden && c.firstToken.hidden);
+  await c.load('after');
+  assert.equal(c.speed.hidden, false);
+  assert.equal(c.firstToken.hidden, false);
+  assert.equal(c.calls.length, 1);
+  c.resetWindow();
+  assert.ok(c.speed.hidden && c.firstToken.hidden);
+  await c.load('latest');
+  assert.equal(c.speed.hidden, false);
+  performance = null;
+  await c.load('latest');
+  assert.ok(c.speed.hidden && c.firstToken.hidden);
 });
 
 test('nonzero-offset oversized record is exhausted before requesting older records', async () => {

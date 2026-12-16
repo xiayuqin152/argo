@@ -384,7 +384,30 @@ function fillMenuItem(node, it) {
   return true;
 }
 
+function menuChoices({ label, options, value, onSelect }) {
+  const group = h('div.menu-choices', { role: 'group', 'aria-label': label }, h('span', label));
+  const buttons = options.map(([key, text, title]) => {
+    const button = h('button', { type: 'button', role: 'menuitemradio', tabindex: '-1', title,
+      'aria-checked': String(key === value), 'aria-label': label + ' ' + text, onclick: () => {
+        if (button.getAttribute('aria-checked') === 'true') return;
+        for (const other of buttons) other.setAttribute('aria-checked', String(other === button));
+        onSelect(key);
+      } }, text);
+    return button;
+  });
+  group.append(...buttons);
+  group.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const direction = e.key === 'ArrowLeft' ? -1 : 1;
+    buttons[(buttons.indexOf(e.target) + direction + buttons.length) % buttons.length].focus();
+  });
+  return group;
+}
+
 function makeMenuItem(it) {
+  if (it.options) return menuChoices(it);
   if (it === '-') return h('hr', { role: 'separator' });
   if (it.header) { const n = h('div'); fillMenuItem(n, it); return n; }
   const b = h('button', { type: 'button', tabindex: '-1' });
@@ -468,9 +491,10 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
   el.addEventListener('mousedown', (e) => {
     if (!e.target?.closest?.('[role^="menuitem"]:not([aria-disabled])')) e.preventDefault();
   });
-  const firstItem = enabledButtons()[Math.min(focusIndex, enabledButtons().length - 1)];
+  const enabled = enabledButtons();
+  const firstItem = enabled[Math.min(focusIndex, enabled.length - 1)];
   // A text-only menu (status-bar details) takes the focus itself, so Esc closes it and returns the keyboard.
-  if (firstItem) firstItem.focus();
+  if (firstItem) (firstItem.closest?.('.menu-choices')?.querySelector('[aria-checked="true"]') || firstItem).focus();
   else el.focus();
   const onMenuKeyDown = (e) => {
     if (menuEl !== el || !el.isConnected || e.isComposing) return;
@@ -518,7 +542,10 @@ document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e
 // focus by itself while loading is not the user leaving (main.js decides).
 let focusStolen = () => false;
 export const setFocusStealCheck = (fn) => { focusStolen = fn; };
-window.addEventListener('blur', () => setTimeout(() => { if (!focusStolen()) closeMenu('blur'); }, 0));
+window.addEventListener('blur', (event) => {
+  const menu = menuEl;
+  if (menu) setTimeout(() => { if (menu === menuEl && !focusStolen(event)) closeMenu('blur'); }, 0);
+});
 
 // ---------- toasts ----------
 // toast(msg, kind, ms) or toast(msg, kind, { ms, action: { label, run }, focus, open }).
@@ -577,6 +604,7 @@ export function toast(msg, kind = '', opts) {
     return old;
   }
   const t = h('div.toast' + (kind ? '.' + kind : '') + (open ? '.link' : ''), { 'data-native-overlay': true });
+  t._onClose = opts?.onClose;
   if (!action && !tools && !open) {
     t.append(node || text);
     region.append(t);
@@ -628,6 +656,7 @@ function closeToast(t) {
   const back = t.contains(document.activeElement) ? t._from : null;
   clearTimeout(t._timer);
   t.remove();
+  t._onClose?.();
   if (back?.isConnected) back.focus();
 }
 
@@ -647,7 +676,7 @@ export function toastError(prefix, e, { kind = 'err', suffix = '', ms, context =
 // have let go it starts the full time again.
 function holdTimer(t, ms) {
   const held = new Set();
-  const start = () => { clearTimeout(t._timer); t._timer = setTimeout(() => t.remove(), t._ms); };
+  const start = () => { clearTimeout(t._timer); t._timer = setTimeout(() => closeToast(t), t._ms); };
   const release = (why) => { if (held.delete(why) && !held.size) start(); };
   const hold = (why) => { held.add(why); clearTimeout(t._timer); };
   t.addEventListener('mouseenter', () => hold('hover'));

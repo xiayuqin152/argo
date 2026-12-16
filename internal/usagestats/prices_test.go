@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"loom/internal/agent/model"
 )
 
 func writePriceConfig(t *testing.T, text string) string {
@@ -72,14 +75,14 @@ func TestPriceDefaultsAndFailures(t *testing.T) {
 func TestPriceCost(t *testing.T) {
 	path := writePriceConfig(t, `{"usage":{"pricing":{"m":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}}}}`)
 	table, _ := loadPrices(path)
-	e := Event{Model: "m", Input: 1_000_000, Output: 1_000_000, CacheRead: 1_000_000, CacheWrite: 1_000_000}
-	cost, ok := table.cost(e)
-	if !ok || math.Abs(cost-22.05) > 1e-9 {
-		t.Fatalf("cost: %v %v", cost, ok)
+	e := model.ModelTokens{Model: "m", Input: 1_000_000, Output: 1_000_000, CacheRead: 1_000_000, CacheWrite: 1_000_000}
+	cost := table.cost(e).amount()
+	if cost != 22.05 {
+		t.Fatalf("cost: %v", cost)
 	}
 }
 
-// Cost is what the budget guard calls with a run's live counters: a
+// Cost prices live counters for a single model: a
 // configured model is priced in the table's currency, an unlisted one is not
 // priced at all (tokens only, never an invented amount), and a changed file
 // is picked up without restarting loomd.
@@ -104,5 +107,82 @@ func TestCostPricesLiveCountersAndRefusesUnlistedModels(t *testing.T) {
 	}
 	if _, _, ok := s.Cost("claude-sonnet-4-5", 1, 0, 0, 0); ok {
 		t.Fatal("an emptied price table was not re-read")
+	}
+}
+
+func TestCostConsistentAcrossViews(t *testing.T) {
+	for _, tc := range []struct {
+		name, rates string
+		a, b        int64
+		want        float64
+	}{
+		{"budget boundary", `"A":{"input":1},"B":{"output":1}`, 1000, 9000, 0.01},
+		{"fractional rates", `"A":{"input":0.1},"B":{"output":0.7}`, 1_000_000, 1_000_000, 0.8},
+		{"tiny charges", `"A":{"input":2e-318},"B":{"output":2e-318}`, 1, 1, math.SmallestNonzeroFloat64},
+		{"large counts", `"A":{"input":1},"B":{"output":1}`, 1 << 52, (1 << 52) + 1, ((1 << 53) + 1) / 1e6},
+		{"large finite charge", `"A":{"input":1e308},"B":{"output":1e308}`, 300_000, 200_000, 5e307},
+		{"priced zero", `"A":{"input":0},"B":{}`, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "projects", "-work", "root.jsonl")
+			stamp := fixedNow().Format(time.RFC3339)
+			writeFile(t, path, claudeRecord("a", stamp, home, "A", tc.a, 0, 0, 0)+
+				claudeRecord("b", stamp, home, "B", 0, tc.b, 0, 0))
+			config := writePriceConfig(t, `{"usage":{"pricing":{`+tc.rates+`}}}`)
+			svc := newTestService(t, home, t.TempDir(), config)
+			defer svc.Close()
+			parts := model.UsageByModel{{Model: "A", Input: tc.a}, {Model: "B", Output: tc.b}}
+			for range 2 {
+				if amount, _, ok := svc.CostByModel(parts); !ok || amount != tc.want {
+					t.Fatalf("cost = %.17g, known = %v; want %.17g", amount, ok, tc.want)
+				}
+				parts[0], parts[1] = parts[1], parts[0]
+			}
+			scan(t, svc)
+			s := svc.Summary(1)
+			if len(s.ByCLI) != 1 || len(s.ByAgent) != 1 || len(s.ByWorkspace) != 1 {
+				t.Fatalf("unexpected rankings: CLI=%+v agents=%+v workspaces=%+v", s.ByCLI, s.ByAgent, s.ByWorkspace)
+			}
+			session, err := svc.UsageOfFiles("claude", []string{path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range []Bucket{s.Today, s.Totals, s.ByCLI[0].Bucket, s.ByAgent[0].Bucket, s.ByWorkspace[0].Bucket, session.Bucket} {
+				if b.Cost == nil || b.CostPartial || b.Requests != 2 {
+					t.Fatalf("incomplete bill: %+v", b)
+				} else if *b.Cost != tc.want {
+					t.Fatalf("rounded before summing: %.17g, want %.17g", *b.Cost, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestCostPicksUpReplacedPriceTable(t *testing.T) {
+	path := writePriceConfig(t, `{"usage":{"pricing":{"A":{"input":1}}}}`)
+	svc := newTestService(t, t.TempDir(), t.TempDir(), path)
+	if amount, _, ok := svc.Cost("A", 1_000_000, 0, 0, 0); !ok || amount != 1 {
+		t.Fatalf("initial price = %v, %v", amount, ok)
+	}
+	replaceFileKeepingMTime(t, path, `{"usage":{"pricing":{"A":{"input":9}}}}`)
+	if amount, _, ok := svc.Cost("A", 1_000_000, 0, 0, 0); !ok || amount != 9 {
+		t.Fatalf("stale price after atomic replacement = %v, %v", amount, ok)
+	}
+}
+
+func replaceFileKeepingMTime(t *testing.T, path, data string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := path + ".next"
+	writeFile(t, next, data)
+	if err := os.Chtimes(next, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, path); err != nil {
+		t.Fatal(err)
 	}
 }

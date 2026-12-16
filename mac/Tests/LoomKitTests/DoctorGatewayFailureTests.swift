@@ -37,7 +37,7 @@ final class DoctorGatewayFailureTests: XCTestCase {
         let kit = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/LoomKit")
         let connection = try String(contentsOf: kit.appendingPathComponent("GatewayConnection.swift"), encoding: .utf8)
-        let connector = try LoomSource.slice(connection, from: "final class GatewayConnector", to: "func cancel()")
+        let connector = try LoomSource.slice(connection, from: "final class StreamOpener", to: "private func readReply")
         XCTAssertTrue(connector.contains("else if error.closedInHandshake { finish(.failure(.handshakeClosed(describe(error)))) }"), connector)
         // describe keeps both the pairing sheet's unreachable texts and the ban hint.
         let describe = try LoomSource.slice(connection, from: "func describe(_ error: NWError)", to: "extension NWError")

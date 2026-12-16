@@ -23,10 +23,10 @@ import (
 // listing is the set of candidate files of a root, as root-relative paths
 // with forward slashes.
 type listing struct {
-	paths     []string
-	blobs     map[string]string // stage-0 regular files, from git ls-files -s
-	truncated bool              // more than maxFiles candidates existed
-	usedGit   bool              // true when produced by gitListFiles
+	paths    []string
+	blobs    map[string]string // stage-0 regular files, from git ls-files -s
+	overflow string            // first candidate excluded by maxFiles
+	gitDir   string            // validated repository, empty for a plain walk
 }
 
 func isGitRoot(root string) bool {
@@ -54,7 +54,7 @@ func listFiles(ctx context.Context, root string, maxFiles int, pathspec []string
 	if hasDotGit {
 		l, err := gitListFiles(ctx, root, gitDir, maxFiles, pathspec)
 		if err == nil {
-			l.usedGit = true
+			l.gitDir = gitDir
 			return l, nil
 		}
 		if !isNotWorkTreeGitErr(err) {
@@ -75,20 +75,40 @@ func isNotWorkTreeGitErr(err error) bool {
 		strings.Contains(msg, "no path in gitfile")
 }
 
+func hiddenPath(p string) bool {
+	return strings.HasPrefix(p, ".") || strings.Contains(p, "/.")
+}
+
 func walkPathspec(ctx context.Context, root string, maxFiles int, pathspec []string) (listing, error) {
 	if len(pathspec) == 0 {
 		return walkFiles(ctx, root, "", maxFiles)
 	}
 	var out listing
 	for _, p := range pathspec {
+		// A direct file event bypasses WalkDir's checks on its parents.
+		if hiddenPath(p) || skipComponent(p) || inNestedCheckout(root, p) {
+			continue
+		}
 		l, err := walkFiles(ctx, root, p, maxFiles-len(out.paths))
 		if err != nil {
 			return out, err
 		}
 		out.paths = append(out.paths, l.paths...)
-		out.truncated = out.truncated || l.truncated
+		if l.overflow != "" {
+			out.overflow = l.overflow
+			break
+		}
 	}
 	return out, nil
+}
+
+func inNestedCheckout(root, p string) bool {
+	for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(parent), ".git")); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathspec []string) (listing, error) {
@@ -131,6 +151,7 @@ func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathsp
 	}
 	out := listing{blobs: map[string]string{}}
 	seen := map[string]bool{}
+	validDir := gitx.NewWorktreeDirCheck(resolved)
 	r := bufio.NewReaderSize(stdout, 1<<16)
 	var scratch []byte
 	for {
@@ -161,10 +182,10 @@ func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathsp
 		pBytes, blobBytes := stagedPathBytes(rec)
 		if len(pBytes) > 0 && LangOf(string(pBytes)) != "" {
 			p := string(pBytes)
-			if !seen[p] && !skipComponent(p) {
+			if !seen[p] && !skipComponent(p) && validDir(path.Dir(p)) {
 				seen[p] = true // --cached lists unmerged files once per stage
 				if len(out.paths) >= maxFiles {
-					out.truncated = true
+					out.overflow = p
 					cmdCancel()
 					break
 				}
@@ -178,10 +199,10 @@ func gitListFiles(ctx context.Context, root, gitDir string, maxFiles int, pathsp
 			break
 		}
 	}
-	if out.truncated {
+	if out.overflow != "" {
 		_ = stdout.Close()
 	}
-	if err := cmd.Wait(); err != nil && !out.truncated {
+	if err := cmd.Wait(); err != nil && out.overflow == "" {
 		if ctx.Err() != nil {
 			return listing{}, ctx.Err()
 		}
@@ -241,7 +262,7 @@ func walkFiles(ctx context.Context, root, sub string, maxFiles int) (listing, er
 			return nil
 		}
 		if len(out.paths) >= maxFiles {
-			out.truncated = true
+			out.overflow = filepath.ToSlash(rel)
 			return errStop
 		}
 		out.paths = append(out.paths, filepath.ToSlash(rel))
@@ -393,31 +414,79 @@ func gitHeadFingerprint(root string) string {
 // one without matches an ignored directory of that name at any depth. Only
 // directories git itself reports as ignored are walked (the rest is in the
 // ordinary listing already), with walkFiles' skip rules, at most limit files.
-func listGenerated(ctx context.Context, root string, include []string, limit int) (listing, error) {
-	var out listing
-	if limit <= 0 {
-		return out, nil
-	}
-	for _, dir := range gitx.IgnoredDirs(ctx, root) {
-		rel, err := filepath.Rel(root, dir)
-		if err != nil {
-			continue
+// A nil scope requests all included directories.
+func listGenerated(ctx context.Context, root, gitDir string, include []string, limit int, scope map[string]bool) (listing, error) {
+	args := []string{"ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"}
+	if scope != nil {
+		if len(scope) == 0 {
+			return listing{}, nil
 		}
-		rel = filepath.ToSlash(rel)
-		if !includes(include, rel) {
-			continue
-		}
-		l, err := walkFiles(ctx, root, rel, limit-len(out.paths))
-		if err != nil {
-			return out, err
-		}
-		out.paths = append(out.paths, l.paths...)
-		if l.truncated {
-			out.truncated = true
-			break
+		args = append(args, "--")
+		// An ignored ancestor can be shorter than Git's pathspec prefix.
+		// Ask for its top-level tree and narrow the walk to scope below.
+		seen := map[string]bool{}
+		for p := range scope {
+			top, _, _ := strings.Cut(p, "/")
+			if !seen[top] {
+				seen[top] = true
+				args = append(args, ":(literal)"+top)
+			}
 		}
 	}
-	return out, nil
+	// Keep the same repository as the ordinary listing. An operational
+	// error here must not turn an existing generated tree into a deletion.
+	env := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + gitx.RealPath(root)}
+	dirs, err := gitx.RunEnv(ctx, root, env, nil, args...)
+	if err != nil {
+		return listing{}, err
+	}
+	// Intersect the notified paths with Git's ignored directories. Either
+	// can be the parent: a moved package or a file inside a generated tree.
+	var paths []string
+	parents := map[string]bool{}
+	for dir := range strings.SplitSeq(string(dirs), "\x00") {
+		rel, ok := strings.CutSuffix(dir, "/")
+		if !ok || !includes(include, rel) {
+			continue
+		}
+		if scope == nil || underPath(scope, rel) {
+			paths = append(paths, rel)
+		} else {
+			parents[rel] = true
+		}
+	}
+	for p := range scope {
+		if underPath(parents, p) {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		return listing{}, nil
+	}
+	return walkPathspec(ctx, root, limit, paths)
+}
+
+func underPath(paths map[string]bool, p string) bool {
+	for ; p != "."; p = path.Dir(p) {
+		if paths[p] {
+			return true
+		}
+	}
+	return false
+}
+
+// Git orders ignored directories by path, WalkDir orders their contents
+// by component. Skip a candidate only when both orders place it later.
+func afterGeneratedLimit(p, first string) bool {
+	for p > first {
+		a, rest, _ := strings.Cut(p, "/")
+		b, tail, _ := strings.Cut(first, "/")
+		if a != b {
+			return a > b
+		}
+		p, first = rest, tail
+	}
+	return false
 }
 
 func includes(include []string, rel string) bool {
@@ -431,6 +500,82 @@ func includes(include []string, rel string) bool {
 		}
 	}
 	return false
+}
+
+// IncludesGeneratedDir reports whether an ignored, slash-separated directory
+// under a root is part of a configured generated tree. Its descendants need
+// watches too, even before the first source file exists.
+func (m *Manager) IncludesGeneratedDir(rel string) bool {
+	return !hiddenPath(rel) && !skipComponent(rel) && underInclude(m.cfg.include, rel)
+}
+
+func underInclude(include []string, dir string) bool {
+	for ; len(include) > 0 && dir != "."; dir = path.Dir(dir) {
+		if includes(include, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// Ordinary Git listings already cover visible files, including those in
+// non-ignored directories with the configured name.
+func generatedScope(ctx context.Context, root string, include, paths, dirs []string, visible map[string]bool) (map[string]bool, error) {
+	scope := map[string]bool{}
+	for _, p := range paths {
+		if !visible[p] && underInclude(include, path.Dir(p)) {
+			scope[p] = true
+		}
+	}
+	for _, dir := range dirs {
+		if scope[dir] {
+			continue
+		}
+		found, err := containsInclude(ctx, root, dir, include)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			scope[dir] = true
+		}
+	}
+	return scope, nil
+}
+
+// A directory moved into the root can have ignored children with no
+// individual events. Probe only that subtree, stopping at the first match.
+func containsInclude(ctx context.Context, root, rel string, include []string) (bool, error) {
+	// Root-relative entries can only occur beneath their own ancestors.
+	search := false
+	for _, in := range include {
+		if !strings.Contains(in, "/") {
+			search = true
+		} else if in == rel || strings.HasPrefix(in, rel+"/") {
+			return true, nil
+		}
+	}
+	if !search {
+		return false, nil
+	}
+	start := filepath.Join(root, filepath.FromSlash(rel))
+	found := false
+	err := filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules" {
+			return fs.SkipDir
+		}
+		if includes(include, rel+filepath.ToSlash(strings.TrimPrefix(p, start))) {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found, err
 }
 
 // checkInclude refuses entries that are not plain relative directories.

@@ -170,7 +170,7 @@ async function exitOnlyLifecycle(t, event) {
   const rejection = assert.rejects(pending, SearchCancelled);
   let callbacks;
   const sandbox = {
-    LiveSocket: class { constructor(path, handlers) { callbacks = handlers; } }, clientFor: () => ({}),
+    terminalFocus: null, LiveSocket: class { constructor(path, handlers) { callbacks = handlers; } }, clientFor: () => ({}),
     hostRoute: value => value, withHost: value => value, activeHostID: () => 'host-a',
     termStat: () => ({ msgs: 0 }), unmanagedSignature: value => value ? 'manual' : '',
     renderTabs() {}, reconcileBroadcast() {}, tabOf: () => null, bus: { emit() {} },

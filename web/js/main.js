@@ -3,6 +3,7 @@
 // the right, the agent team drawer on top. Wires commands, shortcuts, the
 // VS Code bridge, workspace and context switching.
 import { setPageErrorContext } from './pageerrors.js'; // first: catches errors in every module below (FT27-02)
+import './profile-switch.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
 import { collapseEditorWhenNarrow, codeColumnVisible, sidebarDrag, sidebarWidth, SIDEBAR_WIDTH } from './layout-model.js';
 import { h, bus, store, isMac, soon, debounce, icon, highlight, asset } from './util.js';
@@ -14,6 +15,7 @@ import { workspaceListFailure } from './workspace-failure-model.js';
 import { authFailed, forgetAuthFailure } from './host-auth.js';
 import { startupTarget } from './hosts-model.js';
 import { LAYOUT_LAST_WS, storageSlot } from './host-storage.js';
+import { applyReadingSettings } from './agent-chat-navigation.js';
 import { app, loadUi, saveUi, saveUiNow, saveSettings, ensureEditorTabs, rememberWorkspace, retryLayoutOwnership, focusRef, stillFocused, stampHost, hostFocused, refreshProjectViews, markProjectViewsStale, projectViewsSettled, removingRoot, layoutSavedBeforeOpen } from './state.js';
 import { loadTerminalList, classifyListError, MAX_AUTO_FAILURES } from './workspace-load.js';
 import { register, installKeys, run as runCommand, runShortcut, keyLabel, shortcutOf } from './commands.js';
@@ -37,6 +39,7 @@ import { recordPageMain } from './page-identity.js';
 import * as code from './vscode.js';
 import * as files from './file-explorer.js';
 import * as agentHistory from './agent-history.js';
+import { initDelegatesPanel } from './delegates-panel.js';
 import { openSkills } from './skills.js';
 import { openFileView } from './file-view.js';
 import * as agents from './agents.js';
@@ -60,7 +63,7 @@ import { openPalette, setPicker, touchMru, paletteOpen, closePalette, addContext
 import { draftInsert, composerHasFocus } from './delivery.js';
 import { previousContext } from './palette-model.js';
 import { switcherAgentRows, attentionRank } from './switcher-agents.js';
-import { teamMemberRows, teamMemberById, teamExecutionById, teamExecutionQuery } from './team-workspace.js';
+import { teamMemberRows, teamMemberById, teamExecutionById, teamExecutionQuery } from './team-search-model.js';
 import { shortCwd } from './sessions-model.js';
 import { marks as newMarks } from './whats-new.js';
 import { connectBridge, sendToCode, trySendToCode, selectionFor } from './vsbridge.js';
@@ -153,33 +156,43 @@ initTermScheme();
 initChatScheme();
 const titlebar = h('div#titlebar', { 'aria-hidden': 'true' });
 setToastWhere(() => (app.ws ? titlebar.textContent : ''));
+// Keep the terminal workspace intact when switching perspectives. Panels
+// opened explicitly continue to follow the user's saved choice.
+applyReadingSettings(app.settings);
+document.documentElement.dataset.workspaceMode = app.settings.workspaceMode;
 const sideEl = h('aside#sidebar', { 'aria-label': '工作区与上下文' });
 const sashLeft = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整侧栏宽度（双击复位）',
   'aria-valuemin': String(SIDEBAR_WIDTH.min), 'aria-valuemax': String(SIDEBAR_WIDTH.max), title: '拖动调整侧栏宽度，双击复位' });
 const center = h('section#center', { 'aria-label': '终端' });
 const sashCode = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整 VS Code 宽度' });
 const codeEl = h('section#code', { 'aria-label': 'VS Code' });
-// The right column is one aside with an icon switch at its top: 文件 and
-// 智能体会话历史 are two panes of the same width. The editor keeps its own
-// column and its existing entries (the file toolbar's button and commands).
+// Files and session history share the header, width and close action.
 const filesPane = h('div.files-pane-body', { id: 'files-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-files' });
 const historyPane = h('div.agent-history-pane-body', { id: 'agent-history-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-history', hidden: true });
-const rightPanelTab = (mode, id, label, iconName) => h('button.right-panel-tab', {
+const delegatesPane = h('div.delegates-pane', { id: 'delegates-pane', role: 'tabpanel', 'aria-labelledby': 'right-tab-delegates', hidden: true });
+const rightPanelTab = (mode, id, label) => h('button.right-panel-tab', {
   type: 'button', role: 'tab', id, title: label, 'aria-label': label, 'aria-selected': String(files.rightPanel() === mode),
-  'aria-controls': mode === 'files' ? 'files-pane' : 'agent-history-pane', dataset: { panel: mode },
+  'aria-controls': mode === 'history' ? 'agent-history-pane' : mode + '-pane', dataset: { panel: mode },
   onclick: () => files.setRightPanel(mode),
-}, icon(iconName));
-const fileTab = rightPanelTab('files', 'right-tab-files', '文件', 'files');
-const historyTab = rightPanelTab('history', 'right-tab-history', '智能体会话历史', 'clock');
-const rightTabs = h('div.right-panel-tabs', { role: 'tablist', 'aria-label': '右侧面板' }, fileTab, historyTab);
+}, label);
+const fileTab = rightPanelTab('files', 'right-tab-files', '文件');
+const historyTab = rightPanelTab('history', 'right-tab-history', '会话历史');
+const delegatesTab = rightPanelTab('delegates', 'right-tab-delegates', '子代理');
+const panelTabs = [fileTab, historyTab, delegatesTab];
+const rightTabs = h('div.right-panel-tabs', { role: 'tablist', 'aria-label': '右侧面板' }, ...panelTabs);
 rightTabs.addEventListener('keydown', (e) => {
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const at = panelTabs.indexOf(e.target);
+  const offset = { ArrowLeft: -1, ArrowRight: 1, Home: -at, End: panelTabs.length - 1 - at }[e.key];
+  if (at < 0 || offset == null) return;
   e.preventDefault();
-  const next = files.rightPanel() === 'history' ? 'files' : 'history';
-  files.setRightPanel(next);
-  (next === 'files' ? fileTab : historyTab).focus();
+  const next = panelTabs[(at + offset + panelTabs.length) % panelTabs.length];
+  files.setRightPanel(next.dataset.panel);
+  next.focus();
 });
-const fileEl = h('aside#files', { 'aria-label': '右侧面板' }, rightTabs, filesPane, historyPane);
+const openEditor = h('button.icon-btn', { type: 'button', title: '打开 VS Code', 'aria-label': '打开 VS Code', onclick: () => bus.emit('toggle-code', true) }, icon('code'));
+const closePanel = h('button.icon-btn', { type: 'button', title: '收起右侧面板', 'aria-label': '收起右侧面板', onclick: () => files.setRightPanel('none') }, icon('x'));
+const fileEl = h('aside#files', { 'aria-label': '右侧面板' },
+  h('header.right-panel-head', rightTabs, openEditor, closePanel), filesPane, historyPane, delegatesPane);
 const sashFiles = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': '调整文件面板宽度', 'aria-valuemin': '220', 'aria-valuemax': '520' });
 // Settings is a page inside the main row (review_runtime owns its rendering):
 // the sidebar stays usable, the terminal and editor columns give it the width.
@@ -215,14 +228,17 @@ function applyLayout() {
   const projects = app.projects?.length || 0;
   const panelMode = files.rightPanel();
   const codeVisible = editorOn && codeColumnVisible(u, projects) && panelMode === 'editor';
-  const fileVisible = (panelMode === 'files' && projects > 0) || (panelMode === 'history' && !!app.wsId);
+  const fileVisible = (panelMode === 'files' && projects > 0) || (['history', 'delegates'].includes(panelMode) && !!app.wsId);
   fileEl.hidden = !fileVisible; sashFiles.hidden = !fileVisible;
   filesPane.hidden = panelMode !== 'files';
+  openEditor.hidden = !editorOn || filesPane.hidden;
   historyPane.hidden = panelMode !== 'history';
-  const shownTab = panelMode === 'history' ? 'history' : 'files';
-  for (const [tab, mode] of [[fileTab, 'files'], [historyTab, 'history']]) {
+  delegatesPane.hidden = panelMode !== 'delegates';
+  mainEl.dataset.rightPanel = panelMode;
+  for (const tab of panelTabs) {
+    const mode = tab.dataset.panel;
     tab.setAttribute('aria-selected', String(panelMode === mode));
-    tab.tabIndex = mode === shownTab ? 0 : -1;
+    tab.tabIndex = mode === panelMode ? 0 : -1;
   }
   const fileWidth = Math.max(220, Math.min(520, app.settings.filesPanelWidth || 300, mainWidth - (u.sidebarHidden ? 0 : sideWidth()) - 240));
   fileEl.style.setProperty('--files-w', fileWidth + 'px'); sashFiles.setAttribute('aria-valuenow', String(Math.round(fileWidth)));
@@ -386,27 +402,34 @@ document.addEventListener('focusin', (e) => { if (e.target !== document.body) { 
 // focus is asked for, until the user works elsewhere again. An Agent's
 // `loomd ui open` is not the user asking (BG1-10).
 const askEditor = () => { editorAskedAt = Date.now(); };
-let stolenAt = 0;
+const recoveredBlurs = new WeakSet();
 function reclaimFocus(prev = lastFocus, prevTarget = lastFocusTarget) {
   const a = document.activeElement;
-  if (a?.tagName !== 'IFRAME' || !codeEl.contains(a) || pointerInCode || Date.now() - lastTab < 800) return;
-  stolenAt = Date.now();
-  if (!editorMustGiveBack({ now: stolenAt, inputAt, askedAt: editorAskedAt })) return;
+  if (a?.tagName !== 'IFRAME' || !codeEl.contains(a)) return;
+  // A menu or modal owns the keyboard until dismissal, including when it
+  // opens without a pointer event and a delayed editor load takes focus.
+  const inOverlay = (menuOpen() || dialogOpen()) && overlaysEl.contains(prev);
+  if (!inOverlay && (pointerInCode || Date.now() - lastTab < 800)) return;
+  if (!inOverlay && !editorMustGiveBack({ now: Date.now(), inputAt, askedAt: editorAskedAt })) return;
   // A live render may have replaced the node that held the focus with a
   // fresh copy of the same row/tab/item. Compare the logical target, not the
   // old node, so the keystrokes still have somewhere to go.
-  if (prev && prev !== a) restoreFocus(prev, prevTarget);
+  return prev && prev !== a && restoreFocus(prev, prevTarget);
 }
 // The window's blur fires inside the frame's own focus() call. A focus given
 // back right there is undone when that call completes: the page then shows the
 // terminal focused while every key goes into the iframe (PS-2). Give it back
 // once the call has returned, before the next key event is dispatched; keep
 // the element the user was on now, before the frame's focusin replaces it.
-window.addEventListener('blur', () => {
+window.addEventListener('blur', (event) => {
   const prev = lastFocus, prevTarget = lastFocusTarget;
-  queueMicrotask(() => reclaimFocus(prev, prevTarget));
+  queueMicrotask(() => {
+    if (reclaimFocus(prev, prevTarget)) recoveredBlurs.add(event);
+  });
 });
-setFocusStealCheck(() => { reclaimFocus(); return Date.now() - stolenAt < 500; });
+// WebKit can delay the menu's blur callback past the next paint. Recognize
+// the exact blur we handled without suppressing a later, real window switch.
+setFocusStealCheck(event => recoveredBlurs.has(event) || reclaimFocus());
 
 // ---------- workspaces and contexts ----------
 let wsSeq = 0;
@@ -616,7 +639,6 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
     // the context is not force-rebuilt, so background Agent session panes are
     // not reconstructed. Reload the hidden team boards once so they carry the
     // freshly read state instead of what the disconnect cleared.
-    agents.reloadHiddenSessionPanes();
   } else if (app.ui.ctx) {
     if (initializedCtx?.hostID === hostID && initializedCtx?.wsId === id && initializedCtx?.ctx === app.ui.ctx) {
       term.showContext(app.ui.ctx);
@@ -1117,7 +1139,15 @@ bus.on('restore-done', async () => {
   const my = ++wsSeq;
   await loadWorkspaceTerminals(app.wsId, my, { resetCycle: true, keep: true });
 });
-bus.on('settings', (s) => { term.setFontSize(s.termFont); });
+bus.on('settings', (s) => {
+  term.setFontSize(s.termFont);
+  applyReadingSettings(s);
+  if (document.documentElement.dataset.workspaceMode !== s.workspaceMode) {
+    document.documentElement.dataset.workspaceMode = s.workspaceMode;
+    sidebar.renderSoon();
+    bus.emit('right-panel', files.rightPanel());
+  }
+});
 // Another window of this origin changed the shared settings record: redraw the
 // layout it feeds (sidebar and files widths) now, not on the next switch.
 bus.on('settings-external', () => { applyLayout(); });
@@ -1274,7 +1304,14 @@ let authShown = false;
 function showAuth() {
   if (authShown) return;
   authShown = true;
-  modal({ title: '需要访问口令', center: true, body: h('div', h('p', '这个页面需要 Argo 的访问口令。在远程上执行 argo token，然后用 http://127.0.0.1:<端口>/?t=<口令> 打开。'), h('p.hint', 'Mac 版 Argo 会自动完成这一步。')), buttons: [{ label: '知道了', value: true, primary: true }] }).then(() => { authShown = false; });
+  const body = inNativeShell()
+    ? h('p', '连接已失效。请从 Argo 重新打开这个窗口，应用会自动完成授权。')
+    : h('div',
+      h('p', '在运行 Argo 服务的机器上，用启动服务的用户执行 ', h('code', 'argo token'), '。'),
+      h('p', '把下面地址中的 <口令> 换成命令输出，再在浏览器里打开。'),
+      h('code', pageOrigin() + '/?t=<口令>'));
+  modal({ title: '需要访问口令', center: true, body, buttons: [{ label: '知道了', value: true, primary: true }] })
+    .then(() => { authShown = false; });
 }
 
 function toggleCode(force) {
@@ -1354,7 +1391,7 @@ function setCodeFocus(on) {
     target: codeFocusReturn?.target,
   };
   clearCodeFocus();
-  if (['files', 'history', 'editor', 'none'].includes(back.rightPanel) && files.rightPanel() === 'editor' && back.rightPanel !== 'editor') {
+  if (['files', 'history', 'delegates', 'editor', 'none'].includes(back.rightPanel) && files.rightPanel() === 'editor' && back.rightPanel !== 'editor') {
     files.setRightPanel(back.rightPanel);
   } else {
     applyLayout();
@@ -1447,6 +1484,13 @@ C('previousContext', '回到上一个上下文', () => { const t = previousTarge
 C('nextContext', '本工作区的下一个上下文', () => cycleContext(1), undefined, { hidden: true });
 C('prevContext', '本工作区的上一个上下文', () => cycleContext(-1), undefined, { hidden: true });
 C('toggleCode', '显示/隐藏编辑器', () => toggleCode(), 'Mod+B', { icon: 'sidebarRight', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
+C('taskHistory', '后台任务', () => {
+  const ws = app.wsId, host = app.hostId;
+  import('./task-history.js').then(({ openTaskHistory }) => {
+    if (app.wsId === ws && app.hostId === host) openTaskHistory();
+  }).catch((e) => toastError('打开后台任务失败：', e));
+  return true;
+}, undefined, { icon: 'task', category: 'Agent', enabled: needWs, keywords: '任务历史 搜索 续跑 轮次 汇报 worker task history' });
 C('workspaceFiles', '显示/隐藏文件面板', () => { files.setRightPanel(files.rightPanel() === 'files' ? 'none' : 'files'); return true; }, undefined, { icon: 'files', category: '视图', enabled: needWs });
 C('findWorkspaceFile', '查找工作区文件…', () => { files.focusFileSearch(); return true; }, undefined, { icon: 'search', category: '视图', enabled: needCtx });
 C('quickOpen', '快速打开文件…', () => {
@@ -1469,11 +1513,11 @@ for (const [id, title, key] of [['gitPanel', '源代码管理', 'Mod+Shift+G'],
   } });
 }
 C('toggleSidebar', '显示/隐藏侧栏', () => { if (app.ui.codeFocused) setCodeFocus(false); app.ui.sidebarHidden = !app.ui.sidebarHidden; saveUiNow(); applyLayout(); return true; }, 'Mod+Shift+B', { icon: 'sidebarLeft', category: '视图' });
-C('toggleSidebarStyle', '切换侧边栏风格（Persona / 经典）', () => {
-  const next = sidebar.toggleSidebarStyle();
-  toast(`侧边栏已切换为「${next === 'persona' ? 'Persona' : '经典'}」风格`);
+C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
+  app.settings.workspaceMode = app.settings.workspaceMode === 'terminal' ? 'session' : 'terminal';
+  saveSettings();
   return true;
-}, undefined, { icon: 'layoutLeft', category: '视图', keywords: '侧边栏 风格 样式 切换 persona classic 经典 sidebar style' });
+}, undefined, { category: '视图', keywords: '聊天 界面 会话 终端 chat terminal' });
 C('focusTerminal', '聚焦终端', () => { if (!term.focusCurrent()) term.newTerminal(); return true; }, 'Mod+Ctrl+`', { icon: 'terminal', category: '终端', enabled: needCtx });
 C('focusLastTerminal', '回到上一个终端', () => focusLastTerminal(), 'Mod+Ctrl+\\', { icon: 'back', category: '终端', enabled: needWs });
 // A-01: keyboard regions (regions.js). The sidebar command also shows a
@@ -1516,7 +1560,8 @@ C('focusStatusbar', '聚焦状态栏', () => regionHooks.focus('statusbar'), und
 C('focusNextRegion', '聚焦下一个区域（侧栏、标签栏、窗格、状态栏）', () => cycleRegion(1), 'F6', { icon: 'chevron', category: '视图' });
 C('focusPrevRegion', '聚焦上一个区域', () => cycleRegion(-1), 'Shift+F6', { icon: 'back', category: '视图' });
 C('newTerminal', '新建终端', () => { term.newTerminalFromFocused(); return true; }, ['Mod+T', 'Mod+Ctrl+T'], { icon: 'terminal', category: '终端', enabled: needCtx });
-C('newAgent', '新建 Agent…', () => term.openAddMenu(undefined, { agentsOnly: true }), ['Mod+N', 'Mod+Shift+N'], { icon: 'agents', category: 'Agent', enabled: needCtx });
+C('newSession', '新会话', () => { closeSettingsForNavigation(); overview.closeOverview(); return term.openSession(); }, 'Mod+N', { icon: 'edit', category: 'Agent', enabled: needCtx, keywords: '新建 对话 提问 Agent chat' });
+C('newAgent', '新建 Agent…', () => term.openAddMenu(undefined, { agentsOnly: true }), 'Mod+Shift+N', { icon: 'agents', category: 'Agent', enabled: needCtx });
 C('newLeader', '新建团队 Leader…', () => term.openAddMenu(undefined, { agentsOnly: true, leader: true }), undefined, { icon: 'agents', category: 'Agent', enabled: needCtx });
 C('splitTerminal', '向右拆分终端', () => { term.splitFocused('h'); return true; }, 'Mod+D', { icon: 'splitH', category: '终端', enabled: needCtx });
 C('splitTerminalDown', '向下拆分终端', () => { term.splitFocused('v'); return true; }, 'Mod+Shift+D', { icon: 'splitV', category: '终端', enabled: needCtx });
@@ -1619,7 +1664,6 @@ agents.setBrowserHooks({ shown: browser.tabShown, open: (tab, run) => browser.sh
 // a 「等你回答」 target (workspace, terminal, session pane).
 bus.on('goto-agent', (target) => focusAttention(target, attentionIO).catch((e) => toast(e.message, 'warn')));
 // Escape closes the drawer when nothing else wants it
-window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !isImeOwned(e) && agents.drawerOpen() && !paletteOpen() && !e.defaultPrevented && !e.target.closest?.('.xterm, .dialog, .menu')) agents.closeDrawer(); }); // Esc in a terminal belongs to the program
 
 // ---------- boot ----------
 setPicker((wsId, ctx, target) => target
@@ -1655,7 +1699,7 @@ addContextProvider(({ q, checkTarget, workspaceLabel }) => {
   }));
 });
 // Workers of the current workspace's already loaded teams. Searching only reads
-// summaries; choosing one opens its exact execution in the existing team pane.
+// summaries; choosing one opens the matching execution in session info.
 addContextProvider(({ q, checkTarget }) => {
   const hostID = activeHostID(), wsID = app.wsId;
   if (!wsID) return [];
@@ -1682,12 +1726,13 @@ addContextProvider(({ q, checkTarget }) => {
         group: `${team} · 团队成员`, check,
         aria: `${r.title}，${meta}，${team}${exact ? '，' + memberID : ''}`,
         render: () => [icon('agents'), h('span.base', { title: exact ? memberID : undefined }, highlight(r.title, r.pos)), h('span.dir', meta)],
-        run: () => agents.openDrawer(lead.run, { member: memberID, askQuery: r.askMatch ? q : '', intent: beginNavigation() }),
+        run: () => agents.openDrawer(lead.run, { member: memberID, intent: beginNavigation() }),
       };
     });
   }).slice(0, 40);
 });
 sidebar.initSidebar(sideEl, {
+  sessionDirectory: term.sessionDirectory,
   pick: (wsId, ctx, hostID, opts) => openWorkspace(wsId, ctx, typeof hostID === 'string' ? hostID : activeHostID(), typeof hostID === 'object' ? hostID : opts),
   prefetch: (t) => prefetch.hover(t),
   prefetchLeave: () => prefetch.leave(),
@@ -1864,6 +1909,7 @@ browser.initBrowser();
 code.initCode(codeEl);
 files.initFileExplorer(filesPane);
 agentHistory.initAgentHistoryPanel(historyPane);
+initDelegatesPanel(delegatesPane);
 initStatusbar(statusEl);
 initLeave();
 initPorts();
@@ -2602,13 +2648,15 @@ bus.on('in-workspace', async ({ ws, then } = {}) => {
 // FT134-01/FT135-01: a toast's 「打开任务」/「切过去并启动」 for a task made
 // in the background: switch there, then (if that worked) run `then`.
 bus.on('open-in-workspace', async ({ hostID, ws, ctx = null, then } = {}) => {
+  const intent = beginNavigation();
   if (hostID && hostID !== activeHostID()) {
-    await focusHost(hostID, { ws });
-    if (activeHostID() !== hostID) return;
+    await focusHost(hostID, { ws, intent });
+    if (!intent() || activeHostID() !== hostID) return;
   }
   if (!app.workspaces.some((w) => w.id === ws)) { toast('这个工作区已经不存在了', 'warn'); return; }
-  await switchWorkspace(ws, ctx, { focus: true });
-  if (app.wsId === ws) await then?.();
+  const target = { hostID: hostID || activeHostID(), wsID: ws };
+  await switchWorkspace(ws, ctx, { focus: true, intent });
+  if (intent() && stillFocused(target)) await then?.();
 });
 bus.on('session-launch', async ({ hostID, session: s, mode, profile = '', autoProfile = '', newTab = false, ws = s?.ws, drop = null } = {}) => {
   if (!s?.id || !ws) return;

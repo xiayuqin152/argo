@@ -85,7 +85,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
       return structuredClone(chatPage);
     },
     async terminalUserTurns(id, query = {}, opts = {}) {
-      apiCalls.userTurns.push({ id, query, etag: opts?.conditional?.etag || '' });
+      apiCalls.userTurns.push({ id, query, etag: opts.conditional?.etag });
       if (typeof userTurnsResponse === 'function') return userTurnsResponse(id, query, opts);
       return structuredClone(userTurnsResponse);
     },
@@ -278,12 +278,14 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   // Argo auto-turn tick gets .argo class, .argo-tag preview, and off-page turn.answer excerpt.
   const ticks = rail.el.querySelectorAll('.agent-rail-tick');
   assert.equal(ticks[0].classList.contains('argo'), true);
-  rail.hover(0, false);
+  f.dispatch(ticks[0].querySelector('.bar'), 'pointerover', { relatedTarget: null });
+  assert.equal(rail.activeIndex, 0);
   assert.match(rail.preview.textContent, /Argo 自动续跑.*503/);
   assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'Off-page assistant reply excerpt.');
 
   // Preview Copy & Insert icon buttons (exact aria-labels) + live assistant answer excerpt.
-  rail.hover(1, false);
+  f.dispatch(ticks[1], 'focusin');
+  assert.equal(rail.focusIndex, 1);
   assert.equal(rail.preview.querySelector('.chat-rail-card-title')?.textContent, 'first prompt');
   assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'answer one');
   const btns = rail.preview.querySelectorAll('button.agent-rail-act');
@@ -297,7 +299,7 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   const beforeChatCalls = f.apiCalls.chat.length;
   let highlighted = null;
   f.chat.navigation.highlight = (node, q) => { highlighted = { id: node.dataset.id, q }; };
-  await rail.activate(1);
+  f.dispatch(ticks[1].querySelector('.bar'), 'click', { detail: 0 });
   assert.equal(f.apiCalls.chat.length, beforeChatCalls, 'in-DOM jump avoids network');
   assert.deepEqual(highlighted, { id: 'u1:1', q: '' });
 
@@ -1421,7 +1423,13 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(nav1.wideBtn.getAttribute('aria-pressed'), 'false');
   assert.equal(nav1.wideBtn.title, '铺满当前窗格宽度');
   assert.equal(f.chat.el.classList.contains('chat-wide'), false);
-  assert.equal(f.storage.getItem('argo.chat.wide'), null);
+  f.document.documentElement ??= f.context.h('html');
+  f.context.app.settings = { chatWidth: 'comfortable', chatTextSize: 'standard', chatFoldPrompts: true };
+  let savedWidth;
+  f.context.saveSettings = () => {
+    savedWidth = f.context.app.settings.chatWidth;
+    vm.runInContext('applyReadingSettings(app.settings)', f.context);
+  };
 
   let resize1 = 0, resize2 = 0;
   f.chat.scheduleResizeInput = () => { resize1++; };
@@ -1433,9 +1441,9 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
   assert.equal(nav2.wideBtn.querySelector('.i').dataset.icon, 'maximize');
 
-  // Toggle ON via pane 1 -> persists '1' and syncs both panes immediately.
+  // Toggle ON via pane 1 -> persists full width and syncs both panes immediately.
   nav1.wideBtn.click();
-  assert.equal(f.storage.getItem('argo.chat.wide'), '1');
+  assert.equal(savedWidth, 'full');
   for (const [chat, nav] of [[f.chat, nav1], [chat2, nav2]]) {
     assert.equal(chat.el.classList.contains('chat-wide'), true);
     assert.equal(nav.wideBtn.getAttribute('aria-pressed'), 'true');
@@ -1445,7 +1453,7 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(resize1, 1);
   assert.equal(resize2, 1);
 
-  // A third AgentChat created while persisted 'argo.chat.wide' === '1' starts wide immediately.
+  // A third AgentChat created while full width is active starts wide immediately.
   const chat3 = new f.context.AgentChat(makePane('term-3'));
   chat3.resizeInput = () => {};
   chat3.schedulePoll = () => {};
@@ -1465,7 +1473,7 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
 
   chat3.navigation.wideBtn.click();
-  assert.equal(f.storage.getItem('argo.chat.wide'), null, 'toggling off removes argo.chat.wide key');
+  assert.equal(savedWidth, 'comfortable');
   assert.equal(nav2ApplyCalls, 0, 'disposed ChatNavigation is removed from liveNavs and never called again');
   assert.equal(chat2.el.classList.contains('chat-wide'), true, 'disposed pane DOM untouched');
   for (const [chat, nav] of [[f.chat, nav1], [chat3, chat3.navigation]]) {
@@ -1482,6 +1490,47 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 1);
   f.chat.dispose();
   assert.equal(vm.runInContext('liveNavs.size', f.context), 0);
+});
+
+test('ChatRail validates the first read and never restores ticks from a previous session', async (t) => {
+  const f = chatFixture(t, { managed: false });
+  const { chat } = f;
+  const data = { userTurns: [{ id: 'u1', nativeId: 'u1', text: 'current', offset: 0 }] };
+  f.setUserTurns({ notModified: false, etag: '"first"', data });
+  f.setPage([]);
+  await chat.load('latest');
+  await flush();
+  const rail = chat.rail;
+  assert.equal(f.apiCalls.userTurns[0].etag, '');
+  for (const changed of [true, false]) {
+    let finish;
+    f.setUserTurns(() => new Promise((resolve, reject) => {
+      finish = () => changed ? reject({ status: 409 }) : resolve({ notModified: false, etag: '"old"', data: { userTurns: [] } });
+    }));
+    const pending = rail.loadTurns();
+    chat.identity = { ...chat.identity, session: changed ? 'sess-2' : 'sess-3' };
+    rail.onSessionReset();
+    f.setUserTurns({ notModified: false, etag: '"fresh"', data });
+    await rail.loadTurns();
+    assert.equal(f.apiCalls.userTurns.at(-1).etag, '');
+    finish();
+    await pending;
+    f.setUserTurns({ notModified: true, etag: '"fresh"' });
+    await rail.loadTurns();
+    assert.equal(f.apiCalls.userTurns.at(-1).etag, '"fresh"');
+    assert.equal(rail.turns[0]?.text, 'current');
+    assert.equal(rail.turnsStale, false);
+  }
+
+  f.setUserTurns({ notModified: false, etag: '', data });
+  await rail.loadTurns();
+  f.setUserTurns(() => { throw { status: 409, code: 'session_changed' }; });
+  await rail.loadTurns();
+  assert.equal(f.apiCalls.userTurns.at(-1).etag, '', 'untagged 200 invalidates the previous ETag');
+  assert.equal(rail.turns.length, 0);
+  assert.equal(rail.el.hidden, true);
+  assert.equal(rail.loadTimer, 0);
+  assert.equal(rail.turnsStale, true);
 });
 
 test('r29-1-client: ChatRail debounces activity bursts, deduplicates revisions (incl. mid-flight), and skips history/trim refetches', async (t) => {

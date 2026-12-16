@@ -122,14 +122,14 @@ export function load(force = false) {
 // the item stays short when nothing runs.
 export function usageIndicator() {
   if (app.settings.usageIndicator === false) return null;
-  const speed = speedSuffixText();
+  const speed = app.settings.workspaceMode === 'session' ? '' : speedSuffixText();
   const text = (error ? '今日 —' : usageIndicatorText(summary)) + speed;
   const base = error ? '用量统计读取失败：' + error : usageIndicatorTitle(summary);
   const title = speed ? base + '\n' + speedSuffixTitle() : base;
   return h('button.sb-item.usage', {
     type: 'button', dataset: { key: 'usage' }, title, 'aria-label': title,
     onclick: () => openUsagePanel(),
-  }, icon('chart'), text);
+  }, app.settings.workspaceMode === 'session' ? null : icon('chart'), text);
 }
 
 function metric(label, value, title) {

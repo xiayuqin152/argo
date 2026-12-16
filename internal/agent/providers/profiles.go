@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -31,17 +30,25 @@ type ProfileInfo struct {
 // Catalog is the detected agent CLIs with ~/.config/loom/config.json applied
 // on top (api.md v1.21). A configured profile whose command is a detected CLI
 // (same name or same file) renames, re-engines, hides or adds arguments to
-// it; any other configured profile is added. Configured profiles come first,
-// in their order, then the remaining detected ones. Source says how it was
-// found: path, wrapper, alias, usage or config.
+// it. Unmatched hide overrides wait for discovery. Configured profiles come
+// first, in their order, then the remaining detected ones. Source says how
+// it was found: path, wrapper, alias, usage or config.
 func Catalog() ([]ProfileInfo, error) {
-	return catalog(DetectedCLIs)
+	configured, err := configuredProfiles()
+	if err != nil {
+		return nil, err
+	}
+	return catalog(configured, detectCLIs(false, configured))
 }
 
 // CachedCatalog reads configured profiles and the existing detector result.
 // It never starts discovery, probes a CLI or writes the detector cache.
 func CachedCatalog() ([]ProfileInfo, error) {
-	return catalog(cachedDetectedCLIs)
+	configured, err := configuredProfiles()
+	if err != nil {
+		return nil, err
+	}
+	return catalog(configured, cachedDetectedCLIs(configured))
 }
 
 // SnapshotProfiles reads configured and already discovered CLIs without
@@ -54,50 +61,55 @@ func SnapshotProfiles() ([]model.Profile, error) {
 	return ProfilesFromCatalog(list), nil
 }
 
-func catalog(detect func() []CLI) ([]ProfileInfo, error) {
-	configured, err := configuredProfiles()
-	if err != nil {
-		return nil, err
+// A manually configured file may have no detectable agent signature. It
+// still owns the bare command for both profile selection and editing.
+func hasConfiguredFile(configured []model.Profile, command string) bool {
+	return slices.ContainsFunc(configured, func(p model.Profile) bool {
+		return !p.Alias && p.Name != "" && p.Engine != "" && p.Command == command
+	})
+}
+
+func (d CLI) profile(p model.Profile, configured []model.Profile) ProfileInfo {
+	p.NamedAlias = d.Alias && p.Name != ""
+	if p.Name == "" && d.Alias && d.Name == d.Command && hasConfiguredFile(configured, d.Command) {
+		d.Name += aliasProfileSuffix
 	}
-	detected := detect()
+	p.Name = firstNonEmpty(p.Name, d.Name)
+	p.Engine = firstNonEmpty(p.Engine, d.Engine)
+	p.Command, p.Path, p.Alias = d.Command, d.Path, d.Alias
+	p.Links = slices.Clone(d.Links)
+	return ProfileInfo{Profile: p, Version: d.Version, Available: d.Available, Source: firstNonEmpty(d.Source, "path")}
+}
+
+func catalog(configured []model.Profile, detected []CLI) ([]ProfileInfo, error) {
 	used := make([]bool, len(detected))
 	var out []ProfileInfo
 	for _, p := range configured {
-		if i := matchCLI(detected, used, p.Command); i >= 0 {
+		if i := matchConfiguredCLI(detected, used, configured, p); i >= 0 {
 			used[i] = true
-			d := detected[i]
-			source := d.Source
-			if source == "" {
-				source = "path"
-			}
-			info := ProfileInfo{Profile: model.Profile{Name: d.Name, Engine: d.Engine, Command: d.Command, Path: d.Path, Args: p.Args, Models: p.Models, FallbackModels: p.FallbackModels, Hidden: p.Hidden, NativeHome: p.NativeHome, Alias: d.Alias}, Version: d.Version, Available: d.Available, Source: source}
-			if p.Name != "" {
-				info.Name = p.Name
-			}
-			if p.Engine != "" {
-				info.Engine = p.Engine
-			}
-			out = append(out, info)
+			out = append(out, detected[i].profile(p, configured))
 			continue
 		}
 		if p.Name == "" || p.Engine == "" {
+			// A hide override has no CLI of its own. Leave it on disk until
+			// discovery finishes or the command is installed again.
+			if p.Hidden {
+				continue
+			}
 			return nil, fmt.Errorf("profile %q is not a detected CLI, so it requires name and engine", p.Command)
 		}
+		p.NamedAlias = p.Alias
 		info := ProfileInfo{Profile: p, Source: "config"}
-		if p.Alias {
-			info.Available = true
-		} else if path, err := resolveCommand(p.Command); err == nil {
-			info.Path, info.Available = path, true
+		if !p.Alias {
+			if path, err := resolveCommand(p.Command); err == nil {
+				info.Path, info.Available = path, true
+			}
 		}
 		out = append(out, info)
 	}
 	for i, d := range detected {
 		if !used[i] {
-			source := d.Source
-			if source == "" {
-				source = "path"
-			}
-			out = append(out, ProfileInfo{Profile: model.Profile{Name: d.Name, Engine: d.Engine, Command: d.Command, Path: d.Path, Alias: d.Alias}, Version: d.Version, Available: d.Available, Source: source})
+			out = append(out, d.profile(model.Profile{}, configured))
 		}
 	}
 	seen := map[string]bool{}
@@ -181,9 +193,9 @@ func configuredProfiles() ([]model.Profile, error) {
 		profileClearConfiguredCache(path)
 		return nil, nil
 	}
-	now := time.Now()
-	if statErr == nil && profileConfigStable(info, now) {
-		stamp := taskFileStamp(info)
+	var stamp string
+	if statErr == nil && profileConfigStable(info, time.Now()) {
+		stamp = taskFileStamp(info)
 		configuredProfilesCache.RLock()
 		if configuredProfilesCache.path == path && configuredProfilesCache.stamp == stamp {
 			cloned := cloneProfiles(configuredProfilesCache.profiles)
@@ -191,31 +203,18 @@ func configuredProfiles() ([]model.Profile, error) {
 			return cloned, nil
 		}
 		configuredProfilesCache.RUnlock()
-	} else {
-		profileClearConfiguredCache(path)
 	}
 
-	f, err := os.Open(path)
-	if os.IsNotExist(err) {
-		profileClearConfiguredCache(path)
-		return nil, nil
-	}
-	if err != nil {
+	// Use config.json's empty-file and version rules without migrating on read.
+	doc, err := configfile.Kind.LoadReadOnly(path)
+	if err != nil || doc.Data == nil {
 		profileClearConfiguredCache(path)
 		return nil, err
-	}
-	fdInfo, fdStatErr := f.Stat()
-	fdNow := time.Now()
-	b, readErr := io.ReadAll(f)
-	f.Close()
-	if readErr != nil {
-		profileClearConfiguredCache(path)
-		return nil, readErr
 	}
 	var cfg struct {
 		Profiles []model.Profile `json:"profiles"`
 	}
-	if err := json.Unmarshal(b, &cfg); err != nil {
+	if err := json.Unmarshal(doc.Data, &cfg); err != nil {
 		profileClearConfiguredCache(path)
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -223,8 +222,12 @@ func configuredProfiles() ([]model.Profile, error) {
 		profileClearConfiguredCache(path)
 		return nil, err
 	}
-	if fdStatErr == nil && profileConfigStable(fdInfo, fdNow) {
-		stamp := taskFileStamp(fdInfo)
+	// LoadReadOnly opens by name. Only cache a file stable across that read.
+	if stamp == "" {
+		profileClearConfiguredCache(path)
+		return cfg.Profiles, nil
+	}
+	if current, err := os.Stat(path); err == nil && taskFileStamp(current) == stamp {
 		configuredProfilesCache.Lock()
 		configuredProfilesCache.path = path
 		configuredProfilesCache.stamp = stamp
@@ -309,21 +312,15 @@ func SetFallbackModels(command string, models []string) error {
 	if err != nil {
 		return err
 	}
-	catalog, err := Catalog()
+	profiles, err := Profiles()
 	if err != nil {
 		return err
 	}
-	engine := ""
-	for _, p := range catalog {
-		if p.Command == command {
-			engine = p.Engine
-			break
-		}
-	}
-	if engine == "" {
+	target, ok := CommandProfile(profiles, command)
+	if !ok {
 		return fmt.Errorf("%w：没有命令为 %q 的 Agent CLI", ErrInvalidFallback, command)
 	}
-	if engine != "claude" {
+	if target.Engine != "claude" {
 		return fmt.Errorf("%w：%s 不是 Claude 系 CLI，没有这个参数", ErrInvalidFallback, command)
 	}
 	return editProfiles(func(list []model.Profile, index int) ([]model.Profile, error) {
@@ -331,14 +328,15 @@ func SetFallbackModels(command string, models []string) error {
 			if len(models) == 0 {
 				return nil, configfile.ErrNoChange
 			}
-			return append(list, model.Profile{Command: command, FallbackModels: models}), nil
+			return append(list, model.Profile{Command: command, Alias: target.Alias, FallbackModels: models}), nil
 		}
+		list[index].Alias = target.Alias
 		list[index].FallbackModels = models
 		if emptyEntry(list[index]) {
 			list = append(list[:index], list[index+1:]...)
 		}
 		return list, nil
-	}, command)
+	}, command, !target.Alias)
 }
 
 // ErrInvalidModels is a model-attribution edit the user has to change.
@@ -370,30 +368,25 @@ func SetModels(command string, models []string) error {
 		}
 	}
 	models = cleaned
-	catalog, err := Catalog()
+	profiles, err := Profiles()
 	if err != nil {
 		return err
 	}
-	targetName, engine := command, ""
-	for _, p := range catalog {
-		if p.Command == command {
-			targetName, engine = p.Name, p.Engine
-			break
-		}
-	}
-	if engine != "claude" && engine != "codex" {
+	target, ok := CommandProfile(profiles, command)
+	if !ok || target.Engine != "claude" && target.Engine != "codex" {
 		return fmt.Errorf("%w：没有命令为 %q 的 Claude/Codex CLI", ErrInvalidModels, command)
 	}
+	// Profiles of the same executable may declare different native homes.
 	homeKinds := map[string]WrapperHomeKind{}
 	if len(models) > 0 {
-		for _, p := range catalog {
+		for _, p := range profiles {
 			kind := WrapperOwnHome
-			if (p.Engine == "claude" || p.Engine == "codex") && p.NativeHome == "" && filepath.Base(p.Command) != p.Engine {
-				kind, _ = WrapperUsageHome(p.Profile)
+			if (p.Engine == "claude" || p.Engine == "codex") && p.NativeHome == "" && !IsNativeCommand(p) {
+				kind, _ = WrapperUsageHome(p)
 			}
-			homeKinds[p.Command] = kind
+			homeKinds[p.Name] = kind
 		}
-		switch homeKinds[command] {
+		switch homeKinds[target.Name] {
 		case WrapperSharedHome:
 			// Only a wrapper in the engine's shared home is visible to cliOf.
 		case WrapperUnresolvedHome:
@@ -414,13 +407,22 @@ func SetModels(command string, models []string) error {
 				return nil, fmt.Errorf("%w：%q 含通配符；认领必须精确到完整模型名", ErrInvalidModels, name)
 			}
 			for i, other := range list {
-				if i == index || homeKinds[other.Command] != WrapperSharedHome {
+				if i == index || len(other.Models) == 0 {
+					continue
+				}
+				if other.Name == "" {
+					// An unnamed override gets its name from discovery.
+					if j := commandProfileIndex(profiles, other.Command, other.Alias); j >= 0 {
+						other.Name = profiles[j].Name
+					}
+				}
+				if kind, found := homeKinds[other.Name]; !found || kind != WrapperSharedHome {
 					continue
 				}
 				for _, pattern := range other.Models {
 					matched, err := pathpkg.Match(pattern, name)
 					if err == nil && matched {
-						return nil, fmt.Errorf("%w：%q 已由 %s 的规则 %q 匹配，不能同时归到 %s；请先移除原归属", ErrModelConflict, name, ProfileID(other), pattern, targetName)
+						return nil, fmt.Errorf("%w：%q 已由 %s 的规则 %q 匹配，不能同时归到 %s；请先移除原归属", ErrModelConflict, name, ProfileID(other), pattern, target.Name)
 					}
 				}
 			}
@@ -429,22 +431,23 @@ func SetModels(command string, models []string) error {
 			if len(models) == 0 {
 				return nil, configfile.ErrNoChange
 			}
-			return append(list, model.Profile{Command: command, Models: models}), nil
+			return append(list, model.Profile{Command: command, Alias: target.Alias, Models: models}), nil
 		}
 		if slices.Equal(previous, models) {
 			return nil, configfile.ErrNoChange
 		}
+		list[index].Alias = target.Alias
 		list[index].Models = models
 		if emptyEntry(list[index]) {
 			list = append(list[:index], list[index+1:]...)
 		}
 		return list, nil
-	}, command)
+	}, command, !target.Alias)
 }
 
 // emptyEntry is a config entry that changes nothing about its detected CLI.
 func emptyEntry(p model.Profile) bool {
-	return p.Name == "" && p.Engine == "" && len(p.Args) == 0 && p.NativeHome == "" && len(p.Models) == 0 && !p.Alias && !p.Hidden && len(p.FallbackModels) == 0
+	return p.Name == "" && p.Engine == "" && len(p.Args) == 0 && p.NativeHome == "" && len(p.Models) == 0 && !p.Hidden && len(p.FallbackModels) == 0
 }
 
 // ErrInvalidProfile is an edit the caller must correct, rather than an I/O error.
@@ -471,40 +474,37 @@ func invalidProfile(format string, args ...any) error {
 // The file is rewritten atomically under the shared config.json lock.
 func EditProfile(action, command string, patch ProfileEdit) error {
 	command = strings.TrimSpace(command)
-	if command == "" {
-		return invalidProfile("profile requires a command")
+	if err := validateProfiles([]model.Profile{{Command: command}}); err != nil {
+		return invalidProfile("%v", err)
 	}
-	return editProfiles(func(list []model.Profile, index int) ([]model.Profile, error) {
-		switch action {
-		case "hide":
-			if index < 0 {
-				list = append(list, model.Profile{Command: command, Hidden: true})
-			} else {
-				list[index].Hidden = true
-			}
-		case "show":
-			if index < 0 {
-				return nil, configfile.ErrNoChange
-			}
-			list[index].Hidden = false
-			if emptyEntry(list[index]) {
-				list = append(list[:index], list[index+1:]...)
-			}
-		case "add", "set":
+	switch action {
+	case "hide", "show":
+		return setProfileHidden(command, action == "hide")
+	case "add", "set":
+		// Adding a complete file profile must not edit a same-name alias.
+		var detected []CLI
+		if action == "set" {
+			detected = DetectedCLIs()
+		}
+		i := matchCLI(detected, nil, command)
+		alias := i >= 0 && detected[i].Alias
+		return editProfiles(func(list []model.Profile, index int) ([]model.Profile, error) {
 			if action == "add" && (patch.Name == nil || *patch.Name == "" || patch.Engine == nil || *patch.Engine == "") {
 				return nil, invalidProfile("手动添加需要 name 和 engine")
 			}
 			if action == "set" && patch.Name == nil && patch.Engine == nil && patch.Args == nil {
 				return nil, invalidProfile("set 需要 name、engine 或 args")
 			}
-			detected := DetectedCLIs()
-			isDetected := matchCLI(detected, make([]bool, len(detected)), command) >= 0
+			isDetected := i >= 0
 			if action == "set" && index < 0 && !isDetected {
 				return nil, invalidProfile("没有命令为 %q 的 Agent CLI；用 worker add 添加", command)
 			}
 			if index < 0 {
-				list = append(list, model.Profile{Command: command})
+				list = append(list, model.Profile{Command: command, Alias: alias})
 				index = len(list) - 1
+			} else if alias && !hasConfiguredFile(list, command) {
+				// Preserve a legacy alias when adding a name and engine.
+				list[index].Alias = true
 			}
 			if patch.Name != nil {
 				list[index].Name = *patch.Name
@@ -518,17 +518,142 @@ func EditProfile(action, command string, patch ProfileEdit) error {
 			if !isDetected && (list[index].Name == "" || list[index].Engine == "") {
 				return nil, invalidProfile("未检测到的 CLI 需要 name 和 engine")
 			}
-		default:
-			return nil, invalidProfile("未知操作 %q", action)
+			return list, nil
+		}, command, action == "add" || i >= 0 && !alias)
+	default:
+		return invalidProfile("未知操作 %q", action)
+	}
+}
+
+// setProfileHidden only changes hidden. Keep extension fields on this entry
+// and every other profile, including fields this version does not understand.
+func setProfileHidden(command string, hidden bool) error {
+	// The first detector read may be empty. Finish any pending pass outside
+	// the config lock before deciding that the command is unknown.
+	detected := DetectedCLIs()
+	target := matchCLI(detected, nil, command)
+	if target < 0 {
+		WaitDetectedCLIs()
+		detected = cachedDetectedCLIs(aliasHints())
+		target = matchCLI(detected, nil, command)
+	}
+	alias := target >= 0 && detected[target].Alias
+	return updateProfileJSON(command, target >= 0 && !alias, func(list []model.Profile, index int, raw json.RawMessage) (json.RawMessage, error) {
+		if err := validateProfiles(list); err != nil {
+			return nil, err
 		}
-		return list, nil
-	}, command)
+		// Catalog returns the detected command even when the override uses
+		// its absolute path or another symlink to the same executable.
+		if index < 0 && target >= 0 {
+			index = slices.IndexFunc(list, func(p model.Profile) bool {
+				return matchConfiguredCLI(detected, nil, list, p) == target
+			})
+		}
+		wasHidden := index >= 0 && list[index].Hidden
+		if wasHidden == hidden {
+			return nil, configfile.ErrNoChange
+		}
+		if index < 0 && target < 0 {
+			return nil, invalidProfile("没有命令为 %q 的 Agent CLI；请重新检测或用 worker add 添加", command)
+		}
+		var entries []map[string]json.RawMessage
+		if raw != nil {
+			if err := json.Unmarshal(raw, &entries); err != nil {
+				return nil, err
+			}
+		}
+		if index < 0 {
+			name, err := json.Marshal(command)
+			if err != nil {
+				return nil, err
+			}
+			index = len(entries)
+			entries = append(entries, map[string]json.RawMessage{"command": name})
+		}
+		entry := entries[index]
+		for key := range entry {
+			if strings.EqualFold(key, "hidden") {
+				delete(entry, key)
+			}
+		}
+		if hidden {
+			if alias && !hasConfiguredFile(list, command) {
+				entry["alias"] = json.RawMessage("true")
+			}
+			entry["hidden"] = json.RawMessage("true")
+		} else {
+			p := list[index]
+			p.Hidden = false
+			if emptyEntry(p) && !hasProfileExtensions(entry) {
+				entries = slices.Delete(entries, index, index+1)
+			} else if (p.Name == "" || p.Engine == "") && target < 0 {
+				return nil, invalidProfile("未检测到 %q；请重新检测或补全 name 和 engine 后再显示", command)
+			}
+		}
+		return json.Marshal(entries)
+	})
+}
+
+// Old hide-only entries can include zero values. A field unknown to this
+// version is still user data, even when every known field is empty.
+func hasProfileExtensions(entry map[string]json.RawMessage) bool {
+	for key := range entry {
+		switch strings.ToLower(key) {
+		case "command", "name", "engine", "args", "models", "fallback_models", "alias", "native_home", "path":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// CommandProfile is the target of a command-only edit. A file takes
+// precedence over a shell entry, then the first profile of that kind wins.
+func CommandProfile(list []model.Profile, command string) (model.Profile, bool) {
+	i := commandProfileIndex(list, command, false)
+	if i < 0 {
+		return model.Profile{}, false
+	}
+	return list[i], true
+}
+
+// Command-only edits prefer a file in the catalog. When editing an alias
+// in config, prefer its explicit override over a legacy command-only entry.
+func commandProfileIndex(list []model.Profile, command string, preferAlias bool) int {
+	fallback := -1
+	for i, p := range list {
+		if p.Command != command {
+			continue
+		}
+		if p.Alias == preferAlias {
+			return i
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+	}
+	return fallback
 }
 
 // editProfiles rewrites the profiles array of config.json atomically under
 // the shared lock: edit gets the list and the index of command's entry (-1
 // without one) and returns the new list.
-func editProfiles(edit func(list []model.Profile, index int) ([]model.Profile, error), command string) error {
+func editProfiles(edit func(list []model.Profile, index int) ([]model.Profile, error), command string, hasFile bool) error {
+	return updateProfileJSON(command, hasFile, func(list []model.Profile, index int, _ json.RawMessage) (json.RawMessage, error) {
+		list, err := edit(list, index)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateProfiles(list); err != nil {
+			return nil, invalidProfile("%v", err)
+		}
+		return json.Marshal(list)
+	})
+}
+
+// updateProfileJSON supplies the current profiles and the command's index
+// under the shared config lock. Visibility edits also need the original JSON.
+func updateProfileJSON(command string, hasFile bool, edit func([]model.Profile, int, json.RawMessage) (json.RawMessage, error)) error {
 	if command == "" {
 		return fmt.Errorf("profile requires a command")
 	}
@@ -543,21 +668,12 @@ func editProfiles(edit func(list []model.Profile, index int) ([]model.Profile, e
 				return fmt.Errorf("读取 %s 的 profiles 失败：%w", path, err)
 			}
 		}
-		index := -1
-		for i := range list {
-			if list[i].Command == command {
-				index = i
-				break
-			}
+		hasFile = hasFile || hasConfiguredFile(list, command)
+		index := commandProfileIndex(list, command, !hasFile)
+		if index >= 0 && hasFile && list[index].Alias {
+			index = -1 // the file has no override yet
 		}
-		list, err := edit(list, index)
-		if err != nil {
-			return err
-		}
-		if err := validateProfiles(list); err != nil {
-			return invalidProfile("%v", err)
-		}
-		raw, err := json.Marshal(list)
+		raw, err := edit(list, index, cfg["profiles"])
 		if err != nil {
 			return err
 		}
@@ -573,11 +689,14 @@ func ValidateProfiles(list []model.Profile) error { return validateProfiles(list
 func ConfiguredProfiles() ([]model.Profile, error) { return configuredProfiles() }
 
 // ProfileID is a configured profile's identity (BG482-01): its name, or its
-// command for an unnamed entry that only adjusts a detected CLI. Profiles of
-// one command with other arguments are different profiles.
+// command for an unnamed override. An alias override and a file override
+// for the same command can coexist in an exported configuration.
 func ProfileID(p model.Profile) string {
 	if p.Name != "" {
 		return p.Name
+	}
+	if p.Alias {
+		return p.Command + aliasProfileSuffix
 	}
 	return p.Command
 }
@@ -628,16 +747,52 @@ func profileIndex(list []model.Profile, p model.Profile) int {
 	return -1
 }
 
+// An explicit alias must never inherit a same-name file's launch path or
+// permissions. Conversely, a second profile of a file still runs the file.
+func matchConfiguredCLI(detected []CLI, used []bool, configured []model.Profile, p model.Profile) int {
+	if p.Alias {
+		for i, d := range detected {
+			if d.Alias && d.Command == p.Command {
+				return i
+			}
+		}
+		return -1
+	}
+	// Complete profiles can share a detected executable. Falling back to
+	// the daemon's PATH for the second account can select a different file.
+	complete := p.Name != "" && p.Engine != ""
+	if complete {
+		used = nil
+	}
+	i := matchCLI(detected, used, p.Command)
+	if i >= 0 && detected[i].Alias {
+		for j, d := range detected {
+			if !d.Alias && (d.Command == p.Command || slices.Contains(d.Links, p.Command)) {
+				return j
+			}
+		}
+		// Only a legacy override that needs discovery can bind to a sole
+		// alias. A complete command profile always runs the file.
+		if complete || slices.ContainsFunc(configured, func(other model.Profile) bool {
+			return other.Alias && other.Command == p.Command
+		}) {
+			return -1
+		}
+	}
+	return i
+}
+
 // matchCLI finds the unused detected CLI a configured command names: its
-// file name, its path, or a path resolving to the same file.
+// file name, its path, or a path resolving to the same file. A nil used
+// slice searches all entries.
 func matchCLI(detected []CLI, used []bool, command string) int {
 	direct := -1
 	hasEarlierReal := false
 	for i, d := range detected {
-		if used[i] {
+		if used != nil && used[i] {
 			continue
 		}
-		if d.Command == command || d.Path == command {
+		if d.Command == command || d.Path == command || slices.Contains(d.Links, command) {
 			if d.real != "" || !hasEarlierReal {
 				return i
 			}
@@ -658,7 +813,7 @@ func matchCLI(detected []CLI, used []bool, command string) int {
 	if path, err := resolveCommand(command); err == nil {
 		if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
 			for i := 0; i < limit; i++ {
-				if !used[i] && detected[i].real == real {
+				if (used == nil || !used[i]) && detected[i].real == real {
 					return i
 				}
 			}
@@ -670,6 +825,9 @@ func matchCLI(detected []CLI, used []bool, command string) int {
 // Executable is the file a profile starts: its detected path while it is
 // still there, else its command looked up on PATH and in ~/.local/bin.
 func Executable(p model.Profile) (string, error) {
+	if p.Alias {
+		return "", fmt.Errorf("%q is a login-shell alias or function, not an executable", p.Command)
+	}
 	if p.Path != "" {
 		if info, err := os.Stat(p.Path); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
 			return p.Path, nil
@@ -680,7 +838,9 @@ func Executable(p model.Profile) (string, error) {
 
 func Available(p model.Profile) bool {
 	if p.Alias {
-		return true
+		return slices.ContainsFunc(cachedDetectedCLIs(aliasHints()), func(d CLI) bool {
+			return d.Alias && d.Command == p.Command && d.Available
+		})
 	}
 	_, err := Executable(p)
 	return err == nil

@@ -6,7 +6,7 @@ import { approvalSnapshotVersion, agentApprovalCard } from './agent-approvals.js
 import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { visiblePane } from './terminals.js';
-import { renderMarkdown } from './session-markdown.js';
+import { renderMarkdown, renderPersonaRelay } from './session-markdown.js';
 import { inNativeShell } from './bridge.js';
 import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
 import { askChoices, askLabels } from './ask-model.js';
@@ -24,6 +24,7 @@ import { chatModelNameOK, chatModelBlock } from './chat-model-model.js';
 import { ChatWindow } from './agent-chat-window.js';
 import { ChatNavigation } from './agent-chat-navigation.js';
 import { ChatRail } from './agent-chat-rail.js';
+import { ChatDelegations } from './agent-chat-delegation.js';
 import { projectChat, chatElapsed, resolveToolFile } from './agent-chat-tools-model.js';
 import { chatToolNode } from './agent-chat-tools.js';
 import { isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
@@ -32,7 +33,8 @@ import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { copyText } from './clipboard.js';
 import { openLocalPath } from './file-links.js';
 import { questionAnswered } from './agent-seen.js';
-import { toast } from './ui.js';
+import { toast, contextMenu } from './ui.js';
+import { permissionMark } from './panehead-model.js';
 import { messageQuote, messageComment, commentPreviewParts, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
@@ -73,13 +75,6 @@ function resolveLocalImagePath(src, cwd = '', home = '') {
     else out.push(seg);
   }
   return '/' + out.join('/');
-}
-function queueItemActions(it) {
-  if (typeof queuedActions === 'function') return queuedActions(it);
-  if (it?.native || it?.deliveryUnknown) return { readonly: true, withdrawn: '已移除 Argo 记录' };
-  return it?.pasted
-    ? { readonly: false, mark: '待确认：已在输入框，未回车', send: '发送（回车）', sendTitle: '在终端按一次回车发出', withdrawn: '已撤回' }
-    : { readonly: false, send: '立即发送', sendTitle: '不等 Agent 做完，现在就写进终端', withdrawn: '已撤回' };
 }
 function isQueueItemUnknown(it) {
   return !!(it?.deliveryUnknown || (it?.native && it.native.state !== 'accepted'));
@@ -149,6 +144,13 @@ function dispatchDisclosureToggle(det) {
     for (const l of [...(det.listeners.get('toggle') || [])]) (typeof l === 'function' ? l : l.fn)(ev);
   }
 }
+function chatImageSummary(it) {
+  const count = it.images?.length || 0;
+  return count > 1 ? `[${count} 张图片]` : count ? '[图片]' : '';
+}
+function outgoingPreview(it) {
+  return preview(it.text, 120) || chatImageSummary(it);
+}
 function isUserNotice(row) {
   return row?.type === 'tool' && row.kind === 'user-notice';
 }
@@ -172,16 +174,35 @@ function validProcessTime(at) {
   return typeof at === 'string' && !!at.trim() && Number.isFinite(Date.parse(at));
 }
 function processState(items) {
-  let failed = false, running = false;
+  let failed = 0, pending = 0;
+  let reads = 0, searches = 0, edits = 0, commands = 0, other = 0;
   for (const child of items) {
     const rows = child.kind === 'reads' ? child.children : [child];
     for (const row of rows) {
       if (row.type !== 'tool') continue;
-      if (row.failed) failed = true;
-      if (!row.done) running = true;
+      if (row.failed) failed++;
+      else if (!row.done) pending++;
+      switch (row.kind) {
+        case 'read': case 'list': reads++; break;
+        case 'web': case 'search': searches++; break;
+        case 'edit': edits++; break;
+        case 'command': commands++; break;
+        default: other++; break;
+      }
     }
   }
-  return { failed, running };
+  const summary = [reads && `${reads} 次读取`, searches && `${searches} 次检索`,
+    commands && `${commands} 条命令`, edits && `${edits} 次编辑`, other && `${other} 次工具调用`]
+    .filter(Boolean).join('  ·  ');
+  const steps = reads + searches + edits + commands + other;
+  return { failed, running: pending > 0, steps, summary };
+}
+function stepSummary(state, active, elapsed) {
+  const { steps } = state;
+  if (!steps) return '';
+  if (active) return state.summary;
+  const status = state.running || state.failed ? `共 ${steps} 步` : `已完成 ${steps} 步`;
+  return elapsed ? `${status} · ${elapsed}` : status;
 }
 // Null retains pending native tools as the fallback for waiting/unknown states.
 // Only explicit done/error settles the turn; working/compacting is active.
@@ -214,6 +235,13 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
   };
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+    if (row.delegate) {
+      flush(row.at);
+      const group = out.at(-1);
+      if (group?.kind === 'delegations') group.children.push(row);
+      else out.push({ id: `delegations:${row.id}`, kind: 'delegations', children: [row] });
+      continue;
+    }
     if (isTurnActivity(row)) {
       seg.push(row);
       continue;
@@ -275,6 +303,7 @@ function revealEnclosingDisclosures(node, stopAt = null, onOpen = null) {
   }
   return opened;
 }
+const EFFORT_LABELS = { low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高', auto: '自动' };
 const EFFORT_OPTIONS = [
   { id: 'low', label: 'low', desc: '低 · 快速响应' },
   { id: 'medium', label: 'medium', desc: '中 · 平衡' },
@@ -400,7 +429,7 @@ export class AgentChat {
     this.list.addEventListener('keydown', (e) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229) return;
       const parentEl = (el) => el?.parentElement || el?.parentNode || null;
-      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-process') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details'));
+      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-process') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details') || el.classList?.contains?.('delegate-row'));
       const directSummary = (det) => {
         for (const c of det?.children || []) if (c.tagName === 'SUMMARY') return c;
         return null;
@@ -491,23 +520,26 @@ export class AgentChat {
     this.next = h('button.btn.sm.chat-next', { type: 'button', hidden: true, onclick: () => this.load('after') }, '加载下一页');
     this.scroller = h('div.chat-scroll', { role: 'region', 'aria-label': '聊天记录', tabindex: '0' }, this.earlier, this.clearedBar, this.empty, this.list, this.next);
     this.queuePanel = h('div.chat-queue', { hidden: true, role: 'region', 'aria-label': '排队消息' });
+    this.receiptPreview = h('span.chat-receipt-preview');
     this.receiptStatus = h('span.chat-receipt-status', { role: 'status' });
     this.receiptCount = h('span.chat-receipt-count');
     this.receiptList = h('div.chat-pending-list');
     this.receipts = h('details.chat-pending', { 'aria-label': '发送记录', hidden: true },
-      h('summary.chat-pending-summary', icon('send'), this.receiptStatus, this.receiptCount, icon('chevronDown')),
+      h('summary.chat-pending-summary', icon('send'), this.receiptPreview, this.receiptStatus, this.receiptCount, icon('chevronDown')),
       this.receiptList);
-    this.jump = h('button.btn.sm.chat-jump', { type: 'button', hidden: true, onclick: () => this.latest() }, icon('chevronDown'), '新消息 · 回到底部');
+    this.jumpLabel = h('span', '回到最新');
+    this.jump = h('button.btn.sm.chat-jump', { type: 'button', hidden: true, onclick: () => this.latest() }, icon('chevronDown'), this.jumpLabel);
     this.inlineCardHost = h('div.chat-inline-card-host', { hidden: true });
     this.notice = h('div.chat-notice', { role: 'status' });
     this.cards = h('div.chat-cards', { role: 'region', 'aria-label': 'Agent 提问', 'aria-live': 'polite' });
     this.approvals = h('div.chat-approvals', { role: 'region', 'aria-label': '审批请求', 'aria-live': 'polite' });
-    this.runText = h('span');
-    this.stopBtn = h('button.btn.sm.chat-stop', { type: 'button', onclick: () => {
+    this.runText = h('span.chat-run-text');
+    this.runTime = h('time.chat-run-time', { 'aria-hidden': 'true' });
+    this.stopBtn = h('button.btn.sm.chat-stop', { type: 'button', title: '打断当前回复', 'aria-label': '打断当前回复', onclick: () => {
       this.stopFocus?.(); this.stopFocus = this.holdControlFocus(this.stopBtn); this.interrupt();
-    } }, icon('stop'), '打断');
+    } }, icon('stop'), h('span', '中断'), h('kbd', 'Esc'));
     this.lifecycleBar = h('div.chat-lifecycle-banner', { role: 'status', hidden: true });
-    this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), this.runText, this.stopBtn);
+    this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), this.runText, this.runTime, this.stopBtn);
     this.bgText = h('span.chat-bg-text');
     this.bgActionBtn = h('button.btn.sm.chat-bg-action', {
       type: 'button',
@@ -522,34 +554,52 @@ export class AgentChat {
     this.effortPopover = h('div.chat-effort-popover', { role: 'dialog', 'aria-label': '选择推理强度', hidden: true });
     this.attachmentList = bindChatImageStrip(h('div.chat-attachments', { 'aria-label': '待发附件' }));
     this.draftWarning = h('div.chat-draft-warning', { role: 'status', hidden: true });
-    this.input = h('textarea.text.chat-input', { rows: '2', 'aria-label': '聊天消息', disabled: true, placeholder: '描述目标，或输入 / 使用命令…' });
+    this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: true, placeholder: '描述目标，或输入 / 使用命令…', title: 'Enter 发送 · Shift+Enter 换行' });
     this.fileInput = h('input.chat-file-input', { type: 'file', multiple: true, hidden: true, tabindex: '-1', 'aria-label': '选择附件', onchange: () => {
       if (this.disposed) return;
       const files = [...this.fileInput.files]; this.fileInput.value = '';
       if (files.length) this.addFiles(files);
       this.focus();
     } });
-    this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('plus'), '添加附件');
-    this.modelLabel = h('span.chat-model-label', '模型：读取中…');
-    this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLabel, icon('chevronDown'));
+    this.extraBtn = h('button.chat-extra', { type: 'button', 'aria-label': '会话工具', title: '会话工具', 'aria-haspopup': 'menu',
+      onclick: () => this.openComposerMenu() }, icon('plus'));
+    this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('paperclip'), h('span', '添加附件'));
+    this.modelLabel = h('span.chat-model-label', '选择模型');
+    this.modelLogo = h('span.chat-model-logo', { 'aria-hidden': 'true' });
+    this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLogo, this.modelLabel, icon('chevronDown'));
+    this.effortLabel = h('span');
+    this.effortBtn = h('button.chat-effort', { type: 'button', 'aria-label': '推理强度', 'aria-haspopup': 'dialog', hidden: true, onclick: () => this.openEffortPopover() },
+      icon('tune'), this.effortLabel, icon('chevronDown'));
+    this.accessLabel = h('span');
+    this.access = h('button.chat-access', { type: 'button', 'aria-label': '启动权限', hidden: true, onclick: () => this.showStatusCard() }, icon('shield'), this.accessLabel);
+    this.stopAction = h('button.chat-stop-action', { type: 'button', hidden: true, 'aria-label': '停止生成', title: '中断当前回复 · Esc', onclick: () => this.stopBtn.click() }, icon('stop'));
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
     this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send('interrupt') }, '打断并发送');
     this.interjectBtn = h('button.btn.sm.chat-interject', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => {
       if (this.interjectBtn.dataset?.when === 'queue') this.send('queue');
       else this.sendImmediate();
     } }, '插话');
-    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, '发送', icon('send'));
+    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('arrowUp'));
     this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
-      h('div.chat-compose-actions', this.attachBtn, this.modelBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
+      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.access,
+        this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
     this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
-    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer);
+    this.metaPath = h('span.chat-meta-path', icon('folder'));
+    this.speedLabel = h('span');
+    this.firstTokenLabel = h('span');
+    this.speed = h('span.chat-speed', { hidden: true, title: '本会话最近一次有计时记录的输出速度' }, icon('meter'), this.speedLabel);
+    this.firstToken = h('span.chat-first-token', { hidden: true, title: '本会话最近一次记录的首个 Token 延迟' }, icon('stopwatch'), this.firstTokenLabel);
+    this.metaStats = h('div.chat-meta-stats', this.speed, this.firstToken);
+    this.meta = h('div.chat-meta', this.metaPath, this.metaStats);
+    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer, this.meta);
     this.navigation = new ChatNavigation(this);
     if (this.navigation.actions) {
       if (this.toggle?.before) this.toggle.before(this.navigation.actions);
       else if (this.toggle && pane.head?.insertBefore) pane.head.insertBefore(this.navigation.actions, this.toggle);
       else pane.head?.append?.(this.navigation.actions);
     }
+    this.delegations = typeof ChatDelegations === 'function' ? new ChatDelegations(this) : null;
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
     this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
@@ -568,6 +618,13 @@ export class AgentChat {
       if (e.key === 'Escape' && this.effortOpen) {
         e.preventDefault();
         this.closeEffortPopover(true);
+        return;
+      }
+      if (this.sessionMode && e.key === 'Escape' && !e.repeat && !e.defaultPrevented
+        && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && !this.runStatus.hidden
+        && !this.editingComment && this.navigation.panel.hidden) {
+        e.preventDefault();
+        this.stopBtn.click();
         return;
       }
       const mac = typeof isMac !== 'undefined' && isMac;
@@ -769,7 +826,7 @@ export class AgentChat {
         }
         this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       } else {
-        this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     });
     this.observer.observe(pane.el);
@@ -810,7 +867,7 @@ export class AgentChat {
       }, () => {});
     }
     this.onVisibility = () => {
-      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else {
         if (this.active && this.visible && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
           this.pinToBottomAfterLayout({ immediate: true });
@@ -894,6 +951,7 @@ export class AgentChat {
     return engine === 'claude' || engine === 'codex' ? `chat:unmanaged:${engine}` : '';
   }
   clearPreference() {
+    this.terminalToken = null;
     this.preferred = false;
     this.storedPref = null;
     if (!this.scope) return;
@@ -950,7 +1008,7 @@ export class AgentChat {
     this.selectionBar?.close?.();
     if (document.activeElement && (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn || document.activeElement === this.bgActionBtn)) document.activeElement.blur?.();
     this.renderBackgroundStatus?.(null);
-    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
+    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; if (this.stopAction) this.stopAction.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
     this.composerReplying = false;
     this.resumingError = false;
     this.queueView = null; this.queueExpanded = false; this.queueRenderKey = '';
@@ -1137,7 +1195,7 @@ export class AgentChat {
         text,
         hasAttachments,
         isSlash,
-        workingEnterMode: 'cli',
+        workingEnterMode: typeof app !== 'undefined' ? app.settings?.workingEnterMode : undefined,
         answeredQuestion: settledQuestion,
         isMac: mac,
       });
@@ -1150,12 +1208,63 @@ export class AgentChat {
       keyboardHint: 'Enter 发送 · Shift+Enter 换行',
     };
   }
+  openComposerMenu() {
+    const anchor = this.extraBtn;
+    const r = anchor.getBoundingClientRect();
+    const canInsert = () => this.isComposerReady() && !this.input.value && !this.attachments.length && !this.uploading;
+    contextMenu(r.left, r.top, [
+      { label: '插入斜杠命令', icon: 'terminal', disabled: !canInsert(),
+        onClick: () => {
+          if (!canInsert()) return;
+          this.focus();
+          this.input.setRangeText('/', 0, 0, 'end');
+          this.input.dispatchEvent(new Event('input', { bubbles: true }));
+        } },
+      { label: '会话状态', icon: 'signal', onClick: () => this.showStatusCard() },
+      { label: '用量详情', icon: 'chart', onClick: () => this.showUsageCard() },
+      !this.interruptSendBtn.hidden && { label: '打断并发送', disabled: this.interruptSendBtn.disabled,
+        onClick: () => this.interruptSendBtn.click() },
+      !this.interjectBtn.hidden && { label: this.interjectBtn.textContent, disabled: this.interjectBtn.disabled,
+        onClick: () => this.interjectBtn.click() },
+    ].filter(Boolean), { anchor, label: '会话工具' });
+  }
+  syncStopControl() {
+    if (!this.stopAction) return;
+    const stop = this.sessionMode && !this.runStatus.hidden && !this.input.value.trim() && !this.attachments.length;
+    if (this.sendBtn.hidden !== stop) {
+      this.sendBtn.hidden = stop;
+      this.stopAction.hidden = !stop;
+    }
+  }
+  renderPerformance(performance) {
+    const speed = performance?.outputPerSecond, delay = performance?.ttftMs;
+    const rate = Number.isFinite(speed) && speed > 0 ? `${speed >= 10 ? Math.round(speed) : +speed.toFixed(1)} tok/s` : '';
+    const ttft = Number.isFinite(delay) && delay > 0 ? `TTFT ${delay < 100 ? delay + ' ms' : +(delay / 1000).toFixed(1) + 's'}` : '';
+    if (this.speedLabel.textContent !== rate) {
+      this.speedLabel.textContent = rate;
+      this.speed.hidden = !rate;
+    }
+    if (this.firstTokenLabel.textContent !== ttft) {
+      this.firstTokenLabel.textContent = ttft;
+      this.firstToken.hidden = !ttft;
+    }
+  }
   updateDeliveryControls(card) {
     if (!this.interjectBtn && !this.interruptSendBtn && !this.keyboardHint) return;
     const ready = this.isComposerReady();
     const hasPayload = !!(this.input?.value?.trim() || this.attachments?.length);
     const canSend = ready && !this.uploading && hasPayload;
     const decision = this.currentSendDecision(card);
+    this.syncStopControl();
+    if (this.sessionMode) {
+      const hint = card?.state === 'working'
+        ? decision.enter === 'steer' ? '补充说明，直接加入当前回合…'
+          : decision.enter === 'queue' ? '补充说明，当前回合结束后发送…' : '补充说明…'
+        : '描述目标，或输入 / 使用命令…';
+      if (this.input.placeholder !== hint) this.input.placeholder = hint;
+      const locked = !ready || hasPayload || !!this.uploading || card?.state === 'working' || card?.compacting === true || card?.engine !== 'claude';
+      if (this.effortBtn.disabled !== locked) this.effortBtn.disabled = locked;
+    }
     if (this.interjectBtn) {
       const sec = decision.secondary;
       if (this.interjectBtn.hidden !== !sec.show) this.interjectBtn.hidden = !sec.show;
@@ -1174,6 +1283,7 @@ export class AgentChat {
     }
     if (this.keyboardHint && this.keyboardHint.textContent !== decision.keyboardHint) {
       this.keyboardHint.textContent = decision.keyboardHint;
+      this.input.title = decision.keyboardHint;
     }
     if (this.sendBtn && card?.state !== 'working' && !card?.compacting) {
       const sendTitle = decision.enter === 'reply' ? '回复此问题 · Enter' : '发送消息 · Enter';
@@ -1264,7 +1374,7 @@ export class AgentChat {
       }
     }
     const inputBoxDelta = Math.max(0, prevInputOffset - prevInputClient);
-    const fixed = composerScrollHeight - prevInputOffset + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding;
+    const fixed = composerScrollHeight - prevInputOffset + (this.meta?.offsetHeight || 0) + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding;
     const status = Math.min(dockStatusScroll, compact ? 32 : 100);
     const max = Math.max(52, Math.min(216, Math.floor(height * .32), height - fixed - status));
     const maxStr = `${max}px`;
@@ -1460,7 +1570,12 @@ export class AgentChat {
       this.preferred = true;
     }
     if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
-    if (this.preferred && !this.active) this.setActive(true);
+    // A pane can temporarily stay on the raw CLI while the other splits
+    // follow session mode. A new run in that pane gets the workspace default.
+    if (this.terminalToken && this.terminalToken !== token) {
+      this.terminalToken = this.terminalToken === `chat:unmanaged:${engine}` && this.p.agent?.run ? token : null;
+    }
+    if (!this.active && (this.preferred || (this.sessionMode && token && this.terminalToken !== token))) this.setActive(true);
     if (this.active) {
       this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals();
       if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
@@ -1476,12 +1591,16 @@ export class AgentChat {
       }
     }
   }
+  get sessionMode() {
+    return typeof app !== 'undefined' && app.settings?.workspaceMode === 'session';
+  }
   setActive(active, user = false) {
     const wasActive = !!this.active;
     this.active = active;
     this.lastScrollerHeight = undefined;
     if (user) {
       const token = this.preferenceToken();
+      this.terminalToken = active ? null : token;
       this.preferred = active && !!token;
       this.storedPref = active && token ? token : null;
       try {
@@ -1493,11 +1612,13 @@ export class AgentChat {
     this.el.hidden = !active;
     if (this.navigation?.actions) this.navigation.actions.hidden = !active;
     this.p.el.classList.toggle('chat-active', active);
+    this.p.placeChatDetails?.(active && this.sessionMode ? this : null);
     this.p.rail?.applyVisible();
     this.terminalBtn.setAttribute('aria-pressed', String(!active));
     this.chatBtn.setAttribute('aria-pressed', String(active));
     if (active) {
-      if (user || this.p.released) this.p.ensureOpen?.({ refit: false });
+      this.delegations?.sync();
+      if (user || (this.visible && this.p.released)) this.p.ensureOpen?.({ refit: false });
       this.applyLifecycle(null);
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       if (user) this.p.markSeen?.();
@@ -1528,8 +1649,11 @@ export class AgentChat {
           this.renderAttachments();
         }
       }
-      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
-      this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
+      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+      if (user || this.visible) {
+        this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit();
+        if (user) this.p.focus();
+      }
     }
   }
   focus() { this.p.markSeen(); this.input.focus({ preventScroll: true }); this.restoreDraftCaret(); }
@@ -1774,6 +1898,15 @@ export class AgentChat {
       this.unboundWritable = null;
       if (identityChanged) {
         const prevIdentity = this.identity;
+        // A manual CLI can briefly lose its identity while rewriting an empty
+        // file. Compare complete read cursors once the same session returns.
+        // A different session or an earlier page says nothing about delivery.
+        const prior = this.interruptedRead;
+        this.interruptedRead = null;
+        if (prior && !page.cleared && !page.newer && page.end < prior.end && JSON.stringify(prior.identity) === identityKey) {
+          this.invalidateReceipts(prior.identity, 'cursor');
+          this.renderPending();
+        }
         const carryUnboundDraft = !prevIdentity && wasUnboundWritable && (!!this.input?.value || !!this.attachments?.length);
         const prevDraftID = carryUnboundDraft ? this.draftID : '';
         const prevStoreKey = carryUnboundDraft ? this.draftStoreKey : '';
@@ -1858,6 +1991,7 @@ export class AgentChat {
       }
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       this.applyLifecycle(page);
+      if (dir === 'latest' || dir === 'tail') this.latestPerformance = page.cleared ? null : page.performance;
       this.waiting = false;
       const disabled = this.isDead();
       if (this.input.disabled !== disabled) this.input.disabled = disabled;
@@ -1874,6 +2008,13 @@ export class AgentChat {
         // Keep checking the native session without downloading the same pending
         // records. The displayed cursor stays put until following resumes.
         this.tailEnd = page.end; this.jump.hidden = false;
+        if (this.jumpLabel && page.items.length) {
+          const message = page.items.some(it => it.type === 'message' || isUserNotice(it));
+          if (message || !this.jump.dataset.unseen) {
+            this.jumpLabel.textContent = message ? '有新消息' : '有新进展';
+            this.jump.dataset.unseen = 'true';
+          }
+        }
         if (page.items.length && this.reconcilePending(page.items)) this.renderPending();
         return;
       }
@@ -1910,8 +2051,16 @@ export class AgentChat {
           } finally {
             this._revealingDisclosures = false;
           }
+          node.expandPrompt?.();
           this.navigation.highlight(node, location.query);
-          this.scroller.scrollTop += node.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top - 16;
+          const hit = location.query && node.querySelector('mark[data-chat-find]');
+          const viewport = this.scroller.getBoundingClientRect();
+          const top = node.getBoundingClientRect().top;
+          const offset = hit && hit.getBoundingClientRect().top - top;
+          // Keep a short reply intact. For a long message, bring the match
+          // into view with a few preceding lines for context.
+          const target = offset > viewport.height - 56 ? top + offset - viewport.height / 3 : top - 16;
+          this.scroller.scrollTop += target - viewport.top;
         }
       }
       if (dir === 'around' && this.mode === 'latest' && typeof nearChatBottom === 'function' && nearChatBottom(this.scroller)) {
@@ -1941,6 +2090,9 @@ export class AgentChat {
     }
   }
   resetWindow() {
+    this.clearUnread();
+    this.promptObserver?.disconnect();
+    this.delegations?.reset();
     this.navigation?.reset();
     this.rail?.onSessionReset?.();
     const wasEditingComment = !!this.editingComment;
@@ -1953,7 +2105,6 @@ export class AgentChat {
     if (wasEditingComment) this.renderAttachments?.();
     this.claimedEchoRows?.clear?.();
     this.windowPage.clear(); this.items.clear();
-    this.tailEnd = undefined;
     this.pendingJumpLatest = false;
     this.pendingIdentityCheck = false;
     this.pendingScrollRestore = null;
@@ -1966,21 +2117,26 @@ export class AgentChat {
     this.latestProcessNodes = [];
     this.latestProcessTurnID = '';
     this.start = this.end = 0; this.mode = 'latest'; this.stuck = true;
+    this.latestPerformance = null;
+    this.renderPerformance(null);
     this.earlier.hidden = this.next.hidden = true;
   }
-  invalidateSession() {
-    const reason = arguments[0] ?? 'cursor';
+  clearUnread() {
+    if (this.jump?.dataset?.unseen) {
+      delete this.jump.dataset.unseen;
+      this.jumpLabel.textContent = '回到最新';
+    }
+    this.tailEnd = undefined;
+  }
+  invalidateSession(reason = 'cursor') {
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
     this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
     const prevIdentity = this.identity;
     if (prevIdentity) {
       if (reason === 'session') this.clearDeliveredSlashReceipts?.(prevIdentity);
-      for (const it of this.pending) {
-        if (it.context?.identity !== prevIdentity) continue;
-        const inFlight = !!this.sending?.has(it) && !it.failed && !it.status;
-        const unconfirmed = reason !== 'session' && !it.failed && !it.confirmed && !it.unknown && !it.notSent;
-        if (inFlight || unconfirmed) it.failed = '会话或记录已变化，请检查终端中的送达情况';
-      }
+      this.interruptedRead = reason === 'session' && this.pending.length
+        ? { identity: prevIdentity, end: this.tailEnd ?? this.end } : null;
+      this.invalidateReceipts(prevIdentity, reason);
     }
     this.claimedEchoRows?.clear?.();
     this.pruneAttachmentPreviews(true);
@@ -1990,6 +2146,14 @@ export class AgentChat {
     this.resetSessionActions(); this.clearUploadState();
     this.resetWindow(); this.renderItems(true); this.input.disabled = true; this.updateComposer();
     this.schedulePoll();
+  }
+  invalidateReceipts(prevIdentity, reason) {
+    for (const it of this.pending) {
+      if (it.context?.identity !== prevIdentity) continue;
+      const inFlight = !!this.sending?.has(it) && !it.failed && !it.status;
+      const unconfirmed = reason !== 'session' && !it.failed && !it.confirmed && !it.unknown && !it.notSent;
+      if (inFlight || unconfirmed) it.failed = '会话或记录已变化，请检查终端中的送达情况';
+    }
   }
   async locateMessage(item, query = '', opts = null) {
     await this.load('around', {
@@ -2001,8 +2165,9 @@ export class AgentChat {
     });
   }
   showWindow(dir, replace, changed = true) {
-    this.tailEnd = undefined;
+    this.clearUnread();
     if (dir === 'tail' && !changed) {
+      this.renderPerformance(this.latestPerformance);
       this.end = this.windowPage.end;
       const nextHidden = !this.windowPage.later;
       if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
@@ -2040,6 +2205,7 @@ export class AgentChat {
     this.next.hidden = !this.windowPage.later;
     if (dir === 'before' || dir === 'after' || dir === 'around') this.mode = this.windowPage.later ? 'history' : 'latest';
     else if (dir === 'latest') this.mode = 'latest';
+    this.renderPerformance(this.mode === 'history' ? null : this.latestPerformance);
     this.reconcilePending(this.windowPage.items);
     this.renderItems(replace);
     this.renderPending(); this.renderQuestion(); this.renderApprovals();
@@ -2089,13 +2255,14 @@ export class AgentChat {
       if (it.kind === 'user') return this.itemNode(it, previous);
       if (it.kind === 'event') return this.eventNode(it, previous);
       const turnBody = h('div.chat-turn-body');
-      const turn = h('section.chat-turn', h('div.chat-turn-head', icon('agents'), this.agentLabel), turnBody);
+      const turn = h('section.chat-turn', h('div.chat-turn-head', this.agentLabel), turnBody);
       turn._turnBody = turnBody;
       return turn;
     }, (node, it) => {
       if (it.kind !== 'assistant') return false;
       this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children, it.id, it.id === latestTurnID, it.id === latestTurnID ? turnRunning : false);
     }, true);
+    this.delegations?.sync(card);
     const prevLatest = this.latestProcessNodes || [];
     const nextLatest = [];
     if (latestTurnID) {
@@ -2209,6 +2376,7 @@ export class AgentChat {
     }
     this.reparentTurnNodes(parent, displayRows);
     this.syncNodes(parent, displayRows, (it, previous) => {
+      if (it.kind === 'delegations') return this.delegations.makeGroup();
       if (it.kind === 'process') return this.makeProcessNode();
       if (it.kind === 'turn-images') {
         const { gallery, indexOf } = this.buildImageGallery(it.images);
@@ -2219,6 +2387,7 @@ export class AgentChat {
       }
       return this.itemNode(it, previous);
     }, (node, it) => {
+      if (it.kind === 'delegations') return this.delegations.updateGroup(node, it.children);
       if (it.kind === 'process') return this.updateProcessNode(node, it);
       if (it.kind === 'turn-images') {
         if (node._turnImagesKey === it.key) return true;
@@ -2364,12 +2533,14 @@ export class AgentChat {
   makeProcessNode() {
     const dot = h('span.chat-process-dot', { 'aria-hidden': 'true' });
     const label = h('span.chat-process-label');
+    const activity = h('span.chat-process-summary');
     const elapsed = h('span.chat-process-elapsed');
     const failure = h('span.chat-process-failure');
     const procBody = h('div.chat-process-body');
     const proc = h('details.chat-process',
-      h('summary', { tabindex: '0' }, dot, label, elapsed, failure, icon('chevron')),
+      h('summary', { tabindex: '0' }, dot, h('span.chat-process-icon', icon('layers')), activity, label, elapsed, failure, icon('chevron')),
       procBody);
+    proc._procSummary = activity;
     proc._procLabel = label;
     proc._procElapsed = elapsed;
     proc._procFailure = failure;
@@ -2405,6 +2576,7 @@ export class AgentChat {
     const procBody = node._procBody || node.querySelector?.('.chat-process-body');
     if (!procBody) return false;
     const state = processState(it.children);
+    if (node._procSummary.title !== state.summary) node._procSummary.title = state.summary;
     node._procToolRunning = state.running;
     node._procLive = !!it.live;
     node._procIsLast = !!it.isLast;
@@ -2421,11 +2593,13 @@ export class AgentChat {
           if (value !== '计时中') elapsed = value;
         } else if (validProcessTime(it.endedAt)) {
           const start = Date.parse(it.startedAt), end = Date.parse(it.endedAt);
-          if (end >= start) elapsed = chatElapsed(it.startedAt, end);
+          if (end - start >= 1000) elapsed = chatElapsed(it.startedAt, end);
         }
       }
       const text = node._procRunning ? '进行中' : elapsed ? `已工作 ${elapsed}` : '工作过程';
       const elapsedText = node._procRunning ? elapsed : '';
+      const summary = stepSummary(state, node._procRunning, elapsed);
+      if (node._procSummary.textContent !== summary) node._procSummary.textContent = summary;
       if (label.textContent !== text) label.textContent = text;
       if (elapsedNode.textContent !== elapsedText) elapsedNode.textContent = elapsedText;
     };
@@ -2450,9 +2624,9 @@ export class AgentChat {
     node._procSetLive(!!it.live);
     node._procSetTurnRunning(it.running);
     updateLabel();
-    const failureText = state.failed ? '失败' : '';
+    const failureText = state.failed > 1 ? `${state.failed} 项失败` : state.failed ? '失败' : '';
     if (failure.textContent !== failureText) failure.textContent = failureText;
-    const failedStr = String(state.failed);
+    const failedStr = String(state.failed > 0);
     if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
     this.syncNodes(procBody, it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
       if (child.type === 'message') {
@@ -2475,6 +2649,10 @@ export class AgentChat {
     const userNotice = isUserNotice(it);
     if (!!node?._userNotice !== userNotice) return false;
     it = chatMessageModel(it);
+    if (it.phase !== node.dataset.phase) {
+      if (it.phase) node.dataset.phase = it.phase;
+      else delete node.dataset.phase;
+    }
     if (!(node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source)) return false;
     if (userNotice) {
       const failed = String(!!it.failed);
@@ -2609,6 +2787,7 @@ export class AgentChat {
             if (el?.tagName === 'DETAILS' && el.open) this.programmaticToggle?.set(el, true);
           }
         }
+        if (node.expandPrompt) this.promptObserver.unobserve(node._msgBody);
         node.replaceWith(fresh);
         fresh.chatRestoreFocus?.();
       } else parent.append(fresh);
@@ -2618,7 +2797,10 @@ export class AgentChat {
     }
     if (existing.size) {
       sameOrder = false;
-      for (const el of existing.values()) el.remove();
+      for (const el of existing.values()) {
+        if (el.expandPrompt) this.promptObserver.unobserve(el._msgBody);
+        el.remove();
+      }
     }
     if (!sameOrder) {
       for (let i = 0; i < ordered.length; i++) {
@@ -2647,6 +2829,35 @@ export class AgentChat {
       if (Object.hasOwn(b, k) && b[k] !== undefined) countB++;
     }
     return countA === countB;
+  }
+  // Observe the natural text height, not the clipped box. Reflow, font
+  // changes and narrow splits can all change whether there is more to read.
+  foldPrompt(article, content, body) {
+    this.promptObserver ??= new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) {
+        if (!contentRect.width) continue;
+        const limit = 12 * parseFloat(getComputedStyle(target).lineHeight);
+        target.parentElement.nextElementSibling.hidden = contentRect.height <= limit + 1;
+      }
+    });
+    const clip = h('div.chat-prompt-clip', body);
+    const toggle = h('button.chat-prompt-more', { type: 'button' });
+    const expand = (open) => {
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.textContent = open ? '收起全文' : '展开全文';
+    };
+    article.expandPrompt = () => expand(true);
+    toggle.addEventListener('click', () => {
+      this.markUserScrollIntent({ away: true });
+      const open = toggle.getAttribute('aria-expanded') !== 'true';
+      expand(open);
+      if (!open) content.scrollIntoView({ block: 'nearest' });
+      this.reconcileDisclosureToggle();
+    });
+    clip.addEventListener('focusin', article.expandPrompt);
+    expand(false);
+    content.append(clip, toggle);
+    this.promptObserver.observe(body);
   }
   itemNode(it, previous) {
     const userNotice = isUserNotice(it);
@@ -2694,13 +2905,13 @@ export class AgentChat {
         type: 'button', title: '复制消息', 'aria-label': '复制消息',
         onclick: () => Promise.resolve(copyText(article._msgText ?? it.text, '已复制消息')).then((ok) => { if (ok !== false) flashCopyButton(copyBtn); }),
       }, icon('copy', 'copy-glyph'), icon('check', 'copied-glyph'));
-      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
+      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, icon('quote'));
       const actions = h('div.chat-message-actions', copyBtn, quote);
       const parts = isUser
         ? [...(imagesBar ? [imagesBar] : []), content, actions]
         : [content, ...(imagesBar ? [imagesBar] : []), actions];
       const article = h('article.sv-msg.chat-message', {
-        dataset: { role: it.role, ...(userNotice ? { notice: 'user', failed: String(!!it.failed) } : {}), ...(it.offset !== undefined && it.offset !== null ? { offset: String(it.offset) } : {}) },
+        dataset: { role: it.role, ...(it.phase ? { phase: it.phase } : {}), ...(userNotice ? { notice: 'user', failed: String(!!it.failed) } : {}), ...(it.offset !== undefined && it.offset !== null ? { offset: String(it.offset) } : {}) },
         'aria-label': isUser ? '你的消息' : userNotice ? `${speaker} 的通知` : `${speaker} 的消息`,
       }, ...parts);
       if (userNotice) {
@@ -2715,6 +2926,7 @@ export class AgentChat {
       article._msgSource = this.source;
       article._msgGallery = gallery;
       article._msgBody = body;
+      if (isUser && (displayText.length > 160 || countNewlines(displayText) >= 10)) this.foldPrompt(article, content, body);
       article._msgActions = actions;
       article._msgImagesBar = imagesBar;
       if (!isUser) {
@@ -2737,6 +2949,11 @@ export class AgentChat {
     const failed = !!it.failed;
     const dataset = { event: name, failed: String(failed) };
     const chatIds = Array.isArray(it.mergedIds) && it.mergedIds.length ? it.mergedIds : [it.id];
+    if (name === 'persona_relay') {
+      const node = renderPersonaRelay(it.text, dataset);
+      node._chatIds = chatIds;
+      return node;
+    }
     if (name === 'compact') {
       const label = it.text || '已压缩上下文';
       const summaryText = typeof it.summary === 'string' ? it.summary.trim() : '';
@@ -3279,6 +3496,7 @@ export class AgentChat {
       if (this.receipts.open) this.receipts.open = false;
       if (this.receipts.dataset && this.receipts.dataset.failed !== 'false') this.receipts.dataset.failed = 'false';
       if (this.receipts.dataset && this.receipts.dataset.warn !== 'false') this.receipts.dataset.warn = 'false';
+      this.receiptPreview.textContent = '';
       this.receiptStatus.textContent = '正在发送…';
       this.receiptCount.textContent = '0 条发送记录';
       this.failedReceipts = new Set();
@@ -3301,7 +3519,9 @@ export class AgentChat {
       ? this.pending.filter((it) => !((it.kind === 'queued' || it.kind === 'pasted') && !it.failed && !it.unknown && it.queueItemId && liveQueueIds.has(it.queueItemId)))
       : this.pending;
     const canRetryRow = (it) => !this.isDead() && !this.input?.disabled && this.canRetry(it);
-    const key = JSON.stringify(visible.map((it) => [it, canRetryRow(it), this.canCopyDraft(it)]));
+    const last = visible.at(-1);
+    const own = visible.length === 1 && this.canRetry(last) && (last.context.source || '') === (this.source || '');
+    const key = JSON.stringify([own, visible.map((it) => [it, canRetryRow(it), this.canCopyDraft(it)])]);
     if (key === this.pendingKey) return;
     this.pendingKey = key;
     this.receipts.hidden = !visible.length;
@@ -3309,7 +3529,10 @@ export class AgentChat {
     const failed = visible.filter((it) => it.failed);
     const warnOnly = visible.filter((it) => !it.failed && (it.unknown || it.kind === 'pasted'));
     const attention = [...failed, ...warnOnly];
-    const last = visible.at(-1);
+    // Reuse the receipt while the CLI is still writing this message.
+    // It stays outside the transcript so search, reply links and scroll anchors
+    // only address native records.
+    this.receiptPreview.textContent = own && !attention.length ? outgoingPreview(last) : '';
     if (this.receipts.dataset) {
       this.receipts.dataset.failed = String(!!failed.length);
       this.receipts.dataset.warn = String(!failed.length && !!warnOnly.length);
@@ -3334,8 +3557,7 @@ export class AgentChat {
         || (it.note && it.status && !it.status.includes(it.note) ? `${it.status}（${it.note}）` : it.status)
         || '正在发送…';
       const imgCount = Array.isArray(it.images) ? it.images.length : 0;
-      const imgFallback = imgCount > 1 ? `[${imgCount} 张图片]` : imgCount === 1 ? '[图片]' : '';
-      const summaryText = (it.text || '').replace(/\s+/g, ' ').trim().slice(0, 100) || imgFallback;
+      const summaryText = outgoingPreview(it);
       const preText = it.text || (imgCount ? it.images.join('\n') : '');
       return h('div.chat-pending-item', { dataset: { attempt: it.id, failed: String(!!it.failed), warn: String(warn) } },
         h('details.chat-receipt-message', h('summary', summaryText), h('pre', preText)),
@@ -3549,17 +3771,32 @@ export class AgentChat {
       && owner && !owner.run && card.engine === identity.engine && card.session.engine === identity.engine
       && card.session.id === identity.session && this.source && card.session.source === this.source
       && ['engine', 'session', 'pid', 'start', 'started'].every(key => owner[key] === identity[key]);
-    const observed = (launch && card.id === identity.session || manual) ? card?.usage?.model : '';
+    const bound = launch && card.id === identity.session || manual;
+    const observed = bound ? card?.usage?.model : '';
+    const effort = bound ? card.effort || '' : '';
     const selected = (launch || launchUnbound) ? card?.modelSelection : '';
     const disabled = !!this.modelSwitching && !this.modelSwitching.dialog;
     if (this.modelBtn.disabled !== disabled) this.modelBtn.disabled = disabled;
-    const modelKey = `${observed || ''}\0${selected || ''}`;
+    const permission = (bound || launchUnbound) && card.permission || '';
+    const modelKey = `${observed || ''}\0${selected || ''}\0${effort}\0${permission}`;
     if (this.lastModelKey === modelKey) return;
     this.lastModelKey = modelKey;
-    const label = `模型：${observed || 'CLI 尚未报告'}${selected && selected !== observed ? ` · 启动选择 ${selected}` : ''}`;
-    if (this.modelLabel) this.modelLabel.textContent = label;
-    else this.modelBtn.textContent = label;
-    this.modelBtn.title = `CLI 最近报告的模型${observed ? '：' + observed : '尚未读取到'}${selected ? `；启动选择：${selected}` : ''}；点击选择后续请求的模型`;
+    const model = observed || (selected ? `预选 ${selected}` : '选择模型');
+    (this.modelLabel || this.modelBtn).textContent = model;
+    if (this.effortBtn) {
+      this.effortBtn.hidden = !effort;
+      this.effortLabel.textContent = EFFORT_LABELS[effort] || effort;
+      this.effortBtn.title = `当前推理强度 · ${effort}`;
+      this.effortBtn.setAttribute('aria-label', `推理强度 · ${this.effortLabel.textContent}`);
+      const access = permission && permissionMark(card, true);
+      this.access.hidden = !access;
+      this.accessLabel.textContent = access?.text || '';
+      this.access.title = access?.title || '';
+      this.access.setAttribute('aria-label', access ? `启动权限 · ${access.text}` : '启动权限');
+      this.access.dataset.level = permission;
+    }
+    const report = observed ? `最近使用 ${observed}` : 'CLI 尚未报告当前模型';
+    this.modelBtn.title = [report, effort && `推理强度 ${effort}`, selected && `启动选择 ${selected}`, '切换后续请求的模型'].filter(Boolean).join(' · ');
     this.modelBtn.setAttribute('aria-label', this.modelBtn.title);
   }
   async changeModel(retry = null, opts = null) {
@@ -3627,7 +3864,7 @@ export class AgentChat {
       return this.send(when);
     }
     const hasLiveQueueOrHeld = (card?.queued || 0) > 0
-      || !!(this.queueView && ((this.queueView.items || []).some((it) => !queueItemActions(it).readonly) || this.queueView.hold));
+      || !!(this.queueView && ((this.queueView.items || []).some((it) => !queuedActions(it).readonly) || this.queueView.hold));
     if (state === 'error' || hasLiveQueueOrHeld) return this.send('now');
     return this.send('auto');
   }
@@ -3952,7 +4189,8 @@ export class AgentChat {
   renderBackgroundStatus(card = this.currentCard()) {
     if (!this.bgStatus || typeof backgroundActivitySummary !== 'function') return;
     const dead = this.isDead() || !!this.p?.exited;
-    const summary = dead ? null : backgroundActivitySummary(card);
+    this.delegations?.sync(card);
+    const summary = dead ? null : backgroundActivitySummary(card, !!this.delegations && !!this.p.agent?.run);
     const run = this.p?.agent?.run || '';
     let actionKind = '';
     let actionLabel = '';
@@ -4048,6 +4286,7 @@ export class AgentChat {
   }
   renderRun(card) {
     this.renderBackgroundStatus?.(card);
+    this.delegations?.tick();
     const working = card?.state === 'working';
     const compacting = !!card?.compacting;
     const busy = working || compacting;
@@ -4065,18 +4304,24 @@ export class AgentChat {
     }
     const restore = !busy && (this.stopFocus || (typeof this.holdControlFocus === 'function' ? this.holdControlFocus(this.stopBtn) : null));
     if (!busy) {
-      this.stopRunTick?.();
+      this.syncRunTick?.(!!this.delegations?.timing);
       if (!this.runStatus.hidden) this.runStatus.hidden = true;
+      this.syncStopControl();
       if (this.sendBtn.title !== '发送消息 · Enter') this.sendBtn.title = '发送消息 · Enter';
       this.stopFocus = null; restore?.(this.input); return;
     }
-    this.runStatus.hidden = false;
+    if (this.runStatus.hidden) {
+      this.runStatus.hidden = false;
+      this.syncStopControl();
+    }
     const unmanaged = !this.p?.agent?.run && !this.identity?.run;
-    this.sendBtn.title = unmanaged
+    const title = unmanaged
       ? '手动启动的 CLI 不支持排队；仅在终端停在空输入框时直接写入，否则发送会被拒绝'
       : '发送消息 · 运行时由现有投递规则处理';
+    if (this.sendBtn.title !== title) this.sendBtn.title = title;
     const proj = this.projection();
     if (compacting) {
+      if (this.runTime) this.runTime.textContent = '';
       const since = card.compactingAt || '';
       const elapsed = since ? chatElapsed(since) : '';
       this.runText.textContent = elapsed && elapsed !== '计时中'
@@ -4105,7 +4350,12 @@ export class AgentChat {
       }
       proj.activeToolLabel = label;
     }
-    this.runText.textContent = `正在运行 · 已用时 ${chatElapsed(card.stateStartedAt || proj.lastUser?.at || card.stateAt)} · ${proj.activeToolLabel || '正在回复'}`;
+    const action = (this.mode !== 'history' && proj.activeToolLabel) || card.activity || (this.sessionMode ? '正在工作…' : '正在回复');
+    if (this.runText.textContent !== action) this.runText.textContent = action;
+    if (this.runTime) {
+      const time = chatElapsed(card.stateStartedAt || proj.lastUser?.at || card.stateAt);
+      if (this.runTime.textContent !== time) this.runTime.textContent = time;
+    }
     this.syncRunTick?.(true);
   }
   stopRunTick() {
@@ -4134,6 +4384,7 @@ export class AgentChat {
     if ((!this.identity && !targetRun) || this.stopBtn.disabled) return;
     const context = this.sessionContext();
     this.stopBtn.disabled = true;
+    if (this.stopAction) this.stopAction.disabled = true;
     try {
       const res = targetRun ? await this.api.interruptAgent(targetRun) : await this.api.interruptTerminal(this.p.id, context.identity);
       if (!this.sameSession(context)) return;
@@ -4141,7 +4392,12 @@ export class AgentChat {
       bus.emit('agents-changed');
     } catch (e) {
       if (this.sameSession(context)) { this.stopFocus?.(); this.stopFocus = null; this.notice.textContent = `打断失败：${e.message}`; }
-    } finally { if (this.sameSession(context)) this.stopBtn.disabled = false; }
+    } finally {
+      if (this.sameSession(context)) {
+        this.stopBtn.disabled = false;
+        if (this.stopAction) this.stopAction.disabled = false;
+      }
+    }
   }
   cancelQueueRead() {
     this.queueController?.abort();
@@ -4281,8 +4537,9 @@ export class AgentChat {
     const run = this.p?.agent?.run || '';
     const items = Array.isArray(v?.items) ? v.items : [];
     const later = Array.isArray(v?.later) ? v.later : [];
-    const pendingItems = items.filter((it) => !queueItemActions(it).readonly);
-    const unknownItems = items.filter((it) => isQueueItemUnknown(it));
+    const pendingItems = items.filter((it) => !queuedActions(it).readonly);
+    const sendable = pendingItems.filter((it) => !queuedActions(it).detached).length;
+    const unknownItems = items.filter(isQueueItemUnknown);
     if (!run || !v || (!pendingItems.length && !later.length && !unknownItems.length)) {
       if (!this.queuePanel.hidden) this.queuePanel.hidden = true;
       if (this.queueRenderKey !== '') {
@@ -4296,22 +4553,24 @@ export class AgentChat {
       : (v.state === 'waiting' ? 'Agent 正在等你回答，请先回答或改为排队' : '');
     const unknownBlocked = unknownItems.length ? '有接收结果未知的记录，请查看原会话；不会再次发送' : '';
     const blocked = waitingBlocked || unknownBlocked;
-    const totalPending = pendingItems.length + later.length;
-    const reason = v.hold || v.notice || (pendingItems.length ? '待本轮完成后按顺序送达' : '');
+    const totalPending = sendable + later.length;
+    const saved = pendingItems.length - sendable;
+    const reason = v.hold || v.notice || (sendable ? '待本轮完成后按顺序送达' : '');
     const key = JSON.stringify({
       run, state: v.state || '', ended: !!v.ended, hold: v.hold || '', notice: v.notice || '',
       blocked, acting: !!this.queueActing, expanded: !!this.queueExpanded,
       hasDetail: typeof chatQueueActions?.openQueue === 'function',
       canResume: typeof chatQueueActions?.resumeRun === 'function',
-      pending: pendingItems.map((it) => [it.id, it.text, it.images?.length || 0, it.source, !!it.parked, !!it.pasted]),
+      pending: pendingItems.map((it) => [it.id, it.text, it.images?.length || 0, it.source, !!it.parked, !!it.pasted, !!it.target]),
       later: later.map((it) => [it.id, it.text, it.images?.length || 0, it.not_before, it.source]),
       unknown: unknownItems.map((it) => [it.id, it.text, it.images?.length || 0, !!it.native, it.native?.state || '', it.deliveryUnknown || '']),
     });
     if (key === this.queueRenderKey && !this.queuePanel.hidden) return;
     this.queueRenderKey = key;
-    const summaryText = totalPending > 0 ? `排队 ${totalPending} 条` : `接收状态未知 ${unknownItems.length} 条`;
+    const summaryText = [totalPending && `排队 ${totalPending} 条`, saved && `原会话 ${saved} 条`,
+      unknownItems.length && `接收状态未知 ${unknownItems.length} 条`].filter(Boolean).join(' · ');
     const headActs = h('div.chat-queue-head-acts',
-      v.ended && (pendingItems.length > 0 || later.length > 0) ? h('button.btn.sm.primary.chat-queue-resume', {
+      v.ended && totalPending > 0 ? h('button.btn.sm.primary.chat-queue-resume', {
         type: 'button',
         onclick: () => this.resumeOrRestart(),
       }, '续接并送达') : null,
@@ -4319,7 +4578,7 @@ export class AgentChat {
         type: 'button',
         onclick: () => this.setActive(false, true),
       }, '去终端查看') : null,
-      pendingItems.length > 1 && !v.ended ? h('button.btn.sm.chat-queue-flush', {
+      sendable > 1 && !v.ended ? h('button.btn.sm.chat-queue-flush', {
         type: 'button',
         disabled: !!blocked || !!this.queueActing,
         title: blocked || '按顺序立即发送全部排队消息',
@@ -4333,11 +4592,6 @@ export class AgentChat {
       h('span.chat-queue-title', summaryText),
       headActs);
     const holdBar = reason ? h('div.chat-queue-hold', { role: 'status' }, reason) : null;
-    const imageFallback = (it) => (it?.images?.length > 1 ? `[${it.images.length} 张图片]` : it?.images?.length === 1 ? '[图片]' : '');
-    const previewOf = (it) => {
-      const p = typeof preview === 'function' ? preview(it?.text, 120) : String(it?.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-      return p || imageFallback(it);
-    };
     const srcOf = (source) => (typeof sourceLabel === 'function' ? sourceLabel(source) : source || '');
     const rowModels = [
       ...pendingItems.map((it) => ({ kind: 'pending', it })),
@@ -4348,19 +4602,19 @@ export class AgentChat {
     const shownModels = folded ? rowModels.slice(0, 3) : rowModels;
     const rows = shownModels.map(({ kind, it }) => {
       if (kind === 'pending') {
-        const act = queueItemActions(it);
+        const act = queuedActions(it);
         const badges = [];
-        if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', '会话已清空'));
-        if (it.pasted) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
+        if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', act.detached ? act.mark : '会话已清空'));
+        if (it.pasted && !act.detached) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
         if (it.images?.length) badges.push(h('span.chat-queue-badge', `附图 ${it.images.length} 张`));
         const src = it.source ? srcOf(it.source) : '';
         if (src) badges.push(h('span.chat-queue-src', src));
         return h('div.chat-queue-row', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+            h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
             badges.length ? h('div.chat-queue-meta', ...badges) : null),
           h('div.chat-queue-row-acts',
-            h('button.btn.sm.chat-queue-send-now', {
+            act.detached ? null : h('button.btn.sm.chat-queue-send-now', {
               type: 'button',
               disabled: !!blocked || !!v.ended || !!this.queueActing,
               title: blocked || (v.ended ? 'Agent 已退出' : act.sendTitle),
@@ -4376,7 +4630,7 @@ export class AgentChat {
         const whenLabel = typeof laterText === 'function' ? laterText(it.not_before) : '定时发送';
         return h('div.chat-queue-row.is-later', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+            h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
             h('div.chat-queue-meta', h('span.chat-queue-badge', whenLabel), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []), it.source ? h('span.chat-queue-src', srcOf(it.source)) : null)),
           h('div.chat-queue-row-acts',
             h('button.btn.sm.chat-queue-withdraw', {
@@ -4387,7 +4641,7 @@ export class AgentChat {
       }
       return h('div.chat-queue-row.is-unknown', { dataset: { id: it.id } },
         h('div.chat-queue-main',
-          h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+          h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
           h('div.chat-queue-meta', h('span.chat-queue-badge.is-warn', it.native ? '接收结果未知' : '终端接收结果未知'), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []))),
         h('div.chat-queue-row-acts',
           typeof chatQueueActions?.openQueue === 'function' ? h('button.btn.sm.chat-queue-detail', {
@@ -5614,6 +5868,11 @@ export class AgentChat {
         dataset: { effort: opt.id },
         onclick: () => {
           this.closeEffortPopover(false);
+          if (this.input.value || this.attachments.length) {
+            this.notice.textContent = '草稿已保留，发送后再切换推理强度。';
+            this.focus();
+            return;
+          }
           this.input.value = `/effort ${opt.id}`;
           this.updateComposer();
           void this.send('auto');
@@ -5715,6 +5974,7 @@ export class AgentChat {
       row('引擎 / 配置', `${this.agentLabel}${card?.profile ? ` · ${card.profile}` : ''}`),
       row('模型', modelText),
       row('推理强度', card?.effort || '未报告'),
+      ...(this.access && !this.access.hidden ? [row('启动权限', this.accessLabel.textContent)] : []),
       row('会话 ID', h('code.chat-inline-code', sessionId), copySessionBtn),
       row('工作目录', cwd),
       row('上下文占用', ctxText),
@@ -5780,6 +6040,8 @@ export class AgentChat {
     this.pruneAttachmentPreviews(true);
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();
+    this.promptObserver?.disconnect();
+    this.delegations?.dispose();
     this.navigation.dispose();
     this.rail?.dispose?.();
     this.selectionBar?.dispose?.();

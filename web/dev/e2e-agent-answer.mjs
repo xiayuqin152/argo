@@ -345,8 +345,10 @@ async function runEngine(pw, engine) {
       await until(() => ev(`__loom.app.agents.get(${JSON.stringify(a.run)})?.engine`), `${name} 卡片到页面`);
     }
 
+    const caps = (await api('GET', '/api/health')).capabilities || [];
+    const hasExtensions = caps.includes('ext');
     // FT80-02 needs the checkout's Codebase repository from the sidebar badge.
-    await until(() => ev(`import('/js/ext/mr.js').then((m) => m.codebaseRoots().some((r) => r.repo === 'ad/acme'))`), '侧栏徽标读到 Codebase 仓库');
+    if (hasExtensions) await until(() => ev(`import('/js/ext/mr.js').then((m) => m.codebaseRoots().some((r) => r.repo === 'ad/acme'))`), '侧栏徽标读到 Codebase 仓库');
     // 1. Pane menu → layer. The first DOM state of the dialog is recorded.
     await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await ev(`(() => { window.__first = null; new MutationObserver((ms, o) => { const d = document.querySelector('.answer-dialog'); if (!d) return; o.disconnect();
@@ -375,12 +377,16 @@ async function runEngine(pw, engine) {
     ok(view.tables === 1, '回答里的表格在本轮回答层里也带复制按钮（FT41-01）');
     // FT80-02: the bare !1651 is completed with the checkout's repository and opens the MR menu.
     const mrLinks = await ev(`[...document.querySelectorAll('.answer-dialog .answer-link')].map((a) => [a.textContent, a.title])`);
-    ok(JSON.stringify(mrLinks) === JSON.stringify([['!1651', '查看 MR ad/acme!1651']]), `回答里的「!1651」按仓库补全成链接（${JSON.stringify(mrLinks)}）`);
-    await page.locator('.answer-dialog .answer-link').first().click();
-    const mrMenu = await until(() => ev(`(() => { const m = document.querySelector('.menu'); return m && { header: m.querySelector('.mh')?.textContent, first: m.querySelector('[role^="menuitem"] .lbl')?.textContent }; })()`), 'MR 菜单');
-    ok(mrMenu.header === 'ad/acme!1651' && mrMenu.first === '在 Argo 查看 MR !1651', `点开是现有 MR 菜单（${JSON.stringify(mrMenu)}）`);
-    await page.keyboard.press('Escape');
-    await until(() => ev(`!document.querySelector('.menu') && !!document.querySelector('.answer-dialog')`), 'Esc 只关菜单');
+    if (hasExtensions) {
+      ok(JSON.stringify(mrLinks) === JSON.stringify([['!1651', '查看 MR ad/acme!1651']]), `回答里的「!1651」按仓库补全成链接（${JSON.stringify(mrLinks)}）`);
+      await page.locator('.answer-dialog .answer-link').first().click();
+      const mrMenu = await until(() => ev(`(() => { const m = document.querySelector('.menu'); return m && { header: m.querySelector('.mh')?.textContent, first: m.querySelector('[role^="menuitem"] .lbl')?.textContent }; })()`), 'MR 菜单');
+      ok(mrMenu.header === 'ad/acme!1651' && mrMenu.first === '在 Argo 查看 MR !1651', `点开是现有 MR 菜单（${JSON.stringify(mrMenu)}）`);
+      await page.keyboard.press('Escape');
+      await until(() => ev(`!document.querySelector('.menu') && !!document.querySelector('.answer-dialog')`), 'Esc 只关菜单');
+    } else {
+      ok(!mrLinks.length && await ev(`document.querySelector('.answer-body').textContent.includes('!1651')`), '未加载代码托管扩展时，MR 编号保留原文');
+    }
     await shot('answer-layer');
 
     // 2. 复制 Markdown inside the layer: the native text, byte for byte.
@@ -494,108 +500,120 @@ async function runEngine(pw, engine) {
     await page.keyboard.press('Escape');
     await until(() => ev(`!document.querySelector('.answer-dialog')`), '关闭表格层');
 
-    // 7. FT40-01/02: the session pane's 「实例上执行的命令…」 lists the calls,
-    // groups the repeated one, compares it with the run before, masks the credential.
-    await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(claude.run)})`);
-    await until(() => ev(`[...document.querySelectorAll('.ic-open')].some((b) => b.offsetParent)`), '会话页里的「实例上执行的命令…」');
-    await page.locator('.ic-open:visible').first().click();
-    await until(() => ev(`!!document.querySelector('.ic-dialog .ic-run')`), '实例命令层');
-    const ic = await ev(`(() => { const d = document.querySelector('.ic-dialog');
-      return { title: d.querySelector('h2').textContent, text: d.textContent, groups: [...d.querySelectorAll('.ic-group-head')].map((g) => g.textContent),
-        runs: d.querySelectorAll('.ic-run').length, on: d.querySelector('.ic-run.on')?.textContent, out: d.querySelector('.ic-text')?.textContent,
-        note: d.querySelector('.ic-note')?.textContent || '', bad: [...d.querySelectorAll('.ic-run.bad .ic-state')].map((x) => x.textContent) }; })()`);
-    ok(ic.title.includes('（5）') && ic.runs === 5, `五次调用都在：${ic.title}`);
-    ok(ic.groups.length === 1 && /重复 2 次 · 首次 .+ · 最近 /.test(ic.groups[0]) && ic.groups[0].includes('tail -n 3'), `同一条命令归成一组：${ic.groups[0]}`);
-    ok(ic.on.includes('+1 行') && ic.out === 'style_id=1 a\nstyle_id=2 b\nstyle_id=7 新出现\n', '默认选中最近一次：解转义后的输出，标「+1 行」');
-    ok(ic.bad.includes('命令超时'), '失败码显示中文（命令超时）');
-    ok(!ic.text.includes('SECRETVALUE42') && ic.note.includes('已隐去 1 条'), '命令里的 token 在 Argo 里就被隐去，层上写明');
-    await page.getByRole('button', { name: '对比上次' }).click();
-    ok(await ev(`[...document.querySelectorAll('.ic-dialog .ic-line.new')].map((l) => l.textContent).join('|')`) === 'style_id=7 新出现', '对比上次：只高亮新增的那一行');
-    await page.getByRole('button', { name: '输出', exact: true }).click();
-    await page.locator('.ic-dialog .ic-filter').fill('STYLE_ID=2');
-    ok(await ev(`document.querySelector('.ic-dialog .ic-text').textContent`) === 'style_id=2 b', '过滤输出（不区分大小写）');
-    await shot('instance-commands');
-    await page.keyboard.press('Escape');
-    await until(() => ev(`!document.querySelector('.ic-dialog')`), '关闭实例命令层');
+    if (hasExtensions) {
+      // 7. FT40-01/02: the session pane's 「实例上执行的命令…」 lists the calls,
+      // groups the repeated one, compares it with the run before, masks the credential.
+      await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(claude.run)})`);
+      await until(() => ev(`[...document.querySelectorAll('.ic-open')].some((b) => b.offsetParent)`), '会话页里的「实例上执行的命令…」');
+      await page.locator('.ic-open:visible').first().click();
+      await until(() => ev(`!!document.querySelector('.ic-dialog .ic-run')`), '实例命令层');
+      const ic = await ev(`(() => { const d = document.querySelector('.ic-dialog');
+        return { title: d.querySelector('h2').textContent, text: d.textContent, groups: [...d.querySelectorAll('.ic-group-head')].map((g) => g.textContent),
+          runs: d.querySelectorAll('.ic-run').length, on: d.querySelector('.ic-run.on')?.textContent, out: d.querySelector('.ic-text')?.textContent,
+          note: d.querySelector('.ic-note')?.textContent || '', bad: [...d.querySelectorAll('.ic-run.bad .ic-state')].map((x) => x.textContent) }; })()`);
+      ok(ic.title.includes('（5）') && ic.runs === 5, `五次调用都在：${ic.title}`);
+      ok(ic.groups.length === 1 && /重复 2 次 · 首次 .+ · 最近 /.test(ic.groups[0]) && ic.groups[0].includes('tail -n 3'), `同一条命令归成一组：${ic.groups[0]}`);
+      ok(ic.on.includes('+1 行') && ic.out === 'style_id=1 a\nstyle_id=2 b\nstyle_id=7 新出现\n', '默认选中最近一次：解转义后的输出，标「+1 行」');
+      ok(ic.bad.includes('命令超时'), '失败码显示中文（命令超时）');
+      ok(!ic.text.includes('SECRETVALUE42') && ic.note.includes('已隐去 1 条'), '命令里的 token 在 Argo 里就被隐去，层上写明');
+      await page.getByRole('button', { name: '对比上次' }).click();
+      ok(await ev(`[...document.querySelectorAll('.ic-dialog .ic-line.new')].map((l) => l.textContent).join('|')`) === 'style_id=7 新出现', '对比上次：只高亮新增的那一行');
+      await page.getByRole('button', { name: '输出', exact: true }).click();
+      await page.locator('.ic-dialog .ic-filter').fill('STYLE_ID=2');
+      ok(await ev(`document.querySelector('.ic-dialog .ic-text').textContent`) === 'style_id=2 b', '过滤输出（不区分大小写）');
+      await shot('instance-commands');
+      await page.keyboard.press('Escape');
+      await until(() => ev(`!document.querySelector('.ic-dialog')`), '关闭实例命令层');
 
-    // 7b. FT40-03: a job id on a `gpcp sdp` terminal line is a link; its menu
-    // lists that job's calls of the workspace's Agents by time, each with its
-    // Agent. FT40-04: a row copies its Bash command verbatim and puts it into
-    // a new shell terminal without running it (bash: bracketed paste).
-    await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
-    fs.rmSync(path.join(HOME, 'ran-mark'), { force: true });
-    await ev(`new Promise((r) => __loom.term.paneOf(${JSON.stringify(claude.id)}).term.write('\\r\\n$ extcli gpcp sdp command execute --job-id 1605069 --command uptime\\r\\n', r))`);
-    await until(() => ev(`(async () => { const p = __loom.term.paneOf(${JSON.stringify(claude.id)}), b = p.term.buffer.active, all = [];
-      for (let y = 1; y <= b.length; y++) await new Promise((r) => p.provideLinks(y, (x) => { all.push(...(x || [])); r(); }));
-      window.__job = all.find((l) => l.text === '1605069'); return !!window.__job; })()`), '--job-id 1605069 是链接');
-    await ev(`window.__job.activate(new MouseEvent('click', { clientX: 300, clientY: 300 }))`);
-    await page.getByRole('menuitem', { name: '看这个诊断任务的命令记录' }).click();
-    await until(() => ev(`!!document.querySelector('.ic-dialog .ic-run')`), '诊断任务的命令记录层');
-    const job = await ev(`(() => { const d = document.querySelector('.ic-dialog');
-      return { title: d.querySelector('h2').textContent, agents: [...d.querySelectorAll('.ic-run .ic-agent')].map((x) => x.textContent),
-        cmds: [...d.querySelectorAll('.ic-run .ic-cmd')].map((x) => x.textContent), note: d.querySelector('.ic-note')?.textContent || '',
-        on: d.querySelector('.ic-run.on .ic-cmd')?.textContent }; })()`);
-    const agentName = await ev(`__loom.app.agents.get(${JSON.stringify(claude.run)}).title`);
-    ok(job.title === '诊断任务 1605069 的命令记录（5）' && job.agents.length === 5 && job.agents.every((a) => a === agentName),
-      `这个工作区的调用都在，每行带 Agent 名「${agentName}」：${job.title}`);
-    ok(job.cmds[0].startsWith('grep -n "style id"') && job.cmds.at(-1).startsWith('tail -n 3') && job.on === job.cmds.at(-1), '按时间从早到晚排，默认选中最近一条');
-    // The Codex is counted, not listed.
-    ok(/读了这个工作区 1 个 Agent/.test(job.note) && /；1 个不是 Claude 的 Agent 没有读/.test(job.note), `写明读了哪些：${job.note}`);
-    await shot('job-commands');
-    await page.locator('.ic-dialog .ic-run').first().click({ button: 'right' });
-    await page.getByRole('menuitem', { name: '复制命令原文' }).click();
-    await until(async () => (await lastClip())?.text === MULTI && (await lastClip()).real, '复制命令原文');
-    ok((await lastClip()).real === 'ok', '「复制命令原文」是会话记录里的 input.command，一字不改（多行、嵌套引号）');
-    await page.locator('.ic-dialog .ic-run').first().click({ button: 'right' });
-    await page.getByRole('menuitem', { name: '放进新终端（不执行）' }).click();
-    await until(() => ev(`!document.querySelector('.ic-dialog')`), '放进新终端时关掉记录层');
-    await until(() => ev(`document.querySelector('.toasts')?.textContent.includes('已放进新终端，没有执行')`), '命令已放进新终端', 15000);
-    const fresh = await until(() => ev(`(() => { const p = __loom.term.focusedPane(); const b = p.term.buffer.active, lines = [];
-      for (let y = 0; y < b.length; y++) lines.push(b.getLine(y).translateToString(true));
-      const text = lines.join('\\n');
-      return text.includes('head -1 /var/log/b.log') && text.includes('touch \"$HOME/ran-mark\"') ? { id: p.id, agent: !!p.agent, text } : null; })()`), '新终端收到整条命令的回显');
-    ok(fresh.id !== claude.id && !fresh.agent && fresh.text.includes('head -1 /var/log/b.log') && fresh.text.includes('touch "$HOME/ran-mark"'), '新开的 shell 终端里有整条命令（三行）');
-    await sleep(800);
-    ok(!fs.existsSync(path.join(HOME, 'ran-mark')), '没有按回车：命令一行都没执行');
-    await page.keyboard.press('Enter');
-    await until(() => fs.existsSync(path.join(HOME, 'ran-mark')), '用户自己按回车后命令执行');
-    ok(true, '用户按回车后整条命令才执行（第二行留下了标记文件）');
-    await shot('job-command-in-terminal');
-    // The shell can go away between the click and the write: nothing is
-    // written and the toast says so. The new bash waits in its rc file while
-    // the test removes that terminal.
-    const known = new Set((await api('GET', `/api/terminals?ws=${ws.id}`)).map((t) => t.id));
-    for (const rc of ['.bashrc', '.bash_profile']) fs.writeFileSync(path.join(HOME, rc), 'sleep 2\n');
-    await ev(`window.__job.activate(new MouseEvent('click', { clientX: 300, clientY: 300 }))`);
-    await page.getByRole('menuitem', { name: '看这个诊断任务的命令记录' }).click();
-    await until(() => ev(`!!document.querySelector('.ic-dialog .ic-run')`), '再次打开命令记录层');
-    await page.getByRole('button', { name: '放进新终端（不执行）' }).click();
-    const gone = await until(async () => (await api('GET', `/api/terminals?ws=${ws.id}`)).find((t) => !known.has(t.id) && !t.agent), '第二个新终端');
-    for (const rc of ['.bashrc', '.bash_profile']) fs.rmSync(path.join(HOME, rc));
-    await api('DELETE', `/api/terminals/${gone.id}`);
-    await until(() => ev(`document.querySelector('.toasts')?.textContent.includes('新终端已经关闭，命令没有写入')`), '终端在写入前关掉', 15000);
-    ok(true, '写入前新终端已关闭：不写入，提示「新终端已经关闭，命令没有写入」');
-    await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(codex.run)})`);
-    await sleep(500);
-    ok(await ev(`![...document.querySelectorAll('.ic-open')].some((b) => b.offsetParent)`), 'Codex Agent 的会话页没有这个入口（只读 Claude 记录）');
+      // 7b. FT40-03: a job id on a `gpcp sdp` terminal line is a link; its menu
+      // lists that job's calls of the workspace's Agents by time, each with its
+      // Agent. FT40-04: a row copies its Bash command verbatim and puts it into
+      // a new shell terminal without running it (bash: bracketed paste).
+      await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+      fs.rmSync(path.join(HOME, 'ran-mark'), { force: true });
+      await ev(`new Promise((r) => __loom.term.paneOf(${JSON.stringify(claude.id)}).term.write('\\r\\n$ extcli gpcp sdp command execute --job-id 1605069 --command uptime\\r\\n', r))`);
+      await until(() => ev(`(async () => { const p = __loom.term.paneOf(${JSON.stringify(claude.id)}), b = p.term.buffer.active, all = [];
+        for (let y = 1; y <= b.length; y++) await new Promise((r) => p.provideLinks(y, (x) => { all.push(...(x || [])); r(); }));
+        window.__job = all.find((l) => l.text === '1605069'); return !!window.__job; })()`), '--job-id 1605069 是链接');
+      await ev(`window.__job.activate(new MouseEvent('click', { clientX: 300, clientY: 300 }))`);
+      await page.getByRole('menuitem', { name: '看这个诊断任务的命令记录' }).click();
+      await until(() => ev(`!!document.querySelector('.ic-dialog .ic-run')`), '诊断任务的命令记录层');
+      const job = await ev(`(() => { const d = document.querySelector('.ic-dialog');
+        return { title: d.querySelector('h2').textContent, agents: [...d.querySelectorAll('.ic-run .ic-agent')].map((x) => x.textContent),
+          cmds: [...d.querySelectorAll('.ic-run .ic-cmd')].map((x) => x.textContent), note: d.querySelector('.ic-note')?.textContent || '',
+          on: d.querySelector('.ic-run.on .ic-cmd')?.textContent }; })()`);
+      const agentName = await ev(`__loom.app.agents.get(${JSON.stringify(claude.run)}).title`);
+      ok(job.title === '诊断任务 1605069 的命令记录（5）' && job.agents.length === 5 && job.agents.every((a) => a === agentName),
+        `这个工作区的调用都在，每行带 Agent 名「${agentName}」：${job.title}`);
+      ok(job.cmds[0].startsWith('grep -n "style id"') && job.cmds.at(-1).startsWith('tail -n 3') && job.on === job.cmds.at(-1), '按时间从早到晚排，默认选中最近一条');
+      // The Codex is counted, not listed.
+      ok(/读了这个工作区 1 个 Agent/.test(job.note) && /；1 个不是 Claude 的 Agent 没有读/.test(job.note), `写明读了哪些：${job.note}`);
+      await shot('job-commands');
+      await page.locator('.ic-dialog .ic-run').first().click({ button: 'right' });
+      await page.getByRole('menuitem', { name: '复制命令原文' }).click();
+      await until(async () => (await lastClip())?.text === MULTI && (await lastClip()).real, '复制命令原文');
+      ok((await lastClip()).real === 'ok', '「复制命令原文」是会话记录里的 input.command，一字不改（多行、嵌套引号）');
+      await page.locator('.ic-dialog .ic-run').first().click({ button: 'right' });
+      await page.getByRole('menuitem', { name: '放进新终端（不执行）' }).click();
+      await until(() => ev(`!document.querySelector('.ic-dialog')`), '放进新终端时关掉记录层');
+      await until(() => ev(`document.querySelector('.toasts')?.textContent.includes('已放进新终端，没有执行')`), '命令已放进新终端', 15000);
+      const fresh = await until(() => ev(`(() => { const p = __loom.term.focusedPane(); const b = p.term.buffer.active, lines = [];
+        for (let y = 0; y < b.length; y++) lines.push(b.getLine(y).translateToString(true));
+        const text = lines.join('\\n');
+        return text.includes('head -1 /var/log/b.log') && text.includes('touch \"$HOME/ran-mark\"') ? { id: p.id, agent: !!p.agent, text } : null; })()`), '新终端收到整条命令的回显');
+      ok(fresh.id !== claude.id && !fresh.agent && fresh.text.includes('head -1 /var/log/b.log') && fresh.text.includes('touch "$HOME/ran-mark"'), '新开的 shell 终端里有整条命令（三行）');
+      await sleep(800);
+      ok(!fs.existsSync(path.join(HOME, 'ran-mark')), '没有按回车：命令一行都没执行');
+      await page.keyboard.press('Enter');
+      await until(() => fs.existsSync(path.join(HOME, 'ran-mark')), '用户自己按回车后命令执行');
+      ok(true, '用户按回车后整条命令才执行（第二行留下了标记文件）');
+      await shot('job-command-in-terminal');
+      // The shell can go away between the click and the write: nothing is
+      // written and the toast says so. The new bash waits in its rc file while
+      // the test removes that terminal.
+      const known = new Set((await api('GET', `/api/terminals?ws=${ws.id}`)).map((t) => t.id));
+      for (const rc of ['.bashrc', '.bash_profile']) fs.writeFileSync(path.join(HOME, rc), 'sleep 2\n');
+      await ev(`window.__job.activate(new MouseEvent('click', { clientX: 300, clientY: 300 }))`);
+      await page.getByRole('menuitem', { name: '看这个诊断任务的命令记录' }).click();
+      await until(() => ev(`!!document.querySelector('.ic-dialog .ic-run')`), '再次打开命令记录层');
+      await page.getByRole('button', { name: '放进新终端（不执行）' }).click();
+      const gone = await until(async () => (await api('GET', `/api/terminals?ws=${ws.id}`)).find((t) => !known.has(t.id) && !t.agent), '第二个新终端');
+      for (const rc of ['.bashrc', '.bash_profile']) fs.rmSync(path.join(HOME, rc));
+      await api('DELETE', `/api/terminals/${gone.id}`);
+      await until(() => ev(`document.querySelector('.toasts')?.textContent.includes('新终端已经关闭，命令没有写入')`), '终端在写入前关掉', 15000);
+      ok(true, '写入前新终端已关闭：不写入，提示「新终端已经关闭，命令没有写入」');
+      await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(codex.run)})`);
+      await sleep(500);
+      ok(await ev(`![...document.querySelectorAll('.ic-open')].some((b) => b.offsetParent)`), 'Codex Agent 的会话页没有这个入口（只读 Claude 记录）');
+    } else {
+      await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(claude.run)})`);
+      await until(() => ev(`!!__loom.term.paneOf(${JSON.stringify(claude.id)})`), '可打开普通会话');
+      ok(!await ev(`!!document.querySelector('.ic-open')`), '无扩展时会话面板没有实例命令入口');
+    }
 
     // 8. FT17-03: a terminal path's menu and peek copy its Codebase link (loomd builds it).
-    await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+    await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await ev(`new Promise((r) => __loom.term.paneOf(${JSON.stringify(claude.id)}).term.write('\\r\\n问题在 src/rate.go:3\\r\\n', r))`);
     const linkOf = async () => until(() => ev(`(async () => { const p = __loom.term.paneOf(${JSON.stringify(claude.id)}), b = p.term.buffer.active, all = [];
       for (let y = 1; y <= b.length; y++) all.push(...await p.linksOf(y));
       window.__rate = all.find((l) => l.text === 'src/rate.go:3'); return !!window.__rate; })()`), 'src/rate.go:3 是链接');
     await linkOf();
     await ev(`window.__rate.activate(new MouseEvent('click', { clientX: 300, clientY: 300 }))`);
-    await page.getByRole('menuitem', { name: '复制 Codebase 链接' }).click();
-    await until(async () => (await lastClip())?.text?.startsWith('https://'), '复制 Codebase 链接');
-    const want = `https://code.example.com/ad/acme/blob/${SHA}/src/rate.go#L3`;
-    ok((await lastClip()).text === want && (await lastClip()).how === 'write', '文件菜单「复制 Codebase 链接」：固定 HEAD 的 blob 链接带行号，点击内交给剪贴板');
-    ok((await lastClip()).real === 'ok', `浏览器真实剪贴板接受了先取数后写入的链接（${(await lastClip()).real}）`);
-    await until(() => ev(`document.querySelector('.toasts')?.textContent.includes('这个提交还没有推送')`), '未推送提醒');
-    ok(true, '提交未推送时写明链接打不开');
+    if (hasExtensions) {
+      await page.getByRole('menuitem', { name: '复制 Codebase 链接' }).click();
+      await until(async () => (await lastClip())?.text?.startsWith('https://'), '复制 Codebase 链接');
+      const want = `https://code.example.com/ad/acme/blob/${SHA}/src/rate.go#L3`;
+      ok((await lastClip()).text === want && (await lastClip()).how === 'write', '文件菜单「复制 Codebase 链接」：固定 HEAD 的 blob 链接带行号，点击内交给剪贴板');
+      ok((await lastClip()).real === 'ok', `浏览器真实剪贴板接受了先取数后写入的链接（${(await lastClip()).real}）`);
+      await until(() => ev(`document.querySelector('.toasts')?.textContent.includes('这个提交还没有推送')`), '未推送提醒');
+      ok(true, '提交未推送时写明链接打不开');
+    } else {
+      await page.getByRole('menuitem', { name: '复制路径', exact: true }).click();
+      await until(async () => (await lastClip())?.text === path.join(claudeCwd, 'src/rate.go'), '本地检出可以复制文件的绝对路径');
+    }
     await ev(`window.__rate.hover(new MouseEvent('mousemove', { clientX: 300, clientY: 300 }))`);
-    await until(() => ev(`[...document.querySelectorAll('.code-peek button')].some((b) => b.textContent === '复制 Codebase 链接')`), '速览里的 Codebase 链接');
+    await until(() => ev(`!!document.querySelector('.code-peek .peek-line.on')`), '显示路径速览');
+    if (hasExtensions) await until(() => ev(`[...document.querySelectorAll('.code-peek button')].some((b) => b.textContent === '复制 Codebase 链接')`), '速览里的 Codebase 链接');
     ok(await ev(`document.querySelector('.code-peek .peek-line.on')?.textContent`) === '3func Limit() int { return 429 }', '速览标出第 3 行');
     // FT131-01: 「引用给 Agent…」 on the same path: menu and peek; the path's own
     // Agent is the default, another one can be picked; path:line + the
@@ -623,9 +641,13 @@ async function runEngine(pw, engine) {
     // 9. FT80-01: commit ids loomd confirms are links in the answer and the
     // terminal; the menu reviews (refs <sha>^ → <sha>), copies, opens Codebase.
     await ev(`(() => { window.__opened = []; window.open = (u) => { __opened.push(u); return null; }; return true; })()`);
-    // 审阅 needs the editor capability (kept on here whatever the host has);
-    // the review request is what the page sends.
-    const caps = (await api('GET', '/api/health')).capabilities || [];
+    // The off-line fixture has no editor distribution. Review now waits for
+    // a ready frame before emitting review-open. Exercise the real tab routing.
+    await ev(`import('/js/vscode.js').then(m => m.setEditorHealth({ vscode: true }))`);
+    await page.route('**/api/vscode/url?*', route => route.fulfill({ json: {
+      url: '/vscode/?fixture=review', scope: '/fixture/review.code-workspace', folders: [claudeCwd], ready: true,
+    } }));
+    await page.route(/\/vscode\/.*\?fixture=review$/, route => route.fulfill({ contentType: 'text/html', body: '<title>Review fixture</title>' }));
     await ev(`(async () => { (await import('/js/caps.js')).setCaps(${JSON.stringify([...new Set([...caps, 'editor'])])}); window.__review = []; __loom.bus.on('review-open', (x) => __review.push(x)); return true; })()`);
     await clickEl(`__loom.term.paneOf(${JSON.stringify(claude.id)}).moreBtn`);
     await page.getByRole('menuitem', { name: '查看本轮回答' }).click();
@@ -635,7 +657,7 @@ async function runEngine(pw, engine) {
     ok(new RegExp(`^${SHA.slice(0, 9)} 修复：限流退避 · fixture · \\d{2}:\\d{2}，`).test(links[0].title), `悬停写短号、标题、作者和时间（今天只写钟点）：${links[0].title}`);
     await page.locator('.answer-dialog .answer-commit').first().click();
     const items = await until(() => ev(`(() => { const m = document.querySelector('.menu[aria-label="提交操作"]'); return m && [...m.querySelectorAll('[role^=menuitem]')].map((b) => b.textContent.trim()); })()`), '提交菜单');
-    ok(items.join('|') === '审阅这个提交|复制完整提交号|在 Codebase 打开', `提交菜单：${items.join('、')}`);
+    ok(items.join('|') === '审阅这个提交|复制完整提交号' + (hasExtensions ? '|在 Codebase 打开' : ''), `提交菜单：${items.join('、')}`);
     await page.getByRole('menuitem', { name: '复制完整提交号' }).click();
     await until(async () => (await lastClip())?.text === SHA && (await lastClip()).real, '复制完整提交号');
     ok((await lastClip()).real === 'ok', '「复制完整提交号」得到 40 位提交号');
@@ -663,8 +685,13 @@ async function runEngine(pw, engine) {
     await ev(`window.__commit.hover()`);
     ok((await ev(`__loom.term.paneOf(${JSON.stringify(claude.id)}).host.title`)).startsWith(`${SHA.slice(0, 9)} 修复：限流退避 · fixture`), '终端提交链接悬停写短号和标题');
     await ev(`window.__commit.leave(); window.__commit.activate(new MouseEvent('click', { clientX: 300, clientY: 300 }))`);
-    await page.getByRole('menuitem', { name: '在 Codebase 打开' }).click();
-    ok((await ev('window.__opened')).join() === `https://code.example.com/ad/acme/commit/${SHA}`, '「在 Codebase 打开」打开该提交的 Codebase 页面');
+    if (hasExtensions) {
+      await page.getByRole('menuitem', { name: '在 Codebase 打开' }).click();
+      ok((await ev('window.__opened')).join() === `https://code.example.com/ad/acme/commit/${SHA}`, '「在 Codebase 打开」打开该提交的 Codebase 页面');
+    } else {
+      await page.getByRole('menuitem', { name: '复制完整提交号' }).click();
+      await until(async () => (await lastClip())?.text === SHA, '终端提交菜单复制完整提交号');
+    }
     await until(() => ev(`document.activeElement === __loom.term.paneOf(${JSON.stringify(claude.id)}).term.textarea`), '菜单操作后焦点回到终端');
     ok(true, '菜单操作后焦点回到终端');
 
@@ -754,7 +781,7 @@ async function runEngine(pw, engine) {
     // 11. FT93-01: step back through the turns, mark conclusions (one only the
     // selected part), list them in the session pane, copy all, jump back.
     const transcriptBefore = fs.readFileSync(claudeTranscript(), 'utf8');
-    await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+    await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await clickEl(`__loom.term.paneOf(${JSON.stringify(claude.id)}).moreBtn`);
     await page.getByRole('menuitem', { name: '查看本轮回答' }).click();
     await until(() => ev(`!!document.querySelector('.answer-dialog .answer-nav')`), '回答层有上一轮/下一轮');
@@ -823,11 +850,11 @@ async function runEngine(pw, engine) {
     // BG122-01: a broken conclusions file is set aside with a notice; marking works again at once.
     const ccFile = path.join(env.XDG_STATE_HOME, 'loom', 'sessions', claude.run, 'conclusions.json');
     fs.writeFileSync(ccFile, '{broken');
-    await ev(`__loom.term.allPanes().find((p) => p.kind === 'agent-session' && p.run === ${JSON.stringify(claude.run)}).load()`);
+    await ev(`__loom.agents.closeDrawer(); __loom.agents.openDrawer(${JSON.stringify(claude.run)})`);
     await until(() => ev(`[...document.querySelectorAll('.cc-notice')].some((x) => x.offsetParent && x.textContent.includes('已隔离') && x.textContent.includes('argo state'))`), '结论文件坏了：提示已隔离与恢复办法');
     ok(fs.readdirSync(path.dirname(ccFile)).some((f) => f.startsWith('conclusions.json.invalid-')), '坏文件原样隔离在旁边');
     await shot('conclusions-notice');
-    await ev(`__loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
+    await ev(`__loom.agents.closeDrawer(false); __loom.term.focusTerminal(${JSON.stringify(claude.id)})`);
     await clickEl(`__loom.term.paneOf(${JSON.stringify(claude.id)}).moreBtn`);
     await page.getByRole('menuitem', { name: '查看本轮回答' }).click();
     await until(() => ev(`!!document.querySelector('.answer-dialog .answer-keep')`), '回答层');
@@ -837,6 +864,7 @@ async function runEngine(pw, engine) {
     await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(claude.run)})`);
     await until(async () => (await ccRows())?.length === 1 && await ev(`![...document.querySelectorAll('.cc-notice')].some((x) => x.offsetParent)`), '新列表出现、提示消失');
     ok(true, '结论文件坏了不会卡住：隔离、提示、之后照常记');
+    await page.keyboard.press('Escape');
     // FT36-01 / FT48-03: a compaction grows the card's Usage.Compactions, Claude
     // (compact_boundary) and Codex (ContextCompaction) alike, no hook; the pane
     // head says so once; the list holds the user's own words, newest first;
@@ -934,7 +962,7 @@ async function runEngine(pw, engine) {
     const historyHits = async (q) => {
       await until(() => ev(`!!document.querySelector('.vault-search')`), '历史会话标签搜索框');
       await ev(`(() => { const i = document.querySelector('.vault-search'); i.value = ${JSON.stringify(q)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-      const rows = await until(() => ev(`(() => { const rs = [...document.querySelectorAll('.vault-row')].filter(r=>r.querySelector('.vault-snippet')?.textContent.includes(${JSON.stringify(q)}));return rs.length ? rs.map(r=>({id:r.dataset.session,text:r.textContent})) : null; })()`), `历史会话正文命中「${q}」`);
+      const rows = await until(() => ev(`(() => { const rs = [...document.querySelectorAll('.vault-row')].filter(r=>r.querySelector('.vault-snippet')?.textContent.includes(${JSON.stringify(q)}));return rs.length ? rs.map(r=>({id:r.dataset.session,text:r.textContent})) : null; })()`), `历史会话正文命中「${q}」`, 8000);
       await page.locator(`.vault-row[data-session="${rows[0].id}"] .vault-row-title`).click();
       await until(() => ev(`!!document.querySelector('.vault-details .session-cli') && [...document.querySelectorAll('.vault-details button')].some(b=>b.textContent==='跳到原窗格')`), '运行中会话显示「跳到原窗格」');
       return rows;
@@ -955,7 +983,8 @@ async function runEngine(pw, engine) {
     const preview = () => ev(`document.querySelector('.export-preview')?.value || ''`);
     const openExportFromPane = async () => {
       await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(claude.run)})`);
-      await clickEl(`[...document.querySelectorAll('.asp-actions button')].find((b) => b.offsetParent && b.textContent.includes('导出会话'))`);
+      await page.locator('.session-info .asp-actions').getByRole('button', { name: '更多会话操作' }).click();
+      await page.getByRole('menuitem', { name: '导出会话…' }).click();
       await until(preview, '导出预览');
     };
     await openExportFromPane();
@@ -993,6 +1022,8 @@ async function runEngine(pw, engine) {
     ok(true, 'Mac 拿到文件后 Argo 上的副本删掉');
     await ev(`delete window.webkit; delete window.loom.shell; void 0`);
     // A history row exports the same way.
+    await page.keyboard.press('Escape');
+    await until(() => ev(`!document.querySelector('.dialog.session-info')`), '关闭会话信息，回到工作区');
     await ev(`import('/js/sessions.js').then((m) => m.openSessionsPage({ focus: true }))`);
     await historyHits('看看实例日志');
     await page.locator('.vault-details').getByRole('button', { name: '更多操作', exact: true }).click();

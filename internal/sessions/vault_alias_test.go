@@ -57,3 +57,32 @@ func TestAliasHomeIndexedOnceAndDeletable(t *testing.T) {
 		t.Fatalf("deleted session stays listed: %+v", list)
 	}
 }
+
+func TestTranscriptAliasIsNotDiscovered(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	claude, codex := ix.Homes()
+	paths := map[string]string{
+		"claude": filepath.Join(claude[0], "projects", "-work", "alias-session.jsonl"),
+		"codex":  filepath.Join(codex[0], "sessions", "rollout-real.jsonl"),
+	}
+	writeFile(t, paths["claude"], `{"type":"user","sessionId":"alias-session","message":{"content":"alias prompt"}}`+"\n")
+	writeFile(t, paths["codex"], `{"type":"session_meta","payload":{"id":"codex-session","cwd":"/work","source":"cli"}}`+"\n"+
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"alias prompt"}]}}`+"\n")
+	for _, path := range paths {
+		if err := os.Symlink(filepath.Base(path), filepath.Join(filepath.Dir(path), "linked.jsonl")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rows, status := ix.Snapshot()
+	if len(rows) != len(paths) || status.Total != len(paths) {
+		t.Fatalf("transcript alias was discovered: rows=%d total=%d", len(rows), status.Total)
+	}
+	for _, row := range rows {
+		if row.Transcript != paths[row.Engine] {
+			t.Fatalf("indexed alias %q", row.Transcript)
+		}
+	}
+}

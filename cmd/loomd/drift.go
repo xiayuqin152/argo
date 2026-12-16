@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,10 +29,7 @@ import (
 type stackArgs struct {
 	supervisor int    // pid, 0 when serve is not supervised
 	sdir       string // the supervisor's state (identity records)
-	port       int
-	tokenFile  string
-	local      bool
-	link       string
+	serveOptions
 }
 
 // newDrift is the 设置 › 关于 component board (UD-03): serve itself, its
@@ -72,7 +68,10 @@ func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 // its recorded start time and executable on every call (BG60-02): after it
 // died its pid may name any other program.
 func (a stackArgs) supervisorPIDs() []int {
-	if a.supervisor <= 0 || verifySupervisorPID(a.supervisor, a.sdir) != nil {
+	if a.supervisor <= 0 {
+		return nil
+	}
+	if _, err := verifySupervisorPID(a.supervisor, a.sdir); err != nil {
 		return nil
 	}
 	return []int{a.supervisor}
@@ -144,9 +143,7 @@ func (f *features) stackIdle() (bool, string) {
 	if f.sched != nil {
 		b.scheduled = f.sched.Running()
 	}
-	if g := f.gateway.Load(); g != nil {
-		b.upgrading = g.Upgrading()
-	}
+	b.upgrading = f.updating.Load()
 	return b.idle()
 }
 
@@ -358,22 +355,11 @@ func spawnStackRestart(a stackArgs) error {
 	return cmd.Process.Release()
 }
 
-func (a stackArgs) serveFlags() []string {
-	out := []string{"--port", strconv.Itoa(a.port), "--token-file", a.tokenFile}
-	if a.local {
-		out = append(out, "--local")
-	}
-	if a.link != "" {
-		out = append(out, "--link", a.link)
-	}
-	return out
-}
-
 // The steps of `_restart-stack`, vars for failure injection.
 var (
 	stopStack          = stopCommand
 	startStack         = func(a stackArgs) error { return serveCommand(append([]string{"--daemon"}, a.serveFlags()...)) }
-	stackSupervisorUp  = supervisorVerified
+	stackSupervisorUp  = func() bool { return buildSupervisorStatus().Verified }
 	restartStackSettle = 500 * time.Millisecond // let serve answer the request that asked for this
 )
 
@@ -385,11 +371,9 @@ var (
 // recorded for the next serve to show (BG60-05).
 func restartStackCommand(args []string) error {
 	f := flag.NewFlagSet("argo _restart-stack", flag.ContinueOnError)
-	port := f.Int("port", 0, "")
-	tokenFile := f.String("token-file", "", "")
-	local := f.Bool("local", false, "")
-	link := f.String("link", "", "")
-	if err := parseCommand(f, args); err != nil || *port <= 0 || *tokenFile == "" {
+	var a stackArgs
+	a.bindServeFlags(f, 0)
+	if err := parseCommand(f, args); err != nil || f.NArg() != 0 || a.port <= 0 || a.port > 65535 || a.tokenFile == "" {
 		return usageError(errors.New("usage: argo _restart-stack --port N --token-file FILE [--local] [--link PATH]"))
 	}
 	time.Sleep(restartStackSettle)
@@ -402,7 +386,6 @@ func restartStackCommand(args []string) error {
 		}
 		return err
 	}
-	a := stackArgs{port: *port, tokenFile: *tokenFile, local: *local, link: *link}
 	err := startStack(a)
 	failed := err
 	if err != nil && stackSupervisorUp() {
@@ -424,13 +407,6 @@ func restartStackCommand(args []string) error {
 }
 
 func stackRestartFile() (string, error) { return paths.State("restart-stack-failed.json") }
-
-// supervisorVerified reports a running supervisor whose identity checks.
-func supervisorVerified() bool {
-	pid := supervisorRunning()
-	sdir, err := superviseDir()
-	return pid > 0 && err == nil && verifySupervisorPID(pid, sdir) == nil
-}
 
 // recordStackRestart keeps a failed restart for the next serve (stopped:
 // the stack was down when it failed); a successful one clears an older

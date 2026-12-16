@@ -11,7 +11,7 @@ const tab = (id, tree) => ({ id, tree, focus: tree.k ? `${tree.k}:${tree.id}` : 
 const ui = (contexts, extra = {}) => ({ ctx: Object.keys(contexts)[0] || null, contexts, ...extra });
 const ctx = (...tabs) => ({ tabs, active: tabs[0]?.id || null, lastRoot: '/w/a' });
 
-test('only tabs, splits and terminal/Agent references cross; this Mac\'s panes and fields stay', () => {
+test('only live terminal references cross, old agent session leaves and machine-local panes stay out', () => {
   const local = ui({
     'root:/w/a': ctx(
       tab('t1', S(T('1'), S(B('b1'), { k: 'agent-session', id: 'r1@s', run: 'r1', view: 's', extra: 'x' }), 'v')),
@@ -23,7 +23,7 @@ test('only tabs, splits and terminal/Agent references cross; this Mac\'s panes a
   }, { sizes: { sidebar: 300 }, editorTabs: { tabs: [] }, browser: { b1: { url: 'https://example.com' } }, codeHidden: true });
   assert.deepEqual(syncLayout(local), {
     ctx: 'root:/w/a',
-    contexts: { 'root:/w/a': { tabs: [{ id: 't1', tree: { d: 'v', r: 0.5, a: T('1'), b: { k: 'agent-session', id: 'r1@s', run: 'r1', view: 's' } }, focus: 'terminal:1' }], active: 't1' } },
+    contexts: { 'root:/w/a': { tabs: [{ id: 't1', tree: T('1'), focus: 'terminal:1' }], active: 't1' } },
   });
 });
 
@@ -223,6 +223,39 @@ test('this Mac\'s copy: nothing before the open check, then changed arrangements
   assert.deepEqual(calls, [{ ws: 'w1', savedAt: 1005, tabs: ['1', '2', '3'] }]);
   assert.equal(p.pending('w1'), null);
   assert.equal(p.saved('w1', L('1', '2', '3')), false);
+});
+
+test('a clock rollback and two edits in one tick preserve device-local order', async () => {
+  const { p, calls, fire, tick } = harness();
+  p.baseline('a', L('1'), 8000);
+  p.baseline('b', L('1'));
+  p.saved('a', L('1', '2'));
+  p.saved('b', L('1', '2'));
+  await fire();
+  tick(-200);
+  p.saved('a', L('3'));
+  await fire();
+  p.saved('a', L('4'));
+  await fire();
+  assert.deepEqual(calls.map(c => [c.ws, c.savedAt]), [['a', 8001], ['b', 1000], ['a', 8002], ['a', 8003]]);
+});
+
+test('a stale PUT stays rejected, the next user edit can save after the server timestamp', async () => {
+  const sent = [];
+  const p = createLayoutPublisher({
+    now: () => 130,
+    put: async (id, at) => { sent.push(at); return { stored: false, savedAt: 520 }; },
+  });
+  p.baseline('a', L('a'));
+  p.saved('a', L('b'));
+  p.flush();
+  await settled();
+  assert.equal(p.pending('a'), null);
+  assert.equal(p.saved('a', L('b')), false);
+  p.saved('a', L('c'));
+  p.flush();
+  await settled();
+  assert.deepEqual(sent, [130, 521]);
 });
 
 test('a failed send is retried with the same time and leaves nothing pending; a refusal stops it', async () => {
@@ -555,19 +588,19 @@ test('undo then switch preserves local/native identities without republishing af
   const { hydrateNativeLayout } = await import('../../js/native-layout.js');
   const { makeNativeLayout } = await import('../../js/layout-model.js');
   const { LAYOUT_WS, storageSlot } = await import('../../js/host-storage.js');
-  const original = ui({ [ctxId]: ctx(tab('pair', S(T('shared'), { k: 'agent-session', id: 'shared', run: 'run-a', view: 'view-a' })), tab('local', B('browser-a'))) });
-  const applied = ui({ [ctxId]: ctx(tab('pair', S({ k: 'agent-session', id: 'shared', run: 'run-a', view: 'view-a' }, T('shared'), 'v'))) });
-  const b = ui({ [ctxId]: ctx(tab('pair', S(T('shared'), { k: 'agent-session', id: 'shared', run: 'run-b', view: 'view-b' }, 'v'))) });
+  const original = ui({ [ctxId]: ctx(tab('pair', S(T('shared'), T('other-a'))), tab('local', B('browser-a'))) });
+  const applied = ui({ [ctxId]: ctx(tab('pair', S(T('other-a'), T('shared'), 'v'))) });
+  const b = ui({ [ctxId]: ctx(tab('pair', S(T('shared'), T('other-b'), 'v'))) });
   for (const layout of [original, applied, b]) layout.contexts[ctxId].tabs[0].focus = 'terminal:shared';
   const open = () => sync.checkLayoutOffer({ hostID: host.activeHostID(), wsId, since: 700,
-    ui: () => state.app.ui, live: () => new Set(['shared']) });
+    ui: () => state.app.ui, live: () => new Set(['shared', 'other-a', 'other-b']) });
   const local = h => JSON.parse(localStorage.getItem(storageSlot(LAYOUT_WS, h, wsId)));
   const native = h => posts.filter(m => m.type === 'layoutSave' && m.hostID === h).at(-1).snapshot.workspaces[wsId].ui;
   state.app.wsId = wsId;
   state.app.ui = structuredClone(original);
   assert.equal(state.saveUiNow(), true);
   await open();
-  state.app.ui = applySyncLayout(state.app.ui, syncLayout(applied), new Set(['shared'])).ui;
+  state.app.ui = applySyncLayout(state.app.ui, syncLayout(applied), new Set(['shared', 'other-a', 'other-b'])).ui;
   state.saveUi();
   assert.equal(window.__loomFlushLayout('apply'), true);
   await settled();

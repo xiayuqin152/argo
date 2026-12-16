@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
@@ -72,9 +73,21 @@ func (e *agentRun) acknowledgeWaiting(ids []string) error {
 	return nil
 }
 
+// Only a complete observation may retire earlier acknowledgements.
+func (s *Server) observeManualWaiting(ctx context.Context, info ptyd.Info, u *terminalUnmanaged, snap *model.Snapshot) bool {
+	current := s.manualWaitingIDs(ctx, info, u, signalOwner(u.ownerPID, u.ownerStart), snap)
+	if ctx.Err() != nil {
+		return false
+	}
+	u.waitingCurrent = current
+	u.WaitingIDs = s.terminalObservations.waiting(info.ID, current, nil)
+	u.Unread = len(u.WaitingIDs) > 0
+	return true
+}
+
 // A manual question belongs to this CLI process and native session, rather
 // than just its terminal or its text. Native call ids win over timestamps.
-func (s *Server) manualWaitingIDs(info ptyd.Info, u *terminalUnmanaged, owner string, snap *model.Snapshot) []string {
+func (s *Server) manualWaitingIDs(ctx context.Context, info ptyd.Info, u *terminalUnmanaged, owner string, snap *model.Snapshot) []string {
 	ids := []string{}
 	u.waitingAsks = nil
 	if u.State != string(state.Waiting) {
@@ -91,7 +104,7 @@ func (s *Server) manualWaitingIDs(info ptyd.Info, u *terminalUnmanaged, owner st
 				if id := questionIdentity(m, a); id != "" {
 					ask := a.Ask
 					if n := len(ask.Items); n > 1 {
-						pos, ok := s.dialogPosition(info.ID, u.Engine, ask.Items)
+						pos, ok := s.dialogPositionContext(ctx, info.ID, u.Engine, ask.Items)
 						if !ok {
 							// Unknown position is explicit and has its own identity;
 							// never show or acknowledge a guessed item.

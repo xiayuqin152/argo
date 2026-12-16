@@ -7,7 +7,7 @@ import { apiFor } from './api.js';
 import { contextRoots } from './contexts.js';
 import { registerPaneType, addPane, allPanes, revealPane, notePaneFocus, closePane } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
-import { readRange, lines } from './file-read.js';
+import { readRange } from './file-read.js';
 import { isImage, fileURL } from './images-model.js';
 import { ensureMediaKey, mediaKey, mediaURL, pageKey, retryImageWithMediaKey } from './page-key.js';
 import { renderFileMarkdown } from './file-markdown.js';
@@ -21,7 +21,7 @@ import { copyText } from './clipboard.js';
 import { hasCap, CAP } from './caps.js';
 import { toast, modal, confirmDialog } from './ui.js';
 
-const MAX_BYTES = 1 << 20, MAX_LINES = 10000;
+const MAX_BYTES = 1 << 20, MAX_LINES = 10000, MAX_HTML_MIB = 20;
 const MAX_HIGHLIGHTS = 2000;
 const CHUNK_LINES = 100;
 const appendNode = (parent, child) => (parent.appendChild ? parent.appendChild(child) : parent.append(child));
@@ -191,6 +191,7 @@ class FilePane {
     if (this.edit?.saving) { this.ctl ||= new AbortController(); this.updateEditUI(); return false; }
     this.ctl?.abort(); const ctl = this.ctl = new AbortController(); this.probing = false;
     this.clearHTMLPreview();
+    if (this.html) this.htmlText = undefined;
     const diskGeneration = this.diskGeneration || 0;
     const top = keepScroll ? this.body.scrollTop : 0;
     this.statusEl.textContent = '读取中…';
@@ -247,7 +248,8 @@ class FilePane {
         this.blob = URL.createObjectURL(new Blob([data], { type: 'application/pdf' }));
         this.body.replaceChildren(h('iframe.file-pdf', { src: this.blob, title: this.label(), sandbox: '' })); this.statusEl.textContent = ''; this.refreshStamp(); return true;
       }
-      const r = await readRange(this.file, MAX_BYTES, { signal: ctl.signal });
+      const r = await readRange(this.file, this.html ? MAX_HTML_MIB << 20 : MAX_BYTES,
+        { signal: ctl.signal, prefixBytes: this.html ? MAX_BYTES : undefined });
       if (this.disposed || ctl !== this.ctl) return false;
       if (r.binary && this.file.skill) {
         this.text = `二进制 · ${r.total} 字节 · 十六进制预览（前 4096 字节）\n${r.hex}`;
@@ -255,14 +257,15 @@ class FilePane {
         this.partial = r.total > 4096; this.render(); return true;
       }
       if (r.binary) throw new Error('此文件为二进制格式，可下载后查看');
-      const all = lines(r);
-      // Record readers drop an unfinished final line; a single-line text
-      // preview still shows its bounded prefix instead of an empty file.
-      if (!all.length && r.text) all.push(r.text);
+      // HTML is a document, not a sequence of complete records. A single
+      // line can hold the entire body, including all its embedded images.
+      if (this.html) this.htmlText = r.complete ? r.text : null;
+      const all = (r.prefix ?? r.text).split(/\r?\n/, MAX_LINES + 2);
+      if (all.at(-1) === '') all.pop();
       const bounded = all.slice(0, MAX_LINES);
       this.text = bounded.join('\n');
       this.loadedLines = bounded.length ? { text: this.text, lines: bounded } : null;
-      this.partial = !r.complete || all.length > MAX_LINES;
+      this.partial = !r.complete || r.prefix !== undefined || all.length > MAX_LINES;
       this.render(); this.scrollToLine();
       if (keepScroll) this.body.scrollTop = top;
       this.refreshStamp();
@@ -342,7 +345,8 @@ class FilePane {
     if (this.edit) { this.updateEditUI(); return; }
     if (!this.file.skill && (isImage(this.file.path) || PDF(this.file.path))) { this.statusEl.textContent = this.note; return; }
     if (this.html && !this.source) {
-      if (this.htmlPreview) this.statusEl.textContent = [this.note, this.partial ? '预览文件开头部分' : '', '静态预览（不执行脚本）', ...this.htmlPreview.warnings].filter(Boolean).join(' · ');
+      if (this.htmlText === null) this.statusEl.textContent = `文件超过 ${MAX_HTML_MIB} MiB 预览上限`;
+      else if (this.htmlPreview) this.statusEl.textContent = [this.note, '静态预览（不执行脚本）', ...this.htmlPreview.warnings].filter(Boolean).join(' · ');
       return;
     }
     this.statusEl.textContent = [this.note, this.partial ? '显示文件开头部分' : '', this.matchStatus].filter(Boolean).join(' · ');
@@ -355,23 +359,27 @@ class FilePane {
   }
   clearHTMLPreview() {
     this.htmlPreview?.ctl.abort(); this.htmlPreview = null;
-    if (this.html && this.blob) { URL.revokeObjectURL(this.blob); this.blob = null; }
   }
   renderHTML() {
-    if (!this.htmlPreview) {
+    if (this.htmlText === undefined) {
+      this.body.replaceChildren(h('div.file-empty', '读取中…'));
+      return;
+    }
+    if (this.htmlText === null) {
+      this.body.replaceChildren(h('div.file-empty', 'HTML 过大，无法完整预览。可查看源文开头或下载完整文件。'));
+    } else if (!this.htmlPreview) {
       const preview = this.htmlPreview = { ctl: new AbortController(), warnings: [] };
       const current = () => !this.disposed && this.htmlPreview === preview && !this.source
         && this.file.hostID === activeHostID() && this.file.ws === app.wsId;
       this.body.replaceChildren(h('div.file-empty', '加载静态预览…'));
-      prepareHTMLPreview(this.text, { ...this.file }, [...this.roots()], {
+      prepareHTMLPreview(this.htmlText, { ...this.file }, [...this.roots()], {
         signal: preview.ctl.signal, current, textBytes: MAX_BYTES,
       }).then(({ html, warnings }) => {
         if (!current()) return;
         preview.warnings = warnings;
-        this.blob = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
-        // Mount once per prepared document: status updates must preserve the
-        // iframe's browsing context and reading position.
-        this.body.replaceChildren(h('iframe.file-html.artifact-frame', { src: this.blob, title: this.label(), sandbox: '' }));
+        // WebKit applies the app's frame-ancestors policy to blob frames.
+        // Keep one opaque sandbox per prepared document, including on status updates.
+        this.body.replaceChildren(h('iframe.file-html.artifact-frame', { sandbox: '', srcdoc: html, title: this.label() }));
         this.updateStatus();
       }).catch((e) => {
         if (!current() || e.name === 'AbortError') return;
@@ -390,8 +398,6 @@ class FilePane {
     this.find.hidden = this.html && !this.source;
     if (this.html && !this.source) {
       this.plainView = null; this.markdownView = null; this.matchStatus = '';
-      // A repository's HTML never runs on Argo's origin: a blob frame with an
-      // empty sandbox (no scripts, no same-origin access).
       this.renderHTML(); return;
     }
     this.clearHTMLPreview();

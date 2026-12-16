@@ -81,6 +81,7 @@ type host struct {
 	readyOnce    bool
 	revision     uint64
 	grant        *grant
+	granting     *grant // incoming approval waiting for the outbound queue (under Hub.mu)
 	grantSeq     uint64
 	expiry       func()
 	pending      map[int64]*pendingCall
@@ -402,13 +403,18 @@ func (h *Hub) detachHost(hs *host, reason string) {
 func (h *Hub) sendGrantState(hs *host, seq uint64, msg map[string]any) {
 	hs.outMu.Lock()
 	defer hs.outMu.Unlock()
+	_ = h.writeGrantState(hs, seq, msg)
+}
+
+// writeGrantState requires hs.outMu, which also orders command writes.
+func (h *Hub) writeGrantState(hs *host, seq uint64, msg map[string]any) error {
 	h.mu.Lock()
 	current := h.host == hs && hs.grantSeq == seq
 	h.mu.Unlock()
 	if !current {
-		return
+		return nil
 	}
-	_ = hs.send(context.Background(), msg)
+	return hs.send(context.Background(), msg)
 }
 
 // detachLocked clears the host grant and fails every owned request. The caller
@@ -571,14 +577,25 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 			}
 			return
 		}
+		// Suppress unsent prompts as soon as the host answers, including
+		// senders ahead of us in the outbound queue. The host has one reader.
+		g := &grant{token: m.Token, workspace: m.Workspace}
 		h.mu.Lock()
+		hs.granting = g
+		h.mu.Unlock()
+
+		// Make the grant visible to commands only once we own the write order.
+		hs.outMu.Lock()
+		h.mu.Lock()
+		hs.granting = nil
 		if h.host != hs || !hs.ready {
 			seq := hs.grantSeq
 			currentHost := h.host == hs
 			h.mu.Unlock()
 			if currentHost {
-				h.sendGrantState(hs, seq, map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": grantTokenValue(m.Token), "workspace": "", "expiresAt": nil, "reason": "host_not_ready"})
+				_ = h.writeGrantState(hs, seq, map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": grantTokenValue(m.Token), "workspace": "", "expiresAt": nil, "reason": "host_not_ready"})
 			}
+			hs.outMu.Unlock()
 			return
 		}
 		dlDirty := false
@@ -592,20 +609,34 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 			}
 		}
 		expires := h.now().Add(grantTTL)
-		hs.grant = &grant{token: m.Token, workspace: m.Workspace, expiresAt: expires}
+		g.expiresAt = expires
+		hs.grant = g
 		hs.grantSeq++
 		seq := hs.grantSeq
 		h.auditLocked(hs, Caller{WS: m.Workspace}, "", "grant", "")
 		hs.reason = ""
 		token := m.Token
 		hs.expiry = h.after(grantTTL, func() { h.expireGrant(hs, token) })
-		allowed := h.endGrantRequestsLocked(func(r *grantRequest) bool { return r.host == hs && hs.grant.covers(r.ws) }, nil)
 		h.mu.Unlock()
 		if dlDirty {
 			h.flushDownloads()
 		}
 		h.flushAudit()
-		h.sendGrantState(hs, seq, map[string]any{"type": "grantState", "epoch": hs.epoch, "active": true, "token": m.Token, "workspace": m.Workspace, "expiresAt": expires.UTC().Format(time.RFC3339Nano), "reason": ""})
+		if err := h.writeGrantState(hs, seq, map[string]any{"type": "grantState", "epoch": hs.epoch, "active": true, "token": m.Token, "workspace": m.Workspace, "expiresAt": expires.UTC().Format(time.RFC3339Nano), "reason": ""}); err != nil {
+			h.detachHost(hs, "disconnect")
+			hs.outMu.Unlock()
+			_ = hs.conn.CloseNow()
+			return
+		}
+		// Keep the prompts owned by this connection until the grant is on the wire.
+		h.mu.Lock()
+		var grantErr error
+		if hs.grant != g {
+			grantErr = fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
+		}
+		allowed := h.endGrantRequestsLocked(func(r *grantRequest) bool { return r.host == hs && g.covers(r.ws) }, grantErr)
+		h.mu.Unlock()
+		hs.outMu.Unlock()
 		for _, r := range allowed {
 			h.cancelGrantPrompt(r, "granted")
 		}
@@ -1244,10 +1275,11 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 		h.mu.Unlock()
 		return hostResult{}, 0, fault(503, "host_not_ready", "本地浏览器尚未就绪")
 	}
-	if hs.grant == nil || hs.grant.token != token || !hs.grant.covers(ws) || !h.now().Before(hs.grant.expiresAt) {
+	if !h.grantStillValidLocked(hs, token, ws) {
 		h.mu.Unlock()
 		return hostResult{}, 0, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
 	}
+	grantSeq := hs.grantSeq
 	h.nextID++
 	id := h.nextID
 	if op == "reload" && args["hard"] == true {
@@ -1272,7 +1304,8 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 		return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
 	}
 	h.mu.Lock()
-	current := h.host == hs && hs.ready && hs.grant != nil && hs.grant.token == token && hs.grant.covers(ws) && h.now().Before(hs.grant.expiresAt)
+	connected := h.host == hs
+	current := hs.grantSeq == grantSeq && h.grantStillValidLocked(hs, token, ws)
 	sent := hs.sentRevision
 	latest := h.state.Revision
 	var catalogMsg map[string]any
@@ -1282,6 +1315,9 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 	h.mu.Unlock()
 	if !current {
 		hs.outMu.Unlock()
+		if !connected {
+			return hostResult{}, 0, fault(503, "client_unavailable", "本地浏览器连接已结束")
+		}
 		return hostResult{}, id, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
 	}
 	if catalogMsg != nil {

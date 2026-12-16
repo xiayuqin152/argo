@@ -10,8 +10,8 @@
 import { bus } from './util.js';
 import { activeHostID, pageHostID, HostScopedMap } from './host-client.js';
 
-const links = new Map(); // hostID -> {state, rtt, attempt, max, exhausted, message, mismatch}
-const fresh = () => ({ state: null, rtt: null, attempt: null, max: 3, exhausted: false, message: '', mismatch: null });
+const links = new Map(); // hostID -> {state, rtt, attempt, max, exhausted, message}
+const fresh = () => ({ state: null, rtt: null, attempt: null, max: 3, exhausted: false, message: '' });
 const entry = (hostID) => links.get(hostID) || fresh();
 const of = (hostID) => hostID || activeHostID();
 
@@ -27,18 +27,12 @@ export const linkState = (hostID) => stateOf(of(hostID));
 export const linkRtt = (hostID) => entry(of(hostID)).rtt; // ms or null
 export const linkUnknown = (hostID) => stateOf(of(hostID)) === 'unknown';
 export const linkExhausted = (hostID) => !!entry(of(hostID)).exhausted;
-/// The persistent dev-machine/loomd version warning the shell is showing for
-/// a host: {short, title, downgrade} or null. `downgrade` enables the status
-/// bar's 「降级…」 entry (K-3/K-10).
-export const linkMismatch = (hostID) => entry(of(hostID)).mismatch;
-export const linkMismatchDowngrade = (hostID) => !!entry(of(hostID)).mismatch?.downgrade;
 export const linkDetail = (hostID) => ({ ...entry(of(hostID)), state: stateOf(of(hostID)) });
 import { createRttLog } from './rtt-model.js';
 const rttLogs = new HostScopedMap();
 const rttLogFor = (id = activeHostID()) => { let log = rttLogs.bound(id).get('rtt'); if (!log) rttLogs.bound(id).set('rtt', log = createRttLog()); return log; };
 export const rttPoints = () => rttLogFor().points();
 export const rttValues = () => rttLogFor().values();
-export const linkMismatchReplace = (hostID) => !!entry(of(hostID)).mismatch?.replace;
 export const linkShell = (hostID) => entry(of(hostID)).shell || null;
 
 // Resolves once (immediately when already live/not in a native shell). Used by
@@ -118,21 +112,6 @@ function apply(m) {
     if (JSON.stringify(link.shell) === JSON.stringify(next)) return;
     link.shell = next;
     links.set(id, link); bus.emit('link', { hostID: id, ...link });
-  } else if (m.type === 'loomdMismatch') {
-    // The shell pushes the same warning on every hello; only a change rebuilds
-    // the status bar. No short text means the two match again.
-    const short = typeof m.short === 'string' && m.short ? m.short
-      : (typeof m.text === 'string' && m.text ? m.text : null);
-    const next = short ? {
-      short,
-      title: typeof m.title === 'string' && m.title ? m.title : short,
-      downgrade: !!m.downgrade,
-      replace: !!m.replace,
-    } : null;
-    if (JSON.stringify(link.mismatch) === JSON.stringify(next)) return;
-    link.mismatch = next;
-    links.set(id, link);
-    bus.emit('link', { hostID: id, ...link });
   }
 }
 
@@ -145,7 +124,5 @@ export function initLink() {
     if (l.shellStatus !== undefined) apply({ type: 'shellStatus', hostID, ...(l.shellStatus && typeof l.shellStatus === 'object' ? l.shellStatus : { text: l.shellStatus }) });
     if (l.connection) apply({ type: 'connection', hostID, state: l.connection, attempt: l.attempt, max: l.max, exhausted: l.exhausted, message: l.message });
     if (l.rtt !== undefined) apply({ type: 'rtt', hostID, ms: l.rtt });
-    if (l.mismatch !== undefined) apply({ type: 'loomdMismatch', hostID, short: l.mismatch,
-      title: l.mismatchTitle, downgrade: l.mismatchDowngrade, replace: l.mismatchReplace });
   }
 }

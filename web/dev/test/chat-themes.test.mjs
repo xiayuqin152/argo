@@ -288,8 +288,8 @@ test('chat-scheme runtime, settings Command Palette disambiguation, reset focus,
     if (selector === '[data-key]') return nodes.filter((n) => n.dataset.key);
     if (selector === '[id]') return nodes.filter((n) => n.id);
     if (selector === '[data-key]:not(.set-reset)') return nodes.filter((n) => n.dataset.key && !n.classList.contains('set-reset'));
-    if (selector === '.set-changed, .set-reset, .set-reset-slot, .set-read-err') {
-      return nodes.filter((n) => ['set-changed', 'set-reset', 'set-reset-slot', 'set-read-err'].some((key) => n.classList.contains(key)));
+    if (selector === '.set-changed, .set-reset, .set-read-err') {
+      return nodes.filter((n) => ['set-changed', 'set-reset',  'set-read-err'].some((key) => n.classList.contains(key)));
     }
     return origQsa.call(this, selector);
   };

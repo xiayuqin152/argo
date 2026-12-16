@@ -1,17 +1,30 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"log"
-	"path/filepath"
 
 	"loom/internal/events"
 	"loom/internal/watch"
 )
 
-// watchQueue bounds the events waiting for one page. The snapshot alone is
-// one message per root of the context.
+// watchQueue bounds the events waiting for one page, independently of the
+// number of roots in the initial snapshot.
 const watchQueue = 256
+
+func (s *Server) initWatches() {
+	s.gitCache = newGitStatusCache()
+	s.headCache = newGitHeadCache()
+	s.watches = watch.NewHub()
+	s.watches.OnStatusGap = s.gitCache.invalidateRoots
+	s.watches.OnGit = s.gitChanged
+	s.watches.OnFiles = s.filesChanged
+	s.watches.IncludeIgnored = s.index.IncludesGeneratedDir
+	s.linked = newLinkedWorktrees(s.WS, s.watches)
+	s.linked.onRefresh = s.headCache.invalidateAll
+	s.watches.OnWorktrees = s.linked.refresh
+}
 
 // watchFeed is the "watch" feed of the window socket: git changes and
 // watch-coverage notifications for the roots of the context the page shows,
@@ -19,9 +32,8 @@ const watchQueue = 256
 // shows of a repository's linked worktrees changed (D65): the page re-reads
 // its workspaces.
 //
-// Subscribing compares every file's stat, including changes made outside the
-// recursive watch coverage or while the context was closed, and then tells the
-// page to read git status for each root. Subscribing again for another
+// Subscribing catches up the index after gaps in recursive coverage and
+// tells the page to read git status for each root. Subscribing again for another
 // context opens the new scope before the old one is closed, so roots both
 // share keep their watch (the hub counts references per root) and only the
 // roots that left are released.
@@ -43,103 +55,109 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 	if err != nil {
 		return nil, feedError(err)
 	}
-	// Track which roots are already continuously watched with full coverage so
-	// we invalidate git status cache entries for cold, truncated, or errored
-	// roots that may have missed edits.
-	wasWatching := make([]bool, len(roots))
-	for i, root := range roots {
-		st := s.watches.Status(filepath.Clean(root))
-		wasWatching[i] = s.watches.Watching(root) && !st.Truncated && st.Error == ""
-	}
+	// A full refresh queued during subscription or the initial git frames
+	// must advance the sequence seen by this feed.
+	seen := s.linked.projectSignals(ws.ProjectID)
 	sub, err := s.watches.SubscribeContext(roots)
 	if err != nil {
 		log.Printf("watch: %v", err)
 		return nil, events.Errorf(events.CodeUnavailable, "文件监听不可用")
 	}
-	var cold []string
-	coldSet := make(map[string]bool, len(roots))
-	for i, root := range roots {
-		st := s.watches.Status(filepath.Clean(root))
-		if !wasWatching[i] || !s.watches.Watching(root) || st.Truncated || st.Error != "" {
-			cold = append(cold, root)
-			coldSet[root] = true
-		}
-	}
-	// Edits made while no client watched a root, or under directories left
-	// unwatched when recursive watch coverage is truncated or errored, produced
-	// no event. Drop cached git status for those roots while keeping unrelated
-	// fully watched repositories intact.
-	s.gitCache.invalidateRoots(cold)
+	// A slow checkout must not delay the catch-up of an unrelated root.
+	// Retained contexts still need this work after the window closes.
 	for _, root := range roots {
-		if coldSet[root] {
-			s.index.Refresh(root)
-		} else {
-			s.index.Ensure(root)
-		}
+		s.goBG(func() {
+			if sub.CatchUp(s.ctx, root, func() { s.index.Refresh(root) }) {
+				s.index.Ensure(root)
+			}
+		})
 	}
-	// The subscription is now the one that decides what is watched; tell the
-	// page to read git status for these roots. It arrives after the cache was
-	// dropped, so the page's own first refresh can no longer race a stale
-	// answer, and it is sent per root in subscription order.
-	for _, root := range roots {
-		b, _ := json.Marshal(watch.Event{Type: "git", Root: root})
-		sink.Send(b)
-	}
-	seenFull := s.linked.snapshotFullSeq()
+
+	// One sender keeps the initial git frames ahead of live events. Activation
+	// can also produce one watch frame per root, exceeding the live queue.
+	ctx, cancel := context.WithCancel(s.ctx)
+	snapshot := events.SnapshotSender(ctx, sink)
 	if !s.goBG(func() {
+		defer cancel()
+		defer sink.End(events.CodeEnded, "文件监听已停止")
+		for _, root := range roots {
+			b, _ := json.Marshal(watch.Event{Type: "git", Root: root})
+			if !snapshot(b) {
+				return
+			}
+		}
 		for {
 			select {
-			case <-s.ctx.Done():
+			case <-ctx.Done():
 				return
 			case ev, ok := <-sub.C:
 				if !ok {
-					sink.End(events.CodeEnded, "文件监听已停止")
 					return
 				}
-				if ev.Type == "worktrees" {
-					if !s.linked.inProject(ev.Root, ws.ProjectID) {
+				send := sink.Send
+				scope := ""
+				switch ev.Type {
+				case "watch":
+					send = snapshot
+				case "worktrees":
+					current, ok := s.linked.projectSignal(ws.ProjectID, ev.Root)
+					if !ok {
 						continue
 					}
-					if ev.Root != "" {
-						cur := s.linked.fullSignalSeq(ev.Root)
-						if cur == seenFull[ev.Root] {
-							b, _ := json.Marshal(struct {
-								Type  string `json:"type"`
-								Root  string `json:"root"`
-								Scope string `json:"scope"`
-							}{Type: ev.Type, Root: ev.Root, Scope: "files"})
-							if !sink.Send(b) {
-								return
-							}
-							continue
-						}
-						seenFull[ev.Root] = cur
+					if ev.Root != "" && current == seen[ev.Root] {
+						scope = "files"
 					}
+					seen[ev.Root] = current
 				}
-				b, _ := json.Marshal(ev)
-				if !sink.Send(b) {
+				b, _ := json.Marshal(struct {
+					watch.Event
+					Scope string `json:"scope,omitempty"`
+				}{ev, scope})
+				if !send(b) {
 					return
 				}
 			}
 		}
 	}) {
+		cancel()
 		sub.Close()
 		return nil, events.Errorf(events.CodeUnavailable, "Argo 正在停止")
 	}
-	return watchSub{sub}, nil
+	return watchSub{sub, cancel}, nil
 }
 
-type watchSub struct{ sub *watch.Sub }
+type watchSub struct {
+	sub    *watch.Sub
+	cancel context.CancelFunc
+}
 
-func (w watchSub) Close() { w.sub.Close() }
+func (w watchSub) Close() {
+	w.cancel()
+	w.sub.Close()
+}
 
 // Inbound: the page sends nothing on this feed.
 func (watchSub) Inbound(json.RawMessage) {}
 
+func (s *Server) gitChanged(root string) {
+	s.gitCache.invalidate(root)
+	s.headCache.invalidate(root)
+	s.index.Invalidate(root)
+	s.linked.touch(root)
+}
+
+// One debounced batch per root, shared by active and retained contexts.
+// File-only subscriptions (e.g. transcript tails) must not start an index.
+func (s *Server) filesChanged(root string, paths []string) {
+	s.gitCache.invalidate(root)
+	s.linked.filesChanged(root)
+	s.index.Invalidate(root, paths...)
+}
+
 // WatchFiles subscribes roots to file and git changes on the server's watch
 // hub (the review view's refresh, WF-06); the caller closes the Sub.
 func (s *Server) WatchFiles(roots []string) (*watch.Sub, error) {
-	return s.watches.SubscribeFiles(roots)
+	return s.WatchPaths(roots, nil)
 }
 
 // WatchPaths subscribes roots on the server's watch hub and reports the

@@ -115,6 +115,7 @@ type agentRuntime struct {
 	lastState string
 	lastAt    time.Time // the last state's evidence time
 	sent      map[string]time.Time
+	questions map[string]struct{} // structured questions already observed on this run
 }
 
 type targetRuntime struct {
@@ -136,12 +137,10 @@ type targetRuntime struct {
 	wake chan struct{}
 }
 
-// AgentSource is the existing Agent state stream (server.OnAgentState). at is
-// the evidence time of the state (a question's or failure's native time), not
-// the delivery time; a startup snapshot carries a time before the daemon
-// started.
+// AgentSource reports states and their notification evidence from the Agent
+// event hub. A startup snapshot carries a state time before the daemon started.
 type AgentSource interface {
-	OnAgentState(fn func(ws, run, state string, at time.Time)) func()
+	OnAgentNotification(fn func(ws, run, state string, at time.Time, evidence AgentStateEvidence)) func()
 }
 
 // StuckSource is an AgentSource that also reports a run turning suspected
@@ -404,7 +403,9 @@ func (s *Service) ensureSources() {
 	s.sourcesOn = true
 	s.started = s.now() // set before any source can deliver
 	if s.agentSource != nil {
-		s.stops = append(s.stops, s.agentSource.OnAgentState(s.HandleAgentState))
+		s.stops = append(s.stops, s.agentSource.OnAgentNotification(func(ws, run, state string, at time.Time, evidence AgentStateEvidence) {
+			s.handleAgentState(ws, run, state, at, &evidence)
+		}))
 		if stuck, ok := s.agentSource.(StuckSource); ok {
 			s.stops = append(s.stops, stuck.OnAgentStuck(s.HandleAgentStuck))
 		}
@@ -490,11 +491,50 @@ func (s *Service) Away(at time.Time) bool {
 // structured; the same words the Mac panel and the page show.
 const noQuestionBody = "问题内容见终端"
 
-// HandleAgentState is one state event from server.OnAgentState. Only the
-// transitions into waiting/error are events; every other state still updates
-// the transition memory so a flap is recognised. at is when the state's
-// evidence happened; a state older than this Service is a startup snapshot.
+// HandleAgentState handles a state reported without a snapshot, using the
+// configured AgentInfo resolver. The live hub provides evidence with its events.
 func (s *Service) HandleAgentState(ws, run, state string, at time.Time) {
+	s.handleAgentState(ws, run, state, at, nil)
+}
+
+func (s *Service) handleAgentState(ws, run, state string, at time.Time, evidence *AgentStateEvidence) {
+	if state == "waiting" && evidence != nil && len(evidence.Questions) > 0 {
+		var info AgentInfo
+		for _, q := range evidence.Questions {
+			if !s.noteAgentState(run, state, q.At, q.ID) {
+				continue
+			}
+			if info.Run == "" {
+				info = s.agentInfo(ws, run)
+			}
+			info.Question, info.Browser, info.Async = q.Text, q.Browser, q.Async
+			s.sendAgentState(info, state, q.At, q.ID)
+		}
+		return
+	}
+	if evidence != nil && !evidence.NativeAt.IsZero() {
+		at = evidence.NativeAt
+	}
+	if !s.noteAgentState(run, state, at, "") {
+		return
+	}
+	if state == "done" && evidence != nil && evidence.SuppressDone {
+		return
+	}
+	info := s.agentInfo(ws, run)
+	if evidence != nil {
+		info.Question, info.Browser, info.Async = "", false, false
+		info.Reply, info.Error, info.Text = evidence.Reply, evidence.Error, evidence.Text
+	} else if state == "done" && (info.Interrupted || info.Reset) {
+		return
+	}
+	s.sendAgentState(info, state, at, "")
+}
+
+func (s *Service) sendAgentState(info AgentInfo, state string, at time.Time, questionID string) {
+	if questionID == "" && !s.claimAgentSent(info.Run, state, at) {
+		return
+	}
 	event := ""
 	switch state {
 	case "waiting":
@@ -503,19 +543,6 @@ func (s *Service) HandleAgentState(ws, run, state string, at time.Time) {
 		event = EventAgentError
 	case "done":
 		event = EventAgentDone
-	default:
-		s.noteAgentState(run, state, at)
-		return
-	}
-	if !s.noteAgentState(run, state, at) {
-		return
-	}
-	info := s.agentInfo(ws, run)
-	if event == EventAgentDone && (info.Interrupted || info.Reset) {
-		return // not a finished turn (BG376-01)
-	}
-	if !s.claimAgentSent(run, state) {
-		return
 	}
 	body := strings.TrimSpace(info.Question)
 	if event == EventAgentError {
@@ -547,6 +574,9 @@ func (s *Service) HandleAgentState(ws, run, state string, at time.Time) {
 		suffix = "问了一个问题，但没停下，还在继续做"
 	}
 	msg := s.agentMessage(event, info, suffix, body, at)
+	if questionID != "" {
+		msg.ID = eventIdentity(event, info.Run, questionID)
+	}
 	// FT104-03: an async question goes out only while the user is away.
 	msg.AwayOnly = event == EventAgentQuestion && info.Async
 	s.dispatch(msg)
@@ -640,16 +670,18 @@ func (s *Service) AutoContinue(ws, run, status, body string) {
 	s.dispatch(s.agentMessage(EventAgentContinue, s.agentInfo(ws, run), suffix, body, s.now()))
 }
 
-// noteAgentState records a transition and reports whether it is a new event.
-// The same state is never sent twice, and a return to the same event state
-// within DedupWindow is merged into the first send. A run's first observation
-// carries the state's evidence time: if it predates this Service, it is the
-// snapshot the hub publishes for an already-existing Agent at startup, so it
-// only seeds the baseline (task notifications use the same s.started rule). A
-// state that happened after startup, including a brand-new Agent's error, is
-// sent normally.
-func (s *Service) noteAgentState(run, state string, at time.Time) bool {
-	now := s.now()
+// Compare completions on the turn clock even if several callbacks drain at
+// once. Other states retain their observation-time flap window.
+func (s *Service) agentDedupTime(state string, at time.Time) time.Time {
+	if state == "done" && !at.IsZero() {
+		return at
+	}
+	return s.now()
+}
+
+// noteAgentState reports a new question identity or a new state transition.
+func (s *Service) noteAgentState(run, state string, at time.Time, questionID string) bool {
+	now := s.agentDedupTime(state, at)
 	s.agentMu.Lock()
 	defer s.agentMu.Unlock()
 	if state == "" {
@@ -664,15 +696,34 @@ func (s *Service) noteAgentState(run, state string, at time.Time) bool {
 	if rt == nil {
 		rt = &agentRuntime{sent: map[string]time.Time{}}
 		s.agents[run] = rt
-		if at.IsZero() || at.Before(s.started) {
-			rt.lastState, rt.lastAt = state, at
-			return false
+	}
+	var seen bool
+	if questionID != "" {
+		if rt.questions == nil {
+			rt.questions = map[string]struct{}{}
 		}
+		_, seen = rt.questions[questionID]
+		rt.questions[questionID] = struct{}{}
+	}
+	// History can arrive in several snapshots, including after a live
+	// observation. Remember old question IDs without rearming a live state.
+	if at.IsZero() || at.Before(s.started) {
+		if rt.lastAt.Before(s.started) {
+			rt.lastState, rt.lastAt = state, at
+		}
+		return false
+	}
+	if questionID != "" {
+		rt.lastState, rt.lastAt = state, at
+		return !seen
 	}
 	// A turn shorter than the Agent poll arrives as done → done with a later
 	// state time: its working phase fell between two polls (EX1-09).
 	newTurn := state == "done" && rt.lastState == "done" && at.After(rt.lastAt)
 	if rt.lastState == state && !newTurn {
+		if at.After(rt.lastAt) {
+			rt.lastAt = at
+		}
 		return false
 	}
 	rt.lastState, rt.lastAt = state, at
@@ -690,8 +741,8 @@ func (s *Service) noteAgentState(run, state string, at time.Time) bool {
 // claimAgentSent stamps the dedup window once HandleAgentState has confirmed
 // the event will actually be dispatched, so suppressed Interrupted/Reset done
 // transitions do not poison rt.sent["done"].
-func (s *Service) claimAgentSent(run, state string) bool {
-	now := s.now()
+func (s *Service) claimAgentSent(run, state string, at time.Time) bool {
+	now := s.agentDedupTime(state, at)
 	s.agentMu.Lock()
 	defer s.agentMu.Unlock()
 	rt := s.agents[run]

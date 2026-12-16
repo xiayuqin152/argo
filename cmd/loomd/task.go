@@ -231,6 +231,10 @@ const taskHelp = `argo task — hand work to another CLI in the background
       published metadata: no refresh, queue dispatch or state writes. Cannot
       combine with --summary; --json is optional. For this team's active rounds:
       argo task list --run RUN --active --latest --counts
+  argo task du [--run RUN] [--json]
+      Measure saved task records and distinct linked worktrees on demand.
+      --run matches the recorded run exactly. Lists logical file sizes,
+      largest first, with active and ended totals. No symlink following or deletion.
   argo task worktree remove <id> [--force] [--ignore-protection] [--ignore-occupants]
                                          Removes a task's clean, merged worktree
                                          (branch kept). Files matched by
@@ -303,7 +307,11 @@ func taskCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		return printOutput(ids[0])
+		t, err := readRequiredTask(ids[0])
+		if err != nil {
+			return err
+		}
+		return printOutput(t)
 	case "status":
 		return taskStatus(args[1:])
 	case "compare-reports":
@@ -314,6 +322,8 @@ func taskCommand(args []string) error {
 		return taskRead(args[1:])
 	case "list", "ls":
 		return taskList(args[1:])
+	case "du":
+		return taskDU(args[1:])
 	case "board":
 		return taskBoard(args[1:])
 	case "preflight":
@@ -690,10 +700,11 @@ func parseTimeout(v string) (time.Duration, error) {
 	if v == "" || v == "0" {
 		return 0, nil
 	}
-	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-		return time.Duration(n) * time.Second, nil
+	duration := v
+	if _, err := strconv.ParseInt(v, 10, 64); err == nil {
+		duration += "s" // ParseDuration checks overflow when scaling seconds.
 	}
-	d, err := time.ParseDuration(v)
+	d, err := time.ParseDuration(duration)
 	if err != nil || d < 0 {
 		return 0, usageError(fmt.Errorf("invalid --timeout %q (seconds, or a duration like 10m)", v))
 	}
@@ -705,12 +716,20 @@ func usageError(err error) error {
 	return &control.Error{Msg: err.Error(), Code: control.CodeUsage}
 }
 
-// requireTasks fails with a usage-class error for an id that has no task
+// readRequiredTask fails with a usage-class error for an id that has no task
 // (never created, or already cleaned up), without the task directory's path.
+func readRequiredTask(id string) (providers.TaskMeta, error) {
+	t, err := providers.ReadTaskReadOnly(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return t, &control.Error{Msg: "任务不存在：" + model.OneLine(id), Code: control.CodeUsage}
+	}
+	return t, err
+}
+
 func requireTasks(ids []string) error {
 	for _, id := range ids {
-		if _, err := providers.ReadTask(id); errors.Is(err, os.ErrNotExist) {
-			return &control.Error{Msg: "任务不存在：" + model.OneLine(id), Code: control.CodeUsage}
+		if _, err := readRequiredTask(id); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -807,6 +826,12 @@ func taskWait(args []string) error {
 		}
 	}
 	tasks, err := wait(ids, timeout)
+	if errors.Is(err, os.ErrNotExist) {
+		// A selected record may have been cleaned up while we waited.
+		if missing := requireTasks(ids); missing != nil {
+			return missing
+		}
+	}
 	if err != nil && !errors.Is(err, providers.ErrWaitTimeout) {
 		return err
 	}
@@ -825,6 +850,7 @@ func taskWait(args []string) error {
 	if *anyReady {
 		return printWaitAny(tasks, *asJSON, *summary, *processOnly, timedOut, stuck, *active)
 	}
+	ready, pending := partitionWaitTasks(tasks, *processOnly, *active)
 
 	if *asJSON {
 		var rows any = tasks
@@ -845,7 +871,7 @@ func taskWait(args []string) error {
 			if *active {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutputWithMeta(t.ID, &t); err != nil {
+				if err := printOutput(t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -855,7 +881,7 @@ func taskWait(args []string) error {
 			}
 		}
 	}
-	return waitExit(taskWaitCode(tasks, *processOnly, timedOut))
+	return waitExit(taskWaitCode(ready, *processOnly, timedOut || len(pending) > 0))
 }
 
 func waitExit(code int) error {
@@ -868,18 +894,7 @@ func waitExit(code int) error {
 // printWaitAny prints the ready tasks of `task wait --any` and the ids still
 // pending; the exit code is that of the ready tasks alone.
 func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, timedOut bool, stuck map[string]providers.TaskStuck, frozen bool) error {
-	ready, pending := []providers.TaskMeta{}, []string{}
-	isReady := providers.TaskReady
-	if frozen {
-		isReady = providers.TaskExecutionReady
-	}
-	for _, t := range tasks {
-		if isReady(t, processOnly) {
-			ready = append(ready, t)
-		} else {
-			pending = append(pending, t.ID)
-		}
-	}
+	ready, pending := partitionWaitTasks(tasks, processOnly, frozen)
 	if asJSON {
 		var rows any = ready
 		if summary {
@@ -897,7 +912,7 @@ func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, time
 			if frozen {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutputWithMeta(t.ID, &t); err != nil {
+				if err := printOutput(t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -913,6 +928,23 @@ func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, time
 		}
 	}
 	return waitExit(taskWaitCode(ready, processOnly, timedOut && len(ready) == 0))
+}
+
+// Both wait modes base report exit codes on executions that are ready.
+func partitionWaitTasks(tasks []providers.TaskMeta, processOnly, frozen bool) ([]providers.TaskMeta, []string) {
+	ready, pending := []providers.TaskMeta{}, []string{}
+	isReady := providers.TaskReady
+	if frozen {
+		isReady = providers.TaskExecutionReady
+	}
+	for _, t := range tasks {
+		if isReady(t, processOnly) {
+			ready = append(ready, t)
+		} else {
+			pending = append(pending, t.ID)
+		}
+	}
+	return ready, pending
 }
 
 // Failure > blocker > incomplete report > observation timeout (124). A semantic
@@ -991,38 +1023,43 @@ func taskRead(args []string) error {
 	var all strings.Builder
 	var offset int64
 	generation := t.Attempts
+	initial := true
 	for {
 		fresh, chunk, next, err := providers.TaskTranscriptSnapshot(id, offset, generation)
 		if err != nil {
 			return err
 		}
 		if fresh.Attempts != generation {
-			all.Reset()
 			offset = 0
+			if initial {
+				all.Reset()
+			} else {
+				fmt.Printf("\n[retry generation %d]\n", fresh.Attempts)
+			}
 		}
 		t, generation = fresh, fresh.Attempts
-		all.WriteString(chunk)
-		if next == offset {
+		if initial {
+			all.WriteString(chunk)
+		} else {
+			_, _ = os.Stdout.WriteString(chunk)
+		}
+		// A terminal snapshot can still have more than one chunk to read.
+		if next != offset {
+			offset = next
+			continue
+		}
+		if initial {
+			writeTailLines(os.Stdout, all.String(), *lines)
+			all.Reset()
+			initial = false
+		}
+		if !*follow || t.Ended() {
 			break
 		}
-		offset = next
-	}
-	writeTailLines(os.Stdout, all.String(), *lines)
-	for *follow && !t.Ended() {
 		time.Sleep(500 * time.Millisecond)
-		if t, err = providers.RefreshTask(id); err != nil {
+		if _, err = providers.RefreshTask(id); err != nil {
 			return err
 		}
-		var fresh providers.TaskMeta
-		var text string
-		if fresh, text, offset, err = providers.TaskTranscriptSnapshot(id, offset, generation); err != nil {
-			return err
-		}
-		if fresh.Attempts != generation {
-			fmt.Printf("\n[retry generation %d]\n", fresh.Attempts)
-		}
-		t, generation = fresh, fresh.Attempts
-		_, _ = os.Stdout.WriteString(text)
 	}
 	if t.Ended() && (t.Status != providers.TaskDone || *follow) {
 		fmt.Println(taskLine(t))
@@ -1244,12 +1281,8 @@ func writeTailLines(w io.StringWriter, text string, lines int) {
 	_, _ = w.WriteString("\n")
 }
 
-func printOutput(id string) error {
-	return printOutputWithMeta(id, nil)
-}
-
-func printOutputWithMeta(id string, meta *providers.TaskMeta) error {
-	path, err := providers.TaskFile(id, "output.md")
+func printOutput(t providers.TaskMeta) error {
+	path, err := providers.TaskFile(t.ID, "output.md")
 	if err != nil {
 		return err
 	}
@@ -1266,14 +1299,8 @@ func printOutputWithMeta(id string, meta *providers.TaskMeta) error {
 			_, _ = os.Stdout.WriteString("\n")
 		}
 	}
-	emptySearches := 0
-	if meta != nil {
-		emptySearches = meta.EmptySearches
-	} else if t, err := providers.ReadTask(id); err == nil {
-		emptySearches = t.EmptySearches
-	}
-	if emptySearches > 0 {
-		fmt.Println(providers.EmptySearchNote(emptySearches))
+	if t.EmptySearches > 0 {
+		fmt.Println(providers.EmptySearchNote(t.EmptySearches))
 	}
 	return nil
 }

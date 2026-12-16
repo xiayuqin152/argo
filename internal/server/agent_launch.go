@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"loom/internal/install"
 	"loom/internal/loginenv"
 	"loom/internal/ptyd"
+	"loom/internal/worktreesetup"
 )
 
 // profileView is one agent CLI of GET /api/agents/profiles (api.md v1.21).
@@ -65,10 +67,11 @@ func (s *Server) agentProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]profileView, 0, len(profiles))
 	now := time.Now()
+	login := s.loginEnvSnapshot()
 	for _, p := range profiles {
 		v := profileView{Name: p.Name, Engine: p.Engine, Command: p.Command, Path: p.Path, Version: p.Version, Available: p.Available, Source: p.Source, Hidden: p.Hidden, Alias: p.Alias, FallbackModels: p.FallbackModels}
 		v.Args, v.NativeHome, v.Models = p.Args, p.NativeHome, p.Models
-		v.SessionHome, v.SessionHomeSource = providers.EffectiveHome(p.Profile)
+		v.SessionHome, v.SessionHomeSource = providers.EffectiveHome(p.Profile, login)
 		if p.Available && !p.Hidden && (p.Engine == "claude" || p.Engine == "codex") {
 			if _, err := providers.LaunchAutonomy(p.Profile, "", providers.AutonomyWorkspace); err != nil {
 				v.FixedPermission = err.Error()
@@ -130,10 +133,8 @@ func findProfile(name string) (model.Profile, error) {
 }
 
 func findProfileIn(profiles []model.Profile, name string) (model.Profile, error) {
-	for _, p := range profiles {
-		if strings.EqualFold(p.Name, name) || strings.EqualFold(p.Command, name) {
-			return p, nil
-		}
+	if p, ok := providers.MatchProfile(name, profiles); ok {
+		return p, nil
 	}
 	return model.Profile{}, invalid("没有名为 %q 的 Agent 配置", name)
 }
@@ -141,13 +142,14 @@ func findProfileIn(profiles []model.Profile, name string) (model.Profile, error)
 // agentRequest is one Agent launch of POST /api/agents. A launch that waits
 // for its worktree's initialisation keeps it in its pending record (FT72-02).
 type agentRequest struct {
-	AwaitViewer bool   `json:"awaitViewer,omitempty"` // explicit page launch intent; pending setup keeps it
-	WS          string `json:"ws"`
-	CWD         string `json:"cwd"`
-	Profile     string `json:"profile"`
-	Cols        int    `json:"cols,omitempty"`
-	Rows        int    `json:"rows,omitempty"`
-	Context     string `json:"context"`
+	AwaitViewer bool          `json:"awaitViewer,omitempty"` // explicit page launch intent; pending setup keeps it
+	WS          string        `json:"ws"`
+	CWD         string        `json:"cwd"`
+	Profile     string        `json:"profile"`
+	Cols        int           `json:"cols,omitempty"`
+	Rows        int           `json:"rows,omitempty"`
+	Context     string        `json:"context"`
+	Display     *ptyd.Display `json:"display,omitempty"`
 	// Leader starts the team-orchestration mode. Ordinary agents are the
 	// default; the choice is stored on the run and kept by resume/fork.
 	Leader       bool                     `json:"leader,omitempty"`
@@ -156,14 +158,18 @@ type agentRequest struct {
 	// workspace-shell, workspace, readonly); empty or full keeps the
 	// ordinary full-permission default. A pending launch keeps it too.
 	Autonomy string `json:"autonomy,omitempty"`
-	// Prompt is an optional opening message typed in once the new CLI is
-	// ready (v1.29 launch presets). It uses the one delivery path
-	// (Deliver, v1.22 #6), never a separate PTY injection.
-	Prompt string `json:"prompt,omitempty"`
+	// Prompt and Images form one optional opening message, queued before
+	// the terminal is visible and delivered once the CLI is ready.
+	Prompt string   `json:"prompt,omitempty"`
+	Images []string `json:"images,omitempty"`
 	// Budget sets the run's soft guardrail at launch (BG budget). Zero or an
 	// absent budget starts with no guardrail; the card menu can add one
 	// later.
 	Budget *budgetRequest `json:"budget,omitempty"`
+}
+
+func (r agentRequest) openingMessage() queueItem {
+	return queueItem{Text: r.Prompt, Images: r.Images, Submit: true, Source: "quick-command"}
 }
 
 func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
@@ -225,19 +231,23 @@ func (s *Server) launchAutonomy(p model.Profile, cwd, level string) (string, err
 
 // resolveAgent checks and resolves everything a launch needs except the
 // worktree initialisation: a launch that waits for it fails now, not minutes
-// later. req.CWD and req.Prompt are replaced by their checked forms.
+// later. The working directory and opening message are checked again on retry.
 func (s *Server) resolveAgent(req *agentRequest) (model.Profile, string, error) {
-	if req.Prompt != "" {
-		cleaned, err := checkQueueText(req.Prompt)
+	if req.openingMessage().hasContent() {
+		images, err := checkQueueImages(req.Images)
 		if err != nil {
 			return model.Profile{}, "", err
 		}
-		req.Prompt = cleaned
+		prompt, err := checkQueueTextFor(req.Prompt, len(images) > 0)
+		if err != nil {
+			return model.Profile{}, "", err
+		}
+		req.Prompt, req.Images = prompt, images
 	}
 	if err := checkContext(req.Context); err != nil {
 		return model.Profile{}, "", err
 	}
-	cwd, err := s.terminalCWD(req.WS, req.CWD)
+	cwd, err := s.terminalLaunchCWD(req.WS, req.CWD, req.Context)
 	if err != nil {
 		return model.Profile{}, "", err
 	}
@@ -272,11 +282,9 @@ func (s *Server) resolveAgent(req *agentRequest) (model.Profile, string, error) 
 // startAgent creates run id and starts its CLI. pending: the run directory
 // already exists (a pending launch's record, CreatePending).
 func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.Profile, cli string) (ptyd.Info, error) {
-	awaitViewer := req.AwaitViewer && p.Engine == "codex"
-	if awaitViewer {
-		if err := s.PTY.RequireViewer(); err != nil {
-			return ptyd.Info{}, err
-		}
+	awaitViewer, err := s.viewerIntent(p.Engine, req.AwaitViewer)
+	if err != nil {
+		return ptyd.Info{}, err
 	}
 	now := time.Now().UTC()
 	m := model.Manifest{Version: 1, ID: id, Created: now, CWD: req.CWD, Profile: p, WorkspaceID: req.WS, LaunchID: store.UUID(), Leader: req.Leader, Autonomy: req.Autonomy}
@@ -293,11 +301,15 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	if err := providers.CaptureLeadPrompt(&m); err != nil {
 		return ptyd.Info{}, err
 	}
-	m.NativeHome, _ = providers.EffectiveHome(p)
-	if p.Engine == "claude" || p.Engine == "codex" {
-		if m.NativeHome == "" {
-			return ptyd.Info{}, providers.EffectiveHomeError(p)
-		}
+	// Pick the home and check inherited grants against the same environment
+	// that starts the CLI, before creating a run or promoting a pending one.
+	env, note := s.agentEnv(req.CWD)
+	m.NativeHome, _ = providers.EffectiveHome(p, env)
+	if (p.Engine == "claude" || p.Engine == "codex") && m.NativeHome == "" {
+		return ptyd.Info{}, providers.EffectiveHomeError(p, env)
+	}
+	if err := providers.CheckReadonlyLaunch(m, env); err != nil {
+		return ptyd.Info{}, fmt.Errorf("%w：%w", errInvalid, err)
 	}
 	if p.Engine == "claude" {
 		m.RootSessionID = store.UUID()
@@ -311,14 +323,7 @@ func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.P
 	if err := create(m); err != nil {
 		return ptyd.Info{}, err
 	}
-	info, err := s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, awaitViewer)
-	if err != nil {
-		return ptyd.Info{}, err
-	}
-	if err := s.launchFirst(info.ID, "quick-command", m, req.Prompt, true, awaitViewer); err != nil {
-		return ptyd.Info{}, err
-	}
-	return info, nil
+	return s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, req.openingMessage(), env, note, awaitViewer, req.Display)
 }
 
 // profileExecutable resolves the file to start for a profile. An alias or
@@ -331,7 +336,7 @@ func profileExecutable(p model.Profile) (string, error) {
 	return providers.Executable(p)
 }
 
-// launchAgent starts the CLI at path cli for manifest m in a new terminal of
+// LaunchAgent starts the CLI at path cli for manifest m in a new terminal of
 // workspace ws: the one launch path of createAgent, sessions and fork. Claude
 // gets observer hooks (Codex registers none: its state comes from its rollout
 // and process, providers/codex.go); the lead prompt only in an explicit Leader
@@ -339,18 +344,45 @@ func profileExecutable(p model.Profile) (string, error) {
 // Agent run with the generic terminal state (cli_more 缺口 6): drawer, Agent
 // review, fork source and restore work as for the other runs.
 func (s *Server) LaunchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
-	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, viewer...)
+	env, note := s.agentEnv(cwd)
+	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, queueItem{}, env, note, len(viewer) > 0 && viewer[0], nil)
 }
 
-func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
-	awaitViewer := len(viewer) > 0 && viewer[0] && m.Profile.Engine == "codex"
+func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, opening queueItem, env []string, envNote string, viewer bool, display *ptyd.Display) (info ptyd.Info, err error) {
+	awaitViewer := viewer && m.Profile.Engine == "codex"
+	hasOpening := opening.hasContent()
+	if hasOpening || awaitViewer {
+		q, queueErr := s.queue.get(m.ID)
+		if queueErr != nil {
+			return ptyd.Info{}, queueErr
+		}
+		// Keep the same queue pinned until ptyd publishes the terminal.
+		defer s.queue.release(m.ID, q)
+		if err := q.beginStart(m.ID, opening); err != nil {
+			return ptyd.Info{}, err
+		}
+		defer func() {
+			if err != nil {
+				q.finishStart(false)
+				return
+			}
+			s.watchQueueStart(info.ID, m, q, hasOpening)
+		}()
+	}
 	p := m.Profile
-	env, envNote := s.agentEnv(cwd)
+	if m.Resume && (p.NativeHome != "" || !providers.IsNativeCommand(p)) {
+		// Restores may inherit a different login environment. An
+		// undeclared wrapper still needs to find the original session.
+		if err := providers.CheckNativeHome(m.NativeHome, p, env); err != nil {
+			return ptyd.Info{}, err
+		}
+	}
 	// The wrapper and the Agent outlive this serve and its version directory;
 	// pruning after an upgrade must not delete the binary they call back into.
 	exe := install.StablePath(s.Exe)
 	args := append([]string(nil), p.Args...)
 	if p.Engine == "claude" || p.Engine == "codex" {
+		env = providers.AgentHomeEnvironment(env, m)
 		var err error
 		if args, err = providers.LaunchArgs(m, exe, env); err != nil {
 			return ptyd.Info{}, err
@@ -367,8 +399,11 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	} else {
 		env = append(env, memEnv...)
 	}
-	if err := store.WriteCache(m.ID, launchEnvFile, launchEnvNote{Launch: m.LaunchID, Note: envNote}); err != nil {
-		log.Printf("agent %s: launch environment note: %v", m.ID, err)
+	// Missing notes and those from a previous launch already read as empty.
+	if envNote != "" {
+		if err := store.WriteCache(m.ID, launchEnvFile, launchEnvNote{Launch: m.LaunchID, Note: envNote}); err != nil {
+			log.Printf("agent %s: launch environment note: %v", m.ID, err)
+		}
 	}
 	env = append(env, "LOOM_RUN_ID="+m.ID, "LOOM_RUN_DIR="+dir, "LOOM_LAUNCH_ID="+m.LaunchID)
 	if p.Engine == "claude" {
@@ -399,7 +434,7 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	if p.Alias {
 		// The alias/function must expand inside the user's login shell; the
 		// shell becomes the process _agent supervises.
-		inner := providers.LoginShellCommand(append([]string{p.Command}, args...))
+		inner := providers.LoginShellCommandIn(cwd, append([]string{p.Command}, args...), providers.AgentHomeEnvironment(nil, m)...)
 		command = append([]string{exe, "_agent", m.ID, "--"}, inner...)
 	}
 	// Older wrappers reject this argument before starting any child. The
@@ -427,9 +462,13 @@ func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, col
 	defer s.ends.lockRun(m.ID)()
 	// 终端 Title 是 ptyd 的用户固定名。AutoTitle 标识被包装的真实 CLI，
 	// 不阻止 OSC 回写；managed 名称仍使用 Agent 的 resolved title。
-	info, err := s.PTY.Create(ptyd.CreateSpec{AwaitViewer: awaitViewer, WS: ws, WSName: s.workspaceName(ws), CWD: cwd, Command: command, Env: env, ShellEnv: s.terminalEnvFor(cwd), Cols: cols, Rows: rows, AutoTitle: p.Name, Agent: meta, Context: context, Trust: trust})
-	if err == nil && awaitViewer {
-		err = s.holdViewerStart(info.ID, m, "")
+	info, err = s.PTY.Create(ptyd.CreateSpec{
+		AwaitViewer: awaitViewer, WS: ws, WSName: s.workspaceName(ws), CWD: cwd, Command: command, Env: env,
+		ShellEnv: s.terminalEnvFor(cwd), Cols: cols, Rows: rows, Display: display,
+		AutoTitle: p.Name, Agent: meta, Context: context, Trust: trust,
+	})
+	if err == nil && s.sessions != nil {
+		s.sessions.AddHome(p.Engine, m.NativeHome)
 	}
 	if err == nil && watch != nil {
 		s.goBG(func() { s.watchTrust(watch, info.ID) })
@@ -502,13 +541,28 @@ func (s *Server) envDiff(m model.Manifest) *envView {
 // directory stays in front of the login shell's PATH. note is the reason
 // the login shell was not used, "" when it was.
 func (s *Server) agentEnv(cwd string) (env []string, note string) {
-	env, note = s.agentEnvFrom(cwd)
+	env, note = s.agentBaseEnv()
+	return append(env, worktreesetup.EnvForDir(cwd)...), note
+}
+
+// Session selection needs the launch home before the session's cwd is known.
+// Worktree-specific entries add ARGO_* values only, once the cwd is resolved.
+func (s *Server) agentBaseEnv() (env []string, note string) {
+	env, note = s.agentEnvFrom(slices.Clone(s.terminalEnv()))
 	// U175: whatever PATH the Agent gets keeps the user's tool directories.
 	return hostenv.ToolPathEnv(env), note
 }
 
-func (s *Server) agentEnvFrom(cwd string) (env []string, note string) {
-	term := slices.Clone(s.terminalEnvFor(cwd))
+func (s *Server) loginEnvSnapshot() []string {
+	if s.LoginEnvPeek != nil {
+		if env, ok := s.LoginEnvPeek(); ok {
+			return env
+		}
+	}
+	return nil
+}
+
+func (s *Server) agentEnvFrom(term []string) (env []string, note string) {
 	if s.LoginEnv == nil {
 		return term, ""
 	}

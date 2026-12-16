@@ -303,6 +303,36 @@ func TestAcceptSurvivesEMFILE(t *testing.T) {
 	}
 }
 
+func TestCanceledCallAfterDial(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := callStream(ctx, client, "cli.request", nil, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("client cancellation before dispatch: %v", err)
+	}
+}
+
+func TestCancellationDuringGateSkipsHandler(t *testing.T) {
+	s := NewServer()
+	defer s.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.SetGate(func(int, *Request) error {
+		cancel()
+		return nil
+	})
+	s.Handle("cli.request", func(context.Context, Request) (any, error) {
+		t.Fatal("dispatched after cancellation in gate")
+		return nil, nil
+	})
+	peer := peercred.Process{PID: os.Getpid(), Start: procid.Start(os.Getpid())}
+	r := s.call(ctx, peer, Request{Method: "cli.request"})
+	if r.Code != CodeFailed || r.Error != context.Canceled.Error() {
+		t.Fatalf("canceled request: %+v", r)
+	}
+}
+
 func TestClientCancellationReachesHandler(t *testing.T) {
 	s := startServer(t)
 	entered, stopped := make(chan struct{}), make(chan struct{})

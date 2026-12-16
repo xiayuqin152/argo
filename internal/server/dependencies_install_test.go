@@ -48,13 +48,13 @@ func isolateDependencies(t *testing.T, e *env) {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", filepath.Join(e.home, "data"))
 	t.Setenv("PATH", t.TempDir())
-	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"} {
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(key, "")
 	}
 	e.s.RG = FindRG
 }
 
-func rgArchive(t *testing.T) []byte {
+func rgArchive(t *testing.T) ([]byte, string) {
 	t.Helper()
 	release, err := rgdist.For(runtime.GOARCH)
 	if err != nil {
@@ -81,7 +81,27 @@ func rgArchive(t *testing.T) []byte {
 	old := rgdist.Releases
 	rgdist.Releases = map[string]rgdist.Release{runtime.GOARCH: release}
 	t.Cleanup(func() { rgdist.Releases = old })
-	return out.Bytes()
+	return out.Bytes(), "/" + rgdist.Tarball(release)
+}
+
+func vscodeArchivePath(t *testing.T) string {
+	t.Helper()
+	layout, err := vscode.DefaultLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "/openvscode-server-" + vscode.Version + "-linux-" + layout.Arch + ".tar.gz"
+}
+
+// Local port probes are not downloads and must not trip a gate or cancel it.
+func archiveServer(path string, download http.HandlerFunc) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		download(w, r)
+	}))
 }
 
 // Uses the actual pinned VS Code archive over local HTTP, without changing its
@@ -102,17 +122,8 @@ func TestBackgroundDependencies(t *testing.T) {
 	a, _ := e.repos()
 	ws := e.workspace(a)
 	isolateDependencies(t, e)
-	rg := rgArchive(t)
-	rgRelease, err := rgdist.For(runtime.GOARCH)
-	if err != nil {
-		t.Fatal(err)
-	}
-	layout, err := vscode.DefaultLayout()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rgPath := "/" + rgdist.Tarball(rgRelease)
-	vscodePath := "/openvscode-server-" + vscode.Version + "-linux-" + layout.Arch + ".tar.gz"
+	rg, rgPath := rgArchive(t)
+	vscodePath := vscodeArchivePath(t)
 	releaseDownload := make(chan struct{})
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(releaseDownload) })
@@ -229,12 +240,12 @@ func TestDependencyRetrySingleFlight(t *testing.T) {
 	}
 	e := newEnv(t)
 	isolateDependencies(t, e)
-	rg := rgArchive(t)
+	rg, rgPath := rgArchive(t)
 	gate := make(chan struct{})
 	var once sync.Once
 	attempts := make(chan struct{}, 64)
 	var count atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := archiveServer(rgPath, func(w http.ResponseWriter, r *http.Request) {
 		count.Add(1)
 		attempts <- struct{}{}
 		select {
@@ -242,7 +253,7 @@ func TestDependencyRetrySingleFlight(t *testing.T) {
 			w.Write(rg)
 		case <-r.Context().Done():
 		}
-	}))
+	})
 	defer up.Close()
 	defer e.s.Close()
 	defer once.Do(func() { close(gate) })
@@ -308,7 +319,11 @@ func TestDependencyDownloadStopsWhenServerCloses(t *testing.T) {
 	e := newEnv(t)
 	isolateDependencies(t, e)
 	started, stopped := make(chan struct{}), make(chan struct{})
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(started); <-r.Context().Done(); close(stopped) }))
+	up := archiveServer(vscodeArchivePath(t), func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	})
 	defer up.Close()
 	defer e.s.Close()
 	old := vscode.URLBase

@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"loom/internal/agent/providers"
 )
 
 // TestDiscoverHomesWrapperKinds covers US-11 and US-04: a wrapper whose
@@ -22,7 +20,7 @@ func TestDiscoverHomesWrapperKinds(t *testing.T) {
 	t.Setenv("CODEX_HOME_ALT", "")
 	t.Setenv("PATH", filepath.Join(base, "bin"))
 	t.Setenv("LOOM_CLI_PATH", filepath.Join(base, "noci"))
-	for _, p := range []string{"bin", "noci", "home/.claude", "home/.codex-alt", "config/loom"} {
+	for _, p := range []string{"bin", "noci", "home/.claude", "home/.codex-alt/jobs", "config/loom"} {
 		if err := os.MkdirAll(filepath.Join(base, p), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -33,14 +31,18 @@ func TestDiscoverHomesWrapperKinds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	script("codex-alt", "export CODEX_HOME=\"${CODEX_HOME_ALT:-$HOME/.codex-alt}\"\nexec codex \"$@\"\n")
+	if err := os.Symlink(filepath.Join(base, "home", ".codex-alt", "jobs"), filepath.Join(base, "home", "jobs")); err != nil {
+		t.Fatal(err)
+	}
+	script("codex-alt", "export CODEX_HOME=\"${CODEX_HOME_ALT:-$HOME/jobs/..}\"\nexec codex \"$@\"\n")
 	script("mycc", "exec claude --model kiro \"$@\"\n")
 	script("tmpcc", "export CLAUDE_CONFIG_DIR=\"$(mktemp -d)\"\nexec claude \"$@\"\n")
 	writeFile(t, filepath.Join(base, "config", "loom", "config.json"), `{"profiles":[`+
 		`{"name":"alt","engine":"codex","command":"codex-alt"},`+
+		`{"name":"Native","engine":"codex","command":"codex"},`+
+		`{"name":"Shell","engine":"codex","command":"codex","alias":true,"models":["vendor/x"]},`+
 		`{"name":"kiro","engine":"claude","command":"mycc","models":["kiro/*"]},`+
 		`{"name":"tmp","engine":"claude","command":"tmpcc"}]}`)
-	t.Cleanup(providers.DetectCLIsNow)
 
 	homes, uncovered, warnings := discoverHomes()
 	if len(warnings) != 0 {
@@ -53,6 +55,13 @@ func TestDiscoverHomesWrapperKinds(t *testing.T) {
 	alt := byPath[filepath.Join(base, "home", ".codex-alt")]
 	if alt.Engine != "codex" || alt.Label != "alt" {
 		t.Fatalf("codex-alt home not scanned: %+v", homes)
+	}
+	codex := byPath[filepath.Join(base, "home", ".codex")]
+	if codex.Label != "Native" || len(codex.Wrappers) != 1 || codex.Wrappers[0].Name != "Shell" || codex.Wrappers[0].Command != "" {
+		t.Fatalf("shell alias displaced native label or offered a file edit: %+v", codex)
+	}
+	if name, declared, _ := cliOf(&fileState{Engine: "codex"}, codex, Run{}, false, "vendor/x"); name != "Shell" || !declared {
+		t.Fatalf("lost model attribution for an alias sharing the native home: %q", name)
 	}
 	claude := byPath[filepath.Join(base, "home", ".claude")]
 	if len(claude.Wrappers) != 1 || claude.Wrappers[0].Name != "kiro" || len(claude.Wrappers[0].Models) != 1 || claude.Wrappers[0].Models[0] != "kiro/*" {
@@ -148,13 +157,13 @@ func TestAttributionBySessionRunAndDeclaredModel(t *testing.T) {
 	// Saving an exact model into dscc's profile changes the next summary's
 	// attribution without rescanning or duplicating the model's own bucket.
 	svc.mu.Lock()
-	home := svc.homeSet[claude]
+	home := svc.homeSet[homeKey{"claude", claude}]
 	for i := range home.Wrappers {
 		if home.Wrappers[i].Name == "dscc" {
 			home.Wrappers[i].Models = []string{"claude-opus-5-5"}
 		}
 	}
-	svc.homeSet[claude] = home
+	svc.homeSet[homeKey{"claude", claude}] = home
 	svc.mu.Unlock()
 	claimed := svc.Summary(1)
 	byCLI := map[string]Rank{}
@@ -169,6 +178,76 @@ func TestAttributionBySessionRunAndDeclaredModel(t *testing.T) {
 	}
 	if got := byCLI["mycc"]; got.Input != 40 {
 		t.Fatalf("exact claim captured a different model: %+v", got)
+	}
+}
+
+func TestAttributionByNativeHome(t *testing.T) {
+	base := t.TempDir()
+	const sid = "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b"
+	const stamp = "2026-11-02T10:00:00+08:00"
+	rollout := filepath.Join("sessions", "2026", "11", "02", "rollout-"+sid+".jsonl")
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	homes := []Home{
+		{Engine: "codex", Path: a, Label: "home-a"},
+		{Engine: "codex", Path: b, Label: "home-b"},
+		{Engine: "codex", Path: filepath.Join(base, "c"), Label: "external"},
+	}
+	for i, tokens := range []int64{3_000_000, 2_000_000, 1_000_000} {
+		writeFile(t, filepath.Join(homes[i].Path, rollout), codexTurn(stamp, base, "gpt-5")+codexTokens(stamp, tokens, 0, 0))
+	}
+	// An alias encountered first must not hide the named rollout or its
+	// session binding, even when the profile enumeration order changes.
+	links := filepath.Join(base, "0-links")
+	if err := os.MkdirAll(filepath.Join(links, "sessions"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(a, rollout), filepath.Join(links, "sessions", "copy.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	homes = append([]Home{{Engine: "codex", Path: links, Label: "links"}}, homes...)
+	appendFile(t, filepath.Join(a, rollout), line(map[string]any{"type": "event_msg", "timestamp": stamp,
+		"payload": map[string]any{"type": "task_complete", "turn_id": "a", "error": map[string]any{"message": "429 Too Many Requests"}}}))
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(a, alias); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(base, "config.json")
+	writeFile(t, config, `{"usage":{"pricing":{"gpt-5":{"input":1}}}}`)
+	svc, err := New(Options{
+		StateFile: filepath.Join(base, "usage.json"), ConfigFile: config, Homes: homes,
+		Location: fixedNow().Location(), Now: fixedNow,
+		Runs: func() ([]Run, error) {
+			return []Run{
+				{ID: "new", CLI: "cli-b", Engine: "codex", Sessions: []string{sid}, NativeHome: b},
+				{ID: "old", CLI: "cli-a", Engine: "codex", Sessions: []string{sid}, Transcript: filepath.Join(alias, rollout), NativeHome: b},
+				{ID: "previous", CLI: "previous-b", Engine: "codex", Sessions: []string{sid}, Transcript: filepath.Join(b, rollout)},
+				{ID: "unknown", CLI: "unbound", Engine: "codex", Sessions: []string{sid}},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+	sum := svc.Summary(1)
+	if sum.Totals.Cost == nil || *sum.Totals.Cost != 6 || sum.Totals.Requests != 3 {
+		t.Fatalf("totals: %+v", sum.Totals)
+	}
+	if len(sum.ByAgent) != 3 || len(sum.ByCLI) != 3 {
+		t.Fatalf("same session across homes: byAgent=%+v byCLI=%+v", sum.ByAgent, sum.ByCLI)
+	}
+	for i, want := range []struct {
+		run, cli string
+		cost     float64
+	}{{"old", "cli-a", 3}, {"new", "cli-b", 2}, {"", "external", 1}} {
+		agent, cli := sum.ByAgent[i], sum.ByCLI[i]
+		if agent.Run != want.run || agent.Cost == nil || *agent.Cost != want.cost ||
+			cli.Name != want.cli || cli.Cost == nil || *cli.Cost != want.cost {
+			t.Errorf("want %+v, got agent=%+v cli=%+v", want, agent, cli)
+		}
+	}
+	if got := svc.UpstreamStatus(1).ByCLI; len(got) != 1 || got[0].Name != "cli-a" || got[0].Requests != 1 {
+		t.Errorf("upstream CLI: %+v", got)
 	}
 }
 
@@ -258,5 +337,114 @@ func TestOtherGroupsByTopLevelDirectory(t *testing.T) {
 		if g.Name != w.Name || g.Path != w.Path || g.Addable != w.Addable || g.Input != inputs[i] {
 			t.Errorf("row %d: %+v, want %+v input %d", i, g, w, inputs[i])
 		}
+	}
+}
+
+// With no process HOME, only explicit absolute directories are discoverable.
+// The two engines have different transcript roots even in one directory.
+func TestDiscoverHomesWithoutUserHome(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	if _, err := New(Options{}); err == nil {
+		t.Fatal("created usage state without HOME or an absolute XDG root")
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("PATH", base)
+	t.Setenv("LOOM_CLI_PATH", base)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	const sid = "aaaaaaaa-0000-0000-0000-000000000010"
+	const stamp = "2026-11-02T10:00:00+08:00"
+	home := filepath.Join(base, "native")
+	writeFile(t, filepath.Join(home, "projects", "-w", sid+".jsonl"), claudeRecord("cc", stamp, base, "A", 10, 1, 0, 0))
+	writeFile(t, filepath.Join(home, "sessions", "rollout-"+sid+".jsonl"), codexTurn(stamp, base, "B")+codexTokens(stamp, 20, 2, 0))
+	config := filepath.Join(base, "config", "loom", "config.json")
+	svc, err := New(Options{Location: fixedNow().Location(), Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	scan(t, svc)
+	if empty := svc.Summary(1); len(empty.Coverage.Sources) != 0 || empty.Totals.Total != 0 || len(empty.Warnings) == 0 {
+		t.Fatalf("without native homes: %+v, %+v warnings=%v", empty.Coverage, empty.Totals, empty.Warnings)
+	}
+	writeFile(t, config, `{"profiles":[{"name":"profile-cc","engine":"claude","command":"cc","native_home":"`+home+`"}]}`)
+	scan(t, svc)
+	first := svc.Summary(1)
+	if len(first.Coverage.Sources) != 1 || first.Today.Input != 10 || len(first.Warnings) == 0 {
+		t.Fatalf("without HOME: %+v, %+v warnings=%v", first.Coverage, first.Today, first.Warnings)
+	}
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	scan(t, svc)
+	got := svc.Summary(1)
+	if len(got.Warnings) > 0 || len(got.Coverage.Sources) != 2 || len(got.ByCLI) != 2 ||
+		got.Today.Requests != 2 || got.Today.Input != 28 || got.Today.CacheRead != 2 {
+		t.Fatalf("two engines sharing an explicit directory: %+v, %+v warnings=%v", got.Coverage, got.ByCLI, got.Warnings)
+	}
+}
+
+// Only a subagent in the binding's home is recent. A different copy of
+// the session in the launch home must not take that agent's name.
+func TestRunsForRecentTranscripts(t *testing.T) {
+	const sid = "aaaaaaaa-0000-0000-0000-000000000012"
+	a, b := t.TempDir(), t.TempDir()
+	main := filepath.Join(a, "projects", "-w", sid+".jsonl")
+	sub := filepath.Join(a, "projects", "-w", sid, "subagents", "agent-a.jsonl")
+	other := filepath.Join(b, "projects", "-w", sid+".jsonl")
+	files := map[string]Home{sub: {Engine: "claude", Path: a}, other: {Engine: "claude", Path: b}}
+	legacy := Run{ID: "legacy", Engine: "claude", Sessions: []string{sid}}
+	bound := Run{ID: "bound", Engine: "claude", Sessions: []string{sid}, NativeHome: b, Transcript: main}
+	if got := RunsForTranscripts([]Run{bound, legacy}, files); len(got) != 1 || got[sub].ID != "bound" {
+		t.Errorf("subagent with inactive main: %+v", got)
+	}
+	delete(files, sub)
+	if got := RunsForTranscripts([]Run{bound}, files); len(got) != 0 {
+		t.Errorf("absent bound home charged to launch home: %+v", got)
+	}
+	if got := RunsForTranscripts([]Run{legacy}, files); len(got) != 1 || got[other].ID != "legacy" {
+		t.Errorf("unambiguous historical run: %+v", got)
+	}
+	// An older explicit owner still wins when narrowing the live window
+	// makes this session look unique to a newer, pathless manifest.
+	for _, explicit := range []Run{
+		{ID: "path", Engine: "claude", Sessions: []string{sid}, Transcript: other},
+		{ID: "home", Engine: "claude", Sessions: []string{sid}, NativeHome: b},
+	} {
+		if got := RunsForTranscripts([]Run{legacy, explicit}, files); got[other].ID != explicit.ID {
+			t.Errorf("legacy shadowed %s: %+v", explicit.ID, got)
+		}
+	}
+	legacy.NativeHome = a
+	if got := RunsForTranscripts([]Run{legacy}, files); len(got) != 0 {
+		t.Errorf("explicit home mismatch: %+v", got)
+	}
+
+	// The selected path can be a different hard link of the same native
+	// file. A matching ID alone was insufficient above.
+	writeFile(t, other, "{}\n")
+	root := t.TempDir()
+	if err := os.Symlink(root, filepath.Join(a, "projects")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(main), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(other, main); err != nil {
+		t.Fatal(err)
+	}
+	if got := RunsForTranscripts([]Run{bound}, files); got[other].ID != bound.ID {
+		t.Errorf("lost hard-linked binding: %+v", got)
+	}
+	// Only a subagent is active and the CLI reported the resolved main
+	// path under a symlinked projects/ root.
+	bound.Transcript = filepath.Join(root, "-w", sid+".jsonl")
+	files = map[string]Home{sub: {Engine: "claude", Path: a}}
+	if got := RunsForTranscripts([]Run{bound}, files); got[sub].ID != bound.ID {
+		t.Errorf("lost subagent of linked root: %+v", got)
 	}
 }

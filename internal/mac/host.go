@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/sync/semaphore"
 
 	"loom/internal/channel"
 	"loom/internal/control"
@@ -19,7 +20,7 @@ import (
 // host is one connection of the Mac app.
 type host struct {
 	conn     *websocket.Conn
-	wmu      sync.Mutex
+	wmu      *semaphore.Weighted
 	pending  map[int64]*pendingCall // guarded by Hub.mu
 	done     chan struct{}
 	replaced bool // guarded by Hub.mu
@@ -43,6 +44,14 @@ type pendingCall struct {
 	replies  chan hostReply
 	overflow chan struct{}
 	once     sync.Once
+	// A run can be waiting for the consumer or queued to send its ACK.
+	cancelOutput context.CancelFunc
+}
+
+func (p *pendingCall) interruptOutput() {
+	if p.cancelOutput != nil {
+		p.cancelOutput()
+	}
 }
 
 type hostReply struct {
@@ -62,8 +71,10 @@ type hostReply struct {
 var levelPattern = regexp.MustCompile(`^[A-Za-z0-9:._-]{0,32}$`)
 
 func (hs *host) send(ctx context.Context, v any) error {
-	hs.wmu.Lock()
-	defer hs.wmu.Unlock()
+	if err := hs.wmu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer hs.wmu.Release(1)
 	return hs.write(ctx, v)
 }
 
@@ -73,9 +84,8 @@ func (hs *host) write(ctx context.Context, v any) error {
 	if err != nil {
 		return err
 	}
-	// A request's cancellation is a protocol cancel frame, not a transport
-	// failure. coder/websocket closes the whole connection when its Write
-	// context is cancelled, affecting every other in-flight Mac operation.
+	// Once writing, finish the frame and cancel the request by ID.
+	// Canceling coder/websocket's Write would close the shared connection.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	return hs.conn.Write(ctx, websocket.MessageText, b)
@@ -105,15 +115,15 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(maxHostMessage)
-	hs := &host{conn: conn, pending: map[int64]*pendingCall{}, done: make(chan struct{})}
+	hs := &host{conn: conn, wmu: semaphore.NewWeighted(1), pending: map[int64]*pendingCall{}, done: make(chan struct{})}
 
 	// Reserve the first frame before publishing the host. Open/close requests
 	// may now target it, but their writes follow this authoritative snapshot.
-	hs.wmu.Lock()
+	_ = hs.wmu.Acquire(context.Background(), 1)
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		hs.wmu.Unlock()
+		hs.wmu.Release(1)
 		conn.Close(websocket.StatusGoingAway, "argo stopping")
 		return
 	}
@@ -143,7 +153,7 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	if phoneControl && err == nil {
 		err = hs.write(r.Context(), hostPhoneControl{Type: "phoneControl", Active: true})
 	}
-	hs.wmu.Unlock()
+	hs.wmu.Release(1)
 	if old != nil {
 		go func() {
 			old.send(context.Background(), map[string]string{"type": "replaced"})
@@ -176,6 +186,9 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		h.host = nil
 	}
 	close(hs.done)
+	for _, p := range hs.pending {
+		p.interruptOutput()
+	}
 	h.mu.Unlock()
 	conn.Close(websocket.StatusNormalClosure, "")
 	if current {
@@ -222,8 +235,12 @@ func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
 		if pending != nil {
 			select {
 			case pending.replies <- m.hostReply:
+				if !m.output && (m.Error != "" || m.Code != "") {
+					pending.interruptOutput()
+				}
 			default:
 				pending.once.Do(func() { close(pending.overflow) })
+				pending.interruptOutput()
 			}
 		}
 	case "channel-stats":
@@ -260,6 +277,8 @@ func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
 
 // call sends one request to the host and waits for its reply.
 func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller Caller, timeout time.Duration) (*Reply, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	h.mu.Lock()
 	hs := h.host
 	if hs == nil {
@@ -269,7 +288,10 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 	h.nextID++
 	id := h.nextID
 	pending := &pendingCall{replies: make(chan hostReply, 4), overflow: make(chan struct{})}
-	ch := pending.replies
+	outputCtx := ctx
+	if op == "run" {
+		outputCtx, pending.cancelOutput = context.WithCancel(ctx)
+	}
 	hs.pending[id] = pending
 	h.mu.Unlock()
 	defer func() {
@@ -278,12 +300,20 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 		h.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	if args == nil {
 		args = map[string]any{}
 	}
+	cancelErr := func() error {
+		err := ctx.Err()
+		if err == context.DeadlineExceeded {
+			return failed("Mac 命令 %s 超时（%s）", op, timeout)
+		}
+		return err
+	}
 	if err := hs.send(ctx, hostRequest{ID: id, Op: op, Args: args, Caller: caller}); err != nil {
+		if err == ctx.Err() {
+			return nil, cancelErr() // never sent, so no cancel frame
+		}
 		return nil, &control.Error{Msg: "Mac 连接已断开，发送失败：" + err.Error(), Code: control.CodeDisconnected}
 	}
 	lastSeq := int64(0)
@@ -293,18 +323,32 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 		case <-pending.overflow:
 			cancelHost()
 			return nil, failed("Mac 工具输出超过接收窗口，已取消")
-		case rep := <-ch:
+		case rep := <-pending.replies:
 			if rep.output || rep.Stream != "" {
+				// Discard queued chunks after interruption. Their sequence can
+				// no longer advance and must not mask the terminal error.
+				if outputCtx.Err() != nil {
+					continue
+				}
 				if op != "run" || rep.Seq != lastSeq+1 || len(rep.Data) > 16<<10 || (rep.Stream != "stdout" && rep.Stream != "stderr") {
 					cancelHost()
 					return nil, failed("Mac 工具输出块或序号无效")
 				}
-				if err := control.Emit(ctx, rep.Stream, rep.Data); err != nil {
+				err := control.Emit(outputCtx, rep.Stream, rep.Data)
+				if outputCtx.Err() != nil {
+					// Read the queued host error, disconnect or cancellation
+					// instead of replacing it with the interrupted ACK wait.
+					continue
+				}
+				if err != nil {
 					cancelHost()
 					return nil, err
 				}
 				lastSeq = rep.Seq
-				if err := hs.send(ctx, map[string]any{"type": "run-ack", "id": id, "seq": lastSeq}); err != nil {
+				// As with Emit, an interrupted ACK leaves the terminal result
+				// or cancellation for the next iteration.
+				err = hs.send(outputCtx, map[string]any{"type": "run-ack", "id": id, "seq": lastSeq})
+				if err != nil && err != outputCtx.Err() {
 					return nil, disconnected()
 				}
 				continue
@@ -344,11 +388,8 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 			return nil, &control.Error{Msg: "Mac 客户端在命令执行中断开了连接，请等待重连", Code: control.CodeDisconnected}
 		case <-ctx.Done():
 			// Tell the host to stop working on it (best effort).
-			go hs.send(context.Background(), map[string]any{"type": "cancel", "id": id})
-			if ctx.Err() == context.DeadlineExceeded {
-				return nil, failed("Mac 命令 %s 超时（%s）", op, timeout)
-			}
-			return nil, ctx.Err()
+			cancelHost()
+			return nil, cancelErr()
 		}
 	}
 }

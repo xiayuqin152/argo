@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -139,7 +140,7 @@ func TestManualWaitingAcknowledgement(t *testing.T) {
 	u := &terminalUnmanaged{State: "waiting", StateAt: at, Session: &unmanagedSession{ID: "session-1"}}
 	snap := model.Snapshot{Agents: []model.Agent{{ID: "lead", Status: model.Active, Ask: &model.Ask{Kind: "question", ID: "q1", Text: "Same text", At: at}}}}
 	s := &Server{}
-	ids := s.manualWaitingIDs(info, u, "pid-1:start-1", &snap)
+	ids := s.manualWaitingIDs(context.Background(), info, u, "pid-1:start-1", &snap)
 	var observations terminalObservations
 	if got := observations.waiting(info.ID, ids, nil); !reflect.DeepEqual(got, ids) {
 		t.Fatalf("first question: %v", got)
@@ -168,7 +169,7 @@ func TestManualWaitingAcknowledgement(t *testing.T) {
 			case "session":
 				other.Session = &unmanagedSession{ID: "session-2"}
 			}
-			newIDs := s.manualWaitingIDs(info, &other, owner, &native)
+			newIDs := s.manualWaitingIDs(context.Background(), info, &other, owner, &native)
 			if reflect.DeepEqual(ids, newIDs) {
 				t.Fatal("new manual question shares an old identity")
 			}

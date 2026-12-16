@@ -57,7 +57,7 @@ function notify() {
   if (text !== lastSpeedText || title !== lastSpeedTitle) {
     lastSpeedText = text;
     lastSpeedTitle = title;
-    bus.emit('tps');
+    if (showSpeedInBar()) bus.emit('tps');
   }
 }
 
@@ -102,25 +102,29 @@ const poller = createVisiblePoller({
   },
 });
 
-// wanted: the status-bar indicator is shown (the user can turn it off) or the
-// panel is open. Without either there is no number to keep current.
-function wanted() {
-  return panelOpen || app.settings.usageIndicator !== false;
+// Chat shows a per-session rate returned with its transcript. It never
+// needs the separate host-wide scan unless the user opens the charts.
+function showSpeedInBar() {
+  return app.settings.workspaceMode !== 'session' && app.settings.usageIndicator !== false;
 }
 
 function sync() {
-  if (wanted()) poller.start();
-  else poller.stop();
+  if (panelOpen || showSpeedInBar()) poller.start();
+  else if (poller.live) {
+    poller.stop();
+    history = null;
+    error = lastSpeedText = lastSpeedTitle = '';
+  }
 }
 
 // The panel opens and closes the live section; an open panel also asks for a
 // fresh read so its charts do not wait for the next tick.
 export function setLivePanelOpen(on) {
-  const wasOpen = panelOpen;
+  const wasLive = poller.live, wasOpen = panelOpen;
   panelOpen = !!on;
   sync();
-  if (panelOpen) poller.refresh();
-  else if (wasOpen && wanted()) poller.reschedule(STATUS_POLL);
+  if (panelOpen && wasLive) poller.refresh();
+  else if (!panelOpen && wasOpen && poller.live) poller.reschedule(STATUS_POLL);
 }
 
 bindPageVisibility(poller);

@@ -10,6 +10,7 @@ package server
 import (
 	"errors"
 	"log"
+	"os"
 	"slices"
 	"time"
 
@@ -24,28 +25,36 @@ const startingHold = "Agent 正在启动，就绪后按顺序送达"
 // movable reports that a queued item was sent by the user (a page or the
 // composer) rather than by Loom itself for that run (automation reports).
 func movable(it queueItem) bool {
-	return it.Native == nil && it.Source != "automation" && it.Target == nil && it.Source != debateSource && it.Source != "approval" && it.DeliveryUnknown == ""
+	return !it.detached() && it.Native == nil && it.Source != "automation" && it.Target == nil && it.Source != debateSource && it.Source != "approval" && it.DeliveryUnknown == ""
 }
 
 // runsOfSession lists the runs bound to m's native session other than m itself,
 // oldest first, so their messages keep the order they were queued in.
 func runsOfSession(m model.Manifest, home, session string) ([]string, error) {
-	runs, err := store.List() // newest first
+	runs, _, err := store.ListReadOnly() // newest first
 	if err != nil {
 		return nil, err
 	}
 	var out []string
 	for _, r := range runs {
-		if r.ID == m.ID {
+		if r.ID == m.ID || r.WorkspaceID != m.WorkspaceID || r.Profile.Engine != m.Profile.Engine {
 			continue
 		}
-		ok, err := providers.MatchesNativeSession(r, m.Profile.Engine, home, session)
-		if err != nil {
-			continue // a run whose native home cannot be resolved is not this session's
+		// A launch alias still guards concurrent writers, but it must not
+		// claim a queue after /clear or /resume moved the conversation.
+		b, err := providers.ReadBinding(r.ID)
+		if errors.Is(err, os.ErrNotExist) {
+			b = providers.Binding{SessionID: r.RootSessionID, Transcript: r.Transcript}
+		} else if err != nil {
+			continue
 		}
-		if ok {
-			out = append(out, r.ID)
+		if b.SessionID != session || !providers.SameSessionDir(providers.RunSessionHomeFor(r, b), home) {
+			continue
 		}
+		if b.Transcript != "" && m.Transcript != "" && !providers.SameSessionDir(providers.RunTranscriptFor(r, b), m.Transcript) {
+			continue
+		}
+		out = append(out, r.ID)
 	}
 	slices.Reverse(out)
 	return out, nil
@@ -82,6 +91,17 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 	// Lock order: the source, then the new run (never a source itself).
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	// The source may have closed before its last delivery poll. Unlike
+	// a live poll, a transfer cannot wait out an unbound composer.
+	if it := q.pastedHead(); it != nil && movable(*it) {
+		if err := it.Pasted.checkCurrent(src); errors.Is(err, errWakeOrigin) {
+			if err := q.parkPasted(src); err != nil {
+				return 0, err
+			}
+		} else if err != nil {
+			return 0, err
+		}
+	}
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
 	dstItems, dstLater, dstHidden := slices.Clone(dst.doc.Items), dst.later, slices.Clone(dst.hidden)
@@ -242,6 +262,9 @@ func (s *Server) adoptQueues(m model.Manifest, term, home, session string) {
 		log.Printf("queue %s: %v", m.ID, err)
 		return
 	}
+	if len(from) == 0 {
+		return
+	}
 	n, err := s.queue.adopt(m.ID, from)
 	if err != nil {
 		log.Printf("queue %s: moving the queued messages of the resumed session: %v", m.ID, err)
@@ -250,7 +273,7 @@ func (s *Server) adoptQueues(m model.Manifest, term, home, session string) {
 		return
 	}
 	s.goBG(func() {
-		if err := s.waitReady(s.ctx, term, m); err != nil {
+		if err := s.waitReady(s.ctx, term, m, false); err != nil {
 			if errors.Is(err, errViewerStart) {
 				log.Printf("queue %s: %v; queued messages retained", m.ID, err)
 				if q, qerr := s.queue.get(m.ID); qerr == nil {

@@ -402,7 +402,7 @@ type taskDistance struct {
 }
 
 // taskWorktreeOf is the view of a task's worktree, nil without one.
-func taskWorktreeOf(w *providers.TaskWorktree) *taskWorktreeView {
+func taskWorktreeOf(ctx context.Context, distances *gitx.BaseDistances, w *providers.TaskWorktree) *taskWorktreeView {
 	if w == nil {
 		return nil
 	}
@@ -411,7 +411,7 @@ func taskWorktreeOf(w *providers.TaskWorktree) *taskWorktreeView {
 		v.BaseCommit = "" // compared from the live merge-base (UT-04)
 	}
 	if w.Base != "" && w.Base != w.Branch && w.RemovedAt == nil {
-		d, err := gitx.BaseDistance(context.Background(), w.Repo, w.Base, w.Branch)
+		d, err := distances.Compare(ctx, w.Repo, w.Base, w.Branch)
 		v.Distance = &taskDistance{Distance: d}
 		if err != nil {
 			v.Distance = &taskDistance{Error: err.Error()}
@@ -430,6 +430,7 @@ func taskCards(snap model.Snapshot) map[string]*taskCard {
 // reserved for unpaired snapshots that need the ordinary disk read.
 func taskCardsWithMetadata(snap model.Snapshot, metadata map[string]providers.TaskMeta) map[string]*taskCard {
 	cards := map[string]*taskCard{}
+	var distances gitx.BaseDistances
 	// Paired metadata covers the full roster, including pruned executions.
 	// Round numbers/latest must keep that identity when only a window is shown.
 	familyMetadata := metadata
@@ -464,7 +465,7 @@ func taskCardsWithMetadata(snap model.Snapshot, metadata map[string]providers.Ta
 		if t.Status == providers.TaskQueued {
 			cards[id].QueueMessage = model.Clean(t.QueueMessage)
 		}
-		cards[id].Worktree = taskWorktreeOf(t.Worktree)
+		cards[id].Worktree = taskWorktreeOf(context.Background(), &distances, t.Worktree)
 		if t.Race != nil {
 			cards[id].Race = &taskRaceView{ID: t.Race.ID, Member: t.Race.Member}
 		}

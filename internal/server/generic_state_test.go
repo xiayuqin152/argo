@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -308,13 +309,13 @@ func TestSettleManualWorkflowsScreenEvidence(t *testing.T) {
 	defer func() { resumeScreen = prev }()
 
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return bannerScreen, nil }
-	kept := new(Server).settleManualWorkflows(snap, sess, info, termSignals{}, now)
+	kept := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, termSignals{}, now)
 	if kept.Workflows[0].Status != model.WorkflowRunning || kept.Agents[1].Status != model.Active {
 		t.Fatalf("workflow with visible footer banner must stay running, got %+v / %+v", kept.Workflows[0], kept.Agents[1])
 	}
 
 	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }
-	settled := new(Server).settleManualWorkflows(snap, sess, info, termSignals{}, now)
+	settled := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, termSignals{}, now)
 	if settled.Workflows[0].Status != model.WorkflowStopped || settled.Agents[1].Status != model.Stopped {
 		t.Fatalf("orphaned workflow with idle prompt and no banner must settle, got %+v / %+v", settled.Workflows[0], settled.Agents[1])
 	}
@@ -399,7 +400,7 @@ func TestManualInputStateDoneScreenOverrides(t *testing.T) {
 			prev := resumeScreen
 			defer func() { resumeScreen = prev }()
 			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return tc.screen, nil }
-			got, _ := new(Server).manualInputState("claude", ptyd.Info{ID: "t1", InputAt: old, OutputAt: tc.outputAt}, done, nil, true)
+			got, _ := new(Server).manualInputState(context.Background(), "claude", ptyd.Info{ID: "t1", InputAt: old, OutputAt: tc.outputAt}, done, nil, true)
 			if got.State != tc.want {
 				t.Fatalf("got %+v, want %s", got, tc.want)
 			}
@@ -820,28 +821,28 @@ func TestManualTerminalStateUX16(t *testing.T) {
 		// Fresh secondaryWorking (< 10m) prevents settling.
 		freshWork := termSignals{ok: true}
 		freshWork.applyStatus(termStatus{ID: "j1", State: "working"}, now.Add(-5*time.Minute))
-		if kept := new(Server).settleManualWorkflows(snap, sess, info, freshWork, now); kept.Workflows[0].Status != model.WorkflowRunning {
+		if kept := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, freshWork, now); kept.Workflows[0].Status != model.WorkflowRunning {
 			t.Fatalf("fresh secondaryWorking must prevent settling, got %+v", kept.Workflows[0])
 		}
 
 		// Fresh secondaryBlocked (< 10m) prevents settling.
 		freshBlk := termSignals{ok: true}
 		freshBlk.applyStatus(termStatus{ID: "j2", State: "blocked"}, now.Add(-5*time.Minute))
-		if kept := new(Server).settleManualWorkflows(snap, sess, info, freshBlk, now); kept.Workflows[0].Status != model.WorkflowRunning {
+		if kept := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, freshBlk, now); kept.Workflows[0].Status != model.WorkflowRunning {
 			t.Fatalf("fresh secondaryBlocked must prevent settling, got %+v", kept.Workflows[0])
 		}
 
 		// Stale secondaryWorking (>= 10m) allows settling.
 		staleWork := termSignals{ok: true}
 		staleWork.applyStatus(termStatus{ID: "j1", State: "working"}, now.Add(-11*time.Minute))
-		if settled := new(Server).settleManualWorkflows(snap, sess, info, staleWork, now); settled.Workflows[0].Status != model.WorkflowStopped {
+		if settled := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, staleWork, now); settled.Workflows[0].Status != model.WorkflowStopped {
 			t.Fatalf("stale secondaryWorking must not block settling, got %+v", settled.Workflows[0])
 		}
 
 		// Stale secondaryBlocked (>= 10m) allows settling.
 		staleBlk := termSignals{ok: true}
 		staleBlk.applyStatus(termStatus{ID: "j2", State: "blocked"}, now.Add(-11*time.Minute))
-		if settled := new(Server).settleManualWorkflows(snap, sess, info, staleBlk, now); settled.Workflows[0].Status != model.WorkflowStopped {
+		if settled := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, staleBlk, now); settled.Workflows[0].Status != model.WorkflowStopped {
 			t.Fatalf("stale secondaryBlocked must not block settling, got %+v", settled.Workflows[0])
 		}
 	})

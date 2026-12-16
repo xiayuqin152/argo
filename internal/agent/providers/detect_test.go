@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/paths"
 	"loom/internal/testisolate"
 )
 
@@ -192,7 +193,7 @@ func TestRefreshCLIsProbesAndCaches(t *testing.T) {
 	}
 	// The cache alone serves the list without running anything.
 	os.Remove(f.log)
-	if cached := cachedCLIs(cache); len(cached) != len(clis) || len(f.runs()) != 0 {
+	if cached := cachedCLIs(cache, aliasHints()); len(cached) != len(clis) || len(f.runs()) != 0 {
 		t.Fatalf("cached %+v, runs %v", cached, f.runs())
 	}
 }
@@ -206,6 +207,13 @@ func TestRefreshCLIsKeepsSymlinkAliasesAsLinks(t *testing.T) {
 	}
 	f := newCLIFixture(t)
 	f.standardSet()
+	// opencode has no wrapper signature. Its symlink only exists in the
+	// detector's search directory, outside the process's PATH.
+	t.Setenv("PATH", testisolate.Path())
+	if err := os.Symlink("opencode", filepath.Join(f.dir, "myop")); err != nil {
+		t.Fatal(err)
+	}
+	f.shell(`printf '%s\n' "alias aliascc='codex'" "alias myop='claude'"`)
 	cache, _ := cliCachePath()
 	clis, err := RefreshCLIs(CLIDirs(), cache)
 	if err != nil {
@@ -220,17 +228,30 @@ func TestRefreshCLIsKeepsSymlinkAliasesAsLinks(t *testing.T) {
 		}
 		return out
 	}
-	want := map[string][]string{"mycc": {"aliascc"}}
+	want := map[string][]string{"mycc": {"aliascc"}, "opencode": {"myop"}}
 	if got := links(clis); !reflect.DeepEqual(got, want) {
 		t.Fatalf("links %v, want %v", got, want)
 	}
 	for _, c := range clis {
-		if c.Command == "aliascc" {
+		if c.Command == "aliascc" && !c.Alias {
 			t.Fatalf("the alias is listed as its own CLI: %+v", c)
 		}
 	}
+	profiles, err := SnapshotProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := MatchProfile("aliascc", profiles); !ok || p.Alias || p.Command != "mycc" || p.Engine != "claude" {
+		t.Errorf("bare symlink picked another engine: %+v", p)
+	}
+	if p, ok := MatchProfile("aliascc (alias)", profiles); !ok || !p.Alias || p.Engine != "codex" {
+		t.Errorf("cannot select the same-name shell alias: %+v", p)
+	}
+	if p, ok := MatchProfile("myop", profiles); !ok || p.Alias || p.Command != "opencode" {
+		t.Errorf("link to a public CLI picked the alias: %+v", p)
+	}
 	// The cache alone serves the same links.
-	if got := links(cachedCLIs(cache)); !reflect.DeepEqual(got, want) {
+	if got := links(cachedCLIs(cache, aliasHints())); !reflect.DeepEqual(got, want) {
 		t.Fatalf("cached links %v, want %v", got, want)
 	}
 }
@@ -356,6 +377,65 @@ func TestCatalogAppliesConfigOverDetection(t *testing.T) {
 	}
 }
 
+func TestCLIPathThroughSymlinkParent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.script("persona", "exec claude \"$@\"\n")
+	bin := paths.Canonical(t.TempDir())
+	if err := os.Mkdir(filepath.Join(bin, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(f.dir, "link")
+	if err := os.Symlink(filepath.Join(bin, "child"), link); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(bin, "persona")
+	writeAliasFixture(t, want, "#!/bin/sh\nexec codex \"$@\"\n", 0700)
+	t.Setenv("PATH", link+"/..")
+	t.Setenv("LOOM_CLI_PATH", link+"/..")
+	DetectCLIsNow()
+	p, err := TaskProfile("persona")
+	if err != nil || p.Path != want || p.Engine != "codex" {
+		t.Errorf("discovery selected the wrong CLI: %+v, %v", p, err)
+	}
+	if got, err := resolveCommand("persona"); err != nil || got != want {
+		t.Errorf("PATH selected %q, want %q: %v", got, want, err)
+	}
+}
+
+func TestProfilesShareDetectedExecutable(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.script("persona", "exec claude \"$@\"\n")
+	// The discovery directory and the daemon's PATH can contain different
+	// files. Both accounts must launch the file selected by discovery.
+	other := t.TempDir()
+	writeAliasFixture(t, filepath.Join(other, "persona"), "#!/bin/sh\nexit 1\n", 0700)
+	t.Setenv("PATH", other)
+	config, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(config), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeAliasFixture(t, config, `{"profiles":[
+		{"name":"First","command":"persona","engine":"claude","native_home":"/one"},
+		{"name":"Second","command":"persona","engine":"claude","native_home":"/two"}
+	]}`, 0600)
+	DetectCLIsNow()
+	for name, home := range map[string]string{"First": "/one", "Second": "/two"} {
+		p, err := TaskProfile(name)
+		if err != nil || p.Path != filepath.Join(f.dir, "persona") || p.NativeHome != home || p.Alias {
+			t.Errorf("%s lost its detected file or home: %+v, %v", name, p, err)
+		}
+	}
+}
+
 func TestExcludedCLINames(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"codex.wrapper.bak", "traecodex.bak_20260922104739", "gemcc.bak", "agy-real", "agy-real.1.old", "codex-real", "gemcc-task", "x~", ".hidden"} {
@@ -404,7 +484,6 @@ func TestAliasCacheZeroSpawnsDirsReuseAndRescanForce(t *testing.T) {
 	}
 	// Reset in-memory shellDefsCache so this test starts clean.
 	shellDefsCache.mu.Lock()
-	shellDefsCache.valid = false
 	shellDefsCache.stamp = ""
 	shellDefsCache.mu.Unlock()
 
@@ -456,7 +535,7 @@ func TestAliasCacheZeroSpawnsDirsReuseAndRescanForce(t *testing.T) {
 	}
 
 	// 3. Read-only cachedCLIs serves cached alias with zero spawns.
-	cached := cachedCLIs(cache)
+	cached := cachedCLIs(cache, aliasHints())
 	if !hasCmd(cached, "cc") {
 		t.Fatalf("cachedCLIs did not serve alias: %+v", cached)
 	}

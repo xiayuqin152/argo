@@ -17,7 +17,7 @@ import AppKit
 ///   SOCKS, port forwards and channels — is opened through one OpenGate.
 ///   11 gate slots plus the pool's 4 are 15 of the gateway's 16 unauthenticated
 ///   connections per address; the last one is left for control, token,
-///   upgrade and pair. Page HTTP and WebSockets keep 4 of the gate's slots
+///   and pairing. Page HTTP and WebSockets keep 4 of the gate's slots
 ///   free from SOCKS and forwards.
 /// - 127.0.0.1:<socksPort> (when not 0): SOCKS5 CONNECT, each request one
 ///   `connect` stream, so browser tabs reach the web through the dev machine.
@@ -71,7 +71,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     /// Streams opened at once for local connections. With the pool's
     /// `LocalStreamLimits.warmOpens` background opens this is 15 of the
     /// gateway's 16 per address; the sixteenth stays free for control,
-    /// token, upgrade and pair.
+    /// token and pair.
     public static let maxDirectOpens = LocalStreamLimits.directOpens
 
     private let credential: GatewayCredential
@@ -357,55 +357,6 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             throw GatewayError.protocolError("网关返回的访问口令格式不对（应为 64 位十六进制）")
         }
         return token
-    }
-
-    /// Pushes a loomd binary (`upgrade` op) and returns the version the
-    /// gateway reports. loomd then re-execs; the control stream drops and
-    /// comes back on its own. `progress` gets the bytes sent so far.
-    public func upgrade(file: URL, sha256: String, size: Int64, force: Bool = false,
-                        allowDowngrade: Bool = false, replaceCommit: String? = nil,
-                        confirmTerminals: String? = nil,
-                        progress: (@Sendable (Int64) -> Void)? = nil) async throws -> String? {
-        guard isHex64(sha256) else { throw GatewayError.protocolError("内部错误：sha256 格式不对") }
-        let actual = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
-        guard actual == size else { throw LoomError.message("安装包里的 \(file.lastPathComponent) 大小和清单不一致，请重新构建 Argo") }
-        let handle: FileHandle
-        do { handle = try FileHandle(forReadingFrom: file) } catch {
-            throw LoomError.message("无法读取 \(file.lastPathComponent)：\(error.localizedDescription)")
-        }
-        defer { try? handle.close() }
-        let header = GatewayHeader.upgrade(credential: credential, sha256: sha256, size: size,
-                                           force: force, allowDowngrade: allowDowngrade,
-                                           replaceCommit: replaceCommit,
-                                           confirmTerminals: confirmTerminals)
-        let request = GatewayUpgradeRequest(header: try header.line(), file: handle, size: size, queue: dataQueue, progress: progress)
-        let cancelled = Flag()
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { (c: CheckedContinuation<String?, Error>) in
-                queue.async {
-                    if cancelled.value { c.resume(throwing: CancellationError()); return }
-                    if let error = self.haltError { c.resume(throwing: error); return }
-                    guard !self.stopped, self.host.transport != .tailcat || self.control != nil,
-                          let endpoint = self.endpoint else { c.resume(throwing: CancellationError()); return }
-                    self.dataQueue.async {
-                        if cancelled.value { c.resume(throwing: CancellationError()); return }
-                        request.start(endpoint) { result in
-                            if cancelled.value { c.resume(throwing: CancellationError()) }
-                            else {
-                                if case .failure(let error) = result, error.isFatal {
-                                    self.queue.async { self.halt(error) }
-                                }
-                                c.resume(with: result.map { $0.version }.mapError { $0 as Error })
-                            }
-                        }
-                    }
-                }
-            }
-        } onCancel: {
-            cancelled.raise()
-            self.dataQueue.async { request.cancel() }
-        }
     }
 
     // MARK: Lifecycle

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -12,30 +13,85 @@ import (
 
 const maxGitFileBytes = 4 << 10 // 4 KiB
 
-func readSmallRegularFile(path string, maxBytes int64) ([]byte, bool) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
-		return nil, false
+// NewWorktreeDirCheck checks slash-separated, root-relative directories
+// without following symlinks below root. A tracked file may still appear in
+// ls-files after its parent is replaced. Cache only for one listing or batch.
+func NewWorktreeDirCheck(root string) func(string) bool {
+	checked := map[string]bool{".": true}
+	var check func(string) bool
+	check = func(dir string) bool {
+		if ok, seen := checked[dir]; seen {
+			return ok
+		}
+		local := filepath.FromSlash(dir)
+		if !filepath.IsLocal(local) || !check(path.Dir(dir)) {
+			checked[dir] = false
+			return false
+		}
+		info, err := os.Lstat(filepath.Join(root, local))
+		ok := err == nil && info.IsDir()
+		checked[dir] = ok
+		return ok
 	}
-	f, err := os.Open(path)
+	return check
+}
+
+// ReadGitFileWithError is ReadGitFile with I/O errors preserved for callers
+// that distinguish a missing metadata file from an unreadable one.
+func ReadGitFileWithError(path string) ([]byte, error) {
+	// A FIFO or a pointer swapped for one must never stall a workspace read.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return nil, false
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular git file", path)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil || int64(len(b)) > maxBytes {
-		return nil, false
+	b, err := io.ReadAll(io.LimitReader(f, maxGitFileBytes+1))
+	if len(b) > maxGitFileBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, maxGitFileBytes)
 	}
-	return b, true
+	return b, err
 }
 
 // ReadGitFile reads a regular git metadata file up to maxGitFileBytes without
 // blocking on non-regular files such as FIFOs or devices.
 func ReadGitFile(path string) ([]byte, bool) {
-	return readSmallRegularFile(path, maxGitFileBytes)
+	b, err := ReadGitFileWithError(path)
+	return b, err == nil
+}
+
+// ParseGitFile resolves a .git pointer relative to the physical checkout
+// directory. Spaces after Git's single separator belong to the path.
+func ParseGitFile(root string, raw []byte) (string, bool) {
+	path, _, ok := ParseGitPath(root, raw, "gitdir: ")
+	return path, ok
+}
+
+// ParseGitPath resolves a gitfile or commondir line. Keep the original
+// lookup path too: moving a directory can change what ".." points to
+// without changing the pointer file itself.
+func ParseGitPath(base string, raw []byte, prefix string) (path, lookup string, ok bool) {
+	target, ok := strings.CutPrefix(strings.TrimRight(string(raw), "\r\n"), prefix)
+	if !ok || target == "" || strings.ContainsAny(target, "\r\n\x00") {
+		return "", "", false
+	}
+	lookup = target
+	if !filepath.IsAbs(target) {
+		// Join would collapse ".." before the filesystem follows symlinks.
+		lookup = base + string(filepath.Separator) + target
+	}
+	if filepath.Clean(target) != target {
+		resolved, err := filepath.EvalSymlinks(lookup)
+		return resolved, lookup, err == nil
+	}
+	if !filepath.IsAbs(target) {
+		return filepath.Join(RealPath(base), target), lookup, true
+	}
+	return target, lookup, true
 }
 
 // Which work tree a path is in, without running git: the drawer asks this
@@ -55,19 +111,14 @@ func Dirs(root string) (gitDir, commonDir string, ok bool) {
 		if !info.Mode().IsRegular() {
 			return "", "", false
 		}
-		raw, ok := readSmallRegularFile(p, maxGitFileBytes)
+		raw, ok := ReadGitFile(p)
 		if !ok {
 			return "", "", false
 		}
-		line := strings.TrimRight(string(raw), "\r\n")
-		target, ok := strings.CutPrefix(line, "gitdir: ")
-		if !ok || target == "" || strings.ContainsAny(target, "\r\n\x00") {
+		dir, ok = ParseGitFile(root, raw)
+		if !ok {
 			return "", "", false
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(RealPath(root), target)
-		}
-		dir = filepath.Clean(target)
 		if targetInfo, err := os.Stat(dir); err != nil || !targetInfo.IsDir() {
 			return "", "", false
 		}
@@ -75,18 +126,14 @@ func Dirs(root string) (gitDir, commonDir string, ok bool) {
 	common := dir
 	cp := filepath.Join(dir, "commondir")
 	if _, err := os.Lstat(cp); err == nil {
-		raw, ok := readSmallRegularFile(cp, maxGitFileBytes)
+		raw, ok := ReadGitFile(cp)
 		if !ok {
 			return "", "", false
 		}
-		c := strings.TrimRight(string(raw), "\r\n")
-		if c == "" || strings.ContainsAny(c, "\r\n\x00") {
+		common, _, ok = ParseGitPath(dir, raw, "")
+		if !ok {
 			return "", "", false
 		}
-		if !filepath.IsAbs(c) {
-			c = filepath.Join(RealPath(dir), c)
-		}
-		common = filepath.Clean(c)
 		if commonInfo, err := os.Stat(common); err != nil || !commonInfo.IsDir() {
 			return "", "", false
 		}
@@ -148,7 +195,7 @@ func isValidHeadSymref(ref string) bool {
 // HasValidHead reports whether gitDir/HEAD is a regular file containing either
 // a valid symbolic ref ("ref: refs/<name>") or a 40/64-char hex object id.
 func HasValidHead(gitDir string) bool {
-	raw, ok := readSmallRegularFile(filepath.Join(gitDir, "HEAD"), maxGitFileBytes)
+	raw, ok := ReadGitFile(filepath.Join(gitDir, "HEAD"))
 	if !ok {
 		return false
 	}

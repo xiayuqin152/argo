@@ -5,10 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"hash"
-	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
+
+	"loom/internal/gitx"
 )
 
 // stagedPath accepts only the unambiguous stage-0 regular-file records.
@@ -136,28 +136,11 @@ func shareSymbols(jobs []syncJob, main *snapshot) {
 // mainSnapshot borrows a resident main snapshot, or loads its existing disk
 // cache for this refresh only. It never starts or keeps the main index alive.
 func (m *Manager) mainSnapshot(root string) *snapshot {
-	gitDir := filepath.Join(root, ".git")
-	b, err := os.ReadFile(gitDir)
-	if err != nil { // a normal checkout's .git is a directory
+	dir, common, ok := gitx.Dirs(root)
+	if !ok || dir == common {
 		return nil
 	}
-	dir, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
-	if !ok {
-		return nil
-	}
-	dir = strings.TrimSpace(dir)
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(root, dir)
-	}
-	b, err = os.ReadFile(filepath.Join(dir, "commondir"))
-	if err != nil {
-		return nil
-	}
-	common := strings.TrimSpace(string(b))
-	if !filepath.IsAbs(common) {
-		common = filepath.Join(dir, common)
-	}
-	common, err = filepath.EvalSymlinks(common)
+	common, err := filepath.EvalSymlinks(common)
 	if err != nil || filepath.Base(common) != ".git" {
 		return nil // no primary checkout (e.g. a bare repository)
 	}

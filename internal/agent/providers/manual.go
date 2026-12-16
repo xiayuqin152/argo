@@ -52,10 +52,10 @@ type ManualSession struct {
 	// TitleManual is true only for an explicit Claude custom-title record.
 	TitleManual bool
 	CWD         string
-	Transcript string
-	Usage      model.Usage
-	HasUsage   bool
-	Effort     string
+	Transcript  string
+	Usage       model.Usage
+	HasUsage    bool
+	Effort      string
 	// Binding names the evidence: "process-fd" (an open transcript),
 	// "process-session-file" (Claude's live PID record), "argv-session"
 	// (launch arguments), or "new-transcript" (a session change after launch).
@@ -84,14 +84,28 @@ func (s ManualSession) Identity() model.TerminalAgentIdentity {
 	return model.TerminalAgentIdentity{Engine: s.Engine, PID: s.PID, Start: s.ProcessStart, Started: started.UTC(), Session: s.ID}
 }
 
+// StartupCommand preserves a typed executable path, including shell quoting.
+// Relative paths belong to the foreground CLI's directory, never the daemon's.
+func (s ManualSession) StartupCommand(line string) string {
+	segment, _, _ := nextCommandSegment(line)
+	for _, word := range shellWords(segment) {
+		if assignmentWord(word) || launcherWord(word) {
+			continue
+		}
+		if strings.ContainsRune(word, filepath.Separator) && !filepath.IsAbs(word) && filepath.IsAbs(s.CWD) {
+			return s.CWD + string(filepath.Separator) + word
+		}
+		return word
+	}
+	return ""
+}
+
 const (
 	manualTailBytes  = 2 << 20   // latest usage for one cache entry
 	manualHeadBytes  = 256 << 10 // identity records near the start
 	manualProbeBytes = 16 << 10  // initial small probe for transcript head/tail
-	// manualWideTailBytes is read once more when the first tail holds no
-	// accounting record: a Codex command's output is one record of several
-	// MiB, so the latest token_count can lie farther back (2 of 95 real
-	// rollouts checked), and the whole popover would otherwise show nothing.
+	// A single image or command output can push the latest accounting
+	// record outside the first tail.
 	manualWideTailBytes = 8 << 20
 )
 
@@ -126,14 +140,14 @@ var classifierCache struct {
 	mu       sync.Mutex
 	valid    bool
 	cfg      classifierConfigKey
+	usage    classifierConfigKey
 	pathEnv  string
 	homeDir  string
 	detected []CLI
 	commands map[string]string
 }
 
-func classifierConfigStat() classifierConfigKey {
-	path, err := ConfigPath()
+func classifierFileStat(path string, err error) classifierConfigKey {
 	if err != nil {
 		return classifierConfigKey{}
 	}
@@ -169,14 +183,17 @@ func classifierCLIEqual(a, b []CLI) bool {
 }
 
 // classifierBuildCommands builds an immutable map from command basename to its
-// engine: configured/detected profiles first (first profile of a command wins),
+// engine: file profiles first (an alias expands before the process starts),
 // then symlink aliases of detected CLIs (unless the catalog already names them),
 // and finally agentCatalog defaults for unseen keys.
-func classifierBuildCommands(detected []CLI) (map[string]string, bool) {
+func classifierBuildCommands(configured []model.Profile, detected []CLI) (map[string]string, bool) {
 	out := map[string]string{}
-	list, err := catalog(func() []CLI { return detected })
+	list, err := catalog(configured, detected)
 	if err == nil {
 		for _, p := range list {
+			if p.Alias {
+				continue
+			}
 			name := filepath.Base(p.Command)
 			if _, seen := out[name]; !seen && p.Command != "" && p.Engine != "" {
 				out[name] = p.Engine
@@ -208,15 +225,19 @@ func classifierBuildCommands(detected []CLI) (map[string]string, bool) {
 }
 
 func classifierCachedCommands() map[string]string {
-	detected := cachedDetectedCLIs()
-	cfg := classifierConfigStat()
+	configured, err := configuredProfiles()
+	detected := cachedDetectedCLIs(configured)
+	cfg := classifierFileStat(ConfigPath())
+	usage := classifierFileStat(usagePath())
 	pathEnv := os.Getenv("PATH")
 	homeDir, _ := os.UserHomeDir()
 
-	if cfg.ok {
+	cacheable := err == nil && cfg.ok && usage.ok
+	if cacheable {
 		classifierCache.mu.Lock()
 		if classifierCache.valid &&
 			classifierCache.cfg == cfg &&
+			classifierCache.usage == usage &&
 			classifierCache.pathEnv == pathEnv &&
 			classifierCache.homeDir == homeDir &&
 			classifierCLIEqual(classifierCache.detected, detected) {
@@ -227,9 +248,11 @@ func classifierCachedCommands() map[string]string {
 		classifierCache.mu.Unlock()
 	}
 
-	cmds, catalogOK := classifierBuildCommands(detected)
+	// The foreground wrapper can be learned before the asynchronous CLI
+	// scan finishes. Takeover needs it before sending even the first key.
+	cmds, catalogOK := classifierBuildCommands(configured, mergeExtraCLIs(detected, nil, nil))
 
-	if catalogOK && cfg.ok && classifierConfigStat() == cfg {
+	if cacheable && catalogOK && classifierFileStat(ConfigPath()) == cfg && classifierFileStat(usagePath()) == usage {
 		saved := make([]CLI, len(detected))
 		for i, d := range detected {
 			d.Links = slices.Clone(d.Links)
@@ -238,6 +261,7 @@ func classifierCachedCommands() map[string]string {
 		classifierCache.mu.Lock()
 		classifierCache.valid = true
 		classifierCache.cfg = cfg
+		classifierCache.usage = usage
 		classifierCache.pathEnv = pathEnv
 		classifierCache.homeDir = homeDir
 		classifierCache.detected = saved
@@ -601,11 +625,14 @@ func packageEntrypointEngine(tok string) string {
 }
 
 // DetectManualSession binds an engine to the native conversation its
-// foreground processes prove. Multiple different native ids are ambiguous
-// and yield no binding. managedSessions are already owned by managed runs:
-// they are excluded from the new-transcript discovery used for /clear.
-func DetectManualSession(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool) {
-	s, ok, _ := manualSession(engine, procs, true, managedSessions)
+// foreground processes prove. Multiple different native records are ambiguous
+// and yield no binding. Exclude managed records in the process's own home
+// from the new-transcript discovery used for /clear.
+func DetectManualSession(engine string, procs []ForegroundProcess, managedSessions ...ArgoSession) (ManualSession, bool) {
+	s, ok := BindManualSessionWithManaged(engine, procs, managedSessions...)
+	if ok {
+		s = EnrichManualSession(s, true)
+	}
 	return s, ok
 }
 
@@ -613,15 +640,14 @@ func DetectManualSession(engine string, procs []ForegroundProcess, managedSessio
 // read up to 2 MiB of the transcript tail: the binding evidence only, for a
 // caller that keeps its own incremental record index.
 func BindManualSession(engine string, procs []ForegroundProcess) (ManualSession, bool) {
-	s, ok, _ := manualSession(engine, procs, false, nil)
-	return s, ok
+	return BindManualSessionWithManaged(engine, procs)
 }
 
 // BindManualSessionWithManaged is BindManualSession while excluding
 // managedSessions from new-transcript discovery (as in DetectManualSession),
 // without performing transcript tail enrichment reads.
-func BindManualSessionWithManaged(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool) {
-	s, ok, _ := manualSession(engine, procs, false, managedSessions)
+func BindManualSessionWithManaged(engine string, procs []ForegroundProcess, managedSessions ...ArgoSession) (ManualSession, bool) {
+	s, ok, _ := BindManualSessionProbe(engine, procs, managedSessions...)
 	return s, ok
 }
 
@@ -630,8 +656,12 @@ func BindManualSessionWithManaged(engine string, procs []ForegroundProcess, mana
 // experienced a transient FD probe failure (e.g. Darwin lsof truncation or
 // timeout). Callers may use probeDegraded to preserve a live same-incarnation
 // cached binding instead of clobbering it.
-func BindManualSessionProbe(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool, bool) {
-	return manualSession(engine, procs, false, managedSessions)
+func BindManualSessionProbe(engine string, procs []ForegroundProcess, managedSessions ...ArgoSession) (ManualSession, bool, bool) {
+	found, degraded := manualSessionCandidates(engine, procs, managedSessions)
+	ms, ok := singleManualSession(found, procs)
+	// Conflicting evidence must invalidate a cached binding even if the
+	// descriptor probe of a different process failed.
+	return ms, ok, degraded && len(found) == 0
 }
 
 // EnrichManualSession attaches transcript title and (when wantUsage is true)
@@ -642,7 +672,7 @@ func EnrichManualSession(s ManualSession, wantUsage bool) ManualSession {
 	switch s.Engine {
 	case "codex":
 		if s.Transcript != "" {
-			s.Title = codexThreadTitle(codexHomeFor(s.Transcript), s.ID)
+			s.Title = codexThreadTitle(s.NativeHome(), s.ID)
 			if wantUsage {
 				metadata := manualAnalysis("codex", s.Transcript)
 				s.Usage, s.HasUsage, s.Effort = metadata.usage, metadata.hasUsage, metadata.effort
@@ -683,7 +713,7 @@ func RefreshManualSessionProcess(s ManualSession) (ManualSession, bool) {
 		s.ProcessStatusAt = time.Time{}
 		return s, true
 	}
-	if rec.sessionID != s.ID {
+	if !rec.matches(s.configDir, s.ID, s.Transcript) {
 		return ManualSession{}, false
 	}
 	s.ProcessStatus = rec.status
@@ -691,9 +721,16 @@ func RefreshManualSessionProcess(s ManualSession) (ManualSession, bool) {
 	return s, true
 }
 
-func manualSession(engine string, procs []ForegroundProcess, enrich bool, managedSessions []string) (ManualSession, bool, bool) {
+// ProcessSessions lists the native records a CLI holds. Each is busy even
+// when there is no single active conversation safe to bind for terminal input.
+func ProcessSessions(engine string, p ForegroundProcess) []ManualSession {
+	found, _ := manualSessionCandidates(engine, []ForegroundProcess{p}, nil)
+	return found
+}
+
+func manualSessionCandidates(engine string, procs []ForegroundProcess, managedSessions []ArgoSession) ([]ManualSession, bool) {
 	if len(procs) == 0 {
-		return ManualSession{}, false, false
+		return nil, false
 	}
 	// Only processes that themselves prove this engine are candidates. This
 	// keeps Darwin's lsof reads scoped to the confirmed CLI process instead
@@ -706,20 +743,15 @@ func manualSession(engine string, procs []ForegroundProcess, enrich bool, manage
 		}
 	}
 	if len(candidates) == 0 {
-		return ManualSession{}, false, false
+		return nil, false
 	}
-	var found map[manualSessionKey]ManualSession
-	var degraded bool
 	switch engine {
 	case "codex":
-		found, degraded = codexManualSession(candidates, enrich)
+		return codexManualSession(candidates)
 	case "claude":
-		found, degraded = claudeManualSession(candidates, enrich, managedSessions)
+		return claudeManualSession(candidates, managedSessions)
 	}
-	if ms, ok := singleManualSession(found, procs); ok {
-		return ms, true, false
-	}
-	return ManualSession{}, false, degraded
+	return nil, false
 }
 
 var observeProcessFDs = procid.ObserveFDs
@@ -741,70 +773,52 @@ func sessionFacts(p ForegroundProcess) (cwd string, fds []string, fdsOK bool) {
 	return cwd, fds, fdsOK
 }
 
-type manualSessionKey struct {
-	ID  string
-	PID int
-}
-
-func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessionKey]ManualSession, bool) {
-	found := map[manualSessionKey]ManualSession{}
+func codexManualSession(procs []ForegroundProcess) ([]ManualSession, bool) {
+	var found []ManualSession
 	degraded := false
-	add := func(p ForegroundProcess, id, cwd, path, binding string) {
-		s := ManualSession{Engine: "codex", ID: id, PID: p.PID, ProcessStart: p.Start, CWD: cwd, Transcript: path, Binding: binding}
+	add := func(p ForegroundProcess, cwd, path, resumeID string) bool {
+		if cwd == "" || !strings.HasSuffix(path, ".jsonl") {
+			return false
+		}
+		meta, ok := readCodexRoot(path)
+		if !ok || !SameSessionDir(meta.CWD, cwd) {
+			return false
+		}
+		binding := "process-fd"
+		if resumeID != "" {
+			if meta.ID != resumeID {
+				return false
+			}
+			binding = "argv-session"
+		}
+		path = paths.Canonical(path)
+		s := ManualSession{Engine: "codex", ID: meta.ID, PID: p.PID, ProcessStart: p.Start, CWD: cwd, Transcript: path, Binding: binding}
 		if p.Start != "" {
 			s.Started, _ = procid.StartedAtToken(p.Start)
 		} else {
 			s.Started, _ = procid.StartedAt(p.PID)
 		}
-		if enrich {
-			s = EnrichManualSession(s, true)
-		}
-		found[manualSessionKey{id, p.PID}] = s
+		found = append(found, s)
+		return true
 	}
 	for _, p := range procs {
 		cwd, fds, fdsOK := sessionFacts(p)
 		bound := false
 		for _, path := range fds {
-			if !strings.HasSuffix(path, ".jsonl") {
-				continue
+			if add(p, cwd, path, "") {
+				bound = true
 			}
-			meta, err := readCodexMeta(path)
-			if err != nil {
-				continue
-			}
-			// Subagent rollouts belong to their parent thread's conversation.
-			if str(meta["parent_thread_id"]) != "" ||
-				str(nested(meta["source"], "subagent", "thread_spawn", "parent_thread_id")) != "" {
-				continue
-			}
-			id, metaCWD := str(meta["id"]), str(meta["cwd"])
-			if id == "" || metaCWD == "" || cwd == "" || !paths.SameDir(metaCWD, cwd) {
-				continue
-			}
-			add(p, id, cwd, path, "process-fd")
-			bound = true
 		}
 		if !bound && cwd != "" {
-			if ids := codexResumeArgs(p.Argv); len(ids) > 0 {
-				if home := CodexProcessHome(p, cwd); home != "" {
-					for _, id := range ids {
-						path := codexFindTranscriptFallback(home, id)
-						if path == "" {
-							continue
-						}
-						meta, err := readCodexMeta(path)
-						if err != nil {
-							continue
-						}
-						if str(meta["parent_thread_id"]) != "" ||
-							str(nested(meta["source"], "subagent", "thread_spawn", "parent_thread_id")) != "" {
-							continue
-						}
-						metaID, metaCWD := str(meta["id"]), str(meta["cwd"])
-						if metaID != id || metaCWD == "" || !paths.SameDir(metaCWD, cwd) {
-							continue
-						}
-						add(p, id, cwd, path, "argv-session")
+			for _, id := range codexResumeArgs(p.Argv) {
+				home := CodexProcessHome(p, cwd)
+				if home == "" {
+					continue
+				}
+				// An argv ID names no particular rollout. Keep every valid
+				// root so singleManualSession can reject distinct copies.
+				for _, path := range codexFallbackTranscripts(home) {
+					if strings.HasSuffix(path, id+".jsonl") && paths.SameDir(manualCodexHome(paths.Canonical(path)), home) && add(p, cwd, path, id) {
 						bound = true
 					}
 				}
@@ -817,8 +831,37 @@ func codexManualSession(procs []ForegroundProcess, enrich bool) (map[manualSessi
 	return found, degraded
 }
 
-func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions []string) (map[manualSessionKey]ManualSession, bool) {
-	found := map[manualSessionKey]ManualSession{}
+// A live PID/start/cwd registration supplies the identity until the first
+// native turn. A conflicting sessionId or cwd must never be ignored here.
+func registeredClaudePrelude(path string) bool {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if !st.Mode().IsRegular() || st.Size() > manualProbeBytes {
+		return false
+	}
+	data, err := readFileRange(path, 0, manualProbeBytes)
+	if err != nil || int64(len(data)) != st.Size() {
+		return false
+	}
+	for line := range bytes.Lines(data) {
+		var r struct {
+			Type, Subtype, SessionID, CWD string
+			Message                       struct{ Role string }
+		}
+		if json.Unmarshal(line, &r) != nil || r.SessionID != "" || r.CWD != "" {
+			return false
+		}
+		if !(r.Type == "system" && r.Subtype == "local_command" || r.Type == "assistant" && r.Message.Role == "assistant") {
+			return false
+		}
+	}
+	return true
+}
+
+func claudeManualSession(procs []ForegroundProcess, managedSessions []ArgoSession) ([]ManualSession, bool) {
+	var found []ManualSession
 	degraded := false
 	add := func(p ForegroundProcess, id, cwd, path, binding, configDir, procStart string, rec claudeProcRecord) {
 		s := ManualSession{
@@ -839,19 +882,16 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 		} else {
 			s.Started, _ = procid.StartedAt(p.PID)
 		}
-		if enrich {
-			s = EnrichManualSession(s, true)
-		}
-		found[manualSessionKey{id, p.PID}] = s
+		found = append(found, s)
 	}
 	for _, p := range procs {
 		cwd, fds, fdsOK := sessionFacts(p)
 		procRec, config, procStart := claudeProcessSession(p, cwd)
 		id := procRec.sessionID
-		// Open descriptors and the validated live PID record both describe
-		// current activity. If they disagree, no identity is safe to bind
-		// during the transition. Neither may be overridden by launch argv.
-		held := false
+		// Coalesce corroborating evidence. On disagreement keep both owners
+		// for busy checks, with status only on the registered source.
+		beforeFD := len(found)
+		registeredFD := false
 		for _, path := range fds {
 			if !strings.HasSuffix(path, ".jsonl") || strings.Contains(filepath.ToSlash(path), "/subagents/") {
 				continue
@@ -860,21 +900,26 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 			if !ok || cwd == "" || !claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd) {
 				continue
 			}
-			if id != "" && fdID != id {
-				return nil, false
+			var status claudeProcRecord
+			if procRec.matches(config, fdID, path) {
+				status = procRec
+				registeredFD = true
 			}
-			add(p, fdID, cwd, path, "process-fd", config, procStart, procRec)
-			held = true
+			add(p, fdID, cwd, path, "process-fd", config, procStart, status)
 		}
-		if held {
-			continue
-		}
-		if id != "" {
+		if id != "" && !registeredFD {
 			path := findClaudeTranscriptIn(config, id, cwd)
 			if path == "" && config != "" && cwd != "" {
-				path = ClaudeTranscriptPath(config, cwd, id)
+				// A registered process can write /model output before the
+				// first identified turn. Only its exact project path is eligible.
+				expected := filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+				if registeredClaudePrelude(expected) {
+					path = expected
+				}
 			}
 			add(p, id, cwd, path, "process-session-file", config, procStart, procRec)
+		}
+		if len(found) > beforeFD {
 			continue
 		}
 		bound := false
@@ -887,21 +932,18 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 				// source it copied, not the conversation this CLI is in.
 				ids = nil
 			}
-			argvBound := ""
+			beforeArgv := len(found)
 			for _, id := range ids {
 				if path := findClaudeTranscriptIn(config, id, cwd); path != "" {
 					add(p, id, cwd, path, "argv-session", config, procStart, claudeProcRecord{})
-					argvBound = id
 					bound = true
 				}
 			}
 			if len(ids) > 0 || fork {
 				// A session this process created since it started: the fork itself, or
 				// the one /clear (or /resume) moved it to. The newest one is current.
-				if id, path := newClaudeTranscript(p, cwd, config, append(slices.Clone(argvIDs), managedSessions...)); id != "" {
-					if argvBound != "" {
-						delete(found, manualSessionKey{argvBound, p.PID})
-					}
+				if id, path := newClaudeTranscript(p, cwd, config, argvIDs, managedSessions); id != "" {
+					found = found[:beforeArgv]
 					add(p, id, cwd, path, "new-transcript", config, procStart, claudeProcRecord{})
 					bound = true
 				}
@@ -920,12 +962,33 @@ type claudeProcRecord struct {
 	statusAt  time.Time
 }
 
-// Claude Code maintains this record and subscribes to session-id changes
-// (/clear, its /new alias, and /resume). The live record takes precedence over
-// launch argv, which continues to name the original session after a switch.
-// Resolve its location from the observed process, never loomd's environment.
-// CodexProcessHome resolves Codex's native home directory from a live
-// process's own start-fenced environment (CODEX_HOME, else $HOME/.codex).
+// A descriptor may be the only evidence of a wrapper's actual native home.
+// An unrecognized layout adds no home evidence to the session ID check.
+func (r claudeProcRecord) matches(config, id, transcript string) bool {
+	if r.sessionID != id {
+		return false
+	}
+	home := TranscriptHome("claude", transcript)
+	return home == config || mayShareHome(home, config)
+}
+
+// ProcessSessionHome resolves a live CLI's own environment. Relative
+// overrides start at its cwd. Supply both keys even when unset so a missing
+// value never falls through to the daemon's account.
+func ProcessSessionHome(engine, cwd string, env map[string]string) string {
+	key := usageHomeEnv(engine)
+	dir := env[key]
+	if dir != "" && !filepath.IsAbs(dir) {
+		if !filepath.IsAbs(cwd) {
+			return ""
+		}
+		dir = cwd + string(filepath.Separator) + dir
+	}
+	home, _ := EffectiveHome(model.Profile{Engine: engine}, []string{key + "=" + dir, "HOME=" + env["HOME"]})
+	return home
+}
+
+// CodexProcessHome resolves the home from this process incarnation.
 func CodexProcessHome(p ForegroundProcess, cwd string) string {
 	if cwd == "" {
 		return ""
@@ -937,16 +1000,7 @@ func CodexProcessHome(p ForegroundProcess, cwd string) string {
 	if !ok {
 		return ""
 	}
-	home := env["CODEX_HOME"]
-	if home == "" {
-		if !filepath.IsAbs(env["HOME"]) {
-			return ""
-		}
-		home = filepath.Join(env["HOME"], ".codex")
-	} else if !filepath.IsAbs(home) {
-		home = filepath.Join(cwd, home)
-	}
-	return home
+	return ProcessSessionHome("codex", cwd, env)
 }
 
 func isCodexValueFlag(tok string) bool {
@@ -1033,18 +1087,11 @@ func ClaudeProcessHome(p ForegroundProcess, cwd string) string {
 	if !ok {
 		return ""
 	}
-	config := env["CLAUDE_CONFIG_DIR"]
-	if config == "" {
-		if !filepath.IsAbs(env["HOME"]) {
-			return ""
-		}
-		config = filepath.Join(env["HOME"], ".claude")
-	} else if !filepath.IsAbs(config) {
-		config = filepath.Join(cwd, config)
-	}
-	return config
+	return ProcessSessionHome("claude", cwd, env)
 }
 
+// The registry follows /clear and /resume. The original argv can still
+// name the previous session.
 func claudeProcessSession(p ForegroundProcess, cwd string) (claudeProcRecord, string, string) {
 	if p.Start == "" {
 		// Older callers and synthetic observations may omit Start. The kernel's
@@ -1088,7 +1135,7 @@ func readClaudeProcRecord(config string, pid int, start, cwd string) (claudeProc
 		wantStart = started.UTC().Format(time.ANSIC)
 	}
 	if json.Unmarshal(b, &record) != nil || record.PID != pid || record.ProcStart != wantStart ||
-		!manualSessionID(record.SessionID) || record.CWD == "" || (cwd != "" && !paths.SameDir(record.CWD, cwd)) {
+		!manualSessionID(record.SessionID) || record.CWD == "" || (cwd != "" && !SameSessionDir(record.CWD, cwd)) {
 		return claudeProcRecord{}, false
 	}
 	out := claudeProcRecord{sessionID: record.SessionID}
@@ -1146,10 +1193,11 @@ func claudeForksSession(argv []string) bool {
 }
 
 // newClaudeTranscript finds, in the observed process's config for cwd, the
-// newest transcript created after the process started other than those in skip.
+// newest transcript created after the process started, excluding launch
+// arguments and managed sessions that can belong to this home.
 // Without the process start time, config, project directory, or file birth times
 // there is no answer.
-func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string) (id, path string) {
+func newClaudeTranscript(p ForegroundProcess, cwd, config string, argvIDs []string, managed []ArgoSession) (id, path string) {
 	var started time.Time
 	var ok bool
 	if p.Start != "" {
@@ -1164,14 +1212,20 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string)
 	var newest time.Time
 	for _, f := range files {
 		name := strings.TrimSuffix(filepath.Base(f), ".jsonl")
-		if slices.Contains(skip, name) || !manualSessionID(name) {
+		if slices.Contains(argvIDs, name) || !manualSessionID(name) {
 			continue
 		}
 		born, ok := fileBirth(f)
 		if !ok || born.Before(started) {
 			continue
 		}
-		if _, headCWD, tailCWD, ok := claudeTranscriptCWDs(f); !ok || !claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd) {
+		// Resolve directory aliases only for a new record with a matching ID.
+		if slices.ContainsFunc(managed, func(owner ArgoSession) bool {
+			return owner.ID == name && owner.Engine == "claude" && mayShareHome(config, owner.Home)
+		}) {
+			continue
+		}
+		if !verifyClaudeTranscript(f, name, cwd) {
 			continue
 		}
 		info, err := os.Stat(f)
@@ -1185,17 +1239,30 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string)
 	return id, path
 }
 
-// A helper can inherit the CLI's argv and transcript fd. Among processes
-// proving the same native id, only their proven ancestor owns the binding;
-// scan order must not let a transient child replace its PID. Independent
-// processes or different native ids remain ambiguous.
-func singleManualSession(found map[manualSessionKey]ManualSession, procs []ForegroundProcess) (ManualSession, bool) {
-	id := ""
-	for _, s := range found {
-		if id != "" && s.ID != id {
+// A helper can inherit the CLI's argv and transcript fd. Only a proven
+// ancestor reading that same record owns the binding. Another copy of the
+// same native ID is a different conversation, even in the same process.
+func singleManualSession(found []ManualSession, procs []ForegroundProcess) (ManualSession, bool) {
+	if len(found) == 0 {
+		return ManualSession{}, false
+	}
+	first := found[0]
+	if len(found) == 1 {
+		return first, true
+	}
+	for _, s := range found[1:] {
+		if s.ID != first.ID {
 			return ManualSession{}, false
 		}
-		id = s.ID
+		if s.Transcript == first.Transcript {
+			continue
+		}
+		// A home alias is harmless. A link to just the file in a second
+		// home still gives the native CLI two different addresses.
+		if !paths.SameDir(s.Transcript, first.Transcript) ||
+			!mayShareHome(TranscriptHome(s.Engine, s.Transcript), TranscriptHome(first.Engine, first.Transcript)) {
+			return ManualSession{}, false
+		}
 	}
 	parents := make(map[int]int, len(procs))
 	for _, p := range procs {
@@ -1285,44 +1352,37 @@ func verifyClaudeTranscript(path, id, cwd string) bool {
 }
 
 func claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd string) bool {
-	return (tailCWD != "" && paths.SameDir(tailCWD, cwd)) || (headCWD != "" && paths.SameDir(headCWD, cwd))
+	return (tailCWD != "" && SameSessionDir(tailCWD, cwd)) || (headCWD != "" && SameSessionDir(headCWD, cwd))
 }
 
 var (
-	manualMarkerSessionID     = []byte(`"sessionId"`)
-	manualMarkerCWD           = []byte(`"cwd"`)
-	manualMarkerAssistant     = []byte(`"assistant"`)
-	manualMarkerMessage       = []byte(`"message"`)
-	manualMarkerTurnContext   = []byte(`"turn_context"`)
+	manualMarkerSessionID          = []byte(`"sessionId"`)
+	manualMarkerCWD                = []byte(`"cwd"`)
+	manualMarkerAssistant          = []byte(`"assistant"`)
+	manualMarkerMessage            = []byte(`"message"`)
+	manualMarkerTurnContext        = []byte(`"turn_context"`)
 	manualMarkerTokenCount         = []byte(`"token_count"`)
 	manualMarkerThreadSetting      = []byte(`"thread_settings_applied"`)
+	manualMarkerSessionMeta        = []byte(`"session_meta"`)
 	manualMarkerLocalCommandStdout = []byte(`local-command-stdout`)
 	manualMarkerEffort             = []byte(`"effort"`)
-	manualMarkerReasoningEffort    = []byte(`"reasoning_effort"`)
 )
 
-// manualScanLinesReverse visits non-empty trimmed lines in b from last to first.
-// Returning false stops the scan early.
-func manualScanLinesReverse(b []byte, visit func(line []byte) bool) {
+// manualScanLinesReverse visits non-empty trimmed lines from last to first.
+// Start is the original record boundary, before any whitespace.
+func manualScanLinesReverse(b []byte, visit func(line []byte, start int) bool) {
 	for len(b) > 0 {
-		var line []byte
-		if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
-			line, b = b[i+1:], b[:i]
-		} else {
-			line, b = b, nil
+		i := bytes.LastIndexByte(b, '\n')
+		line := bytes.TrimSpace(b[i+1:])
+		if len(line) > 0 && !visit(line, i+1) {
+			return
 		}
-		line = bytes.TrimSpace(line)
-		if len(line) > 0 {
-			if !visit(line) {
-				return
-			}
-		}
+		b = b[:max(0, i)]
 	}
 }
 
 type claudeTranscriptCWDCacheEntry struct {
-	size    int64
-	modNano int64
+	stamp   TranscriptStamp
 	id      string
 	headCWD string
 	tailCWD string
@@ -1339,29 +1399,20 @@ var claudeTranscriptCWDCache = struct {
 // updates the virtual shell cwd on tail records while the CLI process's OS cwd
 // and sessions/<pid>.json stay at the launch directory (headCWD).
 func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
-	statInfo, err := os.Stat(path)
-	if err != nil || statInfo.Size() <= 0 {
-		return "", "", "", false
-	}
 	claudeTranscriptCWDCache.mu.Lock()
-	if claudeTranscriptCWDCache.entries != nil {
-		if ent, hit := claudeTranscriptCWDCache.entries[path]; hit && ent.size == statInfo.Size() && ent.modNano == statInfo.ModTime().UnixNano() {
-			claudeTranscriptCWDCache.mu.Unlock()
-			return ent.id, ent.headCWD, ent.tailCWD, ent.ok
-		}
-	}
+	cached := claudeTranscriptCWDCache.entries[path]
 	claudeTranscriptCWDCache.mu.Unlock()
-
-	f, err := os.Open(path)
+	f, info, err := OpenChangedTranscript(path, cached.stamp)
 	if err != nil {
 		return "", "", "", false
+	}
+	if f == nil {
+		return cached.id, cached.headCWD, cached.tailCWD, cached.ok
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", "", "", false
-	}
-	size := info.Size()
+	stamp := StampTranscript(info)
+	stable := stamp.Stable()
+	size := stamp.Size
 	if size <= 0 {
 		return "", "", "", false
 	}
@@ -1370,106 +1421,86 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 		SessionID string `json:"sessionId"`
 		CWD       string `json:"cwd"`
 	}
+	// Claude forks inherit the source's opening records. The first cwd
+	// locates the project, while the newest recorded ID names the fork.
 	scanHead := func(b []byte) {
-		for len(b) > 0 && (id == "" || headCWD == "") {
-			line := b
-			if i := bytes.IndexByte(b, '\n'); i >= 0 {
-				line, b = b[:i], b[i+1:]
-			} else {
-				b = nil
+		for len(b) > 0 && headCWD == "" {
+			var line []byte
+			line, b, _ = bytes.Cut(b, []byte{'\n'})
+			if bytes.Contains(line, manualMarkerCWD) {
+				meta.CWD = ""
+				if json.Unmarshal(line, &meta) == nil {
+					headCWD = meta.CWD
+				}
 			}
-			line = bytes.TrimSpace(line)
-			if len(line) == 0 {
-				continue
-			}
-			if !bytes.Contains(line, manualMarkerSessionID) && !bytes.Contains(line, manualMarkerCWD) {
-				continue
+		}
+	}
+	scanTail := func(b []byte) {
+		manualScanLinesReverse(b, func(line []byte, _ int) bool {
+			if !bytes.Contains(line, manualMarkerCWD) && !bytes.Contains(line, manualMarkerSessionID) {
+				return true
 			}
 			meta.SessionID, meta.CWD = "", ""
 			if json.Unmarshal(line, &meta) != nil {
-				continue
+				return true
+			}
+			if tailCWD == "" {
+				tailCWD = meta.CWD
 			}
 			if id == "" {
 				id = meta.SessionID
 			}
-			if headCWD == "" && meta.CWD != "" {
-				headCWD = meta.CWD
-			}
-		}
-	}
-	findTailCWD := func(b []byte) string {
-		var found string
-		manualScanLinesReverse(b, func(line []byte) bool {
-			if !bytes.Contains(line, manualMarkerCWD) {
-				return true
-			}
-			meta.CWD = ""
-			if json.Unmarshal(line, &meta) == nil && meta.CWD != "" {
-				found = meta.CWD
-				return false
-			}
-			return true
+			return tailCWD == "" || id == ""
 		})
-		return found
 	}
 
 	headLimit := min(size, int64(manualHeadBytes))
-	probeLen := min(headLimit, int64(manualProbeBytes))
-	head, err := manualReadAtMost(f, 0, probeLen)
+	head, err := manualReadAtMost(f, 0, min(headLimit, int64(manualProbeBytes)))
 	if err != nil {
 		return "", "", "", false
 	}
 	scanHead(head)
-
-	fullHeadLoaded := int64(len(head)) >= headLimit
-	if (id == "" || headCWD == "") && !fullHeadLoaded {
-		fullHead, err := manualReadAtMost(f, 0, headLimit)
+	if headCWD == "" && int64(len(head)) < headLimit {
+		head, err = manualReadAtMost(f, 0, headLimit)
 		if err != nil {
 			return "", "", "", false
 		}
-		head = fullHead
-		fullHeadLoaded = true
-		id, headCWD = "", ""
 		scanHead(head)
 	}
-
 	if int64(len(head)) >= size {
-		tailCWD = findTailCWD(head)
+		scanTail(head)
 	} else {
-		readTailSlice := func(limit int64) []byte {
+		// ID and cwd need not share a line or a probe window. Widen the
+		// search only for missing fields, keeping the latest of each.
+		for _, limit := range [...]int64{manualProbeBytes, headLimit} {
 			start := size - limit
-			if start < 0 {
-				start = 0
-			}
-			b, err := manualReadAtMost(f, start, size-start)
+			tail, err := manualReadAtMost(f, start, limit)
 			if err != nil {
-				return nil
+				return "", "", "", false
 			}
 			if start > 0 {
-				i := bytes.IndexByte(b, '\n')
-				if i < 0 {
-					return nil
-				}
-				b = b[i+1:]
+				_, tail, _ = bytes.Cut(tail, []byte{'\n'})
 			}
-			return b
+			scanTail(tail)
+			if id != "" && tailCWD != "" {
+				break
+			}
 		}
-		tailCWD = findTailCWD(readTailSlice(manualProbeBytes))
-		if tailCWD == "" && size > manualProbeBytes {
-			tailCWD = findTailCWD(readTailSlice(manualHeadBytes))
-		}
-		if tailCWD == "" {
-			if !fullHeadLoaded {
-				if fullHead, err := manualReadAtMost(f, 0, headLimit); err == nil {
-					head = fullHead
-					fullHeadLoaded = true
+		if size > headLimit && (tailCWD == "" || id == "") {
+			if int64(len(head)) < headLimit {
+				head, err = manualReadAtMost(f, 0, headLimit)
+				if err != nil {
+					return "", "", "", false
 				}
 			}
-			tailCWD = findTailCWD(head)
+			scanTail(head)
 		}
 	}
 
 	resOK := id != "" && (headCWD != "" || tailCWD != "")
+	if !stable {
+		return id, headCWD, tailCWD, resOK
+	}
 	claudeTranscriptCWDCache.mu.Lock()
 	if claudeTranscriptCWDCache.entries == nil {
 		claudeTranscriptCWDCache.entries = map[string]claudeTranscriptCWDCacheEntry{}
@@ -1478,8 +1509,7 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 		clear(claudeTranscriptCWDCache.entries)
 	}
 	claudeTranscriptCWDCache.entries[path] = claudeTranscriptCWDCacheEntry{
-		size:    size,
-		modNano: info.ModTime().UnixNano(),
+		stamp:   stamp,
 		id:      id,
 		headCWD: headCWD,
 		tailCWD: tailCWD,
@@ -1487,28 +1517,6 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 	}
 	claudeTranscriptCWDCache.mu.Unlock()
 	return id, headCWD, tailCWD, resOK
-}
-
-func codexHomeFor(transcript string) string {
-	dir := filepath.Dir(transcript)
-	for {
-		if filepath.Base(dir) == "sessions" {
-			return filepath.Dir(dir)
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	if home := os.Getenv("CODEX_HOME"); home != "" {
-		return home
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".codex")
 }
 
 // --- transcript tail reading (metadata only) ---
@@ -1520,12 +1528,10 @@ type manualFileEntry struct {
 	usageOffset    int64
 	usageAnchor    [64]byte
 	usageAnchorLen int
-	usage          model.Usage
-	hasUsage       bool
-	effort         string
-	title          string
-	titleManual    bool
-	titles         *manualTitleReader
+	manualUsageState
+	title       string
+	titleManual bool
+	titles      *manualTitleReader
 	// scanComplete is independent of warnings/count availability. A completed
 	// scan with skipped records is cached too; only new bytes restart reads.
 	scanComplete bool
@@ -1536,6 +1542,26 @@ var manualCache = struct {
 	sync.Mutex
 	files map[string]*manualFileEntry
 }{files: map[string]*manualFileEntry{}}
+
+func (e *manualFileEntry) initScanner(engine, path string) {
+	if engine == "claude" {
+		e.titles = &manualTitleReader{file: jsonlFile{path: path, maxOffset: compactScanMaxBytes, deadline: compactScanDeadline}}
+	} else {
+		e.scanner = NewCompactionScanner(engine, path, 0)
+	}
+}
+
+// A same-inode truncate and rewrite can grow past the old offset. Check
+// the last complete line before reusing either accounting or metadata.
+func (e *manualFileEntry) isAppend(f *os.File, info os.FileInfo) bool {
+	if !os.SameFile(e.identity, info) || info.Size() <= e.size {
+		return false
+	}
+	var buf [64]byte
+	n := e.usageAnchorLen
+	_, err := f.ReadAt(buf[:n], e.usageOffset-int64(n))
+	return err == nil && bytes.Equal(buf[:n], e.usageAnchor[:n])
+}
 
 func manualAnalysis(engine, path string) manualFileEntry {
 	info, err := os.Stat(path)
@@ -1557,11 +1583,8 @@ func manualAnalysis(engine, path string) manualFileEntry {
 	}
 	// The scanner is created under the lock: two polls of one transcript
 	// must share it, or each would count the file from its start.
-	if engine != "claude" && cached.scanner == nil {
-		cached.scanner = NewCompactionScanner(engine, path, 0)
-	}
-	if engine == "claude" && cached.titles == nil {
-		cached.titles = &manualTitleReader{file: jsonlFile{path: path, maxOffset: compactScanMaxBytes, deadline: compactScanDeadline}}
+	if cached.scanner == nil && cached.titles == nil {
+		cached.initScanner(engine, path)
 	}
 	e := *cached
 	if len(manualCache.files) > 64 {
@@ -1574,98 +1597,56 @@ func manualAnalysis(engine, path string) manualFileEntry {
 	}
 	manualCache.Unlock()
 
-	// Fast-path 1: !scanComplete and file unchanged — reuse e.usage as-is and
-	// only advance the incremental title/compaction scanner.
-	// Fast-path 2: same inode grew within manualTailBytes and trailing 64-byte
-	// anchor at usageOffset matches — reverse-scan only the appended delta.
-	deltaOK := false
-	if !sameFile && e.identity != nil && e.usageAnchorLen > 0 && os.SameFile(e.identity, info) && info.Size() > e.size && info.Size() >= e.usageOffset && info.Size()-e.usageOffset <= manualTailBytes {
-		if f, err := os.Open(path); err == nil {
-			fi, statErr := f.Stat()
-			if statErr == nil && os.SameFile(e.identity, fi) && fi.Size() > e.size && fi.Size() >= e.usageOffset && fi.Size()-e.usageOffset <= manualTailBytes {
-				anchorLen := e.usageAnchorLen
-				readStart := e.usageOffset - int64(anchorLen)
-				want := fi.Size() - readStart
-				if buf, readErr := manualReadAtMost(f, readStart, want); readErr == nil && int64(len(buf)) == want && len(buf) >= anchorLen && bytes.Equal(buf[:anchorLen], e.usageAnchor[:anchorLen]) {
-					delta := buf[anchorLen:]
-					if len(delta) > 0 {
-						patch := manualUsagePatchFromRecords(engine, delta)
-						manualApplyUsagePatch(&e.usage, &e.hasUsage, patch)
-						if patch.hasEffort {
-							e.effort = patch.effort
-						}
-						if lastNL := bytes.LastIndexByte(delta, '\n'); lastNL >= 0 {
-							end := anchorLen + lastNL + 1
-							e.usageOffset = readStart + int64(end)
-							aStart := end - len(e.usageAnchor)
-							if aStart < 0 {
-								aStart = 0
-							}
-							e.usageAnchorLen = copy(e.usageAnchor[:], buf[aStart:end])
-						}
-					}
-					e.identity = fi
-					e.size, e.mod = fi.Size(), fi.ModTime()
-					deltaOK = true
-				}
-			}
-			f.Close()
+	// A bounded first pass may have stopped before the final LF, with a
+	// pending image filling the entire tail. Revisit that tail once at EOF.
+	pending := sameFile && !e.hasUsage && e.usageOffset < e.size
+	var f *os.File
+	if !sameFile || pending {
+		f, err = os.Open(path)
+		if err != nil {
+			return manualFileEntry{}
 		}
-	}
-	if !sameFile && !deltaOK {
-		// Clear identity before reading so failed reads are never cached.
-		e.identity = nil
-		e.usageOffset = 0
-		e.usageAnchor = [64]byte{}
-		e.usageAnchorLen = 0
-		e.usage = model.Usage{Compactions: -1}
-		e.hasUsage = false
-		e.effort = ""
-		e.size, e.mod = info.Size(), info.ModTime()
-		if snap, err := manualReadTailSnap(path, manualTailBytes); err == nil {
-			e.usage, e.hasUsage, e.effort = usageAndEffortFromRecords(engine, snap.data)
-			e.identity = snap.identity
-			e.size, e.mod = snap.size, snap.mod
-			e.usageOffset = snap.offset
-			e.usageAnchor = snap.anchor
-			e.usageAnchorLen = snap.anchorLen
-			if !e.hasUsage && snap.size > manualTailBytes {
-				if wide, err := manualReadTailSnap(path, manualWideTailBytes); err == nil {
-					e.usage, e.hasUsage, e.effort = usageAndEffortFromRecords(engine, wide.data)
-					e.identity = wide.identity
-					e.size, e.mod = wide.size, wide.mod
-					e.usageOffset = wide.offset
-					e.usageAnchor = wide.anchor
-					e.usageAnchorLen = wide.anchorLen
-				} else {
-					e.identity = nil
-				}
-			}
+		defer f.Close()
+		info, err = f.Stat()
+		if err != nil {
+			return manualFileEntry{}
 		}
+		if !sameFile && e.identity != nil && !e.isAppend(f, info) {
+			e = manualFileEntry{}
+			e.initScanner(engine, path)
+		}
+		e.identity, e.size, e.mod = info, info.Size(), info.ModTime()
 	}
-	if e.usageOffset < e.size {
-		e.usageAnchorLen = 0
-	}
+
 	// Claude titles and compactions share this metadata pass: keeping an early
 	// custom title adds no second scan of a long transcript. Both engines only
 	// read appended metadata after the first bounded scan reached EOF.
-	var count CompactionCount
+	var meta manualMetadata
 	var scanErr error
 	if e.titles != nil {
-		e.title, e.titleManual, count, scanErr = e.titles.read()
+		e.title, e.titleManual, meta, scanErr = e.titles.read()
 	} else {
-		count, scanErr = e.scanner.Read()
+		meta, scanErr = e.scanner.readMetadata()
 	}
-	e.scanComplete = count.Known
-	if count.Known && scanErr == nil {
-		e.usage.Compactions = count.Count
+	if pending && meta.Known {
+		e.usageAnchorLen = 0
+	}
+	if !sameFile || pending && meta.Known {
+		if err := e.readUsageTail(engine, f, meta); err != nil {
+			return manualFileEntry{} // don't cache failed or short reads
+		}
+	}
+	meta.fillUsage(engine, &e)
+	e.scanComplete = meta.Known
+	if meta.Known && scanErr == nil {
+		e.usage.Compactions = meta.Count
 		e.usage.CompactionNote = ""
 	} else {
 		e.usage.Compactions = -1
 		if e.scanComplete && scanErr != nil {
 			e.usage.CompactionNote = "原生记录读取警告：" + model.OneLine(scanErr.Error())
 		} else {
-			e.usage.CompactionNote = compactionPendingNote(count.Offset, e.size, errors.Is(scanErr, errTruncated))
+			e.usage.CompactionNote = compactionPendingNote(meta.Offset, e.size, errors.Is(scanErr, errTruncated))
 		}
 	}
 
@@ -1690,82 +1671,204 @@ func manualClaudeTitle(path string) string {
 // title records are read incrementally so an early rename survives long logs.
 func ClaudeTailTitle(path string) string { return manualClaudeTitle(path) }
 
+type manualUsageState struct {
+	usage         model.Usage
+	hasUsage      bool
+	balances      manualCodexBalances
+	contextBytes  int64 // distance back to the latest accounting record
+	effort        string
+	modelDeclared bool // an explicit selection takes precedence over token_count.info
+}
+
 type manualUsagePatch struct {
-	hasModel   bool
-	model      string
-	hasEffort  bool
-	effort     string
-	hasContext bool
-	context    int
-	at         time.Time
-	source     string
-	hasWindow  bool
-	window     int
-	hasTotal   bool
-	telemetry  *model.TelemetryUsage
-	cache      *model.PromptCache
+	hasModel     bool
+	model        string
+	hasEffort    bool
+	effort       string
+	hasContext   bool
+	context      int
+	contextBytes int64
+	timestamp    string
+	source       string
+	hasWindow    bool
+	window       int
+	balances     manualCodexBalances
+	startOrdinal codexHistoryStart
+}
+
+// Keep the balance before the last measured call so repeats can refine
+// that call's split without adding the same last_token_usage twice.
+type manualCodexBalances struct {
+	total, base, pending codexTokens
+}
+
+func (b *manualCodexBalances) advance(total, last codexTokens) {
+	if !total.hasInput && total.Gross == 0 {
+		return
+	}
+	base, prev := b.total, b.pending
+	replay := total.replayOf(b.total)
+	if replay {
+		base, prev = b.base, b.total
+	}
+	total, matched := total.withLast(base, last, prev)
+	if !total.hasInput {
+		b.pending = total
+		return
+	}
+	// A bounded tail can carry an older split only across a known gain.
+	if matched {
+		total = total.withCache(base)
+	}
+	b.base, b.total = base, total.normalized()
+	// Refining the last charge must leave the next split available.
+	if !replay {
+		b.pending = codexTokens{}
+	}
 }
 
 type manualClaudeUsageRecord struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype"`
-	Timestamp string `json:"timestamp"`
-	Effort    string `json:"effort"`
-	Content   any    `json:"content"`
+	Type      string        `json:"type"`
+	Subtype   string        `json:"subtype"`
+	Timestamp string        `json:"timestamp"`
+	Effort    string        `json:"effort"`
+	Content   claudeRawJSON `json:"content"`
 	Message   *struct {
-		Model   string `json:"model"`
-		Content any    `json:"content"`
-		Usage   *struct {
-			InputTokens              float64 `json:"input_tokens"`
-			CacheCreationInputTokens float64 `json:"cache_creation_input_tokens"`
-			CacheReadInputTokens     float64 `json:"cache_read_input_tokens"`
-		} `json:"usage"`
+		Model   string           `json:"model"`
+		Content claudeRawJSON    `json:"content"`
+		Usage   *claudeUsageWire `json:"usage"`
 	} `json:"message"`
 }
 
+type manualCodexSettings struct {
+	codexModelFields
+	Effort            string `json:"effort"`
+	ReasoningEffort   string `json:"reasoning_effort"`
+	CollaborationMode struct {
+		Settings struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		} `json:"settings"`
+	} `json:"collaboration_mode"`
+}
+
 type manualCodexUsageRecord struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
+	Type      string  `json:"type"`
+	Ordinal   float64 `json:"ordinal"`
+	Timestamp string  `json:"timestamp"`
 	Payload   *struct {
-		Type              string `json:"type"`
-		Model             string `json:"model"`
-		Effort            string `json:"effort"`
-		ReasoningEffort   string `json:"reasoning_effort"`
-		CollaborationMode *struct {
-			Settings *struct {
-				ReasoningEffort string `json:"reasoning_effort"`
-			} `json:"settings"`
-		} `json:"collaboration_mode"`
-		ThreadSettings *struct {
-			Model             string `json:"model"`
-			Effort            string `json:"effort"`
-			ReasoningEffort   string `json:"reasoning_effort"`
-			CollaborationMode *struct {
-				Settings *struct {
-					ReasoningEffort string `json:"reasoning_effort"`
-				} `json:"settings"`
-			} `json:"collaboration_mode"`
-		} `json:"thread_settings"`
-		Info *struct {
-			LastTokenUsage *struct {
-				TotalTokens *float64 `json:"total_tokens"`
-			} `json:"last_token_usage"`
-			ModelContextWindow *float64 `json:"model_context_window"`
-			TotalTokenUsage    *struct {
-				InputTokens           *float64 `json:"input_tokens"`
-				CachedInputTokens     *float64 `json:"cached_input_tokens"`
-				CacheWriteInputTokens *float64 `json:"cache_write_input_tokens"`
-				OutputTokens          *float64 `json:"output_tokens"`
-			} `json:"total_token_usage"`
+		Type string `json:"type"`
+		manualCodexSettings
+		HistoryStart   codexHistoryStart    `json:"subagent_history_start_ordinal"`
+		ThreadSettings *manualCodexSettings `json:"thread_settings"`
+		Info           *struct {
+			codexModelFields
+			LastTokenUsage     *codexUsageNumbers `json:"last_token_usage"`
+			ModelContextWindow *float64           `json:"model_context_window"`
+			TotalTokenUsage    *codexUsageNumbers `json:"total_token_usage"`
 		} `json:"info"`
 	} `json:"payload"`
 }
 
-func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
-	var patch manualUsagePatch
-	manualScanLinesReverse(b, func(line []byte) bool {
-		switch engine {
-		case "claude":
+func (r *manualCodexUsageRecord) selection() (string, string) {
+	var settings *manualCodexSettings
+	switch r.Type {
+	case "session_meta":
+		return r.Payload.name(), ""
+	case "turn_context":
+		settings = &r.Payload.manualCodexSettings
+	case "event_msg":
+		if r.Payload.Type == "thread_settings_applied" {
+			settings = r.Payload.ThreadSettings
+		}
+	}
+	if settings == nil {
+		return "", ""
+	}
+	effort := firstNonEmpty(settings.Effort, settings.ReasoningEffort, settings.CollaborationMode.Settings.ReasoningEffort)
+	return settings.name(), model.Clip(model.OneLine(effort), 40)
+}
+
+func manualCodexUsageRelevant(line []byte) bool {
+	return bytes.Contains(line, manualMarkerTokenCount) || bytes.Contains(line, manualMarkerTurnContext) ||
+		bytes.Contains(line, manualMarkerThreadSetting) || bytes.Contains(line, manualMarkerSessionMeta)
+}
+
+// readCodex reports whether this record supplied the current context.
+func (p *manualUsagePatch) readCodex(line []byte, first bool) (contextUpdated bool) {
+	var rec manualCodexUsageRecord
+	if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
+		return false
+	}
+	if first && rec.Type == "session_meta" {
+		p.startOrdinal = rec.Payload.HistoryStart
+	} else if p.startOrdinal.inherited(rec.Ordinal) {
+		return false
+	}
+	if rec.Type != "event_msg" || rec.Payload.Type != "token_count" {
+		name, effort := rec.selection()
+		if name != "" {
+			p.hasModel, p.model = true, name
+		}
+		if effort != "" {
+			p.hasEffort, p.effort = true, effort
+		}
+		return false
+	}
+	info := rec.Payload.Info
+	if info == nil {
+		return false
+	}
+	if info.LastTokenUsage != nil && info.LastTokenUsage.Total != "" {
+		p.hasContext, p.context = true, int(numberCount(info.LastTokenUsage.Total))
+		p.timestamp, p.source = rec.Timestamp, "codex"
+		contextUpdated = true
+	}
+	if info.ModelContextWindow != nil {
+		p.hasWindow, p.window = true, int(*info.ModelContextWindow)
+	}
+	// info.model is only a fallback; a declaration wins.
+	if !p.hasModel {
+		if name := info.name(); name != "" {
+			p.model = name
+		}
+	}
+	p.balances.advance(info.TotalTokenUsage.tokens(), info.LastTokenUsage.tokens())
+	return contextUpdated
+}
+
+// Report whether this tail itself declared a model. The child's header is
+// a fallback, so it must not prevent widening the tail to find a later pick.
+func (s *manualUsageState) applyRecords(engine string, b []byte, prefix *manualUsagePatch) bool {
+	patch := manualUsagePatch{balances: s.balances}
+	if prefix != nil {
+		patch.startOrdinal = prefix.startOrdinal
+	}
+	patch.readRecords(engine, b, prefix == nil)
+	declared := patch.hasModel
+	if prefix != nil && prefix.startOrdinal > 0 && prefix.hasModel && !declared && !s.modelDeclared {
+		patch.hasModel, patch.model = true, prefix.model
+	}
+	s.applyUsagePatch(patch)
+	return declared
+}
+
+func (patch *manualUsagePatch) readRecords(engine string, b []byte, fromStart bool) {
+	switch engine {
+	case "codex":
+		// The bounded tail needs the same preceding balance as the
+		// metadata scanner. Process both in transcript order.
+		remaining := len(b)
+		for line := range bytes.Lines(b) {
+			if manualCodexUsageRelevant(line) && patch.readCodex(line, fromStart && remaining == len(b)) {
+				patch.contextBytes = int64(remaining)
+			}
+			remaining -= len(line)
+		}
+	case "claude":
+		manualScanLinesReverse(b, func(line []byte, start int) bool {
+			if !patch.hasContext {
+				patch.contextBytes = int64(len(b) - start)
+			}
 			needUsage := !(patch.hasModel && patch.hasContext)
 			hasAssistant := bytes.Contains(line, manualMarkerAssistant) && bytes.Contains(line, manualMarkerMessage) && (needUsage || (!patch.hasEffort && bytes.Contains(line, manualMarkerEffort)))
 			hasLocalCmd := !patch.hasEffort && bytes.Contains(line, manualMarkerLocalCommandStdout)
@@ -1777,14 +1880,14 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 				return true
 			}
 			if !patch.hasEffort && hasLocalCmd {
-				var text string
+				var text claudeLazyString
 				switch {
 				case rec.Type == "user" && rec.Message != nil:
-					text, _ = rec.Message.Content.(string)
+					text.raw = rec.Message.Content
 				case rec.Type == "system" && rec.Subtype == "local_command":
-					text, _ = rec.Content.(string)
+					text.raw = rec.Content
 				}
-				if effort := claudeEffortFromLocalCommand(text); effort != "" {
+				if effort := claudeEffortFromLocalCommand(text.value()); effort != "" {
 					patch.effort = effort
 					patch.hasEffort = true
 				}
@@ -1799,7 +1902,7 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 				}
 			}
 			if !patch.hasModel && rec.Message.Model != "" && rec.Message.Model != "<synthetic>" {
-				if name := model.Clip(model.OneLine(rec.Message.Model), 120); name != "" {
+				if name := model.OneLine(rec.Message.Model); name != "" {
 					patch.model = name
 					patch.hasModel = true
 				}
@@ -1810,128 +1913,40 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 					int(rec.Message.Usage.CacheReadInputTokens)
 				if total > 0 {
 					patch.context = total
-					patch.at, _ = time.Parse(time.RFC3339Nano, rec.Timestamp)
+					patch.timestamp = rec.Timestamp
 					patch.hasContext = true
 				}
 			}
 			return !(patch.hasModel && patch.hasContext && patch.hasEffort)
-		case "codex":
-			needUsage := !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.hasTotal)
-			if !needUsage {
-				if patch.hasEffort {
-					return false
-				}
-				if (!bytes.Contains(line, manualMarkerTurnContext) && !bytes.Contains(line, manualMarkerThreadSetting)) ||
-					(!bytes.Contains(line, manualMarkerEffort) && !bytes.Contains(line, manualMarkerReasoningEffort)) {
-					return true
-				}
-			} else if !bytes.Contains(line, manualMarkerTokenCount) && !bytes.Contains(line, manualMarkerTurnContext) &&
-				!bytes.Contains(line, manualMarkerThreadSetting) {
-				return true
-			}
-			var rec manualCodexUsageRecord
-			if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
-				return true
-			}
-			switch rec.Type {
-			case "turn_context":
-				if !patch.hasModel {
-					if name := model.Clip(model.OneLine(rec.Payload.Model), 120); name != "" {
-						patch.model = name
-						patch.hasModel = true
-					}
-				}
-				if !patch.hasEffort {
-					collabEffort := ""
-					if rec.Payload.CollaborationMode != nil && rec.Payload.CollaborationMode.Settings != nil {
-						collabEffort = rec.Payload.CollaborationMode.Settings.ReasoningEffort
-					}
-					if effort := model.Clip(model.OneLine(firstNonEmpty(rec.Payload.Effort, rec.Payload.ReasoningEffort, collabEffort)), 40); effort != "" {
-						patch.effort = effort
-						patch.hasEffort = true
-					}
-				}
-			case "event_msg":
-				switch rec.Payload.Type {
-				case "thread_settings_applied":
-					if rec.Payload.ThreadSettings != nil {
-						if !patch.hasModel {
-							if name := model.Clip(model.OneLine(rec.Payload.ThreadSettings.Model), 120); name != "" {
-								patch.model = name
-								patch.hasModel = true
-							}
-						}
-						if !patch.hasEffort {
-							collabEffort := ""
-							if rec.Payload.ThreadSettings.CollaborationMode != nil && rec.Payload.ThreadSettings.CollaborationMode.Settings != nil {
-								collabEffort = rec.Payload.ThreadSettings.CollaborationMode.Settings.ReasoningEffort
-							}
-							if effort := model.Clip(model.OneLine(firstNonEmpty(rec.Payload.ThreadSettings.Effort, rec.Payload.ThreadSettings.ReasoningEffort, collabEffort)), 40); effort != "" {
-								patch.effort = effort
-								patch.hasEffort = true
-							}
-						}
-					}
-				case "token_count":
-					info := rec.Payload.Info
-					if info == nil {
-						return true
-					}
-					if !patch.hasContext && info.LastTokenUsage != nil && info.LastTokenUsage.TotalTokens != nil {
-						patch.context = int(*info.LastTokenUsage.TotalTokens)
-						patch.at, _ = time.Parse(time.RFC3339Nano, rec.Timestamp)
-						patch.source = "codex"
-						patch.hasContext = true
-					}
-					if !patch.hasWindow && info.ModelContextWindow != nil {
-						patch.window = int(*info.ModelContextWindow)
-						patch.hasWindow = true
-					}
-					if !patch.hasTotal && info.TotalTokenUsage != nil && info.TotalTokenUsage.InputTokens != nil {
-						ct := codexTokens{Input: int64(*info.TotalTokenUsage.InputTokens)}
-						if info.TotalTokenUsage.CachedInputTokens != nil {
-							ct.Read = int64(*info.TotalTokenUsage.CachedInputTokens)
-							ct.Cached = true
-						}
-						if info.TotalTokenUsage.CacheWriteInputTokens != nil {
-							ct.Write = int64(*info.TotalTokenUsage.CacheWriteInputTokens)
-						}
-						if info.TotalTokenUsage.OutputTokens != nil {
-							ct.Output = int64(*info.TotalTokenUsage.OutputTokens)
-						}
-						// Single hasTotal flag keeps Telemetry and Cache atomic so a newer
-						// total_token_usage without cached_input_tokens clears Cache to nil.
-						patch.telemetry = ct.telemetry(-1)
-						patch.cache = ct.cache(-1, -1)
-						patch.hasTotal = true
-					}
-				}
-			}
-			return !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.hasTotal && patch.hasEffort)
-		}
-		return false
-	})
-	return patch
+		})
+	}
 }
 
-func manualApplyUsagePatch(u *model.Usage, hasUsage *bool, p manualUsagePatch) {
-	if p.hasModel {
-		u.Model = p.model
+func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
+	u := &s.usage
+	if p.hasEffort {
+		s.effort = p.effort
+	}
+	if p.hasModel || !s.modelDeclared && p.model != "" {
+		u.Model = model.Clip(model.OneLine(p.model), 120)
+		s.modelDeclared = p.hasModel
 	}
 	if p.hasContext {
 		u.Context = p.context
-		u.At = p.at
+		s.contextBytes = p.contextBytes
+		u.At, _ = time.Parse(time.RFC3339Nano, p.timestamp)
 		if p.source != "" {
 			u.Source = p.source
 		}
-		*hasUsage = true
+		s.hasUsage = true
 	}
 	if p.hasWindow {
 		u.Window = p.window
 	}
-	if p.hasTotal {
-		u.Telemetry = p.telemetry
-		u.Cache = p.cache
+	s.balances = p.balances
+	if t := s.balances.total; t.hasInput {
+		u.Telemetry = t.telemetry(-1)
+		u.Cache = t.cache(-1, -1)
 	}
 }
 
@@ -1940,16 +1955,50 @@ func manualApplyUsagePatch(u *model.Usage, hasUsage *bool, p manualUsagePatch) {
 // Compactions starts unknown: manualAnalysis fills it from the incremental
 // CompactionScanner, which can prove the whole session's count unlike a tail.
 func usageFromRecords(engine string, b []byte) (model.Usage, bool) {
-	u, hasUsage, _ := usageAndEffortFromRecords(engine, b)
-	return u, hasUsage
+	s := manualUsageState{usage: model.Usage{Compactions: -1}}
+	s.applyRecords(engine, b, nil)
+	return s.usage, s.hasUsage
 }
 
-func usageAndEffortFromRecords(engine string, b []byte) (model.Usage, bool, string) {
-	u := model.Usage{Compactions: -1}
-	hasUsage := false
-	patch := manualUsagePatchFromRecords(engine, b)
-	manualApplyUsagePatch(&u, &hasUsage, patch)
-	return u, hasUsage, patch.effort
+// The Codex pass keeps the session's usage. The Claude title pass saves
+// usage only for validated image records too large for a reverse read.
+type manualMetadata struct {
+	CompactionCount
+	patch    manualUsagePatch
+	imageEnd int64
+}
+
+// Only the initial scan is budgeted. Once it reaches EOF, read all appended
+// metadata in the same poll, including any call following a large image.
+// EOF is independent of warnings about individual skipped records.
+func (m *manualMetadata) finishRead(f *jsonlFile) {
+	m.Known, m.Offset = f.eof, f.offset
+	if m.Known {
+		f.maxOffset, f.deadline = 0, 0
+	}
+}
+
+func (m manualMetadata) fillUsage(engine string, e *manualFileEntry) {
+	if !m.Known || m.Offset != e.usageOffset {
+		return
+	}
+	if engine == "codex" {
+		e.manualUsageState = manualUsageState{}
+	} else {
+		// Prefer newer calls and settings. An image is reachable while its
+		// final LF is in the wide tail, even if its payload is larger.
+		if m.imageEnd == 0 || e.hasUsage || m.imageEnd <= m.Offset-manualWideTailBytes {
+			return
+		}
+		m.patch.contextBytes = m.Offset - m.imageEnd + 1
+		if e.modelDeclared {
+			m.patch.hasModel, m.patch.model = false, ""
+		}
+		if e.effort != "" {
+			m.patch.hasEffort = false
+		}
+	}
+	e.applyUsagePatch(m.patch)
 }
 
 // manualTitleReader shares the managed title rules and the existing bounded
@@ -1957,107 +2006,131 @@ func usageAndEffortFromRecords(engine string, b []byte) (model.Usage, bool, stri
 // later reads continue from the held offset, never rescanning on append.
 type manualTitleReader struct {
 	sync.Mutex
-	file        jsonlFile
-	titles      claudeTitles
-	compactions int
+	file   jsonlFile
+	titles claudeTitles
+	meta   manualMetadata
 }
 
-func (r *manualTitleReader) read() (string, bool, CompactionCount, error) {
+func (r *manualTitleReader) read() (string, bool, manualMetadata, error) {
 	r.Lock()
 	defer r.Unlock()
 	read := func() error {
+		r.file.meterImage = func(line []byte, end int64) bool {
+			if !acceptMeterImage(line, end) {
+				return false
+			}
+			var p manualUsagePatch
+			p.readRecords("claude", line, false)
+			if p.hasContext {
+				r.meta.patch, r.meta.imageEnd = p, end
+			}
+			return true
+		}
 		return r.file.read(func(line []byte) bool {
-			if bytes.Contains(line, []byte(`"custom-title"`)) ||
-				bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`)) || compactionRelevant(line) {
-				return true
-			}
 			if len(line) == 0 || line[len(line)-1] != '\n' {
-				t0, _, _ := codexLeadingTypes(line)
-				if len(t0) > 0 {
-					switch string(t0) {
-					case "custom-title", "ai-title", "summary":
-						return true
-					default:
-						return false
-					}
+				kind, _, _ := claudeLeadingMeta(line)
+				switch string(kind) {
+				case "", "system", "custom-title", "ai-title", "summary", "assistant":
+					return true
 				}
-				return true
+				return false
 			}
-			return false
+			return bytes.Contains(line, []byte(`"custom-title"`)) ||
+				bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`)) || claudeCompactionRelevant(line)
 		}, func(o object) {
 			r.titles.apply(o)
 			if str(o["type"]) == "system" && str(o["subtype"]) == "compact_boundary" {
-				r.compactions++
+				r.meta.Count++
 			}
 		})
 	}
 	err := read()
 	if errors.Is(err, errTruncated) {
-		r.file = jsonlFile{path: r.file.path, maxOffset: r.file.maxOffset, deadline: r.file.deadline}
+		r.file = jsonlFile{path: r.file.path, maxOffset: compactScanMaxBytes, deadline: compactScanDeadline}
 		r.titles = claudeTitles{}
-		r.compactions = 0
+		r.meta = manualMetadata{}
 		err = read()
 	}
-	// Completion controls caching; the separate warning still makes the
-	// caller present the count as unknown when records had to be skipped.
-	count := CompactionCount{Count: r.compactions, Known: r.file.eof, Offset: r.file.offset}
-	return r.titles.title(), r.titles.customTitle != "", count, err
+	r.meta.finishRead(&r.file)
+	return r.titles.title(), r.titles.customTitle != "", r.meta, err
 }
 
-type manualTailSnap struct {
-	data      []byte
-	identity  os.FileInfo
-	size      int64
-	mod       time.Time
-	offset    int64
-	anchor    [64]byte
-	anchorLen int
+// The parsed bytes and the append anchor must end at the same LF. On an
+// incremental read raw starts with the previous anchor, including that LF.
+func (e *manualFileEntry) completeUsageLines(raw []byte, start int64) []byte {
+	end := bytes.LastIndexByte(raw, '\n') + 1
+	if end == 0 {
+		e.usageOffset, e.usageAnchorLen = 0, 0
+		return nil
+	}
+	e.usageOffset = start + int64(end)
+	e.usageAnchorLen = copy(e.usageAnchor[:], raw[max(0, end-len(e.usageAnchor)):end])
+	return raw[:end]
 }
 
-func manualReadTailSnap(path string, max int64) (manualTailSnap, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return manualTailSnap{}, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return manualTailSnap{}, err
-	}
-	size := fi.Size()
-	start := size - max
-	if start < 0 {
-		start = 0
-	}
-	raw, err := manualReadAtMost(f, start, size-start)
-	if err != nil {
-		return manualTailSnap{}, err
-	}
-	snap := manualTailSnap{
-		identity: fi,
-		size:     size,
-		mod:      fi.ModTime(),
-	}
-	if lastNL := bytes.LastIndexByte(raw, '\n'); lastNL >= 0 {
-		end := lastNL + 1
-		snap.offset = start + int64(end)
-		aStart := end - len(snap.anchor)
-		if aStart < 0 {
-			aStart = 0
-		}
-		snap.anchorLen = copy(snap.anchor[:], raw[aStart:end])
-	}
-	data := raw
-	if start > 0 {
-		i := bytes.IndexByte(raw, '\n')
-		if i < 0 {
-			data = nil
-		} else {
-			data = raw[i+1:]
+func (e *manualFileEntry) readUsageTail(engine string, f *os.File, meta manualMetadata) error {
+	// Once the metadata scanner has reached EOF it already knows where
+	// the complete tail ends, even with a multi-MiB pending image.
+	end := e.size
+	if meta.Known {
+		end = min(end, meta.Offset)
+		if engine == "codex" && end == meta.Offset {
+			// The forward pass already has the accounting. Read only the
+			// append anchor, without pulling image bytes back into memory.
+			n := min(int64(len(e.usageAnchor)), end)
+			_, err := f.ReadAt(e.usageAnchor[:n], end-n)
+			e.usageOffset, e.usageAnchorLen = end, int(n)
+			return err
 		}
 	}
-	snap.data = data
-	return snap, nil
+	// Several small appends can move an old call outside the same 8 MiB
+	// window a cold read would use. Refresh the tail when it expires.
+	added := end - e.usageOffset
+	if n := e.usageAnchorLen; n > 0 && added >= 0 && added <= manualTailBytes && e.contextBytes+added <= manualWideTailBytes {
+		buf := make([]byte, int64(n)+added)
+		copy(buf, e.usageAnchor[:n])
+		if _, err := f.ReadAt(buf[n:], e.usageOffset); err != nil {
+			return err
+		}
+		delta := e.completeUsageLines(buf, e.usageOffset-int64(n))[n:]
+		if e.hasUsage {
+			e.contextBytes += int64(len(delta))
+		}
+		e.applyRecords(engine, delta, &meta.patch)
+		return nil
+	}
+
+	// The title pass already extracted a large assistant image's usage.
+	// Only its trailing anchor and the records after it are still needed.
+	var floor int64
+	if meta.Known && meta.Offset == end && meta.imageEnd > 0 {
+		floor = meta.imageEnd - int64(len(e.usageAnchor))
+	}
+	// When widening, reuse the bytes already read from this same snapshot.
+	var tail []byte
+	for _, limit := range []int64{manualTailBytes, manualWideTailBytes} {
+		start := max(floor, end-limit-1) // include the preceding LF at an exact boundary
+		buf := make([]byte, end-start)
+		n := len(buf) - len(tail)
+		if _, err := f.ReadAt(buf[:n], start); err != nil {
+			return err
+		}
+		copy(buf[n:], tail)
+		tail = buf
+		data := e.completeUsageLines(buf, start)
+		var prefix *manualUsagePatch
+		if start > 0 {
+			// Discard the leading fragment of a record.
+			data = data[bytes.IndexByte(data, '\n')+1:]
+			prefix = &meta.patch
+		}
+		e.manualUsageState = manualUsageState{usage: model.Usage{Compactions: -1}}
+		declared := e.applyRecords(engine, data, prefix)
+		if start == floor || e.hasUsage && (meta.Known || engine != "codex" || declared) {
+			break
+		}
+	}
+	return nil
 }
 
 func manualReadAtMost(f *os.File, offset, max int64) ([]byte, error) {

@@ -12,7 +12,8 @@
 // site module (docs/api.md v1.16), which calls openReview(ctx, {mode:"mr", mr}).
 import { h, icon, bus, cliLabel, store, asset, ensureStylesheet, stamp } from './util.js';
 import { api, apiFor } from './api.js';
-import { app, loadProfiles, focusRef, stillFocused } from './state.js';
+import { app, focusRef, stillFocused } from './state.js';
+import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { storageSlot } from './host-storage.js';
 import { noRepoToast } from './repo-hint.js';
 import { register, run as runCommand, get as getCommand, commandSource } from './commands.js';

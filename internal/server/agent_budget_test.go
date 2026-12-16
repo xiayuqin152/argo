@@ -1,7 +1,11 @@
 package server
 
 import (
+	"encoding/json"
+	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -10,6 +14,8 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
+	agentusage "loom/internal/agent/usage"
+	"loom/internal/usagestats"
 )
 
 // budgetTestRun writes a run manifest with the given budget.
@@ -23,13 +29,362 @@ func budgetTestRun(t *testing.T, ws string, b *model.Budget) model.Manifest {
 	return m
 }
 
+// The budget evaluator needs the real manifest store and hub, with no
+// terminal or notification transport.
+func budgetTestServer(t *testing.T) *Server {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &Server{}
+	s.agents, s.continues, s.trust = newAgentHub(s), newContinueEngine(s), newTrustNotices()
+	return s
+}
+
+func budgetRecordWriter(t *testing.T, path string) func(string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return func(record string) {
+		t.Helper()
+		if _, err := f.WriteString(record + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Exercise the native file, Hub polls and manifest notices with the same
+// two-model bill used by the history and session views.
+func TestBudgetProgressCodexSparseTotals(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := budgetTestServer(t)
+	home := t.TempDir()
+	dir := filepath.Join(home, "sessions", "2026", "11", "02")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-root.jsonl")
+	m := model.Manifest{ID: store.NewID(), RootSessionID: "root", CWD: home, NativeHome: home,
+		Transcript: path, Profile: model.Profile{Engine: "codex"}, Budget: &model.Budget{Cost: 29997, Tokens: 19985}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(home, "config.json")
+	write(t, config, `{"usage":{"pricing":{
+		"A":{"input":1000000,"output":2000000,"cache_read":250000,"cache_write":1500000},
+		"B":{"input":2000000,"output":4000000,"cache_read":500000,"cache_write":3000000}
+	}}}`)
+	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	stats, err := usagestats.New(usagestats.Options{ConfigFile: config, StateFile: filepath.Join(home, "stats.json"),
+		Homes: []usagestats.Home{{Engine: "codex", Path: home}}, Location: time.UTC, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stats.Close()
+	s.BudgetCost = stats.CostByModel
+	notices := 0
+	s.OnAgentBudget = func(string, string, string) { notices++ }
+	appendRecord := budgetRecordWriter(t, path)
+	count := func(last, total string) {
+		t.Helper()
+		appendRecord(`{"timestamp":"2026-11-02T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":` + last + `,"total_token_usage":` + total + `}}}`)
+	}
+	check := func(requests, fresh, gross int64, cost float64, wantNotices int) {
+		t.Helper()
+		v, err := s.agents.team(m.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.agents.evaluateBudget(m.ID, v, now)
+		b := v.Budget
+		if b == nil || !b.CostKnown || valueOf(b.CostUsed) != cost || !b.TokensKnown ||
+			b.TokensUsed != fresh || b.TokensTotal != gross || notices != wantNotices {
+			t.Fatalf("budget=%+v notices=%d, want %d/%d cost=%v notices=%d", b, notices, fresh, gross, cost, wantNotices)
+		}
+		if err := stats.Scan(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		session, err := stats.SessionUsage("codex", home, "", "root")
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary := stats.Summary(1)
+		for _, got := range []usagestats.Bucket{session.Bucket, summary.Today} {
+			if got.Requests != requests || got.Total != gross || got.Total-got.CacheRead != fresh || valueOf(got.Cost) != cost || got.CostPartial {
+				t.Fatalf("wrong session or history bill: %+v", got)
+			}
+		}
+	}
+	const a = `{"input_tokens":10000,"cached_input_tokens":12,"cache_write_input_tokens":4,"output_tokens":2,"total_tokens":10002}`
+	const b = `{"input_tokens":10000,"cached_input_tokens":8,"cache_write_input_tokens":4,"output_tokens":2,"total_tokens":10002}`
+	const sparse = `{"input_tokens":10000,"output_tokens":2}`
+	appendRecord(`{"type":"session_meta","payload":{"id":"root","model":"A"}}`)
+	count(`{"cached_input_tokens":12,"cache_write_input_tokens":4}`, `{"total_tokens":10002}`)
+	if v, err := s.agents.team(m.ID, ""); err != nil || v.Budget == nil || v.Budget.TokensKnown || v.Budget.CostKnown {
+		t.Fatalf("cache split before measured input: budget=%+v err=%v", v.Budget, err)
+	}
+	count(sparse, `{"total_tokens":10002}`)
+	check(1, 9990, 10002, 9997, 0)
+	count(a, a)
+	check(1, 9990, 10002, 9997, 0)
+	appendRecord(`{"type":"turn_context","payload":{"model":"B"}}`)
+	count(sparse, sparse)
+	check(1, 9990, 10002, 9997, 0)
+	// A costs 9984 + 4 + 3 + 6. B costs 19976 + 8 + 4 + 12.
+	// Its last usage exactly accounts for the cumulative increase.
+	count(b, `{"input_tokens":20000,"output_tokens":4,"total_tokens":20004}`)
+	check(2, 19984, 20004, 29997, 1)
+	count(sparse, `{"total_tokens":20004}`)
+	s.agents.forget(nil)
+	check(2, 19984, 20004, 29997, 1)
+	parts := stats.Summary(1).ByModel
+	if len(parts) != 2 || parts[0].Name != "A" || valueOf(parts[0].Cost) != 9997 ||
+		parts[1].Name != "B" || valueOf(parts[1].Cost) != 20000 {
+		t.Fatalf("model charges = %+v", parts)
+	}
+	saved, err := store.Manifest(m.ID)
+	if err != nil || saved.Budget == nil || saved.Budget.Notice == nil || saved.Budget.Notice.Kind != model.BudgetCost || saved.Budget.Notice.Value != 29997 {
+		t.Fatalf("persisted budget=%+v, err=%v", saved.Budget, err)
+	}
+	// Only B is corrected. Removing its cache write reduces the cost by
+	// four. Clearing its read moves eight tokens across the fresh limit.
+	count(`{"cache_write_input_tokens":0}`, `{"total_tokens":20004}`)
+	check(2, 19984, 20004, 29993, 1)
+	count(`{"cached_input_tokens":0}`, `{"total_tokens":20004}`)
+	check(2, 19992, 20004, 30005, 2)
+	s.agents.forget(nil)
+	check(2, 19992, 20004, 30005, 2)
+	saved, err = store.Manifest(m.ID)
+	if err != nil || saved.Budget == nil || saved.Budget.Notice == nil || saved.Budget.Notice.Kind != model.BudgetTokens || saved.Budget.Notice.Value != 19992 {
+		t.Fatalf("corrected budget=%+v, err=%v", saved.Budget, err)
+	}
+}
+
+// Picking a new model changes the current model immediately. Only tokens
+// consumed after the switch should be billed at the new rate.
+func TestBudgetProgressModelSwitch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s := budgetTestServer(t)
+			home := t.TempDir()
+			m := model.Manifest{ID: store.NewID(), RootSessionID: "root", CWD: home, NativeHome: home,
+				Transcript: filepath.Join(home, "root.jsonl"), Profile: model.Profile{Engine: engine},
+				Budget: &model.Budget{Cost: 200}}
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			// Prices are per million. These rates make each category's
+			// contribution an integer and a B call ten times as expensive.
+			const priceA = `"A":{"input":1000000,"output":2000000,"cache_read":3000000,"cache_write":4000000}`
+			const priceB = `"B":{"input":10000000,"output":20000000,"cache_read":30000000,"cache_write":40000000}`
+			config := filepath.Join(home, "config.json")
+			setPrices := func(prices ...string) {
+				t.Helper()
+				write(t, config, `{"usage":{"pricing":{`+strings.Join(prices, ",")+`}}}`)
+			}
+			setPrices(priceA, priceB)
+			stats, err := usagestats.New(usagestats.Options{ConfigFile: config, StateFile: filepath.Join(home, "stats.json"), Homes: []usagestats.Home{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(stats.Close)
+			s.BudgetCost = stats.CostByModel
+			notices := 0
+			s.OnAgentBudget = func(string, string, string) { notices++ }
+			path := m.Transcript
+			if engine == "claude" {
+				dir, err := store.Dir(m.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(dir, "otel.jsonl")
+			}
+			appendRecord := budgetRecordWriter(t, path)
+			poll := func() *budgetView {
+				t.Helper()
+				v, err := s.agents.team(m.ID, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if v.Budget == nil {
+					t.Fatal("missing budget")
+				}
+				s.agents.evaluateBudget(m.ID, v, time.Now())
+				return v.Budget
+			}
+			check := func(name string, fresh, total int64, cost float64, exceeded string) {
+				t.Helper()
+				b := poll()
+				if b.Model != name || !b.TokensKnown || b.TokensUsed != fresh || b.TokensTotal != total {
+					t.Fatalf("model %s, tokens %d/%d: %+v", name, fresh, total, b)
+				}
+				if !b.CostKnown || b.Currency != "USD" || valueOf(b.CostUsed) != cost || strings.Join(b.Exceeded, ",") != exceeded {
+					t.Errorf("model %s: cost %g, exceeded %v, want %g %q", name, valueOf(b.CostUsed), b.Exceeded, cost, exceeded)
+				}
+			}
+			selectModel := func(name string) {
+				t.Helper()
+				if engine == "codex" {
+					appendRecord(`{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"` + name + `"}}}`)
+				} else if err := store.Write(m.ID, agentusage.StatusFile, agentusage.Status{Model: name}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := `{"requestId":"1","model":"A","inputTokens":10,"outputTokens":2,"cacheReadTokens":4,"cacheCreationTokens":1}`
+			if engine == "codex" {
+				appendRecord(`{"type":"session_meta","payload":{"id":"root"}}`)
+				appendRecord(`{"type":"turn_context","payload":{"model":"A"}}`)
+				first = `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":15,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":1}}}}`
+			} else {
+				selectModel("A")
+			}
+			appendRecord(first)
+			check("A", 13, 17, 30, "")
+			selectModel("B")
+			appendRecord(first) // replay on a later poll is still the first call
+			check("B", 13, 17, 30, "")
+			if engine == "codex" {
+				appendRecord(`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":21,"output_tokens":3,"cached_input_tokens":6,"cache_write_input_tokens":2}}}}`)
+			} else {
+				appendRecord(`{"requestId":"2","model":"B","inputTokens":3,"outputTokens":1,"cacheReadTokens":2,"cacheCreationTokens":1}`)
+			}
+			check("B", 18, 24, 180, "")
+			if notices != 0 {
+				t.Fatal("announced a cost crossing before the limit")
+			}
+			selectModel("A")
+			if engine == "codex" {
+				appendRecord(`{"type":"turn_context","payload":{"model":"A"}}`)
+				appendRecord(`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":41,"output_tokens":3,"cached_input_tokens":6,"cache_write_input_tokens":2}}}}`)
+			} else {
+				appendRecord(`{"requestId":"3","model":"A","inputTokens":20}`)
+			}
+			check("A", 38, 44, 200, model.BudgetCost)
+			s.agents.forget(nil) // a cold load reconstructs the same bill
+			check("A", 38, 44, 200, model.BudgetCost)
+			if b := poll(); notices != 1 || b.Notice == nil || b.Notice.Kind != model.BudgetCost || b.Notice.Value != 200 {
+				t.Fatalf("notices = %d, recorded = %+v", notices, b.Notice)
+			}
+
+			// The priced part alone exceeds this new limit. An incomplete
+			// bill must leave only the token threshold active.
+			if _, err := s.agents.setAgentBudget(m.ID, model.Budget{Tokens: 1, Cost: 1}); err != nil {
+				t.Fatal(err)
+			}
+			checkUnknown := func(reason string) {
+				t.Helper()
+				b := poll()
+				if b.CostKnown || b.CostUsed != nil || b.CostUnknown != reason || strings.Join(b.Exceeded, ",") != model.BudgetTokens {
+					t.Fatalf("want %s with only tokens exceeded, got %+v", reason, b)
+				}
+			}
+			setPrices(priceA)
+			checkUnknown("noPrice")
+			setPrices()
+			checkUnknown("noPriceTable")
+			setPrices(priceA, priceB)
+			if engine == "codex" {
+				// A corrected total removes one input without naming its model.
+				appendRecord(`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40,"output_tokens":3,"cached_input_tokens":6,"cache_write_input_tokens":2}}}}`)
+			} else {
+				appendRecord(`{"requestId":"4","inputTokens":1}`)
+			}
+			checkUnknown("noModel")
+			if b := poll(); notices != 2 || b.Notice == nil || b.Notice.Kind != model.BudgetTokens {
+				t.Fatalf("partial price sent a cost notice: count=%d budget=%+v", notices, b)
+			}
+		})
+	}
+}
+
+func TestBudgetProgressInvalidModelSum(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.json")
+	write(t, config, `{"usage":{"pricing":{"A":{"input":1e308},"B":{"input":1e308}}}}`)
+	stats, err := usagestats.New(usagestats.Options{StateFile: filepath.Join(dir, "usage.json"), ConfigFile: config, Homes: []usagestats.Home{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stats.Close()
+	s := &Server{BudgetCost: stats.CostByModel}
+	u := usageView{Model: "B", Telemetry: &model.TelemetryUsage{InputTokens: 2_000_000},
+		byModel: model.UsageByModel{{Model: "A", Input: 1_000_000}, {Model: "B", Input: 1_000_000}}}
+	b := s.budgetProgress(&model.Budget{Cost: 1, Tokens: 2}, u, time.Now())
+	if b.CostUsed != nil || b.CostKnown || b.CostUnknown != "noPrice" || strings.Join(b.Exceeded, ",") != model.BudgetTokens {
+		t.Fatalf("budget with overflowing sum: %+v", b)
+	}
+	if _, err := json.Marshal(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEvaluateBudgetAcrossModelCostBoundary(t *testing.T) {
+	const limit = 0.01
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.json")
+	write(t, config, `{"usage":{"pricing":{"A":{"input":1},"B":{"input":1,"output":8999.999999999998,"cache_read":9000.000000000002}}}}`)
+	stats, err := usagestats.New(usagestats.Options{StateFile: filepath.Join(dir, "usage.json"), ConfigFile: config, Homes: []usagestats.Home{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stats.Close)
+	for _, tc := range []struct {
+		name  string
+		part  model.ModelTokens
+		cost  float64
+		cross bool
+	}{
+		{"below", model.ModelTokens{Model: "B", Output: 1}, math.Nextafter(limit, 0), false},
+		{"equal", model.ModelTokens{Model: "B", Input: 9_000}, limit, true},
+		{"above", model.ModelTokens{Model: "B", CacheRead: 1}, math.Nextafter(limit, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := budgetTestServer(t)
+			s.BudgetCost = stats.CostByModel
+			notices := 0
+			s.OnAgentBudget = func(string, string, string) { notices++ }
+			m := budgetTestRun(t, "ws", &model.Budget{Cost: limit})
+			u := usageView{Model: "B", Telemetry: &model.TelemetryUsage{
+				InputTokens: 1_000 + tc.part.Input, OutputTokens: tc.part.Output, CacheReadTokens: tc.part.CacheRead,
+			}, byModel: model.UsageByModel{{Model: "A", Input: 1_000}, tc.part}}
+			now := time.Now()
+			v := s.budgetProgress(m.Budget, u, now)
+			if v.CostUsed == nil || *v.CostUsed != tc.cost || (len(v.Exceeded) > 0) != tc.cross {
+				t.Errorf("cost %.17g, exceeded %v; want %.17g, crossed %t", valueOf(v.CostUsed), v.Exceeded, tc.cost, tc.cross)
+			}
+			for range 2 {
+				s.agents.evaluateBudget(m.ID, teamView{Budget: v}, now)
+			}
+			got, err := store.Manifest(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := got.Budget.Notice
+			if tc.cross {
+				if notices != 1 || n == nil || n.Kind != model.BudgetCost || n.Limit != limit || n.Value != tc.cost {
+					t.Fatalf("want one persisted cost notice, got %d, %+v", notices, n)
+				}
+			} else if notices != 0 || n != nil {
+				t.Fatalf("cost below the limit: got %d notices, %+v", notices, n)
+			}
+		})
+	}
+}
+
 func TestBudgetProgressMeasuresFreshTokensAndPricedCost(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
-	s := &Server{BudgetCost: func(model string, in, out, cacheRead, cacheWrite int64) (float64, string, bool) {
-		if model != "priced" {
+	s := &Server{BudgetCost: func(parts model.UsageByModel) (float64, string, bool) {
+		if len(parts) != 1 || parts[0].Model != "priced" {
 			return 0, "USD", false
 		}
-		return float64(in+out+cacheRead+cacheWrite) / 1e6 * 3, "USD", true
+		p := parts[0]
+		return float64(p.Input+p.Output+p.CacheRead+p.CacheWrite) / 1e6 * 3, "USD", true
 	}}
 	usage := usageView{Model: "priced", Telemetry: &model.TelemetryUsage{
 		Requests: 2, InputTokens: 100, OutputTokens: 50, CacheReadTokens: 1000, CacheCreationTokens: 25,
@@ -85,17 +440,17 @@ func TestEvaluateBudgetAnnouncesOncePerThresholdAndAfterRaising(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := notificationEnv(t)
+	s := budgetTestServer(t)
 	now := time.Now()
 	m := budgetTestRun(t, "ws1", &model.Budget{Minutes: 30, Since: now.Add(-31 * time.Minute)})
 	var calls atomic.Int64
 	var lastText atomic.Value
-	e.s.OnAgentBudget = func(ws, run, text string) { calls.Add(1); lastText.Store(text) }
+	s.OnAgentBudget = func(ws, run, text string) { calls.Add(1); lastText.Store(text) }
 	v := teamView{Run: m.ID, WS: "ws1"}
 	v.State = state.Working
 	v.Budget = &budgetView{Minutes: 30, TokensUsed: 0, ElapsedSeconds: 31 * 60, Since: m.Budget.Since,
 		Exceeded: []string{model.BudgetMinutes}}
-	e.s.agents.evaluateBudget(m.ID, v, now)
+	s.agents.evaluateBudget(m.ID, v, now)
 	got, err := store.Manifest(m.ID)
 	if err != nil || got.Budget == nil || got.Budget.Notice == nil {
 		t.Fatalf("manifest after crossing = %+v %v", got.Budget, err)
@@ -111,7 +466,7 @@ func TestEvaluateBudgetAnnouncesOncePerThresholdAndAfterRaising(t *testing.T) {
 		t.Fatalf("notice text = %q", text)
 	}
 	// A second tick with the same threshold announces nothing more.
-	e.s.agents.evaluateBudget(m.ID, v, now.Add(time.Second))
+	s.agents.evaluateBudget(m.ID, v, now.Add(time.Second))
 	if calls.Load() != 1 {
 		t.Fatalf("same threshold announced %d times", calls.Load())
 	}
@@ -121,18 +476,18 @@ func TestEvaluateBudgetAnnouncesOncePerThresholdAndAfterRaising(t *testing.T) {
 
 	// Raise the threshold above the measured time: no crossing, and the old
 	// notice is dropped (it named the old limit).
-	if _, err := e.s.agents.setAgentBudget(m.ID, model.Budget{Minutes: 60}); err != nil {
+	if _, err := s.agents.setAgentBudget(m.ID, model.Budget{Minutes: 60}); err != nil {
 		t.Fatal(err)
 	}
 	if raised, _ := store.Manifest(m.ID); raised.Budget.Notice != nil {
 		t.Fatalf("old notice survived a threshold change: %+v", raised.Budget.Notice)
 	}
 	v.Budget.Minutes, v.Budget.ElapsedSeconds = 60, 61*60
-	e.s.agents.evaluateBudget(m.ID, v, now.Add(2*time.Minute))
+	s.agents.evaluateBudget(m.ID, v, now.Add(2*time.Minute))
 	if calls.Load() != 1 {
 		t.Fatalf("raised threshold announced at the old time: %d", calls.Load())
 	}
-	e.s.agents.evaluateBudget(m.ID, v, now.Add(31*time.Minute))
+	s.agents.evaluateBudget(m.ID, v, now.Add(31*time.Minute))
 	if calls.Load() != 2 {
 		t.Fatalf("new threshold announcements = %d, want 2", calls.Load())
 	}
@@ -144,16 +499,16 @@ func TestEvaluateBudgetIgnoresUnpricedCost(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := notificationEnv(t)
+	s := budgetTestServer(t)
 	now := time.Now()
 	m := budgetTestRun(t, "ws1", &model.Budget{Cost: 1, Tokens: 1000, Since: now})
 	var calls atomic.Int64
-	e.s.OnAgentBudget = func(string, string, string) { calls.Add(1) }
+	s.OnAgentBudget = func(string, string, string) { calls.Add(1) }
 	v := teamView{Run: m.ID, WS: "ws1"}
 	v.State = state.Working
 	v.Budget = &budgetView{Cost: 1, CostKnown: false, TokensUsed: 2000, TokensKnown: true,
 		Exceeded: []string{model.BudgetTokens}}
-	e.s.agents.evaluateBudget(m.ID, v, now)
+	s.agents.evaluateBudget(m.ID, v, now)
 	got, _ := store.Manifest(m.ID)
 	if got.Budget.Notice == nil || got.Budget.Notice.Kind != model.BudgetTokens {
 		t.Fatalf("notice = %+v, want the token crossing only", got.Budget.Notice)
@@ -170,16 +525,16 @@ func TestEvaluateBudgetRecordsACrossingAfterTheRunStopped(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := notificationEnv(t)
+	s := budgetTestServer(t)
 	now := time.Now()
 	m := budgetTestRun(t, "ws1", &model.Budget{Minutes: 30, Since: now.Add(-31 * time.Minute)})
 	var calls atomic.Int64
-	e.s.OnAgentBudget = func(string, string, string) { calls.Add(1) }
+	s.OnAgentBudget = func(string, string, string) { calls.Add(1) }
 	v := teamView{Run: m.ID, WS: "ws1"}
 	v.State = state.Done
 	v.Budget = &budgetView{Minutes: 30, ElapsedSeconds: 31 * 60, Since: m.Budget.Since,
 		Exceeded: []string{model.BudgetMinutes}}
-	e.s.agents.evaluateBudget(m.ID, v, now)
+	s.agents.evaluateBudget(m.ID, v, now)
 	got, err := store.Manifest(m.ID)
 	if err != nil || got.Budget == nil || got.Budget.Notice == nil || got.Budget.Notified[model.BudgetMinutes] != 30*60 {
 		t.Fatalf("crossing after the run stopped = %+v %v", got.Budget, err)
@@ -189,7 +544,7 @@ func TestEvaluateBudgetRecordsACrossingAfterTheRunStopped(t *testing.T) {
 	}
 	firstAt := got.Budget.Notice.At
 	// A later tick with the same threshold announces nothing more.
-	e.s.agents.evaluateBudget(m.ID, v, now.Add(time.Second))
+	s.agents.evaluateBudget(m.ID, v, now.Add(time.Second))
 	if calls.Load() != 1 {
 		t.Fatalf("the same threshold announced %d times", calls.Load())
 	}

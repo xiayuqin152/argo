@@ -146,6 +146,12 @@ func (c *codexAgent) working() {
 	c.record("event_msg", map[string]any{"type": "task_started", "turn_id": "t1"})
 }
 
+// An unrelated start/end pair does not prove that a queued prompt ran.
+func (c *codexAgent) startPrompt(text string) {
+	c.working()
+	appendQueueTranscript(c.e.t, c.transcript, queuePromptRecords(text, "t1", time.Now()))
+}
+
 func (c *codexAgent) done() {
 	c.record("event_msg", map[string]any{"type": "task_complete"})
 }
@@ -936,9 +942,9 @@ func TestCodexCompactWhileIdleGoesToTheTUI(t *testing.T) {
 		t.Fatalf("plain message: %+v", res)
 	}
 	c.waitNative("fix the test")
-	c.working() // Codex picked it up: observe this turn before completing it.
+	c.startPrompt("fix the test")
 	c.waitState("working")
-	c.done()
+	c.record("event_msg", map[string]any{"type": "task_complete", "turn_id": "t1"})
 	c.waitState("done")
 	res := c.post(map[string]any{"text": "/compact", "submit": true, "source": "compact"})
 	if !res.Delivered || res.Item != nil {

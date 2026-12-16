@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,20 +36,14 @@ func teamScoped(m model.Manifest) bool {
 	return m.WorkspaceID != "" && m.Profile.Engine != ""
 }
 
-// teamTranscriptHome recovers only a recorded native layout. It never
-// consults the current user's HOME or CLI environment for historical runs.
-func teamTranscriptHome(ctx context.Context, engine, transcript string) string {
-	return teamTranscriptHomeWith(ctx, engine, transcript, func(path string) (string, error) {
-		return paths.CanonicalContext(ctx, path)
-	})
-}
-
-func teamTranscriptHomeWith(ctx context.Context, engine, transcript string, canonical func(string) (string, error)) string {
+// RecordedTranscriptHome resolves a historical native layout using the
+// caller's canonical path cache, never today's HOME or CLI environment.
+func RecordedTranscriptHome(ctx context.Context, engine, transcript string, canonical func(string) (string, error)) string {
 	if !filepath.IsAbs(transcript) || !strings.HasSuffix(transcript, ".jsonl") || strings.HasPrefix(filepath.Base(transcript), ".") {
 		return ""
 	}
-	path := filepath.Clean(transcript)
-	if ctx.Err() != nil || paths.ValidatePath(path) != nil {
+	path, err := paths.CleanParentPath(ctx, transcript)
+	if err != nil || paths.ValidatePath(path) != nil {
 		return ""
 	}
 	if engine == "claude" {
@@ -89,14 +84,18 @@ func recordedTeamSession(m model.Manifest) (teamSession, bool, error) {
 
 func recordedTeamSessionWithRead(ctx context.Context, m model.Manifest, read func(string, string, any) error) (teamSession, bool, error) {
 	return teamRecordedSession(ctx, m, read, func(path string) (string, error) {
-		return paths.CanonicalContext(ctx, path)
+		clean, err := paths.CleanParentPath(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		return paths.CanonicalContext(ctx, clean)
 	})
 }
 
 func teamRecordedSession(ctx context.Context, m model.Manifest, read func(string, string, any) error, canonical func(string) (string, error)) (teamSession, bool, error) {
 	var readErr error
 	for _, path := range []string{m.NativeHome, m.Profile.NativeHome, m.Transcript, m.CWD} {
-		if ctx.Err() != nil || paths.ValidatePath(filepath.Clean(path)) != nil {
+		if ctx.Err() != nil || paths.ValidatePath(path) != nil {
 			return teamSession{}, false, nil
 		}
 	}
@@ -111,9 +110,9 @@ func teamRecordedSession(ctx context.Context, m model.Manifest, read func(string
 	}
 	home := firstNonEmpty(m.NativeHome, m.Profile.NativeHome)
 	if home == "" {
-		home = teamTranscriptHomeWith(ctx, m.Profile.Engine, m.Transcript, canonical)
+		home = RecordedTranscriptHome(ctx, m.Profile.Engine, m.Transcript, canonical)
 		if home == "" {
-			home = teamTranscriptHomeWith(ctx, m.Profile.Engine, b.Transcript, canonical)
+			home = RecordedTranscriptHome(ctx, m.Profile.Engine, b.Transcript, canonical)
 		}
 	}
 	if !filepath.IsAbs(home) {
@@ -144,6 +143,23 @@ func teamResumedSession(ctx context.Context, m model.Manifest, scope teamScope, 
 	return recorded, known
 }
 
+// ClaudeLaunchTranscripts limits an ID-only launch to its own project.
+// Claude can encode the saved cwd or the directory returned by getcwd.
+func ClaudeLaunchTranscripts(ctx context.Context, home, cwd, id string) []string {
+	if !filepath.IsAbs(cwd) {
+		return nil
+	}
+	cwd, err := paths.CleanParentPath(ctx, cwd)
+	if err != nil {
+		return nil
+	}
+	files := paths.Spellings(cwd)
+	for i, dir := range files {
+		files[i] = filepath.Join(home, "projects", ClaudeProjectPath(dir), id+".jsonl")
+	}
+	return files
+}
+
 // teamLaunchedSession preserves a scoped run's original session after its
 // binding moves. Only recorded paths establish this alias; the current
 // process's native home and environment say nothing about an old launch.
@@ -152,22 +168,19 @@ func teamLaunchedSession(ctx context.Context, m model.Manifest, scope teamScope,
 		return teamSession{}, false
 	}
 	transcript := m.Transcript
-	if transcript == "" && scope.engine == "claude" && filepath.IsAbs(m.CWD) {
-		transcript = ClaudeTranscriptPath(scope.home, m.CWD, m.RootSessionID)
-		// A same-ID file under another project is not evidence for this
-		// launch. Without an explicit transcript, only its CWD fixes the layout.
-		project := filepath.Join(scope.home, "projects", ClaudeProjectPath(m.CWD))
-		parent, err := canonical(filepath.Dir(transcript))
-		canonicalProject, projectErr := canonical(project)
-		if err != nil || projectErr != nil || parent != canonicalProject {
-			return teamSession{}, false
+	if transcript == "" && scope.engine == "claude" {
+		for _, file := range ClaudeLaunchTranscripts(ctx, scope.home, m.CWD, m.RootSessionID) {
+			transcript = file
+			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+				break
+			}
 		}
 	}
 	if !filepath.IsAbs(transcript) {
 		return teamSession{}, false
 	}
 	transcript, err := canonical(transcript)
-	if err != nil || teamTranscriptHomeWith(ctx, scope.engine, transcript, canonical) != scope.home ||
+	if err != nil || RecordedTranscriptHome(ctx, scope.engine, transcript, canonical) != scope.home ||
 		scope.engine == "claude" && filepath.Base(transcript) != m.RootSessionID+".jsonl" {
 		return teamSession{}, false
 	}
@@ -263,7 +276,10 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 		if c, ok := canonical[path]; ok {
 			return c, nil
 		}
-		clean := filepath.Clean(path)
+		clean, err := paths.CleanParentPath(ctx, path)
+		if err != nil {
+			return "", err
+		}
 		if c, ok := canonical[clean]; ok {
 			canonical[path] = c
 			return c, nil
@@ -294,7 +310,7 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 				}
 			}
 		}
-		c, err := paths.CanonicalContext(ctx, path)
+		c, err := paths.CanonicalContext(ctx, clean)
 		if err != nil {
 			return "", err
 		}
@@ -429,6 +445,9 @@ func TeamRunsWithDiagnostics(run string) (map[string]bool, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	// Other workspaces and engines cannot provide a team root or a session
+	// predecessor. Resolve bindings and native homes for the entire matching scope.
+	listed = filterTeamManifests(listed, m.WorkspaceID, m.Profile.Engine)
 	team, err := teamsFrom(context.Background(), m, listed, nil)
 	if err != nil {
 		return nil, false, err
@@ -460,9 +479,14 @@ func LoadReadOnlyTeams(ctx context.Context) (*ReadOnlyTeams, error) {
 	return LoadReadOnlyTeamsFor(ctx, "", "")
 }
 
+func filterTeamManifests(listed []model.Manifest, workspace, engine string) []model.Manifest {
+	return slices.DeleteFunc(listed, func(m model.Manifest) bool {
+		return (workspace != "" && m.WorkspaceID != workspace) || (engine != "" && m.Profile.Engine != engine)
+	})
+}
+
 // LoadReadOnlyTeamsFor reads recorded manifests read-only and computes team
-// relations once, restricting the scan to runs matching non-empty workspace
-// and engine filters.
+// relations for runs matching the non-empty workspace and engine filters.
 func LoadReadOnlyTeamsFor(ctx context.Context, workspace, engine string) (*ReadOnlyTeams, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -475,17 +499,7 @@ func LoadReadOnlyTeamsFor(ctx context.Context, workspace, engine string) (*ReadO
 		return nil, err
 	}
 	if workspace != "" || engine != "" {
-		filtered := make([]model.Manifest, 0, len(listed))
-		for _, m := range listed {
-			if workspace != "" && m.WorkspaceID != workspace {
-				continue
-			}
-			if engine != "" && m.Profile.Engine != engine {
-				continue
-			}
-			filtered = append(filtered, m)
-		}
-		listed = filtered
+		listed = filterTeamManifests(listed, workspace, engine)
 	}
 	teams, err := teamsFrom(ctx, model.Manifest{}, listed, nil)
 	if err != nil {

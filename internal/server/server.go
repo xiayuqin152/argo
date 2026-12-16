@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,7 +54,6 @@ import (
 	"loom/internal/statefile"
 	"loom/internal/tpsmeter"
 	"loom/internal/usagestats"
-	"loom/internal/vscode"
 	"loom/internal/watch"
 	"loom/internal/workspace"
 	"loom/internal/worktrees"
@@ -228,7 +228,7 @@ type Server struct {
 	ReopenAgentWithContext func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error)
 	// ReopenAgentModel also pins the native session confirmed by Chat through
 	// the old process exit and the restore transaction's manifest commit.
-	ReopenAgentModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error)
+	ReopenAgentModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error)
 	// ReopenAgentFreshModel restarts a verified 0-turn fresh run (Codex before
 	// its first message) with a new launch model/profile.
 	ReopenAgentFreshModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error)
@@ -260,7 +260,7 @@ type Server struct {
 	// BudgetCost prices a run's live telemetry with the user's price table
 	// (budget guard). nil, an empty model or an unpriced model leaves the
 	// cost threshold inert; the panel then shows tokens only.
-	BudgetCost func(model string, input, output, cacheRead, cacheWrite int64) (amount float64, currency string, ok bool)
+	BudgetCost func(parts model.UsageByModel) (amount float64, currency string, ok bool)
 	// OnAgentBudget reports a threshold crossing to the off-machine notifier
 	// (Feishu/Webhook). nil disables that channel; the page and the Mac shell
 	// read the same notice from the Agent card / /api/attention.
@@ -486,17 +486,67 @@ func (s *Server) goBG(fn func()) bool {
 	return true
 }
 
+// contextMutex is a zero-value mutex for run, queue and terminal operations.
+// A canceled waiter leaves without interrupting the current writer.
+type contextMutex struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (m *contextMutex) gate() chan struct{} {
+	m.once.Do(func() { m.held = make(chan struct{}, 1) })
+	return m.held
+}
+
+func (m *contextMutex) Lock()   { m.gate() <- struct{}{} }
+func (m *contextMutex) Unlock() { <-m.held }
+
+func (m *contextMutex) TryLock() bool {
+	select {
+	case m.gate() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *contextMutex) LockContext(ctx context.Context) error {
+	select {
+	case m.gate() <- struct{}{}:
+		// Cancellation and the previous writer's release can race.
+		if err := ctx.Err(); err != nil {
+			m.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // sleep waits d, or less when the Server closes; it reports whether the full
 // time passed.
 func (s *Server) sleep(d time.Duration) bool {
+	return s.sleepContext(context.Background(), d) == nil
+}
+
+// sleepContext also ends the delay when the originating request goes away.
+func (s *Server) sleepContext(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-t.C:
-		return true
+	case <-ctx.Done():
 	case <-s.ctx.Done():
-		return false
 	}
+	// A cancellation and the timer may both be ready.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.ctx.Err() != nil {
+		return errors.New("Argo 正在退出")
+	}
+	return nil
 }
 
 // New returns a server. extras add their routes to the same mux, behind the
@@ -573,7 +623,10 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 			Message: "生成代码目录没有纳入索引：" + includeErr.Error()})
 	}
 	s.dependencies = make(map[string]DependencyInstallation)
-	static.boot = s.pageBootBase
+	static.boot = func() map[string]any {
+		boot, _ := s.pageBootBase()
+		return boot
+	}
 	// The page refreshes on demand; a two-second cache keeps the status bar's
 	// 4 s/10 s ticks from turning into continuous /proc scanning.
 	s.loadEvery.Store(int64(timing.LoadEvery))
@@ -594,7 +647,7 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.attempts = newAttemptCache()
 	s.launches = newLaunchHub(s)
 	s.launches.start()
-	s.watches = watch.NewHub()
+	s.initWatches()
 	s.events = events.New()
 	s.events.Add("watch", watchFeed{s}, events.Options{Queue: watchQueue})
 	s.events.Add("background", backgroundFeed{s}, events.Options{Queue: backgroundQueue})
@@ -618,18 +671,6 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 		return nil, err
 	}
 	s.events.Add("review-debates", debateFeed{s.debates}, events.Options{Window: true})
-	s.gitCache = newGitStatusCache()
-	s.headCache = newGitHeadCache()
-	s.watches.OnGit = func(root string) {
-		idx.Invalidate(root)
-		s.gitCache.invalidate(root)
-		s.headCache.invalidate(root)
-		s.linked.touch(root)
-	}
-	s.watches.OnFiles = func(root string, paths []string) { s.gitCache.invalidate(root); s.linked.filesChanged(root) }
-	s.linked = newLinkedWorktrees(ws, s.watches)
-	s.linked.onRefresh = s.headCache.invalidateAll
-	s.watches.OnWorktrees = s.linked.refresh
 	sessionsIdx := s.sessions
 	s.goBG(func() {
 		for {
@@ -682,11 +723,12 @@ func (s *Server) Close() error {
 	s.continues.Close()
 	s.agents.close()
 	s.queue.close()
+	// Watch callbacks can be waiting on a linked worktree list.
+	s.linked.close()
 	var watchErr error
 	if s.watches != nil {
 		watchErr = s.watches.Close()
 	}
-	s.linked.close()
 	s.bg.Wait()
 	return errors.Join(watchErr, s.index.Close())
 }
@@ -780,17 +822,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
-const (
-	conditionalJSONInitCap = 16 << 10 // 16 KiB initial buffer covers typical summary/list polls without regrowth
-	conditionalJSONMaxCap  = 1 << 20  // 1 MiB cap bounds retained pool memory
-)
-
-var conditionalJSONBufPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, conditionalJSONInitCap))
-	},
-}
-
 func formatStrongETag(sum [sha256.Size]byte) string {
 	var buf [2 + sha256.Size*2]byte
 	buf[0] = '"'
@@ -817,24 +848,31 @@ func writeConditionalJSONBytes(w http.ResponseWriter, r *http.Request, b []byte,
 // complete encoded body, sets private cache headers, and serves it with
 // conditional request handling (If-None-Match -> 304).
 func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
-	body := conditionalJSONBufPool.Get().(*bytes.Buffer)
-	body.Reset()
-	defer func() {
-		// net/http.ServeContent spawns an unsynchronized goroutine for
-		// multi-range requests (len(ranges) > 1) that can outlive ServeContent
-		// on early writer errors. Only recycle buffers when no Range header
-		// was sent so ServeContent is strictly synchronous.
-		if body.Cap() <= conditionalJSONMaxCap && r.Header.Get("Range") == "" {
-			body.Reset()
-			conditionalJSONBufPool.Put(body)
-		}
-	}()
-	if err := json.NewEncoder(body).Encode(v); err != nil {
+	if err := json.NewEncoder(&conditionalJSONResponse{w: w, r: r}).Encode(v); err != nil {
 		fail(w, err)
-		return
 	}
-	b := body.Bytes()
-	writeConditionalJSONBytes(w, r, b, formatStrongETag(sha256.Sum256(b)))
+}
+
+// json.Encoder terminates a compact value with a newline. Hash the complete
+// representation even on a 304, and use the bytes only while Write owns them.
+type conditionalJSONResponse struct {
+	w      http.ResponseWriter
+	r      *http.Request
+	prefix []byte // only needed if the encoder splits its write
+}
+
+func (dst *conditionalJSONResponse) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 || p[n-1] != '\n' {
+		dst.prefix = append(dst.prefix, p...)
+		return n, nil
+	}
+	// Multipart ranges may still be reading after ServeContent returns.
+	if dst.prefix != nil || dst.r.Header.Get("Range") != "" {
+		p = append(dst.prefix, p...)
+	}
+	writeConditionalJSONBytes(dst.w, dst.r, p, formatStrongETag(sha256.Sum256(p)))
+	return n, nil
 }
 
 const (
@@ -984,7 +1022,9 @@ func isNotSent(err error) bool {
 		return false
 	}
 	var notSent errNotSent
-	return errors.As(err, &notSent)
+	// A failed handshake for a later part only rules out that part.
+	var pasted postPasteErr
+	return errors.As(err, &notSent) && !errors.As(err, &pasted)
 }
 
 // writeError is the one error body of the server package: {error, detail,
@@ -1186,27 +1226,32 @@ func (s *Server) SetExtensionWeb(imports map[string]string, styles []ExtWebStyle
 // pageBootBase is the part of GET /api/health the page needs before its first
 // paint, excluding extension boot entries (which staticFiles pairs atomically
 // with the /index.html template in pageFile). Every value is local and cheap:
-// no ptyd ping, no network.
-func (s *Server) pageBootBase() map[string]any {
+// no ptyd ping, no network. Only health uses the live rg probe separately.
+func (s *Server) pageBootBase() (map[string]any, bool) {
 	host, _ := os.Hostname()
-	vs, vsErr := vscode.DefaultLayout()
+	rg, rgReady := s.dependencyStatus("rg")
+	installations := map[string]DependencyInstallation{"rg": rg}
+	var vsReady bool
+	if runtime.GOOS != "darwin" {
+		installations["vscode"], vsReady = s.dependencyStatus("vscode")
+	}
 	return map[string]any{
 		"version":       Version,
 		"commit":        Commit,
 		"build":         Build,
 		"host":          host,
-		"vscode":        vsErr == nil && vs.Ready(),
-		"installations": s.dependencyStatuses(),
+		"vscode":        vsReady,
+		"installations": installations,
 		// v1.10: clients switch features on capabilities, never on versions.
 		"capabilities": s.healthCapabilities(),
 		"warnings":     s.warnings(),
-	}
+	}, rgReady
 }
 
-// pageBoot is pageBootBase plus the active extension boot entries, used by
-// GET /api/health.
+// pageBoot adds the rg flag and active extension boot entries for GET /api/health.
 func (s *Server) pageBoot() map[string]any {
-	boot := s.pageBootBase()
+	boot, rgReady := s.pageBootBase()
+	boot["rg"] = rgReady
 	if s.static != nil {
 		if entries := s.static.extensionBoot(); len(entries) > 0 {
 			boot["extensions"] = entries
@@ -1232,11 +1277,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if u, err := user.Current(); err == nil {
 		name = u.Username
 	}
-	_, pingErr := s.PTY.PingWithin(healthPTYDWait, healthPTYDWait)
+	_, pingErr := s.PTY.PingWithinContext(r.Context(), healthPTYDWait, healthPTYDWait)
+	if r.Context().Err() != nil {
+		return
+	}
 	out := s.pageBoot()
 	out["api"] = apiproto.Version
 	out["uptime"] = int64(time.Since(s.Started).Seconds())
-	out["rg"] = s.RG() != ""
 	out["ptyd"] = pingErr == nil
 	out["user"] = name
 	out["components"] = s.components()

@@ -633,6 +633,15 @@ test('UX-25: contextMenu blur and outside click close without stealing focus fro
   assert.equal(anchor.getAttribute('aria-expanded'), 'false');
   assert.equal(terminalFocuses, 0, 'OS window blur does not restore focus to the previous terminal');
 
+  // A deferred blur can only dismiss its own menu, never the next action.
+  p.ui.contextMenu(10, 10, [{ label: 'first' }], { anchor });
+  p.dispatch(p.window, 'blur');
+  const next = p.ui.contextMenu(20, 20, [{ label: 'next' }], { anchor });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(p.ui.menuOpen(), true);
+  assert.equal(next.contains(p.document.activeElement), true);
+  p.ui.closeMenu();
+
   // 3. Outside click closes without restoring focus to the previous terminal.
   p.terminal.focus();
   terminalFocuses = 0;

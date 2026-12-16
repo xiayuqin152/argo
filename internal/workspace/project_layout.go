@@ -21,49 +21,52 @@ type ProjectLayout struct {
 // layoutOf filters stale hand-edited references without rewriting the file.
 // The first group claiming a Project wins; a Workspace appears at most once.
 func layoutOf(f file) ProjectLayout {
-	projects := make(map[string]bool, len(f.Projects))
-	for _, p := range f.Projects {
-		projects[p.ID] = true
-	}
-	workspaces := make(map[string]bool, len(f.Workspaces))
-	for _, w := range f.Workspaces {
-		workspaces[w.ID] = true
-	}
 	out := ProjectLayout{
 		Groups:           make([]ProjectGroup, 0, len(f.Groups)),
 		PinnedProjects:   make([]string, 0, len(f.PinnedProjects)),
 		PinnedWorkspaces: make([]string, 0, len(f.PinnedWorkspaces)),
 	}
+	// Presence means a valid project. The value tracks whether an earlier
+	// group has claimed it. Pins are independent of group membership.
+	var claimed map[string]bool
+	if len(f.Groups) > 0 || len(f.PinnedProjects) > 0 {
+		claimed = make(map[string]bool, len(f.Projects))
+		for i := range f.Projects {
+			claimed[f.Projects[i].ID] = false
+		}
+	}
 	groups := make(map[string]bool, len(f.Groups))
-	claimed := make(map[string]bool, len(f.Projects))
 	for _, g := range f.Groups {
 		if g.ID == "" || groups[g.ID] {
 			continue
 		}
 		groups[g.ID] = true
-		g.ProjectIDs = func() []string {
-			ids := make([]string, 0, len(g.ProjectIDs))
-			for _, id := range g.ProjectIDs {
-				if projects[id] && !claimed[id] {
-					claimed[id] = true
-					ids = append(ids, id)
-				}
+		ids := make([]string, 0, len(g.ProjectIDs))
+		for _, id := range g.ProjectIDs {
+			if used, valid := claimed[id]; valid && !used {
+				claimed[id] = true
+				ids = append(ids, id)
 			}
-			return ids
-		}()
+		}
+		g.ProjectIDs = ids
 		out.Groups = append(out.Groups, g)
 	}
-	pinnedProjects := make(map[string]bool, len(f.PinnedProjects))
 	for _, id := range f.PinnedProjects {
-		if projects[id] && !pinnedProjects[id] {
-			pinnedProjects[id] = true
+		if _, valid := claimed[id]; valid {
+			delete(claimed, id)
 			out.PinnedProjects = append(out.PinnedProjects, id)
 		}
 	}
-	pinned := make(map[string]bool, len(f.PinnedWorkspaces))
+	if len(f.PinnedWorkspaces) == 0 {
+		return out
+	}
+	workspaces := make(map[string]bool, len(f.Workspaces))
+	for i := range f.Workspaces {
+		workspaces[f.Workspaces[i].ID] = true
+	}
 	for _, id := range f.PinnedWorkspaces {
-		if workspaces[id] && !pinned[id] {
-			pinned[id] = true
+		if workspaces[id] {
+			delete(workspaces, id)
 			out.PinnedWorkspaces = append(out.PinnedWorkspaces, id)
 		}
 	}
@@ -73,9 +76,7 @@ func layoutOf(f file) ProjectLayout {
 // ProjectLayout returns display metadata only; Project.Roots and Workspace's
 // authorization inputs are neither read nor changed by these operations.
 func (s *Store) ProjectLayout() (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, _, err := s.loadWorkspaces(false)
+	f, err := s.projectSnapshot()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
@@ -151,12 +152,11 @@ func (s *Store) CreateProjectGroup(name, projectID string) (ProjectLayout, error
 	if err != nil {
 		return ProjectLayout{}, fmt.Errorf("%w：%v", ErrInvalid, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if projectID != "" && projectIndex(f.Projects, projectID) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}
@@ -181,12 +181,11 @@ func (s *Store) UpdateProjectGroup(id string, name *string, collapsed *bool) (Pr
 		}
 		name = &clean
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	i := groupIndex(f.Groups, id)
 	if i < 0 {
 		return ProjectLayout{}, ErrNotFound
@@ -203,12 +202,11 @@ func (s *Store) UpdateProjectGroup(id string, name *string, collapsed *bool) (Pr
 // DeleteProjectGroup dissolves only the display relation. Its Projects remain
 // in f.Projects and consequently return to the ungrouped section.
 func (s *Store) DeleteProjectGroup(id string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	i := groupIndex(f.Groups, id)
 	if i < 0 {
 		return ProjectLayout{}, ErrNotFound
@@ -219,12 +217,11 @@ func (s *Store) DeleteProjectGroup(id string) (ProjectLayout, error) {
 
 // SetProjectGroup moves a Project to a group; an empty groupID ungroups it.
 func (s *Store) SetProjectGroup(projectID, groupID string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if projectIndex(f.Projects, projectID) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}
@@ -245,12 +242,11 @@ func (s *Store) SetProjectGroup(projectID, groupID string) (ProjectLayout, error
 // ReorderProjectGroups replaces the group order. ids must be exactly the
 // current IDs once each so a stale or partial request cannot delete a group.
 func (s *Store) ReorderProjectGroups(ids []string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if len(ids) != len(f.Groups) {
 		return ProjectLayout{}, fmt.Errorf("%w：项目组顺序必须包含全部项目组", ErrInvalid)
 	}
@@ -272,12 +268,11 @@ func (s *Store) ReorderProjectGroups(ids []string) (ProjectLayout, error) {
 // another pinned Workspace. Repeating a pin with beforeID reorders only the
 // Pinned section; the original Project membership and Workspace.Updated stay put.
 func (s *Store) SetWorkspacePinned(id string, pinned bool, beforeID string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if workspaceIndex(f.Workspaces, id) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}
@@ -325,12 +320,11 @@ func (s *Store) SetWorkspacePinned(id string, pinned bool, beforeID string) (Pro
 // inserts it before another pinned Project. Repeating a pin with beforeID reorders
 // only PinnedProjects; Project membership, roots and Workspaces stay untouched.
 func (s *Store) SetProjectPinned(id string, pinned bool, beforeID string) (ProjectLayout, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return ProjectLayout{}, err
 	}
+	defer unlock()
 	if projectIndex(f.Projects, id) < 0 {
 		return ProjectLayout{}, ErrNotFound
 	}

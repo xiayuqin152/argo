@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -160,25 +161,16 @@ func offeredValue(output, id, flag string, valid *regexp.Regexp) string {
 // in its own process group, so cancellation or a timeout leaves no wrapper
 // children behind.
 func runBackground(ctx context.Context, p model.Profile, dir string, timeout time.Duration, args ...string) ([]byte, error) {
-	if p.Engine != "claude" {
-		return nil, fmt.Errorf("只有 Claude 系 CLI 支持后台会话")
+	argv, err := backgroundCommand(p, true, args...)
+	if err != nil {
+		return nil, err
 	}
-	cli := p.Command
-	var err error
 	if !p.Alias {
-		cli, err = Executable(p)
-		if err != nil {
-			return nil, fmt.Errorf("%s 未安装或不在 PATH 中：%w", p.Name, err)
-		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, cli, args...)
-	if p.Alias {
-		// An alias/function only exists in the login shell.
-		argv := LoginShellCommand(append([]string{p.Command}, args...))
-		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
-	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = ChildEnvironment(os.Environ())
 	cmd.Dir = dir
 	if cmd.Dir == "" {
@@ -193,22 +185,25 @@ func runBackground(ctx context.Context, p model.Profile, dir string, timeout tim
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 250 * time.Millisecond
 	out, stderr := backgroundBuffer{limit: 4 << 20}, backgroundBuffer{limit: 8 << 10}
-	cmd.Stdout, cmd.Stderr = &out, &stderr
-	defer func() {
+	if p.Alias {
+		err = runBackgroundAlias(cmd, &out, &stderr, timeout)
+	} else {
+		cmd.Stdout, cmd.Stderr = &out, &stderr
+		err = cmd.Run()
 		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Cancel()
 		}
-	}()
+	}
 	name := p.Name + " " + strings.Join(args[:min(len(args), 2)], " ")
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%s：%w", name, ctx.Err())
-		}
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			text := strings.TrimSpace(model.Clean(out.data.String() + "\n" + stderr.data.String()))
-			return nil, &BackgroundRefused{Command: name, Output: model.Clip(text, 8000)}
-		}
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("%s：%w", name, ctx.Err())
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		text := strings.TrimSpace(model.Clean(out.data.String() + "\n" + stderr.data.String()))
+		return nil, &BackgroundRefused{Command: name, Output: model.Clip(text, 8000)}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("%s 失败：%w", name, err)
 	}
 	if out.exceeded {
@@ -217,15 +212,140 @@ func runBackground(ctx context.Context, p model.Profile, dir string, timeout tim
 	return out.data.Bytes(), nil
 }
 
+// The shell's stdio goes to /dev/null during startup. Only the command group
+// writes to the capture descriptors, starting with a readiness byte on stdout.
+func backgroundManagementScript(shell, command string) string {
+	ready := "command printf ."
+	switch shellBase(shell) {
+	case "bash", "zsh", "fish":
+		ready = "builtin printf ."
+	}
+	return shellCommandGroup(shell, ready+" && "+command) + " >&3 2>&4 3>&- 4>&-"
+}
+
+func runBackgroundAlias(cmd *exec.Cmd, out, stderr *backgroundBuffer, timeout time.Duration) error {
+	var readers [2]*os.File
+	for i := range readers {
+		read, write, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		readers[i] = read
+		cmd.ExtraFiles = append(cmd.ExtraFiles, write)
+		defer read.Close()
+		defer write.Close()
+	}
+	timer := time.NewTimer(aliasTimeout)
+	defer timer.Stop()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	for _, write := range cmd.ExtraFiles {
+		_ = write.Close()
+	}
+	ready := make(chan struct{})
+	out.ready = ready
+	copied := make(chan error, len(readers))
+	for i, target := range []*backgroundBuffer{out, stderr} {
+		go func() {
+			_, err := io.Copy(target, readers[i])
+			copied <- err
+		}()
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var err error
+	phase := "登录 shell"
+wait:
+	for {
+		select {
+		case err = <-done:
+			break wait
+		case <-ready:
+			ready = nil
+			timer.Reset(timeout)
+			phase = "后台命令"
+		case <-timer.C:
+			_ = cmd.Cancel()
+			<-done
+			err = fmt.Errorf("%s 超时：%w", phase, context.DeadlineExceeded)
+			break wait
+		}
+	}
+	// A process started by an rc file can inherit the capture descriptors.
+	// Reap the group before waiting for EOF on the output pipes.
+	_ = cmd.Cancel()
+	deadline := time.Now().Add(cmd.WaitDelay)
+	for _, read := range readers {
+		if err := read.SetReadDeadline(deadline); err != nil {
+			_ = read.Close()
+		}
+	}
+	readErr := errors.Join(<-copied, <-copied)
+	var exit *exec.ExitError
+	if out.ready != nil && (err == nil || errors.As(err, &exit)) {
+		return errors.New("登录 shell 退出，未执行管理命令")
+	}
+	if err != nil {
+		return err
+	}
+	return readErr
+}
+
+// BackgroundCommand selects the same CLI and declared home for listing and
+// attachment. The home is part of the terminal command so a job ID in a
+// different declared home cannot reuse an existing attached terminal.
+func BackgroundCommand(p model.Profile, args ...string) ([]string, error) {
+	return backgroundCommand(p, false, args...)
+}
+
+func backgroundCommand(p model.Profile, management bool, args ...string) ([]string, error) {
+	if p.Engine != "claude" {
+		return nil, fmt.Errorf("只有 Claude 系 CLI 支持后台会话")
+	}
+	var env []string
+	if p.NativeHome != "" {
+		home, _, err := taskHome(p)
+		if err != nil {
+			return nil, err
+		}
+		env = nativeHomeEnvironment(nil, p.Engine, home)
+	}
+	var argv []string
+	if p.Alias {
+		argv = LoginShellCommand(append([]string{p.Command}, args...), env...)
+		if management {
+			argv[2] = backgroundManagementScript(argv[0], argv[2])
+		}
+	} else {
+		cli, err := Executable(p)
+		if err != nil {
+			return nil, fmt.Errorf("%s 未安装或不在 PATH 中：%w", p.Name, err)
+		}
+		argv = append([]string{cli}, args...)
+	}
+	// An rc file may choose the alias definition based on this directory.
+	if len(env) != 0 {
+		argv = append(append([]string{"/usr/bin/env"}, env...), argv...)
+	}
+	return argv, nil
+}
+
 type backgroundBuffer struct {
 	data     bytes.Buffer
 	limit    int
 	exceeded bool
+	ready    chan struct{}
 }
 
 func (b *backgroundBuffer) Write(p []byte) (int, error) {
 	n := len(p)
-	if n > b.limit-b.data.Len() {
+	if b.ready != nil && n != 0 {
+		close(b.ready)
+		b.ready = nil
+		p = p[1:]
+	}
+	if len(p) > b.limit-b.data.Len() {
 		p = p[:b.limit-b.data.Len()]
 		b.exceeded = true
 	}
@@ -261,7 +381,7 @@ func BackgroundHomes(list []model.Profile) []BackgroundHome {
 			out = append(out, BackgroundHome{Path: home, Profile: p})
 			continue
 		}
-		if filepath.Base(out[i].Profile.Command) != "claude" && filepath.Base(p.Command) == "claude" {
+		if !IsNativeCommand(out[i].Profile) && IsNativeCommand(p) {
 			out[i].Profile = p
 		}
 	}

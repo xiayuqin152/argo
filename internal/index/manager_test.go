@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,11 +26,17 @@ func newTestManager(t *testing.T, cacheDir string) *Manager {
 	if cacheDir == "" {
 		cacheDir = t.TempDir()
 	}
-	m, err := NewManager(Options{CacheDir: cacheDir, Workers: 2, SaveDelay: 20 * time.Millisecond, HeadCheckInterval: time.Millisecond})
+	m := newTestManagerWithOptions(t, Options{CacheDir: cacheDir, Workers: 2, SaveDelay: 20 * time.Millisecond, HeadCheckInterval: time.Millisecond})
+	t.Cleanup(func() { m.Close() })
+	return m
+}
+
+func newTestManagerWithOptions(t testing.TB, opts Options) *Manager {
+	t.Helper()
+	m, err := NewManager(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
 	return m
 }
 
@@ -65,6 +72,14 @@ func build(t *testing.T, m *Manager, roots ...string) {
 	waitRoots(t, m, roots...)
 }
 
+func updateAndWait(t *testing.T, m *Manager, root string, paths ...string) {
+	t.Helper()
+	if err := m.Update(root, paths); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+}
+
 // names returns the symbol names of a root, sorted.
 func names(m *Manager, root string) []string {
 	r, _ := m.runner(root, false)
@@ -97,7 +112,7 @@ func needGit(t *testing.T) {
 	}
 }
 
-func git(t *testing.T, dir string, args ...string) {
+func git(t testing.TB, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"}, args...)...)
 	cmd.Dir = dir
@@ -205,6 +220,12 @@ func TestGitRootListing(t *testing.T) {
 	}
 	if after := tree(t, root); after != before {
 		t.Errorf("index wrote into the git root")
+	}
+	// Changing just the rules can both reveal and hide existing files.
+	writeFiles(t, root, map[string]string{".gitignore": "sub/\n*.go\n!x.gen.go\n"})
+	updateAndWait(t, m, root, ".gitignore")
+	if got := names(m, root); !has(got, "Tracked") || !has(got, "IgnoredGlob") || has(got, "Untracked") || has(got, "IgnoredDir") {
+		t.Errorf("symbol set stale after .gitignore change: %v", got)
 	}
 }
 
@@ -748,8 +769,13 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 		{path: "a.go", lang: LangGo, mtime: 123, size: 45, syms: toEntries([]Symbol{{Name: "Run", Kind: KindMethod, Container: "Node", Line: 3, Column: 7}, {Name: "Node", Kind: KindStruct, Line: 1, Column: 6}})},
 		{path: "big.go", lang: LangGo, mtime: -1, size: 2 << 20},
 	}
-	data := encodeIndex("/r", files)
-	got, err := decodeIndex("/r", data)
+	dir := directoryID{dev: 1, ino: 2}
+	var buf bytes.Buffer
+	if err := writeIndexStream(&buf, "/r", dir, files); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	got, err := decodeIndex("/r", dir, data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,22 +786,22 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 	if e.name != "Run" || e.container != "Node" || e.kind != KindMethod || e.line != 3 || e.col != 7 || e.mask != charMask("run") {
 		t.Fatalf("entry: %+v", e)
 	}
-	if _, err := decodeIndex("/other", data); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/other", dir, data); !errors.Is(err, errIncompatible) {
 		t.Error("root mismatch accepted")
 	}
 	bad := bytes.Clone(data)
 	bad[len(storeMagic)] = formatVersion + 1
-	if _, err := decodeIndex("/r", bad); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/r", dir, bad); !errors.Is(err, errIncompatible) {
 		t.Error("version mismatch accepted")
 	}
 	for _, cut := range []int{0, 5, len(data) / 2, len(data) - 1} {
-		if _, err := decodeIndex("/r", data[:cut]); !errors.Is(err, errIncompatible) {
+		if _, err := decodeIndex("/r", dir, data[:cut]); !errors.Is(err, errIncompatible) {
 			t.Errorf("truncated at %d accepted", cut)
 		}
 	}
 	flip := bytes.Clone(data)
 	flip[len(flip)/2] ^= 0xff
-	if _, err := decodeIndex("/r", flip); !errors.Is(err, errIncompatible) {
+	if _, err := decodeIndex("/r", dir, flip); !errors.Is(err, errIncompatible) {
 		t.Error("bit flip accepted")
 	}
 }
@@ -1488,6 +1514,57 @@ func TestMaxFilesTruncates(t *testing.T) {
 	}
 }
 
+func TestIncrementalAtFileLimit(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"a.go": "package p\nfunc Original() {}\n"})
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), MaxFiles: 1})
+	defer m.Close()
+	build(t, m, root)
+	update := func(paths ...string) Status {
+		t.Helper()
+		updateAndWait(t, m, root, paths...)
+		return m.Status([]string{root})[0]
+	}
+	if err := os.Rename(filepath.Join(root, "a.go"), filepath.Join(root, "b.go")); err != nil {
+		t.Fatal(err)
+	}
+	if st := update("a.go", "b.go"); st.Files != 1 || st.Truncated || !has(names(m, root), "Original") {
+		t.Errorf("rename at limit lost file: %+v", st)
+	}
+	writeFiles(t, root, map[string]string{"c.go": "package p\nfunc Extra() {}\n"})
+	if st := update("c.go"); st.Files != 1 || !st.Truncated {
+		t.Errorf("addition beyond limit: %+v", st)
+	}
+	if st := update("build.log", "gone.tmp"); st.Total != 0 || !st.Truncated {
+		t.Errorf("unrelated churn rechecked a full index: %+v", st)
+	}
+	if err := os.Remove(filepath.Join(root, "c.go")); err != nil {
+		t.Fatal(err)
+	}
+	if st := update("c.go"); st.Files != 1 || st.Truncated {
+		t.Errorf("removing overflow file left stale truncation: %+v", st)
+	}
+	writeFiles(t, root, map[string]string{"c.go": "package p\nfunc Extra() {}\n"})
+	update("c.go")
+	if err := os.Remove(filepath.Join(root, "b.go")); err != nil {
+		t.Fatal(err)
+	}
+	if st := update("b.go"); st.Files != 1 || st.Truncated || !has(names(m, root), "Extra") {
+		t.Errorf("deletion did not free slot: %+v", st)
+	}
+	writeFiles(t, root, map[string]string{"spill/d.go": "package p\n"})
+	if st := update("spill"); !st.Truncated {
+		t.Fatalf("subtree beyond limit: %+v", st)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "spill")); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, root, map[string]string{"spill": "now a regular file\n"})
+	if st := update("spill"); st.Truncated || st.Files != 1 {
+		t.Errorf("overflow directory replaced by file: %+v", st)
+	}
+}
+
 func TestReleaseKeepsCache(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"a.go": "package a\nfunc Kept() {}\n"})
@@ -1731,7 +1808,11 @@ func TestCloseConcurrentDirtyRoots(t *testing.T) {
 		if err != nil {
 			t.Fatalf("root %d cache missing: %v", i, err)
 		}
-		decoded, err := decodeIndex(r, data)
+		dir, err := directoryOf(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := decodeIndex(r, dir, data)
 		if err != nil {
 			t.Fatalf("root %d decodeIndex: %v", i, err)
 		}
@@ -2113,4 +2194,259 @@ func BenchmarkFindDefinitions(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestPendingPathsCoalesceAtLimit(t *testing.T) {
+	r := &rootRunner{idx: newRootIndex(t.TempDir(), &config{}), wake: make(chan struct{}, 1)}
+	paths := make([]string, minPendingPaths)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("%d.go", i)
+	}
+	r.enqueue(paths)
+	r.enqueue(paths)
+	if r.refresh || len(r.paths) != len(paths) {
+		t.Fatal("duplicate notifications exhausted the path budget")
+	}
+	r.idx.snap.Store(&snapshot{files: make([]*fileData, len(paths)+1)})
+	r.enqueue([]string{"extra.go"})
+	if r.refresh || len(r.paths) != len(paths)+1 {
+		t.Fatal("a partial batch triggered a larger full listing")
+	}
+	r.enqueue([]string{"later.go"})
+	if !r.refresh || len(r.paths) != 0 {
+		t.Fatal("overflow should leave just one pending refresh")
+	}
+}
+
+func TestInvalidateRecoversAfterListingFailure(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q")
+	writeFiles(t, root, map[string]string{"a.go": "package p\nfunc Old() {}\n"})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	apply := func(paths ...string) Status {
+		t.Helper()
+		if err := m.Invalidate(root, paths...); err != nil {
+			t.Fatal(err)
+		}
+		waitRoots(t, m, root)
+		return m.Status([]string{root})[0]
+	}
+	writeFiles(t, root, map[string]string{
+		".git/config": "[broken\n",
+		"a.go":        "package p\nfunc Edited() {}\n",
+		"b.go":        "package p\nfunc Added() {}\n",
+	})
+	if st := apply("a.go", "b.go"); st.State != StateError || !has(names(m, root), "Old") {
+		t.Fatalf("failed batch lost the previous snapshot: %+v", st)
+	}
+	if st := apply("other.log"); st.State != StateError {
+		t.Fatalf("unrelated event masked a persistent failure: %+v", st)
+	}
+	writeFiles(t, root, map[string]string{".git/config": ""})
+	if st := apply("a.go"); st.State != StateReady || !slices.Equal(names(m, root), []string{"Added", "Edited"}) {
+		t.Fatalf("failed batch was not recovered: %+v %v", st, names(m, root))
+	}
+	if st := apply("a.go"); st.Total != 1 {
+		t.Fatalf("successful recovery left a full refresh pending: %+v", st)
+	}
+}
+
+// Include the caller's wait and lookup so dropping a notification cannot
+// make an edit look faster. A log and a removed temporary file share the batch.
+func BenchmarkIndexEditBatch(b *testing.B) {
+	root := b.TempDir()
+	git(b, root, "init", "-q", "--template=")
+	const count = 1024
+	for i := range count {
+		name := filepath.Join(root, fmt.Sprintf("file%04d.go", i))
+		if err := os.WriteFile(name, []byte("package p\nfunc Fixture() {}\n"), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "build.log"), nil, 0600); err != nil {
+		b.Fatal(err)
+	}
+	m := newTestManagerWithOptions(b, Options{CacheDir: b.TempDir(), Workers: 2, HeadCheckInterval: time.Hour})
+	defer m.Close()
+	if err := m.Ensure(root); err != nil {
+		b.Fatal(err)
+	}
+	if err := m.Wait(b.Context(), root); err != nil {
+		b.Fatal(err)
+	}
+	roots := []string{root}
+	paths := []string{"file0000.go", "build.log", "gone.tmp"}
+	file := filepath.Join(root, paths[0])
+	name, next := "Edit", "SecondEdit"
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := os.WriteFile(file, []byte("package p\nfunc "+name+"() {}\n"), 0600); err != nil {
+			b.Fatal(err)
+		}
+		if err := m.Update(root, paths); err != nil {
+			b.Fatal(err)
+		}
+		if err := m.Wait(b.Context(), root); err != nil {
+			b.Fatal(err)
+		}
+		if _, n, err := m.Lookup(b.Context(), name, nil, roots); err != nil || n != 1 {
+			b.Fatalf("%s count=%d error=%v", name, n, err)
+		}
+		name, next = next, name
+	}
+	if st := m.Status(roots)[0]; st.State != StateReady || st.Files != count || st.Symbols != count {
+		b.Fatalf("after edits: %+v", st)
+	}
+}
+
+func TestFileBatchListsOnlyNewIndexCandidates(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q")
+	writeFiles(t, root, map[string]string{
+		"known.go":            "package p\nfunc Before() {}\n",
+		".gitignore":          "kitex_gen/\n",
+		"kitex_gen/client.go": "package p\nfunc GeneratedClient() {}\n",
+	})
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Include: []string{"kitex_gen"}})
+	defer m.Close()
+	build(t, m, root)
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	logPath := filepath.Join(bin, "calls")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexec %q \"$@\"\n", logPath, realGit)
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	apply := func(paths ...string) []string {
+		t.Helper()
+		if err := os.WriteFile(logPath, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		updateAndWait(t, m, root, paths...)
+		out, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Collect(strings.Lines(string(out)))
+	}
+
+	writeFiles(t, root, map[string]string{
+		"known.go": "package p\nfunc AfterEdit() {}\n",
+		"log.txt":  "unindexed\n",
+	})
+	if calls := apply("known.go", "log.txt", "gone.tmp"); len(calls) != 0 {
+		t.Errorf("known edit and log churn invoked git: %q", calls)
+	}
+	if got := names(m, root); !has(got, "AfterEdit") || has(got, "Before") {
+		t.Fatalf("known edit: %v", got)
+	}
+
+	writeFiles(t, root, map[string]string{
+		"new/sub/a.go": "package sub\nfunc InTree() {}\n",
+		"new.go":       "package p\nfunc BesideTree() {}\n",
+	})
+	calls := apply("new/sub/a.go", "new.go", "new/sub", "new", "known.go")
+	var listings []string
+	for _, cmd := range calls {
+		if strings.Contains(cmd, "ls-files") {
+			listings = append(listings, cmd)
+		}
+	}
+	if len(listings) != 1 || strings.Count(listings[0], ":(literal)") != 2 || strings.Contains(listings[0], "new/") {
+		t.Errorf("expected one listing of new and new.go: %q", listings)
+	}
+	if got := names(m, root); !has(got, "InTree") || !has(got, "BesideTree") {
+		t.Fatalf("new subtree: %v", got)
+	}
+	if err := os.Remove(filepath.Join(root, "known.go")); err != nil {
+		t.Fatal(err)
+	}
+	if calls := apply("known.go"); len(calls) != 0 {
+		t.Errorf("deleting ordinary source with generated files invoked git: %q", calls)
+	}
+	if got := names(m, root); has(got, "AfterEdit") || !has(got, "GeneratedClient") {
+		t.Fatalf("unrelated deletion changed generated symbols: %v", got)
+	}
+	writeFiles(t, root, map[string]string{"kitex_gen/client.go": "package p\nfunc UpdatedClient() {}\n"})
+	apply("kitex_gen")
+	if got := names(m, root); !has(got, "UpdatedClient") || has(got, "GeneratedClient") {
+		t.Fatalf("generated subtree update: %v", got)
+	}
+}
+
+func TestPlainIncrementalListingHonorsHiddenAncestors(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"replace/old.go": "package p\nfunc Original() {}\n"})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	writeFiles(t, root, map[string]string{
+		"src/.cache/deep/b.go": "package p\nfunc HiddenSymbol() {}\n",
+		"src/visible.go":       "package p\nfunc VisibleSymbol() {}\n",
+		"nested/.git":          "gitdir: /nowhere\n",
+		"nested/src/b.go":      "package p\nfunc NestedSymbol() {}\n",
+	})
+	outside := t.TempDir()
+	writeFiles(t, outside, map[string]string{
+		"old.go": "package p\nfunc OutsideReplacement() {}\n",
+		"new.go": "package p\nfunc OutsideNew() {}\n",
+	})
+	if err := os.RemoveAll(filepath.Join(root, "replace")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"replace", "link"} {
+		if err := os.Symlink(outside, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateAndWait(t, m, root, "src/.cache/deep/b.go", "src/visible.go", "nested/src/b.go", "replace", "link/new.go")
+	if got := names(m, root); len(got) != 1 || !has(got, "VisibleSymbol") {
+		t.Fatalf("incremental listing disagrees with plain recursive walk: %v", got)
+	}
+	writeFiles(t, root, map[string]string{"src/.git": "gitdir: ../admin\n"})
+	if err := m.Invalidate(root, "src/visible.go"); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	if got := names(m, root); len(got) != 0 {
+		t.Fatalf("known file kept after its parent became a checkout: %v", got)
+	}
+}
+
+func TestTrackedFileUnderReplacedDirectory(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q")
+	writeFiles(t, root, map[string]string{"src/a.go": "package p\nfunc Before() {}\n"})
+	git(t, root, "add", "src/a.go")
+	m := newTestManager(t, "")
+	build(t, m, root)
+	outside := t.TempDir()
+	writeFiles(t, outside, map[string]string{"a.go": "package p\nfunc OutsideReplacement() {}\n"})
+	if err := os.RemoveAll(filepath.Join(root, "src")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "src")); err != nil {
+		t.Fatal(err)
+	}
+	// Both a delayed file event and the tracked name in git ls-files can
+	// outlive the original directory.
+	updateAndWait(t, m, root, "src/a.go")
+	if got := names(m, root); len(got) != 0 {
+		t.Errorf("delayed file event followed directory symlink: %v", got)
+	}
+	if err := m.Refresh(root); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	if got := names(m, root); len(got) != 0 {
+		t.Errorf("git listing followed directory symlink: %v", got)
+	}
 }

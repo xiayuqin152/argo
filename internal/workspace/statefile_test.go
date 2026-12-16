@@ -188,6 +188,52 @@ func TestA2WorkspacesUpgradeAndStayWritable(t *testing.T) {
 	}
 }
 
+func TestWorkspaceUpgradeRereadsAfterConcurrentUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspaces.json")
+	raw := []byte(`{"version":3,"projects":[{"id":"p"}],"workspaces":[{"id":"w","projectId":"p","name":"original"}]}`)
+	statefiletest.Write(t, path, raw)
+
+	// Pause the query during its in-memory upgrade of the original bytes.
+	// A second Store can then migrate those bytes and save a new name.
+	stale, resume := make(chan struct{}), make(chan struct{})
+	k := *stateKind
+	k.Steps = []statefile.Step{
+		{From: 3, Up: func(b []byte) ([]byte, error) {
+			close(stale)
+			<-resume
+			return statefile.SameShape(b)
+		}},
+		{From: 4, Up: statefile.SameShape},
+	}
+	reader := &Store{path: path, kind: &k}
+	type result struct {
+		name string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		w, err := reader.Get("w")
+		got <- result{w.Name, err}
+	}()
+	select {
+	case <-stale:
+	case r := <-got:
+		t.Fatalf("read did not start the upgrade: %+v", r)
+	}
+	_, updateErr := OpenAt(path).Update("w", ptr("renamed"), nil)
+	close(resume)
+	if r := <-got; r.err != nil || updateErr != nil || r.name != "renamed" {
+		t.Fatalf("read = %+v, update error = %v", r, updateErr)
+	}
+	w, err := OpenAt(path).GetReadOnly("w")
+	if err != nil || w.Name != "renamed" {
+		t.Fatalf("saved workspace = %q, %v", w.Name, err)
+	}
+	if backups := statefiletest.Siblings(t, path, ".pre-v5-"); len(backups) != 1 || !bytes.Equal(statefiletest.Read(t, backups[0]), raw) {
+		t.Fatalf("expected exactly one backup of the original document: %v", backups)
+	}
+}
+
 // sampleStep3to4 is the sample upgrade D68 asks for: version 4 has no real
 // format change yet, so the step only records where the document came from.
 // It proves the path old file → backup → step → atomic write → read back.

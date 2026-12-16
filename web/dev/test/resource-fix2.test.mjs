@@ -88,6 +88,23 @@ test('fixture cleanup removes read-only module caches without following symlinks
   }finally{if(exists(dir))removeFixtureTree(dir);}
 });
 
+test('the suite job limit excludes the watcher and serializes -j1 scenarios', {timeout:60000}, async t => {
+  const f = fixture(t), marker = path.join(f.dir, 'active');
+  const probes = ['first', 'second'].map(name => {
+    const probe = path.join(f.dir, name + '.mjs');
+    fs.writeFileSync(probe, `import fs from 'node:fs';
+      const marker = ${JSON.stringify(marker)};
+      fs.writeFileSync(marker, '', {flag: 'wx'});
+      await new Promise(resolve => setTimeout(resolve, 1300));
+      fs.unlinkSync(marker);
+    `);
+    return probe;
+  });
+  const c = f.start(['bash', path.join(dev, 'run-e2e.sh'), '--loomd', f.binary, '-j1', ...probes]);
+  assert.equal((await c.wait).code, 0, c.output());
+  assert.match(c.output(), /PASS=2 FAIL=0/);
+});
+
 test('script exit zero with detached residual fails the real Bash controller', {timeout:60000},async t=>{
   const f=fixture(t), probe=path.join(f.dir,'leak.mjs'),ready=path.join(f.dir,'child.json');
   fs.writeFileSync(probe,`import {spawn} from 'node:child_process';import fs from 'node:fs';import {processIdentity} from '${dev}/test-resources.mjs';
