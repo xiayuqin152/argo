@@ -313,6 +313,7 @@ MOCK_SCRIPTS=(
 # Scripts that drive a real loomd + ptyd + Chromium with private state.
 REAL_SCRIPTS=(
   e2e-agent-chat.mjs
+  e2e-chat-source.mjs
   e2e-chat-message-quote.mjs
   e2e-chat-record-window.mjs
   e2e-chat-scroll-follow.mjs

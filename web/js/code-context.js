@@ -108,7 +108,7 @@ export const pastedCodeContext = (id, selection) => {
 };
 
 async function adopt(p, path) {
-  if (p.agent.engine !== 'claude') return;
+  if (p.agent?.engine !== 'claude') return;
   const scope = scopeOf(p), key = JSON.stringify([scope.ws, scope.context, scope.run]);
   let adoption = adopted.get(key);
   if (!adoption || adoption.path !== path) {
@@ -119,15 +119,48 @@ async function adopt(p, path) {
   catch (e) { if (adopted.get(key) === adoption) adopted.delete(key); throw e; }
 }
 
-async function chooseRecipient() {
-  const eligible = contextTerminals(app.ui.ctx).map(t => paneOf(t.id)).filter(validPane);
+function recipientAvailable(p) {
+  return validPane(p) || p?.chat?.active && p.info.alive !== false && p.isAgentPane && p.ws === app.wsId;
+}
+async function chooseRecipient(view) {
+  const { ctx, returnTab } = view.pane.group;
+  const eligible = contextTerminals(ctx).map(t => paneOf(t.id)).filter(recipientAvailable);
   if (eligible.length <= 1) return eligible[0];
+  const origin = app.ui.contexts[ctx]?.tabs.find(t => t.id === returnTab);
+  const previous = eligible.find(p => p.key === origin?.focus);
+  if (previous) return previous;
   const list = h('div.rv-form');
   return modal({ title: '引用到会话', body: list, init: ctl => {
     for (const p of eligible) list.append(h('button.btn', {
       type: 'button', onclick: () => ctl.close(p, { restoreFocus: false }),
-    }, cliLabel(p.agent.profile) + ' · ' + p.label()));
+    }, p.agent ? cliLabel(p.agent.profile) + ' · ' + p.label() : p.label()));
   } });
+}
+
+async function uploadSnapshot(api, snapshot) {
+  const form = new FormData();
+  form.append('file', new Blob([snapshot.full], { type: 'text/plain' }), basename(snapshot.path));
+  const [uploaded] = await api.upload(form);
+  return uploaded.path;
+}
+
+// Chat owns its attachments and drafts, including manually started sessions.
+// A code quote goes to that same composer and never submits the message.
+async function quoteToChat(p, snapshot, current) {
+  const chat = p.chat, draft = chat.draftID, run = p.agent?.run;
+  const valid = () => current() && p.chat === chat && chat.active && chat.draftID === draft && p.agent?.run === run;
+  await adopt(p, snapshot.path);
+  if (!valid()) return;
+  const snapshotPath = snapshot.dirty ? await uploadSnapshot(apiFor(p.hostID), snapshot) : null;
+  if (!valid()) return;
+  const cwd = p.info.cwdNow || p.info.cwd;
+  const code = needsCodeText(chat.currentEngine()) ? snapshot.text : '';
+  const text = contextReference(snapshot, cwd, snapshotPath, code);
+  const name = codeContextLabel({ ref: snapshot, mode: snapshot.mode }, cwd);
+  const quote = { kind: 'code', text, title: snapshot.path, label: name + (snapshot.dirty ? ' · 未保存' : '') };
+  if (!snapshot.dirty) quote.source = { path: snapshot.path, revision: snapshot.revision };
+  focusTerminal(p.id);
+  chat.addQuoteChip(quote);
 }
 
 export async function stageCodeContext(source, explicit = false) {
@@ -141,21 +174,27 @@ export async function stageCodeContext(source, explicit = false) {
   lastSource = source;
   if (!explicit && !hasRealSelection(msg)) { deactivateSource(source); return; }
   const frozen = explicit ? snapshotOf(view, msg) : null;
-  const ws = source.ws, stamp = {}, key = source;
+  const stamp = {}, key = source;
   updates.set(key, stamp);
   publishSelection(source, msg);
   const bound = !explicit && contexts.bound(source, msg);
   let p = bound ? paneOf(bound.terminal) : codeReferenceTarget();
   if (!p && explicit) {
-    p = await chooseRecipient();
+    p = await chooseRecipient(view);
     if (p === undefined) toast('此目录下没有运行中的 Agent 会话', 'warn');
   }
-  if (!validPane(p) || updates.get(key) !== stamp || !sourceCurrent(source)) return;
-  ensureStylesheet('code-context', asset('/css/code-context.css'));
-  const target = scopeOf(p);
+  const current = () => updates.get(key) === stamp && sourceCurrent(source) && app.ui.ctx === source.context &&
+    recipientAvailable(p) && p.ctx === source.context && paneOf(p.id) === p;
+  if (!current()) return;
   try {
+    if (p.chat?.active) {
+      if (explicit) await quoteToChat(p, frozen, current);
+      return;
+    }
+    if (!p.agent) return;
+    const target = scopeOf(p);
     await adopt(p, msg.path);
-    if (updates.get(key) !== stamp || !targetCurrent(p, target) || app.wsId !== ws || !sourceCurrent(source)) return;
+    if (!current() || !targetCurrent(p, target)) return;
     const entry = contexts.stage(target, msg, explicit, source);
     for (const old of contexts.displaced) keepPin(old);
     // Saving may change dirty without changing the buffer version/signature.
@@ -168,7 +207,7 @@ export async function stageCodeContext(source, explicit = false) {
     renderCodeContexts();
     if (entry && explicit) p.el.querySelector('.dq-input')?.focus();
   } catch (e) {
-    if (updates.get(key) === stamp && validPane(p)) toastError('代码上下文：', e, { kind: 'warn' });
+    if (current()) toastError('代码上下文：', e, { kind: 'warn' });
   }
 }
 
@@ -199,11 +238,8 @@ async function freeze(entry, upload = true) {
   if (stale()) throw new Error('代码上下文已变化，请重新选择');
   let snapshotPath;
   if (snapshot.dirty && upload) {
-    const form = new FormData();
-    form.append('file', new Blob([snapshot.full], { type: 'text/plain' }), basename(r.path));
-    const [uploaded] = await hostApi.upload(form);
+    snapshotPath = await uploadSnapshot(hostApi, snapshot);
     if (stale()) throw new Error('代码上下文已变化，请重新选择');
-    snapshotPath = uploaded.path;
   }
   const range = entry.mode === 'selection' ? { startLine: r.startLine, endLine: r.endLine } : {};
   // A kept selection's text is the one the editor sent with ⌘L (same buffer
@@ -286,11 +322,8 @@ export async function prepareCodeContext(id, entry = codeContextFor(id)) {
     if (!current()) throw new Error('代码上下文已变化，请重新选择');
     let snapshotPath;
     if (snapshot.dirty) {
-      const form = new FormData();
-      form.append('file', new Blob([snapshot.full], { type: 'text/plain' }), basename(snapshot.path));
-      const [uploaded] = await hostApi.upload(form);
+      snapshotPath = await uploadSnapshot(hostApi, snapshot);
       if (!current() || !entry.frozen && buffers.get(entry.source).version !== snapshot.version) throw new Error('代码上下文已变化，请重新选择');
-      snapshotPath = uploaded.path;
     }
     const cwd = p.info.cwdNow || p.info.cwd;
     return { entry, text: contextReference(snapshot, cwd, snapshotPath, needsCodeText(p.agent.engine) ? snapshot.text : ''), snapshot, snapshotPath };
