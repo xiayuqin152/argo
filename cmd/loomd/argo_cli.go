@@ -897,7 +897,7 @@ type argoSetting struct{ path, fields string }
 var argoSettingsMap = map[string]argoSetting{
 	"ld":           {"/api/agents/lead-prompt", "text（用 --text 或 --file）；revision 可选，默认读取当前版本；新启动的 LD 生效"},
 	"roles":        {"/api/roles", `{"roles":[{"name":"coder","cli":"Codex","desc":"实现","autonomy":"full"}]}`},
-	"limits":       {"/api/tasks/limits", `{"limit":10,"limits":{"codex":4},"maxLoad":0.75,"maxCPU":0.75,"maxMem":0.5}；未提供的顶层字段保留；limits 为完整每 CLI 表`},
+	"limits":       {"/api/tasks/limits", `{"limit":10,"limits":{"codex":4},"maxLoad":0.75,"maxCPU":0.75,"maxMem":0.5,"upstream":true,"upstreamErrors":5,"upstreamSessions":3,"upstreamHold":"10m"}；未提供的顶层字段保留；limits 为完整每 CLI 表`},
 	"capacity":     {"/api/tasks/capacity", `{"keepFull":["codex"],"fillText":"{cli} 运行 {running}/{limit}，空 {free} 个，按任务清单继续派"}`},
 	"continue":     {"/api/agents/continue/settings", `{"plan":true,"planLimit":3,"errors":true}`},
 	"automation":   {"/api/automation/settings", `{"crossReview":true,"failureFeedback":true,"reviewHandoff":true,"toolMemoryLimit":"4G"}`},
@@ -935,7 +935,11 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 	}
 	f := flag.NewFlagSet("argo-cli settings "+action+" "+key, flag.ContinueOnError)
 	f.SetOutput(stderr)
-	data := f.String("data", "", "JSON 或 @文件")
+	dataHelp := "JSON 或 @文件"
+	if action == "set" && key == "limits" {
+		dataHelp += "。" + st.fields
+	}
+	data := f.String("data", "", dataHelp)
 	file := f.String("file", "", "JSON 文件；ld 为原始提示词")
 	text := f.String("text", "", "LD 提示词")
 	revision := f.String("revision", "", "已读取的 LD revision")
@@ -962,9 +966,6 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		}
 		getPath += "?repo=" + url.QueryEscape(*repo)
 	}
-	if key == "limits" {
-		getPath = "/api/tasks/capacity"
-	}
 	if key == "device-tools" {
 		getPath = "/api/device-tools"
 	}
@@ -972,16 +973,16 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		if visited["data"] || visited["file"] || visited["text"] || visited["revision"] {
 			return usageError(fmt.Errorf("settings get 不接受修改参数"))
 		}
+		if key == "limits" {
+			limits, err := argoReadLimits()
+			if err != nil {
+				return err
+			}
+			return uiPrintJSON(stdout, limits)
+		}
 		res, err := argoRequest("GET", getPath, nil)
 		if err != nil {
 			return err
-		}
-		if key == "limits" {
-			var c providers.TaskCapacity
-			if err := json.Unmarshal(res, &c); err != nil {
-				return err
-			}
-			return uiPrintJSON(stdout, argoLimits(c))
 		}
 		return argoPrint(stdout, res)
 	}
@@ -1052,29 +1053,13 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		if err != nil {
 			return err
 		}
-		if err = json.Unmarshal(raw, &body); err != nil || body == nil || len(body) == 0 {
-			return usageError(fmt.Errorf("settings set 需要非空 JSON 对象"))
-		}
 		if key == "limits" {
-			raw, err := argoRequest("GET", getPath, nil)
+			body, err = argoLimitsUpdate(raw)
 			if err != nil {
 				return err
 			}
-			var c providers.TaskCapacity
-			if err = json.Unmarshal(raw, &c); err != nil {
-				return err
-			}
-			base := argoLimits(c)
-			nextRaw, _ := json.Marshal(base)
-			var next map[string]any
-			_ = json.Unmarshal(nextRaw, &next)
-			for k, v := range body {
-				if k != "limit" && k != "limits" && k != "maxLoad" && k != "maxCPU" && k != "maxMem" {
-					return usageError(fmt.Errorf("未知 limits 字段 %s", k))
-				}
-				next[k] = v
-			}
-			body = map[string]any{"base": base, "next": next}
+		} else if err = json.Unmarshal(raw, &body); err != nil || body == nil || len(body) == 0 {
+			return usageError(fmt.Errorf("settings set 需要非空 JSON 对象"))
 		}
 		if repo != nil {
 			if value, exists := body["repo"]; exists && value != *repo {
@@ -1121,10 +1106,51 @@ func argoLeadRevision(revision string, supplied bool) (string, error) {
 	}
 	return *state.Revision, nil
 }
-func argoLimits(c providers.TaskCapacity) providers.LimitsEdit {
-	v := providers.LimitsEdit{Limit: c.Total, MaxLoad: c.MaxLoad, MaxCPU: c.MaxCPU, MaxMem: c.MaxMem, Limits: map[string]int{}}
+
+func argoReadLimits() (providers.LimitsEdit, error) {
+	raw, err := argoRequest("GET", "/api/tasks/capacity", nil)
+	if err != nil {
+		return providers.LimitsEdit{}, err
+	}
+	var c providers.TaskCapacity
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return providers.LimitsEdit{}, err
+	}
+	v := providers.LimitsEdit{
+		Limit: c.Total, Limits: make(map[string]int, len(c.Rows)),
+		MaxLoad: c.MaxLoad, MaxCPU: c.MaxCPU, MaxMem: c.MaxMem,
+		Upstream: c.Upstream, UpstreamErrors: c.UpstreamErrors,
+		UpstreamSessions: c.UpstreamSessions, UpstreamHold: c.UpstreamHold,
+	}
 	for _, row := range c.Rows {
 		v.Limits[row.Key] = row.Limit
 	}
-	return v
+	return v, nil
+}
+
+func argoLimitsUpdate(raw []byte) (map[string]any, error) {
+	var changes map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &changes); err != nil || len(changes) == 0 {
+		return nil, usageError(fmt.Errorf("settings set 需要非空 JSON 对象"))
+	}
+	base, err := argoReadLimits()
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(base)
+	if err != nil {
+		return nil, err
+	}
+	// Replace supplied fields as whole JSON values, preserving integer precision.
+	var next map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &next); err != nil {
+		return nil, err
+	}
+	for k, value := range changes {
+		if _, ok := next[k]; !ok {
+			return nil, usageError(fmt.Errorf("未知 limits 字段 %s", k))
+		}
+		next[k] = value
+	}
+	return map[string]any{"base": base, "next": next}, nil
 }

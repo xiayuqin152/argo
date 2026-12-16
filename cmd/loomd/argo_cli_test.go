@@ -10,7 +10,10 @@ import (
 	"io"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/control"
+	"loom/internal/server"
 	"loom/internal/uibus"
+	"loom/internal/workspace"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,6 +25,111 @@ import (
 	"testing"
 	"time"
 )
+
+func TestArgoCLITaskLimitsRoundTrip(t *testing.T) {
+	root := cliHome(t)
+	t.Setenv("PATH", root)
+	t.Setenv("LOOM_CLI_PATH", root)
+	t.Setenv("SHELL", "/bin/false")
+	for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+		t.Setenv(key, "")
+	}
+	t.Cleanup(providers.WaitDetectedCLIs)
+	path, err := providers.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const original = `{"tasks":{"limit":8,"limits":{"codex":3},"upstream":true,"upstreamErrors":27,"upstreamSessions":24,"upstreamHold":"19m"}}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.New("limits-test", workspace.OpenAt(filepath.Join(root, "workspaces.json")), nil, nil, "/bin/false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	c := control.NewServer()
+	s.RegisterCLIControl(c)
+	t.Cleanup(func() { c.Close() })
+	socket, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	readConfig := func() string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	check := func(want providers.LimitsEdit, args ...string) string {
+		t.Helper()
+		var out strings.Builder
+		if err := argoCLI(args, nil, &out, io.Discard); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		var got providers.LimitsEdit
+		if err := json.Unmarshal([]byte(out.String()), &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%v output: %+v (%v), want %+v", args, got, err, want)
+		}
+		return out.String()
+	}
+	limits, err := providers.LoadTaskLimits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := providers.EditOf(limits)
+	shown := check(want, "settings", "get", "limits")
+	check(want, "settings", "set", "limits", "--data", shown)
+	if got := readConfig(); got != original {
+		t.Fatalf("roundtrip changed config: %s", got)
+	}
+	want.Limit = 9
+	check(want, "settings", "set", "limits", "--data", `{"limit":9}`)
+	stale := want
+	want.Upstream, want.UpstreamErrors, want.UpstreamSessions, want.UpstreamHold = false, 12, 6, "21m0s"
+	check(want, "settings", "set", "limits", "--data", `{"upstream":false,"upstreamErrors":12,"upstreamSessions":6,"upstreamHold":"21m"}`)
+	check(want, "settings", "get", "limits")
+
+	next := stale
+	next.Limit = 10
+	raw, err := json.Marshal(map[string]providers.LimitsEdit{"base": stale, "next": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := readConfig()
+	var out strings.Builder
+	if err := argoCLI([]string{"api", "PUT", "/api/tasks/limits", "--data", string(raw)}, nil, &out, io.Discard); err == nil || !strings.Contains(err.Error(), "HTTP 409") || out.Len() != 0 {
+		t.Fatalf("stale limits: %v %s", err, out.String())
+	}
+	if got := readConfig(); got != before {
+		t.Fatalf("stale edit changed config: %s", got)
+	}
+
+	want.Limits = map[string]int{"claude": 4}
+	check(want, "settings", "set", "limits", "--data", `{"limits":{"claude":4}}`)
+	check(want, "settings", "get", "limits")
+}
+
+func TestArgoCLITaskLimitsHelp(t *testing.T) {
+	for _, args := range [][]string{{"settings", "--help"}, {"settings", "set", "limits", "--help"}} {
+		var out strings.Builder
+		if err := argoCLI(args, nil, &out, &out); commandExitCode(err) != 0 {
+			t.Fatalf("%v: %v", args, err)
+		}
+		for _, key := range []string{"upstream", "upstreamErrors", "upstreamSessions", "upstreamHold"} {
+			if !strings.Contains(out.String(), `"`+key+`"`) {
+				t.Errorf("%v missing %s", args, key)
+			}
+		}
+	}
+}
 
 func TestArgoCLISettingsAndResources(t *testing.T) {
 	e := newE2E(t)
