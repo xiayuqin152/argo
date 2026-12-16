@@ -23,6 +23,45 @@ func downloadURL(ws, path, terminal string) string {
 	return "/api/download?" + url.Values{"ws": {ws}, "path": {path}, "terminal": {terminal}}.Encode()
 }
 
+func TestPreviewStampDetectsAtomicReplacement(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "same.html")
+	when := time.Unix(1700000000, 500000000)
+	read := func() string {
+		t.Helper()
+		w := e.do("HEAD", downloadURL(ws, path, ""), nil, bearer)
+		stamp := w.Header().Get("X-Loom-File-Stamp")
+		info := e.do("GET", "/api/stat?ws="+ws+"&path="+url.QueryEscape(path), nil, bearer)
+		var out struct {
+			Stamp string `json:"stamp"`
+		}
+		if err := json.Unmarshal(info.Body.Bytes(), &out); err != nil || stamp == "" || stamp != out.Stamp {
+			t.Fatalf("stat %s, download %v, error %v", info.Body, w.Header(), err)
+		}
+		return stamp
+	}
+	replace := func(text string) {
+		t.Helper()
+		tmp := path + ".next"
+		write(t, tmp, text)
+		if err := os.Chtimes(tmp, when, when); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace("old")
+	before := read()
+	if read() != before {
+		t.Fatal("unchanged file got a different stamp")
+	}
+	replace("new")
+	if read() == before {
+		t.Fatal("new file retained the old preview stamp")
+	}
+}
+
 func TestDownloadReplacedInSameSecond(t *testing.T) {
 	e, root, ws := newExplorerEnv(t)
 	path := filepath.Join(root, "报告 + 结果.html")

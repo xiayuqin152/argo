@@ -26,7 +26,7 @@ const MAX_HIGHLIGHTS = 2000;
 const CHUNK_LINES = 100;
 const appendNode = (parent, child) => (parent.appendChild ? parent.appendChild(child) : parent.append(child));
 const removeNode = (node) => (node.remove ? node.remove() : node.replaceWith());
-// A visible tab polls its file's stamp (size + mtime); an Agent writing the
+// A visible tab polls its file's stamp; an Agent writing the
 // file refreshes the preview instead of leaving stale text on screen.
 const WATCH_MS = 2500;
 // File panes are disposed on workspace/host navigation. Drafts share the
@@ -287,7 +287,7 @@ class FilePane {
     try {
       const st = await apiFor(this.file.hostID).stat(this.file.ws, this.file.path, signal);
       if (stale()) return null;
-      if (st) return `${st.mtime}:${st.size}`;
+      if (st) return st.stamp || `${st.mtime}:${st.size}`;
     } catch (e) {
       // Outside the workspace, or gone: try the reader's own route. Cancellation
       // and a replacement load instead retire the whole probe.
@@ -300,7 +300,7 @@ class FilePane {
       });
       if (stale()) return null;
       if (!res.ok && res.status !== 416) return null;
-      return [res.headers.get('last-modified'), res.headers.get('content-range'), res.headers.get('content-length')].join('|');
+      return res.headers.get('x-loom-file-stamp') || [res.headers.get('last-modified'), res.headers.get('content-range'), res.headers.get('content-length')].join('|');
     } catch { return null; }
   }
   refreshStamp() {
