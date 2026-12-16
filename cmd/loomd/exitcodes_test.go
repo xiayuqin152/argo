@@ -223,7 +223,7 @@ func TestLinuxServiceCLIHelp(t *testing.T) {
 		command string
 		want    []string
 	}{
-		{"", []string{"\n  argo tailcat enable|disable|status|code", "[--vscode-tarball PATH] [--confirm-terminals CODE]", "argo install [--link PATH] [--confirm-terminals CODE] [--json]", "legacy loomd autostart entries with argo serve --daemon"}},
+		{"", []string{"\n  argo tailcat enable|disable|status|code", "[--vscode-tarball PATH] [--confirm-terminals CODE]", "argo install [--link PATH] [--confirm-terminals CODE] [--json]", "legacy autostart entries with argo serve --daemon"}},
 		{"serve --daemon --local", []string{"Usage of argo serve:", "TLS gateway, pairing and Tailcat", "3430", "-link", "-token-file"}},
 		{"stop", []string{"argo stop [--if-local PORT PID START", "terminals keep running"}},
 		{"stop --if-local 3430 424242", []string{"argo stop [--if-local PORT PID START"}},

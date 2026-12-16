@@ -108,7 +108,7 @@ Usage:
   argo install [--link PATH] [--confirm-terminals CODE] [--json]
                        Install this binary in the version store and switch the
                        selected link (default ~/.local/bin/argo). A default install
-                       can replace legacy loomd autostart entries with argo serve --daemon.
+                       can replace legacy autostart entries with argo serve --daemon.
                        --confirm-terminals accepts the refusal code for the listed terminals.
 
 State: ~/.local/state/loom (XDG_STATE_HOME)  Config: ~/.config/loom (XDG_CONFIG_HOME)

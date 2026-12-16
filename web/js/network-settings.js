@@ -22,7 +22,7 @@ export function networkSettings(box) {
   box.append(
     h('h2.settings-h', '连接与网络'),
     h('p.settings-desc', '管理当前主机的网关连接与出网代理。'));
-  if (inNativeShell()) box.append(h('p.hint', '要配对或移除远程主机，请打开 Mac 菜单 Argo › 管理远程。'));
+  if (inNativeShell()) box.append(h('p.hint', '在 Mac 菜单 Argo › 管理远程 中配对或移除设备。'));
   const gateway = h('div.set-group.gw-group', { hidden: true });
   const body = h('div');
   box.append(gateway,
@@ -83,7 +83,7 @@ export function networkSettings(box) {
         h('div.form-row.mode-pick', { role: 'radiogroup', 'aria-label': '代理模式' },
           radio('net-mode', 'env', '跟随主机环境', '优先使用登录 shell 的 HTTPS_PROXY，其次使用 ALL_PROXY。都未设置时直连。', mode === 'env'),
           radio('net-mode', 'custom', '自定义代理', '支持 http://、https://、socks5://、socks5h://，可以带账号；密码不会显示。', mode === 'custom'),
-          radio('net-mode', 'off', '不使用代理', '下载和浏览器出网都直连。NO_PROXY 仍用于本机和内网地址。', mode === 'off')),
+          radio('net-mode', 'off', '不使用代理', '下载和浏览器出网都直连。NO_PROXY 仍用于本地和内网地址。', mode === 'off')),
         h('div.set-row', h('div.lbl', '代理地址', h('small', '只对「自定义代理」生效；保存后新的连接立即使用。')), proxyInput),
         h('div.set-row', h('label.lbl', terminalsBox, '新开的终端和 Agent 也用这个代理', terminalsNote, terminalsDirect)),
         h('p.settings-desc.net-current', `当前生效：${cur.effectiveProxy || '直连'}（来源：${effectiveSourceText(cur)}）`)),

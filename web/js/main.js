@@ -1289,7 +1289,7 @@ function showAuth() {
     : h('div',
       h('p', '在运行 Argo 服务的机器上，用启动服务的用户执行 ', h('code', 'argo token'), '。'),
       h('p', '把下面地址中的 <口令> 换成命令输出，再在浏览器里打开。'),
-      h('code', location.origin + '/?t=<口令>'));
+      h('code', pageOrigin() + '/?t=<口令>'));
   modal({ title: '需要访问口令', center: true, body, buttons: [{ label: '知道了', value: true, primary: true }] })
     .then(() => { authShown = false; });
 }

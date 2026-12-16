@@ -27,6 +27,10 @@ const OLD_NAME = /(?<![\w.-])(?:loomd|Loom)(?![\w-])/g;
 // match is allowed, and nothing else in the literal is); why: required.
 export const ALLOWED = [
   {
+    files: /^cmd\/loomd\/gateway\.go$/, re: /Description=Loom daemon/g,
+    why: 'Only an exact match to the old generated systemd unit may be migrated. Custom units must be preserved.',
+  },
+  {
     files: /./, re: /\bloomd\.(?:log|pid|exec|launch\.lock)\b/g,
     why: 'state files: the 1.0.9 serve, supervisor and the Mac app read and write them under these names (~/.local/state/loom is kept by decision); renaming would orphan the logs and break takeover of a running old serve',
   },
