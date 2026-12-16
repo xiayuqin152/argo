@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"loom/internal/gitx"
@@ -32,7 +33,7 @@ type explorerEntry struct {
 	Dir       bool   `json:"dir,omitempty"`
 	Size      int64  `json:"size,omitempty"`
 	Line      int    `json:"line,omitempty"`
-	Column    int    `json:"column,omitempty"`    // 1-based UTF-16 column for references
+	Column    int    `json:"column,omitempty"`    // 1-based UTF-16 column in the source line
 	MatchFrom int    `json:"matchFrom,omitempty"` // 0-based UTF-16 offset in the bounded snippet
 	Text      string `json:"text,omitempty"`
 }
@@ -424,28 +425,29 @@ func (st *searchState) appendReferences(line []byte, hit explorerEntry, limit in
 		}
 		hit.Column += utf16Index(string(line[prev:at]), at-prev)
 		prev = at
-		before := min(searchBeforeRunes, searchWindowRunes-utf8.RuneCount(needle))
-		var start int
-		hit.Text, start = searchSnippet(line, at, before)
-		hit.MatchFrom = utf16Index(hit.Text, at-start)
+		hit.Text, hit.MatchFrom = searchSnippet(line, at, needle)
 		st.out.Items = append(st.out.Items, hit)
 	}
 	return false
 }
 
-// Map a byte offset in strings.ToLower(text) back to the original line.
-func unfoldedSearchOffset(text string, at int) int {
+// Map a byte offset in strings.ToLower(text) to the source byte offset and
+// 1-based UTF-16 column in one pass over the original prefix.
+func unfoldedSearchPosition(text string, at int) (int, int) {
+	column := 1
 	for pos, r := range text {
 		if at <= 0 {
-			return pos
+			return pos, column
 		}
 		at -= utf8.RuneLen(unicode.ToLower(r))
+		column += utf16.RuneLen(r)
 	}
-	return len(text)
+	return len(text), column
 }
 
-// Copy just the preview window off the scanner buffer and return its byte offset.
-func searchSnippet(line []byte, at, before int) (string, int) {
+// Keep the whole match in the preview and return its UTF-16 offset within it.
+func searchSnippet(line []byte, at int, needle []byte) (string, int) {
+	before := min(searchBeforeRunes, searchWindowRunes-utf8.RuneCount(needle))
 	start := at
 	for i := 0; i < before && start > 0; i++ {
 		_, size := utf8.DecodeLastRune(line[:start])
@@ -456,7 +458,8 @@ func searchSnippet(line []byte, at, before int) (string, int) {
 		_, size := utf8.DecodeRune(line[end:])
 		end += size
 	}
-	return string(line[start:end]), start
+	text := string(line[start:end])
+	return text, utf16Index(text, at-start)
 }
 
 // stop reports whether the search must end at the next checkpoint.
@@ -871,6 +874,7 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 			}
 			continue
 		}
+		var at int
 		if isASCIIBytes(raw) {
 			if !st.asciiNeedle {
 				continue
@@ -887,22 +891,21 @@ func (st *searchState) searchFile(relDir, dir string, d fs.DirEntry) {
 					st.lowerScratch[i] = c
 				}
 			}
-			at := bytes.Index(st.lowerScratch, st.needleBytes)
+			at = bytes.Index(st.lowerScratch, st.needleBytes)
 			if at < 0 {
 				continue
 			}
-			start := max(0, at-searchBeforeRunes)
-			end := min(len(raw), start+searchWindowRunes)
-			hit.Text = string(raw[start:end])
+			hit.Column = at + 1
 		} else {
 			text := string(raw)
 			folded := strings.ToLower(text)
-			at := strings.Index(folded, st.needle)
+			at = strings.Index(folded, st.needle)
 			if at < 0 {
 				continue
 			}
-			hit.Text, _ = searchSnippet(raw, unfoldedSearchOffset(text, at), searchBeforeRunes)
+			at, hit.Column = unfoldedSearchPosition(text, at)
 		}
+		hit.Text, hit.MatchFrom = searchSnippet(raw, at, st.needleBytes)
 		st.out.Items = append(st.out.Items, hit)
 		if len(st.out.Items) >= hitLimit {
 			st.out.Truncated = true

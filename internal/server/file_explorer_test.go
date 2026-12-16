@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -250,7 +251,7 @@ func TestFileSearchBinaryReadsConsumeBudget(t *testing.T) {
 // of failing with token too long.
 func TestFileSearchFindsLineAtSizeLimit(t *testing.T) {
 	ws, root := searchTestScope(t)
-	const needle = "needle"
+	needle := strings.Repeat("n", 256)
 	text := strings.Repeat("x", (2<<20)-len(needle)) + needle
 	if err := os.WriteFile(filepath.Join(root.Path, "minified.js"), []byte(text), 0600); err != nil {
 		t.Fatal(err)
@@ -263,8 +264,39 @@ func TestFileSearchFindsLineAtSizeLimit(t *testing.T) {
 		t.Fatalf("2 MiB single-line match: hits=%d truncated=%v, want 1 hit", len(out.Items), out.Truncated)
 	}
 	hit := out.Items[0]
-	if hit.Line != 1 || !strings.Contains(hit.Text, needle) || len([]rune(hit.Text)) > 300 {
+	before := searchWindowRunes - len(needle)
+	if hit.Line != 1 || hit.Column != len(text)-len(needle)+1 || hit.MatchFrom != before || hit.Text != strings.Repeat("x", before)+needle {
 		t.Fatalf("snippet: %+v", hit)
+	}
+}
+
+func TestFileSearchContentPositions(t *testing.T) {
+	e, root, ws := newNavigationEnv(t)
+	decl := filepath.Join(root, "a", "same.ts")
+	caller := filepath.Join(root, "b", "same.ts")
+	write(t, decl, "// header\r\n\r\nfunction Needle() {}\r\nNeedle(); Needle()")
+	// Split the emoji across the scanner's initial 64 KiB buffer. Lowercasing
+	// K changes its byte width, so the folded offset cannot index the source.
+	prefix := "/*" + strings.Repeat("x", (64<<10)-4)
+	src := prefix + "😀K*/Needle()\r\n"
+	write(t, caller, src)
+
+	var out explorerResult
+	e.api("GET", "/api/files/search?ws="+ws+"&mode=content&q=needle", nil, &out)
+	want := []explorerEntry{
+		{Name: "same.ts", Path: decl, Line: 3, Column: 10, MatchFrom: 9, Text: "function Needle() {}"},
+		{Name: "same.ts", Path: decl, Line: 4, Column: 1, Text: "Needle(); Needle()"},
+		{Name: "same.ts", Path: caller, Line: 1, Column: len(prefix) + 6, MatchFrom: 121, Text: strings.Repeat("x", 116) + "😀K*/Needle()"},
+	}
+	if out.Truncated || !slices.Equal(out.Items, want) {
+		t.Fatalf("content positions: got %+v, want %+v", out, want)
+	}
+	hit := out.Items[2]
+	cursor := fmt.Sprintf("&path=%s&line=%d&column=%d", url.QueryEscape(hit.Path), hit.Line, hit.Column)
+	var defs indexMatches
+	e.api("POST", "/api/index/definition?ws="+ws+cursor, map[string]string{"text": src}, &defs)
+	if len(defs.Matches) != 1 || defs.Matches[0].Path != decl || defs.Matches[0].Line != 3 || defs.Matches[0].Column != 10 {
+		t.Fatalf("definition from content hit: %+v", defs)
 	}
 }
 
