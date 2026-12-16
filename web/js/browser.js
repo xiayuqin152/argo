@@ -1984,6 +1984,13 @@ function onTabs(ev) {
   if (ev.host) host = ev.host;
   snapshots.set(workspace, { ...ev, tabs: next, groups, host });
   for (const t of next) known.add(t.id);
+  // A newly opened tab can be announced before it enters the directory.
+  // Replay just the latest pending activity for this session, once.
+  for (const a of activity.values()) {
+    if (!a.awaitingTab || !nextIds.has(a.tab)) continue;
+    a.awaitingTab = false;
+    if (M.isActive(a)) applyActivity(a);
+  }
   let moved = false;
   for (const p of bpanes.values()) {
     if (p.ws !== workspace) continue;
@@ -2526,6 +2533,12 @@ function onActivity(m) {
   noteBrowserControl(m);
   activity.set(a.run || a.session || a.terminal, a);
   armExpiry();
+  a.awaitingTab = !!a.tab && a.op !== 'close' && !tabById(a.tab);
+  if (!a.awaitingTab) applyActivity(a);
+  renderAll();
+  badges();
+}
+function applyActivity(a) {
   const now = Date.now();
   for (const p of bpanes.values()) {
     const match = a.group
@@ -2554,8 +2567,6 @@ function onActivity(m) {
   }
   if (app.settings.browserAutoOpen && !activityDismissed(a)) autoOpen(a);
   if (a.claim && openedClaims.delete(a.claim)) showClaimed(a);
-  renderAll();
-  badges();
 }
 // The tab the shell opened for a link this window sent `loomd ui url` for
 // (claim): it is in its caller's own group, shown by that group's pane (made
