@@ -589,7 +589,7 @@ function contextNavigation(p) {
   const switchContext = vm.runInNewContext(cut(source('main.js'), 'function switchContext(', '\nfunction cycleContext(') + '\nswitchContext;', {
     app, beginNavigation, closeSettingsForNavigation() {}, contextExists: () => true, focusHere() {},
     performance, saveUiNow() {}, touchMru() {}, term: { showContext() {} }, code: { show() {} }, sidebar: { render() {} },
-    contextLabel: () => ({ name: 'Source' }), setTitle() {}, titlebar: {}, bus: { emit() {} },
+    contextLabel: () => ({ name: 'Source' }), setTitle() {}, bus: { emit() {} },
     watchContext() {}, refreshIndex() {}, window: {},
   });
   return switchContext;
@@ -647,7 +647,7 @@ test('UX-35: cycleContext passes { focus: true } to switchContext and invokes fo
     term: { showContext(ctx) { calls.push(ctx); } }, code: { show() {} },
     sidebar: { currentTree: () => ({}), render() {} },
     visibleOrder: () => order,
-    contextLabel: (_ws, ctx) => ({ name: ctx }), setTitle() {}, titlebar: {}, bus: { emit() {} },
+    contextLabel: (_ws, ctx) => ({ name: ctx }), setTitle() {}, bus: { emit() {} },
     watchContext() {}, refreshIndex() {}, window: {},
   });
   assert.equal(cycleContext(1), true);

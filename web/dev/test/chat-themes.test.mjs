@@ -396,8 +396,8 @@ test('chat-scheme runtime, settings Command Palette disambiguation, reset focus,
     const mainSrc = fs.readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
     const iAppear = mainSrc.indexOf('initAppearance();');
     const iChat = mainSrc.indexOf('initChatScheme();');
-    const iTitlebar = mainSrc.indexOf("h('div#titlebar'");
-    assert.ok(iAppear >= 0 && iChat > iAppear && iChat < iTitlebar, 'initChatScheme runs after initAppearance and before frame mount');
+    const iFrame = mainSrc.indexOf("h('aside#sidebar'");
+    assert.ok(iAppear >= 0 && iChat > iAppear && iChat < iFrame, 'initChatScheme runs after initAppearance and before frame mount');
   } finally {
     records.set('loom.settings', savedRecordBeforeBootTest);
     off();

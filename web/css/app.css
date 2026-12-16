@@ -214,9 +214,9 @@ kbd { font: var(--fs-sm) var(--font-mono); color: var(--muted-foreground); backg
 
 /* ---------- frame ---------- */
 #app { display: flex; flex-direction: column; height: 100vh; }
-#titlebar { height: var(--titlebar-h); flex: none; display: none; align-items: center; justify-content: center; background: var(--surface-chrome);
-  border-bottom: 1px solid var(--seam); font-size: var(--fs-md); color: var(--muted-foreground); padding-left: 78px; user-select: none; }
-html.loom-mac #titlebar { display: flex; }
+/* The native traffic lights and drag target occupy the first 28px.
+   In full screen the shell removes both, so tabs can use the whole height. */
+html.loom-mac:not(.loom-fullscreen) #app::before { content: ''; flex: none; height: var(--titlebar-h); background: var(--surface-chrome); }
 /* MAC-04: the shell's reconnect strip over the title bar row; same colours as
    the status bar's link item (reconnecting = warn, stopped = bad). */
 #link-strip { position: fixed; top: 0; left: 78px; right: 0; height: var(--titlebar-h); z-index: 60; display: flex; align-items: center;
