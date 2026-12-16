@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Correctness and operation counts against private native records. Polls are
-// driven explicitly; this is not a timing benchmark or a real CLI invocation.
+// Explicit reads exercise cursor semantics. A final native write sequence
+// exercises automatic catch-up, including writes while a read is in flight.
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -143,12 +143,50 @@ try {
   await poll(); await frames(); s = await state();
   check(s.texts.join(',') === 'Fresh-0,Fresh-1' && s.stuck, 'polling recovers from 409 to the current native records', s);
   metrics.reads = await page.evaluate(() => __chatProbe.reads);
+  // The CLI writes the next record after the previous response has left
+  // the server, while that response is still in transit to AgentChat.
+  await page.evaluate(id => {
+    const c = __loom.term.paneOf(id).chat;
+    delete c.schedulePoll;
+    const original = c.api.terminalChat, changed = c.transcriptChanged.bind(c);
+    const watch = window.__chatWatch = { calls: 0, changes: 0, inFlight: 0, max: 0 };
+    c.transcriptChanged = () => { watch.changes++; changed(); };
+    c.api.terminalChat = async (...args) => {
+      watch.calls++;
+      watch.max = Math.max(watch.max, ++watch.inFlight);
+      try {
+        const result = await original(...args);
+        if (watch.calls === 1) await new Promise(resolve => { watch.release = resolve; });
+        return result;
+      } finally { watch.inFlight--; }
+    };
+    c.schedulePoll(60000);
+  }, agent.id);
+  const subscribed = () => page.evaluate(() => __loom.events().feeds.some(feed => feed.src === 'chat' && feed.state === 'open'));
+  await until(subscribed, 'native conversation subscription');
+  append('auto-1', ['Auto-1']);
+  await until(() => page.evaluate(() => __chatWatch.changes && !!__chatWatch.release), 'first write wakes chat');
+  const seen = await page.evaluate(() => __chatWatch.changes);
+  append('auto-2', ['Auto-2']);
+  await until(() => page.evaluate(n => __chatWatch.changes > n, seen), 'second write arrives during read');
+  await page.evaluate(() => { __chatWatch.release(); });
+  await until(async () => (await state()).texts.at(-1) === 'Auto-2', 'second write caught up without explicit polling');
+  const live = await page.evaluate(() => ({ ...__chatWatch, release: undefined }));
+  check(live.max === 1 && (await state()).texts.slice(-2).join() === 'Auto-1,Auto-2', 'one read at a time and no lost writes', live);
+  await page.evaluate(id => __loom.term.paneOf(id).chat.setActive(false), agent.id);
+  await until(async () => !await subscribed(), 'leaving chat unsubscribes');
+  for (let i = 3; i <= 10; i++) append('auto-' + i, ['Auto-' + i]);
+  await sleep(250);
+  check(await page.evaluate(n => __chatWatch.calls === n, live.calls), 'terminal mode suspends chat reads');
+  await page.evaluate(id => __loom.term.paneOf(id).chat.setActive(true), agent.id);
+  await until(async () => await subscribed() && (await state()).texts.at(-1) === 'Auto-10', 'return catches up');
+  check((await state()).texts.slice(-10).join() === Array.from({length: 10}, (_,i) => 'Auto-' + (i+1)).join(), 'reopening catches up in order without duplicates');
   check(errors.length === 0, 'no browser page errors', errors);
 } catch (error) { failure = error.stack || String(error); console.error(failure); }
 finally {
   try { await dispose(); } catch (error) { failure ||= error.stack || String(error); }
   const resources = await finishResources();
   const passed = !failure && checks.every(it => it.passed) && !errors.length && !resources.errors.length;
-  fs.writeFileSync(`${out}/result.json`, JSON.stringify({ engine, binary: bin, method: 'explicit polls against private real daemon and native JSONL; operation counts, not timings', checks, errors, metrics, resources, failure, passed }, null, 2));
+  fs.writeFileSync(`${out}/result.json`, JSON.stringify({ engine, binary: bin, method: 'explicit reads and native file notifications against a private daemon with JSONL fixtures', checks, errors, metrics, resources, failure, passed }, null, 2));
   if (!passed) process.exitCode = 1;
 }

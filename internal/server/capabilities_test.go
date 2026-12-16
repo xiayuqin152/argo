@@ -37,7 +37,7 @@ func TestHealthReportsCapabilities(t *testing.T) {
 		t.Fatalf("health api = %v, want %d", h.API, apiproto.Version)
 	}
 	// Clients check these before using the corresponding features.
-	for _, want := range []string{"agents.attention", "agents.replies", "agents.opening-images", "files.transfer", "files.source", "app.update", "tasks.scoped-history"} {
+	for _, want := range []string{"agents.attention", "agents.replies", "agents.opening-images", "files.transfer", "files.source", "app.update", "chat.changes", "tasks.scoped-history"} {
 		if !slices.Contains(h.Capabilities, want) {
 			t.Fatalf("capabilities %v lack %s", h.Capabilities, want)
 		}

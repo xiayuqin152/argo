@@ -634,6 +634,7 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.initWatches()
 	s.events = events.New()
 	s.events.Add("watch", watchFeed{s}, events.Options{Queue: watchQueue})
+	s.events.Add("chat", chatFeed{s}, events.Options{Window: true})
 	s.events.Add("background", backgroundFeed{s}, events.Options{Queue: backgroundQueue})
 	s.events.Add("external", externalFeed{s}, events.Options{Queue: backgroundQueue})
 	s.events.Add("agents", agentsFeed{s}, events.Options{Queue: agentsQueue, Window: true})

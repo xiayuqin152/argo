@@ -379,8 +379,9 @@ const store = (() => { try { return window.localStorage; } catch { return null; 
 if (!document.querySelector('link[data-loom="agent-chat"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/agent-chat.css'), dataset: { loom: 'agent-chat' } }));
 
 export class AgentChat {
-  constructor(pane) {
+  constructor(pane, syncChatFeed) {
     this.p = pane;
+    this.syncChatFeed = syncChatFeed;
     this.api = apiFor(pane.hostID);
     this.scope = chatScope(pane);
     this.active = false;
@@ -1704,10 +1705,24 @@ export class AgentChat {
     restoreFocus.ownsFocus = () => owned;
     return restoreFocus;
   }
-  cancelRead() { clearTimeout(this.timer); this.timer = 0; this.pollDelay = null; this.controller?.abort(); this.controller = null; this.identityProbeController?.abort(); this.identityProbeController = null; this.seq++; this.loading = false; this.loadingDir = null; }
+  cancelRead() {
+    clearTimeout(this.timer); this.timer = 0; this.pollDelay = null;
+    this.controller?.abort(); this.controller = null;
+    this.identityProbeController?.abort(); this.identityProbeController = null;
+    this.seq++; this.loading = false; this.loadingDir = null; this.dirtyTranscript = false;
+    if (!this.canPoll()) this.syncChatFeed?.(this);
+  }
+  transcriptChanged() {
+    if (!this.canPoll() || this.mode !== 'latest') return;
+    // A write during a read can belong to the next page. Remember it once,
+    // without interrupting the request or starting concurrent reads.
+    if (this.loading) this.dirtyTranscript = true;
+    else this.schedulePoll(Math.max(0, this.nextTranscriptRead - Date.now()));
+  }
   canRender() { return this.canPoll() && activeHostID() === this.p.hostID && visiblePane(this.p.key); }
   canPoll() { return !this.disposed && this.active && this.visible && !document.hidden; }
   schedulePoll() {
+    this.syncChatFeed?.(this);
     const overrideMs = arguments.length ? arguments[0] : null;
     if (!this.canPoll()) {
       clearTimeout(this.timer);
@@ -1894,6 +1909,7 @@ export class AgentChat {
     const seq = ++this.seq;
     this.loading = true;
     this.loadingDir = dir;
+    this.nextTranscriptRead = Date.now() + 100;
     let nextPollMs = null;
     const ctl = new AbortController(); this.controller = ctl;
     const locationSignal = location?.signal || null;
@@ -2025,6 +2041,8 @@ export class AgentChat {
       }
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       this.applyLifecycle(page);
+      this.transcriptSize = page.size;
+      this.freshTranscript = !!page.fresh;
       if (dir === 'latest' || dir === 'tail') this.latestPerformance = page.cleared ? null : page.performance;
       this.waiting = false;
       const disabled = this.isDead();
@@ -2119,6 +2137,10 @@ export class AgentChat {
       if (seq === this.seq) {
         this.loading = false;
         this.loadingDir = null;
+        if (this.dirtyTranscript && this.mode === 'latest' && nextPollMs === null) {
+          nextPollMs = Math.max(0, this.nextTranscriptRead - Date.now());
+        }
+        this.dirtyTranscript = false;
         if (nextPollMs === null) this.schedulePoll();
         else this.schedulePoll(nextPollMs);
       }

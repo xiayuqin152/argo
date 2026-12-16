@@ -11,6 +11,7 @@
 import { bus } from './util.js';
 
 export const CAP = {
+  chatChanges: 'chat.changes',    // wake the chat reader when the CLI writes new records
   taskHistory: 'tasks.scoped-history', // include earlier runs of this conversation in a paged task list
   source: 'files.source',        // symbol navigation, including references and outlines
   desktopRouter: 'desktop.router', // this daemon is the Mac app's local serve: GET /api/hosts and /api/hosts/{id}/…

@@ -104,6 +104,7 @@ import { TermMask } from './termmask.js';
 import { TerminalEdits } from './term-edits.js';
 import { installTermHints, closeTermHints } from './termhints.js';
 import { AgentChat } from './agent-chat.js';
+import { syncChatFeed } from './chat-changes.js';
 import { AgentRail, syncTermBodyRail } from './agentrail.js';
 import { logicalLines } from './agentrail-model.js';
 import { checkChip, locateCommandRow } from './checkchip-model.js';
@@ -1959,7 +1960,7 @@ class TerminalPane {
     this.syncEdits();
     const chatEngine = this.agent?.engine || this.info?.unmanaged?.engine || (this.info?.alive === false ? this.info?.unmanagedExited?.engine : '');
     if (!this.chat && typeof AgentChat === 'function' && (chatEngine === 'claude' || chatEngine === 'codex')) {
-      this.chat = new AgentChat(this);
+      this.chat = new AgentChat(this, syncChatFeed);
     }
     this.chat?.update();
     const st = this.status();
