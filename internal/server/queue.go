@@ -131,7 +131,7 @@ type pastedMark struct {
 	// another number (BG244-02).
 	Placeholder string `json:"placeholder,omitempty"`
 
-	codex *codexPaste // in-memory transcript progress
+	progress *pasteObservation // in-memory transcript progress
 }
 
 type queueDoc struct {

@@ -372,14 +372,14 @@ func (mark *pastedMark) scanPrompt(text string, inputs []queueInput) (seen, edit
 			return p.confirmed
 		})
 		if err == nil {
-			p.stamp, mark.codex = stamp, p
+			p.stamp, mark.progress = stamp, p
 		}
 	}
 	return p.seen, p.edited, max(mark.Offset, p.next), err
 }
 
 // The in-memory cursor on pastedMark is shared by both transcript formats.
-type codexPaste struct {
+type pasteObservation struct {
 	queueObservation
 	boundary                int64 // original paste position, separate from the read cursor
 	inputs                  []queueInput
@@ -455,18 +455,18 @@ func (q *runQueue) compactInputs(t target, mark pastedMark) {
 	q.doc.inputs = kept
 }
 
-func (mark *pastedMark) pasteProgress(stamp fileStamp, inputs []queueInput) *codexPaste {
-	if mark.codex != nil && !mark.codex.continues(stamp) {
-		mark.codex = nil
+func (mark *pastedMark) pasteProgress(stamp fileStamp, inputs []queueInput) *pasteObservation {
+	if mark.progress != nil && !mark.progress.continues(stamp) {
+		mark.progress = nil
 	}
 	if !stamp.ok || stamp.size <= mark.Offset {
 		return nil
 	}
-	p := mark.codex
+	p := mark.progress
 	if p == nil || !slices.EqualFunc(p.inputs, inputs, func(a, b queueInput) bool {
 		return a.Path == b.Path && a.Offset == b.Offset && a.Key == b.Key && a.Image == b.Image
 	}) {
-		return &codexPaste{boundary: mark.Offset, inputs: inputs, queueObservation: observeEarlier(mark.Offset, inputs)}
+		return &pasteObservation{boundary: mark.Offset, inputs: inputs, queueObservation: observeEarlier(mark.Offset, inputs)}
 	}
 	if p.stamp == stamp || p.confirmed {
 		return p
@@ -520,7 +520,7 @@ func scanCodexPasted(mark *pastedMark, text string, inputs []queueInput) (seen, 
 		return false
 	})
 	if err == nil {
-		mark.codex = p
+		mark.progress = p
 	}
 	if !p.seen && (p.active != "" || p.response != "") {
 		// A reload must be able to recover the unfinished turn or pair.

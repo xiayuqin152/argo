@@ -115,7 +115,7 @@ func (q *runQueue) reconcileResumePaste(src string) error {
 	}
 	t := target{run: src, manifest: m, session: mark.Session}
 	seen, edited, _, err := mark.scanPrompt(it.Text, q.earlierInputs(t, *mark))
-	if err != nil || !seen || edited || mark.Engine == "codex" && !mark.codex.confirmed {
+	if err != nil || !seen || edited || mark.Engine == "codex" && !mark.progress.confirmed {
 		return err
 	}
 	return q.pastedOut(t, it, false, false)

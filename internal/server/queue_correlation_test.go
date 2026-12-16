@@ -315,7 +315,7 @@ func TestClaudePastedSnapshot(t *testing.T) {
 	}
 	appendQueueTranscript(t, path, "\n"+userRecord("b", "changed")+"\n")
 	t.Cleanup(func() {
-		if mark.codex == nil || mark.codex.next != in.Offset || len(mark.codex.items) != 0 || len(mark.codex.earlier[in.Key].offsets) != 1 {
+		if mark.progress == nil || mark.progress.next != in.Offset || len(mark.progress.items) != 0 || len(mark.progress.earlier[in.Key].offsets) != 1 {
 			t.Error("a reader modified the shared snapshot")
 		}
 	})
