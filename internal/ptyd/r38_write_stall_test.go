@@ -717,7 +717,7 @@ func TestHCWriteInputInterChunkInterruptAndCancel(t *testing.T) {
 		}
 
 		// Capture startIntSeq before unreadSlaveInput fires the interrupt.
-		err := sess.WriteInputContext(context.Background(), term, bytes.Repeat([]byte("E"), 10<<10), true, 0, term.interruptSeq.Load(), nil)
+		err := term.input(bytes.Repeat([]byte("E"), 10<<10))
 		if !errors.Is(err, errInputInterrupted) {
 			t.Fatalf("echoing agent paste err = %v, want errInputInterrupted", err)
 		}
@@ -742,7 +742,7 @@ func TestHCWriteInputInterChunkInterruptAndCancel(t *testing.T) {
 			}
 			return 0
 		}
-		err = sess.WriteInputContext(context.Background(), term, bytes.Repeat([]byte("E"), 10<<10), true, 0, term.interruptSeq.Load(), nil)
+		err = term.input(bytes.Repeat([]byte("E"), 10<<10))
 		if !errors.Is(err, errInputInterrupted) {
 			t.Fatalf("echoing agent paste after chunk 1 err = %v, want errInputInterrupted", err)
 		}
@@ -778,7 +778,7 @@ func TestHCWriteInputInterChunkInterruptAndCancel(t *testing.T) {
 		for _, cancelBefore := range []int{1, 2} {
 			ctx, cancel := context.WithCancel(t.Context())
 			checks := 0
-			err := sess.WriteInputContext(ctx, term, bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), true, 0, term.interruptSeq.Load(), func() error {
+			err := term.writeInputContext(ctx, queuedInput{data: bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), user: true}, func() error {
 				checks++
 				if checks == cancelBefore {
 					cancel()
@@ -799,7 +799,7 @@ func TestHCWriteInputInterChunkInterruptAndCancel(t *testing.T) {
 		*written = nil
 		writtenMu.Unlock()
 		checks := 0
-		err := sess.WriteInputContext(context.Background(), term, bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), true, 0, term.interruptSeq.Load(), func() error {
+		err := term.writeInput(bytes.Repeat([]byte("N"), 3*hcPlainInputChunkBytes), true, func() error {
 			checks++
 			if checks == 2 {
 				term.signalInterrupt()

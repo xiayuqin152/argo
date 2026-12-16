@@ -23,11 +23,16 @@ func liveTestHC() herdrcore.Terminal {
 // Drive the real framed client and hcSession with a controllable local peer.
 func attachTestHC(t *testing.T, peer *hcPipeServer) (*hcSession, *terminal, net.Conn) {
 	t.Helper()
+	return attachTestHCMode(t, peer, hcResume)
+}
+
+func attachTestHCMode(t *testing.T, peer *hcPipeServer, mode hcAttachMode) (*hcSession, *terminal, net.Conn) {
+	t.Helper()
 	peer.peers = make(chan net.Conn, 4)
 	b, _ := newHCPipeBackend(t, peer.dial(t))
 	t.Cleanup(b.CloseDetach)
 	ht := liveTestHC()
-	s, err := b.attachSession(t.Context(), b.fc, &ht, 80, 24, true, nil)
+	s, err := b.attachSession(t.Context(), b.fc, &ht, 80, 24, mode, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +70,60 @@ func sendTestHC(t *testing.T, conn net.Conn, ch uint32, kind byte, data string) 
 
 func TestHCWriteReconnectDrainsPreviouslyReceivedData(t *testing.T) {
 	t.Parallel()
+	t.Run("disconnect", func(t *testing.T) { testHCChannelHandoff(t, hcResume) })
+	t.Run("observer", func(t *testing.T) { testHCChannelHandoff(t, hcObserve) })
+}
+
+func TestHCSharedDelivery(t *testing.T) {
+	t.Parallel()
+	for _, automatic := range []bool{true, false} {
+		var opens, writes atomic.Uint32
+		peer := hcRPCScript{
+			"terminal.get": hcReply(liveTestHC()),
+			"terminal.attach": func(raw json.RawMessage) any {
+				ch := opens.Add(1)
+				var p herdrcore.AttachParams
+				if err := json.Unmarshal(raw, &p); err != nil || p.Observe != (ch == 1) || (p.Display != nil) != (ch == 2) {
+					t.Errorf("viewer %d: %s", ch, raw)
+				}
+				return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC(), AutomaticInput: automatic}
+			},
+		}.peer(t)
+		peer.frame = func(ch uint32, kind byte, data []byte) {
+			if kind == herdrcore.FrameClose {
+				return
+			}
+			want := byte(herdrcore.FrameData)
+			if automatic {
+				want = herdrcore.FrameAutomaticInput
+			}
+			if ch != 2 || kind != want || string(data) != "continue" {
+				t.Errorf("unexpected input %d/%d %q", ch, kind, data)
+			}
+			writes.Add(1)
+		}
+		sess, term, _ := attachTestHCMode(t, peer, hcObserve)
+		s := &Server{terms: map[string]*terminal{"hc-t1": term}}
+		if err := sess.setDisplay(decodeDisplay(t, displayColors)); err != nil {
+			t.Fatal(err)
+		}
+		user := false
+		req := Request{Op: "input", ID: "hc-t1", User: &user, Data: []byte("continue")}
+		if s.request(req).OK || opens.Load() != 1 {
+			t.Fatal("a terminal reply activated the viewer")
+		}
+		req.Delivery = true
+		if resp := s.request(req); !resp.OK {
+			t.Fatalf("automatic continuation failed: %s", resp.Error)
+		}
+		waitForMockHCWrites(t, sess)
+		if opens.Load() != 2 || writes.Load() != 1 || term.userInput.Load() || !term.inputAt.IsZero() {
+			t.Errorf("delivery: opens=%d writes=%d user=%t", opens.Load(), writes.Load(), term.userInput.Load())
+		}
+	}
+}
+
+func testHCChannelHandoff(t *testing.T, mode hcAttachMode) {
 	var attaches, credit atomic.Uint32
 	var inputs atomic.Int32
 	peer := hcRPCScript{
@@ -90,7 +149,7 @@ func TestHCWriteReconnectDrainsPreviouslyReceivedData(t *testing.T) {
 			}
 		}
 	}
-	s, term, old := attachTestHC(t, peer)
+	s, term, old := attachTestHCMode(t, peer, mode)
 	sendTestHC(t, old, 1, herdrcore.FrameData, "abc")
 	var buf [1]byte
 	if n, err := s.Read(buf[:]); n != 1 || err != nil || buf[0] != 'a' {
@@ -100,8 +159,13 @@ func TestHCWriteReconnectDrainsPreviouslyReceivedData(t *testing.T) {
 	// wins the reconnect. Neither frame belongs to the new credit window.
 	sendTestHC(t, old, 1, herdrcore.FrameData, "def")
 	sendTestHC(t, old, 1, herdrcore.FrameResize, "\x64\x00\x1e\x00")
-	_ = old.Close()
-	next := peer.nextPeer(t)
+	next := old
+	if mode == hcResume {
+		_ = old.Close()
+		next = peer.nextPeer(t)
+	} else if err := term.resize(100, 30); err != nil {
+		t.Fatal(err)
+	}
 	if err := term.inputAuto([]byte("once")); err != nil {
 		t.Fatal(err)
 	}
@@ -706,7 +770,7 @@ func TestHCFreshFastExitAndReusedAddress(t *testing.T) {
 		}.peer(t)
 		b, _ := newHCPipeBackend(t, peer.dial(t))
 		t.Cleanup(b.CloseDetach)
-		sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, false, nil)
+		sess, err := b.attachSession(t.Context(), b.fc, &initial, 80, 24, hcFresh, nil)
 		if reuse {
 			if !errors.Is(err, errTerminalIdentityChanged) {
 				t.Fatalf("reused terminal: %v", err)

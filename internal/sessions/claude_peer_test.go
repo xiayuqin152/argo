@@ -348,6 +348,60 @@ func TestPersonaOwnerDeliveryKeepsNativeAnchorAndAnswer(t *testing.T) {
 	}
 }
 
+func TestPersonaRestartDuringReplay(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	const at = "2026-11-29T10:00:00Z"
+	delivery := func(line string) string {
+		return strings.Replace(line, `"kind":"peer"`, `"kind":"peer","msg_id":"same"`, 1)
+	}
+	first := delivery(personaQueuedNativeLine(t, "queued", sidBusy, "/work/proj", at, testPersonaZhHead, "first"))
+	// Put the checkpoint beyond the prefix hash so the next scan resumes.
+	first += claudeJSONL(t, map[string]any{"type": "progress", "data": strings.Repeat("x", headBytes)})
+	latest := personaUserLine(t, "latest", sidBusy, "/other", at, testPersonaEnHead, "follow up", false)
+	path := writeClaudeSession(t, home, sidBusy, first+latest)
+	// A second session can use the same native and delivery IDs.
+	writeClaudeSession(t, home, sidIdle, delivery(personaUserLine(t, "queued", sidIdle, "/work/proj", at, "", "other", false)))
+	check := func(ix *Index) Session {
+		t.Helper()
+		s, ok, err := ix.Lookup(t.Context(), "claude", sidBusy)
+		if err != nil || !ok || s.CWD != "/work/proj" || s.Messages != 2 || s.FirstPrompt != "first" || s.RecentPrompt != "follow up" {
+			t.Fatalf("resumed prompts: count=%d first=%q recent=%q cwd=%q, %v", s.Messages, s.FirstPrompt, s.RecentPrompt, s.CWD, err)
+		}
+		return s
+	}
+	before := check(ix)
+	replay := delivery(personaUserLine(t, "delivered", sidBusy, "/other", at, testPersonaZhHead, "first", true))
+	appendFile(t, path, replay[:len(replay)/2])
+	check(ix)
+	offset := int64(len(first) + len(latest))
+	if got := ix.states[path].Offset; got != offset {
+		t.Fatalf("partial replay advanced offset to %d", got)
+	}
+	appendFile(t, path, replay[len(replay)/2:]+
+		personaUserLine(t, "stop", sidBusy, "/other", at, "", testPersonaStop, false)+
+		personaQueuedNativeLine(t, "relay", sidBusy, "/other", at, testRelayHead, "forwarded")+
+		`{"type":"custom-title","sessionId":"`+sidBusy+`","customTitle":"renamed"}`+"\n")
+	orig := recordReader
+	t.Cleanup(func() { recordReader = orig })
+	var offsets []int64
+	recordReader = func(f *os.File) io.Reader {
+		pos, err := f.Seek(0, io.SeekCurrent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offsets = append(offsets, pos)
+		return orig(f)
+	}
+	ix = New(Options{CacheDir: cache})
+	after := check(ix)
+	if !slices.Equal(offsets, []int64{offset}) || SessionSource(after) != SessionSource(before) || after.Title != "renamed" {
+		t.Fatalf("restart offsets=%v source=%q title=%q, want [%d] source=%q title=renamed", offsets, SessionSource(after), after.Title, offset, SessionSource(before))
+	}
+	if s, ok, err := ix.Lookup(t.Context(), "claude", sidIdle); err != nil || !ok || s.Messages != 1 || s.FirstPrompt != "other" {
+		t.Fatalf("other session: %+v, %v", s, err)
+	}
+}
+
 func TestPersonaRelayAnswerBoundaries(t *testing.T) {
 	const sid = "5f0c6a7e-0000-4000-8000-000000000c12"
 	const at = "2026-11-29T10:00:03Z"

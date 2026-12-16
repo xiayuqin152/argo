@@ -38,7 +38,8 @@ const (
 
 const (
 	maxRetainedReadBufCap = 64 << 10
-	maxStashedOpenBytes   = 16 << 20
+	stashedFrameOverhead  = 64
+	maxStashedOpenBytes   = MaxFrameSize + stashedFrameOverhead
 	maxReapPending        = 256
 	reapPendingTTL        = 2 * time.Minute
 )
@@ -93,6 +94,11 @@ type rawFrame struct {
 	poolBuf *[]byte
 }
 
+func (f rawFrame) stashSize() int {
+	// The entire pool bucket stays live until the open completes.
+	return cap(f.payload) + stashedFrameOverhead
+}
+
 type channelSink interface {
 	deliver(f rawFrame)
 	disconnect(err error)
@@ -123,7 +129,7 @@ type framedConn struct {
 	mu           sync.Mutex
 	pendingOpens int
 	stashedBytes int
-	stashed      map[uint32][]rawFrame
+	stashed      map[uint32][]rawFrame // nil entry means this open exceeded the buffer limit
 	channels     map[uint32]channelSink
 	closeErr     error
 
@@ -151,7 +157,7 @@ func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) err
 	return fc.writeFrameContext(context.Background(), channel, kind, payload, nil)
 }
 
-func (fc *framedConn) writeFrameContext(ctx context.Context, channel uint32, kind uint8, payload []byte, expected *Attachment) error {
+func (fc *framedConn) writeFrameContext(ctx context.Context, channel uint32, kind uint8, payload []byte, expected channelSink) error {
 	if len(payload) > MaxFrameSize {
 		return fmt.Errorf("herdr-core frame payload %d exceeds max %d", len(payload), MaxFrameSize)
 	}
@@ -174,13 +180,16 @@ func (fc *framedConn) writeFrameContext(ctx context.Context, channel uint32, kin
 		return fc.errOrDisconnected()
 	}
 
-	// CLOSE may have arrived while this writer waited for the shared slot.
-	// Never forward an old attachment's input or credit to a reused channel.
-	if expected != nil {
+	// Recheck ownership after waiting for the shared slot. Detach and
+	// abandoned opens send CLOSE only while the channel is unregistered.
+	if expected != nil || kind == FrameClose {
 		fc.mu.Lock()
 		current := fc.channels[channel] == expected
 		fc.mu.Unlock()
 		if !current {
+			if kind == FrameClose {
+				return nil
+			}
 			return ErrDisconnected
 		}
 	}
@@ -315,15 +324,29 @@ func (fc *framedConn) dispatch(f rawFrame) {
 	fc.mu.Lock()
 	sink := fc.channels[f.channel]
 	if sink == nil && fc.pendingOpens > 0 {
-		// CRITICAL wire rule (b): during terminal.attach / events.subscribe,
-		// the server may emit RESIZE/DATA frames on the newly allocated channel
-		// BEFORE the channel-0 JSON-RPC reply arrives. Stash them in exact order!
-		need := len(f.payload) + 64
-		if fc.stashedBytes+need <= maxStashedOpenBytes {
-			fc.stashed[f.channel] = append(fc.stashed[f.channel], f)
+		// RESIZE/DATA can precede the RPC reply. Never install a stream
+		// with missing bytes: the peer would wait forever for their credit.
+		early, seen := fc.stashed[f.channel]
+		switch need := f.stashSize(); {
+		case seen && early == nil:
+			// Keep dropping frames for this failed open until its reply.
+		case fc.stashedBytes+need <= maxStashedOpenBytes:
+			fc.stashed[f.channel] = append(early, f)
 			fc.stashedBytes += need
 			fc.mu.Unlock()
 			return
+		case !seen && len(fc.stashed) >= fc.pendingOpens+maxReapPending:
+			// Bound rejected IDs too. Cancelled opens can still have late frames.
+			fc.mu.Unlock()
+			putFrameDataBuf(f.poolBuf)
+			fc.shutdown(fmt.Errorf("%w: too many unclaimed channels during open", ErrDisconnected))
+			return
+		default:
+			frames, _ := fc.takeStashedLocked(f.channel)
+			for _, old := range frames {
+				putFrameDataBuf(old.poolBuf)
+			}
+			fc.stashed[f.channel] = nil
 		}
 	}
 	if sink != nil && f.kind == FrameClose {
@@ -336,6 +359,15 @@ func (fc *framedConn) dispatch(f rawFrame) {
 	} else {
 		putFrameDataBuf(f.poolBuf)
 	}
+}
+
+func (fc *framedConn) takeStashedLocked(ch uint32) (frames []rawFrame, overflow bool) {
+	frames, seen := fc.stashed[ch]
+	delete(fc.stashed, ch)
+	for _, f := range frames {
+		fc.stashedBytes -= f.stashSize()
+	}
+	return frames, seen && frames == nil
 }
 
 func (fc *framedConn) clearStashedLocked() {
@@ -357,14 +389,7 @@ func (fc *framedConn) reapOpenedChannel(env rpcEnvelope) {
 	}
 	ch := *chRes.Channel
 	fc.mu.Lock()
-	early := fc.stashed[ch]
-	for _, ef := range early {
-		fc.stashedBytes -= len(ef.payload) + 64
-	}
-	delete(fc.stashed, ch)
-	if len(fc.stashed) == 0 {
-		fc.stashedBytes = 0
-	}
+	early, _ := fc.takeStashedLocked(ch)
 	fc.mu.Unlock()
 	closedInEarly := false
 	for _, ef := range early {
@@ -555,14 +580,21 @@ func (fc *framedConn) callOpeningChannel(
 
 	chID, builder := install()
 	fc.mu.Lock()
-	early := fc.stashed[chID]
-	for _, ef := range early {
-		fc.stashedBytes -= len(ef.payload) + 64
+	if chID == 0 || fc.channels[chID] != nil {
+		fc.mu.Unlock()
+		cleanupPending(false)
+		return nil, fmt.Errorf("herdr-core %s: invalid or busy channel %d", method, chID)
 	}
-	delete(fc.stashed, chID)
+	early, overflow := fc.takeStashedLocked(chID)
 	fc.pendingOpens--
 	if fc.pendingOpens == 0 {
 		fc.clearStashedLocked()
+	}
+	if overflow {
+		fc.mu.Unlock()
+		// As with a cancelled open, a stalled CLOSE must not hold up Attach.
+		go fc.writeFrame(chID, FrameClose, nil)
+		return nil, fmt.Errorf("herdr-core %s: early frames exceed buffer limit", method)
 	}
 	sink := builder(early)
 	// If early frames already ended with FrameClose, do not leave channel registered.
@@ -585,12 +617,15 @@ func (fc *framedConn) callOpeningChannel(
 	return sink, nil
 }
 
-func (fc *framedConn) unregisterChannel(ch uint32, expected channelSink) {
+func (fc *framedConn) detachChannel(ch uint32, expected channelSink) error {
 	fc.mu.Lock()
-	if cur, ok := fc.channels[ch]; ok && cur == expected {
-		delete(fc.channels, ch)
+	if fc.channels[ch] != expected {
+		fc.mu.Unlock()
+		return nil
 	}
+	delete(fc.channels, ch)
 	fc.mu.Unlock()
+	return fc.writeFrame(ch, FrameClose, nil)
 }
 
 type connectAttempt struct {
@@ -1028,22 +1063,23 @@ func (ev *AttachEvent) Release() {
 	putFrameDataBuf(bp)
 }
 
-// Attachment is an active multiplexed terminal.attach channel.
+// Attachment is a multiplexed terminal.attach channel.
 type Attachment struct {
 	Result AttachResult
 
 	conn         *framedConn
 	manualCredit bool
+	observe      bool
 
-	mu         sync.Mutex
-	queue      []AttachEvent
-	queueHead  int
-	readBuf    []byte
-	readOff    int
-	notify     chan struct{}
-	closed     bool
-	serverDone bool
-	discErr    error
+	mu        sync.Mutex
+	queue     []AttachEvent
+	queueHead int
+	readBuf   []byte
+	readOff   int
+	notify    chan struct{}
+	ended     bool // no more delivery after peer CLOSE or local detach
+	closed    bool // local Close also discards unread bytes
+	discErr   error
 }
 
 func (a *Attachment) queueLenLocked() int {
@@ -1081,6 +1117,7 @@ func (fc *FramedClient) Attach(ctx context.Context, params AttachParams) (*Attac
 					Result:       res,
 					conn:         conn,
 					manualCredit: params.ManualCredit,
+					observe:      params.Observe,
 					notify:       make(chan struct{}, 1),
 				}
 				for _, f := range stashed {
@@ -1107,14 +1144,14 @@ func (a *Attachment) deliver(f rawFrame) {
 		return
 	}
 	a.mu.Lock()
-	if a.closed || a.serverDone {
+	if a.ended {
 		a.mu.Unlock()
 		ev.Release()
 		return
 	}
 	a.queue = append(a.queue, ev)
 	if ev.Kind == FrameClose {
-		a.serverDone = true
+		a.ended = true
 	}
 	a.signalLocked()
 	a.mu.Unlock()
@@ -1148,7 +1185,7 @@ func decodeAttachFrame(f rawFrame) (AttachEvent, bool) {
 
 func (a *Attachment) disconnect(err error) {
 	a.mu.Lock()
-	if !a.closed && !a.serverDone && a.discErr == nil {
+	if !a.ended && a.discErr == nil {
 		if err == nil {
 			err = ErrDisconnected
 		}
@@ -1171,36 +1208,11 @@ func (a *Attachment) signalLocked() {
 // calls return io.EOF; if the framed connection drops mid-stream, Next returns
 // ErrDisconnected once queued frames are drained.
 func (a *Attachment) Next(ctx context.Context) (AttachEvent, error) {
-	for {
-		a.mu.Lock()
-		if a.queueLenLocked() > 0 {
-			ev := a.popQueueLocked()
-			if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
-				a.signalLocked()
-			}
-			a.mu.Unlock()
-			if ev.Kind == FrameData && len(ev.Data) > 0 && !a.manualCredit {
-				_ = a.Credit(uint32(len(ev.Data)))
-			}
-			return ev, nil
-		}
-		if a.closed || a.serverDone {
-			a.mu.Unlock()
-			return AttachEvent{}, io.EOF
-		}
-		if a.discErr != nil {
-			err := a.discErr
-			a.mu.Unlock()
-			return AttachEvent{}, err
-		}
-		a.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return AttachEvent{}, ctx.Err()
-		case <-a.notify:
-		}
+	ev, err := a.NextWithManualCredit(ctx)
+	if ev.Kind == FrameData && len(ev.Data) > 0 && !a.manualCredit {
+		_ = a.Credit(uint32(len(ev.Data)))
 	}
+	return ev, err
 }
 
 // Read implements io.Reader over DATA(kind=0) bytes, sending CREDIT(kind=1)
@@ -1244,8 +1256,11 @@ func (a *Attachment) Read(p []byte) (int, error) {
 			n := copy(p, ev.Data)
 			if n < len(ev.Data) {
 				a.mu.Lock()
-				a.readBuf = append(a.readBuf[:0], ev.Data[n:]...)
-				a.readOff = 0
+				// Close may have cleared the reader while we copied the prefix.
+				if !a.closed {
+					a.readBuf = append(a.readBuf[:0], ev.Data[n:]...)
+					a.readOff = 0
+				}
 				a.mu.Unlock()
 			}
 			ev.Release()
@@ -1296,7 +1311,7 @@ func (a *Attachment) DrainDataInto(dst, overflowBuf []byte) (n int, overflow []b
 			break
 		}
 	}
-	if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
+	if a.queueLenLocked() > 0 || a.ended || a.discErr != nil {
 		a.signalLocked()
 	}
 	a.mu.Unlock()
@@ -1318,7 +1333,7 @@ func (a *Attachment) TryNextDataEventWithManualCredit() (AttachEvent, bool) {
 		return AttachEvent{}, false
 	}
 	ev := a.popQueueLocked()
-	if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
+	if a.queueLenLocked() > 0 || a.ended || a.discErr != nil {
 		a.signalLocked()
 	}
 	return ev, true
@@ -1341,13 +1356,13 @@ func (a *Attachment) NextWithManualCredit(ctx context.Context) (AttachEvent, err
 		a.mu.Lock()
 		if a.queueLenLocked() > 0 {
 			ev := a.popQueueLocked()
-			if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
+			if a.queueLenLocked() > 0 || a.ended || a.discErr != nil {
 				a.signalLocked()
 			}
 			a.mu.Unlock()
 			return ev, nil
 		}
-		if a.closed || a.serverDone {
+		if a.ended {
 			a.mu.Unlock()
 			return AttachEvent{}, io.EOF
 		}
@@ -1414,7 +1429,13 @@ func (a *Attachment) WriteInputContext(ctx context.Context, data []byte, user bo
 	return nil
 }
 
+// ErrReadOnly means no bytes were sent on a passive attachment.
+var ErrReadOnly = errors.New("herdr-core observer is read-only")
+
 func (a *Attachment) writeChannel(ctx context.Context, kind byte, data []byte) error {
+	if a.observe && kind != FrameCredit {
+		return ErrReadOnly
+	}
 	return a.conn.writeFrameContext(ctx, a.Result.Channel, kind, data, a)
 }
 
@@ -1444,37 +1465,43 @@ func (a *Attachment) Focus(focused bool) error {
 	return a.writeChannel(context.Background(), FrameFocus, []byte{b})
 }
 
-// Close detaches this channel by sending CLOSE(kind=2) once.
+// Observing reports whether this attachment was opened read-only.
+func (a *Attachment) Observing() bool { return a.observe }
+
+// Detach stops delivery but lets Next drain frames received before the
+// switch to another channel. A blocked reader wakes even on an idle stream.
+func (a *Attachment) Detach() error {
+	return a.close(true)
+}
+
+// Close detaches this channel and discards any unread data.
 func (a *Attachment) Close() error {
-	var release []*[]byte
+	return a.close(false)
+}
+
+func (a *Attachment) close(drain bool) error {
+	var pending []AttachEvent
 	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return nil
+	detach := !a.ended
+	a.ended = true
+	if !drain {
+		a.closed = true
+		pending = a.queue[a.queueHead:]
+		a.queue = nil
+		a.queueHead = 0
+		a.readBuf = nil
+		a.readOff = 0
 	}
-	a.closed = true
-	alreadyServerDone := a.serverDone
-	for i := a.queueHead; i < len(a.queue); i++ {
-		if a.queue[i].poolBuf != nil {
-			release = append(release, a.queue[i].poolBuf)
-		}
-	}
-	a.queue = nil
-	a.queueHead = 0
-	a.readBuf = nil
-	a.readOff = 0
 	a.signalLocked()
 	a.mu.Unlock()
 
-	for _, bp := range release {
-		putFrameDataBuf(bp)
+	for i := range pending {
+		pending[i].Release()
 	}
-
-	a.conn.unregisterChannel(a.Result.Channel, a)
-	if alreadyServerDone || a.conn.closed.Load() {
+	if !detach || a.conn.closed.Load() {
 		return nil
 	}
-	return a.conn.writeFrame(a.Result.Channel, FrameClose, nil)
+	return a.conn.detachChannel(a.Result.Channel, a)
 }
 
 // Subscription is a multiplexed events.subscribe stream over a FramedClient.
@@ -1599,7 +1626,7 @@ func (s *Subscription) flushCredit(n uint32) {
 	}
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], n)
-	_ = s.conn.writeFrame(s.chID, FrameCredit, buf[:])
+	_ = s.conn.writeFrameContext(context.Background(), s.chID, FrameCredit, buf[:], s)
 }
 
 func (s *Subscription) disconnect(err error) {
@@ -1665,6 +1692,9 @@ func (s *Subscription) Close() error {
 	}
 	s.closed = true
 	s.buf = bytes.Buffer{}
+	s.events = nil
+	s.eventsHead = 0
+	s.pendingCredit = 0
 	alreadyDone := s.serverDone
 	select {
 	case s.notify <- struct{}{}:
@@ -1672,9 +1702,8 @@ func (s *Subscription) Close() error {
 	}
 	s.mu.Unlock()
 
-	s.conn.unregisterChannel(s.chID, s)
 	if alreadyDone || s.conn.closed.Load() || s.chID == 0 {
 		return nil
 	}
-	return s.conn.writeFrame(s.chID, FrameClose, nil)
+	return s.conn.detachChannel(s.chID, s)
 }

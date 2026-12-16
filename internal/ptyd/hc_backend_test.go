@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -124,9 +125,15 @@ func TestHCReadoptRetriesDisconnectedList(t *testing.T) {
 			}
 			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}
 		},
-		"terminal.attach": hcReply(herdrcore.AttachResult{Terminal: live, Channel: 11}),
-		"terminal.get":    hcReply(live),
-		"doc.get":         hcReply(herdrcore.DocGetResult{}),
+		"terminal.attach": func(raw json.RawMessage) any {
+			var p herdrcore.AttachParams
+			if err := json.Unmarshal(raw, &p); err != nil || !p.Resumed || p.Observe || p.History != hcAttachHistoryLines {
+				t.Errorf("owned readoption: %s, err=%v", raw, err)
+			}
+			return herdrcore.AttachResult{Terminal: live, Channel: 11}
+		},
+		"terminal.get": hcReply(live),
+		"doc.get":      hcReply(herdrcore.DocGetResult{}),
 	}.peer(t)
 	s, socket := newHCReadoptServer(t, peer.dial(t))
 	paths := seedHCManifest(t, socket, ManifestEntry{ID: "keep", WS: "ws"}, ManifestEntry{ID: "gone"})
@@ -286,6 +293,194 @@ func TestHCSharedDiscoveryPreservesOwnedID(t *testing.T) {
 	}
 }
 
+const personaTab = `{"spaces":[{"id":"s","name":"Project","tabs":[
+	{"id":"a","name":"From Persona","root":{"content":{"terminal":"t1"}}}
+]}]}`
+
+func TestHCSharedPersonaDiscovery(t *testing.T) {
+	t.Parallel()
+	live := liveTestHC()
+	live.Cwd, live.Title = t.TempDir(), "shell"
+	live.Foreground = &herdrcore.Foreground{PID: *live.PID, Cwd: t.TempDir()}
+	live.Labels = map[string]string{"herdr.space": "s", "herdr.tab": "a"}
+	var attaches atomic.Uint32
+	peer := hcRPCScript{
+		"doc.get": hcReply(herdrcore.DocGetResult{Version: 1, Value: json.RawMessage(personaTab)}),
+		"terminal.list": hcReply(herdrcore.ListResult{Terminals: []herdrcore.Terminal{
+			live, {Address: "t2", State: "finished", PID: live.PID},
+			{Address: "remote/t1", State: "live", PID: live.PID},
+			{Address: "t3", State: "live", PID: live.PID, Labels: buildHCLabels("other", sessionStartSpec{ID: "owned"})},
+		}}),
+		"terminal.get": hcReply(live),
+		"terminal.attach": func(raw json.RawMessage) any {
+			var p herdrcore.AttachParams
+			if err := json.Unmarshal(raw, &p); err != nil || p.Terminal != live.Address || !p.Resumed || !p.Observe || p.History != 0 || !p.ResizeNotifications {
+				t.Errorf("expected passive discovery: %s, err=%v", raw, err)
+			}
+			return herdrcore.AttachResult{Channel: attaches.Add(1), Terminal: live}
+		},
+	}.peer(t)
+	s, _ := newHCReadoptServer(t, peer.dial(t))
+	b := s.backend.(*hcBackend)
+	b.applyHerdrAppDocTitles(t.Context(), b.fc, true)
+	// Looking up a different address must not suppress the first full list.
+	b.SyncExternal(s, "hc-t2")
+	b.SyncExternal(s, "")
+	if attaches.Load() != 1 {
+		t.Errorf("targeted lookup hid live terminal from full list: attaches=%d", attaches.Load())
+	}
+	term, err := s.lookup("hc-t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.cwd.proc = func(int) string { return live.Foreground.Cwd }
+	list := s.request(Request{Op: "list"})
+	if !list.OK || len(list.Terminals) != 1 || attaches.Load() != 1 {
+		t.Fatalf("relist: %+v, attaches=%d", list, attaches.Load())
+	}
+	got := list.Terminals[0]
+	if !got.External || got.WS != "" || got.CWD != live.Cwd || got.CwdNow != live.Foreground.Cwd {
+		t.Errorf("external directory: start=%q now=%q, want %q and %q", got.CWD, got.CwdNow, live.Cwd, live.Foreground.Cwd)
+	}
+	if !got.Pinned || got.Title != "From Persona" {
+		t.Errorf("initial Persona title = %q pinned=%t", got.Title, got.Pinned)
+	}
+	if err := term.inputAuto([]byte("reply")); err == nil {
+		t.Error("an automatic reply took over the passive viewer")
+	}
+	if attaches.Load() != 1 {
+		t.Error("automatic reply opened an interactive channel")
+	}
+}
+
+func TestHCSharedPersonaReconnectRenameAndExit(t *testing.T) {
+	t.Parallel()
+	live := liveTestHC()
+	var finished, reused atomic.Bool
+	var opens, sets, labels atomic.Uint32
+	var unavailable atomic.Int32
+	exhausted := make(chan struct{}, 1)
+	attached := make(chan uint32, 4)
+	input := make(chan string, 2)
+	peer := hcRPCScript{
+		"terminal.list": func(json.RawMessage) any {
+			if finished.Load() {
+				return herdrcore.ListResult{Terminals: []herdrcore.Terminal{}}
+			}
+			return herdrcore.ListResult{Terminals: []herdrcore.Terminal{live}}
+		},
+		"terminal.get": func(json.RawMessage) any {
+			if unavailable.Load() > 0 {
+				if unavailable.Add(-1) == 0 {
+					exhausted <- struct{}{}
+				}
+				return &herdrcore.Error{Kind: "unavailable", Message: "restarting"}
+			}
+			got := live
+			if reused.Load() {
+				got.CreatedMs++
+			} else if finished.Load() {
+				sig := 15
+				got.State, got.PID, got.Signal = "finished", nil, &sig
+			}
+			return got
+		},
+		"terminal.attach": func(raw json.RawMessage) any {
+			ch := opens.Add(1)
+			var p herdrcore.AttachParams
+			if err := json.Unmarshal(raw, &p); err != nil || !p.Resumed || p.Observe != (ch != 3) || p.History != 0 || (p.Display != nil) != (ch == 3) {
+				t.Errorf("attach %d: %s, err=%v", ch, raw, err)
+			}
+			attached <- ch
+			return herdrcore.AttachResult{Channel: ch, Terminal: live}
+		},
+		"doc.get": hcReply(herdrcore.DocGetResult{Version: 1, Value: json.RawMessage(personaTab)}),
+		"doc.set": func(raw json.RawMessage) any {
+			var p herdrcore.DocGetResult
+			if err := json.Unmarshal(raw, &p); err != nil || p.Version != 1 || herdrcore.ExtractHerdrAppTabTitles(p.Value)["t1"] != "Mine" {
+				t.Errorf("unexpected rename: %s", raw)
+			}
+			sets.Add(1)
+			return herdrcore.DocSetResult{Version: 2}
+		},
+		"terminal.label": func(raw json.RawMessage) any {
+			var p struct{ Labels map[string]string }
+			if err := json.Unmarshal(raw, &p); err != nil || len(p.Labels) != 1 || p.Labels["where"] != "Project / Mine" {
+				t.Errorf("unexpected labels: %s", raw)
+			}
+			labels.Add(1)
+			return live
+		},
+	}.peer(t)
+	peer.peers = make(chan net.Conn, 4)
+	peer.frame = func(ch uint32, kind byte, data []byte) {
+		if kind == herdrcore.FrameData {
+			if ch != 3 {
+				t.Errorf("input on observer %d", ch)
+			}
+			input <- string(data)
+		}
+	}
+	s, _ := newHCReadoptServer(t, peer.dial(t))
+	b := s.backend.(*hcBackend)
+	if _, err := b.fc.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	term, err := s.lookup("hc-t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitHC(t, attached, "discovery")
+	b.applyHerdrAppDocTitles(t.Context(), b.fc, true)
+	if info := term.info(); !info.Pinned || info.Title != "From Persona" {
+		t.Errorf("late document seed: title=%q pinned=%t", info.Title, info.Pinned)
+	}
+	if resp := s.request(Request{Op: "rename", ID: "hc-t1", Title: "Mine"}); !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	if err := term.sess.(*hcSession).setDisplay(decodeDisplay(t, displayColors)); err != nil {
+		t.Fatal(err)
+	}
+	unavailable.Store(2)
+	_ = peer.nextPeer(t).Close()
+	next := peer.nextPeer(t)
+	awaitHC(t, exhausted, "second unavailable reply")
+	b.SyncExternal(s, "hc-t1")
+	awaitHC(t, attached, "passive reconnect after relist")
+	if err := term.input([]byte("key")); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitHC(t, input, "interactive input"); got != "key" {
+		t.Fatalf("input = %q", got)
+	}
+	awaitHC(t, attached, "interactive channel")
+	// The next automatic reconnect must go back to observation.
+	_ = next.Close()
+	next = peer.nextPeer(t)
+	awaitHC(t, attached, "passive reconnect after input")
+	sendTestHC(t, next, 4, herdrcore.FrameData, "\x1b]0;auto\x07tail")
+	// Persona closes the terminal while the core is unavailable. The next
+	// live-only list omits it, but terminal.get still has its exit status.
+	unavailable.Store(2)
+	sendTestHC(t, next, 4, herdrcore.FrameClose, `{}`)
+	awaitHC(t, exhausted, "outage during close")
+	finished.Store(true)
+	b.SyncExternal(s, "")
+	awaitHC(t, term.exited, "Persona close")
+	if info := term.info(); info.Alive || info.ExitCode == nil || *info.ExitCode != 143 || !info.Pinned || info.Title != "Mine" {
+		t.Fatalf("after close: %+v", info)
+	}
+	if got := string(term.replay.Bytes()); !strings.HasSuffix(got, "tail") {
+		t.Errorf("last output = %q", got)
+	}
+	reused.Store(true)
+	b.SyncExternal(s, "hc-t1")
+	term.sess.OnRename("stale")
+	if opens.Load() != 4 || sets.Load() != 1 || labels.Load() != 1 {
+		t.Errorf("attaches=%d doc.set=%d terminal.label=%d", opens.Load(), sets.Load(), labels.Load())
+	}
+}
+
 func TestHCSharedExternalReplacementAndDetach(t *testing.T) {
 	t.Parallel()
 	ht := liveTestHC()
@@ -319,6 +514,9 @@ func TestHCSharedExternalReplacementAndDetach(t *testing.T) {
 	if discover() != first || attempts != 1 {
 		t.Fatal("attached twice to the same external terminal")
 	}
+	first.mu.Lock()
+	first.meta.Title, first.pinned = "Pinned", true
+	first.mu.Unlock()
 	ht.CreatedMs++
 	if discover() != first || attempts != 2 || first.closing.Load() {
 		t.Fatal("failed replacement discarded the previous attachment")
@@ -327,11 +525,24 @@ func TestHCSharedExternalReplacementAndDetach(t *testing.T) {
 	if replacement == first || !first.closing.Load() || attempts != 3 {
 		t.Fatal("new terminal at the same address did not replace the stale attachment")
 	}
+	replacement.mu.Lock()
+	if replacement.pinned {
+		t.Error("address reuse inherited the previous user's title")
+	}
+	replacement.meta.Title, replacement.pinned, replacement.outputError = "Mine", true, "read-failed"
+	replacement.mu.Unlock()
+	recovered := discover()
+	recovered.mu.Lock()
+	pinned, title := recovered.pinned, recovered.meta.Title
+	recovered.mu.Unlock()
+	if recovered == replacement || !pinned || title != "Mine" {
+		t.Fatal("retry of the same terminal lost its pinned title")
+	}
 	if entries, ok := s.liveEntries(); !ok || len(entries) != 0 {
 		t.Fatalf("external entries persisted: %v", entries)
 	}
 	s.CloseDetach()
-	if !replacement.closing.Load() {
+	if !recovered.closing.Load() {
 		t.Fatal("detach left the external session open")
 	}
 }

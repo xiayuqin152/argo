@@ -1138,15 +1138,8 @@ type claudeToolUseResultWire struct {
 }
 
 type claudeOriginWire struct {
-	Kind               string `json:"kind"`
-	MsgID              string `json:"msg_id"`
-	Handback           bool   `json:"handback"`
-	SenderTaskID       string `json:"senderTaskId"`
-	HandbackReportText string `json:"handbackReportText"`
-	Plugin             string `json:"plugin"`
-	InboundOrigin      string `json:"inbound_origin"`
-	Name               string `json:"name"`
-	Body               string `json:"body"`
+	Kind  string `json:"kind"`
+	MsgID string `json:"msg_id"`
 }
 
 type claudeAttachmentWire struct {
@@ -1325,26 +1318,6 @@ func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire, di
 		parts = append(parts, text)
 	}
 	return strings.Join(parts, "\n"), directImages
-}
-
-func claudePersonaPeerWire(origin *claudeOriginWire, hasOrigin bool, contentStr string, blocks []claudeContentBlockWire) personaDelivery {
-	if !hasOrigin || origin.Kind != "peer" || origin.Handback {
-		return personaDelivery{}
-	}
-	if origin.SenderTaskID != "" || origin.HandbackReportText != "" || origin.Plugin != "" || origin.InboundOrigin != "" {
-		return personaDelivery{}
-	}
-	envelope := contentStr
-	if envelope == "" && len(blocks) > 0 {
-		var parts []string
-		for i := range blocks {
-			if blocks[i].Type == "text" && blocks[i].Text != "" {
-				parts = append(parts, blocks[i].Text)
-			}
-		}
-		envelope = strings.Join(parts, "\n")
-	}
-	return personaEnvelope(origin.Name, origin.Body, envelope)
 }
 
 // A phone Stop starts Claude's acknowledgement turn. Only a later user
@@ -1779,8 +1752,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	w *claudeWireRecord,
 	contentStr string,
 	blocks []claudeContentBlockWire,
-	origin *claudeOriginWire,
-	hasOrigin bool,
+	origin claudeOriginWire,
 	tur *claudeToolUseResultWire,
 	hasTUR bool,
 	errStr string,
@@ -1822,7 +1794,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 			}
 		}
 	}
-	if w.Type == "user" && hasOrigin && origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification" {
+	if w.Type == "user" && origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification" {
 		if len(blocks) > 0 {
 			addClaudeImagesList(agent, collectClaudeImagesWire(blocks, false).images, model.Entry{Time: stamp, Role: w.Type})
 		}
@@ -1841,28 +1813,12 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		f.replied = false
 		return
 	}
-	if w.Type == "user" && hasOrigin && origin.Kind == "peer" {
-		delivery := claudePersonaPeerWire(origin, hasOrigin, contentStr, blocks)
-		if delivery.relay && !w.IsCompactSummary && !w.QueueTranscriptOnly && !w.TranscriptOnly {
-			f.control(w.UUID, "")
-		}
-		text, stop, ok := delivery.owner()
-		if !ok || w.IsCompactSummary || w.QueueTranscriptOnly || w.TranscriptOnly || !f.noteCommandKeys(w.UUID, "", "", origin.MsgID, "") {
-			return
-		}
-		f.personaPrompt(agent, s, nativeID, text, stamp, stop)
-		return
-	}
 	entryImages := collectClaudeImagesWire(blocks, true)
 	var prompted bool
 	if w.Type == "user" && !w.IsMeta && !w.IsCompactSummary {
 		uText, uImages := claudeUserPromptWire(contentStr, blocks, entryImages.direct)
 		if uText != "" || len(uImages) > 0 {
-			var originMsgID string
-			if hasOrigin {
-				originMsgID = origin.MsgID
-			}
-			if !f.noteCommandKeys(w.UUID, "", "", originMsgID, "") {
+			if !f.noteCommandKeys(w.UUID, "", "", origin.MsgID, "") {
 				return
 			}
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
@@ -2156,7 +2112,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 
 // applyWire applies a pre-decoded claudeWireRecord directly without re-boxing
 // to map[string]any. It returns needFallback=true (before mutating non-idempotent
-// state) when a field type mismatch or rare queued_command prompt requires
+// state) when a field type mismatch, peer or queued_command prompt requires
 // untyped applyRecord fallback.
 func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) (needFallback bool, err error) {
 	if err := f.checkCutoff(when(w.Timestamp)); err != nil {
@@ -2367,6 +2323,21 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 		}
 		// Decode nested slices/objects BEFORE mutating non-idempotent state so
 		// any *json.UnmarshalTypeError cleanly falls back to applyRecord.
+		var origin claudeOriginWire
+		if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
+			if err := json.Unmarshal(ob, &origin); err != nil {
+				var typeErr *json.UnmarshalTypeError
+				if errors.As(err, &typeErr) {
+					return true, nil
+				}
+				return false, err
+			}
+			// Use the queued prompt reader for peer messages too. Its text
+			// blocks distinguish an empty paragraph from a missing field.
+			if w.Type == "user" && origin.Kind == "peer" {
+				return true, nil
+			}
+		}
 		var contentStr string
 		var blocks []claudeContentBlockWire
 		if w.Message != nil {
@@ -2387,18 +2358,6 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 				}
 			}
 		}
-		var origin claudeOriginWire
-		hasOrigin := false
-		if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
-			if err := json.Unmarshal(ob, &origin); err != nil {
-				var typeErr *json.UnmarshalTypeError
-				if errors.As(err, &typeErr) {
-					return true, nil
-				}
-				return false, err
-			}
-			hasOrigin = true
-		}
 		var tur claudeToolUseResultWire
 		hasTUR := false
 		if tb := bytes.TrimSpace(w.ToolUseResult); len(tb) > 0 && tb[0] == '{' {
@@ -2416,7 +2375,7 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 			_ = json.Unmarshal(eb, &errStr)
 		}
 		f.seenAny = true
-		f.applyUserOrAssistantWire(w, contentStr, blocks, &origin, hasOrigin, &tur, hasTUR, errStr, agent, s, links, after)
+		f.applyUserOrAssistantWire(w, contentStr, blocks, origin, &tur, hasTUR, errStr, agent, s, links, after)
 		return false, nil
 	default:
 		if !claudePlanOwnerWire(agent, w) {

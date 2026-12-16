@@ -295,8 +295,8 @@ type AttachParams struct {
 	Terminal            string   `json:"terminal"`
 	Cols                uint16   `json:"cols"`
 	Rows                uint16   `json:"rows"`
-	History             uint     `json:"history,omitempty"`
-	Observe             bool     `json:"observe,omitempty"`
+	History             uint     `json:"history"`           // zero requests no scrollback
+	Observe             bool     `json:"observe,omitempty"` // read-only viewer, sends only CREDIT and CLOSE
 	ResizeNotifications bool     `json:"resize_notifications,omitempty"`
 	Resumed             bool     `json:"resumed,omitempty"`
 	Display             *Display `json:"display,omitempty"`

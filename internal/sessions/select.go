@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"loom/internal/paths"
+	"loom/internal/agent/providers"
 )
 
 // Selection narrows a native ID to an indexed physical source. Source is an
@@ -64,7 +64,7 @@ func Select(list []Session, engine, id string, selection Selection) (Session, bo
 	if len(matches) > 1 && selection.Home != "" {
 		var byHome []Session
 		for _, s := range matches {
-			if s.Engine == selection.Engine && paths.SameDir(s.Home, selection.Home) {
+			if s.Engine == selection.Engine && providers.SameSessionDir(s.Home, selection.Home) {
 				byHome = append(byHome, s)
 			}
 		}

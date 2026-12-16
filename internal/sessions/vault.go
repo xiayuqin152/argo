@@ -324,36 +324,43 @@ func LocalRecord(s Session) (string, error) {
 	if !recordOf(s.Engine, s.Home, s.Transcript) || !safeID(s.ID) {
 		return "", ErrUnownedRecord
 	}
-	home, err := filepath.EvalSymlinks(s.Home)
+	p, st, err := localRecordPath(s.Home, s.Transcript)
 	if err != nil {
 		return "", err
-	}
-	rel, err := filepath.Rel(s.Home, s.Transcript)
-	if err != nil {
-		return "", err
-	}
-	p := home
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		p = filepath.Join(p, part)
-		st, err := os.Lstat(p)
-		if err != nil {
-			return "", err
-		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			return "", ErrUnownedRecord
-		}
-	}
-	st, err := os.Stat(p)
-	if err != nil {
-		return "", err
-	}
-	if !st.Mode().IsRegular() {
-		return "", ErrUnownedRecord
 	}
 	if stat, ok := st.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
 		return "", ErrUnownedRecord
 	}
 	return p, nil
+}
+
+// A regular file can be read through a hard link. Only LocalRecord needs
+// exclusive ownership of its inode.
+func localRecordPath(nativeHome, transcript string) (string, os.FileInfo, error) {
+	home, err := filepath.EvalSymlinks(nativeHome)
+	if err != nil {
+		return "", nil, err
+	}
+	rel, err := filepath.Rel(nativeHome, transcript)
+	if err != nil {
+		return "", nil, err
+	}
+	p := home
+	var st os.FileInfo
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		p = filepath.Join(p, part)
+		st, err = os.Lstat(p)
+		if err != nil {
+			return "", nil, err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return "", nil, ErrUnownedRecord
+		}
+	}
+	if !st.Mode().IsRegular() {
+		return "", nil, ErrUnownedRecord
+	}
+	return p, st, nil
 }
 
 // RecordFingerprint binds a cleanup plan to one exact file version.

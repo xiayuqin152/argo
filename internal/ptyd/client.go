@@ -798,6 +798,13 @@ func (c *Client) InputOriginContext(ctx context.Context, id string, data []byte,
 	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, User: &user}, check)
 }
 
+// InputDeliveryContext sends an automatic Argo delivery to an unmanaged CLI.
+// It may activate a shared viewer without marking the input as human.
+func (c *Client) InputDeliveryContext(ctx context.Context, id string, data []byte) (bool, error) {
+	user := false
+	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, User: &user, Delivery: true}, nil)
+}
+
 // ErrAgentInputUnsupported is an older daemon's explicit refusal of guarded input.
 var ErrAgentInputUnsupported = errors.New("终端服务版本旧，自动投递暂停；可手动在终端输入，终端服务下次重启后生效")
 

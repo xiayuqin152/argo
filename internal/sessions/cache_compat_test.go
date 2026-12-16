@@ -364,6 +364,14 @@ func TestV11CacheWithoutIdentityRebuildsCodexMixedUserBlocks(t *testing.T) {
 }
 
 func TestV12CacheRebuildsClaudeLaunchCWDOnly(t *testing.T) {
+	testClaudeCacheUpgrade(t, 12)
+}
+
+func TestV13CacheRebuildsClaudePromptCountOnly(t *testing.T) {
+	testClaudeCacheUpgrade(t, 13)
+}
+
+func testClaudeCacheUpgrade(t *testing.T, version int) {
 	ix, home, cache := newIndex(t)
 	claude := filepath.Join(home, ".claude", "projects", "-start", "one.jsonl")
 	codex := filepath.Join(home, ".codex", "sessions", "2026", "12", "10", "rollout-two.jsonl")
@@ -385,7 +393,8 @@ func TestV12CacheRebuildsClaudeLaunchCWDOnly(t *testing.T) {
 	if err := json.Unmarshal(data, &old); err != nil || old.Files[claude] == nil || old.Files[codex] == nil {
 		t.Fatalf("missing indexed files: %v", err)
 	}
-	old.Version, old.Files[claude].CWD = 12, "/after"
+	old.Version = version
+	old.Files[claude].CWD, old.Files[claude].Messages = "/after", 3
 	data, err = json.Marshal(old)
 	if err != nil {
 		t.Fatal(err)
@@ -401,8 +410,8 @@ func TestV12CacheRebuildsClaudeLaunchCWDOnly(t *testing.T) {
 	for range 2 {
 		fresh := New(Options{CacheDir: cache})
 		list, err := fresh.List(t.Context(), "")
-		if err != nil || len(list) != 2 || list[0].CWD != "/start" || list[1].CWD != "/start" {
-			t.Fatalf("launch directories = %+v, %v", list, err)
+		if err != nil || len(list) != 2 || list[0].CWD != "/start" || list[1].CWD != "/start" || list[0].Messages != 1 || list[1].Messages != 1 {
+			t.Fatalf("upgraded sessions = %+v, %v", list, err)
 		}
 		if len(reads) != 1 || reads[0] != claude {
 			t.Fatalf("upgrade reads %v, want one Claude rebuild", reads)

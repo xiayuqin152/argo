@@ -792,8 +792,13 @@ func TestClaudeTitleOnlyAppendPreservesUpdatedOrder(t *testing.T) {
 		t.Fatalf("initial vault order/updated: %+v", snap)
 	}
 
-	// Append title-only custom-title record (advances filesystem mtime to now).
-	appendFile(t, oldPath, `{"type":"custom-title","sessionId":"`+oldID+`","customTitle":"旧会话改名"}`+"\n")
+	// Neither an incomplete append nor the completed rename is a new turn.
+	appendFile(t, oldPath, `{"type":"custom-title","sessionId":"`+oldID+`","timestamp":"2026-11-30T10:00:00Z",`)
+	ix.SyncNativeTitle(ctx, "claude", claudeHome, oldID, oldPath)
+	if snap, _ := ix.Snapshot(); len(snap) != 2 || snap[1].ID != oldID || !snap[1].Updated.Equal(tOld) {
+		t.Fatalf("partial rename reordered vault: %+v", snap)
+	}
+	appendFile(t, oldPath, `"customTitle":"旧会话改名"}`+"\n")
 	ix.SyncNativeTitle(ctx, "claude", claudeHome, oldID, oldPath)
 
 	snap, _ = ix.Snapshot()
