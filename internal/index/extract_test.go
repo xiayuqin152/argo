@@ -305,6 +305,36 @@ func TestExtractOtherRules(t *testing.T) {
 	})
 }
 
+func TestExtractGoFieldPathLimit(t *testing.T) {
+	// Both Root and .子 take four bytes, so a prefix hits the limit exactly.
+	const limit = (MaxQueryBytes - len("Root")) / len(".子")
+	// Root.<tail> exceeds the limit by one byte. Keep the field itself.
+	tail := strings.Repeat("T", MaxQueryBytes-len("Root"))
+	for _, depth := range []int{0, 3, 512} {
+		src := "package p\ntype Root struct { " + strings.Repeat("子 struct { ", depth) +
+			"Value int" + strings.Repeat(" }", depth) + "; " + tail + " struct { Hidden int } }"
+		syms := Extract("root.go", []byte(src))
+		if got, want := len(syms), depth+4; got != want {
+			t.Fatalf("depth %d: got %d symbols, want %d", depth, got, want)
+		}
+		if syms[depth+1].Name != "Value" || syms[depth+2].Name != tail || syms[depth+3].Name != "Hidden" {
+			t.Fatalf("depth %d: lost an inner or sibling field", depth)
+		}
+		for _, s := range syms {
+			if len(s.Container) > MaxQueryBytes {
+				t.Fatalf("path too long: %q", s.Container)
+			}
+		}
+		level := min(depth, limit)
+		if s := syms[level+1]; s.Container != "Root"+strings.Repeat(".子", level) {
+			t.Errorf("unexpected path within limit: %q", s.Container)
+		}
+		if s := syms[depth+3]; s.Container != "…."+tail {
+			t.Errorf("unexpected elided path: %q", s.Container)
+		}
+	}
+}
+
 func TestExtractUnicodeDeclarations(t *testing.T) {
 	for _, tc := range []struct{ path, src, want string }{
 		{"x.py", "\ufeffclass 计算:\r\n  \"\"\"doc\r\n\"\"\"\r\n  数量: int\r\n  async def calc总数(self): pass\r\ndef e\u0301(): pass\r\nelse: skip()\n",

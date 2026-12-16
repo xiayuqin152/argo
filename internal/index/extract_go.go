@@ -96,6 +96,19 @@ func goTypeSpec(e *emitter, s *ast.TypeSpec, off func(token.Pos) int) {
 	}
 }
 
+// The index keeps one path per level. Bound the display path without
+// dropping deep fields from name lookup or inventing an exact parent.
+func fieldPath(parent, name string) string {
+	if len(parent)+1+len(name) <= MaxQueryBytes {
+		return parent + "." + name
+	}
+	const omitted = "…"
+	if len(omitted)+1+len(name) > MaxQueryBytes {
+		return omitted
+	}
+	return omitted + "." + name
+}
+
 func goStructFields(e *emitter, container string, t *ast.StructType, off func(token.Pos) int) {
 	if t.Fields == nil {
 		return
@@ -110,7 +123,7 @@ func goStructFields(e *emitter, container string, t *ast.StructType, off func(to
 		// A, B struct{...} has no unique path for its inner fields.
 		if len(field.Names) == 1 && field.Names[0].Name != "_" {
 			if nested := goFieldStruct(field.Type); nested != nil {
-				goStructFields(e, container+"."+field.Names[0].Name, nested, off)
+				goStructFields(e, fieldPath(container, field.Names[0].Name), nested, off)
 			}
 		}
 	}
