@@ -16,7 +16,7 @@ await rm('dist', { recursive: true, force: true });
 await mkdir('dist');
 const generated = Object.fromEntries(Object.keys(outputs).map(name => [name, 'parser:' + name]));
 const { metafile } = await build({
-  entryPoints: { editor: 'entry.js', extra: 'extra.js', ...generated },
+  absWorkingDir: process.cwd(), entryPoints: { editor: 'entry.js', extra: 'extra.js', ...generated },
   format: 'esm', target: 'es2022', platform: 'browser', bundle: true, splitting: true,
   outdir: 'dist', outExtension: { '.js': '.mjs' }, chunkNames: 'shared-[hash]',
   minify: true, legalComments: 'none', metafile: true,
