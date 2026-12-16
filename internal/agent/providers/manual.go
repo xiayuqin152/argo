@@ -1277,7 +1277,6 @@ var (
 	manualMarkerSessionMeta        = []byte(`"session_meta"`)
 	manualMarkerLocalCommandStdout = []byte(`local-command-stdout`)
 	manualMarkerEffort             = []byte(`"effort"`)
-	manualMarkerReasoningEffort    = []byte(`"reasoning_effort"`)
 )
 
 // manualScanLinesReverse visits non-empty trimmed lines from last to first.
@@ -1617,69 +1616,55 @@ func ClaudeTailTitle(path string) string { return manualClaudeTitle(path) }
 type manualUsageState struct {
 	usage         model.Usage
 	hasUsage      bool
-	total         codexTokens
+	balances      manualCodexBalances
 	contextBytes  int64 // distance back to the latest accounting record
 	effort        string
 	modelDeclared bool // an explicit selection takes precedence over token_count.info
 }
 
 type manualUsagePatch struct {
-	hasModel                bool
-	model                   string
-	hasEffort               bool
-	effort                  string
-	hasContext              bool
-	context                 int
-	contextBytes            int64
-	timestamp               string
-	source                  string
-	hasWindow               bool
-	window                  int
-	hasTotal, totalComplete bool
-	total                   codexTokens
-	pending                 codexTokens
+	hasModel     bool
+	model        string
+	hasEffort    bool
+	effort       string
+	hasContext   bool
+	context      int
+	contextBytes int64
+	timestamp    string
+	source       string
+	hasWindow    bool
+	window       int
+	balances     manualCodexBalances
 }
 
-// The forward scan keeps the last measured balance while a new one is
-// incomplete. Only consecutive observations of the same total can merge.
-func (p *manualUsagePatch) advanceTotal(next codexTokens) {
-	prev := p.total
-	if p.pending.Gross > 0 {
-		prev = p.pending
-	}
-	if next.replayOf(prev) {
-		next = next.withReplay(prev)
-	}
-	if !next.hasInput {
-		p.pending = next
-		return
-	}
-	p.total, p.hasTotal, p.pending = next, true, codexTokens{}
+// Keep the balance before the last measured call so repeats can refine
+// that call's split without adding the same last_token_usage twice.
+type manualCodexBalances struct {
+	total, base, pending codexTokens
 }
 
-// The tail is scanned newest first. Stop borrowing missing fields at
-// the first different balance, including across incremental reads.
-func (p *manualUsagePatch) includeTotal(older codexTokens) {
-	switch {
-	case !p.hasTotal:
-		if p.pending.replayOf(older) {
-			older = p.pending.withReplay(older)
-			p.pending = codexTokens{}
-		}
-		if !older.hasInput {
-			if p.pending.Gross == 0 {
-				p.pending = older
-			}
-			return
-		}
-		p.total, p.hasTotal = older, true
-	case p.total.replayOf(older):
-		p.total = p.total.withReplay(older)
-	default:
-		p.totalComplete = true
+func (b *manualCodexBalances) advance(total, last codexTokens) {
+	if !total.hasInput && total.Gross == 0 {
 		return
 	}
-	p.totalComplete = p.total.Cached && p.total.Written && p.total.hasOutput
+	base, prev := b.total, b.pending
+	if b.pending.Gross == 0 && total.replayOf(b.total) {
+		base, prev = b.base, b.total
+		total = total.withAmounts(prev)
+	}
+	total, matched := total.withLast(base, last)
+	if total.replayOf(prev) {
+		total = total.withReplay(prev)
+	}
+	if !total.hasInput {
+		b.pending = total
+		return
+	}
+	// A bounded tail can carry an older split only across a known gain.
+	if matched {
+		total = total.withCache(base).normalized()
+	}
+	b.base, b.total, b.pending = base, total, codexTokens{}
 }
 
 type manualClaudeUsageRecord struct {
@@ -1746,19 +1731,18 @@ func manualCodexUsageRelevant(line []byte) bool {
 		bytes.Contains(line, manualMarkerThreadSetting) || bytes.Contains(line, manualMarkerSessionMeta)
 }
 
-// The incremental scan overwrites fields in time order. A reverse scan
-// fills gaps only. Return whether this record supplied the current context.
-func (p *manualUsagePatch) readCodex(line []byte, forward bool) (contextUpdated bool) {
+// readCodex reports whether this record supplied the current context.
+func (p *manualUsagePatch) readCodex(line []byte) (contextUpdated bool) {
 	var rec manualCodexUsageRecord
 	if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
 		return false
 	}
 	if rec.Type != "event_msg" || rec.Payload.Type != "token_count" {
 		name, effort := rec.selection()
-		if name != "" && (forward || !p.hasModel) {
+		if name != "" {
 			p.hasModel, p.model = true, name
 		}
-		if effort != "" && (forward || !p.hasEffort) {
+		if effort != "" {
 			p.hasEffort, p.effort = true, effort
 		}
 		return false
@@ -1767,45 +1751,47 @@ func (p *manualUsagePatch) readCodex(line []byte, forward bool) (contextUpdated 
 	if info == nil {
 		return false
 	}
-	if (forward || !p.hasContext) && info.LastTokenUsage != nil && info.LastTokenUsage.Total != "" {
+	if info.LastTokenUsage != nil && info.LastTokenUsage.Total != "" {
 		p.hasContext, p.context = true, int(numberCount(info.LastTokenUsage.Total))
 		p.timestamp, p.source = rec.Timestamp, "codex"
 		contextUpdated = true
 	}
-	if (forward || !p.hasWindow) && info.ModelContextWindow != nil {
+	if info.ModelContextWindow != nil {
 		p.hasWindow, p.window = true, int(*info.ModelContextWindow)
 	}
-	// info.model is only a fallback; a declaration wins in either direction.
-	if !p.hasModel && (forward || p.model == "") {
+	// info.model is only a fallback; a declaration wins.
+	if !p.hasModel {
 		if name := info.name(); name != "" {
 			p.model = name
 		}
 	}
-	if !forward && p.totalComplete {
-		return contextUpdated
-	}
-	// A tail has no preceding balance, so the last call can fill in
-	// missing fields only when it accounts for the entire total.
-	ct := info.TotalTokenUsage.tokens().withLast(codexTokens{}, info.LastTokenUsage.tokens())
-	if !ct.hasInput && ct.Gross == 0 {
-		return contextUpdated
-	}
-	if forward {
-		p.advanceTotal(ct)
-	} else {
-		p.includeTotal(ct)
-	}
+	p.balances.advance(info.TotalTokenUsage.tokens(), info.LastTokenUsage.tokens())
 	return contextUpdated
 }
 
-func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
-	var patch manualUsagePatch
-	manualScanLinesReverse(b, func(line []byte, start int) bool {
-		if !patch.hasContext {
-			patch.contextBytes = int64(len(b) - start)
+func (s *manualUsageState) applyRecords(engine string, b []byte) {
+	patch := manualUsagePatch{balances: s.balances}
+	patch.readRecords(engine, b)
+	s.applyUsagePatch(patch)
+}
+
+func (patch *manualUsagePatch) readRecords(engine string, b []byte) {
+	switch engine {
+	case "codex":
+		// The bounded tail needs the same preceding balance as the
+		// metadata scanner. Process both in transcript order.
+		remaining := len(b)
+		for line := range bytes.Lines(b) {
+			if manualCodexUsageRelevant(line) && patch.readCodex(line) {
+				patch.contextBytes = int64(remaining)
+			}
+			remaining -= len(line)
 		}
-		switch engine {
-		case "claude":
+	case "claude":
+		manualScanLinesReverse(b, func(line []byte, start int) bool {
+			if !patch.hasContext {
+				patch.contextBytes = int64(len(b) - start)
+			}
 			needUsage := !(patch.hasModel && patch.hasContext)
 			hasAssistant := bytes.Contains(line, manualMarkerAssistant) && bytes.Contains(line, manualMarkerMessage) && (needUsage || (!patch.hasEffort && bytes.Contains(line, manualMarkerEffort)))
 			hasLocalCmd := !patch.hasEffort && bytes.Contains(line, manualMarkerLocalCommandStdout)
@@ -1855,25 +1841,8 @@ func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
 				}
 			}
 			return !(patch.hasModel && patch.hasContext && patch.hasEffort)
-		case "codex":
-			needUsage := !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.totalComplete)
-			if !needUsage {
-				if patch.hasEffort {
-					return false
-				}
-				if (!bytes.Contains(line, manualMarkerTurnContext) && !bytes.Contains(line, manualMarkerThreadSetting)) ||
-					(!bytes.Contains(line, manualMarkerEffort) && !bytes.Contains(line, manualMarkerReasoningEffort)) {
-					return true
-				}
-			} else if !manualCodexUsageRelevant(line) {
-				return true
-			}
-			patch.readCodex(line, false)
-			return !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.totalComplete && patch.hasEffort)
-		}
-		return false
-	})
-	return patch
+		})
+	}
 }
 
 func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
@@ -1897,16 +1866,10 @@ func (s *manualUsageState) applyUsagePatch(p manualUsagePatch) {
 	if p.hasWindow {
 		u.Window = p.window
 	}
-	if !p.totalComplete && (p.hasTotal || p.pending.Gross > 0) && s.total.Gross > 0 {
-		p.includeTotal(s.total)
-	}
-	if p.hasTotal {
-		s.total = p.total
-		u.Telemetry = s.total.telemetry(-1)
-		u.Cache = s.total.cache(-1, -1)
-	}
-	if p.pending.Gross > 0 {
-		s.total = p.pending
+	s.balances = p.balances
+	if t := s.balances.total; t.hasInput {
+		u.Telemetry = t.telemetry(-1)
+		u.Cache = t.cache(-1, -1)
 	}
 }
 
@@ -1921,7 +1884,7 @@ func usageFromRecords(engine string, b []byte) (model.Usage, bool) {
 
 func usageAndEffortFromRecords(engine string, b []byte) manualUsageState {
 	s := manualUsageState{usage: model.Usage{Compactions: -1}}
-	s.applyUsagePatch(manualUsagePatchFromRecords(engine, b))
+	s.applyRecords(engine, b)
 	return s
 }
 
@@ -1984,7 +1947,9 @@ func (r *manualTitleReader) read() (string, bool, manualMetadata, error) {
 			if !acceptMeterImage(line, end) {
 				return false
 			}
-			if p := manualUsagePatchFromRecords("claude", line); p.hasContext {
+			var p manualUsagePatch
+			p.readRecords("claude", line)
+			if p.hasContext {
 				r.meta.patch, r.meta.imageEnd = p, end
 			}
 			return true
@@ -2059,7 +2024,7 @@ func (e *manualFileEntry) readUsageTail(engine string, f *os.File, meta manualMe
 		if e.hasUsage {
 			e.contextBytes += int64(len(delta))
 		}
-		e.applyUsagePatch(manualUsagePatchFromRecords(engine, delta))
+		e.applyRecords(engine, delta)
 		return nil
 	}
 

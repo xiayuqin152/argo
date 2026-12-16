@@ -174,7 +174,7 @@ type codexFile struct {
 	promptTurn    string
 	jsonl         jsonlFile
 	seen          map[string]bool
-	startOrdinal  float64
+	startOrdinal  codexHistoryStart
 	metadataSeen  bool
 	turn          string
 	answerTurn    string
@@ -389,14 +389,14 @@ func (t codexTokens) withReplay(older codexTokens) codexTokens {
 
 // Only a call accounting for the entire increase can fill missing fields
 // on the cumulative report. A cache-only split must wait for its input.
-func (t codexTokens) withLast(base, last codexTokens) codexTokens {
+func (t codexTokens) withLast(base, last codexTokens) (codexTokens, bool) {
 	gain := t.Gross - base.Gross
 	if gain <= 0 || gain != last.Gross && gain != last.Input+last.Output {
-		return t
+		return t, false
 	}
 	if t.hasInput && last.hasInput && t.Input-base.Input != last.Input ||
 		t.hasOutput && last.hasOutput && t.Output-base.Output != last.Output {
-		return t
+		return t, false
 	}
 	if !last.hasInput && t.hasInput {
 		last.Input = max(0, t.Input-base.Input)
@@ -406,7 +406,7 @@ func (t codexTokens) withLast(base, last codexTokens) codexTokens {
 	last.Output += base.Output
 	last.Read += base.Read
 	last.Write += base.Write
-	return t.withReplay(last)
+	return t.withReplay(last), true
 }
 
 func (s *codexSpend) observe(u *model.Usage, total, last codexTokens, infoModel string) {
@@ -424,7 +424,7 @@ func (s *codexSpend) observe(u *model.Usage, total, last codexTokens, infoModel 
 			miss = s.lastMiss
 		}
 	}
-	total = total.withLast(base, last)
+	total, _ = total.withLast(base, last)
 	if !replay {
 		if s.pending && total.replayOf(s.pendingTotal) {
 			name = s.pendingModel // detail can arrive after a picker change
@@ -1185,6 +1185,7 @@ type codexThreadSpawnWire struct {
 }
 
 type codexSessionMetaWire struct {
+	codexModelFields
 	ID                          string               `json:"id"`
 	CWD                         string               `json:"cwd"`
 	ForkedFromID                string               `json:"forked_from_id"`
@@ -1194,6 +1195,21 @@ type codexSessionMetaWire struct {
 	Source                      codexRawJSON         `json:"source"`
 	Spawn                       codexThreadSpawnWire `json:"-"`
 	HasSpawn                    bool                 `json:"-"`
+}
+
+// A positive lower bound excludes copied parent activity, including
+// records without an ordinal (decoded as zero). The bound itself is local.
+type codexHistoryStart float64
+
+func (start codexHistoryStart) inherited(ordinal float64) bool {
+	return start > 0 && ordinal < float64(start)
+}
+
+func (m *codexSessionMetaWire) historyStart() codexHistoryStart {
+	if m.SubagentHistoryStartOrdinal == nil {
+		return 0
+	}
+	return codexHistoryStart(*m.SubagentHistoryStartOrdinal)
 }
 
 func (m *codexSessionMetaWire) decodeSource() error {
@@ -1230,11 +1246,12 @@ func (m *codexSessionMetaWire) decodeSource() error {
 
 func codexSessionMetaFromObject(p object) codexSessionMetaWire {
 	meta := codexSessionMetaWire{
-		ID:             str(p["id"]),
-		CWD:            str(p["cwd"]),
-		ForkedFromID:   str(p["forked_from_id"]),
-		ParentThreadID: str(p["parent_thread_id"]),
-		AgentPath:      str(p["agent_path"]),
+		codexModelFields: codexModelFields{Model: codexModelOf(p)},
+		ID:               str(p["id"]),
+		CWD:              str(p["cwd"]),
+		ForkedFromID:     str(p["forked_from_id"]),
+		ParentThreadID:   str(p["parent_thread_id"]),
+		AgentPath:        str(p["agent_path"]),
 	}
 	if start, ok := p["subagent_history_start_ordinal"].(float64); ok {
 		meta.SubagentHistoryStartOrdinal = &start
@@ -1706,7 +1723,7 @@ type codexMetadata struct {
 type codexWireRecord struct {
 	Type      string        `json:"type"`
 	Timestamp string        `json:"timestamp"`
-	Ordinal   *float64      `json:"ordinal"`
+	Ordinal   float64       `json:"ordinal"`
 	Payload   codexRawJSON  `json:"payload"`
 	Metadata  codexMetadata `json:"metadata"`
 }
@@ -2354,11 +2371,7 @@ func newCodexFile(path, id string) (*codexFile, error) {
 	if meta.ID != id {
 		return nil, fmt.Errorf("记录所属线程与该 Agent 不符")
 	}
-	var start float64
-	if meta.SubagentHistoryStartOrdinal != nil {
-		start = *meta.SubagentHistoryStartOrdinal
-	}
-	return &codexFile{jsonl: jsonlFile{path: path, trim: trimCodexCommand}, seen: map[string]bool{}, startOrdinal: start}, nil
+	return &codexFile{jsonl: jsonlFile{path: path, trim: trimCodexCommand}, seen: map[string]bool{}, startOrdinal: meta.historyStart()}, nil
 }
 
 // codexApplyWire is the typed fast path for codexCollector.parse. Every
@@ -2496,10 +2509,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 
 	// Apply startOrdinal and rootAfter cuts before decoding Payload; on cut
 	// records only inspect response_item user messages carrying AGENTS.md rules.
-	cut := false
-	if f.startOrdinal > 0 && (env.Ordinal == nil || *env.Ordinal < f.startOrdinal) {
-		cut = true
-	}
+	cut := f.startOrdinal.inherited(env.Ordinal)
 	if !cut && id == c.rootID && !c.rootAfter.IsZero() && (at.IsZero() || at.Before(c.rootAfter)) {
 		cut = true
 	}
@@ -3177,11 +3187,9 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			f.rules = r
 		}
 	}
-	if f.startOrdinal > 0 {
-		ordinal, ok := o["ordinal"].(float64)
-		if !ok || ordinal < f.startOrdinal {
-			return
-		}
+	ordinal, _ := o["ordinal"].(float64)
+	if f.startOrdinal.inherited(ordinal) {
+		return
 	}
 	if id == c.rootID && !c.rootAfter.IsZero() && (at.IsZero() || at.Before(c.rootAfter)) {
 		return

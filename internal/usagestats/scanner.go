@@ -1488,9 +1488,8 @@ func (s *Service) homes() ([]Home, []UncoveredProfile, []string) {
 	return discoverHomes()
 }
 
-// loadCache reads the index cut in zone loc (named tz). An index cut in a
-// zone with other offsets, or written by another scanner version, is dropped
-// whole so the next scan rebuilds both accounting and upstream errors.
+// loadCache reads the index cut in zone loc (named tz). Incompatible day
+// boundaries or scanner versions require a rebuild.
 func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
@@ -1511,7 +1510,7 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 	if json.Unmarshal(b, &c) != nil || c.Files == nil {
 		return map[string]*fileState{}
 	}
-	if c.Version != cacheVersion {
+	if c.Version != cacheVersion && c.Version != 7 {
 		return map[string]*fileState{}
 	}
 	if c.TZ != tz {
@@ -1527,7 +1526,8 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 		}
 	}
 	for path, st := range c.Files {
-		if st == nil {
+		// The v7 aggregates cannot identify which Codex calls were affected.
+		if st == nil || c.Version == 7 && st.Engine == "codex" {
 			delete(c.Files, path)
 			continue
 		}

@@ -173,6 +173,37 @@ func TestManualUsageCodexSparseReplay(t *testing.T) {
 	}
 }
 
+func TestManualUsageCodexSparseGrowth(t *testing.T) {
+	first := object{"input_tokens": 10, "output_tokens": 7, "cached_input_tokens": 5, "cache_write_input_tokens": 2, "total_tokens": 17}
+	second := object{"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 4, "cache_write_input_tokens": 1, "total_tokens": 12}
+	sum := object{"input_tokens": 20, "output_tokens": 9, "total_tokens": 29}
+	records := encoded(t, codexCount(first, first))
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	mustWrite(t, path, records)
+	manualUsage("codex", path)
+	check := func(delta string, want model.TelemetryUsage) {
+		t.Helper()
+		appendRaw(t, path, delta)
+		records += delta
+		warm, _ := manualUsage("codex", path)
+		cold, _ := usageFromRecords("codex", []byte(records))
+		for source, u := range map[string]model.Usage{"metadata": warm, "cold tail": cold} {
+			if u.Telemetry == nil || *u.Telemetry != want || u.Cache == nil || u.Cache.HitRatio != want.CacheHitRate {
+				t.Errorf("%s: telemetry=%+v cache=%+v, want %+v", source, u.Telemetry, u.Cache, want)
+			}
+		}
+	}
+	// Only the second call covers the increase. A replay cannot add it twice.
+	check(encoded(t, codexCount(second, sum), codexCount(second, sum)),
+		model.TelemetryUsage{Requests: -1, InputTokens: 8, OutputTokens: 9, CacheReadTokens: 9, CacheCreationTokens: 3, CacheHitRate: 0.45})
+	// Zero corrects just this call's read. Its omitted write stays put.
+	check(encoded(t, codexCount(object{"total_tokens": 12, "cached_input_tokens": 0}, sum)),
+		model.TelemetryUsage{Requests: -1, InputTokens: 12, OutputTokens: 9, CacheReadTokens: 5, CacheCreationTokens: 3, CacheHitRate: 0.25})
+	// Exact growth without a new split keeps the observed cache ratio.
+	check(encoded(t, codexCount(object{"input_tokens": 1}, object{"input_tokens": 21, "output_tokens": 9})),
+		model.TelemetryUsage{Requests: -1, InputTokens: 13, OutputTokens: 9, CacheReadTokens: 5, CacheCreationTokens: 3, CacheHitRate: 5.0 / 21})
+}
+
 func TestCodexCacheFieldsAcrossReplays(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout.jsonl")
 	start := native("session_meta", object{"id": "root", "model": "A"}, 0)
@@ -222,7 +253,7 @@ func TestCodexCacheFieldsAcrossReplays(t *testing.T) {
 			t.Fatalf("step %d: manual usage=%v, read=%v", i, ok, err)
 		}
 		cold, _ := usageFromRecords("codex", data)
-		for source, u := range map[string]model.Usage{"wire": wire.Usage, "generic": generic.Usage, "forward": warm, "reverse": cold} {
+		for source, u := range map[string]model.Usage{"wire": wire.Usage, "generic": generic.Usage, "metadata": warm, "tail": cold} {
 			if step.read < 0 {
 				if u.Telemetry != nil || u.Cache != nil || len(u.ByModel) != 0 {
 					t.Fatalf("%s step %d: unmeasured input billed: %+v", source, i, u)

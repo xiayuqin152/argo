@@ -99,7 +99,7 @@ func (s *CompactionScanner) readMetadata() (manualMetadata, error) {
 				s.count++
 				return nil
 			}
-			if s.usage.readCodex(line, true) {
+			if s.usage.readCodex(line) {
 				s.contextStart = start
 			}
 		case "claude":
@@ -123,7 +123,8 @@ func (s *CompactionScanner) readMetadata() (manualMetadata, error) {
 	p.contextBytes = meta.Offset - s.contextStart
 	if p.hasContext && p.contextBytes > manualWideTailBytes {
 		// Old accounting ages out. Only explicit settings remain.
-		p.hasContext, p.hasWindow, p.hasTotal = false, false, false
+		p.hasContext, p.hasWindow = false, false
+		p.balances = manualCodexBalances{}
 		if !p.hasModel {
 			p.model = ""
 		}

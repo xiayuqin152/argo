@@ -79,8 +79,8 @@ type ClaudeMessage struct {
 	CacheWrite int64     `json:"w,omitempty"`
 }
 
-// CodexTotal keeps the last call per transcript. Only Total is cumulative:
-// the other counters and attribution describe what was billed for this call.
+// CodexTotal keeps the last call per transcript. Only Total is cumulative.
+// A cache split can establish the call's attribution before its first charge.
 type CodexTotal struct {
 	Total int64     `json:"t"`
 	At    time.Time `json:"at"`
@@ -99,15 +99,14 @@ var ErrNativeUsageReset = errTruncated
 // same JSONL reader and record shapes as the live Agent parsers; it never
 // writes or repairs a native file.
 type UsageScanner struct {
+	meterAttribution
 	engine string
 	file   jsonlFile
 	// seen holds the counters reported per Claude message key in this read
 	// (plus a resumed one); last is the most recent key.
-	seen  map[uint64]*ClaudeMessage
-	last  *ClaudeMessage
-	model string
-	cwd   string
-	// The latest Codex charge, including one resumed across incremental reads.
+	seen map[uint64]*ClaudeMessage
+	last *ClaudeMessage
+	// The latest Codex call can still be waiting for its input.
 	snapshot CodexTotal
 	hasTotal bool
 	upstream []NativeUpstreamError
@@ -118,11 +117,10 @@ type UsageScanner struct {
 // across an incremental read.
 func NewUsageScanner(engine, path string, offset int64, model, cwd string) *UsageScanner {
 	return &UsageScanner{
-		engine: engine,
-		file:   newMeterFile(engine, path, offset),
-		seen:   map[uint64]*ClaudeMessage{},
-		model:  model,
-		cwd:    cwd,
+		engine:           engine,
+		file:             newMeterFile(engine, path, offset),
+		seen:             map[uint64]*ClaudeMessage{},
+		meterAttribution: newMeterAttribution(engine, path, offset, model, cwd),
 	}
 }
 
@@ -512,7 +510,51 @@ func (u UsageCounters) MergeCodex(v UsageCounters) UsageCounters {
 type codexModelContext struct {
 	Type string `json:"type"`
 	codexModelFields
-	ThreadSettings codexModelFields `json:"thread_settings"`
+	CWD            string            `json:"cwd"`
+	ThreadSettings codexModelFields  `json:"thread_settings"`
+	HistoryStart   codexHistoryStart `json:"subagent_history_start_ordinal"`
+}
+
+type meterAttribution struct {
+	model, cwd   string
+	startOrdinal codexHistoryStart
+}
+
+// A restored statistics cursor and a live backfill can both start past
+// session_meta. Backfill may start at a copied model selection, leaving
+// the child's header as its only local context until the next turn.
+func newMeterAttribution(engine, path string, offset int64, model, cwd string) meterAttribution {
+	a := meterAttribution{model: model, cwd: cwd}
+	if engine != "codex" || offset == 0 {
+		return a
+	}
+	meta, err := readCodexMetaWire(path)
+	if err != nil {
+		return a // Headerless transcripts also carry usage.
+	}
+	a.startOrdinal = meta.historyStart()
+	if a.startOrdinal > 0 {
+		a.model = firstString(model, meta.name())
+		a.cwd = firstString(cwd, meta.CWD)
+	}
+	return a
+}
+
+// Only the rollout's own first header defines its cutoff. Inherited
+// settings must not change the model or directory for local calls.
+func (a *meterAttribution) acceptCodex(start int64, kind string, ordinal float64, p *codexModelContext) bool {
+	if start == 0 && kind == "session_meta" {
+		a.startOrdinal = p.HistoryStart
+	} else if a.startOrdinal.inherited(ordinal) {
+		return false
+	}
+	if name := p.declaredModel(kind); name != "" {
+		a.model = name
+	}
+	if (kind == "session_meta" || kind == "turn_context") && p.CWD != "" {
+		a.cwd = p.CWD
+	}
+	return true
 }
 
 func (p *codexModelContext) declaredModel(kind string) string {
@@ -528,11 +570,11 @@ func (p *codexModelContext) declaredModel(kind string) string {
 }
 
 type codexUsageLine struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
+	Type      string  `json:"type"`
+	Ordinal   float64 `json:"ordinal"`
+	Timestamp string  `json:"timestamp"`
 	Payload   *struct {
 		codexModelContext
-		CWD    string          `json:"cwd"`
 		TurnID string          `json:"turn_id"`
 		ID     string          `json:"id"`
 		Error  codexRawJSON    `json:"error"`
@@ -549,15 +591,10 @@ func (s *UsageScanner) codex(line []byte, out *[]NativeUsage) error {
 		return nil
 	}
 	p := r.Payload
-	if name := p.declaredModel(r.Type); name != "" {
-		s.model = name
+	if !s.acceptCodex(s.file.recordStart, r.Type, r.Ordinal, &p.codexModelContext) {
+		return nil
 	}
-	switch r.Type {
-	case "session_meta", "turn_context":
-		if p.CWD != "" {
-			s.cwd = p.CWD
-		}
-	case "event_msg":
+	if r.Type == "event_msg" {
 		if p.Type == "task_complete" {
 			var detail object
 			if len(p.Error) > 0 {
@@ -580,30 +617,29 @@ func (s *UsageScanner) codex(line []byte, out *[]NativeUsage) error {
 			return nil
 		}
 		last := p.Info.Last.counters()
+		if last.Quality == UsageUnknown {
+			return nil
+		}
 		total := p.Info.Total.cumulative()
+		var call CodexTotal
 		if s.hasTotal && total == s.snapshot.Total {
-			prev := s.snapshot.UsageCounters
-			next := prev.MergeCodex(last)
-			s.snapshot.UsageCounters = next
-			if next.Input == prev.Input && next.Output == prev.Output && next.CacheRead == prev.CacheRead && next.CacheWrite == prev.CacheWrite {
-				return nil
-			}
-			*out = append(*out, NativeUsage{At: s.snapshot.At, Model: s.snapshot.Model, CWD: s.snapshot.CWD, Delta: true,
-				Input: next.Input - prev.Input, Output: next.Output - prev.Output,
-				CacheRead: next.CacheRead - prev.CacheRead, CacheWrite: next.CacheWrite - prev.CacheWrite})
-			return nil
+			call = s.snapshot
+		} else {
+			call = CodexTotal{Total: total, At: when(r.Timestamp), Model: firstString(s.model, p.Info.name()), CWD: s.cwd}
 		}
-		counts := UsageCounters{}.MergeCodex(last)
-		if counts.Quality == UsageUnknown {
-			return nil
-		}
-		rec := NativeUsage{At: when(r.Timestamp), Model: firstString(s.model, p.Info.name()), CWD: s.cwd,
-			Input: counts.Input, Output: counts.Output, CacheRead: counts.CacheRead, CacheWrite: counts.CacheWrite}
+		prev := call.UsageCounters
+		next := prev.MergeCodex(last)
 		if total > 0 {
-			s.snapshot = CodexTotal{Total: total, At: rec.At, Model: rec.Model, CWD: rec.CWD, UsageCounters: counts}
-			s.hasTotal = true
+			call.UsageCounters = next
+			s.snapshot, s.hasTotal = call, true
 		}
-		*out = append(*out, rec)
+		// Pending cache fields advance the cursor without billing a request.
+		if next.Input == prev.Input && next.Output == prev.Output && next.CacheRead == prev.CacheRead && next.CacheWrite == prev.CacheWrite {
+			return nil
+		}
+		*out = append(*out, NativeUsage{At: call.At, Model: call.Model, CWD: call.CWD, Delta: prev.Quality != UsageUnknown,
+			Input: next.Input - prev.Input, Output: next.Output - prev.Output,
+			CacheRead: next.CacheRead - prev.CacheRead, CacheWrite: next.CacheWrite - prev.CacheWrite})
 	}
 	return nil
 }

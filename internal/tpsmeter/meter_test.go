@@ -816,6 +816,44 @@ func TestCodexRepeatedSnapshotModel(t *testing.T) {
 	}
 }
 
+func TestCodexSubagentHistoryStart(t *testing.T) {
+	count := func(ordinal, output int) line {
+		event := codex(5, "event_msg", line{"type": "token_count", "info": line{
+			"last_token_usage":  line{"input_tokens": 17 - output, "output_tokens": output},
+			"total_token_usage": line{"total_tokens": 17}}})
+		event["ordinal"] = ordinal
+		return event
+	}
+	parent := count(2, 7)
+	root := transcript(t, "root.jsonl", parent)
+	child := transcript(t, "child.jsonl", codex(0, "session_meta", line{
+		"id": "child", "model": "B", "cwd": "/child",
+		"source":                         line{"subagent": line{"thread_spawn": line{"parent_thread_id": "root"}}},
+		"subagent_history_start_ordinal": 10,
+	}))
+	header, err := os.Stat(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := codex(1, "turn_context", line{"model": "A", "cwd": "/parent"})
+	inherited["ordinal"] = 1
+	write(t, child, inherited, parent, codex(5, "token_usage_record", line{"response_id": "inherited", "usage": line{"output_tokens": 9}}),
+		count(10, 5))
+	// A recent-tail backfill may start at the copied turn_context.
+	for _, offset := range []int64{0, header.Size()} {
+		m := NewMeter()
+		feed(t, m, "codex", root, at(10))
+		events, err := providers.NewRateScanner("codex", child, offset).Read()
+		if err != nil || len(events) != 1 || events[0].Output != 5 || events[0].Model != "B" || events[0].CWD != "/child" {
+			t.Fatalf("child at %d: %+v, err=%v", offset, events, err)
+		}
+		m.Apply(child, "codex", "codex", events, at(10))
+		if h := m.History(at(0), at(10), time.Minute, DimNone, nil); h.Stats.Output != 12 || h.Stats.Requests != 2 {
+			t.Fatalf("threads at %d: %+v", offset, h.Stats)
+		}
+	}
+}
+
 func TestCodexCachePair(t *testing.T) {
 	for _, first := range []string{"count", "response"} {
 		t.Run(first, func(t *testing.T) {

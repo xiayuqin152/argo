@@ -19,9 +19,9 @@ import (
 
 const (
 	// cacheVersion invalidates an index written by an incompatible scanner.
-	// Version 6 could skip a full image record yet advance its file cursor.
-	// Rebuild once so unchanged files and subsequent appends include it.
-	cacheVersion = 7
+	// Version 7 lost pending Codex splits and counted inherited calls.
+	// Its Claude entries remain valid.
+	cacheVersion = 8
 	// headBytes bounds the prefix hash used to detect a replaced transcript
 	// without hashing a growing file on every scan.
 	headBytes = 4096

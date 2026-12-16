@@ -67,16 +67,19 @@ type RateEvent struct {
 // live parsers, decodes only the few fields it needs, and never writes or
 // repairs a native file.
 type RateScanner struct {
+	meterAttribution
 	engine string
 	file   jsonlFile
-	model  string
-	cwd    string
 	read   int64
 }
 
 // NewRateScanner starts at offset, which must be the start of a record.
 func NewRateScanner(engine, path string, offset int64) *RateScanner {
-	s := &RateScanner{engine: engine, file: newMeterFile(engine, path, offset)}
+	s := &RateScanner{
+		engine:           engine,
+		file:             newMeterFile(engine, path, offset),
+		meterAttribution: newMeterAttribution(engine, path, offset, "", ""),
+	}
 	s.file.reader = func(_ context.Context, f *os.File) io.Reader {
 		return rateReader{f, &s.read}
 	}
@@ -235,12 +238,12 @@ func (s *RateScanner) claude(line []byte, out *[]RateEvent) error {
 type codexRateLine struct {
 	Timestamp string           `json:"timestamp"`
 	Type      string           `json:"type"`
+	Ordinal   float64          `json:"ordinal"`
 	Payload   codexRatePayload `json:"payload"`
 }
 
 type codexRatePayload struct {
 	codexModelContext
-	CWD        string             `json:"cwd"`
 	TurnID     string             `json:"turn_id"`
 	ResponseID string             `json:"response_id"`
 	TTFT       json.Number        `json:"time_to_first_token_ms"`
@@ -268,11 +271,8 @@ func (s *RateScanner) codex(line []byte, out *[]RateEvent) error {
 		return err
 	}
 	p := &r.Payload
-	if name := p.declaredModel(r.Type); name != "" {
-		s.model = name
-	}
-	if (r.Type == "session_meta" || r.Type == "turn_context") && p.CWD != "" {
-		s.cwd = p.CWD
+	if !s.acceptCodex(s.file.recordStart, r.Type, r.Ordinal, &p.codexModelContext) {
+		return nil
 	}
 	at := when(r.Timestamp)
 	if at.IsZero() {
