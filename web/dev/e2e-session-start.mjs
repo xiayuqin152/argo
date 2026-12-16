@@ -78,7 +78,7 @@ try {
   await until(`!!${input} && document.querySelector('.start-cli option[value="codex"]') != null`, '直接显示输入框');
   await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').click()`);
   await until(`document.activeElement === ${input}`, '工作区入口聚焦当前目录');
-  ok(await ev(`!document.querySelector('.sb-compose').checkVisibility() && document.querySelector('.ws-card[data-active=true] .ws-compose').checkVisibility()`), '新会话只在所属工作区显示');
+  ok(await ev(`!document.querySelector('.sb-compose') && document.querySelector('.ws-card[data-active=true] .ws-compose').checkVisibility()`), '新会话只在所属工作区显示');
   ok(await ev(`document.activeElement === ${input} && ${start}.disabled`), '新会话聚焦输入框，空消息不可提交');
   ok(await ev(`!!document.querySelector('.ws-card[data-active=true] .ws-compose[aria-label$="新会话"] svg') && document.querySelector('.ws-card[data-active=true] .ws-compose').innerText === ''`), '入口只显示图标，保留无障碍名称');
   await ev(`const picker = document.querySelector('.start-cli'); picker.value = 'codex'; picker.dispatchEvent(new Event('change')); ${input}.focus()`);
@@ -90,6 +90,9 @@ try {
   ok(await ev(`document.querySelector('.start-again')?.innerText.includes('Codex') && document.querySelector('.start-again').title.includes(${JSON.stringify(roots.api)})`), '只提供本机最近可用的 CLI，沿用当前目录');
   ok(await ev(`document.querySelector('.start-terminal.primary')?.checkVisibility() && !${input} && __loom.app.settings.workspaceMode === 'terminal'`), '终端模式保留一键启动终端');
   await shot('terminal-mode');
+  await ev(`document.querySelector('.tabbar .workspace-tools').click(); 0`);
+  ok(await ev(`document.querySelector('.menu')?.innerText.includes('工作区文件')`), '终端模式的工作区菜单保留文件入口');
+  await ev(`(async () => (await import('/js/ui.js')).closeMenu('escape'))()`);
   await ev(`document.querySelector('.sb-mode[aria-pressed=false]').click()`);
   ok(await ev(`${input}.value === ${JSON.stringify(goal)} && document.querySelector('.start-cli').value === 'codex'`), '模式切换保留会话草稿和 CLI');
   await ev(`${input}.focus()`);
@@ -232,9 +235,8 @@ try {
       { id: 'cold-runs', name:'验证冷启动', status:'complete', model:'Codex', activity:'基准测试通过' },
       { id: 'resume', name:'检查窗口恢复', status:'active', model:'Codex' },
     ];
-    window.fixtureAgents = __loom.app.agents.bound(testPane.hostID);
     window.fixtureLead = { ...testPane.chat.currentCard(), run, leader:true, members };
-    fixtureAgents.set(run, fixtureLead);
+    __loom.app.agents.bound(testPane.hostID).set(run, fixtureLead);
     __loom.app.agentsByWs.set(testPane.ws, [fixtureLead]);
     testPane.updateAgentInfo();
     window.detailReads = []; window.heldReads = [];
@@ -465,7 +467,26 @@ try {
   await until(`browserEvents.panes.size === 0`, '收起小窗');
   await ev(`browserEvents.onEvent(sampleActivity); 0`);
   ok(await ev(`browserEvents.panes.size === 0 && browserEvents.tabs.some(t => t.id === 'page-a') && !browserMessages.some(m => m.op === 'close')`), '收起不关页，同一会话接下来的操作也不会弹回');
-  await ev(`delete window.webkit; delete window.loomNative.hostID; localStorage.removeItem('loom.layout.owner'); testPane.chat.input.focus(); 0`);
+  const currentBadge = `document.querySelector('.agent-row[aria-selected="true"] .bw-busy')`;
+  await until(`${currentBadge} && !${currentBadge}.checkVisibility() && testPane.head.querySelector('.bw-busy')?.checkVisibility()`, '收起小窗后当前会话只在标题提供浏览器入口');
+  ok(await ev(`(() => {
+    const badge = ${currentBadge}, row = badge.closest('.agent-row');
+    row.setAttribute('aria-selected', 'false');
+    try { return badge.checkVisibility(); } finally { row.setAttribute('aria-selected', 'true'); }
+  })()`), '后台会话仍展示浏览器动作');
+  await ev(`(() => {
+    window.setBrowserAsk = (ask) => {
+      const card = ask ? {...fixtureLead, state:'waiting', stateText:'等待操作', ask:{kind:'browser',tab:'page-a'}} : fixtureLead;
+      __loom.app.agents.bound(testPane.hostID).set(card.run, card);
+      __loom.app.agentsByWs.set(testPane.ws, [card]);
+      testPane.update();
+      browserEvents.onEvent(sampleActivity);
+    };
+    setBrowserAsk(true);
+  })()`);
+  await until(`${currentBadge}?.classList.contains('ask') && ${currentBadge}.checkVisibility()
+    && testPane.head.querySelector('.bw-busy.ask')?.checkVisibility() && !testPane.stateChip.checkVisibility()`, '请求人工接管时侧栏和当前窗格都可操作');
+  await ev(`setBrowserAsk(false); delete window.webkit; delete window.loomNative.hostID; localStorage.removeItem('loom.layout.owner'); testPane.chat.input.focus(); 0`);
   await ev(`(async () => {
     const extra = [
       {type:'message',role:'user',text:'再查一下休眠恢复。'},
@@ -625,6 +646,10 @@ try {
   ok(await ev(checkFooter), '目录靠左，上下文居中，实测速率与首字延迟靠右');
   ok(await ev(`testPane.chat.effortBtn.getAttribute('aria-label') === '推理强度 · 超高'
     && testPane.chat.access.getAttribute('aria-label') === '启动权限 · 完全自主'`), '读屏可读出当前推理强度和权限');
+  ok(await ev(`[...${progress}].every(m => {
+    const a = m.getBoundingClientRect(), b = m.previousElementSibling.getBoundingClientRect();
+    return a.width > 500 && Math.abs(a.y - b.y) < 2 && a.right <= b.left && !m.previousElementSibling.open;
+  })`), '宽屏上每次阶段进展与自己的步骤同行');
   await shot('running');
   await ev(`testPane.chat.renderPerformance(null); 0`);
   ok(await ev(checkFooter + ' && !testPane.chat.metaStats.checkVisibility()'), '没有速度数据时上下文自动靠右');
@@ -632,9 +657,24 @@ try {
   ok(await ev(`(() => {
     const menu = document.querySelector('.menu[aria-label=会话工具]');
     const rows = [...menu.querySelectorAll('[role=menuitem]')];
-    return rows.every(r => r.innerText.trim() && !r.innerText.includes('undefined')) && menu.innerText.includes('查找消息与提问');
+    return rows.every(r => r.innerText.trim() && !r.innerText.includes('undefined')) && menu.innerText.includes('插入斜杠命令')
+      && !menu.innerText.includes('查找消息') && !menu.innerText.includes('切到终端');
   })()`), '加号菜单仅列出当前会话可用的操作');
-  await ev(`(async () => (await import('/js/ui.js')).closeMenu('escape'))()`);
+  const addCommand = `document.querySelector('.menu[aria-label=会话工具] [role=menuitem]')`;
+  await ev(`${addCommand}.click(); 0`);
+  await until(`testPane.chat.slashMenu.checkVisibility() && testPane.chat.input.value === '/'
+    && document.activeElement === testPane.chat.input && testPane.chat.slashMenu.innerText.includes('/compact')`, '插入斜杠后聚焦草稿并显示当前 CLI 命令');
+  ok(await ev(`(() => {
+    const c = testPane.chat;
+    let stops = 0;
+    const original = c.interrupt;
+    c.interrupt = () => { stops++; };
+    try {
+      c.input.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
+      return !c.slashMenuOpen && c.input.value === '/' && !stops;
+    } finally { c.interrupt = original; }
+  })()`), 'Esc 先收命令菜单，不清草稿也不中断会话');
+  await ev(`testPane.chat.input.value = ''; testPane.chat.updateComposer(); 0`);
   ok(await ev(`(() => {
     const c = testPane.chat;
     let clicks = 0;
@@ -652,12 +692,17 @@ try {
 
   await ev(`testPane.chat.input.value = savedDraft; testPane.chat.updateComposer(); 0`);
   ok(await ev(`testPane.chat.runStatus.contains(testPane.chat.stopBtn) && testPane.chat.sendBtn.checkVisibility()`), '开始输入后可发送，停止移到当前操作旁');
+  await ev(`testPane.chat.extraBtn.click(); 0`);
+  ok(await ev(`${addCommand}.getAttribute('aria-disabled') === 'true' && testPane.chat.input.value === savedDraft`), '非空草稿禁止插入会改变输入语义的斜杠命令');
+  await ev(`(async () => (await import('/js/ui.js')).closeMenu('escape'))()`);
   const openTools = `document.querySelector('.tabbar .workspace-tools').click(); 0`;
   await ev(openTools);
   await until(`['工作区文件','新建浏览器窗格','新建终端或 Agent…','向右拆分'].every(t => document.querySelector('.menu')?.innerText.includes(t))`, '合并的工作区菜单保留文件、浏览器、终端和拆分入口');
   await ev(`(async () => (await import('/js/ui.js')).closeMenu('escape'))()`);
   const openRead = `testPane.moreBtn.click(); 0`;
   const choice = (label) => `document.querySelector('.menu [role=menuitemradio][aria-label="${label}"]')`;
+  await size(1680, 580);
+  await until(`testPane.chat.scroller.scrollTop > 90`, '低窗口仍能定位到最新进展');
   const wheelTarget = await ev(`(() => {
     const b = testPane.chat.scroller.getBoundingClientRect();
     return { x: b.left + b.width / 2, y: b.top + b.height / 2 };

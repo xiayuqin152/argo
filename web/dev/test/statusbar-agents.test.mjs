@@ -165,7 +165,7 @@ test('r10-web-sb-07: statusbar updates rtt/hostres in place via patch.same fast-
     './bridge.js': { post: noop },
     './link.js': { linkRtt: () => rtt, linkUnknown: () => false, linkExhausted: () => false, linkDetail: () => ({}), rttValues: () => [rtt] },
     './rtt-model.js': { rttStats: () => null, rttSummary: () => '' },
-    './terminals.js': { broadcastSummary: () => null },
+    './terminals.js': { broadcastSummary: () => null, focusedPane: () => null },
     './statusbar-agents-model.js': {
       hostAgentCards,
       agentSummary: (...args) => { summaryTopCalls++; return agentSummary(...args); },
@@ -273,6 +273,7 @@ test('statusbar refreshes broadcast slot on context/workspace switches and cap s
   };
   dom.Node.prototype.isEqualNode = function () { return false; };
 
+  const pane = { info: { cwd: '/a' } };
   let broadcast = { count: 2, total: 2, note: '' };
   let capacity = { active: 2, max: 4 };
   const app = { wsId: 'w1', ws: { id: 'w1', name: 'WS 1', roots: [] }, ui: { ctx: 'root:/a' }, git: new Map(), agentsByWs: new Map(), pageHostName: 'local' };
@@ -296,11 +297,11 @@ test('statusbar refreshes broadcast slot on context/workspace switches and cap s
     './bridge.js': { post: noop },
     './link.js': { linkRtt: () => null, linkUnknown: () => false, linkExhausted: () => false, linkDetail: () => ({}), rttValues: () => [] },
     './rtt-model.js': { rttStats: () => null, rttSummary: () => '' },
-    './terminals.js': { broadcastSummary: () => broadcast },
+    './terminals.js': { broadcastSummary: () => broadcast, focusedPane: () => pane },
     './statusbar-agents-model.js': { hostAgentCards, agentSummary },
     './overview.js': { openOverview: noop, overviewOpen: () => false, closeOverview: noop },
     './commands.js': { run: noop },
-    './contexts.js': { contextLabel: (_ws, ctx) => ({ name: ctx || 'main' }), contextRoots: () => [], parseKey: () => ({}) },
+    './contexts.js': { contextLabel: (_ws, ctx) => ({ name: ctx || 'main' }), contextRoots: () => [], parseKey: ctx => ({path: ctx.split(':')[1], type: ctx.split(':')[0]}) },
     './index-warning.js': { indexWarning: () => null, indexReady: () => ({ text: '', title: '' }) },
     './hostres.js': { hostResources: () => ({ cpu: 10 }), ownLevels: () => ({}) },
     './hostmon-model.js': { barReading: () => ({ text: 'CPU 10%', title: 'CPU 10%', level: '' }), hostChoicesForPage: () => [], hostChoiceFor: () => null },
@@ -348,6 +349,21 @@ test('statusbar refreshes broadcast slot on context/workspace switches and cap s
 
   assert.match(bar.querySelector('[data-key="broadcast"]').textContent, /广播 2\/2 个终端/);
   assert.equal(bar.querySelector('.sb-cap').textContent, '后台 2/4');
+
+  const label = () => bar.querySelector('[data-key="context"]').textContent;
+  assert.match(label(), /root:\/a/);
+  app.settings = { workspaceMode: 'session' };
+  bus.emit('settings');
+  assert.equal(label(), 'WS 1', 'the chat footer already shows the selected directory');
+  pane.info.cwdNow = '/elsewhere';
+  bus.emit('terminals-changed');
+  assert.match(label(), /root:\/a/, 'retain selected root when the shell moves');
+  pane.info.cwdNow = '/a';
+  bus.emit('terminal-focus');
+  assert.equal(label(), 'WS 1');
+  app.ui.ctx = 'task:/a';
+  bus.emit('context');
+  assert.match(label(), /任务/, 'a task identifies more than its current directory');
 
   // Switch to Context B (not broadcasting): only 'context' fires.
   app.ui.ctx = 'root:/b';

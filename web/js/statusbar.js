@@ -9,7 +9,7 @@ import { stateText, summarize, statusLine } from './hosts-model.js';
 import { connection, connectionDetail, api } from './api.js';
 import { linkRtt, linkUnknown, linkExhausted, linkDetail, rttValues } from './link.js';
 import { rttStats, rttSummary } from './rtt-model.js';
-import { broadcastSummary } from './terminals.js';
+import { broadcastSummary, focusedPane } from './terminals.js';
 import { hostAgentCards, agentSummary } from './statusbar-agents-model.js';
 import { openOverview, overviewOpen, closeOverview } from './overview.js';
 import { run } from './commands.js';
@@ -67,7 +67,8 @@ const EVENT_SLOTS = {
   link: ['conn', 'rtt'],
   rtt: ['rtt'],
   hostres: ['hostmon'],
-  'terminals-changed': ['broadcast'],
+  'terminals-changed': ['broadcast', 'context'],
+  'terminal-focus': ['context'],
   'broadcast-changed': ['broadcast'],
   usage: ['usage'],
   tps: ['usage'],
@@ -107,7 +108,7 @@ export function initStatusbar(node) {
   const announceSoon = soon(() => flushAnnounce());
   const summaryEvents = new Set(['agents', 'agent-terminals', 'terminals-changed', 'host', 'settings']);
   const announceEvents = new Set(['conn', 'link', 'agents', 'agent-terminals', 'terminals-changed', 'host', 'hosts']);
-  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
+  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'terminal-focus', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
     bus.on(ev, () => {
       if (summaryEvents.has(ev)) summaryDirty = true;
       if (announceEvents.has(ev)) { announceDirty = true; announceSoon(); }
@@ -238,11 +239,18 @@ function renderSlot(key, shared) {
     case 'context': {
       const ws = app.ws, ctx = app.ui.ctx;
       const ctxInfo = ws && ctx ? contextLabel(ws, ctx) : null;
-      const isTask = !!(ws && ctx && parseKey(ctx)?.type === 'task');
-      const sig = ws ? `1\0${ws.name}\0${ctxInfo ? ctxInfo.name : ''}\0${isTask ? 1 : 0}` : '0';
+      const selected = ctx && parseKey(ctx);
+      const isTask = selected?.type === 'task';
+      const session = app.settings?.workspaceMode === 'session';
+      const pane = session && ctx && focusedPane();
+      const cwd = pane?.info?.cwdNow || pane?.info?.cwd;
+      // The session footer repeats the selected root only while the pane
+      // is in that directory. A shell may have moved to another checkout.
+      const showPath = !session || isTask || (!!pane && cwd !== selected?.path);
+      const sig = ws ? `1\0${ws.name}\0${ctxInfo ? ctxInfo.name : ''}\0${isTask ? 1 : 0}\0${showPath}` : '0';
       return updateSlot(key, sig, () => (ws
         ? h('button.sb-item.ctx', { type: 'button', dataset: { key: 'context' }, title: `切换上下文\n${ws.name}${ctxInfo ? ' / ' + ctxInfo.name : ''}`, onclick: () => run('switchContext') }, ws.name,
-          ctxInfo ? h('span', { style: { color: 'var(--foreground)' } }, '/ ' + ctxInfo.name + (isTask ? '（任务）' : '')) : null)
+          showPath && ctxInfo ? h('span', { style: { color: 'var(--foreground)' } }, '/ ' + ctxInfo.name + (isTask ? '（任务）' : '')) : null)
         : h('span.sb-item', '没有工作区')));
     }
     case 'branch': {
@@ -437,7 +445,7 @@ function renderSlot(key, shared) {
         const sig = `err\0${err.error || ''}`;
         return updateSlot(key, sig, () => detailItem('index-error', '', '索引出错', err.error || ''));
       }
-      if (index.length) {
+      if (index.length && (app.settings?.workspaceMode !== 'session' || index.some(x => x.generated))) {
         const r = indexReady(index);
         const sig = `ready\0${r.text}\0${r.title}`;
         return updateSlot(key, sig, () => h('span.sb-item', { title: r.title }, r.text));

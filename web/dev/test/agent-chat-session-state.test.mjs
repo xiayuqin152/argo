@@ -42,7 +42,7 @@ function fixture() {
     input: { value: 'private draft', selectionStart: 2, selectionEnd: 7, disabled: false, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } },
     notice: element(), draftWarning: { hidden: true }, toggle: element(), modelBtn: element(), sendBtn: element(), attachBtn: element(), stopBtn: element(), runStatus: element(), runText: element(), cards: element(), approvals: element(),
     earlier: element(), next: element(), jump: element(), list: element(), scroller: { scrollTop: 0 }, navigation: { reset() {}, updateReady() {} },
-    projection: () => ({ groups: [] }), renderItems() {}, renderPending() {}, renderAttachments() {}, resizeInput() {}, bottom() {}, schedulePoll() {},
+    renderPerformance() {}, projection: () => ({ groups: [] }), renderItems() {}, renderPending() {}, renderAttachments() {}, resizeInput() {}, bottom() {}, schedulePoll() {},
   });
   let serverIdentity = identity;
   c.api = { terminalChat: async () => ({ identity: serverIdentity, items: [], start: 0, end: 0 }) };

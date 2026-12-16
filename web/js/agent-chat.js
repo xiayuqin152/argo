@@ -197,10 +197,11 @@ function processState(items) {
   const steps = reads + searches + edits + commands + other;
   return { failed, running: pending > 0, steps, summary };
 }
-function stepSummary(state, active, elapsed) {
+function stepSummary(state, active, elapsed, commentary) {
   const { steps } = state;
   if (!steps) return '';
-  const status = active ? `进行中 · ${steps} 步` : state.running ? `共 ${steps} 步` : `已完成 ${steps} 步`;
+  if (active) return state.summary;
+  const status = commentary ? `${steps} 步` : state.running || state.failed ? `共 ${steps} 步` : `已完成 ${steps} 步`;
   return elapsed ? `${status} · ${elapsed}` : status;
 }
 // Null retains pending native tools as the fallback for waiting/unknown states.
@@ -213,7 +214,7 @@ function processTurnRunning(card) {
 function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = null) {
   const out = [];
   let seg = [];
-  const flush = (endAt = '') => {
+  const flush = (endAt = '', commentary = false) => {
     if (!seg.length) return;
     const firstRow = seg[0];
     const firstNative = firstRow?.kind === 'reads' ? firstRow.children?.[0] : firstRow;
@@ -226,6 +227,7 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
       children: seg,
       startedAt,
       endedAt,
+      commentary,
       live: turnLive,
       running: null,
       isLast: false,
@@ -240,7 +242,7 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
     }
     if (row?.type === 'message' && !isVisibleTurnMessage(row)) continue;
     if (isVisibleTurnMessage(row) || isPinnedTurnItem(row)) {
-      flush(row.at);
+      flush(row.at, row.phase === 'commentary');
       out.push(row);
       continue;
     }
@@ -531,7 +533,7 @@ export class AgentChat {
       this.stopFocus?.(); this.stopFocus = this.holdControlFocus(this.stopBtn); this.interrupt();
     } }, icon('stop'), h('span', '中断'), h('kbd', 'Esc'));
     this.lifecycleBar = h('div.chat-lifecycle-banner', { role: 'status', hidden: true });
-    this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), h('span.chat-run-label', '正在工作…'), this.runText, this.runTime, this.stopBtn);
+    this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), this.runText, this.runTime, this.stopBtn);
     this.bgText = h('span.chat-bg-text');
     this.bgActionBtn = h('button.btn.sm.chat-bg-action', {
       type: 'button',
@@ -562,7 +564,6 @@ export class AgentChat {
     this.effortLabel = h('span');
     this.effortBtn = h('button.chat-effort', { type: 'button', 'aria-label': '推理强度', 'aria-haspopup': 'dialog', hidden: true, onclick: () => this.openEffortPopover() },
       icon('tune'), this.effortLabel, icon('chevronDown'));
-    this.tier = h('span.chat-tier', { hidden: true, title: '当前会话使用优先服务' }, icon('bolt'), 'Fast');
     this.accessLabel = h('span');
     this.access = h('button.chat-access', { type: 'button', 'aria-label': '启动权限', hidden: true, onclick: () => this.showStatusCard() }, icon('shield'), this.accessLabel);
     this.stopAction = h('button.chat-stop-action', { type: 'button', hidden: true, 'aria-label': '停止生成', title: '中断当前回复 · Esc', onclick: () => this.stopBtn.click() }, icon('stop'));
@@ -574,7 +575,7 @@ export class AgentChat {
     } }, '插话');
     this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('arrowUp'));
     this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
-      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.tier, this.access,
+      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.access,
         this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
     this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
@@ -1204,15 +1205,21 @@ export class AgentChat {
   openComposerMenu() {
     const anchor = this.extraBtn;
     const r = anchor.getBoundingClientRect();
+    const canInsert = () => this.isComposerReady() && !this.input.value && !this.attachments.length && !this.uploading;
     contextMenu(r.left, r.top, [
-      { label: '查找消息与提问', icon: 'search', onClick: () => this.navigation.open('search') },
+      { label: '插入斜杠命令', icon: 'terminal', disabled: !canInsert(),
+        onClick: () => {
+          if (!canInsert()) return;
+          this.focus();
+          this.input.setRangeText('/', 0, 0, 'end');
+          this.input.dispatchEvent(new Event('input', { bubbles: true }));
+        } },
       { label: '会话状态', icon: 'signal', onClick: () => this.showStatusCard() },
       { label: '用量详情', icon: 'chart', onClick: () => this.showUsageCard() },
       !this.interruptSendBtn.hidden && { label: '打断并发送', disabled: this.interruptSendBtn.disabled,
         onClick: () => this.interruptSendBtn.click() },
       !this.interjectBtn.hidden && { label: this.interjectBtn.textContent, disabled: this.interjectBtn.disabled,
         onClick: () => this.interjectBtn.click() },
-      { label: '切到终端', icon: 'terminal', onClick: () => this.setActive(false, true) },
     ].filter(Boolean), { anchor, label: '会话工具' });
   }
   syncStopControl() {
@@ -1245,8 +1252,8 @@ export class AgentChat {
     this.syncStopControl();
     if (this.sessionMode) {
       const hint = card?.state === 'working'
-        ? decision.enter === 'steer' ? 'Agent 运行中 · 发送将直接插入当前回合'
-          : decision.enter === 'queue' ? 'Agent 运行中 · 发送将排到当前回合之后' : 'Agent 运行中 · 补充说明…'
+        ? decision.enter === 'steer' ? '补充说明，直接加入当前回合…'
+          : decision.enter === 'queue' ? '补充说明，当前回合结束后发送…' : '补充说明…'
         : '描述目标，或输入 / 使用命令…';
       if (this.input.placeholder !== hint) this.input.placeholder = hint;
       const locked = !ready || hasPayload || !!this.uploading || card?.state === 'working' || card?.compacting === true || card?.engine !== 'claude';
@@ -1978,7 +1985,7 @@ export class AgentChat {
       }
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       this.applyLifecycle(page);
-      if (this.metaStats && (dir === 'latest' || dir === 'tail')) this.renderPerformance(page.performance);
+      if (dir === 'latest' || dir === 'tail') this.latestPerformance = page.cleared ? null : page.performance;
       this.waiting = false;
       const disabled = this.isDead();
       if (this.input.disabled !== disabled) this.input.disabled = disabled;
@@ -2104,7 +2111,8 @@ export class AgentChat {
     this.latestProcessNodes = [];
     this.latestProcessTurnID = '';
     this.start = this.end = 0; this.mode = 'latest'; this.stuck = true;
-    if (this.metaStats) this.renderPerformance(null);
+    this.latestPerformance = null;
+    this.renderPerformance(null);
     this.earlier.hidden = this.next.hidden = true;
   }
   clearUnread() {
@@ -2153,6 +2161,7 @@ export class AgentChat {
   showWindow(dir, replace, changed = true) {
     this.clearUnread();
     if (dir === 'tail' && !changed) {
+      this.renderPerformance(this.latestPerformance);
       this.end = this.windowPage.end;
       const nextHidden = !this.windowPage.later;
       if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
@@ -2190,6 +2199,7 @@ export class AgentChat {
     this.next.hidden = !this.windowPage.later;
     if (dir === 'before' || dir === 'after' || dir === 'around') this.mode = this.windowPage.later ? 'history' : 'latest';
     else if (dir === 'latest') this.mode = 'latest';
+    this.renderPerformance(this.mode === 'history' ? null : this.latestPerformance);
     this.reconcilePending(this.windowPage.items);
     this.renderItems(replace);
     this.renderPending(); this.renderQuestion(); this.renderApprovals();
@@ -2581,7 +2591,7 @@ export class AgentChat {
       }
       const text = node._procRunning ? '进行中' : elapsed ? `已工作 ${elapsed}` : '工作过程';
       const elapsedText = node._procRunning ? elapsed : '';
-      const summary = stepSummary(state, node._procRunning, elapsed);
+      const summary = stepSummary(state, node._procRunning, elapsed, it.commentary);
       if (node._procSummary.textContent !== summary) node._procSummary.textContent = summary;
       if (label.textContent !== text) label.textContent = text;
       if (elapsedNode.textContent !== elapsedText) elapsedNode.textContent = elapsedText;
@@ -3763,8 +3773,7 @@ export class AgentChat {
     const disabled = !!this.modelSwitching && !this.modelSwitching.dialog;
     if (this.modelBtn.disabled !== disabled) this.modelBtn.disabled = disabled;
     const permission = (bound || launchUnbound) && card.permission || '';
-    const tier = bound && card.serviceTier || '';
-    const modelKey = `${observed || ''}\0${selected || ''}\0${effort}\0${permission}\0${tier}`;
+    const modelKey = `${observed || ''}\0${selected || ''}\0${effort}\0${permission}`;
     if (this.lastModelKey === modelKey) return;
     this.lastModelKey = modelKey;
     const model = observed || (selected ? `预选 ${selected}` : '选择模型');
@@ -3780,7 +3789,6 @@ export class AgentChat {
       this.access.title = access?.title || '';
       this.access.setAttribute('aria-label', access ? `启动权限 · ${access.text}` : '启动权限');
       this.access.dataset.level = permission;
-      this.tier.hidden = tier !== 'fast';
     }
     const report = observed ? `最近使用 ${observed}` : 'CLI 尚未报告当前模型';
     this.modelBtn.title = [report, effort && `推理强度 ${effort}`, selected && `启动选择 ${selected}`, '切换后续请求的模型'].filter(Boolean).join(' · ');
@@ -4306,7 +4314,6 @@ export class AgentChat {
       : '发送消息 · 运行时由现有投递规则处理';
     if (this.sendBtn.title !== title) this.sendBtn.title = title;
     const proj = this.projection();
-    if (this.sessionMode) this.runStatus.classList.toggle('is-compacting', compacting);
     if (compacting) {
       if (this.runTime) this.runTime.textContent = '';
       const since = card.compactingAt || '';
@@ -4337,7 +4344,7 @@ export class AgentChat {
       }
       proj.activeToolLabel = label;
     }
-    const action = (this.mode !== 'history' && proj.activeToolLabel) || card.activity || (this.sessionMode ? '' : '正在回复');
+    const action = (this.mode !== 'history' && proj.activeToolLabel) || card.activity || (this.sessionMode ? '正在工作…' : '正在回复');
     if (this.runText.textContent !== action) this.runText.textContent = action;
     if (this.runTime) {
       const time = chatElapsed(card.stateStartedAt || proj.lastUser?.at || card.stateAt);

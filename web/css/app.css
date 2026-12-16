@@ -247,18 +247,14 @@ html.loom-mac #titlebar { display: flex; }
 .sb-mode { min-height: 26px; border-radius: 9px; padding: 0 11px; color: var(--muted-foreground); font-size: var(--fs-md); font-weight: 500; white-space: nowrap; }
 .sb-mode:hover { color: var(--foreground); }
 .sb-mode[aria-pressed="true"] { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 11%, var(--persona-sidebar)); box-shadow: var(--shadow-mode); }
-.sb-compose, .sb-nav-item { display: inline-flex; align-items: center; justify-content: flex-start; gap: 10px; min-width: 0; padding: 0 10px; border-radius: 10px; font-size: var(--fs-lg); color: color-mix(in srgb, var(--foreground) 83%, transparent); font-weight: 470; white-space: nowrap; }
-.sb-compose { grid-column: 1 / -1; color: var(--argo-action); font-weight: 600; background: color-mix(in srgb, var(--argo-action) 10%, transparent); margin-bottom: 4px; height: 36px; }
-.sb-compose:hover { background: color-mix(in srgb, var(--argo-action) 17%, transparent); }
-.sb-compose kbd, .start-actions kbd, .sb-foot kbd { font: var(--fs-sm)/1 var(--app-font-family); color: var(--muted-foreground); padding: 0; background: none; box-shadow: none; border: 0; }
-.sb-compose kbd { margin-left: auto; margin-right: 2px; }
+.sb-nav-item { display: inline-flex; align-items: center; justify-content: flex-start; gap: 10px; min-width: 0; padding: 0 10px; border-radius: 10px; font-size: var(--fs-lg); color: color-mix(in srgb, var(--foreground) 83%, transparent); font-weight: 470; white-space: nowrap; }
+.start-actions kbd, .sb-foot kbd { font: var(--fs-sm)/1 var(--app-font-family); color: var(--muted-foreground); padding: 0; background: none; box-shadow: none; border: 0; }
 .sb-nav { display: grid; grid-template-columns: 1fr 1fr auto; gap: 2px; margin: 0 12px 4px; }
 .sb-nav-item { min-height: 32px; }
 .sb-nav .sb-nav-item { padding-inline: 7px; font-size: var(--fs-md); gap: 7px; }
 .sb-nav .sb-more { width: 28px; padding: 0; justify-content: center; }
 .sb-nav-item:hover, .sb-nav-item[aria-expanded="true"] { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 7%, transparent); }
-.sb-nav-item svg, .sb-compose svg { width: 16px; height: 16px; color: var(--muted-foreground); }
-.sb-compose svg { color: inherit; }
+.sb-nav-item svg { width: 16px; height: 16px; color: var(--muted-foreground); }
 .sb-foot .sb-nav-item { color: var(--muted-foreground); font-size: var(--fs-md); gap: 7px; }
 .sb-foot .sb-nav-item:hover { color: var(--foreground); }
 @container sidebar (max-width: 248px) {
@@ -273,7 +269,7 @@ html.loom-mac #titlebar { display: flex; }
   .sb-nav .sb-nav-item { padding-inline: 3px; }
 }
 @container sidebar (max-width: 211px) {
-  .sb-brand img, .sb-compose kbd { display: none; }
+  .sb-brand img { display: none; }
   .sb-nav { margin-inline: 8px; }
 }
 @media (max-height: 620px) {
@@ -926,7 +922,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 [data-workspace-mode="session"] .tabbar.solo-chat .tab[aria-selected="true"] { background: none; font-weight: 600; }
 /* In a single conversation the tab already carries the title and status.
    A narrow window still gets a separate line for the path and controls. */
-[data-workspace-mode="session"] .tabbar.solo-chat + .term-body .term-tabview.single > .chat-active > .pane-head > :is(.nm, .st) { display: none; }
+[data-workspace-mode="session"] .tabbar:has(.tabs > .tab:only-child) + .term-body .term-tabview.single > .chat-active > .pane-head > :is(.nm, .st) { display: none; }
 @container workarea (min-width: 760px) {
   .tabbar.solo-chat {
     position: absolute;

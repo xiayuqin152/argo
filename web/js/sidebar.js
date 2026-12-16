@@ -535,7 +535,7 @@ export function initSidebar(node, hk) {
       { label: '只读会诊', onClick: () => bus.emit('run', 'readonlyConsult') },
       { label: '自动化', onClick: () => openSettings('automation') },
       '-',
-      { label: '浏览工作区文件', icon: 'listTree', onClick: () => bus.emit('run', 'workspaceFiles') },
+      { label: '新建工作区…', icon: 'plus', onClick: () => newWorkspace() },
       { label: '选择工作目录', icon: 'folderOpen', onClick: () => openDirectories(app.ws) },
       '-',
       { label: sidebarStyle === 'persona' ? '切换到经典侧栏' : '切换到 Persona 侧栏', onClick: toggleSidebarStyle },
@@ -547,13 +547,10 @@ export function initSidebar(node, hk) {
   }, label);
   const session = modeButton('session', '会话', '会话模式 · 交代任务、查看进展与结果');
   const terminal = modeButton('terminal', '终端', '终端模式 · 直接输入命令、查看实时输出');
-  const create = h('button.sb-compose', { type: 'button', onclick: () => bus.emit('run', 'newTerminal') },
-    icon('plus'), '新建终端', h('kbd', { 'aria-hidden': 'true' }, shortcutOf('newTerminal')));
   const syncMode = () => {
     const term = app.settings.workspaceMode !== 'session';
     terminal.setAttribute('aria-pressed', String(term));
     session.setAttribute('aria-pressed', String(!term));
-    create.hidden = !term;
     searchEl.placeholder = term ? '搜索项目、会话或任务' : '搜索项目、工作区或会话';
   };
   syncMode();
@@ -563,14 +560,12 @@ export function initSidebar(node, hk) {
       h('div.sb-brand', h('img', { src: asset('/favicon.svg'), alt: '', width: 22, height: 22 }), 'Argo'),
       h('div.sb-modes', { role: 'group', 'aria-label': '工作模式' }, session, terminal)),
     h('nav.sb-nav', { 'aria-label': '全局导航' },
-      create,
       h('button.sb-nav-item', { type: 'button', title: '历史会话', onclick: () => bus.emit('run', 'sessionLibrary') }, '历史会话'),
       h('button.sb-nav-item', { type: 'button', title: '后台任务', onclick: () => bus.emit('run', 'taskHistory') }, '后台任务'),
       h('button.sb-nav-item.sb-more', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': '更多工具', title: '更多工具', onclick: openMore }, icon('more'))),
     h('div.sb-search', icon('search'), searchEl),
     h('div.sb-head', filterBarEl, h('span.sb-title', '项目'),
-      h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus')),
-      h('button.icon-btn', { type: 'button', title: '新建工作区', 'aria-label': '新建工作区', onclick: () => newWorkspace() }, icon('plus'))),
+      h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus'))),
     awayTip(),
     treeEl,
     externalSessionsGroup(),

@@ -702,6 +702,11 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 [data-workspace-mode="session"] .chat-active .chat-navigation-actions { border-left: none; padding-left: 0; }
 [data-workspace-mode="session"] .chat-active .chat-navigation-actions .btn { width: 26px; height: 26px; }
 [data-workspace-mode="session"] .chat-active .chat-navigation-actions svg.i { width: 15px; height: 15px; }
+/* The active pane owns its activity button. Inactive rows still advertise
+   their browser or device, and a request to take over always stays visible. */
+[data-workspace-mode="session"] .agent-row:has(.bw-busy.ask) .agent-trailing[data-tone="waiting"],
+[data-workspace-mode="session"] .chat-active .pane-agent-state[data-kind="waiting"]:has(~ .bw-busy.ask),
+[data-workspace-mode="session"] .agent-row[aria-selected="true"] :is(.bw-busy:not(.ask), .mc-busy),
 [data-workspace-mode="session"] .chat-active .chat-stop .i,
 [data-workspace-mode="session"] :is(.agent-row,.pane-head) :is(.bw-busy,.mc-busy) svg,
 [data-workspace-mode="session"] .chat-active .pane-link > .i,
@@ -799,6 +804,26 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   white-space: nowrap;
 }
 [data-workspace-mode="session"] .chat-turn-body { gap: 10px; }
+/* A completed tool group and the update that explains it share a row.
+   Expanded steps, failures and narrow panes retain full reading width. */
+@container pane (min-width: 641px) {
+  [data-workspace-mode="session"] .chat-turn-body:has(> [data-phase="commentary"]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(34%);
+    grid-auto-flow: dense;
+    align-items: start;
+    & > * { grid-column: 1 / -1; }
+    & > .chat-process[data-running="false"][data-failed="false"]:not([open]):has(+ [data-phase="commentary"]) {
+      grid-column: 2;
+      justify-self: end;
+      font-size: var(--fs-md);
+      & > summary { min-height: calc(1.78 * var(--fs-reading) + 10px); color: var(--session-meta); }
+      & > summary:hover, & > summary:focus-visible { color: var(--foreground); }
+      & > summary > .i { margin-inline-end: -2px; }
+      & + .chat-message { grid-column: 1; }
+    }
+  }
+}
 [data-workspace-mode="session"] .chat-message .sv-text {
   line-height: 1.78;
   & p { margin-block: .55em; }
@@ -841,17 +866,16 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   background: none;
   border-color: transparent;
   color: var(--argo-action);
-  & .chat-process-dot { margin-inline: 4px; background: var(--argo-action); }
+  & .chat-process-dot { display: none; }
 }
-.chat-run-label, .chat-stop kbd, .chat-meta,
-.chat-compose-actions :is(.chat-extra, .chat-model-logo, .chat-effort, .chat-tier, .chat-access, .chat-stop-action) { display: none; }
+.chat-stop kbd, .chat-meta,
+.chat-compose-actions :is(.chat-extra, .chat-model-logo, .chat-effort, .chat-access, .chat-stop-action) { display: none; }
 [data-workspace-mode="session"] .chat-run {
   padding: 2px 9px 5px;
   gap: 9px;
   font-size: var(--fs-md);
   & .chat-run-dot { width: 8px; height: 8px; background: var(--session-running); box-shadow: none; }
-  &:not(.is-compacting) .chat-run-label { display: inline; color: var(--foreground); font-weight: 500; white-space: nowrap; }
-  & .chat-run-text { color: var(--muted-foreground); }
+  & .chat-run-text { color: var(--foreground); }
   & .chat-run-time { font-size: var(--fs-sm); color: var(--session-meta); }
   & .chat-stop { background: transparent; border: 0; color: var(--muted-foreground); padding-inline: 5px; height: 24px; }
   & .chat-stop kbd { display: inline-block; padding: 0 4px; font: 500 var(--fs-xs)/1.3 var(--font-mono); color: inherit; border: 1px solid var(--border); border-radius: 4px; }
@@ -905,7 +929,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   font-size: var(--fs-md);
   font-weight: 500;
   & :is(.chat-keyboard-hint, .chat-interject, .chat-interrupt-send) { display: none; }
-  & :is(.chat-extra, .chat-attach, .chat-effort, .chat-tier, .chat-access, .chat-model, .chat-model-logo, .chat-stop-action) {
+  & :is(.chat-extra, .chat-attach, .chat-effort, .chat-access, .chat-model, .chat-model-logo, .chat-stop-action) {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -932,7 +956,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   & :is(.chat-model, .chat-effort) > .i:last-child { width: 11px; height: 11px; opacity: .75; }
   & .chat-effort:disabled { opacity: 1; cursor: default; }
   & .chat-effort:disabled .i:last-child { display: none; }
-  & .chat-tier { font-weight: 400; }
   & .chat-access[data-level="full"] { color: var(--status-bad); }
   & :is(.btn.chat-send, .chat-stop-action) {
     width: 32px;
@@ -988,9 +1011,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
     & .usage-full { display: none; }
     & .usage-context:not(:empty) { display: inline; }
   }
-}
-@container pane (max-width: 680px) {
-  [data-workspace-mode="session"] .chat-compose-actions .chat-tier { display: none; }
 }
 @container pane (max-width: 520px) {
   [data-workspace-mode="session"] .agent-chat .chat-message[data-role="user"] { max-width: 90%; }

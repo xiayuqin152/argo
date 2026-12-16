@@ -4577,13 +4577,13 @@ export function initTerminals(area) {
         const anchor = e.currentTarget;
         const r = anchor.getBoundingClientRect();
         const tools = app.settings.workspaceMode === 'session' ? [
-          { label: '工作区文件', icon: 'files', key: shortcutOf('workspaceFiles'), onClick: () => bus.emit('run', 'workspaceFiles') },
           { label: '新建浏览器窗格', icon: 'link', key: shortcutOf('newBrowser'), onClick: () => bus.emit('run', 'newBrowser') },
           { label: '新建终端或 Agent…', icon: 'plus', key: shortcutOf('newTerminal'), onClick: () => openAddMenu(anchor) },
           !codeBtn.hidden && { label: codeBtn.getAttribute('aria-pressed') === 'true' ? '隐藏编辑器' : '显示编辑器', icon: 'sidebarRight', key: shortcutOf('toggleCode'), onClick: () => bus.emit('toggle-code') },
           '-',
         ] : [];
         contextMenu(r.left, r.bottom, [
+          { label: '工作区文件', icon: 'files', key: shortcutOf('workspaceFiles'), onClick: () => bus.emit('run', 'workspaceFiles') },
           ...tools,
           { label: '向右拆分', icon: 'splitH', key: shortcutOf('splitTerminal'), onClick: () => splitFocused('h') },
           { label: '向下拆分', icon: 'splitV', key: shortcutOf('splitTerminalDown'), onClick: () => splitFocused('v') },
