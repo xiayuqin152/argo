@@ -512,15 +512,16 @@ const MaxNotes = maxNotes
 
 // NewNote is what creating a thread takes.
 type NewNote struct {
-	Path      string `json:"path"`
-	Side      string `json:"side"`
-	Ref       string `json:"ref"`
-	StartLine int    `json:"startLine"`
-	EndLine   int    `json:"endLine"`
-	Anchor    Anchor `json:"anchor"`
-	Body      string `json:"body"`
-	MR        string `json:"mr,omitempty"`
-	MRHead    string `json:"mrHead,omitempty"`
+	Path         string  `json:"path"`
+	Side         string  `json:"side"`
+	Ref          string  `json:"ref"`
+	StartLine    int     `json:"startLine"`
+	EndLine      int     `json:"endLine"`
+	Anchor       Anchor  `json:"anchor"`
+	ExpectedText *string `json:"expectedText,omitempty"` // displayed patch selection, including an empty line
+	Body         string  `json:"body"`
+	MR           string  `json:"mr,omitempty"`
+	MRHead       string  `json:"mrHead,omitempty"`
 }
 
 func (in *NewNote) check() error {

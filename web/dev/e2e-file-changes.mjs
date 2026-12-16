@@ -98,6 +98,16 @@ try {
   };
   const action = label => ev(`[...document.querySelectorAll('.change-note-actions button')].find(b => b.textContent === ${JSON.stringify(label)}).click()`);
   await click('.change-annotate[data-annotate="3"][data-side="new"]');
+  put('source.go', 'package sample\n// inserted\n\nconst answer = 42\n');
+  await ev(`(() => {
+    const field = document.querySelector('.change-write textarea');
+    field.value = '为什么是 42？';
+    field.closest('.dialog').querySelector('footer .primary').click();
+  })()`);
+  await until(`document.querySelector('.change-write .change-feedback')?.innerText.includes('选中的代码已变化')`, 'file changed while the note was being written');
+  ok(await ev(`document.querySelector('.change-write textarea').value === '为什么是 42？' && !document.querySelector('.change-thread')`),
+    'a stale patch never posts a note on the wrong line and preserves the draft');
+  put('source.go', 'package sample\n\nconst answer = 42\n');
   await write('为什么是 42？');
   ok(await ev(`document.querySelector('.change-thread pre').innerText.includes('answer = 42')`), 'new-line note stores the exact source text');
   await action('回复');

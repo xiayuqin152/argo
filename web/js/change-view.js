@@ -17,6 +17,7 @@ function numbers(counts) {
 
 function patchView(edit, open, notes) {
   const lines = changeLines(edit.patch);
+  if (notes) notes.patch = edit.patch;
   const numbered = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(edit.patch);
   const code = h('div.change-code', { role: 'region', 'aria-label': '文件差异', tabIndex: 0,
     dataset: { numbered },

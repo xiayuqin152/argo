@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { projectChat } from '../../js/agent-chat-tools-model.js';
-import { changeLines } from '../../js/change-lines.js';
+import { changeLines, patchSelection } from '../../js/change-lines.js';
 
 const message = id => ({ id, type: 'message', role: 'user', text: 'update files' });
 const tool = (id, name, args, extra = {}) => ({ id, name, type: 'tool', call: id, cwd: '/work', text: JSON.stringify(args), ...extra });
@@ -105,4 +105,13 @@ test('Git headers hide repeated file names but preserve modes, rename details an
   const lines = [...changeLines(patch)];
   assert.deepEqual(lines.map(r => r.text), ['old mode 100644','new mode 100755','rename from a','rename to b','@@ -1 +1 @@','--- a/old','+++ b/new']);
   assert.deepEqual(lines.slice(-2).map(r => [r.kind, r.oldLine, r.newLine]), [['del',1,0],['add',0,1]]);
+});
+
+test('review selections keep the side, empty lines and indentation without inventing gaps', () => {
+  const diff = '@@ -2,3 +2,4 @@\n a\n- old\n+ new\n+\n c\n@@ -10 +11 @@\n-he\n+she\n';
+  assert.equal(patchSelection(diff, 'old', 2, 4), 'a\n old\nc');
+  assert.equal(patchSelection(diff, 'new', 2, 5), 'a\n new\n\nc');
+  assert.equal(patchSelection(diff, 'new', 4, 4), '');
+  assert.equal(patchSelection(diff, 'new', 11, 11), 'she');
+  assert.equal(patchSelection(diff, 'new', 5, 11), undefined);
 });

@@ -251,7 +251,7 @@ func fail(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, errInvalid), errors.Is(err, workspace.ErrInvalid):
 		status = http.StatusBadRequest
-	case errors.Is(err, errMRMoved), errors.Is(err, errMRConflict), errors.Is(err, ErrIdentityChanged), errors.Is(err, errNotListed):
+	case errors.Is(err, errMRMoved), errors.Is(err, errMRConflict), errors.Is(err, ErrIdentityChanged), errors.Is(err, errNotListed), errors.Is(err, errSelectionChanged):
 		status = http.StatusConflict
 		if errors.Is(err, ErrIdentityChanged) {
 			extra["identity"] = "1"

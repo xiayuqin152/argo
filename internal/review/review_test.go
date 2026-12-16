@@ -686,6 +686,35 @@ func TestReadOnly(t *testing.T) {
 	}
 }
 
+func TestAddNoteChecksDisplayedSelection(t *testing.T) {
+	e := newTestEnv(t)
+	path := filepath.Join(e.repo, "src/app.go")
+	body := map[string]any{"ws": e.ws.ID, "repo": e.repo, "path": "src/app.go", "startLine": 2, "endLine": 3,
+		"body": "explain this", "expectedText": "alpha\nbeta"}
+	for _, changed := range []string{"added\nbefore\nalpha\nbeta\n", "before\nafter\nend", "before\nalpha\nbeta \n", "before\n"} {
+		write(t, path, changed)
+		if got := e.do(t, "POST", "/api/review/notes", body, nil); got != http.StatusConflict {
+			t.Fatalf("changed selection %q: status %d", changed, got)
+		}
+	}
+	body["endLine"], body["expectedText"] = 2, ""
+	write(t, path, "before\ncontent\n")
+	if got := e.do(t, "POST", "/api/review/notes", body, nil); got != http.StatusConflict {
+		t.Fatalf("empty selection was replaced: %d", got)
+	}
+	var list []Note
+	e.do(t, "GET", "/api/review/notes?"+q("ws", e.ws.ID, "repo", e.repo), nil, &list)
+	if len(list) != 0 {
+		t.Fatalf("rejected selections created notes: %+v", list)
+	}
+	write(t, path, "before\r\nalpha\r\nbeta\r\n")
+	body["endLine"], body["expectedText"] = 3, "alpha\nbeta"
+	var n Note
+	if got := e.do(t, "POST", "/api/review/notes", body, &n); got != http.StatusCreated || n.Anchor.Selected != "alpha\r\nbeta\r" {
+		t.Fatalf("CRLF selection: status %d, anchor %+v", got, n.Anchor)
+	}
+}
+
 func TestNotesLifecycle(t *testing.T) {
 	e := newTestEnv(t)
 	var n Note

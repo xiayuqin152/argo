@@ -39,3 +39,16 @@ export function* changeLines(patch) {
     yield { text, oldLine, newLine, kind };
   }
 }
+
+// Extract only the selected side when a note is submitted. Line numbers
+// entered manually may be outside the patch, where there is no preview.
+export function patchSelection(patch, side, first, last) {
+  const lines = [];
+  for (const row of changeLines(patch)) {
+    const line = side === 'old' ? row.oldLine : row.newLine;
+    if (!line || line < first) continue;
+    if (line !== first + lines.length) break;
+    lines.push(row.text.slice(1));
+    if (line === last) return lines.join('\n');
+  }
+}

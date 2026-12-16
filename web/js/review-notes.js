@@ -1,6 +1,7 @@
 import { h, basename } from './util.js';
 import { confirmDialog, modal, toastError } from './ui.js';
 import { sendReviewNotes } from './review.js';
+import { patchSelection } from './change-lines.js';
 
 const button = (text, onclick) => h('button.btn.sm', { type: 'button', onclick }, text);
 const sideName = side => side === 'old' ? '原文件' : '新文件';
@@ -87,7 +88,7 @@ export class ReviewNotes {
       })));
     return thread;
   }
-  async change(write) {
+  async change(write, feedback) {
     if (this.busy || !this.current()) return false;
     this.busy = true;
     try {
@@ -99,7 +100,10 @@ export class ReviewNotes {
       }
       return true;
     } catch (error) {
-      if (this.current()) toastError('保存批注失败：', error);
+      if (this.current()) {
+        if (feedback) feedback.textContent = error.message;
+        else toastError('保存批注失败：', error);
+      }
       return false;
     } finally { this.busy = false; }
   }
@@ -142,8 +146,9 @@ export class ReviewNotes {
         const path = old && file.oldPath || file.path;
         const ref = old ? compare.base : compare.head;
         const mr = this.view.source.review?.mr;
+        const expectedText = this.patch ? patchSelection(this.patch, versions.value, startLine, endLine) : undefined;
         return this.change(() => this.api.addReviewNote({ ...scope, path, side: versions.value, startLine, endLine, ref,
-          ...(mr ? { mr, mrHead: compare.head } : {}), body: text }));
+          ...(mr ? { mr, mrHead: compare.head } : {}), expectedText, body: text }), error);
       } }],
     });
   }

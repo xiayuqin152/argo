@@ -252,6 +252,8 @@ func anchorOf(lines []string, start, end int) (Anchor, error) {
 	return a, nil
 }
 
+var errSelectionChanged = errors.New("选中的代码已变化，请刷新差异后重新选择")
+
 // createNote fills the anchor from the file and stores the thread.
 func (s *Service) createNote(ctx context.Context, ws workspace.Workspace, repo string, in NewNote, author, cli string) (Note, error) {
 	if err := in.check(); err != nil {
@@ -270,7 +272,16 @@ func (s *Service) createNote(ctx context.Context, ws workspace.Workspace, repo s
 	if err != nil {
 		return Note{}, err
 	}
-	if in.Anchor, err = anchorOf(lines, in.StartLine, in.EndLine); err != nil {
+	in.Anchor, err = anchorOf(lines, in.StartLine, in.EndLine)
+	if in.ExpectedText != nil {
+		// Git may normalize CRLF in the diff. Keep the original bytes in
+		// the stored anchor, including whitespace on the last line.
+		lf := func(s string) string { return strings.ReplaceAll(s+"\n", "\r\n", "\n") }
+		if err != nil || lf(*in.ExpectedText) != lf(in.Anchor.Selected) {
+			return Note{}, errSelectionChanged
+		}
+	}
+	if err != nil {
 		return Note{}, err
 	}
 	n, err := s.Notes.Create(repo, in, author, cli)
