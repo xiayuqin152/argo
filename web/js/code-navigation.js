@@ -1,5 +1,6 @@
 // All locations keep the originating host, workspace and 1-based UTF-16 column.
 import { app } from './state.js';
+import { hasCap, CAP } from './caps.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { containingRoot, contextRoots, contextOf } from './contexts.js';
@@ -125,6 +126,7 @@ export async function navigateSource(action, pane, at) {
     if (target && inWorkspace(target)) openFileView(target, { travel: action });
     return;
   }
+  if (!hasCap(CAP.source)) { toast('更新当前主机的 Argo 服务后可使用代码导航'); return; }
   if (!view && action !== 'symbols') { toast('先打开一个代码文件'); return; }
   const file = view?.location(at) || { ws: app.wsId, hostID: activeHostID(), ctx: app.ui.ctx };
   const roots = contextRoots(app.ws, file.ctx);

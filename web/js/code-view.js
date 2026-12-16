@@ -11,6 +11,7 @@ import { navigateSource } from './code-navigation.js';
 import { registerSource, focusSource, deactivateSource, stageCodeContext, forgetSource } from './code-context.js';
 import { sourceReference } from './code-selection.js';
 import { app } from './state.js';
+import { hasCap, CAP } from './caps.js';
 import { containingRoot, contextRoots } from './contexts.js';
 import { focusFileSearch } from './file-explorer.js';
 import { contextMenu, toastError } from './ui.js';
@@ -151,15 +152,20 @@ export class CodeView {
     this.back = back; this.forward = forward;
     back.disabled = forward.disabled = true;
     const outline = h('button.code-outline', { type: 'button', title: '文件大纲', 'aria-label': '文件大纲', onclick: () => open('outline') }, icon('outline'), h('span', '大纲'));
+    const syncOutline = () => { outline.hidden = !hasCap(CAP.source); };
+    syncOutline();
+    this.stopCapabilities = bus.on('caps', syncOutline);
     const more = h('button.icon-btn', { type: 'button', title: '代码操作', 'aria-label': '代码操作', 'aria-haspopup': 'menu', onclick: () => {
       const r = more.getBoundingClientRect();
       const cmd = isMac ? '⌘' : 'Ctrl+';
       contextMenu(r.left, r.bottom + 4, [
         { label: '引用到会话', key: cmd + 'L', onClick: () => this.quote() },
         '-',
-        { label: '转到定义', key: 'F12', onClick: () => open('definition') },
-        { label: '查找引用', key: '⇧F12', onClick: () => open('references') },
-        { label: '仓库符号', key: cmd + 'T', onClick: () => open('symbols') },
+        ...(hasCap(CAP.source) ? [
+          { label: '转到定义', key: 'F12', onClick: () => open('definition') },
+          { label: '查找引用', key: '⇧F12', onClick: () => open('references') },
+          { label: '仓库符号', key: cmd + 'T', onClick: () => open('symbols') },
+        ] : []),
         { label: '转到行…', key: 'Ctrl+G', onClick: () => gotoLine(this.view) },
         '-',
         { label: '查找和替换', key: cmd + 'F', onClick: () => this.find() },
@@ -228,6 +234,7 @@ export class CodeView {
   }
   destroy() {
     clearTimeout(this.selectionTimer);
+    this.stopCapabilities();
     forgetSource(this.source);
     this.pane.body.classList.remove('with-code');
     this.path.replaceWith(this.locationText);

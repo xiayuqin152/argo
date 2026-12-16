@@ -1968,6 +1968,10 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   Object.assign(app, { projects: cat ? [...cat.projects] : [], workspaces: cat ? [...cat.workspaces] : [], projectLayout: { groups: [], pinnedWorkspaces: [] }, wsId: null, profiles: [], home: null });
   app.ui = loadUi('-');
   app.git = new HostScopedMap();
+  // A cached workspace can render before health returns. Use this host's
+  // registration for the first frame, never the departing host's capabilities.
+  const view = hostView(hostID);
+  setCaps(hostID === pageHostID() ? boot.capabilities : view?.capabilities);
   applyLayout();
   bus.emit('workspace');
   // The workspace the user last had on this host opens from the cache at once;
@@ -1977,12 +1981,10 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   const opening = cachedWs && app.workspaces.some((w) => w.id === cachedWs) ? switchWorkspace(cachedWs, ctx, { focus, intent }) : null;
   if (!opening) showHostLoading();
   void loadCatalog(leaving); // no longer focused: its catalog is read by the catalog loop now
-  const view = hostView(hostID);
   // Capabilities and the workspace open together: a health request must not
   // delay the terminal area (L2). A host that cannot answer keeps the ones its
   // registration listed.
   const health = view?.online ? loadHostHealth(hostID) : Promise.resolve(false);
-  if (!view?.online) setCaps(view?.capabilities || []);
   wantWs = ws ? { hostID, wsID: ws, ctx, intent } : null;
   const reading = readWorkspaces({ manual: true, background: !view?.online });
   // A host that is up is waited for; one that is down answers whenever it comes

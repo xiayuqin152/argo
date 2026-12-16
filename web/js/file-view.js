@@ -17,7 +17,6 @@ import { openLocalPath } from './file-links.js';
 import { openExternal } from './bridge.js';
 import { downloadFile } from './path-menu.js';
 import { copyText } from './clipboard.js';
-import { hasCap, CAP } from './caps.js';
 import { toast, confirmDialog } from './ui.js';
 
 const MAX_BYTES = 1 << 20, MAX_LINES = 10000, MAX_HTML_MIB = 20;
@@ -77,7 +76,7 @@ class FilePane {
     const parked = textDrafts.get(this.draftKey);
     if (parked) { this.edit = parked.edit; this.applySourceInput = parked.applySourceInput; }
     this.markdown = !leaf.skill && /\.(md|markdown)$/i.test(leaf.path); this.html = !leaf.skill && /\.html?$/i.test(leaf.path); this.source = !this.html;
-    this.codeFile = !leaf.skill && !this.markdown && !isImage(leaf.path) && !PDF(leaf.path) && hasCap(CAP.source);
+    this.codeFile = !leaf.skill && !this.markdown && !isImage(leaf.path) && !PDF(leaf.path);
     this.text = ''; this.targetLine = 0; this.disposed = false;
     this.stamp = null; this.probing = false; this.note = parked?.saveNote || ''; this.noteTimer = 0;
     this.matchStatus = ''; this.plainView = null; this.markdownView = null; this.loadedLines = null;

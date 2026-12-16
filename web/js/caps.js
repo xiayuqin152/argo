@@ -11,7 +11,7 @@
 import { bus } from './util.js';
 
 export const CAP = {
-  source: 'files.source',        // text revisions and symbol navigation on this host
+  source: 'files.source',        // symbol navigation, including references and outlines
   desktopRouter: 'desktop.router', // this daemon is the Mac app's local serve: GET /api/hosts and /api/hosts/{id}/…
 };
 

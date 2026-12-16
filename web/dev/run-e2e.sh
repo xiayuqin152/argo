@@ -446,6 +446,7 @@ REAL_SCRIPTS=(
   e2e-statusbar-agents.mjs
   e2e-file-changes.mjs
   e2e-code-reader.mjs
+  e2e-code-hosts.mjs
   e2e-workspace-notes.mjs
   e2e-workspace-status.mjs
   e2e-workspace-lineage.mjs
@@ -543,21 +544,6 @@ run_script() {
   if [[ "$name" == e2e-agent-exit-shell-legacy.mjs || "$name" == e2e-agent-exit-shell-matrix.mjs ]]; then
     if [[ ! -f "${ARGO_E2E_OLD_PTYD:-}" || ! -x "${ARGO_E2E_OLD_PTYD:-}" ]]; then
       printf '%s|SKIP|0.0|需要 ARGO_E2E_OLD_PTYD 指向 release-agent 之前的可执行旧 Argo binary\n' "$name" >"$ROWDIR/$index.row"
-      return
-    fi
-  fi
-  if grep -q 'openvscode-server-v1\.109\.5-linux-x64\.tar\.gz' "$script" 2>/dev/null; then
-    local tar="${LOOM_VSCODE_TARBALL:-/tmp/ovs/openvscode-server-v1.109.5-linux-x64.tar.gz}"
-    if [[ ! -f "$tar" ]]; then
-      printf '%s|SKIP|0.0|需要 openvscode-server tarball（%s）\n' "$name" "$tar" >"$ROWDIR/$index.row"
-      return
-    fi
-  fi
-  # A real workbench also needs the pinned language pack, which is a private
-  # fixture (not downloaded by the suite).
-  if grep -q 'LOOM_VSCODE_LANGPACK' "$script" 2>/dev/null; then
-    if [[ -z "${LOOM_VSCODE_LANGPACK:-}" || ! -f "${LOOM_VSCODE_LANGPACK}/package.json" ]]; then
-      printf '%s|SKIP|0.0|需要 LOOM_VSCODE_LANGPACK（已解包的简体中文语言包）\n' "$name" >"$ROWDIR/$index.row"
       return
     fi
   fi

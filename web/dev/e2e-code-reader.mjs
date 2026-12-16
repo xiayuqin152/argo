@@ -221,6 +221,24 @@ try {
   await until(`!document.querySelector('.file-group') && ${group}?.id === ${term}`, 'close after both saves');
   ok(fs.readFileSync(path.join(cwd, 'main.go'),'utf8') === '// first\n' + caller &&
     fs.readFileSync(path.join(cwd,'label.go'),'utf8') === '// other\n' + definition, 'both files saved exactly once');
+  await ev(`${row('large.go')}.click()`);
+  await until(`${pane}?.readonlyText && ${pane}.partial && ${pane}.text?.startsWith('package sample')`, 'large text is readable, with a bounded prefix');
+  ok(await ev(`!${pane}.edit && !${pane}.code && ${pane}.saveButton.hidden && ${pane}.statusEl.textContent.includes('开头部分')`),
+    'bounded reads cannot save a truncated file');
+  await ev(`${row('page.html')}.click()`);
+  const frame = `${pane}?.body.querySelector('iframe.file-html')`;
+  await until(`${frame}?.srcdoc.includes('<h1>Argo</h1>')`, 'HTML opens as a document');
+  await ev(`${pane}.sourceButton.click()`);
+  await until(`${code}?.view.state.doc.toString().includes('<h1>Argo</h1>')`, 'HTML source editor');
+  await insert('<!-- draft -->\n');
+  await ev(`${pane}.sourceButton.click()`);
+  await until(`${frame}?.srcdoc.includes('draft') && ${pane}.edit.dirty`, 'HTML preview uses unsaved text');
+  await ev(`${pane}.sourceButton.click()`);
+  await until(`${code}?.view.state.doc.toString().startsWith('<!-- draft -->')`, 'switching back keeps the draft');
+  await close();
+  await chooseClose('放弃修改');
+  await until(`!document.querySelector('.file-group') && ${group}?.id === ${term}`, 'return from HTML');
+  ok(fs.readFileSync(path.join(cwd, 'page.html'), 'utf8') === '<!doctype html><h1>Argo</h1>', 'no write when previewing an HTML draft');
   ok(!seen.some(path => path.includes('/vscode/')), 'no embedded IDE requests');
   ok(!errors.length, errors.join('\n') || 'no uncaught errors');
 } catch (error) {

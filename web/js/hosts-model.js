@@ -7,7 +7,7 @@
 //     name, local or remote, connecting / online / deferred / offline / stopped /
 //     needs-pairing, the recovery attempt and the one action that helps;
 //   - the local serve's router (`GET /api/hosts`) lists the hosts it can route
-//     to, with their capabilities and editor origin.
+//     to, with their capabilities.
 // A host is usable only when both agree: the shell says it is online and the
 // router has it. A plain browser has no shell, so the router alone decides.
 //
