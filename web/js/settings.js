@@ -54,7 +54,6 @@ import { effectiveAppearance } from './appearance.js';
 import { PERFORMANCE_MODE_LABELS } from './performance-model.js';
 import { termPoolMax } from './termpool.js';
 import { editorLimits } from './layout-model.js';
-import { SIDEBAR_STYLE_KEY, DEFAULT_SIDEBAR_STYLE, normalizeSidebarStyle } from './sidebar-model.js';
 import { BROWSER_DARK_LABELS } from './browser-dark-model.js';
 import { themeById } from './terminal-themes.js';
 import { termThemeRow } from './term-theme-settings.js';
@@ -114,7 +113,6 @@ bus.on('settings-external', ({ keys }) => {
   if (open && keys.some((key) => ['workspaceMode', 'chatFoldPrompts', 'chatTextSize', 'chatWidth', 'uiAppearance', 'performanceMode', 'termThemeDark', 'termThemeLight', 'chatThemeDark', 'chatThemeLight', 'termScrollback'].includes(key))) page?.render();
 });
 bus.on('performance-mode', () => { if (open) page?.render(); });
-bus.on('sidebar-style', () => { if (open) page?.render(); });
 
 let cookieListener = false;
 export function initSettings(host) {
@@ -201,7 +199,6 @@ const agentNotifySoundWhy = () => agentNotifyWhy() || (!shellHas(SHELL_CAP.agent
 export const SETTINGS_INDEX = [
   { cat: 'appearance', sel: '[data-key="workspaceMode"]', label: '工作模式', k: '界面 切换 会话 聊天 终端 工作模式 chat terminal' },
   { cat: 'appearance', sel: '[data-key="uiAppearance"]', label: '界面外观', k: '暗色 亮色 浅色 深色 跟随系统 主题 外观 appearance theme dark light system' },
-  { cat: 'appearance', sel: '[data-key="sidebarStyle"]', label: '侧栏风格', k: '侧栏 侧边栏 sidebar persona 经典 风格 样式' },
   { cat: 'appearance', sel: '[data-key="termThemeDark"]', label: '暗色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme dracula nord solarized gruvbox tokyo catppuccin' },
   { cat: 'appearance', sel: '[data-key="termThemeLight"]', label: '亮色外观时的终端配色', k: '终端 配色 主题 颜色 色板 theme color scheme solarized github one light' },
   { cat: 'appearance', sel: '[data-key="chatWidth"]', label: '会话行宽', k: '聊天 阅读 宽度 布局 紧凑 舒适 宽屏 铺满 全屏 chat reading width wide' },
@@ -320,9 +317,7 @@ function buildPage({ quiet = false } = {}) {
         h('div.set-row', h('div.lbl', '工作模式', h('small', '会话适合跟进任务和阅读结果。终端适合直接操作命令行。切换时保留进程和分栏。')),
           seg('workspaceMode', [['session', '会话'], ['terminal', '终端']], '工作模式', s)),
         h('div.set-row', h('div.lbl', '界面外观', h('small', '选择跟随系统时，窗口和页面一起切换。')),
-          seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s)),
-        h('div.set-row', h('div.lbl', '侧栏风格', h('small', 'Persona 提供状态筛选和批量已读。经典布局显示 CLI 标志与模型。')),
-          sidebarStyleSeg())),
+          seg('uiAppearance', [['dark', APPEARANCE_LABELS.dark], ['light', APPEARANCE_LABELS.light], ['system', APPEARANCE_LABELS.system]], '界面外观', s))),
       h('div.set-group', h('h3', '会话阅读'),
         h('div.set-row', h('div.lbl', '会话行宽', h('small', '正文和输入框同时调整。分屏时自动适应窗格。')),
           seg('chatWidth', CHAT_WIDTHS, '会话行宽', s)),
@@ -1151,24 +1146,6 @@ function fontFamilyInput(s) {
       decorateRow(e.target);
     } });
   return h('span.set-font', input, list);
-}
-function readSidebarStyleSetting() {
-  try {
-    return normalizeSidebarStyle(typeof localStorage !== 'undefined' ? localStorage.getItem(SIDEBAR_STYLE_KEY) : null);
-  } catch { return DEFAULT_SIDEBAR_STYLE; }
-}
-function writeSidebarStyleSetting(next) {
-  const value = normalizeSidebarStyle(next);
-  try { if (typeof localStorage !== 'undefined') localStorage.setItem(SIDEBAR_STYLE_KEY, value); } catch {}
-  bus.emit('sidebar-style-request', value);
-  page?.render();
-}
-function sidebarStyleSeg() {
-  const cur = readSidebarStyleSetting();
-  return h('div.seg', { role: 'group', 'aria-label': '侧栏风格', dataset: { key: 'sidebarStyle' } },
-    [['persona', 'Persona（默认）'], ['classic', '经典']].map(([v, text]) =>
-      h('button', { type: 'button', 'aria-pressed': cur === v ? 'true' : 'false', dataset: { key: 'sidebarStyle:' + v },
-        onclick: () => writeSidebarStyleSetting(v) }, text)));
 }
 function seg(key, opts, label, s) {
   labels[key] = label;

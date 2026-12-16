@@ -479,15 +479,6 @@ export function justStarted(seen, items, now = Date.now()) {
 // touch, which may become a scroll, are left to their own handlers).
 export const selectsOnPress = (e) => e.button === 0 && e.pointerType !== 'touch' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
 
-// Dual-style sidebar preference ('persona' default <-> 'classic' fallback).
-export const SIDEBAR_STYLE_KEY = 'argo.sidebar.style';
-export const DEFAULT_SIDEBAR_STYLE = 'persona';
-export function normalizeSidebarStyle(raw) {
-  if (typeof raw !== 'string') return DEFAULT_SIDEBAR_STYLE;
-  const trimmed = raw.trim().replace(/^"|"$/g, '');
-  return trimmed === 'classic' ? 'classic' : 'persona';
-}
-
 // Persona sidebar quick status filters (pure predicate + summary counter).
 export const SIDEBAR_FILTERS = Object.freeze(['all', 'unseen', 'working', 'attention', 'pinned']);
 
@@ -536,14 +527,4 @@ export function rowTrailingSignal({ word = null, cache = '', indicator = '', age
   if (indicator === 'interrupted') return { text: statusText('interrupted'), tone: 'interrupted' };
   if (age) return { text: age, tone: 'age' };
   return null;
-}
-
-export function personaTrailingMeta(row, { word = undefined, cache = '', indicator = undefined, age = undefined, now = Date.now() } = {}) {
-  if (!row) return null;
-  return rowTrailingSignal({
-    word: word === undefined ? rowWord(row, now) : word,
-    cache,
-    indicator: indicator === undefined ? sidebarRowIndicator(row) : indicator,
-    age: age === undefined ? rowAge(row, now) : age,
-  });
 }

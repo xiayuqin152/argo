@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ambiguousProjectNames, ageText, cleanShellHosts, directoryOf, makeCatalog, mergeHosts, parseCatalog,
+  ageText, cleanShellHosts, directoryOf, makeCatalog, mergeHosts, parseCatalog,
   sameViews, startupTarget, stateText, statusLine, summarize,
 } from '../../js/hosts-model.js';
 
@@ -117,11 +117,6 @@ test('an incompatible host can reconnect after a server-side update', () => {
   assert.deepEqual(v.action, { op: 'reconnect', label: '更新后重连', interactive: true });
   assert.equal(stateText(v), '需要升级');
   assert.equal(summarize(views).tone, 'warn');
-});
-
-test('only a project name that exists on more than one host is told apart in words', () => {
-  const by = new Map([[LOCAL, [{ name: 'loom' }, { name: 'docs' }]], [DEV, [{ name: 'Loom ' }, { name: 'api' }]]]);
-  assert.deepEqual([...ambiguousProjectNames(by)], ['loom'], 'case and padding do not make a different project');
 });
 
 test('a catalog snapshot only restores rows that can be shown, and only for its own host', () => {

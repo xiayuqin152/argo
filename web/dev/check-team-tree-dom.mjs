@@ -241,7 +241,7 @@ function renderSidebar(history, tasksByWs = {}, { active = 'ws', open = true } =
   sidebarApp.agentsByWs.set('ws', [agent, { ...agent, run: 'ordinary', terminal: 'plain', title: '预览', leader: false, members: [], created: new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString() }]);
   const out = [], drawnItems = [];
   sidebar.namespace.renderProjects({ view: { id: 'self', kind: 'local', name: '本地' }, focused: true, projects, workspaces },
-    { multi: false, needle: '', tagged: new Set(), out, currentAgent: 'term', nextGroups: new Map(), drawnItems, cards: new Map() });
+    { multi: false, needle: '', activeFilter: 'all', out, currentAgent: 'term', nextGroups: new Map(), drawnItems, cards: new Map() });
   for (const node of out) if (node._sidebarChildren) node.replaceChildren(...node._sidebarChildren);
   tree.replaceChildren(...out);
   const rows = tree.querySelectorAll('.t-row');
@@ -274,7 +274,7 @@ sidebarApp.wsId = 'ws';
 background.byWs = { ws: [standalone] };
 const emptyOut = [], emptyDrawn = [];
 sidebar.namespace.renderProjects({ view: { id: 'self', kind: 'local', name: '本地' }, focused: true, projects, workspaces: [] },
-  { multi: false, needle: '', tagged: new Set(), out: emptyOut, currentAgent: 'term', nextGroups: new Map(), drawnItems: emptyDrawn, cards: new Map() });
+  { multi: false, needle: '', activeFilter: 'all', out: emptyOut, currentAgent: 'term', nextGroups: new Map(), drawnItems: emptyDrawn, cards: new Map() });
 for (const node of emptyOut) if (node._sidebarChildren) node.replaceChildren(...node._sidebarChildren);
 tree.replaceChildren(...emptyOut);
 assert.equal(tree.querySelectorAll('.bgtasks-row, .bgtask-row, .bgteam-row, .bgtasks-more, .ws-card').length, 0);

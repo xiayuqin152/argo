@@ -809,7 +809,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   & p { margin-block: .55em; }
   & :not(pre) > code {
     color: inherit;
-    font-size: .9em;
+    font-size: 90%;
     background: color-mix(in srgb, var(--foreground) 3%, transparent);
     border-color: color-mix(in srgb, var(--foreground) 9%, transparent);
     padding: 1px 5px;
@@ -824,7 +824,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   & .chat-message-content {
     border-inline-start: 2px solid var(--session-line);
     padding: 4px 0 4px 13px;
-    font-size: calc(var(--fs-reading) - 1px);
+    font-size: calc(var(--fs-reading) * .94);
     color: color-mix(in srgb, var(--foreground) 44%, var(--session-meta));
   }
   & .chat-message-actions { margin: 0 0 -14px 12px; }

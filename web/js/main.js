@@ -1504,11 +1504,6 @@ C('toggleWorkspaceMode', '切换工作模式（会话 / 终端）', () => {
   saveSettings();
   return true;
 }, undefined, { category: '视图', keywords: '聊天 界面 会话 终端 chat terminal' });
-C('toggleSidebarStyle', '切换侧边栏风格（Persona / 经典）', () => {
-  const next = sidebar.toggleSidebarStyle();
-  toast(`侧边栏已切换为「${next === 'persona' ? 'Persona' : '经典'}」风格`);
-  return true;
-}, undefined, { icon: 'layoutLeft', category: '视图', keywords: '侧边栏 风格 样式 切换 persona classic 经典 sidebar style' });
 C('focusTerminal', '聚焦终端', () => { if (!term.focusCurrent()) term.newTerminal(); return true; }, 'Mod+Ctrl+`', { icon: 'terminal', category: '终端', enabled: needCtx });
 C('focusLastTerminal', '回到上一个终端', () => focusLastTerminal(), 'Mod+Ctrl+\\', { icon: 'back', category: '终端', enabled: needWs });
 // A-01: keyboard regions (regions.js). The sidebar command also shows a

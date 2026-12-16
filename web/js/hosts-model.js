@@ -197,22 +197,6 @@ export function summarize(views) {
   return { total, online, tone, label };
 }
 
-// Project names that exist on more than one host. Those rows say whose they
-// are in words; any other row is told apart by the host mark alone.
-export function ambiguousProjectNames(byHost) {
-  const seen = new Map();
-  for (const [hostID, projects] of byHost) {
-    for (const p of projects || []) {
-      const key = String(p?.name || '').trim().toLocaleLowerCase();
-      if (!key) continue;
-      let hosts = seen.get(key);
-      if (!hosts) { hosts = new Set(); seen.set(key, hosts); }
-      hosts.add(hostID);
-    }
-  }
-  return new Set([...seen].filter(([, hosts]) => hosts.size > 1).map(([name]) => name));
-}
-
 // ---------- catalog snapshots ----------
 
 // What an offline host still shows: its projects and workspaces as last read.

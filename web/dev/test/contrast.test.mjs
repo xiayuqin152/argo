@@ -75,7 +75,6 @@ test('WOW-03/06 question and error text on sidebar rows and the pane-head chip',
   }
 });
 test('Orca project folder glyph and empty-focus hint stay readable', () => {
-  assert.match(css, /\.t-row\.project-row \.project-ico \{[^}]*color: var\(--muted-foreground\)/, 'project folder uses muted foreground');
   assert.ok(ratio(tok('muted-foreground'), tok('worktree-sidebar')) >= 4.5, 'project glyph on the sidebar');
   const hint = mix(tok('agent-question'), 0.10, tok('worktree-sidebar'));
   assert.ok(ratio(tok('agent-question-text'), hint) >= 4.5, 'empty-focus hint on its orange wash');

@@ -87,7 +87,6 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = 
     hostViews: () => hosts || [{ id: 'host', name: 'Local', kind: 'local', online: true }],
     catalogOf: id => catalogs?.get(id) || null,
     catalogIssue: () => null, authFailed: () => false, stateText: () => '', ageText: () => '',
-    ambiguousProjectNames: () => new Set(),
     workspaceLineage: (list) => { lineageCalls++; return workspaceLineage(list); },
     visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,

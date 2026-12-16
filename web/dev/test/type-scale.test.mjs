@@ -21,12 +21,12 @@ test('type scale for chrome, standard titles, sessions and page headings', () =>
   assert.deepEqual(tokens, { '--fs-xs': '10px', '--fs-sm': '11px', '--fs-md': '12px', '--fs-lg': '13px', '--fs-xl': '14px', '--fs-reading': '15px', '--fs-brand': '19px', '--fs-title': '20px' });
 });
 
-// 14 px for page, dialog and project titles; the page body stays at 13 px.
-const TITLES = ['.dialog header h2', '.asp-title', '.ctx-empty h3', '.no-project h3', '.ov-empty h3', '.bw-start h3', '.consult-form h2, .consult-record h2', '.t-row.project-row', '.team-detail-heading h2'];
+// 14 px for page and dialog titles; the page body stays at 13 px.
+const TITLES = ['.dialog header h2', '.asp-title', '.ctx-empty h3', '.no-project h3', '.ov-empty h3', '.bw-start h3', '.consult-form h2, .consult-record h2', '.team-detail-heading h2'];
 // Chat transcript reading uses the same 14 px tier.
 // Page/dialog body copy below retains the independent 13 px requirement.
 const CHAT_READING = ['.agent-chat', '.chat-empty h3'];
-test('--fs-xl is used by page/project titles and chat reading', () => {
+test('--fs-xl is used by page titles and chat reading', () => {
   const users = [];
   for (const f of files) {
     for (const m of strip(fs.readFileSync(path.join(CSS, f), 'utf8')).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
@@ -55,9 +55,9 @@ test('no stylesheet sets a literal font size outside the tokens', () => {
 
 test('the sidebar uses compact disclosure typography and the topic follows row selection', () => {
   const rule = (sel) => [...app.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((m) => m[1].trim() === sel)?.[2] || '';
-  assert.match(rule('.t-row.agent-row'), /font-size:\s*var\(--fs-sm\)/);
+  assert.match(rule('#sidebar .ws-card > .t-row.agent-row'), /font-size:\s*var\(--fs-md\)/);
   assert.match(rule('.t-row.agent-row .agent-title-topic'), /color:\s*inherit/);
   assert.match(rule('.t-row.agent-row .agent-title-field'), /color:\s*var\(--muted-foreground\)/);
-  assert.match(rule('.t-row.agent-row'), /min-height:\s*28px/, 'published 4438 agent rows keep a 28px minimum single line');
-  assert.match(rule('.t-row.ws-row .nm'), /font-size:\s*var\(--fs-lg\)/);
+  assert.match(rule('#sidebar .ws-card > .t-row.agent-row'), /min-height:\s*30px/);
+  assert.match(rule('#sidebar .t-row.ws-row .nm'), /font-size:\s*var\(--fs-md\)/);
 });

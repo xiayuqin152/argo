@@ -36,10 +36,9 @@ const terminalSource = read('js/terminals.js');
 const statusSource = terminalSource.slice(terminalSource.indexOf('const STATUS_CLASS = {'), terminalSource.indexOf('export { statusText }'));
 const noop = () => null;
 
-function createSidebarPage({ initialStyle = null, agentsByWs = null, pinnedWorkspaces = [], pinnedProjects = [], hosts = null, projects = null, workspaces = null, markSeenImpl = null } = {}) {
+function createSidebarPage({ agentsByWs = null, pinnedWorkspaces = [], pinnedProjects = [], hosts = null, projects = null, workspaces = null, markSeenImpl = null } = {}) {
   const dom = createDOM();
-  if (initialStyle !== null) dom.storage.setItem(model.SIDEBAR_STYLE_KEY, initialStyle);
-  const counts = {}, calls = [], markSeenCalls = [], styleEvents = [];
+  const counts = {}, calls = [], markSeenCalls = [];
   let created = 0;
 
   Object.defineProperty(dom.Node.prototype, 'attributes', { get() {
@@ -155,20 +154,18 @@ function createSidebarPage({ initialStyle = null, agentsByWs = null, pinnedWorks
       getRoot: () => sideNode,
       getTree: () => treeEl,
       getSearch: () => searchEl,
-      getSidebarStyle, setSidebarStyle, toggleSidebarStyle,
       getStatusFilter, setStatusFilter,
       collapse: (id) => toggleWorkspace(id),
       toggleProj: (id) => toggleProject(id),
       setQuery: (value) => { q = value; searchEl.value = value; render(); },
     };
-  `, Object.assign(context, { calls }), { filename: 'sidebar-dual-style.fixture.js' });
+  `, Object.assign(context, { calls }), { filename: 'sidebar-layout.fixture.js' });
   const fixture = sandbox.fixture;
-  fixture.bus.on('sidebar-style', (style) => styleEvents.push(style));
   fixture.init();
   fixture.render();
   const reset = () => { created = 0; for (const k of Object.keys(counts)) delete counts[k]; };
   return {
-    ...dom, ...fixture, app, counts, calls, markSeenCalls, styleEvents, reset,
+    ...dom, ...fixture, app, counts, calls, markSeenCalls, reset,
     get created() { return created; },
     row: (id) => fixture.getTree().querySelector(`[data-id="agent:${id}"]`),
     card: (ws) => fixture.getTree().querySelector(`[data-ws-card="${ws}"]`),
@@ -176,17 +173,6 @@ function createSidebarPage({ initialStyle = null, agentsByWs = null, pinnedWorks
 }
 
 // ---------- 1. Pure model helpers ----------
-
-test('normalizeSidebarStyle defaults to persona and accepts classic / JSON-quoted values', () => {
-  assert.equal(model.SIDEBAR_STYLE_KEY, 'argo.sidebar.style');
-  assert.equal(model.normalizeSidebarStyle(null), 'persona');
-  assert.equal(model.normalizeSidebarStyle(undefined), 'persona');
-  assert.equal(model.normalizeSidebarStyle(''), 'persona');
-  assert.equal(model.normalizeSidebarStyle('persona'), 'persona');
-  assert.equal(model.normalizeSidebarStyle('classic'), 'classic');
-  assert.equal(model.normalizeSidebarStyle('"classic"'), 'classic');
-  assert.equal(model.normalizeSidebarStyle('unknown-theme'), 'persona');
-});
 
 test('matchesStatusFilter and summarizeSidebarCounts stay mutually consistent across all states', () => {
   const now = Date.parse('2026-12-08T12:00:00Z');
@@ -244,7 +230,7 @@ test('rowTrailingSignal prioritizes urgent word > expiring cache > unseen > inte
   assert.equal(model.rowTrailingSignal({ word: null, cache: '', age: '' }), null);
 });
 
-test('personaTrailingMeta distinguishes unread-done, interrupted, background, seen, idle and urgent states', () => {
+test('row trailing signals distinguish unread, interrupted, background, seen, idle and urgent states', () => {
   const now = Date.parse('2026-12-08T12:00:00Z');
   const ago = (ms) => new Date(now - ms).toISOString();
   const managed = [
@@ -264,41 +250,40 @@ test('personaTrailingMeta distinguishes unread-done, interrupted, background, se
     { id: 't-u-int', ws: 'w0', alive: true, created: ago(15 * 60e3), unmanaged: { engine: 'claude', state: 'interrupted', stateAt: ago(7 * 60e3) } },
   ];
   const byTerm = new Map(model.agentRows('w0', managed, terms, now).map((r) => [r.terminalId, r]));
-
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-wait'), { now }), { text: '等你回答', tone: 'waiting' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-err'), { now }), { text: '上游出错', tone: 'error' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-stuck'), { now }), { text: '疑似卡住 15 分', tone: 'stuck' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-unseen'), { cache: '缓存 2 分', now }), { text: '缓存 2 分', tone: 'cache' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-unseen'), { now }), { text: '未看', tone: 'unseen' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-u-unseen'), { now }), { text: '未看', tone: 'unseen' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-int'), { now }), { text: '已中断', tone: 'interrupted' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-u-int'), { now }), { text: '已中断', tone: 'interrupted' });
+  const trailing = (row, { now, cache }) => model.rowTrailingSignal({
+    word: model.rowWord(row, now), cache, indicator: model.sidebarRowIndicator(row), age: model.rowAge(row, now),
+  });
+  assert.deepEqual(trailing(byTerm.get('t-wait'), { now }), { text: '等你回答', tone: 'waiting' });
+  assert.deepEqual(trailing(byTerm.get('t-err'), { now }), { text: '上游出错', tone: 'error' });
+  assert.deepEqual(trailing(byTerm.get('t-stuck'), { now }), { text: '疑似卡住 15 分', tone: 'stuck' });
+  assert.deepEqual(trailing(byTerm.get('t-unseen'), { cache: '缓存 2 分', now }), { text: '缓存 2 分', tone: 'cache' });
+  assert.deepEqual(trailing(byTerm.get('t-unseen'), { now }), { text: '未看', tone: 'unseen' });
+  assert.deepEqual(trailing(byTerm.get('t-u-unseen'), { now }), { text: '未看', tone: 'unseen' });
+  assert.deepEqual(trailing(byTerm.get('t-int'), { now }), { text: '已中断', tone: 'interrupted' });
+  assert.deepEqual(trailing(byTerm.get('t-u-int'), { now }), { text: '已中断', tone: 'interrupted' });
   assert.equal(model.sidebarRowIndicator(byTerm.get('t-int-bg')), 'background');
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-int-bg'), { now }), { text: '3m', tone: 'age' });
+  assert.deepEqual(trailing(byTerm.get('t-int-bg'), { now }), { text: '3m', tone: 'age' });
   assert.equal(model.sidebarRowIndicator(byTerm.get('t-unseen-bg')), 'background');
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-unseen-bg'), { now }), { text: '3m', tone: 'age' });
+  assert.deepEqual(trailing(byTerm.get('t-unseen-bg'), { now }), { text: '3m', tone: 'age' });
   assert.equal(model.sidebarRowIndicator(byTerm.get('t-ask')), 'waiting');
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-ask'), { now }), { text: '5m', tone: 'age' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-seen'), { now }), { text: '2h', tone: 'age' });
-  assert.deepEqual(model.personaTrailingMeta(byTerm.get('t-idle'), { now }), { text: '4d', tone: 'age' });
-  assert.equal(model.personaTrailingMeta(null, { now }), null);
+  assert.deepEqual(trailing(byTerm.get('t-ask'), { now }), { text: '5m', tone: 'age' });
+  assert.deepEqual(trailing(byTerm.get('t-seen'), { now }), { text: '2h', tone: 'age' });
+  assert.deepEqual(trailing(byTerm.get('t-idle'), { now }), { text: '4d', tone: 'age' });
+  assert.equal(model.rowTrailingSignal(), null);
 });
 
-// ---------- 2. Dual-style toggling, persistence, and DOM parity ----------
+// ---------- 2. Sidebar structure and incremental redraw ----------
 
-test('dual-style sidebar defaults to persona, toggles cleanly to classic, persists to localStorage, and preserves DOM contracts', () => {
+test('one sidebar keeps tree semantics and all nodes on a hot redraw', () => {
   const p = createSidebarPage();
   const root = p.getRoot();
   assert.deepEqual(root.querySelectorAll('.sb-nav .sb-nav-item').map((item) => item.textContent), ['历史会话', '后台任务', '']);
   assert.equal(root.querySelector('.sb-more').getAttribute('aria-label'), '更多工具');
   assert.equal(root.querySelector('.sb-style-toggle'), null);
   assert.equal(p.row('t-work').querySelector('.logo'), null);
-  assert.equal(p.getSidebarStyle(), 'persona');
-  assert.equal(root.dataset.sidebarStyle, 'persona');
   assert.equal(root.dataset.multiHost, 'false');
   assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2');
 
-  // Snapshot underlying treeitem DOM contracts in Persona mode.
   const treeContract = () => p.getTree().querySelectorAll('[role="treeitem"]').map((n) => ({
     id: n.dataset.id,
     ws: n.dataset.ws || '',
@@ -307,76 +292,48 @@ test('dual-style sidebar defaults to persona, toggles cleanly to classic, persis
     selected: n.getAttribute('aria-selected'),
     label: n.getAttribute('aria-label'),
   }));
-  const personaContract = treeContract();
-
-  p.toggleSidebarStyle();
-  assert.equal(p.getSidebarStyle(), 'classic');
-  assert.equal(root.dataset.sidebarStyle, 'classic');
-  assert.equal(p.storage.getItem(model.SIDEBAR_STYLE_KEY), 'classic');
-  assert.equal(p.card('w0').querySelector('.ws-agents-toggle span').textContent, '2 agents');
-  assert.deepEqual(p.styleEvents, ['classic']);
-
-  // Underlying treeitem DOM contracts are 100% identical in Classic and Persona!
-  const classicContract = treeContract();
-  assert.deepEqual(classicContract, personaContract, 'Persona and Classic expose identical treeitem DOM contracts');
-
-  // Re-opening a fresh sidebar restores persisted 'classic' from localStorage.
-  const reloaded = createSidebarPage({ initialStyle: p.storage.getItem(model.SIDEBAR_STYLE_KEY) });
-  assert.equal(reloaded.getSidebarStyle(), 'classic');
-  assert.equal(reloaded.getRoot().dataset.sidebarStyle, 'classic');
-
-  // Toggle back to Persona via API.
-  assert.equal(reloaded.toggleSidebarStyle(), 'persona');
-  assert.equal(reloaded.storage.getItem(model.SIDEBAR_STYLE_KEY), 'persona');
-  assert.equal(reloaded.getRoot().dataset.sidebarStyle, 'persona');
-
-  // W8 cache stays hot in both modes (0 element allocations on identical re-render).
-  for (const mode of ['persona', 'classic']) {
-    p.setSidebarStyle(mode);
-    p.reset();
-    p.render();
-    assert.equal(p.created, 0, `${mode}: identical re-render creates 0 DOM nodes`);
-    assert.ok((p.counts['patch.sidebarGroupKept'] || 0) >= 2, `${mode}: W8 group cache hits`);
-  }
+  const initial = treeContract();
+  p.reset();
+  p.render();
+  assert.deepEqual(treeContract(), initial);
+    assert.equal(p.created, 0, 'identical re-render creates no DOM nodes');
+  assert.ok(p.counts['patch.sidebarGroupKept'] >= 2);
 });
 
 // ---------- 3. Zero literal 'unknown' & signal-first trailing slot ----------
 
-test('empty model renders zero literal "unknown" in both Persona and Classic, while trailing slot surfaces urgent word or recency age', () => {
+test('empty model omits the label while the trailing slot surfaces status or recency', () => {
   const p = createSidebarPage();
-  for (const mode of ['persona', 'classic']) {
-    p.setSidebarStyle(mode);
-    const waitRow = p.row('t-wait');
-    const unseenRow = p.row('t-unseen');
-    const workRow = p.row('t-work');
-    const errRow = p.row('t-err');
-    const seenRow = p.row('t-seen');
+  const waitRow = p.row('t-wait');
+  const unseenRow = p.row('t-unseen');
+  const workRow = p.row('t-work');
+  const errRow = p.row('t-err');
+  const seenRow = p.row('t-seen');
 
-    // Rows without a reported model have NO .agent-model and NO literal 'unknown'.
-    assert.equal(waitRow.querySelector('.agent-model'), null, `${mode}: empty model omits .agent-model`);
-    assert.equal(unseenRow.querySelector('.agent-model'), null);
-    assert.equal(waitRow.textContent.includes('unknown'), false, `${mode}: no literal "unknown"`);
-    assert.equal(unseenRow.textContent.includes('unknown'), false);
+  // Rows without a reported model have NO .agent-model and NO literal 'unknown'.
+  assert.equal(waitRow.querySelector('.agent-model'), null, `empty model omits .agent-model`);
+  assert.equal(unseenRow.querySelector('.agent-model'), null);
+  assert.equal(waitRow.textContent.includes('unknown'), false, `no literal "unknown"`);
+  assert.equal(unseenRow.textContent.includes('unknown'), false);
 
-    // Rows with a reported model still show shortened alias with exact title.
-    assert.equal(workRow.querySelector('.agent-model').textContent, 'sonnet 4.6');
-    assert.equal(workRow.querySelector('.agent-model').getAttribute('title'), 'claude-sonnet-4-6');
-    assert.equal(workRow.classList.contains('is-working'), true);
+  // Rows with a reported model still show shortened alias with exact title.
+  assert.equal(workRow.querySelector('.agent-model').textContent, 'sonnet 4.6');
+  assert.equal(workRow.querySelector('.agent-model').getAttribute('title'), 'claude-sonnet-4-6');
+  assert.equal(workRow.classList.contains('is-working'), true);
 
-    // Trailing signal slot carries urgent word > unseen > interrupted > age.
-    assert.equal(waitRow.querySelector('.agent-trailing').dataset.tone, 'waiting');
-    assert.equal(waitRow.querySelector('.agent-trailing').textContent, '等你回答');
-    assert.equal(errRow.querySelector('.agent-trailing').dataset.tone, 'error');
-    assert.equal(errRow.querySelector('.agent-trailing').textContent, '上游出错');
-    assert.equal(unseenRow.classList.contains('is-unread-done'), true);
-    assert.equal(unseenRow.querySelector('.agent-trailing').dataset.tone, 'unseen');
-    assert.equal(unseenRow.querySelector('.agent-trailing').textContent, '未看');
-    assert.match(unseenRow.querySelector('.agent-trailing').getAttribute('title'), /^未看 · 4m$/);
-    assert.match(unseenRow.getAttribute('title'), /状态已持续 4m/);
-    assert.equal(seenRow.classList.contains('is-unread-done'), false);
-    assert.equal(seenRow.querySelector('.agent-trailing').dataset.tone, 'age');
-    assert.equal(seenRow.querySelector('.agent-trailing').textContent, '3h');
-  }
+  // Trailing signal slot carries urgent word > unseen > interrupted > age.
+  assert.equal(waitRow.querySelector('.agent-trailing').dataset.tone, 'waiting');
+  assert.equal(waitRow.querySelector('.agent-trailing').textContent, '等你回答');
+  assert.equal(errRow.querySelector('.agent-trailing').dataset.tone, 'error');
+  assert.equal(errRow.querySelector('.agent-trailing').textContent, '上游出错');
+  assert.equal(unseenRow.classList.contains('is-unread-done'), true);
+  assert.equal(unseenRow.querySelector('.agent-trailing').dataset.tone, 'unseen');
+  assert.equal(unseenRow.querySelector('.agent-trailing').textContent, '未看');
+  assert.match(unseenRow.querySelector('.agent-trailing').getAttribute('title'), /^未看 · 4m$/);
+  assert.match(unseenRow.getAttribute('title'), /状态已持续 4m/);
+  assert.equal(seenRow.classList.contains('is-unread-done'), false);
+  assert.equal(seenRow.querySelector('.agent-trailing').dataset.tone, 'age');
+  assert.equal(seenRow.querySelector('.agent-trailing').textContent, '3h');
 });
 
 test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserves quiet a11y nodes, and invalidates W8 cache on state transitions', () => {
@@ -491,23 +448,23 @@ test('Option C DOM renders .is-unread-done and unseen/interrupted pills, preserv
   const lightSheet = read('css/theme-light.css');
   assert.match(css, /--persona-sidebar:\s*#[a-f\d]{6};/);
   assert.match(lightSheet, /--persona-sidebar:\s*#[a-f\d]{6};/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\]\s*\{[^}]*background:\s*var\(--persona-sidebar\);[^}]*--sidebar-row-surface:\s*var\(--persona-sidebar\);/);
+  assert.match(css, /#sidebar\s*\{[^}]*background:\s*var\(--persona-sidebar\);[^}]*--sidebar-row-surface:\s*var\(--persona-sidebar\);/);
   assert.match(css, /\.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 22%, var\(--muted-foreground\)\);/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row > \.st\.seen,\s*\n#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 56%, var\(--muted-foreground\)\);\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row > \.st\.seen svg circle\s*\{\s*display:\s*none;\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row > \.st\.seen svg path\s*\{[^}]*transform-box:\s*fill-box;[^}]*transform-origin:\s*center;[^}]*transform:\s*scale\(1\.45\)/);
-  assert.match(cssNoComments, /(?:^|\})\s*#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.idle\s*\{\s*opacity:\s*0;\s*\}/);
+  assert.match(css, /#sidebar \.t-row\.ws-row > \.st\.seen,\s*\n#sidebar \.t-row\.agent-row > \.st\.seen\s*\{\s*color:\s*color-mix\(in srgb, var\(--agent-done\) 56%, var\(--muted-foreground\)\);\s*\}/);
+  assert.match(css, /#sidebar \.t-row > \.st\.seen svg circle\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /#sidebar \.t-row > \.st\.seen svg path\s*\{[^}]*transform-box:\s*fill-box;[^}]*transform-origin:\s*center;[^}]*transform:\s*scale\(1\.45\)/);
+  assert.match(cssNoComments, /(?:^|\})\s*#sidebar \.t-row\.agent-row > \.st\.idle\s*\{\s*opacity:\s*0;\s*\}/);
   assert.doesNotMatch(cssNoComments, /\.st\.seen[^{]*\{[^}]*opacity:\s*0(?:\.0+)?\s*[;}]/, '.st.seen must stay visible (bare mint check, never opacity: 0)');
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.ws-card \.ws-row\[aria-selected="true"\]\s*\{[^}]*--sidebar-row-surface:\s*color-mix\(in srgb, var\(--foreground\) 9%, var\(--persona-sidebar\)\);[^}]*background:\s*var\(--sidebar-row-surface\);/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.ws-row\[aria-selected="true"\] \.nm\s*\{\s*color:\s*var\(--foreground\);\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row > \.st\.interrupted\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="unseen"\]\s*\{[^}]*color:\s*var\(--agent-done\)/);
-  assert.match(css, /#sidebar\[data-sidebar-style="persona"\] \.t-row\.agent-row \.agent-trailing\[data-tone="interrupted"\]\s*\{[^}]*color:\s*var\(--sidebar-current-muted\)/);
+  assert.match(css, /#sidebar \.ws-card \.ws-row\[aria-selected="true"\]\s*\{[^}]*--sidebar-row-surface:\s*color-mix\(in srgb, var\(--foreground\) 9%, var\(--persona-sidebar\)\);[^}]*background:\s*var\(--sidebar-row-surface\);/);
+  assert.match(css, /#sidebar \.t-row\.ws-row\[aria-selected="true"\] \.nm\s*\{\s*color:\s*var\(--foreground\);\s*\}/);
+  assert.match(css, /#sidebar \.t-row\.agent-row > \.st\.interrupted\s*\{\s*color:\s*var\(--sidebar-current-muted\);\s*\}/);
+  assert.match(css, /#sidebar \.t-row\.agent-row \.agent-trailing\[data-tone="unseen"\]\s*\{[^}]*color:\s*var\(--agent-done\)/);
+  assert.match(css, /#sidebar \.t-row\.agent-row \.agent-trailing\[data-tone="interrupted"\]\s*\{[^}]*color:\s*var\(--sidebar-current-muted\)/);
 });
 
 // ---------- 4. Quick status filters & transient expansion ----------
 
-test('quick status filters narrow tree with live counts, transiently expand collapsed workspaces, and reset on re-click / Esc / classic switch', () => {
+test('quick status filters narrow tree with live counts, transiently expand collapsed workspaces, and reset on re-click / Esc', () => {
   const p = createSidebarPage({ pinnedWorkspaces: ['w1'] });
   const root = p.getRoot();
   const filterBar = root.querySelector('.sb-agent-filters');
@@ -556,13 +513,6 @@ test('quick status filters narrow tree with live counts, transiently expand coll
   assert.equal(p.getStatusFilter(), 'working');
   p.dispatch(p.getSearch(), 'keydown', { key: 'Escape' });
   assert.equal(p.getStatusFilter(), 'all');
-
-  // Switching to Classic resets active filter so Classic never hides rows behind hidden pills.
-  pill('working').click();
-  assert.equal(p.getStatusFilter(), 'working');
-  p.setSidebarStyle('classic');
-  assert.equal(p.getStatusFilter(), 'all');
-  assert.equal(filterBar.hidden, true);
 });
 
 // ---------- 5. One-click 「全部标为已看」 ----------
@@ -576,12 +526,6 @@ test('Persona mark-all-seen bar calls markSeen on unseen-done cards only and hid
 
   assert.equal(seenBar.hidden, false);
   assert.equal(seenCount.textContent, '1 个完成未看');
-
-  // Classic hides the bar.
-  p.setSidebarStyle('classic');
-  assert.equal(seenBar.hidden, true);
-  p.setSidebarStyle('persona');
-  assert.equal(seenBar.hidden, false);
 
   // Clicking 「全部标为已看」 marks ONLY r-unseen (never r-wait, r-err, or r-work).
   assert.equal(p.row('t-unseen').classList.contains('is-unread-done'), true);
@@ -634,9 +578,7 @@ test('Persona 完成未看 count and 全部标为已看 stay in sync for managed
 
 // ---------- 6. Command palette, Part A relaxations & Part C chrome/tokens ----------
 
-test('command palette registers toggleSidebarStyle and Part A/C caps & tokens match spec', () => {
-  const mainSrc = read('js/main.js');
-  assert.match(mainSrc, /C\('toggleSidebarStyle',\s*'切换侧边栏风格（Persona \/ 经典）'/);
+test('editor caps and sidebar style tokens match the current layout', () => {
 
   // Part A caps (backed by performance-model.js default high profile)
   assert.equal(MAX_EDITOR_TABS, 32);
@@ -691,7 +633,7 @@ test('Persona pinned filter ignores stale layout IDs and preserves pinned projec
   assert.deepEqual(projectRows, ['project:p-empty'], 'pinned empty project stays visible under 已固定 filter');
 });
 
-test('filter bar Esc key, Classic setStatusFilter guard, and cross-tab storage sync work consistently', () => {
+test('Escape in a status filter resets the selection', () => {
   const p = createSidebarPage();
   const root = p.getRoot();
   const filterBar = root.querySelector('.sb-agent-filters');
@@ -702,25 +644,6 @@ test('filter bar Esc key, Classic setStatusFilter guard, and cross-tab storage s
   assert.equal(p.getStatusFilter(), 'working');
   p.dispatch(workingBtn, 'keydown', { key: 'Escape' });
   assert.equal(p.getStatusFilter(), 'all');
-
-  // setStatusFilter in Classic refuses to arm a hidden filter.
-  p.setSidebarStyle('classic');
-  assert.equal(p.setStatusFilter('unseen'), 'all');
-  assert.equal(p.getStatusFilter(), 'all');
-
-  // Cross-tab storage event (including localStorage.clear() key === null) syncs style & emits bus event.
-  p.styleEvents.length = 0;
-  p.storage.removeItem(model.SIDEBAR_STYLE_KEY); // cleared -> defaults to persona
-  p.dispatch(p.window, 'storage', { key: null });
-  assert.equal(p.getSidebarStyle(), 'persona');
-  assert.deepEqual(p.styleEvents, ['persona']);
-
-  p.setStatusFilter('working');
-  p.storage.setItem(model.SIDEBAR_STYLE_KEY, 'classic');
-  p.dispatch(p.window, 'storage', { key: model.SIDEBAR_STYLE_KEY });
-  assert.equal(p.getSidebarStyle(), 'classic');
-  assert.equal(p.getStatusFilter(), 'all', 'cross-tab switch to Classic clears status filter');
-  assert.deepEqual(p.styleEvents, ['persona', 'classic']);
 });
 
 test('Persona mark-all-seen excludes non-sidebar/background cards and guards against rapid double-click', async () => {
@@ -781,7 +704,6 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
     ['light', light, lightTable],
     ['light+HC', lightHc, lightTable],
   ]) {
-    const classicSb = tok('worktree-sidebar');
     const card = tok('card');
     const pane = tok('pane');
     const sb = resolveToken(table, tok, 'persona-sidebar');
@@ -805,9 +727,6 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
     const unseenRowSel = colorMix(tok('agent-done'), 0.16, cardAct);
     const unseenPillBg = colorMix(tok('agent-done'), 0.14, card);
     const interruptedPillBg = colorMix(fg, 0.07, card);
-    const classicCardAct = colorMix(fg, 0.10, classicSb);
-    const classicRowHov = colorMix(tok('accent'), 0.18, classicCardAct);
-    const classicRowSel = colorMix(tok('accent'), 0.70, classicCardAct);
     const pillPress = isLight ? colorMix(fg, 0.08, pane) : colorMix(fg, 0.08, sb);
     const seenBg = colorMix(tok('agent-done'), 0.10, sb);
     const mintSeen = colorMix(tok('agent-done'), 0.56, mf);
@@ -872,18 +791,12 @@ test('Persona sidebar CSS meets WCAG AA contrast (>= 4.5:1 text, >= 3:1 focus ri
       ['waiting glyph on selected ws-row', tok('agent-question'), wsRowSel],
       ['error glyph on selected row', tok('agent-error'), rowSel],
       ['working spinner on selected row', tok('agent-working'), rowSel],
-      ['persona codex logo on active card', colorMix(fg, 0.84, cardAct), cardAct],
-      ['persona codex logo on selected row', colorMix(fg, 0.84, rowSel), rowSel],
       ['persona mint seen check on base card', mintSeen, cardBase],
       ['persona mint seen check on active card', mintSeen, cardAct],
       ['persona mint seen check on hover row', mintSeenActive, rowHov],
       ['persona mint seen check on selected row', mintSeenActive, rowSel],
       ['persona interrupted pause glyph on active card', scm, cardAct],
       ['persona interrupted pause glyph on selected row', fg, rowSel],
-      ['classic seen check on sb', colorMix(tok('agent-done'), 0.22, mf), classicSb],
-      ['classic seen check on active card', colorMix(tok('agent-done'), 0.22, mf), classicCardAct],
-      ['classic seen check on hover row', colorMix(tok('agent-done'), 0.34, scm), classicRowHov],
-      ['classic seen check on selected row', colorMix(tok('agent-done'), 0.34, scm), classicRowSel],
     ];
     if (mode.startsWith('light')) {
       nonTextPairs.push(['light ws-row idle dot on selected ws-row', tok('agent-idle'), wsRowSel]);
@@ -988,10 +901,9 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
     return parts.length === 4 ? parts[3] : (parts.length === 3 || parts.length === 2) ? parts[1] : parts[0];
   };
 
-  const P = '#sidebar[data-sidebar-style="persona"]';
+  const P = '#sidebar';
   const sbTree = rule(`${P} .sb-tree`);
   const wsCard = rule(`${P} .ws-card`);
-  const wsCardActive = rule(`${P} .ws-card[data-active="true"]`);
   const projectRow = rule(`${P} .t-row.project-row`);
   const projectTw = rule(`${P} .t-row.project-row > .tw`);
   const wsRow = rule(`${P} .t-row.ws-row`);
@@ -1007,9 +919,8 @@ test('Persona sidebar CSS enforces monotonic 14px-per-level visual-tree alignmen
 
   // A borderless workspace keeps the card origin at 12px; .ws-row > .tw is out of flex flow, hidden without .has-children, and .ssh-drops-row > .tw is hidden.
   assert.equal(prop(wsCard, 'border'), '0');
-  assert.doesNotMatch(wsCardActive, /(?:^|;)\s*border(?:-(?:left|inline(?:-start)?))?(?:-(?:width|style))?\s*:/);
   assert.equal(prop(wsCard, 'box-shadow'), 'none');
-  assert.equal(prop(wsCardActive, 'box-shadow'), 'none');
+  assert.doesNotMatch(css, /#sidebar \.ws-card\[data-active="true"\]\s*\{[^}]*box-shadow:\s*0 /);
   assert.equal(prop(wsTw, 'position'), 'absolute');
   assert.equal(prop(wsNoChildrenTw, 'display'), 'none');
   assert.equal(prop(sshDropsTw, 'display'), 'none');
