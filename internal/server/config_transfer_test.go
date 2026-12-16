@@ -54,7 +54,7 @@ type transferFixture struct {
 // newTransferFixture gives every section of the export something to carry,
 // including one credential each that the export must leave out.
 func newTransferFixture(t *testing.T) *transferFixture {
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	e.s.ExtConfigKeys = []ExtConfigKey{{
 		Key: "example.ext", Label: "示例扩展",
 		Set: func(v bool) error {

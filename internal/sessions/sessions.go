@@ -132,8 +132,11 @@ type Index struct {
 	cachePath   string
 	states      map[string]*fileState
 	loaded      bool
-	extraClaude []string // profile-native_home directories, from AddHome
+	extraClaude []string // additional homes from AddHome, independent of profile edits
 	extraCodex  []string
+
+	profileClaude []string
+	profileCodex  []string
 	// unsaved marks states Touch advanced; the next scan persists them.
 	unsaved bool
 
@@ -350,9 +353,30 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 	return Select(matches, engine, id, selection)
 }
 
-// AddHome adds a native home declared by an Agent profile (native_home). The
-// history library searches the same directories the CLIs actually write, so a
-// wrapper with its own CLAUDE_CONFIG_DIR/CODEX_HOME is not invisible here.
+// SetProfileHomes replaces only the directories supplied by the current
+// profile configuration. A launch may have registered a home independently.
+func (ix *Index) SetProfileHomes(profiles []model.Profile) {
+	var claude, codex []string
+	for _, p := range profiles {
+		if !filepath.IsAbs(p.NativeHome) {
+			continue
+		}
+		switch p.Engine {
+		case "claude":
+			claude = append(claude, p.NativeHome)
+		case "codex":
+			codex = append(codex, p.NativeHome)
+		}
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if !slices.Equal(claude, ix.profileClaude) || !slices.Equal(codex, ix.profileCodex) {
+		ix.profileClaude, ix.profileCodex = claude, codex
+		ix.InvalidateVault()
+	}
+}
+
+// AddHome registers an additional native home for the lifetime of the index.
 // Keep distinct aliases even when they currently point at the same home.
 // homes resolves and deduplicates physical directories on each scan.
 func (ix *Index) AddHome(engine, home string) {
@@ -863,8 +887,7 @@ func recordOf(engine, home, path string) bool {
 	return false
 }
 
-// Homes are the native homes the index reads: the default or environment
-// homes plus every profile native_home added so far.
+// Homes combines default, environment, launch and current profile homes.
 func (ix *Index) Homes() (claude, codex []string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
@@ -900,6 +923,8 @@ func (ix *Index) homes() (claude, codex []string) {
 	}
 	claude = append(claude, ix.extraClaude...)
 	codex = append(codex, ix.extraCodex...)
+	claude = append(claude, ix.profileClaude...)
+	codex = append(codex, ix.profileCodex...)
 	return dedupe(claude), dedupe(codex)
 }
 

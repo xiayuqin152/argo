@@ -314,7 +314,6 @@ type Server struct {
 	external  *externalWatch // UD-01: observed only while a page group is expanded
 	// sessionSearchSlots bounds concurrent ripgrep children (v1.38).
 	sessionSearchSlots chan struct{}
-	sessionHomesOnce   sync.Once
 	aliasRefreshMu     sync.Mutex
 	// portScanner discovers listening TCP ports of this workspace's terminals.
 	portScanner *ports.Scanner
