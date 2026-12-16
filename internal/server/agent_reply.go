@@ -92,14 +92,17 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 	wrote := false
 	err = s.agents.withFreshHookLock(ctx, run, func(e *agentRun) error {
 		if now, gerr := s.PTY.GetContext(ctx, info.ID); gerr == nil {
-			if !now.Alive || AgentRunOf(now) != run {
-				return errStaleQuestion
-			}
 			info = now
 		} else if ptyd.NotFound(gerr) {
 			return errStaleQuestion
 		} else if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		// The question belongs to the manifest's launch. The PTY write
+		// checks the terminal's launch, so these must agree before claiming.
+		meta := agentOf(info)
+		if !info.Alive || meta == nil || meta.Run != run || meta.Launch == "" || meta.Launch != e.manifest.LaunchID {
+			return errStaleQuestion
 		}
 		// Run-level refusals come before the display state: a key typed in
 		// the terminal must not hide a permission dialog (BG1-03).
@@ -353,14 +356,14 @@ type noHookCLI struct {
 	byHand             bool
 }
 
-// writeNoHook writes data into c's terminal id with the queue's checks: the
+// checkNoHook applies the queue's checks to c's terminal after hello: the
 // paste only at its recognised empty input box, the Enter only while draft is
 // still in it. The caller holds lockSubmit(id) across both writes.
 //
 // A hand-typed CLI whose box Loom cannot read gets the paste, never the
 // Enter (BG57-02): its approval dialog would take the Enter, the user presses
 // it in the terminal. Its run is refused outright (noHookWait).
-func (s *Server) writeNoHook(ctx context.Context, c noHookCLI, id string, stage error, draft string, allowDraft bool, write func() error) error {
+func (s *Server) checkNoHook(ctx context.Context, c noHookCLI, id string, stage error, draft string, allowDraft bool) error {
 	if c.byHand && c.kind == "" {
 		// An input box Loom cannot read still gets nothing while a dialog it
 		// can read is on screen (D69, BG196-02).
@@ -370,7 +373,7 @@ func (s *Server) writeNoHook(ctx context.Context, c noHookCLI, id string, stage 
 		if stage == errAgentWaitingEnter {
 			return refusal{msg: fmt.Sprintf("已粘贴到 %s，Argo 认不出它的输入框，回车没有发送；请在终端里确认后自己按回车", c.name), stage: stage}
 		}
-		return write()
+		return nil
 	}
 	why := ""
 	if stage == errAgentWaitingEnter {
@@ -381,23 +384,23 @@ func (s *Server) writeNoHook(ctx context.Context, c noHookCLI, id string, stage 
 	if why != "" {
 		return refusal{msg: why + "，" + stageText(stage), stage: stage, dialog: s.noHookDialog(ctx, c, id)}
 	}
-	return write()
+	return nil
 }
 
-// writeNoHookFollowup writes an additional paste part (subsequent image or text
+// checkNoHookFollowup checks an additional paste part (subsequent image or text
 // after an earlier image paste) into a no-hook CLI while preserving post-paste
 // refusal semantics (errAgentWaitingEnter omits notSent).
-func (s *Server) writeNoHookFollowup(ctx context.Context, c noHookCLI, id string, write func() error) error {
+func (s *Server) checkNoHookFollowup(ctx context.Context, c noHookCLI, id string) error {
 	if c.byHand && c.kind == "" {
 		if s.dialogOnScreenContext(ctx, id, c.engine) {
 			return refusal{msg: fmt.Sprintf("%s 的画面上有对话框，%s", c.name, stageText(errAgentWaitingEnter)), stage: errAgentWaitingEnter, dialog: true}
 		}
-		return write()
+		return nil
 	}
 	if why := s.noHookWait(ctx, c.kind, c.name, id, true, true); why != "" {
 		return refusal{msg: why + "，" + stageText(errAgentWaitingEnter), stage: errAgentWaitingEnter, dialog: s.noHookDialog(ctx, c, id)}
 	}
-	return write()
+	return nil
 }
 
 // noHookDialog reports what kept c's write back was a dialog on its screen

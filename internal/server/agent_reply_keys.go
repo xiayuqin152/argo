@@ -113,7 +113,8 @@ func splitItemID(id string) (string, int) {
 	if !ok {
 		return id, 0
 	}
-	if k, err := strconv.Atoi(n); err == nil && k > 0 {
+	// Reply claims compare exact IDs. Reject aliases such as #01 and #+1.
+	if k, err := strconv.Atoi(n); err == nil && k > 0 && n == strconv.Itoa(k) {
 		return base, k
 	}
 	return base, -1
