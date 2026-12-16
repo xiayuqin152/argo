@@ -529,6 +529,32 @@ func TestFinishInstallLeavesTheAutostartOfAnotherLinkAlone(t *testing.T) {
 	}
 }
 
+func TestPrivateInstallThroughParent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := newOldMachine(t, true)
+	m.oldAutostart(true)
+	public := m.installNew(t)
+	t.Chdir(filepath.Dir(m.layout.Link))
+	if err := os.MkdirAll("private/child", 0700); err != nil {
+		t.Fatal(err)
+	}
+	m.symlink("private/child", "step")
+	if err := installCommand([]string{"--link", "step/../argo"}, new(bytes.Buffer)); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(m.unit) || exists(m.argoUnit) || m.systemctlCalls() != "" {
+		t.Errorf("private install migrated public autostart: %s", m.systemctlCalls())
+	}
+	if !sameFile("argo", filepath.Join(public, "argo")) || !sameFile("loomd", filepath.Join(m.version, "loomd")) {
+		t.Error("private install changed public links")
+	}
+	if !sameFile("private/argo-cli", "private/argo") {
+		t.Error("missing private CLI")
+	}
+}
+
 func TestFinishInstallLeavesAForeignLoomdAlone(t *testing.T) {
 	if isolate(t) {
 		return

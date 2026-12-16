@@ -389,10 +389,12 @@ func writeScript(t *testing.T, path, body string) {
 	}
 }
 
-func testUpgradeRollback(t *testing.T, script string, within time.Duration) {
+func testUpgradeRollback(t *testing.T, script string, within time.Duration) string {
+	t.Helper()
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "bin", "9.9-bad", "argo")
 	writeScript(t, bad, script)
+	sum := sha256.Sum256(statefiletest.Read(t, bad))
 	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
 	// The link as the gateway leaves it after an upgrade: at the new binary.
 	link := filepath.Join(dir, "argo")
@@ -438,12 +440,11 @@ func testUpgradeRollback(t *testing.T, script string, within time.Duration) {
 		t.Fatalf("upgrade.json left behind: %v", err)
 	}
 	// IN-06: the failed binary is remembered by content, with the reason.
-	body, _ := os.ReadFile(bad)
-	sum := sha256.Sum256(body)
 	rb := mustReadRollbacks(t, f.state)
 	if len(rb) != 1 || rb[0].SHA256 != hex.EncodeToString(sum[:]) || rb[0].Exe != bad || rb[0].Reason == "" {
-		t.Fatalf("rolled-back record %+v", rb)
+		t.Errorf("rolled-back record %+v, want digest %x", rb, sum)
 	}
+	return bad
 }
 
 func TestUpgradeRecordsLeaveExistingTempNamesAlone(t *testing.T) {
@@ -463,7 +464,8 @@ func TestUpgradeRecordsLeaveExistingTempNamesAlone(t *testing.T) {
 	if u, err := takeUpgrade(dir); err != nil || u.Exe != exe {
 		t.Fatalf("handover: %+v, %v", u, err)
 	}
-	if err := recordRolledBack(dir, exe, "failed"); err != nil {
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte("previous")))
+	if err := recordRolledBack(dir, RolledBack{Exe: exe, SHA256: sum, Reason: "failed"}); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(exe); err != nil || string(b) != "previous" {
@@ -484,23 +486,20 @@ func TestUpgradeRecordsLeaveExistingTempNamesAlone(t *testing.T) {
 // MaxRolledBack entries; clear forgets all of them.
 func TestRolledBackRecordIsBoundedAndClearable(t *testing.T) {
 	state, dir := t.TempDir(), t.TempDir()
-	write := func(i int) string {
+	record := func(i int, reason string) {
+		t.Helper()
 		p := filepath.Join(dir, fmt.Sprintf("Argo-%d", i))
-		os.WriteFile(p, []byte(fmt.Sprintf("binary %d", i)), 0755)
-		return p
+		if err := recordRolledBack(state, RolledBack{Exe: p, SHA256: fmt.Sprintf("%064x", i), Reason: reason}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	first := write(0)
-	if err := recordRolledBack(state, first, "退出（代码 1）"); err != nil {
-		t.Fatal(err)
-	}
-	if err := recordRolledBack(state, first, "没有在时限内通过健康检查"); err != nil {
-		t.Fatal(err)
-	}
+	record(0, "退出（代码 1）")
+	record(0, "没有在时限内通过健康检查")
 	if rb := mustReadRollbacks(t, state); len(rb) != 1 || rb[0].Reason != "没有在时限内通过健康检查" {
 		t.Fatalf("same sha twice: %+v", rb)
 	}
 	for i := 1; i <= MaxRolledBack; i++ {
-		recordRolledBack(state, write(i), "退出")
+		record(i, "退出")
 	}
 	rb := mustReadRollbacks(t, state)
 	if len(rb) != MaxRolledBack || rb[0].Exe != filepath.Join(dir, "Argo-1") {
@@ -520,6 +519,13 @@ func TestRolledBackRecordIsBoundedAndClearable(t *testing.T) {
 // A new binary that exits at once is rolled back right away.
 func TestUpgradeToCrashingBinaryRollsBack(t *testing.T) {
 	testUpgradeRollback(t, `echo "new argo: bad config" >&2; exit 1`, 0)
+}
+
+func TestRollbackRemembersMovedBinary(t *testing.T) {
+	bad := testUpgradeRollback(t, `mv "$0" "$0.failed"; exit 1`, 0)
+	if _, err := os.Stat(bad + ".failed"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // A clean exit before the first health check still fails startup.
@@ -578,6 +584,24 @@ func newStagedFixture(t *testing.T, plain bool) (*fixture, install.Layout, strin
 		t.Fatal(err)
 	}
 	return f, l, b
+}
+
+func TestStagedRollbackRecordsOriginalDigest(t *testing.T) {
+	f, l, previous := newStagedFixture(t, false)
+	writeScript(t, filepath.Join(f.dir, "replacement"), "exit 0")
+	const candidate = "#!/bin/sh\nmv \"$FAKE_DIR/replacement\" \"$0\"\nexit 1\n"
+	path := f.stageUpgrade(l, candidate)
+	f.waitFor("rollback", 5*time.Second, func() bool { return f.up(2) })
+	if got, err := os.Readlink(l.Link); err != nil || got != previous {
+		t.Fatalf("rollback link = %q, %v", got, err)
+	}
+	if got := statefiletest.Read(t, path); string(got) != "#!/bin/sh\nexit 0\n" {
+		t.Fatalf("replacement failed: %q", got)
+	}
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte(candidate)))
+	if rb := mustReadRollbacks(t, f.state); len(rb) != 1 || rb[0].SHA256 != want {
+		t.Fatalf("rolled-back record %+v, want staged digest %s", rb, want)
+	}
 }
 
 // If C cannot even exec, restart A. Only the original, usable B can be relinked.
@@ -1207,7 +1231,15 @@ func TestRollbackMissingPreviousRestartsCurrent(t *testing.T) {
 
 func TestRollbackUsesRelocatedOriginalOnly(t *testing.T) {
 	dir := t.TempDir()
-	old, saved, newExe := filepath.Join(dir, "argo"), filepath.Join(dir, "previous"), filepath.Join(dir, "new")
+	old, saved := filepath.Join(dir, "argo"), filepath.Join(dir, "previous")
+	// The candidate and the saved original have the same cleaned spelling.
+	if err := os.MkdirAll(filepath.Join(dir, "new", "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("new/child", filepath.Join(dir, "step")); err != nil {
+		t.Fatal(err)
+	}
+	newExe := dir + "/step/../previous"
 	writeScript(t, old, "exit 0")
 	writeScript(t, newExe, "exit 1")
 	image, err := os.Stat(old)
@@ -1313,7 +1345,8 @@ func TestRollbackUsesOnlyConfiguredPrivateLink(t *testing.T) {
 	writeScript(t, bad, "exit 1")
 	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
 	private := filepath.Join(dir, "private", "bin", "argo")
-	if err := os.MkdirAll(filepath.Dir(private), 0700); err != nil {
+	child := filepath.Join(filepath.Dir(private), "child")
+	if err := os.MkdirAll(child, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(bad, private); err != nil {
@@ -1323,16 +1356,21 @@ func TestRollbackUsesOnlyConfiguredPrivateLink(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(userLink), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("/usr/bin/true", userLink); err != nil {
+	// Both links name the same candidate. Only the private one was upgraded.
+	if err := os.Symlink(bad, userLink); err != nil {
 		t.Fatal(err)
 	}
-	f.o.Link = private
+	f.o.Dir = filepath.Dir(userLink)
+	if err := os.Symlink(child, filepath.Join(f.o.Dir, "step")); err != nil {
+		t.Fatal(err)
+	}
+	f.o.Link = "step/../argo"
 	f.start()
 	f.waitFor("rollback", 10*time.Second, func() bool { return f.up(2) })
 	if target, err := os.Readlink(private); err != nil || target != os.Args[0] {
-		t.Fatalf("private link → %q %v, want %q", target, err, os.Args[0])
+		t.Errorf("private link → %q %v, want %q", target, err, os.Args[0])
 	}
-	if target, err := os.Readlink(userLink); err != nil || target != "/usr/bin/true" {
+	if target, err := os.Readlink(userLink); err != nil || target != bad {
 		t.Fatalf("user link changed → %q %v", target, err)
 	}
 }
@@ -1729,7 +1767,7 @@ func TestRecordRolledBackPreservesUnreadableHistory(t *testing.T) {
 	if err := os.WriteFile(file, []byte("truncated"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := recordRolledBack(dir, os.Args[0], "failed"); err == nil {
+	if err := recordRolledBack(dir, RolledBack{Exe: os.Args[0], SHA256: strings.Repeat("a", 64), Reason: "failed"}); err == nil {
 		t.Fatal("discarded unreadable history")
 	}
 	if got, err := os.ReadFile(file); err != nil || string(got) != "truncated" {

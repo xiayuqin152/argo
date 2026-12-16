@@ -24,7 +24,6 @@ import (
 
 	"loom/internal/binname"
 	"loom/internal/fetch"
-	"loom/internal/install"
 	"loom/internal/paths"
 	"loom/internal/preflight"
 	"loom/internal/rgdist"
@@ -138,12 +137,9 @@ func installCommand(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	l, err := install.DefaultLayout()
+	l, err := serveLayout(*link)
 	if err != nil {
 		return err
-	}
-	if *link != "" {
-		l.Link = *link
 	}
 	dir, err := l.Install(exe, server.Version)
 	if err != nil {

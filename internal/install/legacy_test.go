@@ -110,9 +110,15 @@ func TestRetireLegacyLeavesWhatTheUserOwns(t *testing.T) {
 // resolving, to the new binary, until nothing needs it.
 func TestRetireLegacyKeepsALinkThatIsStillInUseAndRepointsIt(t *testing.T) {
 	l := layout(t)
-	legacyInstall(t, l, "1.0.9")
+	old := legacyInstall(t, l, "1.0.9")
 	v2, err := l.Install(binary(t, "#!/bin/sh\nexit 0\n"), "2.0.0")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(old, filepath.Join(filepath.Dir(l.Link), "step")); err != nil {
+		t.Fatal(err)
+	}
+	if err := symlinkAtomic("step/../"+filepath.Base(v2)+"/argo", l.Link); err != nil {
 		t.Fatal(err)
 	}
 	res, err := l.RetireLegacy(func() bool { return true })
@@ -185,7 +191,11 @@ func TestAdoptGivesALoomdVersionTheArgoName(t *testing.T) {
 	l := layout(t)
 	v := legacyInstall(t, l, "1.0.9")
 	exe := filepath.Join(v, "loomd")
-	if err := l.Adopt(exe); err != nil {
+	step := filepath.Join(t.TempDir(), "step")
+	if err := os.Symlink(v, step); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Adopt(step + "/../" + filepath.Base(v) + "/loomd"); err != nil {
 		t.Fatal(err)
 	}
 	want, _ := os.ReadFile(exe)

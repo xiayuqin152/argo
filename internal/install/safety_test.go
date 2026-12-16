@@ -502,14 +502,14 @@ func TestRelativePreviousLinkStillKeepsPreviousVersion(t *testing.T) {
 	l := layout(t)
 	a := installVersion(t, l, "old")
 	b := installVersion(t, l, "previous")
-	rel, err := filepath.Rel(filepath.Dir(l.Link), filepath.Join(b, "argo"))
-	if err != nil {
-		t.Fatal(err)
+	// Following step before .. reaches B in the store. Cleaning first
+	// would select A through the identically named entry beside Link.
+	for _, name := range []string{"step", filepath.Base(b)} {
+		if err := os.Symlink(a, filepath.Join(filepath.Dir(l.Link), name)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.Remove(l.Link); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(rel, l.Link); err != nil {
+	if err := symlinkAtomic("step/../"+filepath.Base(b)+"/argo", l.Link); err != nil {
 		t.Fatal(err)
 	}
 	installVersion(t, l, "new")

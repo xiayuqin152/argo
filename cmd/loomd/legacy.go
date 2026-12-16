@@ -44,8 +44,8 @@ import (
 // command line (--link) to the argo link next to it; it is only a rollback
 // target, and the old one is going away.
 func canonicalLink(link string) string {
-	if link != "" && filepath.Base(link) == binname.Legacy {
-		return filepath.Join(filepath.Dir(link), binname.Name)
+	if dir, name := filepath.Split(link); name == binname.Legacy {
+		return dir + binname.Name
 	}
 	return link
 }
@@ -127,13 +127,10 @@ func legacySupervised(link string) bool {
 // custom links and the loomd link of a 1.0.9 supervisor.
 func serveLayout(link string) (install.Layout, error) {
 	l, err := install.DefaultLayout()
-	if err != nil {
-		return l, err
+	if err == nil && link != "" {
+		l.Link, err = install.AbsPath(link)
 	}
-	if link != "" {
-		l.Link = link
-	}
-	return l, nil
+	return l, err
 }
 
 // settleLinks runs at serve's start. Under a 1.0.9 supervisor it makes argo
