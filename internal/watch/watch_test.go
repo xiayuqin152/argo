@@ -98,6 +98,12 @@ func setup(t *testing.T) (*Hub, *recorder) {
 	return h, rec
 }
 
+func subscribeReady(t *testing.T, subscribe func([]string) (*Sub, error), roots ...string) *Sub {
+	t.Helper()
+	sub, err := subscribe(roots)
+	return watchReady(t, sub, err)
+}
+
 func inotifyInstances(t *testing.T) int {
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
@@ -335,8 +341,7 @@ func TestOverlappingContextsShareCatchUpInReadyOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer both.Close()
-	single, err := h.SubscribeContext([]string{shared})
-	single = watchReady(t, single, err)
+	single := subscribeReady(t, h.SubscribeContext, shared)
 	defer single.Close()
 	// The second context can become ready before the first has finished
 	// waiting for its unrelated root.
@@ -358,13 +363,11 @@ func TestFileSubscriptionsLeaveRecentContextsIntact(t *testing.T) {
 	root := t.TempDir()
 	roots := []string{root}
 	for _, active := range []bool{false, true} {
-		s, err := h.SubscribeContext(roots)
-		s = watchReady(t, s, err)
+		s := subscribeReady(t, h.SubscribeContext, roots...)
 		if !active {
 			s.Close()
 		}
-		files, err := h.SubscribeFiles(roots)
-		files = watchReady(t, files, err)
+		files := subscribeReady(t, h.SubscribeFiles, roots...)
 		s.Close()
 		files.Close()
 		if h.Status(root).Watched == 0 {
@@ -386,8 +389,7 @@ func TestFileEventInvalidatesBeforeItIsBroadcast(t *testing.T) {
 		entered <- struct{}{}
 		<-release
 	}
-	sub, err := h.SubscribeFiles([]string{root})
-	sub = watchReady(t, sub, err)
+	sub := subscribeReady(t, h.SubscribeFiles, root)
 	defer sub.Close()
 	write(t, filepath.Join(root, "file.go"), "package p\n")
 	select {
@@ -572,8 +574,7 @@ func TestRecreatedDirectoryUsesCurrentIgnoreRules(t *testing.T) {
 	write(t, filepath.Join(rebuilt, "src", "old.go"), "package old\n")
 
 	h, rec := setup(t)
-	sub, err := h.Subscribe([]string{repo})
-	sub = watchReady(t, sub, err)
+	sub := subscribeReady(t, h.Subscribe, repo)
 	defer sub.Close()
 	r := sub.roots[repo]
 	watches := func(path string) bool {

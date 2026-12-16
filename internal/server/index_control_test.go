@@ -18,9 +18,7 @@ import (
 func TestCanceledIndexQueryLeavesWorkspaceIdle(t *testing.T) {
 	s := newWatchTestServer(t)
 	root := t.TempDir()
-	if _, _, err := s.WS.CreateProject("idle", root); err != nil {
-		t.Fatal(err)
-	}
+	createTestProject(t, s.WS, "idle", root)
 	params, err := json.Marshal(indexParams{Cwd: root, Name: "Foo"})
 	if err != nil {
 		t.Fatal(err)

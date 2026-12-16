@@ -58,10 +58,7 @@ func TestIdleReleaseIgnoresStatusAndBackgroundInvalidation(t *testing.T) {
 func TestIdleSweepRunsAndEnsureRenewsUsage(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"a.go": "package p\nfunc Live() {}\n"})
-	m, err := NewManager(Options{CacheDir: t.TempDir(), IdleTimeout: 100 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), IdleTimeout: 100 * time.Millisecond})
 	defer m.Close()
 	build(t, m, root)
 	for i := 0; i < 4; i++ {

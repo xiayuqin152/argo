@@ -51,20 +51,42 @@ func newWatchTestServer(t testing.TB, include ...string) *Server {
 	return s
 }
 
-func openWatchTestFeed(t *testing.T, s *Server, ws string) watchSub {
+func subscribeWatchTestFeed(t *testing.T, s *Server, ws string, sink events.Sink) watchSub {
 	t.Helper()
-	sub, err := (watchFeed{s}).Open(events.Request{WS: ws, Params: json.RawMessage(`{}`)}, watchTestSink{})
+	sub, err := (watchFeed{s}).Open(events.Request{WS: ws, Params: []byte("{}")}, sink)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := sub.(watchSub)
-	t.Cleanup(out.Close)
+	return sub.(watchSub)
+}
+
+func openWatchTestFeed(t *testing.T, s *Server, ws string) watchSub {
+	t.Helper()
+	sub := subscribeWatchTestFeed(t, s, ws, watchTestSink{})
+	t.Cleanup(sub.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := out.sub.Ready(ctx); err != nil {
+	if err := sub.sub.Ready(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return out
+	return sub
+}
+
+func readWatchGitStatus(t *testing.T, s *Server, ws string) repoStatus {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.gitStatus(rec, httptest.NewRequest(http.MethodGet, "/api/git/status?ws="+ws, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("git status HTTP %d: %s", rec.Code, rec.Body)
+	}
+	var status []repoStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if len(status) != 1 || status[0].Error != "" {
+		t.Fatalf("git status = %+v", status)
+	}
+	return status[0]
 }
 
 func plainWatchProject(t testing.TB, s *Server, files int) (string, workspace.Workspace) {
@@ -79,10 +101,7 @@ func plainWatchProject(t testing.TB, s *Server, files int) (string, workspace.Wo
 			t.Fatal(err)
 		}
 	}
-	_, ws, err := s.WS.CreateProject("scan fixture", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "scan fixture", root)
 	return root, ws
 }
 
@@ -142,10 +161,7 @@ func TestWatchSharesInitialGitScan(t *testing.T) {
 	for i := range 128 {
 		write(t, filepath.Join(root, fmt.Sprintf("p%d/f%d.go", i/8, i)), "package p\nfunc Original() {}\n")
 	}
-	_, ws, err := s.WS.CreateProject("shared checkout", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "shared checkout", root)
 	calls := filepath.Join(t.TempDir(), "calls")
 	t.Setenv("SCOPE_TEST_CALLS", calls)
 	scopeGitWrapper(t, "printf '%s\\n' \"$*\" >> \"$SCOPE_TEST_CALLS\"\nexec \"$SCOPE_TEST_GIT\" \"$@\"\n")
@@ -153,13 +169,9 @@ func TestWatchSharesInitialGitScan(t *testing.T) {
 	defer cancel()
 	for _, batch := range []string{"initial", "retained"} {
 		// Open every window before waiting for activation of the shared root.
-		var subs []watchSub
-		for range 32 {
-			sub, err := (watchFeed{s}).Open(events.Request{WS: ws.ID, Params: []byte("{}")}, watchTestSink{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			subs = append(subs, sub.(watchSub))
+		var subs [32]watchSub
+		for i := range subs {
+			subs[i] = subscribeWatchTestFeed(t, s, ws.ID, watchTestSink{})
 		}
 		for _, sub := range subs {
 			if err := sub.sub.Ready(ctx); err != nil {
@@ -192,10 +204,7 @@ func TestWatchAfterFileOnlySubscriptionCatchesEarlierEdits(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "main.go")
 	write(t, file, "package p\nfunc Before() {}\n")
-	_, ws, err := s.WS.CreateProject("file subscription", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "file subscription", root)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := s.index.Ensure(root); err != nil {
@@ -225,10 +234,7 @@ func TestPlainWatchIndexesLiveAndRetainedEditsAndCatchesUpAfterEviction(t *testi
 	root := t.TempDir()
 	path := filepath.Join(root, "__pycache__", "main.go")
 	write(t, path, "package p\nfunc BeforeWatching() {}\n")
-	_, ws, err := s.WS.CreateProject("event fixture", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "event fixture", root)
 	sub := openWatchTestFeed(t, s, ws.ID)
 	expectSymbol := func(name string) {
 		t.Helper()
@@ -274,10 +280,7 @@ func TestWatchResubscribeCatchesUpWhileCoverageIsTruncated(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "unwatched", "main.go")
 	write(t, path, "package p\nfunc BeforeTruncation() {}\n")
-	_, ws, err := s.WS.CreateProject("truncated fixture", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "truncated fixture", root)
 	sub := openWatchTestFeed(t, s, ws.ID)
 	if status := s.watches.Status(root); status.Watched != 1 || status.Reason != watch.ReasonQuota {
 		t.Fatalf("initial watch coverage: %+v", status)
@@ -307,10 +310,7 @@ func TestWatchIndexesFirstGeneratedFileInExistingDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, ws, err := s.WS.CreateProject("generated", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "generated", root)
 	reopenAndWait(t, s, ws.ID, root)
 	first := filepath.Join(root, "pkg", "gen", "api", "first.go")
 	write(t, filepath.Join(root, "other", "gen", "api", "skip.go"), "package p\nfunc Skip() {}\n")
@@ -334,10 +334,7 @@ func TestWatchIndexesFilesAfterExcludeChange(t *testing.T) {
 	git(t, root, "init", "-q", "--template=")
 	file := filepath.Join(root, ".venv", "src", "visible.go")
 	write(t, file, "package p\nfunc Visible() {}\n")
-	_, ws, err := s.WS.CreateProject("exclude", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "exclude", root)
 	reopenAndWait(t, s, ws.ID, root)
 	expect := func(name string, want int) {
 		t.Helper()
@@ -476,10 +473,7 @@ func TestGitStatusStaysFreshWithTruncatedWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newWatchTestServer(t)
-	_, ws, err := s.WS.CreateProject("test", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "test", root)
 	sub := openWatchTestFeed(t, s, ws.ID)
 	if st := s.watches.Status(root); !s.watches.Watching(root) || !st.Truncated {
 		t.Fatalf("expected an active Git watch with truncated coverage: %+v", st)
@@ -488,23 +482,7 @@ func TestGitStatusStaysFreshWithTruncatedWatch(t *testing.T) {
 		return s.index.Status([]string{root})[0].State == index.StateReady
 	})
 
-	readStatus := func() repoStatus {
-		t.Helper()
-		rec := httptest.NewRecorder()
-		s.gitStatus(rec, httptest.NewRequest(http.MethodGet, "/api/git/status?ws="+ws.ID, nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("git status HTTP %d: %s", rec.Code, rec.Body)
-		}
-		var status []repoStatus
-		if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
-			t.Fatal(err)
-		}
-		if len(status) != 1 || status[0].Error != "" {
-			t.Fatalf("git status = %+v", status)
-		}
-		return status[0]
-	}
-	if st := readStatus(); len(st.Files) != 0 {
+	if st := readWatchGitStatus(t, s, ws.ID); len(st.Files) != 0 {
 		t.Fatalf("initial git status is dirty: %+v", st.Files)
 	}
 	before := s.gitCache.stampOf(root)
@@ -513,7 +491,7 @@ func TestGitStatusStaysFreshWithTruncatedWatch(t *testing.T) {
 	if after := s.gitCache.stampOf(root); !before.known || after != before {
 		t.Fatal("expected a known, unchanged git metadata stamp after editing the worktree")
 	}
-	if st := readStatus(); len(st.Files) != 1 || st.Files[0].Path != unwatched {
+	if st := readWatchGitStatus(t, s, ws.ID); len(st.Files) != 1 || st.Files[0].Path != unwatched {
 		t.Fatalf("git status missed unwatched edit during the active subscription: %+v", st.Files)
 	}
 	// No working-tree watch covers src. A Git index write must still
@@ -524,7 +502,7 @@ func TestGitStatusStaysFreshWithTruncatedWatch(t *testing.T) {
 		return err == nil && count == 1
 	}
 	eventually(t, "Git event reindexed unwatched file", func() bool { return hasSymbol("UnwatchedEdit") })
-	if st := readStatus(); len(st.Files) != 1 || !st.Files[0].Staged {
+	if st := readWatchGitStatus(t, s, ws.ID); len(st.Files) != 1 || !st.Files[0].Staged {
 		t.Fatalf("expected staged edit: %+v", st.Files)
 	}
 	sub.Close()
@@ -537,7 +515,7 @@ func TestGitStatusStaysFreshWithTruncatedWatch(t *testing.T) {
 	eventually(t, "resubscription caught rename", func() bool {
 		return hasSymbol("AfterRename") && !hasSymbol("UnwatchedEdit")
 	})
-	if st := readStatus(); len(st.Files) != 2 || st.Files[0].Path != next && st.Files[1].Path != next {
+	if st := readWatchGitStatus(t, s, ws.ID); len(st.Files) != 2 || st.Files[0].Path != next && st.Files[1].Path != next {
 		t.Fatalf("status after renaming staged file and resubscribing: %+v", st.Files)
 	}
 }

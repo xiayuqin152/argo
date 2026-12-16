@@ -22,10 +22,7 @@ func linkedProject(t *testing.T) (*Server, workspace.Project, string) {
 	}
 	root := filepath.Join(base, "main")
 	git(t, base, "init", "-q", "--template=", root)
-	p, _, err := s.WS.CreateProject("linked", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p, _ := createTestProject(t, s.WS, "linked", root)
 	return s, p, filepath.Join(root, ".git")
 }
 
@@ -142,10 +139,7 @@ func TestLinkedCheckoutMetadataLifecycle(t *testing.T) {
 
 func TestWatchProjectWorktreeSignals(t *testing.T) {
 	s := newWatchTestServer(t)
-	p, ws, err := s.WS.CreateProject("scope", t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	p, ws := createTestProject(t, s.WS, "scope", t.TempDir())
 	const common = "/project/.git"
 	const burst = 64 // the hub's queue capacity
 	s.linked.projects[p.ID] = []linkedSource{{common: common}}
@@ -164,10 +158,7 @@ func TestWatchProjectWorktreeSignals(t *testing.T) {
 			s.watches.NotifyWorktrees("")
 		},
 	}
-	sub, err := (watchFeed{s}).Open(events.Request{WS: ws.ID, Params: []byte("{}")}, sink)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub := subscribeWatchTestFeed(t, s, ws.ID, sink)
 	defer sub.Close()
 	for i, want := range []string{"", "", "", "files"} {
 		if i == 2 {

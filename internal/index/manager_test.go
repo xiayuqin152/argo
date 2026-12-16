@@ -26,11 +26,17 @@ func newTestManager(t *testing.T, cacheDir string) *Manager {
 	if cacheDir == "" {
 		cacheDir = t.TempDir()
 	}
-	m, err := NewManager(Options{CacheDir: cacheDir, Workers: 2, SaveDelay: 20 * time.Millisecond, HeadCheckInterval: time.Millisecond})
+	m := newTestManagerWithOptions(t, Options{CacheDir: cacheDir, Workers: 2, SaveDelay: 20 * time.Millisecond, HeadCheckInterval: time.Millisecond})
+	t.Cleanup(func() { m.Close() })
+	return m
+}
+
+func newTestManagerWithOptions(t testing.TB, opts Options) *Manager {
+	t.Helper()
+	m, err := NewManager(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
 	return m
 }
 
@@ -64,6 +70,14 @@ func build(t *testing.T, m *Manager, roots ...string) {
 		}
 	}
 	waitRoots(t, m, roots...)
+}
+
+func updateAndWait(t *testing.T, m *Manager, root string, paths ...string) {
+	t.Helper()
+	if err := m.Update(root, paths); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
 }
 
 // names returns the symbol names of a root, sorted.
@@ -209,10 +223,7 @@ func TestGitRootListing(t *testing.T) {
 	}
 	// Changing just the rules can both reveal and hide existing files.
 	writeFiles(t, root, map[string]string{".gitignore": "sub/\n*.go\n!x.gen.go\n"})
-	if err := m.Update(root, []string{".gitignore"}); err != nil {
-		t.Fatal(err)
-	}
-	waitRoots(t, m, root)
+	updateAndWait(t, m, root, ".gitignore")
 	if got := names(m, root); !has(got, "Tracked") || !has(got, "IgnoredGlob") || has(got, "Untracked") || has(got, "IgnoredDir") {
 		t.Errorf("symbol set stale after .gitignore change: %v", got)
 	}
@@ -1506,18 +1517,12 @@ func TestMaxFilesTruncates(t *testing.T) {
 func TestIncrementalAtFileLimit(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"a.go": "package p\nfunc Original() {}\n"})
-	m, err := NewManager(Options{CacheDir: t.TempDir(), MaxFiles: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), MaxFiles: 1})
 	defer m.Close()
 	build(t, m, root)
 	update := func(paths ...string) Status {
 		t.Helper()
-		if err := m.Update(root, paths); err != nil {
-			t.Fatal(err)
-		}
-		waitRoots(t, m, root)
+		updateAndWait(t, m, root, paths...)
 		return m.Status([]string{root})[0]
 	}
 	if err := os.Rename(filepath.Join(root, "a.go"), filepath.Join(root, "b.go")); err != nil {
@@ -2263,10 +2268,7 @@ func BenchmarkIndexEditBatch(b *testing.B) {
 	if err := os.WriteFile(filepath.Join(root, "build.log"), nil, 0600); err != nil {
 		b.Fatal(err)
 	}
-	m, err := NewManager(Options{CacheDir: b.TempDir(), Workers: 2, HeadCheckInterval: time.Hour})
-	if err != nil {
-		b.Fatal(err)
-	}
+	m := newTestManagerWithOptions(b, Options{CacheDir: b.TempDir(), Workers: 2, HeadCheckInterval: time.Hour})
 	defer m.Close()
 	if err := m.Ensure(root); err != nil {
 		b.Fatal(err)
@@ -2308,10 +2310,7 @@ func TestFileBatchListsOnlyNewIndexCandidates(t *testing.T) {
 		".gitignore":          "kitex_gen/\n",
 		"kitex_gen/client.go": "package p\nfunc GeneratedClient() {}\n",
 	})
-	m, err := NewManager(Options{CacheDir: t.TempDir(), Include: []string{"kitex_gen"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Include: []string{"kitex_gen"}})
 	defer m.Close()
 	build(t, m, root)
 
@@ -2331,10 +2330,7 @@ func TestFileBatchListsOnlyNewIndexCandidates(t *testing.T) {
 		if err := os.WriteFile(logPath, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Update(root, paths); err != nil {
-			t.Fatal(err)
-		}
-		waitRoots(t, m, root)
+		updateAndWait(t, m, root, paths...)
 		out, err := os.ReadFile(logPath)
 		if err != nil {
 			t.Fatal(err)
@@ -2410,10 +2406,7 @@ func TestPlainIncrementalListingHonorsHiddenAncestors(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := m.Update(root, []string{"src/.cache/deep/b.go", "src/visible.go", "nested/src/b.go", "replace", "link/new.go"}); err != nil {
-		t.Fatal(err)
-	}
-	waitRoots(t, m, root)
+	updateAndWait(t, m, root, "src/.cache/deep/b.go", "src/visible.go", "nested/src/b.go", "replace", "link/new.go")
 	if got := names(m, root); len(got) != 1 || !has(got, "VisibleSymbol") {
 		t.Fatalf("incremental listing disagrees with plain recursive walk: %v", got)
 	}
@@ -2445,10 +2438,7 @@ func TestTrackedFileUnderReplacedDirectory(t *testing.T) {
 	}
 	// Both a delayed file event and the tracked name in git ls-files can
 	// outlive the original directory.
-	if err := m.Update(root, []string{"src/a.go"}); err != nil {
-		t.Fatal(err)
-	}
-	waitRoots(t, m, root)
+	updateAndWait(t, m, root, "src/a.go")
 	if got := names(m, root); len(got) != 0 {
 		t.Errorf("delayed file event followed directory symlink: %v", got)
 	}

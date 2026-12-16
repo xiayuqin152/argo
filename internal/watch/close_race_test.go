@@ -120,13 +120,11 @@ func TestSubAndHubCloseAreIdempotent(t *testing.T) {
 // open one; the hub clears its retention list and never sends on the closed
 // channel during teardown.
 func TestHubCloseClosesRetainedRecentSubscription(t *testing.T) {
-	h := NewHub()
-	r := &root{path: "/r", real: "/r", refs: 1, ready: make(chan struct{}), files: map[string]struct{}{}}
-	close(r.ready)
-	h.roots[r.path] = r
-	c := make(chan Event, 64)
-	s := &Sub{C: c, c: c, hub: h, roots: map[string]*root{r.path: r}, keep: true, used: 1}
-	s.closed = true // retained: Sub.Close already ran
+	h, s := syntheticHubSub()
+	// Seed the retained state that Sub.Close leaves behind.
+	delete(h.subs, s)
+	s.keep = true
+	s.closed = true
 	close(s.c)
 	h.recent = []*Sub{s}
 	if err := h.Close(); err != nil {

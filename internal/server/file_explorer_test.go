@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -43,10 +42,7 @@ func BenchmarkExplorerRefresh(b *testing.B) {
 		}
 	}
 	store := workspace.OpenAt(filepath.Join(b.TempDir(), "workspaces.json"))
-	_, ws, err := store.CreateProject("benchmark", root)
-	if err != nil {
-		b.Fatal(err)
-	}
+	_, ws := createTestProject(b, store, "benchmark", root)
 	s := &Server{WS: store}
 	params := "?" + url.Values{"ws": {ws.ID}, "path": {root}}.Encode()
 	run := func(name, target string, handler http.HandlerFunc, want int) {
@@ -79,13 +75,8 @@ func BenchmarkExplorerRefresh(b *testing.B) {
 	run("Tree", "/api/files/tree"+params, s.fileTree, atRoot+64)
 	run("QuickWalk", quick, s.fileSearch, total)
 	run("NameMiss", "/api/files/search"+params+"&mode=name&q=absent", s.fileSearch, 0)
-	for _, args := range [][]string{{"init", "-q", "--template="}, {"add", "--", "pkg-*"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root
-		if out, err := cmd.CombinedOutput(); err != nil {
-			b.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-	}
+	git(b, root, "init", "-q", "--template=")
+	git(b, root, "add", "--", "pkg-*")
 	// This extra file distinguishes Git's listing from a filesystem fallback.
 	if err := os.MkdirAll(filepath.Join(root, ".git", "info"), 0700); err != nil {
 		b.Fatal(err)
@@ -105,10 +96,7 @@ func newExplorerEnv(t *testing.T) (*env, string, string) {
 	t.Helper()
 	root := t.TempDir()
 	store := workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))
-	_, ws, err := store.CreateProject("files", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, store, "files", root)
 	s := &Server{Token: testToken, WS: store, static: &staticFiles{}, events: events.New()}
 	return &env{t: t, s: s, host: "127.0.0.1"}, root, ws.ID
 }
@@ -137,21 +125,23 @@ func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	query := func(route, path string) string { return route + "?ws=" + ws + "&path=" + url.QueryEscape(path) }
-	var tree explorerResult
-	e.api(http.MethodGet, query("/api/files/tree", root), nil, &tree)
-	names := []string{}
-	for _, v := range tree.Items {
-		names = append(names, v.Name)
-	}
-	if !strings.Contains(strings.Join(names, "|"), ".claude") || strings.Contains(strings.Join(names, "|"), "escaped") {
-		t.Fatalf("tree: %+v", tree)
+	checkTree := func(want ...string) []explorerEntry {
+		t.Helper()
+		var tree explorerResult
+		e.api(http.MethodGet, query("/api/files/tree", root), nil, &tree)
+		if len(tree.Items) != len(want) {
+			t.Fatalf("tree: %+v, want %v", tree.Items, want)
+		}
+		for i, item := range tree.Items {
+			if item.Name != want[i] {
+				t.Fatalf("tree order: %+v, want %v", tree.Items, want)
+			}
+		}
+		return tree.Items
 	}
 	// The tree keeps its own ordering: directories first, then files, each
 	// group sorted case-insensitively by name.
-	wantOrder := []string{".claude", "docs", "node_modules", "binary.dat", "code.go"}
-	if strings.Join(names, "|") != strings.Join(wantOrder, "|") {
-		t.Fatalf("tree order: got %v, want %v", names, wantOrder)
-	}
+	checkTree(".claude", "docs", "node_modules", "binary.dat", "code.go")
 	var result explorerResult
 	e.api(http.MethodGet, query("/api/files/search", root)+"&mode=name&q="+url.QueryEscape("中文说明"), nil, &result)
 	if len(result.Items) != 1 || result.Items[0].Name != "中文说明.md" {
@@ -167,20 +157,21 @@ func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
 		}
 	}
 	// Quick Open lists every file (no query), directories excluded.
-	var quick explorerResult
-	e.api(http.MethodGet, query("/api/files/search", root)+"&mode=quick", nil, &quick)
-	quickPaths := []string{}
-	for _, v := range quick.Items {
-		if v.Dir || v.Name == "" || !strings.HasPrefix(v.Path, root) {
-			t.Fatalf("quick entry: %+v", v)
+	checkQuick := func(params string, want ...string) {
+		t.Helper()
+		var quick explorerResult
+		e.api(http.MethodGet, query("/api/files/search", root)+"&mode=quick"+params, nil, &quick)
+		if quick.Truncated || len(quick.Items) != len(want) {
+			t.Fatalf("quick list: %+v, want %v", quick, want)
 		}
-		quickPaths = append(quickPaths, v.Path)
+		for i, item := range quick.Items {
+			path := filepath.Join(root, filepath.FromSlash(want[i]))
+			if item.Dir || item.Name == "" || item.Path != path {
+				t.Fatalf("quick entry %d: %+v, want file at %s", i, item, path)
+			}
+		}
 	}
-	wantQuick := []string{filepath.Join(root, ".claude", "config.json"), filepath.Join(root, "binary.dat"),
-		filepath.Join(root, "code.go"), filepath.Join(root, "docs", "中文说明.md")}
-	if strings.Join(quickPaths, "|") != strings.Join(wantQuick, "|") {
-		t.Fatalf("quick list: got %v, want %v", quickPaths, wantQuick)
-	}
+	checkQuick("", ".claude/config.json", "binary.dat", "code.go", "docs/中文说明.md")
 	for _, p := range []string{outside, filepath.Join(root, "escaped")} {
 		if w := e.do(http.MethodGet, query("/api/files/tree", p), nil, bearer); w.Code != http.StatusForbidden {
 			t.Fatalf("tree outside: %d %s", w.Code, w.Body)
@@ -207,29 +198,12 @@ func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
 	write(t, filepath.Join(root, "Nord.txt"), "new\n")
 	const resized = "overwritten with a different size\n"
 	write(t, filepath.Join(root, "binary.dat"), resized)
-	e.api(http.MethodGet, query("/api/files/tree", root), nil, &tree)
-	names = names[:0]
-	for _, item := range tree.Items {
-		names = append(names, item.Name)
+	for _, item := range checkTree(".claude", "docs", "node_modules", "A-notes.txt", "binary.dat", "Keys.txt", "Nord.txt") {
 		if item.Name == "binary.dat" && item.Size != int64(len(resized)) {
 			t.Errorf("refreshed size = %d, want %d", item.Size, len(resized))
 		}
 	}
-	wantOrder = []string{".claude", "docs", "node_modules", "A-notes.txt", "binary.dat", "Keys.txt", "Nord.txt"}
-	if !slices.Equal(names, wantOrder) {
-		t.Fatalf("refreshed tree order: got %v, want %v", names, wantOrder)
-	}
-	e.api(http.MethodGet, query("/api/files/search", root)+"&mode=quick&refresh=1", nil, &quick)
-	quickPaths = quickPaths[:0]
-	for _, item := range quick.Items {
-		quickPaths = append(quickPaths, item.Path)
-	}
-	wantQuick = []string{filepath.Join(root, ".claude", "config.json"), filepath.Join(root, "A-notes.txt"),
-		filepath.Join(root, "Nord.txt"), filepath.Join(root, "binary.dat"), filepath.Join(root, "docs", "中文说明.md"),
-		filepath.Join(root, "Keys.txt")}
-	if !slices.Equal(quickPaths, wantQuick) || quick.Truncated {
-		t.Fatalf("refreshed quick list: got %v (truncated=%v), want %v", quickPaths, quick.Truncated, wantQuick)
-	}
+	checkQuick("&refresh=1", ".claude/config.json", "A-notes.txt", "Nord.txt", "binary.dat", "docs/中文说明.md", "Keys.txt")
 }
 
 func searchTestScope(t *testing.T) (workspace.Workspace, workspace.Resolved) {
@@ -570,38 +544,21 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 		t.Skip("git not installed")
 	}
 	ws, root := searchTestScope(t)
-	runGit := func(args ...string) string {
+	git(t, root.Real, "init", "-q")
+	writeRel := func(rel, content string) {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root.Real
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
-		b, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, b)
-		}
-		return strings.TrimSpace(string(b))
+		write(t, filepath.Join(root.Real, filepath.FromSlash(rel)), content)
 	}
-	runGit("init", "-q")
-	write := func(rel, content string) {
-		t.Helper()
-		p := filepath.Join(root.Real, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(".gitignore", "target/\n.venv/\ncustom-ignored/\n")
-	write("README.md", "hello\n")
-	write("src/main.go", "package main\n")
-	write("src/tab\tname.go", "package main\n")
-	write("skipped.go", "package skip\n")
-	write("notes.txt", "untracked regular\n")
+	writeRel(".gitignore", "target/\n.venv/\ncustom-ignored/\n")
+	writeRel("README.md", "hello\n")
+	writeRel("src/main.go", "package main\n")
+	writeRel("src/tab\tname.go", "package main\n")
+	writeRel("skipped.go", "package skip\n")
+	writeRel("notes.txt", "untracked regular\n")
 	for i := 0; i < 60; i++ {
-		write(fmt.Sprintf("target/obj-%03d.o", i), "bin")
-		write(fmt.Sprintf(".venv/lib/pkg-%03d.py", i), "py")
-		write(fmt.Sprintf("custom-ignored/f-%03d.txt", i), "ign")
+		writeRel(fmt.Sprintf("target/obj-%03d.o", i), "bin")
+		writeRel(fmt.Sprintf(".venv/lib/pkg-%03d.py", i), "py")
+		writeRel(fmt.Sprintf("custom-ignored/f-%03d.txt", i), "ign")
 	}
 	if err := os.Symlink("README.md", filepath.Join(root.Real, "tracked_link")); err != nil {
 		t.Fatal(err)
@@ -612,12 +569,11 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 	if err := os.Symlink("src", filepath.Join(root.Real, "dir_link")); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", ".gitignore", "README.md", "src", "skipped.go", "tracked_link")
-	runGit("commit", "-qm", "init")
-	head := runGit("rev-parse", "HEAD")
-	// Add a gitlink (160000) and mark skipped.go as skip-worktree (S).
-	runGit("update-index", "--add", "--cacheinfo", "160000,"+head+",submod")
-	runGit("update-index", "--skip-worktree", "skipped.go")
+	git(t, root.Real, "add", ".gitignore", "README.md", "src", "skipped.go", "tracked_link")
+	// A gitlink points into another repository, so the object can be absent.
+	oid := strings.Repeat("1", len(git(t, root.Real, "hash-object", ".gitignore")))
+	git(t, root.Real, "update-index", "--add", "--cacheinfo", "160000,"+oid+",submod")
+	git(t, root.Real, "update-index", "--skip-worktree", "skipped.go")
 	if err := os.Remove(filepath.Join(root.Real, "skipped.go")); err != nil {
 		t.Fatal(err)
 	}
@@ -685,19 +641,9 @@ func TestQuickFileListGitRespectsGitignoreAndFiltersNonRegular(t *testing.T) {
 
 func TestQuickFileListNonGitSkipsExpandedBuildDirs(t *testing.T) {
 	ws, root := searchTestScope(t)
-	write := func(rel string) {
-		t.Helper()
-		p := filepath.Join(root.Real, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("src/app.go")
+	write(t, filepath.Join(root.Real, "src", "app.go"), "x")
 	for _, dir := range []string{"target", "dist", "build", "vendor", ".venv", "venv", "__pycache__"} {
-		write(dir + "/ignored.txt")
+		write(t, filepath.Join(root.Real, dir, "ignored.txt"), "x")
 	}
 	out, err := searchWorkspaceFilesMode(context.Background(), ws, root, "", "quick")
 	if err != nil {

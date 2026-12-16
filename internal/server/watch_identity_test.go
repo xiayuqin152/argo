@@ -2,15 +2,11 @@ package server
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"loom/internal/events"
 	"loom/internal/index"
 	"loom/internal/watch"
 )
@@ -51,10 +47,7 @@ func TestWatchRebindsReplacedRoot(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, ws, err := s.WS.CreateProject("replacement", root)
-			if err != nil {
-				t.Fatal(err)
-			}
+			_, ws := createTestProject(t, s.WS, "replacement", root)
 			has := func(name string) bool {
 				_, n, err := s.index.Lookup(t.Context(), name, nil, []string{root})
 				return err == nil && n == 1
@@ -97,14 +90,11 @@ func TestWatchRechecksGitBoundaries(t *testing.T) {
 	write(t, filepath.Join(pkg, "file.go"), "package p\nfunc Visible() {}\n")
 	write(t, filepath.Join(root, ".gitignore"), "src/\n")
 	write(t, filepath.Join(sibling, "keep.go"), "package p\nfunc Keep() {}\n")
-	rows, err := s.WS.CreateProjects("boundaries", []string{root, sibling}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	roots := []string{root, sibling}
+	_, ws := createTestProject(t, s.WS, "boundaries", roots...)
 	check := func(files int, gitWatch bool) time.Time {
 		t.Helper()
-		reopenAndWait(t, s, rows[0].Workspace.ID, roots...)
+		reopenAndWait(t, s, ws.ID, roots...)
 		st := s.index.Status(roots)
 		if st[0].State != index.StateReady || st[0].Files != files || s.watches.Watching(root) != gitWatch {
 			t.Fatalf("index %+v, Git watch %v, want %d files, Git watch %v", st[0], s.watches.Watching(root), files, gitWatch)
@@ -127,23 +117,16 @@ func TestWatchRechecksGitBoundaries(t *testing.T) {
 func TestWatchRebindKeepsOpenWindow(t *testing.T) {
 	s := newWatchTestServer(t)
 	root, sibling := t.TempDir(), t.TempDir()
-	rows, err := s.WS.CreateProjects("two roots", []string{root, sibling}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "two roots", root, sibling)
 	gitFrames := make(chan struct{}, 4)
 	sink := &watchSnapshotSink{onSnapshot: func() { gitFrames <- struct{}{} }, ended: make(chan string, 1)}
-	window, err := (watchFeed{s}).Open(events.Request{WS: rows[0].Workspace.ID, Params: []byte("{}")}, sink)
-	if err != nil {
-		t.Fatal(err)
-	}
+	window := subscribeWatchTestFeed(t, s, ws.ID, sink)
 	defer window.Close()
 	eventually(t, "both initial Git frames", func() bool { return len(gitFrames) == 2 })
 	<-gitFrames
 	<-gitFrames
 	eventually(t, "both roots caught up", func() bool {
-		sub := window.(watchSub).sub
-		return sub.ContinuouslyCovered(root) && sub.ContinuouslyCovered(sibling)
+		return window.sub.ContinuouslyCovered(root) && window.sub.ContinuouslyCovered(sibling)
 	})
 	git(t, root, "init", "-q", "--template=")
 	files, err := s.WatchFiles([]string{root})
@@ -167,17 +150,11 @@ func TestFileWatchReopensAfterGap(t *testing.T) {
 	s := newWatchTestServer(t)
 	root := t.TempDir()
 	git(t, root, "init", "-q", "--template=")
-	_, ws, err := s.WS.CreateProject("gap", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "gap", root)
 	status := func(want int) {
 		t.Helper()
-		w := httptest.NewRecorder()
-		s.gitStatus(w, httptest.NewRequest(http.MethodGet, "/api/git/status?ws="+ws.ID, nil))
-		var repos []repoStatus
-		if json.Unmarshal(w.Body.Bytes(), &repos) != nil || len(repos) != 1 || repos[0].Error != "" || len(repos[0].Files) != want {
-			t.Fatalf("want %d changes, got %s", want, w.Body)
+		if repo := readWatchGitStatus(t, s, ws.ID); len(repo.Files) != want {
+			t.Fatalf("want %d changes, got %+v", want, repo.Files)
 		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -224,10 +201,7 @@ esac
 exec "$SCOPE_TEST_GIT" "$@"
 `)
 	s := newWatchTestServer(t)
-	rows, err := s.WS.CreateProjects("independent", []string{slow, fast}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "independent", slow, fast)
 	if err := s.index.Ensure(fast); err != nil {
 		t.Fatal(err)
 	}
@@ -235,14 +209,11 @@ exec "$SCOPE_TEST_GIT" "$@"
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(fast, "new.go"), "package p\nfunc DuringGap() {}\n")
-	sub, err := (watchFeed{s}).Open(events.Request{WS: rows[0].Workspace.ID, Params: []byte("{}")}, watchTestSink{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub := subscribeWatchTestFeed(t, s, ws.ID, watchTestSink{})
 	defer sub.Close()
 	defer func() {
 		write(t, filepath.Join(gate, "release"), "")
-		if err := sub.(watchSub).sub.Ready(t.Context()); err != nil {
+		if err := sub.sub.Ready(t.Context()); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -271,10 +242,7 @@ esac
 exec "$SCOPE_TEST_GIT" "$@"
 `)
 	s := newWatchTestServer(t)
-	_, ws, err := s.WS.CreateProject("burst", root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ws := createTestProject(t, s.WS, "burst", root)
 	paths := make(chan struct{}, 1)
 	sub, err := s.WatchPaths([]string{root}, func(string, []string) {
 		select {

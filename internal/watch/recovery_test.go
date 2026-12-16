@@ -15,8 +15,7 @@ func TestMovedTreeKeepsGitExceptionsAndBatchesCoverage(t *testing.T) {
 	dir := t.TempDir()
 	git(t, dir, "init", "-q", "--template=")
 	write(t, filepath.Join(dir, ".gitignore"), "new/build/*\n!new/build/keep.go\nnew/deep/**\n!new/deep/keep.go\nignored/\n")
-	s, err := h.SubscribeContext([]string{dir})
-	s = watchReady(t, s, err)
+	s := subscribeReady(t, h.SubscribeContext, dir)
 	defer s.Close()
 	waitEvent(t, s, "watch", dir)
 
@@ -47,8 +46,7 @@ func TestGitStatusSkipsOnlyVisibleUnwatchedDirectories(t *testing.T) {
 	git(t, dir, "init", "-q", "--template=")
 	pkg := filepath.Join(dir, "pkg")
 	write(t, filepath.Join(pkg, "node_modules", "visible.js"), "x")
-	s, err := h.Subscribe([]string{dir})
-	s = watchReady(t, s, err)
+	s := subscribeReady(t, h.Subscribe, dir)
 	defer s.Close()
 	if h.CoversGitStatus(dir) {
 		t.Fatal("cache enabled for a Git-visible directory without a watch")
@@ -71,8 +69,7 @@ func TestIgnoredDirectoryBecomesTracked(t *testing.T) {
 	write(t, filepath.Join(root, ".gitignore"), ".venv/\n")
 	file := filepath.Join(root, ".venv", "tracked.go")
 	write(t, file, "package p\n")
-	sub, err := h.SubscribeContext([]string{root})
-	sub = watchReady(t, sub, err)
+	sub := subscribeReady(t, h.SubscribeContext, root)
 	defer sub.Close()
 	git(t, root, "add", "-f", ".venv/tracked.go")
 	eventually(t, "watch after forced add", func() bool { return rec.has(root, file) })
@@ -112,11 +109,9 @@ func TestRebindDropsOldPathsAndHandsOffHEAD(t *testing.T) {
 		if err := os.Rename(alias+".next", alias); err != nil {
 			t.Fatal(err)
 		}
-		sub, err := h.Subscribe([]string{alias})
-		watchReady(t, sub, err).Close()
+		subscribeReady(t, h.Subscribe, alias).Close()
 	}
-	main, err := h.Subscribe([]string{repo})
-	main = watchReady(t, main, err)
+	main := subscribeReady(t, h.Subscribe, repo)
 	reader, err := h.SubscribePaths([]string{alias}, rec.onFiles)
 	reader = watchReady(t, reader, err)
 	defer reader.Close()
@@ -142,8 +137,7 @@ func TestStaleIgnoreReplyIsRechecked(t *testing.T) {
 	git(t, dir, "init", "-q", "--template=")
 	file := filepath.Join(dir, "late", "keep.go")
 	write(t, file, "package p")
-	s, err := h.Subscribe([]string{dir})
-	s = watchReady(t, s, err)
+	s := subscribeReady(t, h.Subscribe, dir)
 	defer s.Close()
 	r := s.roots[dir]
 	h.mu.Lock()
@@ -180,20 +174,16 @@ func TestRetainedRootRecoversAfterQuotaIsReleased(t *testing.T) {
 	MaxWatches = 2
 	t.Cleanup(func() { MaxWatches = old })
 	h, rec := setup(t)
-	busy, err := h.SubscribeFiles([]string{t.TempDir()})
-	busy = watchReady(t, busy, err)
+	busy := subscribeReady(t, h.SubscribeFiles, t.TempDir())
 	root := t.TempDir()
 	file := filepath.Join(root, "src", "a.go")
 	write(t, file, "package p")
-	first, err := h.SubscribeContext([]string{root})
-	first = watchReady(t, first, err)
-	first.Close()
+	subscribeReady(t, h.SubscribeContext, root).Close()
 	if st := h.Status(root); st.Reason != ReasonQuota || st.Watched != 1 {
 		t.Fatalf("retained coverage = %+v", st)
 	}
 	busy.Close()
-	second, err := h.SubscribeContext([]string{root})
-	second = watchReady(t, second, err)
+	second := subscribeReady(t, h.SubscribeContext, root)
 	defer second.Close()
 	if st := h.Status(root); st.Truncated || st.Watched != 2 {
 		t.Fatalf("coverage after freeing quota = %+v", st)
@@ -213,8 +203,7 @@ func TestWarmOpenChecksNestedBeforeDirectoryEvent(t *testing.T) {
 	write(t, file, "package p")
 	open := func(wantNested bool) {
 		t.Helper()
-		s, err := h.SubscribeContext([]string{root})
-		s = watchReady(t, s, err)
+		s := subscribeReady(t, h.SubscribeContext, root)
 		defer s.Close()
 		refreshed := false
 		s.CatchUp(t.Context(), root, func() { refreshed = true })
@@ -269,8 +258,7 @@ func TestOverflowRechecksActiveRootsAndWorktrees(t *testing.T) {
 	write(t, filepath.Join(admin, "gitdir"), "pending")
 	child := filepath.Join(dir, "child")
 	write(t, filepath.Join(child, "first"), "x")
-	s, err := h.SubscribeContext([]string{dir})
-	s = watchReady(t, s, err)
+	s := subscribeReady(t, h.SubscribeContext, dir)
 	defer s.Close()
 	if err := h.WatchWorktrees([]string{common}); err != nil {
 		t.Fatal(err)

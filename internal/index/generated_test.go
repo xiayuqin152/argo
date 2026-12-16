@@ -37,11 +37,8 @@ func TestIncludeIndexesNamedIgnoredDirectories(t *testing.T) {
 		t.Fatalf("without include: %+v", st)
 	}
 
-	m, err := NewManager(Options{CacheDir: t.TempDir(), Workers: 2, SaveDelay: 20 * time.Millisecond, HeadCheckInterval: time.Millisecond,
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Workers: 2, SaveDelay: 20 * time.Millisecond, HeadCheckInterval: time.Millisecond,
 		Include: []string{"kitex_gen", "api/gen-cpp"}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { m.Close() })
 	build(t, m, root)
 	n := names(m, root)
@@ -57,10 +54,7 @@ func TestIncludeIndexesNamedIgnoredDirectories(t *testing.T) {
 		t.Fatalf("status: %+v", st)
 	}
 
-	capped, err := NewManager(Options{CacheDir: t.TempDir(), Workers: 2, HeadCheckInterval: time.Millisecond, Include: []string{"kitex_gen"}, MaxGenerated: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	capped := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Workers: 2, HeadCheckInterval: time.Millisecond, Include: []string{"kitex_gen"}, MaxGenerated: 1})
 	t.Cleanup(func() { capped.Close() })
 	build(t, capped, root)
 	if st := capped.Status([]string{root})[0]; st.Generated != 1 || !st.GeneratedTruncated {
@@ -81,10 +75,7 @@ func TestFirstGeneratedFileNotification(t *testing.T) {
 			root := t.TempDir()
 			git(t, root, "init", "-q")
 			writeFiles(t, root, map[string]string{".gitignore": "kitex_gen/\n", "old.go": "package p\n"})
-			m, err := NewManager(Options{CacheDir: t.TempDir(), Include: []string{tc.include}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Include: []string{tc.include}})
 			defer m.Close()
 			build(t, m, root)
 			writeFiles(t, root, map[string]string{
@@ -114,10 +105,7 @@ func TestGeneratedFilesAtLimit(t *testing.T) {
 		"gen/a.go":   "package p\nfunc First() {}\n",
 		"gen/b.go":   "package p\nfunc Extra() {}\n",
 	})
-	m, err := NewManager(Options{CacheDir: t.TempDir(), Include: []string{"gen"}, MaxFiles: 1, MaxGenerated: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newTestManagerWithOptions(t, Options{CacheDir: t.TempDir(), Include: []string{"gen"}, MaxFiles: 1, MaxGenerated: 1})
 	defer m.Close()
 	build(t, m, root)
 	notify := func(p string, truncated bool) Status {
