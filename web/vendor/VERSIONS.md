@@ -368,6 +368,11 @@ the current viewport reports that the row awaits reflow; workspace results
 remain available for preview. An actual deferred reflow invalidates the full
 reader, including cached history relocated without a resize event.
 
+The 6.0.0 linkifier clears its last buffer cell and active row on mouse
+leave. On re-entry the same cell needs a fresh lookup, including when a new
+process has replaced the text on that row. Recheck the repeated localhost
+hover in `e2e-terminal-links.mjs` on Chromium and WebKit after an upgrade.
+
 `xterm/addon-search.mjs` has a local patch to 0.16.0: the search engine
 reuses its compiled RegExp per query/case option, wraps reverse navigation to
 the start of the selected logical line (including a match on the final wrapped

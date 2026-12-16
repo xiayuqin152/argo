@@ -619,6 +619,7 @@ mockStart = processStart(mock.pid);
     throw new Error('no hover title for ' + needle);
   };
   check((await hoverTitle('LOCAL http', 6)).startsWith('这是 ppe-1 上的地址；'), 'remote pane: localhost hover names the remote host');
+  check((await hoverTitle('LOCAL http', 6)).startsWith('这是 ppe-1 上的地址；'), 'returning to the same terminal cell restores its link hint');
   check((await hoverTitle('PATH ', 5)).startsWith('这是 ppe-1 上的路径；'), 'remote pane: path hover says it opens the local same-named file');
   await sleep(1200);
   check(!(await ev(`!!document.querySelector('.code-peek')`)), 'remote pane: no peek of the local file');
