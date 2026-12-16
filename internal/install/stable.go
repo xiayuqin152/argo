@@ -42,11 +42,11 @@ func stablePath(exe, invoked string) (string, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
-	legacy := sameLink(exe, l.LegacyLink())
+	legacy := SameLink(exe, l.LegacyLink())
 	// An explicit link takes precedence, even when another link shares the
 	// store. The legacy name follows the argo link after migration.
 	if isLink(info) && !legacy && l.versionDir(exe) != "" {
-		return checkedExecutable(exe)
+		return CheckedExecutable(exe)
 	}
 	if exe != l.Link && !legacy && l.versionPath(exe) {
 		return l.stableVersion(exe, invoked, info)
@@ -60,7 +60,7 @@ func stablePath(exe, invoked string) (string, error) {
 		}
 	}
 	private := l.macRuntimeLink()
-	if private != "" && (legacy || sameLink(exe, l.Link) || sameLink(exe, private)) {
+	if private != "" && (legacy || SameLink(exe, l.Link) || SameLink(exe, private)) {
 		// Sibling directories alone say nothing. A dangling private link
 		// still identifies a lost installation.
 		fi, err := os.Lstat(private)
@@ -75,13 +75,14 @@ func stablePath(exe, invoked string) (string, error) {
 			return path, nil
 		}
 	}
-	return checkedExecutable(exe)
+	return CheckedExecutable(exe)
 }
 
 func isLink(info os.FileInfo) bool { return info != nil && info.Mode()&os.ModeSymlink != 0 }
 
-// Compare the parent: two links to the same image can switch independently.
-func sameLink(a, b string) bool {
+// SameLink compares directory entries, resolving aliases of their parent.
+// Two links to the same image can switch independently.
+func SameLink(a, b string) bool {
 	return a == b || filepath.Base(a) == filepath.Base(b) && paths.SameDir(filepath.Dir(a), filepath.Dir(b))
 }
 
@@ -112,7 +113,7 @@ func (l Layout) stableVersion(exe, invoked string, image os.FileInfo) (string, e
 		candidate = path
 	}
 	if candidate != "" {
-		if path, err := checkedExecutable(candidate); err == nil {
+		if path, err := CheckedExecutable(candidate); err == nil {
 			return path, nil
 		}
 	}
@@ -165,13 +166,14 @@ func (l Layout) macRuntimeLink() string {
 	return filepath.Join(root, "bin", binname.Name)
 }
 
-func checkedExecutable(path string) (string, error) {
+// CheckedExecutable requires a regular file executable by the current user.
+func CheckedExecutable(path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("任务执行文件 %s 不是普通文件", path)
+		return "", fmt.Errorf("%s 不是普通文件", path)
 	}
 	return exec.LookPath(path)
 }
@@ -180,7 +182,7 @@ func (l Layout) managedBinary(path string) (string, error) {
 	if l.versionDir(path) == "" {
 		return "", fmt.Errorf("无法在版本目录 %s 中验证任务执行文件 %s", l.Base, path)
 	}
-	return checkedExecutable(path)
+	return CheckedExecutable(path)
 }
 
 // Manages reports whether exe is the binary of a version directory in this

@@ -109,21 +109,14 @@ func superviseCommand(args []string) error {
 		return err
 	}
 	home, _ := os.UserHomeDir()
-	link := canonicalLink(v.link)
-	if link == "" && home != "" {
-		link = filepath.Join(home, ".local", "bin", binname.Name)
+	v.link = canonicalLink(v.link)
+	if v.link == "" && home != "" {
+		v.link = filepath.Join(home, ".local", "bin", binname.Name)
 	}
 	procsig.Absorb(syscall.SIGHUP, syscall.SIGPIPE)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	pty := &ptyd.Client{Socket: socket}
-	serveArgs := []string{"serve", "--port", strconv.Itoa(v.port), "--token-file", v.tokenFile}
-	if v.local {
-		serveArgs = append(serveArgs, "--local")
-	}
-	if link != "" {
-		serveArgs = append(serveArgs, "--link", link)
-	}
 	stateRoot, err := paths.StateDir()
 	if err != nil {
 		return err
@@ -136,13 +129,13 @@ func superviseCommand(args []string) error {
 		Backup:         map[string]string{"state": stateRoot, "config": configRoot},
 		Skip:           rollbackSkipDirs(),
 		Exe:            exe,
-		Args:           serveArgs,
+		Args:           append([]string{"serve"}, v.serveFlags()...),
 		Dir:            home,
 		StateDir:       dir,
-		Link:           link,
+		Link:           v.link,
 		Log:            log,
 		LogOptions:     loomdLog,
-		Health:         supervisorHealth(v, token),
+		Health:         supervisorHealth(v.serveOptions, token),
 		PTYDPing:       pty.Ping,
 		Preflight:      handoverPreflight,
 		BeforeRollback: rollbackPutBack,
@@ -152,7 +145,7 @@ func superviseCommand(args []string) error {
 	})
 }
 
-func supervisorHealth(v superviseFlagValues, token string) func(context.Context, int) error {
+func supervisorHealth(v serveOptions, token string) func(context.Context, int) error {
 	return func(ctx context.Context, pid int) error {
 		if v.local {
 			// The child publishes only after binding the port. Until then

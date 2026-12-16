@@ -8,15 +8,20 @@ import (
 	"loom/internal/supervise"
 )
 
+const rollbacksUsage = "argo rollbacks [clear]"
+
 func init() {
 	featureHelp = append(featureHelp, func() string {
-		return "  argo rollbacks [clear]\n" +
+		return "  " + rollbacksUsage + "\n" +
 			"                       list argo versions the supervisor rolled back (argo update skips these versions); clear forgets them\n"
 	})
 }
 
 // rollbacksCommand manages the versions excluded from host updates.
 func rollbacksCommand(args []string, stdout io.Writer) error {
+	if serviceHelpRequested(args, "clear") {
+		return printServiceHelp(stdout, rollbacksUsage, "List versions the supervisor rolled back. The clear action removes their records so argo update can consider them again.")
+	}
 	dir, err := superviseDir()
 	if err != nil {
 		return err
@@ -43,5 +48,5 @@ func rollbacksCommand(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "已清除回滚记录。可用 argo update 重新检查和安装。")
 		return nil
 	}
-	return usageError(errors.New("usage: argo rollbacks [clear]"))
+	return usageError(errors.New("usage: " + rollbacksUsage))
 }

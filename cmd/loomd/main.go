@@ -39,13 +39,11 @@ const help = `argo — Argo's daemon on the dev machine
 Usage:
   argo serve [--port 3430] [--daemon] [--local] [--token-file PATH]
               [--link PATH]
-                       serve the API and web UI on 127.0.0.1; --daemon runs it
-                       in the background and returns once it answers (or at
-                       once when it already runs); --local skips the TLS
-                       gateway/pairing/Tailcat for standalone Mac use;
-                       --link sets the stable argo link used for upgrade
-                       rollback (default ~/.local/bin/argo)
-  argo stop [--if-local PORT PID START [SUPERVISOR_PID SUPERVISOR_START]]
+                       Serve the API and web UI on loopback, with a TLS gateway
+                       for remote access. --local skips the gateway, pairing and
+                       Tailcat. --daemon starts in the background and returns
+                       when ready. --link sets the supervisor's rollback symlink.
+  ` + stopUsage + `
                        stop serve and its supervisor (terminals keep running in ptyd)
                        --if-local requires the same verified local processes as status --json
   argo logs [-f] [-n 200] [--component argo|ptyd|vscode|supervise]
@@ -59,11 +57,13 @@ Usage:
   argo pair [--transport direct|tailcat] [--host ADDR] [--no-qr]
                        print a one-time code (and QR) for the Mac to pair
                        with the TLS gateway; starts serve when needed
-  tailcat enable|disable|status|code   Optional Tailcat gateway transport
-  argo devices list | revoke <id>
+  ` + tailcatUsage + `
+                       Manage the optional Tailcat relay. The code action enables
+                       the relay and prints a connection code for an existing remote.
+  ` + devicesUsage + `
                        paired Macs
-  argo autostart enable|disable
-                       start argo after a reboot (systemd user unit or crontab)
+  ` + autostartUsage + `
+                       manage startup at reboot (systemd with lingering or crontab)
   argo task …         background tasks on other CLIs (argo task --help)
   argo upstream status [--days 1|7|30] [--json] | gate [--wait 10m] [--json]
                        passive upstream health and the script admission gate (no model calls)
@@ -96,19 +96,20 @@ Usage:
   argo version [--json]
                        print the version; --json prints {"version","commit","ptyd","build"}
                        plus the state versions and ptyd protocols this build reads
-  argo update [--check] [--binary PATH] [--json]
-                       update Argo on Linux from GitHub or a trusted local executable;
-                       --check writes nothing; supervised updates keep terminals running
+  argo update [--check] [--binary PATH] [--link PATH] [--json]
+                       Update Argo on Linux from GitHub or a trusted local executable.
+                       --link selects a stopped install or verifies the running service's rollback link.
+                       Use --check to check availability. Supervised updates keep terminals running.
   argo rg install [--tarball PATH] [--progress] | argo rg status
                        install the pinned ripgrep to ~/.local/bin/rg
   argo uninstall [--dry-run]
                        stop argo and delete Argo's own directories after
                        listing them and asking for "yes" (argo uninstall --help)
-  argo install [--link PATH] [--confirm-terminals CODE]
-                       install this binary to ~/.local/share/loom/bin/<version>-<sha8>/
-                       and switch ~/.local/bin/argo to it (keeps the previous one);
-                       refused when it cannot read the state here, and when it would
-                       strand live terminals until CODE confirms exactly those
+  argo install [--link PATH] [--confirm-terminals CODE] [--json]
+                       Install this binary in the version store and switch the
+                       selected link (default ~/.local/bin/argo). A default install
+                       can replace legacy loomd autostart entries with argo serve --daemon.
+                       --confirm-terminals accepts the refusal code for the listed terminals.
 
 State: ~/.local/state/loom (XDG_STATE_HOME)  Config: ~/.config/loom (XDG_CONFIG_HOME)
 `
@@ -212,23 +213,6 @@ func run(args []string) error {
 		return nil
 	}
 	switch args[0] {
-	case "serve", "ptyd", "_agent":
-		// The daemons outlive whatever started them (an Orca pane, a Claude
-		// or Codex tool call): serve and ptyd drop that launcher's state and
-		// any inherited HC_* coordinates before children inherit them. _agent
-		// scrubs classic launcher state while preserving HC_TERMINAL_ID,
-		// HC_TERMINAL_SOCKET, and HC_SCOPE injected by herdr-core for this pane.
-		hostenv.Scrub()
-		if args[0] == "serve" || args[0] == "ptyd" {
-			hostenv.ScrubDaemonHC()
-		}
-		// U175: the user's tool directories for this process and all it
-		// starts (a systemd or launchd start has PATH=/usr/bin:/bin).
-		if args[0] != "ptyd" {
-			hostenv.EnsureToolPath()
-		}
-	}
-	switch args[0] {
 	case "cli":
 		return argoCLI(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	case "-h", "--help", "help":
@@ -253,10 +237,7 @@ func run(args []string) error {
 	case "serve":
 		return serveCommand(args[1:])
 	case "stop":
-		if len(args) > 1 {
-			return stopIfLocal(args[1:])
-		}
-		return stopCommand()
+		return stopCLI(args[1:])
 	case "status":
 		return statusCommand(args[1:])
 	case "token":
@@ -286,6 +267,8 @@ func run(args []string) error {
 		}
 		return usage.Receive(os.Stdin, os.Stdout)
 	case "ptyd":
+		hostenv.Scrub()
+		hostenv.ScrubDaemonHC()
 		return ptydCLICommand(args[1:], os.Stdout)
 	case "_supervise":
 		return superviseCommand(args[1:])
@@ -294,6 +277,9 @@ func run(args []string) error {
 	case "rollbacks":
 		return rollbacksCommand(args[1:], os.Stdout)
 	case "_agent":
+		// Keep the pane coordinates injected by herdr-core.
+		hostenv.Scrub()
+		hostenv.EnsureToolPath()
 		return agentCommand(args[1:])
 	case "_auto":
 		return autoManageCommand(args[1:])

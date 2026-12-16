@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 
@@ -33,23 +32,16 @@ func PIDFile(stateDir string) string { return filepath.Join(stateDir, "superviso
 func startFile(stateDir string) string { return filepath.Join(stateDir, "supervisor.start") }
 
 // Start returns the recorded supervisor start token.
-func Start(stateDir string) string {
-	return readIdentity(startFile(stateDir))
+func Start(stateDir string) (string, error) {
+	return paths.ReadIdentityText(startFile(stateDir))
 }
 
 // Exec returns the recorded kernel executable path of the supervisor.
-func Exec(stateDir string) string { return readIdentity(execFile(stateDir)) }
+func Exec(stateDir string) (string, error) {
+	return paths.ReadIdentityText(execFile(stateDir))
+}
 
 func execFile(stateDir string) string { return filepath.Join(stateDir, "supervisor.exec") }
-
-// readIdentity returns an empty value when the PID cannot be verified.
-func readIdentity(path string) string {
-	b, err := paths.ReadIdentity(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
 
 // LockIdle reserves the supervisor's exclusive lock for publication.
 // A stale PID must not identify the new owner.
@@ -92,12 +84,6 @@ func Lock(stateDir string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
-}
-
-// Running returns the published supervisor PID, or zero if unavailable.
-func Running(stateDir string) int {
-	pid, _ := RunningPID(stateDir)
-	return pid
 }
 
 // RunningPID distinguishes an idle supervisor from one still publishing.

@@ -54,6 +54,25 @@ func main() {
 	m.symlink(binary, m.layout.Link)
 	m.symlink(binary, old)
 
+	t.Run("explicit link", func(t *testing.T) {
+		// Two links to the same image switch independently. Only a parent
+		// directory alias still names the supervisor's rollback entry.
+		alias := filepath.Join(m.base, "bin-alias")
+		m.symlink(filepath.Dir(m.layout.Link), alias)
+		r := updateJSON(t, "--check", "--binary", binary, "--link", filepath.Join(alias, "argo"))
+		if r.Status != "available" || r.Link != m.layout.Link || r.Current.Build != 109 {
+			t.Fatalf("lost the running instance: %+v", r)
+		}
+		other := filepath.Join(m.base, "private", "argo")
+		m.symlink(binary, other)
+		for _, check := range []bool{true, false} {
+			_, err := updateArgo(t.Context(), binary, other, check)
+			if err == nil || !strings.Contains(err.Error(), other) || !strings.Contains(err.Error(), m.layout.Link) {
+				t.Fatalf("wrong link diagnostic (check=%v): %v", check, err)
+			}
+		}
+	})
+
 	t.Run("status", func(t *testing.T) {
 		out, err := capture(t, func() error { return statusCommand([]string{"--json"}) })
 		var v statusView
@@ -85,7 +104,7 @@ func main() {
 		if requests != 1 || r.Status != "available" || !r.Available || r.Restarted || r.Current.Build != 109 || r.Target != versionOf(next) {
 			t.Fatalf("check: %+v, requests=%d", r, requests)
 		}
-		if _, err := updateArgo(t.Context(), binary, false); err == nil || !strings.Contains(err.Error(), "未受看护") {
+		if _, err := updateArgo(t.Context(), binary, "", false); err == nil || !strings.Contains(err.Error(), "未受看护") {
 			t.Fatalf("foreground update: %v", err)
 		}
 		if !sameFile(m.layout.Link, binary) || processGone(pid, start) {
@@ -101,7 +120,7 @@ func main() {
 			if v := buildStatus().Serve; v.Verified || v.Version != "" || v.Build != 0 {
 				t.Errorf("reported version for invalid record: %+v", v)
 			}
-			if _, err := updateArgo(t.Context(), binary, true); err == nil {
+			if _, err := updateArgo(t.Context(), binary, "", true); err == nil {
 				t.Fatal("check accepted an invalid record")
 			}
 		})

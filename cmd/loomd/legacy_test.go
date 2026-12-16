@@ -288,15 +288,184 @@ func TestFinishInstallMovesCrontabAutostartAndKeepsTheOtherLines(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	m := newOldMachine(t, false)
-	m.oldAutostart(false)
-	m.installNew(t)
-	var out bytes.Buffer
-	finishInstall(m.layout, &out)
-	tab := m.crontab()
-	if strings.Contains(tab, legacyCronMarker) || strings.Count(tab, cronMarker) != 1 || !strings.Contains(tab, "0 3 * * * backup.sh\n") ||
-		!strings.Contains(tab, "@reboot "+m.layout.Link+" serve --daemon") {
-		t.Fatalf("crontab:\n%s\n%s", tab, out.String())
+	for _, systemd := range []bool{false, true} {
+		t.Run(fmt.Sprintf("systemd-%t", systemd), func(t *testing.T) {
+			m := newOldMachine(t, systemd)
+			const before = "0 3 * * * backup.sh\n\nEXAMPLE=first\n"
+			const after = "EXAMPLE=second\n@reboot other.sh\n"
+			m.write(m.tab, before+"@reboot "+m.layout.LegacyLink()+" serve --daemon >/dev/null 2>&1 "+legacyCronMarker+"\n"+after, 0600)
+			m.installNew(t)
+			var out bytes.Buffer
+			finishInstall(m.layout, &out)
+			want := before + "@reboot " + m.layout.Link + " serve --daemon >/dev/null 2>&1 " + cronMarker + "\n" + after
+			if m.crontab() != want || exists(m.layout.LegacyLink()) {
+				t.Fatalf("crontab:\n%s\n%s", m.crontab(), out.String())
+			}
+			if err := autostartEnable(&out); err != nil {
+				t.Fatal(err)
+			}
+			if m.crontab() != want || exists(m.argoUnit) || strings.Count(m.systemctlCalls(), "crontab -\n") != 1 {
+				t.Fatalf("enable changed the migrated job:\n%s\n%s", m.crontab(), m.systemctlCalls())
+			}
+		})
+	}
+}
+
+// install, the periodic sweep and setup's subsequent autostart enable must
+// all leave a custom launch usable, including the link it actually calls.
+func TestLegacyAutostartPreservesCustomLaunch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name    string
+		systemd bool
+		edit    func(*oldMachine)
+	}{
+		{"arguments", true, func(m *oldMachine) {
+			m.write(m.unit, "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon --local --port 7430 --token-file /private/fixture\n", 0600)
+		}},
+		{"default bin alias", true, func(m *oldMachine) {
+			m.write(m.unit, "[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon --port 7430\n", 0600)
+			alias := filepath.Join(m.base, "bin-alias")
+			m.symlink(filepath.Dir(m.layout.Link), alias)
+			m.layout.Link = filepath.Join(alias, "argo")
+		}},
+		{"environment", true, func(m *oldMachine) {
+			m.write(m.unit, "[Unit]\nDescription=Loom daemon\n[Service]\nEnvironment=EXAMPLE=private-value\nExecStart="+m.layout.LegacyLink()+" serve --daemon\n", 0600)
+		}},
+		{"drop-in", true, func(m *oldMachine) {
+			m.write(filepath.Join(m.unit+".d", "override.conf"), "[Service]\nEnvironmentFile=/private/fixture\n", 0600)
+		}},
+		{"unknown unit", true, func(m *oldMachine) {
+			m.write(m.unit, "[Service]\nExecStart=/opt/other/loomd serve --daemon\n", 0600)
+		}},
+		{"symlink", true, func(m *oldMachine) {
+			target := filepath.Join(m.base, "custom.service")
+			m.write(target, "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart="+m.layout.LegacyLink()+" serve --daemon\n", 0600)
+			m.symlink(target, m.unit)
+		}},
+		{"custom target", true, func(m *oldMachine) {
+			m.write(m.argoUnit, "[Service]\nExecStart=/opt/custom/argo serve --port 7430\n", 0600)
+		}},
+		{"renamed unit still uses old link", false, func(m *oldMachine) {
+			m.write(m.tab, "", 0600)
+			m.write(m.argoUnit, "[Service]\nExecStart="+m.layout.LegacyLink()+" serve --port 7430\n", 0600)
+		}},
+		{"cron", false, func(m *oldMachine) {
+			m.write(m.tab, "@reboot EXAMPLE=private-value "+m.layout.LegacyLink()+" serve --daemon --port 7430 --token-file /private/fixture >/dev/null 2>&1 "+legacyCronMarker+"\n", 0600)
+		}},
+		{"mixed", true, func(m *oldMachine) {
+			m.write(m.tab, "@reboot /opt/custom/start "+legacyCronMarker+" # custom\n", 0600)
+		}},
+		{"unmarked", false, func(m *oldMachine) {
+			m.write(m.tab, "@reboot "+m.layout.LegacyLink()+" serve --port 7430\n", 0600)
+		}},
+		{"unmarked target cron", true, func(m *oldMachine) {
+			m.write(m.tab, "@reboot "+m.layout.Link+" serve --port 7430\n", 0600)
+		}},
+		{"quoted target cron", true, func(m *oldMachine) {
+			m.write(m.tab, "@reboot \""+m.layout.Link+"\"\tserve --port 7430\n", 0600)
+		}},
+		{"custom target cron", false, func(m *oldMachine) {
+			m.write(m.tab, m.crontab()+"@reboot /opt/custom/start "+cronMarker+"\n", 0600)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newOldMachine(t, tc.systemd)
+			m.oldAutostart(tc.systemd)
+			tc.edit(m)
+			m.installNew(t)
+			before := make(map[string][]byte)
+			for _, path := range []string{m.unit, m.argoUnit, filepath.Join(m.unit+".d", "override.conf"), m.tab} {
+				data, err := os.ReadFile(path)
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				before[path] = data
+			}
+			var out bytes.Buffer
+			if finishInstall(m.layout, &out) {
+				t.Fatal("sweep should not retry a manual migration")
+			}
+			err := autostartEnable(&out)
+			if err == nil {
+				t.Fatal("enable would replace a custom launch")
+			}
+			for _, msg := range []string{out.String(), err.Error()} {
+				if !strings.Contains(msg, "保留") || !strings.Contains(msg, "手动") ||
+					strings.Contains(msg, "/private/fixture") || strings.Contains(msg, "private-value") || strings.Contains(msg, "已启用") {
+					t.Fatalf("want a manual migration notice without configuration values: %q", msg)
+				}
+			}
+			for path, want := range before {
+				got, err := os.ReadFile(path)
+				if !bytes.Equal(got, want) || (want == nil) != os.IsNotExist(err) {
+					t.Errorf("changed %s", path)
+				}
+			}
+			if got, err := os.Readlink(m.layout.LegacyLink()); err != nil || got != filepath.Join(m.version, "loomd") {
+				t.Fatalf("old launch lost its original executable: %q (%v)", got, err)
+			}
+			if calls := strings.ReplaceAll(m.systemctlCalls(), "crontab -l\n", ""); calls != "" {
+				t.Fatalf("unexpected service operations: %s", calls)
+			}
+		})
+	}
+}
+
+func TestLegacyAutostartKeepsLauncherOnFailure(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name, fail string
+		existing   bool
+	}{
+		{"missing link", "", false},
+		{"not executable", "", false},
+		{"directory", "", false},
+		{"no systemd", "", false},
+		{"unreadable cron", "crontab -l", false},
+		{"enable", "systemctl --user enable argo.service", false},
+		{"disable", "systemctl --user disable loomd.service", false},
+		{"disable with existing unit", "systemctl --user disable loomd.service", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newOldMachine(t, tc.name != "no systemd")
+			m.oldAutostart(true)
+			switch tc.name {
+			case "missing link":
+			case "not executable":
+				m.write(m.layout.Link, "not executable", 0600)
+			case "directory":
+				if err := os.Mkdir(m.layout.Link, 0700); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				m.installNew(t)
+			}
+			if tc.existing {
+				m.write(m.argoUnit, autostartUnit(m.layout.Link), 0644)
+			}
+			if tool, _, ok := strings.Cut(tc.fail, " "); ok {
+				m.write(filepath.Join(m.base, "tools", tool), fmt.Sprintf(`#!/bin/sh
+echo "%[1]s $*" >> "%[2]s"
+[ "%[1]s $*" != "%[3]s" ]
+`, tool, m.calls, tc.fail), 0755)
+			}
+			var out bytes.Buffer
+			finishInstall(m.layout, &out)
+			if !exists(m.unit) || !exists(m.layout.LegacyLink()) || exists(m.argoUnit) != tc.existing || exists(m.tab) ||
+				!strings.Contains(out.String(), "没有迁移") || strings.Contains(out.String(), "已移除") {
+				t.Fatalf("old launch lost or failure misreported: %s", out.String())
+			}
+			calls := m.systemctlCalls()
+			if !strings.Contains(calls, tc.fail) || strings.Contains(calls, "stop ") ||
+				strings.Contains(calls, "disable argo.service") != (tc.name == "enable" || tc.name == "disable") {
+				t.Fatalf("unexpected cleanup: %s", calls)
+			}
+		})
 	}
 }
 
@@ -668,7 +837,8 @@ func TestAutostartDisableRemovesBothNames(t *testing.T) {
 	m := newOldMachine(t, true)
 	m.oldAutostart(true)
 	m.write(m.argoUnit, "[Unit]\n", 0644)
-	m.write(m.tab, "@reboot x "+legacyCronMarker+"\n@reboot y "+cronMarker+"\n0 3 * * * backup.sh\n", 0600)
+	const other = "0 3 * * * backup.sh\n\n# another job\n\n"
+	m.write(m.tab, "@reboot x "+legacyCronMarker+"\n@reboot y "+cronMarker+"\n"+other, 0600)
 	if err := autostartCommand([]string{"disable"}); err != nil {
 		t.Fatal(err)
 	}
@@ -678,7 +848,7 @@ func TestAutostartDisableRemovesBothNames(t *testing.T) {
 	if calls := m.systemctlCalls(); !strings.Contains(calls, "stop argo.service") || !strings.Contains(calls, "stop loomd.service") {
 		t.Fatalf("explicit disable did not stop both units:\n%s", calls)
 	}
-	if tab := m.crontab(); tab != "0 3 * * * backup.sh\n" {
+	if tab := m.crontab(); tab != other {
 		t.Fatalf("crontab after disable: %q", tab)
 	}
 }

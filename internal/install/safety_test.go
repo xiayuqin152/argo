@@ -94,6 +94,11 @@ func TestStagedInstallPreservesOwnershipAndRollback(t *testing.T) {
 func TestRestoreLinkRejectsReplacedTarget(t *testing.T) {
 	l := layout(t)
 	previous := filepath.Join(installVersion(t, l, "old"), "argo")
+	image, err := os.Stat(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := RollbackTarget{Path: previous, Image: image}
 	failed := filepath.Join(installVersion(t, l, "failed"), "argo")
 	if err := os.Rename(previous, previous+".saved"); err != nil {
 		t.Fatal(err)
@@ -101,13 +106,17 @@ func TestRestoreLinkRejectsReplacedTarget(t *testing.T) {
 	if err := os.Symlink(l.Link, previous); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := l.RestoreLink(failed, previous); err == nil || changed || target(t, l) != failed {
+	// A later install takes precedence even when our old target is broken.
+	if changed, err := l.RestoreLink(failed+".superseded", old); err != nil || changed || target(t, l) != failed {
+		t.Fatalf("superseded rollback: changed=%v err=%v", changed, err)
+	}
+	if changed, err := l.RestoreLink(failed, old); err == nil || changed || target(t, l) != failed {
 		t.Fatalf("rollback would create a link cycle: changed=%v err=%v", changed, err)
 	}
 	if err := os.Rename(previous+".saved", previous); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := l.RestoreLink(failed, previous); err != nil || !changed || target(t, l) != previous {
+	if changed, err := l.RestoreLink(failed, old); err != nil || !changed || target(t, l) != previous {
 		t.Fatalf("restore: changed=%v err=%v", changed, err)
 	}
 }

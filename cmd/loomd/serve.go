@@ -68,14 +68,13 @@ func pinStateHome() error {
 }
 
 func parseServe(args []string) (serveOptions, error) {
-	v, err := parseServeFlags("argo serve", args)
+	o, err := parseServeFlags("argo serve", args, os.Stdout)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return serveOptions{}, err
 		}
 		return serveOptions{}, usageError(fmt.Errorf("usage: argo serve [--port N] [--daemon] [--local] [--token-file FILE] [--link PATH]: %w", err))
 	}
-	o := serveOptions{port: v.port, daemon: v.daemon, tokenFile: v.tokenFile, local: v.local, link: v.link}
 	if o.port < 1 || o.port > 65535 {
 		return o, usageError(fmt.Errorf("invalid port %d", o.port))
 	}
@@ -94,19 +93,27 @@ func parseServe(args []string) (serveOptions, error) {
 		return o, err
 	}
 	o.tokenFile = abs
+	if o.daemon && o.link != "" {
+		// The supervisor starts in HOME. Keep the install link relative
+		// to the caller, just as install and update do.
+		o.link, err = filepath.Abs(o.link)
+		if err != nil {
+			return o, err
+		}
+	}
 	return o, nil
 }
 
 func serveCommand(args []string) error {
-	supervisor := supervisedBy()
 	o, err := parseServe(args)
 	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			printHelp()
-			return nil
-		}
 		return err
 	}
+	// Serve outlives its launcher. Prepare only when actually starting it.
+	hostenv.Scrub()
+	hostenv.ScrubDaemonHC()
+	hostenv.EnsureToolPath()
+	supervisor := supervisedBy()
 	token, err := auth.LoadToken(o.tokenFile)
 	if err != nil {
 		return err
@@ -155,7 +162,10 @@ func lockServePID(how int) (*os.File, error) {
 	}
 	f, err := paths.LockFile(path, how|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		pid, p := readPID()
+		pid, p, _, err := readServeRecord()
+		if err != nil {
+			return nil, err
+		}
 		if pid == 0 {
 			return nil, errors.New("argo serve 状态正在变更，请稍后重试")
 		}
@@ -191,33 +201,6 @@ func lockPID(port int) (*os.File, error) {
 	return f, nil
 }
 
-// readPID returns the pid and port recorded in the pid file.
-func readPID() (int, int) {
-	pid, port, _, _ := readServeRecord()
-	return pid, port
-}
-
-// readPIDStart returns the start token written by a current serve. Older pid
-// files have only pid and port; "" means the record is incomplete and the
-// caller must fail closed.
-func readPIDStart() string {
-	_, _, start, _ := readServeRecord()
-	return start
-}
-
-// readPIDExec returns the kernel executable path recorded by a current serve.
-func readPIDExec() string {
-	path, err := identityPath("loomd.exec")
-	if err != nil {
-		return ""
-	}
-	b, err := paths.ReadIdentity(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
-
 func readServeRecord() (int, int, string, error) {
 	path, err := pidFile()
 	if err != nil {
@@ -237,18 +220,17 @@ func readServeRecord() (int, int, string, error) {
 	return 0, 0, "", errors.New("serve 身份记录不完整，无法核验 argo serve 与看护进程的身份")
 }
 
-// serveRunning reports whether a serve holds the pid lock.
-func serveRunning() bool {
+// serveRunning includes a serve still publishing its PID.
+func serveRunning() (bool, error) {
 	path, err := pidFile()
 	if err != nil {
-		return false
+		return false, err
 	}
 	f, err := paths.OpenLocked(path)
 	if err != nil || f == nil {
-		return false
+		return false, err
 	}
-	f.Close()
-	return true
+	return true, f.Close()
 }
 
 func ptydClient(exe string) (*ptyd.Client, error) {
@@ -353,7 +335,7 @@ func serve(o serveOptions, token string, parent supervisorInfo) error {
 	}
 	defer feats.close()
 	// UD-03: 设置 › 关于 lists the components that still run an older build.
-	if feats.drift, err = feats.newDrift(stackArgs{supervisor: supervisor, sdir: sdir, port: o.port, tokenFile: o.tokenFile, local: o.local, link: o.link}); err != nil {
+	if feats.drift, err = feats.newDrift(stackArgs{supervisor: supervisor, sdir: sdir, serveOptions: o}); err != nil {
 		return err
 	}
 	newServer := server.New
@@ -422,7 +404,7 @@ func serve(o serveOptions, token string, parent supervisorInfo) error {
 	defer close(stopBackups)
 	go hourlySnapshots(stopBackups)
 	if !o.local && !legacySupervised(o.link) {
-		if def, err := install.DefaultLayout(); err == nil && (o.link == "" || o.link == def.Link) {
+		if def, err := install.DefaultLayout(); err == nil && (o.link == "" || install.SameLink(o.link, def.Link)) {
 			go sweepLegacy(stopBackups)
 		}
 	}
@@ -588,16 +570,11 @@ func spawnSupervisor(o serveOptions, token string) error {
 		return err
 	}
 	defer devnull.Close()
-	superviseArgs := []string{"_supervise", "--port", strconv.Itoa(o.port), "--token-file", o.tokenFile}
 	name := "argo serve"
 	if o.local {
-		superviseArgs = append(superviseArgs, "--local")
 		name = "本地 Argo"
 	}
-	if o.link != "" {
-		superviseArgs = append(superviseArgs, "--link", o.link)
-	}
-	cmd := exec.Command(exe, superviseArgs...)
+	cmd := exec.Command(exe, append([]string{"_supervise"}, o.serveFlags()...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, logFile, logFile
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
@@ -692,15 +669,23 @@ func isLoomdSubcommand(pid int, sub string) bool {
 	return len(args) > 1 && args[1] == sub
 }
 
-// verifySupervisorPID authorizes a stop only for this user's `loomd
-// _supervise`, and compares the recorded start token when the supervisor
-// wrote one. A held flock/pid file alone is never enough.
-func verifySupervisorPID(pid int, sdir string) error {
-	start, exec := supervise.Start(sdir), supervise.Exec(sdir)
-	if start == "" || exec == "" {
-		return errSupervisorUnrecorded
+// Only supervisors predating both files qualify for the legacy path.
+func verifySupervisorPID(pid int, sdir string) (string, error) {
+	start, startErr := supervise.Start(sdir)
+	if startErr != nil && !errors.Is(startErr, os.ErrNotExist) {
+		return "", startErr
 	}
-	return verifyLoomdProcess(pid, start, exec, "_supervise", 0, false)
+	exe, execErr := supervise.Exec(sdir)
+	if startErr != nil && errors.Is(execErr, os.ErrNotExist) {
+		return "", errSupervisorUnrecorded
+	}
+	if execErr != nil {
+		return "", execErr
+	}
+	if startErr != nil {
+		return "", startErr
+	}
+	return start, verifyLoomdProcess(pid, start, exe, "_supervise", 0, false)
 }
 
 // errSupervisorUnrecorded is a held supervisor lock without supervisor.start
@@ -713,18 +698,34 @@ var errSupervisorUnrecorded = errors.New("看护进程身份记录不完整")
 // stop still signals nothing it cannot verify, so the user ends it by PID.
 // The old supervisor stops its serve on SIGTERM and leaves ptyd alone.
 func supervisorNextStep(pid int, err error) string {
-	if !errors.Is(err, errSupervisorUnrecorded) || !isLoomdSubcommand(pid, "_supervise") {
+	if !errors.Is(err, errSupervisorUnrecorded) || !isLoomdSubcommand(pid, "_supervise") ||
+		!ownsPIDLock(pid, procid.Start(pid), "_supervise") {
 		return ""
 	}
 	return fmt.Sprintf("。这是升级前的旧版看护进程（pid %d），它不写身份记录，argo stop 不会替它发信号。"+
 		"下一步：用 ps -o pid,lstart,args -p %d 确认是 argo _supervise 后执行 kill %d"+
-		"（serve 随之退出，终端在 ptyd 里继续运行），再执行 argo serve --daemon 由新版接管；详见 README「旧版看护进程」", pid, pid, pid)
+		"（serve 随之退出，终端在 ptyd 里继续运行），再沿用原环境和启动参数执行 argo serve --daemon 由新版接管；详见 README「旧版看护进程」", pid, pid, pid)
 }
 
 type liveServe struct {
 	pid   int
 	start string
 	recordedFlags
+}
+
+// Resolve old relative flags from the running process, not the checking CLI.
+func (s liveServe) resolvePath(flag, path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path), nil
+	}
+	cwd := procid.Cwd(s.pid)
+	if cwd == "" || procid.Start(s.pid) != s.start {
+		return "", fmt.Errorf("无法解析 argo serve 的 %s 相对路径 %q", flag, path)
+	}
+	return filepath.Join(cwd, path), nil
 }
 
 // Read the locked record once. Status, restart and update must agree on
@@ -734,11 +735,83 @@ func lockedServe() (liveServe, error) {
 	if err != nil || pid == 0 {
 		return liveServe{}, err
 	}
-	rec, err := verifyRecordedLoomdProcess(pid, start, readPIDExec(), "serve", port, false)
+	path, err := identityPath("loomd.exec")
+	if err != nil {
+		return liveServe{}, err
+	}
+	exe, err := paths.ReadIdentityText(path)
+	if err != nil {
+		return liveServe{}, err
+	}
+	rec, err := verifyRecordedLoomdProcess(pid, start, exe, "serve", port, false)
 	if err != nil {
 		return liveServe{}, err
 	}
 	return liveServe{pid: pid, start: start, recordedFlags: rec}, nil
+}
+
+// App verification and digest use the same verified API endpoint. A local
+// serve publishes its bound address only after it is ready for clients.
+func runningServeTarget() (int, string, error) {
+	s, err := readLocalStatus()
+	var live liveServe
+	switch {
+	case err == nil:
+		rec, err := verifyRecordedLocalServe(s)
+		if err != nil {
+			return 0, "", fmt.Errorf("本地 serve 身份校验失败：%w", err)
+		}
+		live = liveServe{pid: s.PID, start: s.Start, recordedFlags: rec}
+	case errors.Is(err, os.ErrNotExist):
+		live, err = lockedServe()
+		if err != nil {
+			return 0, "", fmt.Errorf("serve 身份校验失败：%w", err)
+		}
+		if live.pid == 0 {
+			return 0, "", errors.New("argo serve 未运行；先启动 argo serve")
+		}
+		if live.local {
+			return 0, "", errors.New("本地 serve 尚未就绪，等待状态发布后重试")
+		}
+	default:
+		return 0, "", fmt.Errorf("读取本地 serve 状态失败：%w", err)
+	}
+	var tokenPath string
+	if live.tokenFile == "" {
+		tokenPath, err = identityPath("token")
+	} else {
+		tokenPath, err = live.resolvePath("--token-file", live.tokenFile)
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	return live.port, tokenPath, nil
+}
+
+// CLI readers must not create a missing token or its parent directories.
+func readServeToken(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("读取 serve token 失败：%w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("serve token 不是普通文件")
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return "", fmt.Errorf("serve token 对其他用户可读（权限 %v）", info.Mode().Perm())
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return "", errors.New("serve token 属于其他用户")
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("读取 serve token 失败：%w", err)
+	}
+	token := strings.TrimSpace(string(body))
+	if !auth.ValidToken(token) {
+		return "", errors.New("serve token 内容无效")
+	}
+	return token, nil
 }
 
 // On Linux the kernel still names the running inode after a link switch.
@@ -770,15 +843,27 @@ func stopCommand() error {
 	}
 	if sup > 0 {
 		// The supervisor stops serve and does not start it again.
-		if err := verifySupervisorPID(sup, sdir); err != nil {
+		if _, err := verifySupervisorPID(sup, sdir); err != nil {
 			return fmt.Errorf("拒绝停止：看护进程身份无法验证：%w%s", err, supervisorNextStep(sup, err))
 		}
-		pid, _ := readPID()
+		pid, _, _, err := readServeRecord()
+		if err != nil {
+			return fmt.Errorf("拒绝停止：%w", err)
+		}
 		if err := syscall.Kill(sup, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return err
 		}
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-			if supervise.Running(sdir) == 0 && !serveRunning() {
+			current, err := supervise.RunningPID(sdir)
+			if err != nil {
+				return err
+			}
+			if current != 0 {
+				continue
+			}
+			if running, err := serveRunning(); err != nil {
+				return err
+			} else if !running {
 				fmt.Printf("已停止 argo serve（pid %d）与看护进程（pid %d）；终端仍在 ptyd 中运行\n", pid, sup)
 				return nil
 			}
@@ -798,7 +883,9 @@ func stopCommand() error {
 		return err
 	}
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		if !serveRunning() {
+		if running, err := serveRunning(); err != nil {
+			return err
+		} else if !running {
 			fmt.Printf("已停止 argo serve（pid %d）；终端仍在 ptyd 中运行\n", pid)
 			return nil
 		}
@@ -835,12 +922,12 @@ func statusCommand(args []string) error {
 	default:
 		fmt.Println("argo serve: 未运行")
 	}
-	if sdir, err := superviseDir(); err == nil {
-		if sup := supervise.Running(sdir); sup > 0 {
-			fmt.Printf("看护进程:    运行中（pid %d）\n", sup)
-		} else {
-			fmt.Println("看护进程:    未运行")
-		}
+	if sup := buildSupervisorStatus(); sup.Verified {
+		fmt.Printf("看护进程:    运行中（pid %d）\n", sup.PID)
+	} else if sup.Reason != "" {
+		fmt.Printf("看护进程:    状态未验证（%s）\n", sup.Reason)
+	} else {
+		fmt.Println("看护进程:    未运行")
 	}
 	socket, err := ptyd.SocketPath()
 	if err != nil {

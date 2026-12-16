@@ -23,6 +23,7 @@ import (
 	"loom/internal/binname"
 	"loom/internal/control"
 	"loom/internal/gateway"
+	"loom/internal/install"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/server"
@@ -65,8 +66,8 @@ func startGateway(ctl *control.Server, port int, token string) (*gateway.Gateway
 // ensureServe starts `loomd serve --daemon` with the defaults when no serve
 // holds the PID lock. An existing serve may still be starting.
 func ensureServe() error {
-	if serveRunning() {
-		return nil
+	if running, err := serveRunning(); err != nil || running {
+		return err
 	}
 	o, err := parseServe(nil)
 	if err != nil {
@@ -89,7 +90,14 @@ func waitForPairControl(ctx context.Context, call controlCall, method string, pa
 		// Unix dial can be retried without replaying a pairing request.
 		var op *net.OpError
 		if !errors.As(err, &op) || op.Op != "dial" || op.Net != "unix" ||
-			(!errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED)) || !serveRunning() {
+			(!errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED)) {
+			return err
+		}
+		running, lockErr := serveRunning()
+		if lockErr != nil {
+			return lockErr
+		}
+		if !running {
 			return err
 		}
 		select {
@@ -164,20 +172,25 @@ func pairWithControl(args []string, call controlCall) error {
 	return nil
 }
 
+const devicesUsage = "argo devices list | argo devices revoke <id>"
+
 func devicesCommand(args []string) error {
-	usage := usageError(errors.New("usage: argo devices list | argo devices revoke <id>"))
-	if len(args) == 0 {
-		return usage
+	if serviceHelpRequested(args, "list", "revoke") {
+		return printServiceHelp(os.Stdout, devicesUsage, "List paired Macs or revoke a device's access by ID.")
+	}
+	listing := len(args) == 1 && args[0] == "list"
+	if !listing && (len(args) != 2 || args[0] != "revoke") {
+		return usageError(errors.New("usage: " + devicesUsage))
+	}
+	running, err := serveRunning()
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	switch args[0] {
-	case "list":
-		if len(args) != 1 {
-			return usage
-		}
+	if listing {
 		var list []gateway.DeviceView
-		if serveRunning() {
+		if running {
 			if err := control.Call(ctx, "gateway.devices", nil, &list); err != nil {
 				return err
 			}
@@ -208,13 +221,9 @@ func devicesCommand(args []string) error {
 			}
 			fmt.Printf("%s  %s  配对于 %s  %s\n", d.ID, d.Name, d.Created.Local().Format("2006-01-02 15:04"), seen)
 		}
-		return nil
-	case "revoke":
-		if len(args) != 2 {
-			return usage
-		}
+	} else {
 		id := args[1]
-		if serveRunning() {
+		if running {
 			// serve also ends the device's open streams.
 			if err := control.Call(ctx, "gateway.revoke", map[string]string{"id": id}, nil); err != nil {
 				return err
@@ -229,48 +238,36 @@ func devicesCommand(args []string) error {
 			}
 		}
 		fmt.Printf("已撤销设备 %s\n", id)
-		return nil
 	}
-	return usage
+	return nil
 }
 
-// Autostart: a systemd user unit when the user manager runs at boot
+// New installs use a systemd user unit when the user manager runs at boot
 // (lingering enabled), otherwise a crontab @reboot line. A user unit without
 // lingering would only start at login, which is not "after a reboot".
 //
 // Argo 1.0.9 named its unit loomd.service and marked its crontab line
 // "# loom-autostart". Both are visible in systemctl and crontab -l, so they
-// are named after argo now; enabling (and so every upgrade that finds the
-// old entries, see finishInstall) replaces the old ones.
+// are named after argo now. Only replace entries we recognise as generated.
 const (
 	unitName         = binname.Name + ".service"
 	legacyUnitName   = binname.Legacy + ".service"
 	cronMarker       = "# argo-autostart"
 	legacyCronMarker = "# loom-autostart"
+	legacyUnit       = "[Unit]\nDescription=Loom daemon\n[Service]\nExecStart=%s serve --daemon\n"
 )
 
 // Limit ASCII to characters literal in both ExecStart and cron. Even a
 // quoted '%' has special meaning. Allow non-ASCII beyond the C1 controls.
 var autostartPath = regexp.MustCompile(`^/([-\w/.+ ]|[^\x00-\x9f])+$`)
 
-func autostartExe() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+func quotedAutostartPath(exe string) string {
+	// Preserve the path bytes. The shell would take Go's Unicode escapes literally.
+	if strings.ContainsFunc(exe, unicode.IsSpace) {
+		return `"` + exe + `"`
 	}
-	exe := filepath.Join(home, ".local", "bin", binname.Name) // follows upgrades
-	if _, err := os.Stat(exe); err != nil {
-		if exe, err = paths.Executable(); err != nil {
-			return "", err
-		}
-	}
-	if !utf8.ValidString(exe) || !autostartPath.MatchString(exe) {
-		return "", fmt.Errorf("argo 路径 %q 不是绝对路径或含有不支持的字符，无法写入自启动配置", exe)
-	}
-	return exe, nil
+	return exe
 }
-
-func unitPath() (string, error) { return unitFile(unitName) }
 
 func unitFile(name string) (string, error) {
 	base, err := paths.ConfigHome()
@@ -328,23 +325,14 @@ func hasMarker(tab string) bool {
 	return strings.Contains(tab, cronMarker) || strings.Contains(tab, legacyCronMarker)
 }
 
-// withoutMarker drops our crontab lines, under either marker.
-func withoutMarker(tab string) string {
-	var keep []string
-	for _, line := range strings.Split(strings.TrimRight(tab, "\n"), "\n") {
-		if line != "" && !strings.HasSuffix(line, cronMarker) && !strings.HasSuffix(line, legacyCronMarker) {
-			keep = append(keep, line)
-		}
-	}
-	if len(keep) == 0 {
-		return ""
-	}
-	return strings.Join(keep, "\n") + "\n"
-}
+const autostartUsage = "argo autostart enable|disable"
 
 func autostartCommand(args []string) error {
+	if serviceHelpRequested(args, "enable", "disable") {
+		return printServiceHelp(os.Stdout, autostartUsage, "Manage startup at reboot using a systemd user unit with lingering or a crontab @reboot entry.")
+	}
 	if len(args) != 1 || (args[0] != "enable" && args[0] != "disable") {
-		return usageError(errors.New("usage: argo autostart enable|disable"))
+		return usageError(errors.New("usage: " + autostartUsage))
 	}
 	if args[0] == "disable" {
 		return autostartDisable(os.Stdout)
@@ -353,26 +341,18 @@ func autostartCommand(args []string) error {
 }
 
 func autostartEnable(out io.Writer) error {
-	exe, err := autostartExe()
+	l, err := install.DefaultLayout()
 	if err != nil {
 		return err
 	}
-	// Preserve the path bytes. The shell would take Go's Unicode escapes literally.
-	if strings.ContainsFunc(exe, unicode.IsSpace) {
-		exe = `"` + exe + `"`
-	}
-	if systemdUsable() {
-		path, err := unitPath()
-		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return err
-		}
-		// oneshot + RemainAfterExit: serve --daemon detaches and returns.
-		// KillMode=process: stopping the unit never kills serve, ptyd or
-		// the terminals (the main process has already exited).
-		unit := fmt.Sprintf(`[Unit]
+	return configureAutostart(l, out, false)
+}
+
+// oneshot + RemainAfterExit: serve --daemon detaches and returns.
+// KillMode=process: stopping the unit never kills serve, ptyd or the
+// terminals (the main process has already exited).
+func autostartUnit(exe string) string {
+	return fmt.Sprintf(`[Unit]
 Description=Argo daemon (argo serve)
 After=network-online.target
 
@@ -384,32 +364,200 @@ ExecStart=%s serve --daemon
 
 [Install]
 WantedBy=default.target
-`, exe)
-		if err := os.WriteFile(path, []byte(unit), 0644); err != nil {
-			return err
-		}
-		if err := runQuiet("systemctl", "--user", "daemon-reload"); err != nil {
-			return err
-		}
-		if err := runQuiet("systemctl", "--user", "enable", unitName); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "已启用自启动：systemd 用户服务 %s（%s）\n", unitName, path)
-		return retireLegacyAutostart(out)
+`, quotedAutostartPath(exe))
+}
+
+func cronLine(exe, marker string) string {
+	return fmt.Sprintf("@reboot %s serve --daemon >/dev/null 2>&1 %s", quotedAutostartPath(exe), marker)
+}
+
+var errManualAutostart = errors.New("已保留原配置，未新增自启动项。请手动将启动参数和环境迁移到 argo，只保留一个自启动项")
+
+// The complete file must match. Even a default ExecStart can have a
+// custom environment or other behaviour in a drop-in.
+func generatedUnit(path, want string) (bool, error) {
+	if _, err := os.Lstat(path + ".d"); err == nil {
+		return false, fmt.Errorf("检测到 %s.d：%w", path, errManualAutostart)
+	} else if !os.IsNotExist(err) {
+		return false, err
 	}
-	if _, err := exec.LookPath("crontab"); err != nil {
-		return errors.New("没有可用的 systemctl --user（需开启 lingering）也没有 crontab，无法设置自启动")
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
 	}
-	tab, err := readCrontab()
+	if err != nil {
+		return false, err
+	}
+	if info.Mode().IsRegular() {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return false, err
+		}
+		if string(b) == want {
+			return true, nil
+		}
+	}
+	return false, fmt.Errorf("%s 不是标准自启动文件：%w", path, errManualAutostart)
+}
+
+// Keep the position of a generated cron job: environment settings in the
+// surrounding crontab apply to the lines that follow them.
+func migrateCrontab(tab, legacy, exe string, haveUnit bool) (string, error) {
+	old, current := cronLine(legacy, legacyCronMarker), cronLine(exe, cronMarker)
+	var next strings.Builder
+	written := false
+	for line := range strings.Lines(tab) {
+		entry := strings.TrimSuffix(line, "\n")
+		// A hand-written job may quote the path even without spaces.
+		_, suffix, _ := strings.Cut(entry, exe)
+		args := strings.Fields(strings.TrimLeft(suffix, `"'`))
+		switch {
+		case entry == old || entry == current:
+			if !haveUnit && !written {
+				next.WriteString(current + "\n")
+				written = true
+			}
+		case hasMarker(entry) || strings.Contains(entry, legacy) || len(args) > 0 && args[0] == "serve":
+			return "", fmt.Errorf("crontab 中有非标准自启动行：%w", errManualAutostart)
+		default:
+			next.WriteString(line)
+		}
+	}
+	return next.String(), nil
+}
+
+// install and the background sweep migrate only. Explicit enable (also
+// called by setup) must make the same checks before changing either backend.
+func configureAutostart(l install.Layout, out io.Writer, migrateOnly bool) error {
+	exe := l.Link
+	_, linkErr := install.CheckedExecutable(exe)
+	// Explicit enable supports a standalone executable on a fresh machine.
+	// Migration needs the installed link, even when run from another binary.
+	if linkErr != nil && !migrateOnly {
+		if !errors.Is(linkErr, os.ErrNotExist) {
+			return linkErr
+		}
+		var err error
+		if exe, err = paths.Executable(); err != nil {
+			return err
+		}
+	}
+	if !utf8.ValidString(exe) || !autostartPath.MatchString(exe) {
+		linkErr = fmt.Errorf("argo 路径 %q 不是绝对路径或含有不支持的字符，无法写入自启动配置", exe)
+		if !migrateOnly {
+			return linkErr
+		}
+	}
+	path, err := unitFile(unitName)
 	if err != nil {
 		return err
 	}
-	tab = withoutMarker(tab) + fmt.Sprintf("@reboot %s serve --daemon >/dev/null 2>&1 %s\n", exe, cronMarker)
-	if err := writeCrontab(tab); err != nil {
+	legacy := l.LegacyLink()
+	oldPath := filepath.Join(filepath.Dir(path), legacyUnitName)
+	old, err := generatedUnit(oldPath, fmt.Sprintf(legacyUnit, quotedAutostartPath(legacy)))
+	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "已启用自启动：crontab @reboot（systemd 用户服务不可用或未开启 lingering）")
-	return retireLegacyAutostart(out)
+	tab, err := readCrontabIfAny()
+	if err != nil {
+		return err
+	}
+	migrating := old || strings.Contains(tab, legacyCronMarker)
+	// A renamed unit or an unmarked cron job may still need the old link.
+	if migrateOnly && !migrating {
+		if _, err := os.Lstat(legacy); os.IsNotExist(err) {
+			return nil
+		}
+	}
+	unit := autostartUnit(exe)
+	current, err := generatedUnit(path, unit)
+	if err != nil {
+		return err
+	}
+	haveUnit := old || current
+	next, err := migrateCrontab(tab, legacy, exe, haveUnit)
+	if err != nil || (migrateOnly && !migrating) {
+		return err
+	}
+	if migrating && linkErr != nil {
+		return fmt.Errorf("无法使用新的安装链接：%w", linkErr)
+	}
+
+	// Keep a cron-only installation in place. Never add a fallback job
+	// alongside a unit that we cannot safely retire.
+	haveCron := hasMarker(tab)
+	useUnit := (haveUnit || !haveCron) && systemdUsable()
+	switch {
+	case useUnit:
+		if err := switchUnit(path, unit, current, old); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "已启用自启动：systemd 用户服务 %s（%s）\n", unitName, path)
+		if old {
+			if err := os.Remove(oldPath); err != nil {
+				return err
+			}
+			if err := runQuiet("systemctl", "--user", "daemon-reload"); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "已移除旧的自启动配置 %s\n", legacyUnitName)
+		}
+	case haveUnit:
+		return fmt.Errorf("已有 systemd 用户服务，systemd 不可用或未开启 lingering：%w", errManualAutostart)
+	case !haveCron:
+		if _, err := exec.LookPath("crontab"); err != nil {
+			return errors.New("没有可用的 systemctl --user（需开启 lingering）也没有 crontab，无法设置自启动")
+		}
+		if tab != "" && !strings.HasSuffix(tab, "\n") {
+			next += "\n"
+		}
+		next += cronLine(exe, cronMarker) + "\n"
+	}
+	if next != tab {
+		if err := writeCrontab(next); err != nil {
+			return err
+		}
+	}
+	if !useUnit {
+		fmt.Fprintln(out, "已启用自启动：crontab @reboot")
+	} else if next != tab {
+		fmt.Fprintln(out, "已移除 crontab 里重复的自启动行")
+	}
+	return nil
+}
+
+// Enable the replacement before disabling the old unit, without stopping
+// a running serve. Only undo a unit we created in this attempt.
+func switchUnit(path, unit string, current, old bool) (err error) {
+	if !current {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		f, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if createErr != nil {
+			return createErr
+		}
+		defer func() {
+			if err != nil {
+				_, cleanupErr := removeUnit(unitName, false)
+				err = errors.Join(err, cleanupErr)
+			}
+		}()
+		_, writeErr := f.WriteString(unit)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			return err
+		}
+	}
+	if err := runQuiet("systemctl", "--user", "daemon-reload"); err != nil {
+		return err
+	}
+	if err := runQuiet("systemctl", "--user", "enable", unitName); err != nil {
+		return err
+	}
+	if old {
+		return runQuiet("systemctl", "--user", "disable", legacyUnitName)
+	}
+	return nil
 }
 
 // removeUnit disables and deletes one user unit. Only an explicit disable
@@ -438,57 +586,6 @@ func removeUnit(name string, stop bool) (bool, error) {
 	return true, nil
 }
 
-// dropCrontabLines removes our crontab lines that end with one of markers;
-// false when there were none or there is no crontab to look at.
-func dropCrontabLines(markers ...string) (bool, error) {
-	if _, err := exec.LookPath("crontab"); err != nil {
-		return false, nil
-	}
-	tab, err := readCrontab()
-	if err != nil {
-		return false, err
-	}
-	var keep []string
-	dropped := false
-	for _, line := range strings.Split(strings.TrimRight(tab, "\n"), "\n") {
-		drop := false
-		for _, m := range markers {
-			drop = drop || strings.HasSuffix(line, m)
-		}
-		if drop {
-			dropped = true
-		} else if line != "" {
-			keep = append(keep, line)
-		}
-	}
-	if !dropped {
-		return false, nil
-	}
-	kept := ""
-	if len(keep) > 0 {
-		kept = strings.Join(keep, "\n") + "\n"
-	}
-	return true, writeCrontab(kept)
-}
-
-// retireLegacyAutostart removes what Argo 1.0.9 set up under the old name:
-// loomd.service and the "# loom-autostart" crontab line. It runs after the
-// argo entry is in place, so a failure here never leaves the machine without
-// autostart.
-func retireLegacyAutostart(out io.Writer) error {
-	if removed, err := removeUnit(legacyUnitName, false); err != nil {
-		return err
-	} else if removed {
-		fmt.Fprintf(out, "已移除旧的自启动配置 %s\n", legacyUnitName)
-	}
-	if dropped, err := dropCrontabLines(legacyCronMarker); err != nil {
-		return err
-	} else if dropped {
-		fmt.Fprintln(out, "已移除 crontab 里旧的自启动行（"+legacyCronMarker+"）")
-	}
-	return nil
-}
-
 func autostartDisable(out io.Writer) error {
 	removed := false
 	for _, name := range []string{unitName, legacyUnitName} {
@@ -498,11 +595,24 @@ func autostartDisable(out io.Writer) error {
 		}
 		removed = removed || gone
 	}
-	dropped, err := dropCrontabLines(cronMarker, legacyCronMarker)
+	tab, err := readCrontabIfAny()
 	if err != nil {
 		return err
 	}
-	if removed || dropped {
+	var keep strings.Builder
+	for line := range strings.Lines(tab) {
+		entry := strings.TrimSuffix(line, "\n")
+		if !strings.HasSuffix(entry, cronMarker) && !strings.HasSuffix(entry, legacyCronMarker) {
+			keep.WriteString(line)
+		}
+	}
+	if keep.Len() != len(tab) {
+		if err := writeCrontab(keep.String()); err != nil {
+			return err
+		}
+		removed = true
+	}
+	if removed {
 		fmt.Fprintln(out, "已关闭自启动")
 	} else {
 		fmt.Fprintln(out, "没有启用自启动")

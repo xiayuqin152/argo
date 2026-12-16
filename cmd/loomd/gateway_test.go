@@ -42,6 +42,54 @@ func pairTestDialError(msg string, cause syscall.Errno) error {
 	return &control.Error{Msg: msg, Code: control.CodeFailed, Err: &net.OpError{Op: "dial", Net: "unix", Err: cause}}
 }
 
+func TestServeLockErrorPreventsOfflineRevoke(t *testing.T) {
+	lock := lockPairTestServe(t)
+	dir, err := gateway.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices := gateway.OpenDevices(dir)
+	dev, _, err := devices.Add("fixture", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The extra link makes this exclusively held PID file unsafe to open.
+	if err := os.Link(lock.Name(), lock.Name()+".extra"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"list"}, {"revoke", dev.ID}} {
+		if err := devicesCommand(args); err == nil || !strings.Contains(err.Error(), lock.Name()) {
+			t.Errorf("devices %v ignored lock error: %v", args, err)
+		}
+	}
+	if _, err := planUninstall(); err == nil || !strings.Contains(err.Error(), lock.Name()) {
+		t.Errorf("uninstall ignored lock error: %v", err)
+	}
+	if list, err := devices.List(); err != nil || len(list) != 1 || list[0].ID != dev.ID {
+		t.Fatalf("device changed on lock error: %v, %v", list, err)
+	}
+}
+
+func TestPairReportsLockErrorDuringStartup(t *testing.T) {
+	lock := lockPairTestServe(t)
+	err := pairWithControl(nil, func(context.Context, string, any, any) error {
+		if err := os.Link(lock.Name(), lock.Name()+".extra"); err != nil {
+			t.Fatal(err)
+		}
+		return pairTestDialError("control socket missing", syscall.ENOENT)
+	})
+	if err == nil || !strings.Contains(err.Error(), lock.Name()) {
+		t.Fatalf("pair ignored lock error: %v", err)
+	}
+	// A fresh attempt must fail before initializing a new daemon.
+	if err := ensureServe(); err == nil || !strings.Contains(err.Error(), lock.Name()) {
+		t.Fatalf("startup ignored lock error: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(lock.Name()), "token")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock error reached token initialization: %v", err)
+	}
+}
+
 func TestPairWaitsForStartingServe(t *testing.T) {
 	lockPairTestServe(t)
 	var calls int

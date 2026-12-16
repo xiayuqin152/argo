@@ -11,6 +11,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"loom/internal/procid"
 )
 
 // Open each private component without following links. Only ancestors of
@@ -100,6 +102,16 @@ func OpenLocked(path string) (*os.File, error) {
 	return nil, err
 }
 
+// LockOwnedBy verifies that the same process still holds this state's lock.
+func LockOwnedBy(path string, pid int, start string) bool {
+	f, err := OpenLocked(path)
+	if err != nil || f == nil {
+		return false
+	}
+	defer f.Close()
+	return procid.HoldsLock(pid, start, f)
+}
+
 // LockedFields reads an exclusively held PID record. A locked empty file
 // means publication is in progress and callers must wait or refuse.
 func LockedFields(path string) ([]string, error) {
@@ -127,6 +139,20 @@ func ReadIdentity(path string) ([]byte, error) {
 	}
 	defer f.Close()
 	return io.ReadAll(f)
+}
+
+// ReadIdentityText reads a start token or executable path. A published
+// but empty record is invalid, even when the file contains only whitespace.
+func ReadIdentityText(path string) (string, error) {
+	b, err := ReadIdentity(path)
+	if err != nil {
+		return "", err
+	}
+	value := strings.TrimSpace(string(b))
+	if value == "" {
+		return "", fmt.Errorf("%s 身份记录为空", path)
+	}
+	return value, nil
 }
 
 // WriteIdentity publishes a sidecar or local status under the PID lock.

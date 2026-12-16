@@ -73,6 +73,43 @@ func TestUpdateFromCustomInstallWhenStopped(t *testing.T) {
 	t.Run("legacy alias", func(t *testing.T) { testStoppedPrivateUpdate(t, true) })
 }
 
+// A pre-update CLI cannot check its own upgrade. Run the downloaded
+// executable as both the caller and the candidate, outside the store.
+func TestUpdateFromExternalBinaryWhenStopped(t *testing.T) {
+	e := newE2E(t)
+	home := filepath.Join(e.base, "home")
+	link := filepath.Join(home, "service's bin", "argo")
+	mustLocalLoomd(t, e, "install", "--link", link)
+	original := resolves(t, link)
+	e.bin = nextLoomd(t)
+	args := []string{"update", "--check", "--binary", e.bin, "--json"}
+	refuse := func(want string) {
+		t.Helper()
+		out, err := e.loomd(args...)
+		var refusal control.Response
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || json.Unmarshal([]byte(out), &refusal) != nil ||
+			refusal.Code != 1 || !strings.Contains(refusal.Error, want) {
+			t.Fatalf("preflight: %s, %v; want %q", out, err, want)
+		}
+	}
+	refuse("--link")
+	args = append(args, "--link", link)
+	out, err := e.loomd(args...)
+	var r updateResult
+	if err != nil || json.Unmarshal([]byte(out), &r) != nil || r.Status != "available" || !r.Available ||
+		r.Link != link || r.Current.Build != 0 || r.Target.Build != 90 || r.Restarted {
+		t.Fatalf("explicit preflight: %s, %v", out, err)
+	}
+	// A self-comparison used to return current before checking the state.
+	newer := statefiletest.WithVersion(t, statefiletest.A2(t, "config/workspaces.json"), 9)
+	statefiletest.Write(t, filepath.Join(e.base, "config/loom/workspaces.json"), newer)
+	refuse("读不了")
+	if !sameFile(link, original) || exists(filepath.Join(home, ".local/bin/argo")) || e.servePID() != 0 {
+		t.Fatal("preflight changed the stopped installation")
+	}
+}
+
 func testStoppedPrivateUpdate(t *testing.T, legacy bool) {
 	e := newE2E(t)
 	home := filepath.Join(e.base, "home")
@@ -145,7 +182,11 @@ func TestE2EUpdateKeepsTerminalAndPrivateLink(t *testing.T) {
 	e.token = strings.TrimSpace(mustLocalLoomd(t, e, "token"))
 	mustLocalLoomd(t, e, "serve", "--daemon", "--port", strconv.Itoa(e.port()), "--link", private)
 	sdir := filepath.Join(e.state, "loom", "supervise")
-	parent, original := supervise.Running(sdir), e.servePID()
+	parent, err := supervise.RunningPID(sdir)
+	if err != nil || parent == 0 {
+		t.Fatalf("supervisor: pid=%d, %v", parent, err)
+	}
+	original := e.servePID()
 	var ws struct{ ID string }
 	project := filepath.Join(home, "project")
 	if err := os.MkdirAll(project, 0700); err != nil {
@@ -221,8 +262,9 @@ func TestE2EUpdateKeepsTerminalAndPrivateLink(t *testing.T) {
 	kept := 42
 	assertRunning := func(exe string) {
 		t.Helper()
+		pid, err := supervise.RunningPID(sdir)
 		if !sameFile(exe, procid.ImagePath(e.servePID())) || !sameFile(private, exe) || string(statefiletest.Read(t, user)) != "unrelated" ||
-			supervise.Running(sdir) != parent || e.ptydPID() != ptyPID {
+			err != nil || pid != parent || e.ptydPID() != ptyPID {
 			t.Fatalf("wrong instance or link after upgrade: %s", statefiletest.Read(t, filepath.Join(e.state, "loom/loomd.log")))
 		}
 		conn := e.attach(tm.ID)

@@ -22,7 +22,8 @@ import (
 
 func init() {
 	featureHelp = append(featureHelp, func() string {
-		return "  argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH]\n" +
+		return "  argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR]\n" +
+			"             [--rg-tarball PATH] [--vscode-tarball PATH] [--confirm-terminals CODE]\n" +
 			"                       install Argo, autostart and print a pairing QR; serve installs rg and VS Code in the background\n"
 	})
 }
@@ -40,7 +41,7 @@ func setupCommand(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 	if f.NArg() != 0 {
-		return usageError(errors.New("usage: argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH]"))
+		return usageError(errors.New("usage: argo setup [--proxy URL] [--transport direct|tailcat] [--host ADDR] [--rg-tarball PATH] [--vscode-tarball PATH] [--confirm-terminals CODE]"))
 	}
 	if err := admitUpgrade(localTarget(), *confirm); err != nil {
 		return err

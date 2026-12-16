@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestRecordedServeFlagsUseRealFlagSemantics(t *testing.T) {
 	t.Parallel()
@@ -43,14 +46,27 @@ func TestRecordedServeFlagsUseRealFlagSemantics(t *testing.T) {
 }
 
 func TestParseServeCarriesLink(t *testing.T) {
-	t.Parallel()
-	tokenPath := t.TempDir() + "/token"
-	o, err := parseServe([]string{"--local", "--port", "3441", "--link", "/private/bin/argo", "--token-file", tokenPath})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !o.local || o.port != 3441 || o.link != "/private/bin/argo" || o.tokenFile != tokenPath {
-		t.Fatalf("parseServe = %+v", o)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	for _, local := range []bool{false, true} {
+		args := []string{"--daemon", "--port", "7441", "--link", "private bin/argo", "--token-file", "server's token"}
+		if local {
+			args = append(args, "--local")
+		}
+		o, err := parseServe(args)
+		want := serveOptions{port: 7441, local: local, link: filepath.Join(cwd, "private bin/argo"), tokenFile: filepath.Join(cwd, "server's token")}
+		if err != nil || !o.daemon {
+			t.Fatalf("launcher: %+v, %v", o, err)
+		}
+		sup, err := parseSuperviseFlags("_supervise", o.serveFlags())
+		if err != nil || sup.serveOptions != want {
+			t.Fatalf("supervisor: %+v, %v; want %+v", sup, err, want)
+		}
+		child, err := parseServe(sup.serveFlags())
+		if err != nil || child != want {
+			t.Fatalf("child: %+v, %v; want %+v", child, err, want)
+		}
 	}
 }
 

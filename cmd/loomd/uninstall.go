@@ -135,6 +135,21 @@ func planUninstall() (*uninstallPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.serve, _, _, err = readServeRecord()
+	if err != nil {
+		return nil, err
+	}
+	if p.serve == 0 {
+		if s, err := readLocalStatus(); err == nil {
+			p.serve = s.PID
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	p.supervisor, err = supervise.RunningPID(filepath.Join(state, "supervise"))
+	if err != nil {
+		return nil, err
+	}
 	config, err := paths.ConfigDir()
 	if err != nil {
 		return nil, err
@@ -196,14 +211,6 @@ func planUninstall() (*uninstallPlan, error) {
 	}
 	p.aliases = socketAliases(p.dirs)
 
-	if serveRunning() {
-		p.serve, _ = readPID()
-	} else if s, err := readLocalStatus(); err == nil {
-		p.serve = s.PID
-	}
-	if sdir, err := superviseDir(); err == nil {
-		p.supervisor = supervise.Running(sdir)
-	}
 	if socket, err := ptyd.SocketPath(); err == nil {
 		c := &ptyd.Client{Socket: socket}
 		if list, pid, err := c.ListWithPID(); err == nil {

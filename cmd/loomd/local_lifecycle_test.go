@@ -283,8 +283,14 @@ func TestIdleLocksDoNotPublishOldPIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pid, _ := readPID(); pid != 0 || serveRunning() || supervise.Running(dir) != 0 {
-		t.Error("cold start made an expired identity live")
+	if running, err := serveRunning(); running || err != nil {
+		t.Errorf("idle serve lock: running=%t err=%v", running, err)
+	}
+	if pid, _, _, err := readServeRecord(); pid != 0 || err != nil {
+		t.Errorf("idle serve record: pid=%d err=%v", pid, err)
+	}
+	if pid, err := supervise.RunningPID(dir); pid != 0 || err != nil {
+		t.Errorf("idle supervisor lock: pid=%d err=%v", pid, err)
 	}
 	unlock()
 	// An exclusive owner that has yet to publish is different from idle.
@@ -293,8 +299,14 @@ func TestIdleLocksDoNotPublishOldPIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sup.Close()
-	if pid := supervise.Running(dir); pid != 0 {
-		t.Fatalf("supervisor still published stale pid %d", pid)
+	if pid, err := supervise.RunningPID(dir); pid != 0 || err == nil {
+		t.Fatalf("unpublished supervisor: pid=%d err=%v", pid, err)
+	}
+	if c := doctorSupervise(dir, time.Now()); c.Status != "unknown" || !strings.Contains(c.Detail, "PID 尚未就绪") {
+		t.Fatalf("doctor on unpublished supervisor: %+v", c)
+	}
+	if _, err := planUninstall(); err == nil || !strings.Contains(err.Error(), "PID 尚未就绪") {
+		t.Fatalf("uninstall on unpublished supervisor: %v", err)
 	}
 	if err := stopCommand(); err == nil {
 		t.Fatal("stop overlooked an unpublished supervisor")

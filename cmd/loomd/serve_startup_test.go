@@ -15,11 +15,12 @@ import (
 )
 
 // The fixture supplies a live kernel identity and a PID lock without a listener.
-func holdStartingServe(t *testing.T) localStatus {
+func holdStartingServe(t *testing.T, flags ...string) localStatus {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	port := strconv.Itoa(fakeLocalPort)
-	proc := startFakeLoomd(t, fakeLoomdBinary(t), "serve", "--local", "--port", port)
+	args := append([]string{"serve", "--port", port}, flags...)
+	proc := startFakeLoomd(t, fakeLoomdBinary(t), args...)
 	s := fakeLocalStatus(proc, nil, fakeLocalPort)
 	path, err := pidFile()
 	if err != nil {
@@ -42,7 +43,7 @@ func TestServeLauncherPreservesOwnersBrowser(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	s := holdStartingServe(t)
+	s := holdStartingServe(t, "--local")
 	if err := writeLocalStatus(s); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +89,7 @@ func TestServeLauncherPreservesOwnersBrowser(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error
 			captureStdout(t, func() { err = run(tc.args) })
-			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			if tc.want == "" && commandExitCode(err) != 0 || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("serve %v: %v (want %q)", tc.args[1:], err, tc.want)
 			}
 			if after, err := os.ReadFile(helper); err != nil || string(after) != string(before) {
@@ -103,7 +104,7 @@ func TestServeLauncherPreservesOwnersBrowser(t *testing.T) {
 }
 
 func TestLocalStartWaitsForPublishedStatus(t *testing.T) {
-	s := holdStartingServe(t)
+	s := holdStartingServe(t, "--local")
 	probes := recordLocalProbes(t)
 	opts := serveOptions{local: true, port: s.Port}
 	before := buildStatus().Serve

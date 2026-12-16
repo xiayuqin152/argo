@@ -189,12 +189,7 @@ func ownsPIDLock(pid int, start, role string) bool {
 	if err != nil {
 		return false
 	}
-	f, err := paths.OpenLocked(path)
-	if err != nil || f == nil {
-		return false
-	}
-	defer f.Close()
-	return procid.HoldsLock(pid, start, f)
+	return paths.LockOwnedBy(path, pid, start)
 }
 
 func verifyLocalServe(s localStatus) error {
@@ -270,10 +265,6 @@ var portFree = func(port int) bool {
 // when a verified supervisor is in restart backoff.
 var localRestartWait = 5 * time.Second
 
-func waitLocalRestart(o serveOptions, token string, s localStatus) bool {
-	return waitLocalReady(o, token, s.Supervisor, s.SupervisorStart)
-}
-
 func waitLocalReady(o serveOptions, token string, pid int, start string) bool {
 	started := time.Now()
 	ctx, cancel := context.WithDeadline(context.Background(), started.Add(localRestartWait))
@@ -328,7 +319,7 @@ func resolveLocalRecordForStart(o serveOptions, token string) (bool, error) {
 		supErr := verifyLocalSupervisor(s)
 		switch {
 		case supErr == nil:
-			if waitLocalRestart(o, token, s) {
+			if waitLocalReady(o, token, s.Supervisor, s.SupervisorStart) {
 				return false, nil
 			}
 			if !processGone(s.Supervisor, s.SupervisorStart) {
@@ -507,7 +498,7 @@ func buildServeStatus() statusServeView {
 	// serve --daemon, so apply the same identity checks here.
 	if err := verifyLocalForStart(s, s.Port); err != nil {
 		if goneForLocalStart(err) {
-			if current := servePIDStatus(); current.Verified {
+			if current := servePIDStatus(); current.Verified || current.Reason != "" {
 				return current
 			}
 		}
@@ -520,23 +511,32 @@ func buildServeStatus() statusServeView {
 	return v
 }
 
+func buildSupervisorStatus() statusSupervisorView {
+	sdir, err := superviseDir()
+	if err != nil {
+		return statusSupervisorView{Reason: reason(err)}
+	}
+	pid, err := supervise.RunningPID(sdir)
+	if err != nil {
+		return statusSupervisorView{Reason: reason(err)}
+	}
+	if pid == 0 {
+		return statusSupervisorView{}
+	}
+	v := statusSupervisorView{Running: true, PID: pid}
+	start, err := verifySupervisorPID(pid, sdir)
+	if err != nil {
+		v.Reason = reason(err)
+	} else {
+		v.Verified, v.Start = true, start
+	}
+	return v
+}
+
 func buildStatus() statusView {
-	v := statusView{Schema: 1, Serve: buildServeStatus(), Gateway: "unknown", Tailcat: "unknown"}
+	v := statusView{Schema: 1, Serve: buildServeStatus(), Supervisor: buildSupervisorStatus(), Gateway: "unknown", Tailcat: "unknown"}
 	if v.Serve.Verified && v.Serve.Mode == "local" {
 		v.Gateway, v.Tailcat = "disabled", "disabled"
-	}
-	if sdir, err := superviseDir(); err == nil {
-		if pid := supervise.Running(sdir); pid > 0 {
-			v.Supervisor.PID = pid
-			start, exec := supervise.Start(sdir), supervise.Exec(sdir)
-			if start == "" || exec == "" {
-				v.Supervisor.Running, v.Supervisor.Reason = true, "identity_mismatch"
-			} else if err := verifyLoomdProcess(pid, start, exec, "_supervise", 0, false); err != nil {
-				v.Supervisor.Running, v.Supervisor.Reason = true, reason(err)
-			} else {
-				v.Supervisor.Running, v.Supervisor.Verified, v.Supervisor.Start = true, true, start
-			}
-		}
 	}
 	if socket, err := ptyd.SocketPath(); err == nil {
 		c := &ptyd.Client{Socket: socket}
@@ -561,14 +561,6 @@ func statusJSON() error {
 	return enc.Encode(buildStatus())
 }
 
-func supervisorRunning() int {
-	sdir, err := superviseDir()
-	if err != nil {
-		return 0
-	}
-	return supervise.Running(sdir)
-}
-
 func processGone(pid int, start string) bool {
 	current := procid.Start(pid)
 	return current == "" || current != start
@@ -585,10 +577,18 @@ func waitProcessGone(pid int, start string, timeout time.Duration) bool {
 	return processGone(pid, start)
 }
 
-// The Mac upgrades a specific status snapshot. An omitted supervisor means
-// none, never "any". A missing local record must not fall through to stopCommand.
-func stopIfLocal(args []string) error {
-	usage := usageError(errors.New("usage: argo stop [--if-local PORT PID START [SUPERVISOR_PID SUPERVISOR_START]]"))
+const stopUsage = "argo stop [--if-local PORT PID START [SUPERVISOR_PID SUPERVISOR_START]]"
+
+func stopCLI(args []string) error {
+	if len(args) == 0 {
+		return stopCommand()
+	}
+	if serviceHelpRequested(args, "--if-local") {
+		return printServiceHelp(os.Stdout, stopUsage, "Stop serve and its supervisor while terminals keep running in ptyd.\n--if-local requires the verified process identities from argo status --json.")
+	}
+	// A guarded stop targets a specific local snapshot. An omitted supervisor
+	// means the serve had none, and a missing record must never stop another serve.
+	usage := usageError(errors.New("usage: " + stopUsage))
 	if (len(args) != 4 && len(args) != 6) || args[0] != "--if-local" {
 		return usage
 	}

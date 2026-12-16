@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/install"
 	"loom/internal/logrotate"
 )
 
@@ -24,7 +25,8 @@ import (
 // FAKE_PLAN lists what each start does (by start number, the last entry
 // repeats): ok (answer health until SIGTERM), panic (answer health, then
 // panic), late (answer health, panic after 1.5 s), upgrade (answer
-// health, then hand over FAKE_UPGRADE_EXE), drain / drain-upgrade (withdraw
+// health, then hand over FAKE_UPGRADE_EXE), staged (wait for the test to
+// publish upgrade.json), drain / drain-upgrade (withdraw
 // health before exiting cleanly or handing over), killed / term (answer health,
 // then SIGKILL / SIGTERM itself), silent (never answer), fail (exit 1 at
 // once). Each start appends the path it was run as to FAKE_DIR/exes. A
@@ -65,9 +67,13 @@ func TestHelperServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	switch step {
-	case "panic", "late", "upgrade", "drain", "drain-upgrade", "killed", "term":
+	case "panic", "late", "upgrade", "staged", "drain", "drain-upgrade", "killed", "term":
+		wait := ready + ".checked"
+		if step == "staged" {
+			wait = UpgradeFile(os.Getenv("FAKE_STATE"))
+		}
 		for {
-			if _, err := os.Stat(ready + ".checked"); err == nil {
+			if _, err := os.Stat(wait); err == nil {
 				break
 			} else if !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
@@ -76,6 +82,8 @@ func TestHelperServe(t *testing.T) {
 		}
 	}
 	switch step {
+	case "staged":
+		os.Exit(ExitUpgrade)
 	case "panic":
 		if w := os.Getenv("FAKE_WRITE"); w != "" {
 			os.MkdirAll(filepath.Join(w, "new"), 0700)
@@ -190,20 +198,21 @@ func (f *fixture) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel, f.done = cancel, make(chan error, 1)
 	go func() { f.done <- Run(ctx, f.o) }()
-	f.t.Cleanup(f.stop)
+	f.t.Cleanup(func() { f.stop() })
 }
 
-func (f *fixture) stop() {
+func (f *fixture) stop() (err error) {
 	if f.cancel == nil {
-		return
+		return nil
 	}
 	f.cancel()
 	select {
-	case <-f.done:
+	case err = <-f.done:
 	case <-time.After(10 * time.Second):
 		f.t.Error("supervisor did not stop")
 	}
 	f.cancel = nil
+	return err
 }
 
 func (f *fixture) starts() []int {
@@ -496,6 +505,163 @@ func TestRolledBackRecordIsBoundedAndClearable(t *testing.T) {
 // A new binary that exits at once is rolled back right away.
 func TestUpgradeToCrashingBinaryRollsBack(t *testing.T) {
 	testUpgradeRollback(t, `echo "new argo: bad config" >&2; exit 1`, 0)
+}
+
+// Stage C while A is healthy. The helper exits 75 once the handover is ready.
+func (f *fixture) stageUpgrade(l install.Layout, body string) string {
+	t := f.t
+	t.Helper()
+	f.o.Link = l.Link
+	f.start()
+	f.waitFor("A ready", 5*time.Second, func() bool { return f.up(1) })
+	src := filepath.Join(f.dir, "C")
+	if err := os.WriteFile(src, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	p := &PendingUpdate{PID: f.starts()[0], Version: "C", SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(body)))}
+	dir, err := l.StageChecked(src, p.Version, p.SHA256, func(string) error {
+		var err error
+		p.Link, err = l.LinkIdentity()
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := filepath.Join(dir, "argo")
+	if err := WriteUpgrade(f.state, Upgrade{Exe: c, Previous: f.o.Exe, Pending: p}); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// A is running while the installation names B. A plain B moves at publication.
+func newStagedFixture(t *testing.T, plain bool) (*fixture, install.Layout, string) {
+	t.Helper()
+	f := newFixture(t, "staged,ok")
+	t.Setenv("XDG_DATA_HOME", f.dir)
+	l, err := install.DefaultLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Link = filepath.Join(f.dir, "argo")
+	if plain {
+		writeScript(t, l.Link, "exit 0")
+		sha, err := install.FileSHA(l.Link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, l, filepath.Join(l.Base, "previous-"+sha[:8], "argo")
+	}
+	b := filepath.Join(f.dir, "B")
+	writeScript(t, b, "exit 0")
+	if err := os.Symlink(b, l.Link); err != nil {
+		t.Fatal(err)
+	}
+	return f, l, b
+}
+
+// If C cannot even exec, restart A. Only the original, usable B can be relinked.
+func TestStagedRollback(t *testing.T) {
+	chmod := func(path string) error { return os.Chmod(path, 0600) }
+	replace := func(path string) error {
+		// Preserve the bytes, size and mtime to isolate the inode check.
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		tmp := path + ".new"
+		if err := os.WriteFile(tmp, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			return err
+		}
+		if err := os.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after func(string) error
+		plain         bool
+		reason        string
+	}{
+		{name: "intact"},
+		{name: "plain", plain: true},
+		{name: "chmod before", before: chmod, reason: "不可执行"},
+		{name: "replace before", before: replace, reason: "安装已改变"},
+		{name: "chmod after", after: chmod, reason: "不可执行"},
+		{name: "replace after", after: replace, reason: "已不是升级前的程序"},
+		{name: "replace plain", after: replace, plain: true, reason: "已不是升级前的程序"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, l, b := newStagedFixture(t, tc.plain)
+			if tc.before != nil {
+				f.o.Preflight = func(string, string) error { return tc.before(b) }
+			}
+			f.o.BeforeRollback = func(prev string, _ os.FileInfo) (string, error) {
+				if prev != f.o.Exe {
+					return "", fmt.Errorf("state rollback used %s instead of A", prev)
+				}
+				if tc.after != nil {
+					return "", tc.after(b)
+				}
+				return "", nil
+			}
+			c := f.stageUpgrade(l, "bad executable format")
+			f.waitFor("A restarted", 5*time.Second, func() bool { return f.up(2) })
+			ev := f.events(t)
+			want, wantEvents := b, "upgrade,rollback"
+			if tc.before != nil {
+				wantEvents = KindUpgradeRefused
+			} else if tc.after != nil {
+				want = c
+			}
+			if got := strings.Join(kinds(ev), ","); got != wantEvents {
+				t.Fatalf("events %s, want %s: %+v", got, wantEvents, ev)
+			}
+			msg := ev[len(ev)-1].Message
+			if !strings.Contains(msg, tc.reason) {
+				t.Errorf("missing %q in %q", tc.reason, msg)
+			}
+			if tc.before == nil && (!strings.Contains(msg, "无法启动") || !strings.Contains(msg, "已回滚到 "+f.o.Exe) ||
+				strings.Contains(msg, "切回 "+l.Link+" 失败") != (tc.after != nil)) {
+				t.Errorf("wrong rollback event: %s", msg)
+			}
+			if target, err := os.Readlink(l.Link); err != nil || target != want {
+				t.Errorf("unsafe rollback link: got %q, want %q, err=%v", target, want, err)
+			}
+		})
+	}
+}
+
+func TestCancelStagedRollback(t *testing.T) {
+	for _, name := range []string{"intact", "chmod"} {
+		t.Run(name, func(t *testing.T) {
+			f, l, b := newStagedFixture(t, false)
+			c := f.stageUpgrade(l, "#!/bin/sh\n: > \"$FAKE_DIR/starting\"\nexec sleep 30\n")
+			f.waitFor("C started", 5*time.Second, func() bool {
+				_, err := os.Stat(filepath.Join(f.dir, "starting"))
+				return err == nil
+			})
+			want := b
+			if name == "chmod" {
+				if err := os.Chmod(b, 0600); err != nil {
+					t.Fatal(err)
+				}
+				want = c
+			}
+			err := f.stop()
+			if want == c {
+				if err == nil || !strings.Contains(err.Error(), "取消升级时恢复链接失败") || !strings.Contains(err.Error(), "不可执行") {
+					t.Errorf("cancel: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if target, err := os.Readlink(l.Link); err != nil || target != want {
+				t.Errorf("link after cancel: got %q, want %q, err=%v", target, want, err)
+			}
+		})
+	}
 }
 
 // A new binary that runs but never answers is rolled back after
@@ -950,15 +1116,15 @@ func TestRollbackUsesRelocatedOriginalOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	prev := previousBinary{exe: old, saved: saved, image: image}
-	if got, err := prev.executable(newExe); err != nil || got != saved {
-		t.Fatalf("relocated binary: %q %v", got, err)
+	if got, err := prev.executable(newExe); err != nil || got.Path != saved || !os.SameFile(got.Image, image) {
+		t.Fatalf("relocated binary: %q %v", got.Path, err)
 	}
 	if err := os.Rename(saved, saved+".moved"); err != nil {
 		t.Fatal(err)
 	}
 	writeScript(t, saved, "exit 0")
 	if got, err := prev.executable(newExe); err == nil {
-		t.Fatalf("accepted replacement %q", got)
+		t.Fatalf("accepted replacement %q", got.Path)
 	}
 }
 

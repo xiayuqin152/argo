@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"loom/internal/agent/store"
 	"loom/internal/control"
 	"loom/internal/paths"
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/review"
 	"loom/internal/statefile"
@@ -252,6 +254,17 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 	}
 	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err == nil {
 		t.Fatal("mismatched supervisor.start unexpectedly fast-pathed")
+	}
+	// All the PID fields can agree while this directory's lock still
+	// belongs to the original parent.
+	other := child.Process.Pid
+	supervisorParentPID = func() int { return other }
+	write(t, supervise.PIDFile(sdir), strconv.Itoa(other))
+	write(t, filepath.Join(sdir, "supervisor.start"), procid.Start(other))
+	otherServer := &Server{extras: []Registrar{supervise.NewService(sdir, other)}}
+	params, _ = json.Marshal(supervise.Status{Supervisor: other, Serve: me})
+	if otherServer.isVerifiedSupervisor(other, params) {
+		t.Fatal("accepted a supervisor without this state's lock")
 	}
 }
 

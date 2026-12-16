@@ -375,8 +375,8 @@ func Run(ctx context.Context, o Options) error {
 					if u.Pending == nil {
 						msg += s.restoreLinkNote(u.Exe, old)
 					}
-					s.record(Event{Kind: KindUpgradeRefused, Message: msg + "；继续运行 " + old, Exe: u.Exe, PID: r.pid})
-					exe, backoff = old, o.BackoffMin
+					s.record(Event{Kind: KindUpgradeRefused, Message: msg + "；继续运行 " + old.Path, Exe: u.Exe, PID: r.pid})
+					exe, backoff = old.Path, o.BackoffMin
 					continue
 				}
 				s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("升级到 %s，%s 内健康检查不通过、或通过后 %s 内退出 %d 次或连续 %d 次健康检查失败将回滚", u.Exe, o.UpgradeGrace, o.UpgradeWatch, UpgradeCrashes, upgradeHealthFailures), Exe: u.Exe, PID: r.pid})
@@ -426,8 +426,8 @@ func Run(ctx context.Context, o Options) error {
 		s.mu.Unlock()
 		backoff = min(backoff*2, o.BackoffMax)
 	}
-	if m == modeUpgrade && prev.linkTarget != "" {
-		if _, err := s.restoreLink(exe, prev.linkTarget); err != nil {
+	if m == modeUpgrade && prev.link.Path != "" {
+		if _, err := s.restoreLink(exe, prev.link); err != nil {
 			return fmt.Errorf("取消升级时恢复链接失败：%w", err)
 		}
 	}
@@ -476,7 +476,6 @@ func (s *supervisor) acceptUpgrade(ctx context.Context, u Upgrade, pid int, prev
 	if err != nil {
 		return err
 	}
-	oldLink := p.Link.Target
 	_, err = layout.InstallChecked(u.Exe, p.Version, p.SHA256, func(bin, savedPlain string) error {
 		if bin != u.Exe {
 			return errors.New("升级交接路径与安装目录不符")
@@ -484,32 +483,24 @@ func (s *supervisor) acceptUpgrade(ctx context.Context, u Upgrade, pid int, prev
 		if err := check(); err != nil {
 			return err
 		}
-		link, err := layout.LinkIdentity()
+		target, err := layout.CheckLink(p.Link)
 		if err != nil {
 			return err
-		}
-		if link != p.Link {
-			return errors.New("交接期间 Argo 安装已改变，未切换版本")
 		}
 		old, err := previous.executable(u.Exe)
 		if err != nil {
 			return err
 		}
 		if savedPlain != "" {
-			oldLink = savedPlain
-			if sameLinkTarget(layout.Link, old) {
+			target.Path = savedPlain
+			if sameLinkTarget(layout.Link, old.Path) {
 				previous.saved = savedPlain
 			}
-		} else if oldLink == "" {
-			oldLink = old
 		}
+		previous.link = cmp.Or(target, old)
 		return ctx.Err()
 	}, previous.exe, previous.saved)
-	if err != nil {
-		return err
-	}
-	previous.linkTarget = oldLink
-	return nil
+	return err
 }
 
 type mode int
@@ -802,44 +793,35 @@ func (s *supervisor) stop(cmd *exec.Cmd, done <-chan error) error {
 type previousBinary struct {
 	exe, saved string
 	image      os.FileInfo
-	linkTarget string // the installation before a staged switch may differ from the running image
+	link       install.RollbackTarget // the installation may differ from the running image
 }
 
 // CheckRollbackBinary verifies that path still names the executable we
 // started. An installation link may now point to a different build.
 func CheckRollbackBinary(path string, image os.FileInfo) error {
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("旧版本路径 %q 不是绝对路径", path)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || !os.SameFile(info, image) || info.Size() != image.Size() || !info.ModTime().Equal(image.ModTime()) {
-		return fmt.Errorf("%s 已不是升级前的程序", path)
-	}
-	_, err = exec.LookPath(path)
-	return err
+	return (install.RollbackTarget{Path: path, Image: image}).Check()
 }
 
-func (p previousBinary) executable(failed string) (string, error) {
-	check := func(path string) error {
-		if sameLinkTarget(path, failed) {
-			return fmt.Errorf("无效的旧版本路径 %q", path)
+func (p previousBinary) executable(failed string) (install.RollbackTarget, error) {
+	old := install.RollbackTarget{Path: p.exe, Image: p.image}
+	check := func() error {
+		if sameLinkTarget(old.Path, failed) {
+			return fmt.Errorf("无效的旧版本路径 %q", old.Path)
 		}
-		return CheckRollbackBinary(path, p.image)
+		return old.Check()
 	}
-	err := check(p.exe)
+	err := check()
 	if err == nil {
-		return p.exe, nil
+		return old, nil
 	}
 	if p.saved == "" || p.saved == p.exe {
-		return "", err
+		return install.RollbackTarget{}, err
 	}
-	if savedErr := check(p.saved); savedErr != nil {
-		return "", errors.Join(err, savedErr)
+	old.Path = p.saved
+	if savedErr := check(); savedErr != nil {
+		return install.RollbackTarget{}, errors.Join(err, savedErr)
 	}
-	return p.saved, nil
+	return old, nil
 }
 
 // Check the target and prepare its state before publishing a rollback.
@@ -850,7 +832,7 @@ func (s *supervisor) rollback(failed string, previous previousBinary, r result) 
 	}
 	note := s.backupNewState()
 	if s.o.BeforeRollback != nil {
-		state, err := s.o.BeforeRollback(prev, previous.image)
+		state, err := s.o.BeforeRollback(prev.Path, prev.Image)
 		if err != nil {
 			return "", fmt.Errorf("%w%s", err, note)
 		}
@@ -859,16 +841,16 @@ func (s *supervisor) rollback(failed string, previous previousBinary, r result) 
 	if err := recordRolledBack(s.o.StateDir, failed, r.describe()); err != nil {
 		s.logf("记录已回滚的版本失败：%v", err)
 	}
-	msg := fmt.Sprintf("新版本 %s %s，已回滚到 %s", failed, r.describe(), prev)
-	msg += s.restoreLinkNote(failed, cmp.Or(previous.linkTarget, prev)) + note
+	msg := fmt.Sprintf("新版本 %s %s，已回滚到 %s", failed, r.describe(), prev.Path)
+	msg += s.restoreLinkNote(failed, cmp.Or(previous.link, prev)) + note
 	s.mu.Lock()
 	s.status.Rollbacks++
 	s.mu.Unlock()
 	s.record(Event{Kind: KindRollback, Message: msg, Exe: failed, PID: r.pid, ExitCode: r.code, Signal: r.signal, Uptime: r.uptime.Seconds(), Tail: r.tail})
-	return prev, nil
+	return prev.Path, nil
 }
 
-func (s *supervisor) restoreLink(failed, prev string) (bool, error) {
+func (s *supervisor) restoreLink(failed string, prev install.RollbackTarget) (bool, error) {
 	layout, err := s.installLayout()
 	if err != nil {
 		return false, err
@@ -877,7 +859,7 @@ func (s *supervisor) restoreLink(failed, prev string) (bool, error) {
 }
 
 // A newer install or the user may already have moved the link.
-func (s *supervisor) restoreLinkNote(failed, prev string) string {
+func (s *supervisor) restoreLinkNote(failed string, prev install.RollbackTarget) string {
 	link := s.o.Link
 	if link == "" {
 		return ""

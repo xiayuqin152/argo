@@ -147,7 +147,7 @@ func TestLocalStagingStatusAndStop(t *testing.T) {
 	oldWait := localRestartWait
 	t.Cleanup(func() { localRestartWait = oldWait })
 	localRestartWait = 50 * time.Millisecond
-	if waitLocalRestart(opts, "fixture", restarting) || probes() != 0 {
+	if waitLocalReady(opts, "fixture", restarting.Supervisor, restarting.SupervisorStart) || probes() != 0 {
 		t.Errorf("restart probed a record with another supervisor: probes=%d", probes())
 	}
 	if out, err := e.loomd("stop"); err == nil || !strings.Contains(out, "看护进程身份无法验证") {
@@ -159,7 +159,7 @@ func TestLocalStagingStatusAndStop(t *testing.T) {
 	if v := readLocalStatusCLI(t, e).Serve; !v.Verified || v.PID != restarting.PID {
 		t.Fatalf("status refused the owned supervisor: %+v", v)
 	}
-	if !waitLocalRestart(opts, "fixture", restarting) || probes() != 1 {
+	if !waitLocalReady(opts, "fixture", restarting.Supervisor, restarting.SupervisorStart) || probes() != 1 {
 		t.Fatalf("verified restart: probes=%d", probes())
 	}
 	// A healthy serve may outlive its supervisor. Reuse the serve without
@@ -325,7 +325,7 @@ func TestLocalSupervisorChecksChildBeforeProbe(t *testing.T) {
 	check := func(name string, local bool, pid, port, wantProbes int) {
 		t.Helper()
 		before := probes()
-		health := supervisorHealth(superviseFlagValues{local: local, port: port}, "fixture")
+		health := supervisorHealth(serveOptions{local: local, port: port}, "fixture")
 		err := health(t.Context(), pid)
 		if n := probes() - before; n != wantProbes || (err == nil) != (wantProbes == 1) {
 			t.Errorf("%s: health error=%v probes=%d, want %d probes", name, err, n, wantProbes)

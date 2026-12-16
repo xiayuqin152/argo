@@ -14,6 +14,7 @@
 package install
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -203,12 +205,18 @@ type LinkState struct {
 }
 
 func (l Layout) LinkIdentity() (LinkState, error) {
+	state, _, err := l.linkIdentity()
+	return state, err
+}
+
+// Keep the exact file information used to compare the staged installation.
+func (l Layout) linkIdentity() (LinkState, os.FileInfo, error) {
 	info, err := os.Lstat(l.Link)
 	if errors.Is(err, os.ErrNotExist) {
-		return LinkState{}, nil
+		return LinkState{}, nil, nil
 	}
 	if err != nil {
-		return LinkState{}, err
+		return LinkState{}, nil, err
 	}
 	id := func(info os.FileInfo) string {
 		st := info.Sys().(*syscall.Stat_t)
@@ -218,20 +226,61 @@ func (l Layout) LinkIdentity() (LinkState, error) {
 	if info.Mode()&os.ModeSymlink != 0 {
 		state.Target, err = filepath.EvalSymlinks(l.Link)
 		if err != nil {
-			return LinkState{}, err
+			return LinkState{}, nil, err
 		}
-		target, err := os.Stat(state.Target)
+		info, err = os.Stat(state.Target)
 		if err != nil {
-			return LinkState{}, err
+			return LinkState{}, nil, err
 		}
-		state.ID += "/" + id(target)
+		state.ID += "/" + id(info)
 	}
-	return state, nil
+	return state, info, nil
+}
+
+// RollbackTarget pairs a resolved executable with its pre-upgrade identity.
+type RollbackTarget struct {
+	Path  string
+	Image os.FileInfo
+}
+
+// CheckLink runs under InstallChecked's lock, before a plain file is moved.
+// A missing installation has no independent rollback target.
+func (l Layout) CheckLink(want LinkState) (RollbackTarget, error) {
+	link, image, err := l.linkIdentity()
+	if err != nil {
+		return RollbackTarget{}, err
+	}
+	if link != want {
+		return RollbackTarget{}, errors.New("交接期间 Argo 安装已改变，未切换版本")
+	}
+	if image == nil {
+		return RollbackTarget{}, nil
+	}
+	target := RollbackTarget{Path: cmp.Or(link.Target, l.Link), Image: image}
+	return target, target.Check()
+}
+
+// Check rejects redirects, replacements, edits and loss of execute access.
+func (t RollbackTarget) Check() error {
+	if !filepath.IsAbs(t.Path) {
+		return fmt.Errorf("旧版本路径 %q 不是绝对路径", t.Path)
+	}
+	info, err := os.Lstat(t.Path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(info, t.Image) || info.Size() != t.Image.Size() || !info.ModTime().Equal(t.Image.ModTime()) {
+		return fmt.Errorf("%s 已不是升级前的程序", t.Path)
+	}
+	if _, err := exec.LookPath(t.Path); err != nil {
+		return fmt.Errorf("回滚目标不可执行：%w", err)
+	}
+	return nil
 }
 
 // RestoreLink undoes our switch only if a later install has not superseded it.
 // The comparison and rename share the store lock with InstallChecked.
-func (l Layout) RestoreLink(failed, previous string) (bool, error) {
+func (l Layout) RestoreLink(failed string, previous RollbackTarget) (bool, error) {
 	unlock, err := l.lockStore()
 	if err != nil {
 		return false, err
@@ -244,16 +293,10 @@ func (l Layout) RestoreLink(failed, previous string) (bool, error) {
 	if err != nil || target != failed {
 		return false, err
 	}
-	// All rollback targets are resolved images, never the installation link
-	// itself or a redirect that appeared after the switch.
-	info, err := os.Lstat(previous)
-	if err != nil {
+	if err := previous.Check(); err != nil {
 		return false, err
 	}
-	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("回滚目标 %s 不是普通文件", previous)
-	}
-	err = symlinkAtomic(previous, l.Link)
+	err = symlinkAtomic(previous.Path, l.Link)
 	return err == nil, err
 }
 

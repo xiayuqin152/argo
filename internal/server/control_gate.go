@@ -101,15 +101,15 @@ func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
 		return false
 	}
 	sdir := filepath.Join(stateDir, "supervise")
-	if supervise.Running(sdir) != peer {
+	pid, err := supervise.RunningPID(sdir)
+	if err != nil || pid != peer {
 		return false
 	}
-	wantStart := supervise.Start(sdir)
-	if wantStart == "" {
+	wantStart, err := supervise.Start(sdir)
+	if err != nil {
 		return false
 	}
-	info, ok := procid.StatMeta(peer)
-	return ok && info.Start == wantStart
+	return paths.LockOwnedBy(supervise.PIDFile(sdir), peer, wantStart)
 }
 
 type cliScopeIdentity struct {

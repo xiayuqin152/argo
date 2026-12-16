@@ -44,29 +44,41 @@ type updateResult struct {
 
 func updateCommand(args []string, stdout io.Writer) error {
 	f := flag.NewFlagSet("argo update", flag.ContinueOnError)
-	if jsonWanted(args) {
+	jsonOutput := jsonWanted(args)
+	if jsonOutput {
 		// main emits the single JSON error, including for malformed flags.
 		f.SetOutput(io.Discard)
 	}
 	check := f.Bool("check", false, "check for an update without downloading or installing it")
 	asJSON := f.Bool("json", false, "print a machine-readable result")
-	var binary string
-	f.Func("binary", "trusted local Argo executable (offline)", func(path string) error {
-		if path == "" {
-			return errors.New("--binary 需要本地文件路径")
-		}
-		binary = path
-		return nil
-	})
+	// Resolve both paths from the caller's directory, never through PATH.
+	pathFlag := func(name, usage string) *string {
+		var path string
+		f.Func(name, usage, func(value string) error {
+			if value == "" {
+				return fmt.Errorf("--%s 需要本地文件路径", name)
+			}
+			var err error
+			path, err = filepath.Abs(value)
+			return err
+		})
+		return &path
+	}
+	binary := pathFlag("binary", "trusted local Argo executable `PATH` (offline)")
+	link := pathFlag("link", "trusted Argo install link `PATH` (must match the running service's rollback link)")
 	if err := parseCommand(f, args); err != nil {
+		if jsonOutput && errors.Is(err, flag.ErrHelp) {
+			f.SetOutput(os.Stderr)
+			f.Usage()
+		}
 		return err
 	}
 	if f.NArg() != 0 {
-		return usageError(errors.New("usage: argo update [--check] [--binary PATH] [--json]"))
+		return usageError(errors.New("usage: argo update [--check] [--binary PATH] [--link PATH] [--json]"))
 	}
 	ctx, cancel := interruptible()
 	defer cancel()
-	result, err := updateArgo(ctx, binary, *check)
+	result, err := updateArgo(ctx, *binary, *link, *check)
 	if err != nil {
 		return &control.Error{Msg: err.Error(), Code: control.CodeFailed, Err: err}
 	}
@@ -86,7 +98,7 @@ func updateCommand(args []string, stdout io.Writer) error {
 	return err
 }
 
-func updateArgo(ctx context.Context, binary string, check bool) (updateResult, error) {
+func updateArgo(ctx context.Context, binary, link string, check bool) (updateResult, error) {
 	var result updateResult
 	if runtime.GOOS != "linux" {
 		return result, errors.New("argo update 仅支持 Linux")
@@ -96,7 +108,7 @@ func updateArgo(ctx context.Context, binary string, check bool) (updateResult, e
 			return result, err
 		}
 	}
-	instance, err := readUpdateInstance(check)
+	instance, err := readUpdateInstance(check, link)
 	if err != nil {
 		return result, err
 	}
@@ -113,12 +125,7 @@ func updateArgo(ctx context.Context, binary string, check bool) (updateResult, e
 		result.Target = updateVersion{Version: release.Version, Build: release.Build, Commit: release.Commit}
 		result.SHA256, err = release.Digest()
 	} else {
-		// Never let exec.LookPath select a different command from PATH.
-		binary, err = filepath.Abs(binary)
-		if err != nil {
-			return result, err
-		}
-		if err := validateUpdateFile(binary); err != nil {
+		if err := validateUpdateFile("--binary", binary); err != nil {
 			return result, err
 		}
 		result.SHA256, err = install.FileSHA(binary)
@@ -201,16 +208,12 @@ func updateArgo(ctx context.Context, binary string, check bool) (updateResult, e
 	return result, nil
 }
 
-func validateUpdateFile(path string) error {
+func validateUpdateFile(option, path string) error {
 	if !filepath.IsAbs(path) {
-		return errors.New("更新请求必须使用本地文件的绝对路径")
+		return fmt.Errorf("%s 必须使用本地文件的绝对路径", option)
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return errors.New("--binary 必须是这台机器上可执行的普通文件")
+	if _, err := install.CheckedExecutable(path); err != nil {
+		return fmt.Errorf("%s：%w", option, err)
 	}
 	return nil
 }
@@ -256,6 +259,27 @@ func (i updateInstance) rejectRolledBack(sha string) error {
 	return nil
 }
 
+func (i updateInstance) installedLink() (string, error) {
+	link := i.Layout.Link
+	info, err := os.Lstat(link)
+	if err == nil {
+		// Switching the image itself would redirect every link using it.
+		if info.Mode().IsRegular() && i.Layout.Manages(link) {
+			return "", fmt.Errorf("%s 是版本库中的程序，请用 --link PATH 指定安装链接", link)
+		}
+		return link, nil
+	}
+	if i.stoppedLink != "" || !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("无法读取 Argo 安装链接（--link）：%w", err)
+	}
+	// An installation from before the rename may have only loomd.
+	// Respect its version without replacing a user's own loomd.
+	if legacy := i.Layout.LegacyLink(); legacy != "" && i.Layout.Manages(legacy) {
+		return legacy, nil
+	}
+	return "", nil
+}
+
 // The invoking CLI, the installed link and a still-running serve can all
 // name different versions. None may authorize a downgrade over the others.
 func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
@@ -263,17 +287,8 @@ func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
 	if err := current.allow(next); err != nil {
 		return current, err
 	}
-	link := i.Layout.Link
-	if _, err := os.Lstat(link); errors.Is(err, os.ErrNotExist) {
-		// A stopped installation from before the rename may have only
-		// loomd. Respect its version without replacing a user's own loomd.
-		legacy := i.Layout.LegacyLink()
-		if legacy != "" && i.Layout.Manages(legacy) {
-			link = legacy
-		} else {
-			link = ""
-		}
-	} else if err != nil {
+	link, err := i.installedLink()
+	if err != nil {
 		return current, err
 	}
 	if link != "" {
@@ -285,6 +300,10 @@ func (i updateInstance) compare(next updateVersion) (updateVersion, error) {
 			return installed, err
 		}
 		current = installed
+	} else if i.PID == 0 && current.Build == next.Build {
+		// The downloaded updater may itself be the candidate. Reporting
+		// current requires an installed or running version to compare.
+		return current, fmt.Errorf("未找到 Argo 安装 %s，请用 --link PATH 指定原安装链接", i.Layout.Link)
 	}
 	if i.PID == 0 {
 		return current, nil
@@ -331,7 +350,7 @@ type updateRequest struct {
 // Recheck the actual copy and the version floor under the store lock. A
 // request from a different CLI cannot substitute its own state declaration.
 func (r updateRequest) install(ctx context.Context, acknowledge func(string) error) (string, error) {
-	if err := validateUpdateFile(r.Binary); err != nil {
+	if err := validateUpdateFile("--binary", r.Binary); err != nil {
 		return "", err
 	}
 	i := r.Instance
@@ -361,7 +380,7 @@ func (r updateRequest) install(ctx context.Context, acknowledge func(string) err
 				return err
 			}
 		}
-		instance, err := inspectUpdateInstance()
+		instance, err := readUpdateInstance(false, i.stoppedLink)
 		if err != nil {
 			return err
 		}

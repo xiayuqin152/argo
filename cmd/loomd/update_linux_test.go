@@ -182,7 +182,7 @@ func TestUpdateRelease(t *testing.T) {
 				}
 				statefiletest.Write(t, supervise.RolledBackFile(dir), []byte(fmt.Sprintf(`[{"sha256":"%s","reason":"failed release"}]`, digest)))
 				for _, check := range []bool{true, false} {
-					if _, err := updateArgo(t.Context(), "", check); err == nil || !strings.Contains(err.Error(), "failed release") || downloads != 0 {
+					if _, err := updateArgo(t.Context(), "", "", check); err == nil || !strings.Contains(err.Error(), "failed release") || downloads != 0 {
 						t.Fatalf("failed release: %v, downloads=%d", err, downloads)
 					}
 				}
@@ -190,7 +190,7 @@ func TestUpdateRelease(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			result, err := updateArgo(t.Context(), "", false)
+			result, err := updateArgo(t.Context(), "", "", false)
 			if downloads != 1 {
 				t.Fatalf("%d downloads", downloads)
 			}
@@ -253,7 +253,7 @@ func TestUpdateRefusalsKeepLink(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := updateFile(t, tc.target)
 			for _, check := range []bool{true, false} {
-				r, err := updateArgo(t.Context(), path, check)
+				r, err := updateArgo(t.Context(), path, "", check)
 				if err == nil || !strings.Contains(err.Error(), tc.want) || r.Status != "" || r.Restarted {
 					t.Fatalf("check=%v got %+v, %v, want %s", check, r, err, tc.want)
 				}
@@ -269,12 +269,12 @@ func TestUpdateRefusalsKeepLink(t *testing.T) {
 		t.Cleanup(func() { os.Remove(f) })
 		statefiletest.Write(t, f, []byte(fmt.Sprintf(`[{"sha256":"%s","reason":"startup failed"}]`, sha)))
 		for _, check := range []bool{true, false} {
-			if _, err := updateArgo(t.Context(), path, check); err == nil || !strings.Contains(err.Error(), "startup failed") {
+			if _, err := updateArgo(t.Context(), path, "", check); err == nil || !strings.Contains(err.Error(), "startup failed") {
 				t.Fatalf("rolled-back binary: %v", err)
 			}
 		}
 		statefiletest.Write(t, f, []byte("[corrupt"))
-		if _, err := updateArgo(t.Context(), path, false); err == nil || !strings.Contains(err.Error(), "rolledback.json") {
+		if _, err := updateArgo(t.Context(), path, "", false); err == nil || !strings.Contains(err.Error(), "rolledback.json") {
 			t.Fatalf("corrupt history: %v", err)
 		}
 		assertUnchanged(t)
@@ -289,7 +289,7 @@ func TestUpdateRefusalsKeepLink(t *testing.T) {
 		if !updateJSON(t, "--check", "--binary", path).Available {
 			t.Fatal("check tried to take a snapshot")
 		}
-		if _, err := updateArgo(t.Context(), path, false); err == nil || !strings.Contains(err.Error(), "升级前备份状态失败") {
+		if _, err := updateArgo(t.Context(), path, "", false); err == nil || !strings.Contains(err.Error(), "升级前备份状态失败") {
 			t.Fatalf("snapshot failure: %v", err)
 		}
 		assertUnchanged(t)
@@ -299,7 +299,7 @@ func TestUpdateRefusalsKeepLink(t *testing.T) {
 		newer := statefiletest.WithVersion(t, statefiletest.A2(t, "config/workspaces.json"), 9)
 		statefiletest.Write(t, filepath.Join(d.Config, "workspaces.json"), newer)
 		for _, check := range []bool{true, false} {
-			_, err := updateArgo(t.Context(), path, check)
+			_, err := updateArgo(t.Context(), path, "", check)
 			var pe *preflight.Error
 			if !errors.As(err, &pe) || pe.Code != "state" {
 				t.Fatalf("state refusal: %v", err)
@@ -317,7 +317,7 @@ func TestUpdateStoppedLegacyInstall(t *testing.T) {
 	legacy := m.layout.LegacyLink()
 	old := filepath.Join(m.version, "loomd")
 	m.write(old, string(updateScript(t, updateBuild("1.0.9", 9, "old"))), 0755)
-	if _, err := updateArgo(t.Context(), updateFile(t, updateBuild("1.0.8", 8, "earlier")), false); err == nil || !strings.Contains(err.Error(), "降级") {
+	if _, err := updateArgo(t.Context(), updateFile(t, updateBuild("1.0.8", 8, "earlier")), "", false); err == nil || !strings.Contains(err.Error(), "降级") {
 		t.Fatalf("replaced newer legacy install: %v", err)
 	}
 	if _, err := os.Lstat(m.layout.Link); !os.IsNotExist(err) {
@@ -328,6 +328,54 @@ func TestUpdateStoppedLegacyInstall(t *testing.T) {
 	if r.Current.Build != 9 || r.Status != "installed" || r.Link != m.layout.Link ||
 		!sameFile(r.Path, r.Link) || !sameFile(legacy, old) || m.systemctlCalls() != "" {
 		t.Fatalf("wrong stopped migration or autostart touched: %+v", r)
+	}
+}
+
+func TestUpdateStoppedExplicitLink(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := setupTestHome(t)
+	next := updateBuild("1.0.92", 92, "new")
+	target := updateFile(t, next)
+	def := updateJSON(t, "--binary", updateFile(t, updateBuild("1.0.93", 93, "other")))
+	private := filepath.Join(home, "other bin", "custom")
+	old := updateBuild("1.0.89", 89, "old")
+	path := updateFile(t, old)
+	if err := os.MkdirAll(filepath.Dir(private), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path, private); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(home)
+	args := []string{"--binary", target, "--link", "other bin/custom"}
+	check := updateJSON(t, append(args, "--check")...)
+	if check.Status != "available" || check.Link != private || check.Current != versionOf(old) || !sameFile(private, path) {
+		t.Fatalf("check used the default installation: %+v", check)
+	}
+	r := updateJSON(t, args...)
+	if r.Status != "installed" || r.Restarted || r.Link != private || !sameFile(private, r.Path) ||
+		!sameFile(filepath.Join(filepath.Dir(private), "argo-cli"), r.Path) || !sameFile(def.Link, def.Path) {
+		t.Fatalf("wrong installation after switch: %+v", r)
+	}
+	if r := updateJSON(t, args...); r.Status != "current" || r.Link != private || r.Current != versionOf(next) {
+		t.Fatalf("repeat: %+v", r)
+	}
+	broken := filepath.Join(home, "broken")
+	if err := os.Symlink("missing", broken); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{filepath.Join(home, "missing"), broken, home, r.Path} {
+		for _, check := range []bool{true, false} {
+			_, err := updateArgo(t.Context(), def.Path, invalid, check)
+			if err == nil || !strings.Contains(err.Error(), "--link") || !strings.Contains(err.Error(), invalid) {
+				t.Fatalf("invalid link %q (check=%v): %v", invalid, check, err)
+			}
+		}
+	}
+	if info, err := os.Lstat(r.Path); err != nil || !info.Mode().IsRegular() || !sameFile(private, r.Path) {
+		t.Fatalf("replaced the stored version: %v", err)
 	}
 }
 
@@ -476,8 +524,12 @@ func TestUpdateRefusesUnverifiedLiveProcesses(t *testing.T) {
 			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := updateArgo(t.Context(), target, false); err == nil || !strings.Contains(err.Error(), "看护") {
-				t.Fatalf("unverified live service: %v", err)
+			for _, check := range []bool{true, false} {
+				for _, link := range []string{"", target} {
+					if _, err := updateArgo(t.Context(), target, link, check); err == nil || !strings.Contains(err.Error(), "看护") {
+						t.Fatalf("unverified live service (link=%q, check=%v): %v", link, check, err)
+					}
+				}
 			}
 			if _, err := os.Lstat(i.Layout.Link); !os.IsNotExist(err) {
 				t.Fatalf("link changed: %v", err)
@@ -547,7 +599,7 @@ func TestUpdateCLIUsageAndTaskCap(t *testing.T) {
 		return
 	}
 	home := setupTestHome(t)
-	for _, args := range [][]string{{"--force"}, {"--binary", ""}, {"--binary"}, {"positional"}} {
+	for _, args := range [][]string{{"--force"}, {"--binary", ""}, {"--binary"}, {"--link", ""}, {"--link"}, {"positional"}} {
 		if err := updateCommand(args, io.Discard); commandExitCode(err) != 2 {
 			t.Fatalf("args %q: %v", args, err)
 		}

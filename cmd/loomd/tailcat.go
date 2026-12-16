@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 
 	"loom/internal/control"
@@ -39,14 +40,17 @@ func tailcatCode(ctx context.Context, call controlCall, info gateway.PairInfo) (
 	c := tailtransport.Code{Address: a.Address, Host: info.Host, Port: info.Port, Fingerprint: info.Fingerprint, Pair: info.Code}
 	return c.Encode(), nil
 }
+
+const tailcatUsage = "argo tailcat enable|disable|status|code"
+
 func tailcatCommand(args []string) error {
-	if len(args) != 1 {
-		return usageError(errors.New("usage: argo tailcat enable|disable|status|code"))
+	if serviceHelpRequested(args, "enable", "disable", "status", "code") {
+		return printServiceHelp(os.Stdout, tailcatUsage, "Manage the Tailcat relay. The code action enables the relay and prints a connection code for an existing remote.")
+	}
+	if len(args) != 1 || (args[0] != "enable" && args[0] != "disable" && args[0] != "status" && args[0] != "code") {
+		return usageError(errors.New("usage: " + tailcatUsage))
 	}
 	action := args[0]
-	if action != "enable" && action != "disable" && action != "status" && action != "code" {
-		return usageError(errors.New("usage: argo tailcat enable|disable|status|code"))
-	}
 	if action == "enable" || action == "code" {
 		if err := ensureServe(); err != nil {
 			return err

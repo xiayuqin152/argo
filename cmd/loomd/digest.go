@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"loom/internal/auth"
 	"loom/internal/digest"
 	"loom/internal/gitx"
 	"loom/internal/notify"
@@ -322,20 +322,20 @@ func serverZone(port int, tokenFile string) (*time.Location, error) {
 
 func digestRequest(port int, tokenFile, method, path string, query url.Values, body []byte) ([]byte, error) {
 	if port == 0 {
-		_, p := readPID()
-		port = p
-	}
-	if port == 0 {
-		return nil, errors.New("argo serve 未运行；先启动 argo serve")
+		p, file, err := runningServeTarget()
+		if err != nil {
+			return nil, err
+		}
+		port, tokenFile = p, cmp.Or(tokenFile, file)
 	}
 	if tokenFile == "" {
-		p, err := defaultTokenPath()
+		p, err := identityPath("token")
 		if err != nil {
 			return nil, err
 		}
 		tokenFile = p
 	}
-	token, err := auth.LoadToken(tokenFile)
+	token, err := readServeToken(tokenFile)
 	if err != nil {
 		return nil, err
 	}

@@ -31,6 +31,8 @@ type updateInstance struct {
 	Exe             string
 	Supervisor      int
 	SupervisorStart string
+
+	stoppedLink string // explicit CLI selection to recheck locally under the store lock
 }
 
 func (i updateInstance) superviseDir() string {
@@ -46,12 +48,12 @@ func (i updateInstance) matches(request updateInstance) bool {
 }
 
 func inspectUpdateInstance() (updateInstance, error) {
-	return readUpdateInstance(false)
+	return readUpdateInstance(false, "")
 }
 
 // A read-only check can compare a foreground serve. A switch also needs
 // its live supervisor and a path the supervisor can roll back to.
-func readUpdateInstance(check bool) (updateInstance, error) {
+func readUpdateInstance(check bool, link string) (updateInstance, error) {
 	var i updateInstance
 	var err error
 	i.Dirs, err = statefile.DefaultDirs()
@@ -67,12 +69,13 @@ func readUpdateInstance(check bool) (updateInstance, error) {
 	if err != nil {
 		return i, err
 	}
-	if rec.pid == 0 && i.Supervisor == 0 {
-		i.Layout, err = stoppedUpdateLayout()
+	if rec.pid == 0 {
+		if i.Supervisor != 0 {
+			return i, errors.New("Argo 看护进程正在启动或重启服务，请在服务就绪后重试")
+		}
+		i.stoppedLink = link
+		i.Layout, err = stoppedUpdateLayout(link)
 		return i, err
-	}
-	if rec.pid == 0 || i.Supervisor == 0 && !check {
-		return i, errors.New("argo serve 未受看护或正在重启，拒绝切换版本；请在服务停止后或看护进程就绪后重试")
 	}
 	i.PID, i.Start = rec.pid, rec.start
 	if i.Supervisor != 0 {
@@ -80,38 +83,49 @@ func readUpdateInstance(check bool) (updateInstance, error) {
 		if !ok || info.Start != i.Start || i.Supervisor <= 1 || info.PPID != i.Supervisor {
 			return i, errors.New("无法核验 argo serve 与看护进程的身份")
 		}
-		i.SupervisorStart = procid.Start(i.Supervisor)
-		if err := verifySupervisorPID(i.Supervisor, sdir); err != nil {
+		i.SupervisorStart, err = verifySupervisorPID(i.Supervisor, sdir)
+		if err != nil {
 			// A 1.0.9 supervisor lacks the separate identity files. It must
 			// still be this serve's live parent and hold the supervisor lock.
+			i.SupervisorStart = procid.Start(i.Supervisor)
 			if !errors.Is(err, errSupervisorUnrecorded) || !legacySupervised(rec.link) || i.SupervisorStart == "" ||
 				!isLoomdSubcommand(i.Supervisor, "_supervise") || !ownsPIDLock(i.Supervisor, i.SupervisorStart, "_supervise") {
 				return i, err
 			}
 		}
 	}
+	rec.link, err = rec.resolvePath("--link", rec.link)
+	if err != nil {
+		return i, err
+	}
+	i.Layout, err = serveLayout(rec.link)
+	if err != nil {
+		return i, err
+	}
+	// Keep the service's spelling of the rollback link even when the
+	// caller names its directory through an alias.
+	if link != "" && !install.SameLink(link, i.Layout.Link) {
+		return i, fmt.Errorf("--link %s 与运行中 Argo 的回滚链接 %s 不符，请核对 argo status 和启动参数", link, i.Layout.Link)
+	}
+	if !check && i.Supervisor == 0 {
+		return i, errors.New("argo serve 未受看护，拒绝切换版本；请在服务停止后重试")
+	}
 	i.Exe = procid.ImagePath(i.PID)
 	if !check && !sameFile(i.Exe, serveImage(i.PID)) {
 		return i, errors.New("运行中的 Argo 可执行文件已被替换，无法安全回滚")
 	}
-	if rec.link != "" && !filepath.IsAbs(rec.link) {
-		cwd := procid.Cwd(i.PID)
-		if cwd == "" || procid.Start(i.PID) != i.Start {
-			return i, errors.New("无法解析 argo serve 的 --link")
-		}
-		rec.link = filepath.Join(cwd, rec.link)
-	}
-	i.Layout, err = serveLayout(rec.link)
-	return i, err
+	return i, nil
 }
 
-// A stopped daemon has no authoritative --link. Recognize a managed
-// "argo install --link" and the argo -> loomd alias left by an old
-// supervisor, without taking ownership of arbitrary wrapper symlinks.
-func stoppedUpdateLayout() (install.Layout, error) {
-	l, err := install.DefaultLayout()
+// Without an explicit target, recognize a managed invocation link and
+// the argo -> loomd alias left by an old supervisor, leaving wrappers alone.
+func stoppedUpdateLayout(requested string) (install.Layout, error) {
+	l, err := serveLayout(requested)
 	if err != nil {
 		return l, err
+	}
+	if requested != "" {
+		return l, validateUpdateFile("--link", requested)
 	}
 	exe := procid.ImagePath(os.Getpid())
 	if !l.Manages(exe) {
@@ -200,7 +214,8 @@ func (r updateRequest) restart(ctx context.Context) (string, error) {
 	// handover. Only the supervisor's result can establish success.
 	if err != nil && !(ack && control.ExitCode(err) == control.CodeDisconnected) {
 		if control.ExitCode(err) == control.CodeUsage && strings.Contains(err.Error(), "未知方法") {
-			return "", fmt.Errorf("旧版服务不支持原地更新。请在这台机器上核对 argo status 和原启动参数，执行 argo stop，用已校验的新程序执行 install --link %s，再按原参数启动服务并检查 argo status：%w", shellQuoteSingle(r.Instance.Layout.Link), err)
+			link := shellQuoteSingle(r.Instance.Layout.Link)
+			return "", fmt.Errorf("旧版服务不支持原地更新。请沿用原用户、HOME 和 XDG 环境，核对 argo status 并记下原启动参数（--port、--token-file、--local）。执行 argo stop，用已校验的新程序执行 install --link %s，再按原参数执行 serve --daemon --link %s 并检查 argo status：%w", link, link, err)
 		}
 		return "", fmt.Errorf("Argo 服务更新失败：%w", err)
 	}
