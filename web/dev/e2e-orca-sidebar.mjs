@@ -409,6 +409,33 @@ try {
   })()`), '未读圆点与未看文字同色，区别于已读和次要文字');
   ok(await ev(`!document.querySelector('.sb-filter-hint') && !!document.querySelector('.sb-scope [data-filter=working]')?.getClientRects().length`), '未读落在对应会话，运行中无需先打开菜单');
   await shot('project-scope-unread');
+  for (const width of [200, 208, 237, 238, 256, 272, 280, 320, 480]) {
+    const metrics = await ev(`(() => {
+      const sidebar = document.querySelector('#sidebar');
+      const old = sidebar.style.getPropertyValue('--sb-w');
+      sidebar.style.setProperty('--sb-w', '${width}px');
+      const header = sidebar.querySelector('.sb-head');
+      const buttons = [...header.querySelectorAll('.sb-scope button')];
+      const texts = buttons.map(b => b.innerText.trim());
+      const add = header.querySelector(':scope > button').getBoundingClientRect();
+      const title = header.querySelector('.sb-filter-extra:not([hidden]) summary, .sb-title');
+      const fits = buttons.every(b => b.scrollWidth <= b.clientWidth + 1 && b.getBoundingClientRect().height >= 22)
+        && title.getBoundingClientRect().right <= buttons[0].getBoundingClientRect().left
+        && buttons.at(-1).getBoundingClientRect().right < add.left && add.right <= header.getBoundingClientRect().right
+        && header.scrollWidth <= header.clientWidth + 1;
+      const actual = sidebar.offsetWidth;
+      sidebar.style.setProperty('--sb-w', old);
+      return { texts, fits, actual };
+    })()`);
+    ok(metrics.fits && metrics.actual === width && metrics.texts.length === 4, `${width} px 单行筛选与新建项目互不遮挡 · ${JSON.stringify(metrics)}`);
+    if (width >= 280) ok(metrics.texts.join(' ') === '全部 运行中 需要你 完成未看', '正常宽度用完整标签');
+  }
+  await click(q('.sb-scope [data-filter="unseen"]'));
+  await until(`__loom.sidebar.getStatusFilter() === 'unseen' && !!document.querySelector('.agent-row.is-unread-done') && !document.querySelector('.agent-row:not(.is-unread-done)')`, '单击完成未看');
+  await click(q('.sb-scope [data-filter="attention"]'));
+  await until(`__loom.sidebar.getStatusFilter() === 'attention' && !document.querySelector('.agent-row.is-unread-done')`, '单击需要你');
+  await click(q('.sb-scope [data-filter="all"]'));
+
   const pinnedOrder = await sidebarAgentOrder();
   await ev(`__loom.app.settings.sidebarFollowOnPress=false; __loom.term.focusTerminal(${JSON.stringify(term2)})`);
   await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term2)}`, '先打开另一 Agent');

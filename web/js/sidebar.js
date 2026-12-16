@@ -121,18 +121,18 @@ function unseenFocusedCards(terminals = agentTerminals()) {
 }
 function syncTriageBars(counts, pinnedCount, unseenCardCount) {
   if (filterButtons) {
-    const extra = statusFilter !== 'all' && statusFilter !== 'working';
-    const label = extra ? filterButtons[statusFilter].label : '项目';
+    const pinned = statusFilter === 'pinned';
+    const label = pinned ? '固定' : '项目';
     if (filterLabel.textContent !== label) filterLabel.textContent = label;
-    const enabled = !!(extra || counts.unseen || counts.attention || pinnedCount);
+    const enabled = !!(pinned || pinnedCount || unseenCardCount);
     if (!enabled) extraFilters.open = false;
     extraFilters.hidden = !enabled;
     const spec = [
       ['all', null, true],
-      ['unseen', counts.unseen, counts.unseen > 0 || statusFilter === 'unseen'],
+      ['unseen', counts.unseen, true],
       ['working', counts.working, true],
-      ['attention', counts.attention, counts.attention > 0 || statusFilter === 'attention'],
-      ['pinned', pinnedCount, pinnedCount > 0 || statusFilter === 'pinned'],
+      ['attention', counts.attention, true],
+      ['pinned', pinnedCount, pinnedCount > 0 || pinned],
     ];
     for (const [id, n, visible] of spec) {
       const item = filterButtons[id];
@@ -417,24 +417,25 @@ export function initSidebar(node, hk) {
       dataset: { filter: id },
       'aria-pressed': id === 'all' ? 'true' : 'false',
       'aria-label': `筛选：${label}`,
-      title: id === 'all' ? '显示全部项目和会话' : `只看${label}（Esc 恢复全部）`,
+      title: id === 'all' ? '显示全部项目和会话' : id === 'attention' ? '等你回答、确认或处理错误的会话' : `只看${label}（Esc 恢复全部）`,
       onclick: () => {
-        const direct = id === 'all' || id === 'working';
+        const direct = id !== 'pinned';
         if (extraFilters.open) {
           extraFilters.open = false;
           if (!direct) trigger.focus();
         }
         setStatusFilter(!direct && statusFilter === id ? 'all' : id);
       },
-    }, h('span.sb-agent-filter-label', short), countEl);
+    }, h('span.sb-agent-filter-label', label),
+      label !== short ? h('span.sb-filter-brief', { 'aria-hidden': 'true' }, short) : null, countEl);
     return { id, label, btn, countEl };
   };
   filterButtons = {
     all: makeFilterBtn('all', '全部'),
-    unseen: makeFilterBtn('unseen', '完成未看', '未读'),
-    working: makeFilterBtn('working', '运行中'),
-    attention: makeFilterBtn('attention', '待处理'),
-    pinned: makeFilterBtn('pinned', '已固定', '固定'),
+    working: makeFilterBtn('working', '运行中', '运行'),
+    attention: makeFilterBtn('attention', '需要你', '等你'),
+    unseen: makeFilterBtn('unseen', '完成未看', '未看'),
+    pinned: makeFilterBtn('pinned', '已固定'),
   };
   // Keep the tree at a fixed height while statuses arrive under the pointer.
   const trigger = h('summary', { title: '其他筛选与已读操作' }, filterLabel, icon('chevron'));
@@ -467,7 +468,7 @@ export function initSidebar(node, hk) {
       if (e.relatedTarget && !extraFilters.contains(e.relatedTarget)) extraFilters.open = false;
     },
   }, trigger, h('div.sb-filter-menu', { role: 'group', 'aria-label': '其他筛选' },
-    filterButtons.unseen.btn, filterButtons.attention.btn, filterButtons.pinned.btn, seenBarEl));
+    filterButtons.pinned.btn, seenBarEl));
   const filterBarEl = h('div.sb-agent-filters', {
     hidden: false,
     onkeydown: (e) => {
@@ -477,7 +478,8 @@ export function initSidebar(node, hk) {
       else setStatusFilter('all');
     },
   }, extraFilters, h('span.sb-title', '项目'),
-  h('div.sb-scope', { role: 'group', 'aria-label': '会话筛选' }, filterButtons.all.btn, filterButtons.working.btn));
+  h('div.sb-scope', { role: 'group', 'aria-label': '会话筛选' }, filterButtons.all.btn, filterButtons.working.btn,
+    filterButtons.attention.btn, filterButtons.unseen.btn));
   document.addEventListener('pointerdown', (e) => {
     if (extraFilters.open && !extraFilters.contains(e.target)) extraFilters.open = false;
   });
@@ -1008,7 +1010,9 @@ export function render() {
   }
   if (filtering && !hasRow) {
     out.push(activeFilter !== 'all'
-      ? h('div.sb-empty', '没有符合筛选条件的项目、工作区或 Agent',
+      ? h('div.sb-empty', (!q && {
+          working: '没有运行中的会话', attention: '暂时没有需要你处理的会话', unseen: '已完成的会话都看过了',
+        }[activeFilter]) || '没有符合筛选条件的项目、工作区或会话',
         h('div', h('button.btn.sm', { type: 'button', onclick: () => { statusFilter = 'all'; if (q) { q = ''; if (searchEl) searchEl.value = ''; } render(); } }, '查看全部')))
       : h('div.sb-empty', '没有匹配的项目、工作区或 Agent'));
   }

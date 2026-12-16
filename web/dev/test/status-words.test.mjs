@@ -34,6 +34,8 @@ test('no page code writes a second name for a state', () => {
   // categories, not alternate names for one shared state. Keep their allowances
   // file-and-line specific so another 「已结束」 still fails this guard.
   const accepted = {
+    // This filter combines waiting and error. Each row keeps its own state word.
+    'sidebar.js': /^\s*attention: makeFilterBtn\('attention', '需要你', '等你'\),$/,
     'agent-history.js': /^\s*\.\.\.\[\['', '全部结束状态'\], \['any', '已结束'\], \['exit', '正常退出（exit 0）'\]\]\.map/,
     'team-search-model.js': /^\s*return \{ text: m\.status === 'error' \? '失败' : m\.status === 'complete' \? '已完成' : '已结束',/,
   };
