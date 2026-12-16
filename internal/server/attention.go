@@ -267,22 +267,27 @@ func stuckSince(s *stuckView) time.Time {
 	return s.Since
 }
 
-// Keep question consumers aligned with state.Of: ended members and questions
-// preceding a user reset are not waiting for an answer any more.
+// currentAskMember gives the member ID used by both the question list and
+// /reply. Like state.Of, only consider questions in the lead's CLI.
+func currentAskMember(a *model.Agent, reset time.Time) (string, bool) {
+	if a.Ask == nil || a.OwnsRunner() || a.Status.Ended() || !a.Ask.At.After(reset) {
+		return "", false
+	}
+	if a.ParentID == "" {
+		return "", true
+	}
+	return a.ID, true
+}
+
 func currentAsks(asks []askView, snap model.Snapshot, reset time.Time) []askView {
 	if len(asks) == 0 {
 		return []askView{}
 	}
 	current := map[string]bool{}
-	for _, a := range snap.Agents {
-		if a.Ask == nil || a.Status.Ended() || !a.Ask.At.After(reset) {
-			continue
+	for i := range snap.Agents {
+		if id, ok := currentAskMember(&snap.Agents[i], reset); ok {
+			current[id] = true
 		}
-		id := a.ID
-		if a.ParentID == "" {
-			id = ""
-		}
-		current[id] = true
 	}
 	out := make([]askView, 0, len(asks))
 	for _, ask := range asks {

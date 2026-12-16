@@ -21,6 +21,17 @@ import (
 
 var errStaleQuestion = errors.New("这个问题已结束、已提交回复或已被新的问题替代；回复未发送，请保留文本并查看当前问题")
 
+func (e *agentRun) matchQuestion(agent, id string) *model.Ask {
+	for i := range e.snap.Agents {
+		a := &e.snap.Agents[i]
+		member, ok := currentAskMember(a, e.track.ResetAt)
+		if ok && member == agent && questionIdentity(e.manifest, *a) == id {
+			return a.Ask
+		}
+	}
+	return nil
+}
+
 // POST /api/agents/{run}/reply answers one exact waiting question. Unlike
 // ordinary /queue, it never queues or becomes a later prompt. The native
 // record is reloaded under the same cross-process lock used by loomd hook;
@@ -102,19 +113,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 			return errStaleQuestion
 		}
 		base, k := splitItemID(body.QuestionID)
-		var matched *model.Ask
-		for _, a := range e.snap.Agents {
-			if a.Ask == nil || a.Status.Ended() || !a.Ask.At.After(e.track.ResetAt) {
-				continue
-			}
-			member := a.ID
-			if a.ParentID == "" {
-				member = ""
-			}
-			if member == body.Agent && questionIdentity(e.manifest, a) == base {
-				matched = a.Ask
-			}
-		}
+		matched := e.matchQuestion(body.Agent, base)
 		if matched == nil {
 			return errStaleQuestion
 		}
