@@ -27,6 +27,11 @@ type SearchMessage struct {
 	// message as a response_item and an event_msg AgentMessage; the id lets
 	// the caller keep one snippet. It may be empty in synthetic fixtures.
 	ID string
+	// A notice's call ID and a progress update can both coincide with
+	// the answer ID. Only native answers can be paired across sources.
+	Notice, Commentary bool
+	Answer             CodexAnswer
+	PeerDelivery       string `json:"-"`
 }
 
 // SearchMessageOf extracts the searchable text of one decoded native record.
@@ -99,6 +104,8 @@ type searchCodexWire struct {
 		Type      string      `json:"type"`
 		Role      string      `json:"role"`
 		ID        string      `json:"id"`
+		TurnID    string      `json:"turn_id"`
+		Phase     string      `json:"phase"`
 		Name      string      `json:"name"`
 		Namespace string      `json:"namespace"`
 		CallID    string      `json:"call_id"`
@@ -108,6 +115,7 @@ type searchCodexWire struct {
 		Item      struct {
 			Type     string      `json:"type"`
 			ID       string      `json:"id"`
+			Phase    string      `json:"phase"`
 			Delivery string      `json:"delivery"`
 			Content  []TextBlock `json:"content"`
 		} `json:"item"`
@@ -270,11 +278,11 @@ func searchCodexMessageFromJSON(raw []byte) (SearchMessage, bool) {
 		case "user":
 			return searchMessage(p.Role, CodexUserChunks(p.Content).Text, p.ID, searchParseTime(w.Timestamp))
 		case "assistant":
-			return searchMessage(p.Role, BlockText(p.Content), p.ID, searchParseTime(w.Timestamp))
+			return codexAssistantMessage(w.Type, p.ID, p.TurnID, p.Phase, BlockText(p.Content), searchParseTime(w.Timestamp))
 		}
 	case "event_msg":
 		if p.Type == "item_completed" && p.Item.Type == "AgentMessage" && p.Item.Delivery != "async" {
-			return searchMessage("assistant", BlockText(p.Item.Content), p.Item.ID, searchParseTime(w.Timestamp))
+			return codexAssistantMessage(w.Type, p.Item.ID, p.TurnID, p.Item.Phase, BlockText(p.Item.Content), searchParseTime(w.Timestamp))
 		}
 	}
 	return SearchMessage{}, false
@@ -614,10 +622,11 @@ func claudeSearchMessage(o object) (SearchMessage, bool) {
 		if !persona {
 			text = UnwrapPastedContent(text)
 		}
-		if kind == "attachment" {
-			return searchMessage("user", text, claudePromptID(o), claudeRecordTime(o))
+		m, ok := searchMessage("user", text, claudePromptID(o), claudeRecordTime(o))
+		if persona {
+			m.PeerDelivery = ClaudePeerDeliveryID(o)
 		}
-		return searchMessage("user", text, str(o["uuid"]), when(o["timestamp"]))
+		return m, ok
 	case "assistant":
 		if o["isSidechain"] == true || o["isApiErrorMessage"] == true {
 			return SearchMessage{}, false
@@ -653,13 +662,10 @@ func codexMessage(o object) (SearchMessage, bool) {
 		if role != "user" && role != "assistant" {
 			return SearchMessage{}, false
 		}
-		var text string
 		if role == "user" {
-			text = CodexUserContent(p["content"]).Text
-		} else {
-			text = MessageText(p["content"])
+			return searchMessage(role, CodexUserContent(p["content"]).Text, str(p["id"]), when(o["timestamp"]))
 		}
-		return searchMessage(role, text, str(p["id"]), when(o["timestamp"]))
+		return codexAssistantMessage("response_item", str(p["id"]), str(p["turn_id"]), str(p["phase"]), MessageText(p["content"]), when(o["timestamp"]))
 	case "event_msg":
 		p := obj(o["payload"])
 		if str(p["type"]) != "item_completed" {
@@ -669,9 +675,19 @@ func codexMessage(o object) (SearchMessage, bool) {
 		if str(item["type"]) != "AgentMessage" || str(item["delivery"]) == "async" {
 			return SearchMessage{}, false
 		}
-		return searchMessage("assistant", MessageText(item["content"]), str(item["id"]), when(o["timestamp"]))
+		return codexAssistantMessage("event_msg", str(item["id"]), str(p["turn_id"]), str(item["phase"]), MessageText(item["content"]), when(o["timestamp"]))
 	}
 	return SearchMessage{}, false
+}
+
+func codexAssistantMessage(source, id, turn, phase, text string, at time.Time) (SearchMessage, bool) {
+	if !visibleCodexText(text) {
+		return SearchMessage{}, false
+	}
+	return SearchMessage{
+		Role: "assistant", Text: text, ID: id, At: at, Commentary: phase == "commentary",
+		Answer: codexAnswer(source, id, turn, phase, text),
+	}, true
 }
 
 func isCodexSearchToolCall(kind string) bool {
@@ -690,7 +706,9 @@ func codexSearchNotice(name, namespace, args, input, callID, timestamp string) (
 	if !ok {
 		return SearchMessage{}, false
 	}
-	return searchMessage("assistant", text, callID, searchParseTime(timestamp))
+	m, ok := searchMessage("assistant", text, callID, searchParseTime(timestamp))
+	m.Notice = ok
+	return m, ok
 }
 
 func searchMessage(role, text, id string, at time.Time) (SearchMessage, bool) {

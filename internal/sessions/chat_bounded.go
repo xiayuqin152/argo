@@ -72,6 +72,7 @@ type BoundedChatItem struct {
 	TruncatedFields  []string            `json:"truncatedFields,omitempty"`
 	FileRefs         []ChatFileReference `json:"fileRefs,omitempty"`
 	referenceSources *chatReferenceSources
+	key              messageKey
 }
 
 // ChatLifecycle carries optional terminal/CLI lifecycle metadata serialized at
@@ -208,6 +209,10 @@ func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, di
 	items := []BoundedChatItem{}
 	itemBytes := 0
 	scanned := int64(0)
+	preserve := int64(-1)
+	if direction == "around" {
+		preserve = cursor.offset
+	}
 	for len(items) < pageSteps && (forward && cursor.offset < size || !forward && cursor != (chatCursor{})) {
 		if err := ctx.Err(); err != nil {
 			return BoundedChatPage{}, err
@@ -270,7 +275,7 @@ func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, di
 					break
 				}
 				if len(items) > 0 {
-					return p.finish(items, forward, encodedBytes)
+					return p.finish(&reader, items, forward, encodedBytes, preserve)
 				}
 				if cap <= 8 {
 					return BoundedChatPage{}, errChatIdentityTooLarge
@@ -295,7 +300,7 @@ func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, di
 			if len(items) == 0 {
 				return BoundedChatPage{}, errChatIdentityTooLarge
 			}
-			return p.finish(items, forward, encodedBytes)
+			return p.finish(&reader, items, forward, encodedBytes, preserve)
 		}
 		p = candidate
 		encodedBytes = n
@@ -303,7 +308,7 @@ func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, di
 			break
 		}
 	}
-	return p.finish(items, forward, encodedBytes)
+	return p.finish(&reader, items, forward, encodedBytes, preserve)
 }
 
 func (p *BoundedChatPage) move(c chatCursor, forward bool) {
@@ -321,32 +326,32 @@ func (p BoundedChatPage) encodedSize(baseEnvelope, itemBytes, count int) int {
 	return baseEnvelope + len(p.Start) + len(p.End) + boolJSONBytes(p.Older) + boolJSONBytes(p.Newer) + itemBytes + max(0, count-1)
 }
 
-func (p BoundedChatPage) finish(items []BoundedChatItem, forward bool, encodedBytes int) (BoundedChatPage, error) {
-	if !forward {
-		slices.Reverse(items)
-	}
-	// Deduplicate in transcript order after sizing, leaving native block
-	// cursors and the scanned span intact in either direction.
-	relays := map[string]bool{}
-	n := 0
-	for i := range items {
-		item := &items[i]
-		if item.IsPersonaRelay() && !slices.Contains(item.TruncatedFields, "id") {
-			if relays[item.ID] {
-				continue
-			}
-			relays[item.ID] = true
-		}
-		if n != i {
-			items[n] = *item
-		}
-		n++
-	}
-	clear(items[n:])
-	p.Items = items[:n]
+func (p BoundedChatPage) finish(reader *boundedChatReader, items []BoundedChatItem, forward bool, encodedBytes int, preserve int64) (BoundedChatPage, error) {
 	if encodedBytes > BoundedChatBytes {
 		return BoundedChatPage{}, errChatIdentityTooLarge
 	}
+	if !forward {
+		slices.Reverse(items)
+	}
+	// Size the native span first. Replays still advance both block cursors.
+	keys := pageKeys{}
+	for _, item := range items {
+		if item.key.kind != "" {
+			keys[item.Offset] = item.key
+		}
+	}
+	if err := keys.resolve(reader.ctx, reader.f, reader.engine, true, reader.size, preserve); err != nil {
+		return BoundedChatPage{}, err
+	}
+	out := items[:0]
+	for _, item := range items {
+		if _, replayed := keys[item.Offset]; !replayed || item.key.kind == "" {
+			item.key = messageKey{}
+			out = append(out, item)
+		}
+	}
+	clear(items[len(out):])
+	p.Items = out
 	return p, nil
 }
 
@@ -670,6 +675,7 @@ type boundedChatRecord struct {
 	raw      []any              // request-local decoded content
 	blocks   []boundedChatBlock // compact visible blocks for a cached record
 	shared   providers.ChatItem
+	nativeID string
 	cut      []string
 	prepared bool
 	// Reuse a single-block provider envelope within this request only.
@@ -895,6 +901,7 @@ func (r *boundedChatRecord) item(ctx context.Context, f *os.File, engine string,
 		item = r.single[index]
 	} else {
 		if !r.prepared {
+			r.nativeID = r.shared.ID
 			if filepath.IsAbs(r.shared.Cwd) {
 				r.shared.Cwd = filepath.Clean(r.shared.Cwd)
 			} else {
@@ -970,6 +977,9 @@ func (r *boundedChatRecord) item(ctx context.Context, f *os.File, engine string,
 				item = projected[0]
 			}
 		}
+		if item.Type == "message" {
+			item.key = messageKey{item.Role, r.nativeID}
+		}
 		item.ID = fmt.Sprintf("%s:%d", r.shared.ID, native)
 		item.At = r.shared.At
 		for _, field := range r.cut {
@@ -995,7 +1005,7 @@ func boundedChatRecordItems(engine string, object map[string]any) []BoundedChatI
 	})
 	result := make([]BoundedChatItem, len(items))
 	for i, item := range items {
-		result[i] = BoundedChatItem{ChatItem: item, referenceSources: sources[i]}
+		result[i] = BoundedChatItem{ChatItem: item, referenceSources: sources[i], key: chatKey(engine, object, item)}
 	}
 	return result
 }

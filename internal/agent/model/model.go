@@ -441,6 +441,14 @@ const (
 	EntryPersonaRelay
 )
 
+// PromptRef identifies one real input, including a steer within a native
+// turn. Entries in a snapshot share this immutable reference. Two anonymous
+// inputs have distinct references even when their text and time coincide.
+type PromptRef struct {
+	ID       string // native rail ID, empty for an unindexed input
+	Detached bool   // a control branch or a missing parent
+}
+
 type Entry struct {
 	Time time.Time
 	Role string
@@ -449,6 +457,9 @@ type Entry struct {
 	// record uuid, Codex's message/item id); empty when the record carries
 	// no identity.
 	NativeID string
+	Owner    *PromptRef `json:"-"`
+	// NativeOrder orders messages and tool steps even on a coarse CLI clock.
+	NativeOrder uint64 `json:"-"`
 	// Shared across snapshots. Only replace the pointer, never edit the record.
 	answerRecord *AnswerRecord
 	Images       []Image `json:"images,omitempty"`
@@ -463,6 +474,8 @@ type Entry struct {
 	// UnindexedPrompt starts a real turn that has no place on the user rail.
 	UnindexedPrompt bool        `json:"-"`
 	Origin          EntryOrigin `json:"-"`
+	// Interrupted is retained on the prompt after the agent moves on.
+	Interrupted bool `json:"-"`
 	// Failed marks a step whose latest call returned an error (FT7-03).
 	Failed bool `json:"failed,omitempty"`
 	// Ended marks a step whose latest call has a recorded result, so a step
@@ -516,6 +529,10 @@ type Agent struct {
 	// notifications, tool results, compaction summaries); the rail indexes
 	// these, never assistant output or synthetic transcript machinery.
 	UserTurns []Entry
+	// Unindexed holds the latest prompt only while it has no rail position.
+	Unindexed *Entry `json:"-"`
+	// EarlierRevision changes only when a record updates a previous input.
+	EarlierRevision int64 `json:"-"`
 	// Activity is the latest native action: a command, an edited file or a
 	// delegation. It is what the agent is doing while it is active.
 	Activity   string
@@ -1267,6 +1284,10 @@ func (a Agent) Clone() Agent {
 	a.Usage.ByModel = slices.Clone(a.Usage.ByModel)
 	a.Entries = slices.Clone(a.Entries)
 	a.UserTurns = slices.Clone(a.UserTurns)
+	if a.Unindexed != nil {
+		p := *a.Unindexed
+		a.Unindexed = &p
+	}
 	for i := range a.Entries {
 		if len(a.Entries[i].Images) > 0 {
 			a.Entries[i].Images = slices.Clone(a.Entries[i].Images)
@@ -1893,19 +1914,39 @@ func ClipMaskedWithSpans(s string, max int, spans [][2]int) (string, [][2]int) {
 	return Clip(s, max), spans
 }
 
+// LatestPrompt includes real inputs omitted from the numbered rail.
+func (a *Agent) LatestPrompt() *Entry {
+	if a.Unindexed != nil {
+		return a.Unindexed
+	}
+	if n := len(a.UserTurns); n > 0 {
+		return &a.UserTurns[n-1]
+	}
+	return nil
+}
+
+// BelongsTo uses the native parser's decision when available. Entries
+// without ownership information (such as hook records) retain time order.
+func (e *Entry) BelongsTo(prompt *Entry) bool {
+	if e.Owner == nil {
+		return prompt == nil || !e.Time.Before(prompt.Time)
+	}
+	if prompt == nil {
+		return !e.Owner.Detached && e.Owner.ID == ""
+	}
+	return e.Owner == prompt.Owner
+}
+
 // LastTurnNote returns the latest non-blank assistant entry written since the
 // agent's latest real user prompt without allocating a TurnNotes slice.
 func LastTurnNote(a *Agent) (Entry, bool) {
 	if a == nil {
 		return Entry{}, false
 	}
-	var start time.Time
-	if n := len(a.UserTurns); n > 0 {
-		start = a.UserTurns[n-1].Time
-	}
+	prompt := a.LatestPrompt()
 	for i := len(a.Entries) - 1; i >= 0; i-- {
 		e := &a.Entries[i]
-		if e.Role == "assistant" && !e.Time.Before(start) && strings.TrimSpace(e.Text) != "" {
+		if e.Role == "assistant" && e.BelongsTo(prompt) && strings.TrimSpace(e.Text) != "" {
 			return *e, true
 		}
 	}
@@ -1917,14 +1958,11 @@ func LastTurnNote(a *Agent) (Entry, bool) {
 // Codex commentary, a Claude text block between tool calls). FT97-01's 「说」
 // line and the hand-off's 「做到哪了」 (FT98-01) both read it.
 func TurnNotes(a Agent) []Entry {
-	var start time.Time
-	if n := len(a.UserTurns); n > 0 {
-		start = a.UserTurns[n-1].Time
-	}
+	prompt := a.LatestPrompt()
 	var out []Entry
 	for i := range a.Entries {
 		e := &a.Entries[i]
-		if e.Role == "assistant" && !e.Time.Before(start) && strings.TrimSpace(e.Text) != "" {
+		if e.Role == "assistant" && e.BelongsTo(prompt) && strings.TrimSpace(e.Text) != "" {
 			out = append(out, *e)
 		}
 	}
@@ -1956,7 +1994,21 @@ func AddUserTurn(turns []Entry, e Entry) []Entry {
 			return turns
 		}
 	}
+	e.Owner = &PromptRef{ID: e.NativeID}
 	return appendBounded(turns, e, 100)
+}
+
+const maxEntries = 100
+
+// RetainTurn collects already clipped entries for one requested historical
+// prompt, with the same limits as the live parser.
+func (a *Agent) RetainTurn(entries, steps []Entry) {
+	for _, e := range entries {
+		a.Entries = appendBounded(a.Entries, e, maxEntries)
+	}
+	for _, s := range steps {
+		a.Steps = appendBounded(a.Steps, s, MaxSteps)
+	}
 }
 
 func AddEntry(entries []Entry, e Entry) []Entry {
@@ -1965,7 +2017,7 @@ func AddEntry(entries []Entry, e Entry) []Entry {
 	if strings.TrimSpace(e.Text) == "" && len(e.Images) == 0 {
 		return entries
 	}
-	return appendBounded(entries, e, 100)
+	return appendBounded(entries, e, maxEntries)
 }
 
 func clipEntry(e Entry) Entry {

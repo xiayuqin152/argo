@@ -309,6 +309,45 @@ func TestPersonaRelayReadModels(t *testing.T) {
 	}
 }
 
+func TestPersonaOwnerDeliveryKeepsNativeAnchorAndAnswer(t *testing.T) {
+	const sid = "5f0c6a7e-0000-4000-8000-000000000c14"
+	const at = "2026-11-29T10:00:00Z"
+	const words = "REPEAT_OWNER_TEXT"
+	peer := func(line, id string) string {
+		return strings.Replace(line, `"kind":"peer"`, `"kind":"peer","msg_id":"`+id+`"`, 1)
+	}
+	q := peer(personaQueuedNativeLine(t, "wrapper", sid, "/w", at, testPersonaZhHead, words), "delivery-a")
+	u := peer(personaUserLine(t, "event", sid, "/w", at, testPersonaZhHead, words, true), "delivery-a")
+	repeat := peer(personaUserLine(t, "again", sid, "/w", at, testPersonaZhHead, words, false), "delivery-b")
+	reply := claudeRecord("assistant", "Receipt", at)
+	reply["uuid"], reply["parentUuid"] = "reply", "event"
+	ix, home, _ := newIndex(t)
+	path := writeClaudeSession(t, home, sid, q+u+claudeJSONL(t, reply)+repeat)
+	ctx := t.Context()
+	turns, _, err := ReadChatUserTurns(ctx, "claude", path)
+	if err != nil || len(turns) != 2 || turns[0].NativeID != "wrapper" || turns[0].Offset != 0 || turns[0].Answer != "Receipt" || turns[1].NativeID != "again" {
+		t.Fatalf("turns: %+v err=%v", turns, err)
+	}
+	p, err := ReadPage(ctx, "claude", path, 0, PageMessages)
+	if err != nil || !slices.Equal(pageTexts(p), []string{words, "Receipt", words}) {
+		t.Fatalf("history: %q err=%v", pageTexts(p), err)
+	}
+	_, nav, err := ReadChatNavigation(ctx, "claude", path, 0, false, words, "user")
+	if err != nil || len(nav) != 2 || nav[0].ID != "wrapper" || nav[1].ID != "again" {
+		t.Fatalf("navigation: %+v err=%v", nav, err)
+	}
+	for _, forward := range []bool{true, false} {
+		items, _ := walkBounded(t, "claude", path, forward)
+		if len(items) != 3 || items[0].ID != "wrapper" || items[2].ID != "again" {
+			t.Fatalf("bounded chat forward=%v: %+v", forward, items)
+		}
+	}
+	hits := search(t, ix, words, "claude", false, false)
+	if len(hits.Sessions) != 1 || len(hits.Sessions[0].Matches) != 2 {
+		t.Fatalf("search: %+v", hits.Sessions)
+	}
+}
+
 func TestPersonaRelayAnswerBoundaries(t *testing.T) {
 	const sid = "5f0c6a7e-0000-4000-8000-000000000c12"
 	const at = "2026-11-29T10:00:03Z"

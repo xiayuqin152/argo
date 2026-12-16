@@ -99,9 +99,15 @@ func TestChatNavigationScansEmptyPagesToFirstMatch(t *testing.T) {
 func TestChatNavigationSmallBudgetProgressAndContinuation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.jsonl")
 	first := claudeJSONL(t, claudeRecord("user", "needle", ""))
-	line := claudeJSONL(t, claudeRecord("assistant", "padding", ""))
-	writeFile(t, path, first+strings.Repeat(line, 80))
-	budget := int64(len(line) * 9)
+	var padding strings.Builder
+	for i := range 80 {
+		r := claudeRecord("assistant", "padding", "")
+		r["uuid"] = fmt.Sprintf("answer-%02d", i)
+		padding.WriteString(claudeJSONL(t, r))
+	}
+	writeFile(t, path, first+padding.String())
+	lineBytes := int64(padding.Len() / 80)
+	budget := lineBytes * 9
 	// A small budget must read a useful batch of short records, rather than
 	// taking one record and repeatedly reading the same 256 KiB chunk.
 	p, err := readPageBudget(context.Background(), "claude", path, 0, PageMessages, true, budget)
@@ -120,7 +126,7 @@ func TestChatNavigationSmallBudgetProgressAndContinuation(t *testing.T) {
 			}
 			return
 		}
-		if span.Start == 0 || at != 0 && span.End != at || span.End-span.Start < budget || span.End-span.Start > budget+int64(len(line)) {
+		if span.Start == 0 || at != 0 && span.End != at || span.End-span.Start < budget || span.End-span.Start > budget+lineBytes {
 			t.Fatalf("budget cursor: previous=%d span=%+v", at, span)
 		}
 		at = span.Start

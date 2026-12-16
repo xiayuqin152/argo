@@ -48,7 +48,8 @@ type ChatItem struct {
 	Completed bool        `json:"completed,omitempty"`
 	Images    []ChatImage `json:"images,omitempty"`
 	// PersonaStop distinguishes a displayed Stop from a user quoting its label.
-	PersonaStop bool `json:"-"`
+	PersonaStop  bool   `json:"-"`
+	PeerDelivery string `json:"-"`
 }
 
 func (it *ChatItem) IsPersonaRelay() bool {
@@ -672,11 +673,10 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			id := d.displayID(o)
 			if d.relay {
 				add(id, "event", "system", d.text, PersonaRelay, "", "", nil)
-			} else {
+			} else if d.text != "" {
 				add(id, "message", "user", d.text, "", "", "", nil)
-				if d.stop {
-					items[0].PersonaStop = true
-				}
+				items[0].PersonaStop = d.stop
+				items[0].PeerDelivery = peerDeliveryID(d.msgID)
 			}
 			return items
 		}
@@ -812,6 +812,9 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 							imgs = append(imgs, img)
 						}
 					}
+				}
+				if role == "assistant" && len(imgs) == 0 && !visibleCodexText(text) {
+					return nil
 				}
 				add(id, "message", role, text, "", "", "", imgs)
 			case "reasoning":

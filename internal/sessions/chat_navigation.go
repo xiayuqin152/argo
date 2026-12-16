@@ -222,7 +222,7 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 	}
 
 	var rev []ChatUserTurn
-	seenIdx := map[string]int{}
+	seenIdx := map[messageKey]int{}
 	var codex codexTurnAnswers
 	var answers claudeTurnAnswers
 	switch engine {
@@ -368,14 +368,15 @@ func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn
 				items = decodeNavCodex(&codex.wire, "user", line)
 			}
 			if turn, ok := decodeUserTurnRecord(engine, start, line, items); ok {
-				idx, dup := seenIdx[turn.NativeID]
+				key := promptKey(turn.NativeID, items[0].PeerDelivery)
+				idx, dup := seenIdx[key]
 				if !dup {
 					if len(rev) >= maxChatUserTurns {
 						stopped = true
 						return nil
 					}
 					idx = len(rev)
-					seenIdx[turn.NativeID] = idx
+					seenIdx[key] = idx
 					rev = append(rev, turn)
 				}
 				rev[idx] = turn // earliest occurrence supplies the display offset

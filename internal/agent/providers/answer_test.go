@@ -198,6 +198,30 @@ func TestCodexAnswerEmptyRepresentation(t *testing.T) {
 	}
 }
 
+func TestCodexAnswerReplayAcrossPhases(t *testing.T) {
+	s, add := nativeTurnFixture(t, "codex")
+	text := strings.Repeat("original ", 1600)
+	note := native("response_item", object{"type": "message", "id": ":a:1", "role": "assistant", "phase": "commentary", "content": text}, 1)
+	final := native("event_msg", object{"type": "item_completed", "turn_id": "one", "item": object{
+		"type": "AgentMessage", "id": ":a:1", "phase": "final_answer", "content": []any{object{"type": "Text", "text": text}},
+	}}, 2)
+	var turns NativeTurns
+	add(note, note)
+	before, err := turns.Snapshot(t.Context(), s)
+	if err != nil || len(before.Entries) != 1 || !before.Entries[0].Commentary {
+		t.Fatalf("progress entries=%d err=%v", len(before.Entries), err)
+	}
+	add(final, note, final)
+	a, err := turns.Snapshot(t.Context(), s)
+	if err != nil || len(a.Entries) != 2 || !a.Entries[0].Commentary || !a.Entries[1].NativeFinalAnswer || a.Entries[1].AnswerRecord().TurnID != "one" {
+		t.Fatalf("progress and answer entries=%d err=%v", len(a.Entries), err)
+	}
+	got, ok, err := AnswerText(t.Context(), "codex", s.Transcript, a.Entries[1:], 0)
+	if err != nil || !ok || got != text {
+		t.Fatalf("final record readback: got %d bytes, ok=%v err=%v", len(got), ok, err)
+	}
+}
+
 func TestCodexAnswerSnapshotIsolation(t *testing.T) {
 	for _, id := range []string{"named", ""} {
 		t.Run("id="+id, func(t *testing.T) {

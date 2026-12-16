@@ -239,7 +239,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		if i < 0 {
 			break
 		}
-		line := data[:i]
+		line := data[:i+1]
 		data = data[i+1:]
 		start += int64(i + 1)
 		trimmed := bytes.TrimSpace(line)
@@ -248,7 +248,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 			continue
 		}
 		if s.Engine == "claude" {
-			if !claudeParseRecord(trimmed) {
+			if !t.claude.keepRecord(line) {
 				if trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 					if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
 						return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")

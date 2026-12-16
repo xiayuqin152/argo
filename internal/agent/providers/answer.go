@@ -144,11 +144,8 @@ func readCodexAnswerRecord(f *os.File, e model.Entry) (string, bool, error) {
 	if !CodexCompatibleTurns(str(p["turn_id"]), r.TurnID) {
 		return "", false, nil
 	}
-	if str(o["type"]) == "event_msg" {
-		p = obj(p["item"])
-	}
 	msg, ok := codexMessage(o)
-	if !ok || str(p["phase"]) == "commentary" || msg.Role != "assistant" || msg.ID != e.NativeID {
+	if !ok || msg.Commentary || msg.Role != "assistant" || msg.ID != e.NativeID {
 		return "", false, nil
 	}
 	if !matchesAnswerText(e.Text, r.TextHash, msg.Text) {
@@ -324,7 +321,7 @@ func answerRecordText(engine string, o object, id string) (string, bool) {
 		}
 		return strings.Join(parts, "\n\n"), len(parts) > 0
 	case "codex":
-		if msg, ok := codexMessage(o); ok && msg.Role == "assistant" && msg.ID == id {
+		if msg, ok := codexMessage(o); ok && !msg.Commentary && msg.Role == "assistant" && msg.ID == id {
 			return msg.Text, true
 		}
 	}

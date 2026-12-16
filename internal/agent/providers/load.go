@@ -63,7 +63,7 @@ type runState struct {
 	semOnce sync.Once
 	sem     chan struct{}
 	codex   *codexCollector
-	claude *claudeSession
+	claude  *claudeSession
 	// external tasks the main agents launched, by task id
 	launches        []externalLaunch
 	external        map[string]*externalTask
@@ -90,6 +90,7 @@ type runState struct {
 	prompts []string
 	take    func(i int, lead model.Agent)
 	taken   int
+	history map[string]*model.Agent
 }
 
 func (st *runState) maxNativeTime() time.Time {
@@ -274,6 +275,32 @@ func LoadTurns(m model.Manifest, prompts []string, take func(i int, lead model.A
 	var loader Loader
 	loader.state.prompts, loader.state.take = prompts, take
 	loader.Load(m)
+}
+
+// LoadAnswerTurns groups the lead's records in one pass. A prompt can still
+// receive replies after the next input and after leaving the entry window.
+func LoadAnswerTurns(m model.Manifest, source string, prompts []model.Entry) map[string]*model.Agent {
+	var l Loader
+	history := make(map[string]*model.Agent, len(prompts))
+	for _, p := range prompts {
+		history[p.NativeID] = &model.Agent{}
+	}
+	l.state.history = history
+	s := l.Load(m)
+	if len(s.Agents) == 0 || s.Agents[0].Source != source {
+		return nil
+	}
+	// This is a one-shot reader. Publish an unpaired last message just as
+	// agentSnapshot does for a live reader at EOF.
+	if c := l.state.codex; c != nil && c.files[c.rootID] != nil {
+		c.flushAnswer(c.files[c.rootID], c.agents[c.rootID])
+	}
+	for _, p := range s.Agents[0].UserTurns {
+		if a := history[p.NativeID]; a != nil {
+			a.UserTurns = []model.Entry{p}
+		}
+	}
+	return history
 }
 
 func (loader *Loader) Load(m model.Manifest) model.Snapshot {

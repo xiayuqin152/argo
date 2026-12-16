@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"loom/internal/agent/model"
@@ -16,7 +17,7 @@ import (
 
 // The read-only session page (sessions_ux S1/S9) reads a transcript in
 // windows of whole records, newest first, so a 1.78 GB rollout opens as fast
-// as a small one: nothing before the window is read.
+// as a small one. Replay checks use a bounded native window around the page.
 
 const (
 	// PageMessages is the number of messages one page aims for.
@@ -106,6 +107,7 @@ type PageRecord struct {
 	Entries []model.Entry
 	Steps   []model.Entry
 	Chat    []providers.ChatItem
+	key     messageKey
 }
 
 // Page is a window [Start, End) of complete records, oldest first. Size is
@@ -127,106 +129,66 @@ type Page struct {
 	scanLimit  int64
 }
 
-// Entries flattens the page's messages and steps, dropping a message the
-// CLI recorded twice under the same native id.
+// Entries flattens the records selected by the page reader. A single
+// native record may contain multiple identical, independently visible blocks.
 func (p Page) Entries() (entries, steps []model.Entry) {
-	seen := map[string]bool{}
-	seenUserRecord := map[string]bool{}
 	for _, r := range p.Records {
-		var recordUserIDs []string
-		for _, e := range r.Entries {
-			// Relays were deduplicated by delivery, independent of body text.
-			if e.NativeID != "" && e.Origin != model.EntryPersonaRelay {
-				if e.Role == "user" {
-					if seenUserRecord[e.NativeID] {
-						continue
-					}
-					recordUserIDs = append(recordUserIDs, e.NativeID)
-				}
-				key := e.Role + "\x00" + e.NativeID + "\x00" + e.Text
-				if seen[key] {
-					continue
-				}
-				seen[key] = true
-			}
-			entries = append(entries, e)
-		}
-		for _, id := range recordUserIDs {
-			seenUserRecord[id] = true
-		}
+		entries = append(entries, r.Entries...)
 		steps = append(steps, r.Steps...)
 	}
 	return entries, steps
 }
 
-func (r *PageRecord) relayID() string {
-	if len(r.Entries) == 1 && r.Entries[0].Origin == model.EntryPersonaRelay {
-		return r.Entries[0].NativeID
+// Resolve identities only after the physical page boundaries are fixed.
+func (p *Page) resolveReplays(ctx context.Context, f *os.File, engine string, preserve int64) error {
+	keys := pageKeys{}
+	for _, r := range p.Records {
+		if r.key.kind != "" {
+			keys[r.Offset] = r.key
+		}
 	}
-	if len(r.Chat) == 1 && r.Chat[0].IsPersonaRelay() {
-		return r.Chat[0].ID
+	if err := keys.resolve(ctx, f, engine, p.chat, p.Size, preserve); err != nil {
+		return err
 	}
-	return ""
+	p.filterReplays(keys)
+	return nil
 }
 
-// Keep the first copy in transcript order, except when seeking to a specific
-// copy. A relay can share a native ID with a prompt without being that prompt.
+// Navigation supplies projected prompt blocks without native records.
 func (p *Page) dedupDeliveriesAt(engine string, preserveOffset int64) {
-	if len(p.Records) < 2 {
-		return
-	}
-	var targetIDs map[string]bool
-	var targetRelay string
-	if preserveOffset >= 0 {
-		for _, rec := range p.Records {
-			if rec.Offset != preserveOffset {
-				continue
+	keys := pageKeys{}
+	owners := messageOwners{}
+	for _, rec := range p.Records {
+		for _, it := range rec.Chat {
+			if id := chatUserPromptBaseID(engine, it); id != "" {
+				key := promptKey(id, it.PeerDelivery)
+				keys[rec.Offset] = key
+				owners.claim(key, rec.Offset)
+				break
 			}
-			targetRelay = rec.relayID()
-			for _, it := range rec.Chat {
-				if base := chatUserPromptBaseID(engine, it); base != "" {
-					if targetIDs == nil {
-						targetIDs = map[string]bool{}
-					}
-					targetIDs[base] = true
-				}
-			}
-			break
 		}
 	}
-	seen := map[string]bool{}
-	relays := map[string]bool{}
+	keys.retainReplays(owners, preserveOffset)
+	p.filterReplays(keys)
+}
+
+func (p *Page) filterReplays(replays pageKeys) {
 	out := p.Records[:0]
 	for _, rec := range p.Records {
-		if id := rec.relayID(); id != "" {
-			if relays[id] || id == targetRelay && rec.Offset != preserveOffset {
+		if key, replayed := replays[rec.Offset]; replayed {
+			// A text replay does not consume independent tool blocks.
+			rec.Entries = nil
+			rec.Chat = slices.DeleteFunc(rec.Chat, func(it providers.ChatItem) bool {
+				return it.Type == "message" || it.IsPersonaRelay() || key.kind == "notice"
+			})
+			if len(rec.Chat)+len(rec.Steps) == 0 {
 				continue
 			}
-			relays[id] = true
 		}
-		if !p.chat {
-			out = append(out, rec)
-			continue
-		}
-		var recordIDs []string
-		kept := rec.Chat[:0]
-		for _, it := range rec.Chat {
-			if base := chatUserPromptBaseID(engine, it); base != "" {
-				if seen[base] || (rec.Offset != preserveOffset && targetIDs[base]) {
-					continue
-				}
-				recordIDs = append(recordIDs, base)
-			}
-			kept = append(kept, it)
-		}
-		for _, base := range recordIDs {
-			seen[base] = true
-		}
-		if len(kept) > 0 {
-			rec.Chat = kept
-			out = append(out, rec)
-		}
+		rec.key = messageKey{}
+		out = append(out, rec)
 	}
+	clear(p.Records[len(out):])
 	p.Records = out
 }
 
@@ -260,6 +222,7 @@ func ReadChatPage(ctx context.Context, engine, path string, before int64) (Page,
 func readPage(ctx context.Context, engine, path string, before int64, messages int, chat bool) (Page, error) {
 	return readPageBudget(ctx, engine, path, before, messages, chat, pageScanBytes)
 }
+
 func readPageBudget(ctx context.Context, engine, path string, before int64, messages int, chat bool, budget int64) (Page, error) {
 	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
@@ -276,7 +239,9 @@ func readPageBudget(ctx context.Context, engine, path string, before int64, mess
 	if err := readBackward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}
-	p.dedupDeliveriesAt(engine, -1)
+	if err := p.resolveReplays(ctx, f, engine, -1); err != nil {
+		return Page{}, err
+	}
 	return p, nil
 }
 
@@ -290,6 +255,7 @@ func ReadChatPageAfter(ctx context.Context, engine, path string, after int64) (P
 func readPageAfter(ctx context.Context, engine, path string, after int64, messages int, chat bool) (Page, error) {
 	return readPageAfterBudget(ctx, engine, path, after, messages, chat, pageScanBytes)
 }
+
 func readPageAfterBudget(ctx context.Context, engine, path string, after int64, messages int, chat bool, budget int64) (Page, error) {
 	f, _, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
@@ -303,7 +269,9 @@ func readPageAfterBudget(ctx context.Context, engine, path string, after int64, 
 	if err := readForward(ctx, f, engine, &p, messages); err != nil {
 		return Page{}, err
 	}
-	p.dedupDeliveriesAt(engine, -1)
+	if err := p.resolveReplays(ctx, f, engine, -1); err != nil {
+		return Page{}, err
+	}
 	return p, nil
 }
 
@@ -334,10 +302,6 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 	if err := readBackward(ctx, f, engine, &before, 6); err != nil {
 		return Page{}, err
 	}
-	if offset == before.Size {
-		before.dedupDeliveriesAt(engine, -1)
-		return before, nil
-	}
 	after := Page{Start: offset, End: offset, Size: size, chat: chat, scanLimit: pageScanBytes}
 	if err := readForward(ctx, f, engine, &after, PageMessages); err != nil {
 		return Page{}, err
@@ -347,7 +311,9 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 	before.Size = after.Size
 	before.Skipped += after.Skipped
 	before.SkippedEnd = max(before.SkippedEnd, after.SkippedEnd)
-	before.dedupDeliveriesAt(engine, offset)
+	if err := before.resolveReplays(ctx, f, engine, offset); err != nil {
+		return Page{}, err
+	}
 	return before, nil
 }
 
@@ -516,11 +482,15 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 		if len(items) == 0 {
 			return PageRecord{}, false, nil
 		}
+		rec := PageRecord{Offset: start, Chat: items}
 		for i := range items {
+			if rec.key.id == "" {
+				rec.key = chatKey(engine, o, items[i])
+			}
 			items[i].ID = providers.ChatItemID(engine, items[i].ID, start)
 			items[i].Offset = start
 		}
-		return PageRecord{Offset: start, Chat: items}, true, nil
+		return rec, true, nil
 	}
 	if err != nil {
 		return PageRecord{}, false, nil
@@ -535,7 +505,11 @@ func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRec
 			entries[i].NativeID = providers.ChatItemID(engine, entries[i].NativeID, start)
 		}
 	}
-	return PageRecord{Offset: start, Entries: entries, Steps: steps}, true, nil
+	rec := PageRecord{Offset: start, Entries: entries, Steps: steps}
+	if len(entries) > 0 {
+		rec.key = historyKey(engine, o, entries[0])
+	}
+	return rec, true, nil
 }
 
 func (p *Page) skipRecord(end int64) {

@@ -51,43 +51,47 @@ func latestTurn(a model.Agent) (prompt *userTurnView, before model.Agent, answer
 	return splitTurn(a, false)
 }
 
-// An explicit rail selection ends at the next real prompt, including an
-// anonymous or image-only message with no rail position of its own.
+// Filter by the native branch before finding the last contiguous answer.
+// Most turns are already contiguous, so only interleaving needs a copy.
+func ownedBy(entries []model.Entry, prompt *model.Entry) []model.Entry {
+	for len(entries) > 0 && !entries[0].BelongsTo(prompt) {
+		entries = entries[1:]
+	}
+	for i := range entries {
+		if !entries[i].BelongsTo(prompt) {
+			out := slices.Clone(entries[:i])
+			for j := i + 1; j < len(entries); j++ {
+				if entries[j].BelongsTo(prompt) {
+					out = append(out, entries[j])
+				}
+			}
+			return out
+		}
+	}
+	return entries
+}
+
 func splitTurn(a model.Agent, indexed bool) (prompt *userTurnView, before model.Agent, answer []model.Entry, final bool) {
 	entries, steps := a.Entries, a.Steps
-	var turn *model.Entry
-	if n := len(a.UserTurns); n > 0 {
-		turn = &a.UserTurns[n-1]
-	}
-	start := -1
-	for i := len(entries) - 1; i >= 0; i-- {
-		e := &entries[i]
-		if e.Role != "user" {
-			continue
-		}
-		if e.UnindexedPrompt {
-			if indexed {
-				entries, steps = entries[:i], stepsBefore(steps, e.Time)
-				a.Status = model.Unknown
-				continue
-			}
-			turn = e
-		}
-		if turn != nil && e.NativeID == turn.NativeID {
-			start = i + 1
-			break
-		}
+	turn := a.LatestPrompt()
+	if indexed && a.Unindexed != nil && len(a.UserTurns) > 0 {
+		turn = &a.UserTurns[len(a.UserTurns)-1]
+		a.Status, a.Interrupted = model.Unknown, false
 	}
 	if turn != nil {
 		pv := turnView(*turn)
 		prompt = &pv
-		if start < 0 { // the prompt itself left the bounded entry window
-			for start = 0; start < len(entries) && entries[start].Time.Before(turn.Time); start++ {
+		for i, e := range slices.Backward(entries) {
+			if e.Role == "user" && e.NativeID == turn.NativeID && e.Owner == turn.Owner {
+				entries = entries[i+1:]
+				break
 			}
 		}
-		entries = entries[start:]
-		steps = after(steps, turn.Time)
+		if turn.Owner == nil {
+			steps = after(steps, turn)
+		}
 	}
+	entries, steps = ownedBy(entries, turn), ownedBy(steps, turn)
 	end := len(entries) - 1
 	for end >= 0 && (entries[end].Role != "assistant" || entries[end].Commentary) {
 		end--
@@ -98,7 +102,7 @@ func splitTurn(a model.Agent, indexed bool) (prompt *userTurnView, before model.
 	first := end
 	turnID := entries[end].AnswerRecord().TurnID
 	// Records can share a timestamp, so a step at either end also separates.
-	for first > 0 && entries[first-1].Role == "assistant" && !entries[first-1].Commentary && !stepWithin(steps, entries[first-1].Time, entries[first].Time) {
+	for first > 0 && entries[first-1].Role == "assistant" && !entries[first-1].Commentary && !stepWithin(steps, &entries[first-1], &entries[first]) {
 		// A legacy segment without an ID must not bridge two known turns.
 		if record := entries[first-1].AnswerRecord(); record.TurnID != "" {
 			if !providers.CodexCompatibleTurns(record.TurnID, turnID) {
@@ -108,7 +112,7 @@ func splitTurn(a model.Agent, indexed bool) (prompt *userTurnView, before model.
 		}
 		first--
 	}
-	workAfter := len(after(steps, entries[end].Time)) > 0
+	workAfter := len(after(steps, &entries[end])) > 0
 	processEntries := entries[:first:first]
 	for _, entry := range entries[end+1:] {
 		if entry.Commentary {
@@ -119,26 +123,33 @@ func splitTurn(a model.Agent, indexed bool) (prompt *userTurnView, before model.
 	}
 	final = !workAfter && end == len(entries)-1
 	if entries[end].NativeFinalAnswer && a.Status != model.Unknown && a.Status != "" {
-		final = !workAfter && !a.Interrupted && (a.Status == model.Done || a.Status == model.Complete)
+		final = !workAfter && (a.Status == model.Done || a.Status == model.Complete)
 	}
+	final = final && !a.Interrupted && (turn == nil || !turn.Interrupted)
 	// process() places a step before the first entry not earlier than it.
-	ahead := steps[:len(steps)-len(after(steps, entries[first].Time))]
+	ahead := steps[:len(steps)-len(after(steps, &entries[first]))]
 	return prompt, model.Agent{Entries: processEntries, Steps: ahead}, entries[first : end+1], final
 }
 
-// after is the steps later than at; steps are in time order.
-func after(steps []model.Entry, at time.Time) []model.Entry {
-	for i, s := range steps {
-		if s.Time.After(at) {
+func entryBefore(a, b *model.Entry) bool {
+	if a.NativeOrder != 0 && b.NativeOrder != 0 {
+		return a.NativeOrder < b.NativeOrder
+	}
+	return a.Time.Before(b.Time)
+}
+
+func after(steps []model.Entry, at *model.Entry) []model.Entry {
+	for i := range steps {
+		if entryBefore(at, &steps[i]) {
 			return steps[i:]
 		}
 	}
 	return nil
 }
 
-func stepWithin(steps []model.Entry, from, to time.Time) bool {
-	for _, s := range steps {
-		if !s.Time.Before(from) && !s.Time.After(to) {
+func stepWithin(steps []model.Entry, from, to *model.Entry) bool {
+	for i := range steps {
+		if !entryBefore(&steps[i], from) && !entryBefore(to, &steps[i]) {
 			return true
 		}
 	}
@@ -160,20 +171,20 @@ func turnWindow(a model.Agent, k int) bool {
 	return false
 }
 
-// cutBefore is the agent as it stood right before next's prompt record, so
-// latestTurn splits the turn before it the same way it splits the latest
-// one. Entries and user turns are cut by position (two prompts can share an
-// instant); steps carry no record identity and are cut by time. ok is false
-// when next's prompt entry is not in the agent.
+// cutBefore selects the preceding question. Keep later native records so
+// splitTurn can include replies linked back across the next prompt.
 func cutBefore(a model.Agent, next model.Entry) (model.Agent, bool) {
 	i := slices.IndexFunc(a.Entries, func(e model.Entry) bool { return e.Role == "user" && e.NativeID == next.NativeID })
 	j := slices.IndexFunc(a.UserTurns, func(e model.Entry) bool { return e.NativeID == next.NativeID })
 	if i < 0 || j < 0 {
 		return a, false
 	}
-	a.Entries, a.UserTurns, a.Steps = a.Entries[:i], a.UserTurns[:j], stepsBefore(a.Steps, next.Time)
+	if next.Owner == nil {
+		a.Entries, a.Steps = a.Entries[:i], stepsBefore(a.Steps, next.Time)
+	}
+	a.UserTurns, a.Unindexed = a.UserTurns[:j], nil
 	// The snapshot's status belongs to the turn at or after the cut.
-	a.Status = model.Unknown
+	a.Status, a.Interrupted = model.Unknown, false
 	return a, true
 }
 
@@ -189,53 +200,50 @@ func stepsBefore(all []model.Entry, at time.Time) []model.Entry {
 
 // turnSplit is one turn as latestTurn splits it.
 type turnSplit struct {
+	owner  *model.PromptRef
 	prompt *userTurnView
 	before model.Agent
 	answer []model.Entry
 	final  bool
 }
 
-// earlierTurns indexes the turns that have left the run's live windows. One
-// pass over the transcript splits every turn at the next prompt, so stepping
-// back through a long session reads it once (a 20 MB Claude transcript takes
-// about 0.6 s, 108 MB about 3 s). A finished turn does not change; a turn the
-// index lacks (it is newer than the index) builds it again.
+// Index the rail in one pass. A new parser or an update to an older
+// question invalidates the cache. Ordinary appends to the latest do not.
 type earlierTurns struct {
-	mu     sync.Mutex // one build at a time; never held with the run's mu
-	source string
-	turns  map[string]turnSplit // by the user turn's native id
+	mu       sync.Mutex // one build at a time; never held with the run's mu
+	revision int64
+	turns    map[string]turnSplit
 }
 
-func (x *earlierTurns) turn(m model.Manifest, source string, turns []model.Entry, k int) (turnSplit, bool) {
+func (x *earlierTurns) turn(m model.Manifest, lead model.Agent, k int) (turnSplit, bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	id := turns[k].NativeID
-	if t, ok := x.turns[id]; ok && x.source == source {
+	turn := lead.UserTurns[k]
+	if t, ok := x.turns[turn.NativeID]; ok && t.owner == turn.Owner && x.revision == lead.EarlierRevision {
 		return t, true
 	}
-	x.source, x.turns = source, map[string]turnSplit{}
-	prompts := make([]string, len(turns)-1)
-	for i := range prompts {
-		prompts[i] = turns[i+1].NativeID
+	x.revision, x.turns = lead.EarlierRevision, map[string]turnSplit{}
+	prompts := lead.UserTurns
+	if lead.Unindexed == nil {
+		prompts = prompts[:len(prompts)-1] // latest is still changing
 	}
-	providers.LoadTurns(m, prompts, func(i int, a model.Agent) {
-		a, ok := cutBefore(a, turns[i+1])
-		if n := len(a.UserTurns); !ok || n == 0 || a.UserTurns[n-1].NativeID != turns[i].NativeID {
-			return
+	history := providers.LoadAnswerTurns(m, lead.Source, prompts)
+	for _, p := range prompts {
+		a := history[p.NativeID]
+		if a == nil || len(a.UserTurns) == 0 {
+			continue
 		}
-		var t turnSplit
-		t.prompt, t.before, t.answer, t.final = splitTurn(a, true)
-		// Own copies: the split's slices would keep the whole window alive.
-		t.before.Entries, t.before.Steps, t.answer = slices.Clone(t.before.Entries), slices.Clone(t.before.Steps), slices.Clone(t.answer)
-		x.turns[turns[i].NativeID] = t
-	})
-	t, ok := x.turns[id]
+		t := turnSplit{owner: p.Owner}
+		t.prompt, t.before, t.answer, t.final = splitTurn(*a, true)
+		x.turns[p.NativeID] = t
+	}
+	t, ok := x.turns[turn.NativeID]
 	return t, ok
 }
 
 func (x *earlierTurns) drop() {
 	x.mu.Lock()
-	x.source, x.turns = "", nil
+	x.turns = nil
 	x.mu.Unlock()
 }
 
@@ -255,7 +263,7 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 	v := answerView{Process: []processItem{}}
 	var lead model.Agent
 	has := len(e.snap.Agents) > 0
-	var turns []model.Entry // set when the turn has left the live windows
+	var historical bool
 	k := -1
 	m := e.manifest
 	if has {
@@ -273,11 +281,14 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 			return answerView{}, errTurnMissing
 		}
 		v.Turn = k + 1
+		if k >= 0 && k == v.Turns-1 && lead.Unindexed != nil && (pick.Prompt != "" || pick.N > 0) {
+			historical = !turnWindow(lead, k)
+		}
 		if k >= 0 && k < v.Turns-1 {
 			if cut, ok := cutBefore(lead, lead.UserTurns[k+1]); ok && turnWindow(lead, k) {
 				lead = cut
 			} else {
-				turns = lead.UserTurns
+				historical = true
 			}
 		}
 	} else if pick.Prompt != "" || pick.N > 0 {
@@ -285,14 +296,14 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 		return answerView{}, errTurnMissing
 	}
 	var split turnSplit
-	if has && turns == nil {
+	if has && !historical {
 		split.prompt, split.before, split.answer, split.final = splitTurn(lead, pick.Prompt != "" || pick.N > 0)
 		v.Process = process(split.before, "")
 	}
 	e.mu.Unlock()
-	if turns != nil {
+	if historical {
 		var ok bool
-		if split, ok = e.earlier.turn(m, lead.Source, turns, k); !ok {
+		if split, ok = e.earlier.turn(m, lead, k); !ok {
 			return answerView{}, errAnswerGone
 		}
 		v.Process = process(split.before, "")
@@ -313,7 +324,7 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 		return answerView{}, err
 	}
 	if !ok {
-		if turns != nil {
+		if historical {
 			e.earlier.drop() // the transcript was rewritten: index it again
 		}
 		return answerView{}, errAnswerGone

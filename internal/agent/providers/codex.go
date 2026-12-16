@@ -55,6 +55,7 @@ type codexCollector struct {
 	readContext context.Context
 	readSource  func(context.Context, *os.File) io.Reader
 	mark        func() // LoadTurns' hook on the root thread's file
+	index       *promptIndex
 	agents      map[string]*model.Agent
 	order       []string
 	tasks       map[string]*model.Task
@@ -81,8 +82,8 @@ type codexCollector struct {
 	// returned ("Script running with cell ID N"), so `wait {cell_id}` can say
 	// which command it waits for. execActs keeps the latest exec calls'
 	// activity by call id, cells the running cells' activity by cell id.
-	execActs     *recentMap
-	cells        *recentMap
+	execActs     *recentMap[string]
+	cells        *recentMap[string]
 	rootDir      string
 	rootDirMod   time.Time
 	rootDirFiles []string
@@ -119,16 +120,19 @@ func (c *codexCollector) checkCutoff(f *codexFile, at time.Time) error {
 const codexMissingScanTTL = 5 * time.Second
 
 // recentMap is a map keeping only its newest recentKeep keys.
-type recentMap struct {
-	m     map[string]string
+type recentMap[T any] struct {
+	m     map[string]T
 	order []string
 }
 
 const recentKeep = 256
 
-func newRecentMap() *recentMap { return &recentMap{m: map[string]string{}} }
+func newRecentMap() *recentMap[string] { return &recentMap[string]{m: map[string]string{}} }
 
-func (r *recentMap) put(k, v string) {
+func (r *recentMap[T]) put(k string, v T) {
+	if r.m == nil {
+		r.m = make(map[string]T)
+	}
 	if _, ok := r.m[k]; !ok {
 		r.order = append(r.order, k)
 		if len(r.order) > recentKeep {
@@ -139,10 +143,10 @@ func (r *recentMap) put(k, v string) {
 	r.m[k] = v
 }
 
-func (r *recentMap) get(k string) (string, bool) { v, ok := r.m[k]; return v, ok }
+func (r *recentMap[T]) get(k string) (T, bool) { v, ok := r.m[k]; return v, ok }
 
-func (r *recentMap) clone() *recentMap {
-	n := &recentMap{m: make(map[string]string, len(r.m)), order: slices.Clone(r.order)}
+func (r *recentMap[T]) clone() *recentMap[T] {
+	n := &recentMap[T]{m: make(map[string]T, len(r.m)), order: slices.Clone(r.order)}
 	for k, v := range r.m {
 		n.m[k] = v
 	}
@@ -167,6 +171,8 @@ func (c *codexCollector) cellWait(cell string) string {
 // codexFile is one thread transcript's read position and parse state, so a
 // later poll continues after the records already applied.
 type codexFile struct {
+	owners        promptOwners
+	promptTurn    string
 	jsonl         jsonlFile
 	seen          map[string]bool
 	startOrdinal  float64
@@ -482,7 +488,13 @@ func (c *codexCollector) startTurn(f *codexFile, a *model.Agent, turn, parent st
 // A completion or abort for another turn must not close the current
 // question, clear the answer context or interrupt a pending message pair.
 func (c *codexCollector) endTurn(f *codexFile, a *model.Agent, kind, turn string, at time.Time, failure object) {
-	if !CodexCompatibleTurns(f.answerTurn, turn) {
+	owner := f.identifyTurn(firstNonEmpty(turn, f.answerTurn))
+	if kind == "turn_aborted" {
+		f.owners.interrupt(a, owner, f.jsonl.offset)
+	}
+	// A native task can run without a new user message. Its matching end
+	// still closes the task, even when its output has no prompt to claim.
+	if !CodexCompatibleTurns(f.answerTurn, turn) || f.answerTurn == "" && owner != f.owners.current {
 		return
 	}
 	c.flushAnswer(f, a)
@@ -501,6 +513,7 @@ func (c *codexCollector) endTurn(f *codexFile, a *model.Agent, kind, turn string
 			applyFailure(a, classifyCodexError(failure["codex_error_info"], message, at))
 		}
 		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: message})
+		f.owners.bind(a, &f.jsonl, owner)
 	} else {
 		model.SetAgentStatus(a, model.Done, at)
 		if aborted && !at.Before(a.StatusAt) {
@@ -984,6 +997,7 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 		}
 		c = newCodexRun(m, s.Agents[0], b)
 		c.mark = state.mark(func() *model.Agent { return c.agents[c.rootID] })
+		c.index = &promptIndex{history: state.history}
 	}
 	c.before = state.exitCutoff
 	read := func() ([]string, bool, error) {
@@ -1000,6 +1014,7 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 		c = newCodexRun(m, s.Agents[0], b)
 		c.before = state.exitCutoff
 		c.mark = state.mark(func() *model.Agent { return c.agents[c.rootID] })
+		c.index = &promptIndex{history: state.history}
 		warnings, observed, _ = read()
 	}
 	c.title = s.Title
@@ -1708,6 +1723,12 @@ type CodexUserMessage struct {
 	replies  []codexQuestionReply
 }
 
+// IsPrompt includes image-only turns and excludes injected context and
+// standalone replies to an async question.
+func (m CodexUserMessage) IsPrompt() bool {
+	return m.Text != "" || m.hasImage
+}
+
 func codexUserBlocks(n int, blockType, blockText func(int) string) CodexUserMessage {
 	var m CodexUserMessage
 	var hasImage, injected bool
@@ -1763,15 +1784,15 @@ func CodexUserContent(value any) CodexUserMessage {
 		func(i int) string { return str(obj(content[i])["text"]) })
 }
 
-func (c *codexCollector) applyUserMessage(f *codexFile, a *model.Agent, messageID string, at time.Time, m CodexUserMessage) {
-	prompt := m.Text != "" || m.hasImage
+func (c *codexCollector) applyUserMessage(f *codexFile, a *model.Agent, messageID, turn string, at time.Time, m CodexUserMessage) {
+	prompt := m.IsPrompt()
 	if !prompt && len(m.replies) == 0 {
 		return
 	}
 	if prompt {
 		c.flushAnswer(f, a)
 	}
-	if f.replayed(messageID) {
+	if f.replayed("user", messageID) {
 		return
 	}
 	for _, reply := range m.replies {
@@ -1794,6 +1815,12 @@ func (c *codexCollector) applyUserMessage(f *codexFile, a *model.Agent, messageI
 		entry.Text = "[图片]"
 	}
 	a.Entries = model.AddEntry(a.Entries, entry)
+	if f.jsonl.offset > 0 {
+		f.promptTurn = firstNonEmpty(turn, f.answerTurn)
+		f.owners.start(a, entry)
+		f.owners.link(f.promptTurn, f.owners.current)
+		f.owners.bind(a, &f.jsonl, f.owners.current)
+	}
 	if a.ID == c.rootID && a.Task == "" {
 		a.Task = promptTitle(m.Raw)
 	}
@@ -1804,14 +1831,17 @@ func (c *codexCollector) applyUserMessage(f *codexFile, a *model.Agent, messageI
 	}
 }
 
-func (f *codexFile) replayed(id string) bool {
+// Progress and the answer can share a native ID. Each owns its own
+// replay decision, so only the answer supplies the record used for copy.
+func (f *codexFile) replayed(kind, id string) bool {
 	if id == "" {
 		return false
 	}
-	if f.seen[id] {
+	key := kind + "\x00" + id
+	if f.seen[key] {
 		return true
 	}
-	f.seen[id] = true
+	f.seen[key] = true
 	return false
 }
 
@@ -1823,6 +1853,23 @@ type CodexAnswer struct {
 	hash                     string
 }
 
+func codexAnswer(source, id, turn, phase, text string) CodexAnswer {
+	switch phase {
+	case "", "final_answer", "final":
+		return CodexAnswer{Source: source, ID: id, TurnID: turn, Text: text}
+	}
+	return CodexAnswer{}
+}
+
+// Compact keeps full-text equality available without retaining an unclipped
+// transcript body in a page or in every file matched by a search.
+func (a CodexAnswer) Compact() CodexAnswer {
+	if len(a.Text) > sha256.Size {
+		a.hash, a.Text = answerTextHash(a.Text), ""
+	}
+	return a
+}
+
 func (a CodexAnswer) PairsWith(b CodexAnswer) bool {
 	if a.Source == "" || b.Source == "" || a.Source == b.Source {
 		return false
@@ -1830,8 +1877,16 @@ func (a CodexAnswer) PairsWith(b CodexAnswer) bool {
 	if a.ID != "" && b.ID != "" && a.ID != b.ID {
 		return false
 	}
-	return (a.ID != "" || b.ID != "") && CodexCompatibleTurns(a.TurnID, b.TurnID) &&
-		matchesAnswerText(a.Text, a.hash, b.Text)
+	if a.ID == "" && b.ID == "" || !CodexCompatibleTurns(a.TurnID, b.TurnID) {
+		return false
+	}
+	if b.hash != "" {
+		if a.hash != "" {
+			return a.hash == b.hash
+		}
+		return matchesAnswerText(b.Text, b.hash, a.Text)
+	}
+	return matchesAnswerText(a.Text, a.hash, b.Text)
 }
 
 // CodexCompatibleTurns rejects conflicting native contexts. Older messages
@@ -1893,7 +1948,7 @@ func (c *codexCollector) agentSnapshot(id string, f *codexFile) model.Agent {
 	if f != nil && f.pendingAnswer.anonymous != nil {
 		p := f.pendingAnswer
 		a.Entries = model.AddEntry(a.Entries, *p.anonymous)
-		if p.final {
+		if p.final && p.anonymous.Owner == f.owners.current {
 			c.showAnswerFinal(f, &a, p.anonymous.Time)
 		}
 	}
@@ -1917,7 +1972,12 @@ func (c *codexCollector) flushAnswer(f *codexFile, a *model.Agent) {
 	f.pendingAnswer = codexPendingAnswer{}
 	if prev.anonymous != nil {
 		a.Entries = model.AddEntry(a.Entries, *prev.anonymous)
-		if prev.final {
+		if x := f.owners.index; x != nil && prev.anonymous.Owner != nil {
+			if h := x.history[prev.anonymous.Owner.ID]; h != nil {
+				h.RetainTurn([]model.Entry{*prev.anonymous}, nil)
+			}
+		}
+		if prev.final && prev.anonymous.Owner == f.owners.current {
 			c.commitAnswerFinal(f, a, prev.anonymous.Time)
 		}
 	}
@@ -1938,19 +1998,31 @@ func (c *codexCollector) commitAnswerFinal(f *codexFile, a *model.Agent, at time
 	delete(c.answered, a.ID)
 }
 
+func visibleCodexText(text string) bool {
+	return strings.TrimSpace(model.Clean(text)) != ""
+}
+
 func (c *codexCollector) applyAgentMessage(f *codexFile, a *model.Agent, entry model.Entry, phase, turn, source string) {
 	// Encrypted or empty representations cannot own a replay ID or be
 	// promoted when a visible final arrives with the same ID.
-	if strings.TrimSpace(model.Clean(entry.Text)) == "" {
+	if !visibleCodexText(entry.Text) {
 		return
 	}
 	entry.Commentary = phase == "commentary"
 	final := entry.Role == "assistant" && (phase == "final_answer" || phase == "final")
-	replay := f.replayed(entry.NativeID)
+	kind := entry.Role
+	if entry.Commentary {
+		kind = "commentary"
+	}
+	replay := f.replayed(kind, entry.NativeID)
 	turn = firstNonEmpty(turn, f.answerTurn)
+	owner := f.owner(turn)
+	if f.jsonl.offset > 0 {
+		defer f.owners.bind(a, &f.jsonl, owner)
+	}
 	var msg CodexAnswer
-	if f.jsonl.offset > 0 && entry.Role == "assistant" && (phase == "" || final) {
-		msg = CodexAnswer{Source: source, ID: entry.NativeID, TurnID: turn, Text: entry.Text}
+	if f.jsonl.offset > 0 && entry.Role == "assistant" {
+		msg = codexAnswer(source, entry.NativeID, turn, phase, entry.Text)
 	}
 	if prev := f.pendingAnswer; prev.PairsWith(msg) {
 		// Use the named record's identity and replay decision. Either side
@@ -1968,7 +2040,14 @@ func (c *codexCollector) applyAgentMessage(f *codexFile, a *model.Agent, entry m
 			}
 			if final && !prev.final {
 				last.NativeFinalAnswer = true
-				c.commitAnswerFinal(f, a, entry.Time)
+				if owner == f.owners.current {
+					c.commitAnswerFinal(f, a, entry.Time)
+				}
+			}
+			if x := f.owners.index; x != nil && last.Owner != nil {
+				if h := x.history[last.Owner.ID]; h != nil {
+					h.Entries[len(h.Entries)-1] = *last
+				}
 			}
 			return
 		}
@@ -1985,11 +2064,12 @@ func (c *codexCollector) applyAgentMessage(f *codexFile, a *model.Agent, entry m
 	var added *model.Entry
 	if entry.NativeID == "" && msg.Source != "" {
 		added = &model.AddEntry(nil, entry)[0]
+		added.Owner, added.NativeOrder = owner, f.owners.order+1
 		f.pendingAnswer.anonymous = added
 	} else {
 		a.Entries = model.AddEntry(a.Entries, entry)
 		added = &a.Entries[len(a.Entries)-1]
-		if final {
+		if final && owner == f.owners.current {
 			c.commitAnswerFinal(f, a, entry.Time)
 		}
 	}
@@ -2222,6 +2302,7 @@ func (c *codexCollector) parse(path, id string) error {
 		}
 		if id == c.rootID {
 			f.jsonl.mark = c.mark
+			f.owners.index = c.index
 		}
 		c.files[id] = f
 	}
@@ -2328,6 +2409,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			}
 			if tc.TurnID != "" {
 				f.answerTurn = tc.TurnID
+				f.identifyTurn(tc.TurnID)
 			}
 			f.spend.setModel(&a.Usage, tc.name())
 			collabEffort := ""
@@ -2468,10 +2550,14 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 		case "custom_tool_call":
 			var tc struct {
 				CallID string `json:"call_id"`
+				TurnID string `json:"turn_id"`
 				Input  string `json:"input"`
 			}
 			if err := json.Unmarshal(pb, &tc); err != nil {
 				return err
+			}
+			if f.jsonl.offset > 0 {
+				defer f.owners.bind(a, &f.jsonl, f.owner(firstNonEmpty(tc.TurnID, f.answerTurn)))
 			}
 			act := codexExecActivity(tc.Input)
 			a.Act(act, at)
@@ -2517,10 +2603,14 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			var fc struct {
 				Name      string `json:"name"`
 				CallID    string `json:"call_id"`
+				TurnID    string `json:"turn_id"`
 				Arguments string `json:"arguments"`
 			}
 			if err := json.Unmarshal(pb, &fc); err != nil {
 				return err
+			}
+			if f.jsonl.offset > 0 {
+				defer f.owners.bind(a, &f.jsonl, f.owner(firstNonEmpty(fc.TurnID, f.answerTurn)))
 			}
 			name := fc.Name
 			callID := fc.CallID
@@ -2639,7 +2729,7 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				role = msg.Author + " → " + msg.Recipient
 			}
 			if role == "user" {
-				c.applyUserMessage(f, a, msg.ID, at, CodexUserChunks(msg.Content))
+				c.applyUserMessage(f, a, msg.ID, msg.TurnID, at, CodexUserChunks(msg.Content))
 			} else {
 				c.applyAgentMessage(f, a, model.Entry{Time: at, Role: role, Text: BlockText(msg.Content), NativeID: msg.ID}, msg.Phase, msg.TurnID, env.Type)
 			}
@@ -3053,6 +3143,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 	// model after task_complete must leave the session's done state untouched.
 	if kind == "turn_context" && str(p["turn_id"]) != "" {
 		f.answerTurn = str(p["turn_id"])
+		f.identifyTurn(f.answerTurn)
 	}
 	if kind == "turn_context" || kind == "event_msg" && str(p["type"]) == "thread_settings_applied" {
 		return
@@ -3111,6 +3202,9 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			return
 		}
 		c.answerBoundary(f, a, str(p["type"]))
+		if f.jsonl.offset > 0 && isCodexSearchToolCall(str(p["type"])) {
+			defer f.owners.bind(a, &f.jsonl, f.owner(firstNonEmpty(str(p["turn_id"]), f.answerTurn)))
+		}
 		switch str(p["type"]) {
 		case "custom_tool_call":
 			act := codexExecActivity(str(p["input"]))
@@ -3236,7 +3330,7 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				role = str(p["author"]) + " → " + str(p["recipient"])
 			}
 			if role == "user" {
-				c.applyUserMessage(f, a, messageID, at, CodexUserContent(p["content"]))
+				c.applyUserMessage(f, a, messageID, str(p["turn_id"]), at, CodexUserContent(p["content"]))
 			} else {
 				c.applyAgentMessage(f, a, model.Entry{Time: at, Role: role, Text: MessageText(p["content"]), NativeID: messageID}, str(p["phase"]), str(p["turn_id"]), kind)
 			}

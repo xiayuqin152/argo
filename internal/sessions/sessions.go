@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	// v11 could count a CRLF Persona relay as the owner's first prompt.
+	// v11 could count Persona relays or replays as owner prompts.
 	// Rebuild the derived index from the unmodified native transcripts.
 	cacheVersion    = 12
 	minCacheVersion = 12
@@ -1134,7 +1134,15 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		if st.Offset == 0 {
 			hr = &headHashReader{}
 		}
+		// Prompt IDs are absent after a restart or a scan too large to
+		// cache. Rebuild them only when another prompt can change the count.
+		needIDs := engine == "codex" && st.Messages > 0 && st.seenPrompts == nil
+		var replayErr error
 		offset, err := consumeFileHead(ctx, f, st.Offset, hr, func(line []byte) {
+			if needIDs && navRecordWanted("codex", "user", line) {
+				st.seenPrompts, replayErr = priorCodexPrompts(ctx, f, startOffset)
+				needIDs = false
+			}
 			recType := parseLine(engine, st, line)
 			lastType = recType
 			if engine == "claude" && isClaudeTitleType(recType) {
@@ -1148,6 +1156,12 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		})
 		if err != nil {
 			return prev, false, readFailure(path, err)
+		}
+		if replayErr != nil {
+			return prev, false, readFailure(path, replayErr)
+		}
+		if engine == "codex" && st.seenPrompts != nil && len(st.seenPrompts.seen) > maxSeenPrompts {
+			st.seenPrompts = nil
 		}
 		if hr != nil {
 			st.Head = hashBytes(hr.buf[:hr.n])
@@ -1173,6 +1187,16 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 	}
 	st.TranscriptStamp = stamp
 	return st, true, nil
+}
+
+func priorCodexPrompts(ctx context.Context, f *os.File, end int64) (*promptSet, error) {
+	var prior fileState
+	want := func(line []byte) bool { return navRecordWanted("codex", "user", line) }
+	err := walkReplay(ctx, f, max(0, end-maxRecord), end, maxRecord, want, func(_, _ int64, line []byte) (bool, error) {
+		parseLine("codex", &prior, line)
+		return true, nil
+	})
+	return prior.seenPrompts, err
 }
 
 func defaultRecordReader(f *os.File) io.Reader { return f }
@@ -1781,6 +1805,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 	case "response_item":
 		var p struct {
 			Type    string         `json:"type"`
+			ID      string         `json:"id"`
 			Role    string         `json:"role"`
 			Content sessionRawJSON `json:"content"`
 		}
@@ -1821,7 +1846,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		if p.Role != "user" {
 			return true
 		}
-		noteCodexPrompt(st, codexUserMessageWire(isStr, strVal, blocks))
+		noteCodexPrompt(st, p.ID, codexUserMessageWire(isStr, strVal, blocks))
 		return true
 
 	case "event_msg":
@@ -2065,7 +2090,7 @@ func noteClaudeSessionPrompt(st *fileState, o map[string]any) bool {
 	return true
 }
 
-func noteCodexPrompt(st *fileState, m providers.CodexUserMessage) {
+func noteCodexPrompt(st *fileState, id string, m providers.CodexUserMessage) {
 	// Native blocks were classified before joining. Reapplying the generic
 	// harness filter would hide quoted or incomplete question envelopes.
 	if strings.HasPrefix(strings.TrimSpace(m.Raw), "Caveat:") {
@@ -2074,6 +2099,17 @@ func noteCodexPrompt(st *fileState, m providers.CodexUserMessage) {
 	text := model.OneLineBounded(stripLeadingPastedTags(m.Text), firstPromptLimit)
 	if text == "" {
 		return
+	}
+	// Keep all IDs during this scan. The published index retains at most
+	// maxSeenPrompts, and never stores these IDs on disk.
+	if id != "" {
+		if st.seenPrompts == nil {
+			st.seenPrompts = &promptSet{seen: map[string]bool{}}
+		}
+		if st.seenPrompts.seen[id] {
+			return
+		}
+		st.seenPrompts.seen[id] = true
 	}
 	st.Messages++
 	st.RecentPrompt = text
@@ -2119,7 +2155,7 @@ func parseCodex(st *fileState, o map[string]any) {
 		if str(p["role"]) != "user" {
 			return
 		}
-		noteCodexPrompt(st, providers.CodexUserContent(p["content"]))
+		noteCodexPrompt(st, str(p["id"]), providers.CodexUserContent(p["content"]))
 	case "event_msg":
 		if str(p["type"]) == "task_started" {
 			// A TUI turn: codex resume writes no new session_meta, only

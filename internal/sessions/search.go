@@ -136,7 +136,8 @@ type searchTarget struct {
 	session   Session
 	assistant []SearchMatch
 	user      []SearchMatch
-	seen      map[string]bool
+	seen      map[messageKey]bool
+	pairs     *codexPairs
 	// found marks the query terms seen in this session's messages; it is
 	// listed only once every term was found (S4: words are ANDed per session).
 	found []bool
@@ -144,6 +145,37 @@ type searchTarget struct {
 	// session already had its snippets from user prompts.
 	lookahead      int
 	identitiesOnly bool
+}
+
+func (t *searchTarget) replay(ctx context.Context, m providers.SearchMessage, offset, end int64) (bool, error) {
+	key := searchKey(m)
+	if key.id == "" && m.Answer.Source != "" && !t.identitiesOnly && len(t.assistant) < maxSearchMatches {
+		// rg may have skipped context records. Resolve the native ID before
+		// adding the snippet, even when the named half follows this hit.
+		f, err := os.Open(t.session.Transcript)
+		if err != nil {
+			return false, err
+		}
+		defer f.Close()
+		if t.pairs == nil {
+			t.pairs = &codexPairs{}
+		}
+		err = t.pairs.scan(ctx, f, false, max(0, offset-providers.NativeTurnBytes), end, end+providers.NativeTurnBytes, maxSearchLine, func(at int64, k messageKey) {
+			if at == offset {
+				key = k
+			}
+		})
+		t.pairs.prev = t.pairs.prev.Compact()
+		if err != nil {
+			return false, err
+		}
+	}
+	if key.id == "" {
+		return false, nil
+	}
+	seen := t.seen[key]
+	t.seen[key] = true
+	return seen, nil
 }
 
 // done reports that the session's snippets are final: three Agent answers,
@@ -271,7 +303,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if _, dup := targets[s.Transcript]; dup {
 			continue
 		}
-		targets[s.Transcript] = &searchTarget{session: s, seen: map[string]bool{}, found: make([]bool, len(q.terms)), identitiesOnly: opt.IdentitiesOnly}
+		targets[s.Transcript] = &searchTarget{session: s, seen: map[messageKey]bool{}, found: make([]bool, len(q.terms)), identitiesOnly: opt.IdentitiesOnly}
 		paths = append(paths, s.Transcript)
 	}
 	if len(paths) == 0 {
@@ -294,7 +326,11 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 	base = append(base, "--")
 	var headBuf [4096]byte
 	var lineBuf []byte
+	var replayErr error
 	handle := func(ev rgEvent) {
+		if replayErr != nil {
+			return
+		}
 		target := targets[ev.Data.Path.Text]
 		if target == nil || target.done() {
 			return
@@ -324,11 +360,13 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if !ok {
 			return
 		}
-		if message.ID != "" {
-			if target.seen[message.ID] {
-				return
-			}
-			target.seen[message.ID] = true
+		replayed, err := target.replay(ctx, message, ev.Data.AbsoluteOffset, ev.Data.AbsoluteOffset+int64(len(line)))
+		if err != nil {
+			replayErr = err
+			return
+		}
+		if replayed {
+			return
 		}
 		for i, term := range q.terms {
 			if !target.found[i] && term.MatchString(message.Text) {
@@ -338,7 +376,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if opt.IdentitiesOnly {
 			return
 		}
-		if message.Role != "assistant" && len(target.user) >= maxSearchMatches {
+		if len(target.assistant) >= maxSearchMatches || message.Role != "assistant" && len(target.user) >= maxSearchMatches {
 			return
 		}
 		snippet, ranges := searchSnippet(message.Text, q.any, q.maxLiteralRunes)
@@ -381,6 +419,9 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 			break
 		}
 		batchAllDone := func() bool {
+			if replayErr != nil {
+				return true
+			}
 			for _, p := range batch {
 				if t := targets[p]; t != nil && !t.done() {
 					return false
@@ -449,6 +490,9 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 			}
 			return result, &rgError{err: waitErr, stderr: strings.TrimSpace(stderr)}
 		}
+	}
+	if replayErr != nil && ctx.Err() == nil {
+		return result, replayErr
 	}
 	if ctx.Err() != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

@@ -481,9 +481,8 @@ func (l liveRuns) owner(sess sessions.Session) (liveOwner, bool) {
 }
 
 // markLiveMatches names the live run of each session and, when the run
-// reads that very transcript, the user turn each match belongs to: the
-// latest prompt not after the message. A match older than the run's turn
-// list (100 turns) keeps no prompt; the page opens the session page there.
+// reads that very transcript, uses the same ownership as /answer. Matches
+// without a rail target keep their original transcript offset.
 func (s *Server) markLiveMatches(result *sessions.SearchResult, owners map[string]liveOwner) {
 	for i := range result.Sessions {
 		ss := &result.Sessions[i]
@@ -496,21 +495,13 @@ func (s *Server) markLiveMatches(result *sessions.SearchResult, owners map[strin
 		if err != nil {
 			continue
 		}
-		var turns []model.Entry
-		if len(e.snap.Agents) > 0 && sameFile(e.snap.Agents[0].Source, o.transcript) {
-			turns = slices.Clone(e.snap.Agents[0].UserTurns)
-		}
+		loader := e.loader
+		bound := len(e.snap.Agents) > 0 && sameFile(e.snap.Agents[0].Source, o.transcript)
 		e.mu.Unlock()
-		for j := range ss.Matches {
-			m := &ss.Matches[j]
-			if m.At.IsZero() {
-				continue
-			}
-			for k := len(turns) - 1; k >= 0; k-- {
-				if !turns[k].Time.After(m.At) {
-					m.Prompt = turns[k].NativeID
-					break
-				}
+		if bound && loader != nil {
+			for j := range ss.Matches {
+				m := &ss.Matches[j]
+				m.Prompt = loader.PromptAt(m.Offset)
 			}
 		}
 	}

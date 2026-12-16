@@ -186,10 +186,31 @@ type personaDelivery struct {
 // views a stable, bounded ID without exposing the peer's routing identifier.
 func (d personaDelivery) displayID(o object) string {
 	if d.relay && d.msgID != "" {
-		digest := sha256.Sum256([]byte(d.msgID))
-		return "persona-relay-" + hex.EncodeToString(digest[:])
+		return "persona-relay-" + peerDeliveryID(d.msgID)
 	}
 	return firstNonEmpty(claudePromptID(o), str(nested(o, "message", "id")))
+}
+
+func peerDeliveryID(id string) string {
+	if id == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(digest[:])
+}
+
+// ClaudePeerDeliveryID identifies both copies of a projected peer prompt
+// without changing either native UUID (used to seek and resolve replies).
+func ClaudePeerDeliveryID(record map[string]any) string {
+	o := obj(record)
+	if str(o["type"]) == "attachment" {
+		o = obj(o["attachment"])
+	}
+	origin := obj(o["origin"])
+	if str(origin["kind"]) != "peer" {
+		return ""
+	}
+	return peerDeliveryID(str(origin["msg_id"]))
 }
 
 func (d personaDelivery) owner() (text string, stop, ok bool) {
