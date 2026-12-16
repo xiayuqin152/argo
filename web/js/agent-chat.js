@@ -580,7 +580,7 @@ export class AgentChat {
       else this.sendImmediate();
     } }, '插话');
     this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('arrowUp'));
-    this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
+    this.composer = h('div.chat-composer', { tabindex: '-1' }, this.attachmentList, this.draftWarning, this.input,
       h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.access,
         this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
@@ -1165,6 +1165,7 @@ export class AgentChat {
   }
   updateComposer() {
     const ready = this.isComposerReady();
+    if (ready && this.composer && document.activeElement === this.composer) this.focus();
     const sendDisabled = !ready || !!this.uploading || !!this.composerReplying || (!this.input.value.trim() && !this.attachments.length);
     const attachDisabled = !ready || !!this.uploading;
     const attachBusy = String(!!this.uploading);
@@ -1666,7 +1667,16 @@ export class AgentChat {
       }
     }
   }
-  focus() { this.p.markSeen(); this.input.focus({ preventScroll: true }); this.restoreDraftCaret(); }
+  focus() {
+    this.p.markSeen();
+    // A new run can be visible before its identity is ready. Keep keyboard
+    // ownership on the composer only until the user focuses something else.
+    if (this.input.disabled) this.composer.focus({ preventScroll: true });
+    else {
+      this.input.focus({ preventScroll: true });
+      this.restoreDraftCaret();
+    }
+  }
   // A control can lose focus when it is disabled or hidden. Keep its keyboard
   // handoff only until another element or window takes focus, even if that
   // element later blurs back to the body while the request is pending.

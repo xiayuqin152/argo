@@ -1538,10 +1538,6 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .start-actions .btn.start-link { display: flex; border: 0; background: none; box-shadow: none; border-radius: 12px; font-weight: 450; font-size: var(--fs-md); color: var(--muted-foreground); max-width: 100%; gap: 8px; padding: 0 10px; }
 .start-actions .btn.start-link:hover { background: var(--secondary); color: var(--foreground); }
 .start-actions .reopen-closed { text-overflow: ellipsis; overflow: hidden; }
-.dialog.start-dialog { width: min(94vw, 666px); border-radius: 23px; }
-.start-dialog > header { padding: 17px 18px 0 24px; }
-.start-dialog > .body { padding: 9px 22px 22px; }
-.start-dialog > footer { display: none; }
 @container start (max-width: 520px) {
   .start-sail { position: static; height: clamp(68px, 22cqi, 118px); width: 100%; margin: 0 0 16px; }
   .session-start:has(.start-sail) .start-location { max-width: none; }

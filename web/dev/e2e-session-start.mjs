@@ -321,6 +321,13 @@ try {
         return Promise.resolve(Response.json({...page,items}));
       }
       if (!p.pathname.endsWith('/chat')) return send(url, init);
+      const id = p.pathname.split('/').at(-2);
+      if (id !== pane.id) {
+        const run = __loom.term.paneOf(id)?.agent?.run;
+        if (!run || window.waitForRecord) return send(url, init);
+        return Promise.resolve(Response.json({ alive: true, engine: 'codex', run, identity: { engine:'codex', run, session:id },
+          source:id, start:0, end:0, items:[] }));
+      }
       const cursor = p.searchParams.get('after');
       return Promise.resolve(Response.json(cursor != null ? {...page, items:page.items.filter(it => it.offset >= +cursor)} : page));
     };
@@ -980,21 +987,75 @@ try {
   })()`);
   await theme('dark');
   await size(1440, 900);
-  await ev(`document.querySelector('.ws-card[data-active=true] .ws-compose').click()`);
-  await until(`document.activeElement?.matches('.start-dialog .start-input')`, '已有会话时显示同一编辑器');
+  const newDraft = `document.activeElement?.matches('.start-page .start-input')`;
+  const settled = () => ev(`document.fonts.ready.then(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))`);
+  await settled();
+  await ev(`(() => {
+    const c = testPane.chat;
+    c.cancelLayoutPin();
+    c.scroller.scrollTop = Math.floor((c.scroller.scrollHeight - c.scroller.clientHeight) / 4);
+  })()`);
+  await settled();
+  await ev(`window.originTab = document.querySelector('.tab[aria-selected=true]').dataset.tab;
+    window.originSize = __loom.app.terms.size;
+    window.oldScroll = testPane.chat.scroller.scrollTop; window.oldPlace = testPane.chat.captureScrollState();
+    document.querySelector('.ws-card[data-active=true] .ws-compose').click()`);
+  await until(newDraft, '已有会话时显示同一编辑器');
+  ok(await ev(`(() => {
+    const page = document.querySelector('.start-page'), panel = page.closest('.ctx-space');
+    const sail = page.querySelector('.start-sail');
+    return !page.closest('.dialog') && sail.checkVisibility()
+      && getComputedStyle(sail).backgroundImage.includes('argo-horizon.svg')
+      && ['width','height','top','left'].every(key => Math.abs(page.getBoundingClientRect()[key] - panel.getBoundingClientRect()[key]) < 1)
+      && !testPane.el.checkVisibility() && !!document.querySelector('.session-draft[aria-selected=true]');
+  })()`), '新会话铺满会话区并显示帆船，原会话仍在后台');
+  await ev(`window.oldInput = document.activeElement;
+    document.querySelector('.start-page .start-cli').focus(); window.loom.command('newSession'); 0`);
+  ok(await ev(`oldInput === document.activeElement && document.querySelectorAll('.session-draft').length === 1
+    && __loom.app.terms.size === originSize && sent.length === 1`), '重复新建聚焦同一张草稿，发送前不创建终端');
+  const cancelDraft = (ime) => ev(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+    { key:'Escape', code:'Escape', bubbles:true, cancelable:true, isComposing:${ime} })); 0`);
+  await cancelDraft(true);
+  ok(await ev(newDraft), 'Esc 先退出中文输入法，不关闭草稿');
+  await cancelDraft(false);
+  await until(`!document.querySelector('.session-draft') && testPane.el.checkVisibility()`, 'Esc 回到原会话');
+  await settled();
+  ok(await ev(`document.querySelector('.tab[aria-selected=true]').dataset.tab === originTab
+    && !oldPlace.stuck && Math.abs(testPane.chat.scroller.scrollTop - oldScroll) < 2 && __loom.app.terms.size === originSize`), '草稿关闭后原会话选择与阅读位置保持不变');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '快捷键进入当前目录的新会话');
   await page.send('Input.insertText', { text: '列出这周还没有处理的回归问题' });
   await shot('start-over-chat');
+  await size(745, 630);
+  await settled();
+  ok(await ev(`(() => {
+    const panel = document.querySelector('.start-page'), box = panel.querySelector('.session-start');
+    return box.clientWidth < 520 && panel.scrollWidth <= panel.clientWidth && box.scrollWidth <= box.clientWidth
+      && box.querySelector('.start-sail').getBoundingClientRect().bottom < box.querySelector('h2').getBoundingClientRect().top;
+  })()`), '窄窗帆船移到标题上方，输入框不溢出');
+  await shot('start-over-chat-narrow');
+  await size(1440, 900);
+  await ev(`document.querySelector('.tab[data-tab="' + CSS.escape(originTab) + '"]').click(); 0`);
+  await until(`!document.querySelector('.session-draft') && testPane.el.checkVisibility()`, '点旧标签退出新会话');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '切回草稿页');
+  ok(await ev(`document.activeElement.value === '列出这周还没有处理的回归问题' && window.loom.command('closeTab')
+    && !document.querySelector('.start-page') && __loom.app.terms.size === originSize && testPane.el.checkVisibility()`),
+    '切回保留文字，用关闭窗格快捷键只关闭草稿');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '重新打开草稿页');
   await ev(`screenshot(document.activeElement); 0`);
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-active=true] .ws-compose').click(); 0`);
-  await until(`document.activeElement?.matches('.start-dialog .start-input')`, '返回当前工作区草稿');
-  ok(await ev(`document.activeElement?.value === '列出这周还没有处理的回归问题' && document.querySelectorAll('.start-dialog .start-image').length === 1`), '关闭再打开会保留文字和图片草稿');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); document.querySelector('.ws-card[data-ws-card="${b.id}"] .ws-compose').click(); 0`);
+  await ev(`document.querySelector('.session-draft .close').click(); document.querySelector('.ws-card[data-active=true] .ws-compose').click(); 0`);
+  await until(`document.activeElement?.matches('.start-page .start-input')`, '返回当前工作区草稿');
+  ok(await ev(`document.activeElement?.value === '列出这周还没有处理的回归问题' && document.querySelectorAll('.start-page .start-image').length === 1`), '关闭再打开会保留文字和图片草稿');
+  await ev(`document.querySelector('.session-draft .close').click(); document.querySelector('.ws-card[data-ws-card="${b.id}"] .ws-compose').click(); 0`);
   await until(`__loom.app.wsId === '${b.id}' && document.activeElement === ${input}`, '在另一个工作区新建');
   ok(await ev(`${input}.value === '' && !${input}.closest('.session-start').querySelector('.start-image') && ${input}.closest('.session-start').querySelector('.start-location').title === ${JSON.stringify(roots.tools)}`), '跨工作区自动定位目录，草稿不串用');
   await ev(`document.querySelector('.ws-card[data-ws-card="${a.id}"] .ws-compose').click(); 0`);
-  await until(`__loom.app.wsId === '${a.id}' && document.activeElement?.matches('.start-dialog .start-input')`, '切回上个工作区');
+  await until(`__loom.app.wsId === '${a.id}' && document.activeElement?.matches('.start-page .start-input')`, '切回上个工作区');
   ok(await ev(`document.activeElement.value === '列出这周还没有处理的回归问题'`), '切回原工作目录保留未发的消息');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click();
+  await ev(`document.querySelector('.session-draft .close').click();
     window.queries = [];
     window.failPage = true;
     const sendTasks = window.fetch;
@@ -1055,7 +1116,7 @@ try {
   await until(`!!document.querySelector('.tr-pane[data-pane="transcript:earlier"]')`, '定位历史轮次');
   ok(await ev(`queries.at(-1).q === '初稿' && !document.querySelector('.task-history-dialog')`), '命中上一轮时直接打开对应执行');
   const pick = id => ev(`document.querySelector('.ws-card[data-ws-card="${id}"] .ws-compose').click(); 0`);
-  const dialog = `document.querySelector('.start-dialog .start-input')`;
+  const dialog = `document.querySelector('.start-page .start-input')`;
   await pick(a.id);
   await until(`${dialog}?.value === '列出这周还没有处理的回归问题'`, '提交已有草稿');
   await ev(`(() => {
@@ -1069,18 +1130,18 @@ try {
         resolve(answer ? send(url, init) : Response.json({ error: '合成启动失败' }, { status: 409 }));
       }; });
     };
-    document.querySelector('.start-dialog .start-submit').click();
+    document.querySelector('.start-page .start-submit').click();
   })()`);
   await until(`!!window.finishPost`, '等待模拟慢响应');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  await ev(`document.querySelector('.session-draft .close').click(); 0`);
   await pick(a.id);
   await until(`${dialog}?.readOnly`, '等待中重开保留只读状态');
-  await ev(`document.querySelector('.start-dialog .start-submit').click(); window.finishPost(false); 0`);
-  await until(`!document.querySelector('.start-dialog .start-submit').disabled`, '失败后新表单解锁');
-  ok(await ev(`calls === 1 && pastes === 2 && document.querySelector('.start-dialog .start-image') && ${dialog}.value === '列出这周还没有处理的回归问题'`), '慢启动重开不会重复投递，失败后可用原文重试');
-  await ev(`document.querySelector('.start-dialog .start-submit').click(); 0`);
+  await ev(`document.querySelector('.start-page .start-submit').click(); window.finishPost(false); 0`);
+  await until(`!document.querySelector('.start-page .start-submit').disabled`, '失败后新表单解锁');
+  ok(await ev(`calls === 1 && pastes === 2 && document.querySelector('.start-page .start-image') && ${dialog}.value === '列出这周还没有处理的回归问题'`), '慢启动重开不会重复投递，失败后可用原文重试');
+  await ev(`document.querySelector('.start-page .start-submit').click(); 0`);
   await until(`!!window.finishPost && calls === 2`, '明确重试');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  await ev(`document.querySelector('.session-draft .close').click(); 0`);
   await pick(b.id);
   await until(`__loom.app.wsId === '${b.id}' && document.activeElement === ${input}`, '慢回执期间切到另一个工作区');
   await page.send('Input.insertText', { text: '另一个工作区的草稿' });
@@ -1090,10 +1151,10 @@ try {
   ok(await ev(`__loom.app.wsId === '${b.id}' && ${input}.value === '另一个工作区的草稿' && document.activeElement === ${input}`), '迟到的回执不抢走其他工作区的输入焦点');
   await pick(a.id);
   await until(`__loom.app.wsId === '${a.id}' && ${dialog} && !${dialog}.readOnly`, '返回提交成功的会话');
-  ok(await ev(`!${dialog}.value && !document.querySelector('.start-dialog .start-image') && calls === 2 && pastes === 2 && sent[1].images.length === 1`), '重试复用上传，跨工作区成功回执清空已消费的图文草稿');
+  ok(await ev(`!${dialog}.value && !document.querySelector('.start-page .start-image') && calls === 2 && pastes === 2 && sent[1].images.length === 1`), '重试复用上传，跨工作区成功回执清空已消费的图文草稿');
   await ev(`screenshot(${dialog}); 0`);
-  ok(await ev(`!document.querySelector('.start-dialog .start-submit').disabled && !${dialog}.value`), '纯图片也可以开始会话');
-  await ev(`document.querySelector('.start-dialog .dlg-close').click(); 0`);
+  ok(await ev(`!document.querySelector('.start-page .start-submit').disabled && !${dialog}.value`), '纯图片也可以开始会话');
+  await ev(`document.querySelector('.session-draft .close').click(); 0`);
   await pick(b.id);
   await until(`__loom.app.wsId === '${b.id}' && !!${input}`, '切回未启动的工作区');
   await ev(`document.querySelector('.sb-mode[data-mode=terminal]').click(); 0`);
@@ -1171,6 +1232,19 @@ try {
   await until(`${toggle}.getAttribute('aria-expanded') === 'true' && ${card}.contains(document.activeElement)`, '方向键展开后保留工作区焦点');
   ok(await ev(`__loom.term.currentTerminalId() === releasePane.id && calls === 3`), '工作区收放不切换或新建终端');
   await shot('workspace-tabs-narrow');
+  await ev(`window.loom.command('newSession')`);
+  await until(newDraft, '从多个会话打开新一页');
+  await page.send('Input.insertText', { text:'从新页发送' });
+  await ev(`document.querySelector('.start-page .start-submit').click(); 0`);
+  await until(`!!window.finishPost && calls === 4`, '新页请求等待接收');
+  await ev(`window.waitForRecord = true; window.finishPost(true); 0`);
+  await until(`sent.length === 4 && __loom.app.terms.size >= 3 && document.activeElement.matches('.chat-composer')
+    && __loom.term.paneOf(__loom.term.currentTerminalId())?.chat?.waiting`, '收到新会话的终端，等待会话记录时焦点留在编辑区域');
+  await ev(`window.waitForRecord = false; __loom.term.paneOf(__loom.term.currentTerminalId()).chat.load('latest')`);
+  await until(`!document.querySelector('.session-draft') && __loom.term.currentTerminalId() !== releasePane.id &&
+    __loom.term.paneOf(__loom.term.currentTerminalId())?.chat?.input === document.activeElement`, '启动成功后将焦点交给新会话');
+  ok(await ev(`sent.length === 4 && sent[3].prompt.endsWith('从新页发送') && sent[3].cwd === ${JSON.stringify(roots.tools)}
+    && releasePane.el.isConnected && !releasePane.el.checkVisibility()`), '整页发送一次，保留原会话，继承当前目录');
   await ev(`__loom.bus.emit('unauthorized'); __loom.bus.emit('unauthorized'); 0`);
   ok(await ev(`(() => {
     const dialogs = [...document.querySelectorAll('.dialog')].filter(d => d.querySelector('h2')?.textContent === '需要访问口令');

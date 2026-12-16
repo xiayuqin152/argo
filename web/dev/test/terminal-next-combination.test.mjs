@@ -55,6 +55,7 @@ async function fixture(t) {
   panes.set('terminal:keep', { key: 'terminal:keep', kind: 'terminal', ctx: 'ctx', el: keep, focus: () => keep.focus() });
   let historyRecords = [], deleteHook = async () => {};
   const context = {
+    pendingNewTab: null,
     ...history, ...closed, sameLogicalFocusTarget, removeEven, h, morph, vaultKey, document, listEl: list,
     rows: [], sort: 'updated', selectedKey: '', collapsed: new Set(), resultQuery: 'needle',
     currentHost: () => 'host-a', hostIsActive: () => true, sessionDragAttrs: () => ({}),
