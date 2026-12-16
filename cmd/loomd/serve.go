@@ -755,14 +755,19 @@ func lockedServe() (liveServe, error) {
 func runningServeTarget() (int, string, error) {
 	s, err := readLocalStatus()
 	var live liveServe
-	switch {
-	case err == nil:
+	if err == nil {
 		rec, err := verifyRecordedLocalServe(s)
-		if err != nil {
+		if err == nil {
+			live = liveServe{pid: s.PID, start: s.Start, recordedFlags: rec}
+		} else if !goneForLocalStart(err) {
 			return 0, "", fmt.Errorf("本地 serve 身份校验失败：%w", err)
 		}
-		live = liveServe{pid: s.PID, start: s.Start, recordedFlags: rec}
-	case errors.Is(err, os.ErrNotExist):
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, "", fmt.Errorf("读取本地 serve 状态失败：%w", err)
+	}
+	// A crashed local serve can leave its status behind when a default
+	// serve takes over. As in buildServeStatus, verify the current lock owner.
+	if live.pid == 0 {
 		live, err = lockedServe()
 		if err != nil {
 			return 0, "", fmt.Errorf("serve 身份校验失败：%w", err)
@@ -773,8 +778,6 @@ func runningServeTarget() (int, string, error) {
 		if live.local {
 			return 0, "", errors.New("本地 serve 尚未就绪，等待状态发布后重试")
 		}
-	default:
-		return 0, "", fmt.Errorf("读取本地 serve 状态失败：%w", err)
 	}
 	var tokenPath string
 	if live.tokenFile == "" {
