@@ -314,6 +314,7 @@ MOCK_SCRIPTS=(
 REAL_SCRIPTS=(
   e2e-agent-chat.mjs
   e2e-chat-source.mjs
+  e2e-review-handoff.mjs
   e2e-chat-message-quote.mjs
   e2e-chat-record-window.mjs
   e2e-chat-scroll-follow.mjs

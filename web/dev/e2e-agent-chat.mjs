@@ -14,6 +14,7 @@ import { RawWebSocket } from './raw-ws.mjs';
 
 const argv = process.argv.slice(2), engine = opt(argv, '--engine', 'chromium');
 const sourceLinksOnly = argv.includes('--source-links-only');
+const reviewOnly = argv.includes('--review-only');
 const shots = opt(argv, '--shots', '/tmp/argo-agent-chat-shots'); fs.mkdirSync(shots, { recursive: true });
 const base = fs.mkdtempSync('/tmp/argo-chat-e2e-'), env = { ...process.env };
 for (const k of Object.keys(env)) if (/^(LOOM_|ORCA_|CODEX_HOME$|CLAUDE_CONFIG_DIR$|ARGO_CLI_COMMAND$|https?_proxy$|all_proxy$|HTTPS?_PROXY$|ALL_PROXY$)/.test(k)) delete env[k];
@@ -24,6 +25,13 @@ const fixtureEnvs = [env];
 let registration;
 const fake = String.raw`#!/usr/bin/env python3
 import os,sys,json,uuid,datetime,time,select,tty,re,subprocess,base64
+if 'exec' in sys.argv and '--json' in sys.argv:
+ with open(os.path.join(os.environ['HOME'],'answer-task.json'),'w') as out:
+  json.dump({'args':sys.argv[1:], 'cwd':os.getcwd()}, out)
+ print(json.dumps({'type':'thread.started','thread_id':str(uuid.uuid4())}))
+ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Fixture answer.'}}))
+ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tokens':2}}))
+ sys.exit(0)
 if '--version' in sys.argv or '--help' in sys.argv or not os.isatty(0):
  print('Native fixture 1.0');sys.exit(0)
 engine='claude' if os.path.basename(sys.argv[0])=='fake-cc' else 'codex'
@@ -166,6 +174,16 @@ while True:
 for (const name of ['fake-cc', 'fake-cx']) fs.writeFileSync(`${base}/bin/${name}`, fake, { mode: 0o755 });
 fs.writeFileSync(`${env.XDG_CONFIG_HOME}/loom/config.json`, JSON.stringify({ ext: false, gateway: { listen: '127.0.0.1:0' }, profiles: [{ name: 'FakeClaude', engine: 'claude', command: 'fake-cc' }, { name: 'FakeCodex', engine: 'codex', command: 'fake-cx' }] }));
 const bin = loomdBinary(argv, base), port = await freePort(), root = `${base}/project`; fs.mkdirSync(root);
+if (reviewOnly) {
+ const git = (...args) => execFileSync('git', args, { cwd: root, env, stdio: 'pipe' });
+ git('init', '-q');
+ fs.writeFileSync(`${root}/example.go`, 'package example\n// old\n');
+ git('add', 'example.go');
+ git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'Initial');
+ fs.writeFileSync(`${root}/tracked.txt`, 'MR revision\n');
+ git('add', 'tracked.txt');
+ git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'For review');
+}
 fs.writeFileSync(`${root}/example.go`, 'package example\n// ++new\n');
 env.ARGO_CHAT_FIXTURE_BINARY = bin;
 const log = fs.openSync(`${base}/daemon.log`, 'a');
@@ -443,7 +461,10 @@ try {
  await until(async () => (await api('GET', `/api/terminals?ws=${ws.id}`)).length === 4, 'four terminals');
  await page.evaluate(() => __loom.term.refresh?.());
  await sleep(11000); // Let private fixture startup hints expire before review captures.
- if (sourceLinksOnly) {
+ if (reviewOnly) {
+  const { verifyHandoff } = await import('./review-handoff-checks.mjs');
+  await verifyHandoff({ page, terms, ws, root, env, api, ok, until });
+ } else if (sourceLinksOnly) {
   await sourceLinksChecks(page, terms, ws);
  } else {
  for (const t of terms) {
