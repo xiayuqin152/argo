@@ -228,6 +228,33 @@ func TestAgentWatcherLastFeedRetiresPollBeforeReconnect(t *testing.T) {
 	}
 }
 
+func TestAgentPollAfterSlowListing(t *testing.T) {
+	s := agentEventStreamFixture(t)
+	s.timing.PollEvery = 20 * time.Millisecond
+	s.ends = newEndRecorder(s)
+	s.ends.scannedAt = 1
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var observed time.Time
+	s.agents.list = func(context.Context) ([]ptyd.Info, int, error) {
+		if observed.IsZero() {
+			// A tick during List predates the snapshots and the unmanaged scan.
+			time.Sleep(2 * s.timing.PollEvery)
+			observed = time.Now()
+		} else {
+			if age := time.Since(observed); age < s.timing.PollEvery {
+				t.Fatalf("next regular poll arrived inside the scan throttle after %v", age)
+			}
+			cancel()
+		}
+		return nil, 1, nil
+	}
+	s.agents.poll(ctx)
+	if ctx.Err() != context.Canceled {
+		t.Fatal("missing second poll")
+	}
+}
+
 func TestAgentEventStreamPollPublishesOnlyCurrentChanges(t *testing.T) {
 	s, term, _ := orderedCardFixture(t)
 	h, e := s.agents, s.agents.runs["r"]

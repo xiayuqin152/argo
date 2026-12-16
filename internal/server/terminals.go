@@ -135,6 +135,7 @@ type terminalUnmanaged struct {
 	waitingAsks    []askView
 	userTurns      int
 	lastUserTurnID string
+	messageOrder   uint64
 	hasNative      bool
 	Engine         string `json:"engine"`
 	// Name is the public display name of the recognised CLI (OpenCode,
@@ -479,6 +480,17 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 				u.userTurns = len(turns)
 				if n := len(turns); n > 0 {
 					u.lastUserTurnID = turns[n-1].NativeID
+				}
+				// Replies and prompts without IDs can leave both state and
+				// UserTurns unchanged. Ignore unrelated native activity.
+				if opts.pollOnly {
+					for i := len(lead.Entries) - 1; i >= 0; i-- {
+						e := &lead.Entries[i]
+						if e.Role == "assistant" || e.Role == "user" && e.Origin != model.EntryHarness {
+							u.messageOrder = e.NativeOrder
+							break
+						}
+					}
 				}
 				u.Compacting = lead.Compacting
 				u.CompactingAt = compactingTime(lead.Compacting, lead.CompactingAt)

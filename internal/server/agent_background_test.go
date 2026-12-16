@@ -192,6 +192,22 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 		t.Fatal("backgroundNames change must alter unmanaged fingerprint")
 	}
 
+	// A second complete reply can have the same timestamp, no UUID and
+	// leave both state and background commands unchanged.
+	appendQueueTranscript(t, transcript, strings.Replace(lines[4], "Running in background.", "Still running.", 1)+"\n")
+	read := func() *terminalUnmanaged {
+		next, _ := s.unmanagedReadWithCache(t.Context(), info, procs, unmanagedReadOpts{pollOnly: true}, nil)
+		return next
+	}
+	replied := read()
+	if replied.State != u.State || fingerprintUnmanaged("ws1", replied) == fingerprintUnmanaged("ws1", u) {
+		t.Fatal("new reply did not invalidate the unchanged terminal state")
+	}
+	appendQueueTranscript(t, transcript, `{"type":"progress","timestamp":"2026-12-09T10:00:05Z"}`+"\n")
+	if fingerprintUnmanaged("ws1", read()) != fingerprintUnmanaged("ws1", replied) {
+		t.Fatal("progress without a message invalidated the terminal")
+	}
+
 	// Once both background tasks complete, count drops to 0 and backgroundNames is omitted from JSON.
 	doneLines := []string{
 		`{"type":"user","timestamp":"2026-12-09T10:00:10Z","message":{"role":"user","content":"<task-notification>\n<task-id>bg-1</task-id>\n<tool-use-id>c1</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>"},"origin":{"kind":"task-notification"},"promptSource":"system","turnOrigin":"task_notification"}`,

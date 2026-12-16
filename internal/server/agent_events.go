@@ -859,6 +859,7 @@ type unmanagedFingerprint struct {
 	memberSummary      string
 	userTurns          int
 	lastUserTurnID     string
+	messageOrder       uint64
 	model              string
 	compacting         bool
 	compactingAt       time.Time
@@ -888,6 +889,7 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 		backgroundNames:    strings.Join(u.BackgroundNames, "\x00"),
 		userTurns:          u.userTurns,
 		lastUserTurnID:     u.lastUserTurnID,
+		messageOrder:       u.messageOrder,
 		compacting:         u.Compacting,
 		compactingAt:       normalizedCompactingAt(u.Compacting, u.CompactingAt),
 		effort:             u.Effort,
@@ -1090,8 +1092,7 @@ func (h *agentHub) poll(ctx context.Context) {
 	unmanaged := unmanagedTracker{pollDone: ctx.Done()}
 	publish := func(ev agentEvent) { h.publishFrom(ctx.Done(), ev) }
 	ptyPID := 0
-	tick := time.NewTicker(h.s.timing.PollEvery)
-	defer tick.Stop()
+	var nextPoll <-chan time.Time
 	for ctx.Err() == nil {
 		list, pid, err := h.list(ctx)
 		if ctx.Err() != nil {
@@ -1291,10 +1292,17 @@ func (h *agentHub) poll(ctx context.Context) {
 			}
 			unmanaged.observeWith(ctx, h, list, time.Now(), polled, &procScan)
 		}
+		// LoadEvery and the unmanaged scan throttle can both equal PollEvery.
+		// A fixed ticker can land just before they expire and lose a whole
+		// interval. Start the wait after the pass, keeping it across wakes.
+		if nextPoll == nil {
+			nextPoll = time.After(h.s.timing.PollEvery)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case <-nextPoll:
+			nextPoll = nil
 			h.retryResyncsFrom(ctx.Done())
 		case <-h.wake:
 		}
