@@ -26,9 +26,9 @@ async function page() {
     'perf.js': { count: noop }, 'page-state.js': { hydratePageState: noop, mirrorWrite: noop },
     'time-text.js': Object.fromEntries(['whenText', 'relText', 'waitText', 'fullText', 'overnight'].map((k) => [k, String])),
     'state.js': { app }, 'host-client.js': { activeHostID: () => 'self' },
-    'api.js': { api: {}, apiFor: () => ({ fileQuickList: async () => ({ items: [
+    'api.js': { api: {}, apiFor: () => ({ fileQuickList: async () => ({ data: { items: [
       { path: '/repo/中文.txt' }, { path: '/repo/a.txt' }, { path: '/repo/b.txt' },
-    ] }) }), failureDetails: () => [] },
+    ] } }) }), failureDetails: () => [] },
     'toast-log.js': { createToastLog: () => ({ add: noop, list: () => [], take: noop, update: noop }) },
     'error-detail.js': { errorView: noop, showError: noop }, 'error-model.js': { copyText: String },
     'disk-banner-model.js': { isDiskCode: () => false },

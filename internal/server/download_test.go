@@ -115,6 +115,42 @@ func TestDownloadReplacedInSameSecond(t *testing.T) {
 	}
 }
 
+func TestDownloadRangeAfterAppendAndTruncate(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "output.log")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("old\n"); err != nil {
+		t.Fatal(err)
+	}
+	u := downloadURL(ws, path, "")
+	head := e.do("HEAD", u, nil, bearer)
+	cursor := head.Header().Get("Content-Length")
+	stamp := head.Header().Get("X-Loom-File-Stamp")
+	if head.Code != 200 || cursor != "4" || stamp == "" {
+		t.Fatalf("HEAD: %d %v", head.Code, head.Header())
+	}
+	fromCursor := func(r *http.Request) { r.Header.Set("Range", "bytes="+cursor+"-") }
+	if _, err := f.WriteString("new\n"); err != nil {
+		t.Fatal(err)
+	}
+	w := e.do("GET", u, nil, bearer, fromCursor)
+	if next := w.Header().Get("X-Loom-File-Stamp"); w.Code != 206 || w.Body.String() != "new\n" ||
+		w.Header().Get("Content-Range") != "bytes 4-7/8" || next == "" || next == stamp {
+		t.Fatalf("after append: %d %v %q", w.Code, w.Header(), w.Body)
+	}
+	if err := f.Truncate(1); err != nil {
+		t.Fatal(err)
+	}
+	w = e.do("GET", u, nil, bearer, fromCursor)
+	if w.Code != 416 || w.Header().Get("Content-Range") != "bytes */1" {
+		t.Fatalf("after truncate: %d %v", w.Code, w.Header())
+	}
+}
+
 func TestDownloadBinaryAttachmentsAndHTTPBoundary(t *testing.T) {
 	if isolate(t) {
 		return

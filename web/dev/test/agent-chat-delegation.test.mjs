@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { projectDelegations, sessionDelegates, delegationProgress, isOngoing, delegateBatches } from '../../js/agent-chat-delegation-model.js';
+import { delegationThreads, projectDelegations, sessionDelegates, delegationProgress, isOngoing, delegateBatches } from '../../js/agent-chat-delegation-model.js';
 import { toolPresentation } from '../../js/agent-chat-tools-model.js';
 
 const run = 'lead';
@@ -42,6 +42,23 @@ test('only the newest follow-up reflects live status, including an internal ques
   assert.equal(after.state, '等待主会话');
   assert.equal(after.reply, '');
   assert.equal(after.prompt, 'test again');
+});
+
+test('one worker counts once per answer while retaining every receipt and unbound launch', () => {
+  const first = spawn(exec), second = command('argo task start job');
+  const follow = dispatch('followup_task', { target: exec, message: 'retry' }, { output: '{}' });
+  const next = command(`argo task send ${exec} again`);
+  const calls = [first, second, spawn(), follow, next, spawn()].map((call, id) => ({ ...call, id: 'call-' + id }));
+  const groups = delegationThreads(calls);
+  assert.deepEqual(groups.map(g => g.id), ['call-0', 'call-1', 'call-2', 'call-5']);
+  assert.deepEqual(groups.map(g => g.children), [[calls[0], calls[3]], [calls[1], calls[4]], [calls[2]], [calls[5]]]);
+  const member = { id: exec, status: 'complete' };
+  const details = projectDelegations(groups.map(g => g.children.at(-1)), { run, members: [member] },
+    [{ id: exec, run, state: 'failed' }], run);
+  assert.deepEqual(details.map(row => row.tone), ['done', 'error', 'starting', 'starting']);
+  const [old, live] = projectDelegations([first, follow], { run, members: [member] }, [], run);
+  assert.equal(old.tone, 'sent');
+  assert.equal(live.tone, 'done');
 });
 
 test('Argo task receipts require the matching command and exact execution in this run', () => {

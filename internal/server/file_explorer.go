@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -192,12 +194,19 @@ func (s *Server) fileSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-	var out explorerResult
 	if mode == "quick" {
-		out, err = s.quickFileList(ctx, ws, root, q.Get("refresh") == "1")
-	} else {
-		out, err = searchWorkspaceFiles(ctx, ws, root, query, mode)
+		list, err := s.quickFileList(ctx, ws, root, st, q.Get("refresh") == "1")
+		if r.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeConditionalJSONBytes(w, r, list.body, list.etag)
+		return
 	}
+	out, err := searchWorkspaceFiles(ctx, ws, root, query, mode)
 	if r.Context().Err() != nil {
 		return
 	}
@@ -261,36 +270,45 @@ type quickListCache struct {
 }
 
 type quickListEntry struct {
-	result  explorerResult
+	root    os.FileInfo
+	body    []byte // retain only the encoded list, not the entry graph
+	etag    string
 	started time.Time
 	at      time.Time // TTL starts when the list is ready
 }
 
-func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, refresh bool) (explorerResult, error) {
+func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, info os.FileInfo, refresh bool) (quickListEntry, error) {
 	key := ws.ID + "\x00" + root.Path + "\x00" + root.Real
 	if !refresh {
 		s.quickFiles.mu.Lock()
-		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < effectiveQuickCacheTTL() {
-			// Cached items are immutable; callers only JSON-serialize them.
+		// A different checkout can replace a directory at the same resolved path.
+		if e, ok := s.quickFiles.entries[key]; ok && os.SameFile(e.root, info) && time.Since(e.at) < effectiveQuickCacheTTL() {
 			s.quickFiles.mu.Unlock()
-			return e.result, nil
+			return e, nil
 		}
 		s.quickFiles.mu.Unlock()
 	}
 	started := time.Now()
 	out, err := searchWorkspaceFilesMode(ctx, ws, root, "", "quick")
 	if err != nil {
-		return explorerResult{Items: []explorerEntry{}}, err
+		return quickListEntry{}, err
 	}
-	// A walk cut by its own deadline is not a list to reuse for quickCacheTTL: the next
-	// open tries again.
+	if ctx.Err() == context.Canceled {
+		return quickListEntry{}, ctx.Err()
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return quickListEntry{}, err
+	}
+	list := quickListEntry{root: info, started: started, body: body, etag: formatStrongETag(sha256.Sum256(body))}
+	// A walk cut by its own deadline should be retried on the next open.
 	if ctx.Err() != nil {
-		return out, nil
+		return list, nil
 	}
-	return s.quickFiles.store(key, started, out), nil
+	return s.quickFiles.store(key, list), nil
 }
 
-func (c *quickListCache) store(key string, started time.Time, out explorerResult) explorerResult {
+func (c *quickListCache) store(key string, next quickListEntry) quickListEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -298,21 +316,26 @@ func (c *quickListCache) store(key string, started time.Time, out explorerResult
 	}
 	if e, exists := c.entries[key]; exists {
 		// A slow walk can finish after a later refresh of the same root.
-		if e.started.After(started) {
-			return e.result
+		if e.started.After(next.started) {
+			return e
 		}
 	} else if len(c.entries) >= effectiveQuickCacheRoots() {
-		var oldestKey string
-		var oldest time.Time
+		// Keep the most recently started walks, including this candidate.
+		// An older walk must not reinsert a key whose refresh was evicted.
+		oldestKey, oldest := key, next.started
 		for k, e := range c.entries {
-			if oldestKey == "" || e.at.Before(oldest) {
-				oldestKey, oldest = k, e.at
+			if e.started.Before(oldest) {
+				oldestKey, oldest = k, e.started
 			}
+		}
+		if oldestKey == key {
+			return next
 		}
 		delete(c.entries, oldestKey)
 	}
-	c.entries[key] = quickListEntry{result: out, started: started, at: time.Now()}
-	return out
+	next.at = time.Now()
+	c.entries[key] = next
+	return next
 }
 
 // budgetReader charges every byte actually read from a file to the shared

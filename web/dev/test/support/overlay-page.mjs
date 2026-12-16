@@ -28,7 +28,7 @@ export async function overlayPage({ mac = true, fileList, controlAlignment = fal
     'api.js': { api: { agents: async () => [
       { run: 'unsupported-first', title: 'Gemini first', profile: 'gemini', engine: 'other', state: 'working', ws: 'w1' },
       { run: 'supported-second', title: 'Codex second', profile: 'codex', engine: 'codex', state: 'working', ws: 'w1' },
-    ] }, apiFor: () => ({ fileQuickList: fileList || (async () => ({ items: [{ path: '/repo/中文.txt' }] })),
+    ] }, apiFor: () => ({ fileQuickList: fileList || (async () => ({ data: { items: [{ path: '/repo/中文.txt' }] } })),
       worktrees: async () => ({ worktrees: [], warnings: [], repos: [], rescued: [], external: [], scanRoots: [] }),
       worktreePrecheck: async () => ({}) }), failureDetails: () => [] },
     'toast-log.js': { createToastLog: () => ({ add: noop, list: () => [], take: noop, update: noop }) },

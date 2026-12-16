@@ -201,7 +201,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   };
   // Run the complete real util module: declaration extraction breaks when a
   // helper grows beyond one line or gains dependencies outside the excerpt.
-  Object.assign(context, await evaluate('util.js', 'h, bus, debounce, basename, icon, asset, ensureStylesheet, morph, memoChildren'));
+  Object.assign(context, await evaluate('util.js', 'h, bus, debounce, basename, fileRootLabels, icon, asset, ensureStylesheet, morph, memoChildren'));
   Object.assign(context, await evaluate('ime.js', 'createImeGuard, bindImeGuard'));
   Object.assign(context, await evaluate('file-read.js', 'readRange, lines'));
   Object.assign(context, await evaluate('file-group.js', 'FileGroup'));

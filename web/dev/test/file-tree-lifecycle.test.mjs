@@ -300,6 +300,12 @@ test('PERF-03: renderFiles caches rootSelect options and handles empty roots on 
   assert.equal(rebuilds, 2, 'changed roots rebuild rootSelect options once');
   assert.equal(select.querySelectorAll('option').length, 2);
 
+  // During host handoff there is no workspace between the two catalogs.
+  f.app.wsId = null;
+  f.app.ui.ctx = null;
+  f.explorer.renderFiles();
+  assert.equal(select.querySelectorAll('option').length, 0);
+
   // Empty roots on a fresh explorer still clears rootSelect (lastRootsKey initialized to null).
   const fEmpty = await fixture();
   const emptySelect = fEmpty.root.querySelector('.files-root');
@@ -341,4 +347,22 @@ test('the file tree remembers each task’s checkout without changing its launch
   f.app.ws.roots[1].missing = false;
   f.explorer.renderFiles();
   assert.equal(select.value, b);
+});
+
+test('multi-repository file scopes stay distinct and do not change the terminal launch root', async () => {
+  const f = await fixture();
+  const paths = ['/src/one/worktrees/fix', '/src/two/worktrees/fix', '/a/copy', '/b/copy'];
+  f.app.ws.roots = paths.map((path, i) => ({ path, worktree: i < 2 ? 'fix' : '', name: ['one · fix', 'two · fix', 'copy', 'copy'][i] }));
+  f.app.ws.tasks = [{ name: 'fix', roots: paths }];
+  f.app.ui.ctx = 'task:fix';
+  const saved = f.app.ui.contexts['task:fix'] = { lastRoot: paths[1] };
+  f.explorer.renderFiles();
+  const select = f.root.querySelector('.files-root');
+  assert.deepEqual(Array.from(select.querySelectorAll('option'), option => option.textContent), ['one', 'two', 'a/copy', 'b/copy']);
+  assert.equal(select.value, paths[1]);
+  select.value = paths[2];
+  select.fire('change');
+  f.explorer.renderFiles();
+  assert.equal(select.value, paths[2]);
+  assert.deepEqual(saved, { lastRoot: paths[1], filesRoot: paths[2] });
 });

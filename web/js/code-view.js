@@ -6,7 +6,7 @@ import {
   openSearchPanel, gotoLine, highlightSelectionMatches, classHighlighter,
 } from '../vendor/code-editor/dist/editor.mjs';
 import { applySourceChanges, sourceFormat, sourceBody, positionAt, offsetAt, sourceLanguage, indentation } from './code-source-model.js';
-import { h, icon, bus, basename, asset, ensureStylesheet, isMac } from './util.js';
+import { h, icon, bus, basename, fileRootLabels, asset, ensureStylesheet, isMac } from './util.js';
 import { navigateSource } from './code-navigation.js';
 import { registerSource, focusSource, deactivateSource, stageCodeContext, forgetSource } from './code-context.js';
 import { sourceReference } from './code-selection.js';
@@ -54,10 +54,11 @@ const jump = (view, line, column) => {
 };
 
 function sourceLocation(file) {
-  const root = containingRoot(contextRoots(app.ws, file.ctx), file.path);
+  const roots = contextRoots(app.ws, file.ctx);
+  const root = containingRoot(roots, file.path);
   const name = basename(file.path);
   const parent = file.path.slice(0, -(name.length + 1)) || '/';
-  const folder = root && root !== '/' ? basename(root) + parent.slice(root.length) : parent;
+  const folder = root && root !== '/' ? fileRootLabels(roots, app.ws.roots).get(root) + parent.slice(root.length) : parent;
   const reveal = path => () => bus.emit('files-reveal', { ...file, path });
   return h('span.file-location.code-path', { title: file.path },
     h('button.code-directory', { type: 'button', title: '在文件树中展开 ' + parent, onclick: reveal(parent) }, folder),
@@ -70,10 +71,11 @@ export class CodeView {
     ensureStylesheet('code-view', asset('/css/code-view.css'));
     this.pane = pane;
     this.version = 1;
-    this.format = sourceFormat(pane.edit.draft);
-    this.baseline = pane.edit.draft;
+    const readonly = !pane.edit;
+    this.baseline = pane.edit?.draft ?? pane.text;
+    this.format = sourceFormat(this.baseline);
     const name = sourceLanguage(pane.file.path);
-    const lang = new Compartment(), indent = indentation(this.baseline, name);
+    const lang = new Compartment();
     const jumpTo = (action, at) => this.navigate(action, at);
     this.label = h('button.code-position', { type: 'button', title: '转到行', onclick: () => gotoLine(this.view) });
     const wrap = h('button.code-wrap', { type: 'button', 'aria-pressed': 'false', onclick: () => {
@@ -94,7 +96,7 @@ export class CodeView {
       { key: 'Mod-Shift-o', run: () => jumpTo('outline') },
       { key: 'Mod-t', run: () => jumpTo('symbols') },
       { key: 'Mod-p', run: () => jumpTo('files') },
-      { key: 'Mod-s', run: () => { pane.save(); return true; } },
+      { key: 'Mod-s', run: () => { if (!readonly) pane.save(); return true; } },
       { key: 'Mod-h', mac: 'Alt-Mod-f', run: view => this.find(true, view) },
       { key: 'Alt-ArrowLeft', mac: 'Ctrl--', run: () => jumpTo('back') },
       { key: 'Alt-ArrowRight', mac: 'Ctrl-Shift--', run: () => jumpTo('forward') },
@@ -103,14 +105,18 @@ export class CodeView {
     this.view = new EditorView({
       doc: sourceBody(this.baseline),
       extensions: [
-        EditorState.phrases.of(phrases), EditorState.tabSize.of(4), indentUnit.of(indent), lang.of([]), wrapping.of([]),
+        EditorState.phrases.of(phrases), EditorState.tabSize.of(4), wrapping.of([]),
+        readonly ? [EditorState.readOnly.of(true), EditorView.editable.of(false),
+          EditorView.contentAttributes.of({ tabindex: '0', 'aria-readonly': 'true' })] : [
+          history(), indentOnInput(), dropCursor(), indentUnit.of(indentation(this.baseline, name)), lang.of([]),
+          foldGutter(), bracketMatching(), syntaxHighlighting(classHighlighter),
+        ],
         EditorView.contentAttributes.of({ 'aria-label': '代码 · ' + pane.label(), spellcheck: 'false', autocorrect: 'off' }),
-        lineNumbers(), highlightSpecialChars(), foldGutter(), drawSelection(), rectangularSelection(), dropCursor(),
-        history(), indentOnInput(), highlightActiveLine(), highlightActiveLineGutter(), bracketMatching(),
-        syntaxHighlighting(classHighlighter), search({ top: true }), highlightSelectionMatches(),
+        lineNumbers(), highlightSpecialChars(), drawSelection(), rectangularSelection(),
+        highlightActiveLine(), highlightActiveLineGutter(), search({ top: true }), highlightSelectionMatches(),
         Prec.highest(keymap.of(bindings)), keymap.of([...historyKeymap, ...searchKeymap, ...foldKeymap, ...defaultKeymap, indentWithTab]),
         EditorView.updateListener.of(update => {
-          if (update.docChanged) {
+          if (!readonly && update.docChanged) {
             const draft = update.state.doc.eq(this.original) ? this.baseline : applySourceChanges(pane.edit.draft, update.changes, this.format);
             this.version++;
             pane.setDraft(draft);
@@ -130,7 +136,7 @@ export class CodeView {
       ],
     });
     this.original = this.view.state.doc;
-    this.source = registerSource(this);
+    if (!readonly) this.source = registerSource(this);
     this.refreshNavigation();
     this.updateLabel(this.view.state);
     pane.body.replaceChildren(this.view.dom, this.footer);
@@ -140,7 +146,7 @@ export class CodeView {
       this.view.scrollDOM.scrollTop = snapshot.scroll;
       if (snapshot.focused) this.focus();
     }
-    parser(name).then(extension => {
+    if (!readonly) parser(name).then(extension => {
       if (!this.view) return;
       this.view.dispatch({ effects: lang.reconfigure(extension) });
     }).catch(e => { if (this.view) toastError('无法加载语法高亮：', e); });
@@ -152,23 +158,22 @@ export class CodeView {
     this.back = back; this.forward = forward;
     back.disabled = forward.disabled = true;
     const outline = h('button.code-outline', { type: 'button', title: '文件大纲', 'aria-label': '文件大纲', onclick: () => open('outline') }, icon('outline'), h('span', '大纲'));
-    const syncOutline = () => { outline.hidden = !hasCap(CAP.source); };
+    const syncOutline = () => { outline.hidden = !this.pane.edit || !hasCap(CAP.source); };
     syncOutline();
     this.stopCapabilities = bus.on('caps', syncOutline);
     const more = h('button.icon-btn', { type: 'button', title: '代码操作', 'aria-label': '代码操作', 'aria-haspopup': 'menu', onclick: () => {
       const r = more.getBoundingClientRect();
       const cmd = isMac ? '⌘' : 'Ctrl+';
       contextMenu(r.left, r.bottom + 4, [
-        { label: '引用到会话', key: cmd + 'L', onClick: () => this.quote() },
-        '-',
-        ...(hasCap(CAP.source) ? [
+        ...(this.source ? [{ label: '引用到会话', key: cmd + 'L', onClick: () => this.quote() }, '-'] : []),
+        ...(this.source && hasCap(CAP.source) ? [
           { label: '转到定义', key: 'F12', onClick: () => open('definition') },
           { label: '查找引用', key: '⇧F12', onClick: () => open('references') },
-          { label: '仓库符号', key: cmd + 'T', onClick: () => open('symbols') },
         ] : []),
+        ...(hasCap(CAP.source) ? [{ label: '仓库符号', key: cmd + 'T', onClick: () => open('symbols') }] : []),
         { label: '转到行…', key: 'Ctrl+G', onClick: () => gotoLine(this.view) },
         '-',
-        { label: '查找和替换', key: cmd + 'F', onClick: () => this.find() },
+        { label: this.source ? '查找和替换' : '查找', key: cmd + 'F', onClick: () => this.find() },
         ...this.pane.fileActions(),
       ], { anchor: more, label: '代码操作' });
     } }, icon('more'));
@@ -184,7 +189,8 @@ export class CodeView {
   }
   quote() {
     clearTimeout(this.selectionTimer);
-    void stageCodeContext(this.source, true);
+    if (this.source) void stageCodeContext(this.source, true);
+    else this.pane.flash('只读片段可选中后复制');
     return true;
   }
   reference() {
@@ -230,12 +236,12 @@ export class CodeView {
   }
   deactivate() {
     clearTimeout(this.selectionTimer);
-    deactivateSource(this.source);
+    if (this.source) deactivateSource(this.source);
   }
   destroy() {
     clearTimeout(this.selectionTimer);
     this.stopCapabilities();
-    forgetSource(this.source);
+    if (this.source) forgetSource(this.source);
     this.pane.body.classList.remove('with-code');
     this.path.replaceWith(this.locationText);
     for (const node of this.toolbar) node.remove();

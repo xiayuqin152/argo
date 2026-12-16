@@ -1457,11 +1457,15 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const toRestore = restoreWaiting(ws);
       const wsDirectoryName = basename(ws.path) || ws.path;
       const cardRows = [];
+      const working = sessionMode ? items.filter(it => it.status === 'working').length : 0;
+      const activityTitle = working ? `${working} 个进行中，共 ${items.length} 个会话` : '';
       const disclosure = items.length ? stamp(h('button.ws-agents-toggle', {
-        type: 'button', tabindex: sessionMode ? '-1' : undefined, 'aria-label': `${agentOpen ? '收起' : '展开'} ${items.length} 个 Agent`, 'aria-expanded': String(agentOpen),
+        type: 'button', tabindex: sessionMode ? '-1' : undefined, title: activityTitle,
+        'aria-label': `${agentOpen ? '收起' : '展开'} ${items.length} 个 Agent${working ? `，${working} 个进行中` : ''}`, 'aria-expanded': String(agentOpen),
         dataset: { key: `agents:${rid('ws', ws.id)}` },
         onclick: () => toggleWorkspace(ws.id, hostID),
-      }, h('span', String(items.length)), icon('chevron')), items.length, agentOpen) : null;
+      }, h(working ? 'span.ws-agents-working' : 'span', working && working < items.length ? `${working}/${items.length}` : String(items.length)),
+      sessionMode ? null : icon('chevron')), working, items.length, agentOpen) : null;
       cardRows.push(row({
         sig: [hostID, focused, wsSigOf(ws), entry.depth],
         id: rid('ws', ws.id), host: multi ? hostID : null, ws: ws.id, lvl: 1 + entry.depth, cls: 'ws-row' + (entry.hasChildren ? ' has-children' : '') + (fresh.has(ws.id) ? ' fresh' : '') + (items.some((it) => it.unread) ? ' unread' : ''), selected: focused && ws.id === app.wsId && !agentCurrent && !pickedAgent,
@@ -1480,7 +1484,6 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
           a.waiting ? h('span.needs-you', `${a.waiting} 等你回答`) : null,
           toRestore ? h('span.count-pill.restore-pending', { title: `上次有 ${toRestore} 个终端/Agent 待恢复，点击切过去恢复` }, pendingText(toRestore)) : null,
           sessionMode && showHost ? h('span.ws-host-pill', { title: view.name, dataset: { hostKind: view.kind } }, view.kind === 'remote' ? '远程' : '本地') : null,
-          sessionMode && a.active ? h('span.ws-agents-working', { title: `${a.active} 个会话正在工作` }, String(a.active)) : null,
           sessionMode ? disclosure : null,
           h('button.ws-compose', { type: 'button', tabindex: '-1', title: `在「${ws.name}」新建会话`, 'aria-label': `${ws.name}：新会话`,
             onpointerenter: (e) => {

@@ -102,6 +102,13 @@
 .qo-foot { display: flex; gap: 12px; align-items: center; padding: 6px 14px; border-top: 1px solid var(--border); font-size: var(--fs-sm); color: var(--muted-foreground); }
 .qo-foot .qo-count { flex: 1; min-width: 0; }
 .qo-foot .qo-keys { flex: none; }
+.qo-reload {
+  flex: none; padding: 3px 7px; min-height: 26px; border-radius: 6px;
+  color: var(--foreground); background: var(--secondary);
+  &:not(:disabled):hover { background: var(--accent-half); }
+  &:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+}
+@media (max-width: 590px) { .qo-foot .qo-keys { display: none; } }
 
 /* Markdown document preview in a file tab (Orca's MarkdownPreview): readable
    typography, highlighted fenced code, tables, frontmatter and relative

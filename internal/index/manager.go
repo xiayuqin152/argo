@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 
 	"loom/internal/perfmode"
 )
@@ -397,7 +398,7 @@ func (m *Manager) loop(ctx context.Context, r *rootRunner) {
 				r.mu.Lock()
 				r.head, r.headAt = head, time.Now()
 				r.mu.Unlock()
-				_ = r.idx.save() // a failed save only costs a rebuild later
+				_ = r.idx.save(false) // a failed save only costs a rebuild later
 			} else {
 				m.scheduleSave(r)
 			}
@@ -417,7 +418,7 @@ func (m *Manager) scheduleSave(r *rootRunner) {
 		r.mu.Lock()
 		r.saveTimer = nil
 		r.mu.Unlock()
-		_ = r.idx.save()
+		_ = r.idx.save(false)
 	})
 }
 
@@ -490,7 +491,7 @@ func (m *Manager) stop(r *rootRunner) error {
 	}
 	r.mu.Unlock()
 	r.saves.Wait()
-	return r.idx.save()
+	return r.idx.save(true)
 }
 
 // Close cancels all indexing, saves unsaved indexes and releases all roots.
@@ -565,11 +566,10 @@ type Stats struct {
 	EstimatedBytes uint64 `json:"estimatedBytes"`
 }
 
-// The estimate covers the struct and slice/map slots the index owns, plus
-// the strings themselves, once per index entry. Shared symbol slices (the
-// f-watch blob-oid reuse) are counted per root, not deduplicated.
+// Count file records and symbol slots, plus path and symbol text.
+// Shared symbol slices are counted once per root.
 const (
-	fileEstimateBytes   = 80 // fileData + its slice/map slots
+	fileEstimateBytes   = uint64(unsafe.Sizeof(fileData{}))
 	symbolEstimateBytes = 64 // entry + its slice slot
 )
 

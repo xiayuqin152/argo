@@ -719,6 +719,117 @@ func TestGitHeadFingerprintHardening(t *testing.T) {
 	}
 }
 
+func TestSameSizeAndMtimeEdits(t *testing.T) {
+	needGit(t)
+	for _, action := range []string{"Update", "Refresh", "Reopen"} {
+		t.Run(action, func(t *testing.T) {
+			root := t.TempDir()
+			git(t, root, "init", "-q")
+			write := func(path, name string) {
+				t.Helper()
+				writeFiles(t, root, map[string]string{path: "package p\nfunc " + name + "() {}\n"})
+				stamp := time.Unix(1700000000, 123456789)
+				if err := os.Chtimes(filepath.Join(root, path), stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("replace.go", "OldFile")
+			write("rewrite.go", "OldName")
+			git(t, root, "add", ".")
+			m := newTestManager(t, "")
+			build(t, m, root)
+			if got := names(m, root); !slices.Equal(got, []string{"OldFile", "OldName"}) {
+				t.Fatalf("initial symbols: %v", got)
+			}
+			if action == "Reopen" {
+				if err := m.Release(root); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Leave both staged blobs unchanged. Replace one inode and edit the other.
+			write("replacement", "NewFile")
+			write("rewrite.go", "NewName")
+			if err := os.Rename(filepath.Join(root, "replacement"), filepath.Join(root, "replace.go")); err != nil {
+				t.Fatal(err)
+			}
+			switch action {
+			case "Update":
+				updateAndWait(t, m, root, "replace.go", "rewrite.go")
+			case "Refresh":
+				if err := m.Refresh(root); err != nil {
+					t.Fatal(err)
+				}
+				waitRoots(t, m, root)
+			case "Reopen":
+				build(t, m, root)
+			}
+			if got := names(m, root); !slices.Equal(got, []string{"NewFile", "NewName"}) {
+				t.Fatalf("symbols after equal-size edit with preserved mtime: %v", got)
+			}
+			dirty := indexedFile(t, m, root, "rewrite.go")
+			if err := m.Refresh(root); err != nil {
+				t.Fatal(err)
+			}
+			waitRoots(t, m, root)
+			if dirty.blob != "" || indexedFile(t, m, root, "rewrite.go") != dirty {
+				t.Fatal("unchanged worktree edit was shared as staged or re-indexed")
+			}
+		})
+	}
+}
+
+func TestRecheckSameClockTick(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"x.go": "package p\nfunc Latest() {}\n"})
+	info, err := os.Stat(filepath.Join(root, "x.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a prior read in the same tick without depending on kernel timing.
+	old := &fileData{path: "x.go", lang: LangGo, fileVersion: versionOf(info)}
+	old.syms = toEntries(Extract(old.path, []byte("package p\nfunc Before() {}\n")))
+	old.read.Store(readRecent)
+	x := newRootIndex(root, &config{maxFileSize: 1 << 20})
+	got := x.examine(syncJob{path: old.path, old: old})
+	if !got.changed || got.fd == nil || len(got.fd.syms) != 1 || got.fd.syms[0].name != "Latest" {
+		t.Fatalf("same-tick edit missed: %+v", got)
+	}
+}
+
+func TestRecentReadSettlesAcrossReopens(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"x.go": "package p\nfunc Stable() {}\n"})
+	m := newTestManager(t, "")
+	x := newRootIndex(root, m.cfg)
+	if err := x.sync(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// Model a cache saved in the same clock tick as the write.
+	f := x.files["x.go"]
+	f.read.Store(readRecent)
+	if err := writeAtomicStream(cachePath(m.cfg.cacheDir, root), func(w io.Writer) error {
+		return writeIndexStream(w, root, x.dir, x.snap.Load().files)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Second); fileClock() <= f.ctime; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Skip("no reliable file clock tick")
+		}
+	}
+	build(t, m, root)
+	if got := indexedFile(t, m, root, f.path); got.read.Load() != readComplete {
+		t.Fatal("recent read was not rechecked")
+	}
+	if err := m.Release(root); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := x.load(); err != nil || !ok || x.files[f.path].read.Load() != readComplete {
+		t.Fatalf("next open would repeat the same read: loaded=%t, err=%v", ok, err)
+	}
+}
+
 func TestPersistence(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"a.go": "package a\nfunc Persisted() {}\n"})
@@ -747,20 +858,34 @@ func TestPersistence(t *testing.T) {
 		t.Fatalf("cache after cancellation: %v, %v", entries, err)
 	}
 
-	// Same size and mtime with different content: a reloaded index keeps
-	// the cached symbols, proving the file is not read again.
+	// Reopening an unchanged root must not replace the persisted index.
+	m2 := newTestManager(t, cache)
+	build(t, m2, root)
+	if got := names(m2, root); !has(got, "Persisted") {
+		t.Fatalf("reloaded symbols: %v", got)
+	}
+	if after, err := os.Stat(path); err != nil || !os.SameFile(info, after) {
+		t.Fatalf("unchanged cache replaced: %v", err)
+	}
+	if err := m2.Release(root); err != nil {
+		t.Fatal(err)
+	}
+
+	// An in-place rewrite can preserve both size and mtime while idle.
 	a := filepath.Join(root, "a.go")
-	st, _ := os.Stat(a)
+	st, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(a, []byte("package a\nfunc Rewritten() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(a, st.ModTime(), st.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	m2 := newTestManager(t, cache)
 	build(t, m2, root)
-	if got := names(m2, root); !has(got, "Persisted") {
-		t.Fatalf("cache not used: %v", got)
+	if got := names(m2, root); !slices.Equal(got, []string{"Rewritten"}) {
+		t.Fatalf("stale symbols after reopening: %v", got)
 	}
 	m2.Close()
 
@@ -781,6 +906,9 @@ func TestPersistence(t *testing.T) {
 		if got := names(m, root); !has(got, "Rewritten") {
 			t.Fatalf("%s cache not rebuilt: %v", kind, got)
 		}
+		if rebuilt, err := os.ReadFile(path); err != nil || bytes.Equal(rebuilt, data) {
+			t.Fatalf("%s cache not replaced: %v", kind, err)
+		}
 		m.Close()
 	}
 }
@@ -794,7 +922,7 @@ func TestReadFailureKeepsSymbolsAndRetries(t *testing.T) {
 	m := newTestManager(t, "")
 	build(t, m, root)
 
-	// Only the staged blob reveals this edit. A later Update won't have it.
+	// A later path-only Update won't have the staged blob.
 	path := filepath.Join(root, "edited.go")
 	info, err := os.Stat(path)
 	if err != nil {
@@ -880,10 +1008,19 @@ func TestMaxFileSizeCache(t *testing.T) {
 func TestStoreRoundTripAndValidation(t *testing.T) {
 	const limit = 1 << 20
 	files := []*fileData{
-		{path: "a.go", lang: LangGo, mtime: 123, size: 45, syms: toEntries([]Symbol{{Name: "Run", Kind: KindMethod, Container: "Node", Line: 3, Column: 7}, {Name: "Node", Kind: KindStruct, Line: 1, Column: 6}})},
-		{path: "big.go", lang: LangGo, mtime: -1, size: 2 << 20, read: readTooLarge},
-		{path: "empty.go", lang: LangGo, mtime: 123, size: 10},
+		{
+			path: "a.go", lang: LangGo, staged: strings.Repeat("a", 40),
+			fileVersion: fileVersion{dev: 3, ino: 4, mtime: 123, size: 45, ctime: 678},
+			syms: toEntries([]Symbol{
+				{Name: "Run", Kind: KindMethod, Container: "Node", Line: 3, Column: 7},
+				{Name: "Node", Kind: KindStruct, Line: 1, Column: 6},
+			}),
+		},
+		{path: "big.go", lang: LangGo, fileVersion: fileVersion{mtime: -1, size: 2 << 20}},
+		{path: "empty.go", lang: LangGo, fileVersion: fileVersion{mtime: 123, size: 10}},
 	}
+	files[0].read.Store(readRecent)
+	files[1].read.Store(readTooLarge)
 	dir := directoryID{dev: 1, ino: 2}
 	var buf bytes.Buffer
 	if err := writeIndexStream(&buf, "/r", dir, files); err != nil {
@@ -894,10 +1031,12 @@ func TestStoreRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 3 || len(got["a.go"].syms) != 2 || got["big.go"].size != 2<<20 || got["a.go"].mtime != 123 {
+	a := got["a.go"]
+	if len(got) != 3 || len(a.syms) != 2 || got["big.go"].size != 2<<20 || a.fileVersion != files[0].fileVersion ||
+		a.read.Load() != readRecent || a.staged != files[0].staged || a.blob != "" {
 		t.Fatalf("round trip: %+v", got)
 	}
-	e := got["a.go"].syms[0]
+	e := a.syms[0]
 	if e.name != "Run" || e.container != "Node" || e.kind != KindMethod || e.line != 3 || e.col != 7 || e.mask != charMask("run") {
 		t.Fatalf("entry: %+v", e)
 	}
@@ -1909,6 +2048,46 @@ func TestIncrementalAtFileLimit(t *testing.T) {
 	writeFiles(t, root, map[string]string{"spill": "now a regular file\n"})
 	if st := update("spill"); st.Truncated || st.Files != 1 {
 		t.Errorf("overflow directory replaced by file: %+v", st)
+	}
+}
+
+func TestLookupAfterDocumentEntersNestedGitRoot(t *testing.T) {
+	needGit(t)
+	parent := t.TempDir()
+	child := filepath.Join(parent, "src")
+	git(t, parent, "init", "-q")
+	writeFiles(t, parent, map[string]string{
+		"src/README.md": "# Guide\n",
+		"src/lib/a.go":  "package p\nfunc Sibling() {}\n",
+		"src2/keep.go":  "package p\nfunc Keep() {}\n",
+	})
+	git(t, parent, "add", "src/lib/a.go")
+	m := newTestManager(t, "")
+	build(t, m, parent)
+	if _, n, err := m.Lookup(t.Context(), "Guide", nil, []string{parent}); err != nil || n != 1 {
+		t.Fatalf("initial heading count = %d, %v", n, err)
+	}
+
+	// The file notification can arrive before the checkout's directory event.
+	git(t, child, "init", "-q")
+	writeFiles(t, child, map[string]string{"README.md": "\n# Guide\n"})
+	git(t, child, "add", "README.md")
+	build(t, m, child)
+	updateAndWait(t, m, parent, "src/README.md")
+	hits, total, err := m.Lookup(t.Context(), "Guide", []Kind{KindHeading}, []string{parent, child})
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].Root != child || hits[0].Line != 2 {
+		t.Fatalf("nested heading must belong only to the child: %v, %v", hits, err)
+	}
+	if st := m.Status([]string{parent})[0]; st.Total != 0 || !slices.Equal(names(m, parent), []string{"Keep"}) {
+		t.Fatalf("expected only the nested subtree to be dropped: %+v, %v", st, names(m, parent))
+	}
+	// A tracked path can still be returned by the parent's git ls-files.
+	if err := m.Refresh(parent); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, parent)
+	if got := names(m, parent); !slices.Equal(got, []string{"Keep"}) {
+		t.Fatalf("parent reclaimed the nested checkout on refresh: %v", got)
 	}
 }
 

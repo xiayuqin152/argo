@@ -145,7 +145,7 @@ test('K02: palette → Quick Open → Esc restores the original terminal across 
   assert.equal(p.document.activeElement.getAttribute('aria-label'), '快速打开文件');
   escape(p);
   await flush();
-  finishList({ items: [{ path: '/repo/late.txt' }] });
+  finishList({ data: { items: [{ path: '/repo/late.txt' }] } });
   await flush();
   assert.equal(p.document.activeElement === p.terminal, true, 'late file results cannot steal the restored opener');
   assert.deepEqual(p.opened, []);
@@ -176,7 +176,7 @@ test('Quick Open scope: same-scope reentry refreshes without resetting the query
   const requests = [];
   const p = await overlayPage({ fileList: async (ws, root, { refresh } = {}) => {
     requests.push({ ws, root, refresh });
-    return { items: [{ path: `${root}/${ws}.txt` }] };
+    return { data: { items: [{ path: `${root}/${ws}.txt` }] } };
   } });
   p.quick.openQuickOpen();
   await flush();
@@ -206,7 +206,7 @@ for (const [event, next] of [
   const requests = [];
   const p = await overlayPage({ fileList: async (ws, root, { refresh } = {}) => {
     requests.push({ ws, root, refresh });
-    return { items: [{ path: `${root}/${ws}.txt` }] };
+    return { data: { items: [{ path: `${root}/${ws}.txt` }] } };
   } });
   p.quick.openQuickOpen();
   await flush();
@@ -235,7 +235,7 @@ test('Quick Open scope: a late answer from the retired workspace cannot paint th
   let oldRead;
   const p = await overlayPage({ fileList: (ws, root, { signal } = {}) => {
     if (ws === 'w1') return new Promise((resolve) => { oldRead = { resolve, signal }; });
-    return Promise.resolve({ items: [{ path: `${root}/${ws}.txt` }] });
+    return Promise.resolve({ data: { items: [{ path: `${root}/${ws}.txt` }] } });
   } });
   p.quick.openQuickOpen();
   setQuickScope(p, { ws: 'w2', ctx: 'root:/new', root: '/new' });
@@ -245,7 +245,7 @@ test('Quick Open scope: a late answer from the retired workspace cannot paint th
   p.quick.openQuickOpen();
   await flush();
   assert.deepEqual(quickRows(p), ['w2.txt']);
-  oldRead.resolve({ items: [{ path: '/repo/late.txt' }] });
+  oldRead.resolve({ data: { items: [{ path: '/repo/late.txt' }] } });
   await flush();
   assert.deepEqual(quickRows(p), ['w2.txt']);
   key(p, 'Enter', 'Enter');
@@ -259,7 +259,7 @@ test('Quick Open scope: A to B to A retires cache and inflight ownership togethe
   const aReads = [];
   const p = await overlayPage({ fileList: (ws, root, { signal } = {}) => {
     if (ws === 'w1') return new Promise((resolve) => { aReads.push({ resolve, signal }); });
-    return Promise.resolve({ items: [{ path: `${root}/fresh.txt` }] });
+    return Promise.resolve({ data: { items: [{ path: `${root}/fresh.txt` }] } });
   } });
   p.quick.openQuickOpen();
   setQuickScope(p, { ws: 'w2', ctx: 'root:/other', root: '/other' });
@@ -275,21 +275,23 @@ test('Quick Open scope: A to B to A retires cache and inflight ownership togethe
   await flush();
   assert.equal(aReads.length, 2, 'returning to A starts a new active read');
 
-  aReads[0].resolve({ items: [{ path: '/repo/retired.txt' }] });
+  aReads[0].resolve({ data: { items: [{ path: '/repo/retired.txt' }] } });
   await flush();
   assert.deepEqual(quickRows(p), []);
   p.quick.openQuickOpen();
   await flush();
-  assert.equal(aReads.length, 2, 'the retired finally cannot delete its pending successor');
+  assert.equal(aReads.length, 3, 'an explicit refresh retires the initial open');
+  assert.equal(aReads[1].signal.aborted, true);
+  p.quick.openQuickOpen();
+  assert.equal(aReads.length, 3, 'repeat refresh shares the pending refresh');
 
-  // Reopen while A2 is still pending: a retired cache write would return
-  // retired.txt immediately instead of starting A3.
+  // Reopen while A3 is pending. A retired write must not populate the cache.
   escape(p);
   await flush();
   p.quick.openQuickOpen();
   await flush();
-  assert.equal(aReads.length, 3, 'the retired answer was not cached');
-  aReads[2].resolve({ items: [{ path: '/repo/fresh.txt' }] });
+  assert.equal(aReads.length, 4, 'the retired answer was not cached');
+  aReads[3].resolve({ data: { items: [{ path: '/repo/fresh.txt' }] } });
   await flush();
   assert.deepEqual(quickRows(p), ['fresh.txt']);
   key(p, 'Enter', 'Enter');
@@ -298,6 +300,65 @@ test('Quick Open scope: A to B to A retires cache and inflight ownership togethe
   assert.equal(p.opened[0].ws, 'w1');
   assert.equal(p.opened[0].ctx, 'root:/repo');
   assert.equal(p.opened[0].path, '/repo/fresh.txt');
+});
+
+test('Quick Open refresh: 304 keeps the query, selection and DOM and a later update retains the chosen path', async () => {
+  const requests = [];
+  const p = await overlayPage({ fileList: async (_ws, root, { refresh, conditional }) => {
+    requests.push([refresh, conditional.etag]);
+    if (requests.length === 2) return { notModified: true, etag: '"one"' };
+    const names = requests.length === 1 ? ['a.go', 'b.go'] : ['0.go', 'a.go', 'b.go'];
+    return { data: { items: names.map(name => ({ path: root + '/' + name })) }, etag: '"one"' };
+  } });
+  p.quick.openQuickOpen();
+  await flush();
+  const selected = () => p.document.querySelector('.qo-row[aria-selected="true"]');
+  key(p, 'ArrowDown', 'ArrowDown');
+  const row = selected();
+  assert.equal(row.getAttribute('title'), '/repo/b.go');
+  p.document.querySelector('.qo-reload').click();
+  await flush();
+  assert.equal(selected(), row);
+  p.document.querySelector('.qo-reload').click();
+  await flush();
+  assert.deepEqual(requests, [[false, undefined], [true, '"one"'], [true, '"one"']]);
+  assert.equal(quickRows(p).length, 3);
+  assert.equal(selected().getAttribute('title'), '/repo/b.go');
+  key(p, 'Enter', 'Enter');
+  assert.equal(p.opened[0].path, '/repo/b.go');
+});
+
+test('Quick Open refresh: a late failure cannot replace a successful refresh or leave a stale error', async () => {
+  let late, calls = 0;
+  const p = await overlayPage({ fileList: () => {
+    if (++calls === 1) return new Promise((_, reject) => { late = reject; });
+    if (calls === 3) return Promise.reject(new Error('transient'));
+    return Promise.resolve({ data: { items: [{ path: '/repo/fresh.txt' }] } });
+  } });
+  p.quick.openQuickOpen();
+  const button = p.document.querySelector('.qo-reload');
+  button.click();
+  await flush();
+  late(new Error('retired'));
+  await flush();
+  const foot = () => p.document.querySelector('.qo-foot').textContent;
+  assert.doesNotMatch(foot(), /失败|正在/);
+  button.click(); await flush();
+  assert.match(foot(), /失败/);
+  button.click(); await flush();
+  assert.doesNotMatch(foot(), /失败|正在/);
+  assert.deepEqual(quickRows(p), ['fresh.txt']);
+});
+
+test('Quick Open scope: a changed root set under the same context retires a pending picker', async () => {
+  const p = await overlayPage();
+  p.quick.openQuickOpen();
+  await flush();
+  p.util.bus.emit('workspace-updated');
+  assert.equal(p.ui.dialogOpen(), true);
+  p.app.roots = ['/replacement'];
+  p.util.bus.emit('workspace-updated');
+  assert.equal(p.ui.dialogOpen(), false);
 });
 
 test('Quick Open scope: retirement restores focus only when the picker owns it', async () => {

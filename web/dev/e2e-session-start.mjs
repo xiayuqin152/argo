@@ -300,6 +300,7 @@ try {
     { name: 'read_file', args: { path: 'workspace.go' } },
     { name: 'apply_patch', args: { input: '*** Begin Patch\n*** Update File: startup.go\n@@\n- index(root)\n+ restore(root)\n+ go index(root)\n*** Add File: internal/startup_test.go\n+func TestRestore(t *testing.T) {\n+    checkWorkspace(t)\n+}\n*** End Patch' } },
     { name: 'exec_command', args: { cmd: 'go test -race ./...' } },
+    { name: 'followup_task', args: { target: 'resume', message: '再复测一次离线重连。' }, output: '{}' },
     { name: 'exec_command', args: { cmd: 'go test -bench BenchmarkStart ./...' } },
     { role: 'assistant', text: '首个窗口现在 **0.7 秒** 就能打开，原来需要 **2.5 秒**。\n\n在 `startup.go` 里把索引移到了后台。切换工作区时，旧索引会取消，回来后能继续之前的会话。\n\n已跑过冷启动基准和工作区切换测试，竞态检查通过。' },
   ].map(({ role, text, name, args, output = 'ok' }, i) => ({
@@ -490,6 +491,20 @@ try {
   })()`), '超长任务只绘首 40 项，可继续加载、筛选并保留刷新前的条件，已裁剪记录单独标记');
   await ev(`document.querySelector('[aria-label="收起右侧面板"]').click();0`);
   await until(`${roster}.hidden && testPane.membersBtn.checkVisibility()`, '收起侧栏保留当前对话');
+  ok(await ev(`(() => {
+    const group = ${inlineTeam}, turn = group.closest('.chat-turn'), summary = group.querySelector('summary');
+    const answer = [...turn.querySelectorAll('.chat-message')].at(-1).querySelector('.chat-message-content');
+    const rect = summary.getBoundingClientRect(), text = el => group.querySelector(el).getBoundingClientRect();
+    return rect.top >= answer.getBoundingClientRect().bottom && getComputedStyle(answer).borderInlineStartWidth === '0px'
+      && Math.abs(text('.delegate-current').top - text('.delegate-heading').top) < 5 && text('.delegate-current').width > 160
+      && text('.delegate-current').right <= text('.delegate-count').left && summary.scrollWidth <= summary.clientWidth;
+  })()`), '子任务跟随本轮回答，宽屏进度与完成数同一行，最终回复保留正文样式');
+  ok(await ev(`(() => {
+    const bar = document.querySelector('.ws-card[data-active="true"] > .ws-row');
+    const count = bar.querySelector('.ws-agents-toggle');
+    return count.innerText.trim() === '1' && count.title.includes('1 个进行中') && !bar.querySelector(':scope > .ws-agents-working');
+  })()`), '工作区内所有会话都在运行时只显示一次计数');
+  await shot('summary');
   await ev(`(() => {
     const pad = document.createElement('div');
     pad.id = 'scroll-distance';
@@ -559,12 +574,15 @@ try {
   await shot('delegates-narrow');
   await size(1440, 900);
   await theme('dark');
-  await ev(`${inlineTeam}.querySelector('.delegate-detail > .chat-tool summary').click(); 0`);
+  await ev(`${inlineTeam}.querySelector('.delegate-receipts > .chat-tool summary').click(); 0`);
   await until(`${inlineTeam}.innerText.includes('agent_id')`, '可以核对原始工具调用');
   const second = `${inlineTeam}.querySelectorAll('.delegate-row')[1]`;
   await ev(`${inlineTeam}.querySelector('.delegate-row-head').click(); ${second}.open = true; 0`);
   await until(`${second}.querySelector('.delegate-detail')?.innerText.includes('正在检查草稿')`, '已有进度直接可读');
   ok(await ev(`heldReads.length === 0 && detailReads.length === 1`), '读取当前进度不额外发请求');
+  ok(await ev(`${second}.querySelectorAll('.delegate-receipts > .chat-tool').length === 2
+    && ${second}.querySelector('.delegate-title').textContent === '检查窗口恢复'
+    && ${inlineTeam}.querySelector('.delegate-fraction').textContent === '2/8 完成'`), '追发只算一个成员，原派发与跟进均可查阅');
   await ev(`(() => {
     const next = { ...fixtureLead, members: fixtureLead.members.map(m => m.id === 'resume' ? { ...m, activity: '' } : m) };
     __loom.app.agents.bound(testPane.hostID).set(next.run, next);
@@ -830,6 +848,10 @@ try {
     window.savedDraft = c.input.value;
     const items = [];
     const add = it => items.push({ ...it, id:'progress-' + items.length, offset:items.length*8, at:new Date(Date.now() - 600000 + items.length*16000).toISOString() });
+    add({type:'message', role:'user', text:'最近每次打开都要等，帮我看看慢在哪儿。'});
+    add({type:'message', role:'assistant', phase:'final_answer', text:'启动时会先扫描整个项目。工作区越大，窗口出现得越晚。\\n\\n我记录了这次启动的耗时，首个窗口需要 **2.5 秒**。'});
+    add({type:'message', role:'user', text:'可以先开窗口，再继续扫描吗？'});
+    add({type:'message', role:'assistant', phase:'final_answer', text:'可以。先恢复上次的会话和草稿，窗口打开后再更新文件索引。'});
     add({type:'message', role:'user', text:'帮我把窗口恢复和离线启动都测一下，看看还有什么影响。'});
     const notes = [
       '我先按启动顺序检查了窗口恢复和索引准备。首屏加载在等待整个项目的扫描结束。',
@@ -864,7 +886,7 @@ try {
   const column = `testPane.chat.list.getBoundingClientRect()`;
   const progress = `document.querySelectorAll('.chat-message[data-phase=commentary]')`;
   await until(`${progress}.length === 6 && testPane.chat.runStatus.checkVisibility()`, '长任务显示阶段更新和当前工作');
-  ok(await ev(`getComputedStyle(${progress}[4].querySelector('.chat-message-content')).borderLeftWidth === '2px'
+  ok(await ev(`getComputedStyle(${progress}[5].querySelector('.chat-message-content')).borderLeftWidth === '2px'
     && testPane.chat.runText.innerText.includes('TestRestoreImages') && !document.querySelector('.chat-process[open]')`), '阶段进展有浅竖线，步骤收拢，当前命令在输入区旁');
   ok(await ev(`(async () => {
     const c = testPane.chat;
@@ -911,13 +933,23 @@ try {
   ok(await ev(checkFooter), '目录靠左，上下文居中，实测速率与首字延迟靠右');
   ok(await ev(`testPane.chat.effortBtn.getAttribute('aria-label') === '推理强度 · 超高'
     && testPane.chat.access.getAttribute('aria-label') === '启动权限 · 完全自主'`), '读屏可读出当前推理强度和权限');
-  ok(await ev(`[...${progress}].every(m => {
-    const a = m.getBoundingClientRect(), step = m.previousElementSibling;
-    const b = step.getBoundingClientRect(), caret = step.querySelector('summary > .i');
-    return a.width > 500 && a.y >= b.bottom && Math.abs(a.x - b.x) < 2 && !step.open
-      && /^已完成 [0-9]+ 步 · /.test(step.innerText) && caret.checkVisibility({visibilityProperty:true})
+  ok(await ev(`(() => {
+    const all = [...${progress}];
+    const last = all.at(-1), step = last.previousElementSibling;
+    const a = last.getBoundingClientRect(), b = step.getBoundingClientRect(), caret = step.querySelector('summary > .i');
+    return all.slice(0, -1).every(m => step.contains(m) && !m.checkVisibility()) && last.checkVisibility()
+      && a.width > 500 && a.y >= b.bottom && Math.abs(a.x - b.x) < 2 && !step.open
+      && /^已完成 27 步 · /.test(step.innerText) && caret.checkVisibility({visibilityProperty:true})
       && Math.abs(a.right - caret.getBoundingClientRect().right) < 3;
-  })`), '步骤独立整行，步数和耗时在左，展开箭头靠右，与下方进展对齐');
+  })()`), '连续工作只保留一行已完成步骤和最新阶段进展，早期进展可按需展开');
+  ok(await ev(`(() => {
+    const first = ${progress}[0], step = first.closest('.chat-process');
+    step.querySelector('summary').click();
+    const shown = step.open && first.checkVisibility() && first.innerText.includes('首屏加载') && step.querySelectorAll('.chat-message').length === 5;
+    step.querySelector('summary').click();
+    testPane.chat.bottom();
+    return shown && !step.open;
+  })()`), '展开历史步骤可读全部阶段说明，再次收起不影响当前任务');
   await shot('running');
   await ev(`testPane.chat.renderPerformance(null); 0`);
   ok(await ev(checkFooter + ' && !testPane.chat.metaStats.checkVisibility()'), '没有速度数据时上下文自动靠右');
@@ -963,6 +995,9 @@ try {
   await ev(`testPane.chat.extraBtn.click(); 0`);
   ok(await ev(`${addCommand}.getAttribute('aria-disabled') === 'true' && testPane.chat.input.value === savedDraft`), '非空草稿禁止插入会改变输入语义的斜杠命令');
   await ev(`(async () => (await import('/js/ui.js')).closeMenu('escape'))()`);
+  await ev(`testPane.chat.locateMessage(samplePage.items.find(m => m.text.includes('同名目录会读到')), '同名目录会读到')`);
+  await until(`document.querySelector('.chat-process[open] .chat-message mark[data-chat-find]')?.checkVisibility()`, '搜索早期进展能展开步骤并定位原文');
+  await ev(`document.querySelector('.chat-process[open] > summary').click(); testPane.chat.revealLatest(); 0`);
   const openTools = `document.querySelector('.tabbar .workspace-tools').click(); 0`;
   await ev(openTools);
   await until(`['工作区文件','新建浏览器窗格','新建终端或 Agent…','向右拆分'].every(t => document.querySelector('.menu')?.innerText.includes(t))`, '合并的工作区菜单保留文件、浏览器、终端和拆分入口');
@@ -977,6 +1012,16 @@ try {
   })()`);
   await page.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...wheelTarget, deltaX: 0, deltaY: -230 });
   await until(`!testPane.chat.stuck`, '上滚进入阅读状态');
+  // WebKit animates native wheel events over several frames. Capture the
+  // reading position after scrolling, before changing the column width.
+  await ev(`(async () => {
+    const scroller = testPane.chat.scroller;
+    for (let last, still = 0; still < 3;) {
+      await new Promise(requestAnimationFrame);
+      still = last === scroller.scrollTop ? still + 1 : 0;
+      last = scroller.scrollTop;
+    }
+  })()`);
   await ev(`window.anchor = testPane.chat.captureScrollState(); ${openRead}`);
   await until(`${choice('行宽 舒适')}?.getAttribute('aria-checked') === 'true'`, '会话菜单内直接调整行宽和字号');
   await ev(`${choice('行宽 宽屏')}.click(); 0`);
