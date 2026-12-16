@@ -3307,6 +3307,9 @@ Project 持久化 `{id,name,path,roots,hiddenTasks?}`，是目录成员的唯一
 
 ## 任务工作树（task worktree）
 
+- `argo task du [--run RUN] [--json]` 手动查看当前用户的任务记录和独立工作树，分别按大小降序列出，并按进行中、已结束汇总普通文件的逻辑字节。`--run` 精确匹配记录中的 run。只统计已登记且未标记移除的工作树（含接管项），识别 HOME 和 XDG 状态目录的别名，跳过普通工作目录和目录内的符号链接。同一路径只计一次，列出关联执行 ID，所选执行里有任一未结束就归入进行中。
+- 无法统计的目录显示 `—`（JSON 中 `bytes: null`），不计入合计。元数据不可读或超过 1 MiB 的记录归属未知，单独计数并在输出其余结果后退出 1。该命令不刷新任务、不删除文件。回收已结束任务的工作树仍须通过 `argo task worktree remove` 的检查。
+
 - `argo task start … --worktree <branch> [--base <ref>] [-w <repo>]` 为任务创建独立 checkout 和新分支。`-w` 是仓库（默认当前目录）；`--base` 默认是仓库当前分支。分支名先经 `git check-ref-format --branch` 校验。
 - 位置（FT111-01）：未配置 `tasks.worktreeRoot` 时用页面「新建任务」同一条规则（`workspace.WorktreeDest`）：主检出是 `repos/<repo>/main` 时放 `repos/<repo>/worktrees/<目录名>`，其他仓库放 `<仓库>-worktrees/<目录名>`；目录名是分支名把 `/` 换成 `-`（`feat/x` → `feat-x`，race 成员 `race/<N>/<成员>` → `race-<N>-<成员>`）。所以在 WorkspaceKit 工作区里 worker 位于工作区之内，向上能读到工作区的 CLAUDE.md/AGENTS.md；侧栏按目录名把它和页面为同名分支建的检出归为同一个任务。配置了 `tasks.worktreeRoot`（config.json，必须是绝对路径）时仍按配置：`<root>/<repo>-<仓库真实路径 sha256 前 8 位>/<目录名>`，两个同名仓库（例如都叫 `main`）不会撞到同一目录。目录已存在或分支已存在都显式报错，绝不覆盖。按 U082 不做旧路径迁移：已有任务 meta 里的绝对 `path`（包括早先建在 `$XDG_DATA_HOME/loom/worktrees` 下的）原样保留，`send`/`--again`/`task worktree remove` 都按记录的路径处理；只有新建工作树使用新布局。
 - meta 记录 `worktree:{repo,branch,base,base_commit,path}`，任务的 `workdir` 指向工作树。writer 排他按这个 checkout 的 canonical 路径判定，工作树之间可并行。

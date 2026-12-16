@@ -296,6 +296,7 @@ var argoCustomSchema = []struct{ command, positionals, flags string }{
 	{"task inbox", "", "run limit:n after json:b"},
 	{"task compare-reports", "execution-id", "run json:b"},
 	{"task list", "", "run team json:b summary:b counts:b active:b latest:b"},
+	{"task du", "", "run json:b"},
 	{"task status", "[id]", "family name run team json:b summary:b"},
 	{"task wait", "[id…]", "family name run team timeout json:b summary:b process-only:b any:b active:b"},
 	{"task stop", "[id]", "family name run team active:b"},

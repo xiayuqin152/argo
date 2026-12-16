@@ -231,6 +231,10 @@ const taskHelp = `argo task — hand work to another CLI in the background
       published metadata: no refresh, queue dispatch or state writes. Cannot
       combine with --summary; --json is optional. For this team's active rounds:
       argo task list --run RUN --active --latest --counts
+  argo task du [--run RUN] [--json]
+      Measure saved task records and distinct linked worktrees on demand.
+      --run matches the recorded run exactly. Lists logical file sizes,
+      largest first, with active and ended totals. No symlink following or deletion.
   argo task worktree remove <id> [--force] [--ignore-protection] [--ignore-occupants]
                                          Removes a task's clean, merged worktree
                                          (branch kept). Files matched by
@@ -314,6 +318,8 @@ func taskCommand(args []string) error {
 		return taskRead(args[1:])
 	case "list", "ls":
 		return taskList(args[1:])
+	case "du":
+		return taskDU(args[1:])
 	case "board":
 		return taskBoard(args[1:])
 	case "preflight":
