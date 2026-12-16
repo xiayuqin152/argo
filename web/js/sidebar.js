@@ -1,4 +1,4 @@
-import { scheduledText } from './agent-wakes.js';
+import { scheduledText, scheduledChip } from './agent-wakes.js';
 import { terminalContinueText } from './terminal-continue-model.js';
 // Project → Workspace → Agent navigation. Root/task contexts retain their
 // identities and are available on demand in the directory picker and Cmd+K.
@@ -599,6 +599,7 @@ export function initSidebar(node, hk) {
   // WN: a saved note/link updates this row's marker without a terminals read.
   bus.on('workspace-details', () => render());
   bus.on('workspace-layout', () => render());
+  bus.on('agent-extras', renderSoon);
   // The visible terminal is the sidebar's one current row. Follow focus
   // changes (Agent click, tab switch, pane click) without waiting for the
   // next terminal-list refresh.
@@ -1703,6 +1704,9 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     parts.type ? h('span.agent-title-sep', ' | ') : null,
     h('span.agent-title-topic', h('span.agent-title-lead', topic.lead), topic.tail ? h('span.agent-title-tail', topic.tail) : null),
     tag ? h('span.agent-title-tag', '· ' + tag) : null);
+  const timer = item.scheduled?.count ? scheduledChip({
+    run: item.run, terminal: item.terminalId, scheduled: item.scheduled, compact: true,
+  }, ws.hostID) : null;
   const trailingTitle = trailing ? (age && trailing.tone !== 'age' ? `${trailing.text} · ${age}` : trailing.text) : '';
   const node = row({
     sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' ? ' is-working' : ''),
@@ -1713,7 +1717,8 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
       style === 'classic' ? cliLogo(item.profile || item.engine, item.engine) : null,
       titleNode,
       modelText ? h('span.agent-model', { title: model }, modelText) : null,
-      trailing ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
+      timer,
+      trailing && !(timer && trailing.tone === 'age') ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
       managed && lead ? h('button.agent-team-entry', {
         type: 'button', tabindex: '-1', title: `查看团队：${title}\n${lead.title}\n${status}`, 'aria-label': `查看团队：${title}，${lead.title}，${status}`,
         onclick: (e) => { e.stopPropagation(); openTeam(ws, item); },

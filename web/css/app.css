@@ -234,6 +234,9 @@ html.loom-mac #titlebar { display: flex; }
 .sb-title { flex: 1; font-size: var(--fs-sm); font-weight: 500; letter-spacing: 0; color: var(--muted-foreground); }
 .sb-head .icon-btn { width: 24px; height: 24px; }
 .t-row.agent-row .agent-trailing { display: none; }
+.t-row.agent-row .agent-scheduled { flex: none; height: 24px; padding: 0 4px; background: transparent; color: var(--argo-action); border: 0; border-radius: 8px; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; gap: 4px; }
+.t-row.agent-row .agent-scheduled .i { width: 13px; height: 13px; }
+.t-row.agent-row .agent-scheduled:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--argo-action) 12%, transparent); }
 #sidebar[data-sidebar-style="classic"] .sb-agent-filters,
 #sidebar[data-sidebar-style="classic"] .sb-agent-seen-bar { display: none; }
 .sb-search { margin: 8px 8px 4px; position: relative; flex: none; }

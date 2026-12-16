@@ -577,6 +577,7 @@ export function toast(msg, kind = '', opts) {
     return old;
   }
   const t = h('div.toast' + (kind ? '.' + kind : '') + (open ? '.link' : ''), { 'data-native-overlay': true });
+  t._onClose = opts?.onClose;
   if (!action && !tools && !open) {
     t.append(node || text);
     region.append(t);
@@ -628,6 +629,7 @@ function closeToast(t) {
   const back = t.contains(document.activeElement) ? t._from : null;
   clearTimeout(t._timer);
   t.remove();
+  t._onClose?.();
   if (back?.isConnected) back.focus();
 }
 
@@ -647,7 +649,7 @@ export function toastError(prefix, e, { kind = 'err', suffix = '', ms, context =
 // have let go it starts the full time again.
 function holdTimer(t, ms) {
   const held = new Set();
-  const start = () => { clearTimeout(t._timer); t._timer = setTimeout(() => t.remove(), t._ms); };
+  const start = () => { clearTimeout(t._timer); t._timer = setTimeout(() => closeToast(t), t._ms); };
   const release = (why) => { if (held.delete(why) && !held.size) start(); };
   const hold = (why) => { held.add(why); clearTimeout(t._timer); };
   t.addEventListener('mouseenter', () => hold('hover'));
